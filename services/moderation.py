@@ -79,15 +79,15 @@ async def record(
     expires_at: str | None = None,
     message_id: int | None = None,
 ) -> int:
-    cursor = await db.conn.execute(
-        """
-        INSERT INTO punishments
-            (guild_id, user_id, moderator_id, action, reason, expires_at, created_at, message_id)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-        """,
-        (guild_id, user_id, moderator_id, action, reason, expires_at, _now(), message_id),
-    )
-    await db.conn.commit()
+    async with db.transaction() as conn:
+        cursor = await conn.execute(
+            """
+            INSERT INTO punishments
+                (guild_id, user_id, moderator_id, action, reason, expires_at, created_at, message_id)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (guild_id, user_id, moderator_id, action, reason, expires_at, _now(), message_id),
+        )
     return int(cursor.lastrowid or 0)
 
 

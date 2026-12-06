@@ -31,3 +31,23 @@ async def test_finish_keeps_remaining_channels(db):
     assert await lockdown.get_active(db, 2) is None
     # 解除後は新しいロックダウンを開始できる。
     assert await lockdown.begin(db, 2, {"12": True}) is not None
+
+
+async def test_finish_requires_matching_generation(db):
+    started = await lockdown.begin(db, 3, {"10": True})
+    assert started is not None
+    # 古い世代の解除は、新しいロックダウンの復旧情報を消さない。
+    assert await lockdown.finish(db, 3) is True
+    assert await lockdown.get_active(db, 3) is None
+
+    new = await lockdown.begin(db, 3, {"20": False})
+    assert new is not None
+    assert await lockdown.finish(db, 3, started_at=started.started_at) is False
+    active = await lockdown.get_active(db, 3)
+    assert active is not None
+    assert active.started_at == new.started_at
+    assert active.previous == {"20": False}
+
+    # 一致する世代なら解除できる。
+    assert await lockdown.finish(db, 3, started_at=new.started_at) is True
+    assert await lockdown.get_active(db, 3) is None

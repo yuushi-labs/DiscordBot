@@ -6,9 +6,11 @@ Bot プロセスと将来の Web ダッシュボードが同じ `.db` を共有�
 
 from __future__ import annotations
 
-from collections.abc import AsyncIterator
+import asyncio
+from collections.abc import AsyncIterator, Sequence
 from contextlib import asynccontextmanager
 from pathlib import Path
+from typing import Any
 
 import aiosqlite
 
@@ -121,6 +123,9 @@ class Database:
     def __init__(self, path: str | Path) -> None:
         self.path = Path(path)
         self._conn: aiosqlite.Connection | None = None
+        # 接続は 1 本を全サービスで共有するため、トランザクションの排他も接続単位で行う。
+        # （モジュールごとの asyncio.Lock では、別サービスが同じ接続で BEGIN / commit できてしまう）
+        self._write_lock = asyncio.Lock()
 
     @property
     def conn(self) -> aiosqlite.Connection:
@@ -190,16 +195,28 @@ class Database:
 
     @asynccontextmanager
     async def transaction(self) -> AsyncIterator[aiosqlite.Connection]:
-        """生 SQL をまとめて確定／巻き戻す。
+        """接続単位で排他した書き込みトランザクション（`BEGIN IMMEDIATE` 〜 commit / rollback）。
+
+        接続は全サービスで 1 本を共有するため、`BEGIN` から `commit()` までをロックで
+        直列化しないと、別サービスの `BEGIN` が失敗したり、別サービスの `commit()` /
+        `rollback()` が進行中の書き込みを確定・破棄してしまう。
 
         注意: このブロック内で commit() するサービス関数を呼ぶと、その書き込みは
         ロールバックできない。トランザクション内では commit しない生 SQL だけを使う。
         """
-        conn = self.conn
-        try:
-            yield conn
-        except BaseException:
-            await conn.rollback()
-            raise
-        else:
-            await conn.commit()
+        async with self._write_lock:
+            conn = self.conn
+            await conn.execute("BEGIN IMMEDIATE")
+            try:
+                yield conn
+            except BaseException:
+                await conn.rollback()
+                raise
+            else:
+                await conn.commit()
+
+    async def write(self, sql: str, parameters: Sequence[Any] = ()) -> int:
+        """1 文だけの書き込みを、他サービスのトランザクションと排他した状態で実行する。"""
+        async with self.transaction() as conn:
+            cursor = await conn.execute(sql, parameters)
+            return cursor.rowcount

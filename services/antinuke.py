@@ -66,6 +66,16 @@ def role_update_adds_dangerous_permission(before: dict[str, bool], after: dict[s
     return None
 
 
+def role_update_adds_administrator(before: dict[str, bool], after: dict[str, bool]) -> bool:
+    """ロール更新で `administrator` が新たに付与されたか（Anti-Nuke の検知対象）。
+
+    `manage_guild` などの権限追加も危険ではあるが、既存ロールへの通常の権限変更で
+    「管理者の付与」と同じしきい値（1 回）の処罰が発動しないよう、ここでは
+    `administrator` だけを対象にする（第 1 弾受け入れ条件の「管理者付与」）。
+    """
+    return bool(after.get("administrator", False)) and not bool(before.get("administrator", False))
+
+
 def is_safe_role(permissions: dict[str, bool]) -> bool:
     """権限剥奪後も残してよいロールか（危険権限を持たないか）。"""
     return not any(permissions.get(name, False) for name in DANGEROUS_PERMISSION_NAMES)

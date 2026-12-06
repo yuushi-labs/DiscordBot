@@ -610,9 +610,13 @@ class NumbersModal(discord.ui.Modal, title="数値詳細（暫定値の上書き
             for value in (decay, *weights, *thresholds):
                 if not math.isfinite(value) or value < 0:
                     raise ValueError("0 以上の有限の数値にしてください")
-        except ValueError as exc:
+        except ValueError:
+            # Python の例外文や入力値をそのまま Embed に出さない（固定の案内を返す）。
             await interaction.response.send_message(
-                embed=error_embed("数値の形式が正しくありません", f"{exc}\nカンマ区切りの数値で入力してください。"),
+                embed=error_embed(
+                    "数値の形式が正しくありません",
+                    "減衰量・配点・しきい値は、0 以上の数値をカンマ区切りで入力してください（個数も決められた数に合わせてください）。",
+                ),
                 ephemeral=True,
             )
             return
@@ -623,10 +627,14 @@ class NumbersModal(discord.ui.Modal, title="数値詳細（暫定値の上書き
         }
         try:
             settings = await update_settings(self.bot.db, interaction.guild.id, overrides=overrides)
-        except ValueError as exc:
+        except ValueError:
             # 不正値（しきい値の順序など）は保存せず、既存設定を維持する。
             await interaction.response.send_message(
-                embed=error_embed("数値を保存できませんでした", f"{exc}\n既存の設定は変更していません。"),
+                embed=error_embed(
+                    "数値を保存できませんでした",
+                    "しきい値は 削除 → 警告 → タイムアウト → 隔離 → Kick → BAN の順に、同じか大きい数値にしてください。\n"
+                    "既存の設定は変更していません。",
+                ),
                 ephemeral=True,
             )
             return

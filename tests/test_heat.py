@@ -67,9 +67,19 @@ def test_sanitize_overrides_drops_broken_thresholds():
 
 
 def test_first_ban_requires_prior_stage():
-    assert heat.effective_stage(Stage.BAN, set()) is Stage.DELETE
+    # 初回の違反では BAN しない（前提が無ければ手前の段階を 1 つ進める）。
+    assert heat.effective_stage(Stage.BAN, set()) is Stage.WARN
     assert heat.effective_stage(Stage.BAN, {"warn"}) is Stage.BAN
     assert heat.effective_stage(Stage.KICK, set()) is Stage.KICK
+
+
+def test_ban_level_repeats_keep_escalating():
+    # BAN 水準の Heat が続く設定でも、DELETE のまま止まらず次の段階へ進む。
+    assert heat.effective_stage(Stage.BAN, {"delete"}) is Stage.WARN
+    # 手前の段階を一度実行していれば（前提を満たせば）、以降は BAN まで進める。
+    assert heat.effective_stage(Stage.BAN, {"delete", "warn"}) is Stage.BAN
+    assert heat.effective_stage(Stage.BAN, {"timeout"}) is Stage.BAN
+    assert heat.effective_stage(Stage.BAN, {"warn", "timeout", "quarantine", "kick"}) is Stage.BAN
 
 
 async def test_register_violation_accumulates_and_decays(db):

@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
 import json
 import math
 from dataclasses import dataclass, field
@@ -13,9 +12,6 @@ import aiosqlite
 
 from services import heat, tuning
 from services.database import Database
-
-# 設定の読み取り→マージ→保存を直列化する（項目違いの並行更新を取りこぼさない）。
-_SETTINGS_LOCK = asyncio.Lock()
 
 
 @dataclass(slots=True)
@@ -134,23 +130,21 @@ async def update_settings(db: Database, guild_id: int, **fields: Any) -> GuildSe
     if "overrides" in fields:
         validate_overrides(fields["overrides"])
 
-    async with _SETTINGS_LOCK:
-        await db.conn.execute("BEGIN IMMEDIATE")
-        try:
-            current = await get_settings(db, guild_id)
-            values = {
-                "guild_id": guild_id,
-                "preset": fields.get("preset", current.preset),
-                "dry_run": int(bool(fields.get("dry_run", current.dry_run))),
-                "log_channel_id": fields.get("log_channel_id", current.log_channel_id),
-                "admin_role_ids": json.dumps([int(x) for x in fields.get("admin_role_ids", current.admin_role_ids)]),
-                "exempt_role_ids": json.dumps([int(x) for x in fields.get("exempt_role_ids", current.exempt_role_ids)]),
-                "quarantine_role_id": fields.get("quarantine_role_id", current.quarantine_role_id),
-                "overrides": json.dumps(fields.get("overrides", current.overrides), ensure_ascii=False),
-                "updated_at": _now(),
-            }
-            await db.conn.execute(
-                """
+    async with db.transaction() as conn:
+        current = await get_settings(db, guild_id)
+        values = {
+            "guild_id": guild_id,
+            "preset": fields.get("preset", current.preset),
+            "dry_run": int(bool(fields.get("dry_run", current.dry_run))),
+            "log_channel_id": fields.get("log_channel_id", current.log_channel_id),
+            "admin_role_ids": json.dumps([int(x) for x in fields.get("admin_role_ids", current.admin_role_ids)]),
+            "exempt_role_ids": json.dumps([int(x) for x in fields.get("exempt_role_ids", current.exempt_role_ids)]),
+            "quarantine_role_id": fields.get("quarantine_role_id", current.quarantine_role_id),
+            "overrides": json.dumps(fields.get("overrides", current.overrides), ensure_ascii=False),
+            "updated_at": _now(),
+        }
+        await conn.execute(
+            """
                 INSERT INTO guild_settings (
                     guild_id, preset, dry_run, log_channel_id, admin_role_ids,
                     exempt_role_ids, quarantine_role_id, overrides, updated_at
@@ -168,15 +162,11 @@ async def update_settings(db: Database, guild_id: int, **fields: Any) -> GuildSe
                     overrides = excluded.overrides,
                     updated_at = excluded.updated_at
                 """,
-                values,
-            )
-            await db.conn.commit()
-        except BaseException:
-            await db.conn.rollback()
-            raise
+            values,
+        )
     return await get_settings(db, guild_id)
 
 
 async def delete_settings(db: Database, guild_id: int) -> None:
-    await db.conn.execute("DELETE FROM guild_settings WHERE guild_id = ?", (guild_id,))
-    await db.conn.commit()
+    async with db.transaction() as conn:
+        await conn.execute("DELETE FROM guild_settings WHERE guild_id = ?", (guild_id,))
