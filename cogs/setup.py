@@ -1,0 +1,722 @@
+"""`/setup` 日本語ウィザードと完了ダッシュボード（永続 View）。
+
+1 つのメッセージを編集して Step 1〜4 → ダッシュボードへ進む。
+進行状態は `message.id` をキーに SQLite（setup_sessions）へ保存し、再起動後も続きから再開できる。
+"""
+
+from __future__ import annotations
+
+import logging
+from typing import TYPE_CHECKING, Any
+
+import discord
+from discord.ext import commands
+
+from cogs.ui import (
+    ensure_setup_operator,
+    error_embed,
+    field,
+    info_embed,
+    snapshot_payload,
+    success_embed,
+)
+from services import setup_sessions, tuning
+from services.backup import create_snapshot
+from services.guild_settings import GuildSettings, get_settings, has_settings, update_settings
+
+if TYPE_CHECKING:
+    from main import DiscordBot
+
+logger = logging.getLogger(__name__)
+
+PRESET_LABELS: dict[str, str] = {
+    "relaxed": "🟢 ゆるめ",
+    "standard": "🟡 標準",
+    "strict": "🔴 厳格",
+}
+
+PRESET_SUMMARIES: dict[str, str] = {
+    "relaxed": "誤検知を最優先で避けます。警告・削除が中心で、自動タイムアウト以上はあまり行いません。",
+    "standard": "警告 → タイムアウトの段階的処置をひと通り動かします。推奨。",
+    "strict": "しきい値を低くして早めに止めます。新規アカウントの参加制限も強めます。",
+}
+
+STEP_ORDER = ("preset", "log", "roles", "quarantine")
+
+_WEIGHT_KEYS = ("invite", "everyone", "mass_mention", "emoji", "link")
+_THRESHOLD_KEYS = ("delete", "warn", "timeout", "quarantine", "kick", "ban")
+
+
+# --------------------------------------------------------------------------- #
+# Embed ビルダー
+# --------------------------------------------------------------------------- #
+def _preset_line(preset: str | None) -> str:
+    if not preset:
+        return "未選択"
+    return f"{PRESET_LABELS.get(preset, preset)}\n{PRESET_SUMMARIES.get(preset, '')}"
+
+
+def step1_embed(draft: dict[str, Any]) -> discord.Embed:
+    embed = info_embed(
+        "Step 1 / 4 — プリセット＆モード",
+        "まず運用の厳しさを選んでください。選んだ内容はあとからダッシュボードで変更できます。",
+    )
+    field(embed, "プリセット", _preset_line(draft.get("preset")), inline=False)
+    field(
+        embed,
+        "お試し監視（ドライラン）",
+        "ON（処罰せず検知ログのみ）" if draft.get("dry_run", True) else "OFF（本番）",
+        inline=False,
+    )
+    return embed
+
+
+def step2_embed(draft: dict[str, Any]) -> discord.Embed:
+    embed = info_embed(
+        "Step 2 / 4 — ログチャンネル",
+        "管理ログと荒らし検知ログの出力先を選んでください。下のセレクトか自動作成ボタンを使います。",
+    )
+    channel_id = draft.get("log_channel_id")
+    field(embed, "ログチャンネル", f"<#{channel_id}>" if channel_id else "未設定", inline=False)
+    return embed
+
+
+def step3_embed(draft: dict[str, Any]) -> discord.Embed:
+    embed = info_embed(
+        "Step 3 / 4 — 管理者/Mod ロール・除外ロール",
+        "モデレーションと誤検知解除を操作できるロールと、荒らし検知から除外するロールを選びます。",
+    )
+    admin = draft.get("admin_role_ids") or []
+    exempt = draft.get("exempt_role_ids") or []
+    field(embed, "管理者/Mod ロール", " ".join(f"<@&{rid}>" for rid in admin) or "未設定", inline=False)
+    field(embed, "除外ロール", " ".join(f"<@&{rid}>" for rid in exempt) or "なし", inline=False)
+    return embed
+
+
+def step4_embed(draft: dict[str, Any]) -> discord.Embed:
+    embed = info_embed(
+        "Step 4 / 4 — 隔離ロール（任意）",
+        "段階的処置で使う隔離ロールを選ぶか、自動作成します。スキップするとタイムアウトまでを使います。",
+    )
+    role_id = draft.get("quarantine_role_id")
+    field(embed, "隔離ロール", f"<@&{role_id}>" if role_id else "未設定（スキップ可）", inline=False)
+    return embed
+
+
+def dashboard_embed(settings: GuildSettings) -> discord.Embed:
+    embed = info_embed("⚙️ DiscordBot セットアップ（完了ダッシュボード）", "設定を確認・変更できます。")
+    field(embed, "プリセット", PRESET_LABELS.get(settings.preset, settings.preset), inline=True)
+    field(embed, "ドライラン", "ON" if settings.dry_run else "OFF", inline=True)
+    field(
+        embed,
+        "ログチャンネル",
+        f"<#{settings.log_channel_id}>" if settings.log_channel_id else "未設定",
+        inline=True,
+    )
+    field(
+        embed,
+        "管理者/Mod ロール",
+        " ".join(f"<@&{rid}>" for rid in settings.admin_role_ids) or "未設定",
+        inline=False,
+    )
+    field(
+        embed,
+        "除外ロール",
+        " ".join(f"<@&{rid}>" for rid in settings.exempt_role_ids) or "なし",
+        inline=False,
+    )
+    field(
+        embed,
+        "隔離ロール",
+        f"<@&{settings.quarantine_role_id}>" if settings.quarantine_role_id else "未設定",
+        inline=True,
+    )
+    field(embed, "有効な機能", "アンチスパム・アンチレイド・Anti-Nuke", inline=False)
+    return embed
+
+
+# --------------------------------------------------------------------------- #
+# ヘルパー
+# --------------------------------------------------------------------------- #
+def _draft_from_settings(settings: GuildSettings) -> dict[str, Any]:
+    return {
+        "preset": settings.preset,
+        "dry_run": settings.dry_run,
+        "log_channel_id": settings.log_channel_id,
+        "admin_role_ids": list(settings.admin_role_ids),
+        "exempt_role_ids": list(settings.exempt_role_ids),
+        "quarantine_role_id": settings.quarantine_role_id,
+    }
+
+
+async def _load_session(interaction: discord.Interaction, bot: DiscordBot):
+    session = await setup_sessions.get(bot.db, interaction.message.id)
+    if session is None:
+        await interaction.response.send_message(
+            embed=error_embed("セッションが見つかりません", "もう一度 `/setup` を実行してください。"),
+            ephemeral=True,
+        )
+    return session
+
+
+async def _get_or_create_session(interaction: discord.Interaction, bot: DiscordBot):
+    session = await setup_sessions.get(bot.db, interaction.message.id)
+    if session is not None:
+        return session
+    settings = await get_settings(bot.db, interaction.guild.id)
+    return await setup_sessions.create(
+        bot.db,
+        message_id=interaction.message.id,
+        guild_id=interaction.guild.id,
+        step="preset",
+        draft=_draft_from_settings(settings),
+    )
+
+
+async def _apply_draft(bot: DiscordBot, guild_id: int, draft: dict[str, Any]) -> GuildSettings:
+    return await update_settings(
+        bot.db,
+        guild_id,
+        preset=draft.get("preset") or tuning.DEFAULT_PRESET,
+        dry_run=bool(draft.get("dry_run", tuning.DEFAULT_DRY_RUN)),
+        log_channel_id=draft.get("log_channel_id"),
+        admin_role_ids=list(draft.get("admin_role_ids") or []),
+        exempt_role_ids=list(draft.get("exempt_role_ids") or []),
+        quarantine_role_id=draft.get("quarantine_role_id"),
+    )
+
+
+# --------------------------------------------------------------------------- #
+# Step 1
+# --------------------------------------------------------------------------- #
+class Step1View(discord.ui.View):
+    def __init__(self, bot: DiscordBot, *, preset: str | None = None) -> None:
+        super().__init__(timeout=None)
+        self.bot = bot
+        for child in self.children:
+            if not isinstance(child, discord.ui.Button):
+                continue
+            if child.custom_id == "setup:preset:relaxed":
+                child.style = discord.ButtonStyle.success if preset == "relaxed" else discord.ButtonStyle.secondary
+            elif child.custom_id == "setup:preset:standard":
+                child.style = discord.ButtonStyle.primary if preset == "standard" else discord.ButtonStyle.secondary
+            elif child.custom_id == "setup:preset:strict":
+                child.style = discord.ButtonStyle.danger if preset == "strict" else discord.ButtonStyle.secondary
+            elif child.custom_id == "setup:preset:next":
+                child.disabled = preset is None
+
+    async def _apply_preset(self, interaction: discord.Interaction, preset: str) -> None:
+        if not await ensure_setup_operator(interaction):
+            return
+        session = await _load_session(interaction, self.bot)
+        if session is None:
+            return
+        session = await setup_sessions.update(self.bot.db, session.message_id, draft={"preset": preset})
+        draft = session.draft if session else {"preset": preset}
+        await interaction.response.edit_message(embed=step1_embed(draft), view=Step1View(self.bot, preset=preset))
+
+    @discord.ui.button(label="🟢 ゆるめ", style=discord.ButtonStyle.secondary, custom_id="setup:preset:relaxed", row=0)
+    async def preset_relaxed(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        await self._apply_preset(interaction, "relaxed")
+
+    @discord.ui.button(label="🟡 標準", style=discord.ButtonStyle.secondary, custom_id="setup:preset:standard", row=0)
+    async def preset_standard(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        await self._apply_preset(interaction, "standard")
+
+    @discord.ui.button(label="🔴 厳格", style=discord.ButtonStyle.secondary, custom_id="setup:preset:strict", row=0)
+    async def preset_strict(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        await self._apply_preset(interaction, "strict")
+
+    @discord.ui.button(
+        label="🧪 お試し監視を切り替え",
+        style=discord.ButtonStyle.secondary,
+        custom_id="setup:dryrun:toggle",
+        row=1,
+    )
+    async def toggle_dry_run(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        if not await ensure_setup_operator(interaction):
+            return
+        session = await _load_session(interaction, self.bot)
+        if session is None:
+            return
+        new_value = not bool(session.draft.get("dry_run", tuning.DEFAULT_DRY_RUN))
+        session = await setup_sessions.update(self.bot.db, session.message_id, draft={"dry_run": new_value})
+        draft = session.draft if session else {}
+        await interaction.response.edit_message(
+            embed=step1_embed(draft), view=Step1View(self.bot, preset=draft.get("preset"))
+        )
+
+    @discord.ui.button(label="次へ ▶", style=discord.ButtonStyle.primary, custom_id="setup:preset:next", row=1)
+    async def next_step(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        if not await ensure_setup_operator(interaction):
+            return
+        session = await _load_session(interaction, self.bot)
+        if session is None:
+            return
+        if not session.draft.get("preset"):
+            await interaction.response.send_message(
+                embed=error_embed("プリセットを選んでください", "3 つのプリセットから 1 つ選ぶと次へ進めます。"),
+                ephemeral=True,
+            )
+            return
+        session = await setup_sessions.update(self.bot.db, session.message_id, step="log")
+        draft = session.draft if session else {}
+        await interaction.response.edit_message(embed=step2_embed(draft), view=Step2View(self.bot))
+
+
+# --------------------------------------------------------------------------- #
+# Step 2
+# --------------------------------------------------------------------------- #
+class Step2View(discord.ui.View):
+    def __init__(self, bot: DiscordBot) -> None:
+        super().__init__(timeout=None)
+        self.bot = bot
+        self.log_select = discord.ui.ChannelSelect(
+            channel_types=[discord.ChannelType.text],
+            custom_id="setup:log:select",
+            placeholder="ログチャンネルを選択",
+            min_values=1,
+            max_values=1,
+            row=0,
+        )
+        self.log_select.callback = self._on_select
+        self.add_item(self.log_select)
+
+    async def _on_select(self, interaction: discord.Interaction) -> None:
+        if not await ensure_setup_operator(interaction):
+            return
+        session = await _load_session(interaction, self.bot)
+        if session is None:
+            return
+        channel_id = self.log_select.values[0].id
+        session = await setup_sessions.update(self.bot.db, session.message_id, draft={"log_channel_id": channel_id})
+        draft = session.draft if session else {}
+        channel = interaction.guild.get_channel(channel_id)
+        note = ""
+        if isinstance(channel, discord.TextChannel):
+            me = interaction.guild.me
+            perms = channel.permissions_for(me) if me else None
+            if perms and perms.send_messages and perms.embed_links:
+                note = "Bot はこのチャンネルへ投稿できます。"
+            else:
+                note = "⚠️ Bot に「メッセージ送信」「埋め込みリンク」権限がありません。"
+        embed = step2_embed(draft)
+        if note:
+            field(embed, "権限チェック", note, inline=False)
+        await interaction.response.edit_message(embed=embed, view=Step2View(self.bot))
+
+    @discord.ui.button(
+        label="✨ #mod-log を自動作成",
+        style=discord.ButtonStyle.success,
+        custom_id="setup:log:create",
+        row=1,
+    )
+    async def create_log(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        if not await ensure_setup_operator(interaction):
+            return
+        session = await _load_session(interaction, self.bot)
+        if session is None:
+            return
+        guild = interaction.guild
+        existing = discord.utils.get(guild.text_channels, name=tuning.MOD_LOG_CHANNEL_NAME)
+        if existing is not None:
+            channel = existing
+        else:
+            overwrites = {
+                guild.default_role: discord.PermissionOverwrite(view_channel=False),
+                guild.me: discord.PermissionOverwrite(view_channel=True, send_messages=True, embed_links=True),
+            }
+            channel = await guild.create_text_channel(tuning.MOD_LOG_CHANNEL_NAME, overwrites=overwrites)
+        session = await setup_sessions.update(self.bot.db, session.message_id, draft={"log_channel_id": channel.id})
+        draft = session.draft if session else {}
+        await interaction.response.edit_message(embed=step2_embed(draft), view=Step2View(self.bot))
+
+    @discord.ui.button(label="◀ 戻る", style=discord.ButtonStyle.secondary, custom_id="setup:log:back", row=2)
+    async def back(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        if not await ensure_setup_operator(interaction):
+            return
+        session = await _load_session(interaction, self.bot)
+        if session is None:
+            return
+        session = await setup_sessions.update(self.bot.db, session.message_id, step="preset")
+        draft = session.draft if session else {}
+        await interaction.response.edit_message(
+            embed=step1_embed(draft), view=Step1View(self.bot, preset=draft.get("preset"))
+        )
+
+    @discord.ui.button(label="次へ ▶", style=discord.ButtonStyle.primary, custom_id="setup:log:next", row=2)
+    async def next_step(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        if not await ensure_setup_operator(interaction):
+            return
+        session = await _load_session(interaction, self.bot)
+        if session is None:
+            return
+        if not session.draft.get("log_channel_id"):
+            await interaction.response.send_message(
+                embed=error_embed("ログチャンネルを選んでください", "セレクトか自動作成ボタンで設定してください。"),
+                ephemeral=True,
+            )
+            return
+        session = await setup_sessions.update(self.bot.db, session.message_id, step="roles")
+        draft = session.draft if session else {}
+        await interaction.response.edit_message(embed=step3_embed(draft), view=Step3View(self.bot))
+
+
+# --------------------------------------------------------------------------- #
+# Step 3
+# --------------------------------------------------------------------------- #
+class Step3View(discord.ui.View):
+    def __init__(self, bot: DiscordBot) -> None:
+        super().__init__(timeout=None)
+        self.bot = bot
+        self.admin_select = discord.ui.RoleSelect(
+            custom_id="setup:role:admin",
+            placeholder="管理者/Mod ロールを選択（複数可）",
+            min_values=1,
+            max_values=5,
+            row=0,
+        )
+        self.admin_select.callback = self._on_admin
+        self.add_item(self.admin_select)
+        self.exempt_select = discord.ui.RoleSelect(
+            custom_id="setup:role:exempt",
+            placeholder="除外ロールを選択（空でも可）",
+            min_values=0,
+            max_values=10,
+            row=1,
+        )
+        self.exempt_select.callback = self._on_exempt
+        self.add_item(self.exempt_select)
+
+    async def _on_admin(self, interaction: discord.Interaction) -> None:
+        if not await ensure_setup_operator(interaction):
+            return
+        session = await _load_session(interaction, self.bot)
+        if session is None:
+            return
+        role_ids = [role.id for role in self.admin_select.values]
+        session = await setup_sessions.update(self.bot.db, session.message_id, draft={"admin_role_ids": role_ids})
+        draft = session.draft if session else {}
+        await interaction.response.edit_message(embed=step3_embed(draft), view=Step3View(self.bot))
+
+    async def _on_exempt(self, interaction: discord.Interaction) -> None:
+        if not await ensure_setup_operator(interaction):
+            return
+        session = await _load_session(interaction, self.bot)
+        if session is None:
+            return
+        role_ids = [role.id for role in self.exempt_select.values]
+        session = await setup_sessions.update(self.bot.db, session.message_id, draft={"exempt_role_ids": role_ids})
+        draft = session.draft if session else {}
+        await interaction.response.edit_message(embed=step3_embed(draft), view=Step3View(self.bot))
+
+    @discord.ui.button(label="◀ 戻る", style=discord.ButtonStyle.secondary, custom_id="setup:roles:back", row=2)
+    async def back(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        if not await ensure_setup_operator(interaction):
+            return
+        session = await _load_session(interaction, self.bot)
+        if session is None:
+            return
+        session = await setup_sessions.update(self.bot.db, session.message_id, step="log")
+        draft = session.draft if session else {}
+        await interaction.response.edit_message(embed=step2_embed(draft), view=Step2View(self.bot))
+
+    @discord.ui.button(label="次へ ▶", style=discord.ButtonStyle.primary, custom_id="setup:roles:next", row=2)
+    async def next_step(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        if not await ensure_setup_operator(interaction):
+            return
+        session = await _load_session(interaction, self.bot)
+        if session is None:
+            return
+        if not session.draft.get("admin_role_ids"):
+            await interaction.response.send_message(
+                embed=error_embed("管理者/Mod ロールを選んでください", "少なくとも 1 つ選択してください。"),
+                ephemeral=True,
+            )
+            return
+        session = await setup_sessions.update(self.bot.db, session.message_id, step="quarantine")
+        draft = session.draft if session else {}
+        await interaction.response.edit_message(embed=step4_embed(draft), view=Step4View(self.bot))
+
+
+# --------------------------------------------------------------------------- #
+# Step 4
+# --------------------------------------------------------------------------- #
+class Step4View(discord.ui.View):
+    def __init__(self, bot: DiscordBot) -> None:
+        super().__init__(timeout=None)
+        self.bot = bot
+        self.quarantine_select = discord.ui.RoleSelect(
+            custom_id="setup:role:quarantine",
+            placeholder="隔離ロールを選択（任意）",
+            min_values=1,
+            max_values=1,
+            row=0,
+        )
+        self.quarantine_select.callback = self._on_select
+        self.add_item(self.quarantine_select)
+
+    async def _on_select(self, interaction: discord.Interaction) -> None:
+        if not await ensure_setup_operator(interaction):
+            return
+        session = await _load_session(interaction, self.bot)
+        if session is None:
+            return
+        role_id = self.quarantine_select.values[0].id
+        session = await setup_sessions.update(self.bot.db, session.message_id, draft={"quarantine_role_id": role_id})
+        draft = session.draft if session else {}
+        await interaction.response.edit_message(embed=step4_embed(draft), view=Step4View(self.bot))
+
+    @discord.ui.button(
+        label="🛡️ 隔離ロールを自動作成",
+        style=discord.ButtonStyle.success,
+        custom_id="setup:quarantine:create",
+        row=1,
+    )
+    async def create_role(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        if not await ensure_setup_operator(interaction):
+            return
+        session = await _load_session(interaction, self.bot)
+        if session is None:
+            return
+        guild = interaction.guild
+        existing = discord.utils.get(guild.roles, name=tuning.QUARANTINE_ROLE_NAME)
+        if existing is not None:
+            role = existing
+        else:
+            role = await guild.create_role(
+                name=tuning.QUARANTINE_ROLE_NAME,
+                permissions=discord.Permissions(send_messages=False, send_messages_in_threads=False),
+                reason="DiscordBot の /setup による隔離ロール作成",
+            )
+        session = await setup_sessions.update(self.bot.db, session.message_id, draft={"quarantine_role_id": role.id})
+        draft = session.draft if session else {}
+        await interaction.response.edit_message(embed=step4_embed(draft), view=Step4View(self.bot))
+
+    @discord.ui.button(label="◀ 戻る", style=discord.ButtonStyle.secondary, custom_id="setup:quarantine:back", row=2)
+    async def back(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        if not await ensure_setup_operator(interaction):
+            return
+        session = await _load_session(interaction, self.bot)
+        if session is None:
+            return
+        session = await setup_sessions.update(self.bot.db, session.message_id, step="roles")
+        draft = session.draft if session else {}
+        await interaction.response.edit_message(embed=step3_embed(draft), view=Step3View(self.bot))
+
+    @discord.ui.button(label="スキップ", style=discord.ButtonStyle.secondary, custom_id="setup:quarantine:skip", row=2)
+    async def skip(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        await self._finish(interaction, clear_quarantine=True)
+
+    @discord.ui.button(
+        label="完了する ✅", style=discord.ButtonStyle.success, custom_id="setup:quarantine:finish", row=2
+    )
+    async def finish(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        await self._finish(interaction, clear_quarantine=False)
+
+    async def _finish(self, interaction: discord.Interaction, *, clear_quarantine: bool) -> None:
+        if not await ensure_setup_operator(interaction):
+            return
+        session = await _load_session(interaction, self.bot)
+        if session is None:
+            return
+        draft = dict(session.draft)
+        if clear_quarantine:
+            draft["quarantine_role_id"] = None
+        settings = await _apply_draft(self.bot, interaction.guild.id, draft)
+        await setup_sessions.delete(self.bot.db, session.message_id)
+        await interaction.response.edit_message(embed=dashboard_embed(settings), view=DashboardView(self.bot))
+
+
+# --------------------------------------------------------------------------- #
+# 数値詳細 Modal
+# --------------------------------------------------------------------------- #
+class NumbersModal(discord.ui.Modal, title="数値詳細（暫定値の上書き）"):
+    def __init__(self, bot: DiscordBot, settings: GuildSettings) -> None:
+        super().__init__(timeout=None, custom_id="setup:numbers:modal")
+        self.bot = bot
+        overrides = settings.overrides or {}
+        weights = {**tuning.HEAT_WEIGHTS, **(overrides.get("weights") or {})}
+        thresholds = {
+            **{
+                stage: value * tuning.PRESET_MULTIPLIERS.get(settings.preset, 1.0)
+                for stage, value in tuning.STANDARD_THRESHOLDS.items()
+            },
+            **(overrides.get("thresholds") or {}),
+        }
+        self.decay = discord.ui.TextInput(
+            label="減衰量（Heat / 分）",
+            default=str(overrides.get("decay_per_minute", tuning.HEAT_DECAY_PER_MINUTE)),
+            required=True,
+        )
+        self.weight_input = discord.ui.TextInput(
+            label="配点（招待,@everyone,大量メンション,絵文字,リンク）",
+            default=",".join(str(weights.get(key, 0)) for key in _WEIGHT_KEYS),
+            required=True,
+        )
+        self.threshold_input = discord.ui.TextInput(
+            label="しきい値（削除,警告,タイムアウト,隔離,Kick,BAN）",
+            default=",".join(str(round(thresholds.get(key, 0), 2)) for key in _THRESHOLD_KEYS),
+            required=True,
+        )
+        self.add_item(self.decay)
+        self.add_item(self.weight_input)
+        self.add_item(self.threshold_input)
+
+    async def on_submit(self, interaction: discord.Interaction) -> None:
+        if not await ensure_setup_operator(interaction):
+            return
+        try:
+            decay = float(str(self.decay.value).strip())
+            weights = [float(part) for part in str(self.weight_input.value).split(",")]
+            thresholds = [float(part) for part in str(self.threshold_input.value).split(",")]
+            if len(weights) != len(_WEIGHT_KEYS) or len(thresholds) != len(_THRESHOLD_KEYS):
+                raise ValueError("個数が一致しません")
+        except ValueError:
+            await interaction.response.send_message(
+                embed=error_embed("数値の形式が正しくありません", "カンマ区切りの数値で入力してください。"),
+                ephemeral=True,
+            )
+            return
+        overrides = {
+            "decay_per_minute": decay,
+            "weights": dict(zip(_WEIGHT_KEYS, weights, strict=True)),
+            "thresholds": dict(zip(_THRESHOLD_KEYS, thresholds, strict=True)),
+        }
+        settings = await update_settings(self.bot.db, interaction.guild.id, overrides=overrides)
+        await interaction.response.edit_message(embed=dashboard_embed(settings), view=DashboardView(self.bot))
+
+
+# --------------------------------------------------------------------------- #
+# 完了ダッシュボード
+# --------------------------------------------------------------------------- #
+class DashboardView(discord.ui.View):
+    def __init__(self, bot: DiscordBot) -> None:
+        super().__init__(timeout=None)
+        self.bot = bot
+
+    @discord.ui.button(
+        label="⚙️ 数値詳細(Modal)", style=discord.ButtonStyle.primary, custom_id="setup:dashboard:numbers", row=0
+    )
+    async def numbers(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        if not await ensure_setup_operator(interaction):
+            return
+        settings = await get_settings(self.bot.db, interaction.guild.id)
+        await interaction.response.send_modal(NumbersModal(self.bot, settings))
+
+    @discord.ui.button(
+        label="💾 今すぐ構成バックアップ",
+        style=discord.ButtonStyle.success,
+        custom_id="setup:dashboard:backup",
+        row=0,
+    )
+    async def backup(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        if not await ensure_setup_operator(interaction):
+            return
+        snapshot_id = await create_snapshot(
+            self.bot.db, guild_id=interaction.guild.id, payload=snapshot_payload(interaction.guild)
+        )
+        await interaction.response.send_message(
+            embed=success_embed("構成バックアップを保存しました", f"スナップショット ID: `{snapshot_id}`"),
+            ephemeral=True,
+        )
+
+    @discord.ui.button(
+        label="プリセット変更", style=discord.ButtonStyle.secondary, custom_id="setup:dashboard:preset", row=1
+    )
+    async def edit_preset(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        await self._goto(interaction, "preset")
+
+    @discord.ui.button(label="ログCH変更", style=discord.ButtonStyle.secondary, custom_id="setup:dashboard:log", row=1)
+    async def edit_log(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        await self._goto(interaction, "log")
+
+    @discord.ui.button(
+        label="ロール変更", style=discord.ButtonStyle.secondary, custom_id="setup:dashboard:roles", row=2
+    )
+    async def edit_roles(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        await self._goto(interaction, "roles")
+
+    @discord.ui.button(
+        label="隔離ロール変更",
+        style=discord.ButtonStyle.secondary,
+        custom_id="setup:dashboard:quarantine",
+        row=2,
+    )
+    async def edit_quarantine(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        await self._goto(interaction, "quarantine")
+
+    @discord.ui.button(
+        label="🔁 最初からやり直す", style=discord.ButtonStyle.danger, custom_id="setup:dashboard:restart", row=3
+    )
+    async def restart(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        if not await ensure_setup_operator(interaction):
+            return
+        settings = await get_settings(self.bot.db, interaction.guild.id)
+        draft = _draft_from_settings(settings)
+        draft["preset"] = None
+        session = await _get_or_create_session(interaction, self.bot)
+        await setup_sessions.update(self.bot.db, session.message_id, step="preset", draft=draft)
+        await interaction.response.edit_message(embed=step1_embed(draft), view=Step1View(self.bot, preset=None))
+
+    async def _goto(self, interaction: discord.Interaction, step: str) -> None:
+        if not await ensure_setup_operator(interaction):
+            return
+        settings = await get_settings(self.bot.db, interaction.guild.id)
+        session = await _get_or_create_session(interaction, self.bot)
+        draft = {**_draft_from_settings(settings), **session.draft}
+        session = await setup_sessions.update(self.bot.db, session.message_id, step=step, draft=draft)
+        draft = session.draft if session else draft
+        if step == "preset":
+            embed, view = step1_embed(draft), Step1View(self.bot, preset=draft.get("preset"))
+        elif step == "log":
+            embed, view = step2_embed(draft), Step2View(self.bot)
+        elif step == "roles":
+            embed, view = step3_embed(draft), Step3View(self.bot)
+        else:
+            embed, view = step4_embed(draft), Step4View(self.bot)
+        await interaction.response.edit_message(embed=embed, view=view)
+
+
+# --------------------------------------------------------------------------- #
+# Cog
+# --------------------------------------------------------------------------- #
+class Setup(commands.Cog):
+    def __init__(self, bot: DiscordBot) -> None:
+        self.bot = bot
+
+    async def cog_load(self) -> None:
+        self.bot.add_view(Step1View(self.bot))
+        self.bot.add_view(Step2View(self.bot))
+        self.bot.add_view(Step3View(self.bot))
+        self.bot.add_view(Step4View(self.bot))
+        self.bot.add_view(DashboardView(self.bot))
+
+    async def cog_unload(self) -> None:
+        if not self.bot.db.connected:
+            return
+        try:
+            await setup_sessions.cleanup_old(self.bot.db)
+        except Exception:  # noqa: BLE001 - 終了処理を止めない
+            logger.exception("古いセットアップセッションの掃除に失敗しました")
+
+    @commands.hybrid_command(name="setup", description="日本語ウィザードで Bot を初期設定します。")
+    @commands.guild_only()
+    @commands.has_guild_permissions(manage_guild=True)
+    async def setup_command(self, ctx: commands.Context) -> None:
+        await ctx.defer()
+        configured = await has_settings(self.bot.db, ctx.guild.id)
+        settings = await get_settings(self.bot.db, ctx.guild.id)
+        if configured:
+            await ctx.send(embed=dashboard_embed(settings), view=DashboardView(self.bot))
+            return
+
+        draft: dict[str, Any] = {"dry_run": tuning.DEFAULT_DRY_RUN, "preset": None}
+        message = await ctx.send(embed=step1_embed(draft), view=Step1View(self.bot, preset=None))
+        await setup_sessions.create(
+            self.bot.db, message_id=message.id, guild_id=ctx.guild.id, step="preset", draft=draft
+        )
+
+
+async def setup(bot: DiscordBot) -> None:
+    await bot.add_cog(Setup(bot))

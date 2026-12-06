@@ -46,6 +46,20 @@ Copyright (c) 2026 yuushi-labs. All rights reserved.
 
 本リポジトリは公開されていますが、許可されているのは**コードの閲覧のみ**です。著作権者の事前の明示的な許可なく、利用・複製・改変・再配布・商用利用することを一切禁止します。詳細は [`LICENSE`](LICENSE) を参照してください。
 
+## セットアップ（クイックスタート）
+
+```bash
+python -m venv .venv && source .venv/bin/activate
+pip install -r requirements.txt
+cp .env.example .env   # DISCORD_TOKEN と必要なら DEV_GUILD_ID を設定
+python main.py
+```
+
+- 開発用のテスト: `pip install -r requirements-dev.txt && python -m pytest -q`
+- Lint / 整形: `python -m ruff check . && python -m ruff format --check .`
+- スラッシュコマンドは `DEV_GUILD_ID` を設定すると起動時に即時同期します（本番は `/sync`）。
+
 ## ステータス
 
-仕様策定中です。現時点ではリポジトリの土台（仕様書・開発ルール・ライセンス・Cogs / services カタログの雛形）のみで、Bot 本体の実装はまだ含まれていません。未決定事項は [`SPEC.md`](SPEC.md) の「未決定事項」を参照してください。
+第 1 弾（コア土台・オーナー Cog・`/setup` 日本語ウィザード・管理コマンド・Heat 式アンチスパム / JoinGate / `/panic` / Anti-Nuke・pytest 一式）を実装済みです。実装の詳細とコマンド一覧は [`cogs/README.md`](cogs/README.md)、サービスとテーブルの対応は [`services/README.md`](services/README.md) を参照してください。数値の暫定値は [`services/tuning.py`](services/tuning.py) に集約しており、SPEC 第 11 章の決定後に更新します。
+

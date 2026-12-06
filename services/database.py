@@ -1,0 +1,176 @@
+"""SQLite（WAL）への非同期アクセスをまとめる唯一の入口。
+
+Bot プロセスと将来の Web ダッシュボードが同じ `.db` を共有する前提のため、
+接続時に WAL・busy_timeout・foreign_keys を必ず設定する（SPEC 第 2 章）。
+"""
+
+from __future__ import annotations
+
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+from pathlib import Path
+
+import aiosqlite
+
+SCHEMA_VERSION = 1
+
+SCHEMA_V1 = """
+CREATE TABLE IF NOT EXISTS schema_version (
+    version INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS guild_settings (
+    guild_id           INTEGER PRIMARY KEY,
+    preset             TEXT    NOT NULL DEFAULT 'standard',
+    dry_run            INTEGER NOT NULL DEFAULT 1,
+    log_channel_id     INTEGER,
+    admin_role_ids     TEXT    NOT NULL DEFAULT '[]',
+    exempt_role_ids    TEXT    NOT NULL DEFAULT '[]',
+    quarantine_role_id INTEGER,
+    overrides          TEXT    NOT NULL DEFAULT '{}',
+    updated_at         TEXT    NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS heat_state (
+    guild_id   INTEGER NOT NULL,
+    user_id    INTEGER NOT NULL,
+    heat       REAL    NOT NULL DEFAULT 0,
+    updated_at TEXT    NOT NULL,
+    PRIMARY KEY (guild_id, user_id)
+);
+
+CREATE TABLE IF NOT EXISTS punishments (
+    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+    guild_id     INTEGER NOT NULL,
+    user_id      INTEGER NOT NULL,
+    moderator_id INTEGER,
+    action       TEXT    NOT NULL,
+    reason       TEXT,
+    expires_at   TEXT,
+    created_at   TEXT    NOT NULL,
+    message_id   INTEGER
+);
+CREATE INDEX IF NOT EXISTS idx_punishments_guild_user
+    ON punishments (guild_id, user_id, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS detections (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    guild_id    INTEGER NOT NULL,
+    user_id     INTEGER NOT NULL,
+    channel_id  INTEGER,
+    message_id  INTEGER,
+    rule        TEXT    NOT NULL,
+    heat        REAL    NOT NULL,
+    action      TEXT    NOT NULL,
+    dry_run     INTEGER NOT NULL DEFAULT 0,
+    created_at  TEXT    NOT NULL,
+    released_at TEXT,
+    released_by INTEGER
+);
+CREATE INDEX IF NOT EXISTS idx_detections_guild_user
+    ON detections (guild_id, user_id, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS setup_sessions (
+    message_id INTEGER PRIMARY KEY,
+    guild_id   INTEGER NOT NULL,
+    step       TEXT    NOT NULL,
+    draft      TEXT    NOT NULL DEFAULT '{}',
+    updated_at TEXT    NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS view_states (
+    message_id INTEGER PRIMARY KEY,
+    guild_id   INTEGER NOT NULL,
+    kind       TEXT    NOT NULL,
+    payload    TEXT    NOT NULL DEFAULT '{}',
+    updated_at TEXT    NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS backups (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    guild_id   INTEGER NOT NULL,
+    created_at TEXT    NOT NULL,
+    payload    TEXT    NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_backups_guild
+    ON backups (guild_id, created_at DESC);
+"""
+
+MIGRATIONS: tuple[tuple[int, str], ...] = ((1, SCHEMA_V1),)
+
+
+class Database:
+    """SQLite への非同期アクセスをまとめる唯一の入口。"""
+
+    def __init__(self, path: str | Path) -> None:
+        self.path = Path(path)
+        self._conn: aiosqlite.Connection | None = None
+
+    @property
+    def conn(self) -> aiosqlite.Connection:
+        if self._conn is None:
+            raise RuntimeError("Database.connect() を先に呼んでください。")
+        return self._conn
+
+    @property
+    def connected(self) -> bool:
+        return self._conn is not None
+
+    async def connect(self) -> None:
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        conn = await aiosqlite.connect(self.path)
+        conn.row_factory = aiosqlite.Row
+        await conn.execute("PRAGMA journal_mode=WAL;")
+        await conn.execute("PRAGMA busy_timeout=5000;")
+        await conn.execute("PRAGMA foreign_keys=ON;")
+        await conn.commit()
+        self._conn = conn
+        await self.migrate()
+
+    async def close(self) -> None:
+        if self._conn is not None:
+            await self._conn.close()
+            self._conn = None
+
+    async def migrate(self) -> None:
+        current = await self.schema_version()
+        for version, sql in MIGRATIONS:
+            if version <= current:
+                continue
+            await self.conn.executescript(sql)
+            await self.conn.execute("DELETE FROM schema_version")
+            await self.conn.execute("INSERT INTO schema_version (version) VALUES (?)", (version,))
+            await self.conn.commit()
+
+    async def schema_version(self) -> int:
+        await self.conn.execute("CREATE TABLE IF NOT EXISTS schema_version (version INTEGER NOT NULL)")
+        cursor = await self.conn.execute("SELECT version FROM schema_version LIMIT 1")
+        row = await cursor.fetchone()
+        await cursor.close()
+        return int(row["version"]) if row else 0
+
+    async def pragma(self, name: str) -> str:
+        """PRAGMA の値を文字列で返す（テスト・診断用）。"""
+        cursor = await self.conn.execute(f"PRAGMA {name};")
+        row = await cursor.fetchone()
+        await cursor.close()
+        return str(row[0]) if row else ""
+
+    async def backup_to(self, target: str | Path) -> Path:
+        """WAL 中の DB を一貫性のある 1 ファイルへ複製する（`VACUUM INTO`）。"""
+        target = Path(target)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        await self.conn.execute("VACUUM INTO ?", (str(target),))
+        await self.conn.commit()
+        return target
+
+    @asynccontextmanager
+    async def transaction(self) -> AsyncIterator[aiosqlite.Connection]:
+        conn = self.conn
+        try:
+            yield conn
+        except BaseException:
+            await conn.rollback()
+            raise
+        else:
+            await conn.commit()

@@ -2,7 +2,7 @@
 
 **このリポジトリの Cogs 構成をひと目で分かるようにするカタログです。**
 
-> **状態: 仕様策定中・雛形。** まだ Cog は実装されていません。現在の内容は「書き方の見本」であり、実装を追加したら同じコミット / PR 内でこのファイルを更新してください（[`../AGENTS.md`](../AGENTS.md) 第 2 章・厳守）。
+> 第 1 弾実装（コア土台・オーナー Cog・`/setup`・管理・荒らし対策）に合わせて更新済み。`cogs/` を変更したら、**同一コミット / PR 内で**このファイルを更新してください（[`../AGENTS.md`](../AGENTS.md) 第 2 章・厳守）。
 
 ## 目的
 
@@ -23,53 +23,186 @@
 
 | ファイルパス | 機能概要 | 所属コマンド（ハイブリッド・オーナー専用含む） | 永続View | 備考 |
 | --- | --- | --- | --- | --- |
-| *(未実装)* | — | — | — | 仕様策定中（機能仕様は [`../SPEC.md`](../SPEC.md) 第 9 章で決定済み） |
-| `cogs/setup.py`（例） | セットアップ: 日本語ウィザードと設定ダッシュボード | `/setup`（＝`.!setup`） | あり（ウィザードのプリセット / チャンネル / ロール選択、完了ダッシュボードの Button） | 例。Step 1〜4＋完了ダッシュボードの UI フローは SPEC 9.5 で決定。ロジックは `services/` に置く |
-| `cogs/admin.py`（例） | 管理: モデレーション・履歴・監査ログ・構成バックアップ | `/warn`, `/timeout`, `/kick`, `/ban`, `/unban`, `/purge`, `/slowmode`, `/lock`（＝`.!ban` `.!kick` 等でも動作） | あり（実行確認 Button・誤検知解除 Button） | 例。コマンド一覧は SPEC 9.2 で決定済み |
-| `cogs/antiraid.py`（例） | 荒らし対策: Heat 式アンチスパム・アンチレイド・アンチ Nuke | `/panic`, `/antiraid status`, `/antiraid config`（管理者専用） | あり（設定パネル・アラートの解除 Button） | 例。プリセット・検知項目は決定済み、しきい値の数値は未決定（SPEC 9.3・第 11 章） |
-| `cogs/owner.py`（例） | オーナー専用: Cog のロード / アンロード / リロード・同期 | `/cog load`, `/cog unload`, `/cog reload`, `/cog list`, `/sync`（`@commands.is_owner()`） | なし | 例。必須要件の Cog |
+| `cogs/ui.py` | 共通 UI ヘルパー（Embed ビルダー・権限チェック） | なし | なし | Cog ではない共通モジュール。Embed の色分け・切り詰め・`moderator_only` / `ensure_moderator` / `ensure_setup_operator` を提供 |
+| `cogs/owner.py` | オーナー専用: Cog のロード / アンロード / リロード・同期 | `/cog list` `/cog load` `/cog unload` `/cog reload` `/sync`（`@commands.is_owner()`） | なし | 依存: discord.py の extension API |
+| `cogs/help.py` | コマンド一覧を Embed で表示 | `/help` | なし | 既定 `help` は `help_command=None` で無効化済み |
+| `cogs/setup.py` | `/setup` 日本語ウィザード（Step 1〜4）と完了ダッシュボード | `/setup` | あり（ウィザード各ステップ・ダッシュボード・数値詳細 Modal） | 依存: `services/guild_settings`・`services/setup_sessions`・`services/backup` |
+| `cogs/admin.py` | 管理: モデレーション・履歴・監査ログ・構成バックアップ | `/warn` `/timeout` `/kick` `/ban` `/unban` `/purge` `/slowmode` `/lock` `/unlock` `/history` `/backup` | あり（BAN / Kick / purge / lock の確認 Button・理由 Modal） | 依存: `services/moderation`・`services/view_state`・`services/backup` |
+| `cogs/antiraid.py` | 荒らし対策: Heat 式アンチスパム・JoinGate・`/panic`・Anti-Nuke | `/panic on` `/panic off` `/antiraid status` | あり（検知ログの誤検知解除 Button・緊急ロックダウンパネル） | 依存: `services/heat`・`antispam`・`raid`・`antinuke`・`detections`・`view_state` |
 
-> 表の「例」行は書き方の見本です。実装したら、実際のファイル・コマンド・`custom_id` に置き換えてください。ファイル分割（どの機能をどのファイルにするか）は実装時に確定します。
+- すべてのユーザー向けコマンドはハイブリッド（`/`・`.!`・`@Bot`）で実装している。プレフィックスは **`.!` の 2 文字**。
+- `cogs/` には DB 操作・判定ロジックを書かず、`services/` の関数を呼ぶだけにしている。
 
 ---
 
-## Cog 詳細（テンプレート）
+## Cog 詳細
 
-各 Cog について、下の形式でセクションを 1 つずつ用意します。実装済みの Cog は `## cogs/xxx.py — 機能名` として追記し、未実装の見本は削除してください。
+## cogs/ui.py — 共通 UI ヘルパー
 
-```markdown
-## cogs/<ファイル名>.py — <機能名>
+- **機能概要**: Embed ビルダー（成功 = 緑 / 注意 = 黄 / エラー = 赤 / 情報 = 青）と切り詰め、権限チェックを提供する。Cog ではない。
+- **ロード方法**: 各 Cog が `from cogs.ui import ...` で利用する（Cog としてロードしない）。
+- **依存**: `services/guild_settings`（管理者/Mod ロール判定）、discord.py。
+- **コマンド / 永続 View**: なし。
 
-- **機能概要**: <この Cog が担う機能を 1〜3 行で>
-- **ロード方法**: 常時ロード / オーナーが手動ロード
-- **依存**: <他の Cog・DB テーブル・外部 API など。なければ「なし」>
+## cogs/owner.py — オーナー専用
+
+- **機能概要**: Cog の個別ロード・アンロード・リロードと、スラッシュコマンドの同期。
+- **ロード方法**: 常時ロード。
+- **依存**: discord.py の extension API、`services/database`（間接）。
 
 ### コマンド
 
 | コマンド | 種別 | 権限 | 説明 | 主な引数 |
 | --- | --- | --- | --- | --- |
-| `/example` | ハイブリッド（`/`・`.!`） | サーバー管理者 | <何をするか> | `target`（必須）, `reason`（任意） |
+| `/cog list` | ハイブリッド（`/`・`.!`） | Bot オーナー | ロード中の Cog 一覧を Embed で表示 | なし |
+| `/cog load` | ハイブリッド | Bot オーナー | 指定 Cog をロード | `name`（必須） |
+| `/cog unload` | ハイブリッド | Bot オーナー | 指定 Cog をアンロード | `name`（必須） |
+| `/cog reload` | ハイブリッド | Bot オーナー | 指定 Cog をリロード | `name`（必須） |
+| `/sync` | ハイブリッド | Bot オーナー | `DEV_GUILD_ID` があればギルド同期、続けてグローバル同期 | なし |
 
-- ハイブリッドなので、プレフィックス経由では `.!example` のようにも実行できる（`.!` の 2 文字がプレフィックス）。
+- 権限はすべて `@commands.is_owner()`。`has_permissions` では代替していない。
+
+### 永続 View
+
+なし。
+
+## cogs/help.py — ヘルプ
+
+- **機能概要**: ロード中のハイブリッドコマンドを Cog ごとに Embed で一覧表示する。
+- **ロード方法**: 常時ロード。
+- **依存**: なし。
+
+### コマンド
+
+| コマンド | 種別 | 権限 | 説明 | 主な引数 |
+| --- | --- | --- | --- | --- |
+| `/help` | ハイブリッド | 全員 | コマンド一覧を表示 | なし |
+
+### 永続 View
+
+なし。
+
+## cogs/setup.py — `/setup` ウィザード
+
+- **機能概要**: 1 つの Embed を編集して Step 1〜4 → 完了ダッシュボードへ進む日本語ウィザード。進行状態は `message.id` をキーに `setup_sessions` へ保存し、再起動後も続きから再開できる。2 回目以降はダッシュボードを直接表示する。
+- **ロード方法**: 常時ロード。`cog_load()` で全 View を `bot.add_view()` に登録する。
+- **依存**: `services/guild_settings`・`services/setup_sessions`・`services/backup`・`services/tuning`。
+
+### コマンド
+
+| コマンド | 種別 | 権限 | 説明 | 主な引数 |
+| --- | --- | --- | --- | --- |
+| `/setup` | ハイブリッド | サーバー管理（`manage_guild`） | 未設定ならウィザード、設定済みならダッシュボードを表示 | なし |
 
 ### 永続 View
 
 | `custom_id` | 種類 | 対象メッセージの持ち方 | 説明 |
 | --- | --- | --- | --- |
-| `example:confirm:execute` | Button | `message.id` から DB で状態を引く | 実行確認 |
+| `setup:preset:relaxed` | Button | `message.id` → `setup_sessions` | プリセット「ゆるめ」を選択 |
+| `setup:preset:standard` | Button | `message.id` → `setup_sessions` | プリセット「標準」を選択 |
+| `setup:preset:strict` | Button | `message.id` → `setup_sessions` | プリセット「厳格」を選択 |
+| `setup:dryrun:toggle` | Button | `message.id` → `setup_sessions` | ドライラン ON/OFF を切替 |
+| `setup:preset:next` | Button | `message.id` → `setup_sessions` | Step 1 → Step 2 |
+| `setup:log:select` | ChannelSelect | `message.id` → `setup_sessions` | ログチャンネルを選択（テキスト限定） |
+| `setup:log:create` | Button | `message.id` → `setup_sessions` | `#mod-log` を自動作成して設定 |
+| `setup:log:back` | Button | `message.id` → `setup_sessions` | Step 2 → Step 1 |
+| `setup:log:next` | Button | `message.id` → `setup_sessions` | Step 2 → Step 3 |
+| `setup:role:admin` | RoleSelect | `message.id` → `setup_sessions` | 管理者/Mod ロールを選択 |
+| `setup:role:exempt` | RoleSelect | `message.id` → `setup_sessions` | 除外ロールを選択（空可） |
+| `setup:roles:back` | Button | `message.id` → `setup_sessions` | Step 3 → Step 2 |
+| `setup:roles:next` | Button | `message.id` → `setup_sessions` | Step 3 → Step 4 |
+| `setup:role:quarantine` | RoleSelect | `message.id` → `setup_sessions` | 隔離ロールを選択（任意） |
+| `setup:quarantine:create` | Button | `message.id` → `setup_sessions` | 隔離ロールを自動作成 |
+| `setup:quarantine:back` | Button | `message.id` → `setup_sessions` | Step 4 → Step 3 |
+| `setup:quarantine:skip` | Button | `message.id` → `setup_sessions` | 隔離ロールをスキップして完了 |
+| `setup:quarantine:finish` | Button | `message.id` → `setup_sessions` | 設定を保存してダッシュボードへ |
+| `setup:dashboard:numbers` | Button | なし（都度取得） | 数値詳細 Modal を開く |
+| `setup:dashboard:backup` | Button | なし | 構成スナップショットを即時保存 |
+| `setup:dashboard:preset` | Button | `message.id` → `setup_sessions` | プリセット変更（Step 1 を再表示） |
+| `setup:dashboard:log` | Button | `message.id` → `setup_sessions` | ログ CH 変更（Step 2 を再表示） |
+| `setup:dashboard:roles` | Button | `message.id` → `setup_sessions` | ロール変更（Step 3 を再表示） |
+| `setup:dashboard:quarantine` | Button | `message.id` → `setup_sessions` | 隔離ロール変更（Step 4 を再表示） |
+| `setup:dashboard:restart` | Button | `message.id` → `setup_sessions` | 最初からやり直す |
+| `setup:numbers:modal` | Modal（永続ではない） | なし | Heat 配点・減衰・しきい値の上書き |
 
-- 永続 View がない場合は「なし」と明記する。
+- ウィザード／ダッシュボードの Button・Select は押下のたびに `ensure_setup_operator`（`manage_guild` 以上）で権限を検証する。
+
+## cogs/admin.py — 管理
+
+- **機能概要**: モデレーション（警告・タイムアウト・キック・BAN・BAN 解除・一括削除・低速モード・ロック）、履歴照会、監査ログ（メッセージ削除/編集・参加/退出・チャンネル/ロール変更）、構成バックアップ。
+- **ロード方法**: 常時ロード。`cog_load()` で確認 View を `bot.add_view()` に登録する。
+- **依存**: `services/moderation`・`services/view_state`・`services/backup`・`services/guild_settings`・`services/tuning`。
+
+### コマンド
+
+| コマンド | 種別 | 権限 | 説明 | 主な引数 |
+| --- | --- | --- | --- | --- |
+| `/warn` | ハイブリッド | 管理者/Mod ロール or `manage_guild`/`administrator` | 警告を記録し本人へ DM 通知 | `member`（必須）, `reason`（任意） |
+| `/timeout` | ハイブリッド | 管理者/Mod ロール＋Bot `moderate_members` | タイムアウトを付与（28 日上限にクランプ） | `member`（必須）, `minutes`（必須）, `reason`（任意） |
+| `/kick` | ハイブリッド | `kick_members`＋Bot 権限 | 確認 Button 付きキック | `member`（必須）, `reason`（任意） |
+| `/ban` | ハイブリッド | `ban_members`＋Bot 権限 | 確認 Button 付き BAN | `member`（必須）, `reason`（任意） |
+| `/unban` | ハイブリッド | `ban_members`＋Bot 権限 | BAN 解除 | `user`（必須）, `reason`（任意） |
+| `/purge` | ハイブリッド | `manage_messages`＋Bot 権限 | 確認 Button 付き一括削除（最大 100 件） | `count`（必須）, `member`（任意） |
+| `/slowmode` | ハイブリッド | `manage_channels`＋Bot 権限 | 低速モード設定（0〜21600 秒） | `seconds`（必須）, `channel`（任意） |
+| `/lock` | ハイブリッド | `manage_channels`＋Bot 権限 | 確認 Button 付きロック | `channel`（任意） |
+| `/unlock` | ハイブリッド | `manage_channels`＋Bot 権限 | ロック解除 | `channel`（任意） |
+| `/history` | ハイブリッド | 管理者/Mod ロール or `manage_guild`/`administrator` | メンバーの処罰履歴を表示 | `member`（必須） |
+| `/backup` | ハイブリッド | `manage_guild` | チャンネル・ロール・権限のスナップショットを保存 | なし |
+
+- 破壊的操作は確認 Button を出し、理由は Modal でも入力できる。実行時は `ensure_moderator` で権限を再検証する。
+
+### 永続 View
+
+| `custom_id` | 種類 | 対象メッセージの持ち方 | 説明 |
+| --- | --- | --- | --- |
+| `admin:ban:execute` | Button | `message.id` → `view_states`（kind `ban_confirm`） | BAN を実行 |
+| `admin:ban:reason` | Button | `message.id` → `view_states` | 理由入力 Modal を開く |
+| `admin:ban:cancel` | Button | `message.id` → `view_states` | BAN をキャンセル |
+| `admin:kick:execute` | Button | `message.id` → `view_states`（kind `kick_confirm`） | キックを実行 |
+| `admin:kick:reason` | Button | `message.id` → `view_states` | 理由入力 Modal を開く |
+| `admin:kick:cancel` | Button | `message.id` → `view_states` | キックをキャンセル |
+| `admin:purge:execute` | Button | `message.id` → `view_states`（kind `purge_confirm`） | 一括削除を実行 |
+| `admin:purge:cancel` | Button | `message.id` → `view_states` | 一括削除をキャンセル |
+| `admin:lock:execute` | Button | `message.id` → `view_states`（kind `lock_confirm`） | ロックを実行 |
+| `admin:lock:cancel` | Button | `message.id` → `view_states` | ロックをキャンセル |
+| `admin:reason:modal` | Modal（永続ではない） | `message.id` をインスタンスで保持 | BAN / キックの理由入力 |
 
 ### 備考
 
-- <既知の制約、未決定事項、関連 Issue / PR など>
-```
+- 監査ログの出力先は `/setup` Step 2 で設定した `log_channel_id` と共通。未設定なら何も送らない。
+
+## cogs/antiraid.py — 荒らし対策
+
+- **機能概要**: Heat 式アンチスパム（連投・類似文・大量メンション・絵文字過多・招待/リンク）、JoinGate（新規アカウント・アイコン未設定・不審名）、`/panic` 緊急ロックダウン、Anti-Nuke（監査ログ検知→権限剥奪→オーナー DM）。
+- **ロード方法**: 常時ロード。`cog_load()` で検知ログ解除 Button と緊急ロックダウンパネルを `bot.add_view()` に登録する。
+- **依存**: `services/heat`・`services/antispam`・`services/raid`・`services/antinuke`・`services/detections`・`services/view_state`・`services/moderation`・`services/guild_settings`・`services/tuning`。
+
+### コマンド
+
+| コマンド | 種別 | 権限 | 説明 | 主な引数 |
+| --- | --- | --- | --- | --- |
+| `/panic on` | ハイブリッド | `manage_guild`＋Bot `manage_channels` | 全テキストチャンネルで `@everyone` の送信を停止 | なし |
+| `/panic off` | ハイブリッド | `manage_guild`＋Bot `manage_channels` | ロックダウンを解除して権限を復元 | なし |
+| `/antiraid status` | ハイブリッド | 管理者/Mod ロール or `manage_guild`/`administrator` | 設定と最近の検知を表示 | なし |
+
+### 永続 View
+
+| `custom_id` | 種類 | 対象メッセージの持ち方 | 説明 |
+| --- | --- | --- | --- |
+| `antiraid:alert:release` | Button | `message.id` → `view_states`（kind `detection_alert`） | 誤検知として解除（タイムアウト・隔離ロールを外し、`released_at` を一度だけ記録） |
+| `antiraid:panic:off` | Button | `message.id` → `view_states`（kind `panic_panel`） | 緊急ロックダウンを解除 |
+
+### 備考
+
+- ドライラン中は検知・スコア計算・記録のみ行い、実際の処罰（削除・タイムアウト・隔離・Kick・BAN・権限剥奪）は行わない。
+- Anti-Nuke は検知時にオーナーへ DM（失敗時はログチャンネル）で通知する。
+- 連投・類似文の判定履歴はプロセス内メモリで保持する（永続 View の状態ではない）。
 
 ---
 
 ## 命名・衝突防止メモ
 
-- 永続 View の `custom_id` は `機能:操作[:識別子]` の形式を基本とする（例: `moderation:ban:confirm`、`antiraid:panel:refresh`、`antiraid:alert:release`（誤検知解除）、`setup:preset:standard`、`setup:dashboard:backup`）。命名規則の最終確定は [`../SPEC.md`](../SPEC.md) の未決定事項に含まれる。
+- 永続 View の `custom_id` は `機能:操作[:識別子]` の形式（英小文字・アンダースコアのみ、動的な値や数字は埋め込まない）。ステップごとに別 ID を割り当て、`custom_id` の重複を防いでいる。
 - Cog から DB やコアロジックを直接触らず、`services/` の関数を呼ぶ（[`../AGENTS.md`](../AGENTS.md) 第 1 章。[`../services/README.md`](../services/README.md)）。
-- 同じ `custom_id` を 2 か所で使うと、後から登録した View が優先され、ボタンが意図しない動作になる。追加前にこのカタログで重複を確認する。
+- 同じ `custom_id` を 2 か所で使うと、後から登録した View が優先され、ボタンが意図しない動作になる。`tests/test_structure.py` が重複・命名・カタログ記載を機械的に検査する。
 - 永続 Button の状態（対象ユーザー・実行した処置・解除済みかどうかなど）は `message.id` をキーに SQLite から引く（[`../SPEC.md`](../SPEC.md) 第 6 章）。

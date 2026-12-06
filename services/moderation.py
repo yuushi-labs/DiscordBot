@@ -1,0 +1,130 @@
+"""警告・処罰履歴の記録と照会。"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
+
+from services import tuning
+from services.database import Database
+
+ACTION_WARN = "warn"
+ACTION_TIMEOUT = "timeout"
+ACTION_KICK = "kick"
+ACTION_BAN = "ban"
+ACTION_UNBAN = "unban"
+ACTION_PURGE = "purge"
+ACTION_LOCK = "lock"
+ACTION_UNLOCK = "unlock"
+ACTION_SLOWMODE = "slowmode"
+ACTION_QUARANTINE = "quarantine"
+ACTION_ANTINUKE = "antinuke"
+
+ACTION_LABELS: dict[str, str] = {
+    ACTION_WARN: "警告",
+    ACTION_TIMEOUT: "タイムアウト",
+    ACTION_KICK: "キック",
+    ACTION_BAN: "BAN",
+    ACTION_UNBAN: "BAN 解除",
+    ACTION_PURGE: "一括削除",
+    ACTION_LOCK: "ロック",
+    ACTION_UNLOCK: "ロック解除",
+    ACTION_SLOWMODE: "低速モード",
+    ACTION_QUARANTINE: "隔離",
+    ACTION_ANTINUKE: "Anti-Nuke",
+}
+
+MAX_TIMEOUT_SECONDS = tuning.MAX_TIMEOUT_DAYS * 24 * 60 * 60
+
+
+@dataclass(slots=True)
+class Punishment:
+    id: int
+    guild_id: int
+    user_id: int
+    moderator_id: int | None
+    action: str
+    reason: str | None
+    expires_at: str | None
+    created_at: str
+    message_id: int | None
+
+
+def _now() -> str:
+    return datetime.now(UTC).isoformat()
+
+
+def clamp_timeout_seconds(seconds: float) -> int:
+    """Discord のタイムアウト上限（28 日）に丸める。"""
+    return max(0, min(int(seconds), MAX_TIMEOUT_SECONDS))
+
+
+def clamp_timeout_minutes(minutes: float) -> int:
+    return clamp_timeout_seconds(minutes * 60) // 60
+
+
+def expiry_after(seconds: float, *, now: datetime | None = None) -> str:
+    now = now or datetime.now(UTC)
+    return (now + timedelta(seconds=clamp_timeout_seconds(seconds))).isoformat()
+
+
+async def record(
+    db: Database,
+    *,
+    guild_id: int,
+    user_id: int,
+    moderator_id: int | None,
+    action: str,
+    reason: str | None = None,
+    expires_at: str | None = None,
+    message_id: int | None = None,
+) -> int:
+    cursor = await db.conn.execute(
+        """
+        INSERT INTO punishments
+            (guild_id, user_id, moderator_id, action, reason, expires_at, created_at, message_id)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        """,
+        (guild_id, user_id, moderator_id, action, reason, expires_at, _now(), message_id),
+    )
+    await db.conn.commit()
+    return int(cursor.lastrowid or 0)
+
+
+def _row(row) -> Punishment:
+    return Punishment(
+        id=int(row["id"]),
+        guild_id=int(row["guild_id"]),
+        user_id=int(row["user_id"]),
+        moderator_id=int(row["moderator_id"]) if row["moderator_id"] is not None else None,
+        action=str(row["action"]),
+        reason=row["reason"],
+        expires_at=row["expires_at"],
+        created_at=str(row["created_at"]),
+        message_id=int(row["message_id"]) if row["message_id"] is not None else None,
+    )
+
+
+async def history_for_user(db: Database, guild_id: int, user_id: int, *, limit: int = 10) -> list[Punishment]:
+    cursor = await db.conn.execute(
+        """
+        SELECT * FROM punishments
+        WHERE guild_id = ? AND user_id = ?
+        ORDER BY created_at DESC, id DESC
+        LIMIT ?
+        """,
+        (guild_id, user_id, limit),
+    )
+    rows = await cursor.fetchall()
+    await cursor.close()
+    return [_row(row) for row in rows]
+
+
+async def recent(db: Database, guild_id: int, *, limit: int = 20) -> list[Punishment]:
+    cursor = await db.conn.execute(
+        "SELECT * FROM punishments WHERE guild_id = ? ORDER BY created_at DESC, id DESC LIMIT ?",
+        (guild_id, limit),
+    )
+    rows = await cursor.fetchall()
+    await cursor.close()
+    return [_row(row) for row in rows]

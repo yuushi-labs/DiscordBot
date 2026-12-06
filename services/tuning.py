@@ -1,0 +1,79 @@
+"""第 1 弾の暫定数値を 1 か所に集約する。
+
+SPEC 第 11 章 #1（プリセットの具体的な数値）・#13（隔離ロール）などは未決定。
+決定が下りるまではここだけを直せばよいようにし、PR で決定を求める。
+**数値は暫定であり、決定ではない。**
+"""
+
+from __future__ import annotations
+
+from typing import Final
+
+# --- Heat（アンチスパム）---------------------------------------------------
+# 検知シグナル 1 件あたりの配点。
+HEAT_WEIGHTS: Final[dict[str, float]] = {
+    "invite": 5.0,  # 他サーバーの招待リンク
+    "everyone": 4.0,  # @everyone / @here
+    "mass_mention": 3.0,  # 大量メンション
+    "similar": 3.0,  # 類似文の連投
+    "rapid": 2.0,  # 連投
+    "emoji": 2.0,  # 絵文字・スタンプの過多
+    "link": 1.0,  # 通常リンク
+}
+
+# 1 分あたりの減衰量。
+HEAT_DECAY_PER_MINUTE: Final[float] = 1.0
+
+# 標準プリセットの段階しきい値（この値以上でその段階に進む）。
+STANDARD_THRESHOLDS: Final[dict[str, float]] = {
+    "delete": 4.0,
+    "warn": 7.0,
+    "timeout": 12.0,
+    "quarantine": 18.0,
+    "kick": 26.0,
+    "ban": 34.0,
+}
+
+# ゆるめ / 厳格は標準のしきい値にこの倍率をかける（大きいほど検知しにくい）。
+PRESET_MULTIPLIERS: Final[dict[str, float]] = {
+    "relaxed": 1.5,
+    "standard": 1.0,
+    "strict": 0.65,
+}
+
+DEFAULT_PRESET: Final[str] = "standard"
+DEFAULT_DRY_RUN: Final[bool] = True  # 導入直後は誤検知確認を優先（SPEC 11 #3 暫定）
+
+# --- スパム判定のしきい値 --------------------------------------------------
+MASS_MENTION_THRESHOLD: Final[int] = 5
+EMOJI_THRESHOLD: Final[int] = 8
+RAPID_WINDOW_SECONDS: Final[int] = 8
+RAPID_COUNT_THRESHOLD: Final[int] = 5
+SIMILARITY_RATIO: Final[float] = 0.9
+RECENT_HISTORY: Final[int] = 8
+
+# --- 段階的処置のパラメータ ------------------------------------------------
+STAGE_ORDER: Final[tuple[str, ...]] = ("delete", "warn", "timeout", "quarantine", "kick", "ban")
+TIMEOUT_MINUTES: Final[int] = 10  # timeout 段階で付与する長さ
+MAX_TIMEOUT_DAYS: Final[int] = 28  # Discord のタイムアウト上限
+PURGE_MAX: Final[int] = 100  # /purge の 1 回上限
+
+# --- アンチレイド（JoinGate / JoinRaid）------------------------------------
+RAID_JOIN_WINDOW_SECONDS: Final[int] = 10
+RAID_JOIN_THRESHOLD: Final[int] = 8
+JOIN_MIN_ACCOUNT_AGE_DAYS: Final[int] = 3
+JOIN_REQUIRE_AVATAR: Final[bool] = True
+SUSPICIOUS_NAME_PATTERNS: Final[tuple[str, ...]] = ("discord.gg/", "discord.com/invite", "http://", "https://")
+
+# --- アンチ Nuke ------------------------------------------------------------
+ANTINUKE_WINDOW_SECONDS: Final[int] = 10
+ANTINUKE_CHANNEL_DELETE_THRESHOLD: Final[int] = 3
+ANTINUKE_ROLE_DELETE_THRESHOLD: Final[int] = 3
+ANTINUKE_BAN_THRESHOLD: Final[int] = 5
+ANTINUKE_KICK_THRESHOLD: Final[int] = 5
+ANTINUKE_ADMIN_GRANT_THRESHOLD: Final[int] = 1
+
+# --- 運用 ------------------------------------------------------------------
+MOD_LOG_CHANNEL_NAME: Final[str] = "mod-log"
+QUARANTINE_ROLE_NAME: Final[str] = "隔離"
+SETUP_SESSION_TTL_HOURS: Final[int] = 24
