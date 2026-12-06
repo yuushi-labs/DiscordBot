@@ -24,7 +24,7 @@
 | ファイルパス | 機能概要 | 所属コマンド（ハイブリッド・オーナー専用含む） | 永続View | 備考 |
 | --- | --- | --- | --- | --- |
 | *(未実装)* | — | — | — | 仕様策定中（機能仕様は [`../SPEC.md`](../SPEC.md) 第 9 章で決定済み） |
-| `cogs/setup.py`（例） | セットアップ: 日本語ウィザードとプリセット選択 | `/setup`（＝`.!setup`） | あり（プリセット選択・設定パネルの Button） | 例。プリセットは ゆるめ / 標準 / 厳格（SPEC 9.1・9.4） |
+| `cogs/setup.py`（例） | セットアップ: 日本語ウィザードと設定ダッシュボード | `/setup`（＝`.!setup`） | あり（ウィザードのプリセット / チャンネル / ロール選択、完了ダッシュボードの Button） | 例。Step 1〜4＋完了ダッシュボードの UI フローは SPEC 9.5 で決定。ロジックは `services/` に置く |
 | `cogs/admin.py`（例） | 管理: モデレーション・履歴・監査ログ・構成バックアップ | `/warn`, `/timeout`, `/kick`, `/ban`, `/unban`, `/purge`, `/slowmode`, `/lock`（＝`.!ban` `.!kick` 等でも動作） | あり（実行確認 Button・誤検知解除 Button） | 例。コマンド一覧は SPEC 9.2 で決定済み |
 | `cogs/antiraid.py`（例） | 荒らし対策: Heat 式アンチスパム・アンチレイド・アンチ Nuke | `/panic`, `/antiraid status`, `/antiraid config`（管理者専用） | あり（設定パネル・アラートの解除 Button） | 例。プリセット・検知項目は決定済み、しきい値の数値は未決定（SPEC 9.3・第 11 章） |
 | `cogs/owner.py`（例） | オーナー専用: Cog のロード / アンロード / リロード・同期 | `/cog load`, `/cog unload`, `/cog reload`, `/cog list`, `/sync`（`@commands.is_owner()`） | なし | 例。必須要件の Cog |
@@ -69,6 +69,7 @@
 
 ## 命名・衝突防止メモ
 
-- 永続 View の `custom_id` は `機能:操作[:識別子]` の形式を基本とする（例: `moderation:ban:confirm`、`antiraid:panel:refresh`、`antiraid:alert:release`（誤検知解除））。命名規則の最終確定は [`../SPEC.md`](../SPEC.md) の未決定事項に含まれる。
+- 永続 View の `custom_id` は `機能:操作[:識別子]` の形式を基本とする（例: `moderation:ban:confirm`、`antiraid:panel:refresh`、`antiraid:alert:release`（誤検知解除）、`setup:preset:standard`、`setup:dashboard:backup`）。命名規則の最終確定は [`../SPEC.md`](../SPEC.md) の未決定事項に含まれる。
+- Cog から DB やコアロジックを直接触らず、`services/` の関数を呼ぶ（[`../AGENTS.md`](../AGENTS.md) 第 1 章。[`../services/README.md`](../services/README.md)）。
 - 同じ `custom_id` を 2 か所で使うと、後から登録した View が優先され、ボタンが意図しない動作になる。追加前にこのカタログで重複を確認する。
 - 永続 Button の状態（対象ユーザー・実行した処置・解除済みかどうかなど）は `message.id` をキーに SQLite から引く（[`../SPEC.md`](../SPEC.md) 第 6 章）。

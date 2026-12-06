@@ -9,13 +9,19 @@
 
 1. [`SPEC.md`](SPEC.md) — 決定事項と未決定事項
 2. [`cogs/README.md`](cogs/README.md) — 現在の Cogs 構成とコマンド所属
-3. 本ファイル
+3. `services/` — ビジネスロジック・DB 操作層（実装済みのサービスがあれば `services/README.md` も）
+4. 本ファイル
 
 ---
 
 ## 1. アーキテクチャ方針の遵守
 
 - **機能は `cogs/` 配下の Cog として実装する。** `main.py` に機能ロジックを書かない（起動・Cog 列挙・`setup_hook()` のみ）。
+- **ロジックと DB 操作は `services/` 層へ分離する（Web ダッシュボードを見据えた必須ルール）。**
+  - `cogs/` に置くのは Discord 側の「見せ方と操作」だけにする：コマンド定義（`hybrid_command` / `hybrid_group`）、`View` / `Button` / `Select` / `Modal`、Embed の組み立て、押した人の権限チェック。
+  - **DB 操作やコアロジックを `cogs/` 内に直接書かない。** 判定・処置・設定の読み書き・履歴/統計の取得は `services/` に実装し、Cog からはそれを呼ぶ。将来の Web ダッシュボード（`web/`）からも同じ `services/` を再利用するため、`services/` には discord.py の UI（`discord.Interaction` を受け取る処理・Embed 生成）を持ち込まない。
+  - 新規のテーブル・まとまったビジネスロジックを追加するときは、対応するサービスを `services/` に作り、`cogs/README.md` の「依存」欄から参照する。
+  - SQLite 接続では `PRAGMA journal_mode=WAL;` と `PRAGMA busy_timeout=5000;` を設定し、Bot と将来の Web ダッシュボードが同じ `.db` を同時に読み書きしても壊れないようにする（[`SPEC.md`](SPEC.md) 第 2 章・第 11 章 #5）。
 - **ハイブリッドコマンド必須。** ユーザー向けコマンドは `hybrid_command` / `hybrid_group` で実装し、`/`・`.!` のすべてで動作すること。`app_commands.command` だけの実装は不可。
   - プレフィックスは **`.!` の 2 文字**（ドット＋エクスクラメーションマーク）。`.ban` / `!ban` のような 1 文字プレフィックスは受け付けない。Bot 側は `commands.when_mentioned_or(".!")` で設定する。
 - **UI は `Embed` + `Button` + `Modal` を活用する。** 結果・状態・エラーは Embed で返す。破壊的操作は確認 Button、自由入力は Modal。
@@ -83,6 +89,7 @@ class Moderation(commands.Cog):
   - ファイルを削除 → 一覧表の行と詳細セクションを削除（履歴は Git に残る）
 - `cogs/README.md` とコードの不一致を見つけたら、コードを直すのではなくまず実装に合わせて README を直し、その差分を同じ PR に含める。
 - 「あとで README を更新する」は禁止。同期されていない PR はマージしない。
+- `services/` 配下のサービスを追加・変更・削除したときも、同じコミット / PR 内で `services/README.md`（サービスとテーブルの対応）を更新すること。
 
 ---
 
@@ -117,6 +124,8 @@ class Moderation(commands.Cog):
 ## 5. やってはいけないこと
 
 - `SPEC.md` の決定事項を、相談なく変更する（変更するときは SPEC.md と `cogs/README.md` を同じ PR で更新する）
+- `cogs/` の中に DB 操作・コアロジックを直接書く（`services/` 層へ分離する。第 1 章）
+- `services/` に Discord の UI（`discord.Interaction` 前提の処理・Embed 生成・View）を持ち込む（将来の Web ダッシュボードから再利用できなくなる）
 - 秘密情報のコミット、`.env` の追加
 - `cogs/README.md` を更新しないままの Cog 変更
 - プレフィックスコマンド専用（`commands.command` のみ）の実装
@@ -143,4 +152,6 @@ class Moderation(commands.Cog):
 - [ ] 権限チェック（`is_owner` / `has_permissions` / ハンドラ内検証）がある
 - [ ] 秘密情報のハードコードがない
 - [ ] `cogs/README.md` を同じコミットで更新した
+- [ ] DB 操作・コアロジックは `cogs/` ではなく `services/` に置いた（`services/README.md` も更新した）
+- [ ] SQLite 接続で WAL モード（`PRAGMA journal_mode=WAL;`）と `busy_timeout` を設定した
 - [ ] 型ヒント・日本語の説明・logging を整えた
