@@ -12,6 +12,7 @@ venv/
 env/
 .env
 .env.*
+!.env.example
 
 # === Discord Bot / 実行時データ ===
 *.db

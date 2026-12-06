@@ -1,0 +1,923 @@
+"""荒らし対策: Heat 式アンチスパム・アンチレイド（JoinGate / `/panic`）・Anti-Nuke。"""
+
+from __future__ import annotations
+
+import logging
+import time
+from collections import defaultdict, deque
+from datetime import UTC, datetime, timedelta
+from typing import TYPE_CHECKING, Any
+
+import discord
+from discord.ext import commands
+
+from cogs.ui import (
+    ensure_action,
+    ensure_moderator,
+    error_embed,
+    field,
+    info_embed,
+    member_is_moderator,
+    moderator_only,
+    success_embed,
+    warning_embed,
+)
+from services import antinuke, antispam, detections, heat, lockdown, moderation, raid, tuning, view_state
+from services.guild_settings import GuildSettings, get_settings
+
+if TYPE_CHECKING:
+    from main import DiscordBot
+
+logger = logging.getLogger(__name__)
+
+_AUDIT_ACTIONS = {
+    discord.AuditLogAction.channel_delete: "channel_delete",
+    discord.AuditLogAction.channel_create: "channel_create",
+    discord.AuditLogAction.role_delete: "role_delete",
+    discord.AuditLogAction.role_create: "role_create",
+    discord.AuditLogAction.ban: "ban",
+    discord.AuditLogAction.kick: "kick",
+}
+
+_STAGE_LABELS = {
+    heat.Stage.DELETE: "削除",
+    heat.Stage.WARN: "警告",
+    heat.Stage.TIMEOUT: "タイムアウト",
+    heat.Stage.QUARANTINE: "隔離",
+    heat.Stage.KICK: "キック",
+    heat.Stage.BAN: "BAN",
+}
+
+
+def _alert_embed(
+    member: discord.Member,
+    *,
+    rule: str,
+    total_heat: float,
+    stage: str,
+    dry_run: bool,
+    detail: str = "",
+    action_result: str = "",
+) -> discord.Embed:
+    title = "🚨 荒らし検知（お試し監視）" if dry_run else "🚨 荒らし検知"
+    if dry_run:
+        action = "処罰せずログのみ（本番ならこの段階を実行）"
+    elif action_result:
+        action = action_result
+    else:
+        action = f"処置: `{stage}`"
+    embed = warning_embed(title, f"対象: {member.mention}（{member}）")
+    field(embed, "検知項目", rule, inline=True)
+    field(embed, "Heat", f"{total_heat:.1f}", inline=True)
+    field(embed, "段階", stage, inline=True)
+    if detail:
+        field(embed, "詳細", detail, inline=False)
+    field(embed, "動作", action, inline=False)
+    return embed
+
+
+async def _restore_channels(guild: discord.Guild, previous: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+    """保存済みの送信権限だけを戻す。復元できなかったチャンネルは残して返す。"""
+    restored = 0
+    remaining: dict[str, Any] = {}
+    for channel_id, value in previous.items():
+        channel = guild.get_channel(int(channel_id))
+        if channel is None:
+            # ロックダウン中に削除されたチャンネルは復元対象から外す（残すと解除が終わらない）。
+            logger.info("削除済みのチャンネルを復元対象から除外します channel=%s", channel_id)
+            continue
+        if not isinstance(channel, discord.TextChannel):
+            remaining[channel_id] = value
+            continue
+        try:
+            # 既存の上書きを残し、send_messages だけを変更前の値へ戻す。
+            overwrite = channel.overwrites_for(guild.default_role)
+            overwrite.send_messages = value
+            await channel.set_permissions(guild.default_role, overwrite=overwrite, reason="緊急ロックダウン解除")
+            restored += 1
+        except discord.NotFound:
+            # 取得後に削除された場合も、復元できないだけで解除の完了を妨げない。
+            logger.info("削除済みのチャンネルを復元対象から除外します channel=%s", channel_id)
+        except discord.HTTPException:
+            logger.warning("チャンネル権限の復元に失敗しました channel=%s", channel_id)
+            remaining[channel_id] = value
+    return restored, remaining
+
+
+def _permission_map(permissions: discord.Permissions) -> dict[str, bool]:
+    return {name: bool(getattr(permissions, name, False)) for name in antinuke.DANGEROUS_PERMISSION_NAMES}
+
+
+def _diff_map(diff: Any) -> dict[str, bool]:
+    return {name: bool(getattr(diff, name, False)) for name in antinuke.DANGEROUS_PERMISSION_NAMES}
+
+
+async def _release_lockdown(bot: DiscordBot, guild: discord.Guild) -> tuple[int, dict[str, Any], bool, int | None]:
+    """ロックダウンを解除する（ギルド単位で排他し、世代を照合して復旧情報を消す）。
+
+    パネルのボタンと `/panic off` が同時に走っても、古い解除が新しいロックダウンの
+    復旧情報を消さないよう、取得した `started_at` の行だけを `finish()` で更新する。
+    戻り値は (復元件数, 復元できなかったチャンネル, 完了したか, パネルのメッセージ ID)。
+    """
+    async with lockdown.guild_lock(guild.id):
+        active = await lockdown.get_active(bot.db, guild.id)
+        if active is None:
+            return 0, {}, False, None
+        restored, remaining = await _restore_channels(guild, active.previous)
+        finished = await lockdown.finish(bot.db, guild.id, remaining=remaining, started_at=active.started_at)
+        return restored, remaining, finished, active.panel_message_id
+
+
+class DetectionReleaseView(discord.ui.View):
+    def __init__(self, cog: AntiRaid) -> None:
+        super().__init__(timeout=None)
+        self.cog = cog
+        self.bot = cog.bot
+
+    @discord.ui.button(
+        label="誤検知として解除", style=discord.ButtonStyle.secondary, custom_id="antiraid:alert:release"
+    )
+    async def release(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        if not await ensure_moderator(interaction):
+            return
+        state = await view_state.get(self.bot.db, interaction.message.id)
+        if state is None or state.kind != "detection_alert":
+            await interaction.response.send_message(
+                embed=error_embed("解除できません", "この検知ログの情報が見つかりません。"), ephemeral=True
+            )
+            return
+        detection_id = int(state.payload["detection_id"])
+        user_id = int(state.payload["user_id"])
+        await interaction.response.defer()
+
+        member = interaction.guild.get_member(user_id)
+        failures: list[str] = []
+        if member is not None:
+            settings = await get_settings(self.bot.db, interaction.guild.id)
+            if member.is_timed_out():
+                try:
+                    await member.timeout(None, reason=f"誤検知のため解除（{interaction.user.id}）")
+                except discord.HTTPException:
+                    failures.append("タイムアウトの解除")
+            role_id = settings.quarantine_role_id
+            if role_id and member.get_role(role_id) is not None:
+                role = interaction.guild.get_role(role_id)
+                if role is not None:
+                    try:
+                        await member.remove_roles(role, reason="誤検知のため解除")
+                    except discord.HTTPException:
+                        failures.append("隔離ロールの解除")
+
+        if failures:
+            # 解除しきれなかった処置を残したまま、再試行できる状態にする。
+            await interaction.edit_original_response(
+                embed=error_embed(
+                    "解除しきれませんでした",
+                    "次の処置を解除できませんでした: "
+                    + "、".join(failures)
+                    + "\n権限を確認して、もう一度ボタンを押してください。",
+                )
+            )
+            return
+
+        released = await detections.mark_released(self.bot.db, detection_id, interaction.user.id)
+        if not released:
+            await interaction.edit_original_response(
+                embed=info_embed("解除済みです", "この検知はすでに解除されています。")
+            )
+            return
+
+        # 解除後も Heat が残ると通知なしに再処置されるため、Heat をリセットして段階の重複判定も消す。
+        await heat.reset_heat(self.bot.db, interaction.guild.id, user_id)
+        self.cog.forget_stage(interaction.guild.id, user_id)
+
+        await view_state.delete(self.bot.db, interaction.message.id)
+        await interaction.edit_original_response(
+            embed=success_embed("誤検知として解除しました", f"対象: <@{user_id}> の処置を解除しました。"),
+            view=None,
+        )
+
+
+class PanicPanelView(discord.ui.View):
+    def __init__(self, bot: DiscordBot) -> None:
+        super().__init__(timeout=None)
+        self.bot = bot
+
+    @discord.ui.button(
+        label="緊急ロックダウンを解除", style=discord.ButtonStyle.success, custom_id="antiraid:panic:off"
+    )
+    async def release(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        if not await ensure_action(interaction, "manage_guild", action_label="緊急ロックダウン解除"):
+            return
+        await interaction.response.defer()
+        restored, remaining, finished, _panel_message_id = await _release_lockdown(self.bot, interaction.guild)
+        if finished is False:
+            await interaction.edit_original_response(
+                embed=info_embed(
+                    "解除できませんでした",
+                    "ロックダウンは解除済みか、新しいロックダウンが始まっています。`/antiraid status` で確認してください。",
+                )
+            )
+            return
+        if remaining:
+            await interaction.edit_original_response(
+                embed=error_embed(
+                    "一部のチャンネルを復元できませんでした",
+                    f"{restored} 件を復元し、{len(remaining)} 件は失敗しました。もう一度押すと残りを再試行します。",
+                )
+            )
+            return
+        await view_state.delete(self.bot.db, interaction.message.id)
+        await interaction.edit_original_response(
+            embed=success_embed("ロックダウンを解除しました", f"{restored} 件のチャンネルを復元しました。"),
+            view=None,
+        )
+
+
+class PanicConfirmView(discord.ui.View):
+    """全チャンネルをロックする前に出す確認パネル（永続）。"""
+
+    def __init__(self, bot: DiscordBot) -> None:
+        super().__init__(timeout=None)
+        self.bot = bot
+
+    @discord.ui.button(label="ロックダウンを開始", style=discord.ButtonStyle.danger, custom_id="antiraid:panic:confirm")
+    async def confirm(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        if not await ensure_action(interaction, "manage_guild", action_label="緊急ロックダウン"):
+            return
+        # 状態を確保する前に defer する（defer の失敗で `executing` が残らないように）。
+        try:
+            await interaction.response.defer()
+        except discord.HTTPException:
+            logger.warning("緊急ロックダウンの応答に失敗しました")
+            return
+        state = await view_state.claim(self.bot.db, interaction.message.id, "panic_confirm")
+        if state is None:
+            await interaction.followup.send(
+                embed=error_embed("この確認は操作済みです", "すでに開始または中止されています。"), ephemeral=True
+            )
+            return
+        guild = interaction.guild
+        view_state.mark_active(self.bot.db, interaction.message.id)
+        try:
+            # 開始（元の権限の取得 → 変更）を解除と排他する。解除中に開始すると、
+            # 復旧情報が消えた後に残りのチャンネルをロックしてしまうため。
+            async with lockdown.guild_lock(guild.id):
+                if await lockdown.get_active(self.bot.db, guild.id) is not None:
+                    await interaction.edit_original_response(
+                        embed=info_embed("すでにロックダウン中です", "解除してからやり直してください。"), view=None
+                    )
+                    await view_state.delete(self.bot.db, interaction.message.id)
+                    return
+
+                # 対象のチャンネルは一度だけ取得し、復旧情報と実際にロックする対象を一致させる。
+                channels = list(guild.text_channels)
+                previous: dict[str, Any] = {}
+                for channel in channels:
+                    previous[str(channel.id)] = channel.overwrites_for(guild.default_role).send_messages
+                if await lockdown.begin(self.bot.db, guild.id, previous) is None:
+                    await interaction.edit_original_response(
+                        embed=info_embed("すでにロックダウン中です", "解除してからやり直してください。"), view=None
+                    )
+                    await view_state.delete(self.bot.db, interaction.message.id)
+                    return
+
+                locked = 0
+                for channel in channels:
+                    try:
+                        overwrite = channel.overwrites_for(guild.default_role)
+                        overwrite.send_messages = False
+                        await channel.set_permissions(
+                            guild.default_role, overwrite=overwrite, reason="緊急ロックダウン"
+                        )
+                        locked += 1
+                    except discord.HTTPException:
+                        logger.warning("チャンネルのロックに失敗しました channel=%s", channel.id)
+        finally:
+            view_state.unmark_active(self.bot.db, interaction.message.id)
+
+        embed = error_embed(
+            "🚨 緊急ロックダウンを開始しました",
+            f"{locked} / {len(previous)} 件のテキストチャンネルで `@everyone` の送信を停止しました。\n"
+            "解除するには下のボタンか `/panic off` を使います。",
+        )
+        message = await interaction.followup.send(embed=embed, view=PanicPanelView(self.bot))
+        await view_state.save(
+            self.bot.db,
+            message_id=message.id,
+            guild_id=guild.id,
+            kind="panic_panel",
+            payload={"channels": previous},
+        )
+        await lockdown.set_panel_message(self.bot.db, guild.id, message.id)
+        await moderation.record(
+            self.bot.db,
+            guild_id=guild.id,
+            user_id=0,
+            moderator_id=interaction.user.id,
+            action=moderation.ACTION_LOCK,
+            reason="緊急ロックダウン",
+        )
+        await view_state.delete(self.bot.db, interaction.message.id)
+        await interaction.edit_original_response(
+            embed=success_embed("ロックダウンを開始しました", f"{locked} 件のチャンネルをロックしました。")
+        )
+
+    @discord.ui.button(label="中止", style=discord.ButtonStyle.secondary, custom_id="antiraid:panic:abort")
+    async def abort(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        if not await ensure_action(interaction, "manage_guild", action_label="緊急ロックダウン"):
+            return
+        if interaction.message is None or not await view_state.claim(
+            self.bot.db, interaction.message.id, "panic_confirm", status="canceled"
+        ):
+            await interaction.response.send_message(
+                embed=error_embed("この確認は操作済みです", "すでに開始または中止されています。"), ephemeral=True
+            )
+            return
+        await view_state.delete(self.bot.db, interaction.message.id)
+        await interaction.response.edit_message(
+            embed=info_embed("中止しました", "チャンネルはロックしていません。"), view=None
+        )
+
+
+class AntiRaid(commands.Cog):
+    def __init__(self, bot: DiscordBot) -> None:
+        self.bot = bot
+        self._recent: dict[tuple[int, int], deque[tuple[float, str]]] = defaultdict(
+            lambda: deque(maxlen=tuning.RECENT_HISTORY + 2)
+        )
+        self._last_stage: dict[tuple[int, int], str] = {}
+        self._joins: dict[int, deque[float]] = defaultdict(deque)
+        self._audit_counts: dict[tuple[int, int, str], deque[float]] = defaultdict(deque)
+        self._audit_cooldown: dict[tuple[int, int, str], float] = {}
+        self._invite_cache: dict[int, tuple[float, set[str]]] = {}
+        self._views: list[discord.ui.View] = []
+
+    async def cog_load(self) -> None:
+        # 再起動前に実行中のまま残った確認（結果不明）を `interrupted` へ移し、
+        # 二重処置せずに「結果を確認してください」と案内できるようにする。
+        moved = await view_state.recover_interrupted(self.bot.db)
+        if moved:
+            logger.info("中断した確認を %s 件復旧しました", moved)
+        self._views = [DetectionReleaseView(self), PanicPanelView(self.bot), PanicConfirmView(self.bot)]
+        for view in self._views:
+            self.bot.add_view(view)
+
+    async def cog_unload(self) -> None:
+        for view in self._views:
+            view.stop()
+        self._views.clear()
+
+    def forget_stage(self, guild_id: int, user_id: int) -> None:
+        self._last_stage.pop((guild_id, user_id), None)
+
+    # -- 共通 ---------------------------------------------------------------
+    async def _send_alert(
+        self,
+        guild: discord.Guild,
+        settings: GuildSettings,
+        embed: discord.Embed,
+        payload: dict[str, Any],
+    ) -> None:
+        if settings.log_channel_id is None:
+            return
+        channel = guild.get_channel(settings.log_channel_id)
+        if not isinstance(channel, discord.TextChannel):
+            return
+        try:
+            message = await channel.send(embed=embed, view=DetectionReleaseView(self))
+        except discord.HTTPException:
+            logger.warning("検知ログの送信に失敗しました guild=%s", guild.id)
+            return
+        await view_state.save(
+            self.bot.db,
+            message_id=message.id,
+            guild_id=guild.id,
+            kind="detection_alert",
+            payload=payload,
+        )
+
+    async def _own_invite_codes(self, guild: discord.Guild) -> set[str]:
+        """自サーバーの招待コード（5 分キャッシュ）。取得できなければ空集合。"""
+        cached = self._invite_cache.get(guild.id)
+        now = time.monotonic()
+        if cached is not None and now - cached[0] < 300:
+            return cached[1]
+        codes: set[str] = set()
+        if guild.vanity_url_code:
+            codes.add(guild.vanity_url_code)
+        try:
+            for invite in await guild.invites():
+                codes.add(invite.code)
+        except discord.HTTPException:
+            logger.debug("招待一覧を取得できませんでした guild=%s", guild.id)
+        self._invite_cache[guild.id] = (now, codes)
+        return codes
+
+    async def _quarantine(self, member: discord.Member, settings: GuildSettings) -> None:
+        guild = member.guild
+        role_id = settings.quarantine_role_id
+        if role_id:
+            role = guild.get_role(role_id)
+            if role is not None:
+                # ロールを付けるだけでは既存チャンネルで投稿できてしまうため、各チャンネルに拒否上書きを入れる。
+                for channel in guild.text_channels:
+                    try:
+                        overwrite = channel.overwrites_for(role)
+                        for name in tuning.QUARANTINE_DENY_PERMISSIONS:
+                            setattr(overwrite, name, False)
+                        await channel.set_permissions(role, overwrite=overwrite, reason="荒らし対策: 隔離")
+                    except discord.HTTPException:
+                        logger.warning("隔離の権限上書きに失敗しました channel=%s", channel.id)
+                await member.add_roles(role, reason="荒らし対策: 隔離")
+                return
+        await member.timeout(
+            timedelta(minutes=tuning.TIMEOUT_MINUTES), reason="荒らし対策: 隔離（ロール未設定のためタイムアウト）"
+        )
+
+    async def _apply_action(
+        self, message: discord.Message, member: discord.Member, settings: GuildSettings, stage: heat.Stage
+    ) -> bool:
+        """段階的処置を実行し、成功したかを返す（成功した処置は履歴にも残す）。"""
+        deleted = True
+        try:
+            await message.delete()
+        except discord.NotFound:
+            deleted = True  # すでに削除済みなら目的は達成している
+        except discord.HTTPException:
+            deleted = False
+            logger.warning("スパムメッセージを削除できませんでした message=%s", message.id)
+
+        if stage is heat.Stage.DELETE:
+            # 削除できなかったのに「削除で処置した」と記録・通知しない。
+            return deleted
+
+        reason = f"荒らし対策: {_STAGE_LABELS.get(stage, stage)}"
+        expires_at = None
+        try:
+            if stage is heat.Stage.WARN:
+                await message.channel.send(
+                    embed=warning_embed(
+                        "警告", f"{member.mention} スパム行為を検知しました。繰り返すと処置が強くなります。"
+                    )
+                )
+            elif stage is heat.Stage.TIMEOUT:
+                await member.timeout(timedelta(minutes=tuning.TIMEOUT_MINUTES), reason=reason)
+                expires_at = moderation.expiry_after(tuning.TIMEOUT_MINUTES * 60)
+            elif stage is heat.Stage.QUARANTINE:
+                await self._quarantine(member, settings)
+            elif stage is heat.Stage.KICK:
+                await member.kick(reason=reason)
+            elif stage is heat.Stage.BAN:
+                await member.ban(reason=reason)
+        except discord.HTTPException:
+            logger.warning("段階的処置に失敗しました user=%s stage=%s", member.id, stage)
+            return False
+
+        action = {
+            heat.Stage.WARN: moderation.ACTION_WARN,
+            heat.Stage.TIMEOUT: moderation.ACTION_TIMEOUT,
+            heat.Stage.QUARANTINE: moderation.ACTION_QUARANTINE,
+            heat.Stage.KICK: moderation.ACTION_KICK,
+            heat.Stage.BAN: moderation.ACTION_BAN,
+        }.get(stage)
+        if action is not None:
+            await moderation.record(
+                self.bot.db,
+                guild_id=message.guild.id,
+                user_id=member.id,
+                moderator_id=None,
+                action=action,
+                reason=reason,
+                expires_at=expires_at,
+                message_id=message.id,
+            )
+        return True
+
+    # -- アンチスパム -------------------------------------------------------
+    @commands.Cog.listener()
+    async def on_message(self, message: discord.Message) -> None:
+        if message.guild is None or message.author.bot:
+            return
+        if not isinstance(message.author, discord.Member):
+            return
+        settings = await get_settings(self.bot.db, message.guild.id)
+        exempt = set(settings.exempt_role_ids)
+        if exempt and any(role.id in exempt for role in message.author.roles):
+            return
+        if member_is_moderator(message.author, settings):
+            return
+
+        key = (message.guild.id, message.author.id)
+        history = self._recent[key]
+        now = time.monotonic()
+        signals = antispam.detect_signals(
+            message.content,
+            mention_count=len(message.mentions) + len(message.role_mentions),
+            everyone=message.mention_everyone,
+            own_invite_codes=await self._own_invite_codes(message.guild),
+        )
+        rapid = antispam.detect_rapid([stamp for stamp, _ in history] + [now], now)
+        if rapid is not None:
+            signals.append(rapid)
+        similar = antispam.detect_similar([content for _, content in history], message.content)
+        if similar is not None:
+            signals.append(similar)
+        history.append((now, message.content))
+
+        if not signals:
+            return
+
+        weights = heat.weights_for(settings.overrides)
+        total_heat, stage = await heat.register_violation(
+            self.bot.db,
+            message.guild.id,
+            message.author.id,
+            antispam.total_weight(signals, weights),
+            preset=settings.preset,
+            overrides=settings.overrides,
+        )
+        if stage is heat.Stage.NONE:
+            self._last_stage.pop(key, None)
+            return
+
+        # 初回違反で BAN まで飛ばないよう、過去の処置履歴を確認して安全側に丸める。
+        prior = await moderation.enforced_actions(self.bot.db, message.guild.id, message.author.id)
+        stage = heat.effective_stage(stage, prior)
+        # 隔離ロール未設定のサーバーではタイムアウトまでに留める（SPEC 9.5 Step 4）。
+        stage = heat.cap_stage(stage, quarantine_available=bool(settings.quarantine_role_id))
+
+        action = str(stage)
+        applied = True
+        if not settings.dry_run:
+            applied = await self._apply_action(message, message.author, settings, stage)
+        if not applied:
+            action = "failed"
+
+        detection_id = await detections.record(
+            self.bot.db,
+            guild_id=message.guild.id,
+            user_id=message.author.id,
+            rule=antispam.combine_rule(signals),
+            heat=total_heat,
+            action=action,
+            dry_run=settings.dry_run,
+            channel_id=message.channel.id,
+            message_id=message.id,
+        )
+
+        previous_stage = self._last_stage.get(key)
+        self._last_stage[key] = action
+        if previous_stage == action:
+            return
+        embed = _alert_embed(
+            message.author,
+            rule=antispam.combine_rule(signals),
+            total_heat=total_heat,
+            stage=str(stage),
+            dry_run=settings.dry_run,
+            detail=" / ".join(signal.detail for signal in signals if signal.detail),
+            action_result="" if applied else "処置に失敗しました（未処置）",
+        )
+        await self._send_alert(
+            message.guild,
+            settings,
+            embed,
+            {
+                "detection_id": detection_id,
+                "user_id": message.author.id,
+                "stage": action,
+                "channel_id": message.channel.id,
+            },
+        )
+
+    # -- アンチレイド -------------------------------------------------------
+    @commands.Cog.listener()
+    async def on_member_join(self, member: discord.Member) -> None:
+        if member.bot:
+            return
+        settings = await get_settings(self.bot.db, member.guild.id)
+        exempt = set(settings.exempt_role_ids)
+        if exempt and any(role.id in exempt for role in member.roles):
+            return
+        now = time.monotonic()
+        joins = self._joins[member.guild.id]
+        joins.append(now)
+        while joins and now - joins[0] > tuning.RAID_JOIN_WINDOW_SECONDS:
+            joins.popleft()
+
+        is_raid = raid.is_raid(list(joins), now)
+        age_days = (datetime.now(UTC) - member.created_at).total_seconds() / 86400
+        reasons = raid.join_gate_reasons(age_days, member.avatar is not None, str(member))
+        if not is_raid and not reasons:
+            return
+        # 設定取得中に自動ロールが付与された場合も、判定前に除外する。
+        exempt = set(settings.exempt_role_ids)
+        if exempt and any(role.id in exempt for role in member.roles):
+            return
+
+        rule = "raid" if is_raid else "join_gate"
+        action = "quarantine" if settings.quarantine_role_id else "timeout"
+        applied = True
+        history_action: str | None = None
+        expires_at: str | None = None
+        if not settings.dry_run:
+            try:
+                if settings.quarantine_role_id:
+                    await self._quarantine(member, settings)
+                    history_action = moderation.ACTION_QUARANTINE
+                else:
+                    await member.timeout(
+                        timedelta(minutes=tuning.TIMEOUT_MINUTES), reason="JoinGate: 新規/不審アカウント"
+                    )
+                    history_action = moderation.ACTION_TIMEOUT
+                    expires_at = moderation.expiry_after(tuning.TIMEOUT_MINUTES * 60)
+            except discord.HTTPException:
+                logger.warning("JoinGate の処置に失敗しました user=%s", member.id)
+                applied = False
+            else:
+                # 成功した自動処置だけを処罰履歴へ残す。
+                if history_action is not None:
+                    await moderation.record(
+                        self.bot.db,
+                        guild_id=member.guild.id,
+                        user_id=member.id,
+                        moderator_id=None,
+                        action=history_action,
+                        reason="JoinGate: レイド参加" if rule == "raid" else "JoinGate: 新規/不審アカウント",
+                        expires_at=expires_at,
+                    )
+
+        detection_id = await detections.record(
+            self.bot.db,
+            guild_id=member.guild.id,
+            user_id=member.id,
+            rule=rule,
+            heat=0.0,
+            action=action if applied else "failed",
+            dry_run=settings.dry_run,
+            channel_id=settings.log_channel_id,
+        )
+        embed = warning_embed(
+            "🚨 参加ゲート検知（お試し監視）" if settings.dry_run else "🚨 参加ゲート検知",
+            f"対象: {member.mention}（{member}）",
+        )
+        field(embed, "判定", "参加急増（レイド）" if is_raid else "不審なアカウント", inline=False)
+        field(embed, "理由", "\n".join(reasons) or "短時間の参加急増", inline=False)
+        field(
+            embed,
+            "動作",
+            "処罰せずログのみ"
+            if settings.dry_run
+            else (f"処置: `{action}`" if applied else "処置に失敗しました（未処置）"),
+            inline=False,
+        )
+        await self._send_alert(
+            member.guild,
+            settings,
+            embed,
+            {"detection_id": detection_id, "user_id": member.id, "stage": action if applied else "failed"},
+        )
+
+    # -- アンチ Nuke --------------------------------------------------------
+    def _admin_granted(self, entry: discord.AuditLogEntry, guild: discord.Guild) -> bool:
+        if entry.action is not discord.AuditLogAction.member_role_update:
+            return False
+        before = {role.id for role in (entry.before.roles or [])} if entry.before else set()
+        after = {role.id for role in (entry.after.roles or [])} if entry.after else set()
+        for role_id in after - before:
+            role = guild.get_role(role_id)
+            if role is not None and role.permissions.administrator:
+                return True
+        return False
+
+    def _audit_action(self, entry: discord.AuditLogEntry, guild: discord.Guild) -> str | None:
+        action = _AUDIT_ACTIONS.get(entry.action)
+        if action is not None:
+            return action
+        if entry.action is discord.AuditLogAction.member_role_update and self._admin_granted(entry, guild):
+            return "admin_grant"
+        if entry.action is discord.AuditLogAction.role_update:
+            # ロール名だけの変更では差分に `permissions` が無い（discord.py は変更分だけを入れる）。
+            # 権限の変更がある場合だけ、管理者権限の付与を「管理者付与」として検知する。
+            before_permissions = getattr(entry.before, "permissions", None) if entry.before else None
+            after_permissions = getattr(entry.after, "permissions", None) if entry.after else None
+            if (
+                before_permissions is not None
+                and after_permissions is not None
+                and antinuke.role_update_adds_administrator(_diff_map(before_permissions), _diff_map(after_permissions))
+            ):
+                return "admin_grant"
+        return None
+
+    @commands.Cog.listener()
+    async def on_audit_log_entry_create(self, entry: discord.AuditLogEntry) -> None:
+        if entry.guild is None or entry.user_id is None:
+            return
+        if self.bot.user is not None and entry.user_id == self.bot.user.id:
+            return
+        guild = entry.guild
+        member = guild.get_member(entry.user_id)
+        settings = await get_settings(self.bot.db, guild.id)
+        if member is not None:
+            exempt = set(settings.exempt_role_ids)
+            if exempt and any(role.id in exempt for role in member.roles):
+                return
+
+        action = self._audit_action(entry, guild)
+        if action is None or not antinuke.is_dangerous(action):
+            return
+
+        key = (guild.id, entry.user_id, action)
+        now = time.monotonic()
+        if now - self._audit_cooldown.get(key, 0.0) < 60:
+            return
+        stamps = self._audit_counts[key]
+        stamps.append(now)
+        while stamps and now - stamps[0] > tuning.ANTINUKE_WINDOW_SECONDS:
+            stamps.popleft()
+        triggered, count = antinuke.should_trigger(action, list(stamps), now, tuning.ANTINUKE_WINDOW_SECONDS)
+        if not triggered:
+            return
+        self._audit_cooldown[key] = now
+        stamps.clear()
+
+        action_taken = "dry_run"
+        role_stripped = False
+        timed_out = False
+        if not settings.dry_run and member is None:
+            action_taken = "failed"
+        if not settings.dry_run and member is not None:
+            try:
+                safe_roles = [
+                    role
+                    for role in member.roles
+                    if role.is_default() or antinuke.is_safe_role(_permission_map(role.permissions))
+                ]
+                await member.edit(roles=safe_roles, reason=f"Anti-Nuke: {action}")
+                role_stripped = True
+            except discord.HTTPException:
+                logger.warning("Anti-Nuke の権限剥奪に失敗しました user=%s", entry.user_id)
+            if role_stripped:
+                try:
+                    await member.timeout(timedelta(days=tuning.MAX_TIMEOUT_DAYS), reason=f"Anti-Nuke: {action}")
+                    timed_out = True
+                except discord.HTTPException:
+                    logger.warning("Anti-Nuke のタイムアウトに失敗しました user=%s", entry.user_id)
+            action_taken = antinuke.action_result(role_stripped=role_stripped, timed_out=timed_out)
+
+        await detections.record(
+            self.bot.db,
+            guild_id=guild.id,
+            user_id=entry.user_id,
+            rule=f"antinuke:{action}",
+            heat=float(count),
+            action=action_taken,
+            dry_run=settings.dry_run,
+            channel_id=settings.log_channel_id,
+        )
+        if not settings.dry_run and role_stripped:
+            # 実際に処置できたときだけ処罰履歴へ残す（ドライラン・失敗は残さない）。
+            await moderation.record(
+                self.bot.db,
+                guild_id=guild.id,
+                user_id=entry.user_id,
+                moderator_id=None,
+                action=moderation.ACTION_ANTINUKE,
+                reason=f"Anti-Nuke: {action}（{antinuke.describe_action_result(action_taken)}）",
+            )
+
+        embed = error_embed(
+            "🚨 Anti-Nuke 検知",
+            f"実行者: <@{entry.user_id}>\n操作: `{action}`（{tuning.ANTINUKE_WINDOW_SECONDS} 秒以内に {count} 回）\n"
+            f"動作: {antinuke.describe_action_result(action_taken)}",
+        )
+        await self._notify_owner(embed)
+        if settings.log_channel_id is not None:
+            channel = guild.get_channel(settings.log_channel_id)
+            if isinstance(channel, discord.TextChannel):
+                try:
+                    await channel.send(embed=embed)
+                except discord.HTTPException:
+                    logger.warning("Anti-Nuke ログの送信に失敗しました guild=%s", guild.id)
+
+    async def _notify_owner(self, embed: discord.Embed) -> None:
+        try:
+            application = self.bot.application or await self.bot.application_info()
+            owner = getattr(application, "owner", None)
+            if owner is not None:
+                await owner.send(embed=embed)
+        except discord.HTTPException:
+            logger.warning("オーナーへの DM 通知に失敗しました（ログチャンネルへ出力します）")
+
+    # -- /panic -------------------------------------------------------------
+    @commands.hybrid_group(
+        name="panic", description="緊急ロックダウン（新規投稿の遮断）を操作します。", invoke_without_command=True
+    )
+    @commands.guild_only()
+    @commands.has_guild_permissions(manage_guild=True)
+    async def panic(self, ctx: commands.Context) -> None:
+        if ctx.invoked_subcommand is None:
+            await ctx.reply(
+                embed=info_embed("緊急ロックダウン", "`.!panic on` で開始、`.!panic off` で解除します。"),
+                mention_author=False,
+            )
+
+    @panic.command(name="on", description="全テキストチャンネルをロックし、緊急ロックダウンを開始します。")
+    @commands.guild_only()
+    @commands.has_guild_permissions(manage_guild=True)
+    @commands.bot_has_guild_permissions(manage_channels=True)
+    async def panic_on(self, ctx: commands.Context) -> None:
+        await ctx.defer()
+        active = await lockdown.get_active(self.bot.db, ctx.guild.id)
+        if active is not None:
+            await ctx.send(embed=info_embed("すでにロックダウン中です", "解除してからやり直してください。"))
+            return
+        embed = error_embed(
+            "🚨 緊急ロックダウンの確認",
+            f"対象: このサーバーのテキストチャンネル {len(ctx.guild.text_channels)} 件\n"
+            "`@everyone` の送信権限を停止します。\n\n「ロックダウンを開始」を押すと実行します。",
+        )
+        message = await ctx.send(embed=embed, view=PanicConfirmView(self.bot))
+        await view_state.save(
+            self.bot.db,
+            message_id=message.id,
+            guild_id=ctx.guild.id,
+            kind="panic_confirm",
+            payload={"channel_count": len(ctx.guild.text_channels)},
+        )
+
+    @panic.command(name="off", description="緊急ロックダウンを解除します。")
+    @commands.guild_only()
+    @commands.has_guild_permissions(manage_guild=True)
+    @commands.bot_has_guild_permissions(manage_channels=True)
+    async def panic_off(self, ctx: commands.Context) -> None:
+        await ctx.defer()
+        restored, remaining, finished, panel_message_id = await _release_lockdown(self.bot, ctx.guild)
+        if finished is False:
+            await ctx.send(
+                embed=info_embed(
+                    "解除できませんでした",
+                    "ロックダウンは解除済みか、新しいロックダウンが始まっています。`/antiraid status` で確認してください。",
+                )
+            )
+            return
+        if panel_message_id is not None:
+            await view_state.delete(self.bot.db, panel_message_id)
+        if remaining:
+            await ctx.send(
+                embed=error_embed(
+                    "一部のチャンネルを復元できませんでした",
+                    f"{restored} 件を復元し、{len(remaining)} 件は失敗しました。`/panic off` をもう一度実行すると残りを再試行します。",
+                )
+            )
+            return
+        await ctx.send(embed=success_embed("ロックダウンを解除しました", f"{restored} 件のチャンネルを復元しました。"))
+
+    # -- /antiraid status ---------------------------------------------------
+    @commands.hybrid_group(name="antiraid", description="荒らし対策の状態を確認します。", invoke_without_command=True)
+    @commands.guild_only()
+    @moderator_only()
+    async def antiraid(self, ctx: commands.Context) -> None:
+        if ctx.invoked_subcommand is None:
+            await ctx.reply(
+                embed=info_embed("荒らし対策", "`.!antiraid status` で設定と最近の検知を表示します。"),
+                mention_author=False,
+            )
+
+    @antiraid.command(name="status", description="荒らし対策の設定と最近の検知を表示します。")
+    @commands.guild_only()
+    @moderator_only()
+    async def status(self, ctx: commands.Context) -> None:
+        settings = await get_settings(self.bot.db, ctx.guild.id)
+        recent = await detections.recent(self.bot.db, ctx.guild.id, limit=5)
+        embed = info_embed("荒らし対策の状態", f"プリセット: `{settings.preset}`")
+        field(embed, "ドライラン", "ON" if settings.dry_run else "OFF", inline=True)
+        field(
+            embed,
+            "ログチャンネル",
+            f"<#{settings.log_channel_id}>" if settings.log_channel_id else "未設定",
+            inline=True,
+        )
+        field(
+            embed,
+            "隔離ロール",
+            f"<@&{settings.quarantine_role_id}>" if settings.quarantine_role_id else "未設定",
+            inline=True,
+        )
+        active = await lockdown.get_active(self.bot.db, ctx.guild.id)
+        field(embed, "緊急ロックダウン", "有効" if active is not None else "なし", inline=True)
+        if recent:
+            lines = [
+                f"• {discord.utils.format_dt(datetime.fromisoformat(item.created_at), 'R')} "
+                f"<@{item.user_id}> `{item.rule}` → `{item.action}`"
+                for item in recent
+            ]
+            field(embed, "最近の検知", "\n".join(lines), inline=False)
+        else:
+            field(embed, "最近の検知", "なし", inline=False)
+        await ctx.reply(embed=embed, mention_author=False)
+
+
+async def setup(bot: DiscordBot) -> None:
+    await bot.add_cog(AntiRaid(bot))
