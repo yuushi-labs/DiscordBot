@@ -122,6 +122,27 @@ class PollView(discord.ui.View):
         button_e.callback = self.vote  # type: ignore[method-assign]
         self.add_item(button_e)
 
+        mine = discord.ui.Button(
+            label="自分の投票を確認",
+            style=discord.ButtonStyle.secondary,
+            emoji="📊",
+            custom_id="poll:mine",
+            row=2,
+        )
+        mine.callback = self.show_my_votes  # type: ignore[method-assign]
+        self.add_item(mine)
+
+        reset = discord.ui.Button(
+            label="投票を取り消す",
+            style=discord.ButtonStyle.secondary,
+            emoji="↩️",
+            custom_id="poll:reset",
+            row=2,
+            disabled=ended,
+        )
+        reset.callback = self.reset_votes  # type: ignore[method-assign]
+        self.add_item(reset)
+
         end = discord.ui.Button(
             label="締め切る",
             style=discord.ButtonStyle.danger,
@@ -132,6 +153,61 @@ class PollView(discord.ui.View):
         )
         end.callback = self.end_poll  # type: ignore[method-assign]
         self.add_item(end)
+
+    async def show_my_votes(self, interaction: discord.Interaction) -> None:
+        if interaction.message is None:
+            return
+        db = interaction.client.db  # type: ignore[attr-defined]
+        poll = await poll_service.get(db, interaction.message.id)
+        if poll is None:
+            await interaction.response.send_message(
+                embed=error_embed("投票が見つかりません", "このアンケートは登録されていません。"), ephemeral=True
+            )
+            return
+        chosen = await poll_service.votes_of(db, interaction.message.id, interaction.user.id)
+        labels = [f"• {option.label}" for option in poll.options if option.id in chosen]
+        embed = info_embed(
+            "📊 あなたの投票",
+            "\n".join(labels) if labels else "まだ投票していません。下のボタンから選んでください。",
+        )
+        if poll.multiple:
+            embed.set_footer(text="複数選択のアンケートです。「投票を取り消す」で全部取り消せます。")
+        else:
+            embed.set_footer(text="「投票を取り消す」で投票を取り消せます。")
+        await interaction.response.send_message(embed=embed, ephemeral=True)
+
+    async def reset_votes(self, interaction: discord.Interaction) -> None:
+        if interaction.message is None:
+            return
+        db = interaction.client.db  # type: ignore[attr-defined]
+        poll = await poll_service.get(db, interaction.message.id)
+        if poll is None:
+            await interaction.response.send_message(
+                embed=error_embed("投票が見つかりません", "このアンケートは登録されていません。"), ephemeral=True
+            )
+            return
+        removed = await poll_service.clear_votes(db, interaction.message.id, interaction.user.id)
+        if not removed:
+            await interaction.response.send_message(
+                embed=warning_embed(
+                    "取り消せません",
+                    "投票していないか、このアンケートは締め切られています。"
+                    if poll.ended
+                    else "あなたはまだ投票していません。",
+                ),
+                ephemeral=True,
+            )
+            return
+        counts = await poll_service.counts(db, interaction.message.id)
+        voters = await poll_service.voters(db, interaction.message.id)
+        total = await poll_service.total_voters(db, interaction.message.id)
+        await interaction.response.edit_message(
+            embed=poll_embed(poll, counts, voters=voters, total=total, ended=poll.ended),
+            view=PollView(poll),
+        )
+        await interaction.followup.send(
+            embed=success_embed("投票を取り消しました", f"{removed} 票を取り消しました。"), ephemeral=True
+        )
 
     async def vote(self, interaction: discord.Interaction) -> None:
         custom_id = (interaction.data or {}).get("custom_id", "")

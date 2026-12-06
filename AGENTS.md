@@ -79,6 +79,14 @@ class Moderation(commands.Cog):
         ...
 ```
 
+### Web ダッシュボード（`web/`）
+
+- `web/` は Bot と同じ `services/` と SQLite（WAL）を使う。**Web 側に SQL や判定ロジックを書かない。**
+- `web/app.py` は FastAPI のルート・認証・認可・CSRF だけを持つ。集計は `services/analytics.py`、監査は `services/dashboard.py`、設定は `services/guild_settings.py` / `services/welcome.py` を呼ぶ。
+- 認証は Discord OAuth2。操作できるのは `ADMINISTRATOR` / `MANAGE_GUILD` を持つギルドだけ（URL の `guild_id` を毎回照合する）。`DASHBOARD_DEV_TOKEN` は明示時だけ有効。
+- 秘密情報（`DISCORD_TOKEN` / `DISCORD_CLIENT_SECRET` / `SESSION_SECRET`）をテンプレート・API・ログに出さない。変更系は CSRF 必須・設定変更は `dashboard_audit_logs` に記録する。
+- `services/bot_bridge.py` は `discord` を import しない（Bot 側が dict を渡す）。
+
 ---
 
 ## 2. Cogs カタログ同期ルール（厳守）

@@ -1,0 +1,70 @@
+{% extends "base.html" %}
+{% block title %}概要{% endblock %}
+{% block content %}
+<section class="hero">
+  <div>
+    <h1>おかえりなさい、{{ session.name }} さん</h1>
+    <p class="lead">このサーバーの様子をひと目で。数字をタップすると、くわしい統計やログへ移動できます。</p>
+  </div>
+  <div class="status-strip">
+    <span class="dot {{ 'dot-on' if bot_status.ready else 'dot-off' }}"></span>
+    <span>{{ 'Bot 稼働中' if bot_status.ready else 'Bot 未接続' }}</span>
+    {% if bot_status.latency_ms is not none %}
+    <span class="muted">・ レイテンシ {{ bot_status.latency_ms }}ms</span>
+    {% endif %}
+    <span class="muted">・ 稼働 {{ (uptime // 3600) }}時間{{ ((uptime % 3600) // 60) }}分</span>
+  </div>
+</section>
+
+{% if not cards %}
+<section class="card empty">
+  <h2>操作できるサーバーがありません</h2>
+  <p>Discord の「管理者」または「サーバー管理」権限を持つサーバーだけがここに表示されます。Bot を導入したサーバーの管理者に確認してください。</p>
+</section>
+{% endif %}
+
+<div class="grid">
+  {% for card in cards %}
+  <article class="card guild-card">
+    <header class="card-head">
+      <h2>{{ card.name }}</h2>
+      <span class="badge {{ 'badge-ok' if card.bot_present else 'badge-muted' }}">{{ 'Bot 導入済み' if card.bot_present else 'Bot 未導入' }}</span>
+    </header>
+    {% if card.members %}<p class="muted small">メンバー {{ card.members }} 人</p>{% endif %}
+    <div class="stat-row">
+      <a class="stat" href="/guilds/{{ card.id }}/analytics">
+        <span class="stat-value">{{ card.detections }}</span>
+        <span class="stat-label">7日間の検知</span>
+      </a>
+      <a class="stat" href="/guilds/{{ card.id }}/analytics">
+        <span class="stat-value">{{ card.released }}</span>
+        <span class="stat-label">誤検知解除</span>
+      </a>
+      <a class="stat" href="/guilds/{{ card.id }}/logs">
+        <span class="stat-value">{{ card.punishments }}</span>
+        <span class="stat-label">7日間の処罰</span>
+      </a>
+    </div>
+    <div class="stat-row">
+      <a class="stat" href="/guilds/{{ card.id }}/logs">
+        <span class="stat-value">{{ card.tickets_open }}</span>
+        <span class="stat-label">対応中チケット</span>
+      </a>
+      <a class="stat" href="/guilds/{{ card.id }}/logs">
+        <span class="stat-value">{{ card.tickets_closed }}</span>
+        <span class="stat-label">終了チケット</span>
+      </a>
+      <a class="stat" href="/guilds/{{ card.id }}/logs">
+        <span class="stat-value">{{ card.giveaways_active }}</span>
+        <span class="stat-label">開催中の抽選</span>
+      </a>
+    </div>
+    <p class="muted small">7日間のコマンド実行: {{ card.commands.success + card.commands.failure }} 回（成功 {{ card.commands.success }} / 失敗 {{ card.commands.failure }}）</p>
+    <div class="actions">
+      <a class="button button-primary" href="/guilds/{{ card.id }}/settings">設定をひらく</a>
+      <a class="button" href="/guilds/{{ card.id }}/analytics">統計を見る</a>
+    </div>
+  </article>
+  {% endfor %}
+</div>
+{% endblock %}

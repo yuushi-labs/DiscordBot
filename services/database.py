@@ -12,7 +12,7 @@ from pathlib import Path
 
 import aiosqlite
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 4
 
 SCHEMA_V1 = """
 CREATE TABLE IF NOT EXISTS schema_version (
@@ -236,7 +236,45 @@ CREATE TABLE IF NOT EXISTS giveaway_entries (
 );
 """
 
-MIGRATIONS: tuple[tuple[int, str], ...] = ((1, SCHEMA_V1), (2, SCHEMA_V2), (3, SCHEMA_V3))
+# v4: UX 改良（チケット担当者・ウェルカム Embed・DM リマインダー・抽選の条件/当選履歴）と
+# Web ダッシュボードの設定変更監査ログ。
+SCHEMA_V4 = """
+ALTER TABLE tickets ADD COLUMN claimed_by INTEGER;
+ALTER TABLE tickets ADD COLUMN claimed_at TEXT;
+
+ALTER TABLE welcome_settings ADD COLUMN embed_title TEXT;
+ALTER TABLE welcome_settings ADD COLUMN embed_color INTEGER;
+
+ALTER TABLE reminders ADD COLUMN dm INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE reminders ADD COLUMN completed_at TEXT;
+
+ALTER TABLE giveaways ADD COLUMN required_role_id INTEGER;
+ALTER TABLE giveaways ADD COLUMN winner_ids TEXT NOT NULL DEFAULT '[]';
+
+CREATE TABLE IF NOT EXISTS dashboard_audit_logs (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    guild_id   INTEGER,
+    actor      TEXT    NOT NULL,
+    action     TEXT    NOT NULL,
+    detail     TEXT    NOT NULL DEFAULT '{}',
+    created_at TEXT    NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_dashboard_audit_logs_guild
+    ON dashboard_audit_logs (guild_id, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS command_stats (
+    day      TEXT    NOT NULL,
+    guild_id INTEGER NOT NULL,
+    command  TEXT    NOT NULL,
+    success  INTEGER NOT NULL DEFAULT 0,
+    failure  INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (day, guild_id, command)
+);
+CREATE INDEX IF NOT EXISTS idx_command_stats_guild
+    ON command_stats (guild_id, day DESC);
+"""
+
+MIGRATIONS: tuple[tuple[int, str], ...] = ((1, SCHEMA_V1), (2, SCHEMA_V2), (3, SCHEMA_V3), (4, SCHEMA_V4))
 
 # `pragma()` で受け付ける名前（SQL へ文字列を直接埋め込むため、許可制にする）。
 _ALLOWED_PRAGMAS: frozenset[str] = frozenset({"journal_mode", "busy_timeout", "foreign_keys"})

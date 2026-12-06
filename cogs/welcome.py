@@ -18,14 +18,56 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 
+def welcome_embed(
+    settings: welcome_service.WelcomeSettings,
+    guild: discord.Guild,
+    *,
+    body: str,
+    title: str | None = None,
+    avatar_url: str | None = None,
+) -> discord.Embed:
+    """実際に投稿するウェルカム Embed（プレビューと本番で同じ見た目にする）。"""
+    rendered_title = title or settings.embed_title
+    embed = discord.Embed(
+        title=rendered_title[:256] or None,
+        description=body,
+        color=discord.Color(settings.embed_color),
+    )
+    if avatar_url:
+        embed.set_thumbnail(url=avatar_url)
+    return embed
+
+
+def role_hierarchy_warnings(settings: welcome_service.WelcomeSettings, guild: discord.Guild) -> list[str]:
+    """自動付与ロールが Bot より上にあるときの警告文を返す（設定画面に出す）。"""
+    me = guild.me
+    if me is None or not settings.auto_role_ids:
+        return []
+    warnings: list[str] = []
+    for role_id in settings.auto_role_ids:
+        role = guild.get_role(role_id)
+        if role is None:
+            warnings.append(f"• ロール `{role_id}` は削除されています。")
+        elif role.position >= me.top_role.position:
+            warnings.append(
+                f"• {role.mention} は Bot の最上位ロール（`{me.top_role.name}`）以上にあります。"
+                "サーバー設定 → ロール で Bot のロールを上へ移動してください。"
+            )
+        elif role.managed:
+            warnings.append(f"• {role.mention} は外部連携のロールなので手動で付与できません。")
+    return warnings
+
+
 def settings_embed(settings: welcome_service.WelcomeSettings, guild: discord.Guild) -> discord.Embed:
     embed = info_embed(
         "ウェルカム設定",
-        "入室・退室メッセージと自動ロールの設定です。下のボタンでテスト送信・ON/OFF を切り替えられます。",
+        "入室・退室メッセージと自動ロールの設定です。下のボタンでライブプレビュー・テスト送信・ON/OFF を切り替えられます。",
     )
     channel = guild.get_channel(settings.channel_id) if settings.channel_id else None
     field(embed, "通知チャンネル", channel.mention if channel else "未設定", inline=True)
     field(embed, "状態", "✅ 有効" if settings.enabled else "⏸️ 無効", inline=True)
+    field(embed, "Embed タイトル", settings.embed_title, inline=False)
+    field(embed, "Embed カラー", f"`#{settings.embed_color:06X}`", inline=True)
     field(
         embed,
         "自動付与ロール",
@@ -35,6 +77,9 @@ def settings_embed(settings: welcome_service.WelcomeSettings, guild: discord.Gui
         or "なし",
         inline=False,
     )
+    warnings = role_hierarchy_warnings(settings, guild)
+    if warnings:
+        field(embed, "⚠️ 自動付与ロールの設定に問題があります", "\n".join(warnings), inline=False)
     field(embed, "入室メッセージ", settings.join_message, inline=False)
     field(embed, "退室メッセージ", settings.leave_message, inline=False)
     field(
@@ -52,9 +97,19 @@ class WelcomeView(discord.ui.View):
     def __init__(self) -> None:
         super().__init__(timeout=None)
 
+        live = discord.ui.Button(
+            label="プレビュー",
+            style=discord.ButtonStyle.primary,
+            emoji="👁️",
+            custom_id="welcome:live",
+            row=0,
+        )
+        live.callback = self.show_preview  # type: ignore[method-assign]
+        self.add_item(live)
+
         preview = discord.ui.Button(
             label="テスト送信",
-            style=discord.ButtonStyle.primary,
+            style=discord.ButtonStyle.secondary,
             emoji="📨",
             custom_id="welcome:preview",
             row=0,
@@ -71,6 +126,34 @@ class WelcomeView(discord.ui.View):
         )
         toggle.callback = self.toggle_enabled  # type: ignore[method-assign]
         self.add_item(toggle)
+
+    async def show_preview(self, interaction: discord.Interaction) -> None:
+        """保存前の見た目を、押した人の情報でエフェメラル表示する（送信はしない）。"""
+        if interaction.guild is None:
+            return
+        settings = await welcome_service.get_settings(interaction.client.db, interaction.guild.id)  # type: ignore[attr-defined]
+        text = welcome_service.render(
+            settings.join_message,
+            user=interaction.user.display_name,
+            mention=interaction.user.mention,
+            server=interaction.guild.name,
+            count=interaction.guild.member_count or len(interaction.guild.members),
+        )
+        embed = welcome_embed(
+            settings,
+            interaction.guild,
+            body=text,
+            title=welcome_service.render(
+                settings.embed_title,
+                user=interaction.user.display_name,
+                mention=interaction.user.mention,
+                server=interaction.guild.name,
+                count=interaction.guild.member_count or len(interaction.guild.members),
+            ),
+            avatar_url=interaction.user.display_avatar.url,
+        )
+        embed.set_footer(text="プレビュー（あなたの情報で表示）— このメッセージは送信されません")
+        await interaction.response.send_message(embed=embed, ephemeral=True)
 
     async def send_preview(self, interaction: discord.Interaction) -> None:
         if not await ensure_action(interaction, "manage_guild", action_label="設定の変更"):
@@ -93,9 +176,23 @@ class WelcomeView(discord.ui.View):
             server=interaction.guild.name,
             count=interaction.guild.member_count or len(interaction.guild.members),
         )
+        embed = welcome_embed(
+            settings,
+            interaction.guild,
+            body=text,
+            title=welcome_service.render(
+                settings.embed_title,
+                user=interaction.user.display_name,
+                mention=interaction.user.mention,
+                server=interaction.guild.name,
+                count=interaction.guild.member_count or len(interaction.guild.members),
+            ),
+            avatar_url=interaction.user.display_avatar.url,
+        )
+        embed.set_footer(text="テスト送信（入室メッセージ）")
         try:
             await channel.send(
-                content=f"-# テスト送信（入室メッセージ）\n{text}",
+                embed=embed,
                 allowed_mentions=discord.AllowedMentions(users=True),
             )
         except discord.HTTPException:
@@ -157,6 +254,8 @@ class Welcome(commands.Cog):
         leave_message="退室メッセージ（同じプレースホルダーが使えます）",
         auto_roles="自動で付けるロール（メンション・ID・名前をカンマかスペース区切り）",
         enabled="設定した瞬間から有効にするか",
+        embed_title="Embed のタイトル（{server} などのプレースホルダーが使えます）",
+        embed_color="Embed の色（#57F287 のような 16 進数）",
     )
     @commands.has_guild_permissions(manage_guild=True)
     @commands.bot_has_guild_permissions(manage_roles=True)
@@ -168,10 +267,21 @@ class Welcome(commands.Cog):
         leave_message: str | None = None,
         auto_roles: str | None = None,
         enabled: bool = True,
+        embed_title: str | None = None,
+        embed_color: str | None = None,
     ) -> None:
         guild = ctx.guild
         assert guild is not None
         fields: dict[str, object] = {"channel_id": channel.id, "enabled": enabled}
+        if embed_title:
+            fields["embed_title"] = embed_title
+        if embed_color:
+            try:
+                welcome_service.parse_color(embed_color)
+            except ValueError as error:
+                await ctx.reply(embed=error_embed("色を確認してください", str(error)), mention_author=False)
+                return
+            fields["embed_color"] = embed_color
         if join_message:
             fields["join_message"] = join_message
         if leave_message:
@@ -245,9 +355,22 @@ class Welcome(commands.Cog):
             server=guild.name,
             count=guild.member_count or len(guild.members),
         )
+        embed = welcome_embed(
+            settings,
+            guild,
+            body=text,
+            title=welcome_service.render(
+                settings.embed_title,
+                user=member.display_name,
+                mention=member.mention,
+                server=guild.name,
+                count=guild.member_count or len(guild.members),
+            ),
+            avatar_url=member.display_avatar.url,
+        )
         try:
             await channel.send(
-                content=text,
+                embed=embed,
                 allowed_mentions=discord.AllowedMentions(users=joined),
             )
         except discord.HTTPException:

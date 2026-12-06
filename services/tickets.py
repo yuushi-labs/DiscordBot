@@ -9,12 +9,15 @@ from __future__ import annotations
 import asyncio
 import json
 import re
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 
 from services.database import Database
 
 MAX_SUPPORT_ROLES = 10
+MAX_TRANSCRIPT_MESSAGES = 500
+MAX_TRANSCRIPT_CHARS = 180_000
 _LOCK = asyncio.Lock()
 
 
@@ -39,6 +42,8 @@ class Ticket:
     created_at: str = ""
     closed_at: str | None = None
     closed_by: int | None = None
+    claimed_by: int | None = None
+    claimed_at: str | None = None
 
 
 def _now() -> str:
@@ -81,6 +86,8 @@ def _ticket_row(row) -> Ticket:
         created_at=str(row["created_at"]),
         closed_at=row["closed_at"],
         closed_by=int(row["closed_by"]) if row["closed_by"] is not None else None,
+        claimed_by=int(row["claimed_by"]) if row["claimed_by"] is not None else None,
+        claimed_at=row["claimed_at"],
     )
 
 
@@ -240,9 +247,111 @@ async def close_ticket(db: Database, channel_id: int, closed_by: int) -> Ticket 
     )
 
 
+async def claim(db: Database, channel_id: int, staff_id: int) -> tuple[str, Ticket | None]:
+    """チケットの担当者を立てる。
+
+    戻り値は `(結果, 最新のチケット)`。結果は `claimed` / `already`（別の人が担当中） /
+    `mine`（すでに自分が担当） / `missing` / `closed`。
+    """
+    async with _LOCK:
+        ticket = await get_by_channel(db, channel_id)
+        if ticket is None:
+            return "missing", None
+        if ticket.status != "open":
+            return "closed", ticket
+        if ticket.claimed_by is not None:
+            return ("mine" if ticket.claimed_by == int(staff_id) else "already"), ticket
+        claimed_at = _now()
+        await db.conn.execute(
+            "UPDATE tickets SET claimed_by = ?, claimed_at = ? WHERE id = ? AND claimed_by IS NULL",
+            (int(staff_id), claimed_at, ticket.id),
+        )
+        await db.conn.commit()
+        ticket.claimed_by = int(staff_id)
+        ticket.claimed_at = claimed_at
+    return "claimed", ticket
+
+
+def transcript_filename(ticket: Ticket, channel_name: str | None = None) -> str:
+    """Transcript のファイル名（`ticket-0001-username.md`）。"""
+    base = channel_name or f"ticket-{ticket.id:04d}"
+    safe = re.sub(r"[^a-z0-9_-]+", "-", base.lower()).strip("-") or f"ticket-{ticket.id:04d}"
+    return f"{safe[:90]}.md"
+
+
+def build_transcript(
+    ticket: Ticket,
+    messages: Iterable[Mapping[str, object]],
+    *,
+    channel_name: str | None = None,
+    closed_by: int | None = None,
+) -> str:
+    """チケットの会話ログを Markdown で組み立てる（純粋関数）。
+
+    `messages` の各要素は `author` / `author_id` / `created_at` / `content` /
+    `attachments`（URL の並び）を持つ Mapping。Discord の型に依存しない。
+    """
+    title = f"# チケット #{ticket.id:04d} の会話ログ"
+    if channel_name:
+        title = f"# チケット #{ticket.id:04d}（{channel_name}）の会話ログ"
+    lines = [
+        title,
+        "",
+        f"- 作成者: <@{ticket.user_id}>（`{ticket.user_id}`）",
+        f"- チャンネル ID: `{ticket.channel_id}`",
+        f"- 開設: {ticket.created_at}",
+    ]
+    if closed_by is not None:
+        lines.append(f"- 閉じた日時: {_now()}")
+        lines.append(f"- 閉じた人: <@{closed_by}>（`{closed_by}`）")
+    if ticket.claimed_by is not None:
+        lines.append(f"- 担当者: <@{ticket.claimed_by}>（`{ticket.claimed_by}`）")
+    lines.extend(["", "---", ""])
+
+    collected = list(messages)[:MAX_TRANSCRIPT_MESSAGES]
+    if not collected:
+        lines.append("（メッセージはありませんでした）")
+    for message in collected:
+        author = str(message.get("author") or "不明なユーザー")
+        author_id = message.get("author_id")
+        created_at = str(message.get("created_at") or "")
+        header = f"**{author}**"
+        if author_id is not None:
+            header += f"（`{author_id}`）"
+        if created_at:
+            header += f" — {created_at}"
+        content = str(message.get("content") or "").strip() or "（本文なし）"
+        lines.append(header)
+        lines.append("")
+        lines.extend(f"> {line}" if line else ">" for line in content.splitlines())
+        attachments = message.get("attachments") or []
+        if attachments:
+            lines.append("")
+            lines.append("添付ファイル:")
+            for url in attachments:
+                lines.append(f"- {url}")
+        lines.append("")
+
+    text = "\n".join(lines)
+    if len(text) > MAX_TRANSCRIPT_CHARS:
+        text = text[:MAX_TRANSCRIPT_CHARS] + "\n\n…（長すぎるため以下省略）"
+    return text
+
+
 async def open_count(db: Database, guild_id: int) -> int:
     cursor = await db.conn.execute(
         "SELECT COUNT(*) AS total FROM tickets WHERE guild_id = ? AND status = 'open'",
+        (int(guild_id),),
+    )
+    row = await cursor.fetchone()
+    await cursor.close()
+    return int(row["total"]) if row else 0
+
+
+async def claimed_count(db: Database, guild_id: int) -> int:
+    """対応中のうち、担当者が決まっているチケットの数。"""
+    cursor = await db.conn.execute(
+        "SELECT COUNT(*) AS total FROM tickets WHERE guild_id = ? AND status = 'open' AND claimed_by IS NOT NULL",
         (int(guild_id),),
     )
     row = await cursor.fetchone()

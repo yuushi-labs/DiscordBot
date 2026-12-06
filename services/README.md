@@ -2,7 +2,7 @@
 
 **Discord 側の Cog と、将来の Web ダッシュボード（`web/`）の両方から使う共通ロジックを置く場所です。**
 
-> 第 1 弾・第 2 弾の実装に合わせて更新済み（スキーマ v3）。サービスを追加・変更・削除したら、**同一コミット / PR 内で**このファイルを更新してください（[`../AGENTS.md`](../AGENTS.md) 第 1 章・第 2 章）。
+> 第 1 弾・第 2 弾・第 3 弾（UX 改良と Web ダッシュボード）の実装に合わせて更新済み（スキーマ v4・22 テーブル）。サービスを追加・変更・削除したら、**同一コミット / PR 内で**このファイルを更新してください（[`../AGENTS.md`](../AGENTS.md) 第 1 章・第 2 章）。
 
 ## この層に置くもの
 
@@ -30,7 +30,11 @@
 
 | ファイルパス | 機能概要 | 主に扱うテーブル | 利用元（Cog / Web） | 備考 |
 | --- | --- | --- | --- | --- |
-| `services/database.py` | SQLite 接続・PRAGMA・マイグレーション・トランザクション・`VACUUM INTO` バックアップ | 全テーブル / `schema_version` | 全 Cog / Web | 接続の唯一の入口 |
+| `services/database.py` | SQLite 接続・PRAGMA・マイグレーション・トランザクション・`VACUUM INTO` バックアップ | 全テーブル / `schema_version` | 全 Cog / Web | 接続の唯一の入口（スキーマ v4） |
+| `services/bot_bridge.py` | Bot → Web の読み取り専用スナップショット（ギルド名・チャンネル・ロール・レイテンシ・稼働時間）。`discord` 非依存 | なし（メモリ） | `main.py` / `web/` | 同一プロセスで動く Web が Bot のライブ状態を参照するためのブリッジ |
+| `services/command_stats.py` | コマンド実行の日別集計（成功 / 失敗） | `command_stats` | `main.py` / `web/` | 統計画面の「よく使うコマンド」の元データ |
+| `services/analytics.py` | 検知・処罰・チケット・利用状況の集計（日別・内訳・担当者別） | `detections` / `punishments` / `tickets` ほか（読取） | `web/` | Web 統計画面と API の集計 |
+| `services/dashboard.py` | Web からの設定変更監査ログの記録・一覧 | `dashboard_audit_logs` | `web/` | 誰がいつ何を変えたかを残す |
 | `services/tuning.py` | 第 1 弾の暫定数値（Heat 配点・しきい値・プリセット倍率・レイド/Anti-Nuke 閾値など）を 1 か所に集約 | なし | 全サービス | **暫定値**。SPEC 第 11 章 #1 の決定後にここだけ直す |
 | `services/guild_settings.py` | ギルド設定（プリセット・ドライラン・ログ CH・管理者/Mod ロール・除外ロール・隔離ロール・数値上書き） | `guild_settings` | `cogs/setup.py` / `cogs/admin.py` / `cogs/antiraid.py` / Web | `get_settings` は未保存なら既定値を返す（書き込まない） |
 | `services/heat.py` | Heat の加算・減衰・段階決定・プリセットしきい値 | `heat_state` | `cogs/antiraid.py` / Web | `Stage`（`none`〜`ban`） |
@@ -45,17 +49,17 @@
 | `services/backup.py` | サーバー構成スナップショットの保存・取得 | `backups` | `cogs/admin.py` / `cogs/setup.py` / Web | ペイロードは Cog 側で組み立てる |
 | `services/duration.py` | 期間文字列（`10m` / `2h` / `1d` / `1h30m`）の解析と日本語表示 — 純粋関数 | なし | `cogs/reminders.py` / `cogs/giveaway.py` / Web | Discord 非依存 |
 | `services/rolepanel.py` | ロールパネルの設定（タイトル・説明・モード・対象ロール） | `rolepanel_panels` | `cogs/rolepanel.py` / Web | ロールの付け外し自体は Discord 側 |
-| `services/welcome.py` | 入退室メッセージ・自動ロールの設定とプレースホルダー置換 | `welcome_settings` | `cogs/welcome.py` / Web | `{user}` `{mention}` `{server}` `{count}` |
-| `services/tickets.py` | チケットパネル・チケット状態・連番・チャンネル名 | `ticket_panels` / `tickets` | `cogs/tickets.py` / Web | 1 人 1 件の重複制限 |
-| `services/polls.py` | 投票の作成・投票（単一/複数）・集計・締切 | `polls` / `poll_votes` | `cogs/polls.py` / Web | 選択肢は最大 5 個（`a`〜`e`） |
-| `services/reminders.py` | リマインダーの登録・一覧・取消・期限判定・送信済み記録 | `reminders` | `cogs/reminders.py` / Web | 1 人 25 件まで |
-| `services/tags.py` | サーバーごとのカスタムタグ（登録・取得・一覧・削除・利用回数） | `tags` | `cogs/tags.py` / Web | タグ名は `[a-z0-9_-]{1,32}` |
+| `services/welcome.py` | 入退室メッセージ・Embed タイトル/カラー・自動ロールの設定とプレースホルダー置換 | `welcome_settings` | `cogs/welcome.py` / Web | `{user}` `{mention}` `{server}` `{count}` |
+| `services/tickets.py` | チケットパネル・チケット状態・連番・担当者・会話ログ（Transcript）・チャンネル名 | `ticket_panels` / `tickets` | `cogs/tickets.py` / Web | 1 人 1 件の重複制限・担当は一度きり |
+| `services/polls.py` | 投票の作成・投票（単一/複数）・自分の投票確認・取り消し・集計・締切 | `polls` / `poll_votes` | `cogs/polls.py` / Web | 選択肢は最大 5 個（`a`〜`e`） |
+| `services/reminders.py` | リマインダーの登録・一覧・取消・期限判定・送信済み記録・DM 指定・スヌーズ・完了 | `reminders` | `cogs/reminders.py` / Web | スヌーズは既存を完了にして新規作成 |
+| `services/tags.py` | サーバーごとのカスタムタグ（登録・取得・一覧・削除・利用回数・変数展開） | `tags` | `cogs/tags.py` / Web | `{user}` `{mention}` `{server}` `{channel}` |
 | `services/afk.py` | AFK（離席中）状態の保存・取得・解除 | `afk_states` | `cogs/afk.py` / Web | 解除時に直前の状態を返す |
-| `services/giveaway.py` | 抽選の作成・参加・期限判定・締切・当選者決定 | `giveaways` / `giveaway_entries` | `cogs/giveaway.py` / Web | 当選者は `pick_winners`（純粋関数） |
+| `services/giveaway.py` | 抽選の作成・参加・期限判定・締切・開催中の編集・当選者決定・再抽選（既当選者除外） | `giveaways` / `giveaway_entries` | `cogs/giveaway.py` / Web | 必須ロール・当選確率・`winner_ids` |
 | `services/tools.py` | サイコロ・候補選択・コイントス・Embed 内容の検証 — 純粋関数 | なし | `cogs/tools.py` / Web | Discord 非依存 |
 | `services/info.py` | DB 応答時間・処罰件数の集計・稼働時間の表示 | `punishments`（読取） | `cogs/info.py` / Web | `/ping` `/userinfo` 用 |
 
-## テーブル対応（スキーマ v3・20 テーブル）
+## テーブル対応（スキーマ v4・22 テーブル）
 
 | テーブル | 所有サービス | 用途 |
 | --- | --- | --- |
@@ -69,16 +73,18 @@
 | `backups` | `services/backup.py` | サーバー構成スナップショット |
 | `lockdowns` | `services/lockdown.py` | 緊急ロックダウンの復旧情報（有効なものはギルドごとに 1 件） |
 | `rolepanel_panels` | `services/rolepanel.py` | ロールパネルの設定（メッセージ ID キー） |
-| `welcome_settings` | `services/welcome.py` | ギルドごとの入退室メッセージ・自動ロール・有効フラグ |
+| `welcome_settings` | `services/welcome.py` | ギルドごとの入退室メッセージ・Embed（タイトル/カラー）・自動ロール・有効フラグ |
 | `ticket_panels` | `services/tickets.py` | チケットパネルの設定と連番 |
-| `tickets` | `services/tickets.py` | チケット（チャンネル・作成者・状態・終了情報） |
+| `tickets` | `services/tickets.py` | チケット（チャンネル・作成者・状態・終了情報・担当者 `claimed_by` / `claimed_at`） |
 | `polls` | `services/polls.py` | 投票の設定（メッセージ ID キー） |
 | `poll_votes` | `services/polls.py` | 投票 1 件（メッセージ・ユーザー・選択肢） |
-| `reminders` | `services/reminders.py` | リマインダー（期限・送信済み・取消） |
+| `reminders` | `services/reminders.py` | リマインダー（期限・送信済み・取消・DM 指定 `dm`・完了 `completed_at`・通知 `message_id`） |
 | `tags` | `services/tags.py` | サーバーごとのタグ（ギルド＋名前が主キー） |
 | `afk_states` | `services/afk.py` | ギルドごとの AFK 状態 |
-| `giveaways` | `services/giveaway.py` | 抽選（メッセージ ID キー・締切・終了フラグ） |
+| `giveaways` | `services/giveaway.py` | 抽選（メッセージ ID キー・締切・終了フラグ・必須ロール `required_role_id`・当選履歴 `winner_ids`） |
 | `giveaway_entries` | `services/giveaway.py` | 抽選の参加者 |
+| `dashboard_audit_logs` | `services/dashboard.py` | Web ダッシュボードからの設定変更監査ログ |
+| `command_stats` | `services/command_stats.py` | コマンド実行の日別集計（成功 / 失敗） |
 
 ---
 
@@ -438,6 +444,66 @@
 | `flip_coin(*, rng)` | 表 / 裏 |
 | `parse_color(text)` | `#RRGGBB` などを整数へ |
 | `normalize_embed(*, title, description, color, footer)` | 長さ・色の検証 |
+
+## services/bot_bridge.py — Bot 状態のブリッジ
+
+- **機能概要**: 同一プロセスで動く Bot と Web の間で、読み取り専用のスナップショット（`ready`・`user`・ギルド一覧・チャンネル・ロール・`latency_ms`・更新時刻）を共有する。`services/` の `discord` 非依存ルールを守るため、Bot 側が dict を組み立てて渡し、ここは保持と取り出しだけを行う。
+- **利用元**: `main.py`（20 秒ごとに更新） / `web/app.py`。
+- **扱うテーブル**: なし（メモリ）。
+
+### 公開関数
+
+| 関数 | 説明 |
+| --- | --- |
+| `set_snapshot(dict)` | 最新スナップショットを差し替える |
+| `get_snapshot()` | 最新スナップショット（未接続なら `ready: False`） |
+| `started_at()` / `uptime_seconds()` | プロセス起動時刻と稼働秒数 |
+| `guild_ids()` / `find_guild(guild_id)` | スナップショット内のギルド ID・ギルド情報 |
+
+## services/command_stats.py — コマンド実行統計
+
+- **機能概要**: コマンド 1 実行ごとに `(日付, ギルド, コマンド)` の成功・失敗を加算する。プレフィックスとスラッシュの二重計上を避けるため、`main.py` 側で `on_command_completion` / `on_app_command_completion` を分けて記録する。
+- **利用元**: `main.py` / `web/`。
+- **扱うテーブル**: `command_stats`。
+
+### 公開関数
+
+| 関数 | 説明 |
+| --- | --- |
+| `record(db, guild_id, command, success=True)` | 1 回分を upsert |
+| `totals(db, guild_id, days=30)` | 成功・失敗の合計 |
+| `top_commands(db, guild_id, days=30, limit=10)` | 利用回数順と成功率 |
+
+## services/analytics.py — 統計集計
+
+- **機能概要**: 検知の日別件数と誤検知解除、処罰種別・検知ルールの内訳、チケットの状態と担当者別、投票・抽選・タグ・リマインダーの利用状況を集計する。Web 統計画面と JSON API の両方が使う。
+- **利用元**: `web/`。
+- **扱うテーブル**: `detections` / `punishments` / `tickets` / `polls` / `poll_votes` / `giveaways` / `giveaway_entries` / `tags` / `reminders` / `rolepanel_panels` / `backups`（すべて読取）。
+
+### 公開関数
+
+| 関数 | 説明 |
+| --- | --- |
+| `day_range(days)` | 連続した日付の並び（グラフのゼロ埋め用） |
+| `detection_daily(db, guild_id, days=30)` | 日別の検知件数・解除件数 |
+| `punishment_breakdown(db, guild_id, days=30)` | 処罰種別の内訳 |
+| `detection_rules(db, guild_id, days=30)` | 検知ルール別の件数 |
+| `ticket_summary(db, guild_id)` | 対応中 / 終了 / 未担当 / 担当者別 |
+| `usage_summary(db, guild_id)` | 投票・抽選・タグ・リマインダーなどの件数 |
+| `summary(db, guild_id, days=30)` | 上記をまとめた dict（統計画面・API 用） |
+
+## services/dashboard.py — 設定変更監査ログ
+
+- **機能概要**: Web ダッシュボードから設定を変更した記録（操作した人・操作・内容・日時）を残す。失敗した保存は記録しない。
+- **利用元**: `web/`。
+- **扱うテーブル**: `dashboard_audit_logs`。
+
+### 公開関数
+
+| 関数 | 説明 |
+| --- | --- |
+| `record(db, guild_id, actor, action, detail)` | 監査ログを 1 件追加 |
+| `list_logs(db, guild_id=None, limit=50)` | 新しい順に一覧（ギルド省略で全件） |
 
 ## services/info.py — 情報・統計
 

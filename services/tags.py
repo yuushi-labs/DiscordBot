@@ -48,6 +48,30 @@ def clean_name(name: str) -> str:
     return value
 
 
+def render_variables(
+    content: str,
+    *,
+    user: str,
+    mention: str,
+    server: str,
+    channel: str,
+) -> str:
+    """タグ本文の `{user}` `{mention}` `{server}` `{channel}` を展開する。
+
+    未知の `{}` はそのまま残す（`str.format` はユーザー名の `{}` で例外になるため使わない）。
+    """
+    text = content or ""
+    replacements = {
+        "{user}": user,
+        "{mention}": mention,
+        "{server}": server,
+        "{channel}": channel,
+    }
+    for key, value in replacements.items():
+        text = text.replace(key, value)
+    return text[:MAX_CONTENT]
+
+
 def clean_content(content: str) -> str:
     value = (content or "").strip()
     if not value:

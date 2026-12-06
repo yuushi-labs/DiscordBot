@@ -1,0 +1,115 @@
+{% extends "base.html" %}
+{% block title %}ログ・運用{% endblock %}
+{% block content %}
+<section class="hero">
+  <div>
+    <h1>ログ・運用管理</h1>
+    <p class="lead">検知ログをその場で「誤検知として解除」できます。解除は監査ログにも残ります。</p>
+  </div>
+</section>
+
+{% if released %}<p class="alert alert-ok">誤検知として解除しました。残留 Heat もリセットしました。</p>{% endif %}
+{% if error == 'already_released' %}<p class="alert alert-warn">この検知はすでに解除済みです。</p>{% endif %}
+{% if error == 'not_found' %}<p class="alert alert-error">検知ログが見つかりません。</p>{% endif %}
+
+<div class="stat-row wide">
+  <div class="stat"><span class="stat-value">{{ tickets.open }}</span><span class="stat-label">対応中チケット</span></div>
+  <div class="stat"><span class="stat-value">{{ tickets.unclaimed }}</span><span class="stat-label">未担当</span></div>
+  <div class="stat"><span class="stat-value">{{ tickets.closed }}</span><span class="stat-label">終了</span></div>
+  <div class="stat"><span class="stat-value">{{ usage.giveaways_active }}</span><span class="stat-label">開催中の抽選</span></div>
+  <div class="stat"><span class="stat-value">{{ usage.tags }}</span><span class="stat-label">タグ</span></div>
+  <div class="stat"><span class="stat-value">{{ usage.reminders_active }}</span><span class="stat-label">有効なリマインダー</span></div>
+</div>
+
+<section class="card">
+  <h2>検知ログ</h2>
+  {% if detections %}
+  <div class="table-wrap">
+    <table class="query-table table">
+      <thead>
+        <tr><th>日時</th><th>ユーザー</th><th>ルール</th><th>Heat</th><th>処置</th><th>状態</th><th></th></tr>
+      </thead>
+      <tbody>
+        {% for item in detections %}
+        <tr>
+          <td class="nowrap">{{ item.created_at[:16].replace('T', ' ') }}</td>
+          <td><code>{{ item.user_id }}</code></td>
+          <td>{{ item.rule }}</td>
+          <td>{{ '%.1f' | format(item.heat) }}</td>
+          <td>{{ item.action }}{% if item.dry_run %} <span class="badge badge-warn">ドライラン</span>{% endif %}</td>
+          <td>
+            {% if item.released_at %}<span class="badge badge-muted">解除済み</span>
+            {% else %}<span class="badge badge-ok">有効</span>{% endif %}
+          </td>
+          <td>
+            {% if not item.released_at %}
+            <form method="post" action="/guilds/{{ guild.id }}/detections/{{ item.id }}/release" data-confirm="この検知を誤検知として解除しますか？">
+              <input type="hidden" name="csrf" value="{{ csrf }}" />
+              <button class="button button-small" type="submit">誤検知として解除</button>
+            </form>
+            {% endif %}
+          </td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% else %}
+  <p class="muted">まだ検知ログがありません。荒らし対策が動くとここに表示されます。</p>
+  {% endif %}
+</section>
+
+<div class="split">
+  <section class="card">
+    <h2>処罰履歴</h2>
+    {% if punishments %}
+    <ul class="plain-list">
+      {% for item in punishments %}
+      <li>
+        <strong>{{ punishment_labels.get(item.action, item.action) }}</strong>
+        <code>{{ item.user_id }}</code>
+        <span class="muted small">{{ item.created_at[:16].replace('T', ' ') }}</span>
+        {% if item.reason %}<div class="muted small">{{ item.reason }}</div>{% endif %}
+      </li>
+      {% endfor %}
+    </ul>
+    {% else %}
+    <p class="muted">まだ処罰履歴がありません。</p>
+    {% endif %}
+  </section>
+
+  <section class="card">
+    <h2>チケット担当者別</h2>
+    {% if tickets.by_staff %}
+    <ul class="plain-list">
+      {% for staff in tickets.by_staff %}
+      <li><code>{{ staff.user_id }}</code> — {{ staff.total }} 件</li>
+      {% endfor %}
+    </ul>
+    {% else %}
+    <p class="muted">まだ担当者が設定されていません。</p>
+    {% endif %}
+  </section>
+</div>
+
+<section class="card">
+  <h2>ダッシュボードからの設定変更履歴</h2>
+  {% if audit %}
+  <table class="table">
+    <thead><tr><th>日時</th><th>操作した人</th><th>操作</th><th>内容</th></tr></thead>
+    <tbody>
+      {% for log in audit %}
+      <tr>
+        <td class="nowrap">{{ log.created_at[:16].replace('T', ' ') }}</td>
+        <td>{{ log.actor }}</td>
+        <td><code>{{ log.action }}</code></td>
+        <td class="muted small">{{ log.detail }}</td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+  {% else %}
+  <p class="muted">まだダッシュボードからの変更はありません。</p>
+  {% endif %}
+</section>
+{% endblock %}

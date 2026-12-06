@@ -60,3 +60,37 @@ async def test_cancel_after_sent(db):
     due = await reminders.due(db, now=now + timedelta(minutes=2))
     await reminders.mark_sent(db, due[0].id)
     assert await reminders.cancel(db, reminder.id, 3) is False
+
+
+async def test_dm_flag_and_get_by_message(db):
+    now = datetime(2026, 12, 6, 12, 0, tzinfo=UTC)
+    reminder = await reminders.create(
+        db, guild_id=1, channel_id=2, user_id=3, content="DMで", seconds=60, now=now, dm=True
+    )
+    assert reminder.dm is True
+    assert await reminders.get_by_message(db, 123) is None
+    assert await reminders.mark_sent(db, reminder.id, 123) is True
+    found = await reminders.get_by_message(db, 123)
+    assert found is not None
+    assert found.id == reminder.id
+    assert found.dm is True
+
+
+async def test_snooze_creates_new_and_is_once(db):
+    now = datetime(2026, 12, 6, 12, 0, tzinfo=UTC)
+    reminder = await reminders.create(db, guild_id=1, channel_id=2, user_id=3, content="あとで", seconds=60, now=now)
+    await reminders.mark_sent(db, reminder.id, 555)
+    snoozed = await reminders.snooze(db, 555, 3, 600)
+    assert snoozed is not None
+    assert snoozed.content == "あとで"
+    assert snoozed.due_datetime > now
+    assert await reminders.snooze(db, 555, 3, 600) is None
+
+
+async def test_complete_is_once_and_owner_only(db):
+    reminder = await reminders.create(db, guild_id=1, channel_id=2, user_id=3, content="x", seconds=60)
+    await reminders.mark_sent(db, reminder.id, 777)
+    assert await reminders.complete(db, 777, 4) is False
+    assert await reminders.complete(db, 777, 3) is True
+    assert await reminders.complete(db, 777, 3) is False
+    assert await reminders.snooze(db, 777, 3, 60) is None

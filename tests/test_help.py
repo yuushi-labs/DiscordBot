@@ -59,3 +59,26 @@ async def test_paging_uses_the_message_page_after_restart(bot, monkeypatch):
 
     edited = interaction.response.edit_message.await_args.kwargs["embed"]
     assert "情報・統計" in edited.title
+
+
+def test_search_commands_by_keyword(bot):
+    found = help_cog.search_commands(bot, "チケット")
+    assert found
+    assert any("ticket" in command.qualified_name for command in found)
+    assert help_cog.search_commands(bot, "そんなコマンドはない") == []
+
+
+def test_permission_badges(bot):
+    owner = next(command for command in bot.walk_commands() if command.cog_name == "Owner")
+    assert "オーナー" in help_cog.permission_badge(owner)
+    admin = next(command for command in bot.walk_commands() if command.qualified_name == "ban")
+    assert "管理者" in help_cog.permission_badge(admin)
+    everyone = next(command for command in bot.walk_commands() if command.qualified_name == "dice")
+    assert "全員" in help_cog.permission_badge(everyone)
+
+
+def test_search_embed_lists_usage(bot):
+    embed = help_cog.build_search_embed(bot, "poll")
+    text = "\n".join(field.value for field in embed.fields)
+    assert "/poll" in text and ".!poll" in text
+    assert "全員" in text

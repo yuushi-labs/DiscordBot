@@ -25,6 +25,8 @@ EXPECTED_TABLES = {
     "afk_states",
     "giveaways",
     "giveaway_entries",
+    "dashboard_audit_logs",
+    "command_stats",
 }
 
 
@@ -41,7 +43,7 @@ async def test_foreign_keys(db):
 
 
 async def test_schema_version(db):
-    assert await db.schema_version() == 3
+    assert await db.schema_version() == 4
 
 
 async def test_expected_tables_created(db):
@@ -106,7 +108,7 @@ async def test_migrate_from_v2_keeps_existing_data(tmp_path):
 
     await database.migrate()
 
-    assert await database.schema_version() == 3
+    assert await database.schema_version() == 4
     assert (await database.pragma("journal_mode")).lower() == "wal"
     cursor = await database.conn.execute("SELECT COUNT(*) AS n FROM guild_settings")
     row = await cursor.fetchone()
@@ -114,6 +116,39 @@ async def test_migrate_from_v2_keeps_existing_data(tmp_path):
     assert row["n"] == 1
     cursor = await database.conn.execute(
         "SELECT name FROM sqlite_master WHERE type='table' AND name='giveaway_entries'"
+    )
+    assert await cursor.fetchone() is not None
+    await cursor.close()
+    await database.close()
+
+
+async def test_migrate_from_v3_adds_ux_columns_and_keeps_data(tmp_path):
+    """v3 の DB を開いても既存のチケット・設定を保ったまま v4 へ移行する。"""
+    import aiosqlite
+
+    from services.database import SCHEMA_V1, SCHEMA_V2, SCHEMA_V3, Database
+
+    path = tmp_path / "v3.db"
+    conn = await aiosqlite.connect(path)
+    for script in (SCHEMA_V1, SCHEMA_V2, SCHEMA_V3):
+        await conn.executescript(script)
+    await conn.execute("INSERT INTO schema_version (version) VALUES (3)")
+    await conn.execute(
+        "INSERT INTO tickets (guild_id, channel_id, user_id, status, created_at) VALUES (1, 2, 3, 'open', 'x')"
+    )
+    await conn.commit()
+    await conn.close()
+
+    database = Database(path)
+    await database.connect()
+
+    assert await database.schema_version() == 4
+    cursor = await database.conn.execute("SELECT claimed_by, claimed_at FROM tickets WHERE channel_id = 2")
+    row = await cursor.fetchone()
+    await cursor.close()
+    assert row["claimed_by"] is None
+    cursor = await database.conn.execute(
+        "SELECT name FROM sqlite_master WHERE type='table' AND name='dashboard_audit_logs'"
     )
     assert await cursor.fetchone() is not None
     await cursor.close()

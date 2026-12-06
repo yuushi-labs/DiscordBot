@@ -45,3 +45,61 @@ def test_channel_name_sanitises():
     assert tickets.channel_name("Yuushi#1234", 7) == "ticket-0007-yuushi-1234"
     assert tickets.channel_name("日本語 名前", 12).startswith("ticket-0012-")
     assert len(tickets.channel_name("a" * 200, 1)) <= 100
+
+
+async def test_claim_ticket_once(db):
+    await tickets.open_ticket(db, guild_id=1, channel_id=300, user_id=7)
+    result, ticket = await tickets.claim(db, 300, 5)
+    assert result == "claimed"
+    assert ticket is not None
+    assert ticket.claimed_by == 5
+    assert ticket.claimed_at is not None
+
+    assert (await tickets.claim(db, 300, 6))[0] == "already"
+    assert (await tickets.claim(db, 300, 5))[0] == "mine"
+    assert (await tickets.claim(db, 999, 5))[0] == "missing"
+    assert await tickets.claimed_count(db, 1) == 1
+
+    await tickets.close_ticket(db, 300, 5)
+    assert (await tickets.claim(db, 300, 5))[0] == "closed"
+
+
+def test_build_transcript_is_markdown_and_clips():
+    ticket = tickets.Ticket(
+        id=12,
+        guild_id=1,
+        channel_id=300,
+        user_id=7,
+        created_at="2026-12-07T00:00:00+00:00",
+        claimed_by=5,
+    )
+    text = tickets.build_transcript(
+        ticket,
+        [
+            {
+                "author": "ゆうし",
+                "author_id": 7,
+                "created_at": "2026-12-07T00:01",
+                "content": "ログインできません",
+                "attachments": ["https://example.com/a.png"],
+            },
+            {"author": "スタッフ", "author_id": 5, "created_at": "", "content": "確認します"},
+        ],
+        channel_name="ticket-0012-yuushi",
+        closed_by=5,
+    )
+    assert "チケット #0012" in text
+    assert "作成者: <@7>" in text
+    assert "担当者: <@5>" in text
+    assert "> ログインできません" in text
+    assert "https://example.com/a.png" in text
+    assert "閉じた人: <@5>" in text
+    assert tickets.transcript_filename(ticket, "Ticket-0012-Yuushi!") == "ticket-0012-yuushi.md"
+    assert tickets.transcript_filename(ticket, None) == "ticket-0012.md"
+
+
+def test_build_transcript_empty_and_limits():
+    ticket = tickets.Ticket(id=1, guild_id=1, channel_id=2, user_id=3)
+    assert "メッセージはありませんでした" in tickets.build_transcript(ticket, [])
+    huge = tickets.build_transcript(ticket, [{"author": "a", "content": "あ" * 100_000}])
+    assert len(huge) <= tickets.MAX_TRANSCRIPT_CHARS + 30

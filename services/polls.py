@@ -220,6 +220,33 @@ async def voters(db: Database, message_id: int) -> dict[str, list[int]]:
     return result
 
 
+async def votes_of(db: Database, message_id: int, user_id: int) -> list[str]:
+    """その人がそのアンケートで選んでいる選択肢 ID の並び。"""
+    cursor = await db.conn.execute(
+        "SELECT option_id FROM poll_votes WHERE message_id = ? AND user_id = ? ORDER BY option_id",
+        (int(message_id), int(user_id)),
+    )
+    rows = await cursor.fetchall()
+    await cursor.close()
+    return [str(row["option_id"]) for row in rows]
+
+
+async def clear_votes(db: Database, message_id: int, user_id: int) -> int:
+    """その人の投票をすべて取り消す（取り消した票数を返す）。"""
+    async with _LOCK:
+        poll = await get(db, message_id)
+        if poll is None or poll.ended:
+            return 0
+        cursor = await db.conn.execute(
+            "DELETE FROM poll_votes WHERE message_id = ? AND user_id = ?",
+            (int(message_id), int(user_id)),
+        )
+        removed = cursor.rowcount
+        await cursor.close()
+        await db.conn.commit()
+    return int(removed or 0)
+
+
 async def total_voters(db: Database, message_id: int) -> int:
     cursor = await db.conn.execute(
         "SELECT COUNT(DISTINCT user_id) AS total FROM poll_votes WHERE message_id = ?",

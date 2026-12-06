@@ -42,3 +42,14 @@ async def test_list_increment_and_delete(db):
     assert await tags.delete_tag(db, 1, "a") is True
     assert await tags.delete_tag(db, 1, "a") is False
     assert [tag.name for tag in await tags.list_tags(db, 1)] == ["b"]
+
+
+def test_render_variables():
+    text = tags.render_variables(
+        "{mention} さん、{server} の {channel} へようこそ（{user} / {unknown}）",
+        user="ゆうし",
+        mention="<@1>",
+        server="永山",
+        channel="#general",
+    )
+    assert text == "<@1> さん、永山 の #general へようこそ（ゆうし / {unknown}）"

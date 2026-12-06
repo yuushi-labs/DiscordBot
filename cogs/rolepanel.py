@@ -28,7 +28,10 @@ def can_assign(guild: discord.Guild, role: discord.Role) -> str | None:
     if role.managed:
         return f"`{role.name}` は外部連携（Bot・連携ロール）で管理されているため操作できません。"
     if role.position >= me.top_role.position:
-        return f"`{role.name}` が Bot の最上位ロール以上にあるため操作できません。ロールの位置を下げてください。"
+        return (
+            f"Bot のロール（`{me.top_role.name}`）が `{role.name}` より下にあるため操作できません。\n"
+            "サーバー設定 → ロール で Bot のロールを該当ロールより上へ移動してください。"
+        )
     if not me.guild_permissions.manage_roles:
         return "Bot に「ロールの管理」権限がありません。"
     return None
@@ -52,7 +55,14 @@ def panel_embed(panel: rolepanel_service.RolePanel, guild: discord.Guild) -> dis
         else "複数選べます（もう一度選ぶと外れます）",
         inline=False,
     )
-    embed.set_footer(text="このパネルは再起動後もそのまま使えます。")
+    problems = [
+        f"• {reason}"
+        for role_id in panel.role_ids
+        if (role := guild.get_role(role_id)) and (reason := can_assign(guild, role))
+    ]
+    if problems:
+        embed.add_field(name="⚠️ 設定に問題があります", value="\n".join(problems), inline=False)
+    embed.set_footer(text="このパネルは再起動後もそのまま使えます。下のボタンで自分のロールを確認できます。")
     return embed
 
 
@@ -95,6 +105,16 @@ class RolePanelView(discord.ui.View):
         )
         refresh.callback = self.refresh_panel  # type: ignore[method-assign]
         self.add_item(refresh)
+
+        check = discord.ui.Button(
+            label="所持ロール確認",
+            style=discord.ButtonStyle.primary,
+            emoji="📋",
+            custom_id="rolepanel:check",
+            row=1,
+        )
+        check.callback = self.check_roles  # type: ignore[method-assign]
+        self.add_item(check)
 
     async def toggle_role(self, interaction: discord.Interaction) -> None:
         if interaction.guild is None or not isinstance(interaction.user, discord.Member):
@@ -174,6 +194,51 @@ class RolePanelView(discord.ui.View):
 
         message = f"{role.mention} を外しました。" if action == "removed" else f"{role.mention} を付けました。"
         await interaction.followup.send(embed=success_embed("ロールを変更しました", message), ephemeral=True)
+
+    async def check_roles(self, interaction: discord.Interaction) -> None:
+        """押した人がこのパネルから今どれを持っているかをエフェメラル表示する。"""
+        if interaction.guild is None or not isinstance(interaction.user, discord.Member):
+            await interaction.response.send_message(
+                embed=error_embed("操作できません", "このパネルはサーバー内でのみ使えます。"), ephemeral=True
+            )
+            return
+        if interaction.message is None:
+            await interaction.response.send_message(embed=error_embed("操作できません"), ephemeral=True)
+            return
+        panel = await rolepanel_service.get_panel(interaction.client.db, interaction.message.id)  # type: ignore[attr-defined]
+        if panel is None:
+            await interaction.response.send_message(
+                embed=error_embed("パネルが見つかりません", "`/rolepanel create` で作り直してください。"),
+                ephemeral=True,
+            )
+            return
+        held = {role.id for role in interaction.user.roles}
+        owned = [
+            role for role_id in panel.role_ids if (role := interaction.guild.get_role(role_id)) and role.id in held
+        ]
+        missing = [
+            role for role_id in panel.role_ids if (role := interaction.guild.get_role(role_id)) and role.id not in held
+        ]
+        embed = info_embed(
+            "📋 あなたの所持ロール",
+            f"このパネルで選べるロールのうち、今持っているものです（{len(owned)} / {len(panel.role_ids)}）。",
+        )
+        embed.add_field(
+            name="持っているロール",
+            value="\n".join(f"✅ {role.mention}" for role in owned) or "なし",
+            inline=False,
+        )
+        embed.add_field(
+            name="まだ持っていないロール",
+            value="\n".join(f"▫️ {role.mention}" for role in missing) or "なし（すべて所持）",
+            inline=False,
+        )
+        embed.set_footer(
+            text="1 つだけ選べるパネルでは、別のロールを選ぶと今のロールが外れます。"
+            if not panel.multiple
+            else "複数選択のパネルです。"
+        )
+        await interaction.response.send_message(embed=embed, ephemeral=True)
 
     async def refresh_panel(self, interaction: discord.Interaction) -> None:
         if interaction.guild is None:

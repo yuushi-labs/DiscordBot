@@ -129,6 +129,63 @@ def usage_lines(command: commands.Command) -> str:
     return f"`/{command.qualified_name}{signature}`\n`{PREFIX}{command.qualified_name}{signature}`"
 
 
+def permission_badge(command: commands.Command) -> str:
+    """コマンドの権限目安を求める（👑 オーナー / 🛡️ 管理者 / 👤 全員）。
+
+    `@commands.is_owner()` などのチェック関数の名前とクロージャから判定する。
+    """
+    for check in command.checks:
+        qualname = getattr(check, "__qualname__", "") or ""
+        if "is_owner" in qualname:
+            return "👑 オーナー"
+        closure = getattr(check, "__closure__", None) or ()
+        permission_sets = [
+            cell.cell_contents for cell in closure if isinstance(getattr(cell, "cell_contents", None), dict)
+        ]
+        if permission_sets:
+            names = sorted({key for values in permission_sets for key in values})
+            return f"🛡️ 管理者（{', '.join(names)}）" if names else "🛡️ 管理者"
+        if "moderator_only" in qualname:
+            return "🛡️ 管理者/Mod"
+    return "👤 全員"
+
+
+def search_commands(bot: DiscordBot, query: str) -> list[commands.Command]:
+    """コマンド名・説明・エイリアスからキーワード検索する。"""
+    needle = (query or "").strip().lower()
+    if not needle:
+        return []
+    found: list[commands.Command] = []
+    for command in hybrid_commands(bot):
+        haystacks = [command.qualified_name, command.description or "", *command.aliases]
+        if any(needle in text.lower() for text in haystacks):
+            found.append(command)
+    found.sort(key=lambda command: command.qualified_name)
+    return found
+
+
+def build_search_embed(bot: DiscordBot, query: str) -> discord.Embed:
+    matches = search_commands(bot, query)
+    embed = info_embed(f"🔎 検索: {query}", f"{len(matches)} 件見つかりました。")
+    if not matches:
+        embed.description = (
+            f"「{query}」に一致するコマンドは見つかりませんでした。\n"
+            "`/help` でジャンル一覧を開くか、別のキーワードで試してください。"
+        )
+        return embed
+    for command in matches[:20]:
+        genre = genre_for(command)
+        embed.add_field(
+            name=_clip(f"/{command.qualified_name}", 256),
+            value=(
+                f"{permission_badge(command)} ・ {genre.emoji} {genre.label}\n"
+                f"{_clip(command.description or '説明なし', 180)}\n{usage_lines(command)}"
+            ),
+            inline=False,
+        )
+    return embed
+
+
 def build_genre_embed(bot: DiscordBot, genre: Genre) -> discord.Embed:
     grouped = commands_by_genre(bot)
     embed = info_embed(f"{genre.emoji} {genre.label}", genre.summary)
@@ -163,7 +220,7 @@ def build_genre_embed(bot: DiscordBot, genre: Genre) -> discord.Embed:
         description = _clip(command.description or "説明なし", 200)
         embed.add_field(
             name=_clip(f"/{command.qualified_name}", 256),
-            value=f"{description}\n{usage_lines(command)}",
+            value=f"{permission_badge(command)}\n{description}\n{usage_lines(command)}",
             inline=False,
         )
     embed.set_footer(
@@ -277,12 +334,27 @@ class Help(commands.Cog):
     async def cog_load(self) -> None:
         self.bot.add_view(HelpView(self.bot))
 
-    @commands.hybrid_command(name="help", description="ジャンル別のコマンド一覧を表示します。")
-    @app_commands.describe(genre="最初に表示するジャンル（省略すると目次）")
+    @commands.hybrid_command(name="help", description="ジャンル別のコマンド一覧とキーワード検索を表示します。")
+    @app_commands.describe(
+        genre="最初に表示するジャンル（省略すると目次）",
+        query="コマンド名や説明のキーワードで検索",
+    )
     @app_commands.choices(
         genre=[app_commands.Choice(name=f"{genre.emoji} {genre.label}", value=genre.key) for genre in GENRES]
     )
-    async def help_command(self, ctx: commands.Context, genre: str | None = None) -> None:
+    async def help_command(
+        self,
+        ctx: commands.Context,
+        genre: str | None = None,
+        *,
+        query: str | None = None,
+    ) -> None:
+        if genre is not None and genre not in GENRE_BY_KEY and query is None:
+            # プレフィックスで `.help チケット` のように打たれたら検索として扱う。
+            query, genre = genre, None
+        if query:
+            await ctx.reply(embed=build_search_embed(self.bot, query), mention_author=False)
+            return
         page = next((index for index, item in enumerate(GENRES) if item.key == genre), 0)
         embed = build_genre_embed(self.bot, GENRES[page])
         await ctx.reply(embed=embed, view=build_help_view(self.bot, page), mention_author=False)

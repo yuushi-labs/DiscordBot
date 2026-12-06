@@ -1,0 +1,46 @@
+<!doctype html>
+<html lang="ja">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="robots" content="noindex, nofollow" />
+    <title>{% block title %}ダッシュボード{% endblock %} · DiscordBot</title>
+    <link rel="stylesheet" href="/static/style.css" />
+  </head>
+  <body>
+    <header class="topbar">
+      <a class="brand" href="/"><span class="brand-mark">🌿</span> DiscordBot ダッシュボード</a>
+      {% if session %}
+      <div class="account">
+        <span class="user">{{ session.name }}{% if session.dev %}<span class="badge badge-warn">開発モード</span>{% endif %}</span>
+        <a class="link" href="/auth/logout">ログアウト</a>
+      </div>
+      {% endif %}
+    </header>
+
+    {% if session and guild %}
+    <nav class="guild-tabs" aria-label="サーバー内のページ">
+      <a class="{{ 'active' if active == 'settings' }}" href="/guilds/{{ guild.id }}/settings">⚙️ 管理設定</a>
+      <a class="{{ 'active' if active == 'welcome' }}" href="/guilds/{{ guild.id }}/welcome">👋 ウェルカム</a>
+      <a class="{{ 'active' if active == 'analytics' }}" href="/guilds/{{ guild.id }}/analytics">📊 統計</a>
+      <a class="{{ 'active' if active == 'logs' }}" href="/guilds/{{ guild.id }}/logs">📋 ログ・運用</a>
+    </nav>
+    <div class="guild-picker">
+      <span class="muted">サーバー:</span>
+      {% for g in guilds %}
+      <a class="chip {{ 'active' if guild and guild.id|string == g.id }}" href="/guilds/{{ g.id }}/settings">{{ g.name }}</a>
+      {% endfor %}
+    </div>
+    {% endif %}
+
+    <main class="container">
+      {% block content %}{% endblock %}
+    </main>
+
+    <footer class="footer">
+      <span>セルフホスト型・全機能無制限</span>
+      <span class="muted">秘密情報（Bot トークン等）は画面にも API にも出しません。</span>
+    </footer>
+    <script src="/static/app.js" defer></script>
+  </body>
+</html>

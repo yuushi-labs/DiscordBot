@@ -2,7 +2,7 @@
 
 **このリポジトリの Cogs 構成をひと目で分かるようにするカタログです。**
 
-> 第 1 弾（コア土台・オーナー Cog・`/setup`・管理・荒らし対策）と第 2 弾（ページ制 `/help`・ロールパネル・ウェルカム・チケット・投票・リマインダー・タグ・AFK・抽選・便利ツール・情報統計）に合わせて更新済み。`cogs/` を変更したら、**同一コミット / PR 内で**このファイルを更新してください（[`../AGENTS.md`](../AGENTS.md) 第 2 章・厳守）。
+> 第 1 弾（コア土台・オーナー Cog・`/setup`・管理・荒らし対策）、第 2 弾（ページ制 `/help`・ロールパネル・ウェルカム・チケット・投票・リマインダー・タグ・AFK・抽選・便利ツール・情報統計）、第 3 弾（人気 Bot の口コミを踏まえた UX 改良と Web ダッシュボード）に合わせて更新済み。`cogs/` を変更したら、**同一コミット / PR 内で**このファイルを更新してください（[`../AGENTS.md`](../AGENTS.md) 第 2 章・厳守）。
 
 ## 目的
 
@@ -25,19 +25,19 @@
 | --- | --- | --- | --- | --- |
 | `cogs/ui.py` | 共通 UI ヘルパー（Embed ビルダー・権限チェック・理由の保存/表示） | なし | なし | Cog ではない共通モジュール。Embed の色分け・切り詰め・`moderator_only` / `ensure_moderator` / `ensure_action`（操作別権限）/ `ensure_setup_operator` / `store_reason` / `display_reason` を提供 |
 | `cogs/owner.py` | オーナー専用: Cog のロード / アンロード / リロード・同期 | `/cog list` `/cog load` `/cog unload` `/cog reload` `/sync`（`@commands.is_owner()`） | なし | 依存: discord.py の extension API |
-| `cogs/help.py` | ジャンル別ページ制ヘルプ（Button＋Select で切り替え） | `/help [genre]` | あり（前へ / 目次 / 次へ Button・ジャンル Select） | 既定 `help` は `help_command=None` で無効化済み。表示はロード中のコマンドから自動生成 |
+| `cogs/help.py` | ジャンル別ページ制ヘルプ（Button＋Select で切り替え）＋キーワード検索＋権限バッジ | `/help [genre] [query]` | あり（前へ / 目次 / 次へ Button・ジャンル Select） | 既定 `help` は `help_command=None` で無効化済み。表示はロード中のコマンドから自動生成。各コマンドに `👑 オーナー` / `🛡️ 管理者` / `👤 全員` のバッジを付ける |
 | `cogs/setup.py` | `/setup` 日本語ウィザード（Step 1〜4）と完了ダッシュボード | `/setup` | あり（ウィザード各ステップ・ダッシュボード・数値詳細 Modal） | 依存: `services/guild_settings`・`services/setup_sessions`・`services/backup` |
 | `cogs/admin.py` | 管理: モデレーション・履歴・監査ログ・構成バックアップ | `/warn` `/timeout` `/kick` `/ban` `/unban` `/purge` `/slowmode` `/lock` `/unlock` `/history` `/backup` | あり（BAN / Kick / purge / lock の確認 Button・理由 Modal） | 依存: `services/moderation`・`services/view_state`・`services/backup` |
 | `cogs/antiraid.py` | 荒らし対策: Heat 式アンチスパム・JoinGate・`/panic`・Anti-Nuke | `/panic on` `/panic off` `/antiraid status` | あり（検知ログの誤検知解除 Button・緊急ロックダウン確認/解除パネル） | 依存: `services/heat`・`antispam`・`raid`・`antinuke`・`detections`・`lockdown`・`view_state` |
-| `cogs/rolepanel.py` | ロールパネル: セレクトでロールを付け外しするパネルと設定管理 | `/rolepanel` `/rolepanel create` `/rolepanel add` `/rolepanel remove` `/rolepanel list` | あり（ロール選択セレクト・表示更新 Button） | 依存: `services/rolepanel` |
-| `cogs/welcome.py` | 入室・退室メッセージと自動ロール | `/welcome` `/welcome setup` `/welcome status` | あり（テスト送信・ON/OFF Button） | 依存: `services/welcome` |
-| `cogs/tickets.py` | サポートチケット: パネル設置・専用チャンネル作成・終了 | `/ticket` `/ticket panel` `/ticket add` `/ticket close` `/ticket status` | あり（作成 Button・閉じる確認 Button） | 依存: `services/tickets`・`services/guild_settings`（ログ） |
-| `cogs/polls.py` | ボタン式の投票・アンケート（リアルタイム集計・締切） | `/poll` | あり（選択肢 5 つ＋締切 Button） | 依存: `services/polls` |
-| `cogs/reminders.py` | リマインダー（SQLite 保存＋`tasks.loop` で通知） | `/remind` `/remind set` `/remind list` `/remind cancel` | なし | 依存: `services/reminders`・`services/duration` |
-| `cogs/tags.py` | サーバーごとのカスタムタグ（定型文・FAQ） | `/tag` `/tag set` `/tag get` `/tag list` `/tag delete` | なし | 依存: `services/tags` |
+| `cogs/rolepanel.py` | ロールパネル: セレクトでロールを付け外しするパネルと設定管理 | `/rolepanel` `/rolepanel create` `/rolepanel add` `/rolepanel remove` `/rolepanel list` | あり（ロール選択セレクト・表示更新 Button・所持ロール確認 Button） | 依存: `services/rolepanel`。階層不足は「Bot のロールを上へ」と具体的に案内 |
+| `cogs/welcome.py` | 入室・退室メッセージ（Embed タイトル・カラー）と自動ロール | `/welcome` `/welcome setup` `/welcome status` | あり（プレビュー・テスト送信・ON/OFF Button） | 依存: `services/welcome`。ライブプレビューとロール階層の警告つき |
+| `cogs/tickets.py` | サポートチケット: パネル設置・専用チャンネル作成・担当者・終了＋会話ログ | `/ticket` `/ticket panel` `/ticket add` `/ticket close` `/ticket status` | あり（作成 Button・担当 Button・閉じる確認 Button） | 依存: `services/tickets`・`services/guild_settings`（ログ）。終了時に Markdown の Transcript を添付 |
+| `cogs/polls.py` | ボタン式の投票・アンケート（リアルタイム集計・締切） | `/poll` | あり（選択肢 5 つ＋自分の投票確認・取り消し・締切 Button） | 依存: `services/polls` |
+| `cogs/reminders.py` | リマインダー（SQLite 保存＋`tasks.loop` で通知） | `/remind` `/remind set` `/remind list` `/remind cancel` | あり（通知メッセージの +10分 / +1時間 / 完了 Button） | 依存: `services/reminders`・`services/duration`。DM 指定とチャンネルへのフォールバック |
+| `cogs/tags.py` | サーバーごとのカスタムタグ（定型文・FAQ・変数展開） | `/tag` `/tag set` `/tag get` `/tag list` `/tag delete` | あり（一覧から選んで表示する Select） | 依存: `services/tags`。`{user}` `{mention}` `{server}` `{channel}` を展開 |
 | `cogs/afk.py` | AFK（離席中）登録・メンション時の自動返信・自動解除 | `/afk` | なし | 依存: `services/afk` |
-| `cogs/giveaway.py` | 参加ボタン付き抽選（自動締切・当選発表・再抽選） | `/giveaway` `/giveaway start` `/giveaway list` `/giveaway end` `/giveaway reroll` | あり（参加 Button） | 依存: `services/giveaway`・`services/duration` |
-| `cogs/tools.py` | サイコロ・ランダム選択・コイントス・Modal で Embed 作成 | `/dice` `/choose` `/coinflip` `/embed` | あり（Embed 作成フォームを開く Button） | 依存: `services/tools` |
+| `cogs/giveaway.py` | 参加ボタン付き抽選（自動締切・当選発表・再抽選・開催中の編集） | `/giveaway` `/giveaway start` `/giveaway list` `/giveaway end` `/giveaway edit` `/giveaway reroll` | あり（参加 Button） | 依存: `services/giveaway`・`services/duration`。当選確率・必須ロール・既当選者除外の再抽選・DM 通知 |
+| `cogs/tools.py` | サイコロ・ランダム選択・コイントス・Modal で Embed 作成／編集 | `/dice` `/choose` `/coinflip` `/embed` `/embed edit` | あり（Embed 作成フォームを開く Button） | 依存: `services/tools` |
 | `cogs/info.py` | 情報・統計（ユーザー・サーバー・アバター・応答速度） | `/userinfo` `/serverinfo` `/avatar` `/ping` | なし | 依存: `services/info`・`services/moderation`（間接） |
 
 - すべてのユーザー向けコマンドはハイブリッド（`/`・`.!`・`@Bot`）で実装している。プレフィックスは **`.!` の 2 文字**。
@@ -86,7 +86,10 @@
 
 | コマンド | 種別 | 権限 | 説明 | 主な引数 |
 | --- | --- | --- | --- | --- |
-| `/help` | ハイブリッド | 全員 | ジャンル別のコマンド一覧を表示 | `genre`（任意・ジャンルキー） |
+| `/help` | ハイブリッド | 全員 | ジャンル別のコマンド一覧・キーワード検索を表示 | `genre`（任意・ジャンルキー）, `query`（任意・検索語） |
+
+- 各コマンドに権限の目安（`👑 オーナー` / `🛡️ 管理者（権限名）` / `👤 全員`）を表示する。
+- `query` を渡すと、コマンド名・説明・エイリアスから検索して結果を 1 ページにまとめる（`.help チケット` のようにジャンルに無い語を渡した場合も検索として扱う）。
 
 ### 永続 View
 
@@ -249,8 +252,11 @@
 | --- | --- | --- | --- |
 | `rolepanel:select` | Select | `message.id` → `rolepanel_panels` | ロールを付け外し（押した本人のロールのみ変更） |
 | `rolepanel:refresh` | Button | `message.id` → `rolepanel_panels` | パネルの表示を最新設定で更新 |
+| `rolepanel:check` | Button | `message.id` → `rolepanel_panels` | 押した人がこのパネルで今持っているロールをエフェメラル表示 |
 
 - 付与・剥奪の前に「Bot の最上位ロールより下か」「`managed` ロールでないか」「`manage_roles` 権限があるか」を毎回検証する。
+- 階層不足のときは「Bot のロール（`@Bot`）が `@対象` より下にあります。サーバー設定 → ロール で Bot を上へ移動してください」と、どこを直すかまで案内する（Carl-bot の FAQ でも最大の失敗原因とされている）。パネル Embed にも設定の問題を一覧で出す。
+- `single` は Carl-bot の「unique」と同じく、別のロールを選ぶと他の対象ロールを自動で外す。
 - ロールの付け外しは本人の操作なので、実行者はパネルの利用者（権限不要）。設定変更コマンドは `manage_roles` を要求する。
 
 ## cogs/welcome.py — ウェルカム
@@ -264,17 +270,20 @@
 | コマンド | 種別 | 権限 | 説明 | 主な引数 |
 | --- | --- | --- | --- | --- |
 | `/welcome` | ハイブリッド | 全員 | 現在の設定を表示 | なし |
-| `/welcome setup` | ハイブリッド | `manage_guild`＋Bot `manage_roles` | 通知先・メッセージ・自動ロールを設定 | `channel` `join_message` `leave_message` `auto_roles` `enabled` |
+| `/welcome setup` | ハイブリッド | `manage_guild`＋Bot `manage_roles` | 通知先・メッセージ・Embed・自動ロールを設定 | `channel` `join_message` `leave_message` `auto_roles` `enabled` `embed_title` `embed_color` |
 | `/welcome status` | ハイブリッド | 全員 | 現在の設定を表示 | なし |
 
 ### 永続 View
 
 | `custom_id` | 種類 | 対象メッセージの持ち方 | 説明 |
 | --- | --- | --- | --- |
-| `welcome:preview` | Button | なし（`guild_id` から `welcome_settings` を取得） | 入室メッセージをテスト送信 |
+| `welcome:live` | Button | なし（`guild_id` から `welcome_settings` を取得） | 押した人の名前・アバターで Embed をエフェメラル表示（送信しないライブプレビュー） |
+| `welcome:preview` | Button | なし（同上） | 入室メッセージをテスト送信 |
 | `welcome:toggle` | Button | なし（同上） | ウェルカムの ON / OFF を切り替え |
 
 - ボタンは `manage_guild` 権限を押下のたびに検証する。
+- 設定画面には自動付与ロールが Bot の最上位ロール以上にある場合の警告を出す（設定しても黙って失敗する、という口コミの不満を潰す）。
+- 入退室メッセージは Embed（タイトル・カラー・サムネイル付き）で送る。プレビューと本番は同じ組み立て関数を使うため、見た目が一致する。
 - 自動ロールは付与に失敗してもメッセージ送信は続行し、理由をログに残す（`discord.Forbidden` / `HTTPException` を捕捉）。
 
 ## cogs/tickets.py — チケット
@@ -298,13 +307,17 @@
 | `custom_id` | 種類 | 対象メッセージの持ち方 | 説明 |
 | --- | --- | --- | --- |
 | `tickets:panel:create` | Button | `message.id` → `ticket_panels` | チケットチャンネルを作成 |
+| `tickets:claim` | Button | `channel.id` → `tickets` | スタッフが「担当する」（Embed の担当者欄を即更新し、ログにも残す） |
 | `tickets:close:request` | Button | `channel.id` → `tickets` | 閉じる確認を表示 |
-| `tickets:close:confirm` | Button | `channel.id` → `tickets` | チャンネルを削除してチケットを閉じる |
+| `tickets:close:confirm` | Button | `channel.id` → `tickets` | 会話ログを保存してチャンネルを削除 |
 | `tickets:close:cancel` | Button | なし | 閉じるのをキャンセル |
 
 - チケット作成は `defer` 後に行い、チャンネル作成に失敗した場合はエラー Embed を返す。
+- `@everyone` の閲覧を明示的に拒否し、作成者・サポートロール・Bot だけが見られる。
 - 連番は `ticket_panels.counter` を `BEGIN IMMEDIATE` で原子的に増やす（同時押しでも重複しない）。
-- 閉じられるのは作成者か、`manage_channels` / 管理者 / 設定済み管理者ロールを持つ人だけ。
+- 1 人 1 件。すでに開いているときは既存チャンネルを案内し、連打しても増えない。
+- 閉じられるのは作成者かスタッフ（`manage_channels` / 管理者 / 設定済み管理者ロール）。担当はスタッフだけで、作成者は担当者になれない。
+- 終了時は直近 500 件の会話を Markdown（`.md`）にまとめ、ログチャンネルへ添付送信する。ログ未設定なら作成者の DM、それも失敗したら「保存先が未設定」と案内する。Transcript には個人情報が入るため、ログチャンネルはスタッフ限定にするよう `web/README.md` と本節で注意する。
 
 ## cogs/polls.py — 投票・アンケート
 
@@ -327,8 +340,11 @@
 | `poll:vote:c` | Button | 同上 | 選択肢 C |
 | `poll:vote:d` | Button | 同上 | 選択肢 D |
 | `poll:vote:e` | Button | 同上 | 選択肢 E |
+| `poll:mine` | Button | `message.id` → `poll_votes` | 自分の投票内容をエフェメラル表示 |
+| `poll:reset` | Button | `message.id` → `poll_votes` | 自分の投票をすべて取り消す |
 | `poll:end` | Button | `message.id` → `polls` | 締め切り（作成者 or `manage_messages`） |
 
+- 集計は `█████░░░░░ 50% (3票)` のバー付きで、投票のたびにリアルタイム更新する。
 - 単一選択では別の選択肢を押すと投票先が置き換わる。複数選択では各選択肢をトグルできる。
 - 選択肢は `|` または改行区切りで 2〜5 個。重複・長すぎる選択肢は拒否する。
 
@@ -343,14 +359,20 @@
 | コマンド | 種別 | 権限 | 説明 | 主な引数 |
 | --- | --- | --- | --- | --- |
 | `/remind` | ハイブリッド | 全員 | 使い方の案内 | なし |
-| `/remind set` | ハイブリッド | 全員 | リマインダーを登録 | `when` `content` |
+| `/remind set` | ハイブリッド | 全員 | リマインダーを登録 | `when` `content` `destination`（このチャンネル / DM） |
 | `/remind list` | ハイブリッド | 全員 | 自分のリマインダー一覧 | なし |
 | `/remind cancel` | ハイブリッド | 全員 | 自分のリマインダーを取り消し | `number` |
 
 ### 永続 View
 
-なし（Button を使わない）。
+| `custom_id` | 種類 | 対象メッセージの持ち方 | 説明 |
+| --- | --- | --- | --- |
+| `reminders:snooze_short` | Button | `message.id` → `reminders.message_id` | 10 分後に同じ内容で再通知 |
+| `reminders:snooze_long` | Button | 同上 | 1 時間後に再通知 |
+| `reminders:complete` | Button | 同上 | 完了にする（一度きり） |
 
+- 通知は本人だけが操作できる。スヌーズ・完了は一度きりで、押したあとはボタンを外して文面を更新する。
+- DM 指定で送れない（DM 拒否など）場合は、元のチャンネルへ自動でフォールバックする。
 - 1 人 25 件まで。送信先が削除済みの場合は送信済みとして片付ける。
 
 ## cogs/tags.py — カスタムタグ
@@ -371,9 +393,13 @@
 
 ### 永続 View
 
-なし。
+| `custom_id` | 種類 | 対象メッセージの持ち方 | 説明 |
+| --- | --- | --- | --- |
+| `tag:select` | Select | なし（選択値がタグ名） | 一覧から選んだタグをその場で表示し、利用回数を加算 |
 
 - タグ名は英小文字・数字・`-`・`_` の 32 文字以内。内容は 1800 文字以内。メンションは `allowed_mentions=none` で飛ばさない。
+- 本文の `{user}` `{mention}` `{server}` `{channel}` は呼び出した人・チャンネルで展開される（未知の `{}` はそのまま）。
+- 一覧の Select は最大 25 件。それ以上は `/tag get 名前` を使う。
 
 ## cogs/afk.py — AFK（離席中）
 
@@ -404,16 +430,22 @@
 | コマンド | 種別 | 権限 | 説明 | 主な引数 |
 | --- | --- | --- | --- | --- |
 | `/giveaway` | ハイブリッド | 全員 | 使い方の案内 | なし |
-| `/giveaway start` | ハイブリッド | `manage_guild` | 抽選を開始 | `when` `prize` `winners` `channel` |
+| `/giveaway start` | ハイブリッド | `manage_guild` | 抽選を開始 | `when` `prize` `winners` `channel` `required_role` |
 | `/giveaway list` | ハイブリッド | 全員 | 抽選一覧 | なし |
 | `/giveaway end` | ハイブリッド | `manage_guild` | 即時に締め切って抽選 | `message_id` |
-| `/giveaway reroll` | ハイブリッド | `manage_guild` | 当選者を選び直す | `message_id` |
+| `/giveaway edit` | ハイブリッド | `manage_guild` | 開催中の景品・当選人数・締切延長を変更 | `message_id` `prize` `winners` `extend` |
+| `/giveaway reroll` | ハイブリッド | `manage_guild` | 既当選者を除いて再抽選 | `message_id` |
 
 ### 永続 View
 
 | `custom_id` | 種類 | 対象メッセージの持ち方 | 説明 |
 | --- | --- | --- | --- |
-| `giveaway:join` | Button | `message.id` → `giveaways` / `giveaway_entries` | 抽選に参加（重複参加は不可） |
+| `giveaway:join` | Button | `message.id` → `giveaways` / `giveaway_entries` | 抽選に参加（重複参加は不可・必須ロールを検証） |
+
+- Embed に参加者数・当選確率（例: 約 25.0%）・相対時刻 `<t:...:R>` を表示する。条件（必須ロール）も明記する。
+- 再抽選は既当選者を DB（`giveaways.winner_ids`）から除外する（GiveawayBot の「同じ人がまた当たる」不満を潰す）。
+- 当選時はチャンネルでのメンションに加え、当選者へ DM で通知する（送れない人は黙ってスキップ）。
+- 必須ロールは参加ボタンを押した時点で検証する。
 
 ## cogs/tools.py — 便利ツール
 
@@ -429,6 +461,7 @@
 | `/choose` | ハイブリッド | 全員 | 候補から 1 つ選ぶ | `options` |
 | `/coinflip` | ハイブリッド | 全員 | コイントス | なし |
 | `/embed` | ハイブリッド | `manage_messages` | Embed 作成フォームを開く | `channel`（任意） |
+| `/embed edit` | ハイブリッド | `manage_messages` | Bot が投稿した Embed を Modal で後から編集 | `message_id` `channel`（任意） |
 
 ### 永続 View
 
@@ -437,6 +470,7 @@
 | `tools:embed:open` | Button | なし（投稿先は View 生成時のチャンネル） | Embed 作成 Modal を開く |
 
 - Modal の送信時にも `manage_messages` を再検証する。タイトル・本文・色・フッターは `services/tools.normalize_embed` で長さと色形式を検証する。
+- `/embed edit` は Bot 自身が投稿した Embed だけを対象にし、既存の内容を Modal に初期表示する（投稿後に直せない、という不満を潰す）。プレフィックス実行では Modal を開けないため、スラッシュでの実行を案内する。
 
 ## cogs/info.py — 情報・統計
 

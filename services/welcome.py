@@ -14,8 +14,11 @@ from services.database import Database
 
 DEFAULT_JOIN_MESSAGE = "**{user}** さん、{server} へようこそ！現在のメンバー数は {count} 人です。"
 DEFAULT_LEAVE_MESSAGE = "**{user}** さんが退出しました。"
+DEFAULT_EMBED_TITLE = "{server} へようこそ！"
+DEFAULT_EMBED_COLOR = 0x57F287
 PLACEHOLDERS: tuple[str, ...] = ("{user}", "{mention}", "{server}", "{count}")
 MAX_MESSAGE = 1000
+MAX_TITLE = 256
 MAX_AUTO_ROLES = 10
 
 _LOCK = asyncio.Lock()
@@ -29,10 +32,20 @@ class WelcomeSettings:
     leave_message: str = DEFAULT_LEAVE_MESSAGE
     auto_role_ids: list[int] = field(default_factory=list)
     enabled: bool = False
+    embed_title: str = DEFAULT_EMBED_TITLE
+    embed_color: int = DEFAULT_EMBED_COLOR
     updated_at: str | None = None
 
 
-_SETTABLE = {"channel_id", "join_message", "leave_message", "auto_role_ids", "enabled"}
+_SETTABLE = {
+    "channel_id",
+    "join_message",
+    "leave_message",
+    "auto_role_ids",
+    "enabled",
+    "embed_title",
+    "embed_color",
+}
 
 
 def _now() -> str:
@@ -61,6 +74,8 @@ def _row(row) -> WelcomeSettings:
         leave_message=str(row["leave_message"]),
         auto_role_ids=_parse_ids(row["auto_role_ids"]),
         enabled=bool(row["enabled"]),
+        embed_title=str(row["embed_title"] or DEFAULT_EMBED_TITLE),
+        embed_color=int(row["embed_color"]) if row["embed_color"] is not None else DEFAULT_EMBED_COLOR,
         updated_at=row["updated_at"],
     )
 
@@ -71,6 +86,34 @@ def validate_message(text: str, *, field_name: str = "メッセージ") -> str:
         raise ValueError(f"{field_name}を入力してください。")
     if len(value) > MAX_MESSAGE:
         raise ValueError(f"{field_name}は {MAX_MESSAGE} 文字以内にしてください。")
+    return value
+
+
+def clean_embed_title(title: str) -> str:
+    value = (title or "").strip()
+    if not value:
+        raise ValueError("Embed のタイトルを入力してください（空にはできません）。")
+    if len(value) > MAX_TITLE:
+        raise ValueError(f"タイトルは {MAX_TITLE} 文字以内にしてください。")
+    return value
+
+
+def parse_color(text: str | int | None) -> int | None:
+    """`#57F287` / `57F287` / `0x57F287` / 整数を色の整数へ変換する（空なら既定色）。"""
+    if text is None or (isinstance(text, str) and not text.strip()):
+        return DEFAULT_EMBED_COLOR
+    if isinstance(text, int):
+        value = text
+    else:
+        raw = str(text).strip().lower()
+        if raw.startswith("0x"):
+            raw = raw[2:]
+        raw = raw.lstrip("#")
+        if len(raw) != 6 or any(char not in "0123456789abcdef" for char in raw):
+            raise ValueError("色は `#57F287` のような 16 進数 6 桁で指定してください。")
+        value = int(raw, 16)
+    if not 0 <= value <= 0xFFFFFF:
+        raise ValueError("色は 0〜16777215 の範囲で指定してください。")
     return value
 
 
@@ -123,6 +166,8 @@ async def update_settings(db: Database, guild_id: int, **fields: object) -> Welc
             "leave_message": current.leave_message,
             "auto_role_ids": list(current.auto_role_ids),
             "enabled": current.enabled,
+            "embed_title": current.embed_title,
+            "embed_color": current.embed_color,
         }
         for key, value in fields.items():
             if key in {"join_message", "leave_message"}:
@@ -133,18 +178,25 @@ async def update_settings(db: Database, guild_id: int, **fields: object) -> Welc
                 values[key] = int(value) if value is not None else None  # type: ignore[arg-type]
             elif key == "enabled":
                 values[key] = bool(value)
+            elif key == "embed_title":
+                values[key] = clean_embed_title(str(value))
+            elif key == "embed_color":
+                values[key] = parse_color(value)  # type: ignore[arg-type]
         now = _now()
         await db.conn.execute(
             """
             INSERT INTO welcome_settings
-                (guild_id, channel_id, join_message, leave_message, auto_role_ids, enabled, updated_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?)
+                (guild_id, channel_id, join_message, leave_message, auto_role_ids, enabled,
+                 embed_title, embed_color, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(guild_id) DO UPDATE SET
                 channel_id = excluded.channel_id,
                 join_message = excluded.join_message,
                 leave_message = excluded.leave_message,
                 auto_role_ids = excluded.auto_role_ids,
                 enabled = excluded.enabled,
+                embed_title = excluded.embed_title,
+                embed_color = excluded.embed_color,
                 updated_at = excluded.updated_at
             """,
             (
@@ -154,6 +206,8 @@ async def update_settings(db: Database, guild_id: int, **fields: object) -> Welc
                 values["leave_message"],
                 json.dumps(values["auto_role_ids"]),
                 1 if values["enabled"] else 0,
+                values["embed_title"],
+                values["embed_color"],
                 now,
             ),
         )

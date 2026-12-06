@@ -62,3 +62,51 @@ def test_pick_winners():
     assert sorted(giveaway.pick_winners([1, 2], 5)) == [1, 2]
     assert giveaway.pick_winners([], 3) == []
     assert sorted(giveaway.pick_winners([1, 1, 2], 2)) == [1, 2]
+
+
+async def test_required_role_and_probability(db):
+    now = datetime(2026, 12, 6, 12, 0, tzinfo=UTC)
+    item = await giveaway.create(
+        db,
+        message_id=5,
+        guild_id=2,
+        channel_id=3,
+        host_id=4,
+        prize="x",
+        seconds=60,
+        required_role_id=99,
+        now=now,
+    )
+    assert item.required_role_id == 99
+    assert giveaway.has_required_role([1, 2], item) is False
+    assert giveaway.has_required_role([1, 99], item) is True
+    assert giveaway.probability(4, 1) == 25.0
+    assert giveaway.probability(0, 1) == 0.0
+    assert giveaway.probability(2, 5) == 100.0
+
+
+async def test_update_and_reroll_excludes_previous_winners(db):
+    now = datetime(2026, 12, 6, 12, 0, tzinfo=UTC)
+    await giveaway.create(db, message_id=6, guild_id=2, channel_id=3, host_id=4, prize="x", seconds=60, now=now)
+    for user_id in (1, 2, 3):
+        await giveaway.join(db, 6, user_id)
+
+    updated = await giveaway.update(db, 6, prize="新しい景品", winners=1, extend_seconds=600, now=now)
+    assert updated is not None
+    assert updated.prize == "新しい景品"
+    assert updated.winners == 1
+    assert updated.ends_datetime == now + timedelta(minutes=11)
+
+    await giveaway.finish(db, 6)
+    winners = giveaway.pick_winners(await giveaway.entries(db, 6), 1, rng=random.Random(0))
+    await giveaway.save_winners(db, 6, winners)
+    rerolled = await giveaway.reroll(db, 6, rng=random.Random(1))
+    assert len(rerolled) == 1
+    assert rerolled[0] not in winners
+    saved = await giveaway.get(db, 6)
+    assert saved is not None
+    assert saved.winner_ids == [*winners, *rerolled]
+    second = await giveaway.reroll(db, 6, rng=random.Random(2))
+    assert second
+    assert second[0] not in winners and second[0] not in rerolled
+    assert await giveaway.update(db, 6, prize="y") is None

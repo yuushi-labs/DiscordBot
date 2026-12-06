@@ -1,0 +1,91 @@
+{% extends "base.html" %}
+{% block title %}ウェルカム{% endblock %}
+{% block content %}
+<section class="hero">
+  <div>
+    <h1>ウェルカム＆自動ロール</h1>
+    <p class="lead">入室・退室メッセージを、実際の見た目で確認しながら編集できます。</p>
+  </div>
+</section>
+
+{% if saved %}<p class="alert alert-ok">保存しました。次に誰かが入室したときから新しい設定で送信します。</p>{% endif %}
+
+<div class="split">
+  <form method="post" action="/guilds/{{ guild.id }}/welcome" class="stack" data-confirm="この内容でウェルカム設定を保存しますか？">
+    <input type="hidden" name="csrf" value="{{ csrf }}" />
+
+    <section class="card">
+      <h2>送信先と状態</h2>
+      <div class="form-grid">
+        <label class="field">
+          <span>通知チャンネル</span>
+          {% if channels %}
+          <select name="channel_id">
+            <option value="">未設定</option>
+            {% for channel in channels if channel.type != 'voice' %}
+            <option value="{{ channel.id }}" {{ 'selected' if settings.channel_id|string == channel.id|string }}>#{{ channel.name }}</option>
+            {% endfor %}
+          </select>
+          {% else %}
+          <input type="text" inputmode="numeric" name="channel_id" value="{{ settings.channel_id or '' }}" />
+          {% endif %}
+        </label>
+        <label class="field">
+          <span>Embed カラー</span>
+          <input type="color" name="embed_color" value="#{{ '%06X' | format(settings.embed_color) }}" />
+        </label>
+      </div>
+      <label class="check">
+        <input type="checkbox" name="enabled" value="1" {{ 'checked' if settings.enabled }} />
+        <span>ウェルカムを有効にする</span>
+      </label>
+    </section>
+
+    <section class="card">
+      <h2>メッセージ</h2>
+      <label class="field">
+        <span>Embed タイトル</span>
+        <input type="text" id="embed_title" name="embed_title" value="{{ settings.embed_title }}" maxlength="256" />
+      </label>
+      <label class="field">
+        <span>入室メッセージ</span>
+        <textarea id="join_message" name="join_message" rows="4" maxlength="1000">{{ settings.join_message }}</textarea>
+      </label>
+      <label class="field">
+        <span>退室メッセージ</span>
+        <textarea id="leave_message" name="leave_message" rows="3" maxlength="1000">{{ settings.leave_message }}</textarea>
+      </label>
+      <p class="hint">使えるプレースホルダー: <code>{user}</code> <code>{mention}</code> <code>{server}</code> <code>{count}</code></p>
+    </section>
+
+    <section class="card">
+      <h2>自動付与ロール</h2>
+      <label class="field">
+        <span>入室時に付けるロールの ID（カンマ区切り）</span>
+        <input type="text" name="auto_role_ids" value="{{ settings.auto_role_ids | join(', ') }}" placeholder="123456789012345678" />
+      </label>
+      {% if roles %}
+      <p class="muted small">候補:
+        {% for role in roles %}{{ role.name }}（{{ role.id }}）{% if not loop.last %} / {% endif %}{% endfor %}
+      </p>
+      {% endif %}
+      <p class="alert alert-warn small">Bot のロールが対象ロールより下にあると付与に失敗します。サーバー設定 → ロール で Bot を上へ移動してください。</p>
+    </section>
+
+    <div class="sticky-actions">
+      <button class="button button-primary" type="submit">この内容で保存する</button>
+    </div>
+  </form>
+
+  <aside class="preview-panel">
+    <h2>ライブプレビュー</h2>
+    <p class="muted small">いま入力している内容が、実際の入室時にどう見えるか（サンプルユーザーで表示）。</p>
+    <div class="preview-embed" id="preview_embed">
+      <div class="preview-title" id="preview_title">{{ settings.embed_title }}</div>
+      <div class="preview-body" id="preview_body">{{ settings.join_message }}</div>
+      <div class="preview-footer">サンプルサーバー ・ メンバー 128 人</div>
+    </div>
+    <p class="muted small">下の「退室メッセージ」も同じ見た目で送信されます。</p>
+  </aside>
+</div>
+{% endblock %}

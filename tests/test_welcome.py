@@ -50,3 +50,15 @@ def test_render_does_not_break_on_braces():
 def test_render_clips_long_text():
     text = welcome.render("{user}", user="あ" * 2000, mention="", server="", count=0)
     assert len(text) == welcome.MAX_MESSAGE
+
+
+async def test_embed_title_and_color(db):
+    settings = await welcome.update_settings(db, 1, embed_title="{server} へようこそ", embed_color="#2f6b4f")
+    assert settings.embed_title == "{server} へようこそ"
+    assert settings.embed_color == 0x2F6B4F
+    assert welcome.parse_color(None) == welcome.DEFAULT_EMBED_COLOR
+    assert welcome.parse_color("2F6B4F") == 0x2F6B4F
+    with pytest.raises(ValueError):
+        welcome.parse_color("#GGGGGG")
+    with pytest.raises(ValueError):
+        await welcome.update_settings(db, 1, embed_title="  ")

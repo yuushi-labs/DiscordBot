@@ -7,8 +7,9 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import random
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 
 from services.database import Database
@@ -29,6 +30,8 @@ class Giveaway:
     ends_at: str
     ended: bool = False
     created_at: str = ""
+    required_role_id: int | None = None
+    winner_ids: list[int] = field(default_factory=list)
 
     @property
     def ends_datetime(self) -> datetime:
@@ -37,6 +40,20 @@ class Giveaway:
 
 def _now() -> str:
     return datetime.now(UTC).isoformat()
+
+
+def _parse_ids(raw: str | None) -> list[int]:
+    try:
+        values = json.loads(raw or "[]")
+    except (TypeError, ValueError):
+        return []
+    result: list[int] = []
+    for value in values if isinstance(values, list) else []:
+        try:
+            result.append(int(value))
+        except (TypeError, ValueError):
+            continue
+    return result
 
 
 def _row(row) -> Giveaway:
@@ -50,6 +67,8 @@ def _row(row) -> Giveaway:
         ends_at=str(row["ends_at"]),
         ended=bool(row["ended"]),
         created_at=str(row["created_at"]),
+        required_role_id=int(row["required_role_id"]) if row["required_role_id"] is not None else None,
+        winner_ids=_parse_ids(row["winner_ids"]),
     )
 
 
@@ -82,6 +101,7 @@ async def create(
     seconds: int,
     winners: int = 1,
     now: datetime | None = None,
+    required_role_id: int | None = None,
 ) -> Giveaway:
     if seconds <= 0:
         raise ValueError("締切は 1 秒以上後にしてください。")
@@ -95,16 +115,18 @@ async def create(
         winners=clean_winners(winners),
         ends_at=ends_at,
         created_at=_now(),
+        required_role_id=int(required_role_id) if required_role_id is not None else None,
     )
     await db.conn.execute(
         """
         INSERT INTO giveaways
-            (message_id, guild_id, channel_id, host_id, prize, winners, ends_at, ended, created_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?)
+            (message_id, guild_id, channel_id, host_id, prize, winners, ends_at, ended, created_at, required_role_id)
+        VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, ?)
         ON CONFLICT(message_id) DO UPDATE SET
             prize = excluded.prize,
             winners = excluded.winners,
-            ends_at = excluded.ends_at
+            ends_at = excluded.ends_at,
+            required_role_id = excluded.required_role_id
         """,
         (
             giveaway.message_id,
@@ -115,6 +137,7 @@ async def create(
             giveaway.winners,
             giveaway.ends_at,
             giveaway.created_at,
+            giveaway.required_role_id,
         ),
     )
     await db.conn.commit()
@@ -198,6 +221,78 @@ async def finish(db: Database, message_id: int) -> bool:
     await cursor.close()
     await db.conn.commit()
     return bool(updated)
+
+
+def has_required_role(role_ids: list[int], giveaway: Giveaway) -> bool:
+    """参加に必要なロールを持っているか（条件なしなら常に `True`）。"""
+    if giveaway.required_role_id is None:
+        return True
+    return int(giveaway.required_role_id) in {int(role_id) for role_id in role_ids}
+
+
+def probability(entries: int, winners: int) -> float:
+    """当選確率（%）を返す（参加者 0 なら 0.0）。"""
+    if entries <= 0:
+        return 0.0
+    return min(100.0, max(0, winners) / entries * 100.0)
+
+
+async def update(
+    db: Database,
+    message_id: int,
+    *,
+    prize: str | None = None,
+    winners: int | None = None,
+    extend_seconds: int | None = None,
+    now: datetime | None = None,
+) -> Giveaway | None:
+    """開催中の抽選を変更する（景品・当選人数・終了時間の延長）。"""
+    async with _LOCK:
+        giveaway = await get(db, message_id)
+        if giveaway is None or giveaway.ended:
+            return None
+        new_prize = giveaway.prize if prize is None else clean_prize(prize)
+        new_winners = giveaway.winners if winners is None else clean_winners(winners)
+        ends_at = giveaway.ends_at
+        if extend_seconds is not None:
+            if extend_seconds <= 0:
+                raise ValueError("延長は 1 秒以上で指定してください。")
+            base = max(giveaway.ends_datetime, now or datetime.now(UTC))
+            ends_at = (base + timedelta(seconds=extend_seconds)).isoformat()
+        await db.conn.execute(
+            "UPDATE giveaways SET prize = ?, winners = ?, ends_at = ? WHERE message_id = ?",
+            (new_prize, new_winners, ends_at, int(message_id)),
+        )
+        await db.conn.commit()
+    return await get(db, message_id)
+
+
+async def save_winners(db: Database, message_id: int, winners: list[int]) -> None:
+    """今回の当選者を保存する（再抽選で既当選者を除外するため）。"""
+    await db.conn.execute(
+        "UPDATE giveaways SET winner_ids = ? WHERE message_id = ?",
+        (json.dumps([int(user_id) for user_id in winners]), int(message_id)),
+    )
+    await db.conn.commit()
+
+
+async def reroll(
+    db: Database,
+    message_id: int,
+    *,
+    rng: random.Random | None = None,
+) -> list[int]:
+    """既当選者を除いて再抽選する（当選履歴は積み上げ、全員当選済みなら空）。"""
+    giveaway = await get(db, message_id)
+    if giveaway is None or not giveaway.ended:
+        return []
+    candidates = await entries(db, message_id)
+    previous = set(giveaway.winner_ids)
+    remaining = [user_id for user_id in candidates if user_id not in previous]
+    winners = pick_winners(remaining, giveaway.winners, rng=rng)
+    if winners:
+        await save_winners(db, message_id, [*giveaway.winner_ids, *winners])
+    return winners
 
 
 def pick_winners(candidates: list[int], count: int, *, rng: random.Random | None = None) -> list[int]:

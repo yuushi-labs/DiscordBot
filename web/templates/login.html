@@ -1,0 +1,49 @@
+<!doctype html>
+<html lang="ja">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="robots" content="noindex, nofollow" />
+    <title>ログイン · DiscordBot ダッシュボード</title>
+    <link rel="stylesheet" href="/static/style.css" />
+  </head>
+  <body class="login-body">
+    <main class="login-card">
+      <div class="login-brand"><span class="brand-mark">🌿</span> DiscordBot ダッシュボード</div>
+      <p class="lead">サーバーの管理・荒らし対策・チケット・抽選・統計を、スマホからも操作できます。</p>
+
+      {% if error %}
+      <p class="alert alert-error">
+        {% if error == 'not_configured' %}Discord OAuth2 が未設定です。`.env` に DISCORD_CLIENT_ID / DISCORD_CLIENT_SECRET / DISCORD_REDIRECT_URI を設定してください。
+        {% elif error == 'state_mismatch' %}ログインの有効期限が切れました。もう一度お試しください。
+        {% elif error == 'auth_failed' %}Discord との通信に失敗しました。時間をおいて再試行してください。
+        {% elif error == 'dev_token' %}開発用トークンが違います。
+        {% else %}ログインできませんでした（{{ error }}）。{% endif %}
+      </p>
+      {% endif %}
+
+      {% if oauth_configured %}
+      <a class="button button-primary button-block" href="/auth/login">Discord でログイン</a>
+      <p class="muted small">管理者（ADMINISTRATOR）またはサーバー管理（MANAGE_GUILD）権限を持つサーバーだけが表示されます。</p>
+      {% else %}
+      <p class="alert alert-warn">
+        Discord OAuth2 が未設定です。`.env` に <code>DISCORD_CLIENT_ID</code>・<code>DISCORD_CLIENT_SECRET</code>・<code>DISCORD_REDIRECT_URI</code> を入れて再起動してください。
+      </p>
+      {% endif %}
+
+      {% if dev_enabled %}
+      <details class="dev-login">
+        <summary>開発用ログイン（ローカル確認）</summary>
+        <form method="post" action="/auth/dev" class="stack">
+          <label class="field">
+            <span>DASHBOARD_DEV_TOKEN</span>
+            <input type="password" name="token" autocomplete="off" required />
+          </label>
+          <button class="button" type="submit">開発モードで開く</button>
+        </form>
+        <p class="muted small">`DASHBOARD_DEV_TOKEN` を設定したときだけ使えます（既定は無効）。</p>
+      </details>
+      {% endif %}
+    </main>
+  </body>
+</html>

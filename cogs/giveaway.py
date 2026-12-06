@@ -29,13 +29,27 @@ def _timestamp(iso: str) -> str:
 
 
 def giveaway_embed(
-    giveaway: giveaway_service.Giveaway, *, entries: int, winners: list[int] | None = None
+    giveaway: giveaway_service.Giveaway,
+    *,
+    entries: int,
+    winners: list[int] | None = None,
+    guild: discord.Guild | None = None,
 ) -> discord.Embed:
     state = "🔒 終了" if giveaway.ended else "🟢 参加受付中"
     embed = info_embed(f"🎁 {giveaway.prize}", f"{state} ・ 主催: <@{giveaway.host_id}>")
     field(embed, "当選人数", f"{giveaway.winners} 人", inline=True)
     field(embed, "参加者", f"{entries} 人", inline=True)
-    field(embed, "締切", _timestamp(giveaway.ends_at) if not giveaway.ended else "終了しました", inline=True)
+    chance = giveaway_service.probability(entries, giveaway.winners)
+    field(embed, "当選確率", f"約 {chance:.1f}%" if entries else "—（まだ参加者なし）", inline=True)
+    field(
+        embed,
+        "締切",
+        _timestamp(giveaway.ends_at) + ("（終了）" if giveaway.ended else ""),
+        inline=True,
+    )
+    if giveaway.required_role_id is not None:
+        role = guild.get_role(giveaway.required_role_id) if guild is not None else None
+        field(embed, "参加条件", role.mention if role else f"ロール `{giveaway.required_role_id}`", inline=True)
     if winners:
         embed.add_field(name="🎉 当選者", value="\n".join(f"<@{user_id}>" for user_id in winners), inline=False)
     elif giveaway.ended:
@@ -63,6 +77,23 @@ class GiveawayView(discord.ui.View):
         if interaction.message is None:
             await interaction.response.send_message(embed=error_embed("参加できません"), ephemeral=True)
             return
+        giveaway = await giveaway_service.get(interaction.client.db, interaction.message.id)  # type: ignore[attr-defined]
+        if giveaway is not None and giveaway.required_role_id is not None:
+            if not isinstance(interaction.user, discord.Member):
+                await interaction.response.send_message(
+                    embed=error_embed("参加できません", "この抽選はサーバー内でのみ参加できます。"), ephemeral=True
+                )
+                return
+            if not giveaway_service.has_required_role([role.id for role in interaction.user.roles], giveaway):
+                role = interaction.guild.get_role(giveaway.required_role_id) if interaction.guild else None
+                await interaction.response.send_message(
+                    embed=error_embed(
+                        "参加条件を満たしていません",
+                        f"この抽選には {role.mention if role else '指定のロール'} が必要です。",
+                    ),
+                    ephemeral=True,
+                )
+                return
         result = await giveaway_service.join(interaction.client.db, interaction.message.id, interaction.user.id)  # type: ignore[attr-defined]
         if result == "missing":
             await interaction.response.send_message(
@@ -76,8 +107,12 @@ class GiveawayView(discord.ui.View):
             return
         count = await giveaway_service.entry_count(interaction.client.db, interaction.message.id)  # type: ignore[attr-defined]
         message = "参加しました！当選をお待ちください。" if result == "joined" else "すでに参加しています。"
+        chance = giveaway_service.probability(count, giveaway.winners) if giveaway else 0.0
         await interaction.response.send_message(
-            embed=success_embed("抽選に参加しました", f"{message}\n現在の参加者: **{count}** 人"),
+            embed=success_embed(
+                "抽選に参加しました",
+                f"{message}\n現在の参加者: **{count}** 人（当選確率: 約 {chance:.1f}%）",
+            ),
             ephemeral=True,
         )
 
@@ -120,6 +155,9 @@ class Giveaway(commands.Cog):
             return None
         candidates = await giveaway_service.entries(self.bot.db, message_id)
         winners = giveaway_service.pick_winners(candidates, giveaway.winners) if finished else []
+        if winners:
+            await giveaway_service.save_winners(self.bot.db, message_id, winners)
+            giveaway.winner_ids = winners
         if not finished and not giveaway.ended:
             return None
         channel = self.bot.get_channel(giveaway.channel_id)
@@ -135,7 +173,10 @@ class Giveaway(commands.Cog):
             return winners, len(candidates)
         try:
             message = await channel.fetch_message(message_id)  # type: ignore[attr-defined]
-            await message.edit(embed=giveaway_embed(giveaway, entries=len(candidates), winners=winners), view=None)
+            await message.edit(
+                embed=giveaway_embed(giveaway, entries=len(candidates), winners=winners, guild=message.guild),
+                view=None,
+            )
         except (discord.NotFound, discord.Forbidden, discord.HTTPException):
             logger.warning("抽選メッセージを更新できませんでした: %s", message_id)
         if winners and announce:
@@ -148,7 +189,23 @@ class Giveaway(commands.Cog):
                 )
             except discord.HTTPException:
                 logger.warning("抽選結果を送信できませんでした: %s", message_id)
+            await self._notify_winners(giveaway, winners)
         return winners, len(candidates)
+
+    async def _notify_winners(self, giveaway: giveaway_service.Giveaway, winners: list[int]) -> None:
+        """当選者へ DM で通知する（送れない人は黙ってスキップ）。"""
+        for user_id in winners:
+            try:
+                user = self.bot.get_user(user_id) or await self.bot.fetch_user(user_id)
+                await user.send(
+                    embed=info_embed(
+                        "🎉 抽選に当選しました！",
+                        f"景品: **{giveaway.prize}**\nサーバー: `{giveaway.guild_id}`\n"
+                        "主催者からの連絡をお待ちください。",
+                    )
+                )
+            except (discord.Forbidden, discord.NotFound, discord.HTTPException):
+                logger.info("当選者へ DM を送れませんでした: %s", user_id)
 
     @commands.hybrid_group(
         name="giveaway",
@@ -172,6 +229,7 @@ class Giveaway(commands.Cog):
         prize="景品の名前",
         winners="当選人数",
         channel="投稿先のチャンネル（省略すると実行したチャンネル）",
+        required_role="参加に必要なロール（任意）",
     )
     @commands.has_guild_permissions(manage_guild=True)
     async def start(
@@ -181,6 +239,7 @@ class Giveaway(commands.Cog):
         prize: str,
         winners: int = 1,
         channel: discord.TextChannel | None = None,
+        required_role: discord.Role | None = None,
     ) -> None:
         guild = ctx.guild
         assert guild is not None
@@ -207,8 +266,9 @@ class Giveaway(commands.Cog):
             prize=prize,
             seconds=seconds,
             winners=winners,
+            required_role_id=required_role.id if required_role else None,
         )
-        await message.edit(embed=giveaway_embed(giveaway, entries=0), view=GiveawayView())
+        await message.edit(embed=giveaway_embed(giveaway, entries=0, guild=guild), view=GiveawayView())
         await ctx.reply(
             embed=success_embed(
                 "抽選を開始しました",
@@ -262,7 +322,72 @@ class Giveaway(commands.Cog):
             mention_author=False,
         )
 
-    @giveaway.command(name="reroll", description="終了した抽選の当選者を選び直します。")
+    @giveaway.command(name="edit", description="開催中の抽選の景品・当選人数・締切を変更します。")
+    @app_commands.describe(
+        message_id="抽選メッセージの ID",
+        prize="新しい景品名（変更しないなら省略）",
+        winners="新しい当選人数（変更しないなら省略）",
+        extend="締切を何分延長するか（変更しないなら省略）",
+    )
+    @commands.has_guild_permissions(manage_guild=True)
+    async def edit(
+        self,
+        ctx: commands.Context,
+        message_id: str,
+        prize: str | None = None,
+        winners: int | None = None,
+        extend: int | None = None,
+    ) -> None:
+        try:
+            target_id = int(message_id.strip())
+        except ValueError:
+            await ctx.reply(embed=error_embed("メッセージ ID が正しくありません"), mention_author=False)
+            return
+        if prize is None and winners is None and extend is None:
+            await ctx.reply(
+                embed=error_embed(
+                    "変更内容がありません", "景品・当選人数・延長分数のうち 1 つ以上を指定してください。"
+                ),
+                mention_author=False,
+            )
+            return
+        try:
+            updated = await giveaway_service.update(
+                self.bot.db,
+                target_id,
+                prize=prize,
+                winners=winners,
+                extend_seconds=extend * 60 if extend is not None else None,
+            )
+        except ValueError as error:
+            await ctx.reply(embed=error_embed("変更できません", str(error)), mention_author=False)
+            return
+        if updated is None:
+            await ctx.reply(
+                embed=warning_embed("変更できません", "開催中の抽選が見つかりません（終了済みかもしれません）。"),
+                mention_author=False,
+            )
+            return
+        entries = await giveaway_service.entry_count(self.bot.db, target_id)
+        channel = self.bot.get_channel(updated.channel_id)
+        if isinstance(channel, discord.abc.Messageable):
+            try:
+                message = await channel.fetch_message(target_id)  # type: ignore[attr-defined]
+                await message.edit(
+                    embed=giveaway_embed(updated, entries=entries, guild=message.guild),
+                    view=GiveawayView(),
+                )
+            except (discord.NotFound, discord.Forbidden, discord.HTTPException):
+                logger.warning("抽選メッセージの更新に失敗しました: %s", target_id)
+        await ctx.reply(
+            embed=success_embed(
+                "抽選を更新しました",
+                f"景品: **{updated.prize}** / 当選人数: {updated.winners} 人 / 締切: {_timestamp(updated.ends_at)}",
+            ),
+            mention_author=False,
+        )
+
+    @giveaway.command(name="reroll", description="終了した抽選の当選者を選び直します（既当選者は除外）。")
     @app_commands.describe(message_id="抽選メッセージの ID")
     @commands.has_guild_permissions(manage_guild=True)
     async def reroll(self, ctx: commands.Context, message_id: str) -> None:
@@ -281,10 +406,15 @@ class Giveaway(commands.Cog):
                 mention_author=False,
             )
             return
-        candidates = await giveaway_service.entries(self.bot.db, target_id)
-        winners = giveaway_service.pick_winners(candidates, giveaway.winners)
+        winners = await giveaway_service.reroll(self.bot.db, target_id)
         if not winners:
-            await ctx.reply(embed=warning_embed("参加者がいません"), mention_author=False)
+            await ctx.reply(
+                embed=warning_embed(
+                    "再抽選できません",
+                    "未当選の参加者がいません（全員がすでに当選済みです）。",
+                ),
+                mention_author=False,
+            )
             return
         channel = self.bot.get_channel(giveaway.channel_id)
         if isinstance(channel, discord.abc.Messageable):
@@ -295,6 +425,7 @@ class Giveaway(commands.Cog):
                 )
             except discord.HTTPException:
                 logger.warning("再抽選の結果を送信できませんでした")
+        await self._notify_winners(giveaway, winners)
         await ctx.reply(embed=success_embed("再抽選しました", f"当選者: {len(winners)} 人"), mention_author=False)
 
 

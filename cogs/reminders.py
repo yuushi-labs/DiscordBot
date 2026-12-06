@@ -10,7 +10,7 @@ import discord
 from discord import app_commands
 from discord.ext import commands, tasks
 
-from cogs.ui import error_embed, field, info_embed, success_embed
+from cogs.ui import error_embed, field, info_embed, success_embed, warning_embed
 from services import duration
 from services import reminders as reminder_service
 
@@ -28,13 +28,134 @@ def _timestamp(iso: str) -> str:
     return f"<t:{int(moment.timestamp())}:R>"
 
 
+class ReminderActionsView(discord.ui.View):
+    """通知メッセージのスヌーズ・完了ボタン（永続）。"""
+
+    def __init__(self) -> None:
+        super().__init__(timeout=None)
+
+        snooze_short = discord.ui.Button(
+            label="+10分",
+            style=discord.ButtonStyle.primary,
+            emoji="⏰",
+            custom_id="reminders:snooze_short",
+        )
+        snooze_short.callback = self.snooze_short  # type: ignore[method-assign]
+        self.add_item(snooze_short)
+
+        snooze_long = discord.ui.Button(
+            label="+1時間",
+            style=discord.ButtonStyle.primary,
+            emoji="⏰",
+            custom_id="reminders:snooze_long",
+        )
+        snooze_long.callback = self.snooze_long  # type: ignore[method-assign]
+        self.add_item(snooze_long)
+
+        done = discord.ui.Button(
+            label="完了",
+            style=discord.ButtonStyle.success,
+            emoji="✅",
+            custom_id="reminders:complete",
+        )
+        done.callback = self.complete  # type: ignore[method-assign]
+        self.add_item(done)
+
+    async def _reminder_for(self, interaction: discord.Interaction):
+        if interaction.message is None:
+            await interaction.response.send_message(embed=error_embed("操作できません"), ephemeral=True)
+            return None
+        reminder = await reminder_service.get_by_message(interaction.client.db, interaction.message.id)  # type: ignore[attr-defined]
+        if reminder is None:
+            await interaction.response.send_message(
+                embed=error_embed("リマインダーが見つかりません", "すでに削除されている可能性があります。"),
+                ephemeral=True,
+            )
+            return None
+        if reminder.user_id != interaction.user.id:
+            await interaction.response.send_message(
+                embed=error_embed("操作できません", "このリマインダーの通知は本人だけが操作できます。"),
+                ephemeral=True,
+            )
+            return None
+        if reminder.completed_at is not None:
+            await interaction.response.send_message(
+                embed=warning_embed("すでに操作済みです", "この通知は完了またはスヌーズ済みです。"), ephemeral=True
+            )
+            return None
+        return reminder
+
+    async def snooze_short(self, interaction: discord.Interaction) -> None:
+        await self._snooze(interaction, 10 * 60, "10 分")
+
+    async def snooze_long(self, interaction: discord.Interaction) -> None:
+        await self._snooze(interaction, 60 * 60, "1 時間")
+
+    async def _snooze(self, interaction: discord.Interaction, seconds: int, label: str) -> None:
+        reminder = await self._reminder_for(interaction)
+        if reminder is None:
+            return
+        try:
+            created = await reminder_service.snooze(
+                interaction.client.db,
+                interaction.message.id,
+                interaction.user.id,
+                seconds,  # type: ignore[attr-defined,union-attr]
+            )
+        except ValueError as error:
+            await interaction.response.send_message(embed=error_embed("スヌーズできません", str(error)), ephemeral=True)
+            return
+        if created is None:
+            await interaction.response.send_message(
+                embed=warning_embed("すでに操作済みです", "この通知は完了またはスヌーズ済みです。"), ephemeral=True
+            )
+            return
+        await interaction.response.send_message(
+            embed=success_embed(
+                f"{label}後に再通知します",
+                f"{_timestamp(created.due_at)} に同じ内容で通知します（番号: `{created.id}`）。",
+            ),
+            ephemeral=True,
+        )
+        try:
+            await interaction.message.edit(  # type: ignore[union-attr]
+                content=f"⏰ リマインダー: {reminder.content}\n-# {label}後に再通知します（スヌーズ済み）",
+                view=None,
+                allowed_mentions=discord.AllowedMentions.none(),
+            )
+        except discord.HTTPException:
+            logger.warning("スヌーズ後の通知メッセージ更新に失敗しました")
+
+    async def complete(self, interaction: discord.Interaction) -> None:
+        reminder = await self._reminder_for(interaction)
+        if reminder is None:
+            return
+        done = await reminder_service.complete(interaction.client.db, interaction.message.id, interaction.user.id)  # type: ignore[attr-defined,union-attr]
+        if not done:
+            await interaction.response.send_message(
+                embed=warning_embed("すでに操作済みです", "この通知は完了またはスヌーズ済みです。"), ephemeral=True
+            )
+            return
+        await interaction.response.send_message(
+            embed=success_embed("完了しました", "おつかれさまでした。"), ephemeral=True
+        )
+        try:
+            await interaction.message.edit(  # type: ignore[union-attr]
+                content=f"✅ 完了: {reminder.content}",
+                view=None,
+                allowed_mentions=discord.AllowedMentions.none(),
+            )
+        except discord.HTTPException:
+            logger.warning("完了後の通知メッセージ更新に失敗しました")
+
+
 class Reminders(commands.Cog):
     def __init__(self, bot: DiscordBot) -> None:
         self.bot = bot
 
     async def cog_load(self) -> None:
         # ループの開始は on_ready（接続後）に行う。オフラインのテストでは起動しない。
-        return None
+        self.bot.add_view(ReminderActionsView())
 
     async def cog_unload(self) -> None:
         if self.reminder_loop.is_running():
@@ -53,6 +174,21 @@ class Reminders(commands.Cog):
             logger.exception("リマインダーの期限確認に失敗しました")
             return
         for reminder in due:
+            content = f"<@{reminder.user_id}> ⏰ リマインダー: {reminder.content}"
+            if reminder.dm:
+                try:
+                    user = self.bot.get_user(reminder.user_id) or await self.bot.fetch_user(reminder.user_id)
+                    message = await user.send(
+                        content=content,
+                        view=ReminderActionsView(),
+                        allowed_mentions=discord.AllowedMentions(users=True),
+                    )
+                    await reminder_service.mark_sent(self.bot.db, reminder.id, message.id)
+                    continue
+                except (discord.Forbidden, discord.NotFound):
+                    logger.info("DM を送れないためチャンネルへ切り替えます: %s", reminder.id)
+                except discord.HTTPException:
+                    logger.exception("リマインダーの DM 送信に失敗しました: %s", reminder.id)
             channel = self.bot.get_channel(reminder.channel_id)
             if channel is None:
                 try:
@@ -68,16 +204,19 @@ class Reminders(commands.Cog):
                 await reminder_service.mark_sent(self.bot.db, reminder.id)
                 continue
             try:
-                await channel.send(
-                    content=f"<@{reminder.user_id}> ⏰ リマインダー: {reminder.content}",
+                message = await channel.send(
+                    content=content,
+                    view=ReminderActionsView(),
                     allowed_mentions=discord.AllowedMentions(users=True),
                 )
             except (discord.Forbidden, discord.NotFound):
                 logger.warning("リマインダーを送信できません: %s", reminder.id)
+                await reminder_service.mark_sent(self.bot.db, reminder.id)
+                continue
             except discord.HTTPException:
                 logger.exception("リマインダーの送信に失敗しました: %s", reminder.id)
                 continue
-            await reminder_service.mark_sent(self.bot.db, reminder.id)
+            await reminder_service.mark_sent(self.bot.db, reminder.id, message.id)
 
     @reminder_loop.before_loop
     async def before_reminder_loop(self) -> None:
@@ -100,8 +239,25 @@ class Reminders(commands.Cog):
         )
 
     @remind.command(name="set", description="リマインダーを登録します。")
-    @app_commands.describe(when="通知までの時間（例: 10m、2h、1d、1h30m）", content="通知する内容")
-    async def set_reminder(self, ctx: commands.Context, when: str, *, content: str) -> None:
+    @app_commands.describe(
+        when="通知までの時間（例: 10m、2h、1d、1h30m）",
+        content="通知する内容",
+        destination="通知先（このチャンネル / DM）",
+    )
+    @app_commands.choices(
+        destination=[
+            app_commands.Choice(name="このチャンネル", value="channel"),
+            app_commands.Choice(name="DM（送れないときはチャンネル）", value="dm"),
+        ]
+    )
+    async def set_reminder(
+        self,
+        ctx: commands.Context,
+        when: str,
+        *,
+        content: str,
+        destination: str = "channel",
+    ) -> None:
         try:
             seconds = duration.parse_duration(when)
         except ValueError as error:
@@ -115,6 +271,7 @@ class Reminders(commands.Cog):
                 user_id=ctx.author.id,
                 content=content,
                 seconds=seconds,
+                dm=destination == "dm",
             )
         except ValueError as error:
             await ctx.reply(embed=error_embed("登録できません", str(error)), mention_author=False)
@@ -125,6 +282,7 @@ class Reminders(commands.Cog):
         )
         field(embed, "内容", reminder.content, inline=False)
         field(embed, "通知までの時間", duration.format_duration(seconds), inline=True)
+        field(embed, "通知先", "DM（届かない場合はこのチャンネル）" if reminder.dm else "このチャンネル", inline=True)
         await ctx.reply(embed=embed, mention_author=False)
 
     @remind.command(name="list", description="自分が登録しているリマインダーの一覧を表示します。")
@@ -138,7 +296,8 @@ class Reminders(commands.Cog):
             remain = max(0, int((due - datetime.now(UTC)).total_seconds()))
             embed.add_field(
                 name=f"#{reminder.id} — {_timestamp(reminder.due_at)}",
-                value=f"{reminder.content}\n残り: {duration.format_duration(remain)}",
+                value=f"{reminder.content}\n残り: {duration.format_duration(remain)}"
+                + (" ・ 通知先: DM" if reminder.dm else " ・ 通知先: チャンネル"),
                 inline=False,
             )
         await ctx.reply(embed=embed, mention_author=False)

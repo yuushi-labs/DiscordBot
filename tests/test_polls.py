@@ -85,3 +85,22 @@ async def test_result_lines(db):
     assert lines[0][1] == 2
     assert round(lines[0][2]) == 67
     assert lines[1][1] == 1
+
+
+async def test_votes_of_and_clear(db):
+    await _create_poll(db, multiple=True)
+    await polls.toggle_vote(db, 50, 7, "a")
+    await polls.toggle_vote(db, 50, 7, "b")
+    assert await polls.votes_of(db, 50, 7) == ["a", "b"]
+    assert sorted(await polls.votes_of(db, 50, 8)) == []
+    assert await polls.clear_votes(db, 50, 7) == 2
+    assert await polls.counts(db, 50) == {}
+    assert await polls.clear_votes(db, 50, 7) == 0
+
+
+async def test_clear_votes_after_end(db):
+    await _create_poll(db)
+    await polls.toggle_vote(db, 50, 7, "a")
+    await polls.end(db, 50)
+    assert await polls.clear_votes(db, 50, 7) == 0
+    assert await polls.votes_of(db, 50, 7) == ["a"]

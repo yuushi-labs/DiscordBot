@@ -27,6 +27,8 @@ class Reminder:
     sent_at: str | None = None
     canceled: bool = False
     message_id: int | None = None
+    dm: bool = False
+    completed_at: str | None = None
 
     @property
     def due_datetime(self) -> datetime:
@@ -49,6 +51,8 @@ def _row(row) -> Reminder:
         sent_at=row["sent_at"],
         canceled=bool(row["canceled"]),
         message_id=int(row["message_id"]) if row["message_id"] is not None else None,
+        dm=bool(row["dm"]),
+        completed_at=row["completed_at"],
     )
 
 
@@ -77,6 +81,7 @@ async def create(
     content: str,
     seconds: int,
     now: datetime | None = None,
+    dm: bool = False,
 ) -> Reminder:
     active = await list_active(db, user_id)
     if len(active) >= MAX_ACTIVE_PER_USER:
@@ -85,10 +90,10 @@ async def create(
     due_at = due_iso(seconds, now=now)
     cursor = await db.conn.execute(
         """
-        INSERT INTO reminders (guild_id, channel_id, user_id, content, due_at, created_at, canceled)
-        VALUES (?, ?, ?, ?, ?, ?, 0)
+        INSERT INTO reminders (guild_id, channel_id, user_id, content, due_at, created_at, canceled, dm)
+        VALUES (?, ?, ?, ?, ?, ?, 0, ?)
         """,
-        (guild_id, int(channel_id), int(user_id), clean_content(content), due_at, created),
+        (guild_id, int(channel_id), int(user_id), clean_content(content), due_at, created, int(bool(dm))),
     )
     reminder_id = int(cursor.lastrowid or 0)
     await cursor.close()
@@ -101,6 +106,7 @@ async def create(
         content=clean_content(content),
         due_at=due_at,
         created_at=created,
+        dm=bool(dm),
     )
 
 
@@ -149,12 +155,68 @@ async def due(db: Database, *, now: datetime | None = None, limit: int = 20) -> 
     return [_row(row) for row in rows]
 
 
-async def mark_sent(db: Database, reminder_id: int) -> bool:
+async def mark_sent(db: Database, reminder_id: int, message_id: int | None = None) -> bool:
     cursor = await db.conn.execute(
-        "UPDATE reminders SET sent_at = ? WHERE id = ? AND sent_at IS NULL",
-        (_now(), int(reminder_id)),
+        "UPDATE reminders SET sent_at = ?, message_id = COALESCE(?, message_id) WHERE id = ? AND sent_at IS NULL",
+        (_now(), int(message_id) if message_id is not None else None, int(reminder_id)),
     )
     updated = cursor.rowcount
     await cursor.close()
     await db.conn.commit()
     return bool(updated)
+
+
+async def get_by_message(db: Database, message_id: int) -> Reminder | None:
+    """通知メッセージ ID からリマインダーを引く（スヌーズ・完了ボタン用）。"""
+    cursor = await db.conn.execute(
+        "SELECT * FROM reminders WHERE message_id = ? ORDER BY id DESC LIMIT 1",
+        (int(message_id),),
+    )
+    row = await cursor.fetchone()
+    await cursor.close()
+    return _row(row) if row else None
+
+
+async def complete(db: Database, message_id: int, user_id: int) -> bool:
+    """通知を「完了」にする（本人のみ・一度きり）。"""
+    cursor = await db.conn.execute(
+        """
+        UPDATE reminders SET completed_at = ?
+        WHERE message_id = ? AND user_id = ? AND completed_at IS NULL
+        """,
+        (_now(), int(message_id), int(user_id)),
+    )
+    updated = cursor.rowcount
+    await cursor.close()
+    await db.conn.commit()
+    return bool(updated)
+
+
+async def snooze(db: Database, message_id: int, user_id: int, seconds: int) -> Reminder | None:
+    """通知をスヌーズして、同じ内容のリマインダーを再登録する。"""
+    if seconds <= 0:
+        raise ValueError("スヌーズは 1 秒以上後にしてください。")
+    cursor = await db.conn.execute(
+        """
+        UPDATE reminders SET completed_at = ?
+        WHERE message_id = ? AND user_id = ? AND completed_at IS NULL
+        """,
+        (_now(), int(message_id), int(user_id)),
+    )
+    updated = cursor.rowcount
+    await cursor.close()
+    await db.conn.commit()
+    if not updated:
+        return None
+    original = await get_by_message(db, message_id)
+    if original is None:
+        return None
+    return await create(
+        db,
+        guild_id=original.guild_id,
+        channel_id=original.channel_id,
+        user_id=int(user_id),
+        content=original.content,
+        seconds=int(seconds),
+        dm=original.dm,
+    )

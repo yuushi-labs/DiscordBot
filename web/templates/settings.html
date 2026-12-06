@@ -1,0 +1,117 @@
+{% extends "base.html" %}
+{% block title %}管理設定{% endblock %}
+{% block content %}
+<section class="hero">
+  <div>
+    <h1>管理・荒らし対策の設定</h1>
+    <p class="lead">保存するとすぐに Bot へ反映されます（Bot の再起動は不要）。変更は監査ログに残ります。</p>
+  </div>
+</section>
+
+{% if saved %}<p class="alert alert-ok">設定を保存しました。反映を確認するため、必要なら Bot のログチャンネルを見てください。</p>{% endif %}
+{% if error %}<p class="alert alert-error">保存できませんでした: {{ error }}</p>{% endif %}
+
+<form method="post" action="/guilds/{{ guild.id }}/settings" class="stack" data-confirm="この内容で設定を保存しますか？">
+  <input type="hidden" name="csrf" value="{{ csrf }}" />
+
+  <section class="card">
+    <h2>プリセットとお試し監視</h2>
+    <div class="radio-cards">
+      {% for key, label in presets.items() %}
+      <label class="radio-card">
+        <input type="radio" name="preset" value="{{ key }}" {{ 'checked' if settings.preset == key }} />
+        <span class="radio-title">{{ label }}</span>
+        <span class="muted small">
+          {% if key == 'relaxed' %}誤検知を最優先で避けます。警告・削除が中心。
+          {% elif key == 'strict' %}早めに止めます。新規アカウントの参加制限も強め。
+          {% else %}推奨。警告 → タイムアウトの段階的処置。{% endif %}
+        </span>
+      </label>
+      {% endfor %}
+    </div>
+    <label class="check">
+      <input type="checkbox" name="dry_run" value="1" {{ 'checked' if settings.dry_run }} />
+      <span>🧪 お試し監視（ドライラン）— 検知と記録だけ行い、実際の処罰はしません</span>
+    </label>
+    <p class="muted small">導入直後は ON のままログを確認し、誤検知がなければ OFF にすると安全です。</p>
+  </section>
+
+  <section class="card">
+    <h2>通知先・ロール</h2>
+    <div class="form-grid">
+      <label class="field">
+        <span>ログチャンネル（検知・処罰・チケット）</span>
+        {% if channels %}
+        <select name="log_channel_id">
+          <option value="">未設定</option>
+          {% for channel in channels if channel.type != 'voice' %}
+          <option value="{{ channel.id }}" {{ 'selected' if settings.log_channel_id|string == channel.id|string }}>#{{ channel.name }}</option>
+          {% endfor %}
+        </select>
+        {% else %}
+        <input type="text" inputmode="numeric" name="log_channel_id" value="{{ settings.log_channel_id or '' }}" placeholder="例: 123456789012345678" />
+        <span class="hint">Bot と同一プロセスで動いているときはチャンネル名から選べます。</span>
+        {% endif %}
+      </label>
+      <label class="field">
+        <span>隔離ロール</span>
+        {% if roles %}
+        <select name="quarantine_role_id">
+          <option value="">未設定（タイムアウトのみ）</option>
+          {% for role in roles %}
+          <option value="{{ role.id }}" {{ 'selected' if settings.quarantine_role_id|string == role.id|string }}>{{ role.name }}</option>
+          {% endfor %}
+        </select>
+        {% else %}
+        <input type="text" inputmode="numeric" name="quarantine_role_id" value="{{ settings.quarantine_role_id or '' }}" />
+        {% endif %}
+      </label>
+      <label class="field">
+        <span>管理者 / Mod ロールの ID（カンマ区切り）</span>
+        <input type="text" name="admin_role_ids" value="{{ settings.admin_role_ids | join(', ') }}" placeholder="123456789012345678, 234567890123456789" />
+        <span class="hint">このロールを持つ人はモデレーション操作と誤検知解除ができます。</span>
+      </label>
+      <label class="field">
+        <span>除外ロールの ID（カンマ区切り）</span>
+        <input type="text" name="exempt_role_ids" value="{{ settings.exempt_role_ids | join(', ') }}" placeholder="他 Bot のロールなど" />
+        <span class="hint">このロールを持つ人は荒らし検知の対象外になります。</span>
+      </label>
+    </div>
+  </section>
+
+  <section class="card">
+    <h2>Heat のしきい値</h2>
+    <p class="muted small">この値以上でその段階に進みます。段階の順番（削除 → 警告 → タイムアウト → 隔離 → Kick → BAN）は崩せません。</p>
+    <div class="form-grid">
+      {% for key, label in stage_labels.items() %}
+      <label class="field">
+        <span>{{ label }}（現在 {{ '%.1f' | format(thresholds[key]) }}）</span>
+        <input type="number" step="0.5" min="0" name="threshold_{{ key }}" value="{{ '%g' | format(thresholds[key]) }}" />
+      </label>
+      {% endfor %}
+    </div>
+  </section>
+
+  <section class="card">
+    <h2>検知の配点</h2>
+    <p class="muted small">1 件の挙動に対して加算する Heat です。大きいほど厳しく検知します。</p>
+    <div class="form-grid">
+      {% for key, value in weights.items() %}
+      <label class="field">
+        <span>{{ key }}</span>
+        <input type="number" step="0.5" min="0" name="weight_{{ key }}" value="{{ '%g' | format(value) }}" />
+      </label>
+      {% endfor %}
+      <label class="field">
+        <span>1 分あたりの減衰量</span>
+        <input type="number" step="0.1" min="0" name="decay_per_minute" value="{{ '%g' | format(settings.overrides.get('decay_per_minute', 1.0)) }}" />
+      </label>
+    </div>
+  </section>
+
+  <div class="sticky-actions">
+    <button class="button button-primary" type="submit">この内容で保存する</button>
+    <span class="muted small">保存前に確認のダイアログが出ます。</span>
+  </div>
+</form>
+{% endblock %}
