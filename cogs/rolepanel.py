@@ -123,11 +123,19 @@ class RolePanelView(discord.ui.View):
                 ephemeral=True,
             )
             return
+        if interaction.message is None:
+            await interaction.response.send_message(embed=error_embed("操作できません"), ephemeral=True)
+            return
         values = interaction.data.get("values") if interaction.data else None
-        raw = values[0] if values else ""
-        try:
-            role_id = int(raw)
-        except (TypeError, ValueError):
+        selected: list[int] = []
+        for raw in values or []:
+            try:
+                value = int(raw)
+            except (TypeError, ValueError):
+                continue
+            if value not in selected:
+                selected.append(value)
+        if not selected:
             await interaction.response.send_message(embed=error_embed("ロールを特定できません"), ephemeral=True)
             return
         panel = await rolepanel_service.get_panel(interaction.client.db, interaction.message.id)  # type: ignore[attr-defined]
@@ -137,47 +145,56 @@ class RolePanelView(discord.ui.View):
                 ephemeral=True,
             )
             return
-        if role_id not in panel.role_ids:
+        plan = rolepanel_service.plan_toggle(
+            [role.id for role in interaction.user.roles],
+            panel.role_ids,
+            selected,
+            multiple=panel.multiple,
+        )
+        if plan.empty and not plan.ignored:
             await interaction.response.send_message(
                 embed=error_embed("このロールは選べません", "パネルの設定が更新された可能性があります。"),
                 ephemeral=True,
             )
             return
-        role = interaction.guild.get_role(role_id)
-        if role is None:
-            await interaction.response.send_message(
-                embed=error_embed("ロールが見つかりません", "ロールが削除された可能性があります。"),
-                ephemeral=True,
-            )
-            return
-        reason = can_assign(interaction.guild, role)
-        if reason is not None:
-            await interaction.response.send_message(embed=error_embed("操作できません", reason), ephemeral=True)
+
+        add_roles: list[discord.Role] = []
+        remove_roles: list[discord.Role] = []
+        problems: list[str] = []
+        for role_id in plan.add:
+            role = interaction.guild.get_role(role_id)
+            if role is None:
+                problems.append(f"`{role_id}`: ロールが削除された可能性があります。")
+                continue
+            reason = can_assign(interaction.guild, role)
+            if reason is not None:
+                problems.append(f"{role.mention}: {reason}")
+            else:
+                add_roles.append(role)
+        for role_id in plan.remove:
+            role = interaction.guild.get_role(role_id)
+            if role is None:
+                continue
+            # 単一選択で他のロールを外す場合は、外せないロールを黙って残す。
+            if can_assign(interaction.guild, role) is not None:
+                continue
+            remove_roles.append(role)
+        for role_id in plan.ignored:
+            problems.append(f"`{role_id}`: このパネルでは選べないロールです。")
+
+        if not add_roles and not remove_roles:
+            embed = error_embed("ロールを変更できません", "\n".join(problems) or "Bot の権限を確認してください。")
+            await interaction.response.send_message(embed=embed, ephemeral=True)
             return
 
         member = interaction.user
-        action, _ = rolepanel_service.toggle([role.id for role in member.roles], role_id)
         # ロール操作は複数回の API 呼び出しになるため、先に応答を保留する。
         await interaction.response.defer(ephemeral=True)
         try:
-            if action == "removed":
-                await member.remove_roles(role, reason="ロールパネル")
-            else:
-                if not panel.multiple:
-                    # 単一選択: パネル対象の他のロールを外してから付ける。
-                    others = [
-                        guild_role
-                        for rid in panel.role_ids
-                        if rid != role_id and (guild_role := interaction.guild.get_role(rid))
-                    ]
-                    removable = [
-                        other
-                        for other in others
-                        if other in member.roles and can_assign(interaction.guild, other) is None
-                    ]
-                    if removable:
-                        await member.remove_roles(*removable, reason="ロールパネル（単一選択）")
-                await member.add_roles(role, reason="ロールパネル")
+            if remove_roles:
+                await member.remove_roles(*remove_roles, reason="ロールパネル")
+            if add_roles:
+                await member.add_roles(*add_roles, reason="ロールパネル")
         except discord.Forbidden:
             await interaction.followup.send(
                 embed=error_embed("ロールを変更できません", "Bot の権限やロールの位置を確認してください。"),
@@ -192,8 +209,17 @@ class RolePanelView(discord.ui.View):
             )
             return
 
-        message = f"{role.mention} を外しました。" if action == "removed" else f"{role.mention} を付けました。"
-        await interaction.followup.send(embed=success_embed("ロールを変更しました", message), ephemeral=True)
+        lines: list[str] = []
+        if add_roles:
+            lines.append("**付けたロール**\n" + "\n".join(f"✅ {role.mention}" for role in add_roles))
+        if remove_roles:
+            lines.append("**外したロール**\n" + "\n".join(f"🗑️ {role.mention}" for role in remove_roles))
+        embed = success_embed("ロールを変更しました", "\n".join(lines))
+        if problems:
+            field(embed, "⚠️ 変更できなかったロール", _clip("\n".join(problems), 1000), inline=False)
+        if not panel.multiple:
+            embed.set_footer(text="1 つだけ選べるパネルです。別のロールを選ぶと切り替わります。")
+        await interaction.followup.send(embed=embed, ephemeral=True)
 
     async def check_roles(self, interaction: discord.Interaction) -> None:
         """押した人がこのパネルから今どれを持っているかをエフェメラル表示する。"""

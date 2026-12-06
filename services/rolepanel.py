@@ -215,3 +215,65 @@ def toggle(role_ids: list[int], role_id: int) -> tuple[str, list[int]]:
     if value in role_ids:
         return "removed", [role_id for role_id in role_ids if role_id != value]
     return "added", [*role_ids, value]
+
+
+@dataclass(slots=True)
+class TogglePlan:
+    """1 回のセレクト操作で行うロールの付け外し（複数選択対応）。"""
+
+    add: list[int] = field(default_factory=list)
+    remove: list[int] = field(default_factory=list)
+    ignored: list[int] = field(default_factory=list)
+
+    @property
+    def empty(self) -> bool:
+        """付け外しが 1 件もないか。"""
+        return not self.add and not self.remove
+
+
+def plan_toggle(
+    member_role_ids: list[int],
+    panel_role_ids: list[int],
+    selected: list[int],
+    *,
+    multiple: bool,
+) -> TogglePlan:
+    """セレクトで選ばれたロールすべてから付け外しを組み立てる（純粋関数）。
+
+    - 複数選択（`multiple=True`）: 選ばれた各ロールを個別にトグルする。
+    - 単一選択（`multiple=False`）: 最初の 1 つだけを対象にし、付与する場合は
+      パネル内の他のロールを外す（Carl-bot の「unique」と同じ切り替え）。
+    - パネルに無いロールは `ignored` に入れ、何もしない。
+    """
+    panel: list[int] = list(dict.fromkeys(int(role_id) for role_id in panel_role_ids))
+    held = {int(role_id) for role_id in member_role_ids}
+    original_held = set(held)
+    plan = TogglePlan()
+
+    valid: list[int] = []
+    for role_id in selected:
+        try:
+            value = int(role_id)
+        except (TypeError, ValueError):
+            continue
+        if value not in panel:
+            if value not in plan.ignored:
+                plan.ignored.append(value)
+            continue
+        if value not in valid:
+            valid.append(value)
+    if not multiple:
+        valid = valid[:1]
+
+    for role_id in valid:
+        if role_id in held:
+            plan.remove.append(role_id)
+            held.discard(role_id)
+        else:
+            plan.add.append(role_id)
+            held.add(role_id)
+
+    if not multiple and plan.add:
+        target = plan.add[0]
+        plan.remove = [role_id for role_id in panel if role_id != target and role_id in original_held]
+    return plan

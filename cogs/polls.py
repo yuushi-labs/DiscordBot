@@ -3,13 +3,15 @@
 from __future__ import annotations
 
 import logging
+from datetime import datetime
 from typing import TYPE_CHECKING
 
 import discord
 from discord import app_commands
-from discord.ext import commands
+from discord.ext import commands, tasks
 
-from cogs.ui import error_embed, info_embed, success_embed, warning_embed
+from cogs.ui import error_embed, field, info_embed, success_embed, warning_embed
+from services import duration as duration_service
 from services import polls as poll_service
 
 if TYPE_CHECKING:
@@ -18,6 +20,16 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 OPTION_LABELS = ("A", "B", "C", "D", "E")
+AUTO_CLOSE_MIN_SECONDS = 60
+AUTO_CLOSE_MAX_SECONDS = 30 * 24 * 60 * 60
+
+
+def _timestamp(iso: str) -> str:
+    try:
+        moment = datetime.fromisoformat(iso)
+    except ValueError:
+        return iso
+    return f"<t:{int(moment.timestamp())}:R>"
 
 
 def bar(count: int, total: int, *, width: int = 12) -> str:
@@ -56,6 +68,13 @@ def poll_embed(
             inline=False,
         )
     embed.set_footer(text=f"投票者数: {total} 人" + (" ・ 締切済み" if ended else ""))
+    if poll.ends_at:
+        field(
+            embed,
+            "締切",
+            _timestamp(poll.ends_at) + ("（終了）" if ended else ""),
+            inline=True,
+        )
     return embed
 
 
@@ -291,12 +310,62 @@ class Polls(commands.Cog):
     async def cog_load(self) -> None:
         self.bot.add_view(PollView())
 
+    async def cog_unload(self) -> None:
+        if self.poll_loop.is_running():
+            self.poll_loop.cancel()
+
+    @commands.Cog.listener()
+    async def on_ready(self) -> None:
+        if not self.poll_loop.is_running():
+            self.poll_loop.start()
+
+    @tasks.loop(seconds=20)
+    async def poll_loop(self) -> None:
+        """期限到来した投票を自動で締め切り、Embed とボタンを更新する。"""
+        try:
+            due = await poll_service.due(self.bot.db)
+        except Exception:
+            logger.exception("投票の期限確認に失敗しました")
+            return
+        for poll in due:
+            await self._close_due(poll.message_id)
+
+    @poll_loop.before_loop
+    async def before_poll_loop(self) -> None:
+        await self.bot.wait_until_ready()
+
+    async def _close_due(self, message_id: int) -> None:
+        ended = await poll_service.end(self.bot.db, message_id)
+        if ended is None:
+            return
+        counts = await poll_service.counts(self.bot.db, message_id)
+        voters = await poll_service.voters(self.bot.db, message_id)
+        total = await poll_service.total_voters(self.bot.db, message_id)
+        channel = self.bot.get_channel(ended.channel_id)
+        if channel is None:
+            try:
+                channel = await self.bot.fetch_channel(ended.channel_id)
+            except (discord.NotFound, discord.Forbidden, discord.HTTPException):
+                logger.warning("投票チャンネルを取得できませんでした: %s", ended.channel_id)
+                return
+        if channel is None or not hasattr(channel, "fetch_message"):
+            return
+        try:
+            message = await channel.fetch_message(message_id)  # type: ignore[attr-defined]
+            await message.edit(
+                embed=poll_embed(ended, counts, voters=voters, total=total, ended=True),
+                view=PollView(ended),
+            )
+        except (discord.NotFound, discord.Forbidden, discord.HTTPException):
+            logger.warning("投票メッセージを締切時に更新できませんでした: %s", message_id)
+
     @commands.hybrid_command(name="poll", description="ボタン式の投票・アンケートを作成します。")
     @app_commands.describe(
         title="アンケートのタイトル",
         options="選択肢（`|` または改行で区切って 2〜5 個）",
         multiple="複数選択を許可するか",
         anonymous="匿名投票にするか（投票者を表示しない）",
+        duration="自動締切までの時間（例: 30m、2h。省略すると手動で締め切ります）",
     )
     @commands.guild_only()
     async def poll(
@@ -306,12 +375,20 @@ class Polls(commands.Cog):
         options: str,
         multiple: bool = False,
         anonymous: bool = False,
+        duration: str | None = None,
     ) -> None:
         guild = ctx.guild
         assert guild is not None
         try:
             parsed = poll_service.parse_options(options)
             poll_service.clean_title(title)
+            seconds = (
+                duration_service.parse_duration(
+                    duration, minimum=AUTO_CLOSE_MIN_SECONDS, maximum=AUTO_CLOSE_MAX_SECONDS
+                )
+                if duration is not None and duration.strip()
+                else None
+            )
         except ValueError as error:
             await ctx.reply(embed=error_embed("作成できません", str(error)), mention_author=False)
             return
@@ -324,6 +401,7 @@ class Polls(commands.Cog):
             options=parsed,
             multiple=multiple,
             anonymous=anonymous,
+            ends_at=(poll_service.deadline_after(seconds) if seconds is not None else None),
         )
         message = await ctx.reply(
             embed=poll_embed(preview, {}, total=0),
@@ -340,6 +418,7 @@ class Polls(commands.Cog):
             options=parsed,
             multiple=multiple,
             anonymous=anonymous,
+            duration_seconds=seconds,
         )
         try:
             await message.edit(embed=poll_embed(poll, {}, total=0), view=PollView(poll))

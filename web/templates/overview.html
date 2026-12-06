@@ -64,6 +64,12 @@
       <a class="button button-primary" href="/guilds/{{ card.id }}/settings">設定をひらく</a>
       <a class="button" href="/guilds/{{ card.id }}/analytics">統計を見る</a>
     </div>
+    {% if not card.bot_present and card.invite_url %}
+    <div class="invite-hint">
+      <p class="muted small">このサーバーにはまだ Bot がいません。招待すると、ここから設定できるようになります。</p>
+      <a class="button button-primary" href="{{ card.invite_url }}" target="_blank" rel="noopener">Bot をサーバーに招待する</a>
+    </div>
+    {% endif %}
   </article>
   {% endfor %}
 </div>

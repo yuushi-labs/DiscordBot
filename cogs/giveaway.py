@@ -11,7 +11,7 @@ from discord import app_commands
 from discord.ext import commands, tasks
 
 from cogs.ui import error_embed, field, info_embed, success_embed, warning_embed
-from services import duration
+from services import duration, view_state
 from services import giveaway as giveaway_service
 
 if TYPE_CHECKING:
@@ -57,6 +57,39 @@ def giveaway_embed(
     else:
         embed.add_field(name="参加方法", value="下の **参加する** ボタンを押してください。", inline=False)
     return embed
+
+
+async def refresh_giveaway_message(
+    client: discord.Client,
+    giveaway: giveaway_service.Giveaway,
+    *,
+    entries: int,
+) -> bool:
+    """元の抽選メッセージの Embed（参加者数・当選確率）を最新にする。"""
+    channel = client.get_channel(giveaway.channel_id)
+    if channel is None:
+        try:
+            channel = await client.fetch_channel(giveaway.channel_id)
+        except (discord.NotFound, discord.Forbidden, discord.HTTPException):
+            logger.warning("抽選チャンネルを取得できませんでした: %s", giveaway.channel_id)
+            return False
+    if channel is None or not hasattr(channel, "fetch_message"):
+        return False
+    try:
+        message = await channel.fetch_message(giveaway.message_id)  # type: ignore[attr-defined]
+        await message.edit(
+            embed=giveaway_embed(
+                giveaway,
+                entries=entries,
+                winners=giveaway.winner_ids or None,
+                guild=message.guild,
+            ),
+            view=None if giveaway.ended else GiveawayView(),
+        )
+    except (discord.NotFound, discord.Forbidden, discord.HTTPException):
+        logger.warning("抽選メッセージを更新できませんでした: %s", giveaway.message_id)
+        return False
+    return True
 
 
 class GiveawayView(discord.ui.View):
@@ -106,15 +139,106 @@ class GiveawayView(discord.ui.View):
             )
             return
         count = await giveaway_service.entry_count(interaction.client.db, interaction.message.id)  # type: ignore[attr-defined]
-        message = "参加しました！当選をお待ちください。" if result == "joined" else "すでに参加しています。"
+        if result == "joined":
+            message = (
+                "参加しました！当選をお待ちください。\n間違えて参加した場合は下の **参加を取り消す** を押してください。"
+            )
+        else:
+            message = "すでに参加しています。\n参加を取り消す場合は下の **参加を取り消す** を押してください。"
         chance = giveaway_service.probability(count, giveaway.winners) if giveaway else 0.0
         await interaction.response.send_message(
             embed=success_embed(
                 "抽選に参加しました",
                 f"{message}\n現在の参加者: **{count}** 人（当選確率: 約 {chance:.1f}%）",
             ),
+            view=GiveawayLeaveView(),
             ephemeral=True,
         )
+        # 参加を取り消すボタンが対象の抽選を引けるよう、エフェメラルメッセージ ID に紐づけて保存する。
+        try:
+            ephemeral = await interaction.original_response()
+            await view_state.save(
+                interaction.client.db,  # type: ignore[attr-defined]
+                message_id=ephemeral.id,
+                guild_id=interaction.guild_id or 0,
+                kind="giveaway_leave",
+                payload={"giveaway_message_id": interaction.message.id, "user_id": interaction.user.id},
+            )
+        except (discord.HTTPException, AttributeError):
+            logger.warning("参加取り消しボタンの状態を保存できませんでした: %s", interaction.message.id)
+        if giveaway is not None:
+            await refresh_giveaway_message(interaction.client, giveaway, entries=count)
+
+
+class GiveawayLeaveView(discord.ui.View):
+    """「参加する」を押したあとのエフェメラルメッセージに出す参加取り消しボタン（永続）。"""
+
+    def __init__(self) -> None:
+        super().__init__(timeout=None)
+        leave = discord.ui.Button(
+            label="参加を取り消す",
+            style=discord.ButtonStyle.secondary,
+            emoji="🚪",
+            custom_id="giveaway:leave",
+        )
+        leave.callback = self.leave_giveaway  # type: ignore[method-assign]
+        self.add_item(leave)
+
+    async def leave_giveaway(self, interaction: discord.Interaction) -> None:
+        if interaction.message is None:
+            await interaction.response.send_message(embed=error_embed("取り消せません"), ephemeral=True)
+            return
+        db = interaction.client.db  # type: ignore[attr-defined]
+        state = await view_state.get(db, interaction.message.id)
+        target_id = 0
+        owner_id = 0
+        if state is not None:
+            try:
+                target_id = int(state.payload.get("giveaway_message_id") or 0)
+                owner_id = int(state.payload.get("user_id") or 0)
+            except (TypeError, ValueError):
+                target_id = 0
+        if not target_id:
+            await interaction.response.send_message(
+                embed=error_embed("参加を取り消せません", "抽選メッセージからもう一度「参加する」を押してください。"),
+                ephemeral=True,
+            )
+            return
+        if owner_id and owner_id != interaction.user.id:
+            await interaction.response.send_message(
+                embed=error_embed("操作できません", "このボタンは参加した本人だけが使えます。"), ephemeral=True
+            )
+            return
+        result = await giveaway_service.leave(db, target_id, interaction.user.id)
+        if result == "missing":
+            await interaction.response.edit_message(
+                embed=error_embed("抽選が見つかりません", "この抽選は登録されていません。"), view=None
+            )
+            return
+        if result == "ended":
+            await interaction.response.edit_message(
+                embed=warning_embed("終了しています", "締め切られた抽選からは取り消せません。"), view=None
+            )
+            return
+        if result == "not_joined":
+            await interaction.response.edit_message(
+                embed=warning_embed("参加していません", "この抽選にはまだ参加していません。"), view=None
+            )
+            return
+        giveaway = await giveaway_service.get(db, target_id)
+        count = await giveaway_service.entry_count(db, target_id)
+        chance = giveaway_service.probability(count, giveaway.winners) if giveaway else 0.0
+        await interaction.response.edit_message(
+            embed=success_embed(
+                "参加を取り消しました",
+                f"抽選から抜けました。\n現在の参加者: **{count}** 人（当選確率: 約 {chance:.1f}%）\n"
+                "また参加する場合は元のメッセージの「参加する」を押してください。",
+            ),
+            view=None,
+        )
+        await view_state.delete(db, interaction.message.id)
+        if giveaway is not None:
+            await refresh_giveaway_message(interaction.client, giveaway, entries=count)
 
 
 class Giveaway(commands.Cog):
@@ -127,6 +251,7 @@ class Giveaway(commands.Cog):
 
     async def cog_load(self) -> None:
         self.bot.add_view(GiveawayView())
+        self.bot.add_view(GiveawayLeaveView())
 
     @commands.Cog.listener()
     async def on_ready(self) -> None:

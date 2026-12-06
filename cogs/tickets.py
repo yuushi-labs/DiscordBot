@@ -282,7 +282,12 @@ class TicketControlView(discord.ui.View):
             return
         if result == "mine":
             await interaction.response.send_message(
-                embed=info_embed("すでに担当しています", "このチケットはあなたが担当しています。"), ephemeral=True
+                embed=info_embed(
+                    "すでに担当しています",
+                    "このチケットはあなたが担当しています。\n担当を外す場合は下の **担当を外す** を押してください。",
+                ),
+                view=TicketUnclaimView(),
+                ephemeral=True,
             )
             return
         if result != "claimed" or updated is None:
@@ -332,6 +337,72 @@ class TicketControlView(discord.ui.View):
                 "会話ログ（Transcript）はログチャンネルへ保存するので、あとから確認できます。",
             ),
             view=TicketCloseView(),
+            ephemeral=True,
+        )
+
+
+class TicketUnclaimView(discord.ui.View):
+    """担当を外すボタン（永続）。「すでに担当しています」のエフェメラルに出す。"""
+
+    def __init__(self) -> None:
+        super().__init__(timeout=None)
+        unclaim = discord.ui.Button(
+            label="担当を外す",
+            style=discord.ButtonStyle.secondary,
+            emoji="🙋",
+            custom_id="tickets:unclaim:confirm",
+        )
+        unclaim.callback = self.confirm_unclaim  # type: ignore[method-assign]
+        self.add_item(unclaim)
+
+    async def confirm_unclaim(self, interaction: discord.Interaction) -> None:
+        if interaction.guild is None or not isinstance(interaction.channel, discord.TextChannel):
+            await interaction.response.send_message(embed=error_embed("操作できません"), ephemeral=True)
+            return
+        if not isinstance(interaction.user, discord.Member):
+            await interaction.response.send_message(embed=error_embed("操作できません"), ephemeral=True)
+            return
+        channel = interaction.channel
+        ticket = await ticket_service.get_by_channel(interaction.client.db, channel.id)  # type: ignore[attr-defined]
+        if ticket is None or ticket.status != "open":
+            await interaction.response.send_message(
+                embed=error_embed("担当を外せません", "このチャンネルは対応中のチケットではありません。"),
+                ephemeral=True,
+            )
+            return
+        staff = await _member_is_staff(interaction.user, interaction.guild, interaction.client.db)  # type: ignore[attr-defined]
+        if ticket.claimed_by != interaction.user.id and not staff:
+            await interaction.response.send_message(
+                embed=error_embed(
+                    "権限がありません",
+                    "担当を外せるのは担当者本人かスタッフ（「チャンネルの管理」権限または管理者ロール）だけです。"
+                    if ticket.claimed_by
+                    else "このチケットはまだ担当者がいません。",
+                ),
+                ephemeral=True,
+            )
+            return
+        result, updated = await ticket_service.unclaim(  # type: ignore[attr-defined]
+            interaction.client.db, channel.id, interaction.user.id, force=True
+        )
+        if result == "not_claimed" or updated is None:
+            await interaction.response.send_message(
+                embed=info_embed("担当者は未設定です", "このチケットは「🙋 未担当」になっています。"), ephemeral=True
+            )
+            return
+        if result != "unclaimed":
+            await interaction.response.send_message(
+                embed=error_embed("担当を外せません", "チケットはすでに終了しています。"), ephemeral=True
+            )
+            return
+        await refresh_status_message(interaction.client, channel, updated)  # type: ignore[attr-defined]
+        who = f"<@{interaction.user.id}> さんが" if staff and ticket.claimed_by != interaction.user.id else ""
+        await interaction.response.send_message(
+            embed=success_embed(
+                "担当を外しました",
+                f"{who}担当を外し、Embed を「🙋 未担当」に戻しました。\n"
+                "引き続き必要なときは「担当する」を押してください。",
+            ),
             ephemeral=True,
         )
 
@@ -399,20 +470,24 @@ def _number_from_name(name: str | None) -> int | None:
     return int(match.group(1)) if match else None
 
 
+async def _member_is_staff(member: discord.Member, guild: discord.Guild, db: object) -> bool:
+    """チャンネル管理権限か、設定済みの管理者/Mod ロールを持つスタッフか。"""
+    if member.guild_permissions.administrator or member.guild_permissions.manage_channels:
+        return True
+    try:
+        settings = await guild_settings.get_settings(db, guild.id)  # type: ignore[arg-type]
+    except Exception:
+        logger.exception("ギルド設定の取得に失敗しました")
+        return False
+    return any(role.id in set(settings.admin_role_ids) for role in member.roles)
+
+
 async def _is_staff(interaction: discord.Interaction, ticket: ticket_service.Ticket) -> bool:
     """チャンネル管理権限か、設定済みの管理者/Mod ロールを持つスタッフか。"""
     if interaction.guild is None or not isinstance(interaction.user, discord.Member):
         await interaction.response.send_message(embed=error_embed("操作できません"), ephemeral=True)
         return False
-    member = interaction.user
-    if member.guild_permissions.administrator or member.guild_permissions.manage_channels:
-        return True
-    try:
-        settings = await guild_settings.get_settings(interaction.client.db, interaction.guild.id)  # type: ignore[attr-defined]
-    except Exception:
-        logger.exception("ギルド設定の取得に失敗しました")
-        return False
-    if any(role.id in set(settings.admin_role_ids) for role in member.roles):
+    if await _member_is_staff(interaction.user, interaction.guild, interaction.client.db):  # type: ignore[attr-defined]
         return True
     await interaction.response.send_message(
         embed=error_embed(
@@ -422,6 +497,40 @@ async def _is_staff(interaction: discord.Interaction, ticket: ticket_service.Tic
         ephemeral=True,
     )
     return False
+
+
+async def find_status_message(client: discord.Client, channel: discord.TextChannel) -> discord.Message | None:
+    """チケット冒頭の案内メッセージ（Bot が「チケット ID」をフッターに入れた Embed）を探す。"""
+    try:
+        async for message in channel.history(limit=50, oldest_first=True):
+            if client.user is None or message.author.id != client.user.id or not message.embeds:
+                continue
+            embed = message.embeds[0]
+            footer = (embed.footer.text if embed.footer else "") or ""
+            if "チケット ID" in footer:
+                return message
+    except (discord.Forbidden, discord.HTTPException):
+        logger.warning("チケットの案内メッセージを検索できませんでした: %s", channel.id)
+    return None
+
+
+async def refresh_status_message(
+    client: discord.Client,
+    channel: discord.TextChannel,
+    ticket: ticket_service.Ticket,
+) -> bool:
+    """チケット冒頭の Embed（担当者欄）を最新の状態にする。"""
+    message = await find_status_message(client, channel)
+    if message is None:
+        return False
+    try:
+        await message.edit(
+            embed=ticket_status_embed(ticket, number=_number_from_name(channel.name), channel_name=channel.name)
+        )
+    except (discord.NotFound, discord.Forbidden, discord.HTTPException):
+        logger.warning("チケット案内メッセージの更新に失敗しました: %s", channel.id)
+        return False
+    return True
 
 
 async def _can_close(interaction: discord.Interaction, ticket: ticket_service.Ticket) -> bool:
@@ -552,6 +661,7 @@ class Tickets(commands.Cog):
     async def cog_load(self) -> None:
         self.bot.add_view(TicketPanelView())
         self.bot.add_view(TicketControlView())
+        self.bot.add_view(TicketUnclaimView())
         self.bot.add_view(TicketCloseView())
 
     @commands.hybrid_group(
@@ -650,6 +760,104 @@ class Tickets(commands.Cog):
             return
         await ctx.reply(
             embed=success_embed("メンバーを追加しました", f"{member.mention} がこのチケットを閲覧できます。"),
+            mention_author=False,
+        )
+
+    @ticket.command(name="unclaim", description="このチケットの担当を外します。")
+    async def unclaim(self, ctx: commands.Context) -> None:
+        if not isinstance(ctx.channel, discord.TextChannel) or not isinstance(ctx.author, discord.Member):
+            return
+        guild = ctx.guild
+        assert guild is not None
+        ticket = await ticket_service.get_by_channel(self.bot.db, ctx.channel.id)
+        if ticket is None or ticket.status != "open":
+            await ctx.reply(
+                embed=error_embed("チケットではありません", "チケットチャンネル内で実行してください。"),
+                mention_author=False,
+            )
+            return
+        staff = await _member_is_staff(ctx.author, guild, self.bot.db)
+        if ticket.claimed_by is None:
+            await ctx.reply(
+                embed=info_embed("担当者は未設定です", "このチケットは「🙋 未担当」になっています。"),
+                mention_author=False,
+            )
+            return
+        if ticket.claimed_by != ctx.author.id and not staff:
+            await ctx.reply(
+                embed=error_embed(
+                    "権限がありません",
+                    "担当を外せるのは担当者本人かスタッフ（「チャンネルの管理」権限または管理者ロール）だけです。\n"
+                    f"現在の担当者: <@{ticket.claimed_by}>",
+                ),
+                mention_author=False,
+            )
+            return
+        result, updated = await ticket_service.unclaim(self.bot.db, ctx.channel.id, ctx.author.id, force=True)
+        if result != "unclaimed" or updated is None:
+            await ctx.reply(
+                embed=error_embed("担当を外せません", "チケットはすでに終了しています。"), mention_author=False
+            )
+            return
+        await refresh_status_message(ctx.bot, ctx.channel, updated)
+        await ctx.reply(
+            embed=success_embed(
+                "担当を外しました",
+                f"<@{ticket.claimed_by}> の担当を解除し、Embed を「🙋 未担当」に戻しました。",
+            ),
+            mention_author=False,
+        )
+
+    @ticket.command(name="remove", description="このチケットからメンバーを外します。")
+    @app_commands.describe(member="このチケットから外すメンバー")
+    @commands.has_guild_permissions(manage_channels=True)
+    @commands.bot_has_guild_permissions(manage_channels=True)
+    async def remove(self, ctx: commands.Context, member: discord.Member) -> None:
+        if not isinstance(ctx.channel, discord.TextChannel):
+            return
+        ticket = await ticket_service.get_by_channel(self.bot.db, ctx.channel.id)
+        if ticket is None or ticket.status != "open":
+            await ctx.reply(
+                embed=error_embed("チケットではありません", "チケットチャンネル内で実行してください。"),
+                mention_author=False,
+            )
+            return
+        if member.id == ticket.user_id:
+            await ctx.reply(
+                embed=error_embed(
+                    "外せません",
+                    "チケットの作成者は外せません。対応を終える場合は「チケットを閉じる」を押してください。",
+                ),
+                mention_author=False,
+            )
+            return
+        if ctx.guild is not None and member.id == ctx.guild.me.id:
+            await ctx.reply(embed=error_embed("外せません", "Bot 自身は外せません。"), mention_author=False)
+            return
+        if member.id == getattr(ctx.author, "id", 0):
+            await ctx.reply(
+                embed=error_embed("外せません", "自分自身は外せません。他のスタッフに依頼してください。"),
+                mention_author=False,
+            )
+            return
+        try:
+            await ctx.channel.set_permissions(member, overwrite=None, reason=f"チケットから削除（{ctx.author}）")
+        except discord.Forbidden:
+            await ctx.reply(
+                embed=error_embed("外せません", "Bot に「チャンネルの管理」権限がありません。"),
+                mention_author=False,
+            )
+            return
+        except discord.HTTPException:
+            logger.exception("チケットからメンバーを外せませんでした")
+            await ctx.reply(embed=error_embed("外せません", "時間をおいて再試行してください。"), mention_author=False)
+            return
+        await ctx.reply(
+            embed=success_embed(
+                "メンバーを外しました",
+                f"{member.mention} の個別の閲覧権限を外しました。\n"
+                "⚠️ スタッフ用ロールなどで権限を持っている場合は、ロールを外さない限り閲覧できます。",
+            ),
             mention_author=False,
         )
 

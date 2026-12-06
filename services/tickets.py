@@ -272,6 +272,38 @@ async def claim(db: Database, channel_id: int, staff_id: int) -> tuple[str, Tick
     return "claimed", ticket
 
 
+async def unclaim(
+    db: Database,
+    channel_id: int,
+    user_id: int,
+    *,
+    force: bool = False,
+) -> tuple[str, Ticket | None]:
+    """チケットの担当を外す。
+
+    戻り値は `(結果, 最新のチケット)`。結果は `unclaimed` / `not_claimed`（担当者なし） /
+    `other`（別の人が担当中。`force=True` の管理者だけ解除できる） / `missing` / `closed`。
+    """
+    async with _LOCK:
+        ticket = await get_by_channel(db, channel_id)
+        if ticket is None:
+            return "missing", None
+        if ticket.status != "open":
+            return "closed", ticket
+        if ticket.claimed_by is None:
+            return "not_claimed", ticket
+        if ticket.claimed_by != int(user_id) and not force:
+            return "other", ticket
+        await db.conn.execute(
+            "UPDATE tickets SET claimed_by = NULL, claimed_at = NULL WHERE id = ?",
+            (ticket.id,),
+        )
+        await db.conn.commit()
+        ticket.claimed_by = None
+        ticket.claimed_at = None
+    return "unclaimed", ticket
+
+
 def transcript_filename(ticket: Ticket, channel_name: str | None = None) -> str:
     """Transcript のファイル名（`ticket-0001-username.md`）。"""
     base = channel_name or f"ticket-{ticket.id:04d}"

@@ -64,6 +64,41 @@ async def test_claim_ticket_once(db):
     assert (await tickets.claim(db, 300, 5))[0] == "closed"
 
 
+async def test_unclaim_own_ticket_once(db):
+    await tickets.open_ticket(db, guild_id=1, channel_id=400, user_id=7)
+    assert (await tickets.unclaim(db, 400, 5))[0] == "not_claimed"
+
+    await tickets.claim(db, 400, 5)
+    # 別のスタッフは force なしでは外せない。
+    assert (await tickets.unclaim(db, 400, 6))[0] == "other"
+    result, ticket = await tickets.unclaim(db, 400, 5)
+    assert result == "unclaimed"
+    assert ticket is not None
+    assert ticket.claimed_by is None
+    assert ticket.claimed_at is None
+    assert await tickets.claimed_count(db, 1) == 0
+
+    # 担当者なしの状態で再度外そうとしてもエラーにしない。
+    assert (await tickets.unclaim(db, 400, 5))[0] == "not_claimed"
+    assert (await tickets.unclaim(db, 999, 5))[0] == "missing"
+
+
+async def test_admin_can_unclaim_someone_else_with_force(db):
+    await tickets.open_ticket(db, guild_id=1, channel_id=401, user_id=7)
+    await tickets.claim(db, 401, 5)
+    result, ticket = await tickets.unclaim(db, 401, 9, force=True)
+    assert result == "unclaimed"
+    assert ticket is not None
+    assert ticket.claimed_by is None
+
+
+async def test_unclaim_closed_ticket(db):
+    await tickets.open_ticket(db, guild_id=1, channel_id=402, user_id=7)
+    await tickets.claim(db, 402, 5)
+    await tickets.close_ticket(db, 402, 5)
+    assert (await tickets.unclaim(db, 402, 5))[0] == "closed"
+
+
 def test_build_transcript_is_markdown_and_clips():
     ticket = tickets.Ticket(
         id=12,

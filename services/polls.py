@@ -10,7 +10,7 @@ import asyncio
 import json
 import re
 from dataclasses import dataclass, field
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 
 from services.database import Database
 
@@ -42,6 +42,13 @@ class Poll:
     anonymous: bool = False
     ended: bool = False
     created_at: str = ""
+    ends_at: str | None = None
+
+    @property
+    def ends_datetime(self) -> datetime | None:
+        if not self.ends_at:
+            return None
+        return datetime.fromisoformat(self.ends_at)
 
 
 def _now() -> str:
@@ -69,6 +76,7 @@ def _row(row) -> Poll:
         anonymous=bool(row["anonymous"]),
         ended=bool(row["ended"]),
         created_at=str(row["created_at"]),
+        ends_at=row["ends_at"],
     )
 
 
@@ -86,6 +94,13 @@ def parse_options(raw: str | list[str]) -> list[PollOption]:
         if len(label) > MAX_OPTION_LENGTH:
             raise ValueError(f"選択肢は {MAX_OPTION_LENGTH} 文字以内にしてください。")
     return [PollOption(id=option_id, label=label) for option_id, label in zip(OPTION_IDS, labels, strict=False)]
+
+
+def deadline_after(seconds: int, *, now: datetime | None = None) -> str:
+    """今から `seconds` 秒後の締切時刻（UTC の ISO 8601）を返す。"""
+    if int(seconds) <= 0:
+        raise ValueError("締切は 1 秒以上後にしてください。")
+    return ((now or datetime.now(UTC)) + timedelta(seconds=int(seconds))).isoformat()
 
 
 def clean_title(title: str) -> str:
@@ -108,7 +123,12 @@ async def create(
     options: list[PollOption],
     multiple: bool = False,
     anonymous: bool = False,
+    duration_seconds: int | None = None,
+    now: datetime | None = None,
 ) -> Poll:
+    ends_at: str | None = None
+    if duration_seconds is not None:
+        ends_at = deadline_after(duration_seconds, now=now)
     poll = Poll(
         message_id=int(message_id),
         guild_id=int(guild_id),
@@ -119,17 +139,19 @@ async def create(
         multiple=bool(multiple),
         anonymous=bool(anonymous),
         created_at=_now(),
+        ends_at=ends_at,
     )
     await db.conn.execute(
         """
         INSERT INTO polls
-            (message_id, guild_id, channel_id, author_id, title, options, multiple, anonymous, ended, created_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?)
+            (message_id, guild_id, channel_id, author_id, title, options, multiple, anonymous, ended, created_at, ends_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)
         ON CONFLICT(message_id) DO UPDATE SET
             title = excluded.title,
             options = excluded.options,
             multiple = excluded.multiple,
-            anonymous = excluded.anonymous
+            anonymous = excluded.anonymous,
+            ends_at = excluded.ends_at
         """,
         (
             poll.message_id,
@@ -141,6 +163,7 @@ async def create(
             1 if poll.multiple else 0,
             1 if poll.anonymous else 0,
             poll.created_at,
+            poll.ends_at,
         ),
     )
     await db.conn.commit()
@@ -267,6 +290,23 @@ async def end(db: Database, message_id: int) -> Poll | None:
         await db.conn.commit()
         poll.ended = True
     return poll
+
+
+async def due(db: Database, *, now: datetime | None = None, limit: int = 10) -> list[Poll]:
+    """締切時刻が来た未終了の投票（`duration` 付きで作成されたもの）。"""
+    moment = (now or datetime.now(UTC)).isoformat()
+    cursor = await db.conn.execute(
+        """
+        SELECT * FROM polls
+        WHERE ended = 0 AND ends_at IS NOT NULL AND ends_at <= ?
+        ORDER BY ends_at ASC
+        LIMIT ?
+        """,
+        (moment, int(limit)),
+    )
+    rows = await cursor.fetchall()
+    await cursor.close()
+    return [_row(row) for row in rows]
 
 
 def result_lines(poll: Poll, counts: dict[str, int], *, total: int) -> list[tuple[str, int, float]]:

@@ -28,15 +28,15 @@
 | `cogs/help.py` | ジャンル別ページ制ヘルプ（Button＋Select で切り替え）＋キーワード検索＋権限バッジ | `/help [genre] [query]` | あり（前へ / 目次 / 次へ Button・ジャンル Select） | 既定 `help` は `help_command=None` で無効化済み。表示はロード中のコマンドから自動生成。各コマンドに `👑 オーナー` / `🛡️ 管理者` / `👤 全員` のバッジを付ける |
 | `cogs/setup.py` | `/setup` 日本語ウィザード（Step 1〜4）と完了ダッシュボード | `/setup` | あり（ウィザード各ステップ・ダッシュボード・数値詳細 Modal） | 依存: `services/guild_settings`・`services/setup_sessions`・`services/backup` |
 | `cogs/admin.py` | 管理: モデレーション・履歴・監査ログ・構成バックアップ | `/warn` `/timeout` `/kick` `/ban` `/unban` `/purge` `/slowmode` `/lock` `/unlock` `/history` `/backup` | あり（BAN / Kick / purge / lock の確認 Button・理由 Modal） | 依存: `services/moderation`・`services/view_state`・`services/backup` |
-| `cogs/antiraid.py` | 荒らし対策: Heat 式アンチスパム・JoinGate・`/panic`・Anti-Nuke | `/panic on` `/panic off` `/antiraid status` | あり（検知ログの誤検知解除 Button・緊急ロックダウン確認/解除パネル） | 依存: `services/heat`・`antispam`・`raid`・`antinuke`・`detections`・`lockdown`・`view_state` |
-| `cogs/rolepanel.py` | ロールパネル: セレクトでロールを付け外しするパネルと設定管理 | `/rolepanel` `/rolepanel create` `/rolepanel add` `/rolepanel remove` `/rolepanel list` | あり（ロール選択セレクト・表示更新 Button・所持ロール確認 Button） | 依存: `services/rolepanel`。階層不足は「Bot のロールを上へ」と具体的に案内 |
+| `cogs/antiraid.py` | 荒らし対策: Heat 式アンチスパム・JoinGate・`/panic`・Anti-Nuke | `/panic on` `/panic off` `/antiraid status` | あり（検知ログの誤検知解除 Button・緊急ロックダウン確認/解除パネル） | 依存: `services/heat`・`antispam`・`raid`・`antinuke`・`detections`・`lockdown`・`view_state`・`punishment_notice`。処罰時は対象へ理由付き DM |
+| `cogs/rolepanel.py` | ロールパネル: セレクトでロールを付け外しするパネルと設定管理 | `/rolepanel` `/rolepanel create` `/rolepanel add` `/rolepanel remove` `/rolepanel list` | あり（ロール選択セレクト・表示更新 Button・所持ロール確認 Button） | 依存: `services/rolepanel`。複数選択は選んだ全ロールを一括処理。階層不足は「Bot のロールを上へ」と具体的に案内 |
 | `cogs/welcome.py` | 入室・退室メッセージ（Embed タイトル・カラー）と自動ロール | `/welcome` `/welcome setup` `/welcome status` | あり（プレビュー・テスト送信・ON/OFF Button） | 依存: `services/welcome`。ライブプレビューとロール階層の警告つき |
-| `cogs/tickets.py` | サポートチケット: パネル設置・専用チャンネル作成・担当者・終了＋会話ログ | `/ticket` `/ticket panel` `/ticket add` `/ticket close` `/ticket status` | あり（作成 Button・担当 Button・閉じる確認 Button） | 依存: `services/tickets`・`services/guild_settings`（ログ）。終了時に Markdown の Transcript を添付 |
-| `cogs/polls.py` | ボタン式の投票・アンケート（リアルタイム集計・締切） | `/poll` | あり（選択肢 5 つ＋自分の投票確認・取り消し・締切 Button） | 依存: `services/polls` |
+| `cogs/tickets.py` | サポートチケット: パネル設置・専用チャンネル作成・担当者・担当解除・終了＋会話ログ | `/ticket` `/ticket panel` `/ticket add` `/ticket remove` `/ticket unclaim` `/ticket close` `/ticket status` | あり（作成 Button・担当 Button・担当解除 Button・閉じる確認 Button） | 依存: `services/tickets`・`services/guild_settings`（ログ）。終了時に Markdown の Transcript を添付 |
+| `cogs/polls.py` | ボタン式の投票・アンケート（リアルタイム集計・手動/自動締切） | `/poll` | あり（選択肢 5 つ＋自分の投票確認・取り消し・締切 Button） | 依存: `services/polls`・`services/duration`。`duration` 指定で `tasks.loop` が自動締切 |
 | `cogs/reminders.py` | リマインダー（SQLite 保存＋`tasks.loop` で通知） | `/remind` `/remind set` `/remind list` `/remind cancel` | あり（通知メッセージの +10分 / +1時間 / 完了 Button） | 依存: `services/reminders`・`services/duration`。DM 指定とチャンネルへのフォールバック |
 | `cogs/tags.py` | サーバーごとのカスタムタグ（定型文・FAQ・変数展開） | `/tag` `/tag set` `/tag get` `/tag list` `/tag delete` | あり（一覧から選んで表示する Select） | 依存: `services/tags`。`{user}` `{mention}` `{server}` `{channel}` を展開 |
-| `cogs/afk.py` | AFK（離席中）登録・メンション時の自動返信・自動解除 | `/afk` | なし | 依存: `services/afk` |
-| `cogs/giveaway.py` | 参加ボタン付き抽選（自動締切・当選発表・再抽選・開催中の編集） | `/giveaway` `/giveaway start` `/giveaway list` `/giveaway end` `/giveaway edit` `/giveaway reroll` | あり（参加 Button） | 依存: `services/giveaway`・`services/duration`。当選確率・必須ロール・既当選者除外の再抽選・DM 通知 |
+| `cogs/afk.py` | AFK（離席中）登録・メンション時の自動返信・解除時の離席時間/メンション件数サマリー | `/afk` | なし | 依存: `services/afk` |
+| `cogs/giveaway.py` | 参加ボタン付き抽選（自動締切・当選発表・再抽選・開催中の編集・参加の取り消し） | `/giveaway` `/giveaway start` `/giveaway list` `/giveaway end` `/giveaway edit` `/giveaway reroll` | あり（参加 Button・参加取り消し Button） | 依存: `services/giveaway`・`services/duration`・`services/view_state`。当選確率・必須ロール・既当選者除外の再抽選・DM 通知 |
 | `cogs/tools.py` | サイコロ・ランダム選択・コイントス・Modal で Embed 作成／編集 | `/dice` `/choose` `/coinflip` `/embed` `/embed edit` | あり（Embed 作成フォームを開く Button） | 依存: `services/tools` |
 | `cogs/info.py` | 情報・統計（ユーザー・サーバー・アバター・応答速度） | `/userinfo` `/serverinfo` `/avatar` `/ping` | なし | 依存: `services/info`・`services/moderation`（間接） |
 
@@ -226,6 +226,7 @@
 - ドライラン中は検知・スコア計算・記録のみ行い、実際の処罰（削除・タイムアウト・隔離・Kick・BAN・権限剥奪）は行わない。
 - Anti-Nuke は検知時にオーナーへ DM（失敗時はログチャンネル）で通知する。検知対象はチャンネル/ロールの削除・大量作成、BAN/Kick、メンバー/既存ロールへの管理者権限付与。他の Bot も除外せず検知する（自分自身のみ除外）。通知は実際の処置結果（成功・部分成功・失敗）を表示する。
 - 自動処置が成功した場合は `punishments` へ履歴を残す。初回違反で BAN まで飛ばず、手前の段階の実績がある場合だけ BAN する。
+- **処罰時は対象メンバーへ DM 通知する**（`TIMEOUT` / `QUARANTINE` / `KICK` / `BAN`、ドライラン時は送らない）。DM には「サーバー名・処置内容・検知項目・理由・スタッフへの連絡先」を入れ、Kick / BAN は追放前に送る。DM 拒否（`discord.Forbidden`）や `HTTPException` は握りつぶして処置を続行する（「理由も分からず黙って処罰された」という Wick / Auttaja の不満を潰す）。
 - 自サーバーの招待リンクはスパム判定から除外する（招待コードは 5 分キャッシュ）。
 - 隔離は隔離ロールの付与だけでなく、各テキストチャンネルに当該ロールの拒否上書きを設定する。
 - 連投・類似文の判定履歴はプロセス内メモリで保持する（永続 View の状態ではない）。
@@ -257,6 +258,7 @@
 - 付与・剥奪の前に「Bot の最上位ロールより下か」「`managed` ロールでないか」「`manage_roles` 権限があるか」を毎回検証する。
 - 階層不足のときは「Bot のロール（`@Bot`）が `@対象` より下にあります。サーバー設定 → ロール で Bot を上へ移動してください」と、どこを直すかまで案内する（Carl-bot の FAQ でも最大の失敗原因とされている）。パネル Embed にも設定の問題を一覧で出す。
 - `single` は Carl-bot の「unique」と同じく、別のロールを選ぶと他の対象ロールを自動で外す。
+- **複数選択（`multi`）はセレクトで選ばれたロールをすべて処理**し、付け外しを `add_roles` / `remove_roles` の一括呼び出しにする。結果は「付けた／外したロール」と「変更できなかったロール（理由付き）」を 1 つのエフェメラル Embed にまとめる。
 - ロールの付け外しは本人の操作なので、実行者はパネルの利用者（権限不要）。設定変更コマンドは `manage_roles` を要求する。
 
 ## cogs/welcome.py — ウェルカム
@@ -299,6 +301,8 @@
 | `/ticket` | ハイブリッド | 全員 | 使い方の案内 | なし |
 | `/ticket panel` | ハイブリッド | `manage_channels`＋Bot 権限 | パネルを設置 | `channel` `category` `support_roles` |
 | `/ticket add` | ハイブリッド | `manage_channels`＋Bot 権限 | このチケットにメンバーを追加 | `member` |
+| `/ticket remove` | ハイブリッド | `manage_channels`＋Bot 権限 | このチケットからメンバーを外す（個別の閲覧権限を削除） | `member` |
+| `/ticket unclaim` | ハイブリッド | 担当者本人 or スタッフ | このチケットの担当を外す | なし |
 | `/ticket close` | ハイブリッド | 作成者 or `manage_channels` | 確認 Button 付きでチケットを閉じる | なし |
 | `/ticket status` | ハイブリッド | `manage_channels` | 開いているチケット数を表示 | なし |
 
@@ -308,6 +312,7 @@
 | --- | --- | --- | --- |
 | `tickets:panel:create` | Button | `message.id` → `ticket_panels` | チケットチャンネルを作成 |
 | `tickets:claim` | Button | `channel.id` → `tickets` | スタッフが「担当する」（Embed の担当者欄を即更新し、ログにも残す） |
+| `tickets:unclaim:confirm` | Button | `channel.id` → `tickets` | 担当者が「担当を外す」（Embed を「🙋 未担当」に戻す） |
 | `tickets:close:request` | Button | `channel.id` → `tickets` | 閉じる確認を表示 |
 | `tickets:close:confirm` | Button | `channel.id` → `tickets` | 会話ログを保存してチャンネルを削除 |
 | `tickets:close:cancel` | Button | なし | 閉じるのをキャンセル |
@@ -317,6 +322,8 @@
 - 連番は `ticket_panels.counter` を `BEGIN IMMEDIATE` で原子的に増やす（同時押しでも重複しない）。
 - 1 人 1 件。すでに開いているときは既存チャンネルを案内し、連打しても増えない。
 - 閉じられるのは作成者かスタッフ（`manage_channels` / 管理者 / 設定済み管理者ロール）。担当はスタッフだけで、作成者は担当者になれない。
+- **担当の解除**: 担当者が再度「担当する」を押すと「担当を外す」Button を出し、`/ticket unclaim` でも解除できる（本人またはスタッフ）。解除するとチケット冒頭の Embed を「🙋 未担当」に戻す。
+- **`/ticket remove <member>`**: チャンネルの個別権限上書きを削除してメンバーを外す。作成者・Bot 自身・実行した本人は外せない。ロールで閲覧できるスタッフには効かない旨を結果 Embed に明記する。
 - 終了時は直近 500 件の会話を Markdown（`.md`）にまとめ、ログチャンネルへ添付送信する。ログ未設定なら作成者の DM、それも失敗したら「保存先が未設定」と案内する。Transcript には個人情報が入るため、ログチャンネルはスタッフ限定にするよう `web/README.md` と本節で注意する。
 
 ## cogs/polls.py — 投票・アンケート
@@ -329,7 +336,7 @@
 
 | コマンド | 種別 | 権限 | 説明 | 主な引数 |
 | --- | --- | --- | --- | --- |
-| `/poll` | ハイブリッド | 全員 | アンケートを作成 | `title` `options` `multiple` `anonymous` |
+| `/poll` | ハイブリッド | 全員 | アンケートを作成 | `title` `options` `multiple` `anonymous` `duration` |
 
 ### 永続 View
 
@@ -347,6 +354,7 @@
 - 集計は `█████░░░░░ 50% (3票)` のバー付きで、投票のたびにリアルタイム更新する。
 - 単一選択では別の選択肢を押すと投票先が置き換わる。複数選択では各選択肢をトグルできる。
 - 選択肢は `|` または改行区切りで 2〜5 個。重複・長すぎる選択肢は拒否する。
+- `duration`（例: `30m`・`2h`）を指定すると `tasks.loop`（20 秒間隔）が期限に自動で締め切り、Embed とボタンを更新する。Embed には締切時刻を `<t:...:R>` で表示する。
 
 ## cogs/reminders.py — リマインダー
 
@@ -418,6 +426,7 @@
 なし。
 
 - 自動返信はメッセージ 1 件につき 1 回だけ。Bot と自分自身へのメンションは対象外。
+- 離席中のメンション件数を記録し、本人が戻って AFK を解除したときに「おかえりなさい！離席時間: 12分 ／ 離席中のメンション: 3 件」とまとめて表示する。
 
 ## cogs/giveaway.py — 抽選
 
@@ -441,8 +450,10 @@
 | `custom_id` | 種類 | 対象メッセージの持ち方 | 説明 |
 | --- | --- | --- | --- |
 | `giveaway:join` | Button | `message.id` → `giveaways` / `giveaway_entries` | 抽選に参加（重複参加は不可・必須ロールを検証） |
+| `giveaway:leave` | Button | エフェメラル `message.id` → `view_states`（kind `giveaway_leave`） | 参加を取り消す（間違えて参加したときの辞退） |
 
 - Embed に参加者数・当選確率（例: 約 25.0%）・相対時刻 `<t:...:R>` を表示する。条件（必須ロール）も明記する。
+- 「参加する」を押したときのエフェメラルに「🚪 参加を取り消す」を出し、ワンタップで辞退できる（GiveawayBot の「間違えて参加しても抜けられない」を解消）。参加・辞退のたびに元の抽選 Embed（参加者数・当選確率）を即時更新する。
 - 再抽選は既当選者を DB（`giveaways.winner_ids`）から除外する（GiveawayBot の「同じ人がまた当たる」不満を潰す）。
 - 当選時はチャンネルでのメンションに加え、当選者へ DM で通知する（送れない人は黙ってスキップ）。
 - 必須ロールは参加ボタンを押した時点で検証する。

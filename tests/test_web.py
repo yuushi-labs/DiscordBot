@@ -307,6 +307,56 @@ def test_web_defaults_and_main_concurrent_startup(seeded):
     assert "uvicorn.Server" in source or "uvicorn.Config" in source
 
 
+def test_guild_switcher_keeps_current_tab(seeded):
+    """ギルド切り替えチップは、今開いているタブ（analytics / logs など）を保つ。"""
+    app = create_app(settings=web_settings(seeded.parent), oauth_client=FakeOAuth())
+    with TestClient(app) as client:
+        login(client)
+        analytics = client.get(f"/guilds/{GOOD_GUILD}/analytics")
+        assert analytics.status_code == 200
+        assert f'href="/guilds/{MANAGE_GUILD_ONLY}/analytics"' in analytics.text
+        assert f'href="/guilds/{MANAGE_GUILD_ONLY}/settings"' not in analytics.text
+
+        logs = client.get(f"/guilds/{GOOD_GUILD}/logs")
+        assert logs.status_code == 200
+        assert f'href="/guilds/{MANAGE_GUILD_ONLY}/logs"' in logs.text
+
+        welcome = client.get(f"/guilds/{GOOD_GUILD}/welcome")
+        assert welcome.status_code == 200
+        assert f'href="/guilds/{MANAGE_GUILD_ONLY}/welcome"' in welcome.text
+
+
+def test_overview_offers_invite_link_for_guilds_without_bot(seeded):
+    bot_bridge.set_snapshot({"ready": True, "guilds": [{"id": GOOD_GUILD, "name": "管理サーバー"}], "latency_ms": 5})
+    app = create_app(settings=web_settings(seeded.parent), oauth_client=FakeOAuth())
+    with TestClient(app) as client:
+        login(client)
+        page = client.get("/")
+        assert page.status_code == 200
+        assert "Bot をサーバーに招待する" in page.text
+        assert "discord.com/oauth2/authorize" in page.text
+        # Bot 未導入のギルドにだけ、そのギルドを選択済みの招待リンクを出す。
+        assert f"guild_id={MANAGE_GUILD_ONLY}" in page.text
+        assert f"guild_id={GOOD_GUILD}" not in page.text
+
+
+def test_build_invite_url_uses_client_id_and_reasonable_permissions():
+    from web.app import INVITE_PERMISSIONS, build_invite_url
+
+    assert build_invite_url("") is None
+    assert build_invite_url("   ") is None
+    url = build_invite_url("123456789", 987)
+    assert url is not None
+    assert url.startswith("https://discord.com/oauth2/authorize?")
+    assert "client_id=123456789" in url
+    assert "scope=bot+applications.commands" in url
+    assert f"permissions={INVITE_PERMISSIONS}" in url
+    assert "guild_id=987" in url
+    assert "disable_guild_select=true" in url
+    # 管理者（Administrator）は要求しない。
+    assert INVITE_PERMISSIONS & (1 << 3) == 0
+
+
 def test_all_pages_render_after_login(seeded):
     app = create_app(settings=web_settings(seeded.parent), oauth_client=FakeOAuth())
     with TestClient(app) as client:

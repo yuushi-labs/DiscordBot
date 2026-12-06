@@ -53,6 +53,83 @@ async def test_join_and_finish(db):
     assert await giveaway.join(db, 1, 11) == "ended"
 
 
+async def test_leave_cancels_entry_and_updates_count(db):
+    now = datetime(2026, 12, 6, 12, 0, tzinfo=UTC)
+    await giveaway.create(db, message_id=7, guild_id=2, channel_id=3, host_id=4, prize="x", seconds=600, now=now)
+    assert await giveaway.join(db, 7, 10) == "joined"
+    assert await giveaway.join(db, 7, 11) == "joined"
+    assert await giveaway.entry_count(db, 7) == 2
+
+    # 間違えて参加した人はワンタップで辞退でき、当選確率の元になる人数も減る。
+    assert await giveaway.leave(db, 7, 10) == "left"
+    assert await giveaway.entry_count(db, 7) == 1
+    assert await giveaway.entries(db, 7) == [11]
+    assert await giveaway.leave(db, 7, 10) == "not_joined"
+    assert await giveaway.leave(db, 7, 99) == "not_joined"
+    assert await giveaway.leave(db, 999, 10) == "missing"
+
+    # 辞退したあと、もう一度参加できる。
+    assert await giveaway.join(db, 7, 10) == "joined"
+    assert await giveaway.entry_count(db, 7) == 2
+
+    await giveaway.finish(db, 7)
+    assert await giveaway.leave(db, 7, 10) == "ended"
+    assert await giveaway.entry_count(db, 7) == 2
+
+
+async def test_refresh_message_updates_entry_count_and_buttons():
+    """参加・辞退のたびに元の抽選メッセージの Embed を即時更新する。"""
+    from cogs.giveaway import GiveawayView, refresh_giveaway_message
+
+    item = giveaway.Giveaway(
+        message_id=1,
+        guild_id=2,
+        channel_id=3,
+        host_id=4,
+        prize="景品",
+        winners=1,
+        ends_at=datetime(2026, 12, 7, 0, 0, tzinfo=UTC).isoformat(),
+        created_at="2026-12-06T00:00:00+00:00",
+    )
+
+    class FakeMessage:
+        id = 1
+        guild = None
+
+        def __init__(self) -> None:
+            self.edited: dict | None = None
+
+        async def edit(self, **kwargs) -> None:
+            self.edited = kwargs
+
+    class FakeChannel:
+        def __init__(self, message: FakeMessage) -> None:
+            self.message = message
+
+        async def fetch_message(self, message_id: int) -> FakeMessage:
+            return self.message
+
+    class FakeClient:
+        def __init__(self, channel: FakeChannel) -> None:
+            self.channel = channel
+
+        def get_channel(self, channel_id: int) -> FakeChannel:
+            return self.channel
+
+    message = FakeMessage()
+    assert await refresh_giveaway_message(FakeClient(FakeChannel(message)), item, entries=3) is True  # type: ignore[arg-type]
+    assert message.edited is not None
+    assert isinstance(message.edited["view"], GiveawayView)
+    embed = message.edited["embed"]
+    assert any(field.value == "3 人" for field in embed.fields)
+
+    # 締切後は参加ボタンを外す。
+    item.ended = True
+    await refresh_giveaway_message(FakeClient(FakeChannel(message)), item, entries=3)  # type: ignore[arg-type]
+    assert message.edited is not None
+    assert message.edited["view"] is None
+
+
 def test_pick_winners():
     rng = random.Random(0)
     winners = giveaway.pick_winners([1, 2, 3, 4], 2, rng=rng)

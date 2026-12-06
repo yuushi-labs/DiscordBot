@@ -12,7 +12,7 @@ import logging
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
-from urllib.parse import quote
+from urllib.parse import quote, urlencode
 
 from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
@@ -56,6 +56,49 @@ STAGE_LABELS = {
     "kick": "Kick",
     "ban": "BAN",
 }
+
+# Bot 招待 URL で求める権限（管理・荒らし対策・チケット・抽選などに必要なもの）。
+# 管理者（Administrator）は要求しない。
+INVITE_PERMISSIONS = sum(
+    (
+        1 << 1,  # KICK_MEMBERS
+        1 << 2,  # BAN_MEMBERS
+        1 << 4,  # MANAGE_CHANNELS
+        1 << 5,  # MANAGE_GUILD
+        1 << 6,  # ADD_REACTIONS
+        1 << 7,  # VIEW_AUDIT_LOG
+        1 << 10,  # VIEW_CHANNEL
+        1 << 11,  # SEND_MESSAGES
+        1 << 13,  # MANAGE_MESSAGES
+        1 << 14,  # EMBED_LINKS
+        1 << 15,  # ATTACH_FILES
+        1 << 16,  # READ_MESSAGE_HISTORY
+        1 << 17,  # MENTION_EVERYONE
+        1 << 18,  # USE_EXTERNAL_EMOJIS
+        1 << 28,  # MANAGE_ROLES
+        1 << 29,  # MANAGE_WEBHOOKS
+        1 << 40,  # MODERATE_MEMBERS
+    )
+)
+
+
+def build_invite_url(client_id: str, guild_id: int | None = None) -> str | None:
+    """Bot の OAuth2 招待 URL を作る（`DISCORD_CLIENT_ID` 未設定なら `None`）。
+
+    Client ID は公開値なので画面に出してよい。Client Secret・トークンは出さない。
+    """
+    value = (client_id or "").strip()
+    if not value:
+        return None
+    params = {
+        "client_id": value,
+        "scope": "bot applications.commands",
+        "permissions": str(INVITE_PERMISSIONS),
+    }
+    if guild_id is not None:
+        params["guild_id"] = str(guild_id)
+        params["disable_guild_select"] = "true"
+    return "https://discord.com/oauth2/authorize?" + urlencode(params)
 
 
 def _to_int(value: Any) -> int | None:
@@ -239,6 +282,7 @@ def create_app(
                 "stage_labels": STAGE_LABELS,
                 "bot_status": bot_bridge.get_snapshot(),
                 "uptime": bot_bridge.uptime_seconds(),
+                "invite_url": build_invite_url(web_settings.client_id),
                 **context,
             },
         )
@@ -368,6 +412,7 @@ def create_app(
                     "giveaways_active": summary["usage"]["giveaways_active"],
                     "commands": summary["commands"]["totals"],
                     "members": snapshot.get("member_count"),
+                    "invite_url": None if snapshot else build_invite_url(web_settings.client_id, guild_id),
                 }
             )
         return render(request, "overview.html", session=session, active="overview", cards=cards)

@@ -43,7 +43,7 @@ async def test_foreign_keys(db):
 
 
 async def test_schema_version(db):
-    assert await db.schema_version() == 4
+    assert await db.schema_version() == 5
 
 
 async def test_expected_tables_created(db):
@@ -81,7 +81,7 @@ async def test_backup_to_creates_consistent_copy(db, tmp_path):
 
 
 async def test_migrate_from_v2_keeps_existing_data(tmp_path):
-    """第 1 弾の v2 DB を開いたとき、既存行を保ったまま v3 へ移行する。"""
+    """第 1 弾の v2 DB を開いたとき、既存行を保ったまま最新スキーマへ移行する。"""
     from services.database import Database
 
     database = Database(tmp_path / "old.db")
@@ -108,7 +108,7 @@ async def test_migrate_from_v2_keeps_existing_data(tmp_path):
 
     await database.migrate()
 
-    assert await database.schema_version() == 4
+    assert await database.schema_version() == 5
     assert (await database.pragma("journal_mode")).lower() == "wal"
     cursor = await database.conn.execute("SELECT COUNT(*) AS n FROM guild_settings")
     row = await cursor.fetchone()
@@ -123,7 +123,7 @@ async def test_migrate_from_v2_keeps_existing_data(tmp_path):
 
 
 async def test_migrate_from_v3_adds_ux_columns_and_keeps_data(tmp_path):
-    """v3 の DB を開いても既存のチケット・設定を保ったまま v4 へ移行する。"""
+    """v3 の DB を開いても既存のチケット・設定を保ったまま最新スキーマへ移行する。"""
     import aiosqlite
 
     from services.database import SCHEMA_V1, SCHEMA_V2, SCHEMA_V3, Database
@@ -142,7 +142,7 @@ async def test_migrate_from_v3_adds_ux_columns_and_keeps_data(tmp_path):
     database = Database(path)
     await database.connect()
 
-    assert await database.schema_version() == 4
+    assert await database.schema_version() == 5
     cursor = await database.conn.execute("SELECT claimed_by, claimed_at FROM tickets WHERE channel_id = 2")
     row = await cursor.fetchone()
     await cursor.close()
@@ -152,4 +152,44 @@ async def test_migrate_from_v3_adds_ux_columns_and_keeps_data(tmp_path):
     )
     assert await cursor.fetchone() is not None
     await cursor.close()
+    await database.close()
+
+
+async def test_migrate_from_v4_adds_poll_deadline_and_afk_mentions(tmp_path):
+    """v4 の DB を開いても既存の投票・AFK を保ったまま v5（ends_at / mention_count）へ移行する。"""
+    import aiosqlite
+
+    from services.database import SCHEMA_V1, SCHEMA_V2, SCHEMA_V3, SCHEMA_V4, Database
+
+    path = tmp_path / "v4.db"
+    conn = await aiosqlite.connect(path)
+    for script in (SCHEMA_V1, SCHEMA_V2, SCHEMA_V3, SCHEMA_V4):
+        await conn.executescript(script)
+    await conn.execute("INSERT INTO schema_version (version) VALUES (4)")
+    await conn.execute(
+        """
+        INSERT INTO polls (message_id, guild_id, channel_id, author_id, title, options, created_at)
+        VALUES (10, 1, 2, 3, 'お昼', '[]', 'x')
+        """
+    )
+    await conn.execute("INSERT INTO afk_states (guild_id, user_id, reason, since) VALUES (1, 5, '勉強中', 'x')")
+    await conn.commit()
+    await conn.close()
+
+    database = Database(path)
+    await database.connect()
+
+    assert await database.schema_version() == 5
+    cursor = await database.conn.execute("SELECT title, ends_at FROM polls WHERE message_id = 10")
+    row = await cursor.fetchone()
+    await cursor.close()
+    assert row["title"] == "お昼"
+    assert row["ends_at"] is None
+    cursor = await database.conn.execute(
+        "SELECT reason, mention_count FROM afk_states WHERE guild_id = 1 AND user_id = 5"
+    )
+    row = await cursor.fetchone()
+    await cursor.close()
+    assert row["reason"] == "勉強中"
+    assert row["mention_count"] == 0
     await database.close()

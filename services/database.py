@@ -12,7 +12,7 @@ from pathlib import Path
 
 import aiosqlite
 
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 5
 
 SCHEMA_V1 = """
 CREATE TABLE IF NOT EXISTS schema_version (
@@ -274,7 +274,20 @@ CREATE INDEX IF NOT EXISTS idx_command_stats_guild
     ON command_stats (guild_id, day DESC);
 """
 
-MIGRATIONS: tuple[tuple[int, str], ...] = ((1, SCHEMA_V1), (2, SCHEMA_V2), (3, SCHEMA_V3), (4, SCHEMA_V4))
+# v5: 投票の自動締切（`ends_at`）と AFK のメンション件数（`mention_count`）。
+SCHEMA_V5 = """
+ALTER TABLE polls ADD COLUMN ends_at TEXT;
+
+ALTER TABLE afk_states ADD COLUMN mention_count INTEGER NOT NULL DEFAULT 0;
+"""
+
+MIGRATIONS: tuple[tuple[int, str], ...] = (
+    (1, SCHEMA_V1),
+    (2, SCHEMA_V2),
+    (3, SCHEMA_V3),
+    (4, SCHEMA_V4),
+    (5, SCHEMA_V5),
+)
 
 # `pragma()` で受け付ける名前（SQL へ文字列を直接埋め込むため、許可制にする）。
 _ALLOWED_PRAGMAS: frozenset[str] = frozenset({"journal_mode", "busy_timeout", "foreign_keys"})

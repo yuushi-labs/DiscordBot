@@ -55,8 +55,9 @@ class Afk(commands.Cog):
             try:
                 await message.channel.send(
                     embed=success_embed(
-                        "おかえりなさい",
-                        f"{author.mention} さんの AFK を解除しました（理由: {previous.reason}）。",
+                        "おかえりなさい！",
+                        f"{author.mention} さんの AFK を解除しました（理由: {previous.reason}）。\n"
+                        f"{afk_service.summary(previous)}",
                     ),
                     allowed_mentions=discord.AllowedMentions(users=False),
                 )
@@ -75,7 +76,13 @@ class Afk(commands.Cog):
                 logger.exception("AFK 状態の取得に失敗しました")
                 continue
             if state is not None:
-                lines.append(f"{member.mention} は離席中です（理由: {state.reason}）")
+                try:
+                    count = await afk_service.increment_mention(self.bot.db, message.guild.id, member.id)
+                except Exception:
+                    logger.exception("AFK のメンション件数を更新できませんでした")
+                    count = state.mention_count
+                suffix = f"（離席中に {count} 件メンションされています）" if count else ""
+                lines.append(f"{member.mention} は離席中です（理由: {state.reason}）{suffix}")
         if not lines:
             return
         try:

@@ -169,6 +169,24 @@ async def join(db: Database, message_id: int, user_id: int) -> str:
     return "joined" if inserted else "already"
 
 
+async def leave(db: Database, message_id: int, user_id: int) -> str:
+    """抽選から参加を取り消す。`left` / `not_joined` / `ended` / `missing` を返す。"""
+    async with _LOCK:
+        giveaway = await get(db, message_id)
+        if giveaway is None:
+            return "missing"
+        if giveaway.ended:
+            return "ended"
+        cursor = await db.conn.execute(
+            "DELETE FROM giveaway_entries WHERE message_id = ? AND user_id = ?",
+            (int(message_id), int(user_id)),
+        )
+        removed = cursor.rowcount
+        await cursor.close()
+        await db.conn.commit()
+    return "left" if removed else "not_joined"
+
+
 async def entries(db: Database, message_id: int) -> list[int]:
     cursor = await db.conn.execute(
         "SELECT user_id FROM giveaway_entries WHERE message_id = ? ORDER BY created_at",

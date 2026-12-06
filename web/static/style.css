@@ -143,6 +143,8 @@ a.stat:hover { background: var(--accent-soft); text-decoration: none; }
 .badge-muted { background: var(--surface-2); color: var(--ink-soft); }
 
 .actions { display: flex; flex-wrap: wrap; gap: 0.5rem; margin-top: 0.4rem; }
+.invite-hint { margin-top: 0.8rem; padding-top: 0.7rem; border-top: 1px dashed var(--line); }
+.invite-hint p { margin: 0 0 0.5rem; }
 
 .button {
   display: inline-flex;

@@ -27,8 +27,9 @@
     </nav>
     <div class="guild-picker">
       <span class="muted">サーバー:</span>
+      {% set tab = active if active in ('settings', 'welcome', 'analytics', 'logs') else 'settings' %}
       {% for g in guilds %}
-      <a class="chip {{ 'active' if guild and guild.id|string == g.id }}" href="/guilds/{{ g.id }}/settings">{{ g.name }}</a>
+      <a class="chip {{ 'active' if guild and guild.id|string == g.id }}" href="/guilds/{{ g.id }}/{{ tab }}">{{ g.name }}</a>
       {% endfor %}
     </div>
     {% endif %}
