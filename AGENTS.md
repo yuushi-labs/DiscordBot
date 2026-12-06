@@ -16,13 +16,14 @@
 ## 1. アーキテクチャ方針の遵守
 
 - **機能は `cogs/` 配下の Cog として実装する。** `main.py` に機能ロジックを書かない（起動・Cog 列挙・`setup_hook()` のみ）。
-- **ハイブリッドコマンド必須。** ユーザー向けコマンドは `hybrid_command` / `hybrid_group` で実装し、`/`・`.`・`!` のすべてで動作すること。`app_commands.command` だけの実装は不可。
+- **ハイブリッドコマンド必須。** ユーザー向けコマンドは `hybrid_command` / `hybrid_group` で実装し、`/`・`.!` のすべてで動作すること。`app_commands.command` だけの実装は不可。
+  - プレフィックスは **`.!` の 2 文字**（ドット＋エクスクラメーションマーク）。`.ban` / `!ban` のような 1 文字プレフィックスは受け付けない。Bot 側は `commands.when_mentioned_or(".!")` で設定する。
 - **UI は `Embed` + `Button` + `Modal` を活用する。** 結果・状態・エラーは Embed で返す。破壊的操作は確認 Button、自由入力は Modal。
 - **永続 View の実装ルール（必須）**
   - `timeout=None` で View を生成する。
   - すべての `Button`・`Select` に、機能名を接頭辞にした一意で固定の `custom_id` を付ける。動的な値は `custom_id` に埋め込まない。
   - 永続 View は `main.py` の `setup_hook()`（Cog 内なら `cog_load()`）で `bot.add_view(...)` して登録する。`cog_unload()` で解除する。
-  - ボタンの動作に必要な状態（対象メッセージ ID、対象ユーザー、進行状態など）は永続化して保存し、再起動後も同じ動作になること。
+  - ボタンの動作に必要な状態（対象メッセージ ID、対象ユーザー、進行状態など）は SQLite（`data/` 配下の `.db` ファイル）に永続化して保存し、再起動後も同じ動作になること。
   - ハンドラ内で、操作者がその操作を行う権限を持つかを毎回検証する。
 - **オーナー専用コマンドには `@commands.is_owner()` を付ける。** `has_permissions` での代用は不可。
 
@@ -30,6 +31,7 @@
 # ハイブリッドコマンドの例
 import discord
 from discord.ext import commands
+
 
 class Moderation(commands.Cog):
     def __init__(self, bot: commands.Bot) -> None:
@@ -39,6 +41,13 @@ class Moderation(commands.Cog):
     async def ping(self, ctx: commands.Context) -> None:
         embed = discord.Embed(title="Pong!", description=f"レイテンシ: {round(self.bot.latency * 1000)}ms", color=discord.Color.green())
         await ctx.reply(embed=embed, mention_author=False)
+
+
+# main.py 側でプレフィックスを設定する（`.!ping` / `/ping` / `@Bot ping` で動く）
+bot = commands.Bot(
+    command_prefix=commands.when_mentioned_or(".!"),
+    intents=intents,
+)
 ```
 
 ```python
@@ -101,7 +110,7 @@ class Moderation(commands.Cog):
 - **コマンドの説明は日本語で書く。** `description` と各引数の `description` を必ず埋める。
 - **1 ファイル 1 機能領域。** Cog が肥大化したら機能単位で分割し、`cogs/README.md` を同時に更新する。
 - **整形を保つ。** 生成したコードもそのまま貼らず、改行・インデントを整えた状態でコミットする（ruff format 等の利用を推奨）。
-- **依存を増やしすぎない。** Raspberry Pi で動かすため、標準ライブラリと `discord.py` で足りる範囲を優先する。
+- **依存を増やしすぎない。** Raspberry Pi で動かすため、標準ライブラリ（データ保存は標準の `sqlite3` を含む）と `discord.py` で足りる範囲を優先する。
 
 ---
 
@@ -126,7 +135,7 @@ class Moderation(commands.Cog):
 
 ## 7. 完了前チェックリスト
 
-- [ ] コマンドは `/`・`.`・`!` すべてで動く（ハイブリッド）
+- [ ] コマンドは `/`・`.!` すべてで動く（ハイブリッド）
 - [ ] 結果・エラーは Embed で返している
 - [ ] 破壊的操作に確認 Button / 入力に Modal を使っている
 - [ ] 後から押される UI は `timeout=None` ＋固定 `custom_id` ＋ `add_view` 登録済み
