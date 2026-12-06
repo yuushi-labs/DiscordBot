@@ -15,6 +15,7 @@
 - **永続 UI** — Bot が再起動してもボタンが反応し続ける設計（Persistent Views）を必須とする。
 - **オーナー専用コマンド** — Cogs の個別ロード・アンロード・リロード、コマンド同期など。
 - **Cogs 構成の可視化** — どのファイルにどの機能があり、どのコマンドがどのファイルに属するかを [`cogs/README.md`](cogs/README.md) に常に明記する。
+- **レイヤー分離（Web ダッシュボードを見据える）** — `cogs/` は Discord の UI（コマンド・View・Embed）だけ、判定・処置・設定・DB 操作は `services/` に分離し、将来 `web/` に追加する Web ダッシュボードからも同じロジックを使えるようにする。
 
 ## 動作環境
 
@@ -23,7 +24,7 @@
 | 言語 | Python 3.11 以上（想定） |
 | ライブラリ | `discord.py` 2.x 系 |
 | 稼働先 | Raspberry Pi 4B（常時稼働） |
-| データ永続化 | SQLite（`.db` ファイルを `data/` ディレクトリ配下に保存） |
+| データ永続化 | SQLite（`.db` ファイルを `data/` ディレクトリ配下に保存。WAL モードで複数プロセスからの読み書きに対応） |
 
 ## ドキュメント
 
@@ -32,6 +33,8 @@
 | [`SPEC.md`](SPEC.md) | 仕様書。決定事項と未決定事項をまとめた正本 |
 | [`AGENTS.md`](AGENTS.md) | 開発・実装ルール（AI エージェント・コントリビューター向け） |
 | [`cogs/README.md`](cogs/README.md) | Cogs 機能・コマンド一覧カタログ（ファイル別の機能とコマンド所属） |
+| [`services/README.md`](services/README.md) | ビジネスロジック・DB 操作層の一覧（Discord / Web 共通） |
+| [`web/README.md`](web/README.md) | Web ダッシュボード（将来実装）の方針と未決定事項 |
 | [`LICENSE`](LICENSE) | ライセンス（All Rights Reserved） |
 
 ## ライセンス
@@ -44,4 +47,4 @@ Copyright (c) 2026 yuushi-labs. All rights reserved.
 
 ## ステータス
 
-仕様策定中です。現時点ではリポジトリの土台（仕様書・開発ルール・ライセンス・Cogs カタログの雛形）のみで、Bot 本体の実装はまだ含まれていません。未決定事項は [`SPEC.md`](SPEC.md) の「未決定事項」を参照してください。
+仕様策定中です。現時点ではリポジトリの土台（仕様書・開発ルール・ライセンス・Cogs / services カタログの雛形）のみで、Bot 本体の実装はまだ含まれていません。未決定事項は [`SPEC.md`](SPEC.md) の「未決定事項」を参照してください。
