@@ -57,3 +57,16 @@ def test_antinuke_action_result_and_safe_role():
     assert antinuke.action_result(role_stripped=False, timed_out=False) == "failed"
     assert antinuke.is_safe_role({"administrator": False, "kick_members": False}) is True
     assert antinuke.is_safe_role({"administrator": False, "kick_members": True}) is False
+
+
+def test_role_update_detects_administrator_only():
+    # 管理者の付与だけを「管理者付与」として検知する（通常の権限変更では発動しない）。
+    assert antinuke.role_update_adds_administrator({"administrator": False}, {"administrator": True}) is True
+    assert antinuke.role_update_adds_administrator({"administrator": True}, {"administrator": True}) is False
+    assert (
+        antinuke.role_update_adds_administrator(
+            {"administrator": False, "manage_channels": False},
+            {"administrator": False, "manage_channels": True},
+        )
+        is False
+    )

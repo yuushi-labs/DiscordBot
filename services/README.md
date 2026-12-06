@@ -21,6 +21,8 @@
 - 1 ファイル = 1 機能領域。名前は扱う機能が分かるものにする。
 - DB 接続は [`services/database.py`](database.py) の `Database` に集約し、接続時に `PRAGMA journal_mode=WAL;`・`PRAGMA busy_timeout=5000;`・`PRAGMA foreign_keys=ON;` を設定する（SPEC 第 2 章）。
 - DB アクセスは `aiosqlite` で非同期に行い、Discord のイベントループをブロックしない。
+- **書き込みは必ず `db.transaction()`（または `db.write()`）を通す。** 接続は全サービスで 1 本を共有するため、モジュールごとの `asyncio.Lock` では `BEGIN` / `commit()` / `rollback()` を排他できない（別サービスの `commit()` が進行中の書き込みを確定し、`BEGIN` が `OperationalError` になる）。読み取りは `db.conn` を直接使ってよい。
+- **トランザクション内で他のサービス関数や `db.write()` を呼ばない。** `transaction()` は接続単位のロックを取るため、ブロック内で書き込み系サービス（例: `backup.create_snapshot()`）を呼ぶと同じロックを再取得しようとして停止する。ブロック内は取得した `conn` で SQL を実行し、他のサービスはブロックの外で呼ぶ。
 - 日時は `datetime.now(UTC)` の ISO 8601 文字列で保存する（`datetime.utcnow()` は使わない）。
 - 公開関数には型ヒントを付け、戻り値は Discord 側で扱いやすい `dataclass` / `dict` にする。discord.py のオブジェクトを引数・戻り値にしない。
 
@@ -109,7 +111,8 @@
 | `await schema_version()` | 現在のスキーマバージョン（v5） |
 | `await pragma(name)` | PRAGMA の値を文字列で取得 |
 | `await backup_to(path)` | WAL 中の DB を 1 ファイルへ複製 |
-| `transaction()` | `async with db.transaction() as conn:` で明示トランザクション（内部で `commit()` するサービス関数の書き込みは巻き戻せない点に注意） |
+| `transaction()` | 接続単位で排他した書き込みトランザクション。`async with db.transaction() as conn:` で `BEGIN IMMEDIATE` 〜 `commit()` / `rollback()` を 1 本のロックで直列化する（内部で `commit()` するサービス関数の書き込みは巻き戻せない点に注意） |
+| `await write(sql, params)` | 1 文だけの書き込みを、他サービスのトランザクションと排他して実行する |
 
 ## services/tuning.py — 暫定数値
 
@@ -152,7 +155,8 @@
 | `await register_violation(db, guild_id, user_id, weight, ...)` | 加算・減衰・保存し、`(合計, Stage)` を返す（同一ユーザーの加算は直列化） |
 | `await reset_heat(db, guild_id, user_id)` | Heat を削除 |
 | `validate_thresholds(values)` / `sanitize_overrides(overrides)` | しきい値の順序・範囲を検証し、保存済みの不正値を無視 |
-| `effective_stage(stage, prior_stages)` | 初回違反で BAN まで飛ばないよう実効段階を丸める |
+| `cap_stage(stage, *, quarantine_available)` | 隔離ロールが無いサーバーでは実行段階をタイムアウトまでに制限 |
+| `effective_stage(stage, prior_stages)` | 初回違反で BAN まで飛ばないよう実効段階を丸める。BAN の前提が無ければ DELETE で止めず、未実行の手前の段階（警告 → タイムアウト → 隔離 → Kick）へ進める |
 
 ## services/antispam.py — スパムシグナル
 
@@ -203,6 +207,7 @@
 | `recent_count(timestamps, now, window)` / `should_trigger(action, timestamps, now, window)` | 時間窓の回数と発動判定 |
 | `is_admin_grant(before_administrator, after_administrator)` | 管理者権限の新規付与か |
 | `role_update_adds_dangerous_permission(before, after)` | ロール更新で追加された危険権限 |
+| `role_update_adds_administrator(before, after)` | ロール更新で `administrator` が新たに付与されたか（Anti-Nuke の「管理者付与」検知はこれだけを使う） |
 | `is_safe_role(permissions)` / `action_result(role_stripped, timed_out)` | 剥奪後に残すロールの判定と、実際の処置結果（成功・部分成功・失敗） |
 
 ## services/moderation.py — 処罰履歴
@@ -276,8 +281,12 @@
 | --- | --- |
 | `await save(db, *, message_id, guild_id, kind, payload)` | 保存（upsert） |
 | `await get(db, message_id)` | 取得 |
-| `await claim(db, message_id, kind, *, status)` | `pending` のときだけ `executing` / `canceled` へ原子的に遷移 |
-| `await release_claim(db, message_id)` | 実行失敗時に `pending` へ戻す |
+| `status_of(state)` | 状態（`pending` / `executing` / `canceled` / `interrupted`） |
+| `await claim(db, message_id, kind, *, status)` | `pending` のときだけ `executing` / `canceled` へ原子的に遷移。`executing` のまま `STALE_EXECUTING_SECONDS` を超えた確認は `interrupted` へ移す |
+| `await release_claim(db, message_id)` | 実行失敗時に `pending` へ戻す（`executing` のときだけ。`interrupted` は戻さない） |
+| `await update_payload(db, message_id, *, kind, fields, require_status)` | 種別・状態を確認し、payload の一部だけを原子的に更新（理由の変更など。`save()` の全体上書きで状態を巻き戻さない） |
+| `await recover_interrupted(db, *, max_age_seconds)` | 起動時に実行中のまま残った確認を `interrupted`（結果不明）へ移す（既定は経過時間に関係なく全て。このプロセスで実行中の `db.active_claims` は対象外） |
+| `mark_active(db, message_id)` / `unmark_active(db, message_id)` | このプロセスで実行中の確認を記録する（プロセス停止で残った `executing` と区別する） |
 | `await delete(db, message_id)` | 削除 |
 | `await latest_by_kind(db, guild_id, kind)` | 指定種別の最新状態（`/panic off` で使用） |
 
@@ -550,10 +559,11 @@
 
 | 関数 | 説明 |
 | --- | --- |
-| `await begin(db, guild_id, previous)` | ロックダウンを開始（すでに有効なら `None`） |
+| `await begin(db, guild_id, previous)` | ロックダウンを開始（すでに有効なら `None`）。権限の取得〜変更を含めて排他するため、呼び出し側で `guild_lock()` を取ってから呼ぶ |
 | `await get_active(db, guild_id)` | 有効なロックダウンを取得 |
 | `await set_panel_message(db, guild_id, message_id)` | 解除パネルのメッセージ ID を記録 |
-| `await finish(db, guild_id, *, remaining)` | 復元結果を保存（失敗分が残れば有効なまま保持） |
+| `guild_lock(guild_id)` | そのギルドの開始・解除を排他する `asyncio.Lock`（解除は復元 → `finish()` まで保持） |
+| `await finish(db, guild_id, *, remaining, started_at)` | 復元結果を保存（失敗分が残れば有効なまま保持）。`started_at` を渡すとその世代の行だけを更新し、古い解除が新しいロックダウンを消さない（更新できたら `True`） |
 
 ## 命名・衝突防止メモ
 

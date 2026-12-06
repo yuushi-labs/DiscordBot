@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
 import logging
 import math
 from datetime import UTC, datetime
@@ -35,12 +34,15 @@ _STAGES: tuple[Stage, ...] = (
 )
 
 # 同一ユーザーの Heat 読み取り→加算→保存を直列化する（並行違反の加算を取りこぼさない）。
-_HEAT_LOCK = asyncio.Lock()
+# 排他は `Database.transaction()`（接続単位）が行う。
 
 # BAN を初回違反で実行しないための、BAN より手前の段階。
 _BAN_PREREQUISITE_STAGES: frozenset[str] = frozenset(
     {str(Stage.WARN), str(Stage.TIMEOUT), str(Stage.QUARANTINE), str(Stage.KICK)}
 )
+
+# BAN の前提を満たさないときに、代わりに進める段階（SPEC 9.3「初回 BAN の禁止」）。
+_ESCALATION_ORDER: tuple[Stage, ...] = (Stage.WARN, Stage.TIMEOUT, Stage.QUARANTINE, Stage.KICK)
 
 
 def _now() -> datetime:
@@ -140,11 +142,33 @@ def can_escalate_to_ban(prior_stages: set[str]) -> bool:
     return bool(prior_stages & _BAN_PREREQUISITE_STAGES)
 
 
-def effective_stage(stage: Stage, prior_stages: set[str]) -> Stage:
-    """初回違反で BAN まで飛ばないよう、実効段階を安全側に丸める。"""
-    if needs_ban_prerequisite(stage) and not can_escalate_to_ban(prior_stages):
-        return Stage.DELETE
+def cap_stage(stage: Stage, *, quarantine_available: bool) -> Stage:
+    """隔離ロールが無いサーバーでは、実行段階をタイムアウトまでに制限する。
+
+    SPEC 9.5 Step 4「隔離ロールをスキップした場合はタイムアウトまでを使う」に従う。
+    隔離ロール未設定のまま BAN まで進むと、スキップした設定で BAN されてしまう。
+    """
+    if quarantine_available:
+        return stage
+    if stage in (Stage.QUARANTINE, Stage.KICK, Stage.BAN):
+        return Stage.TIMEOUT
     return stage
+
+
+def effective_stage(stage: Stage, prior_stages: set[str]) -> Stage:
+    """初回違反で BAN まで飛ばないよう、実行する段階を安全側に丸める。
+
+    BAN の前提（警告〜Kick のいずれかを実行済み）が無い場合は DELETE のまま止めず、
+    まだ実行していない手前の段階を 1 つずつ進める（警告 → タイムアウト → 隔離 → Kick）。
+    これを DELETE に丸めると、BAN 水準の Heat が続く設定で違反を繰り返しても
+    「削除」だけが続き、段階が進まなくなるため（SPEC 9.3 の段階順）。
+    """
+    if not needs_ban_prerequisite(stage) or can_escalate_to_ban(prior_stages):
+        return stage
+    for candidate in _ESCALATION_ORDER:
+        if str(candidate) not in prior_stages:
+            return candidate
+    return Stage.KICK
 
 
 def _parse(value: str | None) -> datetime | None:
@@ -193,8 +217,8 @@ async def register_violation(
     """Heat を加算し、(加算後の合計, 到達した段階) を返す。"""
     now = now or _now()
     per_minute = decay_per_minute(overrides)
-    async with _HEAT_LOCK:
-        cursor = await db.conn.execute(
+    async with db.transaction() as conn:
+        cursor = await conn.execute(
             "SELECT heat, updated_at FROM heat_state WHERE guild_id = ? AND user_id = ?",
             (guild_id, user_id),
         )
@@ -208,7 +232,7 @@ async def register_violation(
             heat = decay_heat(float(row["heat"]), elapsed, per_minute)
 
         heat += max(0.0, weight)
-        await db.conn.execute(
+        await conn.execute(
             """
             INSERT INTO heat_state (guild_id, user_id, heat, updated_at)
             VALUES (?, ?, ?, ?)
@@ -218,10 +242,14 @@ async def register_violation(
             """,
             (guild_id, user_id, heat, now.isoformat()),
         )
-        await db.conn.commit()
     return heat, stage_for_heat(heat, preset, overrides)
 
 
 async def reset_heat(db: Database, guild_id: int, user_id: int) -> None:
-    await db.conn.execute("DELETE FROM heat_state WHERE guild_id = ? AND user_id = ?", (guild_id, user_id))
-    await db.conn.commit()
+    """Heat を 0 に戻す。
+
+    違反の加算（`register_violation`）と同じ排他の中で実行しないと、解除の直後に
+    旧 Heat を含む行が書き戻され、解除したはずのユーザーが再処置されることがある。
+    """
+    async with db.transaction() as conn:
+        await conn.execute("DELETE FROM heat_state WHERE guild_id = ? AND user_id = ?", (guild_id, user_id))

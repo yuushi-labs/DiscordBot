@@ -67,9 +67,30 @@ def test_sanitize_overrides_drops_broken_thresholds():
 
 
 def test_first_ban_requires_prior_stage():
-    assert heat.effective_stage(Stage.BAN, set()) is Stage.DELETE
+    # 初回の違反では BAN しない（前提が無ければ手前の段階を 1 つ進める）。
+    assert heat.effective_stage(Stage.BAN, set()) is Stage.WARN
     assert heat.effective_stage(Stage.BAN, {"warn"}) is Stage.BAN
     assert heat.effective_stage(Stage.KICK, set()) is Stage.KICK
+
+
+def test_cap_stage_without_quarantine_role():
+    # 隔離ロール未設定のサーバーではタイムアウトまでに制限する（SPEC 9.5 Step 4）。
+    assert heat.cap_stage(Stage.QUARANTINE, quarantine_available=False) is Stage.TIMEOUT
+    assert heat.cap_stage(Stage.KICK, quarantine_available=False) is Stage.TIMEOUT
+    assert heat.cap_stage(Stage.BAN, quarantine_available=False) is Stage.TIMEOUT
+    assert heat.cap_stage(Stage.TIMEOUT, quarantine_available=False) is Stage.TIMEOUT
+    assert heat.cap_stage(Stage.DELETE, quarantine_available=False) is Stage.DELETE
+    # 隔離ロールがあればそのまま。
+    assert heat.cap_stage(Stage.BAN, quarantine_available=True) is Stage.BAN
+
+
+def test_ban_level_repeats_keep_escalating():
+    # BAN 水準の Heat が続く設定でも、DELETE のまま止まらず次の段階へ進む。
+    assert heat.effective_stage(Stage.BAN, {"delete"}) is Stage.WARN
+    # 手前の段階を一度実行していれば（前提を満たせば）、以降は BAN まで進める。
+    assert heat.effective_stage(Stage.BAN, {"delete", "warn"}) is Stage.BAN
+    assert heat.effective_stage(Stage.BAN, {"timeout"}) is Stage.BAN
+    assert heat.effective_stage(Stage.BAN, {"warn", "timeout", "quarantine", "kick"}) is Stage.BAN
 
 
 async def test_register_violation_accumulates_and_decays(db):

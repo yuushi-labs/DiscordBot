@@ -57,6 +57,8 @@ STAGE_ORDER: Final[tuple[str, ...]] = ("delete", "warn", "timeout", "quarantine"
 TIMEOUT_MINUTES: Final[int] = 10  # timeout 段階で付与する長さ
 MAX_TIMEOUT_DAYS: Final[int] = 28  # Discord のタイムアウト上限
 PURGE_MAX: Final[int] = 100  # /purge の 1 回上限
+# /purge で履歴を遡る上限（投稿者指定で一致が少ないときに全履歴を読まないため）
+PURGE_SCAN_LIMIT: Final[int] = 1000
 
 # --- アンチレイド（JoinGate / JoinRaid）------------------------------------
 RAID_JOIN_WINDOW_SECONDS: Final[int] = 10

@@ -64,3 +64,12 @@ def test_total_weight_and_rule():
     assert antispam.total_weight(signals, {"invite": 1.0, "emoji": 1.0}) == 2.0
     assert antispam.combine_rule(signals) == "invite+emoji"
     assert antispam.combine_rule([]) == "none"
+
+
+def test_own_invite_with_other_link_is_still_flagged():
+    # 自サーバーの招待を添えても、別の URL があればリンクとして検知する。
+    content = "https://discord.gg/ourcode https://example.org"
+    assert [s.kind for s in antispam.detect_signals(content, own_invite_codes={"ourcode"})] == ["link"]
+    # 自サーバーの招待だけの本文は引き続き除外する。
+    only_own = "https://discord.gg/ourcode"
+    assert antispam.detect_signals(only_own, own_invite_codes={"ourcode"}) == []

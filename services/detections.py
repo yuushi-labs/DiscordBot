@@ -57,15 +57,15 @@ async def record(
     channel_id: int | None = None,
     message_id: int | None = None,
 ) -> int:
-    cursor = await db.conn.execute(
-        """
-        INSERT INTO detections
-            (guild_id, user_id, channel_id, message_id, rule, heat, action, dry_run, created_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-        """,
-        (guild_id, user_id, channel_id, message_id, rule, heat, action, int(dry_run), _now()),
-    )
-    await db.conn.commit()
+    async with db.transaction() as conn:
+        cursor = await conn.execute(
+            """
+            INSERT INTO detections
+                (guild_id, user_id, channel_id, message_id, rule, heat, action, dry_run, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (guild_id, user_id, channel_id, message_id, rule, heat, action, int(dry_run), _now()),
+        )
     return int(cursor.lastrowid or 0)
 
 
@@ -78,11 +78,11 @@ async def get(db: Database, detection_id: int) -> Detection | None:
 
 async def mark_released(db: Database, detection_id: int, released_by: int) -> bool:
     """未解除のものだけを解除する。2 回目以降は False（`released_at` は一度きり）。"""
-    cursor = await db.conn.execute(
-        "UPDATE detections SET released_at = ?, released_by = ? WHERE id = ? AND released_at IS NULL",
-        (_now(), released_by, detection_id),
-    )
-    await db.conn.commit()
+    async with db.transaction() as conn:
+        cursor = await conn.execute(
+            "UPDATE detections SET released_at = ?, released_by = ? WHERE id = ? AND released_at IS NULL",
+            (_now(), released_by, detection_id),
+        )
     return cursor.rowcount > 0
 
 

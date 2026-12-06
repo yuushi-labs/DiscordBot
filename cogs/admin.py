@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import logging
 from datetime import datetime, timedelta
 from typing import TYPE_CHECKING
@@ -78,20 +79,53 @@ def _view_for_kind(bot: DiscordBot, kind: str) -> discord.ui.View:
 async def _log_punishment(
     bot: DiscordBot, guild: discord.Guild, action: str, user_id: int, moderator_id: int, reason: str | None
 ) -> None:
-    settings = await get_settings(bot.db, guild.id)
-    if settings.log_channel_id is None:
-        return
-    channel = guild.get_channel(settings.log_channel_id)
-    if not isinstance(channel, discord.TextChannel):
-        return
-    embed = warning_embed(
-        f"処罰: {moderation.ACTION_LABELS.get(action, action)}",
-        f"対象: <@{user_id}>\n実行者: <@{moderator_id}>\n理由: {display_reason(reason)}",
-    )
+    """処罰をログチャンネルへ流す。失敗しても呼び出し側の完了処理を止めない。"""
     try:
+        settings = await get_settings(bot.db, guild.id)
+        if settings.log_channel_id is None:
+            return
+        channel = guild.get_channel(settings.log_channel_id)
+        if not isinstance(channel, discord.TextChannel):
+            return
+        embed = warning_embed(
+            f"処罰: {moderation.ACTION_LABELS.get(action, action)}",
+            f"対象: <@{user_id}>\n実行者: <@{moderator_id}>\n理由: {display_reason(reason)}",
+        )
         await channel.send(embed=embed)
     except discord.HTTPException:
         logger.warning("処罰ログの送信に失敗しました guild=%s", guild.id)
+    except Exception:
+        # 設定取得・DB の失敗で確認 View が `executing` のまま残らないようにする。
+        logger.exception("処罰ログの記録に失敗しました guild=%s", guild.id)
+
+
+async def _record_punishment(
+    bot: DiscordBot,
+    *,
+    guild_id: int,
+    user_id: int,
+    moderator_id: int | None,
+    action: str,
+    reason: str | None = None,
+    expires_at: str | None = None,
+    message_id: int | None = None,
+) -> bool:
+    """処罰履歴を保存する。失敗しても呼び出し側の完了処理を止めない。"""
+    try:
+        await moderation.record(
+            bot.db,
+            guild_id=guild_id,
+            user_id=user_id,
+            moderator_id=moderator_id,
+            action=action,
+            reason=reason,
+            expires_at=expires_at,
+            message_id=message_id,
+        )
+        return True
+    except Exception:
+        logger.exception("処罰履歴の記録に失敗しました guild=%s action=%s", guild_id, action)
+        return False
 
 
 class ReasonModal(discord.ui.Modal, title="理由を入力"):
@@ -110,27 +144,23 @@ class ReasonModal(discord.ui.Modal, title="理由を入力"):
         permission = CONFIRM_KINDS[self.kind][1]
         if not await ensure_action(interaction, permission, action_label=self.label):
             return
-        state = await view_state.get(self.bot.db, self.message_id)
-        if state is None or state.kind != self.kind:
-            await interaction.response.send_message(
-                embed=error_embed("この確認は無効です", "もう一度コマンドを実行してください。"), ephemeral=True
-            )
-            return
-        if str(state.payload.get("status") or "pending") != "pending":
-            await interaction.response.send_message(
-                embed=error_embed("この確認は操作済みです", "すでに実行またはキャンセルされています。"), ephemeral=True
-            )
-            return
         reason = store_reason(str(self.reason_input.value or ""), default="理由なし")
-        payload = {**state.payload, "reason": reason}
-        await view_state.save(
-            self.bot.db, message_id=self.message_id, guild_id=state.guild_id, kind=state.kind, payload=payload
-        )
+        # 読み取った payload 全体を保存し直すと、その間の状態遷移（executing / canceled）を
+        # pending に戻してしまう。理由だけを状態確認付きで原子的に更新する。
+        state = await view_state.update_payload(self.bot.db, self.message_id, kind=self.kind, fields={"reason": reason})
+        if state is None:
+            current = await view_state.get(self.bot.db, self.message_id)
+            if current is None:
+                embed = error_embed("この確認は無効です", "もう一度コマンドを実行してください。")
+            else:
+                embed = error_embed("この確認は操作済みです", "すでに実行またはキャンセルされています。")
+            await interaction.response.send_message(embed=embed, ephemeral=True)
+            return
         # 確認 Embed の理由も新しい理由にそろえる（表示と実行で使う理由を一致させる）。
         if interaction.message is not None:
             try:
                 await interaction.message.edit(
-                    embed=confirm_embed(self.kind, payload), view=_view_for_kind(self.bot, self.kind)
+                    embed=confirm_embed(self.kind, state.payload), view=_view_for_kind(self.bot, self.kind)
                 )
             except discord.HTTPException:
                 logger.warning("確認メッセージの更新に失敗しました message=%s", self.message_id)
@@ -146,20 +176,41 @@ async def _claim(bot: DiscordBot, interaction: discord.Interaction, kind: str) -
             embed=error_embed("この確認は無効です", "もう一度コマンドを実行してください。"), ephemeral=True
         )
         return None
+    # Discord の初回応答は 3 秒以内に必要なので、状態を確保する前に defer する。
+    # defer が失敗した場合は状態を変えない（実行していないのに `executing` を残さない）。
+    try:
+        await interaction.response.defer()
+    except discord.HTTPException:
+        logger.warning("確認操作の応答に失敗しました message=%s", interaction.message.id)
+        return None
     state = await view_state.claim(bot.db, interaction.message.id, kind)
     if state is None:
         current = await view_state.get(bot.db, interaction.message.id)
-        title = "この確認は操作済みです" if current is not None else "この確認は無効です"
-        description = (
-            "すでに実行またはキャンセルされています。"
-            if current is not None
-            else "もう一度コマンドを実行してください。"
-        )
-        await interaction.response.send_message(embed=error_embed(title, description), ephemeral=True)
+        if current is None:
+            title, description = "この確認は無効です", "もう一度コマンドを実行してください。"
+        elif view_state.status_of(current) == view_state.STATUS_INTERRUPTED:
+            # 結果不明のまま残っている。二重に処置せず、ボタンも外して終了する。
+            await interaction.edit_original_response(
+                embed=error_embed(
+                    "この確認は中断されました",
+                    "前回の実行結果を確認できませんでした。処罰履歴（`/history`）やログを確認し、"
+                    "必要ならコマンドからやり直してください。",
+                ),
+                view=None,
+            )
+            await view_state.delete(bot.db, interaction.message.id)
+            return None
+        else:
+            title, description = "この確認は操作済みです", "すでに実行またはキャンセルされています。"
+        await interaction.followup.send(embed=error_embed(title, description), ephemeral=True)
+        return None
+    view_state.mark_active(bot.db, interaction.message.id)
     return state
 
 
 async def _finish(bot: DiscordBot, interaction: discord.Interaction, embed: discord.Embed) -> None:
+    if interaction.message is not None:
+        view_state.unmark_active(bot.db, interaction.message.id)
     try:
         await interaction.edit_original_response(embed=embed, view=None)
     except discord.HTTPException:
@@ -169,11 +220,16 @@ async def _finish(bot: DiscordBot, interaction: discord.Interaction, embed: disc
 
 
 async def _fail(bot: DiscordBot, interaction: discord.Interaction, kind: str, embed: discord.Embed) -> None:
-    """失敗時は状態を pending に戻し、ボタンを残して再試行できるようにする。"""
+    """失敗時は状態を pending に戻し、ボタンを残して再試行できるようにする。
+
+    `interrupted` など実行中以外の状態は戻さない。再試行用のボタンも、戻せたときだけ残す。
+    """
+    released = False
     if interaction.message is not None:
-        await view_state.release_claim(bot.db, interaction.message.id)
+        view_state.unmark_active(bot.db, interaction.message.id)
+        released = await view_state.release_claim(bot.db, interaction.message.id)
     try:
-        await interaction.edit_original_response(embed=embed, view=_view_for_kind(bot, kind))
+        await interaction.edit_original_response(embed=embed, view=_view_for_kind(bot, kind) if released else None)
     except discord.HTTPException:
         logger.warning("確認メッセージの更新に失敗しました")
 
@@ -193,15 +249,15 @@ class BanConfirmView(discord.ui.View):
         state = await _claim(self.bot, interaction, "ban_confirm")
         if state is None:
             return
-        await interaction.response.defer()
         user_id = int(state.payload["user_id"])
         reason = state.payload.get("reason")
         member = interaction.guild.get_member(user_id)
         try:
             if member is not None:
-                await member.ban(reason=display_reason(reason))
+                # 監査ログには保存した理由と同じ文字列を渡す（表示用エスケープを混ぜない）。
+                await member.ban(reason=reason)
             else:
-                await interaction.guild.ban(discord.Object(id=user_id), reason=display_reason(reason))
+                await interaction.guild.ban(discord.Object(id=user_id), reason=reason)
         except discord.HTTPException:
             await _fail(
                 self.bot,
@@ -210,8 +266,8 @@ class BanConfirmView(discord.ui.View):
                 error_embed("BAN できませんでした", "Bot の権限不足か、対象のロールが Bot より上位です。"),
             )
             return
-        await moderation.record(
-            self.bot.db,
+        await _record_punishment(
+            self.bot,
             guild_id=interaction.guild.id,
             user_id=user_id,
             moderator_id=interaction.user.id,
@@ -260,7 +316,6 @@ class KickConfirmView(discord.ui.View):
         state = await _claim(self.bot, interaction, "kick_confirm")
         if state is None:
             return
-        await interaction.response.defer()
         user_id = int(state.payload["user_id"])
         reason = state.payload.get("reason")
         member = interaction.guild.get_member(user_id)
@@ -270,7 +325,7 @@ class KickConfirmView(discord.ui.View):
             )
             return
         try:
-            await member.kick(reason=display_reason(reason))
+            await member.kick(reason=reason)
         except discord.HTTPException:
             await _fail(
                 self.bot,
@@ -279,8 +334,8 @@ class KickConfirmView(discord.ui.View):
                 error_embed("キックできませんでした", "Bot の権限不足か、対象のロールが Bot より上位です。"),
             )
             return
-        await moderation.record(
-            self.bot.db,
+        await _record_punishment(
+            self.bot,
             guild_id=interaction.guild.id,
             user_id=user_id,
             moderator_id=interaction.user.id,
@@ -329,9 +384,10 @@ class PurgeConfirmView(discord.ui.View):
         state = await _claim(self.bot, interaction, "purge_confirm")
         if state is None:
             return
-        await interaction.response.defer()
         channel = interaction.guild.get_channel(int(state.payload["channel_id"]))
         count = int(state.payload["count"])
+        already = int(state.payload.get("deleted_count") or 0)
+        remaining = max(0, count - already)
         raw_member_id = state.payload.get("member_id")
         if not isinstance(channel, discord.TextChannel):
             await _finish(
@@ -345,29 +401,65 @@ class PurgeConfirmView(discord.ui.View):
             # member 省略時は全メッセージを通す（None 呼び出しで落とさない）。
             return member_id is None or message.author.id == member_id
 
-        try:
-            # 確認メッセージより前の投稿だけを対象にする（確認メッセージは消さない）。
-            deleted = await channel.purge(
-                limit=count, check=check, before=interaction.message.created_at, reason="一括削除"
-            )
-        except discord.HTTPException:
-            await _fail(
-                self.bot,
-                interaction,
-                "purge_confirm",
-                error_embed("削除できませんでした", "Bot に「メッセージの管理」権限があるか確認してください。"),
-            )
-            return
-        await moderation.record(
-            self.bot.db,
+        deleted = 0
+        scanned = 0
+        truncated = False
+        if remaining > 0:
+            try:
+                # 確認メッセージより前の投稿だけを対象にする（確認メッセージは消さない）。
+                # 失敗したときに削除済み件数を保存できるよう、1 件ずつ数える。
+                async for message in channel.history(limit=None, before=interaction.message.created_at):
+                    # 投稿者指定で一致が少ないときに全履歴を読まないよう、検索件数に上限を置く。
+                    scanned += 1
+                    if scanned > tuning.PURGE_SCAN_LIMIT:
+                        truncated = True
+                        break
+                    if not check(message):
+                        continue
+                    with contextlib.suppress(discord.NotFound):
+                        # 取得後に消えたメッセージは削除済みとして数える。
+                        await message.delete()
+                    deleted += 1
+                    if deleted >= remaining:
+                        break
+            except discord.HTTPException:
+                total = already + deleted
+                # 再試行で確認した件数を超えて削除しないよう、削除済み件数を保存する。
+                await view_state.update_payload(
+                    self.bot.db,
+                    interaction.message.id,
+                    kind="purge_confirm",
+                    fields={"deleted_count": total},
+                    require_status=None,
+                )
+                await _fail(
+                    self.bot,
+                    interaction,
+                    "purge_confirm",
+                    error_embed(
+                        "一括削除を中断しました",
+                        f"{total} / {count} 件を削除しました。残りは「削除を実行」で再試行できます。"
+                        "\nBot に「メッセージの管理」権限があるか確認してください。",
+                    ),
+                )
+                return
+        total = already + deleted
+        await _record_punishment(
+            self.bot,
             guild_id=interaction.guild.id,
             user_id=member_id or 0,
             moderator_id=interaction.user.id,
             action=moderation.ACTION_PURGE,
-            reason=f"{channel.mention} から {len(deleted)} 件",
+            reason=f"{channel.mention} から {total} 件",
             message_id=interaction.message.id,
         )
-        await _finish(self.bot, interaction, success_embed("一括削除しました", f"{len(deleted)} 件を削除しました。"))
+        description = f"{total} 件を削除しました。"
+        if truncated:
+            description += (
+                f"\n履歴の検索上限（{tuning.PURGE_SCAN_LIMIT} 件）に達したため、"
+                "指定件数に届く前に終了しました。必要ならもう一度実行してください。"
+            )
+        await _finish(self.bot, interaction, success_embed("一括削除しました", description))
 
     @discord.ui.button(label="キャンセル", style=discord.ButtonStyle.secondary, custom_id="admin:purge:cancel")
     async def cancel(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
@@ -399,7 +491,6 @@ class LockConfirmView(discord.ui.View):
         state = await _claim(self.bot, interaction, "lock_confirm")
         if state is None:
             return
-        await interaction.response.defer()
         channel = interaction.guild.get_channel(int(state.payload["channel_id"]))
         if not isinstance(channel, discord.TextChannel):
             await _finish(
@@ -421,8 +512,8 @@ class LockConfirmView(discord.ui.View):
                 error_embed("ロックできませんでした", "Bot に「チャンネルの管理」権限があるか確認してください。"),
             )
             return
-        await moderation.record(
-            self.bot.db,
+        await _record_punishment(
+            self.bot,
             guild_id=interaction.guild.id,
             user_id=0,
             moderator_id=interaction.user.id,
@@ -459,6 +550,10 @@ class Admin(commands.Cog):
         self._views: list[discord.ui.View] = []
 
     async def cog_load(self) -> None:
+        # 再起動前に実行中のまま残った確認を `interrupted` へ移し、二重処置を防ぐ。
+        moved = await view_state.recover_interrupted(self.bot.db)
+        if moved:
+            logger.info("中断した確認を %s 件復旧しました", moved)
         self._views = [
             BanConfirmView(self.bot),
             KickConfirmView(self.bot),
@@ -505,14 +600,22 @@ class Admin(commands.Cog):
     ) -> None:
         await ctx.defer()
         reason_text = store_reason(reason)
-        await moderation.record(
-            self.bot.db,
+        saved = await _record_punishment(
+            self.bot,
             guild_id=ctx.guild.id,
             user_id=member.id,
             moderator_id=ctx.author.id,
             action=moderation.ACTION_WARN,
             reason=reason_text,
         )
+        if not saved:
+            # 警告は履歴の記録自体が主処理。保存できていないのに通知・成功表示はしない。
+            await ctx.send(
+                embed=error_embed(
+                    "警告を記録できませんでした", "履歴の保存に失敗しました。時間をおいて、もう一度実行してください。"
+                )
+            )
+            return
         notified = True
         try:
             await member.send(
@@ -557,12 +660,12 @@ class Admin(commands.Cog):
         await ctx.defer()
         reason_text = store_reason(reason)
         try:
-            await member.timeout(timedelta(minutes=minutes), reason=display_reason(reason_text))
+            await member.timeout(timedelta(minutes=minutes), reason=reason_text)
         except discord.HTTPException:
             await ctx.send(embed=error_embed("タイムアウトできませんでした", "Bot の権限を確認してください。"))
             return
-        await moderation.record(
-            self.bot.db,
+        await _record_punishment(
+            self.bot,
             guild_id=ctx.guild.id,
             user_id=member.id,
             moderator_id=ctx.author.id,
@@ -650,15 +753,15 @@ class Admin(commands.Cog):
         await ctx.defer()
         reason_text = store_reason(reason)
         try:
-            await ctx.guild.unban(user, reason=display_reason(reason_text))
+            await ctx.guild.unban(user, reason=reason_text)
         except discord.NotFound:
             await ctx.send(embed=error_embed("BAN されていません", "このユーザーは BAN されていない可能性があります。"))
             return
         except discord.HTTPException:
             await ctx.send(embed=error_embed("解除できませんでした", "Bot の権限を確認してください。"))
             return
-        await moderation.record(
-            self.bot.db,
+        await _record_punishment(
+            self.bot,
             guild_id=ctx.guild.id,
             user_id=user.id,
             moderator_id=ctx.author.id,
@@ -716,8 +819,8 @@ class Admin(commands.Cog):
         except discord.HTTPException:
             await ctx.send(embed=error_embed("設定できませんでした", "Bot に「チャンネルの管理」権限がありません。"))
             return
-        await moderation.record(
-            self.bot.db,
+        await _record_punishment(
+            self.bot,
             guild_id=ctx.guild.id,
             user_id=0,
             moderator_id=ctx.author.id,
@@ -768,8 +871,8 @@ class Admin(commands.Cog):
         except discord.HTTPException:
             await ctx.send(embed=error_embed("解除できませんでした", "Bot に「チャンネルの管理」権限がありません。"))
             return
-        await moderation.record(
-            self.bot.db,
+        await _record_punishment(
+            self.bot,
             guild_id=ctx.guild.id,
             user_id=0,
             moderator_id=ctx.author.id,

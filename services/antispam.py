@@ -51,6 +51,17 @@ def has_foreign_invite(content: str, own_codes: set[str] | None = None) -> bool:
     return any(code.lower() not in own for code in codes)
 
 
+def _strip_own_invites(content: str, own_codes: set[str]) -> str:
+    """自サーバーの招待リンクを取り除いた本文を返す（残りの URL を判定するため）。"""
+    if not own_codes:
+        return content
+
+    def _replace(match: re.Match[str]) -> str:
+        return " " if match.group(1).lower() in own_codes else match.group(0)
+
+    return _INVITE_RE.sub(_replace, content)
+
+
 def detect_signals(
     content: str,
     *,
@@ -61,9 +72,11 @@ def detect_signals(
 ) -> list[Signal]:
     """1 メッセージ分のシグナル（連投・類似は履歴が必要なのでここでは扱わない）。"""
     signals: list[Signal] = []
-    if has_foreign_invite(content, own_invite_codes):
+    own = {code.lower() for code in (own_invite_codes or set())}
+    if has_foreign_invite(content, own):
         signals.append(Signal("invite", "招待リンク"))
-    elif not extract_invite_codes(content) and _URL_RE.search(content):
+    elif _URL_RE.search(_strip_own_invites(content, own)):
+        # 自サーバーの招待を添えていても、他に通常の URL があればリンクとして検知する。
         signals.append(Signal("link", "リンク"))
 
     if everyone:

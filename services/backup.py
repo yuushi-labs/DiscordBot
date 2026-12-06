@@ -39,11 +39,11 @@ def _row(row) -> Backup:
 
 
 async def create_snapshot(db: Database, *, guild_id: int, payload: dict[str, Any]) -> int:
-    cursor = await db.conn.execute(
-        "INSERT INTO backups (guild_id, created_at, payload) VALUES (?, ?, ?)",
-        (guild_id, _now(), json.dumps(payload, ensure_ascii=False)),
-    )
-    await db.conn.commit()
+    async with db.transaction() as conn:
+        cursor = await conn.execute(
+            "INSERT INTO backups (guild_id, created_at, payload) VALUES (?, ?, ?)",
+            (guild_id, _now(), json.dumps(payload, ensure_ascii=False)),
+        )
     return int(cursor.lastrowid or 0)
 
 
