@@ -35,6 +35,7 @@
 | [`cogs/README.md`](cogs/README.md) | Cogs 機能・コマンド一覧カタログ（ファイル別の機能とコマンド所属） |
 | [`services/README.md`](services/README.md) | ビジネスロジック・DB 操作層の一覧（Discord / Web 共通） |
 | [`web/README.md`](web/README.md) | Web ダッシュボード（将来実装）の方針と未決定事項 |
+| [`.agents/skills/discord-bot-dev/SKILL.md`](.agents/skills/discord-bot-dev/SKILL.md) | 実装スキル（OpenHands 向け: 規約・実装パターン・テスト・第 1 弾の受け入れ条件） |
 | [`LICENSE`](LICENSE) | ライセンス（All Rights Reserved） |
 
 ## ライセンス

@@ -11,6 +11,7 @@
 2. [`cogs/README.md`](cogs/README.md) — 現在の Cogs 構成とコマンド所属
 3. `services/` — ビジネスロジック・DB 操作層（実装済みのサービスがあれば `services/README.md` も）
 4. 本ファイル
+5. [`.agents/skills/discord-bot-dev/SKILL.md`](.agents/skills/discord-bot-dev/SKILL.md) — 実装手順・定石・落とし穴・テストのガードレール（エージェント向け。第 1 弾の受け入れ条件は `references/first-implementation.md`）
 
 ---
 
@@ -28,7 +29,7 @@
 - **永続 View の実装ルール（必須）**
   - `timeout=None` で View を生成する。
   - すべての `Button`・`Select` に、機能名を接頭辞にした一意で固定の `custom_id` を付ける。動的な値は `custom_id` に埋め込まない。
-  - 永続 View は `main.py` の `setup_hook()`（Cog 内なら `cog_load()`）で `bot.add_view(...)` して登録する。`cog_unload()` で解除する。
+  - 永続 View は `main.py` の `setup_hook()`（Cog 内なら `cog_load()`）で `bot.add_view(...)` して登録する。`cog_unload()` ではタスク停止・状態の保存を行う（discord.py に View 登録解除の公開 API はない。同じ `custom_id` の再登録は上書きされるため、リロードしても二重登録にはならない）。
   - ボタンの動作に必要な状態（対象メッセージ ID、対象ユーザー、進行状態など）は SQLite（`data/` 配下の `.db` ファイル）に永続化して保存し、再起動後も同じ動作になること。
   - ハンドラ内で、操作者がその操作を行う権限を持つかを毎回検証する。
 - **オーナー専用コマンドには `@commands.is_owner()` を付ける。** `has_permissions` での代用は不可。
