@@ -109,3 +109,35 @@ async def test_recover_interrupted_at_startup(db):
     assert view_state.status_of(state) == view_state.STATUS_INTERRUPTED
     # 2 回目は対象がない。
     assert await view_state.recover_interrupted(db) == 0
+
+
+async def test_recover_interrupted_covers_fresh_claims_but_not_active_ones(db):
+    # 起動直後（900 秒未満）でも、前のプロセスが残した executing は中断として復旧する。
+    await view_state.save(db, message_id=10, guild_id=1, kind="ban_confirm", payload={})
+    assert await view_state.claim(db, 10, "ban_confirm") is not None
+    assert await view_state.recover_interrupted(db) == 1
+    state = await view_state.get(db, 10)
+    assert state is not None and view_state.status_of(state) == view_state.STATUS_INTERRUPTED
+
+    # このプロセスで実行中の確認は中断扱いにしない（Cog の再読み込みなど）。
+    await view_state.save(db, message_id=11, guild_id=1, kind="ban_confirm", payload={})
+    assert await view_state.claim(db, 11, "ban_confirm") is not None
+    view_state.mark_active(db, 11)
+    assert await view_state.recover_interrupted(db) == 0
+    state = await view_state.get(db, 11)
+    assert state is not None and view_state.status_of(state) == view_state.STATUS_EXECUTING
+    view_state.unmark_active(db, 11)
+
+
+async def test_release_claim_does_not_restore_interrupted(db):
+    await view_state.save(db, message_id=12, guild_id=1, kind="purge_confirm", payload={})
+    assert await view_state.claim(db, 12, "purge_confirm") is not None
+    await db.conn.execute(
+        "UPDATE view_states SET payload = ? WHERE message_id = ?",
+        ('{"status": "interrupted"}', 12),
+    )
+    await db.conn.commit()
+    # 結果不明の確認は再試行可能に戻さない（二重処置を防ぐ）。
+    assert await view_state.release_claim(db, 12) is False
+    state = await view_state.get(db, 12)
+    assert state is not None and view_state.status_of(state) == view_state.STATUS_INTERRUPTED

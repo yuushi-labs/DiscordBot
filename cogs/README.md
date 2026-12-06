@@ -155,9 +155,10 @@
 - 破壊的操作は確認 Button を出し、理由は Modal でも入力できる。実行時はコマンドと同じ操作別の Discord 権限（BAN = `ban_members` / Kick = `kick_members` / 一括削除 = `manage_messages` / ロック = `manage_channels`）を `ensure_action` で再検証する。
 - 確認状態は `view_states` の `payload.status` を `pending` → `executing` / `canceled` へ原子的に遷移させ、実行とキャンセルを排他する。失敗時は `pending` に戻して再試行できる。実行中のまま残った確認（プロセス停止など）は起動時に `interrupted`（結果不明）へ移し、二重処置せず「結果を確認してください」と案内する。状態の確保より先に `defer()` する（`defer` の失敗で `executing` を残さない）。
 - 理由はエスケープせず保存し、Embed 表示時だけ `display_reason` でエスケープする。理由を Modal で変えたときは確認 Embed も更新する。
-- `/purge` は確認メッセージより前の投稿だけを対象にし、`member` 省略時も全メッセージを削除する（`check` を常に呼べる関数にする）。1 件ずつ削除して削除済み件数を `view_states` に保存し、途中で失敗しても再試行で確認した件数を超えて削除しない。
+- `/purge` は確認メッセージより前の投稿だけを対象にし、`member` 省略時も全メッセージを削除する（`check` を常に呼べる関数にする）。1 件ずつ削除して削除済み件数を `view_states` に保存し、途中で失敗しても再試行で確認した件数を超えて削除しない。履歴の検索は `PURGE_SCAN_LIMIT` 件で打ち切り、打ち切ったことを結果に表示する。
 - `/lock`・`/unlock`・`/panic` は `@everyone` の既存上書きを保ち、`send_messages` だけを変更／復元する。
 - BAN・Kick の成功時もログチャンネルへ理由付きの処罰ログを送る。`cog_unload()` では確認 View を `stop()` する。
+- `/warn` は履歴の保存自体が主処理なので、保存に失敗したときは DM も成功表示もせず、保存失敗と再試行を案内する。
 
 ### 永続 View
 
@@ -199,7 +200,7 @@
 | `custom_id` | 種類 | 対象メッセージの持ち方 | 説明 |
 | --- | --- | --- | --- |
 | `antiraid:alert:release` | Button | `message.id` → `view_states`（kind `detection_alert`） | 誤検知として解除（処置の解除に全部成功したときだけ `released_at` を記録し、残留 Heat もリセット） |
-| `antiraid:panic:confirm` | Button | `message.id` → `view_states`（kind `panic_confirm`） | 確認後に緊急ロックダウンを開始（復旧情報を先に永続化） |
+| `antiraid:panic:confirm` | Button | `message.id` → `view_states`（kind `panic_confirm`） | 確認後に緊急ロックダウンを開始（復旧情報を先に永続化）。元の権限の取得からロック完了まで `lockdown.guild_lock()` で解除と排他 |
 | `antiraid:panic:abort` | Button | `message.id` → `view_states`（kind `panic_confirm`） | 緊急ロックダウンを中止 |
 | `antiraid:panic:off` | Button | `message.id` → `view_states`（kind `panic_panel`）＋`lockdowns` | 緊急ロックダウンを解除（失敗したチャンネルは再試行用に保持。解除はギルド単位で排他し、開始時刻の世代が一致する行だけを更新） |
 

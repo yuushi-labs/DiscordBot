@@ -126,6 +126,9 @@ class Database:
         # 接続は 1 本を全サービスで共有するため、トランザクションの排他も接続単位で行う。
         # （モジュールごとの asyncio.Lock では、別サービスが同じ接続で BEGIN / commit できてしまう）
         self._write_lock = asyncio.Lock()
+        # このプロセスで実行中の確認メッセージ（`message.id`）。
+        # プロセス停止で残った `executing` と、今も動いている処置を区別するために使う。
+        self.active_claims: set[int] = set()
 
     @property
     def conn(self) -> aiosqlite.Connection:
@@ -206,8 +209,10 @@ class Database:
         """
         async with self._write_lock:
             conn = self.conn
-            await conn.execute("BEGIN IMMEDIATE")
             try:
+                # `BEGIN` の待機中にキャンセルされると、aiosqlite はキューにある BEGIN を
+                # 実行してしまうことがある。開始からロールバックまでを try に入れる。
+                await conn.execute("BEGIN IMMEDIATE")
                 yield conn
             except BaseException:
                 await conn.rollback()

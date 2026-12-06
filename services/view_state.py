@@ -66,6 +66,19 @@ def _is_stale(updated_at: str | None, *, now: datetime | None = None, seconds: i
     return (now or datetime.now(UTC)) - parsed >= timedelta(seconds=seconds)
 
 
+def mark_active(db: Database, message_id: int) -> None:
+    """このプロセスで処置を実行中であることを記録する（プロセス内のみ）。
+
+    実行中の確認を「中断」と誤認して二重に処置しないため、claim 直後に呼び、
+    完了・失敗時に `unmark_active()` で外す。
+    """
+    db.active_claims.add(message_id)
+
+
+def unmark_active(db: Database, message_id: int) -> None:
+    db.active_claims.discard(message_id)
+
+
 async def save(
     db: Database,
     *,
@@ -143,7 +156,8 @@ async def claim(db: Database, message_id: int, kind: str, *, status: str = STATU
 
     `executing` のまま長時間（`STALE_EXECUTING_SECONDS`）残っている確認は、実行が
     中断されたものとして `interrupted` に移し、以後は取得できない（結果不明のまま
-    二重に処置しないため）。中断の扱いは `recover_interrupted()` も参照。
+    二重に処置しないため）。このプロセスで実行中の確認（`db.active_claims`）は
+    対象外とする。中断の扱いは `recover_interrupted()` も参照。
     """
     async with db.transaction() as conn:
         cursor = await conn.execute("SELECT * FROM view_states WHERE message_id = ?", (message_id,))
@@ -153,7 +167,7 @@ async def claim(db: Database, message_id: int, kind: str, *, status: str = STATU
         if state is None or state.kind != kind:
             return None
         current = status_of(state)
-        if current == STATUS_EXECUTING and _is_stale(state.updated_at):
+        if current == STATUS_EXECUTING and message_id not in db.active_claims and _is_stale(state.updated_at):
             payload = {**state.payload, "status": STATUS_INTERRUPTED}
             await conn.execute(
                 "UPDATE view_states SET payload = ?, updated_at = ? WHERE message_id = ?",
@@ -172,13 +186,17 @@ async def claim(db: Database, message_id: int, kind: str, *, status: str = STATU
 
 
 async def release_claim(db: Database, message_id: int) -> bool:
-    """実行に失敗した確認を `pending` に戻し、再試行できるようにする。"""
+    """実行に失敗した確認を `pending` に戻し、再試行できるようにする。
+
+    戻すのは `executing` の確認だけ。`interrupted`（結果不明）は戻さない。
+    結果が分からないまま再実行すると、二重に処置する可能性があるため。
+    """
     async with db.transaction() as conn:
         cursor = await conn.execute("SELECT * FROM view_states WHERE message_id = ?", (message_id,))
         row = await cursor.fetchone()
         await cursor.close()
         state = _row(row) if row else None
-        if state is None:
+        if state is None or status_of(state) != STATUS_EXECUTING:
             return False
         payload = {**state.payload, "status": STATUS_PENDING}
         await conn.execute(
@@ -188,21 +206,31 @@ async def release_claim(db: Database, message_id: int) -> bool:
     return True
 
 
-async def recover_interrupted(db: Database, *, seconds: int = STALE_EXECUTING_SECONDS) -> int:
+async def recover_interrupted(db: Database, *, max_age_seconds: int | None = None) -> int:
     """起動時に、実行中のまま残った確認を `interrupted`（結果不明）へ移す。
+
+    既定では経過時間に関係なく全ての `executing` を対象にする（前のプロセスの処置は
+    すでに動いていないため）。このプロセスで実行中の確認（`db.active_claims`）と、
+    `max_age_seconds` を渡したときの新しい確認は対象外にする
+    （Cog の再読み込みで、稼働中の処置を中断扱いにしない）。
 
     操作が成功した後の停止もあるため `pending` には戻さない（二重処置を防ぐ）。
     呼び出し側は、中断した確認をユーザーへ「結果を確認してください」と案内する。
     """
-    cutoff = (datetime.now(UTC) - timedelta(seconds=seconds)).isoformat()
+    cutoff = (
+        (datetime.now(UTC) - timedelta(seconds=max_age_seconds)).isoformat() if max_age_seconds is not None else None
+    )
     async with db.transaction() as conn:
-        cursor = await conn.execute("SELECT * FROM view_states WHERE updated_at < ?", (cutoff,))
+        if cutoff is None:
+            cursor = await conn.execute("SELECT * FROM view_states")
+        else:
+            cursor = await conn.execute("SELECT * FROM view_states WHERE updated_at < ?", (cutoff,))
         rows = await cursor.fetchall()
         await cursor.close()
         moved = 0
         for row in rows:
             state = _row(row)
-            if status_of(state) != STATUS_EXECUTING:
+            if status_of(state) != STATUS_EXECUTING or state.message_id in db.active_claims:
                 continue
             payload = {**state.payload, "status": STATUS_INTERRUPTED}
             await conn.execute(

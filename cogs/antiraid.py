@@ -258,35 +258,43 @@ class PanicConfirmView(discord.ui.View):
             )
             return
         guild = interaction.guild
-        if await lockdown.get_active(self.bot.db, guild.id) is not None:
-            await interaction.edit_original_response(
-                embed=info_embed("すでにロックダウン中です", "解除してからやり直してください。"), view=None
-            )
-            await view_state.delete(self.bot.db, interaction.message.id)
-            return
+        view_state.mark_active(self.bot.db, interaction.message.id)
+        try:
+            # 開始（元の権限の取得 → 変更）を解除と排他する。解除中に開始すると、
+            # 復旧情報が消えた後に残りのチャンネルをロックしてしまうため。
+            async with lockdown.guild_lock(guild.id):
+                if await lockdown.get_active(self.bot.db, guild.id) is not None:
+                    await interaction.edit_original_response(
+                        embed=info_embed("すでにロックダウン中です", "解除してからやり直してください。"), view=None
+                    )
+                    await view_state.delete(self.bot.db, interaction.message.id)
+                    return
 
-        # 対象のチャンネルは一度だけ取得し、復旧情報と実際にロックする対象を一致させる。
-        # （`begin()` の待機中に作られたチャンネルをロックだけして復旧情報に残さない事故を防ぐ）
-        channels = list(guild.text_channels)
-        previous: dict[str, Any] = {}
-        for channel in channels:
-            previous[str(channel.id)] = channel.overwrites_for(guild.default_role).send_messages
-        if await lockdown.begin(self.bot.db, guild.id, previous) is None:
-            await interaction.edit_original_response(
-                embed=info_embed("すでにロックダウン中です", "解除してからやり直してください。"), view=None
-            )
-            await view_state.delete(self.bot.db, interaction.message.id)
-            return
+                # 対象のチャンネルは一度だけ取得し、復旧情報と実際にロックする対象を一致させる。
+                channels = list(guild.text_channels)
+                previous: dict[str, Any] = {}
+                for channel in channels:
+                    previous[str(channel.id)] = channel.overwrites_for(guild.default_role).send_messages
+                if await lockdown.begin(self.bot.db, guild.id, previous) is None:
+                    await interaction.edit_original_response(
+                        embed=info_embed("すでにロックダウン中です", "解除してからやり直してください。"), view=None
+                    )
+                    await view_state.delete(self.bot.db, interaction.message.id)
+                    return
 
-        locked = 0
-        for channel in channels:
-            try:
-                overwrite = channel.overwrites_for(guild.default_role)
-                overwrite.send_messages = False
-                await channel.set_permissions(guild.default_role, overwrite=overwrite, reason="緊急ロックダウン")
-                locked += 1
-            except discord.HTTPException:
-                logger.warning("チャンネルのロックに失敗しました channel=%s", channel.id)
+                locked = 0
+                for channel in channels:
+                    try:
+                        overwrite = channel.overwrites_for(guild.default_role)
+                        overwrite.send_messages = False
+                        await channel.set_permissions(
+                            guild.default_role, overwrite=overwrite, reason="緊急ロックダウン"
+                        )
+                        locked += 1
+                    except discord.HTTPException:
+                        logger.warning("チャンネルのロックに失敗しました channel=%s", channel.id)
+        finally:
+            view_state.unmark_active(self.bot.db, interaction.message.id)
 
         embed = error_embed(
             "🚨 緊急ロックダウンを開始しました",
@@ -319,7 +327,9 @@ class PanicConfirmView(discord.ui.View):
     async def abort(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
         if not await ensure_action(interaction, "manage_guild", action_label="緊急ロックダウン"):
             return
-        if not await view_state.claim(self.bot.db, interaction.message.id, "panic_confirm", status="canceled"):
+        if interaction.message is None or not await view_state.claim(
+            self.bot.db, interaction.message.id, "panic_confirm", status="canceled"
+        ):
             await interaction.response.send_message(
                 embed=error_embed("この確認は操作済みです", "すでに開始または中止されています。"), ephemeral=True
             )
@@ -534,6 +544,8 @@ class AntiRaid(commands.Cog):
         # 初回違反で BAN まで飛ばないよう、過去の処置履歴を確認して安全側に丸める。
         prior = await moderation.enforced_actions(self.bot.db, message.guild.id, message.author.id)
         stage = heat.effective_stage(stage, prior)
+        # 隔離ロール未設定のサーバーではタイムアウトまでに留める（SPEC 9.5 Step 4）。
+        stage = heat.cap_stage(stage, quarantine_available=bool(settings.quarantine_role_id))
 
         action = str(stage)
         applied = True

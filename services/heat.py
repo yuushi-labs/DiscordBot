@@ -142,6 +142,19 @@ def can_escalate_to_ban(prior_stages: set[str]) -> bool:
     return bool(prior_stages & _BAN_PREREQUISITE_STAGES)
 
 
+def cap_stage(stage: Stage, *, quarantine_available: bool) -> Stage:
+    """隔離ロールが無いサーバーでは、実行段階をタイムアウトまでに制限する。
+
+    SPEC 9.5 Step 4「隔離ロールをスキップした場合はタイムアウトまでを使う」に従う。
+    隔離ロール未設定のまま BAN まで進むと、スキップした設定で BAN されてしまう。
+    """
+    if quarantine_available:
+        return stage
+    if stage in (Stage.QUARANTINE, Stage.KICK, Stage.BAN):
+        return Stage.TIMEOUT
+    return stage
+
+
 def effective_stage(stage: Stage, prior_stages: set[str]) -> Stage:
     """初回違反で BAN まで飛ばないよう、実行する段階を安全側に丸める。
 

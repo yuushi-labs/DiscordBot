@@ -203,10 +203,14 @@ async def _claim(bot: DiscordBot, interaction: discord.Interaction, kind: str) -
         else:
             title, description = "この確認は操作済みです", "すでに実行またはキャンセルされています。"
         await interaction.followup.send(embed=error_embed(title, description), ephemeral=True)
+        return None
+    view_state.mark_active(bot.db, interaction.message.id)
     return state
 
 
 async def _finish(bot: DiscordBot, interaction: discord.Interaction, embed: discord.Embed) -> None:
+    if interaction.message is not None:
+        view_state.unmark_active(bot.db, interaction.message.id)
     try:
         await interaction.edit_original_response(embed=embed, view=None)
     except discord.HTTPException:
@@ -216,11 +220,16 @@ async def _finish(bot: DiscordBot, interaction: discord.Interaction, embed: disc
 
 
 async def _fail(bot: DiscordBot, interaction: discord.Interaction, kind: str, embed: discord.Embed) -> None:
-    """失敗時は状態を pending に戻し、ボタンを残して再試行できるようにする。"""
+    """失敗時は状態を pending に戻し、ボタンを残して再試行できるようにする。
+
+    `interrupted` など実行中以外の状態は戻さない。再試行用のボタンも、戻せたときだけ残す。
+    """
+    released = False
     if interaction.message is not None:
-        await view_state.release_claim(bot.db, interaction.message.id)
+        view_state.unmark_active(bot.db, interaction.message.id)
+        released = await view_state.release_claim(bot.db, interaction.message.id)
     try:
-        await interaction.edit_original_response(embed=embed, view=_view_for_kind(bot, kind))
+        await interaction.edit_original_response(embed=embed, view=_view_for_kind(bot, kind) if released else None)
     except discord.HTTPException:
         logger.warning("確認メッセージの更新に失敗しました")
 
@@ -393,11 +402,18 @@ class PurgeConfirmView(discord.ui.View):
             return member_id is None or message.author.id == member_id
 
         deleted = 0
+        scanned = 0
+        truncated = False
         if remaining > 0:
             try:
                 # 確認メッセージより前の投稿だけを対象にする（確認メッセージは消さない）。
                 # 失敗したときに削除済み件数を保存できるよう、1 件ずつ数える。
                 async for message in channel.history(limit=None, before=interaction.message.created_at):
+                    # 投稿者指定で一致が少ないときに全履歴を読まないよう、検索件数に上限を置く。
+                    scanned += 1
+                    if scanned > tuning.PURGE_SCAN_LIMIT:
+                        truncated = True
+                        break
                     if not check(message):
                         continue
                     with contextlib.suppress(discord.NotFound):
@@ -437,7 +453,13 @@ class PurgeConfirmView(discord.ui.View):
             reason=f"{channel.mention} から {total} 件",
             message_id=interaction.message.id,
         )
-        await _finish(self.bot, interaction, success_embed("一括削除しました", f"{total} 件を削除しました。"))
+        description = f"{total} 件を削除しました。"
+        if truncated:
+            description += (
+                f"\n履歴の検索上限（{tuning.PURGE_SCAN_LIMIT} 件）に達したため、"
+                "指定件数に届く前に終了しました。必要ならもう一度実行してください。"
+            )
+        await _finish(self.bot, interaction, success_embed("一括削除しました", description))
 
     @discord.ui.button(label="キャンセル", style=discord.ButtonStyle.secondary, custom_id="admin:purge:cancel")
     async def cancel(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
@@ -578,7 +600,7 @@ class Admin(commands.Cog):
     ) -> None:
         await ctx.defer()
         reason_text = store_reason(reason)
-        await _record_punishment(
+        saved = await _record_punishment(
             self.bot,
             guild_id=ctx.guild.id,
             user_id=member.id,
@@ -586,6 +608,14 @@ class Admin(commands.Cog):
             action=moderation.ACTION_WARN,
             reason=reason_text,
         )
+        if not saved:
+            # 警告は履歴の記録自体が主処理。保存できていないのに通知・成功表示はしない。
+            await ctx.send(
+                embed=error_embed(
+                    "警告を記録できませんでした", "履歴の保存に失敗しました。時間をおいて、もう一度実行してください。"
+                )
+            )
+            return
         notified = True
         try:
             await member.send(

@@ -68,8 +68,13 @@ async def get_active(db: Database, guild_id: int) -> Lockdown | None:
 
 
 async def begin(db: Database, guild_id: int, previous: dict[str, Any]) -> Lockdown | None:
-    """新しいロックダウンを開始する。すでに有効なものがあれば None を返す。"""
-    async with guild_lock(guild_id), db.transaction() as conn:
+    """新しいロックダウンを開始する。すでに有効なものがあれば None を返す。
+
+    開始（権限の取得 → 変更）と解除を排他するため、呼び出し側で `guild_lock()` を
+    取ったうえで呼ぶこと。ここで同じロックを取ると、解除中の呼び出しと二重に
+    ロックして止まってしまう。
+    """
+    async with db.transaction() as conn:
         cursor = await conn.execute(
             "SELECT active FROM lockdowns WHERE guild_id = ?",
             (guild_id,),
