@@ -1,0 +1,92 @@
+"""AFK（`/afk`）— 離席中を登録し、メンションされたら自動で返事をする。"""
+
+from __future__ import annotations
+
+import logging
+from typing import TYPE_CHECKING
+
+import discord
+from discord import app_commands
+from discord.ext import commands
+
+from cogs.ui import error_embed, info_embed, success_embed
+from services import afk as afk_service
+
+if TYPE_CHECKING:
+    from main import DiscordBot
+
+logger = logging.getLogger(__name__)
+
+
+class Afk(commands.Cog):
+    def __init__(self, bot: DiscordBot) -> None:
+        self.bot = bot
+
+    @commands.hybrid_command(name="afk", description="離席中を登録します（メンションされたら自動で返事をします）。")
+    @app_commands.describe(reason="離席の理由（任意）")
+    @commands.guild_only()
+    async def afk(self, ctx: commands.Context, *, reason: str | None = None) -> None:
+        assert ctx.guild is not None
+        try:
+            state = await afk_service.set_afk(self.bot.db, ctx.guild.id, ctx.author.id, reason)
+        except ValueError as error:
+            await ctx.reply(embed=error_embed("登録できません", str(error)), mention_author=False)
+            return
+        embed = success_embed("離席中に設定しました", "メンションされたときに離席中と理由を自動で返します。")
+        embed.add_field(name="理由", value=state.reason, inline=False)
+        embed.add_field(name="解除", value="このサーバーで通常のメッセージを送ると自動で解除されます。", inline=False)
+        await ctx.reply(embed=embed, mention_author=False)
+
+    @commands.Cog.listener()
+    async def on_message(self, message: discord.Message) -> None:
+        if message.author.bot or message.guild is None:
+            return
+        author = message.author
+        if not isinstance(author, discord.Member):
+            return
+
+        try:
+            previous = await afk_service.clear_afk(self.bot.db, message.guild.id, author.id)
+        except Exception:
+            logger.exception("AFK 状態の解除に失敗しました")
+            previous = None
+
+        if previous is not None:
+            try:
+                await message.channel.send(
+                    embed=success_embed(
+                        "おかえりなさい",
+                        f"{author.mention} さんの AFK を解除しました（理由: {previous.reason}）。",
+                    ),
+                    allowed_mentions=discord.AllowedMentions(users=False),
+                )
+            except discord.HTTPException:
+                logger.warning("AFK 解除の通知に失敗しました")
+
+        if not message.mentions:
+            return
+        lines: list[str] = []
+        for member in message.mentions:
+            if member.bot or member.id == author.id:
+                continue
+            try:
+                state = await afk_service.get_afk(self.bot.db, message.guild.id, member.id)
+            except Exception:
+                logger.exception("AFK 状態の取得に失敗しました")
+                continue
+            if state is not None:
+                lines.append(f"{member.mention} は離席中です（理由: {state.reason}）")
+        if not lines:
+            return
+        try:
+            await message.reply(
+                embed=info_embed("離席中のメンバー", "\n".join(lines)),
+                mention_author=False,
+                allowed_mentions=discord.AllowedMentions.none(),
+            )
+        except discord.HTTPException:
+            logger.warning("AFK の自動返信に失敗しました")
+
+
+async def setup(bot: DiscordBot) -> None:
+    await bot.add_cog(Afk(bot))

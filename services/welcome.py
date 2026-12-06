@@ -1,0 +1,161 @@
+"""ウェルカムメッセージ（入室・退室）と自動ロールの設定を扱う。
+
+メッセージ本文の組み立ては純粋関数、保存は SQLite。Discord への送信は `cogs/welcome.py`。
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+from dataclasses import dataclass, field
+from datetime import UTC, datetime
+
+from services.database import Database
+
+DEFAULT_JOIN_MESSAGE = "**{user}** さん、{server} へようこそ！現在のメンバー数は {count} 人です。"
+DEFAULT_LEAVE_MESSAGE = "**{user}** さんが退出しました。"
+PLACEHOLDERS: tuple[str, ...] = ("{user}", "{mention}", "{server}", "{count}")
+MAX_MESSAGE = 1000
+MAX_AUTO_ROLES = 10
+
+_LOCK = asyncio.Lock()
+
+
+@dataclass(slots=True)
+class WelcomeSettings:
+    guild_id: int
+    channel_id: int | None = None
+    join_message: str = DEFAULT_JOIN_MESSAGE
+    leave_message: str = DEFAULT_LEAVE_MESSAGE
+    auto_role_ids: list[int] = field(default_factory=list)
+    enabled: bool = False
+    updated_at: str | None = None
+
+
+_SETTABLE = {"channel_id", "join_message", "leave_message", "auto_role_ids", "enabled"}
+
+
+def _now() -> str:
+    return datetime.now(UTC).isoformat()
+
+
+def _parse_ids(raw: str | None) -> list[int]:
+    try:
+        values = json.loads(raw or "[]")
+    except (TypeError, ValueError):
+        return []
+    result: list[int] = []
+    for value in values if isinstance(values, list) else []:
+        try:
+            result.append(int(value))
+        except (TypeError, ValueError):
+            continue
+    return result
+
+
+def _row(row) -> WelcomeSettings:
+    return WelcomeSettings(
+        guild_id=int(row["guild_id"]),
+        channel_id=int(row["channel_id"]) if row["channel_id"] is not None else None,
+        join_message=str(row["join_message"]),
+        leave_message=str(row["leave_message"]),
+        auto_role_ids=_parse_ids(row["auto_role_ids"]),
+        enabled=bool(row["enabled"]),
+        updated_at=row["updated_at"],
+    )
+
+
+def validate_message(text: str, *, field_name: str = "メッセージ") -> str:
+    value = (text or "").strip()
+    if not value:
+        raise ValueError(f"{field_name}を入力してください。")
+    if len(value) > MAX_MESSAGE:
+        raise ValueError(f"{field_name}は {MAX_MESSAGE} 文字以内にしてください。")
+    return value
+
+
+def normalize_auto_roles(role_ids: list[int]) -> list[int]:
+    unique: list[int] = []
+    for role_id in role_ids:
+        value = int(role_id)
+        if value not in unique:
+            unique.append(value)
+    if len(unique) > MAX_AUTO_ROLES:
+        raise ValueError(f"自動付与ロールは {MAX_AUTO_ROLES} 個までです。")
+    return unique
+
+
+def render(template: str, *, user: str, mention: str, server: str, count: int) -> str:
+    """プレースホルダーを置換する（未知の `{}` はそのまま残す）。
+
+    `str.format` を使わないのは、ユーザー名などに含まれる `{}` で例外にならないようにするため。
+    """
+    text = template or ""
+    replacements = {
+        "{user}": user,
+        "{mention}": mention,
+        "{server}": server,
+        "{count}": str(count),
+    }
+    for key, value in replacements.items():
+        text = text.replace(key, value)
+    return text[:MAX_MESSAGE]
+
+
+async def get_settings(db: Database, guild_id: int) -> WelcomeSettings:
+    cursor = await db.conn.execute("SELECT * FROM welcome_settings WHERE guild_id = ?", (int(guild_id),))
+    row = await cursor.fetchone()
+    await cursor.close()
+    if row is None:
+        return WelcomeSettings(guild_id=int(guild_id))
+    return _row(row)
+
+
+async def update_settings(db: Database, guild_id: int, **fields: object) -> WelcomeSettings:
+    unknown = set(fields) - _SETTABLE
+    if unknown:
+        raise ValueError(f"変更できない設定です: {', '.join(sorted(unknown))}")
+    async with _LOCK:
+        current = await get_settings(db, guild_id)
+        values = {
+            "channel_id": current.channel_id,
+            "join_message": current.join_message,
+            "leave_message": current.leave_message,
+            "auto_role_ids": list(current.auto_role_ids),
+            "enabled": current.enabled,
+        }
+        for key, value in fields.items():
+            if key in {"join_message", "leave_message"}:
+                values[key] = validate_message(str(value), field_name="メッセージ")
+            elif key == "auto_role_ids":
+                values[key] = normalize_auto_roles(list(value))  # type: ignore[arg-type]
+            elif key == "channel_id":
+                values[key] = int(value) if value is not None else None  # type: ignore[arg-type]
+            elif key == "enabled":
+                values[key] = bool(value)
+        now = _now()
+        await db.conn.execute(
+            """
+            INSERT INTO welcome_settings
+                (guild_id, channel_id, join_message, leave_message, auto_role_ids, enabled, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(guild_id) DO UPDATE SET
+                channel_id = excluded.channel_id,
+                join_message = excluded.join_message,
+                leave_message = excluded.leave_message,
+                auto_role_ids = excluded.auto_role_ids,
+                enabled = excluded.enabled,
+                updated_at = excluded.updated_at
+            """,
+            (
+                int(guild_id),
+                values["channel_id"],
+                values["join_message"],
+                values["leave_message"],
+                json.dumps(values["auto_role_ids"]),
+                1 if values["enabled"] else 0,
+                now,
+            ),
+        )
+        await db.conn.commit()
+    return await get_settings(db, guild_id)

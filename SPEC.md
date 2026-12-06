@@ -296,6 +296,40 @@ Cogs の管理を Bot オーナー専用コマンドとして用意する。
 - ウィザード／ダッシュボードの Button・Select はすべて `timeout=None` と固定の `custom_id` を持たせる（例: `setup:wizard:next`、`setup:preset:standard`、`setup:log:create`、`setup:role:admin`、`setup:dashboard:backup`。命名規則の最終確定は第 11 章 #11）。
 - 選択途中の値は `custom_id` に埋め込まず、`message.id` をキーに SQLite から引く（第 6 章）。
 
+### 9.6 実用コマンド群（第 2 弾）
+
+管理・荒らし対策に加え、日常運用でそのまま使えるコマンド群を標準搭載する。すべてハイブリッド（`/`・`.!`）＋ Embed 応答で、後から押される UI は永続 View（`timeout=None`・固定 `custom_id`・`cog_load()` で `add_view`）と SQLite 永続化で再起動後も動く。
+
+| 機能 | Cog / サービス | コマンド | 主な永続化 |
+| --- | --- | --- | --- |
+| ページ制ヘルプ | `cogs/help.py` | `/help [genre]` | なし（表示はロード中のコマンドから自動生成） |
+| ロールパネル | `cogs/rolepanel.py` / `services/rolepanel.py` | `/rolepanel create` `add` `remove` `list` | `rolepanel_panels` |
+| ウェルカム＆自動ロール | `cogs/welcome.py` / `services/welcome.py` | `/welcome setup` `status` | `welcome_settings` |
+| チケット | `cogs/tickets.py` / `services/tickets.py` | `/ticket panel` `add` `close` `status` | `ticket_panels`・`tickets` |
+| 投票・アンケート | `cogs/polls.py` / `services/polls.py` | `/poll` | `polls`・`poll_votes` |
+| リマインダー | `cogs/reminders.py` / `services/reminders.py` | `/remind set` `list` `cancel` | `reminders` |
+| カスタムタグ | `cogs/tags.py` / `services/tags.py` | `/tag set` `get` `list` `delete` | `tags` |
+| AFK | `cogs/afk.py` / `services/afk.py` | `/afk [理由]` | `afk_states` |
+| 抽選 | `cogs/giveaway.py` / `services/giveaway.py` | `/giveaway start` `list` `end` `reroll` | `giveaways`・`giveaway_entries` |
+| 軽い乱数 | `cogs/tools.py` / `services/tools.py` | `/dice` `/choose` `/coinflip` | なし |
+| Embed 作成 | `cogs/tools.py` / `services/tools.py` | `/embed` | なし（Modal 入力） |
+| 情報・統計 | `cogs/info.py` / `services/info.py` | `/userinfo` `/serverinfo` `/avatar` `/ping` | `punishments`（読取） |
+
+#### ヘルプ（ページ制）
+
+- ジャンルは **概要・目次 / サーバー管理 / 荒らし対策 / ロール・案内 / チケット / 便利ツール / 情報・統計 / オーナー / その他** の 9 ページ。Cog 名からジャンルを決め、未分類は「その他」にまとめる。
+- 各コマンドは「説明」＋「`/コマンド`」と「`.!コマンド`」の 2 通りの使い方（引数付き）を表示する。
+- Button（前へ / 目次 / 次へ）と Select（ジャンル直接選択）で同じメッセージを編集して切り替える。ページ番号は View が保持し、`custom_id` に動的な値を埋めない。
+
+#### 設計上の決定
+
+- **選択肢・ボタンの上限を固定する**: 投票の選択肢は最大 5 個（`poll:vote:a`〜`poll:vote:e`）、ロールパネルは 1 パネル 25 ロールまで。固定 `custom_id` を維持するための上限で、超過は日本語エラーで拒否する。
+- **チケットは 1 人 1 件**: 同じサーバーで開いているチケットがある場合は新規作成せず、既存チャンネルを案内する。連番は `ticket_panels.counter` を `BEGIN IMMEDIATE` で原子的に増やす。
+- **期限もの（リマインダー・抽選）は `tasks.loop`（20 秒間隔）で処理**する。ループは `on_ready` で開始し、`cog_unload()` で停止する。期限は UTC の ISO 8601 で保存する。
+- **AFK の自動返信はメッセージ 1 件につき 1 回**。本人の通常発言で自動解除し、解除時におかえりなさいを表示する。
+- **ユーザー入力は `allowed_mentions` を明示**してメンションの暴発を防ぐ（タグ・Embed・抽選結果を除き `AllowedMentions.none()`）。
+- **スキーマは v3**（v2 の 9 テーブルに 11 テーブルを追加、計 20 テーブル）。`services/database.py` の `MIGRATIONS` に追記し、WAL・`busy_timeout`・`foreign_keys` は維持する。
+
 ---
 
 ## 10. ライセンス方針
@@ -341,4 +375,5 @@ Cogs の管理を Bot オーナー専用コマンドとして用意する。
 | 2026-12-06 | データ永続化方式を **SQLite（`.db` ファイルを `data/` ディレクトリ配下に保存）** に確定。未決定事項の「データ永続化方式」を決定済みへ移し、残りを「SQLite テーブル設計・バックアップ / マイグレーション方針」に整理 |
 | 2026-12-06 | 管理・荒らし対策の機能仕様を決定（9 章を具体化）。人気 Bot（Wick / Carl-bot / Dyno / Vortex 等）の機能と口コミの不満点を参考に、共通設計原則 5 点（`/setup` 日本語ウィザード＋プリセット ゆるめ / 標準 / 厳格、段階的処置（削除 → 警告 → タイムアウト → 隔離ロール → Kick / BAN）、お試し監視モード（ドライラン）、ワンクリック誤検知解除＋ホワイトリスト、完全セルフホストで全機能制限なし）、管理コマンド群（`/warn` `/timeout` `/kick` `/ban` `/unban` `/purge` `/slowmode` `/lock`）、Heat 式アンチスパム・アンチレイド（JoinGate / JoinRaid・`/panic`）・アンチ Nuke（監査ログ検知＋権限剥奪＋オーナー通知）を採用。しきい値等の具体的な数値のみ未決定 |
 | 2026-12-06 | `/setup`（`.!setup`）の UI フローを決定（9.5）。**1 つの Embed メッセージがステップごとに切り替わるウィザード**（チャンネル / ロール ID の手入力・コピペ不要）とし、Step 1 プリセット＆ドライラン（Button）→ Step 2 ログチャンネル（`discord.ui.ChannelSelect`・`#mod-log` 自動作成 Button）→ Step 3 管理者/Mod ロール＆除外ロール（`discord.ui.RoleSelect` 複数選択）→ Step 4 隔離ロール任意（`discord.ui.RoleSelect`・自動作成 Button）→ 完了ダッシュボード（設定一覧 Embed＋`⚙️ 数値詳細(Modal)`・`💾 今すぐ構成バックアップ` 等）の順で進む。2 回目以降はダッシュボードから直接開いて項目ごとに変更でき、ボタン・Select は毎回実行者の権限を検証、進行状態は `message.id` をキーに SQLite へ永続化する |
+| 2026-12-06 | **第 2 弾の実用コマンド群を決定（9.6）**。`/help` をジャンル別ページ制（Button＋Select）へ刷新し、ロールパネル・ウェルカム＆自動ロール・チケット・投票・リマインダー・タグ・AFK・抽選・サイコロ/選択/コイントス・Embed 作成・情報統計を追加。すべてハイブリッド＋永続 View＋SQLite（スキーマ v3・20 テーブル）。投票の選択肢は最大 5 個、ロールパネルは 25 ロール、チケットは 1 人 1 件、期限ものは 20 秒間隔の `tasks.loop` で処理する |
 | 2026-12-06 | **将来の Web ダッシュボードを見据えた `services/` 層分離を決定**。ディレクトリ構成に `services/`（ビジネスロジック・DB 操作層。Discord / Web 共通、discord.py の UI に依存しない）と将来用の `web/`（現時点では未実装・置き場所のみ）を追加。`cogs/` には UI とコマンドだけを置き、判定・処置・設定・履歴の読み書きは `services/` に分離する。SQLite は複数プロセスからの読み書きを前提に **WAL モード（`PRAGMA journal_mode=WAL;`）** と `busy_timeout` を基本とし、非同期アクセスでイベントループをブロックしない設計にする。Web ダッシュボードの実装時期・技術・認証は第 11 章 #15 で詰める |

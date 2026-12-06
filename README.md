@@ -61,5 +61,24 @@ python main.py
 
 ## ステータス
 
-第 1 弾（コア土台・オーナー Cog・`/setup` 日本語ウィザード・管理コマンド・Heat 式アンチスパム / JoinGate / `/panic` / Anti-Nuke・pytest 一式）を実装済みです。実装の詳細とコマンド一覧は [`cogs/README.md`](cogs/README.md)、サービスとテーブルの対応は [`services/README.md`](services/README.md) を参照してください。数値の暫定値は [`services/tuning.py`](services/tuning.py) に集約しており、SPEC 第 11 章の決定後に更新します。
+第 1 弾（コア土台・オーナー Cog・`/setup` 日本語ウィザード・管理コマンド・Heat 式アンチスパム / JoinGate / `/panic` / Anti-Nuke・pytest 一式）と、第 2 弾の実用コマンド群を実装済みです。
+
+### 第 2 弾の実用コマンド
+
+| 機能 | コマンド | 永続 UI |
+| --- | --- | --- |
+| ジャンル別ページ制ヘルプ | `/help [genre]`（`.!help`） | 前へ / 目次 / 次へ Button＋ジャンル Select |
+| ロールパネル | `/rolepanel create` `/rolepanel add` `/rolepanel remove` `/rolepanel list` | ロール Select・表示更新 Button |
+| ウェルカム＆自動ロール | `/welcome setup` `/welcome status` | テスト送信・ON/OFF Button |
+| チケット | `/ticket panel` `/ticket add` `/ticket close` `/ticket status` | 作成 Button・閉じる確認 Button |
+| 投票・アンケート | `/poll` | 選択肢 5 つ＋締切 Button（リアルタイム集計） |
+| リマインダー | `/remind set` `/remind list` `/remind cancel` | （`tasks.loop` で通知） |
+| カスタムタグ | `/tag set` `/tag get` `/tag list` `/tag delete` | — |
+| AFK | `/afk [理由]` | — |
+| 抽選 | `/giveaway start` `/giveaway list` `/giveaway end` `/giveaway reroll` | 参加 Button（期限で自動抽選） |
+| サイコロ・選択・コイントス | `/dice` `/choose` `/coinflip` | — |
+| Embed 作成 | `/embed` | Modal（入力フォーム） |
+| 情報・統計 | `/userinfo` `/serverinfo` `/avatar` `/ping` | — |
+
+すべて `/` と `.!` の両方で動き、状態は SQLite（スキーマ v3）に保存するため再起動後もボタン・リマインダー・抽選がそのまま動きます。実装の詳細とコマンド一覧は [`cogs/README.md`](cogs/README.md)、サービスとテーブルの対応は [`services/README.md`](services/README.md) を参照してください。数値の暫定値は [`services/tuning.py`](services/tuning.py) に集約しており、SPEC 第 11 章の決定後に更新します。
 

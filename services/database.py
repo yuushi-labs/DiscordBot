@@ -109,7 +109,134 @@ CREATE TABLE IF NOT EXISTS lockdowns (
 );
 """
 
-MIGRATIONS: tuple[tuple[int, str], ...] = ((1, SCHEMA_V1), (2, SCHEMA_V2))
+# v3: 第 2 弾の実用コマンド（ロールパネル・ウェルカム・チケット・投票・リマインダー・タグ・AFK・抽選）。
+SCHEMA_V3 = """
+CREATE TABLE IF NOT EXISTS rolepanel_panels (
+    message_id  INTEGER PRIMARY KEY,
+    guild_id    INTEGER NOT NULL,
+    channel_id  INTEGER NOT NULL,
+    title       TEXT    NOT NULL,
+    description TEXT    NOT NULL DEFAULT '',
+    mode        TEXT    NOT NULL DEFAULT 'multi',
+    role_ids    TEXT    NOT NULL DEFAULT '[]',
+    created_at  TEXT    NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_rolepanel_panels_guild
+    ON rolepanel_panels (guild_id, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS welcome_settings (
+    guild_id       INTEGER PRIMARY KEY,
+    channel_id     INTEGER,
+    join_message   TEXT    NOT NULL,
+    leave_message  TEXT    NOT NULL,
+    auto_role_ids  TEXT    NOT NULL DEFAULT '[]',
+    enabled        INTEGER NOT NULL DEFAULT 0,
+    updated_at     TEXT    NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS ticket_panels (
+    message_id        INTEGER PRIMARY KEY,
+    guild_id          INTEGER NOT NULL,
+    channel_id        INTEGER NOT NULL,
+    category_id       INTEGER,
+    support_role_ids  TEXT    NOT NULL DEFAULT '[]',
+    counter           INTEGER NOT NULL DEFAULT 0,
+    created_at        TEXT    NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS tickets (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    guild_id   INTEGER NOT NULL,
+    channel_id INTEGER NOT NULL UNIQUE,
+    user_id    INTEGER NOT NULL,
+    status     TEXT    NOT NULL DEFAULT 'open',
+    created_at TEXT    NOT NULL,
+    closed_at  TEXT,
+    closed_by  INTEGER
+);
+CREATE INDEX IF NOT EXISTS idx_tickets_guild_user
+    ON tickets (guild_id, user_id, status);
+
+CREATE TABLE IF NOT EXISTS polls (
+    message_id INTEGER PRIMARY KEY,
+    guild_id   INTEGER NOT NULL,
+    channel_id INTEGER NOT NULL,
+    author_id  INTEGER NOT NULL,
+    title      TEXT    NOT NULL,
+    options    TEXT    NOT NULL,
+    multiple   INTEGER NOT NULL DEFAULT 0,
+    anonymous  INTEGER NOT NULL DEFAULT 0,
+    ended      INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT    NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS poll_votes (
+    message_id INTEGER NOT NULL,
+    user_id    INTEGER NOT NULL,
+    option_id  TEXT    NOT NULL,
+    created_at TEXT    NOT NULL,
+    PRIMARY KEY (message_id, user_id, option_id)
+);
+
+CREATE TABLE IF NOT EXISTS reminders (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    guild_id   INTEGER,
+    channel_id INTEGER NOT NULL,
+    user_id    INTEGER NOT NULL,
+    content    TEXT    NOT NULL,
+    due_at     TEXT    NOT NULL,
+    created_at TEXT    NOT NULL,
+    sent_at    TEXT,
+    canceled   INTEGER NOT NULL DEFAULT 0,
+    message_id INTEGER
+);
+CREATE INDEX IF NOT EXISTS idx_reminders_due
+    ON reminders (due_at);
+CREATE INDEX IF NOT EXISTS idx_reminders_user
+    ON reminders (user_id, sent_at, canceled);
+
+CREATE TABLE IF NOT EXISTS tags (
+    guild_id   INTEGER NOT NULL,
+    name       TEXT    NOT NULL,
+    content    TEXT    NOT NULL,
+    author_id  INTEGER NOT NULL,
+    uses       INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT    NOT NULL,
+    updated_at TEXT    NOT NULL,
+    PRIMARY KEY (guild_id, name)
+);
+
+CREATE TABLE IF NOT EXISTS afk_states (
+    guild_id INTEGER NOT NULL,
+    user_id  INTEGER NOT NULL,
+    reason   TEXT    NOT NULL,
+    since    TEXT    NOT NULL,
+    PRIMARY KEY (guild_id, user_id)
+);
+
+CREATE TABLE IF NOT EXISTS giveaways (
+    message_id INTEGER PRIMARY KEY,
+    guild_id   INTEGER NOT NULL,
+    channel_id INTEGER NOT NULL,
+    host_id    INTEGER NOT NULL,
+    prize      TEXT    NOT NULL,
+    winners    INTEGER NOT NULL DEFAULT 1,
+    ends_at    TEXT    NOT NULL,
+    ended      INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT    NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_giveaways_due
+    ON giveaways (ended, ends_at);
+
+CREATE TABLE IF NOT EXISTS giveaway_entries (
+    message_id INTEGER NOT NULL,
+    user_id    INTEGER NOT NULL,
+    created_at TEXT    NOT NULL,
+    PRIMARY KEY (message_id, user_id)
+);
+"""
+
+MIGRATIONS: tuple[tuple[int, str], ...] = ((1, SCHEMA_V1), (2, SCHEMA_V2), (3, SCHEMA_V3))
 
 # `pragma()` で受け付ける名前（SQL へ文字列を直接埋め込むため、許可制にする）。
 _ALLOWED_PRAGMAS: frozenset[str] = frozenset({"journal_mode", "busy_timeout", "foreign_keys"})

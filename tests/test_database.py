@@ -14,6 +14,17 @@ EXPECTED_TABLES = {
     "view_states",
     "backups",
     "lockdowns",
+    "rolepanel_panels",
+    "welcome_settings",
+    "ticket_panels",
+    "tickets",
+    "polls",
+    "poll_votes",
+    "reminders",
+    "tags",
+    "afk_states",
+    "giveaways",
+    "giveaway_entries",
 }
 
 
@@ -30,10 +41,10 @@ async def test_foreign_keys(db):
 
 
 async def test_schema_version(db):
-    assert await db.schema_version() == 2
+    assert await db.schema_version() == 3
 
 
-async def test_nine_tables_created(db):
+async def test_expected_tables_created(db):
     cursor = await db.conn.execute("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'")
     tables = {row["name"] for row in await cursor.fetchall()}
     await cursor.close()

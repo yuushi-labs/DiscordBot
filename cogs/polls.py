@@ -1,0 +1,275 @@
+"""投票・アンケート（`/poll`）— ボタン式のアンケートを投稿し、その場で集計する。"""
+
+from __future__ import annotations
+
+import logging
+from typing import TYPE_CHECKING
+
+import discord
+from discord import app_commands
+from discord.ext import commands
+
+from cogs.ui import error_embed, info_embed, success_embed, warning_embed
+from services import polls as poll_service
+
+if TYPE_CHECKING:
+    from main import DiscordBot
+
+logger = logging.getLogger(__name__)
+
+OPTION_LABELS = ("A", "B", "C", "D", "E")
+
+
+def bar(count: int, total: int, *, width: int = 12) -> str:
+    if total <= 0:
+        return "░" * width
+    filled = max(1, round(count / total * width)) if count else 0
+    return "█" * filled + "░" * (width - filled)
+
+
+def poll_embed(
+    poll: poll_service.Poll,
+    counts: dict[str, int],
+    *,
+    voters: dict[str, list[int]] | None = None,
+    total: int = 0,
+    ended: bool = False,
+) -> discord.Embed:
+    state = "🔒 締め切りました" if ended else "🟢 投票受付中"
+    mode = "複数選択可" if poll.multiple else "1 つだけ"
+    visibility = "匿名" if poll.anonymous else "投票者を表示"
+    embed = info_embed(poll.title, f"{state} ・ {mode} ・ {visibility}")
+    for index, option in enumerate(poll.options):
+        value = counts.get(option.id, 0)
+        percent = (value / total * 100) if total else 0.0
+        lines = [f"{bar(value, total)} **{value} 票** ({percent:.0f}%)"]
+        if not poll.anonymous and voters:
+            names = voters.get(option.id, [])
+            if names:
+                shown = "、".join(f"<@{user_id}>" for user_id in names[:15])
+                if len(names) > 15:
+                    shown += f" ほか {len(names) - 15} 人"
+                lines.append(shown)
+        embed.add_field(
+            name=f"{OPTION_LABELS[index]}. {option.label}",
+            value="\n".join(lines),
+            inline=False,
+        )
+    embed.set_footer(text=f"投票者数: {total} 人" + (" ・ 締切済み" if ended else ""))
+    return embed
+
+
+class PollView(discord.ui.View):
+    """投票の永続 View（`cog_load()` で登録する）。"""
+
+    def __init__(self, poll: poll_service.Poll | None = None) -> None:
+        super().__init__(timeout=None)
+        ended = poll is not None and poll.ended
+        options = poll.options if poll is not None else []
+
+        def label_for(index: int) -> str:
+            if index < len(options):
+                return f"{OPTION_LABELS[index]}. {options[index].label}"[:80]
+            return f"選択肢 {OPTION_LABELS[index]}"
+
+        button_a = discord.ui.Button(
+            label=label_for(0),
+            style=discord.ButtonStyle.primary,
+            custom_id="poll:vote:a",
+            row=0,
+            disabled=len(options) <= 0 or ended,
+        )
+        button_a.callback = self.vote  # type: ignore[method-assign]
+        self.add_item(button_a)
+
+        button_b = discord.ui.Button(
+            label=label_for(1),
+            style=discord.ButtonStyle.primary,
+            custom_id="poll:vote:b",
+            row=0,
+            disabled=len(options) <= 1 or ended,
+        )
+        button_b.callback = self.vote  # type: ignore[method-assign]
+        self.add_item(button_b)
+
+        button_c = discord.ui.Button(
+            label=label_for(2),
+            style=discord.ButtonStyle.primary,
+            custom_id="poll:vote:c",
+            row=0,
+            disabled=len(options) <= 2 or ended,
+        )
+        button_c.callback = self.vote  # type: ignore[method-assign]
+        self.add_item(button_c)
+
+        button_d = discord.ui.Button(
+            label=label_for(3),
+            style=discord.ButtonStyle.primary,
+            custom_id="poll:vote:d",
+            row=1,
+            disabled=len(options) <= 3 or ended,
+        )
+        button_d.callback = self.vote  # type: ignore[method-assign]
+        self.add_item(button_d)
+
+        button_e = discord.ui.Button(
+            label=label_for(4),
+            style=discord.ButtonStyle.primary,
+            custom_id="poll:vote:e",
+            row=1,
+            disabled=len(options) <= 4 or ended,
+        )
+        button_e.callback = self.vote  # type: ignore[method-assign]
+        self.add_item(button_e)
+
+        end = discord.ui.Button(
+            label="締め切る",
+            style=discord.ButtonStyle.danger,
+            emoji="🔒",
+            custom_id="poll:end",
+            row=2,
+            disabled=ended,
+        )
+        end.callback = self.end_poll  # type: ignore[method-assign]
+        self.add_item(end)
+
+    async def vote(self, interaction: discord.Interaction) -> None:
+        custom_id = (interaction.data or {}).get("custom_id", "")
+        option_id = custom_id.rsplit(":", 1)[-1]
+        if interaction.message is None:
+            await interaction.response.send_message(embed=error_embed("投票できません"), ephemeral=True)
+            return
+        db = interaction.client.db  # type: ignore[attr-defined]
+        poll = await poll_service.get(db, interaction.message.id)
+        if poll is None:
+            await interaction.response.send_message(
+                embed=error_embed("投票が見つかりません", "このアンケートは登録されていません。"), ephemeral=True
+            )
+            return
+        result = await poll_service.toggle_vote(db, interaction.message.id, interaction.user.id, option_id)
+        if result == "invalid":
+            await interaction.response.send_message(
+                embed=error_embed("投票できません", "その選択肢は存在しません。"), ephemeral=True
+            )
+            return
+        if result == "ended":
+            await interaction.response.send_message(
+                embed=warning_embed("締め切られています", "このアンケートはすでに終了しています。"), ephemeral=True
+            )
+            return
+        counts = await poll_service.counts(db, interaction.message.id)
+        voters = await poll_service.voters(db, interaction.message.id)
+        total = await poll_service.total_voters(db, interaction.message.id)
+        await interaction.response.edit_message(
+            embed=poll_embed(poll, counts, voters=voters, total=total, ended=poll.ended),
+            view=PollView(poll),
+        )
+        option = next((item for item in poll.options if item.id == option_id), None)
+        label = f"「{option.label}」" if option else ""
+        message = f"{label}への投票を受け付けました。" if result == "added" else f"{label}への投票を取り消しました。"
+        await interaction.followup.send(embed=success_embed("投票しました", message), ephemeral=True)
+
+    async def end_poll(self, interaction: discord.Interaction) -> None:
+        if interaction.message is None:
+            return
+        db = interaction.client.db  # type: ignore[attr-defined]
+        poll = await poll_service.get(db, interaction.message.id)
+        if poll is None or poll.ended:
+            await interaction.response.send_message(
+                embed=warning_embed("締め切られています", "このアンケートはすでに終了しています。"), ephemeral=True
+            )
+            return
+        member = interaction.user
+        allowed = member.id == poll.author_id or (
+            isinstance(member, discord.Member)
+            and (member.guild_permissions.administrator or member.guild_permissions.manage_messages)
+        )
+        if not allowed:
+            await interaction.response.send_message(
+                embed=error_embed(
+                    "権限がありません", "締め切れるのは作成者か「メッセージの管理」権限を持つ人だけです。"
+                ),
+                ephemeral=True,
+            )
+            return
+        ended_poll = await poll_service.end(db, interaction.message.id)
+        if ended_poll is None:
+            await interaction.response.send_message(
+                embed=warning_embed("締め切られています", "このアンケートはすでに終了しています。"), ephemeral=True
+            )
+            return
+        counts = await poll_service.counts(db, interaction.message.id)
+        voters = await poll_service.voters(db, interaction.message.id)
+        total = await poll_service.total_voters(db, interaction.message.id)
+        await interaction.response.edit_message(
+            embed=poll_embed(ended_poll, counts, voters=voters, total=total, ended=True),
+            view=PollView(ended_poll),
+        )
+        await interaction.followup.send(embed=success_embed("締め切りました"), ephemeral=True)
+
+
+class Polls(commands.Cog):
+    def __init__(self, bot: DiscordBot) -> None:
+        self.bot = bot
+
+    async def cog_load(self) -> None:
+        self.bot.add_view(PollView())
+
+    @commands.hybrid_command(name="poll", description="ボタン式の投票・アンケートを作成します。")
+    @app_commands.describe(
+        title="アンケートのタイトル",
+        options="選択肢（`|` または改行で区切って 2〜5 個）",
+        multiple="複数選択を許可するか",
+        anonymous="匿名投票にするか（投票者を表示しない）",
+    )
+    @commands.guild_only()
+    async def poll(
+        self,
+        ctx: commands.Context,
+        title: str,
+        options: str,
+        multiple: bool = False,
+        anonymous: bool = False,
+    ) -> None:
+        guild = ctx.guild
+        assert guild is not None
+        try:
+            parsed = poll_service.parse_options(options)
+            poll_service.clean_title(title)
+        except ValueError as error:
+            await ctx.reply(embed=error_embed("作成できません", str(error)), mention_author=False)
+            return
+        preview = poll_service.Poll(
+            message_id=0,
+            guild_id=guild.id,
+            channel_id=ctx.channel.id,
+            author_id=ctx.author.id,
+            title=poll_service.clean_title(title),
+            options=parsed,
+            multiple=multiple,
+            anonymous=anonymous,
+        )
+        message = await ctx.reply(
+            embed=poll_embed(preview, {}, total=0),
+            view=PollView(preview),
+            mention_author=False,
+        )
+        poll = await poll_service.create(
+            self.bot.db,
+            message_id=message.id,
+            guild_id=guild.id,
+            channel_id=ctx.channel.id,
+            author_id=ctx.author.id,
+            title=title,
+            options=parsed,
+            multiple=multiple,
+            anonymous=anonymous,
+        )
+        try:
+            await message.edit(embed=poll_embed(poll, {}, total=0), view=PollView(poll))
+        except discord.HTTPException:
+            logger.warning("投票メッセージの更新に失敗しました: %s", message.id)
+
+
+async def setup(bot: DiscordBot) -> None:
+    await bot.add_cog(Polls(bot))

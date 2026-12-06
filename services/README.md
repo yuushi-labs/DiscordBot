@@ -2,7 +2,7 @@
 
 **Discord 側の Cog と、将来の Web ダッシュボード（`web/`）の両方から使う共通ロジックを置く場所です。**
 
-> 第 1 弾実装に合わせて更新済み。サービスを追加・変更・削除したら、**同一コミット / PR 内で**このファイルを更新してください（[`../AGENTS.md`](../AGENTS.md) 第 1 章・第 2 章）。
+> 第 1 弾・第 2 弾の実装に合わせて更新済み（スキーマ v3）。サービスを追加・変更・削除したら、**同一コミット / PR 内で**このファイルを更新してください（[`../AGENTS.md`](../AGENTS.md) 第 1 章・第 2 章）。
 
 ## この層に置くもの
 
@@ -43,8 +43,19 @@
 | `services/lockdown.py` | 緊急ロックダウンの復旧情報（ギルド単位で 1 件、変更前の `@everyone` 送信権限） | `lockdowns` | `cogs/antiraid.py` / Web | パネル送信の成否に依存せず先に永続化 |
 | `services/view_state.py` | 永続 View の状態（`message.id` キー、種別＋JSON） | `view_states` | `cogs/admin.py` / `cogs/antiraid.py` | 確認 Button・検知ログ・パニックパネル |
 | `services/backup.py` | サーバー構成スナップショットの保存・取得 | `backups` | `cogs/admin.py` / `cogs/setup.py` / Web | ペイロードは Cog 側で組み立てる |
+| `services/duration.py` | 期間文字列（`10m` / `2h` / `1d` / `1h30m`）の解析と日本語表示 — 純粋関数 | なし | `cogs/reminders.py` / `cogs/giveaway.py` / Web | Discord 非依存 |
+| `services/rolepanel.py` | ロールパネルの設定（タイトル・説明・モード・対象ロール） | `rolepanel_panels` | `cogs/rolepanel.py` / Web | ロールの付け外し自体は Discord 側 |
+| `services/welcome.py` | 入退室メッセージ・自動ロールの設定とプレースホルダー置換 | `welcome_settings` | `cogs/welcome.py` / Web | `{user}` `{mention}` `{server}` `{count}` |
+| `services/tickets.py` | チケットパネル・チケット状態・連番・チャンネル名 | `ticket_panels` / `tickets` | `cogs/tickets.py` / Web | 1 人 1 件の重複制限 |
+| `services/polls.py` | 投票の作成・投票（単一/複数）・集計・締切 | `polls` / `poll_votes` | `cogs/polls.py` / Web | 選択肢は最大 5 個（`a`〜`e`） |
+| `services/reminders.py` | リマインダーの登録・一覧・取消・期限判定・送信済み記録 | `reminders` | `cogs/reminders.py` / Web | 1 人 25 件まで |
+| `services/tags.py` | サーバーごとのカスタムタグ（登録・取得・一覧・削除・利用回数） | `tags` | `cogs/tags.py` / Web | タグ名は `[a-z0-9_-]{1,32}` |
+| `services/afk.py` | AFK（離席中）状態の保存・取得・解除 | `afk_states` | `cogs/afk.py` / Web | 解除時に直前の状態を返す |
+| `services/giveaway.py` | 抽選の作成・参加・期限判定・締切・当選者決定 | `giveaways` / `giveaway_entries` | `cogs/giveaway.py` / Web | 当選者は `pick_winners`（純粋関数） |
+| `services/tools.py` | サイコロ・候補選択・コイントス・Embed 内容の検証 — 純粋関数 | なし | `cogs/tools.py` / Web | Discord 非依存 |
+| `services/info.py` | DB 応答時間・処罰件数の集計・稼働時間の表示 | `punishments`（読取） | `cogs/info.py` / Web | `/ping` `/userinfo` 用 |
 
-## テーブル対応（スキーマ v2・9 テーブル）
+## テーブル対応（スキーマ v3・20 テーブル）
 
 | テーブル | 所有サービス | 用途 |
 | --- | --- | --- |
@@ -57,6 +68,17 @@
 | `view_states` | `services/view_state.py` | 永続 View の状態（`message.id` キー） |
 | `backups` | `services/backup.py` | サーバー構成スナップショット |
 | `lockdowns` | `services/lockdown.py` | 緊急ロックダウンの復旧情報（有効なものはギルドごとに 1 件） |
+| `rolepanel_panels` | `services/rolepanel.py` | ロールパネルの設定（メッセージ ID キー） |
+| `welcome_settings` | `services/welcome.py` | ギルドごとの入退室メッセージ・自動ロール・有効フラグ |
+| `ticket_panels` | `services/tickets.py` | チケットパネルの設定と連番 |
+| `tickets` | `services/tickets.py` | チケット（チャンネル・作成者・状態・終了情報） |
+| `polls` | `services/polls.py` | 投票の設定（メッセージ ID キー） |
+| `poll_votes` | `services/polls.py` | 投票 1 件（メッセージ・ユーザー・選択肢） |
+| `reminders` | `services/reminders.py` | リマインダー（期限・送信済み・取消） |
+| `tags` | `services/tags.py` | サーバーごとのタグ（ギルド＋名前が主キー） |
+| `afk_states` | `services/afk.py` | ギルドごとの AFK 状態 |
+| `giveaways` | `services/giveaway.py` | 抽選（メッセージ ID キー・締切・終了フラグ） |
+| `giveaway_entries` | `services/giveaway.py` | 抽選の参加者 |
 
 ---
 
@@ -254,6 +276,182 @@
 | `await create_snapshot(db, *, guild_id, payload)` | スナップショットを保存し ID を返す |
 | `await latest(db, guild_id)` | 最新のスナップショット |
 | `await list_snapshots(db, guild_id, *, limit)` | 新しい順の一覧 |
+
+## services/duration.py — 期間解析
+
+- **機能概要**: `10m` / `2h` / `1d` / `1h30m` 形式の期間文字列を秒数へ変換し、日本語表記へ整形する純粋関数。
+- **利用元**: `cogs/reminders.py` / `cogs/giveaway.py` / Web。
+- **扱うテーブル**: なし。
+
+### 公開関数
+
+| 関数 | 説明 |
+| --- | --- |
+| `parse_duration(text, *, minimum, maximum)` | 期間文字列 → 秒数。不正・下限未満・上限超過は `ValueError` |
+| `format_duration(seconds)` | 秒数 → `1日2時間` などの日本語表記 |
+| `Duration(seconds).text` | 秒数を保持して表記を返す |
+
+## services/rolepanel.py — ロールパネル
+
+- **機能概要**: ロールパネルの設定（タイトル・説明・`single`/`multi`・対象ロール ID）を `message.id` キーで保存する。ロールの付け外しは Discord API 側の責務。
+- **利用元**: `cogs/rolepanel.py` / Web。
+- **扱うテーブル**: `rolepanel_panels`。
+
+### 公開関数
+
+| 関数 | 説明 |
+| --- | --- |
+| `await create_panel(db, ...)` | パネルを保存（upsert）。モード・ロール数を検証 |
+| `await get_panel(db, message_id)` | パネル取得 |
+| `await list_panels(db, guild_id, *, limit)` | 新しい順の一覧 |
+| `await add_roles(db, message_id, role_ids)` | 対象ロールを追加（上限 25 個） |
+| `await remove_roles(db, message_id, role_ids)` | 対象ロールを削除（最後の 1 個は不可） |
+| `toggle(role_ids, role_id)` | 付け外しの判定（`added` / `removed`） |
+| `validate_mode` / `clean_title` / `clean_description` / `normalize_role_ids` | 入力検証 |
+
+## services/welcome.py — ウェルカム設定
+
+- **機能概要**: ギルドごとの通知チャンネル・入退室メッセージ・自動付与ロール・有効フラグを保存し、プレースホルダーを置換する。
+- **利用元**: `cogs/welcome.py` / Web。
+- **扱うテーブル**: `welcome_settings`。
+
+### 公開関数
+
+| 関数 | 説明 |
+| --- | --- |
+| `await get_settings(db, guild_id)` | 設定取得（未保存は既定値） |
+| `await update_settings(db, guild_id, **fields)` | 部分更新（未知キー・長すぎる文は `ValueError`） |
+| `render(template, *, user, mention, server, count)` | プレースホルダー置換（未知の `{}` は残す） |
+| `validate_message` / `normalize_auto_roles` | 入力検証 |
+
+## services/tickets.py — チケット
+
+- **機能概要**: チケットパネルの設定、チケットの作成・照会・終了、パネルごとの連番を扱う。チャンネル作成・権限設定は Cog 側。
+- **利用元**: `cogs/tickets.py` / Web。
+- **扱うテーブル**: `ticket_panels` / `tickets`。
+
+### 公開関数
+
+| 関数 | 説明 |
+| --- | --- |
+| `await create_panel(db, ...)` / `await get_panel(db, message_id)` | パネルの保存・取得 |
+| `await next_number(db, message_id)` | 連番を原子的に 1 つ進める |
+| `await open_ticket(db, *, guild_id, channel_id, user_id)` | チケット作成（既に開いていれば `None`） |
+| `await get_open_by_user` / `await get_by_channel` / `await open_count` | 照会 |
+| `await close_ticket(db, channel_id, closed_by)` | 一度きりの終了 |
+| `channel_name(username, number)` | `ticket-0001-name` を生成 |
+
+## services/polls.py — 投票
+
+- **機能概要**: 投票の作成、単一/複数選択のトグル投票、集計、締切を扱う。選択肢は最大 5 個で `a`〜`e` の固定 ID を持つ。
+- **利用元**: `cogs/polls.py` / Web。
+- **扱うテーブル**: `polls` / `poll_votes`。
+
+### 公開関数
+
+| 関数 | 説明 |
+| --- | --- |
+| `parse_options(raw)` | `|` / 改行区切りの文字列 → 2〜5 個の選択肢（`ValueError`） |
+| `await create(db, ...)` / `await get(db, message_id)` | 保存・取得 |
+| `await toggle_vote(db, message_id, user_id, option_id)` | 投票の追加/取消（`added` / `removed` / `invalid` / `ended`） |
+| `await counts` / `await voters` / `await total_voters` | 集計 |
+| `await end(db, message_id)` | 一度きりの締切 |
+| `result_lines(poll, counts, *, total)` | 表示用の `(選択肢, 票数, 割合)` |
+
+## services/reminders.py — リマインダー
+
+- **機能概要**: リマインダーの登録・一覧・取消・期限判定・送信済み記録。期限は UTC の ISO 8601。
+- **利用元**: `cogs/reminders.py` / Web。
+- **扱うテーブル**: `reminders`。
+
+### 公開関数
+
+| 関数 | 説明 |
+| --- | --- |
+| `await create(db, ...)` | 登録（1 人 25 件まで、`ValueError`） |
+| `await list_active(db, user_id, *, limit)` | 未送信・未取消の一覧（期限順） |
+| `await cancel(db, reminder_id, user_id)` | 本人のものだけ取消 |
+| `await due(db, *, now, limit)` | 期限が来た未送信のもの |
+| `await mark_sent(db, reminder_id)` | 送信済みにする（一度きり） |
+| `due_iso` / `clean_content` | 期限計算と内容検証 |
+
+## services/tags.py — カスタムタグ
+
+- **機能概要**: サーバーごとの定型文の登録・取得・一覧・削除と利用回数。
+- **利用元**: `cogs/tags.py` / Web。
+- **扱うテーブル**: `tags`。
+
+### 公開関数
+
+| 関数 | 説明 |
+| --- | --- |
+| `await set_tag(db, ...)` | 登録・更新（upsert、200 個まで） |
+| `await get_tag` / `await list_tags` | 取得・一覧 |
+| `await delete_tag(db, guild_id, name)` | 削除（存在しなければ `False`） |
+| `await increment_uses(db, guild_id, name)` | 利用回数 +1 |
+| `clean_name` / `clean_content` | 入力検証 |
+
+## services/afk.py — AFK
+
+- **機能概要**: ギルドごとの AFK 状態（理由・開始時刻）の保存・取得・解除。
+- **利用元**: `cogs/afk.py` / Web。
+- **扱うテーブル**: `afk_states`。
+
+### 公開関数
+
+| 関数 | 説明 |
+| --- | --- |
+| `await set_afk(db, guild_id, user_id, reason)` | 登録・上書き |
+| `await get_afk(db, guild_id, user_id)` | 取得 |
+| `await clear_afk(db, guild_id, user_id)` | 解除し、解除前の状態を返す |
+| `clean_reason` | 理由の検証（既定値あり） |
+
+## services/giveaway.py — 抽選
+
+- **機能概要**: 抽選の作成・参加・期限判定・締切・当選者決定。
+- **利用元**: `cogs/giveaway.py` / Web。
+- **扱うテーブル**: `giveaways` / `giveaway_entries`。
+
+### 公開関数
+
+| 関数 | 説明 |
+| --- | --- |
+| `await create(db, ...)` / `await get(db, message_id)` | 保存・取得 |
+| `await join(db, message_id, user_id)` | 参加（`joined` / `already` / `ended` / `missing`） |
+| `await entries` / `await entry_count` | 参加者 |
+| `await due(db, *, now, limit)` | 期限が来た未終了の抽選 |
+| `await finish(db, message_id)` | 一度きりの締切 |
+| `pick_winners(candidates, count, *, rng)` | 重複なしの当選者決定（純粋関数） |
+
+## services/tools.py — 便利ツールのロジック
+
+- **機能概要**: サイコロ表記の解析と実行、候補選択、コイントス、Embed 内容の検証。すべて Discord 非依存。
+- **利用元**: `cogs/tools.py` / Web。
+- **扱うテーブル**: なし。
+
+### 公開関数
+
+| 関数 | 説明 |
+| --- | --- |
+| `roll_dice(notation, *, rng)` | `2d6+3` 形式の実行（上限 100 個 / 1000 面） |
+| `parse_choices(raw)` / `choose(raw, *, rng)` | 候補の検証と選択 |
+| `flip_coin(*, rng)` | 表 / 裏 |
+| `parse_color(text)` | `#RRGGBB` などを整数へ |
+| `normalize_embed(*, title, description, color, footer)` | 長さ・色の検証 |
+
+## services/info.py — 情報・統計
+
+- **機能概要**: `/ping` 用の DB 応答時間、`/userinfo` 用の処罰件数集計、稼働時間の表示。
+- **利用元**: `cogs/info.py` / Web。
+- **扱うテーブル**: `punishments`（読取のみ）。
+
+### 公開関数
+
+| 関数 | 説明 |
+| --- | --- |
+| `await db_latency_ms(db, *, repeats)` | `SELECT 1` の往復時間（ミリ秒） |
+| `await punishment_summary(db, guild_id, user_id)` | 合計・警告数・最終日時 |
+| `format_uptime(seconds)` | `1日 2時間 3分` 形式 |
 
 ---
 

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import re
 from typing import Any
 
 import discord
@@ -19,6 +20,30 @@ COLOR_ERROR = discord.Color.red()
 COLOR_INFO = discord.Color.blurple()
 
 REASON_MAX_LENGTH = 400
+_ID_RE = re.compile(r"\d{5,25}")
+
+
+def parse_role_ids(text: str, guild: discord.Guild) -> tuple[list[discord.Role], list[str]]:
+    """メンション / ID / ロール名の入力からロールを解決する。
+
+    戻り値は `(見つかったロール, 見つからなかった入力)`。重複は除く。
+    """
+    roles: list[discord.Role] = []
+    missing: list[str] = []
+    for token in re.split(r"[\s,、]+", text or ""):
+        token = token.strip()
+        if not token:
+            continue
+        match = _ID_RE.fullmatch(token.strip("<@&>"))
+        if match:
+            role = guild.get_role(int(match.group(0)))
+        else:
+            role = discord.utils.find(lambda item, name=token: item.name == name, guild.roles)
+        if role is None:
+            missing.append(token)
+        elif all(role.id != existing.id for existing in roles):
+            roles.append(role)
+    return roles, missing
 
 
 def _clip(text: str, limit: int) -> str:
