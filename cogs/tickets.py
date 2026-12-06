@@ -90,6 +90,11 @@ class TicketPanelView(discord.ui.View):
                 embed=error_embed("作成できません", "パネルの設定が見つかりません。"), ephemeral=True
             )
             return
+        if guild.me is None:
+            await interaction.followup.send(
+                embed=error_embed("作成できません", "Bot のメンバー情報を取得できませんでした。"), ephemeral=True
+            )
+            return
         category = guild.get_channel(panel.category_id) if panel.category_id else None
         overwrites: dict[discord.abc.Snowflake, discord.PermissionOverwrite] = {
             guild.default_role: discord.PermissionOverwrite(view_channel=False),

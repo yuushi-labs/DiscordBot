@@ -1,7 +1,5 @@
 from __future__ import annotations
 
-from datetime import UTC, datetime
-
 import pytest
 
 from services import duration
@@ -45,4 +43,3 @@ def test_format_duration():
 
 def test_duration_dataclass_text():
     assert duration.Duration(3600).text == "1時間"
-    assert datetime.now(UTC) is not None
