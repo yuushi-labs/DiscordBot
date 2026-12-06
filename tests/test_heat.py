@@ -45,6 +45,33 @@ def test_overrides_apply_to_thresholds_and_weights():
     assert heat.decay_per_minute(overrides) == 2.0
 
 
+def test_thresholds_must_be_monotonic():
+    heat.validate_thresholds({"delete": 1.0, "warn": 2.0, "timeout": 3.0})
+    # 隣接する同値は許可する。
+    heat.validate_thresholds({"delete": 1.0, "warn": 1.0})
+    with pytest.raises(ValueError):
+        heat.validate_thresholds({"delete": 10.0, "warn": 5.0})
+    with pytest.raises(ValueError):
+        heat.validate_thresholds({"delete": -1.0})
+    with pytest.raises(ValueError):
+        heat.validate_thresholds({"delete": float("inf")})
+
+
+def test_sanitize_overrides_drops_broken_thresholds():
+    broken = {"thresholds": {"delete": 10.0, "warn": 5.0}, "weights": {"invite": 9.0}}
+    cleaned = heat.sanitize_overrides(broken)
+    assert "thresholds" not in cleaned
+    assert cleaned["weights"] == {"invite": 9.0}
+    valid = {"thresholds": {"delete": 1.0, "warn": 2.0}}
+    assert heat.sanitize_overrides(valid) == valid
+
+
+def test_first_ban_requires_prior_stage():
+    assert heat.effective_stage(Stage.BAN, set()) is Stage.DELETE
+    assert heat.effective_stage(Stage.BAN, {"warn"}) is Stage.BAN
+    assert heat.effective_stage(Stage.KICK, set()) is Stage.KICK
+
+
 async def test_register_violation_accumulates_and_decays(db):
     t0 = datetime(2026, 1, 1, tzinfo=UTC)
     total, stage = await heat.register_violation(db, 1, 2, 5.0, preset="standard", now=t0)
@@ -58,6 +85,18 @@ async def test_register_violation_accumulates_and_decays(db):
     total, stage = await heat.register_violation(db, 1, 2, 30.0, preset="standard", now=t0 + timedelta(seconds=120))
     assert total == pytest.approx(38.0)  # 9 - 1 + 30
     assert stage is Stage.BAN
+
+
+async def test_parallel_violations_are_not_lost(db):
+    import asyncio
+
+    t0 = datetime(2026, 1, 1, tzinfo=UTC)
+    results = await asyncio.gather(
+        *(heat.register_violation(db, 1, 3, 1.0, preset="standard", now=t0) for _ in range(20))
+    )
+    total = await heat.get_heat(db, 1, 3, now=t0)
+    assert total == pytest.approx(20.0)
+    assert results[-1][0] == pytest.approx(20.0)
 
 
 async def test_get_heat_decays_and_reset(db):

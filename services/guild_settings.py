@@ -2,15 +2,20 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
+import math
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Any
 
 import aiosqlite
 
-from services import tuning
+from services import heat, tuning
 from services.database import Database
+
+# 設定の読み取り→マージ→保存を直列化する（項目違いの並行更新を取りこぼさない）。
+_SETTINGS_LOCK = asyncio.Lock()
 
 
 @dataclass(slots=True)
@@ -59,9 +64,42 @@ def _row_to_settings(row: aiosqlite.Row) -> GuildSettings:
         admin_role_ids=[int(x) for x in _loads(row["admin_role_ids"], [])],
         exempt_role_ids=[int(x) for x in _loads(row["exempt_role_ids"], [])],
         quarantine_role_id=(int(row["quarantine_role_id"]) if row["quarantine_role_id"] is not None else None),
-        overrides=_loads(row["overrides"], {}),
+        overrides=heat.sanitize_overrides(_loads(row["overrides"], {})),
         updated_at=row["updated_at"],
     )
+
+
+def validate_overrides(overrides: Any) -> dict[str, Any]:
+    """数値上書きの構造と値を検証する（不正な値は保存させない）。"""
+    if not isinstance(overrides, dict):
+        raise ValueError("数値の上書きはオブジェクトで指定してください。")
+
+    raw_decay = overrides.get("decay_per_minute")
+    if raw_decay is not None:
+        try:
+            decay = float(raw_decay)
+        except (TypeError, ValueError) as exc:
+            raise ValueError("減衰量は数値で指定してください。") from exc
+        if not math.isfinite(decay) or decay < 0:
+            raise ValueError("減衰量は 0 以上の有限の数値にしてください。")
+
+    weights = overrides.get("weights") or {}
+    if not isinstance(weights, dict):
+        raise ValueError("配点はオブジェクトで指定してください。")
+    for key, value in weights.items():
+        try:
+            number = float(value)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"配点 `{key}` は数値で指定してください。") from exc
+        if not math.isfinite(number) or number < 0:
+            raise ValueError(f"配点 `{key}` は 0 以上の有限の数値にしてください。")
+
+    thresholds = overrides.get("thresholds") or {}
+    if not isinstance(thresholds, dict):
+        raise ValueError("しきい値はオブジェクトで指定してください。")
+    if thresholds:
+        heat.validate_thresholds(thresholds)
+    return overrides
 
 
 async def get_settings(db: Database, guild_id: int) -> GuildSettings:
@@ -82,49 +120,60 @@ async def has_settings(db: Database, guild_id: int) -> bool:
 
 
 async def update_settings(db: Database, guild_id: int, **fields: Any) -> GuildSettings:
-    """部分更新（upsert）。未知のキーは無視せず例外にして取りこぼしを防ぐ。"""
+    """部分更新（upsert）。指定しなかった項目は現在値を保つ（並行更新でも失わない）。
+
+    未知のキーは例外にして取りこぼしを防ぐ。読み取りから保存までを
+    直列化されたトランザクションで行い、他項目への並行変更を上書きしない。
+    """
     unknown = set(fields) - _SETTABLE
     if unknown:
         raise ValueError(f"更新できない設定です: {', '.join(sorted(unknown))}")
 
-    current = await get_settings(db, guild_id)
-    preset = fields.get("preset", current.preset)
-    if preset not in tuning.PRESET_MULTIPLIERS:
-        raise ValueError(f"不明なプリセットです: {preset}")
+    if "preset" in fields and fields["preset"] not in tuning.PRESET_MULTIPLIERS:
+        raise ValueError(f"不明なプリセットです: {fields['preset']}")
+    if "overrides" in fields:
+        validate_overrides(fields["overrides"])
 
-    values = {
-        "guild_id": guild_id,
-        "preset": preset,
-        "dry_run": int(bool(fields.get("dry_run", current.dry_run))),
-        "log_channel_id": fields.get("log_channel_id", current.log_channel_id),
-        "admin_role_ids": json.dumps([int(x) for x in fields.get("admin_role_ids", current.admin_role_ids)]),
-        "exempt_role_ids": json.dumps([int(x) for x in fields.get("exempt_role_ids", current.exempt_role_ids)]),
-        "quarantine_role_id": fields.get("quarantine_role_id", current.quarantine_role_id),
-        "overrides": json.dumps(fields.get("overrides", current.overrides), ensure_ascii=False),
-        "updated_at": _now(),
-    }
-    await db.conn.execute(
-        """
-        INSERT INTO guild_settings (
-            guild_id, preset, dry_run, log_channel_id, admin_role_ids,
-            exempt_role_ids, quarantine_role_id, overrides, updated_at
-        ) VALUES (
-            :guild_id, :preset, :dry_run, :log_channel_id, :admin_role_ids,
-            :exempt_role_ids, :quarantine_role_id, :overrides, :updated_at
-        )
-        ON CONFLICT(guild_id) DO UPDATE SET
-            preset = excluded.preset,
-            dry_run = excluded.dry_run,
-            log_channel_id = excluded.log_channel_id,
-            admin_role_ids = excluded.admin_role_ids,
-            exempt_role_ids = excluded.exempt_role_ids,
-            quarantine_role_id = excluded.quarantine_role_id,
-            overrides = excluded.overrides,
-            updated_at = excluded.updated_at
-        """,
-        values,
-    )
-    await db.conn.commit()
+    async with _SETTINGS_LOCK:
+        await db.conn.execute("BEGIN IMMEDIATE")
+        try:
+            current = await get_settings(db, guild_id)
+            values = {
+                "guild_id": guild_id,
+                "preset": fields.get("preset", current.preset),
+                "dry_run": int(bool(fields.get("dry_run", current.dry_run))),
+                "log_channel_id": fields.get("log_channel_id", current.log_channel_id),
+                "admin_role_ids": json.dumps([int(x) for x in fields.get("admin_role_ids", current.admin_role_ids)]),
+                "exempt_role_ids": json.dumps([int(x) for x in fields.get("exempt_role_ids", current.exempt_role_ids)]),
+                "quarantine_role_id": fields.get("quarantine_role_id", current.quarantine_role_id),
+                "overrides": json.dumps(fields.get("overrides", current.overrides), ensure_ascii=False),
+                "updated_at": _now(),
+            }
+            await db.conn.execute(
+                """
+                INSERT INTO guild_settings (
+                    guild_id, preset, dry_run, log_channel_id, admin_role_ids,
+                    exempt_role_ids, quarantine_role_id, overrides, updated_at
+                ) VALUES (
+                    :guild_id, :preset, :dry_run, :log_channel_id, :admin_role_ids,
+                    :exempt_role_ids, :quarantine_role_id, :overrides, :updated_at
+                )
+                ON CONFLICT(guild_id) DO UPDATE SET
+                    preset = excluded.preset,
+                    dry_run = excluded.dry_run,
+                    log_channel_id = excluded.log_channel_id,
+                    admin_role_ids = excluded.admin_role_ids,
+                    exempt_role_ids = excluded.exempt_role_ids,
+                    quarantine_role_id = excluded.quarantine_role_id,
+                    overrides = excluded.overrides,
+                    updated_at = excluded.updated_at
+                """,
+                values,
+            )
+            await db.conn.commit()
+        except BaseException:
+            await db.conn.rollback()
+            raise
     return await get_settings(db, guild_id)
 
 

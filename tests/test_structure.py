@@ -7,9 +7,72 @@ from pathlib import Path
 from discord.ext import commands
 
 ROOT = Path(__file__).resolve().parents[1]
-CUSTOM_ID_RE = re.compile(r'custom_id="([^"]+)"')
 JAPANESE_RE = re.compile(r"[\u3040-\u30ff\u4e00-\u9fff]")
 TOKEN_RE = re.compile(r"[A-Za-z0-9_-]{24,}\.[A-Za-z0-9_-]{6}\.[A-Za-z0-9_-]{25,}")
+
+
+def _cog_trees() -> dict[str, ast.Module]:
+    return {path.name: ast.parse(path.read_text(encoding="utf-8")) for path in sorted((ROOT / "cogs").glob("*.py"))}
+
+
+def _custom_id_keywords(tree: ast.Module) -> list[tuple[str, ast.AST, str]]:
+    """`custom_id=` キーワードをすべて集める（引用符の形式に依存しない）。"""
+    found: list[tuple[str, ast.AST, str]] = []
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        for keyword in node.keywords:
+            if keyword.arg != "custom_id":
+                continue
+            if not isinstance(keyword.value, ast.Constant) or not isinstance(keyword.value.value, str):
+                raise AssertionError("custom_id は文字列定数で指定してください")
+            found.append((keyword.value.value, keyword.value, ""))
+    return found
+
+
+def _custom_ids() -> dict[str, str]:
+    found: dict[str, str] = {}
+    for filename, tree in _cog_trees().items():
+        for custom_id, node, _ in _custom_id_keywords(tree):
+            assert custom_id not in found, (
+                f"custom_id が重複しています: {custom_id} ({filename} / {found.get(custom_id)})"
+            )
+            found[custom_id] = filename
+            # 数字が埋め込まれた動的な custom_id を拒否する（例: setup:step:123）。
+            assert not re.search(r"\d", custom_id), f"custom_id に数字が含まれています: {custom_id}"
+            assert isinstance(node, ast.Constant)
+    return found
+
+
+def _base_names(node: ast.ClassDef) -> set[str]:
+    names: set[str] = set()
+    for base in node.bases:
+        if isinstance(base, ast.Attribute):
+            names.add(base.attr)
+        elif isinstance(base, ast.Name):
+            names.add(base.id)
+    return names
+
+
+def _view_custom_ids() -> dict[str, set[str]]:
+    """永続 View クラス（`discord.ui.View` 派生）ごとの custom_id 集合を返す。"""
+    views: dict[str, set[str]] = {}
+    for tree in _cog_trees().values():
+        for node in tree.body:
+            if not isinstance(node, ast.ClassDef) or "View" not in _base_names(node):
+                continue
+            ids: set[str] = set()
+            for sub in ast.walk(node):
+                if not isinstance(sub, ast.Call):
+                    continue
+                for keyword in sub.keywords:
+                    if keyword.arg != "custom_id":
+                        continue
+                    assert isinstance(keyword.value, ast.Constant) and isinstance(keyword.value.value, str)
+                    ids.add(keyword.value.value)
+            # timeout=None で生成される View だけを永続 View とみなす。
+            views[node.name] = ids
+    return views
 
 
 def test_all_commands_are_hybrid(bot):
@@ -37,30 +100,24 @@ def test_hybrid_arguments_have_descriptions(bot):
             assert JAPANESE_RE.search(parameter.description), command.qualified_name
 
 
-def _custom_ids() -> dict[str, str]:
-    found: dict[str, str] = {}
-    for path in sorted((ROOT / "cogs").glob("*.py")):
-        for custom_id in CUSTOM_ID_RE.findall(path.read_text(encoding="utf-8")):
-            assert custom_id not in found, (
-                f"custom_id が重複しています: {custom_id} ({path.name} / {found.get(custom_id)})"
-            )
-            found[custom_id] = path.name
-    return found
-
-
 def test_custom_ids_are_static_unique_and_well_named():
     found = _custom_ids()
     assert found, "custom_id が見つかりません"
     for custom_id in found:
         assert re.fullmatch(r"[a-z]+(?::[a-z_]+)+", custom_id), custom_id
-        assert not re.search(r"\d{3,}", custom_id), f"動的な値らしき数字: {custom_id}"
 
 
 def test_persistent_views_are_registered_and_never_timeout(bot):
-    views = bot.persistent_views
-    assert len(views) >= 3
-    for view in views:
-        assert view.timeout is None, type(view).__name__
+    registered = {type(view).__name__: view for view in bot.persistent_views}
+    expected = _view_custom_ids()
+    # Cog の cog_load() で登録した永続 View を、クラス名と custom_id の両方で照合する。
+    missing = set(expected) - set(registered)
+    assert not missing, f"add_view() されていない永続 View があります: {sorted(missing)}"
+    for name, custom_ids in expected.items():
+        view = registered[name]
+        assert view.timeout is None, name
+        actual = {child.custom_id for child in view.children if getattr(child, "custom_id", None)}
+        assert custom_ids <= actual, f"{name} の custom_id が登録されていません: {sorted(custom_ids - actual)}"
 
 
 def test_custom_ids_are_documented_in_catalog():

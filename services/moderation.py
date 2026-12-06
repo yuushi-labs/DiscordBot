@@ -128,3 +128,19 @@ async def recent(db: Database, guild_id: int, *, limit: int = 20) -> list[Punish
     rows = await cursor.fetchall()
     await cursor.close()
     return [_row(row) for row in rows]
+
+
+async def enforced_actions(db: Database, guild_id: int, user_id: int, *, limit: int = 50) -> set[str]:
+    """過去に実行した処置の種類を返す（BAN の前提確認に使う）。"""
+    cursor = await db.conn.execute(
+        """
+        SELECT DISTINCT action FROM punishments
+        WHERE guild_id = ? AND user_id = ?
+        ORDER BY created_at DESC, id DESC
+        LIMIT ?
+        """,
+        (guild_id, user_id, limit),
+    )
+    rows = await cursor.fetchall()
+    await cursor.close()
+    return {str(row["action"]) for row in rows}

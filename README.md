@@ -57,7 +57,7 @@ python main.py
 
 - 開発用のテスト: `pip install -r requirements-dev.txt && python -m pytest -q`
 - Lint / 整形: `python -m ruff check . && python -m ruff format --check .`
-- スラッシュコマンドは `DEV_GUILD_ID` を設定すると起動時に即時同期します（本番は `/sync`）。
+- スラッシュコマンドは `DEV_GUILD_ID` を設定した場合だけ起動時に即時同期します。設定しない新規環境では起動時に同期されないため、**Bot オーナーが初回に `.!sync` を実行**してコマンドを登録してください（以降の変更は `/sync` で同期）。開発中は `DEV_GUILD_ID` を使うと反映が速くなります。
 
 ## ステータス
 

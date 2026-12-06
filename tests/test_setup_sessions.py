@@ -33,3 +33,18 @@ async def test_cleanup_old_removes_stale(db):
     assert removed == 1
     assert await setup_sessions.get(db, 1) is None
     assert await setup_sessions.get(db, 2) is not None
+
+
+async def test_parallel_updates_merge(db):
+    import asyncio
+
+    await setup_sessions.create(db, message_id=20, guild_id=1, step="preset", draft={})
+    await asyncio.gather(
+        setup_sessions.update(db, 20, draft={"a": 1}),
+        setup_sessions.update(db, 20, draft={"b": 2}),
+        setup_sessions.update(db, 20, step="log"),
+    )
+    session = await setup_sessions.get(db, 20)
+    assert session is not None
+    assert session.draft == {"a": 1, "b": 2}
+    assert session.step == "log"

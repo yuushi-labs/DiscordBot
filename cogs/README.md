@@ -23,12 +23,12 @@
 
 | ファイルパス | 機能概要 | 所属コマンド（ハイブリッド・オーナー専用含む） | 永続View | 備考 |
 | --- | --- | --- | --- | --- |
-| `cogs/ui.py` | 共通 UI ヘルパー（Embed ビルダー・権限チェック） | なし | なし | Cog ではない共通モジュール。Embed の色分け・切り詰め・`moderator_only` / `ensure_moderator` / `ensure_setup_operator` を提供 |
+| `cogs/ui.py` | 共通 UI ヘルパー（Embed ビルダー・権限チェック・理由の保存/表示） | なし | なし | Cog ではない共通モジュール。Embed の色分け・切り詰め・`moderator_only` / `ensure_moderator` / `ensure_action`（操作別権限）/ `ensure_setup_operator` / `store_reason` / `display_reason` を提供 |
 | `cogs/owner.py` | オーナー専用: Cog のロード / アンロード / リロード・同期 | `/cog list` `/cog load` `/cog unload` `/cog reload` `/sync`（`@commands.is_owner()`） | なし | 依存: discord.py の extension API |
 | `cogs/help.py` | コマンド一覧を Embed で表示 | `/help` | なし | 既定 `help` は `help_command=None` で無効化済み |
 | `cogs/setup.py` | `/setup` 日本語ウィザード（Step 1〜4）と完了ダッシュボード | `/setup` | あり（ウィザード各ステップ・ダッシュボード・数値詳細 Modal） | 依存: `services/guild_settings`・`services/setup_sessions`・`services/backup` |
 | `cogs/admin.py` | 管理: モデレーション・履歴・監査ログ・構成バックアップ | `/warn` `/timeout` `/kick` `/ban` `/unban` `/purge` `/slowmode` `/lock` `/unlock` `/history` `/backup` | あり（BAN / Kick / purge / lock の確認 Button・理由 Modal） | 依存: `services/moderation`・`services/view_state`・`services/backup` |
-| `cogs/antiraid.py` | 荒らし対策: Heat 式アンチスパム・JoinGate・`/panic`・Anti-Nuke | `/panic on` `/panic off` `/antiraid status` | あり（検知ログの誤検知解除 Button・緊急ロックダウンパネル） | 依存: `services/heat`・`antispam`・`raid`・`antinuke`・`detections`・`view_state` |
+| `cogs/antiraid.py` | 荒らし対策: Heat 式アンチスパム・JoinGate・`/panic`・Anti-Nuke | `/panic on` `/panic off` `/antiraid status` | あり（検知ログの誤検知解除 Button・緊急ロックダウン確認/解除パネル） | 依存: `services/heat`・`antispam`・`raid`・`antinuke`・`detections`・`lockdown`・`view_state` |
 
 - すべてのユーザー向けコマンドはハイブリッド（`/`・`.!`・`@Bot`）で実装している。プレフィックスは **`.!` の 2 文字**。
 - `cogs/` には DB 操作・判定ロジックを書かず、`services/` の関数を呼ぶだけにしている。
@@ -125,7 +125,10 @@
 | `setup:dashboard:restart` | Button | `message.id` → `setup_sessions` | 最初からやり直す |
 | `setup:numbers:modal` | Modal（永続ではない） | なし | Heat 配点・減衰・しきい値の上書き |
 
-- ウィザード／ダッシュボードの Button・Select は押下のたびに `ensure_setup_operator`（`manage_guild` 以上）で権限を検証する。
+- ウィザード／ダッシュボードの Button・Select は押下のたびに `ensure_setup_operator`（`manage_guild` 以上、または設定済みの管理者/Mod ロール）で権限を検証する。
+- ダッシュボードから項目を開いた場合は「編集モード」になり、「次へ」でその項目だけを保存してダッシュボードへ戻る（下書きの未変更値で他の項目を上書きしない）。
+- 数値詳細 Modal は個数・有限性・非負・しきい値の昇順を検証し、不正値なら保存せず既存設定を維持する。
+- `/setup` の初回は View なしで送信し、セッション保存後に View を付ける（操作と状態のずれを防ぐ）。チャンネル／ロール作成の前には `defer` する。
 
 ## cogs/admin.py — 管理
 
@@ -149,7 +152,12 @@
 | `/history` | ハイブリッド | 管理者/Mod ロール or `manage_guild`/`administrator` | メンバーの処罰履歴を表示 | `member`（必須） |
 | `/backup` | ハイブリッド | `manage_guild` | チャンネル・ロール・権限のスナップショットを保存 | なし |
 
-- 破壊的操作は確認 Button を出し、理由は Modal でも入力できる。実行時は `ensure_moderator` で権限を再検証する。
+- 破壊的操作は確認 Button を出し、理由は Modal でも入力できる。実行時はコマンドと同じ操作別の Discord 権限（BAN = `ban_members` / Kick = `kick_members` / 一括削除 = `manage_messages` / ロック = `manage_channels`）を `ensure_action` で再検証する。
+- 確認状態は `view_states` の `payload.status` を `pending` → `executing` / `canceled` へ原子的に遷移させ、実行とキャンセルを排他する。失敗時は `pending` に戻して再試行できる。
+- 理由はエスケープせず保存し、Embed 表示時だけ `display_reason` でエスケープする。理由を Modal で変えたときは確認 Embed も更新する。
+- `/purge` は確認メッセージより前の投稿だけを対象にし、`member` 省略時も全メッセージを削除する（`check` を常に呼べる関数にする）。
+- `/lock`・`/unlock`・`/panic` は `@everyone` の既存上書きを保ち、`send_messages` だけを変更／復元する。
+- BAN・Kick の成功時もログチャンネルへ理由付きの処罰ログを送る。`cog_unload()` では確認 View を `stop()` する。
 
 ### 永続 View
 
@@ -170,18 +178,19 @@
 ### 備考
 
 - 監査ログの出力先は `/setup` Step 2 で設定した `log_channel_id` と共通。未設定なら何も送らない。
+- チャンネル作成・削除に加え、チャンネル変更（名前・トピック・カテゴリ・位置・低速モード・NSFW）とロール作成・削除・変更（名前・色・権限）も記録する。
 
 ## cogs/antiraid.py — 荒らし対策
 
 - **機能概要**: Heat 式アンチスパム（連投・類似文・大量メンション・絵文字過多・招待/リンク）、JoinGate（新規アカウント・アイコン未設定・不審名）、`/panic` 緊急ロックダウン、Anti-Nuke（監査ログ検知→権限剥奪→オーナー DM）。
-- **ロード方法**: 常時ロード。`cog_load()` で検知ログ解除 Button と緊急ロックダウンパネルを `bot.add_view()` に登録する。
-- **依存**: `services/heat`・`services/antispam`・`services/raid`・`services/antinuke`・`services/detections`・`services/view_state`・`services/moderation`・`services/guild_settings`・`services/tuning`。
+- **ロード方法**: 常時ロード。`cog_load()` で検知ログ解除 Button・緊急ロックダウン確認/解除パネルを `bot.add_view()` に登録する。
+- **依存**: `services/heat`・`services/antispam`・`services/raid`・`services/antinuke`・`services/detections`・`services/lockdown`・`services/view_state`・`services/moderation`・`services/guild_settings`・`services/tuning`。
 
 ### コマンド
 
 | コマンド | 種別 | 権限 | 説明 | 主な引数 |
 | --- | --- | --- | --- | --- |
-| `/panic on` | ハイブリッド | `manage_guild`＋Bot `manage_channels` | 全テキストチャンネルで `@everyone` の送信を停止 | なし |
+| `/panic on` | ハイブリッド | `manage_guild`＋Bot `manage_channels` | 確認 Button を出し、承認後に全テキストチャンネルで `@everyone` の送信を停止 | なし |
 | `/panic off` | ハイブリッド | `manage_guild`＋Bot `manage_channels` | ロックダウンを解除して権限を復元 | なし |
 | `/antiraid status` | ハイブリッド | 管理者/Mod ロール or `manage_guild`/`administrator` | 設定と最近の検知を表示 | なし |
 
@@ -189,13 +198,18 @@
 
 | `custom_id` | 種類 | 対象メッセージの持ち方 | 説明 |
 | --- | --- | --- | --- |
-| `antiraid:alert:release` | Button | `message.id` → `view_states`（kind `detection_alert`） | 誤検知として解除（タイムアウト・隔離ロールを外し、`released_at` を一度だけ記録） |
-| `antiraid:panic:off` | Button | `message.id` → `view_states`（kind `panic_panel`） | 緊急ロックダウンを解除 |
+| `antiraid:alert:release` | Button | `message.id` → `view_states`（kind `detection_alert`） | 誤検知として解除（処置の解除に全部成功したときだけ `released_at` を記録し、残留 Heat もリセット） |
+| `antiraid:panic:confirm` | Button | `message.id` → `view_states`（kind `panic_confirm`） | 確認後に緊急ロックダウンを開始（復旧情報を先に永続化） |
+| `antiraid:panic:abort` | Button | `message.id` → `view_states`（kind `panic_confirm`） | 緊急ロックダウンを中止 |
+| `antiraid:panic:off` | Button | `message.id` → `view_states`（kind `panic_panel`）＋`lockdowns` | 緊急ロックダウンを解除（失敗したチャンネルは再試行用に保持） |
 
 ### 備考
 
 - ドライラン中は検知・スコア計算・記録のみ行い、実際の処罰（削除・タイムアウト・隔離・Kick・BAN・権限剥奪）は行わない。
-- Anti-Nuke は検知時にオーナーへ DM（失敗時はログチャンネル）で通知する。
+- Anti-Nuke は検知時にオーナーへ DM（失敗時はログチャンネル）で通知する。検知対象はチャンネル/ロールの削除・大量作成、BAN/Kick、メンバー/既存ロールへの管理者権限付与。他の Bot も除外せず検知する（自分自身のみ除外）。通知は実際の処置結果（成功・部分成功・失敗）を表示する。
+- 自動処置が成功した場合は `punishments` へ履歴を残す。初回違反で BAN まで飛ばず、手前の段階の実績がある場合だけ BAN する。
+- 自サーバーの招待リンクはスパム判定から除外する（招待コードは 5 分キャッシュ）。
+- 隔離は隔離ロールの付与だけでなく、各テキストチャンネルに当該ロールの拒否上書きを設定する。
 - 連投・類似文の判定履歴はプロセス内メモリで保持する（永続 View の状態ではない）。
 
 ---

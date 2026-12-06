@@ -9,6 +9,15 @@ def test_detect_invite_link():
     assert [signal.kind for signal in signals] == ["invite"]
 
 
+def test_own_server_invite_is_not_flagged():
+    content = "招待: https://discord.gg/ourcode"
+    assert antispam.detect_signals(content, own_invite_codes={"ourcode"}) == []
+    assert [s.kind for s in antispam.detect_signals(content, own_invite_codes={"other"})] == ["invite"]
+    # 他サーバーの招待が混ざっていれば検知する。
+    mixed = "https://discord.gg/ourcode https://discord.gg/evilcode"
+    assert [s.kind for s in antispam.detect_signals(mixed, own_invite_codes={"ourcode"})] == ["invite"]
+
+
 def test_detect_normal_link():
     signals = antispam.detect_signals("https://example.com/page")
     assert [signal.kind for signal in signals] == ["link"]
@@ -25,6 +34,15 @@ def test_emoji_detection_counts_custom_and_unicode():
     assert antispam.count_emojis("<:party:123456789012345678>") == 1
     signals = antispam.detect_signals("test", emoji_count=8)
     assert [signal.kind for signal in signals] == ["emoji"]
+
+
+def test_compound_emoji_count_as_one():
+    # 家族（ZWJ 連結）・肌色修飾子・国旗・キーキャップは表示上 1 個。
+    assert antispam.count_emojis("👨‍👩‍👧‍👦") == 1
+    assert antispam.count_emojis("👍🏽") == 1
+    assert antispam.count_emojis("🇯🇵") == 1
+    assert antispam.count_emojis("1️⃣") == 1
+    assert antispam.count_emojis("👨‍👩‍👧‍👦👨‍👩‍👧‍👦") == 2
 
 
 def test_detect_rapid():

@@ -20,6 +20,19 @@ logger = logging.getLogger(__name__)
 _NAME_RE = re.compile(r"[a-z_][a-z0-9_]*")
 
 
+def _extension_error_hint(error: commands.ExtensionError) -> str:
+    """Cog 操作の失敗理由を、例外全文を出さずに日本語で分類する。"""
+    if isinstance(error, commands.ExtensionAlreadyLoaded):
+        return "その Cog はすでに読み込まれています。"
+    if isinstance(error, commands.ExtensionNotLoaded):
+        return "その Cog は読み込まれていません。`cog list` で確認してください。"
+    if isinstance(error, commands.ExtensionNotFound):
+        return "その名前の Cog ファイルが見つかりません。"
+    if isinstance(error, commands.NoEntryPointError):
+        return "Cog に `setup()` 関数がありません。実装を確認してください。"
+    return "Cog の読み込み中にエラーが発生しました。詳しくは Bot のログを確認してください。"
+
+
 class Owner(commands.Cog):
     def __init__(self, bot: DiscordBot) -> None:
         self.bot = bot
@@ -55,7 +68,7 @@ class Owner(commands.Cog):
             await self.bot.load_extension(f"cogs.{name}")
         except commands.ExtensionError as exc:
             logger.exception("Cog のロードに失敗しました: cogs.%s", name)
-            await ctx.send(embed=error_embed("ロードに失敗しました", f"理由: {exc}"))
+            await ctx.send(embed=error_embed("ロードに失敗しました", _extension_error_hint(exc)))
             return
         await ctx.send(embed=success_embed("ロード完了", f"`cogs.{name}` を読み込みました。"))
 
@@ -74,7 +87,7 @@ class Owner(commands.Cog):
             await self.bot.unload_extension(f"cogs.{name}")
         except commands.ExtensionError as exc:
             logger.exception("Cog のアンロードに失敗しました: cogs.%s", name)
-            await ctx.send(embed=error_embed("アンロードに失敗しました", f"理由: {exc}"))
+            await ctx.send(embed=error_embed("アンロードに失敗しました", _extension_error_hint(exc)))
             return
         await ctx.send(embed=success_embed("アンロード完了", f"`cogs.{name}` を停止しました。"))
 
@@ -93,7 +106,7 @@ class Owner(commands.Cog):
             await self.bot.reload_extension(f"cogs.{name}")
         except commands.ExtensionError as exc:
             logger.exception("Cog のリロードに失敗しました: cogs.%s", name)
-            await ctx.send(embed=error_embed("リロードに失敗しました", f"理由: {exc}"))
+            await ctx.send(embed=error_embed("リロードに失敗しました", _extension_error_hint(exc)))
             return
         await ctx.send(embed=success_embed("リロード完了", f"`cogs.{name}` を再読み込みしました。"))
 

@@ -68,10 +68,23 @@ SUSPICIOUS_NAME_PATTERNS: Final[tuple[str, ...]] = ("discord.gg/", "discord.com/
 # --- アンチ Nuke ------------------------------------------------------------
 ANTINUKE_WINDOW_SECONDS: Final[int] = 10
 ANTINUKE_CHANNEL_DELETE_THRESHOLD: Final[int] = 3
+ANTINUKE_CHANNEL_CREATE_THRESHOLD: Final[int] = 3
 ANTINUKE_ROLE_DELETE_THRESHOLD: Final[int] = 3
+ANTINUKE_ROLE_CREATE_THRESHOLD: Final[int] = 3
 ANTINUKE_BAN_THRESHOLD: Final[int] = 5
 ANTINUKE_KICK_THRESHOLD: Final[int] = 5
 ANTINUKE_ADMIN_GRANT_THRESHOLD: Final[int] = 1
+
+# --- 隔離ロール --------------------------------------------------------------
+# 隔離ロールを付与するとき、各チャンネルに設定する拒否権限。
+QUARANTINE_DENY_PERMISSIONS: Final[tuple[str, ...]] = (
+    "send_messages",
+    "send_messages_in_threads",
+    "add_reactions",
+    "speak",
+    "create_public_threads",
+    "create_private_threads",
+)
 
 # --- 運用 ------------------------------------------------------------------
 MOD_LOG_CHANNEL_NAME: Final[str] = "mod-log"

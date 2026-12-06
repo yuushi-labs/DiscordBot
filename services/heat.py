@@ -2,12 +2,17 @@
 
 from __future__ import annotations
 
+import asyncio
+import logging
+import math
 from datetime import UTC, datetime
 from enum import StrEnum
 from typing import Any
 
 from services import tuning
 from services.database import Database
+
+logger = logging.getLogger(__name__)
 
 
 class Stage(StrEnum):
@@ -29,6 +34,14 @@ _STAGES: tuple[Stage, ...] = (
     Stage.BAN,
 )
 
+# 同一ユーザーの Heat 読み取り→加算→保存を直列化する（並行違反の加算を取りこぼさない）。
+_HEAT_LOCK = asyncio.Lock()
+
+# BAN を初回違反で実行しないための、BAN より手前の段階。
+_BAN_PREREQUISITE_STAGES: frozenset[str] = frozenset(
+    {str(Stage.WARN), str(Stage.TIMEOUT), str(Stage.QUARANTINE), str(Stage.KICK)}
+)
+
 
 def _now() -> datetime:
     return datetime.now(UTC)
@@ -45,6 +58,45 @@ def decay_per_minute(overrides: dict[str, Any] | None = None) -> float:
     if overrides and overrides.get("decay_per_minute") is not None:
         return float(overrides["decay_per_minute"])
     return tuning.HEAT_DECAY_PER_MINUTE
+
+
+def validate_thresholds(values: dict[str, Any]) -> None:
+    """段階しきい値として保存できる値かを検証する。
+
+    各値は有限・非負で、段階順（delete → ban）に単調増加（同値は許可）であること。
+    減少する設定は段階判定を途中で打ち切ってしまい、処置が効かなくなるため拒否する。
+    """
+    previous: float | None = None
+    for stage in _STAGES:
+        if stage not in values:
+            continue
+        try:
+            value = float(values[stage])
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"しきい値 `{stage}` が数値ではありません。") from exc
+        if not math.isfinite(value) or value < 0:
+            raise ValueError(f"しきい値 `{stage}` は 0 以上の有限の数値にしてください。")
+        if previous is not None and value < previous:
+            raise ValueError("しきい値は 削除 → 警告 → タイムアウト → 隔離 → Kick → BAN の順に小さくできません。")
+        previous = value
+
+
+def sanitize_overrides(overrides: dict[str, Any] | None) -> dict[str, Any]:
+    """保存済みの数値上書きから、不正なしきい値を取り除いたものを返す。
+
+    古い DB に不正な値が残っていても、段階判定が壊れないようにする（安全側へ倒す）。
+    """
+    if not overrides:
+        return {}
+    cleaned = dict(overrides)
+    raw_thresholds = cleaned.get("thresholds")
+    if isinstance(raw_thresholds, dict):
+        try:
+            validate_thresholds(raw_thresholds)
+        except ValueError:
+            logger.warning("保存済みのしきい値が不正なため、しきい値の上書きを無視します")
+            cleaned.pop("thresholds", None)
+    return cleaned
 
 
 def thresholds_for(preset: str, overrides: dict[str, Any] | None = None) -> dict[Stage, float]:
@@ -76,6 +128,23 @@ def stage_for_heat(
         else:
             break
     return reached
+
+
+def needs_ban_prerequisite(stage: Stage) -> bool:
+    """この段階に進む前に、より手前の段階を一度でも実行済みである必要があるか。"""
+    return stage in (Stage.BAN,)
+
+
+def can_escalate_to_ban(prior_stages: set[str]) -> bool:
+    """過去に手前の段階（警告〜Kick）を実行した履歴があるか。"""
+    return bool(prior_stages & _BAN_PREREQUISITE_STAGES)
+
+
+def effective_stage(stage: Stage, prior_stages: set[str]) -> Stage:
+    """初回違反で BAN まで飛ばないよう、実効段階を安全側に丸める。"""
+    if needs_ban_prerequisite(stage) and not can_escalate_to_ban(prior_stages):
+        return Stage.DELETE
+    return stage
 
 
 def _parse(value: str | None) -> datetime | None:
@@ -124,31 +193,32 @@ async def register_violation(
     """Heat を加算し、(加算後の合計, 到達した段階) を返す。"""
     now = now or _now()
     per_minute = decay_per_minute(overrides)
-    cursor = await db.conn.execute(
-        "SELECT heat, updated_at FROM heat_state WHERE guild_id = ? AND user_id = ?",
-        (guild_id, user_id),
-    )
-    row = await cursor.fetchone()
-    await cursor.close()
+    async with _HEAT_LOCK:
+        cursor = await db.conn.execute(
+            "SELECT heat, updated_at FROM heat_state WHERE guild_id = ? AND user_id = ?",
+            (guild_id, user_id),
+        )
+        row = await cursor.fetchone()
+        await cursor.close()
 
-    heat = 0.0
-    if row is not None:
-        updated = _parse(row["updated_at"])
-        elapsed = (now - updated).total_seconds() if updated else 0.0
-        heat = decay_heat(float(row["heat"]), elapsed, per_minute)
+        heat = 0.0
+        if row is not None:
+            updated = _parse(row["updated_at"])
+            elapsed = (now - updated).total_seconds() if updated else 0.0
+            heat = decay_heat(float(row["heat"]), elapsed, per_minute)
 
-    heat += max(0.0, weight)
-    await db.conn.execute(
-        """
-        INSERT INTO heat_state (guild_id, user_id, heat, updated_at)
-        VALUES (?, ?, ?, ?)
-        ON CONFLICT(guild_id, user_id) DO UPDATE SET
-            heat = excluded.heat,
-            updated_at = excluded.updated_at
-        """,
-        (guild_id, user_id, heat, now.isoformat()),
-    )
-    await db.conn.commit()
+        heat += max(0.0, weight)
+        await db.conn.execute(
+            """
+            INSERT INTO heat_state (guild_id, user_id, heat, updated_at)
+            VALUES (?, ?, ?, ?)
+            ON CONFLICT(guild_id, user_id) DO UPDATE SET
+                heat = excluded.heat,
+                updated_at = excluded.updated_at
+            """,
+            (guild_id, user_id, heat, now.isoformat()),
+        )
+        await db.conn.commit()
     return heat, stage_for_heat(heat, preset, overrides)
 
 

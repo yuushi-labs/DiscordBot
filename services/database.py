@@ -96,7 +96,23 @@ CREATE INDEX IF NOT EXISTS idx_backups_guild
     ON backups (guild_id, created_at DESC);
 """
 
-MIGRATIONS: tuple[tuple[int, str], ...] = ((1, SCHEMA_V1),)
+# v2: 緊急ロックダウンの復旧情報（ギルドごとに有効なものは 1 件だけ）。
+SCHEMA_V2 = """
+CREATE TABLE IF NOT EXISTS lockdowns (
+    guild_id        INTEGER PRIMARY KEY,
+    panel_message_id INTEGER,
+    previous        TEXT    NOT NULL DEFAULT '{}',
+    active          INTEGER NOT NULL DEFAULT 1,
+    started_at      TEXT    NOT NULL,
+    released_at     TEXT,
+    updated_at      TEXT    NOT NULL
+);
+"""
+
+MIGRATIONS: tuple[tuple[int, str], ...] = ((1, SCHEMA_V1), (2, SCHEMA_V2))
+
+# `pragma()` で受け付ける名前（SQL へ文字列を直接埋め込むため、許可制にする）。
+_ALLOWED_PRAGMAS: frozenset[str] = frozenset({"journal_mode", "busy_timeout", "foreign_keys"})
 
 
 class Database:
@@ -119,13 +135,19 @@ class Database:
     async def connect(self) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         conn = await aiosqlite.connect(self.path)
-        conn.row_factory = aiosqlite.Row
-        await conn.execute("PRAGMA journal_mode=WAL;")
-        await conn.execute("PRAGMA busy_timeout=5000;")
-        await conn.execute("PRAGMA foreign_keys=ON;")
-        await conn.commit()
-        self._conn = conn
-        await self.migrate()
+        try:
+            conn.row_factory = aiosqlite.Row
+            await conn.execute("PRAGMA journal_mode=WAL;")
+            await conn.execute("PRAGMA busy_timeout=5000;")
+            await conn.execute("PRAGMA foreign_keys=ON;")
+            await conn.commit()
+            self._conn = conn
+            await self.migrate()
+        except BaseException:
+            # 初期化の途中で失敗したら接続を閉じ、未接続の状態に戻す。
+            self._conn = None
+            await conn.close()
+            raise
 
     async def close(self) -> None:
         if self._conn is not None:
@@ -151,7 +173,9 @@ class Database:
 
     async def pragma(self, name: str) -> str:
         """PRAGMA の値を文字列で返す（テスト・診断用）。"""
-        cursor = await self.conn.execute(f"PRAGMA {name};")
+        if name not in _ALLOWED_PRAGMAS:
+            raise ValueError(f"参照できない PRAGMA です: {name}")
+        cursor = await self.conn.execute(f"PRAGMA {name};")  # noqa: S608 - 許可制の名前のみ
         row = await cursor.fetchone()
         await cursor.close()
         return str(row[0]) if row else ""
@@ -166,6 +190,11 @@ class Database:
 
     @asynccontextmanager
     async def transaction(self) -> AsyncIterator[aiosqlite.Connection]:
+        """生 SQL をまとめて確定／巻き戻す。
+
+        注意: このブロック内で commit() するサービス関数を呼ぶと、その書き込みは
+        ロールバックできない。トランザクション内では commit しない生 SQL だけを使う。
+        """
         conn = self.conn
         try:
             yield conn

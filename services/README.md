@@ -39,11 +39,12 @@
 | `services/antinuke.py` | 監査ログの危険操作判定（大量削除・大量 BAN/Kick・管理者付与）— 純粋関数 | なし | `cogs/antiraid.py` / Web | Discord 非依存 |
 | `services/moderation.py` | 警告・処罰履歴の記録 / 照会、タイムアウト上限クランプ | `punishments` | `cogs/admin.py` / `cogs/antiraid.py` / Web | 履歴は新しい順 |
 | `services/detections.py` | 荒らし検知ログの記録と誤検知解除（`released_at` は一度きり） | `detections` | `cogs/antiraid.py` / Web | 解除 Button の状態 |
-| `services/setup_sessions.py` | `/setup` ウィザードの進行状態（`message.id` キー、JSON ドラフト） | `setup_sessions` | `cogs/setup.py` | 24 時間で掃除（暫定） |
+| `services/setup_sessions.py` | `/setup` ウィザードの進行状態（`message.id` キー、JSON ドラフト） | `setup_sessions` | `cogs/setup.py` | `cog_unload()` 時に最終更新から 24 時間を超えた行を掃除 |
+| `services/lockdown.py` | 緊急ロックダウンの復旧情報（ギルド単位で 1 件、変更前の `@everyone` 送信権限） | `lockdowns` | `cogs/antiraid.py` / Web | パネル送信の成否に依存せず先に永続化 |
 | `services/view_state.py` | 永続 View の状態（`message.id` キー、種別＋JSON） | `view_states` | `cogs/admin.py` / `cogs/antiraid.py` | 確認 Button・検知ログ・パニックパネル |
 | `services/backup.py` | サーバー構成スナップショットの保存・取得 | `backups` | `cogs/admin.py` / `cogs/setup.py` / Web | ペイロードは Cog 側で組み立てる |
 
-## テーブル対応（スキーマ v1・8 テーブル）
+## テーブル対応（スキーマ v2・9 テーブル）
 
 | テーブル | 所有サービス | 用途 |
 | --- | --- | --- |
@@ -55,6 +56,7 @@
 | `setup_sessions` | `services/setup_sessions.py` | `/setup` ウィザードの進行状態 |
 | `view_states` | `services/view_state.py` | 永続 View の状態（`message.id` キー） |
 | `backups` | `services/backup.py` | サーバー構成スナップショット |
+| `lockdowns` | `services/lockdown.py` | 緊急ロックダウンの復旧情報（有効なものはギルドごとに 1 件） |
 
 ---
 
@@ -78,7 +80,7 @@
 | `await schema_version()` | 現在のスキーマバージョン |
 | `await pragma(name)` | PRAGMA の値を文字列で取得 |
 | `await backup_to(path)` | WAL 中の DB を 1 ファイルへ複製 |
-| `transaction()` | `async with db.transaction() as conn:` で明示トランザクション |
+| `transaction()` | `async with db.transaction() as conn:` で明示トランザクション（内部で `commit()` するサービス関数の書き込みは巻き戻せない点に注意） |
 
 ## services/tuning.py — 暫定数値
 
@@ -104,7 +106,7 @@
 
 ## services/heat.py — Heat 計算
 
-- **機能概要**: 検知シグナルの重み付け、時間減衰、合計 Heat から段階（`delete`〜`ban`）を決定する。プリセット倍率とギルド単位の上書きに対応。
+- **機能概要**: 検知シグナルの重み付け、時間減衰、合計 Heat から段階（`delete`〜`ban`）を決定する。プリセット倍率とギルド単位の上書きに対応。しきい値の昇順検証と、初回 BAN の抑止も行う。
 - **利用元**: `cogs/antiraid.py` / Web。
 - **扱うテーブル**: `heat_state`。
 
@@ -118,8 +120,10 @@
 | `decay_heat(heat, elapsed_seconds, per_minute)` | 減衰計算（0 未満にしない） |
 | `stage_for_heat(heat, preset, overrides=None)` | 合計 Heat → `Stage` |
 | `await get_heat(db, guild_id, user_id, ...)` | 現在の Heat（減衰込み） |
-| `await register_violation(db, guild_id, user_id, weight, ...)` | 加算・減衰・保存し、`(合計, Stage)` を返す |
+| `await register_violation(db, guild_id, user_id, weight, ...)` | 加算・減衰・保存し、`(合計, Stage)` を返す（同一ユーザーの加算は直列化） |
 | `await reset_heat(db, guild_id, user_id)` | Heat を削除 |
+| `validate_thresholds(values)` / `sanitize_overrides(overrides)` | しきい値の順序・範囲を検証し、保存済みの不正値を無視 |
+| `effective_stage(stage, prior_stages)` | 初回違反で BAN まで飛ばないよう実効段階を丸める |
 
 ## services/antispam.py — スパムシグナル
 
@@ -131,8 +135,9 @@
 
 | 関数 | 説明 |
 | --- | --- |
-| `detect_signals(content, *, mention_count, everyone, emoji_count)` | 1 メッセージ分の `Signal` 一覧 |
-| `count_emojis(content)` | Unicode / カスタム絵文字の数 |
+| `detect_signals(content, *, mention_count, everyone, emoji_count, own_invite_codes)` | 1 メッセージ分の `Signal` 一覧（自サーバーの招待は除外） |
+| `count_emojis(content)` | Unicode（ZWJ・肌色・国旗・キーキャップを 1 個と数える）/ カスタム絵文字の数 |
+| `extract_invite_codes(content)` / `has_foreign_invite(content, own_codes)` | 招待コードの抽出と他サーバー判定 |
 | `detect_rapid(timestamps, now, *, window, threshold)` | 連投判定 |
 | `detect_similar(recent_contents, content)` | 類似文の連投判定 |
 | `is_similar(a, b, *, ratio)` | 類似度判定 |
@@ -163,10 +168,13 @@
 
 | 関数 | 説明 |
 | --- | --- |
-| `is_dangerous(action)` | 危険操作か |
+| `is_dangerous(action)` | 危険操作か（チャンネル/ロールの削除・作成、BAN/Kick、管理者付与） |
 | `threshold_for(action)` | 操作ごとの閾値 |
 | `is_over_threshold(action, count_in_window)` | 閾値超過か |
+| `recent_count(timestamps, now, window)` / `should_trigger(action, timestamps, now, window)` | 時間窓の回数と発動判定 |
 | `is_admin_grant(before_administrator, after_administrator)` | 管理者権限の新規付与か |
+| `role_update_adds_dangerous_permission(before, after)` | ロール更新で追加された危険権限 |
+| `is_safe_role(permissions)` / `action_result(role_stripped, timed_out)` | 剥奪後に残すロールの判定と、実際の処置結果（成功・部分成功・失敗） |
 
 ## services/moderation.py — 処罰履歴
 
@@ -181,6 +189,7 @@
 | `await record(db, ...)` | 履歴を 1 件記録し ID を返す |
 | `await history_for_user(db, guild_id, user_id, *, limit)` | ユーザー単位の履歴（新しい順） |
 | `await recent(db, guild_id, *, limit)` | ギルド全体の最近の履歴 |
+| `await enforced_actions(db, guild_id, user_id, *, limit)` | 過去に実行した処置の種類（初回 BAN の抑止に使用） |
 | `clamp_timeout_seconds(seconds)` / `clamp_timeout_minutes(minutes)` | 28 日上限にクランプ |
 | `expiry_after(seconds, *, now)` | 有効期限の ISO 文字列 |
 
@@ -211,7 +220,7 @@
 | --- | --- |
 | `await create(db, *, message_id, guild_id, step, draft)` | セッション作成 |
 | `await get(db, message_id)` | セッション取得 |
-| `await update(db, message_id, *, step, draft)` | ステップ更新・ドラフトのマージ |
+| `await update(db, message_id, *, step, draft)` | ステップ更新・ドラフトのマージ（`message.id` 単位で直列化） |
 | `await delete(db, message_id)` | セッション削除 |
 | `await cleanup_old(db, *, hours, now)` | 古いセッションの削除（削除件数を返す） |
 
@@ -227,6 +236,8 @@
 | --- | --- |
 | `await save(db, *, message_id, guild_id, kind, payload)` | 保存（upsert） |
 | `await get(db, message_id)` | 取得 |
+| `await claim(db, message_id, kind, *, status)` | `pending` のときだけ `executing` / `canceled` へ原子的に遷移 |
+| `await release_claim(db, message_id)` | 実行失敗時に `pending` へ戻す |
 | `await delete(db, message_id)` | 削除 |
 | `await latest_by_kind(db, guild_id, kind)` | 指定種別の最新状態（`/panic off` で使用） |
 
@@ -246,8 +257,23 @@
 
 ---
 
+## services/lockdown.py — 緊急ロックダウン
+
+- **機能概要**: 緊急ロックダウンの復旧情報をギルド単位で保存する。チャンネル権限を変える前に「変更前の `@everyone` の `send_messages`」を保存し、解除時はその値だけを戻す。有効なロックダウンはギルドごとに 1 件。
+- **利用元**: `cogs/antiraid.py` / Web。
+- **扱うテーブル**: `lockdowns`。
+
+### 公開関数
+
+| 関数 | 説明 |
+| --- | --- |
+| `await begin(db, guild_id, previous)` | ロックダウンを開始（すでに有効なら `None`） |
+| `await get_active(db, guild_id)` | 有効なロックダウンを取得 |
+| `await set_panel_message(db, guild_id, message_id)` | 解除パネルのメッセージ ID を記録 |
+| `await finish(db, guild_id, *, remaining)` | 復元結果を保存（失敗分が残れば有効なまま保持） |
+
 ## 命名・衝突防止メモ
 
-- テーブル名・カラム名は機能名で一意にする。スキーマ変更は `Database.MIGRATIONS` にバージョンを追記し、既存 DB の移行手順を PR に書く。
+- テーブル名・カラム名は機能名で一意にする。スキーマ変更は `services/database.py` のモジュール変数 `MIGRATIONS` にバージョンを追記し、既存 DB の移行手順を PR に書く。
 - 同じテーブルを複数のサービスから直接触らない。所有するサービスを 1 つ決め、他はそのサービス経由で読み書きする。
 - `services/` に `discord` を import しない（Web ダッシュボードと共有するため）。`tests/test_structure.py` が機械的に検査する。

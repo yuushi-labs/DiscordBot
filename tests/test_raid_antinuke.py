@@ -35,3 +35,25 @@ def test_antinuke_classification():
     assert antinuke.threshold_for("unknown") is None
     assert antinuke.is_admin_grant(False, True) is True
     assert antinuke.is_admin_grant(True, True) is False
+
+
+def test_antinuke_create_thresholds_and_role_update():
+    assert antinuke.is_dangerous("channel_create") is True
+    assert antinuke.is_dangerous("role_create") is True
+    assert antinuke.is_over_threshold("channel_create", 3) is True
+    assert antinuke.is_over_threshold("role_create", 3) is True
+    assert antinuke.recent_count([100.0, 95.0, 80.0], 100.0, 10) == 2
+    assert antinuke.should_trigger("channel_delete", [100.0, 99.0, 98.0], 100.0, 10) == (True, 3)
+
+    before = {"administrator": False, "manage_roles": False}
+    after = {"administrator": True, "manage_roles": True}
+    assert antinuke.role_update_adds_dangerous_permission(before, after) == "administrator"
+    assert antinuke.role_update_adds_dangerous_permission(after, after) is None
+
+
+def test_antinuke_action_result_and_safe_role():
+    assert antinuke.action_result(role_stripped=True, timed_out=True) == "role_strip"
+    assert antinuke.action_result(role_stripped=True, timed_out=False) == "role_strip_partial"
+    assert antinuke.action_result(role_stripped=False, timed_out=False) == "failed"
+    assert antinuke.is_safe_role({"administrator": False, "kick_members": False}) is True
+    assert antinuke.is_safe_role({"administrator": False, "kick_members": True}) is False

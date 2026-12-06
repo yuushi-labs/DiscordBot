@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import logging
+import math
 from typing import TYPE_CHECKING, Any
 
 import discord
@@ -174,16 +175,36 @@ async def _get_or_create_session(interaction: discord.Interaction, bot: DiscordB
 
 
 async def _apply_draft(bot: DiscordBot, guild_id: int, draft: dict[str, Any]) -> GuildSettings:
-    return await update_settings(
-        bot.db,
-        guild_id,
-        preset=draft.get("preset") or tuning.DEFAULT_PRESET,
-        dry_run=bool(draft.get("dry_run", tuning.DEFAULT_DRY_RUN)),
-        log_channel_id=draft.get("log_channel_id"),
-        admin_role_ids=list(draft.get("admin_role_ids") or []),
-        exempt_role_ids=list(draft.get("exempt_role_ids") or []),
-        quarantine_role_id=draft.get("quarantine_role_id"),
-    )
+    """下書きのうち、現在の設定から変わった項目だけを保存する。
+
+    下書きに含まれる未変更の値で最新設定を上書きしない（他の操作の変更を守る）。
+    """
+    current = await get_settings(bot.db, guild_id)
+    changes: dict[str, Any] = {}
+    if "preset" in draft and draft["preset"] and draft["preset"] != current.preset:
+        changes["preset"] = draft["preset"]
+    if "dry_run" in draft and bool(draft["dry_run"]) != current.dry_run:
+        changes["dry_run"] = bool(draft["dry_run"])
+    if "log_channel_id" in draft and draft["log_channel_id"] != current.log_channel_id:
+        changes["log_channel_id"] = draft["log_channel_id"]
+    if "admin_role_ids" in draft and list(draft["admin_role_ids"] or []) != current.admin_role_ids:
+        changes["admin_role_ids"] = list(draft["admin_role_ids"] or [])
+    if "exempt_role_ids" in draft and list(draft["exempt_role_ids"] or []) != current.exempt_role_ids:
+        changes["exempt_role_ids"] = list(draft["exempt_role_ids"] or [])
+    if "quarantine_role_id" in draft and draft["quarantine_role_id"] != current.quarantine_role_id:
+        changes["quarantine_role_id"] = draft["quarantine_role_id"]
+    if not changes:
+        return current
+    return await update_settings(bot.db, guild_id, **changes)
+
+
+async def _show_dashboard(interaction: discord.Interaction, bot: DiscordBot, session) -> None:
+    """ダッシュボードからの項目編集を保存し、ダッシュボードへ戻る。"""
+    draft = dict(session.draft)
+    draft.pop("edit_mode", None)
+    settings = await _apply_draft(bot, interaction.guild.id, draft)
+    await setup_sessions.delete(bot.db, session.message_id)
+    await interaction.response.edit_message(embed=dashboard_embed(settings), view=DashboardView(bot))
 
 
 # --------------------------------------------------------------------------- #
@@ -259,6 +280,9 @@ class Step1View(discord.ui.View):
                 ephemeral=True,
             )
             return
+        if session.draft.get("edit_mode"):
+            await _show_dashboard(interaction, self.bot, session)
+            return
         session = await setup_sessions.update(self.bot.db, session.message_id, step="log")
         draft = session.draft if session else {}
         await interaction.response.edit_message(embed=step2_embed(draft), view=Step2View(self.bot))
@@ -317,6 +341,8 @@ class Step2View(discord.ui.View):
         session = await _load_session(interaction, self.bot)
         if session is None:
             return
+        # Discord API の作成処理の前に応答を defer する（3 秒タイムアウト対策）。
+        await interaction.response.defer()
         guild = interaction.guild
         existing = discord.utils.get(guild.text_channels, name=tuning.MOD_LOG_CHANNEL_NAME)
         if existing is not None:
@@ -329,7 +355,7 @@ class Step2View(discord.ui.View):
             channel = await guild.create_text_channel(tuning.MOD_LOG_CHANNEL_NAME, overwrites=overwrites)
         session = await setup_sessions.update(self.bot.db, session.message_id, draft={"log_channel_id": channel.id})
         draft = session.draft if session else {}
-        await interaction.response.edit_message(embed=step2_embed(draft), view=Step2View(self.bot))
+        await interaction.edit_original_response(embed=step2_embed(draft), view=Step2View(self.bot))
 
     @discord.ui.button(label="◀ 戻る", style=discord.ButtonStyle.secondary, custom_id="setup:log:back", row=2)
     async def back(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
@@ -356,6 +382,9 @@ class Step2View(discord.ui.View):
                 embed=error_embed("ログチャンネルを選んでください", "セレクトか自動作成ボタンで設定してください。"),
                 ephemeral=True,
             )
+            return
+        if session.draft.get("edit_mode"):
+            await _show_dashboard(interaction, self.bot, session)
             return
         session = await setup_sessions.update(self.bot.db, session.message_id, step="roles")
         draft = session.draft if session else {}
@@ -434,6 +463,9 @@ class Step3View(discord.ui.View):
                 ephemeral=True,
             )
             return
+        if session.draft.get("edit_mode"):
+            await _show_dashboard(interaction, self.bot, session)
+            return
         session = await setup_sessions.update(self.bot.db, session.message_id, step="quarantine")
         draft = session.draft if session else {}
         await interaction.response.edit_message(embed=step4_embed(draft), view=Step4View(self.bot))
@@ -479,6 +511,8 @@ class Step4View(discord.ui.View):
         session = await _load_session(interaction, self.bot)
         if session is None:
             return
+        # Discord API の作成処理の前に応答を defer する。
+        await interaction.response.defer()
         guild = interaction.guild
         existing = discord.utils.get(guild.roles, name=tuning.QUARANTINE_ROLE_NAME)
         if existing is not None:
@@ -491,7 +525,7 @@ class Step4View(discord.ui.View):
             )
         session = await setup_sessions.update(self.bot.db, session.message_id, draft={"quarantine_role_id": role.id})
         draft = session.draft if session else {}
-        await interaction.response.edit_message(embed=step4_embed(draft), view=Step4View(self.bot))
+        await interaction.edit_original_response(embed=step4_embed(draft), view=Step4View(self.bot))
 
     @discord.ui.button(label="◀ 戻る", style=discord.ButtonStyle.secondary, custom_id="setup:quarantine:back", row=2)
     async def back(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
@@ -521,6 +555,7 @@ class Step4View(discord.ui.View):
         if session is None:
             return
         draft = dict(session.draft)
+        draft.pop("edit_mode", None)
         if clear_quarantine:
             draft["quarantine_role_id"] = None
         settings = await _apply_draft(self.bot, interaction.guild.id, draft)
@@ -572,9 +607,12 @@ class NumbersModal(discord.ui.Modal, title="数値詳細（暫定値の上書き
             thresholds = [float(part) for part in str(self.threshold_input.value).split(",")]
             if len(weights) != len(_WEIGHT_KEYS) or len(thresholds) != len(_THRESHOLD_KEYS):
                 raise ValueError("個数が一致しません")
-        except ValueError:
+            for value in (decay, *weights, *thresholds):
+                if not math.isfinite(value) or value < 0:
+                    raise ValueError("0 以上の有限の数値にしてください")
+        except ValueError as exc:
             await interaction.response.send_message(
-                embed=error_embed("数値の形式が正しくありません", "カンマ区切りの数値で入力してください。"),
+                embed=error_embed("数値の形式が正しくありません", f"{exc}\nカンマ区切りの数値で入力してください。"),
                 ephemeral=True,
             )
             return
@@ -583,7 +621,15 @@ class NumbersModal(discord.ui.Modal, title="数値詳細（暫定値の上書き
             "weights": dict(zip(_WEIGHT_KEYS, weights, strict=True)),
             "thresholds": dict(zip(_THRESHOLD_KEYS, thresholds, strict=True)),
         }
-        settings = await update_settings(self.bot.db, interaction.guild.id, overrides=overrides)
+        try:
+            settings = await update_settings(self.bot.db, interaction.guild.id, overrides=overrides)
+        except ValueError as exc:
+            # 不正値（しきい値の順序など）は保存せず、既存設定を維持する。
+            await interaction.response.send_message(
+                embed=error_embed("数値を保存できませんでした", f"{exc}\n既存の設定は変更していません。"),
+                ephemeral=True,
+            )
+            return
         await interaction.response.edit_message(embed=dashboard_embed(settings), view=DashboardView(self.bot))
 
 
@@ -655,6 +701,7 @@ class DashboardView(discord.ui.View):
         settings = await get_settings(self.bot.db, interaction.guild.id)
         draft = _draft_from_settings(settings)
         draft["preset"] = None
+        draft["edit_mode"] = False
         session = await _get_or_create_session(interaction, self.bot)
         await setup_sessions.update(self.bot.db, session.message_id, step="preset", draft=draft)
         await interaction.response.edit_message(embed=step1_embed(draft), view=Step1View(self.bot, preset=None))
@@ -664,7 +711,7 @@ class DashboardView(discord.ui.View):
             return
         settings = await get_settings(self.bot.db, interaction.guild.id)
         session = await _get_or_create_session(interaction, self.bot)
-        draft = {**_draft_from_settings(settings), **session.draft}
+        draft = {**_draft_from_settings(settings), **session.draft, "edit_mode": True}
         session = await setup_sessions.update(self.bot.db, session.message_id, step=step, draft=draft)
         draft = session.draft if session else draft
         if step == "preset":
@@ -684,15 +731,24 @@ class DashboardView(discord.ui.View):
 class Setup(commands.Cog):
     def __init__(self, bot: DiscordBot) -> None:
         self.bot = bot
+        self._views: list[discord.ui.View] = []
 
     async def cog_load(self) -> None:
-        self.bot.add_view(Step1View(self.bot))
-        self.bot.add_view(Step2View(self.bot))
-        self.bot.add_view(Step3View(self.bot))
-        self.bot.add_view(Step4View(self.bot))
-        self.bot.add_view(DashboardView(self.bot))
+        self._views = [
+            Step1View(self.bot),
+            Step2View(self.bot),
+            Step3View(self.bot),
+            Step4View(self.bot),
+            DashboardView(self.bot),
+        ]
+        for view in self._views:
+            self.bot.add_view(view)
 
     async def cog_unload(self) -> None:
+        # DB の接続状態にかかわらず、既存ボタンから操作できないよう View を止める。
+        for view in self._views:
+            view.stop()
+        self._views.clear()
         if not self.bot.db.connected:
             return
         try:
@@ -712,10 +768,12 @@ class Setup(commands.Cog):
             return
 
         draft: dict[str, Any] = {"dry_run": tuning.DEFAULT_DRY_RUN, "preset": None}
-        message = await ctx.send(embed=step1_embed(draft), view=Step1View(self.bot, preset=None))
+        # 先に View なしで送信し、セッションを保存してから操作を有効にする。
+        message = await ctx.send(embed=step1_embed(draft))
         await setup_sessions.create(
             self.bot.db, message_id=message.id, guild_id=ctx.guild.id, step="preset", draft=draft
         )
+        await message.edit(view=Step1View(self.bot, preset=None))
 
 
 async def setup(bot: DiscordBot) -> None:

@@ -8,10 +8,22 @@ from difflib import SequenceMatcher
 
 from services import tuning
 
-_INVITE_RE = re.compile(r"(?:discord\.gg|discord(?:app)?\.com/invite|discord\.me)/[A-Za-z0-9-]+", re.IGNORECASE)
+_INVITE_RE = re.compile(r"(?:discord\.gg|discord(?:app)?\.com/invite|discord\.me)/([A-Za-z0-9-]+)", re.IGNORECASE)
 _URL_RE = re.compile(r"https?://\S+", re.IGNORECASE)
 _CUSTOM_EMOJI_RE = re.compile(r"<a?:[A-Za-z0-9_]+:\d+>")
-_UNICODE_EMOJI_RE = re.compile("[\U0001f300-\U0001faff\u2600-\u27bf\u2b00-\u2bff\ufe0f]")
+
+# 表示上の 1 個として数える絵文字の単位。
+# 単一コードポイントだけでなく、異体字セレクター（VS16）・肌色修飾子・ZWJ でつながる
+# 複合絵文字（👨‍👩‍👧‍👦 など）・国旗（地域指標のペア）・キーキャップ（1️⃣）を 1 個とみなす。
+_EMOJI_BASE = (
+    r"(?:[\U0001f300-\U0001faff\u2600-\u27bf\u2b00-\u2bff]"
+    r"|[0-9#*]\ufe0f?\u20e3"
+    r"|[\U0001f1e6-\U0001f1ff]{2})"
+)
+_UNICODE_EMOJI_RE = re.compile(
+    rf"{_EMOJI_BASE}(?:\ufe0f)?(?:[\U0001f3fb-\U0001f3ff])?"
+    rf"(?:\u200d{_EMOJI_BASE}(?:\ufe0f)?(?:[\U0001f3fb-\U0001f3ff])?)*"
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -21,7 +33,22 @@ class Signal:
 
 
 def count_emojis(content: str) -> int:
+    """カスタム絵文字と Unicode 絵文字を、表示上の個数で数える。"""
     return len(_CUSTOM_EMOJI_RE.findall(content)) + len(_UNICODE_EMOJI_RE.findall(content))
+
+
+def extract_invite_codes(content: str) -> list[str]:
+    """メッセージ内の Discord 招待コードを返す。"""
+    return _INVITE_RE.findall(content)
+
+
+def has_foreign_invite(content: str, own_codes: set[str] | None = None) -> bool:
+    """他サーバーへの招待が含まれるか（自サーバーの招待は対象外）。"""
+    codes = extract_invite_codes(content)
+    if not codes:
+        return False
+    own = {code.lower() for code in (own_codes or set())}
+    return any(code.lower() not in own for code in codes)
 
 
 def detect_signals(
@@ -30,12 +57,13 @@ def detect_signals(
     mention_count: int = 0,
     everyone: bool = False,
     emoji_count: int | None = None,
+    own_invite_codes: set[str] | None = None,
 ) -> list[Signal]:
     """1 メッセージ分のシグナル（連投・類似は履歴が必要なのでここでは扱わない）。"""
     signals: list[Signal] = []
-    if _INVITE_RE.search(content):
+    if has_foreign_invite(content, own_invite_codes):
         signals.append(Signal("invite", "招待リンク"))
-    elif _URL_RE.search(content):
+    elif not extract_invite_codes(content) and _URL_RE.search(content):
         signals.append(Signal("link", "リンク"))
 
     if everyone:

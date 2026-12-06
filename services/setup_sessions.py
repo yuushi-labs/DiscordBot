@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
@@ -9,6 +10,9 @@ from typing import Any
 
 from services import tuning
 from services.database import Database
+
+# 同じ `message.id` への並行操作で、片方の変更が消えないよう直列化する。
+_UPDATE_LOCK = asyncio.Lock()
 
 
 @dataclass(slots=True)
@@ -67,17 +71,25 @@ async def update(
     step: str | None = None,
     draft: dict[str, Any] | None = None,
 ) -> SetupSession | None:
-    session = await get(db, message_id)
-    if session is None:
-        return None
-    new_step = step if step is not None else session.step
-    new_draft = {**session.draft, **draft} if draft is not None else session.draft
-    await db.conn.execute(
-        "UPDATE setup_sessions SET step = ?, draft = ?, updated_at = ? WHERE message_id = ?",
-        (new_step, json.dumps(new_draft, ensure_ascii=False), _now(), message_id),
-    )
-    await db.conn.commit()
-    return SetupSession(message_id, session.guild_id, new_step, new_draft, _now())
+    async with _UPDATE_LOCK:
+        await db.conn.execute("BEGIN IMMEDIATE")
+        try:
+            session = await get(db, message_id)
+            if session is None:
+                await db.conn.rollback()
+                return None
+            new_step = step if step is not None else session.step
+            new_draft = {**session.draft, **draft} if draft is not None else session.draft
+            updated_at = _now()
+            await db.conn.execute(
+                "UPDATE setup_sessions SET step = ?, draft = ?, updated_at = ? WHERE message_id = ?",
+                (new_step, json.dumps(new_draft, ensure_ascii=False), updated_at, message_id),
+            )
+            await db.conn.commit()
+        except BaseException:
+            await db.conn.rollback()
+            raise
+    return SetupSession(message_id, session.guild_id, new_step, new_draft, updated_at)
 
 
 async def delete(db: Database, message_id: int) -> None:
@@ -86,7 +98,10 @@ async def delete(db: Database, message_id: int) -> None:
 
 
 async def cleanup_old(db: Database, *, hours: int | None = None, now: datetime | None = None) -> int:
-    """指定時間より古いセッションを削除し、削除件数を返す。"""
+    """最終更新が指定時間より古いセッションを削除し、削除件数を返す。
+
+    定期削除の仕組みではなく、`cogs/setup.py` の `cog_unload()` から呼ばれる。
+    """
     hours = tuning.SETUP_SESSION_TTL_HOURS if hours is None else hours
     cutoff = ((now or datetime.now(UTC)) - timedelta(hours=hours)).isoformat()
     cursor = await db.conn.execute("DELETE FROM setup_sessions WHERE updated_at < ?", (cutoff,))

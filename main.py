@@ -35,8 +35,11 @@ def command_error_embed(error: commands.CommandError) -> discord.Embed:
         return error_embed("権限がありません", "このコマンドを実行する権限がありません。")
     if isinstance(error, commands.MemberNotFound):
         return error_embed("メンバーが見つかりません", "対象のメンバーを指定し直してください。")
-    if isinstance(error, (commands.MissingRequiredArgument, commands.BadArgument)):
-        return error_embed("引数が正しくありません", f"詳細: `{error}`")
+    if isinstance(error, commands.MissingRequiredArgument):
+        return error_embed("引数が足りません", f"`{error.param.name}` を指定してください。")
+    if isinstance(error, commands.BadArgument):
+        # 例外全文（内部の型名など）は出さず、固定の案内にする。
+        return error_embed("引数が正しくありません", "指定した値の形式や対象を確認して、もう一度実行してください。")
     if isinstance(error, commands.CommandOnCooldown):
         return error_embed("少し待ってください", f"あと {error.retry_after:.1f} 秒で再実行できます。")
     if isinstance(error, commands.CommandInvokeError):

@@ -13,6 +13,7 @@ EXPECTED_TABLES = {
     "setup_sessions",
     "view_states",
     "backups",
+    "lockdowns",
 }
 
 
@@ -29,14 +30,19 @@ async def test_foreign_keys(db):
 
 
 async def test_schema_version(db):
-    assert await db.schema_version() == 1
+    assert await db.schema_version() == 2
 
 
-async def test_eight_tables_created(db):
+async def test_nine_tables_created(db):
     cursor = await db.conn.execute("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'")
     tables = {row["name"] for row in await cursor.fetchall()}
     await cursor.close()
     assert tables == EXPECTED_TABLES
+
+
+async def test_pragma_name_is_allowlisted(db):
+    with pytest.raises(ValueError):
+        await db.pragma("journal_mode; DROP TABLE guild_settings")
 
 
 async def test_transaction_rollback(db):

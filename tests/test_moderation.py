@@ -37,3 +37,10 @@ def test_timeout_clamp_to_28_days():
 def test_expiry_after_is_future():
     expires = datetime.fromisoformat(moderation.expiry_after(60))
     assert expires > datetime.fromisoformat(moderation.expiry_after(0))
+
+
+async def test_enforced_actions(db):
+    await moderation.record(db, guild_id=1, user_id=2, moderator_id=None, action=moderation.ACTION_WARN)
+    await moderation.record(db, guild_id=1, user_id=2, moderator_id=None, action=moderation.ACTION_TIMEOUT)
+    assert await moderation.enforced_actions(db, 1, 2) == {"warn", "timeout"}
+    assert await moderation.enforced_actions(db, 1, 3) == set()
