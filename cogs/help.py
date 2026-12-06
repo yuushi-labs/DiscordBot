@@ -238,11 +238,26 @@ class HelpView(discord.ui.View):
             view=build_help_view(self.bot, self.page),
         )
 
+    def _page_from_message(self, interaction: discord.Interaction) -> int:
+        """いま表示されているページをメッセージの Embed から求める。
+
+        再起動後は登録済みの永続 View（初期ページ 0）が押下を処理するため、
+        View の属性ではなく表示中の Embed を見て前後ページを決める。
+        """
+        message = getattr(interaction, "message", None)
+        embeds = getattr(message, "embeds", None) or []
+        if embeds:
+            title = getattr(embeds[0], "title", "") or ""
+            for index, genre in enumerate(GENRES):
+                if genre.label in title:
+                    return index
+        return self.page
+
     async def previous_page(self, interaction: discord.Interaction) -> None:
-        await self._show(interaction, self.page - 1)
+        await self._show(interaction, self._page_from_message(interaction) - 1)
 
     async def next_page(self, interaction: discord.Interaction) -> None:
-        await self._show(interaction, self.page + 1)
+        await self._show(interaction, self._page_from_message(interaction) + 1)
 
     async def home_page(self, interaction: discord.Interaction) -> None:
         await self._show(interaction, 0)

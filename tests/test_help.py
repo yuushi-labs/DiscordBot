@@ -42,3 +42,20 @@ def test_help_view_has_expected_children(bot):
     ids = {child.custom_id for child in view.children if getattr(child, "custom_id", None)}
     assert ids == {"help:page:prev", "help:page:home", "help:page:next", "help:genre:select"}
     assert view.timeout is None
+
+
+async def test_paging_uses_the_message_page_after_restart(bot, monkeypatch):
+    """永続 View の初期ページ（0）ではなく、表示中の Embed から前後を決める。"""
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock, MagicMock
+
+    tools_embed = help_cog.build_genre_embed(bot, help_cog.GENRE_BY_KEY["tools"])
+    interaction = MagicMock()
+    interaction.message = SimpleNamespace(embeds=[tools_embed])
+    interaction.response = SimpleNamespace(edit_message=AsyncMock())
+
+    view = help_cog.HelpView(bot, 0)  # 再起動直後の登録済み View を想定
+    await view.next_page(interaction)
+
+    edited = interaction.response.edit_message.await_args.kwargs["embed"]
+    assert "情報・統計" in edited.title
