@@ -76,3 +76,45 @@ async def test_backup_to_creates_consistent_copy(db, tmp_path):
     with sqlite3.connect(path) as conn:
         count = conn.execute("SELECT COUNT(*) FROM guild_settings").fetchone()[0]
     assert count == 1
+
+
+async def test_migrate_from_v2_keeps_existing_data(tmp_path):
+    """第 1 弾の v2 DB を開いたとき、既存行を保ったまま v3 へ移行する。"""
+    from services.database import Database
+
+    database = Database(tmp_path / "old.db")
+    await database.connect()
+    await database.conn.execute("INSERT INTO guild_settings (guild_id, updated_at) VALUES (42, 'x')")
+    v3_tables = {
+        "rolepanel_panels",
+        "welcome_settings",
+        "ticket_panels",
+        "tickets",
+        "polls",
+        "poll_votes",
+        "reminders",
+        "tags",
+        "afk_states",
+        "giveaways",
+        "giveaway_entries",
+    }
+    for table in v3_tables:
+        await database.conn.execute(f"DROP TABLE {table}")
+    await database.conn.execute("DELETE FROM schema_version")
+    await database.conn.execute("INSERT INTO schema_version (version) VALUES (2)")
+    await database.conn.commit()
+
+    await database.migrate()
+
+    assert await database.schema_version() == 3
+    assert (await database.pragma("journal_mode")).lower() == "wal"
+    cursor = await database.conn.execute("SELECT COUNT(*) AS n FROM guild_settings")
+    row = await cursor.fetchone()
+    await cursor.close()
+    assert row["n"] == 1
+    cursor = await database.conn.execute(
+        "SELECT name FROM sqlite_master WHERE type='table' AND name='giveaway_entries'"
+    )
+    assert await cursor.fetchone() is not None
+    await cursor.close()
+    await database.close()
