@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import functools
 import logging
 from datetime import datetime, timedelta
 from typing import TYPE_CHECKING
@@ -226,12 +227,28 @@ async def _fail(bot: DiscordBot, interaction: discord.Interaction, kind: str, em
     """
     released = False
     if interaction.message is not None:
-        view_state.unmark_active(bot.db, interaction.message.id)
+        # 先に pending へ戻してから active を外す（外した直後に recover_interrupted が
+        # 中断扱いにしても、状態が executing のまま残ることがないように）。
         released = await view_state.release_claim(bot.db, interaction.message.id)
+        view_state.unmark_active(bot.db, interaction.message.id)
     try:
         await interaction.edit_original_response(embed=embed, view=_view_for_kind(bot, kind) if released else None)
     except discord.HTTPException:
         logger.warning("確認メッセージの更新に失敗しました")
+
+
+def _tracks_execution(handler):
+    """処置の実行中であることを記録し、例外で終わっても必ず解除する（active_claims の取り残し防止）。"""
+
+    @functools.wraps(handler)
+    async def wrapper(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        try:
+            await handler(self, interaction, button)
+        finally:
+            if interaction.message is not None:
+                view_state.unmark_active(self.bot.db, interaction.message.id)
+
+    return wrapper
 
 
 # --------------------------------------------------------------------------- #
@@ -243,6 +260,7 @@ class BanConfirmView(discord.ui.View):
         self.bot = bot
 
     @discord.ui.button(label="BAN を実行", style=discord.ButtonStyle.danger, custom_id="admin:ban:execute")
+    @_tracks_execution
     async def execute(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
         if not await ensure_action(interaction, "ban_members", action_label="BAN"):
             return
@@ -310,6 +328,7 @@ class KickConfirmView(discord.ui.View):
         self.bot = bot
 
     @discord.ui.button(label="キックを実行", style=discord.ButtonStyle.danger, custom_id="admin:kick:execute")
+    @_tracks_execution
     async def execute(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
         if not await ensure_action(interaction, "kick_members", action_label="キック"):
             return
@@ -378,6 +397,7 @@ class PurgeConfirmView(discord.ui.View):
         self.bot = bot
 
     @discord.ui.button(label="削除を実行", style=discord.ButtonStyle.danger, custom_id="admin:purge:execute")
+    @_tracks_execution
     async def execute(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
         if not await ensure_action(interaction, "manage_messages", action_label="一括削除"):
             return
@@ -456,8 +476,8 @@ class PurgeConfirmView(discord.ui.View):
         description = f"{total} 件を削除しました。"
         if truncated:
             description += (
-                f"\n履歴の検索上限（{tuning.PURGE_SCAN_LIMIT} 件）に達したため、"
-                "指定件数に届く前に終了しました。必要ならもう一度実行してください。"
+                f"\n確認メッセージから遡って {tuning.PURGE_SCAN_LIMIT} 件を検索した範囲には"
+                "対象がこれ以上ありませんでした。それより古い投稿はこのコマンドの対象外です。"
             )
         await _finish(self.bot, interaction, success_embed("一括削除しました", description))
 
@@ -485,6 +505,7 @@ class LockConfirmView(discord.ui.View):
         self.bot = bot
 
     @discord.ui.button(label="ロックを実行", style=discord.ButtonStyle.danger, custom_id="admin:lock:execute")
+    @_tracks_execution
     async def execute(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
         if not await ensure_action(interaction, "manage_channels", action_label="ロック"):
             return
