@@ -7,6 +7,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -137,8 +138,13 @@ def create_app(
     *,
     settings: WebSettings | None = None,
     oauth_client: OAuthClient | None = None,
+    ready_event: asyncio.Event | None = None,
 ) -> FastAPI:
-    """ダッシュボードの FastAPI アプリを組み立てる（DB 接続は lifespan で行う）。"""
+    """ダッシュボードの FastAPI アプリを組み立てる（DB 接続は lifespan で行う）。
+
+    `ready_event` を渡すと、Bot 側の DB 準備（マイグレーション完了）を待ってから
+    接続する。Bot と Web が同時に起動してマイグレーションが競合するのを防ぐ。
+    """
     web_settings = settings or load_web_settings()
     secret = web_settings.resolved_session_secret()
     oauth = oauth_client or DiscordOAuthClient(
@@ -149,6 +155,9 @@ def create_app(
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
+        if ready_event is not None and not ready_event.is_set():
+            logger.info("Bot の DB 準備（マイグレーション）を待っています…")
+            await ready_event.wait()
         db = Database(web_settings.db_path)
         await db.connect()
         app.state.db = db

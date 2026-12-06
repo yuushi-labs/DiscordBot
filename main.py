@@ -100,14 +100,18 @@ def bridge_snapshot(bot: commands.Bot) -> dict[str, Any]:
     }
 
 
-def build_web_server(web_settings: WebSettings) -> uvicorn.Server | None:
+def build_web_server(
+    web_settings: WebSettings,
+    *,
+    ready_event: asyncio.Event | None = None,
+) -> uvicorn.Server | None:
     """`WEB_ENABLED=false` なら `None`。テストからも組み立てを確認できるよう関数に切り出す。"""
     if not web_settings.enabled:
         return None
     from web.app import create_app
 
     config = uvicorn.Config(
-        create_app(settings=web_settings),
+        create_app(settings=web_settings, ready_event=ready_event),
         host=web_settings.host,
         port=web_settings.port,
         log_level="warning",
@@ -130,10 +134,13 @@ class DiscordBot(commands.Bot):
         )
         self.settings = settings
         self.db = db
+        # Web ダッシュボードが同じ DB に接続する前に、マイグレーション完了を伝える。
+        self.db_ready = asyncio.Event()
 
     async def setup_hook(self) -> None:
         self.tree.on_error = self.on_tree_error
         await self.db.connect()
+        self.db_ready.set()
         for extension in INITIAL_COGS:
             await self.load_extension(extension)
             logger.info("Cog をロードしました: %s", extension)
@@ -240,7 +247,7 @@ class DiscordBot(commands.Bot):
 
 async def run_bot_and_web(bot: DiscordBot, settings: Settings) -> None:
     """Bot と Web ダッシュボードを同じイベントループで並行起動する。"""
-    web_server = build_web_server(WebSettings.from_settings(settings))
+    web_server = build_web_server(WebSettings.from_settings(settings), ready_event=bot.db_ready)
     tasks_set: set[asyncio.Task[Any]] = {asyncio.create_task(bot.start(settings.token), name="discord-bot")}
     if web_server is not None:
         tasks_set.add(asyncio.create_task(web_server.serve(), name="web-dashboard"))

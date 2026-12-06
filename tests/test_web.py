@@ -353,20 +353,24 @@ async def test_run_bot_and_web_starts_both(monkeypatch):
     started: list[str] = []
 
     class FakeBot:
+        def __init__(self) -> None:
+            self.db_ready = asyncio.Event()
+
         async def start(self, token: str) -> None:
             assert token == "dummy"
+            self.db_ready.set()
             started.append("bot")
 
     class FakeServer:
         async def serve(self) -> None:
             started.append("web")
 
-    monkeypatch.setattr(main_module, "build_web_server", lambda settings: FakeServer())
+    monkeypatch.setattr(main_module, "build_web_server", lambda settings, **kwargs: FakeServer())
     settings = Settings(token="dummy", db_path=Path("unused.db"))
     await main_module.run_bot_and_web(FakeBot(), settings)
     assert started == ["bot", "web"] or sorted(started) == ["bot", "web"]
 
     started.clear()
-    monkeypatch.setattr(main_module, "build_web_server", lambda settings: None)
+    monkeypatch.setattr(main_module, "build_web_server", lambda settings, **kwargs: None)
     await main_module.run_bot_and_web(FakeBot(), settings)
     assert started == ["bot"]
