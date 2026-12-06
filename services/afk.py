@@ -51,7 +51,7 @@ async def set_afk(db: Database, guild_id: int, user_id: int, reason: str | None 
         since=_now(),
         mention_count=0,
     )
-    await db.conn.execute(
+    await db.write(
         """
         INSERT INTO afk_states (guild_id, user_id, reason, since, mention_count)
         VALUES (?, ?, ?, ?, 0)
@@ -62,7 +62,6 @@ async def set_afk(db: Database, guild_id: int, user_id: int, reason: str | None 
         """,
         (state.guild_id, state.user_id, state.reason, state.since),
     )
-    await db.conn.commit()
     return state
 
 
@@ -81,27 +80,26 @@ async def clear_afk(db: Database, guild_id: int, user_id: int) -> AfkState | Non
     state = await get_afk(db, guild_id, user_id)
     if state is None:
         return None
-    await db.conn.execute(
+    await db.write(
         "DELETE FROM afk_states WHERE guild_id = ? AND user_id = ?",
         (int(guild_id), int(user_id)),
     )
-    await db.conn.commit()
     return state
 
 
 async def increment_mention(db: Database, guild_id: int, user_id: int) -> int:
     """離席中のメンション件数を 1 増やし、増加後の件数を返す（登録が無ければ 0）。"""
-    cursor = await db.conn.execute(
-        """
-        UPDATE afk_states SET mention_count = mention_count + 1
-        WHERE guild_id = ? AND user_id = ?
-        RETURNING mention_count
-        """,
-        (int(guild_id), int(user_id)),
-    )
-    row = await cursor.fetchone()
-    await cursor.close()
-    await db.conn.commit()
+    async with db.transaction() as conn:
+        cursor = await conn.execute(
+            """
+            UPDATE afk_states SET mention_count = mention_count + 1
+            WHERE guild_id = ? AND user_id = ?
+            RETURNING mention_count
+            """,
+            (int(guild_id), int(user_id)),
+        )
+        row = await cursor.fetchone()
+        await cursor.close()
     return int(row["mention_count"]) if row else 0
 
 

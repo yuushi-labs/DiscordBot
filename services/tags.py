@@ -94,27 +94,27 @@ async def get_tag(db: Database, guild_id: int, name: str) -> Tag | None:
 async def set_tag(db: Database, *, guild_id: int, name: str, content: str, author_id: int) -> Tag:
     tag_name = clean_name(name)
     tag_content = clean_content(content)
-    existing = await get_tag(db, guild_id, tag_name)
-    if existing is None:
-        cursor = await db.conn.execute("SELECT COUNT(*) AS total FROM tags WHERE guild_id = ?", (int(guild_id),))
-        row = await cursor.fetchone()
-        await cursor.close()
-        if row is not None and int(row["total"]) >= MAX_TAGS_PER_GUILD:
-            raise ValueError(f"タグはサーバーごとに {MAX_TAGS_PER_GUILD} 個までです。")
     now = _now()
-    created = existing.created_at if existing else now
-    await db.conn.execute(
-        """
-        INSERT INTO tags (guild_id, name, content, author_id, uses, created_at, updated_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?)
-        ON CONFLICT(guild_id, name) DO UPDATE SET
-            content = excluded.content,
-            author_id = excluded.author_id,
-            updated_at = excluded.updated_at
-        """,
-        (int(guild_id), tag_name, tag_content, int(author_id), existing.uses if existing else 0, created, now),
-    )
-    await db.conn.commit()
+    async with db.transaction() as conn:
+        existing = await get_tag(db, guild_id, tag_name)
+        if existing is None:
+            cursor = await conn.execute("SELECT COUNT(*) AS total FROM tags WHERE guild_id = ?", (int(guild_id),))
+            row = await cursor.fetchone()
+            await cursor.close()
+            if row is not None and int(row["total"]) >= MAX_TAGS_PER_GUILD:
+                raise ValueError(f"タグはサーバーごとに {MAX_TAGS_PER_GUILD} 個までです。")
+        created = existing.created_at if existing else now
+        await conn.execute(
+            """
+            INSERT INTO tags (guild_id, name, content, author_id, uses, created_at, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(guild_id, name) DO UPDATE SET
+                content = excluded.content,
+                author_id = excluded.author_id,
+                updated_at = excluded.updated_at
+            """,
+            (int(guild_id), tag_name, tag_content, int(author_id), existing.uses if existing else 0, created, now),
+        )
     return Tag(
         guild_id=int(guild_id),
         name=tag_name,
@@ -137,19 +137,15 @@ async def list_tags(db: Database, guild_id: int, *, limit: int = MAX_TAGS_PER_GU
 
 
 async def delete_tag(db: Database, guild_id: int, name: str) -> bool:
-    cursor = await db.conn.execute(
+    deleted = await db.write(
         "DELETE FROM tags WHERE guild_id = ? AND name = ?",
         (int(guild_id), clean_name(name)),
     )
-    deleted = cursor.rowcount
-    await cursor.close()
-    await db.conn.commit()
     return bool(deleted)
 
 
 async def increment_uses(db: Database, guild_id: int, name: str) -> None:
-    await db.conn.execute(
+    await db.write(
         "UPDATE tags SET uses = uses + 1 WHERE guild_id = ? AND name = ?",
         (int(guild_id), clean_name(name)),
     )
-    await db.conn.commit()

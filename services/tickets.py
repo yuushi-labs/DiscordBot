@@ -6,7 +6,6 @@ Discord のチャンネル作成・権限設定は `cogs/tickets.py`。ここで
 
 from __future__ import annotations
 
-import asyncio
 import json
 import re
 from collections.abc import Iterable, Mapping
@@ -18,7 +17,6 @@ from services.database import Database
 MAX_SUPPORT_ROLES = 10
 MAX_TRANSCRIPT_MESSAGES = 500
 MAX_TRANSCRIPT_CHARS = 180_000
-_LOCK = asyncio.Lock()
 
 
 @dataclass(slots=True)
@@ -126,7 +124,7 @@ async def create_panel(
         support_role_ids=normalize_support_roles(support_role_ids or []),
         created_at=_now(),
     )
-    await db.conn.execute(
+    await db.write(
         """
         INSERT INTO ticket_panels (message_id, guild_id, channel_id, category_id, support_role_ids, counter, created_at)
         VALUES (?, ?, ?, ?, ?, 0, ?)
@@ -145,7 +143,6 @@ async def create_panel(
             panel.created_at,
         ),
     )
-    await db.conn.commit()
     return panel
 
 
@@ -158,33 +155,26 @@ async def get_panel(db: Database, message_id: int) -> TicketPanel | None:
 
 async def next_number(db: Database, message_id: int) -> int:
     """パネルごとのチケット連番を 1 つ進めて返す（同時押しでも重複しない）。"""
-    async with _LOCK:
-        await db.conn.execute("BEGIN IMMEDIATE")
-        try:
-            cursor = await db.conn.execute(
-                "UPDATE ticket_panels SET counter = counter + 1 WHERE message_id = ? RETURNING counter",
-                (int(message_id),),
-            )
-            row = await cursor.fetchone()
-            await cursor.close()
-            if row is None:
-                await db.conn.rollback()
-                return 0
-            await db.conn.commit()
-        except BaseException:
-            await db.conn.rollback()
-            raise
+    async with db.transaction() as conn:
+        cursor = await conn.execute(
+            "UPDATE ticket_panels SET counter = counter + 1 WHERE message_id = ? RETURNING counter",
+            (int(message_id),),
+        )
+        row = await cursor.fetchone()
+        await cursor.close()
+        if row is None:
+            return 0
     return int(row[0])
 
 
 async def open_ticket(db: Database, *, guild_id: int, channel_id: int, user_id: int) -> Ticket | None:
     """チケットを開く。同じサーバーで既に開いているチケットがあれば `None`。"""
-    async with _LOCK:
+    async with db.transaction() as conn:
         existing = await get_open_by_user(db, guild_id, user_id)
         if existing is not None:
             return None
         created = _now()
-        cursor = await db.conn.execute(
+        cursor = await conn.execute(
             """
             INSERT INTO tickets (guild_id, channel_id, user_id, status, created_at)
             VALUES (?, ?, ?, 'open', ?)
@@ -193,7 +183,6 @@ async def open_ticket(db: Database, *, guild_id: int, channel_id: int, user_id: 
         )
         ticket_id = int(cursor.lastrowid or 0)
         await cursor.close()
-        await db.conn.commit()
     return Ticket(
         id=ticket_id,
         guild_id=int(guild_id),
@@ -225,16 +214,15 @@ async def get_by_channel(db: Database, channel_id: int) -> Ticket | None:
 
 async def close_ticket(db: Database, channel_id: int, closed_by: int) -> Ticket | None:
     """開いているチケットを閉じる。すでに閉じていれば `None`。"""
-    async with _LOCK:
+    async with db.transaction() as conn:
         ticket = await get_by_channel(db, channel_id)
         if ticket is None or ticket.status != "open":
             return None
         closed_at = _now()
-        await db.conn.execute(
+        await conn.execute(
             "UPDATE tickets SET status = 'closed', closed_at = ?, closed_by = ? WHERE id = ?",
             (closed_at, int(closed_by), ticket.id),
         )
-        await db.conn.commit()
     return Ticket(
         id=ticket.id,
         guild_id=ticket.guild_id,
@@ -253,7 +241,7 @@ async def claim(db: Database, channel_id: int, staff_id: int) -> tuple[str, Tick
     戻り値は `(結果, 最新のチケット)`。結果は `claimed` / `already`（別の人が担当中） /
     `mine`（すでに自分が担当） / `missing` / `closed`。
     """
-    async with _LOCK:
+    async with db.transaction() as conn:
         ticket = await get_by_channel(db, channel_id)
         if ticket is None:
             return "missing", None
@@ -262,11 +250,10 @@ async def claim(db: Database, channel_id: int, staff_id: int) -> tuple[str, Tick
         if ticket.claimed_by is not None:
             return ("mine" if ticket.claimed_by == int(staff_id) else "already"), ticket
         claimed_at = _now()
-        await db.conn.execute(
+        await conn.execute(
             "UPDATE tickets SET claimed_by = ?, claimed_at = ? WHERE id = ? AND claimed_by IS NULL",
             (int(staff_id), claimed_at, ticket.id),
         )
-        await db.conn.commit()
         ticket.claimed_by = int(staff_id)
         ticket.claimed_at = claimed_at
     return "claimed", ticket
@@ -284,7 +271,7 @@ async def unclaim(
     戻り値は `(結果, 最新のチケット)`。結果は `unclaimed` / `not_claimed`（担当者なし） /
     `other`（別の人が担当中。`force=True` の管理者だけ解除できる） / `missing` / `closed`。
     """
-    async with _LOCK:
+    async with db.transaction() as conn:
         ticket = await get_by_channel(db, channel_id)
         if ticket is None:
             return "missing", None
@@ -294,11 +281,10 @@ async def unclaim(
             return "not_claimed", ticket
         if ticket.claimed_by != int(user_id) and not force:
             return "other", ticket
-        await db.conn.execute(
+        await conn.execute(
             "UPDATE tickets SET claimed_by = NULL, claimed_at = NULL WHERE id = ?",
             (ticket.id,),
         )
-        await db.conn.commit()
         ticket.claimed_by = None
         ticket.claimed_at = None
     return "unclaimed", ticket

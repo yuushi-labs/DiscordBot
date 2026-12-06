@@ -6,7 +6,6 @@
 
 from __future__ import annotations
 
-import asyncio
 import json
 import re
 from dataclasses import dataclass, field
@@ -20,8 +19,6 @@ MAX_TITLE = 200
 MAX_OPTION_LENGTH = 80
 OPTION_IDS: tuple[str, ...] = ("a", "b", "c", "d", "e")
 _SEPARATOR_RE = re.compile(r"[|\n]+")
-
-_LOCK = asyncio.Lock()
 
 
 @dataclass(slots=True)
@@ -141,7 +138,7 @@ async def create(
         created_at=_now(),
         ends_at=ends_at,
     )
-    await db.conn.execute(
+    await db.write(
         """
         INSERT INTO polls
             (message_id, guild_id, channel_id, author_id, title, options, multiple, anonymous, ended, created_at, ends_at)
@@ -166,7 +163,6 @@ async def create(
             poll.ends_at,
         ),
     )
-    await db.conn.commit()
     return poll
 
 
@@ -186,13 +182,13 @@ async def toggle_vote(db: Database, message_id: int, user_id: int, option_id: st
     option_id = str(option_id)
     if option_id not in OPTION_IDS:
         return "invalid"
-    async with _LOCK:
+    async with db.transaction() as conn:
         poll = await get(db, message_id)
         if poll is None or all(option.id != option_id for option in poll.options):
             return "invalid"
         if poll.ended:
             return "ended"
-        cursor = await db.conn.execute(
+        cursor = await conn.execute(
             "SELECT option_id FROM poll_votes WHERE message_id = ? AND user_id = ?",
             (int(message_id), int(user_id)),
         )
@@ -201,22 +197,20 @@ async def toggle_vote(db: Database, message_id: int, user_id: int, option_id: st
         current = {str(row["option_id"]) for row in rows}
         now = _now()
         if option_id in current:
-            await db.conn.execute(
+            await conn.execute(
                 "DELETE FROM poll_votes WHERE message_id = ? AND user_id = ? AND option_id = ?",
                 (int(message_id), int(user_id), option_id),
             )
-            await db.conn.commit()
             return "removed"
         if not poll.multiple:
-            await db.conn.execute(
+            await conn.execute(
                 "DELETE FROM poll_votes WHERE message_id = ? AND user_id = ?",
                 (int(message_id), int(user_id)),
             )
-        await db.conn.execute(
+        await conn.execute(
             "INSERT OR IGNORE INTO poll_votes (message_id, user_id, option_id, created_at) VALUES (?, ?, ?, ?)",
             (int(message_id), int(user_id), option_id, now),
         )
-        await db.conn.commit()
     return "added"
 
 
@@ -256,17 +250,16 @@ async def votes_of(db: Database, message_id: int, user_id: int) -> list[str]:
 
 async def clear_votes(db: Database, message_id: int, user_id: int) -> int:
     """その人の投票をすべて取り消す（取り消した票数を返す）。"""
-    async with _LOCK:
+    async with db.transaction() as conn:
         poll = await get(db, message_id)
         if poll is None or poll.ended:
             return 0
-        cursor = await db.conn.execute(
+        cursor = await conn.execute(
             "DELETE FROM poll_votes WHERE message_id = ? AND user_id = ?",
             (int(message_id), int(user_id)),
         )
         removed = cursor.rowcount
         await cursor.close()
-        await db.conn.commit()
     return int(removed or 0)
 
 
@@ -282,12 +275,11 @@ async def total_voters(db: Database, message_id: int) -> int:
 
 async def end(db: Database, message_id: int) -> Poll | None:
     """投票を締め切る。すでに締切済みなら `None`。"""
-    async with _LOCK:
+    async with db.transaction() as conn:
         poll = await get(db, message_id)
         if poll is None or poll.ended:
             return None
-        await db.conn.execute("UPDATE polls SET ended = 1 WHERE message_id = ?", (int(message_id),))
-        await db.conn.commit()
+        await conn.execute("UPDATE polls SET ended = 1 WHERE message_id = ?", (int(message_id),))
         poll.ended = True
     return poll
 

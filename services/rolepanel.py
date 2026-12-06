@@ -6,7 +6,6 @@
 
 from __future__ import annotations
 
-import asyncio
 import json
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -18,10 +17,8 @@ MAX_ROLES = 25
 MAX_TITLE = 256
 MAX_DESCRIPTION = 2000
 
+
 # パネルごとの読み取り→更新を直列化する。
-_LOCK = asyncio.Lock()
-
-
 @dataclass(slots=True)
 class RolePanel:
     message_id: int
@@ -127,7 +124,7 @@ async def create_panel(
         role_ids=normalize_role_ids(role_ids),
         created_at=_now(),
     )
-    await db.conn.execute(
+    await db.write(
         """
         INSERT INTO rolepanel_panels
             (message_id, guild_id, channel_id, title, description, mode, role_ids, created_at)
@@ -151,7 +148,6 @@ async def create_panel(
             panel.created_at,
         ),
     )
-    await db.conn.commit()
     return panel
 
 
@@ -173,28 +169,30 @@ async def list_panels(db: Database, guild_id: int, *, limit: int = 20) -> list[R
 
 
 async def _save_role_ids(db: Database, panel: RolePanel) -> RolePanel:
-    await db.conn.execute(
+    await db.write(
         "UPDATE rolepanel_panels SET role_ids = ? WHERE message_id = ?",
         (json.dumps(panel.role_ids), panel.message_id),
     )
-    await db.conn.commit()
     return panel
 
 
 async def add_roles(db: Database, message_id: int, role_ids: list[int]) -> RolePanel | None:
     """パネルへロールを追加する（上限超過は `ValueError`）。"""
-    async with _LOCK:
+    async with db.transaction() as conn:
         panel = await get_panel(db, message_id)
         if panel is None:
             return None
-        merged = normalize_role_ids([*panel.role_ids, *role_ids])
-        panel.role_ids = merged
-        return await _save_role_ids(db, panel)
+        panel.role_ids = normalize_role_ids([*panel.role_ids, *role_ids])
+        await conn.execute(
+            "UPDATE rolepanel_panels SET role_ids = ? WHERE message_id = ?",
+            (json.dumps(panel.role_ids), panel.message_id),
+        )
+    return panel
 
 
 async def remove_roles(db: Database, message_id: int, role_ids: list[int]) -> RolePanel | None:
     """パネルからロールを外す（最後の 1 個は外せない）。"""
-    async with _LOCK:
+    async with db.transaction() as conn:
         panel = await get_panel(db, message_id)
         if panel is None:
             return None
@@ -203,7 +201,11 @@ async def remove_roles(db: Database, message_id: int, role_ids: list[int]) -> Ro
         if not remaining:
             raise ValueError("ロールをすべて外すことはできません。パネルを削除する場合はメッセージを削除してください。")
         panel.role_ids = remaining
-        return await _save_role_ids(db, panel)
+        await conn.execute(
+            "UPDATE rolepanel_panels SET role_ids = ? WHERE message_id = ?",
+            (json.dumps(panel.role_ids), panel.message_id),
+        )
+    return panel
 
 
 def toggle(role_ids: list[int], role_id: int) -> tuple[str, list[int]]:

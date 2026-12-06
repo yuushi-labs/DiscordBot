@@ -5,7 +5,6 @@
 
 from __future__ import annotations
 
-import asyncio
 import json
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -20,8 +19,6 @@ PLACEHOLDERS: tuple[str, ...] = ("{user}", "{mention}", "{server}", "{count}")
 MAX_MESSAGE = 1000
 MAX_TITLE = 256
 MAX_AUTO_ROLES = 10
-
-_LOCK = asyncio.Lock()
 
 
 @dataclass(slots=True)
@@ -158,7 +155,7 @@ async def update_settings(db: Database, guild_id: int, **fields: object) -> Welc
     unknown = set(fields) - _SETTABLE
     if unknown:
         raise ValueError(f"変更できない設定です: {', '.join(sorted(unknown))}")
-    async with _LOCK:
+    async with db.transaction() as conn:
         current = await get_settings(db, guild_id)
         values = {
             "channel_id": current.channel_id,
@@ -183,7 +180,7 @@ async def update_settings(db: Database, guild_id: int, **fields: object) -> Welc
             elif key == "embed_color":
                 values[key] = parse_color(value)  # type: ignore[arg-type]
         now = _now()
-        await db.conn.execute(
+        await conn.execute(
             """
             INSERT INTO welcome_settings
                 (guild_id, channel_id, join_message, leave_message, auto_role_ids, enabled,
@@ -211,5 +208,4 @@ async def update_settings(db: Database, guild_id: int, **fields: object) -> Welc
                 now,
             ),
         )
-        await db.conn.commit()
     return await get_settings(db, guild_id)

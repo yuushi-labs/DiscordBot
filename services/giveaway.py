@@ -6,7 +6,6 @@
 
 from __future__ import annotations
 
-import asyncio
 import json
 import random
 from dataclasses import dataclass, field
@@ -16,7 +15,6 @@ from services.database import Database
 
 MAX_WINNERS = 20
 MAX_PRIZE = 200
-_LOCK = asyncio.Lock()
 
 
 @dataclass(slots=True)
@@ -117,7 +115,7 @@ async def create(
         created_at=_now(),
         required_role_id=int(required_role_id) if required_role_id is not None else None,
     )
-    await db.conn.execute(
+    await db.write(
         """
         INSERT INTO giveaways
             (message_id, guild_id, channel_id, host_id, prize, winners, ends_at, ended, created_at, required_role_id)
@@ -140,7 +138,6 @@ async def create(
             giveaway.required_role_id,
         ),
     )
-    await db.conn.commit()
     return giveaway
 
 
@@ -153,37 +150,35 @@ async def get(db: Database, message_id: int) -> Giveaway | None:
 
 async def join(db: Database, message_id: int, user_id: int) -> str:
     """抽選へ参加する。`joined` / `already` / `ended` / `missing` を返す。"""
-    async with _LOCK:
+    async with db.transaction() as conn:
         giveaway = await get(db, message_id)
         if giveaway is None:
             return "missing"
         if giveaway.ended:
             return "ended"
-        cursor = await db.conn.execute(
+        cursor = await conn.execute(
             "INSERT OR IGNORE INTO giveaway_entries (message_id, user_id, created_at) VALUES (?, ?, ?)",
             (int(message_id), int(user_id), _now()),
         )
         inserted = cursor.rowcount
         await cursor.close()
-        await db.conn.commit()
     return "joined" if inserted else "already"
 
 
 async def leave(db: Database, message_id: int, user_id: int) -> str:
     """抽選から参加を取り消す。`left` / `not_joined` / `ended` / `missing` を返す。"""
-    async with _LOCK:
+    async with db.transaction() as conn:
         giveaway = await get(db, message_id)
         if giveaway is None:
             return "missing"
         if giveaway.ended:
             return "ended"
-        cursor = await db.conn.execute(
+        cursor = await conn.execute(
             "DELETE FROM giveaway_entries WHERE message_id = ? AND user_id = ?",
             (int(message_id), int(user_id)),
         )
         removed = cursor.rowcount
         await cursor.close()
-        await db.conn.commit()
     return "left" if removed else "not_joined"
 
 
@@ -231,13 +226,10 @@ async def due(db: Database, *, now: datetime | None = None, limit: int = 10) -> 
 
 async def finish(db: Database, message_id: int) -> bool:
     """締切済みにする（既に締切済みなら `False`）。当選者の決定は呼び出し側。"""
-    cursor = await db.conn.execute(
+    updated = await db.write(
         "UPDATE giveaways SET ended = 1 WHERE message_id = ? AND ended = 0",
         (int(message_id),),
     )
-    updated = cursor.rowcount
-    await cursor.close()
-    await db.conn.commit()
     return bool(updated)
 
 
@@ -265,7 +257,7 @@ async def update(
     now: datetime | None = None,
 ) -> Giveaway | None:
     """開催中の抽選を変更する（景品・当選人数・終了時間の延長）。"""
-    async with _LOCK:
+    async with db.transaction() as conn:
         giveaway = await get(db, message_id)
         if giveaway is None or giveaway.ended:
             return None
@@ -277,21 +269,19 @@ async def update(
                 raise ValueError("延長は 1 秒以上で指定してください。")
             base = max(giveaway.ends_datetime, now or datetime.now(UTC))
             ends_at = (base + timedelta(seconds=extend_seconds)).isoformat()
-        await db.conn.execute(
+        await conn.execute(
             "UPDATE giveaways SET prize = ?, winners = ?, ends_at = ? WHERE message_id = ?",
             (new_prize, new_winners, ends_at, int(message_id)),
         )
-        await db.conn.commit()
     return await get(db, message_id)
 
 
 async def save_winners(db: Database, message_id: int, winners: list[int]) -> None:
     """今回の当選者を保存する（再抽選で既当選者を除外するため）。"""
-    await db.conn.execute(
+    await db.write(
         "UPDATE giveaways SET winner_ids = ? WHERE message_id = ?",
         (json.dumps([int(user_id) for user_id in winners]), int(message_id)),
     )
-    await db.conn.commit()
 
 
 async def reroll(

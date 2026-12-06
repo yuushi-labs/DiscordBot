@@ -44,17 +44,17 @@ async def record(
     detail: dict[str, Any] | None = None,
 ) -> int:
     """監査ログを 1 件追加する。"""
-    cursor = await db.conn.execute(
-        "INSERT INTO dashboard_audit_logs (guild_id, actor, action, detail, created_at) VALUES (?, ?, ?, ?, ?)",
-        (
-            int(guild_id) if guild_id is not None else None,
-            (actor or "unknown")[:200],
-            (action or "unknown")[:100],
-            json.dumps(detail or {}, ensure_ascii=False),
-            datetime.now(UTC).isoformat(),
-        ),
-    )
-    await db.conn.commit()
+    async with db.transaction() as conn:
+        cursor = await conn.execute(
+            "INSERT INTO dashboard_audit_logs (guild_id, actor, action, detail, created_at) VALUES (?, ?, ?, ?, ?)",
+            (
+                int(guild_id) if guild_id is not None else None,
+                (actor or "unknown")[:200],
+                (action or "unknown")[:100],
+                json.dumps(detail or {}, ensure_ascii=False),
+                datetime.now(UTC).isoformat(),
+            ),
+        )
     return int(cursor.lastrowid or 0)
 
 

@@ -83,21 +83,21 @@ async def create(
     now: datetime | None = None,
     dm: bool = False,
 ) -> Reminder:
-    active = await list_active(db, user_id)
-    if len(active) >= MAX_ACTIVE_PER_USER:
-        raise ValueError(f"同時に登録できるリマインダーは {MAX_ACTIVE_PER_USER} 件までです。")
     created = _now()
     due_at = due_iso(seconds, now=now)
-    cursor = await db.conn.execute(
-        """
-        INSERT INTO reminders (guild_id, channel_id, user_id, content, due_at, created_at, canceled, dm)
-        VALUES (?, ?, ?, ?, ?, ?, 0, ?)
-        """,
-        (guild_id, int(channel_id), int(user_id), clean_content(content), due_at, created, int(bool(dm))),
-    )
-    reminder_id = int(cursor.lastrowid or 0)
-    await cursor.close()
-    await db.conn.commit()
+    async with db.transaction() as conn:
+        active = await list_active(db, user_id)
+        if len(active) >= MAX_ACTIVE_PER_USER:
+            raise ValueError(f"同時に登録できるリマインダーは {MAX_ACTIVE_PER_USER} 件までです。")
+        cursor = await conn.execute(
+            """
+            INSERT INTO reminders (guild_id, channel_id, user_id, content, due_at, created_at, canceled, dm)
+            VALUES (?, ?, ?, ?, ?, ?, 0, ?)
+            """,
+            (guild_id, int(channel_id), int(user_id), clean_content(content), due_at, created, int(bool(dm))),
+        )
+        reminder_id = int(cursor.lastrowid or 0)
+        await cursor.close()
     return Reminder(
         id=reminder_id,
         guild_id=guild_id,
@@ -126,16 +126,13 @@ async def list_active(db: Database, user_id: int, *, limit: int = MAX_ACTIVE_PER
 
 async def cancel(db: Database, reminder_id: int, user_id: int) -> bool:
     """本人のリマインダーだけを取り消す（送信済み・取消済みは `False`）。"""
-    cursor = await db.conn.execute(
+    updated = await db.write(
         """
         UPDATE reminders SET canceled = 1
         WHERE id = ? AND user_id = ? AND sent_at IS NULL AND canceled = 0
         """,
         (int(reminder_id), int(user_id)),
     )
-    updated = cursor.rowcount
-    await cursor.close()
-    await db.conn.commit()
     return bool(updated)
 
 
@@ -156,13 +153,10 @@ async def due(db: Database, *, now: datetime | None = None, limit: int = 20) -> 
 
 
 async def mark_sent(db: Database, reminder_id: int, message_id: int | None = None) -> bool:
-    cursor = await db.conn.execute(
+    updated = await db.write(
         "UPDATE reminders SET sent_at = ?, message_id = COALESCE(?, message_id) WHERE id = ? AND sent_at IS NULL",
         (_now(), int(message_id) if message_id is not None else None, int(reminder_id)),
     )
-    updated = cursor.rowcount
-    await cursor.close()
-    await db.conn.commit()
     return bool(updated)
 
 
@@ -179,16 +173,13 @@ async def get_by_message(db: Database, message_id: int) -> Reminder | None:
 
 async def complete(db: Database, message_id: int, user_id: int) -> bool:
     """通知を「完了」にする（本人のみ・一度きり）。"""
-    cursor = await db.conn.execute(
+    updated = await db.write(
         """
         UPDATE reminders SET completed_at = ?
         WHERE message_id = ? AND user_id = ? AND completed_at IS NULL
         """,
         (_now(), int(message_id), int(user_id)),
     )
-    updated = cursor.rowcount
-    await cursor.close()
-    await db.conn.commit()
     return bool(updated)
 
 
@@ -196,16 +187,13 @@ async def snooze(db: Database, message_id: int, user_id: int, seconds: int) -> R
     """通知をスヌーズして、同じ内容のリマインダーを再登録する。"""
     if seconds <= 0:
         raise ValueError("スヌーズは 1 秒以上後にしてください。")
-    cursor = await db.conn.execute(
+    updated = await db.write(
         """
         UPDATE reminders SET completed_at = ?
         WHERE message_id = ? AND user_id = ? AND completed_at IS NULL
         """,
         (_now(), int(message_id), int(user_id)),
     )
-    updated = cursor.rowcount
-    await cursor.close()
-    await db.conn.commit()
     if not updated:
         return None
     original = await get_by_message(db, message_id)

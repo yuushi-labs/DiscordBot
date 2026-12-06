@@ -25,7 +25,7 @@ async def record(
 ) -> None:
     """コマンド 1 回分を加算する（ギルド外の実行は `guild_id=0`）。"""
     name = (command or "unknown")[:100]
-    await db.conn.execute(
+    await db.write(
         """
         INSERT INTO command_stats (day, guild_id, command, success, failure)
         VALUES (?, ?, ?, ?, ?)
@@ -35,7 +35,6 @@ async def record(
         """,
         (today(now=now), int(guild_id or 0), name, 1 if success else 0, 0 if success else 1),
     )
-    await db.conn.commit()
 
 
 async def totals(db: Database, guild_id: int, *, days: int = 30) -> dict[str, int]:
