@@ -2,7 +2,7 @@
 
 **Discord 側の Cog と、将来の Web ダッシュボード（`web/`）の両方から使う共通ロジックを置く場所です。**
 
-> 第 1 弾実装に合わせて更新済み。サービスを追加・変更・削除したら、**同一コミット / PR 内で**このファイルを更新してください（[`../AGENTS.md`](../AGENTS.md) 第 1 章・第 2 章）。
+> 第 1 弾・第 2 弾・第 3 弾（UX 改良と Web ダッシュボード）・第 4 弾（口コミ改善の追加対応）の実装に合わせて更新済み（スキーマ v7・22 テーブル）。サービスを追加・変更・削除したら、**同一コミット / PR 内で**このファイルを更新してください（[`../AGENTS.md`](../AGENTS.md) 第 1 章・第 2 章）。
 
 ## この層に置くもの
 
@@ -32,7 +32,11 @@
 
 | ファイルパス | 機能概要 | 主に扱うテーブル | 利用元（Cog / Web） | 備考 |
 | --- | --- | --- | --- | --- |
-| `services/database.py` | SQLite 接続・PRAGMA・マイグレーション・トランザクション・`VACUUM INTO` バックアップ | 全テーブル / `schema_version` | 全 Cog / Web | 接続の唯一の入口 |
+| `services/database.py` | SQLite 接続・PRAGMA・マイグレーション・トランザクション・`VACUUM INTO` バックアップ | 全テーブル / `schema_version` | 全 Cog / Web | 接続の唯一の入口（スキーマ v7） |
+| `services/bot_bridge.py` | Bot → Web の読み取り専用スナップショット（ギルド名・チャンネル・ロール・レイテンシ・稼働時間）。`discord` 非依存 | なし（メモリ） | `main.py` / `web/` | 同一プロセスで動く Web が Bot のライブ状態を参照するためのブリッジ |
+| `services/command_stats.py` | コマンド実行の日別集計（成功 / 失敗） | `command_stats` | `main.py` / `web/` | 統計画面の「よく使うコマンド」の元データ |
+| `services/analytics.py` | 検知・処罰・チケット・利用状況の集計（日別・内訳・担当者別） | `detections` / `punishments` / `tickets` ほか（読取） | `web/` | Web 統計画面と API の集計 |
+| `services/dashboard.py` | Web からの設定変更監査ログの記録・一覧 | `dashboard_audit_logs` | `web/` | 誰がいつ何を変えたかを残す |
 | `services/tuning.py` | 第 1 弾の暫定数値（Heat 配点・しきい値・プリセット倍率・レイド/Anti-Nuke 閾値など）を 1 か所に集約 | なし | 全サービス | **暫定値**。SPEC 第 11 章 #1 の決定後にここだけ直す |
 | `services/guild_settings.py` | ギルド設定（プリセット・ドライラン・ログ CH・管理者/Mod ロール・除外ロール・隔離ロール・数値上書き） | `guild_settings` | `cogs/setup.py` / `cogs/admin.py` / `cogs/antiraid.py` / Web | `get_settings` は未保存なら既定値を返す（書き込まない） |
 | `services/heat.py` | Heat の加算・減衰・段階決定・プリセットしきい値 | `heat_state` | `cogs/antiraid.py` / Web | `Stage`（`none`〜`ban`） |
@@ -40,13 +44,25 @@
 | `services/raid.py` | 参加急増（レイド）判定・JoinGate 条件判定 — 純粋関数 | なし | `cogs/antiraid.py` / Web | Discord 非依存 |
 | `services/antinuke.py` | 監査ログの危険操作判定（大量削除・大量 BAN/Kick・管理者付与）— 純粋関数 | なし | `cogs/antiraid.py` / Web | Discord 非依存 |
 | `services/moderation.py` | 警告・処罰履歴の記録 / 照会、タイムアウト上限クランプ | `punishments` | `cogs/admin.py` / `cogs/antiraid.py` / Web | 履歴は新しい順 |
+| `services/punishment_notice.py` | 処罰内容を対象メンバーへ伝える DM の文面（サーバー名・処置・検知項目・スタッフ連絡先）を組み立てる — 純粋関数 | なし | `cogs/antiraid.py` | Discord 非依存・マークダウン無効化と長さ制限込み |
 | `services/detections.py` | 荒らし検知ログの記録と誤検知解除（`released_at` は一度きり） | `detections` | `cogs/antiraid.py` / Web | 解除 Button の状態 |
 | `services/setup_sessions.py` | `/setup` ウィザードの進行状態（`message.id` キー、JSON ドラフト） | `setup_sessions` | `cogs/setup.py` | `cog_unload()` 時に最終更新から 24 時間を超えた行を掃除 |
 | `services/lockdown.py` | 緊急ロックダウンの復旧情報（ギルド単位で 1 件、変更前の `@everyone` 送信権限） | `lockdowns` | `cogs/antiraid.py` / Web | パネル送信の成否に依存せず先に永続化 |
 | `services/view_state.py` | 永続 View の状態（`message.id` キー、種別＋JSON） | `view_states` | `cogs/admin.py` / `cogs/antiraid.py` | 確認 Button・検知ログ・パニックパネル |
 | `services/backup.py` | サーバー構成スナップショットの保存・取得 | `backups` | `cogs/admin.py` / `cogs/setup.py` / Web | ペイロードは Cog 側で組み立てる |
+| `services/duration.py` | 期間文字列（`10m` / `2h` / `1d` / `1h30m`）の解析と日本語表示 — 純粋関数 | なし | `cogs/reminders.py` / `cogs/giveaway.py` / Web | Discord 非依存 |
+| `services/rolepanel.py` | ロールパネルの設定（タイトル・説明・モード・対象ロール）と、選択されたロールの付け外し計画 | `rolepanel_panels` | `cogs/rolepanel.py` / Web | ロールの付け外し自体は Discord 側。`plan_toggle` で複数選択を一括処理 |
+| `services/welcome.py` | 入退室メッセージ・Embed タイトル/カラー・自動ロールの設定とプレースホルダー置換 | `welcome_settings` | `cogs/welcome.py` / Web | `{user}` `{mention}` `{server}` `{count}` |
+| `services/tickets.py` | チケットパネル・チケット状態・連番・担当者の決定/解除・会話ログ（Transcript）・チャンネル名 | `ticket_panels` / `tickets` | `cogs/tickets.py` / Web | 1 人 1 件の重複制限・担当の付け外し・`force` で管理者解除 |
+| `services/polls.py` | 投票の作成・投票（単一/複数）・自分の投票確認・取り消し・集計・自動締切（`ends_at`） | `polls` / `poll_votes` | `cogs/polls.py` / Web | 選択肢は最大 5 個（`a`〜`e`）。`duration` 付きは期限で自動締切 |
+| `services/reminders.py` | リマインダーの登録・一覧・取消・期限判定・送信済み記録・DM 指定・スヌーズ・完了 | `reminders` | `cogs/reminders.py` / Web | スヌーズは既存の完了と新規作成を 1 トランザクションで行う |
+| `services/tags.py` | サーバーごとのカスタムタグ（登録・取得・一覧・削除・利用回数・変数展開） | `tags` | `cogs/tags.py` / Web | `{user}` `{mention}` `{server}` `{channel}` |
+| `services/afk.py` | AFK（離席中）状態の保存・取得・解除・離席中のメンション件数・解除時のサマリー | `afk_states` | `cogs/afk.py` / Web | 解除時に直前の状態を返す |
+| `services/giveaway.py` | 抽選の作成・参加・参加の取り消し・期限判定・締切・開催中の編集・当選者決定・再抽選（既当選者除外） | `giveaways` / `giveaway_entries` | `cogs/giveaway.py` / Web | 必須ロール・当選確率・`winner_ids` |
+| `services/tools.py` | サイコロ・候補選択・コイントス・Embed 内容の検証 — 純粋関数 | なし | `cogs/tools.py` / Web | Discord 非依存 |
+| `services/info.py` | DB 応答時間・処罰件数の集計・稼働時間の表示 | `punishments`（読取） | `cogs/info.py` / Web | `/ping` `/userinfo` 用 |
 
-## テーブル対応（スキーマ v2・9 テーブル）
+## テーブル対応（スキーマ v7・22 テーブル）
 
 | テーブル | 所有サービス | 用途 |
 | --- | --- | --- |
@@ -59,6 +75,19 @@
 | `view_states` | `services/view_state.py` | 永続 View の状態（`message.id` キー） |
 | `backups` | `services/backup.py` | サーバー構成スナップショット |
 | `lockdowns` | `services/lockdown.py` | 緊急ロックダウンの復旧情報（有効なものはギルドごとに 1 件） |
+| `rolepanel_panels` | `services/rolepanel.py` | ロールパネルの設定（メッセージ ID キー） |
+| `welcome_settings` | `services/welcome.py` | ギルドごとの入退室メッセージ・Embed（タイトル/カラー）・自動ロール・有効フラグ |
+| `ticket_panels` | `services/tickets.py` | チケットパネルの設定と連番 |
+| `tickets` | `services/tickets.py` | チケット（チャンネル・作成者・状態・終了情報・担当者 `claimed_by` / `claimed_at`） |
+| `polls` | `services/polls.py` | 投票の設定（メッセージ ID キー・自動締切 `ends_at`） |
+| `poll_votes` | `services/polls.py` | 投票 1 件（メッセージ・ユーザー・選択肢） |
+| `reminders` | `services/reminders.py` | リマインダー（期限・送信済み・取消・DM 指定 `dm`・完了 `completed_at`・通知 `message_id`・再試行 `next_attempt_at`） |
+| `tags` | `services/tags.py` | サーバーごとのタグ（ギルド＋名前が主キー） |
+| `afk_states` | `services/afk.py` | ギルドごとの AFK 状態（離席中のメンション件数 `mention_count`） |
+| `giveaways` | `services/giveaway.py` | 抽選（メッセージ ID キー・締切・終了フラグ・必須ロール `required_role_id`・当選履歴 `winner_ids`） |
+| `giveaway_entries` | `services/giveaway.py` | 抽選の参加者 |
+| `dashboard_audit_logs` | `services/dashboard.py` | Web ダッシュボードからの設定変更監査ログ |
+| `command_stats` | `services/command_stats.py` | コマンド実行の日別集計（成功 / 失敗） |
 
 ---
 
@@ -79,7 +108,7 @@
 | `await close()` | 接続を閉じる |
 | `conn` | `aiosqlite.Connection`（未接続なら例外） |
 | `connected` | 接続済みかどうか |
-| `await schema_version()` | 現在のスキーマバージョン |
+| `await schema_version()` | 現在のスキーマバージョン（v7） |
 | `await pragma(name)` | PRAGMA の値を文字列で取得 |
 | `await backup_to(path)` | WAL 中の DB を 1 ファイルへ複製 |
 | `transaction()` | 接続単位で排他した書き込みトランザクション。`async with db.transaction() as conn:` で `BEGIN IMMEDIATE` 〜 `commit()` / `rollback()` を 1 本のロックで直列化する（内部で `commit()` するサービス関数の書き込みは巻き戻せない点に注意） |
@@ -104,7 +133,8 @@
 | --- | --- | --- |
 | `get_settings(db, guild_id)` | 設定を取得（未保存なら既定値、DB へは書かない） | `Database, int` → `GuildSettings` |
 | `has_settings(db, guild_id)` | 設定行が存在するか | `Database, int` → `bool` |
-| `update_settings(db, guild_id, **fields)` | 部分更新（upsert）。未知キー・不正プリセットは `ValueError` | → `GuildSettings` |
+| `update_settings(db, guild_id, *, merge_overrides_flag, audit, **fields)` | 部分更新（upsert）。未知キー・不正プリセット・プリセット合成後のしきい値不整合は `ValueError`。`merge_overrides_flag` は数値上書きの部分更新、`audit` は同じトランザクションで監査行を追加 | → `GuildSettings` |
+| `merge_overrides(current, partial)` | 数値上書きを既存値へ重ねる（`None` は解除） | → `dict` |
 | `delete_settings(db, guild_id)` | 設定行を削除 | → `None` |
 
 ## services/heat.py — Heat 計算
@@ -198,8 +228,19 @@
 | `clamp_timeout_seconds(seconds)` / `clamp_timeout_minutes(minutes)` | 28 日上限にクランプ |
 | `expiry_after(seconds, *, now)` | 有効期限の ISO 文字列 |
 
-## services/detections.py — 検知ログ
+## services/punishment_notice.py — 処罰 DM の文面
 
+- **機能概要**: 荒らし対策で処罰したことを対象メンバーへ伝える DM のタイトルと本文を組み立てる純粋関数。サーバー名・処置内容（タイムアウト / 隔離 / キック / BAN）・検知項目・理由・「誤検知ならスタッフへ連絡してください」を 1 通にまとめる。改行と連続空白はつぶし、マークダウン文字はエスケープし、長さを制限する。DM の送信と `discord.Forbidden` の握りつぶしは `cogs/antiraid.py` の責務。
+- **利用元**: `cogs/antiraid.py`。
+- **扱うテーブル**: なし。
+
+### 公開関数
+
+| 関数 | 説明 |
+| --- | --- |
+| `build_notice(*, guild_name, action, rule=None, detail=None, duration_text=None)` | DM の `PunishmentNotice(title, description)` を作る（`action` は `moderation.ACTION_*`） |
+
+## services/detections.py — 検知ログ
 - **機能概要**: 荒らし検知ログの記録・取得・誤検知解除。`mark_released` は未解除のものだけを更新し、2 回目以降は `False` を返す。
 - **利用元**: `cogs/antiraid.py` / Web。
 - **扱うテーブル**: `detections`。
@@ -211,6 +252,7 @@
 | `await record(db, ...)` | 検知を 1 件記録し ID を返す |
 | `await get(db, detection_id)` | 検知を取得 |
 | `await mark_released(db, detection_id, released_by)` | 一度きりの解除（成功したら `True`） |
+| `await release_and_reset_heat(db, detection_id, *, guild_id, user_id, released_by)` | 解除と Heat のリセットを 1 トランザクションで行う（Web と Bot の解除で共用） |
 | `await recent(db, guild_id, *, limit)` | 最近の検知 |
 
 ## services/setup_sessions.py — ウィザード進行状態
@@ -263,6 +305,250 @@
 | `await create_snapshot(db, *, guild_id, payload)` | スナップショットを保存し ID を返す |
 | `await latest(db, guild_id)` | 最新のスナップショット |
 | `await list_snapshots(db, guild_id, *, limit)` | 新しい順の一覧 |
+
+## services/duration.py — 期間解析
+
+- **機能概要**: `10m` / `2h` / `1d` / `1h30m` 形式の期間文字列を秒数へ変換し、日本語表記へ整形する純粋関数。
+- **利用元**: `cogs/reminders.py` / `cogs/giveaway.py` / Web。
+- **扱うテーブル**: なし。
+
+### 公開関数
+
+| 関数 | 説明 |
+| --- | --- |
+| `parse_duration(text, *, minimum, maximum)` | 期間文字列 → 秒数。不正・下限未満・上限超過は `ValueError` |
+| `format_duration(seconds)` | 秒数 → `1日2時間` などの日本語表記 |
+| `Duration(seconds).text` | 秒数を保持して表記を返す |
+
+## services/rolepanel.py — ロールパネル
+
+- **機能概要**: ロールパネルの設定（タイトル・説明・`single`/`multi`・対象ロール ID）を `message.id` キーで保存する。ロールの付け外しは Discord API 側の責務。
+- **利用元**: `cogs/rolepanel.py` / Web。
+- **扱うテーブル**: `rolepanel_panels`。
+
+### 公開関数
+
+| 関数 | 説明 |
+| --- | --- |
+| `await create_panel(db, ...)` | パネルを保存（upsert）。モード・ロール数を検証 |
+| `await get_panel(db, message_id)` | パネル取得 |
+| `await list_panels(db, guild_id, *, limit)` | 新しい順の一覧 |
+| `await add_roles(db, message_id, role_ids)` | 対象ロールを追加（上限 25 個） |
+| `await remove_roles(db, message_id, role_ids)` | 対象ロールを削除（最後の 1 個は不可） |
+| `toggle(role_ids, role_id)` | 付け外しの判定（`added` / `removed`） |
+| `plan_toggle(member_role_ids, panel_role_ids, selected, *, multiple)` | 選ばれた全ロールから一括の付け外し計画（`TogglePlan`：`add` / `remove` / `ignored`）を作る（複数選択対応・純粋関数） |
+| `validate_mode` / `clean_title` / `clean_description` / `normalize_role_ids` | 入力検証 |
+
+## services/welcome.py — ウェルカム設定
+
+- **機能概要**: ギルドごとの通知チャンネル・入退室メッセージ・自動付与ロール・有効フラグを保存し、プレースホルダーを置換する。
+- **利用元**: `cogs/welcome.py` / Web。
+- **扱うテーブル**: `welcome_settings`。
+
+### 公開関数
+
+| 関数 | 説明 |
+| --- | --- |
+| `await get_settings(db, guild_id)` | 設定取得（未保存は既定値） |
+| `await toggle_enabled(db, guild_id)` | ON/OFF を保存時点の値から 1 回だけ反転して保存（同時操作でも失わない）。戻り値は `WelcomeSettings` |
+| `await update_settings(db, guild_id, *, audit, **fields)` | 部分更新（未知キー・長すぎる文は `ValueError`） |
+| `render(template, *, user, mention, server, count)` | プレースホルダー置換（未知の `{}` は残す） |
+| `validate_message` / `normalize_auto_roles` | 入力検証 |
+
+## services/tickets.py — チケット
+
+- **機能概要**: チケットパネルの設定、チケットの作成・照会・終了、パネルごとの連番を扱う。チャンネル作成・権限設定は Cog 側。
+- **利用元**: `cogs/tickets.py` / Web。
+- **扱うテーブル**: `ticket_panels` / `tickets`。
+
+### 公開関数
+
+| 関数 | 説明 |
+| --- | --- |
+| `await create_panel(db, ...)` / `await get_panel(db, message_id)` | パネルの保存・取得 |
+| `await next_number(db, message_id)` | 連番を原子的に 1 つ進める |
+| `await open_ticket(db, *, guild_id, channel_id, user_id)` | チケット作成（既に開いていれば `None`） |
+| `await get_open_by_user` / `await get_by_channel` / `await open_count` | 照会 |
+| `await close_ticket(db, channel_id, closed_by)` | 一度きりの終了 |
+| `await unclaim(db, channel_id, user_id, *, force=False)` | 担当を外す（`unclaimed` / `not_claimed` / `other` / `missing` / `closed`）。`force=True` で管理者が他人の担当も解除 |
+| `channel_name(username, number)` | `ticket-0001-name` を生成 |
+
+## services/polls.py — 投票
+
+- **機能概要**: 投票の作成、単一/複数選択のトグル投票、集計、締切を扱う。選択肢は最大 5 個で `a`〜`e` の固定 ID を持つ。
+- **利用元**: `cogs/polls.py` / Web。
+- **扱うテーブル**: `polls` / `poll_votes`。
+
+### 公開関数
+
+| 関数 | 説明 |
+| --- | --- |
+| `parse_options(raw)` | `\|` / 改行区切りの文字列 → 2〜5 個の選択肢（`ValueError`） |
+| `await create(db, ..., duration_seconds=None, now=None)` / `await get(db, message_id)` | 保存・取得（`duration_seconds` で `ends_at` を計算） |
+| `await toggle_vote(db, message_id, user_id, option_id)` | 投票の追加/取消（`added` / `removed` / `invalid` / `ended`） |
+| `await counts` / `await voters` / `await total_voters` | 集計 |
+| `await end(db, message_id)` | 一度きりの締切 |
+| `await due(db, *, now, limit)` | 締切時刻が来た未終了の投票（自動締切用） |
+| `deadline_after(seconds, *, now)` | 今から `seconds` 秒後の締切時刻（UTC ISO 8601・純粋関数） |
+| `result_lines(poll, counts, *, total)` | 表示用の `(選択肢, 票数, 割合)` |
+
+## services/reminders.py — リマインダー
+
+- **機能概要**: リマインダーの登録・一覧・取消・期限判定・送信済み記録。期限は UTC の ISO 8601。
+- **利用元**: `cogs/reminders.py` / Web。
+- **扱うテーブル**: `reminders`。
+
+### 公開関数
+
+| 関数 | 説明 |
+| --- | --- |
+| `await create(db, ...)` | 登録（1 人 25 件まで、`ValueError`） |
+| `await list_active(db, user_id, *, limit)` | 未送信・未取消の一覧（期限順） |
+| `await cancel(db, reminder_id, user_id)` | 本人のものだけ取消 |
+| `await due(db, *, now, limit)` | 期限が来た未送信のもの |
+| `await mark_sent(db, reminder_id)` | 送信済みにする（一度きり） |
+| `due_iso` / `clean_content` | 期限計算と内容検証 |
+
+## services/tags.py — カスタムタグ
+
+- **機能概要**: サーバーごとの定型文の登録・取得・一覧・削除と利用回数。
+- **利用元**: `cogs/tags.py` / Web。
+- **扱うテーブル**: `tags`。
+
+### 公開関数
+
+| 関数 | 説明 |
+| --- | --- |
+| `await set_tag(db, ...)` | 登録・更新（upsert、200 個まで） |
+| `await get_tag` / `await list_tags` | 取得・一覧 |
+| `await delete_tag(db, guild_id, name)` | 削除（存在しなければ `False`） |
+| `await increment_uses(db, guild_id, name)` | 利用回数 +1 |
+| `clean_name` / `clean_content` | 入力検証 |
+
+## services/afk.py — AFK
+
+- **機能概要**: ギルドごとの AFK 状態（理由・開始時刻）の保存・取得・解除。
+- **利用元**: `cogs/afk.py` / Web。
+- **扱うテーブル**: `afk_states`。
+
+### 公開関数
+
+| 関数 | 説明 |
+| --- | --- |
+| `await set_afk(db, guild_id, user_id, reason)` | 登録・上書き |
+| `await get_afk(db, guild_id, user_id)` | 取得 |
+| `await clear_afk(db, guild_id, user_id)` | 解除し、解除前の状態を返す |
+| `await increment_mention(db, guild_id, user_id)` | 離席中のメンション件数を +1 し、増加後の件数を返す |
+| `format_elapsed(seconds)` / `summary(state, *, now)` | 「12分」「1時間5分」の整形と「離席時間: … ／ 離席中のメンション: …件」の文面（純粋関数） |
+| `clean_reason` | 理由の検証（既定値あり） |
+
+## services/giveaway.py — 抽選
+
+- **機能概要**: 抽選の作成・参加・期限判定・締切・当選者決定。
+- **利用元**: `cogs/giveaway.py` / Web。
+- **扱うテーブル**: `giveaways` / `giveaway_entries`。
+
+### 公開関数
+
+| 関数 | 説明 |
+| --- | --- |
+| `await create(db, ...)` / `await get(db, message_id)` | 保存・取得 |
+| `await join(db, message_id, user_id)` | 参加（`joined` / `already` / `ended` / `missing`） |
+| `await leave(db, message_id, user_id)` | 参加の取り消し（`left` / `not_joined` / `ended` / `missing`） |
+| `await entries` / `await entry_count` | 参加者 |
+| `await due(db, *, now, limit)` | 期限が来た未終了の抽選 |
+| `await finish(db, message_id)` | 一度きりの締切 |
+| `pick_winners(candidates, count, *, rng)` | 重複なしの当選者決定（純粋関数） |
+
+## services/tools.py — 便利ツールのロジック
+
+- **機能概要**: サイコロ表記の解析と実行、候補選択、コイントス、Embed 内容の検証。すべて Discord 非依存。
+- **利用元**: `cogs/tools.py` / Web。
+- **扱うテーブル**: なし。
+
+### 公開関数
+
+| 関数 | 説明 |
+| --- | --- |
+| `roll_dice(notation, *, rng)` | `2d6+3` 形式の実行（上限 100 個 / 1000 面） |
+| `parse_choices(raw)` / `choose(raw, *, rng)` | 候補の検証と選択 |
+| `flip_coin(*, rng)` | 表 / 裏 |
+| `parse_color(text)` | `#RRGGBB` などを整数へ |
+| `normalize_embed(*, title, description, color, footer)` | 長さ・色の検証 |
+
+## services/bot_bridge.py — Bot 状態のブリッジ
+
+- **機能概要**: 同一プロセスで動く Bot と Web の間で、読み取り専用のスナップショット（`ready`・`user`・ギルド一覧・チャンネル・ロール・`latency_ms`・更新時刻）を共有する。`services/` の `discord` 非依存ルールを守るため、Bot 側が dict を組み立てて渡し、ここは保持と取り出しだけを行う。
+- **利用元**: `main.py`（20 秒ごとに更新） / `web/app.py`。
+- **扱うテーブル**: なし（メモリ）。
+
+### 公開関数
+
+| 関数 | 説明 |
+| --- | --- |
+| `set_snapshot(dict)` | 最新スナップショットを差し替える |
+| `get_snapshot()` | 最新スナップショット（未接続なら `ready: False`） |
+| `started_at()` / `uptime_seconds()` | プロセス起動時刻と稼働秒数 |
+| `guild_ids()` / `find_guild(guild_id)` | スナップショット内のギルド ID・ギルド情報 |
+
+## services/command_stats.py — コマンド実行統計
+
+- **機能概要**: コマンド 1 実行ごとに `(日付, ギルド, コマンド)` の成功・失敗を加算する。プレフィックスとスラッシュの二重計上を避けるため、`main.py` 側で `on_command_completion` / `on_app_command_completion` を分けて記録する。
+- **利用元**: `main.py` / `web/`。
+- **扱うテーブル**: `command_stats`。
+
+### 公開関数
+
+| 関数 | 説明 |
+| --- | --- |
+| `record(db, guild_id, command, success=True)` | 1 回分を upsert |
+| `totals(db, guild_id, days=30)` | 成功・失敗の合計 |
+| `top_commands(db, guild_id, days=30, limit=10)` | 利用回数順と成功率 |
+
+## services/analytics.py — 統計集計
+
+- **機能概要**: 検知の日別件数と誤検知解除、処罰種別・検知ルールの内訳、チケットの状態と担当者別、投票・抽選・タグ・リマインダーの利用状況を集計する。Web 統計画面と JSON API の両方が使う。
+- **利用元**: `web/`。
+- **扱うテーブル**: `detections` / `punishments` / `tickets` / `polls` / `poll_votes` / `giveaways` / `giveaway_entries` / `tags` / `reminders` / `rolepanel_panels` / `backups`（すべて読取）。
+
+### 公開関数
+
+| 関数 | 説明 |
+| --- | --- |
+| `day_range(days)` | 連続した日付の並び（グラフのゼロ埋め用） |
+| `detection_daily(db, guild_id, days=30)` | 日別の検知件数・解除件数 |
+| `punishment_breakdown(db, guild_id, days=30)` | 処罰種別の内訳 |
+| `detection_rules(db, guild_id, days=30)` | 検知ルール別の件数 |
+| `ticket_summary(db, guild_id)` | 対応中 / 終了 / 未担当 / 担当者別 |
+| `usage_summary(db, guild_id)` | 投票・抽選・タグ・リマインダーなどの件数 |
+| `summary(db, guild_id, days=30)` | 上記をまとめた dict（統計画面・API 用） |
+
+## services/dashboard.py — 設定変更監査ログ
+
+- **機能概要**: Web ダッシュボードから設定を変更した記録（操作した人・操作・内容・日時）を残す。失敗した保存は記録しない。
+- **利用元**: `web/`。
+- **扱うテーブル**: `dashboard_audit_logs`。
+
+### 公開関数
+
+| 関数 | 説明 |
+| --- | --- |
+| `record(db, guild_id, actor, action, detail)` | 監査ログを 1 件追加 |
+| `list_logs(db, guild_id=None, limit=50)` | 新しい順に一覧（ギルド省略で全件） |
+
+## services/info.py — 情報・統計
+
+- **機能概要**: `/ping` 用の DB 応答時間、`/userinfo` 用の処罰件数集計、稼働時間の表示。
+- **利用元**: `cogs/info.py` / Web。
+- **扱うテーブル**: `punishments`（読取のみ）。
+
+### 公開関数
+
+| 関数 | 説明 |
+| --- | --- |
+| `await db_latency_ms(db, *, repeats)` | `SELECT 1` の往復時間（ミリ秒） |
+| `await punishment_summary(db, guild_id, user_id)` | 合計・警告数・最終日時 |
+| `format_uptime(seconds)` | `1日 2時間 3分` 形式 |
 
 ---
 

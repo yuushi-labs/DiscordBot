@@ -2,7 +2,7 @@
 
 **このリポジトリの Cogs 構成をひと目で分かるようにするカタログです。**
 
-> 第 1 弾実装（コア土台・オーナー Cog・`/setup`・管理・荒らし対策）に合わせて更新済み。`cogs/` を変更したら、**同一コミット / PR 内で**このファイルを更新してください（[`../AGENTS.md`](../AGENTS.md) 第 2 章・厳守）。
+> 第 1 弾（コア土台・オーナー Cog・`/setup`・管理・荒らし対策）、第 2 弾（ページ制 `/help`・ロールパネル・ウェルカム・チケット・投票・リマインダー・タグ・AFK・抽選・便利ツール・情報統計）、第 3 弾（人気 Bot の口コミを踏まえた UX 改良と Web ダッシュボード）に合わせて更新済み。`cogs/` を変更したら、**同一コミット / PR 内で**このファイルを更新してください（[`../AGENTS.md`](../AGENTS.md) 第 2 章・厳守）。
 
 ## 目的
 
@@ -25,10 +25,20 @@
 | --- | --- | --- | --- | --- |
 | `cogs/ui.py` | 共通 UI ヘルパー（Embed ビルダー・権限チェック・理由の保存/表示） | なし | なし | Cog ではない共通モジュール。Embed の色分け・切り詰め・`moderator_only` / `ensure_moderator` / `ensure_action`（操作別権限）/ `ensure_setup_operator` / `store_reason` / `display_reason` を提供 |
 | `cogs/owner.py` | オーナー専用: Cog のロード / アンロード / リロード・同期 | `/cog list` `/cog load` `/cog unload` `/cog reload` `/sync`（`@commands.is_owner()`） | なし | 依存: discord.py の extension API |
-| `cogs/help.py` | コマンド一覧を Embed で表示 | `/help` | なし | 既定 `help` は `help_command=None` で無効化済み |
+| `cogs/help.py` | ジャンル別ページ制ヘルプ（Button＋Select で切り替え）＋キーワード検索＋権限バッジ | `/help [genre] [query]` | あり（前へ / 目次 / 次へ Button・ジャンル Select） | 既定 `help` は `help_command=None` で無効化済み。表示はロード中のコマンドから自動生成。各コマンドに `👑 オーナー` / `🛡️ 管理者` / `👤 全員` のバッジを付ける |
 | `cogs/setup.py` | `/setup` 日本語ウィザード（Step 1〜4）と完了ダッシュボード | `/setup` | あり（ウィザード各ステップ・ダッシュボード・数値詳細 Modal） | 依存: `services/guild_settings`・`services/setup_sessions`・`services/backup` |
 | `cogs/admin.py` | 管理: モデレーション・履歴・監査ログ・構成バックアップ | `/warn` `/timeout` `/kick` `/ban` `/unban` `/purge` `/slowmode` `/lock` `/unlock` `/history` `/backup` | あり（BAN / Kick / purge / lock の確認 Button・理由 Modal） | 依存: `services/moderation`・`services/view_state`・`services/backup` |
-| `cogs/antiraid.py` | 荒らし対策: Heat 式アンチスパム・JoinGate・`/panic`・Anti-Nuke | `/panic on` `/panic off` `/antiraid status` | あり（検知ログの誤検知解除 Button・緊急ロックダウン確認/解除パネル） | 依存: `services/heat`・`antispam`・`raid`・`antinuke`・`detections`・`lockdown`・`view_state` |
+| `cogs/antiraid.py` | 荒らし対策: Heat 式アンチスパム・JoinGate・`/panic`・Anti-Nuke | `/panic on` `/panic off` `/antiraid status` | あり（検知ログの誤検知解除 Button・緊急ロックダウン確認/解除パネル） | 依存: `services/heat`・`antispam`・`raid`・`antinuke`・`detections`・`lockdown`・`view_state`・`punishment_notice`。処罰時は対象へ理由付き DM |
+| `cogs/rolepanel.py` | ロールパネル: セレクトでロールを付け外しするパネルと設定管理 | `/rolepanel` `/rolepanel create` `/rolepanel add` `/rolepanel remove` `/rolepanel list` | あり（ロール選択セレクト・表示更新 Button・所持ロール確認 Button） | 依存: `services/rolepanel`。複数選択は選んだ全ロールを一括処理。階層不足は「Bot のロールを上へ」と具体的に案内 |
+| `cogs/welcome.py` | 入室・退室メッセージ（Embed タイトル・カラー）と自動ロール | `/welcome` `/welcome setup` `/welcome status` | あり（プレビュー・テスト送信・ON/OFF Button） | 依存: `services/welcome`。ライブプレビューとロール階層の警告つき |
+| `cogs/tickets.py` | サポートチケット: パネル設置・専用チャンネル作成・担当者・担当解除・終了＋会話ログ | `/ticket` `/ticket panel` `/ticket add` `/ticket remove` `/ticket unclaim` `/ticket close` `/ticket status` | あり（作成 Button・担当 Button・担当解除 Button・閉じる確認 Button） | 依存: `services/tickets`・`services/guild_settings`（ログ）。終了時に Markdown の Transcript を添付 |
+| `cogs/polls.py` | ボタン式の投票・アンケート（リアルタイム集計・手動/自動締切） | `/poll` | あり（選択肢 5 つ＋自分の投票確認・取り消し・締切 Button） | 依存: `services/polls`・`services/duration`。`duration` 指定で `tasks.loop` が自動締切 |
+| `cogs/reminders.py` | リマインダー（SQLite 保存＋`tasks.loop` で通知） | `/remind` `/remind set` `/remind list` `/remind cancel` | あり（通知メッセージの +10分 / +1時間 / 完了 Button） | 依存: `services/reminders`・`services/duration`。DM 指定とチャンネルへのフォールバック |
+| `cogs/tags.py` | サーバーごとのカスタムタグ（定型文・FAQ・変数展開） | `/tag` `/tag set` `/tag get` `/tag list` `/tag delete` | あり（一覧から選んで表示する Select） | 依存: `services/tags`。`{user}` `{mention}` `{server}` `{channel}` を展開 |
+| `cogs/afk.py` | AFK（離席中）登録・メンション時の自動返信・解除時の離席時間/メンション件数サマリー | `/afk` | なし | 依存: `services/afk` |
+| `cogs/giveaway.py` | 参加ボタン付き抽選（自動締切・当選発表・再抽選・開催中の編集・参加の取り消し） | `/giveaway` `/giveaway start` `/giveaway list` `/giveaway end` `/giveaway edit` `/giveaway reroll` | あり（参加 Button・参加取り消し Button） | 依存: `services/giveaway`・`services/duration`・`services/view_state`。当選確率・必須ロール・既当選者除外の再抽選・DM 通知 |
+| `cogs/tools.py` | サイコロ・ランダム選択・コイントス・Modal で Embed 作成／編集 | `/dice` `/choose` `/coinflip` `/embed create` `/embed edit` | あり（Embed 作成フォームを開く Button） | 依存: `services/tools` |
+| `cogs/info.py` | 情報・統計（ユーザー・サーバー・アバター・応答速度） | `/userinfo` `/serverinfo` `/avatar` `/ping` | なし | 依存: `services/info`・`services/moderation`（間接） |
 
 - すべてのユーザー向けコマンドはハイブリッド（`/`・`.!`・`@Bot`）で実装している。プレフィックスは **`.!` の 2 文字**。
 - `cogs/` には DB 操作・判定ロジックを書かず、`services/` の関数を呼ぶだけにしている。
@@ -68,19 +78,27 @@
 
 ## cogs/help.py — ヘルプ
 
-- **機能概要**: ロード中のハイブリッドコマンドを Cog ごとに Embed で一覧表示する。
-- **ロード方法**: 常時ロード。
-- **依存**: なし。
+- **機能概要**: コマンドをジャンル（概要・目次 / サーバー管理 / 荒らし対策 / ロール・案内 / チケット / 便利ツール / 情報・統計 / オーナー / その他）に分け、1 ジャンル 1 ページの Embed で表示する。Button（前へ / 目次 / 次へ）と Select（ジャンル直接選択）でページを切り替える。表示内容はロード中のハイブリッドコマンドから毎回組み立てるため、Cog を追加すれば自動で反映される。
+- **ロード方法**: 常時ロード。`cog_load()` でヘルプの永続 View を `bot.add_view()` に登録する。
+- **依存**: なし（`cogs.ui` の Embed ビルダーのみ）。
 
 ### コマンド
 
 | コマンド | 種別 | 権限 | 説明 | 主な引数 |
 | --- | --- | --- | --- | --- |
-| `/help` | ハイブリッド | 全員 | コマンド一覧を表示 | なし |
+| `/help` | ハイブリッド | 全員 | ジャンル別のコマンド一覧・キーワード検索を表示 | `genre`（任意・ジャンルキー）, `query`（任意・検索語） |
+
+- 各コマンドに権限の目安（`👑 オーナー` / `🛡️ 管理者（権限名）` / `👤 全員`）を表示する。
+- `query` を渡すと、コマンド名・説明・エイリアスから検索して結果を 1 ページにまとめる（`.!help チケット` のようにジャンルに無い語を渡した場合も検索として扱う）。
 
 ### 永続 View
 
-なし。
+| `custom_id` | 種類 | 対象メッセージの持ち方 | 説明 |
+| --- | --- | --- | --- |
+| `help:page:prev` | Button | なし（ページ番号は View が保持） | 前のジャンルへ |
+| `help:page:home` | Button | なし | 目次（概要）へ戻る |
+| `help:page:next` | Button | なし | 次のジャンルへ |
+| `help:genre:select` | Select | なし | ジャンルを直接選択して移動 |
 
 ## cogs/setup.py — `/setup` ウィザード
 
@@ -209,9 +227,286 @@
 - ドライラン中は検知・スコア計算・記録のみ行い、実際の処罰（削除・タイムアウト・隔離・Kick・BAN・権限剥奪）は行わない。
 - Anti-Nuke は検知時にオーナーへ DM（失敗時はログチャンネル）で通知する。検知対象はチャンネル/ロールの削除・大量作成、BAN/Kick、メンバー/既存ロールへの管理者権限付与。他の Bot も除外せず検知する（自分自身のみ除外）。通知は実際の処置結果（成功・部分成功・失敗）を表示する。
 - 自動処置が成功した場合は `punishments` へ履歴を残す。初回違反で BAN まで飛ばず、手前の段階の実績がある場合だけ BAN する。
+- **処罰時は対象メンバーへ DM 通知する**（`TIMEOUT` / `QUARANTINE` / `KICK` / `BAN`、ドライラン時は送らない）。DM には「サーバー名・処置内容・検知項目・理由・スタッフへの連絡先」を入れ、Kick / BAN は追放前に送る。DM 拒否（`discord.Forbidden`）や `HTTPException` は握りつぶして処置を続行する（「理由も分からず黙って処罰された」という Wick / Auttaja の不満を潰す）。
 - 自サーバーの招待リンクはスパム判定から除外する（招待コードは 5 分キャッシュ）。
 - 隔離は隔離ロールの付与だけでなく、各テキストチャンネルに当該ロールの拒否上書きを設定する。
 - 連投・類似文の判定履歴はプロセス内メモリで保持する（永続 View の状態ではない）。
+
+## cogs/rolepanel.py — ロールパネル
+
+- **機能概要**: セレクトメニューからロールを付け外しできるパネルを投稿・管理する。単一選択（`single`）では別のロールを選ぶと切り替わり、複数選択（`multi`）では複数持てる。
+- **ロード方法**: 常時ロード。`cog_load()` でパネル View を `bot.add_view()` に登録する。
+- **依存**: `services/rolepanel`。
+
+### コマンド
+
+| コマンド | 種別 | 権限 | 説明 | 主な引数 |
+| --- | --- | --- | --- | --- |
+| `/rolepanel` | ハイブリッド | 全員 | 使い方の案内 | なし |
+| `/rolepanel create` | ハイブリッド | `manage_roles`＋Bot 権限 | パネルを投稿 | `title` `roles` `description` `mode` `channel` |
+| `/rolepanel add` | ハイブリッド | `manage_roles`＋Bot 権限 | 対象ロールを追加 | `message_id` `roles` |
+| `/rolepanel remove` | ハイブリッド | `manage_roles`＋Bot 権限 | 対象ロールを外す | `message_id` `roles` |
+| `/rolepanel list` | ハイブリッド | `manage_roles` | パネル一覧 | なし |
+
+### 永続 View
+
+| `custom_id` | 種類 | 対象メッセージの持ち方 | 説明 |
+| --- | --- | --- | --- |
+| `rolepanel:select` | Select | `message.id` → `rolepanel_panels` | ロールを付け外し（押した本人のロールのみ変更） |
+| `rolepanel:refresh` | Button | `message.id` → `rolepanel_panels` | パネルの表示を最新設定で更新 |
+| `rolepanel:check` | Button | `message.id` → `rolepanel_panels` | 押した人がこのパネルで今持っているロールをエフェメラル表示 |
+
+- 付与・剥奪の前に「Bot の最上位ロールより下か」「`managed` ロールでないか」「`manage_roles` 権限があるか」を毎回検証する。
+- 階層不足のときは「Bot のロール（`@Bot`）が `@対象` より下にあります。サーバー設定 → ロール で Bot を上へ移動してください」と、どこを直すかまで案内する（Carl-bot の FAQ でも最大の失敗原因とされている）。パネル Embed にも設定の問題を一覧で出す。
+- `single` は Carl-bot の「unique」と同じく、別のロールを選ぶと他の対象ロールを自動で外す。
+- **複数選択（`multi`）はセレクトで選ばれたロールをすべて処理**し、付け外しを `add_roles` / `remove_roles` の一括呼び出しにする。結果は「付けた／外したロール」と「変更できなかったロール（理由付き）」を 1 つのエフェメラル Embed にまとめる。
+- ロールの付け外しは本人の操作なので、実行者はパネルの利用者（権限不要）。設定変更コマンドは `manage_roles` を要求する。
+
+## cogs/welcome.py — ウェルカム
+
+- **機能概要**: 入室・退室メッセージと自動付与ロールを設定する。`{user}` `{mention}` `{server}` `{count}` のプレースホルダーに対応し、`on_member_join` / `on_member_remove` で送信する。
+- **ロード方法**: 常時ロード。`cog_load()` で設定パネルの View を `bot.add_view()` に登録する。
+- **依存**: `services/welcome`。
+
+### コマンド
+
+| コマンド | 種別 | 権限 | 説明 | 主な引数 |
+| --- | --- | --- | --- | --- |
+| `/welcome` | ハイブリッド | 全員 | 現在の設定を表示 | なし |
+| `/welcome setup` | ハイブリッド | `manage_guild`＋Bot `manage_roles` | 通知先・メッセージ・Embed・自動ロールを設定 | `channel` `join_message` `leave_message` `auto_roles` `enabled` `embed_title` `embed_color` |
+| `/welcome status` | ハイブリッド | 全員 | 現在の設定を表示 | なし |
+
+### 永続 View
+
+| `custom_id` | 種類 | 対象メッセージの持ち方 | 説明 |
+| --- | --- | --- | --- |
+| `welcome:live` | Button | なし（`guild_id` から `welcome_settings` を取得） | 押した人の名前・アバターで Embed をエフェメラル表示（送信しないライブプレビュー） |
+| `welcome:preview` | Button | なし（同上） | 入室メッセージをテスト送信 |
+| `welcome:toggle` | Button | なし（同上） | ウェルカムの ON / OFF を切り替え |
+
+- ボタンは `manage_guild` 権限を押下のたびに検証する。
+- 設定画面には自動付与ロールが Bot の最上位ロール以上にある場合の警告を出す（設定しても黙って失敗する、という口コミの不満を潰す）。
+- 入退室メッセージは Embed（タイトル・カラー・サムネイル付き）で送る。プレビューと本番は同じ組み立て関数を使うため、見た目が一致する。
+- 自動ロールは付与に失敗してもメッセージ送信は続行し、理由をログに残す（`discord.Forbidden` / `HTTPException` を捕捉）。
+
+## cogs/tickets.py — チケット
+
+- **機能概要**: 問い合わせボタン付きパネルを設置し、押されたら専用テキストチャンネルを作成する。1 人 1 件までの重複制限、サポートロールの閲覧許可、終了時のログ出力に対応する。
+- **ロード方法**: 常時ロード。`cog_load()` で 3 種類の View（パネル・チケット内操作・閉じる確認）を `bot.add_view()` に登録する。
+- **依存**: `services/tickets`・`services/guild_settings`（ログチャンネル）。
+
+### コマンド
+
+| コマンド | 種別 | 権限 | 説明 | 主な引数 |
+| --- | --- | --- | --- | --- |
+| `/ticket` | ハイブリッド | 全員 | 使い方の案内 | なし |
+| `/ticket panel` | ハイブリッド | `manage_channels`＋Bot 権限 | パネルを設置 | `channel` `category` `support_roles` |
+| `/ticket add` | ハイブリッド | `manage_channels`＋Bot 権限 | このチケットにメンバーを追加 | `member` |
+| `/ticket remove` | ハイブリッド | `manage_channels`＋Bot 権限 | このチケットからメンバーを外す（個別の閲覧権限を削除） | `member` |
+| `/ticket unclaim` | ハイブリッド | 担当者本人 or スタッフ | このチケットの担当を外す | なし |
+| `/ticket close` | ハイブリッド | 作成者 or `manage_channels` | 確認 Button 付きでチケットを閉じる | なし |
+| `/ticket status` | ハイブリッド | `manage_channels` | 開いているチケット数を表示 | なし |
+
+### 永続 View
+
+| `custom_id` | 種類 | 対象メッセージの持ち方 | 説明 |
+| --- | --- | --- | --- |
+| `tickets:panel:create` | Button | `message.id` → `ticket_panels` | チケットチャンネルを作成 |
+| `tickets:claim` | Button | `channel.id` → `tickets` | スタッフが「担当する」（Embed の担当者欄を即更新し、ログにも残す） |
+| `tickets:unclaim:confirm` | Button | `channel.id` → `tickets` | 担当者が「担当を外す」（Embed を「🙋 未担当」に戻す） |
+| `tickets:close:request` | Button | `channel.id` → `tickets` | 閉じる確認を表示 |
+| `tickets:close:confirm` | Button | `channel.id` → `tickets` | 会話ログを保存してチャンネルを削除 |
+| `tickets:close:cancel` | Button | なし | 閉じるのをキャンセル |
+
+- チケット作成は `defer` 後に行い、チャンネル作成に失敗した場合はエラー Embed を返す。
+- `@everyone` の閲覧を明示的に拒否し、作成者・サポートロール・Bot だけが見られる。
+- 連番は `ticket_panels.counter` を `BEGIN IMMEDIATE` で原子的に増やす（同時押しでも重複しない）。
+- チケットチャンネルが Discord 側で削除されていた場合は、作成時に `fetch_channel` で確認して `NotFound` のときだけ行を閉じる（作成者が新しいチケットを開けるように）。会話ログ（Transcript）を保存できない間はチャンネルを削除せず、もう一度「閉じる」で再試行できる。
+- サポートロールに `@everyone` は指定できない（チケットが全員に公開されないように）。会話ログを保存できずチャンネルを残している間は、「終了処理中」として新しいチケットの作成を止める。
+- 期限ものの `tasks.loop` は 1 件の失敗で止めず、送信に失敗したリマインダーは `next_attempt_at` で 5 分待って再試行する。通知のメンションは登録者本人だけを許可する。再試行は最大 5 回で、上限に達した通知は送信を諦めた終了状態として記録し、一覧や登録上限の枠に残さない（`services/reminders.retry_later` に集約）。
+- 1 人 1 件。すでに開いているときは既存チャンネルを案内し、連打しても増えない。
+- 閉じられるのは作成者かスタッフ（`manage_channels` / 管理者 / 設定済み管理者ロール）。担当はスタッフだけで、作成者は担当者になれない。
+- **担当の解除**: 担当者が再度「担当する」を押すと「担当を外す」Button を出し、`/ticket unclaim` でも解除できる（本人またはスタッフ）。解除するとチケット冒頭の Embed を「🙋 未担当」に戻す。
+- **`/ticket remove <member>`**: チャンネルの個別権限上書きを削除してメンバーを外す。作成者・Bot 自身・実行した本人は外せない。ロールで閲覧できるスタッフには効かない旨を結果 Embed に明記する。
+- 終了時は直近 500 件の会話を Markdown（`.md`）にまとめ、ログチャンネルへ添付送信する。ログ未設定なら作成者の DM、それも失敗したら「保存先が未設定」と案内する。Transcript には個人情報が入るため、ログチャンネルはスタッフ限定にするよう `web/README.md` と本節で注意する。
+
+## cogs/polls.py — 投票・アンケート
+
+- **機能概要**: タイトルと 2〜5 個の選択肢からボタン式アンケートを投稿する。投票はリアルタイム集計（票数・割合・バー・投票者）し、作成者かモデレーターが締め切れる。匿名モードでは投票者を表示しない。
+- **ロード方法**: 常時ロード。`cog_load()` で投票 View を `bot.add_view()` に登録する。
+- **依存**: `services/polls`。
+
+### コマンド
+
+| コマンド | 種別 | 権限 | 説明 | 主な引数 |
+| --- | --- | --- | --- | --- |
+| `/poll` | ハイブリッド | 全員 | アンケートを作成 | `title` `options` `multiple` `anonymous` `duration` |
+
+### 永続 View
+
+| `custom_id` | 種類 | 対象メッセージの持ち方 | 説明 |
+| --- | --- | --- | --- |
+| `poll:vote:a` | Button | `message.id` → `polls` / `poll_votes` | 選択肢 A に投票（再押下で取り消し） |
+| `poll:vote:b` | Button | 同上 | 選択肢 B |
+| `poll:vote:c` | Button | 同上 | 選択肢 C |
+| `poll:vote:d` | Button | 同上 | 選択肢 D |
+| `poll:vote:e` | Button | 同上 | 選択肢 E |
+| `poll:mine` | Button | `message.id` → `poll_votes` | 自分の投票内容をエフェメラル表示 |
+| `poll:reset` | Button | `message.id` → `poll_votes` | 自分の投票をすべて取り消す |
+| `poll:end` | Button | `message.id` → `polls` | 締め切り（作成者 or `manage_messages`） |
+
+- 集計は `█████░░░░░ 50% (3票)` のバー付きで、投票のたびにリアルタイム更新する。
+- 単一選択では別の選択肢を押すと投票先が置き換わる。複数選択では各選択肢をトグルできる。
+- 選択肢は `|` または改行区切りで 2〜5 個。重複・長すぎる選択肢は拒否する。
+- `duration`（例: `30m`・`2h`）を指定すると `tasks.loop`（20 秒間隔）が期限に自動で締め切り、Embed とボタンを更新する。Embed には締切時刻を `<t:...:R>` で表示する。
+- 締切時の表示更新は、手動締切では押されたメッセージを直接 `edit_original_response()` で更新し（再取得に依存しない）、自動締切ではチャンネルからメッセージを再取得して更新する。失敗（DB 例外を含む）は保留に登録して 20 秒周期で再試行するが、メッセージの取得／編集が `NotFound` または `Forbidden` の場合は保留を外して再試行しない。
+
+## cogs/reminders.py — リマインダー
+
+- **機能概要**: `/remind set 10m 内容` で登録し、期限到来時にメンションで通知する。SQLite に保存するため再起動しても消えない。
+- **ロード方法**: 常時ロード。`tasks.loop`（20 秒間隔）は `on_ready` で開始し、`cog_unload()` で停止する。
+- **依存**: `services/reminders`・`services/duration`。
+
+### コマンド
+
+| コマンド | 種別 | 権限 | 説明 | 主な引数 |
+| --- | --- | --- | --- | --- |
+| `/remind` | ハイブリッド | 全員 | 使い方の案内 | なし |
+| `/remind set` | ハイブリッド | 全員 | リマインダーを登録 | `when` `content` `destination`（このチャンネル / DM） |
+| `/remind list` | ハイブリッド | 全員 | 自分のリマインダー一覧 | なし |
+| `/remind cancel` | ハイブリッド | 全員 | 自分のリマインダーを取り消し | `number` |
+
+### 永続 View
+
+| `custom_id` | 種類 | 対象メッセージの持ち方 | 説明 |
+| --- | --- | --- | --- |
+| `reminders:snooze_short` | Button | `message.id` → `reminders.message_id` | 10 分後に同じ内容で再通知 |
+| `reminders:snooze_long` | Button | 同上 | 1 時間後に再通知 |
+| `reminders:complete` | Button | 同上 | 完了にする（一度きり） |
+
+- 通知は本人だけが操作できる。スヌーズ・完了は一度きりで、押したあとはボタンを外して文面を更新する。
+- DM 指定で送れない（DM 拒否など）場合は、元のチャンネルへ自動でフォールバックする。
+- 1 人 25 件まで。送信先が削除済みの場合は送信済みとして片付ける。
+
+## cogs/tags.py — カスタムタグ
+
+- **機能概要**: サーバーごとの定型文・FAQ を登録し、`/tag get 名前` で呼び出す。利用回数を記録する。
+- **ロード方法**: 常時ロード。
+- **依存**: `services/tags`。
+
+### コマンド
+
+| コマンド | 種別 | 権限 | 説明 | 主な引数 |
+| --- | --- | --- | --- | --- |
+| `/tag` | ハイブリッド | 全員 | 使い方の案内 | なし |
+| `/tag set` | ハイブリッド | 全員 | タグを登録・更新 | `name` `content` |
+| `/tag get` | ハイブリッド | 全員 | タグを表示 | `name` |
+| `/tag list` | ハイブリッド | 全員 | タグ一覧 | なし |
+| `/tag delete` | ハイブリッド | 登録者 or `manage_messages` | タグを削除 | `name` |
+
+### 永続 View
+
+| `custom_id` | 種類 | 対象メッセージの持ち方 | 説明 |
+| --- | --- | --- | --- |
+| `tag:select` | Select | なし（選択値がタグ名） | 一覧から選んだタグをその場で表示し、利用回数を加算 |
+
+- タグ名は英小文字・数字・`-`・`_` の 32 文字以内。内容は 1800 文字以内。メンションは `allowed_mentions=none` で飛ばさない。
+- 本文の `{user}` `{mention}` `{server}` `{channel}` は呼び出した人・チャンネルで展開される（未知の `{}` はそのまま）。
+- 一覧の Select は最大 25 件。それ以上は `/tag get 名前` を使う。
+
+## cogs/afk.py — AFK（離席中）
+
+- **機能概要**: `/afk 理由` で離席中を登録し、メンションされたときに理由を自動返信する。本人が通常のメッセージを送ると自動解除し、おかえりなさいを表示する。
+- **ロード方法**: 常時ロード。
+- **依存**: `services/afk`。
+
+### コマンド
+
+| コマンド | 種別 | 権限 | 説明 | 主な引数 |
+| --- | --- | --- | --- | --- |
+| `/afk` | ハイブリッド | 全員 | 離席中を登録 | `reason`（任意） |
+
+### 永続 View
+
+なし。
+
+- 自動返信はメッセージ 1 件につき 1 回だけ。Bot と自分自身へのメンションは対象外。
+- 離席中のメンション件数を記録し、本人が戻って AFK を解除したときに「おかえりなさい！離席時間: 12分 ／ 離席中のメンション: 3 件」とまとめて表示する。
+
+## cogs/giveaway.py — 抽選
+
+- **機能概要**: `/giveaway start 1h 景品 3` で参加ボタン付きの抽選を投稿し、期限到来時に自動で抽選・結果発表する。再抽選にも対応。
+- **ロード方法**: 常時ロード。`cog_load()` で参加 View を登録し、`tasks.loop`（20 秒間隔）を `on_ready` で開始する。
+- **依存**: `services/giveaway`・`services/duration`。
+
+### コマンド
+
+| コマンド | 種別 | 権限 | 説明 | 主な引数 |
+| --- | --- | --- | --- | --- |
+| `/giveaway` | ハイブリッド | 全員 | 使い方の案内 | なし |
+| `/giveaway start` | ハイブリッド | `manage_guild` | 抽選を開始 | `when` `prize` `winners` `channel` `required_role` |
+| `/giveaway list` | ハイブリッド | 全員 | 抽選一覧 | なし |
+| `/giveaway end` | ハイブリッド | `manage_guild` | 即時に締め切って抽選 | `message_id` |
+| `/giveaway edit` | ハイブリッド | `manage_guild` | 開催中の景品・当選人数・締切延長を変更 | `message_id` `prize` `winners` `extend` |
+| `/giveaway reroll` | ハイブリッド | `manage_guild` | 既当選者を除いて再抽選 | `message_id` |
+
+### 永続 View
+
+| `custom_id` | 種類 | 対象メッセージの持ち方 | 説明 |
+| --- | --- | --- | --- |
+| `giveaway:join` | Button | `message.id` → `giveaways` / `giveaway_entries` | 抽選に参加（重複参加は不可・必須ロールを検証） |
+| `giveaway:leave` | Button | エフェメラル `message.id` → `view_states`（kind `giveaway_leave`） | 参加を取り消す（間違えて参加したときの辞退） |
+
+- Embed に参加者数・当選確率（例: 約 25.0%）・相対時刻 `<t:...:R>` を表示する。条件（必須ロール）も明記する。
+- 「参加する」を押したときのエフェメラルに「🚪 参加を取り消す」を出し、ワンタップで辞退できる（GiveawayBot の「間違えて参加しても抜けられない」を解消）。参加・辞退のたびに元の抽選 Embed（参加者数・当選確率）を即時更新する。
+- 再抽選は既当選者を DB（`giveaways.winner_ids`）から除外する（GiveawayBot の「同じ人がまた当たる」不満を潰す）。
+- 当選時はチャンネルでのメンションに加え、当選者へ DM で通知する（送れない人は黙ってスキップ）。
+- 必須ロールは参加ボタンを押した時点で検証する。
+
+## cogs/tools.py — 便利ツール
+
+- **機能概要**: サイコロ（`2d6+3`）、候補からのランダム選択、コイントス、Modal で Embed を作成して投稿する。
+- **ロード方法**: 常時ロード。`cog_load()` で Embed 作成ボタンの View を登録する。
+- **依存**: `services/tools`。
+
+### コマンド
+
+| コマンド | 種別 | 権限 | 説明 | 主な引数 |
+| --- | --- | --- | --- | --- |
+| `/dice` | ハイブリッド | 全員 | サイコロを振る | `notation`（任意・既定 `1d6`） |
+| `/choose` | ハイブリッド | 全員 | 候補から 1 つ選ぶ | `options` |
+| `/coinflip` | ハイブリッド | 全員 | コイントス | なし |
+| `/embed create` | ハイブリッド（`fallback`） | `manage_messages` | Embed 作成フォームを開く（プレフィックスは `.!embed`） | `channel`（任意） |
+| `/embed edit` | ハイブリッド | `manage_messages` | Bot が投稿した Embed を Modal で後から編集 | `message_id` `channel`（任意） |
+
+### 永続 View
+
+| `custom_id` | 種類 | 対象メッセージの持ち方 | 説明 |
+| --- | --- | --- | --- |
+| `tools:embed:open` | Button | `message.id` → `view_states`（kind `tools_embed`、投稿先チャンネル） | Embed 作成 Modal を開く |
+| `tools:embed:edit` | Button | `message.id` → `view_states`（kind `tools_embed_edit`、対象チャンネルとメッセージ ID） | `.!` プレフィックスから Embed 編集 Modal を開く |
+
+- Modal の送信時にも `manage_messages` を再検証する。タイトル・本文・色・フッターは `services/tools.normalize_embed` で長さと色形式を検証する。
+- `/embed edit` は Bot 自身が投稿した Embed だけを対象にし、既存の内容を Modal に初期表示する（投稿後に直せない、という不満を潰す）。プレフィックス（`.!embed edit`）ではボタンを押してからフォームを開く（Modal はボタン操作から開く）。
+
+## cogs/info.py — 情報・統計
+
+- **機能概要**: ユーザー情報（参加日・アカウント作成日・ロール・処罰件数）、サーバー統計（メンバー・Bot 数・チャンネル数・ブースト）、アバター拡大、応答速度（Gateway / DB / 稼働時間 / バージョン）を表示する。
+- **ロード方法**: 常時ロード。
+- **依存**: `services/info`（`services/moderation` の履歴を集計）。
+
+### コマンド
+
+| コマンド | 種別 | 権限 | 説明 | 主な引数 |
+| --- | --- | --- | --- | --- |
+| `/userinfo` | ハイブリッド | 全員 | ユーザー情報を表示 | `member`（任意） |
+| `/serverinfo` | ハイブリッド | 全員 | サーバー統計を表示 | なし |
+| `/avatar` | ハイブリッド | 全員 | アバターを拡大表示 | `member`（任意） |
+| `/ping` | ハイブリッド | 全員 | 応答速度・稼働時間を表示 | なし |
+
+### 永続 View
+
+なし。
 
 ---
 

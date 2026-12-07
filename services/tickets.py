@@ -1,0 +1,400 @@
+"""チケット（サポート問い合わせ）のパネルとチケット状態を扱う。
+
+Discord のチャンネル作成・権限設定は `cogs/tickets.py`。ここでは
+「パネルの設定」「誰がどのチャンネルで開いているか」「連番」を SQLite に保存する。
+"""
+
+from __future__ import annotations
+
+import json
+import re
+from collections.abc import Iterable, Mapping
+from dataclasses import dataclass, field
+from datetime import UTC, datetime
+
+from services.database import Database
+
+MAX_SUPPORT_ROLES = 10
+MAX_TRANSCRIPT_MESSAGES = 500
+MAX_TRANSCRIPT_CHARS = 180_000
+
+
+@dataclass(slots=True)
+class TicketPanel:
+    message_id: int
+    guild_id: int
+    channel_id: int
+    category_id: int | None = None
+    support_role_ids: list[int] = field(default_factory=list)
+    counter: int = 0
+    created_at: str = ""
+
+
+@dataclass(slots=True)
+class Ticket:
+    id: int
+    guild_id: int
+    channel_id: int
+    user_id: int
+    status: str = "open"
+    created_at: str = ""
+    closed_at: str | None = None
+    closed_by: int | None = None
+    claimed_by: int | None = None
+    claimed_at: str | None = None
+
+
+def _now() -> str:
+    return datetime.now(UTC).isoformat()
+
+
+def _parse_ids(raw: str | None) -> list[int]:
+    try:
+        values = json.loads(raw or "[]")
+    except (TypeError, ValueError):
+        return []
+    result: list[int] = []
+    for value in values if isinstance(values, list) else []:
+        try:
+            result.append(int(value))
+        except (TypeError, ValueError):
+            continue
+    return result
+
+
+def _panel_row(row) -> TicketPanel:
+    return TicketPanel(
+        message_id=int(row["message_id"]),
+        guild_id=int(row["guild_id"]),
+        channel_id=int(row["channel_id"]),
+        category_id=int(row["category_id"]) if row["category_id"] is not None else None,
+        support_role_ids=_parse_ids(row["support_role_ids"]),
+        counter=int(row["counter"]),
+        created_at=str(row["created_at"]),
+    )
+
+
+def _ticket_row(row) -> Ticket:
+    return Ticket(
+        id=int(row["id"]),
+        guild_id=int(row["guild_id"]),
+        channel_id=int(row["channel_id"]),
+        user_id=int(row["user_id"]),
+        status=str(row["status"]),
+        created_at=str(row["created_at"]),
+        closed_at=row["closed_at"],
+        closed_by=int(row["closed_by"]) if row["closed_by"] is not None else None,
+        claimed_by=int(row["claimed_by"]) if row["claimed_by"] is not None else None,
+        claimed_at=row["claimed_at"],
+    )
+
+
+def normalize_support_roles(role_ids: list[int]) -> list[int]:
+    unique: list[int] = []
+    for role_id in role_ids:
+        value = int(role_id)
+        if value not in unique:
+            unique.append(value)
+    if len(unique) > MAX_SUPPORT_ROLES:
+        raise ValueError(f"サポートロールは {MAX_SUPPORT_ROLES} 個までです。")
+    return unique
+
+
+def channel_name(username: str, number: int) -> str:
+    """チケットチャンネル名（`ticket-0001-username`）を作る。Discord の 100 文字制限に収める。"""
+    safe = re.sub(r"[^a-z0-9_-]+", "-", (username or "user").lower()).strip("-")
+    safe = safe[:60] or "user"
+    return f"ticket-{number:04d}-{safe}"[:100]
+
+
+async def create_panel(
+    db: Database,
+    *,
+    message_id: int,
+    guild_id: int,
+    channel_id: int,
+    category_id: int | None = None,
+    support_role_ids: list[int] | None = None,
+) -> TicketPanel:
+    panel = TicketPanel(
+        message_id=int(message_id),
+        guild_id=int(guild_id),
+        channel_id=int(channel_id),
+        category_id=int(category_id) if category_id is not None else None,
+        support_role_ids=normalize_support_roles(support_role_ids or []),
+        created_at=_now(),
+    )
+    await db.write(
+        """
+        INSERT INTO ticket_panels (message_id, guild_id, channel_id, category_id, support_role_ids, counter, created_at)
+        VALUES (?, ?, ?, ?, ?, 0, ?)
+        ON CONFLICT(message_id) DO UPDATE SET
+            guild_id = excluded.guild_id,
+            channel_id = excluded.channel_id,
+            category_id = excluded.category_id,
+            support_role_ids = excluded.support_role_ids
+        """,
+        (
+            panel.message_id,
+            panel.guild_id,
+            panel.channel_id,
+            panel.category_id,
+            json.dumps(panel.support_role_ids),
+            panel.created_at,
+        ),
+    )
+    return panel
+
+
+async def get_panel(db: Database, message_id: int) -> TicketPanel | None:
+    cursor = await db.conn.execute("SELECT * FROM ticket_panels WHERE message_id = ?", (int(message_id),))
+    row = await cursor.fetchone()
+    await cursor.close()
+    return _panel_row(row) if row else None
+
+
+async def next_number(db: Database, message_id: int) -> int:
+    """パネルごとのチケット連番を 1 つ進めて返す（同時押しでも重複しない）。"""
+    async with db.transaction() as conn:
+        cursor = await conn.execute(
+            "UPDATE ticket_panels SET counter = counter + 1 WHERE message_id = ? RETURNING counter",
+            (int(message_id),),
+        )
+        row = await cursor.fetchone()
+        await cursor.close()
+        if row is None:
+            return 0
+    return int(row[0])
+
+
+async def open_ticket(db: Database, *, guild_id: int, channel_id: int, user_id: int) -> Ticket | None:
+    """チケットを開く。同じサーバーで既に開いているチケットがあれば `None`。"""
+    async with db.transaction() as conn:
+        existing = await get_open_by_user(db, guild_id, user_id)
+        if existing is not None:
+            return None
+        created = _now()
+        cursor = await conn.execute(
+            """
+            INSERT INTO tickets (guild_id, channel_id, user_id, status, created_at)
+            VALUES (?, ?, ?, 'open', ?)
+            """,
+            (int(guild_id), int(channel_id), int(user_id), created),
+        )
+        ticket_id = int(cursor.lastrowid or 0)
+        await cursor.close()
+    return Ticket(
+        id=ticket_id,
+        guild_id=int(guild_id),
+        channel_id=int(channel_id),
+        user_id=int(user_id),
+        created_at=created,
+    )
+
+
+async def get_open_by_user(db: Database, guild_id: int, user_id: int) -> Ticket | None:
+    cursor = await db.conn.execute(
+        "SELECT * FROM tickets WHERE guild_id = ? AND user_id = ? AND status = 'open' ORDER BY id DESC LIMIT 1",
+        (int(guild_id), int(user_id)),
+    )
+    row = await cursor.fetchone()
+    await cursor.close()
+    return _ticket_row(row) if row else None
+
+
+async def get_latest_by_user(db: Database, guild_id: int, user_id: int) -> Ticket | None:
+    """その利用者の最新チケット（状態を問わない）。終了処理中の重複作成を防ぐために使う。"""
+    cursor = await db.conn.execute(
+        "SELECT * FROM tickets WHERE guild_id = ? AND user_id = ? ORDER BY id DESC LIMIT 1",
+        (int(guild_id), int(user_id)),
+    )
+    row = await cursor.fetchone()
+    await cursor.close()
+    return _ticket_row(row) if row else None
+
+
+async def get_by_channel(db: Database, channel_id: int) -> Ticket | None:
+    cursor = await db.conn.execute(
+        "SELECT * FROM tickets WHERE channel_id = ? ORDER BY id DESC LIMIT 1",
+        (int(channel_id),),
+    )
+    row = await cursor.fetchone()
+    await cursor.close()
+    return _ticket_row(row) if row else None
+
+
+async def close_ticket(db: Database, channel_id: int, closed_by: int) -> Ticket | None:
+    """開いているチケットを閉じる。すでに閉じていれば `None`。"""
+    async with db.transaction() as conn:
+        ticket = await get_by_channel(db, channel_id)
+        if ticket is None or ticket.status != "open":
+            return None
+        closed_at = _now()
+        await conn.execute(
+            "UPDATE tickets SET status = 'closed', closed_at = ?, closed_by = ? WHERE id = ?",
+            (closed_at, int(closed_by), ticket.id),
+        )
+    return Ticket(
+        id=ticket.id,
+        guild_id=ticket.guild_id,
+        channel_id=ticket.channel_id,
+        user_id=ticket.user_id,
+        status="closed",
+        created_at=ticket.created_at,
+        closed_at=closed_at,
+        closed_by=int(closed_by),
+        claimed_by=ticket.claimed_by,
+        claimed_at=ticket.claimed_at,
+    )
+
+
+async def close_missing_channel(db: Database, channel_id: int) -> bool:
+    """Discord 側で削除されたチケットの行を閉じる（作成者が新しいチケットを開けるようにする）。"""
+    updated = await db.write(
+        "UPDATE tickets SET status = 'closed', closed_at = ?, closed_by = NULL "
+        "WHERE channel_id = ? AND status = 'open'",
+        (_now(), int(channel_id)),
+    )
+    return bool(updated)
+
+
+async def claim(db: Database, channel_id: int, staff_id: int) -> tuple[str, Ticket | None]:
+    """チケットの担当者を立てる。
+
+    戻り値は `(結果, 最新のチケット)`。結果は `claimed` / `already`（別の人が担当中） /
+    `mine`（すでに自分が担当） / `missing` / `closed`。
+    """
+    async with db.transaction() as conn:
+        ticket = await get_by_channel(db, channel_id)
+        if ticket is None:
+            return "missing", None
+        if ticket.status != "open":
+            return "closed", ticket
+        if ticket.claimed_by is not None:
+            return ("mine" if ticket.claimed_by == int(staff_id) else "already"), ticket
+        claimed_at = _now()
+        await conn.execute(
+            "UPDATE tickets SET claimed_by = ?, claimed_at = ? WHERE id = ? AND claimed_by IS NULL",
+            (int(staff_id), claimed_at, ticket.id),
+        )
+        ticket.claimed_by = int(staff_id)
+        ticket.claimed_at = claimed_at
+    return "claimed", ticket
+
+
+async def unclaim(
+    db: Database,
+    channel_id: int,
+    user_id: int,
+    *,
+    force: bool = False,
+) -> tuple[str, Ticket | None]:
+    """チケットの担当を外す。
+
+    戻り値は `(結果, 最新のチケット)`。結果は `unclaimed` / `not_claimed`（担当者なし） /
+    `other`（別の人が担当中。`force=True` の管理者だけ解除できる） / `missing` / `closed`。
+    """
+    async with db.transaction() as conn:
+        ticket = await get_by_channel(db, channel_id)
+        if ticket is None:
+            return "missing", None
+        if ticket.status != "open":
+            return "closed", ticket
+        if ticket.claimed_by is None:
+            return "not_claimed", ticket
+        if ticket.claimed_by != int(user_id) and not force:
+            return "other", ticket
+        await conn.execute(
+            "UPDATE tickets SET claimed_by = NULL, claimed_at = NULL WHERE id = ?",
+            (ticket.id,),
+        )
+        ticket.claimed_by = None
+        ticket.claimed_at = None
+    return "unclaimed", ticket
+
+
+def transcript_filename(ticket: Ticket, channel_name: str | None = None) -> str:
+    """Transcript のファイル名（`ticket-0001-username.md`）。"""
+    base = channel_name or f"ticket-{ticket.id:04d}"
+    safe = re.sub(r"[^a-z0-9_-]+", "-", base.lower()).strip("-") or f"ticket-{ticket.id:04d}"
+    return f"{safe[:90]}.md"
+
+
+def build_transcript(
+    ticket: Ticket,
+    messages: Iterable[Mapping[str, object]],
+    *,
+    channel_name: str | None = None,
+    closed_by: int | None = None,
+) -> str:
+    """チケットの会話ログを Markdown で組み立てる（純粋関数）。
+
+    `messages` の各要素は `author` / `author_id` / `created_at` / `content` /
+    `attachments`（URL の並び）を持つ Mapping。Discord の型に依存しない。
+    """
+    title = f"# チケット #{ticket.id:04d} の会話ログ"
+    if channel_name:
+        title = f"# チケット #{ticket.id:04d}（{channel_name}）の会話ログ"
+    lines = [
+        title,
+        "",
+        f"- 作成者: <@{ticket.user_id}>（`{ticket.user_id}`）",
+        f"- チャンネル ID: `{ticket.channel_id}`",
+        f"- 開設: {ticket.created_at}",
+    ]
+    if closed_by is not None:
+        lines.append(f"- 閉じた日時: {_now()}")
+        lines.append(f"- 閉じた人: <@{closed_by}>（`{closed_by}`）")
+    if ticket.claimed_by is not None:
+        lines.append(f"- 担当者: <@{ticket.claimed_by}>（`{ticket.claimed_by}`）")
+    lines.extend(["", "---", ""])
+
+    collected = list(messages)[:MAX_TRANSCRIPT_MESSAGES]
+    if not collected:
+        lines.append("（メッセージはありませんでした）")
+    for message in collected:
+        author = str(message.get("author") or "不明なユーザー")
+        author_id = message.get("author_id")
+        created_at = str(message.get("created_at") or "")
+        header = f"**{author}**"
+        if author_id is not None:
+            header += f"（`{author_id}`）"
+        if created_at:
+            header += f" — {created_at}"
+        content = str(message.get("content") or "").strip() or "（本文なし）"
+        lines.append(header)
+        lines.append("")
+        lines.extend(f"> {line}" if line else ">" for line in content.splitlines())
+        attachments = message.get("attachments") or []
+        if attachments:
+            lines.append("")
+            lines.append("添付ファイル:")
+            for url in attachments:
+                lines.append(f"- {url}")
+        lines.append("")
+
+    text = "\n".join(lines)
+    if len(text) > MAX_TRANSCRIPT_CHARS:
+        text = text[:MAX_TRANSCRIPT_CHARS] + "\n\n…（長すぎるため以下省略）"
+    return text
+
+
+async def open_count(db: Database, guild_id: int) -> int:
+    cursor = await db.conn.execute(
+        "SELECT COUNT(*) AS total FROM tickets WHERE guild_id = ? AND status = 'open'",
+        (int(guild_id),),
+    )
+    row = await cursor.fetchone()
+    await cursor.close()
+    return int(row["total"]) if row else 0
+
+
+async def claimed_count(db: Database, guild_id: int) -> int:
+    """対応中のうち、担当者が決まっているチケットの数。"""
+    cursor = await db.conn.execute(
+        "SELECT COUNT(*) AS total FROM tickets WHERE guild_id = ? AND status = 'open' AND claimed_by IS NOT NULL",
+        (int(guild_id),),
+    )
+    row = await cursor.fetchone()
+    await cursor.close()
+    return int(row["total"]) if row else 0

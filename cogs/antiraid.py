@@ -22,7 +22,18 @@ from cogs.ui import (
     success_embed,
     warning_embed,
 )
-from services import antinuke, antispam, detections, heat, lockdown, moderation, raid, tuning, view_state
+from services import (
+    antinuke,
+    antispam,
+    detections,
+    heat,
+    lockdown,
+    moderation,
+    punishment_notice,
+    raid,
+    tuning,
+    view_state,
+)
 from services.guild_settings import GuildSettings, get_settings
 
 if TYPE_CHECKING:
@@ -47,6 +58,18 @@ _STAGE_LABELS = {
     heat.Stage.KICK: "キック",
     heat.Stage.BAN: "BAN",
 }
+
+# 段階 → 処罰履歴のアクション種別（DM 通知のラベルにも使う）。
+_STAGE_ACTIONS = {
+    heat.Stage.WARN: moderation.ACTION_WARN,
+    heat.Stage.TIMEOUT: moderation.ACTION_TIMEOUT,
+    heat.Stage.QUARANTINE: moderation.ACTION_QUARANTINE,
+    heat.Stage.KICK: moderation.ACTION_KICK,
+    heat.Stage.BAN: moderation.ACTION_BAN,
+}
+
+# 対象メンバーへ DM で知らせる処置（警告はチャンネルで伝わるため DM しない）。
+_DM_STAGES = frozenset({heat.Stage.TIMEOUT, heat.Stage.QUARANTINE, heat.Stage.KICK, heat.Stage.BAN})
 
 
 def _alert_embed(
@@ -180,15 +203,21 @@ class DetectionReleaseView(discord.ui.View):
             )
             return
 
-        released = await detections.mark_released(self.bot.db, detection_id, interaction.user.id)
+        # 解除済みの記録と Heat のリセットを同じトランザクションで行う。
+        released = await detections.release_and_reset_heat(
+            self.bot.db,
+            detection_id,
+            guild_id=interaction.guild.id,
+            user_id=user_id,
+            released_by=interaction.user.id,
+        )
         if not released:
             await interaction.edit_original_response(
                 embed=info_embed("解除済みです", "この検知はすでに解除されています。")
             )
             return
 
-        # 解除後も Heat が残ると通知なしに再処置されるため、Heat をリセットして段階の重複判定も消す。
-        await heat.reset_heat(self.bot.db, interaction.guild.id, user_id)
+        # Heat は release_and_reset_heat でリセット済み。段階の重複判定も消す。
         self.cog.forget_stage(interaction.guild.id, user_id)
 
         await view_state.delete(self.bot.db, interaction.message.id)
@@ -371,6 +400,36 @@ class AntiRaid(commands.Cog):
     def forget_stage(self, guild_id: int, user_id: int) -> None:
         self._last_stage.pop((guild_id, user_id), None)
 
+    async def _notify_punishment(
+        self,
+        member: discord.Member,
+        *,
+        action: str,
+        rule: str,
+        detail: str | None = None,
+        duration_text: str | None = None,
+        upcoming: bool = False,
+    ) -> bool:
+        """処罰内容を対象メンバーへ DM で伝える（DM 拒否などでも処置は続行する）。"""
+        guild_name = getattr(getattr(member, "guild", None), "name", "") or "サーバー"
+        notice = punishment_notice.build_notice(
+            guild_name=guild_name,
+            action=action,
+            rule=rule,
+            detail=detail,
+            duration_text=duration_text,
+            upcoming=upcoming,
+        )
+        try:
+            await member.send(
+                embed=warning_embed(notice.title, notice.description),
+                allowed_mentions=discord.AllowedMentions.none(),
+            )
+        except (discord.Forbidden, discord.HTTPException):
+            logger.info("処罰の DM を送れませんでした user=%s action=%s", getattr(member, "id", 0), action)
+            return False
+        return True
+
     # -- 共通 ---------------------------------------------------------------
     async def _send_alert(
         self,
@@ -414,7 +473,8 @@ class AntiRaid(commands.Cog):
         self._invite_cache[guild.id] = (now, codes)
         return codes
 
-    async def _quarantine(self, member: discord.Member, settings: GuildSettings) -> None:
+    async def _quarantine(self, member: discord.Member, settings: GuildSettings) -> str:
+        """隔離ロールを付与する。ロールが無い/消えている場合はタイムアウトで代用し、実際の処置を返す。"""
         guild = member.guild
         role_id = settings.quarantine_role_id
         if role_id:
@@ -430,13 +490,21 @@ class AntiRaid(commands.Cog):
                     except discord.HTTPException:
                         logger.warning("隔離の権限上書きに失敗しました channel=%s", channel.id)
                 await member.add_roles(role, reason="荒らし対策: 隔離")
-                return
+                return "quarantine"
         await member.timeout(
             timedelta(minutes=tuning.TIMEOUT_MINUTES), reason="荒らし対策: 隔離（ロール未設定のためタイムアウト）"
         )
+        return "timeout"
 
     async def _apply_action(
-        self, message: discord.Message, member: discord.Member, settings: GuildSettings, stage: heat.Stage
+        self,
+        message: discord.Message,
+        member: discord.Member,
+        settings: GuildSettings,
+        stage: heat.Stage,
+        *,
+        rule: str = "",
+        detail: str = "",
     ) -> bool:
         """段階的処置を実行し、成功したかを返す（成功した処置は履歴にも残す）。"""
         deleted = True
@@ -453,6 +521,25 @@ class AntiRaid(commands.Cog):
             return deleted
 
         reason = f"荒らし対策: {_STAGE_LABELS.get(stage, stage)}"
+        action_key = _STAGE_ACTIONS.get(stage)
+        if stage is heat.Stage.TIMEOUT:
+            duration_text: str | None = f"{tuning.TIMEOUT_MINUTES}分間"
+        elif stage is heat.Stage.QUARANTINE and not settings.quarantine_role_id:
+            # 隔離ロール未設定のときはタイムアウトで代用する。
+            duration_text = f"{tuning.TIMEOUT_MINUTES}分間"
+        else:
+            duration_text = None
+        # Kick / BAN は追放後には DM を送れないため、実行前に伝える。
+        if stage in _DM_STAGES and stage in (heat.Stage.KICK, heat.Stage.BAN):
+            # 実行前の通知なので「受けました」と断定しない（失敗する可能性がある）。
+            await self._notify_punishment(
+                member,
+                action=action_key,
+                rule=rule,
+                detail=detail,
+                duration_text=duration_text,
+                upcoming=True,
+            )
         expires_at = None
         try:
             if stage is heat.Stage.WARN:
@@ -465,7 +552,12 @@ class AntiRaid(commands.Cog):
                 await member.timeout(timedelta(minutes=tuning.TIMEOUT_MINUTES), reason=reason)
                 expires_at = moderation.expiry_after(tuning.TIMEOUT_MINUTES * 60)
             elif stage is heat.Stage.QUARANTINE:
-                await self._quarantine(member, settings)
+                applied_kind = await self._quarantine(member, settings)
+                if applied_kind == "timeout":
+                    # 隔離ロールが無い/消えている場合は実際の処置（タイムアウト）で記録・通知する。
+                    action_key = moderation.ACTION_TIMEOUT
+                    duration_text = f"{tuning.TIMEOUT_MINUTES}分間"
+                    expires_at = moderation.expiry_after(tuning.TIMEOUT_MINUTES * 60)
             elif stage is heat.Stage.KICK:
                 await member.kick(reason=reason)
             elif stage is heat.Stage.BAN:
@@ -474,20 +566,19 @@ class AntiRaid(commands.Cog):
             logger.warning("段階的処置に失敗しました user=%s stage=%s", member.id, stage)
             return False
 
-        action = {
-            heat.Stage.WARN: moderation.ACTION_WARN,
-            heat.Stage.TIMEOUT: moderation.ACTION_TIMEOUT,
-            heat.Stage.QUARANTINE: moderation.ACTION_QUARANTINE,
-            heat.Stage.KICK: moderation.ACTION_KICK,
-            heat.Stage.BAN: moderation.ACTION_BAN,
-        }.get(stage)
-        if action is not None:
+        if stage in _DM_STAGES and stage not in (heat.Stage.KICK, heat.Stage.BAN):
+            # タイムアウト・隔離は処置できたことを確かめてから伝える。
+            await self._notify_punishment(
+                member, action=action_key, rule=rule, detail=detail, duration_text=duration_text
+            )
+
+        if action_key is not None:
             await moderation.record(
                 self.bot.db,
                 guild_id=message.guild.id,
                 user_id=member.id,
                 moderator_id=None,
-                action=action,
+                action=action_key,
                 reason=reason,
                 expires_at=expires_at,
                 message_id=message.id,
@@ -550,7 +641,14 @@ class AntiRaid(commands.Cog):
         action = str(stage)
         applied = True
         if not settings.dry_run:
-            applied = await self._apply_action(message, message.author, settings, stage)
+            applied = await self._apply_action(
+                message,
+                message.author,
+                settings,
+                stage,
+                rule=antispam.combine_rule(signals),
+                detail=" / ".join(signal.detail for signal in signals if signal.detail),
+            )
         if not applied:
             action = "failed"
 
@@ -624,8 +722,12 @@ class AntiRaid(commands.Cog):
         if not settings.dry_run:
             try:
                 if settings.quarantine_role_id:
-                    await self._quarantine(member, settings)
-                    history_action = moderation.ACTION_QUARANTINE
+                    applied_kind = await self._quarantine(member, settings)
+                    if applied_kind == "timeout":
+                        history_action = moderation.ACTION_TIMEOUT
+                        expires_at = moderation.expiry_after(tuning.TIMEOUT_MINUTES * 60)
+                    else:
+                        history_action = moderation.ACTION_QUARANTINE
                 else:
                     await member.timeout(
                         timedelta(minutes=tuning.TIMEOUT_MINUTES), reason="JoinGate: 新規/不審アカウント"
@@ -638,6 +740,15 @@ class AntiRaid(commands.Cog):
             else:
                 # 成功した自動処置だけを処罰履歴へ残す。
                 if history_action is not None:
+                    await self._notify_punishment(
+                        member,
+                        action=history_action,
+                        rule="JoinGate（参加ゲート）" if rule == "join_gate" else "参加急増（レイド）",
+                        detail="\n".join(reasons) or "短時間の参加急増",
+                        duration_text=(
+                            f"{tuning.TIMEOUT_MINUTES}分間" if history_action == moderation.ACTION_TIMEOUT else None
+                        ),
+                    )
                     await moderation.record(
                         self.bot.db,
                         guild_id=member.guild.id,
@@ -764,6 +875,14 @@ class AntiRaid(commands.Cog):
                     timed_out = True
                 except discord.HTTPException:
                     logger.warning("Anti-Nuke のタイムアウトに失敗しました user=%s", entry.user_id)
+                if timed_out:
+                    await self._notify_punishment(
+                        member,
+                        action=moderation.ACTION_TIMEOUT,
+                        rule="Anti-Nuke（サーバー破壊操作）",
+                        detail=f"操作: {action}（{tuning.ANTINUKE_WINDOW_SECONDS} 秒以内に {count} 回）",
+                        duration_text=f"{tuning.MAX_TIMEOUT_DAYS}日間",
+                    )
             action_taken = antinuke.action_result(role_stripped=role_stripped, timed_out=timed_out)
 
         await detections.record(

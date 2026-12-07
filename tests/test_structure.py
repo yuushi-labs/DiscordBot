@@ -162,3 +162,13 @@ def test_main_uses_two_char_prefix_and_no_default_help():
     source = (ROOT / "main.py").read_text(encoding="utf-8")
     assert 'commands.when_mentioned_or(".!")' in source
     assert "help_command=None" in source
+
+
+def test_every_cog_file_is_loaded_in_main():
+    """`cogs/` の Cog を増やしたのに main.py へ登録し忘れるのを防ぐ。"""
+    import re
+
+    source = (ROOT / "main.py").read_text(encoding="utf-8")
+    loaded = set(re.findall(r'"(cogs\.[a-z_]+)"', source))
+    cog_files = {f"cogs.{path.stem}" for path in (ROOT / "cogs").glob("*.py") if path.stem not in {"__init__", "ui"}}
+    assert cog_files <= loaded, f"main.py に未登録の Cog: {sorted(cog_files - loaded)}"

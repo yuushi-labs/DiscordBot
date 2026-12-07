@@ -8,6 +8,8 @@ from datetime import UTC, datetime
 from enum import StrEnum
 from typing import Any
 
+import aiosqlite
+
 from services import tuning
 from services.database import Database
 
@@ -243,6 +245,11 @@ async def register_violation(
             (guild_id, user_id, heat, now.isoformat()),
         )
     return heat, stage_for_heat(heat, preset, overrides)
+
+
+async def clear_heat_with_conn(conn: aiosqlite.Connection, guild_id: int, user_id: int) -> None:
+    """既存のトランザクション内で Heat を消す（他サービスが同じ接続で使う）。"""
+    await conn.execute("DELETE FROM heat_state WHERE guild_id = ? AND user_id = ?", (int(guild_id), int(user_id)))
 
 
 async def reset_heat(db: Database, guild_id: int, user_id: int) -> None:

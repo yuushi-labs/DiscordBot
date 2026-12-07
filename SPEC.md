@@ -2,7 +2,7 @@
 
 - リポジトリ: `yuushi-labs/DiscordBot`
 - 対象: オールインワン Discord Bot（Python）
-- 最終更新: 2026-12-06
+- 最終更新: 2026-12-07
 - 位置づけ: 決定事項の正本。決定と未決定を区別して管理する。決定事項を変更するときは、この文書と [`cogs/README.md`](cogs/README.md) を同時に更新すること。
 
 ---
@@ -25,7 +25,7 @@
 | 項目 | 決定内容 |
 | --- | --- |
 | 言語 | Python（3.11 以上を想定） |
-| ライブラリ | `discord.py` 2.x 系（`hybrid_command`・`hybrid_group`・`View`・`Modal` が使えるバージョン） |
+| ライブラリ | `discord.py` 2.x 系（`hybrid_command`・`hybrid_group`・`View`・`Modal` が使えるバージョン）／ Web: `fastapi`・`uvicorn`・`jinja2`・`httpx` |
 | 稼働環境 | Raspberry Pi 4B で常時稼働 |
 | 設定の受け渡し | 環境変数 / `.env`（トークン等の秘密情報はコードに含めない） |
 | データ永続化 | SQLite（`.db` ファイルを `data/` ディレクトリ配下に保存。将来の Web ダッシュボードとの同時アクセスを見据え、WAL モードを前提） |
@@ -53,7 +53,7 @@ DiscordBot/
 ├── services/              # ビジネスロジック・DB 操作層（Discord / Web 共通。UI を持たない）
 │   ├── README.md          # サービス一覧（どのサービスがどの機能・テーブルを扱うか）
 │   └── ...                # 具体ファイルは仕様策定後に追加
-├── web/                   # 将来の Web ダッシュボード用（現時点では未実装・置き場所だけ確保）
+├── web/                   # Web ダッシュボード（FastAPI。Bot と同じ services/ と DB を使う）
 ├── config/                # 設定読み込み（環境変数・定数）
 ├── data/                  # 実行時データ（SQLite の .db ファイル。Git 管理外）
 ├── requirements.txt
@@ -66,7 +66,7 @@ DiscordBot/
 
 - `main.py` は「起動・Cog の列挙・`setup_hook()` での永続 UI 登録」に責務を絞り、機能の実装は置かない。
 - **レイヤーの分離（`cogs/` は UI、`services/` はロジックと DB）**: `cogs/` には「見せ方と操作」（コマンド定義、`View` / `Button` / `Select` / `Modal`、Embed の組み立て、押した人の権限チェック）を置き、判定・処置・設定・履歴の読み書きといったコアロジックと DB 操作は `services/` に置く。`services/` は discord.py の UI に依存させず、**Discord 側 Cog と将来の Web ダッシュボードの両方から同じ関数を呼べる形**にする（Web を付けても実装を二重化しないための準備）。
-- `web/` は将来の Web ダッシュボード（同じ `data/` の DB を読み書きする管理画面）用の置き場所。**現時点では未実装**で、実装時期・技術選定・認証方式は第 11 章で決める。Web ダッシュボードを追加しても、ロジックは `services/` のままにし、`cogs/` に戻さない。
+- `web/` は Bot と同じ `data/` の DB を読み書きする管理画面。**FastAPI 実装済み**で、`python main.py` から Bot と同時に起動する（単体では `uvicorn web.app:create_app --factory`）。認証は Discord OAuth2、操作可能ギルドは `ADMINISTRATOR` / `MANAGE_GUILD` を持つギルドに限定する。ロジックは `services/` のままで、Web 側に SQL を置かない。詳細は [`web/README.md`](web/README.md)。
 - `services/` を追加・変更したときは、`cogs/README.md` と同じく `services/README.md` も同じコミット / PR 内で更新する。
 - `data/`・`.env`・`*.db`（SQLite の DB ファイル）は `.gitignore` で除外する。
 
@@ -297,6 +297,68 @@ Cogs の管理を Bot オーナー専用コマンドとして用意する。
 - ウィザード／ダッシュボードの Button・Select はすべて `timeout=None` と固定の `custom_id` を持たせる（例: `setup:wizard:next`、`setup:preset:standard`、`setup:log:create`、`setup:role:admin`、`setup:dashboard:backup`。命名規則の最終確定は第 11 章 #11）。
 - 選択途中の値は `custom_id` に埋め込まず、`message.id` をキーに SQLite から引く（第 6 章）。
 
+### 9.6 実用コマンド群（第 2 弾）
+
+管理・荒らし対策に加え、日常運用でそのまま使えるコマンド群を標準搭載する。すべてハイブリッド（`/`・`.!`）＋ Embed 応答で、後から押される UI は永続 View（`timeout=None`・固定 `custom_id`・`cog_load()` で `add_view`）と SQLite 永続化で再起動後も動く。
+
+| 機能 | Cog / サービス | コマンド | 主な永続化 |
+| --- | --- | --- | --- |
+| ページ制ヘルプ | `cogs/help.py` | `/help [genre]` | なし（表示はロード中のコマンドから自動生成） |
+| ロールパネル | `cogs/rolepanel.py` / `services/rolepanel.py` | `/rolepanel create` `add` `remove` `list` | `rolepanel_panels` |
+| ウェルカム＆自動ロール | `cogs/welcome.py` / `services/welcome.py` | `/welcome setup` `status` | `welcome_settings` |
+| チケット | `cogs/tickets.py` / `services/tickets.py` | `/ticket panel` `add` `remove` `unclaim` `close` `status` | `ticket_panels`・`tickets` |
+| 投票・アンケート | `cogs/polls.py` / `services/polls.py` | `/poll [duration]` | `polls`・`poll_votes` |
+| リマインダー | `cogs/reminders.py` / `services/reminders.py` | `/remind set` `list` `cancel` | `reminders` |
+| カスタムタグ | `cogs/tags.py` / `services/tags.py` | `/tag set` `get` `list` `delete` | `tags` |
+| AFK | `cogs/afk.py` / `services/afk.py` | `/afk [理由]` | `afk_states` |
+| 抽選 | `cogs/giveaway.py` / `services/giveaway.py` | `/giveaway start` `list` `end` `reroll` | `giveaways`・`giveaway_entries` |
+| 軽い乱数 | `cogs/tools.py` / `services/tools.py` | `/dice` `/choose` `/coinflip` | なし |
+| Embed 作成 | `cogs/tools.py` / `services/tools.py` | `/embed` | なし（Modal 入力） |
+| 情報・統計 | `cogs/info.py` / `services/info.py` | `/userinfo` `/serverinfo` `/avatar` `/ping` | `punishments`（読取） |
+
+#### ヘルプ（ページ制）
+
+- ジャンルは **概要・目次 / サーバー管理 / 荒らし対策 / ロール・案内 / チケット / 便利ツール / 情報・統計 / オーナー / その他** の 9 ページ。Cog 名からジャンルを決め、未分類は「その他」にまとめる。
+- 各コマンドは「説明」＋「`/コマンド`」と「`.!コマンド`」の 2 通りの使い方（引数付き）を表示する。
+- Button（前へ / 目次 / 次へ）と Select（ジャンル直接選択）で同じメッセージを編集して切り替える。ページ番号は**表示中の Embed から復元**し（再起動後も正しい前後ページへ移動できるように）、判定できない場合だけ View の値を使う。`custom_id` に動的な値は埋めない。
+
+#### 設計上の決定
+
+- **選択肢・ボタンの上限を固定する**: 投票の選択肢は最大 5 個（`poll:vote:a`〜`poll:vote:e`）、ロールパネルは 1 パネル 25 ロールまで。固定 `custom_id` を維持するための上限で、超過は日本語エラーで拒否する。
+- **チケットは 1 人 1 件**: 同じサーバーで開いているチケットがある場合は新規作成せず、既存チャンネルを案内する。連番は `ticket_panels.counter` を `BEGIN IMMEDIATE` で原子的に増やす。
+- **期限もの（リマインダー・抽選・`duration` 付き投票）は `tasks.loop`（20 秒間隔）で処理**する。ループは `on_ready` で開始し、`cog_unload()` で停止する。期限は UTC の ISO 8601 で保存する。
+- **AFK の自動返信はメッセージ 1 件につき 1 回**。本人の通常発言で自動解除し、解除時に「おかえりなさい！離席時間: ○分 ／ 離席中のメンション: ○件」を表示する（`afk_states.mention_count`）。
+- **ユーザー入力は `allowed_mentions` を明示**してメンションの暴発を防ぐ（タグ・Embed・抽選結果を除き `AllowedMentions.none()`）。
+- **スキーマは v7**（v6 の `reminders.next_attempt_at` に加え、`reminders.retry_count` を追加。送信失敗の再試行を上限付きで行い、後続の通知を詰まらせない。上限まで再試行しても送れない通知は終了状態に記録し、一覧や登録枠に残さない）。`services/database.py` の `MIGRATIONS` に追記し、WAL・`busy_timeout`・`foreign_keys` は維持する。
+
+### 9.7 UX 徹底改良（第 3 弾・人気 Bot の口コミ反映）
+
+Ticket Tool / Carl-bot / MEE6 / ProBot / GiveawayBot / Wick などのレビュー・FAQ で繰り返し挙がる不満を、機能と画面の両方で解消する。
+
+| 機能 | 口コミの不満 | この Bot の対応 |
+| --- | --- | --- |
+| チケット | 誰が対応中か分からない／Transcript が残らない／誤爆クローズ／連打作成／`@everyone` 閲覧漏れ。Ticket Tool の Claim は有料 | **🙋 担当する**（無料・永続 Button・Embed 即更新・ログ記録）、**担当の解除**（再押下の確認 Button と `/ticket unclaim`）、`/ticket remove` でメンバーを外す、終了時に **Markdown Transcript** をログチャンネル（未設定なら作成者 DM）へ添付、確認 Button、1 人 1 件、`@everyone` の `view_channel=False` を明示 |
+| ロールパネル | 階層不足で黙って失敗／排他選択がない／自分のロールが分からない | Bot のロールを上へ移動するよう具体案内＋パネルに問題一覧、`single`（排他）/ `multi`、**複数選択は選んだ全ロールを一括処理**、**📋 所持ロール確認** |
+| ウェルカム | 保存前に見た目が分からない／退室・サムネイルが貧弱 | Embed タイトル・カラー、**ライブプレビュー**とテスト送信、自動付与ロールの階層警告 |
+| 投票 | 割合が見づらい／取り消せない／自分の投票が分からない | バー付き集計、**自分の投票を確認**、**投票を取り消す**、`duration` 指定で**自動締切**（`<t:...:R>` 表示） |
+| リマインダー | DM / チャンネルを選べない／スヌーズできない | 通知先の選択（DM 失敗時はチャンネルへフォールバック）、**+10分 / +1時間 / 完了** の永続 Button |
+| 抽選 | 再抽選で同じ人が当たる／必須ロールがない／開催中に編集できない／確率が見えない | 参加者数・**当選確率**・相対時刻、**必須ロール**、**`/giveaway edit`**、**既当選者を除外**する再抽選、当選者 DM、**参加の取り消し（辞退）＋参加者数の即時更新** |
+| タグ | 変数が使えない／一覧から呼び出せない | `{user}` `{mention}` `{server}` `{channel}` の展開、一覧 Select から表示、利用回数 |
+| Embed | 投稿後に直せない | `/embed edit <message_id>`（Bot 投稿のみ・Modal で編集） |
+| ヘルプ | 目的のコマンドを探せない | `query` によるキーワード検索、権限バッジ（全員 / 管理者 / オーナー） |
+| 荒らし対策 | 理由も分からず黙って処罰されて不信感（Wick / Auttaja） | 処罰（タイムアウト / 隔離 / Kick / BAN）時に**対象へ理由付き DM**（サーバー名・処置・検知項目・スタッフ連絡先）。Kick / BAN は実行前、DM 拒否は握りつぶして処置を続行 |
+
+### 9.8 Web ダッシュボード（第 3 弾）
+
+- **起動**: `python main.py` で Bot と Web を同一イベントループ上で並行起動する。`WEB_ENABLED`（既定 `true`）・`WEB_HOST`（既定 `127.0.0.1`）・`WEB_PORT`（既定 `8080`）。どちらかが落ちたら両方を止める。単体起動は `uvicorn web.app:create_app --factory`。
+- **共有**: Bot と同じ SQLite（WAL）を `services/` 経由で読み書きする（Bot の再起動不要）。Bot のライブ状態（ギルド名・チャンネル・ロール・レイテンシ・稼働時間）は `services/bot_bridge.py` のスナップショット（`discord` 非依存の dict）で共有する。
+- **認証**: **Discord OAuth2**（`/auth/login` → `/auth/callback` → HMAC 署名付き HttpOnly セッション Cookie、12 時間）。`identify guilds` スコープで取得した `/users/@me/guilds` から **`ADMINISTRATOR` または `MANAGE_GUILD`（またはオーナー）** のギルドだけを操作対象にし、それ以外は 403。
+- **開発用**: `DASHBOARD_DEV_TOKEN` を明示的に設定したときだけローカル確認用ログインを有効にする（既定は無効）。
+- **セキュリティ**: 秘密情報を画面・API に出さない、変更系は CSRF トークン必須、設定変更は `dashboard_audit_logs` に記録、`127.0.0.1` 既定で外部公開しない。
+- **画面**: 概要（ギルド別カード・稼働状態）、管理設定（プリセット・ドライラン・ログ/隔離・ロール・Heat）、ウェルカム（ライブプレビュー）、**統計**（日別検知・誤検知解除・処罰内訳・検知ルール・チケット担当者別・コマンド成功率・利用状況・稼働時間/レイテンシ、CSS/SVG グラフ）、ログ運用（**Web から誤検知解除**・処罰履歴・監査ログ）。
+- **UX**: 保存前の確認ダイアログ、送信の二重押し防止、未保存離脱の警告、スマホ幅の 1 列レイアウト、値は Bot と同じ検証を通す。
+- **導線**: ギルド切り替えチップは今開いているタブ（設定 / ウェルカム / 統計 / ログ）を保ったまま移動する。Bot 未導入のギルドには `DISCORD_CLIENT_ID` から組み立てた **Bot 招待 URL**（管理者権限は要求せず、運用に必要な権限のみ）を出す。
+
 ---
 
 ## 10. ライセンス方針
@@ -329,7 +391,7 @@ Cogs の管理を Bot オーナー専用コマンドとして用意する。
 | 12 | 多言語対応 | 日本語のみで開始するか、英語併記・i18n を入れるか |
 | 13 | 隔離ロールの仕様 | 9.5 Step 4 の「自動作成」で作るロールの権限内容（送信だけを止める / 閲覧も禁止する、チャンネル単位の上書きをどうするか）、ロール名・色、手動で用意したロールとの併用 |
 | 14 | ウィザードの中断・タイムアウト | 途中で止めた場合にどこまで保存するか、再実行時に続きから再開するか最初からやり直すか、進行中に別の管理者が `/setup` を実行したときの扱い |
-| 15 | Web ダッシュボード | `web/` に置く管理画面の実装時期・技術選定（FastAPI 等）・ホスティング（Bot と同一プロセス / 別プロセス）、認証（Discord OAuth2 ログインか、Raspberry Pi のローカルネットワーク限定か）、公開範囲、`services/` をどこまで共有するか |
+| 15 | Web ダッシュボード | **決定済み**（第 9.7 節）。FastAPI・別プロセス相当の並行起動（同一イベントループ）・Discord OAuth2・操作可能ギルドの制限・統計画面まで実装 |
 
 ---
 
@@ -344,4 +406,8 @@ Cogs の管理を Bot オーナー専用コマンドとして用意する。
 | 2026-12-06 | データ永続化方式を **SQLite（`.db` ファイルを `data/` ディレクトリ配下に保存）** に確定。未決定事項の「データ永続化方式」を決定済みへ移し、残りを「SQLite テーブル設計・バックアップ / マイグレーション方針」に整理 |
 | 2026-12-06 | 管理・荒らし対策の機能仕様を決定（9 章を具体化）。人気 Bot（Wick / Carl-bot / Dyno / Vortex 等）の機能と口コミの不満点を参考に、共通設計原則 5 点（`/setup` 日本語ウィザード＋プリセット ゆるめ / 標準 / 厳格、段階的処置（削除 → 警告 → タイムアウト → 隔離ロール → Kick / BAN）、お試し監視モード（ドライラン）、ワンクリック誤検知解除＋ホワイトリスト、完全セルフホストで全機能制限なし）、管理コマンド群（`/warn` `/timeout` `/kick` `/ban` `/unban` `/purge` `/slowmode` `/lock`）、Heat 式アンチスパム・アンチレイド（JoinGate / JoinRaid・`/panic`）・アンチ Nuke（監査ログ検知＋権限剥奪＋オーナー通知）を採用。しきい値等の具体的な数値のみ未決定 |
 | 2026-12-06 | `/setup`（`.!setup`）の UI フローを決定（9.5）。**1 つの Embed メッセージがステップごとに切り替わるウィザード**（チャンネル / ロール ID の手入力・コピペ不要）とし、Step 1 プリセット＆ドライラン（Button）→ Step 2 ログチャンネル（`discord.ui.ChannelSelect`・`#mod-log` 自動作成 Button）→ Step 3 管理者/Mod ロール＆除外ロール（`discord.ui.RoleSelect` 複数選択）→ Step 4 隔離ロール任意（`discord.ui.RoleSelect`・自動作成 Button）→ 完了ダッシュボード（設定一覧 Embed＋`⚙️ 数値詳細(Modal)`・`💾 今すぐ構成バックアップ` 等）の順で進む。2 回目以降はダッシュボードから直接開いて項目ごとに変更でき、ボタン・Select は毎回実行者の権限を検証、進行状態は `message.id` をキーに SQLite へ永続化する |
-| 2026-12-06 | **将来の Web ダッシュボードを見据えた `services/` 層分離を決定**。ディレクトリ構成に `services/`（ビジネスロジック・DB 操作層。Discord / Web 共通、discord.py の UI に依存しない）と将来用の `web/`（現時点では未実装・置き場所のみ）を追加。`cogs/` には UI とコマンドだけを置き、判定・処置・設定・履歴の読み書きは `services/` に分離する。SQLite は複数プロセスからの読み書きを前提に **WAL モード（`PRAGMA journal_mode=WAL;`）** と `busy_timeout` を基本とし、非同期アクセスでイベントループをブロックしない設計にする。Web ダッシュボードの実装時期・技術・認証は第 11 章 #15 で詰める |
+| 2026-12-06 | **第 2 弾の実用コマンド群を決定（9.6）**。`/help` をジャンル別ページ制（Button＋Select）へ刷新し、ロールパネル・ウェルカム＆自動ロール・チケット・投票・リマインダー・タグ・AFK・抽選・サイコロ/選択/コイントス・Embed 作成・情報統計を追加。すべてハイブリッド＋永続 View＋SQLite（スキーマ v3・20 テーブル）。投票の選択肢は最大 5 個、ロールパネルは 25 ロール、チケットは 1 人 1 件、期限ものは 20 秒間隔の `tasks.loop` で処理する |
+| 2026-12-06 | **将来の Web ダッシュボードを見据えた `services/` 層分離を決定**。ディレクトリ構成に `services/`（ビジネスロジック・DB 操作層。Discord / Web 共通、discord.py の UI に依存しない）と将来用の `web/`（当時は未実装・置き場所のみ）を追加。`cogs/` には UI とコマンドだけを置き、判定・処置・設定・履歴の読み書きは `services/` に分離する。SQLite は複数プロセスからの読み書きを前提に **WAL モード（`PRAGMA journal_mode=WAL;`）** と `busy_timeout` を基本とし、非同期アクセスでイベントループをブロックしない設計にする |
+| 2026-12-07 | **Web からの誤検知解除の範囲を決定**。Web は Discord のセッションを持たないため、タイムアウト・隔離ロールは解除せず、検知の解除と Heat のリセットだけを行い、その旨を画面・API 応答に明示する（Discord 側の処置は Bot の「誤検知として解除」で解除）。解除と Heat リセットは同一トランザクション |
+| 2026-12-07 | **第 3 弾（UX 改良と Web ダッシュボード）を決定・実装**。チケットの Claim・Transcript、ロールパネルの所持確認と階層案内、ウェルカムのライブプレビュー、投票の取り消し/確認、リマインダーの DM＋スヌーズ、抽選の必須ロール/編集/既当選者除外/確率表示、タグ変数、Embed 編集、ヘルプ検索と権限バッジ（9.7）。Web は FastAPI・Discord OAuth2・操作可能ギルド制限・CSRF・監査ログ・統計画面で、`python main.py` から同時起動する（9.8・第 11 章 #15 を決定済みへ）。スキーマを v4（22 テーブル）に更新 |
+| 2026-12-07 | **第 4 弾（全機能評価と人気 Bot 口コミの追加改善）を実装**。ロールパネルの複数選択を全件処理、抽選の参加取り消し＋Embed 即時更新、チケットの担当解除（Button / `/ticket unclaim`）と `/ticket remove`、荒らし対策の処罰 DM通知、`/poll` の `duration` による自動締切、AFK 復帰時の離席時間＋メンション件数、Web のギルド切替タブ維持と未導入ギルドへの招待導線。スキーマを v5 に更新（`polls.ends_at`・`afk_states.mention_count`） |

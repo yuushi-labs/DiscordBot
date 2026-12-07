@@ -6,7 +6,23 @@ from discord.ext import commands
 
 from services.database import Database
 
-COGS = ("cogs.owner", "cogs.help", "cogs.setup", "cogs.admin", "cogs.antiraid")
+COGS = (
+    "cogs.owner",
+    "cogs.help",
+    "cogs.setup",
+    "cogs.admin",
+    "cogs.antiraid",
+    "cogs.rolepanel",
+    "cogs.welcome",
+    "cogs.tickets",
+    "cogs.polls",
+    "cogs.reminders",
+    "cogs.tags",
+    "cogs.afk",
+    "cogs.giveaway",
+    "cogs.tools",
+    "cogs.info",
+)
 
 
 @pytest.fixture

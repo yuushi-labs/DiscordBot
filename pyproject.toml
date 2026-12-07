@@ -12,3 +12,7 @@ extend-exclude = ["**/*.md", ".openhands"]
 [tool.ruff.lint]
 select = ["E", "F", "I", "UP", "B", "SIM"]
 ignore = ["E501"]
+
+[tool.ruff.lint.per-file-ignores]
+# FastAPI の `Depends` は引数デフォルトに置くのが正しい書き方。
+"web/app.py" = ["B008"]

@@ -10,7 +10,7 @@ from typing import Any
 
 import aiosqlite
 
-from services import heat, tuning
+from services import dashboard, heat, tuning
 from services.database import Database
 
 
@@ -115,7 +115,33 @@ async def has_settings(db: Database, guild_id: int) -> bool:
     return row is not None
 
 
-async def update_settings(db: Database, guild_id: int, **fields: Any) -> GuildSettings:
+def merge_overrides(current: dict[str, Any], partial: dict[str, Any]) -> dict[str, Any]:
+    """数値上書きの部分更新を既存値へ重ねる（`None` はその項目の解除）。"""
+    merged: dict[str, Any] = dict(current or {})
+    for key, value in (partial or {}).items():
+        if key in {"weights", "thresholds"} and isinstance(value, dict):
+            base = dict(merged.get(key) or {})
+            for name, number in value.items():
+                if number is None:
+                    base.pop(str(name), None)
+                else:
+                    base[str(name)] = number
+            merged[key] = base
+        elif value is None:
+            merged.pop(key, None)
+        else:
+            merged[key] = value
+    return merged
+
+
+async def update_settings(
+    db: Database,
+    guild_id: int,
+    *,
+    merge_overrides_flag: bool = False,
+    audit: dict[str, Any] | None = None,
+    **fields: Any,
+) -> GuildSettings:
     """部分更新（upsert）。指定しなかった項目は現在値を保つ（並行更新でも失わない）。
 
     未知のキーは例外にして取りこぼしを防ぐ。読み取りから保存までを
@@ -127,11 +153,20 @@ async def update_settings(db: Database, guild_id: int, **fields: Any) -> GuildSe
 
     if "preset" in fields and fields["preset"] not in tuning.PRESET_MULTIPLIERS:
         raise ValueError(f"不明なプリセットです: {fields['preset']}")
-    if "overrides" in fields:
+    if "overrides" in fields and not merge_overrides_flag:
         validate_overrides(fields["overrides"])
 
     async with db.transaction() as conn:
         current = await get_settings(db, guild_id)
+        if merge_overrides_flag and "overrides" in fields:
+            fields["overrides"] = merge_overrides(current.overrides, fields["overrides"])
+        if "overrides" in fields:
+            validate_overrides(fields["overrides"])
+            # プリセットの既定値と合成した全段階で順序を検証する
+            # （部分更新で前後の段階と矛盾するしきい値を保存させない）。
+            preset = fields.get("preset", current.preset)
+            combined = heat.thresholds_for(preset, fields["overrides"])
+            heat.validate_thresholds({str(stage): value for stage, value in combined.items()})
         values = {
             "guild_id": guild_id,
             "preset": fields.get("preset", current.preset),
@@ -164,6 +199,14 @@ async def update_settings(db: Database, guild_id: int, **fields: Any) -> GuildSe
                 """,
             values,
         )
+        if audit is not None:
+            await dashboard.record_with_conn(
+                conn,
+                guild_id=guild_id,
+                actor=str(audit.get("actor") or ""),
+                action=str(audit.get("action") or "settings.update"),
+                detail=dict(audit.get("detail") or {}),
+            )
     return await get_settings(db, guild_id)
 
 

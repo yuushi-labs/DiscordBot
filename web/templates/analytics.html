@@ -1,0 +1,140 @@
+{% extends "base.html" %}
+{% block title %}統計{% endblock %}
+{% block content %}
+<section class="hero">
+  <div>
+    <h1>統計・アナリティクス</h1>
+    <p class="lead">検知・処罰・チケット・コマンド利用の流れを、期間を変えて確認できます。</p>
+  </div>
+  <form class="period" method="get" action="/guilds/{{ guild.id }}/analytics">
+    <label class="field inline">
+      <span>期間</span>
+      <select name="days" onchange="this.form.submit()">
+        {% for option in [7, 14, 30, 90] %}
+        <option value="{{ option }}" {{ 'selected' if days == option }}>直近 {{ option }} 日</option>
+        {% endfor %}
+      </select>
+    </label>
+  </form>
+</section>
+
+<div class="stat-row wide">
+  <div class="stat"><span class="stat-value">{{ data.detections_total }}</span><span class="stat-label">検知（{{ days }}日）</span></div>
+  <div class="stat"><span class="stat-value">{{ data.detections_released }}</span><span class="stat-label">誤検知解除</span></div>
+  <div class="stat"><span class="stat-value">{{ data.tickets.open }}</span><span class="stat-label">対応中チケット</span></div>
+  <div class="stat"><span class="stat-value">{{ data.tickets.closed }}</span><span class="stat-label">終了チケット</span></div>
+  <div class="stat"><span class="stat-value">{{ data.commands.totals.success + data.commands.totals.failure }}</span><span class="stat-label">コマンド実行</span></div>
+  <div class="stat">
+    <span class="stat-value">{{ data.status.latency_ms if data.status.latency_ms is not none else '—' }}</span>
+    <span class="stat-label">レイテンシ (ms)</span>
+  </div>
+</div>
+
+<section class="card">
+  <h2>日別の検知件数</h2>
+  <div class="chart" role="img" aria-label="日別の検知件数グラフ">
+    {% for item in data.detections %}
+    <div class="chart-col" title="{{ item.day }}: 検知 {{ item.total }} 件 / 解除 {{ item.released }} 件">
+      <div class="bar" style="height: {{ (item.total / peak * 100) | round(1) }}%">
+        {% if item.total and item.released %}<div class="bar-released" style="height: {{ (item.released / item.total * 100) | round(1) }}%"></div>{% endif %}
+      </div>
+    </div>
+    {% endfor %}
+  </div>
+  <div class="chart-axis">
+    {% for item in data.detections %}
+      {% if loop.index0 % 7 == 0 or loop.last %}<span>{{ item.day[5:] }}</span>{% endif %}
+    {% endfor %}
+  </div>
+  <p class="muted small"><span class="legend legend-total"></span>検知　<span class="legend legend-released"></span>誤検知解除</p>
+</section>
+
+<div class="split">
+  <section class="card">
+    <h2>処罰の内訳</h2>
+    {% if data.punishments %}
+    <ul class="bar-list">
+      {% for item in data.punishments %}
+      <li>
+        <span class="bar-label">{{ item.action }}</span>
+        <span class="bar-track"><span class="bar-fill" style="width: {{ (item.total / punishment_total * 100) | round(1) }}%"></span></span>
+        <span class="bar-value">{{ item.total }}</span>
+      </li>
+      {% endfor %}
+    </ul>
+    {% else %}
+    <p class="muted">この期間の処罰はありません。</p>
+    {% endif %}
+  </section>
+
+  <section class="card">
+    <h2>検知のきっかけ</h2>
+    {% if data.rules %}
+    <ul class="bar-list">
+      {% set rule_peak = data.rules[0].total or 1 %}
+      {% for item in data.rules %}
+      <li>
+        <span class="bar-label">{{ item.rule }}</span>
+        <span class="bar-track"><span class="bar-fill alt" style="width: {{ (item.total / rule_peak * 100) | round(1) }}%"></span></span>
+        <span class="bar-value">{{ item.total }}</span>
+      </li>
+      {% endfor %}
+    </ul>
+    {% else %}
+    <p class="muted">この期間の検知はありません。</p>
+    {% endif %}
+  </section>
+</div>
+
+<div class="split">
+  <section class="card">
+    <h2>チケット</h2>
+    <p class="big-number">{{ data.tickets.open }} <span class="muted">/ {{ data.tickets.total }} 件対応中</span></p>
+    <p class="muted small">未担当 {{ data.tickets.unclaimed }} 件 ・ 終了 {{ data.tickets.closed }} 件</p>
+    {% if data.tickets.by_staff %}
+    <h3>担当者別</h3>
+    <ul class="plain-list">
+      {% for staff in data.tickets.by_staff %}
+      <li><code>{{ staff.user_id }}</code> — {{ staff.total }} 件</li>
+      {% endfor %}
+    </ul>
+    {% else %}
+    <p class="muted small">まだ担当者が設定されていません。</p>
+    {% endif %}
+  </section>
+
+  <section class="card">
+    <h2>便利機能の利用状況</h2>
+    <div class="mini-grid">
+      <div class="mini"><span class="mini-value">{{ data.usage.polls }}</span><span class="mini-label">投票</span></div>
+      <div class="mini"><span class="mini-value">{{ data.usage.poll_votes }}</span><span class="mini-label">投票数</span></div>
+      <div class="mini"><span class="mini-value">{{ data.usage.giveaways_active }}</span><span class="mini-label">開催中の抽選</span></div>
+      <div class="mini"><span class="mini-value">{{ data.usage.giveaway_entries }}</span><span class="mini-label">抽選参加</span></div>
+      <div class="mini"><span class="mini-value">{{ data.usage.tags }}</span><span class="mini-label">タグ</span></div>
+      <div class="mini"><span class="mini-value">{{ data.usage.reminders_active }}</span><span class="mini-label">有効なリマインダー</span></div>
+    </div>
+  </section>
+</div>
+
+<section class="card">
+  <h2>よく使われるコマンド</h2>
+  {% if data.commands.top %}
+  <table class="table">
+    <thead><tr><th>コマンド</th><th>実行</th><th>成功</th><th>失敗</th><th>成功率</th></tr></thead>
+    <tbody>
+      {% for row in data.commands.top %}
+      <tr>
+        <td><code>/{{ row.command }}</code></td>
+        <td>{{ row.total }}</td>
+        <td>{{ row.success }}</td>
+        <td>{{ row.failure }}</td>
+        <td>{{ row.success_rate }}%</td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+  {% else %}
+  <p class="muted">この期間のコマンド実行はありません。</p>
+  {% endif %}
+</section>
+{% endblock %}
