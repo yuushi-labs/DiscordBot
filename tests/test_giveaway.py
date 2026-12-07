@@ -40,8 +40,8 @@ async def test_validation(db):
 async def test_join_and_finish(db):
     now = datetime(2026, 12, 6, 12, 0, tzinfo=UTC)
     await giveaway.create(db, message_id=1, guild_id=2, channel_id=3, host_id=4, prize="x", seconds=60, now=now)
-    assert await giveaway.join(db, 1, 10) == "joined"
-    assert await giveaway.join(db, 1, 10) == "already"
+    assert await giveaway.join(db, 1, 10, now=now) == "joined"
+    assert await giveaway.join(db, 1, 10, now=now) == "already"
     assert await giveaway.join(db, 99, 10) == "missing"
     assert await giveaway.entry_count(db, 1) == 1
     assert await giveaway.entries(db, 1) == [10]
@@ -50,30 +50,30 @@ async def test_join_and_finish(db):
     assert len(due) == 1
     assert await giveaway.finish(db, 1) is True
     assert await giveaway.finish(db, 1) is False
-    assert await giveaway.join(db, 1, 11) == "ended"
+    assert await giveaway.join(db, 1, 11, now=now) == "ended"
 
 
 async def test_leave_cancels_entry_and_updates_count(db):
     now = datetime(2026, 12, 6, 12, 0, tzinfo=UTC)
     await giveaway.create(db, message_id=7, guild_id=2, channel_id=3, host_id=4, prize="x", seconds=600, now=now)
-    assert await giveaway.join(db, 7, 10) == "joined"
-    assert await giveaway.join(db, 7, 11) == "joined"
+    assert await giveaway.join(db, 7, 10, now=now) == "joined"
+    assert await giveaway.join(db, 7, 11, now=now) == "joined"
     assert await giveaway.entry_count(db, 7) == 2
 
     # 間違えて参加した人はワンタップで辞退でき、当選確率の元になる人数も減る。
-    assert await giveaway.leave(db, 7, 10) == "left"
+    assert await giveaway.leave(db, 7, 10, now=now) == "left"
     assert await giveaway.entry_count(db, 7) == 1
     assert await giveaway.entries(db, 7) == [11]
-    assert await giveaway.leave(db, 7, 10) == "not_joined"
-    assert await giveaway.leave(db, 7, 99) == "not_joined"
+    assert await giveaway.leave(db, 7, 10, now=now) == "not_joined"
+    assert await giveaway.leave(db, 7, 99, now=now) == "not_joined"
     assert await giveaway.leave(db, 999, 10) == "missing"
 
     # 辞退したあと、もう一度参加できる。
-    assert await giveaway.join(db, 7, 10) == "joined"
+    assert await giveaway.join(db, 7, 10, now=now) == "joined"
     assert await giveaway.entry_count(db, 7) == 2
 
     await giveaway.finish(db, 7)
-    assert await giveaway.leave(db, 7, 10) == "ended"
+    assert await giveaway.leave(db, 7, 10, now=now) == "ended"
     assert await giveaway.entry_count(db, 7) == 2
 
 
@@ -166,7 +166,7 @@ async def test_update_and_reroll_excludes_previous_winners(db):
     now = datetime(2026, 12, 6, 12, 0, tzinfo=UTC)
     await giveaway.create(db, message_id=6, guild_id=2, channel_id=3, host_id=4, prize="x", seconds=60, now=now)
     for user_id in (1, 2, 3):
-        await giveaway.join(db, 6, user_id)
+        await giveaway.join(db, 6, user_id, now=now)
 
     updated = await giveaway.update(db, 6, prize="新しい景品", winners=1, extend_seconds=600, now=now)
     assert updated is not None

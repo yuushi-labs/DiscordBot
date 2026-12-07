@@ -36,7 +36,7 @@
     {% for item in data.detections %}
     <div class="chart-col" title="{{ item.day }}: 検知 {{ item.total }} 件 / 解除 {{ item.released }} 件">
       <div class="bar" style="height: {{ (item.total / peak * 100) | round(1) }}%">
-        {% if item.released %}<div class="bar-released" style="height: {{ (item.released / peak * 100) | round(1) }}%"></div>{% endif %}
+        {% if item.total and item.released %}<div class="bar-released" style="height: {{ (item.released / item.total * 100) | round(1) }}%"></div>{% endif %}
       </div>
     </div>
     {% endfor %}

@@ -86,6 +86,26 @@ async def mark_released(db: Database, detection_id: int, released_by: int) -> bo
     return cursor.rowcount > 0
 
 
+async def release_and_reset_heat(
+    db: Database, detection_id: int, *, guild_id: int, user_id: int, released_by: int
+) -> bool:
+    """検知の解除と Heat のリセットを同じトランザクションで行う。
+
+    片方だけ成功して「解除済みなのに Heat が残る」状態を防ぐ（Web と Bot の解除で共用）。
+    """
+    async with db.transaction() as conn:
+        cursor = await conn.execute(
+            "UPDATE detections SET released_at = ?, released_by = ? WHERE id = ? AND released_at IS NULL",
+            (_now(), int(released_by), int(detection_id)),
+        )
+        released = cursor.rowcount
+        await cursor.close()
+        if not released:
+            return False
+        await conn.execute("DELETE FROM heat_state WHERE guild_id = ? AND user_id = ?", (int(guild_id), int(user_id)))
+    return True
+
+
 async def recent(db: Database, guild_id: int, *, limit: int = 20) -> list[Detection]:
     cursor = await db.conn.execute(
         "SELECT * FROM detections WHERE guild_id = ? ORDER BY created_at DESC, id DESC LIMIT ?",

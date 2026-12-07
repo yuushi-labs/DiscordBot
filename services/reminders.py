@@ -29,6 +29,7 @@ class Reminder:
     message_id: int | None = None
     dm: bool = False
     completed_at: str | None = None
+    next_attempt_at: str | None = None
 
     @property
     def due_datetime(self) -> datetime:
@@ -53,6 +54,7 @@ def _row(row) -> Reminder:
         message_id=int(row["message_id"]) if row["message_id"] is not None else None,
         dm=bool(row["dm"]),
         completed_at=row["completed_at"],
+        next_attempt_at=row["next_attempt_at"],
     )
 
 
@@ -143,9 +145,10 @@ async def due(db: Database, *, now: datetime | None = None, limit: int = 20) -> 
         """
         SELECT * FROM reminders
         WHERE sent_at IS NULL AND canceled = 0 AND due_at <= ?
+          AND (next_attempt_at IS NULL OR next_attempt_at <= ?)
         ORDER BY due_at ASC LIMIT ?
         """,
-        (moment, int(limit)),
+        (moment, moment, int(limit)),
     )
     rows = await cursor.fetchall()
     await cursor.close()
@@ -154,10 +157,19 @@ async def due(db: Database, *, now: datetime | None = None, limit: int = 20) -> 
 
 async def mark_sent(db: Database, reminder_id: int, message_id: int | None = None) -> bool:
     updated = await db.write(
-        "UPDATE reminders SET sent_at = ?, message_id = COALESCE(?, message_id) WHERE id = ? AND sent_at IS NULL",
+        "UPDATE reminders SET sent_at = ?, message_id = COALESCE(?, message_id) "
+        "WHERE id = ? AND sent_at IS NULL AND canceled = 0",
         (_now(), int(message_id) if message_id is not None else None, int(reminder_id)),
     )
     return bool(updated)
+
+
+async def retry_later(db: Database, reminder_id: int, *, seconds: int = 300) -> None:
+    """送信に失敗したリマインダーを、しばらく期限到来の一覧から外す（後続を詰まらせない）。"""
+    await db.write(
+        "UPDATE reminders SET next_attempt_at = ? WHERE id = ? AND sent_at IS NULL",
+        ((datetime.now(UTC) + timedelta(seconds=max(1, int(seconds)))).isoformat(), int(reminder_id)),
+    )
 
 
 async def get_by_message(db: Database, message_id: int) -> Reminder | None:
@@ -184,27 +196,65 @@ async def complete(db: Database, message_id: int, user_id: int) -> bool:
 
 
 async def snooze(db: Database, message_id: int, user_id: int, seconds: int) -> Reminder | None:
-    """通知をスヌーズして、同じ内容のリマインダーを再登録する。"""
+    """通知をスヌーズして、同じ内容のリマインダーを再登録する。
+
+    元の通知の完了と再登録を 1 つのトランザクションで行う。上限に達している場合は
+    例外を送出し、完了の更新もロールバックする（通知を完了扱いのまま残さない）。
+    """
     if seconds <= 0:
         raise ValueError("スヌーズは 1 秒以上後にしてください。")
-    updated = await db.write(
-        """
-        UPDATE reminders SET completed_at = ?
-        WHERE message_id = ? AND user_id = ? AND completed_at IS NULL
-        """,
-        (_now(), int(message_id), int(user_id)),
-    )
-    if not updated:
-        return None
-    original = await get_by_message(db, message_id)
-    if original is None:
-        return None
-    return await create(
-        db,
+    async with db.transaction() as conn:
+        cursor = await conn.execute(
+            "SELECT * FROM reminders WHERE message_id = ? ORDER BY id DESC LIMIT 1",
+            (int(message_id),),
+        )
+        row = await cursor.fetchone()
+        await cursor.close()
+        original = _row(row) if row else None
+        if original is None or original.completed_at is not None:
+            return None
+        cursor = await conn.execute(
+            "UPDATE reminders SET completed_at = ? WHERE message_id = ? AND user_id = ? AND completed_at IS NULL",
+            (_now(), int(message_id), int(user_id)),
+        )
+        completed = cursor.rowcount
+        await cursor.close()
+        if not completed:
+            return None
+        cursor = await conn.execute(
+            "SELECT COUNT(*) AS total FROM reminders WHERE user_id = ? AND sent_at IS NULL AND canceled = 0",
+            (int(original.user_id),),
+        )
+        count_row = await cursor.fetchone()
+        await cursor.close()
+        if count_row is not None and int(count_row["total"]) >= MAX_ACTIVE_PER_USER:
+            raise ValueError(f"同時に登録できるリマインダーは {MAX_ACTIVE_PER_USER} 件までです。")
+        created = _now()
+        due_at = due_iso(seconds)
+        cursor = await conn.execute(
+            """
+            INSERT INTO reminders (guild_id, channel_id, user_id, content, due_at, created_at, canceled, dm)
+            VALUES (?, ?, ?, ?, ?, ?, 0, ?)
+            """,
+            (
+                original.guild_id,
+                original.channel_id,
+                original.user_id,
+                original.content,
+                due_at,
+                created,
+                int(original.dm),
+            ),
+        )
+        reminder_id = int(cursor.lastrowid or 0)
+        await cursor.close()
+    return Reminder(
+        id=reminder_id,
         guild_id=original.guild_id,
         channel_id=original.channel_id,
-        user_id=int(user_id),
+        user_id=original.user_id,
         content=original.content,
-        seconds=int(seconds),
+        due_at=due_at,
+        created_at=created,
         dm=original.dm,
     )

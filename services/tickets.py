@@ -232,7 +232,19 @@ async def close_ticket(db: Database, channel_id: int, closed_by: int) -> Ticket 
         created_at=ticket.created_at,
         closed_at=closed_at,
         closed_by=int(closed_by),
+        claimed_by=ticket.claimed_by,
+        claimed_at=ticket.claimed_at,
     )
+
+
+async def close_missing_channel(db: Database, channel_id: int) -> bool:
+    """Discord 側で削除されたチケットの行を閉じる（作成者が新しいチケットを開けるようにする）。"""
+    updated = await db.write(
+        "UPDATE tickets SET status = 'closed', closed_at = ?, closed_by = NULL "
+        "WHERE channel_id = ? AND status = 'open'",
+        (_now(), int(channel_id)),
+    )
+    return bool(updated)
 
 
 async def claim(db: Database, channel_id: int, staff_id: int) -> tuple[str, Ticket | None]:

@@ -20,3 +20,10 @@ def test_store_reason_clips_length():
 def test_display_reason_escapes_markdown():
     assert display_reason("*bold*") == r"\*bold\*"
     assert display_reason(None) == "理由なし"
+
+
+def test_parse_role_tokens_supports_quoted_names():
+    from cogs.ui import _split_role_tokens
+
+    assert _split_role_tokens('Event Staff "Event Staff", 123') == ["Event", "Staff", "Event Staff", "123"]
+    assert _split_role_tokens("<@&123456789012345678> 'Event Staff'") == ["<@&123456789012345678>", "Event Staff"]

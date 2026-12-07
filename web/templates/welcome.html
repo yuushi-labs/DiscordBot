@@ -9,6 +9,7 @@
 </section>
 
 {% if saved %}<p class="alert alert-ok">保存しました。次に誰かが入室したときから新しい設定で送信します。</p>{% endif %}
+{% if error %}<p class="alert alert-warn">保存できませんでした: {{ error }}</p>{% endif %}
 
 <div class="split">
   <form method="post" action="/guilds/{{ guild.id }}/welcome" class="stack" data-confirm="この内容でウェルカム設定を保存しますか？">
@@ -22,7 +23,7 @@
           {% if channels %}
           <select name="channel_id">
             <option value="">未設定</option>
-            {% for channel in channels if channel.type != 'voice' %}
+            {% for channel in channels if channel.type in ('text', 'news') %}
             <option value="{{ channel.id }}" {{ 'selected' if settings.channel_id|string == channel.id|string }}>#{{ channel.name }}</option>
             {% endfor %}
           </select>

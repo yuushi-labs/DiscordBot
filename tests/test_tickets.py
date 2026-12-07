@@ -136,5 +136,6 @@ def test_build_transcript_is_markdown_and_clips():
 def test_build_transcript_empty_and_limits():
     ticket = tickets.Ticket(id=1, guild_id=1, channel_id=2, user_id=3)
     assert "メッセージはありませんでした" in tickets.build_transcript(ticket, [])
-    huge = tickets.build_transcript(ticket, [{"author": "a", "content": "あ" * 100_000}])
+    huge = tickets.build_transcript(ticket, [{"author": "a", "content": "あ" * (tickets.MAX_TRANSCRIPT_CHARS + 50)}])
     assert len(huge) <= tickets.MAX_TRANSCRIPT_CHARS + 30
+    assert "以下省略" in huge

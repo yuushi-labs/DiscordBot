@@ -11,11 +11,28 @@ from discord.ext import commands
 
 from cogs.ui import ensure_action, error_embed, info_embed, success_embed
 from services import tools as tools_service
+from services import view_state
 
 if TYPE_CHECKING:
     from main import DiscordBot
 
 logger = logging.getLogger(__name__)
+
+
+def _can_post(channel: discord.TextChannel, member: discord.abc.User | discord.Member) -> bool:
+    """対象チャンネルに投稿できるか（ギルド全体の権限だけでは判定できない）。"""
+    if not isinstance(member, discord.Member):
+        return False
+    permissions = channel.permissions_for(member)
+    return permissions.view_channel and permissions.send_messages
+
+
+def _can_manage(channel: discord.TextChannel, member: discord.abc.User | discord.Member) -> bool:
+    """対象チャンネルのメッセージを管理できるか。"""
+    if not isinstance(member, discord.Member):
+        return False
+    permissions = channel.permissions_for(member)
+    return permissions.view_channel and permissions.manage_messages
 
 
 class EmbedModal(discord.ui.Modal, title="Embed を作成"):
@@ -53,6 +70,12 @@ class EmbedModal(discord.ui.Modal, title="Embed を作成"):
 
     async def on_submit(self, interaction: discord.Interaction) -> None:
         if not await ensure_action(interaction, "manage_messages", action_label="Embed の投稿"):
+            return
+        if not _can_post(self.target_channel, interaction.user):
+            await interaction.response.send_message(
+                embed=error_embed("投稿できません", f"{self.target_channel.mention} に投稿する権限がありません。"),
+                ephemeral=True,
+            )
             return
         try:
             content = tools_service.normalize_embed(
@@ -135,6 +158,14 @@ class EmbedEditModal(discord.ui.Modal, title="Embed を編集"):
     async def on_submit(self, interaction: discord.Interaction) -> None:
         if not await ensure_action(interaction, "manage_messages", action_label="Embed の編集"):
             return
+        if not _can_manage(self.target_channel, interaction.user):
+            await interaction.response.send_message(
+                embed=error_embed(
+                    "編集できません", f"{self.target_channel.mention} のメッセージを管理する権限がありません。"
+                ),
+                ephemeral=True,
+            )
+            return
         try:
             content = tools_service.normalize_embed(
                 title=str(self.title_input.value or ""),
@@ -204,21 +235,103 @@ class EmbedOpenView(discord.ui.View):
     async def open_modal(self, interaction: discord.Interaction) -> None:
         if not await ensure_action(interaction, "manage_messages", action_label="Embed の投稿"):
             return
-        channel = self.target_channel or interaction.channel
+        channel = self.target_channel
+        if channel is None and interaction.message is not None:
+            # 再起動後も、ボタンを出したときに指定された投稿先を復元する。
+            state = await view_state.get(interaction.client.db, interaction.message.id)  # type: ignore[attr-defined]
+            saved = state.payload.get("channel_id") if state is not None else None
+            if saved is not None and interaction.guild is not None:
+                channel = interaction.guild.get_channel(int(saved))  # type: ignore[assignment]
+                if channel is None:
+                    await interaction.response.send_message(
+                        embed=error_embed(
+                            "投稿先が見つかりません",
+                            "指定された投稿先チャンネルが削除されています。`/embed` からやり直してください。",
+                        ),
+                        ephemeral=True,
+                    )
+                    return
+        channel = channel or interaction.channel
         if not isinstance(channel, discord.TextChannel):
             await interaction.response.send_message(
                 embed=error_embed("作成できません", "テキストチャンネルで実行してください。"), ephemeral=True
             )
             return
+        if not _can_post(channel, interaction.user):
+            await interaction.response.send_message(
+                embed=error_embed("作成できません", f"{channel.mention} に投稿する権限がありません。"), ephemeral=True
+            )
+            return
         await interaction.response.send_modal(EmbedModal(channel=channel))
+
+
+class EmbedEditOpenView(discord.ui.View):
+    """プレフィックス（`.!embed edit`）から編集フォームを開くボタン（永続）。"""
+
+    def __init__(self) -> None:
+        super().__init__(timeout=None)
+        button = discord.ui.Button(
+            label="編集フォームを開く",
+            style=discord.ButtonStyle.primary,
+            emoji="✏️",
+            custom_id="tools:embed:edit",
+        )
+        button.callback = self.open_modal  # type: ignore[method-assign]
+        self.add_item(button)
+
+    async def open_modal(self, interaction: discord.Interaction) -> None:
+        if not await ensure_action(interaction, "manage_messages", action_label="Embed の編集"):
+            return
+        if interaction.message is None or interaction.guild is None:
+            return
+        state = await view_state.get(interaction.client.db, interaction.message.id)  # type: ignore[attr-defined]
+        payload = state.payload if state is not None else {}
+        channel = interaction.guild.get_channel(int(payload.get("channel_id") or 0))
+        target_id = int(payload.get("message_id") or 0)
+        if not isinstance(channel, discord.TextChannel) or not target_id:
+            await interaction.response.send_message(
+                embed=error_embed("編集できません", "`/embed edit <メッセージID>` からやり直してください。"),
+                ephemeral=True,
+            )
+            return
+        if not _can_manage(channel, interaction.user):
+            await interaction.response.send_message(
+                embed=error_embed("編集できません", f"{channel.mention} のメッセージを管理する権限がありません。"),
+                ephemeral=True,
+            )
+            return
+        try:
+            message = await channel.fetch_message(target_id)
+        except (discord.NotFound, discord.Forbidden, discord.HTTPException):
+            await interaction.response.send_message(
+                embed=error_embed("編集できません", "メッセージが見つかりません（削除された可能性があります）。"),
+                ephemeral=True,
+            )
+            return
+        if interaction.client.user is None or message.author.id != interaction.client.user.id:
+            await interaction.response.send_message(
+                embed=error_embed("編集できません", "Bot が投稿した Embed だけ編集できます。"), ephemeral=True
+            )
+            return
+        modal = EmbedEditModal(channel=channel, message_id=target_id)
+        modal.prefill(message.embeds[0] if message.embeds else None)
+        await interaction.response.send_modal(modal)
 
 
 class Tools(commands.Cog):
     def __init__(self, bot: DiscordBot) -> None:
         self.bot = bot
+        self._views: list[discord.ui.View] = []
 
     async def cog_load(self) -> None:
-        self.bot.add_view(EmbedOpenView())
+        self._views = [EmbedOpenView(), EmbedEditOpenView()]
+        for view in self._views:
+            self.bot.add_view(view)
+
+    async def cog_unload(self) -> None:
+        for view in self._views:
+            view.stop()
+        self._views.clear()
 
     @commands.hybrid_command(name="dice", description="サイコロを振ります（例: 2d6、1d20+3）。")
     @app_commands.describe(notation="サイコロの指定（省略すると 1d6）")
@@ -253,6 +366,7 @@ class Tools(commands.Cog):
         name="embed",
         description="Embed（お知らせ用の装飾メッセージ）を作成・編集します。",
         invoke_without_command=True,
+        fallback="create",
     )
     @commands.guild_only()
     @app_commands.describe(channel="投稿先のチャンネル（省略すると実行したチャンネル）")
@@ -264,8 +378,15 @@ class Tools(commands.Cog):
                 embed=error_embed("作成できません", "テキストチャンネルを指定してください。"), mention_author=False
             )
             return
+        if not _can_post(target, ctx.author):
+            await ctx.reply(
+                embed=error_embed("作成できません", f"{target.mention} に投稿する権限がありません。"),
+                mention_author=False,
+            )
+            return
         view = EmbedOpenView(target)
-        await ctx.reply(
+        self._views.append(view)
+        message = await ctx.reply(
             embed=info_embed(
                 "Embed を作成",
                 f"下のボタンから入力フォームを開きます。投稿先: {target.mention}\n"
@@ -273,6 +394,13 @@ class Tools(commands.Cog):
             ),
             view=view,
             mention_author=False,
+        )
+        await view_state.save(
+            self.bot.db,
+            message_id=message.id,
+            guild_id=ctx.guild.id if ctx.guild else 0,
+            kind="tools_embed",
+            payload={"channel_id": target.id},
         )
 
     @embed.command(name="edit", description="Bot が投稿した Embed を後から編集します。")
@@ -291,6 +419,12 @@ class Tools(commands.Cog):
         if not isinstance(target, discord.TextChannel):
             await ctx.reply(
                 embed=error_embed("編集できません", "テキストチャンネルを指定してください。"), mention_author=False
+            )
+            return
+        if not _can_manage(target, ctx.author):
+            await ctx.reply(
+                embed=error_embed("編集できません", f"{target.mention} のメッセージを管理する権限がありません。"),
+                mention_author=False,
             )
             return
         try:
@@ -312,9 +446,23 @@ class Tools(commands.Cog):
             )
             return
         if ctx.interaction is None:
-            await ctx.reply(
-                embed=info_embed("編集できません", "`/embed edit` はスラッシュコマンドで実行してください。"),
+            # プレフィックスでは Modal を直接開けないため、ボタン経由でフォームを開く。
+            view = EmbedEditOpenView()
+            self._views.append(view)
+            reply = await ctx.reply(
+                embed=info_embed(
+                    "Embed を編集",
+                    f"`{target_id}` の編集フォームを開きます。下のボタンを押してください。",
+                ),
+                view=view,
                 mention_author=False,
+            )
+            await view_state.save(
+                self.bot.db,
+                message_id=reply.id,
+                guild_id=ctx.guild.id if ctx.guild else 0,
+                kind="tools_embed_edit",
+                payload={"channel_id": target.id, "message_id": target_id},
             )
             return
         modal = EmbedEditModal(channel=target, message_id=target_id)

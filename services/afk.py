@@ -76,15 +76,25 @@ async def get_afk(db: Database, guild_id: int, user_id: int) -> AfkState | None:
 
 
 async def clear_afk(db: Database, guild_id: int, user_id: int) -> AfkState | None:
-    """AFK を解除し、解除前の状態を返す（登録が無ければ `None`）。"""
-    state = await get_afk(db, guild_id, user_id)
-    if state is None:
-        return None
-    await db.write(
-        "DELETE FROM afk_states WHERE guild_id = ? AND user_id = ?",
-        (int(guild_id), int(user_id)),
-    )
-    return state
+    """AFK を解除し、解除前の状態を返す（登録が無ければ `None`）。
+
+    取得と削除を同じトランザクションで行い、並行して解除された場合は
+    片方だけが状態を返す（二重解除や古いメンション件数の返却を防ぐ）。
+    """
+    async with db.transaction() as conn:
+        cursor = await conn.execute(
+            "SELECT * FROM afk_states WHERE guild_id = ? AND user_id = ?",
+            (int(guild_id), int(user_id)),
+        )
+        row = await cursor.fetchone()
+        await cursor.close()
+        if row is None:
+            return None
+        await conn.execute(
+            "DELETE FROM afk_states WHERE guild_id = ? AND user_id = ?",
+            (int(guild_id), int(user_id)),
+        )
+    return _row(row)
 
 
 async def increment_mention(db: Database, guild_id: int, user_id: int) -> int:

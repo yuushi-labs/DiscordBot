@@ -11,7 +11,7 @@ import discord
 from discord import app_commands
 from discord.ext import commands
 
-from cogs.ui import error_embed, field, info_embed, parse_role_ids, success_embed
+from cogs.ui import error_embed, field, info_embed, parse_role_ids, success_embed, warning_embed
 from services import guild_settings
 from services import tickets as ticket_service
 
@@ -97,6 +97,23 @@ class TicketPanelView(discord.ui.View):
         )  # type: ignore[attr-defined]
         if existing is not None:
             channel = interaction.guild.get_channel(existing.channel_id)
+            alive = channel is not None
+            if not alive:
+                # キャッシュにないだけの可能性があるため、取得して NotFound のときだけ閉じる。
+                try:
+                    await interaction.client.fetch_channel(existing.channel_id)  # type: ignore[attr-defined]
+                    alive = True
+                except discord.NotFound:
+                    alive = False
+                    await ticket_service.close_missing_channel(
+                        interaction.client.db,
+                        existing.channel_id,  # type: ignore[attr-defined]
+                    )
+                except (discord.Forbidden, discord.HTTPException):
+                    alive = True
+            if not alive:
+                existing = None
+        if existing is not None:
             await interaction.response.send_message(
                 embed=error_embed(
                     "すでにチケットがあります",
@@ -140,7 +157,7 @@ class TicketPanelView(discord.ui.View):
         }
         for role_id in panel.support_role_ids:
             role = guild.get_role(role_id)
-            if role is not None:
+            if role is not None and not role.is_default():
                 overwrites[role] = discord.PermissionOverwrite(
                     view_channel=True,
                     send_messages=True,
@@ -166,12 +183,24 @@ class TicketPanelView(discord.ui.View):
             )
             return
 
-        ticket = await ticket_service.open_ticket(
-            interaction.client.db,  # type: ignore[attr-defined]
-            guild_id=guild.id,
-            channel_id=channel.id,
-            user_id=interaction.user.id,
-        )
+        try:
+            ticket = await ticket_service.open_ticket(
+                interaction.client.db,  # type: ignore[attr-defined]
+                guild_id=guild.id,
+                channel_id=channel.id,
+                user_id=interaction.user.id,
+            )
+        except Exception:
+            # 登録できなかったチャンネルを残さない（チケットとして扱えないため）。
+            logger.exception("チケットの登録に失敗しました")
+            try:
+                await channel.delete(reason="チケット登録に失敗したため取り消し")
+            except discord.HTTPException:
+                logger.warning("登録失敗後のチャンネル削除に失敗しました: %s", channel.id)
+            await interaction.followup.send(
+                embed=error_embed("作成できません", "登録に失敗しました。もう一度お試しください。"), ephemeral=True
+            )
+            return
         if ticket is None:
             await channel.delete(reason="チケットの重複作成を防ぐため取り消し")
             await interaction.followup.send(
@@ -383,7 +412,7 @@ class TicketUnclaimView(discord.ui.View):
             )
             return
         result, updated = await ticket_service.unclaim(  # type: ignore[attr-defined]
-            interaction.client.db, channel.id, interaction.user.id, force=True
+            interaction.client.db, channel.id, interaction.user.id, force=staff
         )
         if result == "not_claimed" or updated is None:
             await interaction.response.send_message(
@@ -444,19 +473,43 @@ class TicketCloseView(discord.ui.View):
 
         await interaction.response.defer(ephemeral=True)
         closed = await ticket_service.close_ticket(interaction.client.db, channel.id, interaction.user.id)  # type: ignore[attr-defined]
-        final = ticket if closed is None else closed
-        transcript_sent = await _log_close(interaction, final, channel)
-        note = "会話ログも保存しました。" if transcript_sent else "会話ログの保存先（ログチャンネル）が未設定です。"
-        await interaction.followup.send(
-            embed=success_embed(
-                "チケットを閉じます", f"チャンネルを削除します。ご利用ありがとうございました。\n{note}"
-            ),
-            ephemeral=True,
-        )
+        if closed is None:
+            # すでに閉じている場合は、会話ログ・削除の再試行として続行する。
+            latest = await ticket_service.get_by_channel(interaction.client.db, channel.id)  # type: ignore[attr-defined]
+            if latest is None or latest.status != "closed":
+                await interaction.followup.send(
+                    embed=error_embed("閉じられませんでした", "もう一度「チケットを閉じる」を押してください。"),
+                    ephemeral=True,
+                )
+                return
+            closed = latest
+        transcript_sent = await _log_close(interaction, closed, channel)
+        if not transcript_sent:
+            await interaction.followup.send(
+                embed=error_embed(
+                    "チャンネルは残しました",
+                    "会話ログ（Transcript）を保存できませんでした。ログチャンネルの権限を確認し、"
+                    "もう一度「チケットを閉じる」で再試行してください（保存できるまでチャンネルは削除しません）。",
+                ),
+                ephemeral=True,
+            )
+            return
         try:
             await channel.delete(reason=f"チケット終了（{interaction.user}）")
         except discord.HTTPException:
             logger.warning("チケットチャンネルを削除できませんでした: %s", channel.id)
+            await interaction.followup.send(
+                embed=warning_embed(
+                    "チャンネルを削除できませんでした",
+                    "会話ログは保存済みです。Bot の権限を確認して、もう一度「チケットを閉じる」で削除を再試行してください。",
+                ),
+                ephemeral=True,
+            )
+            return
+        await interaction.followup.send(
+            embed=success_embed("チケットを閉じました", "会話ログも保存しました。ご利用ありがとうございました。"),
+            ephemeral=True,
+        )
 
     async def cancel_close(self, interaction: discord.Interaction) -> None:
         await interaction.response.edit_message(
@@ -543,9 +596,14 @@ async def _can_close(interaction: discord.Interaction, ticket: ticket_service.Ti
     return await _is_staff(interaction, ticket)
 
 
-async def _collect_messages(channel: discord.TextChannel) -> list[dict[str, object]]:
-    """削除前のチャンネルから会話を集める（古い順・最大 500 件）。"""
+async def _collect_messages(channel: discord.TextChannel) -> tuple[list[dict[str, object]], bool]:
+    """削除前のチャンネルから会話を集める（古い順・最大 500 件）。
+
+    戻り値は `(メッセージ, 最後まで取得できたか)`。取得に失敗した場合は `False` を返し、
+    呼び出し側は会話ログの保存成功として扱わない。
+    """
     collected: list[dict[str, object]] = []
+    complete = True
     try:
         async for message in channel.history(limit=ticket_service.MAX_TRANSCRIPT_MESSAGES, oldest_first=True):
             collected.append(
@@ -559,11 +617,13 @@ async def _collect_messages(channel: discord.TextChannel) -> list[dict[str, obje
             )
     except (discord.Forbidden, discord.HTTPException):
         logger.warning("チケットの会話履歴を取得できませんでした: %s", channel.id)
-    return collected
+        complete = False
+    return collected, complete
 
 
 async def _send_transcript(
     db: object,
+    client: discord.Client,
     guild: discord.Guild,
     ticket: ticket_service.Ticket,
     text: str,
@@ -585,7 +645,7 @@ async def _send_transcript(
         except discord.HTTPException:
             logger.warning("チケット終了ログの送信に失敗しました（DM へ切り替えます）")
     try:
-        user = guild.get_member(ticket.user_id) or await _fetch_user(guild, ticket.user_id)
+        user = guild.get_member(ticket.user_id) or await _fetch_user(client, ticket.user_id)
         if user is not None:
             await user.send(embed=closure_embed, file=discord.File(io.BytesIO(text.encode("utf-8")), filename=filename))
             return True
@@ -594,9 +654,9 @@ async def _send_transcript(
     return False
 
 
-async def _fetch_user(guild: discord.Guild, user_id: int) -> discord.User | None:
+async def _fetch_user(client: discord.Client, user_id: int) -> discord.User | None:
     try:
-        return await guild.client.fetch_user(user_id)
+        return await client.fetch_user(user_id)
     except (discord.NotFound, discord.Forbidden, discord.HTTPException):
         return None
 
@@ -642,10 +702,17 @@ async def _log_close(
         f"閉じた人: {interaction.user.mention}\nチケット ID: `{ticket.id}`\n"
         + (f"担当者: <@{ticket.claimed_by}>" if ticket.claimed_by else "担当者: 未担当"),
     )
-    messages = await _collect_messages(channel) if isinstance(channel, discord.TextChannel) else []
+    if isinstance(channel, discord.TextChannel):
+        messages, complete = await _collect_messages(channel)
+        if not complete:
+            logger.warning("会話ログを最後まで取得できなかったため、保存成功として扱いません: %s", channel.id)
+            return False
+    else:
+        messages = []
     text = ticket_service.build_transcript(ticket, messages, channel_name=channel.name, closed_by=interaction.user.id)
     return await _send_transcript(
         interaction.client.db,  # type: ignore[attr-defined]
+        interaction.client,
         interaction.guild,
         ticket,
         text,
@@ -710,15 +777,37 @@ class Tickets(commands.Cog):
                 mention_author=False,
             )
             return
+        if any(role.is_default() for role in roles):
+            await ctx.reply(
+                embed=error_embed(
+                    "サポートロールに @everyone は指定できません",
+                    "チケットは作成者とスタッフだけが閲覧できる必要があります。@everyone 以外のロールを指定してください。",
+                ),
+                mention_author=False,
+            )
+            return
         message = await target.send(embed=panel_embed(), view=TicketPanelView())
-        panel = await ticket_service.create_panel(
-            self.bot.db,
-            message_id=message.id,
-            guild_id=guild.id,
-            channel_id=target.id,
-            category_id=category.id if category else None,
-            support_role_ids=[role.id for role in roles],
-        )
+        try:
+            panel = await ticket_service.create_panel(
+                self.bot.db,
+                message_id=message.id,
+                guild_id=guild.id,
+                channel_id=target.id,
+                category_id=category.id if category else None,
+                support_role_ids=[role.id for role in roles],
+            )
+        except Exception:
+            # 登録できなかったパネルを残さない（押しても作成できないため）。
+            logger.exception("チケットパネルの登録に失敗しました")
+            try:
+                await message.delete()
+            except discord.HTTPException:
+                logger.warning("登録失敗後のパネル削除に失敗しました: %s", message.id)
+            await ctx.reply(
+                embed=error_embed("設置できません", "パネルの登録に失敗しました。もう一度お試しください。"),
+                mention_author=False,
+            )
+            return
         embed = success_embed("チケットパネルを設置しました", f"{target.mention} に投稿しました。")
         field(embed, "メッセージ ID", f"`{message.id}`", inline=True)
         field(embed, "カテゴリ", category.name if category else "未指定", inline=True)

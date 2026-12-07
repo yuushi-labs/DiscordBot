@@ -19,7 +19,7 @@
     <div class="radio-cards">
       {% for key, label in presets.items() %}
       <label class="radio-card">
-        <input type="radio" name="preset" value="{{ key }}" {{ 'checked' if settings.preset == key }} />
+        <input type="radio" name="preset" value="{{ key }}" {{ 'checked' if settings.preset == key }} data-preset-radio />
         <span class="radio-title">{{ label }}</span>
         <span class="muted small">
           {% if key == 'relaxed' %}誤検知を最優先で避けます。警告・削除が中心。
@@ -81,12 +81,12 @@
 
   <section class="card">
     <h2>Heat のしきい値</h2>
-    <p class="muted small">この値以上でその段階に進みます。段階の順番（削除 → 警告 → タイムアウト → 隔離 → Kick → BAN）は崩せません。</p>
+    <p class="muted small">この値以上でその段階に進みます。段階の順番（削除 → 警告 → タイムアウト → 隔離 → Kick → BAN）は崩せません。プリセットを変えると未変更のしきい値はプリセットの値に切り替わります。</p>
     <div class="form-grid">
       {% for key, label in stage_labels.items() %}
       <label class="field">
         <span>{{ label }}（現在 {{ '%.1f' | format(thresholds[key]) }}）</span>
-        <input type="number" step="0.5" min="0" name="threshold_{{ key }}" value="{{ '%g' | format(thresholds[key]) }}" />
+        <input type="number" step="any" min="0" name="threshold_{{ key }}" value="{{ '%g' | format(thresholds[key]) }}" data-preset-threshold data-stage="{{ key }}" />
       </label>
       {% endfor %}
     </div>
@@ -114,4 +114,26 @@
     <span class="muted small">保存前に確認のダイアログが出ます。</span>
   </div>
 </form>
+<script>
+  (function () {
+    "use strict";
+    // プリセットを変えたら、しきい値をプリセットの倍率に合わせて切り替える
+    // （標準の値を基準に、ゆるめ=1.5倍・厳格=0.65倍）。
+    var base = { delete: 4.0, warn: 7.0, timeout: 12.0, quarantine: 18.0, kick: 26.0, ban: 34.0 };
+    var multipliers = { relaxed: 1.5, standard: 1.0, strict: 0.65 };
+    var inputs = document.querySelectorAll('input[data-preset-threshold]');
+    document.querySelectorAll('input[data-preset-radio]').forEach(function (radio) {
+      radio.addEventListener('change', function () {
+        if (!radio.checked) return;
+        var factor = multipliers[radio.value] || 1.0;
+        inputs.forEach(function (input) {
+          var key = input.getAttribute('data-stage');
+          if (key && base[key] !== undefined) {
+            input.value = String(Math.round(base[key] * factor * 100) / 100);
+          }
+        });
+      });
+    });
+  })();
+</script>
 {% endblock %}

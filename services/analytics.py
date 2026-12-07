@@ -9,6 +9,11 @@ from services import command_stats
 from services.database import Database
 
 
+def _window(days: int) -> str:
+    """今日を含む `days` 日分の開始日（`date('now', ?)` に渡す相対表現）。"""
+    return f"-{max(0, int(days) - 1)} days"
+
+
 def day_range(days: int, *, now: datetime | None = None) -> list[str]:
     """直近 `days` 日（今日を含む）の日付文字列を古い順で返す。"""
     today = (now or datetime.now(UTC)).date()
@@ -27,7 +32,7 @@ async def detection_daily(db: Database, guild_id: int, *, days: int = 30) -> lis
         GROUP BY day
         ORDER BY day ASC
         """,
-        (int(guild_id), f"-{int(days)} days"),
+        (int(guild_id), _window(days)),
     )
     rows = await cursor.fetchall()
     await cursor.close()
@@ -49,7 +54,7 @@ async def punishment_breakdown(db: Database, guild_id: int, *, days: int = 30) -
         GROUP BY action
         ORDER BY total DESC, action ASC
         """,
-        (int(guild_id), f"-{int(days)} days"),
+        (int(guild_id), _window(days)),
     )
     rows = await cursor.fetchall()
     await cursor.close()
@@ -66,7 +71,7 @@ async def detection_rules(db: Database, guild_id: int, *, days: int = 30) -> lis
         GROUP BY rule
         ORDER BY total DESC, rule ASC
         """,
-        (int(guild_id), f"-{int(days)} days"),
+        (int(guild_id), _window(days)),
     )
     rows = await cursor.fetchall()
     await cursor.close()

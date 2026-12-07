@@ -61,7 +61,7 @@ def panel_embed(panel: rolepanel_service.RolePanel, guild: discord.Guild) -> dis
         if (role := guild.get_role(role_id)) and (reason := can_assign(guild, role))
     ]
     if problems:
-        embed.add_field(name="⚠️ 設定に問題があります", value="\n".join(problems), inline=False)
+        field(embed, "⚠️ 設定に問題があります", "\n".join(problems), inline=False)
     embed.set_footer(text="このパネルは再起動後もそのまま使えます。下のボタンで自分のロールを確認できます。")
     return embed
 
@@ -182,6 +182,24 @@ class RolePanelView(discord.ui.View):
         for role_id in plan.ignored:
             problems.append(f"`{role_id}`: このパネルでは選べないロールです。")
 
+        if not panel.multiple:
+            # 単一選択の切り替えは、付与と解除の両方ができる場合だけ実行する
+            # （付与できないのに古いロールだけ外れる状態を防ぐ）。
+            missing_targets = [
+                role_id
+                for role_id in plan.remove
+                if (role := interaction.guild.get_role(role_id)) is not None
+                and can_assign(interaction.guild, role) is not None
+            ]
+            if problems or missing_targets:
+                embed = error_embed(
+                    "ロールを切り替えられません",
+                    "\n".join(problems)
+                    or "選択中のロールを外せないため、切り替えを中止しました（Bot の権限やロールの位置を確認してください）。",
+                )
+                await interaction.response.send_message(embed=embed, ephemeral=True)
+                return
+
         if not add_roles and not remove_roles:
             embed = error_embed("ロールを変更できません", "\n".join(problems) or "Bot の権限を確認してください。")
             await interaction.response.send_message(embed=embed, ephemeral=True)
@@ -191,10 +209,11 @@ class RolePanelView(discord.ui.View):
         # ロール操作は複数回の API 呼び出しになるため、先に応答を保留する。
         await interaction.response.defer(ephemeral=True)
         try:
-            if remove_roles:
-                await member.remove_roles(*remove_roles, reason="ロールパネル")
+            # 先に付与し、成功してから外す（付与に失敗したときに古いロールだけ残らないように）。
             if add_roles:
                 await member.add_roles(*add_roles, reason="ロールパネル")
+            if remove_roles:
+                await member.remove_roles(*remove_roles, reason="ロールパネル")
         except discord.Forbidden:
             await interaction.followup.send(
                 embed=error_embed("ロールを変更できません", "Bot の権限やロールの位置を確認してください。"),
@@ -203,6 +222,12 @@ class RolePanelView(discord.ui.View):
             return
         except discord.HTTPException:
             logger.exception("ロールパネルでロール変更に失敗しました")
+            if add_roles and remove_roles:
+                # 付与だけ成功した可能性があるため、元のロール構成へ戻す。
+                try:
+                    await member.remove_roles(*add_roles, reason="ロールパネル（切り替え失敗の巻き戻し）")
+                except discord.HTTPException:
+                    logger.warning("ロールパネルの巻き戻しに失敗しました user=%s", member.id)
             await interaction.followup.send(
                 embed=error_embed("ロールを変更できません", "時間をおいて再試行してください。"),
                 ephemeral=True,
@@ -422,9 +447,13 @@ class RolePanel(commands.Cog):
             return
         try:
             panel = (
-                await rolepanel_service.add_roles(self.bot.db, panel_id, [role.id for role in resolved])
+                await rolepanel_service.add_roles(
+                    self.bot.db, panel_id, [role.id for role in resolved], guild_id=guild.id
+                )
                 if adding
-                else await rolepanel_service.remove_roles(self.bot.db, panel_id, [role.id for role in resolved])
+                else await rolepanel_service.remove_roles(
+                    self.bot.db, panel_id, [role.id for role in resolved], guild_id=guild.id
+                )
             )
         except ValueError as error:
             await ctx.reply(embed=error_embed("変更できません", str(error)), mention_author=False)

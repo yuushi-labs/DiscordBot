@@ -96,7 +96,7 @@ def bridge_snapshot(bot: commands.Bot) -> dict[str, Any]:
         "ready": bot.is_ready(),
         "user": str(bot.user) if bot.user else None,
         "guilds": guilds,
-        "latency_ms": round(latency * 1000) if not math.isnan(latency) else None,
+        "latency_ms": round(latency * 1000) if math.isfinite(latency) else None,
     }
 
 

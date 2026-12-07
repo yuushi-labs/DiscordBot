@@ -44,6 +44,13 @@ class Afk(commands.Cog):
         author = message.author
         if not isinstance(author, discord.Member):
             return
+        # `/afk` 自身は解除の対象にしない（登録した直後に消えるのを防ぐ）。
+        text = message.content.strip()
+        first = text.split(maxsplit=1)[0] if text else ""
+        if first in {".!afk", "afk"}:
+            return
+        if self.bot.user is not None and text.startswith(f"{self.bot.user.mention} afk"):
+            return
 
         try:
             previous = await afk_service.clear_afk(self.bot.db, message.guild.id, author.id)

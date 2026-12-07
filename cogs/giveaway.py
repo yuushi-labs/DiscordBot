@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+import contextlib
 import logging
 from datetime import datetime
 from typing import TYPE_CHECKING
@@ -18,6 +20,17 @@ if TYPE_CHECKING:
     from main import DiscordBot
 
 logger = logging.getLogger(__name__)
+
+# 同じ抽選メッセージの表示更新（参加受付中の再描画と終了表示）を直列化する。
+_DISPLAY_LOCKS: dict[int, asyncio.Lock] = {}
+
+
+def _display_lock(message_id: int) -> asyncio.Lock:
+    lock = _DISPLAY_LOCKS.get(message_id)
+    if lock is None:
+        lock = asyncio.Lock()
+        _DISPLAY_LOCKS[message_id] = lock
+    return lock
 
 
 def _timestamp(iso: str) -> str:
@@ -65,30 +78,40 @@ async def refresh_giveaway_message(
     *,
     entries: int,
 ) -> bool:
-    """元の抽選メッセージの Embed（参加者数・当選確率）を最新にする。"""
-    channel = client.get_channel(giveaway.channel_id)
-    if channel is None:
-        try:
-            channel = await client.fetch_channel(giveaway.channel_id)
-        except (discord.NotFound, discord.Forbidden, discord.HTTPException):
-            logger.warning("抽選チャンネルを取得できませんでした: %s", giveaway.channel_id)
+    """元の抽選メッセージの Embed（参加者数・当選確率）を最新にする。
+
+    終了処理と同時に走っても終了表示を上書きしないよう、同じメッセージの表示更新を
+    直列化し、ロックの中で最新の状態を読み直してから描画する。
+    """
+    db = getattr(client, "db", None)
+    async with _display_lock(giveaway.message_id):
+        if db is not None:
+            latest = await giveaway_service.get(db, giveaway.message_id)
+            if latest is not None:
+                giveaway = latest
+        channel = client.get_channel(giveaway.channel_id)
+        if channel is None:
+            try:
+                channel = await client.fetch_channel(giveaway.channel_id)
+            except (discord.NotFound, discord.Forbidden, discord.HTTPException):
+                logger.warning("抽選チャンネルを取得できませんでした: %s", giveaway.channel_id)
+                return False
+        if channel is None or not hasattr(channel, "fetch_message"):
             return False
-    if channel is None or not hasattr(channel, "fetch_message"):
-        return False
-    try:
-        message = await channel.fetch_message(giveaway.message_id)  # type: ignore[attr-defined]
-        await message.edit(
-            embed=giveaway_embed(
-                giveaway,
-                entries=entries,
-                winners=giveaway.winner_ids or None,
-                guild=message.guild,
-            ),
-            view=None if giveaway.ended else GiveawayView(),
-        )
-    except (discord.NotFound, discord.Forbidden, discord.HTTPException):
-        logger.warning("抽選メッセージを更新できませんでした: %s", giveaway.message_id)
-        return False
+        try:
+            message = await channel.fetch_message(giveaway.message_id)  # type: ignore[attr-defined]
+            await message.edit(
+                embed=giveaway_embed(
+                    giveaway,
+                    entries=entries,
+                    winners=giveaway.winner_ids or None,
+                    guild=message.guild,
+                ),
+                view=None if giveaway.ended else GiveawayView(),
+            )
+        except (discord.NotFound, discord.Forbidden, discord.HTTPException):
+            logger.warning("抽選メッセージを更新できませんでした: %s", giveaway.message_id)
+            return False
     return True
 
 
@@ -244,14 +267,19 @@ class GiveawayLeaveView(discord.ui.View):
 class Giveaway(commands.Cog):
     def __init__(self, bot: DiscordBot) -> None:
         self.bot = bot
+        self._views: list[discord.ui.View] = []
 
     async def cog_unload(self) -> None:
         if self.giveaway_loop.is_running():
             self.giveaway_loop.cancel()
+        for view in self._views:
+            view.stop()
+        self._views.clear()
 
     async def cog_load(self) -> None:
-        self.bot.add_view(GiveawayView())
-        self.bot.add_view(GiveawayLeaveView())
+        self._views = [GiveawayView(), GiveawayLeaveView()]
+        for view in self._views:
+            self.bot.add_view(view)
 
     @commands.Cog.listener()
     async def on_ready(self) -> None:
@@ -266,47 +294,60 @@ class Giveaway(commands.Cog):
             logger.exception("抽選の期限確認に失敗しました")
             return
         for giveaway in due:
-            await self._finish(giveaway.message_id, announce=True)
+            try:
+                await self._finish(giveaway.message_id, announce=True, expected_ends_at=giveaway.ends_at)
+            except Exception:
+                # 1 件の失敗で期限ループ全体を止めない（次回の周期で再試行される）。
+                logger.exception("抽選の自動締切に失敗しました: %s", giveaway.message_id)
 
     @giveaway_loop.before_loop
     async def before_giveaway_loop(self) -> None:
         await self.bot.wait_until_ready()
 
-    async def _finish(self, message_id: int, *, announce: bool) -> tuple[list[int], int] | None:
-        """抽選を締め切って当選者を決め、メッセージを更新する。"""
-        finished = await giveaway_service.finish(self.bot.db, message_id)
-        giveaway = await giveaway_service.get(self.bot.db, message_id)
-        if giveaway is None:
-            return None
-        candidates = await giveaway_service.entries(self.bot.db, message_id)
-        winners = giveaway_service.pick_winners(candidates, giveaway.winners) if finished else []
-        if winners:
-            await giveaway_service.save_winners(self.bot.db, message_id, winners)
+    async def _finish(
+        self,
+        message_id: int,
+        *,
+        announce: bool,
+        expected_ends_at: str | None = None,
+    ) -> tuple[list[int], int] | None:
+        """抽選を締め切って当選者を決め、メッセージを更新する。
+
+        締切と当選者の確定は 1 つのトランザクション（`finish_and_pick`）で行い、
+        締切権を取得できなかった場合は表示を上書きしない。
+        """
+        finished, winners, entries_count = await giveaway_service.finish_and_pick(
+            self.bot.db, message_id, expected_ends_at=expected_ends_at
+        )
+        async with _display_lock(message_id):
+            giveaway = await giveaway_service.get(self.bot.db, message_id)
+            if giveaway is None:
+                return None
+            if not finished:
+                return None
             giveaway.winner_ids = winners
-        if not finished and not giveaway.ended:
-            return None
-        channel = self.bot.get_channel(giveaway.channel_id)
-        if channel is None:
+            channel = self.bot.get_channel(giveaway.channel_id)
+            if channel is None:
+                try:
+                    channel = await self.bot.fetch_channel(giveaway.channel_id)
+                except (discord.NotFound, discord.Forbidden):
+                    return winners, entries_count
+                except discord.HTTPException:
+                    logger.exception("抽選チャンネルの取得に失敗しました")
+                    return winners, entries_count
+            if not isinstance(channel, discord.abc.Messageable):
+                return winners, entries_count
             try:
-                channel = await self.bot.fetch_channel(giveaway.channel_id)
-            except (discord.NotFound, discord.Forbidden):
-                return winners, len(candidates)
-            except discord.HTTPException:
-                logger.exception("抽選チャンネルの取得に失敗しました")
-                return winners, len(candidates)
-        if not isinstance(channel, discord.abc.Messageable):
-            return winners, len(candidates)
-        try:
-            message = await channel.fetch_message(message_id)  # type: ignore[attr-defined]
-            await message.edit(
-                embed=giveaway_embed(giveaway, entries=len(candidates), winners=winners, guild=message.guild),
-                view=None,
-            )
-        except (discord.NotFound, discord.Forbidden, discord.HTTPException):
-            logger.warning("抽選メッセージを更新できませんでした: %s", message_id)
+                message = await channel.fetch_message(message_id)  # type: ignore[attr-defined]
+                await message.edit(
+                    embed=giveaway_embed(giveaway, entries=entries_count, winners=winners or None, guild=message.guild),
+                    view=None,
+                )
+            except (discord.NotFound, discord.Forbidden, discord.HTTPException):
+                logger.warning("抽選メッセージを更新できませんでした: %s", message_id)
         if winners and announce:
             try:
-                await channel.send(
+                await channel.send(  # type: ignore[attr-defined]
                     content="🎉 抽選の結果発表！\n"
                     + "\n".join(f"当選: <@{user_id}>" for user_id in winners)
                     + f"\n景品: **{giveaway.prize}**",
@@ -315,7 +356,7 @@ class Giveaway(commands.Cog):
             except discord.HTTPException:
                 logger.warning("抽選結果を送信できませんでした: %s", message_id)
             await self._notify_winners(giveaway, winners)
-        return winners, len(candidates)
+        return winners, entries_count
 
     async def _notify_winners(self, giveaway: giveaway_service.Giveaway, winners: list[int]) -> None:
         """当選者へ DM で通知する（送れない人は黙ってスキップ）。"""
@@ -382,17 +423,28 @@ class Giveaway(commands.Cog):
             )
             return
         message = await target.send(embed=info_embed(f"🎁 {prize}", "抽選を準備しています…"), view=GiveawayView())
-        giveaway = await giveaway_service.create(
-            self.bot.db,
-            message_id=message.id,
-            guild_id=guild.id,
-            channel_id=target.id,
-            host_id=ctx.author.id,
-            prize=prize,
-            seconds=seconds,
-            winners=winners,
-            required_role_id=required_role.id if required_role else None,
-        )
+        try:
+            giveaway = await giveaway_service.create(
+                self.bot.db,
+                message_id=message.id,
+                guild_id=guild.id,
+                channel_id=target.id,
+                host_id=ctx.author.id,
+                prize=prize,
+                seconds=seconds,
+                winners=winners,
+                required_role_id=required_role.id if required_role else None,
+            )
+        except Exception:
+            # 登録できなかった準備中メッセージを残さない（参加ボタンが無効なまま残るため）。
+            logger.exception("抽選の登録に失敗しました")
+            with contextlib.suppress(discord.HTTPException):
+                await message.delete()
+            await ctx.reply(
+                embed=error_embed("開始できません", "抽選の登録に失敗しました。もう一度お試しください。"),
+                mention_author=False,
+            )
+            return
         await message.edit(embed=giveaway_embed(giveaway, entries=0, guild=guild), view=GiveawayView())
         await ctx.reply(
             embed=success_embed(
@@ -437,6 +489,11 @@ class Giveaway(commands.Cog):
                 embed=error_embed("抽選が見つかりません", f"`{target_id}` は登録されていません。"), mention_author=False
             )
             return
+        if ctx.guild is None or giveaway.guild_id != ctx.guild.id:
+            await ctx.reply(
+                embed=error_embed("操作できません", "このサーバーの抽選ではありません。"), mention_author=False
+            )
+            return
         if giveaway.ended:
             await ctx.reply(embed=warning_embed("すでに終了しています"), mention_author=False)
             return
@@ -474,6 +531,12 @@ class Giveaway(commands.Cog):
                     "変更内容がありません", "景品・当選人数・延長分数のうち 1 つ以上を指定してください。"
                 ),
                 mention_author=False,
+            )
+            return
+        target = await giveaway_service.get(self.bot.db, target_id)
+        if target is not None and (ctx.guild is None or target.guild_id != ctx.guild.id):
+            await ctx.reply(
+                embed=error_embed("操作できません", "このサーバーの抽選ではありません。"), mention_author=False
             )
             return
         try:
@@ -524,6 +587,11 @@ class Giveaway(commands.Cog):
         giveaway = await giveaway_service.get(self.bot.db, target_id)
         if giveaway is None:
             await ctx.reply(embed=error_embed("抽選が見つかりません"), mention_author=False)
+            return
+        if ctx.guild is None or giveaway.guild_id != ctx.guild.id:
+            await ctx.reply(
+                embed=error_embed("操作できません", "このサーバーの抽選ではありません。"), mention_author=False
+            )
             return
         if not giveaway.ended:
             await ctx.reply(

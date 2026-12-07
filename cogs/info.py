@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import platform
 import time
+from datetime import datetime
 from typing import TYPE_CHECKING
 
 import discord
@@ -17,10 +18,20 @@ if TYPE_CHECKING:
     from main import DiscordBot
 
 
-def _date(moment: discord.utils.Snowflake | None) -> str:
+def _date(moment: datetime | discord.utils.Snowflake | None) -> str:
     if moment is None:
         return "不明"
-    return f"<t:{int(moment.timestamp())}:F> (<t:{int(moment.timestamp())}:R>)"
+    return f"<t:{int(moment.timestamp())}:F> (<t:{int(moment.timestamp())}:R)>"
+
+
+def _date_iso(value: str | None) -> str:
+    """ISO 8601 文字列（DB 保存値）を日時表示へ変換する。"""
+    if not value:
+        return "なし"
+    try:
+        return _date(datetime.fromisoformat(value))
+    except ValueError:
+        return "不明"
 
 
 class Info(commands.Cog):
@@ -48,7 +59,7 @@ class Info(commands.Cog):
         roles = [role.mention for role in reversed(target.roles) if not role.is_default()]
         field(embed, f"ロール（{len(roles)}）", " ".join(roles[:30]) or "なし", inline=False)
         field(embed, "処罰履歴", f"合計 {summary.total} 件（警告 {summary.warnings} 件）", inline=True)
-        field(embed, "最終処罰", _date(summary.last_at) if summary.last_at else "なし", inline=True)
+        field(embed, "最終処罰", _date_iso(summary.last_at), inline=True)
         embed.set_footer(text=f"ユーザー ID: {target.id}")
         await ctx.reply(embed=embed, mention_author=False)
 

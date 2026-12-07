@@ -176,11 +176,16 @@ async def _save_role_ids(db: Database, panel: RolePanel) -> RolePanel:
     return panel
 
 
-async def add_roles(db: Database, message_id: int, role_ids: list[int]) -> RolePanel | None:
-    """パネルへロールを追加する（上限超過は `ValueError`）。"""
+async def add_roles(
+    db: Database, message_id: int, role_ids: list[int], *, guild_id: int | None = None
+) -> RolePanel | None:
+    """パネルへロールを追加する（上限超過は `ValueError`）。
+
+    `guild_id` を渡すと、そのギルドのパネルだけを更新する（別ギルドの ID を指定させない）。
+    """
     async with db.transaction() as conn:
         panel = await get_panel(db, message_id)
-        if panel is None:
+        if panel is None or (guild_id is not None and panel.guild_id != int(guild_id)):
             return None
         panel.role_ids = normalize_role_ids([*panel.role_ids, *role_ids])
         await conn.execute(
@@ -190,11 +195,13 @@ async def add_roles(db: Database, message_id: int, role_ids: list[int]) -> RoleP
     return panel
 
 
-async def remove_roles(db: Database, message_id: int, role_ids: list[int]) -> RolePanel | None:
+async def remove_roles(
+    db: Database, message_id: int, role_ids: list[int], *, guild_id: int | None = None
+) -> RolePanel | None:
     """パネルからロールを外す（最後の 1 個は外せない）。"""
     async with db.transaction() as conn:
         panel = await get_panel(db, message_id)
-        if panel is None:
+        if panel is None or (guild_id is not None and panel.guild_id != int(guild_id)):
             return None
         removing = {int(role_id) for role_id in role_ids}
         remaining = [role_id for role_id in panel.role_ids if role_id not in removing]

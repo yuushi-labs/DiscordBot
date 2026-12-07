@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+import contextlib
 import logging
 from datetime import datetime
 from typing import TYPE_CHECKING
@@ -18,6 +20,18 @@ if TYPE_CHECKING:
     from main import DiscordBot
 
 logger = logging.getLogger(__name__)
+
+# 同じ投票メッセージの表示更新を締切処理と直列化する（古い状態で終了表示を上書きしない）。
+_DISPLAY_LOCKS: dict[int, asyncio.Lock] = {}
+
+
+def _display_lock(message_id: int) -> asyncio.Lock:
+    lock = _DISPLAY_LOCKS.get(message_id)
+    if lock is None:
+        lock = asyncio.Lock()
+        _DISPLAY_LOCKS[message_id] = lock
+    return lock
+
 
 OPTION_LABELS = ("A", "B", "C", "D", "E")
 AUTO_CLOSE_MIN_SECONDS = 60
@@ -217,13 +231,13 @@ class PollView(discord.ui.View):
                 ephemeral=True,
             )
             return
-        counts = await poll_service.counts(db, interaction.message.id)
-        voters = await poll_service.voters(db, interaction.message.id)
-        total = await poll_service.total_voters(db, interaction.message.id)
-        await interaction.response.edit_message(
-            embed=poll_embed(poll, counts, voters=voters, total=total, ended=poll.ended),
-            view=PollView(poll),
-        )
+        counts, voters, total = await poll_service.snapshot(db, interaction.message.id)
+        async with _display_lock(interaction.message.id):
+            latest = await poll_service.get(db, interaction.message.id) or poll
+            await interaction.response.edit_message(
+                embed=poll_embed(latest, counts, voters=voters, total=total, ended=latest.ended),
+                view=PollView(latest),
+            )
         await interaction.followup.send(
             embed=success_embed("投票を取り消しました", f"{removed} 票を取り消しました。"), ephemeral=True
         )
@@ -252,13 +266,13 @@ class PollView(discord.ui.View):
                 embed=warning_embed("締め切られています", "このアンケートはすでに終了しています。"), ephemeral=True
             )
             return
-        counts = await poll_service.counts(db, interaction.message.id)
-        voters = await poll_service.voters(db, interaction.message.id)
-        total = await poll_service.total_voters(db, interaction.message.id)
-        await interaction.response.edit_message(
-            embed=poll_embed(poll, counts, voters=voters, total=total, ended=poll.ended),
-            view=PollView(poll),
-        )
+        counts, voters, total = await poll_service.snapshot(db, interaction.message.id)
+        async with _display_lock(interaction.message.id):
+            latest = await poll_service.get(db, interaction.message.id) or poll
+            await interaction.response.edit_message(
+                embed=poll_embed(latest, counts, voters=voters, total=total, ended=latest.ended),
+                view=PollView(latest),
+            )
         option = next((item for item in poll.options if item.id == option_id), None)
         label = f"「{option.label}」" if option else ""
         message = f"{label}への投票を受け付けました。" if result == "added" else f"{label}への投票を取り消しました。"
@@ -293,26 +307,33 @@ class PollView(discord.ui.View):
                 embed=warning_embed("締め切られています", "このアンケートはすでに終了しています。"), ephemeral=True
             )
             return
-        counts = await poll_service.counts(db, interaction.message.id)
-        voters = await poll_service.voters(db, interaction.message.id)
-        total = await poll_service.total_voters(db, interaction.message.id)
-        await interaction.response.edit_message(
-            embed=poll_embed(ended_poll, counts, voters=voters, total=total, ended=True),
-            view=PollView(ended_poll),
-        )
+        counts, voters, total = await poll_service.snapshot(db, interaction.message.id)
+        async with _display_lock(interaction.message.id):
+            await interaction.response.edit_message(
+                embed=poll_embed(ended_poll, counts, voters=voters, total=total, ended=True),
+                view=PollView(ended_poll),
+            )
         await interaction.followup.send(embed=success_embed("締め切りました"), ephemeral=True)
 
 
 class Polls(commands.Cog):
     def __init__(self, bot: DiscordBot) -> None:
         self.bot = bot
+        self._views: list[discord.ui.View] = []
+        # 締切は済んだが表示更新に失敗した投票（次の周期で再試行する）。
+        self._pending_display: set[int] = set()
 
     async def cog_load(self) -> None:
-        self.bot.add_view(PollView())
+        self._views = [PollView()]
+        for view in self._views:
+            self.bot.add_view(view)
 
     async def cog_unload(self) -> None:
         if self.poll_loop.is_running():
             self.poll_loop.cancel()
+        for view in self._views:
+            view.stop()
+        self._views.clear()
 
     @commands.Cog.listener()
     async def on_ready(self) -> None:
@@ -328,7 +349,16 @@ class Polls(commands.Cog):
             logger.exception("投票の期限確認に失敗しました")
             return
         for poll in due:
-            await self._close_due(poll.message_id)
+            try:
+                await self._close_due(poll.message_id)
+            except Exception:
+                # 1 件の失敗で期限ループを止めない（次回の周期で再試行される）。
+                logger.exception("投票の自動締切に失敗しました: %s", poll.message_id)
+        for message_id in list(self._pending_display):
+            try:
+                await self._refresh_ended(message_id)
+            except Exception:
+                logger.exception("投票の締切表示の再試行に失敗しました: %s", message_id)
 
     @poll_loop.before_loop
     async def before_poll_loop(self) -> None:
@@ -338,26 +368,41 @@ class Polls(commands.Cog):
         ended = await poll_service.end(self.bot.db, message_id)
         if ended is None:
             return
-        counts = await poll_service.counts(self.bot.db, message_id)
-        voters = await poll_service.voters(self.bot.db, message_id)
-        total = await poll_service.total_voters(self.bot.db, message_id)
-        channel = self.bot.get_channel(ended.channel_id)
-        if channel is None:
-            try:
-                channel = await self.bot.fetch_channel(ended.channel_id)
-            except (discord.NotFound, discord.Forbidden, discord.HTTPException):
-                logger.warning("投票チャンネルを取得できませんでした: %s", ended.channel_id)
-                return
-        if channel is None or not hasattr(channel, "fetch_message"):
+        await self._refresh_ended(message_id)
+
+    async def _refresh_ended(self, message_id: int) -> None:
+        """締切済みの投票の表示を更新する（失敗したら次の周期で再試行）。"""
+        counts, voters, total = await poll_service.snapshot(self.bot.db, message_id)
+        poll = await poll_service.get(self.bot.db, message_id)
+        if poll is None:
+            self._pending_display.discard(message_id)
             return
-        try:
-            message = await channel.fetch_message(message_id)  # type: ignore[attr-defined]
-            await message.edit(
-                embed=poll_embed(ended, counts, voters=voters, total=total, ended=True),
-                view=PollView(ended),
-            )
-        except (discord.NotFound, discord.Forbidden, discord.HTTPException):
-            logger.warning("投票メッセージを締切時に更新できませんでした: %s", message_id)
+        async with _display_lock(message_id):
+            latest = await poll_service.get(self.bot.db, message_id) or poll
+            channel = self.bot.get_channel(latest.channel_id)
+            if channel is None:
+                try:
+                    channel = await self.bot.fetch_channel(latest.channel_id)
+                except (discord.NotFound, discord.Forbidden, discord.HTTPException):
+                    logger.warning("投票チャンネルを取得できませんでした: %s", latest.channel_id)
+                    self._pending_display.add(message_id)
+                    return
+            if channel is None or not hasattr(channel, "fetch_message"):
+                self._pending_display.discard(message_id)
+                return
+            try:
+                message = await channel.fetch_message(message_id)  # type: ignore[attr-defined]
+                await message.edit(
+                    embed=poll_embed(latest, counts, voters=voters, total=total, ended=True),
+                    view=PollView(latest),
+                )
+            except (discord.NotFound, discord.Forbidden):
+                self._pending_display.discard(message_id)
+            except discord.HTTPException:
+                logger.warning("投票メッセージを締切時に更新できませんでした: %s", message_id)
+                self._pending_display.add(message_id)
+                return
+        self._pending_display.discard(message_id)
 
     @commands.hybrid_command(name="poll", description="ボタン式の投票・アンケートを作成します。")
     @app_commands.describe(
@@ -408,18 +453,28 @@ class Polls(commands.Cog):
             view=PollView(preview),
             mention_author=False,
         )
-        poll = await poll_service.create(
-            self.bot.db,
-            message_id=message.id,
-            guild_id=guild.id,
-            channel_id=ctx.channel.id,
-            author_id=ctx.author.id,
-            title=title,
-            options=parsed,
-            multiple=multiple,
-            anonymous=anonymous,
-            duration_seconds=seconds,
-        )
+        try:
+            poll = await poll_service.create(
+                self.bot.db,
+                message_id=message.id,
+                guild_id=guild.id,
+                channel_id=ctx.channel.id,
+                author_id=ctx.author.id,
+                title=title,
+                options=parsed,
+                multiple=multiple,
+                anonymous=anonymous,
+                duration_seconds=seconds,
+            )
+        except Exception:
+            # 登録できなかった投票メッセージを残さない（ボタンが無効なまま残るため）。
+            logger.exception("投票の登録に失敗しました")
+            with contextlib.suppress(discord.HTTPException):
+                await message.edit(
+                    embed=error_embed("投票を作成できませんでした", "登録に失敗しました。もう一度お試しください。"),
+                    view=None,
+                )
+            return
         try:
             await message.edit(embed=poll_embed(poll, {}, total=0), view=PollView(poll))
         except discord.HTTPException:

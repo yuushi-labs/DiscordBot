@@ -37,6 +37,7 @@ class Session:
     avatar: str | None = None
     guilds: list[dict[str, Any]] = field(default_factory=list)
     dev: bool = False
+    access_token: str | None = None
     issued_at: int = 0
     csrf: str = field(default_factory=lambda: secrets.token_urlsafe(24))
 
@@ -59,6 +60,7 @@ class Session:
             "avatar": self.avatar,
             "guilds": self.guilds,
             "dev": self.dev,
+            "at": self.access_token,
             "csrf": self.csrf,
             "iat": self.issued_at or int(time.time()),
             "exp": int(time.time()) + SESSION_TTL_SECONDS,
@@ -92,7 +94,7 @@ def load_session(value: str | None, secret: str) -> Session | None:
         return None
     try:
         payload = json.loads(_b64decode(encoded))
-    except (ValueError, TypeError):
+    except (ValueError, TypeError, UnicodeError):
         return None
     if not isinstance(payload, dict):
         return None
@@ -109,6 +111,7 @@ def load_session(value: str | None, secret: str) -> Session | None:
         avatar=payload.get("avatar"),
         guilds=[guild for guild in guilds if isinstance(guild, dict)] if isinstance(guilds, list) else [],
         dev=bool(payload.get("dev")),
+        access_token=str(payload["at"]) if payload.get("at") else None,
         issued_at=int(payload.get("iat", 0) or 0),
         csrf=str(payload.get("csrf", "")),
     )
@@ -121,7 +124,8 @@ def new_state() -> str:
 def state_is_valid(cookie_value: str | None, query_value: str | None) -> bool:
     if not cookie_value or not query_value:
         return False
-    return hmac.compare_digest(str(cookie_value), str(query_value))
+    # 非 ASCII の値でも例外にしない（compare_digest は str 同士で非 ASCII を受け付けない）。
+    return hmac.compare_digest(str(cookie_value).encode("utf-8"), str(query_value).encode("utf-8"))
 
 
 def manageable_guilds(guilds: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -142,17 +146,23 @@ def manageable_guilds(guilds: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return result
 
 
-def trimmed_guilds(guilds: list[dict[str, Any]], *, limit: int = 50) -> list[dict[str, Any]]:
-    """Cookie を膨らませないよう、ID・名前・アイコンだけを上限件数まで持つ。"""
+def trimmed_guilds(guilds: list[dict[str, Any]], *, limit: int = 50, max_bytes: int = 3000) -> list[dict[str, Any]]:
+    """Cookie を膨らませないよう、ID・名前・アイコンだけを上限件数・上限サイズまで持つ。
+
+    ブラウザの Cookie 上限（約 4KB）を超えると保存されずログインできないため、
+    エンコード後のサイズでも打ち切る。
+    """
     trimmed: list[dict[str, Any]] = []
     for guild in guilds[:limit]:
-        trimmed.append(
-            {
-                "id": str(guild.get("id", "")),
-                "name": str(guild.get("name", ""))[:100] or "名称不明のサーバー",
-                "icon": guild.get("icon"),
-            }
-        )
+        candidate = {
+            "id": str(guild.get("id", "")),
+            "name": str(guild.get("name", ""))[:100] or "名称不明のサーバー",
+            "icon": guild.get("icon"),
+        }
+        trial = [*trimmed, candidate]
+        if len(json.dumps(trial, separators=(",", ":"), ensure_ascii=False).encode("utf-8")) > max_bytes:
+            break
+        trimmed.append(candidate)
     return trimmed
 
 

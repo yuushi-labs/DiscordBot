@@ -22,6 +22,10 @@ def tag_embed(name: str, content: str, *, uses: int | None = None) -> discord.Em
     return embed
 
 
+# 一覧が空のときに使う値。タグ名としては保存できない（`clean_name` の規則に合わない）ため衝突しない。
+_EMPTY_VALUE = "(empty)"
+
+
 class TagSelectView(discord.ui.View):
     """タグ一覧からワンタップで呼び出すセレクト（永続）。"""
 
@@ -36,7 +40,7 @@ class TagSelectView(discord.ui.View):
             for tag in (tags or [])[:25]
         ]
         if not options:
-            options = [discord.SelectOption(label="タグがありません", value="none")]
+            options = [discord.SelectOption(label="タグがありません", value=_EMPTY_VALUE)]
         select = discord.ui.Select(
             placeholder="タグを選んで表示",
             custom_id="tag:select",
@@ -55,7 +59,7 @@ class TagSelectView(discord.ui.View):
             return
         values = (interaction.data or {}).get("values") or []
         name = str(values[0]) if values else ""
-        if not name or name == "none":
+        if not name or name == _EMPTY_VALUE:
             await interaction.response.send_message(
                 embed=warning_embed("タグがありません", "`/tag set 名前 内容` で登録できます。"), ephemeral=True
             )
@@ -176,12 +180,30 @@ class Tags(commands.Cog):
         embed = info_embed("タグ一覧", f"登録数: {len(tags)} 件")
         if not tags:
             embed.add_field(name="タグなし", value="`/tag set 名前 内容` で登録できます。", inline=False)
-        chunk = [f"`{tag.name}`" for tag in tags[:100]]
+        # 1 フィールド 1024 文字・Embed 全体 6000 文字の上限に収まるよう分割する。
+        chunk: list[str] = []
+        length = 0
+        for tag in tags[:100]:
+            item = f"`{tag.name}`"
+            if chunk and length + len(item) + 1 > 1000:
+                embed.add_field(name="タグ", value=" ".join(chunk), inline=False)
+                chunk = []
+                length = 0
+            chunk.append(item)
+            length += len(item) + 1
         if chunk:
             embed.add_field(name="タグ", value=" ".join(chunk), inline=False)
         view = TagSelectView(tags) if tags else None
         if view is not None:
             embed.set_footer(text="下のメニューから選ぶと、その場でタグを表示します。")
+        if sum(len(str(field.value)) for field in embed.fields) > 5500:
+            # それでも収まらない場合は名前だけの簡易一覧にする。
+            embed.clear_fields()
+            embed.add_field(
+                name="タグ（名前のみ）",
+                value=_clip(" ".join(f"`{tag.name}`" for tag in tags[:100]), 1024),
+                inline=False,
+            )
         await ctx.reply(embed=embed, view=view, mention_author=False)
 
     @tag.command(name="delete", description="タグを削除します（作者またはモデレーターのみ）。")

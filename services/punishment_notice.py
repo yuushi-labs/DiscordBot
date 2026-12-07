@@ -43,6 +43,7 @@ def build_notice(
     rule: str | None = None,
     detail: str | None = None,
     duration_text: str | None = None,
+    upcoming: bool = False,
 ) -> PunishmentNotice:
     """処罰内容から DM のタイトル・本文を作る。
 
@@ -55,7 +56,9 @@ def build_notice(
         label = f"{label}（{_clean(duration_text, MAX_DURATION)}）"
 
     lines = [
-        f"あなたは「{name}」で次の処置を受けました。",
+        f"あなたは「{name}」で次の処置を受ける予定です。"
+        if upcoming
+        else f"あなたは「{name}」で次の処置を受けました。",
         "",
         f"**処置**: {label}",
     ]

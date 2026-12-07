@@ -67,7 +67,11 @@
     form.addEventListener("change", function () {
       dirty = true;
     });
-    form.addEventListener("submit", function () {
+    form.addEventListener("submit", function (event) {
+      if (event.defaultPrevented) {
+        // 確認ダイアログで取り消された場合は送信状態にしない。
+        return;
+      }
       var button = form.querySelector('button[type="submit"]');
       if (button && button.dataset.submitting === "1") {
         event.preventDefault();

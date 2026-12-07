@@ -48,6 +48,16 @@ class Poll:
         return datetime.fromisoformat(self.ends_at)
 
 
+def poll_expired(poll: Poll, *, now: datetime | None = None) -> bool:
+    """締切時刻を過ぎているか（自動締切の実行前でも票の変更を止める）。"""
+    if not poll.ends_at:
+        return False
+    try:
+        return datetime.fromisoformat(poll.ends_at) <= (now or datetime.now(UTC))
+    except ValueError:
+        return False
+
+
 def _now() -> str:
     return datetime.now(UTC).isoformat()
 
@@ -186,7 +196,7 @@ async def toggle_vote(db: Database, message_id: int, user_id: int, option_id: st
         poll = await get(db, message_id)
         if poll is None or all(option.id != option_id for option in poll.options):
             return "invalid"
-        if poll.ended:
+        if poll.ended or poll_expired(poll):
             return "ended"
         cursor = await conn.execute(
             "SELECT option_id FROM poll_votes WHERE message_id = ? AND user_id = ?",
@@ -212,6 +222,35 @@ async def toggle_vote(db: Database, message_id: int, user_id: int, option_id: st
             (int(message_id), int(user_id), option_id, now),
         )
     return "added"
+
+
+async def snapshot(db: Database, message_id: int) -> tuple[dict[str, int], dict[str, list[int]], int]:
+    """票数・投票者・投票者総数を同じスナップショットから取得する（表示の不一致を防ぐ）。"""
+    async with db.transaction() as conn:
+        cursor = await conn.execute(
+            "SELECT option_id, COUNT(*) AS total FROM poll_votes WHERE message_id = ? GROUP BY option_id",
+            (int(message_id),),
+        )
+        count_rows = await cursor.fetchall()
+        await cursor.close()
+        cursor = await conn.execute(
+            "SELECT option_id, user_id FROM poll_votes WHERE message_id = ? ORDER BY created_at",
+            (int(message_id),),
+        )
+        voter_rows = await cursor.fetchall()
+        await cursor.close()
+        cursor = await conn.execute(
+            "SELECT COUNT(DISTINCT user_id) AS total FROM poll_votes WHERE message_id = ?",
+            (int(message_id),),
+        )
+        total_row = await cursor.fetchone()
+        await cursor.close()
+    counts = {str(row["option_id"]): int(row["total"]) for row in count_rows}
+    voters: dict[str, list[int]] = {}
+    for row in voter_rows:
+        voters.setdefault(str(row["option_id"]), []).append(int(row["user_id"]))
+    total = int(total_row["total"]) if total_row else 0
+    return counts, voters, total
 
 
 async def counts(db: Database, message_id: int) -> dict[str, int]:
@@ -252,7 +291,7 @@ async def clear_votes(db: Database, message_id: int, user_id: int) -> int:
     """その人の投票をすべて取り消す（取り消した票数を返す）。"""
     async with db.transaction() as conn:
         poll = await get(db, message_id)
-        if poll is None or poll.ended:
+        if poll is None or poll.ended or poll_expired(poll):
             return 0
         cursor = await conn.execute(
             "DELETE FROM poll_votes WHERE message_id = ? AND user_id = ?",

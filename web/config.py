@@ -60,7 +60,7 @@ class WebSettings:
 
 
 def load_web_settings() -> WebSettings:
-    """環境変数から Web 設定だけを読む（`uvicorn web.app:app` で単体起動するとき用）。"""
+    """環境変数から Web 設定だけを読む（単体起動は `uvicorn web.app:create_app --factory`）。"""
     import os
 
     port = os.environ.get("WEB_PORT", "8080").strip()

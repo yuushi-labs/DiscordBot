@@ -43,7 +43,7 @@ async def test_foreign_keys(db):
 
 
 async def test_schema_version(db):
-    assert await db.schema_version() == 5
+    assert await db.schema_version() == 6
 
 
 async def test_expected_tables_created(db):
@@ -108,7 +108,7 @@ async def test_migrate_from_v2_keeps_existing_data(tmp_path):
 
     await database.migrate()
 
-    assert await database.schema_version() == 5
+    assert await database.schema_version() == 6
     assert (await database.pragma("journal_mode")).lower() == "wal"
     cursor = await database.conn.execute("SELECT COUNT(*) AS n FROM guild_settings")
     row = await cursor.fetchone()
@@ -142,7 +142,7 @@ async def test_migrate_from_v3_adds_ux_columns_and_keeps_data(tmp_path):
     database = Database(path)
     await database.connect()
 
-    assert await database.schema_version() == 5
+    assert await database.schema_version() == 6
     cursor = await database.conn.execute("SELECT claimed_by, claimed_at FROM tickets WHERE channel_id = 2")
     row = await cursor.fetchone()
     await cursor.close()
@@ -179,7 +179,7 @@ async def test_migrate_from_v4_adds_poll_deadline_and_afk_mentions(tmp_path):
     database = Database(path)
     await database.connect()
 
-    assert await database.schema_version() == 5
+    assert await database.schema_version() == 6
     cursor = await database.conn.execute("SELECT title, ends_at FROM polls WHERE message_id = 10")
     row = await cursor.fetchone()
     await cursor.close()

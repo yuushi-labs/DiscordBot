@@ -115,9 +115,16 @@ def parse_color(text: str | int | None) -> int | None:
 
 
 def normalize_auto_roles(role_ids: list[int]) -> list[int]:
+    if not isinstance(role_ids, (list, tuple)):
+        raise ValueError("自動付与ロールの指定は配列で送ってください。")
     unique: list[int] = []
     for role_id in role_ids:
-        value = int(role_id)
+        if isinstance(role_id, bool) or not isinstance(role_id, (int, str)):
+            raise ValueError("自動付与ロールの ID は数値で指定してください。")
+        try:
+            value = int(role_id)
+        except (TypeError, ValueError) as exc:
+            raise ValueError("自動付与ロールの ID は数値で指定してください。") from exc
         if value not in unique:
             unique.append(value)
     if len(unique) > MAX_AUTO_ROLES:
@@ -142,6 +149,43 @@ def render(template: str, *, user: str, mention: str, server: str, count: int) -
     return text[:MAX_MESSAGE]
 
 
+async def toggle_enabled(db: Database, guild_id: int) -> WelcomeSettings:
+    """ウェルカム通知の ON/OFF を、保存時点の値を 1 回だけ反転して保存する。
+
+    Cog 側で読んでから反転すると、同時操作で片方の変更が失われるため、
+    読み取りと保存を 1 つのトランザクションで行う。
+    """
+    async with db.transaction() as conn:
+        cursor = await conn.execute("SELECT * FROM welcome_settings WHERE guild_id = ?", (int(guild_id),))
+        row = await cursor.fetchone()
+        await cursor.close()
+        current = _row(row) if row is not None else WelcomeSettings(guild_id=int(guild_id))
+        now = _now()
+        await conn.execute(
+            """
+            INSERT INTO welcome_settings
+                (guild_id, channel_id, join_message, leave_message, auto_role_ids, enabled,
+                 embed_title, embed_color, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(guild_id) DO UPDATE SET
+                enabled = excluded.enabled,
+                updated_at = excluded.updated_at
+            """,
+            (
+                int(guild_id),
+                current.channel_id,
+                current.join_message,
+                current.leave_message,
+                json.dumps(list(current.auto_role_ids)),
+                0 if current.enabled else 1,
+                current.embed_title,
+                current.embed_color,
+                now,
+            ),
+        )
+    return await get_settings(db, guild_id)
+
+
 async def get_settings(db: Database, guild_id: int) -> WelcomeSettings:
     cursor = await db.conn.execute("SELECT * FROM welcome_settings WHERE guild_id = ?", (int(guild_id),))
     row = await cursor.fetchone()
@@ -151,7 +195,13 @@ async def get_settings(db: Database, guild_id: int) -> WelcomeSettings:
     return _row(row)
 
 
-async def update_settings(db: Database, guild_id: int, **fields: object) -> WelcomeSettings:
+async def update_settings(
+    db: Database,
+    guild_id: int,
+    *,
+    audit: dict[str, object] | None = None,
+    **fields: object,
+) -> WelcomeSettings:
     unknown = set(fields) - _SETTABLE
     if unknown:
         raise ValueError(f"変更できない設定です: {', '.join(sorted(unknown))}")
@@ -208,4 +258,15 @@ async def update_settings(db: Database, guild_id: int, **fields: object) -> Welc
                 now,
             ),
         )
+        if audit is not None:
+            await conn.execute(
+                "INSERT INTO dashboard_audit_logs (guild_id, actor, action, detail, created_at) VALUES (?, ?, ?, ?, ?)",
+                (
+                    int(guild_id),
+                    str(audit.get("actor") or "unknown")[:200],
+                    str(audit.get("action") or "welcome.update")[:100],
+                    json.dumps(dict(audit.get("detail") or {}), ensure_ascii=False),
+                    now,
+                ),
+            )
     return await get_settings(db, guild_id)

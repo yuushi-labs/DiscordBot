@@ -174,49 +174,77 @@ class Reminders(commands.Cog):
             logger.exception("リマインダーの期限確認に失敗しました")
             return
         for reminder in due:
-            content = f"<@{reminder.user_id}> ⏰ リマインダー: {reminder.content}"
-            if reminder.dm:
-                try:
-                    user = self.bot.get_user(reminder.user_id) or await self.bot.fetch_user(reminder.user_id)
-                    message = await user.send(
-                        content=content,
-                        view=ReminderActionsView(),
-                        allowed_mentions=discord.AllowedMentions(users=True),
-                    )
-                    await reminder_service.mark_sent(self.bot.db, reminder.id, message.id)
-                    continue
-                except (discord.Forbidden, discord.NotFound):
-                    logger.info("DM を送れないためチャンネルへ切り替えます: %s", reminder.id)
-                except discord.HTTPException:
-                    logger.exception("リマインダーの DM 送信に失敗しました: %s", reminder.id)
-            channel = self.bot.get_channel(reminder.channel_id)
-            if channel is None:
-                try:
-                    channel = await self.bot.fetch_channel(reminder.channel_id)
-                except (discord.NotFound, discord.Forbidden):
-                    logger.warning("リマインダーの送信先が見つかりません: %s", reminder.channel_id)
-                    await reminder_service.mark_sent(self.bot.db, reminder.id)
-                    continue
-                except discord.HTTPException:
-                    logger.exception("リマインダーの送信先取得に失敗しました")
-                    continue
-            if not isinstance(channel, discord.abc.Messageable):
-                await reminder_service.mark_sent(self.bot.db, reminder.id)
-                continue
             try:
-                message = await channel.send(
-                    content=content,
-                    view=ReminderActionsView(),
-                    allowed_mentions=discord.AllowedMentions(users=True),
-                )
+                await self._deliver(reminder)
+            except Exception:
+                # 1 件の失敗でループ全体を止めない。しばらく再試行を待って後続を処理する。
+                logger.exception("リマインダーの送信処理に失敗しました: %s", reminder.id)
+                try:
+                    await reminder_service.retry_later(self.bot.db, reminder.id)
+                except Exception:
+                    logger.exception("リマインダーの再試行時刻の保存に失敗しました: %s", reminder.id)
+
+    async def _deliver(self, reminder: reminder_service.Reminder) -> None:
+        """1 件のリマインダーを送信し、送信済みを記録する。"""
+        # メンションは登録者本人だけを許可する（本文中のメンションで他の人を呼ばない）。
+        allowed = discord.AllowedMentions(users=[discord.Object(id=reminder.user_id)], roles=False, everyone=False)
+        content = f"<@{reminder.user_id}> ⏰ リマインダー: {reminder.content}"
+        if reminder.dm:
+            try:
+                user = self.bot.get_user(reminder.user_id) or await self.bot.fetch_user(reminder.user_id)
+                message = await user.send(content=content, view=ReminderActionsView(), allowed_mentions=allowed)
+                await self._mark_sent(reminder, message, is_dm=True)
+                return
             except (discord.Forbidden, discord.NotFound):
-                logger.warning("リマインダーを送信できません: %s", reminder.id)
-                await reminder_service.mark_sent(self.bot.db, reminder.id)
-                continue
+                logger.info("DM を送れないためチャンネルへ切り替えます: %s", reminder.id)
             except discord.HTTPException:
-                logger.exception("リマインダーの送信に失敗しました: %s", reminder.id)
-                continue
-            await reminder_service.mark_sent(self.bot.db, reminder.id, message.id)
+                logger.exception("リマインダーの DM 送信に失敗しました: %s", reminder.id)
+                await reminder_service.retry_later(self.bot.db, reminder.id)
+                return
+        channel = self.bot.get_channel(reminder.channel_id)
+        if channel is None:
+            try:
+                channel = await self.bot.fetch_channel(reminder.channel_id)
+            except (discord.NotFound, discord.Forbidden):
+                logger.warning("リマインダーの送信先が見つかりません: %s", reminder.channel_id)
+                await reminder_service.mark_sent(self.bot.db, reminder.id)
+                return
+            except discord.HTTPException:
+                logger.exception("リマインダーの送信先取得に失敗しました")
+                await reminder_service.retry_later(self.bot.db, reminder.id)
+                return
+        if not isinstance(channel, discord.abc.Messageable):
+            await reminder_service.mark_sent(self.bot.db, reminder.id)
+            return
+        try:
+            message = await channel.send(
+                content=content,
+                view=ReminderActionsView(),
+                allowed_mentions=allowed,
+            )
+        except (discord.Forbidden, discord.NotFound):
+            logger.warning("リマインダーを送信できません: %s", reminder.id)
+            await reminder_service.mark_sent(self.bot.db, reminder.id)
+            return
+        except discord.HTTPException:
+            logger.exception("リマインダーの送信に失敗しました: %s", reminder.id)
+            await reminder_service.retry_later(self.bot.db, reminder.id)
+            return
+        await self._mark_sent(reminder, message, is_dm=False)
+
+    async def _mark_sent(self, reminder: reminder_service.Reminder, message: discord.Message, *, is_dm: bool) -> None:
+        """送信済みを記録する。送信中に取り消された場合は、送ってしまった通知を取り消す。"""
+        marked = await reminder_service.mark_sent(self.bot.db, reminder.id, message.id)
+        if marked:
+            return
+        logger.info("送信中に取り消されたリマインダーを取り下げます: %s", reminder.id)
+        try:
+            await message.delete()
+        except (discord.Forbidden, discord.NotFound, discord.HTTPException):
+            try:
+                await message.edit(content="（このリマインダーは取り消されました）", view=None)
+            except (discord.Forbidden, discord.NotFound, discord.HTTPException):
+                logger.warning("取り消し済み通知の後始末に失敗しました: %s", reminder.id)
 
     @reminder_loop.before_loop
     async def before_reminder_loop(self) -> None:
@@ -288,19 +316,38 @@ class Reminders(commands.Cog):
     @remind.command(name="list", description="自分が登録しているリマインダーの一覧を表示します。")
     async def list_reminders(self, ctx: commands.Context) -> None:
         items = await reminder_service.list_active(self.bot.db, ctx.author.id)
-        embed = info_embed("あなたのリマインダー", f"登録数: {len(items)} 件")
+        embed = info_embed(
+            "あなたのリマインダー", f"登録数: {len(items)} 件（最大 {reminder_service.MAX_ACTIVE_PER_USER} 件）"
+        )
         if not items:
             embed.add_field(name="予定なし", value="`/remind set 10m 内容` で登録できます。", inline=False)
-        for reminder in items[:25]:
+            await ctx.reply(embed=embed, mention_author=False)
+            return
+        # Discord の Embed は全体 6000 文字までなので、合計文字数でページを分ける。
+        pages: list[list[tuple[str, str]]] = [[]]
+        used = len(embed.title or "") + len(embed.description or "")
+        for reminder in items:
             due = datetime.fromisoformat(reminder.due_at)
             remain = max(0, int((due - datetime.now(UTC)).total_seconds()))
-            embed.add_field(
-                name=f"#{reminder.id} — {_timestamp(reminder.due_at)}",
-                value=f"{reminder.content}\n残り: {duration.format_duration(remain)}"
-                + (" ・ 通知先: DM" if reminder.dm else " ・ 通知先: チャンネル"),
-                inline=False,
+            name = f"#{reminder.id} — {_timestamp(reminder.due_at)}"
+            value = f"{reminder.content}\n残り: {duration.format_duration(remain)}" + (
+                " ・ 通知先: DM" if reminder.dm else " ・ 通知先: チャンネル"
             )
-        await ctx.reply(embed=embed, mention_author=False)
+            if pages[-1] and used + len(name) + len(value) > 5500:
+                pages.append([])
+                used = len(embed.title or "") + len(embed.description or "")
+            pages[-1].append((name, value))
+            used += len(name) + len(value)
+        for index, page in enumerate(pages, start=1):
+            page_embed = embed if index == 1 else info_embed("あなたのリマインダー")
+            if len(pages) > 1:
+                page_embed.description = f"登録数: {len(items)} 件（{index}/{len(pages)} ページ）"
+            for name, value in page:
+                page_embed.add_field(name=name, value=value, inline=False)
+            if index == 1:
+                await ctx.reply(embed=page_embed, mention_author=False)
+            else:
+                await ctx.send(embed=page_embed)
 
     @remind.command(name="cancel", description="リマインダーを取り消します。")
     @app_commands.describe(number="取り消すリマインダーの番号（/remind list で確認）")

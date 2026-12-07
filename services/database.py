@@ -7,6 +7,7 @@ Bot プロセスと将来の Web ダッシュボードが同じ `.db` を共有�
 from __future__ import annotations
 
 import asyncio
+import sqlite3
 from collections.abc import AsyncIterator, Sequence
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -14,7 +15,7 @@ from typing import Any
 
 import aiosqlite
 
-SCHEMA_VERSION = 5
+SCHEMA_VERSION = 6
 
 SCHEMA_V1 = """
 CREATE TABLE IF NOT EXISTS schema_version (
@@ -283,13 +284,36 @@ ALTER TABLE polls ADD COLUMN ends_at TEXT;
 ALTER TABLE afk_states ADD COLUMN mention_count INTEGER NOT NULL DEFAULT 0;
 """
 
+# v6: 送信に失敗したリマインダーの再試行時刻（失敗した項目が後続を占有しないように）。
+SCHEMA_V6 = """
+ALTER TABLE reminders ADD COLUMN next_attempt_at TEXT;
+"""
+
 MIGRATIONS: tuple[tuple[int, str], ...] = (
     (1, SCHEMA_V1),
     (2, SCHEMA_V2),
     (3, SCHEMA_V3),
     (4, SCHEMA_V4),
     (5, SCHEMA_V5),
+    (6, SCHEMA_V6),
 )
+
+
+def _statements(sql: str) -> list[str]:
+    """マイグレーション SQL を 1 文ずつに分ける（`executescript()` は自動でトランザクション化しないため）。"""
+    statements: list[str] = []
+    buffer = ""
+    for line in sql.splitlines(keepends=True):
+        buffer += line
+        if sqlite3.complete_statement(buffer):
+            statement = buffer.strip()
+            if statement:
+                statements.append(statement)
+            buffer = ""
+    if buffer.strip():
+        statements.append(buffer.strip())
+    return statements
+
 
 # `pragma()` で受け付ける名前（SQL へ文字列を直接埋め込むため、許可制にする）。
 _ALLOWED_PRAGMAS: frozenset[str] = frozenset({"journal_mode", "busy_timeout", "foreign_keys"})
@@ -341,14 +365,21 @@ class Database:
             self._conn = None
 
     async def migrate(self) -> None:
+        """未適用のマイグレーションを適用する。
+
+        各版の DDL と `schema_version` の更新を 1 つのトランザクションで実行する。
+        途中で停止しても列の追加だけが残らず、再起動時に同じ DDL を再実行して
+        `duplicate column name` で起動不能になることを防ぐ。
+        """
         current = await self.schema_version()
         for version, sql in MIGRATIONS:
             if version <= current:
                 continue
-            await self.conn.executescript(sql)
-            await self.conn.execute("DELETE FROM schema_version")
-            await self.conn.execute("INSERT INTO schema_version (version) VALUES (?)", (version,))
-            await self.conn.commit()
+            async with self.transaction() as conn:
+                for statement in _statements(sql):
+                    await conn.execute(statement)
+                await conn.execute("DELETE FROM schema_version")
+                await conn.execute("INSERT INTO schema_version (version) VALUES (?)", (version,))
 
     async def schema_version(self) -> int:
         await self.conn.execute("CREATE TABLE IF NOT EXISTS schema_version (version INTEGER NOT NULL)")

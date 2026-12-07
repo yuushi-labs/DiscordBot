@@ -23,6 +23,17 @@ REASON_MAX_LENGTH = 400
 _ID_RE = re.compile(r"\d{5,25}")
 
 
+def _split_role_tokens(text: str) -> list[str]:
+    """ロール指定を分割する。引用符（"..." / '...'）で囲んだ名前は 1 つとして扱う。"""
+    tokens: list[str] = []
+    pattern = r'"([^"]*)"|\'([^\']*)\'|([^\s,、]+)'
+    for double_quoted, single_quoted, bare in re.findall(pattern, text):
+        value = double_quoted or single_quoted or bare
+        if value and value.strip():
+            tokens.append(value.strip())
+    return tokens
+
+
 def parse_role_ids(text: str, guild: discord.Guild) -> tuple[list[discord.Role], list[str]]:
     """メンション / ID / ロール名の入力からロールを解決する。
 
@@ -30,8 +41,7 @@ def parse_role_ids(text: str, guild: discord.Guild) -> tuple[list[discord.Role],
     """
     roles: list[discord.Role] = []
     missing: list[str] = []
-    for token in re.split(r"[\s,、]+", text or ""):
-        token = token.strip()
+    for token in _split_role_tokens(text or ""):
         if not token:
             continue
         match = _ID_RE.fullmatch(token.strip("<@&>"))

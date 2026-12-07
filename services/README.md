@@ -2,7 +2,7 @@
 
 **Discord 側の Cog と、将来の Web ダッシュボード（`web/`）の両方から使う共通ロジックを置く場所です。**
 
-> 第 1 弾・第 2 弾・第 3 弾（UX 改良と Web ダッシュボード）・第 4 弾（口コミ改善の追加対応）の実装に合わせて更新済み（スキーマ v5・22 テーブル）。サービスを追加・変更・削除したら、**同一コミット / PR 内で**このファイルを更新してください（[`../AGENTS.md`](../AGENTS.md) 第 1 章・第 2 章）。
+> 第 1 弾・第 2 弾・第 3 弾（UX 改良と Web ダッシュボード）・第 4 弾（口コミ改善の追加対応）の実装に合わせて更新済み（スキーマ v6・22 テーブル）。サービスを追加・変更・削除したら、**同一コミット / PR 内で**このファイルを更新してください（[`../AGENTS.md`](../AGENTS.md) 第 1 章・第 2 章）。
 
 ## この層に置くもの
 
@@ -32,7 +32,7 @@
 
 | ファイルパス | 機能概要 | 主に扱うテーブル | 利用元（Cog / Web） | 備考 |
 | --- | --- | --- | --- | --- |
-| `services/database.py` | SQLite 接続・PRAGMA・マイグレーション・トランザクション・`VACUUM INTO` バックアップ | 全テーブル / `schema_version` | 全 Cog / Web | 接続の唯一の入口（スキーマ v5） |
+| `services/database.py` | SQLite 接続・PRAGMA・マイグレーション・トランザクション・`VACUUM INTO` バックアップ | 全テーブル / `schema_version` | 全 Cog / Web | 接続の唯一の入口（スキーマ v6） |
 | `services/bot_bridge.py` | Bot → Web の読み取り専用スナップショット（ギルド名・チャンネル・ロール・レイテンシ・稼働時間）。`discord` 非依存 | なし（メモリ） | `main.py` / `web/` | 同一プロセスで動く Web が Bot のライブ状態を参照するためのブリッジ |
 | `services/command_stats.py` | コマンド実行の日別集計（成功 / 失敗） | `command_stats` | `main.py` / `web/` | 統計画面の「よく使うコマンド」の元データ |
 | `services/analytics.py` | 検知・処罰・チケット・利用状況の集計（日別・内訳・担当者別） | `detections` / `punishments` / `tickets` ほか（読取） | `web/` | Web 統計画面と API の集計 |
@@ -55,14 +55,14 @@
 | `services/welcome.py` | 入退室メッセージ・Embed タイトル/カラー・自動ロールの設定とプレースホルダー置換 | `welcome_settings` | `cogs/welcome.py` / Web | `{user}` `{mention}` `{server}` `{count}` |
 | `services/tickets.py` | チケットパネル・チケット状態・連番・担当者の決定/解除・会話ログ（Transcript）・チャンネル名 | `ticket_panels` / `tickets` | `cogs/tickets.py` / Web | 1 人 1 件の重複制限・担当の付け外し・`force` で管理者解除 |
 | `services/polls.py` | 投票の作成・投票（単一/複数）・自分の投票確認・取り消し・集計・自動締切（`ends_at`） | `polls` / `poll_votes` | `cogs/polls.py` / Web | 選択肢は最大 5 個（`a`〜`e`）。`duration` 付きは期限で自動締切 |
-| `services/reminders.py` | リマインダーの登録・一覧・取消・期限判定・送信済み記録・DM 指定・スヌーズ・完了 | `reminders` | `cogs/reminders.py` / Web | スヌーズは既存を完了にして新規作成 |
+| `services/reminders.py` | リマインダーの登録・一覧・取消・期限判定・送信済み記録・DM 指定・スヌーズ・完了 | `reminders` | `cogs/reminders.py` / Web | スヌーズは既存の完了と新規作成を 1 トランザクションで行う |
 | `services/tags.py` | サーバーごとのカスタムタグ（登録・取得・一覧・削除・利用回数・変数展開） | `tags` | `cogs/tags.py` / Web | `{user}` `{mention}` `{server}` `{channel}` |
 | `services/afk.py` | AFK（離席中）状態の保存・取得・解除・離席中のメンション件数・解除時のサマリー | `afk_states` | `cogs/afk.py` / Web | 解除時に直前の状態を返す |
 | `services/giveaway.py` | 抽選の作成・参加・参加の取り消し・期限判定・締切・開催中の編集・当選者決定・再抽選（既当選者除外） | `giveaways` / `giveaway_entries` | `cogs/giveaway.py` / Web | 必須ロール・当選確率・`winner_ids` |
 | `services/tools.py` | サイコロ・候補選択・コイントス・Embed 内容の検証 — 純粋関数 | なし | `cogs/tools.py` / Web | Discord 非依存 |
 | `services/info.py` | DB 応答時間・処罰件数の集計・稼働時間の表示 | `punishments`（読取） | `cogs/info.py` / Web | `/ping` `/userinfo` 用 |
 
-## テーブル対応（スキーマ v5・22 テーブル）
+## テーブル対応（スキーマ v6・22 テーブル）
 
 | テーブル | 所有サービス | 用途 |
 | --- | --- | --- |
@@ -81,7 +81,7 @@
 | `tickets` | `services/tickets.py` | チケット（チャンネル・作成者・状態・終了情報・担当者 `claimed_by` / `claimed_at`） |
 | `polls` | `services/polls.py` | 投票の設定（メッセージ ID キー・自動締切 `ends_at`） |
 | `poll_votes` | `services/polls.py` | 投票 1 件（メッセージ・ユーザー・選択肢） |
-| `reminders` | `services/reminders.py` | リマインダー（期限・送信済み・取消・DM 指定 `dm`・完了 `completed_at`・通知 `message_id`） |
+| `reminders` | `services/reminders.py` | リマインダー（期限・送信済み・取消・DM 指定 `dm`・完了 `completed_at`・通知 `message_id`・再試行 `next_attempt_at`） |
 | `tags` | `services/tags.py` | サーバーごとのタグ（ギルド＋名前が主キー） |
 | `afk_states` | `services/afk.py` | ギルドごとの AFK 状態（離席中のメンション件数 `mention_count`） |
 | `giveaways` | `services/giveaway.py` | 抽選（メッセージ ID キー・締切・終了フラグ・必須ロール `required_role_id`・当選履歴 `winner_ids`） |
@@ -133,7 +133,8 @@
 | --- | --- | --- |
 | `get_settings(db, guild_id)` | 設定を取得（未保存なら既定値、DB へは書かない） | `Database, int` → `GuildSettings` |
 | `has_settings(db, guild_id)` | 設定行が存在するか | `Database, int` → `bool` |
-| `update_settings(db, guild_id, **fields)` | 部分更新（upsert）。未知キー・不正プリセットは `ValueError` | → `GuildSettings` |
+| `update_settings(db, guild_id, *, merge_overrides_flag, audit, **fields)` | 部分更新（upsert）。未知キー・不正プリセット・プリセット合成後のしきい値不整合は `ValueError`。`merge_overrides_flag` は数値上書きの部分更新、`audit` は同じトランザクションで監査行を追加 | → `GuildSettings` |
+| `merge_overrides(current, partial)` | 数値上書きを既存値へ重ねる（`None` は解除） | → `dict` |
 | `delete_settings(db, guild_id)` | 設定行を削除 | → `None` |
 
 ## services/heat.py — Heat 計算
@@ -251,6 +252,7 @@
 | `await record(db, ...)` | 検知を 1 件記録し ID を返す |
 | `await get(db, detection_id)` | 検知を取得 |
 | `await mark_released(db, detection_id, released_by)` | 一度きりの解除（成功したら `True`） |
+| `await release_and_reset_heat(db, detection_id, *, guild_id, user_id, released_by)` | 解除と Heat のリセットを 1 トランザクションで行う（Web と Bot の解除で共用） |
 | `await recent(db, guild_id, *, limit)` | 最近の検知 |
 
 ## services/setup_sessions.py — ウィザード進行状態
@@ -348,7 +350,8 @@
 | 関数 | 説明 |
 | --- | --- |
 | `await get_settings(db, guild_id)` | 設定取得（未保存は既定値） |
-| `await update_settings(db, guild_id, **fields)` | 部分更新（未知キー・長すぎる文は `ValueError`） |
+| `await toggle_enabled(db, guild_id)` | ON/OFF を保存時点の値から 1 回だけ反転して保存（同時操作でも失わない） | → `WelcomeSettings` |
+| `await update_settings(db, guild_id, *, audit, **fields)` | 部分更新（未知キー・長すぎる文は `ValueError`） |
 | `render(template, *, user, mention, server, count)` | プレースホルダー置換（未知の `{}` は残す） |
 | `validate_message` / `normalize_auto_roles` | 入力検証 |
 
@@ -380,7 +383,7 @@
 
 | 関数 | 説明 |
 | --- | --- |
-| `parse_options(raw)` | `|` / 改行区切りの文字列 → 2〜5 個の選択肢（`ValueError`） |
+| `parse_options(raw)` | `\|` / 改行区切りの文字列 → 2〜5 個の選択肢（`ValueError`） |
 | `await create(db, ..., duration_seconds=None, now=None)` / `await get(db, message_id)` | 保存・取得（`duration_seconds` で `ends_at` を計算） |
 | `await toggle_vote(db, message_id, user_id, option_id)` | 投票の追加/取消（`added` / `removed` / `invalid` / `ended`） |
 | `await counts` / `await voters` / `await total_voters` | 集計 |

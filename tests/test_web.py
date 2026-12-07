@@ -424,3 +424,50 @@ async def test_run_bot_and_web_starts_both(monkeypatch):
     monkeypatch.setattr(main_module, "build_web_server", lambda settings, **kwargs: None)
     await main_module.run_bot_and_web(FakeBot(), settings)
     assert started == ["bot"]
+
+
+async def test_create_app_waits_for_ready_event(monkeypatch):
+    """Web は Bot の DB 準備（ready_event）がセットされるまで DB 接続を開始しない。"""
+    from web import app as web_app
+
+    connected: list[str] = []
+
+    class FakeDatabase:
+        def __init__(self, path) -> None:
+            self.path = path
+
+        async def connect(self) -> None:
+            connected.append("connected")
+
+        async def close(self) -> None:
+            connected.append("closed")
+
+    monkeypatch.setattr(web_app, "Database", FakeDatabase)
+    ready = asyncio.Event()
+    settings = type(
+        "S",
+        (),
+        {
+            "client_id": "1",
+            "client_secret": "secret",
+            "session_secret": "x" * 32,
+            "redirect_uri": "https://example.com/auth/callback",
+            "dev_token": None,
+            "dev_guild_id": None,
+            "db_path": "unused.db",
+            "web_enabled": True,
+            "web_host": "127.0.0.1",
+            "web_port": 0,
+        },
+    )()
+    settings.resolved_session_secret = lambda: settings.session_secret
+    app_obj = web_app.create_app(settings=settings, ready_event=ready)
+    context = app_obj.router.lifespan_context(app_obj)
+    enter = asyncio.create_task(context.__aenter__())
+    await asyncio.sleep(0.05)
+    assert connected == []  # 準備完了までは接続しない
+    ready.set()
+    await enter
+    await context.__aexit__(None, None, None)
+    assert "connected" in connected
+    assert connected[-1] == "closed"

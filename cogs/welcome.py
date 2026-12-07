@@ -210,11 +210,9 @@ class WelcomeView(discord.ui.View):
             return
         if interaction.guild is None:
             return
-        settings = await welcome_service.get_settings(interaction.client.db, interaction.guild.id)  # type: ignore[attr-defined]
-        updated = await welcome_service.update_settings(
-            interaction.client.db,  # type: ignore[attr-defined]
-            interaction.guild.id,
-            enabled=not settings.enabled,
+        updated = await welcome_service.toggle_enabled(
+            interaction.client.db,
+            interaction.guild.id,  # type: ignore[attr-defined]
         )
         await interaction.response.edit_message(embed=settings_embed(updated, interaction.guild))
         await interaction.followup.send(
@@ -335,14 +333,16 @@ class Welcome(commands.Cog):
             return
 
         if joined and settings.auto_role_ids:
-            roles = [role for role_id in settings.auto_role_ids if (role := guild.get_role(role_id))]
-            if roles:
+            for role_id in settings.auto_role_ids:
+                role = guild.get_role(role_id)
+                if role is None:
+                    continue
                 try:
-                    await member.add_roles(*roles, reason="自動付与ロール（ウェルカム設定）")
+                    await member.add_roles(role, reason="自動付与ロール（ウェルカム設定）")
                 except discord.Forbidden:
-                    logger.warning("自動ロールを付与できませんでした: guild=%s user=%s", guild.id, member.id)
+                    logger.warning("自動ロールを付与できませんでした: guild=%s role=%s", guild.id, role_id)
                 except discord.HTTPException:
-                    logger.exception("自動ロールの付与に失敗しました")
+                    logger.exception("自動ロールの付与に失敗しました: role=%s", role_id)
 
         channel = guild.get_channel(settings.channel_id) if settings.channel_id else None
         if not isinstance(channel, discord.TextChannel):

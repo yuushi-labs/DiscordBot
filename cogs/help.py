@@ -124,8 +124,16 @@ def commands_by_genre(bot: DiscordBot) -> dict[str, list[commands.Command]]:
 
 
 def usage_lines(command: commands.Command) -> str:
-    """`/名前` と `.!名前` の 2 通りの使い方を 1 行ずつ返す。"""
+    """実行できる形（スラッシュ / プレフィックス）の使い方を返す。
+
+    `fallback` のない HybridGroup はスラッシュで直接実行できないため、
+    サブコマンドを列挙する（プレフィックスはグループ本体も実行できる）。
+    """
     signature = f" {command.signature}" if command.signature else ""
+    if isinstance(command, commands.HybridGroup) and not command.fallback:
+        subcommands = [f"`/{sub.qualified_name}`" for sub in command.walk_commands()]
+        slash = " / ".join(subcommands) if subcommands else f"`/{command.qualified_name}`"
+        return f"{slash}\n`{PREFIX}{command.qualified_name}{signature}`"
     return f"`/{command.qualified_name}{signature}`\n`{PREFIX}{command.qualified_name}{signature}`"
 
 
@@ -168,9 +176,10 @@ def build_search_embed(bot: DiscordBot, query: str) -> discord.Embed:
     matches = search_commands(bot, query)
     embed = info_embed(f"🔎 検索: {query}", f"{len(matches)} 件見つかりました。")
     if not matches:
-        embed.description = (
+        embed.description = _clip(
             f"「{query}」に一致するコマンドは見つかりませんでした。\n"
-            "`/help` でジャンル一覧を開くか、別のキーワードで試してください。"
+            "`/help` でジャンル一覧を開くか、別のキーワードで試してください。",
+            4096,
         )
         return embed
     for command in matches[:20]:
@@ -288,11 +297,14 @@ class HelpView(discord.ui.View):
         self.add_item(select)
 
     async def _show(self, interaction: discord.Interaction, page: int) -> None:
+        # 同じ View インスタンスを使い続ける（Cog の解除時にまとめて停止できるように）。
         self.page = max(0, min(int(page), len(GENRES) - 1))
         genre = GENRES[self.page]
+        self.clear_items()
+        self._build_items()
         await interaction.response.edit_message(
             embed=build_genre_embed(self.bot, genre),
-            view=build_help_view(self.bot, self.page),
+            view=self,
         )
 
     def _page_from_message(self, interaction: discord.Interaction) -> int:
@@ -330,9 +342,18 @@ class HelpView(discord.ui.View):
 class Help(commands.Cog):
     def __init__(self, bot: DiscordBot) -> None:
         self.bot = bot
+        self._views: list[discord.ui.View] = []
+        self._view = HelpView(bot)
 
     async def cog_load(self) -> None:
-        self.bot.add_view(HelpView(self.bot))
+        self._views = [self._view]
+        for view in self._views:
+            self.bot.add_view(view)
+
+    async def cog_unload(self) -> None:
+        for view in self._views:
+            view.stop()
+        self._views.clear()
 
     @commands.hybrid_command(name="help", description="ジャンル別のコマンド一覧とキーワード検索を表示します。")
     @app_commands.describe(
@@ -357,7 +378,7 @@ class Help(commands.Cog):
             return
         page = next((index for index, item in enumerate(GENRES) if item.key == genre), 0)
         embed = build_genre_embed(self.bot, GENRES[page])
-        await ctx.reply(embed=embed, view=build_help_view(self.bot, page), mention_author=False)
+        await ctx.reply(embed=embed, view=self._view, mention_author=False)
 
 
 async def setup(bot: DiscordBot) -> None:

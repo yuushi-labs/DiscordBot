@@ -40,6 +40,14 @@ def _now() -> str:
     return datetime.now(UTC).isoformat()
 
 
+def _is_expired(giveaway: Giveaway, *, now: datetime | None = None) -> bool:
+    """締切時刻を過ぎているか（自動締切の実行前でも参加・取り消しを止める）。"""
+    try:
+        return giveaway.ends_datetime <= (now or datetime.now(UTC))
+    except ValueError:
+        return False
+
+
 def _parse_ids(raw: str | None) -> list[int]:
     try:
         values = json.loads(raw or "[]")
@@ -148,13 +156,13 @@ async def get(db: Database, message_id: int) -> Giveaway | None:
     return _row(row) if row else None
 
 
-async def join(db: Database, message_id: int, user_id: int) -> str:
+async def join(db: Database, message_id: int, user_id: int, *, now: datetime | None = None) -> str:
     """抽選へ参加する。`joined` / `already` / `ended` / `missing` を返す。"""
     async with db.transaction() as conn:
         giveaway = await get(db, message_id)
         if giveaway is None:
             return "missing"
-        if giveaway.ended:
+        if giveaway.ended or _is_expired(giveaway, now=now):
             return "ended"
         cursor = await conn.execute(
             "INSERT OR IGNORE INTO giveaway_entries (message_id, user_id, created_at) VALUES (?, ?, ?)",
@@ -165,13 +173,13 @@ async def join(db: Database, message_id: int, user_id: int) -> str:
     return "joined" if inserted else "already"
 
 
-async def leave(db: Database, message_id: int, user_id: int) -> str:
+async def leave(db: Database, message_id: int, user_id: int, *, now: datetime | None = None) -> str:
     """抽選から参加を取り消す。`left` / `not_joined` / `ended` / `missing` を返す。"""
     async with db.transaction() as conn:
         giveaway = await get(db, message_id)
         if giveaway is None:
             return "missing"
-        if giveaway.ended:
+        if giveaway.ended or _is_expired(giveaway, now=now):
             return "ended"
         cursor = await conn.execute(
             "DELETE FROM giveaway_entries WHERE message_id = ? AND user_id = ?",
@@ -224,12 +232,63 @@ async def due(db: Database, *, now: datetime | None = None, limit: int = 10) -> 
     return [_row(row) for row in rows]
 
 
-async def finish(db: Database, message_id: int) -> bool:
-    """締切済みにする（既に締切済みなら `False`）。当選者の決定は呼び出し側。"""
-    updated = await db.write(
-        "UPDATE giveaways SET ended = 1 WHERE message_id = ? AND ended = 0",
-        (int(message_id),),
-    )
+async def finish_and_pick(
+    db: Database,
+    message_id: int,
+    *,
+    expected_ends_at: str | None = None,
+    rng: random.Random | None = None,
+) -> tuple[bool, list[int], int]:
+    """締切と初回当選者の確定を 1 つのトランザクションで行う。
+
+    戻り値は `(締め切ったか, 当選者, 参加者数)`。すでに締切済み、または
+    `expected_ends_at` が現在の期限と違う（延長された）場合は `False` を返し、
+    保存済みの当選者と参加者数をそのまま返す（結果を上書きしない）。
+    通知はコミット後に呼び出し側が行う。
+    """
+    async with db.transaction() as conn:
+        cursor = await conn.execute("SELECT * FROM giveaways WHERE message_id = ?", (int(message_id),))
+        row = await cursor.fetchone()
+        await cursor.close()
+        if row is None:
+            return False, [], 0
+        item = _row(row)
+        cursor = await conn.execute(
+            "SELECT user_id FROM giveaway_entries WHERE message_id = ? ORDER BY created_at",
+            (int(message_id),),
+        )
+        entries_rows = await cursor.fetchall()
+        await cursor.close()
+        candidates = [int(entry["user_id"]) for entry in entries_rows]
+        if item.ended or (expected_ends_at is not None and item.ends_at != expected_ends_at):
+            return False, list(item.winner_ids), len(candidates)
+        winners = pick_winners(candidates, item.winners, rng=rng)
+        if winners:
+            await conn.execute(
+                "UPDATE giveaways SET ended = 1, winner_ids = ? WHERE message_id = ? AND ended = 0",
+                (json.dumps([int(user_id) for user_id in winners]), int(message_id)),
+            )
+        else:
+            await conn.execute(
+                "UPDATE giveaways SET ended = 1 WHERE message_id = ? AND ended = 0",
+                (int(message_id),),
+            )
+    return True, winners, len(candidates)
+
+
+async def finish(db: Database, message_id: int, *, expected_ends_at: str | None = None) -> bool:
+    """締切済みにする（既に締切済みなら `False`）。当選者の決定は呼び出し側。
+
+    `expected_ends_at` を渡すと、その期限のままの抽選だけを締め切る（自動締切が
+    `due()` で取得した後に延長された場合に、延長前の期限で終了しない）。
+    手動の締切では渡さない。
+    """
+    sql = "UPDATE giveaways SET ended = 1 WHERE message_id = ? AND ended = 0"
+    params: tuple[object, ...] = (int(message_id),)
+    if expected_ends_at is not None:
+        sql += " AND ends_at = ?"
+        params = (*params, expected_ends_at)
+    updated = await db.write(sql, params)
     return bool(updated)
 
 
@@ -291,15 +350,25 @@ async def reroll(
     rng: random.Random | None = None,
 ) -> list[int]:
     """既当選者を除いて再抽選する（当選履歴は積み上げ、全員当選済みなら空）。"""
-    giveaway = await get(db, message_id)
-    if giveaway is None or not giveaway.ended:
-        return []
-    candidates = await entries(db, message_id)
-    previous = set(giveaway.winner_ids)
-    remaining = [user_id for user_id in candidates if user_id not in previous]
-    winners = pick_winners(remaining, giveaway.winners, rng=rng)
-    if winners:
-        await save_winners(db, message_id, [*giveaway.winner_ids, *winners])
+    async with db.transaction() as conn:
+        giveaway = await get(db, message_id)
+        if giveaway is None or not giveaway.ended:
+            return []
+        cursor = await conn.execute(
+            "SELECT user_id FROM giveaway_entries WHERE message_id = ? ORDER BY created_at",
+            (int(message_id),),
+        )
+        rows = await cursor.fetchall()
+        await cursor.close()
+        candidates = [int(row["user_id"]) for row in rows]
+        previous = set(giveaway.winner_ids)
+        remaining = [user_id for user_id in candidates if user_id not in previous]
+        winners = pick_winners(remaining, giveaway.winners, rng=rng)
+        if winners:
+            await conn.execute(
+                "UPDATE giveaways SET winner_ids = ? WHERE message_id = ?",
+                (json.dumps([int(user_id) for user_id in [*giveaway.winner_ids, *winners]]), int(message_id)),
+            )
     return winners
 
 

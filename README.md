@@ -112,4 +112,4 @@ python main.py         # Bot と Web ダッシュボード（http://127.0.0.1:80
 | Embed 作成・編集 | `/embed` `/embed edit` | Modal（入力フォーム） |
 | 情報・統計 | `/userinfo` `/serverinfo` `/avatar` `/ping` | — |
 
-すべて `/` と `.!` の両方で動き、状態は SQLite（スキーマ v4・22 テーブル）に保存するため再起動後もボタン・リマインダー・抽選がそのまま動きます。実装の詳細とコマンド一覧は [`cogs/README.md`](cogs/README.md)、サービスとテーブルの対応は [`services/README.md`](services/README.md) を参照してください。数値の暫定値は [`services/tuning.py`](services/tuning.py) に集約しており、SPEC 第 11 章の決定後に更新します。
+すべて `/` と `.!` の両方で動き、状態は SQLite（スキーマ v6・22 テーブル）に保存するため再起動後もボタン・リマインダー・抽選がそのまま動きます。実装の詳細とコマンド一覧は [`cogs/README.md`](cogs/README.md)、サービスとテーブルの対応は [`services/README.md`](services/README.md) を参照してください。数値の暫定値は [`services/tuning.py`](services/tuning.py) に集約しており、SPEC 第 11 章の決定後に更新します。

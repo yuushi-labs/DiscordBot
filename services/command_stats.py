@@ -37,6 +37,11 @@ async def record(
     )
 
 
+def _window(days: int) -> str:
+    """今日を含む `days` 日分の開始日（`date('now', ?)` に渡す相対表現）。"""
+    return f"-{max(0, int(days) - 1)} days"
+
+
 async def totals(db: Database, guild_id: int, *, days: int = 30) -> dict[str, int]:
     """直近 `days` 日の成功・失敗の合計。"""
     cursor = await db.conn.execute(
@@ -45,7 +50,7 @@ async def totals(db: Database, guild_id: int, *, days: int = 30) -> dict[str, in
         FROM command_stats
         WHERE guild_id = ? AND day >= date('now', ?)
         """,
-        (int(guild_id), f"-{int(days)} days"),
+        (int(guild_id), _window(days)),
     )
     row = await cursor.fetchone()
     await cursor.close()
@@ -66,7 +71,7 @@ async def top_commands(db: Database, guild_id: int, *, days: int = 30, limit: in
         ORDER BY total DESC, command ASC
         LIMIT ?
         """,
-        (int(guild_id), f"-{int(days)} days", int(limit)),
+        (int(guild_id), _window(days), int(limit)),
     )
     rows = await cursor.fetchall()
     await cursor.close()

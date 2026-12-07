@@ -27,7 +27,7 @@
       <p class="muted small">管理者（ADMINISTRATOR）またはサーバー管理（MANAGE_GUILD）権限を持つサーバーだけが表示されます。</p>
       {% else %}
       <p class="alert alert-warn">
-        Discord OAuth2 が未設定です。`.env` に <code>DISCORD_CLIENT_ID</code>・<code>DISCORD_CLIENT_SECRET</code>・<code>DISCORD_REDIRECT_URI</code> を入れて再起動してください。
+        Discord OAuth2 が未設定です。`.env` に <code>DISCORD_CLIENT_ID</code>・<code>DISCORD_CLIENT_SECRET</code>・<code>DISCORD_REDIRECT_URI</code> を入れて再起動してください（単体起動では <code>uvicorn web.app:create_app --factory</code> を使います）。
       </p>
       {% endif %}
 

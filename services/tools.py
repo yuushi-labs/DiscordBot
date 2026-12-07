@@ -18,6 +18,8 @@ MAX_CHOICE_LENGTH = 80
 MAX_TITLE = 256
 MAX_DESCRIPTION = 4000
 MAX_FOOTER = 2048
+# Discord の Embed 全体（タイトル・本文・フィールド・フッター・作成者名）の合計上限
+MAX_EMBED_TOTAL = 6000
 _SEPARATOR_RE = re.compile(r"[|\n]+")
 
 
@@ -130,6 +132,9 @@ def normalize_embed(
     clean_footer = (footer or "").strip()
     if len(clean_footer) > MAX_FOOTER:
         raise ValueError(f"フッターは {MAX_FOOTER} 文字以内にしてください。")
+    total = len(clean_title) + len(clean_description) + len(clean_footer)
+    if total > MAX_EMBED_TOTAL:
+        raise ValueError(f"Embed の合計文字数は {MAX_EMBED_TOTAL} 文字以内にしてください（現在 {total} 文字）。")
     return EmbedContent(
         title=clean_title,
         description=clean_description,

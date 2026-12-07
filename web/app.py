@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import time
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
@@ -101,6 +102,17 @@ def build_invite_url(client_id: str, guild_id: int | None = None) -> str | None:
     return "https://discord.com/oauth2/authorize?" + urlencode(params)
 
 
+async def _json_body(request: Request) -> dict[str, Any]:
+    """JSON 本体を読む（不正な JSON は 400 として返す）。"""
+    try:
+        payload = await request.json()
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail="JSON の形式が正しくありません。") from exc
+    if not isinstance(payload, dict):
+        raise HTTPException(status_code=400, detail="JSON オブジェクトを送ってください。")
+    return payload
+
+
 def _to_int(value: Any) -> int | None:
     if value is None:
         return None
@@ -151,8 +163,17 @@ def _clean_overrides(payload: dict[str, Any]) -> dict[str, Any]:
     return overrides
 
 
-async def apply_guild_settings(db: Database, guild_id: int, payload: dict[str, Any]) -> guild_settings.GuildSettings:
-    """設定画面・API の入力から `guild_settings.update_settings` を呼ぶ（検証込み）。"""
+async def apply_guild_settings(
+    db: Database,
+    guild_id: int,
+    payload: dict[str, Any],
+    *,
+    audit: dict[str, Any] | None = None,
+) -> guild_settings.GuildSettings:
+    """設定画面・API の入力から `guild_settings.update_settings` を呼ぶ（検証込み）。
+
+    数値の上書きは部分更新として既存値に重ね、監査行は同じトランザクションで記録する。
+    """
     fields: dict[str, Any] = {}
     if "preset" in payload:
         preset = str(payload.get("preset") or "standard")
@@ -174,7 +195,7 @@ async def apply_guild_settings(db: Database, guild_id: int, payload: dict[str, A
         fields["overrides"] = _clean_overrides(payload)
     if not fields:
         raise ValueError("変更する項目を指定してください。")
-    return await guild_settings.update_settings(db, guild_id, **fields)
+    return await guild_settings.update_settings(db, guild_id, merge_overrides_flag=True, audit=audit, **fields)
 
 
 def create_app(
@@ -236,9 +257,34 @@ def create_app(
             raise HTTPException(status_code=401, detail="ログインが必要です。")
         return session
 
-    def guild_access(session: Session, guild_id: int) -> dict[str, Any]:
+    permission_cache: dict[str, tuple[float, list[dict[str, Any]]]] = {}
+
+    async def current_guilds(session: Session) -> list[dict[str, Any]]:
+        """現在の Discord 権限で操作可能なギルドを返す（Cookie は本人の識別だけに使う）。"""
+        if session.dev or not session.access_token:
+            # 開発ログインでは Discord へ問い合わせない（Bot のギルド一覧を使う）。
+            return session.guilds
+        cached = permission_cache.get(session.user_id)
+        now = time.monotonic()
+        if cached is not None and now - cached[0] < 60:
+            return cached[1]
+        try:
+            guilds = await oauth.fetch_guilds(session.access_token)
+        except Exception:
+            logger.exception("Discord の権限確認に失敗しました")
+            raise HTTPException(
+                status_code=403, detail="Discord の権限を確認できませんでした。時間をおいて再ログインしてください。"
+            ) from None
+        manageable = manageable_guilds(guilds)
+        permission_cache[session.user_id] = (now, manageable)
+        return manageable
+
+    async def guild_access(session: Session, guild_id: int) -> dict[str, Any]:
         guild = session.guild(guild_id)
         if guild is None:
+            raise HTTPException(status_code=403, detail="このサーバーを操作する権限がありません。")
+        # ログイン後に権限を失った場合も、現在の権限で拒否する（Cookie は本人の識別のみ）。
+        if not any(str(item.get("id")) == str(guild_id) for item in await current_guilds(session)):
             raise HTTPException(status_code=403, detail="このサーバーを操作する権限がありません。")
         snapshot = bot_bridge.find_guild(guild_id)
         merged = dict(guild)
@@ -337,6 +383,7 @@ def create_app(
             name=str(user.get("global_name") or user.get("username") or "Discord ユーザー"),
             avatar=str(user["avatar"]) if user.get("avatar") else None,
             guilds=trimmed_guilds(manageable_guilds(guilds)),
+            access_token=token,
         )
         response = RedirectResponse("/", status_code=302)
         response.delete_cookie(STATE_COOKIE_NAME, path="/")
@@ -419,7 +466,7 @@ def create_app(
 
     @app.get("/guilds/{guild_id}/settings", response_class=HTMLResponse)
     async def settings_page(request: Request, guild_id: int, session: Session = Depends(page_session)) -> HTMLResponse:
-        guild = guild_access(session, guild_id)
+        guild = await guild_access(session, guild_id)
         database = db(request)
         current = await guild_settings.get_settings(database, guild_id)
         thresholds = heat.thresholds_for(current.preset, current.overrides)
@@ -441,7 +488,7 @@ def create_app(
 
     @app.post("/guilds/{guild_id}/settings")
     async def settings_save(request: Request, guild_id: int, session: Session = Depends(page_session)):
-        guild_access(session, guild_id)
+        await guild_access(session, guild_id)
         form = await request.form()
         payload = dict(form)
         # チェックボックスは未チェックだと送信されないため、明示的に真偽を入れる。
@@ -454,21 +501,23 @@ def create_app(
         }
         check_csrf(request, session, payload)
         try:
-            await apply_guild_settings(db(request), guild_id, payload)
+            await apply_guild_settings(
+                db(request),
+                guild_id,
+                payload,
+                audit={
+                    "actor": session.name,
+                    "action": "settings.update",
+                    "detail": {"preset": payload.get("preset"), "dry_run": payload.get("dry_run")},
+                },
+            )
         except ValueError as error:
             return RedirectResponse(f"/guilds/{guild_id}/settings?error={quote(str(error))}", status_code=302)
-        await dashboard.record(
-            db(request),
-            guild_id=guild_id,
-            actor=session.name,
-            action="settings.update",
-            detail={"preset": payload.get("preset"), "dry_run": payload.get("dry_run")},
-        )
         return RedirectResponse(f"/guilds/{guild_id}/settings?saved=1", status_code=302)
 
     @app.get("/guilds/{guild_id}/welcome", response_class=HTMLResponse)
     async def welcome_page(request: Request, guild_id: int, session: Session = Depends(page_session)) -> HTMLResponse:
-        guild = guild_access(session, guild_id)
+        guild = await guild_access(session, guild_id)
         database = db(request)
         current = await welcome.get_settings(database, guild_id)
         snapshot = bot_bridge.find_guild(guild_id) or {}
@@ -482,34 +531,41 @@ def create_app(
             channels=snapshot.get("channels") or [],
             roles=snapshot.get("roles") or [],
             saved=request.query_params.get("saved"),
+            error=request.query_params.get("error"),
         )
 
     @app.post("/guilds/{guild_id}/welcome")
     async def welcome_save(request: Request, guild_id: int, session: Session = Depends(page_session)):
-        guild_access(session, guild_id)
+        await guild_access(session, guild_id)
         form = await request.form()
         payload = dict(form)
         check_csrf(request, session, payload)
         fields: dict[str, Any] = {}
-        if form.get("channel_id") not in (None, ""):
+        if form.get("channel_id") is not None:
+            # 空文字は「未設定」として保存する（既存のチャンネルを残さない）。
             fields["channel_id"] = _to_int(form.get("channel_id"))
-        for key in ("join_message", "leave_message", "embed_title", "embed_color"):
-            if form.get(key) not in (None, ""):
+        for key in ("join_message", "leave_message", "embed_title"):
+            if form.get(key) is not None:
+                # 空欄も渡して検証エラーにする（黙って既存値を残さない）。
                 fields[key] = form.get(key)
+        if form.get("embed_color") not in (None, ""):
+            fields["embed_color"] = form.get("embed_color")
         if form.get("auto_role_ids") is not None:
             fields["auto_role_ids"] = _to_int_list(form.get("auto_role_ids"))
         fields["enabled"] = form.get("enabled") in ("1", "true", "on", "yes")
         try:
-            await welcome.update_settings(db(request), guild_id, **fields)
+            await welcome.update_settings(
+                db(request),
+                guild_id,
+                audit={
+                    "actor": session.name,
+                    "action": "welcome.update",
+                    "detail": {"enabled": fields.get("enabled")},
+                },
+                **fields,
+            )
         except ValueError as error:
             return RedirectResponse(f"/guilds/{guild_id}/welcome?error={quote(str(error))}", status_code=302)
-        await dashboard.record(
-            db(request),
-            guild_id=guild_id,
-            actor=session.name,
-            action="welcome.update",
-            detail={"enabled": fields.get("enabled")},
-        )
         return RedirectResponse(f"/guilds/{guild_id}/welcome?saved=1", status_code=302)
 
     @app.get("/guilds/{guild_id}/analytics", response_class=HTMLResponse)
@@ -519,7 +575,7 @@ def create_app(
         days: int = 30,
         session: Session = Depends(page_session),
     ) -> HTMLResponse:
-        guild = guild_access(session, guild_id)
+        guild = await guild_access(session, guild_id)
         period = max(1, min(int(days or 30), 90))
         data = await analytics.summary(db(request), guild_id, days=period)
         data["status"] = {
@@ -542,7 +598,7 @@ def create_app(
 
     @app.get("/guilds/{guild_id}/logs", response_class=HTMLResponse)
     async def logs_page(request: Request, guild_id: int, session: Session = Depends(page_session)) -> HTMLResponse:
-        guild = guild_access(session, guild_id)
+        guild = await guild_access(session, guild_id)
         database = db(request)
         snapshot = bot_bridge.find_guild(guild_id) or {}
         return render(
@@ -569,16 +625,18 @@ def create_app(
         detection_id: int,
         session: Session = Depends(page_session),
     ):
-        guild_access(session, guild_id)
+        await guild_access(session, guild_id)
         form = await request.form()
         check_csrf(request, session, dict(form))
         detection = await detection_service.get(db(request), detection_id)
         if detection is None or detection.guild_id != guild_id:
             return RedirectResponse(f"/guilds/{guild_id}/logs?error=not_found", status_code=302)
-        released = await detection_service.mark_released(db(request), detection_id, released_by=0)
+        # 検知の解除と Heat のリセットは 1 つのトランザクションで行う。
+        released = await detection_service.release_and_reset_heat(
+            db(request), detection_id, guild_id=guild_id, user_id=detection.user_id, released_by=0
+        )
         if not released:
             return RedirectResponse(f"/guilds/{guild_id}/logs?error=already_released", status_code=302)
-        await heat.reset_heat(db(request), guild_id, detection.user_id)
         await dashboard.record(
             db(request),
             guild_id=guild_id,
@@ -586,7 +644,8 @@ def create_app(
             action="detection.release",
             detail={"detection_id": detection_id, "user_id": detection.user_id},
         )
-        return RedirectResponse(f"/guilds/{guild_id}/logs?released=1", status_code=302)
+        # Web からは Discord 側のタイムアウト・隔離ロールを解除できないため、その旨を明示する。
+        return RedirectResponse(f"/guilds/{guild_id}/logs?released=web", status_code=302)
 
     # ---------------------------------------------------------------------- api
     @app.get("/api/me")
@@ -628,7 +687,7 @@ def create_app(
 
     @app.get("/api/guilds/{guild_id}/settings")
     async def api_settings(guild_id: int, request: Request, session: Session = Depends(api_session)) -> dict[str, Any]:
-        guild_access(session, guild_id)
+        await guild_access(session, guild_id)
         current = await guild_settings.get_settings(db(request), guild_id)
         return {
             "guild_id": current.guild_id,
@@ -648,22 +707,22 @@ def create_app(
         request: Request,
         session: Session = Depends(api_session),
     ) -> dict[str, Any]:
-        guild_access(session, guild_id)
-        payload = await request.json()
-        if not isinstance(payload, dict):
-            raise HTTPException(status_code=400, detail="JSON オブジェクトを送ってください。")
+        await guild_access(session, guild_id)
+        payload = await _json_body(request)
         check_csrf(request, session, payload)
         try:
-            updated = await apply_guild_settings(db(request), guild_id, payload)
+            updated = await apply_guild_settings(
+                db(request),
+                guild_id,
+                payload,
+                audit={
+                    "actor": session.name,
+                    "action": "settings.update",
+                    "detail": {"fields": sorted(key for key in payload if key != "csrf")},
+                },
+            )
         except ValueError as error:
             raise HTTPException(status_code=400, detail=str(error)) from error
-        await dashboard.record(
-            db(request),
-            guild_id=guild_id,
-            actor=session.name,
-            action="settings.update",
-            detail={"fields": sorted(key for key in payload if key != "csrf")},
-        )
         return {
             "guild_id": updated.guild_id,
             "preset": updated.preset,
@@ -677,7 +736,7 @@ def create_app(
 
     @app.get("/api/guilds/{guild_id}/welcome")
     async def api_welcome(guild_id: int, request: Request, session: Session = Depends(api_session)) -> dict[str, Any]:
-        guild_access(session, guild_id)
+        await guild_access(session, guild_id)
         current = await welcome.get_settings(db(request), guild_id)
         return {
             "guild_id": current.guild_id,
@@ -696,10 +755,8 @@ def create_app(
         request: Request,
         session: Session = Depends(api_session),
     ) -> dict[str, Any]:
-        guild_access(session, guild_id)
-        payload = await request.json()
-        if not isinstance(payload, dict):
-            raise HTTPException(status_code=400, detail="JSON オブジェクトを送ってください。")
+        await guild_access(session, guild_id)
+        payload = await _json_body(request)
         check_csrf(request, session, payload)
         fields: dict[str, Any] = {}
         for key in (
@@ -714,16 +771,18 @@ def create_app(
             if key in payload:
                 fields[key] = payload[key]
         try:
-            updated = await welcome.update_settings(db(request), guild_id, **fields)
+            updated = await welcome.update_settings(
+                db(request),
+                guild_id,
+                audit={
+                    "actor": session.name,
+                    "action": "welcome.update",
+                    "detail": {"fields": sorted(fields)},
+                },
+                **fields,
+            )
         except ValueError as error:
             raise HTTPException(status_code=400, detail=str(error)) from error
-        await dashboard.record(
-            db(request),
-            guild_id=guild_id,
-            actor=session.name,
-            action="welcome.update",
-            detail={"fields": sorted(fields)},
-        )
         return {
             "guild_id": updated.guild_id,
             "join_message": updated.join_message,
@@ -739,10 +798,8 @@ def create_app(
         request: Request,
         session: Session = Depends(api_session),
     ) -> dict[str, Any]:
-        guild = guild_access(session, guild_id)
-        payload = await request.json()
-        if not isinstance(payload, dict):
-            raise HTTPException(status_code=400, detail="JSON オブジェクトを送ってください。")
+        guild = await guild_access(session, guild_id)
+        payload = await _json_body(request)
         message = str(payload.get("join_message") or payload.get("message") or "")
         if not message.strip():
             raise HTTPException(status_code=400, detail="プレビューするメッセージを入力してください。")
@@ -771,7 +828,7 @@ def create_app(
         days: int = 30,
         session: Session = Depends(api_session),
     ) -> dict[str, Any]:
-        guild_access(session, guild_id)
+        await guild_access(session, guild_id)
         period = max(1, min(int(days or 30), 90))
         data = await analytics.summary(db(request), guild_id, days=period)
         data["status"] = {
@@ -788,16 +845,17 @@ def create_app(
         request: Request,
         session: Session = Depends(api_session),
     ) -> dict[str, Any]:
-        guild_access(session, guild_id)
-        payload = await request.json()
-        check_csrf(request, session, payload if isinstance(payload, dict) else {})
+        await guild_access(session, guild_id)
+        payload = await _json_body(request)
+        check_csrf(request, session, payload)
         detection = await detection_service.get(db(request), detection_id)
         if detection is None or detection.guild_id != guild_id:
             raise HTTPException(status_code=404, detail="検知ログが見つかりません。")
-        released = await detection_service.mark_released(db(request), detection_id, released_by=0)
+        released = await detection_service.release_and_reset_heat(
+            db(request), detection_id, guild_id=guild_id, user_id=detection.user_id, released_by=0
+        )
         if not released:
             raise HTTPException(status_code=409, detail="この検知はすでに解除済みです。")
-        await heat.reset_heat(db(request), guild_id, detection.user_id)
         await dashboard.record(
             db(request),
             guild_id=guild_id,
@@ -805,13 +863,19 @@ def create_app(
             action="detection.release",
             detail={"detection_id": detection_id, "user_id": detection.user_id},
         )
-        return {"detection_id": detection_id, "released": True}
+        # Web からは Discord のタイムアウト・隔離ロールを解除しない（Bot のボタンで解除する）。
+        return {
+            "detection_id": detection_id,
+            "released": True,
+            "discord_punishment_released": False,
+            "note": "検知の解除と Heat のリセットのみ行いました。Discord 上のタイムアウト・隔離は Bot の「誤検知として解除」で解除してください。",
+        }
 
     @app.get("/api/guilds/{guild_id}/audit-logs")
     async def api_audit(
         guild_id: int, request: Request, session: Session = Depends(api_session)
     ) -> list[dict[str, Any]]:
-        guild_access(session, guild_id)
+        await guild_access(session, guild_id)
         logs = await dashboard.list_logs(db(request), guild_id, limit=50)
         return [
             {
