@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import pytest
+
 from cogs import help as help_cog
 
 
@@ -108,3 +110,21 @@ async def test_paging_replaces_view_in_registry(bot):
 
     assert view not in registry
     assert registry and registry[-1] is not view
+
+
+async def test_paging_failure_leaves_no_new_view(bot):
+    """表示更新に失敗したら、登録した新しい View を停止して登録から外す。"""
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock, MagicMock
+
+    registry: list = []
+    view = help_cog.build_help_view(bot, 0, registry)
+    registry.append(view)
+    interaction = MagicMock()
+    interaction.message = SimpleNamespace(embeds=[])
+    interaction.response = SimpleNamespace(edit_message=AsyncMock(side_effect=RuntimeError("boom")))
+
+    with pytest.raises(RuntimeError):
+        await view.next_page(interaction)
+
+    assert registry == [view]

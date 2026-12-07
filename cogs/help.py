@@ -313,18 +313,24 @@ class HelpView(discord.ui.View):
         self.page = max(0, min(int(page), len(GENRES) - 1))
         genre = GENRES[self.page]
         view = build_help_view(self.bot, self.page, self._registry)
-        await interaction.response.edit_message(
-            embed=build_genre_embed(self.bot, genre),
-            view=view,
-        )
-        # このメッセージを置き換えた旧 View は不要になるため停止し、登録からも外す。
-        # 永続処理用に登録された View は、別のメッセージの押下も処理できるよう残す。
+        # 編集を待つ間（アンロード時）も新しい View を止められるよう、先に登録する。
         if self._registry is not None:
-            if not self._persistent:
-                self.stop()
-                if self in self._registry:
-                    self._registry.remove(self)
             self._registry.append(view)
+        try:
+            await interaction.response.edit_message(
+                embed=build_genre_embed(self.bot, genre),
+                view=view,
+            )
+        except Exception:
+            # 表示できなかった View は停止して登録から外す。
+            if self._registry is not None and view in self._registry:
+                self._registry.remove(view)
+            view.stop()
+            raise
+        # 置き換えられた旧 View は、同じ custom_id の新 View の受付まで解除しないよう
+        # stop() せず、Cog の登録リストからだけ外す（永続処理用の View は残す）。
+        if self._registry is not None and not self._persistent and self in self._registry:
+            self._registry.remove(self)
 
     def _page_from_message(self, interaction: discord.Interaction) -> int:
         """いま表示されているページをメッセージの Embed から求める。
