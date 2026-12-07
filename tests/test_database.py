@@ -27,6 +27,8 @@ EXPECTED_TABLES = {
     "giveaway_entries",
     "dashboard_audit_logs",
     "command_stats",
+    "web_sessions",
+    "app_meta",
 }
 
 
@@ -43,7 +45,7 @@ async def test_foreign_keys(db):
 
 
 async def test_schema_version(db):
-    assert await db.schema_version() == 8
+    assert await db.schema_version() == 9
 
 
 async def test_expected_tables_created(db):
@@ -98,7 +100,7 @@ async def test_migrate_from_v2_keeps_existing_data(tmp_path):
     database = Database(path)
     await database.connect()
 
-    assert await database.schema_version() == 8
+    assert await database.schema_version() == 9
     assert (await database.pragma("journal_mode")).lower() == "wal"
     cursor = await database.conn.execute("SELECT COUNT(*) AS n FROM guild_settings")
     row = await cursor.fetchone()
@@ -135,7 +137,7 @@ async def test_migrate_from_v3_adds_ux_columns_and_keeps_data(tmp_path):
     database = Database(path)
     await database.connect()
 
-    assert await database.schema_version() == 8
+    assert await database.schema_version() == 9
     cursor = await database.conn.execute("SELECT claimed_by, claimed_at FROM tickets WHERE channel_id = 2")
     row = await cursor.fetchone()
     await cursor.close()
@@ -172,7 +174,7 @@ async def test_migrate_from_v4_adds_poll_deadline_and_afk_mentions(tmp_path):
     database = Database(path)
     await database.connect()
 
-    assert await database.schema_version() == 8
+    assert await database.schema_version() == 9
     cursor = await database.conn.execute("SELECT title, ends_at FROM polls WHERE message_id = 10")
     row = await cursor.fetchone()
     await cursor.close()
@@ -208,7 +210,7 @@ async def test_migrate_from_v7_adds_ephemeral_public_commands(tmp_path):
     database = Database(path)
     await database.connect()
 
-    assert await database.schema_version() == 8
+    assert await database.schema_version() == 9
     cursor = await database.conn.execute(
         "SELECT preset, dry_run, ephemeral_public_commands FROM guild_settings WHERE guild_id = 9"
     )
@@ -219,3 +221,60 @@ async def test_migrate_from_v7_adds_ephemeral_public_commands(tmp_path):
     # 既存ギルドはこれまでの挙動（全員に表示）を保つ。
     assert row["ephemeral_public_commands"] == 0
     await database.close()
+
+
+async def test_migrate_from_v8_adds_web_sessions_and_keeps_data(tmp_path):
+    """v8 の DB を開いても既存データを保ったまま v9（web_sessions / app_meta）へ移行する。"""
+    import aiosqlite
+
+    from services.database import (
+        SCHEMA_V1,
+        SCHEMA_V2,
+        SCHEMA_V3,
+        SCHEMA_V4,
+        SCHEMA_V5,
+        SCHEMA_V6,
+        SCHEMA_V7,
+        SCHEMA_V8,
+        Database,
+    )
+
+    path = tmp_path / "v8.db"
+    conn = await aiosqlite.connect(path)
+    for script in (SCHEMA_V1, SCHEMA_V2, SCHEMA_V3, SCHEMA_V4, SCHEMA_V5, SCHEMA_V6, SCHEMA_V7, SCHEMA_V8):
+        await conn.executescript(script)
+    await conn.execute("INSERT INTO schema_version (version) VALUES (8)")
+    await conn.execute(
+        "INSERT INTO guild_settings (guild_id, preset, dry_run, updated_at) VALUES (9, 'strict', 0, 'x')"
+    )
+    await conn.commit()
+    await conn.close()
+
+    database = Database(path)
+    await database.connect()
+    try:
+        assert await database.schema_version() == 9
+        cursor = await database.conn.execute("SELECT preset, dry_run FROM guild_settings WHERE guild_id = 9")
+        row = await cursor.fetchone()
+        await cursor.close()
+        assert row["preset"] == "strict"
+        assert row["dry_run"] == 0
+        cursor = await database.conn.execute(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name IN ('web_sessions', 'app_meta')"
+        )
+        names = {row["name"] for row in await cursor.fetchall()}
+        await cursor.close()
+        assert names == {"web_sessions", "app_meta"}
+    finally:
+        await database.close()
+
+
+async def test_migrate_is_idempotent_when_run_twice(db):
+    """マイグレーションを繰り返しても失敗せず、既存のセッションも消えない。"""
+    from services import sessions as session_store
+
+    await session_store.create(db, "keep-me", user_id="1", name="テスト", csrf="x")
+    await db.migrate()
+    assert await db.schema_version() == 9
+    stored = await session_store.get(db, "keep-me")
+    assert stored is not None

@@ -359,9 +359,27 @@ class Step2View(discord.ui.View):
         else:
             overwrites = {
                 guild.default_role: discord.PermissionOverwrite(view_channel=False),
-                guild.me: discord.PermissionOverwrite(view_channel=True, send_messages=True, embed_links=True),
             }
-            channel = await guild.create_text_channel(tuning.MOD_LOG_CHANNEL_NAME, overwrites=overwrites)
+            if guild.me is not None:
+                overwrites[guild.me] = discord.PermissionOverwrite(
+                    view_channel=True, send_messages=True, embed_links=True
+                )
+            try:
+                channel = await guild.create_text_channel(tuning.MOD_LOG_CHANNEL_NAME, overwrites=overwrites)
+            except discord.Forbidden:
+                await interaction.edit_original_response(
+                    embed=error_embed(
+                        "ログチャンネルを作成できません",
+                        "Bot に「チャンネルの管理」権限がありません。セレクトから既存のチャンネルを選んでください。",
+                    )
+                )
+                return
+            except discord.HTTPException:
+                logger.exception("ログチャンネルの作成に失敗しました")
+                await interaction.edit_original_response(
+                    embed=error_embed("ログチャンネルを作成できません", "時間をおいて、もう一度お試しください。")
+                )
+                return
         session = await setup_sessions.update(self.bot.db, session.message_id, draft={"log_channel_id": channel.id})
         draft = session.draft if session else {}
         await interaction.edit_original_response(embed=step2_embed(draft), view=Step2View(self.bot))
@@ -527,11 +545,26 @@ class Step4View(discord.ui.View):
         if existing is not None:
             role = existing
         else:
-            role = await guild.create_role(
-                name=tuning.QUARANTINE_ROLE_NAME,
-                permissions=discord.Permissions(send_messages=False, send_messages_in_threads=False),
-                reason="DiscordBot の /setup による隔離ロール作成",
-            )
+            try:
+                role = await guild.create_role(
+                    name=tuning.QUARANTINE_ROLE_NAME,
+                    permissions=discord.Permissions(send_messages=False, send_messages_in_threads=False),
+                    reason="DiscordBot の /setup による隔離ロール作成",
+                )
+            except discord.Forbidden:
+                await interaction.edit_original_response(
+                    embed=error_embed(
+                        "隔離ロールを作成できません",
+                        "Bot に「ロールの管理」権限がありません。セレクトから既存のロールを選ぶか、スキップしてください。",
+                    )
+                )
+                return
+            except discord.HTTPException:
+                logger.exception("隔離ロールの作成に失敗しました")
+                await interaction.edit_original_response(
+                    embed=error_embed("隔離ロールを作成できません", "時間をおいて、もう一度お試しください。")
+                )
+                return
         session = await setup_sessions.update(self.bot.db, session.message_id, draft={"quarantine_role_id": role.id})
         draft = session.draft if session else {}
         await interaction.edit_original_response(embed=step4_embed(draft), view=Step4View(self.bot))

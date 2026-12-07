@@ -120,11 +120,20 @@ async def history_for_user(db: Database, guild_id: int, user_id: int, *, limit: 
     return [_row(row) for row in rows]
 
 
-async def recent(db: Database, guild_id: int, *, limit: int = 20) -> list[Punishment]:
-    cursor = await db.conn.execute(
-        "SELECT * FROM punishments WHERE guild_id = ? ORDER BY created_at DESC, id DESC LIMIT ?",
-        (guild_id, limit),
-    )
+async def recent(db: Database, guild_id: int, *, limit: int = 20, query: str | None = None) -> list[Punishment]:
+    """新しい順に処罰履歴を返す。`query` を渡すと種別・理由・ユーザー ID で絞り込む。"""
+    sql = "SELECT * FROM punishments WHERE guild_id = ?"
+    params: list = [guild_id]
+    text = (query or "").strip()
+    if text:
+        like = f"%{text}%"
+        sql += (
+            " AND (action LIKE ? OR reason LIKE ? OR CAST(user_id AS TEXT) LIKE ? OR CAST(moderator_id AS TEXT) LIKE ?)"
+        )
+        params.extend([like, like, like, like])
+    sql += " ORDER BY created_at DESC, id DESC LIMIT ?"
+    params.append(limit)
+    cursor = await db.conn.execute(sql, tuple(params))
     rows = await cursor.fetchall()
     await cursor.close()
     return [_row(row) for row in rows]

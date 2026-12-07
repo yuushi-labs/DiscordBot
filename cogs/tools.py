@@ -382,8 +382,9 @@ class Tools(commands.Cog):
                 mention_author=False,
             )
             return
+        # この View はそのメッセージ限り（`bot.add_view` には登録しない）なので、
+        # Cog の停止リストに溜めない（押されるたびに無限に増えてしまう）。
         view = EmbedOpenView(target)
-        self._views.append(view)
         message = await ctx.reply(
             embed=info_embed(
                 "Embed を作成",
@@ -446,7 +447,6 @@ class Tools(commands.Cog):
         if ctx.interaction is None:
             # プレフィックスでは Modal を直接開けないため、ボタン経由でフォームを開く。
             view = EmbedEditOpenView()
-            self._views.append(view)
             reply = await ctx.reply(
                 embed=info_embed(
                     "Embed を編集",

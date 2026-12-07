@@ -1,22 +1,26 @@
-// 画面のテーマ（ライト / ダーク）切り替え。
-// 未保存のときは OS の設定（prefers-color-scheme）に従い、ボタンを押すと保存する。
+// 画面のテーマ（端末に合わせる / ダーク / ライト）。
+// 「端末に合わせる」では prefers-color-scheme に従い、選んだテーマだけ localStorage に保存する。
 (function () {
   "use strict";
 
   var STORAGE_KEY = "pickle-theme";
   var root = document.documentElement;
-  var button = document.querySelector("[data-theme-toggle]");
-  var icon = document.querySelector("[data-theme-toggle-icon]");
-  var label = document.querySelector("[data-theme-toggle-label]");
+  var select = document.querySelector("[data-theme-select]");
+  var meta = document.querySelector("meta[data-theme-color]");
   var media = window.matchMedia ? window.matchMedia("(prefers-color-scheme: dark)") : null;
+  var COLORS = { light: "#f5f2ec", dark: "#17140f" };
 
   function saved() {
     try {
       var value = localStorage.getItem(STORAGE_KEY);
-      return value === "dark" || value === "light" ? value : null;
+      return value === "dark" || value === "light" ? value : "auto";
     } catch (error) {
-      return null;
+      return "auto";
     }
+  }
+
+  function prefersDark() {
+    return Boolean(media && media.matches);
   }
 
   function effective() {
@@ -24,40 +28,47 @@
     if (explicit === "dark" || explicit === "light") {
       return explicit;
     }
-    return media && media.matches ? "dark" : "light";
+    return prefersDark() ? "dark" : "light";
   }
 
-  function render() {
-    var current = effective();
-    if (icon) {
-      icon.textContent = current === "dark" ? "☀️" : "🌙";
+  function apply(choice) {
+    if (choice === "dark" || choice === "light") {
+      root.setAttribute("data-theme", choice);
+    } else {
+      root.removeAttribute("data-theme");
     }
-    if (label) {
-      label.textContent = current === "dark" ? "ライト" : "ダーク";
+    if (meta) {
+      meta.setAttribute("content", COLORS[effective()] || COLORS.light);
     }
-    if (button) {
-      button.setAttribute("aria-pressed", current === "dark" ? "true" : "false");
+    if (select && select.value !== choice) {
+      select.value = choice;
     }
   }
 
-  if (button) {
-    button.addEventListener("click", function () {
-      var next = effective() === "dark" ? "light" : "dark";
-      root.setAttribute("data-theme", next);
+  if (select) {
+    select.value = saved();
+    select.addEventListener("change", function () {
+      var choice = select.value === "dark" || select.value === "light" ? select.value : "auto";
       try {
-        localStorage.setItem(STORAGE_KEY, next);
+        if (choice === "auto") {
+          localStorage.removeItem(STORAGE_KEY);
+        } else {
+          localStorage.setItem(STORAGE_KEY, choice);
+        }
       } catch (error) {
-        /* 保存できない場合はこのページだけ切り替える */
+        /* 保存できない場合はこのページだけ適用する */
       }
-      render();
+      apply(choice);
     });
   }
 
   if (media) {
     var onChange = function () {
-      // 明示的に選んでいないときだけ、OS の切り替えに追従する。
-      if (!saved()) {
-        render();
+      // 明示的に選んでいないときだけ、端末の切り替えに追従する。
+      if (saved() === "auto") {
+        apply("auto");
+      } else if (meta) {
+        meta.setAttribute("content", COLORS[effective()] || COLORS.light);
       }
     };
     if (media.addEventListener) {
@@ -67,7 +78,97 @@
     }
   }
 
-  render();
+  apply(saved());
+})();
+
+// サーバー切り替えの検索（上部の折りたたみメニュー）。
+(function () {
+  "use strict";
+
+  document.querySelectorAll("[data-server-switcher]").forEach(function (switcher) {
+    var input = switcher.querySelector("[data-guild-search]");
+    var list = switcher.querySelector("[data-guild-list]");
+    var empty = switcher.querySelector("[data-guild-empty]");
+    if (!input || !list) {
+      return;
+    }
+    var items = Array.prototype.slice.call(list.querySelectorAll("li[data-guild-name]"));
+    function filter() {
+      var needle = input.value.trim().toLowerCase();
+      var shown = 0;
+      items.forEach(function (item) {
+        var name = (item.getAttribute("data-guild-name") || "") + " " + item.textContent.toLowerCase();
+        var match = !needle || name.indexOf(needle) !== -1;
+        item.hidden = !match;
+        if (match) {
+          shown += 1;
+        }
+      });
+      if (empty) {
+        empty.hidden = shown !== 0;
+      }
+    }
+    input.addEventListener("input", filter);
+    // メニューを開いたらすぐ検索できるようにする。
+    switcher.addEventListener("toggle", function () {
+      if (switcher.open) {
+        window.setTimeout(function () {
+          input.focus();
+        }, 30);
+      }
+    });
+    filter();
+  });
+})();
+
+// 概要ページのサーバー検索と「導入済み / 未導入」フィルタ。
+(function () {
+  "use strict";
+
+  var toolbar = document.querySelector("[data-guild-toolbar]");
+  var cards = Array.prototype.slice.call(document.querySelectorAll("[data-guild-card]"));
+  if (!toolbar || !cards.length) {
+    return;
+  }
+  var search = toolbar.querySelector("[data-guild-filter-search]");
+  var buttons = Array.prototype.slice.call(toolbar.querySelectorAll("[data-guild-filter]"));
+  var empty = document.querySelector("[data-guild-filter-empty]");
+  var mode = "all";
+
+  function update() {
+    var needle = search ? search.value.trim().toLowerCase() : "";
+    var shown = 0;
+    cards.forEach(function (card) {
+      var name = (card.getAttribute("data-name") || "") + " " + card.textContent.toLowerCase();
+      var present = card.getAttribute("data-present") === "1";
+      var matchName = !needle || name.indexOf(needle) !== -1;
+      var matchMode = mode === "all" || (mode === "present" && present) || (mode === "absent" && !present);
+      var visible = matchName && matchMode;
+      card.hidden = !visible;
+      if (visible) {
+        shown += 1;
+      }
+    });
+    if (empty) {
+      empty.hidden = shown !== 0;
+    }
+  }
+
+  if (search) {
+    search.addEventListener("input", update);
+  }
+  buttons.forEach(function (button) {
+    button.addEventListener("click", function () {
+      mode = button.getAttribute("data-guild-filter") || "all";
+      buttons.forEach(function (other) {
+        var active = other === button;
+        other.classList.toggle("active", active);
+        other.setAttribute("aria-pressed", active ? "true" : "false");
+      });
+      update();
+    });
+  });
+  update();
 })();
 
 // 誤操作防止の確認ダイアログと、ウェルカムのライブプレビュー（外部ライブラリなし）
@@ -127,18 +228,24 @@
   update();
 })();
 
-// 未保存の変更があるときの離脱警告と、送信ボタンの二重押し防止
+// 未保存の変更の表示と離脱警告、送信ボタンの二重押し防止。
 (function () {
   "use strict";
 
-  document.querySelectorAll("form[data-confirm]").forEach(function (form) {
+  document.querySelectorAll("form[data-dirty-form]").forEach(function (form) {
     var dirty = false;
-    form.addEventListener("input", function () {
+    var indicator = form.querySelector("[data-dirty-indicator]");
+    function markDirty() {
+      if (dirty) {
+        return;
+      }
       dirty = true;
-    });
-    form.addEventListener("change", function () {
-      dirty = true;
-    });
+      if (indicator) {
+        indicator.hidden = false;
+      }
+    }
+    form.addEventListener("input", markDirty);
+    form.addEventListener("change", markDirty);
     form.addEventListener("submit", function (event) {
       if (event.defaultPrevented) {
         // 確認ダイアログで取り消された場合は送信状態にしない。
@@ -155,6 +262,9 @@
         button.textContent = "保存しています…";
       }
       dirty = false;
+      if (indicator) {
+        indicator.hidden = true;
+      }
     });
     window.addEventListener("beforeunload", function (event) {
       if (dirty) {

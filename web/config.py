@@ -2,15 +2,11 @@
 
 from __future__ import annotations
 
-import logging
-import secrets
 from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import urlparse
 
 from config.settings import Settings, derive_dashboard_url
-
-logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True, slots=True)
@@ -57,15 +53,6 @@ class WebSettings:
     def public_is_https(self) -> bool:
         """公開 URL が https か（`Secure` Cookie を付けてよいか）。"""
         return urlparse(self.public_base_url()).scheme == "https"
-
-    def resolved_session_secret(self) -> str:
-        """セッション署名鍵。未設定なら起動ごとのランダム鍵を作る（再起動でログアウトされる）。"""
-        if self.session_secret:
-            return self.session_secret
-        logger.warning(
-            "SESSION_SECRET が未設定です。起動ごとの一時的な鍵を使います（再起動するとログインし直しになります）。"
-        )
-        return secrets.token_urlsafe(48)
 
     @classmethod
     def from_settings(cls, settings: Settings) -> WebSettings:

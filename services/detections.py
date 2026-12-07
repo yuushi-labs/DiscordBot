@@ -107,11 +107,18 @@ async def release_and_reset_heat(
     return True
 
 
-async def recent(db: Database, guild_id: int, *, limit: int = 20) -> list[Detection]:
-    cursor = await db.conn.execute(
-        "SELECT * FROM detections WHERE guild_id = ? ORDER BY created_at DESC, id DESC LIMIT ?",
-        (guild_id, limit),
-    )
+async def recent(db: Database, guild_id: int, *, limit: int = 20, query: str | None = None) -> list[Detection]:
+    """新しい順に検知を返す。`query` を渡すとルール・処置・ユーザー ID で絞り込む。"""
+    sql = "SELECT * FROM detections WHERE guild_id = ?"
+    params: list = [guild_id]
+    text = (query or "").strip()
+    if text:
+        like = f"%{text}%"
+        sql += " AND (rule LIKE ? OR action LIKE ? OR CAST(user_id AS TEXT) LIKE ? OR CAST(channel_id AS TEXT) LIKE ?)"
+        params.extend([like, like, like, like])
+    sql += " ORDER BY created_at DESC, id DESC LIMIT ?"
+    params.append(limit)
+    cursor = await db.conn.execute(sql, tuple(params))
     rows = await cursor.fetchall()
     await cursor.close()
     return [_row(row) for row in rows]

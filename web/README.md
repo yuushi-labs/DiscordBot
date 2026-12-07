@@ -40,20 +40,25 @@ DB のパスは `DB_PATH`（既定 `data/discordbot.db`）。`create_app` は環
 | `DISCORD_REDIRECT_URI` | 空 | 例: `http://127.0.0.1:8080/auth/callback`（Discord Developer Portal の Redirects に同じ値を登録） |
 | `WEB_PUBLIC_URL` | 空 | リバースプロキシ配下の公開 URL（例: `https://bot.tkit.fyi`）。Cookie の `Secure` 判定と `/dashboard` の案内に使う。未設定なら `DISCORD_REDIRECT_URI` のオリジンを使う |
 | `WEB_FORWARDED_ALLOW_IPS` | `127.0.0.1,::1` | `X-Forwarded-*` を信頼する接続元（uvicorn の `forwarded_allow_ips`）。Cloudflare Tunnel は `::1` から来ることがある |
-| `SESSION_SECRET` | 空 | セッション Cookie の署名鍵。未設定なら起動ごとにランダム生成（再起動でログアウト） |
+| `SESSION_SECRET` | 空 | セッション Cookie（`session_id`）の署名鍵。未設定でも、一度だけ生成した鍵を DB（`app_meta`）に保存して再起動後もログインを維持する（明示設定を推奨） |
 | `DASHBOARD_DEV_TOKEN` | 空 | 開発用ログインのトークン。**空なら開発ログインは無効** |
 
 ### 表示テーマ（ダークモード）
 
-- OS の設定（`prefers-color-scheme`）に追従し、右上（ログイン画面はカード右下）のボタンでライト / ダークを切り替えられる。選択は `localStorage`（`pickle-theme`）に保存し、`<head>` の小さなスクリプトで描画前に適用するので白いフラッシュが出ない。
-- 配色は `web/static/style.css` の CSS 変数（`--bg` / `--surface` / `--ink` / `--alert-*-bg` など）に集約している。新しい色を足すときは変数経由にすること（ダークで崩れる）。
+- 右上のセレクト（ログイン画面はカード右下）で **「端末に合わせる」／「ダーク」／「ライト」** を選べる。未選択（端末に合わせる）では OS の `prefers-color-scheme` にそのまま追従し、端末側の切り替えにも即座に反応する。
+- 選んだテーマは `localStorage`（`pickle-theme`）に保存し、`<head>` の小さなスクリプトで描画前に適用するので白いフラッシュが出ない。`<meta name="theme-color">` も現在の背景色に合わせて更新する。
+- 配色は `web/static/style.css` の CSS 変数（`--bg` / `--surface` / `--ink` / `--on-accent` / `--alert-*-bg` など）に集約している。**直書きの色を足さない**こと（ダークで白浮き・視認性低下の原因になる）。
+- CSS / JS は内容ハッシュ付き（`/static/style.css?v=<12桁>`）で読み込む。静的ファイルは `max-age` 付きで配信されるため、内容を変えたときに古い CSS がブラウザや CDN に残らないようにしている（`web.app.asset_version()`）。
 
 ## 認証（Discord OAuth2）
 
 1. `/login` の「Discord でログイン」→ `/auth/login` が `state` を発行し、`https://discord.com/oauth2/authorize`（scope: `identify guilds`）へリダイレクト。
 2. `/auth/callback` で `state`（Cookie と照合）を検証 → コードをトークンに交換 → `/users/@me` と `/users/@me/guilds` を取得。
 3. `ADMINISTRATOR`（`0x8`）または `MANAGE_GUILD`（`0x20`）、またはオーナーのギルドだけをセッションに残す。
-4. HMAC-SHA256 で署名した HttpOnly / SameSite=Lax の Cookie（12 時間）に保存する。改ざん・期限切れは無効。
+4. **セッション本体は SQLite の `web_sessions`**（`services/sessions.py`）に保存し、ブラウザには `s2.<session_id>.<HMAC-SHA256>`（約 90 バイト）の HttpOnly / SameSite=Lax の Cookie（12 時間）だけを持たせる。改ざん・期限切れ・旧形式は無効。
+5. ログインユーザーが **管理サーバーを 200 件持っていても Cookie のサイズは変わらない**（以前の「セッションを Cookie に詰める」方式では 4KB を超えてブラウザに捨てられ、承認後 `/login` へ戻されていた）。
+6. `/auth/logout` は Cookie を消すだけでなく、DB のセッション行も削除する。期限切れセッションは起動時とログイン時に掃除する。
+7. ログイン後に参加サーバーが増減したら、権限確認（60 秒キャッシュ）のタイミングでセッションのギルド一覧も更新する（再ログイン不要）。
 
 ### リバースプロキシ配下でのログイン（Cookie の扱い）
 
@@ -63,7 +68,7 @@ Cloudflare Tunnel など HTTPS 終端が前段にある構成で「承認後に 
 - **`Secure` は公開 URL 基準**: `WEB_PUBLIC_URL`（無ければ `DISCORD_REDIRECT_URI` のオリジン）が https なら、リクエストのスキームに関係なく Cookie に `Secure` を付ける。
 - **state Cookie は https で `SameSite=None; Secure`**: Discord から戻る遷移で確実に送られるようにする（http のローカル確認では `Lax`）。セッション Cookie は `SameSite=Lax`。
 - **失敗理由を分けて返す**: コールバックは `/login?error=...` で理由を返し、`journalctl` にも `host` / `scheme` / `x-forwarded-proto` / state Cookie の有無を残す。`state_missing`（Cookie が届かない）/ `state_mismatch`（不一致）/ `token_exchange`（コード交換失敗。Redirects の不一致が多い）/ `discord_profile`（ユーザー・ギルド取得失敗）。
-- **Cookie サイズを記録**: セッション Cookie が 3800 バイトを超えたら警告ログを出す（ブラウザは約 4KB を超える Cookie を黙って捨てる）。ギルド一覧は `trimmed_guilds` で 3000 バイトまでに切り詰めている。
+- **Cookie サイズは固定**: セッションを Cookie に詰めないため、ギルド数に関係なく約 90 バイト。OAuth 承認後 `/login` へ戻る原因（Cookie 4KB 超過）はこの方式で解消した。
 
 ### 開発用ログイン
 
@@ -76,25 +81,27 @@ Cloudflare Tunnel など HTTPS 終端が前段にある構成で「承認後に 
 - 未ログインの画面は `/login` へ **302**、API は **401**。
 - 変更系（POST / PUT）はセッションごとの `csrf` トークンをフォーム（`csrf`）またはヘッダ（`X-CSRF-Token`）で要求する。API 利用時は `GET /api/me` の `csrf` を使う。
 - 秘密情報（`DISCORD_TOKEN` / `DISCORD_CLIENT_SECRET` / `SESSION_SECRET`）は画面・API・テンプレートのどこにも出さない。
+- Discord のアクセストークンはセッション本体として `web_sessions` に保存する（ブラウザの Cookie には出さない）。DB ファイル（`data/`）は Git 管理外にし、OS のファイル権限で保護する。
 
 ## 画面
 
 | パス | 内容 |
 | --- | --- |
-| `/` | 概要。操作できるギルドごとに、7 日間の検知・誤検知解除・処罰・チケット・抽選・コマンド実行をカード表示。Bot の稼働状態・レイテンシ・稼働時間も表示。**Bot 未導入のギルドには「Bot をサーバーに招待する」ボタン**（`DISCORD_CLIENT_ID` から組み立てた OAuth2 招待 URL。管理者権限は要求しない） |
-| `/guilds/{id}/settings` | 管理・荒らし対策設定。プリセット（ゆるめ / 標準 / 厳格）、ドライラン、ログチャンネル、隔離ロール、管理者/Mod ロール、除外ロール、**一般コマンドの返信を実行者だけに表示（ephemeral）**、Heat のしきい値・配点・減衰。保存前に確認ダイアログ、保存後は監査ログに記録 |
+| `/` | 概要。**サーバーアイコン付き**のカードで、名前検索と「導入済み / 未導入」フィルタ、設定・統計・ログへのクイック導線。7 日間の検知・誤検知解除・処罰・チケット・抽選・コマンド実行、Bot の稼働状態・レイテンシ・稼働時間。**Bot 未導入のギルドには「Bot をサーバーに招待する」ボタン**（`DISCORD_CLIENT_ID` から組み立てた OAuth2 招待 URL。管理者権限は要求しない） |
+| `/guilds/{id}/settings` | 管理・荒らし対策設定。**用語の説明（折りたたみ）**、プリセット（ゆるめ / 標準 / 厳格）、ドライラン、ログチャンネル、隔離ロール、管理者/Mod ロール、除外ロール、**一般コマンドの返信を実行者だけに表示（ephemeral）**、Heat のしきい値・配点・減衰。**未保存の変更を表示**し、保存前に確認ダイアログ、保存後は監査ログに記録 |
 | `/guilds/{id}/welcome` | 入退室メッセージ・Embed タイトル/カラー・自動ロール。入力に合わせて Discord 風の**ライブプレビュー**を更新（サーバー側 `POST /api/guilds/{id}/welcome/preview` も同じ組み立てを使う） |
-| `/guilds/{id}/analytics` | 統計。日別の検知（誤検知解除を重ねた棒グラフ）、処罰内訳、検知ルール、チケット（状態・担当者別）、便利機能の利用状況、よく使うコマンドと成功率、レイテンシ。期間は 7 / 14 / 30 / 90 日 |
-| `/guilds/{id}/logs` | 検知ログ（**その場で「誤検知として解除」**、残留 Heat もリセット）、処罰履歴、チケット担当者別、ダッシュボードからの設定変更履歴 |
+| `/guilds/{id}/analytics` | 統計。期間は **7 / 30 / 90 日**のセグメントで切替。**誤検知解除率・コマンド成功率・チケット終了率の比率バー**、日別の検知（誤検知解除を重ねた棒グラフ）、処罰内訳、検知ルール、チケット（状態・担当者別）、便利機能の利用状況、よく使うコマンドと成功率、レイテンシ |
+| `/guilds/{id}/logs` | **キーワード検索（ルール・ユーザー ID・処置・理由・監査内容）と種別フィルタ（すべて / 検知 / 処罰 / 設定変更）**、検知ログ（**その場で「誤検知として解除」**、残留 Heat もリセット）、処罰履歴、チケット担当者別、ダッシュボードからの設定変更履歴 |
 
 ### 設定画面の UX（人気 Bot の口コミを踏まえた点）
 
-- **ギルド切り替えチップは今開いているタブを保つ**（統計を見ているときに別サーバーへ移っても統計のまま。`/guilds/{id}/analytics` など）。
+- **サーバー切り替えは上部の折りたたみ＋名前検索**。管理サーバーが多くても画面上部がチップで埋まらず、今開いているタブ（設定 / ウェルカム / 統計 / ログ）を保ったまま移動できる。
+- **概要はサーバー名検索と導入状態フィルタ**で目的のサーバーをすぐ絞れる。
 - **プリセットは説明つきのカード**で選ぶ（「標準は何が変わるか」がその場で分かる）。
 - **ドライランを先に使う**導線を明記（Wick の「誤検知が怖い」「設定が複雑」という不満への対策）。
 - **保存前の確認ダイアログ**と、**送信ボタンの二重押し防止**、**未保存のまま離脱しようとしたときの警告**。
 - 入力はサーバー側でも Bot と同じ検証（Heat しきい値の昇順・非負など）を通し、**ダッシュボードが受け付けた値は Bot がそのまま使える**。
-- スマホ幅ではカードが 1 列になり、表は横スクロール、操作ボタンは 42px 以上を確保。
+- スマホ幅（360px 前後）ではカードが 1 列になり、表は横スクロール、操作ボタンは 42px 以上を確保。長いサーバー名・ユーザー名は省略表示し、横スクロールが出ないようにしている。
 
 ### チケットの会話ログ（Transcript）について
 
@@ -122,12 +129,14 @@ Cloudflare Tunnel など HTTPS 終端が前段にある構成で「承認後に 
 
 ```
 web/
-├── app.py            # FastAPI アプリ（create_app / ルート / 認証・認可 / CSRF）
-├── auth.py           # Discord OAuth2 クライアント・署名付きセッション
+├── app.py            # FastAPI アプリ（create_app / ルート / 認証・認可 / CSRF / asset_version）
+├── auth.py           # Discord OAuth2 クライアント・session_id の署名 / ギルド権限フィルタ
 ├── config.py         # WebSettings（環境変数・Settings からの変換）
 ├── templates/        # base / login / overview / settings / welcome / analytics / logs
-├── static/           # style.css（レスポンシブ）/ app.js（確認・未保存警告・ライブプレビュー）
+├── static/           # style.css（レスポンシブ・ダーク対応）/ app.js（テーマ・検索・確認・未保存警告・プレビュー）
 └── README.md
+
+セッション本体の保存は [`services/sessions.py`](../services/sessions.py)（`web_sessions` / `app_meta`）。
 ```
 
 - DB は `services/Database` を lifespan で開き、Bot とは別接続（WAL）で共有する。
@@ -144,7 +153,12 @@ OAuth2 のクライアントは `create_app(oauth_client=...)` で差し替え�
 
 - 未認証の画面 302 / API 401
 - OAuth2 のログイン → セッション Cookie → 操作可能ギルドだけが残る
-- ギルド切り替えチップが現在のタブ（設定 / ウェルカム / 統計 / ログ）を保つ
+- **200 ギルドでも Cookie が 300 バイト未満でログインが完走する**（サーバーサイドセッション）
+- **ログアウトで DB のセッションも消える** / 期限切れは無視・掃除される / `SESSION_SECRET` 未設定でも再起動後に同じ Cookie が使える
+- サーバー切り替え（折りたたみ＋検索）が現在のタブ（設定 / ウェルカム / 統計 / ログ）を保つ
+- 概要のサーバー検索・導入フィルタ・アイコン URL（アニメーションは gif）
+- ログのキーワード検索と種別フィルタ
+- 設定の用語集・未保存表示、統計の期間セグメントと比率バー
 - Bot 未導入ギルドの招待 URL（Client ID・ギルド指定・管理者権限を要求しないこと）
 - 権限のないギルドは 403
 - CSRF なしの更新は 403、ありは成功して監査ログに残る
@@ -155,14 +169,15 @@ OAuth2 のクライアントは `create_app(oauth_client=...)` で差し替え�
 - プロキシ配下（`X-Forwarded-Proto: https` / `base_url=https://…`）でのログイン完走と Cookie 属性（`Secure` / `SameSite`）
 - コールバックの失敗理由ごとのエラーコード（`state_missing` / `state_mismatch` / `token_exchange` / `discord_profile`）
 - 一般コマンドの ephemeral 設定の保存（フォーム / API）
-- ダークモードの初期適用スクリプトとテーマ切替ボタンの出力
+- ダークモードの初期適用スクリプト・3 択テーマ・`theme-color` の出力、CSS / JS の `?v=`（内容ハッシュ）
 - 開発用ログインが既定で無効 / 明示時だけ有効
 - `WEB_ENABLED` の既定 true、`main.py` の同時起動設定
 
 ## 本番運用の注意
 
 - `127.0.0.1` のまま、SSH トンネルかリバースプロキシ（HTTPS）経由で開く。直接インターネットへ公開しない。
-- `SESSION_SECRET` を設定してセッションを再起動後も維持する。
+- `SESSION_SECRET` を設定する（未設定でも DB に保存した鍵で再起動後も維持するが、明示すると鍵の管理がしやすい）。
+- セッションは `web_sessions` テーブルに保存される。`data/` の DB をバックアップすればログイン状態も復元できるが、漏えい時は `DELETE FROM web_sessions` で全セッションを無効化できる。
 - `WEB_PUBLIC_URL`（例: `https://bot.tkit.fyi`）を設定する。未設定でも `DISCORD_REDIRECT_URI` のオリジンから導出するが、明示すると Cookie の `Secure` 判定と `/dashboard` の案内が確実になる。
 - Discord Developer Portal の OAuth2 → Redirects に `DISCORD_REDIRECT_URI` と完全一致する URL を登録する。
 - ログチャンネル（Transcript の送信先）はスタッフ限定にする。

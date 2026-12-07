@@ -5,21 +5,31 @@
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <meta name="robots" content="noindex, nofollow" />
     <meta name="color-scheme" content="light dark" />
+    <meta name="theme-color" content="#f5f2ec" data-theme-color />
     <title>ログイン · DiscordBot ダッシュボード</title>
     <script>
       // 保存済みのテーマを描画前に適用する（読み込み時の白いフラッシュを防ぐ）。
       (function () {
+        var root = document.documentElement;
+        var saved = null;
         try {
-          var saved = localStorage.getItem("pickle-theme");
-          if (saved === "dark" || saved === "light") {
-            document.documentElement.setAttribute("data-theme", saved);
-          }
+          saved = localStorage.getItem("pickle-theme");
         } catch (error) {
-          /* localStorage が使えない環境では OS 設定に従う */
+          saved = null;
+        }
+        if (saved === "dark" || saved === "light") {
+          root.setAttribute("data-theme", saved);
+        }
+        var meta = document.querySelector('meta[data-theme-color]');
+        var dark =
+          saved === "dark" ||
+          (saved !== "light" && window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches);
+        if (meta) {
+          meta.setAttribute("content", dark ? "#17140f" : "#f5f2ec");
         }
       })();
     </script>
-    <link rel="stylesheet" href="/static/style.css" />
+    <link rel="stylesheet" href="/static/style.css?v={{ asset_version }}" />
   </head>
   <body class="login-body">
     <main class="login-card">
@@ -63,12 +73,16 @@
       {% endif %}
 
       <div class="login-theme">
-        <button class="theme-toggle" type="button" data-theme-toggle aria-label="画面の明るさ（テーマ）を切り替え">
-          <span data-theme-toggle-icon aria-hidden="true">🌙</span>
-          <span data-theme-toggle-label>ダーク</span>
-        </button>
+        <label class="theme-picker">
+          <span class="visually-hidden">画面のテーマ</span>
+          <select data-theme-select aria-label="画面のテーマ（端末に合わせる／ダーク／ライト）">
+            <option value="auto">端末に合わせる</option>
+            <option value="dark">ダーク</option>
+            <option value="light">ライト</option>
+          </select>
+        </label>
       </div>
     </main>
-    <script src="/static/app.js" defer></script>
+    <script src="/static/app.js?v={{ asset_version }}" defer></script>
   </body>
 </html>

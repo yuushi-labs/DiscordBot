@@ -307,7 +307,7 @@
 | `/ticket add` | ハイブリッド | `manage_channels`＋Bot 権限 | このチケットにメンバーを追加 | `member` |
 | `/ticket remove` | ハイブリッド | `manage_channels`＋Bot 権限 | このチケットからメンバーを外す（個別の閲覧権限を削除） | `member` |
 | `/ticket unclaim` | ハイブリッド | 担当者本人 or スタッフ | このチケットの担当を外す | なし |
-| `/ticket close` | ハイブリッド | 作成者 or `manage_channels` | 確認 Button 付きでチケットを閉じる | なし |
+| `/ticket close` | ハイブリッド | 作成者 or スタッフ（`manage_channels` or 設定済み管理者/Mod ロール） | 確認 Button 付きでチケットを閉じる（ボタンと同じ判定） | なし |
 | `/ticket status` | ハイブリッド | `manage_channels` | 開いているチケット数を表示 | なし |
 
 ### 永続 View

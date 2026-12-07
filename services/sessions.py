@@ -1,0 +1,214 @@
+"""Web ダッシュボードのサーバーサイドセッション（SQLite）。
+
+以前はセッション本体（ギルド一覧・アクセストークン・CSRF）を 1 つの Cookie に
+JSON → Base64url → 署名して詰めていた。管理サーバーが多いユーザーでは
+Cookie がブラウザの 1 件あたり上限（約 4KB）を超え、`Set-Cookie` がエラーなしで
+捨てられて OAuth 承認後も `/login` に戻されていた。
+
+ここではセッション本体を DB に保存し、ブラウザの Cookie には
+短い `session_id`（署名付き）だけを持たせる。Cookie のサイズは
+管理サーバーの数に関係なく常に約 100 バイトになる。
+"""
+
+from __future__ import annotations
+
+import json
+import secrets
+import time
+from dataclasses import dataclass, field
+from datetime import UTC, datetime
+from typing import Any
+
+import aiosqlite
+
+from services.database import Database
+
+# セッションの既定の有効期間（12 時間）。
+SESSION_TTL_SECONDS = 60 * 60 * 12
+# アプリ全体で共有する設定（`SESSION_SECRET` 未設定時の署名鍵など）を入れるキー。
+META_SESSION_SECRET = "session_secret"
+
+
+@dataclass(slots=True)
+class StoredSession:
+    """DB に保存されたセッション本体。"""
+
+    session_id: str
+    user_id: str
+    name: str
+    avatar: str | None = None
+    guilds: list[dict[str, Any]] = field(default_factory=list)
+    access_token: str | None = None
+    csrf: str = ""
+    dev: bool = False
+    created_at: int = 0
+    expires_at: int = 0
+
+    def expired(self, now: int | None = None) -> bool:
+        return int(self.expires_at) <= int(now if now is not None else time.time())
+
+
+def _loads(value: str | None, default: Any) -> Any:
+    if not value:
+        return default
+    try:
+        return json.loads(value)
+    except (TypeError, ValueError):
+        return default
+
+
+def _row(row: aiosqlite.Row) -> StoredSession:
+    guilds = _loads(row["guilds_json"], [])
+    return StoredSession(
+        session_id=str(row["session_id"]),
+        user_id=str(row["user_id"]),
+        name=str(row["name"]),
+        avatar=row["avatar"],
+        guilds=[guild for guild in guilds if isinstance(guild, dict)] if isinstance(guilds, list) else [],
+        access_token=row["access_token"],
+        csrf=str(row["csrf"] or ""),
+        dev=bool(row["dev"]),
+        created_at=int(row["created_at"]),
+        expires_at=int(row["expires_at"]),
+    )
+
+
+async def create(
+    db: Database,
+    session_id: str,
+    *,
+    user_id: str,
+    name: str,
+    csrf: str,
+    guilds: list[dict[str, Any]] | None = None,
+    avatar: str | None = None,
+    access_token: str | None = None,
+    dev: bool = False,
+    ttl_seconds: int = SESSION_TTL_SECONDS,
+    now: int | None = None,
+) -> StoredSession:
+    """セッションを 1 件保存する（同じ `session_id` は置き換える）。"""
+    created = int(now if now is not None else time.time())
+    stored = StoredSession(
+        session_id=session_id,
+        user_id=str(user_id),
+        name=str(name)[:200] or "Discord ユーザー",
+        avatar=avatar,
+        guilds=list(guilds or []),
+        access_token=access_token,
+        csrf=csrf,
+        dev=bool(dev),
+        created_at=created,
+        expires_at=created + max(1, int(ttl_seconds)),
+    )
+    async with db.transaction() as conn:
+        await conn.execute(
+            """
+            INSERT INTO web_sessions
+                (session_id, user_id, name, avatar, guilds_json, access_token, csrf, dev, created_at, expires_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(session_id) DO UPDATE SET
+                user_id = excluded.user_id,
+                name = excluded.name,
+                avatar = excluded.avatar,
+                guilds_json = excluded.guilds_json,
+                access_token = excluded.access_token,
+                csrf = excluded.csrf,
+                dev = excluded.dev,
+                created_at = excluded.created_at,
+                expires_at = excluded.expires_at
+            """,
+            (
+                stored.session_id,
+                stored.user_id,
+                stored.name,
+                stored.avatar,
+                json.dumps(stored.guilds, separators=(",", ":"), ensure_ascii=False),
+                stored.access_token,
+                stored.csrf,
+                int(stored.dev),
+                stored.created_at,
+                stored.expires_at,
+            ),
+        )
+    return stored
+
+
+async def get(db: Database, session_id: str, *, now: int | None = None) -> StoredSession | None:
+    """セッションを読み出す（見つからない・期限切れは `None`）。"""
+    if not session_id:
+        return None
+    cursor = await db.conn.execute("SELECT * FROM web_sessions WHERE session_id = ?", (session_id,))
+    row = await cursor.fetchone()
+    await cursor.close()
+    if row is None:
+        return None
+    stored = _row(row)
+    if stored.expired(now):
+        return None
+    return stored
+
+
+async def delete(db: Database, session_id: str) -> bool:
+    """セッションを削除する（ログアウト）。"""
+    if not session_id:
+        return False
+    async with db.transaction() as conn:
+        cursor = await conn.execute("DELETE FROM web_sessions WHERE session_id = ?", (session_id,))
+    return cursor.rowcount > 0
+
+
+async def update_guilds(db: Database, session_id: str, guilds: list[dict[str, Any]]) -> bool:
+    """セッションに保存したギルド一覧を更新する（ログイン後に参加サーバーが増えたとき）。"""
+    if not session_id:
+        return False
+    async with db.transaction() as conn:
+        cursor = await conn.execute(
+            "UPDATE web_sessions SET guilds_json = ? WHERE session_id = ?",
+            (json.dumps(list(guilds), separators=(",", ":"), ensure_ascii=False), session_id),
+        )
+    return cursor.rowcount > 0
+
+
+async def delete_user_sessions(db: Database, user_id: str) -> int:
+    """指定ユーザーのセッションをすべて削除する（権限変更時の強制ログアウトなど）。"""
+    async with db.transaction() as conn:
+        cursor = await conn.execute("DELETE FROM web_sessions WHERE user_id = ?", (str(user_id),))
+    return cursor.rowcount
+
+
+async def cleanup(db: Database, *, now: int | None = None) -> int:
+    """期限切れセッションを削除して件数を返す（起動時とログイン時に呼ぶ）。"""
+    async with db.transaction() as conn:
+        cursor = await conn.execute("DELETE FROM web_sessions WHERE expires_at <= ?", (int(now or time.time()),))
+    return cursor.rowcount
+
+
+async def resolve_secret(db: Database, configured: str) -> str:
+    """セッション Cookie の署名鍵を決める。
+
+    `SESSION_SECRET` が設定されていればそれを使う。未設定でも、再起動のたびに
+    鍵が変わって既存セッションが全部無効になるのを避けるため、DB に一度だけ
+    生成した鍵を保存して以後はそれを使う（Cookie の署名検証だけに使う値で、
+    画面・API には出さない）。
+    """
+    if configured:
+        return configured
+    cursor = await db.conn.execute("SELECT value FROM app_meta WHERE key = ?", (META_SESSION_SECRET,))
+    row = await cursor.fetchone()
+    await cursor.close()
+    if row is not None and row["value"]:
+        return str(row["value"])
+    generated = secrets.token_urlsafe(48)
+    async with db.transaction() as conn:
+        await conn.execute(
+            """
+            INSERT INTO app_meta (key, value, updated_at) VALUES (?, ?, ?)
+            ON CONFLICT(key) DO NOTHING
+            """,
+            (META_SESSION_SECRET, generated, datetime.now(UTC).isoformat()),
+        )
+    cursor = await db.conn.execute("SELECT value FROM app_meta WHERE key = ?", (META_SESSION_SECRET,))
+    row = await cursor.fetchone()
+    await cursor.close()
+    return str(row["value"]) if row is not None and row["value"] else generated

@@ -172,6 +172,8 @@ async def install_requirements(
     try:
         raw_out, raw_err = await asyncio.wait_for(process.communicate(), timeout=timeout)
     except TimeoutError:
+        # 残した pip が後から書き込まないよう、プロセスを終了させる。
+        process.kill()
         return InstallResult(
             ok=False, summary="pip install がタイムアウトしました", detail=f"{timeout:.0f} 秒以内に終わりませんでした。"
         )

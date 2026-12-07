@@ -420,6 +420,8 @@ class Giveaway(commands.Cog):
         except ValueError as error:
             await ctx.reply(embed=error_embed("開始できません", str(error)), mention_author=False)
             return
+        # 投稿・DB 登録・再描画で 3 秒を超えることがあるため、先に応答を保留する。
+        await ctx.defer()
         target = channel or ctx.channel
         if not isinstance(target, discord.TextChannel):
             await ctx.reply(
@@ -501,6 +503,8 @@ class Giveaway(commands.Cog):
         if giveaway.ended:
             await ctx.reply(embed=warning_embed("すでに終了しています"), mention_author=False)
             return
+        # 締切・メッセージ更新・当選者 DM で 3 秒を超えるため、先に応答を保留する。
+        await ctx.defer()
         result = await self._finish(target_id, announce=True)
         winners = result[0] if result else []
         await ctx.reply(
@@ -543,6 +547,7 @@ class Giveaway(commands.Cog):
                 embed=error_embed("操作できません", "このサーバーの抽選ではありません。"), mention_author=False
             )
             return
+        await ctx.defer()
         try:
             updated = await giveaway_service.update(
                 self.bot.db,
@@ -603,6 +608,7 @@ class Giveaway(commands.Cog):
                 mention_author=False,
             )
             return
+        await ctx.defer()
         winners = await giveaway_service.reroll(self.bot.db, target_id)
         if not winners:
             await ctx.reply(

@@ -299,8 +299,13 @@ class DiscordBot(commands.Bot):
         else:
             logger.info("コマンドエラー: %r", error)
         try:
-            if ctx.interaction is not None and ctx.interaction.response.is_done():
-                await ctx.send(embed=embed)
+            if ctx.interaction is not None:
+                # スラッシュ／ハイブリッド実行のエラーは、実行した本人だけに見せる
+                # （チャンネルに内部エラーを晒さない）。
+                if ctx.interaction.response.is_done():
+                    await ctx.interaction.followup.send(embed=embed, ephemeral=True)
+                else:
+                    await ctx.interaction.response.send_message(embed=embed, ephemeral=True)
             else:
                 await ctx.reply(embed=embed, mention_author=False)
         except discord.HTTPException:

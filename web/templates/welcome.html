@@ -12,7 +12,7 @@
 {% if error %}<p class="alert alert-warn">保存できませんでした: {{ error }}</p>{% endif %}
 
 <div class="split">
-  <form method="post" action="/guilds/{{ guild.id }}/welcome" class="stack" data-confirm="この内容でウェルカム設定を保存しますか？">
+  <form method="post" action="/guilds/{{ guild.id }}/welcome" class="stack" data-confirm="この内容でウェルカム設定を保存しますか？" data-dirty-form>
     <input type="hidden" name="csrf" value="{{ csrf }}" />
 
     <section class="card">
@@ -75,6 +75,7 @@
 
     <div class="sticky-actions">
       <button class="button button-primary" type="submit">この内容で保存する</button>
+      <span class="dirty-indicator" data-dirty-indicator hidden>● 未保存の変更があります</span>
     </div>
   </form>
 

@@ -13,7 +13,7 @@ from services import bot_bridge, command_stats, guild_settings, moderation
 from services import detections as detection_service
 from services.database import Database
 from web.app import create_app
-from web.auth import Session, load_session, manageable_guilds, sign_session
+from web.auth import load_session_id, manageable_guilds, new_session_id, sign_session_id
 from web.config import WebSettings
 
 GOOD_GUILD = 100
@@ -40,7 +40,7 @@ class FakeOAuth:
 
     async def fetch_guilds(self, token: str) -> list[dict]:
         return [
-            {"id": str(GOOD_GUILD), "name": "管理サーバー", "permissions": "8", "icon": None, "owner": False},
+            {"id": str(GOOD_GUILD), "name": "管理サーバー", "permissions": "8", "icon": "abc123", "owner": False},
             {"id": str(NO_PERMISSION_GUILD), "name": "権限なし", "permissions": "0", "icon": None, "owner": False},
             {"id": str(MANAGE_GUILD_ONLY), "name": "管理権限", "permissions": "32", "icon": None, "owner": False},
             {"id": "400", "name": "オーナー", "permissions": "0", "icon": None, "owner": True},
@@ -105,16 +105,20 @@ def login(client: TestClient) -> dict:
     return client.get("/api/me").json()
 
 
-def test_session_roundtrip_and_tamper_detection():
-    session = Session(user_id="1", name="テスト", guilds=[{"id": "100", "name": "サーバー"}], dev=False)
-    cookie = sign_session(session, "secret")
-    restored = load_session(cookie, "secret")
-    assert restored is not None
-    assert restored.user_id == "1"
-    assert restored.guilds[0]["id"] == "100"
-    assert restored.csrf
-    assert load_session(cookie, "other-secret") is None
-    assert load_session(cookie[:-2] + "xx", "secret") is None
+def test_session_cookie_carries_only_a_signed_short_id():
+    """Cookie にはセッション本体ではなく、署名付きの短い session_id だけを入れる。"""
+    session_id = new_session_id()
+    cookie = sign_session_id(session_id, "secret")
+    assert len(cookie) < 200
+    assert session_id not in cookie.split(".")[2]  # 署名部分は HMAC
+    assert load_session_id(cookie, "secret") == session_id
+    assert load_session_id(cookie, "other-secret") is None
+    assert load_session_id(cookie[:-2] + "xx", "secret") is None
+    # 旧形式（JSON を詰めた Cookie）は受け付けない。
+    assert load_session_id("eyJzdWIiOiIxIn0.signature", "secret") is None
+    assert load_session_id("s2..abc", "secret") is None
+    assert load_session_id(None, "secret") is None
+    assert load_session_id(cookie, "") is None
 
 
 def test_manageable_guilds_filter():
@@ -442,6 +446,22 @@ async def test_create_app_waits_for_ready_event(monkeypatch):
         async def close(self) -> None:
             connected.append("closed")
 
+        def transaction(self):
+            import contextlib
+
+            class FakeCursor:
+                rowcount = 0
+
+            class FakeConn:
+                async def execute(self, *args, **kwargs):
+                    return FakeCursor()
+
+            @contextlib.asynccontextmanager
+            async def empty():
+                yield FakeConn()
+
+            return empty()
+
     monkeypatch.setattr(web_app, "Database", FakeDatabase)
     ready = asyncio.Event()
     settings = type(
@@ -460,7 +480,6 @@ async def test_create_app_waits_for_ready_event(monkeypatch):
             "web_port": 0,
         },
     )()
-    settings.resolved_session_secret = lambda: settings.session_secret
     app_obj = web_app.create_app(settings=settings, ready_event=ready)
     context = app_obj.router.lifespan_context(app_obj)
     enter = asyncio.create_task(context.__aenter__())
@@ -560,10 +579,10 @@ def test_callback_reports_guild_fetch_failure(seeded):
         assert "error=discord_profile" in response.headers["location"]
 
 
-def test_session_cookie_stays_under_browser_limit(seeded):
-    """ギルドが多いアカウントでも、ブラウザが捨てるサイズ（約 4KB）を超えない。"""
+def test_session_cookie_stays_small_and_login_completes_with_many_guilds(seeded):
+    """ギルドが多くても Cookie は 300 バイト未満で、ログインが `/login` に戻らない。"""
     many = [
-        {"id": str(1000 + index), "name": f"サーバー{index}", "permissions": "8", "icon": None, "owner": False}
+        {"id": str(1000 + index), "name": f"サーバー{index:03d}", "permissions": "8", "icon": None, "owner": False}
         for index in range(200)
     ]
 
@@ -575,9 +594,19 @@ def test_session_cookie_stays_under_browser_limit(seeded):
     with TestClient(app) as client:
         start = client.get("/auth/login", follow_redirects=False)
         callback = client.get(f"/auth/callback?code=abc&state={_state_of(start)}", follow_redirects=False)
-    cookie = callback.headers["set-cookie"].split(";")[0]
-    value = cookie.split("=", 1)[1]
-    assert len(value) < 4096
+        value = callback.headers["set-cookie"].split(";")[0].split("=", 1)[1]
+        assert len(value) < 300
+        # アクセストークンはブラウザの Cookie に出さない（DB のセッションだけが持つ）。
+        assert "access-token" not in value
+        # Cookie がブラウザに保存され、トップがログイン画面へ戻されない。
+        page = client.get("/")
+        assert page.status_code == 200
+        assert "おかえりなさい" in page.text
+        me = client.get("/api/me").json()
+        assert len(me["guilds"]) == 200
+        # 管理サーバーが多くても、概要ページは検索と導入状態フィルタで探せる。
+        assert "data-guild-filter-search" in page.text
+        assert page.text.count('<article class="card guild-card"') == 200
 
 
 # --------------------------------------------------------------------------- #
@@ -622,7 +651,7 @@ def test_settings_api_updates_ephemeral_public_commands(seeded):
 # --------------------------------------------------------------------------- #
 # ダークモード
 # --------------------------------------------------------------------------- #
-def test_pages_include_theme_bootstrap_and_toggle(seeded):
+def test_pages_include_theme_bootstrap_and_three_way_theme_picker(seeded):
     app = create_app(settings=web_settings(seeded.parent), oauth_client=FakeOAuth())
     with TestClient(app) as client:
         login_page = client.get("/login")
@@ -631,8 +660,26 @@ def test_pages_include_theme_bootstrap_and_toggle(seeded):
     for page in (login_page, overview, settings_page):
         assert page.status_code == 200
         assert "pickle-theme" in page.text  # 描画前にテーマを適用するスクリプト
-        assert "data-theme-toggle" in page.text  # 画面の切り替えボタン
+        assert "data-theme-select" in page.text  # 3 択の切り替え
+        assert "端末に合わせる" in page.text
+        assert "data-theme-color" in page.text  # theme-color を動的に更新
     assert "prefers-color-scheme: dark" in client.get("/static/style.css").text
+    # 古い CSS がキャッシュに残らないよう、内容ハッシュ付きで読み込む。
+    assert "/static/style.css?v=" in overview.text
+    assert "/static/app.js?v=" in overview.text
+
+
+def test_static_asset_version_changes_with_content(tmp_path):
+    from web.app import asset_version
+
+    static = tmp_path / "static"
+    static.mkdir()
+    (static / "style.css").write_text("body{}", encoding="utf-8")
+    (static / "app.js").write_text("//v1", encoding="utf-8")
+    first = asset_version(static)
+    assert len(first) == 12
+    (static / "style.css").write_text("body{color:red}", encoding="utf-8")
+    assert asset_version(static) != first
 
 
 def test_web_server_trusts_proxy_headers(tmp_path):
@@ -662,3 +709,231 @@ def test_web_settings_derives_public_url(tmp_path):
     local = WebSettings(db_path=tmp_path / "x.db")
     assert local.public_base_url() == "http://127.0.0.1:8080"
     assert local.public_is_https() is False
+
+
+# --------------------------------------------------------------------------- #
+# サーバーサイドセッション（Cookie 4KB 超過の根本修正）
+# --------------------------------------------------------------------------- #
+def test_logout_deletes_server_side_session(seeded):
+    app = create_app(settings=web_settings(seeded.parent), oauth_client=FakeOAuth())
+    with TestClient(app) as client:
+        assert login(client)["user_id"] == "1"
+        cookie = client.cookies.get("pickle_dashboard")
+        assert cookie and len(cookie) < 300
+        client.get("/auth/logout", follow_redirects=False)
+        assert client.get("/api/me").status_code == 401
+
+    async def rows() -> int:
+        db = Database(seeded)
+        await db.connect()
+        try:
+            cursor = await db.conn.execute("SELECT COUNT(*) FROM web_sessions")
+            row = await cursor.fetchone()
+            await cursor.close()
+            return int(row[0])
+        finally:
+            await db.close()
+
+    assert asyncio.run(rows()) == 0
+
+
+def test_session_survives_restart_when_secret_is_not_configured(seeded):
+    """SESSION_SECRET 未設定でも、DB に保存した鍵で再起動後もセッションが使える。"""
+    first = create_app(settings=web_settings(seeded.parent, session_secret=""), oauth_client=FakeOAuth())
+    with TestClient(first) as client:
+        login(client)
+        cookie = client.cookies.get("pickle_dashboard")
+    assert cookie
+
+    second = create_app(settings=web_settings(seeded.parent, session_secret=""), oauth_client=FakeOAuth())
+    with TestClient(second) as client:
+        client.cookies.set("pickle_dashboard", cookie)
+        response = client.get("/api/me")
+        assert response.status_code == 200, response.text
+        assert response.json()["user_id"] == "1"
+
+
+async def test_expired_sessions_are_ignored_and_cleaned(tmp_path):
+    from services import sessions as session_store
+
+    database = Database(tmp_path / "sessions.db")
+    await database.connect()
+    try:
+        await session_store.create(
+            database,
+            "expired-id",
+            user_id="1",
+            name="期限切れ",
+            csrf="x",
+            ttl_seconds=10,
+            now=1,
+        )
+        assert await session_store.get(database, "expired-id") is None
+        assert await session_store.cleanup(database) == 1
+        assert await session_store.get(database, "expired-id") is None
+        assert await session_store.delete(database, "expired-id") is False
+    finally:
+        await database.close()
+
+
+async def test_session_store_keeps_guilds_and_token_out_of_cookie(tmp_path):
+    from services import sessions as session_store
+
+    database = Database(tmp_path / "sessions.db")
+    await database.connect()
+    try:
+        created = await session_store.create(
+            database,
+            "sid-1",
+            user_id="9",
+            name="テスト",
+            avatar="abc",
+            guilds=[{"id": "1", "name": "サーバー", "icon": "i"}],
+            access_token="secret-token",
+            csrf="csrf-value",
+        )
+        stored = await session_store.get(database, "sid-1")
+        assert stored is not None
+        assert stored.guilds == [{"id": "1", "name": "サーバー", "icon": "i"}]
+        assert stored.access_token == "secret-token"
+        assert created.expires_at > created.created_at
+        # 同じ ID で作り直すと置き換わる（重複しない）。
+        await session_store.create(
+            database,
+            "sid-1",
+            user_id="9",
+            name="更新後",
+            csrf="csrf-value",
+        )
+        again = await session_store.get(database, "sid-1")
+        assert again is not None and again.name == "更新後"
+    finally:
+        await database.close()
+
+
+def test_cdn_urls_for_guild_icons_and_avatars():
+    from web.app import avatar_url, guild_icon_url
+
+    assert guild_icon_url(100, "abc123") == "https://cdn.discordapp.com/icons/100/abc123.png?size=64"
+    # アニメーションアイコンは gif を要求する（png は 404 になる）。
+    assert guild_icon_url("100", "a_xyz") == "https://cdn.discordapp.com/icons/100/a_xyz.gif?size=64"
+    assert guild_icon_url(100, None) is None
+    assert guild_icon_url("not-a-number", "abc") is None
+    assert avatar_url("1", "av") == "https://cdn.discordapp.com/avatars/1/av.png?size=64"
+    assert avatar_url("", "av") is None
+
+
+def test_overview_shows_icons_and_filter_controls(seeded):
+    app = create_app(settings=web_settings(seeded.parent), oauth_client=FakeOAuth())
+    with TestClient(app) as client:
+        login(client)
+        page = client.get("/")
+    assert page.status_code == 200
+    assert "https://cdn.discordapp.com/icons/100/abc123.png?size=64" in page.text
+    assert 'data-guild-filter="present"' in page.text
+    assert 'data-guild-filter="absent"' in page.text
+    assert "data-guild-filter-search" in page.text
+    assert "data-guild-card" in page.text
+    assert 'href="/guilds/100/logs"' in page.text  # ログへのクイック導線
+
+
+def test_logs_keyword_search_and_kind_filter(seeded):
+    async def add_other() -> None:
+        db = Database(seeded)
+        await db.connect()
+        try:
+            await detection_service.record(
+                db,
+                guild_id=GOOD_GUILD,
+                user_id=88,
+                rule="mention_spam",
+                heat=3.0,
+                action="warn",
+                dry_run=False,
+            )
+        finally:
+            await db.close()
+
+    asyncio.run(add_other())
+    app = create_app(settings=web_settings(seeded.parent), oauth_client=FakeOAuth())
+    with TestClient(app) as client:
+        login(client)
+        found = client.get(f"/guilds/{GOOD_GUILD}/logs?q=mention_spam")
+        assert found.status_code == 200
+        assert "mention_spam" in found.text
+        assert "<code>77</code>" not in found.text  # 別の検知は出ない
+        empty = client.get(f"/guilds/{GOOD_GUILD}/logs?q=no-such-word")
+        assert "このキーワードに合う検知ログはありません" in empty.text
+        audit_only = client.get(f"/guilds/{GOOD_GUILD}/logs?kind=audit")
+        assert "ダッシュボードからの設定変更履歴" in audit_only.text
+        assert "検知ログ</h2>" not in audit_only.text
+
+
+def test_settings_page_explains_terms_and_marks_unsaved_changes(seeded):
+    app = create_app(settings=web_settings(seeded.parent), oauth_client=FakeOAuth())
+    with TestClient(app) as client:
+        login(client)
+        page = client.get(f"/guilds/{GOOD_GUILD}/settings")
+    assert "用語の説明" in page.text
+    assert "Heat（ヒート）" in page.text
+    assert "data-dirty-indicator" in page.text
+    assert "data-dirty-form" in page.text
+
+
+async def test_session_guild_list_can_be_refreshed(tmp_path):
+    """ログイン後に参加サーバーが増えたとき、DB のセッション一覧を更新できる。"""
+    from services import sessions as session_store
+
+    database = Database(tmp_path / "sessions.db")
+    await database.connect()
+    try:
+        await session_store.create(
+            database,
+            "sid-guilds",
+            user_id="1",
+            name="テスト",
+            csrf="x",
+            guilds=[{"id": "1", "name": "もとのサーバー"}],
+        )
+        assert await session_store.update_guilds(
+            database, "sid-guilds", [{"id": "1", "name": "もとのサーバー"}, {"id": "2", "name": "新しいサーバー"}]
+        )
+        stored = await session_store.get(database, "sid-guilds")
+        assert stored is not None
+        assert [guild["id"] for guild in stored.guilds] == ["1", "2"]
+        assert await session_store.update_guilds(database, "missing", []) is False
+    finally:
+        await database.close()
+
+
+def test_stale_guild_in_session_is_rejected_by_live_permissions(seeded):
+    """セッションに残っていても、現在の Discord 権限が無いサーバーは 403。"""
+    from services import sessions as session_store
+
+    settings = web_settings(seeded.parent)
+    app = create_app(settings=settings, oauth_client=FakeOAuth())
+    session_id = "stale-guild-session"
+    cookie_value = sign_session_id(session_id, settings.session_secret)
+
+    async def write_session() -> None:
+        database = Database(seeded)
+        await database.connect()
+        try:
+            await session_store.create(
+                database,
+                session_id,
+                user_id="1",
+                name="テスト",
+                csrf="csrf",
+                guilds=[{"id": "999", "name": "権限を失ったサーバー"}],
+                access_token="access-token",
+            )
+        finally:
+            await database.close()
+
+    asyncio.run(write_session())
+    with TestClient(app) as client:
+        client.cookies.set("pickle_dashboard", cookie_value)
+        response = client.get("/api/guilds/999/settings")
+        assert response.status_code == 403
+        assert client.get("/api/me").status_code == 200

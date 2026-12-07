@@ -15,7 +15,7 @@ from typing import Any
 
 import aiosqlite
 
-SCHEMA_VERSION = 8
+SCHEMA_VERSION = 9
 
 SCHEMA_V1 = """
 CREATE TABLE IF NOT EXISTS schema_version (
@@ -299,6 +299,37 @@ SCHEMA_V8 = """
 ALTER TABLE guild_settings ADD COLUMN ephemeral_public_commands INTEGER NOT NULL DEFAULT 0;
 """
 
+# v9: Web ダッシュボードのサーバーサイドセッション。
+#
+# 以前はセッション本体（ギルド一覧・アクセストークン・CSRF）を 1 つの Cookie に入れていたが、
+# 管理サーバーが多いユーザーでは Cookie がブラウザの上限（約 4KB）を超えて黙って捨てられ、
+# OAuth 承認後になぜか `/login` へ戻されていた。セッション本体は DB に置き、
+# Cookie には短い `session_id` だけを持たせる。
+SCHEMA_V9 = """
+CREATE TABLE IF NOT EXISTS web_sessions (
+    session_id   TEXT    PRIMARY KEY,
+    user_id      TEXT    NOT NULL,
+    name         TEXT    NOT NULL,
+    avatar       TEXT,
+    guilds_json  TEXT    NOT NULL DEFAULT '[]',
+    access_token TEXT,
+    csrf         TEXT    NOT NULL,
+    dev          INTEGER NOT NULL DEFAULT 0,
+    created_at   INTEGER NOT NULL,
+    expires_at   INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_web_sessions_expires
+    ON web_sessions (expires_at);
+CREATE INDEX IF NOT EXISTS idx_web_sessions_user
+    ON web_sessions (user_id);
+
+CREATE TABLE IF NOT EXISTS app_meta (
+    key        TEXT PRIMARY KEY,
+    value      TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+"""
+
 MIGRATIONS: tuple[tuple[int, str], ...] = (
     (1, SCHEMA_V1),
     (2, SCHEMA_V2),
@@ -308,6 +339,7 @@ MIGRATIONS: tuple[tuple[int, str], ...] = (
     (6, SCHEMA_V6),
     (7, SCHEMA_V7),
     (8, SCHEMA_V8),
+    (9, SCHEMA_V9),
 )
 
 

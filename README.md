@@ -17,7 +17,7 @@
 - **Cogs 構成の可視化** — どのファイルにどの機能があり、どのコマンドがどのファイルに属するかを [`cogs/README.md`](cogs/README.md) に常に明記する。
 - **レイヤー分離** — `cogs/` は Discord の UI（コマンド・View・Embed）だけ、判定・処置・設定・DB 操作は `services/` に分離し、Web ダッシュボードからも同じロジックを使う。
 - **セルフホストで全機能無制限** — 人気 Bot で有料枠になっているチケットの担当（Claim）・Transcript・Anti-Nuke・統計・Web ダッシュボードを、追加料金なしで使える。
-- **Web ダッシュボード同梱** — `python main.py` ひとつで Bot と管理画面が同時に起動。Discord OAuth2 でログインし、スマホからも設定・ログ・統計を操作できる。**ダークモード対応**（OS 設定に追従＋切替ボタン）で、`/dashboard` から URL を案内。
+- **Web ダッシュボード同梱** — `python main.py` ひとつで Bot と管理画面が同時に起動。Discord OAuth2 でログインし、スマホからも設定・ログ・統計を操作できる。セッションはサーバー側（SQLite）に保存し、Cookie には短い ID だけを持つため**管理サーバーが多くてもログインが失敗しない**。**ダークモード**は「端末に合わせる／ダーク／ライト」の 3 択（OS 設定に追従）で、`/dashboard` から URL を案内。
 - **一般コマンドの返信を実行者だけに** — `/setup` か Web の設定で ON にすると、`/help` `/userinfo` `/tag` `/remind` などの返信が実行した人にだけ見える（`.!` プレフィックスは Discord の仕様上、通常表示）。
 
 ## 動作環境
@@ -74,7 +74,7 @@ python main.py         # Bot と Web ダッシュボード（http://127.0.0.1:80
 
 ## ステータス
 
-第 1 弾（コア土台・オーナー Cog・`/setup` 日本語ウィザード・管理コマンド・Heat 式アンチスパム / JoinGate / `/panic` / Anti-Nuke）、第 2 弾（実用コマンド群）、第 3 弾（口コミを踏まえた UX 改良と Web ダッシュボード）、第 5 弾（OAuth 戻り修正・ダークモード・`/dashboard`・一般コマンドの ephemeral 設定・`/restart` `/update`）を実装済みです。
+第 1 弾（コア土台・オーナー Cog・`/setup` 日本語ウィザード・管理コマンド・Heat 式アンチスパム / JoinGate / `/panic` / Anti-Nuke）、第 2 弾（実用コマンド群）、第 3 弾（口コミを踏まえた UX 改良と Web ダッシュボード）、第 5 弾（OAuth 戻り修正・ダークモード・`/dashboard`・一般コマンドの ephemeral 設定・`/restart` `/update`）、第 6 弾（**サーバーサイドセッションによる OAuth 戻りの根本修正**・ダークモードのキャッシュ修正・ダッシュボード改善・全体バグ監査）を実装済みです。
 
 ### 第 3 弾: UX 改良のポイント
 
@@ -94,7 +94,7 @@ python main.py         # Bot と Web ダッシュボード（http://127.0.0.1:80
 
 ### Web ダッシュボード
 
-`python main.py` で Bot と同時に起動（`WEB_ENABLED=true` が既定）。Discord OAuth2 ログイン、操作可能ギルドだけの表示・403 制御、CSRF、設定変更の監査ログ、ウェルカムのライブプレビュー、**統計画面**（日別検知・誤検知解除・処罰内訳・チケット担当者別・コマンド成功率・稼働時間/レイテンシ、CSS/SVG の棒グラフ）、検知ログからの**誤検知解除**に対応します。詳細は [`web/README.md`](web/README.md)。
+`python main.py` で Bot と同時に起動（`WEB_ENABLED=true` が既定）。Discord OAuth2 ログイン（セッションは `web_sessions` に保存し、Cookie は約 90 バイトの署名付き ID だけ）、操作可能ギルドだけの表示・403 制御、CSRF、設定変更の監査ログ、ウェルカムのライブプレビュー、**統計画面**（7 / 30 / 90 日の切替、日別検知・誤検知解除・処罰内訳・チケット担当者別・コマンド成功率・比率バー・稼働時間/レイテンシ）、検知ログからの**誤検知解除**に対応します。概要はサーバー名検索・導入状態フィルタ・アイコン付き、サーバー切替は折りたたみ＋検索式、ログはキーワード検索と種別フィルタ付きです。詳細は [`web/README.md`](web/README.md)。
 
 ### 第 2 弾の実用コマンド
 
@@ -114,4 +114,4 @@ python main.py         # Bot と Web ダッシュボード（http://127.0.0.1:80
 | 情報・統計 | `/userinfo` `/serverinfo` `/avatar` `/ping` | — |
 | Web ダッシュボードの案内 | `/dashboard` | 公開 URL を開くリンク Button |
 
-すべて `/` と `.!` の両方で動き、状態は SQLite（スキーマ v8・22 テーブル）に保存するため再起動後もボタン・リマインダー・抽選がそのまま動きます。実装の詳細とコマンド一覧は [`cogs/README.md`](cogs/README.md)、サービスとテーブルの対応は [`services/README.md`](services/README.md) を参照してください。数値の暫定値は [`services/tuning.py`](services/tuning.py) に集約しており、SPEC 第 11 章の決定後に更新します。
+すべて `/` と `.!` の両方で動き、状態は SQLite（スキーマ v9・24 テーブル）に保存するため再起動後もボタン・リマインダー・抽選がそのまま動きます。実装の詳細とコマンド一覧は [`cogs/README.md`](cogs/README.md)、サービスとテーブルの対応は [`services/README.md`](services/README.md) を参照してください。数値の暫定値は [`services/tuning.py`](services/tuning.py) に集約しており、SPEC 第 11 章の決定後に更新します。

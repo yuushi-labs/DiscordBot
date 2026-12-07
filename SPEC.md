@@ -355,7 +355,7 @@ Ticket Tool / Carl-bot / MEE6 / ProBot / GiveawayBot / Wick などのレビュ�
 
 - **起動**: `python main.py` で Bot と Web を同一イベントループ上で並行起動する。`WEB_ENABLED`（既定 `true`）・`WEB_HOST`（既定 `127.0.0.1`）・`WEB_PORT`（既定 `8080`）。どちらかが落ちたら両方を止める。単体起動は `uvicorn web.app:create_app --factory`。
 - **共有**: Bot と同じ SQLite（WAL）を `services/` 経由で読み書きする（Bot の再起動不要）。Bot のライブ状態（ギルド名・チャンネル・ロール・レイテンシ・稼働時間）は `services/bot_bridge.py` のスナップショット（`discord` 非依存の dict）で共有する。
-- **認証**: **Discord OAuth2**（`/auth/login` → `/auth/callback` → HMAC 署名付き HttpOnly セッション Cookie、12 時間）。`identify guilds` スコープで取得した `/users/@me/guilds` から **`ADMINISTRATOR` または `MANAGE_GUILD`（またはオーナー）** のギルドだけを操作対象にし、それ以外は 403。
+- **認証**: **Discord OAuth2**（`/auth/login` → `/auth/callback`）。セッション本体（ギルド一覧・アクセストークン・CSRF）は SQLite の `web_sessions` に保存し、ブラウザには **HMAC 署名付きの短い `session_id` だけ**を HttpOnly / SameSite=Lax の Cookie（12 時間）で持たせる（9.10）。`identify guilds` スコープで取得した `/users/@me/guilds` から **`ADMINISTRATOR` または `MANAGE_GUILD`（またはオーナー）** のギルドだけを操作対象にし、それ以外は 403。
 - **開発用**: `DASHBOARD_DEV_TOKEN` を明示的に設定したときだけローカル確認用ログインを有効にする（既定は無効）。
 - **セキュリティ**: 秘密情報を画面・API に出さない、変更系は CSRF トークン必須、設定変更は `dashboard_audit_logs` に記録、`127.0.0.1` 既定で外部公開しない。
 - **画面**: 概要（ギルド別カード・稼働状態）、管理設定（プリセット・ドライラン・ログ/隔離・ロール・Heat）、ウェルカム（ライブプレビュー）、**統計**（日別検知・誤検知解除・処罰内訳・検知ルール・チケット担当者別・コマンド成功率・利用状況・稼働時間/レイテンシ、CSS/SVG グラフ）、ログ運用（**Web から誤検知解除**・処罰履歴・監査ログ）。
@@ -371,7 +371,7 @@ Ticket Tool / Carl-bot / MEE6 / ProBot / GiveawayBot / Wick などのレビュ�
 - **原因の切り分け**: コールバックは `state` Cookie の有無・一致、トークン交換、ユーザー／ギルド取得を分けて処理し、`/login?error=state_missing` / `state_mismatch` / `token_exchange` / `discord_profile` を返す。`host`・`scheme`・`X-Forwarded-Proto`・state Cookie の有無はログに残す（秘密情報は出さない）。
 - **プロキシ配下の前提を明示**: uvicorn に `proxy_headers=True` と `forwarded_allow_ips`（既定 `127.0.0.1,::1`）を渡し、`X-Forwarded-Proto` を信頼する。
 - **Cookie 属性を公開 URL 基準に**: `WEB_PUBLIC_URL`（無ければ `DISCORD_REDIRECT_URI` のオリジン）が https なら `Secure` を付ける。state Cookie は https で `SameSite=None; Secure`（Discord から戻る遷移で確実に送る）、セッション Cookie は `SameSite=Lax`。
-- **サイズ監視**: セッション Cookie が 3800 バイトを超えたら警告ログ。ギルド一覧は 3000 バイトまでに切り詰める（ブラウザは約 4KB を超える Cookie を捨てる）。
+- **サイズ監視（第 6 弾で根本修正）**: セッションを Cookie に詰めると管理サーバーが多いユーザーで 4KB を超え、ブラウザに黙って捨てられて `/login` へ戻されていた。現在はサーバーサイドセッションに移行し、Cookie は約 90 バイトで固定（9.10）。
 
 #### ダークモード
 
@@ -396,6 +396,42 @@ Ticket Tool / Carl-bot / MEE6 / ProBot / GiveawayBot / Wick などのレビュ�
   - 直実行（`python main.py`）は `os.execv(sys.executable, [sys.executable, *sys.argv])` で置き換える。
 - `/update`: `git pull --ff-only` を実行し、「すでに最新」「更新された」「失敗」を区別して Embed で返す。失敗時は理由（未コミット変更・コンフリクト・認証・ネットワーク・fast-forward 不可）を日本語で示し、**再起動しない**。更新があった場合は `requirements*.txt` の変更を検出して `pip install -r` を実行し、成功したときだけ自動で再起動する（失敗時は再起動せず出力を提示）。
 - どちらも `@commands.is_owner()` のオーナー専用。`main.run_bot_and_web` は片方が終わったらもう片方を**正常終了**させ、最大 10 秒待ってからキャンセルする（ポート競合を防ぐ）。
+
+### 9.10 第 6 弾（サーバーサイドセッション・ダークモード修正・ダッシュボード改善）
+
+実機で報告された「エラーは出ないのにログイン後 `/login` へ戻る」「ダークモードにならない」「他の不具合も調べて」「口コミを踏まえてダッシュボードを改善」に対応する。
+
+#### サーバーサイドセッション（OAuth 戻りの根本修正）
+
+- **原因**: `Session`（ギルド一覧＋アクセストークン＋CSRF）を JSON → Base64url → HMAC 署名で 1 つの Cookie（`pickle_dashboard`）に詰めていた。ギルド一覧を 3000 バイトに切り詰めても Base64 で約 1.33 倍になり、管理サーバーが多いユーザーでは Cookie が 4KB を超えて `Set-Cookie` がエラーなしで破棄され、`/auth/callback` 後の `GET /` が未ログイン扱いになっていた。
+- **対策**: スキーマ **v9** で `web_sessions`（`session_id` / `user_id` / `name` / `avatar` / `guilds_json` / `access_token` / `csrf` / `dev` / `created_at` / `expires_at`）を追加し、保存は `services/sessions.py` に集約。Cookie には `s2.<session_id>.<HMAC>` の約 90 バイトだけを入れる（ギルド数に関係なく固定）。アクセストークンがブラウザに出ないためセキュリティも向上する。
+- ログアウト時は DB のセッションも削除する。期限切れは起動時とログイン時に掃除する。`SESSION_SECRET` 未設定でも再起動でセッションが壊れないよう、一度だけ生成した鍵を `app_meta` に保存して使う。
+- ログイン後に参加したサーバーは、権限確認（60 秒キャッシュ）のついでにセッションのギルド一覧へ反映する（再ログイン不要）。
+- テスト: 200 ギルドでも Cookie が 300 バイト未満でログインが完走すること、ログアウトで DB から消えること、期限切れの無視と掃除、`SESSION_SECRET` 未設定でも再起動後に同じ Cookie が使えること。
+
+#### ダークモードとキャッシュ
+
+- ライブ環境の `style.css` は `max-age=14400` で配信されるため、内容を変えてもブラウザ / CDN に古いライト用 CSS が残っていた。`web/app.py` の `asset_version()`（CSS / JS の SHA-256 の先頭 12 文字）を全テンプレートの `?v=` に付け、内容が変われば URL も変わるようにする。
+- テーマ UI を **「端末に合わせる（自動）／ダーク／ライト」の 3 択**にし、未選択時は `prefers-color-scheme` に確実に追従する。`<meta name="theme-color">` も選択と端末設定に合わせて更新する。
+- `style.css` を全行監査し、直書きの色を CSS 変数へ移行（特にダークで白浮きしていた `--on-accent`（アクセント色上の文字）と、Discord プレビューの配色）。
+
+#### ダッシュボードの UX 改善（MEE6 / Dyno / Carl-bot / ProBot / Sapphire の口コミ）
+
+- **概要**: サーバーアイコン（CDN のアニメーション GIF 対応）、名前検索、導入済み / 未導入フィルタ、設定・統計・ログへのクイック導線。
+- **サーバー切替**: 管理サーバーが多い人でも上部がチップで埋まらないよう、現在のサーバー名を出す折りたたみ＋名前検索に変更（今開いているタブは維持）。
+- **管理設定**: 用語集（Heat・しきい値・配点・ドライラン・隔離・除外ロール）を折りたたみで追加し、未保存の変更を画面にも表示。
+- **統計**: 期間を 7 / 30 / 90 日のセグメントで切替、誤検知解除率・コマンド成功率・チケット終了率の CSS 比率バーを追加。
+- **ログ**: キーワード検索（ルール・ユーザー ID・処置・理由・監査内容）と種別フィルタ（すべて / 検知 / 処罰 / 設定変更）を追加。
+
+#### 全体バグ監査で直したもの
+
+- スラッシュ / ハイブリッド実行のエラー Embed がチャンネルに公開されていたのを、実行者のみ（ephemeral）に変更。
+- AFK が全メッセージで書き込みトランザクションを取っていたのを、AFK 登録者だけに限定（SQLite の単一書き込みを詰まらせない）。
+- 抽選の `/giveaway start` `/end` `/edit` `/reroll` が 3 秒を超えて「インタラクションに失敗しました」になり得たため、先に `defer()` する。
+- チケットの Transcript をログチャンネル送信に失敗したあと DM へ使い回すと中身が空になるため、送信先ごとに `File` を作り直す。`/ticket close` の権限判定をボタンと同じ（設定済み管理者/Mod ロールを含む）に統一。
+- `/setup` の「ログチャンネル自動作成」「隔離ロール自動作成」で Bot の権限不足時に例外にならず、理由を案内する。
+- `/embed` の一時 View を Cog の停止リストへ溜め続けていたメモリリークを解消。`pip install` のタイムアウト時に子プロセスを終了する。
+- Web: ギルドアイコン URL（アニメーションは `gif`）とアバター URL の組み立て、Discord が不調なときは保存済みギルド一覧で概要を表示、期限切れ・旧形式 Cookie の拒否。
 
 ---
 
@@ -448,5 +484,6 @@ Ticket Tool / Carl-bot / MEE6 / ProBot / GiveawayBot / Wick などのレビュ�
 | 2026-12-06 | **将来の Web ダッシュボードを見据えた `services/` 層分離を決定**。ディレクトリ構成に `services/`（ビジネスロジック・DB 操作層。Discord / Web 共通、discord.py の UI に依存しない）と将来用の `web/`（当時は未実装・置き場所のみ）を追加。`cogs/` には UI とコマンドだけを置き、判定・処置・設定・履歴の読み書きは `services/` に分離する。SQLite は複数プロセスからの読み書きを前提に **WAL モード（`PRAGMA journal_mode=WAL;`）** と `busy_timeout` を基本とし、非同期アクセスでイベントループをブロックしない設計にする |
 | 2026-12-07 | **Web からの誤検知解除の範囲を決定**。Web は Discord のセッションを持たないため、タイムアウト・隔離ロールは解除せず、検知の解除と Heat のリセットだけを行い、その旨を画面・API 応答に明示する（Discord 側の処置は Bot の「誤検知として解除」で解除）。解除と Heat リセットは同一トランザクション |
 | 2026-12-07 | **第 3 弾（UX 改良と Web ダッシュボード）を決定・実装**。チケットの Claim・Transcript、ロールパネルの所持確認と階層案内、ウェルカムのライブプレビュー、投票の取り消し/確認、リマインダーの DM＋スヌーズ、抽選の必須ロール/編集/既当選者除外/確率表示、タグ変数、Embed 編集、ヘルプ検索と権限バッジ（9.7）。Web は FastAPI・Discord OAuth2・操作可能ギルド制限・CSRF・監査ログ・統計画面で、`python main.py` から同時起動する（9.8・第 11 章 #15 を決定済みへ）。スキーマを v4（22 テーブル）に更新 |
+| 2026-12-08 | **第 6 弾（サーバーサイドセッション・ダークモード修正・ダッシュボード改善・全体バグ監査）を実装**。OAuth 後 `/login` へ戻る原因だった Cookie 4KB 超過を、`web_sessions`（スキーマ v9・24 テーブル）にセッション本体を保存し Cookie を約 90 バイトの署名付き `session_id` にする方式へ変更。`SESSION_SECRET` 未設定時は `app_meta` の鍵で再起動後も維持。CSS / JS の内容ハッシュ `?v=` でキャッシュを更新し、テーマを「端末に合わせる / ダーク / ライト」の 3 択＋`theme-color` 動的更新に。概要のサーバー検索・導入フィルタ・アイコン、折りたたみ式サーバー切替、設定の用語集と未保存表示、統計の 7/30/90 日＋比率バー、ログの検索・種別フィルタを追加（9.10） |
 | 2026-12-08 | **第 5 弾を実装**。Discord OAuth2 後に `/login` へ戻る問題に対して、プロキシ配下の `X-Forwarded-Proto` 信頼（`proxy_headers` / `forwarded_allow_ips`）、公開 URL 基準の Cookie 属性（state は https で `SameSite=None; Secure`、セッションは `Lax`）、失敗理由別のエラーコードとログを導入。Web はダークモード対応（OS 追従＋切替ボタン、CSS 変数化）、`/dashboard` ハイブリッドコマンドを追加。`guild_settings.ephemeral_public_commands`（既定 `False`、スキーマ v8）で一般コマンドの返信を実行者のみに表示できるようにし、`.!` プレフィックスは対象外であることを明記。オーナー専用 `/restart`（Web を閉じてポート解放 → systemd は exit 42 / 直実行は `os.execv`）と `/update`（`git pull --ff-only` → 必要なら `pip install` → 自動再起動、失敗時は再起動しない）を追加 |
 | 2026-12-07 | **第 4 弾（全機能評価と人気 Bot 口コミの追加改善）を実装**。ロールパネルの複数選択を全件処理、抽選の参加取り消し＋Embed 即時更新、チケットの担当解除（Button / `/ticket unclaim`）と `/ticket remove`、荒らし対策の処罰 DM通知、`/poll` の `duration` による自動締切、AFK 復帰時の離席時間＋メンション件数、Web のギルド切替タブ維持と未導入ギルドへの招待導線。スキーマを v5 に更新（`polls.ends_at`・`afk_states.mention_count`） |

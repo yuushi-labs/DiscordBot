@@ -22,6 +22,37 @@
 </div>
 
 <section class="card">
+  <h2>ログを絞り込む</h2>
+  <form class="toolbar log-filter" method="get" action="/guilds/{{ guild.id }}/logs" role="search">
+    <input
+      type="search"
+      class="toolbar-search"
+      name="q"
+      value="{{ search }}"
+      placeholder="キーワード（ルール・ユーザー ID・処置・理由など）"
+      aria-label="ログをキーワードで検索"
+      maxlength="100"
+    />
+    <input type="hidden" name="kind" value="{{ active_kind }}" />
+    <button class="button button-small" type="submit">🔍 検索</button>
+    {% if search %}<a class="button button-small" href="/guilds/{{ guild.id }}/logs?kind={{ active_kind }}">検索を消す</a>{% endif %}
+  </form>
+  <div class="segmented" role="group" aria-label="ログの種別">
+    {% for key, label in log_kinds.items() %}
+    <a
+      class="segment {{ 'active' if active_kind == key }}"
+      href="/guilds/{{ guild.id }}/logs?kind={{ key }}{% if search %}&amp;q={{ search|urlencode }}{% endif %}"
+      {{ 'aria-current=page' if active_kind == key }}
+    >{{ label }}</a>
+    {% endfor %}
+  </div>
+  {% if search %}
+  <p class="muted small">「{{ search }}」で絞り込んでいます。{% if active_kind != 'all' %}（{{ log_kinds[active_kind] }}のみ）{% endif %}</p>
+  {% endif %}
+</section>
+
+{% if active_kind in ('all', 'detections') %}
+<section class="card">
   <h2>検知ログ</h2>
   {% if detections %}
   <div class="table-wrap">
@@ -55,11 +86,13 @@
     </table>
   </div>
   {% else %}
-  <p class="muted">まだ検知ログがありません。荒らし対策が動くとここに表示されます。</p>
+  <p class="muted">{% if search %}このキーワードに合う検知ログはありません。{% else %}まだ検知ログがありません。荒らし対策が動くとここに表示されます。{% endif %}</p>
   {% endif %}
 </section>
+{% endif %}
 
 <div class="split">
+  {% if active_kind in ('all', 'punishments') %}
   <section class="card">
     <h2>処罰履歴</h2>
     {% if punishments %}
@@ -74,9 +107,10 @@
       {% endfor %}
     </ul>
     {% else %}
-    <p class="muted">まだ処罰履歴がありません。</p>
+    <p class="muted">{% if search %}このキーワードに合う処罰履歴はありません。{% else %}まだ処罰履歴がありません。{% endif %}</p>
     {% endif %}
   </section>
+  {% endif %}
 
   <section class="card">
     <h2>チケット担当者別</h2>
@@ -92,24 +126,28 @@
   </section>
 </div>
 
+{% if active_kind in ('all', 'audit') %}
 <section class="card">
   <h2>ダッシュボードからの設定変更履歴</h2>
   {% if audit %}
-  <table class="table">
-    <thead><tr><th>日時</th><th>操作した人</th><th>操作</th><th>内容</th></tr></thead>
-    <tbody>
-      {% for log in audit %}
-      <tr>
-        <td class="nowrap">{{ log.created_at[:16].replace('T', ' ') }}</td>
-        <td>{{ log.actor }}</td>
-        <td><code>{{ log.action }}</code></td>
-        <td class="muted small">{{ log.detail }}</td>
-      </tr>
-      {% endfor %}
-    </tbody>
-  </table>
+  <div class="table-wrap">
+    <table class="table">
+      <thead><tr><th>日時</th><th>操作した人</th><th>操作</th><th>内容</th></tr></thead>
+      <tbody>
+        {% for log in audit %}
+        <tr>
+          <td class="nowrap">{{ log.created_at[:16].replace('T', ' ') }}</td>
+          <td>{{ log.actor }}</td>
+          <td><code>{{ log.action }}</code></td>
+          <td class="muted small">{{ log.detail }}</td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
   {% else %}
-  <p class="muted">まだダッシュボードからの変更はありません。</p>
+  <p class="muted">{% if search %}このキーワードに合う変更履歴はありません。{% else %}まだダッシュボードからの変更はありません。{% endif %}</p>
   {% endif %}
 </section>
+{% endif %}
 {% endblock %}

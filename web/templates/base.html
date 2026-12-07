@@ -5,32 +5,50 @@
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <meta name="robots" content="noindex, nofollow" />
     <meta name="color-scheme" content="light dark" />
+    <meta name="theme-color" content="#f5f2ec" data-theme-color />
     <title>{% block title %}ダッシュボード{% endblock %} · DiscordBot</title>
     <script>
       // 保存済みのテーマを描画前に適用する（読み込み時の白いフラッシュを防ぐ）。
+      // 未保存（auto）のときは端末の light / dark 設定にそのまま従う。
       (function () {
+        var root = document.documentElement;
+        var saved = null;
         try {
-          var saved = localStorage.getItem("pickle-theme");
-          if (saved === "dark" || saved === "light") {
-            document.documentElement.setAttribute("data-theme", saved);
-          }
+          saved = localStorage.getItem("pickle-theme");
         } catch (error) {
-          /* プライベートブラウズなどで localStorage が使えない場合は OS 設定に従う */
+          saved = null;
+        }
+        if (saved === "dark" || saved === "light") {
+          root.setAttribute("data-theme", saved);
+        }
+        var meta = document.querySelector('meta[data-theme-color]');
+        var dark =
+          saved === "dark" ||
+          (saved !== "light" && window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches);
+        if (meta) {
+          meta.setAttribute("content", dark ? "#17140f" : "#f5f2ec");
         }
       })();
     </script>
-    <link rel="stylesheet" href="/static/style.css" />
+    <link rel="stylesheet" href="/static/style.css?v={{ asset_version }}" />
   </head>
   <body>
     <header class="topbar">
-      <a class="brand" href="/"><span class="brand-mark">🌿</span> DiscordBot ダッシュボード</a>
+      <a class="brand" href="/"><span class="brand-mark">🌿</span><span class="brand-text">DiscordBot ダッシュボード</span></a>
       <div class="account">
-        <button class="theme-toggle" type="button" data-theme-toggle aria-label="画面の明るさ（テーマ）を切り替え">
-          <span data-theme-toggle-icon aria-hidden="true">🌙</span>
-          <span data-theme-toggle-label>ダーク</span>
-        </button>
+        <label class="theme-picker">
+          <span class="visually-hidden">画面のテーマ</span>
+          <select data-theme-select aria-label="画面のテーマ（端末に合わせる／ダーク／ライト）">
+            <option value="auto">端末に合わせる</option>
+            <option value="dark">ダーク</option>
+            <option value="light">ライト</option>
+          </select>
+        </label>
         {% if session %}
-        <span class="user">{{ session.name }}{% if session.dev %}<span class="badge badge-warn">開発モード</span>{% endif %}</span>
+        <span class="user">
+          {% if avatar_url %}<img class="avatar" src="{{ avatar_url }}" alt="" width="24" height="24" loading="lazy" />{% endif %}
+          {{ session.name }}{% if session.dev %}<span class="badge badge-warn">開発モード</span>{% endif %}
+        </span>
         <a class="link" href="/auth/logout">ログアウト</a>
         {% endif %}
       </div>
@@ -43,12 +61,42 @@
       <a class="{{ 'active' if active == 'analytics' }}" href="/guilds/{{ guild.id }}/analytics">📊 統計</a>
       <a class="{{ 'active' if active == 'logs' }}" href="/guilds/{{ guild.id }}/logs">📋 ログ・運用</a>
     </nav>
-    <div class="guild-picker">
-      <span class="muted">サーバー:</span>
-      {% set tab = active if active in ('settings', 'welcome', 'analytics', 'logs') else 'settings' %}
-      {% for g in guilds %}
-      <a class="chip {{ 'active' if guild and guild.id|string == g.id }}" href="/guilds/{{ g.id }}/{{ tab }}">{{ g.name }}</a>
-      {% endfor %}
+    <div class="server-bar">
+      <details class="server-switcher" data-server-switcher>
+        <summary>
+          {% set current_icon = guild_icon_url(guild.id, guild.icon) %}
+          <span class="server-current">
+            {% if current_icon %}<img class="guild-icon" src="{{ current_icon }}" alt="" width="20" height="20" loading="lazy" />
+            {% else %}<span class="guild-icon guild-icon-fallback" aria-hidden="true">{{ guild.name[:1] }}</span>{% endif %}
+            <span class="server-current-name">{{ guild.name }}</span>
+          </span>
+          <span class="muted small">サーバーを切り替え（{{ guilds|length }}件）</span>
+        </summary>
+        <div class="server-menu">
+          <input
+            type="search"
+            class="server-search"
+            placeholder="サーバー名で検索"
+            aria-label="サーバー名で検索"
+            data-guild-search
+            autocomplete="off"
+          />
+          {% set tab = active if active in ('settings', 'welcome', 'analytics', 'logs') else 'settings' %}
+          <ul class="server-list" data-guild-list>
+            {% for g in guilds %}
+            {% set icon = guild_icon_url(g.id, g.icon) %}
+            <li data-guild-name="{{ g.name|lower }}">
+              <a class="server-option {{ 'active' if guild and guild.id|string == g.id|string }}" href="/guilds/{{ g.id }}/{{ tab }}">
+                {% if icon %}<img class="guild-icon" src="{{ icon }}" alt="" width="20" height="20" loading="lazy" />
+                {% else %}<span class="guild-icon guild-icon-fallback" aria-hidden="true">{{ g.name[:1] }}</span>{% endif %}
+                <span class="server-option-name">{{ g.name }}</span>
+              </a>
+            </li>
+            {% endfor %}
+          </ul>
+          <p class="muted small" data-guild-empty hidden>見つかりませんでした。</p>
+        </div>
+      </details>
     </div>
     {% endif %}
 
@@ -60,6 +108,6 @@
       <span>セルフホスト型・全機能無制限</span>
       <span class="muted">秘密情報（Bot トークン等）は画面にも API にも出しません。</span>
     </footer>
-    <script src="/static/app.js" defer></script>
+    <script src="/static/app.js?v={{ asset_version }}" defer></script>
   </body>
 </html>

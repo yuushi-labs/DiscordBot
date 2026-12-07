@@ -52,8 +52,12 @@ class Afk(commands.Cog):
         if self.bot.user is not None and text.startswith(f"{self.bot.user.mention} afk"):
             return
 
+        # AFK でない人のメッセージで毎回書き込みトランザクションを取らない
+        # （接続は 1 本なので、無関係な書き込みを待たせてしまう）。
+        previous = None
         try:
-            previous = await afk_service.clear_afk(self.bot.db, message.guild.id, author.id)
+            if await afk_service.get_afk(self.bot.db, message.guild.id, author.id) is not None:
+                previous = await afk_service.clear_afk(self.bot.db, message.guild.id, author.id)
         except Exception:
             logger.exception("AFK 状態の解除に失敗しました")
             previous = None

@@ -1,9 +1,14 @@
-"""Discord OAuth2 ログインと署名付きセッション Cookie。
+"""Discord OAuth2 ログインと、短い `session_id` だけを持つセッション Cookie。
 
 - 本番の既定は Discord OAuth2（`/auth/login` → 認可 → `/auth/callback`）。
 - `DASHBOARD_DEV_TOKEN` を明示的に設定したときだけ、ローカル確認用の
   トークンログイン（`/auth/dev`）を有効にする（既定は無効）。
 - 秘密情報（`DISCORD_CLIENT_SECRET` / `DISCORD_TOKEN`）は画面・API に出さない。
+
+セッション本体（ギルド一覧・アクセストークン・CSRF）は `services/sessions.py` が
+SQLite に保存し、Cookie には `session_id` とその HMAC 署名だけを入れる。
+以前のように JSON を Cookie に詰めると、管理サーバーが多いユーザーで 4KB を超えて
+ブラウザに黙って捨てられ、ログイン後も `/login` へ戻されていた。
 """
 
 from __future__ import annotations
@@ -13,21 +18,40 @@ import hashlib
 import hmac
 import json
 import secrets
-import time
 from dataclasses import dataclass, field
 from typing import Any, Protocol
 from urllib.parse import urlencode
 
 import httpx
 
+from services.sessions import SESSION_TTL_SECONDS
+
 DISCORD_API = "https://discord.com/api/v10"
 DISCORD_AUTHORIZE = "https://discord.com/oauth2/authorize"
 ADMINISTRATOR = 0x8
 MANAGE_GUILD = 0x20
-SESSION_TTL_SECONDS = 60 * 60 * 12
 STATE_TTL_SECONDS = 60 * 10
 COOKIE_NAME = "pickle_dashboard"
 STATE_COOKIE_NAME = "pickle_oauth_state"
+# Cookie 値の形式。`s2.<session_id>.<署名>` で、全体で約 90 バイト。
+SESSION_COOKIE_PREFIX = "s2"
+
+__all__ = [
+    "COOKIE_NAME",
+    "SESSION_TTL_SECONDS",
+    "STATE_COOKIE_NAME",
+    "STATE_TTL_SECONDS",
+    "DiscordOAuthClient",
+    "OAuthClient",
+    "Session",
+    "load_session_id",
+    "manageable_guilds",
+    "new_session_id",
+    "new_state",
+    "sign_session_id",
+    "state_is_valid",
+    "trimmed_guilds",
+]
 
 
 @dataclass(slots=True)
@@ -40,6 +64,8 @@ class Session:
     access_token: str | None = None
     issued_at: int = 0
     csrf: str = field(default_factory=lambda: secrets.token_urlsafe(24))
+    # DB の `web_sessions.session_id`（ギルド一覧の更新に使う。Cookie には出さない）。
+    session_id: str = ""
 
     def guild(self, guild_id: int) -> dict[str, Any] | None:
         for guild in self.guilds:
@@ -53,68 +79,36 @@ class Session:
     def can_manage(self, guild_id: int) -> bool:
         return self.guild(guild_id) is not None
 
-    def to_payload(self) -> dict[str, Any]:
-        return {
-            "sub": self.user_id,
-            "name": self.name,
-            "avatar": self.avatar,
-            "guilds": self.guilds,
-            "dev": self.dev,
-            "at": self.access_token,
-            "csrf": self.csrf,
-            "iat": self.issued_at or int(time.time()),
-            "exp": int(time.time()) + SESSION_TTL_SECONDS,
-        }
-
 
 def _b64encode(raw: bytes) -> str:
     return base64.urlsafe_b64encode(raw).rstrip(b"=").decode("ascii")
 
 
-def _b64decode(text: str) -> bytes:
-    padding = "=" * (-len(text) % 4)
-    return base64.urlsafe_b64decode(text + padding)
+def new_session_id() -> str:
+    """推測できないセッション ID（Cookie に入る短い文字列）。"""
+    return secrets.token_urlsafe(32)
 
 
-def sign_session(session: Session, secret: str) -> str:
-    """セッションを JSON → HMAC-SHA256 署名付きの 1 つの Cookie 値にする。"""
-    body = json.dumps(session.to_payload(), separators=(",", ":"), ensure_ascii=False).encode("utf-8")
-    encoded = _b64encode(body)
-    signature = hmac.new(secret.encode("utf-8"), encoded.encode("ascii"), hashlib.sha256).digest()
-    return f"{encoded}.{_b64encode(signature)}"
+def sign_session_id(session_id: str, secret: str) -> str:
+    """`session_id` を HMAC-SHA256 で署名した Cookie 値にする（約 90 バイト）。"""
+    signature = hmac.new(secret.encode("utf-8"), session_id.encode("ascii"), hashlib.sha256).digest()
+    return f"{SESSION_COOKIE_PREFIX}.{session_id}.{_b64encode(signature)}"
 
 
-def load_session(value: str | None, secret: str) -> Session | None:
-    """Cookie 値を検証して `Session` に戻す（改ざん・期限切れは `None`）。"""
-    if not value or "." not in value:
+def load_session_id(value: str | None, secret: str) -> str | None:
+    """Cookie 値を検証して `session_id` を返す（改ざん・旧形式・空は `None`）。"""
+    if not value or not secret:
         return None
-    encoded, signature = value.rsplit(".", 1)
-    expected = _b64encode(hmac.new(secret.encode("utf-8"), encoded.encode("ascii"), hashlib.sha256).digest())
+    parts = value.split(".")
+    if len(parts) != 3 or parts[0] != SESSION_COOKIE_PREFIX:
+        return None
+    _, session_id, signature = parts
+    if not session_id or not signature:
+        return None
+    expected = _b64encode(hmac.new(secret.encode("utf-8"), session_id.encode("ascii"), hashlib.sha256).digest())
     if not hmac.compare_digest(expected, signature):
         return None
-    try:
-        payload = json.loads(_b64decode(encoded))
-    except (ValueError, TypeError, UnicodeError):
-        return None
-    if not isinstance(payload, dict):
-        return None
-    try:
-        expires = int(payload.get("exp", 0))
-    except (TypeError, ValueError):
-        return None
-    if expires < int(time.time()):
-        return None
-    guilds = payload.get("guilds")
-    return Session(
-        user_id=str(payload.get("sub", "")),
-        name=str(payload.get("name", "")),
-        avatar=payload.get("avatar"),
-        guilds=[guild for guild in guilds if isinstance(guild, dict)] if isinstance(guilds, list) else [],
-        dev=bool(payload.get("dev")),
-        access_token=str(payload["at"]) if payload.get("at") else None,
-        issued_at=int(payload.get("iat", 0) or 0),
-        csrf=str(payload.get("csrf", "")),
-    )
+    return session_id
 
 
 def new_state() -> str:

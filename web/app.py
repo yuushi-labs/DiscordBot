@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import logging
 import time
 from contextlib import asynccontextmanager
@@ -20,7 +21,7 @@ from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 
-from services import analytics, bot_bridge, dashboard, guild_settings, heat, moderation, tuning, welcome
+from services import analytics, bot_bridge, dashboard, guild_settings, heat, moderation, sessions, tuning, welcome
 from services import detections as detection_service
 from services.database import Database
 from services.moderation import ACTION_LABELS as PUNISHMENT_LABELS
@@ -32,10 +33,11 @@ from web.auth import (
     DiscordOAuthClient,
     OAuthClient,
     Session,
-    load_session,
+    load_session_id,
     manageable_guilds,
+    new_session_id,
     new_state,
-    sign_session,
+    sign_session_id,
     state_is_valid,
     trimmed_guilds,
 )
@@ -81,6 +83,47 @@ INVITE_PERMISSIONS = sum(
         1 << 40,  # MODERATE_MEMBERS
     )
 )
+
+
+def asset_version(static_dir: Path | None = None) -> str:
+    """CSS / JS の内容からキャッシュバスターの版を作る。
+
+    静的ファイルは `max-age` 付きで配信されるため、内容を変えてもブラウザや CDN に
+    古い CSS（ダークモード未対応のもの）が残ることがある。内容が変われば URL も
+    変わるよう `?v=<hash>` を付ける。
+    """
+    directory = static_dir or (BASE_DIR / "static")
+    digest = hashlib.sha256()
+    for name in ("style.css", "app.js"):
+        try:
+            digest.update((directory / name).read_bytes())
+        except OSError:
+            digest.update(name.encode("utf-8"))
+    return digest.hexdigest()[:12]
+
+
+def guild_icon_url(guild_id: Any, icon: Any, *, size: int = 64) -> str | None:
+    """ギルドアイコンの CDN URL を作る（アイコン未設定なら `None`）。
+
+    Discord の `icon` はハッシュ文字列。アニメーションアイコン（`a_` で始まる）は
+    `png` を要求すると 404 になるため、その場合だけ `gif` を使う。
+    """
+    value = str(icon or "").strip()
+    guild_text = str(guild_id or "").strip()
+    if not value or not guild_text.isdigit():
+        return None
+    extension = "gif" if value.startswith("a_") else "png"
+    return f"https://cdn.discordapp.com/icons/{guild_text}/{value}.{extension}?size={int(size)}"
+
+
+def avatar_url(user_id: Any, avatar: Any, *, size: int = 64) -> str | None:
+    """ユーザーのアバター CDN URL を作る（未設定なら `None`）。"""
+    value = str(avatar or "").strip()
+    user_text = str(user_id or "").strip()
+    if not value or not user_text.isdigit():
+        return None
+    extension = "gif" if value.startswith("a_") else "png"
+    return f"https://cdn.discordapp.com/avatars/{user_text}/{value}.{extension}?size={int(size)}"
 
 
 def build_invite_url(client_id: str, guild_id: int | None = None) -> str | None:
@@ -213,7 +256,6 @@ def create_app(
     接続する。Bot と Web が同時に起動してマイグレーションが競合するのを防ぐ。
     """
     web_settings = settings or load_web_settings()
-    secret = web_settings.resolved_session_secret()
     oauth = oauth_client or DiscordOAuthClient(
         client_id=web_settings.client_id,
         client_secret=web_settings.client_secret,
@@ -229,24 +271,72 @@ def create_app(
         await db.connect()
         app.state.db = db
         try:
+            # `SESSION_SECRET` 未設定でも再起動でセッションが全部壊れないよう、
+            # 一度だけ生成した鍵を DB に保存して使う。
+            app.state.session_secret = await sessions.resolve_secret(db, web_settings.session_secret)
+            removed = await sessions.cleanup(db)
+            if removed:
+                logger.info("期限切れのダッシュボードセッションを %d 件削除しました", removed)
             yield
         finally:
             await db.close()
 
     app = FastAPI(title="DiscordBot ダッシュボード", docs_url=None, redoc_url=None, lifespan=lifespan)
     app.state.web_settings = web_settings
-    app.state.session_secret = secret
+    # 明示設定があれば起動前から使える。未設定なら lifespan で DB から解決する。
+    app.state.session_secret = web_settings.session_secret or ""
     app.state.oauth = oauth
     app.state.db = None
 
     static_dir = BASE_DIR / "static"
+    version = asset_version(static_dir)
+    app.state.asset_version = version
     if static_dir.exists():
         app.mount("/static", StaticFiles(directory=str(static_dir)), name="static")
     templates = Jinja2Templates(directory=str(BASE_DIR / "templates"))
 
     # ------------------------------------------------------------------ helpers
-    def current_session(request: Request) -> Session | None:
-        return load_session(request.cookies.get(COOKIE_NAME), app.state.session_secret)
+    async def current_session(request: Request) -> Session | None:
+        """署名付き Cookie の `session_id` から DB のセッションを読む。"""
+        database = request.app.state.db
+        if database is None:
+            return None
+        session_id = load_session_id(request.cookies.get(COOKIE_NAME), app.state.session_secret)
+        if not session_id:
+            return None
+        stored = await sessions.get(database, session_id)
+        if stored is None:
+            return None
+        return Session(
+            user_id=stored.user_id,
+            name=stored.name,
+            avatar=stored.avatar,
+            guilds=stored.guilds,
+            dev=stored.dev,
+            access_token=stored.access_token,
+            issued_at=stored.created_at,
+            csrf=stored.csrf,
+            session_id=stored.session_id,
+        )
+
+    async def store_session(request: Request, session: Session, *, ttl_seconds: int = SESSION_TTL_SECONDS) -> str:
+        """セッションを DB に保存し、Cookie に入れる短い `session_id` を返す。"""
+        database = db(request)
+        session_id = new_session_id()
+        await sessions.create(
+            database,
+            session_id,
+            user_id=session.user_id,
+            name=session.name,
+            avatar=session.avatar,
+            guilds=session.guilds,
+            access_token=session.access_token,
+            csrf=session.csrf,
+            dev=session.dev,
+            ttl_seconds=ttl_seconds,
+        )
+        session.issued_at = int(time.time())
+        return session_id
 
     def cookie_secure(request: Request) -> bool:
         """Cookie に `Secure` を付けるか。
@@ -273,9 +363,9 @@ def create_app(
             "path": "/",
         }
 
-    def session_cookie_kwargs(request: Request) -> dict[str, Any]:
+    def session_cookie_kwargs(request: Request, *, max_age: int = SESSION_TTL_SECONDS) -> dict[str, Any]:
         return {
-            "max_age": SESSION_TTL_SECONDS,
+            "max_age": max_age,
             "httponly": True,
             "samesite": "lax",
             "secure": cookie_secure(request),
@@ -290,14 +380,14 @@ def create_app(
             f" state_cookie={'yes' if request.cookies.get(STATE_COOKIE_NAME) else 'no'}"
         )
 
-    def page_session(request: Request) -> Session:
-        session = current_session(request)
+    async def page_session(request: Request) -> Session:
+        session = await current_session(request)
         if session is None:
             raise HTTPException(status_code=302, headers={"Location": "/login"})
         return session
 
-    def api_session(request: Request) -> Session:
-        session = current_session(request)
+    async def api_session(request: Request) -> Session:
+        session = await current_session(request)
         if session is None:
             raise HTTPException(status_code=401, detail="ログインが必要です。")
         return session
@@ -320,16 +410,28 @@ def create_app(
             raise HTTPException(
                 status_code=403, detail="Discord の権限を確認できませんでした。時間をおいて再ログインしてください。"
             ) from None
-        manageable = manageable_guilds(guilds)
+        manageable = trimmed_guilds(manageable_guilds(guilds), limit=200, max_bytes=64_000)
+        if len(permission_cache) >= 512:
+            # 長く動かしてもユーザーごとのギルド一覧でメモリが増え続けないようにする。
+            permission_cache.clear()
         permission_cache[session.user_id] = (now, manageable)
+        # ログイン後に参加サーバーが増減したら、セッションの一覧も更新する
+        # （再ログインしなくても新しいサーバーがダッシュボードに出る）。
+        if manageable != session.guilds:
+            session.guilds = manageable
+            database = app.state.db
+            if session.session_id and database is not None:
+                try:
+                    await sessions.update_guilds(database, session.session_id, manageable)
+                except Exception:  # noqa: BLE001 - 表示を止めない
+                    logger.exception("セッションのギルド一覧を更新できませんでした")
         return manageable
 
     async def guild_access(session: Session, guild_id: int) -> dict[str, Any]:
-        guild = session.guild(guild_id)
+        # 現在の Discord 権限で判定する（ログイン後に権限を失ったサーバーは拒否する）。
+        live = await current_guilds(session)
+        guild = next((item for item in live if str(item.get("id")) == str(guild_id)), None)
         if guild is None:
-            raise HTTPException(status_code=403, detail="このサーバーを操作する権限がありません。")
-        # ログイン後に権限を失った場合も、現在の権限で拒否する（Cookie は本人の識別のみ）。
-        if not any(str(item.get("id")) == str(guild_id) for item in await current_guilds(session)):
             raise HTTPException(status_code=403, detail="このサーバーを操作する権限がありません。")
         snapshot = bot_bridge.find_guild(guild_id)
         merged = dict(guild)
@@ -374,6 +476,9 @@ def create_app(
                 "bot_status": bot_bridge.get_snapshot(),
                 "uptime": bot_bridge.uptime_seconds(),
                 "invite_url": build_invite_url(web_settings.client_id),
+                "asset_version": version,
+                "guild_icon_url": guild_icon_url,
+                "avatar_url": avatar_url(session.user_id, session.avatar),
                 **context,
             },
         )
@@ -381,7 +486,7 @@ def create_app(
     # -------------------------------------------------------------------- auth
     @app.get("/login", response_class=HTMLResponse)
     async def login_page(request: Request, error: str | None = None) -> HTMLResponse:
-        session = current_session(request)
+        session = await current_session(request)
         if session is not None:
             return RedirectResponse("/", status_code=302)
         return templates.TemplateResponse(
@@ -391,6 +496,8 @@ def create_app(
                 "oauth_configured": web_settings.oauth_configured,
                 "dev_enabled": web_settings.dev_enabled,
                 "error": error,
+                "asset_version": version,
+                "guild_icon_url": guild_icon_url,
             },
         )
 
@@ -435,20 +542,16 @@ def create_app(
             user_id=str(user.get("id", "")),
             name=str(user.get("global_name") or user.get("username") or "Discord ユーザー"),
             avatar=str(user["avatar"]) if user.get("avatar") else None,
-            guilds=trimmed_guilds(manageable_guilds(guilds)),
+            # セッションは DB に保存するので、Cookie の 4KB を気にせず管理サーバーを全部持てる。
+            guilds=trimmed_guilds(manageable_guilds(guilds), limit=200, max_bytes=64_000),
             access_token=token,
         )
-        cookie_value = sign_session(session, app.state.session_secret)
+        await sessions.cleanup(db(request))
+        session_id = await store_session(request, session)
+        cookie_value = sign_session_id(session_id, app.state.session_secret)
         response = RedirectResponse("/", status_code=302)
         response.delete_cookie(STATE_COOKIE_NAME, path="/", secure=cookie_secure(request))
         response.set_cookie(COOKIE_NAME, cookie_value, **session_cookie_kwargs(request))
-        # Cookie はブラウザ 1 件あたり約 4KB まで。超えるとブラウザが黙って捨てて `/login` に戻るため、
-        # サイズをログに残して原因を追えるようにする。
-        if len(cookie_value) > 3800:
-            logger.warning(
-                "セッション Cookie が大きくなっています（%d バイト）。ブラウザが保存できない可能性があります。",
-                len(cookie_value),
-            )
         logger.info(
             "ログインしました: user=%s guilds=%d cookie_bytes=%d secure=%s（%s）",
             session.user_id,
@@ -479,14 +582,21 @@ def create_app(
             guilds=trimmed_guilds(guilds) or [{"id": "0", "name": "開発用サーバー", "icon": None}],
             dev=True,
         )
+        session_id = await store_session(request, session)
         response = RedirectResponse("/", status_code=302)
         response.set_cookie(
-            COOKIE_NAME, sign_session(session, app.state.session_secret), **session_cookie_kwargs(request)
+            COOKIE_NAME,
+            sign_session_id(session_id, app.state.session_secret),
+            **session_cookie_kwargs(request),
         )
         return response
 
     @app.get("/auth/logout")
     async def auth_logout(request: Request) -> RedirectResponse:
+        """Cookie を消すだけでなく、DB のセッションも削除する。"""
+        session_id = load_session_id(request.cookies.get(COOKIE_NAME), app.state.session_secret)
+        if session_id and request.app.state.db is not None:
+            await sessions.delete(request.app.state.db, session_id)
         response = RedirectResponse("/login", status_code=302)
         response.delete_cookie(COOKIE_NAME, path="/", secure=cookie_secure(request))
         return response
@@ -496,16 +606,24 @@ def create_app(
     async def overview(request: Request, session: Session = Depends(page_session)) -> HTMLResponse:
         database = db(request)
         cards: list[dict[str, Any]] = []
-        for guild in session.guilds:
+        try:
+            # ログイン後参加したサーバーも出す（60 秒キャッシュ）。Discord が不調なら保存済み一覧を使う。
+            guilds = await current_guilds(session)
+        except HTTPException:
+            guilds = session.guilds
+        for guild in guilds:
             guild_id = _to_int(guild.get("id"))
             if guild_id is None:
                 continue
             summary = await analytics.summary(database, guild_id, days=7)
             snapshot = bot_bridge.find_guild(guild_id) or {}
+            name = snapshot.get("name") or guild.get("name") or "名称不明のサーバー"
             cards.append(
                 {
                     "id": guild_id,
-                    "name": snapshot.get("name") or guild.get("name") or "名称不明のサーバー",
+                    "name": name,
+                    "icon_url": guild_icon_url(guild_id, guild.get("icon")),
+                    "initial": str(name)[:1],
                     "bot_present": bool(snapshot),
                     "detections": summary["detections_total"],
                     "released": summary["detections_released"],
@@ -518,7 +636,17 @@ def create_app(
                     "invite_url": None if snapshot else build_invite_url(web_settings.client_id, guild_id),
                 }
             )
-        return render(request, "overview.html", session=session, active="overview", cards=cards)
+        present = sum(1 for card in cards if card["bot_present"])
+        return render(
+            request,
+            "overview.html",
+            session=session,
+            active="overview",
+            cards=cards,
+            guild_total=len(cards),
+            present_total=present,
+            absent_total=len(cards) - present,
+        )
 
     @app.get("/guilds/{guild_id}/settings", response_class=HTMLResponse)
     async def settings_page(request: Request, guild_id: int, session: Session = Depends(page_session)) -> HTMLResponse:
@@ -653,24 +781,53 @@ def create_app(
             punishment_total=punishment_total,
         )
 
+    LOG_KINDS = {"all": "すべて", "detections": "検知", "punishments": "処罰", "audit": "設定変更"}
+
     @app.get("/guilds/{guild_id}/logs", response_class=HTMLResponse)
-    async def logs_page(request: Request, guild_id: int, session: Session = Depends(page_session)) -> HTMLResponse:
+    async def logs_page(
+        request: Request,
+        guild_id: int,
+        q: str = "",
+        kind: str = "all",
+        session: Session = Depends(page_session),
+    ) -> HTMLResponse:
         guild = await guild_access(session, guild_id)
         database = db(request)
         snapshot = bot_bridge.find_guild(guild_id) or {}
+        search = q.strip()[:100]
+        active_kind = kind if kind in LOG_KINDS else "all"
+        # 種別を絞ったときは、その種別だけ DB から読む（重い画面を軽くする）。
+        detections = (
+            await detection_service.recent(database, guild_id, limit=50, query=search)
+            if active_kind in ("all", "detections")
+            else []
+        )
+        punishments = (
+            await moderation.recent(database, guild_id, limit=30, query=search)
+            if active_kind in ("all", "punishments")
+            else []
+        )
+        audit = (
+            await dashboard.list_logs(database, guild_id, limit=30, query=search)
+            if active_kind in ("all", "audit")
+            else []
+        )
         return render(
             request,
             "logs.html",
             session=session,
             guild=guild,
             active="logs",
-            detections=await detection_service.recent(database, guild_id, limit=50),
-            punishments=await moderation.recent(database, guild_id, limit=30),
+            detections=detections,
+            punishments=punishments,
             tickets=await analytics.ticket_summary(database, guild_id),
             usage=await analytics.usage_summary(database, guild_id),
-            audit=await dashboard.list_logs(database, guild_id, limit=30),
+            audit=audit,
             channels=snapshot.get("channels") or [],
             punishment_labels=PUNISHMENT_LABELS,
+            log_kinds=LOG_KINDS,
+            active_kind=active_kind,
+            search=search,
             released=request.query_params.get("released"),
             error=request.query_params.get("error"),
         )

@@ -6,16 +6,11 @@
     <h1>統計・アナリティクス</h1>
     <p class="lead">検知・処罰・チケット・コマンド利用の流れを、期間を変えて確認できます。</p>
   </div>
-  <form class="period" method="get" action="/guilds/{{ guild.id }}/analytics">
-    <label class="field inline">
-      <span>期間</span>
-      <select name="days" onchange="this.form.submit()">
-        {% for option in [7, 14, 30, 90] %}
-        <option value="{{ option }}" {{ 'selected' if days == option }}>直近 {{ option }} 日</option>
-        {% endfor %}
-      </select>
-    </label>
-  </form>
+  <div class="segmented" role="group" aria-label="集計する期間">
+    {% for option in [7, 30, 90] %}
+    <a class="segment {{ 'active' if days == option }}" href="/guilds/{{ guild.id }}/analytics?days={{ option }}" {{ 'aria-current=page' if days == option }}>直近 {{ option }} 日</a>
+    {% endfor %}
+  </div>
 </section>
 
 <div class="stat-row wide">
@@ -29,6 +24,32 @@
     <span class="stat-label">レイテンシ (ms)</span>
   </div>
 </div>
+
+{% set released_ratio = (data.detections_released / data.detections_total * 100) if data.detections_total else 0 %}
+{% set command_total = data.commands.totals.success + data.commands.totals.failure %}
+{% set command_ratio = (data.commands.totals.success / command_total * 100) if command_total else 0 %}
+{% set ticket_ratio = (data.tickets.closed / data.tickets.total * 100) if data.tickets.total else 0 %}
+<section class="card">
+  <h2>比率で見る（{{ days }}日）</h2>
+  <ul class="bar-list">
+    <li>
+      <span class="bar-label">誤検知解除率</span>
+      <span class="bar-track"><span class="bar-fill alt" style="width: {{ released_ratio | round(1) }}%"></span></span>
+      <span class="bar-value">{{ released_ratio | round(0) | int }}%</span>
+    </li>
+    <li>
+      <span class="bar-label">コマンド成功率</span>
+      <span class="bar-track"><span class="bar-fill" style="width: {{ command_ratio | round(1) }}%"></span></span>
+      <span class="bar-value">{{ command_ratio | round(0) | int }}%</span>
+    </li>
+    <li>
+      <span class="bar-label">チケット終了率</span>
+      <span class="bar-track"><span class="bar-fill" style="width: {{ ticket_ratio | round(1) }}%"></span></span>
+      <span class="bar-value">{{ ticket_ratio | round(0) | int }}%</span>
+    </li>
+  </ul>
+  <p class="muted small">検知のうち誤検知として解除した割合が高いほど、検知が厳しすぎる可能性があります（プリセットを「ゆるめ」に）。</p>
+</section>
 
 <section class="card">
   <h2>日別の検知件数</h2>

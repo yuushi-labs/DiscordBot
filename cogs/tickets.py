@@ -673,10 +673,14 @@ async def _send_transcript(
         logger.exception("ログチャンネル設定の取得に失敗しました")
         settings = None
     log_channel = guild.get_channel(settings.log_channel_id) if settings and settings.log_channel_id else None
-    file = discord.File(io.BytesIO(text.encode("utf-8")), filename=filename)
+    # 送信に失敗したときに同じ File を使い回すと中身が空になるため、送信先ごとに作り直す。
     if isinstance(log_channel, discord.TextChannel):
         try:
-            await log_channel.send(embed=closure_embed, file=file, allowed_mentions=discord.AllowedMentions.none())
+            await log_channel.send(
+                embed=closure_embed,
+                file=discord.File(io.BytesIO(text.encode("utf-8")), filename=filename),
+                allowed_mentions=discord.AllowedMentions.none(),
+            )
             return True
         except discord.HTTPException:
             logger.warning("チケット終了ログの送信に失敗しました（DM へ切り替えます）")
@@ -987,6 +991,7 @@ class Tickets(commands.Cog):
         )
 
     @ticket.command(name="close", description="このチャンネルのチケットを閉じます（確認あり）。")
+    @commands.guild_only()
     async def close(self, ctx: commands.Context) -> None:
         if ctx.channel is None:
             return
@@ -999,9 +1004,8 @@ class Tickets(commands.Cog):
             return
         if not isinstance(ctx.author, discord.Member):
             return
-        if ctx.author.id != ticket.user_id and not (
-            ctx.author.guild_permissions.administrator or ctx.author.guild_permissions.manage_channels
-        ):
+        if ctx.author.id != ticket.user_id and not await _member_is_staff(ctx.author, ctx.guild, self.bot.db):
+            # ボタン（`_can_close`）と同じ基準にする（設定済みの管理者/Mod ロールもスタッフ扱い）。
             await ctx.reply(
                 embed=error_embed("権限がありません", "チケットを閉じられるのは作成者かスタッフだけです。"),
                 mention_author=False,

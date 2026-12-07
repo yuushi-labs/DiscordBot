@@ -86,21 +86,27 @@ async def list_logs(
     guild_id: int | None = None,
     *,
     limit: int = 50,
+    query: str | None = None,
 ) -> list[AuditLog]:
-    """新しい順に監査ログを返す（`guild_id` 省略で全ギルド）。"""
+    """新しい順に監査ログを返す（`guild_id` 省略で全ギルド）。
+
+    `query` を渡すと操作した人・操作・内容で絞り込む。
+    """
+    sql = "SELECT * FROM dashboard_audit_logs"
+    params: list = []
     if guild_id is None:
-        cursor = await db.conn.execute(
-            "SELECT * FROM dashboard_audit_logs ORDER BY created_at DESC, id DESC LIMIT ?",
-            (int(limit),),
-        )
+        sql += " WHERE 1 = 1"
     else:
-        cursor = await db.conn.execute(
-            """
-            SELECT * FROM dashboard_audit_logs
-            WHERE guild_id = ? ORDER BY created_at DESC, id DESC LIMIT ?
-            """,
-            (int(guild_id), int(limit)),
-        )
+        sql += " WHERE guild_id = ?"
+        params.append(int(guild_id))
+    text = (query or "").strip()
+    if text:
+        like = f"%{text}%"
+        sql += " AND (actor LIKE ? OR action LIKE ? OR detail LIKE ?)"
+        params.extend([like, like, like])
+    sql += " ORDER BY created_at DESC, id DESC LIMIT ?"
+    params.append(int(limit))
+    cursor = await db.conn.execute(sql, tuple(params))
     rows = await cursor.fetchall()
     await cursor.close()
     return [_row(row) for row in rows]

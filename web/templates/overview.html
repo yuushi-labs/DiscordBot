@@ -4,7 +4,7 @@
 <section class="hero">
   <div>
     <h1>おかえりなさい、{{ session.name }} さん</h1>
-    <p class="lead">このサーバーの様子をひと目で。数字をタップすると、くわしい統計やログへ移動できます。</p>
+    <p class="lead">管理できるサーバーの様子をひと目で。数字をタップすると、くわしい統計やログへ移動できます。</p>
   </div>
   <div class="status-strip">
     <span class="dot {{ 'dot-on' if bot_status.ready else 'dot-off' }}"></span>
@@ -21,13 +21,36 @@
   <h2>操作できるサーバーがありません</h2>
   <p>Discord の「管理者」または「サーバー管理」権限を持つサーバーだけがここに表示されます。Bot を導入したサーバーの管理者に確認してください。</p>
 </section>
-{% endif %}
+{% else %}
+<div class="toolbar" data-guild-toolbar>
+  <input
+    type="search"
+    class="toolbar-search"
+    placeholder="サーバー名で検索"
+    aria-label="サーバー名で検索"
+    data-guild-filter-search
+    autocomplete="off"
+  />
+  <div class="segmented" role="group" aria-label="導入状態で絞り込み">
+    <button type="button" class="segment active" data-guild-filter="all" aria-pressed="true">すべて {{ guild_total }}</button>
+    <button type="button" class="segment" data-guild-filter="present" aria-pressed="false">導入済み {{ present_total }}</button>
+    <button type="button" class="segment" data-guild-filter="absent" aria-pressed="false">未導入 {{ absent_total }}</button>
+  </div>
+</div>
+<p class="muted small" data-guild-filter-empty hidden>条件に合うサーバーがありません。</p>
 
-<div class="grid">
+<div class="grid" data-guild-cards>
   {% for card in cards %}
-  <article class="card guild-card">
+  <article class="card guild-card" data-guild-card data-name="{{ card.name|lower }}" data-present="{{ '1' if card.bot_present else '0' }}">
     <header class="card-head">
-      <h2>{{ card.name }}</h2>
+      <div class="guild-title">
+        {% if card.icon_url %}
+        <img class="guild-icon guild-icon-lg" src="{{ card.icon_url }}" alt="" width="40" height="40" loading="lazy" />
+        {% else %}
+        <span class="guild-icon guild-icon-lg guild-icon-fallback" aria-hidden="true">{{ card.initial }}</span>
+        {% endif %}
+        <h2>{{ card.name }}</h2>
+      </div>
       <span class="badge {{ 'badge-ok' if card.bot_present else 'badge-muted' }}">{{ 'Bot 導入済み' if card.bot_present else 'Bot 未導入' }}</span>
     </header>
     {% if card.members %}<p class="muted small">メンバー {{ card.members }} 人</p>{% endif %}
@@ -61,8 +84,9 @@
     </div>
     <p class="muted small">7日間のコマンド実行: {{ card.commands.success + card.commands.failure }} 回（成功 {{ card.commands.success }} / 失敗 {{ card.commands.failure }}）</p>
     <div class="actions">
-      <a class="button button-primary" href="/guilds/{{ card.id }}/settings">設定をひらく</a>
-      <a class="button" href="/guilds/{{ card.id }}/analytics">統計を見る</a>
+      <a class="button button-primary" href="/guilds/{{ card.id }}/settings">⚙️ 設定</a>
+      <a class="button" href="/guilds/{{ card.id }}/analytics">📊 統計</a>
+      <a class="button" href="/guilds/{{ card.id }}/logs">📋 ログ</a>
     </div>
     {% if not card.bot_present and card.invite_url %}
     <div class="invite-hint">
@@ -73,4 +97,5 @@
   </article>
   {% endfor %}
 </div>
+{% endif %}
 {% endblock %}
