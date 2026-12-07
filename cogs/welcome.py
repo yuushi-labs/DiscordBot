@@ -257,7 +257,6 @@ class Welcome(commands.Cog):
         embed_color="Embed の色（#57F287 のような 16 進数）",
     )
     @commands.has_guild_permissions(manage_guild=True)
-    @commands.bot_has_guild_permissions(manage_roles=True)
     async def setup(
         self,
         ctx: commands.Context,
@@ -293,6 +292,18 @@ class Welcome(commands.Cog):
                     mention_author=False,
                 )
                 return
+            if roles:
+                me = guild.me
+                if me is None or not me.guild_permissions.manage_roles:
+                    # 自動ロールを付けるには「ロールの管理」が必要（メッセージだけの設定は通す）。
+                    await ctx.reply(
+                        embed=error_embed(
+                            "自動ロールを設定できません",
+                            "Bot に「ロールの管理」権限がありません。権限を付けるか、`auto_roles` を外して設定してください。",
+                        ),
+                        mention_author=False,
+                    )
+                    return
             fields["auto_role_ids"] = [role.id for role in roles]
         try:
             settings = await welcome_service.update_settings(self.bot.db, guild.id, **fields)

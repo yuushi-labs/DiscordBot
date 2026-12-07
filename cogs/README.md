@@ -276,7 +276,7 @@
 | コマンド | 種別 | 権限 | 説明 | 主な引数 |
 | --- | --- | --- | --- | --- |
 | `/welcome` | ハイブリッド | 全員 | 現在の設定を表示 | なし |
-| `/welcome setup` | ハイブリッド | `manage_guild`＋Bot `manage_roles` | 通知先・メッセージ・Embed・自動ロールを設定 | `channel` `join_message` `leave_message` `auto_roles` `enabled` `embed_title` `embed_color` |
+| `/welcome setup` | ハイブリッド | `manage_guild`（自動ロール指定時は Bot `manage_roles`） | 通知先・メッセージ・Embed・自動ロールを設定 | `channel` `join_message` `leave_message` `auto_roles` `enabled` `embed_title` `embed_color` |
 | `/welcome status` | ハイブリッド | 全員 | 現在の設定を表示 | なし |
 
 ### 永続 View

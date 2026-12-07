@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import logging
 from typing import TYPE_CHECKING
 
@@ -404,16 +405,27 @@ class RolePanel(commands.Cog):
             field(embed, "⚠️ 操作できないロール", "\n".join(blocked), inline=False)
         message = await target.send(embed=embed)
 
-        panel = await rolepanel_service.create_panel(
-            self.bot.db,
-            message_id=message.id,
-            guild_id=guild.id,
-            channel_id=target.id,
-            title=title,
-            description=description or "",
-            mode=mode,
-            role_ids=[role.id for role in resolved],
-        )
+        try:
+            panel = await rolepanel_service.create_panel(
+                self.bot.db,
+                message_id=message.id,
+                guild_id=guild.id,
+                channel_id=target.id,
+                title=title,
+                description=description or "",
+                mode=mode,
+                role_ids=[role.id for role in resolved],
+            )
+        except Exception:
+            # 登録できなかったパネルを残さない（ボタンを押しても «パネルが見つかりません» になるため）。
+            logger.exception("ロールパネルの登録に失敗しました: %s", message.id)
+            with contextlib.suppress(discord.HTTPException):
+                await message.delete()
+            await ctx.reply(
+                embed=error_embed("作成できません", "パネルの登録に失敗しました。もう一度お試しください。"),
+                mention_author=False,
+            )
+            return
         await message.edit(embed=panel_embed(panel, guild), view=RolePanelView(panel, guild))
         await ctx.reply(
             embed=success_embed(
