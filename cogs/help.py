@@ -238,18 +238,29 @@ def build_genre_embed(bot: DiscordBot, genre: Genre) -> discord.Embed:
     return embed
 
 
-def build_help_view(bot: DiscordBot, page: int = 0, registry: list[discord.ui.View] | None = None) -> HelpView:
-    return HelpView(bot, page, registry)
+def build_help_view(
+    bot: DiscordBot, page: int = 0, registry: list[discord.ui.View] | None = None, *, persistent: bool = False
+) -> HelpView:
+    return HelpView(bot, page, registry, persistent=persistent)
 
 
 class HelpView(discord.ui.View):
     """ヘルプのページ送り（永続 View。`cog_load()` で登録する）。"""
 
-    def __init__(self, bot: DiscordBot, page: int = 0, registry: list[discord.ui.View] | None = None) -> None:
+    def __init__(
+        self,
+        bot: DiscordBot,
+        page: int = 0,
+        registry: list[discord.ui.View] | None = None,
+        *,
+        persistent: bool = False,
+    ) -> None:
         super().__init__(timeout=None)
         self.bot = bot
         self.page = max(0, min(int(page), len(GENRES) - 1))
         self._registry = registry
+        # 再起動後も押下を処理する登録済み View は停止しない（それ以外は置き換えたら停止する）。
+        self._persistent = persistent
         self._build_items()
 
     def _build_items(self) -> None:
@@ -302,12 +313,18 @@ class HelpView(discord.ui.View):
         self.page = max(0, min(int(page), len(GENRES) - 1))
         genre = GENRES[self.page]
         view = build_help_view(self.bot, self.page, self._registry)
-        if self._registry is not None:
-            self._registry.append(view)
         await interaction.response.edit_message(
             embed=build_genre_embed(self.bot, genre),
             view=view,
         )
+        # このメッセージを置き換えた旧 View は不要になるため停止し、登録からも外す。
+        # 永続処理用に登録された View は、別のメッセージの押下も処理できるよう残す。
+        if self._registry is not None:
+            if not self._persistent:
+                self.stop()
+                if self in self._registry:
+                    self._registry.remove(self)
+            self._registry.append(view)
 
     def _page_from_message(self, interaction: discord.Interaction) -> int:
         """いま表示されているページをメッセージの Embed から求める。
@@ -345,10 +362,12 @@ class Help(commands.Cog):
     def __init__(self, bot: DiscordBot) -> None:
         self.bot = bot
         self._views: list[discord.ui.View] = []
-        self._view = HelpView(bot, 0, self._views)
+        self._view = build_help_view(bot, 0, self._views, persistent=True)
 
     async def cog_load(self) -> None:
-        self._views = [self._view]
+        # 初期 View と Cog が同じリストを共有する（cog_unload で追加分もまとめて止められる）。
+        if self._view not in self._views:
+            self._views.append(self._view)
         for view in self._views:
             self.bot.add_view(view)
 

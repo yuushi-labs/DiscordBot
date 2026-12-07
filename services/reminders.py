@@ -142,13 +142,17 @@ async def cancel(db: Database, reminder_id: int, user_id: int) -> bool:
 
 
 async def due(db: Database, *, now: datetime | None = None, limit: int = 20) -> list[Reminder]:
-    """期限が来た未送信のリマインダー（古い順）。"""
+    """期限が来た未送信のリマインダー（古い順）。
+
+    `retry_count` は「これまでに予約した再試行回数」。上限回数目の再試行も実行して
+    その結果（成功／上限超過）を記録できるよう、上限値ちょうどまで対象に含める。
+    """
     moment = (now or datetime.now(UTC)).isoformat()
     cursor = await db.conn.execute(
         """
         SELECT * FROM reminders
         WHERE sent_at IS NULL AND canceled = 0 AND due_at <= ?
-          AND retry_count < ?
+          AND retry_count <= ?
           AND (next_attempt_at IS NULL OR next_attempt_at <= ?)
         ORDER BY due_at ASC LIMIT ?
         """,
@@ -171,16 +175,27 @@ async def mark_sent(db: Database, reminder_id: int, message_id: int | None = Non
 async def retry_later(db: Database, reminder_id: int, *, seconds: int = 300) -> bool:
     """送信に失敗したリマインダーを、しばらく期限到来の一覧から外す（後続を詰まらせない）。
 
-    再試行回数が上限に達したら `False` を返す（呼び出し側は送信を諦めて記録する）。
+    再試行が上限（`MAX_SEND_RETRIES`）に達しても送れない通知は、この関数で終了状態に
+    記録してから `False` を返す（呼び出し側は送信を諦めるだけでよい）。未送信のまま
+    一覧や登録上限の枠に残り続けないよう、終了の記録はここに集約する。
     """
     async with db.transaction() as conn:
-        cursor = await conn.execute("SELECT retry_count FROM reminders WHERE id = ?", (int(reminder_id),))
+        cursor = await conn.execute(
+            "SELECT retry_count FROM reminders WHERE id = ? AND sent_at IS NULL AND canceled = 0",
+            (int(reminder_id),),
+        )
         row = await cursor.fetchone()
         await cursor.close()
         if row is None:
             return False
         count = int(row["retry_count"] or 0)
+        now = _now()
         if count >= MAX_SEND_RETRIES:
+            # 送信を諦めた終了状態として記録し、一覧・登録枠から外す。
+            await conn.execute(
+                "UPDATE reminders SET sent_at = ?, completed_at = ? WHERE id = ? AND sent_at IS NULL AND canceled = 0",
+                (now, now, int(reminder_id)),
+            )
             return False
         await conn.execute(
             "UPDATE reminders SET next_attempt_at = ?, retry_count = ? WHERE id = ? AND sent_at IS NULL",

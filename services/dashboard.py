@@ -7,6 +7,8 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any
 
+import aiosqlite
+
 from services.database import Database
 
 
@@ -36,7 +38,12 @@ def _row(row) -> AuditLog:
 
 
 async def record_with_conn(
-    conn, *, guild_id: int | None, actor: str, action: str, detail: dict[str, Any] | None = None
+    conn: aiosqlite.Connection,
+    *,
+    guild_id: int | None,
+    actor: str,
+    action: str,
+    detail: dict[str, Any] | None = None,
 ) -> None:
     """既存のトランザクション内で監査ログを 1 件追加する（設定変更と同じ確定にする）。"""
     await conn.execute(

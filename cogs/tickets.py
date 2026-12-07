@@ -108,6 +108,18 @@ class TicketPanelView(discord.ui.View):
                     await interaction.client.fetch_channel(latest.channel_id)  # type: ignore[attr-defined]
                 except discord.NotFound:
                     pass
+                except (discord.Forbidden, discord.HTTPException):
+                    # 確認できないまま枠を解放すると二重作成になるため、枠を保持して案内する。
+                    logger.warning("終了済みチケットのチャンネルを確認できませんでした: %s", latest.channel_id)
+                    await interaction.response.send_message(
+                        embed=error_embed(
+                            "チケットの状態を確認できません",
+                            "前回のチケットの終了処理が残っている可能性があります。少し待ってから、"
+                            "もう一度「チケットを作成」を押してください。解決しない場合はサーバー管理者にご連絡ください。",
+                        ),
+                        ephemeral=True,
+                    )
+                    return
                 else:
                     existing = latest
         if existing is not None:
@@ -479,11 +491,14 @@ class TicketCloseView(discord.ui.View):
             return
         channel = interaction.channel
         ticket = await ticket_service.get_by_channel(interaction.client.db, channel.id)  # type: ignore[attr-defined]
-        if ticket is None or ticket.status != "open":
+        if ticket is None:
             await interaction.response.send_message(
-                embed=error_embed("すでに閉じています", "このチケットは終了済みです。"), ephemeral=True
+                embed=error_embed("チケットではありません", "このチャンネルはチケットとして登録されていません。"),
+                ephemeral=True,
             )
             return
+        # 会話ログの保存や削除に失敗して「終了済み」のままチャンネルが残っている場合は、
+        # もう一度押されたら終了処理（Transcript 保存と削除）を再試行する。
         if not await _can_close(interaction, ticket):
             return
 
@@ -976,7 +991,7 @@ class Tickets(commands.Cog):
         if ctx.channel is None:
             return
         ticket = await ticket_service.get_by_channel(self.bot.db, ctx.channel.id)
-        if ticket is None or ticket.status != "open":
+        if ticket is None:
             await ctx.reply(
                 embed=error_embed("チケットではありません", "チケットチャンネル内で実行してください。"),
                 mention_author=False,

@@ -329,7 +329,7 @@ Cogs の管理を Bot オーナー専用コマンドとして用意する。
 - **期限もの（リマインダー・抽選・`duration` 付き投票）は `tasks.loop`（20 秒間隔）で処理**する。ループは `on_ready` で開始し、`cog_unload()` で停止する。期限は UTC の ISO 8601 で保存する。
 - **AFK の自動返信はメッセージ 1 件につき 1 回**。本人の通常発言で自動解除し、解除時に「おかえりなさい！離席時間: ○分 ／ 離席中のメンション: ○件」を表示する（`afk_states.mention_count`）。
 - **ユーザー入力は `allowed_mentions` を明示**してメンションの暴発を防ぐ（タグ・Embed・抽選結果を除き `AllowedMentions.none()`）。
-- **スキーマは v7**（v6 の `reminders.next_attempt_at` に加え、`reminders.retry_count` を追加。送信失敗の再試行を上限付きで行い、後続の通知を詰まらせない）。`services/database.py` の `MIGRATIONS` に追記し、WAL・`busy_timeout`・`foreign_keys` は維持する。
+- **スキーマは v7**（v6 の `reminders.next_attempt_at` に加え、`reminders.retry_count` を追加。送信失敗の再試行を上限付きで行い、後続の通知を詰まらせない。上限まで再試行しても送れない通知は終了状態に記録し、一覧や登録枠に残さない）。`services/database.py` の `MIGRATIONS` に追記し、WAL・`busy_timeout`・`foreign_keys` は維持する。
 
 ### 9.7 UX 徹底改良（第 3 弾・人気 Bot の口コミ反映）
 

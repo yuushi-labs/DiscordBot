@@ -210,10 +210,10 @@ class RolePanelView(discord.ui.View):
         await interaction.response.defer(ephemeral=True)
         added_ok: list[discord.Role] = []
         try:
-            # 先に付与し、成功してから外す（付与に失敗したときに古いロールだけ残らないように）。
-            if add_roles:
-                await member.add_roles(*add_roles, reason="ロールパネル")
-                added_ok = list(add_roles)
+            # 付与は 1 つずつ行い、途中で失敗しても成功済みのロールだけを巻き戻せるようにする。
+            for role in add_roles:
+                await member.add_roles(role, reason="ロールパネル")
+                added_ok.append(role)
             if remove_roles:
                 await member.remove_roles(*remove_roles, reason="ロールパネル")
         except discord.Forbidden:
@@ -230,10 +230,10 @@ class RolePanelView(discord.ui.View):
             return
         except discord.HTTPException:
             logger.exception("ロールパネルでロール変更に失敗しました")
-            if added_ok and (remove_roles or add_roles):
-                # 付与だけ成功した可能性があるため、元のロール構成へ戻す。
+            if added_ok:
+                # 付与だけ成功した可能性があるため、記録済みのロールを巻き戻す。
                 try:
-                    await member.remove_roles(*add_roles, reason="ロールパネル（切り替え失敗の巻き戻し）")
+                    await member.remove_roles(*added_ok, reason="ロールパネル（切り替え失敗の巻き戻し）")
                 except discord.HTTPException:
                     logger.warning("ロールパネルの巻き戻しに失敗しました user=%s", member.id)
             await interaction.followup.send(

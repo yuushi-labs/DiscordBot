@@ -82,3 +82,29 @@ def test_search_embed_lists_usage(bot):
     text = "\n".join(field.value for field in embed.fields)
     assert "/poll" in text and ".!poll" in text
     assert "全員" in text
+
+
+def test_persistent_help_view_shares_cog_registry(bot):
+    """初期 View と Cog が同じ登録リストを共有し、cog_unload で追加分も止められる。"""
+    cog = bot.get_cog("Help")
+    assert cog is not None
+    assert cog._view._registry is cog._views
+    assert cog._view in cog._views
+
+
+async def test_paging_replaces_view_in_registry(bot):
+    """置き換えた View は登録リストから外れ、新しい View だけが残る。"""
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock, MagicMock
+
+    registry: list = []
+    view = help_cog.build_help_view(bot, 0, registry)
+    registry.append(view)
+    interaction = MagicMock()
+    interaction.message = SimpleNamespace(embeds=[])
+    interaction.response = SimpleNamespace(edit_message=AsyncMock())
+
+    await view.next_page(interaction)
+
+    assert view not in registry
+    assert registry and registry[-1] is not view

@@ -349,9 +349,21 @@ class PollView(discord.ui.View):
                 embed=warning_embed("締め切られています", "このアンケートはすでに終了しています。"), ephemeral=True
             )
             return
-        # 期限ループと同じ表示更新処理を使い、失敗したら次の周期で再試行する。
+        # 押されたメッセージを直接更新する（メッセージの再取得に依存しない）。
+        # 更新に失敗したら保留へ登録し、期限ループの再試行に任せる。
         _PENDING_DISPLAY.add(interaction.message.id)
-        await _refresh_ended(interaction.client, interaction.message.id)  # type: ignore[attr-defined]
+        try:
+            async with _display_lock(interaction.message.id):
+                counts, voters, total = await poll_service.snapshot(db, interaction.message.id)
+                latest = await poll_service.get(db, interaction.message.id) or ended_poll
+                await interaction.edit_original_response(
+                    embed=poll_embed(latest, counts, voters=voters, total=total, ended=True),
+                    view=PollView(latest),
+                )
+        except Exception:
+            logger.exception("投票の締切表示を更新できませんでした: %s", interaction.message.id)
+        else:
+            _PENDING_DISPLAY.discard(interaction.message.id)
         await interaction.followup.send(embed=success_embed("締め切りました"), ephemeral=True)
 
 
@@ -405,6 +417,8 @@ class Polls(commands.Cog):
         ended = await poll_service.end(self.bot.db, message_id)
         if ended is None:
             return
+        # 表示更新（DB 例外を含む）に失敗しても次の周期で再試行できるよう、先に保留へ登録する。
+        _PENDING_DISPLAY.add(message_id)
         await _refresh_ended(self.bot, message_id)
 
     @commands.hybrid_command(name="poll", description="ボタン式の投票・アンケートを作成します。")

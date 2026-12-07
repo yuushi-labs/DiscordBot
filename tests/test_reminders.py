@@ -94,3 +94,19 @@ async def test_complete_is_once_and_owner_only(db):
     assert await reminders.complete(db, 777, 3) is True
     assert await reminders.complete(db, 777, 3) is False
     assert await reminders.snooze(db, 777, 3, 60) is None
+
+
+async def test_retry_later_ends_after_limit(db):
+    now = datetime(2026, 12, 6, 12, 0, tzinfo=UTC)
+    reminder = await reminders.create(db, guild_id=1, channel_id=2, user_id=3, content="x", seconds=60, now=now)
+    for _attempt in range(1, reminders.MAX_SEND_RETRIES + 1):
+        assert await reminders.retry_later(db, reminder.id) is True
+        due = await reminders.due(db, now=datetime.now(UTC) + timedelta(minutes=10))
+        # 上限回数目の再試行も対象に含め、失敗を記録できるようにする。
+        assert [item.id for item in due] == [reminder.id]
+        # 次回の期限到来まで一覧からは外れる。
+        assert await reminders.due(db, now=datetime.now(UTC)) == []
+    # 上限回数目の再試行が失敗したら終了状態にし、未送信のまま一覧や登録枠に残さない。
+    assert await reminders.retry_later(db, reminder.id) is False
+    assert await reminders.list_active(db, 3) == []
+    assert await reminders.retry_later(db, reminder.id) is False
