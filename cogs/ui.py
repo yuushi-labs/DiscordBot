@@ -26,7 +26,7 @@ _ID_RE = re.compile(r"\d{5,25}")
 def _split_role_tokens(text: str) -> list[str]:
     """ロール指定を分割する。引用符（"..." / '...'）で囲んだ名前は 1 つとして扱う。"""
     tokens: list[str] = []
-    pattern = r'"([^"]*)"|\'([^\']*)\'|([^\s,、]+)'
+    pattern = r'"([^"]*)"(?=[\s,、]|$)|\'([^\']*)\'(?=[\s,、]|$)|([^\s,、]+)'
     for double_quoted, single_quoted, bare in re.findall(pattern, text):
         value = double_quoted or single_quoted or bare
         if value and value.strip():

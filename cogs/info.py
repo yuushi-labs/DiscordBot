@@ -21,7 +21,7 @@ if TYPE_CHECKING:
 def _date(moment: datetime | discord.utils.Snowflake | None) -> str:
     if moment is None:
         return "不明"
-    return f"<t:{int(moment.timestamp())}:F> (<t:{int(moment.timestamp())}:R)>"
+    return f"<t:{int(moment.timestamp())}:F> (<t:{int(moment.timestamp())}:R>)"
 
 
 def _date_iso(value: str | None) -> str:

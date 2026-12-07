@@ -346,15 +346,19 @@ class Giveaway(commands.Cog):
             except (discord.NotFound, discord.Forbidden, discord.HTTPException):
                 logger.warning("抽選メッセージを更新できませんでした: %s", message_id)
         if winners and announce:
-            try:
-                await channel.send(  # type: ignore[attr-defined]
-                    content="🎉 抽選の結果発表！\n"
-                    + "\n".join(f"当選: <@{user_id}>" for user_id in winners)
-                    + f"\n景品: **{giveaway.prize}**",
-                    allowed_mentions=discord.AllowedMentions(users=True),
-                )
-            except discord.HTTPException:
-                logger.warning("抽選結果を送信できませんでした: %s", message_id)
+            if isinstance(channel, discord.abc.Messageable):
+                try:
+                    await channel.send(
+                        content="🎉 抽選の結果発表！\n"
+                        + "\n".join(f"当選: <@{user_id}>" for user_id in winners)
+                        + f"\n景品: **{giveaway.prize}**",
+                        allowed_mentions=discord.AllowedMentions(users=True),
+                    )
+                except discord.HTTPException:
+                    logger.warning("抽選結果を送信できませんでした: %s", message_id)
+            else:
+                logger.warning("抽選チャンネルを取得できないため、結果は DM のみ通知します: %s", message_id)
+            # チャンネル告知の成否にかかわらず、当選者への DM は試みる。
             await self._notify_winners(giveaway, winners)
         return winners, entries_count
 

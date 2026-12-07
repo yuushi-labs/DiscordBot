@@ -10,7 +10,7 @@ from typing import Any
 
 import aiosqlite
 
-from services import heat, tuning
+from services import dashboard, heat, tuning
 from services.database import Database
 
 
@@ -134,21 +134,6 @@ def merge_overrides(current: dict[str, Any], partial: dict[str, Any]) -> dict[st
     return merged
 
 
-async def _audit_row(
-    conn,
-    *,
-    guild_id: int,
-    actor: str,
-    action: str,
-    detail: dict[str, Any],
-) -> None:
-    """設定変更の監査行を、設定の更新と同じトランザクションで追加する。"""
-    await conn.execute(
-        "INSERT INTO dashboard_audit_logs (guild_id, actor, action, detail, created_at) VALUES (?, ?, ?, ?, ?)",
-        (int(guild_id), (actor or "unknown")[:200], action[:100], json.dumps(detail, ensure_ascii=False), _now()),
-    )
-
-
 async def update_settings(
     db: Database,
     guild_id: int,
@@ -168,7 +153,7 @@ async def update_settings(
 
     if "preset" in fields and fields["preset"] not in tuning.PRESET_MULTIPLIERS:
         raise ValueError(f"不明なプリセットです: {fields['preset']}")
-    if "overrides" in fields:
+    if "overrides" in fields and not merge_overrides_flag:
         validate_overrides(fields["overrides"])
 
     async with db.transaction() as conn:
@@ -176,6 +161,7 @@ async def update_settings(
         if merge_overrides_flag and "overrides" in fields:
             fields["overrides"] = merge_overrides(current.overrides, fields["overrides"])
         if "overrides" in fields:
+            validate_overrides(fields["overrides"])
             # プリセットの既定値と合成した全段階で順序を検証する
             # （部分更新で前後の段階と矛盾するしきい値を保存させない）。
             preset = fields.get("preset", current.preset)
@@ -214,7 +200,7 @@ async def update_settings(
             values,
         )
         if audit is not None:
-            await _audit_row(
+            await dashboard.record_with_conn(
                 conn,
                 guild_id=guild_id,
                 actor=str(audit.get("actor") or ""),

@@ -95,6 +95,22 @@ class TicketPanelView(discord.ui.View):
         existing = await ticket_service.get_open_by_user(
             interaction.client.db, interaction.guild.id, interaction.user.id
         )  # type: ignore[attr-defined]
+        if existing is None:
+            latest = await ticket_service.get_latest_by_user(
+                interaction.client.db,
+                interaction.guild.id,
+                interaction.user.id,  # type: ignore[attr-defined]
+            )
+            if latest is not None and latest.status == "closed":
+                # 会話ログの保存に失敗してチャンネルを残している間は、二重作成を許さない。
+                try:
+                    await interaction.client.fetch_channel(latest.channel_id)  # type: ignore[attr-defined]
+                except discord.NotFound:
+                    latest = None
+                except (discord.Forbidden, discord.HTTPException):
+                    latest = latest
+                if latest is not None:
+                    existing = latest
         if existing is not None:
             channel = interaction.guild.get_channel(existing.channel_id)
             alive = channel is not None
@@ -114,10 +130,11 @@ class TicketPanelView(discord.ui.View):
             if not alive:
                 existing = None
         if existing is not None:
+            state = "終了処理中のチケット" if existing.status != "open" else "開いているチケット"
             await interaction.response.send_message(
                 embed=error_embed(
                     "すでにチケットがあります",
-                    f"開いているチケット: {channel.mention if channel else f'`{existing.channel_id}`'}\n"
+                    f"{state}: {channel.mention if channel else f'`{existing.channel_id}`'}\n"
                     "解決したらそのチャンネルで「チケットを閉じる」を押してください。",
                 ),
                 ephemeral=True,
@@ -604,6 +621,11 @@ async def _collect_messages(channel: discord.TextChannel) -> tuple[list[dict[str
     """
     collected: list[dict[str, object]] = []
     complete = True
+    me = channel.guild.me
+    if me is not None and not channel.permissions_for(me).read_message_history:
+        # 履歴を読めないと空の一覧が返り、空の Transcript を保存して削除してしまう。
+        logger.warning("チケットの会話履歴を読む権限がありません: %s", channel.id)
+        return collected, False
     try:
         async for message in channel.history(limit=ticket_service.MAX_TRANSCRIPT_MESSAGES, oldest_first=True):
             collected.append(

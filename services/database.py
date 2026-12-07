@@ -15,7 +15,7 @@ from typing import Any
 
 import aiosqlite
 
-SCHEMA_VERSION = 6
+SCHEMA_VERSION = 7
 
 SCHEMA_V1 = """
 CREATE TABLE IF NOT EXISTS schema_version (
@@ -289,6 +289,11 @@ SCHEMA_V6 = """
 ALTER TABLE reminders ADD COLUMN next_attempt_at TEXT;
 """
 
+# v7: 送信失敗の再試行回数（上限で打ち切る）。
+SCHEMA_V7 = """
+ALTER TABLE reminders ADD COLUMN retry_count INTEGER NOT NULL DEFAULT 0;
+"""
+
 MIGRATIONS: tuple[tuple[int, str], ...] = (
     (1, SCHEMA_V1),
     (2, SCHEMA_V2),
@@ -296,6 +301,7 @@ MIGRATIONS: tuple[tuple[int, str], ...] = (
     (4, SCHEMA_V4),
     (5, SCHEMA_V5),
     (6, SCHEMA_V6),
+    (7, SCHEMA_V7),
 )
 
 
@@ -371,11 +377,18 @@ class Database:
         途中で停止しても列の追加だけが残らず、再起動時に同じ DDL を再実行して
         `duplicate column name` で起動不能になることを防ぐ。
         """
-        current = await self.schema_version()
         for version, sql in MIGRATIONS:
-            if version <= current:
-                continue
             async with self.transaction() as conn:
+                # 書き込みロックを取った後に版を読み直す（別プロセスが先に適用した分を二重実行しない）。
+                try:
+                    cursor = await conn.execute("SELECT version FROM schema_version LIMIT 1")
+                    row = await cursor.fetchone()
+                    await cursor.close()
+                    current = int(row["version"]) if row else 0
+                except sqlite3.OperationalError:
+                    current = 0  # 初回起動（schema_version は v1 で作る）
+                if version <= current:
+                    continue
                 for statement in _statements(sql):
                     await conn.execute(statement)
                 await conn.execute("DELETE FROM schema_version")

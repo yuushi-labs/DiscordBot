@@ -238,17 +238,18 @@ def build_genre_embed(bot: DiscordBot, genre: Genre) -> discord.Embed:
     return embed
 
 
-def build_help_view(bot: DiscordBot, page: int = 0) -> HelpView:
-    return HelpView(bot, page)
+def build_help_view(bot: DiscordBot, page: int = 0, registry: list[discord.ui.View] | None = None) -> HelpView:
+    return HelpView(bot, page, registry)
 
 
 class HelpView(discord.ui.View):
     """ヘルプのページ送り（永続 View。`cog_load()` で登録する）。"""
 
-    def __init__(self, bot: DiscordBot, page: int = 0) -> None:
+    def __init__(self, bot: DiscordBot, page: int = 0, registry: list[discord.ui.View] | None = None) -> None:
         super().__init__(timeout=None)
         self.bot = bot
         self.page = max(0, min(int(page), len(GENRES) - 1))
+        self._registry = registry
         self._build_items()
 
     def _build_items(self) -> None:
@@ -297,14 +298,15 @@ class HelpView(discord.ui.View):
         self.add_item(select)
 
     async def _show(self, interaction: discord.Interaction, page: int) -> None:
-        # 同じ View インスタンスを使い続ける（Cog の解除時にまとめて停止できるように）。
+        # 表示ページに合わせた View を作り、Cog の解除時にまとめて停止できるよう登録する。
         self.page = max(0, min(int(page), len(GENRES) - 1))
         genre = GENRES[self.page]
-        self.clear_items()
-        self._build_items()
+        view = build_help_view(self.bot, self.page, self._registry)
+        if self._registry is not None:
+            self._registry.append(view)
         await interaction.response.edit_message(
             embed=build_genre_embed(self.bot, genre),
-            view=self,
+            view=view,
         )
 
     def _page_from_message(self, interaction: discord.Interaction) -> int:
@@ -343,7 +345,7 @@ class Help(commands.Cog):
     def __init__(self, bot: DiscordBot) -> None:
         self.bot = bot
         self._views: list[discord.ui.View] = []
-        self._view = HelpView(bot)
+        self._view = HelpView(bot, 0, self._views)
 
     async def cog_load(self) -> None:
         self._views = [self._view]
@@ -378,7 +380,9 @@ class Help(commands.Cog):
             return
         page = next((index for index, item in enumerate(GENRES) if item.key == genre), 0)
         embed = build_genre_embed(self.bot, GENRES[page])
-        await ctx.reply(embed=embed, view=self._view, mention_author=False)
+        view = build_help_view(self.bot, page, self._views)
+        self._views.append(view)
+        await ctx.reply(embed=embed, view=view, mention_author=False)
 
 
 async def setup(bot: DiscordBot) -> None:

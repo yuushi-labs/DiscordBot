@@ -9,6 +9,7 @@ import json
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 
+from services import dashboard
 from services.database import Database
 
 DEFAULT_JOIN_MESSAGE = "**{user}** さん、{server} へようこそ！現在のメンバー数は {count} 人です。"
@@ -259,14 +260,11 @@ async def update_settings(
             ),
         )
         if audit is not None:
-            await conn.execute(
-                "INSERT INTO dashboard_audit_logs (guild_id, actor, action, detail, created_at) VALUES (?, ?, ?, ?, ?)",
-                (
-                    int(guild_id),
-                    str(audit.get("actor") or "unknown")[:200],
-                    str(audit.get("action") or "welcome.update")[:100],
-                    json.dumps(dict(audit.get("detail") or {}), ensure_ascii=False),
-                    now,
-                ),
+            await dashboard.record_with_conn(
+                conn,
+                guild_id=guild_id,
+                actor=str(audit.get("actor") or "unknown"),
+                action=str(audit.get("action") or "welcome.update"),
+                detail=dict(audit.get("detail") or {}),
             )
     return await get_settings(db, guild_id)

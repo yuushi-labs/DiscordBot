@@ -208,13 +208,21 @@ class RolePanelView(discord.ui.View):
         member = interaction.user
         # ロール操作は複数回の API 呼び出しになるため、先に応答を保留する。
         await interaction.response.defer(ephemeral=True)
+        added_ok: list[discord.Role] = []
         try:
             # 先に付与し、成功してから外す（付与に失敗したときに古いロールだけ残らないように）。
             if add_roles:
                 await member.add_roles(*add_roles, reason="ロールパネル")
+                added_ok = list(add_roles)
             if remove_roles:
                 await member.remove_roles(*remove_roles, reason="ロールパネル")
         except discord.Forbidden:
+            if added_ok:
+                # 付与だけ成功した場合は、単一選択の状態へ戻す（両方持ったままにしない）。
+                try:
+                    await member.remove_roles(*added_ok, reason="ロールパネル（切り替え失敗の巻き戻し）")
+                except discord.HTTPException:
+                    logger.warning("ロールパネルの巻き戻しに失敗しました user=%s", member.id)
             await interaction.followup.send(
                 embed=error_embed("ロールを変更できません", "Bot の権限やロールの位置を確認してください。"),
                 ephemeral=True,
@@ -222,7 +230,7 @@ class RolePanelView(discord.ui.View):
             return
         except discord.HTTPException:
             logger.exception("ロールパネルでロール変更に失敗しました")
-            if add_roles and remove_roles:
+            if added_ok and (remove_roles or add_roles):
                 # 付与だけ成功した可能性があるため、元のロール構成へ戻す。
                 try:
                     await member.remove_roles(*add_roles, reason="ロールパネル（切り替え失敗の巻き戻し）")

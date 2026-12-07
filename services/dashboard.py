@@ -35,6 +35,22 @@ def _row(row) -> AuditLog:
     )
 
 
+async def record_with_conn(
+    conn, *, guild_id: int | None, actor: str, action: str, detail: dict[str, Any] | None = None
+) -> None:
+    """既存のトランザクション内で監査ログを 1 件追加する（設定変更と同じ確定にする）。"""
+    await conn.execute(
+        "INSERT INTO dashboard_audit_logs (guild_id, actor, action, detail, created_at) VALUES (?, ?, ?, ?, ?)",
+        (
+            int(guild_id) if guild_id is not None else None,
+            (actor or "unknown")[:200],
+            (action or "unknown")[:100],
+            json.dumps(detail or {}, ensure_ascii=False),
+            datetime.now(UTC).isoformat(),
+        ),
+    )
+
+
 async def record(
     db: Database,
     *,

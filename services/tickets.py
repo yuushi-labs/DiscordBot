@@ -202,6 +202,17 @@ async def get_open_by_user(db: Database, guild_id: int, user_id: int) -> Ticket 
     return _ticket_row(row) if row else None
 
 
+async def get_latest_by_user(db: Database, guild_id: int, user_id: int) -> Ticket | None:
+    """その利用者の最新チケット（状態を問わない）。終了処理中の重複作成を防ぐために使う。"""
+    cursor = await db.conn.execute(
+        "SELECT * FROM tickets WHERE guild_id = ? AND user_id = ? ORDER BY id DESC LIMIT 1",
+        (int(guild_id), int(user_id)),
+    )
+    row = await cursor.fetchone()
+    await cursor.close()
+    return _ticket_row(row) if row else None
+
+
 async def get_by_channel(db: Database, channel_id: int) -> Ticket | None:
     cursor = await db.conn.execute(
         "SELECT * FROM tickets WHERE channel_id = ? ORDER BY id DESC LIMIT 1",

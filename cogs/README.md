@@ -37,7 +37,7 @@
 | `cogs/tags.py` | サーバーごとのカスタムタグ（定型文・FAQ・変数展開） | `/tag` `/tag set` `/tag get` `/tag list` `/tag delete` | あり（一覧から選んで表示する Select） | 依存: `services/tags`。`{user}` `{mention}` `{server}` `{channel}` を展開 |
 | `cogs/afk.py` | AFK（離席中）登録・メンション時の自動返信・解除時の離席時間/メンション件数サマリー | `/afk` | なし | 依存: `services/afk` |
 | `cogs/giveaway.py` | 参加ボタン付き抽選（自動締切・当選発表・再抽選・開催中の編集・参加の取り消し） | `/giveaway` `/giveaway start` `/giveaway list` `/giveaway end` `/giveaway edit` `/giveaway reroll` | あり（参加 Button・参加取り消し Button） | 依存: `services/giveaway`・`services/duration`・`services/view_state`。当選確率・必須ロール・既当選者除外の再抽選・DM 通知 |
-| `cogs/tools.py` | サイコロ・ランダム選択・コイントス・Modal で Embed 作成／編集 | `/dice` `/choose` `/coinflip` `/embed` `/embed edit` | あり（Embed 作成フォームを開く Button） | 依存: `services/tools` |
+| `cogs/tools.py` | サイコロ・ランダム選択・コイントス・Modal で Embed 作成／編集 | `/dice` `/choose` `/coinflip` `/embed create` `/embed edit` | あり（Embed 作成フォームを開く Button） | 依存: `services/tools` |
 | `cogs/info.py` | 情報・統計（ユーザー・サーバー・アバター・応答速度） | `/userinfo` `/serverinfo` `/avatar` `/ping` | なし | 依存: `services/info`・`services/moderation`（間接） |
 
 - すべてのユーザー向けコマンドはハイブリッド（`/`・`.!`・`@Bot`）で実装している。プレフィックスは **`.!` の 2 文字**。
@@ -322,8 +322,8 @@
 - `@everyone` の閲覧を明示的に拒否し、作成者・サポートロール・Bot だけが見られる。
 - 連番は `ticket_panels.counter` を `BEGIN IMMEDIATE` で原子的に増やす（同時押しでも重複しない）。
 - チケットチャンネルが Discord 側で削除されていた場合は、作成時に `fetch_channel` で確認して `NotFound` のときだけ行を閉じる（作成者が新しいチケットを開けるように）。会話ログ（Transcript）を保存できない間はチャンネルを削除せず、もう一度「閉じる」で再試行できる。
-- サポートロールに `@everyone` は指定できない（チケットが全員に公開されないように）。
-- 期限ものの `tasks.loop` は 1 件の失敗で止めず、送信に失敗したリマインダーは `next_attempt_at` で 5 分待って再試行する。通知のメンションは登録者本人だけを許可する。
+- サポートロールに `@everyone` は指定できない（チケットが全員に公開されないように）。会話ログを保存できずチャンネルを残している間は、「終了処理中」として新しいチケットの作成を止める。
+- 期限ものの `tasks.loop` は 1 件の失敗で止めず、送信に失敗したリマインダーは `next_attempt_at` で 5 分待って再試行する。通知のメンションは登録者本人だけを許可する。再試行は 5 回までで、超えたら送信を諦めて記録する。
 - 1 人 1 件。すでに開いているときは既存チャンネルを案内し、連打しても増えない。
 - 閉じられるのは作成者かスタッフ（`manage_channels` / 管理者 / 設定済み管理者ロール）。担当はスタッフだけで、作成者は担当者になれない。
 - **担当の解除**: 担当者が再度「担当する」を押すと「担当を外す」Button を出し、`/ticket unclaim` でも解除できる（本人またはスタッフ）。解除するとチケット冒頭の Embed を「🙋 未担当」に戻す。
@@ -475,7 +475,7 @@
 | `/dice` | ハイブリッド | 全員 | サイコロを振る | `notation`（任意・既定 `1d6`） |
 | `/choose` | ハイブリッド | 全員 | 候補から 1 つ選ぶ | `options` |
 | `/coinflip` | ハイブリッド | 全員 | コイントス | なし |
-| `/embed` | ハイブリッド | `manage_messages` | Embed 作成フォームを開く | `channel`（任意） |
+| `/embed create` | ハイブリッド（`fallback`） | `manage_messages` | Embed 作成フォームを開く（プレフィックスは `.!embed`） | `channel`（任意） |
 | `/embed edit` | ハイブリッド | `manage_messages` | Bot が投稿した Embed を Modal で後から編集 | `message_id` `channel`（任意） |
 
 ### 永続 View
@@ -483,10 +483,10 @@
 | `custom_id` | 種類 | 対象メッセージの持ち方 | 説明 |
 | --- | --- | --- | --- |
 | `tools:embed:open` | Button | `message.id` → `view_states`（kind `tools_embed`、投稿先チャンネル） | Embed 作成 Modal を開く |
-| `tools:embed:edit` | Button | `message.id` → `view_states`（kind `tools_embed_edit`、対象チャンネルとメッセージ ID） | `.` プレフィックスから Embed 編集 Modal を開く |
+| `tools:embed:edit` | Button | `message.id` → `view_states`（kind `tools_embed_edit`、対象チャンネルとメッセージ ID） | `.!` プレフィックスから Embed 編集 Modal を開く |
 
 - Modal の送信時にも `manage_messages` を再検証する。タイトル・本文・色・フッターは `services/tools.normalize_embed` で長さと色形式を検証する。
-- `/embed edit` は Bot 自身が投稿した Embed だけを対象にし、既存の内容を Modal に初期表示する（投稿後に直せない、という不満を潰す）。プレフィックス実行では Modal を開けないため、スラッシュでの実行を案内する。
+- `/embed edit` は Bot 自身が投稿した Embed だけを対象にし、既存の内容を Modal に初期表示する（投稿後に直せない、という不満を潰す）。プレフィックス（`.!embed edit`）ではボタンを押してからフォームを開く（Modal はボタン操作から開く）。
 
 ## cogs/info.py — 情報・統計
 

@@ -122,13 +122,20 @@
     var base = { delete: 4.0, warn: 7.0, timeout: 12.0, quarantine: 18.0, kick: 26.0, ban: 34.0 };
     var multipliers = { relaxed: 1.5, standard: 1.0, strict: 0.65 };
     var inputs = document.querySelectorAll('input[data-preset-threshold]');
+    // 利用者が編集した入力は、プリセットを変えても上書きしない。
+    var edited = {};
+    inputs.forEach(function (input) {
+      var key = input.getAttribute('data-stage');
+      if (!key) return;
+      input.addEventListener('input', function () { edited[key] = true; });
+    });
     document.querySelectorAll('input[data-preset-radio]').forEach(function (radio) {
       radio.addEventListener('change', function () {
         if (!radio.checked) return;
         var factor = multipliers[radio.value] || 1.0;
         inputs.forEach(function (input) {
           var key = input.getAttribute('data-stage');
-          if (key && base[key] !== undefined) {
+          if (key && base[key] !== undefined && !edited[key]) {
             input.value = String(Math.round(base[key] * factor * 100) / 100);
           }
         });

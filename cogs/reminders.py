@@ -198,9 +198,8 @@ class Reminders(commands.Cog):
             except (discord.Forbidden, discord.NotFound):
                 logger.info("DM を送れないためチャンネルへ切り替えます: %s", reminder.id)
             except discord.HTTPException:
+                # DM だけの失敗はチャンネルへの送信を試す（どちらも失敗したら再試行）。
                 logger.exception("リマインダーの DM 送信に失敗しました: %s", reminder.id)
-                await reminder_service.retry_later(self.bot.db, reminder.id)
-                return
         channel = self.bot.get_channel(reminder.channel_id)
         if channel is None:
             try:
@@ -222,9 +221,16 @@ class Reminders(commands.Cog):
                 view=ReminderActionsView(),
                 allowed_mentions=allowed,
             )
-        except (discord.Forbidden, discord.NotFound):
-            logger.warning("リマインダーを送信できません: %s", reminder.id)
+        except discord.NotFound:
+            logger.warning("リマインダーの送信先が見つかりません: %s", reminder.id)
             await reminder_service.mark_sent(self.bot.db, reminder.id)
+            return
+        except discord.Forbidden:
+            # 権限が一時的に失われた可能性があるため、上限付きで再試行する。
+            logger.warning("リマインダーを送信できません（権限不足）: %s", reminder.id)
+            if not await reminder_service.retry_later(self.bot.db, reminder.id):
+                logger.warning("再試行の上限に達したため送信を諦めます: %s", reminder.id)
+                await reminder_service.mark_sent(self.bot.db, reminder.id)
             return
         except discord.HTTPException:
             logger.exception("リマインダーの送信に失敗しました: %s", reminder.id)

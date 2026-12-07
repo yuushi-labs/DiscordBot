@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import UTC, datetime
 
+from services import heat
 from services.database import Database
 
 
@@ -102,7 +103,7 @@ async def release_and_reset_heat(
         await cursor.close()
         if not released:
             return False
-        await conn.execute("DELETE FROM heat_state WHERE guild_id = ? AND user_id = ?", (int(guild_id), int(user_id)))
+        await heat.clear_heat_with_conn(conn, guild_id, user_id)
     return True
 
 

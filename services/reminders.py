@@ -12,6 +12,7 @@ from datetime import UTC, datetime, timedelta
 from services.database import Database
 
 MAX_ACTIVE_PER_USER = 25
+MAX_SEND_RETRIES = 5
 MAX_CONTENT = 500
 
 
@@ -30,6 +31,7 @@ class Reminder:
     dm: bool = False
     completed_at: str | None = None
     next_attempt_at: str | None = None
+    retry_count: int = 0
 
     @property
     def due_datetime(self) -> datetime:
@@ -55,6 +57,7 @@ def _row(row) -> Reminder:
         dm=bool(row["dm"]),
         completed_at=row["completed_at"],
         next_attempt_at=row["next_attempt_at"],
+        retry_count=int(row["retry_count"] or 0),
     )
 
 
@@ -145,10 +148,11 @@ async def due(db: Database, *, now: datetime | None = None, limit: int = 20) -> 
         """
         SELECT * FROM reminders
         WHERE sent_at IS NULL AND canceled = 0 AND due_at <= ?
+          AND retry_count < ?
           AND (next_attempt_at IS NULL OR next_attempt_at <= ?)
         ORDER BY due_at ASC LIMIT ?
         """,
-        (moment, moment, int(limit)),
+        (moment, MAX_SEND_RETRIES, moment, int(limit)),
     )
     rows = await cursor.fetchall()
     await cursor.close()
@@ -164,12 +168,29 @@ async def mark_sent(db: Database, reminder_id: int, message_id: int | None = Non
     return bool(updated)
 
 
-async def retry_later(db: Database, reminder_id: int, *, seconds: int = 300) -> None:
-    """送信に失敗したリマインダーを、しばらく期限到来の一覧から外す（後続を詰まらせない）。"""
-    await db.write(
-        "UPDATE reminders SET next_attempt_at = ? WHERE id = ? AND sent_at IS NULL",
-        ((datetime.now(UTC) + timedelta(seconds=max(1, int(seconds)))).isoformat(), int(reminder_id)),
-    )
+async def retry_later(db: Database, reminder_id: int, *, seconds: int = 300) -> bool:
+    """送信に失敗したリマインダーを、しばらく期限到来の一覧から外す（後続を詰まらせない）。
+
+    再試行回数が上限に達したら `False` を返す（呼び出し側は送信を諦めて記録する）。
+    """
+    async with db.transaction() as conn:
+        cursor = await conn.execute("SELECT retry_count FROM reminders WHERE id = ?", (int(reminder_id),))
+        row = await cursor.fetchone()
+        await cursor.close()
+        if row is None:
+            return False
+        count = int(row["retry_count"] or 0)
+        if count >= MAX_SEND_RETRIES:
+            return False
+        await conn.execute(
+            "UPDATE reminders SET next_attempt_at = ?, retry_count = ? WHERE id = ? AND sent_at IS NULL",
+            (
+                (datetime.now(UTC) + timedelta(seconds=max(1, int(seconds)))).isoformat(),
+                count + 1,
+                int(reminder_id),
+            ),
+        )
+    return True
 
 
 async def get_by_message(db: Database, message_id: int) -> Reminder | None:
