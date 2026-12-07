@@ -6,8 +6,9 @@ import logging
 import secrets
 from dataclasses import dataclass
 from pathlib import Path
+from urllib.parse import urlparse
 
-from config.settings import Settings
+from config.settings import Settings, derive_dashboard_url
 
 logger = logging.getLogger(__name__)
 
@@ -25,6 +26,10 @@ class WebSettings:
     redirect_uri: str = ""
     session_secret: str = ""
     dev_token: str = ""
+    # リバースプロキシ配下の公開 URL（例: https://bot.tkit.fyi）。
+    public_url: str = ""
+    # `X-Forwarded-*` を信頼する接続元（uvicorn に渡す）。
+    forwarded_allow_ips: str = "127.0.0.1,::1"
 
     @property
     def oauth_configured(self) -> bool:
@@ -34,6 +39,24 @@ class WebSettings:
     def dev_enabled(self) -> bool:
         """開発用トークンログインが有効か（既定は無効）。"""
         return bool(self.dev_token)
+
+    def public_base_url(self) -> str:
+        """ブラウザから見た公開 URL（オリジンのみ）。
+
+        `WEB_PUBLIC_URL` → `DISCORD_REDIRECT_URI` のオリジン → `http://{host}:{port}` の順で決める。
+        Cookie の `Secure` 属性はリクエストのスキームではなくこの値から決める（プロキシ配下でも
+        ブラウザ側の実際のスキームと一致させるため）。
+        """
+        return derive_dashboard_url(
+            public_url=self.public_url,
+            redirect_uri=self.redirect_uri,
+            host=self.host,
+            port=self.port,
+        )
+
+    def public_is_https(self) -> bool:
+        """公開 URL が https か（`Secure` Cookie を付けてよいか）。"""
+        return urlparse(self.public_base_url()).scheme == "https"
 
     def resolved_session_secret(self) -> str:
         """セッション署名鍵。未設定なら起動ごとのランダム鍵を作る（再起動でログアウトされる）。"""
@@ -56,6 +79,8 @@ class WebSettings:
             redirect_uri=settings.discord_redirect_uri,
             session_secret=settings.session_secret,
             dev_token=settings.dashboard_dev_token,
+            public_url=settings.web_public_url,
+            forwarded_allow_ips=settings.web_forwarded_allow_ips,
         )
 
 
@@ -74,4 +99,6 @@ def load_web_settings() -> WebSettings:
         redirect_uri=os.environ.get("DISCORD_REDIRECT_URI", "").strip(),
         session_secret=os.environ.get("SESSION_SECRET", "").strip(),
         dev_token=os.environ.get("DASHBOARD_DEV_TOKEN", "").strip(),
+        public_url=os.environ.get("WEB_PUBLIC_URL", "").strip(),
+        forwarded_allow_ips=os.environ.get("WEB_FORWARDED_ALLOW_IPS", "127.0.0.1,::1").strip() or "127.0.0.1,::1",
     )

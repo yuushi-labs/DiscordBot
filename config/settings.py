@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 from dataclasses import dataclass
 from pathlib import Path
+from urllib.parse import urlparse
 
 from dotenv import load_dotenv
 
@@ -14,6 +15,52 @@ def _env_bool(name: str, default: bool) -> bool:
     if not value:
         return default
     return value in {"1", "true", "yes", "on"}
+
+
+def _origin(value: str) -> str | None:
+    """URL（またはホスト名）から `scheme://host[:port]` だけを取り出す。"""
+    text = (value or "").strip()
+    if not text:
+        return None
+    parsed = urlparse(text if "://" in text else f"https://{text}")
+    if not parsed.scheme or parsed.scheme not in {"http", "https"}:
+        return None
+    try:
+        hostname = parsed.hostname
+    except ValueError:
+        return None
+    if not hostname or not parsed.netloc:
+        return None
+    return f"{parsed.scheme}://{parsed.netloc}"
+
+
+def derive_dashboard_url(
+    *,
+    public_url: str = "",
+    redirect_uri: str = "",
+    host: str = "127.0.0.1",
+    port: int = 8080,
+) -> str:
+    """公開ダッシュボードの URL を、設定されている値から安全に導出する。
+
+    優先順位:
+    1. `WEB_PUBLIC_URL`（リバースプロキシ配下の公開 URL。例: `https://bot.tkit.fyi`）
+    2. `DISCORD_REDIRECT_URI` のオリジン部分（例: `https://bot.tkit.fyi/auth/callback` → `https://bot.tkit.fyi`）
+    3. `http://{WEB_HOST}:{WEB_PORT}`（ローカル確認用）
+
+    パスやクエリは落としてオリジンだけを返す（`/auth/callback` をそのまま案内しない）。
+    """
+    for candidate in (public_url, redirect_uri):
+        origin = _origin(candidate)
+        if origin is not None:
+            return origin
+    host_text = (host or "").strip() or "127.0.0.1"
+    # IPv6 のリテラルは角かっこで囲む（`::1` → `[::1]`）。
+    if ":" in host_text and not host_text.startswith("["):
+        host_text = f"[{host_text}]"
+    if port in (80, 443):
+        return f"{'https' if port == 443 else 'http'}://{host_text}"
+    return f"http://{host_text}:{port}"
 
 
 @dataclass(frozen=True, slots=True)
@@ -26,11 +73,30 @@ class Settings:
     web_enabled: bool = True
     web_host: str = "127.0.0.1"
     web_port: int = 8080
+    # リバースプロキシ配下の公開 URL（例: https://bot.tkit.fyi）。`/dashboard` の案内と Cookie 属性に使う。
+    web_public_url: str = ""
+    # X-Forwarded-* を信頼する接続元（Cloudflare Tunnel は ::1 から来ることがある）。
+    web_forwarded_allow_ips: str = "127.0.0.1,::1"
     discord_client_id: str = ""
     discord_client_secret: str = ""
     discord_redirect_uri: str = ""
     session_secret: str = ""
     dashboard_dev_token: str = ""
+
+    @property
+    def dashboard_url(self) -> str:
+        """公開ダッシュボードの URL（`/dashboard` コマンド・ログの案内に使う）。"""
+        return derive_dashboard_url(
+            public_url=self.web_public_url,
+            redirect_uri=self.discord_redirect_uri,
+            host=self.web_host,
+            port=self.web_port,
+        )
+
+    @property
+    def dashboard_url_is_public(self) -> bool:
+        """`/dashboard` で案内してよい公開 URL か（ローカル待ち受けのままなら False）。"""
+        return bool(_origin(self.web_public_url) or _origin(self.discord_redirect_uri))
 
 
 def load_settings() -> Settings:
@@ -50,6 +116,8 @@ def load_settings() -> Settings:
         web_enabled=_env_bool("WEB_ENABLED", True),
         web_host=os.environ.get("WEB_HOST", "127.0.0.1").strip() or "127.0.0.1",
         web_port=int(port) if port.isdigit() else 8080,
+        web_public_url=os.environ.get("WEB_PUBLIC_URL", "").strip(),
+        web_forwarded_allow_ips=(os.environ.get("WEB_FORWARDED_ALLOW_IPS", "127.0.0.1,::1").strip() or "127.0.0.1,::1"),
         discord_client_id=os.environ.get("DISCORD_CLIENT_ID", "").strip(),
         discord_client_secret=os.environ.get("DISCORD_CLIENT_SECRET", "").strip(),
         discord_redirect_uri=os.environ.get("DISCORD_REDIRECT_URI", "").strip(),

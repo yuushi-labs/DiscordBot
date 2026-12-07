@@ -43,7 +43,7 @@ async def test_foreign_keys(db):
 
 
 async def test_schema_version(db):
-    assert await db.schema_version() == 7
+    assert await db.schema_version() == 8
 
 
 async def test_expected_tables_created(db):
@@ -82,33 +82,23 @@ async def test_backup_to_creates_consistent_copy(db, tmp_path):
 
 async def test_migrate_from_v2_keeps_existing_data(tmp_path):
     """第 1 弾の v2 DB を開いたとき、既存行を保ったまま最新スキーマへ移行する。"""
-    from services.database import Database
+    import aiosqlite
 
-    database = Database(tmp_path / "old.db")
+    from services.database import SCHEMA_V1, SCHEMA_V2, Database
+
+    path = tmp_path / "v2.db"
+    conn = await aiosqlite.connect(path)
+    for script in (SCHEMA_V1, SCHEMA_V2):
+        await conn.executescript(script)
+    await conn.execute("INSERT INTO schema_version (version) VALUES (2)")
+    await conn.execute("INSERT INTO guild_settings (guild_id, updated_at) VALUES (42, 'x')")
+    await conn.commit()
+    await conn.close()
+
+    database = Database(path)
     await database.connect()
-    await database.conn.execute("INSERT INTO guild_settings (guild_id, updated_at) VALUES (42, 'x')")
-    v3_tables = {
-        "rolepanel_panels",
-        "welcome_settings",
-        "ticket_panels",
-        "tickets",
-        "polls",
-        "poll_votes",
-        "reminders",
-        "tags",
-        "afk_states",
-        "giveaways",
-        "giveaway_entries",
-    }
-    for table in v3_tables:
-        await database.conn.execute(f"DROP TABLE {table}")
-    await database.conn.execute("DELETE FROM schema_version")
-    await database.conn.execute("INSERT INTO schema_version (version) VALUES (2)")
-    await database.conn.commit()
 
-    await database.migrate()
-
-    assert await database.schema_version() == 7
+    assert await database.schema_version() == 8
     assert (await database.pragma("journal_mode")).lower() == "wal"
     cursor = await database.conn.execute("SELECT COUNT(*) AS n FROM guild_settings")
     row = await cursor.fetchone()
@@ -118,6 +108,9 @@ async def test_migrate_from_v2_keeps_existing_data(tmp_path):
         "SELECT name FROM sqlite_master WHERE type='table' AND name='giveaway_entries'"
     )
     assert await cursor.fetchone() is not None
+    await cursor.close()
+    cursor = await database.conn.execute("SELECT ephemeral_public_commands FROM guild_settings WHERE guild_id = 42")
+    assert (await cursor.fetchone())["ephemeral_public_commands"] == 0
     await cursor.close()
     await database.close()
 
@@ -142,7 +135,7 @@ async def test_migrate_from_v3_adds_ux_columns_and_keeps_data(tmp_path):
     database = Database(path)
     await database.connect()
 
-    assert await database.schema_version() == 7
+    assert await database.schema_version() == 8
     cursor = await database.conn.execute("SELECT claimed_by, claimed_at FROM tickets WHERE channel_id = 2")
     row = await cursor.fetchone()
     await cursor.close()
@@ -179,7 +172,7 @@ async def test_migrate_from_v4_adds_poll_deadline_and_afk_mentions(tmp_path):
     database = Database(path)
     await database.connect()
 
-    assert await database.schema_version() == 7
+    assert await database.schema_version() == 8
     cursor = await database.conn.execute("SELECT title, ends_at FROM polls WHERE message_id = 10")
     row = await cursor.fetchone()
     await cursor.close()
@@ -192,4 +185,37 @@ async def test_migrate_from_v4_adds_poll_deadline_and_afk_mentions(tmp_path):
     await cursor.close()
     assert row["reason"] == "勉強中"
     assert row["mention_count"] == 0
+    await database.close()
+
+
+async def test_migrate_from_v7_adds_ephemeral_public_commands(tmp_path):
+    """v7 の DB を開いても既存の設定を保ったまま v8（ephemeral_public_commands）へ移行する。"""
+    import aiosqlite
+
+    from services.database import SCHEMA_V1, SCHEMA_V2, SCHEMA_V3, SCHEMA_V4, SCHEMA_V5, SCHEMA_V6, SCHEMA_V7, Database
+
+    path = tmp_path / "v7.db"
+    conn = await aiosqlite.connect(path)
+    for script in (SCHEMA_V1, SCHEMA_V2, SCHEMA_V3, SCHEMA_V4, SCHEMA_V5, SCHEMA_V6, SCHEMA_V7):
+        await conn.executescript(script)
+    await conn.execute("INSERT INTO schema_version (version) VALUES (7)")
+    await conn.execute(
+        "INSERT INTO guild_settings (guild_id, preset, dry_run, updated_at) VALUES (9, 'strict', 0, 'x')"
+    )
+    await conn.commit()
+    await conn.close()
+
+    database = Database(path)
+    await database.connect()
+
+    assert await database.schema_version() == 8
+    cursor = await database.conn.execute(
+        "SELECT preset, dry_run, ephemeral_public_commands FROM guild_settings WHERE guild_id = 9"
+    )
+    row = await cursor.fetchone()
+    await cursor.close()
+    assert row["preset"] == "strict"
+    assert row["dry_run"] == 0
+    # 既存ギルドはこれまでの挙動（全員に表示）を保つ。
+    assert row["ephemeral_public_commands"] == 0
     await database.close()

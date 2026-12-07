@@ -10,7 +10,15 @@ import discord
 from discord import app_commands
 from discord.ext import commands, tasks
 
-from cogs.ui import error_embed, field, info_embed, success_embed, warning_embed
+from cogs.ui import (
+    ephemeral_public_enabled,
+    error_embed,
+    field,
+    info_embed,
+    personal_reply,
+    success_embed,
+    warning_embed,
+)
 from services import duration
 from services import reminders as reminder_service
 
@@ -261,7 +269,8 @@ class Reminders(commands.Cog):
         invoke_without_command=True,
     )
     async def remind(self, ctx: commands.Context) -> None:
-        await ctx.reply(
+        await personal_reply(
+            ctx,
             embed=info_embed(
                 "リマインダーの使い方",
                 "`/remind set 10m 牛乳を買う` のように登録します。\n"
@@ -294,7 +303,7 @@ class Reminders(commands.Cog):
         try:
             seconds = duration.parse_duration(when)
         except ValueError as error:
-            await ctx.reply(embed=error_embed("時間の指定を確認してください", str(error)), mention_author=False)
+            await personal_reply(ctx, embed=error_embed("時間の指定を確認してください", str(error)))
             return
         try:
             reminder = await reminder_service.create(
@@ -307,7 +316,7 @@ class Reminders(commands.Cog):
                 dm=destination == "dm",
             )
         except ValueError as error:
-            await ctx.reply(embed=error_embed("登録できません", str(error)), mention_author=False)
+            await personal_reply(ctx, embed=error_embed("登録できません", str(error)))
             return
         embed = success_embed(
             "リマインダーを登録しました",
@@ -316,17 +325,18 @@ class Reminders(commands.Cog):
         field(embed, "内容", reminder.content, inline=False)
         field(embed, "通知までの時間", duration.format_duration(seconds), inline=True)
         field(embed, "通知先", "DM（届かない場合はこのチャンネル）" if reminder.dm else "このチャンネル", inline=True)
-        await ctx.reply(embed=embed, mention_author=False)
+        await personal_reply(ctx, embed=embed)
 
     @remind.command(name="list", description="自分が登録しているリマインダーの一覧を表示します。")
     async def list_reminders(self, ctx: commands.Context) -> None:
+        ephemeral = await ephemeral_public_enabled(ctx)
         items = await reminder_service.list_active(self.bot.db, ctx.author.id)
         embed = info_embed(
             "あなたのリマインダー", f"登録数: {len(items)} 件（最大 {reminder_service.MAX_ACTIVE_PER_USER} 件）"
         )
         if not items:
             embed.add_field(name="予定なし", value="`/remind set 10m 内容` で登録できます。", inline=False)
-            await ctx.reply(embed=embed, mention_author=False)
+            await personal_reply(ctx, embed=embed)
             return
         # Discord の Embed は全体 6000 文字までなので、合計文字数でページを分ける。
         pages: list[list[tuple[str, str]]] = [[]]
@@ -350,25 +360,24 @@ class Reminders(commands.Cog):
             for name, value in page:
                 page_embed.add_field(name=name, value=value, inline=False)
             if index == 1:
-                await ctx.reply(embed=page_embed, mention_author=False)
+                await personal_reply(ctx, embed=page_embed)
             else:
-                await ctx.send(embed=page_embed)
+                await ctx.send(embed=page_embed, ephemeral=ephemeral)
 
     @remind.command(name="cancel", description="リマインダーを取り消します。")
     @app_commands.describe(number="取り消すリマインダーの番号（/remind list で確認）")
     async def cancel(self, ctx: commands.Context, number: int) -> None:
         canceled = await reminder_service.cancel(self.bot.db, number, ctx.author.id)
         if not canceled:
-            await ctx.reply(
+            await personal_reply(
+                ctx,
                 embed=error_embed(
                     "取り消せません", f"`#{number}` のリマインダーが見つかりません（自分のものだけ取り消せます）。"
                 ),
                 mention_author=False,
             )
             return
-        await ctx.reply(
-            embed=success_embed("取り消しました", f"リマインダー `#{number}` を削除しました。"), mention_author=False
-        )
+        await personal_reply(ctx, embed=success_embed("取り消しました", f"リマインダー `#{number}` を削除しました。"))
 
 
 async def setup(bot: DiscordBot) -> None:

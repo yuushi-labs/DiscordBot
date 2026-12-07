@@ -1,4 +1,4 @@
-"""オーナー専用コマンド（Cog の個別ロード / アンロード / リロード・同期）。"""
+"""オーナー専用コマンド（Cog の個別ロード / アンロード / リロード・同期・再起動・自己更新）。"""
 
 from __future__ import annotations
 
@@ -10,7 +10,8 @@ import discord
 from discord import app_commands
 from discord.ext import commands
 
-from cogs.ui import error_embed, info_embed, success_embed
+from cogs.ui import _clip, error_embed, field, info_embed, personal_reply, success_embed
+from services import update as update_service
 
 if TYPE_CHECKING:
     from main import DiscordBot
@@ -124,6 +125,63 @@ class Owner(commands.Cog):
         global_synced = await self.bot.tree.sync()
         lines.append(f"グローバル: {len(global_synced)} 件")
         await ctx.send(embed=success_embed("同期完了", "\n".join(lines)))
+
+    @commands.hybrid_command(
+        name="restart", description="Bot と Web サーバーをきれいに再起動します（Bot オーナー専用）。"
+    )
+    @commands.is_owner()
+    async def restart_command(self, ctx: commands.Context) -> None:
+        """接続を切ってプロセスを入れ替える（systemd / 直実行の両方に対応）。"""
+        await personal_reply(
+            ctx,
+            embed=info_embed(
+                "再起動しています…",
+                "Web サーバー（ポート 8080）も止めてから入れ替えます。\n"
+                "数秒で接続が切れ、自動で再接続します（ラズパイの `systemd` と直接実行のどちらでも動きます）。",
+            ),
+        )
+        logger.warning("オーナーからの要求で Bot を再起動します（user=%s）", ctx.author.id)
+        await self.bot.restart(delay=1.0)
+
+    @commands.hybrid_command(
+        name="update", description="最新コードを取得し、更新があれば自動で再起動します（Bot オーナー専用）。"
+    )
+    @commands.is_owner()
+    async def update_command(self, ctx: commands.Context) -> None:
+        # `git pull` に時間がかかるので、先に「処理中」を返す（3 秒タイムアウト対策）。
+        await ctx.defer()
+        result = await update_service.git_pull()
+        if not result.ok:
+            await ctx.send(
+                embed=error_embed(
+                    "更新できませんでした",
+                    f"{result.summary}\n再起動はしていません。\n\n{_clip(result.detail, 900)}",
+                )
+            )
+            return
+        if result.already_latest:
+            await ctx.send(embed=info_embed("すでに最新です", "`git pull --ff-only` で変更はありませんでした。"))
+            return
+
+        embed = success_embed("最新のコードに更新しました", "依存関係を確認してから自動で再起動します。")
+        field(embed, "コミット", result.commit_range or "不明", inline=False)
+        if result.changed_files:
+            files = [f"`{name}`" for name in result.changed_files[:20]]
+            if len(result.changed_files) > 20:
+                files.append(f"ほか {len(result.changed_files) - 20} ファイル")
+            field(embed, "変更されたファイル", "\n".join(files), inline=False)
+        if result.requirements_changed:
+            install = await update_service.install_requirements()
+            field(embed, "依存パッケージ", install.summary, inline=False)
+            if not install.ok:
+                embed.title = "更新しましたが、依存パッケージの更新に失敗しました"
+                embed.colour = discord.Color.orange()
+                field(embed, "pip の出力", _clip(install.detail, 800), inline=False)
+                await ctx.send(embed=embed)
+                return  # 足りない依存で再起動しない（手で直してもらう）
+        await ctx.send(embed=embed)
+        logger.warning("オーナーからの要求でコードを更新して再起動します（user=%s）", ctx.author.id)
+        await self.bot.restart(delay=1.5)
 
 
 async def setup(bot: DiscordBot) -> None:

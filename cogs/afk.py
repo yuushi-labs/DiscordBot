@@ -9,7 +9,7 @@ import discord
 from discord import app_commands
 from discord.ext import commands
 
-from cogs.ui import error_embed, info_embed, success_embed
+from cogs.ui import error_embed, info_embed, personal_reply, success_embed
 from services import afk as afk_service
 
 if TYPE_CHECKING:
@@ -30,12 +30,12 @@ class Afk(commands.Cog):
         try:
             state = await afk_service.set_afk(self.bot.db, ctx.guild.id, ctx.author.id, reason)
         except ValueError as error:
-            await ctx.reply(embed=error_embed("登録できません", str(error)), mention_author=False)
+            await personal_reply(ctx, embed=error_embed("登録できません", str(error)), mention_author=False)
             return
         embed = success_embed("離席中に設定しました", "メンションされたときに離席中と理由を自動で返します。")
         embed.add_field(name="理由", value=state.reason, inline=False)
         embed.add_field(name="解除", value="このサーバーで通常のメッセージを送ると自動で解除されます。", inline=False)
-        await ctx.reply(embed=embed, mention_author=False)
+        await personal_reply(ctx, embed=embed, mention_author=False)
 
     @commands.Cog.listener()
     async def on_message(self, message: discord.Message) -> None:

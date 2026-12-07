@@ -134,11 +134,13 @@ Cogs の管理を Bot オーナー専用コマンドとして用意する。
 | `/cog reload <name>` | 指定 Cog をリロード（開発中の反映用） |
 | `/cog list` | 現在ロード中の Cog 一覧を Embed で表示 |
 | `/sync` | スラッシュコマンドを同期（ギルド / グローバルの使い分けは実装時に決定） |
+| `/restart` | Web（8080）を閉じてプロセスを再起動（詳細は 9.9） |
+| `/update` | `git pull --ff-only` で自己更新し、更新があれば自動で再起動（詳細は 9.9） |
 
 - 権限チェックは `@commands.is_owner()` を必須とする（`has_permissions` では代替しない）。
 - 成功・失敗は Embed で返し、失敗時は例外内容（スタックトレース全文ではなく要約）を表示する。
 - コマンド名・階層は実装時に確定するが、「Cog の個別ロード・アンロード・リロード」は必須要件とする。
-- プレフィックス経由でも同じように動く（例: `.!cog load <name>`、`.!cog reload <name>`、`.!sync`）。
+- プレフィックス経由でも同じように動く（例: `.!cog load <name>`、`.!cog reload <name>`、`.!sync`、`.!restart`、`.!update`）。
 
 ---
 
@@ -288,6 +290,7 @@ Cogs の管理を Bot オーナー専用コマンドとして用意する。
 - 配置する Button の例:
   - `⚙️ 数値詳細(Modal)` — Heat の配点・しきい値・段階的処置の条件などを Modal で編集する（数値そのものは第 11 章 #1 で決める）。
   - `💾 今すぐ構成バックアップ` — チャンネル・ロール・権限構成のスナップショットを SQLite に保存する（9.2）。
+  - `👁️ 一般コマンドの表示を切り替え` — 一般向けコマンドの返信を「実行した人だけに表示（ephemeral）」へ ON/OFF する（9.9）。
   - `🔁 最初からやり直す` と、各項目から該当ステップだけを開く変更 Button。
 - **2 回目以降の `/setup`**（設定が保存済みのギルド）は、ウィザードを開かず最初からこのダッシュボードを表示する。項目ごとにすぐ変更でき、保存するとダッシュボードに戻る。
 - ダッシュボードは永続 View として `add_view` に登録し、Bot 再起動後もボタンが動くようにする（第 6 章）。
@@ -359,6 +362,41 @@ Ticket Tool / Carl-bot / MEE6 / ProBot / GiveawayBot / Wick などのレビュ�
 - **UX**: 保存前の確認ダイアログ、送信の二重押し防止、未保存離脱の警告、スマホ幅の 1 列レイアウト、値は Bot と同じ検証を通す。
 - **導線**: ギルド切り替えチップは今開いているタブ（設定 / ウェルカム / 統計 / ログ）を保ったまま移動する。Bot 未導入のギルドには `DISCORD_CLIENT_ID` から組み立てた **Bot 招待 URL**（管理者権限は要求せず、運用に必要な権限のみ）を出す。
 
+### 9.9 第 5 弾（OAuth 戻り修正・ダークモード・`/dashboard`・ephemeral・自己再起動）
+
+実機テストで見つかった不具合と要望に対応する。
+
+#### Discord OAuth2 の戻り（`/login` へ戻される）対策
+
+- **原因の切り分け**: コールバックは `state` Cookie の有無・一致、トークン交換、ユーザー／ギルド取得を分けて処理し、`/login?error=state_missing` / `state_mismatch` / `token_exchange` / `discord_profile` を返す。`host`・`scheme`・`X-Forwarded-Proto`・state Cookie の有無はログに残す（秘密情報は出さない）。
+- **プロキシ配下の前提を明示**: uvicorn に `proxy_headers=True` と `forwarded_allow_ips`（既定 `127.0.0.1,::1`）を渡し、`X-Forwarded-Proto` を信頼する。
+- **Cookie 属性を公開 URL 基準に**: `WEB_PUBLIC_URL`（無ければ `DISCORD_REDIRECT_URI` のオリジン）が https なら `Secure` を付ける。state Cookie は https で `SameSite=None; Secure`（Discord から戻る遷移で確実に送る）、セッション Cookie は `SameSite=Lax`。
+- **サイズ監視**: セッション Cookie が 3800 バイトを超えたら警告ログ。ギルド一覧は 3000 バイトまでに切り詰める（ブラウザは約 4KB を超える Cookie を捨てる）。
+
+#### ダークモード
+
+- `prefers-color-scheme` に追従し、画面のボタンでライト / ダークを切り替えられる（`localStorage` の `pickle-theme`）。`<head>` のインラインスクリプトで描画前に適用してフラッシュを防ぐ。
+- 配色は CSS 変数に集約し、既存ページ（ログイン・概要・設定・ウェルカム・統計・ログ）がダークでも崩れないようにする。
+
+#### `/dashboard`（ハイブリッド・全員）
+
+- 公開ダッシュボードの URL を Embed とリンクボタンで案内する。URL は `WEB_PUBLIC_URL` → `DISCORD_REDIRECT_URI` のオリジン → `http://{WEB_HOST}:{WEB_PORT}` の順で導出する（`config.settings.derive_dashboard_url`）。
+- サーバー管理者向け（`/setup` のあと細かい設定・統計・ログ解除）と一般メンバー向け（管理権限のサーバーだけ表示される）を分けて書く。
+
+#### 一般コマンドの返信を実行者だけに表示（`ephemeral_public_commands`）
+
+- `guild_settings` に `ephemeral_public_commands`（既定 `False`、スキーマ v8）を追加し、`/setup` の完了ダッシュボードと Web の設定画面から切り替える。
+- ON のギルドでは、一般向けコマンド（`/help` `/userinfo` `/ping` `/dashboard` `/dice` `/tag` `/afk` `/remind` `/giveaway list` など）の**スラッシュ実行の返信**を `ephemeral=True` にする（共通ヘルパー `cogs/ui.personal_reply`）。パネル設置・抽選/投票の投稿・管理処置は対象外。
+- **`.!` プレフィックスは対象外**: Discord の仕様上、通常メッセージは ephemeral にできない（`discord.py` も interaction 以外では `ephemeral` を無視する）。この制約はテストで固定する。
+
+#### 自己再起動（`/restart`）と自己更新（`/update`）
+
+- `/restart`: 「再起動しています…」を返してから、`web_server.should_exit` で uvicorn を正常終了させ（**ポート 8080 を解放**）、Bot の接続・DB を閉じ、`main.restart_process()` でプロセスを入れ替える。
+  - systemd 配下（`INVOCATION_ID` / `JOURNAL_STREAM` あり）は `sys.exit(42)` で終了し、`Restart=on-failure` により再起動させる（`sys.exit(0)` では再起動しない）。
+  - 直実行（`python main.py`）は `os.execv(sys.executable, [sys.executable, *sys.argv])` で置き換える。
+- `/update`: `git pull --ff-only` を実行し、「すでに最新」「更新された」「失敗」を区別して Embed で返す。失敗時は理由（未コミット変更・コンフリクト・認証・ネットワーク・fast-forward 不可）を日本語で示し、**再起動しない**。更新があった場合は `requirements*.txt` の変更を検出して `pip install -r` を実行し、成功したときだけ自動で再起動する（失敗時は再起動せず出力を提示）。
+- どちらも `@commands.is_owner()` のオーナー専用。`main.run_bot_and_web` は片方が終わったらもう片方を**正常終了**させ、最大 10 秒待ってからキャンセルする（ポート競合を防ぐ）。
+
 ---
 
 ## 10. ライセンス方針
@@ -410,4 +448,5 @@ Ticket Tool / Carl-bot / MEE6 / ProBot / GiveawayBot / Wick などのレビュ�
 | 2026-12-06 | **将来の Web ダッシュボードを見据えた `services/` 層分離を決定**。ディレクトリ構成に `services/`（ビジネスロジック・DB 操作層。Discord / Web 共通、discord.py の UI に依存しない）と将来用の `web/`（当時は未実装・置き場所のみ）を追加。`cogs/` には UI とコマンドだけを置き、判定・処置・設定・履歴の読み書きは `services/` に分離する。SQLite は複数プロセスからの読み書きを前提に **WAL モード（`PRAGMA journal_mode=WAL;`）** と `busy_timeout` を基本とし、非同期アクセスでイベントループをブロックしない設計にする |
 | 2026-12-07 | **Web からの誤検知解除の範囲を決定**。Web は Discord のセッションを持たないため、タイムアウト・隔離ロールは解除せず、検知の解除と Heat のリセットだけを行い、その旨を画面・API 応答に明示する（Discord 側の処置は Bot の「誤検知として解除」で解除）。解除と Heat リセットは同一トランザクション |
 | 2026-12-07 | **第 3 弾（UX 改良と Web ダッシュボード）を決定・実装**。チケットの Claim・Transcript、ロールパネルの所持確認と階層案内、ウェルカムのライブプレビュー、投票の取り消し/確認、リマインダーの DM＋スヌーズ、抽選の必須ロール/編集/既当選者除外/確率表示、タグ変数、Embed 編集、ヘルプ検索と権限バッジ（9.7）。Web は FastAPI・Discord OAuth2・操作可能ギルド制限・CSRF・監査ログ・統計画面で、`python main.py` から同時起動する（9.8・第 11 章 #15 を決定済みへ）。スキーマを v4（22 テーブル）に更新 |
+| 2026-12-08 | **第 5 弾を実装**。Discord OAuth2 後に `/login` へ戻る問題に対して、プロキシ配下の `X-Forwarded-Proto` 信頼（`proxy_headers` / `forwarded_allow_ips`）、公開 URL 基準の Cookie 属性（state は https で `SameSite=None; Secure`、セッションは `Lax`）、失敗理由別のエラーコードとログを導入。Web はダークモード対応（OS 追従＋切替ボタン、CSS 変数化）、`/dashboard` ハイブリッドコマンドを追加。`guild_settings.ephemeral_public_commands`（既定 `False`、スキーマ v8）で一般コマンドの返信を実行者のみに表示できるようにし、`.!` プレフィックスは対象外であることを明記。オーナー専用 `/restart`（Web を閉じてポート解放 → systemd は exit 42 / 直実行は `os.execv`）と `/update`（`git pull --ff-only` → 必要なら `pip install` → 自動再起動、失敗時は再起動しない）を追加 |
 | 2026-12-07 | **第 4 弾（全機能評価と人気 Bot 口コミの追加改善）を実装**。ロールパネルの複数選択を全件処理、抽選の参加取り消し＋Embed 即時更新、チケットの担当解除（Button / `/ticket unclaim`）と `/ticket remove`、荒らし対策の処罰 DM通知、`/poll` の `duration` による自動締切、AFK 復帰時の離席時間＋メンション件数、Web のギルド切替タブ維持と未導入ギルドへの招待導線。スキーマを v5 に更新（`polls.ends_at`・`afk_states.mention_count`） |

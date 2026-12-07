@@ -80,6 +80,19 @@
   </section>
 
   <section class="card">
+    <h2>一般コマンドの返信の見え方</h2>
+    <label class="check">
+      <input type="checkbox" name="ephemeral_public_commands" value="1" {{ 'checked' if settings.ephemeral_public_commands }} />
+      <span>👁️ 一般コマンドの返信を実行した人だけに表示（ephemeral）</span>
+    </label>
+    <p class="muted small">
+      ON にすると `/help` `/userinfo` `/ping` `/tag` `/remind` などの一般向けコマンドの返信が、<b>スラッシュコマンドで実行した本人にだけ</b>見えます。
+      パネル設置・抽選の開始・投票の作成・管理操作など、全員に見せる必要があるものは ON でも通常表示のままです。
+      <code>.!</code> プレフィックス実行は Discord の仕様上、常に通常表示（ephemeral にはできません）。
+    </p>
+  </section>
+
+  <section class="card">
     <h2>Heat のしきい値</h2>
     <p class="muted small">この値以上でその段階に進みます。段階の順番（削除 → 警告 → タイムアウト → 隔離 → Kick → BAN）は崩せません。プリセットを変えると未変更のしきい値はプリセットの値に切り替わります。</p>
     <div class="form-grid">

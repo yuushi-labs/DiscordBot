@@ -9,7 +9,7 @@ import discord
 from discord import app_commands
 from discord.ext import commands
 
-from cogs.ui import ensure_action, error_embed, field, info_embed, parse_role_ids, success_embed
+from cogs.ui import ensure_action, error_embed, field, info_embed, parse_role_ids, personal_reply, success_embed
 from services import welcome as welcome_service
 
 if TYPE_CHECKING:
@@ -239,7 +239,8 @@ class Welcome(commands.Cog):
     @commands.guild_only()
     async def welcome(self, ctx: commands.Context) -> None:
         settings = await welcome_service.get_settings(self.bot.db, ctx.guild.id)  # type: ignore[union-attr]
-        await ctx.reply(
+        await personal_reply(
+            ctx,
             embed=settings_embed(settings, ctx.guild),  # type: ignore[arg-type]
             view=WelcomeView(),
             mention_author=False,

@@ -1,3 +1,75 @@
+// 画面のテーマ（ライト / ダーク）切り替え。
+// 未保存のときは OS の設定（prefers-color-scheme）に従い、ボタンを押すと保存する。
+(function () {
+  "use strict";
+
+  var STORAGE_KEY = "pickle-theme";
+  var root = document.documentElement;
+  var button = document.querySelector("[data-theme-toggle]");
+  var icon = document.querySelector("[data-theme-toggle-icon]");
+  var label = document.querySelector("[data-theme-toggle-label]");
+  var media = window.matchMedia ? window.matchMedia("(prefers-color-scheme: dark)") : null;
+
+  function saved() {
+    try {
+      var value = localStorage.getItem(STORAGE_KEY);
+      return value === "dark" || value === "light" ? value : null;
+    } catch (error) {
+      return null;
+    }
+  }
+
+  function effective() {
+    var explicit = root.getAttribute("data-theme");
+    if (explicit === "dark" || explicit === "light") {
+      return explicit;
+    }
+    return media && media.matches ? "dark" : "light";
+  }
+
+  function render() {
+    var current = effective();
+    if (icon) {
+      icon.textContent = current === "dark" ? "☀️" : "🌙";
+    }
+    if (label) {
+      label.textContent = current === "dark" ? "ライト" : "ダーク";
+    }
+    if (button) {
+      button.setAttribute("aria-pressed", current === "dark" ? "true" : "false");
+    }
+  }
+
+  if (button) {
+    button.addEventListener("click", function () {
+      var next = effective() === "dark" ? "light" : "dark";
+      root.setAttribute("data-theme", next);
+      try {
+        localStorage.setItem(STORAGE_KEY, next);
+      } catch (error) {
+        /* 保存できない場合はこのページだけ切り替える */
+      }
+      render();
+    });
+  }
+
+  if (media) {
+    var onChange = function () {
+      // 明示的に選んでいないときだけ、OS の切り替えに追従する。
+      if (!saved()) {
+        render();
+      }
+    };
+    if (media.addEventListener) {
+      media.addEventListener("change", onChange);
+    } else if (media.addListener) {
+      media.addListener(onChange);
+    }
+  }
+
+  render();
+})();
+
 // 誤操作防止の確認ダイアログと、ウェルカムのライブプレビュー（外部ライブラリなし）
 (function () {
   "use strict";

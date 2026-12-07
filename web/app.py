@@ -185,6 +185,9 @@ async def apply_guild_settings(
         fields["dry_run"] = value in (True, 1, "1", "true", "on", "yes")
     if "log_channel_id" in payload:
         fields["log_channel_id"] = _to_int(payload.get("log_channel_id"))
+    if "ephemeral_public_commands" in payload:
+        value = payload.get("ephemeral_public_commands")
+        fields["ephemeral_public_commands"] = value in (True, 1, "1", "true", "on", "yes")
     if "quarantine_role_id" in payload:
         fields["quarantine_role_id"] = _to_int(payload.get("quarantine_role_id"))
     if "admin_role_ids" in payload:
@@ -244,6 +247,48 @@ def create_app(
     # ------------------------------------------------------------------ helpers
     def current_session(request: Request) -> Session | None:
         return load_session(request.cookies.get(COOKIE_NAME), app.state.session_secret)
+
+    def cookie_secure(request: Request) -> bool:
+        """Cookie に `Secure` を付けるか。
+
+        リバースプロキシ（Cloudflare Tunnel など）配下では `request.url.scheme` が
+        `http` になることがあるため、公開 URL（`WEB_PUBLIC_URL` / `DISCORD_REDIRECT_URI`）が
+        https ならそれに従う。これで「ブラウザから見たスキーム」と Cookie 属性が食い違わない。
+        """
+        return web_settings.public_is_https() or request.url.scheme == "https"
+
+    def state_cookie_kwargs(request: Request) -> dict[str, Any]:
+        """OAuth2 の `state` Cookie 属性。
+
+        Discord から戻るリクエストは「別サイトからのトップレベル遷移」なので、
+        `SameSite=Lax` でも Cookie は送られる。ただ環境によっては送られない場合があるため、
+        https では `SameSite=None; Secure`（クロスサイトでも送る）にして確実にする。
+        """
+        secure = cookie_secure(request)
+        return {
+            "max_age": STATE_TTL_SECONDS,
+            "httponly": True,
+            "samesite": "none" if secure else "lax",
+            "secure": secure,
+            "path": "/",
+        }
+
+    def session_cookie_kwargs(request: Request) -> dict[str, Any]:
+        return {
+            "max_age": SESSION_TTL_SECONDS,
+            "httponly": True,
+            "samesite": "lax",
+            "secure": cookie_secure(request),
+            "path": "/",
+        }
+
+    def auth_log_context(request: Request) -> str:
+        """ログイン失敗の原因を追える情報（秘密情報は含めない）。"""
+        return (
+            f"host={request.headers.get('host', '-')} scheme={request.url.scheme}"
+            f" x-forwarded-proto={request.headers.get('x-forwarded-proto', '-')}"
+            f" state_cookie={'yes' if request.cookies.get(STATE_COOKIE_NAME) else 'no'}"
+        )
 
     def page_session(request: Request) -> Session:
         session = current_session(request)
@@ -350,34 +395,42 @@ def create_app(
         )
 
     @app.get("/auth/login")
-    async def auth_login() -> RedirectResponse:
+    async def auth_login(request: Request) -> RedirectResponse:
         if not web_settings.oauth_configured:
             return RedirectResponse("/login?error=not_configured", status_code=302)
         state = new_state()
         response = RedirectResponse(oauth.authorize_url(state), status_code=302)
-        response.set_cookie(
-            STATE_COOKIE_NAME,
-            state,
-            max_age=STATE_TTL_SECONDS,
-            httponly=True,
-            samesite="lax",
-            path="/",
-        )
+        response.set_cookie(STATE_COOKIE_NAME, state, **state_cookie_kwargs(request))
+        logger.info("Discord の認可画面へリダイレクトします（%s）", auth_log_context(request))
         return response
 
     @app.get("/auth/callback")
     async def auth_callback(request: Request, code: str | None = None, state: str | None = None) -> RedirectResponse:
+        """Discord から戻る入口。失敗した理由が分かるよう、段階ごとに別のエラーコードで返す。"""
+        context = auth_log_context(request)
         if not code:
+            logger.warning("OAuth2 コールバックに code がありません（%s）", context)
             return RedirectResponse("/login?error=missing_code", status_code=302)
-        if not state_is_valid(request.cookies.get(STATE_COOKIE_NAME), state):
+        cookie_state = request.cookies.get(STATE_COOKIE_NAME)
+        if not cookie_state:
+            # Cookie が届いていない（ブラウザが保存していない / SameSite で送られていない）。
+            logger.warning("OAuth2 の state Cookie が届きませんでした（%s）", context)
+            return RedirectResponse("/login?error=state_missing", status_code=302)
+        if not state_is_valid(cookie_state, state):
+            logger.warning("OAuth2 の state が一致しません（%s）", context)
             return RedirectResponse("/login?error=state_mismatch", status_code=302)
         try:
             token = await oauth.exchange_code(code)
+        except Exception:
+            # 主な原因: DISCORD_REDIRECT_URI が Developer Portal の登録値と一致しない / Secret 違い / 期限切れ code。
+            logger.exception("Discord のトークン交換に失敗しました（%s）", context)
+            return RedirectResponse("/login?error=token_exchange", status_code=302)
+        try:
             user = await oauth.fetch_user(token)
             guilds = await oauth.fetch_guilds(token)
         except Exception:
-            logger.exception("Discord OAuth2 の認可処理に失敗しました")
-            return RedirectResponse("/login?error=auth_failed", status_code=302)
+            logger.exception("Discord のユーザー情報・ギルド一覧を取得できませんでした（%s）", context)
+            return RedirectResponse("/login?error=discord_profile", status_code=302)
         session = Session(
             user_id=str(user.get("id", "")),
             name=str(user.get("global_name") or user.get("username") or "Discord ユーザー"),
@@ -385,16 +438,24 @@ def create_app(
             guilds=trimmed_guilds(manageable_guilds(guilds)),
             access_token=token,
         )
+        cookie_value = sign_session(session, app.state.session_secret)
         response = RedirectResponse("/", status_code=302)
-        response.delete_cookie(STATE_COOKIE_NAME, path="/")
-        response.set_cookie(
-            COOKIE_NAME,
-            sign_session(session, app.state.session_secret),
-            max_age=SESSION_TTL_SECONDS,
-            httponly=True,
-            samesite="lax",
-            secure=request.url.scheme == "https",
-            path="/",
+        response.delete_cookie(STATE_COOKIE_NAME, path="/", secure=cookie_secure(request))
+        response.set_cookie(COOKIE_NAME, cookie_value, **session_cookie_kwargs(request))
+        # Cookie はブラウザ 1 件あたり約 4KB まで。超えるとブラウザが黙って捨てて `/login` に戻るため、
+        # サイズをログに残して原因を追えるようにする。
+        if len(cookie_value) > 3800:
+            logger.warning(
+                "セッション Cookie が大きくなっています（%d バイト）。ブラウザが保存できない可能性があります。",
+                len(cookie_value),
+            )
+        logger.info(
+            "ログインしました: user=%s guilds=%d cookie_bytes=%d secure=%s（%s）",
+            session.user_id,
+            len(session.guilds),
+            len(cookie_value),
+            session_cookie_kwargs(request)["secure"],
+            context,
         )
         return response
 
@@ -420,19 +481,14 @@ def create_app(
         )
         response = RedirectResponse("/", status_code=302)
         response.set_cookie(
-            COOKIE_NAME,
-            sign_session(session, app.state.session_secret),
-            max_age=SESSION_TTL_SECONDS,
-            httponly=True,
-            samesite="lax",
-            path="/",
+            COOKIE_NAME, sign_session(session, app.state.session_secret), **session_cookie_kwargs(request)
         )
         return response
 
     @app.get("/auth/logout")
-    async def auth_logout() -> RedirectResponse:
+    async def auth_logout(request: Request) -> RedirectResponse:
         response = RedirectResponse("/login", status_code=302)
-        response.delete_cookie(COOKIE_NAME, path="/")
+        response.delete_cookie(COOKIE_NAME, path="/", secure=cookie_secure(request))
         return response
 
     # -------------------------------------------------------------------- pages
@@ -493,6 +549,7 @@ def create_app(
         payload = dict(form)
         # チェックボックスは未チェックだと送信されないため、明示的に真偽を入れる。
         payload["dry_run"] = "1" if form.get("dry_run") else "0"
+        payload["ephemeral_public_commands"] = "1" if form.get("ephemeral_public_commands") else "0"
         payload["thresholds"] = {
             key: form.get(f"threshold_{key}") for key in STAGE_LABELS if form.get(f"threshold_{key}") not in (None, "")
         }
@@ -698,6 +755,7 @@ def create_app(
             "exempt_role_ids": current.exempt_role_ids,
             "quarantine_role_id": current.quarantine_role_id,
             "overrides": current.overrides,
+            "ephemeral_public_commands": current.ephemeral_public_commands,
             "updated_at": current.updated_at,
         }
 
@@ -732,6 +790,7 @@ def create_app(
             "exempt_role_ids": updated.exempt_role_ids,
             "quarantine_role_id": updated.quarantine_role_id,
             "overrides": updated.overrides,
+            "ephemeral_public_commands": updated.ephemeral_public_commands,
         }
 
     @app.get("/api/guilds/{guild_id}/welcome")

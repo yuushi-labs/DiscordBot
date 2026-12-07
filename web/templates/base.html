@@ -4,18 +4,36 @@
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <meta name="robots" content="noindex, nofollow" />
+    <meta name="color-scheme" content="light dark" />
     <title>{% block title %}ダッシュボード{% endblock %} · DiscordBot</title>
+    <script>
+      // 保存済みのテーマを描画前に適用する（読み込み時の白いフラッシュを防ぐ）。
+      (function () {
+        try {
+          var saved = localStorage.getItem("pickle-theme");
+          if (saved === "dark" || saved === "light") {
+            document.documentElement.setAttribute("data-theme", saved);
+          }
+        } catch (error) {
+          /* プライベートブラウズなどで localStorage が使えない場合は OS 設定に従う */
+        }
+      })();
+    </script>
     <link rel="stylesheet" href="/static/style.css" />
   </head>
   <body>
     <header class="topbar">
       <a class="brand" href="/"><span class="brand-mark">🌿</span> DiscordBot ダッシュボード</a>
-      {% if session %}
       <div class="account">
+        <button class="theme-toggle" type="button" data-theme-toggle aria-label="画面の明るさ（テーマ）を切り替え">
+          <span data-theme-toggle-icon aria-hidden="true">🌙</span>
+          <span data-theme-toggle-label>ダーク</span>
+        </button>
+        {% if session %}
         <span class="user">{{ session.name }}{% if session.dev %}<span class="badge badge-warn">開発モード</span>{% endif %}</span>
         <a class="link" href="/auth/logout">ログアウト</a>
+        {% endif %}
       </div>
-      {% endif %}
     </header>
 
     {% if session and guild %}

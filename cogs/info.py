@@ -1,4 +1,4 @@
-"""情報・統計（`/userinfo` `/serverinfo` `/avatar` `/ping`）。"""
+"""情報・統計（`/userinfo` `/serverinfo` `/avatar` `/ping` `/dashboard`）。"""
 
 from __future__ import annotations
 
@@ -11,7 +11,8 @@ import discord
 from discord import app_commands
 from discord.ext import commands
 
-from cogs.ui import field, info_embed
+from cogs.ui import field, info_embed, personal_reply
+from config.settings import derive_dashboard_url
 from services import info as info_service
 
 if TYPE_CHECKING:
@@ -22,6 +23,60 @@ def _date(moment: datetime | discord.utils.Snowflake | None) -> str:
     if moment is None:
         return "不明"
     return f"<t:{int(moment.timestamp())}:F> (<t:{int(moment.timestamp())}:R>)"
+
+
+def dashboard_public_url(settings: object | None) -> tuple[str, bool]:
+    """公開ダッシュボードの URL と「公開 URL かどうか」を返す。
+
+    `Settings.dashboard_url`（`WEB_PUBLIC_URL` → `DISCORD_REDIRECT_URI` のオリジン →
+    `http://{WEB_HOST}:{WEB_PORT}`）を使う。テストなどで `Settings` を持たない Bot でも
+    動くよう、無い場合はローカル既定から組み立てる。
+    """
+    url = getattr(settings, "dashboard_url", None)
+    public = bool(getattr(settings, "dashboard_url_is_public", False))
+    if isinstance(url, str) and url:
+        return url, public
+    return derive_dashboard_url(), False
+
+
+def dashboard_embed(url: str, *, public: bool) -> discord.Embed:
+    """`/dashboard` の案内 Embed（公開 URL・権限別の使い方）。"""
+    description = f"ブラウザから開く管理画面です: {url}"
+    if not public:
+        description += "\n-# いまは公開 URL が未設定のため、サーバー内部の URL を表示しています（外からは開けません）。"
+    embed = info_embed("🌐 Web ダッシュボード", description)
+    field(
+        embed,
+        "🛡️ サーバー管理者の人へ",
+        "`/setup` で初期設定したあと、ダッシュボードで細かい設定を変えられます。\n"
+        "プリセット・ログチャンネル・管理者/Mod ロール・Heat のしきい値、ウェルカム文面、"
+        "統計（検知・処罰・チケット・コマンド）、検知ログと誤検知解除、設定変更の履歴。\n"
+        "「Discord でログイン」から、**自分が管理者（ADMINISTRATOR / サーバー管理）のサーバーだけ**が表示されます。",
+        inline=False,
+    )
+    field(
+        embed,
+        "👤 一般メンバーの人へ",
+        "ダッシュボードは管理画面なので、管理権限のあるサーバーだけが見えます。\n"
+        "コマンドの使い方は `/help` で確認できます（`.!help` でも可）。",
+        inline=False,
+    )
+    embed.set_footer(text="ダッシュボードは HTTPS で公開し、Discord ログインでのみ使えます。")
+    return embed
+
+
+def dashboard_view(url: str) -> discord.ui.View:
+    """公開 URL を開くリンクボタン（`custom_id` を持たない、その場限りの View）。"""
+    view = discord.ui.View()
+    view.add_item(
+        discord.ui.Button(
+            label="ダッシュボードを開く",
+            style=discord.ButtonStyle.link,
+            url=url,
+            emoji="🌐",
+        )
+    )
+    return view
 
 
 def _date_iso(value: str | None) -> str:
@@ -61,7 +116,7 @@ class Info(commands.Cog):
         field(embed, "処罰履歴", f"合計 {summary.total} 件（警告 {summary.warnings} 件）", inline=True)
         field(embed, "最終処罰", _date_iso(summary.last_at), inline=True)
         embed.set_footer(text=f"ユーザー ID: {target.id}")
-        await ctx.reply(embed=embed, mention_author=False)
+        await personal_reply(ctx, embed=embed, mention_author=False)
 
     @commands.hybrid_command(name="serverinfo", description="サーバーの統計情報を表示します。")
     @commands.guild_only()
@@ -96,7 +151,7 @@ class Info(commands.Cog):
         )
         field(embed, "絵文字・スタンプ", f"{len(guild.emojis)} / {len(guild.stickers)}", inline=True)
         embed.set_footer(text=f"サーバー ID: {guild.id}")
-        await ctx.reply(embed=embed, mention_author=False)
+        await personal_reply(ctx, embed=embed, mention_author=False)
 
     @commands.hybrid_command(name="avatar", description="ユーザーのアバター画像を大きく表示します。")
     @app_commands.describe(member="表示するメンバー（省略すると自分）")
@@ -105,7 +160,7 @@ class Info(commands.Cog):
         embed = info_embed(f"{target.display_name} のアバター")
         embed.set_image(url=target.display_avatar.url)
         embed.add_field(name="画像リンク", value=f"[元の画像を開く]({target.display_avatar.url})", inline=False)
-        await ctx.reply(embed=embed, mention_author=False)
+        await personal_reply(ctx, embed=embed, mention_author=False)
 
     @commands.hybrid_command(name="ping", description="Bot の応答速度・DB 応答・稼働時間を表示します。")
     async def ping(self, ctx: commands.Context) -> None:
@@ -123,7 +178,12 @@ class Info(commands.Cog):
         field(embed, "稼働時間", uptime, inline=True)
         field(embed, "Python", platform.python_version(), inline=True)
         field(embed, "discord.py", discord.__version__, inline=True)
-        await ctx.reply(embed=embed, mention_author=False)
+        await personal_reply(ctx, embed=embed, mention_author=False)
+
+    @commands.hybrid_command(name="dashboard", description="Web ダッシュボードの URL と使い方を表示します。")
+    async def dashboard(self, ctx: commands.Context) -> None:
+        url, public = dashboard_public_url(getattr(self.bot, "settings", None))
+        await personal_reply(ctx, embed=dashboard_embed(url, public=public), view=dashboard_view(url))
 
 
 async def setup(bot: DiscordBot) -> None:

@@ -24,6 +24,9 @@ class GuildSettings:
     exempt_role_ids: list[int] = field(default_factory=list)
     quarantine_role_id: int | None = None
     overrides: dict[str, Any] = field(default_factory=dict)
+    # `True` のギルドでは、一般向け（個人の確認・ツール系）コマンドの応答を
+    # スラッシュコマンドで実行した本人だけに見せる（ephemeral）。
+    ephemeral_public_commands: bool = False
     updated_at: str | None = None
 
 
@@ -35,6 +38,7 @@ _SETTABLE = {
     "exempt_role_ids",
     "quarantine_role_id",
     "overrides",
+    "ephemeral_public_commands",
 }
 
 
@@ -61,6 +65,7 @@ def _row_to_settings(row: aiosqlite.Row) -> GuildSettings:
         exempt_role_ids=[int(x) for x in _loads(row["exempt_role_ids"], [])],
         quarantine_role_id=(int(row["quarantine_role_id"]) if row["quarantine_role_id"] is not None else None),
         overrides=heat.sanitize_overrides(_loads(row["overrides"], {})),
+        ephemeral_public_commands=bool(row["ephemeral_public_commands"]),
         updated_at=row["updated_at"],
     )
 
@@ -176,16 +181,19 @@ async def update_settings(
             "exempt_role_ids": json.dumps([int(x) for x in fields.get("exempt_role_ids", current.exempt_role_ids)]),
             "quarantine_role_id": fields.get("quarantine_role_id", current.quarantine_role_id),
             "overrides": json.dumps(fields.get("overrides", current.overrides), ensure_ascii=False),
+            "ephemeral_public_commands": int(
+                bool(fields.get("ephemeral_public_commands", current.ephemeral_public_commands))
+            ),
             "updated_at": _now(),
         }
         await conn.execute(
             """
                 INSERT INTO guild_settings (
                     guild_id, preset, dry_run, log_channel_id, admin_role_ids,
-                    exempt_role_ids, quarantine_role_id, overrides, updated_at
+                    exempt_role_ids, quarantine_role_id, overrides, ephemeral_public_commands, updated_at
                 ) VALUES (
                     :guild_id, :preset, :dry_run, :log_channel_id, :admin_role_ids,
-                    :exempt_role_ids, :quarantine_role_id, :overrides, :updated_at
+                    :exempt_role_ids, :quarantine_role_id, :overrides, :ephemeral_public_commands, :updated_at
                 )
                 ON CONFLICT(guild_id) DO UPDATE SET
                     preset = excluded.preset,
@@ -195,6 +203,7 @@ async def update_settings(
                     exempt_role_ids = excluded.exempt_role_ids,
                     quarantine_role_id = excluded.quarantine_role_id,
                     overrides = excluded.overrides,
+                    ephemeral_public_commands = excluded.ephemeral_public_commands,
                     updated_at = excluded.updated_at
                 """,
             values,

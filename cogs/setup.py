@@ -14,6 +14,7 @@ import discord
 from discord.ext import commands
 
 from cogs.ui import (
+    EPHEMERAL_SETTING_LABEL,
     ensure_setup_operator,
     error_embed,
     field,
@@ -131,6 +132,14 @@ def dashboard_embed(settings: GuildSettings) -> discord.Embed:
         "隔離ロール",
         f"<@&{settings.quarantine_role_id}>" if settings.quarantine_role_id else "未設定",
         inline=True,
+    )
+    field(
+        embed,
+        EPHEMERAL_SETTING_LABEL,
+        "ON（スラッシュコマンドの返信は実行した人だけに表示）"
+        if settings.ephemeral_public_commands
+        else "OFF（返信はチャンネルの全員に表示）",
+        inline=False,
     )
     field(embed, "有効な機能", "アンチスパム・アンチレイド・Anti-Nuke", inline=False)
     return embed
@@ -699,6 +708,28 @@ class DashboardView(discord.ui.View):
     )
     async def edit_quarantine(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
         await self._goto(interaction, "quarantine")
+
+    @discord.ui.button(
+        label="👁️ 一般コマンドの表示を切り替え",
+        style=discord.ButtonStyle.secondary,
+        custom_id="setup:dashboard:ephemeral",
+        row=2,
+    )
+    async def toggle_ephemeral(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        """一般向けコマンドの返信を「実行した人だけに表示」へ切り替える。
+
+        `.!` プレフィックス実行は Discord の仕様上 ephemeral にできないため、
+        その旨も Embed に明記する（切り替えはスラッシュコマンドだけに効く）。
+        """
+        if not await ensure_setup_operator(interaction):
+            return
+        settings = await get_settings(self.bot.db, interaction.guild.id)
+        updated = await update_settings(
+            self.bot.db,
+            interaction.guild.id,
+            ephemeral_public_commands=not settings.ephemeral_public_commands,
+        )
+        await interaction.response.edit_message(embed=dashboard_embed(updated), view=self)
 
     @discord.ui.button(
         label="🔁 最初からやり直す", style=discord.ButtonStyle.danger, custom_id="setup:dashboard:restart", row=3

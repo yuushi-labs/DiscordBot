@@ -8,7 +8,7 @@ import discord
 from discord import app_commands
 from discord.ext import commands
 
-from cogs.ui import _clip, error_embed, info_embed, success_embed, warning_embed
+from cogs.ui import _clip, error_embed, info_embed, personal_reply, success_embed, warning_embed
 from services import tags as tag_service
 
 if TYPE_CHECKING:
@@ -104,7 +104,8 @@ class Tags(commands.Cog):
     )
     @commands.guild_only()
     async def tag(self, ctx: commands.Context) -> None:
-        await ctx.reply(
+        await personal_reply(
+            ctx,
             embed=info_embed(
                 "タグの使い方",
                 "`/tag set 名前 内容` で登録、`/tag get 名前` で呼び出します。\n"
@@ -127,9 +128,10 @@ class Tags(commands.Cog):
                 author_id=ctx.author.id,
             )
         except ValueError as error:
-            await ctx.reply(embed=error_embed("登録できません", str(error)), mention_author=False)
+            await personal_reply(ctx, embed=error_embed("登録できません", str(error)), mention_author=False)
             return
-        await ctx.reply(
+        await personal_reply(
+            ctx,
             embed=success_embed(
                 "タグを保存しました",
                 f"`{tag.name}` を登録しました。`/tag get {tag.name}` か `/tag list` のメニューから呼び出せます。\n"
@@ -146,10 +148,11 @@ class Tags(commands.Cog):
         try:
             tag = await tag_service.get_tag(self.bot.db, ctx.guild.id, name)
         except ValueError as error:
-            await ctx.reply(embed=error_embed("タグ名が正しくありません", str(error)), mention_author=False)
+            await personal_reply(ctx, embed=error_embed("タグ名が正しくありません", str(error)), mention_author=False)
             return
         if tag is None:
-            await ctx.reply(
+            await personal_reply(
+                ctx,
                 embed=error_embed(
                     "タグが見つかりません", f"`{name}` は登録されていません。`/tag list` で確認できます。"
                 ),
@@ -166,7 +169,8 @@ class Tags(commands.Cog):
         )
         embed = tag_embed(tag.name, content, uses=tag.uses + 1)
         embed.set_footer(text=f"利用回数: {tag.uses + 1} ・ {{user}} {{mention}} {{server}} {{channel}} が使えます")
-        await ctx.reply(
+        await personal_reply(
+            ctx,
             embed=embed,
             mention_author=False,
             allowed_mentions=discord.AllowedMentions.none(),
@@ -204,7 +208,7 @@ class Tags(commands.Cog):
                 value=_clip(" ".join(f"`{tag.name}`" for tag in tags[:100]), 1024),
                 inline=False,
             )
-        await ctx.reply(embed=embed, view=view, mention_author=False)
+        await personal_reply(ctx, embed=embed, view=view, mention_author=False)
 
     @tag.command(name="delete", description="タグを削除します（作者またはモデレーターのみ）。")
     @app_commands.describe(name="削除するタグ名")
@@ -214,11 +218,11 @@ class Tags(commands.Cog):
         try:
             tag = await tag_service.get_tag(self.bot.db, ctx.guild.id, name)
         except ValueError as error:
-            await ctx.reply(embed=error_embed("タグ名が正しくありません", str(error)), mention_author=False)
+            await personal_reply(ctx, embed=error_embed("タグ名が正しくありません", str(error)), mention_author=False)
             return
         if tag is None:
-            await ctx.reply(
-                embed=error_embed("タグが見つかりません", f"`{name}` は登録されていません。"), mention_author=False
+            await personal_reply(
+                ctx, embed=error_embed("タグが見つかりません", f"`{name}` は登録されていません。"), mention_author=False
             )
             return
         can_delete = tag.author_id == ctx.author.id or (
@@ -226,7 +230,8 @@ class Tags(commands.Cog):
             and (ctx.author.guild_permissions.administrator or ctx.author.guild_permissions.manage_messages)
         )
         if not can_delete:
-            await ctx.reply(
+            await personal_reply(
+                ctx,
                 embed=error_embed(
                     "削除できません", "削除できるのは登録した本人か「メッセージの管理」権限を持つ人だけです。"
                 ),
@@ -234,8 +239,8 @@ class Tags(commands.Cog):
             )
             return
         await tag_service.delete_tag(self.bot.db, ctx.guild.id, tag.name)
-        await ctx.reply(
-            embed=success_embed("タグを削除しました", f"`{tag.name}` を削除しました。"), mention_author=False
+        await personal_reply(
+            ctx, embed=success_embed("タグを削除しました", f"`{tag.name}` を削除しました。"), mention_author=False
         )
 
 

@@ -100,3 +100,20 @@ async def test_delete_settings(db):
     assert await has_settings(db, 100) is True
     await guild_settings.delete_settings(db, 100)
     assert await has_settings(db, 100) is False
+
+
+async def test_ephemeral_public_commands_defaults_off(db):
+    settings = await get_settings(db, 100)
+    assert settings.ephemeral_public_commands is False
+
+
+async def test_ephemeral_public_commands_round_trip(db):
+    updated = await update_settings(db, 100, ephemeral_public_commands=True)
+    assert updated.ephemeral_public_commands is True
+    # 他の項目を更新しても保持される。
+    again = await update_settings(db, 100, dry_run=False)
+    assert again.ephemeral_public_commands is True
+    assert (await get_settings(db, 100)).ephemeral_public_commands is True
+
+    off = await update_settings(db, 100, ephemeral_public_commands=False)
+    assert off.ephemeral_public_commands is False

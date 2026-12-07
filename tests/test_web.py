@@ -471,3 +471,194 @@ async def test_create_app_waits_for_ready_event(monkeypatch):
     await context.__aexit__(None, None, None)
     assert "connected" in connected
     assert connected[-1] == "closed"
+
+
+# --------------------------------------------------------------------------- #
+# リバースプロキシ（Cloudflare Tunnel）配下のログイン
+# --------------------------------------------------------------------------- #
+class FailingOAuth(FakeOAuth):
+    """Discord API のどこかで失敗する OAuth クライアント（原因別のエラーコードを確認する）。"""
+
+    def __init__(self, *, fail: str) -> None:
+        super().__init__()
+        self.fail = fail
+
+    async def exchange_code(self, code: str) -> str:
+        if self.fail == "exchange":
+            raise RuntimeError("invalid_grant")
+        return await super().exchange_code(code)
+
+    async def fetch_guilds(self, token: str) -> list[dict]:
+        if self.fail == "guilds":
+            raise RuntimeError("guilds fetch failed")
+        return await super().fetch_guilds(token)
+
+
+def _state_of(response) -> str:
+    location = response.headers["location"]
+    return parse_qs(urlparse(location).query)["state"][0]
+
+
+def test_login_cookies_are_secure_behind_https_proxy(seeded):
+    """公開 URL が https なら、プロキシ配下でも Secure / 適切な SameSite で Cookie を出す。"""
+    settings = web_settings(seeded.parent, redirect_uri="https://bot.tkit.fyi/auth/callback")
+    app = create_app(settings=settings, oauth_client=FakeOAuth())
+    with TestClient(app, base_url="https://bot.tkit.fyi") as client:
+        start = client.get("/auth/login", follow_redirects=False)
+        state_cookie = start.headers["set-cookie"].lower()
+        assert "pickle_oauth_state=" in state_cookie
+        # 外部サイト（Discord）から戻る遷移でも確実に送られるよう、https では SameSite=None; Secure。
+        assert "samesite=none" in state_cookie
+        assert "secure" in state_cookie
+
+        callback = client.get(f"/auth/callback?code=abc&state={_state_of(start)}", follow_redirects=False)
+        session_cookie = callback.headers["set-cookie"].lower()
+        assert "pickle_dashboard=" in session_cookie
+        assert "secure" in session_cookie
+        assert "samesite=lax" in session_cookie
+
+        # セッション Cookie がそのまま送られ、"/" がログイン画面へ戻されない。
+        page = client.get("/")
+        assert page.status_code == 200
+        assert "おかえりなさい" in page.text
+
+
+def test_login_works_over_plain_http_locally(seeded):
+    """ローカル確認（http）では Secure を付けず、従来どおりログインできる。"""
+    app = create_app(settings=web_settings(seeded.parent), oauth_client=FakeOAuth())
+    with TestClient(app, base_url="http://testserver") as client:
+        start = client.get("/auth/login", follow_redirects=False)
+        assert "secure" not in start.headers["set-cookie"].lower()
+        assert "samesite=lax" in start.headers["set-cookie"].lower()
+        callback = client.get(f"/auth/callback?code=abc&state={_state_of(start)}", follow_redirects=False)
+        assert "pickle_dashboard=" in callback.headers["set-cookie"]
+        assert client.get("/").status_code == 200
+
+
+def test_callback_without_state_cookie_reports_state_missing(seeded):
+    app = create_app(settings=web_settings(seeded.parent), oauth_client=FakeOAuth())
+    with TestClient(app) as client:
+        response = client.get("/auth/callback?code=abc&state=whatever", follow_redirects=False)
+        assert response.status_code == 302
+        assert "error=state_missing" in response.headers["location"]
+
+
+def test_callback_reports_token_exchange_failure(seeded):
+    app = create_app(settings=web_settings(seeded.parent), oauth_client=FailingOAuth(fail="exchange"))
+    with TestClient(app) as client:
+        start = client.get("/auth/login", follow_redirects=False)
+        response = client.get(f"/auth/callback?code=abc&state={_state_of(start)}", follow_redirects=False)
+        assert "error=token_exchange" in response.headers["location"]
+        assert client.get("/api/me").status_code == 401
+
+
+def test_callback_reports_guild_fetch_failure(seeded):
+    app = create_app(settings=web_settings(seeded.parent), oauth_client=FailingOAuth(fail="guilds"))
+    with TestClient(app) as client:
+        start = client.get("/auth/login", follow_redirects=False)
+        response = client.get(f"/auth/callback?code=abc&state={_state_of(start)}", follow_redirects=False)
+        assert "error=discord_profile" in response.headers["location"]
+
+
+def test_session_cookie_stays_under_browser_limit(seeded):
+    """ギルドが多いアカウントでも、ブラウザが捨てるサイズ（約 4KB）を超えない。"""
+    many = [
+        {"id": str(1000 + index), "name": f"サーバー{index}", "permissions": "8", "icon": None, "owner": False}
+        for index in range(200)
+    ]
+
+    class ManyGuildsOAuth(FakeOAuth):
+        async def fetch_guilds(self, token: str) -> list[dict]:
+            return many
+
+    app = create_app(settings=web_settings(seeded.parent), oauth_client=ManyGuildsOAuth())
+    with TestClient(app) as client:
+        start = client.get("/auth/login", follow_redirects=False)
+        callback = client.get(f"/auth/callback?code=abc&state={_state_of(start)}", follow_redirects=False)
+    cookie = callback.headers["set-cookie"].split(";")[0]
+    value = cookie.split("=", 1)[1]
+    assert len(value) < 4096
+
+
+# --------------------------------------------------------------------------- #
+# 一般コマンドの ephemeral 設定（Web から切り替え）
+# --------------------------------------------------------------------------- #
+def test_settings_form_toggles_ephemeral_public_commands(seeded):
+    app = create_app(settings=web_settings(seeded.parent), oauth_client=FakeOAuth())
+    with TestClient(app) as client:
+        me = login(client)
+        assert client.get(f"/api/guilds/{GOOD_GUILD}/settings").json()["ephemeral_public_commands"] is False
+        response = client.post(
+            f"/guilds/{GOOD_GUILD}/settings",
+            data={"csrf": me["csrf"], "preset": "standard", "ephemeral_public_commands": "1"},
+            follow_redirects=False,
+        )
+        assert response.status_code == 302
+        assert client.get(f"/api/guilds/{GOOD_GUILD}/settings").json()["ephemeral_public_commands"] is True
+        page = client.get(f"/guilds/{GOOD_GUILD}/settings")
+        assert "一般コマンドの返信を実行した人だけに表示" in page.text
+
+        # チェックを外して保存すると OFF に戻る。
+        client.post(
+            f"/guilds/{GOOD_GUILD}/settings",
+            data={"csrf": me["csrf"], "preset": "standard"},
+            follow_redirects=False,
+        )
+        assert client.get(f"/api/guilds/{GOOD_GUILD}/settings").json()["ephemeral_public_commands"] is False
+
+
+def test_settings_api_updates_ephemeral_public_commands(seeded):
+    app = create_app(settings=web_settings(seeded.parent), oauth_client=FakeOAuth())
+    with TestClient(app) as client:
+        me = login(client)
+        response = client.put(
+            f"/api/guilds/{GOOD_GUILD}/settings",
+            json={"ephemeral_public_commands": True, "csrf": me["csrf"]},
+        )
+        assert response.status_code == 200, response.text
+        assert response.json()["ephemeral_public_commands"] is True
+
+
+# --------------------------------------------------------------------------- #
+# ダークモード
+# --------------------------------------------------------------------------- #
+def test_pages_include_theme_bootstrap_and_toggle(seeded):
+    app = create_app(settings=web_settings(seeded.parent), oauth_client=FakeOAuth())
+    with TestClient(app) as client:
+        login_page = client.get("/login")
+        overview = client.get("/")
+        settings_page = client.get(f"/guilds/{GOOD_GUILD}/settings")
+    for page in (login_page, overview, settings_page):
+        assert page.status_code == 200
+        assert "pickle-theme" in page.text  # 描画前にテーマを適用するスクリプト
+        assert "data-theme-toggle" in page.text  # 画面の切り替えボタン
+    assert "prefers-color-scheme: dark" in client.get("/static/style.css").text
+
+
+def test_web_server_trusts_proxy_headers(tmp_path):
+    """Cloudflare Tunnel 配下で https 判定が狂わないよう、プロキシヘッダを信頼する設定で起動する。"""
+    settings = WebSettings(
+        db_path=tmp_path / "x.db",
+        client_id="c",
+        client_secret="s",
+        redirect_uri="https://bot.tkit.fyi/auth/callback",
+        session_secret="secret",
+        forwarded_allow_ips="127.0.0.1,::1",
+    )
+    server = build_web_server(settings)
+    assert server is not None
+    assert server.config.proxy_headers is True
+    assert server.config.forwarded_allow_ips == "127.0.0.1,::1"
+
+
+def test_web_settings_derives_public_url(tmp_path):
+    settings = WebSettings(redirect_uri="https://bot.tkit.fyi/auth/callback", db_path=tmp_path / "x.db")
+    assert settings.public_base_url() == "https://bot.tkit.fyi"
+    assert settings.public_is_https() is True
+
+    explicit = WebSettings(public_url="https://dash.example.com", db_path=tmp_path / "x.db")
+    assert explicit.public_base_url() == "https://dash.example.com"
+
+    local = WebSettings(db_path=tmp_path / "x.db")
+    assert local.public_base_url() == "http://127.0.0.1:8080"
+    assert local.public_is_https() is False

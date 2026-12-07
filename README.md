@@ -13,11 +13,12 @@
 - **ハイブリッドコマンド** — スラッシュコマンドを基本に、`.!`（ドット＋エクスクラメーションマークの 2 文字）のプレフィックスコマンドとしても同じコマンドが使える（`hybrid_command` / `hybrid_group`）。例えば `.!help`、`.!cog reload <name>` のように打つ。
 - **見やすく使いやすい UI** — `Embed` + `Button` + `Modal` を活用し、視認性と操作性を高める。
 - **永続 UI** — Bot が再起動してもボタンが反応し続ける設計（Persistent Views）を必須とする。
-- **オーナー専用コマンド** — Cogs の個別ロード・アンロード・リロード、コマンド同期など。
+- **オーナー専用コマンド** — Cogs の個別ロード・アンロード・リロード、コマンド同期、**`/restart`（Web も閉じて再起動）**、**`/update`（`git pull` → 必要なら `pip install` → 自動再起動）**。
 - **Cogs 構成の可視化** — どのファイルにどの機能があり、どのコマンドがどのファイルに属するかを [`cogs/README.md`](cogs/README.md) に常に明記する。
 - **レイヤー分離** — `cogs/` は Discord の UI（コマンド・View・Embed）だけ、判定・処置・設定・DB 操作は `services/` に分離し、Web ダッシュボードからも同じロジックを使う。
 - **セルフホストで全機能無制限** — 人気 Bot で有料枠になっているチケットの担当（Claim）・Transcript・Anti-Nuke・統計・Web ダッシュボードを、追加料金なしで使える。
-- **Web ダッシュボード同梱** — `python main.py` ひとつで Bot と管理画面が同時に起動。Discord OAuth2 でログインし、スマホからも設定・ログ・統計を操作できる。
+- **Web ダッシュボード同梱** — `python main.py` ひとつで Bot と管理画面が同時に起動。Discord OAuth2 でログインし、スマホからも設定・ログ・統計を操作できる。**ダークモード対応**（OS 設定に追従＋切替ボタン）で、`/dashboard` から URL を案内。
+- **一般コマンドの返信を実行者だけに** — `/setup` か Web の設定で ON にすると、`/help` `/userinfo` `/tag` `/remind` などの返信が実行した人にだけ見える（`.!` プレフィックスは Discord の仕様上、通常表示）。
 
 ## 動作環境
 
@@ -73,7 +74,7 @@ python main.py         # Bot と Web ダッシュボード（http://127.0.0.1:80
 
 ## ステータス
 
-第 1 弾（コア土台・オーナー Cog・`/setup` 日本語ウィザード・管理コマンド・Heat 式アンチスパム / JoinGate / `/panic` / Anti-Nuke）、第 2 弾（実用コマンド群）、第 3 弾（口コミを踏まえた UX 改良と Web ダッシュボード）を実装済みです。
+第 1 弾（コア土台・オーナー Cog・`/setup` 日本語ウィザード・管理コマンド・Heat 式アンチスパム / JoinGate / `/panic` / Anti-Nuke）、第 2 弾（実用コマンド群）、第 3 弾（口コミを踏まえた UX 改良と Web ダッシュボード）、第 5 弾（OAuth 戻り修正・ダークモード・`/dashboard`・一般コマンドの ephemeral 設定・`/restart` `/update`）を実装済みです。
 
 ### 第 3 弾: UX 改良のポイント
 
@@ -111,5 +112,6 @@ python main.py         # Bot と Web ダッシュボード（http://127.0.0.1:80
 | サイコロ・選択・コイントス | `/dice` `/choose` `/coinflip` | — |
 | Embed 作成・編集 | `/embed` `/embed edit` | Modal（入力フォーム） |
 | 情報・統計 | `/userinfo` `/serverinfo` `/avatar` `/ping` | — |
+| Web ダッシュボードの案内 | `/dashboard` | 公開 URL を開くリンク Button |
 
-すべて `/` と `.!` の両方で動き、状態は SQLite（スキーマ v7・22 テーブル）に保存するため再起動後もボタン・リマインダー・抽選がそのまま動きます。実装の詳細とコマンド一覧は [`cogs/README.md`](cogs/README.md)、サービスとテーブルの対応は [`services/README.md`](services/README.md) を参照してください。数値の暫定値は [`services/tuning.py`](services/tuning.py) に集約しており、SPEC 第 11 章の決定後に更新します。
+すべて `/` と `.!` の両方で動き、状態は SQLite（スキーマ v8・22 テーブル）に保存するため再起動後もボタン・リマインダー・抽選がそのまま動きます。実装の詳細とコマンド一覧は [`cogs/README.md`](cogs/README.md)、サービスとテーブルの対応は [`services/README.md`](services/README.md) を参照してください。数値の暫定値は [`services/tuning.py`](services/tuning.py) に集約しており、SPEC 第 11 章の決定後に更新します。

@@ -5,6 +5,9 @@ from __future__ import annotations
 import asyncio
 import logging
 import math
+import os
+import sys
+from collections.abc import Mapping, Sequence
 from contextlib import suppress
 from typing import Any
 
@@ -38,6 +41,39 @@ INITIAL_COGS: tuple[str, ...] = (
     "cogs.tools",
     "cogs.info",
 )
+
+# systemd（`Restart=on-failure`）に「異常終了 → 再起動」と伝えるための終了コード。
+RESTART_EXIT_CODE = 42
+# 再起動時に Web サーバーが止まるのを待つ上限（秒）。
+WEB_SHUTDOWN_TIMEOUT = 10.0
+
+
+def restart_process(
+    *,
+    env: Mapping[str, str] | None = None,
+    argv: Sequence[str] | None = None,
+    executable: str | None = None,
+    exit_func: Any = None,
+    exec_func: Any = None,
+) -> str:
+    """プロセスを確実に再起動する（戻り値は選んだ方法。テスト用に差し替え可能）。
+
+    - systemd 配下（`INVOCATION_ID` / `JOURNAL_STREAM` あり）: `Restart=on-failure` で
+      再起動されるよう、正常終了ではないコード（`RESTART_EXIT_CODE`）で終了する。
+      `Restart=always` にしている場合はどのコードでも再起動される。
+    - それ以外（`python main.py` の直実行など）: `os.execv` で同じプロセスを置き換える。
+      ポートを閉じたあとに呼ぶ前提なので、待ち受けの競合は起きない。
+    """
+    environment = os.environ if env is None else env
+    arguments = list(sys.argv if argv is None else argv)
+    program = executable or sys.executable
+    leave = exit_func or sys.exit
+    replace = exec_func or os.execv
+    if environment.get("INVOCATION_ID") or environment.get("JOURNAL_STREAM"):
+        leave(RESTART_EXIT_CODE)
+        return "systemd"
+    replace(program, [program, *arguments])
+    return "exec"
 
 
 def command_error_embed(error: commands.CommandError) -> discord.Embed:
@@ -104,8 +140,14 @@ def build_web_server(
     web_settings: WebSettings,
     *,
     ready_event: asyncio.Event | None = None,
+    forwarded_allow_ips: str | None = None,
 ) -> uvicorn.Server | None:
-    """`WEB_ENABLED=false` なら `None`。テストからも組み立てを確認できるよう関数に切り出す。"""
+    """`WEB_ENABLED=false` なら `None`。テストからも組み立てを確認できるよう関数に切り出す。
+
+    リバースプロキシ（Cloudflare Tunnel など）配下では `X-Forwarded-Proto` を信頼しないと
+    リクエストが `http` と判定され、Cookie の `Secure` / OAuth2 の戻り先の判定が
+    環境によって変わってしまう。そのため接続元の許可を明示する。
+    """
     if not web_settings.enabled:
         return None
     from web.app import create_app
@@ -116,6 +158,8 @@ def build_web_server(
         port=web_settings.port,
         log_level="warning",
         lifespan="on",
+        proxy_headers=True,
+        forwarded_allow_ips=forwarded_allow_ips or web_settings.forwarded_allow_ips,
     )
     return uvicorn.Server(config)
 
@@ -136,6 +180,9 @@ class DiscordBot(commands.Bot):
         self.db = db
         # Web ダッシュボードが同じ DB に接続する前に、マイグレーション完了を伝える。
         self.db_ready = asyncio.Event()
+        # `/restart` `/update` 用: 併走している Web サーバーの実体と、再起動の要求フラグ。
+        self.web_server: uvicorn.Server | None = None
+        self.restart_requested: bool = False
 
     async def setup_hook(self) -> None:
         self.tree.on_error = self.on_tree_error
@@ -169,6 +216,21 @@ class DiscordBot(commands.Bot):
             self.bridge_loop.cancel()
         await self.db.close()
         await super().close()
+
+    async def restart(self, *, delay: float = 1.0) -> None:
+        """Bot と Web サーバーを閉じてからプロセスを再起動する（`/restart` `/update` 用）。
+
+        先に `should_exit` を立てて uvicorn を正常終了させ（待ち受けポートを解放）、
+        `close()` で Bot の接続・DB を閉じる。実際の再起動は `main()` が
+        `restart_process()`（systemd は `Restart=on-failure`、直実行は `os.execv`）で行う。
+        """
+        self.restart_requested = True
+        if delay > 0:
+            # 応答の Embed を送り切ってから落とす。
+            await asyncio.sleep(delay)
+        if self.web_server is not None:
+            self.web_server.should_exit = True
+        await self.close()
 
     async def _record_command(self, command_name: str | None, guild_id: int | None, *, success: bool) -> None:
         if not command_name or not self.db.connected:
@@ -246,9 +308,20 @@ class DiscordBot(commands.Bot):
 
 
 async def run_bot_and_web(bot: DiscordBot, settings: Settings) -> None:
-    """Bot と Web ダッシュボードを同じイベントループで並行起動する。"""
-    web_server = build_web_server(WebSettings.from_settings(settings), ready_event=bot.db_ready)
-    tasks_set: set[asyncio.Task[Any]] = {asyncio.create_task(bot.start(settings.token), name="discord-bot")}
+    """Bot と Web ダッシュボードを同じイベントループで並行起動する。
+
+    どちらかが終わったら、もう一方も **正常終了** させてから戻る（`/restart` で
+    Web の待ち受けポートを確実に閉じてからプロセスを入れ替えるため）。
+    """
+    web_server = build_web_server(
+        WebSettings.from_settings(settings),
+        ready_event=bot.db_ready,
+        forwarded_allow_ips=settings.web_forwarded_allow_ips,
+    )
+    # `/restart` から Web サーバーを止められるように持たせる。
+    bot.web_server = web_server
+    bot_task: asyncio.Task[Any] = asyncio.create_task(bot.start(settings.token), name="discord-bot")
+    tasks_set: set[asyncio.Task[Any]] = {bot_task}
     if web_server is not None:
         tasks_set.add(asyncio.create_task(web_server.serve(), name="web-dashboard"))
         logger.info("Web ダッシュボードを起動しました: http://%s:%s", settings.web_host, settings.web_port)
@@ -256,11 +329,17 @@ async def run_bot_and_web(bot: DiscordBot, settings: Settings) -> None:
         logger.info("WEB_ENABLED=false のため Web ダッシュボードは起動しません。")
     try:
         done, pending = await asyncio.wait(tasks_set, return_when=asyncio.FIRST_COMPLETED)
-        for task in pending:
-            task.cancel()
-        for task in pending:
-            with suppress(asyncio.CancelledError):
-                await task
+        if web_server is not None and not getattr(web_server, "should_exit", False):
+            # uvicorn に正常終了を指示し、待ち受けポートを閉じさせる。
+            web_server.should_exit = True
+        if pending:
+            finished, still_pending = await asyncio.wait(pending, timeout=WEB_SHUTDOWN_TIMEOUT)
+            for task in still_pending:
+                task.cancel()
+            for task in still_pending:
+                with suppress(asyncio.CancelledError):
+                    await task
+            done |= finished
         for task in done:
             exception = task.exception()
             if exception is not None:
@@ -277,6 +356,10 @@ async def main() -> None:
     bot = DiscordBot(settings=settings, db=Database(settings.db_path))
     async with bot:
         await run_bot_and_web(bot, settings)
+    if bot.restart_requested:
+        # Bot・Web（ポート 8080）は閉じた状態なので、そのままプロセスを入れ替える。
+        logger.info("再起動します（Web サーバーは停止済み）")
+        restart_process()
 
 
 if __name__ == "__main__":

@@ -12,7 +12,7 @@ import discord
 from discord import app_commands
 from discord.ext import commands, tasks
 
-from cogs.ui import error_embed, field, info_embed, success_embed, warning_embed
+from cogs.ui import error_embed, field, info_embed, personal_reply, success_embed, warning_embed
 from services import duration, view_state
 from services import giveaway as giveaway_service
 
@@ -476,7 +476,7 @@ class Giveaway(commands.Cog):
                 ),
                 inline=False,
             )
-        await ctx.reply(embed=embed, mention_author=False)
+        await personal_reply(ctx, embed=embed)
 
     @giveaway.command(name="end", description="開催中の抽選をすぐに締め切って抽選します。")
     @app_commands.describe(message_id="抽選メッセージの ID")

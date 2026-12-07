@@ -15,7 +15,7 @@ from typing import Any
 
 import aiosqlite
 
-SCHEMA_VERSION = 7
+SCHEMA_VERSION = 8
 
 SCHEMA_V1 = """
 CREATE TABLE IF NOT EXISTS schema_version (
@@ -294,6 +294,11 @@ SCHEMA_V7 = """
 ALTER TABLE reminders ADD COLUMN retry_count INTEGER NOT NULL DEFAULT 0;
 """
 
+# v8: 一般向けコマンドの応答を実行した本人だけに表示する設定（`/setup`・Web から切り替え）。
+SCHEMA_V8 = """
+ALTER TABLE guild_settings ADD COLUMN ephemeral_public_commands INTEGER NOT NULL DEFAULT 0;
+"""
+
 MIGRATIONS: tuple[tuple[int, str], ...] = (
     (1, SCHEMA_V1),
     (2, SCHEMA_V2),
@@ -302,6 +307,7 @@ MIGRATIONS: tuple[tuple[int, str], ...] = (
     (5, SCHEMA_V5),
     (6, SCHEMA_V6),
     (7, SCHEMA_V7),
+    (8, SCHEMA_V8),
 )
 
 

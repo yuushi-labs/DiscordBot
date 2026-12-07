@@ -19,6 +19,7 @@ from cogs.ui import (
     info_embed,
     member_is_moderator,
     moderator_only,
+    personal_reply,
     success_embed,
     warning_embed,
 )
@@ -999,9 +1000,8 @@ class AntiRaid(commands.Cog):
     @moderator_only()
     async def antiraid(self, ctx: commands.Context) -> None:
         if ctx.invoked_subcommand is None:
-            await ctx.reply(
-                embed=info_embed("荒らし対策", "`.!antiraid status` で設定と最近の検知を表示します。"),
-                mention_author=False,
+            await personal_reply(
+                ctx, embed=info_embed("荒らし対策", "`.!antiraid status` で設定と最近の検知を表示します。")
             )
 
     @antiraid.command(name="status", description="荒らし対策の設定と最近の検知を表示します。")
@@ -1035,7 +1035,7 @@ class AntiRaid(commands.Cog):
             field(embed, "最近の検知", "\n".join(lines), inline=False)
         else:
             field(embed, "最近の検知", "なし", inline=False)
-        await ctx.reply(embed=embed, mention_author=False)
+        await personal_reply(ctx, embed=embed)
 
 
 async def setup(bot: DiscordBot) -> None:

@@ -23,10 +23,10 @@
 
 | ファイルパス | 機能概要 | 所属コマンド（ハイブリッド・オーナー専用含む） | 永続View | 備考 |
 | --- | --- | --- | --- | --- |
-| `cogs/ui.py` | 共通 UI ヘルパー（Embed ビルダー・権限チェック・理由の保存/表示） | なし | なし | Cog ではない共通モジュール。Embed の色分け・切り詰め・`moderator_only` / `ensure_moderator` / `ensure_action`（操作別権限）/ `ensure_setup_operator` / `store_reason` / `display_reason` を提供 |
-| `cogs/owner.py` | オーナー専用: Cog のロード / アンロード / リロード・同期 | `/cog list` `/cog load` `/cog unload` `/cog reload` `/sync`（`@commands.is_owner()`） | なし | 依存: discord.py の extension API |
+| `cogs/ui.py` | 共通 UI ヘルパー（Embed ビルダー・権限チェック・理由の保存/表示・返信の共通化） | なし | なし | Cog ではない共通モジュール。Embed の色分け・切り詰め・`moderator_only` / `ensure_moderator` / `ensure_action`（操作別権限）/ `ensure_setup_operator` / `store_reason` / `display_reason` / `personal_reply`（ギルド設定 `ephemeral_public_commands` が ON ならスラッシュ実行の返信を実行者だけに表示）/ `ephemeral_public_enabled` を提供 |
+| `cogs/owner.py` | オーナー専用: Cog のロード / アンロード / リロード・同期・再起動・自己更新 | `/cog list` `/cog load` `/cog unload` `/cog reload` `/sync` `/restart` `/update`（`@commands.is_owner()`） | なし | 依存: discord.py の extension API・`services/update`。`/restart` `/update` は Web（8080）を閉じてから `main.restart_process()` で再起動 |
 | `cogs/help.py` | ジャンル別ページ制ヘルプ（Button＋Select で切り替え）＋キーワード検索＋権限バッジ | `/help [genre] [query]` | あり（前へ / 目次 / 次へ Button・ジャンル Select） | 既定 `help` は `help_command=None` で無効化済み。表示はロード中のコマンドから自動生成。各コマンドに `👑 オーナー` / `🛡️ 管理者` / `👤 全員` のバッジを付ける |
-| `cogs/setup.py` | `/setup` 日本語ウィザード（Step 1〜4）と完了ダッシュボード | `/setup` | あり（ウィザード各ステップ・ダッシュボード・数値詳細 Modal） | 依存: `services/guild_settings`・`services/setup_sessions`・`services/backup` |
+| `cogs/setup.py` | `/setup` 日本語ウィザード（Step 1〜4）と完了ダッシュボード（一般コマンドの表示切替を含む） | `/setup` | あり（ウィザード各ステップ・ダッシュボード・数値詳細 Modal） | 依存: `services/guild_settings`・`services/setup_sessions`・`services/backup`。ダッシュボードの「一般コマンドの表示を切り替え」で `ephemeral_public_commands` を ON/OFF |
 | `cogs/admin.py` | 管理: モデレーション・履歴・監査ログ・構成バックアップ | `/warn` `/timeout` `/kick` `/ban` `/unban` `/purge` `/slowmode` `/lock` `/unlock` `/history` `/backup` | あり（BAN / Kick / purge / lock の確認 Button・理由 Modal） | 依存: `services/moderation`・`services/view_state`・`services/backup` |
 | `cogs/antiraid.py` | 荒らし対策: Heat 式アンチスパム・JoinGate・`/panic`・Anti-Nuke | `/panic on` `/panic off` `/antiraid status` | あり（検知ログの誤検知解除 Button・緊急ロックダウン確認/解除パネル） | 依存: `services/heat`・`antispam`・`raid`・`antinuke`・`detections`・`lockdown`・`view_state`・`punishment_notice`。処罰時は対象へ理由付き DM |
 | `cogs/rolepanel.py` | ロールパネル: セレクトでロールを付け外しするパネルと設定管理 | `/rolepanel` `/rolepanel create` `/rolepanel add` `/rolepanel remove` `/rolepanel list` | あり（ロール選択セレクト・表示更新 Button・所持ロール確認 Button） | 依存: `services/rolepanel`。複数選択は選んだ全ロールを一括処理。階層不足は「Bot のロールを上へ」と具体的に案内 |
@@ -38,7 +38,7 @@
 | `cogs/afk.py` | AFK（離席中）登録・メンション時の自動返信・解除時の離席時間/メンション件数サマリー | `/afk` | なし | 依存: `services/afk` |
 | `cogs/giveaway.py` | 参加ボタン付き抽選（自動締切・当選発表・再抽選・開催中の編集・参加の取り消し） | `/giveaway` `/giveaway start` `/giveaway list` `/giveaway end` `/giveaway edit` `/giveaway reroll` | あり（参加 Button・参加取り消し Button） | 依存: `services/giveaway`・`services/duration`・`services/view_state`。当選確率・必須ロール・既当選者除外の再抽選・DM 通知 |
 | `cogs/tools.py` | サイコロ・ランダム選択・コイントス・Modal で Embed 作成／編集 | `/dice` `/choose` `/coinflip` `/embed create` `/embed edit` | あり（Embed 作成フォームを開く Button） | 依存: `services/tools` |
-| `cogs/info.py` | 情報・統計（ユーザー・サーバー・アバター・応答速度） | `/userinfo` `/serverinfo` `/avatar` `/ping` | なし | 依存: `services/info`・`services/moderation`（間接） |
+| `cogs/info.py` | 情報・統計（ユーザー・サーバー・アバター・応答速度・Web ダッシュボードの案内） | `/userinfo` `/serverinfo` `/avatar` `/ping` `/dashboard` | なし（`/dashboard` のリンクボタンはその場限りの View） | 依存: `services/info`・`services/moderation`（間接）・`config.settings.derive_dashboard_url` |
 
 - すべてのユーザー向けコマンドはハイブリッド（`/`・`.!`・`@Bot`）で実装している。プレフィックスは **`.!` の 2 文字**。
 - `cogs/` には DB 操作・判定ロジックを書かず、`services/` の関数を呼ぶだけにしている。
@@ -69,6 +69,8 @@
 | `/cog unload` | ハイブリッド | Bot オーナー | 指定 Cog をアンロード | `name`（必須） |
 | `/cog reload` | ハイブリッド | Bot オーナー | 指定 Cog をリロード | `name`（必須） |
 | `/sync` | ハイブリッド | Bot オーナー | `DEV_GUILD_ID` があればギルド同期、続けてグローバル同期 | なし |
+| `/restart` | ハイブリッド | Bot オーナー | 「再起動しています…」を返したあと、Web（8080）を閉じてプロセスを再起動（systemd は exit 42、直実行は `os.execv`） | なし |
+| `/update` | ハイブリッド | Bot オーナー | `git pull --ff-only` で最新化。更新があれば `requirements*.txt` の変更を検出して `pip install` し、そのまま再起動。失敗時は理由を返して再起動しない | なし |
 
 - 権限はすべて `@commands.is_owner()`。`has_permissions` では代替していない。
 
@@ -140,6 +142,7 @@
 | `setup:dashboard:log` | Button | `message.id` → `setup_sessions` | ログ CH 変更（Step 2 を再表示） |
 | `setup:dashboard:roles` | Button | `message.id` → `setup_sessions` | ロール変更（Step 3 を再表示） |
 | `setup:dashboard:quarantine` | Button | `message.id` → `setup_sessions` | 隔離ロール変更（Step 4 を再表示） |
+| `setup:dashboard:ephemeral` | Button | なし（都度 `guild_settings` を読む） | 一般コマンドの返信を実行した人だけに表示する設定を ON/OFF |
 | `setup:dashboard:restart` | Button | `message.id` → `setup_sessions` | 最初からやり直す |
 | `setup:numbers:modal` | Modal（永続ではない） | なし | Heat 配点・減衰・しきい値の上書き |
 
@@ -503,10 +506,22 @@
 | `/serverinfo` | ハイブリッド | 全員 | サーバー統計を表示 | なし |
 | `/avatar` | ハイブリッド | 全員 | アバターを拡大表示 | `member`（任意） |
 | `/ping` | ハイブリッド | 全員 | 応答速度・稼働時間を表示 | なし |
+| `/dashboard` | ハイブリッド | 全員 | Web ダッシュボードの公開 URL と、管理者 / 一般メンバー別の使い方を表示（リンクボタン付き） | なし |
 
 ### 永続 View
 
 なし。
+
+---
+
+## 一般コマンドの返信を実行者だけに表示する（`ephemeral_public_commands`）
+
+`guild_settings.ephemeral_public_commands`（既定 `False`）を ON にすると、**スラッシュコマンドで実行した一般向けコマンドの返信が実行した本人にだけ見える**（`ephemeral=True`）。`/setup` の完了ダッシュボードの「👁️ 一般コマンドの表示を切り替え」と、Web ダッシュボードの「管理設定 → 一般コマンドの返信の見え方」から切り替えられる。
+
+- 返信は `cogs/ui.py` の `personal_reply(ctx, ...)` に統一する（内部で `ephemeral_public_enabled(ctx)` を見て `ephemeral` を決める。設定はギルド単位で、`.!` プレフィックス実行時は常に通常表示）。
+- 対象（個人の確認・ツール系）: `help`・`userinfo`・`serverinfo`・`avatar`・`ping`・`dashboard`・`dice`・`choose`・`coinflip`・`tag` 一式・`afk`・`remind` 一式・`giveaway list`・`rolepanel list`・`welcome status`・`antiraid status`・`ticket status`。
+- 対象外（全員に見せる必要があるもの）: パネル / 抽選 / 投票の**投稿そのもの**、ウェルカムのプレビュー送信、管理・荒らし対策の処置（`/warn` など）、`/setup` のウィザード。
+- **`.!` プレフィックスの制約**: Discord の仕様上、通常のメッセージは ephemeral にできない（`discord.py` の `Context.send` も interaction 以外では `ephemeral` を無視する）。この制約はテストでも固定している。
 
 ---
 

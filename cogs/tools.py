@@ -9,7 +9,7 @@ import discord
 from discord import app_commands
 from discord.ext import commands
 
-from cogs.ui import ensure_action, error_embed, info_embed, success_embed
+from cogs.ui import ensure_action, error_embed, info_embed, personal_reply, success_embed
 from services import tools as tools_service
 from services import view_state
 
@@ -339,11 +339,11 @@ class Tools(commands.Cog):
         try:
             result = tools_service.roll_dice(notation)
         except ValueError as error:
-            await ctx.reply(embed=error_embed("振れません", str(error)), mention_author=False)
+            await personal_reply(ctx, embed=error_embed("振れません", str(error)))
             return
         embed = info_embed(f"🎲 {result.notation} の結果: **{result.total}**", f"出目: {result.detail}")
         embed.set_footer(text=f"{ctx.author.display_name} のダイス")
-        await ctx.reply(embed=embed, mention_author=False)
+        await personal_reply(ctx, embed=embed)
 
     @commands.hybrid_command(name="choose", description="候補から 1 つをランダムに選びます。")
     @app_commands.describe(options="候補（`|` または改行で区切り、2〜10 個）")
@@ -351,16 +351,14 @@ class Tools(commands.Cog):
         try:
             picked = tools_service.choose(options)
         except ValueError as error:
-            await ctx.reply(embed=error_embed("選べません", str(error)), mention_author=False)
+            await personal_reply(ctx, embed=error_embed("選べません", str(error)))
             return
-        await ctx.reply(
-            embed=info_embed("🎯 選んだ結果", f"**{discord.utils.escape_markdown(picked)}**"), mention_author=False
-        )
+        await personal_reply(ctx, embed=info_embed("🎯 選んだ結果", f"**{discord.utils.escape_markdown(picked)}**"))
 
     @commands.hybrid_command(name="coinflip", description="コインを投げて表か裏を返します。")
     async def coinflip(self, ctx: commands.Context) -> None:
         result = tools_service.flip_coin()
-        await ctx.reply(embed=info_embed("🪙 コイントス", f"結果は **{result}** です。"), mention_author=False)
+        await personal_reply(ctx, embed=info_embed("🪙 コイントス", f"結果は **{result}** です。"))
 
     @commands.hybrid_group(
         name="embed",

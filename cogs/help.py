@@ -13,7 +13,7 @@ import discord
 from discord import app_commands
 from discord.ext import commands
 
-from cogs.ui import _clip, info_embed
+from cogs.ui import _clip, info_embed, personal_reply
 
 if TYPE_CHECKING:
     from main import DiscordBot
@@ -401,13 +401,13 @@ class Help(commands.Cog):
             # プレフィックスで `.help チケット` のように打たれたら検索として扱う。
             query, genre = genre, None
         if query:
-            await ctx.reply(embed=build_search_embed(self.bot, query), mention_author=False)
+            await personal_reply(ctx, embed=build_search_embed(self.bot, query), mention_author=False)
             return
         page = next((index for index, item in enumerate(GENRES) if item.key == genre), 0)
         embed = build_genre_embed(self.bot, GENRES[page])
         view = build_help_view(self.bot, page, self._views)
         self._views.append(view)
-        await ctx.reply(embed=embed, view=view, mention_author=False)
+        await personal_reply(ctx, embed=embed, view=view, mention_author=False)
 
 
 async def setup(bot: DiscordBot) -> None:

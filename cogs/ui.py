@@ -160,6 +160,46 @@ def member_has_permission(member: discord.abc.User | discord.Member, permission:
     return bool(getattr(member.guild_permissions, permission, False))
 
 
+EPHEMERAL_SETTING_LABEL = "一般コマンドの返信を実行した人だけに表示"
+
+
+async def ephemeral_public_enabled(ctx: commands.Context) -> bool:
+    """ギルド設定 `ephemeral_public_commands` が ON かどうか。
+
+    スラッシュコマンド（interaction）だけを対象にする。`.!` プレフィックス実行は
+    Discord の仕様上 ephemeral にできないため、常に `False`（通常の返信）。
+    """
+    if ctx.interaction is None or ctx.guild is None:
+        return False
+    db: Database | None = getattr(ctx.bot, "db", None)
+    if db is None:
+        return False
+    try:
+        settings = await get_settings(db, ctx.guild.id)
+    except Exception:  # noqa: BLE001 - 返信自体を止めない
+        logger.exception("一般コマンドの表示設定を読めませんでした（guild=%s）", ctx.guild.id)
+        return False
+    return settings.ephemeral_public_commands
+
+
+async def personal_reply(
+    ctx: commands.Context,
+    content: str | None = None,
+    *,
+    mention_author: bool = False,
+    **kwargs: Any,
+) -> discord.Message:
+    """一般向けコマンドの返信（共通ヘルパー）。
+
+    `/setup` や Web ダッシュボードで「一般コマンドの返信を実行した人だけに表示」を
+    ON にしたギルドでは、スラッシュ実行の返信を `ephemeral=True`（実行者にだけ表示）
+    にする。`.!` プレフィックス実行では `Context.send` が `ephemeral` を無視するため、
+    従来どおりチャンネルへの通常返信になる。
+    """
+    ephemeral = await ephemeral_public_enabled(ctx)
+    return await ctx.reply(content, mention_author=mention_author, ephemeral=ephemeral, **kwargs)
+
+
 def moderator_only():
     """モデレーションコマンド用のチェック。"""
 

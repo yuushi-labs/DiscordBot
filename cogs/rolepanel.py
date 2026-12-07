@@ -9,7 +9,7 @@ import discord
 from discord import app_commands
 from discord.ext import commands
 
-from cogs.ui import _clip, error_embed, field, info_embed, parse_role_ids, success_embed
+from cogs.ui import _clip, error_embed, field, info_embed, parse_role_ids, personal_reply, success_embed
 from services import rolepanel as rolepanel_service
 
 if TYPE_CHECKING:
@@ -498,7 +498,7 @@ class RolePanel(commands.Cog):
                 ),
                 inline=False,
             )
-        await ctx.reply(embed=embed, mention_author=False)
+        await personal_reply(ctx, embed=embed)
 
     async def _refresh_message(self, guild: discord.Guild, panel: rolepanel_service.RolePanel) -> None:
         channel = guild.get_channel(panel.channel_id)

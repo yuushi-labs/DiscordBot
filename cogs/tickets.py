@@ -11,7 +11,7 @@ import discord
 from discord import app_commands
 from discord.ext import commands
 
-from cogs.ui import error_embed, field, info_embed, parse_role_ids, success_embed, warning_embed
+from cogs.ui import error_embed, field, info_embed, parse_role_ids, personal_reply, success_embed, warning_embed
 from services import guild_settings
 from services import tickets as ticket_service
 
@@ -1026,7 +1026,7 @@ class Tickets(commands.Cog):
         embed = info_embed("チケット状況", f"現在開いているチケット: **{count}** 件")
         field(embed, "対応中（担当者あり）", f"{claimed} 件", inline=True)
         field(embed, "未担当", f"{max(0, count - claimed)} 件", inline=True)
-        await ctx.reply(embed=embed, mention_author=False)
+        await personal_reply(ctx, embed=embed)
 
 
 async def setup(bot: DiscordBot) -> None:

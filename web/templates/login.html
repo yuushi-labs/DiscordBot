@@ -4,7 +4,21 @@
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <meta name="robots" content="noindex, nofollow" />
+    <meta name="color-scheme" content="light dark" />
     <title>ログイン · DiscordBot ダッシュボード</title>
+    <script>
+      // 保存済みのテーマを描画前に適用する（読み込み時の白いフラッシュを防ぐ）。
+      (function () {
+        try {
+          var saved = localStorage.getItem("pickle-theme");
+          if (saved === "dark" || saved === "light") {
+            document.documentElement.setAttribute("data-theme", saved);
+          }
+        } catch (error) {
+          /* localStorage が使えない環境では OS 設定に従う */
+        }
+      })();
+    </script>
     <link rel="stylesheet" href="/static/style.css" />
   </head>
   <body class="login-body">
@@ -15,7 +29,10 @@
       {% if error %}
       <p class="alert alert-error">
         {% if error == 'not_configured' %}Discord OAuth2 が未設定です。`.env` に DISCORD_CLIENT_ID / DISCORD_CLIENT_SECRET / DISCORD_REDIRECT_URI を設定してください。
+        {% elif error == 'state_missing' %}ログインの確認用 Cookie が届きませんでした。<b>同じブラウザ</b>でもう一度お試しください（アプリ内ブラウザや Cookie をブロックする設定だと失敗します）。
         {% elif error == 'state_mismatch' %}ログインの有効期限が切れました。もう一度お試しください。
+        {% elif error == 'token_exchange' %}Discord のトークン交換に失敗しました。時間をおいて再試行してください（繰り返す場合は `DISCORD_REDIRECT_URI` と Discord Developer Portal の Redirects が完全一致しているか確認してください）。
+        {% elif error == 'discord_profile' %}Discord からユーザー情報・サーバー一覧を取得できませんでした。時間をおいて再試行してください。
         {% elif error == 'auth_failed' %}Discord との通信に失敗しました。時間をおいて再試行してください。
         {% elif error == 'dev_token' %}開発用トークンが違います。
         {% else %}ログインできませんでした（{{ error }}）。{% endif %}
@@ -44,6 +61,14 @@
         <p class="muted small">`DASHBOARD_DEV_TOKEN` を設定したときだけ使えます（既定は無効）。</p>
       </details>
       {% endif %}
+
+      <div class="login-theme">
+        <button class="theme-toggle" type="button" data-theme-toggle aria-label="画面の明るさ（テーマ）を切り替え">
+          <span data-theme-toggle-icon aria-hidden="true">🌙</span>
+          <span data-theme-toggle-label>ダーク</span>
+        </button>
+      </div>
     </main>
+    <script src="/static/app.js" defer></script>
   </body>
 </html>
