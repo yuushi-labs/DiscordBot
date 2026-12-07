@@ -103,13 +103,12 @@ class TicketPanelView(discord.ui.View):
             )
             if latest is not None and latest.status == "closed":
                 # 会話ログの保存に失敗してチャンネルを残している間は、二重作成を許さない。
+                # 削除済み（NotFound）のときだけ枠を解放し、確認できない場合も安全側で止める。
                 try:
                     await interaction.client.fetch_channel(latest.channel_id)  # type: ignore[attr-defined]
                 except discord.NotFound:
-                    latest = None
-                except (discord.Forbidden, discord.HTTPException):
-                    latest = latest
-                if latest is not None:
+                    pass
+                else:
                     existing = latest
         if existing is not None:
             channel = interaction.guild.get_channel(existing.channel_id)
