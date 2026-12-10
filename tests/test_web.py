@@ -269,7 +269,8 @@ def test_dev_login_is_disabled_by_default(seeded):
 def test_dev_login_works_when_explicitly_enabled(seeded):
     bot_bridge.set_snapshot({"ready": True, "guilds": [{"id": GOOD_GUILD, "name": "管理サーバー"}], "latency_ms": 12})
     app = create_app(
-        settings=web_settings(seeded.parent, dev_token="local-dev-token-0123456789"), oauth_client=FakeOAuth()
+        settings=web_settings(seeded.parent, dev_token="local-dev-token-0123456789", dev_token_allow_remote=True),
+        oauth_client=FakeOAuth(),
     )
     with TestClient(app) as client:
         denied = client.post("/auth/dev", data={"token": "wrong"}, follow_redirects=False)
@@ -1049,9 +1050,15 @@ def test_role_settings_reject_everyone_and_dangerous_roles(seeded):
         assert everyone.status_code == 400
         dangerous = client.put(
             f"/api/guilds/{GOOD_GUILD}/settings",
-            json={"auto_role_ids": [3], "csrf": me["csrf"]},
+            json={"quarantine_role_id": 3, "csrf": me["csrf"]},
         )
         assert dangerous.status_code == 400
+        # 安全なロールなら保存できる（拒否が危険権限の判定によることを確かめる）。
+        safe = client.put(
+            f"/api/guilds/{GOOD_GUILD}/settings",
+            json={"quarantine_role_id": 1, "csrf": me["csrf"]},
+        )
+        assert safe.status_code == 200, safe.text
         missing = client.put(
             f"/api/guilds/{GOOD_GUILD}/settings",
             json={"log_channel_id": 999, "csrf": me["csrf"]},

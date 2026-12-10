@@ -173,17 +173,18 @@ class ReasonModal(discord.ui.Modal, title="理由を入力"):
         )
 
 
-async def _hierarchy_blocked(interaction: discord.Interaction, state: ViewState, *, target_id: int) -> bool:
+def _hierarchy_problem(interaction: discord.Interaction, state: ViewState, *, target_id: int) -> str | None:
     """確認の実行時に対象との階層を再検証する（実行した人と確認を作った人の両方）。
 
     ボタンを押した人が同権限の別モデレーターでも、対象より上位にいなければ実行できない。
     コマンド実行と確認実行の間にロールが変わった場合もここで止まる。
+    通知は呼び出し側に任せる（通知が失敗しても claim を解放できるようにするため）。
     """
     if interaction.guild is None:
-        return False
+        return None
     target = interaction.guild.get_member(int(target_id))
     if target is None:
-        return False  # 退出済みなどは各処理側の案内に任せる
+        return None  # 退出済みなどは各処理側の案内に任せる
     actor_id = state.payload.get("actor_id")
     creator = interaction.guild.get_member(int(actor_id)) if isinstance(actor_id, int) else None
     problems: list[str] = []
@@ -192,15 +193,7 @@ async def _hierarchy_blocked(interaction: discord.Interaction, state: ViewState,
             continue
         if (problem := member_outranks(person, target)) is not None:
             problems.append(problem)
-    if not problems:
-        return False
-    embed = error_embed("実行できません", "\n".join(dict.fromkeys(problems)))
-    # 呼び出し時点で `_claim()` が defer 済みのため、followup で返す。
-    if interaction.response.is_done():
-        await interaction.followup.send(embed=embed, ephemeral=True)
-    else:
-        await interaction.response.send_message(embed=embed, ephemeral=True)
-    return True
+    return "\n".join(dict.fromkeys(problems)) if problems else None
 
 
 async def _claim(bot: DiscordBot, interaction: discord.Interaction, kind: str) -> ViewState | None:
@@ -310,12 +303,12 @@ class BanConfirmView(discord.ui.View):
             return
         user_id = int(state.payload["user_id"])
         reason = state.payload.get("reason")
-        if await _hierarchy_blocked(interaction, state, target_id=user_id):
+        if problem := _hierarchy_problem(interaction, state, target_id=user_id):
             await _fail(
                 self.bot,
                 interaction,
                 "ban_confirm",
-                error_embed("BAN できませんでした", "対象があなた（または確認を作った人）以上のロールにいます。"),
+                error_embed("BAN できませんでした", problem),
                 claim_token=state.payload.get("claim_token"),
             )
             return
@@ -388,12 +381,12 @@ class KickConfirmView(discord.ui.View):
             return
         user_id = int(state.payload["user_id"])
         reason = state.payload.get("reason")
-        if await _hierarchy_blocked(interaction, state, target_id=user_id):
+        if problem := _hierarchy_problem(interaction, state, target_id=user_id):
             await _fail(
                 self.bot,
                 interaction,
                 "kick_confirm",
-                error_embed("キックできませんでした", "対象があなた（または確認を作った人）以上のロールにいます。"),
+                error_embed("キックできませんでした", problem),
                 claim_token=state.payload.get("claim_token"),
             )
             return
@@ -466,6 +459,20 @@ class PurgeConfirmView(discord.ui.View):
         if state is None:
             return
         channel = interaction.guild.get_channel(int(state.payload["channel_id"]))
+        if not isinstance(channel, discord.TextChannel):
+            await _finish(
+                self.bot, interaction, error_embed("削除できませんでした", "対象チャンネルが見つかりません。")
+            )
+            return
+        if problem := channel_usable_problem(interaction.user, channel, permission="manage_messages"):
+            await _fail(
+                self.bot,
+                interaction,
+                "purge_confirm",
+                error_embed("削除できません", problem),
+                claim_token=state.payload.get("claim_token"),
+            )
+            return
         count = int(state.payload["count"])
         already = int(state.payload.get("deleted_count") or 0)
         remaining = max(0, count - already)
@@ -920,10 +927,10 @@ class Admin(commands.Cog):
                 embed=error_embed("設定できません", "テキストチャンネルを指定してください。"), mention_author=False
             )
             return
-        if problem := channel_usable_problem(target, ctx.author, need_manage=True):
+        if problem := channel_usable_problem(target, ctx.author, permission="manage_channels"):
             await ctx.reply(embed=error_embed("設定できません", problem), mention_author=False)
             return
-        if problem := channel_usable_problem(target, ctx.guild.me):
+        if problem := channel_usable_problem(target, ctx.guild.me, permission="manage_channels"):
             await ctx.reply(
                 embed=error_embed("設定できません", f"Bot がこのチャンネルを操作できません。\n{problem}"),
                 mention_author=False,
@@ -962,7 +969,7 @@ class Admin(commands.Cog):
                 embed=error_embed("ロックできません", "テキストチャンネルを指定してください。"), mention_author=False
             )
             return
-        if problem := channel_usable_problem(target, ctx.author, need_manage=True):
+        if problem := channel_usable_problem(target, ctx.author, permission="manage_channels"):
             await ctx.reply(embed=error_embed("ロックできません", problem), mention_author=False)
             return
         await ctx.defer()
@@ -992,7 +999,7 @@ class Admin(commands.Cog):
                 embed=error_embed("解除できません", "テキストチャンネルを指定してください。"), mention_author=False
             )
             return
-        if problem := channel_usable_problem(target, ctx.author, need_manage=True):
+        if problem := channel_usable_problem(target, ctx.author, permission="manage_channels"):
             await ctx.reply(embed=error_embed("解除できません", problem), mention_author=False)
             return
         await ctx.defer()

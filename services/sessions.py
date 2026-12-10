@@ -16,9 +16,11 @@ import base64
 import hashlib
 import hmac
 import json
+import logging
 import os
 import secrets
 import time
+from contextlib import suppress
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Any
@@ -31,6 +33,10 @@ from services.database import Database
 SESSION_TTL_SECONDS = 60 * 60 * 12
 # アプリ全体で共有する設定（`SESSION_SECRET` 未設定時の署名鍵など）を入れるキー。
 META_SESSION_SECRET = "session_secret"
+
+logger = logging.getLogger(__name__)
+# `SESSION_SECRET` 未設定時に使う鍵ファイル（DB の外・0600）。
+SECRET_FILE_NAME = ".session_secret"
 # DB に保存するアクセストークンの暗号文の先頭。
 ENCRYPTED_PREFIX = "enc:v1:"
 
@@ -258,30 +264,57 @@ async def cleanup(db: Database, *, now: int | None = None) -> int:
 
 
 async def resolve_secret(db: Database, configured: str) -> str:
-    """セッション Cookie の署名鍵を決める。
+    """セッション Cookie の署名鍵・トークン暗号鍵を決める。
 
-    `SESSION_SECRET` が設定されていればそれを使う。未設定でも、再起動のたびに
-    鍵が変わって既存セッションが全部無効になるのを避けるため、DB に一度だけ
-    生成した鍵を保存して以後はそれを使う（Cookie の署名検証だけに使う値で、
-    画面・API には出さない）。
+    `SESSION_SECRET` が設定されていればそれを使う。未設定でも再起動のたびに鍵が変わって
+    既存セッションが全部無効になるのを避けるため、DB の**外**（DB と同じディレクトリの
+    `.session_secret`、0600）に一度だけ生成した鍵を保存する。DB ファイルが漏れても
+    アクセストークンを復号できないようにするため、鍵を `app_meta` に置かない。
+    旧版が `app_meta` に保存した鍵があればファイルへ移行して行を削除する。
     """
     if configured:
         return configured
-    cursor = await db.conn.execute("SELECT value FROM app_meta WHERE key = ?", (META_SESSION_SECRET,))
-    row = await cursor.fetchone()
-    await cursor.close()
-    if row is not None and row["value"]:
-        return str(row["value"])
-    generated = secrets.token_urlsafe(48)
-    async with db.transaction() as conn:
-        await conn.execute(
-            """
-            INSERT INTO app_meta (key, value, updated_at) VALUES (?, ?, ?)
-            ON CONFLICT(key) DO NOTHING
-            """,
-            (META_SESSION_SECRET, generated, datetime.now(UTC).isoformat()),
-        )
-    cursor = await db.conn.execute("SELECT value FROM app_meta WHERE key = ?", (META_SESSION_SECRET,))
-    row = await cursor.fetchone()
-    await cursor.close()
-    return str(row["value"]) if row is not None and row["value"] else generated
+    path = db.path.parent / SECRET_FILE_NAME
+    with suppress(OSError):
+        if path.exists():
+            value = path.read_text(encoding="utf-8").strip()
+            if len(value) >= 32:
+                return value
+
+    # 旧版の `app_meta` に保存された鍵を引き継ぐ（あれば）。
+    legacy = ""
+    with suppress(Exception):
+        cursor = await db.conn.execute("SELECT value FROM app_meta WHERE key = ?", (META_SESSION_SECRET,))
+        row = await cursor.fetchone()
+        await cursor.close()
+        if row is not None and row["value"]:
+            legacy = str(row["value"])
+    generated = legacy or secrets.token_urlsafe(48)
+
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        temporary = path.with_suffix(".tmp")
+        temporary.write_text(generated, encoding="utf-8")
+        with suppress(OSError):
+            os.chmod(temporary, 0o600)
+        os.replace(temporary, path)
+        with suppress(OSError):
+            os.chmod(path, 0o600)
+    except OSError:
+        # 書き込めない環境（読み取り専用など）では、従来どおり DB に保存して動作を優先する。
+        logger.warning("セッション鍵ファイルを書き込めないため、DB に保存します: %s", path)
+        async with db.transaction() as conn:
+            await conn.execute(
+                """
+                INSERT INTO app_meta (key, value, updated_at) VALUES (?, ?, ?)
+                ON CONFLICT(key) DO NOTHING
+                """,
+                (META_SESSION_SECRET, generated, datetime.now(UTC).isoformat()),
+            )
+        return generated
+
+    if legacy:
+        with suppress(Exception):
+            async with db.transaction() as conn:
+                await conn.execute("DELETE FROM app_meta WHERE key = ?", (META_SESSION_SECRET,))
+    return generated

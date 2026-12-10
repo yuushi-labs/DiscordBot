@@ -240,18 +240,26 @@ def channel_usable_problem(
     channel: discord.abc.GuildChannel,
     member: discord.abc.User | discord.Member,
     *,
-    need_manage: bool = False,
+    permission: str = "send_messages",
 ) -> str | None:
-    """実行者がそのチャンネルを見られるか・投稿（管理）できるか。できない理由を返す。"""
+    """実行者がそのチャンネルを見られるか・必要な操作権限を持つか。できない理由を返す。
+
+    `permission` には対象チャンネルで本当に必要な権限を渡す（投稿なら `send_messages`、
+    チャンネル設定の変更なら `manage_channels`、メッセージ管理なら `manage_messages`）。
+    `manage_messages` を `manage_channels` の代用にしない。
+    """
     if not isinstance(member, discord.Member) or not isinstance(channel, discord.TextChannel):
         return "この操作はサーバー内のテキストチャンネルでのみ行えます。"
     permissions = channel.permissions_for(member)
     if not permissions.view_channel:
         return f"{channel.mention} を見る権限がありません。"
-    if need_manage and not (permissions.manage_messages or permissions.manage_channels):
-        return f"{channel.mention} のメッセージを管理する権限がありません。"
-    if not need_manage and not permissions.send_messages:
-        return f"{channel.mention} に投稿する権限がありません。"
+    if not getattr(permissions, permission, False):
+        labels = {
+            "send_messages": "投稿する",
+            "manage_messages": "メッセージを管理する",
+            "manage_channels": "チャンネルを管理する",
+        }
+        return f"{channel.mention} で{labels.get(permission, permission)}権限がありません。"
     return None
 
 

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import sqlite3
 import uuid
 from dataclasses import dataclass, field
@@ -10,6 +11,8 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from services.database import Database
+
+logger = logging.getLogger(__name__)
 
 STATUS_PENDING = "pending"
 STATUS_EXECUTING = "executing"
@@ -263,18 +266,22 @@ async def recover_interrupted(db: Database, *, max_age_seconds: int | None = Non
     )
     async with db.transaction() as conn:
         # 全行をメモリへ読み込まない（行数が増えても起動時の書き込み停止を短くする）。
-        query = "SELECT * FROM view_states WHERE json_extract(payload, '$.status') = ?"
+        query = "SELECT * FROM view_states WHERE json_valid(payload) AND json_extract(payload, '$.status') = ?"
         params: tuple[Any, ...] = (STATUS_EXECUTING,)
         if cutoff is not None:
             query += " AND updated_at < ?"
             params = (*params, cutoff)
         try:
             cursor = await conn.execute(query, params)
+            rows = await cursor.fetchall()
+            await cursor.close()
         except sqlite3.OperationalError:
-            # JSON1 が使えない SQLite では従来どおり全行を読む。
+            # JSON1 が使えない・壊れた JSON 行がある場合は従来どおり全行を読む
+            # （`_row()` が不正 JSON を `{}` として扱う）。
+            logger.warning("view_state の JSON 抽出に失敗したため、全行を読み直します")
             cursor = await conn.execute("SELECT * FROM view_states")
-        rows = await cursor.fetchall()
-        await cursor.close()
+            rows = await cursor.fetchall()
+            await cursor.close()
         moved = 0
         for row in rows:
             state = _row(row)

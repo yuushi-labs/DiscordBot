@@ -250,17 +250,26 @@ async def update_settings(
             "guild_id": guild_id,
             "preset": fields.get("preset", current.preset),
             "dry_run": int(bool(fields.get("dry_run", current.dry_run))),
-            "log_channel_id": _coerce_id(
-                fields.get("log_channel_id", current.log_channel_id), field_name="ログチャンネル ID"
+            # 指定された項目だけを検証する（保存済みの旧値で無関係な更新を止めない）。
+            "log_channel_id": (
+                _coerce_id(fields["log_channel_id"], field_name="ログチャンネル ID")
+                if "log_channel_id" in fields
+                else current.log_channel_id
             ),
             "admin_role_ids": json.dumps(
-                _coerce_id_list(fields.get("admin_role_ids", current.admin_role_ids), field_name="管理者ロール ID")
+                _coerce_id_list(fields["admin_role_ids"], field_name="管理者ロール ID")
+                if "admin_role_ids" in fields
+                else current.admin_role_ids
             ),
             "exempt_role_ids": json.dumps(
-                _coerce_id_list(fields.get("exempt_role_ids", current.exempt_role_ids), field_name="除外ロール ID")
+                _coerce_id_list(fields["exempt_role_ids"], field_name="除外ロール ID")
+                if "exempt_role_ids" in fields
+                else current.exempt_role_ids
             ),
-            "quarantine_role_id": _coerce_id(
-                fields.get("quarantine_role_id", current.quarantine_role_id), field_name="隔離ロール ID"
+            "quarantine_role_id": (
+                _coerce_id(fields["quarantine_role_id"], field_name="隔離ロール ID")
+                if "quarantine_role_id" in fields
+                else current.quarantine_role_id
             ),
             "overrides": json.dumps(fields.get("overrides", current.overrides), ensure_ascii=False),
             "ephemeral_public_commands": int(
@@ -297,6 +306,8 @@ async def update_settings(
                 actor=str(audit.get("actor") or ""),
                 action=str(audit.get("action") or "settings.update"),
                 detail=dict(audit.get("detail") or {}),
+                actor_id=audit.get("actor_id"),
+                dev=bool(audit.get("dev")),
             )
     return await get_settings(db, guild_id)
 

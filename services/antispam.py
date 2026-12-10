@@ -8,8 +8,9 @@ from difflib import SequenceMatcher
 
 from services import tuning
 
+# ホスト名全体に境界を置く（`www.discord.gg` は許可、`evil-discord.gg` は除外）。
 _INVITE_RE = re.compile(
-    r"(?<![A-Za-z0-9.-])(?:discord\.gg|discord(?:app)?\.com/invite|discord\.me)/([A-Za-z0-9-]+)",
+    r"(?<![A-Za-z0-9.-])(?:www\.)?discord(?:\.gg|(?:app)?\.com/invite|\.me)/([A-Za-z0-9-]+)",
     re.IGNORECASE,
 )
 _URL_RE = re.compile(r"https?://\S+", re.IGNORECASE)

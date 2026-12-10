@@ -294,5 +294,7 @@ async def update_settings(
                 actor=str(audit.get("actor") or "unknown"),
                 action=str(audit.get("action") or "welcome.update"),
                 detail=dict(audit.get("detail") or {}),
+                actor_id=audit.get("actor_id"),
+                dev=bool(audit.get("dev")),
             )
     return await get_settings(db, guild_id)

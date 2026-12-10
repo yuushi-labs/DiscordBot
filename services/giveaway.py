@@ -221,20 +221,31 @@ async def list_recent(db: Database, guild_id: int, *, limit: int = 10) -> list[G
 
 
 async def due(db: Database, *, now: datetime | None = None, limit: int = 10) -> list[Giveaway]:
+    """締切時刻が来た未終了の抽選（壊れた期限の行で後続を止めないようページングする）。"""
     moment = timeutil.parse_datetime(now) or datetime.now(UTC)
-    cursor = await db.conn.execute(
-        "SELECT * FROM giveaways WHERE ended = 0 ORDER BY ends_at ASC LIMIT ?",
-        (max(1, min(int(limit) * 20, 500)),),
-    )
-    rows = await cursor.fetchall()
-    await cursor.close()
+    wanted = max(1, min(int(limit), 200))
     items: list[Giveaway] = []
-    for row in rows:
-        item = _row(row)
-        ends = timeutil.parse_datetime(item.ends_at)
-        if ends is not None and ends <= moment:
-            items.append(item)
-    return items[: max(1, min(int(limit), 200))]
+    last_id = 0
+    while len(items) < wanted:
+        cursor = await db.conn.execute(
+            "SELECT * FROM giveaways WHERE ended = 0 AND message_id > ? ORDER BY message_id ASC LIMIT 200",
+            (last_id,),
+        )
+        rows = await cursor.fetchall()
+        await cursor.close()
+        if not rows:
+            break
+        last_id = int(rows[-1]["message_id"])
+        for row in rows:
+            item = _row(row)
+            ends = timeutil.parse_datetime(item.ends_at)
+            if ends is not None and ends <= moment:
+                items.append(item)
+                if len(items) >= wanted:
+                    break
+        if len(rows) < 200:
+            break
+    return items
 
 
 async def finish_and_pick(

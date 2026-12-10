@@ -47,6 +47,14 @@ class WebSettings:
         return self.host.strip() in _LOOPBACK_HOSTS
 
     @property
+    def public_origin_configured(self) -> bool:
+        """公開 URL として扱う値（`WEB_PUBLIC_URL` / `DISCORD_REDIRECT_URI`）があるか。"""
+        if self.public_url.strip():
+            return True
+        host = urlparse(self.redirect_uri.strip()).hostname or ""
+        return bool(host) and host not in _LOOPBACK_HOSTS
+
+    @property
     def dev_enabled(self) -> bool:
         """開発用トークンログインが有効か（既定は無効）。
 
@@ -57,7 +65,7 @@ class WebSettings:
         """
         if not self.dev_token or self.dev_token_too_short:
             return False
-        remote = not self.listening_on_loopback or bool(self.public_url.strip())
+        remote = not self.listening_on_loopback or self.public_origin_configured
         return not remote or self.dev_token_allow_remote
 
     def public_base_url(self) -> str:

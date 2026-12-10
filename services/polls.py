@@ -324,27 +324,38 @@ async def due(db: Database, *, now: datetime | None = None, limit: int = 10) -> 
     """締切時刻が来た未終了の投票（`duration` 付きで作成されたもの）。
 
     期限はタイムゾーン表記が混在し得るため、SQL の文字列比較ではなく
-    パースした日時で判定する（UTC に正規化されていない旧データも正しく拾う）。
+    パースした日時で判定する。壊れた期限の行が候補枠を占有して後続を止めないよう、
+    `message_id` でページングしながら到来済みを集める。
     """
     moment = timeutil.parse_datetime(now) or datetime.now(UTC)
-    cursor = await db.conn.execute(
-        """
-        SELECT * FROM polls
-        WHERE ended = 0 AND ends_at IS NOT NULL
-        ORDER BY ends_at ASC
-        LIMIT ?
-        """,
-        (max(1, min(int(limit), 200)),),
-    )
-    rows = await cursor.fetchall()
-    await cursor.close()
+    wanted = max(1, min(int(limit), 200))
     due_polls: list[Poll] = []
-    for row in rows:
-        poll = _row(row)
-        ends = timeutil.parse_datetime(poll.ends_at)
-        if ends is not None and ends <= moment:
-            due_polls.append(poll)
-    return due_polls[: max(1, min(int(limit), 200))]
+    last_id = 0
+    while len(due_polls) < wanted:
+        cursor = await db.conn.execute(
+            """
+            SELECT * FROM polls
+            WHERE ended = 0 AND ends_at IS NOT NULL AND message_id > ?
+            ORDER BY message_id ASC
+            LIMIT 200
+            """,
+            (last_id,),
+        )
+        rows = await cursor.fetchall()
+        await cursor.close()
+        if not rows:
+            break
+        last_id = int(rows[-1]["message_id"])
+        for row in rows:
+            poll = _row(row)
+            ends = timeutil.parse_datetime(poll.ends_at)
+            if ends is not None and ends <= moment:
+                due_polls.append(poll)
+                if len(due_polls) >= wanted:
+                    break
+        if len(rows) < 200:
+            break
+    return due_polls
 
 
 def result_lines(poll: Poll, counts: dict[str, int], *, total: int) -> list[tuple[str, int, float]]:

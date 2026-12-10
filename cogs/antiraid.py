@@ -176,30 +176,32 @@ class DetectionReleaseView(discord.ui.View):
         user_id = int(state.payload["user_id"])
         await interaction.response.defer()
 
-        # 先に「解除」を確定する（一度きり・guild/user 一致を WHERE で検証）。
-        # すでに解除済みなら副作用（タイムアウトや隔離の解除）を一切実行しない。
-        released = await detections.release_and_reset_heat(
-            self.bot.db,
-            detection_id,
-            guild_id=interaction.guild.id,
-            user_id=user_id,
-            released_by=interaction.user.id,
-        )
-        if not released:
-            await view_state.delete(self.bot.db, interaction.message.id)
-            await interaction.edit_original_response(
-                embed=info_embed(
-                    "解除済みです",
-                    "この検知はすでに解除されています（ボタンはもう使えません）。"
-                    "現在かかっている処置は、必要ならサーバーのメンバー設定から解除してください。",
-                ),
-                view=None,
+        # 検知の解除（一度きり・guild/user 一致）は最初の 1 回だけ確定する。
+        # すでに解除済みなら副作用を一切実行しない。
+        if not state.payload.get("released"):
+            released = await detections.release_and_reset_heat(
+                self.bot.db,
+                detection_id,
+                guild_id=interaction.guild.id,
+                user_id=user_id,
+                released_by=interaction.user.id,
             )
-            return
+            if not released:
+                await view_state.delete(self.bot.db, interaction.message.id)
+                await interaction.edit_original_response(
+                    embed=info_embed(
+                        "解除済みです",
+                        "この検知はすでに解除されています（ボタンはもう使えません）。"
+                        "現在かかっている処置は、必要ならサーバーのメンバー設定から解除してください。",
+                    ),
+                    view=None,
+                )
+                return
+            # Heat は release_and_reset_heat でリセット済み。段階の重複判定も消す。
+            self.cog.forget_stage(interaction.guild.id, user_id)
 
-        # Heat は release_and_reset_heat でリセット済み。段階の重複判定も消す。
-        self.cog.forget_stage(interaction.guild.id, user_id)
-
+        # Discord 側の処置解除（冪等）。失敗しても「解除済み」の記録は残し、
+        # ボタンを残して失敗した処置だけ再試行できるようにする。
         member = interaction.guild.get_member(user_id)
         failures: list[str] = []
         if member is not None:
@@ -218,21 +220,25 @@ class DetectionReleaseView(discord.ui.View):
                     except discord.HTTPException:
                         failures.append("隔離ロールの解除")
 
-        await view_state.delete(self.bot.db, interaction.message.id)
         if failures:
-            # 解除の記録（と Heat のリセット）は済んでいる。押し直しても副作用は繰り返さないため、
-            # 手動での解除を案内してボタンを外す。
+            await view_state.update_payload(
+                self.bot.db,
+                interaction.message.id,
+                kind="detection_alert",
+                fields={"released": True, "pending_failures": failures},
+                require_status=None,
+            )
             await interaction.edit_original_response(
                 embed=error_embed(
                     "一部の処置を解除できませんでした",
                     "次の処置を解除できませんでした: "
                     + "、".join(failures)
-                    + "\n検知の解除記録は保存済みです。Discord の画面から手動で解除してください。",
-                ),
-                view=None,
+                    + "\n検知の解除記録は保存済みです。ボタンをもう一度押すと、失敗した処置だけを再試行します。",
+                )
             )
             return
 
+        await view_state.delete(self.bot.db, interaction.message.id)
         await interaction.edit_original_response(
             embed=success_embed("誤検知として解除しました", f"対象: <@{user_id}> の処置を解除しました。"),
             view=None,

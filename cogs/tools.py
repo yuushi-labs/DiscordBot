@@ -39,16 +39,22 @@ def _can_manage(channel: discord.TextChannel, member: discord.abc.User | discord
 async def _editable_message(db: Database, channel_id: int, message_id: int) -> tuple[bool, str]:
     """`/embed edit` で編集してよいメッセージかを判定する。
 
-    `/embed` で投稿したメッセージ（`tools_embed_post`）か、どの機能にも使われていない
-    メッセージだけを許可する。確認ボタン・パネル・チケット案内・抽選などの表示を
-    書き換えて、別のモデレーターをだます（対象のすり替え）のを防ぐ。
+    `/embed` で投稿したメッセージ（`tools_embed_post`）だけを許可する。状態を持たない
+    Bot の投稿には、ロールパネル・抽選・チケット案内なども含まれるため、一律には
+    許可しない（確認ボタンやパネルの表示を書き換えて対象をすり替えられてしまう）。
     """
     state = await view_state.get(db, message_id)
-    if state is None:
+    if (
+        state is not None
+        and state.kind == "tools_embed_post"
+        and int(state.payload.get("channel_id") or 0) in (0, int(channel_id))
+    ):
         return True, ""
-    if state.kind == "tools_embed_post" and int(state.payload.get("channel_id") or 0) in (0, int(channel_id)):
-        return True, ""
-    return False, "このメッセージは Bot の確認・パネルなどに使われているため、`/embed` では編集できません。"
+    return (
+        False,
+        "このメッセージは `/embed` で投稿されたものではないため編集できません"
+        "（確認・パネルなどの表示を書き換えられないようにしています）。",
+    )
 
 
 class EmbedModal(discord.ui.Modal, title="Embed を作成"):

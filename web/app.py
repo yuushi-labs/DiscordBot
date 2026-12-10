@@ -24,14 +24,23 @@ from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 
-from services import analytics, bot_bridge, dashboard, guild_settings, heat, moderation, sessions, tuning, welcome
+from services import (
+    analytics,
+    bot_bridge,
+    dashboard,
+    guild_settings,
+    heat,
+    moderation,
+    role_validation,
+    sessions,
+    tuning,
+    welcome,
+)
 from services import detections as detection_service
 from services.database import Database
 from services.moderation import ACTION_LABELS as PUNISHMENT_LABELS
 from web.auth import (
-    ADMINISTRATOR,
     COOKIE_NAME,
-    MANAGE_GUILD,
     SESSION_TTL_SECONDS,
     STATE_COOKIE_NAME,
     STATE_TTL_SECONDS,
@@ -55,8 +64,6 @@ MANAGE_ROLES = 1 << 28
 MAX_BODY_BYTES = 1_000_000
 # ロール系設定（実行者に「ロールの管理」相当を要求する項目）。
 ROLE_SETTING_KEYS = frozenset({"admin_role_ids", "exempt_role_ids", "quarantine_role_id", "auto_role_ids"})
-# 危険な権限（Bot 側の tuning.DANGEROUS_ROLE_PERMISSIONS と同じ並び）。
-DANGEROUS_ROLE_PERMISSIONS = tuning.DANGEROUS_ROLE_PERMISSIONS
 _ICON_HASH_RE = re.compile(r"^[0-9A-Za-z_]{1,64}$")
 
 BASE_DIR = Path(__file__).resolve().parent
@@ -97,6 +104,40 @@ INVITE_PERMISSIONS = sum(
         1 << 40,  # MODERATE_MEMBERS
     )
 )
+
+
+class _BodyTooLarge(Exception):
+    """受信中に上限を超えた本文（ASGI ミドルウェア内で 413 にする）。"""
+
+
+class BodyLimitMiddleware:
+    """Content-Length が無い（チャンク転送）場合も、受信した本文の累積サイズを制限する。"""
+
+    def __init__(self, app, max_bytes: int = MAX_BODY_BYTES) -> None:
+        self.app = app
+        self.max_bytes = max_bytes
+
+    async def __call__(self, scope, receive, send) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+        total = 0
+
+        async def limited_receive():
+            nonlocal total
+            message = await receive()
+            if message["type"] == "http.request":
+                total += len(message.get("body", b""))
+                if total > self.max_bytes:
+                    raise _BodyTooLarge
+            return message
+
+        try:
+            await self.app(scope, limited_receive, send)
+        except _BodyTooLarge:
+            with suppress(Exception):
+                response = JSONResponse({"detail": "リクエストが大きすぎます。"}, status_code=413)
+                await response(scope, receive, send)
 
 
 def asset_version(static_dir: Path | None = None) -> str:
@@ -277,162 +318,6 @@ def _clean_overrides(payload: dict[str, Any]) -> dict[str, Any]:
     return overrides
 
 
-def _permission_names(permissions: int) -> list[str]:
-    return [name for name in DANGEROUS_ROLE_PERMISSIONS if permissions & _PERMISSION_BITS[name]]
-
-
-# Discord の権限ビット（スナップショットの `permissions` 整数を解釈するため）。
-_PERMISSION_BITS = {
-    "administrator": 1 << 3,
-    "manage_guild": 1 << 5,
-    "manage_roles": 1 << 28,
-    "manage_channels": 1 << 4,
-    "manage_webhooks": 1 << 29,
-    "ban_members": 1 << 2,
-    "kick_members": 1 << 1,
-    "moderate_members": 1 << 40,
-    "mention_everyone": 1 << 17,
-    "manage_threads": 1 << 34,
-}
-
-
-def _snapshot_roles(guild_id: int) -> tuple[dict[int, dict[str, Any]] | None, int | None]:
-    """Bot のスナップショットからロール表と Bot の最上位ロール位置を返す。"""
-    snapshot = bot_bridge.find_guild(guild_id)
-    if snapshot is None:
-        return None, None
-    roles: dict[int, dict[str, Any]] = {}
-    for role in snapshot.get("roles") or []:
-        try:
-            roles[int(role.get("id"))] = role
-        except (TypeError, ValueError):
-            continue
-    try:
-        top = int(snapshot.get("bot_top_role_position"))
-    except (TypeError, ValueError):
-        top = None
-    return roles, top
-
-
-def _role_problem(
-    role: dict[str, Any], *, allow_dangerous: bool, check_bot_hierarchy: bool, bot_top: int | None
-) -> str | None:
-    name = role.get("name") or role.get("id")
-    if role.get("is_default"):
-        return f"`@everyone` は設定できません（{name}）。"
-    if role.get("managed"):
-        return f"`{name}` は外部連携のロールのため設定できません。"
-    try:
-        permissions = int(role.get("permissions") or 0)
-    except (TypeError, ValueError):
-        permissions = 0
-    dangerous = _permission_names(permissions)
-    if "administrator" in dangerous and not allow_dangerous:
-        dangerous = ["administrator"]
-    if dangerous and not allow_dangerous:
-        return f"`{name}` は危険な権限（{', '.join(dangerous)}）を持つため設定できません。"
-    if check_bot_hierarchy and bot_top is not None:
-        try:
-            position = int(role.get("position") or 0)
-        except (TypeError, ValueError):
-            position = 0
-        if position >= bot_top:
-            return f"`{name}` は Bot の最上位ロール以上にあるため付与できません。"
-    return None
-
-
-def validate_role_and_channel_fields(
-    guild_id: int, fields: dict[str, Any], *, current: guild_settings.GuildSettings | None = None
-) -> None:
-    """保存前のロール・チャンネル設定を Bot のスナップショットと照合する（不正は `ValueError`）。
-
-    - 存在しない ID、`@everyone`、外部連携（`managed`）ロールを拒否
-    - 自動付与・隔離ロールは「危険な権限を持たない」「Bot より下」のロールだけ許可
-    - 管理者/除外ロールは @everyone・administrator を拒否
-    - ログチャンネルは実在するテキストチャンネルだけ許可
-    """
-    keys = ROLE_SETTING_KEYS | {"log_channel_id"}
-    if current is not None:
-        # 変わっていない値は検証しない（フォームが常に送る項目で保存を止めない）。
-        fields = {key: value for key, value in fields.items() if key in keys and getattr(current, key, None) != value}
-    if not any(key in fields for key in keys):
-        return
-    snapshot = bot_bridge.find_guild(guild_id)
-    roles, bot_top = _snapshot_roles(guild_id)
-    if snapshot is None or roles is None:
-        # Bot がいないと実在・権限を確かめられない。ロール/チャンネルの変更は fail-closed にする。
-        raise ValueError("Bot がこのサーバーに参加していないため、ロール・チャンネルの設定を検証できません。")
-
-    def check(role_id: int, *, allow_dangerous: bool, check_bot_hierarchy: bool) -> None:
-        role = roles.get(int(role_id))
-        if role is None:
-            raise ValueError(f"ロール `{role_id}` はこのサーバーに存在しません。")
-        if problem := _role_problem(
-            role, allow_dangerous=allow_dangerous, check_bot_hierarchy=check_bot_hierarchy, bot_top=bot_top
-        ):
-            raise ValueError(problem)
-
-    for key in ("admin_role_ids", "exempt_role_ids"):
-        for role_id in fields.get(key) or []:
-            check(role_id, allow_dangerous=False, check_bot_hierarchy=False)
-    for key in ("auto_role_ids", "quarantine_role_id"):
-        value = fields.get(key)
-        ids = value if isinstance(value, list) else ([value] if value else [])
-        for role_id in ids:
-            check(role_id, allow_dangerous=False, check_bot_hierarchy=True)
-    if "log_channel_id" in fields and fields["log_channel_id"] is not None:
-        channels = {int(item.get("id")) for item in snapshot.get("channels") or [] if str(item.get("type")) == "text"}
-        if int(fields["log_channel_id"]) not in channels:
-            raise ValueError("ログチャンネルはこのサーバーのテキストチャンネルから選んでください。")
-
-
-def validate_welcome_fields(
-    guild_id: int, fields: dict[str, Any], *, current: welcome.WelcomeSettings | None = None
-) -> None:
-    """welcome 設定のチャンネル・自動ロールをスナップショットと照合する。"""
-    if current is not None:
-        fields = {
-            key: value
-            for key, value in fields.items()
-            if key in {"channel_id", "auto_role_ids"} and getattr(current, key, None) != value
-        }
-    if "channel_id" not in fields and "auto_role_ids" not in fields:
-        return
-    snapshot = bot_bridge.find_guild(guild_id)
-    roles, bot_top = _snapshot_roles(guild_id)
-    if snapshot is None or roles is None:
-        raise ValueError("Bot がこのサーバーに参加していないため、チャンネル・ロールの設定を検証できません。")
-    if "channel_id" in fields and fields["channel_id"] is not None:
-        channels = {int(item.get("id")) for item in snapshot.get("channels") or [] if str(item.get("type")) == "text"}
-        if int(fields["channel_id"]) not in channels:
-            raise ValueError("通知チャンネルはこのサーバーのテキストチャンネルから選んでください。")
-    for role_id in fields.get("auto_role_ids") or []:
-        role = roles.get(int(role_id))
-        if role is None:
-            raise ValueError(f"ロール `{role_id}` はこのサーバーに存在しません。")
-        if problem := _role_problem(role, allow_dangerous=False, check_bot_hierarchy=True, bot_top=bot_top):
-            raise ValueError(problem)
-
-
-def _guild_permission_bits(guild: dict[str, Any] | None) -> int:
-    if not guild:
-        return 0
-    try:
-        return int(guild.get("permissions") or 0)
-    except (TypeError, ValueError):
-        return 0
-
-
-def can_change_role_settings(guild: dict[str, Any] | None, *, dev: bool) -> bool:
-    """ロール系設定を変えてよいか（ADMINISTRATOR または MANAGE_GUILD + MANAGE_ROLES）。"""
-    if dev:
-        return True
-    permissions = _guild_permission_bits(guild)
-    if permissions & ADMINISTRATOR:
-        return True
-    return bool(permissions & MANAGE_GUILD) and bool(permissions & MANAGE_ROLES)
-
-
 async def apply_guild_settings(
     db: Database,
     guild_id: int,
@@ -469,7 +354,7 @@ async def apply_guild_settings(
     if not fields:
         raise ValueError("変更する項目を指定してください。")
     current = await guild_settings.get_settings(db, guild_id)
-    validate_role_and_channel_fields(guild_id, fields, current=current)
+    role_validation.validate_role_and_channel_fields(bot_bridge.find_guild(guild_id), fields, current=current)
     return await guild_settings.update_settings(db, guild_id, merge_overrides_flag=True, audit=audit, **fields)
 
 
@@ -527,6 +412,7 @@ def create_app(
             await db.close()
 
     app = FastAPI(title="DiscordBot ダッシュボード", docs_url=None, redoc_url=None, lifespan=lifespan)
+    app.add_middleware(BodyLimitMiddleware)
     app.state.web_settings = web_settings
     # 明示設定があれば起動前から使える。未設定なら lifespan で DB から解決する。
     app.state.session_secret = web_settings.session_secret or ""
@@ -695,7 +581,7 @@ def create_app(
 
     def check_csrf(request: Request, session: Session, payload: dict[str, Any] | None = None) -> None:
         token = request.headers.get("x-csrf-token") or (payload or {}).get("csrf")
-        if not token or not hmac.compare_digest(str(token), str(session.csrf)):
+        if not token or not hmac.compare_digest(str(token).encode("utf-8"), str(session.csrf).encode("utf-8")):
             raise HTTPException(
                 status_code=403, detail="CSRF トークンが正しくありません。画面を再読み込みしてください。"
             )
@@ -708,24 +594,34 @@ def create_app(
     # ------------------------------------------------------------- レート制限・ヘッダー
     rate_buckets: dict[tuple[str, str], list[float]] = defaultdict(list)
 
+    auth_paths = frozenset({"/auth/login", "/auth/callback", "/auth/dev", "/auth/logout"})
+
     def rate_limited(bucket: str, key: str, *, limit: int, window: int) -> bool:
-        """短時間の試行を制限する（成功・失敗を問わず記録する）。"""
+        """短時間の試行を制限する（成功・失敗を問わず記録する）。
+
+        期限切れのバケットは削除し、総数にも上限を置く（任意のパス名で保持量を
+        増やされないようにする）。
+        """
         now = time.monotonic()
+        if len(rate_buckets) > 1024:
+            for old_key in [k for k, v in rate_buckets.items() if not v or now - v[-1] >= window]:
+                rate_buckets.pop(old_key, None)
         entries = rate_buckets[(bucket, key)]
         entries[:] = [stamp for stamp in entries if now - stamp < window]
         entries.append(now)
         return len(entries) > limit
 
     def client_ip(request: Request) -> str:
-        forwarded = request.headers.get("x-forwarded-for", "").split(",")[0].strip()
-        return forwarded or (request.client.host if request.client else "unknown")
+        # X-Forwarded-For は送信者が自由に付けられるため使わない。
+        # リバースプロキシ配下では uvicorn の proxy_headers が client.host を変換する。
+        return request.client.host if request.client else "unknown"
 
     @app.middleware("http")
     async def harden(request: Request, call_next):
         ip = client_ip(request)
         if rate_limited("global", ip, limit=600, window=60):
             return JSONResponse({"detail": "リクエストが多すぎます。時間をおいてください。"}, status_code=429)
-        if request.url.path.startswith("/auth") and rate_limited(f"auth:{request.url.path}", ip, limit=20, window=60):
+        if request.url.path in auth_paths and rate_limited(f"auth:{request.url.path}", ip, limit=20, window=60):
             logger.warning("認証エンドポイントへの試行が多すぎます path=%s ip=%s", request.url.path, ip)
             return JSONResponse({"detail": "試行回数が多すぎます。1 分ほど待ってください。"}, status_code=429)
         # 本体サイズの上限（Content-Length があれば先に見る）。
@@ -894,7 +790,7 @@ def create_app(
             raise HTTPException(status_code=429, detail="試行回数が多すぎます。1 分ほど待ってください。")
         form = await request.form()
         token = str(form.get("token", ""))
-        if not hmac.compare_digest(token, web_settings.dev_token):
+        if not hmac.compare_digest(token.encode("utf-8"), web_settings.dev_token.encode("utf-8")):
             logger.warning("開発用ログインに失敗しました ip=%s", ip)
             return RedirectResponse("/login?error=dev_token", status_code=302)
         known = {int(guild_id) for guild_id in bot_bridge.guild_ids()}
@@ -1041,6 +937,13 @@ def create_app(
             and _require_int(payload.get("quarantine_role_id"), field_name="隔離ロール") != current.quarantine_role_id
         )
 
+    def quarantine_changed(current: guild_settings.GuildSettings, payload: dict[str, Any]) -> bool:
+        """隔離ロール（実際に対象者へ付与する）が変わるか。"""
+        return (
+            "quarantine_role_id" in payload
+            and _require_int(payload.get("quarantine_role_id"), field_name="隔離ロール") != current.quarantine_role_id
+        )
+
     def audit_context(session: Session, ip: str | None = None) -> dict[str, Any]:
         detail: dict[str, Any] = {"actor_id": session.user_id, "dev": session.dev}
         if ip:
@@ -1086,7 +989,9 @@ def create_app(
         check_csrf(request, session, payload)
         database = db(request)
         current = await guild_settings.get_settings(database, guild_id)
-        if role_settings_changed(current, payload) and not can_change_role_settings(guild, dev=session.dev):
+        if role_settings_changed(current, payload) and not role_validation.can_change_role_settings(
+            guild, dev=session.dev
+        ):
             return RedirectResponse(
                 f"/guilds/{guild_id}/settings?error={quote('ロールの設定変更には管理者、または「サーバー管理」と「ロールの管理」の両方の権限が必要です。')}",
                 status_code=302,
@@ -1099,6 +1004,8 @@ def create_app(
                 audit={
                     "actor": session.name,
                     "action": "settings.update",
+                    "actor_id": session.user_id,
+                    "dev": session.dev,
                     "detail": {
                         **audit_context(session, client_ip(request)),
                         "before": settings_snapshot(current),
@@ -1164,10 +1071,10 @@ def create_app(
                 fields["auto_role_ids"] = _require_int_list(form.get("auto_role_ids"), field_name="自動付与ロール")
             fields["enabled"] = form.get("enabled") in ("1", "true", "on", "yes")
             current = await welcome.get_settings(database, guild_id)
-            validate_welcome_fields(guild_id, fields, current=current)
+            role_validation.validate_welcome_fields(bot_bridge.find_guild(guild_id), fields, current=current)
             if fields.get(
                 "auto_role_ids", current.auto_role_ids
-            ) != current.auto_role_ids and not can_change_role_settings(guild, dev=session.dev):
+            ) != current.auto_role_ids and not role_validation.can_change_role_settings(guild, dev=session.dev):
                 raise ValueError(
                     "自動付与ロールの変更には管理者、または「サーバー管理」と「ロールの管理」の両方の権限が必要です。"
                 )
@@ -1177,6 +1084,8 @@ def create_app(
                 audit={
                     "actor": session.name,
                     "action": "welcome.update",
+                    "actor_id": session.user_id,
+                    "dev": session.dev,
                     "detail": {
                         **audit_context(session, client_ip(request)),
                         "before": {
@@ -1378,7 +1287,9 @@ def create_app(
                 raise HTTPException(status_code=400, detail=f"{key} は配列で指定してください。")
         database = db(request)
         current = await guild_settings.get_settings(database, guild_id)
-        if role_settings_changed(current, payload) and not can_change_role_settings(guild, dev=session.dev):
+        if role_settings_changed(current, payload) and not role_validation.can_change_role_settings(
+            guild, dev=session.dev
+        ):
             raise HTTPException(
                 status_code=403,
                 detail="ロールの設定変更には管理者、または「サーバー管理」と「ロールの管理」の両方の権限が必要です。",
@@ -1391,6 +1302,8 @@ def create_app(
                 audit={
                     "actor": session.name,
                     "action": "settings.update",
+                    "actor_id": session.user_id,
+                    "dev": session.dev,
                     "detail": {
                         **audit_context(session, client_ip(request)),
                         "before": settings_snapshot(current),
@@ -1450,23 +1363,27 @@ def create_app(
             if "embed_color" in payload:
                 fields["embed_color"] = payload["embed_color"]
             if "auto_role_ids" in payload:
+                if not isinstance(payload["auto_role_ids"], list):
+                    raise ValueError("auto_role_ids は配列で指定してください。")
                 fields["auto_role_ids"] = _require_int_list(payload.get("auto_role_ids"), field_name="自動付与ロール")
-                if fields["auto_role_ids"] != current.auto_role_ids and not can_change_role_settings(
+                if fields["auto_role_ids"] != current.auto_role_ids and not role_validation.can_assign_role_hierarchy(
                     guild, dev=session.dev
                 ):
                     raise HTTPException(
                         status_code=403,
-                        detail="自動付与ロールの変更には管理者、または「サーバー管理」と「ロールの管理」の両方の権限が必要です。",
+                        detail="自動付与ロールの変更は管理者（Administrator）だけが行えます。",
                     )
             if "enabled" in payload:
                 fields["enabled"] = welcome.strict_bool(payload["enabled"], field_name="enabled")
-            validate_welcome_fields(guild_id, fields, current=current)
+            role_validation.validate_welcome_fields(bot_bridge.find_guild(guild_id), fields, current=current)
             updated = await welcome.update_settings(
                 database,
                 guild_id,
                 audit={
                     "actor": session.name,
                     "action": "welcome.update",
+                    "actor_id": session.user_id,
+                    "dev": session.dev,
                     "detail": {
                         **audit_context(session, client_ip(request)),
                         "before": {

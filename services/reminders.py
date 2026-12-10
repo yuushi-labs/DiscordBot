@@ -151,33 +151,42 @@ async def due(db: Database, *, now: datetime | None = None, limit: int = 20) -> 
 
     取得と同時に `next_attempt_at` をリース期限まで進めるため、2 つのループやプロセスが
     同じ行を取って二重送信することはない。送信に失敗したら `retry_later` で戻す。
+    解析できない期限の行が候補枠を占有しないよう、`id` でページングしながら集める。
     """
     moment = timeutil.parse_datetime(now) or datetime.now(UTC)
     lease_until = moment + timedelta(seconds=LEASE_SECONDS)
     limit = max(1, min(int(limit), 100))
     claimed_ids: list[int] = []
     rows_by_id: dict[int, object] = {}
+    last_id = 0
     async with db.transaction() as conn:
-        cursor = await conn.execute(
-            """
-            SELECT * FROM reminders
-            WHERE sent_at IS NULL AND canceled = 0
-              AND retry_count <= ?
-              AND (next_attempt_at IS NULL OR next_attempt_at <= ?)
-            ORDER BY due_at ASC LIMIT 200
-            """,
-            (MAX_SEND_RETRIES, moment.isoformat()),
-        )
-        rows = await cursor.fetchall()
-        await cursor.close()
-        for row in rows:
-            item = _row(row)
-            due_at = timeutil.parse_datetime(item.due_at)
-            if due_at is None or due_at > moment:
-                continue
-            claimed_ids.append(item.id)
-            rows_by_id[item.id] = row
-            if len(claimed_ids) >= limit:
+        while len(claimed_ids) < limit:
+            cursor = await conn.execute(
+                """
+                SELECT * FROM reminders
+                WHERE sent_at IS NULL AND canceled = 0
+                  AND retry_count <= ?
+                  AND (next_attempt_at IS NULL OR next_attempt_at <= ?)
+                  AND id > ?
+                ORDER BY id ASC LIMIT 200
+                """,
+                (MAX_SEND_RETRIES, moment.isoformat(), last_id),
+            )
+            rows = await cursor.fetchall()
+            await cursor.close()
+            if not rows:
+                break
+            last_id = int(rows[-1]["id"])
+            for row in rows:
+                item = _row(row)
+                due_at = timeutil.parse_datetime(item.due_at)
+                if due_at is None or due_at > moment:
+                    continue
+                claimed_ids.append(item.id)
+                rows_by_id[item.id] = row
+                if len(claimed_ids) >= limit:
+                    break
+            if len(rows) < 200:
                 break
         if claimed_ids:
             placeholders = ",".join("?" for _ in claimed_ids)

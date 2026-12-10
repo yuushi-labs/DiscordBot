@@ -189,12 +189,40 @@ async def _get_or_create_session(interaction: discord.Interaction, bot: DiscordB
     )
 
 
+def _reference_role_problem(
+    guild: discord.Guild,
+    role: discord.Role,
+    actor: discord.abc.User | discord.Member,
+) -> str | None:
+    """参照用ロール（admin_role_ids / exempt_role_ids）の検証。
+
+    Bot が付与するわけではないため、Bot の階層・`managed` は問わない。
+    @everyone（全員をモデレーター／免除にする）と、実行者より上のロールだけを拒否する。
+    """
+    if role.is_default():
+        return "`@everyone` は指定できません（全員が対象になってしまいます）。"
+    if (
+        isinstance(actor, discord.Member)
+        and actor.id != actor.guild.owner_id
+        and role.position >= actor.top_role.position
+    ):
+        return f"`{role.name}` はあなたの最上位ロール（`{actor.top_role.name}`）以上にあるため指定できません。"
+    return None
+
+
 def _role_draft_problem(
     guild: discord.Guild,
     draft: dict[str, Any],
     actor: discord.abc.User | discord.Member,
+    *,
+    current: GuildSettings | None = None,
 ) -> str | None:
-    """下書きのロール設定を保存前に検証する（@everyone・外部連携・自分より上・危険権限）。"""
+    """下書きのロール設定を保存前に検証する（変更された項目だけ）。
+
+    参照用ロールは @everyone と実行者より上のロールを拒否し、隔離ロール（実際に付与する）
+    は Bot の階層・`managed`・危険権限も検証する。未変更の値は、旧データが無効でも
+    他の項目の保存を止めない。
+    """
     problems: list[str] = []
     for key, allow_dangerous in (
         ("admin_role_ids", True),
@@ -202,16 +230,19 @@ def _role_draft_problem(
         ("quarantine_role_id", False),
     ):
         raw = draft.get(key)
+        if current is not None and getattr(current, key) == raw:
+            continue
         role_ids = [raw] if key == "quarantine_role_id" and raw else (raw or [])
         for role_id in role_ids:
             role = guild.get_role(int(role_id))
             if role is None:
                 problems.append(f"`{role_id}`: ロールが見つかりません。")
                 continue
-            if reason := role_assign_problem(guild, role, actor=actor, allow_dangerous=allow_dangerous):
+            if key == "quarantine_role_id":
+                if reason := role_assign_problem(guild, role, actor=actor, allow_dangerous=allow_dangerous):
+                    problems.append(f"{role.mention}: {reason}")
+            elif reason := _reference_role_problem(guild, role, actor):
                 problems.append(f"{role.mention}: {reason}")
-            elif key == "quarantine_role_id" and role.permissions.administrator:
-                problems.append(f"{role.mention}: 隔離ロールに管理者権限のロールは使えません。")
     return "\n".join(problems) if problems else None
 
 
@@ -489,7 +520,7 @@ class Step3View(discord.ui.View):
         problem = [
             f"{role.name}: {reason}"
             for role in self.admin_select.values
-            if (reason := role_assign_problem(interaction.guild, role, actor=interaction.user, allow_dangerous=True))
+            if (reason := _reference_role_problem(interaction.guild, role, interaction.user))
         ]
         if problem:
             await interaction.response.send_message(
@@ -510,7 +541,7 @@ class Step3View(discord.ui.View):
         problem = [
             f"{role.name}: {reason}"
             for role in self.exempt_select.values
-            if (reason := role_assign_problem(interaction.guild, role, actor=interaction.user, allow_dangerous=True))
+            if (reason := _reference_role_problem(interaction.guild, role, interaction.user))
         ]
         if problem:
             await interaction.response.send_message(

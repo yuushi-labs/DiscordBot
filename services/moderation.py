@@ -57,10 +57,12 @@ def _now() -> str:
 
 
 def clamp_timeout_seconds(seconds: float) -> int:
-    """Discord のタイムアウト上限（28 日）に丸める（inf / nan でも例外にしない）。"""
+    """Discord のタイムアウト上限（28 日）に丸める（inf / nan・巨大整数でも例外にしない）。"""
+    if isinstance(seconds, int) and not isinstance(seconds, bool):
+        return max(0, min(seconds, MAX_TIMEOUT_SECONDS))
     try:
         value = float(seconds)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return 0
     if not math.isfinite(value) or value <= 0:
         return 0
@@ -68,7 +70,15 @@ def clamp_timeout_seconds(seconds: float) -> int:
 
 
 def clamp_timeout_minutes(minutes: float) -> int:
-    return clamp_timeout_seconds(minutes * 60) // 60
+    if isinstance(minutes, int) and not isinstance(minutes, bool):
+        return max(0, min(minutes, MAX_TIMEOUT_SECONDS // 60))
+    try:
+        value = float(minutes)
+    except (TypeError, ValueError, OverflowError):
+        return 0
+    if not math.isfinite(value) or value <= 0:
+        return 0
+    return min(int(value), MAX_TIMEOUT_SECONDS // 60)
 
 
 def expiry_after(seconds: float, *, now: datetime | None = None) -> str:

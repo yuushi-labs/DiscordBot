@@ -232,7 +232,25 @@ async def test_nested_transaction_is_rejected_immediately(db):
 
 
 async def test_backup_to_waits_for_write_lock(db, tmp_path):
-    path = await db.backup_to(tmp_path / "backup.db")
+    """トランザクション保持中はバックアップが完了せず、解放後に完了する。"""
+    import asyncio
+
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    async def hold_transaction() -> None:
+        async with db.transaction():
+            started.set()
+            await release.wait()
+
+    holder = asyncio.create_task(hold_transaction())
+    await started.wait()
+    backup = asyncio.create_task(db.backup_to(tmp_path / "backup.db"))
+    await asyncio.sleep(0.1)
+    assert not backup.done(), "書き込みロック中にバックアップが完了してはいけない"
+    release.set()
+    await holder
+    path = await asyncio.wait_for(backup, timeout=5)
     assert path.exists()
 
 
@@ -310,6 +328,8 @@ def test_tag_variables_are_not_expanded_twice():
 def test_invite_detection_has_boundaries():
     assert antispam.extract_invite_codes("discord.gg/abc") == ["abc"]
     assert antispam.extract_invite_codes("notdiscord.gg/abc") == []
+    assert antispam.extract_invite_codes("evil-discord.gg/abc") == []
+    assert antispam.extract_invite_codes("https://www.discord.gg/abc") == ["abc"]
     signals = antispam.detect_signals("discord.gg/abc https://example.com", own_invite_codes=set())
     kinds = {signal.kind for signal in signals}
     assert {"invite", "link"} <= kinds
