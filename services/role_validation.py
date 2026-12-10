@@ -3,6 +3,10 @@
 `services/` は `discord` を import しないため、`main.py` の `bot_bridge` が渡す
 辞書（`roles` に `permissions` / `managed` / `is_default` / `position` を含む）を
 受け取って判定する。Web と Bot で同じルール（dangerous permission の並び）を共有する。
+
+壊れた・項目の欠けたスナップショットでは設定を許可しない（fail-closed）。
+判定できないことを「危険ではない」と読み替えないため、必須項目が無い場合は
+`RoleValidationError` にして保存を止める。
 """
 
 from __future__ import annotations
@@ -16,17 +20,28 @@ MANAGE_GUILD = 1 << 5
 MANAGE_ROLES = 1 << 28
 
 # Discord の権限ビット（スナップショットの `permissions` 整数を解釈するため）。
+# `tuning.DANGEROUS_ROLE_PERMISSIONS` の全項目がここに無いと検出できないので、
+# 追加時は両方をそろえる（テストで一致を確認している）。
 PERMISSION_BITS: dict[str, int] = {
     "administrator": ADMINISTRATOR,
     "manage_guild": MANAGE_GUILD,
     "manage_roles": MANAGE_ROLES,
     "manage_channels": 1 << 4,
     "manage_webhooks": 1 << 29,
+    "manage_messages": 1 << 13,
+    "manage_nicknames": 1 << 27,
+    "manage_threads": 1 << 34,
+    "manage_expressions": 1 << 30,
+    "manage_events": 1 << 33,
+    "view_audit_log": 1 << 7,
+    "create_instant_invite": 1 << 0,
     "ban_members": 1 << 2,
     "kick_members": 1 << 1,
     "moderate_members": 1 << 40,
+    "mute_members": 1 << 22,
+    "deafen_members": 1 << 23,
+    "move_members": 1 << 24,
     "mention_everyone": 1 << 17,
-    "manage_threads": 1 << 34,
 }
 
 # 投稿先として扱うチャンネル種別（アナウンスチャンネルは `news`）。
@@ -71,6 +86,17 @@ def can_assign_role_hierarchy(guild: dict[str, Any] | None, *, dev: bool) -> boo
     return bool(guild_permissions(guild) & ADMINISTRATOR)
 
 
+def _strict_int(value: Any) -> int | None:
+    """スナップショットの数値を厳密に読む（欠落・bool・文字列は `None`）。
+
+    Bot 側（`main.py`）は常に整数を渡す。文字列を許すと、壊れた・細工された
+    スナップショットで権限や位置を検証できてしまうため受け付けない。
+    """
+    if isinstance(value, bool) or not isinstance(value, int):
+        return None
+    return value
+
+
 def _role_problem(
     role: dict[str, Any],
     *,
@@ -78,23 +104,29 @@ def _role_problem(
     check_bot_hierarchy: bool,
     bot_top: int | None,
 ) -> str | None:
+    """1 つのロールを検証する（判定に必要な項目が欠けていれば拒否する）。"""
     name = role.get("name") or role.get("id")
-    if role.get("is_default"):
+    is_default = role.get("is_default")
+    managed = role.get("managed")
+    if not isinstance(is_default, bool) or not isinstance(managed, bool) or "permissions" not in role:
+        # 壊れたスナップショットで「危険ではない」と誤判定しない（fail-closed）。
+        return f"`{name}` の権限情報を確認できないため設定できません（Bot を再起動してください）。"
+    if is_default:
         return f"`@everyone` は設定できません（{name}）。"
-    if role.get("managed"):
+    if managed:
         return f"`{name}` は外部連携のロールのため設定できません。"
-    try:
-        permissions = int(role.get("permissions") or 0)
-    except (TypeError, ValueError):
-        permissions = 0
+    permissions = _strict_int(role.get("permissions"))
+    if permissions is None or permissions < 0:
+        return f"`{name}` の権限情報を確認できないため設定できません（Bot を再起動してください）。"
     dangerous = permission_names(permissions)
     if dangerous and not allow_dangerous:
         return f"`{name}` は危険な権限（{', '.join(dangerous)}）を持つため設定できません。"
-    if check_bot_hierarchy and bot_top is not None:
-        try:
-            position = int(role.get("position") or 0)
-        except (TypeError, ValueError):
-            position = 0
+    if check_bot_hierarchy:
+        position = _strict_int(role.get("position"))
+        if position is None:
+            return f"`{name}` の位置を確認できないため付与できません（Bot を再起動してください）。"
+        if bot_top is None:
+            return "Bot の最上位ロールを確認できないため設定できません（Bot を再起動してください）。"
         if position >= bot_top:
             return f"`{name}` は Bot の最上位ロール以上にあるため付与できません。"
     return None
@@ -121,6 +153,39 @@ def textable_channels(snapshot: dict[str, Any]) -> set[int]:
     return {
         int(item.get("id")) for item in snapshot.get("channels") or [] if str(item.get("type")) in TEXT_CHANNEL_TYPES
     }
+
+
+ROLE_GROUP_LABELS: dict[str, str] = {
+    "admin_role_ids": "管理者/Mod ロール",
+    "exempt_role_ids": "除外ロール",
+    "quarantine_role_id": "隔離ロール",
+    "auto_role_ids": "自動付与ロール",
+    "panel_role_ids": "ロールパネルのロール",
+}
+
+
+def overlap_problem(groups: dict[str, list[int]]) -> str | None:
+    """同じロールが複数の役割に指定されていないか（指定されていれば理由を返す）。
+
+    - 管理者/Mod・除外・隔離は、誰でも取れる自動付与・パネルロールと重ならないこと
+      （パネルロールを管理者ロールに指定すると利用者全員が Bot 内モデレーターになる）。
+    - 隔離ロールが管理者/Mod・除外と同一だと、隔離された本人がモデレーター／免除者になる。
+    """
+    seen: dict[int, str] = {}
+    for key, ids in groups.items():
+        label = ROLE_GROUP_LABELS.get(key, key)
+        for role_id in ids or []:
+            try:
+                value = int(role_id)
+            except (TypeError, ValueError):
+                continue
+            if value in seen:
+                return (
+                    f"同じロール（ID `{value}`）を「{seen[value]}」と「{label}」の両方に指定できません。"
+                    "片方の設定から外してください。"
+                )
+            seen[value] = label
+    return None
 
 
 def _unchanged(fields: dict[str, Any], current: Any, keys: frozenset[str]) -> dict[str, Any]:
@@ -161,13 +226,32 @@ def validate_role_and_channel_fields(
             raise RoleValidationError(problem)
 
     for key in ("admin_role_ids", "exempt_role_ids"):
+        # 参照用ロール（Bot が付与しない）は危険権限を許す。
+        # 管理者ロールに administrator 付きロールを指定できないと、正当な管理者を
+        # 免除・モデレーター扱いにできなくなる（setup と Web のポリシーをそろえる）。
         for role_id in fields.get(key) or []:
-            check(role_id, allow_dangerous=False, check_bot_hierarchy=False)
+            check(role_id, allow_dangerous=True, check_bot_hierarchy=False)
     for key in ("auto_role_ids", "quarantine_role_id"):
         value = fields.get(key)
         ids = value if isinstance(value, list) else ([value] if value else [])
         for role_id in ids:
             check(role_id, allow_dangerous=False, check_bot_hierarchy=True)
+    if {"admin_role_ids", "exempt_role_ids", "quarantine_role_id"} & set(fields) and current is not None:
+        groups = {
+            "admin_role_ids": list(fields.get("admin_role_ids", current.admin_role_ids)),
+            "exempt_role_ids": list(fields.get("exempt_role_ids", current.exempt_role_ids)),
+            "quarantine_role_id": (
+                [fields["quarantine_role_id"]]
+                if fields.get("quarantine_role_id")
+                else (
+                    []
+                    if "quarantine_role_id" in fields
+                    else ([current.quarantine_role_id] if current.quarantine_role_id else [])
+                )
+            ),
+        }
+        if problem := overlap_problem(groups):
+            raise RoleValidationError(problem)
     if (
         "log_channel_id" in fields
         and fields["log_channel_id"] is not None

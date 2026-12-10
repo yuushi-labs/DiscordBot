@@ -157,6 +157,21 @@ def role_is_dangerous(role: discord.Role) -> bool:
     return bool(dangerous_role_permissions(role))
 
 
+def reserved_role_problem(role: discord.Role, settings: GuildSettings) -> str | None:
+    """管理者/Mod・除外・隔離ロールを、パネル・自動付与から配らないための最終防衛。
+
+    設定保存時にも重なりを拒否しているが、保存済みの旧データや、後から
+    ロールを設定し直した場合に備えて付与の直前に必ず確認する。
+    """
+    if role.id in settings.admin_role_set:
+        return "管理者/Mod ロールに指定されているため、この設定では付与できません。"
+    if role.id in settings.exempt_role_set:
+        return "荒らし対策の除外ロールに指定されているため、この設定では付与できません。"
+    if settings.quarantine_role_id == role.id:
+        return "隔離ロールに指定されているため、この設定では付与できません。"
+    return None
+
+
 def role_hierarchy_problem(guild: discord.Guild, role: discord.Role) -> str | None:
     """Bot がそのロールを付与・剥奪できるか（できない理由を返す）。"""
     me = guild.me
@@ -269,8 +284,8 @@ def member_is_moderator(member: discord.abc.User | discord.Member, settings: Gui
         return False
     if member.guild_permissions.manage_guild or member.guild_permissions.administrator:
         return True
-    admin_roles = set(settings.admin_role_ids)
-    return any(role.id in admin_roles for role in member.roles)
+    # `@everyone` が管理者ロールに入っていても全員をモデレーターにしない（fail-closed）。
+    return any(role.id in settings.admin_role_set for role in member.roles)
 
 
 def member_has_permission(member: discord.abc.User | discord.Member, permission: str) -> bool:

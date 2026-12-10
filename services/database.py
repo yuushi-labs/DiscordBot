@@ -11,6 +11,7 @@ import os
 import sqlite3
 from collections.abc import AsyncIterator, Sequence
 from contextlib import asynccontextmanager, suppress
+from contextvars import ContextVar
 from pathlib import Path
 from typing import Any
 
@@ -381,6 +382,11 @@ def _statements(sql: str) -> list[str]:
 _ALLOWED_PRAGMAS: frozenset[str] = frozenset({"journal_mode", "busy_timeout", "foreign_keys"})
 
 
+def _locked_by_caller(fn: str) -> str:
+    """トランザクション内から呼ばれたときのエラー文（ハングさせない）。"""
+    return f"トランザクション内では {fn}() を呼べません。transaction() の外（コミット後）で実行してください。"
+
+
 class Database:
     """SQLite への非同期アクセスをまとめる唯一の入口。"""
 
@@ -390,8 +396,8 @@ class Database:
         # 接続は 1 本を全サービスで共有するため、トランザクションの排他も接続単位で行う。
         # （モジュールごとの asyncio.Lock では、別サービスが同じ接続で BEGIN / commit できてしまう）
         self._write_lock = asyncio.Lock()
-        # トランザクションを開いているタスク（同じタスクのネストは即座にエラーにする）。
-        self._tx_owner: asyncio.Task[Any] | None = None
+        # トランザクションを開いている実行文脈（transaction() のネスト・子タスクを検出）。
+        self._tx_context: ContextVar[asyncio.Task[Any] | None] = ContextVar(f"database-tx-{id(self)}", default=None)
         # このプロセスで実行中の確認メッセージ（`message.id`）。
         # プロセス停止で残った `executing` と、今も動いている処置を区別するために使う。
         self.active_claims: set[int] = set()
@@ -463,6 +469,8 @@ class Database:
                 await conn.execute("INSERT INTO schema_version (version) VALUES (?)", (version,))
 
     async def schema_version(self) -> int:
+        if self._tx_context.get() is not None:
+            raise RuntimeError(_locked_by_caller("schema_version"))
         async with self._write_lock:
             await self.conn.execute("CREATE TABLE IF NOT EXISTS schema_version (version INTEGER NOT NULL)")
             cursor = await self.conn.execute("SELECT version FROM schema_version LIMIT 1")
@@ -474,6 +482,8 @@ class Database:
         """PRAGMA の値を文字列で返す（テスト・診断用）。"""
         if name not in _ALLOWED_PRAGMAS:
             raise ValueError(f"参照できない PRAGMA です: {name}")
+        if self._tx_context.get() is not None:
+            raise RuntimeError(_locked_by_caller("pragma"))
         async with self._write_lock:
             cursor = await self.conn.execute(f"PRAGMA {name};")  # noqa: S608 - 許可制の名前のみ
             row = await cursor.fetchone()
@@ -488,6 +498,8 @@ class Database:
         """
         target = Path(target)
         target.parent.mkdir(parents=True, exist_ok=True)
+        if self._tx_context.get() is not None:
+            raise RuntimeError(_locked_by_caller("backup_to"))
         async with self._write_lock:
             await self.conn.execute("VACUUM INTO ?", (str(target),))
             await self.conn.commit()
@@ -504,16 +516,24 @@ class Database:
         同じタスクの中で `transaction()` や `write()` を再び呼ぶと、非再入ロックで
         永久に停止する。それを避けるため、ネストを検出したら即座に `RuntimeError` にする
         （サービスを組み合わせる呼び出し側の誤りをその場で見つける）。
+        所有者は contextvar で子タスクにも伝わるので、親のトランザクション中に
+        子タスクから DB を書きに行ってもロック待ちにならず即エラーになる。
+        `pragma()` / `schema_version()` / `backup_to()` も同じ理由でブロック内から
+        呼ぶと即 `RuntimeError` になる。
 
         注意: このブロック内で commit() するサービス関数を呼ぶと、その書き込みは
         ロールバックできない。トランザクション内では commit しない生 SQL だけを使う。
         """
         task = asyncio.current_task()
-        if self._tx_owner is not None and self._tx_owner is task:
-            raise RuntimeError("transaction() を同じタスク内でネストできません（write() も同様）。")
+        if self._tx_context.get() is not None:
+            # 同じタスクのネストも、親のトランザクション中の子タスクもここで止める。
+            raise RuntimeError(
+                "transaction() を同じ実行文脈でネストできません（write() も同様）。"
+                "子タスクからは親のトランザクションが終わってから実行してください。"
+            )
         async with self._write_lock:
             conn = self.conn
-            self._tx_owner = task
+            token = self._tx_context.set(task)
             try:
                 # `BEGIN` の待機中にキャンセルされると、aiosqlite はキューにある BEGIN を
                 # 実行してしまうことがある。開始からロールバックまでを try に入れる。
@@ -531,7 +551,7 @@ class Database:
                         await conn.rollback()
                     raise
             finally:
-                self._tx_owner = None
+                self._tx_context.reset(token)
 
     async def write(self, sql: str, parameters: Sequence[Any] = ()) -> int:
         """1 文だけの書き込みを、他サービスのトランザクションと排他した状態で実行する。"""

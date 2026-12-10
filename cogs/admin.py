@@ -48,6 +48,15 @@ CONFIRM_KINDS: dict[str, tuple[str, str]] = {
 }
 
 
+def _purge_channel_problem(channel: discord.abc.GuildChannel, member: discord.abc.User | discord.Member) -> str | None:
+    """purge 実行時のチャンネル・権限の再検証。
+
+    `channel_usable_problem` の引数は `(channel, member)` の順。逆に渡すと常に
+    「サーバー内のテキストチャンネルでのみ行えます」になり、ボタンが動かなくなる。
+    """
+    return channel_usable_problem(channel, member, permission="manage_messages")
+
+
 def _confirm_description(kind: str, payload: dict) -> str:
     reason = display_reason(payload.get("reason"))
     if kind == "purge_confirm":
@@ -464,7 +473,7 @@ class PurgeConfirmView(discord.ui.View):
                 self.bot, interaction, error_embed("削除できませんでした", "対象チャンネルが見つかりません。")
             )
             return
-        if problem := channel_usable_problem(interaction.user, channel, permission="manage_messages"):
+        if problem := _purge_channel_problem(channel, interaction.user):
             await _fail(
                 self.bot,
                 interaction,
@@ -690,6 +699,15 @@ class Admin(commands.Cog):
         reason: str | None = None,
     ) -> None:
         await ctx.defer()
+        # 警告は履歴に残り、AntiRaid の BAN 前提（enforced_actions）の材料にもなる。
+        # 自分より上位の管理者・オーナー・自分自身に記録できないよう、他の処置と同じ階層を要求する。
+        me = ctx.guild.me
+        if me is not None and member.top_role >= me.top_role:
+            await ctx.send(embed=error_embed("警告できません", "対象のロールが Bot 以上に高いため記録できません。"))
+            return
+        if problem := member_outranks(ctx.author, member):
+            await ctx.send(embed=error_embed("警告できません", problem))
+            return
         reason_text = store_reason(reason)
         saved = await _record_punishment(
             self.bot,

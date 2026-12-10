@@ -428,7 +428,12 @@ def create_app(
 
     # ------------------------------------------------------------------ helpers
     async def current_session(request: Request) -> Session | None:
-        """署名付き Cookie の `session_id` から DB のセッションを読む。"""
+        """署名付き Cookie の `session_id` から DB のセッションを読む。
+
+        Discord のアクセストークンが無い（OAuth 前の壊れた行・復号失敗）セッションは
+        無効として扱う。復号できないときに保存済みギルド一覧で認可すると、
+        権限を剥奪された人・鍵を失った運用でも 12 時間操作できてしまう（fail-open）。
+        """
         database = request.app.state.db
         if database is None:
             return None
@@ -437,6 +442,14 @@ def create_app(
             return None
         stored = await sessions.get(database, session_id, token_key=app.state.session_secret)
         if stored is None:
+            return None
+        if not stored.dev and not stored.access_token:
+            # 開発ログイン（dev）以外は Discord の権限確認ができないため、再ログインを求める。
+            logger.warning("アクセストークンが無いセッションを無効化しました user=%s", stored.user_id)
+            try:
+                await sessions.delete(database, session_id)
+            except Exception:  # noqa: BLE001 - 削除できなくても認可はしない
+                logger.exception("無効なセッションを削除できませんでした")
             return None
         return Session(
             user_id=stored.user_id,
@@ -532,9 +545,14 @@ def create_app(
 
     async def current_guilds(session: Session) -> list[dict[str, Any]]:
         """現在の Discord 権限で操作可能なギルドを返す（Cookie は本人の識別だけに使う）。"""
-        if session.dev or not session.access_token:
+        if session.dev:
             # 開発ログインでは Discord へ問い合わせない（Bot のギルド一覧を使う）。
             return session.guilds
+        if not session.access_token:
+            # 復号できなかった・OAuth 前のセッションでは保存済み一覧で認可しない。
+            raise HTTPException(
+                status_code=403, detail="ログイン情報の有効期限が切れました。もう一度ログインしてください。"
+            )
         cached = permission_cache.get(permission_cache_key(session))
         now = time.monotonic()
         if cached is not None and now - cached[0] < 60:
@@ -996,6 +1014,15 @@ def create_app(
                 f"/guilds/{guild_id}/settings?error={quote('ロールの設定変更には管理者、または「サーバー管理」と「ロールの管理」の両方の権限が必要です。')}",
                 status_code=302,
             )
+        if quarantine_changed(current, payload) and not role_validation.can_assign_role_hierarchy(
+            guild, dev=session.dev
+        ):
+            # 隔離ロールは実際に対象者へ付与する。低位の権限保持者が指定すると
+            # 自分より上のロール・非公開チャンネル閲覧ロールを隔離という形で配れてしまう。
+            return RedirectResponse(
+                f"/guilds/{guild_id}/settings?error={quote('隔離ロールの変更は管理者（Administrator）だけが行えます。')}",
+                status_code=302,
+            )
         try:
             await apply_guild_settings(
                 database,
@@ -1072,11 +1099,21 @@ def create_app(
             fields["enabled"] = form.get("enabled") in ("1", "true", "on", "yes")
             current = await welcome.get_settings(database, guild_id)
             role_validation.validate_welcome_fields(bot_bridge.find_guild(guild_id), fields, current=current)
-            if fields.get(
-                "auto_role_ids", current.auto_role_ids
-            ) != current.auto_role_ids and not role_validation.can_change_role_settings(guild, dev=session.dev):
+            auto_roles = fields.get("auto_role_ids", current.auto_role_ids)
+            auto_roles_changed = fields.get("auto_role_ids", current.auto_role_ids) != current.auto_role_ids
+            enabling = bool(fields["enabled"]) and not current.enabled
+            if (auto_roles_changed or (enabling and auto_roles)) and not role_validation.can_assign_role_hierarchy(
+                guild, dev=session.dev
+            ):
+                # 自動付与ロールは参加者全員に付く。Web からは実行者の階層を検証できないため、
+                # 変更と「自動付与を有効にする」操作は管理者（ADMINISTRATOR）だけに限る。
                 raise ValueError(
-                    "自動付与ロールの変更には管理者、または「サーバー管理」と「ロールの管理」の両方の権限が必要です。"
+                    "自動付与ロールの変更と、自動付与を有効にすることは管理者（Administrator）だけが行えます。"
+                )
+            if enabling and auto_roles:
+                # 既存設定を有効化するときも、今のロールが付与可能か検証し直す。
+                role_validation.validate_welcome_fields(
+                    bot_bridge.find_guild(guild_id), {"auto_role_ids": list(current.auto_role_ids)}
                 )
             await welcome.update_settings(
                 database,
@@ -1294,6 +1331,13 @@ def create_app(
                 status_code=403,
                 detail="ロールの設定変更には管理者、または「サーバー管理」と「ロールの管理」の両方の権限が必要です。",
             )
+        if quarantine_changed(current, payload) and not role_validation.can_assign_role_hierarchy(
+            guild, dev=session.dev
+        ):
+            raise HTTPException(
+                status_code=403,
+                detail="隔離ロールの変更は管理者（Administrator）だけが行えます。",
+            )
         try:
             updated = await apply_guild_settings(
                 database,
@@ -1366,15 +1410,23 @@ def create_app(
                 if not isinstance(payload["auto_role_ids"], list):
                     raise ValueError("auto_role_ids は配列で指定してください。")
                 fields["auto_role_ids"] = _require_int_list(payload.get("auto_role_ids"), field_name="自動付与ロール")
-                if fields["auto_role_ids"] != current.auto_role_ids and not role_validation.can_assign_role_hierarchy(
-                    guild, dev=session.dev
-                ):
-                    raise HTTPException(
-                        status_code=403,
-                        detail="自動付与ロールの変更は管理者（Administrator）だけが行えます。",
-                    )
             if "enabled" in payload:
                 fields["enabled"] = welcome.strict_bool(payload["enabled"], field_name="enabled")
+            auto_roles = fields.get("auto_role_ids", current.auto_role_ids)
+            auto_roles_changed = fields.get("auto_role_ids", current.auto_role_ids) != current.auto_role_ids
+            enabling = bool(fields.get("enabled", current.enabled)) and not current.enabled
+            if (auto_roles_changed or (enabling and auto_roles)) and not role_validation.can_assign_role_hierarchy(
+                guild, dev=session.dev
+            ):
+                raise HTTPException(
+                    status_code=403,
+                    detail="自動付与ロールの変更と、自動付与を有効にすることは管理者（Administrator）だけが行えます。",
+                )
+            if enabling and auto_roles:
+                # 既存設定を有効化するときも、今のロールが付与可能か検証し直す。
+                role_validation.validate_welcome_fields(
+                    bot_bridge.find_guild(guild_id), {"auto_role_ids": list(current.auto_role_ids)}
+                )
             role_validation.validate_welcome_fields(bot_bridge.find_guild(guild_id), fields, current=current)
             updated = await welcome.update_settings(
                 database,

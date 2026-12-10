@@ -10,6 +10,7 @@ import json
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 
+from services import role_conflicts
 from services.database import Database, clamp_limit
 
 MODES: tuple[str, ...] = ("single", "multi")
@@ -124,6 +125,9 @@ async def create_panel(
         role_ids=normalize_role_ids(role_ids),
         created_at=_now(),
     )
+    # 誰でも押せるパネルに、管理者/Mod・除外・隔離ロールを混ぜない。
+    if problem := await role_conflicts.conflict_problem(db, panel.guild_id, "panel_role_ids", panel.role_ids):
+        raise ValueError(problem)
     await db.write(
         """
         INSERT INTO rolepanel_panels
@@ -200,6 +204,8 @@ async def add_roles(
         if panel is None or (guild_id is not None and panel.guild_id != int(guild_id)):
             return None
         panel.role_ids = normalize_role_ids([*panel.role_ids, *role_ids])
+        if problem := await role_conflicts.conflict_problem(db, panel.guild_id, "panel_role_ids", panel.role_ids):
+            raise ValueError(problem)
         await conn.execute(
             "UPDATE rolepanel_panels SET role_ids = ? WHERE message_id = ?",
             (json.dumps(panel.role_ids), panel.message_id),

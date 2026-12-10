@@ -26,6 +26,7 @@ from cogs.ui import (
 from services import setup_sessions, tuning
 from services.backup import create_snapshot
 from services.guild_settings import GuildSettings, get_settings, has_settings, update_settings
+from services.role_validation import overlap_problem
 
 if TYPE_CHECKING:
     from main import DiscordBot
@@ -196,11 +197,15 @@ def _reference_role_problem(
 ) -> str | None:
     """参照用ロール（admin_role_ids / exempt_role_ids）の検証。
 
-    Bot が付与するわけではないため、Bot の階層・`managed` は問わない。
-    @everyone（全員をモデレーター／免除にする）と、実行者より上のロールだけを拒否する。
+    Bot が付与するわけではないため、危険な権限（administrator など）は許す。
+    拒否するのは `@everyone`（全員をモデレーター／免除にする）、外部連携（managed）
+    ロール、実行者より上のロール。Web 側（services/role_validation.py）と同じ規則に
+    そろえている。
     """
     if role.is_default():
         return "`@everyone` は指定できません（全員が対象になってしまいます）。"
+    if role.managed:
+        return f"`{role.name}` は外部連携（Bot・連携ロール）で管理されているため指定できません。"
     if (
         isinstance(actor, discord.Member)
         and actor.id != actor.guild.owner_id
@@ -224,6 +229,15 @@ def _role_draft_problem(
     他の項目の保存を止めない。
     """
     problems: list[str] = []
+    # 管理者/Mod・除外・隔離が同じロールを指さないこと（重なると隔離された本人が
+    # モデレーター／免除者になる）。未変更の項目も含めて下書き全体で判定する。
+    groups = {
+        "admin_role_ids": list(draft.get("admin_role_ids") or []),
+        "exempt_role_ids": list(draft.get("exempt_role_ids") or []),
+        "quarantine_role_id": [draft["quarantine_role_id"]] if draft.get("quarantine_role_id") else [],
+    }
+    if problem := overlap_problem(groups):
+        problems.append(problem)
     for key, allow_dangerous in (
         ("admin_role_ids", True),
         ("exempt_role_ids", True),
@@ -614,6 +628,23 @@ class Step4View(discord.ui.View):
             reason := role_assign_problem(interaction.guild, role, actor=interaction.user, allow_dangerous=False)
         ):
             await interaction.response.send_message(embed=error_embed("隔離ロールに使えません", reason), ephemeral=True)
+            return
+        if role is not None and (
+            overlap_problem(
+                {
+                    "admin_role_ids": list(session.draft.get("admin_role_ids") or []),
+                    "exempt_role_ids": list(session.draft.get("exempt_role_ids") or []),
+                    "quarantine_role_id": [role_id],
+                }
+            )
+        ):
+            await interaction.response.send_message(
+                embed=error_embed(
+                    "隔離ロールに使えません",
+                    "このロールは管理者/Mod または除外ロールに指定されています。別のロールを選んでください。",
+                ),
+                ephemeral=True,
+            )
             return
         session = await setup_sessions.update(self.bot.db, session.message_id, draft={"quarantine_role_id": role_id})
         draft = session.draft if session else {}

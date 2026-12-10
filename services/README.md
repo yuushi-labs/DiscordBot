@@ -52,7 +52,8 @@
 | `services/lockdown.py` | 緊急ロックダウンの復旧情報（ギルド単位で 1 件、変更前の `@everyone` 送信権限） | `lockdowns` | `cogs/antiraid.py` / Web | パネル送信の成否に依存せず先に永続化 |
 | `services/view_state.py` | 永続 View の状態（`message.id` キー、種別＋JSON） | `view_states` | `cogs/admin.py` / `cogs/antiraid.py` | 確認 Button・検知ログ・パニックパネル |
 | `services/backup.py` | サーバー構成スナップショットの保存・取得 | `backups` | `cogs/admin.py` / `cogs/setup.py` / Web | ペイロードは Cog 側で組み立てる |
-| `services/role_validation.py` | Bot スナップショット（辞書）からロール・チャンネル設定を検証（実在・`@everyone`・`managed`・危険権限・Bot 階層・テキスト/アナウンス）。ロール系設定の認可判定 — 純粋関数 | なし | `web/`（`services/tuning.py` の危険権限リストを共有） | Discord 非依存。Web と Bot で同じ「危険権限」の並びを使う |
+| `services/role_validation.py` | Bot スナップショット（辞書）からロール・チャンネル設定を検証（実在・`@everyone`・`managed`・危険権限・Bot 階層・テキスト/アナウンス）。ロール系設定の認可判定と、役割の違うロールの重なり判定 — 純粋関数 | なし | `web/` / `cogs/setup.py`（`services/tuning.py` の危険権限リストを共有） | Discord 非依存。判定に必要な項目が欠けたスナップショットは fail-closed（設定を拒否） |
+| `services/role_conflicts.py` | 管理者/Mod・除外・隔離ロールと、自動付与（welcome）・ロールパネルのロールの重なりを調べる | `guild_settings` / `welcome_settings` / `rolepanel_panels`（読取） | `services/guild_settings.py` / `services/welcome.py` / `services/rolepanel.py` | 誰でも取れるロールが Bot 内特権（管理者/除外/隔離）と重なるのを保存時に拒否する |
 | `services/timeutil.py` | ISO 8601 日時の解釈・UTC 正規化・期限比較・秒数のクランプ — 純粋関数 | なし | `services/polls.py` / `services/giveaway.py` / `services/reminders.py` | Discord 非依存。`+09:00` などの表記揺れでも期限判定を誤らない |
 | `services/search.py` | LIKE 検索のワイルドカード（`%` `_`）を無効化するパターン生成 — 純粋関数 | なし | `services/detections.py` / `services/moderation.py` / `services/dashboard.py` | SQL 側は `LIKE ? ESCAPE '\\'` |
 | `services/duration.py` | 期間文字列（`10m` / `2h` / `1d` / `1h30m`）の解析と日本語表示 — 純粋関数 | なし | `cogs/reminders.py` / `cogs/giveaway.py` / Web | Discord 非依存 |
@@ -121,18 +122,23 @@
 | `transaction()` | 接続単位で排他した書き込みトランザクション。`async with db.transaction() as conn:` で `BEGIN IMMEDIATE` 〜 `commit()` / `rollback()` を 1 本のロックで直列化する（内部で `commit()` するサービス関数の書き込みは巻き戻せない点に注意） |
 | `await write(sql, params)` | 1 文だけの書き込みを、他サービスのトランザクションと排他して実行する |
 
+- `pragma()` / `schema_version()` / `backup_to()` は `transaction()` の中から呼ぶと、ロック待ちで止まらず即 `RuntimeError` になる（コミット後に呼ぶ）。
+- トランザクションの所有者は contextvar で子タスクにも伝わるため、`transaction()` の中で作った子タスクから DB を書きに行っても即 `RuntimeError` になる。
+
 ## services/tuning.py — 暫定数値
 
 - **機能概要**: 第 1 弾の暫定数値を 1 か所に集約する。Heat 配点・減衰・標準しきい値・プリセット倍率、スパム判定しきい値、段階的処置の長さ、レイド / JoinGate / Anti-Nuke の閾値、運用上の上限など。
 - **利用元**: 全サービス。
 - **扱うテーブル**: なし。
 - **備考**: 数値は**暫定**（SPEC 第 11 章 #1 などが未決定）。決定後にここだけを直す。
+- `DANGEROUS_ROLE_PERMISSIONS`: パネル・自動ロール・隔離ロールで利用者に付与させない権限（`administrator` / `manage_*` / `kick` / `ban` / `moderate_members` / `mute_members` / `deafen_members` / `move_members` / `view_audit_log` / `create_instant_invite` / `mention_everyone` など）。追加したら `services/role_validation.py` の `PERMISSION_BITS` にも同じ名前を足す（テストが一致を検査する）。
 
 ## services/guild_settings.py — ギルド設定
 
 - **機能概要**: ギルド設定の取得・部分更新（upsert）・存在確認・削除。
 - **利用元**: `cogs/setup.py` / `cogs/admin.py` / `cogs/antiraid.py` / Web。
 - **扱うテーブル**: `guild_settings`。
+- `GuildSettings.admin_role_set` / `exempt_role_set` は `@everyone`（= ギルド ID）を除いたロール集合。モデレーター判定はこちらを使う。
 
 ### 公開関数
 
@@ -140,7 +146,7 @@
 | --- | --- | --- |
 | `get_settings(db, guild_id)` | 設定を取得（未保存なら既定値、DB へは書かない） | `Database, int` → `GuildSettings` |
 | `has_settings(db, guild_id)` | 設定行が存在するか | `Database, int` → `bool` |
-| `update_settings(db, guild_id, *, merge_overrides_flag, audit, **fields)` | 部分更新（upsert）。未知キー・不正プリセット・プリセット合成後のしきい値不整合は `ValueError`。`merge_overrides_flag` は数値上書きの部分更新、`audit` は同じトランザクションで監査行を追加 | → `GuildSettings` |
+| `update_settings(db, guild_id, *, merge_overrides_flag, audit, **fields)` | 部分更新（upsert）。未知キー・不正プリセット・プリセット合成後のしきい値不整合・ロールの重なり（管理者/除外/隔離 × 自動付与/パネル）は `ValueError`。`merge_overrides_flag` は数値上書きの部分更新、`audit` は同じトランザクションで監査行を追加 | → `GuildSettings` |
 | `merge_overrides(current, partial)` | 数値上書きを既存値へ重ねる（`None` は解除） | → `dict` |
 | `delete_settings(db, guild_id)` | 設定行を削除 | → `None` |
 
@@ -337,10 +343,10 @@
 
 | 関数 | 説明 |
 | --- | --- |
-| `await create_panel(db, ...)` | パネルを保存（upsert）。モード・ロール数を検証 |
+| `await create_panel(db, ...)` | パネルを保存（upsert）。モード・ロール数を検証し、管理者/除外/隔離ロールとの重なりは `ValueError` |
 | `await get_panel(db, message_id)` | パネル取得 |
 | `await list_panels(db, guild_id, *, limit)` | 新しい順の一覧 |
-| `await add_roles(db, message_id, role_ids)` | 対象ロールを追加（上限 25 個） |
+| `await add_roles(db, message_id, role_ids)` | 対象ロールを追加（上限 25 個）。管理者/除外/隔離ロールとの重なりは `ValueError` |
 | `await remove_roles(db, message_id, role_ids)` | 対象ロールを削除（最後の 1 個は不可） |
 | `toggle(role_ids, role_id)` | 付け外しの判定（`added` / `removed`） |
 | `plan_toggle(member_role_ids, panel_role_ids, selected, *, multiple)` | 選ばれた全ロールから一括の付け外し計画（`TogglePlan`：`add` / `remove` / `ignored`）を作る（複数選択対応・純粋関数） |
@@ -358,7 +364,7 @@
 | --- | --- |
 | `await get_settings(db, guild_id)` | 設定取得（未保存は既定値） |
 | `await toggle_enabled(db, guild_id)` | ON/OFF を保存時点の値から 1 回だけ反転して保存（同時操作でも失わない）。戻り値は `WelcomeSettings` |
-| `await update_settings(db, guild_id, *, audit, **fields)` | 部分更新（未知キー・長すぎる文は `ValueError`） |
+| `await update_settings(db, guild_id, *, audit, **fields)` | 部分更新（未知キー・長すぎる文・範囲外のロール ID は `ValueError`）。`auto_role_ids` が管理者/除外/隔離ロールと重なる場合も `ValueError` |
 | `render(template, *, user, mention, server, count)` | プレースホルダー置換（未知の `{}` は残す） |
 | `validate_message` / `normalize_auto_roles` | 入力検証 |
 

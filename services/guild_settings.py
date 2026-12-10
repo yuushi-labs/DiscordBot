@@ -11,8 +11,9 @@ from typing import Any
 
 import aiosqlite
 
-from services import dashboard, heat, tuning
+from services import dashboard, heat, role_conflicts, tuning
 from services.database import Database
+from services.role_validation import overlap_problem
 
 logger = logging.getLogger(__name__)
 
@@ -31,6 +32,20 @@ class GuildSettings:
     # スラッシュコマンドで実行した本人だけに見せる（ephemeral）。
     ephemeral_public_commands: bool = False
     updated_at: str | None = None
+
+    @property
+    def admin_role_set(self) -> set[int]:
+        """モデレーター判定に使う管理者/Mod ロール。
+
+        `@everyone` のロール ID はギルド ID と同じ。これを管理者ロールに入れると
+        全員がモデレーターになるため、判定では必ず除外する（保存時にも拒否する）。
+        """
+        return {role_id for role_id in self.admin_role_ids if role_id != self.guild_id}
+
+    @property
+    def exempt_role_set(self) -> set[int]:
+        """荒らし対策の免除に使うロール（`@everyone` は除外）。"""
+        return {role_id for role_id in self.exempt_role_ids if role_id != self.guild_id}
 
 
 _SETTABLE = {
@@ -246,6 +261,30 @@ async def update_settings(
             preset = fields.get("preset", current.preset)
             combined = heat.thresholds_for(preset, fields["overrides"])
             heat.validate_thresholds({str(stage): value for stage, value in combined.items()})
+        admin_ids = (
+            _coerce_id_list(fields["admin_role_ids"], field_name="管理者ロール ID")
+            if "admin_role_ids" in fields
+            else list(current.admin_role_ids)
+        )
+        exempt_ids = (
+            _coerce_id_list(fields["exempt_role_ids"], field_name="除外ロール ID")
+            if "exempt_role_ids" in fields
+            else list(current.exempt_role_ids)
+        )
+        quarantine_id = (
+            _coerce_id(fields["quarantine_role_id"], field_name="隔離ロール ID")
+            if "quarantine_role_id" in fields
+            else current.quarantine_role_id
+        )
+        # 管理者/Mod・除外・隔離が、自動付与やロールパネル（誰でも取れる）と重ならないこと。
+        # 変更したときにだけ、他の項目は保存済みの値で判定する。
+        if {"admin_role_ids", "exempt_role_ids", "quarantine_role_id"} & set(fields):
+            groups = await role_conflicts.current_role_groups(db, guild_id)
+            groups["admin_role_ids"] = admin_ids
+            groups["exempt_role_ids"] = exempt_ids
+            groups["quarantine_role_id"] = [quarantine_id] if quarantine_id else []
+            if problem := overlap_problem(groups):
+                raise ValueError(problem)
         values = {
             "guild_id": guild_id,
             "preset": fields.get("preset", current.preset),
@@ -256,21 +295,9 @@ async def update_settings(
                 if "log_channel_id" in fields
                 else current.log_channel_id
             ),
-            "admin_role_ids": json.dumps(
-                _coerce_id_list(fields["admin_role_ids"], field_name="管理者ロール ID")
-                if "admin_role_ids" in fields
-                else current.admin_role_ids
-            ),
-            "exempt_role_ids": json.dumps(
-                _coerce_id_list(fields["exempt_role_ids"], field_name="除外ロール ID")
-                if "exempt_role_ids" in fields
-                else current.exempt_role_ids
-            ),
-            "quarantine_role_id": (
-                _coerce_id(fields["quarantine_role_id"], field_name="隔離ロール ID")
-                if "quarantine_role_id" in fields
-                else current.quarantine_role_id
-            ),
+            "admin_role_ids": json.dumps(admin_ids),
+            "exempt_role_ids": json.dumps(exempt_ids),
+            "quarantine_role_id": quarantine_id,
             "overrides": json.dumps(fields.get("overrides", current.overrides), ensure_ascii=False),
             "ephemeral_public_commands": int(
                 bool(fields.get("ephemeral_public_commands", current.ephemeral_public_commands))

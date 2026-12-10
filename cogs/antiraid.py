@@ -495,6 +495,12 @@ class AntiRaid(commands.Cog):
         """隔離ロールを付与する。ロールが無い/消えている場合はタイムアウトで代用し、実際の処置を返す。"""
         guild = member.guild
         role_id = settings.quarantine_role_id
+        if role_id and (role_id in settings.admin_role_set or role_id in settings.exempt_role_set):
+            # 設定の重なりが後から生じた場合（旧データ・手動編集）は隔離ロールとして使わない。
+            logger.warning(
+                "隔離ロールが管理者/除外ロールと重なっているため、タイムアウトで代用します: guild=%s", guild.id
+            )
+            role_id = None
         if role_id:
             role = guild.get_role(role_id)
             # 設定後に権限が変わった・Bot より上へ移動した隔離ロールは使わない（付与直前の再検証）。
@@ -619,7 +625,7 @@ class AntiRaid(commands.Cog):
         if not isinstance(message.author, discord.Member):
             return
         settings = await get_settings(self.bot.db, message.guild.id)
-        exempt = set(settings.exempt_role_ids)
+        exempt = settings.exempt_role_set
         if exempt and any(role.id in exempt for role in message.author.roles):
             return
         if member_is_moderator(message.author, settings):
@@ -721,7 +727,7 @@ class AntiRaid(commands.Cog):
         if member.bot:
             return
         settings = await get_settings(self.bot.db, member.guild.id)
-        exempt = set(settings.exempt_role_ids)
+        exempt = settings.exempt_role_set
         if exempt and any(role.id in exempt for role in member.roles):
             return
         now = time.monotonic()
@@ -736,7 +742,7 @@ class AntiRaid(commands.Cog):
         if not is_raid and not reasons:
             return
         # 設定取得中に自動ロールが付与された場合も、判定前に除外する。
-        exempt = set(settings.exempt_role_ids)
+        exempt = settings.exempt_role_set
         if exempt and any(role.id in exempt for role in member.roles):
             return
 
@@ -860,7 +866,7 @@ class AntiRaid(commands.Cog):
         member = guild.get_member(entry.user_id)
         settings = await get_settings(self.bot.db, guild.id)
         if member is not None:
-            exempt = set(settings.exempt_role_ids)
+            exempt = settings.exempt_role_set
             if exempt and any(role.id in exempt for role in member.roles):
                 return
 

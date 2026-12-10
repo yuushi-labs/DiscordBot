@@ -572,7 +572,7 @@ async def _member_is_staff(member: discord.Member, guild: discord.Guild, db: obj
     except Exception:
         logger.exception("ギルド設定の取得に失敗しました")
         return False
-    return any(role.id in set(settings.admin_role_ids) for role in member.roles)
+    return any(role.id in settings.admin_role_set for role in member.roles)
 
 
 async def _is_staff(interaction: discord.Interaction, ticket: ticket_service.Ticket) -> bool:
