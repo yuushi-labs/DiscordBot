@@ -12,9 +12,15 @@ Cookie がブラウザの 1 件あたり上限（約 4KB）を超え、`Set-Cook
 
 from __future__ import annotations
 
+import base64
+import hashlib
+import hmac
 import json
+import logging
+import os
 import secrets
 import time
+from contextlib import suppress
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Any
@@ -27,6 +33,12 @@ from services.database import Database
 SESSION_TTL_SECONDS = 60 * 60 * 12
 # アプリ全体で共有する設定（`SESSION_SECRET` 未設定時の署名鍵など）を入れるキー。
 META_SESSION_SECRET = "session_secret"
+
+logger = logging.getLogger(__name__)
+# `SESSION_SECRET` 未設定時に使う鍵ファイル（DB の外・0600）。
+SECRET_FILE_NAME = ".session_secret"
+# DB に保存するアクセストークンの暗号文の先頭。
+ENCRYPTED_PREFIX = "enc:v1:"
 
 
 @dataclass(slots=True)
@@ -57,7 +69,65 @@ def _loads(value: str | None, default: Any) -> Any:
         return default
 
 
-def _row(row: aiosqlite.Row) -> StoredSession:
+def session_key(session_id: str) -> str:
+    """DB に保存する `session_id` のハッシュ（DB が漏れても Cookie を偽造できない）。"""
+    return hashlib.sha256(str(session_id).encode("utf-8")).hexdigest()
+
+
+def _token_key(secret: str, salt: str) -> bytes:
+    """セッション秘密から、そのセッション専用のトークン暗号鍵を作る。"""
+    return hmac.new(secret.encode("utf-8"), f"discord-token:{salt}".encode(), hashlib.sha256).digest()
+
+
+def _keystream(key: bytes, nonce: bytes, length: int) -> bytes:
+    blocks: list[bytes] = []
+    counter = 0
+    while sum(len(block) for block in blocks) < length:
+        blocks.append(hmac.new(key, nonce + counter.to_bytes(8, "big"), hashlib.sha256).digest())
+        counter += 1
+    return b"".join(blocks)[:length]
+
+
+def encrypt_token(token: str, secret: str, salt: str) -> str:
+    """アクセストークンを、セッション秘密から導いた鍵で暗号化する（標準ライブラリのみ）。"""
+    if not token or not secret:
+        return token
+    key = _token_key(secret, salt)
+    nonce = os.urandom(16)
+    raw = token.encode("utf-8")
+    cipher = bytes(a ^ b for a, b in zip(raw, _keystream(key, nonce, len(raw)), strict=False))
+    tag = hmac.new(key, b"tag" + nonce + cipher, hashlib.sha256).digest()[:16]
+    body = base64.urlsafe_b64encode(nonce + cipher + tag).decode("ascii")
+    return f"{ENCRYPTED_PREFIX}{body}"
+
+
+def decrypt_token(value: str | None, secret: str, salt: str) -> str | None:
+    """`encrypt_token` の逆。復号できない（鍵違い・改ざん）場合は `None`。"""
+    if not value:
+        return None
+    if not value.startswith(ENCRYPTED_PREFIX):
+        return value
+    if not secret:
+        return None
+    try:
+        raw = base64.urlsafe_b64decode(value[len(ENCRYPTED_PREFIX) :].encode("ascii"))
+    except (ValueError, UnicodeEncodeError):
+        return None
+    if len(raw) < 32:
+        return None
+    nonce, cipher, tag = raw[:16], raw[16:-16], raw[-16:]
+    key = _token_key(secret, salt)
+    expected = hmac.new(key, b"tag" + nonce + cipher, hashlib.sha256).digest()[:16]
+    if not hmac.compare_digest(expected, tag):
+        return None
+    plain = bytes(a ^ b for a, b in zip(cipher, _keystream(key, nonce, len(cipher)), strict=False))
+    try:
+        return plain.decode("utf-8")
+    except UnicodeDecodeError:
+        return None
+
+
+def _row(row: aiosqlite.Row, *, token_key: str = "") -> StoredSession:
     guilds = _loads(row["guilds_json"], [])
     return StoredSession(
         session_id=str(row["session_id"]),
@@ -65,7 +135,7 @@ def _row(row: aiosqlite.Row) -> StoredSession:
         name=str(row["name"]),
         avatar=row["avatar"],
         guilds=[guild for guild in guilds if isinstance(guild, dict)] if isinstance(guilds, list) else [],
-        access_token=row["access_token"],
+        access_token=decrypt_token(row["access_token"], token_key, str(row["session_id"])),
         csrf=str(row["csrf"] or ""),
         dev=bool(row["dev"]),
         created_at=int(row["created_at"]),
@@ -86,11 +156,18 @@ async def create(
     dev: bool = False,
     ttl_seconds: int = SESSION_TTL_SECONDS,
     now: int | None = None,
+    token_key: str = "",
 ) -> StoredSession:
-    """セッションを 1 件保存する（同じ `session_id` は置き換える）。"""
+    """セッションを 1 件保存する（同じ `session_id` は置き換える）。
+
+    `session_id` は SHA-256 ハッシュにして保存し、アクセストークンは `token_key`
+    （セッション秘密）から導いた鍵で暗号化する。どちらも DB ファイルが漏れた場合の
+    セッション偽造・Discord API の悪用を防ぐため。
+    """
     created = int(now if now is not None else time.time())
+    stored_key = session_key(session_id)
     stored = StoredSession(
-        session_id=session_id,
+        session_id=stored_key,
         user_id=str(user_id),
         name=str(name)[:200] or "Discord ユーザー",
         avatar=avatar,
@@ -124,7 +201,7 @@ async def create(
                 stored.name,
                 stored.avatar,
                 json.dumps(stored.guilds, separators=(",", ":"), ensure_ascii=False),
-                stored.access_token,
+                encrypt_token(access_token or "", token_key, stored_key) or None,
                 stored.csrf,
                 int(stored.dev),
                 stored.created_at,
@@ -134,18 +211,20 @@ async def create(
     return stored
 
 
-async def get(db: Database, session_id: str, *, now: int | None = None) -> StoredSession | None:
+async def get(db: Database, session_id: str, *, now: int | None = None, token_key: str = "") -> StoredSession | None:
     """セッションを読み出す（見つからない・期限切れは `None`）。"""
     if not session_id:
         return None
-    cursor = await db.conn.execute("SELECT * FROM web_sessions WHERE session_id = ?", (session_id,))
+    cursor = await db.conn.execute("SELECT * FROM web_sessions WHERE session_id = ?", (session_key(session_id),))
     row = await cursor.fetchone()
     await cursor.close()
     if row is None:
         return None
-    stored = _row(row)
+    stored = _row(row, token_key=token_key)
     if stored.expired(now):
         return None
+    # 呼び出し側（Web）は生の `session_id` で delete / update_guilds を呼ぶ。
+    stored.session_id = session_id
     return stored
 
 
@@ -154,7 +233,7 @@ async def delete(db: Database, session_id: str) -> bool:
     if not session_id:
         return False
     async with db.transaction() as conn:
-        cursor = await conn.execute("DELETE FROM web_sessions WHERE session_id = ?", (session_id,))
+        cursor = await conn.execute("DELETE FROM web_sessions WHERE session_id = ?", (session_key(session_id),))
     return cursor.rowcount > 0
 
 
@@ -165,7 +244,7 @@ async def update_guilds(db: Database, session_id: str, guilds: list[dict[str, An
     async with db.transaction() as conn:
         cursor = await conn.execute(
             "UPDATE web_sessions SET guilds_json = ? WHERE session_id = ?",
-            (json.dumps(list(guilds), separators=(",", ":"), ensure_ascii=False), session_id),
+            (json.dumps(list(guilds), separators=(",", ":"), ensure_ascii=False), session_key(session_id)),
         )
     return cursor.rowcount > 0
 
@@ -185,30 +264,57 @@ async def cleanup(db: Database, *, now: int | None = None) -> int:
 
 
 async def resolve_secret(db: Database, configured: str) -> str:
-    """セッション Cookie の署名鍵を決める。
+    """セッション Cookie の署名鍵・トークン暗号鍵を決める。
 
-    `SESSION_SECRET` が設定されていればそれを使う。未設定でも、再起動のたびに
-    鍵が変わって既存セッションが全部無効になるのを避けるため、DB に一度だけ
-    生成した鍵を保存して以後はそれを使う（Cookie の署名検証だけに使う値で、
-    画面・API には出さない）。
+    `SESSION_SECRET` が設定されていればそれを使う。未設定でも再起動のたびに鍵が変わって
+    既存セッションが全部無効になるのを避けるため、DB の**外**（DB と同じディレクトリの
+    `.session_secret`、0600）に一度だけ生成した鍵を保存する。DB ファイルが漏れても
+    アクセストークンを復号できないようにするため、鍵を `app_meta` に置かない。
+    旧版が `app_meta` に保存した鍵があればファイルへ移行して行を削除する。
     """
     if configured:
         return configured
-    cursor = await db.conn.execute("SELECT value FROM app_meta WHERE key = ?", (META_SESSION_SECRET,))
-    row = await cursor.fetchone()
-    await cursor.close()
-    if row is not None and row["value"]:
-        return str(row["value"])
-    generated = secrets.token_urlsafe(48)
-    async with db.transaction() as conn:
-        await conn.execute(
-            """
-            INSERT INTO app_meta (key, value, updated_at) VALUES (?, ?, ?)
-            ON CONFLICT(key) DO NOTHING
-            """,
-            (META_SESSION_SECRET, generated, datetime.now(UTC).isoformat()),
-        )
-    cursor = await db.conn.execute("SELECT value FROM app_meta WHERE key = ?", (META_SESSION_SECRET,))
-    row = await cursor.fetchone()
-    await cursor.close()
-    return str(row["value"]) if row is not None and row["value"] else generated
+    path = db.path.parent / SECRET_FILE_NAME
+    with suppress(OSError):
+        if path.exists():
+            value = path.read_text(encoding="utf-8").strip()
+            if len(value) >= 32:
+                return value
+
+    # 旧版の `app_meta` に保存された鍵を引き継ぐ（あれば）。
+    legacy = ""
+    with suppress(Exception):
+        cursor = await db.conn.execute("SELECT value FROM app_meta WHERE key = ?", (META_SESSION_SECRET,))
+        row = await cursor.fetchone()
+        await cursor.close()
+        if row is not None and row["value"]:
+            legacy = str(row["value"])
+    generated = legacy or secrets.token_urlsafe(48)
+
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        temporary = path.with_suffix(".tmp")
+        temporary.write_text(generated, encoding="utf-8")
+        with suppress(OSError):
+            os.chmod(temporary, 0o600)
+        os.replace(temporary, path)
+        with suppress(OSError):
+            os.chmod(path, 0o600)
+    except OSError:
+        # 書き込めない環境（読み取り専用など）では、従来どおり DB に保存して動作を優先する。
+        logger.warning("セッション鍵ファイルを書き込めないため、DB に保存します: %s", path)
+        async with db.transaction() as conn:
+            await conn.execute(
+                """
+                INSERT INTO app_meta (key, value, updated_at) VALUES (?, ?, ?)
+                ON CONFLICT(key) DO NOTHING
+                """,
+                (META_SESSION_SECRET, generated, datetime.now(UTC).isoformat()),
+            )
+        return generated
+
+    if legacy:
+        with suppress(Exception):
+            async with db.transaction() as conn:
+                await conn.execute("DELETE FROM app_meta WHERE key = ?", (META_SESSION_SECRET,))
+    return generated

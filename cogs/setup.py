@@ -19,6 +19,7 @@ from cogs.ui import (
     error_embed,
     field,
     info_embed,
+    role_assign_problem,
     snapshot_payload,
     success_embed,
 )
@@ -44,6 +45,11 @@ PRESET_SUMMARIES: dict[str, str] = {
 }
 
 STEP_ORDER = ("preset", "log", "roles", "quarantine")
+
+# 数値詳細 Modal の入力上限（実用上十分な範囲に制限する）。
+_MAX_DECAY = 1000.0
+_MAX_WEIGHT = 1000.0
+_MAX_THRESHOLD = 10000.0
 
 _WEIGHT_KEYS = ("invite", "everyone", "mass_mention", "emoji", "link")
 _THRESHOLD_KEYS = ("delete", "warn", "timeout", "quarantine", "kick", "ban")
@@ -183,6 +189,63 @@ async def _get_or_create_session(interaction: discord.Interaction, bot: DiscordB
     )
 
 
+def _reference_role_problem(
+    guild: discord.Guild,
+    role: discord.Role,
+    actor: discord.abc.User | discord.Member,
+) -> str | None:
+    """参照用ロール（admin_role_ids / exempt_role_ids）の検証。
+
+    Bot が付与するわけではないため、Bot の階層・`managed` は問わない。
+    @everyone（全員をモデレーター／免除にする）と、実行者より上のロールだけを拒否する。
+    """
+    if role.is_default():
+        return "`@everyone` は指定できません（全員が対象になってしまいます）。"
+    if (
+        isinstance(actor, discord.Member)
+        and actor.id != actor.guild.owner_id
+        and role.position >= actor.top_role.position
+    ):
+        return f"`{role.name}` はあなたの最上位ロール（`{actor.top_role.name}`）以上にあるため指定できません。"
+    return None
+
+
+def _role_draft_problem(
+    guild: discord.Guild,
+    draft: dict[str, Any],
+    actor: discord.abc.User | discord.Member,
+    *,
+    current: GuildSettings | None = None,
+) -> str | None:
+    """下書きのロール設定を保存前に検証する（変更された項目だけ）。
+
+    参照用ロールは @everyone と実行者より上のロールを拒否し、隔離ロール（実際に付与する）
+    は Bot の階層・`managed`・危険権限も検証する。未変更の値は、旧データが無効でも
+    他の項目の保存を止めない。
+    """
+    problems: list[str] = []
+    for key, allow_dangerous in (
+        ("admin_role_ids", True),
+        ("exempt_role_ids", True),
+        ("quarantine_role_id", False),
+    ):
+        raw = draft.get(key)
+        if current is not None and getattr(current, key) == raw:
+            continue
+        role_ids = [raw] if key == "quarantine_role_id" and raw else (raw or [])
+        for role_id in role_ids:
+            role = guild.get_role(int(role_id))
+            if role is None:
+                problems.append(f"`{role_id}`: ロールが見つかりません。")
+                continue
+            if key == "quarantine_role_id":
+                if reason := role_assign_problem(guild, role, actor=actor, allow_dangerous=allow_dangerous):
+                    problems.append(f"{role.mention}: {reason}")
+            elif reason := _reference_role_problem(guild, role, actor):
+                problems.append(f"{role.mention}: {reason}")
+    return "\n".join(problems) if problems else None
+
+
 async def _apply_draft(bot: DiscordBot, guild_id: int, draft: dict[str, Any]) -> GuildSettings:
     """下書きのうち、現在の設定から変わった項目だけを保存する。
 
@@ -211,6 +274,10 @@ async def _show_dashboard(interaction: discord.Interaction, bot: DiscordBot, ses
     """ダッシュボードからの項目編集を保存し、ダッシュボードへ戻る。"""
     draft = dict(session.draft)
     draft.pop("edit_mode", None)
+    current = await get_settings(bot.db, interaction.guild.id)
+    if problem := _role_draft_problem(interaction.guild, draft, interaction.user, current=current):
+        await interaction.response.send_message(embed=error_embed("保存できません", problem), ephemeral=True)
+        return
     settings = await _apply_draft(bot, interaction.guild.id, draft)
     await setup_sessions.delete(bot.db, session.message_id)
     await interaction.response.edit_message(embed=dashboard_embed(settings), view=DashboardView(bot))
@@ -451,6 +518,16 @@ class Step3View(discord.ui.View):
         if session is None:
             return
         role_ids = [role.id for role in self.admin_select.values]
+        problem = [
+            f"{role.name}: {reason}"
+            for role in self.admin_select.values
+            if (reason := _reference_role_problem(interaction.guild, role, interaction.user))
+        ]
+        if problem:
+            await interaction.response.send_message(
+                embed=error_embed("ロールを設定できません", "\n".join(problem)), ephemeral=True
+            )
+            return
         session = await setup_sessions.update(self.bot.db, session.message_id, draft={"admin_role_ids": role_ids})
         draft = session.draft if session else {}
         await interaction.response.edit_message(embed=step3_embed(draft), view=Step3View(self.bot))
@@ -462,6 +539,16 @@ class Step3View(discord.ui.View):
         if session is None:
             return
         role_ids = [role.id for role in self.exempt_select.values]
+        problem = [
+            f"{role.name}: {reason}"
+            for role in self.exempt_select.values
+            if (reason := _reference_role_problem(interaction.guild, role, interaction.user))
+        ]
+        if problem:
+            await interaction.response.send_message(
+                embed=error_embed("ロールを設定できません", "\n".join(problem)), ephemeral=True
+            )
+            return
         session = await setup_sessions.update(self.bot.db, session.message_id, draft={"exempt_role_ids": role_ids})
         draft = session.draft if session else {}
         await interaction.response.edit_message(embed=step3_embed(draft), view=Step3View(self.bot))
@@ -522,6 +609,12 @@ class Step4View(discord.ui.View):
         if session is None:
             return
         role_id = self.quarantine_select.values[0].id
+        role = interaction.guild.get_role(role_id)
+        if role is not None and (
+            reason := role_assign_problem(interaction.guild, role, actor=interaction.user, allow_dangerous=False)
+        ):
+            await interaction.response.send_message(embed=error_embed("隔離ロールに使えません", reason), ephemeral=True)
+            return
         session = await setup_sessions.update(self.bot.db, session.message_id, draft={"quarantine_role_id": role_id})
         draft = session.draft if session else {}
         await interaction.response.edit_message(embed=step4_embed(draft), view=Step4View(self.bot))
@@ -600,6 +693,10 @@ class Step4View(discord.ui.View):
         draft.pop("edit_mode", None)
         if clear_quarantine:
             draft["quarantine_role_id"] = None
+        current = await get_settings(self.bot.db, interaction.guild.id)
+        if problem := _role_draft_problem(interaction.guild, draft, interaction.user, current=current):
+            await interaction.response.send_message(embed=error_embed("保存できません", problem), ephemeral=True)
+            return
         settings = await _apply_draft(self.bot, interaction.guild.id, draft)
         await setup_sessions.delete(self.bot.db, session.message_id)
         await interaction.response.edit_message(embed=dashboard_embed(settings), view=DashboardView(self.bot))
@@ -652,6 +749,11 @@ class NumbersModal(discord.ui.Modal, title="数値詳細（暫定値の上書き
             for value in (decay, *weights, *thresholds):
                 if not math.isfinite(value) or value < 0:
                     raise ValueError("0 以上の有限の数値にしてください")
+            # 上限を設ける（しきい値の巨大化でアンチスパムを無効化・配点で即 BAN 化させない）。
+            if decay > _MAX_DECAY or any(value > _MAX_WEIGHT for value in weights):
+                raise ValueError("上限を超えています")
+            if any(value > _MAX_THRESHOLD for value in thresholds):
+                raise ValueError("上限を超えています")
         except ValueError:
             # Python の例外文や入力値をそのまま Embed に出さない（固定の案内を返す）。
             await interaction.response.send_message(

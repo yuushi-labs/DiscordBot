@@ -473,6 +473,7 @@ Ticket Tool / Carl-bot / MEE6 / ProBot / GiveawayBot / Wick などのレビュ�
 
 | 日付 | 決定内容 |
 | --- | --- |
+| 2026-12-10 | **Muse 監査（外部デバッグ報告）に基づくセキュリティ強化を実装**。(1) ロール付与の共通ルール: 付与対象は「Bot より下」かつ「実行者（サーバー所有者を除く）の最上位ロールより下」に限定し、`administrator` 等の危険権限ロールはロールパネル・welcome 自動ロール・隔離ロール・Web の自動付与に使わない。`/setup` の操作は `manage_guild`（または管理者）に限定（Mod ロールでは全体設定を変えられない）。Web のロール系設定変更は `ADMINISTRATOR` または `MANAGE_GUILD`＋`MANAGE_ROLES` を要求し、ロール/チャンネル ID はスナップショットと照合（実在・`@everyone`・`managed`・危険権限・Bot 階層）。(2) 管理コマンドはコマンド時と確認ボタン実行時の両方で対象との階層を再検証し、timeout は `moderate_members` を要求。(3) 毒入り行・型検証（`guild_settings` / Web API / welcome）、detections の解除を先に確定、view_state の世代トークン、reminders のリース、DB のネスト検出・commit 失敗時の rollback、セッション ID のハッシュ保存とトークン暗号化・定期掃除、セキュリティヘッダー・レート制限・LIKE エスケープを追加。スキーマ v10（`dashboard_audit_logs.actor_id` / `dev`）。GitHub Actions の CI（pytest / ruff）を追加 |
 | 2026-12-06 | リポジトリ名 `DiscordBot`、基本構成は `cogs/` 分割、機能の柱は管理 / 荒らし対策、ハイブリッドコマンド（`/`・`.!`）、Embed + Button + Modal、永続 UI 必須、オーナー専用の Cog 個別リロード、`cogs/README.md` でのコマンド所属の可視化、閲覧のみ許可（勝手に使われたくない）を決定 |
 | 2026-12-07 | DB の書き込みトランザクションは `Database.transaction()` で**接続単位**に排他する（`BEGIN IMMEDIATE` 〜 `commit()` / `rollback()` を 1 本の `asyncio.Lock` で直列化）。確認 Button の状態は `pending` → `executing` / `canceled` の原子的遷移で排他し、実行中のまま残った確認は `interrupted`（結果不明）として二重処置しない |
 | 2026-12-07 | 段階的処置: BAN 水準でも手前の段階（警告〜Kick）の実行履歴が無ければ BAN せず、未実行の手前の段階を順に適用する。Anti-Nuke のロール更新検知（`admin_grant`）は `administrator` の新規付与だけを対象にする |

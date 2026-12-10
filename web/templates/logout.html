@@ -1,0 +1,13 @@
+{% extends "base.html" %}
+{% block title %}ログアウト · DiscordBot ダッシュボード{% endblock %}
+{% block content %}
+<section class="card">
+  <h1>ログアウト</h1>
+  <p>このブラウザのダッシュボードからログアウトします。</p>
+  <form method="post" action="/auth/logout">
+    <input type="hidden" name="csrf" value="{{ csrf }}" />
+    <button type="submit" class="button">ログアウトする</button>
+  </form>
+  <p><a class="link" href="/">戻る</a></p>
+</section>
+{% endblock %}

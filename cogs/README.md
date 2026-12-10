@@ -146,7 +146,8 @@
 | `setup:dashboard:restart` | Button | `message.id` → `setup_sessions` | 最初からやり直す |
 | `setup:numbers:modal` | Modal（永続ではない） | なし | Heat 配点・減衰・しきい値の上書き |
 
-- ウィザード／ダッシュボードの Button・Select は押下のたびに `ensure_setup_operator`（`manage_guild` 以上、または設定済みの管理者/Mod ロール）で権限を検証する。
+- ウィザード／ダッシュボードの Button・Select は押下のたびに `ensure_setup_operator` で権限を検証する。全体設定（ロール・ログチャンネル・しきい値・バックアップ）を変えるため、**`manage_guild`（または管理者）だけ**が操作できる（設定済みの Mod ロールだけでは操作できない）。
+- ロール選択は、参照用（管理者/Mod・除外）は `@everyone` と実行者より上のロールを拒否し、隔離ロール（実際に付与する）は Bot の階層・`managed`・危険権限も検証する。未変更の項目は保存を止めない。
 - ダッシュボードから項目を開いた場合は「編集モード」になり、「次へ」でその項目だけを保存してダッシュボードへ戻る（下書きの未変更値で他の項目を上書きしない）。
 - 数値詳細 Modal は個数・有限性・非負・しきい値の昇順を検証し、不正値なら保存せず既存設定を維持する。
 - `/setup` の初回は View なしで送信し、セッション保存後に View を付ける（操作と状態のずれを防ぐ）。チャンネル／ロール作成の前には `defer` する。
@@ -162,7 +163,7 @@
 | コマンド | 種別 | 権限 | 説明 | 主な引数 |
 | --- | --- | --- | --- | --- |
 | `/warn` | ハイブリッド | 管理者/Mod ロール or `manage_guild`/`administrator` | 警告を記録し本人へ DM 通知 | `member`（必須）, `reason`（任意） |
-| `/timeout` | ハイブリッド | 管理者/Mod ロール＋Bot `moderate_members` | タイムアウトを付与（28 日上限にクランプ） | `member`（必須）, `minutes`（必須）, `reason`（任意） |
+| `/timeout` | ハイブリッド | 管理者/Mod ロール＋**実行者とBotの `moderate_members`**（実行者が対象より上位のときだけ） | タイムアウトを付与（28 日上限にクランプ） | `member`（必須）, `minutes`（必須）, `reason`（任意） |
 | `/kick` | ハイブリッド | `kick_members`＋Bot 権限 | 確認 Button 付きキック | `member`（必須）, `reason`（任意） |
 | `/ban` | ハイブリッド | `ban_members`＋Bot 権限 | 確認 Button 付き BAN | `member`（必須）, `reason`（任意） |
 | `/unban` | ハイブリッド | `ban_members`＋Bot 権限 | BAN 解除 | `user`（必須）, `reason`（任意） |
@@ -220,7 +221,7 @@
 
 | `custom_id` | 種類 | 対象メッセージの持ち方 | 説明 |
 | --- | --- | --- | --- |
-| `antiraid:alert:release` | Button | `message.id` → `view_states`（kind `detection_alert`） | 誤検知として解除（処置の解除に全部成功したときだけ `released_at` を記録し、残留 Heat もリセット） |
+| `antiraid:alert:release` | Button | `message.id` → `view_states`（kind `detection_alert`） | 誤検知として解除（先に解除と Heat リセットを確定し、Discord 側のタイムアウト・隔離解除は冪等に実行。失敗した処置はボタンを残して再試行できる） |
 | `antiraid:panic:confirm` | Button | `message.id` → `view_states`（kind `panic_confirm`） | 確認後に緊急ロックダウンを開始（復旧情報を先に永続化）。元の権限の取得からロック完了まで `lockdown.guild_lock()` で解除と排他 |
 | `antiraid:panic:abort` | Button | `message.id` → `view_states`（kind `panic_confirm`） | 緊急ロックダウンを中止 |
 | `antiraid:panic:off` | Button | `message.id` → `view_states`（kind `panic_panel`）＋`lockdowns` | 緊急ロックダウンを解除（失敗したチャンネルは再試行用に保持。解除はギルド単位で排他し、開始時刻の世代が一致する行だけを更新） |

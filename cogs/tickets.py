@@ -11,7 +11,16 @@ import discord
 from discord import app_commands
 from discord.ext import commands
 
-from cogs.ui import error_embed, field, info_embed, parse_role_ids, personal_reply, success_embed, warning_embed
+from cogs.ui import (
+    channel_usable_problem,
+    error_embed,
+    field,
+    info_embed,
+    parse_role_ids,
+    personal_reply,
+    success_embed,
+    warning_embed,
+)
 from services import guild_settings
 from services import tickets as ticket_service
 
@@ -627,11 +636,11 @@ async def _can_close(interaction: discord.Interaction, ticket: ticket_service.Ti
     return await _is_staff(interaction, ticket)
 
 
-async def _collect_messages(channel: discord.TextChannel) -> tuple[list[dict[str, object]], bool]:
+async def _collect_messages(channel: discord.TextChannel) -> tuple[list[dict[str, object]], bool, bool]:
     """削除前のチャンネルから会話を集める（古い順・最大 500 件）。
 
-    戻り値は `(メッセージ, 最後まで取得できたか)`。取得に失敗した場合は `False` を返し、
-    呼び出し側は会話ログの保存成功として扱わない。
+    戻り値は `(メッセージ, 最後まで取得できたか, 上限で切り捨てたか)`。取得に失敗した
+    場合は `False` を返し、呼び出し側は会話ログの保存成功として扱わない。
     """
     collected: list[dict[str, object]] = []
     complete = True
@@ -639,9 +648,10 @@ async def _collect_messages(channel: discord.TextChannel) -> tuple[list[dict[str
     if me is not None and not channel.permissions_for(me).read_message_history:
         # 履歴を読めないと空の一覧が返り、空の Transcript を保存して削除してしまう。
         logger.warning("チケットの会話履歴を読む権限がありません: %s", channel.id)
-        return collected, False
+        return collected, False, False
     try:
-        async for message in channel.history(limit=ticket_service.MAX_TRANSCRIPT_MESSAGES, oldest_first=True):
+        # 上限より 1 件多く読んで、切り捨てが起きたかを判定する（無言で捨てない）。
+        async for message in channel.history(limit=ticket_service.MAX_TRANSCRIPT_MESSAGES + 1, oldest_first=True):
             collected.append(
                 {
                     "author": message.author.display_name,
@@ -654,7 +664,16 @@ async def _collect_messages(channel: discord.TextChannel) -> tuple[list[dict[str
     except (discord.Forbidden, discord.HTTPException):
         logger.warning("チケットの会話履歴を取得できませんでした: %s", channel.id)
         complete = False
-    return collected, complete
+    truncated = len(collected) > ticket_service.MAX_TRANSCRIPT_MESSAGES
+    if truncated:
+        collected = collected[: ticket_service.MAX_TRANSCRIPT_MESSAGES]
+        logger.warning(
+            "チケットの会話が上限（%s 件）を超えたため、古い %s 件だけを保存します: %s",
+            ticket_service.MAX_TRANSCRIPT_MESSAGES,
+            len(collected),
+            channel.id,
+        )
+    return collected, complete, truncated
 
 
 async def _send_transcript(
@@ -743,10 +762,17 @@ async def _log_close(
         + (f"担当者: <@{ticket.claimed_by}>" if ticket.claimed_by else "担当者: 未担当"),
     )
     if isinstance(channel, discord.TextChannel):
-        messages, complete = await _collect_messages(channel)
+        messages, complete, truncated = await _collect_messages(channel)
         if not complete:
             logger.warning("会話ログを最後まで取得できなかったため、保存成功として扱いません: %s", channel.id)
             return False
+        if truncated:
+            embed.add_field(
+                name="⚠️ 会話ログの上限",
+                value=f"会話が {ticket_service.MAX_TRANSCRIPT_MESSAGES} 件を超えたため、古い "
+                f"{ticket_service.MAX_TRANSCRIPT_MESSAGES} 件だけを保存しました。",
+                inline=False,
+            )
     else:
         messages = []
     text = ticket_service.build_transcript(ticket, messages, channel_name=channel.name, closed_by=interaction.user.id)
@@ -808,6 +834,15 @@ class Tickets(commands.Cog):
         if not isinstance(target, discord.TextChannel):
             await ctx.reply(
                 embed=error_embed("設置できません", "テキストチャンネルを指定してください。"), mention_author=False
+            )
+            return
+        if problem := channel_usable_problem(target, ctx.author):
+            await ctx.reply(embed=error_embed("設置できません", problem), mention_author=False)
+            return
+        if problem := channel_usable_problem(target, guild.me):
+            await ctx.reply(
+                embed=error_embed("設置できません", f"Bot がこのチャンネルに投稿できません。\n{problem}"),
+                mention_author=False,
             )
             return
         roles, missing = parse_role_ids(support_roles or "", guild)
@@ -922,7 +957,7 @@ class Tickets(commands.Cog):
                 mention_author=False,
             )
             return
-        result, updated = await ticket_service.unclaim(self.bot.db, ctx.channel.id, ctx.author.id, force=True)
+        result, updated = await ticket_service.unclaim(self.bot.db, ctx.channel.id, ctx.author.id, force=staff)
         if result != "unclaimed" or updated is None:
             await ctx.reply(
                 embed=error_embed("担当を外せません", "チケットはすでに終了しています。"), mention_author=False

@@ -5,8 +5,9 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import UTC, datetime
 
-from services import heat
+from services import dashboard, heat
 from services.database import Database
+from services.search import like_pattern
 
 
 @dataclass(slots=True)
@@ -88,22 +89,42 @@ async def mark_released(db: Database, detection_id: int, released_by: int) -> bo
 
 
 async def release_and_reset_heat(
-    db: Database, detection_id: int, *, guild_id: int, user_id: int, released_by: int
+    db: Database,
+    detection_id: int,
+    *,
+    guild_id: int,
+    user_id: int,
+    released_by: int,
+    audit: dict | None = None,
 ) -> bool:
     """検知の解除と Heat のリセットを同じトランザクションで行う。
 
     片方だけ成功して「解除済みなのに Heat が残る」状態を防ぐ（Web と Bot の解除で共用）。
-    """
+    `audit` を渡すと、解除と同じトランザクションで監査ログ（誰が解除したか）も残す。
+    ";"""
     async with db.transaction() as conn:
         cursor = await conn.execute(
-            "UPDATE detections SET released_at = ?, released_by = ? WHERE id = ? AND released_at IS NULL",
-            (_now(), int(released_by), int(detection_id)),
+            """
+            UPDATE detections SET released_at = ?, released_by = ?
+            WHERE id = ? AND guild_id = ? AND user_id = ? AND released_at IS NULL
+            """,
+            (_now(), int(released_by), int(detection_id), int(guild_id), int(user_id)),
         )
         released = cursor.rowcount
         await cursor.close()
         if not released:
             return False
         await heat.clear_heat_with_conn(conn, guild_id, user_id)
+        if audit is not None:
+            await dashboard.record_with_conn(
+                conn,
+                guild_id=guild_id,
+                actor=str(audit.get("actor") or "unknown"),
+                action=str(audit.get("action") or "detection.release"),
+                detail=dict(audit.get("detail") or {}),
+                actor_id=audit.get("actor_id"),
+                dev=bool(audit.get("dev")),
+            )
     return True
 
 
@@ -113,11 +134,14 @@ async def recent(db: Database, guild_id: int, *, limit: int = 20, query: str | N
     params: list = [guild_id]
     text = (query or "").strip()
     if text:
-        like = f"%{text}%"
-        sql += " AND (rule LIKE ? OR action LIKE ? OR CAST(user_id AS TEXT) LIKE ? OR CAST(channel_id AS TEXT) LIKE ?)"
+        like = like_pattern(text)
+        sql += (
+            " AND (rule LIKE ? ESCAPE '\\' OR action LIKE ? ESCAPE '\\'"
+            " OR CAST(user_id AS TEXT) LIKE ? ESCAPE '\\' OR CAST(channel_id AS TEXT) LIKE ? ESCAPE '\\')"
+        )
         params.extend([like, like, like, like])
     sql += " ORDER BY created_at DESC, id DESC LIMIT ?"
-    params.append(limit)
+    params.append(max(1, min(int(limit), 500)))
     cursor = await db.conn.execute(sql, tuple(params))
     rows = await cursor.fetchall()
     await cursor.close()

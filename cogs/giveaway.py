@@ -12,7 +12,16 @@ import discord
 from discord import app_commands
 from discord.ext import commands, tasks
 
-from cogs.ui import error_embed, field, info_embed, personal_reply, success_embed, warning_embed
+from cogs.ui import (
+    channel_usable_problem,
+    error_embed,
+    field,
+    info_embed,
+    parse_message_id,
+    personal_reply,
+    success_embed,
+    warning_embed,
+)
 from services import duration, view_state
 from services import giveaway as giveaway_service
 
@@ -352,7 +361,9 @@ class Giveaway(commands.Cog):
                         content="🎉 抽選の結果発表！\n"
                         + "\n".join(f"当選: <@{user_id}>" for user_id in winners)
                         + f"\n景品: **{giveaway.prize}**",
-                        allowed_mentions=discord.AllowedMentions(users=True),
+                        allowed_mentions=discord.AllowedMentions(
+                            users=[discord.Object(id=user_id) for user_id in winners], roles=False, everyone=False
+                        ),
                     )
                 except discord.HTTPException:
                     logger.warning("抽選結果を送信できませんでした: %s", message_id)
@@ -428,6 +439,15 @@ class Giveaway(commands.Cog):
                 embed=error_embed("開始できません", "テキストチャンネルを指定してください。"), mention_author=False
             )
             return
+        if problem := channel_usable_problem(target, ctx.author):
+            await ctx.reply(embed=error_embed("開始できません", problem), mention_author=False)
+            return
+        if problem := channel_usable_problem(target, guild.me):
+            await ctx.reply(
+                embed=error_embed("開始できません", f"Bot がこのチャンネルに投稿できません。\n{problem}"),
+                mention_author=False,
+            )
+            return
         message = await target.send(embed=info_embed(f"🎁 {prize}", "抽選を準備しています…"), view=GiveawayView())
         try:
             giveaway = await giveaway_service.create(
@@ -485,9 +505,9 @@ class Giveaway(commands.Cog):
     @commands.has_guild_permissions(manage_guild=True)
     async def end(self, ctx: commands.Context, message_id: str) -> None:
         try:
-            target_id = int(message_id.strip())
-        except ValueError:
-            await ctx.reply(embed=error_embed("メッセージ ID が正しくありません"), mention_author=False)
+            target_id = parse_message_id(message_id)
+        except ValueError as error:
+            await ctx.reply(embed=error_embed("メッセージ ID が正しくありません", str(error)), mention_author=False)
             return
         giveaway = await giveaway_service.get(self.bot.db, target_id)
         if giveaway is None:
@@ -529,9 +549,9 @@ class Giveaway(commands.Cog):
         extend: int | None = None,
     ) -> None:
         try:
-            target_id = int(message_id.strip())
-        except ValueError:
-            await ctx.reply(embed=error_embed("メッセージ ID が正しくありません"), mention_author=False)
+            target_id = parse_message_id(message_id)
+        except ValueError as error:
+            await ctx.reply(embed=error_embed("メッセージ ID が正しくありません", str(error)), mention_author=False)
             return
         if prize is None and winners is None and extend is None:
             await ctx.reply(
@@ -589,9 +609,9 @@ class Giveaway(commands.Cog):
     @commands.has_guild_permissions(manage_guild=True)
     async def reroll(self, ctx: commands.Context, message_id: str) -> None:
         try:
-            target_id = int(message_id.strip())
-        except ValueError:
-            await ctx.reply(embed=error_embed("メッセージ ID が正しくありません"), mention_author=False)
+            target_id = parse_message_id(message_id)
+        except ValueError as error:
+            await ctx.reply(embed=error_embed("メッセージ ID が正しくありません", str(error)), mention_author=False)
             return
         giveaway = await giveaway_service.get(self.bot.db, target_id)
         if giveaway is None:
@@ -624,7 +644,9 @@ class Giveaway(commands.Cog):
             try:
                 await channel.send(
                     content="🎉 再抽選の結果！\n" + "\n".join(f"当選: <@{user_id}>" for user_id in winners),
-                    allowed_mentions=discord.AllowedMentions(users=True),
+                    allowed_mentions=discord.AllowedMentions(
+                        users=[discord.Object(id=user_id) for user_id in winners], roles=False, everyone=False
+                    ),
                 )
             except discord.HTTPException:
                 logger.warning("再抽選の結果を送信できませんでした")

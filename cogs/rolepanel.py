@@ -10,7 +10,20 @@ import discord
 from discord import app_commands
 from discord.ext import commands
 
-from cogs.ui import _clip, error_embed, field, info_embed, parse_role_ids, personal_reply, success_embed
+from cogs.ui import (
+    _clip,
+    channel_usable_problem,
+    error_embed,
+    field,
+    info_embed,
+    parse_message_id,
+    parse_role_ids,
+    personal_reply,
+    role_assign_problem,
+    role_hierarchy_problem,
+    role_is_dangerous,
+    success_embed,
+)
 from services import rolepanel as rolepanel_service
 
 if TYPE_CHECKING:
@@ -21,21 +34,7 @@ logger = logging.getLogger(__name__)
 
 def can_assign(guild: discord.Guild, role: discord.Role) -> str | None:
     """Bot がそのロールを付け外しできるか。できない理由を返す（問題なければ `None`）。"""
-    me = guild.me
-    if me is None:
-        return "Bot のメンバー情報を取得できませんでした。"
-    if role.is_default():
-        return "`@everyone` は付け外しできません。"
-    if role.managed:
-        return f"`{role.name}` は外部連携（Bot・連携ロール）で管理されているため操作できません。"
-    if role.position >= me.top_role.position:
-        return (
-            f"Bot のロール（`{me.top_role.name}`）が `{role.name}` より下にあるため操作できません。\n"
-            "サーバー設定 → ロール で Bot のロールを該当ロールより上へ移動してください。"
-        )
-    if not me.guild_permissions.manage_roles:
-        return "Bot に「ロールの管理」権限がありません。"
-    return None
+    return role_hierarchy_problem(guild, role)
 
 
 def panel_embed(panel: rolepanel_service.RolePanel, guild: discord.Guild) -> discord.Embed:
@@ -170,6 +169,9 @@ class RolePanelView(discord.ui.View):
             reason = can_assign(interaction.guild, role)
             if reason is not None:
                 problems.append(f"{role.mention}: {reason}")
+            elif role_is_dangerous(role):
+                # パネル作成後に権限が付いた・古い設定が残っている場合の最終防衛。
+                problems.append(f"{role.mention}: 危険な権限を持つため、このパネルからは付与できません。")
             else:
                 add_roles.append(role)
         for role_id in plan.remove:
@@ -381,15 +383,51 @@ class RolePanel(commands.Cog):
             return
         try:
             rolepanel_service.validate_mode(mode)
+            rolepanel_service.clean_title(title)
+            rolepanel_service.clean_description(description)
             rolepanel_service.normalize_role_ids([role.id for role in resolved])
         except ValueError as error:
             await ctx.reply(embed=error_embed("設定を確認してください", str(error)), mention_author=False)
             return
-        blocked = [f"{role.name}: {reason}" for role in resolved if (reason := can_assign(guild, role))]
+        # 実行者が扱えるロールか（階層・危険権限）を登録前に検証する。
+        blocked = [
+            f"{role.name}: {reason}"
+            for role in resolved
+            if (reason := role_assign_problem(guild, role, actor=ctx.author, allow_dangerous=False))
+        ]
         target = channel or ctx.channel
         if not isinstance(target, discord.TextChannel):
             await ctx.reply(
                 embed=error_embed("投稿できません", "テキストチャンネルを指定してください。"), mention_author=False
+            )
+            return
+        if problem := channel_usable_problem(target, ctx.author):
+            await ctx.reply(embed=error_embed("投稿できません", problem), mention_author=False)
+            return
+        if problem := channel_usable_problem(target, guild.me):
+            await ctx.reply(
+                embed=error_embed("投稿できません", f"Bot がこのチャンネルに投稿できません。\n{problem}"),
+                mention_author=False,
+            )
+            return
+        bot_problem = [f"{role.name}: {reason}" for role in resolved if (reason := can_assign(guild, role))]
+        if bot_problem:
+            await ctx.reply(
+                embed=error_embed(
+                    "作成できません",
+                    "次のロールは Bot の権限や階層の関係で操作できません。\n" + "\n".join(bot_problem),
+                ),
+                mention_author=False,
+            )
+            return
+        if blocked:
+            await ctx.reply(
+                embed=error_embed(
+                    "作成できません",
+                    "あなたが付与できないロールが含まれています（自分より上のロール・管理者などの危険な権限を持つロール）。\n"
+                    + _clip("\n".join(blocked), 1000),
+                ),
+                mention_author=False,
             )
             return
 
@@ -401,8 +439,6 @@ class RolePanel(commands.Cog):
             "1 つだけ選べます" if mode == "single" else "複数選べます",
             inline=False,
         )
-        if blocked:
-            field(embed, "⚠️ 操作できないロール", "\n".join(blocked), inline=False)
         message = await target.send(embed=embed)
 
         try:
@@ -426,12 +462,23 @@ class RolePanel(commands.Cog):
                 mention_author=False,
             )
             return
-        await message.edit(embed=panel_embed(panel, guild), view=RolePanelView(panel, guild))
+        try:
+            await message.edit(embed=panel_embed(panel, guild), view=RolePanelView(panel, guild))
+        except discord.HTTPException:
+            # ボタン無しのパネルを残さない（押しても何も起きないメッセージを見せない）。
+            logger.warning("ロールパネルの表示更新に失敗しました: %s", message.id)
+            with contextlib.suppress(discord.HTTPException):
+                await message.delete()
+            await rolepanel_service.delete_panel(self.bot.db, message.id)
+            await ctx.reply(
+                embed=error_embed("作成できません", "パネルの表示に失敗しました。もう一度お試しください。"),
+                mention_author=False,
+            )
+            return
         await ctx.reply(
             embed=success_embed(
                 "ロールパネルを作成しました",
-                f"{target.mention} に投稿しました（メッセージ ID: `{message.id}`）。\n"
-                + ("⚠️ 一部のロールは Bot の権限不足で操作できません。" if blocked else ""),
+                f"{target.mention} に投稿しました（メッセージ ID: `{message.id}`）。",
             ),
             mention_author=False,
         )
@@ -454,9 +501,9 @@ class RolePanel(commands.Cog):
         guild = ctx.guild
         assert guild is not None
         try:
-            panel_id = int(message_id.strip())
-        except ValueError:
-            await ctx.reply(embed=error_embed("メッセージ ID が正しくありません"), mention_author=False)
+            panel_id = parse_message_id(message_id)
+        except ValueError as error:
+            await ctx.reply(embed=error_embed("メッセージ ID が正しくありません", str(error)), mention_author=False)
             return
         resolved, missing = parse_role_ids(roles, guild)
         if missing or not resolved:
@@ -465,6 +512,17 @@ class RolePanel(commands.Cog):
                 mention_author=False,
             )
             return
+        if adding:
+            blocked = [
+                f"{role.name}: {reason}"
+                for role in resolved
+                if (reason := role_assign_problem(guild, role, actor=ctx.author, allow_dangerous=False))
+            ]
+            if blocked:
+                await ctx.reply(
+                    embed=error_embed("追加できません", _clip("\n".join(blocked), 1000)), mention_author=False
+                )
+                return
         try:
             panel = (
                 await rolepanel_service.add_roles(

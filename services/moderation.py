@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 
 from services import tuning
-from services.database import Database
+from services.database import Database, clamp_limit
+from services.search import like_pattern
 
 ACTION_WARN = "warn"
 ACTION_TIMEOUT = "timeout"
@@ -55,12 +57,28 @@ def _now() -> str:
 
 
 def clamp_timeout_seconds(seconds: float) -> int:
-    """Discord のタイムアウト上限（28 日）に丸める。"""
-    return max(0, min(int(seconds), MAX_TIMEOUT_SECONDS))
+    """Discord のタイムアウト上限（28 日）に丸める（inf / nan・巨大整数でも例外にしない）。"""
+    if isinstance(seconds, int) and not isinstance(seconds, bool):
+        return max(0, min(seconds, MAX_TIMEOUT_SECONDS))
+    try:
+        value = float(seconds)
+    except (TypeError, ValueError, OverflowError):
+        return 0
+    if not math.isfinite(value) or value <= 0:
+        return 0
+    return min(int(value), MAX_TIMEOUT_SECONDS)
 
 
 def clamp_timeout_minutes(minutes: float) -> int:
-    return clamp_timeout_seconds(minutes * 60) // 60
+    if isinstance(minutes, int) and not isinstance(minutes, bool):
+        return max(0, min(minutes, MAX_TIMEOUT_SECONDS // 60))
+    try:
+        value = float(minutes)
+    except (TypeError, ValueError, OverflowError):
+        return 0
+    if not math.isfinite(value) or value <= 0:
+        return 0
+    return min(int(value), MAX_TIMEOUT_SECONDS // 60)
 
 
 def expiry_after(seconds: float, *, now: datetime | None = None) -> str:
@@ -113,7 +131,7 @@ async def history_for_user(db: Database, guild_id: int, user_id: int, *, limit: 
         ORDER BY created_at DESC, id DESC
         LIMIT ?
         """,
-        (guild_id, user_id, limit),
+        (guild_id, user_id, clamp_limit(limit, default=10, maximum=100)),
     )
     rows = await cursor.fetchall()
     await cursor.close()
@@ -126,13 +144,14 @@ async def recent(db: Database, guild_id: int, *, limit: int = 20, query: str | N
     params: list = [guild_id]
     text = (query or "").strip()
     if text:
-        like = f"%{text}%"
+        like = like_pattern(text)
         sql += (
-            " AND (action LIKE ? OR reason LIKE ? OR CAST(user_id AS TEXT) LIKE ? OR CAST(moderator_id AS TEXT) LIKE ?)"
+            " AND (action LIKE ? ESCAPE '\\' OR reason LIKE ? ESCAPE '\\'"
+            " OR CAST(user_id AS TEXT) LIKE ? ESCAPE '\\' OR CAST(moderator_id AS TEXT) LIKE ? ESCAPE '\\')"
         )
         params.extend([like, like, like, like])
     sql += " ORDER BY created_at DESC, id DESC LIMIT ?"
-    params.append(limit)
+    params.append(max(1, min(int(limit), 500)))
     cursor = await db.conn.execute(sql, tuple(params))
     rows = await cursor.fetchall()
     await cursor.close()
@@ -148,7 +167,7 @@ async def enforced_actions(db: Database, guild_id: int, user_id: int, *, limit: 
         ORDER BY created_at DESC, id DESC
         LIMIT ?
         """,
-        (guild_id, user_id, limit),
+        (guild_id, user_id, clamp_limit(limit, default=10, maximum=100)),
     )
     rows = await cursor.fetchall()
     await cursor.close()

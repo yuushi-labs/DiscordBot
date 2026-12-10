@@ -2,11 +2,16 @@
 
 from __future__ import annotations
 
+import os
 from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import urlparse
 
 from config.settings import Settings, derive_dashboard_url
+
+# 開発用トークンの最低長（短い値は総当たりで破られ得る）。
+MIN_DEV_TOKEN_LENGTH = 16
+_LOOPBACK_HOSTS = {"127.0.0.1", "::1", "localhost"}
 
 
 @dataclass(frozen=True, slots=True)
@@ -26,15 +31,42 @@ class WebSettings:
     public_url: str = ""
     # `X-Forwarded-*` を信頼する接続元（uvicorn に渡す）。
     forwarded_allow_ips: str = "127.0.0.1,::1"
+    # 非ループバック（公開 URL 配下）でも開発用ログインを許可する明示フラグ。
+    dev_token_allow_remote: bool = False
 
     @property
     def oauth_configured(self) -> bool:
         return bool(self.client_id and self.client_secret and self.redirect_uri)
 
     @property
+    def dev_token_too_short(self) -> bool:
+        return bool(self.dev_token) and len(self.dev_token) < MIN_DEV_TOKEN_LENGTH
+
+    @property
+    def listening_on_loopback(self) -> bool:
+        return self.host.strip() in _LOOPBACK_HOSTS
+
+    @property
+    def public_origin_configured(self) -> bool:
+        """公開 URL として扱う値（`WEB_PUBLIC_URL` / `DISCORD_REDIRECT_URI`）があるか。"""
+        if self.public_url.strip():
+            return True
+        host = urlparse(self.redirect_uri.strip()).hostname or ""
+        return bool(host) and host not in _LOOPBACK_HOSTS
+
+    @property
     def dev_enabled(self) -> bool:
-        """開発用トークンログインが有効か（既定は無効）。"""
-        return bool(self.dev_token)
+        """開発用トークンログインが有効か（既定は無効）。
+
+        - トークン未設定 → 無効
+        - 16 文字未満の弱いトークン → 無効
+        - 非ループバックで待ち受け・公開 URL 配下 → 明示フラグ
+          （`DASHBOARD_DEV_TOKEN_ALLOW_REMOTE=1`）が無ければ無効
+        """
+        if not self.dev_token or self.dev_token_too_short:
+            return False
+        remote = not self.listening_on_loopback or self.public_origin_configured
+        return not remote or self.dev_token_allow_remote
 
     def public_base_url(self) -> str:
         """ブラウザから見た公開 URL（オリジンのみ）。
@@ -68,6 +100,8 @@ class WebSettings:
             dev_token=settings.dashboard_dev_token,
             public_url=settings.web_public_url,
             forwarded_allow_ips=settings.web_forwarded_allow_ips,
+            dev_token_allow_remote=os.environ.get("DASHBOARD_DEV_TOKEN_ALLOW_REMOTE", "").strip().lower()
+            in {"1", "true", "yes", "on"},
         )
 
 
@@ -88,4 +122,6 @@ def load_web_settings() -> WebSettings:
         dev_token=os.environ.get("DASHBOARD_DEV_TOKEN", "").strip(),
         public_url=os.environ.get("WEB_PUBLIC_URL", "").strip(),
         forwarded_allow_ips=os.environ.get("WEB_FORWARDED_ALLOW_IPS", "127.0.0.1,::1").strip() or "127.0.0.1,::1",
+        dev_token_allow_remote=os.environ.get("DASHBOARD_DEV_TOKEN_ALLOW_REMOTE", "").strip().lower()
+        in {"1", "true", "yes", "on"},
     )

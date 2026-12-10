@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import logging
 import os
 from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import urlparse
 
 from dotenv import load_dotenv
+
+logger = logging.getLogger(__name__)
 
 
 def _env_bool(name: str, default: bool) -> bool:
@@ -18,7 +21,11 @@ def _env_bool(name: str, default: bool) -> bool:
 
 
 def _origin(value: str) -> str | None:
-    """URL（またはホスト名）から `scheme://host[:port]` だけを取り出す。"""
+    """URL（またはホスト名）から `scheme://host[:port]` だけを取り出す。
+
+    `https://user:pass@host/` のように資格情報が含まれていても、
+    画面・ログに出さないよう userinfo は落とす。
+    """
     text = (value or "").strip()
     if not text:
         return None
@@ -27,11 +34,15 @@ def _origin(value: str) -> str | None:
         return None
     try:
         hostname = parsed.hostname
+        port = parsed.port
     except ValueError:
         return None
-    if not hostname or not parsed.netloc:
+    if not hostname:
         return None
-    return f"{parsed.scheme}://{parsed.netloc}"
+    host_text = f"[{hostname}]" if ":" in hostname and not hostname.startswith("[") else hostname
+    if port is not None:
+        host_text = f"{host_text}:{port}"
+    return f"{parsed.scheme}://{host_text}"
 
 
 def derive_dashboard_url(
@@ -108,16 +119,26 @@ def load_settings() -> Settings:
 
     guild_id = os.environ.get("DEV_GUILD_ID", "").strip()
     port = os.environ.get("WEB_PORT", "8080").strip()
+    forwarded = os.environ.get("WEB_FORWARDED_ALLOW_IPS", "127.0.0.1,::1").strip() or "127.0.0.1,::1"
+    public_url = os.environ.get("WEB_PUBLIC_URL", "").strip()
+    if "@" in public_url:
+        # 資格情報入りの URL を案内に使わない。
+        logger.warning("WEB_PUBLIC_URL にユーザー情報が含まれています。オリジンだけを使います。")
+    if forwarded == "*":
+        logger.warning("WEB_FORWARDED_ALLOW_IPS=* は X-Forwarded-* を誰でも詐称できます。接続元を限定してください。")
+    host = os.environ.get("WEB_HOST", "127.0.0.1").strip() or "127.0.0.1"
+    if host not in {"127.0.0.1", "::1", "localhost"} and _env_bool("WEB_ENABLED", True):
+        logger.warning("Web ダッシュボードを %s で待ち受けます。認証・TLS の設定を確認してください。", host)
     return Settings(
         token=token,
         db_path=Path(os.environ.get("DB_PATH", "data/discordbot.db")),
         log_level=os.environ.get("LOG_LEVEL", "INFO").upper(),
         dev_guild_id=int(guild_id) if guild_id.isdigit() else None,
         web_enabled=_env_bool("WEB_ENABLED", True),
-        web_host=os.environ.get("WEB_HOST", "127.0.0.1").strip() or "127.0.0.1",
+        web_host=host,
         web_port=int(port) if port.isdigit() else 8080,
-        web_public_url=os.environ.get("WEB_PUBLIC_URL", "").strip(),
-        web_forwarded_allow_ips=(os.environ.get("WEB_FORWARDED_ALLOW_IPS", "127.0.0.1,::1").strip() or "127.0.0.1,::1"),
+        web_public_url=public_url,
+        web_forwarded_allow_ips=forwarded,
         discord_client_id=os.environ.get("DISCORD_CLIENT_ID", "").strip(),
         discord_client_secret=os.environ.get("DISCORD_CLIENT_SECRET", "").strip(),
         discord_redirect_uri=os.environ.get("DISCORD_REDIRECT_URI", "").strip(),

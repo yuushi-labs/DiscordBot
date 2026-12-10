@@ -8,7 +8,11 @@ from difflib import SequenceMatcher
 
 from services import tuning
 
-_INVITE_RE = re.compile(r"(?:discord\.gg|discord(?:app)?\.com/invite|discord\.me)/([A-Za-z0-9-]+)", re.IGNORECASE)
+# ホスト名全体に境界を置く（`www.discord.gg` は許可、`evil-discord.gg` は除外）。
+_INVITE_RE = re.compile(
+    r"(?<![A-Za-z0-9.-])(?:www\.)?discord(?:\.gg|(?:app)?\.com/invite|\.me)/([A-Za-z0-9-]+)",
+    re.IGNORECASE,
+)
 _URL_RE = re.compile(r"https?://\S+", re.IGNORECASE)
 _CUSTOM_EMOJI_RE = re.compile(r"<a?:[A-Za-z0-9_]+:\d+>")
 
@@ -75,8 +79,10 @@ def detect_signals(
     own = {code.lower() for code in (own_invite_codes or set())}
     if has_foreign_invite(content, own):
         signals.append(Signal("invite", "招待リンク"))
-    elif _URL_RE.search(_strip_own_invites(content, own)):
-        # 自サーバーの招待を添えていても、他に通常の URL があればリンクとして検知する。
+    # 招待リンクとは別に通常の URL があれば、招待の検知と同時にリンクとしても数える
+    # （`elif` で片方しか数えないと過小評価になる）。
+    without_invites = _INVITE_RE.sub(" ", _strip_own_invites(content, own))
+    if _URL_RE.search(without_invites):
         signals.append(Signal("link", "リンク"))
 
     if everyone:
@@ -96,7 +102,7 @@ def detect_rapid(
     """同一ユーザーの直近投稿時刻から連投を判定する。"""
     window = tuning.RAPID_WINDOW_SECONDS if window is None else window
     threshold = tuning.RAPID_COUNT_THRESHOLD if threshold is None else threshold
-    recent = [t for t in timestamps if now - t <= window]
+    recent = [t for t in timestamps if 0 <= now - t <= window]
     if len(recent) >= threshold:
         return Signal("rapid", f"{window} 秒間に {len(recent)} 件")
     return None

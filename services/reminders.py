@@ -9,11 +9,14 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 
+from services import timeutil
 from services.database import Database
 
 MAX_ACTIVE_PER_USER = 25
 MAX_SEND_RETRIES = 5
 MAX_CONTENT = 500
+# `due()` が送信権を確保する時間（リース）。送信中に落ちてもこの時間で再び拾える。
+LEASE_SECONDS = 120
 
 
 @dataclass(slots=True)
@@ -34,8 +37,8 @@ class Reminder:
     retry_count: int = 0
 
     @property
-    def due_datetime(self) -> datetime:
-        return datetime.fromisoformat(self.due_at)
+    def due_datetime(self) -> datetime | None:
+        return timeutil.parse_datetime(self.due_at)
 
 
 def _now() -> str:
@@ -73,8 +76,7 @@ def clean_content(content: str) -> str:
 def due_iso(seconds: int, *, now: datetime | None = None) -> str:
     if seconds <= 0:
         raise ValueError("期限は 1 秒以上後にしてください。")
-    base = now or datetime.now(UTC)
-    return (base + timedelta(seconds=seconds)).isoformat()
+    return timeutil.iso_after(timeutil.clamp_seconds(seconds), now=now)
 
 
 async def create(
@@ -142,25 +144,57 @@ async def cancel(db: Database, reminder_id: int, user_id: int) -> bool:
 
 
 async def due(db: Database, *, now: datetime | None = None, limit: int = 20) -> list[Reminder]:
-    """期限が来た未送信のリマインダー（古い順）。
+    """期限が来た未送信のリマインダー（古い順）を取得し、送信権を原子的に確保する。
 
     `retry_count` は「これまでに予約した再試行回数」。上限回数目の再試行も実行して
     その結果（成功／上限超過）を記録できるよう、上限値ちょうどまで対象に含める。
+
+    取得と同時に `next_attempt_at` をリース期限まで進めるため、2 つのループやプロセスが
+    同じ行を取って二重送信することはない。送信に失敗したら `retry_later` で戻す。
+    解析できない期限の行が候補枠を占有しないよう、`id` でページングしながら集める。
     """
-    moment = (now or datetime.now(UTC)).isoformat()
-    cursor = await db.conn.execute(
-        """
-        SELECT * FROM reminders
-        WHERE sent_at IS NULL AND canceled = 0 AND due_at <= ?
-          AND retry_count <= ?
-          AND (next_attempt_at IS NULL OR next_attempt_at <= ?)
-        ORDER BY due_at ASC LIMIT ?
-        """,
-        (moment, MAX_SEND_RETRIES, moment, int(limit)),
-    )
-    rows = await cursor.fetchall()
-    await cursor.close()
-    return [_row(row) for row in rows]
+    moment = timeutil.parse_datetime(now) or datetime.now(UTC)
+    lease_until = moment + timedelta(seconds=LEASE_SECONDS)
+    limit = max(1, min(int(limit), 100))
+    claimed_ids: list[int] = []
+    rows_by_id: dict[int, object] = {}
+    last_id = 0
+    async with db.transaction() as conn:
+        while len(claimed_ids) < limit:
+            cursor = await conn.execute(
+                """
+                SELECT * FROM reminders
+                WHERE sent_at IS NULL AND canceled = 0
+                  AND retry_count <= ?
+                  AND (next_attempt_at IS NULL OR next_attempt_at <= ?)
+                  AND id > ?
+                ORDER BY id ASC LIMIT 200
+                """,
+                (MAX_SEND_RETRIES, moment.isoformat(), last_id),
+            )
+            rows = await cursor.fetchall()
+            await cursor.close()
+            if not rows:
+                break
+            last_id = int(rows[-1]["id"])
+            for row in rows:
+                item = _row(row)
+                due_at = timeutil.parse_datetime(item.due_at)
+                if due_at is None or due_at > moment:
+                    continue
+                claimed_ids.append(item.id)
+                rows_by_id[item.id] = row
+                if len(claimed_ids) >= limit:
+                    break
+            if len(rows) < 200:
+                break
+        if claimed_ids:
+            placeholders = ",".join("?" for _ in claimed_ids)
+            await conn.execute(
+                f"UPDATE reminders SET next_attempt_at = ? WHERE id IN ({placeholders})",
+                (lease_until.isoformat(), *claimed_ids),
+            )
+    return [_row(rows_by_id[reminder_id]) for reminder_id in claimed_ids]
 
 
 async def mark_sent(db: Database, reminder_id: int, message_id: int | None = None) -> bool:
@@ -198,7 +232,8 @@ async def retry_later(db: Database, reminder_id: int, *, seconds: int = 300) -> 
             )
             return False
         await conn.execute(
-            "UPDATE reminders SET next_attempt_at = ?, retry_count = ? WHERE id = ? AND sent_at IS NULL",
+            "UPDATE reminders SET next_attempt_at = ?, retry_count = ? "
+            "WHERE id = ? AND sent_at IS NULL AND canceled = 0",
             (
                 (datetime.now(UTC) + timedelta(seconds=max(1, int(seconds)))).isoformat(),
                 count + 1,

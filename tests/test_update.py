@@ -34,14 +34,20 @@ class FakeProcess:
     def kill(self) -> None:
         self.killed = True
 
+    async def wait(self) -> int:
+        return self.returncode
 
-def _patch_exec(monkeypatch, process: FakeProcess | Exception, recorded: list[list[str]] | None = None):
+
+def _patch_exec(monkeypatch, process, recorded: list[list[str]] | None = None):
+    """`process` は FakeProcess / Exception / `(args) -> FakeProcess` のいずれか。"""
+
     async def fake_create(*args, **kwargs):
         if recorded is not None:
             recorded.append(list(args))
-        if isinstance(process, Exception):
-            raise process
-        return process
+        chosen = process(list(args)) if callable(process) else process
+        if isinstance(chosen, Exception):
+            raise chosen
+        return chosen
 
     monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_create)
 
@@ -77,22 +83,37 @@ def test_failure_hints_are_actionable():
 
 async def test_git_pull_reports_already_latest(monkeypatch, tmp_path: Path):
     recorded: list[list[str]] = []
-    _patch_exec(monkeypatch, FakeProcess(stdout=ALREADY_LATEST.encode()), recorded)
+
+    def fake(args):
+        if args[1:3] == ["rev-parse", "HEAD"]:
+            return FakeProcess(stdout=b"13b01c3aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n")
+        return FakeProcess(stdout=ALREADY_LATEST.encode())
+
+    _patch_exec(monkeypatch, fake, recorded)
     result = await update_service.git_pull(tmp_path)
     assert result.ok is True
     assert result.already_latest is True
     assert result.updated is False
     assert result.requirements_changed is False
-    assert recorded[0] == ["git", "pull", "--ff-only"]
+    assert ["git", "pull", "--ff-only"] in recorded
 
 
 async def test_git_pull_reports_update_and_requirements(monkeypatch, tmp_path: Path):
-    _patch_exec(monkeypatch, FakeProcess(stdout=UPDATED_WITH_REQUIREMENTS.encode()))
+    hashes = iter(["13b01c3aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "9f8e7d6bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"])
+
+    def fake(args):
+        if args[1:3] == ["rev-parse", "HEAD"]:
+            return FakeProcess(stdout=next(hashes).encode() + b"\n")
+        if args[1:2] == ["diff"]:
+            return FakeProcess(stdout=b"cogs/owner.py\nrequirements.txt\n")
+        return FakeProcess(stdout=UPDATED_WITH_REQUIREMENTS.encode())
+
+    _patch_exec(monkeypatch, fake)
     result = await update_service.git_pull(tmp_path)
     assert result.updated is True
-    assert result.commit_range == "13b01c3..9f8e7d6"
     assert result.requirements_changed is True
-    assert "3 ファイル" in result.summary
+    assert "2 ファイル" in result.summary
+    assert result.changed_files == ["cogs/owner.py", "requirements.txt"]
 
 
 async def test_git_pull_failure_keeps_detail_and_hint(monkeypatch, tmp_path: Path):
