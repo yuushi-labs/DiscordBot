@@ -230,13 +230,26 @@ def _role_draft_problem(
     """
     problems: list[str] = []
     # 管理者/Mod・除外・隔離が同じロールを指さないこと（重なると隔離された本人が
-    # モデレーター／免除者になる）。未変更の項目も含めて下書き全体で判定する。
+    # モデレーター／免除者になる）。実際に変える項目が関わる重なりだけを問題にし、
+    # 保存済みの旧データでプリセットなどの保存を止めない。
     groups = {
         "admin_role_ids": list(draft.get("admin_role_ids") or []),
         "exempt_role_ids": list(draft.get("exempt_role_ids") or []),
         "quarantine_role_id": [draft["quarantine_role_id"]] if draft.get("quarantine_role_id") else [],
     }
-    if problem := overlap_problem(groups):
+    if current is None:
+        changed_roles = set(groups)
+    else:
+        changed_roles = {
+            key
+            for key, values, current_values in (
+                ("admin_role_ids", groups["admin_role_ids"], current.admin_role_ids),
+                ("exempt_role_ids", groups["exempt_role_ids"], current.exempt_role_ids),
+                ("quarantine_role_id", groups["quarantine_role_id"], [current.quarantine_role_id]),
+            )
+            if set(values) != set(current_values)
+        }
+    if changed_roles and (problem := overlap_problem(groups, changed=changed_roles)):
         problems.append(problem)
     for key, allow_dangerous in (
         ("admin_role_ids", True),
@@ -292,7 +305,13 @@ async def _show_dashboard(interaction: discord.Interaction, bot: DiscordBot, ses
     if problem := _role_draft_problem(interaction.guild, draft, interaction.user, current=current):
         await interaction.response.send_message(embed=error_embed("保存できません", problem), ephemeral=True)
         return
-    settings = await _apply_draft(bot, interaction.guild.id, draft)
+    try:
+        # ロールパネル・自動付与との重なり（サービス層の検査）でも保存を止め、
+        # 下書きを残したまま理由を返す（修正してやり直せる）。
+        settings = await _apply_draft(bot, interaction.guild.id, draft)
+    except ValueError as error:
+        await interaction.response.send_message(embed=error_embed("保存できません", str(error)), ephemeral=True)
+        return
     await setup_sessions.delete(bot.db, session.message_id)
     await interaction.response.edit_message(embed=dashboard_embed(settings), view=DashboardView(bot))
 
@@ -728,7 +747,11 @@ class Step4View(discord.ui.View):
         if problem := _role_draft_problem(interaction.guild, draft, interaction.user, current=current):
             await interaction.response.send_message(embed=error_embed("保存できません", problem), ephemeral=True)
             return
-        settings = await _apply_draft(self.bot, interaction.guild.id, draft)
+        try:
+            settings = await _apply_draft(self.bot, interaction.guild.id, draft)
+        except ValueError as error:
+            await interaction.response.send_message(embed=error_embed("保存できません", str(error)), ephemeral=True)
+            return
         await setup_sessions.delete(self.bot.db, session.message_id)
         await interaction.response.edit_message(embed=dashboard_embed(settings), view=DashboardView(self.bot))
 

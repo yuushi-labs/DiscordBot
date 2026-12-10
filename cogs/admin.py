@@ -48,13 +48,37 @@ CONFIRM_KINDS: dict[str, tuple[str, str]] = {
 }
 
 
-def _purge_channel_problem(channel: discord.abc.GuildChannel, member: discord.abc.User | discord.Member) -> str | None:
+def _purge_channel_problem(
+    channel: discord.abc.GuildChannel,
+    member: discord.abc.User | discord.Member,
+    bot_member: discord.abc.User | discord.Member | None = None,
+) -> str | None:
     """purge 実行時のチャンネル・権限の再検証。
 
     `channel_usable_problem` の引数は `(channel, member)` の順。逆に渡すと常に
     「サーバー内のテキストチャンネルでのみ行えます」になり、ボタンが動かなくなる。
+
+    Bot 側の権限も見る。`read_message_history` が無いと Discord は例外ではなく
+    空の履歴を返すため、「0 件削除しました」と成功表示してしまう。
     """
-    return channel_usable_problem(channel, member, permission="manage_messages")
+    if problem := channel_usable_problem(channel, member, permission="manage_messages"):
+        return problem
+    if bot_member is not None and isinstance(channel, discord.TextChannel):
+        permissions = channel.permissions_for(bot_member)
+        missing = [
+            label
+            for name, label in (
+                ("read_message_history", "メッセージ履歴を読む"),
+                ("manage_messages", "メッセージの管理"),
+            )
+            if not getattr(permissions, name, False)
+        ]
+        if missing:
+            return (
+                f"Bot に {channel.mention} の「{'」「'.join(missing)}」権限がありません。"
+                "チャンネルの権限を修正してから、もう一度「削除を実行」を押してください。"
+            )
+    return None
 
 
 def _confirm_description(kind: str, payload: dict) -> str:
@@ -473,7 +497,7 @@ class PurgeConfirmView(discord.ui.View):
                 self.bot, interaction, error_embed("削除できませんでした", "対象チャンネルが見つかりません。")
             )
             return
-        if problem := _purge_channel_problem(channel, interaction.user):
+        if problem := _purge_channel_problem(channel, interaction.user, interaction.guild.me):
             await _fail(
                 self.bot,
                 interaction,

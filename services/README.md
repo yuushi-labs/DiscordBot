@@ -53,7 +53,7 @@
 | `services/view_state.py` | 永続 View の状態（`message.id` キー、種別＋JSON） | `view_states` | `cogs/admin.py` / `cogs/antiraid.py` | 確認 Button・検知ログ・パニックパネル |
 | `services/backup.py` | サーバー構成スナップショットの保存・取得 | `backups` | `cogs/admin.py` / `cogs/setup.py` / Web | ペイロードは Cog 側で組み立てる |
 | `services/role_validation.py` | Bot スナップショット（辞書）からロール・チャンネル設定を検証（実在・`@everyone`・`managed`・危険権限・Bot 階層・テキスト/アナウンス）。ロール系設定の認可判定と、役割の違うロールの重なり判定 — 純粋関数 | なし | `web/` / `cogs/setup.py`（`services/tuning.py` の危険権限リストを共有） | Discord 非依存。判定に必要な項目が欠けたスナップショットは fail-closed（設定を拒否） |
-| `services/role_conflicts.py` | 管理者/Mod・除外・隔離ロールと、自動付与（welcome）・ロールパネルのロールの重なりを調べる | `guild_settings` / `welcome_settings` / `rolepanel_panels`（読取） | `services/guild_settings.py` / `services/welcome.py` / `services/rolepanel.py` | 誰でも取れるロールが Bot 内特権（管理者/除外/隔離）と重なるのを保存時に拒否する |
+| `services/role_conflicts.py` | 予約ロール（管理者/Mod・除外・隔離）と配布ロール（自動付与・ロールパネル）の重なりを調べる | `guild_settings` / `welcome_settings` / `rolepanel_panels`（読取） | `services/guild_settings.py` / `services/welcome.py` / `services/rolepanel.py` | 誰でも取れるロールが Bot 内特権と重なるのを保存時に拒否する（自動付与とパネルの共有・管理者/Mod と除外の重なりは許可） |
 | `services/timeutil.py` | ISO 8601 日時の解釈・UTC 正規化・期限比較・秒数のクランプ — 純粋関数 | なし | `services/polls.py` / `services/giveaway.py` / `services/reminders.py` | Discord 非依存。`+09:00` などの表記揺れでも期限判定を誤らない |
 | `services/search.py` | LIKE 検索のワイルドカード（`%` `_`）を無効化するパターン生成 — 純粋関数 | なし | `services/detections.py` / `services/moderation.py` / `services/dashboard.py` | SQL 側は `LIKE ? ESCAPE '\\'` |
 | `services/duration.py` | 期間文字列（`10m` / `2h` / `1d` / `1h30m`）の解析と日本語表示 — 純粋関数 | なし | `cogs/reminders.py` / `cogs/giveaway.py` / Web | Discord 非依存 |

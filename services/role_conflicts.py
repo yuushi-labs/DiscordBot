@@ -93,4 +93,4 @@ async def conflict_problem(db: Database, guild_id: int, group: str, role_ids: li
         return None
     groups = await current_role_groups(db, guild_id)
     groups[group] = list(role_ids)
-    return overlap_problem(groups)
+    return overlap_problem(groups, changed={group})

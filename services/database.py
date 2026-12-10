@@ -397,7 +397,11 @@ class Database:
         # （モジュールごとの asyncio.Lock では、別サービスが同じ接続で BEGIN / commit できてしまう）
         self._write_lock = asyncio.Lock()
         # トランザクションを開いている実行文脈（transaction() のネスト・子タスクを検出）。
-        self._tx_context: ContextVar[asyncio.Task[Any] | None] = ContextVar(f"database-tx-{id(self)}", default=None)
+        # 値そのものではなく「今も開いているトランザクション」の印を共有し、終了時に
+        # 印を無効化する。そうしないと、ブロック内で作って終了後に動く子タスクが
+        # 引き継いだ文脈のせいで永久に拒否されてしまう。
+        self._tx_context: ContextVar[object | None] = ContextVar(f"database-tx-{id(self)}", default=None)
+        self._active_tx: set[object] = set()
         # このプロセスで実行中の確認メッセージ（`message.id`）。
         # プロセス停止で残った `executing` と、今も動いている処置を区別するために使う。
         self.active_claims: set[int] = set()
@@ -468,8 +472,13 @@ class Database:
                 await conn.execute("DELETE FROM schema_version")
                 await conn.execute("INSERT INTO schema_version (version) VALUES (?)", (version,))
 
+    def _in_transaction(self) -> bool:
+        """今の実行文脈（親・子タスク）が進行中のトランザクションの中にいるか。"""
+        marker = self._tx_context.get()
+        return marker is not None and marker in self._active_tx
+
     async def schema_version(self) -> int:
-        if self._tx_context.get() is not None:
+        if self._in_transaction():
             raise RuntimeError(_locked_by_caller("schema_version"))
         async with self._write_lock:
             await self.conn.execute("CREATE TABLE IF NOT EXISTS schema_version (version INTEGER NOT NULL)")
@@ -482,7 +491,7 @@ class Database:
         """PRAGMA の値を文字列で返す（テスト・診断用）。"""
         if name not in _ALLOWED_PRAGMAS:
             raise ValueError(f"参照できない PRAGMA です: {name}")
-        if self._tx_context.get() is not None:
+        if self._in_transaction():
             raise RuntimeError(_locked_by_caller("pragma"))
         async with self._write_lock:
             cursor = await self.conn.execute(f"PRAGMA {name};")  # noqa: S608 - 許可制の名前のみ
@@ -498,7 +507,7 @@ class Database:
         """
         target = Path(target)
         target.parent.mkdir(parents=True, exist_ok=True)
-        if self._tx_context.get() is not None:
+        if self._in_transaction():
             raise RuntimeError(_locked_by_caller("backup_to"))
         async with self._write_lock:
             await self.conn.execute("VACUUM INTO ?", (str(target),))
@@ -524,8 +533,7 @@ class Database:
         注意: このブロック内で commit() するサービス関数を呼ぶと、その書き込みは
         ロールバックできない。トランザクション内では commit しない生 SQL だけを使う。
         """
-        task = asyncio.current_task()
-        if self._tx_context.get() is not None:
+        if self._in_transaction():
             # 同じタスクのネストも、親のトランザクション中の子タスクもここで止める。
             raise RuntimeError(
                 "transaction() を同じ実行文脈でネストできません（write() も同様）。"
@@ -533,7 +541,9 @@ class Database:
             )
         async with self._write_lock:
             conn = self.conn
-            token = self._tx_context.set(task)
+            marker = object()
+            self._active_tx.add(marker)
+            token = self._tx_context.set(marker)
             try:
                 # `BEGIN` の待機中にキャンセルされると、aiosqlite はキューにある BEGIN を
                 # 実行してしまうことがある。開始からロールバックまでを try に入れる。
@@ -551,6 +561,7 @@ class Database:
                         await conn.rollback()
                     raise
             finally:
+                self._active_tx.discard(marker)
                 self._tx_context.reset(token)
 
     async def write(self, sql: str, parameters: Sequence[Any] = ()) -> int:

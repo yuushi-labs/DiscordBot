@@ -432,12 +432,22 @@ async def test_unrelated_setting_save_is_not_blocked_by_legacy_overlap(db: Datab
 
 
 def test_setup_draft_rejects_overlapping_roles():
+    """隔離ロールを管理者/Mod ロールと重ねられない（変えた項目が関わる重なり）。"""
     from cogs.setup import _role_draft_problem
 
-    draft = {"admin_role_ids": [1], "exempt_role_ids": [1], "quarantine_role_id": None}
-    current = GuildSettings(guild_id=1, admin_role_ids=[1], exempt_role_ids=[1])
-    problem = _role_draft_problem(MagicMock(), draft, _member(50), current=current)
+    draft = {"admin_role_ids": [50], "exempt_role_ids": [], "quarantine_role_id": 50}
+    current = GuildSettings(guild_id=1, admin_role_ids=[50])
+    problem = _role_draft_problem(_guild(role=_discord_role(id=50)), draft, _member(50), current=current)
     assert problem is not None and "両方に指定" in problem
+
+
+def test_setup_draft_allows_unchanged_legacy_overlap():
+    """保存済みの重なりを直さずにプリセットだけ変える操作は止めない。"""
+    from cogs.setup import _role_draft_problem
+
+    draft = {"admin_role_ids": [50], "exempt_role_ids": [], "quarantine_role_id": 50}
+    current = GuildSettings(guild_id=1, admin_role_ids=[50], quarantine_role_id=50)
+    assert _role_draft_problem(_guild(role=_discord_role(id=50)), draft, _member(50), current=current) is None
 
 
 # --------------------------------------------------------------------------- #
@@ -712,3 +722,87 @@ async def test_warn_cannot_target_self(bot, db: Database):
     ctx.send.assert_awaited()
     assert "警告できません" in ctx.send.await_args.kwargs["embed"].title
     assert await moderation.history_for_user(db, 1, 5) == []
+
+
+# --------------------------------------------------------------------------- #
+# 追加の指摘（CodeRabbit 再レビュー）
+# --------------------------------------------------------------------------- #
+def test_purge_checks_bot_read_message_history(monkeypatch):
+    """Bot に履歴閲覧権限が無いと「0 件削除」で成功表示してしまうため、事前に止める。"""
+    import cogs.admin as admin
+
+    monkeypatch.setattr(admin, "channel_usable_problem", lambda *args, **kwargs: None)
+    channel = MagicMock(spec=discord.TextChannel)
+    channel.mention = "#general"
+    channel.permissions_for.return_value = SimpleNamespace(read_message_history=False, manage_messages=True)
+    problem = admin._purge_channel_problem(channel, _member(10), _member(50))
+    assert problem is not None and "メッセージ履歴を読む" in problem
+
+    channel.permissions_for.return_value = SimpleNamespace(read_message_history=True, manage_messages=True)
+    assert admin._purge_channel_problem(channel, _member(10), _member(50)) is None
+
+
+async def test_apply_action_reports_timeout_when_quarantine_is_unusable(bot, db):
+    """隔離ロールが管理者ロールと重なる旧設定では、実際の処置（timeout）を返す。"""
+    from services import heat
+
+    cog = bot.get_cog("AntiRaid")
+    message = MagicMock()
+    message.delete = AsyncMock()
+    message.id = 55
+    message.guild.id = 1
+    message.channel.send = AsyncMock()
+    member = MagicMock(spec=discord.Member)
+    member.id = 77
+    member.mention = "<@77>"
+    member.guild = SimpleNamespace(id=1, name="テストサーバー")
+    member.send = AsyncMock()
+    member.timeout = AsyncMock()
+    settings = GuildSettings(guild_id=1, admin_role_ids=[50], quarantine_role_id=50)
+    assert await cog._apply_action(message, member, settings, heat.Stage.QUARANTINE) == "timeout"
+    member.timeout.assert_awaited()
+    member.add_roles.assert_not_awaited()
+    history = await moderation.history_for_user(db, 1, 77)
+    assert history and history[0].action == moderation.ACTION_TIMEOUT
+
+
+async def test_child_task_can_write_after_parent_transaction_ends(db):
+    """親のトランザクション中に作った子タスクでも、コミット後は書き込める。"""
+    ready = asyncio.Event()
+
+    async def child() -> int:
+        await ready.wait()
+        return await db.write("INSERT INTO app_meta (key, value, updated_at) VALUES ('child', '1', 'now')")
+
+    async with db.transaction():
+        task = asyncio.create_task(child())
+        await asyncio.sleep(0)
+        assert not task.done()
+    ready.set()
+    assert await asyncio.wait_for(task, timeout=2) == 1
+
+
+async def test_panel_creation_conflict_check_is_transactional(db):
+    """重なり検査とパネル保存が同じトランザクションで行われる（保存後に齟齬が残らない）。"""
+    await guild_settings.update_settings(db, 1, admin_role_ids=[50])
+    with pytest.raises(ValueError, match="両方に指定"):
+        await rolepanel.create_panel(db, message_id=333, guild_id=1, channel_id=2, title="パネル", role_ids=[50])
+    # 失敗した保存は残らない。
+    assert await rolepanel.get_panel(db, 333) is None
+
+
+async def test_auto_and_panel_may_share_a_normal_role(db):
+    """入室時に付けて、パネルで外せる普通のロールは許可する（予約ロールだけが対象）。"""
+    await welcome.update_settings(db, 1, auto_role_ids=[50])
+    panel = await rolepanel.create_panel(db, message_id=444, guild_id=1, channel_id=2, title="パネル", role_ids=[50])
+    assert panel.role_ids == [50]
+
+
+async def test_unchanged_admin_role_does_not_block_preset_save(db):
+    """管理者/隔離が同じ旧データでも、ロールを変えずにプリセットだけ保存できる。"""
+    await db.write(
+        "INSERT INTO guild_settings (guild_id, preset, admin_role_ids, quarantine_role_id, updated_at)"
+        " VALUES (1, 'standard', '[50]', 50, 'now')"
+    )
+    updated = await guild_settings.update_settings(db, 1, preset="strict", admin_role_ids=[50])
+    assert updated.preset == "strict"

@@ -1111,9 +1111,10 @@ def create_app(
                     "自動付与ロールの変更と、自動付与を有効にすることは管理者（Administrator）だけが行えます。"
                 )
             if enabling and auto_roles:
-                # 既存設定を有効化するときも、今のロールが付与可能か検証し直す。
+                # 有効化するときは、送信された（変更後の）ロールで付与可能か検証し直す。
+                # 未指定なら既存ロールの再検証になる。
                 role_validation.validate_welcome_fields(
-                    bot_bridge.find_guild(guild_id), {"auto_role_ids": list(current.auto_role_ids)}
+                    bot_bridge.find_guild(guild_id), {"auto_role_ids": list(auto_roles)}
                 )
             await welcome.update_settings(
                 database,
@@ -1423,9 +1424,10 @@ def create_app(
                     detail="自動付与ロールの変更と、自動付与を有効にすることは管理者（Administrator）だけが行えます。",
                 )
             if enabling and auto_roles:
-                # 既存設定を有効化するときも、今のロールが付与可能か検証し直す。
+                # 有効化するときは、送信された（変更後の）ロールで付与可能か検証し直す。
+                # 未指定なら既存ロールの再検証になる。
                 role_validation.validate_welcome_fields(
-                    bot_bridge.find_guild(guild_id), {"auto_role_ids": list(current.auto_role_ids)}
+                    bot_bridge.find_guild(guild_id), {"auto_role_ids": list(auto_roles)}
                 )
             role_validation.validate_welcome_fields(bot_bridge.find_guild(guild_id), fields, current=current)
             updated = await welcome.update_settings(

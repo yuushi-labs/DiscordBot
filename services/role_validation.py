@@ -163,28 +163,53 @@ ROLE_GROUP_LABELS: dict[str, str] = {
     "panel_role_ids": "ロールパネルのロール",
 }
 
+# 保存時に重なりを禁止する組み合わせ。
+# - 予約ロール（管理者/Mod・除外・隔離）と配布ロール（自動付与・パネル）
+# - 隔離ロールと管理者/Mod・除外（隔離された本人が特権・免除を持つ）
+# 管理者/Mod と除外の重なり、自動付与とパネルの重なり（入室時に付与し、
+# パネルで外せる普通のロール）は正当な使い方なので許可する。
+_RESERVED_GROUPS: tuple[str, ...] = ("admin_role_ids", "exempt_role_ids", "quarantine_role_id")
+_DISTRIBUTED_GROUPS: tuple[str, ...] = ("auto_role_ids", "panel_role_ids")
 
-def overlap_problem(groups: dict[str, list[int]]) -> str | None:
-    """同じロールが複数の役割に指定されていないか（指定されていれば理由を返す）。
 
-    - 管理者/Mod・除外・隔離は、誰でも取れる自動付与・パネルロールと重ならないこと
-      （パネルロールを管理者ロールに指定すると利用者全員が Bot 内モデレーターになる）。
-    - 隔離ロールが管理者/Mod・除外と同一だと、隔離された本人がモデレーター／免除者になる。
+def _group_ids(groups: dict[str, list[int]], key: str) -> set[int]:
+    values: set[int] = set()
+    for role_id in groups.get(key) or []:
+        try:
+            values.add(int(role_id))
+        except (TypeError, ValueError):
+            continue
+    return values
+
+
+def _conflicting_roles(groups: dict[str, list[int]]) -> list[tuple[int, str, str]]:
+    """重なっている `(role_id, 左の項目, 右の項目)` を決まった順で返す。"""
+    ids = {key: _group_ids(groups, key) for key in (*_RESERVED_GROUPS, *_DISTRIBUTED_GROUPS)}
+    found: list[tuple[int, str, str]] = []
+    for left in _RESERVED_GROUPS:
+        for right in _DISTRIBUTED_GROUPS:
+            found.extend((role_id, left, right) for role_id in sorted(ids[left] & ids[right]))
+    quarantine = ids["quarantine_role_id"]
+    for right in ("admin_role_ids", "exempt_role_ids"):
+        found.extend((role_id, "quarantine_role_id", right) for role_id in sorted(quarantine & ids[right]))
+    return found
+
+
+def overlap_problem(groups: dict[str, list[int]], *, changed: set[str] | None = None) -> str | None:
+    """同じロールが「予約ロール」と「配布ロール」の両方にないか（あれば理由を返す）。
+
+    パネルロールを管理者ロールに指定すると利用者全員が Bot 内モデレーターになり、
+    隔離ロールが管理者/除外と同一だと隔離された本人がモデレーター／免除者になる。
+    `changed` を渡すと、その項目が関わる重なりだけを問題にする（未変更の旧データで
+    無関係な設定の保存を止めないため）。
     """
-    seen: dict[int, str] = {}
-    for key, ids in groups.items():
-        label = ROLE_GROUP_LABELS.get(key, key)
-        for role_id in ids or []:
-            try:
-                value = int(role_id)
-            except (TypeError, ValueError):
-                continue
-            if value in seen:
-                return (
-                    f"同じロール（ID `{value}`）を「{seen[value]}」と「{label}」の両方に指定できません。"
-                    "片方の設定から外してください。"
-                )
-            seen[value] = label
+    for role_id, left, right in _conflicting_roles(groups):
+        if changed is not None and left not in changed and right not in changed:
+            continue
+        return (
+            f"同じロール（ID `{role_id}`）を「{ROLE_GROUP_LABELS[left]}」と「{ROLE_GROUP_LABELS[right]}」の"
+            "両方に指定できません。片方の設定から外してください。"
+        )
     return None
 
 
@@ -250,7 +275,7 @@ def validate_role_and_channel_fields(
                 )
             ),
         }
-        if problem := overlap_problem(groups):
+        if problem := overlap_problem(groups, changed=set(fields)):
             raise RoleValidationError(problem)
     if (
         "log_channel_id" in fields

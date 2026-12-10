@@ -125,33 +125,35 @@ async def create_panel(
         role_ids=normalize_role_ids(role_ids),
         created_at=_now(),
     )
-    # 誰でも押せるパネルに、管理者/Mod・除外・隔離ロールを混ぜない。
-    if problem := await role_conflicts.conflict_problem(db, panel.guild_id, "panel_role_ids", panel.role_ids):
-        raise ValueError(problem)
-    await db.write(
-        """
-        INSERT INTO rolepanel_panels
-            (message_id, guild_id, channel_id, title, description, mode, role_ids, created_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-        ON CONFLICT(message_id) DO UPDATE SET
-            guild_id = excluded.guild_id,
-            channel_id = excluded.channel_id,
-            title = excluded.title,
-            description = excluded.description,
-            mode = excluded.mode,
-            role_ids = excluded.role_ids
-        """,
-        (
-            panel.message_id,
-            panel.guild_id,
-            panel.channel_id,
-            panel.title,
-            panel.description,
-            panel.mode,
-            json.dumps(panel.role_ids),
-            panel.created_at,
-        ),
-    )
+    async with db.transaction() as conn:
+        # 誰でも押せるパネルに、管理者/Mod・除外・隔離ロールを混ぜない。
+        # 検査と保存の間に settings 側の保存が割り込まないよう、同じトランザクションで行う。
+        if problem := await role_conflicts.conflict_problem(db, panel.guild_id, "panel_role_ids", panel.role_ids):
+            raise ValueError(problem)
+        await conn.execute(
+            """
+            INSERT INTO rolepanel_panels
+                (message_id, guild_id, channel_id, title, description, mode, role_ids, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(message_id) DO UPDATE SET
+                guild_id = excluded.guild_id,
+                channel_id = excluded.channel_id,
+                title = excluded.title,
+                description = excluded.description,
+                mode = excluded.mode,
+                role_ids = excluded.role_ids
+            """,
+            (
+                panel.message_id,
+                panel.guild_id,
+                panel.channel_id,
+                panel.title,
+                panel.description,
+                panel.mode,
+                json.dumps(panel.role_ids),
+                panel.created_at,
+            ),
+        )
     return panel
 
 

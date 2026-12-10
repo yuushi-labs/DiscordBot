@@ -87,7 +87,8 @@ async def test_timeout_continues_even_when_dm_is_blocked(bot, db):
         detail="3 秒以内に 5 件",
     )
 
-    assert applied is True
+    # 成功した実際の処置名（`timeout`）を返す。
+    assert applied == "timeout"
     assert message.deleted is True
     assert len(member.timeouts) == 1
     history = await moderation.history_for_user(db, 99, member.id)
