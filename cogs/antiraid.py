@@ -495,6 +495,12 @@ class AntiRaid(commands.Cog):
         """隔離ロールを付与する。ロールが無い/消えている場合はタイムアウトで代用し、実際の処置を返す。"""
         guild = member.guild
         role_id = settings.quarantine_role_id
+        if role_id and (role_id in settings.admin_role_set or role_id in settings.exempt_role_set):
+            # 設定の重なりが後から生じた場合（旧データ・手動編集）は隔離ロールとして使わない。
+            logger.warning(
+                "隔離ロールが管理者/除外ロールと重なっているため、タイムアウトで代用します: guild=%s", guild.id
+            )
+            role_id = None
         if role_id:
             role = guild.get_role(role_id)
             # 設定後に権限が変わった・Bot より上へ移動した隔離ロールは使わない（付与直前の再検証）。
@@ -531,8 +537,12 @@ class AntiRaid(commands.Cog):
         *,
         rule: str = "",
         detail: str = "",
-    ) -> bool:
-        """段階的処置を実行し、成功したかを返す（成功した処置は履歴にも残す）。"""
+    ) -> str | None:
+        """段階的処置を実行し、実際に行った処置名を返す（失敗は `None`）。
+
+        隔離ロールが使えずタイムアウトで代用した場合は `timeout` を返す
+        （検知記録・通知も実際の処置にそろえる）。成功した処置は履歴にも残す。
+        """
         deleted = True
         try:
             await message.delete()
@@ -544,9 +554,10 @@ class AntiRaid(commands.Cog):
 
         if stage is heat.Stage.DELETE:
             # 削除できなかったのに「削除で処置した」と記録・通知しない。
-            return deleted
+            return "delete" if deleted else None
 
         reason = f"荒らし対策: {_STAGE_LABELS.get(stage, stage)}"
+        action = str(stage)  # 実際の処置名（隔離→タイムアウトの代用で変わる）
         action_key = _STAGE_ACTIONS.get(stage)
         if stage is heat.Stage.TIMEOUT:
             duration_text: str | None = f"{tuning.TIMEOUT_MINUTES}分間"
@@ -581,6 +592,7 @@ class AntiRaid(commands.Cog):
                 applied_kind = await self._quarantine(member, settings)
                 if applied_kind == "timeout":
                     # 隔離ロールが無い/消えている場合は実際の処置（タイムアウト）で記録・通知する。
+                    action = str(heat.Stage.TIMEOUT)
                     action_key = moderation.ACTION_TIMEOUT
                     duration_text = f"{tuning.TIMEOUT_MINUTES}分間"
                     expires_at = moderation.expiry_after(tuning.TIMEOUT_MINUTES * 60)
@@ -590,7 +602,7 @@ class AntiRaid(commands.Cog):
                 await member.ban(reason=reason)
         except discord.HTTPException:
             logger.warning("段階的処置に失敗しました user=%s stage=%s", member.id, stage)
-            return False
+            return None
 
         if stage in _DM_STAGES and stage not in (heat.Stage.KICK, heat.Stage.BAN):
             # タイムアウト・隔離は処置できたことを確かめてから伝える。
@@ -609,7 +621,7 @@ class AntiRaid(commands.Cog):
                 expires_at=expires_at,
                 message_id=message.id,
             )
-        return True
+        return action
 
     # -- アンチスパム -------------------------------------------------------
     @commands.Cog.listener()
@@ -619,7 +631,7 @@ class AntiRaid(commands.Cog):
         if not isinstance(message.author, discord.Member):
             return
         settings = await get_settings(self.bot.db, message.guild.id)
-        exempt = set(settings.exempt_role_ids)
+        exempt = settings.exempt_role_set
         if exempt and any(role.id in exempt for role in message.author.roles):
             return
         if member_is_moderator(message.author, settings):
@@ -667,7 +679,7 @@ class AntiRaid(commands.Cog):
         action = str(stage)
         applied = True
         if not settings.dry_run:
-            applied = await self._apply_action(
+            applied_action = await self._apply_action(
                 message,
                 message.author,
                 settings,
@@ -675,8 +687,9 @@ class AntiRaid(commands.Cog):
                 rule=antispam.combine_rule(signals),
                 detail=" / ".join(signal.detail for signal in signals if signal.detail),
             )
-        if not applied:
-            action = "failed"
+            # 隔離がタイムアウトで代用された場合も、実際の処置で記録・通知する。
+            action = applied_action or "failed"
+            applied = applied_action is not None
 
         detection_id = await detections.record(
             self.bot.db,
@@ -698,7 +711,8 @@ class AntiRaid(commands.Cog):
             message.author,
             rule=antispam.combine_rule(signals),
             total_heat=total_heat,
-            stage=str(stage),
+            # 隔離がタイムアウトで代用された場合は、実際の処置を表示する。
+            stage=action if applied else str(stage),
             dry_run=settings.dry_run,
             detail=" / ".join(signal.detail for signal in signals if signal.detail),
             action_result="" if applied else "処置に失敗しました（未処置）",
@@ -721,7 +735,7 @@ class AntiRaid(commands.Cog):
         if member.bot:
             return
         settings = await get_settings(self.bot.db, member.guild.id)
-        exempt = set(settings.exempt_role_ids)
+        exempt = settings.exempt_role_set
         if exempt and any(role.id in exempt for role in member.roles):
             return
         now = time.monotonic()
@@ -736,7 +750,7 @@ class AntiRaid(commands.Cog):
         if not is_raid and not reasons:
             return
         # 設定取得中に自動ロールが付与された場合も、判定前に除外する。
-        exempt = set(settings.exempt_role_ids)
+        exempt = settings.exempt_role_set
         if exempt and any(role.id in exempt for role in member.roles):
             return
 
@@ -750,6 +764,7 @@ class AntiRaid(commands.Cog):
                 if settings.quarantine_role_id:
                     applied_kind = await self._quarantine(member, settings)
                     if applied_kind == "timeout":
+                        action = "timeout"
                         history_action = moderation.ACTION_TIMEOUT
                         expires_at = moderation.expiry_after(tuning.TIMEOUT_MINUTES * 60)
                     else:
@@ -860,7 +875,7 @@ class AntiRaid(commands.Cog):
         member = guild.get_member(entry.user_id)
         settings = await get_settings(self.bot.db, guild.id)
         if member is not None:
-            exempt = set(settings.exempt_role_ids)
+            exempt = settings.exempt_role_set
             if exempt and any(role.id in exempt for role in member.roles):
                 return
 

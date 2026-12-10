@@ -19,12 +19,14 @@ from cogs.ui import (
     parse_message_id,
     parse_role_ids,
     personal_reply,
+    reserved_role_problem,
     role_assign_problem,
     role_hierarchy_problem,
     role_is_dangerous,
     success_embed,
 )
 from services import rolepanel as rolepanel_service
+from services.guild_settings import get_settings
 
 if TYPE_CHECKING:
     from main import DiscordBot
@@ -161,13 +163,15 @@ class RolePanelView(discord.ui.View):
         add_roles: list[discord.Role] = []
         remove_roles: list[discord.Role] = []
         problems: list[str] = []
+        # パネル作成後に admin/exempt/quarantine へ指定されたロールは配らない（付与直前の再検証）。
+        settings = await get_settings(interaction.client.db, interaction.guild.id)  # type: ignore[attr-defined]
         for role_id in plan.add:
             role = interaction.guild.get_role(role_id)
             if role is None:
                 problems.append(f"`{role_id}`: ロールが削除された可能性があります。")
                 continue
             reason = can_assign(interaction.guild, role)
-            if reason is not None:
+            if reason is not None or (reason := reserved_role_problem(role, settings)):
                 problems.append(f"{role.mention}: {reason}")
             elif role_is_dangerous(role):
                 # パネル作成後に権限が付いた・古い設定が残っている場合の最終防衛。

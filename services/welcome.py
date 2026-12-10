@@ -9,7 +9,7 @@ import json
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 
-from services import dashboard
+from services import dashboard, role_conflicts, tuning
 from services.database import Database
 
 DEFAULT_JOIN_MESSAGE = "**{user}** さん、{server} へようこそ！現在のメンバー数は {count} 人です。"
@@ -152,6 +152,8 @@ def normalize_auto_roles(role_ids: list[int]) -> list[int]:
             value = int(role_id)
         except (TypeError, ValueError) as exc:
             raise ValueError("自動付与ロールの ID は数値で指定してください。") from exc
+        if not 1 <= value <= tuning.MAX_SNOWFLAKE:
+            raise ValueError("自動付与ロールの ID が範囲外です。")
         if value not in unique:
             unique.append(value)
     if len(unique) > MAX_AUTO_ROLES:
@@ -248,6 +250,11 @@ async def update_settings(
                 values[key] = validate_message(value, field_name="メッセージ")  # type: ignore[arg-type]
             elif key == "auto_role_ids":
                 values[key] = normalize_auto_roles(value)  # type: ignore[arg-type]
+                # 管理者/Mod・除外・隔離ロールを参加者全員に配らない（誰でも特権を取れる経路を塞ぐ）。
+                if values[key] and (
+                    problem := await role_conflicts.conflict_problem(db, guild_id, "auto_role_ids", values[key])
+                ):
+                    raise ValueError(problem)
             elif key == "channel_id":
                 values[key] = strict_optional_id(value, field_name="通知チャンネル")
             elif key == "enabled":

@@ -92,17 +92,31 @@ QUARANTINE_DENY_PERMISSIONS: Final[tuple[str, ...]] = (
 # パネル・自動ロール・隔離ロールなどで「利用者に付与させない」権限。
 # これらを持つロールを付与できる経路（ロールパネル・welcome・setup・Web）は、
 # 実行者が管理者であっても対象を実行者より下に限定し、自己付与の経路からは外す。
+# サーバー全体への影響・他メンバーへの操作・秘匿情報の閲覧ができる権限を列挙する。
+# 新しい Discord 権限が増えたら、付与経路を増やす前にここへ追加すること。
+#
+# 注意: チャンネル権限の上書き（非公開チャンネルの閲覧など）はここでは判定できない。
+# 付与するロールはこの一覧で足切りしたうえで、実行者より下・Bot より下に限定する。
 DANGEROUS_ROLE_PERMISSIONS: Final[tuple[str, ...]] = (
     "administrator",
     "manage_guild",
     "manage_roles",
     "manage_channels",
     "manage_webhooks",
-    "ban_members",
-    "kick_members",
-    "moderate_members",
-    "mention_everyone",
+    "manage_messages",
+    "manage_nicknames",
     "manage_threads",
+    "manage_expressions",
+    "manage_events",
+    "view_audit_log",
+    "create_instant_invite",
+    "kick_members",
+    "ban_members",
+    "moderate_members",
+    "mute_members",
+    "deafen_members",
+    "move_members",
+    "mention_everyone",
 )
 
 # --- 入力の上限 --------------------------------------------------------------

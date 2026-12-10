@@ -18,12 +18,14 @@ from cogs.ui import (
     member_has_permission,
     parse_role_ids,
     personal_reply,
+    reserved_role_problem,
     role_assign_problem,
     role_hierarchy_problem,
     role_is_dangerous,
     success_embed,
 )
 from services import welcome as welcome_service
+from services.guild_settings import get_settings as get_guild_settings
 
 if TYPE_CHECKING:
     from main import DiscordBot
@@ -415,8 +417,15 @@ class Welcome(commands.Cog):
         if not settings.enabled:
             return
 
+        guild_settings = None
         if joined and settings.auto_role_ids:
-            for role_id in settings.auto_role_ids:
+            # 管理者/Mod・除外・隔離ロールに指定されていないかを、付与の直前に確認する。
+            try:
+                guild_settings = await get_guild_settings(self.bot.db, guild.id)
+            except Exception:
+                # 判定できないときは付与しない（fail-closed）。通知・メッセージは続ける。
+                logger.exception("ギルド設定を取得できないため、自動ロールの付与を見送ります guild=%s", guild.id)
+            for role_id in settings.auto_role_ids if guild_settings is not None else []:
                 role = guild.get_role(role_id)
                 if role is None:
                     continue
@@ -428,6 +437,14 @@ class Welcome(commands.Cog):
                     continue
                 if role_is_dangerous(role):
                     logger.warning("危険な権限を持つ自動ロールをスキップしました: guild=%s role=%s", guild.id, role_id)
+                    continue
+                if guild_settings is not None and reserved_role_problem(role, guild_settings):
+                    # パネル同様、設定後に管理者/除外/隔離ロールへ変わった場合は配らない。
+                    logger.warning(
+                        "管理者/除外/隔離ロールを自動付与しないためスキップしました: guild=%s role=%s",
+                        guild.id,
+                        role_id,
+                    )
                     continue
                 try:
                     await member.add_roles(role, reason="自動付与ロール（ウェルカム設定）")

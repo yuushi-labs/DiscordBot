@@ -48,6 +48,39 @@ CONFIRM_KINDS: dict[str, tuple[str, str]] = {
 }
 
 
+def _purge_channel_problem(
+    channel: discord.abc.GuildChannel,
+    member: discord.abc.User | discord.Member,
+    bot_member: discord.abc.User | discord.Member | None = None,
+) -> str | None:
+    """purge 実行時のチャンネル・権限の再検証。
+
+    `channel_usable_problem` の引数は `(channel, member)` の順。逆に渡すと常に
+    「サーバー内のテキストチャンネルでのみ行えます」になり、ボタンが動かなくなる。
+
+    Bot 側の権限も見る。`read_message_history` が無いと Discord は例外ではなく
+    空の履歴を返すため、「0 件削除しました」と成功表示してしまう。
+    """
+    if problem := channel_usable_problem(channel, member, permission="manage_messages"):
+        return problem
+    if bot_member is not None and isinstance(channel, discord.TextChannel):
+        permissions = channel.permissions_for(bot_member)
+        missing = [
+            label
+            for name, label in (
+                ("read_message_history", "メッセージ履歴を読む"),
+                ("manage_messages", "メッセージの管理"),
+            )
+            if not getattr(permissions, name, False)
+        ]
+        if missing:
+            return (
+                f"Bot に {channel.mention} の「{'」「'.join(missing)}」権限がありません。"
+                "チャンネルの権限を修正してから、もう一度「削除を実行」を押してください。"
+            )
+    return None
+
+
 def _confirm_description(kind: str, payload: dict) -> str:
     reason = display_reason(payload.get("reason"))
     if kind == "purge_confirm":
@@ -464,7 +497,7 @@ class PurgeConfirmView(discord.ui.View):
                 self.bot, interaction, error_embed("削除できませんでした", "対象チャンネルが見つかりません。")
             )
             return
-        if problem := channel_usable_problem(interaction.user, channel, permission="manage_messages"):
+        if problem := _purge_channel_problem(channel, interaction.user, interaction.guild.me):
             await _fail(
                 self.bot,
                 interaction,
@@ -690,6 +723,15 @@ class Admin(commands.Cog):
         reason: str | None = None,
     ) -> None:
         await ctx.defer()
+        # 警告は履歴に残り、AntiRaid の BAN 前提（enforced_actions）の材料にもなる。
+        # 自分より上位の管理者・オーナー・自分自身に記録できないよう、他の処置と同じ階層を要求する。
+        me = ctx.guild.me
+        if me is not None and member.top_role >= me.top_role:
+            await ctx.send(embed=error_embed("警告できません", "対象のロールが Bot 以上に高いため記録できません。"))
+            return
+        if problem := member_outranks(ctx.author, member):
+            await ctx.send(embed=error_embed("警告できません", problem))
+            return
         reason_text = store_reason(reason)
         saved = await _record_punishment(
             self.bot,
