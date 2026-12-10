@@ -9,9 +9,10 @@ from __future__ import annotations
 import json
 import random
 from dataclasses import dataclass, field
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime
 
-from services.database import Database
+from services import timeutil
+from services.database import Database, clamp_limit
 
 MAX_WINNERS = 20
 MAX_PRIZE = 200
@@ -32,8 +33,8 @@ class Giveaway:
     winner_ids: list[int] = field(default_factory=list)
 
     @property
-    def ends_datetime(self) -> datetime:
-        return datetime.fromisoformat(self.ends_at)
+    def ends_datetime(self) -> datetime | None:
+        return timeutil.parse_datetime(self.ends_at)
 
 
 def _now() -> str:
@@ -42,10 +43,10 @@ def _now() -> str:
 
 def _is_expired(giveaway: Giveaway, *, now: datetime | None = None) -> bool:
     """締切時刻を過ぎているか（自動締切の実行前でも参加・取り消しを止める）。"""
-    try:
-        return giveaway.ends_datetime <= (now or datetime.now(UTC))
-    except ValueError:
+    ends = timeutil.parse_datetime(giveaway.ends_at)
+    if ends is None:
         return False
+    return ends <= (timeutil.parse_datetime(now) or datetime.now(UTC))
 
 
 def _parse_ids(raw: str | None) -> list[int]:
@@ -111,7 +112,7 @@ async def create(
 ) -> Giveaway:
     if seconds <= 0:
         raise ValueError("締切は 1 秒以上後にしてください。")
-    ends_at = ((now or datetime.now(UTC)) + timedelta(seconds=seconds)).isoformat()
+    ends_at = timeutil.iso_after(timeutil.clamp_seconds(seconds), now=now)
     giveaway = Giveaway(
         message_id=int(message_id),
         guild_id=int(guild_id),
@@ -128,11 +129,7 @@ async def create(
         INSERT INTO giveaways
             (message_id, guild_id, channel_id, host_id, prize, winners, ends_at, ended, created_at, required_role_id)
         VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, ?)
-        ON CONFLICT(message_id) DO UPDATE SET
-            prize = excluded.prize,
-            winners = excluded.winners,
-            ends_at = excluded.ends_at,
-            required_role_id = excluded.required_role_id
+        ON CONFLICT(message_id) DO NOTHING
         """,
         (
             giveaway.message_id,
@@ -146,7 +143,9 @@ async def create(
             giveaway.required_role_id,
         ),
     )
-    return giveaway
+    # 同じメッセージ ID での再作成は、終了状態・参加者・当選者を転がさない（DB を正とする）。
+    stored = await get(db, giveaway.message_id)
+    return stored or giveaway
 
 
 async def get(db: Database, message_id: int) -> Giveaway | None:
@@ -214,7 +213,7 @@ async def list_recent(db: Database, guild_id: int, *, limit: int = 10) -> list[G
     """ギルドの抽選を新しい順に返す。"""
     cursor = await db.conn.execute(
         "SELECT * FROM giveaways WHERE guild_id = ? ORDER BY created_at DESC LIMIT ?",
-        (int(guild_id), int(limit)),
+        (int(guild_id), clamp_limit(limit, default=10, maximum=100)),
     )
     rows = await cursor.fetchall()
     await cursor.close()
@@ -222,14 +221,20 @@ async def list_recent(db: Database, guild_id: int, *, limit: int = 10) -> list[G
 
 
 async def due(db: Database, *, now: datetime | None = None, limit: int = 10) -> list[Giveaway]:
-    moment = (now or datetime.now(UTC)).isoformat()
+    moment = timeutil.parse_datetime(now) or datetime.now(UTC)
     cursor = await db.conn.execute(
-        "SELECT * FROM giveaways WHERE ended = 0 AND ends_at <= ? ORDER BY ends_at ASC LIMIT ?",
-        (moment, int(limit)),
+        "SELECT * FROM giveaways WHERE ended = 0 ORDER BY ends_at ASC LIMIT ?",
+        (max(1, min(int(limit) * 20, 500)),),
     )
     rows = await cursor.fetchall()
     await cursor.close()
-    return [_row(row) for row in rows]
+    items: list[Giveaway] = []
+    for row in rows:
+        item = _row(row)
+        ends = timeutil.parse_datetime(item.ends_at)
+        if ends is not None and ends <= moment:
+            items.append(item)
+    return items[: max(1, min(int(limit), 200))]
 
 
 async def finish_and_pick(
@@ -326,8 +331,11 @@ async def update(
         if extend_seconds is not None:
             if extend_seconds <= 0:
                 raise ValueError("延長は 1 秒以上で指定してください。")
-            base = max(giveaway.ends_datetime, now or datetime.now(UTC))
-            ends_at = (base + timedelta(seconds=extend_seconds)).isoformat()
+            base = max(
+                timeutil.parse_datetime(giveaway.ends_at) or (timeutil.parse_datetime(now) or datetime.now(UTC)),
+                timeutil.parse_datetime(now) or datetime.now(UTC),
+            )
+            ends_at = timeutil.iso_after(timeutil.clamp_seconds(extend_seconds), now=base)
         await conn.execute(
             "UPDATE giveaways SET prize = ?, winners = ?, ends_at = ? WHERE message_id = ?",
             (new_prize, new_winners, ends_at, int(message_id)),
@@ -373,9 +381,12 @@ async def reroll(
 
 
 def pick_winners(candidates: list[int], count: int, *, rng: random.Random | None = None) -> list[int]:
-    """重複なしで当選者を選ぶ（参加者より当選人数が多い場合は全員）。"""
+    """重複なしで当選者を選ぶ（参加者より当選人数が多い場合は全員）。
+
+    抽選の公平性のため、既定は暗号論的乱数（`SystemRandom`）を使う。
+    """
     unique = list(dict.fromkeys(int(user_id) for user_id in candidates))
     winners = min(max(0, int(count)), len(unique))
     if winners == 0:
         return []
-    return (rng or random.Random()).sample(unique, winners)
+    return (rng or random.SystemRandom()).sample(unique, winners)

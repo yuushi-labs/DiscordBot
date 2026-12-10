@@ -9,9 +9,10 @@ import discord
 from discord import app_commands
 from discord.ext import commands
 
-from cogs.ui import ensure_action, error_embed, info_embed, personal_reply, success_embed
+from cogs.ui import ensure_action, error_embed, info_embed, parse_message_id, personal_reply, success_embed
 from services import tools as tools_service
 from services import view_state
+from services.database import Database
 
 if TYPE_CHECKING:
     from main import DiscordBot
@@ -33,6 +34,21 @@ def _can_manage(channel: discord.TextChannel, member: discord.abc.User | discord
         return False
     permissions = channel.permissions_for(member)
     return permissions.view_channel and permissions.manage_messages
+
+
+async def _editable_message(db: Database, channel_id: int, message_id: int) -> tuple[bool, str]:
+    """`/embed edit` で編集してよいメッセージかを判定する。
+
+    `/embed` で投稿したメッセージ（`tools_embed_post`）か、どの機能にも使われていない
+    メッセージだけを許可する。確認ボタン・パネル・チケット案内・抽選などの表示を
+    書き換えて、別のモデレーターをだます（対象のすり替え）のを防ぐ。
+    """
+    state = await view_state.get(db, message_id)
+    if state is None:
+        return True, ""
+    if state.kind == "tools_embed_post" and int(state.payload.get("channel_id") or 0) in (0, int(channel_id)):
+        return True, ""
+    return False, "このメッセージは Bot の確認・パネルなどに使われているため、`/embed` では編集できません。"
 
 
 class EmbedModal(discord.ui.Modal, title="Embed を作成"):
@@ -95,13 +111,21 @@ class EmbedModal(discord.ui.Modal, title="Embed を作成"):
         if content.footer:
             embed.set_footer(text=content.footer)
         try:
-            await self.target_channel.send(embed=embed, allowed_mentions=discord.AllowedMentions.none())
+            sent = await self.target_channel.send(embed=embed, allowed_mentions=discord.AllowedMentions.none())
         except discord.HTTPException:
             logger.exception("Embed の投稿に失敗しました")
             await interaction.response.send_message(
                 embed=error_embed("投稿できません", "チャンネルの権限を確認してください。"), ephemeral=True
             )
             return
+        # `/embed edit` で編集できるのは、ここで投稿したメッセージだけ（保護された表示を書き換えさせない）。
+        await view_state.save(
+            interaction.client.db,  # type: ignore[attr-defined]
+            message_id=sent.id,
+            guild_id=interaction.guild_id or 0,
+            kind="tools_embed_post",
+            payload={"channel_id": sent.channel.id, "message_id": sent.id},
+        )
         await interaction.response.send_message(
             embed=success_embed("Embed を投稿しました", f"{self.target_channel.mention} に送信しました。"),
             ephemeral=True,
@@ -188,6 +212,14 @@ class EmbedEditModal(discord.ui.Modal, title="Embed を編集"):
             await interaction.response.send_message(
                 embed=error_embed("編集できません", "Bot が投稿した Embed だけ編集できます。"), ephemeral=True
             )
+            return
+        allowed, reason = await _editable_message(
+            interaction.client.db,
+            self.target_channel.id,
+            self.message_id,  # type: ignore[attr-defined]
+        )
+        if not allowed:
+            await interaction.response.send_message(embed=error_embed("編集できません", reason), ephemeral=True)
             return
         embed = discord.Embed(
             title=content.title or None,
@@ -313,6 +345,10 @@ class EmbedEditOpenView(discord.ui.View):
                 embed=error_embed("編集できません", "Bot が投稿した Embed だけ編集できます。"), ephemeral=True
             )
             return
+        allowed, reason = await _editable_message(interaction.client.db, channel.id, target_id)  # type: ignore[attr-defined]
+        if not allowed:
+            await interaction.response.send_message(embed=error_embed("編集できません", reason), ephemeral=True)
+            return
         modal = EmbedEditModal(channel=channel, message_id=target_id)
         modal.prefill(message.embeds[0] if message.embeds else None)
         await interaction.response.send_modal(modal)
@@ -427,9 +463,9 @@ class Tools(commands.Cog):
             )
             return
         try:
-            target_id = int(message_id.strip())
-        except ValueError:
-            await ctx.reply(embed=error_embed("メッセージ ID が正しくありません"), mention_author=False)
+            target_id = parse_message_id(message_id)
+        except ValueError as error:
+            await ctx.reply(embed=error_embed("メッセージ ID が正しくありません", str(error)), mention_author=False)
             return
         try:
             message = await target.fetch_message(target_id)
@@ -443,6 +479,10 @@ class Tools(commands.Cog):
             await ctx.reply(
                 embed=error_embed("編集できません", "Bot が投稿した Embed だけ編集できます。"), mention_author=False
             )
+            return
+        allowed, reason = await _editable_message(self.bot.db, target.id, target_id)
+        if not allowed:
+            await ctx.reply(embed=error_embed("編集できません", reason), mention_author=False)
             return
         if ctx.interaction is None:
             # プレフィックスでは Modal を直接開けないため、ボタン経由でフォームを開く。

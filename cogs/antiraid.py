@@ -20,6 +20,8 @@ from cogs.ui import (
     member_is_moderator,
     moderator_only,
     personal_reply,
+    role_hierarchy_problem,
+    role_is_dangerous,
     success_embed,
     warning_embed,
 )
@@ -174,6 +176,30 @@ class DetectionReleaseView(discord.ui.View):
         user_id = int(state.payload["user_id"])
         await interaction.response.defer()
 
+        # 先に「解除」を確定する（一度きり・guild/user 一致を WHERE で検証）。
+        # すでに解除済みなら副作用（タイムアウトや隔離の解除）を一切実行しない。
+        released = await detections.release_and_reset_heat(
+            self.bot.db,
+            detection_id,
+            guild_id=interaction.guild.id,
+            user_id=user_id,
+            released_by=interaction.user.id,
+        )
+        if not released:
+            await view_state.delete(self.bot.db, interaction.message.id)
+            await interaction.edit_original_response(
+                embed=info_embed(
+                    "解除済みです",
+                    "この検知はすでに解除されています（ボタンはもう使えません）。"
+                    "現在かかっている処置は、必要ならサーバーのメンバー設定から解除してください。",
+                ),
+                view=None,
+            )
+            return
+
+        # Heat は release_and_reset_heat でリセット済み。段階の重複判定も消す。
+        self.cog.forget_stage(interaction.guild.id, user_id)
+
         member = interaction.guild.get_member(user_id)
         failures: list[str] = []
         if member is not None:
@@ -192,36 +218,21 @@ class DetectionReleaseView(discord.ui.View):
                     except discord.HTTPException:
                         failures.append("隔離ロールの解除")
 
+        await view_state.delete(self.bot.db, interaction.message.id)
         if failures:
-            # 解除しきれなかった処置を残したまま、再試行できる状態にする。
+            # 解除の記録（と Heat のリセット）は済んでいる。押し直しても副作用は繰り返さないため、
+            # 手動での解除を案内してボタンを外す。
             await interaction.edit_original_response(
                 embed=error_embed(
-                    "解除しきれませんでした",
+                    "一部の処置を解除できませんでした",
                     "次の処置を解除できませんでした: "
                     + "、".join(failures)
-                    + "\n権限を確認して、もう一度ボタンを押してください。",
-                )
+                    + "\n検知の解除記録は保存済みです。Discord の画面から手動で解除してください。",
+                ),
+                view=None,
             )
             return
 
-        # 解除済みの記録と Heat のリセットを同じトランザクションで行う。
-        released = await detections.release_and_reset_heat(
-            self.bot.db,
-            detection_id,
-            guild_id=interaction.guild.id,
-            user_id=user_id,
-            released_by=interaction.user.id,
-        )
-        if not released:
-            await interaction.edit_original_response(
-                embed=info_embed("解除済みです", "この検知はすでに解除されています。")
-            )
-            return
-
-        # Heat は release_and_reset_heat でリセット済み。段階の重複判定も消す。
-        self.cog.forget_stage(interaction.guild.id, user_id)
-
-        await view_state.delete(self.bot.db, interaction.message.id)
         await interaction.edit_original_response(
             embed=success_embed("誤検知として解除しました", f"対象: <@{user_id}> の処置を解除しました。"),
             view=None,
@@ -480,6 +491,14 @@ class AntiRaid(commands.Cog):
         role_id = settings.quarantine_role_id
         if role_id:
             role = guild.get_role(role_id)
+            # 設定後に権限が変わった・Bot より上へ移動した隔離ロールは使わない（付与直前の再検証）。
+            if role is not None and (role_hierarchy_problem(guild, role) is not None or role_is_dangerous(role)):
+                logger.warning(
+                    "隔離ロールが危険な権限を持つか Bot より上にあるため、タイムアウトで代用します: guild=%s role=%s",
+                    guild.id,
+                    role_id,
+                )
+                role = None
             if role is not None:
                 # ロールを付けるだけでは既存チャンネルで投稿できてしまうため、各チャンネルに拒否上書きを入れる。
                 for channel in guild.text_channels:
@@ -829,6 +848,9 @@ class AntiRaid(commands.Cog):
         if self.bot.user is not None and entry.user_id == self.bot.user.id:
             return
         guild = entry.guild
+        # サーバー所有者は処罰できない（剥奪しても意味がなく、復旧もできない）。
+        if entry.user_id == guild.owner_id:
+            return
         member = guild.get_member(entry.user_id)
         settings = await get_settings(self.bot.db, guild.id)
         if member is not None:

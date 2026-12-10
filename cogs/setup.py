@@ -19,6 +19,7 @@ from cogs.ui import (
     error_embed,
     field,
     info_embed,
+    role_assign_problem,
     snapshot_payload,
     success_embed,
 )
@@ -44,6 +45,11 @@ PRESET_SUMMARIES: dict[str, str] = {
 }
 
 STEP_ORDER = ("preset", "log", "roles", "quarantine")
+
+# 数値詳細 Modal の入力上限（実用上十分な範囲に制限する）。
+_MAX_DECAY = 1000.0
+_MAX_WEIGHT = 1000.0
+_MAX_THRESHOLD = 10000.0
 
 _WEIGHT_KEYS = ("invite", "everyone", "mass_mention", "emoji", "link")
 _THRESHOLD_KEYS = ("delete", "warn", "timeout", "quarantine", "kick", "ban")
@@ -183,6 +189,32 @@ async def _get_or_create_session(interaction: discord.Interaction, bot: DiscordB
     )
 
 
+def _role_draft_problem(
+    guild: discord.Guild,
+    draft: dict[str, Any],
+    actor: discord.abc.User | discord.Member,
+) -> str | None:
+    """下書きのロール設定を保存前に検証する（@everyone・外部連携・自分より上・危険権限）。"""
+    problems: list[str] = []
+    for key, allow_dangerous in (
+        ("admin_role_ids", True),
+        ("exempt_role_ids", True),
+        ("quarantine_role_id", False),
+    ):
+        raw = draft.get(key)
+        role_ids = [raw] if key == "quarantine_role_id" and raw else (raw or [])
+        for role_id in role_ids:
+            role = guild.get_role(int(role_id))
+            if role is None:
+                problems.append(f"`{role_id}`: ロールが見つかりません。")
+                continue
+            if reason := role_assign_problem(guild, role, actor=actor, allow_dangerous=allow_dangerous):
+                problems.append(f"{role.mention}: {reason}")
+            elif key == "quarantine_role_id" and role.permissions.administrator:
+                problems.append(f"{role.mention}: 隔離ロールに管理者権限のロールは使えません。")
+    return "\n".join(problems) if problems else None
+
+
 async def _apply_draft(bot: DiscordBot, guild_id: int, draft: dict[str, Any]) -> GuildSettings:
     """下書きのうち、現在の設定から変わった項目だけを保存する。
 
@@ -211,6 +243,9 @@ async def _show_dashboard(interaction: discord.Interaction, bot: DiscordBot, ses
     """ダッシュボードからの項目編集を保存し、ダッシュボードへ戻る。"""
     draft = dict(session.draft)
     draft.pop("edit_mode", None)
+    if problem := _role_draft_problem(interaction.guild, draft, interaction.user):
+        await interaction.response.send_message(embed=error_embed("保存できません", problem), ephemeral=True)
+        return
     settings = await _apply_draft(bot, interaction.guild.id, draft)
     await setup_sessions.delete(bot.db, session.message_id)
     await interaction.response.edit_message(embed=dashboard_embed(settings), view=DashboardView(bot))
@@ -451,6 +486,16 @@ class Step3View(discord.ui.View):
         if session is None:
             return
         role_ids = [role.id for role in self.admin_select.values]
+        problem = [
+            f"{role.name}: {reason}"
+            for role in self.admin_select.values
+            if (reason := role_assign_problem(interaction.guild, role, actor=interaction.user, allow_dangerous=True))
+        ]
+        if problem:
+            await interaction.response.send_message(
+                embed=error_embed("ロールを設定できません", "\n".join(problem)), ephemeral=True
+            )
+            return
         session = await setup_sessions.update(self.bot.db, session.message_id, draft={"admin_role_ids": role_ids})
         draft = session.draft if session else {}
         await interaction.response.edit_message(embed=step3_embed(draft), view=Step3View(self.bot))
@@ -462,6 +507,16 @@ class Step3View(discord.ui.View):
         if session is None:
             return
         role_ids = [role.id for role in self.exempt_select.values]
+        problem = [
+            f"{role.name}: {reason}"
+            for role in self.exempt_select.values
+            if (reason := role_assign_problem(interaction.guild, role, actor=interaction.user, allow_dangerous=True))
+        ]
+        if problem:
+            await interaction.response.send_message(
+                embed=error_embed("ロールを設定できません", "\n".join(problem)), ephemeral=True
+            )
+            return
         session = await setup_sessions.update(self.bot.db, session.message_id, draft={"exempt_role_ids": role_ids})
         draft = session.draft if session else {}
         await interaction.response.edit_message(embed=step3_embed(draft), view=Step3View(self.bot))
@@ -522,6 +577,12 @@ class Step4View(discord.ui.View):
         if session is None:
             return
         role_id = self.quarantine_select.values[0].id
+        role = interaction.guild.get_role(role_id)
+        if role is not None and (
+            reason := role_assign_problem(interaction.guild, role, actor=interaction.user, allow_dangerous=False)
+        ):
+            await interaction.response.send_message(embed=error_embed("隔離ロールに使えません", reason), ephemeral=True)
+            return
         session = await setup_sessions.update(self.bot.db, session.message_id, draft={"quarantine_role_id": role_id})
         draft = session.draft if session else {}
         await interaction.response.edit_message(embed=step4_embed(draft), view=Step4View(self.bot))
@@ -600,6 +661,9 @@ class Step4View(discord.ui.View):
         draft.pop("edit_mode", None)
         if clear_quarantine:
             draft["quarantine_role_id"] = None
+        if problem := _role_draft_problem(interaction.guild, draft, interaction.user):
+            await interaction.response.send_message(embed=error_embed("保存できません", problem), ephemeral=True)
+            return
         settings = await _apply_draft(self.bot, interaction.guild.id, draft)
         await setup_sessions.delete(self.bot.db, session.message_id)
         await interaction.response.edit_message(embed=dashboard_embed(settings), view=DashboardView(self.bot))
@@ -652,6 +716,11 @@ class NumbersModal(discord.ui.Modal, title="数値詳細（暫定値の上書き
             for value in (decay, *weights, *thresholds):
                 if not math.isfinite(value) or value < 0:
                     raise ValueError("0 以上の有限の数値にしてください")
+            # 上限を設ける（しきい値の巨大化でアンチスパムを無効化・配点で即 BAN 化させない）。
+            if decay > _MAX_DECAY or any(value > _MAX_WEIGHT for value in weights):
+                raise ValueError("上限を超えています")
+            if any(value > _MAX_THRESHOLD for value in thresholds):
+                raise ValueError("上限を超えています")
         except ValueError:
             # Python の例外文や入力値をそのまま Embed に出さない（固定の案内を返す）。
             await interaction.response.send_message(

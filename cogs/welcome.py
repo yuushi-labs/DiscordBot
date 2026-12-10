@@ -9,7 +9,20 @@ import discord
 from discord import app_commands
 from discord.ext import commands
 
-from cogs.ui import ensure_action, error_embed, field, info_embed, parse_role_ids, personal_reply, success_embed
+from cogs.ui import (
+    channel_usable_problem,
+    ensure_action,
+    error_embed,
+    field,
+    info_embed,
+    member_has_permission,
+    parse_role_ids,
+    personal_reply,
+    role_assign_problem,
+    role_hierarchy_problem,
+    role_is_dangerous,
+    success_embed,
+)
 from services import welcome as welcome_service
 
 if TYPE_CHECKING:
@@ -270,6 +283,21 @@ class Welcome(commands.Cog):
     ) -> None:
         guild = ctx.guild
         assert guild is not None
+        if problem := channel_usable_problem(channel, ctx.author):
+            await ctx.reply(embed=error_embed("設定できません", problem), mention_author=False)
+            return
+        me = guild.me
+        if me is not None:
+            bot_perms = channel.permissions_for(me)
+            if not (bot_perms.view_channel and bot_perms.send_messages and bot_perms.embed_links):
+                await ctx.reply(
+                    embed=error_embed(
+                        "設定できません",
+                        f"Bot が {channel.mention} に Embed を投稿できません（閲覧・送信・埋め込みリンクの権限を確認してください）。",
+                    ),
+                    mention_author=False,
+                )
+                return
         fields: dict[str, object] = {"channel_id": channel.id, "enabled": enabled}
         if embed_title:
             fields["embed_title"] = embed_title
@@ -293,6 +321,17 @@ class Welcome(commands.Cog):
                 )
                 return
             if roles:
+                # 自動ロールは「参加した人」に付くため、実行者の階層・危険権限も必ず検証する。
+                # サーバー管理だけを持つ人が、自分より上の管理者ロールを自動付与できないようにする。
+                if not member_has_permission(ctx.author, "manage_roles"):
+                    await ctx.reply(
+                        embed=error_embed(
+                            "自動ロールを設定できません",
+                            "自動ロールを設定するには、あなたに「ロールの管理」権限が必要です。",
+                        ),
+                        mention_author=False,
+                    )
+                    return
                 me = guild.me
                 if me is None or not me.guild_permissions.manage_roles:
                     # 自動ロールを付けるには「ロールの管理」が必要（メッセージだけの設定は通す）。
@@ -304,14 +343,46 @@ class Welcome(commands.Cog):
                         mention_author=False,
                     )
                     return
+                blocked = [
+                    f"{role.name}: {reason}"
+                    for role in roles
+                    if (reason := role_assign_problem(guild, role, actor=ctx.author, allow_dangerous=False))
+                ]
+                if blocked:
+                    await ctx.reply(
+                        embed=error_embed(
+                            "自動ロールを設定できません",
+                            "次のロールは自動付与に使えません（@everyone・外部連携・自分より上のロール・危険な権限を持つロール）。\n"
+                            + "\n".join(blocked),
+                        ),
+                        mention_author=False,
+                    )
+                    return
             fields["auto_role_ids"] = [role.id for role in roles]
         try:
             settings = await welcome_service.update_settings(self.bot.db, guild.id, **fields)
         except ValueError as error:
             await ctx.reply(embed=error_embed("設定を確認してください", str(error)), mention_author=False)
             return
+        embed = settings_embed(settings, guild)
+        if settings.auto_role_ids:
+            bot_problem = [
+                f"• {role.mention}"
+                for role_id in settings.auto_role_ids
+                if (role := guild.get_role(role_id)) and role_hierarchy_problem(guild, role)
+            ]
+            if bot_problem:
+                # auto_roles を省いた再設定では既存の設定が残るため、付与できない状態を黙って見逃さない。
+                field(
+                    embed,
+                    "⚠️ 自動ロールを付与できません",
+                    "次のロールは Bot の権限・階層の関係で付与できません。\n"
+                    + "\n".join(bot_problem)
+                    + "\nサーバー設定 → ロール で Bot のロールを上へ移動してください。",
+                    inline=False,
+                )
         await ctx.reply(
-            embed=settings_embed(settings, guild),
+            embed=embed,
             view=WelcomeView(),
             mention_author=False,
         )
@@ -348,6 +419,15 @@ class Welcome(commands.Cog):
             for role_id in settings.auto_role_ids:
                 role = guild.get_role(role_id)
                 if role is None:
+                    continue
+                # 設定後にロールの位置や権限が変わった場合に、管理者ロールを配らないよう直前に再検証する。
+                if (problem := role_hierarchy_problem(guild, role)) is not None:
+                    logger.warning(
+                        "自動ロールを付与できませんでした: guild=%s role=%s（%s）", guild.id, role_id, problem
+                    )
+                    continue
+                if role_is_dangerous(role):
+                    logger.warning("危険な権限を持つ自動ロールをスキップしました: guild=%s role=%s", guild.id, role_id)
                     continue
                 try:
                     await member.add_roles(role, reason="自動付与ロール（ウェルカム設定）")

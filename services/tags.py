@@ -6,12 +6,13 @@ import re
 from dataclasses import dataclass
 from datetime import UTC, datetime
 
-from services.database import Database
+from services.database import Database, clamp_limit
 
 MAX_TAGS_PER_GUILD = 200
 MAX_NAME = 32
 MAX_CONTENT = 1800
 NAME_RE = re.compile(r"^[a-z0-9_-]{1,32}$")
+_VARIABLE_RE = re.compile(r"\{(user|mention|server|channel)\}")
 
 
 @dataclass(slots=True)
@@ -58,18 +59,18 @@ def render_variables(
 ) -> str:
     """タグ本文の `{user}` `{mention}` `{server}` `{channel}` を展開する。
 
-    未知の `{}` はそのまま残す（`str.format` はユーザー名の `{}` で例外になるため使わない）。
+    1 回だけ置換する（ユーザー名に `{server}` のような文字列が含まれても、
+    それが二重に展開されないようにする）。未知の `{}` はそのまま残す。
     """
     text = content or ""
     replacements = {
-        "{user}": user,
-        "{mention}": mention,
-        "{server}": server,
-        "{channel}": channel,
+        "user": user,
+        "mention": mention,
+        "server": server,
+        "channel": channel,
     }
-    for key, value in replacements.items():
-        text = text.replace(key, value)
-    return text[:MAX_CONTENT]
+    rendered = _VARIABLE_RE.sub(lambda match: str(replacements.get(match.group(1), match.group(0))), text)
+    return rendered[:MAX_CONTENT]
 
 
 def clean_content(content: str) -> str:
@@ -91,12 +92,30 @@ async def get_tag(db: Database, guild_id: int, name: str) -> Tag | None:
     return _row(row) if row else None
 
 
-async def set_tag(db: Database, *, guild_id: int, name: str, content: str, author_id: int) -> Tag:
+async def set_tag(
+    db: Database,
+    *,
+    guild_id: int,
+    name: str,
+    content: str,
+    author_id: int,
+    overwrite_allowed: bool = True,
+) -> Tag:
+    """タグを登録・更新する。
+
+    `overwrite_allowed=False` のときは、既存タグを別の人が上書きできない
+    （削除保護の迂回・作者の乗っ取りを防ぐ）。呼び出し側が「作者本人か
+    manage_messages を持つ人」を判定して渡す。
+    """
     tag_name = clean_name(name)
     tag_content = clean_content(content)
     now = _now()
     async with db.transaction() as conn:
         existing = await get_tag(db, guild_id, tag_name)
+        if existing is not None and not overwrite_allowed and existing.author_id != int(author_id):
+            raise ValueError(
+                f"`{tag_name}` は別の人が登録したタグです。上書きできるのは登録者本人か「メッセージの管理」権限を持つ人だけです。"
+            )
         if existing is None:
             cursor = await conn.execute("SELECT COUNT(*) AS total FROM tags WHERE guild_id = ?", (int(guild_id),))
             row = await cursor.fetchone()
@@ -129,7 +148,7 @@ async def set_tag(db: Database, *, guild_id: int, name: str, content: str, autho
 async def list_tags(db: Database, guild_id: int, *, limit: int = MAX_TAGS_PER_GUILD) -> list[Tag]:
     cursor = await db.conn.execute(
         "SELECT * FROM tags WHERE guild_id = ? ORDER BY name ASC LIMIT ?",
-        (int(guild_id), int(limit)),
+        (int(guild_id), clamp_limit(limit, default=MAX_TAGS_PER_GUILD, maximum=500)),
     )
     rows = await cursor.fetchall()
     await cursor.close()

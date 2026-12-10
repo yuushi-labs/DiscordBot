@@ -8,9 +8,11 @@ from __future__ import annotations
 
 import json
 import re
+import sqlite3
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
+from itertools import islice
 
 from services.database import Database
 
@@ -128,11 +130,7 @@ async def create_panel(
         """
         INSERT INTO ticket_panels (message_id, guild_id, channel_id, category_id, support_role_ids, counter, created_at)
         VALUES (?, ?, ?, ?, ?, 0, ?)
-        ON CONFLICT(message_id) DO UPDATE SET
-            guild_id = excluded.guild_id,
-            channel_id = excluded.channel_id,
-            category_id = excluded.category_id,
-            support_role_ids = excluded.support_role_ids
+        ON CONFLICT(message_id) DO NOTHING
         """,
         (
             panel.message_id,
@@ -143,7 +141,9 @@ async def create_panel(
             panel.created_at,
         ),
     )
-    return panel
+    # 再作成では連番（counter）を戻さない。DB の値（既存の連番）を正とする。
+    stored = await get_panel(db, panel.message_id)
+    return stored or panel
 
 
 async def get_panel(db: Database, message_id: int) -> TicketPanel | None:
@@ -174,13 +174,17 @@ async def open_ticket(db: Database, *, guild_id: int, channel_id: int, user_id: 
         if existing is not None:
             return None
         created = _now()
-        cursor = await conn.execute(
-            """
-            INSERT INTO tickets (guild_id, channel_id, user_id, status, created_at)
-            VALUES (?, ?, ?, 'open', ?)
-            """,
-            (int(guild_id), int(channel_id), int(user_id), created),
-        )
+        try:
+            cursor = await conn.execute(
+                """
+                INSERT INTO tickets (guild_id, channel_id, user_id, status, created_at)
+                VALUES (?, ?, ?, 'open', ?)
+                """,
+                (int(guild_id), int(channel_id), int(user_id), created),
+            )
+        except sqlite3.IntegrityError:
+            # 同じ channel_id が既に別のチケットとして登録されている（競合・再試行）。
+            return None
         ticket_id = int(cursor.lastrowid or 0)
         await cursor.close()
     return Ticket(
@@ -320,6 +324,11 @@ def transcript_filename(ticket: Ticket, channel_name: str | None = None) -> str:
     return f"{safe[:90]}.md"
 
 
+def _escape_markdown(text: str) -> str:
+    """見出し・名前の Markdown 偽装を防ぐ（Discord に依存しない最小限のエスケープ）。"""
+    return re.sub(r"([\\`*_{}\[\]()#+\-.!|>~])", r"\\\1", str(text))
+
+
 def build_transcript(
     ticket: Ticket,
     messages: Iterable[Mapping[str, object]],
@@ -334,7 +343,7 @@ def build_transcript(
     """
     title = f"# チケット #{ticket.id:04d} の会話ログ"
     if channel_name:
-        title = f"# チケット #{ticket.id:04d}（{channel_name}）の会話ログ"
+        title = f"# チケット #{ticket.id:04d}（{_escape_markdown(channel_name)}）の会話ログ"
     lines = [
         title,
         "",
@@ -349,11 +358,11 @@ def build_transcript(
         lines.append(f"- 担当者: <@{ticket.claimed_by}>（`{ticket.claimed_by}`）")
     lines.extend(["", "---", ""])
 
-    collected = list(messages)[:MAX_TRANSCRIPT_MESSAGES]
+    collected = list(islice(messages, MAX_TRANSCRIPT_MESSAGES))
     if not collected:
         lines.append("（メッセージはありませんでした）")
     for message in collected:
-        author = str(message.get("author") or "不明なユーザー")
+        author = _escape_markdown(str(message.get("author") or "不明なユーザー"))
         author_id = message.get("author_id")
         created_at = str(message.get("created_at") or "")
         header = f"**{author}**"

@@ -119,6 +119,9 @@ class Tags(commands.Cog):
     @commands.guild_only()
     async def set_tag(self, ctx: commands.Context, name: str, *, content: str) -> None:
         assert ctx.guild is not None
+        can_overwrite = isinstance(ctx.author, discord.Member) and (
+            ctx.author.guild_permissions.administrator or ctx.author.guild_permissions.manage_messages
+        )
         try:
             tag = await tag_service.set_tag(
                 self.bot.db,
@@ -126,6 +129,7 @@ class Tags(commands.Cog):
                 name=name,
                 content=content,
                 author_id=ctx.author.id,
+                overwrite_allowed=bool(can_overwrite),
             )
         except ValueError as error:
             await personal_reply(ctx, embed=error_embed("登録できません", str(error)), mention_author=False)

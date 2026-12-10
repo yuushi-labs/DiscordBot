@@ -12,7 +12,11 @@ Cookie がブラウザの 1 件あたり上限（約 4KB）を超え、`Set-Cook
 
 from __future__ import annotations
 
+import base64
+import hashlib
+import hmac
 import json
+import os
 import secrets
 import time
 from dataclasses import dataclass, field
@@ -27,6 +31,8 @@ from services.database import Database
 SESSION_TTL_SECONDS = 60 * 60 * 12
 # アプリ全体で共有する設定（`SESSION_SECRET` 未設定時の署名鍵など）を入れるキー。
 META_SESSION_SECRET = "session_secret"
+# DB に保存するアクセストークンの暗号文の先頭。
+ENCRYPTED_PREFIX = "enc:v1:"
 
 
 @dataclass(slots=True)
@@ -57,7 +63,65 @@ def _loads(value: str | None, default: Any) -> Any:
         return default
 
 
-def _row(row: aiosqlite.Row) -> StoredSession:
+def session_key(session_id: str) -> str:
+    """DB に保存する `session_id` のハッシュ（DB が漏れても Cookie を偽造できない）。"""
+    return hashlib.sha256(str(session_id).encode("utf-8")).hexdigest()
+
+
+def _token_key(secret: str, salt: str) -> bytes:
+    """セッション秘密から、そのセッション専用のトークン暗号鍵を作る。"""
+    return hmac.new(secret.encode("utf-8"), f"discord-token:{salt}".encode(), hashlib.sha256).digest()
+
+
+def _keystream(key: bytes, nonce: bytes, length: int) -> bytes:
+    blocks: list[bytes] = []
+    counter = 0
+    while sum(len(block) for block in blocks) < length:
+        blocks.append(hmac.new(key, nonce + counter.to_bytes(8, "big"), hashlib.sha256).digest())
+        counter += 1
+    return b"".join(blocks)[:length]
+
+
+def encrypt_token(token: str, secret: str, salt: str) -> str:
+    """アクセストークンを、セッション秘密から導いた鍵で暗号化する（標準ライブラリのみ）。"""
+    if not token or not secret:
+        return token
+    key = _token_key(secret, salt)
+    nonce = os.urandom(16)
+    raw = token.encode("utf-8")
+    cipher = bytes(a ^ b for a, b in zip(raw, _keystream(key, nonce, len(raw)), strict=False))
+    tag = hmac.new(key, b"tag" + nonce + cipher, hashlib.sha256).digest()[:16]
+    body = base64.urlsafe_b64encode(nonce + cipher + tag).decode("ascii")
+    return f"{ENCRYPTED_PREFIX}{body}"
+
+
+def decrypt_token(value: str | None, secret: str, salt: str) -> str | None:
+    """`encrypt_token` の逆。復号できない（鍵違い・改ざん）場合は `None`。"""
+    if not value:
+        return None
+    if not value.startswith(ENCRYPTED_PREFIX):
+        return value
+    if not secret:
+        return None
+    try:
+        raw = base64.urlsafe_b64decode(value[len(ENCRYPTED_PREFIX) :].encode("ascii"))
+    except (ValueError, UnicodeEncodeError):
+        return None
+    if len(raw) < 32:
+        return None
+    nonce, cipher, tag = raw[:16], raw[16:-16], raw[-16:]
+    key = _token_key(secret, salt)
+    expected = hmac.new(key, b"tag" + nonce + cipher, hashlib.sha256).digest()[:16]
+    if not hmac.compare_digest(expected, tag):
+        return None
+    plain = bytes(a ^ b for a, b in zip(cipher, _keystream(key, nonce, len(cipher)), strict=False))
+    try:
+        return plain.decode("utf-8")
+    except UnicodeDecodeError:
+        return None
+
+
+def _row(row: aiosqlite.Row, *, token_key: str = "") -> StoredSession:
     guilds = _loads(row["guilds_json"], [])
     return StoredSession(
         session_id=str(row["session_id"]),
@@ -65,7 +129,7 @@ def _row(row: aiosqlite.Row) -> StoredSession:
         name=str(row["name"]),
         avatar=row["avatar"],
         guilds=[guild for guild in guilds if isinstance(guild, dict)] if isinstance(guilds, list) else [],
-        access_token=row["access_token"],
+        access_token=decrypt_token(row["access_token"], token_key, str(row["session_id"])),
         csrf=str(row["csrf"] or ""),
         dev=bool(row["dev"]),
         created_at=int(row["created_at"]),
@@ -86,11 +150,18 @@ async def create(
     dev: bool = False,
     ttl_seconds: int = SESSION_TTL_SECONDS,
     now: int | None = None,
+    token_key: str = "",
 ) -> StoredSession:
-    """セッションを 1 件保存する（同じ `session_id` は置き換える）。"""
+    """セッションを 1 件保存する（同じ `session_id` は置き換える）。
+
+    `session_id` は SHA-256 ハッシュにして保存し、アクセストークンは `token_key`
+    （セッション秘密）から導いた鍵で暗号化する。どちらも DB ファイルが漏れた場合の
+    セッション偽造・Discord API の悪用を防ぐため。
+    """
     created = int(now if now is not None else time.time())
+    stored_key = session_key(session_id)
     stored = StoredSession(
-        session_id=session_id,
+        session_id=stored_key,
         user_id=str(user_id),
         name=str(name)[:200] or "Discord ユーザー",
         avatar=avatar,
@@ -124,7 +195,7 @@ async def create(
                 stored.name,
                 stored.avatar,
                 json.dumps(stored.guilds, separators=(",", ":"), ensure_ascii=False),
-                stored.access_token,
+                encrypt_token(access_token or "", token_key, stored_key) or None,
                 stored.csrf,
                 int(stored.dev),
                 stored.created_at,
@@ -134,18 +205,20 @@ async def create(
     return stored
 
 
-async def get(db: Database, session_id: str, *, now: int | None = None) -> StoredSession | None:
+async def get(db: Database, session_id: str, *, now: int | None = None, token_key: str = "") -> StoredSession | None:
     """セッションを読み出す（見つからない・期限切れは `None`）。"""
     if not session_id:
         return None
-    cursor = await db.conn.execute("SELECT * FROM web_sessions WHERE session_id = ?", (session_id,))
+    cursor = await db.conn.execute("SELECT * FROM web_sessions WHERE session_id = ?", (session_key(session_id),))
     row = await cursor.fetchone()
     await cursor.close()
     if row is None:
         return None
-    stored = _row(row)
+    stored = _row(row, token_key=token_key)
     if stored.expired(now):
         return None
+    # 呼び出し側（Web）は生の `session_id` で delete / update_guilds を呼ぶ。
+    stored.session_id = session_id
     return stored
 
 
@@ -154,7 +227,7 @@ async def delete(db: Database, session_id: str) -> bool:
     if not session_id:
         return False
     async with db.transaction() as conn:
-        cursor = await conn.execute("DELETE FROM web_sessions WHERE session_id = ?", (session_id,))
+        cursor = await conn.execute("DELETE FROM web_sessions WHERE session_id = ?", (session_key(session_id),))
     return cursor.rowcount > 0
 
 
@@ -165,7 +238,7 @@ async def update_guilds(db: Database, session_id: str, guilds: list[dict[str, An
     async with db.transaction() as conn:
         cursor = await conn.execute(
             "UPDATE web_sessions SET guilds_json = ? WHERE session_id = ?",
-            (json.dumps(list(guilds), separators=(",", ":"), ensure_ascii=False), session_id),
+            (json.dumps(list(guilds), separators=(",", ":"), ensure_ascii=False), session_key(session_id)),
         )
     return cursor.rowcount > 0
 

@@ -9,6 +9,7 @@ from typing import Any
 import discord
 from discord.ext import commands
 
+from services import tuning
 from services.database import Database
 from services.guild_settings import GuildSettings, get_settings
 
@@ -141,6 +142,119 @@ def snapshot_payload(guild: discord.Guild) -> dict[str, Any]:
     }
 
 
+# --------------------------------------------------------------------------- #
+# 権限昇格の防止（ロールの階層・危険権限・付与先の検証）
+# --------------------------------------------------------------------------- #
+def dangerous_role_permissions(role: discord.Role) -> list[str]:
+    """そのロールが持つ「付与させない」権限名の並びを返す。"""
+    permissions = getattr(role, "permissions", None)
+    if permissions is None:
+        return []
+    return [name for name in tuning.DANGEROUS_ROLE_PERMISSIONS if getattr(permissions, name, False)]
+
+
+def role_is_dangerous(role: discord.Role) -> bool:
+    return bool(dangerous_role_permissions(role))
+
+
+def role_hierarchy_problem(guild: discord.Guild, role: discord.Role) -> str | None:
+    """Bot がそのロールを付与・剥奪できるか（できない理由を返す）。"""
+    me = guild.me
+    if me is None:
+        return "Bot のメンバー情報を取得できませんでした。"
+    if role.is_default():
+        return "`@everyone` は変更できません。"
+    if role.managed:
+        return f"`{role.name}` は外部連携（Bot・連携ロール）で管理されているため操作できません。"
+    if role.position >= me.top_role.position:
+        return (
+            f"Bot のロール（`{me.top_role.name}`）が `{role.name}` より下にあるため操作できません。\n"
+            "サーバー設定 → ロール で Bot のロールを該当ロールより上へ移動してください。"
+        )
+    if not me.guild_permissions.manage_roles:
+        return "Bot に「ロールの管理」権限がありません。"
+    return None
+
+
+def actor_role_problem(actor: discord.abc.User | discord.Member, role: discord.Role) -> str | None:
+    """実行者がそのロールを扱える階層か（サーバー所有者は例外）。
+
+    実行者の最上位ロール以上（同じ位置を含む）のロールは操作できない。
+    `manage_roles` だけを持つ低位のメンバーが、自分より上の管理者ロールを
+    取得・付与できないようにするための必須チェック。
+    """
+    if not isinstance(actor, discord.Member):
+        return "この操作はサーバー内でのみ行えます。"
+    if actor.id == actor.guild.owner_id:
+        return None
+    if role.position >= actor.top_role.position:
+        return f"`{role.name}` はあなたの最上位ロール（`{actor.top_role.name}`）以上にあるため操作できません。"
+    return None
+
+
+def role_assign_problem(
+    guild: discord.Guild,
+    role: discord.Role,
+    *,
+    actor: discord.abc.User | discord.Member | None,
+    allow_dangerous: bool = False,
+) -> str | None:
+    """「Bot が付与できるか」「実行者より下か」「危険権限を持たないか」をまとめて検証する。"""
+    problems: list[str] = []
+    for reason in (role_hierarchy_problem(guild, role), actor_role_problem(actor, role) if actor else None):
+        if reason:
+            problems.append(reason)
+    if not allow_dangerous and role_is_dangerous(role):
+        names = ", ".join(f"`{name}`" for name in dangerous_role_permissions(role))
+        problems.append(
+            f"`{role.name}` は危険な権限（{names}）を持つため、この設定では付与できません。"
+            "必要な場合は Discord のサーバー設定から直接付与してください。"
+        )
+    return "\n".join(problems) if problems else None
+
+
+def member_outranks(actor: discord.abc.User | discord.Member, target: discord.Member) -> str | None:
+    """実行者が対象より上位か（処罰の可否）。できない理由を返す。"""
+    if not isinstance(actor, discord.Member):
+        return "この操作はサーバー内でのみ行えます。"
+    if target.id == actor.id:
+        return "自分自身は対象にできません。"
+    if actor.id == actor.guild.owner_id:
+        return None
+    if target.id == target.guild.owner_id:
+        return "サーバー所有者は対象にできません。"
+    if target.top_role.position >= actor.top_role.position:
+        return f"{target.mention} はあなたの最上位ロール（`{actor.top_role.name}`）以上にいるため操作できません。"
+    return None
+
+
+def parse_message_id(value: object) -> int:
+    """メッセージ ID を検証して返す（桁数外・非数値は `ValueError`）。"""
+    text = str(value or "").strip()
+    if not text.isdigit() or not (tuning.MIN_SNOWFLAKE_DIGITS <= len(text) <= tuning.MAX_SNOWFLAKE_DIGITS):
+        raise ValueError("メッセージ ID は 17〜20 桁程度の数字で指定してください。")
+    return int(text)
+
+
+def channel_usable_problem(
+    channel: discord.abc.GuildChannel,
+    member: discord.abc.User | discord.Member,
+    *,
+    need_manage: bool = False,
+) -> str | None:
+    """実行者がそのチャンネルを見られるか・投稿（管理）できるか。できない理由を返す。"""
+    if not isinstance(member, discord.Member) or not isinstance(channel, discord.TextChannel):
+        return "この操作はサーバー内のテキストチャンネルでのみ行えます。"
+    permissions = channel.permissions_for(member)
+    if not permissions.view_channel:
+        return f"{channel.mention} を見る権限がありません。"
+    if need_manage and not (permissions.manage_messages or permissions.manage_channels):
+        return f"{channel.mention} のメッセージを管理する権限がありません。"
+    if not need_manage and not permissions.send_messages:
+        return f"{channel.mention} に投稿する権限がありません。"
+    return None
+
+
 def member_is_moderator(member: discord.abc.User | discord.Member, settings: GuildSettings) -> bool:
     """Discord 権限を優先し、無ければ Step 3 の管理者/Mod ロールで判定する。"""
     if not isinstance(member, discord.Member):
@@ -260,20 +374,20 @@ async def ensure_action(interaction: discord.Interaction, permission: str, *, ac
 async def ensure_setup_operator(interaction: discord.Interaction) -> bool:
     """`/setup` のウィザード・ダッシュボード用。
 
-    コマンド自体はサーバー管理権限のみだが、設定済みの管理者/Mod ロールを持つ人も
-    ダッシュボードの操作を続けられるようにする。
+    全体設定（ロール・ログチャンネル・しきい値・バックアップ）を変えるため、
+    コマンドと同じ「サーバー管理」権限（または管理者）だけに限定する。
+    設定済みの Mod ロールでは操作できない（ログの向き先や免除ロールを
+    モデレーターが書き換えられると、検知・処罰の回避に使えてしまうため）。
     """
     if interaction.guild is None or not isinstance(interaction.user, discord.Member):
         await _respond(interaction, error_embed("操作できません", "この操作はサーバー内でのみ実行できます。"))
         return False
-    db: Database = interaction.client.db  # type: ignore[attr-defined]
-    settings = await get_settings(db, interaction.guild.id)
-    if not member_is_moderator(interaction.user, settings):
+    if not member_has_permission(interaction.user, "manage_guild"):
         await _respond(
             interaction,
             error_embed(
                 "権限がありません",
-                "`/setup` はサーバー管理者（サーバー管理権限）または設定済みの管理者/Mod ロールのみ操作できます。",
+                "`/setup` はサーバー管理権限（または管理者）を持つ人だけが操作できます。",
             ),
         )
         return False

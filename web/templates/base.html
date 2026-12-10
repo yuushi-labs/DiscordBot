@@ -49,7 +49,10 @@
           {% if avatar_url %}<img class="avatar" src="{{ avatar_url }}" alt="" width="24" height="24" loading="lazy" />{% endif %}
           {{ session.name }}{% if session.dev %}<span class="badge badge-warn">開発モード</span>{% endif %}
         </span>
-        <a class="link" href="/auth/logout">ログアウト</a>
+        <form method="post" action="/auth/logout" class="logout-form">
+          <input type="hidden" name="csrf" value="{{ csrf }}" />
+          <button type="submit" class="link">ログアウト</button>
+        </form>
         {% endif %}
       </div>
     </header>

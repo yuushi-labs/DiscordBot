@@ -9,9 +9,12 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import hmac
 import logging
+import re
 import time
-from contextlib import asynccontextmanager
+from collections import defaultdict
+from contextlib import asynccontextmanager, suppress
 from pathlib import Path
 from typing import Any
 from urllib.parse import quote, urlencode
@@ -26,7 +29,9 @@ from services import detections as detection_service
 from services.database import Database
 from services.moderation import ACTION_LABELS as PUNISHMENT_LABELS
 from web.auth import (
+    ADMINISTRATOR,
     COOKIE_NAME,
+    MANAGE_GUILD,
     SESSION_TTL_SECONDS,
     STATE_COOKIE_NAME,
     STATE_TTL_SECONDS,
@@ -44,6 +49,15 @@ from web.auth import (
 from web.config import WebSettings, load_web_settings
 
 logger = logging.getLogger(__name__)
+
+MANAGE_ROLES = 1 << 28
+# リクエスト本体の上限（フォーム/JSON）。巨大な配列で DB を膨らませない。
+MAX_BODY_BYTES = 1_000_000
+# ロール系設定（実行者に「ロールの管理」相当を要求する項目）。
+ROLE_SETTING_KEYS = frozenset({"admin_role_ids", "exempt_role_ids", "quarantine_role_id", "auto_role_ids"})
+# 危険な権限（Bot 側の tuning.DANGEROUS_ROLE_PERMISSIONS と同じ並び）。
+DANGEROUS_ROLE_PERMISSIONS = tuning.DANGEROUS_ROLE_PERMISSIONS
+_ICON_HASH_RE = re.compile(r"^[0-9A-Za-z_]{1,64}$")
 
 BASE_DIR = Path(__file__).resolve().parent
 PRESETS = {
@@ -112,6 +126,9 @@ def guild_icon_url(guild_id: Any, icon: Any, *, size: int = 64) -> str | None:
     guild_text = str(guild_id or "").strip()
     if not value or not guild_text.isdigit():
         return None
+    if not _ICON_HASH_RE.fullmatch(value):
+        # Discord 由来の値だが、URL に埋め込む前に形式を検証する。
+        return None
     extension = "gif" if value.startswith("a_") else "png"
     return f"https://cdn.discordapp.com/icons/{guild_text}/{value}.{extension}?size={int(size)}"
 
@@ -121,6 +138,8 @@ def avatar_url(user_id: Any, avatar: Any, *, size: int = 64) -> str | None:
     value = str(avatar or "").strip()
     user_text = str(user_id or "").strip()
     if not value or not user_text.isdigit():
+        return None
+    if not _ICON_HASH_RE.fullmatch(value):
         return None
     extension = "gif" if value.startswith("a_") else "png"
     return f"https://cdn.discordapp.com/avatars/{user_text}/{value}.{extension}?size={int(size)}"
@@ -168,6 +187,43 @@ def _to_int(value: Any) -> int | None:
         return None
 
 
+def _require_int(value: Any, *, field_name: str) -> int | None:
+    """ID 系の入力を厳密に検証する（空は None、非数値・範囲外は `ValueError`）。"""
+    if value is None or (isinstance(value, str) and not value.strip()):
+        return None
+    if isinstance(value, (list, dict, tuple, bool)):
+        raise ValueError(f"{field_name} は数値の ID で指定してください。")
+    text = str(value).strip()
+    if not text.isdigit():
+        raise ValueError(f"{field_name} は数値の ID で指定してください。")
+    number = int(text)
+    if not 1 <= number <= tuning.MAX_SNOWFLAKE:
+        raise ValueError(f"{field_name} の ID が範囲外です。")
+    return number
+
+
+def _require_int_list(value: Any, *, field_name: str) -> list[int]:
+    """ID の並びを厳密に検証する（文字列のカンマ区切りはフォーム専用）。"""
+    if value is None:
+        return []
+    if isinstance(value, str):
+        if not value.strip():
+            return []
+        items: list[Any] = [part for part in value.replace("、", ",").split(",") if part.strip()]
+    elif isinstance(value, (list, tuple)):
+        items = list(value)
+    else:
+        raise ValueError(f"{field_name} は ID の配列で指定してください。")
+    result: list[int] = []
+    for item in items:
+        number = _require_int(item, field_name=field_name)
+        if number is not None and number not in result:
+            result.append(number)
+    if len(result) > 50:
+        raise ValueError(f"{field_name} は 50 個までです。")
+    return result
+
+
 def _to_int_list(value: Any) -> list[int]:
     if value is None:
         return []
@@ -184,26 +240,197 @@ def _clean_overrides(payload: dict[str, Any]) -> dict[str, Any]:
     overrides: dict[str, Any] = {}
     decay = payload.get("decay_per_minute")
     if decay not in (None, ""):
-        overrides["decay_per_minute"] = float(decay)
+        if isinstance(decay, (list, dict, bool)):
+            raise ValueError("減衰量は数値で指定してください。")
+        try:
+            overrides["decay_per_minute"] = float(decay)
+        except (TypeError, ValueError) as exc:
+            raise ValueError("減衰量は数値で指定してください。") from exc
     weights = payload.get("weights") or {}
-    if isinstance(weights, dict):
-        cleaned_weights: dict[str, float] = {}
-        for key in tuning.HEAT_WEIGHTS:
-            value = weights.get(key)
-            if value not in (None, ""):
-                cleaned_weights[key] = float(value)
-        if cleaned_weights:
-            overrides["weights"] = cleaned_weights
+    if not isinstance(weights, dict):
+        raise ValueError("配点はオブジェクトで指定してください。")
+    cleaned_weights: dict[str, float] = {}
+    for key in tuning.HEAT_WEIGHTS:
+        value = weights.get(key)
+        if value in (None, ""):
+            continue
+        try:
+            cleaned_weights[key] = float(value)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"配点 `{key}` は数値で指定してください。") from exc
+    if cleaned_weights:
+        overrides["weights"] = cleaned_weights
     thresholds = payload.get("thresholds") or {}
-    if isinstance(thresholds, dict):
-        cleaned_thresholds: dict[str, float] = {}
-        for key in STAGE_LABELS:
-            value = thresholds.get(key)
-            if value not in (None, ""):
-                cleaned_thresholds[key] = float(value)
-        if cleaned_thresholds:
-            overrides["thresholds"] = cleaned_thresholds
+    if not isinstance(thresholds, dict):
+        raise ValueError("しきい値はオブジェクトで指定してください。")
+    cleaned_thresholds: dict[str, float] = {}
+    for key in STAGE_LABELS:
+        value = thresholds.get(key)
+        if value in (None, ""):
+            continue
+        try:
+            cleaned_thresholds[key] = float(value)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"しきい値 `{key}` は数値で指定してください。") from exc
+    if cleaned_thresholds:
+        overrides["thresholds"] = cleaned_thresholds
     return overrides
+
+
+def _permission_names(permissions: int) -> list[str]:
+    return [name for name in DANGEROUS_ROLE_PERMISSIONS if permissions & _PERMISSION_BITS[name]]
+
+
+# Discord の権限ビット（スナップショットの `permissions` 整数を解釈するため）。
+_PERMISSION_BITS = {
+    "administrator": 1 << 3,
+    "manage_guild": 1 << 5,
+    "manage_roles": 1 << 28,
+    "manage_channels": 1 << 4,
+    "manage_webhooks": 1 << 29,
+    "ban_members": 1 << 2,
+    "kick_members": 1 << 1,
+    "moderate_members": 1 << 40,
+    "mention_everyone": 1 << 17,
+    "manage_threads": 1 << 34,
+}
+
+
+def _snapshot_roles(guild_id: int) -> tuple[dict[int, dict[str, Any]] | None, int | None]:
+    """Bot のスナップショットからロール表と Bot の最上位ロール位置を返す。"""
+    snapshot = bot_bridge.find_guild(guild_id)
+    if snapshot is None:
+        return None, None
+    roles: dict[int, dict[str, Any]] = {}
+    for role in snapshot.get("roles") or []:
+        try:
+            roles[int(role.get("id"))] = role
+        except (TypeError, ValueError):
+            continue
+    try:
+        top = int(snapshot.get("bot_top_role_position"))
+    except (TypeError, ValueError):
+        top = None
+    return roles, top
+
+
+def _role_problem(
+    role: dict[str, Any], *, allow_dangerous: bool, check_bot_hierarchy: bool, bot_top: int | None
+) -> str | None:
+    name = role.get("name") or role.get("id")
+    if role.get("is_default"):
+        return f"`@everyone` は設定できません（{name}）。"
+    if role.get("managed"):
+        return f"`{name}` は外部連携のロールのため設定できません。"
+    try:
+        permissions = int(role.get("permissions") or 0)
+    except (TypeError, ValueError):
+        permissions = 0
+    dangerous = _permission_names(permissions)
+    if "administrator" in dangerous and not allow_dangerous:
+        dangerous = ["administrator"]
+    if dangerous and not allow_dangerous:
+        return f"`{name}` は危険な権限（{', '.join(dangerous)}）を持つため設定できません。"
+    if check_bot_hierarchy and bot_top is not None:
+        try:
+            position = int(role.get("position") or 0)
+        except (TypeError, ValueError):
+            position = 0
+        if position >= bot_top:
+            return f"`{name}` は Bot の最上位ロール以上にあるため付与できません。"
+    return None
+
+
+def validate_role_and_channel_fields(
+    guild_id: int, fields: dict[str, Any], *, current: guild_settings.GuildSettings | None = None
+) -> None:
+    """保存前のロール・チャンネル設定を Bot のスナップショットと照合する（不正は `ValueError`）。
+
+    - 存在しない ID、`@everyone`、外部連携（`managed`）ロールを拒否
+    - 自動付与・隔離ロールは「危険な権限を持たない」「Bot より下」のロールだけ許可
+    - 管理者/除外ロールは @everyone・administrator を拒否
+    - ログチャンネルは実在するテキストチャンネルだけ許可
+    """
+    keys = ROLE_SETTING_KEYS | {"log_channel_id"}
+    if current is not None:
+        # 変わっていない値は検証しない（フォームが常に送る項目で保存を止めない）。
+        fields = {key: value for key, value in fields.items() if key in keys and getattr(current, key, None) != value}
+    if not any(key in fields for key in keys):
+        return
+    snapshot = bot_bridge.find_guild(guild_id)
+    roles, bot_top = _snapshot_roles(guild_id)
+    if snapshot is None or roles is None:
+        # Bot がいないと実在・権限を確かめられない。ロール/チャンネルの変更は fail-closed にする。
+        raise ValueError("Bot がこのサーバーに参加していないため、ロール・チャンネルの設定を検証できません。")
+
+    def check(role_id: int, *, allow_dangerous: bool, check_bot_hierarchy: bool) -> None:
+        role = roles.get(int(role_id))
+        if role is None:
+            raise ValueError(f"ロール `{role_id}` はこのサーバーに存在しません。")
+        if problem := _role_problem(
+            role, allow_dangerous=allow_dangerous, check_bot_hierarchy=check_bot_hierarchy, bot_top=bot_top
+        ):
+            raise ValueError(problem)
+
+    for key in ("admin_role_ids", "exempt_role_ids"):
+        for role_id in fields.get(key) or []:
+            check(role_id, allow_dangerous=False, check_bot_hierarchy=False)
+    for key in ("auto_role_ids", "quarantine_role_id"):
+        value = fields.get(key)
+        ids = value if isinstance(value, list) else ([value] if value else [])
+        for role_id in ids:
+            check(role_id, allow_dangerous=False, check_bot_hierarchy=True)
+    if "log_channel_id" in fields and fields["log_channel_id"] is not None:
+        channels = {int(item.get("id")) for item in snapshot.get("channels") or [] if str(item.get("type")) == "text"}
+        if int(fields["log_channel_id"]) not in channels:
+            raise ValueError("ログチャンネルはこのサーバーのテキストチャンネルから選んでください。")
+
+
+def validate_welcome_fields(
+    guild_id: int, fields: dict[str, Any], *, current: welcome.WelcomeSettings | None = None
+) -> None:
+    """welcome 設定のチャンネル・自動ロールをスナップショットと照合する。"""
+    if current is not None:
+        fields = {
+            key: value
+            for key, value in fields.items()
+            if key in {"channel_id", "auto_role_ids"} and getattr(current, key, None) != value
+        }
+    if "channel_id" not in fields and "auto_role_ids" not in fields:
+        return
+    snapshot = bot_bridge.find_guild(guild_id)
+    roles, bot_top = _snapshot_roles(guild_id)
+    if snapshot is None or roles is None:
+        raise ValueError("Bot がこのサーバーに参加していないため、チャンネル・ロールの設定を検証できません。")
+    if "channel_id" in fields and fields["channel_id"] is not None:
+        channels = {int(item.get("id")) for item in snapshot.get("channels") or [] if str(item.get("type")) == "text"}
+        if int(fields["channel_id"]) not in channels:
+            raise ValueError("通知チャンネルはこのサーバーのテキストチャンネルから選んでください。")
+    for role_id in fields.get("auto_role_ids") or []:
+        role = roles.get(int(role_id))
+        if role is None:
+            raise ValueError(f"ロール `{role_id}` はこのサーバーに存在しません。")
+        if problem := _role_problem(role, allow_dangerous=False, check_bot_hierarchy=True, bot_top=bot_top):
+            raise ValueError(problem)
+
+
+def _guild_permission_bits(guild: dict[str, Any] | None) -> int:
+    if not guild:
+        return 0
+    try:
+        return int(guild.get("permissions") or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
+def can_change_role_settings(guild: dict[str, Any] | None, *, dev: bool) -> bool:
+    """ロール系設定を変えてよいか（ADMINISTRATOR または MANAGE_GUILD + MANAGE_ROLES）。"""
+    if dev:
+        return True
+    permissions = _guild_permission_bits(guild)
+    if permissions & ADMINISTRATOR:
+        return True
+    return bool(permissions & MANAGE_GUILD) and bool(permissions & MANAGE_ROLES)
 
 
 async def apply_guild_settings(
@@ -227,20 +454,22 @@ async def apply_guild_settings(
         value = payload.get("dry_run")
         fields["dry_run"] = value in (True, 1, "1", "true", "on", "yes")
     if "log_channel_id" in payload:
-        fields["log_channel_id"] = _to_int(payload.get("log_channel_id"))
+        fields["log_channel_id"] = _require_int(payload.get("log_channel_id"), field_name="ログチャンネル")
     if "ephemeral_public_commands" in payload:
         value = payload.get("ephemeral_public_commands")
         fields["ephemeral_public_commands"] = value in (True, 1, "1", "true", "on", "yes")
     if "quarantine_role_id" in payload:
-        fields["quarantine_role_id"] = _to_int(payload.get("quarantine_role_id"))
+        fields["quarantine_role_id"] = _require_int(payload.get("quarantine_role_id"), field_name="隔離ロール")
     if "admin_role_ids" in payload:
-        fields["admin_role_ids"] = _to_int_list(payload.get("admin_role_ids"))
+        fields["admin_role_ids"] = _require_int_list(payload.get("admin_role_ids"), field_name="管理者ロール")
     if "exempt_role_ids" in payload:
-        fields["exempt_role_ids"] = _to_int_list(payload.get("exempt_role_ids"))
+        fields["exempt_role_ids"] = _require_int_list(payload.get("exempt_role_ids"), field_name="除外ロール")
     if any(key in payload for key in ("decay_per_minute", "weights", "thresholds")):
         fields["overrides"] = _clean_overrides(payload)
     if not fields:
         raise ValueError("変更する項目を指定してください。")
+    current = await guild_settings.get_settings(db, guild_id)
+    validate_role_and_channel_fields(guild_id, fields, current=current)
     return await guild_settings.update_settings(db, guild_id, merge_overrides_flag=True, audit=audit, **fields)
 
 
@@ -270,6 +499,19 @@ def create_app(
         db = Database(web_settings.db_path)
         await db.connect()
         app.state.db = db
+
+        async def cleanup_loop() -> None:
+            """期限切れセッションを定期的に削除する（起動時・ログイン時だけでは溜まる）。"""
+            while True:
+                await asyncio.sleep(3600)
+                try:
+                    removed = await sessions.cleanup(db)
+                    if removed:
+                        logger.info("期限切れのダッシュボードセッションを %d 件削除しました", removed)
+                except Exception:  # noqa: BLE001 - 掃除の失敗で Web を止めない
+                    logger.exception("期限切れセッションの掃除に失敗しました")
+
+        cleanup_task = asyncio.create_task(cleanup_loop(), name="session-cleanup")
         try:
             # `SESSION_SECRET` 未設定でも再起動でセッションが全部壊れないよう、
             # 一度だけ生成した鍵を DB に保存して使う。
@@ -279,6 +521,9 @@ def create_app(
                 logger.info("期限切れのダッシュボードセッションを %d 件削除しました", removed)
             yield
         finally:
+            cleanup_task.cancel()
+            with suppress(asyncio.CancelledError):
+                await cleanup_task
             await db.close()
 
     app = FastAPI(title="DiscordBot ダッシュボード", docs_url=None, redoc_url=None, lifespan=lifespan)
@@ -304,7 +549,7 @@ def create_app(
         session_id = load_session_id(request.cookies.get(COOKIE_NAME), app.state.session_secret)
         if not session_id:
             return None
-        stored = await sessions.get(database, session_id)
+        stored = await sessions.get(database, session_id, token_key=app.state.session_secret)
         if stored is None:
             return None
         return Session(
@@ -334,6 +579,7 @@ def create_app(
             csrf=session.csrf,
             dev=session.dev,
             ttl_seconds=ttl_seconds,
+            token_key=app.state.session_secret,
         )
         session.issued_at = int(time.time())
         return session_id
@@ -394,12 +640,16 @@ def create_app(
 
     permission_cache: dict[str, tuple[float, list[dict[str, Any]]]] = {}
 
+    def permission_cache_key(session: Session) -> str:
+        """同じ人の別セッション（別ブラウザ・別端末）で権限結果を共有しない。"""
+        return session.session_id or f"user:{session.user_id}"
+
     async def current_guilds(session: Session) -> list[dict[str, Any]]:
         """現在の Discord 権限で操作可能なギルドを返す（Cookie は本人の識別だけに使う）。"""
         if session.dev or not session.access_token:
             # 開発ログインでは Discord へ問い合わせない（Bot のギルド一覧を使う）。
             return session.guilds
-        cached = permission_cache.get(session.user_id)
+        cached = permission_cache.get(permission_cache_key(session))
         now = time.monotonic()
         if cached is not None and now - cached[0] < 60:
             return cached[1]
@@ -414,7 +664,7 @@ def create_app(
         if len(permission_cache) >= 512:
             # 長く動かしてもユーザーごとのギルド一覧でメモリが増え続けないようにする。
             permission_cache.clear()
-        permission_cache[session.user_id] = (now, manageable)
+        permission_cache[permission_cache_key(session)] = (now, manageable)
         # ログイン後に参加サーバーが増減したら、セッションの一覧も更新する
         # （再ログインしなくても新しいサーバーがダッシュボードに出る）。
         if manageable != session.guilds:
@@ -445,7 +695,7 @@ def create_app(
 
     def check_csrf(request: Request, session: Session, payload: dict[str, Any] | None = None) -> None:
         token = request.headers.get("x-csrf-token") or (payload or {}).get("csrf")
-        if not token or token != session.csrf:
+        if not token or not hmac.compare_digest(str(token), str(session.csrf)):
             raise HTTPException(
                 status_code=403, detail="CSRF トークンが正しくありません。画面を再読み込みしてください。"
             )
@@ -454,6 +704,54 @@ def create_app(
         database = request.app.state.db
         assert database is not None
         return database
+
+    # ------------------------------------------------------------- レート制限・ヘッダー
+    rate_buckets: dict[tuple[str, str], list[float]] = defaultdict(list)
+
+    def rate_limited(bucket: str, key: str, *, limit: int, window: int) -> bool:
+        """短時間の試行を制限する（成功・失敗を問わず記録する）。"""
+        now = time.monotonic()
+        entries = rate_buckets[(bucket, key)]
+        entries[:] = [stamp for stamp in entries if now - stamp < window]
+        entries.append(now)
+        return len(entries) > limit
+
+    def client_ip(request: Request) -> str:
+        forwarded = request.headers.get("x-forwarded-for", "").split(",")[0].strip()
+        return forwarded or (request.client.host if request.client else "unknown")
+
+    @app.middleware("http")
+    async def harden(request: Request, call_next):
+        ip = client_ip(request)
+        if rate_limited("global", ip, limit=600, window=60):
+            return JSONResponse({"detail": "リクエストが多すぎます。時間をおいてください。"}, status_code=429)
+        if request.url.path.startswith("/auth") and rate_limited(f"auth:{request.url.path}", ip, limit=20, window=60):
+            logger.warning("認証エンドポイントへの試行が多すぎます path=%s ip=%s", request.url.path, ip)
+            return JSONResponse({"detail": "試行回数が多すぎます。1 分ほど待ってください。"}, status_code=429)
+        # 本体サイズの上限（Content-Length があれば先に見る）。
+        try:
+            declared = int(request.headers.get("content-length") or 0)
+        except ValueError:
+            declared = 0
+        if declared > MAX_BODY_BYTES:
+            return JSONResponse({"detail": "リクエストが大きすぎます。"}, status_code=413)
+        response = await call_next(request)
+        response.headers.setdefault("X-Content-Type-Options", "nosniff")
+        response.headers.setdefault("X-Frame-Options", "DENY")
+        response.headers.setdefault("Referrer-Policy", "same-origin")
+        response.headers.setdefault("Permissions-Policy", "geolocation=(), microphone=(), camera=()")
+        response.headers.setdefault(
+            "Content-Security-Policy",
+            "default-src 'self'; img-src 'self' https://cdn.discordapp.com data:; "
+            "style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline'; "
+            "frame-ancestors 'none'; base-uri 'none'; form-action 'self'",
+        )
+        if request.url.path.startswith(("/login", "/auth")):
+            # 認証画面・コールバックはキャッシュさせない（戻るボタンでの再送・情報残りを防ぐ）。
+            response.headers.setdefault("Cache-Control", "no-store")
+        if cookie_secure(request):
+            response.headers.setdefault("Strict-Transport-Security", "max-age=31536000; includeSubDomains")
+        return response
 
     def render(
         request: Request,
@@ -484,6 +782,12 @@ def create_app(
         )
 
     # -------------------------------------------------------------------- auth
+    def redirect_login_error(request: Request, code: str) -> RedirectResponse:
+        """ログイン失敗の戻り先。`state` Cookie は成否にかかわらず消す（再利用させない）。"""
+        response = RedirectResponse(f"/login?error={code}", status_code=302)
+        response.delete_cookie(STATE_COOKIE_NAME, path="/", secure=cookie_secure(request))
+        return response
+
     @app.get("/login", response_class=HTMLResponse)
     async def login_page(request: Request, error: str | None = None) -> HTMLResponse:
         session = await current_session(request)
@@ -517,27 +821,27 @@ def create_app(
         context = auth_log_context(request)
         if not code:
             logger.warning("OAuth2 コールバックに code がありません（%s）", context)
-            return RedirectResponse("/login?error=missing_code", status_code=302)
+            return redirect_login_error(request, "missing_code")
         cookie_state = request.cookies.get(STATE_COOKIE_NAME)
         if not cookie_state:
             # Cookie が届いていない（ブラウザが保存していない / SameSite で送られていない）。
             logger.warning("OAuth2 の state Cookie が届きませんでした（%s）", context)
-            return RedirectResponse("/login?error=state_missing", status_code=302)
+            return redirect_login_error(request, "state_missing")
         if not state_is_valid(cookie_state, state):
             logger.warning("OAuth2 の state が一致しません（%s）", context)
-            return RedirectResponse("/login?error=state_mismatch", status_code=302)
+            return redirect_login_error(request, "state_mismatch")
         try:
             token = await oauth.exchange_code(code)
         except Exception:
             # 主な原因: DISCORD_REDIRECT_URI が Developer Portal の登録値と一致しない / Secret 違い / 期限切れ code。
             logger.exception("Discord のトークン交換に失敗しました（%s）", context)
-            return RedirectResponse("/login?error=token_exchange", status_code=302)
+            return redirect_login_error(request, "token_exchange")
         try:
             user = await oauth.fetch_user(token)
             guilds = await oauth.fetch_guilds(token)
         except Exception:
             logger.exception("Discord のユーザー情報・ギルド一覧を取得できませんでした（%s）", context)
-            return RedirectResponse("/login?error=discord_profile", status_code=302)
+            return redirect_login_error(request, "discord_profile")
         session = Session(
             user_id=str(user.get("id", "")),
             name=str(user.get("global_name") or user.get("username") or "Discord ユーザー"),
@@ -547,6 +851,8 @@ def create_app(
             access_token=token,
         )
         await sessions.cleanup(db(request))
+        # 再ログイン時に同じ人の古いセッションを失効させる（盗まれた旧 Cookie を 12 時間使わせない）。
+        await sessions.delete_user_sessions(db(request), session.user_id)
         session_id = await store_session(request, session)
         cookie_value = sign_session_id(session_id, app.state.session_secret)
         response = RedirectResponse("/", status_code=302)
@@ -560,15 +866,36 @@ def create_app(
             session_cookie_kwargs(request)["secure"],
             context,
         )
+        with suppress(Exception):
+            await dashboard.record(
+                db(request),
+                guild_id=None,
+                actor=session.name,
+                action="auth.login",
+                detail={"guilds": len(session.guilds), "ip": client_ip(request)},
+                actor_id=session.user_id,
+                dev=session.dev,
+            )
         return response
 
     @app.post("/auth/dev")
     async def auth_dev(request: Request) -> RedirectResponse:
         if not web_settings.dev_enabled:
+            # 弱い/未設定のトークンは「無効」として扱う（理由は起動ログに残す）。
+            if web_settings.dev_token:
+                logger.warning(
+                    "DASHBOARD_DEV_TOKEN を無効化しました（16 文字未満、または非ループバック公開時に "
+                    "DASHBOARD_DEV_TOKEN_ALLOW_REMOTE 未設定）。"
+                )
             raise HTTPException(status_code=403, detail="開発用ログインは無効です。")
+        ip = client_ip(request)
+        if rate_limited("dev-login", ip, limit=5, window=60):
+            logger.warning("開発用ログインの試行が多すぎます ip=%s", ip)
+            raise HTTPException(status_code=429, detail="試行回数が多すぎます。1 分ほど待ってください。")
         form = await request.form()
         token = str(form.get("token", ""))
-        if token != web_settings.dev_token:
+        if not hmac.compare_digest(token, web_settings.dev_token):
+            logger.warning("開発用ログインに失敗しました ip=%s", ip)
             return RedirectResponse("/login?error=dev_token", status_code=302)
         known = {int(guild_id) for guild_id in bot_bridge.guild_ids()}
         guilds = [
@@ -582,7 +909,21 @@ def create_app(
             guilds=trimmed_guilds(guilds) or [{"id": "0", "name": "開発用サーバー", "icon": None}],
             dev=True,
         )
+        await sessions.delete_user_sessions(db(request), session.user_id)
         session_id = await store_session(request, session)
+        audit_db = db(request)
+        for guild in session.guilds:
+            guild_id = _to_int(guild.get("id"))
+            if guild_id:
+                await dashboard.record(
+                    audit_db,
+                    guild_id=guild_id,
+                    actor="開発モード",
+                    action="auth.dev_login",
+                    detail={"ip": ip},
+                    actor_id="dev",
+                    dev=True,
+                )
         response = RedirectResponse("/", status_code=302)
         response.set_cookie(
             COOKIE_NAME,
@@ -591,9 +932,36 @@ def create_app(
         )
         return response
 
-    @app.get("/auth/logout")
+    @app.get("/auth/logout", response_class=HTMLResponse)
+    async def auth_logout_confirm(request: Request) -> HTMLResponse:
+        """GET ではログアウトしない（リンク経由のログアウト CSRF を防ぐ）。
+
+        POST フォーム（CSRF トークン付き）を出すだけにする。
+        """
+        session = await current_session(request)
+        csrf = session.csrf if session is not None else ""
+        return templates.TemplateResponse(
+            request=request,
+            name="logout.html",
+            context={"csrf": csrf, "asset_version": version},
+        )
+
+    @app.post("/auth/logout")
     async def auth_logout(request: Request) -> RedirectResponse:
-        """Cookie を消すだけでなく、DB のセッションも削除する。"""
+        """Cookie を消すだけでなく、DB のセッションも削除する（POST + CSRF）。"""
+        session = await current_session(request)
+        form = await request.form()
+        if session is not None:
+            check_csrf(request, session, dict(form))
+            await dashboard.record(
+                db(request),
+                guild_id=None,
+                actor=session.name,
+                action="auth.logout",
+                detail={},
+                actor_id=session.user_id,
+                dev=session.dev,
+            )
         session_id = load_session_id(request.cookies.get(COOKIE_NAME), app.state.session_secret)
         if session_id and request.app.state.db is not None:
             await sessions.delete(request.app.state.db, session_id)
@@ -606,11 +974,13 @@ def create_app(
     async def overview(request: Request, session: Session = Depends(page_session)) -> HTMLResponse:
         database = db(request)
         cards: list[dict[str, Any]] = []
+        # 概要も fail-closed にする。Discord の権限を再確認できないときは、
+        # 保存済み一覧から集計を出さない（権限剥奪後・失効後も見えてしまうため）。
         try:
-            # ログイン後参加したサーバーも出す（60 秒キャッシュ）。Discord が不調なら保存済み一覧を使う。
             guilds = await current_guilds(session)
         except HTTPException:
-            guilds = session.guilds
+            guilds = []
+            logger.warning("権限を確認できないため、概要の集計を表示しません user=%s", session.user_id)
         for guild in guilds:
             guild_id = _to_int(guild.get("id"))
             if guild_id is None:
@@ -648,6 +1018,35 @@ def create_app(
             absent_total=len(cards) - present,
         )
 
+    def settings_snapshot(settings: guild_settings.GuildSettings) -> dict[str, Any]:
+        """監査ログに残す設定値（秘密情報は含まない）。"""
+        return {
+            "preset": settings.preset,
+            "dry_run": settings.dry_run,
+            "log_channel_id": settings.log_channel_id,
+            "admin_role_ids": settings.admin_role_ids,
+            "exempt_role_ids": settings.exempt_role_ids,
+            "quarantine_role_id": settings.quarantine_role_id,
+            "overrides": settings.overrides,
+            "ephemeral_public_commands": settings.ephemeral_public_commands,
+        }
+
+    def role_settings_changed(current: guild_settings.GuildSettings, payload: dict[str, Any]) -> bool:
+        """ロール系の値が実際に変わるか（変わらないフォーム送信で権限を要求しない）。"""
+        for key in ("admin_role_ids", "exempt_role_ids"):
+            if key in payload and _require_int_list(payload.get(key), field_name="ロール") != getattr(current, key):
+                return True
+        return bool(
+            "quarantine_role_id" in payload
+            and _require_int(payload.get("quarantine_role_id"), field_name="隔離ロール") != current.quarantine_role_id
+        )
+
+    def audit_context(session: Session, ip: str | None = None) -> dict[str, Any]:
+        detail: dict[str, Any] = {"actor_id": session.user_id, "dev": session.dev}
+        if ip:
+            detail["ip"] = ip
+        return detail
+
     @app.get("/guilds/{guild_id}/settings", response_class=HTMLResponse)
     async def settings_page(request: Request, guild_id: int, session: Session = Depends(page_session)) -> HTMLResponse:
         guild = await guild_access(session, guild_id)
@@ -672,7 +1071,7 @@ def create_app(
 
     @app.post("/guilds/{guild_id}/settings")
     async def settings_save(request: Request, guild_id: int, session: Session = Depends(page_session)):
-        await guild_access(session, guild_id)
+        guild = await guild_access(session, guild_id)
         form = await request.form()
         payload = dict(form)
         # チェックボックスは未チェックだと送信されないため、明示的に真偽を入れる。
@@ -685,15 +1084,36 @@ def create_app(
             key: form.get(f"weight_{key}") for key in tuning.HEAT_WEIGHTS if form.get(f"weight_{key}") not in (None, "")
         }
         check_csrf(request, session, payload)
+        database = db(request)
+        current = await guild_settings.get_settings(database, guild_id)
+        if role_settings_changed(current, payload) and not can_change_role_settings(guild, dev=session.dev):
+            return RedirectResponse(
+                f"/guilds/{guild_id}/settings?error={quote('ロールの設定変更には管理者、または「サーバー管理」と「ロールの管理」の両方の権限が必要です。')}",
+                status_code=302,
+            )
         try:
             await apply_guild_settings(
-                db(request),
+                database,
                 guild_id,
                 payload,
                 audit={
                     "actor": session.name,
                     "action": "settings.update",
-                    "detail": {"preset": payload.get("preset"), "dry_run": payload.get("dry_run")},
+                    "detail": {
+                        **audit_context(session, client_ip(request)),
+                        "before": settings_snapshot(current),
+                        "changes": {
+                            key: payload.get(key)
+                            for key in (
+                                "preset",
+                                "dry_run",
+                                "log_channel_id",
+                                "admin_role_ids",
+                                "exempt_role_ids",
+                                "quarantine_role_id",
+                            )
+                        },
+                    },
                 },
             )
         except ValueError as error:
@@ -721,31 +1141,51 @@ def create_app(
 
     @app.post("/guilds/{guild_id}/welcome")
     async def welcome_save(request: Request, guild_id: int, session: Session = Depends(page_session)):
-        await guild_access(session, guild_id)
+        guild = await guild_access(session, guild_id)
         form = await request.form()
         payload = dict(form)
         check_csrf(request, session, payload)
-        fields: dict[str, Any] = {}
-        if form.get("channel_id") is not None:
-            # 空文字は「未設定」として保存する（既存のチャンネルを残さない）。
-            fields["channel_id"] = _to_int(form.get("channel_id"))
-        for key in ("join_message", "leave_message", "embed_title"):
-            if form.get(key) is not None:
-                # 空欄も渡して検証エラーにする（黙って既存値を残さない）。
-                fields[key] = form.get(key)
-        if form.get("embed_color") not in (None, ""):
-            fields["embed_color"] = form.get("embed_color")
-        if form.get("auto_role_ids") is not None:
-            fields["auto_role_ids"] = _to_int_list(form.get("auto_role_ids"))
-        fields["enabled"] = form.get("enabled") in ("1", "true", "on", "yes")
+        database = db(request)
         try:
+            fields: dict[str, Any] = {}
+            if form.get("channel_id") is not None:
+                # 空文字は「未設定」として保存する（既存のチャンネルを残さない）。
+                fields["channel_id"] = _require_int(form.get("channel_id"), field_name="通知チャンネル")
+            for key in ("join_message", "leave_message", "embed_title"):
+                if form.get(key) is not None:
+                    value = form.get(key)
+                    if not isinstance(value, str):
+                        raise ValueError("メッセージは文字列で入力してください。")
+                    # 空欄も渡して検証エラーにする（黙って既存値を残さない）。
+                    fields[key] = value
+            if form.get("embed_color") not in (None, ""):
+                fields["embed_color"] = form.get("embed_color")
+            if form.get("auto_role_ids") is not None:
+                fields["auto_role_ids"] = _require_int_list(form.get("auto_role_ids"), field_name="自動付与ロール")
+            fields["enabled"] = form.get("enabled") in ("1", "true", "on", "yes")
+            current = await welcome.get_settings(database, guild_id)
+            validate_welcome_fields(guild_id, fields, current=current)
+            if fields.get(
+                "auto_role_ids", current.auto_role_ids
+            ) != current.auto_role_ids and not can_change_role_settings(guild, dev=session.dev):
+                raise ValueError(
+                    "自動付与ロールの変更には管理者、または「サーバー管理」と「ロールの管理」の両方の権限が必要です。"
+                )
             await welcome.update_settings(
-                db(request),
+                database,
                 guild_id,
                 audit={
                     "actor": session.name,
                     "action": "welcome.update",
-                    "detail": {"enabled": fields.get("enabled")},
+                    "detail": {
+                        **audit_context(session, client_ip(request)),
+                        "before": {
+                            "channel_id": current.channel_id,
+                            "auto_role_ids": current.auto_role_ids,
+                            "enabled": current.enabled,
+                        },
+                        "changes": {key: fields.get(key) for key in ("channel_id", "auto_role_ids", "enabled")},
+                    },
                 },
                 **fields,
             )
@@ -845,31 +1285,38 @@ def create_app(
         detection = await detection_service.get(db(request), detection_id)
         if detection is None or detection.guild_id != guild_id:
             return RedirectResponse(f"/guilds/{guild_id}/logs?error=not_found", status_code=302)
-        # 検知の解除と Heat のリセットは 1 つのトランザクションで行う。
+        # 検知の解除・Heat のリセット・監査ログを 1 つのトランザクションで行う。
+        released_by = _to_int(session.user_id) or 0
         released = await detection_service.release_and_reset_heat(
-            db(request), detection_id, guild_id=guild_id, user_id=detection.user_id, released_by=0
+            db(request),
+            detection_id,
+            guild_id=guild_id,
+            user_id=detection.user_id,
+            released_by=released_by,
+            audit={
+                "actor": session.name,
+                "action": "detection.release",
+                "detail": {"detection_id": detection_id, "user_id": detection.user_id, **audit_context(session)},
+                "actor_id": session.user_id,
+                "dev": session.dev,
+            },
         )
         if not released:
             return RedirectResponse(f"/guilds/{guild_id}/logs?error=already_released", status_code=302)
-        await dashboard.record(
-            db(request),
-            guild_id=guild_id,
-            actor=session.name,
-            action="detection.release",
-            detail={"detection_id": detection_id, "user_id": detection.user_id},
-        )
         # Web からは Discord 側のタイムアウト・隔離ロールを解除できないため、その旨を明示する。
         return RedirectResponse(f"/guilds/{guild_id}/logs?released=web", status_code=302)
 
     # ---------------------------------------------------------------------- api
     @app.get("/api/me")
-    async def api_me(session: Session = Depends(api_session)) -> dict[str, Any]:
+    async def api_me(request: Request, session: Session = Depends(api_session)) -> dict[str, Any]:
+        # 保存済みの一覧ではなく、現在の権限で確認したギルドを返す。
+        guilds = await current_guilds(session)
         return {
             "user_id": session.user_id,
             "name": session.name,
             "dev": session.dev,
             "csrf": session.csrf,
-            "guilds": session.guilds,
+            "guilds": guilds,
         }
 
     @app.get("/api/status")
@@ -884,9 +1331,9 @@ def create_app(
         }
 
     @app.get("/api/guilds")
-    async def api_guilds(session: Session = Depends(api_session)) -> list[dict[str, Any]]:
+    async def api_guilds(request: Request, session: Session = Depends(api_session)) -> list[dict[str, Any]]:
         result: list[dict[str, Any]] = []
-        for guild in session.guilds:
+        for guild in await current_guilds(session):
             guild_id = _to_int(guild.get("id"))
             snapshot = bot_bridge.find_guild(guild_id) if guild_id is not None else None
             result.append(
@@ -922,18 +1369,33 @@ def create_app(
         request: Request,
         session: Session = Depends(api_session),
     ) -> dict[str, Any]:
-        await guild_access(session, guild_id)
+        guild = await guild_access(session, guild_id)
         payload = await _json_body(request)
         check_csrf(request, session, payload)
+        # JSON API では配列以外を受け付けない（文字列を 1 文字ずつ分解して保存しない）。
+        for key in ("admin_role_ids", "exempt_role_ids"):
+            if key in payload and not isinstance(payload[key], list | None):
+                raise HTTPException(status_code=400, detail=f"{key} は配列で指定してください。")
+        database = db(request)
+        current = await guild_settings.get_settings(database, guild_id)
+        if role_settings_changed(current, payload) and not can_change_role_settings(guild, dev=session.dev):
+            raise HTTPException(
+                status_code=403,
+                detail="ロールの設定変更には管理者、または「サーバー管理」と「ロールの管理」の両方の権限が必要です。",
+            )
         try:
             updated = await apply_guild_settings(
-                db(request),
+                database,
                 guild_id,
                 payload,
                 audit={
                     "actor": session.name,
                     "action": "settings.update",
-                    "detail": {"fields": sorted(key for key in payload if key != "csrf")},
+                    "detail": {
+                        **audit_context(session, client_ip(request)),
+                        "before": settings_snapshot(current),
+                        "changes": {key: value for key, value in payload.items() if key != "csrf"},
+                    },
                 },
             )
         except ValueError as error:
@@ -971,29 +1433,49 @@ def create_app(
         request: Request,
         session: Session = Depends(api_session),
     ) -> dict[str, Any]:
-        await guild_access(session, guild_id)
+        guild = await guild_access(session, guild_id)
         payload = await _json_body(request)
         check_csrf(request, session, payload)
-        fields: dict[str, Any] = {}
-        for key in (
-            "channel_id",
-            "join_message",
-            "leave_message",
-            "embed_title",
-            "embed_color",
-            "auto_role_ids",
-            "enabled",
-        ):
-            if key in payload:
-                fields[key] = payload[key]
+        database = db(request)
+        current = await welcome.get_settings(database, guild_id)
         try:
+            fields: dict[str, Any] = {}
+            if "channel_id" in payload:
+                fields["channel_id"] = _require_int(payload.get("channel_id"), field_name="通知チャンネル")
+            for key in ("join_message", "leave_message", "embed_title"):
+                if key in payload:
+                    if not isinstance(payload[key], str):
+                        raise ValueError(f"{key} は文字列で指定してください。")
+                    fields[key] = payload[key]
+            if "embed_color" in payload:
+                fields["embed_color"] = payload["embed_color"]
+            if "auto_role_ids" in payload:
+                fields["auto_role_ids"] = _require_int_list(payload.get("auto_role_ids"), field_name="自動付与ロール")
+                if fields["auto_role_ids"] != current.auto_role_ids and not can_change_role_settings(
+                    guild, dev=session.dev
+                ):
+                    raise HTTPException(
+                        status_code=403,
+                        detail="自動付与ロールの変更には管理者、または「サーバー管理」と「ロールの管理」の両方の権限が必要です。",
+                    )
+            if "enabled" in payload:
+                fields["enabled"] = welcome.strict_bool(payload["enabled"], field_name="enabled")
+            validate_welcome_fields(guild_id, fields, current=current)
             updated = await welcome.update_settings(
-                db(request),
+                database,
                 guild_id,
                 audit={
                     "actor": session.name,
                     "action": "welcome.update",
-                    "detail": {"fields": sorted(fields)},
+                    "detail": {
+                        **audit_context(session, client_ip(request)),
+                        "before": {
+                            "channel_id": current.channel_id,
+                            "auto_role_ids": current.auto_role_ids,
+                            "enabled": current.enabled,
+                        },
+                        "changes": {key: fields.get(key) for key in ("channel_id", "auto_role_ids", "enabled")},
+                    },
                 },
                 **fields,
             )
@@ -1016,6 +1498,7 @@ def create_app(
     ) -> dict[str, Any]:
         guild = await guild_access(session, guild_id)
         payload = await _json_body(request)
+        check_csrf(request, session, payload)
         message = str(payload.get("join_message") or payload.get("message") or "")
         if not message.strip():
             raise HTTPException(status_code=400, detail="プレビューするメッセージを入力してください。")
@@ -1068,17 +1551,21 @@ def create_app(
         if detection is None or detection.guild_id != guild_id:
             raise HTTPException(status_code=404, detail="検知ログが見つかりません。")
         released = await detection_service.release_and_reset_heat(
-            db(request), detection_id, guild_id=guild_id, user_id=detection.user_id, released_by=0
+            db(request),
+            detection_id,
+            guild_id=guild_id,
+            user_id=detection.user_id,
+            released_by=_to_int(session.user_id) or 0,
+            audit={
+                "actor": session.name,
+                "action": "detection.release",
+                "detail": {"detection_id": detection_id, "user_id": detection.user_id, **audit_context(session)},
+                "actor_id": session.user_id,
+                "dev": session.dev,
+            },
         )
         if not released:
             raise HTTPException(status_code=409, detail="この検知はすでに解除済みです。")
-        await dashboard.record(
-            db(request),
-            guild_id=guild_id,
-            actor=session.name,
-            action="detection.release",
-            detail={"detection_id": detection_id, "user_id": detection.user_id},
-        )
         # Web からは Discord のタイムアウト・隔離ロールを解除しない（Bot のボタンで解除する）。
         return {
             "detection_id": detection_id,
@@ -1098,6 +1585,8 @@ def create_app(
                 "id": log.id,
                 "guild_id": log.guild_id,
                 "actor": log.actor,
+                "actor_id": log.actor_id,
+                "dev": log.dev,
                 "action": log.action,
                 "detail": log.detail,
                 "created_at": log.created_at,

@@ -18,14 +18,19 @@ THRESHOLDS: dict[str, int] = {
 
 DANGEROUS_ACTIONS: frozenset[str] = frozenset(THRESHOLDS)
 
-# 権限剥奪で外す危険権限（管理者・サーバー管理・ロール/チャンネル管理・BAN/Kick）。
+# 権限剥奪で外す危険権限（管理者・サーバー管理・ロール/チャンネル管理・BAN/Kick など）。
+# Webhook 作成・タイムアウト・スレッド管理・全体メンションも荒らしの手段になるため含める。
 DANGEROUS_PERMISSION_NAMES: tuple[str, ...] = (
     "administrator",
     "manage_guild",
     "manage_roles",
     "manage_channels",
+    "manage_webhooks",
     "ban_members",
     "kick_members",
+    "moderate_members",
+    "manage_threads",
+    "mention_everyone",
 )
 
 
@@ -43,8 +48,8 @@ def is_over_threshold(action: str, count_in_window: int) -> bool:
 
 
 def recent_count(timestamps: Sequence[float], now: float, window: int) -> int:
-    """直近 `window` 秒に収まる操作回数を返す。"""
-    return sum(1 for stamp in timestamps if now - stamp <= window)
+    """直近 `window` 秒に収まる操作回数を返す（未来のタイムスタンプは数えない）。"""
+    return sum(1 for stamp in timestamps if 0 <= now - stamp <= window)
 
 
 def should_trigger(action: str, timestamps: Sequence[float], now: float, window: int) -> tuple[bool, int]:

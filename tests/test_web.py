@@ -205,13 +205,14 @@ def test_settings_update_validates_threshold_order(seeded):
 def test_welcome_preview_renders_placeholders(seeded):
     app = create_app(settings=web_settings(seeded.parent), oauth_client=FakeOAuth())
     with TestClient(app) as client:
-        login(client)
+        me = login(client)
         response = client.post(
             f"/api/guilds/{GOOD_GUILD}/welcome/preview",
             json={
                 "join_message": "{user} さん、{server} へようこそ！{count} 人目です。",
                 "embed_title": "{server} へようこそ",
                 "embed_color": "#2F6B4F",
+                "csrf": me["csrf"],
             },
         )
         assert response.status_code == 200, response.text
@@ -267,12 +268,14 @@ def test_dev_login_is_disabled_by_default(seeded):
 
 def test_dev_login_works_when_explicitly_enabled(seeded):
     bot_bridge.set_snapshot({"ready": True, "guilds": [{"id": GOOD_GUILD, "name": "管理サーバー"}], "latency_ms": 12})
-    app = create_app(settings=web_settings(seeded.parent, dev_token="local-dev"), oauth_client=FakeOAuth())
+    app = create_app(
+        settings=web_settings(seeded.parent, dev_token="local-dev-token-0123456789"), oauth_client=FakeOAuth()
+    )
     with TestClient(app) as client:
         denied = client.post("/auth/dev", data={"token": "wrong"}, follow_redirects=False)
         assert denied.status_code == 302
         assert "dev_token" in denied.headers["location"]
-        ok = client.post("/auth/dev", data={"token": "local-dev"}, follow_redirects=False)
+        ok = client.post("/auth/dev", data={"token": "local-dev-token-0123456789"}, follow_redirects=False)
         assert ok.status_code == 302
         me = client.get("/api/me").json()
         assert me["dev"] is True
@@ -379,6 +382,38 @@ def test_all_pages_render_after_login(seeded):
 
 
 def test_settings_html_form_saves_and_unchecks_dry_run(seeded):
+    # ロール・チャンネルの設定は Bot のスナップショットと照合される（実在・危険権限の検証）。
+    bot_bridge.set_snapshot(
+        {
+            "ready": True,
+            "guilds": [
+                {
+                    "id": GOOD_GUILD,
+                    "name": "管理サーバー",
+                    "bot_top_role_position": 50,
+                    "channels": [{"id": 555, "name": "mod-log", "type": "text"}],
+                    "roles": [
+                        {
+                            "id": 1,
+                            "name": "モデレーター",
+                            "position": 10,
+                            "permissions": 0,
+                            "managed": False,
+                            "is_default": False,
+                        },
+                        {
+                            "id": 2,
+                            "name": "準モデレーター",
+                            "position": 5,
+                            "permissions": 0,
+                            "managed": False,
+                            "is_default": False,
+                        },
+                    ],
+                }
+            ],
+        }
+    )
     app = create_app(settings=web_settings(seeded.parent), oauth_client=FakeOAuth())
     with TestClient(app) as client:
         me = login(client)
@@ -717,10 +752,14 @@ def test_web_settings_derives_public_url(tmp_path):
 def test_logout_deletes_server_side_session(seeded):
     app = create_app(settings=web_settings(seeded.parent), oauth_client=FakeOAuth())
     with TestClient(app) as client:
-        assert login(client)["user_id"] == "1"
+        me = login(client)
+        assert me["user_id"] == "1"
         cookie = client.cookies.get("pickle_dashboard")
         assert cookie and len(cookie) < 300
-        client.get("/auth/logout", follow_redirects=False)
+        # GET ではログアウトしない（CSRF 対策）。POST + CSRF で削除する。
+        assert client.get("/auth/logout", follow_redirects=False).status_code == 200
+        assert client.get("/api/me").status_code == 200
+        client.post("/auth/logout", data={"csrf": me["csrf"]}, follow_redirects=False)
         assert client.get("/api/me").status_code == 401
 
     async def rows() -> int:
@@ -937,3 +976,169 @@ def test_stale_guild_in_session_is_rejected_by_live_permissions(seeded):
         response = client.get("/api/guilds/999/settings")
         assert response.status_code == 403
         assert client.get("/api/me").status_code == 200
+
+
+# --------------------------------------------------------------------------- #
+# Muse 監査（2026-12-10）: Web 側の権限昇格・型検証・セキュリティヘッダー
+# --------------------------------------------------------------------------- #
+def _snapshot_for(guild_id: int, *, role_ids: list[int] | None = None, dangerous_ids: list[int] | None = None) -> None:
+    roles = [
+        {
+            "id": 100,
+            "name": "@everyone",
+            "position": 0,
+            "permissions": 0,
+            "managed": False,
+            "is_default": True,
+        },
+        {
+            "id": 1,
+            "name": "モデレーター",
+            "position": 10,
+            "permissions": 0,
+            "managed": False,
+            "is_default": False,
+        },
+        {
+            "id": 3,
+            "name": "管理者",
+            "position": 40,
+            "permissions": 1 << 3,
+            "managed": False,
+            "is_default": False,
+        },
+    ]
+    bot_bridge.set_snapshot(
+        {
+            "ready": True,
+            "guilds": [
+                {
+                    "id": guild_id,
+                    "name": "管理サーバー",
+                    "bot_top_role_position": 50,
+                    "channels": [{"id": 555, "name": "mod-log", "type": "text"}],
+                    "roles": roles,
+                }
+            ],
+        }
+    )
+
+
+def test_role_settings_require_manage_roles_permission(seeded):
+    """MANAGE_GUILD だけの人はロール設定を変えられない（管理者は通る）。"""
+    _snapshot_for(MANAGE_GUILD_ONLY)
+    app = create_app(settings=web_settings(seeded.parent), oauth_client=FakeOAuth())
+    with TestClient(app) as client:
+        me = login(client)
+        response = client.put(
+            f"/api/guilds/{MANAGE_GUILD_ONLY}/settings",
+            json={"admin_role_ids": [1], "csrf": me["csrf"]},
+        )
+        assert response.status_code == 403, response.text
+
+
+def test_role_settings_reject_everyone_and_dangerous_roles(seeded):
+    _snapshot_for(GOOD_GUILD)
+    app = create_app(settings=web_settings(seeded.parent), oauth_client=FakeOAuth())
+    with TestClient(app) as client:
+        me = login(client)
+        everyone = client.put(
+            f"/api/guilds/{GOOD_GUILD}/settings",
+            json={"quarantine_role_id": 100, "csrf": me["csrf"]},
+        )
+        assert everyone.status_code == 400
+        dangerous = client.put(
+            f"/api/guilds/{GOOD_GUILD}/settings",
+            json={"auto_role_ids": [3], "csrf": me["csrf"]},
+        )
+        assert dangerous.status_code == 400
+        missing = client.put(
+            f"/api/guilds/{GOOD_GUILD}/settings",
+            json={"log_channel_id": 999, "csrf": me["csrf"]},
+        )
+        assert missing.status_code == 400
+
+
+def test_welcome_api_rejects_wrong_types(seeded):
+    _snapshot_for(GOOD_GUILD)
+    app = create_app(settings=web_settings(seeded.parent), oauth_client=FakeOAuth())
+    with TestClient(app) as client:
+        me = login(client)
+        assert (
+            client.put(
+                f"/api/guilds/{GOOD_GUILD}/welcome",
+                json={"enabled": "false", "csrf": me["csrf"]},
+            ).status_code
+            == 400
+        )
+        assert (
+            client.put(
+                f"/api/guilds/{GOOD_GUILD}/welcome",
+                json={"join_message": None, "csrf": me["csrf"]},
+            ).status_code
+            == 400
+        )
+        assert (
+            client.put(
+                f"/api/guilds/{GOOD_GUILD}/welcome",
+                json={"auto_role_ids": "123", "csrf": me["csrf"]},
+            ).status_code
+            == 400
+        )
+
+
+def test_security_headers_are_present():
+    app = create_app(settings=WebSettings(db_path=Path("/tmp/unused.db")), oauth_client=FakeOAuth())
+    with TestClient(app) as client:
+        response = client.get("/login")
+    assert response.headers["X-Frame-Options"] == "DENY"
+    assert response.headers["X-Content-Type-Options"] == "nosniff"
+    assert "frame-ancestors 'none'" in response.headers["Content-Security-Policy"]
+    assert response.headers["Cache-Control"] == "no-store"
+
+
+def test_short_dev_token_is_disabled(seeded):
+    app = create_app(settings=web_settings(seeded.parent, dev_token="short"), oauth_client=FakeOAuth())
+    with TestClient(app) as client:
+        assert client.post("/auth/dev", data={"token": "short"}, follow_redirects=False).status_code == 403
+
+
+def test_session_id_is_hashed_in_database(seeded):
+    app = create_app(settings=web_settings(seeded.parent), oauth_client=FakeOAuth())
+    with TestClient(app) as client:
+        login(client)
+        cookie = client.cookies.get("pickle_dashboard")
+    session_id = load_session_id(cookie, "test-session-secret")
+    assert session_id
+
+    async def rows() -> list[tuple[str, str | None]]:
+        db = Database(seeded)
+        await db.connect()
+        try:
+            cursor = await db.conn.execute("SELECT session_id, access_token FROM web_sessions")
+            result = [(str(row[0]), row[1]) for row in await cursor.fetchall()]
+            await cursor.close()
+            return result
+        finally:
+            await db.close()
+
+    stored = asyncio.run(rows())
+    assert stored
+    assert all(raw != session_id for raw, _ in stored)
+    assert all("access-token" not in (token or "") for _, token in stored)
+
+
+def test_settings_api_rejects_non_numeric_and_list_values(seeded):
+    app = create_app(settings=web_settings(seeded.parent), oauth_client=FakeOAuth())
+    with TestClient(app) as client:
+        me = login(client)
+        bad_decay = client.put(
+            f"/api/guilds/{GOOD_GUILD}/settings",
+            json={"decay_per_minute": [1, 2], "csrf": me["csrf"]},
+        )
+        assert bad_decay.status_code == 400
+        bad_roles = client.put(
+            f"/api/guilds/{GOOD_GUILD}/settings",
+            json={"admin_role_ids": "1,2", "csrf": me["csrf"]},
+        )
+        assert bad_roles.status_code == 400

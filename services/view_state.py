@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import sqlite3
+import uuid
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -13,6 +15,18 @@ STATUS_PENDING = "pending"
 STATUS_EXECUTING = "executing"
 STATUS_CANCELED = "canceled"
 STATUS_INTERRUPTED = "interrupted"
+
+# 保存できる状態（壊れた値で「操作済み」判定をすり抜けさせない）。
+ALLOWED_STATUSES: frozenset[str] = frozenset({STATUS_PENDING, STATUS_EXECUTING, STATUS_CANCELED, STATUS_INTERRUPTED})
+# `claim()` で遷移させられる状態。`pending` へは戻せない（二重取得になるため）。
+CLAIMABLE_STATUSES: frozenset[str] = frozenset({STATUS_EXECUTING, STATUS_CANCELED})
+
+
+def _validate_status(status: str) -> str:
+    if status not in ALLOWED_STATUSES:
+        raise ValueError(f"不明な状態です: {status}")
+    return status
+
 
 # 実行中のまま残った確認を「中断」とみなすまでの時間。
 # プロセス停止や例外で `executing` が残ると実行もキャンセルもできなくなるため、
@@ -51,7 +65,8 @@ def status_of(state: ViewState | None) -> str:
     """確認の状態（`pending` / `executing` / `canceled` / `interrupted`）。"""
     if state is None:
         return ""
-    return str(state.payload.get("status") or STATUS_PENDING)
+    value = str(state.payload.get("status") or STATUS_PENDING)
+    return value if value in ALLOWED_STATUSES else STATUS_INTERRUPTED
 
 
 def _is_stale(updated_at: str | None, *, now: datetime | None = None, seconds: int = STALE_EXECUTING_SECONDS) -> bool:
@@ -88,7 +103,20 @@ async def save(
     payload: dict[str, Any] | None = None,
 ) -> ViewState:
     payload = payload or {}
+    if "status" in payload:
+        _validate_status(str(payload["status"]))
     async with db.transaction() as conn:
+        cursor = await conn.execute("SELECT * FROM view_states WHERE message_id = ?", (message_id,))
+        row = await cursor.fetchone()
+        await cursor.close()
+        existing = _row(row) if row else None
+        if existing is not None:
+            # 実行中・取消済み・結果不明の状態を、無条件の上書きで `pending` に戻さない。
+            current = status_of(existing)
+            if current in (STATUS_EXECUTING, STATUS_CANCELED, STATUS_INTERRUPTED) and "status" not in payload:
+                payload = {**payload, "status": current}
+            if "claim_token" in existing.payload and "claim_token" not in payload:
+                payload["claim_token"] = existing.payload["claim_token"]
         await conn.execute(
             """
             INSERT INTO view_states (message_id, guild_id, kind, payload, updated_at)
@@ -139,6 +167,8 @@ async def update_payload(
             return None
         if require_status is not None and status_of(state) != require_status:
             return None
+        if "status" in fields:
+            _validate_status(str(fields["status"]))
         payload = {**state.payload, **fields}
         updated_at = _now()
         await conn.execute(
@@ -158,7 +188,13 @@ async def claim(db: Database, message_id: int, kind: str, *, status: str = STATU
     中断されたものとして `interrupted` に移し、以後は取得できない（結果不明のまま
     二重に処置しないため）。このプロセスで実行中の確認（`db.active_claims`）は
     対象外とする。中断の扱いは `recover_interrupted()` も参照。
+
+    戻り値の `payload["claim_token"]` は今回の取得を表す世代トークン。失敗して
+    `pending` に戻すときは `release_claim(..., token=...)` に渡す（古いハンドラが
+    他人の実行を戻さないため）。
     """
+    if status not in CLAIMABLE_STATUSES:
+        raise ValueError(f"claim では {sorted(CLAIMABLE_STATUSES)} だけを指定できます。")
     async with db.transaction() as conn:
         cursor = await conn.execute("SELECT * FROM view_states WHERE message_id = ?", (message_id,))
         row = await cursor.fetchone()
@@ -176,7 +212,7 @@ async def claim(db: Database, message_id: int, kind: str, *, status: str = STATU
             return None
         if current != STATUS_PENDING:
             return None
-        payload = {**state.payload, "status": status}
+        payload = {**state.payload, "status": status, "claim_token": uuid.uuid4().hex}
         updated_at = _now()
         await conn.execute(
             "UPDATE view_states SET payload = ?, updated_at = ? WHERE message_id = ?",
@@ -185,11 +221,13 @@ async def claim(db: Database, message_id: int, kind: str, *, status: str = STATU
     return ViewState(message_id, state.guild_id, state.kind, payload, updated_at)
 
 
-async def release_claim(db: Database, message_id: int) -> bool:
+async def release_claim(db: Database, message_id: int, *, token: str | None = None) -> bool:
     """実行に失敗した確認を `pending` に戻し、再試行できるようにする。
 
     戻すのは `executing` の確認だけ。`interrupted`（結果不明）は戻さない。
     結果が分からないまま再実行すると、二重に処置する可能性があるため。
+    `token` を渡した場合は、その確認を取得したときの世代と一致する場合だけ戻す
+    （古いハンドラが別の実行を巻き戻さないため）。
     """
     async with db.transaction() as conn:
         cursor = await conn.execute("SELECT * FROM view_states WHERE message_id = ?", (message_id,))
@@ -198,7 +236,10 @@ async def release_claim(db: Database, message_id: int) -> bool:
         state = _row(row) if row else None
         if state is None or status_of(state) != STATUS_EXECUTING:
             return False
+        if token is not None and state.payload.get("claim_token") != token:
+            return False
         payload = {**state.payload, "status": STATUS_PENDING}
+        payload.pop("claim_token", None)
         await conn.execute(
             "UPDATE view_states SET payload = ?, updated_at = ? WHERE message_id = ?",
             (json.dumps(payload, ensure_ascii=False), _now(), message_id),
@@ -221,10 +262,17 @@ async def recover_interrupted(db: Database, *, max_age_seconds: int | None = Non
         (datetime.now(UTC) - timedelta(seconds=max_age_seconds)).isoformat() if max_age_seconds is not None else None
     )
     async with db.transaction() as conn:
-        if cutoff is None:
+        # 全行をメモリへ読み込まない（行数が増えても起動時の書き込み停止を短くする）。
+        query = "SELECT * FROM view_states WHERE json_extract(payload, '$.status') = ?"
+        params: tuple[Any, ...] = (STATUS_EXECUTING,)
+        if cutoff is not None:
+            query += " AND updated_at < ?"
+            params = (*params, cutoff)
+        try:
+            cursor = await conn.execute(query, params)
+        except sqlite3.OperationalError:
+            # JSON1 が使えない SQLite では従来どおり全行を読む。
             cursor = await conn.execute("SELECT * FROM view_states")
-        else:
-            cursor = await conn.execute("SELECT * FROM view_states WHERE updated_at < ?", (cutoff,))
         rows = await cursor.fetchall()
         await cursor.close()
         moved = 0

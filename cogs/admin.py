@@ -13,11 +13,14 @@ from discord import app_commands
 from discord.ext import commands
 
 from cogs.ui import (
+    channel_usable_problem,
     display_reason,
     ensure_action,
     error_embed,
     field,
     info_embed,
+    member_has_permission,
+    member_outranks,
     moderator_only,
     snapshot_payload,
     store_reason,
@@ -170,6 +173,36 @@ class ReasonModal(discord.ui.Modal, title="理由を入力"):
         )
 
 
+async def _hierarchy_blocked(interaction: discord.Interaction, state: ViewState, *, target_id: int) -> bool:
+    """確認の実行時に対象との階層を再検証する（実行した人と確認を作った人の両方）。
+
+    ボタンを押した人が同権限の別モデレーターでも、対象より上位にいなければ実行できない。
+    コマンド実行と確認実行の間にロールが変わった場合もここで止まる。
+    """
+    if interaction.guild is None:
+        return False
+    target = interaction.guild.get_member(int(target_id))
+    if target is None:
+        return False  # 退出済みなどは各処理側の案内に任せる
+    actor_id = state.payload.get("actor_id")
+    creator = interaction.guild.get_member(int(actor_id)) if isinstance(actor_id, int) else None
+    problems: list[str] = []
+    for person in (interaction.user, creator):
+        if person is None or not isinstance(person, discord.Member):
+            continue
+        if (problem := member_outranks(person, target)) is not None:
+            problems.append(problem)
+    if not problems:
+        return False
+    embed = error_embed("実行できません", "\n".join(dict.fromkeys(problems)))
+    # 呼び出し時点で `_claim()` が defer 済みのため、followup で返す。
+    if interaction.response.is_done():
+        await interaction.followup.send(embed=embed, ephemeral=True)
+    else:
+        await interaction.response.send_message(embed=embed, ephemeral=True)
+    return True
+
+
 async def _claim(bot: DiscordBot, interaction: discord.Interaction, kind: str) -> ViewState | None:
     """確認状態を pending から executing へ原子的に移す。失敗時は応答済みで None。"""
     if interaction.message is None:
@@ -220,16 +253,24 @@ async def _finish(bot: DiscordBot, interaction: discord.Interaction, embed: disc
         await view_state.delete(bot.db, interaction.message.id)
 
 
-async def _fail(bot: DiscordBot, interaction: discord.Interaction, kind: str, embed: discord.Embed) -> None:
+async def _fail(
+    bot: DiscordBot,
+    interaction: discord.Interaction,
+    kind: str,
+    embed: discord.Embed,
+    *,
+    claim_token: str | None = None,
+) -> None:
     """失敗時は状態を pending に戻し、ボタンを残して再試行できるようにする。
 
     `interrupted` など実行中以外の状態は戻さない。再試行用のボタンも、戻せたときだけ残す。
+    戻すのは取得時の世代トークン（`claim_token`）が一致する場合だけ。
     """
     released = False
     if interaction.message is not None:
         # 先に pending へ戻してから active を外す（外した直後に recover_interrupted が
         # 中断扱いにしても、状態が executing のまま残ることがないように）。
-        released = await view_state.release_claim(bot.db, interaction.message.id)
+        released = await view_state.release_claim(bot.db, interaction.message.id, token=claim_token)
         view_state.unmark_active(bot.db, interaction.message.id)
     try:
         await interaction.edit_original_response(embed=embed, view=_view_for_kind(bot, kind) if released else None)
@@ -269,6 +310,15 @@ class BanConfirmView(discord.ui.View):
             return
         user_id = int(state.payload["user_id"])
         reason = state.payload.get("reason")
+        if await _hierarchy_blocked(interaction, state, target_id=user_id):
+            await _fail(
+                self.bot,
+                interaction,
+                "ban_confirm",
+                error_embed("BAN できませんでした", "対象があなた（または確認を作った人）以上のロールにいます。"),
+                claim_token=state.payload.get("claim_token"),
+            )
+            return
         member = interaction.guild.get_member(user_id)
         try:
             if member is not None:
@@ -282,6 +332,7 @@ class BanConfirmView(discord.ui.View):
                 interaction,
                 "ban_confirm",
                 error_embed("BAN できませんでした", "Bot の権限不足か、対象のロールが Bot より上位です。"),
+                claim_token=state.payload.get("claim_token"),
             )
             return
         await _record_punishment(
@@ -337,6 +388,15 @@ class KickConfirmView(discord.ui.View):
             return
         user_id = int(state.payload["user_id"])
         reason = state.payload.get("reason")
+        if await _hierarchy_blocked(interaction, state, target_id=user_id):
+            await _fail(
+                self.bot,
+                interaction,
+                "kick_confirm",
+                error_embed("キックできませんでした", "対象があなた（または確認を作った人）以上のロールにいます。"),
+                claim_token=state.payload.get("claim_token"),
+            )
+            return
         member = interaction.guild.get_member(user_id)
         if member is None:
             await _finish(
@@ -351,6 +411,7 @@ class KickConfirmView(discord.ui.View):
                 interaction,
                 "kick_confirm",
                 error_embed("キックできませんでした", "Bot の権限不足か、対象のロールが Bot より上位です。"),
+                claim_token=state.payload.get("claim_token"),
             )
             return
         await _record_punishment(
@@ -461,6 +522,7 @@ class PurgeConfirmView(discord.ui.View):
                         f"{total} / {count} 件を削除しました。残りは「削除を実行」で再試行できます。"
                         "\nBot に「メッセージの管理」権限があるか確認してください。",
                     ),
+                    claim_token=state.payload.get("claim_token"),
                 )
                 return
         total = already + deleted
@@ -531,6 +593,7 @@ class LockConfirmView(discord.ui.View):
                 interaction,
                 "lock_confirm",
                 error_embed("ロックできませんでした", "Bot に「チャンネルの管理」権限があるか確認してください。"),
+                claim_token=state.payload.get("claim_token"),
             )
             return
         await _record_punishment(
@@ -674,6 +737,19 @@ class Admin(commands.Cog):
                 mention_author=False,
             )
             return
+        if problem := member_outranks(ctx.author, member):
+            await ctx.reply(embed=error_embed("処置できません", problem), mention_author=False)
+            return
+        if not member_has_permission(ctx.author, "moderate_members"):
+            # Mod ロールだけ（manage_guild のみ）の人が、権限のないタイムアウトを実行できないようにする。
+            await ctx.reply(
+                embed=error_embed(
+                    "タイムアウトできません",
+                    "この操作には「メンバーをタイムアウト」権限が必要です。",
+                ),
+                mention_author=False,
+            )
+            return
         minutes = moderation.clamp_timeout_minutes(minutes)
         if minutes <= 0:
             await ctx.reply(embed=error_embed("期間が不正です", "1 分以上を指定してください。"), mention_author=False)
@@ -719,9 +795,12 @@ class Admin(commands.Cog):
                 mention_author=False,
             )
             return
+        if problem := member_outranks(ctx.author, member):
+            await ctx.reply(embed=error_embed("キックできません", problem), mention_author=False)
+            return
         await ctx.defer()
         reason_text = store_reason(reason)
-        payload = {"user_id": member.id, "reason": reason_text}
+        payload = {"user_id": member.id, "reason": reason_text, "actor_id": ctx.author.id}
         message = await ctx.send(embed=confirm_embed("kick_confirm", payload), view=KickConfirmView(self.bot))
         await view_state.save(
             self.bot.db,
@@ -748,9 +827,12 @@ class Admin(commands.Cog):
                 mention_author=False,
             )
             return
+        if problem := member_outranks(ctx.author, member):
+            await ctx.reply(embed=error_embed("BAN できません", problem), mention_author=False)
+            return
         await ctx.defer()
         reason_text = store_reason(reason)
-        payload = {"user_id": member.id, "reason": reason_text}
+        payload = {"user_id": member.id, "reason": reason_text, "actor_id": ctx.author.id}
         message = await ctx.send(embed=confirm_embed("ban_confirm", payload), view=BanConfirmView(self.bot))
         await view_state.save(
             self.bot.db,
@@ -833,6 +915,20 @@ class Admin(commands.Cog):
         channel: discord.TextChannel | None = None,
     ) -> None:
         target = channel or ctx.channel
+        if not isinstance(target, discord.TextChannel):
+            await ctx.reply(
+                embed=error_embed("設定できません", "テキストチャンネルを指定してください。"), mention_author=False
+            )
+            return
+        if problem := channel_usable_problem(target, ctx.author, need_manage=True):
+            await ctx.reply(embed=error_embed("設定できません", problem), mention_author=False)
+            return
+        if problem := channel_usable_problem(target, ctx.guild.me):
+            await ctx.reply(
+                embed=error_embed("設定できません", f"Bot がこのチャンネルを操作できません。\n{problem}"),
+                mention_author=False,
+            )
+            return
         seconds = max(0, min(seconds, 21600))
         await ctx.defer()
         try:
@@ -861,8 +957,16 @@ class Admin(commands.Cog):
         channel: discord.TextChannel | None = None,
     ) -> None:
         target = channel or ctx.channel
+        if not isinstance(target, discord.TextChannel):
+            await ctx.reply(
+                embed=error_embed("ロックできません", "テキストチャンネルを指定してください。"), mention_author=False
+            )
+            return
+        if problem := channel_usable_problem(target, ctx.author, need_manage=True):
+            await ctx.reply(embed=error_embed("ロックできません", problem), mention_author=False)
+            return
         await ctx.defer()
-        payload = {"channel_id": target.id}
+        payload = {"channel_id": target.id, "actor_id": ctx.author.id}
         message = await ctx.send(embed=confirm_embed("lock_confirm", payload), view=LockConfirmView(self.bot))
         await view_state.save(
             self.bot.db,
@@ -883,6 +987,14 @@ class Admin(commands.Cog):
         channel: discord.TextChannel | None = None,
     ) -> None:
         target = channel or ctx.channel
+        if not isinstance(target, discord.TextChannel):
+            await ctx.reply(
+                embed=error_embed("解除できません", "テキストチャンネルを指定してください。"), mention_author=False
+            )
+            return
+        if problem := channel_usable_problem(target, ctx.author, need_manage=True):
+            await ctx.reply(embed=error_embed("解除できません", problem), mention_author=False)
+            return
         await ctx.defer()
         try:
             # 既存の上書きを残し、send_messages だけを未設定に戻す。

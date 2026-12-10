@@ -52,6 +52,9 @@ async def get(db: Database, message_id: int) -> SetupSession | None:
         draft = json.loads(row["draft"])
     except (TypeError, ValueError):
         draft = {}
+    if not isinstance(draft, dict):
+        # dict 以外（配列・文字列・数値）が保存されていても、その後の update で落ちないようにする。
+        draft = {}
     return SetupSession(
         message_id=int(row["message_id"]),
         guild_id=int(row["guild_id"]),
@@ -73,6 +76,8 @@ async def update(
         if session is None:
             return None
         new_step = step if step is not None else session.step
+        if draft is not None and not isinstance(draft, dict):
+            raise ValueError("下書きの更新はオブジェクトで指定してください。")
         new_draft = {**session.draft, **draft} if draft is not None else session.draft
         updated_at = _now()
         await conn.execute(

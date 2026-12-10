@@ -10,7 +10,7 @@ import json
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 
-from services.database import Database
+from services.database import Database, clamp_limit
 
 MODES: tuple[str, ...] = ("single", "multi")
 MAX_ROLES = 25
@@ -151,6 +151,18 @@ async def create_panel(
     return panel
 
 
+async def delete_panel(db: Database, message_id: int, *, guild_id: int | None = None) -> bool:
+    """パネルを削除する（`guild_id` を渡すと、そのギルドのパネルだけを削除する）。"""
+    if guild_id is None:
+        deleted = await db.write("DELETE FROM rolepanel_panels WHERE message_id = ?", (int(message_id),))
+    else:
+        deleted = await db.write(
+            "DELETE FROM rolepanel_panels WHERE message_id = ? AND guild_id = ?",
+            (int(message_id), int(guild_id)),
+        )
+    return bool(deleted)
+
+
 async def get_panel(db: Database, message_id: int) -> RolePanel | None:
     cursor = await db.conn.execute("SELECT * FROM rolepanel_panels WHERE message_id = ?", (int(message_id),))
     row = await cursor.fetchone()
@@ -161,7 +173,7 @@ async def get_panel(db: Database, message_id: int) -> RolePanel | None:
 async def list_panels(db: Database, guild_id: int, *, limit: int = 20) -> list[RolePanel]:
     cursor = await db.conn.execute(
         "SELECT * FROM rolepanel_panels WHERE guild_id = ? ORDER BY created_at DESC LIMIT ?",
-        (int(guild_id), int(limit)),
+        (int(guild_id), clamp_limit(limit, default=20, maximum=100)),
     )
     rows = await cursor.fetchall()
     await cursor.close()

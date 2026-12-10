@@ -88,6 +88,33 @@ QUARANTINE_DENY_PERMISSIONS: Final[tuple[str, ...]] = (
     "create_private_threads",
 )
 
+# --- 権限昇格の防止 ----------------------------------------------------------
+# パネル・自動ロール・隔離ロールなどで「利用者に付与させない」権限。
+# これらを持つロールを付与できる経路（ロールパネル・welcome・setup・Web）は、
+# 実行者が管理者であっても対象を実行者より下に限定し、自己付与の経路からは外す。
+DANGEROUS_ROLE_PERMISSIONS: Final[tuple[str, ...]] = (
+    "administrator",
+    "manage_guild",
+    "manage_roles",
+    "manage_channels",
+    "manage_webhooks",
+    "ban_members",
+    "kick_members",
+    "moderate_members",
+    "mention_everyone",
+    "manage_threads",
+)
+
+# --- 入力の上限 --------------------------------------------------------------
+# Discord の snowflake は 64bit（最大 20 桁）。将来の桁数増加を見て 25 桁までを許す。
+MIN_SNOWFLAKE_DIGITS: Final[int] = 5
+MAX_SNOWFLAKE_DIGITS: Final[int] = 25
+# SQLite の INTEGER（符号付き 64bit）に収まる ID の上限。
+MAX_SNOWFLAKE: Final[int] = 2**63 - 1
+# list 系 API の `limit`。SQLite の `LIMIT -1`（無制限）にユーザー入力を渡さない。
+MAX_LIST_LIMIT: Final[int] = 500
+DEFAULT_LIST_LIMIT: Final[int] = 50
+
 # --- 運用 ------------------------------------------------------------------
 MOD_LOG_CHANNEL_NAME: Final[str] = "mod-log"
 QUARANTINE_ROLE_NAME: Final[str] = "隔離"

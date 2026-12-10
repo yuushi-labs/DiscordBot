@@ -9,8 +9,9 @@ from __future__ import annotations
 import json
 import re
 from dataclasses import dataclass, field
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime
 
+from services import timeutil
 from services.database import Database
 
 MAX_OPTIONS = 5
@@ -43,19 +44,15 @@ class Poll:
 
     @property
     def ends_datetime(self) -> datetime | None:
-        if not self.ends_at:
-            return None
-        return datetime.fromisoformat(self.ends_at)
+        return timeutil.parse_datetime(self.ends_at)
 
 
 def poll_expired(poll: Poll, *, now: datetime | None = None) -> bool:
     """締切時刻を過ぎているか（自動締切の実行前でも票の変更を止める）。"""
-    if not poll.ends_at:
+    ends = timeutil.parse_datetime(poll.ends_at)
+    if ends is None:
         return False
-    try:
-        return datetime.fromisoformat(poll.ends_at) <= (now or datetime.now(UTC))
-    except ValueError:
-        return False
+    return ends <= (timeutil.parse_datetime(now) or datetime.now(UTC))
 
 
 def _now() -> str:
@@ -104,10 +101,13 @@ def parse_options(raw: str | list[str]) -> list[PollOption]:
 
 
 def deadline_after(seconds: int, *, now: datetime | None = None) -> str:
-    """今から `seconds` 秒後の締切時刻（UTC の ISO 8601）を返す。"""
+    """今から `seconds` 秒後の締切時刻（UTC の ISO 8601）を返す。
+
+    巨大な秒数（`timedelta` の Overflow）は 365 日で丸める。
+    """
     if int(seconds) <= 0:
         raise ValueError("締切は 1 秒以上後にしてください。")
-    return ((now or datetime.now(UTC)) + timedelta(seconds=int(seconds))).isoformat()
+    return timeutil.iso_after(timeutil.clamp_seconds(seconds), now=now)
 
 
 def clean_title(title: str) -> str:
@@ -153,12 +153,7 @@ async def create(
         INSERT INTO polls
             (message_id, guild_id, channel_id, author_id, title, options, multiple, anonymous, ended, created_at, ends_at)
         VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)
-        ON CONFLICT(message_id) DO UPDATE SET
-            title = excluded.title,
-            options = excluded.options,
-            multiple = excluded.multiple,
-            anonymous = excluded.anonymous,
-            ends_at = excluded.ends_at
+        ON CONFLICT(message_id) DO NOTHING
         """,
         (
             poll.message_id,
@@ -173,7 +168,9 @@ async def create(
             poll.ends_at,
         ),
     )
-    return poll
+    # 再作成（同じメッセージ ID）では既存の票と締切状態を壊さない。DB の値を正とする。
+    stored = await get(db, poll.message_id)
+    return stored or poll
 
 
 async def get(db: Database, message_id: int) -> Poll | None:
@@ -324,20 +321,30 @@ async def end(db: Database, message_id: int) -> Poll | None:
 
 
 async def due(db: Database, *, now: datetime | None = None, limit: int = 10) -> list[Poll]:
-    """締切時刻が来た未終了の投票（`duration` 付きで作成されたもの）。"""
-    moment = (now or datetime.now(UTC)).isoformat()
+    """締切時刻が来た未終了の投票（`duration` 付きで作成されたもの）。
+
+    期限はタイムゾーン表記が混在し得るため、SQL の文字列比較ではなく
+    パースした日時で判定する（UTC に正規化されていない旧データも正しく拾う）。
+    """
+    moment = timeutil.parse_datetime(now) or datetime.now(UTC)
     cursor = await db.conn.execute(
         """
         SELECT * FROM polls
-        WHERE ended = 0 AND ends_at IS NOT NULL AND ends_at <= ?
+        WHERE ended = 0 AND ends_at IS NOT NULL
         ORDER BY ends_at ASC
         LIMIT ?
         """,
-        (moment, int(limit)),
+        (max(1, min(int(limit), 200)),),
     )
     rows = await cursor.fetchall()
     await cursor.close()
-    return [_row(row) for row in rows]
+    due_polls: list[Poll] = []
+    for row in rows:
+        poll = _row(row)
+        ends = timeutil.parse_datetime(poll.ends_at)
+        if ends is not None and ends <= moment:
+            due_polls.append(poll)
+    return due_polls[: max(1, min(int(limit), 200))]
 
 
 def result_lines(poll: Poll, counts: dict[str, int], *, total: int) -> list[tuple[str, int, float]]:

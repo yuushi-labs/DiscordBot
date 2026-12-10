@@ -10,6 +10,7 @@ from typing import Any
 import aiosqlite
 
 from services.database import Database
+from services.search import like_pattern
 
 
 @dataclass(slots=True)
@@ -20,9 +21,12 @@ class AuditLog:
     action: str
     detail: dict[str, Any]
     created_at: str
+    actor_id: str | None = None
+    dev: bool = False
 
 
 def _row(row) -> AuditLog:
+    data = dict(row)
     try:
         detail = json.loads(row["detail"] or "{}")
     except (TypeError, ValueError):
@@ -34,6 +38,8 @@ def _row(row) -> AuditLog:
         action=str(row["action"]),
         detail=detail if isinstance(detail, dict) else {},
         created_at=str(row["created_at"]),
+        actor_id=data.get("actor_id"),
+        dev=bool(data.get("dev", 0)),
     )
 
 
@@ -44,16 +50,21 @@ async def record_with_conn(
     actor: str,
     action: str,
     detail: dict[str, Any] | None = None,
+    actor_id: str | None = None,
+    dev: bool = False,
 ) -> None:
     """既存のトランザクション内で監査ログを 1 件追加する（設定変更と同じ確定にする）。"""
     await conn.execute(
-        "INSERT INTO dashboard_audit_logs (guild_id, actor, action, detail, created_at) VALUES (?, ?, ?, ?, ?)",
+        "INSERT INTO dashboard_audit_logs (guild_id, actor, action, detail, created_at, actor_id, dev)"
+        " VALUES (?, ?, ?, ?, ?, ?, ?)",
         (
             int(guild_id) if guild_id is not None else None,
             (actor or "unknown")[:200],
             (action or "unknown")[:100],
             json.dumps(detail or {}, ensure_ascii=False),
             datetime.now(UTC).isoformat(),
+            (str(actor_id)[:64] if actor_id is not None else None),
+            int(bool(dev)),
         ),
     )
 
@@ -65,17 +76,22 @@ async def record(
     actor: str,
     action: str,
     detail: dict[str, Any] | None = None,
+    actor_id: str | None = None,
+    dev: bool = False,
 ) -> int:
     """監査ログを 1 件追加する。"""
     async with db.transaction() as conn:
         cursor = await conn.execute(
-            "INSERT INTO dashboard_audit_logs (guild_id, actor, action, detail, created_at) VALUES (?, ?, ?, ?, ?)",
+            "INSERT INTO dashboard_audit_logs (guild_id, actor, action, detail, created_at, actor_id, dev)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?)",
             (
                 int(guild_id) if guild_id is not None else None,
                 (actor or "unknown")[:200],
                 (action or "unknown")[:100],
                 json.dumps(detail or {}, ensure_ascii=False),
                 datetime.now(UTC).isoformat(),
+                (str(actor_id)[:64] if actor_id is not None else None),
+                int(bool(dev)),
             ),
         )
     return int(cursor.lastrowid or 0)
@@ -101,11 +117,11 @@ async def list_logs(
         params.append(int(guild_id))
     text = (query or "").strip()
     if text:
-        like = f"%{text}%"
-        sql += " AND (actor LIKE ? OR action LIKE ? OR detail LIKE ?)"
+        like = like_pattern(text)
+        sql += " AND (actor LIKE ? ESCAPE '\\' OR action LIKE ? ESCAPE '\\' OR detail LIKE ? ESCAPE '\\')"
         params.extend([like, like, like])
     sql += " ORDER BY created_at DESC, id DESC LIMIT ?"
-    params.append(int(limit))
+    params.append(max(1, min(int(limit), 500)))
     cursor = await db.conn.execute(sql, tuple(params))
     rows = await cursor.fetchall()
     await cursor.close()

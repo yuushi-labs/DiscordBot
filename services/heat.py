@@ -54,13 +54,25 @@ def _now() -> datetime:
 def weights_for(overrides: dict[str, Any] | None = None) -> dict[str, float]:
     weights = dict(tuning.HEAT_WEIGHTS)
     if overrides:
-        weights.update({str(k): float(v) for k, v in (overrides.get("weights") or {}).items()})
+        for key, value in (overrides.get("weights") or {}).items():
+            try:
+                number = float(value)
+            except (TypeError, ValueError):
+                continue
+            if math.isfinite(number) and number >= 0:
+                weights[str(key)] = number
     return weights
 
 
 def decay_per_minute(overrides: dict[str, Any] | None = None) -> float:
     if overrides and overrides.get("decay_per_minute") is not None:
-        return float(overrides["decay_per_minute"])
+        try:
+            value = float(overrides["decay_per_minute"])
+        except (TypeError, ValueError):
+            return tuning.HEAT_DECAY_PER_MINUTE
+        # 負の減衰は「時間が経つと Heat が増える」＝放置で BAN 水準に達するため使わない。
+        if math.isfinite(value) and value >= 0:
+            return value
     return tuning.HEAT_DECAY_PER_MINUTE
 
 
@@ -86,20 +98,44 @@ def validate_thresholds(values: dict[str, Any]) -> None:
 
 
 def sanitize_overrides(overrides: dict[str, Any] | None) -> dict[str, Any]:
-    """保存済みの数値上書きから、不正なしきい値を取り除いたものを返す。
+    """保存済みの数値上書きから、不正な値を取り除いたものを返す。
 
-    古い DB に不正な値が残っていても、段階判定が壊れないようにする（安全側へ倒す）。
+    古い DB・手作業・別経路の値が残っていても判定が壊れないようにする（安全側へ倒す）。
+    しきい値は順序・有限性、配点と減衰量は有限・非負だけを通す。
     """
-    if not overrides:
+    if not overrides or not isinstance(overrides, dict):
         return {}
-    cleaned = dict(overrides)
-    raw_thresholds = cleaned.get("thresholds")
+    cleaned: dict[str, Any] = {}
+    raw_thresholds = overrides.get("thresholds")
     if isinstance(raw_thresholds, dict):
         try:
             validate_thresholds(raw_thresholds)
         except ValueError:
             logger.warning("保存済みのしきい値が不正なため、しきい値の上書きを無視します")
-            cleaned.pop("thresholds", None)
+        else:
+            cleaned["thresholds"] = dict(raw_thresholds)
+    raw_weights = overrides.get("weights")
+    if isinstance(raw_weights, dict):
+        weights: dict[str, float] = {}
+        for key, value in raw_weights.items():
+            if str(key) not in tuning.HEAT_WEIGHTS:
+                continue
+            try:
+                number = float(value)
+            except (TypeError, ValueError):
+                continue
+            if math.isfinite(number) and number >= 0:
+                weights[str(key)] = number
+        if weights:
+            cleaned["weights"] = weights
+    raw_decay = overrides.get("decay_per_minute")
+    if raw_decay is not None:
+        try:
+            decay = float(raw_decay)
+        except (TypeError, ValueError):
+            decay = -1.0
+        if math.isfinite(decay) and decay >= 0:
+            cleaned["decay_per_minute"] = decay
     return cleaned
 
 

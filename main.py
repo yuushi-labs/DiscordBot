@@ -109,11 +109,15 @@ def bridge_snapshot(bot: commands.Bot) -> dict[str, Any]:
     latency = bot.latency
     guilds: list[dict[str, Any]] = []
     for guild in bot.guilds:
+        me = guild.me
         guilds.append(
             {
                 "id": guild.id,
                 "name": guild.name,
                 "member_count": guild.member_count,
+                # Web 側で「Bot が付けられるロールか」を判定するために最上位ロールの位置を渡す。
+                "bot_top_role_position": me.top_role.position if me is not None else None,
+                "bot_permissions": me.guild_permissions.value if me is not None else 0,
                 "channels": [
                     {"id": channel.id, "name": channel.name, "type": str(channel.type)} for channel in guild.channels
                 ],
@@ -123,6 +127,10 @@ def bridge_snapshot(bot: commands.Bot) -> dict[str, Any]:
                         "name": role.name,
                         "position": role.position,
                         "color": role.color.value,
+                        # 危険権限・外部連携・@everyone の判定に使う（値は公開情報）。
+                        "permissions": role.permissions.value,
+                        "managed": role.managed,
+                        "is_default": role.is_default(),
                     }
                     for role in reversed(guild.roles)
                 ],

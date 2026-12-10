@@ -79,12 +79,38 @@ def _row(row) -> WelcomeSettings:
 
 
 def validate_message(text: str, *, field_name: str = "メッセージ") -> str:
-    value = (text or "").strip()
+    if not isinstance(text, str):
+        raise ValueError(f"{field_name}は文字列で指定してください。")
+    value = text.strip()
     if not value:
         raise ValueError(f"{field_name}を入力してください。")
     if len(value) > MAX_MESSAGE:
         raise ValueError(f"{field_name}は {MAX_MESSAGE} 文字以内にしてください。")
     return value
+
+
+def strict_bool(value: object, *, field_name: str = "設定") -> bool:
+    """真偽値を厳密に解釈する（文字列 "false" を truthy と誤解しない）。"""
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, int) and value in (0, 1):
+        return bool(value)
+    raise ValueError(f"{field_name} は true / false で指定してください。")
+
+
+def strict_optional_id(value: object, *, field_name: str = "ID") -> int | None:
+    """ID を厳密に検証する（負数・非数値・巨大値を拒否）。"""
+    if value is None or (isinstance(value, str) and not value.strip()):
+        return None
+    if isinstance(value, bool) or not isinstance(value, (int, str)):
+        raise ValueError(f"{field_name} は数値の ID で指定してください。")
+    try:
+        number = int(value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"{field_name} は数値の ID で指定してください。") from exc
+    if not 1 <= number <= 2**63 - 1:
+        raise ValueError(f"{field_name} の ID が範囲外です。")
+    return number
 
 
 def clean_embed_title(title: str) -> str:
@@ -219,15 +245,17 @@ async def update_settings(
         }
         for key, value in fields.items():
             if key in {"join_message", "leave_message"}:
-                values[key] = validate_message(str(value), field_name="メッセージ")
+                values[key] = validate_message(value, field_name="メッセージ")  # type: ignore[arg-type]
             elif key == "auto_role_ids":
-                values[key] = normalize_auto_roles(list(value))  # type: ignore[arg-type]
+                values[key] = normalize_auto_roles(value)  # type: ignore[arg-type]
             elif key == "channel_id":
-                values[key] = int(value) if value is not None else None  # type: ignore[arg-type]
+                values[key] = strict_optional_id(value, field_name="通知チャンネル")
             elif key == "enabled":
-                values[key] = bool(value)
+                values[key] = strict_bool(value, field_name="有効/無効")
             elif key == "embed_title":
-                values[key] = clean_embed_title(str(value))
+                if not isinstance(value, str):
+                    raise ValueError("Embed のタイトルは文字列で指定してください。")
+                values[key] = clean_embed_title(value)
             elif key == "embed_color":
                 values[key] = parse_color(value)  # type: ignore[arg-type]
         now = _now()

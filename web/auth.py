@@ -148,10 +148,17 @@ def trimmed_guilds(guilds: list[dict[str, Any]], *, limit: int = 50, max_bytes: 
     """
     trimmed: list[dict[str, Any]] = []
     for guild in guilds[:limit]:
+        try:
+            permissions = str(int(guild.get("permissions", 0) or 0))
+        except (TypeError, ValueError):
+            permissions = "0"
         candidate = {
             "id": str(guild.get("id", "")),
             "name": str(guild.get("name", ""))[:100] or "名称不明のサーバー",
             "icon": guild.get("icon"),
+            # ロール系設定の変更可否判定に使う（ADMINISTRATOR / MANAGE_GUILD / MANAGE_ROLES）。
+            "permissions": permissions,
+            "owner": bool(guild.get("owner")),
         }
         trial = [*trimmed, candidate]
         if len(json.dumps(trial, separators=(",", ":"), ensure_ascii=False).encode("utf-8")) > max_bytes:

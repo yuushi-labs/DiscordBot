@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import math
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -12,6 +13,8 @@ import aiosqlite
 
 from services import dashboard, heat, tuning
 from services.database import Database
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass(slots=True)
@@ -55,28 +58,95 @@ def _loads(value: str | None, default: Any) -> Any:
         return default
 
 
+def _safe_int(value: Any) -> int | None:
+    """保存済みの値を int に倒す（壊れた行で設定取得全体を落とさない）。"""
+    if value is None:
+        return None
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        logger.warning("guild_settings に数値でない値が保存されています: %r", value)
+        return None
+
+
+def _safe_int_list(value: Any) -> list[int]:
+    raw = _loads(value, []) if isinstance(value, str) else value
+    if not isinstance(raw, list):
+        logger.warning("guild_settings のロール一覧が配列ではありません: %r", raw)
+        return []
+    result: list[int] = []
+    for item in raw:
+        number = _safe_int(item)
+        if number is not None and number not in result:
+            result.append(number)
+    return result
+
+
 def _row_to_settings(row: aiosqlite.Row) -> GuildSettings:
     return GuildSettings(
         guild_id=int(row["guild_id"]),
         preset=str(row["preset"]),
         dry_run=bool(row["dry_run"]),
-        log_channel_id=int(row["log_channel_id"]) if row["log_channel_id"] is not None else None,
-        admin_role_ids=[int(x) for x in _loads(row["admin_role_ids"], [])],
-        exempt_role_ids=[int(x) for x in _loads(row["exempt_role_ids"], [])],
-        quarantine_role_id=(int(row["quarantine_role_id"]) if row["quarantine_role_id"] is not None else None),
+        log_channel_id=_safe_int(row["log_channel_id"]),
+        admin_role_ids=_safe_int_list(row["admin_role_ids"]),
+        exempt_role_ids=_safe_int_list(row["exempt_role_ids"]),
+        quarantine_role_id=_safe_int(row["quarantine_role_id"]),
         overrides=heat.sanitize_overrides(_loads(row["overrides"], {})),
         ephemeral_public_commands=bool(row["ephemeral_public_commands"]),
         updated_at=row["updated_at"],
     )
 
 
+def _coerce_id(value: Any, *, field_name: str) -> int | None:
+    """保存する ID を厳密に検証する（文字列の数字は許可、リスト・真偽値は拒否）。"""
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        raise ValueError(f"{field_name} は数値の ID で指定してください。")
+    if isinstance(value, str):
+        text = value.strip()
+        if not text:
+            return None
+        if not text.isdigit():
+            raise ValueError(f"{field_name} は数値の ID で指定してください。")
+        value = int(text)
+    if not isinstance(value, int):
+        raise ValueError(f"{field_name} は数値の ID で指定してください。")
+    if not 1 <= value <= tuning.MAX_SNOWFLAKE:
+        raise ValueError(f"{field_name} の ID が範囲外です（1〜{tuning.MAX_SNOWFLAKE}）。")
+    return value
+
+
+def _coerce_id_list(value: Any, *, field_name: str) -> list[int]:
+    """ロール ID の一覧を検証する。文字列を 1 文字ずつ分解して保存しないよう配列だけを受ける。"""
+    if value is None:
+        return []
+    if isinstance(value, (str, bytes)) or not isinstance(value, (list, tuple)):
+        raise ValueError(f"{field_name} は ID の配列で指定してください。")
+    result: list[int] = []
+    for item in value:
+        number = _coerce_id(item, field_name=field_name)
+        if number is not None and number not in result:
+            result.append(number)
+    if len(result) > 50:
+        raise ValueError(f"{field_name} は 50 個までです。")
+    return result
+
+
 def validate_overrides(overrides: Any) -> dict[str, Any]:
     """数値上書きの構造と値を検証する（不正な値は保存させない）。"""
     if not isinstance(overrides, dict):
         raise ValueError("数値の上書きはオブジェクトで指定してください。")
+    unknown = set(overrides) - {"decay_per_minute", "weights", "thresholds"}
+    if unknown:
+        raise ValueError(f"数値の上書きに使えない項目です: {', '.join(sorted(map(str, unknown)))}")
+    if len(json.dumps(overrides, ensure_ascii=False, default=str)) > 4096:
+        raise ValueError("数値の上書きが大きすぎます。")
 
     raw_decay = overrides.get("decay_per_minute")
     if raw_decay is not None:
+        if isinstance(raw_decay, (list, dict, bool)):
+            raise ValueError("減衰量は数値で指定してください。")
         try:
             decay = float(raw_decay)
         except (TypeError, ValueError) as exc:
@@ -87,7 +157,11 @@ def validate_overrides(overrides: Any) -> dict[str, Any]:
     weights = overrides.get("weights") or {}
     if not isinstance(weights, dict):
         raise ValueError("配点はオブジェクトで指定してください。")
+    if set(weights) - set(tuning.HEAT_WEIGHTS):
+        raise ValueError("配点に使えない項目が含まれています。")
     for key, value in weights.items():
+        if isinstance(value, (list, dict, bool)):
+            raise ValueError(f"配点 `{key}` は数値で指定してください。")
         try:
             number = float(value)
         except (TypeError, ValueError) as exc:
@@ -176,10 +250,18 @@ async def update_settings(
             "guild_id": guild_id,
             "preset": fields.get("preset", current.preset),
             "dry_run": int(bool(fields.get("dry_run", current.dry_run))),
-            "log_channel_id": fields.get("log_channel_id", current.log_channel_id),
-            "admin_role_ids": json.dumps([int(x) for x in fields.get("admin_role_ids", current.admin_role_ids)]),
-            "exempt_role_ids": json.dumps([int(x) for x in fields.get("exempt_role_ids", current.exempt_role_ids)]),
-            "quarantine_role_id": fields.get("quarantine_role_id", current.quarantine_role_id),
+            "log_channel_id": _coerce_id(
+                fields.get("log_channel_id", current.log_channel_id), field_name="ログチャンネル ID"
+            ),
+            "admin_role_ids": json.dumps(
+                _coerce_id_list(fields.get("admin_role_ids", current.admin_role_ids), field_name="管理者ロール ID")
+            ),
+            "exempt_role_ids": json.dumps(
+                _coerce_id_list(fields.get("exempt_role_ids", current.exempt_role_ids), field_name="除外ロール ID")
+            ),
+            "quarantine_role_id": _coerce_id(
+                fields.get("quarantine_role_id", current.quarantine_role_id), field_name="隔離ロール ID"
+            ),
             "overrides": json.dumps(fields.get("overrides", current.overrides), ensure_ascii=False),
             "ephemeral_public_commands": int(
                 bool(fields.get("ephemeral_public_commands", current.ephemeral_public_commands))

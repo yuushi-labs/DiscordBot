@@ -7,15 +7,16 @@ Bot プロセスと将来の Web ダッシュボードが同じ `.db` を共有�
 from __future__ import annotations
 
 import asyncio
+import os
 import sqlite3
 from collections.abc import AsyncIterator, Sequence
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 from pathlib import Path
 from typing import Any
 
 import aiosqlite
 
-SCHEMA_VERSION = 9
+SCHEMA_VERSION = 10
 
 SCHEMA_V1 = """
 CREATE TABLE IF NOT EXISTS schema_version (
@@ -330,6 +331,13 @@ CREATE TABLE IF NOT EXISTS app_meta (
 );
 """
 
+# v10: 監査ログに「誰が（user_id）」「開発ログインか」を残す（表示名は変えられるため）。
+SCHEMA_V10 = """
+ALTER TABLE dashboard_audit_logs ADD COLUMN actor_id TEXT;
+ALTER TABLE dashboard_audit_logs ADD COLUMN dev INTEGER NOT NULL DEFAULT 0;
+"""
+
+
 MIGRATIONS: tuple[tuple[int, str], ...] = (
     (1, SCHEMA_V1),
     (2, SCHEMA_V2),
@@ -340,7 +348,17 @@ MIGRATIONS: tuple[tuple[int, str], ...] = (
     (7, SCHEMA_V7),
     (8, SCHEMA_V8),
     (9, SCHEMA_V9),
+    (10, SCHEMA_V10),
 )
+
+
+def clamp_limit(value: object, *, default: int = 50, maximum: int = 200) -> int:
+    """一覧取得の `limit` を実用範囲に丸める（SQLite の `LIMIT -1`＝無制限を避ける）。"""
+    try:
+        number = int(value)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return default
+    return max(1, min(number, maximum))
 
 
 def _statements(sql: str) -> list[str]:
@@ -372,6 +390,8 @@ class Database:
         # 接続は 1 本を全サービスで共有するため、トランザクションの排他も接続単位で行う。
         # （モジュールごとの asyncio.Lock では、別サービスが同じ接続で BEGIN / commit できてしまう）
         self._write_lock = asyncio.Lock()
+        # トランザクションを開いているタスク（同じタスクのネストは即座にエラーにする）。
+        self._tx_owner: asyncio.Task[Any] | None = None
         # このプロセスで実行中の確認メッセージ（`message.id`）。
         # プロセス停止で残った `executing` と、今も動いている処置を区別するために使う。
         self.active_claims: set[int] = set()
@@ -397,11 +417,21 @@ class Database:
             await conn.commit()
             self._conn = conn
             await self.migrate()
+            # セッション秘密・アクセストークンを含む DB は所有者だけ読めるようにする。
+            self._restrict_permissions()
         except BaseException:
             # 初期化の途中で失敗したら接続を閉じ、未接続の状態に戻す。
             self._conn = None
             await conn.close()
             raise
+
+    def _restrict_permissions(self) -> None:
+        """DB ファイル（と WAL / shared-memory）を 0600 にする。"""
+        for suffix in ("", "-wal", "-shm"):
+            target = Path(f"{self.path}{suffix}")
+            with suppress(OSError):
+                if target.exists():
+                    os.chmod(target, 0o600)
 
     async def close(self) -> None:
         if self._conn is not None:
@@ -433,27 +463,34 @@ class Database:
                 await conn.execute("INSERT INTO schema_version (version) VALUES (?)", (version,))
 
     async def schema_version(self) -> int:
-        await self.conn.execute("CREATE TABLE IF NOT EXISTS schema_version (version INTEGER NOT NULL)")
-        cursor = await self.conn.execute("SELECT version FROM schema_version LIMIT 1")
-        row = await cursor.fetchone()
-        await cursor.close()
-        return int(row["version"]) if row else 0
+        async with self._write_lock:
+            await self.conn.execute("CREATE TABLE IF NOT EXISTS schema_version (version INTEGER NOT NULL)")
+            cursor = await self.conn.execute("SELECT version FROM schema_version LIMIT 1")
+            row = await cursor.fetchone()
+            await cursor.close()
+            return int(row["version"]) if row else 0
 
     async def pragma(self, name: str) -> str:
         """PRAGMA の値を文字列で返す（テスト・診断用）。"""
         if name not in _ALLOWED_PRAGMAS:
             raise ValueError(f"参照できない PRAGMA です: {name}")
-        cursor = await self.conn.execute(f"PRAGMA {name};")  # noqa: S608 - 許可制の名前のみ
-        row = await cursor.fetchone()
-        await cursor.close()
-        return str(row[0]) if row else ""
+        async with self._write_lock:
+            cursor = await self.conn.execute(f"PRAGMA {name};")  # noqa: S608 - 許可制の名前のみ
+            row = await cursor.fetchone()
+            await cursor.close()
+            return str(row[0]) if row else ""
 
     async def backup_to(self, target: str | Path) -> Path:
-        """WAL 中の DB を一貫性のある 1 ファイルへ複製する（`VACUUM INTO`）。"""
+        """WAL 中の DB を一貫性のある 1 ファイルへ複製する（`VACUUM INTO`）。
+
+        書き込みロックを取ってから実行する（トランザクション中の `VACUUM` は失敗し、
+        同時書き込みで不整合なバックアップになるのを防ぐ）。
+        """
         target = Path(target)
         target.parent.mkdir(parents=True, exist_ok=True)
-        await self.conn.execute("VACUUM INTO ?", (str(target),))
-        await self.conn.commit()
+        async with self._write_lock:
+            await self.conn.execute("VACUUM INTO ?", (str(target),))
+            await self.conn.commit()
         return target
 
     @asynccontextmanager
@@ -464,11 +501,19 @@ class Database:
         直列化しないと、別サービスの `BEGIN` が失敗したり、別サービスの `commit()` /
         `rollback()` が進行中の書き込みを確定・破棄してしまう。
 
+        同じタスクの中で `transaction()` や `write()` を再び呼ぶと、非再入ロックで
+        永久に停止する。それを避けるため、ネストを検出したら即座に `RuntimeError` にする
+        （サービスを組み合わせる呼び出し側の誤りをその場で見つける）。
+
         注意: このブロック内で commit() するサービス関数を呼ぶと、その書き込みは
         ロールバックできない。トランザクション内では commit しない生 SQL だけを使う。
         """
+        task = asyncio.current_task()
+        if self._tx_owner is not None and self._tx_owner is task:
+            raise RuntimeError("transaction() を同じタスク内でネストできません（write() も同様）。")
         async with self._write_lock:
             conn = self.conn
+            self._tx_owner = task
             try:
                 # `BEGIN` の待機中にキャンセルされると、aiosqlite はキューにある BEGIN を
                 # 実行してしまうことがある。開始からロールバックまでを try に入れる。
@@ -478,7 +523,15 @@ class Database:
                 await conn.rollback()
                 raise
             else:
-                await conn.commit()
+                try:
+                    await conn.commit()
+                except BaseException:
+                    # commit に失敗したらトランザクションを閉じ、以後の BEGIN を失敗させない。
+                    with suppress(Exception):
+                        await conn.rollback()
+                    raise
+            finally:
+                self._tx_owner = None
 
     async def write(self, sql: str, parameters: Sequence[Any] = ()) -> int:
         """1 文だけの書き込みを、他サービスのトランザクションと排他した状態で実行する。"""

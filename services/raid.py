@@ -15,7 +15,7 @@ def is_raid(
     """直近 `window` 秒の参加数がしきい値以上ならレイドとみなす。"""
     window = tuning.RAID_JOIN_WINDOW_SECONDS if window is None else window
     threshold = tuning.RAID_JOIN_THRESHOLD if threshold is None else threshold
-    recent = [t for t in join_timestamps if now - t <= window]
+    recent = [t for t in join_timestamps if 0 <= now - t <= window]
     return len(recent) >= threshold
 
 
