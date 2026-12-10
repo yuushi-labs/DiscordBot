@@ -1,0 +1,30 @@
+name: CI
+
+on:
+  push:
+    branches: ["main", "fix/**", "feature/**"]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.11", "3.12"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+          cache: pip
+      - name: 依存をインストール
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt -r requirements-dev.txt
+      - name: Lint（ruff check）
+        run: ruff check .
+      - name: 整形チェック（ruff format --check）
+        run: ruff format --check .
+      - name: テスト（pytest）
+        run: python -m pytest -q
