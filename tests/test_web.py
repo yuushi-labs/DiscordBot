@@ -1088,7 +1088,7 @@ def test_welcome_api_rejects_wrong_types(seeded):
         assert (
             client.put(
                 f"/api/guilds/{GOOD_GUILD}/welcome",
-                json={"auto_role_ids": "123", "csrf": me["csrf"]},
+                json={"auto_role_ids": "1", "csrf": me["csrf"]},
             ).status_code
             == 400
         )

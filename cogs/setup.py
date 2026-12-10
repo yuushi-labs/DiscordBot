@@ -274,7 +274,8 @@ async def _show_dashboard(interaction: discord.Interaction, bot: DiscordBot, ses
     """ダッシュボードからの項目編集を保存し、ダッシュボードへ戻る。"""
     draft = dict(session.draft)
     draft.pop("edit_mode", None)
-    if problem := _role_draft_problem(interaction.guild, draft, interaction.user):
+    current = await get_settings(bot.db, interaction.guild.id)
+    if problem := _role_draft_problem(interaction.guild, draft, interaction.user, current=current):
         await interaction.response.send_message(embed=error_embed("保存できません", problem), ephemeral=True)
         return
     settings = await _apply_draft(bot, interaction.guild.id, draft)
@@ -692,7 +693,8 @@ class Step4View(discord.ui.View):
         draft.pop("edit_mode", None)
         if clear_quarantine:
             draft["quarantine_role_id"] = None
-        if problem := _role_draft_problem(interaction.guild, draft, interaction.user):
+        current = await get_settings(self.bot.db, interaction.guild.id)
+        if problem := _role_draft_problem(interaction.guild, draft, interaction.user, current=current):
             await interaction.response.send_message(embed=error_embed("保存できません", problem), ephemeral=True)
             return
         settings = await _apply_draft(self.bot, interaction.guild.id, draft)
