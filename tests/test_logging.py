@@ -84,6 +84,13 @@ async def test_retention_is_limited_to_1_30_days(db: Database):
         await audit_service.save_config(db, GUILD, updated_by=7, log_channel_id=999, retention_days=31)
 
 
+async def test_boolean_settings_require_real_booleans(db: Database):
+    with pytest.raises(ValueError, match="True / False"):
+        await audit_service.save_config(db, GUILD, updated_by=7, enabled="false")
+    with pytest.raises(ValueError, match="True / False"):
+        await audit_service.save_config(db, GUILD, updated_by=7, record_content="yes")
+
+
 async def test_excluded_channels_dedupe_and_drop_log_channel(db: Database):
     config, _ = await audit_service.save_config(
         db, GUILD, updated_by=7, log_channel_id=999, excluded_channel_ids=[5, 6, 5]
@@ -102,6 +109,40 @@ async def test_broken_retention_value_falls_back_to_default(db: Database):
     assert (await audit_service.get_config(db, GUILD)).retention_days == 14
 
 
+async def test_redact_event_strips_content_and_body_details():
+    event = audit_service.LogEvent(
+        event_type="message_edit",
+        content="あとの本文",
+        detail={"before_content": "まえの本文", "summary": "編集", "text": "text"},
+    )
+    safe = audit_service.redact_event(event, record_content=False)
+    assert safe.content is None
+    assert safe.detail == {"summary": "編集"}
+    # ON のときはそのまま（表示前にエスケープするのは Cog 側）。
+    assert audit_service.redact_event(event, record_content=True).content == "あとの本文"
+
+
+async def test_excluded_add_and_remove_use_latest_list(db: Database):
+    await _enabled(db, excluded_channel_ids=[501])
+    config, changes = await audit_service.save_config(db, GUILD, updated_by=7, exclude_add=502)
+    assert config.excluded_channel_ids == [501, 502]
+    assert changes["excluded_channel_ids"] == {"old": [501], "new": [501, 502]}
+    config, _ = await audit_service.save_config(db, GUILD, updated_by=7, exclude_remove=501)
+    assert config.excluded_channel_ids == [502]
+    with pytest.raises(ValueError):
+        await audit_service.save_config(db, GUILD, updated_by=7, exclude_add=999)
+
+
+async def test_warning_text_updates_but_dm_is_throttled(db: Database):
+    await _enabled(db)
+    assert await audit_service.set_warning(db, GUILD, "1 回目の警告") is True
+    assert await audit_service.set_warning(db, GUILD, "2 回目の警告") is False
+    config = await audit_service.get_config(db, GUILD)
+    assert config.last_warning == "2 回目の警告"
+    # DM の間隔を過ぎれば再度通知する。
+    assert await audit_service.set_warning(db, GUILD, "3 回目の警告", cooldown_seconds=0) is True
+
+
 async def test_monitors_channel_excludes_log_channel_and_exclusions(db: Database):
     config = _config(excluded_channel_ids=[5])
     assert config.monitors_channel(10) is True
@@ -117,6 +158,24 @@ async def test_record_event_does_nothing_when_disabled(db: Database):
     config = await audit_service.get_config(db, GUILD)
     event = audit_service.LogEvent(event_type="message_delete", content="secret")
     assert await audit_service.record_event(db, config, event) is None
+    assert await audit_service.count_events(db, GUILD) == 0
+
+
+async def test_record_event_uses_live_settings(db: Database):
+    """設定を読んだ後に OFF にされても、古い ON の設定で記録しない。"""
+    stale = await _enabled(db)
+    await audit_service.save_config(db, GUILD, updated_by=8, enabled=False)
+    event = audit_service.LogEvent(event_type="member_join")
+    assert await audit_service.record_event(db, stale, event) is None
+    assert await audit_service.count_events(db, GUILD) == 0
+    # OFF にした操作自体は、OFF 確定後でも記録できる（送信はしない）。
+    assert await audit_service.record_event(db, stale, event, allow_disabled=True) is not None
+    assert await audit_service.count_events(db, GUILD) == 1
+
+
+async def test_record_event_requires_log_channel(db: Database):
+    config = audit_service.LoggingConfig(guild_id=GUILD, enabled=True)
+    assert await audit_service.record_event(db, config, audit_service.LogEvent(event_type="member_join")) is None
     assert await audit_service.count_events(db, GUILD) == 0
 
 
@@ -274,6 +333,11 @@ def test_select_audit_actor_rejects_everything_else():
         audit_service.select_audit_actor([_candidate(target_id=None)], action="kick", target_id=None, happened_at=now)
         is None
     )
+    # 取得上限まで読み切れず、見えていない候補があり得るときも決めない
+    assert (
+        audit_service.select_audit_actor([_candidate()], action="kick", target_id=10, happened_at=now, complete=False)
+        is None
+    )
 
 
 def test_select_audit_actor_ignores_broken_candidates():
@@ -306,6 +370,28 @@ def test_log_channel_problem_blocks_public_channels():
     problem = log_channel_problem(_fake_channel(public=True), guild)
     assert problem is not None and "非公開" in problem
     assert log_channel_problem(_fake_channel(public=False), guild) is None
+
+
+def test_log_channel_problem_checks_everyone_not_the_bot():
+    """公開判定は `@everyone` の権限で行う（Bot が閲覧できるかではない）。"""
+    from cogs.logging import log_channel_problem
+
+    guild = MagicMock(spec=discord.Guild)
+    guild.id = GUILD
+    guild.default_role = MagicMock(spec=discord.Role)
+    me = MagicMock(spec=discord.Member)
+    channel = MagicMock(spec=discord.TextChannel)
+    channel.id = 999
+    channel.name = "audit-log"
+    channel.mention = "#audit-log"
+    channel.guild.id = GUILD
+    channel.permissions_for.side_effect = lambda target: SimpleNamespace(
+        view_channel=target is guild.default_role, send_messages=True, embed_links=True
+    )
+    problem = log_channel_problem(channel, guild, me)
+    assert problem is not None and "非公開" in problem
+    # `@everyone` には問い合わせ、Bot には問い合わせない（公開判定は 1 回だけ）。
+    assert [call.args[0] for call in channel.permissions_for.call_args_list] == [guild.default_role]
 
 
 def test_log_channel_problem_checks_bot_permissions():
@@ -379,6 +465,14 @@ async def test_migration_from_v11_adds_audit_tables(tmp_path, monkeypatch):
     legacy = Database(path)
     await legacy.connect()
     assert await legacy.schema_version() == 11
+    # 既存の設定行が移行で消えないことを、後で値ごと確認する。
+    await legacy.conn.execute(
+        """
+        INSERT INTO guild_settings (guild_id, preset, dry_run, log_channel_id, updated_at)
+        VALUES (7, 'strict', 0, 555, '2026-01-01T00:00:00+00:00')
+        """
+    )
+    await legacy.conn.commit()
     await legacy.close()
     monkeypatch.undo()
 
@@ -392,8 +486,13 @@ async def test_migration_from_v11_adds_audit_tables(tmp_path, monkeypatch):
         tables = {row["name"] for row in await cursor.fetchall()}
         await cursor.close()
         assert tables == {"audit_log_config", "audit_log_events"}
-        # 既存データはそのまま（移行で消さない）。
-        await upgraded.conn.execute("SELECT * FROM guild_settings LIMIT 1")
+        # 既存データは値ごとそのまま（移行で消さない）。
+        cursor = await upgraded.conn.execute(
+            "SELECT preset, dry_run, log_channel_id FROM guild_settings WHERE guild_id = 7"
+        )
+        row = await cursor.fetchone()
+        await cursor.close()
+        assert (row["preset"], row["dry_run"], row["log_channel_id"]) == ("strict", 0, 555)
         assert (await audit_service.get_config(upgraded, GUILD)).enabled is False
     finally:
         await upgraded.close()

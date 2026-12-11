@@ -419,7 +419,8 @@ CREATE TABLE IF NOT EXISTS audit_log_config (
     updated_at           TEXT    NOT NULL,
     updated_by           INTEGER,
     last_warning_at      TEXT,
-    last_warning         TEXT
+    last_warning         TEXT,
+    last_warning_notified_at TEXT
 );
 
 CREATE TABLE IF NOT EXISTS audit_log_events (

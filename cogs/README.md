@@ -28,7 +28,7 @@
 | `cogs/help.py` | ジャンル別ページ制ヘルプ（Button＋Select で切り替え）＋キーワード検索＋権限バッジ | `/help [genre] [query]` | あり（前へ / 目次 / 次へ Button・ジャンル Select） | 既定 `help` は `help_command=None` で無効化済み。表示はロード中のコマンドから自動生成。各コマンドに `👑 オーナー` / `🛡️ 管理者` / `👤 全員` のバッジを付ける |
 | `cogs/setup.py` | `/setup` 日本語ウィザード（Step 1〜5・Step 5 は AI モデレーション）と完了ダッシュボード（一般コマンドの表示切替を含む） | `/setup` | あり（ウィザード各ステップ・ダッシュボード・数値詳細 Modal） | 依存: `services/guild_settings`・`services/setup_sessions`・`services/backup`。ダッシュボードの「一般コマンドの表示を切り替え」で `ephemeral_public_commands` を ON/OFF。隔離ロールを残したままドライランを OFF にする保存は管理者（Administrator）限定で、保存時に隔離ロールを再検証（`_dry_run_disable_problem`・`_apply_draft` の `actor_is_admin`） |
 | `cogs/admin.py` | 管理: モデレーション・履歴・監査ログ・構成バックアップ・AI モデレーションの状態/切替 | `/warn` `/timeout` `/kick` `/ban` `/unban` `/purge` `/slowmode` `/lock` `/unlock` `/history` `/backup` `/ai` | あり（BAN / Kick / purge / lock の確認 Button・理由 Modal） | 依存: `services/moderation`・`services/view_state`・`services/backup`・`services/ai_moderation`。`/ai` は状態と当サイクルの使用額を表示し、`on` / `off` / `dryrun_on` / `dryrun_off` は管理者（Administrator）のみ |
-| `cogs/logging.py` | 詳細監査ログ: ギルドごとの明示 opt-in（既定 OFF）で、削除・編集・参加/退出・処罰・構成変更・Bot 設定変更を非公開ログチャンネルへ記録 | `/logging` `/logging status` `/logging enable` `/logging disable` `/logging channel` `/logging content` `/logging retention` `/logging exclude` `/logging include` `/logging test`（すべて `administrator`） | なし | 依存: `services/logging`。ログ送信先は `@everyone` が閲覧できるチャンネルを拒否し、送信直前にも再確認（公開なら送らず警告）。本文は既定 OFF。1 時間ごとに保持期限のクリーンアップ |
+| `cogs/logging.py` | 詳細監査ログ: ギルドごとの明示 opt-in（既定 OFF）で、削除・編集・参加/退出・処罰・構成変更・Bot 設定変更を非公開ログチャンネルへ記録 | `.!logging`（引数なし）`/logging status` `enable` `disable` `channel` `content` `retention` `exclude` `include` `test`（すべて `administrator`） | なし | 依存: `services/logging`。ログ送信先は `@everyone` が閲覧できるチャンネルを拒否し、送信直前にも再確認（公開なら送らず警告）。本文は既定 OFF。1 時間ごとに保持期限のクリーンアップ |
 | `cogs/antiraid.py` | 荒らし対策: Heat 式アンチスパム・JoinGate・`/panic`・Anti-Nuke | `/panic on` `/panic off` `/antiraid status` | あり（検知ログの誤検知解除 Button・緊急ロックダウン確認/解除パネル） | 依存: `services/heat`・`antispam`・`raid`・`antinuke`・`detections`・`lockdown`・`view_state`・`punishment_notice`。処罰時は対象へ理由付き DM。隔離ロールの付与直前にも危険権限・チャンネル上書き・Bot 階層を再検証し、不適合ならタイムアウトで代用 |
 | `cogs/rolepanel.py` | ロールパネル: セレクトでロールを付け外しするパネルと設定管理 | `/rolepanel` `/rolepanel create` `/rolepanel add` `/rolepanel remove` `/rolepanel list` | あり（ロール選択セレクト・表示更新 Button・所持ロール確認 Button） | 依存: `services/rolepanel`。複数選択は選んだ全ロールを一括処理。階層不足は「Bot のロールを上へ」と具体的に案内。付与の直前に管理者/除外/隔離ロール・危険権限・チャンネル権限の上書き（非公開チャンネル閲覧など）を再検証して配らない |
 | `cogs/welcome.py` | 入室・退室メッセージ（Embed タイトル・カラー）と自動ロール | `/welcome` `/welcome setup` `/welcome status` | あり（プレビュー・テスト送信・ON/OFF Button） | 依存: `services/welcome`。ライブプレビューとロール階層の警告つき。参加時の付与直前に管理者/除外/隔離ロール・危険権限・チャンネル権限の上書きを再検証して配らない |
@@ -224,7 +224,7 @@
 
 | コマンド | 種別 | 権限 | 説明 | 主な引数 |
 | --- | --- | --- | --- | --- |
-| `/logging` | ハイブリッド | `administrator` | 設定と保存件数を表示（引数なしで `status` と同じ） | なし |
+| `.!logging`（引数なし） | ハイブリッド（引数なしは `.!` のみ。スラッシュは `status` を使う） | `administrator` | 設定と保存件数を表示 | なし |
 | `/logging status` | ハイブリッド | `administrator` | 設定・保存中の記録数・直近の警告を表示 | なし |
 | `/logging enable` | ハイブリッド | `administrator` | 監査ログを ON（送信先未設定・公開チャンネルは拒否） | なし |
 | `/logging disable` | ハイブリッド | `administrator` | 監査ログを OFF（記録と送信を停止） | なし |
@@ -237,11 +237,12 @@
 
 ### 安全対策
 
-- **公開チャンネルの拒否**: 送信先は `channel.permissions_for(guild.default_role).view_channel` が `False`（`@everyone` が閲覧できない）ものだけ。カテゴリ・チャンネル上書きの合成結果で判定する。送信の直前にも同じ判定を行い、公開に変わっていたら送信を停止し、`last_warning` に記録してオーナーへ DM（6 時間に 1 回まで）。
+- **公開チャンネルの拒否**: 送信先は `channel.permissions_for(guild.default_role).view_channel` が `False`（`@everyone` が閲覧できない）ものだけ。カテゴリ・チャンネル上書きの合成結果で判定する。送信の直前にも同じ判定を行い、公開に変わっていたら送信を停止し、`last_warning` に記録してオーナーへ DM（6 時間に 1 回まで。警告文は毎回最新にする）。判定は Bot が保持する最新の権限情報で行うため、Discord 側で公開に変えてから Gateway が権限変更を届けるまでの短い間は古い状態を見る（残余の時間差）。
 - **無限ループ防止**: ログ送信先自身は監視対象から常に外す（除外一覧にも二重に保存しない）。
-- **本文は既定 OFF**: OFF では投稿者・チャンネル・時刻・メッセージ ID などのメタ情報だけを保存・送信し、本文（`content` / `before_content`）は DB にもログにも残さない。
-- **メンション無効化**: 送信はすべて `allowed_mentions=discord.AllowedMentions.none()`。Embed 内の本文・名前は `escape_mentions` を通す。
-- **実行者は推測しない**: `guild.audit_logs()` の候補から、対象 ID・時刻（±3 秒）・種別・件数（一括削除）が厳密に一致した 1 件だけを実行者にする。0 件・複数件・権限不足・取得失敗は「不明（未特定）」。
+- **本文は既定 OFF**: OFF では投稿者・チャンネル・時刻・メッセージ ID などのメタ情報だけを保存・送信し、本文（`content` / `before_content`）は DB にもログにも残さない。設定は**以後のイベント**に適用され、すでに保存済みの記録は保持期限まで残る（送信済みの Embed も消えない）。
+- **キャッシュ外も記録**: メッセージ削除・編集・一括削除は raw イベントで拾うため、Bot の再起動前に投稿された（キャッシュに無い）メッセージもメタ情報だけは記録する（投稿者・本文は「取得できませんでした」と明記）。一括削除の件数は Gateway が通知したメッセージ ID の数を使う。
+- **実行者は推測しない**: `guild.audit_logs()` の候補から、対象 ID・時刻（±3 秒）・種別・件数（一括削除）が厳密に一致した 1 件だけを実行者にする。0 件・複数件・権限不足・取得上限まで読み切れなかった場合は「不明（未特定）」。退出は本人の操作とは限らない（キックの可能性）ため、実行者は常に未特定にする。
+- **メンション無効化**: 送信はすべて `allowed_mentions=discord.AllowedMentions.none()`。Embed に入れる本文・表示名・変更内容は `escape_mentions` / `escape_markdown` を通す。
 - **保持期間**: 1〜30 日（既定 14 日）。`record_event()` が記録と同じトランザクションで期限切れを削除し、1 時間ごとの `cleanup_loop`（初回は起動時）が全ギルドを掃除する。
 
 ### 永続 View

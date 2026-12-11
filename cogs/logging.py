@@ -32,6 +32,8 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 UNKNOWN_ACTOR = "不明（未特定）"
+# メッセージ削除・編集を拾う監査ログの取得上限（超えたら実行者は未特定にする）。
+AUDIT_MEMBER_LEAVE_LIMIT = 50
 
 EVENT_TITLES: dict[str, str] = {
     "message_delete": "🗑️ メッセージ削除",
@@ -104,6 +106,12 @@ def _mention_channel(channel_id: int | None) -> str:
     return f"<#{channel_id}>" if channel_id else "未設定"
 
 
+def _safe_text(value: Any) -> str:
+    """ユーザー由来の文字列を Embed に出す前に無害化する（メンション・マークダウン）。"""
+    text = discord.utils.escape_mentions(str(value))
+    return discord.utils.escape_markdown(text)
+
+
 def _format_config_value(key: str, value: Any) -> str:
     if key == "enabled":
         return "ON" if value else "OFF"
@@ -111,24 +119,41 @@ def _format_config_value(key: str, value: Any) -> str:
         return "ON" if value else "OFF"
     if key == "log_channel_id":
         return _mention_channel(value)
-    if key == "excluded_channel_ids":
-        return f"{len(value or [])} 件"
     if key == "retention_days":
         return f"{value} 日"
-    return str(value)
+    if key == "excluded_channel_ids":
+        return f"{len(value or [])} 件"
+    return _safe_text(value)
+
+
+def _describe_change(key: str, values: dict[str, Any]) -> str:
+    """設定変更 1 項目を監査ログ用の日本語にする（除外チャンネルは ID まで残す）。"""
+    old, new = values.get("old"), values.get("new")
+    if key == "excluded_channel_ids":
+        old_ids = [int(item) for item in old or []]
+        new_ids = [int(item) for item in new or []]
+        added = [channel_id for channel_id in new_ids if channel_id not in old_ids]
+        removed = [channel_id for channel_id in old_ids if channel_id not in new_ids]
+        parts: list[str] = []
+        if added:
+            parts.append("追加 " + " ".join(f"<#{channel_id}>" for channel_id in added))
+        if removed:
+            parts.append("解除 " + " ".join(f"<#{channel_id}>" for channel_id in removed))
+        return f"{' / '.join(parts) or '変更なし'}（{len(new_ids)} 件）"
+    return f"{CONFIG_LABELS.get(key, key)}: {_format_config_value(key, old)} → {_format_config_value(key, new)}"
 
 
 def _actor_text(event: audit_service.LogEvent) -> str:
     if event.actor_id is not None:
         name = event.actor_name or "名前不明"
-        return f"{discord.utils.escape_markdown(name)} (`{event.actor_id}`)"
+        return f"{_safe_text(name)} (`{event.actor_id}`)"
     return f"{UNKNOWN_ACTOR}（監査ログで特定できませんでした）"
 
 
 def _summary_text(value: Any) -> str:
     if isinstance(value, (list, tuple)):
-        return "\n".join(discord.utils.escape_mentions(str(item)) for item in value) or "—"
-    return discord.utils.escape_mentions(str(value))
+        return "\n".join(_safe_text(item) for item in value) or "—"
+    return _safe_text(value)
 
 
 def event_embed(event: audit_service.LogEvent) -> discord.Embed:
@@ -140,7 +165,7 @@ def event_embed(event: audit_service.LogEvent) -> discord.Embed:
     )
     field(embed, "実行者", _actor_text(event), inline=False)
     if event.target_name or event.target_id:
-        target = discord.utils.escape_markdown(event.target_name or "名前不明")
+        target = _safe_text(event.target_name or "名前不明")
         if event.target_id:
             target = f"{target} (`{event.target_id}`)"
         field(embed, "対象", target, inline=True)
@@ -154,7 +179,7 @@ def event_embed(event: audit_service.LogEvent) -> discord.Embed:
             continue
         field(embed, label, _summary_text(value), inline=key not in {"changes", "roles_added", "roles_removed"})
     if event.content is not None:
-        field(embed, "本文", event.content, inline=False)
+        field(embed, "本文", _safe_text(event.content), inline=False)
     return embed
 
 
@@ -200,6 +225,12 @@ class AuditLogging(commands.Cog):
     def __init__(self, bot: DiscordBot) -> None:
         self.bot = bot
 
+    async def cog_load(self) -> None:
+        # Cog の再ロード（READY が再発火しない）でもクリーンアップを開始できるようにする。
+        # 未接続のときは on_ready から開始する（テストでは動かさない）。
+        if self.bot.is_ready() and not self.cleanup_loop.is_running():
+            self.cleanup_loop.start()
+
     async def cog_unload(self) -> None:
         if self.cleanup_loop.is_running():
             self.cleanup_loop.cancel()
@@ -207,7 +238,6 @@ class AuditLogging(commands.Cog):
     # -- 定期クリーンアップ ---------------------------------------------------
     @commands.Cog.listener()
     async def on_ready(self) -> None:
-        # 接続後に開始する（オフラインのテストでは動かさない）。初回は起動時クリーンアップを兼ねる。
         if not self.cleanup_loop.is_running():
             self.cleanup_loop.start()
 
@@ -241,30 +271,45 @@ class AuditLogging(commands.Cog):
         event: audit_service.LogEvent,
         *,
         deliver: bool = True,
+        allow_disabled: bool = False,
     ) -> None:
-        """イベントを保存し、設定が ON ならログチャンネルへ送る。"""
+        """イベントを保存し、設定が ON ならログチャンネルへ送る。
+
+        保存可否と本文の扱いは `record_event()` が書き込みトランザクション内の最新設定で
+        判断し、送信も直前に読み直した設定で行う（取得後に OFF にされても送らない）。
+        """
         try:
-            await audit_service.record_event(self.bot.db, config, event)
+            await audit_service.record_event(self.bot.db, config, event, allow_disabled=allow_disabled)
         except Exception:
             logger.exception("監査ログの保存に失敗しました guild=%s type=%s", guild.id, event.event_type)
-        if not deliver or not config.enabled or config.log_channel_id is None:
+        if not deliver:
             return
-        channel = guild.get_channel(config.log_channel_id)
+        try:
+            live = await audit_service.get_config(self.bot.db, guild.id)
+        except Exception:
+            logger.exception("監査ログの設定を読み直せませんでした guild=%s", guild.id)
+            return
+        if not live.enabled or live.log_channel_id is None:
+            return
+        channel = guild.get_channel(live.log_channel_id)
         if channel is None:
             await self._warn(
                 guild,
-                config,
-                f"ログ送信先 <#{config.log_channel_id}> が見つかりません（削除された可能性があります）。"
+                live,
+                f"ログ送信先 <#{live.log_channel_id}> が見つかりません（削除された可能性があります）。"
                 "監査ログの送信を停止しました。",
             )
             return
+        # 注意: ここでの公開判定は Bot が保持している権限情報で行う。Discord 側で
+        # 公開に変更してから Gateway が権限変更を届けるまでの短い間は、古い状態を見る。
         problem = log_channel_problem(channel, guild, guild.me)
         if problem is not None:
-            await self._warn(guild, config, problem)
+            await self._warn(guild, live, problem)
             return
+        safe_event = audit_service.redact_event(event, record_content=live.record_content)
         try:
             await channel.send(
-                embed=event_embed(event),
+                embed=event_embed(safe_event),
                 allowed_mentions=discord.AllowedMentions.none(),
             )
         except (discord.Forbidden, discord.HTTPException):
@@ -279,11 +324,11 @@ class AuditLogging(commands.Cog):
         """公開チャンネル等で送信を止めたことを記録し、必要なときだけオーナーへ知らせる。"""
         logger.warning("監査ログの送信を停止しました guild=%s: %s", guild.id, reason)
         try:
-            recorded = await audit_service.set_warning(self.bot.db, guild.id, reason)
+            notify = await audit_service.set_warning(self.bot.db, guild.id, reason)
         except Exception:
             logger.exception("監査ログの警告を保存できませんでした guild=%s", guild.id)
             return
-        if not recorded:
+        if not notify:
             return
         owner: discord.User | None = guild.owner
         if owner is None:
@@ -293,7 +338,7 @@ class AuditLogging(commands.Cog):
                 return
         embed = warning_embed(
             "⚠️ 詳細監査ログの送信を停止しました",
-            f"サーバー「{discord.utils.escape_markdown(guild.name)}」で、監査ログの送信先を安全に使えません。\n\n"
+            f"サーバー「{_safe_text(guild.name)}」で、監査ログの送信先を安全に使えません。\n\n"
             f"{reason}\n\n"
             "`/logging channel` で `@everyone` が閲覧できない非公開チャンネルを設定し直してください。",
         )
@@ -310,14 +355,22 @@ class AuditLogging(commands.Cog):
         *,
         limit: int = 10,
         require_change: str | None = None,
-    ) -> list[dict[str, Any]]:
-        """`guild.audit_logs()` を読み、判定用の辞書にそろえる（権限が無ければ空）。"""
+    ) -> tuple[list[dict[str, Any]], bool]:
+        """`guild.audit_logs()` を読み、判定用の辞書にそろえる。
+
+        戻り値の 2 つ目は「取得上限まで届かず、対象をすべて見られたか」。届いた場合、
+        見えていない古い候補が同じ条件で一致し得るため、実行者は未特定にする。
+        """
         candidates: list[dict[str, Any]] = []
+        seen = 0
         try:
             async for entry in guild.audit_logs(limit=limit, action=action):
+                seen += 1
                 if require_change is not None:
-                    changes = {name for name, _ in entry.changes}
-                    if require_change not in changes:
+                    # `entry.changes`（AuditLogChanges）は反復できない。差分の項目名は
+                    # `entry.before` / `entry.after`（AuditLogDiff）から集める。
+                    names = {name for name, _ in entry.before} | {name for name, _ in entry.after}
+                    if require_change not in names:
                         continue
                 candidates.append(
                     {
@@ -331,8 +384,12 @@ class AuditLogging(commands.Cog):
                 )
         except (discord.Forbidden, discord.HTTPException):
             logger.info("監査ログを取得できませんでした guild=%s action=%s", guild.id, action)
-            return []
-        return candidates
+            return [], False
+        except Exception:
+            # 想定外の形の監査ログでイベント自体を落とさない（実行者だけ未特定にする）。
+            logger.exception("監査ログの解析に失敗しました guild=%s action=%s", guild.id, action)
+            return [], False
+        return candidates, seen < limit
 
     async def _audit_actor(
         self,
@@ -342,15 +399,17 @@ class AuditLogging(commands.Cog):
         *,
         require_change: str | None = None,
         count: int | None = None,
+        happened_at: datetime | None = None,
     ) -> tuple[int | None, str | None]:
         """厳密に一致した 1 件だけを実行者として返す（推測しない）。"""
-        candidates = await self._audit_candidates(guild, action, require_change=require_change)
+        candidates, complete = await self._audit_candidates(guild, action, require_change=require_change)
         match = audit_service.select_audit_actor(
             candidates,
             action=action.name,
             target_id=target_id,
-            happened_at=datetime.now(UTC),
+            happened_at=happened_at or datetime.now(UTC),
             count=count,
+            complete=complete,
         )
         if match is None:
             return None, None
@@ -358,47 +417,63 @@ class AuditLogging(commands.Cog):
 
     # -- メッセージ -----------------------------------------------------------
     @commands.Cog.listener()
-    async def on_message_delete(self, message: discord.Message) -> None:
-        config = await self._active_config(message.guild)
-        channel_id = getattr(message.channel, "id", None)
-        if config is None or channel_id is None or not config.monitors_channel(channel_id):
+    async def on_raw_message_delete(self, payload: discord.RawMessageDeleteEvent) -> None:
+        """削除を監視する（キャッシュ外＝再起動前の投稿も記録する）。"""
+        guild = self.bot.get_guild(payload.guild_id) if payload.guild_id else None
+        config = await self._active_config(guild)
+        if guild is None or config is None or not config.monitors_channel(payload.channel_id):
             return
-        author = message.author
-        if author.bot:
+        cached = payload.cached_message
+        if cached is not None and cached.author.bot:
             return
-        detail: dict[str, Any] = {
-            "author": f"{author} (`{author.id}`)",
-            "message_created_at": message.created_at.isoformat(),
-        }
-        if message.attachments:
-            detail["attachments"] = f"{len(message.attachments)} 件"
+        detail: dict[str, Any] = {}
+        content: str | None = None
+        if cached is not None:
+            author = cached.author
+            detail["author"] = f"{author} (`{author.id}`)"
+            detail["message_created_at"] = cached.created_at.isoformat()
+            if cached.attachments:
+                detail["attachments"] = f"{len(cached.attachments)} 件"
+            content = cached.content or None
+        else:
+            detail["notice"] = "Bot の再起動前の投稿でキャッシュに無いため、投稿者と本文は取得できませんでした。"
         await self._emit(
-            message.guild,
+            guild,
             config,
             audit_service.LogEvent(
                 event_type="message_delete",
-                channel_id=channel_id,
-                message_id=message.id,
-                content=message.content or None,
+                channel_id=payload.channel_id,
+                message_id=payload.message_id,
+                content=content,
                 detail=detail,
             ),
         )
 
     @commands.Cog.listener()
-    async def on_bulk_message_delete(self, messages: list[discord.Message]) -> None:
-        if not messages:
-            return
-        first = messages[0]
-        guild = first.guild
+    async def on_raw_bulk_message_delete(self, payload: discord.RawBulkMessageDeleteEvent) -> None:
+        guild = self.bot.get_guild(payload.guild_id) if payload.guild_id else None
         config = await self._active_config(guild)
-        channel_id = getattr(first.channel, "id", None)
-        if config is None or channel_id is None or not config.monitors_channel(channel_id):
+        if guild is None or config is None or not config.monitors_channel(payload.channel_id):
             return
-        if not any(not message.author.bot for message in messages):
+        message_ids = payload.message_ids
+        if not message_ids:
             return
+        cached = payload.cached_messages
+        # キャッシュにある全件が Bot の投稿なら記録しない（一部でも人なら記録する）。
+        if cached and len(cached) == len(message_ids) and all(message.author.bot for message in cached):
+            return
+        moment = datetime.now(UTC)
         actor_id, actor_name = await self._audit_actor(
-            guild, discord.AuditLogAction.message_bulk_delete, channel_id, count=len(messages)
+            guild,
+            discord.AuditLogAction.message_bulk_delete,
+            payload.channel_id,
+            count=len(message_ids),
+            happened_at=moment,
         )
+        detail: dict[str, Any] = {"count": f"{len(message_ids)} 件"}
+        missing = len(message_ids) - len(cached)
+        if missing > 0:
+            detail["notice"] = f"{missing} 件は Bot のキャッシュに無いため、投稿者は確認できませんでした。"
         await self._emit(
             guild,
             config,
@@ -406,33 +481,49 @@ class AuditLogging(commands.Cog):
                 event_type="message_bulk_delete",
                 actor_id=actor_id,
                 actor_name=actor_name,
-                channel_id=channel_id,
-                detail={"count": f"{len(messages)} 件"},
+                channel_id=payload.channel_id,
+                detail=detail,
             ),
         )
 
     @commands.Cog.listener()
-    async def on_message_edit(self, before: discord.Message, after: discord.Message) -> None:
-        if before.content == after.content:
+    async def on_raw_message_edit(self, payload: discord.RawMessageEditEvent) -> None:
+        data = payload.data
+        if "content" not in data:
+            # 埋め込み・ピン留めなどの更新はメッセージ編集として扱わない。
             return
-        config = await self._active_config(after.guild)
-        channel_id = getattr(after.channel, "id", None)
-        if config is None or channel_id is None or not config.monitors_channel(channel_id):
+        guild = self.bot.get_guild(payload.guild_id) if payload.guild_id else None
+        config = await self._active_config(guild)
+        if guild is None or config is None or not config.monitors_channel(payload.channel_id):
             return
-        author = after.author
-        if author.bot:
-            return
+        cached = payload.cached_message
+        new_content = data.get("content") or None
+        detail: dict[str, Any] = {}
+        actor_id: int | None = None
+        actor_name: str | None = None
+        if cached is not None:
+            if cached.author.bot:
+                return
+            if (cached.content or None) == new_content:
+                return
+            actor_id, actor_name = cached.author.id, str(cached.author)
+            if cached.content:
+                detail["before_content"] = cached.content
+        else:
+            detail["notice"] = (
+                "Bot の再起動前の投稿でキャッシュに無いため、変更前の本文と投稿者は取得できませんでした。"
+            )
         await self._emit(
-            after.guild,
+            guild,
             config,
             audit_service.LogEvent(
                 event_type="message_edit",
-                actor_id=author.id,
-                actor_name=str(author),
-                channel_id=channel_id,
-                message_id=after.id,
-                content=after.content or None,
-                detail={"before_content": before.content or None},
+                actor_id=actor_id,
+                actor_name=actor_name,
+                channel_id=payload.channel_id,
+                message_id=payload.message_id,
+                content=new_content,
+                detail=detail,
             ),
         )
 
@@ -464,35 +555,39 @@ class AuditLogging(commands.Cog):
         config = await self._active_config(guild)
         if config is None or member.bot:
             return
-        # キックかどうかは監査ログの一致で判断する（BAN は on_member_ban が扱う）。
-        candidates = await self._audit_candidates(guild)
         moment = datetime.now(UTC)
-        ban = audit_service.select_audit_actor(candidates, action="ban", target_id=member.id, happened_at=moment)
-        if ban is not None:
-            return
-        kick = audit_service.select_audit_actor(candidates, action="kick", target_id=member.id, happened_at=moment)
-        if kick is not None:
-            await self._emit(
-                guild,
-                config,
-                audit_service.LogEvent(
-                    event_type="member_kick",
-                    actor_id=kick.get("user_id"),
-                    actor_name=kick.get("user_name"),
-                    target_id=member.id,
-                    target_name=str(member),
-                ),
-            )
-            return
+        # キック・BAN かどうかは監査ログの一致で判断する（BAN は on_member_ban が扱う）。
+        candidates, complete = await self._audit_candidates(guild, limit=AUDIT_MEMBER_LEAVE_LIMIT)
+        if complete:
+            banned = audit_service.select_audit_actor(candidates, action="ban", target_id=member.id, happened_at=moment)
+            if banned is not None:
+                return
+            kick = audit_service.select_audit_actor(candidates, action="kick", target_id=member.id, happened_at=moment)
+            if kick is not None:
+                await self._emit(
+                    guild,
+                    config,
+                    audit_service.LogEvent(
+                        event_type="member_kick",
+                        actor_id=kick.get("user_id"),
+                        actor_name=kick.get("user_name"),
+                        target_id=member.id,
+                        target_name=str(member),
+                    ),
+                )
+                return
+        detail: dict[str, Any] = {}
+        if not complete:
+            detail["notice"] = "監査ログを確認できなかったため、キックかどうかは分かりません。"
+        # 退出そのものは本人の操作とは限らない（キックの可能性がある）ため実行者は未特定にする。
         await self._emit(
             guild,
             config,
             audit_service.LogEvent(
                 event_type="member_leave",
-                actor_id=member.id,
-                actor_name=str(member),
                 target_id=member.id,
                 target_name=str(member),
+                detail=detail,
             ),
         )
 
@@ -501,7 +596,8 @@ class AuditLogging(commands.Cog):
         config = await self._active_config(guild)
         if config is None:
             return
-        actor_id, actor_name = await self._audit_actor(guild, discord.AuditLogAction.ban, user.id)
+        moment = datetime.now(UTC)
+        actor_id, actor_name = await self._audit_actor(guild, discord.AuditLogAction.ban, user.id, happened_at=moment)
         await self._emit(
             guild,
             config,
@@ -519,7 +615,8 @@ class AuditLogging(commands.Cog):
         config = await self._active_config(guild)
         if config is None:
             return
-        actor_id, actor_name = await self._audit_actor(guild, discord.AuditLogAction.unban, user.id)
+        moment = datetime.now(UTC)
+        actor_id, actor_name = await self._audit_actor(guild, discord.AuditLogAction.unban, user.id, happened_at=moment)
         await self._emit(
             guild,
             config,
@@ -538,12 +635,15 @@ class AuditLogging(commands.Cog):
         if config is None or after.bot:
             return
         guild = after.guild
+        moment = datetime.now(UTC)
         if before.timed_out_until != after.timed_out_until:
+            # `timed_out_until` は discord.py が `communication_disabled_until` を変換した名前。
             actor_id, actor_name = await self._audit_actor(
                 guild,
                 discord.AuditLogAction.member_update,
                 after.id,
-                require_change="communication_disabled_until",
+                require_change="timed_out_until",
+                happened_at=moment,
             )
             until = after.timed_out_until
             if until is not None:
@@ -574,11 +674,13 @@ class AuditLogging(commands.Cog):
         if set(after.roles) != set(before.roles):
             added = [role for role in after.roles if role not in before.roles]
             removed = [role for role in before.roles if role not in after.roles]
+            # ロールの増減は `member_role_update` の `roles` 差分として現れる。
             actor_id, actor_name = await self._audit_actor(
                 guild,
                 discord.AuditLogAction.member_role_update,
                 after.id,
-                require_change="$add" if added else "$remove",
+                require_change="roles",
+                happened_at=moment,
             )
             await self._emit(
                 guild,
@@ -602,7 +704,10 @@ class AuditLogging(commands.Cog):
         config = await self._active_config(channel.guild)
         if config is None:
             return
-        actor_id, actor_name = await self._audit_actor(channel.guild, discord.AuditLogAction.channel_create, channel.id)
+        moment = datetime.now(UTC)
+        actor_id, actor_name = await self._audit_actor(
+            channel.guild, discord.AuditLogAction.channel_create, channel.id, happened_at=moment
+        )
         await self._emit(
             channel.guild,
             config,
@@ -621,7 +726,10 @@ class AuditLogging(commands.Cog):
         config = await self._active_config(channel.guild)
         if config is None or not config.monitors_channel(channel.id):
             return
-        actor_id, actor_name = await self._audit_actor(channel.guild, discord.AuditLogAction.channel_delete, channel.id)
+        moment = datetime.now(UTC)
+        actor_id, actor_name = await self._audit_actor(
+            channel.guild, discord.AuditLogAction.channel_delete, channel.id, happened_at=moment
+        )
         await self._emit(
             channel.guild,
             config,
@@ -657,7 +765,10 @@ class AuditLogging(commands.Cog):
             changes.append("権限の上書きを変更")
         if not changes:
             return
-        actor_id, actor_name = await self._audit_actor(after.guild, discord.AuditLogAction.channel_update, after.id)
+        moment = datetime.now(UTC)
+        actor_id, actor_name = await self._audit_actor(
+            after.guild, discord.AuditLogAction.channel_update, after.id, happened_at=moment
+        )
         await self._emit(
             after.guild,
             config,
@@ -677,7 +788,10 @@ class AuditLogging(commands.Cog):
         config = await self._active_config(role.guild)
         if config is None:
             return
-        actor_id, actor_name = await self._audit_actor(role.guild, discord.AuditLogAction.role_create, role.id)
+        moment = datetime.now(UTC)
+        actor_id, actor_name = await self._audit_actor(
+            role.guild, discord.AuditLogAction.role_create, role.id, happened_at=moment
+        )
         await self._emit(
             role.guild,
             config,
@@ -695,7 +809,10 @@ class AuditLogging(commands.Cog):
         config = await self._active_config(role.guild)
         if config is None:
             return
-        actor_id, actor_name = await self._audit_actor(role.guild, discord.AuditLogAction.role_delete, role.id)
+        moment = datetime.now(UTC)
+        actor_id, actor_name = await self._audit_actor(
+            role.guild, discord.AuditLogAction.role_delete, role.id, happened_at=moment
+        )
         await self._emit(
             role.guild,
             config,
@@ -726,7 +843,10 @@ class AuditLogging(commands.Cog):
             changes.append(f"メンション可否: {before.mentionable} → {after.mentionable}")
         if not changes:
             return
-        actor_id, actor_name = await self._audit_actor(after.guild, discord.AuditLogAction.role_update, after.id)
+        moment = datetime.now(UTC)
+        actor_id, actor_name = await self._audit_actor(
+            after.guild, discord.AuditLogAction.role_update, after.id, happened_at=moment
+        )
         await self._emit(
             after.guild,
             config,
@@ -741,11 +861,16 @@ class AuditLogging(commands.Cog):
         )
 
     # -- 設定コマンド ---------------------------------------------------------
+    async def _defer(self, ctx: commands.Context) -> None:
+        """スラッシュ実行は 3 秒ルールに間に合わせるため、DB・送信の前に応答を保留する。"""
+        if ctx.interaction is not None and not ctx.interaction.response.is_done():
+            await ctx.defer()
+
     def _status_embed(
         self,
         guild: discord.Guild,
         config: audit_service.LoggingConfig,
-        stored: int,
+        stored: int | None,
     ) -> discord.Embed:
         embed = info_embed(
             "🛡️ 詳細監査ログ（logging）",
@@ -754,7 +879,12 @@ class AuditLogging(commands.Cog):
         )
         field(embed, "状態", "ON" if config.enabled else "OFF（既定）", inline=True)
         field(embed, "ログ送信先", _mention_channel(config.log_channel_id), inline=True)
-        field(embed, "保存中の記録", f"{stored} 件", inline=True)
+        field(
+            embed,
+            "保存中の記録",
+            f"{stored} 件" if stored is not None else "取得できませんでした（DB を確認してください）",
+            inline=True,
+        )
         excluded = config.excluded_channel_ids
         field(
             embed,
@@ -765,9 +895,9 @@ class AuditLogging(commands.Cog):
         field(
             embed,
             "本文の記録",
-            "ON（削除・編集された本文も保存・送信）"
+            "ON（以後の削除・編集の本文も保存・送信）"
             if config.record_content
-            else "OFF（メタ情報のみ。本文は保存も送信もしない）",
+            else "OFF（以後のイベントはメタ情報のみ。本文は保存も送信もしない）",
             inline=True,
         )
         field(embed, "保持期間", f"{config.retention_days} 日（1〜30 日）", inline=True)
@@ -783,10 +913,10 @@ class AuditLogging(commands.Cog):
             return
         config = await audit_service.get_config(self.bot.db, ctx.guild.id)
         try:
-            stored = await audit_service.count_events(self.bot.db, ctx.guild.id)
+            stored: int | None = await audit_service.count_events(self.bot.db, ctx.guild.id)
         except Exception:
             logger.exception("監査ログの件数を取得できませんでした guild=%s", ctx.guild.id)
-            stored = 0
+            stored = None
         await ctx.send(embed=self._status_embed(ctx.guild, config, stored))
 
     async def _save(self, ctx: commands.Context, **fields: Any) -> None:
@@ -801,20 +931,21 @@ class AuditLogging(commands.Cog):
             await ctx.send(embed=error_embed("設定を保存できませんでした", str(exc)))
             return
         if changes:
-            labels = [
-                f"{CONFIG_LABELS.get(key, key)}: "
-                f"{_format_config_value(key, values['old'])} → {_format_config_value(key, values['new'])}"
-                for key, values in changes.items()
-            ]
             event = audit_service.LogEvent(
                 event_type="settings_update",
                 actor_id=ctx.author.id,
                 actor_name=str(ctx.author),
-                detail={"changes": labels},
+                detail={"changes": [_describe_change(key, values) for key, values in changes.items()]},
             )
             # 設定変更自体も監査記録に残す（OFF にする操作は、直前まで ON だった設定で記録）。
             if old.enabled or new.enabled:
-                await self._emit(ctx.guild, new if new.enabled else old, event, deliver=new.enabled)
+                await self._emit(
+                    ctx.guild,
+                    new if new.enabled else old,
+                    event,
+                    deliver=new.enabled,
+                    allow_disabled=not new.enabled,
+                )
         await self._show_status(ctx)
 
     @commands.hybrid_group(
@@ -825,18 +956,21 @@ class AuditLogging(commands.Cog):
     @commands.guild_only()
     @commands.has_guild_permissions(administrator=True)
     async def logging_group(self, ctx: commands.Context) -> None:
+        await self._defer(ctx)
         await self._show_status(ctx)
 
     @logging_group.command(name="status", description="詳細監査ログの現在の設定と保存件数を表示します。")
     @commands.guild_only()
     @commands.has_guild_permissions(administrator=True)
     async def status_command(self, ctx: commands.Context) -> None:
+        await self._defer(ctx)
         await self._show_status(ctx)
 
     @logging_group.command(name="enable", description="詳細監査ログを ON にします（ログ送信先の設定が必要です）。")
     @commands.guild_only()
     @commands.has_guild_permissions(administrator=True)
     async def enable_command(self, ctx: commands.Context) -> None:
+        await self._defer(ctx)
         if ctx.guild is None:
             return
         config = await audit_service.get_config(self.bot.db, ctx.guild.id)
@@ -864,6 +998,7 @@ class AuditLogging(commands.Cog):
     @commands.guild_only()
     @commands.has_guild_permissions(administrator=True)
     async def disable_command(self, ctx: commands.Context) -> None:
+        await self._defer(ctx)
         await self._save(ctx, enabled=False)
 
     @logging_group.command(name="channel", description="ログの送信先チャンネルを設定します（非公開のみ）。")
@@ -871,6 +1006,7 @@ class AuditLogging(commands.Cog):
     @commands.guild_only()
     @commands.has_guild_permissions(administrator=True)
     async def channel_command(self, ctx: commands.Context, channel: discord.TextChannel) -> None:
+        await self._defer(ctx)
         if ctx.guild is None:
             return
         problem = log_channel_problem(channel, ctx.guild, ctx.guild.me)
@@ -880,10 +1016,11 @@ class AuditLogging(commands.Cog):
         await self._save(ctx, log_channel_id=channel.id)
 
     @logging_group.command(name="content", description="削除・編集されたメッセージ本文を記録するかを切り替えます。")
-    @app_commands.describe(enabled="本文も記録するなら True、メタ情報だけなら False")
+    @app_commands.describe(enabled="本文も記録するなら True、メタ情報だけなら False（以後のイベントに適用）")
     @commands.guild_only()
     @commands.has_guild_permissions(administrator=True)
     async def content_command(self, ctx: commands.Context, enabled: bool) -> None:
+        await self._defer(ctx)
         await self._save(ctx, record_content=enabled)
 
     @logging_group.command(name="retention", description="監査ログの保持日数を変更します（1〜30 日）。")
@@ -891,6 +1028,7 @@ class AuditLogging(commands.Cog):
     @commands.guild_only()
     @commands.has_guild_permissions(administrator=True)
     async def retention_command(self, ctx: commands.Context, days: int) -> None:
+        await self._defer(ctx)
         try:
             audit_service.validate_retention(days)
         except ValueError as exc:
@@ -903,6 +1041,7 @@ class AuditLogging(commands.Cog):
     @commands.guild_only()
     @commands.has_guild_permissions(administrator=True)
     async def exclude_command(self, ctx: commands.Context, channel: discord.TextChannel) -> None:
+        await self._defer(ctx)
         if ctx.guild is None:
             return
         config = await audit_service.get_config(self.bot.db, ctx.guild.id)
@@ -917,25 +1056,27 @@ class AuditLogging(commands.Cog):
         if channel.id in config.excluded_channel_set:
             await ctx.send(embed=info_embed("すでに除外されています", f"{channel.mention} は監視対象外です。"))
             return
-        await self._save(ctx, excluded_channel_ids=[*config.excluded_channel_ids, channel.id])
+        await self._save(ctx, exclude_add=channel.id)
 
     @logging_group.command(name="include", description="監視から除外しているチャンネルを戻します。")
     @app_commands.describe(channel="監査ログの監視対象に戻すチャンネル")
     @commands.guild_only()
     @commands.has_guild_permissions(administrator=True)
     async def include_command(self, ctx: commands.Context, channel: discord.TextChannel) -> None:
+        await self._defer(ctx)
         if ctx.guild is None:
             return
         config = await audit_service.get_config(self.bot.db, ctx.guild.id)
         if channel.id not in config.excluded_channel_set:
             await ctx.send(embed=info_embed("除外されていません", f"{channel.mention} は監視対象です。"))
             return
-        await self._save(ctx, excluded_channel_ids=[item for item in config.excluded_channel_ids if item != channel.id])
+        await self._save(ctx, exclude_remove=channel.id)
 
     @logging_group.command(name="test", description="ログ送信先へテスト用の記録を 1 件送ります。")
     @commands.guild_only()
     @commands.has_guild_permissions(administrator=True)
     async def test_command(self, ctx: commands.Context) -> None:
+        await self._defer(ctx)
         if ctx.guild is None:
             return
         config = await audit_service.get_config(self.bot.db, ctx.guild.id)
@@ -972,9 +1113,7 @@ class AuditLogging(commands.Cog):
                 )
             )
             return
-        await ctx.send(
-            embed=success_embed("テスト送信しました", f"{channel.mention} を確認してください。"),
-        )
+        await ctx.send(embed=success_embed("テスト送信しました", f"{channel.mention} を確認してください。"))
 
 
 __all__ = ["AuditLogging", "event_embed", "log_channel_problem"]

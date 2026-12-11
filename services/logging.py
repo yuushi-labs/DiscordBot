@@ -15,7 +15,7 @@ from __future__ import annotations
 
 import json
 import logging
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
@@ -51,6 +51,8 @@ class LoggingConfig:
     updated_by: int | None = None
     last_warning_at: str | None = None
     last_warning: str | None = None
+    # オーナーへの DM を最後に送った時刻（同じ警告の連続通知を避ける）。
+    last_warning_notified_at: str | None = None
 
     @property
     def excluded_channel_set(self) -> set[int]:
@@ -176,6 +178,7 @@ def _row_to_config(row: Any) -> LoggingConfig:
         updated_by=_safe_id(row["updated_by"]),
         last_warning_at=row["last_warning_at"],
         last_warning=row["last_warning"],
+        last_warning_notified_at=row["last_warning_notified_at"],
     )
 
 
@@ -207,6 +210,8 @@ async def save_config(
     guild_id: int,
     *,
     updated_by: int | None = None,
+    exclude_add: int | None = None,
+    exclude_remove: int | None = None,
     **fields: Any,
 ) -> tuple[LoggingConfig, dict[str, dict[str, Any]]]:
     """設定を部分更新する（upsert）。戻り値は（新しい設定, 変わった項目）。
@@ -217,11 +222,21 @@ async def save_config(
     - ON にするときはログ送信先チャンネルが必要（未設定なら拒否）。
     - 保持日数は 1〜30 日（既定 14 日）。
     - ログ送信先チャンネルは監視除外の一覧から自動で外す（二重に持たない）。
+    - 除外の追加・解除は `exclude_add` / `exclude_remove` で 1 件ずつ渡す（同じ
+      トランザクション内で最新の一覧に反映するため、同時に別のチャンネルを
+      除外した管理者の変更を上書きしない）。
     """
     allowed = {"enabled", "log_channel_id", "excluded_channel_ids", "record_content", "retention_days"}
     unknown = set(fields) - allowed
     if unknown:
         raise ValueError(f"更新できない設定です: {', '.join(sorted(unknown))}")
+    if "excluded_channel_ids" in fields and (exclude_add is not None or exclude_remove is not None):
+        raise ValueError("除外チャンネルの一覧と、追加・解除は同時に指定できません。")
+    if exclude_add is not None and exclude_remove is not None:
+        raise ValueError("除外の追加と解除は同時に指定できません。")
+    for key, label in (("enabled", "監査ログの ON/OFF"), ("record_content", "本文の記録")):
+        if key in fields and not isinstance(fields[key], bool):
+            raise ValueError(f"{label} は True / False で指定してください。")
 
     async with db.transaction() as conn:
         cursor = await conn.execute("SELECT * FROM audit_log_config WHERE guild_id = ?", (guild_id,))
@@ -245,6 +260,20 @@ async def save_config(
             if "excluded_channel_ids" in fields
             else list(current.excluded_channel_ids)
         )
+        if exclude_add is not None:
+            added = _safe_id(exclude_add)
+            if added is None or added <= 0:
+                raise ValueError("除外するチャンネル ID が不正です。")
+            if added == new_channel:
+                raise ValueError("ログ送信先のチャンネルは監視対象から自動で外れています。")
+            if added not in new_excluded:
+                new_excluded.append(added)
+        if exclude_remove is not None:
+            removed = _safe_id(exclude_remove)
+            if removed is None or removed <= 0:
+                raise ValueError("解除するチャンネル ID が不正です。")
+            new_excluded = [channel_id for channel_id in new_excluded if channel_id != removed]
+        new_excluded = _coerce_id_list(new_excluded, field_name="監視から除外するチャンネル")
         if new_channel is not None:
             new_excluded = [channel_id for channel_id in new_excluded if channel_id != new_channel]
         new_content = bool(fields.get("record_content", current.record_content))
@@ -263,6 +292,7 @@ async def save_config(
             updated_by=current.updated_by,
             last_warning_at=current.last_warning_at,
             last_warning=current.last_warning,
+            last_warning_notified_at=current.last_warning_notified_at,
         )
         changes: dict[str, dict[str, Any]] = {}
         for key in sorted(allowed):
@@ -280,10 +310,12 @@ async def save_config(
             """
             INSERT INTO audit_log_config (
                 guild_id, enabled, log_channel_id, excluded_channel_ids, record_content,
-                retention_days, updated_at, updated_by, last_warning_at, last_warning
+                retention_days, updated_at, updated_by, last_warning_at, last_warning,
+                last_warning_notified_at
             ) VALUES (
                 :guild_id, :enabled, :log_channel_id, :excluded_channel_ids, :record_content,
-                :retention_days, :updated_at, :updated_by, :last_warning_at, :last_warning
+                :retention_days, :updated_at, :updated_by, :last_warning_at, :last_warning,
+                :last_warning_notified_at
             )
             ON CONFLICT(guild_id) DO UPDATE SET
                 enabled = excluded.enabled,
@@ -294,7 +326,8 @@ async def save_config(
                 updated_at = excluded.updated_at,
                 updated_by = excluded.updated_by,
                 last_warning_at = excluded.last_warning_at,
-                last_warning = excluded.last_warning
+                last_warning = excluded.last_warning,
+                last_warning_notified_at = excluded.last_warning_notified_at
             """,
             {
                 "guild_id": guild_id,
@@ -307,6 +340,7 @@ async def save_config(
                 "updated_by": new_config.updated_by,
                 "last_warning_at": new_config.last_warning_at,
                 "last_warning": new_config.last_warning,
+                "last_warning_notified_at": new_config.last_warning_notified_at,
             },
         )
     return new_config, changes
@@ -319,25 +353,37 @@ async def set_warning(
     *,
     cooldown_seconds: int = WARNING_COOLDOWN_SECONDS,
 ) -> bool:
-    """公開チャンネル検知の警告を保存する（短時間の連続通知を避ける）。
+    """公開チャンネル検知の警告を保存する。戻り値は「オーナーへ DM を送るべきか」。
 
-    保存したら `True`、直近に同じ警告を記録済みで見送ったら `False`。
+    警告文は常に最新へ更新し、DM だけを `cooldown_seconds` の間隔で抑える
+    （別の送信先で起きた問題を古い警告文で上書きしない）。
     """
     now = _now()
     async with db.transaction() as conn:
-        cursor = await conn.execute("SELECT last_warning_at FROM audit_log_config WHERE guild_id = ?", (guild_id,))
+        cursor = await conn.execute(
+            "SELECT last_warning_notified_at FROM audit_log_config WHERE guild_id = ?", (guild_id,)
+        )
         row = await cursor.fetchone()
         await cursor.close()
         if row is None:
             return False
-        previous = parse_datetime(row["last_warning_at"])
-        if previous is not None and (now - previous).total_seconds() < cooldown_seconds:
-            return False
-        await conn.execute(
-            "UPDATE audit_log_config SET last_warning_at = ?, last_warning = ? WHERE guild_id = ?",
-            (_iso(now), message[:500], guild_id),
-        )
-        return True
+        previous = parse_datetime(row["last_warning_notified_at"])
+        notify = previous is None or (now - previous).total_seconds() >= cooldown_seconds
+        if notify:
+            await conn.execute(
+                """
+                UPDATE audit_log_config
+                SET last_warning_at = ?, last_warning = ?, last_warning_notified_at = ?
+                WHERE guild_id = ?
+                """,
+                (_iso(now), message[:500], _iso(now), guild_id),
+            )
+        else:
+            await conn.execute(
+                "UPDATE audit_log_config SET last_warning_at = ?, last_warning = ? WHERE guild_id = ?",
+                (_iso(now), message[:500], guild_id),
+            )
+        return notify
 
 
 def _clip_text(value: str | None, limit: int) -> str | None:
@@ -352,19 +398,51 @@ def _scrub_detail(detail: dict[str, Any]) -> dict[str, Any]:
     return {key: value for key, value in detail.items() if key not in blocked}
 
 
-async def record_event(db: Database, config: LoggingConfig, event: LogEvent) -> int | None:
+def redact_event(event: LogEvent, *, record_content: bool) -> LogEvent:
+    """本文の記録が OFF のとき、本文を含む項目を落としたイベントを返す。
+
+    保存にも送信にもこの関数を通し、OFF のギルドで本文が DB・ログのどちらにも
+    出ないようにする。
+    """
+    if record_content:
+        return event
+    return replace(event, content=None, detail=_scrub_detail(event.detail))
+
+
+async def record_event(
+    db: Database,
+    config: LoggingConfig,
+    event: LogEvent,
+    *,
+    allow_disabled: bool = False,
+) -> int | None:
     """監査イベントを 1 件保存する（設定が OFF なら何も書かない）。
 
-    本文は `config.record_content` が ON のときだけ保存する。保存と同じトランザクションで
-    そのギルドの保持期限を過ぎた行を消す（記録のたびのクリーンアップ）。
+    保存可否・本文の扱い・保持日数は、書き込みトランザクション内で**最新の設定**から
+    判断する（設定を読んでから保存するまでの間に OFF にされても記録しない）。
+    本文は `record_content` が ON のときだけ保存し、同じトランザクションで期限切れを消す。
+
+    `allow_disabled=True` は「監査ログを OFF にした操作自体を、OFF 確定後に記録する」
+    経路だけが使う（呼び出し側が渡した設定で記録し、送信はしない）。
     """
-    if not config.enabled:
+    if not allow_disabled and (not config.enabled or config.log_channel_id is None):
         return None
-    content = event.content if config.record_content else None
-    detail = dict(event.detail)
-    if not config.record_content:
-        detail = _scrub_detail(detail)
     async with db.transaction() as conn:
+        cursor = await conn.execute("SELECT * FROM audit_log_config WHERE guild_id = ?", (config.guild_id,))
+        row = await cursor.fetchone()
+        await cursor.close()
+        if allow_disabled:
+            retention_days = row["retention_days"] if row is not None else config.retention_days
+            record_content = config.record_content
+        else:
+            if row is None:
+                return None
+            live = _row_to_config(row)
+            if not live.enabled or live.log_channel_id is None:
+                return None
+            retention_days = live.retention_days
+            record_content = live.record_content
+        safe = redact_event(event, record_content=record_content)
         cursor = await conn.execute(
             """
             INSERT INTO audit_log_events (
@@ -375,14 +453,14 @@ async def record_event(db: Database, config: LoggingConfig, event: LogEvent) -> 
             (
                 config.guild_id,
                 event.event_type[:64],
-                event.actor_id,
-                _clip_text(event.actor_name, 100),
-                event.target_id,
-                _clip_text(event.target_name, 100),
-                event.channel_id,
-                event.message_id,
-                content,
-                json.dumps(detail, ensure_ascii=False, default=str),
+                safe.actor_id,
+                _clip_text(safe.actor_name, 100),
+                safe.target_id,
+                _clip_text(safe.target_name, 100),
+                safe.channel_id,
+                safe.message_id,
+                safe.content,
+                json.dumps(safe.detail, ensure_ascii=False, default=str),
                 _iso(_now()),
             ),
         )
@@ -390,7 +468,7 @@ async def record_event(db: Database, config: LoggingConfig, event: LogEvent) -> 
         await cursor.close()
         await conn.execute(
             "DELETE FROM audit_log_events WHERE guild_id = ? AND created_at < ?",
-            (config.guild_id, retention_cutoff(config.retention_days)),
+            (config.guild_id, retention_cutoff(_safe_days(retention_days))),
         )
     return event_id
 
@@ -435,13 +513,15 @@ def select_audit_actor(
     happened_at: datetime,
     tolerance_seconds: float = AUDIT_ACTOR_TOLERANCE_SECONDS,
     count: int | None = None,
+    complete: bool = True,
 ) -> dict[str, Any] | None:
     """Discord の監査ログ候補から、条件が厳密に一致した 1 件だけを実行者として返す。
 
     一致が 0 件・複数件・時刻がずれている・対象が違う場合は `None` を返す。
-    「たぶんこの人」で誰かを実行者として断定しないための判定（SPEC 9.12-8）。
+    `complete=False`（取得上限まで読み切れず、見えていない古い候補があり得る）も
+    `None` にする。「たぶんこの人」で誰かを実行者として断定しないための判定（SPEC 9.12-8）。
     """
-    if target_id is None:
+    if target_id is None or not complete:
         return None
     moment = parse_datetime(happened_at)
     if moment is None:
