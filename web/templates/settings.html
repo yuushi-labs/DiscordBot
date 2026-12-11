@@ -123,6 +123,9 @@
       送信されるのは対象の 1 メッセージだけです。AI 監視はこの画面からいつでも OFF にできます。サーバーのルールや案内でメンバーに知らせてください。
       AI 単独で Kick / BAN は行わず、判断に迷ったとき（「判断できない」または確信度が低いとき）は何もしません。
     </div>
+    {% for key, value in ai_base_values.items() %}
+    <input type="hidden" name="ai_base_{{ key }}" value="{{ value }}" />
+    {% endfor %}
     <label class="check">
       <input type="checkbox" name="ai_moderation_enabled" value="1" {{ 'checked' if settings.ai_moderation_enabled }} />
       <span>🤖 AI モデレーションを有効にする（このサーバーだけ・既定 OFF）</span>
@@ -148,11 +151,11 @@
       </label>
       <label class="field">
         <span>グレー帯の Heat 加算</span>
-        <input type="number" min="0" step="any" name="ai_gray_heat" value="{{ '%g' | format(settings.ai_gray_heat) }}" />
+        <input type="number" min="0" step="any" name="ai_gray_heat" value="{{ settings.ai_gray_heat }}" />
       </label>
       <label class="field">
         <span>アウト帯の Heat 加算</span>
-        <input type="number" min="0" step="any" name="ai_out_heat" value="{{ '%g' | format(settings.ai_out_heat) }}" />
+        <input type="number" min="0" step="any" name="ai_out_heat" value="{{ settings.ai_out_heat }}" />
       </label>
       <label class="field">
         <span>アウト帯の処置（Kick / BAN は行いません）</span>
@@ -164,7 +167,7 @@
       </label>
       <label class="field">
         <span>確信度の下限（これ未満は何もしない）</span>
-        <input type="number" min="0" max="1" step="any" name="ai_min_confidence" value="{{ '%g' | format(settings.ai_min_confidence) }}" />
+        <input type="number" min="0" max="1" step="any" name="ai_min_confidence" value="{{ settings.ai_min_confidence }}" />
       </label>
     </div>
     <label class="field">

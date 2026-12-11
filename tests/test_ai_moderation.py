@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import math
+import time
 from datetime import UTC, datetime
 
 import httpx
@@ -24,7 +25,6 @@ def make_config(**overrides) -> AiConfig:
         "timeout_seconds": 0.5,
         "max_input_chars": 600,
         "cache_ttl_seconds": 90.0,
-        "min_confidence": 0.6,
         "guild_rate_limit": 100,
         "guild_rate_window_seconds": 60.0,
         "max_concurrency": 2,
@@ -140,6 +140,17 @@ def test_normalize_text_masks_ids_and_sensitive_values():
     assert "[phone]" in normalized and "090-1234-5678" not in normalized
     # @everyone / @here はそのまま残す（一斉メンションの判定材料）。
     assert "@everyone" in normalized and "@here" in normalized
+
+
+def test_normalize_text_does_not_cut_inside_an_email():
+    text = "連絡先 " + " " * 1180 + "alice.secret@example.org" + " " * 790 + "以上"
+    normalized = ai_moderation.normalize_text(text, max_chars=600)
+    assert len(normalized) <= 600
+    # マスク対象の途中（`alice.secret@exa`）で切れた断片を送らない。
+    assert "alice.secret@exa" not in normalized
+    assert "alice" not in normalized
+    # 通常の文章中のメールはマスクされる。
+    assert "[email]" in ai_moderation.normalize_text("連絡先は alice.secret@example.org です")
 
 
 def test_normalize_text_caps_head_and_tail():
@@ -469,6 +480,25 @@ async def test_startup_recovery_runs_without_api_key(db):
     moderator_without_key = AiModerator(db, config)
     assert await moderator_without_key.startup_recovery() == 1
     assert (await moderator_without_key.usage()).input_tokens >= 0
+
+
+async def test_probe_is_released_when_reservation_fails(db, monkeypatch):
+    """半開状態で予約に失敗しても試験の権利を残さない（DB 復旧後に再開できる）。"""
+    api = FakeApi()
+    judge = moderator(db, api)
+    settings = GuildSettings(guild_id=1, ai_moderation_enabled=True)
+    breaker = judge._breaker
+    breaker._opened_at = time.monotonic() - 1000
+    breaker._failures = 1
+
+    async def boom(*args, **kwargs):
+        raise RuntimeError("db down")
+
+    monkeypatch.setattr(ai_moderation, "reserve", boom)
+    with pytest.raises(RuntimeError):
+        await judge.evaluate(1, settings, "予約に失敗する文章です")
+    assert breaker._probe_in_flight is False
+    assert breaker.allow_call() is True
 
 
 async def test_invalid_response_is_not_used_for_punishment(db):

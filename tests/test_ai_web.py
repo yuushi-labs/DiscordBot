@@ -14,6 +14,13 @@ from web.app import create_app
 from .test_web import GOOD_GUILD, MANAGE_GUILD_ONLY, FakeOAuth, login, seeded, web_settings  # noqa: F401
 
 
+async def _disable(path) -> None:
+    database = Database(path)
+    await database.connect()
+    await guild_settings.update_settings(database, GOOD_GUILD, ai_moderation_enabled=False, ai_dry_run=False)
+    await database.close()
+
+
 def _app(path):
     return create_app(settings=web_settings(path.parent), oauth_client=FakeOAuth())
 
@@ -242,6 +249,68 @@ def test_settings_html_keeps_excluded_ids_missing_from_channel_list(seeded):  # 
             assert "一覧にないチャンネル" in page.text
     finally:
         bot_bridge.set_snapshot({"ready": False, "guilds": [], "latency_ms": None})
+
+
+def test_html_does_not_revert_ai_changes_made_while_the_form_was_open(seeded):  # noqa: F811
+    """表示後に `/ai off` された場合、未編集のフォーム保存で ON に戻さない。"""
+
+    async def enable() -> None:
+        database = Database(seeded)
+        await database.connect()
+        await guild_settings.update_settings(database, GOOD_GUILD, ai_moderation_enabled=True, ai_dry_run=True)
+        await database.close()
+
+    asyncio.run(enable())
+    with TestClient(_app(seeded)) as client:
+        me = login(client)
+        page = client.get(f"/guilds/{GOOD_GUILD}/settings")
+        assert 'name="ai_base_ai_moderation_enabled" value="1"' in page.text
+        # 画面を開いた後に別操作（`/ai off`）が入る。
+        asyncio.run(_disable(seeded))
+        response = client.post(
+            f"/guilds/{GOOD_GUILD}/settings",
+            data={
+                "csrf": me["csrf"],
+                "preset": "strict",
+                # 画面は ON のまま送信する（利用者は AI を触っていない）。
+                "ai_moderation_enabled": "1",
+                "ai_dry_run": "1",
+                "ai_base_ai_moderation_enabled": "1",
+                "ai_base_ai_dry_run": "1",
+                "ai_base_ai_excluded_channel_ids": "",
+                "ai_base_ai_gray_threshold": "40",
+                "ai_base_ai_out_threshold": "70",
+                "ai_base_ai_gray_heat": "3.0",
+                "ai_base_ai_out_heat": "8.0",
+                "ai_base_ai_out_action": "timeout",
+                "ai_base_ai_min_confidence": "0.6",
+                "ai_gray_threshold": "40",
+                "ai_out_threshold": "70",
+                "ai_gray_heat": "3.0",
+                "ai_out_heat": "8.0",
+                "ai_out_action": "timeout",
+                "ai_min_confidence": "0.6",
+            },
+            follow_redirects=False,
+        )
+        assert response.status_code == 302
+        data = client.get(f"/api/guilds/{GOOD_GUILD}/settings").json()
+        assert data["preset"] == "strict"
+        assert data["ai_moderation_enabled"] is False
+
+
+def test_html_preserves_float_precision(seeded):  # noqa: F811
+    async def seed_confidence() -> None:
+        database = Database(seeded)
+        await database.connect()
+        await guild_settings.update_settings(database, GOOD_GUILD, ai_min_confidence=0.6123456)
+        await database.close()
+
+    asyncio.run(seed_confidence())
+    with TestClient(_app(seeded)) as client:
+        login(client)
+        page = client.get(f"/guilds/{GOOD_GUILD}/settings")
+        assert 'name="ai_min_confidence" value="0.6123456"' in page.text
 
 
 async def test_ai_settings_are_persisted_and_validated(db):

@@ -449,11 +449,11 @@ Ticket Tool / Carl-bot / MEE6 / ProBot / GiveawayBot / Wick などのレビュ�
 
 - **エンドポイント / 認証**: `POST https://api.typesafe.ai/v1/systemone`、`Authorization: Bearer <JEV_API_KEY>`。モデルは既定 **`jev-1.14.0` 固定**（`JEV_MODEL` で変更可。`jev-latest` などのエイリアスも指定できる）。**出力トークンは無料、入力トークンのみ課金**（単価 `$0.042 / 100 万入力トークン`）。
 - **モデルの記録**: エイリアスを使った場合に実際の版が変わり得るため、API レスポンスの `model`（実際に回答したバージョン ID）を必ず `ai_detections.model` と判定ログに残し、しきい値の再現性を保つ。
-- **環境変数**: `JEV_API_KEY`（未設定なら AI 機能は無効）/ `JEV_MODEL`（既定 `jev-1.14.0`）/ `JEV_COST_PER_M_INPUT_TOKENS`（既定 `0.042` USD）/ `JEV_MONTHLY_BUDGET_USD`（既定 `4.70` USD。**TypeSafe の無料枠を前提にした値ではなく、Bot 側が持つローカル予算ガードの設定値**。課金体系・無料枠・残高の条件はサービス側で変わり得るため、仕様上は「この額を超えたら AI を止める」という Bot の安全弁として扱う）/ `JEV_TIMEOUT_SECONDS`（既定 `2.5`）/ `JEV_MAX_INPUT_CHARS`（既定 `600`）/ `JEV_MIN_CONFIDENCE`（既定 `0.6`）/ `JEV_GUILD_RATE_LIMIT`・`JEV_GUILD_RATE_WINDOW_SECONDS`（既定 12 回 / 60 秒）/ `JEV_MAX_CONCURRENCY`（既定 2）/ `JEV_BREAKER_FAILURES`・`JEV_BREAKER_COOLDOWN_SECONDS`（既定 3 回 / 120 秒）。
+- **環境変数**: `JEV_API_KEY`（未設定なら AI 機能は無効）/ `JEV_MODEL`（既定 `jev-1.14.0`）/ `JEV_COST_PER_M_INPUT_TOKENS`（既定 `0.042` USD）/ `JEV_MONTHLY_BUDGET_USD`（既定 `4.70` USD。**TypeSafe の無料枠を前提にした値ではなく、Bot 側が持つローカル予算ガードの設定値**。課金体系・無料枠・残高の条件はサービス側で変わり得るため、仕様上は「この額を超えたら AI を止める」という Bot の安全弁として扱う）/ `JEV_TIMEOUT_SECONDS`（既定 `2.5`）/ `JEV_MAX_INPUT_CHARS`（既定 `600`）/ `JEV_GUILD_RATE_LIMIT`・`JEV_GUILD_RATE_WINDOW_SECONDS`（既定 12 回 / 60 秒）/ `JEV_MAX_CONCURRENCY`（既定 2）/ `JEV_BREAKER_FAILURES`・`JEV_BREAKER_COOLDOWN_SECONDS`（既定 3 回 / 120 秒）。
 - **ギルド単位の opt-in（既定 OFF）**: キーが設定されているだけでは全ギルドで動かない。`guild_settings.ai_moderation_enabled` を管理者が明示的に ON にしたギルドだけが対象。
 - **AI 専用ドライラン（既定 ON）**: `guild_settings.ai_dry_run`。ON の間は判定ログ（`ai_detections`・検知ログ Embed）だけを残し、削除・Heat 加算・処罰は行わない。
 - **処置の上限**: AI 単独での Kick / BAN は行わない。アウト帯でも「削除＋警告 / タイムアウト / 削除のみ」の範囲（`ai_out_action`）に限り、隔離・Kick・BAN は既存のローカル判定（Heat 累積）に委ねる。実行可否・上限は Bot 側の独立ルール（`decide()`）が決める。
-- **判断不能・低確信度**: `category == "uncertain"` または `confidence < サーバー設定の ai_min_confidence`（既定 0.6。`JEV_MIN_CONFIDENCE` は既定値。カテゴリと悪質度の `confidence` の小さい方）のときは Heat 加算も処罰もせず、ローカル判定へ委ねる。
+- **判断不能・低確信度**: `category == "uncertain"` または `confidence < サーバー設定の ai_min_confidence`（既定 0.6。カテゴリと悪質度の `confidence` の小さい方）のときは Heat 加算も処罰もせず、ローカル判定へ委ねる。
 - **全体ドライラン（`dry_run`）との連携**: ON のギルドでは AI 判定を実行しても削除・Heat・処罰を行わずログのみ。
 
 #### 2. 判定前ローカル足切り・入力の最小化

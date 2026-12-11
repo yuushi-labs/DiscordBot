@@ -41,7 +41,6 @@ DEFAULT_MONTHLY_BUDGET_USD: Final[float] = 4.70
 DEFAULT_TIMEOUT_SECONDS: Final[float] = 2.5
 DEFAULT_MAX_INPUT_CHARS: Final[int] = 600
 DEFAULT_CACHE_TTL_SECONDS: Final[float] = 90.0
-DEFAULT_MIN_CONFIDENCE: Final[float] = 0.6
 DEFAULT_GUILD_RATE_LIMIT: Final[int] = 12
 DEFAULT_GUILD_RATE_WINDOW_SECONDS: Final[float] = 60.0
 DEFAULT_MAX_CONCURRENCY: Final[int] = 2
@@ -145,7 +144,6 @@ class AiConfig:
     timeout_seconds: float = DEFAULT_TIMEOUT_SECONDS
     max_input_chars: int = DEFAULT_MAX_INPUT_CHARS
     cache_ttl_seconds: float = DEFAULT_CACHE_TTL_SECONDS
-    min_confidence: float = DEFAULT_MIN_CONFIDENCE
     guild_rate_limit: int = DEFAULT_GUILD_RATE_LIMIT
     guild_rate_window_seconds: float = DEFAULT_GUILD_RATE_WINDOW_SECONDS
     max_concurrency: int = DEFAULT_MAX_CONCURRENCY
@@ -170,7 +168,6 @@ class AiConfig:
             timeout_seconds=_env_float(source, "JEV_TIMEOUT_SECONDS", DEFAULT_TIMEOUT_SECONDS, minimum=0.5),
             max_input_chars=_env_int(source, "JEV_MAX_INPUT_CHARS", DEFAULT_MAX_INPUT_CHARS, minimum=100),
             cache_ttl_seconds=_env_float(source, "JEV_CACHE_TTL_SECONDS", DEFAULT_CACHE_TTL_SECONDS),
-            min_confidence=_env_float(source, "JEV_MIN_CONFIDENCE", DEFAULT_MIN_CONFIDENCE),
             guild_rate_limit=_env_int(source, "JEV_GUILD_RATE_LIMIT", DEFAULT_GUILD_RATE_LIMIT),
             guild_rate_window_seconds=_env_float(
                 source, "JEV_GUILD_RATE_WINDOW_SECONDS", DEFAULT_GUILD_RATE_WINDOW_SECONDS, minimum=1.0
@@ -239,7 +236,10 @@ def normalize_text(text: str, *, max_chars: int = DEFAULT_MAX_INPUT_CHARS) -> st
     if len(value) > raw_limit:
         head = raw_limit * 2 // 3
         tail = raw_limit - head
-        value = f"{value[:head]} … {value[-tail:]}"
+        # マスク対象（メール・URL・電話番号）の途中で切らないよう、空白の位置までずらす。
+        cut = _nearest_space_before(value, head) or head
+        end = _nearest_space_after(value, len(value) - tail) or (len(value) - tail)
+        value = f"{value[:cut]} … {value[end:]}"
     # ロール→チャンネル→ユーザーの順（`<@&123>` をユーザー扱いしない）。
     value = _MENTION_ROLE.sub("@role", value)
     value = _MENTION_CHANNEL.sub("#channel", value)
@@ -257,7 +257,26 @@ def normalize_text(text: str, *, max_chars: int = DEFAULT_MAX_INPUT_CHARS) -> st
     budget = max_chars - len(separator)
     head = budget * 2 // 3
     tail = budget - head
-    return f"{value[:head]}{separator}{value[-tail:]}" if tail > 0 else value[:max_chars]
+    if tail <= 0:
+        return value[:max_chars]
+    result = f"{value[:head]}{separator}{value[-tail:]}"
+    # 最後の切り詰めでマスク対象の一部が残らないよう、最終結果にもマスクをかけ直す。
+    if "@" in result:
+        result = _EMAIL.sub("[email]", result)
+    return _PHONE.sub("[phone]", result)
+
+
+def _nearest_space_before(text: str, position: int, *, window: int = 40) -> int | None:
+    """`position` 以前で最も近い空白の次を返す（見つからなければ None）。"""
+    start = max(0, position - window)
+    found = text.rfind(" ", start, position + 1)
+    return found + 1 if found >= 0 else None
+
+
+def _nearest_space_after(text: str, position: int, *, window: int = 40) -> int | None:
+    """`position` 以降で最も近い空白の位置を返す（見つからなければ None）。"""
+    found = text.find(" ", position, min(len(text), position + window))
+    return found if found >= 0 else None
 
 
 def _url_placeholder(url: str) -> str:
@@ -674,7 +693,12 @@ async def settle(
     return usd
 
 
-async def recover_open_reservations(db: Database, *, now: datetime | None = None) -> int:
+async def recover_open_reservations(
+    db: Database,
+    *,
+    now: datetime | None = None,
+    budget_usd: float | None = None,
+) -> int:
     """起動時に未精算の仮予約を回収する（API 側で課金済みの可能性を見込む）。"""
     moment = now or datetime.now(UTC)
     recovered = 0
@@ -697,7 +721,7 @@ async def recover_open_reservations(db: Database, *, now: datetime | None = None
                 usd=float(row["reserved_usd"]),
                 status="recovered",
                 now=moment,
-                budget_usd=None,
+                budget_usd=budget_usd,
             ):
                 recovered += 1
     if recovered:
@@ -706,9 +730,11 @@ async def recover_open_reservations(db: Database, *, now: datetime | None = None
 
 
 async def get_usage(db: Database, *, cycle: str, config: AiConfig) -> CycleUsage:
-    # 1 文で取得する（確定額と仮予約額を同じ読み取りスナップショットから返す）。
-    cursor = await db.conn.execute(
-        """
+    # 精算（`settle()`）と同じ書き込みロックの中で 1 文で取得する。
+    # 確定額と仮予約額を同じスナップショットから返し、精算の途中を読まない。
+    async with db.transaction() as conn:
+        cursor = await conn.execute(
+            """
         SELECT
             (SELECT input_tokens FROM ai_usage_cycles WHERE cycle_key = ?) AS input_tokens,
             (SELECT estimated_usd FROM ai_usage_cycles WHERE cycle_key = ?) AS estimated_usd,
@@ -718,10 +744,10 @@ async def get_usage(db: Database, *, cycle: str, config: AiConfig) -> CycleUsage
             (SELECT COUNT(*) FROM ai_reservations
               WHERE cycle_key = ? AND status = 'reserved') AS calls
         """,
-        (cycle, cycle, cycle, cycle, cycle),
-    )
-    row = await cursor.fetchone()
-    await cursor.close()
+            (cycle, cycle, cycle, cycle, cycle),
+        )
+        row = await cursor.fetchone()
+        await cursor.close()
     return CycleUsage(
         cycle_key=cycle,
         input_tokens=int(row["input_tokens"]) if row and row["input_tokens"] is not None else 0,
@@ -942,7 +968,7 @@ class AiModerator:
 
     async def startup_recovery(self) -> int:
         """未精算の仮予約を回収する（API キーが外れていても回収は行う）。"""
-        return await recover_open_reservations(self.db)
+        return await recover_open_reservations(self.db, budget_usd=self.config.monthly_budget_usd)
 
     async def _safe_settle(
         self,
@@ -1000,14 +1026,19 @@ class AiModerator:
             # （待っている間に停止した場合、ここで送らない）。
             if not self._breaker.allow_call():
                 return AiOutcome(status="circuit_open", reason="circuit_open")
-            reservation = await reserve(
-                self.db,
-                cycle=cycle,
-                estimated_tokens=estimated_tokens,
-                config=self.config,
-                now=moment,
-                guild_id=guild_id,
-            )
+            try:
+                reservation = await reserve(
+                    self.db,
+                    cycle=cycle,
+                    estimated_tokens=estimated_tokens,
+                    config=self.config,
+                    now=moment,
+                    guild_id=guild_id,
+                )
+            except Exception:
+                # 半開状態で試験の権利を取ったままにしない（DB 復旧後に再開できる）。
+                self._breaker.release_probe()
+                raise
             if reservation is None:
                 self._breaker.release_probe()
                 return AiOutcome(status="budget_exhausted", reason="budget")

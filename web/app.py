@@ -1046,6 +1046,37 @@ def create_app(
                 return True
         return False
 
+    def ai_changes_from_base(form: Any, payload: dict[str, Any]) -> set[str]:
+        """フォームに埋めた表示時の値（`ai_base_*`）と比べ、利用者が実際に変えた AI 項目を返す。
+
+        表示後に別の管理者が `/ai` で変えた値を、未編集のフォーム送信で戻さないため。
+        """
+        changed: set[str] = set()
+        for key in AI_FORM_KEYS:
+            base = form.get(f"ai_base_{key}")
+            if base is None:
+                changed.add(key)
+                continue
+            incoming = payload.get(key)
+            if key in {"ai_moderation_enabled", "ai_dry_run"}:
+                if role_validation.flag_enabled(incoming) != role_validation.flag_enabled(base):
+                    changed.add(key)
+            elif key == "ai_excluded_channel_ids":
+                if sorted(_require_int_list(incoming, field_name="AI 除外チャンネル")) != sorted(
+                    _require_int_list(base, field_name="AI 除外チャンネル")
+                ):
+                    changed.add(key)
+            elif key in {"ai_gray_threshold", "ai_out_threshold"}:
+                if str(incoming).strip() != str(base).strip():
+                    changed.add(key)
+            else:
+                try:
+                    if float(incoming) != float(base):
+                        changed.add(key)
+                except (TypeError, ValueError, OverflowError):
+                    changed.add(key)
+        return changed
+
     def role_settings_changed(current: guild_settings.GuildSettings, payload: dict[str, Any]) -> bool:
         """ロール系の値が実際に変わるか（変わらないフォーム送信で権限を要求しない）。"""
         for key in ("admin_role_ids", "exempt_role_ids"):
@@ -1096,8 +1127,24 @@ def create_app(
             extra_excluded_ids=[
                 channel_id
                 for channel_id in current.ai_excluded_channel_ids
-                if str(channel_id) not in {str(channel.get("id")) for channel in (snapshot.get("channels") or [])}
+                if str(channel_id)
+                not in {
+                    str(channel.get("id"))
+                    for channel in (snapshot.get("channels") or [])
+                    if channel.get("type") != "voice"
+                }
             ],
+            ai_base_values={
+                "ai_moderation_enabled": "1" if current.ai_moderation_enabled else "0",
+                "ai_dry_run": "1" if current.ai_dry_run else "0",
+                "ai_excluded_channel_ids": ",".join(str(item) for item in current.ai_excluded_channel_ids),
+                "ai_gray_threshold": str(current.ai_gray_threshold),
+                "ai_out_threshold": str(current.ai_out_threshold),
+                "ai_gray_heat": str(current.ai_gray_heat),
+                "ai_out_heat": str(current.ai_out_heat),
+                "ai_out_action": current.ai_out_action,
+                "ai_min_confidence": str(current.ai_min_confidence),
+            },
             ai_cycle_label=ai_moderation.cycle_label(ai_usage.cycle_key, reset_day=ai_config.cycle_reset_day),
             ai_usd=ai_moderation.format_usd,
             ai_out_actions=(
@@ -1123,6 +1170,9 @@ def create_app(
         # 除外チャンネルは複数選択（select multiple）とカンマ区切りテキストの両方を受ける。
         raw_channels = form.getlist("ai_excluded_channel_ids")
         payload["ai_excluded_channel_ids"] = raw_channels[0] if len(raw_channels) == 1 else raw_channels
+        # 表示時から変わっていない AI 項目は保存対象から外す（編集中の `/ai` 変更を守る）。
+        ai_changed_fields = ai_changes_from_base(form, payload)
+        payload = {key: value for key, value in payload.items() if key not in AI_FORM_KEYS or key in ai_changed_fields}
         payload["thresholds"] = {
             key: form.get(f"threshold_{key}") for key in STAGE_LABELS if form.get(f"threshold_{key}") not in (None, "")
         }
@@ -1172,7 +1222,7 @@ def create_app(
                 payload,
                 dry_run_disable_authorized=can_assign,
                 # 非管理者の保存は AI 項目を一切書き換えない（認可後に別の管理者が変えた値を守る）。
-                ai_fields_authorized=set(AI_FORM_KEYS) if can_assign else set(),
+                ai_fields_authorized=ai_changed_fields if can_assign else set(),
                 audit={
                     "actor": session.name,
                     "action": "settings.update",
