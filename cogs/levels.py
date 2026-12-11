@@ -181,7 +181,8 @@ class Levels(commands.Cog):
     async def cog_unload(self) -> None:
         if self.flush_loop.is_running():
             self.flush_loop.cancel()
-        # 終了時に溜まっている XP を書き出す（DB が閉じている場合はログに残す）。
+        # 溜まっている XP を書き出し、レベルアップした分の報酬ロール・通知も処理する
+        # （discord.py は Cog のアンロード後に HTTP を閉じるため送信できる）。
         await self._flush()
 
     @commands.Cog.listener()
@@ -285,14 +286,14 @@ class Levels(commands.Cog):
     async def before_flush_loop(self) -> None:
         await self.bot.wait_until_ready()
 
-    async def _flush(self) -> None:
+    async def _flush(self, *, announce: bool = True) -> None:
         async with self._flush_lock:
             try:
                 level_ups = await levels_service.flush(self.bot.db, self.buffer)
             except Exception:
                 logger.exception("XP バッファの書き込みに失敗しました（次の周期で再試行します）")
                 return
-        if level_ups:
+        if level_ups and announce:
             await self._announce_level_ups(level_ups)
 
     async def _announce_level_ups(self, events: list[levels_service.LevelUp]) -> None:
