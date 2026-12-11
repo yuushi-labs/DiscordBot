@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import math
 from datetime import UTC, datetime
 
+import httpx
 import pytest
 
 from services import ai_moderation
@@ -203,6 +205,47 @@ def test_parse_answer_rejects_out_of_spec_values(mutate):
     mutate(data)
     with pytest.raises(ai_moderation.JevInvalidResponse):
         ai_moderation.parse_answer(data, model="jev-latest")
+
+
+async def test_client_sends_bearer_token_and_parses_json():
+    seen: dict = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen["url"] = str(request.url)
+        seen["auth"] = request.headers.get("authorization")
+        seen["body"] = json.loads(request.content)
+        return httpx.Response(200, json=answer())
+
+    client = JevClient(make_config(api_key="secret-key"), transport=httpx.MockTransport(handler))
+    result = await client.send({"model": "jev-1.14.0", "state": "hi", "questions": {}})
+    assert result["answers"]["category"]["choice"] == "safe"
+    assert seen["url"] == ai_moderation.API_URL
+    assert seen["auth"] == "Bearer secret-key"
+    assert seen["body"]["model"] == "jev-1.14.0"
+
+
+@pytest.mark.parametrize("status", [402, 429, 500, 401])
+async def test_client_fails_open_without_retry(status):
+    calls = {"n": 0}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls["n"] += 1
+        return httpx.Response(status)
+
+    client = JevClient(make_config(), transport=httpx.MockTransport(handler))
+    with pytest.raises(ai_moderation.JevError):
+        await client.send({"model": "jev-1.14.0", "state": "hi", "questions": {}})
+    # リトライしない（402 の残高不足も同じ扱い）。
+    assert calls["n"] == 1
+
+
+async def test_timeout_error_is_wrapped_as_jev_error():
+    def handler(request: httpx.Request) -> httpx.Response:
+        raise httpx.ReadTimeout("slow", request=request)
+
+    client = JevClient(make_config(), transport=httpx.MockTransport(handler))
+    with pytest.raises(ai_moderation.JevError):
+        await client.send({"model": "jev-1.14.0", "state": "hi", "questions": {}})
 
 
 # --------------------------------------------------------------------------- #
