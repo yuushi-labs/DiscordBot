@@ -508,6 +508,7 @@ class _FakeChannel:
         can_manage: bool = True,
         delete_error: Exception | None = None,
         send_error: Exception | None = None,
+        sent_delete_error: Exception | None = None,
     ) -> None:
         self.id = channel_id
         self.last_message_id = last_message_id
@@ -517,6 +518,7 @@ class _FakeChannel:
         self._can_manage = can_manage
         self._delete_error = delete_error
         self._send_error = send_error
+        self._sent_delete_error = sent_delete_error
         self._next_id = 5000
 
     @property
@@ -539,13 +541,17 @@ class _FakeChannel:
             raise self._send_error
         self.sent.append({"content": content, "allowed_mentions": allowed_mentions})
         self._next_id += 1
-        message = SimpleNamespace(id=self._next_id, delete=self._delete_sent)
-        self.last_message_id = message.id
-        return message
+        message_id = self._next_id
 
-    async def _delete_sent(self) -> None:
-        self.sent_deleted = getattr(self, "sent_deleted", [])
-        self.sent_deleted.append(self.last_message_id)
+        async def delete() -> None:
+            if self._sent_delete_error is not None:
+                raise self._sent_delete_error
+            self.sent_deleted = getattr(self, "sent_deleted", [])
+            self.sent_deleted.append(message_id)
+
+        message = SimpleNamespace(id=message_id, delete=delete)
+        self.last_message_id = message_id
+        return message
 
 
 def _fake_guild() -> SimpleNamespace:
@@ -857,5 +863,52 @@ async def test_post_discards_the_message_when_recording_fails(bot, db, monkeypat
 
     assert await cog._post(_fake_guild(), channel) is None
     # 記録できなかった 1 件は残さない（古い 1 件を消したあとの二重を防ぐ）。
-    assert channel.sent_deleted == [channel.last_message_id]
+    assert len(channel.sent_deleted) == 1
+    assert channel.sent_deleted[0] == 5001  # send() で発行したメッセージの ID
     assert (await sticky_service.get_sticky(db, GUILD, CHANNEL)).last_message_id is None
+
+
+async def test_force_intent_survives_a_replacement(bot, db):
+    cog = bot.get_cog("Sticky")
+    await sticky_service.save_config(db, GUILD, enabled=True)
+    await sticky_service.upsert_sticky(db, GUILD, CHANNEL, "旧本文")
+    await sticky_service.record_post(
+        db,
+        GUILD,
+        CHANNEL,
+        message_id=900,
+        posted_at=datetime.now(UTC) - timedelta(seconds=120),
+        expected_last_message_id=None,
+    )
+    await sticky_service.upsert_sticky(db, GUILD, CHANNEL, "新本文")
+    channel = _FakeChannel(last_message_id=900)
+    cog.forget_guild(GUILD)
+
+    # 本文更新の強制予約を、通常の新着の予約が置き換えても意図は残る。
+    cog._schedule(_fake_guild(), channel, debounce=False, force=True)
+    cog._schedule(_fake_guild(), channel, debounce=False)
+    assert CHANNEL in cog._force_channels
+
+    task = cog._tasks[CHANNEL]
+    await asyncio.wait_for(task, timeout=5)
+    assert channel.deleted == [900]
+    assert channel.sent[0]["content"] == "新本文"
+    assert CHANNEL not in cog._force_channels
+
+
+async def test_undelatable_unrecorded_message_auto_pauses(bot, db, monkeypatch):
+    cog = bot.get_cog("Sticky")
+    await sticky_service.save_config(db, GUILD, enabled=True)
+    await sticky_service.upsert_sticky(db, GUILD, CHANNEL, "本文")
+    forbidden = discord.Forbidden(SimpleNamespace(status=403, reason="Forbidden"), "Missing Permissions")
+    channel = _FakeChannel(sent_delete_error=forbidden)
+
+    async def boom(*args, **kwargs):
+        raise RuntimeError("書き込みに失敗しました")
+
+    monkeypatch.setattr(sticky_service, "record_post", boom)
+
+    assert await cog._post(_fake_guild(), channel) is None
+    sticky = await sticky_service.get_sticky(db, GUILD, CHANNEL)
+    assert sticky.paused is True
+    assert sticky.paused_reason and "5001" in sticky.paused_reason
