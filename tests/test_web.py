@@ -401,6 +401,7 @@ def test_settings_html_form_saves_and_unchecks_dry_run(seeded):
                             "permissions": 0,
                             "managed": False,
                             "is_default": False,
+                            "channel_overwrites": {},
                         },
                         {
                             "id": 2,
@@ -409,6 +410,7 @@ def test_settings_html_form_saves_and_unchecks_dry_run(seeded):
                             "permissions": 0,
                             "managed": False,
                             "is_default": False,
+                            "channel_overwrites": {},
                         },
                     ],
                 }
@@ -991,6 +993,7 @@ def _snapshot_for(guild_id: int, *, role_ids: list[int] | None = None, dangerous
             "permissions": 0,
             "managed": False,
             "is_default": True,
+            "channel_overwrites": {},
         },
         {
             "id": 1,
@@ -999,6 +1002,7 @@ def _snapshot_for(guild_id: int, *, role_ids: list[int] | None = None, dangerous
             "permissions": 0,
             "managed": False,
             "is_default": False,
+            "channel_overwrites": {},
         },
         {
             "id": 3,
@@ -1007,6 +1011,7 @@ def _snapshot_for(guild_id: int, *, role_ids: list[int] | None = None, dangerous
             "permissions": 1 << 3,
             "managed": False,
             "is_default": False,
+            "channel_overwrites": {},
         },
     ]
     bot_bridge.set_snapshot(

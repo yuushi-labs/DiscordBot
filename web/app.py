@@ -1023,6 +1023,14 @@ def create_app(
                 f"/guilds/{guild_id}/settings?error={quote('隔離ロールの変更は管理者（Administrator）だけが行えます。')}",
                 status_code=302,
             )
+        if role_validation.dry_run_disable_needs_admin(
+            current, payload
+        ) and not role_validation.can_assign_role_hierarchy(guild, dev=session.dev):
+            # 隔離ロールは未変更でも、ドライランを OFF にすると隔離が実際に動き出す。
+            return RedirectResponse(
+                f"/guilds/{guild_id}/settings?error={quote('お試し監視（ドライラン）を OFF にするには管理者（Administrator）だけが行えます。')}",
+                status_code=302,
+            )
         try:
             await apply_guild_settings(
                 database,
@@ -1338,6 +1346,13 @@ def create_app(
             raise HTTPException(
                 status_code=403,
                 detail="隔離ロールの変更は管理者（Administrator）だけが行えます。",
+            )
+        if role_validation.dry_run_disable_needs_admin(
+            current, payload
+        ) and not role_validation.can_assign_role_hierarchy(guild, dev=session.dev):
+            raise HTTPException(
+                status_code=403,
+                detail="お試し監視（ドライラン）を OFF にするには管理者（Administrator）だけが行えます。",
             )
         try:
             updated = await apply_guild_settings(

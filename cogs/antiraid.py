@@ -20,6 +20,7 @@ from cogs.ui import (
     member_is_moderator,
     moderator_only,
     personal_reply,
+    role_channel_overwrite_problem,
     role_hierarchy_problem,
     role_is_dangerous,
     success_embed,
@@ -504,7 +505,11 @@ class AntiRaid(commands.Cog):
         if role_id:
             role = guild.get_role(role_id)
             # 設定後に権限が変わった・Bot より上へ移動した隔離ロールは使わない（付与直前の再検証）。
-            if role is not None and (role_hierarchy_problem(guild, role) is not None or role_is_dangerous(role)):
+            if role is not None and (
+                role_hierarchy_problem(guild, role) is not None
+                or role_is_dangerous(role)
+                or role_channel_overwrite_problem(guild, role) is not None
+            ):
                 logger.warning(
                     "隔離ロールが危険な権限を持つか Bot より上にあるため、タイムアウトで代用します: guild=%s role=%s",
                     guild.id,

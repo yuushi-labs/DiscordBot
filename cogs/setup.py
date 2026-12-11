@@ -19,6 +19,7 @@ from cogs.ui import (
     error_embed,
     field,
     info_embed,
+    member_has_permission,
     role_assign_problem,
     snapshot_payload,
     success_embed,
@@ -270,7 +271,48 @@ def _role_draft_problem(
                     problems.append(f"{role.mention}: {reason}")
             elif reason := _reference_role_problem(guild, role, actor):
                 problems.append(f"{role.mention}: {reason}")
+    # ドライランを OFF にする（隔離の実発動）経路は、隔離ロールが未変更でも再検証する。
+    # 未変更の値は上の判定を素通りするため、ここで管理者限定＋危険ロール・重なりの確認を行う。
+    if (
+        current is not None
+        and current.dry_run
+        and not draft.get("dry_run", True)
+        and (problem := _dry_run_disable_problem(guild, draft, actor, current))
+    ):
+        problems.append(problem)
     return "\n".join(problems) if problems else None
+
+
+def _dry_run_disable_problem(
+    guild: discord.Guild,
+    draft: dict[str, Any],
+    actor: discord.abc.User | discord.Member,
+    current: GuildSettings,
+) -> str | None:
+    """ドライラン OFF（隔離を実発動）にする直前の確認（管理者限定 ＋ 隔離ロールの再検証）。
+
+    `quarantine_role_id` を変えないままドライランだけを解除すると、これまでの「変更された値
+    だけを検証する」判定を素通りしてしまう。設定済みの隔離ロールを、本番と同じ基準
+    （危険な権限・チャンネル上書き・Bot 階層・admin/exempt との重なり）で再検証する。
+    """
+    quarantine_id = draft.get("quarantine_role_id", current.quarantine_role_id)
+    if not quarantine_id:
+        return None
+    if not member_has_permission(actor, "administrator"):
+        return "お試し監視（ドライラン）を OFF にして隔離を実発動するには管理者（Administrator）権限が必要です。"
+    role = guild.get_role(int(quarantine_id))
+    if role is None:
+        return f"隔離ロール `{quarantine_id}` が見つかりません。隔離ロールを選び直してください。"
+    if reason := role_assign_problem(guild, role, actor=actor, allow_dangerous=False):
+        return f"本番（お試し監視 OFF）に切り替える前に隔離ロールを確認してください。\n{role.mention}: {reason}"
+    groups = {
+        "admin_role_ids": list(draft.get("admin_role_ids") or current.admin_role_ids),
+        "exempt_role_ids": list(draft.get("exempt_role_ids") or current.exempt_role_ids),
+        "quarantine_role_id": [int(quarantine_id)],
+    }
+    if problem := overlap_problem(groups):
+        return f"本番（お試し監視 OFF）に切り替える前に隔離ロールの重なりを確認してください。{problem}"
+    return None
 
 
 async def _apply_draft(bot: DiscordBot, guild_id: int, draft: dict[str, Any]) -> GuildSettings:
@@ -370,6 +412,20 @@ class Step1View(discord.ui.View):
         if session is None:
             return
         new_value = not bool(session.draft.get("dry_run", tuning.DEFAULT_DRY_RUN))
+        if new_value is False:
+            # 隔離ロールが設定されている場合、隔離を実発動する切替は管理者だけに許す（保存時にも再検証）。
+            current = await get_settings(self.bot.db, interaction.guild.id)
+            quarantine_id = session.draft.get("quarantine_role_id") or current.quarantine_role_id
+            if quarantine_id and not member_has_permission(interaction.user, "administrator"):
+                await interaction.response.send_message(
+                    embed=error_embed(
+                        "本番に切り替えられません",
+                        "隔離ロールが設定されているため、お試し監視を OFF にするには"
+                        "管理者（Administrator）権限が必要です。",
+                    ),
+                    ephemeral=True,
+                )
+                return
         session = await setup_sessions.update(self.bot.db, session.message_id, draft={"dry_run": new_value})
         draft = session.draft if session else {}
         await interaction.response.edit_message(

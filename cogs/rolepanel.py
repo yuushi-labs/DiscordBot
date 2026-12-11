@@ -21,6 +21,7 @@ from cogs.ui import (
     personal_reply,
     reserved_role_problem,
     role_assign_problem,
+    role_channel_overwrite_problem,
     role_hierarchy_problem,
     role_is_dangerous,
     success_embed,
@@ -176,6 +177,10 @@ class RolePanelView(discord.ui.View):
             elif role_is_dangerous(role):
                 # パネル作成後に権限が付いた・古い設定が残っている場合の最終防衛。
                 problems.append(f"{role.mention}: 危険な権限を持つため、このパネルからは付与できません。")
+            elif overwrite_problem := role_channel_overwrite_problem(interaction.guild, role):
+                # ロール全体の権限が安全でも、チャンネル上書きで非公開チャンネルを
+                # 覗ける・チャンネル内でメッセージを消せるロールは配らない。
+                problems.append(f"{role.mention}: {overwrite_problem}")
             else:
                 add_roles.append(role)
         for role_id in plan.remove:

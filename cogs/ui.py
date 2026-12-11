@@ -9,7 +9,7 @@ from typing import Any
 import discord
 from discord.ext import commands
 
-from services import tuning
+from services import role_validation, tuning
 from services.database import Database
 from services.guild_settings import GuildSettings, get_settings
 
@@ -157,6 +157,61 @@ def role_is_dangerous(role: discord.Role) -> bool:
     return bool(dangerous_role_permissions(role))
 
 
+def channel_overwrite_entries(guild: discord.Guild) -> dict[int, dict[int, tuple[int, bool]]]:
+    """ロールごとの「チャンネル権限の上書き」を返す（カテゴリの上書きを合成済み）。
+
+    返す形は `{ロール ID: {チャンネル ID: (実際に許可されるビット, @everyone に非公開か)}}`。
+    ロール全体の `permissions` では見えない、非公開チャンネルの閲覧やチャンネル内の
+    危険な権限（`manage_messages` など）を検出するために使う。
+    `main.py` のスナップショット（Web ダッシュボード用）と、Bot 側の付与直前チェックで
+    同じ判定を使うため、ここに 1 つだけ実装する。
+    """
+    default_role = guild.default_role
+    base_view = getattr(default_role.permissions, "view_channel", True)
+    base_view = base_view if isinstance(base_view, bool) else True
+    entries: dict[int, dict[int, tuple[int, bool]]] = {}
+    for channel in guild.channels:
+        # カテゴリ自体は投稿先ではない（子チャンネルへ合成して渡す）。
+        if isinstance(channel, discord.CategoryChannel):
+            continue
+        category = getattr(channel, "category", None)
+        # @everyone が見られるか（カテゴリ → チャンネル個別の順で上書き、個別が優先）。
+        view = base_view
+        for source in (category, channel):
+            if source is None:
+                continue
+            value = source.overwrites_for(default_role).view_channel
+            if isinstance(value, bool):
+                view = value
+        private = not view
+        roles = {
+            target.id: target
+            for source in (category, channel)
+            if source is not None
+            for target in source.overwrites
+            if isinstance(target, discord.Role)
+        }
+        for role_id, role in roles.items():
+            category_pair = category.overwrites_for(role).pair() if category is not None else None
+            allow = role_validation.merge_channel_allow(category_pair, channel.overwrites_for(role).pair())
+            if allow:
+                entries.setdefault(role_id, {})[channel.id] = (allow, private)
+    return entries
+
+
+def role_channel_overwrite_problem(guild: discord.Guild, role: discord.Role) -> str | None:
+    """チャンネル権限の上書きで危険な権限・非公開チャンネルの閲覧が付いていないか。
+
+    ロールパネル・welcome の自動付与・隔離ロールは、ロール全体の危険権限に加えて
+    チャンネル単位の上書きでも権限を上げられるため、付与の直前にあわせて確認する。
+    """
+    entries = channel_overwrite_entries(guild).get(role.id)
+    if not entries:
+        return None
+    channel_names = {channel.id: channel.name for channel in guild.channels if hasattr(channel, "name")}
+    return role_validation.channel_access_problem(role.name, entries, channel_names=channel_names)
+
+
 def reserved_role_problem(role: discord.Role, settings: GuildSettings) -> str | None:
     """管理者/Mod・除外・隔離ロールを、パネル・自動付与から配らないための最終防衛。
 
@@ -225,6 +280,8 @@ def role_assign_problem(
             f"`{role.name}` は危険な権限（{names}）を持つため、この設定では付与できません。"
             "必要な場合は Discord のサーバー設定から直接付与してください。"
         )
+    if not allow_dangerous and (reason := role_channel_overwrite_problem(guild, role)):
+        problems.append(reason)
     return "\n".join(problems) if problems else None
 
 

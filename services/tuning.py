@@ -95,8 +95,9 @@ QUARANTINE_DENY_PERMISSIONS: Final[tuple[str, ...]] = (
 # サーバー全体への影響・他メンバーへの操作・秘匿情報の閲覧ができる権限を列挙する。
 # 新しい Discord 権限が増えたら、付与経路を増やす前にここへ追加すること。
 #
-# 注意: チャンネル権限の上書き（非公開チャンネルの閲覧など）はここでは判定できない。
-# 付与するロールはこの一覧で足切りしたうえで、実行者より下・Bot より下に限定する。
+# この一覧は「ロール全体（ギルド単位）の権限」を対象にする。チャンネル権限の上書き
+# （非公開チャンネルの閲覧など）はここではなく、`role_validation.py` と `cogs/ui.py` が
+# スナップショット／Discord オブジェクトの上書きから別途検出して拒否する。
 DANGEROUS_ROLE_PERMISSIONS: Final[tuple[str, ...]] = (
     "administrator",
     "manage_guild",
