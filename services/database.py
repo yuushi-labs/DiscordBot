@@ -506,6 +506,7 @@ CREATE INDEX IF NOT EXISTS idx_level_pending_rewards_guild
 # - 新着のたびに貼り直さないよう、デバウンスと再投稿間隔の下限をギルド単位で持つ。
 # - `last_message_id` は、いまチャンネルに貼ってある 1 件。再起動後もこれを使って
 #   古い 1 件を消してから貼り直す（重複したスティッキーを残さない）。
+# - `paused_reason` は自動で停止した理由（権限不足など）。手動の一時停止では NULL。
 SCHEMA_V14 = """
 CREATE TABLE IF NOT EXISTS sticky_config (
     guild_id             INTEGER PRIMARY KEY,
@@ -521,6 +522,7 @@ CREATE TABLE IF NOT EXISTS sticky_messages (
     channel_id      INTEGER NOT NULL,
     content         TEXT    NOT NULL,
     paused          INTEGER NOT NULL DEFAULT 0,
+    paused_reason   TEXT,
     last_message_id INTEGER,
     last_posted_at  TEXT,
     post_count      INTEGER NOT NULL DEFAULT 0,

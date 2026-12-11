@@ -693,12 +693,29 @@ AI に送るのは「ローカル判定で何も検知しなかった投稿」�
   記録は compare-and-set（`expected_last_message_id` が一致したときだけ更新）にする。
   別経路が先に投稿した・一時停止された・削除された場合は記録せず、自分が貼った 1 件を消す。
 - 古い 1 件が外部で削除されていたら `NotFound` を無視して記録を消してから貼り直す。
-  `Forbidden`（権限不足）・`HTTPException` では重複を避けるため投稿しない（警告ログのみ）。
+  `Forbidden`（権限不足）は重複を避けて投稿せず、そのチャンネルを自動で一時停止する（第 4 節）。
+  `HTTPException` も重複を避けて投稿しない（警告ログのみ）。
 - 貼ってあるメッセージの ID は `sticky_messages.last_message_id` に永続化する。再起動後も
   この ID で古い 1 件を消してから貼るため、重複したスティッキーを残さない。
 - 登録できるのは 1 ギルド **25 件**まで。チャンネルが削除されたら登録も削除する。
 
-#### 4. メンション無効化
+#### 4. 停止（チャンネル削除・権限喪失）
+
+- 貼り直せない状態になったチャンネルは、自動で止めて再試行し続けない（新着のたびに
+  失敗ログを出し続けない）。
+  - **権限の喪失**（`Forbidden`、または権限判定で `メッセージを送信` / `メッセージの管理` が
+    無い）: そのチャンネルのスティッキーを `paused=1` にし、`paused_reason` に理由を残す。
+    警告ログと監査記録（`sticky_admin_action`・実行者は「システム」）を残す。権限を戻した
+    うえで `/sticky resume` で再開する。再開時に権限を再確認し、足りないチャンネルは
+    一時停止のままにする（再開 → 失敗 → 自動停止を繰り返さない）。
+  - **チャンネルの削除**（`on_guild_channel_delete`、または送信時の `NotFound` で
+    `guild.get_channel()` が None）: そのスティッキーの登録を解除し、保留中の予約を取り消す。
+    警告ログと監査記録を残す（チャンネル ID は再利用されないため、孤児の行を残さない）。
+  - `NotFound` でもチャンネルが存在する場合（メッセージだけが見つからない等）は登録を
+    残し、次の新着で再開する。
+- 一時停止したスティッキーは `/sticky list` に理由つきで表示する。
+
+#### 5. メンション無効化
 
 - スティッキーの送信・更新、およびコマンドの返信は、すべて
   `allowed_mentions=discord.AllowedMentions.none()` を明示する。`@everyone` / `@here` /
@@ -706,7 +723,7 @@ AI に送るのは「ローカル判定で何も検知しなかった投稿」�
   AST で検査し、`send` に `AllowedMentions.none()` が無ければ落とす）。
 - 一覧・結果表示に本文を出すときは `escape_mentions` / `escape_markdown` と長さ制限を通す。
 
-#### 5. アーキテクチャ・コマンド
+#### 6. アーキテクチャ・コマンド
 
 - `services/sticky.py` は `discord` を import しない（将来の Web ダッシュボードと共有）。
   `cogs/sticky.py` は Discord のイベント受信・送信/削除・Embed・コマンドだけを持つ。
@@ -760,7 +777,7 @@ AI に送るのは「ローカル判定で何も検知しなかった投稿」�
 
 | 日付 | 決定内容 |
 | --- | --- |
-| 2026-12-12 | **第 10 弾（スティッキーメッセージ `sticky`）を実装**。ギルドごとの明示 opt-in（既定 OFF）とし、OFF のギルドではメッセージを受けてもタイマーを立てず DB にも書かない。新着のたびに即座に貼り直さないようデバウンス 1〜60 秒（既定 5）と再投稿間隔の下限 10〜3600 秒（既定 20）を設け、チャンネルごとのロック・タスク管理で二重投稿と Bot 自身の投稿による再帰を防ぐ。最新メッセージが現在のスティッキーなら再投稿せず、古い 1 件の削除（`NotFound` / `Forbidden` を個別に処理）→ 送信 → `last_message_id` の compare-and-set の順で記録して、再起動後も重複を残さない。設定・登録・削除・一時停止は `administrator` 限定で `updated_by` / `updated_at` を記録し、監査ログが ON なら `settings_update` / `sticky_admin_action` も残す。送信はすべて `AllowedMentions.none()`（AST テストで強制）。`services/sticky.py`（Discord 非依存）と `cogs/sticky.py`（`/sticky` ハイブリッドコマンド）に分離。スキーマ v14（`sticky_config` / `sticky_messages`） |
+| 2026-12-12 | **第 10 弾（スティッキーメッセージ `sticky`）を実装**。ギルドごとの明示 opt-in（既定 OFF）とし、OFF のギルドではメッセージを受けてもタイマーを立てず DB にも書かない。新着のたびに即座に貼り直さないようデバウンス 1〜60 秒（既定 5）と再投稿間隔の下限 10〜3600 秒（既定 20）を設け、チャンネルごとのロック・タスク管理で二重投稿と Bot 自身の投稿による再帰を防ぐ。最新メッセージが現在のスティッキーなら再投稿せず、古い 1 件の削除（`NotFound` / `Forbidden` を個別に処理）→ 送信 → `last_message_id` の compare-and-set の順で記録して、再起動後も重複を残さない。チャンネル削除や送信・管理権限の喪失を検知したら、そのチャンネルのスティッキーを自動で一時停止（削除時は登録解除）し、`paused_reason`・警告ログ・監査記録を残して再試行ループを止める（`/sticky resume` は権限を再確認してから再開）。設定・登録・削除・一時停止は `administrator` 限定で `updated_by` / `updated_at` を記録し、監査ログが ON なら `settings_update` / `sticky_admin_action` も残す。送信はすべて `AllowedMentions.none()`（AST テストで強制）。`services/sticky.py`（Discord 非依存）と `cogs/sticky.py`（`/sticky` ハイブリッドコマンド）に分離。スキーマ v14（`sticky_config` / `sticky_messages`） |
 | 2026-12-11 | **第 9 弾（レベル・XP `levels`）を実装（PR #8）**。ギルドごとの明示 opt-in（既定 OFF。設定されるまでメッセージを受けてもバッファ・DB のどちらにも書かない）とし、設定はすべて `administrator` 限定で `updated_by` / `updated_at` を記録（詳細監査ログが ON なら `settings_update` も記録）。Bot・Webhook・システムメッセージと Bot コマンドは XP 対象外、クールダウン 5〜3600 秒（既定 60）・除外チャンネル（スレッドは親に従う）でファームを防ぐ。メッセージごとにコミットせずメモリバッファへ加算し、20 秒ごとと `cog_unload()` で 1 トランザクションにまとめて書き込む（`/rank`・`/leaderboard` は未確定分も合算）。報酬ロールは登録時と付与のたびに `services/role_validation.py` で危険権限・チャンネル上書き・Bot 階層・`managed`/`@everyone`・予約ロールを再検証し、不適格ならスキップして警告と監査記録を残す。XP 関数は `25L²+75L`（最大 Lv1000）、送信は `AllowedMentions` を明示。`services/levels.py`（Discord 非依存）と `cogs/levels.py`（`/rank` `/leaderboard`・管理者向け `/levels`）に分離。スキーマ v13（`level_config` / `level_users` / `level_rewards`） |
 | 2026-12-11 | **第 8 弾（詳細監査ログ `logging`）を実装（PR #7）**。ギルドごとの明示 opt-in（既定 OFF。設定されるまで DB 記録も送信もしない）とし、送信先は `@everyone` が閲覧できない非公開テキストチャンネルに限定。設定時と送信直前の両方で公開状態を確認し、公開に変わっていたら送信を停止してオーナーへ警告する。ログ送信先自身は監視対象から自動除外。本文の保存・出力は別フラグ（既定 OFF）とし、OFF ではメタ情報だけを扱う。送信は常に `AllowedMentions.none()`。保持日数 1〜30 日（既定 14）で、記録時・起動時・1 時間ごとのタスクで期限切れを削除。Discord の監査ログから実行者を特定する場合は、対象・種別・時刻（±3 秒）・件数が厳密に一致した 1 件だけを採用し、それ以外は「不明（未特定）」とする。`services/logging.py`（Discord 非依存）と `cogs/logging.py`（`/logging` ハイブリッドコマンド・イベント受信）に分離。スキーマ v12（`audit_log_config` / `audit_log_events`） |
 | 2026-12-11 | **第 7 弾（Jev AI モデレーション）を実装（PR #6）**。`services/ai_moderation.py` に判定（System One の `Choice`×`Score`）・厳格な応答検証・本文のマスク/圧縮（`@user`/`@role`/`:emoji:`/`[url:ドメイン]`/`[email]`/`[phone]`、600 字上限）・短期キャッシュ・ギルド別レート制限・同時実行上限・サーキットブレーカー・月次予算（17 日 00:00 UTC 境界、$4.70）の仮予約→条件付き UPDATE による実精算・起動時回収を実装。ギルド単位の opt-in（既定 OFF）と AI 専用ドライラン（既定 ON）、除外チャンネル、グレー/アウトの 2 段階（アウトでも AI 単独の Kick/BAN なし）を追加し、`/setup` Step 5・`/ai`・Web 設定/API・監査ログから設定可能にした。スキーマ v11（`ai_usage_cycles` / `ai_reservations` / `ai_detections` と `guild_settings` の AI 列） |

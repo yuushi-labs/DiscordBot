@@ -38,6 +38,8 @@ MAX_CONTENT_LENGTH = 2000
 MAX_STICKIES_PER_GUILD = 25
 # 一覧で返す最大件数（`LIMIT -1`＝無制限を避ける）。
 MAX_LISTED_STICKIES = 50
+# 一時停止の理由（自動停止時のログ・一覧表示）の長さ。
+MAX_PAUSE_REASON_LENGTH = 200
 
 
 @dataclass(slots=True)
@@ -60,6 +62,8 @@ class StickyMessage:
     channel_id: int
     content: str = ""
     paused: bool = False
+    # 自動で停止した理由（権限不足・チャンネル削除など）。手動の一時停止では None。
+    paused_reason: str | None = None
     last_message_id: int | None = None
     last_posted_at: str | None = None
     post_count: int = 0
@@ -141,6 +145,14 @@ def validate_interval(value: Any) -> int:
         maximum=MAX_REPOST_INTERVAL_SECONDS,
         label="再投稿間隔の下限",
     )
+
+
+def _clip_reason(value: Any) -> str | None:
+    """一時停止の理由を 1 行にまとめ、長さを制限する。"""
+    if value is None:
+        return None
+    text = " ".join(str(value).split())
+    return text[:MAX_PAUSE_REASON_LENGTH] or None
 
 
 def validate_channel_id(value: Any) -> int:
@@ -245,6 +257,7 @@ def _row_to_sticky(row: Any) -> StickyMessage:
         channel_id=int(row["channel_id"]),
         content=str(row["content"]),
         paused=bool(row["paused"]),
+        paused_reason=row["paused_reason"],
         last_message_id=_safe_id(row["last_message_id"]),
         last_posted_at=row["last_posted_at"],
         post_count=int(row["post_count"] or 0),
@@ -487,11 +500,14 @@ async def set_paused(
     *,
     paused: bool,
     actor_id: int | None = None,
+    reason: str | None = None,
 ) -> list[int]:
     """一時停止・再開する。`channel_id` が None ならギルドの全スティッキーが対象。
 
+    `reason` は自動停止（権限不足など）の理由として残し、再開すると消す。
     戻り値は状態が変わったチャンネル ID の一覧（変わらなければ空）。
     """
+    note = _clip_reason(reason) if paused else None
     stamp = _iso(_now())
     changed: list[int] = []
     async with db.transaction() as conn:
@@ -505,9 +521,9 @@ async def set_paused(
             if not changed:
                 return []
             await conn.execute(
-                "UPDATE sticky_messages SET paused = ?, updated_at = ?, updated_by = ? "
+                "UPDATE sticky_messages SET paused = ?, paused_reason = ?, updated_at = ?, updated_by = ? "
                 "WHERE guild_id = ? AND paused <> ?",
-                (int(paused), stamp, _safe_id(actor_id), guild_id, int(paused)),
+                (int(paused), note, stamp, _safe_id(actor_id), guild_id, int(paused)),
             )
         else:
             safe_channel = validate_channel_id(channel_id)
@@ -522,9 +538,9 @@ async def set_paused(
             if bool(row["paused"]) == bool(paused):
                 return []
             await conn.execute(
-                "UPDATE sticky_messages SET paused = ?, updated_at = ?, updated_by = ? "
+                "UPDATE sticky_messages SET paused = ?, paused_reason = ?, updated_at = ?, updated_by = ? "
                 "WHERE guild_id = ? AND channel_id = ?",
-                (int(paused), stamp, _safe_id(actor_id), guild_id, safe_channel),
+                (int(paused), note, stamp, _safe_id(actor_id), guild_id, safe_channel),
             )
             changed = [safe_channel]
     return changed

@@ -505,18 +505,26 @@ class _FakeChannel:
         *,
         last_message_id: int | None = None,
         can_send: bool = True,
+        can_manage: bool = True,
         delete_error: Exception | None = None,
+        send_error: Exception | None = None,
     ) -> None:
         self.id = channel_id
         self.last_message_id = last_message_id
         self.sent: list[dict] = []
         self.deleted: list[int] = []
         self._can_send = can_send
+        self._can_manage = can_manage
         self._delete_error = delete_error
+        self._send_error = send_error
         self._next_id = 5000
 
+    @property
+    def mention(self) -> str:
+        return f"<#{self.id}>"
+
     def permissions_for(self, member) -> SimpleNamespace:
-        return SimpleNamespace(send_messages=self._can_send, manage_messages=True)
+        return SimpleNamespace(send_messages=self._can_send, manage_messages=self._can_manage)
 
     def get_partial_message(self, message_id: int) -> SimpleNamespace:
         async def delete() -> None:
@@ -527,6 +535,8 @@ class _FakeChannel:
         return SimpleNamespace(id=message_id, delete=delete)
 
     async def send(self, content: str | None = None, *, allowed_mentions=None) -> SimpleNamespace:
+        if self._send_error is not None:
+            raise self._send_error
         self.sent.append({"content": content, "allowed_mentions": allowed_mentions})
         self._next_id += 1
         message = SimpleNamespace(id=self._next_id)
@@ -660,3 +670,97 @@ async def test_debounce_does_nothing_while_disabled(bot, db):
     await cog._debounce_and_post(_fake_guild(), channel)
 
     assert channel.sent == []
+
+
+# --------------------------------------------------------------------------- #
+# チャンネル削除・権限喪失で自動的に止まる
+# --------------------------------------------------------------------------- #
+async def test_set_paused_records_and_clears_the_reason(db):
+    await sticky_service.upsert_sticky(db, GUILD, CHANNEL, "本文")
+    await sticky_service.set_paused(db, GUILD, CHANNEL, paused=True, reason="権限がないため自動停止")
+    sticky = await sticky_service.get_sticky(db, GUILD, CHANNEL)
+    assert sticky.paused is True
+    assert sticky.paused_reason == "権限がないため自動停止"
+
+    await sticky_service.set_paused(db, GUILD, CHANNEL, paused=False)
+    sticky = await sticky_service.get_sticky(db, GUILD, CHANNEL)
+    assert sticky.paused is False
+    assert sticky.paused_reason is None
+
+
+async def test_permission_loss_on_delete_auto_pauses_the_sticky(bot, db):
+    cog = bot.get_cog("Sticky")
+    await sticky_service.save_config(db, GUILD, enabled=True)
+    await sticky_service.upsert_sticky(db, GUILD, CHANNEL, "本文")
+    await sticky_service.record_post(
+        db,
+        GUILD,
+        CHANNEL,
+        message_id=900,
+        posted_at=datetime.now(UTC) - timedelta(seconds=120),
+        expected_last_message_id=None,
+    )
+    forbidden = discord.Forbidden(SimpleNamespace(status=403, reason="Forbidden"), "Missing Permissions")
+    channel = _FakeChannel(last_message_id=901, delete_error=forbidden)
+
+    assert await cog._post(_fake_guild(), channel) is None
+    assert channel.sent == []
+    sticky = await sticky_service.get_sticky(db, GUILD, CHANNEL)
+    assert sticky.paused is True
+    assert sticky.paused_reason and "メッセージの管理" in sticky.paused_reason
+    # 自動停止したチャンネルでは、新着が来ても予約しない（再試行ループを止める）。
+    cog.forget_guild(GUILD)
+    await cog.on_message(_message())
+    assert cog._tasks == {}
+
+
+async def test_permission_loss_on_send_auto_pauses_the_sticky(bot, db):
+    cog = bot.get_cog("Sticky")
+    await sticky_service.save_config(db, GUILD, enabled=True)
+    await sticky_service.upsert_sticky(db, GUILD, CHANNEL, "本文")
+    forbidden = discord.Forbidden(SimpleNamespace(status=403, reason="Forbidden"), "Missing Permissions")
+    channel = _FakeChannel(send_error=forbidden)
+
+    assert await cog._post(_fake_guild(), channel) is None
+    sticky = await sticky_service.get_sticky(db, GUILD, CHANNEL)
+    assert sticky.paused is True
+    assert sticky.paused_reason and "送信する権限" in sticky.paused_reason
+
+
+async def test_missing_channel_removes_the_registration(bot, db):
+    cog = bot.get_cog("Sticky")
+    await sticky_service.save_config(db, GUILD, enabled=True)
+    await sticky_service.upsert_sticky(db, GUILD, CHANNEL, "本文")
+    # チャンネルが消えている（guild.get_channel が None）。
+    channel = _FakeChannel(
+        send_error=discord.NotFound(SimpleNamespace(status=404, reason="Not Found"), "Unknown Channel")
+    )
+
+    assert await cog._post(_fake_guild(), channel) is None
+    assert await sticky_service.get_sticky(db, GUILD, CHANNEL) is None
+
+
+async def test_temporary_not_found_keeps_the_registration(bot, db):
+    cog = bot.get_cog("Sticky")
+    await sticky_service.save_config(db, GUILD, enabled=True)
+    await sticky_service.upsert_sticky(db, GUILD, CHANNEL, "本文")
+    channel = _FakeChannel(
+        send_error=discord.NotFound(SimpleNamespace(status=404, reason="Not Found"), "Unknown Message")
+    )
+    guild = _fake_guild()
+    guild.get_channel = lambda channel_id: channel  # チャンネル自体は存在する
+
+    assert await cog._post(guild, channel) is None
+    sticky = await sticky_service.get_sticky(db, GUILD, CHANNEL)
+    assert sticky is not None
+    assert sticky.paused is False
+
+
+def test_post_channel_problem_reports_missing_permissions(bot):
+    cog = bot.get_cog("Sticky")
+    channel = _FakeChannel()
+    assert cog._post_channel_problem(SimpleNamespace(me=None), channel) is not None
+    guild = SimpleNamespace(me=SimpleNamespace(id=1))
+    assert cog._post_channel_problem(guild, channel) is None
+    assert "送る権限" in cog._post_channel_problem(guild, _FakeChannel(can_send=False))
+    assert "メッセージの管理" in cog._post_channel_problem(guild, _FakeChannel(can_manage=False))
