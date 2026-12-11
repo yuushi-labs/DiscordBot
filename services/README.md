@@ -40,7 +40,7 @@
 | `services/dashboard.py` | Web からの設定変更監査ログの記録・一覧 | `dashboard_audit_logs` | `web/` | 誰がいつ何を変えたかを残す |
 | `services/sessions.py` | Web ダッシュボードのサーバーサイドセッション（保存・取得・削除・期限切れ掃除・署名鍵の解決） | `web_sessions` / `app_meta` | `web/` | Cookie には短い `session_id` だけ。`SESSION_SECRET` 未設定時は DB に保存した鍵で再起動後も維持 |
 | `services/tuning.py` | 第 1 弾の暫定数値（Heat 配点・しきい値・プリセット倍率・レイド/Anti-Nuke 閾値など）を 1 か所に集約 | なし | 全サービス | **暫定値**。SPEC 第 11 章 #1 の決定後にここだけ直す |
-| `services/guild_settings.py` | ギルド設定（プリセット・ドライラン・ログ CH・管理者/Mod ロール・除外ロール・隔離ロール・数値上書き・一般コマンドの ephemeral 表示） | `guild_settings` | `cogs/setup.py` / `cogs/admin.py` / `cogs/antiraid.py` / `cogs/ui.py` / Web | `get_settings` は未保存なら既定値を返す（書き込まない）。`ephemeral_public_commands`（既定 `False`） |
+| `services/guild_settings.py` | ギルド設定（プリセット・ドライラン・ログ CH・管理者/Mod ロール・除外ロール・隔離ロール・数値上書き・一般コマンドの ephemeral 表示） | `guild_settings` | `cogs/setup.py` / `cogs/admin.py` / `cogs/antiraid.py` / `cogs/ui.py` / Web | `get_settings` は未保存なら既定値を返す（書き込まない）。`ephemeral_public_commands`（既定 `False`）。隔離ロールを残したままドライランを OFF にする保存は、`dry_run_disable_authorized`（実行者の管理者確認）が無いと拒否し、書き込みトランザクション内の最新状態で隔離ロールを再検証する |
 | `services/heat.py` | Heat の加算・減衰・段階決定・プリセットしきい値 | `heat_state` | `cogs/antiraid.py` / Web | `Stage`（`none`〜`ban`） |
 | `services/antispam.py` | メッセージ 1 件のスパムシグナル（招待・リンク・メンション・絵文字・連投・類似文）— 純粋関数 | なし | `cogs/antiraid.py` / Web | Discord 非依存 |
 | `services/raid.py` | 参加急増（レイド）判定・JoinGate 条件判定 — 純粋関数 | なし | `cogs/antiraid.py` / Web | Discord 非依存 |
@@ -52,7 +52,7 @@
 | `services/lockdown.py` | 緊急ロックダウンの復旧情報（ギルド単位で 1 件、変更前の `@everyone` 送信権限） | `lockdowns` | `cogs/antiraid.py` / Web | パネル送信の成否に依存せず先に永続化 |
 | `services/view_state.py` | 永続 View の状態（`message.id` キー、種別＋JSON） | `view_states` | `cogs/admin.py` / `cogs/antiraid.py` | 確認 Button・検知ログ・パニックパネル |
 | `services/backup.py` | サーバー構成スナップショットの保存・取得 | `backups` | `cogs/admin.py` / `cogs/setup.py` / Web | ペイロードは Cog 側で組み立てる |
-| `services/role_validation.py` | Bot スナップショット（辞書）からロール・チャンネル設定を検証（実在・`@everyone`・`managed`・危険権限・Bot 階層・テキスト/アナウンス）。ロール系設定の認可判定と、役割の違うロールの重なり判定 — 純粋関数 | なし | `web/` / `cogs/setup.py`（`services/tuning.py` の危険権限リストを共有） | Discord 非依存。判定に必要な項目が欠けたスナップショットは fail-closed（設定を拒否） |
+| `services/role_validation.py` | Bot スナップショット（辞書）からロール・チャンネル設定を検証（実在・`@everyone`・`managed`・危険権限・**チャンネル権限の上書き**・Bot 階層・テキスト/アナウンス）。ロール系設定の認可判定、ドライラン解除時の隔離ロール再検証（`validate_dry_run_release`）、役割の違うロールの重なり判定 — 純粋関数 | なし | `web/` / `cogs/setup.py` / `services/guild_settings.py`（`services/tuning.py` の危険権限リストを共有） | Discord 非依存。チャンネル上書きは非公開チャンネルの `view_channel` と上書き内の危険権限を検出。判定に必要な項目が欠けたスナップショットは fail-closed（設定を拒否） |
 | `services/role_conflicts.py` | 予約ロール（管理者/Mod・除外・隔離）と配布ロール（自動付与・ロールパネル）の重なりを調べる | `guild_settings` / `welcome_settings` / `rolepanel_panels`（読取） | `services/guild_settings.py` / `services/welcome.py` / `services/rolepanel.py` | 誰でも取れるロールが Bot 内特権と重なるのを保存時に拒否する（自動付与とパネルの共有・管理者/Mod と除外の重なりは許可） |
 | `services/timeutil.py` | ISO 8601 日時の解釈・UTC 正規化・期限比較・秒数のクランプ — 純粋関数 | なし | `services/polls.py` / `services/giveaway.py` / `services/reminders.py` | Discord 非依存。`+09:00` などの表記揺れでも期限判定を誤らない |
 | `services/search.py` | LIKE 検索のワイルドカード（`%` `_`）を無効化するパターン生成 — 純粋関数 | なし | `services/detections.py` / `services/moderation.py` / `services/dashboard.py` | SQL 側は `LIKE ? ESCAPE '\\'` |

@@ -11,7 +11,7 @@ from typing import Any
 
 import aiosqlite
 
-from services import dashboard, heat, role_conflicts, tuning
+from services import bot_bridge, dashboard, heat, role_conflicts, role_validation, tuning
 from services.database import Database
 from services.role_validation import overlap_problem
 
@@ -234,12 +234,20 @@ async def update_settings(
     *,
     merge_overrides_flag: bool = False,
     audit: dict[str, Any] | None = None,
+    dry_run_disable_authorized: bool = False,
+    dry_run_disable_role_validated: bool = False,
     **fields: Any,
 ) -> GuildSettings:
     """部分更新（upsert）。指定しなかった項目は現在値を保つ（並行更新でも失わない）。
 
     未知のキーは例外にして取りこぼしを防ぐ。読み取りから保存までを
     直列化されたトランザクションで行い、他項目への並行変更を上書きしない。
+
+    ドライランを OFF にし、保存後も隔離ロールが設定される場合は、保存前の状態に
+    かかわらず `dry_run_disable_authorized`（実行者の管理者確認）を要求する。
+    認可判定と保存の間に他の更新が挟まっても抜けないよう、**保存トランザクション内の
+    最新状態**で判定する。`dry_run_disable_role_validated` は、呼び出し側が隔離ロールを
+    Bot のライブ状態で検証済みであることを表す（スナップショットの再検証を省く）。
     """
     unknown = set(fields) - _SETTABLE
     if unknown:
@@ -276,6 +284,23 @@ async def update_settings(
             if "quarantine_role_id" in fields
             else current.quarantine_role_id
         )
+        new_dry_run = bool(fields.get("dry_run", current.dry_run))
+        if current.dry_run and not new_dry_run and quarantine_id:
+            # 保存後も隔離ロールが設定され、ドライランが OFF になる経路。
+            # 保存前の隔離ロールの有無は見ない（他の保存で外された直後でも、隔離を
+            # 有効にする結果になるため）。保存トランザクション内の最新状態で確認する。
+            if not dry_run_disable_authorized:
+                raise ValueError(
+                    "隔離ロールを設定したままお試し監視（ドライラン）を OFF にするには"
+                    "管理者（Administrator）権限が必要です。"
+                )
+            if not dry_run_disable_role_validated:
+                role_validation.validate_dry_run_release(
+                    bot_bridge.find_guild(guild_id),
+                    quarantine_id,
+                    admin_role_ids=admin_ids,
+                    exempt_role_ids=exempt_ids,
+                )
         # 管理者/Mod・除外・隔離が、自動付与やロールパネル（誰でも取れる）と重ならないこと。
         # 実際に値が変わった項目だけを検査し、保存済みの旧データで無関係な保存を止めない。
         changed_roles: set[str] = set()

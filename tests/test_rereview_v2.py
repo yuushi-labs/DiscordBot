@@ -150,6 +150,7 @@ def _snapshot() -> dict:
                         "permissions": 0,
                         "managed": False,
                         "is_default": False,
+                        "channel_overwrites": {},
                     },
                 ],
             },
@@ -166,6 +167,7 @@ def _snapshot() -> dict:
                         "permissions": 0,
                         "managed": False,
                         "is_default": False,
+                        "channel_overwrites": {},
                     },
                 ],
             },
@@ -287,6 +289,7 @@ def test_web_rejects_newly_covered_dangerous_permissions(name):
                 "permissions": permissions,
                 "managed": False,
                 "is_default": False,
+                "channel_overwrites": {},
             }
         ],
     }
@@ -312,6 +315,7 @@ def test_web_rejects_newly_covered_dangerous_permissions(name):
             "permissions": 0,
             "managed": False,
             "is_default": False,
+            "channel_overwrites": {},
         },  # position が文字列
         {"id": 1, "name": "x", "position": 10, "permissions": "0", "managed": False, "is_default": False},
     ],
@@ -363,6 +367,7 @@ def test_reference_role_allows_dangerous_permissions():
                 "permissions": 1 << 3,
                 "managed": False,
                 "is_default": False,
+                "channel_overwrites": {},
             }
         ],
     }
@@ -380,6 +385,7 @@ def test_web_rejects_managed_reference_role():
                 "permissions": 0,
                 "managed": True,
                 "is_default": False,
+                "channel_overwrites": {},
             }
         ],
     }

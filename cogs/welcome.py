@@ -20,6 +20,7 @@ from cogs.ui import (
     personal_reply,
     reserved_role_problem,
     role_assign_problem,
+    role_channel_overwrite_problem,
     role_hierarchy_problem,
     role_is_dangerous,
     success_embed,
@@ -437,6 +438,15 @@ class Welcome(commands.Cog):
                     continue
                 if role_is_dangerous(role):
                     logger.warning("危険な権限を持つ自動ロールをスキップしました: guild=%s role=%s", guild.id, role_id)
+                    continue
+                if role_channel_overwrite_problem(guild, role) is not None:
+                    # ロール全体の権限が安全でも、チャンネル上書きで非公開チャンネルを覗けるなど
+                    # 設定後に権限が上がった場合は付与しない（付与直前の再検証）。
+                    logger.warning(
+                        "チャンネル権限の上書きが危険な自動ロールをスキップしました: guild=%s role=%s",
+                        guild.id,
+                        role_id,
+                    )
                     continue
                 if guild_settings is not None and reserved_role_problem(role, guild_settings):
                     # パネル同様、設定後に管理者/除外/隔離ロールへ変わった場合は配らない。

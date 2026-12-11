@@ -30,6 +30,9 @@ async def test_partial_update_persists(db):
         admin_role_ids=[1, 2],
         exempt_role_ids=[3],
         quarantine_role_id=9,
+        # 隔離ロール付きでドライランを OFF にする保存は管理者確認が必要（保存層で検査）。
+        dry_run_disable_authorized=True,
+        dry_run_disable_role_validated=True,
     )
     assert settings.preset == "strict"
     assert settings.dry_run is False

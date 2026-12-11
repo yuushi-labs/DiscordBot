@@ -19,6 +19,7 @@ from cogs.ui import (
     error_embed,
     field,
     info_embed,
+    member_has_permission,
     role_assign_problem,
     snapshot_payload,
     success_embed,
@@ -270,13 +271,63 @@ def _role_draft_problem(
                     problems.append(f"{role.mention}: {reason}")
             elif reason := _reference_role_problem(guild, role, actor):
                 problems.append(f"{role.mention}: {reason}")
+    # ドライランを OFF にする（隔離の実発動）経路は、隔離ロールが未変更でも再検証する。
+    # 未変更の値は上の判定を素通りするため、ここで管理者限定＋危険ロール・重なりの確認を行う。
+    if (
+        current is not None
+        and current.dry_run
+        and not draft.get("dry_run", True)
+        and (problem := _dry_run_disable_problem(guild, draft, actor, current))
+    ):
+        problems.append(problem)
     return "\n".join(problems) if problems else None
 
 
-async def _apply_draft(bot: DiscordBot, guild_id: int, draft: dict[str, Any]) -> GuildSettings:
+def _dry_run_disable_problem(
+    guild: discord.Guild,
+    draft: dict[str, Any],
+    actor: discord.abc.User | discord.Member,
+    current: GuildSettings,
+) -> str | None:
+    """ドライラン OFF（隔離を実発動）にする直前の確認（管理者限定 ＋ 隔離ロールの再検証）。
+
+    `quarantine_role_id` を変えないままドライランだけを解除すると、これまでの「変更された値
+    だけを検証する」判定を素通りしてしまう。設定済みの隔離ロールを、本番と同じ基準
+    （危険な権限・チャンネル上書き・Bot 階層・admin/exempt との重なり）で再検証する。
+    """
+    quarantine_id = draft.get("quarantine_role_id", current.quarantine_role_id)
+    if not quarantine_id:
+        return None
+    if not member_has_permission(actor, "administrator"):
+        return "お試し監視（ドライラン）を OFF にして隔離を実発動するには管理者（Administrator）権限が必要です。"
+    role = guild.get_role(int(quarantine_id))
+    if role is None:
+        return f"隔離ロール `{quarantine_id}` が見つかりません。隔離ロールを選び直してください。"
+    if reason := role_assign_problem(guild, role, actor=actor, allow_dangerous=False):
+        return f"本番（お試し監視 OFF）に切り替える前に隔離ロールを確認してください。\n{role.mention}: {reason}"
+
+    def _draft_ids(key: str) -> list[int]:
+        """下書きに無い項目だけ保存済みを使う（明示的な空配列は空のまま扱う）。"""
+        value = draft.get(key, getattr(current, key))
+        return list(value or [])
+
+    groups = {
+        "admin_role_ids": _draft_ids("admin_role_ids"),
+        "exempt_role_ids": _draft_ids("exempt_role_ids"),
+        "quarantine_role_id": [int(quarantine_id)],
+    }
+    if problem := overlap_problem(groups):
+        return f"本番（お試し監視 OFF）に切り替える前に隔離ロールの重なりを確認してください。{problem}"
+    return None
+
+
+async def _apply_draft(
+    bot: DiscordBot, guild_id: int, draft: dict[str, Any], *, actor_is_admin: bool = False
+) -> GuildSettings:
     """下書きのうち、現在の設定から変わった項目だけを保存する。
 
     下書きに含まれる未変更の値で最新設定を上書きしない（他の操作の変更を守る）。
+    `actor_is_admin` はドライラン解除の認可（実行者の管理者確認）を保存層へ伝える。
     """
     current = await get_settings(bot.db, guild_id)
     changes: dict[str, Any] = {}
@@ -294,7 +345,14 @@ async def _apply_draft(bot: DiscordBot, guild_id: int, draft: dict[str, Any]) ->
         changes["quarantine_role_id"] = draft["quarantine_role_id"]
     if not changes:
         return current
-    return await update_settings(bot.db, guild_id, **changes)
+    return await update_settings(
+        bot.db,
+        guild_id,
+        dry_run_disable_authorized=actor_is_admin,
+        # この経路は呼び出し前に Bot のライブ状態（ギルドのロール）で検証済み。
+        dry_run_disable_role_validated=True,
+        **changes,
+    )
 
 
 async def _show_dashboard(interaction: discord.Interaction, bot: DiscordBot, session) -> None:
@@ -308,7 +366,9 @@ async def _show_dashboard(interaction: discord.Interaction, bot: DiscordBot, ses
     try:
         # ロールパネル・自動付与との重なり（サービス層の検査）でも保存を止め、
         # 下書きを残したまま理由を返す（修正してやり直せる）。
-        settings = await _apply_draft(bot, interaction.guild.id, draft)
+        settings = await _apply_draft(
+            bot, interaction.guild.id, draft, actor_is_admin=member_has_permission(interaction.user, "administrator")
+        )
     except ValueError as error:
         await interaction.response.send_message(embed=error_embed("保存できません", str(error)), ephemeral=True)
         return
@@ -370,6 +430,9 @@ class Step1View(discord.ui.View):
         if session is None:
             return
         new_value = not bool(session.draft.get("dry_run", tuning.DEFAULT_DRY_RUN))
+        # トグル時の早すぎる拒否はしない（同じ操作で隔離ロールを外す場合もあるため）。
+        # 管理者限定と隔離ロールの再検証は、保存時の `_dry_run_disable_problem` と
+        # `update_settings` のトランザクション内で行う。
         session = await setup_sessions.update(self.bot.db, session.message_id, draft={"dry_run": new_value})
         draft = session.draft if session else {}
         await interaction.response.edit_message(
@@ -748,7 +811,12 @@ class Step4View(discord.ui.View):
             await interaction.response.send_message(embed=error_embed("保存できません", problem), ephemeral=True)
             return
         try:
-            settings = await _apply_draft(self.bot, interaction.guild.id, draft)
+            settings = await _apply_draft(
+                self.bot,
+                interaction.guild.id,
+                draft,
+                actor_is_admin=member_has_permission(interaction.user, "administrator"),
+            )
         except ValueError as error:
             await interaction.response.send_message(embed=error_embed("保存できません", str(error)), ephemeral=True)
             return

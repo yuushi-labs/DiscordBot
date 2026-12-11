@@ -18,6 +18,9 @@ from services import tuning
 ADMINISTRATOR = 1 << 3
 MANAGE_GUILD = 1 << 5
 MANAGE_ROLES = 1 << 28
+# チャンネル権限の上書きで「非公開チャンネルの閲覧」を判定するためのビット。
+# 危険権限リスト（`tuning.DANGEROUS_ROLE_PERMISSIONS`）とは別扱いにする。
+VIEW_CHANNEL = 1 << 10
 
 # Discord の権限ビット（スナップショットの `permissions` 整数を解釈するため）。
 # `tuning.DANGEROUS_ROLE_PERMISSIONS` の全項目がここに無いと検出できないので、
@@ -54,6 +57,64 @@ class RoleValidationError(ValueError):
 
 def permission_names(permissions: int) -> list[str]:
     return [name for name in tuning.DANGEROUS_ROLE_PERMISSIONS if permissions & PERMISSION_BITS[name]]
+
+
+def merge_channel_allow(category: tuple[int, int] | None, channel: tuple[int, int]) -> int:
+    """カテゴリとチャンネル個別の上書き `(allow, deny)` を合成し、実際に許可されるビットを返す。
+
+    Discord はチャンネル個別の上書きをカテゴリより優先する。そのため、チャンネルが許可した
+    ビットは常に残し、カテゴリの許可はチャンネルが拒否していない分だけ残す。
+    """
+    category_allow, category_deny = category or (0, 0)
+    channel_allow, channel_deny = channel
+    return channel_allow | (category_allow & ~channel_deny)
+
+
+def channel_access_problem(
+    role_name: str,
+    entries: dict[int, tuple[int, bool]],
+    *,
+    channel_names: dict[int, str] | None = None,
+    limit: int = 3,
+) -> str | None:
+    """チャンネル権限の上書きで「危険な権限」「非公開チャンネルの閲覧」が付いていないか。
+
+    `entries` は「チャンネル ID -> (実際に許可されるビット, そのチャンネルが @everyone に
+    非公開か)」。ロール全体の権限（`permissions`）では判定できない、チャンネル単位の
+    権限昇格（非公開チャンネルの閲覧・チャンネル内のメッセージ管理など）を検出する。
+    判定に使う値が欠けている・型が違う場合は、呼び出し側で fail-closed に扱う。
+    """
+    names = channel_names or {}
+
+    def _label(channel_id: int) -> str:
+        return f"#{names[channel_id]}" if channel_id in names else f"`{channel_id}`"
+
+    def _join(items: list[str]) -> str:
+        shown = "、".join(items[:limit])
+        if len(items) > limit:
+            shown += f" 他{len(items) - limit}件"
+        return shown
+
+    dangerous: list[str] = []
+    private: list[str] = []
+    for channel_id in sorted(entries):
+        allow, is_private = entries[channel_id]
+        if allowed := permission_names(allow):
+            dangerous.append(f"{_label(channel_id)}: {', '.join(allowed)}")
+            continue
+        if is_private and allow & VIEW_CHANNEL:
+            private.append(_label(channel_id))
+    if dangerous:
+        return (
+            f"`{role_name}` はチャンネル権限の上書きで危険な権限（{_join(dangerous)}）を持つため設定できません。"
+            "Discord のチャンネル設定で、このロールの上書きを外してください。"
+        )
+    if private:
+        return (
+            f"`{role_name}` は非公開チャンネル（{_join(private)}）を閲覧できる上書きが付いているため設定できません。"
+            "Discord のチャンネル設定で、このロールの上書きを外してください。"
+        )
+    return None
 
 
 def guild_permissions(guild: dict[str, Any] | None) -> int:
@@ -97,12 +158,37 @@ def _strict_int(value: Any) -> int | None:
     return value
 
 
+def _channel_entries(role: dict[str, Any]) -> dict[int, tuple[int, bool]] | None:
+    """スナップショットの `channel_overwrites` を検証して `channel_access_problem` 用に直す。
+
+    欠落・型不正は `None`（＝判定できない）として返し、呼び出し側で fail-closed にする。
+    """
+    raw = role.get("channel_overwrites")
+    if not isinstance(raw, dict):
+        return None
+    entries: dict[int, tuple[int, bool]] = {}
+    for raw_channel_id, value in raw.items():
+        try:
+            channel_id = int(raw_channel_id)
+        except (TypeError, ValueError):
+            return None
+        if not isinstance(value, dict):
+            return None
+        allow = _strict_int(value.get("allow"))
+        is_private = value.get("private")
+        if allow is None or allow < 0 or not isinstance(is_private, bool):
+            return None
+        entries[channel_id] = (allow, is_private)
+    return entries
+
+
 def _role_problem(
     role: dict[str, Any],
     *,
     allow_dangerous: bool,
     check_bot_hierarchy: bool,
     bot_top: int | None,
+    channel_names: dict[int, str] | None = None,
 ) -> str | None:
     """1 つのロールを検証する（判定に必要な項目が欠けていれば拒否する）。"""
     name = role.get("name") or role.get("id")
@@ -129,6 +215,12 @@ def _role_problem(
             return "Bot の最上位ロールを確認できないため設定できません（Bot を再起動してください）。"
         if position >= bot_top:
             return f"`{name}` は Bot の最上位ロール以上にあるため付与できません。"
+    if not allow_dangerous:
+        entries = _channel_entries(role)
+        if entries is None:
+            return f"`{name}` のチャンネル権限を確認できないため設定できません（Bot を再起動してください）。"
+        if problem := channel_access_problem(str(name), entries, channel_names=channel_names):
+            return problem
     return None
 
 
@@ -219,6 +311,123 @@ def _unchanged(fields: dict[str, Any], current: Any, keys: frozenset[str]) -> di
     return {key: value for key, value in fields.items() if key in keys and getattr(current, key, None) != value}
 
 
+def flag_enabled(value: Any) -> bool:
+    """フォーム（文字列）・JSON（真偽値）のどちらでも「ON」を判定する。
+
+    認可（管理者限定か）と保存（実際に保存する値）で同じ判定を使わないと、
+    `"TRUE"` のような値を認可側だけ ON・保存側 OFF と読めてしまうため公開している。
+    """
+    if isinstance(value, str):
+        value = value.strip().lower()
+    return value in (True, 1, "1", "true", "on", "yes")
+
+
+def _id_present(value: Any) -> bool:
+    """ID が設定されているか（空文字・0・None は未設定、不正値は安全側で「あり」）。"""
+    if value is None or isinstance(value, bool):
+        return False
+    if isinstance(value, int):
+        return value > 0
+    text = str(value).strip()
+    if not text:
+        return False
+    if text.isdigit():
+        return int(text) > 0
+    return True
+
+
+def dry_run_disable_needs_admin(current: Any, fields: dict[str, Any]) -> bool:
+    """ドライランを ON→OFF（隔離の実発動）にする操作を管理者限定にすべきか。
+
+    隔離ロールを設定したまま `dry_run` だけを解除する経路は、ロール自体が未変更のため
+    これまでの「変更されたロールだけ検証する」判定を素通りしてしまう。隔離が実際に
+    動き出すこの切替は、既存の隔離ロールがある場合に限り `ADMINISTRATOR` を要求する。
+    """
+    if "dry_run" not in fields or flag_enabled(fields.get("dry_run")):
+        return False
+    if current is None or not getattr(current, "dry_run", False):
+        return False
+    return _id_present(fields.get("quarantine_role_id", getattr(current, "quarantine_role_id", None)))
+
+
+def _channel_names(snapshot: dict[str, Any] | None) -> dict[int, str]:
+    names: dict[int, str] = {}
+    for item in (snapshot or {}).get("channels") or []:
+        if not isinstance(item, dict):
+            continue
+        try:
+            names[int(item.get("id"))] = str(item.get("name") or item.get("id"))
+        except (TypeError, ValueError):
+            continue
+    return names
+
+
+def validate_dry_run_release(
+    snapshot: dict[str, Any] | None,
+    quarantine_role_id: int,
+    *,
+    admin_role_ids: list[int] | tuple[int, ...] = (),
+    exempt_role_ids: list[int] | tuple[int, ...] = (),
+) -> None:
+    """ドライラン解除（隔離の実発動）直前に、設定済みの隔離ロールを再検証する。
+
+    `quarantine_role_id` を変えないまま `dry_run` を OFF にすると、ロールが未変更のため
+    これまでの「変わった値だけ検証する」判定を素通りする。危険な権限・チャンネル上書き・
+    Bot 階層・管理者/除外ロールとの重なりを本番と同じ基準で確認する。
+
+    Web の保存前検証と、`services/guild_settings.update_settings()` の書き込みトランザクション
+    内（保存直前の最新状態）の両方から呼び、認可判定と保存の間に設定が変わっても抜けないようにする。
+    """
+    roles, bot_top = snapshot_roles(snapshot)
+    if snapshot is None or roles is None:
+        raise RoleValidationError(
+            "Bot がこのサーバーに参加していないため、本番（隔離の実発動）へ切り替える前の隔離ロールを検証できません。"
+        )
+    try:
+        role_id = int(quarantine_role_id)
+    except (TypeError, ValueError):
+        raise RoleValidationError("隔離ロールの ID を確認できないため、本番へ切り替えられません。") from None
+    role = roles.get(role_id)
+    if role is None:
+        raise RoleValidationError(
+            f"隔離ロール `{role_id}` はこのサーバーに存在しません。隔離ロールを選び直してから本番へ切り替えてください。"
+        )
+    if problem := _role_problem(
+        role,
+        allow_dangerous=False,
+        check_bot_hierarchy=True,
+        bot_top=bot_top,
+        channel_names=_channel_names(snapshot),
+    ):
+        raise RoleValidationError(f"本番（お試し監視 OFF）に切り替える前に隔離ロールを確認してください。\n{problem}")
+    groups = {
+        "admin_role_ids": list(admin_role_ids),
+        "exempt_role_ids": list(exempt_role_ids),
+        "quarantine_role_id": [role_id],
+    }
+    if problem := overlap_problem(groups):
+        raise RoleValidationError(
+            f"本番（お試し監視 OFF）に切り替える前に隔離ロールの重なりを確認してください。\n{problem}"
+        )
+
+
+def _validate_dry_run_disable(
+    snapshot: dict[str, Any] | None,
+    fields: dict[str, Any],
+    current: Any,
+) -> None:
+    """ドライラン解除時に、設定済みの隔離ロールをあらためて検証する（未変更でも通す）。"""
+    quarantine_raw = fields.get("quarantine_role_id", current.quarantine_role_id)
+    admin_ids = fields.get("admin_role_ids", current.admin_role_ids)
+    exempt_ids = fields.get("exempt_role_ids", current.exempt_role_ids)
+    validate_dry_run_release(
+        snapshot,
+        quarantine_raw,
+        admin_role_ids=list(admin_ids or []),
+        exempt_role_ids=list(exempt_ids or []),
+    )
+
+
 def validate_role_and_channel_fields(
     snapshot: dict[str, Any] | None,
     fields: dict[str, Any],
@@ -232,21 +441,30 @@ def validate_role_and_channel_fields(
     - 管理者/除外ロールは @everyone・administrator を拒否
     - ログチャンネルは実在するテキスト/アナウンスチャンネルだけ許可
     - 変わっていない値は検証しない（フォームが常に送る項目で保存を止めない）
+    - ただしドライランを OFF にするときは、未変更の隔離ロールも再検証する
     """
     keys = frozenset({"admin_role_ids", "exempt_role_ids", "quarantine_role_id", "auto_role_ids", "log_channel_id"})
+    disable_dry_run = current is not None and dry_run_disable_needs_admin(current, fields)
     fields = _unchanged(fields, current, keys)
+    if disable_dry_run:
+        _validate_dry_run_disable(snapshot, fields, current)
     if not fields:
         return
     roles, bot_top = snapshot_roles(snapshot)
     if snapshot is None or roles is None:
         raise RoleValidationError("Bot がこのサーバーに参加していないため、ロール・チャンネルの設定を検証できません。")
+    channel_names = _channel_names(snapshot)
 
     def check(role_id: int, *, allow_dangerous: bool, check_bot_hierarchy: bool) -> None:
         role = roles.get(int(role_id))
         if role is None:
             raise RoleValidationError(f"ロール `{role_id}` はこのサーバーに存在しません。")
         if problem := _role_problem(
-            role, allow_dangerous=allow_dangerous, check_bot_hierarchy=check_bot_hierarchy, bot_top=bot_top
+            role,
+            allow_dangerous=allow_dangerous,
+            check_bot_hierarchy=check_bot_hierarchy,
+            bot_top=bot_top,
+            channel_names=channel_names,
         ):
             raise RoleValidationError(problem)
 
@@ -304,5 +522,11 @@ def validate_welcome_fields(snapshot: dict[str, Any] | None, fields: dict[str, A
         role = roles.get(int(role_id))
         if role is None:
             raise RoleValidationError(f"ロール `{role_id}` はこのサーバーに存在しません。")
-        if problem := _role_problem(role, allow_dangerous=False, check_bot_hierarchy=True, bot_top=bot_top):
+        if problem := _role_problem(
+            role,
+            allow_dangerous=False,
+            check_bot_hierarchy=True,
+            bot_top=bot_top,
+            channel_names=_channel_names(snapshot),
+        ):
             raise RoleValidationError(problem)

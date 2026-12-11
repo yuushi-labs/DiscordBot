@@ -16,7 +16,7 @@ import uvicorn
 from discord import app_commands
 from discord.ext import commands, tasks
 
-from cogs.ui import error_embed
+from cogs.ui import channel_overwrite_entries, error_embed
 from config.settings import Settings, load_settings
 from services import bot_bridge, command_stats
 from services.database import Database
@@ -110,6 +110,8 @@ def bridge_snapshot(bot: commands.Bot) -> dict[str, Any]:
     guilds: list[dict[str, Any]] = []
     for guild in bot.guilds:
         me = guild.me
+        # ロールごとのチャンネル権限上書き（非公開チャンネルの閲覧などを Web 側で検証する）。
+        role_overwrites = channel_overwrite_entries(guild)
         guilds.append(
             {
                 "id": guild.id,
@@ -131,6 +133,11 @@ def bridge_snapshot(bot: commands.Bot) -> dict[str, Any]:
                         "permissions": role.permissions.value,
                         "managed": role.managed,
                         "is_default": role.is_default(),
+                        # チャンネル単位の上書き（カテゴリ合成済み）。権限の昇格判定に使う。
+                        "channel_overwrites": {
+                            str(channel_id): {"allow": allow, "private": private}
+                            for channel_id, (allow, private) in role_overwrites.get(role.id, {}).items()
+                        },
                     }
                     for role in reversed(guild.roles)
                 ],
