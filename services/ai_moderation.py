@@ -1016,7 +1016,11 @@ def outcome_summary(outcome: AiOutcome) -> str:
 
 
 def format_usd(value: float) -> str:
-    return f"${value:,.4f}"
+    """使用額の表示（少額は桁を増やし、通常はセント単位）。"""
+    amount = max(0.0, float(value))
+    if 0 < amount < 0.01:
+        return f"${amount:.6f}"
+    return f"${amount:,.2f}"
 
 
 __all__ = [
