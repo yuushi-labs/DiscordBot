@@ -633,17 +633,18 @@ async def test_flush_loop_body_grants_rewards_and_skips_unsafe_roles(bot, db):
         managed=False,
         is_default=lambda: False,
     )
+    # ロールは存在し、Bot の階層も足りている状態にして、危険権限だけで拒否されることを確かめる。
     guild = SimpleNamespace(
         id=GUILD,
         name="テスト",
-        me=None,
+        me=SimpleNamespace(top_role=SimpleNamespace(position=5), guild_permissions=SimpleNamespace(value=0)),
         member_count=2,
         default_role=SimpleNamespace(permissions=SimpleNamespace(view_channel=True)),
         channels=[],
         roles=[dangerous_role],
         get_member=lambda user_id: member,
         fetch_member=AsyncMock(return_value=member),
-        get_role=lambda role_id: None,
+        get_role=lambda role_id: dangerous_role if role_id == 9001 else None,
         get_channel=lambda channel_id: None,
         get_thread=lambda channel_id: None,
     )

@@ -31,6 +31,7 @@ from discord.ext import commands, tasks
 from cogs.ui import (
     _clip,
     ensure_action,
+    ephemeral_public_enabled,
     error_embed,
     field,
     guild_validation_snapshot,
@@ -362,12 +363,12 @@ class Levels(commands.Cog):
             rows = [row for row in rows if row.user_id == user_id]
         if not rows:
             return []
-        settings = await get_settings(self.bot.db, guild.id)
-        reserved = _reserved_roles(settings)
-        # 付与の直前の最新のロール・チャンネル情報で検証する（キャッシュを使わない）。
-        snapshot = guild_validation_snapshot(guild)
         problems: list[str] = []
         for row in rows:
+            # 1 件ごとに設定とロール・チャンネルのスナップショットを読み直し、最新値で検証する。
+            settings = await get_settings(self.bot.db, guild.id)
+            reserved = _reserved_roles(settings)
+            snapshot = guild_validation_snapshot(guild)
             reward = levels_service.RewardRole(guild_id=guild.id, level=row.level, role_id=row.role_id)
             role = guild.get_role(row.role_id)
             problem = role_validation.reward_role_problem(snapshot, row.role_id, reserved_role_ids=reserved)
@@ -497,6 +498,12 @@ class Levels(commands.Cog):
         """スラッシュ実行は 3 秒ルールに間に合わせるため、DB・送信の前に応答を保留する。"""
         if ctx.interaction is not None and not ctx.interaction.response.is_done():
             await ctx.defer()
+
+    async def _defer_user(self, ctx: commands.Context) -> None:
+        """一般向けコマンドの保留（`ephemeral_public_commands` に合わせて見え方を決める）。"""
+        if ctx.interaction is None or ctx.interaction.response.is_done():
+            return
+        await ctx.defer(ephemeral=await ephemeral_public_enabled(ctx))
 
     def _status_embed(
         self,
@@ -829,7 +836,7 @@ class Levels(commands.Cog):
         if previous is not None and previous != role.id:
             embed.add_field(name="置き換え", value=f"以前のロール: `{previous}`", inline=False)
         embed.set_footer(text="付与のたびに危険権限・Bot の階層を再検証します。")
-        await ctx.send(embed=embed)
+        # 返信より先に記録する（送信が失敗しても更新の事実と実行者を残す）。
         await self.record_admin_action(
             ctx.guild.id,
             actor_id=ctx.author.id,
@@ -837,6 +844,7 @@ class Levels(commands.Cog):
             summary=f"Lv{reward.level} の報酬ロールを設定: <@&{role.id}>",
             detail={"level": reward.level, "role": f"<@&{role.id}>", "before": previous, "after": role.id},
         )
+        await ctx.send(embed=embed)
 
     @levels_group.command(name="reward_remove", description="レベルに設定した報酬ロールを削除します。")
     @app_commands.describe(level="削除する報酬のレベル")
@@ -854,7 +862,7 @@ class Levels(commands.Cog):
         if not removed:
             await ctx.send(embed=info_embed("設定がありません", f"Lv{level} の報酬ロールは設定されていません。"))
             return
-        await ctx.send(embed=success_embed("報酬ロールを削除しました", f"Lv{level} の設定を削除しました。"))
+        # 返信より先に記録する（送信が失敗しても更新の事実と実行者を残す）。
         await self.record_admin_action(
             ctx.guild.id,
             actor_id=ctx.author.id,
@@ -862,6 +870,7 @@ class Levels(commands.Cog):
             summary=f"Lv{level} の報酬ロールを削除",
             detail={"level": level},
         )
+        await ctx.send(embed=success_embed("報酬ロールを削除しました", f"Lv{level} の設定を削除しました。"))
 
     @levels_group.command(name="addxp", description="メンバーの XP を加算・減算します（報酬ロールも付与します）。")
     @app_commands.describe(member="対象のメンバー", amount="増減する XP（負の値で減算）")
@@ -884,7 +893,7 @@ class Levels(commands.Cog):
         )
         if problems:
             field(embed, "⚠️ 付与できなかった報酬", _clip("\n".join(problems), 1000), inline=False)
-        await ctx.send(embed=embed, allowed_mentions=discord.AllowedMentions(users=True, everyone=False, roles=False))
+        # 返信より先に記録する（送信が失敗しても更新の事実と実行者を残す）。
         await self.record_admin_action(
             ctx.guild.id,
             actor_id=ctx.author.id,
@@ -893,6 +902,7 @@ class Levels(commands.Cog):
             target_id=member.id,
             detail={"xp_before": before, "xp_after": after},
         )
+        await ctx.send(embed=embed, allowed_mentions=discord.AllowedMentions(users=True, everyone=False, roles=False))
 
     @levels_group.command(
         name="setxp", description="メンバーの XP を指定した値に置き換えます（報酬ロールも付与します）。"
@@ -917,7 +927,7 @@ class Levels(commands.Cog):
         )
         if problems:
             field(embed, "⚠️ 付与できなかった報酬", _clip("\n".join(problems), 1000), inline=False)
-        await ctx.send(embed=embed, allowed_mentions=discord.AllowedMentions(users=True, everyone=False, roles=False))
+        # 返信より先に記録する（送信が失敗しても更新の事実と実行者を残す）。
         await self.record_admin_action(
             ctx.guild.id,
             actor_id=ctx.author.id,
@@ -926,6 +936,7 @@ class Levels(commands.Cog):
             target_id=member.id,
             detail={"xp_before": before, "xp_after": after},
         )
+        await ctx.send(embed=embed, allowed_mentions=discord.AllowedMentions(users=True, everyone=False, roles=False))
 
     async def _set_total_xp(
         self,
@@ -992,6 +1003,8 @@ class Levels(commands.Cog):
         if ctx.guild is None:
             return
         target = member or ctx.author
+        # ロック取得で 3 秒を超えないよう、読み取りの前に応答を保留する。
+        await self._defer_user(ctx)
         config = await self._config_for(ctx.guild.id)
         if not config.enabled:
             await personal_reply(
@@ -1034,6 +1047,8 @@ class Levels(commands.Cog):
     async def leaderboard(self, ctx: commands.Context, page: int = 1) -> None:
         if ctx.guild is None:
             return
+        # ロック取得で 3 秒を超えないよう、読み取りの前に応答を保留する。
+        await self._defer_user(ctx)
         config = await self._config_for(ctx.guild.id)
         if not config.enabled:
             await personal_reply(
