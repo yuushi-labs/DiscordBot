@@ -690,7 +690,12 @@ class AntiRaid(commands.Cog):
             return
         if message.channel.id in settings.ai_excluded_channel_set:
             return
-        outcome = await self.ai.evaluate(message.guild.id, settings, message.content)
+        try:
+            outcome = await self.ai.evaluate(message.guild.id, settings, message.content)
+        except Exception:
+            # AI の失敗でローカル判定・他のイベントを止めない（本文はログに出さない）。
+            logger.warning("AI 判定中にエラーが発生しました guild=%s", message.guild.id, exc_info=True)
+            return
         if not outcome.judged or outcome.band == "none" or outcome.judgment is None:
             return
 
