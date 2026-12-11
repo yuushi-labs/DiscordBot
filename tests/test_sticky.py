@@ -18,6 +18,7 @@ import time
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import PropertyMock, patch
 
 import discord
 import pytest
@@ -924,3 +925,109 @@ async def test_active_claim_keeps_another_owners_protection(db):
     assert 42 in db.active_claims
     view_state.unmark_active(db, 42, token="B")
     assert 42 not in db.active_claims
+
+
+# --------------------------------------------------------------------------- #
+# 送信途中で止まった投稿の照合（pending_since）
+# --------------------------------------------------------------------------- #
+class _HistoryChannel(_FakeChannel):
+    """`history()` で直近のメッセージを返すチャンネル。"""
+
+    def __init__(self, messages: list, **kwargs) -> None:
+        super().__init__(**kwargs)
+        self._messages = messages
+
+    def history(self, limit: int = 10):
+        async def iterate():
+            for message in self._messages:
+                yield message
+
+        return iterate()
+
+
+def _bot_message(message_id: int, content: str = "本文", *, seconds_ago: int = 0) -> SimpleNamespace:
+    return SimpleNamespace(
+        id=message_id,
+        author=SimpleNamespace(id=1),
+        content=content,
+        created_at=datetime.now(UTC) - timedelta(seconds=seconds_ago),
+    )
+
+
+async def test_record_post_clears_pending_and_keeps_updated_at(db):
+    await sticky_service.upsert_sticky(db, GUILD, CHANNEL, "本文")
+    before = await sticky_service.get_sticky(db, GUILD, CHANNEL)
+    assert await sticky_service.begin_send(db, GUILD, CHANNEL, expected_created_at=before.created_at)
+    sending = await sticky_service.get_sticky(db, GUILD, CHANNEL)
+    assert sending.pending_since is not None
+    assert await sticky_service.record_post(db, GUILD, CHANNEL, message_id=900, expected_last_message_id=None)
+    after = await sticky_service.get_sticky(db, GUILD, CHANNEL)
+    assert after.pending_since is None
+    # 自動の貼り直しは「誰がいつ変えたか」を動かさない。
+    assert after.updated_at == before.updated_at
+
+
+async def test_begin_send_respects_pause_and_generation(db):
+    await sticky_service.upsert_sticky(db, GUILD, CHANNEL, "本文")
+    sticky = await sticky_service.get_sticky(db, GUILD, CHANNEL)
+    assert not await sticky_service.begin_send(db, GUILD, CHANNEL, expected_created_at="ちがう世代")
+    await sticky_service.set_paused(db, GUILD, CHANNEL, paused=True)
+    assert not await sticky_service.begin_send(db, GUILD, CHANNEL, expected_created_at=sticky.created_at)
+
+
+async def test_post_clears_the_sending_mark_when_the_send_fails(bot, db):
+    cog = bot.get_cog("Sticky")
+    await sticky_service.save_config(db, GUILD, enabled=True)
+    await sticky_service.upsert_sticky(db, GUILD, CHANNEL, "本文")
+    forbidden = discord.Forbidden(SimpleNamespace(status=403, reason="Forbidden"), "Missing Permissions")
+    channel = _FakeChannel(send_error=forbidden)
+
+    assert await cog._post(_fake_guild(), channel) is None
+    sticky = await sticky_service.get_sticky(db, GUILD, CHANNEL)
+    assert sticky.pending_since is None
+    assert sticky.paused is True
+
+
+async def test_reconcile_adopts_the_message_posted_before_the_stop(bot, db):
+    cog = bot.get_cog("Sticky")
+    await sticky_service.save_config(db, GUILD, enabled=True)
+    await sticky_service.upsert_sticky(db, GUILD, CHANNEL, "本文")
+    sticky = await sticky_service.get_sticky(db, GUILD, CHANNEL)
+    # 送信は成功したが、記録の前にプロセスが止まった状態を作る。
+    assert await sticky_service.begin_send(db, GUILD, CHANNEL, expected_created_at=sticky.created_at)
+    channel = _HistoryChannel([_bot_message(700)])
+    guild = SimpleNamespace(id=GUILD, me=SimpleNamespace(id=1), get_channel=lambda channel_id: channel)
+    with patch.object(type(bot), "user", new_callable=PropertyMock) as user:
+        user.return_value = SimpleNamespace(id=1)
+        cog.bot.get_guild = lambda guild_id: guild
+        try:
+            await cog._reconcile_sending()
+        finally:
+            del cog.bot.get_guild
+
+    adopted = await sticky_service.get_sticky(db, GUILD, CHANNEL)
+    assert adopted.last_message_id == 700
+    assert adopted.pending_since is None
+    assert adopted.post_count == 1
+    assert await sticky_service.pending_channels(db) == []
+
+
+async def test_reconcile_clears_the_mark_when_no_message_matches(bot, db):
+    cog = bot.get_cog("Sticky")
+    await sticky_service.save_config(db, GUILD, enabled=True)
+    await sticky_service.upsert_sticky(db, GUILD, CHANNEL, "本文")
+    sticky = await sticky_service.get_sticky(db, GUILD, CHANNEL)
+    await sticky_service.begin_send(db, GUILD, CHANNEL, expected_created_at=sticky.created_at)
+    channel = _HistoryChannel([_bot_message(700, "ちがう本文")])
+    guild = SimpleNamespace(id=GUILD, me=SimpleNamespace(id=1), get_channel=lambda channel_id: channel)
+    with patch.object(type(bot), "user", new_callable=PropertyMock) as user:
+        user.return_value = SimpleNamespace(id=1)
+        cog.bot.get_guild = lambda guild_id: guild
+        try:
+            await cog._reconcile_sending()
+        finally:
+            del cog.bot.get_guild
+
+    cleared = await sticky_service.get_sticky(db, GUILD, CHANNEL)
+    assert cleared.last_message_id is None
+    assert cleared.pending_since is None

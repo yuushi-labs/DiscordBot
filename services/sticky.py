@@ -64,6 +64,8 @@ class StickyMessage:
     paused: bool = False
     # 自動で停止した理由（権限不足・チャンネル削除など）。手動の一時停止では None。
     paused_reason: str | None = None
+    # 送信の直前に記録する「送信中」の印（プロセス停止時の照合用）。
+    pending_since: str | None = None
     last_message_id: int | None = None
     last_posted_at: str | None = None
     post_count: int = 0
@@ -258,6 +260,7 @@ def _row_to_sticky(row: Any) -> StickyMessage:
         content=str(row["content"]),
         paused=bool(row["paused"]),
         paused_reason=row["paused_reason"],
+        pending_since=row["pending_since"],
         last_message_id=_safe_id(row["last_message_id"]),
         last_posted_at=row["last_posted_at"],
         post_count=int(row["post_count"] or 0),
@@ -592,13 +595,12 @@ async def record_post(
         cursor = await conn.execute(
             """
             UPDATE sticky_messages
-            SET last_message_id = ?, last_posted_at = ?, post_count = post_count + 1, updated_at = ?
+            SET last_message_id = ?, last_posted_at = ?, post_count = post_count + 1, pending_since = NULL
             WHERE guild_id = ? AND channel_id = ? AND paused = 0 AND last_message_id IS ?
               AND (? IS NULL OR created_at = ?)
             """,
             (
                 safe_message,
-                stamp,
                 stamp,
                 guild_id,
                 channel_id,
@@ -610,6 +612,85 @@ async def record_post(
         changed = cursor.rowcount
         await cursor.close()
     return changed == 1
+
+
+async def begin_send(
+    db: Database,
+    guild_id: int,
+    channel_id: int,
+    *,
+    expected_created_at: str | None = None,
+    now: datetime | None = None,
+) -> bool:
+    """送信の直前に「送信中」を記録する（プロセスが止まっても再起動後に照合できるように）。
+
+    一時停止・削除・作り直し（世代の不一致）のときは記録せず `False` を返す。
+    """
+    generation = str(expected_created_at) if expected_created_at is not None else None
+    stamp = _iso(now or _now())
+    async with db.transaction() as conn:
+        cursor = await conn.execute(
+            """
+            UPDATE sticky_messages
+            SET pending_since = ?
+            WHERE guild_id = ? AND channel_id = ? AND paused = 0 AND (? IS NULL OR created_at = ?)
+            """,
+            (stamp, guild_id, channel_id, generation, generation),
+        )
+        changed = cursor.rowcount
+        await cursor.close()
+    return changed == 1
+
+
+async def clear_sending(db: Database, guild_id: int, channel_id: int) -> None:
+    """「送信中」の印を消す（送信に失敗したとき）。"""
+    await db.write(
+        "UPDATE sticky_messages SET pending_since = NULL WHERE guild_id = ? AND channel_id = ?",
+        (guild_id, channel_id),
+    )
+
+
+async def adopt_message(
+    db: Database,
+    guild_id: int,
+    channel_id: int,
+    *,
+    message_id: int,
+    posted_at: datetime | None = None,
+    expected_last_message_id: int | None = None,
+    expected_created_at: str | None = None,
+) -> bool:
+    """再起動後の照合で見つけた投稿を、そのスティッキーの投稿として引き継ぐ。"""
+    safe_message = _safe_id(message_id)
+    if safe_message is None:
+        raise ValueError("メッセージ ID が不正です。")
+    generation = str(expected_created_at) if expected_created_at is not None else None
+    stamp = _iso(posted_at or _now())
+    async with db.transaction() as conn:
+        cursor = await conn.execute(
+            """
+            UPDATE sticky_messages
+            SET last_message_id = ?, last_posted_at = ?, post_count = post_count + 1, pending_since = NULL
+            WHERE guild_id = ? AND channel_id = ? AND last_message_id IS ?
+              AND (? IS NULL OR created_at = ?)
+            """,
+            (safe_message, stamp, guild_id, channel_id, expected_last_message_id, generation, generation),
+        )
+        changed = cursor.rowcount
+        await cursor.close()
+    return changed == 1
+
+
+async def pending_channels(db: Database) -> list[tuple[int, int]]:
+    """「送信中」の印が残っている（＝送信の途中で止まった）ギルドとチャンネルを返す。"""
+    cursor = await db.conn.execute(
+        "SELECT guild_id, channel_id FROM sticky_messages WHERE pending_since IS NOT NULL "
+        "ORDER BY guild_id, channel_id LIMIT ?",
+        (MAX_LISTED_STICKIES,),
+    )
+    rows = await cursor.fetchall()
+    await cursor.close()
+    return [(int(row["guild_id"]), int(row["channel_id"])) for row in rows]
 
 
 async def clear_last_message(
