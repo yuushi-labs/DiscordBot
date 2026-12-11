@@ -99,6 +99,44 @@ def display_reason(reason: str | None, *, default: str = "理由なし") -> str:
     return _clip(discord.utils.escape_markdown(text), REASON_MAX_LENGTH)
 
 
+def guild_validation_snapshot(guild: discord.Guild) -> dict[str, Any]:
+    """ロール・チャンネルの検証用にギルドのスナップショットを辞書で返す。
+
+    Web ダッシュボード（`main.bridge_snapshot`）と、Bot 側の付与直前チェック
+    （レベル報酬ロールなど）で同じ形を使う。`services/role_validation.py` は
+    `discord` を import しないため、辞書にそろえて渡す。
+    """
+    me = guild.me
+    role_overwrites = channel_overwrite_entries(guild)
+    return {
+        "id": guild.id,
+        "name": guild.name,
+        "member_count": guild.member_count,
+        # Web 側で「Bot が付けられるロールか」を判定するために最上位ロールの位置を渡す。
+        "bot_top_role_position": me.top_role.position if me is not None else None,
+        "bot_permissions": me.guild_permissions.value if me is not None else 0,
+        "channels": [{"id": channel.id, "name": channel.name, "type": str(channel.type)} for channel in guild.channels],
+        "roles": [
+            {
+                "id": role.id,
+                "name": role.name,
+                "position": role.position,
+                "color": role.color.value,
+                # 危険権限・外部連携・@everyone の判定に使う（値は公開情報）。
+                "permissions": role.permissions.value,
+                "managed": role.managed,
+                "is_default": role.is_default(),
+                # チャンネル単位の上書き（カテゴリ合成済み）。権限の昇格判定に使う。
+                "channel_overwrites": {
+                    str(channel_id): {"allow": allow, "private": private}
+                    for channel_id, (allow, private) in role_overwrites.get(role.id, {}).items()
+                },
+            }
+            for role in reversed(guild.roles)
+        ],
+    }
+
+
 def snapshot_payload(guild: discord.Guild) -> dict[str, Any]:
     """構成バックアップ用にチャンネル・ロール・権限を JSON 化する（保存は services/backup）。"""
     channels = []

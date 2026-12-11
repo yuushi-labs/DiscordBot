@@ -17,7 +17,7 @@ from typing import Any
 
 import aiosqlite
 
-SCHEMA_VERSION = 12
+SCHEMA_VERSION = 13
 
 SCHEMA_V1 = """
 CREATE TABLE IF NOT EXISTS schema_version (
@@ -442,6 +442,49 @@ CREATE INDEX IF NOT EXISTS idx_audit_log_events_guild
 """
 
 
+# v13: レベル・XP（`levels`）。ギルドごとの明示 opt-in（既定 OFF）と、XP・レベル・
+# 報酬ロール。
+#
+# - 設定行が無い・OFF のギルドは `level_users` に行を作らない（メッセージ受信時も
+#   メモリバッファへ加算しない）。
+# - XP はメッセージごとに即時コミットせず、メモリ上のバッファからまとめて書き込む。
+SCHEMA_V13 = """
+CREATE TABLE IF NOT EXISTS level_config (
+    guild_id             INTEGER PRIMARY KEY,
+    enabled              INTEGER NOT NULL DEFAULT 0,
+    cooldown_seconds     INTEGER NOT NULL DEFAULT 60,
+    excluded_channel_ids TEXT    NOT NULL DEFAULT '[]',
+    notify_channel_id    INTEGER,
+    notify_enabled       INTEGER NOT NULL DEFAULT 0,
+    xp_min               INTEGER NOT NULL DEFAULT 15,
+    xp_max               INTEGER NOT NULL DEFAULT 25,
+    updated_at           TEXT    NOT NULL,
+    updated_by           INTEGER
+);
+
+CREATE TABLE IF NOT EXISTS level_users (
+    guild_id   INTEGER NOT NULL,
+    user_id    INTEGER NOT NULL,
+    xp         INTEGER NOT NULL DEFAULT 0,
+    level      INTEGER NOT NULL DEFAULT 0,
+    messages   INTEGER NOT NULL DEFAULT 0,
+    updated_at TEXT    NOT NULL,
+    PRIMARY KEY (guild_id, user_id)
+);
+CREATE INDEX IF NOT EXISTS idx_level_users_rank
+    ON level_users (guild_id, xp DESC);
+
+CREATE TABLE IF NOT EXISTS level_rewards (
+    guild_id   INTEGER NOT NULL,
+    level      INTEGER NOT NULL,
+    role_id    INTEGER NOT NULL,
+    created_at TEXT    NOT NULL,
+    created_by INTEGER,
+    PRIMARY KEY (guild_id, level)
+);
+"""
+
+
 MIGRATIONS: tuple[tuple[int, str], ...] = (
     (1, SCHEMA_V1),
     (2, SCHEMA_V2),
@@ -455,6 +498,7 @@ MIGRATIONS: tuple[tuple[int, str], ...] = (
     (10, SCHEMA_V10),
     (11, SCHEMA_V11),
     (12, SCHEMA_V12),
+    (13, SCHEMA_V13),
 )
 
 

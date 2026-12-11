@@ -586,6 +586,69 @@ AI に送るのは「ローカル判定で何も検知しなかった投稿」�
 - Web ダッシュボードの設定画面は今回の範囲には含めていない（`services/logging.py` は Discord 非依存なので、
   追加するときは既存の `ADMINISTRATOR`・CSRF・監査ログの規約に合わせて同じ関数を呼ぶ）。
 
+### 9.13 第 9 弾（実装済み: レベル・XP `levels`）
+
+メッセージで XP を貯めてレベルアップし、ランキングとレベルに応じた報酬ロールを扱う。
+実装は `services/levels.py`（設定・XP 計算・加算バッファ・フラッシュ・ランキング・報酬ロール）と
+`cogs/levels.py`（メッセージ受信・レベルアップ通知・コマンド）。スキーマ **v13**
+（`level_config` / `level_users` / `level_rewards`）。
+
+#### 1. ギルドごとの明示 opt-in（既定 OFF）
+
+- 新規・既存ギルドともに `levels` は **既定 OFF**。設定行が無い・OFF のギルドでは、
+  メッセージを受けてもメモリバッファにも DB にも何も書き込まない（`get_config()` は既定値を返すだけで行を作らない）。
+- OFF にすると未確定のバッファも捨てる。フラッシュ時も書き込みトランザクション内で最新の設定を読み、
+  OFF のギルドの分は書かずに捨てる（設定と書き込みのすれ違いで OFF のギルドに行を作らない）。
+
+#### 2. 設定の権限と変更履歴
+
+- 設定（ON/OFF・クールダウン・XP 範囲・除外チャンネル・通知・報酬ロール・XP 編集・リセット）は
+  すべて `administrator` 限定の `/levels`（ハイブリッド・`.!levels` も可）から行う。
+- `level_config.updated_by` / `updated_at` に「誰がいつ変えたか」を残す。詳細監査ログが ON の
+  ギルドでは、変更内容を `settings_update` の監査イベント（`audit_log_events`）にも残す。
+
+#### 3. XP 付与とファーム対策
+
+- Bot・Webhook・システムメッセージ、および Bot のプレフィックス（`.!`）やメンション起動で
+  始まるコマンド投稿は XP の対象外。DM も対象外。
+- クールダウンはギルドごとに設定でき、**5〜3600 秒（既定 60 秒）**。1 メッセージの XP は
+  **1〜100（既定 15〜25）** の範囲で設定する。除外チャンネルは複数設定・解除でき（上限 50 件）、
+  スレッドは親チャンネルの除外設定に従う。
+- レベルと XP の関係は `25L² + 75L`（Lv1=100 / Lv2=250 / Lv3=450 … Lv10=3,250）で、
+  最大 Lv1000。XP は `level_users` に累計値で保存し、レベルは累計値から再計算する。
+
+#### 4. DB 書き込みのバッチ化
+
+- メッセージごとに SQLite へ即時コミットせず、`services/levels.py` の `XPBuffer`（ギルド・ユーザーごとの
+  加算バッファ）に溜め、20 秒ごとの `tasks.loop` と `cog_unload()`（プロセス終了・Cog の再読み込み）で
+  **1 トランザクションにまとめて**書き込む。
+- `/rank`・`/leaderboard` は未確定分も合算して順位を出す（フラッシュ前でも正確）。
+- フラッシュに失敗したときは取り出した分をバッファへ戻し、次の周期で再試行する（XP を取りこぼさない）。
+
+#### 5. 報酬ロールの安全性（付与のたびに再検証）
+
+- 報酬ロールは**登録時**に加え、レベルアップで**実際に付与するたび**に `services/role_validation.py` の
+  `reward_role_problem()` で、危険権限・チャンネル権限の上書き（非公開チャンネルの閲覧）・Bot のロール階層・
+  `managed` / `@everyone` を再検証する。管理者/Mod・除外・隔離ロール（予約ロール）も配らない。
+- 不適格なら付与をスキップし、警告ログと監査記録（`level_reward_skipped`）を残す。付与に失敗した理由は
+  `/levels addxp` / `setxp` の結果にも表示する。
+- リセットは XP とレベルの削除だけで、すでに付与した報酬ロールは外さない（意図しない一斉剥奪を避ける）。
+
+#### 6. メンション安全性・UI・ハイブリッドコマンド
+
+- 送信はすべて `AllowedMentions` を明示する。レベルアップ通知だけ本人へのメンションを許可し
+  （`AllowedMentions(users=True, everyone=False, roles=False)`）、管理系の返信は
+  `AllowedMentions.none()`（Bot 既定）で送る。表示名は `escape_mentions` / `escape_markdown` を通す。
+- ユーザー向け（全員）: `/rank [member]`（レベル・XP・順位・次のレベルまでの進捗バー）、
+  `/leaderboard [page]`（上位 10 人・ページ切替）。返信は `personal_reply`（ギルド設定
+  `ephemeral_public_commands` に従う）。
+- 管理者向け（`administrator` 限定）: `.!levels`（引数なし）/ `/levels status` `enable` `disable`
+  `cooldown` `xprange` `exclude` `include` `notify` `reward` `reward_add` `reward_remove` `addxp` `setxp` `reset`。
+  リセットは確認 Button（`levels:reset:confirm` / `levels:reset:cancel`、`timeout=None`・状態は
+  `view_states` の `message.id` キー）を出し、押下時に `administrator` を再検証する。
+- Web ダッシュボードの設定画面は今回の範囲に含めていない（`services/levels.py` は Discord 非依存なので、
+  追加するときは同じ関数を既存の `ADMINISTRATOR`・CSRF・監査ログの規約に合わせて呼ぶ）。
+
 ---
 
 ## 10. ライセンス方針
@@ -626,6 +689,7 @@ AI に送るのは「ローカル判定で何も検知しなかった投稿」�
 
 | 日付 | 決定内容 |
 | --- | --- |
+| 2026-12-11 | **第 9 弾（レベル・XP `levels`）を実装（PR #8）**。ギルドごとの明示 opt-in（既定 OFF。設定されるまでメッセージを受けてもバッファ・DB のどちらにも書かない）とし、設定はすべて `administrator` 限定で `updated_by` / `updated_at` を記録（詳細監査ログが ON なら `settings_update` も記録）。Bot・Webhook・システムメッセージと Bot コマンドは XP 対象外、クールダウン 5〜3600 秒（既定 60）・除外チャンネル（スレッドは親に従う）でファームを防ぐ。メッセージごとにコミットせずメモリバッファへ加算し、20 秒ごとと `cog_unload()` で 1 トランザクションにまとめて書き込む（`/rank`・`/leaderboard` は未確定分も合算）。報酬ロールは登録時と付与のたびに `services/role_validation.py` で危険権限・チャンネル上書き・Bot 階層・`managed`/`@everyone`・予約ロールを再検証し、不適格ならスキップして警告と監査記録を残す。XP 関数は `25L²+75L`（最大 Lv1000）、送信は `AllowedMentions` を明示。`services/levels.py`（Discord 非依存）と `cogs/levels.py`（`/rank` `/leaderboard`・管理者向け `/levels`）に分離。スキーマ v13（`level_config` / `level_users` / `level_rewards`） |
 | 2026-12-11 | **第 8 弾（詳細監査ログ `logging`）を実装（PR #7）**。ギルドごとの明示 opt-in（既定 OFF。設定されるまで DB 記録も送信もしない）とし、送信先は `@everyone` が閲覧できない非公開テキストチャンネルに限定。設定時と送信直前の両方で公開状態を確認し、公開に変わっていたら送信を停止してオーナーへ警告する。ログ送信先自身は監視対象から自動除外。本文の保存・出力は別フラグ（既定 OFF）とし、OFF ではメタ情報だけを扱う。送信は常に `AllowedMentions.none()`。保持日数 1〜30 日（既定 14）で、記録時・起動時・1 時間ごとのタスクで期限切れを削除。Discord の監査ログから実行者を特定する場合は、対象・種別・時刻（±3 秒）・件数が厳密に一致した 1 件だけを採用し、それ以外は「不明（未特定）」とする。`services/logging.py`（Discord 非依存）と `cogs/logging.py`（`/logging` ハイブリッドコマンド・イベント受信）に分離。スキーマ v12（`audit_log_config` / `audit_log_events`） |
 | 2026-12-11 | **第 7 弾（Jev AI モデレーション）を実装（PR #6）**。`services/ai_moderation.py` に判定（System One の `Choice`×`Score`）・厳格な応答検証・本文のマスク/圧縮（`@user`/`@role`/`:emoji:`/`[url:ドメイン]`/`[email]`/`[phone]`、600 字上限）・短期キャッシュ・ギルド別レート制限・同時実行上限・サーキットブレーカー・月次予算（17 日 00:00 UTC 境界、$4.70）の仮予約→条件付き UPDATE による実精算・起動時回収を実装。ギルド単位の opt-in（既定 OFF）と AI 専用ドライラン（既定 ON）、除外チャンネル、グレー/アウトの 2 段階（アウトでも AI 単独の Kick/BAN なし）を追加し、`/setup` Step 5・`/ai`・Web 設定/API・監査ログから設定可能にした。スキーマ v11（`ai_usage_cycles` / `ai_reservations` / `ai_detections` と `guild_settings` の AI 列） |
 | 2026-12-11 | **Muse 再レビュー（v2）の残り2点（中4残り・中10残り）を修正（PR #5）**。(1) チャンネル権限の上書きを検出: `bot_bridge` のスナップショットにロールごとの `channel_overwrites`（カテゴリの上書きを合成した「実際に許可されるビット」と `@everyone` 非公開フラグ）を含め、Web のロール検証（`services/role_validation.py`）と Bot の付与直前チェック（`cogs/ui.py` の `role_assign_problem`／ロールパネル・welcome 自動付与・隔離ロール）で、上書きによる危険権限と非公開チャンネルの `view_channel` を拒否・スキップする。壊れた・欠けた上書き情報は fail-closed。管理者/除外の参照用ロールは対象外（Bot が配らないため）。(2) `dry_run` 解除を管理者限定＋再検証: `dry_run` を ON→OFF にし、保存後も隔離ロールが設定される経路（`/setup` の Step 1 トグル・完了ダッシュボード、Web HTML、Web API）は `ADMINISTRATOR` を要求し、隔離ロールを未変更でも危険権限・チャンネル上書き・Bot 階層・管理者/除外との重なりで再検証する（不適合なら解除を拒否）。判定は `update_settings()` のトランザクション内の最新状態で行い、保存前の隔離ロールの有無は見ない（並行保存でも抜けない）。同じ操作で隔離ロールを外す場合は対象外 |

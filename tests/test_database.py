@@ -36,6 +36,9 @@ EXPECTED_TABLES = {
     "ai_detections",
     "audit_log_config",
     "audit_log_events",
+    "level_config",
+    "level_users",
+    "level_rewards",
 }
 
 

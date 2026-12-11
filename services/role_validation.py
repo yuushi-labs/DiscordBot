@@ -411,6 +411,42 @@ def validate_dry_run_release(
         )
 
 
+def reward_role_problem(
+    snapshot: dict[str, Any] | None,
+    role_id: int,
+    *,
+    reserved_role_ids: dict[int, str] | None = None,
+) -> str | None:
+    """レベル報酬ロールとして付与してよいか（付与のたびに呼ぶ再検証）。
+
+    登録時だけでなく実際に付与するたびに、危険権限・チャンネル権限の上書き・
+    Bot のロール階層・`managed` / `@everyone` を Bot のスナップショットから確認する。
+    問題があれば理由を返し、呼び出し側は付与をスキップしてログ・監査記録を残す。
+    判定に必要な項目が欠けたスナップショットは fail-closed（付与しない）。
+    """
+    roles, bot_top = snapshot_roles(snapshot)
+    if snapshot is None or roles is None:
+        return "Bot がこのサーバーに参加していないため、報酬ロールを検証できません。"
+    try:
+        target_id = int(role_id)
+    except (TypeError, ValueError):
+        return "報酬ロールの ID を確認できません。"
+    role = roles.get(target_id)
+    if role is None:
+        return f"ロール `{target_id}` はこのサーバーに存在しません（削除された可能性があります）。"
+    label = str(role.get("name") or target_id)
+    reserved = (reserved_role_ids or {}).get(target_id)
+    if reserved:
+        return f"`{label}` は{reserved}に指定されているため、報酬ロールとして付与できません。"
+    return _role_problem(
+        role,
+        allow_dangerous=False,
+        check_bot_hierarchy=True,
+        bot_top=bot_top,
+        channel_names=_channel_names(snapshot),
+    )
+
+
 def _validate_dry_run_disable(
     snapshot: dict[str, Any] | None,
     fields: dict[str, Any],

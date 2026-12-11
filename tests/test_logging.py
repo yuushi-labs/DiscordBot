@@ -770,7 +770,7 @@ async def test_migration_from_v11_adds_audit_tables(tmp_path, monkeypatch):
     upgraded = Database(path)
     await upgraded.connect()
     try:
-        assert await upgraded.schema_version() == 12
+        assert await upgraded.schema_version() == database_module.SCHEMA_VERSION
         cursor = await upgraded.conn.execute(
             "SELECT name FROM sqlite_master WHERE type='table' AND name LIKE 'audit_log_%'"
         )
