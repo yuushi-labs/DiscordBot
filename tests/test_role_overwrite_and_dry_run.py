@@ -172,11 +172,13 @@ EVERYONE = _Target(1)
 
 class _Overwrite:
     def __init__(self, allow: int = 0, deny: int = 0, view_channel: bool | None = None) -> None:
-        self._pair = (allow, deny)
+        self._allow = allow
+        self._deny = deny
         self.view_channel = view_channel
 
-    def pair(self) -> tuple[int, int]:
-        return self._pair
+    def pair(self) -> tuple[discord.Permissions, discord.Permissions]:
+        # discord.py と同じく `Permissions` を返す（実装側が `.value` へ直すことを確認する）。
+        return discord.Permissions(self._allow), discord.Permissions(self._deny)
 
 
 class _Channel:
@@ -188,7 +190,12 @@ class _Channel:
         self.overwrites = dict(overwrites or {})
 
     def overwrites_for(self, target) -> _Overwrite:
-        return self.overwrites.get(target, _Overwrite())
+        # 実物同様、対象の ID で引く（`default_role` は別インスタンスでも一致させる）。
+        target_id = getattr(target, "id", None)
+        for key, value in self.overwrites.items():
+            if getattr(key, "id", None) == target_id:
+                return value
+        return _Overwrite()
 
 
 def _discord_role(role_id: int = 5, *, name: str = "ロール", position: int = 10) -> discord.Role:
@@ -214,7 +221,7 @@ def _member(*, administrator: bool = True) -> discord.Member:
     return member
 
 
-def _live_guild(*channels: _Channel) -> SimpleNamespace:
+def _live_guild(*channels: _Channel, base_view: bool = True) -> SimpleNamespace:
     return SimpleNamespace(
         id=1,
         owner_id=999,
@@ -222,7 +229,7 @@ def _live_guild(*channels: _Channel) -> SimpleNamespace:
             top_role=SimpleNamespace(position=50, name="Bot"),
             guild_permissions=SimpleNamespace(manage_roles=True, value=8),
         ),
-        default_role=EVERYONE,
+        default_role=_Target(1, view_channel=base_view),
         channels=list(channels),
         roles=[],
         get_role=lambda role_id: None,
@@ -274,8 +281,17 @@ def test_live_channel_overwrite_denied_by_channel_is_not_flagged():
     assert role_channel_overwrite_problem(_live_guild(child), role) is None  # type: ignore[arg-type]
 
 
-# --------------------------------------------------------------------------- #
-# 中10残り: dry_run 解除（隔離の実発動）は管理者限定＋隔離ロールの再検証
+def test_live_private_channel_uses_channel_own_overwrite():
+    """ギルド既定が非公開なら、カテゴリの許可だけで「見える」と判定しない。"""
+    from cogs.ui import role_channel_overwrite_problem
+
+    role = _discord_role()
+    category = _Channel(40, "カテゴリ", overwrites={EVERYONE: _Overwrite(view_channel=True)})
+    child = _Channel(41, "子", overwrites={role: _Overwrite(VIEW_CHANNEL)}, category=category)
+    problem = role_channel_overwrite_problem(_live_guild(child, base_view=False), role)  # type: ignore[arg-type]
+    assert problem is not None and "非公開チャンネル" in problem
+
+
 # --------------------------------------------------------------------------- #
 def test_dry_run_disable_needs_admin_detection():
     current = GuildSettings(guild_id=1, dry_run=True, quarantine_role_id=5)
@@ -325,6 +341,44 @@ def test_dry_run_disable_without_snapshot_is_rejected():
     current = GuildSettings(guild_id=1, dry_run=True, quarantine_role_id=5)
     with pytest.raises(RoleValidationError):
         validate_role_and_channel_fields(None, {"dry_run": False}, current=current)
+
+
+async def test_update_settings_rejects_unauthorized_dry_run_disable(db: Database):
+    """保存トランザクション内の最新状態で認可する（読込と保存の間の変化でも抜けない）。"""
+    await guild_settings.update_settings(db, 1, quarantine_role_id=5)
+    with pytest.raises(ValueError, match="Administrator"):
+        await guild_settings.update_settings(db, 1, dry_run=False)
+    assert (await guild_settings.get_settings(db, 1)).dry_run is True
+
+
+async def test_update_settings_dry_run_disable_revalidates_quarantine_role(db: Database):
+    from services import bot_bridge
+
+    await guild_settings.update_settings(db, 1, quarantine_role_id=5)
+    bot_bridge.set_snapshot(
+        {
+            "guilds": [
+                {
+                    "id": 1,
+                    "bot_top_role_position": 50,
+                    "channels": [{"id": 555, "name": "mod-log", "type": "text"}],
+                    "roles": [_role(5), _role(6, overwrites={777: {"allow": VIEW_CHANNEL, "private": True}})],
+                }
+            ]
+        }
+    )
+    updated = await guild_settings.update_settings(db, 1, dry_run=False, dry_run_disable_authorized=True)
+    assert updated.dry_run is False
+
+    await guild_settings.update_settings(db, 1, dry_run=True, quarantine_role_id=6)
+    with pytest.raises(RoleValidationError, match="非公開チャンネル"):
+        await guild_settings.update_settings(db, 1, dry_run=False, dry_run_disable_authorized=True)
+    assert (await guild_settings.get_settings(db, 1)).dry_run is True
+
+
+async def test_update_settings_dry_run_disable_without_quarantine_needs_no_admin(db: Database):
+    updated = await guild_settings.update_settings(db, 1, dry_run=False)
+    assert updated.dry_run is False
 
 
 # --------------------------------------------------------------------------- #

@@ -324,10 +324,12 @@ async def apply_guild_settings(
     payload: dict[str, Any],
     *,
     audit: dict[str, Any] | None = None,
+    dry_run_disable_authorized: bool = False,
 ) -> guild_settings.GuildSettings:
     """設定画面・API の入力から `guild_settings.update_settings` を呼ぶ（検証込み）。
 
     数値の上書きは部分更新として既存値に重ね、監査行は同じトランザクションで記録する。
+    `dry_run_disable_authorized` は実行者が管理者と確認済みかを伝える（保存トランザクション内で再確認）。
     """
     fields: dict[str, Any] = {}
     if "preset" in payload:
@@ -336,13 +338,12 @@ async def apply_guild_settings(
             raise ValueError("プリセットは relaxed / standard / strict のいずれかを指定してください。")
         fields["preset"] = preset
     if "dry_run" in payload:
-        value = payload.get("dry_run")
-        fields["dry_run"] = value in (True, 1, "1", "true", "on", "yes")
+        # 認可判定と同じ正規化を使う（`"TRUE"` を認可側だけ ON と読ませない）。
+        fields["dry_run"] = role_validation.flag_enabled(payload.get("dry_run"))
     if "log_channel_id" in payload:
         fields["log_channel_id"] = _require_int(payload.get("log_channel_id"), field_name="ログチャンネル")
     if "ephemeral_public_commands" in payload:
-        value = payload.get("ephemeral_public_commands")
-        fields["ephemeral_public_commands"] = value in (True, 1, "1", "true", "on", "yes")
+        fields["ephemeral_public_commands"] = role_validation.flag_enabled(payload.get("ephemeral_public_commands"))
     if "quarantine_role_id" in payload:
         fields["quarantine_role_id"] = _require_int(payload.get("quarantine_role_id"), field_name="隔離ロール")
     if "admin_role_ids" in payload:
@@ -355,7 +356,14 @@ async def apply_guild_settings(
         raise ValueError("変更する項目を指定してください。")
     current = await guild_settings.get_settings(db, guild_id)
     role_validation.validate_role_and_channel_fields(bot_bridge.find_guild(guild_id), fields, current=current)
-    return await guild_settings.update_settings(db, guild_id, merge_overrides_flag=True, audit=audit, **fields)
+    return await guild_settings.update_settings(
+        db,
+        guild_id,
+        merge_overrides_flag=True,
+        audit=audit,
+        dry_run_disable_authorized=dry_run_disable_authorized,
+        **fields,
+    )
 
 
 def create_app(
@@ -1007,6 +1015,9 @@ def create_app(
         check_csrf(request, session, payload)
         database = db(request)
         current = await guild_settings.get_settings(database, guild_id)
+        # ドライラン OFF（隔離の実発動）を含め、付与系の設定はここで認可する。
+        # 保存トランザクション内でも同じ状態で再確認する（下の dry_run_disable_authorized）。
+        can_assign = role_validation.can_assign_role_hierarchy(guild, dev=session.dev)
         if role_settings_changed(current, payload) and not role_validation.can_change_role_settings(
             guild, dev=session.dev
         ):
@@ -1014,18 +1025,14 @@ def create_app(
                 f"/guilds/{guild_id}/settings?error={quote('ロールの設定変更には管理者、または「サーバー管理」と「ロールの管理」の両方の権限が必要です。')}",
                 status_code=302,
             )
-        if quarantine_changed(current, payload) and not role_validation.can_assign_role_hierarchy(
-            guild, dev=session.dev
-        ):
+        if quarantine_changed(current, payload) and not can_assign:
             # 隔離ロールは実際に対象者へ付与する。低位の権限保持者が指定すると
             # 自分より上のロール・非公開チャンネル閲覧ロールを隔離という形で配れてしまう。
             return RedirectResponse(
                 f"/guilds/{guild_id}/settings?error={quote('隔離ロールの変更は管理者（Administrator）だけが行えます。')}",
                 status_code=302,
             )
-        if role_validation.dry_run_disable_needs_admin(
-            current, payload
-        ) and not role_validation.can_assign_role_hierarchy(guild, dev=session.dev):
+        if role_validation.dry_run_disable_needs_admin(current, payload) and not can_assign:
             # 隔離ロールは未変更でも、ドライランを OFF にすると隔離が実際に動き出す。
             return RedirectResponse(
                 f"/guilds/{guild_id}/settings?error={quote('お試し監視（ドライラン）を OFF にするには管理者（Administrator）だけが行えます。')}",
@@ -1036,6 +1043,7 @@ def create_app(
                 database,
                 guild_id,
                 payload,
+                dry_run_disable_authorized=can_assign,
                 audit={
                     "actor": session.name,
                     "action": "settings.update",
@@ -1333,6 +1341,9 @@ def create_app(
                 raise HTTPException(status_code=400, detail=f"{key} は配列で指定してください。")
         database = db(request)
         current = await guild_settings.get_settings(database, guild_id)
+        # ドライラン OFF（隔離の実発動）を含め、付与系の設定はここで認可する。
+        # 保存トランザクション内でも同じ状態で再確認する（下の dry_run_disable_authorized）。
+        can_assign = role_validation.can_assign_role_hierarchy(guild, dev=session.dev)
         if role_settings_changed(current, payload) and not role_validation.can_change_role_settings(
             guild, dev=session.dev
         ):
@@ -1340,16 +1351,12 @@ def create_app(
                 status_code=403,
                 detail="ロールの設定変更には管理者、または「サーバー管理」と「ロールの管理」の両方の権限が必要です。",
             )
-        if quarantine_changed(current, payload) and not role_validation.can_assign_role_hierarchy(
-            guild, dev=session.dev
-        ):
+        if quarantine_changed(current, payload) and not can_assign:
             raise HTTPException(
                 status_code=403,
                 detail="隔離ロールの変更は管理者（Administrator）だけが行えます。",
             )
-        if role_validation.dry_run_disable_needs_admin(
-            current, payload
-        ) and not role_validation.can_assign_role_hierarchy(guild, dev=session.dev):
+        if role_validation.dry_run_disable_needs_admin(current, payload) and not can_assign:
             raise HTTPException(
                 status_code=403,
                 detail="お試し監視（ドライラン）を OFF にするには管理者（Administrator）だけが行えます。",
@@ -1359,6 +1366,7 @@ def create_app(
                 database,
                 guild_id,
                 payload,
+                dry_run_disable_authorized=can_assign,
                 audit={
                     "actor": session.name,
                     "action": "settings.update",

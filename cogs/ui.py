@@ -157,6 +157,12 @@ def role_is_dangerous(role: discord.Role) -> bool:
     return bool(dangerous_role_permissions(role))
 
 
+def _overwrite_values(overwrite: discord.PermissionOverwrite) -> tuple[int, int]:
+    """`PermissionOverwrite.pair()` の `Permissions` をビット列の整数に直す。"""
+    allow, deny = overwrite.pair()
+    return int(allow.value), int(deny.value)
+
+
 def channel_overwrite_entries(guild: discord.Guild) -> dict[int, dict[int, tuple[int, bool]]]:
     """ロールごとの「チャンネル権限の上書き」を返す（カテゴリの上書きを合成済み）。
 
@@ -175,15 +181,13 @@ def channel_overwrite_entries(guild: discord.Guild) -> dict[int, dict[int, tuple
         if isinstance(channel, discord.CategoryChannel):
             continue
         category = getattr(channel, "category", None)
-        # @everyone が見られるか（カテゴリ → チャンネル個別の順で上書き、個別が優先）。
-        view = base_view
-        for source in (category, channel):
-            if source is None:
-                continue
-            value = source.overwrites_for(default_role).view_channel
-            if isinstance(value, bool):
-                view = value
-        private = not view
+        # @everyone が見られるか。discord.py と同じく、まずギルド既定とチャンネル自身の
+        # 上書きで判定し、カテゴリが明示的に拒否していれば（同期していない子チャンネルでも）
+        # 非公開として扱う。権限の合成で「見える」と誤判定しない。
+        channel_view = channel.overwrites_for(default_role).view_channel
+        category_view = category.overwrites_for(default_role).view_channel if category is not None else None
+        view = channel_view if isinstance(channel_view, bool) else base_view
+        private = not view or (channel_view is None and category_view is False)
         roles = {
             target.id: target
             for source in (category, channel)
@@ -192,8 +196,8 @@ def channel_overwrite_entries(guild: discord.Guild) -> dict[int, dict[int, tuple
             if isinstance(target, discord.Role)
         }
         for role_id, role in roles.items():
-            category_pair = category.overwrites_for(role).pair() if category is not None else None
-            allow = role_validation.merge_channel_allow(category_pair, channel.overwrites_for(role).pair())
+            category_pair = _overwrite_values(category.overwrites_for(role)) if category is not None else None
+            allow = role_validation.merge_channel_allow(category_pair, _overwrite_values(channel.overwrites_for(role)))
             if allow:
                 entries.setdefault(role_id, {})[channel.id] = (allow, private)
     return entries

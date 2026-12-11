@@ -311,8 +311,12 @@ def _unchanged(fields: dict[str, Any], current: Any, keys: frozenset[str]) -> di
     return {key: value for key, value in fields.items() if key in keys and getattr(current, key, None) != value}
 
 
-def _flag_enabled(value: Any) -> bool:
-    """フォーム（文字列）・JSON（真偽値）のどちらでも「ON」を判定する。"""
+def flag_enabled(value: Any) -> bool:
+    """フォーム（文字列）・JSON（真偽値）のどちらでも「ON」を判定する。
+
+    認可（管理者限定か）と保存（実際に保存する値）で同じ判定を使わないと、
+    `"TRUE"` のような値を認可側だけ ON・保存側 OFF と読めてしまうため公開している。
+    """
     if isinstance(value, str):
         value = value.strip().lower()
     return value in (True, 1, "1", "true", "on", "yes")
@@ -339,7 +343,7 @@ def dry_run_disable_needs_admin(current: Any, fields: dict[str, Any]) -> bool:
     これまでの「変更されたロールだけ検証する」判定を素通りしてしまう。隔離が実際に
     動き出すこの切替は、既存の隔離ロールがある場合に限り `ADMINISTRATOR` を要求する。
     """
-    if "dry_run" not in fields or _flag_enabled(fields.get("dry_run")):
+    if "dry_run" not in fields or flag_enabled(fields.get("dry_run")):
         return False
     if current is None or not getattr(current, "dry_run", False):
         return False
@@ -358,25 +362,35 @@ def _channel_names(snapshot: dict[str, Any] | None) -> dict[int, str]:
     return names
 
 
-def _validate_dry_run_disable(
+def validate_dry_run_release(
     snapshot: dict[str, Any] | None,
-    fields: dict[str, Any],
-    current: Any,
+    quarantine_role_id: int,
+    *,
+    admin_role_ids: list[int] | tuple[int, ...] = (),
+    exempt_role_ids: list[int] | tuple[int, ...] = (),
 ) -> None:
-    """ドライラン解除時に、設定済みの隔離ロールをあらためて検証する（未変更でも通す）。"""
+    """ドライラン解除（隔離の実発動）直前に、設定済みの隔離ロールを再検証する。
+
+    `quarantine_role_id` を変えないまま `dry_run` を OFF にすると、ロールが未変更のため
+    これまでの「変わった値だけ検証する」判定を素通りする。危険な権限・チャンネル上書き・
+    Bot 階層・管理者/除外ロールとの重なりを本番と同じ基準で確認する。
+
+    Web の保存前検証と、`services/guild_settings.update_settings()` の書き込みトランザクション
+    内（保存直前の最新状態）の両方から呼び、認可判定と保存の間に設定が変わっても抜けないようにする。
+    """
     roles, bot_top = snapshot_roles(snapshot)
     if snapshot is None or roles is None:
         raise RoleValidationError(
             "Bot がこのサーバーに参加していないため、本番（隔離の実発動）へ切り替える前の隔離ロールを検証できません。"
         )
     try:
-        quarantine_id = int(fields.get("quarantine_role_id", current.quarantine_role_id))
+        role_id = int(quarantine_role_id)
     except (TypeError, ValueError):
         raise RoleValidationError("隔離ロールの ID を確認できないため、本番へ切り替えられません。") from None
-    role = roles.get(quarantine_id)
+    role = roles.get(role_id)
     if role is None:
         raise RoleValidationError(
-            f"隔離ロール `{quarantine_id}` はこのサーバーに存在しません。隔離ロールを選び直してから本番へ切り替えてください。"
+            f"隔離ロール `{role_id}` はこのサーバーに存在しません。隔離ロールを選び直してから本番へ切り替えてください。"
         )
     if problem := _role_problem(
         role,
@@ -387,14 +401,31 @@ def _validate_dry_run_disable(
     ):
         raise RoleValidationError(f"本番（お試し監視 OFF）に切り替える前に隔離ロールを確認してください。\n{problem}")
     groups = {
-        "admin_role_ids": list(fields.get("admin_role_ids", current.admin_role_ids)),
-        "exempt_role_ids": list(fields.get("exempt_role_ids", current.exempt_role_ids)),
-        "quarantine_role_id": [quarantine_id],
+        "admin_role_ids": list(admin_role_ids),
+        "exempt_role_ids": list(exempt_role_ids),
+        "quarantine_role_id": [role_id],
     }
     if problem := overlap_problem(groups):
         raise RoleValidationError(
             f"本番（お試し監視 OFF）に切り替える前に隔離ロールの重なりを確認してください。\n{problem}"
         )
+
+
+def _validate_dry_run_disable(
+    snapshot: dict[str, Any] | None,
+    fields: dict[str, Any],
+    current: Any,
+) -> None:
+    """ドライラン解除時に、設定済みの隔離ロールをあらためて検証する（未変更でも通す）。"""
+    quarantine_raw = fields.get("quarantine_role_id", current.quarantine_role_id)
+    admin_ids = fields.get("admin_role_ids", current.admin_role_ids)
+    exempt_ids = fields.get("exempt_role_ids", current.exempt_role_ids)
+    validate_dry_run_release(
+        snapshot,
+        quarantine_raw,
+        admin_role_ids=list(admin_ids or []),
+        exempt_role_ids=list(exempt_ids or []),
+    )
 
 
 def validate_role_and_channel_fields(

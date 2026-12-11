@@ -305,9 +305,15 @@ def _dry_run_disable_problem(
         return f"隔離ロール `{quarantine_id}` が見つかりません。隔離ロールを選び直してください。"
     if reason := role_assign_problem(guild, role, actor=actor, allow_dangerous=False):
         return f"本番（お試し監視 OFF）に切り替える前に隔離ロールを確認してください。\n{role.mention}: {reason}"
+
+    def _draft_ids(key: str) -> list[int]:
+        """下書きに無い項目だけ保存済みを使う（明示的な空配列は空のまま扱う）。"""
+        value = draft.get(key, getattr(current, key))
+        return list(value or [])
+
     groups = {
-        "admin_role_ids": list(draft.get("admin_role_ids") or current.admin_role_ids),
-        "exempt_role_ids": list(draft.get("exempt_role_ids") or current.exempt_role_ids),
+        "admin_role_ids": _draft_ids("admin_role_ids"),
+        "exempt_role_ids": _draft_ids("exempt_role_ids"),
         "quarantine_role_id": [int(quarantine_id)],
     }
     if problem := overlap_problem(groups):
@@ -315,10 +321,13 @@ def _dry_run_disable_problem(
     return None
 
 
-async def _apply_draft(bot: DiscordBot, guild_id: int, draft: dict[str, Any]) -> GuildSettings:
+async def _apply_draft(
+    bot: DiscordBot, guild_id: int, draft: dict[str, Any], *, actor_is_admin: bool = False
+) -> GuildSettings:
     """下書きのうち、現在の設定から変わった項目だけを保存する。
 
     下書きに含まれる未変更の値で最新設定を上書きしない（他の操作の変更を守る）。
+    `actor_is_admin` はドライラン解除の認可（実行者の管理者確認）を保存層へ伝える。
     """
     current = await get_settings(bot.db, guild_id)
     changes: dict[str, Any] = {}
@@ -336,7 +345,7 @@ async def _apply_draft(bot: DiscordBot, guild_id: int, draft: dict[str, Any]) ->
         changes["quarantine_role_id"] = draft["quarantine_role_id"]
     if not changes:
         return current
-    return await update_settings(bot.db, guild_id, **changes)
+    return await update_settings(bot.db, guild_id, dry_run_disable_authorized=actor_is_admin, **changes)
 
 
 async def _show_dashboard(interaction: discord.Interaction, bot: DiscordBot, session) -> None:
@@ -350,7 +359,9 @@ async def _show_dashboard(interaction: discord.Interaction, bot: DiscordBot, ses
     try:
         # ロールパネル・自動付与との重なり（サービス層の検査）でも保存を止め、
         # 下書きを残したまま理由を返す（修正してやり直せる）。
-        settings = await _apply_draft(bot, interaction.guild.id, draft)
+        settings = await _apply_draft(
+            bot, interaction.guild.id, draft, actor_is_admin=member_has_permission(interaction.user, "administrator")
+        )
     except ValueError as error:
         await interaction.response.send_message(embed=error_embed("保存できません", str(error)), ephemeral=True)
         return
@@ -412,20 +423,9 @@ class Step1View(discord.ui.View):
         if session is None:
             return
         new_value = not bool(session.draft.get("dry_run", tuning.DEFAULT_DRY_RUN))
-        if new_value is False:
-            # 隔離ロールが設定されている場合、隔離を実発動する切替は管理者だけに許す（保存時にも再検証）。
-            current = await get_settings(self.bot.db, interaction.guild.id)
-            quarantine_id = session.draft.get("quarantine_role_id") or current.quarantine_role_id
-            if quarantine_id and not member_has_permission(interaction.user, "administrator"):
-                await interaction.response.send_message(
-                    embed=error_embed(
-                        "本番に切り替えられません",
-                        "隔離ロールが設定されているため、お試し監視を OFF にするには"
-                        "管理者（Administrator）権限が必要です。",
-                    ),
-                    ephemeral=True,
-                )
-                return
+        # トグル時の早すぎる拒否はしない（同じ操作で隔離ロールを外す場合もあるため）。
+        # 管理者限定と隔離ロールの再検証は、保存時の `_dry_run_disable_problem` と
+        # `update_settings` のトランザクション内で行う。
         session = await setup_sessions.update(self.bot.db, session.message_id, draft={"dry_run": new_value})
         draft = session.draft if session else {}
         await interaction.response.edit_message(
@@ -804,7 +804,12 @@ class Step4View(discord.ui.View):
             await interaction.response.send_message(embed=error_embed("保存できません", problem), ephemeral=True)
             return
         try:
-            settings = await _apply_draft(self.bot, interaction.guild.id, draft)
+            settings = await _apply_draft(
+                self.bot,
+                interaction.guild.id,
+                draft,
+                actor_is_admin=member_has_permission(interaction.user, "administrator"),
+            )
         except ValueError as error:
             await interaction.response.send_message(embed=error_embed("保存できません", str(error)), ephemeral=True)
             return
