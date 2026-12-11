@@ -48,6 +48,8 @@ DEFAULT_MAX_CONCURRENCY: Final[int] = 2
 DEFAULT_BREAKER_FAILURES: Final[int] = 3
 DEFAULT_BREAKER_COOLDOWN_SECONDS: Final[float] = 120.0
 RESERVATION_TTL_SECONDS: Final[int] = 300
+# 同時実行枠を待つ上限（秒）。待ち過ぎて予約を期限切れにしない。
+SEMAPHORE_WAIT_SECONDS: Final[float] = 5.0
 PROMPT_VERSION: Final[str] = "ai-moderation-v1"
 SEVERITY_LEVELS: Final[int] = 10
 
@@ -78,11 +80,17 @@ _GUARD: Final[str] = (
 )
 
 _MENTION_ROLE: Final[re.Pattern[str]] = re.compile(r"<@&\d+>")
+_MENTION_CHANNEL: Final[re.Pattern[str]] = re.compile(r"<#\d+>")
 _MENTION_USER: Final[re.Pattern[str]] = re.compile(r"<@!?\d+>")
 _CUSTOM_EMOJI: Final[re.Pattern[str]] = re.compile(r"<a?:[A-Za-z0-9_]+:\d+>")
 _URL: Final[re.Pattern[str]] = re.compile(r"https?://[^\s<>]+", re.IGNORECASE)
 _EMAIL: Final[re.Pattern[str]] = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
-_PHONE: Final[re.Pattern[str]] = re.compile(r"(?<!\d)(?:\+?\d{1,2}[-\s]?)?0\d{1,4}[-\s]?\d{1,4}[-\s]?\d{3,4}(?!\d)")
+# 国内形式（090-1234-5678 / 09012345678）と国番号付き（+81 90-1234-5678、先頭 0 なし）の両方。
+_PHONE: Final[re.Pattern[str]] = re.compile(
+    r"(?<!\d)(?:\+81[-\s]?0?\d{1,4}[-\s]?\d{1,4}[-\s]?\d{3,4}"
+    r"|\+\d{1,3}[-\s]?\d{1,4}[-\s]?\d{3,4}[-\s]?\d{3,4}"
+    r"|0\d{1,4}[-\s]?\d{1,4}[-\s]?\d{3,4})(?!\d)"
+)
 _WHITESPACE: Final[re.Pattern[str]] = re.compile(r"\s+")
 # 文字として数えないもの（絵文字・記号・空白）だけで構成された投稿を足切りするため。
 _NOT_SUBSTANTIVE: Final[re.Pattern[str]] = re.compile(r"[\s\W_]+", re.UNICODE)
@@ -221,28 +229,42 @@ def estimate_input_tokens(text: str) -> int:
 # 本文の正規化・マスク・圧縮
 # --------------------------------------------------------------------------- #
 def normalize_text(text: str, *, max_chars: int = DEFAULT_MAX_INPUT_CHARS) -> str:
-    """外部へ送る本文を作る（ID を落とし、メール・電話番号を伏せ、長文は先頭＋末尾に切る）。"""
+    """外部へ送る本文を作る（ID を落とし、メール・電話番号を伏せ、長文は先頭＋末尾に切る）。
+
+    正規表現は本文全体に走るため、まず生の本文を先頭＋末尾に絞ってから処理する
+    （長文 1 件でイベントループを止めない。結果の長さは `max_chars` 以内）。
+    """
     value = text or ""
-    # ロール→ユーザーの順（`<@&123>` がユーザー扱いにならないように）。
+    raw_limit = max_chars * 3
+    if len(value) > raw_limit:
+        head = raw_limit * 2 // 3
+        tail = raw_limit - head
+        value = f"{value[:head]} … {value[-tail:]}"
+    # ロール→チャンネル→ユーザーの順（`<@&123>` をユーザー扱いしない）。
     value = _MENTION_ROLE.sub("@role", value)
+    value = _MENTION_CHANNEL.sub("#channel", value)
     value = _MENTION_USER.sub("@user", value)
     value = _CUSTOM_EMOJI.sub(":emoji:", value)
     value = _URL.sub(lambda match: _url_placeholder(match.group(0)), value)
-    value = _EMAIL.sub("[email]", value)
+    # メールアドレスが無い本文（大多数）では正規表現を走らせない。
+    if "@" in value:
+        value = _EMAIL.sub("[email]", value)
     value = _PHONE.sub("[phone]", value)
     value = _WHITESPACE.sub(" ", value).strip()
     if len(value) <= max_chars:
         return value
-    head = max_chars * 2 // 3
-    tail = max_chars - head
-    return f"{value[:head]} … {value[-tail:]}"
+    separator = " … "
+    budget = max_chars - len(separator)
+    head = budget * 2 // 3
+    tail = budget - head
+    return f"{value[:head]}{separator}{value[-tail:]}" if tail > 0 else value[:max_chars]
 
 
 def _url_placeholder(url: str) -> str:
-    """長い URL はドメインだけ残す（パスやクエリに個人情報が入ることがある）。"""
-    match = re.match(r"https?://([^/?#\s]+)", url, re.IGNORECASE)
-    host = match.group(1) if match else "unknown"
-    return f"[url:{host[:64]}]"
+    """長い URL はホスト名だけ残す（ユーザー情報・パス・クエリに個人情報が入り得る）。"""
+    match = re.match(r"https?://(?:[^/@\s]*@)?([^/?#\s:@]+)", url, re.IGNORECASE)
+    host = match.group(1) if match else ""
+    return f"[url:{host[:64]}]" if host else "[url]"
 
 
 def is_link_only(text: str) -> bool:
@@ -357,6 +379,8 @@ def parse_answer(payload: Any, *, model: str) -> Judgment:
         for name, value in probabilities.items():
             if name not in CATEGORIES or not _probability_check(value):
                 raise JevInvalidResponse("probabilities に不正な値があります。")
+            if not 0.0 <= float(value) <= 1.0:
+                raise JevInvalidResponse("probabilities が 0〜1 の範囲外です。")
 
     score = severity_answer.get("score")
     if not _probability_check(score) or not 0.0 <= float(score) <= SEVERITY_LEVELS - 1:
@@ -482,6 +506,7 @@ async def _settle_with_conn(
     usd: float,
     status: str,
     now: datetime,
+    budget_usd: float | None = None,
 ) -> bool:
     """未精算の仮予約だけを精算する（条件付き UPDATE で二重計上を防ぐ）。"""
     cursor = await conn.execute(
@@ -505,6 +530,15 @@ async def _settle_with_conn(
         """,
         (cycle, int(tokens), float(usd), now.isoformat()),
     )
+    if budget_usd is not None:
+        # 確定額が上限に達したときだけサイクルを停止する（仮予約の段階では止めない）。
+        await conn.execute(
+            """
+            UPDATE ai_usage_cycles SET stopped_at = COALESCE(stopped_at, ?)
+             WHERE cycle_key = ? AND estimated_usd >= ?
+            """,
+            (now.isoformat(), cycle, float(budget_usd)),
+        )
     return True
 
 
@@ -541,6 +575,7 @@ async def reserve(
                 usd=float(row["reserved_usd"]),
                 status="settled_timeout",
                 now=moment,
+                budget_usd=config.monthly_budget_usd,
             )
 
         cursor = await conn.execute(
@@ -559,19 +594,24 @@ async def reserve(
         reserved_row = await cursor.fetchone()
         await cursor.close()
         reserved_total = float(reserved_row["total"]) if reserved_row is not None else 0.0
-        if spent + reserved_total + estimated_usd > config.monthly_budget_usd + 1e-9:
+        if spent >= config.monthly_budget_usd - 1e-9:
+            # 確定額が上限に達している → このサイクルは停止（次サイクルまでローカル判定のみ）。
             await conn.execute(
                 """
-                INSERT INTO ai_usage_cycles (cycle_key, input_tokens, estimated_usd, stopped_at, updated_at)
-                VALUES (?, 0, 0, ?, ?)
-                ON CONFLICT(cycle_key) DO UPDATE SET stopped_at = excluded.stopped_at, updated_at = excluded.updated_at
+                UPDATE ai_usage_cycles SET stopped_at = COALESCE(stopped_at, ?), updated_at = ?
+                 WHERE cycle_key = ?
                 """,
-                (cycle, moment.isoformat(), moment.isoformat()),
+                (moment.isoformat(), moment.isoformat(), cycle),
             )
             logger.warning(
-                "AI モデレーションの月次予算（$%.2f）に到達したため、このサイクルは停止します",
+                "AI モデレーションの月次予算（$%.2f）に達したため、このサイクルは停止します",
                 config.monthly_budget_usd,
             )
+            return None
+        if spent + reserved_total + estimated_usd > config.monthly_budget_usd + 1e-9:
+            # 通信中の仮予約で枠が埋まっているだけ。停止扱いにはせず、今回の呼び出しだけ見送る
+            # （1 件目が実測で安く精算されれば、次の呼び出しは再び上限内に収まる）。
+            logger.info("AI 予算の空き枠が足りないため、この呼び出しは見送ります")
             return None
         reservation_id = uuid.uuid4().hex
         await conn.execute(
@@ -626,6 +666,7 @@ async def settle(
             usd=usd,
             status=status,
             now=moment,
+            budget_usd=config.monthly_budget_usd,
         )
     if not charged:
         logger.warning("仮予約 %s は既に精算済みのため、二重計上しません", reservation.reservation_id)
@@ -656,6 +697,7 @@ async def recover_open_reservations(db: Database, *, now: datetime | None = None
                 usd=float(row["reserved_usd"]),
                 status="recovered",
                 now=moment,
+                budget_usd=None,
             ):
                 recovered += 1
     if recovered:
@@ -664,28 +706,30 @@ async def recover_open_reservations(db: Database, *, now: datetime | None = None
 
 
 async def get_usage(db: Database, *, cycle: str, config: AiConfig) -> CycleUsage:
+    # 1 文で取得する（確定額と仮予約額を同じ読み取りスナップショットから返す）。
     cursor = await db.conn.execute(
-        "SELECT input_tokens, estimated_usd, stopped_at FROM ai_usage_cycles WHERE cycle_key = ?", (cycle,)
+        """
+        SELECT
+            (SELECT input_tokens FROM ai_usage_cycles WHERE cycle_key = ?) AS input_tokens,
+            (SELECT estimated_usd FROM ai_usage_cycles WHERE cycle_key = ?) AS estimated_usd,
+            (SELECT stopped_at FROM ai_usage_cycles WHERE cycle_key = ?) AS stopped_at,
+            (SELECT COALESCE(SUM(reserved_usd), 0) FROM ai_reservations
+              WHERE cycle_key = ? AND status = 'reserved') AS reserved_usd,
+            (SELECT COUNT(*) FROM ai_reservations
+              WHERE cycle_key = ? AND status = 'reserved') AS calls
+        """,
+        (cycle, cycle, cycle, cycle, cycle),
     )
     row = await cursor.fetchone()
     await cursor.close()
-    cursor = await db.conn.execute(
-        """
-        SELECT COALESCE(SUM(reserved_usd), 0) AS total, COUNT(*) AS calls
-          FROM ai_reservations WHERE cycle_key = ? AND status = 'reserved'
-        """,
-        (cycle,),
-    )
-    reserved_row = await cursor.fetchone()
-    await cursor.close()
     return CycleUsage(
         cycle_key=cycle,
-        input_tokens=int(row["input_tokens"]) if row is not None else 0,
-        estimated_usd=float(row["estimated_usd"]) if row is not None else 0.0,
-        reserved_usd=float(reserved_row["total"]) if reserved_row is not None else 0.0,
+        input_tokens=int(row["input_tokens"]) if row and row["input_tokens"] is not None else 0,
+        estimated_usd=float(row["estimated_usd"]) if row and row["estimated_usd"] is not None else 0.0,
+        reserved_usd=float(row["reserved_usd"]) if row and row["reserved_usd"] is not None else 0.0,
         budget_usd=config.monthly_budget_usd,
-        stopped=bool(row is not None and row["stopped_at"]),
-        calls=int(reserved_row["calls"]) if reserved_row is not None else 0,
+        stopped=bool(row and row["stopped_at"]),
+        calls=int(row["calls"]) if row and row["calls"] is not None else 0,
     )
 
 
@@ -715,44 +759,72 @@ class GuildRateLimiter:
 
 
 class CircuitBreaker:
-    """連続エラーで一定時間 AI 呼び出しを止める。"""
+    """連続エラーで一定時間 AI 呼び出しを止める（半開時は 1 件だけ試験する）。"""
 
     def __init__(self, threshold: int, cooldown_seconds: float) -> None:
         self.threshold = max(1, int(threshold))
         self.cooldown = max(1.0, float(cooldown_seconds))
         self._failures = 0
         self._opened_at: float | None = None
+        # 冷却後に許可した試験呼び出しが進行中か（同時に 2 件以上試さない）。
+        self._probe_in_flight = False
 
     @property
     def failures(self) -> int:
         return self._failures
 
+    @property
+    def open(self) -> bool:
+        return self._opened_at is not None
+
+    def _moment(self, now: float | None) -> float:
+        return time.monotonic() if now is None else now
+
     def available(self, *, now: float | None = None) -> bool:
+        """送信してよい状態か（試験呼び出しの権利は消費しない）。"""
         if self._opened_at is None:
             return True
-        moment = time.monotonic() if now is None else now
-        if moment - self._opened_at >= self.cooldown:
-            # 冷却が終わったら半開状態として 1 回だけ試す。
-            self._opened_at = None
-            self._failures = 0
+        return self._moment(now) - self._opened_at >= self.cooldown and not self._probe_in_flight
+
+    def allow_call(self, *, now: float | None = None) -> bool:
+        """送信直前に呼ぶ。半開状態なら試験呼び出しの権利を 1 件だけ与える。"""
+        if self._opened_at is None:
             return True
-        return False
+        if self._moment(now) - self._opened_at < self.cooldown or self._probe_in_flight:
+            return False
+        self._probe_in_flight = True
+        return True
+
+    def release_probe(self) -> None:
+        """試験の権利を返上する（送信せずに終わったとき）。"""
+        self._probe_in_flight = False
 
     def record_success(self) -> None:
+        if self._opened_at is not None and not self._probe_in_flight:
+            # 停止より前に送信した呼び出しの成功で、新しい停止状態を解除しない。
+            return
         self._failures = 0
         self._opened_at = None
+        self._probe_in_flight = False
 
     def record_failure(self, *, now: float | None = None) -> None:
+        if self._opened_at is not None and not self._probe_in_flight:
+            # 既に停止中なら、古い呼び出しの失敗で冷却を延長しない。
+            return
         self._failures += 1
-        if self._failures >= self.threshold and self._opened_at is None:
-            self._opened_at = time.monotonic() if now is None else now
+        if self._probe_in_flight or self._failures >= self.threshold:
+            self._opened_at = self._moment(now)
+            self._probe_in_flight = False
             logger.warning(
-                "Jev API の連続エラーが %d 回に達したため、%.0f 秒間 AI 判定を停止します", self._failures, self.cooldown
+                "Jev API の連続エラーが %d 回に達したため、%.0f 秒間 AI 判定を停止します",
+                self._failures,
+                self.cooldown,
             )
 
     def reset(self) -> None:
         self._failures = 0
         self._opened_at = None
+        self._probe_in_flight = False
 
 
 class VerdictCache:
@@ -869,9 +941,22 @@ class AiModerator:
         return self.enabled and bool(settings.ai_moderation_enabled)
 
     async def startup_recovery(self) -> int:
-        if not self.enabled:
-            return 0
+        """未精算の仮予約を回収する（API キーが外れていても回収は行う）。"""
         return await recover_open_reservations(self.db)
+
+    async def _safe_settle(
+        self,
+        reservation: Reservation,
+        *,
+        actual_tokens: int | None,
+        now: datetime,
+    ) -> float:
+        """精算の失敗で判定結果・ブレーカーの記録を失わない（未精算は起動時に回収される）。"""
+        try:
+            return await settle(self.db, reservation, actual_tokens=actual_tokens, config=self.config, now=now)
+        except Exception:
+            logger.warning("AI 利用額の精算に失敗しました（起動時に回収します）", exc_info=True)
+            return 0.0
 
     async def usage(self) -> CycleUsage:
         return await get_usage(self.db, cycle=cycle_key(reset_day=self.config.cycle_reset_day), config=self.config)
@@ -904,38 +989,52 @@ class AiModerator:
         moment = now or datetime.now(UTC)
         cycle = cycle_key(moment, reset_day=self.config.cycle_reset_day)
         estimated_tokens = estimate_input_tokens(normalized)
-        reservation = await reserve(
-            self.db,
-            cycle=cycle,
-            estimated_tokens=estimated_tokens,
-            config=self.config,
-            now=moment,
-            guild_id=guild_id,
-        )
-        if reservation is None:
-            return AiOutcome(status="budget_exhausted", reason="budget")
 
-        payload = build_payload(normalized, self.config)
-        started = time.monotonic()
+        # 同時実行枠を先に確保する（予約の期限切れより前に枠を待ち終える。待ち時間にも上限）。
         try:
-            async with self._semaphore:
-                raw = await asyncio.wait_for(self.client.send(payload), timeout=self.config.timeout_seconds)
-            judgment = parse_answer(raw, model=self.config.model)
-        except (JevError, TimeoutError):
-            # 課金済みの可能性があるため、見積もり額で安全側に確定計上する。
-            await settle(self.db, reservation, actual_tokens=None, config=self.config, now=moment)
-            self._breaker.record_failure()
-            logger.info("Jev API の判定に失敗したため、ローカル判定のみで続行します guild=%s", guild_id)
-            return AiOutcome(status="error", reason="api_error")
-        except Exception:
-            await settle(self.db, reservation, actual_tokens=None, config=self.config, now=moment)
-            self._breaker.record_failure()
-            logger.warning("Jev API の判定で想定外のエラーが発生しました guild=%s", guild_id)
-            return AiOutcome(status="error", reason="api_error")
+            await asyncio.wait_for(self._semaphore.acquire(), timeout=SEMAPHORE_WAIT_SECONDS)
+        except TimeoutError:
+            return AiOutcome(status="busy", reason="concurrency_limit")
+        try:
+            # 枠を取った直後にブレーカーを確認・試験呼び出しの権利を取る
+            # （待っている間に停止した場合、ここで送らない）。
+            if not self._breaker.allow_call():
+                return AiOutcome(status="circuit_open", reason="circuit_open")
+            reservation = await reserve(
+                self.db,
+                cycle=cycle,
+                estimated_tokens=estimated_tokens,
+                config=self.config,
+                now=moment,
+                guild_id=guild_id,
+            )
+            if reservation is None:
+                self._breaker.release_probe()
+                return AiOutcome(status="budget_exhausted", reason="budget")
 
-        actual_tokens = judgment.input_tokens if judgment.input_tokens > 0 else None
-        await settle(self.db, reservation, actual_tokens=actual_tokens, config=self.config, now=moment)
-        self._breaker.record_success()
+            payload = build_payload(normalized, self.config)
+            started = time.monotonic()
+            try:
+                raw = await asyncio.wait_for(self.client.send(payload), timeout=self.config.timeout_seconds)
+                judgment = parse_answer(raw, model=self.config.model)
+            except (JevError, TimeoutError):
+                # 課金済みの可能性があるため、見積もり額で安全側に確定計上する。
+                # 精算の失敗でブレーカーの記録を失わないよう、先に失敗を数える。
+                self._breaker.record_failure()
+                await self._safe_settle(reservation, actual_tokens=None, now=moment)
+                logger.info("Jev API の判定に失敗したため、ローカル判定のみで続行します guild=%s", guild_id)
+                return AiOutcome(status="error", reason="api_error")
+            except Exception:
+                self._breaker.record_failure()
+                await self._safe_settle(reservation, actual_tokens=None, now=moment)
+                logger.warning("Jev API の判定で想定外のエラーが発生しました guild=%s", guild_id)
+                return AiOutcome(status="error", reason="api_error")
+
+            actual_tokens = judgment.input_tokens if judgment.input_tokens > 0 else None
+            await self._safe_settle(reservation, actual_tokens=actual_tokens, now=moment)
+            self._breaker.record_success()
+        finally:
+            self._semaphore.release()
         latency_ms = int((time.monotonic() - started) * 1000)
         judged = Judgment(
             score=judgment.score,
@@ -949,7 +1048,8 @@ class AiModerator:
         return self._outcome("judged", judged, settings)
 
     def _outcome(self, status: str, judgment: Judgment, settings: GuildSettings) -> AiOutcome:
-        band, heat, action, reason = decide(judgment, settings, min_confidence=self.config.min_confidence)
+        # 確信度の下限はサーバーごとの設定（`/setup`・Web で変更可）を使う。
+        band, heat, action, reason = decide(judgment, settings, min_confidence=settings.ai_min_confidence)
         return AiOutcome(status=status, judgment=judgment, band=band, heat=heat, action=action, reason=reason)
 
     def reset_runtime_state(self) -> None:

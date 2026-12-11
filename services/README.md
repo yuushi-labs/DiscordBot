@@ -69,14 +69,16 @@
 | `services/tools.py` | サイコロ・候補選択・コイントス・Embed 内容の検証 — 純粋関数 | なし | `cogs/tools.py` / Web | Discord 非依存 |
 | `services/info.py` | DB 応答時間・処罰件数の集計・稼働時間の表示 | `punishments`（読取） | `cogs/info.py` / Web | `/ping` `/userinfo` 用 |
 
-## テーブル対応（スキーマ v9・24 テーブル）
+## テーブル対応（スキーマ v11・27 テーブル）
 
 | テーブル | 所有サービス | 用途 |
 | --- | --- | --- |
 | `schema_version` | `services/database.py` | スキーマのバージョン管理 |
 | `guild_settings` | `services/guild_settings.py` | ギルド単位の設定（プリセット・ドライラン・ログ CH・ロール・数値上書き） |
-| `heat_state` | `services/ai_moderation.py` | Jev AI（TypeSafe System One）による悪質度の補助判定。本文の正規化・マスク・圧縮、応答の厳格検証、サイクル（毎月 17 日 00:00 UTC）ごとの予算を仮予約→実精算、ギルド別レート制限・同時実行上限・サーキットブレーカー・短期キャッシュ | `ai_usage_cycles` / `ai_reservations` / `ai_detections` | `cogs/antiraid.py`（`on_message`）/ `cogs/admin.py`（`/ai`）/ `web/` | API キー未設定・ギルド未 opt-in なら何もしない。仮予約は条件付き UPDATE で二重精算を防ぎ、起動時に未精算を回収。処罰の実行可否は Cog 側の独立ルール（AI 単独の Kick/BAN なし） |
-| `services/heat.py` | ユーザーごとの Heat と最終更新時刻 |
+| `heat_state` | `services/heat.py` | ユーザーごとの Heat と最終更新時刻 |
+| `ai_usage_cycles` | `services/ai_moderation.py` | 月次サイクルの確定消費（入力トークン・概算 USD・停止時刻） |
+| `ai_reservations` | `services/ai_moderation.py` | 通信中の仮予約（`reserved` → 条件付き UPDATE で実精算、期限切れ・起動時に回収） |
+| `ai_detections` | `services/ai_moderation.py` | AI 判定の記録（スコア・カテゴリ・確信度・帯・処置・応答モデル・トークン数。本文は保存しない） |
 | `punishments` | `services/moderation.py` | 警告・処罰履歴（`message_id` で確認メッセージと紐づけ） |
 | `detections` | `services/detections.py` | 荒らし検知ログ・誤検知解除（`released_at` / `released_by`） |
 | `setup_sessions` | `services/setup_sessions.py` | `/setup` ウィザードの進行状態 |

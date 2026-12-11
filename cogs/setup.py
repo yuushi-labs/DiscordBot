@@ -26,7 +26,16 @@ from cogs.ui import (
 )
 from services import setup_sessions, tuning
 from services.backup import create_snapshot
-from services.guild_settings import GuildSettings, get_settings, has_settings, update_settings
+from services.guild_settings import (
+    GuildSettings,
+    check_ai_confidence,
+    check_ai_heat,
+    check_ai_threshold,
+    get_settings,
+    has_settings,
+    update_settings,
+    validate_ai_thresholds,
+)
 from services.role_validation import overlap_problem
 
 if TYPE_CHECKING:
@@ -47,6 +56,19 @@ PRESET_SUMMARIES: dict[str, str] = {
 }
 
 STEP_ORDER = ("preset", "log", "roles", "quarantine", "ai")
+
+# AI 設定として下書き・保存の対象になるキー（編集開始時の値との比較に使う）。
+_AI_KEYS = (
+    "ai_moderation_enabled",
+    "ai_dry_run",
+    "ai_excluded_channel_ids",
+    "ai_gray_threshold",
+    "ai_out_threshold",
+    "ai_gray_heat",
+    "ai_out_heat",
+    "ai_out_action",
+    "ai_min_confidence",
+)
 
 _AI_OUT_ACTION_LABELS = {
     "delete": "削除のみ",
@@ -239,6 +261,28 @@ def _draft_from_settings(settings: GuildSettings) -> dict[str, Any]:
     }
 
 
+def _ai_changes(draft: dict[str, Any], current: GuildSettings) -> dict[str, Any]:
+    """下書きの AI 設定のうち「利用者が実際に変えた」項目だけを返す。
+
+    `_ai_base`（編集開始時の値）があればそれを基準にする。ダッシュボードを開いている間に
+    `/ai off` などで別の変更が入っても、触っていない項目を古い値で上書きしない。
+    """
+    base = draft.get("_ai_base")
+    changes: dict[str, Any] = {}
+    for key in _AI_KEYS:
+        if key not in draft:
+            continue
+        value = draft[key]
+        if isinstance(base, dict) and base.get(key) == value:
+            continue
+        if isinstance(getattr(current, key), list):
+            if sorted(value or []) != sorted(getattr(current, key) or []):
+                changes[key] = list(value or [])
+        elif value != getattr(current, key):
+            changes[key] = value
+    return changes
+
+
 async def _load_session(interaction: discord.Interaction, bot: DiscordBot):
     session = await setup_sessions.get(bot.db, interaction.message.id)
     if session is None:
@@ -415,18 +459,8 @@ async def _apply_draft(
         changes["exempt_role_ids"] = list(draft["exempt_role_ids"] or [])
     if "quarantine_role_id" in draft and draft["quarantine_role_id"] != current.quarantine_role_id:
         changes["quarantine_role_id"] = draft["quarantine_role_id"]
-    for key in ("ai_moderation_enabled", "ai_dry_run"):
-        if key in draft and bool(draft[key]) != getattr(current, key):
-            changes[key] = bool(draft[key])
-    if "ai_excluded_channel_ids" in draft and sorted(draft["ai_excluded_channel_ids"] or []) != sorted(
-        current.ai_excluded_channel_ids
-    ):
-        changes["ai_excluded_channel_ids"] = list(draft["ai_excluded_channel_ids"] or [])
-    for key in ("ai_gray_threshold", "ai_out_threshold", "ai_gray_heat", "ai_out_heat", "ai_out_action"):
-        if key in draft and draft[key] != getattr(current, key):
-            changes[key] = draft[key]
-    if "ai_min_confidence" in draft and float(draft["ai_min_confidence"]) != current.ai_min_confidence:
-        changes["ai_min_confidence"] = float(draft["ai_min_confidence"])
+    for key, value in _ai_changes(draft, current).items():
+        changes[key] = bool(value) if key in {"ai_moderation_enabled", "ai_dry_run"} else value
     if not changes:
         return current
     return await update_settings(
@@ -891,8 +925,13 @@ class Step4View(discord.ui.View):
         session = await setup_sessions.update(
             self.bot.db, session.message_id, step="ai", draft={"quarantine_role_id": draft.get("quarantine_role_id")}
         )
-        draft = session.draft if session else draft
-        await interaction.response.edit_message(embed=step5_embed(draft), view=Step5View(self.bot))
+        if session is None:
+            return
+        if session.draft.get("edit_mode"):
+            # ダッシュボードから開いた項目は、これまでどおり保存してダッシュボードへ戻る。
+            await _show_dashboard(interaction, self.bot, session)
+            return
+        await interaction.response.edit_message(embed=step5_embed(session.draft), view=Step5View(self.bot))
 
 
 # --------------------------------------------------------------------------- #
@@ -917,23 +956,14 @@ class AiThresholdsModal(discord.ui.Modal, title="AI モデレーションのし�
         if session is None:
             return
 
-        def _number(raw: discord.ui.TextInput, *, name: str, minimum: float, maximum: float) -> float:
-            try:
-                value = float(str(raw.value).strip())
-            except ValueError as exc:
-                raise ValueError(f"{name}は数値で入力してください。") from exc
-            if not math.isfinite(value) or not minimum <= value <= maximum:
-                raise ValueError(f"{name}は {minimum:g}〜{maximum:g} で入力してください。")
-            return value
-
         try:
-            gray = int(_number(self.gray, name="グレー帯のしきい値", minimum=1, maximum=99))
-            out = int(_number(self.out, name="アウト帯のしきい値", minimum=1, maximum=99))
-            if gray >= out:
-                raise ValueError("グレー帯のしきい値はアウト帯より小さくしてください。")
-            gray_heat = _number(self.gray_heat, name="グレー帯の Heat", minimum=0, maximum=1000)
-            out_heat = _number(self.out_heat, name="アウト帯の Heat", minimum=0, maximum=1000)
-            min_confidence = _number(self.min_confidence, name="確信度の下限", minimum=0, maximum=1)
+            # 数値の規則は保存層（`services/guild_settings.py`）と同じものを使う。
+            gray = check_ai_threshold(self.gray.value, field_name="グレー帯のしきい値")
+            out = check_ai_threshold(self.out.value, field_name="アウト帯のしきい値")
+            validate_ai_thresholds(gray, out)
+            gray_heat = check_ai_heat(self.gray_heat.value, field_name="グレー帯の Heat")
+            out_heat = check_ai_heat(self.out_heat.value, field_name="アウト帯の Heat")
+            min_confidence = check_ai_confidence(self.min_confidence.value, field_name="確信度の下限")
         except ValueError as error:
             await interaction.response.send_message(
                 embed=error_embed("入力が正しくありません", str(error)), ephemeral=True
@@ -976,7 +1006,7 @@ class Step5View(discord.ui.View):
             custom_id="setup:ai:channels",
             placeholder="AI の対象外にするチャンネル（任意）",
             channel_types=[discord.ChannelType.text, discord.ChannelType.news],
-            min_values=1,
+            min_values=0,
             max_values=10,
             row=3,
         )
@@ -1083,6 +1113,15 @@ class Step5View(discord.ui.View):
         draft = dict(session.draft)
         draft.pop("edit_mode", None)
         current = await get_settings(self.bot.db, interaction.guild.id)
+        if _ai_changes(draft, current) and not member_has_permission(interaction.user, "administrator"):
+            await interaction.response.send_message(
+                embed=error_embed(
+                    "保存できません",
+                    "AI モデレーションの設定変更は管理者（Administrator）だけが行えます。",
+                ),
+                ephemeral=True,
+            )
+            return
         if problem := _role_draft_problem(interaction.guild, draft, interaction.user, current=current):
             await interaction.response.send_message(embed=error_embed("保存できません", problem), ephemeral=True)
             return
@@ -1293,6 +1332,7 @@ class DashboardView(discord.ui.View):
         settings = await get_settings(self.bot.db, interaction.guild.id)
         session = await _get_or_create_session(interaction, self.bot)
         draft = {**_draft_from_settings(settings), **session.draft, "edit_mode": True}
+        draft["_ai_base"] = {key: getattr(settings, key) for key in _AI_KEYS}
         session = await setup_sessions.update(self.bot.db, session.message_id, step=step, draft=draft)
         draft = session.draft if session else draft
         if step == "preset":

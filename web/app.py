@@ -275,7 +275,7 @@ def _require_float(value: Any, *, field_name: str) -> float:
         raise ValueError(f"{field_name} は数値を指定してください。")
     try:
         number = float(value)
-    except (TypeError, ValueError) as exc:
+    except (TypeError, ValueError, OverflowError) as exc:
         raise ValueError(f"{field_name} は数値を指定してください。") from exc
     if not math.isfinite(number):
         raise ValueError(f"{field_name} は有限の数値を指定してください。")
@@ -342,6 +342,7 @@ async def apply_guild_settings(
     *,
     audit: dict[str, Any] | None = None,
     dry_run_disable_authorized: bool = False,
+    ai_fields_authorized: set[str] | None = None,
 ) -> guild_settings.GuildSettings:
     """設定画面・API の入力から `guild_settings.update_settings` を呼ぶ（検証込み）。
 
@@ -381,7 +382,7 @@ async def apply_guild_settings(
     if "ai_out_heat" in payload:
         fields["ai_out_heat"] = _require_float(payload.get("ai_out_heat"), field_name="AI アウト帯の Heat")
     if "ai_out_action" in payload:
-        action = str(payload.get("ai_out_action") or "timeout").strip()
+        action = str(payload.get("ai_out_action") or "").strip()
         if action not in ai_moderation.OUT_ACTIONS:
             raise ValueError("AI アウト帯の処置は delete / warn / timeout のいずれかを指定してください。")
         fields["ai_out_action"] = action
@@ -403,6 +404,7 @@ async def apply_guild_settings(
         merge_overrides_flag=True,
         audit=audit,
         dry_run_disable_authorized=dry_run_disable_authorized,
+        ai_fields_authorized=ai_fields_authorized,
         **fields,
     )
 
@@ -1029,14 +1031,15 @@ def create_app(
                 if _require_int_list(incoming, field_name="AI 除外チャンネル") != list(current.ai_excluded_channel_ids):
                     return True
                 continue
+            if key == "ai_out_action":
+                # 空文字は「変更」として扱う（不正値は保存時に 400。認可判定を飛ばさない）。
+                if str(incoming).strip() != current.ai_out_action:
+                    return True
+                continue
             if str(incoming).strip() == "":
                 continue
             if key in {"ai_gray_threshold", "ai_out_threshold"}:
                 if _require_int(incoming, field_name="AI しきい値") != getattr(current, key):
-                    return True
-                continue
-            if key == "ai_out_action":
-                if str(incoming).strip() != current.ai_out_action:
                     return True
                 continue
             if _require_float(incoming, field_name="AI の数値") != getattr(current, key):
@@ -1090,6 +1093,11 @@ def create_app(
             roles=snapshot.get("roles") or [],
             ai_usage=ai_usage,
             ai_available=ai_config.enabled,
+            extra_excluded_ids=[
+                channel_id
+                for channel_id in current.ai_excluded_channel_ids
+                if str(channel_id) not in {str(channel.get("id")) for channel in (snapshot.get("channels") or [])}
+            ],
             ai_cycle_label=ai_moderation.cycle_label(ai_usage.cycle_key, reset_day=ai_config.cycle_reset_day),
             ai_usd=ai_moderation.format_usd,
             ai_out_actions=(
@@ -1147,7 +1155,11 @@ def create_app(
                 f"/guilds/{guild_id}/settings?error={quote('お試し監視（ドライラン）を OFF にするには管理者（Administrator）だけが行えます。')}",
                 status_code=302,
             )
-        if ai_settings_changed(current, payload) and not can_assign:
+        try:
+            ai_changed = ai_settings_changed(current, payload)
+        except ValueError as error:
+            return RedirectResponse(f"/guilds/{guild_id}/settings?error={quote(str(error))}", status_code=302)
+        if ai_changed and not can_assign:
             # AI 監視は外部への本文送信と自動処置を伴うため、管理者だけが切り替えられる。
             return RedirectResponse(
                 f"/guilds/{guild_id}/settings?error={quote('AI モデレーションの設定変更は管理者（Administrator）だけが行えます。')}",
@@ -1159,6 +1171,8 @@ def create_app(
                 guild_id,
                 payload,
                 dry_run_disable_authorized=can_assign,
+                # 非管理者の保存は AI 項目を一切書き換えない（認可後に別の管理者が変えた値を守る）。
+                ai_fields_authorized=set(AI_FORM_KEYS) if can_assign else set(),
                 audit={
                     "actor": session.name,
                     "action": "settings.update",
@@ -1499,7 +1513,11 @@ def create_app(
                 status_code=403,
                 detail="お試し監視（ドライラン）を OFF にするには管理者（Administrator）だけが行えます。",
             )
-        if ai_settings_changed(current, payload) and not can_assign:
+        try:
+            ai_changed = ai_settings_changed(current, payload)
+        except ValueError as error:
+            raise HTTPException(status_code=400, detail=str(error)) from error
+        if ai_changed and not can_assign:
             raise HTTPException(
                 status_code=403,
                 detail="AI モデレーションの設定変更は管理者（Administrator）だけが行えます。",
@@ -1510,6 +1528,7 @@ def create_app(
                 guild_id,
                 payload,
                 dry_run_disable_authorized=can_assign,
+                ai_fields_authorized=set(AI_FORM_KEYS) if can_assign else set(),
                 audit={
                     "actor": session.name,
                     "action": "settings.update",

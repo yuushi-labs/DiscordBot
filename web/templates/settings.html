@@ -148,11 +148,11 @@
       </label>
       <label class="field">
         <span>グレー帯の Heat 加算</span>
-        <input type="number" min="0" step="0.5" name="ai_gray_heat" value="{{ '%g' | format(settings.ai_gray_heat) }}" />
+        <input type="number" min="0" step="any" name="ai_gray_heat" value="{{ '%g' | format(settings.ai_gray_heat) }}" />
       </label>
       <label class="field">
         <span>アウト帯の Heat 加算</span>
-        <input type="number" min="0" step="0.5" name="ai_out_heat" value="{{ '%g' | format(settings.ai_out_heat) }}" />
+        <input type="number" min="0" step="any" name="ai_out_heat" value="{{ '%g' | format(settings.ai_out_heat) }}" />
       </label>
       <label class="field">
         <span>アウト帯の処置（Kick / BAN は行いません）</span>
@@ -164,7 +164,7 @@
       </label>
       <label class="field">
         <span>確信度の下限（これ未満は何もしない）</span>
-        <input type="number" min="0" max="1" step="0.05" name="ai_min_confidence" value="{{ '%g' | format(settings.ai_min_confidence) }}" />
+        <input type="number" min="0" max="1" step="any" name="ai_min_confidence" value="{{ '%g' | format(settings.ai_min_confidence) }}" />
       </label>
     </div>
     <label class="field">
@@ -173,6 +173,9 @@
       <select name="ai_excluded_channel_ids" multiple size="5">
         {% for channel in channels if channel.type != 'voice' %}
         <option value="{{ channel.id }}" {{ 'selected' if channel.id|string in settings.ai_excluded_channel_ids|map('string')|list }}>#{{ channel.name }}</option>
+        {% endfor %}
+        {% for channel_id in extra_excluded_ids %}
+        <option value="{{ channel_id }}" selected>ID {{ channel_id }}（一覧にないチャンネル）</option>
         {% endfor %}
       </select>
       <span class="hint">Ctrl / ⌘ を押しながら複数選べます。未選択なら全テキストチャンネルが対象です。</span>

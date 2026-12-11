@@ -153,6 +153,58 @@ def test_settings_html_ai_change_requires_administrator(seeded):  # noqa: F811
         assert data["ai_moderation_enabled"] is False
 
 
+async def test_settings_api_rejects_empty_ai_action(seeded):  # noqa: F811
+    with TestClient(_app(seeded)) as client:
+        me = login(client)
+        response = client.put(
+            f"/api/guilds/{GOOD_GUILD}/settings",
+            json={"csrf": me["csrf"], "ai_out_action": ""},
+        )
+        assert response.status_code == 400
+
+
+async def test_non_admin_save_never_writes_ai_fields(db):
+    """認可後に別の管理者が変えた AI 設定を、非管理者の保存で戻さない。"""
+    await guild_settings.update_settings(db, 1, ai_moderation_enabled=True, ai_dry_run=True)
+    await guild_settings.update_settings(
+        db,
+        1,
+        ai_moderation_enabled=False,
+        ai_dry_run=False,
+        ai_fields_authorized=set(),
+    )
+    saved = await guild_settings.get_settings(db, 1)
+    assert saved.ai_moderation_enabled is True
+    assert saved.ai_dry_run is True
+
+
+async def test_ai_numeric_overflow_is_an_input_error(db):
+    with pytest.raises(ValueError):
+        await guild_settings.update_settings(db, 1, ai_out_heat=10**309)
+    with pytest.raises(ValueError):
+        await guild_settings.update_settings(db, 1, ai_min_confidence=10**309)
+
+
+def test_setup_ai_changes_ignore_untouched_values():
+    from cogs import setup
+
+    current = guild_settings.GuildSettings(guild_id=1, ai_moderation_enabled=False, ai_dry_run=True)
+    draft = {
+        "ai_moderation_enabled": True,
+        "ai_dry_run": True,
+        "_ai_base": {"ai_moderation_enabled": True, "ai_dry_run": True},
+    }
+    # 下書きの ON は編集開始時の値で、その後の `/ai off` を戻さない。
+    assert setup._ai_changes(draft, current) == {}
+    # 利用者が実際に OFF へ変えた場合も、最新値がすでに OFF なら書き換え不要。
+    draft["ai_moderation_enabled"] = False
+    assert setup._ai_changes(draft, current) == {}
+    # 利用者が ON に変えた（編集開始時は OFF）場合だけ保存対象になる。
+    base_off = {"ai_moderation_enabled": False, "ai_dry_run": True}
+    draft = {"ai_moderation_enabled": True, "ai_dry_run": True, "_ai_base": base_off}
+    assert setup._ai_changes(draft, current) == {"ai_moderation_enabled": True}
+
+
 async def test_ai_settings_are_persisted_and_validated(db):
     """サービス層でも不正値・閾値の逆転・不明な処置を拒否する。"""
     with pytest.raises(ValueError):

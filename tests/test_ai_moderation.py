@@ -145,7 +145,7 @@ def test_normalize_text_masks_ids_and_sensitive_values():
 def test_normalize_text_caps_head_and_tail():
     text = "あ" * 2000
     normalized = ai_moderation.normalize_text(text, max_chars=600)
-    assert len(normalized) <= 605
+    assert len(normalized) <= 600
     assert "…" in normalized
     assert normalized.startswith("あ") and normalized.endswith("あ")
 
@@ -156,6 +156,21 @@ def test_link_only_and_emoji_only_are_skipped():
     assert ai_moderation.is_substantive("😀😀😀") is False
     assert ai_moderation.is_substantive("ok") is False
     assert ai_moderation.is_substantive("これは普通の会話です") is True
+
+
+def test_normalize_masks_channel_mentions_and_international_phones():
+    assert "<#123456789012345678>" not in ai_moderation.normalize_text("確認: <#123456789012345678>")
+    assert "#channel" in ai_moderation.normalize_text("確認: <#123456789012345678>")
+    assert "[phone]" in ai_moderation.normalize_text("電話は +81 90-1234-5678 です")
+    assert "[phone]" in ai_moderation.normalize_text("電話は +819012345678 です")
+    assert "90-1234-5678" not in ai_moderation.normalize_text("電話は +81 90-1234-5678 です")
+
+
+def test_normalize_drops_url_credentials():
+    text = "https://user:pass@example.com/private?token=abc"
+    normalized = ai_moderation.normalize_text(text)
+    assert "[url:example.com]" in normalized
+    assert "user" not in normalized and "pass" not in normalized and "token" not in normalized
 
 
 # --------------------------------------------------------------------------- #
@@ -197,6 +212,7 @@ def test_parse_answer_accepts_valid_response_and_scales_score():
         lambda data: data["answers"]["severity"].update(score=math.nan),
         lambda data: data["answers"]["severity"].update(type="choice"),
         lambda data: data["answers"]["category"].update(probabilities={"safe": "high"}),
+        lambda data: data["answers"]["category"].update(probabilities={"harassment": 2.0}),
     ],
 )
 def test_parse_answer_rejects_out_of_spec_values(mutate):
@@ -260,7 +276,20 @@ async def test_reserve_is_atomic_under_budget(db):
     assert len(reserved) == 1
     usage = await ai_moderation.get_usage(db, cycle=cycle, config=config)
     assert usage.reserved_usd == pytest.approx(reserved[0].reserved_usd)
+    # 仮予約で枠が埋まっただけではサイクルを停止しない（精算後に再び使える）。
+    assert usage.stopped is False
+
+
+async def test_cycle_stops_only_when_settled_amount_reaches_the_limit(db):
+    config = make_config(monthly_budget_usd=0.00004)
+    cycle = "2026-12-17"
+    reservation = await ai_moderation.reserve(db, cycle=cycle, estimated_tokens=900, config=config)
+    assert reservation is not None
+    # 実測が上限を超える額になった時点で停止する。
+    await ai_moderation.settle(db, reservation, actual_tokens=2000, config=config)
+    usage = await ai_moderation.get_usage(db, cycle=cycle, config=config)
     assert usage.stopped is True
+    assert await ai_moderation.reserve(db, cycle=cycle, estimated_tokens=900, config=config) is None
 
 
 async def test_budget_exhausted_blocks_further_calls(db):
@@ -364,6 +393,14 @@ async def test_low_confidence_and_uncertain_do_nothing(db):
     assert outcome.band == "none" and outcome.reason == "low_confidence"
 
 
+async def test_per_guild_min_confidence_is_applied(db):
+    api = FakeApi(answer(score=9, category="harassment", confidence=0.7))
+    judge = moderator(db, api)
+    strict = GuildSettings(guild_id=1, ai_moderation_enabled=True, ai_min_confidence=0.9)
+    outcome = await judge.evaluate(1, strict, "確信度が足りないかもしれない投稿です")
+    assert outcome.band == "none" and outcome.reason == "low_confidence"
+
+
 async def test_link_only_and_emoji_only_never_reach_the_api(db):
     api = FakeApi(answer(score=9, category="spam_scam"))
     judge = moderator(db, api)
@@ -404,6 +441,34 @@ async def test_circuit_breaker_stops_after_repeated_errors(db):
     assert (await judge.evaluate(1, settings, "二つ目の失敗する文章です")).status == "error"
     assert (await judge.evaluate(1, settings, "三つ目の失敗する文章です")).status == "circuit_open"
     assert len(api.calls) == 2
+
+
+async def test_circuit_breaker_probes_one_call_after_cooldown(db):
+    breaker = ai_moderation.CircuitBreaker(threshold=1, cooldown_seconds=10.0)
+    breaker.record_failure(now=100.0)
+    assert breaker.available(now=105.0) is False
+    assert breaker.available(now=110.0) is True
+    assert breaker.allow_call(now=110.0) is True
+    # 試験中は他の呼び出しを許可しない。
+    assert breaker.allow_call(now=110.0) is False
+    # 停止より前に送信していた呼び出しの成功では、停止状態を解除しない。
+    stale = ai_moderation.CircuitBreaker(threshold=1, cooldown_seconds=10.0)
+    stale.record_failure(now=100.0)
+    stale.record_success()
+    assert stale.open is True
+    # 試験呼び出しが失敗したら冷却をやり直す。
+    breaker.record_failure(now=111.0)
+    assert breaker.open is True
+    assert breaker.available(now=112.0) is False
+
+
+async def test_startup_recovery_runs_without_api_key(db):
+    config = make_config(api_key="", monthly_budget_usd=1.0)
+    reservation = await ai_moderation.reserve(db, cycle="2026-12-17", estimated_tokens=700, config=config)
+    assert reservation is not None
+    moderator_without_key = AiModerator(db, config)
+    assert await moderator_without_key.startup_recovery() == 1
+    assert (await moderator_without_key.usage()).input_tokens >= 0
 
 
 async def test_invalid_response_is_not_used_for_punishment(db):

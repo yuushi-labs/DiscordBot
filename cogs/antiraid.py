@@ -127,6 +127,7 @@ def _ai_alert_embed(
             inline=True,
         )
         field(embed, "確信度", f"{judgment.confidence:.2f}", inline=True)
+        field(embed, "モデル", judgment.model[:64], inline=True)
     field(embed, "帯", "グレー（Heat 加算のみ）" if outcome.band == "gray" else "アウト（削除＋処置）", inline=True)
     field(embed, "Heat 加算", f"+{heat:.1f}", inline=True)
     field(embed, "段階", stage, inline=True)
@@ -699,8 +700,28 @@ class AntiRaid(commands.Cog):
         if not outcome.judged or outcome.band == "none" or outcome.judgment is None:
             return
 
+        # 判定中に設定が変わっている可能性がある（`/ai off`・ドライラン・除外 CH・しきい値）。
+        # 処置の直前に最新設定を取り直し、無効化・除外・免除・しきい値を再確認する。
+        latest = await get_settings(self.bot.db, message.guild.id)
+        if (
+            not self.ai.available(latest)
+            or message.channel.id in latest.ai_excluded_channel_set
+            or member_is_moderator(message.author, latest)
+        ):
+            return
+        if latest.exempt_role_set and any(role.id in latest.exempt_role_set for role in message.author.roles):
+            return
         judgment = outcome.judgment
-        dry_run = settings.dry_run or settings.ai_dry_run
+        band, ai_heat, ai_action, reason = ai_moderation.decide(
+            judgment, latest, min_confidence=latest.ai_min_confidence
+        )
+        if band == "none":
+            return
+        outcome = ai_moderation.AiOutcome(
+            status=outcome.status, judgment=judgment, band=band, heat=ai_heat, action=ai_action, reason=reason
+        )
+        settings = latest
+        dry_run = latest.dry_run or latest.ai_dry_run
         rule = f"ai:{judgment.category}"
         total_heat = await heat.get_heat(
             self.bot.db,
@@ -765,14 +786,23 @@ class AntiRaid(commands.Cog):
             heat=outcome.heat,
             dry_run=dry_run,
         )
-        stage_text = action if applied else "処置に失敗しました（未処置）"
+        if applied:
+            stage_text = action
+            action_result = ""
+        elif settings.ai_out_action == "delete":
+            stage_text = "削除に失敗しました"
+            action_result = "削除に失敗しました（未処置）"
+        else:
+            # 削除は先に実行している。追加の処置（タイムアウト等）だけが失敗した可能性がある。
+            stage_text = "一部の処置に失敗（削除は実行済みの可能性）"
+            action_result = "追加の処置に失敗しました（削除は実行済みの可能性）"
         embed = _ai_alert_embed(
             message.author,
             outcome,
             heat=outcome.heat,
             stage=stage_text,
             dry_run=dry_run,
-            action_result="" if applied else "処置に失敗しました（未処置）",
+            action_result=action_result,
         )
         await self._send_alert(
             message.guild,

@@ -85,6 +85,21 @@ _SETTABLE = {
     "ai_min_confidence",
 }
 
+# AI 設定のキー（書き込み時点の権限再確認・対象の絞り込みに使う）。
+AI_SETTABLE: frozenset[str] = frozenset(
+    {
+        "ai_moderation_enabled",
+        "ai_dry_run",
+        "ai_excluded_channel_ids",
+        "ai_gray_threshold",
+        "ai_out_threshold",
+        "ai_gray_heat",
+        "ai_out_heat",
+        "ai_out_action",
+        "ai_min_confidence",
+    }
+)
+
 
 def _now() -> str:
     return datetime.now(UTC).isoformat()
@@ -194,10 +209,10 @@ def _coerce_heat(value: Any, *, field_name: str) -> float:
         raise ValueError(f"{field_name} は 0 以上の数値で指定してください。")
     try:
         number = float(value)
-    except (TypeError, ValueError) as exc:
+    except (TypeError, ValueError, OverflowError) as exc:
         raise ValueError(f"{field_name} は 0 以上の数値で指定してください。") from exc
-    if not math.isfinite(number) or number < 0:
-        raise ValueError(f"{field_name} は 0 以上の有限の数値で指定してください。")
+    if not math.isfinite(number) or not 0 <= number <= AI_HEAT_MAX:
+        raise ValueError(f"{field_name} は 0〜{AI_HEAT_MAX:g} の数値で指定してください。")
     return number
 
 
@@ -206,11 +221,28 @@ def _coerce_confidence(value: Any, *, field_name: str) -> float:
         raise ValueError(f"{field_name} は 0〜1 の数値で指定してください。")
     try:
         number = float(value)
-    except (TypeError, ValueError) as exc:
+    except (TypeError, ValueError, OverflowError) as exc:
         raise ValueError(f"{field_name} は 0〜1 の数値で指定してください。") from exc
     if not math.isfinite(number) or not 0.0 <= number <= 1.0:
         raise ValueError(f"{field_name} は 0〜1 の数値で指定してください。")
     return number
+
+
+def check_ai_threshold(value: Any, *, field_name: str = "AI しきい値") -> int:
+    """AI しきい値（1〜99）を検証する（Cog 側と保存層で同じ規則を使う）。"""
+    return _coerce_threshold(value, field_name=field_name)
+
+
+def check_ai_heat(value: Any, *, field_name: str = "AI の Heat") -> float:
+    return _coerce_heat(value, field_name=field_name)
+
+
+def check_ai_confidence(value: Any, *, field_name: str = "AI の確信度しきい値") -> float:
+    return _coerce_confidence(value, field_name=field_name)
+
+
+# AI の Heat 加算の上限（Cog の Modal と保存層で共有する）。
+AI_HEAT_MAX: float = 1000.0
 
 
 def validate_ai_thresholds(gray: int, out: int) -> None:
@@ -343,6 +375,7 @@ async def update_settings(
     audit: dict[str, Any] | None = None,
     dry_run_disable_authorized: bool = False,
     dry_run_disable_role_validated: bool = False,
+    ai_fields_authorized: set[str] | None = None,
     **fields: Any,
 ) -> GuildSettings:
     """部分更新（upsert）。指定しなかった項目は現在値を保つ（並行更新でも失わない）。
@@ -356,6 +389,12 @@ async def update_settings(
     最新状態**で判定する。`dry_run_disable_role_validated` は、呼び出し側が隔離ロールを
     Bot のライブ状態で検証済みであることを表す（スナップショットの再検証を省く）。
     """
+    if ai_fields_authorized is not None:
+        # 呼び出し側が「書き込み時点で管理者の承認を得た」AI 項目だけを保存する。
+        # 非管理者の保存や、認可判定の後に別の管理者が変えた項目を古い値で上書きしない。
+        for key in list(fields):
+            if key in AI_SETTABLE and key not in ai_fields_authorized:
+                fields.pop(key)
     unknown = set(fields) - _SETTABLE
     if unknown:
         raise ValueError(f"更新できない設定です: {', '.join(sorted(unknown))}")

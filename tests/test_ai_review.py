@@ -182,6 +182,48 @@ async def test_ai_never_kicks_or_bans_even_with_unsafe_action(bot, db):
     assert not hasattr(message.author, "ban") or not message.author.ban.called
 
 
+async def test_settings_disabled_during_evaluation_are_respected(bot, db):
+    """判定待機中に `/ai off` されたら、古い設定で処罰しない。"""
+    cog = _cog(bot)
+    await _enable(db, dry_run=False)
+
+    async def fake_evaluate(guild_id, settings, text):
+        await guild_settings.update_settings(db, GUIld, ai_moderation_enabled=False)
+        return _outcome(score=90)
+
+    cog.ai.evaluate = fake_evaluate
+    message = _message("お前は無能だ、消えろ")
+    await cog.on_message(message)
+    message.delete.assert_not_awaited()
+    message.author.timeout.assert_not_awaited()
+    assert await detections.recent(db, guild_id=GUIld) == []
+
+
+async def test_thresholds_changed_during_evaluation_are_respected(bot, db):
+    """判定待機中にしきい値が上がったら、最新のしきい値で帯を計算し直す。"""
+    cog = _cog(bot)
+    await _enable(db, dry_run=False)
+
+    async def fake_evaluate(guild_id, settings, text):
+        await guild_settings.update_settings(db, GUIld, ai_out_threshold=99, ai_gray_threshold=98)
+        return _outcome(score=90)
+
+    cog.ai.evaluate = fake_evaluate
+    message = _message("お前は無能だ、消えろ")
+    await cog.on_message(message)
+    message.delete.assert_not_awaited()
+    assert await detections.recent(db, guild_id=GUIld) == []
+
+
+async def test_alert_embed_shows_the_resolved_model(bot, db):
+    from cogs.antiraid import _ai_alert_embed
+
+    embed = _ai_alert_embed(_member(), _outcome(score=90), heat=8.0, stage="timeout", dry_run=False)
+    fields = {field.name: field.value for field in embed.fields}
+    assert fields["モデル"] == "jev-1.14.0"
+    assert fields["悪質度"] == "90/100"
+
+
 async def test_ai_band_none_is_not_logged(bot, db):
     cog = _cog(bot)
     await _enable(db, dry_run=False)

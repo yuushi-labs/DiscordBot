@@ -769,7 +769,12 @@ class Admin(commands.Cog):
             + ("（上限到達のため停止中）" if usage.stopped else ""),
             inline=False,
         )
-        field(embed, "サイクル", ai_moderation.cycle_label(usage.cycle_key), inline=False)
+        field(
+            embed,
+            "サイクル",
+            ai_moderation.cycle_label(usage.cycle_key, reset_day=moderator.config.cycle_reset_day),
+            inline=False,
+        )
         field(
             embed,
             "外部送信",

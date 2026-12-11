@@ -171,7 +171,7 @@
 
 | コマンド | 種別 | 権限 | 説明 | 主な引数 |
 | --- | --- | --- | --- | --- |
-| `/ai` | ハイブリッド | 表示は管理者/Mod。`on`/`off`/`dryrun_on`/`dryrun_off` は `administrator` のみ | AI 監視の状態・しきい値・当サイクルの使用額（`$x.xx / $4.70`）を表示し、切替も行う | `action`（任意） |
+| `/ai` | ハイブリッド | 表示はサーバーの全メンバー（`guild_only`）。`on`/`off`/`dryrun_on`/`dryrun_off` は `administrator` のみ | AI 監視の状態・しきい値・当サイクルの使用額（`$x.xx / $4.70`）を表示し、切替も行う | `action`（任意） |
 | `/warn` | ハイブリッド | 管理者/Mod ロール or `manage_guild`/`administrator`（対象は実行者・Bot より下） | 警告を記録し本人へ DM 通知 | `member`（必須）, `reason`（任意） |
 | `/timeout` | ハイブリッド | 管理者/Mod ロール＋**実行者とBotの `moderate_members`**（実行者が対象より上位のときだけ） | タイムアウトを付与（28 日上限にクランプ） | `member`（必須）, `minutes`（必須）, `reason`（任意） |
 | `/kick` | ハイブリッド | `kick_members`＋Bot 権限 | 確認 Button 付きキック | `member`（必須）, `reason`（任意） |
