@@ -2,7 +2,7 @@
 
 **Discord 側の Cog と、将来の Web ダッシュボード（`web/`）の両方から使う共通ロジックを置く場所です。**
 
-> 第 1 弾・第 2 弾・第 3 弾（UX 改良と Web ダッシュボード）・第 4 弾（口コミ改善の追加対応）・第 5 弾（自己再起動 / 一般コマンドの ephemeral 設定）・第 6 弾（サーバーサイドセッション / ダッシュボード改善）・第 7 弾（Jev AI モデレーション）の実装に合わせて更新済み（スキーマ v11・27 テーブル）。サービスを追加・変更・削除したら、**同一コミット / PR 内で**このファイルを更新してください（[`../AGENTS.md`](../AGENTS.md) 第 1 章・第 2 章）。
+> 第 1 弾・第 2 弾・第 3 弾（UX 改良と Web ダッシュボード）・第 4 弾（口コミ改善の追加対応）・第 5 弾（自己再起動 / 一般コマンドの ephemeral 設定）・第 6 弾（サーバーサイドセッション / ダッシュボード改善）・第 7 弾（Jev AI モデレーション）・第 8 弾（詳細監査ログ）の実装に合わせて更新済み（スキーマ v12・29 テーブル）。サービスを追加・変更・削除したら、**同一コミット / PR 内で**このファイルを更新してください（[`../AGENTS.md`](../AGENTS.md) 第 1 章・第 2 章）。
 
 ## この層に置くもの
 
@@ -32,7 +32,7 @@
 
 | ファイルパス | 機能概要 | 主に扱うテーブル | 利用元（Cog / Web） | 備考 |
 | --- | --- | --- | --- | --- |
-| `services/database.py` | SQLite 接続・PRAGMA・マイグレーション・トランザクション・`VACUUM INTO` バックアップ | 全テーブル / `schema_version` | 全 Cog / Web | 接続の唯一の入口（スキーマ v11） |
+| `services/database.py` | SQLite 接続・PRAGMA・マイグレーション・トランザクション・`VACUUM INTO` バックアップ | 全テーブル / `schema_version` | 全 Cog / Web | 接続の唯一の入口（スキーマ v12） |
 | `services/update.py` | 自己更新（`git pull --ff-only` の実行と結果分類、`requirements*.txt` 変更時の `pip install`） | なし | `cogs/owner.py`（`/update`） | Discord 非依存。失敗理由を日本語に分類し、成功時だけ再起動する |
 | `services/bot_bridge.py` | Bot → Web の読み取り専用スナップショット（ギルド名・チャンネル・ロール・レイテンシ・稼働時間）。`discord` 非依存 | なし（メモリ） | `main.py` / `web/` | 同一プロセスで動く Web が Bot のライブ状態を参照するためのブリッジ |
 | `services/command_stats.py` | コマンド実行の日別集計（成功 / 失敗） | `command_stats` | `main.py` / `web/` | 統計画面の「よく使うコマンド」の元データ |
@@ -42,6 +42,7 @@
 | `services/tuning.py` | 第 1 弾の暫定数値（Heat 配点・しきい値・プリセット倍率・レイド/Anti-Nuke 閾値など）を 1 か所に集約 | なし | 全サービス | **暫定値**。SPEC 第 11 章 #1 の決定後にここだけ直す |
 | `services/guild_settings.py` | ギルド設定（プリセット・ドライラン・ログ CH・管理者/Mod ロール・除外ロール・隔離ロール・数値上書き・一般コマンドの ephemeral 表示） | `guild_settings` | `cogs/setup.py` / `cogs/admin.py` / `cogs/antiraid.py` / `cogs/ui.py` / Web | `get_settings` は未保存なら既定値を返す（書き込まない）。`ephemeral_public_commands`（既定 `False`）。隔離ロールを残したままドライランを OFF にする保存は、`dry_run_disable_authorized`（実行者の管理者確認）が無いと拒否し、書き込みトランザクション内の最新状態で隔離ロールを再検証する |
 | `services/ai_moderation.py` | Jev AI（TypeSafe System One）による悪質度の補助判定。本文の正規化・マスク・圧縮、応答の厳格検証、サイクル（毎月 17 日 00:00 UTC）ごとの予算を仮予約→実精算、ギルド別レート制限・同時実行上限・サーキットブレーカー・短期キャッシュ | `ai_usage_cycles` / `ai_reservations` / `ai_detections` | `cogs/antiraid.py`（`on_message`）/ `cogs/admin.py`（`/ai`）/ `web/` | API キー未設定・ギルド未 opt-in なら何もしない。仮予約は条件付き UPDATE で二重精算を防ぎ、起動時に未精算を回収。処罰の実行可否は Cog 側の独立ルール（AI 単独の Kick/BAN なし） |
+| `services/logging.py` | 詳細監査ログの設定（ギルド単位の opt-in 既定 OFF・送信先・除外チャンネル・本文記録・保持日数）と、イベントの保存・保持期限のクリーンアップ。監査ログの実行者特定は厳密一致のみ | `audit_log_config` / `audit_log_events` | `cogs/logging.py` / Web（予定） | 保存可否・本文の扱い・保持日数は書き込みトランザクション内の最新設定で判断。本文は `record_content` が ON のときだけ保存。記録時に同じトランザクションで期限切れを削除 |
 | `services/heat.py` | Heat の加算・減衰・段階決定・プリセットしきい値 | `heat_state` | `cogs/antiraid.py` / Web | `Stage`（`none`〜`ban`） |
 | `services/antispam.py` | メッセージ 1 件のスパムシグナル（招待・リンク・メンション・絵文字・連投・類似文）— 純粋関数 | なし | `cogs/antiraid.py` / Web | Discord 非依存 |
 | `services/raid.py` | 参加急増（レイド）判定・JoinGate 条件判定 — 純粋関数 | なし | `cogs/antiraid.py` / Web | Discord 非依存 |
@@ -69,7 +70,7 @@
 | `services/tools.py` | サイコロ・候補選択・コイントス・Embed 内容の検証 — 純粋関数 | なし | `cogs/tools.py` / Web | Discord 非依存 |
 | `services/info.py` | DB 応答時間・処罰件数の集計・稼働時間の表示 | `punishments`（読取） | `cogs/info.py` / Web | `/ping` `/userinfo` 用 |
 
-## テーブル対応（スキーマ v11・27 テーブル）
+## テーブル対応（スキーマ v12・29 テーブル）
 
 | テーブル | 所有サービス | 用途 |
 | --- | --- | --- |
@@ -79,6 +80,8 @@
 | `ai_usage_cycles` | `services/ai_moderation.py` | 月次サイクルの確定消費（入力トークン・概算 USD・停止時刻） |
 | `ai_reservations` | `services/ai_moderation.py` | 通信中の仮予約（`reserved` → 条件付き UPDATE で実精算、期限切れ・起動時に回収） |
 | `ai_detections` | `services/ai_moderation.py` | AI 判定の記録（スコア・カテゴリ・確信度・帯・処置・応答モデル・トークン数。本文は保存しない） |
+| `audit_log_config` | `services/logging.py` | ギルドごとの詳細監査ログ設定（ON/OFF・送信先・除外 CH・本文記録・保持日数・最終変更者・直近の警告と DM 送信時刻） |
+| `audit_log_events` | `services/logging.py` | 監査イベント（種別・実行者・対象・チャンネル・メッセージ ID・本文は opt-in 時のみ・詳細 JSON・作成時刻） |
 | `punishments` | `services/moderation.py` | 警告・処罰履歴（`message_id` で確認メッセージと紐づけ） |
 | `detections` | `services/detections.py` | 荒らし検知ログ・誤検知解除（`released_at` / `released_by`） |
 | `setup_sessions` | `services/setup_sessions.py` | `/setup` ウィザードの進行状態 |
@@ -120,7 +123,7 @@
 | `await close()` | 接続を閉じる |
 | `conn` | `aiosqlite.Connection`（未接続なら例外） |
 | `connected` | 接続済みかどうか |
-| `await schema_version()` | 現在のスキーマバージョン（v9） |
+| `await schema_version()` | 現在のスキーマバージョン（v12） |
 | `await pragma(name)` | PRAGMA の値を文字列で取得 |
 | `await backup_to(path)` | WAL 中の DB を 1 ファイルへ複製 |
 | `transaction()` | 接続単位で排他した書き込みトランザクション。`async with db.transaction() as conn:` で `BEGIN IMMEDIATE` 〜 `commit()` / `rollback()` を 1 本のロックで直列化する（内部で `commit()` するサービス関数の書き込みは巻き戻せない点に注意） |
@@ -153,6 +156,31 @@
 | `update_settings(db, guild_id, *, merge_overrides_flag, audit, **fields)` | 部分更新（upsert）。未知キー・不正プリセット・プリセット合成後のしきい値不整合・ロールの重なり（管理者/除外/隔離 × 自動付与/パネル）は `ValueError`。`merge_overrides_flag` は数値上書きの部分更新、`audit` は同じトランザクションで監査行を追加 | → `GuildSettings` |
 | `merge_overrides(current, partial)` | 数値上書きを既存値へ重ねる（`None` は解除） | → `dict` |
 | `delete_settings(db, guild_id)` | 設定行を削除 | → `None` |
+
+## services/logging.py — 詳細監査ログ
+
+- **機能概要**: ギルド単位の詳細監査ログ設定（opt-in・送信先・除外チャンネル・本文記録・保持日数）と、監査イベントの保存・保持期限のクリーンアップ。Discord の監査ログから実行者を選ぶ際の「厳密一致だけを採用する」判定も持つ。
+- **利用元**: `cogs/logging.py` / Web（今後）。
+- **扱うテーブル**: `audit_log_config` / `audit_log_events`。
+- **既定**: すべて OFF（`enabled=False`・送信先なし・本文 OFF・保持 14 日）。設定されていないギルドは 1 行も作らない。
+
+### 公開関数
+
+| 関数 | 説明 | 主な引数 / 戻り値 |
+| --- | --- | --- |
+| `get_config(db, guild_id)` | 設定を取得（未保存なら既定値、DB へは書かない） | → `LoggingConfig` |
+| `save_config(db, guild_id, *, updated_by, exclude_add, exclude_remove, **fields)` | 部分更新（upsert）。未知キー・ON なのに送信先未設定・保持日数 1〜30 外・真偽値でない `enabled` / `record_content` は `ValueError`。除外の追加・解除は同じトランザクションで最新の一覧に反映。戻り値は（新設定, `{キー: {old, new}}`） | → `tuple[LoggingConfig, dict]` |
+| `record_event(db, config, event, *, allow_disabled=False)` | イベントを 1 件保存。トランザクション内の**最新設定**で ON/OFF・本文・保持日数を判断し、OFF・送信先未設定なら何も書かない。同じトランザクションで期限切れを削除 | → `int \| None`（イベント ID） |
+| `redact_event(event, *, record_content)` | 本文 OFF のとき本文系の項目を落としたイベントを返す（保存・送信の両方で使う）— 純粋関数 | → `LogEvent` |
+| `cleanup_expired(db, *, guild_id=None)` | 保持期限を過ぎた行を削除（起動時・定期タスク用） | → `int`（削除件数） |
+| `set_warning(db, guild_id, message, *, cooldown_seconds)` | 警告文を常に最新へ更新し、オーナーへの DM を送るべきときだけ `True` | → `bool` |
+| `count_events(db, guild_id)` | 保存中の件数 | → `int` |
+| `select_audit_actor(candidates, *, action, target_id, happened_at, tolerance_seconds, count, complete)` | 監査ログ候補から、条件が厳密に一致した 1 件だけを採用。0 件・複数件・時刻のずれ・窓を読み切れなかった（`complete=False`）は `None`（推測しない）— 純粋関数 | → `dict \| None` |
+| `classify_member_leave(candidates, *, target_id, happened_at, complete)` | 退出を「BAN 済み（on_member_ban が記録）→ キック→ 退出」の順で分類。退出の実行者は返さず、読み切れていない場合は `verified=False` — 純粋関数 | → `MemberLeave(kind, actor_id, actor_name, verified)` |
+| `validate_retention(value)` / `retention_cutoff(days)` | 保持日数の検証（1〜30）と期限の境界（UTC ISO 8601）— 純粋関数 | → `int` / `str` |
+
+- 公開定数: `MIN_RETENTION_DAYS=1` / `MAX_RETENTION_DAYS=30` / `DEFAULT_RETENTION_DAYS=14` / `AUDIT_ACTOR_TOLERANCE_SECONDS=3.0`。
+- `discord` を import しない（`cogs/logging.py` が `guild.audit_logs()` を読んで辞書にそろえ、この層の判定に渡す）。
 
 ## services/heat.py — Heat 計算
 
