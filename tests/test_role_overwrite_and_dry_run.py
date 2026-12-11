@@ -351,6 +351,19 @@ async def test_update_settings_rejects_unauthorized_dry_run_disable(db: Database
     assert (await guild_settings.get_settings(db, 1)).dry_run is True
 
 
+async def test_update_settings_requires_admin_when_quarantine_is_set_in_the_same_save(db: Database):
+    """保存前の隔離ロールの有無を見ない。
+
+    他の管理者が隔離ロールを外した直後でも、「保存後は隔離ロールが設定され、
+    ドライランが OFF」なら非管理者を通さない（並行保存で隔離を有効にできない）。
+    """
+    with pytest.raises(ValueError, match="Administrator"):
+        await guild_settings.update_settings(db, 1, dry_run=False, quarantine_role_id=5)
+    current = await guild_settings.get_settings(db, 1)
+    assert current.dry_run is True
+    assert current.quarantine_role_id is None
+
+
 async def test_update_settings_dry_run_disable_revalidates_quarantine_role(db: Database):
     from services import bot_bridge
 

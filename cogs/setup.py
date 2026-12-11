@@ -345,7 +345,14 @@ async def _apply_draft(
         changes["quarantine_role_id"] = draft["quarantine_role_id"]
     if not changes:
         return current
-    return await update_settings(bot.db, guild_id, dry_run_disable_authorized=actor_is_admin, **changes)
+    return await update_settings(
+        bot.db,
+        guild_id,
+        dry_run_disable_authorized=actor_is_admin,
+        # この経路は呼び出し前に Bot のライブ状態（ギルドのロール）で検証済み。
+        dry_run_disable_role_validated=True,
+        **changes,
+    )
 
 
 async def _show_dashboard(interaction: discord.Interaction, bot: DiscordBot, session) -> None:
