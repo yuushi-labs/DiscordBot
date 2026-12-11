@@ -31,6 +31,19 @@ class GuildSettings:
     # `True` のギルドでは、一般向け（個人の確認・ツール系）コマンドの応答を
     # スラッシュコマンドで実行した本人だけに見せる（ephemeral）。
     ephemeral_public_commands: bool = False
+    # --- Jev AI モデレーション（SPEC 9.11） ---------------------------------
+    # ギルドごとに明示的に ON にしたときだけ動く（既定 OFF）。
+    ai_moderation_enabled: bool = False
+    # AI 専用ドライラン（既定 ON）。判定ログだけ残し、削除・Heat 加算も行わない。
+    ai_dry_run: bool = True
+    ai_excluded_channel_ids: list[int] = field(default_factory=list)
+    ai_gray_threshold: int = 40
+    ai_out_threshold: int = 70
+    ai_gray_heat: float = 3.0
+    ai_out_heat: float = 8.0
+    # アウト帯で行う処置（AI 単独の Kick / Ban は不可）。
+    ai_out_action: str = "timeout"
+    ai_min_confidence: float = 0.6
     updated_at: str | None = None
 
     @property
@@ -47,6 +60,10 @@ class GuildSettings:
         """荒らし対策の免除に使うロール（`@everyone` は除外）。"""
         return {role_id for role_id in self.exempt_role_ids if role_id != self.guild_id}
 
+    @property
+    def ai_excluded_channel_set(self) -> set[int]:
+        return {int(channel_id) for channel_id in self.ai_excluded_channel_ids}
+
 
 _SETTABLE = {
     "preset",
@@ -57,7 +74,31 @@ _SETTABLE = {
     "quarantine_role_id",
     "overrides",
     "ephemeral_public_commands",
+    "ai_moderation_enabled",
+    "ai_dry_run",
+    "ai_excluded_channel_ids",
+    "ai_gray_threshold",
+    "ai_out_threshold",
+    "ai_gray_heat",
+    "ai_out_heat",
+    "ai_out_action",
+    "ai_min_confidence",
 }
+
+# AI 設定のキー（書き込み時点の権限再確認・対象の絞り込みに使う）。
+AI_SETTABLE: frozenset[str] = frozenset(
+    {
+        "ai_moderation_enabled",
+        "ai_dry_run",
+        "ai_excluded_channel_ids",
+        "ai_gray_threshold",
+        "ai_out_threshold",
+        "ai_gray_heat",
+        "ai_out_heat",
+        "ai_out_action",
+        "ai_min_confidence",
+    }
+)
 
 
 def _now() -> str:
@@ -97,6 +138,36 @@ def _safe_int_list(value: Any) -> list[int]:
     return result
 
 
+def safe_threshold(value: Any, *, default: int) -> int:
+    """保存済みの AI しきい値を 1〜99 の整数に倒す。"""
+    number = _safe_int(value)
+    if number is None or not 1 <= number <= 99:
+        return default
+    return number
+
+
+def safe_heat(value: Any, *, default: float) -> float:
+    """保存済みの Heat 加算値を 0 以上の有限値に倒す。"""
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return default
+    if not math.isfinite(number) or number < 0:
+        return default
+    return number
+
+
+def safe_confidence(value: Any, *, default: float) -> float:
+    """保存済みの確信度しきい値を 0〜1 に倒す。"""
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return default
+    if not math.isfinite(number) or not 0.0 <= number <= 1.0:
+        return default
+    return number
+
+
 def _row_to_settings(row: aiosqlite.Row) -> GuildSettings:
     return GuildSettings(
         guild_id=int(row["guild_id"]),
@@ -108,8 +179,76 @@ def _row_to_settings(row: aiosqlite.Row) -> GuildSettings:
         quarantine_role_id=_safe_int(row["quarantine_role_id"]),
         overrides=heat.sanitize_overrides(_loads(row["overrides"], {})),
         ephemeral_public_commands=bool(row["ephemeral_public_commands"]),
+        ai_moderation_enabled=bool(row["ai_moderation_enabled"]),
+        ai_dry_run=bool(row["ai_dry_run"]),
+        ai_excluded_channel_ids=_safe_int_list(row["ai_excluded_channel_ids"]),
+        ai_gray_threshold=safe_threshold(row["ai_gray_threshold"], default=40),
+        ai_out_threshold=safe_threshold(row["ai_out_threshold"], default=70),
+        ai_gray_heat=safe_heat(row["ai_gray_heat"], default=3.0),
+        ai_out_heat=safe_heat(row["ai_out_heat"], default=8.0),
+        ai_out_action=str(row["ai_out_action"]) if row["ai_out_action"] in {"delete", "warn", "timeout"} else "timeout",
+        ai_min_confidence=safe_confidence(row["ai_min_confidence"], default=0.6),
         updated_at=row["updated_at"],
     )
+
+
+def _coerce_threshold(value: Any, *, field_name: str) -> int:
+    if isinstance(value, bool):
+        raise ValueError(f"{field_name} は 1〜99 の整数で指定してください。")
+    try:
+        number = int(str(value).strip())
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"{field_name} は 1〜99 の整数で指定してください。") from exc
+    if not 1 <= number <= 99:
+        raise ValueError(f"{field_name} は 1〜99 で指定してください。")
+    return number
+
+
+def _coerce_heat(value: Any, *, field_name: str) -> float:
+    if isinstance(value, (list, dict, bool)):
+        raise ValueError(f"{field_name} は 0 以上の数値で指定してください。")
+    try:
+        number = float(value)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ValueError(f"{field_name} は 0 以上の数値で指定してください。") from exc
+    if not math.isfinite(number) or not 0 <= number <= AI_HEAT_MAX:
+        raise ValueError(f"{field_name} は 0〜{AI_HEAT_MAX:g} の数値で指定してください。")
+    return number
+
+
+def _coerce_confidence(value: Any, *, field_name: str) -> float:
+    if isinstance(value, (list, dict, bool)):
+        raise ValueError(f"{field_name} は 0〜1 の数値で指定してください。")
+    try:
+        number = float(value)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ValueError(f"{field_name} は 0〜1 の数値で指定してください。") from exc
+    if not math.isfinite(number) or not 0.0 <= number <= 1.0:
+        raise ValueError(f"{field_name} は 0〜1 の数値で指定してください。")
+    return number
+
+
+def check_ai_threshold(value: Any, *, field_name: str = "AI しきい値") -> int:
+    """AI しきい値（1〜99）を検証する（Cog 側と保存層で同じ規則を使う）。"""
+    return _coerce_threshold(value, field_name=field_name)
+
+
+def check_ai_heat(value: Any, *, field_name: str = "AI の Heat") -> float:
+    return _coerce_heat(value, field_name=field_name)
+
+
+def check_ai_confidence(value: Any, *, field_name: str = "AI の確信度しきい値") -> float:
+    return _coerce_confidence(value, field_name=field_name)
+
+
+# AI の Heat 加算の上限（Cog の Modal と保存層で共有する）。
+AI_HEAT_MAX: float = 1000.0
+
+
+def validate_ai_thresholds(gray: int, out: int) -> None:
+    """グレー帯の下限 < アウト帯の下限であること（逆転・同値では帯が成立しない）。"""
+    if gray >= out:
+        raise ValueError("AI のグレー帯しきい値はアウト帯しきい値より小さくしてください。")
 
 
 def _coerce_id(value: Any, *, field_name: str) -> int | None:
@@ -236,6 +375,7 @@ async def update_settings(
     audit: dict[str, Any] | None = None,
     dry_run_disable_authorized: bool = False,
     dry_run_disable_role_validated: bool = False,
+    ai_fields_authorized: set[str] | None = None,
     **fields: Any,
 ) -> GuildSettings:
     """部分更新（upsert）。指定しなかった項目は現在値を保つ（並行更新でも失わない）。
@@ -249,6 +389,12 @@ async def update_settings(
     最新状態**で判定する。`dry_run_disable_role_validated` は、呼び出し側が隔離ロールを
     Bot のライブ状態で検証済みであることを表す（スナップショットの再検証を省く）。
     """
+    if ai_fields_authorized is not None:
+        # 呼び出し側が「書き込み時点で管理者の承認を得た」AI 項目だけを保存する。
+        # 非管理者の保存や、認可判定の後に別の管理者が変えた項目を古い値で上書きしない。
+        for key in list(fields):
+            if key in AI_SETTABLE and key not in ai_fields_authorized:
+                fields.pop(key)
     unknown = set(fields) - _SETTABLE
     if unknown:
         raise ValueError(f"更新できない設定です: {', '.join(sorted(unknown))}")
@@ -318,6 +464,26 @@ async def update_settings(
             groups["quarantine_role_id"] = [quarantine_id] if quarantine_id else []
             if problem := overlap_problem(groups, changed=changed_roles):
                 raise ValueError(problem)
+        # --- AI モデレーション（opt-in・ドライラン・しきい値・除外 CH） ---------
+        ai_gray = (
+            _coerce_threshold(fields["ai_gray_threshold"], field_name="AI グレー帯しきい値")
+            if "ai_gray_threshold" in fields
+            else current.ai_gray_threshold
+        )
+        ai_out = (
+            _coerce_threshold(fields["ai_out_threshold"], field_name="AI アウト帯しきい値")
+            if "ai_out_threshold" in fields
+            else current.ai_out_threshold
+        )
+        validate_ai_thresholds(ai_gray, ai_out)
+        ai_action = str(fields["ai_out_action"]) if "ai_out_action" in fields else current.ai_out_action
+        if ai_action not in {"delete", "warn", "timeout"}:
+            raise ValueError("AI アウト帯の処置は delete / warn / timeout のいずれかで指定してください。")
+        ai_excluded = (
+            _coerce_id_list(fields["ai_excluded_channel_ids"], field_name="AI 除外チャンネル ID")
+            if "ai_excluded_channel_ids" in fields
+            else list(current.ai_excluded_channel_ids)
+        )
         values = {
             "guild_id": guild_id,
             "preset": fields.get("preset", current.preset),
@@ -335,16 +501,43 @@ async def update_settings(
             "ephemeral_public_commands": int(
                 bool(fields.get("ephemeral_public_commands", current.ephemeral_public_commands))
             ),
+            "ai_moderation_enabled": int(bool(fields.get("ai_moderation_enabled", current.ai_moderation_enabled))),
+            "ai_dry_run": int(bool(fields.get("ai_dry_run", current.ai_dry_run))),
+            "ai_excluded_channel_ids": json.dumps(ai_excluded),
+            "ai_gray_threshold": ai_gray,
+            "ai_out_threshold": ai_out,
+            "ai_gray_heat": (
+                _coerce_heat(fields["ai_gray_heat"], field_name="AI グレー帯の Heat")
+                if "ai_gray_heat" in fields
+                else current.ai_gray_heat
+            ),
+            "ai_out_heat": (
+                _coerce_heat(fields["ai_out_heat"], field_name="AI アウト帯の Heat")
+                if "ai_out_heat" in fields
+                else current.ai_out_heat
+            ),
+            "ai_out_action": ai_action,
+            "ai_min_confidence": (
+                _coerce_confidence(fields["ai_min_confidence"], field_name="AI の確信度しきい値")
+                if "ai_min_confidence" in fields
+                else current.ai_min_confidence
+            ),
             "updated_at": _now(),
         }
         await conn.execute(
             """
                 INSERT INTO guild_settings (
                     guild_id, preset, dry_run, log_channel_id, admin_role_ids,
-                    exempt_role_ids, quarantine_role_id, overrides, ephemeral_public_commands, updated_at
+                    exempt_role_ids, quarantine_role_id, overrides, ephemeral_public_commands,
+                    ai_moderation_enabled, ai_dry_run, ai_excluded_channel_ids,
+                    ai_gray_threshold, ai_out_threshold, ai_gray_heat, ai_out_heat,
+                    ai_out_action, ai_min_confidence, updated_at
                 ) VALUES (
                     :guild_id, :preset, :dry_run, :log_channel_id, :admin_role_ids,
-                    :exempt_role_ids, :quarantine_role_id, :overrides, :ephemeral_public_commands, :updated_at
+                    :exempt_role_ids, :quarantine_role_id, :overrides, :ephemeral_public_commands,
+                    :ai_moderation_enabled, :ai_dry_run, :ai_excluded_channel_ids,
+                    :ai_gray_threshold, :ai_out_threshold, :ai_gray_heat, :ai_out_heat,
+                    :ai_out_action, :ai_min_confidence, :updated_at
                 )
                 ON CONFLICT(guild_id) DO UPDATE SET
                     preset = excluded.preset,
@@ -355,6 +548,15 @@ async def update_settings(
                     quarantine_role_id = excluded.quarantine_role_id,
                     overrides = excluded.overrides,
                     ephemeral_public_commands = excluded.ephemeral_public_commands,
+                    ai_moderation_enabled = excluded.ai_moderation_enabled,
+                    ai_dry_run = excluded.ai_dry_run,
+                    ai_excluded_channel_ids = excluded.ai_excluded_channel_ids,
+                    ai_gray_threshold = excluded.ai_gray_threshold,
+                    ai_out_threshold = excluded.ai_out_threshold,
+                    ai_gray_heat = excluded.ai_gray_heat,
+                    ai_out_heat = excluded.ai_out_heat,
+                    ai_out_action = excluded.ai_out_action,
+                    ai_min_confidence = excluded.ai_min_confidence,
                     updated_at = excluded.updated_at
                 """,
             values,

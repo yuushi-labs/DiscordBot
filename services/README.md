@@ -2,7 +2,7 @@
 
 **Discord 側の Cog と、将来の Web ダッシュボード（`web/`）の両方から使う共通ロジックを置く場所です。**
 
-> 第 1 弾・第 2 弾・第 3 弾（UX 改良と Web ダッシュボード）・第 4 弾（口コミ改善の追加対応）・第 5 弾（自己再起動 / 一般コマンドの ephemeral 設定）・第 6 弾（サーバーサイドセッション / ダッシュボード改善）の実装に合わせて更新済み（スキーマ v9・24 テーブル）。サービスを追加・変更・削除したら、**同一コミット / PR 内で**このファイルを更新してください（[`../AGENTS.md`](../AGENTS.md) 第 1 章・第 2 章）。
+> 第 1 弾・第 2 弾・第 3 弾（UX 改良と Web ダッシュボード）・第 4 弾（口コミ改善の追加対応）・第 5 弾（自己再起動 / 一般コマンドの ephemeral 設定）・第 6 弾（サーバーサイドセッション / ダッシュボード改善）・第 7 弾（Jev AI モデレーション）の実装に合わせて更新済み（スキーマ v11・27 テーブル）。サービスを追加・変更・削除したら、**同一コミット / PR 内で**このファイルを更新してください（[`../AGENTS.md`](../AGENTS.md) 第 1 章・第 2 章）。
 
 ## この層に置くもの
 
@@ -32,7 +32,7 @@
 
 | ファイルパス | 機能概要 | 主に扱うテーブル | 利用元（Cog / Web） | 備考 |
 | --- | --- | --- | --- | --- |
-| `services/database.py` | SQLite 接続・PRAGMA・マイグレーション・トランザクション・`VACUUM INTO` バックアップ | 全テーブル / `schema_version` | 全 Cog / Web | 接続の唯一の入口（スキーマ v10） |
+| `services/database.py` | SQLite 接続・PRAGMA・マイグレーション・トランザクション・`VACUUM INTO` バックアップ | 全テーブル / `schema_version` | 全 Cog / Web | 接続の唯一の入口（スキーマ v11） |
 | `services/update.py` | 自己更新（`git pull --ff-only` の実行と結果分類、`requirements*.txt` 変更時の `pip install`） | なし | `cogs/owner.py`（`/update`） | Discord 非依存。失敗理由を日本語に分類し、成功時だけ再起動する |
 | `services/bot_bridge.py` | Bot → Web の読み取り専用スナップショット（ギルド名・チャンネル・ロール・レイテンシ・稼働時間）。`discord` 非依存 | なし（メモリ） | `main.py` / `web/` | 同一プロセスで動く Web が Bot のライブ状態を参照するためのブリッジ |
 | `services/command_stats.py` | コマンド実行の日別集計（成功 / 失敗） | `command_stats` | `main.py` / `web/` | 統計画面の「よく使うコマンド」の元データ |
@@ -41,6 +41,7 @@
 | `services/sessions.py` | Web ダッシュボードのサーバーサイドセッション（保存・取得・削除・期限切れ掃除・署名鍵の解決） | `web_sessions` / `app_meta` | `web/` | Cookie には短い `session_id` だけ。`SESSION_SECRET` 未設定時は DB に保存した鍵で再起動後も維持 |
 | `services/tuning.py` | 第 1 弾の暫定数値（Heat 配点・しきい値・プリセット倍率・レイド/Anti-Nuke 閾値など）を 1 か所に集約 | なし | 全サービス | **暫定値**。SPEC 第 11 章 #1 の決定後にここだけ直す |
 | `services/guild_settings.py` | ギルド設定（プリセット・ドライラン・ログ CH・管理者/Mod ロール・除外ロール・隔離ロール・数値上書き・一般コマンドの ephemeral 表示） | `guild_settings` | `cogs/setup.py` / `cogs/admin.py` / `cogs/antiraid.py` / `cogs/ui.py` / Web | `get_settings` は未保存なら既定値を返す（書き込まない）。`ephemeral_public_commands`（既定 `False`）。隔離ロールを残したままドライランを OFF にする保存は、`dry_run_disable_authorized`（実行者の管理者確認）が無いと拒否し、書き込みトランザクション内の最新状態で隔離ロールを再検証する |
+| `services/ai_moderation.py` | Jev AI（TypeSafe System One）による悪質度の補助判定。本文の正規化・マスク・圧縮、応答の厳格検証、サイクル（毎月 17 日 00:00 UTC）ごとの予算を仮予約→実精算、ギルド別レート制限・同時実行上限・サーキットブレーカー・短期キャッシュ | `ai_usage_cycles` / `ai_reservations` / `ai_detections` | `cogs/antiraid.py`（`on_message`）/ `cogs/admin.py`（`/ai`）/ `web/` | API キー未設定・ギルド未 opt-in なら何もしない。仮予約は条件付き UPDATE で二重精算を防ぎ、起動時に未精算を回収。処罰の実行可否は Cog 側の独立ルール（AI 単独の Kick/BAN なし） |
 | `services/heat.py` | Heat の加算・減衰・段階決定・プリセットしきい値 | `heat_state` | `cogs/antiraid.py` / Web | `Stage`（`none`〜`ban`） |
 | `services/antispam.py` | メッセージ 1 件のスパムシグナル（招待・リンク・メンション・絵文字・連投・類似文）— 純粋関数 | なし | `cogs/antiraid.py` / Web | Discord 非依存 |
 | `services/raid.py` | 参加急増（レイド）判定・JoinGate 条件判定 — 純粋関数 | なし | `cogs/antiraid.py` / Web | Discord 非依存 |
@@ -68,13 +69,16 @@
 | `services/tools.py` | サイコロ・候補選択・コイントス・Embed 内容の検証 — 純粋関数 | なし | `cogs/tools.py` / Web | Discord 非依存 |
 | `services/info.py` | DB 応答時間・処罰件数の集計・稼働時間の表示 | `punishments`（読取） | `cogs/info.py` / Web | `/ping` `/userinfo` 用 |
 
-## テーブル対応（スキーマ v9・24 テーブル）
+## テーブル対応（スキーマ v11・27 テーブル）
 
 | テーブル | 所有サービス | 用途 |
 | --- | --- | --- |
 | `schema_version` | `services/database.py` | スキーマのバージョン管理 |
 | `guild_settings` | `services/guild_settings.py` | ギルド単位の設定（プリセット・ドライラン・ログ CH・ロール・数値上書き） |
 | `heat_state` | `services/heat.py` | ユーザーごとの Heat と最終更新時刻 |
+| `ai_usage_cycles` | `services/ai_moderation.py` | 月次サイクルの確定消費（入力トークン・概算 USD・停止時刻） |
+| `ai_reservations` | `services/ai_moderation.py` | 通信中の仮予約（`reserved` → 条件付き UPDATE で実精算、期限切れ・起動時に回収） |
+| `ai_detections` | `services/ai_moderation.py` | AI 判定の記録（スコア・カテゴリ・確信度・帯・処置・応答モデル・トークン数。本文は保存しない） |
 | `punishments` | `services/moderation.py` | 警告・処罰履歴（`message_id` で確認メッセージと紐づけ） |
 | `detections` | `services/detections.py` | 荒らし検知ログ・誤検知解除（`released_at` / `released_by`） |
 | `setup_sessions` | `services/setup_sessions.py` | `/setup` ウィザードの進行状態 |

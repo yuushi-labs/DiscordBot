@@ -88,7 +88,7 @@ Cloudflare Tunnel など HTTPS 終端が前段にある構成で「承認後に 
 | パス | 内容 |
 | --- | --- |
 | `/` | 概要。**サーバーアイコン付き**のカードで、名前検索と「導入済み / 未導入」フィルタ、設定・統計・ログへのクイック導線。7 日間の検知・誤検知解除・処罰・チケット・抽選・コマンド実行、Bot の稼働状態・レイテンシ・稼働時間。**Bot 未導入のギルドには「Bot をサーバーに招待する」ボタン**（`DISCORD_CLIENT_ID` から組み立てた OAuth2 招待 URL。管理者権限は要求しない） |
-| `/guilds/{id}/settings` | 管理・荒らし対策設定。**用語の説明（折りたたみ）**、プリセット（ゆるめ / 標準 / 厳格）、ドライラン、ログチャンネル、隔離ロール、管理者/Mod ロール、除外ロール、**一般コマンドの返信を実行者だけに表示（ephemeral）**、Heat のしきい値・配点・減衰。**未保存の変更を表示**し、保存前に確認ダイアログ、保存後は監査ログに記録 |
+| `/guilds/{id}/settings` | 管理・荒らし対策設定。**用語の説明（折りたたみ）**、プリセット（ゆるめ / 標準 / 厳格）、ドライラン、ログチャンネル、隔離ロール、管理者/Mod ロール、除外ロール、**一般コマンドの返信を実行者だけに表示（ephemeral）**、**AI モデレーション（Jev AI）**（opt-in・AI ドライラン・しきい値・Heat・処置・除外チャンネル・当サイクルの使用額 `$x.xx / $4.70`・外部送信の告知）、Heat のしきい値・配点・減衰。**未保存の変更を表示**し、保存前に確認ダイアログ、保存後は監査ログに記録。AI 設定の変更は管理者（`ADMINISTRATOR`）のみ |
 | `/guilds/{id}/welcome` | 入退室メッセージ・Embed タイトル/カラー・自動ロール。入力に合わせて Discord 風の**ライブプレビュー**を更新（サーバー側 `POST /api/guilds/{id}/welcome/preview` も同じ組み立てを使う） |
 | `/guilds/{id}/analytics` | 統計。期間は **7 / 30 / 90 日**のセグメントで切替。**誤検知解除率・コマンド成功率・チケット終了率の比率バー**、日別の検知（誤検知解除を重ねた棒グラフ）、処罰内訳、検知ルール、チケット（状態・担当者別）、便利機能の利用状況、よく使うコマンドと成功率、レイテンシ |
 | `/guilds/{id}/logs` | **キーワード検索（ルール・ユーザー ID・処置・理由・監査内容）と種別フィルタ（すべて / 検知 / 処罰 / 設定変更）**、検知ログ（**その場で「誤検知として解除」**、残留 Heat もリセット）、処罰履歴、チケット担当者別、ダッシュボードからの設定変更履歴 |
@@ -117,7 +117,7 @@ Cloudflare Tunnel など HTTPS 終端が前段にある構成で「承認後に 
 | GET | `/api/status` | Bot の `ready` / `latency_ms` / `uptime_seconds` / ギルド数 |
 | GET | `/api/guilds` | 操作可能ギルド（Bot 導入済みかのフラグ付き） |
 | GET | `/api/guilds/{id}/settings` | 現在の設定 |
-| PUT | `/api/guilds/{id}/settings` | 設定の部分更新（`preset` / `dry_run` / `log_channel_id` / `quarantine_role_id` / `admin_role_ids` / `exempt_role_ids` / `ephemeral_public_commands` / `thresholds` / `weights` / `decay_per_minute`） |
+| PUT | `/api/guilds/{id}/settings` | 設定の部分更新（`preset` / `dry_run` / `log_channel_id` / `quarantine_role_id` / `admin_role_ids` / `exempt_role_ids` / `ephemeral_public_commands` / `thresholds` / `weights` / `decay_per_minute` / `ai_*`（AI 設定は管理者のみ）） |
 | GET | `/api/guilds/{id}/welcome` | ウェルカム設定 |
 | PUT | `/api/guilds/{id}/welcome` | ウェルカム設定の更新 |
 | POST | `/api/guilds/{id}/welcome/preview` | メッセージをサンプルユーザーで展開したプレビュー |
@@ -169,6 +169,7 @@ OAuth2 のクライアントは `create_app(oauth_client=...)` で差し替え�
 - プロキシ配下（`X-Forwarded-Proto: https` / `base_url=https://…`）でのログイン完走と Cookie 属性（`Secure` / `SameSite`）
 - コールバックの失敗理由ごとのエラーコード（`state_missing` / `state_mismatch` / `token_exchange` / `discord_profile`）
 - 一般コマンドの ephemeral 設定の保存（フォーム / API）
+- AI モデレーション設定の保存（opt-in・AI ドライラン・しきい値・除外チャンネル）と使用額の表示（管理者のみ・監査ログ対象）
 - ダークモードの初期適用スクリプト・3 択テーマ・`theme-color` の出力、CSS / JS の `?v=`（内容ハッシュ）
 - 開発用ログインが既定で無効 / 明示時だけ有効
 - `WEB_ENABLED` の既定 true、`main.py` の同時起動設定

@@ -31,6 +31,9 @@ EXPECTED_TABLES = {
     "command_stats",
     "web_sessions",
     "app_meta",
+    "ai_usage_cycles",
+    "ai_reservations",
+    "ai_detections",
 }
 
 
