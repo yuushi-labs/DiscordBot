@@ -14,16 +14,16 @@
 <details class="card hint-box">
   <summary>はじめての人向け：用語の説明</summary>
   <dl class="term-list">
-    <dt>プリセット</dt>
+    <dt>危険度スコア（Heat）</dt>
+    <dd>荒らし行為の「熱さ」を点数で表したものです。怪しい発言があるたびに加点され、時間とともに少しずつ下がります。点数がしきい値を超えると、その段階の処置が実行されます。以下では「危険度」と書きます。</dd>
+    <dt>厳しさ設定</dt>
     <dd>検知の厳しさのセットです。<b>ゆるめ</b>は誤検知を避けて警告中心、<b>標準</b>は警告→タイムアウトの段階的処置、<b>厳格</b>は早めに止めます。まずは標準のまま、ログを見てから調整するのがおすすめです。</dd>
-    <dt>お試し監視（ドライラン）</dt>
+    <dt>お試し監視</dt>
     <dd>ON のあいだは「検知した・記録した」だけで、実際の削除やタイムアウトは行いません。導入直後は ON にして誤検知がないか確認し、問題なければ OFF にします。</dd>
-    <dt>Heat（ヒート）</dt>
-    <dd>荒らし行為の「熱さ」を点数で表したものです。怪しい発言があるたびに加点され、時間とともに少しずつ下がります。点数がしきい値を超えると、その段階の処置が実行されます。</dd>
     <dt>しきい値</dt>
-    <dd>どの Heat で各段階（削除→警告→タイムアウト→隔離→Kick→BAN）に進むかの境目です。数字を大きくすると、その処置が起きにくくなります。</dd>
+    <dd>どの危険度で各段階（削除→警告→タイムアウト→隔離→Kick→BAN）に進むかの境目です。数字を大きくすると、その処置が起きにくくなります。</dd>
     <dt>配点</dt>
-    <dd>1 回の行為で Heat をどれだけ加えるかです。たとえば連投の配点を上げると、連投だけで早くしきい値に届きます。</dd>
+    <dd>1 回の行為で危険度をどれだけ加えるかです。たとえば連投の配点を上げると、連投だけで早くしきい値に届きます。</dd>
     <dt>隔離ロール</dt>
     <dd>処置として付けるロールです。そのロールでチャンネルが見えなくなるよう権限を設定しておくと、タイムアウトより長く隔離できます。</dd>
     <dt>除外ロール</dt>
@@ -35,7 +35,7 @@
   <input type="hidden" name="csrf" value="{{ csrf }}" />
 
   <section class="card">
-    <h2>プリセットとお試し監視</h2>
+    <h2>厳しさ設定とお試し監視</h2>
     <div class="radio-cards">
       {% for key, label in presets.items() %}
       <label class="radio-card">
@@ -51,7 +51,7 @@
     </div>
     <label class="check">
       <input type="checkbox" name="dry_run" value="1" {{ 'checked' if settings.dry_run }} />
-      <span>🧪 お試し監視（ドライラン）— 検知と記録だけ行い、実際の処罰はしません</span>
+      <span>🧪 お試し監視 — 検知と記録だけ行い、実際の処罰はしません</span>
     </label>
     <p class="muted small">導入直後は ON のままログを確認し、誤検知がなければ OFF にすると安全です。</p>
   </section>
@@ -78,7 +78,7 @@
         {% if roles %}
         <select name="quarantine_role_id">
           <option value="">未設定（タイムアウトのみ）</option>
-          {% for role in roles %}
+          {% for role in roles if not role.get('is_default') %}
           <option value="{{ role.id }}" {{ 'selected' if settings.quarantine_role_id|string == role.id|string }}>{{ role.name }}</option>
           {% endfor %}
         </select>
@@ -86,16 +86,12 @@
         <input type="text" inputmode="numeric" name="quarantine_role_id" value="{{ settings.quarantine_role_id or '' }}" />
         {% endif %}
       </label>
-      <label class="field">
-        <span>管理者 / Mod ロールの ID（カンマ区切り）</span>
-        <input type="text" name="admin_role_ids" value="{{ settings.admin_role_ids | join(', ') }}" placeholder="123456789012345678, 234567890123456789" />
-        <span class="hint">このロールを持つ人はモデレーション操作と誤検知解除ができます。</span>
-      </label>
-      <label class="field">
-        <span>除外ロールの ID（カンマ区切り）</span>
-        <input type="text" name="exempt_role_ids" value="{{ settings.exempt_role_ids | join(', ') }}" placeholder="他 Bot のロールなど" />
-        <span class="hint">このロールを持つ人は荒らし検知の対象外になります。</span>
-      </label>
+      {% with name='admin_role_ids', label='管理者・モデレーターロール', hint='このロールを持つ人はモデレーション操作と誤検知解除ができます。', current_ids=settings.admin_role_ids, extra_ids=extra_admin_ids %}
+      {% include "_role_multiselect.html" %}
+      {% endwith %}
+      {% with name='exempt_role_ids', label='除外ロール', hint='このロールを持つ人は荒らし検知の対象外になります。', current_ids=settings.exempt_role_ids, extra_ids=extra_exempt_ids %}
+      {% include "_role_multiselect.html" %}
+      {% endwith %}
     </div>
   </section>
 
@@ -103,12 +99,12 @@
     <h2>一般コマンドの返信の見え方</h2>
     <label class="check">
       <input type="checkbox" name="ephemeral_public_commands" value="1" {{ 'checked' if settings.ephemeral_public_commands }} />
-      <span>👁️ 一般コマンドの返信を実行した人だけに表示（ephemeral）</span>
+      <span>👁️ 一般コマンドの返信を実行した人だけに表示</span>
     </label>
     <p class="muted small">
       ON にすると `/help` `/userinfo` `/ping` `/tag` `/remind` などの一般向けコマンドの返信が、<b>スラッシュコマンドで実行した本人にだけ</b>見えます。
       パネル設置・抽選の開始・投票の作成・管理操作など、全員に見せる必要があるものは ON でも通常表示のままです。
-      <code>.!</code> プレフィックス実行は Discord の仕様上、常に通常表示（ephemeral にはできません）。
+      <code>.!</code> プレフィックスでの実行は Discord の仕様上、常に全員に表示されます（本人だけに表示することはできません）。
     </p>
   </section>
 
@@ -116,12 +112,12 @@
     <h2>🤖 AI モデレーション（Jev AI）</h2>
     <p class="muted small">
       ローカル判定で何も検知しなかった投稿だけを、TypeSafe の Jev AI に送って悪質度を確かめます（<b>ローカル判定が主・AI は補助</b>）。
-      初期状態は <b>OFF</b> です。ON にしたギルドだけが対象で、AI 専用ドライランは既定 <b>ON</b>（判定ログだけ残し、削除・Heat 加算もしません）。
+      初期状態は <b>OFF</b> です。ON にしたサーバーだけが対象で、AI のお試し監視は既定 <b>ON</b>（判定ログだけ残し、削除・危険度の加点もしません）。
     </p>
     <div class="alert alert-info small">
       <b>メンバーへの告知:</b> AI 監視を ON にすると、メッセージ本文（ユーザー ID・名前・サーバー名は送らず、メンション・URL・メール・電話番号を伏せたもの）が外部の <b>TypeSafe / Jev AI</b> へ送信されます。
       送信されるのは対象の 1 メッセージだけです。AI 監視はこの画面からいつでも OFF にできます。サーバーのルールや案内でメンバーに知らせてください。
-      AI 単独で Kick / BAN は行わず、判断に迷ったとき（「判断できない」または確信度が低いとき）は何もしません。
+      AI 単独で Kick / BAN は行わず、判断に迷ったとき（「判断できない」または AI の自信度が低いとき）は何もしません。
     </div>
     {% for key, value in ai_base_values.items() %}
     <input type="hidden" name="ai_base_{{ key }}" value="{{ value }}" />
@@ -133,43 +129,13 @@
     {% if not ai_available %}<p class="muted small">この Bot には API キー（`JEV_API_KEY`）が設定されていないため、AI 判定は動きません。</p>{% endif %}
     <label class="check">
       <input type="checkbox" name="ai_dry_run" value="1" {{ 'checked' if settings.ai_dry_run }} />
-      <span>🧪 AI 専用ドライラン（判定ログのみ・削除も Heat 加算もしない）</span>
+      <span>🧪 AI のお試し監視（判定ログのみ・削除も危険度の加点もしない）</span>
     </label>
     <p class="muted small">
       使用状況: <b>{{ ai_cycle_label }}</b> ／ {{ ai_usd(ai_usage.estimated_usd) }} / {{ ai_usd(ai_usage.budget_usd) }}
       {% if ai_usage.reserved_usd %}（通信中の仮予約 {{ ai_usd(ai_usage.reserved_usd) }}）{% endif %}
       {% if ai_usage.stopped %}— <b>予算上限に達したため停止中</b>{% endif %}
     </p>
-    <div class="form-grid">
-      <label class="field">
-        <span>グレー帯しきい値（この点数以上で Heat 加算＋ログ）</span>
-        <input type="number" min="1" max="99" step="1" name="ai_gray_threshold" value="{{ settings.ai_gray_threshold }}" />
-      </label>
-      <label class="field">
-        <span>アウト帯しきい値（この点数以上で削除＋処置）</span>
-        <input type="number" min="1" max="99" step="1" name="ai_out_threshold" value="{{ settings.ai_out_threshold }}" />
-      </label>
-      <label class="field">
-        <span>グレー帯の Heat 加算</span>
-        <input type="number" min="0" step="any" name="ai_gray_heat" value="{{ settings.ai_gray_heat }}" />
-      </label>
-      <label class="field">
-        <span>アウト帯の Heat 加算</span>
-        <input type="number" min="0" step="any" name="ai_out_heat" value="{{ settings.ai_out_heat }}" />
-      </label>
-      <label class="field">
-        <span>アウト帯の処置（Kick / BAN は行いません）</span>
-        <select name="ai_out_action">
-          {% for key, label in ai_out_actions %}
-          <option value="{{ key }}" {{ 'selected' if settings.ai_out_action == key }}>{{ label }}</option>
-          {% endfor %}
-        </select>
-      </label>
-      <label class="field">
-        <span>確信度の下限（これ未満は何もしない）</span>
-        <input type="number" min="0" max="1" step="any" name="ai_min_confidence" value="{{ settings.ai_min_confidence }}" />
-      </label>
-    </div>
     <label class="field">
       <span>AI の対象外にするチャンネル</span>
       {% if channels %}
@@ -187,11 +153,46 @@
       <span class="hint">チャンネル ID をカンマ区切りで指定します。</span>
       {% endif %}
     </label>
+    <details class="details-inset">
+      <summary>詳細設定：AI の判定しきい値と加点</summary>
+      <div class="form-grid">
+        <label class="field">
+          <span>注意レベルのしきい値（この点数以上で危険度の加点＋ログ）</span>
+          <input type="number" min="1" max="99" step="1" name="ai_gray_threshold" value="{{ settings.ai_gray_threshold }}" />
+        </label>
+        <label class="field">
+          <span>違反レベルのしきい値（この点数以上で削除＋処置）</span>
+          <input type="number" min="1" max="99" step="1" name="ai_out_threshold" value="{{ settings.ai_out_threshold }}" />
+        </label>
+        <label class="field">
+          <span>注意レベルの危険度の加点</span>
+          <input type="number" min="0" step="any" name="ai_gray_heat" value="{{ settings.ai_gray_heat }}" />
+        </label>
+        <label class="field">
+          <span>違反レベルの危険度の加点</span>
+          <input type="number" min="0" step="any" name="ai_out_heat" value="{{ settings.ai_out_heat }}" />
+        </label>
+        <label class="field">
+          <span>違反レベルの処置（Kick / BAN は行いません）</span>
+          <select name="ai_out_action">
+            {% for key, label in ai_out_actions %}
+            <option value="{{ key }}" {{ 'selected' if settings.ai_out_action == key }}>{{ label }}</option>
+            {% endfor %}
+          </select>
+        </label>
+        <label class="field">
+          <span>AI の自信度の下限（これ未満は何もしない）</span>
+          <input type="number" min="0" max="1" step="any" name="ai_min_confidence" value="{{ settings.ai_min_confidence }}" />
+        </label>
+      </div>
+    </details>
   </section>
 
-  <section class="card">
-    <h2>Heat のしきい値</h2>
-    <p class="muted small">この値以上でその段階に進みます。段階の順番（削除 → 警告 → タイムアウト → 隔離 → Kick → BAN）は崩せません。プリセットを変えると未変更のしきい値はプリセットの値に切り替わります。</p>
+  <details class="card">
+    <summary>詳細設定：危険度のしきい値と配点</summary>
+    <p class="muted small">
+      しきい値は「この値以上でその段階に進む」という境目です。段階の順番（削除 → 警告 → タイムアウト → 隔離 → Kick → BAN）は崩せません。厳しさ設定を変えると、手を入れていないしきい値はその設定の値に切り替わります。
+    </p>
     <div class="form-grid">
       {% for key, label in stage_labels.items() %}
       <label class="field">
@@ -200,24 +201,21 @@
       </label>
       {% endfor %}
     </div>
-  </section>
-
-  <section class="card">
-    <h2>検知の配点</h2>
-    <p class="muted small">1 件の挙動に対して加算する Heat です。大きいほど厳しく検知します。</p>
+    <h3>検知の配点</h3>
+    <p class="muted small">1 件の挙動に対して加える危険度です。大きいほど厳しく検知します。</p>
     <div class="form-grid">
       {% for key, value in weights.items() %}
       <label class="field">
-        <span>{{ key }}</span>
+        <span>{{ weight_labels.get(key, key) }}</span>
         <input type="number" step="0.5" min="0" name="weight_{{ key }}" value="{{ '%g' | format(value) }}" />
       </label>
       {% endfor %}
       <label class="field">
-        <span>1 分あたりの減衰量</span>
+        <span>1 分ごとに下がる量</span>
         <input type="number" step="0.1" min="0" name="decay_per_minute" value="{{ '%g' | format(settings.overrides.get('decay_per_minute', 1.0)) }}" />
       </label>
     </div>
-  </section>
+  </details>
 
   <div class="sticky-actions">
     <button class="button button-primary" type="submit">この内容で保存する</button>
@@ -228,24 +226,24 @@
 <script>
   (function () {
     "use strict";
-    // プリセットを変えたら、しきい値をプリセットの倍率に合わせて切り替える
+    // 厳しさ設定を変えたら、しきい値を設定の倍率に合わせて切り替える
     // （標準の値を基準に、ゆるめ=1.5倍・厳格=0.65倍）。
     var base = { delete: 4.0, warn: 7.0, timeout: 12.0, quarantine: 18.0, kick: 26.0, ban: 34.0 };
     var multipliers = { relaxed: 1.5, standard: 1.0, strict: 0.65 };
     var inputs = document.querySelectorAll('input[data-preset-threshold]');
-    // 利用者が編集した入力は、プリセットを変えても上書きしない。
+    // 利用者が編集した入力は、厳しさ設定を変えても上書きしない。
     var edited = {};
     inputs.forEach(function (input) {
-      var key = input.getAttribute('data-stage');
+      var key = input.getAttribute("data-stage");
       if (!key) return;
-      input.addEventListener('input', function () { edited[key] = true; });
+      input.addEventListener("input", function () { edited[key] = true; });
     });
     document.querySelectorAll('input[data-preset-radio]').forEach(function (radio) {
-      radio.addEventListener('change', function () {
+      radio.addEventListener("change", function () {
         if (!radio.checked) return;
         var factor = multipliers[radio.value] || 1.0;
         inputs.forEach(function (input) {
-          var key = input.getAttribute('data-stage');
+          var key = input.getAttribute("data-stage");
           if (key && base[key] !== undefined && !edited[key]) {
             input.value = String(Math.round(base[key] * factor * 100) / 100);
           }

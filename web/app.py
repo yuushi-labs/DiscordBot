@@ -82,6 +82,16 @@ STAGE_LABELS = {
     "kick": "Kick",
     "ban": "BAN",
 }
+# 検知の配点は英語キーで保存している（値・キーは変えない）。画面にはこの日本語名を出す。
+WEIGHT_LABELS = {
+    "invite": "招待リンク",
+    "everyone": "@everyone・@here",
+    "mass_mention": "大量メンション",
+    "similar": "類似文の連投",
+    "rapid": "連投",
+    "emoji": "絵文字・スタンプの過多",
+    "link": "通常リンク",
+}
 
 # Bot 招待 URL で求める権限（管理・荒らし対策・チケット・抽選などに必要なもの）。
 # 管理者（Administrator）は要求しない。
@@ -374,22 +384,26 @@ async def apply_guild_settings(
             payload.get("ai_excluded_channel_ids"), field_name="AI 除外チャンネル"
         )
     if "ai_gray_threshold" in payload:
-        fields["ai_gray_threshold"] = _require_int(payload.get("ai_gray_threshold"), field_name="AI グレー帯しきい値")
+        fields["ai_gray_threshold"] = _require_int(
+            payload.get("ai_gray_threshold"), field_name="AI 注意レベルのしきい値"
+        )
     if "ai_out_threshold" in payload:
-        fields["ai_out_threshold"] = _require_int(payload.get("ai_out_threshold"), field_name="AI アウト帯しきい値")
+        fields["ai_out_threshold"] = _require_int(payload.get("ai_out_threshold"), field_name="AI 違反レベルのしきい値")
     if "ai_gray_heat" in payload:
-        fields["ai_gray_heat"] = _require_float(payload.get("ai_gray_heat"), field_name="AI グレー帯の Heat")
+        fields["ai_gray_heat"] = _require_float(payload.get("ai_gray_heat"), field_name="AI 注意レベルの加点")
     if "ai_out_heat" in payload:
-        fields["ai_out_heat"] = _require_float(payload.get("ai_out_heat"), field_name="AI アウト帯の Heat")
+        fields["ai_out_heat"] = _require_float(payload.get("ai_out_heat"), field_name="AI 違反レベルの加点")
     if "ai_out_action" in payload:
         action = str(payload.get("ai_out_action") or "").strip()
         if action not in ai_moderation.OUT_ACTIONS:
-            raise ValueError("AI アウト帯の処置は delete / warn / timeout のいずれかを指定してください。")
+            raise ValueError("AI 違反レベルの処置は delete / warn / timeout のいずれかを指定してください。")
         fields["ai_out_action"] = action
     if "ai_min_confidence" in payload:
-        fields["ai_min_confidence"] = _require_float(payload.get("ai_min_confidence"), field_name="AI の確信度しきい値")
+        fields["ai_min_confidence"] = _require_float(payload.get("ai_min_confidence"), field_name="AI の自信度しきい値")
     if "admin_role_ids" in payload:
-        fields["admin_role_ids"] = _require_int_list(payload.get("admin_role_ids"), field_name="管理者ロール")
+        fields["admin_role_ids"] = _require_int_list(
+            payload.get("admin_role_ids"), field_name="管理者・モデレーターロール"
+        )
     if "exempt_role_ids" in payload:
         fields["exempt_role_ids"] = _require_int_list(payload.get("exempt_role_ids"), field_name="除外ロール")
     if any(key in payload for key in ("decay_per_minute", "weights", "thresholds")):
@@ -1111,6 +1125,11 @@ def create_app(
         ai_usage = await ai_moderation.get_usage(
             database, cycle=ai_moderation.cycle_key(reset_day=ai_config.cycle_reset_day), config=ai_config
         )
+        roles = snapshot.get("roles") or []
+        # 保存済みなのに一覧に無いロール（削除済み・スナップショット未取得）も、選んだまま残す。
+        known_role_ids = {str(role.get("id")) for role in roles}
+        extra_admin_ids = [role_id for role_id in current.admin_role_ids if str(role_id) not in known_role_ids]
+        extra_exempt_ids = [role_id for role_id in current.exempt_role_ids if str(role_id) not in known_role_ids]
         return render(
             request,
             "settings.html",
@@ -1120,8 +1139,11 @@ def create_app(
             settings=current,
             thresholds=thresholds,
             weights=heat.weights_for(current.overrides),
+            weight_labels=WEIGHT_LABELS,
             channels=snapshot.get("channels") or [],
-            roles=snapshot.get("roles") or [],
+            roles=roles,
+            extra_admin_ids=extra_admin_ids,
+            extra_exempt_ids=extra_exempt_ids,
             ai_usage=ai_usage,
             ai_available=ai_config.enabled,
             extra_excluded_ids=[
@@ -1167,6 +1189,12 @@ def create_app(
         # AI 設定はチェックボックスの未送信を明示的な真偽にする（OFF に戻せるように）。
         payload["ai_moderation_enabled"] = "1" if form.get("ai_moderation_enabled") else "0"
         payload["ai_dry_run"] = "1" if form.get("ai_dry_run") else "0"
+        # ロールは複数選択（select multiple）とカンマ区切りテキストの両方を受ける。
+        # 複数選択では空の hidden 値を先頭に送るため、1 件だけなら文字列として扱う。
+        for key in ("admin_role_ids", "exempt_role_ids"):
+            raw_role_ids = form.getlist(key)
+            if raw_role_ids:
+                payload[key] = raw_role_ids[0] if len(raw_role_ids) == 1 else raw_role_ids
         # 除外チャンネルは複数選択（select multiple）とカンマ区切りテキストの両方を受ける。
         raw_channels = form.getlist("ai_excluded_channel_ids")
         payload["ai_excluded_channel_ids"] = raw_channels[0] if len(raw_channels) == 1 else raw_channels
@@ -1203,9 +1231,9 @@ def create_app(
                 status_code=302,
             )
         if role_validation.dry_run_disable_needs_admin(current, payload) and not can_assign:
-            # 隔離ロールは未変更でも、ドライランを OFF にすると隔離が実際に動き出す。
+            # 隔離ロールは未変更でも、お試し監視を OFF にすると隔離が実際に動き出す。
             return RedirectResponse(
-                f"/guilds/{guild_id}/settings?error={quote('お試し監視（ドライラン）を OFF にするには管理者（Administrator）だけが行えます。')}",
+                f"/guilds/{guild_id}/settings?error={quote('お試し監視を OFF にするには管理者（Administrator）だけが行えます。')}",
                 status_code=302,
             )
         try:
@@ -1259,6 +1287,10 @@ def create_app(
         database = db(request)
         current = await welcome.get_settings(database, guild_id)
         snapshot = bot_bridge.find_guild(guild_id) or {}
+        roles = snapshot.get("roles") or []
+        # 保存済みなのに一覧に無いロール（削除済み・スナップショット未取得）も、選んだまま残す。
+        known_role_ids = {str(role.get("id")) for role in roles}
+        extra_auto_ids = [role_id for role_id in current.auto_role_ids if str(role_id) not in known_role_ids]
         return render(
             request,
             "welcome.html",
@@ -1267,7 +1299,8 @@ def create_app(
             active="welcome",
             settings=current,
             channels=snapshot.get("channels") or [],
-            roles=snapshot.get("roles") or [],
+            roles=roles,
+            extra_auto_ids=extra_auto_ids,
             saved=request.query_params.get("saved"),
             error=request.query_params.get("error"),
         )
@@ -1277,6 +1310,10 @@ def create_app(
         guild = await guild_access(session, guild_id)
         form = await request.form()
         payload = dict(form)
+        # 自動付与ロールは複数選択（select multiple）とカンマ区切りテキストの両方を受ける。
+        raw_auto_role_ids = form.getlist("auto_role_ids")
+        if raw_auto_role_ids:
+            payload["auto_role_ids"] = raw_auto_role_ids[0] if len(raw_auto_role_ids) == 1 else raw_auto_role_ids
         check_csrf(request, session, payload)
         database = db(request)
         try:
@@ -1293,8 +1330,8 @@ def create_app(
                     fields[key] = value
             if form.get("embed_color") not in (None, ""):
                 fields["embed_color"] = form.get("embed_color")
-            if form.get("auto_role_ids") is not None:
-                fields["auto_role_ids"] = _require_int_list(form.get("auto_role_ids"), field_name="自動付与ロール")
+            if "auto_role_ids" in payload:
+                fields["auto_role_ids"] = _require_int_list(payload.get("auto_role_ids"), field_name="自動付与ロール")
             fields["enabled"] = form.get("enabled") in ("1", "true", "on", "yes")
             current = await welcome.get_settings(database, guild_id)
             role_validation.validate_welcome_fields(bot_bridge.find_guild(guild_id), fields, current=current)
@@ -1564,7 +1601,7 @@ def create_app(
         if role_validation.dry_run_disable_needs_admin(current, payload) and not can_assign:
             raise HTTPException(
                 status_code=403,
-                detail="お試し監視（ドライラン）を OFF にするには管理者（Administrator）だけが行えます。",
+                detail="お試し監視を OFF にするには管理者（Administrator）だけが行えます。",
             )
         try:
             ai_changed = ai_settings_changed(current, payload)

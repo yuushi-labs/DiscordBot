@@ -372,7 +372,7 @@ def test_all_pages_render_after_login(seeded):
         pages = {
             "/": "おかえりなさい",
             "/guilds/100/settings": "管理・荒らし対策の設定",
-            "/guilds/100/welcome": "ライブプレビュー",
+            "/guilds/100/welcome": "プレビュー",
             "/guilds/100/analytics": "日別の検知件数",
             "/guilds/100/logs": "検知ログ",
         }
@@ -437,6 +437,138 @@ def test_settings_html_form_saves_and_unchecks_dry_run(seeded):
         assert fetched["preset"] == "relaxed"
         assert fetched["dry_run"] is False
         assert fetched["admin_role_ids"] == [1, 2]
+
+
+_ROLE_SNAPSHOT = {
+    "ready": True,
+    "guilds": [
+        {
+            "id": GOOD_GUILD,
+            "name": "管理サーバー",
+            "bot_top_role_position": 50,
+            "channels": [{"id": 555, "name": "mod-log", "type": "text"}],
+            "roles": [
+                {
+                    "id": 1,
+                    "name": "モデレーター",
+                    "position": 10,
+                    "permissions": 0,
+                    "managed": False,
+                    "is_default": False,
+                    "channel_overwrites": {},
+                },
+                {
+                    "id": 2,
+                    "name": "準モデレーター",
+                    "position": 5,
+                    "permissions": 0,
+                    "managed": False,
+                    "is_default": False,
+                    "channel_overwrites": {},
+                },
+                {
+                    "id": 77,
+                    "name": "@everyone",
+                    "position": 0,
+                    "permissions": 0,
+                    "managed": False,
+                    "is_default": True,
+                    "channel_overwrites": {},
+                },
+            ],
+        }
+    ],
+    "latency_ms": 5,
+}
+
+
+def test_settings_role_fields_use_multi_select_and_accept_lists(seeded):
+    """ロール一覧が取れるときは複数選択（@everyone は除く）。選択なしの送信で消え、既存の文字列送信も動く。"""
+    bot_bridge.set_snapshot(_ROLE_SNAPSHOT)
+    try:
+        app = create_app(settings=web_settings(seeded.parent), oauth_client=FakeOAuth())
+        with TestClient(app) as client:
+            me = login(client)
+            page = client.get(f"/guilds/{GOOD_GUILD}/settings")
+            assert page.status_code == 200
+            assert 'name="admin_role_ids" multiple' in page.text
+            assert "管理者・モデレーターロール" in page.text
+            # @everyone は候補に出さない（選択させない）。
+            assert 'value="77"' not in page.text
+
+            response = client.post(
+                f"/guilds/{GOOD_GUILD}/settings",
+                data={
+                    "csrf": me["csrf"],
+                    "preset": "standard",
+                    "admin_role_ids": ["", "1", "2"],
+                    "exempt_role_ids": [""],
+                },
+                follow_redirects=False,
+            )
+            assert response.status_code == 302
+            assert "saved=1" in response.headers["location"]
+            fetched = client.get(f"/api/guilds/{GOOD_GUILD}/settings").json()
+            assert fetched["admin_role_ids"] == [1, 2]
+            assert fetched["exempt_role_ids"] == []
+    finally:
+        bot_bridge.set_snapshot({"ready": False, "guilds": [], "latency_ms": None})
+
+
+def test_settings_keeps_saved_roles_missing_from_the_role_list(seeded):
+    """Bot のロール一覧に無い保存済み ID（削除済み・未取得）も選択状態で表示し、保存で消さない。"""
+
+    async def seed() -> None:
+        database = Database(seeded)
+        await database.connect()
+        await guild_settings.update_settings(database, GOOD_GUILD, admin_role_ids=[42])
+        await database.close()
+
+    asyncio.run(seed())
+    bot_bridge.set_snapshot(_ROLE_SNAPSHOT)
+    try:
+        app = create_app(settings=web_settings(seeded.parent), oauth_client=FakeOAuth())
+        with TestClient(app) as client:
+            login(client)
+            page = client.get(f"/guilds/{GOOD_GUILD}/settings")
+            assert page.status_code == 200
+            assert 'value="42" selected' in page.text
+            assert "一覧にないロール" in page.text
+    finally:
+        bot_bridge.set_snapshot({"ready": False, "guilds": [], "latency_ms": None})
+
+
+def test_welcome_auto_roles_use_multi_select_and_accept_lists(seeded):
+    """ウェルカムの自動付与ロールも、ロール一覧があるときは複数選択で送れる。"""
+    bot_bridge.set_snapshot(_ROLE_SNAPSHOT)
+    try:
+        app = create_app(settings=web_settings(seeded.parent), oauth_client=FakeOAuth())
+        with TestClient(app) as client:
+            me = login(client)
+            page = client.get(f"/guilds/{GOOD_GUILD}/welcome")
+            assert page.status_code == 200
+            assert 'name="auto_role_ids" multiple' in page.text
+            assert "カードの色" in page.text
+            assert "カードのタイトル" in page.text
+            assert "プレビュー" in page.text
+            response = client.post(
+                f"/guilds/{GOOD_GUILD}/welcome",
+                data={
+                    "csrf": me["csrf"],
+                    "auto_role_ids": ["", "1"],
+                    "enabled": "1",
+                    "embed_color": "#123456",
+                    "embed_title": "ようこそ",
+                    "join_message": "{user} さん、ようこそ！",
+                    "leave_message": "またね",
+                },
+                follow_redirects=False,
+            )
+            assert response.status_code == 302
+            assert "saved=1" in response.headers["location"]
+            assert client.get(f"/api/guilds/{GOOD_GUILD}/welcome").json()["auto_role_ids"] == [1]
+    finally:
+        bot_bridge.set_snapshot({"ready": False, "guilds": [], "latency_ms": None})
 
 
 async def test_run_bot_and_web_starts_both(monkeypatch):
@@ -917,7 +1049,7 @@ def test_settings_page_explains_terms_and_marks_unsaved_changes(seeded):
         login(client)
         page = client.get(f"/guilds/{GOOD_GUILD}/settings")
     assert "用語の説明" in page.text
-    assert "Heat（ヒート）" in page.text
+    assert "危険度スコア（Heat）" in page.text
     assert "data-dirty-indicator" in page.text
     assert "data-dirty-form" in page.text
 

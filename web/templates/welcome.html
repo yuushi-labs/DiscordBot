@@ -32,7 +32,7 @@
           {% endif %}
         </label>
         <label class="field">
-          <span>Embed カラー</span>
+          <span>カードの色</span>
           <input type="color" name="embed_color" value="#{{ '%06X' | format(settings.embed_color) }}" />
         </label>
       </div>
@@ -45,7 +45,7 @@
     <section class="card">
       <h2>メッセージ</h2>
       <label class="field">
-        <span>Embed タイトル</span>
+        <span>カードのタイトル</span>
         <input type="text" id="embed_title" name="embed_title" value="{{ settings.embed_title }}" maxlength="256" />
       </label>
       <label class="field">
@@ -61,15 +61,9 @@
 
     <section class="card">
       <h2>自動付与ロール</h2>
-      <label class="field">
-        <span>入室時に付けるロールの ID（カンマ区切り）</span>
-        <input type="text" name="auto_role_ids" value="{{ settings.auto_role_ids | join(', ') }}" placeholder="123456789012345678" />
-      </label>
-      {% if roles %}
-      <p class="muted small">候補:
-        {% for role in roles %}{{ role.name }}（{{ role.id }}）{% if not loop.last %} / {% endif %}{% endfor %}
-      </p>
-      {% endif %}
+      {% with name='auto_role_ids', label='入室時に付けるロール', hint='入室した人全員に付きます。', current_ids=settings.auto_role_ids, extra_ids=extra_auto_ids, size=5 %}
+      {% include "_role_multiselect.html" %}
+      {% endwith %}
       <p class="alert alert-warn small">Bot のロールが対象ロールより下にあると付与に失敗します。サーバー設定 → ロール で Bot を上へ移動してください。</p>
     </section>
 
@@ -80,7 +74,7 @@
   </form>
 
   <aside class="preview-panel">
-    <h2>ライブプレビュー</h2>
+    <h2>プレビュー</h2>
     <p class="muted small">いま入力している内容が、実際の入室時にどう見えるか（サンプルユーザーで表示）。</p>
     <div class="preview-embed" id="preview_embed">
       <div class="preview-title" id="preview_title">{{ settings.embed_title }}</div>
