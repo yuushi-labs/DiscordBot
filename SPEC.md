@@ -453,7 +453,7 @@ Ticket Tool / Carl-bot / MEE6 / ProBot / GiveawayBot / Wick などのレビュ�
 - **ギルド単位の opt-in（既定 OFF）**: キーが設定されているだけでは全ギルドで動かない。`guild_settings.ai_moderation_enabled` を管理者が明示的に ON にしたギルドだけが対象。
 - **AI 専用ドライラン（既定 ON）**: `guild_settings.ai_dry_run`。ON の間は判定ログ（`ai_detections`・検知ログ Embed）だけを残し、削除・Heat 加算・処罰は行わない。
 - **処置の上限**: AI 単独での Kick / BAN は行わない。アウト帯でも「削除＋警告 / タイムアウト / 削除のみ」の範囲（`ai_out_action`）に限り、隔離・Kick・BAN は既存のローカル判定（Heat 累積）に委ねる。実行可否・上限は Bot 側の独立ルール（`decide()`）が決める。
-- **判断不能・低確信度**: `category == "uncertain"` または `confidence < JEV_MIN_CONFIDENCE`（既定 0.6。カテゴリと悪質度の小さい方）のときは Heat 加算も処罰もせず、ローカル判定へ委ねる。
+- **判断不能・低確信度**: `category == "uncertain"` または `confidence < サーバー設定の ai_min_confidence`（既定 0.6。`JEV_MIN_CONFIDENCE` は既定値。カテゴリと悪質度の `confidence` の小さい方）のときは Heat 加算も処罰もせず、ローカル判定へ委ねる。
 - **全体ドライラン（`dry_run`）との連携**: ON のギルドでは AI 判定を実行しても削除・Heat・処罰を行わずログのみ。
 
 #### 2. 判定前ローカル足切り・入力の最小化
@@ -479,12 +479,12 @@ AI に送るのは「ローカル判定で何も検知しなかった投稿」�
 
 #### 4. 予算管理（仮予約＋実精算）・レート制限
 
-- **サイクル**: 毎月 **17 日 00:00 UTC**（日本時間 09:00）境界（`JEV_CYCLE_RESET_DAY` で変更可）。`ai_usage_cycles`（`cycle_key` = 開始日 / `input_tokens` / `estimated_usd` / `stopped_at`）に積算し、`estimated_usd` が **ローカル予算ガード**の上限（既定 `$4.70`）に達したら当サイクルは自動停止（`stopped_at`）。
+- **サイクル**: 毎月 **17 日 00:00 UTC**（日本時間 09:00）境界（`JEV_CYCLE_RESET_DAY` で変更可）。`ai_usage_cycles`（`cycle_key` = 開始日 / `input_tokens` / `estimated_usd` / `stopped_at`）に積算し、**確定額** `estimated_usd` が **ローカル予算ガード**の上限（既定 `$4.70`）に達したら当サイクルは自動停止（`stopped_at`）。通信中の仮予約で空き枠が埋まっているだけのときは、その呼び出しを見送るだけでサイクルは停止しない（精算後に再び使える）。
 - **仮予約**: 短い `Database.transaction()` 内で「同サイクルの確定消費＋未精算 `reserved` の合計＋今回の最大想定コスト ≦ 上限」を原子的に検証し、`ai_reservations` に `reserved` で登録して即ロックを解放。**HTTP 通信中は DB ロックを持たない**。
 - **実精算**: 通信後に `WHERE reservation_id = ? AND status = 'reserved'` の条件付き `UPDATE` で精算し、影響 1 件のときだけ `ai_usage_cycles` へ加算する（タイムアウト処理とレスポンス到着が競合しても二重計上しない）。加算先は常に **`reservation.cycle_key`** のサイクル（17 日の切り替えを跨いでも新サイクルを消費しない）。
 - **`usage` 欠落・タイムアウト・不正応答**: API 側で課金済みの可能性を見込み、仮予約額（安全側の見積もり）で確定計上する。
 - **再起動時の回収**: `setup_hook`／`cogs/antiraid.py` の `cog_load()` で `status = 'reserved'` の残骸を回収し、`reservation.cycle_key` へ確定計上（`recovered`）。期限切れの仮予約も次の予約時に回収する。
-- **レート制限・同時実行**: ギルドごとの回数制限（既定 12 回 / 60 秒）と `asyncio.Semaphore` による同時実行上限（既定 2）。連続エラー時はサーキットブレーカー（既定 3 回で 120 秒停止）で AI 呼び出しを止める。
+- **レート制限・同時実行**: ギルドごとの回数制限（既定 12 回 / 60 秒）と `asyncio.Semaphore` による同時実行上限（既定 2）。同時実行枠は予算の仮予約より先に取得し、待ち時間にも上限（5 秒）を設ける。連続エラー時はサーキットブレーカー（既定 3 回で 120 秒停止。冷却後は 1 件だけ試験し、停止前の呼び出しの成功では解除しない）で AI 呼び出しを止める。
 
 #### 5. API 障害・プロンプトインジェクション対策
 
