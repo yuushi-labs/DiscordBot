@@ -456,6 +456,124 @@ def test_log_embed_hides_content_when_absent():
 
 
 # --------------------------------------------------------------------------- #
+# イベント受信（raw イベント・除外・Bot 投稿）
+# --------------------------------------------------------------------------- #
+async def _capture_events(bot, db, monkeypatch) -> list:
+    """Cog の `_emit` を差し替え、受信したイベントだけを集める。"""
+    await _enabled(db)
+    cog = bot.get_cog("AuditLogging")
+    events: list[audit_service.LogEvent] = []
+
+    async def fake_emit(guild, config, event, **kwargs):
+        events.append(event)
+
+    monkeypatch.setattr(cog, "_emit", fake_emit)
+    guild = MagicMock(spec=discord.Guild)
+    guild.id = GUILD
+    guild.unavailable = False
+    monkeypatch.setattr(bot, "get_guild", lambda guild_id: guild if guild_id == GUILD else None)
+    return cog, events
+
+
+async def test_raw_message_delete_records_uncached_message(bot, db, monkeypatch):
+    cog, events = await _capture_events(bot, db, monkeypatch)
+    payload = MagicMock(spec=discord.RawMessageDeleteEvent)
+    payload.guild_id = GUILD
+    payload.channel_id = 10
+    payload.message_id = 20
+    payload.cached_message = None
+    await cog.on_raw_message_delete(payload)
+    assert [event.event_type for event in events] == ["message_delete"]
+    assert events[0].message_id == 20 and events[0].channel_id == 10
+    assert events[0].content is None
+    assert "取得できませんでした" in events[0].detail["notice"]
+
+
+async def test_raw_message_delete_records_cached_content_and_skips_bots(bot, db, monkeypatch):
+    cog, events = await _capture_events(bot, db, monkeypatch)
+    author = MagicMock(spec=discord.Member)
+    author.bot = False
+    author.id = 42
+    author.__str__ = lambda self: "投稿者"
+    message = MagicMock(spec=discord.Message)
+    message.author = author
+    message.content = "消えた本文"
+    message.created_at = datetime.now(UTC)
+    message.attachments = []
+    payload = MagicMock(spec=discord.RawMessageDeleteEvent)
+    payload.guild_id = GUILD
+    payload.channel_id = 10
+    payload.message_id = 20
+    payload.cached_message = message
+    await cog.on_raw_message_delete(payload)
+    assert events[0].content == "消えた本文"
+
+    author.bot = True
+    await cog.on_raw_message_delete(payload)
+    assert len(events) == 1, "Bot の投稿は記録しない"
+
+
+async def test_raw_message_delete_skips_excluded_and_log_channels(bot, db, monkeypatch):
+    cog, events = await _capture_events(bot, db, monkeypatch)
+    await audit_service.save_config(db, GUILD, updated_by=7, exclude_add=10)
+    payload = MagicMock(spec=discord.RawMessageDeleteEvent)
+    payload.guild_id = GUILD
+    payload.channel_id = 10
+    payload.message_id = 20
+    payload.cached_message = None
+    await cog.on_raw_message_delete(payload)
+    assert events == []
+    # ログ送信先自身も監視しない（無限ループ防止）。
+    payload.channel_id = 999
+    await cog.on_raw_message_delete(payload)
+    assert events == []
+
+
+async def test_raw_bulk_delete_uses_gateway_message_ids(bot, db, monkeypatch):
+    cog, events = await _capture_events(bot, db, monkeypatch)
+
+    async def fake_actor(*args, **kwargs):
+        assert kwargs.get("count") == 3
+        return 7, "モデレーター"
+
+    monkeypatch.setattr(cog, "_audit_actor", fake_actor)
+    payload = MagicMock(spec=discord.RawBulkMessageDeleteEvent)
+    payload.guild_id = GUILD
+    payload.channel_id = 10
+    payload.message_ids = {1, 2, 3}
+    payload.cached_messages = []
+    await cog.on_raw_bulk_message_delete(payload)
+    assert [event.event_type for event in events] == ["message_bulk_delete"]
+    assert events[0].detail["count"] == "3 件"
+    assert events[0].actor_id == 7
+    assert "3 件は Bot のキャッシュに無い" in events[0].detail["notice"]
+
+
+async def test_raw_message_edit_skips_unchanged_content(bot, db, monkeypatch):
+    cog, events = await _capture_events(bot, db, monkeypatch)
+    author = MagicMock(spec=discord.Member)
+    author.bot = False
+    author.id = 42
+    author.__str__ = lambda self: "投稿者"
+    cached = MagicMock(spec=discord.Message)
+    cached.author = author
+    cached.content = "同じ本文"
+    payload = MagicMock(spec=discord.RawMessageUpdateEvent)
+    payload.guild_id = GUILD
+    payload.channel_id = 10
+    payload.message_id = 20
+    payload.data = {"content": "同じ本文"}
+    payload.cached_message = cached
+    await cog.on_raw_message_edit(payload)
+    assert events == []
+    payload.data = {"content": "新しい本文"}
+    await cog.on_raw_message_edit(payload)
+    assert [event.event_type for event in events] == ["message_edit"]
+    assert events[0].content == "新しい本文"
+    assert events[0].detail["before_content"] == "同じ本文"
+
+
+# --------------------------------------------------------------------------- #
 # スキーマ v12 への移行
 # --------------------------------------------------------------------------- #
 async def test_migration_from_v11_adds_audit_tables(tmp_path, monkeypatch):

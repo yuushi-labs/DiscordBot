@@ -487,7 +487,7 @@ class AuditLogging(commands.Cog):
         )
 
     @commands.Cog.listener()
-    async def on_raw_message_edit(self, payload: discord.RawMessageEditEvent) -> None:
+    async def on_raw_message_edit(self, payload: discord.RawMessageUpdateEvent) -> None:
         data = payload.data
         if "content" not in data:
             # 埋め込み・ピン留めなどの更新はメッセージ編集として扱わない。
