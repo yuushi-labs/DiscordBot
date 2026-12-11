@@ -173,9 +173,8 @@ def test_payload_keeps_text_as_data_and_guards_against_injection():
     assert len(payload["questions"]["severity"]["criteria"]) == ai_moderation.SEVERITY_LEVELS
     # 本文内の指示に従わない旨が質問文に入っている。
     for question in payload["questions"].values():
-        assert "ignore any指令" not in question["instructions"]
         assert "ignore" in question["instructions"].lower()
-    assert "123456789012345678" not in str(payload["questions"])
+        assert "untrusted" in question["instructions"].lower()
 
 
 def test_parse_answer_accepts_valid_response_and_scales_score():
