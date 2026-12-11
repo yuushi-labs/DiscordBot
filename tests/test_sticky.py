@@ -931,18 +931,75 @@ async def test_active_claim_keeps_another_owners_protection(db):
 # 送信途中で止まった投稿の照合（pending_since）
 # --------------------------------------------------------------------------- #
 class _HistoryChannel(_FakeChannel):
-    """`history()` で直近のメッセージを返すチャンネル。"""
+    """`history()` で直近のメッセージを返すチャンネル（`after` も受ける）。"""
 
-    def __init__(self, messages: list, **kwargs) -> None:
+    def __init__(self, messages: list, *, history_error: Exception | None = None, **kwargs) -> None:
         super().__init__(**kwargs)
         self._messages = messages
+        self._history_error = history_error
+        self.history_calls: list[dict] = []
 
-    def history(self, limit: int = 10):
+    def history(self, limit: int = 10, **kwargs):
+        self.history_calls.append({"limit": limit, **kwargs})
+        if self._history_error is not None:
+
+            async def failing():
+                raise self._history_error
+                yield  # pragma: no cover
+
+            return failing()
+        after = kwargs.get("after")
+
         async def iterate():
             for message in self._messages:
+                if after is not None and message.created_at < after:
+                    continue
                 yield message
 
         return iterate()
+
+
+class _FakeTextChannel(discord.TextChannel):
+    """`isinstance(channel, discord.TextChannel)` を通す最小限のテスト用チャンネル。"""
+
+    def __init__(self, channel_id: int = CHANNEL, *, can_send: bool = True, can_manage: bool = True) -> None:
+        self.id = channel_id
+        self._can_send = can_send
+        self._can_manage = can_manage
+
+    @property
+    def mention(self) -> str:
+        return f"<#{self.id}>"
+
+    def permissions_for(self, member) -> SimpleNamespace:
+        return SimpleNamespace(send_messages=self._can_send, manage_messages=self._can_manage)
+
+
+class _Ctx:
+    """コマンドのテストに必要な範囲だけの `commands.Context`。"""
+
+    def __init__(self, guild, channel, *, author_id: int = 7) -> None:
+        self.guild = guild
+        self.channel = channel
+        self.author = SimpleNamespace(id=author_id)
+        self.interaction = None
+        self.sent: list[discord.Embed] = []
+
+    async def send(self, embed=None, **kwargs) -> None:
+        self.sent.append(embed)
+
+
+@contextlib.contextmanager
+def _patched_guild(cog, guild, *, bot_user_id: int = 1):
+    """`bot.get_guild()` と `bot.user` をテスト用のギルドに差し替える。"""
+    original = cog.bot.get_guild
+    cog.bot.get_guild = lambda guild_id: guild
+    try:
+        with patch.object(type(cog.bot), "user", new_callable=PropertyMock) as user:
+            user.return_value = SimpleNamespace(id=bot_user_id)
+            yield
+    finally:
+        cog.bot.get_guild = original
 
 
 def _bot_message(message_id: int, content: str = "本文", *, seconds_ago: int = 0) -> SimpleNamespace:
@@ -1031,3 +1088,240 @@ async def test_reconcile_clears_the_mark_when_no_message_matches(bot, db):
     cleared = await sticky_service.get_sticky(db, GUILD, CHANNEL)
     assert cleared.last_message_id is None
     assert cleared.pending_since is None
+
+
+async def test_reconcile_finds_the_message_beyond_the_recent_ten(bot, db):
+    """停止中に新着が 10 件以上あっても、印より後の自分の投稿を見つけて引き継ぐ。"""
+    cog = bot.get_cog("Sticky")
+    await sticky_service.save_config(db, GUILD, enabled=True)
+    await sticky_service.upsert_sticky(db, GUILD, CHANNEL, "本文")
+    sticky = await sticky_service.get_sticky(db, GUILD, CHANNEL)
+    assert await sticky_service.begin_send(db, GUILD, CHANNEL, expected_created_at=sticky.created_at)
+    # 自分の投稿（少し前）のあとに、ほかの人の新着が 15 件並ぶ。
+    messages = [_bot_message(800 + index, "新着") for index in range(15)] + [_bot_message(700, "本文", seconds_ago=30)]
+    channel = _HistoryChannel(messages)
+    guild = SimpleNamespace(id=GUILD, me=SimpleNamespace(id=1), get_channel=lambda channel_id: channel)
+
+    with _patched_guild(cog, guild):
+        assert await cog._reconcile_channel(GUILD, CHANNEL) is True
+
+    adopted = await sticky_service.get_sticky(db, GUILD, CHANNEL)
+    assert adopted.last_message_id == 700
+    assert adopted.pending_since is None
+
+
+async def test_reconcile_keeps_the_mark_when_history_fails(bot, db):
+    """履歴を取れないときは印を残す（投稿 ID を復旧できるまで貼り直さない）。"""
+    cog = bot.get_cog("Sticky")
+    await sticky_service.save_config(db, GUILD, enabled=True)
+    await sticky_service.upsert_sticky(db, GUILD, CHANNEL, "本文")
+    sticky = await sticky_service.get_sticky(db, GUILD, CHANNEL)
+    assert await sticky_service.begin_send(db, GUILD, CHANNEL, expected_created_at=sticky.created_at)
+    error = discord.HTTPException(SimpleNamespace(status=500, reason="Server Error"), "boom")
+    channel = _HistoryChannel([], history_error=error)
+    guild = SimpleNamespace(id=GUILD, me=SimpleNamespace(id=1), get_channel=lambda channel_id: channel)
+
+    with _patched_guild(cog, guild):
+        assert await cog._reconcile_channel(GUILD, CHANNEL) is False
+
+    kept = await sticky_service.get_sticky(db, GUILD, CHANNEL)
+    assert kept.pending_since is not None
+    assert kept.last_message_id is None
+
+
+async def test_post_waits_until_the_pending_send_is_reconciled(bot, db):
+    """未確定の送信が残っていて照合できない間は、新しい投稿をしない（二重を防ぐ）。"""
+    cog = bot.get_cog("Sticky")
+    await sticky_service.save_config(db, GUILD, enabled=True)
+    await sticky_service.upsert_sticky(db, GUILD, CHANNEL, "本文")
+    sticky = await sticky_service.get_sticky(db, GUILD, CHANNEL)
+    assert await sticky_service.begin_send(db, GUILD, CHANNEL, expected_created_at=sticky.created_at)
+    error = discord.HTTPException(SimpleNamespace(status=500, reason="Server Error"), "boom")
+    channel = _HistoryChannel([], history_error=error)
+    guild = SimpleNamespace(id=GUILD, me=SimpleNamespace(id=1), get_channel=lambda channel_id: channel)
+
+    with _patched_guild(cog, guild):
+        assert await cog._post(guild, channel) is None
+
+    assert channel.sent == []
+    assert (await sticky_service.get_sticky(db, GUILD, CHANNEL)).pending_since is not None
+
+
+async def test_post_reconciles_a_pending_mark_before_posting(bot, db):
+    """未確定の送信が見つかったら引き継ぎ、同じ本文を貼り直さない。"""
+    cog = bot.get_cog("Sticky")
+    await sticky_service.save_config(db, GUILD, enabled=True)
+    await sticky_service.upsert_sticky(db, GUILD, CHANNEL, "本文")
+    sticky = await sticky_service.get_sticky(db, GUILD, CHANNEL)
+    assert await sticky_service.begin_send(db, GUILD, CHANNEL, expected_created_at=sticky.created_at)
+    channel = _HistoryChannel([_bot_message(700)], last_message_id=700)
+    guild = SimpleNamespace(id=GUILD, me=SimpleNamespace(id=1), get_channel=lambda channel_id: channel)
+
+    with _patched_guild(cog, guild):
+        assert await cog._post(guild, channel) is None
+
+    assert channel.sent == []
+    adopted = await sticky_service.get_sticky(db, GUILD, CHANNEL)
+    assert adopted.last_message_id == 700
+    assert adopted.pending_since is None
+
+
+async def test_resume_schedules_a_forced_republish(bot, db, monkeypatch):
+    """/sticky resume は最新メッセージが自分でも貼り直す（一時停止中の本文変更を反映）。"""
+    cog = bot.get_cog("Sticky")
+    await sticky_service.upsert_sticky(db, GUILD, CHANNEL, "本文")
+    await sticky_service.set_paused(db, GUILD, CHANNEL, paused=True)
+    channel = _FakeTextChannel()
+    guild = SimpleNamespace(id=GUILD, me=SimpleNamespace(id=1), get_channel=lambda channel_id: channel)
+    ctx = _Ctx(guild, channel)
+    scheduled: list[dict] = []
+    monkeypatch.setattr(cog, "_schedule", lambda guild, channel, **kwargs: scheduled.append((guild, channel, kwargs)))
+
+    await cog._set_paused(ctx, channel, paused=False)
+
+    assert len(scheduled) == 1
+    assert scheduled[0][2] == {"debounce": False, "force": True}
+    assert (await sticky_service.get_sticky(db, GUILD, CHANNEL)).paused is False
+
+
+async def test_resume_ignores_a_channel_that_is_not_paused(bot, db, monkeypatch):
+    """再開の対象は「登録済みかつ一時停止中」だけ（未登録・再開済みは理由も表示しない）。"""
+    cog = bot.get_cog("Sticky")
+    await sticky_service.upsert_sticky(db, GUILD, CHANNEL, "本文")
+    channel = _FakeTextChannel()
+    guild = SimpleNamespace(id=GUILD, me=SimpleNamespace(id=1), get_channel=lambda channel_id: channel)
+    ctx = _Ctx(guild, channel)
+    scheduled: list[dict] = []
+    monkeypatch.setattr(cog, "_schedule", lambda guild, channel, **kwargs: scheduled.append((guild, channel, kwargs)))
+
+    await cog._set_paused(ctx, channel, paused=False)
+
+    assert scheduled == []
+    assert ctx.sent and "変更はありません" in (ctx.sent[0].title or "")
+
+
+class _ReloadedSticky:
+    """再読み込み後の Cog を模した別クラス（旧 View から委譲できることの確認用）。"""
+
+    def __init__(self) -> None:
+        self.calls: list[tuple] = []
+
+    async def delete_sticky(self, guild_id, channel_id, *, actor_id=None, **kwargs):
+        self.calls.append((guild_id, channel_id, actor_id, kwargs))
+        return True
+
+
+async def test_confirm_delegates_to_the_currently_loaded_cog(bot, db):
+    """再読み込み前の View でも、クラスが違う現在の Cog に削除を委譲できる。"""
+    from cogs.sticky import StickyRemoveView
+    from services import view_state
+
+    cog = bot.get_cog("Sticky")
+    await sticky_service.upsert_sticky(db, GUILD, CHANNEL, "本文")
+    sticky = await sticky_service.get_sticky(db, GUILD, CHANNEL)
+    message_id = 4242
+    await view_state.save(
+        db,
+        message_id=message_id,
+        guild_id=GUILD,
+        kind="sticky_remove",
+        payload={"channel_id": CHANNEL, "created_at": sticky.created_at},
+    )
+    state = await view_state.claim(db, message_id, "sticky_remove")
+    assert state is not None
+
+    reloaded = _ReloadedSticky()
+    replies: list[discord.Embed] = []
+
+    async def followup_send(embed=None, **kwargs):
+        replies.append(embed)
+
+    async def edit_original_response(embed=None, **kwargs):
+        replies.append(embed)
+
+    interaction = SimpleNamespace(
+        guild=SimpleNamespace(id=GUILD),
+        message=SimpleNamespace(id=message_id),
+        user=SimpleNamespace(id=7),
+        client=SimpleNamespace(get_cog=lambda name: reloaded),
+        followup=SimpleNamespace(send=followup_send),
+        edit_original_response=edit_original_response,
+    )
+    view = StickyRemoveView(cog)
+
+    await view._delete(interaction, db, state)
+
+    assert len(reloaded.calls) == 1
+    assert reloaded.calls[0][:3] == (GUILD, CHANNEL, 7)
+    assert reloaded.calls[0][3]["expected_created_at"] == sticky.created_at
+    assert replies and "削除しました" in (replies[-1].title or "")
+
+
+async def test_finish_state_marks_the_confirmation_done_when_delete_fails(bot, db, monkeypatch):
+    """確認行を消せなくても `executing` のまま残さず、再起動時の「結果不明」にしない。"""
+    from cogs.sticky import StickyRemoveView
+    from services import view_state
+
+    cog = bot.get_cog("Sticky")
+    view = StickyRemoveView(cog)
+    message_id = 4343
+    await view_state.save(
+        db,
+        message_id=message_id,
+        guild_id=GUILD,
+        kind="sticky_remove",
+        payload={"channel_id": CHANNEL},
+    )
+    assert await view_state.claim(db, message_id, "sticky_remove") is not None
+
+    async def boom(*args, **kwargs):
+        raise RuntimeError("database is locked")
+
+    monkeypatch.setattr(view_state, "delete", boom)
+
+    assert await view._finish_state(db, message_id) is False
+    assert await view_state.recover_interrupted(db) == 0
+    state = await view_state.get(db, message_id)
+    assert view_state.status_of(state) == view_state.STATUS_CANCELED
+    # 再実行の対象にも戻らない。
+    assert await view_state.claim(db, message_id, "sticky_remove") is None
+
+
+async def test_disable_does_not_cancel_a_reservation_made_while_waiting(bot, db):
+    """OFF の待機中に始まった ON は、直列化されて OFF の取消に巻き込まれない。"""
+    cog = bot.get_cog("Sticky")
+    await sticky_service.save_config(db, GUILD, enabled=True)
+    await sticky_service.upsert_sticky(db, GUILD, CHANNEL, "本文")
+    channel = _FakeTextChannel()
+    guild = SimpleNamespace(id=GUILD, me=SimpleNamespace(id=1), get_channel=lambda channel_id: channel)
+    ctx = _Ctx(guild, channel)
+
+    gate = asyncio.Event()
+
+    async def in_flight() -> None:
+        await gate.wait()
+
+    post_task = asyncio.create_task(in_flight())
+    cog._inflight[post_task] = GUILD
+    disable = asyncio.create_task(cog.disable_command(ctx))
+    try:
+        await asyncio.sleep(0.05)
+        # OFF を保存して、進行中の貼り直しを待っている。
+        assert (await sticky_service.get_config(db, GUILD)).enabled is False
+        enable = asyncio.create_task(cog.enable_command(ctx))
+        await asyncio.sleep(0.05)
+        # 設定変更はギルド単位で直列化されている（OFF が終わるまで ON を保存しない）。
+        assert (await sticky_service.get_config(db, GUILD)).enabled is False
+        gate.set()
+        await asyncio.wait_for(disable, timeout=5)
+        await asyncio.wait_for(enable, timeout=5)
+    finally:
+        gate.set()
+        for task in list(cog._tasks.values()):
+            task.cancel()
+        with contextlib.suppress(BaseException):
+            await asyncio.gather(*cog._tasks.values(), return_exceptions=True)
+        cog._tasks.clear()
+
+    assert (await sticky_service.get_config(db, GUILD)).enabled is True
+    assert CHANNEL in cog._force_channels
