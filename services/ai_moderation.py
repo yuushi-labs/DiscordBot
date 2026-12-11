@@ -236,9 +236,9 @@ def normalize_text(text: str, *, max_chars: int = DEFAULT_MAX_INPUT_CHARS) -> st
     if len(value) > raw_limit:
         head = raw_limit * 2 // 3
         tail = raw_limit - head
-        # マスク対象（メール・URL・電話番号）の途中で切らないよう、空白の位置までずらす。
-        cut = _nearest_space_before(value, head) or head
-        end = _nearest_space_after(value, len(value) - tail) or (len(value) - tail)
+        # マスク対象（メール・URL・電話番号）の途中で切らないよう、トークンの境界までずらす。
+        cut = _safe_head_cut(value, head)
+        end = _safe_tail_cut(value, len(value) - tail)
         value = f"{value[:cut]} … {value[end:]}"
     # ロール→チャンネル→ユーザーの順（`<@&123>` をユーザー扱いしない）。
     value = _MENTION_ROLE.sub("@role", value)
@@ -263,20 +263,33 @@ def normalize_text(text: str, *, max_chars: int = DEFAULT_MAX_INPUT_CHARS) -> st
     # 最後の切り詰めでマスク対象の一部が残らないよう、最終結果にもマスクをかけ直す。
     if "@" in result:
         result = _EMAIL.sub("[email]", result)
-    return _PHONE.sub("[phone]", result)
+    result = _PHONE.sub("[phone]", result)
+    # 再マスクでプレースホルダーが伸びても上限を超えないようにする。
+    return result[:max_chars] if len(result) > max_chars else result
 
 
-def _nearest_space_before(text: str, position: int, *, window: int = 40) -> int | None:
-    """`position` 以前で最も近い空白の次を返す（見つからなければ None）。"""
-    start = max(0, position - window)
-    found = text.rfind(" ", start, position + 1)
-    return found + 1 if found >= 0 else None
+# メール・URL・電話番号として連続し得る文字。この並びの途中では切らない。
+_TOKEN_CHARS: Final[frozenset[str]] = frozenset(
+    "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._%+-@:/?#=&~"
+)
 
 
-def _nearest_space_after(text: str, position: int, *, window: int = 40) -> int | None:
-    """`position` 以降で最も近い空白の位置を返す（見つからなければ None）。"""
-    found = text.find(" ", position, min(len(text), position + window))
-    return found if found >= 0 else None
+def _inside_token(text: str, position: int) -> bool:
+    return 0 < position < len(text) and text[position - 1] in _TOKEN_CHARS and text[position] in _TOKEN_CHARS
+
+
+def _safe_head_cut(text: str, position: int) -> int:
+    """先頭側の切り位置を、トークン（メール等）の途中にならない位置まで戻す。"""
+    while position > 0 and _inside_token(text, position):
+        position -= 1
+    return position
+
+
+def _safe_tail_cut(text: str, position: int) -> int:
+    """末尾側の切り位置を、トークンの途中にならない位置まで進める。"""
+    while position < len(text) and _inside_token(text, position):
+        position += 1
+    return position
 
 
 def _url_placeholder(url: str) -> str:

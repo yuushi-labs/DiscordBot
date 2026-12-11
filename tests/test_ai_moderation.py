@@ -153,6 +153,19 @@ def test_normalize_text_does_not_cut_inside_an_email():
     assert "[email]" in ai_moderation.normalize_text("連絡先は alice.secret@example.org です")
 
 
+def test_normalize_text_does_not_leave_an_email_fragment_without_spaces():
+    text = "あ" * 1180 + "alice.secret@example.org" + " " * 600 + "以上"
+    normalized = ai_moderation.normalize_text(text, max_chars=600)
+    assert len(normalized) <= 600
+    assert "alice.secret@example" not in normalized
+    assert "alice" not in normalized
+
+
+def test_normalize_text_remask_never_exceeds_the_limit():
+    text = "hello " * 80 + "9" + "012345x" + "a" * 192
+    assert len(ai_moderation.normalize_text(text, max_chars=600)) <= 600
+
+
 def test_normalize_text_caps_head_and_tail():
     text = "あ" * 2000
     normalized = ai_moderation.normalize_text(text, max_chars=600)

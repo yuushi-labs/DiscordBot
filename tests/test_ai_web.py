@@ -299,6 +299,52 @@ def test_html_does_not_revert_ai_changes_made_while_the_form_was_open(seeded):  
         assert data["ai_moderation_enabled"] is False
 
 
+def test_html_does_not_revert_ai_out_action_changed_while_open(seeded):  # noqa: F811
+    async def enable_timeout() -> None:
+        database = Database(seeded)
+        await database.connect()
+        await guild_settings.update_settings(
+            database, GOOD_GUILD, ai_moderation_enabled=True, ai_dry_run=True, ai_out_action="timeout"
+        )
+        await database.close()
+
+    async def switch_to_warn() -> None:
+        database = Database(seeded)
+        await database.connect()
+        await guild_settings.update_settings(database, GOOD_GUILD, ai_out_action="warn")
+        await database.close()
+
+    asyncio.run(enable_timeout())
+    with TestClient(_app(seeded)) as client:
+        me = login(client)
+        client.get(f"/guilds/{GOOD_GUILD}/settings")
+        asyncio.run(switch_to_warn())
+        response = client.post(
+            f"/guilds/{GOOD_GUILD}/settings",
+            data={
+                "csrf": me["csrf"],
+                "preset": "strict",
+                "ai_moderation_enabled": "1",
+                "ai_dry_run": "1",
+                "ai_out_action": "timeout",
+                "ai_base_ai_moderation_enabled": "1",
+                "ai_base_ai_dry_run": "1",
+                "ai_base_ai_out_action": "timeout",
+                "ai_base_ai_excluded_channel_ids": "",
+                "ai_base_ai_gray_threshold": "40",
+                "ai_base_ai_out_threshold": "70",
+                "ai_base_ai_gray_heat": "3.0",
+                "ai_base_ai_out_heat": "8.0",
+                "ai_base_ai_min_confidence": "0.6",
+            },
+            follow_redirects=False,
+        )
+        assert response.status_code == 302
+        data = client.get(f"/api/guilds/{GOOD_GUILD}/settings").json()
+        assert data["preset"] == "strict"
+        assert data["ai_out_action"] == "warn"
+
+
 def test_html_preserves_float_precision(seeded):  # noqa: F811
     async def seed_confidence() -> None:
         database = Database(seeded)

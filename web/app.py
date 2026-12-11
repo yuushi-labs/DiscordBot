@@ -1066,7 +1066,7 @@ def create_app(
                     _require_int_list(base, field_name="AI 除外チャンネル")
                 ):
                     changed.add(key)
-            elif key in {"ai_gray_threshold", "ai_out_threshold"}:
+            elif key in {"ai_gray_threshold", "ai_out_threshold", "ai_out_action"}:
                 if str(incoming).strip() != str(base).strip():
                     changed.add(key)
             else:
