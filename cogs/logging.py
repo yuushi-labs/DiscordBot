@@ -57,6 +57,7 @@ EVENT_TITLES: dict[str, str] = {
     "settings_update": "⚙️ Bot 設定変更",
     "level_reward_skipped": "🏆 レベル報酬ロールの付与スキップ",
     "level_admin_action": "🏆 レベル管理操作",
+    "sticky_admin_action": "📌 スティッキー管理操作",
 }
 
 EVENT_COLORS: dict[str, discord.Color] = {
@@ -80,6 +81,7 @@ EVENT_COLORS: dict[str, discord.Color] = {
     "settings_update": discord.Color.blurple(),
     "level_reward_skipped": discord.Color.orange(),
     "level_admin_action": discord.Color.blurple(),
+    "sticky_admin_action": discord.Color.blurple(),
 }
 
 DETAIL_LABELS: dict[str, str] = {
@@ -102,6 +104,7 @@ DETAIL_LABELS: dict[str, str] = {
     "xp_before": "変更前の XP",
     "xp_after": "変更後の XP",
     "deleted": "削除件数",
+    "channels": "対象チャンネル",
 }
 
 CONFIG_LABELS: dict[str, str] = {

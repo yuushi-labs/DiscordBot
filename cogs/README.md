@@ -2,7 +2,7 @@
 
 **このリポジトリの Cogs 構成をひと目で分かるようにするカタログです。**
 
-> 第 1 弾（コア土台・オーナー Cog・`/setup`・管理・荒らし対策）、第 2 弾（ページ制 `/help`・ロールパネル・ウェルカム・チケット・投票・リマインダー・タグ・AFK・抽選・便利ツール・情報統計）、第 3 弾（人気 Bot の口コミを踏まえた UX 改良と Web ダッシュボード）、第 9 弾（レベル・XP `levels`）に合わせて更新済み。`cogs/` を変更したら、**同一コミット / PR 内で**このファイルを更新してください（[`../AGENTS.md`](../AGENTS.md) 第 2 章・厳守）。
+> 第 1 弾（コア土台・オーナー Cog・`/setup`・管理・荒らし対策）、第 2 弾（ページ制 `/help`・ロールパネル・ウェルカム・チケット・投票・リマインダー・タグ・AFK・抽選・便利ツール・情報統計）、第 3 弾（人気 Bot の口コミを踏まえた UX 改良と Web ダッシュボード）、第 9 弾（レベル・XP `levels`）・第 10 弾（スティッキーメッセージ `sticky`）に合わせて更新済み。`cogs/` を変更したら、**同一コミット / PR 内で**このファイルを更新してください（[`../AGENTS.md`](../AGENTS.md) 第 2 章・厳守）。
 
 ## 目的
 
@@ -30,6 +30,7 @@
 | `cogs/admin.py` | 管理: モデレーション・履歴・監査ログ・構成バックアップ・AI モデレーションの状態/切替 | `/warn` `/timeout` `/kick` `/ban` `/unban` `/purge` `/slowmode` `/lock` `/unlock` `/history` `/backup` `/ai` | あり（BAN / Kick / purge / lock の確認 Button・理由 Modal） | 依存: `services/moderation`・`services/view_state`・`services/backup`・`services/ai_moderation`。`/ai` は状態と当サイクルの使用額を表示し、`on` / `off` / `dryrun_on` / `dryrun_off` は管理者（Administrator）のみ |
 | `cogs/logging.py` | 詳細監査ログ: ギルドごとの明示 opt-in（既定 OFF）で、削除・編集・参加/退出・処罰・構成変更・Bot 設定変更を非公開ログチャンネルへ記録 | `.!logging`（引数なし）`/logging status` `enable` `disable` `channel` `content` `retention` `exclude` `include` `test`（すべて `administrator`） | なし | 依存: `services/logging`。ログ送信先は `@everyone` が閲覧できるチャンネルを拒否し、送信直前にも再確認（公開なら送らず警告）。本文は既定 OFF。1 時間ごとに保持期限のクリーンアップ |
 | `cogs/levels.py` | レベル・XP: メッセージで XP を貯めてレベルアップ。ランキング（`/rank` `/leaderboard`）とレベルに応じた報酬ロール | `.!levels`（引数なし）`/levels status` `enable` `disable` `cooldown` `xprange` `exclude` `include` `notify` `reward` `reward_add` `reward_remove` `addxp` `setxp` `reset`（すべて `administrator`）／`/rank [member]` `/leaderboard [page]`（全員） | あり（XP リセットの確認 Button） | 依存: `services/levels`・`services/role_validation`・`services/view_state`・`services/logging`（報酬スキップの監査記録）。ギルドごとの opt-in（既定 OFF）。メッセージごとに DB へ書かず、20 秒ごとと `cog_unload()` でまとめて書き込む。報酬ロールは付与のたびに危険権限・Bot 階層・`managed`/`@everyone`・予約ロールを再検証 |
+| `cogs/sticky.py` | スティッキーメッセージ: チャンネルの下部に残る固定メッセージ。新着のたびにデバウンスと再投稿間隔の下限を守って貼り直す | `.!sticky`（引数なし）`/sticky status` `enable` `disable` `set` `remove` `list` `interval` `pause` `resume`（すべて `administrator`） | あり（削除の確認 Button） | 依存: `services/sticky`・`services/view_state`・`services/logging`（管理操作の監査記録）。ギルドごとの opt-in（既定 OFF）。チャンネルごとのロックとタスクで二重投稿を防ぎ、貼り直した ID を DB に永続化。送信はすべて `AllowedMentions.none()` |
 | `cogs/antiraid.py` | 荒らし対策: Heat 式アンチスパム・JoinGate・`/panic`・Anti-Nuke | `/panic on` `/panic off` `/antiraid status` | あり（検知ログの誤検知解除 Button・緊急ロックダウン確認/解除パネル） | 依存: `services/heat`・`antispam`・`raid`・`antinuke`・`detections`・`lockdown`・`view_state`・`punishment_notice`。処罰時は対象へ理由付き DM。隔離ロールの付与直前にも危険権限・チャンネル上書き・Bot 階層を再検証し、不適合ならタイムアウトで代用 |
 | `cogs/rolepanel.py` | ロールパネル: セレクトでロールを付け外しするパネルと設定管理 | `/rolepanel` `/rolepanel create` `/rolepanel add` `/rolepanel remove` `/rolepanel list` | あり（ロール選択セレクト・表示更新 Button・所持ロール確認 Button） | 依存: `services/rolepanel`。複数選択は選んだ全ロールを一括処理。階層不足は「Bot のロールを上へ」と具体的に案内。付与の直前に管理者/除外/隔離ロール・危険権限・チャンネル権限の上書き（非公開チャンネル閲覧など）を再検証して配らない |
 | `cogs/welcome.py` | 入室・退室メッセージ（Embed タイトル・カラー）と自動ロール | `/welcome` `/welcome setup` `/welcome status` | あり（プレビュー・テスト送信・ON/OFF Button） | 依存: `services/welcome`。ライブプレビューとロール階層の警告つき。参加時の付与直前に管理者/除外/隔離ロール・危険権限・チャンネル権限の上書きを再検証して配らない |
@@ -295,6 +296,42 @@
 - **管理操作の記録**: 報酬ロールの設定・削除、XP の編集、リセットは `updated_by` / `updated_at` を更新し、監査ログが ON なら `level_admin_action` に対象と変更前後を残す。
 - **メンション**: レベルアップ通知だけ本人へのメンションを許可し（`AllowedMentions(users=True, everyone=False, roles=False)`）、それ以外は `AllowedMentions.none()`。表示名は `escape_mentions` / `escape_markdown` を通す。
 - **リセット**: XP とレベルだけを削除し、付与済みの報酬ロールは外さない。押下時は `administrator` を再検証し、`view_states` の状態遷移で二重実行を防ぐ（失敗時は `pending` に戻して再試行できる）。
+
+## cogs/sticky.py — スティッキーメッセージ
+
+- **機能概要**: チャンネルの下部に残る固定メッセージ（スティッキー）を登録し、新着が落ち着いたら貼り直す。ギルドごとの明示 opt-in（既定 OFF）で、OFF のギルドではメッセージを受けてもタイマーを立てない。本文は管理者が設定し、`@everyone` などの誤爆メンションは起きない（`AllowedMentions.none()`）。
+- **ロード方法**: 常時ロード。`cog_load()` で削除確認 View を `bot.add_view()` に登録し、`cog_unload()` で保留中のデバウンスタイマーをすべて取り消す。
+- **依存**: `services/sticky`・`services/view_state`・`services/logging`（管理操作の監査記録）・`services/timeutil`。
+
+### コマンド
+
+| コマンド | 種別 | 権限 | 説明 | 主な引数 |
+| --- | --- | --- | --- | --- |
+| `.!sticky`（引数なし） | ハイブリッド（引数なしは `.!` のみ。スラッシュは `status` を使う） | `administrator` | 現在の設定を表示 | なし |
+| `/sticky status` | ハイブリッド | `administrator` | 状態・デバウンス・再投稿間隔・登録数を表示 | なし |
+| `/sticky enable` | ハイブリッド | `administrator` | 機能を ON（登録済みの固定メッセージを貼り直す） | なし |
+| `/sticky disable` | ハイブリッド | `administrator` | 機能を OFF（保留中の予約を取り消す。貼ってあるメッセージは残す） | なし |
+| `/sticky set` | ハイブリッド | `administrator` | チャンネルに固定メッセージを登録・更新（ON ならすぐ貼る） | `text`（必須）`channel`（任意） |
+| `/sticky remove` | ハイブリッド | `administrator` | 確認 Button 付きで登録と貼ってあるメッセージを削除 | `channel`（任意） |
+| `/sticky list` | ハイブリッド | `administrator` | 登録済みの一覧（本文プレビュー・状態・投稿回数・最終投稿） | なし |
+| `/sticky interval` | ハイブリッド | `administrator` | デバウンス（1〜60 秒）と再投稿間隔の下限（10〜3600 秒）を設定 | `debounce` `min_interval`（任意・片方だけでも可） |
+| `/sticky pause` | ハイブリッド | `administrator` | 貼り直しを一時停止（チャンネル省略で全チャンネル） | `channel`（任意） |
+| `/sticky resume` | ハイブリッド | `administrator` | 一時停止した貼り直しを再開（再開時に貼り直す） | `channel`（任意） |
+
+### 永続 View
+
+| `custom_id` | 種類 | 対象メッセージの持ち方 | 説明 |
+| --- | --- | --- | --- |
+| `sticky:remove:confirm` | Button | `message.id` → `view_states`（kind `sticky_remove`） | 登録と貼ってあるメッセージを削除（状態を `pending` → `executing` に原子的に遷移させて二重実行を防ぐ） |
+| `sticky:remove:cancel` | Button | `message.id` → `view_states` | 削除を中止する |
+
+### 備考
+
+- **opt-in とデバウンス**: 設定行が無い・OFF のギルドでは `on_message` で何もしない。ON でも、Bot・Webhook・システムメッセージとスティッキー自身の投稿では再帰しない。新着のたびに即座に貼り直さず、デバウンス（既定 5 秒）＋再投稿間隔の下限（既定 20 秒、最短 10 秒）を守る。新しい新着が来たら前の予約を取り消して待ち直す。
+- **二重投稿の防止**: チャンネルごとの `asyncio.Lock` とタスク管理で同じチャンネルの投稿を直列化し、貼り直しの記録は `last_message_id` の compare-and-set（条件付き UPDATE）で行う。別経路が先に投稿した・一時停止された場合は、自分が貼った 1 件を消して取り消す。
+- **再起動後**: 貼ってあるメッセージの ID は `sticky_messages.last_message_id` に永続化する。再起動後もこの ID で古い 1 件を消してから貼るため、重複したスティッキーを残さない。古い 1 件が外部で消えていたら `NotFound` を無視して記録を消し、権限不足（`Forbidden`）なら重複を避けて投稿しない。
+- **メンション**: 送信・返信はすべて `AllowedMentions.none()`（`tests/test_sticky.py` が AST で検査する）。一覧の本文プレビューは `escape_mentions` / `escape_markdown` を通す。
+- **管理操作の記録**: 登録・更新・削除・一時停止は `sticky_config.updated_by` / `updated_at` を更新し、監査ログが ON なら `sticky_admin_action`、設定変更は `settings_update` に残す。
 
 ## cogs/antiraid.py — 荒らし対策
 

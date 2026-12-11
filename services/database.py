@@ -17,7 +17,7 @@ from typing import Any
 
 import aiosqlite
 
-SCHEMA_VERSION = 13
+SCHEMA_VERSION = 14
 
 SCHEMA_V1 = """
 CREATE TABLE IF NOT EXISTS schema_version (
@@ -499,6 +499,42 @@ CREATE INDEX IF NOT EXISTS idx_level_pending_rewards_guild
 """
 
 
+# v14: スティッキーメッセージ（`sticky`）。ギルドごとの明示 opt-in（既定 OFF）と、
+# チャンネルごとの本文・投稿済みメッセージ ID・一時停止。
+#
+# - 設定行が無い・OFF のギルドはメッセージを受信しても何もしない。
+# - 新着のたびに貼り直さないよう、デバウンスと再投稿間隔の下限をギルド単位で持つ。
+# - `last_message_id` は、いまチャンネルに貼ってある 1 件。再起動後もこれを使って
+#   古い 1 件を消してから貼り直す（重複したスティッキーを残さない）。
+SCHEMA_V14 = """
+CREATE TABLE IF NOT EXISTS sticky_config (
+    guild_id             INTEGER PRIMARY KEY,
+    enabled              INTEGER NOT NULL DEFAULT 0,
+    debounce_seconds     INTEGER NOT NULL DEFAULT 5,
+    min_interval_seconds INTEGER NOT NULL DEFAULT 20,
+    updated_at           TEXT    NOT NULL,
+    updated_by           INTEGER
+);
+
+CREATE TABLE IF NOT EXISTS sticky_messages (
+    guild_id        INTEGER NOT NULL,
+    channel_id      INTEGER NOT NULL,
+    content         TEXT    NOT NULL,
+    paused          INTEGER NOT NULL DEFAULT 0,
+    last_message_id INTEGER,
+    last_posted_at  TEXT,
+    post_count      INTEGER NOT NULL DEFAULT 0,
+    created_at      TEXT    NOT NULL,
+    created_by      INTEGER,
+    updated_at      TEXT    NOT NULL,
+    updated_by      INTEGER,
+    PRIMARY KEY (guild_id, channel_id)
+);
+CREATE INDEX IF NOT EXISTS idx_sticky_messages_guild
+    ON sticky_messages (guild_id, created_at);
+"""
+
+
 MIGRATIONS: tuple[tuple[int, str], ...] = (
     (1, SCHEMA_V1),
     (2, SCHEMA_V2),
@@ -513,6 +549,7 @@ MIGRATIONS: tuple[tuple[int, str], ...] = (
     (11, SCHEMA_V11),
     (12, SCHEMA_V12),
     (13, SCHEMA_V13),
+    (14, SCHEMA_V14),
 )
 
 

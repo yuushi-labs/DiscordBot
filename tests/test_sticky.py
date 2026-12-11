@@ -1,0 +1,492 @@
+"""スティッキーメッセージ（`sticky`）のサービスと Cog のテスト。
+
+- 設定・登録・一時停止・一時停止解除（`services/sticky.py`）
+- 再投稿の判定（デバウンス・再投稿間隔の下限・最新メッセージの判定）
+- 投稿 ID の compare-and-set（重複投稿を残さない）
+- メッセージ受信時の opt-in・Bot 自身の投稿の除外（`cogs/sticky.py`）
+- 送信の `AllowedMentions.none()` の強制（AST）
+- スキーマ v14 への移行
+"""
+
+from __future__ import annotations
+
+import ast
+import asyncio
+import contextlib
+import re
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+from services import database as database_module
+from services import sticky as sticky_service
+
+ROOT = Path(__file__).resolve().parents[1]
+GUILD = 100
+OTHER_GUILD = 200
+CHANNEL = 10
+OTHER_CHANNEL = 11
+
+
+# --------------------------------------------------------------------------- #
+# スキーマ v14 への移行
+# --------------------------------------------------------------------------- #
+async def test_migrate_from_v13_adds_sticky_tables_and_keeps_data(tmp_path):
+    """v13 の DB を開いても既存のレベル設定を保ったまま、スティッキーの表が増える。"""
+    import aiosqlite
+
+    path = tmp_path / "v13.db"
+    conn = await aiosqlite.connect(path)
+    for version, script in database_module.MIGRATIONS:
+        if version > 13:
+            break
+        await conn.executescript(script)
+    await conn.execute("INSERT INTO schema_version (version) VALUES (13)")
+    await conn.execute("INSERT INTO level_config (guild_id, updated_at) VALUES (7, 'x')")
+    await conn.commit()
+    await conn.close()
+
+    database = database_module.Database(path)
+    await database.connect()
+    try:
+        assert await database.schema_version() == database_module.SCHEMA_VERSION
+        cursor = await database.conn.execute("SELECT COUNT(*) AS n FROM level_config")
+        assert (await cursor.fetchone())["n"] == 1
+        await cursor.close()
+        cursor = await database.conn.execute("SELECT name FROM sqlite_master WHERE type='table' ORDER BY name")
+        tables = {row["name"] for row in await cursor.fetchall()}
+        await cursor.close()
+        assert {"sticky_config", "sticky_messages"} <= tables
+        # 新規ギルドは既定 OFF（行を作らない）。
+        assert await sticky_service.has_config(database, 1) is False
+        assert (await sticky_service.get_config(database, 1)).enabled is False
+    finally:
+        await database.close()
+
+
+# --------------------------------------------------------------------------- #
+# 値の検証
+# --------------------------------------------------------------------------- #
+def test_debounce_and_interval_are_bounded():
+    assert sticky_service.validate_debounce("7") == 7
+    assert sticky_service.validate_debounce(sticky_service.MIN_DEBOUNCE_SECONDS) == (
+        sticky_service.MIN_DEBOUNCE_SECONDS
+    )
+    with pytest.raises(ValueError):
+        sticky_service.validate_debounce(sticky_service.MIN_DEBOUNCE_SECONDS - 1)
+    with pytest.raises(ValueError):
+        sticky_service.validate_debounce(sticky_service.MAX_DEBOUNCE_SECONDS + 1)
+    with pytest.raises(ValueError):
+        sticky_service.validate_debounce(True)
+
+    assert sticky_service.validate_interval("30") == 30
+    # 短すぎる再投稿間隔（連投で貼り直し続ける）は拒否する。
+    with pytest.raises(ValueError):
+        sticky_service.validate_interval(sticky_service.MIN_REPOST_INTERVAL_SECONDS - 1)
+    with pytest.raises(ValueError):
+        sticky_service.validate_interval(sticky_service.MAX_REPOST_INTERVAL_SECONDS + 1)
+    with pytest.raises(ValueError):
+        sticky_service.validate_interval(None)
+
+
+def test_content_validation_rejects_empty_and_too_long():
+    assert sticky_service.validate_content("  hello  ") == "hello"
+    assert sticky_service.validate_content("a\nb") == "a\nb"
+    with pytest.raises(ValueError):
+        sticky_service.validate_content("   ")
+    with pytest.raises(ValueError):
+        sticky_service.validate_content("あ" * (sticky_service.MAX_CONTENT_LENGTH + 1))
+    with pytest.raises(ValueError):
+        sticky_service.validate_content(None)
+    assert sticky_service.validate_content("あ" * sticky_service.MAX_CONTENT_LENGTH)
+
+
+# --------------------------------------------------------------------------- #
+# 設定（既定 OFF・変更履歴）
+# --------------------------------------------------------------------------- #
+async def test_config_is_off_by_default_and_not_written(db):
+    config = await sticky_service.get_config(db, GUILD)
+    assert config.enabled is False
+    assert config.debounce_seconds == sticky_service.DEFAULT_DEBOUNCE_SECONDS
+    assert config.min_interval_seconds == sticky_service.DEFAULT_MIN_INTERVAL_SECONDS
+    assert await sticky_service.has_config(db, GUILD) is False
+
+
+async def test_save_config_records_changes_and_updated_by(db):
+    config, changes = await sticky_service.save_config(db, GUILD, updated_by=7, enabled=True)
+    assert config.enabled is True
+    assert changes == {"enabled": {"old": False, "new": True}}
+    assert config.updated_by == 7
+    assert config.updated_at is not None
+
+    # 同じ値なら書き込まない（updated_at / updated_by を動かさない）。
+    same, no_changes = await sticky_service.save_config(db, GUILD, updated_by=99, enabled=True)
+    assert no_changes == {}
+    assert same.updated_by == 7
+    assert same.updated_at == config.updated_at
+
+    updated, changes = await sticky_service.save_config(db, GUILD, updated_by=8, debounce_seconds=9)
+    assert changes == {"debounce_seconds": {"old": sticky_service.DEFAULT_DEBOUNCE_SECONDS, "new": 9}}
+    assert updated.debounce_seconds == 9
+    assert updated.updated_by == 8
+
+
+async def test_save_config_rejects_unknown_and_invalid_fields(db):
+    with pytest.raises(ValueError):
+        await sticky_service.save_config(db, GUILD, unknown_field=1)
+    with pytest.raises(ValueError):
+        await sticky_service.save_config(db, GUILD, enabled="yes")
+    with pytest.raises(ValueError):
+        await sticky_service.save_config(db, GUILD, debounce_seconds=0)
+    with pytest.raises(ValueError):
+        await sticky_service.save_config(db, GUILD, min_interval_seconds=1)
+    assert await sticky_service.has_config(db, GUILD) is False  # 失敗では行を作らない
+
+
+async def test_touch_config_keeps_the_switch_off(db):
+    await sticky_service.touch_config(db, GUILD, updated_by=5)
+    config = await sticky_service.get_config(db, GUILD)
+    assert config.enabled is False
+    assert config.updated_by == 5
+
+
+# --------------------------------------------------------------------------- #
+# 登録・削除・一時停止
+# --------------------------------------------------------------------------- #
+async def test_upsert_sticky_creates_then_updates_without_losing_message_id(db):
+    sticky, created, changes = await sticky_service.upsert_sticky(db, GUILD, CHANNEL, "はじめの本文", actor_id=3)
+    assert created is True
+    assert changes == {}
+    assert sticky.content == "はじめの本文"
+    assert sticky.paused is False
+    assert sticky.last_message_id is None
+    assert sticky.created_by == 3
+
+    # 本文が同じなら書き込まない。
+    same, created_again, no_changes = await sticky_service.upsert_sticky(db, GUILD, CHANNEL, "はじめの本文")
+    assert created_again is False
+    assert no_changes == {}
+    assert same.updated_at == sticky.updated_at
+
+    # 投稿済みのメッセージ ID は本文を変えても保持する（次の再投稿で古い 1 件を消す）。
+    assert await sticky_service.record_post(db, GUILD, CHANNEL, message_id=555, expected_last_message_id=None)
+    updated, created_again, changes = await sticky_service.upsert_sticky(
+        db, GUILD, CHANNEL, "あたらしい本文", actor_id=4
+    )
+    assert created_again is False
+    assert changes == {"content": {"old": "はじめの本文", "new": "あたらしい本文"}}
+    assert updated.content == "あたらしい本文"
+    assert updated.last_message_id == 555
+    assert updated.updated_by == 4
+
+
+async def test_upsert_sticky_rejects_invalid_channel_and_content(db):
+    with pytest.raises(ValueError):
+        await sticky_service.upsert_sticky(db, GUILD, 0, "本文")
+    with pytest.raises(ValueError):
+        await sticky_service.upsert_sticky(db, GUILD, CHANNEL, "")
+    assert await sticky_service.count_stickies(db, GUILD) == 0
+
+
+async def test_upsert_sticky_enforces_per_guild_limit(db):
+    for index in range(sticky_service.MAX_STICKIES_PER_GUILD):
+        await sticky_service.upsert_sticky(db, GUILD, 1000 + index, f"本文 {index}")
+    with pytest.raises(ValueError):
+        await sticky_service.upsert_sticky(db, GUILD, 9999, "これ以上は登録できない")
+    # 既存の更新は上限に引っかからない。
+    _, created, changes = await sticky_service.upsert_sticky(db, GUILD, 1000, "更新した本文")
+    assert created is False
+    assert changes
+    # 別のギルドは独立して数えられる。
+    await sticky_service.upsert_sticky(db, OTHER_GUILD, 4242, "別ギルド")
+
+
+async def test_remove_sticky_returns_the_posted_message_id(db):
+    await sticky_service.upsert_sticky(db, GUILD, CHANNEL, "本文")
+    await sticky_service.record_post(db, GUILD, CHANNEL, message_id=777, expected_last_message_id=None)
+    removed = await sticky_service.remove_sticky(db, GUILD, CHANNEL)
+    assert removed is not None
+    assert removed.last_message_id == 777
+    assert await sticky_service.get_sticky(db, GUILD, CHANNEL) is None
+    assert await sticky_service.remove_sticky(db, GUILD, CHANNEL) is None
+
+
+async def test_set_paused_targets_one_channel_or_the_whole_guild(db):
+    await sticky_service.upsert_sticky(db, GUILD, CHANNEL, "本文 A")
+    await sticky_service.upsert_sticky(db, GUILD, OTHER_CHANNEL, "本文 B")
+
+    changed = await sticky_service.set_paused(db, GUILD, CHANNEL, paused=True, actor_id=9)
+    assert changed == [CHANNEL]
+    assert (await sticky_service.get_sticky(db, GUILD, CHANNEL)).paused is True
+    assert (await sticky_service.get_sticky(db, GUILD, OTHER_CHANNEL)).paused is False
+    # すでに一時停止なら空。
+    assert await sticky_service.set_paused(db, GUILD, CHANNEL, paused=True) == []
+
+    changed = await sticky_service.set_paused(db, GUILD, None, paused=True)
+    assert changed == [OTHER_CHANNEL]
+    changed = await sticky_service.set_paused(db, GUILD, None, paused=False)
+    assert set(changed) == {CHANNEL, OTHER_CHANNEL}
+    # 未登録のチャンネルは何もしない。
+    assert await sticky_service.set_paused(db, GUILD, 9999, paused=True) == []
+
+
+async def test_load_guild_groups_stickies_by_channel(db):
+    await sticky_service.upsert_sticky(db, GUILD, CHANNEL, "本文 A")
+    await sticky_service.upsert_sticky(db, GUILD, OTHER_CHANNEL, "本文 B")
+    await sticky_service.upsert_sticky(db, OTHER_GUILD, CHANNEL, "別ギルド")
+    state = await sticky_service.load_guild(db, GUILD)
+    assert state.config.enabled is False
+    assert set(state.stickies) == {CHANNEL, OTHER_CHANNEL}
+    assert state.active(CHANNEL) is not None
+    await sticky_service.set_paused(db, GUILD, CHANNEL, paused=True)
+    state = await sticky_service.load_guild(db, GUILD)
+    assert state.active(CHANNEL) is None
+
+
+# --------------------------------------------------------------------------- #
+# 再投稿の判定
+# --------------------------------------------------------------------------- #
+async def test_record_post_is_compare_and_set(db):
+    await sticky_service.upsert_sticky(db, GUILD, CHANNEL, "本文")
+    assert await sticky_service.record_post(db, GUILD, CHANNEL, message_id=100, expected_last_message_id=None)
+    sticky = await sticky_service.get_sticky(db, GUILD, CHANNEL)
+    assert sticky.last_message_id == 100
+    assert sticky.post_count == 1
+    assert sticky.last_posted_at is not None
+
+    # 同じ前提（last_message_id が None）ではもう記録できない（別経路の投稿を上書きしない）。
+    assert not await sticky_service.record_post(db, GUILD, CHANNEL, message_id=101, expected_last_message_id=None)
+    assert (await sticky_service.get_sticky(db, GUILD, CHANNEL)).last_message_id == 100
+
+    assert await sticky_service.record_post(db, GUILD, CHANNEL, message_id=102, expected_last_message_id=100)
+    sticky = await sticky_service.get_sticky(db, GUILD, CHANNEL)
+    assert sticky.last_message_id == 102
+    assert sticky.post_count == 2
+
+    # 一時停止された行には記録しない（呼び出し側が貼った 1 件を消す）。
+    await sticky_service.set_paused(db, GUILD, CHANNEL, paused=True)
+    assert not await sticky_service.record_post(db, GUILD, CHANNEL, message_id=103, expected_last_message_id=102)
+
+
+async def test_clear_last_message_only_for_the_expected_id(db):
+    await sticky_service.upsert_sticky(db, GUILD, CHANNEL, "本文")
+    await sticky_service.record_post(db, GUILD, CHANNEL, message_id=100, expected_last_message_id=None)
+    assert not await sticky_service.clear_last_message(db, GUILD, CHANNEL, expected_last_message_id=999)
+    assert await sticky_service.clear_last_message(db, GUILD, CHANNEL, expected_last_message_id=100)
+    assert (await sticky_service.get_sticky(db, GUILD, CHANNEL)).last_message_id is None
+
+
+async def test_next_wait_seconds_respects_the_minimum_interval(db):
+    await sticky_service.upsert_sticky(db, GUILD, CHANNEL, "本文")
+    sticky = await sticky_service.get_sticky(db, GUILD, CHANNEL)
+    # 未投稿ならすぐ投稿してよい。
+    assert sticky_service.next_wait_seconds(sticky, min_interval_seconds=20) == 0.0
+
+    await sticky_service.record_post(db, GUILD, CHANNEL, message_id=100, expected_last_message_id=None)
+    sticky = await sticky_service.get_sticky(db, GUILD, CHANNEL)
+    wait = sticky_service.next_wait_seconds(sticky, min_interval_seconds=20)
+    assert 0 < wait <= 20
+
+    from datetime import UTC, datetime, timedelta
+
+    old = (datetime.now(UTC) - timedelta(seconds=120)).isoformat()
+    sticky.last_posted_at = old
+    assert sticky_service.next_wait_seconds(sticky, min_interval_seconds=20) == 0.0
+    sticky.last_posted_at = "こわれた値"
+    assert sticky_service.next_wait_seconds(sticky, min_interval_seconds=20) == 0.0
+
+
+def test_is_already_last_skips_when_the_sticky_is_the_latest_message():
+    sticky = sticky_service.StickyMessage(guild_id=GUILD, channel_id=CHANNEL, last_message_id=50)
+    assert sticky_service.is_already_last(sticky, latest_message_id=50)
+    assert not sticky_service.is_already_last(sticky, latest_message_id=51)
+    assert not sticky_service.is_already_last(sticky, latest_message_id=None)
+    empty = sticky_service.StickyMessage(guild_id=GUILD, channel_id=CHANNEL)
+    assert not sticky_service.is_already_last(empty, latest_message_id=50)
+
+
+def test_should_track_skips_bots_webhooks_system_and_the_sticky_itself():
+    config = sticky_service.StickyConfig(guild_id=GUILD, enabled=True)
+    sticky = sticky_service.StickyMessage(guild_id=GUILD, channel_id=CHANNEL, last_message_id=50)
+
+    def track(**overrides):
+        values = {"is_bot": False, "is_webhook": False, "is_system": False, "message_id": 51}
+        values.update(overrides)
+        return sticky_service.should_track(config, sticky, **values)
+
+    assert track() is True
+    # 機能が OFF・未登録・一時停止なら対象外。
+    assert (
+        sticky_service.should_track(
+            sticky_service.StickyConfig(guild_id=GUILD),
+            sticky,
+            is_bot=False,
+            is_webhook=False,
+            is_system=False,
+            message_id=51,
+        )
+        is False
+    )
+    assert (
+        sticky_service.should_track(config, None, is_bot=False, is_webhook=False, is_system=False, message_id=51)
+        is False
+    )
+    paused = sticky_service.StickyMessage(guild_id=GUILD, channel_id=CHANNEL, paused=True)
+    assert (
+        sticky_service.should_track(config, paused, is_bot=False, is_webhook=False, is_system=False, message_id=51)
+        is False
+    )
+    # Bot 自身のスティッキー投稿（および他の Bot・Webhook・システム）では動かない。
+    assert track(is_bot=True) is False
+    assert track(is_webhook=True) is False
+    assert track(is_system=True) is False
+    assert track(message_id=50) is False
+
+
+def test_describe_change_is_japanese():
+    assert sticky_service.describe_change("enabled", {"old": False, "new": True}) == "スティッキー機能: OFF → ON"
+    assert sticky_service.describe_change("debounce_seconds", {"old": 5, "new": 8}) == "デバウンス: 5 秒 → 8 秒"
+    assert sticky_service.describe_change("content", {"old": "abc", "new": "abcd"}) == "本文: 3 文字 → 4 文字"
+
+
+# --------------------------------------------------------------------------- #
+# Cog（メッセージ受信時の opt-in・Bot の除外）
+# --------------------------------------------------------------------------- #
+def _message(
+    *,
+    guild_id: int | None = GUILD,
+    channel_id: int = CHANNEL,
+    message_id: int = 1,
+    is_bot: bool = False,
+    is_system: bool = False,
+    webhook_id: int | None = None,
+) -> SimpleNamespace:
+    return SimpleNamespace(
+        id=message_id,
+        guild=SimpleNamespace(id=guild_id) if guild_id is not None else None,
+        channel=SimpleNamespace(id=channel_id),
+        author=SimpleNamespace(id=5, bot=is_bot),
+        webhook_id=webhook_id,
+        is_system=lambda: is_system,
+    )
+
+
+async def test_on_message_does_nothing_while_disabled(bot, db):
+    cog = bot.get_cog("Sticky")
+    await sticky_service.upsert_sticky(db, GUILD, CHANNEL, "本文")
+    cog.forget_guild(GUILD)
+    await cog.on_message(_message())
+    assert cog._tasks == {}
+
+
+async def test_on_message_schedules_only_active_stickies(bot, db):
+    cog = bot.get_cog("Sticky")
+    await sticky_service.save_config(db, GUILD, enabled=True)
+    await sticky_service.upsert_sticky(db, GUILD, CHANNEL, "本文")
+    await sticky_service.upsert_sticky(db, GUILD, OTHER_CHANNEL, "本文 B")
+    await sticky_service.set_paused(db, GUILD, OTHER_CHANNEL, paused=True)
+    cog.forget_guild(GUILD)
+
+    # 未登録のチャンネル・DM では予約しない。
+    await cog.on_message(_message(channel_id=999))
+    await cog.on_message(_message(guild_id=None))
+    assert cog._tasks == {}
+
+    # Bot・Webhook・システムメッセージ、スティッキー自身の投稿では予約しない。
+    await cog.on_message(_message(is_bot=True))
+    await cog.on_message(_message(webhook_id=88))
+    await cog.on_message(_message(is_system=True))
+    assert cog._tasks == {}
+
+    # 通常のメッセージでは、有効なチャンネルだけデバウンスを予約する。
+    await cog.on_message(_message())
+    assert set(cog._tasks) == {CHANNEL}
+    task = cog._tasks[CHANNEL]
+    task.cancel()
+    with contextlib.suppress(asyncio.CancelledError):
+        await task
+
+
+async def test_on_message_ignores_the_sticky_message_itself(bot, db):
+    cog = bot.get_cog("Sticky")
+    await sticky_service.save_config(db, GUILD, enabled=True)
+    await sticky_service.upsert_sticky(db, GUILD, CHANNEL, "本文")
+    await sticky_service.record_post(db, GUILD, CHANNEL, message_id=42, expected_last_message_id=None)
+    cog.forget_guild(GUILD)
+    await cog.on_message(_message(message_id=42, is_bot=False))
+    # 本文が貼り直し対象の 1 件そのものなら再帰しない（Bot 以外でも同じ ID は無視）。
+    assert cog._tasks == {}
+
+
+async def test_new_messages_replace_the_pending_debounce(bot, db):
+    cog = bot.get_cog("Sticky")
+    await sticky_service.save_config(db, GUILD, enabled=True)
+    await sticky_service.upsert_sticky(db, GUILD, CHANNEL, "本文")
+    cog.forget_guild(GUILD)
+    await cog.on_message(_message(message_id=1))
+    first = cog._tasks[CHANNEL]
+    await cog.on_message(_message(message_id=2))
+    second = cog._tasks[CHANNEL]
+    assert first is not second
+    with contextlib.suppress(asyncio.CancelledError):
+        await first
+    assert first.cancelled()
+    second.cancel()
+    with contextlib.suppress(asyncio.CancelledError):
+        await second
+
+
+async def test_cog_unload_cancels_pending_timers(bot, db):
+    cog = bot.get_cog("Sticky")
+    await sticky_service.save_config(db, GUILD, enabled=True)
+    await sticky_service.upsert_sticky(db, GUILD, CHANNEL, "本文")
+    cog.forget_guild(GUILD)
+    await cog.on_message(_message())
+    task = cog._tasks[CHANNEL]
+    await cog.cog_unload()
+    assert cog._tasks == {}
+    assert task.cancelled() or task.done()
+
+
+async def test_channel_delete_removes_the_sticky(bot, db):
+    cog = bot.get_cog("Sticky")
+    await sticky_service.upsert_sticky(db, GUILD, CHANNEL, "本文")
+    await cog.on_guild_channel_delete(SimpleNamespace(id=CHANNEL, guild=SimpleNamespace(id=GUILD)))
+    assert await sticky_service.get_sticky(db, GUILD, CHANNEL) is None
+
+
+# --------------------------------------------------------------------------- #
+# メンション無効化（AST）
+# --------------------------------------------------------------------------- #
+def _name_of(node: ast.AST) -> str:
+    """`discord.AllowedMentions.none` のような属性参照を文字列にする。"""
+    if isinstance(node, ast.Name):
+        return node.id
+    if isinstance(node, ast.Attribute):
+        return f"{_name_of(node.value)}.{node.attr}"
+    return ""
+
+
+def test_sticky_cog_always_sends_with_allowed_mentions_none():
+    """スティッキーの送信・返信はすべて `AllowedMentions.none()` を明示している。"""
+    tree = ast.parse((ROOT / "cogs" / "sticky.py").read_text(encoding="utf-8"))
+    sends = [
+        node
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "send"
+    ]
+    assert sends, "cogs/sticky.py に送信処理が見つかりません"
+    for call in sends:
+        keywords = {keyword.arg: keyword.value for keyword in call.keywords if keyword.arg}
+        mentions = keywords.get("allowed_mentions")
+        assert mentions is not None, f"allowed_mentions がない送信: 行 {call.lineno}"
+        assert isinstance(mentions, ast.Call), f"allowed_mentions が呼び出しでない: 行 {call.lineno}"
+        assert _name_of(mentions.func) == "discord.AllowedMentions.none", f"行 {call.lineno}"
+
+
+def test_sticky_cog_documents_custom_ids_in_catalog():
+    source = (ROOT / "cogs" / "sticky.py").read_text(encoding="utf-8")
+    catalog = (ROOT / "cogs" / "README.md").read_text(encoding="utf-8")
+    for custom_id in set(re.findall(r'custom_id="([^"]+)"', source)):
+        assert f"`{custom_id}`" in catalog, custom_id
