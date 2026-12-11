@@ -467,14 +467,32 @@ async def upsert_sticky(
                     """,
                     (safe_content, stamp, _safe_id(actor_id), guild_id, safe_channel),
                 )
-    updated = await get_sticky(db, guild_id, safe_channel)
-    if updated is None:  # 直後に別の経路で削除された場合（呼び出し側でエラーにする）
-        raise RuntimeError("スティッキーの保存後に読み直せませんでした。")
-    return updated, created, changes
+        # 結果は同じトランザクション内で読み直す（コミット後に別の /sticky set が
+        # 保存した本文を、この呼び出しの結果として返さないため）。
+        cursor = await conn.execute(
+            "SELECT * FROM sticky_messages WHERE guild_id = ? AND channel_id = ?",
+            (guild_id, safe_channel),
+        )
+        saved_row = await cursor.fetchone()
+        await cursor.close()
+        if saved_row is None:  # 直後に別の経路で削除された場合（呼び出し側でエラーにする）
+            raise RuntimeError("スティッキーの保存後に読み直せませんでした。")
+        saved = _row_to_sticky(saved_row)
+    return saved, created, changes
 
 
-async def remove_sticky(db: Database, guild_id: int, channel_id: int) -> StickyMessage | None:
-    """スティッキーを削除し、削除した行を返す（投稿済みメッセージの削除に使う）。"""
+async def remove_sticky(
+    db: Database,
+    guild_id: int,
+    channel_id: int,
+    *,
+    expected_created_at: str | None = None,
+) -> StickyMessage | None:
+    """スティッキーを削除し、削除した行を返す（投稿済みメッセージの削除に使う）。
+
+    `expected_created_at` を渡すと、その登録（作成時刻＝世代を表す不変の値）と一致した
+    ときだけ削除する。確認画面を出したあとに作り直された登録を誤って消さないため。
+    """
     safe_channel = validate_channel_id(channel_id)
     async with db.transaction() as conn:
         cursor = await conn.execute(
@@ -486,6 +504,8 @@ async def remove_sticky(db: Database, guild_id: int, channel_id: int) -> StickyM
         if row is None:
             return None
         removed = _row_to_sticky(row)
+        if expected_created_at is not None and removed.created_at != expected_created_at:
+            return None
         await conn.execute(
             "DELETE FROM sticky_messages WHERE guild_id = ? AND channel_id = ?",
             (guild_id, safe_channel),
@@ -554,24 +574,38 @@ async def record_post(
     message_id: int,
     posted_at: datetime | None = None,
     expected_last_message_id: int | None,
+    expected_created_at: str | None = None,
 ) -> bool:
     """貼り直したメッセージの ID を、読んだ時点の値と一致したときだけ記録する。
 
     条件付き UPDATE（compare-and-set）なので、別の経路が先に投稿した・一時停止された・
-    削除された場合は記録せず `False` を返す（呼び出し側は自分が貼った 1 件を消す）。
+    削除・作り直された場合は記録せず `False` を返す（呼び出し側は自分が貼った 1 件を消す）。
+    `expected_created_at` は登録の世代（作成時刻）で、削除して作り直された登録に
+    古い投稿 ID を記録しないために使う。
     """
     safe_message = _safe_id(message_id)
     if safe_message is None:
         raise ValueError("メッセージ ID が不正です。")
     stamp = _iso(posted_at or _now())
+    generation = str(expected_created_at) if expected_created_at is not None else None
     async with db.transaction() as conn:
         cursor = await conn.execute(
             """
             UPDATE sticky_messages
             SET last_message_id = ?, last_posted_at = ?, post_count = post_count + 1, updated_at = ?
             WHERE guild_id = ? AND channel_id = ? AND paused = 0 AND last_message_id IS ?
+              AND (? IS NULL OR created_at = ?)
             """,
-            (safe_message, stamp, stamp, guild_id, channel_id, expected_last_message_id),
+            (
+                safe_message,
+                stamp,
+                stamp,
+                guild_id,
+                channel_id,
+                expected_last_message_id,
+                generation,
+                generation,
+            ),
         )
         changed = cursor.rowcount
         await cursor.close()

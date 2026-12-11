@@ -451,9 +451,11 @@ def moderator_only():
 
 async def _respond(interaction: discord.Interaction, embed: discord.Embed) -> None:
     if interaction.response.is_done():
-        await interaction.followup.send(embed=embed, ephemeral=True)
+        await interaction.followup.send(embed=embed, ephemeral=True, allowed_mentions=discord.AllowedMentions.none())
     else:
-        await interaction.response.send_message(embed=embed, ephemeral=True)
+        await interaction.response.send_message(
+            embed=embed, ephemeral=True, allowed_mentions=discord.AllowedMentions.none()
+        )
 
 
 async def ensure_moderator(interaction: discord.Interaction) -> bool:

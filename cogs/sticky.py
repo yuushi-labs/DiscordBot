@@ -50,8 +50,6 @@ logger = logging.getLogger(__name__)
 CONFIG_TTL_SECONDS = 30
 # 再投稿間隔の下限を待つときの 1 回の待ち時間（停止・無効化に早く反応するため刻む）。
 MAX_WAIT_CHUNK_SECONDS = 15
-# 1 回の再投稿で間隔待ちをやり直す上限（超えたら次の新着で再開する）。
-MAX_INTERVAL_WAITS = 4
 # 削除確認 Button の状態（`view_states` の種別）。
 REMOVE_KIND = "sticky_remove"
 
@@ -114,10 +112,32 @@ class StickyRemoveView(discord.ui.View):
                 allowed_mentions=discord.AllowedMentions.none(),
             )
             return
+        raw_created_at = state.payload.get("created_at")
+        expected_created_at = str(raw_created_at) if raw_created_at else None
         try:
             removed = await self.cog.delete_sticky(
-                interaction.guild.id, channel_id, actor_id=interaction.user.id, actor_name=str(interaction.user)
+                interaction.guild.id,
+                channel_id,
+                actor_id=interaction.user.id,
+                actor_name=str(interaction.user),
+                expected_created_at=expected_created_at,
             )
+        except (discord.Forbidden, discord.HTTPException):
+            # 貼ってあるメッセージを消せなかった。登録は残して再試行できるようにする。
+            logger.warning(
+                "貼ってあったスティッキーを削除できませんでした guild=%s channel=%s", interaction.guild.id, channel_id
+            )
+            await view_state.release_claim(db, interaction.message.id, token=state.payload.get("claim_token"))
+            await interaction.followup.send(
+                embed=error_embed(
+                    "削除できませんでした（登録は残しています）",
+                    "貼ってあるメッセージを削除できませんでした。Bot の `メッセージの管理` 権限を確認して、"
+                    "もう一度このボタンを押してください。",
+                ),
+                ephemeral=True,
+                allowed_mentions=discord.AllowedMentions.none(),
+            )
+            return
         except Exception:
             logger.exception("スティッキーの削除に失敗しました guild=%s channel=%s", interaction.guild.id, channel_id)
             await view_state.release_claim(db, interaction.message.id, token=state.payload.get("claim_token"))
@@ -130,10 +150,14 @@ class StickyRemoveView(discord.ui.View):
                 allowed_mentions=discord.AllowedMentions.none(),
             )
             return
+        # 処理が終わった確認は `executing` のまま残さない（再起動時に結果不明として扱われないように）。
+        await view_state.delete(db, interaction.message.id)
         if removed is None:
             await interaction.edit_original_response(
                 embed=info_embed(
-                    "すでに削除されています", f"{_mention_channel(channel_id)} の登録は見つかりませんでした。"
+                    "登録が見つかりません",
+                    f"{_mention_channel(channel_id)} の登録は、この確認を作ったあとに削除・作り直されています。"
+                    "最新の状態を確かめて、もう一度 `/sticky remove` から実行してください。",
                 ),
                 view=None,
             )
@@ -162,6 +186,7 @@ class StickyRemoveView(discord.ui.View):
                 allowed_mentions=discord.AllowedMentions.none(),
             )
             return
+        await view_state.delete(db, interaction.message.id)
         await interaction.edit_original_response(
             embed=info_embed("削除を中止しました", "スティッキーはそのまま残しています。"), view=None
         )
@@ -178,6 +203,8 @@ class Sticky(commands.Cog):
         self._task_guilds: dict[int, int] = {}
         # チャンネルごとのロック（二重投稿・競合を防ぐ）。
         self._locks: dict[int, asyncio.Lock] = {}
+        # 送信中の貼り直し（予約が置き換えられて `_tasks` から外れた分も、終わるまで追跡する）。
+        self._inflight: dict[asyncio.Task[None], int] = {}
         # ギルド設定とスティッキーの短いキャッシュ。
         self._cache: dict[int, tuple[sticky_service.GuildStickies, float]] = {}
 
@@ -192,8 +219,14 @@ class Sticky(commands.Cog):
             task.cancel()
         if tasks:
             await asyncio.gather(*tasks, return_exceptions=True)
+        # 置き換えられて `_tasks` から外れた送信中の 1 件も、終わるまで待つ
+        # （再読み込み後に古い送信と新しい送信が重なって二重にならないように）。
+        inflight = list(self._inflight)
+        if inflight:
+            await asyncio.gather(*inflight, return_exceptions=True)
         self._tasks.clear()
         self._task_guilds.clear()
+        self._inflight.clear()
         self._locks.clear()
         self._cache.clear()
 
@@ -240,16 +273,32 @@ class Sticky(commands.Cog):
             return
         self._schedule(message.guild, message.channel)
 
-    def _schedule(self, guild: discord.Guild, channel: discord.abc.GuildChannel, *, debounce: bool = True) -> None:
-        """そのチャンネルの再投稿を予約する（前の予約は取り消す）。"""
+    def _schedule(
+        self,
+        guild: discord.Guild,
+        channel: discord.abc.GuildChannel,
+        *,
+        debounce: bool = True,
+        force: bool = False,
+    ) -> None:
+        """そのチャンネルの再投稿を予約する（前の予約は取り消す）。
+
+        `force=True` は本文を更新した直後など、最新メッセージが自分でも貼り直したいとき。
+        """
         channel_id = channel.id
         previous = self._tasks.pop(channel_id, None)
         if previous is not None and not previous.done():
             previous.cancel()
-        task = asyncio.create_task(self._debounce_and_post(guild, channel, debounce=debounce))
+        task = asyncio.create_task(self._debounce_and_post(guild, channel, debounce=debounce, force=force))
         self._tasks[channel_id] = task
         self._task_guilds[channel_id] = guild.id
         task.add_done_callback(lambda finished, cid=channel_id: self._forget_task(cid, finished))
+
+    async def _wait_guild_posts(self, guild_id: int) -> None:
+        """そのギルドで送信中の貼り直しが終わるまで待つ（OFF の確定を送信と直列化する）。"""
+        pending = [task for task, task_guild in list(self._inflight.items()) if task_guild == guild_id]
+        if pending:
+            await asyncio.gather(*pending, return_exceptions=True)
 
     def _forget_task(self, channel_id: int, task: asyncio.Task[None]) -> None:
         if self._tasks.get(channel_id) is task:
@@ -286,7 +335,12 @@ class Sticky(commands.Cog):
         return lock
 
     async def _debounce_and_post(
-        self, guild: discord.Guild, channel: discord.abc.GuildChannel, *, debounce: bool = True
+        self,
+        guild: discord.Guild,
+        channel: discord.abc.GuildChannel,
+        *,
+        debounce: bool = True,
+        force: bool = False,
     ) -> None:
         try:
             state = await self._guild_state(guild.id, fresh=True)
@@ -298,8 +352,11 @@ class Sticky(commands.Cog):
             if debounce:
                 await asyncio.sleep(state.config.debounce_seconds)
             # 再投稿間隔の下限まで待つ（待っている間に新着が来たら、このタスクは取り消され
-            # 新しいタスクが残り時間から待ち直す）。
-            for _ in range(MAX_INTERVAL_WAITS):
+            # 新しいタスクが残り時間から待ち直す）。間隔の残りが長くても、設定や停止状態を
+            # 確認しながら残り時間がなくなるまで待つ（1 通だけで下部に戻らなくならないように）。
+            waited = 0.0
+            limit = sticky_service.MAX_REPOST_INTERVAL_SECONDS + sticky_service.MAX_DEBOUNCE_SECONDS
+            while waited < limit:
                 state = await self._guild_state(guild.id, fresh=True)
                 if not state.config.enabled:
                     return
@@ -309,10 +366,14 @@ class Sticky(commands.Cog):
                 wait = sticky_service.next_wait_seconds(sticky, min_interval_seconds=state.config.min_interval_seconds)
                 if wait <= 0:
                     break
-                await asyncio.sleep(min(wait, MAX_WAIT_CHUNK_SECONDS))
+                chunk = min(wait, MAX_WAIT_CHUNK_SECONDS)
+                await asyncio.sleep(chunk)
+                waited += chunk
             async with self._lock_for(channel.id):
                 # 送信中の 1 件は取り消しで中断しない（削除したのに記録できない、を防ぐ）。
-                post_task = asyncio.create_task(self._post(guild, channel))
+                post_task = asyncio.create_task(self._post(guild, channel, force=force))
+                self._inflight[post_task] = guild.id
+                post_task.add_done_callback(lambda finished: self._inflight.pop(finished, None))
                 try:
                     await asyncio.shield(post_task)
                 except asyncio.CancelledError:
@@ -376,10 +437,13 @@ class Sticky(commands.Cog):
             detail={"channels": [f"<#{channel_id}>"]},
         )
 
-    async def _post(self, guild: discord.Guild, channel: discord.abc.GuildChannel) -> discord.Message | None:
+    async def _post(
+        self, guild: discord.Guild, channel: discord.abc.GuildChannel, *, force: bool = False
+    ) -> discord.Message | None:
         """現在のスティッキーを貼り直す（古い 1 件を消してから送る）。
 
-        呼び出し側はチャンネルごとのロックを取っていること。
+        呼び出し側はチャンネルごとのロックを取っていること。`force=True` は本文を更新した
+        直後など、最新メッセージが自分でも貼り直すとき（通常の新着では最新 ID を尊重する）。
         """
         state = await self._guild_state(guild.id, fresh=True)
         if not state.config.enabled:
@@ -390,16 +454,19 @@ class Sticky(commands.Cog):
         if sticky_service.next_wait_seconds(sticky, min_interval_seconds=state.config.min_interval_seconds) > 0:
             # 直前に投稿したばかり。次の新着で再開する（ここで待つとタスクが長く残る）。
             return None
-        if sticky_service.is_already_last(sticky, latest_message_id=channel.last_message_id):
+        if not force and sticky_service.is_already_last(sticky, latest_message_id=channel.last_message_id):
             return None
         member = guild.me
         if member is None:
             logger.warning("スティッキーを投稿できません（Bot のメンバー情報がありません）guild=%s", guild.id)
             return None
-        permissions = channel.permissions_for(member)
-        if not permissions.send_messages:
-            logger.warning(
-                "スティッキーを投稿できません（送信権限がありません）guild=%s channel=%s", guild.id, channel.id
+        # 登録・再開と同じ権限検査を投稿前にも行い、足りなければ自動停止する。
+        problem = self._post_channel_problem(guild, channel)
+        if problem is not None:
+            await self._auto_pause(
+                guild,
+                channel.id,
+                reason=f"{problem}（自動停止しました。権限を戻してから `/sticky resume` で再開してください。）",
             )
             return None
 
@@ -450,23 +517,36 @@ class Sticky(commands.Cog):
             logger.warning("スティッキーの投稿に失敗しました guild=%s channel=%s", guild.id, channel.id)
             return None
 
-        recorded = await sticky_service.record_post(
-            self.bot.db,
-            guild.id,
-            channel.id,
-            message_id=message.id,
-            expected_last_message_id=expected_id,
-        )
+        try:
+            recorded = await sticky_service.record_post(
+                self.bot.db,
+                guild.id,
+                channel.id,
+                message_id=message.id,
+                expected_last_message_id=expected_id,
+                expected_created_at=sticky.created_at,
+            )
+        except Exception:
+            # 記録できなかった（DB エラー等）。古い 1 件はもう消しているので、残すと
+            # 次回の貼り直しで二重になる。自分が貼った 1 件を取り消す。
+            logger.exception("スティッキーの投稿を記録できませんでした guild=%s channel=%s", guild.id, channel.id)
+            await self._discard_message(message, channel)
+            return None
         self.forget_guild(guild.id)
         if not recorded:
-            # 別の経路が先に投稿した・一時停止・削除された。自分が貼った 1 件は消す。
+            # 別の経路が先に投稿した・一時停止・削除・作り直された。自分が貼った 1 件は消す。
             logger.info("スティッキーの記録が更新されなかったため、貼った 1 件を消します channel=%s", channel.id)
-            try:
-                await message.delete()
-            except (discord.NotFound, discord.Forbidden, discord.HTTPException):
-                logger.warning("仮に貼ったスティッキーを消せませんでした channel=%s", channel.id)
+            await self._discard_message(message, channel)
             return None
         return message
+
+    @staticmethod
+    async def _discard_message(message: discord.Message, channel: discord.abc.GuildChannel) -> None:
+        """記録できなかった 1 件を消す（残すとスティッキーが二重になる）。"""
+        try:
+            await message.delete()
+        except (discord.NotFound, discord.Forbidden, discord.HTTPException):
+            logger.warning("仮に貼ったスティッキーを消せませんでした channel=%s", channel.id)
 
     @commands.Cog.listener()
     async def on_guild_channel_delete(self, channel: discord.abc.GuildChannel) -> None:
@@ -611,29 +691,44 @@ class Sticky(commands.Cog):
             logger.exception("スティッキーの管理操作を監査記録に残せませんでした guild=%s", guild_id)
 
     async def delete_sticky(
-        self, guild_id: int, channel_id: int, *, actor_id: int | None, actor_name: str | None = None
+        self,
+        guild_id: int,
+        channel_id: int,
+        *,
+        actor_id: int | None,
+        actor_name: str | None = None,
+        expected_created_at: str | None = None,
     ) -> bool | None:
-        """登録を消し、貼ってあったメッセージも消す。登録が無ければ None。"""
+        """登録を消し、貼ってあったメッセージも消す。
+
+        貼ってあるメッセージの削除を先に確かめてから登録を消す（削除に失敗したときに
+        投稿 ID を失わない）。削除できなかった場合は例外（`Forbidden` / `HTTPException`）
+        を送出し、登録は残す。登録が無い・確認した登録と違う場合は None。
+        """
         task = self._tasks.pop(channel_id, None)
         self._task_guilds.pop(channel_id, None)
         if task is not None and not task.done():
             task.cancel()
-        removed = await sticky_service.remove_sticky(self.bot.db, guild_id, channel_id)
+        # 進行中の貼り直し（削除→送信）と直列化する。
+        async with self._lock_for(channel_id):
+            sticky = await sticky_service.get_sticky(self.bot.db, guild_id, channel_id)
+            if sticky is None:
+                return None
+            if expected_created_at is not None and sticky.created_at != expected_created_at:
+                return None
+            if sticky.last_message_id is not None:
+                guild = self.bot.get_guild(guild_id)
+                channel = guild.get_channel(channel_id) if guild is not None else None
+                if isinstance(channel, discord.TextChannel):
+                    with contextlib.suppress(discord.NotFound):
+                        await channel.get_partial_message(sticky.last_message_id).delete()
+                    # Forbidden / HTTPException は呼び出し側で扱う（登録は残す）。
+            removed = await sticky_service.remove_sticky(
+                self.bot.db, guild_id, channel_id, expected_created_at=sticky.created_at
+            )
         self.forget_guild(guild_id)
         if removed is None:
             return None
-        if removed.last_message_id is not None:
-            guild = self.bot.get_guild(guild_id)
-            channel = guild.get_channel(channel_id) if guild is not None else None
-            if isinstance(channel, discord.TextChannel):
-                try:
-                    await channel.get_partial_message(removed.last_message_id).delete()
-                except discord.NotFound:
-                    pass
-                except (discord.Forbidden, discord.HTTPException):
-                    logger.warning(
-                        "貼ってあったスティッキーを削除できませんでした guild=%s channel=%s", guild_id, channel_id
-                    )
         await self.record_admin_action(
             guild_id,
             actor_id=actor_id,
@@ -731,6 +826,8 @@ class Sticky(commands.Cog):
         if await self._save(ctx, enabled=False) is None:
             return
         canceled = self._cancel_guild(ctx.guild.id)
+        # すでに始まっている貼り直し（削除→送信）が終わるまで待ってから「停止しました」と返す。
+        await self._wait_guild_posts(ctx.guild.id)
         await self._reply(
             ctx,
             success_embed(
@@ -789,9 +886,10 @@ class Sticky(commands.Cog):
         config = await sticky_service.get_config(self.bot.db, ctx.guild.id)
         enabled = config.enabled
         if enabled:
-            # すぐに反映する（次に誰かが書き込むのを待たない）。
-            self._schedule(ctx.guild, target, debounce=False)
-        body = f"{target.mention} に固定します。\n本文: {_preview(sticky.content)}"
+            # すぐに反映する（次に誰かが書き込むのを待たない）。本文を変えた場合は、
+            # 最新メッセージが自分でも貼り直す（古い本文が残らないように）。
+            self._schedule(ctx.guild, target, debounce=False, force=bool(changes))
+        body = f"{target.mention} に固定します。\n本文: {_safe_text(_preview(sticky.content))}"
         if not enabled:
             body += "\n\n機能が OFF のままなので、貼り直すには `/sticky enable` を実行してください。"
         await self._reply(
@@ -827,20 +925,35 @@ class Sticky(commands.Cog):
             embed=warning_embed(
                 "⚠️ スティッキーの削除",
                 f"{target.mention} の固定メッセージを削除します。\n"
-                f"本文: {_preview(sticky.content)}\n\n"
+                f"本文: {_safe_text(_preview(sticky.content))}\n\n"
                 "貼ってあるメッセージも消します。実行するには下の「削除する」を押してください"
                 "（押せるのは管理者だけです）。",
             ),
-            view=StickyRemoveView(self),
             allowed_mentions=discord.AllowedMentions.none(),
         )
-        await view_state.save(
-            self.bot.db,
-            message_id=message.id,
-            guild_id=ctx.guild.id,
-            kind=REMOVE_KIND,
-            payload={"channel_id": target.id, "status": view_state.STATUS_PENDING},
-        )
+        try:
+            # 押せるボタンを見せる前に確認の状態を保存する（保存できなければ押しても動かない）。
+            await view_state.save(
+                self.bot.db,
+                message_id=message.id,
+                guild_id=ctx.guild.id,
+                kind=REMOVE_KIND,
+                payload={
+                    "channel_id": target.id,
+                    # この確認を出した時点の登録（世代）。作り直された登録を誤って消さない。
+                    "created_at": sticky.created_at,
+                    "status": view_state.STATUS_PENDING,
+                },
+            )
+            await message.edit(view=StickyRemoveView(self))
+        except Exception:
+            logger.exception("スティッキー削除の確認を用意できませんでした guild=%s", ctx.guild.id)
+            with contextlib.suppress(discord.HTTPException):
+                await message.edit(
+                    embed=error_embed(
+                        "確認を用意できませんでした", "時間をおいて、もう一度 `/sticky remove` から実行してください。"
+                    )
+                )
 
     @sticky_group.command(name="list", description="登録されている固定メッセージの一覧を表示します。")
     @commands.guild_only()
@@ -860,7 +973,7 @@ class Sticky(commands.Cog):
         embed = info_embed(
             "📌 スティッキーの一覧", f"{len(stickies)} 件（上限 {sticky_service.MAX_STICKIES_PER_GUILD} 件）"
         )
-        for sticky in stickies[:20]:
+        for sticky in stickies:
             posted_at = parse_datetime(sticky.last_posted_at)
             when = discord.utils.format_dt(posted_at, "R") if posted_at is not None else "未投稿"
             if sticky.paused and sticky.paused_reason:
@@ -873,8 +986,6 @@ class Sticky(commands.Cog):
                 f"本文: {_safe_text(_preview(sticky.content))}\n貼り直し: {sticky.post_count} 回 / 最終投稿 {when}",
                 inline=False,
             )
-        if len(stickies) > 20:
-            field(embed, "ほか", f"残り {len(stickies) - 20} 件は省略しています。", inline=False)
         await self._reply(ctx, embed)
 
     @sticky_group.command(name="interval", description="デバウンスと再投稿間隔の下限（秒）を設定します。")
@@ -957,81 +1068,117 @@ class Sticky(commands.Cog):
                 ),
             )
             return
-        try:
-            changed = await sticky_service.set_paused(
-                self.bot.db,
-                ctx.guild.id,
-                channel_id,
-                paused=paused,
-                actor_id=ctx.author.id,
-            )
-        except ValueError as exc:
-            await self._reply(ctx, error_embed("変更できませんでした", str(exc)))
-            return
-        self.forget_guild(ctx.guild.id)
-        label = "一時停止" if paused else "再開"
-        if not changed:
-            await self._reply(
-                ctx,
-                info_embed("変更はありません", f"{label}する対象がありませんでした（すでに{label}済み・未登録）。"),
-            )
-            return
-        blocked: list[tuple[int, str]] = []
+
         if paused:
+            try:
+                changed = await sticky_service.set_paused(
+                    self.bot.db, ctx.guild.id, channel_id, paused=True, actor_id=ctx.author.id
+                )
+            except ValueError as exc:
+                await self._reply(ctx, error_embed("変更できませんでした", str(exc)))
+                return
+            self.forget_guild(ctx.guild.id)
+            if not changed:
+                await self._reply(
+                    ctx,
+                    info_embed(
+                        "変更はありません", "一時停止する対象がありませんでした（すでに一時停止済み・未登録）。"
+                    ),
+                )
+                return
             for paused_id in changed:
                 task = self._tasks.pop(paused_id, None)
                 self._task_guilds.pop(paused_id, None)
                 if task is not None and not task.done():
                     task.cancel()
-        else:
-            # 権限が戻っていないチャンネルは再開せず、一時停止のままにする
-            # （再開 → 失敗 → 自動停止、を繰り返さない）。
-            for changed_id in changed:
-                target_channel = channel if channel is not None else ctx.guild.get_channel(changed_id)
-                if not isinstance(target_channel, discord.TextChannel):
-                    blocked.append((changed_id, "チャンネルが見つかりません"))
-                    continue
-                problem = self._post_channel_problem(ctx.guild, target_channel)
-                if problem is not None:
-                    blocked.append((changed_id, problem))
-                    continue
-                self._schedule(ctx.guild, target_channel, debounce=False)
-            for blocked_id, problem in blocked:
-                try:
-                    await sticky_service.set_paused(self.bot.db, ctx.guild.id, blocked_id, paused=True, reason=problem)
-                except Exception:
-                    logger.exception("再開できないチャンネルを一時停止に戻せませんでした channel=%s", blocked_id)
-            if blocked:
-                self.forget_guild(ctx.guild.id)
-        blocked_ids = {blocked_id for blocked_id, _ in blocked}
-        resumed = [changed_id for changed_id in changed if changed_id not in blocked_ids]
-        if paused:
             summary = (
-                f"{' / '.join(_mention_channel(changed_id) for changed_id in changed)} の貼り直しを{label}しました。"
+                f"{' / '.join(_mention_channel(changed_id) for changed_id in changed)} の貼り直しを一時停止しました。"
             )
-        else:
-            parts: list[str] = []
-            if resumed:
-                parts.append(
-                    f"{' / '.join(_mention_channel(changed_id) for changed_id in resumed)} の貼り直しを再開しました。"
+            await self._record_and_reply(ctx, changed, summary, paused=True)
+            return
+
+        # 再開: 権限を先に確認し、再開できるチャンネルだけ状態を変える
+        # （権限が足りない行の停止理由を消さず、「一時停止のまま」と正しく伝える）。
+        try:
+            state = await self._guild_state(ctx.guild.id, fresh=True)
+        except Exception:
+            logger.exception("スティッキーの設定を読めませんでした guild=%s", ctx.guild.id)
+            await self._reply(ctx, error_embed("再開できませんでした", "時間をおいて、もう一度実行してください。"))
+            return
+        targets = (
+            [channel_id] if channel_id is not None else [cid for cid, item in state.stickies.items() if item.paused]
+        )
+        if not targets:
+            await self._reply(
+                ctx, info_embed("変更はありません", "再開する対象がありませんでした（すでに再開済み・未登録）。")
+            )
+            return
+        runnable: list[int] = []
+        blocked: list[tuple[int, str]] = []
+        for target_id in targets:
+            target_channel = channel if channel is not None else ctx.guild.get_channel(target_id)
+            if not isinstance(target_channel, discord.TextChannel):
+                blocked.append((target_id, "チャンネルが見つかりません"))
+                continue
+            problem = self._post_channel_problem(ctx.guild, target_channel)
+            if problem is not None:
+                blocked.append((target_id, problem))
+                continue
+            runnable.append(target_id)
+        resumed: list[int] = []
+        for target_id in runnable:
+            try:
+                resumed.extend(
+                    await sticky_service.set_paused(
+                        self.bot.db, ctx.guild.id, target_id, paused=False, actor_id=ctx.author.id
+                    )
                 )
-            if blocked:
-                parts.append(
-                    "次のチャンネルは権限が足りないため一時停止のままにしました（権限を戻してから再実行してください）:"
-                )
-                parts.extend(f"{_mention_channel(blocked_id)}: {problem}" for blocked_id, problem in blocked)
-            summary = "\n".join(parts)
+            except Exception:
+                logger.exception("スティッキーの再開に失敗しました guild=%s channel=%s", ctx.guild.id, target_id)
+                blocked.append((target_id, "再開できませんでした"))
+        self.forget_guild(ctx.guild.id)
+        for target_id in resumed:
+            target_channel = channel if channel is not None else ctx.guild.get_channel(target_id)
+            if isinstance(target_channel, discord.TextChannel):
+                self._schedule(ctx.guild, target_channel, debounce=False)
+        if not resumed and not blocked:
+            await self._reply(ctx, info_embed("変更はありません", "再開する対象がありませんでした。"))
+            return
+        parts: list[str] = []
+        if resumed:
+            parts.append(
+                f"{' / '.join(_mention_channel(changed_id) for changed_id in resumed)} の貼り直しを再開しました。"
+            )
+        if blocked:
+            parts.append(
+                "次のチャンネルは権限が足りないため一時停止のままにしました（権限を戻してから再実行してください）:"
+            )
+            parts.extend(f"{_mention_channel(blocked_id)}: {problem}" for blocked_id, problem in blocked)
+        await self._record_and_reply(
+            ctx,
+            resumed or [blocked_id for blocked_id, _ in blocked],
+            "\n".join(parts),
+            paused=False,
+            warning=bool(blocked),
+        )
+
+    async def _record_and_reply(
+        self, ctx: commands.Context, channels: list[int], summary: str, *, paused: bool, warning: bool = False
+    ) -> None:
+        """停止・再開の結果を監査記録に残し、Embed で返す。"""
+        if ctx.guild is None:
+            return
         await self.record_admin_action(
             ctx.guild.id,
             actor_id=ctx.author.id,
             actor_name=str(ctx.author),
             summary=summary,
-            target_id=changed[0] if len(changed) == 1 else None,
-            detail={"channels": [f"<#{changed_id}>" for changed_id in changed]},
+            target_id=channels[0] if len(channels) == 1 else None,
+            detail={"channels": [f"<#{channel_id}>" for channel_id in channels]},
         )
         embed = (
             warning_embed("⚠️ 一部のチャンネルは再開できませんでした", summary)
-            if blocked
+            if warning
             else success_embed("⏸️ 一時停止しました" if paused else "▶️ 再開しました", summary)
         )
         await self._reply(ctx, embed)

@@ -595,7 +595,15 @@ async def test_post_skips_when_the_sticky_is_already_the_latest(bot, db):
     cog = bot.get_cog("Sticky")
     await sticky_service.save_config(db, GUILD, enabled=True)
     await sticky_service.upsert_sticky(db, GUILD, CHANNEL, "本文")
-    await sticky_service.record_post(db, GUILD, CHANNEL, message_id=900, expected_last_message_id=None)
+    # 最短間隔を過ぎた状態にする（間隔待ちで終わらず、最新 ID の判定まで進む）。
+    await sticky_service.record_post(
+        db,
+        GUILD,
+        CHANNEL,
+        message_id=900,
+        posted_at=datetime.now(UTC) - timedelta(seconds=120),
+        expected_last_message_id=None,
+    )
     channel = _FakeChannel(last_message_id=900)
 
     assert await cog._post(_fake_guild(), channel) is None
@@ -709,7 +717,7 @@ async def test_permission_loss_on_delete_auto_pauses_the_sticky(bot, db):
     assert sticky.paused is True
     assert sticky.paused_reason and "メッセージの管理" in sticky.paused_reason
     # 自動停止したチャンネルでは、新着が来ても予約しない（再試行ループを止める）。
-    cog.forget_guild(GUILD)
+    # キャッシュは自動停止の側で無効化されるので、ここでは触らずに確かめる。
     await cog.on_message(_message())
     assert cog._tasks == {}
 
@@ -764,3 +772,69 @@ def test_post_channel_problem_reports_missing_permissions(bot):
     assert cog._post_channel_problem(guild, channel) is None
     assert "送る権限" in cog._post_channel_problem(guild, _FakeChannel(can_send=False))
     assert "メッセージの管理" in cog._post_channel_problem(guild, _FakeChannel(can_manage=False))
+
+
+# --------------------------------------------------------------------------- #
+# 本文の更新（force）・登録の世代
+# --------------------------------------------------------------------------- #
+async def test_force_republishes_updated_content(bot, db):
+    cog = bot.get_cog("Sticky")
+    await sticky_service.save_config(db, GUILD, enabled=True)
+    await sticky_service.upsert_sticky(db, GUILD, CHANNEL, "旧本文")
+    await sticky_service.record_post(
+        db,
+        GUILD,
+        CHANNEL,
+        message_id=900,
+        posted_at=datetime.now(UTC) - timedelta(seconds=120),
+        expected_last_message_id=None,
+    )
+    await sticky_service.upsert_sticky(db, GUILD, CHANNEL, "新本文")
+    channel = _FakeChannel(last_message_id=900)
+
+    # 通常の新着と同じ扱いでは、最新が自分なので何もしない。
+    assert await cog._post(_fake_guild(), channel) is None
+    assert channel.sent == []
+
+    # 本文を更新した直後は force で貼り直す（古い本文を残さない）。
+    message = await cog._post(_fake_guild(), channel, force=True)
+    assert channel.deleted == [900]
+    assert message is not None
+    assert channel.sent[0]["content"] == "新本文"
+
+
+async def test_remove_requires_the_confirmed_registration(db):
+    await sticky_service.upsert_sticky(db, GUILD, CHANNEL, "本文")
+    sticky = await sticky_service.get_sticky(db, GUILD, CHANNEL)
+    # 確認を出したあとに作り直された登録は消さない。
+    assert await sticky_service.remove_sticky(db, GUILD, CHANNEL, expected_created_at="ちがう世代") is None
+    assert await sticky_service.get_sticky(db, GUILD, CHANNEL) is not None
+    removed = await sticky_service.remove_sticky(db, GUILD, CHANNEL, expected_created_at=sticky.created_at)
+    assert removed is not None
+
+
+async def test_record_post_rejects_a_recreated_registration(db):
+    await sticky_service.upsert_sticky(db, GUILD, CHANNEL, "旧世代")
+    first = await sticky_service.get_sticky(db, GUILD, CHANNEL)
+    await sticky_service.remove_sticky(db, GUILD, CHANNEL)
+    await sticky_service.upsert_sticky(db, GUILD, CHANNEL, "新世代")
+    second = await sticky_service.get_sticky(db, GUILD, CHANNEL)
+
+    # 作り直された登録（last_message_id は NULL）に、古い世代の投稿 ID は記録しない。
+    assert not await sticky_service.record_post(
+        db,
+        GUILD,
+        CHANNEL,
+        message_id=900,
+        expected_last_message_id=None,
+        expected_created_at=first.created_at,
+    )
+    assert (await sticky_service.get_sticky(db, GUILD, CHANNEL)).last_message_id is None
+    assert await sticky_service.record_post(
+        db,
+        GUILD,
+        CHANNEL,
+        message_id=901,
+        expected_last_message_id=None,
+        expected_created_at=second.created_at,
+    )

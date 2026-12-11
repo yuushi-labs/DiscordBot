@@ -332,6 +332,8 @@
 - **再起動後**: 貼ってあるメッセージの ID は `sticky_messages.last_message_id` に永続化する。再起動後もこの ID で古い 1 件を消してから貼るため、重複したスティッキーを残さない。古い 1 件が外部で消えていたら `NotFound` を無視して記録を消し、権限不足（`Forbidden`）なら重複を避けて投稿しない。
 - **メンション**: 送信・返信はすべて `AllowedMentions.none()`（`tests/test_sticky.py` が AST で検査する）。一覧の本文プレビューは `escape_mentions` / `escape_markdown` を通す。
 - **管理操作の記録**: 登録・更新・削除・一時停止は `sticky_config.updated_by` / `updated_at` を更新し、監査ログが ON なら `sticky_admin_action`、設定変更は `settings_update` に残す。
+- **本文の更新と世代**: `/sticky set` で本文を変えたら `force` で（最短間隔を守って）貼り直す。登録の世代（`created_at`）を投稿 ID の記録と削除の条件に使い、確認後に作り直された登録を誤って消さない。`/sticky list` は全件を表示する。
+- **削除と OFF の順序**: `/sticky remove` は貼ってあるメッセージの削除（`NotFound` は許容）を先に確かめてから登録を消し、消せなければ登録と ID を残して再試行を促す。`/sticky disable` は進行中の貼り直しが終わるまで待ってから返す。送信中の 1 件は `cog_unload()` でも完了まで待つ。
 - **自動停止**: 送信・管理権限を失った（`Forbidden`・権限判定で不足）チャンネルは自動で一時停止し、`paused_reason` に理由・警告ログ・監査記録（実行者「システム」）を残す。チャンネルが削除されたら（`on_guild_channel_delete`・送信時の `NotFound` で `guild.get_channel()` が None）登録を解除して予約を取り消す。`/sticky resume` は権限を再確認し、足りないチャンネルは一時停止のままにする。
 
 ## cogs/antiraid.py — 荒らし対策
