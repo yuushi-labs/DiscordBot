@@ -17,7 +17,7 @@ from typing import Any
 
 import aiosqlite
 
-SCHEMA_VERSION = 10
+SCHEMA_VERSION = 11
 
 SCHEMA_V1 = """
 CREATE TABLE IF NOT EXISTS schema_version (
@@ -338,6 +338,70 @@ ALTER TABLE dashboard_audit_logs ADD COLUMN actor_id TEXT;
 ALTER TABLE dashboard_audit_logs ADD COLUMN dev INTEGER NOT NULL DEFAULT 0;
 """
 
+# v11: Jev AI モデレーション（ギルド単位の opt-in 設定・月次予算の仮予約／実精算・判定ログ）。
+#
+# - AI 監視はギルドごとに明示的に ON にしたときだけ動く（既定 OFF）。
+# - AI 専用ドライランは既定 ON（判定ログだけ残し、削除・処罰はしない）。
+# - 予算は「仮予約（reserved）→ API → 条件付き UPDATE で実精算」とし、通信中に DB ロックを持たない。
+SCHEMA_V11 = """
+ALTER TABLE guild_settings ADD COLUMN ai_moderation_enabled INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE guild_settings ADD COLUMN ai_dry_run INTEGER NOT NULL DEFAULT 1;
+ALTER TABLE guild_settings ADD COLUMN ai_excluded_channel_ids TEXT NOT NULL DEFAULT '[]';
+ALTER TABLE guild_settings ADD COLUMN ai_gray_threshold INTEGER NOT NULL DEFAULT 40;
+ALTER TABLE guild_settings ADD COLUMN ai_out_threshold INTEGER NOT NULL DEFAULT 70;
+ALTER TABLE guild_settings ADD COLUMN ai_gray_heat REAL NOT NULL DEFAULT 3.0;
+ALTER TABLE guild_settings ADD COLUMN ai_out_heat REAL NOT NULL DEFAULT 8.0;
+ALTER TABLE guild_settings ADD COLUMN ai_out_action TEXT NOT NULL DEFAULT 'timeout';
+ALTER TABLE guild_settings ADD COLUMN ai_min_confidence REAL NOT NULL DEFAULT 0.6;
+
+CREATE TABLE IF NOT EXISTS ai_usage_cycles (
+    cycle_key     TEXT    PRIMARY KEY,
+    input_tokens  INTEGER NOT NULL DEFAULT 0,
+    estimated_usd REAL    NOT NULL DEFAULT 0,
+    stopped_at    TEXT,
+    updated_at    TEXT    NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS ai_reservations (
+    reservation_id         TEXT    PRIMARY KEY,
+    cycle_key              TEXT    NOT NULL,
+    guild_id               INTEGER,
+    reserved_input_tokens  INTEGER NOT NULL,
+    reserved_usd           REAL    NOT NULL,
+    status                 TEXT    NOT NULL DEFAULT 'reserved',
+    actual_input_tokens    INTEGER,
+    actual_usd             REAL,
+    created_at             TEXT    NOT NULL,
+    expires_at             TEXT    NOT NULL,
+    settled_at             TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_ai_reservations_status
+    ON ai_reservations (status, expires_at);
+CREATE INDEX IF NOT EXISTS idx_ai_reservations_cycle
+    ON ai_reservations (cycle_key, status);
+
+CREATE TABLE IF NOT EXISTS ai_detections (
+    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+    guild_id     INTEGER NOT NULL,
+    user_id      INTEGER NOT NULL,
+    channel_id   INTEGER,
+    message_id   INTEGER,
+    score        INTEGER NOT NULL,
+    category     TEXT    NOT NULL,
+    confidence   REAL    NOT NULL,
+    band         TEXT    NOT NULL,
+    action       TEXT    NOT NULL,
+    heat         REAL    NOT NULL DEFAULT 0,
+    dry_run      INTEGER NOT NULL DEFAULT 0,
+    model        TEXT    NOT NULL DEFAULT '',
+    input_tokens INTEGER NOT NULL DEFAULT 0,
+    latency_ms   INTEGER NOT NULL DEFAULT 0,
+    created_at   TEXT    NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_ai_detections_guild
+    ON ai_detections (guild_id, created_at DESC);
+"""
+
 
 MIGRATIONS: tuple[tuple[int, str], ...] = (
     (1, SCHEMA_V1),
@@ -350,6 +414,7 @@ MIGRATIONS: tuple[tuple[int, str], ...] = (
     (8, SCHEMA_V8),
     (9, SCHEMA_V9),
     (10, SCHEMA_V10),
+    (11, SCHEMA_V11),
 )
 
 

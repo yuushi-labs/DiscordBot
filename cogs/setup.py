@@ -1,6 +1,6 @@
 """`/setup` 日本語ウィザードと完了ダッシュボード（永続 View）。
 
-1 つのメッセージを編集して Step 1〜4 → ダッシュボードへ進む。
+1 つのメッセージを編集して Step 1〜5（AI モデレーションは任意）→ ダッシュボードへ進む。
 進行状態は `message.id` をキーに SQLite（setup_sessions）へ保存し、再起動後も続きから再開できる。
 """
 
@@ -46,7 +46,13 @@ PRESET_SUMMARIES: dict[str, str] = {
     "strict": "しきい値を低くして早めに止めます。新規アカウントの参加制限も強めます。",
 }
 
-STEP_ORDER = ("preset", "log", "roles", "quarantine")
+STEP_ORDER = ("preset", "log", "roles", "quarantine", "ai")
+
+_AI_OUT_ACTION_LABELS = {
+    "delete": "削除のみ",
+    "warn": "削除＋警告",
+    "timeout": "削除＋タイムアウト",
+}
 
 # 数値詳細 Modal の入力上限（実用上十分な範囲に制限する）。
 _MAX_DECAY = 1000.0
@@ -68,7 +74,7 @@ def _preset_line(preset: str | None) -> str:
 
 def step1_embed(draft: dict[str, Any]) -> discord.Embed:
     embed = info_embed(
-        "Step 1 / 4 — プリセット＆モード",
+        "Step 1 / 5 — プリセット＆モード",
         "まず運用の厳しさを選んでください。選んだ内容はあとからダッシュボードで変更できます。",
     )
     field(embed, "プリセット", _preset_line(draft.get("preset")), inline=False)
@@ -83,7 +89,7 @@ def step1_embed(draft: dict[str, Any]) -> discord.Embed:
 
 def step2_embed(draft: dict[str, Any]) -> discord.Embed:
     embed = info_embed(
-        "Step 2 / 4 — ログチャンネル",
+        "Step 2 / 5 — ログチャンネル",
         "管理ログと荒らし検知ログの出力先を選んでください。下のセレクトか自動作成ボタンを使います。",
     )
     channel_id = draft.get("log_channel_id")
@@ -93,7 +99,7 @@ def step2_embed(draft: dict[str, Any]) -> discord.Embed:
 
 def step3_embed(draft: dict[str, Any]) -> discord.Embed:
     embed = info_embed(
-        "Step 3 / 4 — 管理者/Mod ロール・除外ロール",
+        "Step 3 / 5 — 管理者/Mod ロール・除外ロール",
         "モデレーションと誤検知解除を操作できるロールと、荒らし検知から除外するロールを選びます。",
     )
     admin = draft.get("admin_role_ids") or []
@@ -105,11 +111,57 @@ def step3_embed(draft: dict[str, Any]) -> discord.Embed:
 
 def step4_embed(draft: dict[str, Any]) -> discord.Embed:
     embed = info_embed(
-        "Step 4 / 4 — 隔離ロール（任意）",
+        "Step 4 / 5 — 隔離ロール（任意）",
         "段階的処置で使う隔離ロールを選ぶか、自動作成します。スキップするとタイムアウトまでを使います。",
     )
     role_id = draft.get("quarantine_role_id")
     field(embed, "隔離ロール", f"<@&{role_id}>" if role_id else "未設定（スキップ可）", inline=False)
+    return embed
+
+
+def step5_embed(draft: dict[str, Any]) -> discord.Embed:
+    embed = info_embed(
+        "Step 5 / 5 — AI モデレーション（任意）",
+        "ローカル判定で何も検知しなかった投稿だけを Jev AI（TypeSafe）で補助判定します。既定は OFF です。",
+    )
+    enabled = bool(draft.get("ai_moderation_enabled", False))
+    dry_run = bool(draft.get("ai_dry_run", True))
+    field(embed, "AI 監視", "ON（このサーバーだけ）" if enabled else "OFF（既定）", inline=True)
+    field(embed, "AI ドライラン", "ON（判定ログのみ）" if dry_run else "OFF（アウト帯で削除＋処置）", inline=True)
+    field(
+        embed,
+        "しきい値",
+        f"グレー {draft.get('ai_gray_threshold', 40)} / アウト {draft.get('ai_out_threshold', 70)}",
+        inline=True,
+    )
+    field(
+        embed,
+        "アウト時の処置",
+        _AI_OUT_ACTION_LABELS.get(draft.get("ai_out_action", "timeout"), "削除＋タイムアウト"),
+        inline=True,
+    )
+    field(
+        embed,
+        "Heat 加算",
+        f"グレー +{draft.get('ai_gray_heat', 3.0)} / アウト +{draft.get('ai_out_heat', 8.0)}",
+        inline=True,
+    )
+    excluded = draft.get("ai_excluded_channel_ids") or []
+    field(
+        embed,
+        "除外チャンネル",
+        " ".join(f"<#{channel_id}>" for channel_id in excluded) or "なし（全テキストチャンネル）",
+        inline=False,
+    )
+    field(
+        embed,
+        "外部送信について（メンバーへの告知）",
+        "ON のとき、対象メッセージ 1 件の本文だけを TypeSafe / Jev AI へ送ります。"
+        "ユーザー ID・名前・サーバー名は送らず、メンション・URL・メール・電話番号を伏せます。"
+        "AI 単独の Kick / BAN は行わず、判断に迷ったときは何もしません。この設定はいつでも OFF にできます。"
+        "サーバーのルールや案内でメンバーに知らせてください。",
+        inline=False,
+    )
     return embed
 
 
@@ -149,6 +201,17 @@ def dashboard_embed(settings: GuildSettings) -> discord.Embed:
         else "OFF（返信はチャンネルの全員に表示）",
         inline=False,
     )
+    field(
+        embed,
+        "AI モデレーション（Jev AI）",
+        (
+            f"ON（{'ドライラン' if settings.ai_dry_run else '本番'}・"
+            f"グレー {settings.ai_gray_threshold} / アウト {settings.ai_out_threshold}）"
+            if settings.ai_moderation_enabled
+            else "OFF（既定）"
+        ),
+        inline=False,
+    )
     field(embed, "有効な機能", "アンチスパム・アンチレイド・Anti-Nuke", inline=False)
     return embed
 
@@ -164,6 +227,15 @@ def _draft_from_settings(settings: GuildSettings) -> dict[str, Any]:
         "admin_role_ids": list(settings.admin_role_ids),
         "exempt_role_ids": list(settings.exempt_role_ids),
         "quarantine_role_id": settings.quarantine_role_id,
+        "ai_moderation_enabled": settings.ai_moderation_enabled,
+        "ai_dry_run": settings.ai_dry_run,
+        "ai_excluded_channel_ids": list(settings.ai_excluded_channel_ids),
+        "ai_gray_threshold": settings.ai_gray_threshold,
+        "ai_out_threshold": settings.ai_out_threshold,
+        "ai_gray_heat": settings.ai_gray_heat,
+        "ai_out_heat": settings.ai_out_heat,
+        "ai_out_action": settings.ai_out_action,
+        "ai_min_confidence": settings.ai_min_confidence,
     }
 
 
@@ -343,6 +415,18 @@ async def _apply_draft(
         changes["exempt_role_ids"] = list(draft["exempt_role_ids"] or [])
     if "quarantine_role_id" in draft and draft["quarantine_role_id"] != current.quarantine_role_id:
         changes["quarantine_role_id"] = draft["quarantine_role_id"]
+    for key in ("ai_moderation_enabled", "ai_dry_run"):
+        if key in draft and bool(draft[key]) != getattr(current, key):
+            changes[key] = bool(draft[key])
+    if "ai_excluded_channel_ids" in draft and sorted(draft["ai_excluded_channel_ids"] or []) != sorted(
+        current.ai_excluded_channel_ids
+    ):
+        changes["ai_excluded_channel_ids"] = list(draft["ai_excluded_channel_ids"] or [])
+    for key in ("ai_gray_threshold", "ai_out_threshold", "ai_gray_heat", "ai_out_heat", "ai_out_action"):
+        if key in draft and draft[key] != getattr(current, key):
+            changes[key] = draft[key]
+    if "ai_min_confidence" in draft and float(draft["ai_min_confidence"]) != current.ai_min_confidence:
+        changes["ai_min_confidence"] = float(draft["ai_min_confidence"])
     if not changes:
         return current
     return await update_settings(
@@ -788,24 +872,216 @@ class Step4View(discord.ui.View):
 
     @discord.ui.button(label="スキップ", style=discord.ButtonStyle.secondary, custom_id="setup:quarantine:skip", row=2)
     async def skip(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
-        await self._finish(interaction, clear_quarantine=True)
+        await self._next(interaction, clear_quarantine=True)
 
-    @discord.ui.button(
-        label="完了する ✅", style=discord.ButtonStyle.success, custom_id="setup:quarantine:finish", row=2
-    )
+    @discord.ui.button(label="次へ ▶", style=discord.ButtonStyle.success, custom_id="setup:quarantine:finish", row=2)
     async def finish(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
-        await self._finish(interaction, clear_quarantine=False)
+        await self._next(interaction, clear_quarantine=False)
 
-    async def _finish(self, interaction: discord.Interaction, *, clear_quarantine: bool) -> None:
+    async def _next(self, interaction: discord.Interaction, *, clear_quarantine: bool) -> None:
+        """隔離ロールの選択を下書きに残したまま、Step 5（AI モデレーション）へ進む。"""
         if not await ensure_setup_operator(interaction):
             return
         session = await _load_session(interaction, self.bot)
         if session is None:
             return
         draft = dict(session.draft)
-        draft.pop("edit_mode", None)
         if clear_quarantine:
             draft["quarantine_role_id"] = None
+        session = await setup_sessions.update(
+            self.bot.db, session.message_id, step="ai", draft={"quarantine_role_id": draft.get("quarantine_role_id")}
+        )
+        draft = session.draft if session else draft
+        await interaction.response.edit_message(embed=step5_embed(draft), view=Step5View(self.bot))
+
+
+# --------------------------------------------------------------------------- #
+# Step 5（AI モデレーション）
+# --------------------------------------------------------------------------- #
+class AiThresholdsModal(discord.ui.Modal, title="AI モデレーションのしきい値"):
+    def __init__(self, bot: DiscordBot) -> None:
+        super().__init__(timeout=None, custom_id="setup:ai:modal")
+        self.bot = bot
+        self.gray = discord.ui.TextInput(label="グレー帯のしきい値（1〜99）", max_length=2, required=True)
+        self.out = discord.ui.TextInput(label="アウト帯のしきい値（1〜99）", max_length=2, required=True)
+        self.gray_heat = discord.ui.TextInput(label="グレー帯の Heat 加算", max_length=6, required=True)
+        self.out_heat = discord.ui.TextInput(label="アウト帯の Heat 加算", max_length=6, required=True)
+        self.min_confidence = discord.ui.TextInput(label="確信度の下限（0〜1）", max_length=4, required=True)
+        for item in (self.gray, self.out, self.gray_heat, self.out_heat, self.min_confidence):
+            self.add_item(item)
+
+    async def on_submit(self, interaction: discord.Interaction) -> None:
+        if not await ensure_setup_operator(interaction):
+            return
+        session = await _load_session(interaction, self.bot)
+        if session is None:
+            return
+
+        def _number(raw: discord.ui.TextInput, *, name: str, minimum: float, maximum: float) -> float:
+            try:
+                value = float(str(raw.value).strip())
+            except ValueError as exc:
+                raise ValueError(f"{name}は数値で入力してください。") from exc
+            if not math.isfinite(value) or not minimum <= value <= maximum:
+                raise ValueError(f"{name}は {minimum:g}〜{maximum:g} で入力してください。")
+            return value
+
+        try:
+            gray = int(_number(self.gray, name="グレー帯のしきい値", minimum=1, maximum=99))
+            out = int(_number(self.out, name="アウト帯のしきい値", minimum=1, maximum=99))
+            if gray >= out:
+                raise ValueError("グレー帯のしきい値はアウト帯より小さくしてください。")
+            gray_heat = _number(self.gray_heat, name="グレー帯の Heat", minimum=0, maximum=1000)
+            out_heat = _number(self.out_heat, name="アウト帯の Heat", minimum=0, maximum=1000)
+            min_confidence = _number(self.min_confidence, name="確信度の下限", minimum=0, maximum=1)
+        except ValueError as error:
+            await interaction.response.send_message(
+                embed=error_embed("入力が正しくありません", str(error)), ephemeral=True
+            )
+            return
+        session = await setup_sessions.update(
+            self.bot.db,
+            session.message_id,
+            draft={
+                "ai_gray_threshold": gray,
+                "ai_out_threshold": out,
+                "ai_gray_heat": gray_heat,
+                "ai_out_heat": out_heat,
+                "ai_min_confidence": min_confidence,
+            },
+        )
+        draft = session.draft if session else {}
+        await interaction.response.edit_message(embed=step5_embed(draft), view=Step5View(self.bot))
+
+
+class Step5View(discord.ui.View):
+    def __init__(self, bot: DiscordBot) -> None:
+        super().__init__(timeout=None)
+        self.bot = bot
+        self.action_select = discord.ui.Select(
+            custom_id="setup:ai:action",
+            placeholder="アウト帯の処置を選ぶ",
+            min_values=1,
+            max_values=1,
+            options=[
+                discord.SelectOption(label="削除のみ", value="delete"),
+                discord.SelectOption(label="削除＋警告", value="warn"),
+                discord.SelectOption(label="削除＋タイムアウト", value="timeout"),
+            ],
+            row=2,
+        )
+        self.action_select.callback = self._on_action
+        self.add_item(self.action_select)
+        self.channel_select = discord.ui.ChannelSelect(
+            custom_id="setup:ai:channels",
+            placeholder="AI の対象外にするチャンネル（任意）",
+            channel_types=[discord.ChannelType.text, discord.ChannelType.news],
+            min_values=1,
+            max_values=10,
+            row=3,
+        )
+        self.channel_select.callback = self._on_channels
+        self.add_item(self.channel_select)
+
+    async def _draft(self, interaction: discord.Interaction):
+        session = await _load_session(interaction, self.bot)
+        return session
+
+    @discord.ui.button(
+        label="AI 監視を ON/OFF",
+        style=discord.ButtonStyle.primary,
+        custom_id="setup:ai:toggle",
+        row=0,
+    )
+    async def toggle(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        if not await ensure_setup_operator(interaction):
+            return
+        session = await self._draft(interaction)
+        if session is None:
+            return
+        enabled = not bool(session.draft.get("ai_moderation_enabled", False))
+        session = await setup_sessions.update(self.bot.db, session.message_id, draft={"ai_moderation_enabled": enabled})
+        await interaction.response.edit_message(embed=step5_embed(session.draft), view=Step5View(self.bot))
+
+    @discord.ui.button(
+        label="AI ドライランを ON/OFF",
+        style=discord.ButtonStyle.secondary,
+        custom_id="setup:ai:dryrun",
+        row=0,
+    )
+    async def toggle_dry_run(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        if not await ensure_setup_operator(interaction):
+            return
+        session = await self._draft(interaction)
+        if session is None:
+            return
+        dry_run = not bool(session.draft.get("ai_dry_run", True))
+        session = await setup_sessions.update(self.bot.db, session.message_id, draft={"ai_dry_run": dry_run})
+        await interaction.response.edit_message(embed=step5_embed(session.draft), view=Step5View(self.bot))
+
+    @discord.ui.button(
+        label="しきい値を変更",
+        style=discord.ButtonStyle.secondary,
+        custom_id="setup:ai:thresholds",
+        row=1,
+    )
+    async def thresholds(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        if not await ensure_setup_operator(interaction):
+            return
+        session = await self._draft(interaction)
+        if session is None:
+            return
+        draft = session.draft
+        modal = AiThresholdsModal(self.bot)
+        modal.gray.default = str(draft.get("ai_gray_threshold", 40))
+        modal.out.default = str(draft.get("ai_out_threshold", 70))
+        modal.gray_heat.default = str(draft.get("ai_gray_heat", 3.0))
+        modal.out_heat.default = str(draft.get("ai_out_heat", 8.0))
+        modal.min_confidence.default = str(draft.get("ai_min_confidence", 0.6))
+        await interaction.response.send_modal(modal)
+
+    async def _on_action(self, interaction: discord.Interaction) -> None:
+        if not await ensure_setup_operator(interaction):
+            return
+        session = await self._draft(interaction)
+        if session is None:
+            return
+        value = self.action_select.values[0]
+        session = await setup_sessions.update(self.bot.db, session.message_id, draft={"ai_out_action": value})
+        await interaction.response.edit_message(embed=step5_embed(session.draft), view=Step5View(self.bot))
+
+    async def _on_channels(self, interaction: discord.Interaction) -> None:
+        if not await ensure_setup_operator(interaction):
+            return
+        session = await self._draft(interaction)
+        if session is None:
+            return
+        session = await setup_sessions.update(
+            self.bot.db,
+            session.message_id,
+            draft={"ai_excluded_channel_ids": [channel.id for channel in self.channel_select.values]},
+        )
+        await interaction.response.edit_message(embed=step5_embed(session.draft), view=Step5View(self.bot))
+
+    @discord.ui.button(label="◀ 戻る", style=discord.ButtonStyle.secondary, custom_id="setup:ai:back", row=1)
+    async def back(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        if not await ensure_setup_operator(interaction):
+            return
+        session = await self._draft(interaction)
+        if session is None:
+            return
+        session = await setup_sessions.update(self.bot.db, session.message_id, step="quarantine")
+        await interaction.response.edit_message(embed=step4_embed(session.draft), view=Step4View(self.bot))
+
+    @discord.ui.button(label="完了する ✅", style=discord.ButtonStyle.success, custom_id="setup:ai:finish", row=1)
+    async def finish(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        if not await ensure_setup_operator(interaction):
+            return
+        session = await self._draft(interaction)
+        if session is None:
+            return
+        draft = dict(session.draft)
+        draft.pop("edit_mode", None)
         current = await get_settings(self.bot.db, interaction.guild.id)
         if problem := _role_draft_problem(interaction.guild, draft, interaction.user, current=current):
             await interaction.response.send_message(embed=error_embed("保存できません", problem), ephemeral=True)
@@ -967,6 +1243,15 @@ class DashboardView(discord.ui.View):
         await self._goto(interaction, "quarantine")
 
     @discord.ui.button(
+        label="🤖 AI 設定変更",
+        style=discord.ButtonStyle.secondary,
+        custom_id="setup:dashboard:ai",
+        row=2,
+    )
+    async def edit_ai(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        await self._goto(interaction, "ai")
+
+    @discord.ui.button(
         label="👁️ 一般コマンドの表示を切り替え",
         style=discord.ButtonStyle.secondary,
         custom_id="setup:dashboard:ephemeral",
@@ -1016,6 +1301,8 @@ class DashboardView(discord.ui.View):
             embed, view = step2_embed(draft), Step2View(self.bot)
         elif step == "roles":
             embed, view = step3_embed(draft), Step3View(self.bot)
+        elif step == "ai":
+            embed, view = step5_embed(draft), Step5View(self.bot)
         else:
             embed, view = step4_embed(draft), Step4View(self.bot)
         await interaction.response.edit_message(embed=embed, view=view)
@@ -1035,6 +1322,7 @@ class Setup(commands.Cog):
             Step2View(self.bot),
             Step3View(self.bot),
             Step4View(self.bot),
+            Step5View(self.bot),
             DashboardView(self.bot),
         ]
         for view in self._views:

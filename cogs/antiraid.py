@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 import time
 from collections import defaultdict, deque
+from contextlib import suppress
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any
 
@@ -27,6 +28,7 @@ from cogs.ui import (
     warning_embed,
 )
 from services import (
+    ai_moderation,
     antinuke,
     antispam,
     detections,
@@ -100,6 +102,42 @@ def _alert_embed(
     if detail:
         field(embed, "詳細", detail, inline=False)
     field(embed, "動作", action, inline=False)
+    return embed
+
+
+def _ai_alert_embed(
+    member: discord.Member,
+    outcome: ai_moderation.AiOutcome,
+    *,
+    heat: float,
+    stage: str,
+    dry_run: bool,
+    action_result: str = "",
+) -> discord.Embed:
+    """AI 判定のログ Embed（本文は載せない。スコア・カテゴリ・確信度だけ）。"""
+    judgment = outcome.judgment
+    title = "🤖 AI 検知（お試し）" if dry_run else "🤖 AI 検知"
+    embed = warning_embed(title, f"対象: {member.mention}（{member}）")
+    if judgment is not None:
+        field(embed, "悪質度", f"{judgment.score}/100", inline=True)
+        field(
+            embed,
+            "カテゴリ",
+            ai_moderation.CATEGORY_LABELS.get(judgment.category, judgment.category),
+            inline=True,
+        )
+        field(embed, "確信度", f"{judgment.confidence:.2f}", inline=True)
+    field(embed, "帯", "グレー（Heat 加算のみ）" if outcome.band == "gray" else "アウト（削除＋処置）", inline=True)
+    field(embed, "Heat 加算", f"+{heat:.1f}", inline=True)
+    field(embed, "段階", stage, inline=True)
+    if dry_run:
+        action = "処罰せずログのみ（本番ならこの段階を実行）"
+    elif action_result:
+        action = action_result
+    else:
+        action = f"処置: `{stage}`"
+    field(embed, "動作", action, inline=False)
+    field(embed, "判定", ai_moderation.outcome_summary(outcome), inline=False)
     return embed
 
 
@@ -400,10 +438,17 @@ class AntiRaid(commands.Cog):
         self._audit_cooldown: dict[tuple[int, int, str], float] = {}
         self._invite_cache: dict[int, tuple[float, set[str]]] = {}
         self._views: list[discord.ui.View] = []
+        # Jev AI（TypeSafe）による補助判定。API キー未設定・ギルド未 opt-in なら何もしない。
+        self.ai = ai_moderation.AiModerator(self.bot.db)
 
     async def cog_load(self) -> None:
         # 再起動前に実行中のまま残った確認（結果不明）を `interrupted` へ移し、
         # 二重処置せずに「結果を確認してください」と案内できるようにする。
+        # 起動時に未精算の AI 仮予約（通信中の再起動など）を安全側で確定計上する。
+        try:
+            await self.ai.startup_recovery()
+        except Exception:
+            logger.warning("AI 仮予約の回収に失敗しました（起動は続行します）", exc_info=True)
         moved = await view_state.recover_interrupted(self.bot.db)
         if moved:
             logger.info("中断した確認を %s 件復旧しました", moved)
@@ -415,6 +460,9 @@ class AntiRaid(commands.Cog):
         for view in self._views:
             view.stop()
         self._views.clear()
+        # 未精算の仮予約は次回起動時に回収される。HTTP クライアントだけ閉じる。
+        with suppress(Exception):
+            await self.ai.client.aclose()
 
     def forget_stage(self, guild_id: int, user_id: int) -> None:
         self._last_stage.pop((guild_id, user_id), None)
@@ -542,6 +590,7 @@ class AntiRaid(commands.Cog):
         *,
         rule: str = "",
         detail: str = "",
+        notice: str | None = None,
     ) -> str | None:
         """段階的処置を実行し、実際に行った処置名を返す（失敗は `None`）。
 
@@ -587,7 +636,8 @@ class AntiRaid(commands.Cog):
             if stage is heat.Stage.WARN:
                 await message.channel.send(
                     embed=warning_embed(
-                        "警告", f"{member.mention} スパム行為を検知しました。繰り返すと処置が強くなります。"
+                        "警告",
+                        notice or f"{member.mention} スパム行為を検知しました。繰り返すと処置が強くなります。",
                     )
                 )
             elif stage is heat.Stage.TIMEOUT:
@@ -628,6 +678,110 @@ class AntiRaid(commands.Cog):
             )
         return action
 
+    # -- AI モデレーション（補助判定） --------------------------------------
+    async def _ai_review(self, message: discord.Message, settings: GuildSettings) -> None:
+        """ローカルで何も検知しなかった投稿を Jev AI に回し、帯に応じてログ・Heat・処置を行う。
+
+        - AI 単独で Kick / Ban はしない（アウト帯でも削除＋警告〜タイムアウトまで）。
+        - AI ドライラン（既定 ON）と全体ドライラン中は Heat も加算せずログだけ残す。
+        - 判断不能・低確信度は何もしない（ローカル判定に委ねる）。
+        """
+        if not self.ai.available(settings):
+            return
+        if message.channel.id in settings.ai_excluded_channel_set:
+            return
+        outcome = await self.ai.evaluate(message.guild.id, settings, message.content)
+        if not outcome.judged or outcome.band == "none" or outcome.judgment is None:
+            return
+
+        judgment = outcome.judgment
+        dry_run = settings.dry_run or settings.ai_dry_run
+        rule = f"ai:{judgment.category}"
+        total_heat = await heat.get_heat(
+            self.bot.db,
+            message.guild.id,
+            message.author.id,
+            preset=settings.preset,
+            overrides=settings.overrides,
+        )
+        action = "log_only"
+        applied = True
+        if not dry_run and outcome.heat > 0:
+            total_heat, _stage = await heat.register_violation(
+                self.bot.db,
+                message.guild.id,
+                message.author.id,
+                outcome.heat,
+                preset=settings.preset,
+                overrides=settings.overrides,
+            )
+        if not dry_run and outcome.band == "out":
+            # アウト帯の処置は既存のローカル安全策の範囲内（削除＋警告〜タイムアウト）に限る。
+            stage = {
+                "delete": heat.Stage.DELETE,
+                "warn": heat.Stage.WARN,
+                "timeout": heat.Stage.TIMEOUT,
+            }.get(settings.ai_out_action or "timeout", heat.Stage.TIMEOUT)
+            applied_action = await self._apply_action(
+                message,
+                message.author,
+                settings,
+                stage,
+                rule=rule,
+                detail=ai_moderation.outcome_summary(outcome),
+                notice=(
+                    f"{message.author.mention} AI 判定により不適切な投稿を検知しました。繰り返すと処置が強くなります。"
+                ),
+            )
+            action = applied_action or "failed"
+            applied = applied_action is not None
+        elif not dry_run:
+            action = "ai_heat"
+
+        detection_id = await detections.record(
+            self.bot.db,
+            guild_id=message.guild.id,
+            user_id=message.author.id,
+            rule=rule,
+            heat=total_heat,
+            action=action,
+            dry_run=dry_run,
+            channel_id=message.channel.id,
+            message_id=message.id,
+        )
+        await ai_moderation.record_judgment(
+            self.bot.db,
+            guild_id=message.guild.id,
+            user_id=message.author.id,
+            channel_id=message.channel.id,
+            message_id=message.id,
+            outcome=outcome,
+            action=action,
+            heat=outcome.heat,
+            dry_run=dry_run,
+        )
+        stage_text = action if applied else "処置に失敗しました（未処置）"
+        embed = _ai_alert_embed(
+            message.author,
+            outcome,
+            heat=outcome.heat,
+            stage=stage_text,
+            dry_run=dry_run,
+            action_result="" if applied else "処置に失敗しました（未処置）",
+        )
+        await self._send_alert(
+            message.guild,
+            settings,
+            embed,
+            {
+                "detection_id": detection_id,
+                "user_id": message.author.id,
+                "stage": action,
+                "channel_id": message.channel.id,
+                "ai": True,
+            },
+        )
+
     # -- アンチスパム -------------------------------------------------------
     @commands.Cog.listener()
     async def on_message(self, message: discord.Message) -> None:
@@ -660,6 +814,9 @@ class AntiRaid(commands.Cog):
         history.append((now, message.content))
 
         if not signals:
+            # ローカルで何も検知しない投稿だけを AI へ回す。
+            # リンクのみ・連投・類似文・NG ワード（シグナルあり）はここに来ない。
+            await self._ai_review(message, settings)
             return
 
         weights = heat.weights_for(settings.overrides)

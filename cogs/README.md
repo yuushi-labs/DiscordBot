@@ -26,8 +26,8 @@
 | `cogs/ui.py` | 共通 UI ヘルパー（Embed ビルダー・権限チェック・理由の保存/表示・返信の共通化） | なし | なし | Cog ではない共通モジュール。Embed の色分け・切り詰め・`moderator_only` / `ensure_moderator` / `ensure_action`（操作別権限）/ `ensure_setup_operator` / `store_reason` / `display_reason` / `personal_reply`（ギルド設定 `ephemeral_public_commands` が ON ならスラッシュ実行の返信を実行者だけに表示）/ `ephemeral_public_enabled` を提供。付与可否の `role_assign_problem` は、ロール全体の危険権限に加えて **チャンネル権限の上書き**（`channel_overwrite_entries` / `role_channel_overwrite_problem`。非公開チャンネルの `view_channel`・チャンネル内の危険権限）も検出する |
 | `cogs/owner.py` | オーナー専用: Cog のロード / アンロード / リロード・同期・再起動・自己更新 | `/cog list` `/cog load` `/cog unload` `/cog reload` `/sync` `/restart` `/update`（`@commands.is_owner()`） | なし | 依存: discord.py の extension API・`services/update`。`/restart` `/update` は Web（8080）を閉じてから `main.restart_process()` で再起動 |
 | `cogs/help.py` | ジャンル別ページ制ヘルプ（Button＋Select で切り替え）＋キーワード検索＋権限バッジ | `/help [genre] [query]` | あり（前へ / 目次 / 次へ Button・ジャンル Select） | 既定 `help` は `help_command=None` で無効化済み。表示はロード中のコマンドから自動生成。各コマンドに `👑 オーナー` / `🛡️ 管理者` / `👤 全員` のバッジを付ける |
-| `cogs/setup.py` | `/setup` 日本語ウィザード（Step 1〜4）と完了ダッシュボード（一般コマンドの表示切替を含む） | `/setup` | あり（ウィザード各ステップ・ダッシュボード・数値詳細 Modal） | 依存: `services/guild_settings`・`services/setup_sessions`・`services/backup`。ダッシュボードの「一般コマンドの表示を切り替え」で `ephemeral_public_commands` を ON/OFF。隔離ロールを残したままドライランを OFF にする保存は管理者（Administrator）限定で、保存時に隔離ロールを再検証（`_dry_run_disable_problem`・`_apply_draft` の `actor_is_admin`） |
-| `cogs/admin.py` | 管理: モデレーション・履歴・監査ログ・構成バックアップ | `/warn` `/timeout` `/kick` `/ban` `/unban` `/purge` `/slowmode` `/lock` `/unlock` `/history` `/backup` | あり（BAN / Kick / purge / lock の確認 Button・理由 Modal） | 依存: `services/moderation`・`services/view_state`・`services/backup` |
+| `cogs/setup.py` | `/setup` 日本語ウィザード（Step 1〜5・Step 5 は AI モデレーション）と完了ダッシュボード（一般コマンドの表示切替を含む） | `/setup` | あり（ウィザード各ステップ・ダッシュボード・数値詳細 Modal） | 依存: `services/guild_settings`・`services/setup_sessions`・`services/backup`。ダッシュボードの「一般コマンドの表示を切り替え」で `ephemeral_public_commands` を ON/OFF。隔離ロールを残したままドライランを OFF にする保存は管理者（Administrator）限定で、保存時に隔離ロールを再検証（`_dry_run_disable_problem`・`_apply_draft` の `actor_is_admin`） |
+| `cogs/admin.py` | 管理: モデレーション・履歴・監査ログ・構成バックアップ・AI モデレーションの状態/切替 | `/warn` `/timeout` `/kick` `/ban` `/unban` `/purge` `/slowmode` `/lock` `/unlock` `/history` `/backup` `/ai` | あり（BAN / Kick / purge / lock の確認 Button・理由 Modal） | 依存: `services/moderation`・`services/view_state`・`services/backup`・`services/ai_moderation`。`/ai` は状態と当サイクルの使用額を表示し、`on` / `off` / `dryrun_on` / `dryrun_off` は管理者（Administrator）のみ |
 | `cogs/antiraid.py` | 荒らし対策: Heat 式アンチスパム・JoinGate・`/panic`・Anti-Nuke | `/panic on` `/panic off` `/antiraid status` | あり（検知ログの誤検知解除 Button・緊急ロックダウン確認/解除パネル） | 依存: `services/heat`・`antispam`・`raid`・`antinuke`・`detections`・`lockdown`・`view_state`・`punishment_notice`。処罰時は対象へ理由付き DM。隔離ロールの付与直前にも危険権限・チャンネル上書き・Bot 階層を再検証し、不適合ならタイムアウトで代用 |
 | `cogs/rolepanel.py` | ロールパネル: セレクトでロールを付け外しするパネルと設定管理 | `/rolepanel` `/rolepanel create` `/rolepanel add` `/rolepanel remove` `/rolepanel list` | あり（ロール選択セレクト・表示更新 Button・所持ロール確認 Button） | 依存: `services/rolepanel`。複数選択は選んだ全ロールを一括処理。階層不足は「Bot のロールを上へ」と具体的に案内。付与の直前に管理者/除外/隔離ロール・危険権限・チャンネル権限の上書き（非公開チャンネル閲覧など）を再検証して配らない |
 | `cogs/welcome.py` | 入室・退室メッセージ（Embed タイトル・カラー）と自動ロール | `/welcome` `/welcome setup` `/welcome status` | あり（プレビュー・テスト送信・ON/OFF Button） | 依存: `services/welcome`。ライブプレビューとロール階層の警告つき。参加時の付与直前に管理者/除外/隔離ロール・危険権限・チャンネル権限の上書きを再検証して配らない |
@@ -104,7 +104,7 @@
 
 ## cogs/setup.py — `/setup` ウィザード
 
-- **機能概要**: 1 つの Embed を編集して Step 1〜4 → 完了ダッシュボードへ進む日本語ウィザード。進行状態は `message.id` をキーに `setup_sessions` へ保存し、再起動後も続きから再開できる。2 回目以降はダッシュボードを直接表示する。
+- **機能概要**: 1 つの Embed を編集して Step 1〜5（Step 5 は任意の AI モデレーション）→ 完了ダッシュボードへ進む日本語ウィザード。進行状態は `message.id` をキーに `setup_sessions` へ保存し、再起動後も続きから再開できる。2 回目以降はダッシュボードを直接表示する。
 - **ロード方法**: 常時ロード。`cog_load()` で全 View を `bot.add_view()` に登録する。
 - **依存**: `services/guild_settings`・`services/setup_sessions`・`services/backup`・`services/tuning`。
 
@@ -134,14 +134,23 @@
 | `setup:role:quarantine` | RoleSelect | `message.id` → `setup_sessions` | 隔離ロールを選択（任意） |
 | `setup:quarantine:create` | Button | `message.id` → `setup_sessions` | 隔離ロールを自動作成 |
 | `setup:quarantine:back` | Button | `message.id` → `setup_sessions` | Step 4 → Step 3 |
-| `setup:quarantine:skip` | Button | `message.id` → `setup_sessions` | 隔離ロールをスキップして完了 |
-| `setup:quarantine:finish` | Button | `message.id` → `setup_sessions` | 設定を保存してダッシュボードへ |
+| `setup:quarantine:skip` | Button | `message.id` → `setup_sessions` | 隔離ロールを未設定にして Step 5 へ |
+| `setup:quarantine:finish` | Button | `message.id` → `setup_sessions` | 隔離ロールを残して Step 5 へ |
+| `setup:ai:toggle` | Button | `message.id` → `setup_sessions` | AI 監視の ON/OFF（サーバー単位・既定 OFF） |
+| `setup:ai:dryrun` | Button | `message.id` → `setup_sessions` | AI 専用ドライラン（既定 ON）の ON/OFF |
+| `setup:ai:thresholds` | Button | `message.id` → `setup_sessions` | しきい値 Modal（`setup:ai:modal`）を開く |
+| `setup:ai:modal` | Modal（永続ではない） | なし | グレー/アウト帯しきい値・Heat 加算・確信度下限の入力 |
+| `setup:ai:action` | Select | `message.id` → `setup_sessions` | アウト帯の処置（削除 / 警告 / タイムアウト） |
+| `setup:ai:channels` | ChannelSelect | `message.id` → `setup_sessions` | AI の対象外にするチャンネルを選択 |
+| `setup:ai:back` | Button | `message.id` → `setup_sessions` | Step 5 → Step 4 |
+| `setup:ai:finish` | Button | `message.id` → `setup_sessions` | 設定を保存してダッシュボードへ |
 | `setup:dashboard:numbers` | Button | なし（都度取得） | 数値詳細 Modal を開く |
 | `setup:dashboard:backup` | Button | なし | 構成スナップショットを即時保存 |
 | `setup:dashboard:preset` | Button | `message.id` → `setup_sessions` | プリセット変更（Step 1 を再表示） |
 | `setup:dashboard:log` | Button | `message.id` → `setup_sessions` | ログ CH 変更（Step 2 を再表示） |
 | `setup:dashboard:roles` | Button | `message.id` → `setup_sessions` | ロール変更（Step 3 を再表示） |
 | `setup:dashboard:quarantine` | Button | `message.id` → `setup_sessions` | 隔離ロール変更（Step 4 を再表示） |
+| `setup:dashboard:ai` | Button | `message.id` → `setup_sessions` | AI 設定変更（Step 5 を再表示） |
 | `setup:dashboard:ephemeral` | Button | なし（都度 `guild_settings` を読む） | 一般コマンドの返信を実行した人だけに表示する設定を ON/OFF |
 | `setup:dashboard:restart` | Button | `message.id` → `setup_sessions` | 最初からやり直す |
 | `setup:numbers:modal` | Modal（永続ではない） | なし | Heat 配点・減衰・しきい値の上書き |
@@ -154,14 +163,15 @@
 
 ## cogs/admin.py — 管理
 
-- **機能概要**: モデレーション（警告・タイムアウト・キック・BAN・BAN 解除・一括削除・低速モード・ロック）、履歴照会、監査ログ（メッセージ削除/編集・参加/退出・チャンネル/ロール変更）、構成バックアップ。
+- **機能概要**: モデレーション（警告・タイムアウト・キック・BAN・BAN 解除・一括削除・低速モード・ロック）、履歴照会、監査ログ（メッセージ削除/編集・参加/退出・チャンネル/ロール変更）、構成バックアップ、AI モデレーション（Jev AI）の状態表示と切替。
 - **ロード方法**: 常時ロード。`cog_load()` で確認 View を `bot.add_view()` に登録する。
-- **依存**: `services/moderation`・`services/view_state`・`services/backup`・`services/guild_settings`・`services/tuning`。
+- **依存**: `services/moderation`・`services/view_state`・`services/backup`・`services/guild_settings`・`services/tuning`・`services/ai_moderation`。
 
 ### コマンド
 
 | コマンド | 種別 | 権限 | 説明 | 主な引数 |
 | --- | --- | --- | --- | --- |
+| `/ai` | ハイブリッド | 表示は管理者/Mod。`on`/`off`/`dryrun_on`/`dryrun_off` は `administrator` のみ | AI 監視の状態・しきい値・当サイクルの使用額（`$x.xx / $4.70`）を表示し、切替も行う | `action`（任意） |
 | `/warn` | ハイブリッド | 管理者/Mod ロール or `manage_guild`/`administrator`（対象は実行者・Bot より下） | 警告を記録し本人へ DM 通知 | `member`（必須）, `reason`（任意） |
 | `/timeout` | ハイブリッド | 管理者/Mod ロール＋**実行者とBotの `moderate_members`**（実行者が対象より上位のときだけ） | タイムアウトを付与（28 日上限にクランプ） | `member`（必須）, `minutes`（必須）, `reason`（任意） |
 | `/kick` | ハイブリッド | `kick_members`＋Bot 権限 | 確認 Button 付きキック | `member`（必須）, `reason`（任意） |

@@ -11,6 +11,7 @@ import asyncio
 import hashlib
 import hmac
 import logging
+import math
 import re
 import time
 from collections import defaultdict
@@ -25,6 +26,7 @@ from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 
 from services import (
+    ai_moderation,
     analytics,
     bot_bridge,
     dashboard,
@@ -265,6 +267,21 @@ def _require_int_list(value: Any, *, field_name: str) -> list[int]:
     return result
 
 
+def _require_float(value: Any, *, field_name: str) -> float:
+    """数値入力を検証する（空・非数値・無限は `ValueError`）。"""
+    if value is None or (isinstance(value, str) and not value.strip()):
+        raise ValueError(f"{field_name} は数値を指定してください。")
+    if isinstance(value, (list, dict, tuple, bool)):
+        raise ValueError(f"{field_name} は数値を指定してください。")
+    try:
+        number = float(value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"{field_name} は数値を指定してください。") from exc
+    if not math.isfinite(number):
+        raise ValueError(f"{field_name} は有限の数値を指定してください。")
+    return number
+
+
 def _to_int_list(value: Any) -> list[int]:
     if value is None:
         return []
@@ -346,6 +363,30 @@ async def apply_guild_settings(
         fields["ephemeral_public_commands"] = role_validation.flag_enabled(payload.get("ephemeral_public_commands"))
     if "quarantine_role_id" in payload:
         fields["quarantine_role_id"] = _require_int(payload.get("quarantine_role_id"), field_name="隔離ロール")
+    # --- Jev AI モデレーション -------------------------------------------------
+    if "ai_moderation_enabled" in payload:
+        fields["ai_moderation_enabled"] = role_validation.flag_enabled(payload.get("ai_moderation_enabled"))
+    if "ai_dry_run" in payload:
+        fields["ai_dry_run"] = role_validation.flag_enabled(payload.get("ai_dry_run"))
+    if "ai_excluded_channel_ids" in payload:
+        fields["ai_excluded_channel_ids"] = _require_int_list(
+            payload.get("ai_excluded_channel_ids"), field_name="AI 除外チャンネル"
+        )
+    if "ai_gray_threshold" in payload:
+        fields["ai_gray_threshold"] = _require_int(payload.get("ai_gray_threshold"), field_name="AI グレー帯しきい値")
+    if "ai_out_threshold" in payload:
+        fields["ai_out_threshold"] = _require_int(payload.get("ai_out_threshold"), field_name="AI アウト帯しきい値")
+    if "ai_gray_heat" in payload:
+        fields["ai_gray_heat"] = _require_float(payload.get("ai_gray_heat"), field_name="AI グレー帯の Heat")
+    if "ai_out_heat" in payload:
+        fields["ai_out_heat"] = _require_float(payload.get("ai_out_heat"), field_name="AI アウト帯の Heat")
+    if "ai_out_action" in payload:
+        action = str(payload.get("ai_out_action") or "timeout").strip()
+        if action not in ai_moderation.OUT_ACTIONS:
+            raise ValueError("AI アウト帯の処置は delete / warn / timeout のいずれかを指定してください。")
+        fields["ai_out_action"] = action
+    if "ai_min_confidence" in payload:
+        fields["ai_min_confidence"] = _require_float(payload.get("ai_min_confidence"), field_name="AI の確信度しきい値")
     if "admin_role_ids" in payload:
         fields["admin_role_ids"] = _require_int_list(payload.get("admin_role_ids"), field_name="管理者ロール")
     if "exempt_role_ids" in payload:
@@ -951,7 +992,56 @@ def create_app(
             "quarantine_role_id": settings.quarantine_role_id,
             "overrides": settings.overrides,
             "ephemeral_public_commands": settings.ephemeral_public_commands,
+            "ai_moderation_enabled": settings.ai_moderation_enabled,
+            "ai_dry_run": settings.ai_dry_run,
+            "ai_excluded_channel_ids": settings.ai_excluded_channel_ids,
+            "ai_gray_threshold": settings.ai_gray_threshold,
+            "ai_out_threshold": settings.ai_out_threshold,
+            "ai_gray_heat": settings.ai_gray_heat,
+            "ai_out_heat": settings.ai_out_heat,
+            "ai_out_action": settings.ai_out_action,
+            "ai_min_confidence": settings.ai_min_confidence,
         }
+
+    AI_FORM_KEYS = (
+        "ai_moderation_enabled",
+        "ai_dry_run",
+        "ai_excluded_channel_ids",
+        "ai_gray_threshold",
+        "ai_out_threshold",
+        "ai_gray_heat",
+        "ai_out_heat",
+        "ai_out_action",
+        "ai_min_confidence",
+    )
+
+    def ai_settings_changed(current: guild_settings.GuildSettings, payload: dict[str, Any]) -> bool:
+        """AI 設定（外部送信・自動処置）が実際に変わるか（変わらない送信で権限を要求しない）。"""
+        for key in AI_FORM_KEYS:
+            if key not in payload:
+                continue
+            incoming = payload.get(key)
+            if key in {"ai_moderation_enabled", "ai_dry_run"}:
+                if role_validation.flag_enabled(incoming) != getattr(current, key):
+                    return True
+                continue
+            if key == "ai_excluded_channel_ids":
+                if _require_int_list(incoming, field_name="AI 除外チャンネル") != list(current.ai_excluded_channel_ids):
+                    return True
+                continue
+            if str(incoming).strip() == "":
+                continue
+            if key in {"ai_gray_threshold", "ai_out_threshold"}:
+                if _require_int(incoming, field_name="AI しきい値") != getattr(current, key):
+                    return True
+                continue
+            if key == "ai_out_action":
+                if str(incoming).strip() != current.ai_out_action:
+                    return True
+                continue
+            if _require_float(incoming, field_name="AI の数値") != getattr(current, key):
+                return True
+        return False
 
     def role_settings_changed(current: guild_settings.GuildSettings, payload: dict[str, Any]) -> bool:
         """ロール系の値が実際に変わるか（変わらないフォーム送信で権限を要求しない）。"""
@@ -983,6 +1073,10 @@ def create_app(
         current = await guild_settings.get_settings(database, guild_id)
         thresholds = heat.thresholds_for(current.preset, current.overrides)
         snapshot = bot_bridge.find_guild(guild_id) or {}
+        ai_config = ai_moderation.AiConfig.from_env()
+        ai_usage = await ai_moderation.get_usage(
+            database, cycle=ai_moderation.cycle_key(reset_day=ai_config.cycle_reset_day), config=ai_config
+        )
         return render(
             request,
             "settings.html",
@@ -994,6 +1088,15 @@ def create_app(
             weights=heat.weights_for(current.overrides),
             channels=snapshot.get("channels") or [],
             roles=snapshot.get("roles") or [],
+            ai_usage=ai_usage,
+            ai_available=ai_config.enabled,
+            ai_cycle_label=ai_moderation.cycle_label(ai_usage.cycle_key, reset_day=ai_config.cycle_reset_day),
+            ai_usd=ai_moderation.format_usd,
+            ai_out_actions=(
+                ("delete", "削除のみ"),
+                ("warn", "削除＋警告"),
+                ("timeout", "削除＋タイムアウト"),
+            ),
             saved=request.query_params.get("saved"),
             error=request.query_params.get("error"),
         )
@@ -1006,6 +1109,12 @@ def create_app(
         # チェックボックスは未チェックだと送信されないため、明示的に真偽を入れる。
         payload["dry_run"] = "1" if form.get("dry_run") else "0"
         payload["ephemeral_public_commands"] = "1" if form.get("ephemeral_public_commands") else "0"
+        # AI 設定はチェックボックスの未送信を明示的な真偽にする（OFF に戻せるように）。
+        payload["ai_moderation_enabled"] = "1" if form.get("ai_moderation_enabled") else "0"
+        payload["ai_dry_run"] = "1" if form.get("ai_dry_run") else "0"
+        # 除外チャンネルは複数選択（select multiple）とカンマ区切りテキストの両方を受ける。
+        raw_channels = form.getlist("ai_excluded_channel_ids")
+        payload["ai_excluded_channel_ids"] = raw_channels[0] if len(raw_channels) == 1 else raw_channels
         payload["thresholds"] = {
             key: form.get(f"threshold_{key}") for key in STAGE_LABELS if form.get(f"threshold_{key}") not in (None, "")
         }
@@ -1038,6 +1147,12 @@ def create_app(
                 f"/guilds/{guild_id}/settings?error={quote('お試し監視（ドライラン）を OFF にするには管理者（Administrator）だけが行えます。')}",
                 status_code=302,
             )
+        if ai_settings_changed(current, payload) and not can_assign:
+            # AI 監視は外部への本文送信と自動処置を伴うため、管理者だけが切り替えられる。
+            return RedirectResponse(
+                f"/guilds/{guild_id}/settings?error={quote('AI モデレーションの設定変更は管理者（Administrator）だけが行えます。')}",
+                status_code=302,
+            )
         try:
             await apply_guild_settings(
                 database,
@@ -1061,6 +1176,7 @@ def create_app(
                                 "admin_role_ids",
                                 "exempt_role_ids",
                                 "quarantine_role_id",
+                                *AI_FORM_KEYS,
                             )
                         },
                     },
@@ -1312,7 +1428,12 @@ def create_app(
     @app.get("/api/guilds/{guild_id}/settings")
     async def api_settings(guild_id: int, request: Request, session: Session = Depends(api_session)) -> dict[str, Any]:
         await guild_access(session, guild_id)
-        current = await guild_settings.get_settings(db(request), guild_id)
+        database = db(request)
+        current = await guild_settings.get_settings(database, guild_id)
+        ai_config = ai_moderation.AiConfig.from_env()
+        ai_usage = await ai_moderation.get_usage(
+            database, cycle=ai_moderation.cycle_key(reset_day=ai_config.cycle_reset_day), config=ai_config
+        )
         return {
             "guild_id": current.guild_id,
             "preset": current.preset,
@@ -1323,6 +1444,23 @@ def create_app(
             "quarantine_role_id": current.quarantine_role_id,
             "overrides": current.overrides,
             "ephemeral_public_commands": current.ephemeral_public_commands,
+            "ai_moderation_enabled": current.ai_moderation_enabled,
+            "ai_dry_run": current.ai_dry_run,
+            "ai_excluded_channel_ids": current.ai_excluded_channel_ids,
+            "ai_gray_threshold": current.ai_gray_threshold,
+            "ai_out_threshold": current.ai_out_threshold,
+            "ai_gray_heat": current.ai_gray_heat,
+            "ai_out_heat": current.ai_out_heat,
+            "ai_out_action": current.ai_out_action,
+            "ai_min_confidence": current.ai_min_confidence,
+            "ai_usage": {
+                "cycle": ai_usage.cycle_key,
+                "estimated_usd": round(ai_usage.estimated_usd, 6),
+                "reserved_usd": round(ai_usage.reserved_usd, 6),
+                "budget_usd": ai_usage.budget_usd,
+                "stopped": ai_usage.stopped,
+                "ai_available": ai_config.enabled,
+            },
             "updated_at": current.updated_at,
         }
 
@@ -1336,7 +1474,7 @@ def create_app(
         payload = await _json_body(request)
         check_csrf(request, session, payload)
         # JSON API では配列以外を受け付けない（文字列を 1 文字ずつ分解して保存しない）。
-        for key in ("admin_role_ids", "exempt_role_ids"):
+        for key in ("admin_role_ids", "exempt_role_ids", "ai_excluded_channel_ids"):
             if key in payload and not isinstance(payload[key], list | None):
                 raise HTTPException(status_code=400, detail=f"{key} は配列で指定してください。")
         database = db(request)
@@ -1360,6 +1498,11 @@ def create_app(
             raise HTTPException(
                 status_code=403,
                 detail="お試し監視（ドライラン）を OFF にするには管理者（Administrator）だけが行えます。",
+            )
+        if ai_settings_changed(current, payload) and not can_assign:
+            raise HTTPException(
+                status_code=403,
+                detail="AI モデレーションの設定変更は管理者（Administrator）だけが行えます。",
             )
         try:
             updated = await apply_guild_settings(
@@ -1391,6 +1534,15 @@ def create_app(
             "quarantine_role_id": updated.quarantine_role_id,
             "overrides": updated.overrides,
             "ephemeral_public_commands": updated.ephemeral_public_commands,
+            "ai_moderation_enabled": updated.ai_moderation_enabled,
+            "ai_dry_run": updated.ai_dry_run,
+            "ai_excluded_channel_ids": updated.ai_excluded_channel_ids,
+            "ai_gray_threshold": updated.ai_gray_threshold,
+            "ai_out_threshold": updated.ai_out_threshold,
+            "ai_gray_heat": updated.ai_gray_heat,
+            "ai_out_heat": updated.ai_out_heat,
+            "ai_out_action": updated.ai_out_action,
+            "ai_min_confidence": updated.ai_min_confidence,
         }
 
     @app.get("/api/guilds/{guild_id}/welcome")

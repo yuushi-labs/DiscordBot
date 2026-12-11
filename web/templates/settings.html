@@ -113,6 +113,77 @@
   </section>
 
   <section class="card">
+    <h2>🤖 AI モデレーション（Jev AI）</h2>
+    <p class="muted small">
+      ローカル判定で何も検知しなかった投稿だけを、TypeSafe の Jev AI に送って悪質度を確かめます（<b>ローカル判定が主・AI は補助</b>）。
+      初期状態は <b>OFF</b> です。ON にしたギルドだけが対象で、AI 専用ドライランは既定 <b>ON</b>（判定ログだけ残し、削除・Heat 加算もしません）。
+    </p>
+    <div class="alert alert-info small">
+      <b>メンバーへの告知:</b> AI 監視を ON にすると、メッセージ本文（ユーザー ID・名前・サーバー名は送らず、メンション・URL・メール・電話番号を伏せたもの）が外部の <b>TypeSafe / Jev AI</b> へ送信されます。
+      送信されるのは対象の 1 メッセージだけです。AI 監視はこの画面からいつでも OFF にできます。サーバーのルールや案内でメンバーに知らせてください。
+      AI 単独で Kick / BAN は行わず、判断に迷ったとき（「判断できない」または確信度が低いとき）は何もしません。
+    </div>
+    <label class="check">
+      <input type="checkbox" name="ai_moderation_enabled" value="1" {{ 'checked' if settings.ai_moderation_enabled }} />
+      <span>🤖 AI モデレーションを有効にする（このサーバーだけ・既定 OFF）</span>
+    </label>
+    {% if not ai_available %}<p class="muted small">この Bot には API キー（`JEV_API_KEY`）が設定されていないため、AI 判定は動きません。</p>{% endif %}
+    <label class="check">
+      <input type="checkbox" name="ai_dry_run" value="1" {{ 'checked' if settings.ai_dry_run }} />
+      <span>🧪 AI 専用ドライラン（判定ログのみ・削除も Heat 加算もしない）</span>
+    </label>
+    <p class="muted small">
+      使用状況: <b>{{ ai_cycle_label }}</b> ／ {{ ai_usd(ai_usage.estimated_usd) }} / {{ ai_usd(ai_usage.budget_usd) }}
+      {% if ai_usage.reserved_usd %}（通信中の仮予約 {{ ai_usd(ai_usage.reserved_usd) }}）{% endif %}
+      {% if ai_usage.stopped %}— <b>予算上限に達したため停止中</b>{% endif %}
+    </p>
+    <div class="form-grid">
+      <label class="field">
+        <span>グレー帯しきい値（この点数以上で Heat 加算＋ログ）</span>
+        <input type="number" min="1" max="99" step="1" name="ai_gray_threshold" value="{{ settings.ai_gray_threshold }}" />
+      </label>
+      <label class="field">
+        <span>アウト帯しきい値（この点数以上で削除＋処置）</span>
+        <input type="number" min="1" max="99" step="1" name="ai_out_threshold" value="{{ settings.ai_out_threshold }}" />
+      </label>
+      <label class="field">
+        <span>グレー帯の Heat 加算</span>
+        <input type="number" min="0" step="0.5" name="ai_gray_heat" value="{{ '%g' | format(settings.ai_gray_heat) }}" />
+      </label>
+      <label class="field">
+        <span>アウト帯の Heat 加算</span>
+        <input type="number" min="0" step="0.5" name="ai_out_heat" value="{{ '%g' | format(settings.ai_out_heat) }}" />
+      </label>
+      <label class="field">
+        <span>アウト帯の処置（Kick / BAN は行いません）</span>
+        <select name="ai_out_action">
+          {% for key, label in ai_out_actions %}
+          <option value="{{ key }}" {{ 'selected' if settings.ai_out_action == key }}>{{ label }}</option>
+          {% endfor %}
+        </select>
+      </label>
+      <label class="field">
+        <span>確信度の下限（これ未満は何もしない）</span>
+        <input type="number" min="0" max="1" step="0.05" name="ai_min_confidence" value="{{ '%g' | format(settings.ai_min_confidence) }}" />
+      </label>
+    </div>
+    <label class="field">
+      <span>AI の対象外にするチャンネル</span>
+      {% if channels %}
+      <select name="ai_excluded_channel_ids" multiple size="5">
+        {% for channel in channels if channel.type != 'voice' %}
+        <option value="{{ channel.id }}" {{ 'selected' if channel.id|string in settings.ai_excluded_channel_ids|map('string')|list }}>#{{ channel.name }}</option>
+        {% endfor %}
+      </select>
+      <span class="hint">Ctrl / ⌘ を押しながら複数選べます。未選択なら全テキストチャンネルが対象です。</span>
+      {% else %}
+      <input type="text" name="ai_excluded_channel_ids" value="{{ settings.ai_excluded_channel_ids | join(', ') }}" placeholder="123456789012345678, 234567890123456789" />
+      <span class="hint">チャンネル ID をカンマ区切りで指定します。</span>
+      {% endif %}
+    </label>
+  </section>
+
+  <section class="card">
     <h2>Heat のしきい値</h2>
     <p class="muted small">この値以上でその段階に進みます。段階の順番（削除 → 警告 → タイムアウト → 隔離 → Kick → BAN）は崩せません。プリセットを変えると未変更のしきい値はプリセットの値に切り替わります。</p>
     <div class="form-grid">
