@@ -81,8 +81,9 @@ class GuildStickies:
     stickies: dict[int, StickyMessage] = field(default_factory=dict)
 
     def active(self, channel_id: int) -> StickyMessage | None:
+        """貼り直しの対象になるスティッキー（未登録・一時停止なら None）。"""
         sticky = self.stickies.get(channel_id)
-        if sticky is None or sticky.paused:
+        if sticky is None or not sticky.active:
             return None
         return sticky
 

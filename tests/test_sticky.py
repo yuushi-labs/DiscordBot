@@ -14,9 +14,12 @@ import ast
 import asyncio
 import contextlib
 import re
+import time
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 
+import discord
 import pytest
 
 from services import database as database_module
@@ -288,8 +291,6 @@ async def test_next_wait_seconds_respects_the_minimum_interval(db):
     wait = sticky_service.next_wait_seconds(sticky, min_interval_seconds=20)
     assert 0 < wait <= 20
 
-    from datetime import UTC, datetime, timedelta
-
     old = (datetime.now(UTC) - timedelta(seconds=120)).isoformat()
     sticky.last_posted_at = old
     assert sticky_service.next_wait_seconds(sticky, min_interval_seconds=20) == 0.0
@@ -490,3 +491,172 @@ def test_sticky_cog_documents_custom_ids_in_catalog():
     catalog = (ROOT / "cogs" / "README.md").read_text(encoding="utf-8")
     for custom_id in set(re.findall(r'custom_id="([^"]+)"', source)):
         assert f"`{custom_id}`" in catalog, custom_id
+
+
+# --------------------------------------------------------------------------- #
+# 貼り直しの流れ（送信・削除・間隔の下限）
+# --------------------------------------------------------------------------- #
+class _FakeChannel:
+    """`_post()` が使う最小限のチャンネル（送信・削除・権限・最新メッセージ）。"""
+
+    def __init__(
+        self,
+        channel_id: int = CHANNEL,
+        *,
+        last_message_id: int | None = None,
+        can_send: bool = True,
+        delete_error: Exception | None = None,
+    ) -> None:
+        self.id = channel_id
+        self.last_message_id = last_message_id
+        self.sent: list[dict] = []
+        self.deleted: list[int] = []
+        self._can_send = can_send
+        self._delete_error = delete_error
+        self._next_id = 5000
+
+    def permissions_for(self, member) -> SimpleNamespace:
+        return SimpleNamespace(send_messages=self._can_send, manage_messages=True)
+
+    def get_partial_message(self, message_id: int) -> SimpleNamespace:
+        async def delete() -> None:
+            if self._delete_error is not None:
+                raise self._delete_error
+            self.deleted.append(message_id)
+
+        return SimpleNamespace(id=message_id, delete=delete)
+
+    async def send(self, content: str | None = None, *, allowed_mentions=None) -> SimpleNamespace:
+        self.sent.append({"content": content, "allowed_mentions": allowed_mentions})
+        self._next_id += 1
+        message = SimpleNamespace(id=self._next_id)
+        self.last_message_id = message.id
+        return message
+
+
+def _fake_guild() -> SimpleNamespace:
+    return SimpleNamespace(id=GUILD, me=SimpleNamespace(id=1), get_channel=lambda channel_id: None)
+
+
+def _no_mentions(mentions) -> bool:
+    return mentions is not None and mentions.everyone is False and mentions.roles is False and mentions.users is False
+
+
+async def test_post_sends_content_without_mentions_and_records_the_id(bot, db):
+    cog = bot.get_cog("Sticky")
+    await sticky_service.save_config(db, GUILD, enabled=True)
+    await sticky_service.upsert_sticky(db, GUILD, CHANNEL, "固定の本文")
+    channel = _FakeChannel()
+
+    message = await cog._post(_fake_guild(), channel)
+
+    assert message is not None
+    assert channel.sent[0]["content"] == "固定の本文"
+    assert _no_mentions(channel.sent[0]["allowed_mentions"])
+    sticky = await sticky_service.get_sticky(db, GUILD, CHANNEL)
+    assert sticky.last_message_id == message.id
+    assert sticky.post_count == 1
+
+
+async def test_post_deletes_the_previous_message_first(bot, db):
+    cog = bot.get_cog("Sticky")
+    await sticky_service.save_config(db, GUILD, enabled=True)
+    await sticky_service.upsert_sticky(db, GUILD, CHANNEL, "本文")
+    await sticky_service.record_post(
+        db,
+        GUILD,
+        CHANNEL,
+        message_id=900,
+        posted_at=datetime.now(UTC) - timedelta(seconds=120),
+        expected_last_message_id=None,
+    )
+    channel = _FakeChannel(last_message_id=901)
+
+    message = await cog._post(_fake_guild(), channel)
+
+    assert channel.deleted == [900]
+    assert message is not None
+    sticky = await sticky_service.get_sticky(db, GUILD, CHANNEL)
+    assert sticky.last_message_id == message.id
+    assert sticky.post_count == 2
+
+
+async def test_post_skips_when_the_sticky_is_already_the_latest(bot, db):
+    cog = bot.get_cog("Sticky")
+    await sticky_service.save_config(db, GUILD, enabled=True)
+    await sticky_service.upsert_sticky(db, GUILD, CHANNEL, "本文")
+    await sticky_service.record_post(db, GUILD, CHANNEL, message_id=900, expected_last_message_id=None)
+    channel = _FakeChannel(last_message_id=900)
+
+    assert await cog._post(_fake_guild(), channel) is None
+    assert channel.sent == []
+    assert channel.deleted == []
+
+
+async def test_post_respects_the_minimum_interval(bot, db):
+    cog = bot.get_cog("Sticky")
+    await sticky_service.save_config(db, GUILD, enabled=True, min_interval_seconds=3600)
+    await sticky_service.upsert_sticky(db, GUILD, CHANNEL, "本文")
+    await sticky_service.record_post(db, GUILD, CHANNEL, message_id=900, expected_last_message_id=None)
+    channel = _FakeChannel(last_message_id=901)
+
+    # 直前に投稿したばかりなので貼り直さない（次の新着で再開する）。
+    assert await cog._post(_fake_guild(), channel) is None
+    assert channel.sent == []
+
+
+async def test_post_does_not_duplicate_when_the_old_message_cannot_be_deleted(bot, db):
+    cog = bot.get_cog("Sticky")
+    await sticky_service.save_config(db, GUILD, enabled=True)
+    await sticky_service.upsert_sticky(db, GUILD, CHANNEL, "本文")
+    await sticky_service.record_post(
+        db,
+        GUILD,
+        CHANNEL,
+        message_id=900,
+        posted_at=datetime.now(UTC) - timedelta(seconds=120),
+        expected_last_message_id=None,
+    )
+    forbidden = discord.Forbidden(SimpleNamespace(status=403, reason="Forbidden"), "Missing Permissions")
+    channel = _FakeChannel(last_message_id=901, delete_error=forbidden)
+
+    # 古い 1 件を消せないときは、重複を避けるために投稿しない。
+    assert await cog._post(_fake_guild(), channel) is None
+    assert channel.sent == []
+    assert (await sticky_service.get_sticky(db, GUILD, CHANNEL)).last_message_id == 900
+
+
+async def test_post_skips_when_send_permission_is_missing(bot, db):
+    cog = bot.get_cog("Sticky")
+    await sticky_service.save_config(db, GUILD, enabled=True)
+    await sticky_service.upsert_sticky(db, GUILD, CHANNEL, "本文")
+    channel = _FakeChannel(can_send=False)
+
+    assert await cog._post(_fake_guild(), channel) is None
+    assert channel.sent == []
+
+
+async def test_debounce_waits_before_posting(bot, db):
+    cog = bot.get_cog("Sticky")
+    await sticky_service.save_config(db, GUILD, enabled=True, debounce_seconds=1)
+    await sticky_service.upsert_sticky(db, GUILD, CHANNEL, "本文")
+    cog.forget_guild(GUILD)
+    channel = _FakeChannel()
+
+    started = time.monotonic()
+    await cog._debounce_and_post(_fake_guild(), channel)
+    elapsed = time.monotonic() - started
+
+    assert elapsed >= 1.0
+    assert len(channel.sent) == 1
+
+
+async def test_debounce_does_nothing_while_disabled(bot, db):
+    cog = bot.get_cog("Sticky")
+    await sticky_service.upsert_sticky(db, GUILD, CHANNEL, "本文")
+    cog.forget_guild(GUILD)
+    channel = _FakeChannel()
+
+    await cog._debounce_and_post(_fake_guild(), channel)
+
+    assert channel.sent == []
