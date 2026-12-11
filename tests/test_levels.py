@@ -472,9 +472,9 @@ async def test_on_message_respects_cooldown_and_excluded_channels(bot, db):
     assert cog.buffer.size() == 0
 
     await cog.on_message(_message(user_id=2, channel_id=11))
+    first = cog.buffer.pending_xp(GUILD, 2)
     await cog.on_message(_message(user_id=2, channel_id=11))
-    entry = cog.buffer._pending[(GUILD, 2)]  # 2 通目はクールダウンで数えない
-    assert entry.messages == 1
+    assert cog.buffer.pending_xp(GUILD, 2) == first  # 2 通目はクールダウンで数えない
 
     # スレッドは親チャンネルの除外設定に従う
     await levels_service.save_config(db, GUILD, exclude_add=20)

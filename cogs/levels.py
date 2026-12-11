@@ -427,10 +427,22 @@ class Levels(commands.Cog):
         event: levels_service.LevelUp,
         member: discord.Member | None,
     ) -> None:
-        channel_id = config.notify_channel_id or event.channel_id
-        channel = guild.get_channel(channel_id) if channel_id else None
-        if not isinstance(channel, discord.TextChannel):
-            logger.info("レベルアップ通知の送信先が見つかりません guild=%s channel=%s", guild.id, channel_id)
+        """レベルアップを通知する（通知先未設定なら最後に投稿されたチャンネルへ）。"""
+        if config.notify_channel_id is not None:
+            # 設定した通知先が削除されていたら、別のチャンネルへ漏らさずに止める。
+            channel = guild.get_channel(config.notify_channel_id) or guild.get_thread(config.notify_channel_id)
+            if channel is None:
+                logger.info(
+                    "レベルアップ通知の送信先が見つかりません guild=%s channel=%s", guild.id, config.notify_channel_id
+                )
+                return
+        else:
+            fallback_id = event.channel_id
+            channel = guild.get_channel(fallback_id) if fallback_id else None
+            if channel is None:
+                logger.info("レベルアップ通知の送信先が見つかりません guild=%s channel=%s", guild.id, fallback_id)
+                return
+        if not isinstance(channel, (discord.TextChannel, discord.Thread)):
             return
         me = guild.me
         if me is not None and not channel.permissions_for(me).send_messages:
@@ -808,7 +820,7 @@ class Levels(commands.Cog):
     @commands.has_guild_permissions(administrator=True)
     async def reset_command(self, ctx: commands.Context, member: discord.Member | None = None) -> None:
         await self._defer(ctx)
-        if ctx.guild is None or ctx.message is None:
+        if ctx.guild is None:
             return
         target = f"{member.mention} の XP" if member is not None else "このサーバー全員の XP"
         embed = warning_embed(
