@@ -398,6 +398,53 @@ def _scrub_detail(detail: dict[str, Any]) -> dict[str, Any]:
     return {key: value for key, value in detail.items() if key not in blocked}
 
 
+@dataclass(slots=True)
+class MemberLeave:
+    """退出イベントの分類結果（BAN 済み・キック・退出）。"""
+
+    kind: str  # "ban"（on_member_ban が記録するので重複させない）/ "kick" / "leave"
+    actor_id: int | None = None
+    actor_name: str | None = None
+    # 監査ログを読み切れたか。False のときはキックかどうか分からない。
+    verified: bool = True
+
+
+def classify_member_leave(
+    candidates: list[dict[str, Any]] | tuple[dict[str, Any], ...],
+    *,
+    target_id: int,
+    happened_at: datetime,
+    complete: bool = True,
+    tolerance_seconds: float = AUDIT_ACTOR_TOLERANCE_SECONDS,
+) -> MemberLeave:
+    """退出を「BAN 済み」「キック」「退出」に分類する（BAN → キック → 退出の順）。
+
+    退出そのものは本人の操作とは限らないため、`leave` の実行者は返さない。
+    監査ログを読み切れていない（`complete=False`）ときは `leave`（`verified=False`）とし、
+    キックかどうかを推測しない。
+    """
+    if complete:
+        ban = select_audit_actor(
+            candidates,
+            action="ban",
+            target_id=target_id,
+            happened_at=happened_at,
+            tolerance_seconds=tolerance_seconds,
+        )
+        if ban is not None:
+            return MemberLeave(kind="ban", actor_id=ban.get("user_id"), actor_name=ban.get("user_name"))
+        kick = select_audit_actor(
+            candidates,
+            action="kick",
+            target_id=target_id,
+            happened_at=happened_at,
+            tolerance_seconds=tolerance_seconds,
+        )
+        if kick is not None:
+            return MemberLeave(kind="kick", actor_id=kick.get("user_id"), actor_name=kick.get("user_name"))
+    return MemberLeave(kind="leave", verified=complete)
+
+
 def redact_event(event: LogEvent, *, record_content: bool) -> LogEvent:
     """本文の記録が OFF のとき、本文を含む項目を落としたイベントを返す。
 
@@ -432,6 +479,9 @@ async def record_event(
         row = await cursor.fetchone()
         await cursor.close()
         if allow_disabled:
+            live_channel = row["log_channel_id"] if row is not None else config.log_channel_id
+            if live_channel is None:
+                return None
             retention_days = row["retention_days"] if row is not None else config.retention_days
             record_content = config.record_content
         else:

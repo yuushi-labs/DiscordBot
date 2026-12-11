@@ -12,10 +12,11 @@ SPEC 9.12 のうち、次の点を機械的に固定する。
 from __future__ import annotations
 
 import ast
+import asyncio
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import MagicMock
+from unittest.mock import AsyncMock, MagicMock
 
 import discord
 import pytest
@@ -107,6 +108,31 @@ async def test_broken_retention_value_falls_back_to_default(db: Database):
     await _enabled(db)
     await db.write("UPDATE audit_log_config SET retention_days = 999 WHERE guild_id = ?", (GUILD,))
     assert (await audit_service.get_config(db, GUILD)).retention_days == 14
+
+
+async def test_allow_disabled_still_requires_log_channel(db: Database):
+    """OFF 操作の記録経路でも、送信先が無ければ保存しない。"""
+    stale = await _enabled(db)
+    await audit_service.save_config(db, GUILD, updated_by=7, enabled=False, log_channel_id=None)
+    event = audit_service.LogEvent(event_type="settings_update")
+    assert await audit_service.record_event(db, stale, event, allow_disabled=True) is None
+    assert await audit_service.count_events(db, GUILD) == 0
+
+
+async def test_classify_member_leave_prefers_ban_then_kick():
+    now = datetime.now(UTC)
+    candidates = [_candidate(action="kick"), _candidate(action="ban", user_id=88)]
+    decision = audit_service.classify_member_leave(candidates, target_id=10, happened_at=now)
+    assert decision.kind == "ban"
+
+    kick_only = audit_service.classify_member_leave([_candidate(action="kick")], target_id=10, happened_at=now)
+    assert kick_only.kind == "kick" and kick_only.actor_id == 77 and kick_only.verified is True
+
+    leave = audit_service.classify_member_leave([], target_id=10, happened_at=now)
+    assert leave.kind == "leave" and leave.actor_id is None and leave.verified is True
+    # 監査ログを読み切れていない場合はキックと断定しない。
+    unverified = audit_service.classify_member_leave([], target_id=10, happened_at=now, complete=False)
+    assert unverified.kind == "leave" and unverified.verified is False
 
 
 async def test_redact_event_strips_content_and_body_details():
@@ -571,6 +597,153 @@ async def test_raw_message_edit_skips_unchanged_content(bot, db, monkeypatch):
     assert [event.event_type for event in events] == ["message_edit"]
     assert events[0].content == "新しい本文"
     assert events[0].detail["before_content"] == "同じ本文"
+
+
+# --------------------------------------------------------------------------- #
+# 監査ログの照合（時間窓と取得上限）
+# --------------------------------------------------------------------------- #
+def _audit_entry(
+    *,
+    action: discord.AuditLogAction,
+    target_id: int,
+    created_at: datetime,
+    user_id: int = 77,
+    count: int | None = None,
+) -> MagicMock:
+    entry = MagicMock()
+    entry.action = action
+    entry.target = SimpleNamespace(id=target_id)
+    entry.created_at = created_at
+    entry.user_id = user_id
+    entry.user = f"モデレーター{user_id}"
+    entry.extra = SimpleNamespace(count=count)
+    entry.before = {}
+    entry.after = {}
+    return entry
+
+
+def _audit_guild(entries: list[MagicMock]) -> MagicMock:
+    guild = MagicMock(spec=discord.Guild)
+    guild.id = GUILD
+
+    def audit_logs(**kwargs):
+        async def iterator():
+            for entry in entries:
+                yield entry
+
+        return iterator()
+
+    guild.audit_logs = audit_logs
+    return guild
+
+
+async def test_audit_window_ignores_older_entries_beyond_the_limit(bot):
+    """同じ種別の古い項目が多くても、窓内の一致 1 件だけで実行者を特定できる。"""
+    now = datetime.now(UTC)
+    entries = [_audit_entry(action=discord.AuditLogAction.kick, target_id=10, created_at=now)]
+    entries += [
+        _audit_entry(
+            action=discord.AuditLogAction.kick,
+            target_id=100 + index,
+            created_at=now - timedelta(minutes=1 + index),
+        )
+        for index in range(20)
+    ]
+    cog = bot.get_cog("AuditLogging")
+    candidates, complete = await cog._audit_candidates(_audit_guild(entries), happened_at=now)
+    assert complete is True
+    assert [candidate["target_id"] for candidate in candidates] == [10]
+    assert await cog._audit_actor(_audit_guild(entries), discord.AuditLogAction.kick, 10, happened_at=now) == (
+        77,
+        "モデレーター77",
+    )
+
+
+async def test_audit_window_reports_incomplete_when_limit_is_hit(bot):
+    """窓内だけで取得上限に達したら、実行者は未特定にする。"""
+    now = datetime.now(UTC)
+    entries = [
+        _audit_entry(action=discord.AuditLogAction.kick, target_id=100 + index, created_at=now) for index in range(10)
+    ]
+    cog = bot.get_cog("AuditLogging")
+    _candidates, complete = await cog._audit_candidates(_audit_guild(entries), happened_at=now)
+    assert complete is False
+    assert await cog._audit_actor(_audit_guild(entries), discord.AuditLogAction.kick, 10, happened_at=now) == (
+        None,
+        None,
+    )
+
+
+async def test_overwrite_changes_use_overwrite_audit_actions(bot):
+    """権限上書きの実行者は `overwrite_*` から取り、別操作の実行者を流用しない。"""
+    cog = bot.get_cog("AuditLogging")
+    guild = MagicMock(spec=discord.Guild)
+    guild.id = GUILD
+    calls: list[str] = []
+
+    async def fake_actor(_guild, action, _target_id, **_kwargs):
+        calls.append(action.name)
+        if action is discord.AuditLogAction.overwrite_update:
+            return 5, "上書きした人"
+        return None, None
+
+    cog._audit_actor = fake_actor
+    assert await cog._overwrite_actor(guild, 10, datetime.now(UTC)) == (5, "上書きした人")
+    assert calls == ["overwrite_create", "overwrite_update", "overwrite_delete"]
+
+    async def conflicting_actor(_guild, action, _target_id, **_kwargs):
+        if action is discord.AuditLogAction.overwrite_create:
+            return 5, "A"
+        if action is discord.AuditLogAction.overwrite_delete:
+            return 6, "B"
+        return None, None
+
+    cog._audit_actor = conflicting_actor
+    assert await cog._overwrite_actor(guild, 10, datetime.now(UTC)) == (None, None)
+
+
+async def test_sending_and_disabling_are_serialized(bot, db, monkeypatch):
+    """送信中の無効化は送信の完了を待つ（古い ON のまま送らない）。"""
+    await _enabled(db)
+    cog = bot.get_cog("AuditLogging")
+    guild = MagicMock(spec=discord.Guild)
+    guild.id = GUILD
+    guild.unavailable = False
+    guild.default_role = MagicMock(spec=discord.Role)
+    guild.me = MagicMock(spec=discord.Member)
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    async def blocking_send(*_args, **_kwargs):
+        started.set()
+        await release.wait()
+
+    channel = MagicMock(spec=discord.TextChannel)
+    channel.id = 999
+    channel.name = "audit-log"
+    channel.mention = "#audit-log"
+    channel.guild.id = GUILD
+    channel.send = blocking_send
+    channel.permissions_for.return_value = SimpleNamespace(view_channel=False, send_messages=True, embed_links=True)
+    guild.get_channel.return_value = channel
+
+    config = await audit_service.get_config(db, GUILD)
+    send_task = asyncio.create_task(cog._emit(guild, config, audit_service.LogEvent(event_type="member_join")))
+    await started.wait()
+
+    ctx = MagicMock()
+    ctx.guild = guild
+    ctx.author.id = 7
+    ctx.author.__str__ = lambda self: "管理者"
+    ctx.send = AsyncMock()
+    disable_task = asyncio.create_task(cog._save(ctx, enabled=False))
+    await asyncio.sleep(0.05)
+    assert not disable_task.done(), "送信中の OFF は送信の完了を待つ"
+    assert (await audit_service.get_config(db, GUILD)).enabled is True
+
+    release.set()
+    await asyncio.gather(send_task, disable_task)
+    assert (await audit_service.get_config(db, GUILD)).enabled is False
 
 
 # --------------------------------------------------------------------------- #

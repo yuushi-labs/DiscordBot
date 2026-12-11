@@ -175,7 +175,8 @@
 | `cleanup_expired(db, *, guild_id=None)` | 保持期限を過ぎた行を削除（起動時・定期タスク用） | → `int`（削除件数） |
 | `set_warning(db, guild_id, message, *, cooldown_seconds)` | 警告文を常に最新へ更新し、オーナーへの DM を送るべきときだけ `True` | → `bool` |
 | `count_events(db, guild_id)` | 保存中の件数 | → `int` |
-| `select_audit_actor(candidates, *, action, target_id, happened_at, tolerance_seconds, count, complete)` | 監査ログ候補から、条件が厳密に一致した 1 件だけを採用。0 件・複数件・時刻のずれ・取得上限に達した（`complete=False`）は `None`（推測しない）— 純粋関数 | → `dict \| None` |
+| `select_audit_actor(candidates, *, action, target_id, happened_at, tolerance_seconds, count, complete)` | 監査ログ候補から、条件が厳密に一致した 1 件だけを採用。0 件・複数件・時刻のずれ・窓を読み切れなかった（`complete=False`）は `None`（推測しない）— 純粋関数 | → `dict \| None` |
+| `classify_member_leave(candidates, *, target_id, happened_at, complete)` | 退出を「BAN 済み（on_member_ban が記録）→ キック→ 退出」の順で分類。退出の実行者は返さず、読み切れていない場合は `verified=False` — 純粋関数 | → `MemberLeave(kind, actor_id, actor_name, verified)` |
 | `validate_retention(value)` / `retention_cutoff(days)` | 保持日数の検証（1〜30）と期限の境界（UTC ISO 8601）— 純粋関数 | → `int` / `str` |
 
 - 公開定数: `MIN_RETENTION_DAYS=1` / `MAX_RETENTION_DAYS=30` / `DEFAULT_RETENTION_DAYS=14` / `AUDIT_ACTOR_TOLERANCE_SECONDS=3.0`。
