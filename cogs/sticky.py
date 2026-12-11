@@ -60,6 +60,10 @@ RECONCILE_CLOCK_SKEW_SECONDS = 300
 REMOVE_KIND = "sticky_remove"
 
 
+class SendingUnresolved(Exception):
+    """送信途中の投稿を照合できず、削除を確定できない（登録と印は残す）。"""
+
+
 def _safe_text(value: Any) -> str:
     """利用者由来の表示名・本文を Embed に入れる前に無害化する。"""
     text = discord.utils.escape_mentions(str(value))
@@ -157,6 +161,26 @@ class StickyRemoveView(discord.ui.View):
                 actor_name=str(interaction.user),
                 expected_created_at=expected_created_at,
             )
+        except SendingUnresolved:
+            # 送信途中の投稿が残っているかもしれない。投稿 ID を知らないまま登録を消すと、
+            # 孤児の投稿がチャンネルに残る。照合できるまで削除しない。
+            released = await view_state.release_claim(
+                db, interaction.message.id, token=state.payload.get("claim_token")
+            )
+            hint = (
+                "もう一度このボタンを押してください。"
+                if released
+                else "この確認は再実行できないため、`/sticky remove` からやり直してください。"
+            )
+            await interaction.followup.send(
+                embed=error_embed(
+                    "送信の結果を確認できないため、削除しませんでした（登録は残しています）",
+                    f"前回の貼り直しが完了したか確かめられませんでした。少し待ってから{hint}",
+                ),
+                ephemeral=True,
+                allowed_mentions=discord.AllowedMentions.none(),
+            )
+            return
         except (discord.Forbidden, discord.HTTPException):
             # 貼ってあるメッセージを消せなかった。登録は残して再試行できるようにする。
             logger.warning(
@@ -333,6 +357,14 @@ class Sticky(commands.Cog):
     async def _reconcile_channel(
         self, guild_id: int, channel_id: int, *, sticky: sticky_service.StickyMessage | None = None
     ) -> bool:
+        """送信中の印の照合（チャンネルロックを取る版）。"""
+        # 送信中の貼り直しと重ならないように、送信と同じチャンネルロックの中で照合する。
+        async with self._lock_for(channel_id):
+            return await self._reconcile_channel_locked(guild_id, channel_id, sticky=sticky)
+
+    async def _reconcile_channel_locked(
+        self, guild_id: int, channel_id: int, *, sticky: sticky_service.StickyMessage | None = None
+    ) -> bool:
         """送信途中の印（`pending_since`）を、チャンネルの投稿と照合する。
 
         戻り値は「このチャンネルで貼り直してよいか」。照合できたら True（印を引き継ぐか
@@ -368,12 +400,24 @@ class Sticky(commands.Cog):
                     "送信途中のスティッキーのチャンネルを取得できませんでした guild=%s channel=%s", guild_id, channel_id
                 )
                 return False
+        # 履歴を読む権限が無いと、履歴は空で返る。「投稿が無い」と取り違えないよう先に確かめる。
+        member = guild.me
+        if member is not None and not channel.permissions_for(member).read_message_history:
+            logger.warning(
+                "送信途中のスティッキーを照合できません（履歴の閲覧権限がありません。印を残します）guild=%s channel=%s",
+                guild_id,
+                channel_id,
+            )
+            return False
         since = parse_datetime(sticky.pending_since)
         cutoff = since - timedelta(seconds=RECONCILE_CLOCK_SKEW_SECONDS) if since is not None else None
-        adopted = None
+        # 照合するのは「そのとき送った本文」（送信後に /sticky set で変わっていても見失わない）。
+        expected = (sticky.pending_content or sticky.content).strip()
+        candidates: list[Any] = []
         examined = 0
         truncated = False
-        history_kwargs: dict[str, Any] = {"limit": RECONCILE_HISTORY_LIMIT}
+        # 上限より 1 件多く取って、切り詰められた（見きれない）ことを検出できるようにする。
+        history_kwargs: dict[str, Any] = {"limit": RECONCILE_HISTORY_LIMIT + 1}
         if since is not None:
             history_kwargs["after"] = cutoff
         try:
@@ -388,10 +432,9 @@ class Sticky(commands.Cog):
                     break
                 if message.author.id != getattr(self.bot.user, "id", None):
                     continue
-                if message.content.strip() != sticky.content.strip():
+                if message.content.strip() != expected:
                     continue
-                adopted = message
-                break
+                candidates.append(message)
         except (discord.Forbidden, discord.HTTPException):
             logger.warning(
                 "送信途中のスティッキーを照合できませんでした（印を残します）guild=%s channel=%s", guild_id, channel_id
@@ -402,6 +445,22 @@ class Sticky(commands.Cog):
                 "送信途中のスティッキーの照合に失敗しました（印を残します）guild=%s channel=%s", guild_id, channel_id
             )
             return False
+        # 同じ本文の投稿が複数あるときは、印に一番近い（直後に送られた）1 件を引き継ぐ。
+        adopted = None
+        if candidates:
+            if since is None:
+                adopted = candidates[0]
+            else:
+                adopted = min(candidates, key=lambda message: abs((message.created_at - since).total_seconds()))
+            if len(candidates) > 1:
+                logger.warning(
+                    "送信途中のスティッキーと本文が同じ投稿が複数ありました（印に一番近い 1 件を引き継ぎます）"
+                    " guild=%s channel=%s count=%s message=%s",
+                    guild_id,
+                    channel_id,
+                    len(candidates),
+                    adopted.id,
+                )
         if adopted is None:
             if truncated:
                 logger.warning(
@@ -710,7 +769,8 @@ class Sticky(commands.Cog):
             return None
         if sticky.pending_since is not None:
             # 前回の送信が記録まで届いていない。照合できるまで貼り直さない（二重を防ぐ）。
-            if not await self._reconcile_channel(guild.id, channel.id, sticky=sticky):
+            # 呼び出し側がチャンネルロックを持っているので、ロック内の版を使う。
+            if not await self._reconcile_channel_locked(guild.id, channel.id, sticky=sticky):
                 logger.warning(
                     "送信途中のスティッキーを照合できないため、貼り直しを見送ります guild=%s channel=%s",
                     guild.id,
@@ -722,6 +782,9 @@ class Sticky(commands.Cog):
                 return None
             sticky = state.active(channel.id)
             if sticky is None:
+                return None
+            if sticky_service.next_wait_seconds(sticky, min_interval_seconds=state.config.min_interval_seconds) > 0:
+                # 引き継いだ投稿がさっきのもの。最短間隔を空けてから貼り直す（呼び出し側が待つ）。
                 return None
         if not force and sticky_service.is_already_last(sticky, latest_message_id=channel.last_message_id):
             return None
@@ -769,7 +832,11 @@ class Sticky(commands.Cog):
         # 送信の直前に「送信中」を記録する。送信の途中でプロセスが止まっても、
         # 再起動後にチャンネルの直近メッセージと照合して投稿 ID を引き継げるようにする。
         if not await sticky_service.begin_send(
-            self.bot.db, guild.id, channel.id, expected_created_at=sticky.created_at
+            self.bot.db,
+            guild.id,
+            channel.id,
+            content=_clip(sticky.content, sticky_service.MAX_CONTENT_LENGTH),
+            expected_created_at=sticky.created_at,
         ):
             return None
         try:
@@ -1023,6 +1090,14 @@ class Sticky(commands.Cog):
             if expected_created_at is not None and sticky.created_at != expected_created_at:
                 # 確認した登録ではない（作り直された）ので、予約にも触らない。
                 return None
+            if sticky.pending_since is not None:
+                # 送信途中の投稿が残っているかもしれない。照合できるまで削除しない
+                # （投稿 ID を知らないまま登録を消すと、孤児の投稿が残る）。
+                if not await self._reconcile_channel_locked(guild_id, channel_id, sticky=sticky):
+                    raise SendingUnresolved("送信途中の投稿を照合できませんでした。")
+                sticky = await sticky_service.get_sticky(self.bot.db, guild_id, channel_id)
+                if sticky is None:
+                    return None
             task = self._tasks.pop(channel_id, None)
             self._task_guilds.pop(channel_id, None)
             if task is not None and not task.done():
@@ -1234,7 +1309,8 @@ class Sticky(commands.Cog):
             body += "\n\n機能が OFF のままなので、貼り直すには `/sticky enable` を実行してください。"
         title = "📌 スティッキーを登録しました" if created else "📌 スティッキーを更新しました"
         if not changed:
-            title = "📌 同じ本文です（貼り直します）"
+            # 予約していない（OFF）のに「貼り直します」と案内しない。
+            title = "📌 同じ本文です（貼り直します）" if enabled else "📌 本文に変更はありません"
         await self._reply(ctx, success_embed(title, body))
 
     @sticky_group.command(name="remove", description="チャンネルの固定メッセージを削除します（確認ボタン付き）。")

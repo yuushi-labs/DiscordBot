@@ -17,7 +17,7 @@ from typing import Any
 
 import aiosqlite
 
-SCHEMA_VERSION = 14
+SCHEMA_VERSION = 15
 
 SCHEMA_V1 = """
 CREATE TABLE IF NOT EXISTS schema_version (
@@ -540,6 +540,15 @@ CREATE INDEX IF NOT EXISTS idx_sticky_messages_guild
 """
 
 
+# v15: 送信中の印に「送信した本文」を持たせる。
+#
+# - 送信の直前に `pending_content` へ実際に送る本文を保存する。照合は登録の現在の本文では
+#   なくこの本文と比べる（送信後に `/sticky set` で本文を変えても、以前の送信を見失わない）。
+SCHEMA_V15 = """
+ALTER TABLE sticky_messages ADD COLUMN pending_content TEXT;
+"""
+
+
 MIGRATIONS: tuple[tuple[int, str], ...] = (
     (1, SCHEMA_V1),
     (2, SCHEMA_V2),
@@ -555,6 +564,7 @@ MIGRATIONS: tuple[tuple[int, str], ...] = (
     (12, SCHEMA_V12),
     (13, SCHEMA_V13),
     (14, SCHEMA_V14),
+    (15, SCHEMA_V15),
 )
 
 

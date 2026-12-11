@@ -648,11 +648,7 @@ AI に送るのは「ローカル判定で何も検知しなかった投稿」�
   `cooldown` `xprange` `exclude` `include` `notify` `reward` `reward_add` `reward_remove` `addxp` `setxp` `reset`。
   リセットは確認 Button（`levels:reset:confirm` / `levels:reset:cancel`、`timeout=None`・状態は
   `view_states` の `message.id` キー）を出し、押下時に `administrator` を再検証する。
-- 管理向けの返信（`status` / `list` / `set` の結果 / `remove` の確認）は、スラッシュ実行では
-  実行者だけに表示する（`ephemeral`）。`.!` 実行では公開返信になるため、本文プレビューは
-  出さない（非公開チャンネルの本文を公開しない）。
-- `.!sticky set` は `.!sticky set #チャンネル 本文…` の形で、本文は残り全部を受け取る
-  （1 語だけ保存しない）。
+- 管理向けの返信（`/levels status` など）は、スラッシュ実行では実行者だけに表示する（`ephemeral`）。
 - Web ダッシュボードの設定画面は今回の範囲に含めていない（`services/levels.py` は Discord 非依存なので、
   追加するときは同じ関数を既存の `ADMINISTRATOR`・CSRF・監査ログの規約に合わせて呼ぶ）。
 
@@ -660,7 +656,7 @@ AI に送るのは「ローカル判定で何も検知しなかった投稿」�
 
 チャンネルの下部に残る固定メッセージ（スティッキー）を、新着が落ち着いたタイミングで
 貼り直す。実装は `services/sticky.py`（設定・登録・再投稿の判定・DB 操作）と
-`cogs/sticky.py`（メッセージ受信・デバウンス・送信/削除・コマンド）。スキーマ **v14**
+`cogs/sticky.py`（メッセージ受信・デバウンス・送信/削除・コマンド）。スキーマ **v15**
 （`sticky_config` / `sticky_messages`）。
 
 #### 1. ギルドごとの明示 opt-in（既定 OFF）
@@ -719,11 +715,16 @@ AI に送るのは「ローカル判定で何も検知しなかった投稿」�
 - 削除が確定したあとに確認行を消せない場合は、`executing` のまま残さず終了状態
   （`canceled`）にして、再起動時の `recover_interrupted()` が「結果不明」に変えない
   （処置はもう確定しているため、再実行の対象にも戻さない）。
-- 送信の直前に `pending_since`（送信中）を記録し、再起動時（`on_ready`）と次の貼り直しの前に、
-  チャンネルの履歴から同じ本文の自分の投稿（印より後・最大 200 件まで遡る）を探して投稿 ID を
-  引き継ぐ。履歴を取れない・遡りきれないときは **印を残して貼り直しを止め**、次に照合できた
-  時点で再開する（二重に貼るより安全側に倒す）。履歴を見きって見つからなければ印だけ消す
-  （送信と記録の間でプロセスが止まっても二重にしない）。
+- 送信の直前に `pending_since`（送信中）と `pending_content`（そのとき送る本文）を記録し、
+  再起動時（`on_ready`）と次の貼り直しの前に、チャンネルの履歴から**送信時の本文**と一致する
+  自分の投稿（印の 5 分前以降・最大 200 件まで遡る）を探して投稿 ID を引き継ぐ。照合は送信と
+  同じチャンネルロックの中で行う（送信中の貼り直しと重ならない）。同じ本文が複数あるときは
+  印に一番近い 1 件を引き継ぐ。履歴を取れない・**メッセージ履歴を読む**権限が無い・200 件で
+  見きれないときは **印を残して貼り直しを止め**、次に照合できた時点で再開する（二重に貼るより
+  安全側に倒す）。履歴を見きって見つからなければ印だけ消す（送信と記録の間でプロセスが
+  止まっても二重にしない）。引き継いだ投稿がまだ最短間隔の中なら、間隔を空けてから貼り直す。
+- 送信途中の投稿を照合できない間は、`/sticky remove` も確定しない（投稿 ID を知らないまま
+  登録を消すと、チャンネルに孤児の投稿が残る）。
 - `last_posted_at` は貼り直した時刻で、`updated_at` / `updated_by` は管理操作の記録。
   自動の貼り直しは `updated_at` を動かさない。
 - 登録できるのは 1 ギルド **25 件**まで。`/sticky list` は全件の状態と停止理由を表示する。
@@ -828,7 +829,7 @@ AI に送るのは「ローカル判定で何も検知しなかった投稿」�
 
 | 日付 | 決定内容 |
 | --- | --- |
-| 2026-12-12 | **第 10 弾（スティッキーメッセージ `sticky`）を実装**。ギルドごとの明示 opt-in（既定 OFF）とし、OFF のギルドではメッセージを受けてもタイマーを立てず DB にも書かない。新着のたびに即座に貼り直さないようデバウンス 1〜60 秒（既定 5）と再投稿間隔の下限 10〜3600 秒（既定 20）を設け、チャンネルごとのロック・タスク管理で二重投稿と Bot 自身の投稿による再帰を防ぐ。最新メッセージが現在のスティッキーなら再投稿せず、古い 1 件の削除（`NotFound` / `Forbidden` を個別に処理）→ 送信 → `last_message_id` の compare-and-set の順で記録して、再起動後も重複を残さない。チャンネル削除や送信・管理権限の喪失を検知したら、そのチャンネルのスティッキーを自動で一時停止（削除時は登録解除）し、`paused_reason`・警告ログ・監査記録を残して再試行ループを止める（`/sticky resume` は権限を再確認してから再開）。設定・登録・削除・一時停止は `administrator` 限定で `updated_by` / `updated_at` を記録し、監査ログが ON なら `settings_update` / `sticky_admin_action` も残す。送信はすべて `AllowedMentions.none()`（AST テストで強制）。`services/sticky.py`（Discord 非依存）と `cogs/sticky.py`（`/sticky` ハイブリッドコマンド）に分離。スキーマ v14（`sticky_config` / `sticky_messages`） |
+| 2026-12-12 | **第 10 弾（スティッキーメッセージ `sticky`）を実装**。ギルドごとの明示 opt-in（既定 OFF）とし、OFF のギルドではメッセージを受けてもタイマーを立てず DB にも書かない。新着のたびに即座に貼り直さないようデバウンス 1〜60 秒（既定 5）と再投稿間隔の下限 10〜3600 秒（既定 20）を設け、チャンネルごとのロック・タスク管理で二重投稿と Bot 自身の投稿による再帰を防ぐ。最新メッセージが現在のスティッキーなら再投稿せず、古い 1 件の削除（`NotFound` / `Forbidden` を個別に処理）→ 送信 → `last_message_id` の compare-and-set の順で記録して、再起動後も重複を残さない。チャンネル削除や送信・管理権限の喪失を検知したら、そのチャンネルのスティッキーを自動で一時停止（削除時は登録解除）し、`paused_reason`・警告ログ・監査記録を残して再試行ループを止める（`/sticky resume` は権限を再確認してから再開）。設定・登録・削除・一時停止は `administrator` 限定で `updated_by` / `updated_at` を記録し、監査ログが ON なら `settings_update` / `sticky_admin_action` も残す。送信はすべて `AllowedMentions.none()`（AST テストで強制）。`services/sticky.py`（Discord 非依存）と `cogs/sticky.py`（`/sticky` ハイブリッドコマンド）に分離。スキーマ v14〜15（`sticky_config` / `sticky_messages`・v15 で送信時の本文 `pending_content`） |
 | 2026-12-11 | **第 9 弾（レベル・XP `levels`）を実装（PR #8）**。ギルドごとの明示 opt-in（既定 OFF。設定されるまでメッセージを受けてもバッファ・DB のどちらにも書かない）とし、設定はすべて `administrator` 限定で `updated_by` / `updated_at` を記録（詳細監査ログが ON なら `settings_update` も記録）。Bot・Webhook・システムメッセージと Bot コマンドは XP 対象外、クールダウン 5〜3600 秒（既定 60）・除外チャンネル（スレッドは親に従う）でファームを防ぐ。メッセージごとにコミットせずメモリバッファへ加算し、20 秒ごとと `cog_unload()` で 1 トランザクションにまとめて書き込む（`/rank`・`/leaderboard` は未確定分も合算）。報酬ロールは登録時と付与のたびに `services/role_validation.py` で危険権限・チャンネル上書き・Bot 階層・`managed`/`@everyone`・予約ロールを再検証し、不適格ならスキップして警告と監査記録を残す。XP 関数は `25L²+75L`（最大 Lv1000）、送信は `AllowedMentions` を明示。`services/levels.py`（Discord 非依存）と `cogs/levels.py`（`/rank` `/leaderboard`・管理者向け `/levels`）に分離。スキーマ v13（`level_config` / `level_users` / `level_rewards`） |
 | 2026-12-11 | **第 8 弾（詳細監査ログ `logging`）を実装（PR #7）**。ギルドごとの明示 opt-in（既定 OFF。設定されるまで DB 記録も送信もしない）とし、送信先は `@everyone` が閲覧できない非公開テキストチャンネルに限定。設定時と送信直前の両方で公開状態を確認し、公開に変わっていたら送信を停止してオーナーへ警告する。ログ送信先自身は監視対象から自動除外。本文の保存・出力は別フラグ（既定 OFF）とし、OFF ではメタ情報だけを扱う。送信は常に `AllowedMentions.none()`。保持日数 1〜30 日（既定 14）で、記録時・起動時・1 時間ごとのタスクで期限切れを削除。Discord の監査ログから実行者を特定する場合は、対象・種別・時刻（±3 秒）・件数が厳密に一致した 1 件だけを採用し、それ以外は「不明（未特定）」とする。`services/logging.py`（Discord 非依存）と `cogs/logging.py`（`/logging` ハイブリッドコマンド・イベント受信）に分離。スキーマ v12（`audit_log_config` / `audit_log_events`） |
 | 2026-12-11 | **第 7 弾（Jev AI モデレーション）を実装（PR #6）**。`services/ai_moderation.py` に判定（System One の `Choice`×`Score`）・厳格な応答検証・本文のマスク/圧縮（`@user`/`@role`/`:emoji:`/`[url:ドメイン]`/`[email]`/`[phone]`、600 字上限）・短期キャッシュ・ギルド別レート制限・同時実行上限・サーキットブレーカー・月次予算（17 日 00:00 UTC 境界、$4.70）の仮予約→条件付き UPDATE による実精算・起動時回収を実装。ギルド単位の opt-in（既定 OFF）と AI 専用ドライラン（既定 ON）、除外チャンネル、グレー/アウトの 2 段階（アウトでも AI 単独の Kick/BAN なし）を追加し、`/setup` Step 5・`/ai`・Web 設定/API・監査ログから設定可能にした。スキーマ v11（`ai_usage_cycles` / `ai_reservations` / `ai_detections` と `guild_settings` の AI 列） |

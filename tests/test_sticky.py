@@ -507,6 +507,7 @@ class _FakeChannel:
         last_message_id: int | None = None,
         can_send: bool = True,
         can_manage: bool = True,
+        can_read_history: bool = True,
         delete_error: Exception | None = None,
         send_error: Exception | None = None,
         sent_delete_error: Exception | None = None,
@@ -517,6 +518,7 @@ class _FakeChannel:
         self.deleted: list[int] = []
         self._can_send = can_send
         self._can_manage = can_manage
+        self._can_read_history = can_read_history
         self._delete_error = delete_error
         self._send_error = send_error
         self._sent_delete_error = sent_delete_error
@@ -527,7 +529,11 @@ class _FakeChannel:
         return f"<#{self.id}>"
 
     def permissions_for(self, member) -> SimpleNamespace:
-        return SimpleNamespace(send_messages=self._can_send, manage_messages=self._can_manage)
+        return SimpleNamespace(
+            send_messages=self._can_send,
+            manage_messages=self._can_manage,
+            read_message_history=self._can_read_history,
+        )
 
     def get_partial_message(self, message_id: int) -> SimpleNamespace:
         async def delete() -> None:
@@ -1287,7 +1293,7 @@ async def test_finish_state_marks_the_confirmation_done_when_delete_fails(bot, d
     assert await view_state.claim(db, message_id, "sticky_remove") is None
 
 
-async def test_disable_does_not_cancel_a_reservation_made_while_waiting(bot, db):
+async def test_disable_does_not_cancel_a_reservation_made_while_waiting(bot, db, monkeypatch):
     """OFF の待機中に始まった ON は、直列化されて OFF の取消に巻き込まれない。"""
     cog = bot.get_cog("Sticky")
     await sticky_service.save_config(db, GUILD, enabled=True)
@@ -1296,32 +1302,147 @@ async def test_disable_does_not_cancel_a_reservation_made_while_waiting(bot, db)
     guild = SimpleNamespace(id=GUILD, me=SimpleNamespace(id=1), get_channel=lambda channel_id: channel)
     ctx = _Ctx(guild, channel)
 
-    gate = asyncio.Event()
+    waiting = asyncio.Event()
+    release = asyncio.Event()
 
-    async def in_flight() -> None:
-        await gate.wait()
+    async def fake_wait(guild_id):
+        # disable が「進行中の貼り直しを待つ」地点に来たことを知らせる。
+        waiting.set()
+        await release.wait()
 
-    post_task = asyncio.create_task(in_flight())
-    cog._inflight[post_task] = GUILD
+    monkeypatch.setattr(cog, "_wait_guild_posts", fake_wait)
+    saves: list[bool] = []
+    original_save_config = sticky_service.save_config
+
+    async def recording_save_config(db_, guild_id, **fields):
+        if "enabled" in fields:
+            saves.append(bool(fields["enabled"]))
+        return await original_save_config(db_, guild_id, **fields)
+
+    monkeypatch.setattr(sticky_service, "save_config", recording_save_config)
+    scheduled: list[dict] = []
+    monkeypatch.setattr(cog, "_schedule", lambda guild, channel, **kwargs: scheduled.append(kwargs))
+
     disable = asyncio.create_task(cog.disable_command(ctx))
-    try:
-        await asyncio.sleep(0.05)
-        # OFF を保存して、進行中の貼り直しを待っている。
-        assert (await sticky_service.get_config(db, GUILD)).enabled is False
-        enable = asyncio.create_task(cog.enable_command(ctx))
-        await asyncio.sleep(0.05)
-        # 設定変更はギルド単位で直列化されている（OFF が終わるまで ON を保存しない）。
-        assert (await sticky_service.get_config(db, GUILD)).enabled is False
-        gate.set()
-        await asyncio.wait_for(disable, timeout=5)
-        await asyncio.wait_for(enable, timeout=5)
-    finally:
-        gate.set()
-        for task in list(cog._tasks.values()):
-            task.cancel()
-        with contextlib.suppress(BaseException):
-            await asyncio.gather(*cog._tasks.values(), return_exceptions=True)
-        cog._tasks.clear()
+    await asyncio.wait_for(waiting.wait(), timeout=5)
+    # OFF は保存済みで、まだ待っている。
+    assert saves == [False]
+    assert (await sticky_service.get_config(db, GUILD)).enabled is False
 
+    enable = asyncio.create_task(cog.enable_command(ctx))
+    # ON がロックを要求して進めないことを確かめる（OFF の処理が終わるまで ON は保存しない）。
+    for _ in range(5):
+        await asyncio.sleep(0)
+    assert saves == [False]
+    assert (await sticky_service.get_config(db, GUILD)).enabled is False
+
+    release.set()
+    await asyncio.wait_for(disable, timeout=5)
+    await asyncio.wait_for(enable, timeout=5)
+
+    assert saves == [False, True]
     assert (await sticky_service.get_config(db, GUILD)).enabled is True
-    assert CHANNEL in cog._force_channels
+    # ON が作った予約は取り消されず、強制の意図も残っている。
+    assert scheduled and scheduled[-1].get("force") is True
+
+
+async def test_reconcile_matches_the_content_sent_before_the_stop(bot, db):
+    """送信後に本文が変わっていても、送信時の本文で照合して投稿を引き継ぐ。"""
+    cog = bot.get_cog("Sticky")
+    await sticky_service.save_config(db, GUILD, enabled=True)
+    await sticky_service.upsert_sticky(db, GUILD, CHANNEL, "旧本文")
+    sticky = await sticky_service.get_sticky(db, GUILD, CHANNEL)
+    assert await sticky_service.begin_send(db, GUILD, CHANNEL, content="旧本文", expected_created_at=sticky.created_at)
+    # 送信のあと（記録の前）に本文を変えた。
+    await sticky_service.upsert_sticky(db, GUILD, CHANNEL, "新本文")
+    channel = _HistoryChannel([_bot_message(700, "旧本文")])
+    guild = SimpleNamespace(id=GUILD, me=SimpleNamespace(id=1), get_channel=lambda channel_id: channel)
+
+    with _patched_guild(cog, guild):
+        assert await cog._reconcile_channel(GUILD, CHANNEL) is True
+
+    adopted = await sticky_service.get_sticky(db, GUILD, CHANNEL)
+    assert adopted.last_message_id == 700
+    assert adopted.pending_since is None
+    assert adopted.content == "新本文"
+
+
+async def test_reconcile_keeps_the_mark_without_history_permission(bot, db):
+    """履歴の閲覧権限が無いと履歴は空で返る。「投稿なし」と取り違えない。"""
+    cog = bot.get_cog("Sticky")
+    await sticky_service.save_config(db, GUILD, enabled=True)
+    await sticky_service.upsert_sticky(db, GUILD, CHANNEL, "本文")
+    sticky = await sticky_service.get_sticky(db, GUILD, CHANNEL)
+    assert await sticky_service.begin_send(db, GUILD, CHANNEL, expected_created_at=sticky.created_at)
+    channel = _HistoryChannel([], can_read_history=False)
+    guild = SimpleNamespace(id=GUILD, me=SimpleNamespace(id=1), get_channel=lambda channel_id: channel)
+
+    with _patched_guild(cog, guild):
+        assert await cog._reconcile_channel(GUILD, CHANNEL) is False
+
+    assert (await sticky_service.get_sticky(db, GUILD, CHANNEL)).pending_since is not None
+
+
+async def test_reconcile_keeps_the_mark_when_the_history_is_truncated(bot, db):
+    """上限（200 件）を超えて遡る必要があるときは、印を残して貼り直しを止める。"""
+    cog = bot.get_cog("Sticky")
+    await sticky_service.save_config(db, GUILD, enabled=True)
+    await sticky_service.upsert_sticky(db, GUILD, CHANNEL, "本文")
+    sticky = await sticky_service.get_sticky(db, GUILD, CHANNEL)
+    assert await sticky_service.begin_send(db, GUILD, CHANNEL, expected_created_at=sticky.created_at)
+    # ほかの人の投稿 200 件のあとに、自分の投稿（見きれない位置）。
+    messages = [_bot_message(800 + index, "新着") for index in range(200)] + [_bot_message(700)]
+    channel = _HistoryChannel(messages)
+    guild = SimpleNamespace(id=GUILD, me=SimpleNamespace(id=1), get_channel=lambda channel_id: channel)
+
+    with _patched_guild(cog, guild):
+        assert await cog._reconcile_channel(GUILD, CHANNEL) is False
+
+    assert (await sticky_service.get_sticky(db, GUILD, CHANNEL)).pending_since is not None
+
+
+async def test_post_waits_for_the_interval_after_adopting(bot, db):
+    """引き継いだ投稿がさっきのものなら、最短間隔を空けるまで貼り直さない。"""
+    cog = bot.get_cog("Sticky")
+    await sticky_service.save_config(db, GUILD, enabled=True, min_interval_seconds=3600)
+    await sticky_service.upsert_sticky(db, GUILD, CHANNEL, "本文")
+    sticky = await sticky_service.get_sticky(db, GUILD, CHANNEL)
+    assert await sticky_service.begin_send(db, GUILD, CHANNEL, expected_created_at=sticky.created_at)
+    channel = _HistoryChannel([_bot_message(700, seconds_ago=5)])
+    guild = SimpleNamespace(id=GUILD, me=SimpleNamespace(id=1), get_channel=lambda channel_id: channel)
+
+    with _patched_guild(cog, guild):
+        assert await cog._post(guild, channel, force=True) is None
+
+    assert channel.sent == []
+    adopted = await sticky_service.get_sticky(db, GUILD, CHANNEL)
+    assert adopted.last_message_id == 700
+    assert adopted.pending_since is None
+
+
+async def test_remove_refuses_while_the_send_is_unresolved(bot, db):
+    """送信途中の投稿を照合できない間は、登録を消さない（孤児の投稿を残さない）。"""
+    from cogs.sticky import SendingUnresolved
+
+    cog = bot.get_cog("Sticky")
+    await sticky_service.save_config(db, GUILD, enabled=True)
+    await sticky_service.upsert_sticky(db, GUILD, CHANNEL, "本文")
+    sticky = await sticky_service.get_sticky(db, GUILD, CHANNEL)
+    assert await sticky_service.begin_send(db, GUILD, CHANNEL, expected_created_at=sticky.created_at)
+    error = discord.HTTPException(SimpleNamespace(status=500, reason="Server Error"), "boom")
+    channel = _HistoryChannel([], history_error=error)
+    guild = SimpleNamespace(id=GUILD, me=SimpleNamespace(id=1), get_channel=lambda channel_id: channel)
+
+    with _patched_guild(cog, guild), pytest.raises(SendingUnresolved):
+        await cog.delete_sticky(GUILD, CHANNEL, actor_id=7, actor_name="管理者")
+
+    kept = await sticky_service.get_sticky(db, GUILD, CHANNEL)
+    assert kept is not None
+    assert kept.pending_since is not None
+
+
+def test_schema_v15_adds_pending_content():
+    """v15 で送信時の本文（`pending_content`）を持てる。"""
+    assert database_module.SCHEMA_VERSION == 15
+    versions = dict(database_module.MIGRATIONS)
+    assert "pending_content" in versions[15]
