@@ -2,7 +2,7 @@
 
 **このリポジトリの Cogs 構成をひと目で分かるようにするカタログです。**
 
-> 第 1 弾（コア土台・オーナー Cog・`/setup`・管理・荒らし対策）、第 2 弾（ページ制 `/help`・ロールパネル・ウェルカム・チケット・投票・リマインダー・タグ・AFK・抽選・便利ツール・情報統計）、第 3 弾（人気 Bot の口コミを踏まえた UX 改良と Web ダッシュボード）に合わせて更新済み。`cogs/` を変更したら、**同一コミット / PR 内で**このファイルを更新してください（[`../AGENTS.md`](../AGENTS.md) 第 2 章・厳守）。
+> 第 1 弾（コア土台・オーナー Cog・`/setup`・管理・荒らし対策）、第 2 弾（ページ制 `/help`・ロールパネル・ウェルカム・チケット・投票・リマインダー・タグ・AFK・抽選・便利ツール・情報統計）、第 3 弾（人気 Bot の口コミを踏まえた UX 改良と Web ダッシュボード）、第 9 弾（レベル・XP `levels`）に合わせて更新済み。`cogs/` を変更したら、**同一コミット / PR 内で**このファイルを更新してください（[`../AGENTS.md`](../AGENTS.md) 第 2 章・厳守）。
 
 ## 目的
 
@@ -29,6 +29,7 @@
 | `cogs/setup.py` | `/setup` 日本語ウィザード（Step 1〜5・Step 5 は AI モデレーション）と完了ダッシュボード（一般コマンドの表示切替を含む） | `/setup` | あり（ウィザード各ステップ・ダッシュボード・数値詳細 Modal） | 依存: `services/guild_settings`・`services/setup_sessions`・`services/backup`。ダッシュボードの「一般コマンドの表示を切り替え」で `ephemeral_public_commands` を ON/OFF。隔離ロールを残したままドライランを OFF にする保存は管理者（Administrator）限定で、保存時に隔離ロールを再検証（`_dry_run_disable_problem`・`_apply_draft` の `actor_is_admin`） |
 | `cogs/admin.py` | 管理: モデレーション・履歴・監査ログ・構成バックアップ・AI モデレーションの状態/切替 | `/warn` `/timeout` `/kick` `/ban` `/unban` `/purge` `/slowmode` `/lock` `/unlock` `/history` `/backup` `/ai` | あり（BAN / Kick / purge / lock の確認 Button・理由 Modal） | 依存: `services/moderation`・`services/view_state`・`services/backup`・`services/ai_moderation`。`/ai` は状態と当サイクルの使用額を表示し、`on` / `off` / `dryrun_on` / `dryrun_off` は管理者（Administrator）のみ |
 | `cogs/logging.py` | 詳細監査ログ: ギルドごとの明示 opt-in（既定 OFF）で、削除・編集・参加/退出・処罰・構成変更・Bot 設定変更を非公開ログチャンネルへ記録 | `.!logging`（引数なし）`/logging status` `enable` `disable` `channel` `content` `retention` `exclude` `include` `test`（すべて `administrator`） | なし | 依存: `services/logging`。ログ送信先は `@everyone` が閲覧できるチャンネルを拒否し、送信直前にも再確認（公開なら送らず警告）。本文は既定 OFF。1 時間ごとに保持期限のクリーンアップ |
+| `cogs/levels.py` | レベル・XP: メッセージで XP を貯めてレベルアップ。ランキング（`/rank` `/leaderboard`）とレベルに応じた報酬ロール | `.!levels`（引数なし）`/levels status` `enable` `disable` `cooldown` `xprange` `exclude` `include` `notify` `reward` `reward_add` `reward_remove` `addxp` `setxp` `reset`（すべて `administrator`）／`/rank [member]` `/leaderboard [page]`（全員） | あり（XP リセットの確認 Button） | 依存: `services/levels`・`services/role_validation`・`services/view_state`・`services/logging`（報酬スキップの監査記録）。ギルドごとの opt-in（既定 OFF）。メッセージごとに DB へ書かず、20 秒ごとと `cog_unload()` でまとめて書き込む。報酬ロールは付与のたびに危険権限・Bot 階層・`managed`/`@everyone`・予約ロールを再検証 |
 | `cogs/antiraid.py` | 荒らし対策: Heat 式アンチスパム・JoinGate・`/panic`・Anti-Nuke | `/panic on` `/panic off` `/antiraid status` | あり（検知ログの誤検知解除 Button・緊急ロックダウン確認/解除パネル） | 依存: `services/heat`・`antispam`・`raid`・`antinuke`・`detections`・`lockdown`・`view_state`・`punishment_notice`。処罰時は対象へ理由付き DM。隔離ロールの付与直前にも危険権限・チャンネル上書き・Bot 階層を再検証し、不適合ならタイムアウトで代用 |
 | `cogs/rolepanel.py` | ロールパネル: セレクトでロールを付け外しするパネルと設定管理 | `/rolepanel` `/rolepanel create` `/rolepanel add` `/rolepanel remove` `/rolepanel list` | あり（ロール選択セレクト・表示更新 Button・所持ロール確認 Button） | 依存: `services/rolepanel`。複数選択は選んだ全ロールを一括処理。階層不足は「Bot のロールを上へ」と具体的に案内。付与の直前に管理者/除外/隔離ロール・危険権限・チャンネル権限の上書き（非公開チャンネル閲覧など）を再検証して配らない |
 | `cogs/welcome.py` | 入室・退室メッセージ（Embed タイトル・カラー）と自動ロール | `/welcome` `/welcome setup` `/welcome status` | あり（プレビュー・テスト送信・ON/OFF Button） | 依存: `services/welcome`。ライブプレビューとロール階層の警告つき。参加時の付与直前に管理者/除外/隔離ロール・危険権限・チャンネル権限の上書きを再検証して配らない |
@@ -249,6 +250,51 @@
 ### 永続 View
 
 なし（設定は SQLite に保存し、ボタンを使わない）。
+
+## cogs/levels.py — レベル・XP
+
+- **機能概要**: メッセージで XP を貯めてレベルアップし、ランキングとレベルに応じた報酬ロールを扱う。ギルドごとの明示 opt-in（既定 OFF）で、OFF のギルドではメッセージを受けてもバッファにも DB にも何も書かない。
+- **ロード方法**: 常時ロード。`cog_load()` でリセット確認 View を `bot.add_view()` に登録し、`on_ready` で 20 秒ごとのフラッシュを開始する。`cog_unload()` でタスクを止めて未確定の XP を書き出す。
+- **依存**: `services/levels`・`services/role_validation`・`services/view_state`・`services/guild_settings`・`services/logging`。
+
+### コマンド
+
+| コマンド | 種別 | 権限 | 説明 | 主な引数 |
+| --- | --- | --- | --- | --- |
+| `/rank` | ハイブリッド | 全員 | レベル・XP・順位・次のレベルまでの進捗を表示 | `member`（任意） |
+| `/leaderboard` | ハイブリッド | 全員 | 上位 10 人のランキング（ページ切替） | `page`（任意・既定 1） |
+| `.!levels`（引数なし） | ハイブリッド（引数なしは `.!` のみ。スラッシュは `status` を使う） | `administrator` | 現在の設定を表示 | なし |
+| `/levels status` | ハイブリッド | `administrator` | 設定・記録人数・報酬ロール数を表示 | なし |
+| `/levels enable` | ハイブリッド | `administrator` | レベル機能を ON（XP の記録を開始） | なし |
+| `/levels disable` | ハイブリッド | `administrator` | レベル機能を OFF（未確定の XP は破棄） | なし |
+| `/levels cooldown` | ハイブリッド | `administrator` | XP を加算する間隔（5〜3600 秒） | `seconds`（必須） |
+| `/levels xprange` | ハイブリッド | `administrator` | 1 メッセージあたりの XP 範囲（1〜100） | `minimum` `maximum`（必須） |
+| `/levels exclude` | ハイブリッド | `administrator` | XP を加算しないチャンネルを追加 | `channel`（必須） |
+| `/levels include` | ハイブリッド | `administrator` | 除外を解除して対象に戻す | `channel`（必須） |
+| `/levels notify` | ハイブリッド | `administrator` | レベルアップの通知先を設定（省略で通知 OFF） | `channel`（任意） |
+| `/levels reward` | ハイブリッド | `administrator` | 報酬ロールの一覧を表示 | なし |
+| `/levels reward_add` | ハイブリッド | `administrator` | レベルに報酬ロールを設定（登録時に再検証） | `level` `role`（必須） |
+| `/levels reward_remove` | ハイブリッド | `administrator` | レベルの報酬ロールを削除 | `level`（必須） |
+| `/levels addxp` | ハイブリッド | `administrator` | XP を加算・減算（レベルが上がれば報酬も付与） | `member` `amount`（必須） |
+| `/levels setxp` | ハイブリッド | `administrator` | XP を指定値に置き換え | `member` `amount`（必須） |
+| `/levels reset` | ハイブリッド | `administrator` | 確認 Button 付きで XP をリセット（全体 or 1 人） | `member`（任意） |
+
+### 永続 View
+
+| `custom_id` | 種類 | 対象メッセージの持ち方 | 説明 |
+| --- | --- | --- | --- |
+| `levels:reset:confirm` | Button | `message.id` → `view_states`（kind `levels_reset`） | XP のリセットを実行（状態を `pending` → `executing` に原子的に遷移させて二重実行を防ぐ） |
+| `levels:reset:cancel` | Button | `message.id` → `view_states` | リセットを中止する |
+
+### 備考
+
+- **opt-in とファーム対策**: 設定行が無い・OFF のギルドではメッセージを受信してもバッファにも DB にも書かない。Bot・Webhook・システムメッセージと Bot コマンド（`.!`・メンション起動）は XP 対象外。クールダウン（既定 60 秒）と除外チャンネル（上限 50 件、スレッドは親に従う）で連投を防ぐ。
+- **バッチ化**: メッセージごとに SQLite へコミットせず、メモリの `XPBuffer` に加算して 20 秒ごと・`cog_unload()` 時に 1 トランザクションで書き込む。`/rank`・`/leaderboard` は未確定分も合算して表示する。書込みに失敗した分はバッファへ戻して次の周期で再試行する。
+- **報酬ロールの再検証**: 登録時だけでなく付与のたびに `services/role_validation.reward_role_problem()` で危険権限・チャンネル上書き（非公開チャンネルの閲覧）・Bot 階層・`managed`/`@everyone` を確認し、管理者/Mod・除外・隔離ロール（予約ロール）は配らない。不適格・権限不足なら付与をスキップし、警告ログと監査記録（`level_reward_skipped`）を残す。
+- **付与待ちの永続化**: レベルアップで付与する報酬は同じトランザクションで `level_pending_rewards` に残し、付与できたら消す。メンバー不在・権限不足は 5 回まで再試行し、起動後も 20 秒ごとのタスクが残りを再開する（シャットダウンで取りこぼさない）。
+- **管理操作の記録**: 報酬ロールの設定・削除、XP の編集、リセットは `updated_by` / `updated_at` を更新し、監査ログが ON なら `level_admin_action` に対象と変更前後を残す。
+- **メンション**: レベルアップ通知だけ本人へのメンションを許可し（`AllowedMentions(users=True, everyone=False, roles=False)`）、それ以外は `AllowedMentions.none()`。表示名は `escape_mentions` / `escape_markdown` を通す。
+- **リセット**: XP とレベルだけを削除し、付与済みの報酬ロールは外さない。押下時は `administrator` を再検証し、`view_states` の状態遷移で二重実行を防ぐ（失敗時は `pending` に戻して再試行できる）。
 
 ## cogs/antiraid.py — 荒らし対策
 
@@ -567,7 +613,7 @@
 `guild_settings.ephemeral_public_commands`（既定 `False`）を ON にすると、**スラッシュコマンドで実行した一般向けコマンドの返信が実行した本人にだけ見える**（`ephemeral=True`）。`/setup` の完了ダッシュボードの「👁️ 一般コマンドの表示を切り替え」と、Web ダッシュボードの「管理設定 → 一般コマンドの返信の見え方」から切り替えられる。
 
 - 返信は `cogs/ui.py` の `personal_reply(ctx, ...)` に統一する（内部で `ephemeral_public_enabled(ctx)` を見て `ephemeral` を決める。設定はギルド単位で、`.!` プレフィックス実行時は常に通常表示）。
-- 対象（個人の確認・ツール系）: `help`・`userinfo`・`serverinfo`・`avatar`・`ping`・`dashboard`・`dice`・`choose`・`coinflip`・`tag` 一式・`afk`・`remind` 一式・`giveaway list`・`rolepanel list`・`welcome status`・`antiraid status`・`ticket status`。
+- 対象（個人の確認・ツール系）: `help`・`userinfo`・`serverinfo`・`avatar`・`ping`・`dashboard`・`dice`・`choose`・`coinflip`・`rank`・`leaderboard`・`tag` 一式・`afk`・`remind` 一式・`giveaway list`・`rolepanel list`・`welcome status`・`antiraid status`・`ticket status`。
 - 対象外（全員に見せる必要があるもの）: パネル / 抽選 / 投票の**投稿そのもの**、ウェルカムのプレビュー送信、管理・荒らし対策の処置（`/warn` など）、`/setup` のウィザード。
 - **`.!` プレフィックスの制約**: Discord の仕様上、通常のメッセージは ephemeral にできない（`discord.py` の `Context.send` も interaction 以外では `ephemeral` を無視する）。この制約はテストでも固定している。
 

@@ -12,6 +12,7 @@ COGS = (
     "cogs.setup",
     "cogs.admin",
     "cogs.logging",
+    "cogs.levels",
     "cogs.antiraid",
     "cogs.rolepanel",
     "cogs.welcome",

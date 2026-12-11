@@ -2,7 +2,7 @@
 
 **Discord 側の Cog と、将来の Web ダッシュボード（`web/`）の両方から使う共通ロジックを置く場所です。**
 
-> 第 1 弾・第 2 弾・第 3 弾（UX 改良と Web ダッシュボード）・第 4 弾（口コミ改善の追加対応）・第 5 弾（自己再起動 / 一般コマンドの ephemeral 設定）・第 6 弾（サーバーサイドセッション / ダッシュボード改善）・第 7 弾（Jev AI モデレーション）・第 8 弾（詳細監査ログ）の実装に合わせて更新済み（スキーマ v12・29 テーブル）。サービスを追加・変更・削除したら、**同一コミット / PR 内で**このファイルを更新してください（[`../AGENTS.md`](../AGENTS.md) 第 1 章・第 2 章）。
+> 第 1 弾・第 2 弾・第 3 弾（UX 改良と Web ダッシュボード）・第 4 弾（口コミ改善の追加対応）・第 5 弾（自己再起動 / 一般コマンドの ephemeral 設定）・第 6 弾（サーバーサイドセッション / ダッシュボード改善）・第 7 弾（Jev AI モデレーション）・第 8 弾（詳細監査ログ）・第 9 弾（レベル・XP）の実装に合わせて更新済み（スキーマ v13・33 テーブル）。サービスを追加・変更・削除したら、**同一コミット / PR 内で**このファイルを更新してください（[`../AGENTS.md`](../AGENTS.md) 第 1 章・第 2 章）。
 
 ## この層に置くもの
 
@@ -42,7 +42,8 @@
 | `services/tuning.py` | 第 1 弾の暫定数値（Heat 配点・しきい値・プリセット倍率・レイド/Anti-Nuke 閾値など）を 1 か所に集約 | なし | 全サービス | **暫定値**。SPEC 第 11 章 #1 の決定後にここだけ直す |
 | `services/guild_settings.py` | ギルド設定（プリセット・ドライラン・ログ CH・管理者/Mod ロール・除外ロール・隔離ロール・数値上書き・一般コマンドの ephemeral 表示） | `guild_settings` | `cogs/setup.py` / `cogs/admin.py` / `cogs/antiraid.py` / `cogs/ui.py` / Web | `get_settings` は未保存なら既定値を返す（書き込まない）。`ephemeral_public_commands`（既定 `False`）。隔離ロールを残したままドライランを OFF にする保存は、`dry_run_disable_authorized`（実行者の管理者確認）が無いと拒否し、書き込みトランザクション内の最新状態で隔離ロールを再検証する |
 | `services/ai_moderation.py` | Jev AI（TypeSafe System One）による悪質度の補助判定。本文の正規化・マスク・圧縮、応答の厳格検証、サイクル（毎月 17 日 00:00 UTC）ごとの予算を仮予約→実精算、ギルド別レート制限・同時実行上限・サーキットブレーカー・短期キャッシュ | `ai_usage_cycles` / `ai_reservations` / `ai_detections` | `cogs/antiraid.py`（`on_message`）/ `cogs/admin.py`（`/ai`）/ `web/` | API キー未設定・ギルド未 opt-in なら何もしない。仮予約は条件付き UPDATE で二重精算を防ぎ、起動時に未精算を回収。処罰の実行可否は Cog 側の独立ルール（AI 単独の Kick/BAN なし） |
-| `services/logging.py` | 詳細監査ログの設定（ギルド単位の opt-in 既定 OFF・送信先・除外チャンネル・本文記録・保持日数）と、イベントの保存・保持期限のクリーンアップ。監査ログの実行者特定は厳密一致のみ | `audit_log_config` / `audit_log_events` | `cogs/logging.py` / Web（予定） | 保存可否・本文の扱い・保持日数は書き込みトランザクション内の最新設定で判断。本文は `record_content` が ON のときだけ保存。記録時に同じトランザクションで期限切れを削除 |
+| `services/logging.py` | 詳細監査ログの設定（ギルド単位の opt-in 既定 OFF・送信先・除外チャンネル・本文記録・保持日数）と、イベントの保存・保持期限のクリーンアップ。監査ログの実行者特定は厳密一致のみ | `audit_log_config` / `audit_log_events` | `cogs/logging.py` / `cogs/levels.py`（報酬スキップの記録） / Web（予定） | 保存可否・本文の扱い・保持日数は書き込みトランザクション内の最新設定で判断。本文は `record_content` が ON のときだけ保存。記録時に同じトランザクションで期限切れを削除 |
+| `services/levels.py` | レベル・XP の設定（opt-in 既定 OFF・クールダウン・除外 CH・通知・XP 範囲）、XP とレベルの計算、加算バッファと一括フラッシュ、ランキング、報酬ロール | `level_config` / `level_users` / `level_rewards` | `cogs/levels.py` / Web（予定） | Discord 非依存。メッセージごとにコミットせず `XPBuffer` に溜め、フラッシュ時はトランザクション内の最新設定で OFF のギルドを除外。失敗時はバッファへ戻す |
 | `services/heat.py` | Heat の加算・減衰・段階決定・プリセットしきい値 | `heat_state` | `cogs/antiraid.py` / Web | `Stage`（`none`〜`ban`） |
 | `services/antispam.py` | メッセージ 1 件のスパムシグナル（招待・リンク・メンション・絵文字・連投・類似文）— 純粋関数 | なし | `cogs/antiraid.py` / Web | Discord 非依存 |
 | `services/raid.py` | 参加急増（レイド）判定・JoinGate 条件判定 — 純粋関数 | なし | `cogs/antiraid.py` / Web | Discord 非依存 |
@@ -54,7 +55,7 @@
 | `services/lockdown.py` | 緊急ロックダウンの復旧情報（ギルド単位で 1 件、変更前の `@everyone` 送信権限） | `lockdowns` | `cogs/antiraid.py` / Web | パネル送信の成否に依存せず先に永続化 |
 | `services/view_state.py` | 永続 View の状態（`message.id` キー、種別＋JSON） | `view_states` | `cogs/admin.py` / `cogs/antiraid.py` | 確認 Button・検知ログ・パニックパネル |
 | `services/backup.py` | サーバー構成スナップショットの保存・取得 | `backups` | `cogs/admin.py` / `cogs/setup.py` / Web | ペイロードは Cog 側で組み立てる |
-| `services/role_validation.py` | Bot スナップショット（辞書）からロール・チャンネル設定を検証（実在・`@everyone`・`managed`・危険権限・**チャンネル権限の上書き**・Bot 階層・テキスト/アナウンス）。ロール系設定の認可判定、ドライラン解除時の隔離ロール再検証（`validate_dry_run_release`）、役割の違うロールの重なり判定 — 純粋関数 | なし | `web/` / `cogs/setup.py` / `services/guild_settings.py`（`services/tuning.py` の危険権限リストを共有） | Discord 非依存。チャンネル上書きは非公開チャンネルの `view_channel` と上書き内の危険権限を検出。判定に必要な項目が欠けたスナップショットは fail-closed（設定を拒否） |
+| `services/role_validation.py` | Bot スナップショット（辞書）からロール・チャンネル設定を検証（実在・`@everyone`・`managed`・危険権限・**チャンネル権限の上書き**・Bot 階層・テキスト/アナウンス）。ロール系設定の認可判定、ドライラン解除時の隔離ロール再検証（`validate_dry_run_release`）、役割の違うロールの重なり判定、レベル報酬ロールの付与直前検証（`reward_role_problem`）— 純粋関数 | なし | `web/` / `cogs/setup.py` / `cogs/levels.py` / `services/guild_settings.py`（`services/tuning.py` の危険権限リストを共有） | Discord 非依存。チャンネル上書きは非公開チャンネルの `view_channel` と上書き内の危険権限を検出。判定に必要な項目が欠けたスナップショットは fail-closed（設定・付与を拒否） |
 | `services/role_conflicts.py` | 予約ロール（管理者/Mod・除外・隔離）と配布ロール（自動付与・ロールパネル）の重なりを調べる | `guild_settings` / `welcome_settings` / `rolepanel_panels`（読取） | `services/guild_settings.py` / `services/welcome.py` / `services/rolepanel.py` | 誰でも取れるロールが Bot 内特権と重なるのを保存時に拒否する（自動付与とパネルの共有・管理者/Mod と除外の重なりは許可） |
 | `services/timeutil.py` | ISO 8601 日時の解釈・UTC 正規化・期限比較・秒数のクランプ — 純粋関数 | なし | `services/polls.py` / `services/giveaway.py` / `services/reminders.py` | Discord 非依存。`+09:00` などの表記揺れでも期限判定を誤らない |
 | `services/search.py` | LIKE 検索のワイルドカード（`%` `_`）を無効化するパターン生成 — 純粋関数 | なし | `services/detections.py` / `services/moderation.py` / `services/dashboard.py` | SQL 側は `LIKE ? ESCAPE '\\'` |
@@ -70,7 +71,7 @@
 | `services/tools.py` | サイコロ・候補選択・コイントス・Embed 内容の検証 — 純粋関数 | なし | `cogs/tools.py` / Web | Discord 非依存 |
 | `services/info.py` | DB 応答時間・処罰件数の集計・稼働時間の表示 | `punishments`（読取） | `cogs/info.py` / Web | `/ping` `/userinfo` 用 |
 
-## テーブル対応（スキーマ v12・29 テーブル）
+## テーブル対応（スキーマ v13・33 テーブル）
 
 | テーブル | 所有サービス | 用途 |
 | --- | --- | --- |
@@ -82,6 +83,10 @@
 | `ai_detections` | `services/ai_moderation.py` | AI 判定の記録（スコア・カテゴリ・確信度・帯・処置・応答モデル・トークン数。本文は保存しない） |
 | `audit_log_config` | `services/logging.py` | ギルドごとの詳細監査ログ設定（ON/OFF・送信先・除外 CH・本文記録・保持日数・最終変更者・直近の警告と DM 送信時刻） |
 | `audit_log_events` | `services/logging.py` | 監査イベント（種別・実行者・対象・チャンネル・メッセージ ID・本文は opt-in 時のみ・詳細 JSON・作成時刻） |
+| `level_config` | `services/levels.py` | ギルドごとのレベル設定（ON/OFF・クールダウン・除外 CH・通知先・XP 範囲・最終変更者） |
+| `level_users` | `services/levels.py` | 利用者ごとの累計 XP・レベル・メッセージ数（ギルド＋ユーザーが主キー） |
+| `level_rewards` | `services/levels.py` | レベルに紐づく報酬ロール（ギルド＋レベルが主キー） |
+| `level_pending_rewards` | `services/levels.py` | 付与待ちの報酬ロール（ギルド＋ユーザー＋レベル。付与・断念で削除、試行回数を持つ） |
 | `punishments` | `services/moderation.py` | 警告・処罰履歴（`message_id` で確認メッセージと紐づけ） |
 | `detections` | `services/detections.py` | 荒らし検知ログ・誤検知解除（`released_at` / `released_by`） |
 | `setup_sessions` | `services/setup_sessions.py` | `/setup` ウィザードの進行状態 |
@@ -181,6 +186,37 @@
 
 - 公開定数: `MIN_RETENTION_DAYS=1` / `MAX_RETENTION_DAYS=30` / `DEFAULT_RETENTION_DAYS=14` / `AUDIT_ACTOR_TOLERANCE_SECONDS=3.0`。
 - `discord` を import しない（`cogs/logging.py` が `guild.audit_logs()` を読んで辞書にそろえ、この層の判定に渡す）。
+
+## services/levels.py — レベル・XP
+
+- **機能概要**: ギルド単位のレベル設定（opt-in・クールダウン・除外チャンネル・通知・XP 範囲）、XP とレベルの計算、メモリバッファへの加算と一括書き込み、ランキング、報酬ロール。
+- **利用元**: `cogs/levels.py` / Web（今後）。
+- **扱うテーブル**: `level_config` / `level_users` / `level_rewards` / `level_pending_rewards`。
+- **既定**: すべて OFF（`enabled=False`・クールダウン 60 秒・XP 15〜25・通知 OFF）。設定されていないギルドは 1 行も作らない。
+
+### 公開関数
+
+| 関数 | 説明 | 主な引数 / 戻り値 |
+| --- | --- | --- |
+| `xp_for_level(level)` / `level_for_xp(xp)` / `level_progress(xp)` | 累計 XP のしきい値（`25L²+75L`、最大 `MAX_LEVEL=1000`）と到達レベル、レベル内の進捗 — 純粋関数 | → `int` / `tuple[level, into, need]` |
+| `should_award_xp(config, *, channel_id, parent_channel_id, is_bot, is_webhook, is_system, is_command)` | そのメッセージに XP を付与してよいかの判定（OFF・Bot/Webhook/システム・コマンド・除外 CH（スレッドは親））— 純粋関数 | → `bool` |
+| `roll_xp(config, rng=None)` | 1 メッセージ分の XP を設定範囲（1〜100）から選ぶ — 純粋関数 | → `int` |
+| `CooldownTracker()` | ギルド・ユーザーごとの最終加算時刻とクールダウン判定（`allow` / `clear_guild` / `prune`） | → `bool` / `int` |
+| `validate_cooldown` / `validate_xp_range` / `validate_xp_amount` / `validate_level` | 設定値の検証（クールダウン 5〜3600 秒・XP 1〜100・XP 編集 0〜1,000,000・レベル 1〜1000）— 純粋関数 | → `int` / `tuple[int, int]` |
+| `get_config(db, guild_id)` | 設定を取得（未保存なら既定値、DB へは書かない） | → `LevelConfig` |
+| `save_config(db, guild_id, *, updated_by, exclude_add, exclude_remove, **fields)` | 部分更新（upsert）。未知キー・範囲外の値・真偽値でない `enabled` は `ValueError`。除外の追加・解除は同じトランザクションで最新の一覧に反映。戻り値は（新設定, `{キー: {old, new}}`） | → `tuple[LevelConfig, dict]` |
+| `XPBuffer()` | ギルド・ユーザーごとの未確定 XP（`add` / `pending_xp` / `guild_pending` / `clear_user` / `clear_guild` / `drain` / `restore`）。上限 `MAX_BUFFERED_USERS` | → `XPBuffer` |
+| `flush(db, buffer)` | バッファを 1 トランザクションで書き込み、レベルアップ（`LevelUp`）を返す。トランザクション内の最新設定で OFF のギルドは捨てる。失敗時はバッファを戻して例外 | → `list[LevelUp]` |
+| `get_user` / `count_users` / `rank_position` | 利用者の記録・人数・順位（同点は同順位）。順位は他の利用者の未確定 XP も足して比較する | → `LevelUser` / `int` / `int` |
+| `leaderboard(db, guild_id, *, page, per_page, pending)` | 未確定分を合算したランキング。戻り値は（ページの行, 総人数, 総ページ数） | → `tuple[list[LeaderboardEntry], int, int]` |
+| `set_xp` / `add_xp` / `reset_user` / `reset_guild` | 管理者向けの XP 編集と削除（`add_xp` は 0 で下限クランプ。累計は `MAX_STORED_XP` まで保持し、既存の累計を切り詰めない）。`set_xp` / `add_xp` は変更前のレベルも返す | → `tuple[LevelUser, int]` / `bool` / `int` |
+| `touch_config(db, guild_id, *, updated_by)` | 報酬・XP 編集・リセットなどの管理操作で `updated_by` / `updated_at` を更新（設定行が無ければ何もしない） | → `None` |
+| `rewards` / `rewards_between` / `set_reward` / `remove_reward` / `count_rewards` | 報酬ロールの取得・設定（同じレベルは置き換え・以前のロール ID を返す）・削除 | → `list[RewardRole]` / `tuple[RewardRole, int \| None]` / `bool` / `int` |
+| `pending_rewards` / `pending_reward_guilds` | 付与待ちの報酬（報酬が削除された行は除く）と、付与待ちが残っているギルド | → `list[PendingReward]` / `list[int]` |
+| `finish_pending_reward` / `fail_pending_reward` / `cleanup_pending_rewards` | 付与完了・確定不適格で削除 / 一時的な失敗を数えて上限で断念（戻り値は試行回数と削除可否）/ 報酬が消えた孤児行の掃除 | → `bool` / `tuple[int, bool]` / `int` |
+
+- 公開定数: `MAX_LEVEL=1000` / `MIN_COOLDOWN_SECONDS=5` / `MAX_COOLDOWN_SECONDS=3600` / `DEFAULT_COOLDOWN_SECONDS=60` / `DEFAULT_XP_MIN=15` / `DEFAULT_XP_MAX=25` / `MAX_EXCLUDED_CHANNELS=50` / `FLUSH_INTERVAL_SECONDS=20` / `LEADERBOARD_PAGE_SIZE=10` / `MAX_XP_AMOUNT=1,000,000`（管理者入力の上限） / `MAX_STORED_XP=1,000,000,000`（累計の保存上限） / `MAX_REWARD_ATTEMPTS=5`（報酬付与の再試行上限）。
+- `discord` を import しない。報酬ロールの付与可否は `services/role_validation.reward_role_problem()` にサーバーのスナップショット（辞書）を渡して判定する。
 
 ## services/heat.py — Heat 計算
 

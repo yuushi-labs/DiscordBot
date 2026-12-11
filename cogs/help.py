@@ -60,6 +60,13 @@ GENRES: tuple[Genre, ...] = (
         cog_names=("RolePanel", "Welcome"),
     ),
     Genre(
+        key="levels",
+        label="レベル・ランキング",
+        emoji="🏆",
+        summary="メッセージで貯まる XP・レベルアップ・ランキングと、レベルに応じた報酬ロールです。",
+        cog_names=("Levels",),
+    ),
+    Genre(
         key="tickets",
         label="チケット",
         emoji="🎫",

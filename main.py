@@ -16,7 +16,7 @@ import uvicorn
 from discord import app_commands
 from discord.ext import commands, tasks
 
-from cogs.ui import channel_overwrite_entries, error_embed
+from cogs.ui import error_embed, guild_validation_snapshot
 from config.settings import Settings, load_settings
 from services import bot_bridge, command_stats
 from services.database import Database
@@ -30,6 +30,7 @@ INITIAL_COGS: tuple[str, ...] = (
     "cogs.setup",
     "cogs.admin",
     "cogs.logging",
+    "cogs.levels",
     "cogs.antiraid",
     "cogs.rolepanel",
     "cogs.welcome",
@@ -108,42 +109,7 @@ def command_error_embed(error: commands.CommandError) -> discord.Embed:
 def bridge_snapshot(bot: commands.Bot) -> dict[str, Any]:
     """Web ダッシュボードへ渡す Bot の状態（`services/` は discord に依存しない）。"""
     latency = bot.latency
-    guilds: list[dict[str, Any]] = []
-    for guild in bot.guilds:
-        me = guild.me
-        # ロールごとのチャンネル権限上書き（非公開チャンネルの閲覧などを Web 側で検証する）。
-        role_overwrites = channel_overwrite_entries(guild)
-        guilds.append(
-            {
-                "id": guild.id,
-                "name": guild.name,
-                "member_count": guild.member_count,
-                # Web 側で「Bot が付けられるロールか」を判定するために最上位ロールの位置を渡す。
-                "bot_top_role_position": me.top_role.position if me is not None else None,
-                "bot_permissions": me.guild_permissions.value if me is not None else 0,
-                "channels": [
-                    {"id": channel.id, "name": channel.name, "type": str(channel.type)} for channel in guild.channels
-                ],
-                "roles": [
-                    {
-                        "id": role.id,
-                        "name": role.name,
-                        "position": role.position,
-                        "color": role.color.value,
-                        # 危険権限・外部連携・@everyone の判定に使う（値は公開情報）。
-                        "permissions": role.permissions.value,
-                        "managed": role.managed,
-                        "is_default": role.is_default(),
-                        # チャンネル単位の上書き（カテゴリ合成済み）。権限の昇格判定に使う。
-                        "channel_overwrites": {
-                            str(channel_id): {"allow": allow, "private": private}
-                            for channel_id, (allow, private) in role_overwrites.get(role.id, {}).items()
-                        },
-                    }
-                    for role in reversed(guild.roles)
-                ],
-            }
-        )
+    guilds: list[dict[str, Any]] = [guild_validation_snapshot(guild) for guild in bot.guilds]
     return {
         "ready": bot.is_ready(),
         "user": str(bot.user) if bot.user else None,
@@ -230,8 +196,9 @@ class DiscordBot(commands.Bot):
     async def close(self) -> None:
         if self.bridge_loop.is_running():
             self.bridge_loop.cancel()
-        await self.db.close()
+        # 先に Cog を外す（`cog_unload()` が未確定の XP などを DB へ書き出すため）。
         await super().close()
+        await self.db.close()
 
     async def restart(self, *, delay: float = 1.0) -> None:
         """Bot と Web サーバーを閉じてからプロセスを再起動する（`/restart` `/update` 用）。
