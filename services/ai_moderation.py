@@ -35,7 +35,7 @@ from services.guild_settings import GuildSettings
 logger = logging.getLogger(__name__)
 
 API_URL: Final[str] = "https://api.typesafe.ai/v1/systemone"
-DEFAULT_MODEL: Final[str] = "jev-latest"
+DEFAULT_MODEL: Final[str] = "jev-1.14.0"
 DEFAULT_COST_PER_M_INPUT_TOKENS: Final[float] = 0.042
 DEFAULT_MONTHLY_BUDGET_USD: Final[float] = 4.70
 DEFAULT_TIMEOUT_SECONDS: Final[float] = 2.5
@@ -822,7 +822,16 @@ def decide(
     *,
     min_confidence: float,
 ) -> tuple[str, float, str | None, str]:
-    """しきい値と確信度から (帯, 加算 Heat, アウト時の処置, 理由) を決める（Bot 側の独立ルール）。"""
+    """しきい値と確信度から (帯, 加算 Heat, アウト時の処置, 理由) を決める（Bot 側の独立ルール）。
+
+    - `risk`（悪質度）だけで処罰せず、`category` と整合させる。カテゴリが `safe` なのに
+      スコアだけ高い不整合な応答は処罰しない（フェイルオープン）。
+    - 低確信度の判定は `Choice`（カテゴリ）と `Score`（悪質度）の `confidence` を使う。
+      `Noul` 型には `confidence` が無いため、`Noul` を使う場合でもここへは渡さず
+      `noul` 確率だけを読むこと（現行実装は `Choice`＋`Score` のみ）。
+    """
+    if judgment.category == "safe":
+        return "none", 0.0, None, "category_safe"
     if judgment.category == "uncertain":
         return "none", 0.0, None, "uncertain"
     if not math.isfinite(judgment.confidence) or judgment.confidence < min_confidence:

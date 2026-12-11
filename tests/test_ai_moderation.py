@@ -420,6 +420,44 @@ async def test_month_boundary_charges_the_reservation_cycle(db):
 # --------------------------------------------------------------------------- #
 # 決定ロジック
 # --------------------------------------------------------------------------- #
+def test_default_model_is_pinned_and_response_model_can_be_recorded():
+    """既定は `jev-1.14.0` 固定。エイリアス利用時も応答の model を記録できる。"""
+    assert AiConfig.from_env({}).model == "jev-1.14.0"
+    judgment = ai_moderation.parse_answer(answer(model="jev-1.14.0"), model="jev-latest")
+    assert judgment.model == "jev-1.14.0"
+
+
+async def test_record_judgment_keeps_the_resolved_model(db):
+    judgment = ai_moderation.Judgment(88, "harassment", 0.9, "jev-1.14.0", 120, 7)
+    outcome = ai_moderation.AiOutcome(
+        status="judged", judgment=judgment, band="out", heat=8.0, action="timeout", reason="score_out"
+    )
+    await ai_moderation.record_judgment(
+        db,
+        guild_id=1,
+        user_id=2,
+        channel_id=3,
+        message_id=4,
+        outcome=outcome,
+        action="timeout",
+        heat=8.0,
+        dry_run=False,
+    )
+    cursor = await db.conn.execute("SELECT model, score, category FROM ai_detections")
+    row = await cursor.fetchone()
+    await cursor.close()
+    assert row["model"] == "jev-1.14.0"
+    assert row["score"] == 88 and row["category"] == "harassment"
+
+
+def test_safe_category_is_never_punished_by_score_alone():
+    """`risk` 単独で処罰しない（category と不整合な応答は何もしない）。"""
+    settings = GuildSettings(guild_id=1, ai_gray_threshold=40, ai_out_threshold=70)
+    judgment = ai_moderation.Judgment(95, "safe", 0.99, "jev", 10, 1)
+    band, heat, action, reason = ai_moderation.decide(judgment, settings, min_confidence=0.6)
+    assert (band, heat, action, reason) == ("none", 0.0, None, "category_safe")
+
+
 def test_decide_thresholds():
     settings = GuildSettings(guild_id=1, ai_gray_threshold=40, ai_out_threshold=70)
     judgment = ai_moderation.Judgment(45, "harassment", 0.9, "jev", 10, 1)
