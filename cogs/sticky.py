@@ -103,11 +103,14 @@ class StickyRemoveView(discord.ui.View):
             )
             return
         # 実行中は `recover_interrupted()` の対象にしない（再読み込みで中断扱いにしない）。
-        view_state.mark_active(db, interaction.message.id)
+        # 取得ごとのトークンを付け、別の取得の保護を誤って外さないようにする。
+        raw_token = state.payload.get("claim_token")
+        owner_token = str(raw_token) if raw_token else None
+        view_state.mark_active(db, interaction.message.id, token=owner_token)
         try:
             await self._delete(interaction, db, state)
         finally:
-            view_state.unmark_active(db, interaction.message.id)
+            view_state.unmark_active(db, interaction.message.id, token=owner_token)
 
     async def _delete(self, interaction: discord.Interaction, db: Any, state: Any) -> None:
         """確認済みの削除を実行し、結果を返す（状態の後始末もここで行う）。"""
@@ -433,9 +436,20 @@ class Sticky(commands.Cog):
                         with contextlib.suppress(BaseException):
                             await post_task
                         raise
-                    finally:
-                        # 投稿を試みたので、強制の意図はここで消費する。
-                        self._force_channels.discard(channel.id)
+                    if post_task.result() is None:
+                        # 見送りの理由が「最短間隔」なら、強制予約を残して待ち直す
+                        # （待っている間に間隔が延びた・設定が変わった場合）。
+                        state = await self._guild_state(guild.id, fresh=True)
+                        pending = state.active(channel.id) if state.config.enabled else None
+                        if pending is not None and (
+                            sticky_service.next_wait_seconds(
+                                pending, min_interval_seconds=state.config.min_interval_seconds
+                            )
+                            > 0
+                        ):
+                            continue
+                    # 投稿した・対象が無くなった・権限で止めたので、強制の意図は消費する。
+                    self._force_channels.discard(channel.id)
                     return
         except asyncio.CancelledError:
             raise

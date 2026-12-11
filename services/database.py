@@ -607,6 +607,9 @@ class Database:
         # このプロセスで実行中の確認メッセージ（`message.id`）。
         # プロセス停止で残った `executing` と、今も動いている処置を区別するために使う。
         self.active_claims: set[int] = set()
+        # 実行中の確認ごとの所有者（`claim_token`）。古いハンドラが、別の取得の保護を
+        # 解除しないようにするために持つ。
+        self.active_owners: dict[int, str] = {}
 
     @property
     def conn(self) -> aiosqlite.Connection:

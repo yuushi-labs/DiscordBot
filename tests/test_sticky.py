@@ -912,3 +912,15 @@ async def test_undelatable_unrecorded_message_auto_pauses(bot, db, monkeypatch):
     sticky = await sticky_service.get_sticky(db, GUILD, CHANNEL)
     assert sticky.paused is True
     assert sticky.paused_reason and "5001" in sticky.paused_reason
+
+
+async def test_active_claim_keeps_another_owners_protection(db):
+    from services import view_state
+
+    view_state.mark_active(db, 42, token="A")
+    view_state.mark_active(db, 42, token="B")
+    # 先に取得していた A が終わっても、B の保護は外さない。
+    view_state.unmark_active(db, 42, token="A")
+    assert 42 in db.active_claims
+    view_state.unmark_active(db, 42, token="B")
+    assert 42 not in db.active_claims
