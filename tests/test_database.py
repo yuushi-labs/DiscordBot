@@ -39,6 +39,7 @@ EXPECTED_TABLES = {
     "level_config",
     "level_users",
     "level_rewards",
+    "level_pending_rewards",
 }
 
 

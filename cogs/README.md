@@ -291,6 +291,8 @@
 - **opt-in とファーム対策**: 設定行が無い・OFF のギルドではメッセージを受信してもバッファにも DB にも書かない。Bot・Webhook・システムメッセージと Bot コマンド（`.!`・メンション起動）は XP 対象外。クールダウン（既定 60 秒）と除外チャンネル（上限 50 件、スレッドは親に従う）で連投を防ぐ。
 - **バッチ化**: メッセージごとに SQLite へコミットせず、メモリの `XPBuffer` に加算して 20 秒ごと・`cog_unload()` 時に 1 トランザクションで書き込む。`/rank`・`/leaderboard` は未確定分も合算して表示する。書込みに失敗した分はバッファへ戻して次の周期で再試行する。
 - **報酬ロールの再検証**: 登録時だけでなく付与のたびに `services/role_validation.reward_role_problem()` で危険権限・チャンネル上書き（非公開チャンネルの閲覧）・Bot 階層・`managed`/`@everyone` を確認し、管理者/Mod・除外・隔離ロール（予約ロール）は配らない。不適格・権限不足なら付与をスキップし、警告ログと監査記録（`level_reward_skipped`）を残す。
+- **付与待ちの永続化**: レベルアップで付与する報酬は同じトランザクションで `level_pending_rewards` に残し、付与できたら消す。メンバー不在・権限不足は 5 回まで再試行し、起動後も 20 秒ごとのタスクが残りを再開する（シャットダウンで取りこぼさない）。
+- **管理操作の記録**: 報酬ロールの設定・削除、XP の編集、リセットは `updated_by` / `updated_at` を更新し、監査ログが ON なら `level_admin_action` に対象と変更前後を残す。
 - **メンション**: レベルアップ通知だけ本人へのメンションを許可し（`AllowedMentions(users=True, everyone=False, roles=False)`）、それ以外は `AllowedMentions.none()`。表示名は `escape_mentions` / `escape_markdown` を通す。
 - **リセット**: XP とレベルだけを削除し、付与済みの報酬ロールは外さない。押下時は `administrator` を再検証し、`view_states` の状態遷移で二重実行を防ぐ（失敗時は `pending` に戻して再試行できる）。
 

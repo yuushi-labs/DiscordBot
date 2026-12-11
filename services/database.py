@@ -448,6 +448,8 @@ CREATE INDEX IF NOT EXISTS idx_audit_log_events_guild
 # - 設定行が無い・OFF のギルドは `level_users` に行を作らない（メッセージ受信時も
 #   メモリバッファへ加算しない）。
 # - XP はメッセージごとに即時コミットせず、メモリ上のバッファからまとめて書き込む。
+# - レベルアップで付与する報酬ロールは `level_pending_rewards` に残し、付与に成功（または
+#   確定した不適格）するまで再開できるようにする（シャットダウンで取りこぼさない）。
 SCHEMA_V13 = """
 CREATE TABLE IF NOT EXISTS level_config (
     guild_id             INTEGER PRIMARY KEY,
@@ -482,6 +484,18 @@ CREATE TABLE IF NOT EXISTS level_rewards (
     created_by INTEGER,
     PRIMARY KEY (guild_id, level)
 );
+
+CREATE TABLE IF NOT EXISTS level_pending_rewards (
+    guild_id        INTEGER NOT NULL,
+    user_id         INTEGER NOT NULL,
+    level           INTEGER NOT NULL,
+    attempts        INTEGER NOT NULL DEFAULT 0,
+    created_at      TEXT    NOT NULL,
+    last_attempt_at TEXT,
+    PRIMARY KEY (guild_id, user_id, level)
+);
+CREATE INDEX IF NOT EXISTS idx_level_pending_rewards_guild
+    ON level_pending_rewards (guild_id, user_id);
 """
 
 

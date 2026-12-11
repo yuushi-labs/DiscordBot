@@ -139,6 +139,42 @@ async def test_excluded_channels_are_added_and_removed_one_by_one(db):
 # --------------------------------------------------------------------------- #
 # バッファとフラッシュ
 # --------------------------------------------------------------------------- #
+def test_should_award_xp_covers_the_farm_guards():
+    config = levels_service.LevelConfig(guild_id=GUILD, enabled=True, excluded_channel_ids=[10])
+    assert levels_service.should_award_xp(config, channel_id=11) is True
+    assert levels_service.should_award_xp(config, channel_id=10) is False
+    # スレッドは親チャンネルの除外設定に従う
+    assert levels_service.should_award_xp(config, channel_id=99, parent_channel_id=10) is False
+    assert levels_service.should_award_xp(config, channel_id=99, parent_channel_id=11) is True
+    for flags in ({"is_bot": True}, {"is_webhook": True}, {"is_system": True}, {"is_command": True}):
+        assert levels_service.should_award_xp(config, channel_id=11, **flags) is False
+
+    off = levels_service.LevelConfig(guild_id=GUILD, enabled=False)
+    assert levels_service.should_award_xp(off, channel_id=11) is False
+
+
+def test_roll_xp_stays_inside_the_configured_range():
+    from random import Random
+
+    config = levels_service.LevelConfig(guild_id=GUILD, xp_min=5, xp_max=7)
+    assert {levels_service.roll_xp(config, Random(seed)) for seed in range(30)} <= {5, 6, 7}
+    broken = levels_service.LevelConfig(guild_id=GUILD, xp_min=0, xp_max=999)
+    assert levels_service.MIN_XP_PER_MESSAGE <= levels_service.roll_xp(broken) <= levels_service.MAX_XP_PER_MESSAGE
+
+
+def test_cooldown_tracker_blocks_until_the_interval_passes():
+    tracker = levels_service.CooldownTracker()
+    assert tracker.allow(GUILD, 1, cooldown_seconds=60, now=100.0) is True
+    assert tracker.allow(GUILD, 1, cooldown_seconds=60, now=159.9) is False
+    assert tracker.allow(GUILD, 1, cooldown_seconds=60, now=160.0) is True
+    assert tracker.allow(GUILD, 2, cooldown_seconds=60, now=160.0) is True
+    assert len(tracker) == 2
+    assert tracker.prune(now=4000.0, retention_seconds=3600) == 2
+    assert len(tracker) == 0
+    assert tracker.allow(OTHER_GUILD, 1, cooldown_seconds=0, now=1.0) is True
+    assert tracker.clear_guild(OTHER_GUILD) == 1
+
+
 def test_buffer_accumulates_per_user_and_guild():
     buffer = levels_service.XPBuffer()
     buffer.add(GUILD, 1, 10, channel_id=5)
@@ -160,9 +196,11 @@ def test_buffer_restore_puts_failed_entries_back():
     buffer = levels_service.XPBuffer()
     buffer.add(GUILD, 1, 10, channel_id=5)
     drained = buffer.drain()
-    buffer.add(GUILD, 1, 7)
+    buffer.add(GUILD, 1, 7, channel_id=6)
     buffer.restore(drained)
     assert buffer.pending_xp(GUILD, 1) == 17
+    # 既存側の新しい通知先を、復元値の古い値で上書きしない。
+    assert buffer._pending[(GUILD, 1)].channel_id == 6
 
 
 async def test_flush_writes_batched_rows_and_reports_level_ups(db):
@@ -231,6 +269,17 @@ async def test_rank_position_counts_higher_xp_only(db):
     assert await levels_service.rank_position(db, GUILD, 0) == 0
 
 
+async def test_rank_position_counts_other_users_unflushed_xp(db):
+    """保存済み XP で負けていても、未確定分を足して追い越していれば順位に数える。"""
+    await levels_service.set_xp(db, GUILD, 1, 100)  # 自分
+    await levels_service.set_xp(db, GUILD, 2, 90)
+    # 2 は 90 + 20 = 110 で 1 を追い越す。1 の未確定分は xp 側に含めて呼ぶ。
+    rank = await levels_service.rank_position(db, GUILD, 100, pending={1: 0, 2: 20}, exclude_user_id=1)
+    assert rank == 2
+    # 未確定分を考えなければ 1 位。
+    assert await levels_service.rank_position(db, GUILD, 100) == 1
+
+
 async def test_leaderboard_includes_unflushed_xp(db):
     await levels_service.set_xp(db, GUILD, 1, 300)
     await levels_service.set_xp(db, GUILD, 2, 200)
@@ -239,6 +288,7 @@ async def test_leaderboard_includes_unflushed_xp(db):
     assert [entry.user_id for entry in entries] == [3, 2, 1]
     assert entries[0].xp == 900
     assert entries[1].xp == 700
+    # 3 は DB に行がまだ無い（未フラッシュのみ）が、総人数には含める。
     assert total == 3
     assert pages == 1
 
@@ -281,6 +331,22 @@ async def test_set_add_and_reset_xp(db):
     assert await levels_service.reset_guild(db, GUILD) == 2
 
 
+async def test_add_xp_does_not_truncate_a_large_cumulative_total(db):
+    await levels_service.set_xp(db, GUILD, 1, levels_service.MAX_XP_AMOUNT)
+    user, _ = await levels_service.add_xp(db, GUILD, 1, 500)
+    assert user.xp == levels_service.MAX_XP_AMOUNT + 500
+
+
+async def test_touch_config_keeps_the_updater_without_creating_rows(db):
+    await levels_service.touch_config(db, GUILD, updated_by=7)  # 行が無いので何もしない
+    assert await levels_service.has_config(db, GUILD) is False
+
+    await levels_service.save_config(db, GUILD, enabled=True, updated_by=3)
+    await levels_service.touch_config(db, GUILD, updated_by=9)
+    config = await levels_service.get_config(db, GUILD)
+    assert config.updated_by == 9
+
+
 # --------------------------------------------------------------------------- #
 # 報酬ロールの設定
 # --------------------------------------------------------------------------- #
@@ -302,6 +368,53 @@ async def test_reward_roles_are_upserted_and_removed(db):
 
     with pytest.raises(ValueError):
         await levels_service.set_reward(db, GUILD, 0, 9004)
+
+
+async def test_flush_queues_rewards_only_for_configured_levels(db):
+    await levels_service.save_config(db, GUILD, enabled=True)
+    await levels_service.set_reward(db, GUILD, 1, 9001)
+    buffer = levels_service.XPBuffer()
+    buffer.add(GUILD, 1, 150)  # Lv1 に到達（報酬あり）
+    buffer.add(GUILD, 2, 2000)  # Lv7 まで進むが、報酬は Lv1 だけ
+    await levels_service.flush(db, buffer)
+
+    rows = await levels_service.pending_rewards(db, GUILD)
+    # 2 も Lv1 を通過しているので、Lv1 の報酬は両方に作られる（Lv2 以降には報酬が無い）。
+    assert [(row.user_id, row.level, row.role_id) for row in rows] == [(1, 1, 9001), (2, 1, 9001)]
+    assert await levels_service.pending_reward_guilds(db) == [GUILD]
+
+    assert await levels_service.finish_pending_reward(db, GUILD, 1, 1) is True
+    assert await levels_service.finish_pending_reward(db, GUILD, 2, 1) is True
+    assert await levels_service.pending_rewards(db, GUILD) == []
+
+
+async def test_pending_rewards_are_dropped_when_the_reward_is_removed(db):
+    await levels_service.save_config(db, GUILD, enabled=True)
+    await levels_service.set_reward(db, GUILD, 1, 9001)
+    buffer = levels_service.XPBuffer()
+    buffer.add(GUILD, 1, 150)
+    await levels_service.flush(db, buffer)
+
+    await levels_service.remove_reward(db, GUILD, 1)
+    assert await levels_service.pending_rewards(db, GUILD) == []
+    assert await levels_service.cleanup_pending_rewards(db, GUILD) == 1
+
+
+async def test_pending_reward_attempts_stop_at_the_limit(db):
+    await levels_service.save_config(db, GUILD, enabled=True)
+    await levels_service.set_reward(db, GUILD, 1, 9001)
+    buffer = levels_service.XPBuffer()
+    buffer.add(GUILD, 1, 150)
+    await levels_service.flush(db, buffer)
+
+    for attempt in range(1, levels_service.MAX_REWARD_ATTEMPTS):
+        attempts, dropped = await levels_service.fail_pending_reward(db, GUILD, 1, 1)
+        assert attempts == attempt
+        assert dropped is False
+    attempts, dropped = await levels_service.fail_pending_reward(db, GUILD, 1, 1)
+    assert attempts == levels_service.MAX_REWARD_ATTEMPTS
+    assert dropped is True
+    assert await levels_service.pending_rewards(db, GUILD) == []
 
 
 # --------------------------------------------------------------------------- #
@@ -511,20 +624,30 @@ async def test_flush_loop_body_grants_rewards_and_skips_unsafe_roles(bot, db):
     member = SimpleNamespace(
         id=1, roles=[], add_roles=AsyncMock(side_effect=lambda role, reason=None: granted.append(role.id))
     )
+    dangerous_role = SimpleNamespace(
+        id=9001,
+        name="admin",
+        position=1,
+        color=SimpleNamespace(value=0),
+        permissions=SimpleNamespace(value=role_validation.ADMINISTRATOR),
+        managed=False,
+        is_default=lambda: False,
+    )
     guild = SimpleNamespace(
         id=GUILD,
         name="テスト",
         me=None,
+        member_count=2,
+        default_role=SimpleNamespace(permissions=SimpleNamespace(view_channel=True)),
+        channels=[],
+        roles=[dangerous_role],
         get_member=lambda user_id: member,
         fetch_member=AsyncMock(return_value=member),
         get_role=lambda role_id: None,
         get_channel=lambda channel_id: None,
+        get_thread=lambda channel_id: None,
     )
     cog.bot.get_guild = lambda guild_id: guild
-    cog._snapshots[GUILD] = (
-        _snapshot([_role(9001, permissions=role_validation.ADMINISTRATOR, name="admin")]),
-        10**9,
-    )
 
     await asyncio.wait_for(cog._flush(), timeout=5)
 
@@ -532,6 +655,51 @@ async def test_flush_loop_body_grants_rewards_and_skips_unsafe_roles(bot, db):
     user = await levels_service.get_user(db, GUILD, 1)
     assert user.level == 1
     assert cog.buffer.size() == 0
+
+
+async def test_pending_rewards_are_granted_and_removed(bot, db):
+    """レベルアップで作られた付与待ちは、安全なロールなら付与して待ち行列から消える。"""
+    cog = _cog(bot)
+    await levels_service.save_config(db, GUILD, enabled=True)
+    await levels_service.set_reward(db, GUILD, 2, 9002)
+    buffer = levels_service.XPBuffer()
+    buffer.add(GUILD, 1, 260)  # Lv2
+    await levels_service.flush(db, buffer)
+    assert len(await levels_service.pending_rewards(db, GUILD)) == 1
+
+    safe_role = SimpleNamespace(
+        id=9002,
+        name="Lv2",
+        position=1,
+        color=SimpleNamespace(value=0),
+        permissions=SimpleNamespace(value=0),
+        managed=False,
+        is_default=lambda: False,
+    )
+    granted: list[int] = []
+    member = SimpleNamespace(
+        id=1, roles=[], add_roles=AsyncMock(side_effect=lambda role, reason=None: granted.append(role.id))
+    )
+    guild = SimpleNamespace(
+        id=GUILD,
+        name="テスト",
+        me=SimpleNamespace(top_role=SimpleNamespace(position=5), guild_permissions=SimpleNamespace(value=0)),
+        member_count=2,
+        default_role=SimpleNamespace(permissions=SimpleNamespace(view_channel=True)),
+        channels=[],
+        roles=[safe_role],
+        get_member=lambda user_id: member,
+        fetch_member=AsyncMock(return_value=member),
+        get_role=lambda role_id: safe_role if role_id == 9002 else None,
+        get_channel=lambda channel_id: None,
+        get_thread=lambda channel_id: None,
+    )
+
+    problems = await cog._process_pending_rewards(guild)
+
+    assert problems == []
+    assert granted == [9002]
+    assert await levels_service.pending_rewards(db, GUILD) == []
 
 
 # --------------------------------------------------------------------------- #
@@ -565,7 +733,7 @@ async def test_migration_from_v12_adds_level_tables(tmp_path, monkeypatch):
         )
         tables = {row["name"] for row in await cursor.fetchall()}
         await cursor.close()
-        assert tables == {"level_config", "level_users", "level_rewards"}
+        assert tables == {"level_config", "level_users", "level_rewards", "level_pending_rewards"}
         # 既存のギルド設定は移行で消えない
         cursor = await upgraded.conn.execute("SELECT preset, log_channel_id FROM guild_settings WHERE guild_id = 7")
         row = await cursor.fetchone()

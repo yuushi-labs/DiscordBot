@@ -16,6 +16,7 @@ from __future__ import annotations
 import json
 import logging
 import math
+import random
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -44,8 +45,12 @@ MAX_BUFFERED_USERS = 10000
 FLUSH_INTERVAL_SECONDS = 20
 # ランキングの 1 ページあたりの件数。
 LEADERBOARD_PAGE_SIZE = 10
-# 管理者が 1 回で設定できる XP の上限。
+# 管理者が 1 回で設定できる XP の上限（入力の検証用）。
 MAX_XP_AMOUNT = 1_000_000
+# DB に持てる累計 XP の上限（レベル上限を遥かに超える値。加算で切り詰めないための保険）。
+MAX_STORED_XP = 10**9
+# 報酬ロールの付与を一時的な失敗（権限不足・メンバー取得失敗）で諦めるまでの回数。
+MAX_REWARD_ATTEMPTS = 5
 
 
 @dataclass(slots=True)
@@ -116,6 +121,17 @@ class RewardRole:
     role_id: int
     created_at: str | None = None
     created_by: int | None = None
+
+
+@dataclass(slots=True)
+class PendingReward:
+    """まだ付与していない報酬ロール（レベルアップで作られ、付与できたら消す）。"""
+
+    guild_id: int
+    user_id: int
+    level: int
+    role_id: int
+    attempts: int = 0
 
 
 @dataclass(slots=True)
@@ -219,6 +235,88 @@ def validate_xp_amount(value: Any) -> int:
     if not 0 <= number <= MAX_XP_AMOUNT:
         raise ValueError(f"XP は 0〜{MAX_XP_AMOUNT:,} の整数で指定してください。")
     return number
+
+
+def should_award_xp(
+    config: LevelConfig,
+    *,
+    channel_id: int | None,
+    parent_channel_id: int | None = None,
+    is_bot: bool = False,
+    is_webhook: bool = False,
+    is_system: bool = False,
+    is_command: bool = False,
+) -> bool:
+    """そのメッセージに XP を付与してよいかを判定する（純粋関数）。
+
+    Cog は Discord の値を真偽値・ID に直して渡す。OFF のギルド・Bot / Webhook /
+    システムメッセージ・Bot コマンド・除外チャンネル（スレッドは親チャンネル）は
+    付与しない。クールダウンは `CooldownTracker` で別に判定する。
+    """
+    if not config.enabled:
+        return False
+    if is_bot or is_webhook or is_system or is_command:
+        return False
+    excluded = config.excluded_channel_set
+    if not excluded:
+        return True
+    if channel_id is not None and channel_id in excluded:
+        return False
+    return not (parent_channel_id is not None and parent_channel_id in excluded)
+
+
+def roll_xp(config: LevelConfig, rng: Any | None = None) -> int:
+    """1 メッセージ分の XP を設定範囲から選ぶ（`rng` を渡すとテストできる）。"""
+    generator = rng or random
+    low = max(MIN_XP_PER_MESSAGE, min(int(config.xp_min), int(config.xp_max)))
+    high = max(low, min(int(config.xp_max), MAX_XP_PER_MESSAGE))
+    return int(generator.randint(low, high))
+
+
+class CooldownTracker:
+    """ギルド・ユーザーごとの最終加算時刻をメモリで持ち、クールダウンを判定する。
+
+    メッセージごとに DB を読まないためプロセス内の記録で足りる（再起動で消えても、
+    次の 1 通が加算されるだけ）。`now` は単調増加の秒（`time.monotonic()`）を渡す。
+    """
+
+    __slots__ = ("_last",)
+
+    def __init__(self) -> None:
+        self._last: dict[tuple[int, int], float] = {}
+
+    def allow(
+        self,
+        guild_id: int,
+        user_id: int,
+        *,
+        cooldown_seconds: int,
+        now: float,
+    ) -> bool:
+        """クールダウンが明けていれば記録を更新して `True`。"""
+        key = (guild_id, user_id)
+        last = self._last.get(key)
+        if last is not None and now - last < max(0, int(cooldown_seconds)):
+            return False
+        self._last[key] = now
+        return True
+
+    def clear_guild(self, guild_id: int) -> int:
+        keys = [key for key in self._last if key[0] == guild_id]
+        for key in keys:
+            del self._last[key]
+        return len(keys)
+
+    def prune(self, *, now: float, retention_seconds: float) -> int:
+        """古い記録を捨てる（無制限にメモリを持たない）。戻り値は捨てた件数。"""
+        cutoff = now - retention_seconds
+        stale = [key for key, stamp in self._last.items() if stamp < cutoff]
+        for key in stale:
+            del self._last[key]
+        return len(stale)
+
+    def __len__(self) -> int:
+        return len(self._last)
 
 
 def validate_level(value: Any) -> int:
@@ -557,7 +655,8 @@ class XPBuffer:
             else:
                 entry.xp += value.xp
                 entry.messages += value.messages
-                if value.channel_id is not None:
+                # 既存側に新しい通知先があれば、復元値の古い値で上書きしない。
+                if entry.channel_id is None and value.channel_id is not None:
                     entry.channel_id = value.channel_id
 
 
@@ -570,6 +669,8 @@ async def flush(db: Database, buffer: XPBuffer) -> list[LevelUp]:
     - 書き込みは 1 つのトランザクションで行う。
     - 同じトランザクション内で各ギルドの**最新の設定**を読み、OFF（または行が無い）
       ギルドの分は書き込まずに捨てる（OFF のギルドに DB 行を作らない）。
+    - レベルアップした分の報酬ロールは同じトランザクションで `level_pending_rewards` に残し、
+      付与が終わるまで再開できるようにする（シャットダウンで取りこぼさない）。
     - 失敗したら取り出した分をバッファへ戻して例外を投げる（加算を取りこぼさない）。
     """
     drained = buffer.drain()
@@ -614,6 +715,15 @@ async def flush(db: Database, buffer: XPBuffer) -> list[LevelUp]:
                     (guild_id, user_id, new_xp, new_level, new_messages, _iso(_now())),
                 )
                 if new_level > old_level:
+                    # 付与する報酬は同じトランザクションで「付与待ち」に残す（シャットダウンでも失わない）。
+                    await _enqueue_rewards(
+                        conn,
+                        guild_id,
+                        user_id,
+                        from_level=old_level + 1,
+                        to_level=new_level,
+                        now=_iso(_now()),
+                    )
                     level_ups.append(
                         LevelUp(
                             guild_id=guild_id,
@@ -659,8 +769,20 @@ async def count_users(db: Database, guild_id: int) -> int:
     return int(row["n"]) if row is not None else 0
 
 
-async def rank_position(db: Database, guild_id: int, xp: int) -> int:
-    """その XP の順位（1 始まり）。同点は同順位として扱う。"""
+async def rank_position(
+    db: Database,
+    guild_id: int,
+    xp: int,
+    *,
+    pending: Mapping[int, int] | None = None,
+    exclude_user_id: int | None = None,
+) -> int:
+    """その XP の順位（1 始まり）。同点は同順位として扱う。
+
+    未確定 XP（`pending`）も他の利用者の合計に足して比較する。`exclude_user_id` には
+    順位を調べる本人を渡す（本人の未確定分は `xp` に含めて呼び出しているため、
+    二重に数えない）。
+    """
     if xp <= 0:
         return 0
     cursor = await db.conn.execute(
@@ -668,7 +790,15 @@ async def rank_position(db: Database, guild_id: int, xp: int) -> int:
     )
     row = await cursor.fetchone()
     await cursor.close()
-    return int(row["n"]) + 1 if row is not None else 1
+    count = int(row["n"]) if row is not None else 0
+    for user_id, extra in (pending or {}).items():
+        if extra <= 0 or user_id == exclude_user_id:
+            continue
+        stored = await get_user(db, guild_id, user_id)
+        # 保存済みが自分より上なら上で数えられている。未確定分ではじめて追い越した分だけ足す。
+        if stored.xp <= xp < stored.xp + extra:
+            count += 1
+    return count + 1
 
 
 async def leaderboard(
@@ -703,16 +833,19 @@ async def leaderboard(
             level=int(row["level"]),
             messages=int(row["messages"]),
         )
+    pending_only = 0
     for user_id, xp in extra.items():
         entry = merged.get(user_id)
         if entry is None:
             entry = await get_user(db, guild_id, user_id)
+            if entry.updated_at is None:
+                # DB に行がまだ無い（未フラッシュだけの）利用者。総人数に含める。
+                pending_only += 1
             merged[user_id] = entry
         entry.xp += xp
         entry.level = level_for_xp(entry.xp)
     ordered = sorted(merged.values(), key=lambda item: (-item.xp, item.user_id))
-    total = await count_users(db, guild_id)
-    total = max(total, len(ordered))
+    total = await count_users(db, guild_id) + pending_only
     pages = max(1, (total + per_page - 1) // per_page)
     start = (page - 1) * per_page
     window = ordered[start : start + per_page]
@@ -733,8 +866,14 @@ async def set_xp(
     *,
     messages: int | None = None,
 ) -> tuple[LevelUser, int]:
-    """管理者向け: XP を指定値に置き換える。戻り値は（新しい記録, 変更前のレベル）。"""
-    amount = validate_xp_amount(xp)
+    """管理者向け: XP を指定値に置き換える。戻り値は（新しい記録, 変更前のレベル）。
+
+    累計 XP の上限は `MAX_STORED_XP`（レベル上限を遥かに超える値）で、通常のメッセージで
+    増えた累計を切り詰めない。管理者の入力値（`MAX_XP_AMOUNT` 以下）の検証は呼び出し側で行う。
+    """
+    amount = int(xp)
+    if amount < 0 or amount > MAX_STORED_XP:
+        raise ValueError("XP は 0 以上の整数で指定してください。")
     async with db.transaction() as conn:
         cursor = await conn.execute(
             "SELECT xp, level, messages FROM level_users WHERE guild_id = ? AND user_id = ?", (guild_id, user_id)
@@ -757,6 +896,10 @@ async def set_xp(
             """,
             (guild_id, user_id, amount, new_level, new_messages, _iso(_now())),
         )
+        if new_level > old_level:
+            await _enqueue_rewards(
+                conn, guild_id, user_id, from_level=old_level + 1, to_level=new_level, now=_iso(_now())
+            )
     return (
         LevelUser(
             guild_id=guild_id,
@@ -783,7 +926,7 @@ async def add_xp(db: Database, guild_id: int, user_id: int, amount: int) -> tupl
         old_xp = int(row["xp"]) if row is not None else 0
         old_level = int(row["level"]) if row is not None else 0
         old_messages = int(row["messages"]) if row is not None else 0
-        new_xp = max(0, min(old_xp + delta, MAX_XP_AMOUNT))
+        new_xp = max(0, min(old_xp + delta, MAX_STORED_XP))
         new_level = level_for_xp(new_xp)
         await conn.execute(
             """
@@ -797,6 +940,10 @@ async def add_xp(db: Database, guild_id: int, user_id: int, amount: int) -> tupl
             """,
             (guild_id, user_id, new_xp, new_level, old_messages, _iso(_now())),
         )
+        if new_level > old_level:
+            await _enqueue_rewards(
+                conn, guild_id, user_id, from_level=old_level + 1, to_level=new_level, now=_iso(_now())
+            )
     return (
         LevelUser(guild_id=guild_id, user_id=user_id, xp=new_xp, level=new_level, messages=old_messages),
         old_level,
@@ -914,6 +1061,18 @@ async def remove_reward(db: Database, guild_id: int, level: int) -> bool:
     return bool(deleted and deleted > 0)
 
 
+async def touch_config(db: Database, guild_id: int, *, updated_by: int | None) -> None:
+    """設定以外の管理操作（報酬ロール・XP 編集・リセット）でも更新者・更新日時を残す。
+
+    設定行が無いギルドでは何もしない（OFF のギルドに行を作らない）。
+    """
+    async with db.transaction() as conn:
+        await conn.execute(
+            "UPDATE level_config SET updated_at = ?, updated_by = ? WHERE guild_id = ?",
+            (_iso(_now()), _safe_id(updated_by), guild_id),
+        )
+
+
 async def count_rewards(db: Database, guild_id: int) -> int:
     cursor = await db.conn.execute("SELECT COUNT(*) AS n FROM level_rewards WHERE guild_id = ?", (guild_id,))
     row = await cursor.fetchone()
@@ -921,9 +1080,142 @@ async def count_rewards(db: Database, guild_id: int) -> int:
     return int(row["n"]) if row is not None else 0
 
 
+# --------------------------------------------------------------------------- #
+# 報酬ロールの付与待ち（シャットダウンで取りこぼさない）
+# --------------------------------------------------------------------------- #
+async def _enqueue_rewards(
+    conn: Any,
+    guild_id: int,
+    user_id: int,
+    *,
+    from_level: int,
+    to_level: int,
+    now: str,
+) -> int:
+    """到達したレベルのうち、報酬が設定されているものを付与待ちにする（トランザクション内用）。"""
+    if to_level < from_level:
+        return 0
+    cursor = await conn.execute(
+        """
+        INSERT OR IGNORE INTO level_pending_rewards (guild_id, user_id, level, created_at)
+        SELECT ?, ?, level, ? FROM level_rewards
+        WHERE guild_id = ? AND level BETWEEN ? AND ?
+        """,
+        (guild_id, user_id, now, guild_id, int(from_level), int(to_level)),
+    )
+    inserted = max(cursor.rowcount, 0)
+    await cursor.close()
+    return inserted
+
+
+async def pending_rewards(db: Database, guild_id: int) -> list[PendingReward]:
+    """付与待ちの報酬（報酬が削除された行は対象外。`cleanup_pending_rewards()` で掃除）。"""
+    cursor = await db.conn.execute(
+        """
+        SELECT p.guild_id, p.user_id, p.level, p.attempts, r.role_id
+        FROM level_pending_rewards AS p
+        JOIN level_rewards AS r ON r.guild_id = p.guild_id AND r.level = p.level
+        WHERE p.guild_id = ?
+        ORDER BY p.level ASC, p.user_id ASC
+        """,
+        (guild_id,),
+    )
+    rows = await cursor.fetchall()
+    await cursor.close()
+    return [
+        PendingReward(
+            guild_id=int(row["guild_id"]),
+            user_id=int(row["user_id"]),
+            level=int(row["level"]),
+            role_id=int(row["role_id"]),
+            attempts=int(row["attempts"]),
+        )
+        for row in rows
+    ]
+
+
+async def finish_pending_reward(db: Database, guild_id: int, user_id: int, level: int) -> bool:
+    """付与待ちを完了（または確定した不適格）として削除する。"""
+    async with db.transaction() as conn:
+        cursor = await conn.execute(
+            "DELETE FROM level_pending_rewards WHERE guild_id = ? AND user_id = ? AND level = ?",
+            (guild_id, user_id, int(level)),
+        )
+        deleted = max(cursor.rowcount, 0)
+        await cursor.close()
+    return deleted > 0
+
+
+async def fail_pending_reward(
+    db: Database,
+    guild_id: int,
+    user_id: int,
+    level: int,
+    *,
+    max_attempts: int = MAX_REWARD_ATTEMPTS,
+) -> tuple[int, bool]:
+    """一時的な失敗を数える。上限に達したら諦めて削除する。
+
+    戻り値は（試行回数, 削除したか）。権限不足などが続くたびに永久に再試行しない。
+    """
+    async with db.transaction() as conn:
+        await conn.execute(
+            """
+            UPDATE level_pending_rewards SET attempts = attempts + 1, last_attempt_at = ?
+            WHERE guild_id = ? AND user_id = ? AND level = ?
+            """,
+            (_iso(_now()), guild_id, user_id, int(level)),
+        )
+        cursor = await conn.execute(
+            "SELECT attempts FROM level_pending_rewards WHERE guild_id = ? AND user_id = ? AND level = ?",
+            (guild_id, user_id, int(level)),
+        )
+        row = await cursor.fetchone()
+        await cursor.close()
+        attempts = int(row["attempts"]) if row is not None else 0
+        dropped = False
+        if attempts >= max(1, int(max_attempts)):
+            cursor = await conn.execute(
+                "DELETE FROM level_pending_rewards WHERE guild_id = ? AND user_id = ? AND level = ?",
+                (guild_id, user_id, int(level)),
+            )
+            dropped = max(cursor.rowcount, 0) > 0
+            await cursor.close()
+    return attempts, dropped
+
+
+async def cleanup_pending_rewards(db: Database, guild_id: int) -> int:
+    """報酬が削除された付与待ちの行を消す（孤児を残さない）。"""
+    async with db.transaction() as conn:
+        cursor = await conn.execute(
+            """
+            DELETE FROM level_pending_rewards
+            WHERE guild_id = ? AND NOT EXISTS (
+                SELECT 1 FROM level_rewards
+                WHERE level_rewards.guild_id = level_pending_rewards.guild_id
+                  AND level_rewards.level = level_pending_rewards.level
+            )
+            """,
+            (guild_id,),
+        )
+        deleted = max(cursor.rowcount, 0)
+        await cursor.close()
+    return deleted
+
+
+async def pending_reward_guilds(db: Database) -> list[int]:
+    """付与待ちが残っているギルド（アンロード・起動直後の再開用）。"""
+    cursor = await db.conn.execute("SELECT DISTINCT guild_id FROM level_pending_rewards")
+    rows = await cursor.fetchall()
+    await cursor.close()
+    return [int(row["guild_id"]) for row in rows]
+
+
 __all__ = [
     "MAX_EXCLUDED_CHANNELS",
     "MAX_LEVEL",
+    "MAX_REWARD_ATTEMPTS",
+    "MAX_STORED_XP",
     "MAX_XP_AMOUNT",
     "DEFAULT_COOLDOWN_SECONDS",
     "DEFAULT_XP_MAX",
@@ -934,12 +1226,17 @@ __all__ = [
     "LevelUp",
     "LevelUser",
     "LeaderboardEntry",
+    "PendingReward",
     "PendingXP",
     "RewardRole",
+    "CooldownTracker",
     "XPBuffer",
     "add_xp",
+    "cleanup_pending_rewards",
     "count_rewards",
     "count_users",
+    "fail_pending_reward",
+    "finish_pending_reward",
     "flush",
     "get_config",
     "get_user",
@@ -947,15 +1244,20 @@ __all__ = [
     "leaderboard",
     "level_for_xp",
     "level_progress",
+    "pending_reward_guilds",
+    "pending_rewards",
     "rank_position",
     "remove_reward",
     "reset_guild",
     "reset_user",
     "rewards",
     "rewards_between",
+    "roll_xp",
     "save_config",
     "set_reward",
     "set_xp",
+    "should_award_xp",
+    "touch_config",
     "validate_cooldown",
     "validate_level",
     "validate_xp_amount",

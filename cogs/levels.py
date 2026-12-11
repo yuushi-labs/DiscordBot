@@ -19,8 +19,8 @@ Embed の組み立て・コマンドだけを持つ（SPEC 9.13）。
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
-import random
 import time
 from typing import TYPE_CHECKING, Any
 
@@ -50,7 +50,6 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 CONFIG_TTL_SECONDS = 30
-SNAPSHOT_TTL_SECONDS = 60
 # クールダウンの記録が無制限に残らないよう、この時間を過ぎた行を捨てる。
 COOLDOWN_RETENTION_SECONDS = 3600
 RESET_KIND = "levels_reset"
@@ -101,10 +100,12 @@ class LevelsResetView(discord.ui.View):
                 embed=error_embed("操作できません", "このサーバー内でだけ実行できます。"), ephemeral=True
             )
             return
+        # 権限検証の後、状態の確保（DB）より先に応答を保留する（3 秒ルール）。
+        await interaction.response.defer()
         db = interaction.client.db  # type: ignore[attr-defined]
         state = await view_state.claim(db, interaction.message.id, RESET_KIND)
         if state is None:
-            await interaction.response.send_message(
+            await interaction.followup.send(
                 embed=error_embed(
                     "この確認はすでに処理されています",
                     "二重にリセットしないため、もう一度 `/levels reset` からやり直してください。",
@@ -115,26 +116,26 @@ class LevelsResetView(discord.ui.View):
         raw_member_id = state.payload.get("member_id")
         member_id = int(raw_member_id) if raw_member_id is not None else None
         try:
-            if member_id is not None:
-                deleted = await levels_service.reset_user(db, interaction.guild.id, member_id)
-                self.cog.buffer.clear_user(interaction.guild.id, member_id)
-                detail = f"<@{member_id}> の XP を削除しました。" if deleted else "記録が無いため削除していません。"
-            else:
-                deleted_count = await levels_service.reset_guild(db, interaction.guild.id)
-                self.cog.buffer.clear_guild(interaction.guild.id)
-                detail = f"サーバー全員の XP を削除しました（{deleted_count} 人）。"
+            deleted, detail = await self.cog.reset_levels(interaction.guild.id, member_id)
         except Exception:
             logger.exception("XP のリセットに失敗しました guild=%s", interaction.guild.id)
             await view_state.release_claim(db, interaction.message.id, token=state.payload.get("claim_token"))
-            await interaction.response.send_message(
+            await interaction.followup.send(
                 embed=error_embed(
                     "リセットできませんでした", "時間をおいて、もう一度 `/levels reset` から実行してください。"
                 ),
                 ephemeral=True,
             )
             return
-        self.cog.forget_config(interaction.guild.id)
-        await interaction.response.edit_message(
+        await self.cog.record_admin_action(
+            interaction.guild.id,
+            actor_id=interaction.user.id,
+            actor_name=str(interaction.user),
+            summary=detail,
+            target_id=member_id,
+            detail={"deleted": deleted},
+        )
+        await interaction.edit_original_response(
             embed=success_embed("🧹 XP をリセットしました", detail),
             view=None,
         )
@@ -145,14 +146,13 @@ class LevelsResetView(discord.ui.View):
             return
         if interaction.guild is None or interaction.message is None:
             return
+        await interaction.response.defer()
         db = interaction.client.db  # type: ignore[attr-defined]
         state = await view_state.claim(db, interaction.message.id, RESET_KIND, status=view_state.STATUS_CANCELED)
         if state is None:
-            await interaction.response.send_message(
-                embed=error_embed("この確認はすでに処理されています"), ephemeral=True
-            )
+            await interaction.followup.send(embed=error_embed("この確認はすでに処理されています"), ephemeral=True)
             return
-        await interaction.response.edit_message(
+        await interaction.edit_original_response(
             embed=info_embed("リセットを中止しました", "XP は変更していません。"), view=None
         )
 
@@ -164,12 +164,11 @@ class Levels(commands.Cog):
         self.bot = bot
         # 未確定 XP（メッセージごとに DB へ書かず、ここからまとめて書き込む）。
         self.buffer = levels_service.XPBuffer()
-        # クールダウン（ギルド・ユーザーごとの最終加算時刻）。
-        self._cooldowns: dict[tuple[int, int], float] = {}
-        # 設定・スナップショットの短いキャッシュ（毎メッセージの DB 読み取りを避ける）。
+        # クールダウン（ギルド・ユーザーごとの最終加算時刻。判定はサービス側）。
+        self.cooldowns = levels_service.CooldownTracker()
+        # 設定の短いキャッシュ（毎メッセージの DB 読み取りを避ける）。
         self._config_cache: dict[int, tuple[levels_service.LevelConfig, float]] = {}
-        self._snapshots: dict[int, tuple[dict[str, Any], float]] = {}
-        # 設定変更とフラッシュを同じロックで直列化する（OFF と書き込みの競合を防ぐ）。
+        # 書き込みと設定変更・管理操作を同じロックで直列化する（OFF やリセットとの競合を防ぐ）。
         self._flush_lock = asyncio.Lock()
 
     # -- ライフサイクル -------------------------------------------------------
@@ -193,7 +192,6 @@ class Levels(commands.Cog):
     # -- キャッシュ -----------------------------------------------------------
     def forget_config(self, guild_id: int) -> None:
         self._config_cache.pop(guild_id, None)
-        self._snapshots.pop(guild_id, None)
 
     async def _config_for(self, guild_id: int, *, fresh: bool = False) -> levels_service.LevelConfig:
         now = time.monotonic()
@@ -205,18 +203,9 @@ class Levels(commands.Cog):
         self._config_cache[guild_id] = (config, now + CONFIG_TTL_SECONDS)
         return config
 
-    def _snapshot_for(self, guild: discord.Guild) -> dict[str, Any]:
-        now = time.monotonic()
-        cached = self._snapshots.get(guild.id)
-        if cached is not None and cached[1] > now:
-            return cached[0]
-        snapshot = guild_validation_snapshot(guild)
-        self._snapshots[guild.id] = (snapshot, now + SNAPSHOT_TTL_SECONDS)
-        return snapshot
-
     # -- XP の加算 -----------------------------------------------------------
     def _is_command_message(self, message: discord.Message) -> bool:
-        """Bot のコマンド（`.!`・メンション起動）で始まる投稿は XP の対象外。"""
+        """Bot のコマンド（`.!`・メンション起動）で始まる投稿か（XP の対象外）。"""
         content = (message.content or "").lstrip()
         if not content:
             return False
@@ -226,60 +215,51 @@ class Levels(commands.Cog):
             prefixes.extend((f"<@{user.id}>", f"<@!{user.id}>"))
         return content.startswith(tuple(prefixes))
 
-    @staticmethod
-    def _channel_excluded(config: levels_service.LevelConfig, channel: Any) -> bool:
-        """除外チャンネル（スレッドは親チャンネルの設定にも従う）か。"""
-        excluded = config.excluded_channel_set
-        if not excluded:
-            return False
-        channel_id = getattr(channel, "id", None)
-        if channel_id in excluded:
-            return True
-        parent_id = getattr(channel, "parent_id", None)
-        return parent_id is not None and parent_id in excluded
-
     @commands.Cog.listener()
     async def on_message(self, message: discord.Message) -> None:
-        if message.guild is None or message.author.bot or message.webhook_id:
-            return
-        if message.is_system():
-            return
-        if self._is_command_message(message):
+        if message.guild is None:
             return
         try:
             config = await self._config_for(message.guild.id)
         except Exception:
             logger.exception("レベル設定を読めませんでした（guild=%s）", message.guild.id)
             return
-        # OFF・設定行なしのギルドではバッファにも DB にも何も書かない。
-        if not config.enabled:
-            return
-        if self._channel_excluded(config, message.channel):
-            return
-        key = (message.guild.id, message.author.id)
-        now = time.monotonic()
-        last = self._cooldowns.get(key)
-        if last is not None and now - last < config.cooldown_seconds:
-            return
-        self._cooldowns[key] = now
         channel_id = getattr(message.channel, "id", None)
+        parent_id = getattr(message.channel, "parent_id", None)
+        # 判定はサービス側（`should_award_xp`）に置き、Discord の値だけをフラグ・ID に直して渡す。
+        if not levels_service.should_award_xp(
+            config,
+            channel_id=channel_id,
+            parent_channel_id=parent_id,
+            is_bot=bool(message.author.bot),
+            is_webhook=bool(message.webhook_id),
+            is_system=bool(message.is_system()),
+            is_command=self._is_command_message(message),
+        ):
+            return
+        if not self.cooldowns.allow(
+            message.guild.id,
+            message.author.id,
+            cooldown_seconds=config.cooldown_seconds,
+            now=time.monotonic(),
+        ):
+            return
         self.buffer.add(
             message.guild.id,
             message.author.id,
-            random.randint(config.xp_min, config.xp_max),
+            levels_service.roll_xp(config),
             channel_id=channel_id,
         )
 
     def _prune_cooldowns(self) -> None:
-        cutoff = time.monotonic() - COOLDOWN_RETENTION_SECONDS
-        stale = [key for key, stamp in self._cooldowns.items() if stamp < cutoff]
-        for key in stale:
-            del self._cooldowns[key]
+        self.cooldowns.prune(now=time.monotonic(), retention_seconds=COOLDOWN_RETENTION_SECONDS)
 
     # -- バッファの書き込みとレベルアップ ------------------------------------
     @tasks.loop(seconds=levels_service.FLUSH_INTERVAL_SECONDS)
     async def flush_loop(self) -> None:
         await self._flush()
+        # 前回の終了時に残った報酬付与（level_pending_rewards）を再開する。
+        await self._resume_pending_rewards()
         self._prune_cooldowns()
 
     @flush_loop.before_loop
@@ -288,8 +268,16 @@ class Levels(commands.Cog):
 
     async def _flush(self, *, announce: bool = True) -> None:
         async with self._flush_lock:
+            # 書き込みを `shield` で包み、Cog のアンロードでタスクをキャンセルされても
+            # commit の前後でロールバック→復元（二重加算）が起きないようにする。
+            write_task = asyncio.create_task(levels_service.flush(self.bot.db, self.buffer))
             try:
-                level_ups = await levels_service.flush(self.bot.db, self.buffer)
+                level_ups = await asyncio.shield(write_task)
+            except asyncio.CancelledError:
+                # 進行中の書き込みは最後まで待つ（結果は使わない）。
+                with contextlib.suppress(BaseException):
+                    await write_task
+                raise
             except Exception:
                 logger.exception("XP バッファの書き込みに失敗しました（次の周期で再試行します）")
                 return
@@ -297,11 +285,15 @@ class Levels(commands.Cog):
             await self._announce_level_ups(level_ups)
 
     async def _announce_level_ups(self, events: list[levels_service.LevelUp]) -> None:
+        # ギルド単位にまとめ、付与待ちの報酬を先に処理してから通知する。
+        guilds: dict[int, discord.Guild] = {}
         for event in events:
             guild = self.bot.get_guild(event.guild_id)
             if guild is None:
                 logger.warning("レベルアップしましたがギルドが見つかりません guild=%s", event.guild_id)
                 continue
+            guilds[event.guild_id] = guild
+        for guild in guilds.values():
             try:
                 config = await self._config_for(guild.id, fresh=True)
             except Exception:
@@ -309,16 +301,32 @@ class Levels(commands.Cog):
                 continue
             if not config.enabled:
                 continue
-            member = await self._resolve_member(guild, event.user_id, need=event.levels_gained > 0)
-            await self._grant_rewards(
-                guild,
-                event.user_id,
-                from_level=event.old_level + 1,
-                to_level=event.new_level,
-                member=member,
-            )
-            if config.notify_enabled:
+            await self._process_pending_rewards(guild)
+            if not config.notify_enabled:
+                continue
+            for event in (item for item in events if item.guild_id == guild.id):
+                member = await self._resolve_member(guild, event.user_id, need=False)
                 await self._notify_level_up(guild, config, event, member)
+
+    async def _resume_pending_rewards(self) -> None:
+        """`level_pending_rewards` に残っているギルドの付与を再開する（起動後・定期）。"""
+        try:
+            guild_ids = await levels_service.pending_reward_guilds(self.bot.db)
+        except Exception:
+            logger.exception("報酬の付与待ちを読めませんでした")
+            return
+        for guild_id in guild_ids:
+            guild = self.bot.get_guild(guild_id)
+            if guild is None:
+                continue
+            try:
+                config = await self._config_for(guild_id, fresh=True)
+            except Exception:
+                logger.exception("レベル設定を読めませんでした（guild=%s）", guild_id)
+                continue
+            if not config.enabled:
+                continue
+            await self._process_pending_rewards(guild)
 
     async def _resolve_member(self, guild: discord.Guild, user_id: int, *, need: bool) -> discord.Member | None:
         member = guild.get_member(user_id)
@@ -329,58 +337,67 @@ class Levels(commands.Cog):
         except (discord.NotFound, discord.Forbidden, discord.HTTPException):
             return None
 
-    async def _grant_rewards(
-        self,
-        guild: discord.Guild,
-        user_id: int,
-        *,
-        from_level: int,
-        to_level: int,
-        member: discord.Member | None,
-    ) -> list[str]:
-        """到達したレベルの報酬ロールを、付与のたびに再検証して付与する。
+    async def _process_pending_rewards(self, guild: discord.Guild, *, user_id: int | None = None) -> list[str]:
+        """`level_pending_rewards` の報酬ロールを、付与のたびに再検証して付与する。
 
+        付与・確定した不適格・付与済みは待ち行列から消す。メンバー不在や権限不足などの
+        一時的な失敗は残し（上限 `MAX_REWARD_ATTEMPTS` 回まで）、次の周期で再試行する。
         戻り値は付与できなかった理由の一覧（コマンドの結果表示に使う）。
         """
         try:
-            rewards = await levels_service.rewards_between(
-                self.bot.db, guild.id, from_level=from_level, to_level=to_level
-            )
+            rows = await levels_service.pending_rewards(self.bot.db, guild.id)
+            if not rows:
+                await levels_service.cleanup_pending_rewards(self.bot.db, guild.id)
+                return []
         except Exception:
-            logger.exception("報酬ロールを読めませんでした guild=%s", guild.id)
-            return ["報酬ロールの設定を読み込めませんでした。"]
-        if not rewards:
+            logger.exception("報酬の付与待ちを読めませんでした guild=%s", guild.id)
+            return ["報酬ロールの付与待ちを読み込めませんでした。"]
+        if user_id is not None:
+            rows = [row for row in rows if row.user_id == user_id]
+        if not rows:
             return []
-        if member is None:
-            reason = "対象メンバーがサーバーにいないため付与できませんでした。"
-            for reward in rewards:
-                await self._record_reward_skipped(guild, user_id, reward, reason)
-            return [reason]
         settings = await get_settings(self.bot.db, guild.id)
         reserved = _reserved_roles(settings)
-        snapshot = self._snapshot_for(guild)
+        # 付与の直前の最新のロール・チャンネル情報で検証する（キャッシュを使わない）。
+        snapshot = guild_validation_snapshot(guild)
         problems: list[str] = []
-        for reward in rewards:
-            problem = role_validation.reward_role_problem(snapshot, reward.role_id, reserved_role_ids=reserved)
-            role = guild.get_role(reward.role_id)
+        for row in rows:
+            reward = levels_service.RewardRole(guild_id=guild.id, level=row.level, role_id=row.role_id)
+            role = guild.get_role(row.role_id)
+            problem = role_validation.reward_role_problem(snapshot, row.role_id, reserved_role_ids=reserved)
+            if problem is None and role is None:
+                problem = f"ロール `{row.role_id}` が見つかりません（削除された可能性があります）。"
             if problem is not None:
-                problems.append(f"Lv{reward.level}: {problem}")
-                await self._record_reward_skipped(guild, user_id, reward, problem)
+                # 確定した不適格は再試行しない（監査記録を残して待ち行列から消す）。
+                await levels_service.finish_pending_reward(self.bot.db, guild.id, row.user_id, row.level)
+                problems.append(f"Lv{row.level}: {problem}")
+                await self._record_reward_skipped(guild, row.user_id, reward, problem)
                 continue
-            if role is None:
-                reason = f"ロール `{reward.role_id}` が見つかりません（削除された可能性があります）。"
-                problems.append(f"Lv{reward.level}: {reason}")
-                await self._record_reward_skipped(guild, user_id, reward, reason)
+            member = await self._resolve_member(guild, row.user_id, need=True)
+            if member is None:
+                reason = "対象メンバーがサーバーにいないため付与できませんでした。"
+                problems.append(f"Lv{row.level}: {reason}")
+                await self._reward_retry_failed(guild, row, reason)
                 continue
             if role in member.roles:
+                await levels_service.finish_pending_reward(self.bot.db, guild.id, row.user_id, row.level)
                 continue
             try:
-                await member.add_roles(role, reason=f"レベルアップ報酬（Lv{reward.level}）")
+                await member.add_roles(role, reason=f"レベルアップ報酬（Lv{row.level}）")
             except (discord.Forbidden, discord.HTTPException):
                 reason = f"`{role.name}` を付与できませんでした（Bot の権限・ロールの位置を確認してください）。"
-                problems.append(f"Lv{reward.level}: {reason}")
-                await self._record_reward_skipped(guild, user_id, reward, reason)
+                problems.append(f"Lv{row.level}: {reason}")
+                await self._reward_retry_failed(guild, row, reason)
+                continue
+            await levels_service.finish_pending_reward(self.bot.db, guild.id, row.user_id, row.level)
         return problems
+
+    async def _reward_retry_failed(self, guild: discord.Guild, row: levels_service.PendingReward, reason: str) -> None:
+        """一時的な失敗を数え、上限に達したら諦めて監査記録を残す。"""
+        attempts, dropped = await levels_service.fail_pending_reward(self.bot.db, guild.id, row.user_id, row.level)
+        if dropped:
+            reward = levels_service.RewardRole(guild_id=guild.id, level=row.level, role_id=row.role_id)
+            await self._record_reward_skipped(guild, row.user_id, reward, f"{reason}（{attempts} 回試行して断念）")
 
     async def _record_reward_skipped(
         self,
@@ -439,7 +456,10 @@ class Levels(commands.Cog):
                 return
         else:
             fallback_id = event.channel_id
-            channel = guild.get_channel(fallback_id) if fallback_id else None
+            # 既定の通知先は、投稿されたチャンネル（スレッド内ならそのスレッド）を使う。
+            channel = None
+            if fallback_id is not None:
+                channel = guild.get_channel(fallback_id) or guild.get_thread(fallback_id)
             if channel is None:
                 logger.info("レベルアップ通知の送信先が見つかりません guild=%s channel=%s", guild.id, fallback_id)
                 return
@@ -589,6 +609,59 @@ class Levels(commands.Cog):
         except Exception:
             logger.exception("レベル設定の変更を監査記録に残せませんでした guild=%s", ctx.guild.id)
 
+    async def record_admin_action(
+        self,
+        guild_id: int,
+        *,
+        actor_id: int | None,
+        actor_name: str | None,
+        summary: str,
+        target_id: int | None = None,
+        detail: dict[str, Any] | None = None,
+    ) -> None:
+        """設定以外の管理操作（報酬ロール・XP 編集・リセット）を記録する。
+
+        `level_config.updated_by` / `updated_at` を更新し、詳細監査ログが ON のギルドでは
+        `level_admin_action` の監査イベント（対象・変更前後・実行者）も残す。
+        """
+        try:
+            await levels_service.touch_config(self.bot.db, guild_id, updated_by=actor_id)
+        except Exception:
+            logger.exception("レベルの管理操作の更新者を記録できませんでした guild=%s", guild_id)
+        self.forget_config(guild_id)
+        try:
+            config = await audit_service.get_config(self.bot.db, guild_id)
+            if not config.enabled:
+                return
+            await audit_service.record_event(
+                self.bot.db,
+                config,
+                audit_service.LogEvent(
+                    event_type="level_admin_action",
+                    actor_id=actor_id,
+                    actor_name=actor_name,
+                    target_id=target_id,
+                    detail={"summary": summary, **(detail or {})},
+                ),
+            )
+        except Exception:
+            logger.exception("レベルの管理操作を監査記録に残せませんでした guild=%s", guild_id)
+
+    async def reset_levels(self, guild_id: int, member_id: int | None) -> tuple[int, str]:
+        """XP のリセット（DB の削除と未確定分の破棄をフラッシュと排他する）。
+
+        戻り値は（削除した人数, 結果の説明）。
+        """
+        async with self._flush_lock:
+            if member_id is not None:
+                deleted = await levels_service.reset_user(self.bot.db, guild_id, member_id)
+                self.buffer.clear_user(guild_id, member_id)
+                detail = f"<@{member_id}> の XP を削除しました。" if deleted else "記録が無いため削除していません。"
+                return (1 if deleted else 0, detail)
+            count = await levels_service.reset_guild(self.bot.db, guild_id)
+            self.buffer.clear_guild(guild_id)
+        return (count, f"サーバー全員の XP を削除しました（{count} 人）。")
+
     # -- 管理者向けコマンド ---------------------------------------------------
     @commands.hybrid_group(
         name="levels",
@@ -728,7 +801,10 @@ class Levels(commands.Cog):
             return
         settings = await get_settings(self.bot.db, ctx.guild.id)
         problem = role_validation.reward_role_problem(
-            self._snapshot_for(ctx.guild), role.id, reserved_role_ids=_reserved_roles(settings)
+            # 登録の直前の最新のロール・チャンネル情報で検証する（キャッシュを使わない）。
+            guild_validation_snapshot(ctx.guild),
+            role.id,
+            reserved_role_ids=_reserved_roles(settings),
         )
         if problem is not None:
             await ctx.send(embed=error_embed("報酬ロールに設定できません", problem))
@@ -748,6 +824,13 @@ class Levels(commands.Cog):
             embed.add_field(name="置き換え", value=f"以前のロール: `{previous}`", inline=False)
         embed.set_footer(text="付与のたびに危険権限・Bot の階層を再検証します。")
         await ctx.send(embed=embed)
+        await self.record_admin_action(
+            ctx.guild.id,
+            actor_id=ctx.author.id,
+            actor_name=str(ctx.author),
+            summary=f"Lv{reward.level} の報酬ロールを設定: <@&{role.id}>",
+            detail={"level": reward.level, "role": f"<@&{role.id}>", "before": previous, "after": role.id},
+        )
 
     @levels_group.command(name="reward_remove", description="レベルに設定した報酬ロールを削除します。")
     @app_commands.describe(level="削除する報酬のレベル")
@@ -766,6 +849,13 @@ class Levels(commands.Cog):
             await ctx.send(embed=info_embed("設定がありません", f"Lv{level} の報酬ロールは設定されていません。"))
             return
         await ctx.send(embed=success_embed("報酬ロールを削除しました", f"Lv{level} の設定を削除しました。"))
+        await self.record_admin_action(
+            ctx.guild.id,
+            actor_id=ctx.author.id,
+            actor_name=str(ctx.author),
+            summary=f"Lv{level} の報酬ロールを削除",
+            detail={"level": level},
+        )
 
     @levels_group.command(name="addxp", description="メンバーの XP を加算・減算します（報酬ロールも付与します）。")
     @app_commands.describe(member="対象のメンバー", amount="増減する XP（負の値で減算）")
@@ -776,19 +866,27 @@ class Levels(commands.Cog):
         if ctx.guild is None:
             return
         try:
-            user, old_level = await levels_service.add_xp(self.bot.db, ctx.guild.id, member.id, amount)
+            delta = levels_service.validate_xp_amount(abs(amount)) * (1 if amount >= 0 else -1)
         except ValueError as exc:
             await ctx.send(embed=error_embed("XP を変更できません", str(exc)))
             return
-        problems: list[str] = []
-        if user.level > old_level:
-            problems = await self._grant_rewards(
-                ctx.guild, member.id, from_level=old_level + 1, to_level=user.level, member=member
-            )
-        embed = success_embed("XP を変更しました", f"{member.mention}: **{user.xp:,} XP**（Lv{user.level}）")
+        before, after = await self._set_total_xp(ctx.guild.id, member.id, delta=delta)
+        problems = await self._reward_after_edit(ctx.guild, member)
+        embed = success_embed(
+            "XP を変更しました",
+            f"{member.mention}: {before:,} XP → **{after:,} XP**（Lv{levels_service.level_for_xp(after)}）",
+        )
         if problems:
             field(embed, "⚠️ 付与できなかった報酬", _clip("\n".join(problems), 1000), inline=False)
         await ctx.send(embed=embed, allowed_mentions=discord.AllowedMentions(users=True, everyone=False, roles=False))
+        await self.record_admin_action(
+            ctx.guild.id,
+            actor_id=ctx.author.id,
+            actor_name=str(ctx.author),
+            summary=f"<@{member.id}> の XP を {before:,} → {after:,} に変更",
+            target_id=member.id,
+            detail={"xp_before": before, "xp_after": after},
+        )
 
     @levels_group.command(
         name="setxp", description="メンバーの XP を指定した値に置き換えます（報酬ロールも付与します）。"
@@ -801,19 +899,58 @@ class Levels(commands.Cog):
         if ctx.guild is None:
             return
         try:
-            user, old_level = await levels_service.set_xp(self.bot.db, ctx.guild.id, member.id, amount)
+            target = levels_service.validate_xp_amount(amount)
         except ValueError as exc:
             await ctx.send(embed=error_embed("XP を変更できません", str(exc)))
             return
-        problems: list[str] = []
-        if user.level > old_level:
-            problems = await self._grant_rewards(
-                ctx.guild, member.id, from_level=old_level + 1, to_level=user.level, member=member
-            )
-        embed = success_embed("XP を設定しました", f"{member.mention}: **{user.xp:,} XP**（Lv{user.level}）")
+        before, after = await self._set_total_xp(ctx.guild.id, member.id, total=target)
+        problems = await self._reward_after_edit(ctx.guild, member)
+        embed = success_embed(
+            "XP を設定しました",
+            f"{member.mention}: {before:,} XP → **{after:,} XP**（Lv{levels_service.level_for_xp(after)}）",
+        )
         if problems:
             field(embed, "⚠️ 付与できなかった報酬", _clip("\n".join(problems), 1000), inline=False)
         await ctx.send(embed=embed, allowed_mentions=discord.AllowedMentions(users=True, everyone=False, roles=False))
+        await self.record_admin_action(
+            ctx.guild.id,
+            actor_id=ctx.author.id,
+            actor_name=str(ctx.author),
+            summary=f"<@{member.id}> の XP を {before:,} → {after:,} に設定",
+            target_id=member.id,
+            detail={"xp_before": before, "xp_after": after},
+        )
+
+    async def _set_total_xp(
+        self,
+        guild_id: int,
+        user_id: int,
+        *,
+        total: int | None = None,
+        delta: int | None = None,
+    ) -> tuple[int, int]:
+        """未確定 XP も含めた累計 XP を編集する（フラッシュと排他する）。
+
+        戻り値は（変更前の累計, 変更後の累計）。`setxp` は未確定分も含めて
+        置き換え、`addxp` は未確定分込みの累計に増減を加える（その後バッファからは消すので
+        同じ XP が二重に加算されない）。
+        """
+        async with self._flush_lock:
+            stored = await levels_service.get_user(self.bot.db, guild_id, user_id)
+            pending = self.buffer.pending_xp(guild_id, user_id)
+            before = stored.xp + pending
+            target = total if total is not None else max(0, before + int(delta or 0))
+            user, _ = await levels_service.set_xp(self.bot.db, guild_id, user_id, target)
+            self.buffer.clear_user(guild_id, user_id)
+        return (before, user.xp)
+
+    async def _reward_after_edit(self, guild: discord.Guild, member: discord.Member) -> list[str]:
+        """XP 編集でレベルが上がった分の報酬ロールを付与する。
+
+        `set_xp()` が同じトランザクションで付与待ち（`level_pending_rewards`）を作るので、
+        ここでその待ち行列を処理する（即時に失敗しても次の周期で再試行される）。
+        """
+        return await self._process_pending_rewards(guild, user_id=member.id)
 
     @levels_group.command(name="reset", description="XP をリセットします（確認ボタンが必要です）。")
     @app_commands.describe(member="このメンバーだけリセットする（省略するとサーバー全員）")
@@ -859,10 +996,15 @@ class Levels(commands.Cog):
                 ),
             )
             return
-        user = await levels_service.get_user(self.bot.db, ctx.guild.id, target.id)
-        xp = user.xp + self.buffer.pending_xp(ctx.guild.id, target.id)
+        # フラッシュと読み取りを排他し、保存済み XP と未確定 XP の間に書き込みが挟まらないようにする。
+        async with self._flush_lock:
+            user = await levels_service.get_user(self.bot.db, ctx.guild.id, target.id)
+            pending = self.buffer.guild_pending(ctx.guild.id)
+            xp = user.xp + pending.get(target.id, 0)
+            rank = await levels_service.rank_position(
+                self.bot.db, ctx.guild.id, xp, pending=pending, exclude_user_id=target.id
+            )
         level, into, need = levels_service.level_progress(xp)
-        rank = await levels_service.rank_position(self.bot.db, ctx.guild.id, xp)
         embed = info_embed(
             f"🏆 {_safe_text(getattr(target, 'display_name', target))} のランク",
             f"**Lv{level}** ・ {xp:,} XP",
@@ -901,12 +1043,13 @@ class Levels(commands.Cog):
                 ctx, embed=error_embed("ページが正しくありません", "ページは 1 以上で指定してください。")
             )
             return
-        entries, total, pages = await levels_service.leaderboard(
-            self.bot.db,
-            ctx.guild.id,
-            page=page,
-            pending=self.buffer.guild_pending(ctx.guild.id),
-        )
+        async with self._flush_lock:
+            entries, total, pages = await levels_service.leaderboard(
+                self.bot.db,
+                ctx.guild.id,
+                page=page,
+                pending=self.buffer.guild_pending(ctx.guild.id),
+            )
         if page > pages:
             await personal_reply(
                 ctx,

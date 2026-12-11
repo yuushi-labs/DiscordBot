@@ -2,7 +2,7 @@
 
 **Discord 側の Cog と、将来の Web ダッシュボード（`web/`）の両方から使う共通ロジックを置く場所です。**
 
-> 第 1 弾・第 2 弾・第 3 弾（UX 改良と Web ダッシュボード）・第 4 弾（口コミ改善の追加対応）・第 5 弾（自己再起動 / 一般コマンドの ephemeral 設定）・第 6 弾（サーバーサイドセッション / ダッシュボード改善）・第 7 弾（Jev AI モデレーション）・第 8 弾（詳細監査ログ）・第 9 弾（レベル・XP）の実装に合わせて更新済み（スキーマ v13・32 テーブル）。サービスを追加・変更・削除したら、**同一コミット / PR 内で**このファイルを更新してください（[`../AGENTS.md`](../AGENTS.md) 第 1 章・第 2 章）。
+> 第 1 弾・第 2 弾・第 3 弾（UX 改良と Web ダッシュボード）・第 4 弾（口コミ改善の追加対応）・第 5 弾（自己再起動 / 一般コマンドの ephemeral 設定）・第 6 弾（サーバーサイドセッション / ダッシュボード改善）・第 7 弾（Jev AI モデレーション）・第 8 弾（詳細監査ログ）・第 9 弾（レベル・XP）の実装に合わせて更新済み（スキーマ v13・33 テーブル）。サービスを追加・変更・削除したら、**同一コミット / PR 内で**このファイルを更新してください（[`../AGENTS.md`](../AGENTS.md) 第 1 章・第 2 章）。
 
 ## この層に置くもの
 
@@ -71,7 +71,7 @@
 | `services/tools.py` | サイコロ・候補選択・コイントス・Embed 内容の検証 — 純粋関数 | なし | `cogs/tools.py` / Web | Discord 非依存 |
 | `services/info.py` | DB 応答時間・処罰件数の集計・稼働時間の表示 | `punishments`（読取） | `cogs/info.py` / Web | `/ping` `/userinfo` 用 |
 
-## テーブル対応（スキーマ v13・32 テーブル）
+## テーブル対応（スキーマ v13・33 テーブル）
 
 | テーブル | 所有サービス | 用途 |
 | --- | --- | --- |
@@ -86,6 +86,7 @@
 | `level_config` | `services/levels.py` | ギルドごとのレベル設定（ON/OFF・クールダウン・除外 CH・通知先・XP 範囲・最終変更者） |
 | `level_users` | `services/levels.py` | 利用者ごとの累計 XP・レベル・メッセージ数（ギルド＋ユーザーが主キー） |
 | `level_rewards` | `services/levels.py` | レベルに紐づく報酬ロール（ギルド＋レベルが主キー） |
+| `level_pending_rewards` | `services/levels.py` | 付与待ちの報酬ロール（ギルド＋ユーザー＋レベル。付与・断念で削除、試行回数を持つ） |
 | `punishments` | `services/moderation.py` | 警告・処罰履歴（`message_id` で確認メッセージと紐づけ） |
 | `detections` | `services/detections.py` | 荒らし検知ログ・誤検知解除（`released_at` / `released_by`） |
 | `setup_sessions` | `services/setup_sessions.py` | `/setup` ウィザードの進行状態 |
@@ -190,7 +191,7 @@
 
 - **機能概要**: ギルド単位のレベル設定（opt-in・クールダウン・除外チャンネル・通知・XP 範囲）、XP とレベルの計算、メモリバッファへの加算と一括書き込み、ランキング、報酬ロール。
 - **利用元**: `cogs/levels.py` / Web（今後）。
-- **扱うテーブル**: `level_config` / `level_users` / `level_rewards`。
+- **扱うテーブル**: `level_config` / `level_users` / `level_rewards` / `level_pending_rewards`。
 - **既定**: すべて OFF（`enabled=False`・クールダウン 60 秒・XP 15〜25・通知 OFF）。設定されていないギルドは 1 行も作らない。
 
 ### 公開関数
@@ -198,17 +199,23 @@
 | 関数 | 説明 | 主な引数 / 戻り値 |
 | --- | --- | --- |
 | `xp_for_level(level)` / `level_for_xp(xp)` / `level_progress(xp)` | 累計 XP のしきい値（`25L²+75L`、最大 `MAX_LEVEL=1000`）と到達レベル、レベル内の進捗 — 純粋関数 | → `int` / `tuple[level, into, need]` |
+| `should_award_xp(config, *, channel_id, parent_channel_id, is_bot, is_webhook, is_system, is_command)` | そのメッセージに XP を付与してよいかの判定（OFF・Bot/Webhook/システム・コマンド・除外 CH（スレッドは親））— 純粋関数 | → `bool` |
+| `roll_xp(config, rng=None)` | 1 メッセージ分の XP を設定範囲（1〜100）から選ぶ — 純粋関数 | → `int` |
+| `CooldownTracker()` | ギルド・ユーザーごとの最終加算時刻とクールダウン判定（`allow` / `clear_guild` / `prune`） | → `bool` / `int` |
 | `validate_cooldown` / `validate_xp_range` / `validate_xp_amount` / `validate_level` | 設定値の検証（クールダウン 5〜3600 秒・XP 1〜100・XP 編集 0〜1,000,000・レベル 1〜1000）— 純粋関数 | → `int` / `tuple[int, int]` |
 | `get_config(db, guild_id)` | 設定を取得（未保存なら既定値、DB へは書かない） | → `LevelConfig` |
 | `save_config(db, guild_id, *, updated_by, exclude_add, exclude_remove, **fields)` | 部分更新（upsert）。未知キー・範囲外の値・真偽値でない `enabled` は `ValueError`。除外の追加・解除は同じトランザクションで最新の一覧に反映。戻り値は（新設定, `{キー: {old, new}}`） | → `tuple[LevelConfig, dict]` |
 | `XPBuffer()` | ギルド・ユーザーごとの未確定 XP（`add` / `pending_xp` / `guild_pending` / `clear_user` / `clear_guild` / `drain` / `restore`）。上限 `MAX_BUFFERED_USERS` | → `XPBuffer` |
 | `flush(db, buffer)` | バッファを 1 トランザクションで書き込み、レベルアップ（`LevelUp`）を返す。トランザクション内の最新設定で OFF のギルドは捨てる。失敗時はバッファを戻して例外 | → `list[LevelUp]` |
-| `get_user` / `count_users` / `rank_position` | 利用者の記録・人数・順位（同点は同順位） | → `LevelUser` / `int` / `int` |
+| `get_user` / `count_users` / `rank_position` | 利用者の記録・人数・順位（同点は同順位）。順位は他の利用者の未確定 XP も足して比較する | → `LevelUser` / `int` / `int` |
 | `leaderboard(db, guild_id, *, page, per_page, pending)` | 未確定分を合算したランキング。戻り値は（ページの行, 総人数, 総ページ数） | → `tuple[list[LeaderboardEntry], int, int]` |
-| `set_xp` / `add_xp` / `reset_user` / `reset_guild` | 管理者向けの XP 編集と削除（`add_xp` は 0 で下限クランプ）。`set_xp` / `add_xp` は変更前のレベルも返す | → `tuple[LevelUser, int]` / `bool` / `int` |
+| `set_xp` / `add_xp` / `reset_user` / `reset_guild` | 管理者向けの XP 編集と削除（`add_xp` は 0 で下限クランプ。累計は `MAX_STORED_XP` まで保持し、既存の累計を切り詰めない）。`set_xp` / `add_xp` は変更前のレベルも返す | → `tuple[LevelUser, int]` / `bool` / `int` |
+| `touch_config(db, guild_id, *, updated_by)` | 報酬・XP 編集・リセットなどの管理操作で `updated_by` / `updated_at` を更新（設定行が無ければ何もしない） | → `None` |
 | `rewards` / `rewards_between` / `set_reward` / `remove_reward` / `count_rewards` | 報酬ロールの取得・設定（同じレベルは置き換え・以前のロール ID を返す）・削除 | → `list[RewardRole]` / `tuple[RewardRole, int \| None]` / `bool` / `int` |
+| `pending_rewards` / `pending_reward_guilds` | 付与待ちの報酬（報酬が削除された行は除く）と、付与待ちが残っているギルド | → `list[PendingReward]` / `list[int]` |
+| `finish_pending_reward` / `fail_pending_reward` / `cleanup_pending_rewards` | 付与完了・確定不適格で削除 / 一時的な失敗を数えて上限で断念（戻り値は試行回数と削除可否）/ 報酬が消えた孤児行の掃除 | → `bool` / `tuple[int, bool]` / `int` |
 
-- 公開定数: `MAX_LEVEL=1000` / `MIN_COOLDOWN_SECONDS=5` / `MAX_COOLDOWN_SECONDS=3600` / `DEFAULT_COOLDOWN_SECONDS=60` / `DEFAULT_XP_MIN=15` / `DEFAULT_XP_MAX=25` / `MAX_EXCLUDED_CHANNELS=50` / `FLUSH_INTERVAL_SECONDS=20` / `LEADERBOARD_PAGE_SIZE=10`。
+- 公開定数: `MAX_LEVEL=1000` / `MIN_COOLDOWN_SECONDS=5` / `MAX_COOLDOWN_SECONDS=3600` / `DEFAULT_COOLDOWN_SECONDS=60` / `DEFAULT_XP_MIN=15` / `DEFAULT_XP_MAX=25` / `MAX_EXCLUDED_CHANNELS=50` / `FLUSH_INTERVAL_SECONDS=20` / `LEADERBOARD_PAGE_SIZE=10` / `MAX_XP_AMOUNT=1,000,000`（管理者入力の上限） / `MAX_STORED_XP=1,000,000,000`（累計の保存上限） / `MAX_REWARD_ATTEMPTS=5`（報酬付与の再試行上限）。
 - `discord` を import しない。報酬ロールの付与可否は `services/role_validation.reward_role_problem()` にサーバーのスナップショット（辞書）を渡して判定する。
 
 ## services/heat.py — Heat 計算
