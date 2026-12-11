@@ -256,7 +256,7 @@ class StickyRemoveView(discord.ui.View):
                     "スティッキー削除の確認状態を削除できませんでした message=%s attempt=%s", message_id, attempt + 1
                 )
         try:
-            await view_state.update_payload(
+            finished = await view_state.update_payload(
                 db,
                 message_id,
                 kind=REMOVE_KIND,
@@ -266,7 +266,8 @@ class StickyRemoveView(discord.ui.View):
         except Exception:
             logger.exception("スティッキー削除の確認状態を終了状態にできませんでした message=%s", message_id)
             return False
-        return False
+        # 終了状態にできたなら後始末は成功（もう中断にも再実行にもならない）。
+        return finished is not None
 
     @discord.ui.button(label="やめる", style=discord.ButtonStyle.secondary, custom_id="sticky:remove:cancel")
     async def cancel(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:

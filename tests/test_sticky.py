@@ -1285,7 +1285,8 @@ async def test_finish_state_marks_the_confirmation_done_when_delete_fails(bot, d
 
     monkeypatch.setattr(view_state, "delete", boom)
 
-    assert await view._finish_state(db, message_id) is False
+    # 終了状態にできたので、後始末としては成功として扱う。
+    assert await view._finish_state(db, message_id) is True
     assert await view_state.recover_interrupted(db) == 0
     state = await view_state.get(db, message_id)
     assert view_state.status_of(state) == view_state.STATUS_CANCELED
