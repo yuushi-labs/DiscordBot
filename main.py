@@ -29,6 +29,7 @@ INITIAL_COGS: tuple[str, ...] = (
     "cogs.help",
     "cogs.setup",
     "cogs.admin",
+    "cogs.logging",
     "cogs.antiraid",
     "cogs.rolepanel",
     "cogs.welcome",

@@ -2,7 +2,7 @@
 
 - リポジトリ: `yuushi-labs/DiscordBot`
 - 対象: オールインワン Discord Bot（Python）
-- 最終更新: 2026-12-10
+- 最終更新: 2026-12-11
 - 位置づけ: 決定事項の正本。決定と未決定を区別して管理する。決定事項を変更するときは、この文書と [`cogs/README.md`](cogs/README.md) を同時に更新すること。
 
 ---
@@ -501,6 +501,73 @@ AI に送るのは「ローカル判定で何も検知しなかった投稿」�
 - **アウト帯**（既定 70〜100、変更可）: メッセージ削除＋設定した処置（削除のみ / 警告 / タイムアウト、既定タイムアウト）＋Heat 加算（既定 +8.0）＋ログ。既存の誤検知解除ボタン（`detections`）と連携する。
 - **設定 UI**: `/setup` Step 5（opt-in・AI ドライラン・しきい値 Modal・除外チャンネル・アウト時処置）、完了ダッシュボードの「🤖 AI 設定変更」、`/ai`（状態と当サイクル使用額の表示・ON/OFF・ドライラン切替は管理者のみ）、Web 設定画面（同じ項目＋`$x.xx / $4.70` の使用状況）。AI 設定の変更は管理者（`ADMINISTRATOR`）だけが行え、Web は既存の CSRF・監査ログの対象。
 
+### 9.12 第 8 弾（実装済み: 詳細監査ログ `logging`）
+
+サーバー内の出来事を、管理者が指定した**非公開**のログチャンネルへ時系列で残す。
+実装場所は `services/logging.py`（設定・記録・保持期限のクリーンアップ・実行者の厳密一致判定）と
+`cogs/logging.py`（イベント受信・Embed・`/logging` コマンド）。スキーマ **v12**
+（`audit_log_config` / `audit_log_events`）。`cogs/admin.py` が送る管理ログ（`guild_settings.log_channel_id`）
+とは別系統で、監査ログ専用の送信先を持てる（同じチャンネルを指定してもよい）。
+
+#### 1. ギルドごとの明示 opt-in（既定 OFF）
+
+- 新規・既存ギルドともに `logging` は **既定 OFF**。設定されるまで DB 記録もログチャンネル送信も行わない。
+- 設定行が無いギルドは `get_config()` が既定値（OFF・送信先なし・本文 OFF・保持 14 日）を返し、DB には書き込まない。
+- 記録できるのは `enabled = 1` かつ送信先が設定されているギルドだけ（`record_event()` が OFF なら何も書かない）。
+
+#### 2. 設定の権限と監査
+
+- 設定（ON/OFF・送信先・除外チャンネル・本文記録・保持日数）はすべて `ADMINISTRATOR` 限定の
+  `/logging`（ハイブリッド・`.!logging` も可）から行う。
+- `audit_log_config.updated_by` / `updated_at` に「誰がいつ変えたか」を残し、ON のあいだの設定変更は
+  さらに `audit_log_events` に `settings_update`（変更前 → 変更後）として記録・送信する。OFF にする操作は、
+  直前まで ON だった設定で記録し、OFF 後は送信しない。
+
+#### 3. 送信先の公開チェック（設定拒否＋送信直前の再確認）
+
+- 送信先に指定できるのは、`channel.permissions_for(guild.default_role).view_channel` が **False** の
+  テキストチャンネルだけ（カテゴリ・上書きを合成した実効値で判定）。公開なら設定を拒否し、
+  `@everyone` の「チャンネルを見る」を拒否した非公開チャンネルを案内する。
+- 送信の直前にも同じ判定を行い、公開に変わっていたら**送信を停止**してその旨を記録し、
+  サーバーオーナーへ DM で警告する（6 時間に 1 回まで）。
+- ログ送信先自身は監視対象から常に外し、除外一覧にも二重に保存しない（無限ループ防止）。
+
+#### 4. 除外チャンネル
+
+- ギルドごとに複数のチャンネルを監視から除外でき、解除もできる（`/logging exclude` / `/logging include`、上限 50 件）。
+
+#### 5. 本文の記録は別 opt-in（既定 OFF）
+
+- 削除・編集されたメッセージ本文の保存・出力は `record_content`（既定 OFF）で切り替える。
+- OFF では送信者・チャンネル・時刻・メッセージ ID・添付数などのメタ情報だけを扱い、本文は保存も送信もしない
+  （`record_event()` が本文と本文系の詳細項目を落とす）。
+
+#### 6. メンション無効化
+
+- ログ送信は必ず `allowed_mentions=discord.AllowedMentions.none()`。Embed 内の本文・表示名は
+  `escape_mentions` / `escape_markdown` を通し、メンション誤爆を防ぐ。
+
+#### 7. 保持期間の上限と自動削除
+
+- 保持日数は **1〜30 日（既定 14 日）**。`record_event()` が記録と同じトランザクションで期限切れを削除し、
+  `cogs/logging.py` の 1 時間ごとの `tasks.loop`（初回は起動時）が全ギルドを掃除する。
+
+#### 8. 実行者は推測で断定しない
+
+- キック / BAN / BAN 解除 / タイムアウト / ロール変更 / チャンネル・ロールの変更は `guild.audit_logs()` を参照するが、
+  **対象 ID・種別・時刻（±3 秒）・件数（一括削除）が厳密に一致した 1 件だけ**を実行者として記載する。
+- 0 件・複数件・権限不足・取得失敗は「不明（未特定）」とし、誰かを犯人扱いしない（`select_audit_actor()`）。
+
+#### 9. 対象イベントとアーキテクチャ
+
+- 対象: メッセージ削除 / 一括削除 / 編集（Bot の投稿は除外）、メンバー参加 / 退出 / キック / BAN / BAN 解除 /
+  タイムアウト / ロール変更、チャンネル・ロールの作成 / 削除 / 変更、Bot 設定変更。
+- `services/logging.py` は `discord` を import しない（Web からも同じ設定・記録を使える）。
+- コマンド（すべて `ADMINISTRATOR`・ハイブリッド）: `/logging status` `enable` `disable` `channel` `content`
+  `retention` `exclude` `include` `test`。
+- Web ダッシュボードの設定画面は今回の範囲には含めていない（`services/logging.py` は Discord 非依存なので、
+  追加するときは既存の `ADMINISTRATOR`・CSRF・監査ログの規約に合わせて同じ関数を呼ぶ）。
+
 ---
 
 ## 10. ライセンス方針
@@ -541,6 +608,7 @@ AI に送るのは「ローカル判定で何も検知しなかった投稿」�
 
 | 日付 | 決定内容 |
 | --- | --- |
+| 2026-12-11 | **第 8 弾（詳細監査ログ `logging`）を実装（PR #7）**。ギルドごとの明示 opt-in（既定 OFF。設定されるまで DB 記録も送信もしない）とし、送信先は `@everyone` が閲覧できない非公開テキストチャンネルに限定。設定時と送信直前の両方で公開状態を確認し、公開に変わっていたら送信を停止してオーナーへ警告する。ログ送信先自身は監視対象から自動除外。本文の保存・出力は別フラグ（既定 OFF）とし、OFF ではメタ情報だけを扱う。送信は常に `AllowedMentions.none()`。保持日数 1〜30 日（既定 14）で、記録時・起動時・1 時間ごとのタスクで期限切れを削除。Discord の監査ログから実行者を特定する場合は、対象・種別・時刻（±3 秒）・件数が厳密に一致した 1 件だけを採用し、それ以外は「不明（未特定）」とする。`services/logging.py`（Discord 非依存）と `cogs/logging.py`（`/logging` ハイブリッドコマンド・イベント受信）に分離。スキーマ v12（`audit_log_config` / `audit_log_events`） |
 | 2026-12-11 | **第 7 弾（Jev AI モデレーション）を実装（PR #6）**。`services/ai_moderation.py` に判定（System One の `Choice`×`Score`）・厳格な応答検証・本文のマスク/圧縮（`@user`/`@role`/`:emoji:`/`[url:ドメイン]`/`[email]`/`[phone]`、600 字上限）・短期キャッシュ・ギルド別レート制限・同時実行上限・サーキットブレーカー・月次予算（17 日 00:00 UTC 境界、$4.70）の仮予約→条件付き UPDATE による実精算・起動時回収を実装。ギルド単位の opt-in（既定 OFF）と AI 専用ドライラン（既定 ON）、除外チャンネル、グレー/アウトの 2 段階（アウトでも AI 単独の Kick/BAN なし）を追加し、`/setup` Step 5・`/ai`・Web 設定/API・監査ログから設定可能にした。スキーマ v11（`ai_usage_cycles` / `ai_reservations` / `ai_detections` と `guild_settings` の AI 列） |
 | 2026-12-11 | **Muse 再レビュー（v2）の残り2点（中4残り・中10残り）を修正（PR #5）**。(1) チャンネル権限の上書きを検出: `bot_bridge` のスナップショットにロールごとの `channel_overwrites`（カテゴリの上書きを合成した「実際に許可されるビット」と `@everyone` 非公開フラグ）を含め、Web のロール検証（`services/role_validation.py`）と Bot の付与直前チェック（`cogs/ui.py` の `role_assign_problem`／ロールパネル・welcome 自動付与・隔離ロール）で、上書きによる危険権限と非公開チャンネルの `view_channel` を拒否・スキップする。壊れた・欠けた上書き情報は fail-closed。管理者/除外の参照用ロールは対象外（Bot が配らないため）。(2) `dry_run` 解除を管理者限定＋再検証: `dry_run` を ON→OFF にし、保存後も隔離ロールが設定される経路（`/setup` の Step 1 トグル・完了ダッシュボード、Web HTML、Web API）は `ADMINISTRATOR` を要求し、隔離ロールを未変更でも危険権限・チャンネル上書き・Bot 階層・管理者/除外との重なりで再検証する（不適合なら解除を拒否）。判定は `update_settings()` のトランザクション内の最新状態で行い、保存前の隔離ロールの有無は見ない（並行保存でも抜けない）。同じ操作で隔離ロールを外す場合は対象外 |
 | 2026-12-11 | **Muse 再レビュー（v2）の中1〜中8・回帰2件を修正**。(1) アクセストークンが無い／復号できないセッションは Web で無効化（`403`／再ログイン。開発ログ以外は保存済みギルドで認可しない）。(2) purge 確認 Button の `channel_usable_problem(channel, member)` 引数順を修正（回帰）。(3) `transaction()` 内の `pragma` / `schema_version` / `backup_to` はロック待ちにせず即 `RuntimeError`。所有者を contextvar で子タスクにも伝播し、子タスクからの DB 操作も即エラーにする（回帰）。(4) 危険権限リストに `manage_messages`・`manage_nicknames`・`move_members`・`mute_members`・`deafen_members`・`view_audit_log`・`create_instant_invite`・`manage_expressions`・`manage_events` を追加し、設定時と付与直前の両方で拒否。(5) Web の HTML 経路の welcome・quarantine も `ADMINISTRATOR` 限定にし、既存自動ロールを有効化するときも再検証。(6) 予約ロール（管理者/Mod・除外・隔離）と配布ロール（自動付与・ロールパネル）の重なり、および隔離ロールと管理者/Mod・除外の兼用を保存時に拒否し、付与直前にも予約ロールを配らない（自動付与とパネルの共有、管理者/Mod と除外の重なりは許可）。(7) `/warn` に実行者・Bot の階層チェックを追加。(8) 参照用ロールでも `managed` を拒否し、危険権限は許可（setup と Web を統一）。あわせて壊れたスナップショット（`permissions`／`managed`／`is_default`／`position` の欠落・型不正・`bot_top_role_position` 不明）を fail-closed にし、`@everyone` を管理者/除外ロールに入れても全員をモデレーター／免除にしない（実行時にも除外） |

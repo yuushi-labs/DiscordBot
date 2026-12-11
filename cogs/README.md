@@ -28,6 +28,7 @@
 | `cogs/help.py` | ジャンル別ページ制ヘルプ（Button＋Select で切り替え）＋キーワード検索＋権限バッジ | `/help [genre] [query]` | あり（前へ / 目次 / 次へ Button・ジャンル Select） | 既定 `help` は `help_command=None` で無効化済み。表示はロード中のコマンドから自動生成。各コマンドに `👑 オーナー` / `🛡️ 管理者` / `👤 全員` のバッジを付ける |
 | `cogs/setup.py` | `/setup` 日本語ウィザード（Step 1〜5・Step 5 は AI モデレーション）と完了ダッシュボード（一般コマンドの表示切替を含む） | `/setup` | あり（ウィザード各ステップ・ダッシュボード・数値詳細 Modal） | 依存: `services/guild_settings`・`services/setup_sessions`・`services/backup`。ダッシュボードの「一般コマンドの表示を切り替え」で `ephemeral_public_commands` を ON/OFF。隔離ロールを残したままドライランを OFF にする保存は管理者（Administrator）限定で、保存時に隔離ロールを再検証（`_dry_run_disable_problem`・`_apply_draft` の `actor_is_admin`） |
 | `cogs/admin.py` | 管理: モデレーション・履歴・監査ログ・構成バックアップ・AI モデレーションの状態/切替 | `/warn` `/timeout` `/kick` `/ban` `/unban` `/purge` `/slowmode` `/lock` `/unlock` `/history` `/backup` `/ai` | あり（BAN / Kick / purge / lock の確認 Button・理由 Modal） | 依存: `services/moderation`・`services/view_state`・`services/backup`・`services/ai_moderation`。`/ai` は状態と当サイクルの使用額を表示し、`on` / `off` / `dryrun_on` / `dryrun_off` は管理者（Administrator）のみ |
+| `cogs/logging.py` | 詳細監査ログ: ギルドごとの明示 opt-in（既定 OFF）で、削除・編集・参加/退出・処罰・構成変更・Bot 設定変更を非公開ログチャンネルへ記録 | `/logging` `/logging status` `/logging enable` `/logging disable` `/logging channel` `/logging content` `/logging retention` `/logging exclude` `/logging include` `/logging test`（すべて `administrator`） | なし | 依存: `services/logging`。ログ送信先は `@everyone` が閲覧できるチャンネルを拒否し、送信直前にも再確認（公開なら送らず警告）。本文は既定 OFF。1 時間ごとに保持期限のクリーンアップ |
 | `cogs/antiraid.py` | 荒らし対策: Heat 式アンチスパム・JoinGate・`/panic`・Anti-Nuke | `/panic on` `/panic off` `/antiraid status` | あり（検知ログの誤検知解除 Button・緊急ロックダウン確認/解除パネル） | 依存: `services/heat`・`antispam`・`raid`・`antinuke`・`detections`・`lockdown`・`view_state`・`punishment_notice`。処罰時は対象へ理由付き DM。隔離ロールの付与直前にも危険権限・チャンネル上書き・Bot 階層を再検証し、不適合ならタイムアウトで代用 |
 | `cogs/rolepanel.py` | ロールパネル: セレクトでロールを付け外しするパネルと設定管理 | `/rolepanel` `/rolepanel create` `/rolepanel add` `/rolepanel remove` `/rolepanel list` | あり（ロール選択セレクト・表示更新 Button・所持ロール確認 Button） | 依存: `services/rolepanel`。複数選択は選んだ全ロールを一括処理。階層不足は「Bot のロールを上へ」と具体的に案内。付与の直前に管理者/除外/隔離ロール・危険権限・チャンネル権限の上書き（非公開チャンネル閲覧など）を再検証して配らない |
 | `cogs/welcome.py` | 入室・退室メッセージ（Embed タイトル・カラー）と自動ロール | `/welcome` `/welcome setup` `/welcome status` | あり（プレビュー・テスト送信・ON/OFF Button） | 依存: `services/welcome`。ライブプレビューとロール階層の警告つき。参加時の付与直前に管理者/除外/隔離ロール・危険権限・チャンネル権限の上書きを再検証して配らない |
@@ -212,6 +213,40 @@
 
 - 監査ログの出力先は `/setup` Step 2 で設定した `log_channel_id` と共通。未設定なら何も送らない。
 - チャンネル作成・削除に加え、チャンネル変更（名前・トピック・カテゴリ・位置・低速モード・NSFW）とロール作成・削除・変更（名前・色・権限）も記録する。
+
+## cogs/logging.py — 詳細監査ログ
+
+- **機能概要**: ギルドごとに明示的に ON にしたときだけ、サーバー内の出来事を非公開のログチャンネルへ記録する。対象はメッセージ削除 / 一括削除 / 編集（Bot の投稿は除く）、メンバー参加 / 退出 / キック / BAN / BAN 解除 / タイムアウト / ロール変更、チャンネルとロールの作成・削除・変更、Bot 設定変更。
+- **ロード方法**: 常時ロード。`on_ready` で 1 時間ごとの保持期限クリーンアップを開始する（初回は起動時クリーンアップを兼ねる）。再起動後も設定は SQLite から読むため、ボタン等の永続 View は持たない。
+- **依存**: `services/logging`。判定・DB 操作はすべて `services/logging.py` にあり、Cog は Discord イベントの受信・Embed の組み立て・コマンドだけを持つ。
+
+### コマンド
+
+| コマンド | 種別 | 権限 | 説明 | 主な引数 |
+| --- | --- | --- | --- | --- |
+| `/logging` | ハイブリッド | `administrator` | 設定と保存件数を表示（引数なしで `status` と同じ） | なし |
+| `/logging status` | ハイブリッド | `administrator` | 設定・保存中の記録数・直近の警告を表示 | なし |
+| `/logging enable` | ハイブリッド | `administrator` | 監査ログを ON（送信先未設定・公開チャンネルは拒否） | なし |
+| `/logging disable` | ハイブリッド | `administrator` | 監査ログを OFF（記録と送信を停止） | なし |
+| `/logging channel` | ハイブリッド | `administrator` | ログ送信先を設定（非公開のテキストチャンネルのみ） | `channel`（必須） |
+| `/logging content` | ハイブリッド | `administrator` | 削除・編集された本文を記録するか（既定 `False`） | `enabled`（必須・bool） |
+| `/logging retention` | ハイブリッド | `administrator` | 保持日数（1〜30 日） | `days`（必須） |
+| `/logging exclude` | ハイブリッド | `administrator` | 監視から除外するチャンネルを追加 | `channel`（必須） |
+| `/logging include` | ハイブリッド | `administrator` | 除外を解除して監視対象に戻す | `channel`（必須） |
+| `/logging test` | ハイブリッド | `administrator` | ログ送信先へテスト送信（公開・権限不足は拒否） | なし |
+
+### 安全対策
+
+- **公開チャンネルの拒否**: 送信先は `channel.permissions_for(guild.default_role).view_channel` が `False`（`@everyone` が閲覧できない）ものだけ。カテゴリ・チャンネル上書きの合成結果で判定する。送信の直前にも同じ判定を行い、公開に変わっていたら送信を停止し、`last_warning` に記録してオーナーへ DM（6 時間に 1 回まで）。
+- **無限ループ防止**: ログ送信先自身は監視対象から常に外す（除外一覧にも二重に保存しない）。
+- **本文は既定 OFF**: OFF では投稿者・チャンネル・時刻・メッセージ ID などのメタ情報だけを保存・送信し、本文（`content` / `before_content`）は DB にもログにも残さない。
+- **メンション無効化**: 送信はすべて `allowed_mentions=discord.AllowedMentions.none()`。Embed 内の本文・名前は `escape_mentions` を通す。
+- **実行者は推測しない**: `guild.audit_logs()` の候補から、対象 ID・時刻（±3 秒）・種別・件数（一括削除）が厳密に一致した 1 件だけを実行者にする。0 件・複数件・権限不足・取得失敗は「不明（未特定）」。
+- **保持期間**: 1〜30 日（既定 14 日）。`record_event()` が記録と同じトランザクションで期限切れを削除し、1 時間ごとの `cleanup_loop`（初回は起動時）が全ギルドを掃除する。
+
+### 永続 View
+
+なし（設定は SQLite に保存し、ボタンを使わない）。
 
 ## cogs/antiraid.py — 荒らし対策
 

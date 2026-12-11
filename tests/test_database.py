@@ -34,6 +34,8 @@ EXPECTED_TABLES = {
     "ai_usage_cycles",
     "ai_reservations",
     "ai_detections",
+    "audit_log_config",
+    "audit_log_events",
 }
 
 

@@ -42,8 +42,8 @@ GENRES: tuple[Genre, ...] = (
         key="manage",
         label="サーバー管理",
         emoji="🛡️",
-        summary="警告・タイムアウト・BAN などのモデレーションと、`/setup` の初期設定です。",
-        cog_names=("Admin", "Setup"),
+        summary="警告・タイムアウト・BAN などのモデレーション、`/setup` の初期設定、詳細監査ログの設定です。",
+        cog_names=("Admin", "Setup", "AuditLogging"),
     ),
     Genre(
         key="antiraid",

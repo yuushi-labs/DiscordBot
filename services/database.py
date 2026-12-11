@@ -17,7 +17,7 @@ from typing import Any
 
 import aiosqlite
 
-SCHEMA_VERSION = 11
+SCHEMA_VERSION = 12
 
 SCHEMA_V1 = """
 CREATE TABLE IF NOT EXISTS schema_version (
@@ -403,6 +403,44 @@ CREATE INDEX IF NOT EXISTS idx_ai_detections_guild
 """
 
 
+# v12: 詳細監査ログ（`logging`）。ギルドごとの明示 opt-in（既定 OFF）と、
+# 記録したイベントの保持期間（1〜30 日、既定 14 日）。
+#
+# - 設定されていないギルドは 1 行も作らない（DB 記録もログ送信もしない）。
+# - メッセージ本文は `record_content` が ON のときだけ保存する（既定 OFF）。
+SCHEMA_V12 = """
+CREATE TABLE IF NOT EXISTS audit_log_config (
+    guild_id             INTEGER PRIMARY KEY,
+    enabled              INTEGER NOT NULL DEFAULT 0,
+    log_channel_id       INTEGER,
+    excluded_channel_ids TEXT    NOT NULL DEFAULT '[]',
+    record_content       INTEGER NOT NULL DEFAULT 0,
+    retention_days       INTEGER NOT NULL DEFAULT 14,
+    updated_at           TEXT    NOT NULL,
+    updated_by           INTEGER,
+    last_warning_at      TEXT,
+    last_warning         TEXT
+);
+
+CREATE TABLE IF NOT EXISTS audit_log_events (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    guild_id    INTEGER NOT NULL,
+    event_type  TEXT    NOT NULL,
+    actor_id    INTEGER,
+    actor_name  TEXT,
+    target_id   INTEGER,
+    target_name TEXT,
+    channel_id  INTEGER,
+    message_id  INTEGER,
+    content     TEXT,
+    detail      TEXT    NOT NULL DEFAULT '{}',
+    created_at  TEXT    NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_audit_log_events_guild
+    ON audit_log_events (guild_id, created_at DESC);
+"""
+
+
 MIGRATIONS: tuple[tuple[int, str], ...] = (
     (1, SCHEMA_V1),
     (2, SCHEMA_V2),
@@ -415,6 +453,7 @@ MIGRATIONS: tuple[tuple[int, str], ...] = (
     (9, SCHEMA_V9),
     (10, SCHEMA_V10),
     (11, SCHEMA_V11),
+    (12, SCHEMA_V12),
 )
 
 

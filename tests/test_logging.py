@@ -1,0 +1,399 @@
+"""詳細監査ログ（`logging`）のサービス・安全要件のテスト。
+
+SPEC 9.12 のうち、次の点を機械的に固定する。
+
+- 既定は OFF（設定するまで DB 記録も送信もしない）
+- 本文の保存は明示 opt-in。OFF では本文を残さない
+- 保持日数 1〜30 日・期限切れの自動削除
+- ログ送信先の公開チャンネル拒否
+- 監査ログの実行者は厳密一致した 1 件だけ（推測しない）
+"""
+
+from __future__ import annotations
+
+import ast
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import MagicMock
+
+import discord
+import pytest
+
+from services import database as database_module
+from services import logging as audit_service
+from services.database import Database
+
+ROOT = Path(__file__).resolve().parents[1]
+GUILD = 111
+
+
+def _config(**kwargs) -> audit_service.LoggingConfig:
+    base = dict(guild_id=GUILD, enabled=True, log_channel_id=999, record_content=False)
+    base.update(kwargs)
+    return audit_service.LoggingConfig(**base)
+
+
+async def _enabled(db: Database, **fields) -> audit_service.LoggingConfig:
+    config, _ = await audit_service.save_config(db, GUILD, updated_by=7, log_channel_id=999, enabled=True, **fields)
+    return config
+
+
+# --------------------------------------------------------------------------- #
+# 既定値・設定の保存
+# --------------------------------------------------------------------------- #
+async def test_default_config_is_off_and_not_written(db: Database):
+    config = await audit_service.get_config(db, GUILD)
+    assert config.enabled is False
+    assert config.log_channel_id is None
+    assert config.record_content is False
+    assert config.retention_days == audit_service.DEFAULT_RETENTION_DAYS == 14
+    assert config.excluded_channel_ids == []
+    assert await audit_service.has_config(db, GUILD) is False
+    assert await audit_service.count_events(db, GUILD) == 0
+
+
+async def test_enable_requires_log_channel(db: Database):
+    with pytest.raises(ValueError, match="ログ送信先チャンネルが未設定"):
+        await audit_service.save_config(db, GUILD, updated_by=7, enabled=True)
+    assert await audit_service.has_config(db, GUILD) is False
+
+
+async def test_save_config_records_who_changed_it(db: Database):
+    config, changes = await audit_service.save_config(db, GUILD, updated_by=7, log_channel_id=999, enabled=True)
+    assert config.enabled is True
+    assert config.updated_by == 7
+    assert config.updated_at is not None
+    assert set(changes) == {"enabled", "log_channel_id"}
+    assert changes["enabled"] == {"old": False, "new": True}
+
+    # 変化が無ければ updated_at / updated_by を動かさない。
+    same, no_changes = await audit_service.save_config(db, GUILD, updated_by=8, enabled=True)
+    assert no_changes == {}
+    assert same.updated_by == 7
+    assert same.updated_at == config.updated_at
+
+
+async def test_retention_is_limited_to_1_30_days(db: Database):
+    for bad in (0, 31, -1, "abc", True):
+        with pytest.raises(ValueError):
+            audit_service.validate_retention(bad)
+    assert audit_service.validate_retention(1) == 1
+    assert audit_service.validate_retention("30") == 30
+    with pytest.raises(ValueError):
+        await audit_service.save_config(db, GUILD, updated_by=7, log_channel_id=999, retention_days=31)
+
+
+async def test_excluded_channels_dedupe_and_drop_log_channel(db: Database):
+    config, _ = await audit_service.save_config(
+        db, GUILD, updated_by=7, log_channel_id=999, excluded_channel_ids=[5, 6, 5]
+    )
+    assert config.excluded_channel_ids == [5, 6]
+    # ログ送信先は除外一覧に二重に持たない（常に対象外）。
+    config, _ = await audit_service.save_config(db, GUILD, updated_by=7, excluded_channel_ids=[5, 6, 999])
+    assert config.excluded_channel_ids == [5, 6]
+    with pytest.raises(ValueError):
+        await audit_service.save_config(db, GUILD, updated_by=7, excluded_channel_ids="56")
+
+
+async def test_broken_retention_value_falls_back_to_default(db: Database):
+    await _enabled(db)
+    await db.write("UPDATE audit_log_config SET retention_days = 999 WHERE guild_id = ?", (GUILD,))
+    assert (await audit_service.get_config(db, GUILD)).retention_days == 14
+
+
+async def test_monitors_channel_excludes_log_channel_and_exclusions(db: Database):
+    config = _config(excluded_channel_ids=[5])
+    assert config.monitors_channel(10) is True
+    assert config.monitors_channel(5) is False
+    assert config.monitors_channel(config.log_channel_id) is False
+    assert _config(enabled=False).monitors_channel(10) is False
+
+
+# --------------------------------------------------------------------------- #
+# 記録と本文の opt-in
+# --------------------------------------------------------------------------- #
+async def test_record_event_does_nothing_when_disabled(db: Database):
+    config = await audit_service.get_config(db, GUILD)
+    event = audit_service.LogEvent(event_type="message_delete", content="secret")
+    assert await audit_service.record_event(db, config, event) is None
+    assert await audit_service.count_events(db, GUILD) == 0
+
+
+async def test_content_is_not_stored_when_opt_in_is_off(db: Database):
+    config = await _enabled(db, record_content=False)
+    await audit_service.record_event(
+        db,
+        config,
+        audit_service.LogEvent(
+            event_type="message_edit",
+            actor_id=1,
+            actor_name="投稿者",
+            channel_id=10,
+            message_id=20,
+            content="あとから書き換えた本文",
+            detail={"before_content": "元の本文", "summary": "編集"},
+        ),
+    )
+    cursor = await db.conn.execute("SELECT * FROM audit_log_events WHERE guild_id = ?", (GUILD,))
+    row = await cursor.fetchone()
+    await cursor.close()
+    assert row["content"] is None
+    assert "before_content" not in row["detail"]
+    assert row["channel_id"] == 10
+    assert row["message_id"] == 20
+    assert row["actor_id"] == 1
+    assert "編集" in row["detail"]
+
+
+async def test_content_is_stored_when_opt_in_is_on(db: Database):
+    config = await _enabled(db, record_content=True)
+    await audit_service.record_event(
+        db,
+        config,
+        audit_service.LogEvent(event_type="message_delete", channel_id=10, message_id=20, content="消えた本文"),
+    )
+    cursor = await db.conn.execute("SELECT content FROM audit_log_events WHERE guild_id = ?", (GUILD,))
+    row = await cursor.fetchone()
+    await cursor.close()
+    assert row["content"] == "消えた本文"
+
+
+# --------------------------------------------------------------------------- #
+# 保持期間とクリーンアップ
+# --------------------------------------------------------------------------- #
+async def _backdate(db: Database, event_id: int, days: int) -> None:
+    stamp = (datetime.now(UTC) - timedelta(days=days)).isoformat()
+    await db.write("UPDATE audit_log_events SET created_at = ? WHERE id = ?", (stamp, event_id))
+
+
+async def test_cleanup_removes_rows_past_retention(db: Database):
+    config = await _enabled(db, retention_days=7)
+    old_id = await audit_service.record_event(db, config, audit_service.LogEvent(event_type="member_join"))
+    new_id = await audit_service.record_event(db, config, audit_service.LogEvent(event_type="member_leave"))
+    await _backdate(db, old_id, 8)
+
+    assert await audit_service.cleanup_expired(db, guild_id=GUILD) == 1
+    cursor = await db.conn.execute("SELECT id FROM audit_log_events ORDER BY id")
+    remaining = [row["id"] for row in await cursor.fetchall()]
+    await cursor.close()
+    assert remaining == [new_id]
+
+
+async def test_cleanup_uses_each_guild_retention(db: Database):
+    short, _ = await audit_service.save_config(
+        db, GUILD, updated_by=7, log_channel_id=1, enabled=True, retention_days=1
+    )
+    long, _ = await audit_service.save_config(
+        db, GUILD + 1, updated_by=7, log_channel_id=2, enabled=True, retention_days=30
+    )
+    short_id = await audit_service.record_event(db, short, audit_service.LogEvent(event_type="member_join"))
+    long_id = await audit_service.record_event(db, long, audit_service.LogEvent(event_type="member_join"))
+    await _backdate(db, short_id, 5)
+    await _backdate(db, long_id, 5)
+
+    assert await audit_service.cleanup_expired(db) == 1
+    assert await audit_service.count_events(db, GUILD) == 0
+    assert await audit_service.count_events(db, GUILD + 1) == 1
+
+
+async def test_recording_also_deletes_expired_rows(db: Database):
+    config = await _enabled(db, retention_days=1)
+    old_id = await audit_service.record_event(db, config, audit_service.LogEvent(event_type="member_join"))
+    await _backdate(db, old_id, 3)
+    await audit_service.record_event(db, config, audit_service.LogEvent(event_type="member_leave"))
+    assert await audit_service.count_events(db, GUILD) == 1
+
+
+# --------------------------------------------------------------------------- #
+# 実行者は推測しない
+# --------------------------------------------------------------------------- #
+def _candidate(
+    *,
+    action: str = "kick",
+    target_id: int | None = 10,
+    seconds_ago: float = 0.0,
+    user_id: int = 77,
+    user_name: str = "モデレーター",
+    count: int | None = None,
+) -> dict:
+    moment = datetime.now(UTC) - timedelta(seconds=seconds_ago)
+    return {
+        "action": action,
+        "target_id": target_id,
+        "created_at": moment.isoformat(),
+        "user_id": user_id,
+        "user_name": user_name,
+        "count": count,
+    }
+
+
+def test_select_audit_actor_accepts_exact_single_match():
+    candidates = [_candidate(), _candidate(action="ban", target_id=10, user_id=88)]
+    match = audit_service.select_audit_actor(candidates, action="kick", target_id=10, happened_at=datetime.now(UTC))
+    assert match is not None and match["user_id"] == 77
+
+
+def test_select_audit_actor_rejects_everything_else():
+    now = datetime.now(UTC)
+    # 対象が違う
+    assert (
+        audit_service.select_audit_actor([_candidate(target_id=11)], action="kick", target_id=10, happened_at=now)
+        is None
+    )
+    # 種別が違う
+    assert (
+        audit_service.select_audit_actor([_candidate(action="ban")], action="kick", target_id=10, happened_at=now)
+        is None
+    )
+    # 時刻が許容差を超えてずれている
+    assert (
+        audit_service.select_audit_actor([_candidate(seconds_ago=30)], action="kick", target_id=10, happened_at=now)
+        is None
+    )
+    # 複数一致したら誰かを犯人扱いしない
+    assert (
+        audit_service.select_audit_actor(
+            [_candidate(), _candidate(user_id=99)], action="kick", target_id=10, happened_at=now
+        )
+        is None
+    )
+    # 一括削除は件数まで一致しないと採用しない
+    assert (
+        audit_service.select_audit_actor(
+            [_candidate(action="message_bulk_delete", target_id=10, count=3)],
+            action="message_bulk_delete",
+            target_id=10,
+            happened_at=now,
+            count=5,
+        )
+        is None
+    )
+    # 対象不明のイベントでは実行者を決めない
+    assert (
+        audit_service.select_audit_actor([_candidate(target_id=None)], action="kick", target_id=None, happened_at=now)
+        is None
+    )
+
+
+def test_select_audit_actor_ignores_broken_candidates():
+    now = datetime.now(UTC)
+    broken = [{"action": "kick", "target_id": "x", "created_at": "not-a-date", "user_id": 1}]
+    assert audit_service.select_audit_actor(broken, action="kick", target_id=10, happened_at=now) is None
+
+
+# --------------------------------------------------------------------------- #
+# 送信先の公開チェック・メンション無効化
+# --------------------------------------------------------------------------- #
+def _fake_channel(*, public: bool, can_send: bool = True, can_embed: bool = True) -> MagicMock:
+    channel = MagicMock(spec=discord.TextChannel)
+    channel.id = 999
+    channel.name = "audit-log"
+    channel.mention = "#audit-log"
+    channel.guild.id = GUILD
+    channel.permissions_for.return_value = SimpleNamespace(
+        view_channel=public, send_messages=can_send, embed_links=can_embed
+    )
+    return channel
+
+
+def test_log_channel_problem_blocks_public_channels():
+    from cogs.logging import log_channel_problem
+
+    guild = MagicMock(spec=discord.Guild)
+    guild.id = GUILD
+    guild.default_role = MagicMock(spec=discord.Role)
+    problem = log_channel_problem(_fake_channel(public=True), guild)
+    assert problem is not None and "非公開" in problem
+    assert log_channel_problem(_fake_channel(public=False), guild) is None
+
+
+def test_log_channel_problem_checks_bot_permissions():
+    from cogs.logging import log_channel_problem
+
+    guild = MagicMock(spec=discord.Guild)
+    guild.id = GUILD
+    guild.default_role = MagicMock(spec=discord.Role)
+    channel = _fake_channel(public=False, can_send=False)
+    me = MagicMock(spec=discord.Member)
+    # @everyone は閲覧不可、Bot は送信不可。
+    channel.permissions_for.side_effect = lambda target: SimpleNamespace(
+        view_channel=False, send_messages=False, embed_links=True
+    )
+    problem = log_channel_problem(channel, guild, me)
+    assert problem is not None and "メッセージを送信" in problem
+
+
+def test_log_channel_problem_rejects_non_text_channel():
+    from cogs.logging import log_channel_problem
+
+    guild = MagicMock(spec=discord.Guild)
+    voice = MagicMock(spec=discord.VoiceChannel)
+    problem = log_channel_problem(voice, guild)
+    assert problem is not None and "テキストチャンネル" in problem
+
+
+def test_every_send_in_logging_cog_disables_mentions():
+    """ログ送信は本文・表示名によるメンション誤爆を防ぐため、常に所有メンション無効。"""
+    tree = ast.parse((ROOT / "cogs" / "logging.py").read_text(encoding="utf-8"))
+    sends = 0
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call) or not isinstance(node.func, ast.Attribute):
+            continue
+        if node.func.attr != "send":
+            continue
+        # `ctx.send` は管理者への返信（Embed）であり、ログ送信ではない。
+        if isinstance(node.func.value, ast.Name) and node.func.value.id == "ctx":
+            continue
+        sends += 1
+        keywords = {keyword.arg: keyword.value for keyword in node.keywords}
+        value = keywords.get("allowed_mentions")
+        assert isinstance(value, ast.Call), "allowed_mentions を明示してください"
+        assert isinstance(value.func, ast.Attribute) and value.func.attr == "none"
+        assert isinstance(value.func.value, ast.Attribute) and value.func.value.attr == "AllowedMentions"
+    assert sends >= 3, "送信箇所が見つかりません"
+
+
+def test_log_embed_hides_content_when_absent():
+    from cogs.logging import event_embed
+
+    embed = event_embed(audit_service.LogEvent(event_type="message_delete", channel_id=1, message_id=2))
+    names = [field.name for field in embed.fields]
+    assert "本文" not in names
+    assert "実行者" in names and "チャンネル" in names
+
+    with_content = event_embed(
+        audit_service.LogEvent(event_type="message_delete", channel_id=1, message_id=2, content="本文あり")
+    )
+    assert "本文あり" in [field.value for field in with_content.fields]
+    assert any("不明（未特定）" in field.value for field in with_content.fields)
+
+
+# --------------------------------------------------------------------------- #
+# スキーマ v12 への移行
+# --------------------------------------------------------------------------- #
+async def test_migration_from_v11_adds_audit_tables(tmp_path, monkeypatch):
+    old_migrations = tuple(item for item in database_module.MIGRATIONS if item[0] <= 11)
+    monkeypatch.setattr(database_module, "MIGRATIONS", old_migrations)
+    path = tmp_path / "legacy.db"
+    legacy = Database(path)
+    await legacy.connect()
+    assert await legacy.schema_version() == 11
+    await legacy.close()
+    monkeypatch.undo()
+
+    upgraded = Database(path)
+    await upgraded.connect()
+    try:
+        assert await upgraded.schema_version() == 12
+        cursor = await upgraded.conn.execute(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name LIKE 'audit_log_%'"
+        )
+        tables = {row["name"] for row in await cursor.fetchall()}
+        await cursor.close()
+        assert tables == {"audit_log_config", "audit_log_events"}
+        # 既存データはそのまま（移行で消さない）。
+        await upgraded.conn.execute("SELECT * FROM guild_settings LIMIT 1")
+        assert (await audit_service.get_config(upgraded, GUILD)).enabled is False
+    finally:
+        await upgraded.close()
