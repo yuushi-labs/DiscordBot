@@ -539,9 +539,13 @@ class _FakeChannel:
             raise self._send_error
         self.sent.append({"content": content, "allowed_mentions": allowed_mentions})
         self._next_id += 1
-        message = SimpleNamespace(id=self._next_id)
+        message = SimpleNamespace(id=self._next_id, delete=self._delete_sent)
         self.last_message_id = message.id
         return message
+
+    async def _delete_sent(self) -> None:
+        self.sent_deleted = getattr(self, "sent_deleted", [])
+        self.sent_deleted.append(self.last_message_id)
 
 
 def _fake_guild() -> SimpleNamespace:
@@ -838,3 +842,20 @@ async def test_record_post_rejects_a_recreated_registration(db):
         expected_last_message_id=None,
         expected_created_at=second.created_at,
     )
+
+
+async def test_post_discards_the_message_when_recording_fails(bot, db, monkeypatch):
+    cog = bot.get_cog("Sticky")
+    await sticky_service.save_config(db, GUILD, enabled=True)
+    await sticky_service.upsert_sticky(db, GUILD, CHANNEL, "本文")
+    channel = _FakeChannel()
+
+    async def boom(*args, **kwargs):
+        raise RuntimeError("書き込みに失敗しました")
+
+    monkeypatch.setattr(sticky_service, "record_post", boom)
+
+    assert await cog._post(_fake_guild(), channel) is None
+    # 記録できなかった 1 件は残さない（古い 1 件を消したあとの二重を防ぐ）。
+    assert channel.sent_deleted == [channel.last_message_id]
+    assert (await sticky_service.get_sticky(db, GUILD, CHANNEL)).last_message_id is None

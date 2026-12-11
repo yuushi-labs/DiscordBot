@@ -49,7 +49,7 @@ logger = logging.getLogger(__name__)
 # 設定の短いキャッシュ（毎メッセージの DB 読み取りを避ける）。
 CONFIG_TTL_SECONDS = 30
 # 再投稿間隔の下限を待つときの 1 回の待ち時間（停止・無効化に早く反応するため刻む）。
-MAX_WAIT_CHUNK_SECONDS = 15
+MAX_WAIT_CHUNK_SECONDS = 30
 # 削除確認 Button の状態（`view_states` の種別）。
 REMOVE_KIND = "sticky_remove"
 
