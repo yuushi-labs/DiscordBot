@@ -1171,7 +1171,10 @@ def create_app(
         raw_channels = form.getlist("ai_excluded_channel_ids")
         payload["ai_excluded_channel_ids"] = raw_channels[0] if len(raw_channels) == 1 else raw_channels
         # 表示時から変わっていない AI 項目は保存対象から外す（編集中の `/ai` 変更を守る）。
-        ai_changed_fields = ai_changes_from_base(form, payload)
+        try:
+            ai_changed_fields = ai_changes_from_base(form, payload)
+        except ValueError as error:
+            return RedirectResponse(f"/guilds/{guild_id}/settings?error={quote(str(error))}", status_code=302)
         payload = {key: value for key, value in payload.items() if key not in AI_FORM_KEYS or key in ai_changed_fields}
         payload["thresholds"] = {
             key: form.get(f"threshold_{key}") for key in STAGE_LABELS if form.get(f"threshold_{key}") not in (None, "")
