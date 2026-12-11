@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import asyncio
+
 import pytest
 from fastapi.testclient import TestClient
 
-from services import guild_settings
+from services import bot_bridge, guild_settings
+from services.database import Database
 from web.app import create_app
 
 from .test_web import GOOD_GUILD, MANAGE_GUILD_ONLY, FakeOAuth, login, seeded, web_settings  # noqa: F401
@@ -203,6 +206,42 @@ def test_setup_ai_changes_ignore_untouched_values():
     base_off = {"ai_moderation_enabled": False, "ai_dry_run": True}
     draft = {"ai_moderation_enabled": True, "ai_dry_run": True, "_ai_base": base_off}
     assert setup._ai_changes(draft, current) == {"ai_moderation_enabled": True}
+
+
+def test_settings_html_keeps_excluded_ids_missing_from_channel_list(seeded):  # noqa: F811
+    """Bot のチャンネル一覧に無い保存済み ID（スレッド等）も選択状態で表示し、消さない。"""
+
+    async def seed() -> None:
+        database = Database(seeded)
+        await database.connect()
+        await guild_settings.update_settings(database, GOOD_GUILD, ai_excluded_channel_ids=[999])
+        await database.close()
+
+    asyncio.run(seed())
+    bot_bridge.set_snapshot(
+        {
+            "ready": True,
+            "guilds": [
+                {
+                    "id": str(GOOD_GUILD),
+                    "name": "管理サーバー",
+                    "member_count": 5,
+                    "channels": [{"id": "1", "name": "general", "type": "text"}],
+                    "roles": [],
+                }
+            ],
+            "latency_ms": 10,
+        }
+    )
+    try:
+        with TestClient(_app(seeded)) as client:
+            login(client)
+            page = client.get(f"/guilds/{GOOD_GUILD}/settings")
+            assert page.status_code == 200
+            assert 'value="999" selected' in page.text
+            assert "一覧にないチャンネル" in page.text
+    finally:
+        bot_bridge.set_snapshot({"ready": False, "guilds": [], "latency_ms": None})
 
 
 async def test_ai_settings_are_persisted_and_validated(db):
