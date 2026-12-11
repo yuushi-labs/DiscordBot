@@ -363,7 +363,7 @@ async def apply_guild_settings(
     if "preset" in payload:
         preset = str(payload.get("preset") or "standard")
         if preset not in tuning.PRESET_MULTIPLIERS:
-            raise ValueError("プリセットは relaxed / standard / strict のいずれかを指定してください。")
+            raise ValueError("厳しさ設定は relaxed / standard / strict のいずれかを指定してください。")
         fields["preset"] = preset
     if "dry_run" in payload:
         # 認可判定と同じ正規化を使う（`"TRUE"` を認可側だけ ON と読ませない）。
@@ -1468,7 +1468,7 @@ def create_app(
         detection = await detection_service.get(db(request), detection_id)
         if detection is None or detection.guild_id != guild_id:
             return RedirectResponse(f"/guilds/{guild_id}/logs?error=not_found", status_code=302)
-        # 検知の解除・Heat のリセット・監査ログを 1 つのトランザクションで行う。
+        # 検知の解除・危険度のリセット・監査ログを 1 つのトランザクションで行う。
         released_by = _to_int(session.user_id) or 0
         released = await detection_service.release_and_reset_heat(
             db(request),
@@ -1826,7 +1826,7 @@ def create_app(
             "detection_id": detection_id,
             "released": True,
             "discord_punishment_released": False,
-            "note": "検知の解除と Heat のリセットのみ行いました。Discord 上のタイムアウト・隔離は Bot の「誤検知として解除」で解除してください。",
+            "note": "検知の解除と危険度のリセットのみ行いました。Discord 上のタイムアウト・隔離は Bot の「誤検知として解除」で解除してください。",
         }
 
     @app.get("/api/guilds/{guild_id}/audit-logs")
