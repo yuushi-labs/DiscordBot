@@ -344,6 +344,12 @@ class Levels(commands.Cog):
         一時的な失敗は残し（上限 `MAX_REWARD_ATTEMPTS` 回まで）、次の周期で再試行する。
         戻り値は付与できなかった理由の一覧（コマンドの結果表示に使う）。
         """
+        # 定期タスクとアンロードが同時に同じ行を処理しないよう、フラッシュと同じロックで排他する。
+        async with self._flush_lock:
+            return await self._process_pending_rewards_locked(guild, user_id=user_id)
+
+    async def _process_pending_rewards_locked(self, guild: discord.Guild, *, user_id: int | None = None) -> list[str]:
+        """`_process_pending_rewards()` の本体（`_flush_lock` を取った状態で呼ぶ）。"""
         try:
             rows = await levels_service.pending_rewards(self.bot.db, guild.id)
             if not rows:
