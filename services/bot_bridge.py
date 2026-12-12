@@ -54,7 +54,13 @@ def has_action_runner() -> bool:
 
 
 async def run_action(name: str, payload: dict[str, Any] | None = None) -> dict[str, Any]:
-    """Bot 側の操作を実行する（未登録なら `BotUnavailable`）。"""
+    """Bot 側の操作を実行する（未登録なら `BotUnavailable`）。
+
+    タイムアウトは意図的に付けていない。`sticky.sync` は「送信中の貼り直しが終わるのを待つ」
+    処理を含み、待っている側でキャンセルすると、送信途中の投稿タスクまで取り消して
+    重複・欠落を作り得る（ブラウザを閉じたときと同じ中断になる）。Bot が応答しない
+    場合は、各操作側の REST タイムアウトと、画面の再読み込みで回復する前提にしている。
+    """
     runner = _action_runner
     if runner is None:
         raise BotUnavailable(

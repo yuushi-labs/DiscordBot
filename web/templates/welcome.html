@@ -9,7 +9,7 @@
 </section>
 
 {% if saved %}<p class="alert alert-ok">保存しました。次に誰かが入室したときから新しい設定で送信します。</p>{% endif %}
-{% if error %}<p class="alert alert-warn">保存できませんでした: {{ error }}</p>{% endif %}
+{% if error %}<p class="alert alert-error">保存できませんでした: {{ error }}</p>{% endif %}
 
 <div class="split">
   <form method="post" action="/guilds/{{ guild.id }}/welcome" class="stack" data-confirm="この内容でウェルカム設定を保存しますか？" data-dirty-form>
@@ -64,6 +64,12 @@
       {% with name='auto_role_ids', label='入室時に付けるロール', hint='入室した人全員に付きます。', current_ids=settings.auto_role_ids, extra_roles=extra_auto_roles, size=5 %}
       {% include "_role_multiselect.html" %}
       {% endwith %}
+      {% if not can_assign_roles %}
+      <p class="alert alert-warn small">
+        自動付与ロールの変更と、自動付与を有効にすることは管理者（Administrator）だけが行えます（保存しようとすると拒否されます）。
+        メッセージ・通知チャンネル・色はこのまま保存できます。
+      </p>
+      {% endif %}
       <p class="alert alert-warn small">Bot のロールが対象ロールより下にあると付与に失敗します。サーバー設定 → ロール で Bot を上へ移動してください。</p>
     </section>
 

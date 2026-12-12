@@ -16,7 +16,13 @@
   </div>
 </section>
 
-{% if not cards %}
+{% if permission_error %}
+<section class="card empty">
+  <h2>Discord の権限を確認できませんでした</h2>
+  <p>サーバーの一覧を Discord に問い合わせられませんでした（Discord 側の不調か、ログインの有効期限切れの可能性があります）。<br />少し待ってから再読み込みするか、いったんログアウトして入り直してください。</p>
+  <p class="muted small">Discord 側の不調のときは、少し待つと元に戻ります。権限を外された（剥がされた）サーバーは、入り直した後に一覧から消えます。</p>
+</section>
+{% elif not cards %}
 <section class="card empty">
   <h2>操作できるサーバーがありません</h2>
   <p>Discord の「管理者」または「サーバー管理」権限を持つサーバーだけがここに表示されます。Bot を導入したサーバーの管理者に確認してください。</p>

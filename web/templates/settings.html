@@ -58,6 +58,17 @@
 
   <section class="card">
     <h2>通知先・ロール</h2>
+    {% if not can_change_roles %}
+    <p class="alert alert-warn small">
+      ロールの設定（管理者・モデレーター、除外ロール）を変えるには、管理者（Administrator）か、
+      「サーバー管理」と「ロールの管理」の両方の権限が必要です。通知先チャンネル・厳しさ設定・お試し監視はこのまま保存できます。
+    </p>
+    {% endif %}
+    {% if not can_assign_roles %}
+    <p class="alert alert-warn small">
+      隔離ロールの変更と AI モデレーションの設定変更は管理者（Administrator）だけが行えます（保存しようとすると拒否されます）。
+    </p>
+    {% endif %}
     <div class="form-grid">
       <label class="field">
         <span>ログチャンネル（検知・処罰・チケット）</span>

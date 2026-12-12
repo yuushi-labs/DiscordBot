@@ -290,7 +290,9 @@ class DetectionReleaseView(discord.ui.View):
         await interaction.response.defer()
 
         # 検知の解除（一度きり・guild/user 一致）は最初の 1 回だけ確定する。
-        # すでに解除済みなら副作用を一切実行しない。
+        # ただし Web ダッシュボードから先に解除されている（DB は解除済み・このボタンの
+        # payload は未更新）ことがある。そのときも Discord 側の処置解除は続行する
+        # （下の処置解除は冪等。ここで打ち切るとタイムアウト・隔離が残ったままになる）。
         if not state.payload.get("released"):
             released = await detections.release_and_reset_heat(
                 self.bot.db,
@@ -299,19 +301,37 @@ class DetectionReleaseView(discord.ui.View):
                 user_id=user_id,
                 released_by=interaction.user.id,
             )
-            if not released:
-                await view_state.delete(self.bot.db, interaction.message.id)
-                await interaction.edit_original_response(
-                    embed=info_embed(
-                        "解除済みです",
-                        "この検知はすでに解除されています（ボタンはもう使えません）。"
-                        "現在かかっている処置は、必要ならサーバーのメンバー設定から解除してください。",
-                    ),
-                    view=None,
+            if released:
+                # Heat は release_and_reset_heat でリセット済み。段階の重複判定も消す。
+                self.cog.forget_stage(interaction.guild.id, user_id)
+            else:
+                existing = await detections.get(self.bot.db, detection_id)
+                already_released = (
+                    existing is not None
+                    and existing.guild_id == interaction.guild.id
+                    and existing.user_id == user_id
+                    and existing.released_at is not None
                 )
-                return
-            # Heat は release_and_reset_heat でリセット済み。段階の重複判定も消す。
-            self.cog.forget_stage(interaction.guild.id, user_id)
+                if not already_released:
+                    await view_state.delete(self.bot.db, interaction.message.id)
+                    await interaction.edit_original_response(
+                        embed=info_embed(
+                            "解除済みです",
+                            "この検知はすでに解除されています（ボタンはもう使えません）。"
+                            "現在かかっている処置は、必要ならサーバーのメンバー設定から解除してください。",
+                        ),
+                        view=None,
+                    )
+                    return
+                # ほかの経路で解除済みの記録を残し、この後も処置解除だけ続ける
+                # （再起動や押し直しで、解除済みの検知をもう一度書き換えない）。
+                await view_state.update_payload(
+                    self.bot.db,
+                    interaction.message.id,
+                    kind="detection_alert",
+                    fields={"released": True},
+                    require_status=None,
+                )
 
         # Discord 側の処置解除（冪等）。失敗しても「解除済み」の記録は残し、
         # ボタンを残して失敗した処置だけ再試行できるようにする。

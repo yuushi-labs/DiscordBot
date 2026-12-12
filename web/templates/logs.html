@@ -8,7 +8,7 @@
   </div>
 </section>
 
-{% if released == 'web' %}<p class="alert alert-ok">検知を解除し、残っている危険度もリセットしました。Discord 上のタイムアウト・隔離ロールは残っているため、必要なら Bot の「誤検知として解除」で解除してください。</p>{% elif released %}<p class="alert alert-ok">誤検知として解除しました。残っている危険度もリセットしました。</p>{% endif %}
+{% if released == 'web' %}<p class="alert alert-ok">検知を解除し、残っている危険度もリセットしました。Discord 上のタイムアウト・隔離ロールは残っているため、必要なら検知ログの「誤検知として解除」ボタンを押してください（Web からの解除済みでも、残っている処置だけを解除できます）。</p>{% elif released %}<p class="alert alert-ok">誤検知として解除しました。残っている危険度もリセットしました。</p>{% endif %}
 {% if error == 'already_released' %}<p class="alert alert-warn">この検知はすでに解除済みです。</p>{% endif %}
 {% if error == 'not_found' %}<p class="alert alert-error">検知ログが見つかりません。</p>{% endif %}
 

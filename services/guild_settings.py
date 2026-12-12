@@ -296,7 +296,7 @@ def _coerce_id(value: Any, *, field_name: str) -> int | None:
         text = value.strip()
         if not text:
             return None
-        if not text.isdigit():
+        if not text.isdecimal():
             raise ValueError(f"{field_name} は数値の ID で指定してください。")
         value = int(text)
     if not isinstance(value, int):

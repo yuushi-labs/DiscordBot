@@ -1,0 +1,25 @@
+{% extends "base.html" %}
+{% block title %}{{ heading }}{% endblock %}
+{% block content %}
+<section class="hero">
+  <div>
+    <h1>{{ heading }}</h1>
+    <p class="lead">{{ detail }}</p>
+  </div>
+  <div class="status-strip">
+    <span class="badge badge-warn">{{ status_code }}</span>
+  </div>
+</section>
+
+<section class="card">
+  <div class="actions">
+    <a class="button button-primary" href="/">ダッシュボードへ戻る</a>
+    {% if guild %}<a class="button" href="/guilds/{{ guild.id }}/settings">このサーバーの設定</a>{% endif %}
+  </div>
+  <p class="muted small">
+    この画面は、ダッシュボードのページを開いたときに「表示できない理由」をお知らせするためのものです。
+    操作できるサーバーは、Discord の「管理者」または「サーバー管理」権限を持つサーバーだけです。
+    権限を変えた直後は、いったんログアウトして入り直すと最新の状態になります。
+  </p>
+</section>
+{% endblock %}

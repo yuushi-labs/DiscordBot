@@ -455,7 +455,8 @@ def member_outranks(actor: discord.abc.User | discord.Member, target: discord.Me
 def parse_message_id(value: object) -> int:
     """メッセージ ID を検証して返す（桁数外・非数値は `ValueError`）。"""
     text = str(value or "").strip()
-    if not text.isdigit() or not (tuning.MIN_SNOWFLAKE_DIGITS <= len(text) <= tuning.MAX_SNOWFLAKE_DIGITS):
+    # `isdigit()` は `²` のような `int()` で変換できない文字も通すため、十進数字だけを受け付ける。
+    if not text.isdecimal() or not (tuning.MIN_SNOWFLAKE_DIGITS <= len(text) <= tuning.MAX_SNOWFLAKE_DIGITS):
         raise ValueError("メッセージ ID は 17〜20 桁程度の数字で指定してください。")
     return int(text)
 

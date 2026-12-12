@@ -23,9 +23,11 @@ from typing import Any
 from urllib.parse import quote, urlencode
 
 from fastapi import Depends, FastAPI, HTTPException, Request
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
+from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from services import (
     ai_moderation,
@@ -521,9 +523,15 @@ def _require_int(value: Any, *, field_name: str) -> int | None:
     if isinstance(value, (list, dict, tuple, bool)):
         raise ValueError(f"{field_name} は数値の ID で指定してください。")
     text = str(value).strip()
-    if not text.isdigit():
+    # `isdigit()` は `²`・`①` のような「数字に見えるが `int()` で読めない文字」も True に
+    # なり、Python の内部メッセージ（`invalid literal for int() ...`）が画面に出ていた。
+    # 十進数字（`isdecimal()`）だけを通し、変換も念のため守る。
+    if not text.isdecimal():
         raise ValueError(f"{field_name} は数値の ID で指定してください。")
-    number = int(text)
+    try:
+        number = int(text)
+    except ValueError as exc:  # 十進数字なのに読めない文字（想定外）も同じ案内にする
+        raise ValueError(f"{field_name} は数値の ID で指定してください。") from exc
     if not 1 <= number <= tuning.MAX_SNOWFLAKE:
         raise ValueError(f"{field_name} の ID が範囲外です。")
     return number
@@ -1266,11 +1274,15 @@ def create_app(
         cards: list[dict[str, Any]] = []
         # 概要も fail-closed にする。Discord の権限を再確認できないときは、
         # 保存済み一覧から集計を出さない（権限剥奪後・失効後も見えてしまうため）。
+        permission_error = False
         try:
             guilds = await current_guilds(session)
-        except HTTPException:
+        except HTTPException as error:
             guilds = []
-            logger.warning("権限を確認できないため、概要の集計を表示しません user=%s", session.user_id)
+            permission_error = True
+            logger.warning(
+                "権限を確認できないため、概要の集計を表示しません user=%s detail=%s", session.user_id, error.detail
+            )
         for guild in guilds:
             guild_id = _to_int(guild.get("id"))
             if guild_id is None:
@@ -1303,6 +1315,7 @@ def create_app(
             guild_total=len(cards),
             present_total=present,
             absent_total=len(cards) - present,
+            permission_error=permission_error,
         )
 
     def settings_snapshot(settings: guild_settings.GuildSettings) -> dict[str, Any]:
@@ -1447,6 +1460,9 @@ def create_app(
             guild=guild,
             active="settings",
             settings=current,
+            # 画面の入力可否の案内に使う（保存時の認可と同じ基準。Discord のコマンドと同じ権限）。
+            can_change_roles=role_validation.can_change_role_settings(guild, dev=session.dev),
+            can_assign_roles=role_validation.can_assign_role_hierarchy(guild, dev=session.dev),
             thresholds=thresholds,
             weights=heat.weights_for(current.overrides),
             weight_labels=WEIGHT_LABELS,
@@ -1620,6 +1636,8 @@ def create_app(
             guild=guild,
             active="welcome",
             settings=current,
+            # 自動付与ロールは参加者全員に付くため、変更と「ON にする」は管理者だけ（保存時の認可と同じ基準）。
+            can_assign_roles=role_validation.can_assign_role_hierarchy(guild, dev=session.dev),
             channels=snapshot.get("channels") or [],
             roles=roles,
             extra_auto_roles=extra_auto_roles,
@@ -3600,7 +3618,7 @@ def create_app(
             "detection_id": detection_id,
             "released": True,
             "discord_punishment_released": False,
-            "note": "検知の解除と危険度のリセットのみ行いました。Discord 上のタイムアウト・隔離は Bot の「誤検知として解除」で解除してください。",
+            "note": "検知の解除と危険度のリセットのみ行いました。Discord 上のタイムアウト・隔離は、検知ログの「誤検知として解除」ボタンで解除できます。",
         }
 
     @app.get("/api/guilds/{guild_id}/audit-logs")
@@ -3623,10 +3641,78 @@ def create_app(
             for log in logs
         ]
 
-    @app.exception_handler(HTTPException)
-    async def http_error(request: Request, exc: HTTPException):
+    # 画面のページを開いたときのエラーは、JSON をそのまま見せずに読める案内にする
+    # （サーバー一覧が古い・権限を剥がされたあとにブックマークから開いた、などで起きる）。
+    # `/api/...` は従来どおり JSON を返す（呼び出し側が `detail` を読むため）。
+    ERROR_HEADINGS = {
+        400: "入力内容を確認してください",
+        403: "この操作をする権限がありません",
+        404: "ページが見つかりません",
+        409: "ほかの操作と重なりました",
+        429: "リクエストが多すぎます",
+    }
+
+    def accepts_html(request: Request) -> bool:
+        """ブラウザの画面として開かれたか（API の呼び出しかを分ける）。"""
+        if request.url.path.startswith(("/api/", "/static/")):
+            return False
+        # fetch/axios の既定は `*/*` なので、それも画面として扱う（JSON を期待するのは `/api/`）。
+        accept = request.headers.get("accept", "")
+        return "application/json" not in accept or "text/html" in accept
+
+    async def error_page(
+        request: Request, *, status_code: int, detail: str, heading: str | None = None
+    ) -> HTMLResponse:
+        """エラーを、ブラウザで読める案内ページにする（JSON をそのまま見せない）。"""
+        session = None
+        try:
+            session = await current_session(request)
+        except Exception:  # noqa: BLE001 - 案内の表示をセッションの読み取りに依存させない
+            logger.exception("エラー画面用のセッションを読めませんでした")
+        context: dict[str, Any] = {
+            "status_code": status_code,
+            "heading": heading or ERROR_HEADINGS.get(status_code, "このページは表示できません"),
+            "detail": detail,
+            "session": session,
+            "guild": None,
+            "guilds": [],
+            "csrf": session.csrf if session is not None else "",
+            "presets": PRESETS,
+            "stage_labels": STAGE_LABELS,
+            "bot_status": bot_bridge.get_snapshot(),
+            "uptime": bot_bridge.uptime_seconds(),
+            "invite_url": build_invite_url(web_settings.client_id),
+            "asset_version": version,
+            "guild_icon_url": guild_icon_url,
+            "avatar_url": avatar_url(session.user_id, session.avatar) if session is not None else None,
+        }
+        return templates.TemplateResponse(request=request, name="error.html", context=context, status_code=status_code)
+
+    @app.exception_handler(RequestValidationError)
+    async def validation_error(request: Request, exc: RequestValidationError):
+        """パスの ID が数字でない、など型の検証に失敗したときの応答。
+
+        画面のページは読める案内（HTML）にし、`/api/...` は従来どおり 422 の JSON を返す。
+        """
+        if accepts_html(request):
+            return await error_page(
+                request,
+                status_code=400,
+                detail="URL の指定（サーバー ID など）を確認してください。ダッシュボードの一覧から開き直すと確実です。",
+            )
+        return JSONResponse({"detail": exc.errors()}, status_code=422)
+
+    # `StarletteHTTPException` で登録する（FastAPI の `HTTPException` はその派生なので、
+    # 存在しない URL の 404 も同じ案内になる）。
+    @app.exception_handler(StarletteHTTPException)
+    async def http_error(request: Request, exc: StarletteHTTPException):
         if exc.status_code == 302:
-            return RedirectResponse(exc.headers.get("Location", "/login"), status_code=302)
+            location = (exc.headers or {}).get("Location", "/login")
+            return RedirectResponse(location, status_code=302)
+        if exc.status_code >= 400 and accepts_html(request):
+            return await error_page(
+                request, status_code=exc.status_code, detail=str(exc.detail or "このページは表示できません。")
+            )
         return JSONResponse({"detail": exc.detail}, status_code=exc.status_code, headers=exc.headers)
 
     return app
