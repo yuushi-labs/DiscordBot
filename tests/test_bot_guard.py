@@ -1007,3 +1007,35 @@ async def test_edit_uses_cached_webhook_identity_for_the_allowlist(bot, db, monk
     await cog.on_raw_message_edit(payload)
 
     assert message.channel.deleted_ids == []
+
+
+async def test_uncached_regular_bot_edit_is_deleted_without_history(bot, db, monkeypatch):
+    """`member` を持つ通常の Bot の編集は、履歴を読めなくても部分メッセージで削除する。"""
+    await _enable(db, bot_webhook_guard_enabled=True)
+    cog = bot.get_cog("AntiRaid")
+    _capture_logs(cog)
+    guild = FakeGuild()
+    author = FakeMember(member_id=901, guild=guild, bot=True)
+    monkeypatch.setattr(bot, "get_guild", lambda guild_id: guild)
+
+    message = _message(guild, author=author, content="お知らせ", message_id=795)
+    message.channel.fetch_error = discord.Forbidden(
+        types.SimpleNamespace(status=403, reason="Forbidden"), "Missing Read Message History"
+    )
+    payload = types.SimpleNamespace(
+        guild_id=GUILD,
+        channel_id=message.channel.id,
+        message_id=message.id,
+        data={
+            "author": {"id": 901, "bot": True, "username": "helper-bot"},
+            "member": {"roles": []},
+            "content": "discord.gg/evil",
+            "embeds": [],
+        },
+        cached_message=None,
+    )
+    await cog.on_raw_message_edit(payload)
+
+    assert message.channel.deleted_ids == [message.id]
+    rows = await detections.recent(db, guild_id=GUILD)
+    assert rows and rows[0].rule == "botguard:invite"

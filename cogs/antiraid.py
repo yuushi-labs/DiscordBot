@@ -1738,7 +1738,9 @@ class AntiRaid(commands.Cog):
             webhook_id = data.get("webhook_id")
             if webhook_id is None and cached is not None:
                 webhook_id = _message_webhook_id(cached)
-            if webhook_id is None and "webhook_id" not in data and cached is None:
+            # 通常の Bot は `member`（サーバー内のメンバー情報）を持つ。Webhook の投稿には付かない。
+            regular_bot = bool((data.get("author") or {}).get("bot")) and data.get("member") is not None
+            if webhook_id is None and "webhook_id" not in data and not regular_bot and cached is None:
                 # Webhook かどうか確認できない（許可済み Webhook かもしれない）ときは、
                 # 推測で消さずに何もしない。
                 logger.info(
