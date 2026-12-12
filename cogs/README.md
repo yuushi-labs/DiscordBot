@@ -374,7 +374,7 @@
 - **サイズ**: payload は 2MB 上限。超えたら保存を拒否し、自動保存は見送る。
 - **監査**: 監査ログが ON なら `backup_create` / `backup_delete` / `backup_settings_update` / `backup_auto_saved` / `backup_auto_skipped` を記録する。管理ログチャンネルへの通知は `@everyone` が閲覧できない非公開チャンネルのときだけ送る。
 - **返信の見え方**: 一覧・詳細・設定・プレビューは共通の `personal_reply` を通し、ギルド設定で「一般コマンドの返信を実行した人だけに表示」が ON ならスラッシュ実行では実行者だけに表示する。
-- **ドライラン差分（`/backup preview` / `/backup diff`）**: 計算は `services/backup.build_preview()` だけ（`discord`・DB を使わない同期の純粋関数）。作成・更新（何が変わるかの要約つき）・変更なし・スキップ（`managed`・Bot と実行者の階層・`@everyone` の権限強化・メンバー個別上書き・種別違い）・危険権限の剥離（ロールとチャンネル上書きの `allow` 側の新規付与分）を、件数と名前で Embed に出す。チャンネルの `topic` は本文を出さず「未設定 → 設定 / 設定 → 未設定 / 変更」とだけ表示し、権限ビット列・生 JSON など秘密値になりうる値は出さない。Embed は 1024 文字/25 フィールド/6000 文字に収め、入りきらない分は「…ほか N 件」とフッターで伝える。他ギルドの ID は `get_snapshot()` と payload の `guild.id` で拒否する。
+- **ドライラン差分（`/backup preview` / `/backup diff`）**: 計算は `services/backup.build_preview()` だけ（`discord`・DB を使わない同期の純粋関数）。作成・更新（何が変わるかの要約つき）・変更なし・スキップ（`managed`・Bot と実行者の階層・`@everyone` の権限強化（チャンネル上書きも含む）・復元されないロール向けの上書き・メンバー個別上書き・種別違い）・危険権限の剥離（ロールとチャンネル上書きの `allow` 側の新規付与分）を、件数と名前で Embed に出す。チャンネルの `topic` は本文を出さず「未設定 → 設定 / 設定 → 未設定 / 変更」とだけ表示し、権限ビット列・生 JSON など秘密値になりうる値は出さない。**実行者が閲覧できないチャンネルは名前を「非公開チャンネル」と伏せる**（`_hidden_channel_ids`。判定できないときも伏せる）。Embed は 1024 文字/25 フィールド/6000 文字に収め、切り詰めたときは「…ほか N 件」とフッターで必ず伝える。他ギルドの ID は `get_snapshot()` と payload の `guild.id` で拒否し、範囲外の ID は SQLite に渡さず「見つかりません」を返す。
 
 ## cogs/starboard.py — スターボード
 

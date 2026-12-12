@@ -568,3 +568,171 @@ async def test_unknown_backup_id_is_reported_without_writing(bot, db, monkeypatc
     )
     await cog._show_preview(ctx, 999)
     assert embeds and "見つかりません" in embeds[-1].title
+
+
+# --------------------------------------------------------------------------- #
+# Qodo レビューの指摘（表示の安全側・入力検証）
+# --------------------------------------------------------------------------- #
+def test_hidden_channels_are_masked_and_category_labels_too():
+    backup_payload = _payload(
+        GUILD,
+        roles=[_role(9, "Member")],
+        channels=[
+            _channel(20, "秘密カテゴリ", type="category"),
+            _channel(21, "秘密チャンネル", category_id=20, slowmode_delay=30),
+            _channel(22, "ふつう", category_id=20),
+        ],
+    )
+    current_payload = _payload(
+        GUILD,
+        roles=[_role(9, "Member")],
+        channels=[
+            _channel(20, "秘密カテゴリ", type="category"),
+            _channel(21, "秘密チャンネル", category_id=20, slowmode_delay=0),
+            _channel(22, "ふつう", category_id=20),
+        ],
+    )
+    preview = backup_service.build_preview(
+        backup_payload,
+        current_payload,
+        guild_id=GUILD,
+        bot_top_position=10,
+        hidden_channel_ids={20, 21},
+    )
+    # カテゴリ・チャンネルはどちらも既存なので「作成」は無い。
+    assert preview.creates == []
+    updated = {change.item.id: change.changes for change in preview.updates}
+    assert updated[21] == ("低速モード: 0 秒 → 30 秒",)
+    text = json.dumps(backup_cog.preview_embed(_snapshot(backup_payload), preview).to_dict(), ensure_ascii=False)
+    assert "秘密チャンネル" not in text
+    assert "秘密カテゴリ" not in text
+    assert backup_service.MASKED_CHANNEL_NAME in text
+    assert backup_service.PREVIEW_HIDDEN_NOTICE in preview.notes
+
+
+def test_hidden_channel_name_is_masked_in_the_name_change_line():
+    backup_payload = _payload(GUILD, roles=[], channels=[_channel(21, "秘密の新しい名前")])
+    current_payload = _payload(GUILD, roles=[], channels=[_channel(21, "秘密の古い名前")])
+    preview = backup_service.build_preview(backup_payload, current_payload, guild_id=GUILD, hidden_channel_ids={21})
+    change = preview.updates[0]
+    assert change.item.name == backup_service.MASKED_CHANNEL_NAME
+    assert change.changes == ("名前: 非公開チャンネル → 非公開チャンネル",)
+
+
+def test_everyone_overwrite_that_widens_access_is_skipped():
+    current_payload = _payload(
+        GUILD,
+        roles=[_role(100, "@everyone", position=0)],
+        channels=[
+            _channel(
+                21,
+                "general",
+                overwrites=[
+                    {"target_id": 100, "target_type": "role", "allow": 0, "deny": 1 << 10},
+                ],
+            )
+        ],
+    )
+    backup_payload = _payload(
+        GUILD,
+        roles=[_role(100, "@everyone", position=0)],
+        channels=[
+            _channel(
+                21,
+                "general",
+                overwrites=[
+                    {"target_id": 100, "target_type": "role", "allow": 1 << 10, "deny": 0},
+                ],
+            )
+        ],
+    )
+    preview = backup_service.build_preview(backup_payload, current_payload, guild_id=GUILD)
+    skip = next(s for s in preview.skips if s.reason == backup_service.SKIP_EVERYONE_ESCALATION)
+    assert skip.item.id == 21
+    assert "view_channel" in skip.detail
+    # 上書きは適用しないので、チャンネル自体は「変更なし」（@everyone ロールも変更なし）。
+    assert {item.id for item in preview.unchanged} == {100, 21}
+    assert preview.updates == []
+
+
+async def test_oversized_backup_ids_are_not_bound_to_sqlite(db):
+    huge = 2**63 + 12345
+    assert await backup_service.get_snapshot(db, GUILD, huge) is None
+    assert await backup_service.delete_snapshot(db, GUILD, huge) is None
+
+
+def test_embed_writer_reports_truncation_with_the_footer():
+    embed = backup_cog.info_embed("タイトル", "説明")
+    writer = backup_cog._EmbedWriter(embed, budget=120)
+    assert writer.add("フィールド", "あ" * 500) is True
+    assert writer.dropped is True
+    assert embed.fields[0].value.endswith("…")
+
+
+def test_live_managed_role_is_skipped_even_if_the_backup_omits_the_flag():
+    legacy_role = {"id": 12, "name": "連携ロール"}  # 旧形式（managed が無い）
+    backup_payload = _payload(GUILD, roles=[legacy_role], channels=[])
+    current_payload = _payload(GUILD, roles=[_role(12, "連携ロール", position=3, managed=True)], channels=[])
+    preview = backup_service.build_preview(backup_payload, current_payload, guild_id=GUILD)
+    assert [skip.reason for skip in preview.skips] == [backup_service.SKIP_MANAGED]
+    assert preview.updates == []
+
+
+def test_actor_top_role_itself_cannot_be_changed():
+    backup_payload = _payload(GUILD, roles=[_role(31, "実行者ロール", position=5, permissions=1024)], channels=[])
+    current_payload = _payload(GUILD, roles=[_role(31, "実行者ロール", position=5)], channels=[])
+    preview = backup_service.build_preview(
+        backup_payload, current_payload, guild_id=GUILD, bot_top_position=10, actor_top_position=5
+    )
+    assert [skip.reason for skip in preview.skips] == [backup_service.SKIP_ACTOR_HIERARCHY]
+
+
+def test_position_above_the_bot_is_not_promised_as_a_move():
+    backup_payload = _payload(GUILD, roles=[_role(9, "Member", position=12, permissions=1024)], channels=[])
+    current_payload = _payload(GUILD, roles=[_role(9, "Member", position=1, permissions=1024)], channels=[])
+    preview = backup_service.build_preview(backup_payload, current_payload, guild_id=GUILD, bot_top_position=10)
+    assert preview.updates == []
+    assert [item.id for item in preview.unchanged] == [9]
+    assert backup_service.PREVIEW_POSITION_NOTICE in preview.notes
+
+
+def test_overwrites_for_roles_that_will_not_exist_are_skipped():
+    backup_payload = _payload(
+        GUILD,
+        roles=[_role(12, "連携ロール", position=3, managed=True)],
+        channels=[
+            _channel(
+                21,
+                "general",
+                overwrites=[{"target_id": 12, "target_type": "role", "allow": 1024, "deny": 0}],
+            )
+        ],
+    )
+    current_payload = _payload(GUILD, roles=[], channels=[_channel(21, "general")])
+    preview = backup_service.build_preview(backup_payload, current_payload, guild_id=GUILD)
+    assert backup_service.SKIP_ROLE_UNAVAILABLE in [skip.reason for skip in preview.skips]
+    assert preview.updates == []
+    assert [item.id for item in preview.unchanged] == [21]
+
+
+def test_headline_says_nothing_will_change_when_only_skips_exist():
+    backup_payload = _payload(GUILD, roles=[], channels=[_channel(21, "general", type="voice")])
+    current_payload = _payload(GUILD, roles=[], channels=[_channel(21, "general", type="text")])
+    preview = backup_service.build_preview(backup_payload, current_payload, guild_id=GUILD)
+    assert preview.has_changes is False and preview.skips
+    embed = backup_cog.preview_embed(_snapshot(backup_payload), preview)
+    assert "差分はすべてスキップ" in embed.description
+
+
+def test_malformed_guild_identity_is_rejected():
+    for value in ("abc", 1.5, True):
+        payload = {"guild": {"id": value}, "roles": [], "channels": []}
+        with pytest.raises(backup_service.PreviewGuildMismatch):
+            backup_service.ensure_same_guild(payload, GUILD)
+
+
+def test_prefix_help_lists_every_backup_subcommand(bot):
+    cog = bot.get_cog("Backup")
+    registered = {command.name for command in cog.backup_group.commands}
+    assert set(backup_cog.BACKUP_SUBCOMMANDS) == registered
+    assert {"preview", "diff"} <= set(backup_cog.BACKUP_SUBCOMMANDS)

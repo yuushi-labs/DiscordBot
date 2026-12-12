@@ -546,9 +546,13 @@ async def latest(db: Database, guild_id: int, *, kind: str | None = None) -> Bac
 
 
 async def get_snapshot(db: Database, guild_id: int, backup_id: int) -> Backup | None:
+    """指定 ID のスナップショット（他ギルド・範囲外の ID は `None`）。"""
+    wanted = _snowflake_id(backup_id)
+    if wanted is None:
+        return None
     cursor = await db.conn.execute(
         "SELECT * FROM backups WHERE guild_id = ? AND id = ?",
-        (guild_id, int(backup_id)),
+        (guild_id, wanted),
     )
     row = await cursor.fetchone()
     await cursor.close()
@@ -567,16 +571,19 @@ async def list_snapshots(db: Database, guild_id: int, *, limit: int = MAX_SLOTS,
 
 async def delete_snapshot(db: Database, guild_id: int, backup_id: int) -> Backup | None:
     """指定 ID のスナップショットを削除して、削除した内容を返す（他ギルドは消さない）。"""
+    wanted = _snowflake_id(backup_id)
+    if wanted is None:
+        return None
     async with db.transaction() as conn:
         cursor = await conn.execute(
             "SELECT * FROM backups WHERE guild_id = ? AND id = ?",
-            (guild_id, int(backup_id)),
+            (guild_id, wanted),
         )
         row = await cursor.fetchone()
         await cursor.close()
         if row is None:
             return None
-        await conn.execute("DELETE FROM backups WHERE guild_id = ? AND id = ?", (guild_id, int(backup_id)))
+        await conn.execute("DELETE FROM backups WHERE guild_id = ? AND id = ?", (guild_id, wanted))
     return _row(row)
 
 
@@ -780,6 +787,7 @@ SKIP_ACTOR_HIERARCHY = "actor_hierarchy"
 SKIP_EVERYONE_ESCALATION = "everyone_escalation"
 SKIP_MEMBER_OVERWRITE = "member_overwrite"
 SKIP_TYPE_MISMATCH = "type_mismatch"
+SKIP_ROLE_UNAVAILABLE = "role_unavailable"
 
 SKIP_REASON_LABELS = {
     SKIP_MANAGED: "Bot 管理・連携ロールのため復元しません",
@@ -788,10 +796,13 @@ SKIP_REASON_LABELS = {
     SKIP_EVERYONE_ESCALATION: "@everyone の権限を強める変更のため見送ります",
     SKIP_MEMBER_OVERWRITE: "メンバー個別の権限上書きは復元対象外です",
     SKIP_TYPE_MISMATCH: "チャンネルの種別が違うため復元しません",
+    SKIP_ROLE_UNAVAILABLE: "復元されないロールの権限上書きは見送ります",
 }
 
 EVERYONE_NAME = "@everyone"
 CHANNEL_TYPE_CATEGORY = "category"
+# 実行者が閲覧できない（または判定できない）チャンネルは名前を伏せる。
+MASKED_CHANNEL_NAME = "非公開チャンネル"
 
 # 安全モード復元の前提（プレビューの注記にそのまま出す）。
 PREVIEW_NOTES = (
@@ -807,6 +818,14 @@ PREVIEW_STRIP_NOTICE = "安全モード復元時は自動で剥離されます�
 PREVIEW_LEGACY_NOTICE = (
     "旧形式（v1）のバックアップは managed・チャンネルの詳細項目などが保存されていないため、"
     "それらの比較と剥離は行いません（比較できる項目だけを表示します）。"
+)
+# 閲覧権限の無いチャンネルの名前を伏せたときの案内。
+PREVIEW_HIDDEN_NOTICE = (
+    "実行した人が閲覧できないチャンネルは、名前を「非公開チャンネル」と表示します（件数と種類はそのまま出します）。"
+)
+# 位置を戻せないロールがあったときの案内。
+PREVIEW_POSITION_NOTICE = (
+    "バックアップの位置が Bot の最上位ロール以上になるロールは、位置を変更しません（他の項目だけ更新します）。"
 )
 
 
@@ -1134,15 +1153,30 @@ def _permission_change(target: int, current: int) -> str | None:
     return "権限: " + " / ".join(parts)
 
 
-def _role_changes(snapshot: dict[str, Any], current: dict[str, Any], target_permissions: int) -> list[str]:
-    """既存ロールの差分を「名前: 旧 → 新」の形で返す（保存されていない項目は比較しない）。"""
+def _role_changes(
+    snapshot: dict[str, Any],
+    current: dict[str, Any],
+    target_permissions: int,
+    *,
+    bot_top_position: int | None = None,
+) -> tuple[list[str], bool]:
+    """既存ロールの差分を「名前: 旧 → 新」の形で返す（保存されていない項目は比較しない）。
+
+    戻り値は `(変更の一覧, 位置を戻せなかったか)`。バックアップの位置が Bot の最上位ロール以上に
+    なる場合は移動できないので、位置の変更として数えない（`True` を返して注記に使う）。
+    """
     changes: list[str] = []
+    unreachable_position = False
     if "name" in snapshot and "name" in current and snapshot["name"] != current["name"]:
         changes.append(f"名前: {current['name']} → {snapshot['name']}")
     if "color" in snapshot and "color" in current and snapshot["color"] != current["color"]:
         changes.append(f"色: {_format_color(current['color'])} → {_format_color(snapshot['color'])}")
     if "position" in snapshot and "position" in current and snapshot["position"] != current["position"]:
-        changes.append(f"位置: {current['position']} → {snapshot['position']}")
+        target = _to_int(snapshot["position"])
+        if bot_top_position is not None and target is not None and target >= bot_top_position:
+            unreachable_position = True
+        else:
+            changes.append(f"位置: {current['position']} → {snapshot['position']}")
     if "permissions" in snapshot and "permissions" in current:
         text = _permission_change(target_permissions, int(current["permissions"]))
         if text:
@@ -1151,7 +1185,7 @@ def _role_changes(snapshot: dict[str, Any], current: dict[str, Any], target_perm
         changes.append(f"表示を分ける: {_on_off(current['hoist'])} → {_on_off(snapshot['hoist'])}")
     if "mentionable" in snapshot and "mentionable" in current and snapshot["mentionable"] != current["mentionable"]:
         changes.append(f"メンション可: {_on_off(current['mentionable'])} → {_on_off(snapshot['mentionable'])}")
-    return changes
+    return changes, unreachable_position
 
 
 def _channel_changes(
@@ -1160,11 +1194,18 @@ def _channel_changes(
     *,
     names: dict[int, str],
     overwrite_changes: list[str],
+    hidden: bool = False,
 ) -> list[str]:
-    """既存チャンネルの差分。トピックは本文を出さず「変更」とだけ表示する（秘密値対策）。"""
+    """既存チャンネルの差分。トピックは本文を出さず「変更」とだけ表示する（秘密値対策）。
+
+    `hidden` は実行者が閲覧できないチャンネル。名前は伏せ字にして、非公開チャンネルの名前を
+    `manage_guild` を持つだけの人に見せない。
+    """
     changes: list[str] = []
+    before_name = MASKED_CHANNEL_NAME if hidden else current.get("name")
+    after_name = MASKED_CHANNEL_NAME if hidden else snapshot.get("name")
     if "name" in snapshot and "name" in current and snapshot["name"] != current["name"]:
-        changes.append(f"名前: {current['name']} → {snapshot['name']}")
+        changes.append(f"名前: {before_name} → {after_name}")
     if "position" in snapshot and "position" in current and snapshot["position"] != current["position"]:
         changes.append(f"位置: {current['position']} → {snapshot['position']}")
     if "category_id" in snapshot and "category_id" in current and snapshot["category_id"] != current["category_id"]:
@@ -1214,6 +1255,10 @@ class _OverwritePlan:
     changes: list[str] = field(default_factory=list)
     stripped: list[tuple[int, str, tuple[str, ...]]] = field(default_factory=list)
     out_of_scope: int = 0
+    # @everyone の上書きで「今より権限が強くなる」ために見送るもの（権限名）。
+    escalations: list[str] = field(default_factory=list)
+    # 復元されないロール（管理ロール・別ギルドなど）向けの上書きの件数。
+    unavailable: int = 0
 
 
 def _plan_overwrites(
@@ -1221,11 +1266,16 @@ def _plan_overwrites(
     current: dict[str, Any] | None,
     *,
     role_names: dict[int, str],
+    default_role_id: int | None = None,
+    available_role_ids: set[int] | None = None,
 ) -> _OverwritePlan:
     """ロール向け上書きだけを対象に、追加・変更の件数と剥離する危険権限を求める。
 
-    メンバー個別の上書き（と種別が判別できないもの）は復元対象外として数えるだけ。
-    危険権限は「現在その上書きで許可されていないもの」だけを剥離する（既存の許可は戻さない）。
+    - メンバー個別の上書き（と種別が判別できないもの）は復元対象外として数えるだけ。
+    - `@everyone` の上書きは、今より権限が強くなる方向（`allow` の追加・`deny` の解除）なら
+      丸ごと見送る（安全側。ロール本体の `@everyone` と同じ規則）。
+    - 復元されないロール（存在しない `managed` ロールなど）向けの上書きは適用できないので数えるだけ。
+    - 危険権限は「現在その上書きで許可されていないもの」だけを剥離する（既存の許可は戻さない）。
     """
     plan = _OverwritePlan()
     target = snapshot.get("overwrites")
@@ -1240,12 +1290,20 @@ def _plan_overwrites(
         if target_type != "role":
             plan.out_of_scope += 1
             continue
+        if available_role_ids is not None and target_id != default_role_id and target_id not in available_role_ids:
+            plan.unavailable += 1
+            continue
         role_name = role_names.get(target_id) or f"ID {target_id}"
         allow = int(values.get("allow", 0))
         deny = int(values.get("deny", 0))
         existing = current_overwrites.get(("role", target_id))
         current_allow = int(existing.get("allow", 0)) if existing else 0
         current_deny = int(existing.get("deny", 0)) if existing else 0
+        if target_id == default_role_id:
+            gained = (allow & ~current_allow) | (current_deny & ~deny)
+            if gained:
+                plan.escalations.append(_permission_label(gained))
+                continue
         dangerous = allow & ~current_allow & DANGEROUS_PERMISSION_MASK
         if dangerous:
             names, _unknown = permission_names_for_bits(dangerous)
@@ -1279,32 +1337,45 @@ class _PreviewBuilder:
         bot_top_position: int | None,
         actor_top_position: int | None,
         default_role_id: int | None,
+        hidden_channel_ids: frozenset[int] = frozenset(),
     ) -> None:
         self.snapshot = snapshot
         self.current = current
         self.bot_top_position = bot_top_position
         self.actor_top_position = actor_top_position
         self.default_role_id = default_role_id
+        self.hidden_channel_ids = set(hidden_channel_ids)
         self.preview = BackupPreview(guild_id=guild_id, schema_version=schema_version)
         self.current_roles = {int(role["id"]): role for role in current.roles}
         self.current_channels = {int(channel["id"]): channel for channel in current.channels}
+        self.position_unreachable = False
         # 権限上書きの表示に使う名前。今の名前を優先し、無ければバックアップの名前を使う。
         self.role_names = {int(role["id"]): (role.get("name") or f"ID {role['id']}") for role in snapshot.roles}
         self.role_names.update({int(role["id"]): (role.get("name") or f"ID {role['id']}") for role in current.roles})
-        self.channel_names = {
-            int(channel["id"]): (channel.get("name") or f"ID {channel['id']}") for channel in snapshot.channels
-        }
-        self.channel_names.update(
-            {int(channel["id"]): (channel.get("name") or f"ID {channel['id']}") for channel in current.channels}
-        )
+        # 実行者が閲覧できないチャンネルは名前を伏せる（非公開チャンネルの名前を漏らさない）。
+        self.channel_names = {int(channel["id"]): self._channel_name(channel) for channel in snapshot.channels}
+        self.channel_names.update({int(channel["id"]): self._channel_name(channel) for channel in current.channels})
+
+    def _channel_name(self, channel: dict[str, Any]) -> str:
+        if int(channel["id"]) in self.hidden_channel_ids:
+            return MASKED_CHANNEL_NAME
+        return channel.get("name") or f"ID {channel['id']}"
 
     def build(self) -> BackupPreview:
         preview = self.preview
         preview.notes.extend(PREVIEW_NOTES)
         if self.snapshot.legacy:
             preview.notes.append(PREVIEW_LEGACY_NOTICE)
+        # ロールを先に処理して、復元されるロールの ID（チャンネル上書きの対象）を確定させる。
         self._add_roles()
-        self._add_channels()
+        restorable_roles = set(self.current_roles) | {
+            item.id for item in preview.creates if item.kind == PREVIEW_KIND_ROLE
+        }
+        self._add_channels(restorable_roles)
+        if self.position_unreachable:
+            preview.notes.append(PREVIEW_POSITION_NOTICE)
+        if self.hidden_channel_ids:
+            preview.notes.append(PREVIEW_HIDDEN_NOTICE)
         return preview
 
     # -- ロール ---------------------------------------------------------------
@@ -1316,7 +1387,9 @@ class _PreviewBuilder:
             current = self.current_roles.get(role_id)
 
             # Bot 管理・連携ロールは作成も更新もできない（`managed` は変更不可）。
-            if role.get("managed"):
+            # 旧形式でバックアップ側に印が無くても、今のロールが managed なら触れない。
+            live_managed = bool(current.get("managed")) if current is not None else False
+            if role.get("managed") or live_managed:
                 self.preview.skips.append(PreviewSkip(item, SKIP_MANAGED))
                 continue
             if current is not None and self._skip_by_hierarchy(item, current, role):
@@ -1347,7 +1420,9 @@ class _PreviewBuilder:
             if current is None:
                 self.preview.creates.append(item)
                 continue
-            changes = _role_changes(role, current, effective)
+            changes, unreachable = _role_changes(role, current, effective, bot_top_position=self.bot_top_position)
+            if unreachable:
+                self.position_unreachable = True
             if changes:
                 self.preview.updates.append(PreviewChange(item, tuple(changes)))
             else:
@@ -1365,7 +1440,7 @@ class _PreviewBuilder:
                 PreviewSkip(item, SKIP_BOT_HIERARCHY, f"現在の位置 {position} / Bot の最上位 {self.bot_top_position}")
             )
             return True
-        if self.actor_top_position is not None and position > self.actor_top_position:
+        if self.actor_top_position is not None and position >= self.actor_top_position:
             self.preview.skips.append(
                 PreviewSkip(
                     item, SKIP_ACTOR_HIERARCHY, f"現在の位置 {position} / 実行者の最上位 {self.actor_top_position}"
@@ -1375,10 +1450,11 @@ class _PreviewBuilder:
         return False
 
     # -- チャンネル・カテゴリ -------------------------------------------------
-    def _add_channels(self) -> None:
+    def _add_channels(self, restorable_roles: set[int]) -> None:
         for channel in self.snapshot.channels:
             channel_id = int(channel["id"])
-            name = channel.get("name") or f"ID {channel_id}"
+            hidden = channel_id in self.hidden_channel_ids
+            name = self._channel_name(channel)
             kind = PREVIEW_KIND_CATEGORY if channel.get("type") == CHANNEL_TYPE_CATEGORY else PREVIEW_KIND_CHANNEL
             item = PreviewItem(kind, channel_id, name)
             current = self.current_channels.get(channel_id)
@@ -1389,10 +1465,28 @@ class _PreviewBuilder:
                 )
                 continue
 
-            plan = _plan_overwrites(channel, current, role_names=self.role_names)
+            plan = _plan_overwrites(
+                channel,
+                current,
+                role_names=self.role_names,
+                default_role_id=self.default_role_id,
+                available_role_ids=restorable_roles,
+            )
             if plan.out_of_scope:
                 self.preview.skips.append(
                     PreviewSkip(item, SKIP_MEMBER_OVERWRITE, f"メンバー個別の上書き {plan.out_of_scope} 件")
+                )
+            if plan.unavailable:
+                self.preview.skips.append(
+                    PreviewSkip(item, SKIP_ROLE_UNAVAILABLE, f"復元されないロールの上書き {plan.unavailable} 件")
+                )
+            if plan.escalations:
+                self.preview.skips.append(
+                    PreviewSkip(
+                        item,
+                        SKIP_EVERYONE_ESCALATION,
+                        "@everyone の上書きで強まる権限: " + " / ".join(plan.escalations),
+                    )
                 )
             for role_id, role_name, permissions in plan.stripped:
                 self.preview.stripped.append(
@@ -1409,23 +1503,51 @@ class _PreviewBuilder:
             if current is None:
                 self.preview.creates.append(item)
                 continue
-            changes = _channel_changes(channel, current, names=self.channel_names, overwrite_changes=plan.changes)
+            changes = _channel_changes(
+                channel,
+                current,
+                names=self.channel_names,
+                overwrite_changes=plan.changes,
+                hidden=hidden,
+            )
             if changes:
                 self.preview.updates.append(PreviewChange(item, tuple(changes)))
             else:
                 self.preview.unchanged.append(item)
 
 
+def _snowflake_id(value: Any) -> int | None:
+    """Discord の snowflake（正の 64bit 整数）として読める値だけを返す。
+
+    範囲外・小数・真偽値・数字でない文字列は `None`（SQLite に束縛すると `OverflowError` に
+    なる値をそのまま渡さない）。
+    """
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        number = value
+    elif isinstance(value, str) and value.strip().isdigit():
+        number = int(value.strip())
+    else:
+        return None
+    return number if 0 < number <= tuning.MAX_SNOWFLAKE else None
+
+
 def ensure_same_guild(payload: dict[str, Any], guild_id: int) -> None:
     """バックアップが別ギルドのものなら `PreviewGuildMismatch`（同一ギルド限定）。
 
-    旧形式で `guild` が無い payload は、DB の行（`guild_id`）で絞り込まれている前提で通す。
+    `guild` が無い旧形式の payload は、DB の行（`guild_id`）で絞り込まれている前提で通す。
+    逆に `guild` はあるが `id` が読めない・範囲外なら fail-closed（確認できないものは通さない）。
     """
     guild = payload.get("guild") if isinstance(payload, dict) else None
     if not isinstance(guild, dict):
         return
-    backup_guild = _to_int(guild.get("id"))
-    if backup_guild is not None and backup_guild != int(guild_id):
+    if "id" not in guild:
+        return
+    backup_guild = _snowflake_id(guild.get("id"))
+    if backup_guild is None:
+        raise PreviewGuildMismatch("このバックアップのサーバー情報を確認できないため、復元プレビューは表示できません。")
+    if backup_guild != int(guild_id):
         raise PreviewGuildMismatch(
             "このバックアップは別のサーバーのものです。復元プレビューは同じサーバーのバックアップだけ表示できます。"
         )
@@ -1440,11 +1562,13 @@ def build_preview(
     actor_top_position: int | None = None,
     default_role_id: int | None = None,
     schema_version: int | None = None,
+    hidden_channel_ids: frozenset[int] | set[int] = frozenset(),
 ) -> BackupPreview:
     """安全モード復元の差分を計算する（純粋関数・同期・I/O なし）。
 
     - `backup_payload` は `/backup create` が保存した payload（旧形式 v1 も可）。
     - `current_payload` は `cogs.ui.snapshot_payload(guild)` と同じ形の今の構成。
+    - `hidden_channel_ids` は実行者が閲覧できないチャンネル（名前を伏せる）。
     - サーバーにも DB にも何も書き込まない（迷ったら何もしない側に倒す）。
     """
     snapshot_state = _normalize_state(backup_payload)
@@ -1468,5 +1592,6 @@ def build_preview(
         bot_top_position=bot_top_position,
         actor_top_position=actor_top_position,
         default_role_id=default_id,
+        hidden_channel_ids=frozenset(hidden_channel_ids),
     )
     return builder.build()

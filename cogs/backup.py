@@ -54,6 +54,8 @@ SHOW_ROLE_BUDGET = 1000
 LIST_PAGE_SIZE = 10
 # 一覧の Embed の合計文字数の目安。
 LIST_EMBED_BUDGET = 4000
+# `/backup` のサブコマンド（プレフィックスの打ち間違い案内と一致をテストで確認する）。
+BACKUP_SUBCOMMANDS = ("create", "list", "show", "preview", "diff", "delete", "auto")
 # `/backup preview` の Embed に並べる件数の上限（1024 文字 / 25 フィールド / 6000 文字対策）。
 PREVIEW_NAME_LIMIT = 10
 PREVIEW_UPDATE_LIMIT = 8
@@ -148,6 +150,28 @@ def _actor_top_position(ctx: commands.Context, guild: discord.Guild) -> int | No
     return _to_int_or_none(getattr(top_role, "position", None))
 
 
+def _hidden_channel_ids(guild: discord.Guild, author: Any) -> set[int]:
+    """実行者が閲覧できないチャンネルの ID（プレビューで名前を伏せる）。
+
+    判定できないときは伏せる（fail-closed）。`manage_guild` を持つだけの人が、自分に見えない
+    非公開チャンネルの名前を差分から知ることはできない。
+    """
+    hidden: set[int] = set()
+    for channel in getattr(guild, "channels", None) or []:
+        channel_id = getattr(channel, "id", None)
+        permissions_for = getattr(channel, "permissions_for", None)
+        if channel_id is None:
+            continue
+        if not callable(permissions_for):
+            continue
+        try:
+            if not permissions_for(author).view_channel:
+                hidden.add(int(channel_id))
+        except Exception:  # noqa: BLE001 - 判定できないときは伏せる
+            hidden.add(int(channel_id))
+    return hidden
+
+
 def _joined_names(names: list[str], limit: int = PREVIEW_NAME_LIMIT) -> str:
     """名前を「A、B、C …ほか N 件」の形にする（多すぎても 1 行に収める）。"""
     shown = [_safe_text(name) for name in names[:limit]]
@@ -180,6 +204,7 @@ class _EmbedWriter:
         self.dropped = False
 
     def add(self, name: str, value: str) -> bool:
+        """1 フィールドを追加する。切り詰めたときは `dropped` にしてフッターで知らせる。"""
         if len(self.embed.fields) >= 25:
             self.dropped = True
             return False
@@ -187,7 +212,12 @@ class _EmbedWriter:
         if room <= 20:
             self.dropped = True
             return False
-        text = value if len(value) <= room else value[: max(0, room - 1)] + "…"
+        # `field()` の 1024 文字と残りの予算の小さい方で切る。切ったら必ず知らせる。
+        limit = min(1024, room)
+        text = value
+        if len(text) > limit:
+            text = text[: max(0, limit - 1)] + "…"
+            self.dropped = True
         field(self.embed, name, text)
         self.used += len(name) + len(text)
         return True
@@ -208,6 +238,8 @@ def preview_embed(snapshot: backup_service.Backup, preview: backup_service.Backu
     )
     if preview.has_changes:
         description += "この表示はサーバーにも DB にも何も書き込みません。"
+    elif preview.skips:
+        description += "復元してもサーバーは変わりません（差分はすべてスキップされます）。"
     else:
         description += "今の構成との差分はありません（このバックアップはサーバーにも DB にも何も変更しません）。"
     embed = info_embed(f"🔍 復元プレビュー（ドライラン）#{snapshot.id}", description)
@@ -601,8 +633,8 @@ class Backup(commands.Cog):
                 embed=error_embed(
                     "サブコマンドが正しくありません",
                     f"`{_safe_text(ctx.subcommand_passed)}` は見つかりません。"
-                    "`create`・`list`・`show`・`delete`・`auto` のいずれかを指定してください。"
-                    "（スラッシュは `/backup create` など）",
+                    + "・".join(f"`{name}`" for name in BACKUP_SUBCOMMANDS)
+                    + " のいずれかを指定してください。（スラッシュは `/backup create` など）",
                 ),
             )
             return
@@ -824,6 +856,7 @@ class Backup(commands.Cog):
                 actor_top_position=actor_top_position,
                 default_role_id=guild.id,
                 schema_version=snapshot.schema_version,
+                hidden_channel_ids=_hidden_channel_ids(guild, ctx.author),
             )
         except backup_service.BackupError as exc:
             await personal_reply(ctx, embed=error_embed("復元プレビューを表示できません", str(exc)))
