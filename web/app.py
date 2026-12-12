@@ -1594,6 +1594,29 @@ def create_app(
             "updated_at": current.updated_at,
         }
 
+    def settings_api_view(settings: guild_settings.GuildSettings) -> dict[str, Any]:
+        """API の応答形（保存後の設定）。"""
+        return {
+            "guild_id": settings.guild_id,
+            "preset": settings.preset,
+            "dry_run": settings.dry_run,
+            "log_channel_id": settings.log_channel_id,
+            "admin_role_ids": settings.admin_role_ids,
+            "exempt_role_ids": settings.exempt_role_ids,
+            "quarantine_role_id": settings.quarantine_role_id,
+            "overrides": settings.overrides,
+            "ephemeral_public_commands": settings.ephemeral_public_commands,
+            "ai_moderation_enabled": settings.ai_moderation_enabled,
+            "ai_dry_run": settings.ai_dry_run,
+            "ai_excluded_channel_ids": settings.ai_excluded_channel_ids,
+            "ai_gray_threshold": settings.ai_gray_threshold,
+            "ai_out_threshold": settings.ai_out_threshold,
+            "ai_gray_heat": settings.ai_gray_heat,
+            "ai_out_heat": settings.ai_out_heat,
+            "ai_out_action": settings.ai_out_action,
+            "ai_min_confidence": settings.ai_min_confidence,
+        }
+
     @app.put("/api/guilds/{guild_id}/settings")
     async def api_settings_update(
         guild_id: int,
@@ -1609,6 +1632,13 @@ def create_app(
                 raise HTTPException(status_code=400, detail=f"{key} は配列で指定してください。")
         database = db(request)
         current = await guild_settings.get_settings(database, guild_id)
+        # 並び順だけが違うロール指定は「変更なし」として捨てる（HTML の保存と同じ扱い）。
+        for key in ("admin_role_ids", "exempt_role_ids"):
+            if key in payload and role_validation.ids_equal(payload.get(key), getattr(current, key)):
+                payload.pop(key)
+        if not {key for key in payload if key != "csrf"}:
+            # 変更する項目がない（並び順だけのロール指定など）。書き込まずに現在の設定を返す。
+            return settings_api_view(current)
         # ドライラン OFF（隔離の実発動）を含め、付与系の設定はここで認可する。
         # 保存トランザクション内でも同じ状態で再確認する（下の dry_run_disable_authorized）。
         can_assign = role_validation.can_assign_role_hierarchy(guild, dev=session.dev)
@@ -1659,26 +1689,7 @@ def create_app(
             )
         except ValueError as error:
             raise HTTPException(status_code=400, detail=str(error)) from error
-        return {
-            "guild_id": updated.guild_id,
-            "preset": updated.preset,
-            "dry_run": updated.dry_run,
-            "log_channel_id": updated.log_channel_id,
-            "admin_role_ids": updated.admin_role_ids,
-            "exempt_role_ids": updated.exempt_role_ids,
-            "quarantine_role_id": updated.quarantine_role_id,
-            "overrides": updated.overrides,
-            "ephemeral_public_commands": updated.ephemeral_public_commands,
-            "ai_moderation_enabled": updated.ai_moderation_enabled,
-            "ai_dry_run": updated.ai_dry_run,
-            "ai_excluded_channel_ids": updated.ai_excluded_channel_ids,
-            "ai_gray_threshold": updated.ai_gray_threshold,
-            "ai_out_threshold": updated.ai_out_threshold,
-            "ai_gray_heat": updated.ai_gray_heat,
-            "ai_out_heat": updated.ai_out_heat,
-            "ai_out_action": updated.ai_out_action,
-            "ai_min_confidence": updated.ai_min_confidence,
-        }
+        return settings_api_view(updated)
 
     @app.get("/api/guilds/{guild_id}/welcome")
     async def api_welcome(guild_id: int, request: Request, session: Session = Depends(api_session)) -> dict[str, Any]:

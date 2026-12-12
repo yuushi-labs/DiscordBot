@@ -55,7 +55,7 @@
 | `services/lockdown.py` | 緊急ロックダウンの復旧情報（ギルド単位で 1 件、変更前の `@everyone` 送信権限） | `lockdowns` | `cogs/antiraid.py` / Web | パネル送信の成否に依存せず先に永続化 |
 | `services/view_state.py` | 永続 View の状態（`message.id` キー、種別＋JSON） | `view_states` | `cogs/admin.py` / `cogs/antiraid.py` | 確認 Button・検知ログ・パニックパネル |
 | `services/backup.py` | サーバー構成スナップショットの保存・取得 | `backups` | `cogs/admin.py` / `cogs/setup.py` / Web | ペイロードは Cog 側で組み立てる |
-| `services/role_validation.py` | Bot スナップショット（辞書）からロール・チャンネル設定を検証（実在・`@everyone`・`managed`・危険権限・**チャンネル権限の上書き**・Bot 階層・テキスト/アナウンス）。ロール系設定の認可判定、ドライラン解除時の隔離ロール再検証（`validate_dry_run_release`）、役割の違うロールの重なり判定、レベル報酬ロールの付与直前検証（`reward_role_problem`）— 純粋関数 | なし | `web/` / `cogs/setup.py` / `cogs/levels.py` / `services/guild_settings.py`（`services/tuning.py` の危険権限リストを共有） | Discord 非依存。チャンネル上書きは非公開チャンネルの `view_channel` と上書き内の危険権限を検出。判定に必要な項目が欠けたスナップショットは fail-closed（設定・付与を拒否） |
+| `services/role_validation.py` | Bot スナップショット（辞書）からロール・チャンネル設定を検証（実在・`@everyone`・`managed`・危険権限・**チャンネル権限の上書き**・Bot 階層・テキスト/アナウンス）。ロール系設定の認可判定、ドライラン解除時の隔離ロール再検証（`validate_dry_run_release`）、役割の違うロールの重なり判定、レベル報酬ロールの付与直前検証（`reward_role_problem`）、ID の並びを順序に依存せず比べる `ids_equal`（複数選択の送信順が保存順と違っても「変更なし」と扱う）— 純粋関数 | なし | `web/` / `cogs/setup.py` / `cogs/levels.py` / `services/guild_settings.py`（`services/tuning.py` の危険権限リストを共有） | Discord 非依存。チャンネル上書きは非公開チャンネルの `view_channel` と上書き内の危険権限を検出。判定に必要な項目が欠けたスナップショットは fail-closed（設定・付与を拒否） |
 | `services/role_conflicts.py` | 予約ロール（管理者/Mod・除外・隔離）と配布ロール（自動付与・ロールパネル）の重なりを調べる | `guild_settings` / `welcome_settings` / `rolepanel_panels`（読取） | `services/guild_settings.py` / `services/welcome.py` / `services/rolepanel.py` | 誰でも取れるロールが Bot 内特権と重なるのを保存時に拒否する（自動付与とパネルの共有・管理者/Mod と除外の重なりは許可） |
 | `services/timeutil.py` | ISO 8601 日時の解釈・UTC 正規化・期限比較・秒数のクランプ — 純粋関数 | なし | `services/polls.py` / `services/giveaway.py` / `services/reminders.py` | Discord 非依存。`+09:00` などの表記揺れでも期限判定を誤らない |
 | `services/search.py` | LIKE 検索のワイルドカード（`%` `_`）を無効化するパターン生成 — 純粋関数 | なし | `services/detections.py` / `services/moderation.py` / `services/dashboard.py` | SQL 側は `LIKE ? ESCAPE '\\'` |
@@ -432,7 +432,7 @@
 | --- | --- |
 | `await get_settings(db, guild_id)` | 設定取得（未保存は既定値） |
 | `await toggle_enabled(db, guild_id)` | ON/OFF を保存時点の値から 1 回だけ反転して保存（同時操作でも失わない）。戻り値は `WelcomeSettings` |
-| `await update_settings(db, guild_id, *, audit, **fields)` | 部分更新（未知キー・長すぎる文・範囲外のロール ID は `ValueError`）。`auto_role_ids` が管理者/除外/隔離ロールと重なる場合も `ValueError` |
+| `await update_settings(db, guild_id, *, audit, expect_auto_role_ids=None, expect_enabled=None, **fields)` | 部分更新（未知キー・長すぎる文・範囲外のロール ID は `ValueError`）。`auto_role_ids` が管理者/除外/隔離ロールと重なる場合も `ValueError`。`expect_auto_role_ids` / `expect_enabled` を渡すと、書き込みトランザクション内で読み直した値と一致するときだけ保存する（認可に使った状態が同時操作で変わっていたら `ValueError`。ロール ID は順序を無視して集合で比較） |
 | `render(template, *, user, mention, server, count)` | プレースホルダー置換（未知の `{}` は残す） |
 | `validate_message` / `normalize_auto_roles` | 入力検証 |
 
@@ -600,9 +600,10 @@
 | `detection_daily(db, guild_id, days=30)` | 日別の検知件数・解除件数 |
 | `punishment_breakdown(db, guild_id, days=30)` | 処罰種別の内訳 |
 | `detection_rules(db, guild_id, days=30)` | 検知ルール別の件数 |
-| `ticket_summary(db, guild_id)` | 対応中 / 終了 / 未担当 / 担当者別 |
+| `ticket_summary(db, guild_id, *, include_staff=True)` | 対応中 / 終了 / 未担当 / 担当者別。`include_staff=False` は担当者別の GROUP BY を行わない（一覧は空・ログ画面用） |
 | `usage_summary(db, guild_id)` | 投票・抽選・タグ・リマインダーなどの件数 |
 | `summary(db, guild_id, days=30)` | 上記をまとめた dict（統計画面・API 用） |
+| `overview_counts(db, guild_id, days=7)` | 概要カード用の軽い集計（検知・処罰・対応中チケットの 3 つだけ）。日付は統計画面と同じく「今日まで」で数える |
 
 ## services/dashboard.py — 設定変更監査ログ
 

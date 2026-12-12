@@ -721,7 +721,7 @@ def test_welcome_update_rejects_a_concurrent_auto_role_change(tmp_path):
                     expect_enabled=True,
                 )
             assert (await welcome_service.get_settings(database, GOOD_GUILD)).enabled is False
-            # 変わっていなければ保存できる。
+            # 変わっていなければ保存できる（ID の順序だけが違う場合も同じ扱い）。
             await welcome_service.update_settings(
                 database,
                 GOOD_GUILD,
@@ -795,6 +795,54 @@ async def real_state(seeded):
         return await welcome_service.get_settings(database, GOOD_GUILD)
     finally:
         await database.close()
+
+
+def test_welcome_update_accepts_a_reordered_expectation(tmp_path):
+    """期待値のロール ID は順序を無視して比べる（並び順の違いで保存を止めない）。"""
+    from services import welcome as welcome_service
+
+    async def run() -> None:
+        database = Database(tmp_path / "order.db")
+        await database.connect()
+        try:
+            await welcome_service.update_settings(database, GOOD_GUILD, auto_role_ids=[1, 2])
+            await welcome_service.update_settings(
+                database,
+                GOOD_GUILD,
+                enabled=True,
+                expect_auto_role_ids=[2, 1],
+            )
+            assert (await welcome_service.get_settings(database, GOOD_GUILD)).enabled is True
+        finally:
+            await database.close()
+
+    asyncio.run(run())
+
+
+def test_api_settings_accepts_a_reorder_only_role_change(seeded):
+    """JSON API も、ID の集合が同じ（順序だけ違う）ならロール変更として扱わない。"""
+
+    async def seed() -> None:
+        database = Database(seeded)
+        await database.connect()
+        await guild_settings.update_settings(database, MANAGE_GUILD_ONLY, admin_role_ids=[2, 1])
+        await database.close()
+
+    asyncio.run(seed())
+    bot_bridge.set_snapshot(_ROLE_SNAPSHOT)
+    try:
+        app = create_app(settings=web_settings(seeded.parent), oauth_client=FakeOAuth())
+        with TestClient(app) as client:
+            me = login(client)
+            response = client.put(
+                f"/api/guilds/{MANAGE_GUILD_ONLY}/settings",
+                json={"csrf": me["csrf"], "admin_role_ids": [1, 2]},
+            )
+            assert response.status_code == 200
+            # 並び順だけの指定は書き込まない。
+            assert client.get(f"/api/guilds/{MANAGE_GUILD_ONLY}/settings").json()["admin_role_ids"] == [2, 1]
+    finally:
+        bot_bridge.set_snapshot({"ready": False, "guilds": [], "latency_ms": None})
 
 
 def test_settings_keeps_a_saved_default_role_as_a_legacy_option(seeded):
