@@ -1120,9 +1120,16 @@ def test_message_matches_accepts_content_and_embed_descriptions():
     assert message_matches(_bot_message(1, "本文"), "本文") is True
     assert message_matches(_bot_embed_message(2, " Embedded 本文 "), "Embedded 本文") is True
     # 本文が別でも、Embed の説明文が一致していれば貼ったスティッキーとして扱う。
-    both = SimpleNamespace(content="別の文", embeds=[SimpleNamespace(description="本文")])
-    assert message_matches(both, "本文") is True
+    sticky_like = SimpleNamespace(
+        content="別の文", embeds=[SimpleNamespace(description="本文", title="📌 固定メッセージ", footer=None)]
+    )
+    assert message_matches(sticky_like, "本文") is True
     assert message_matches(SimpleNamespace(content="", embeds=[]), "本文") is False
+    # 同じ Bot の別の Embed 投稿（`/embed` のお知らせなど）は、本文が同じでも引き継がない。
+    news = SimpleNamespace(
+        content="", embeds=[SimpleNamespace(description="本文", title="お知らせ", footer=SimpleNamespace(text=""))]
+    )
+    assert message_matches(news, "本文") is False
 
 
 async def test_reconcile_clears_the_mark_when_no_message_matches(bot, db):

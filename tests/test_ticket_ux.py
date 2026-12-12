@@ -909,3 +909,40 @@ async def test_autocomplete_requires_manage_channels_and_view_permission(bot):
         )
         == []
     )
+
+
+def test_evaluate_support_roles_is_discord_free_and_structured():
+    """拒否・警告の判断はサービス層の純粋関数にあり、コードと値だけを返す。"""
+    roles = [
+        {"id": 1, "exists": True, "name": "everyone", "mention": "@everyone", "is_default": True},
+        {"id": 2, "exists": True, "name": "bot", "mention": "<@&2>", "managed": True},
+        {"id": 3, "exists": True, "name": "admin", "mention": "<@&3>", "permissions": ["administrator"]},
+        {
+            "id": 4,
+            "exists": True,
+            "name": "staff",
+            "mention": "<@&4>",
+            "permissions": ["manage_messages"],
+            "position": 40,
+        },
+        {"id": 5, "exists": False},
+    ]
+    problems, warnings = ticket_service.evaluate_support_roles(
+        roles, bot_top_position=50, bot_top_name="Bot", actor_top_position=30, actor_top_name="実行者"
+    )
+    assert [code for code, _ in problems] == ["everyone", "managed", "blocked_permission", "missing"]
+    assert [code for code, _ in warnings] == ["dangerous", "above_actor"]
+
+    # サーバー所有者は「実行者より上位」の警告を出さない。
+    _, owner_warnings = ticket_service.evaluate_support_roles(
+        roles[3:4], bot_top_position=50, actor_top_position=0, actor_is_owner=True
+    )
+    assert [code for code, _ in owner_warnings] == ["dangerous"]
+
+
+async def test_update_panel_detects_a_concurrent_role_change_even_when_setting_roles(db):
+    await ticket_service.create_panel(db, message_id=402, guild_id=1, channel_id=2, support_role_ids=[50])
+    with pytest.raises(ValueError):
+        await ticket_service.update_panel(db, 402, guild_id=1, support_role_ids=[60], expect_support_role_ids=[99])
+    stored = await ticket_service.get_panel(db, 402)
+    assert stored is not None and stored.support_role_ids == [50]

@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import asyncio
 import io
 import logging
 import re
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from typing import TYPE_CHECKING
 
 import discord
@@ -37,14 +40,6 @@ logger = logging.getLogger(__name__)
 TICKET_LEAK_NOTE = "チケットの会話ログには、利用者の非公開の相談内容が含まれるため、"
 # 実行者だけに見えるメニューの寿命（その場の操作だけなので永続化しない）。
 EPHEMERAL_UI_TIMEOUT = 900
-# サポートロールに指定できない（指定しても意味がなく、対象がぼやける）権限。
-#
-# チケットのサポートロールは「付与」ではなく、チケットチャンネルの閲覧・送信を許可する
-# **参照ロール**。そのためロールパネルのように危険権限を一律で拒否すると、管理・
-# モデレーション用のスタッフロール（`manage_messages` など）が使えず、チケットの主要な
-# 用途が成立しない。全チャンネルを閲覧できる `administrator` だけは、指定しても
-# 意味がなく対象がぼやけるため拒否し、それ以外の強い権限は警告として出す。
-TICKET_BLOCKED_ROLE_PERMISSIONS = ("administrator",)
 
 
 def _panel_embed(title: str | None, description: str | None) -> discord.Embed:
@@ -68,6 +63,50 @@ def panel_embed(panel: ticket_service.TicketPanel | None = None) -> discord.Embe
     return _panel_embed(title, description)
 
 
+def _role_state(role: discord.Role) -> dict[str, object]:
+    """ロールを、サービス層の判定に渡す辞書へ変換する。"""
+    return {
+        "id": role.id,
+        "exists": True,
+        "name": role.name,
+        "mention": role.mention,
+        "is_default": role.is_default(),
+        "managed": role.managed,
+        # 危険権限の名前（`services/tuning` の一覧と揃えた判定）。
+        "permissions": dangerous_role_permissions(role),
+        "position": role.position,
+    }
+
+
+def _support_role_message(code: str, data: dict[str, object]) -> str:
+    """サービス層の判定結果 `(コード, 値)` を、利用者向けの日本語にする。"""
+    mention = str(data.get("mention") or "@everyone")
+    if code == "missing":
+        return f"`{data.get('id')}`: ロールが見つかりません（削除された可能性があります）。"
+    if code == "everyone":
+        return "`@everyone` はサポートロールに指定できません（チケットが全員に公開されます）。"
+    if code == "managed":
+        return (
+            f"{mention} は Bot・連携が管理するロール（managed）のため指定できません。"
+            "スタッフ用のロールを指定してください。"
+        )
+    if code == "blocked_permission":
+        return (
+            f"{mention} は全権限（`administrator`）を持つため指定できません。\n"
+            "管理者はもともと全チャンネルを閲覧できるので、スタッフ用のロールを指定してください。"
+        )
+    if code == "dangerous":
+        names = ", ".join(f"`{name}`" for name in data.get("permissions") or [])
+        return f"{mention} は強い権限（{names}）を持っています。チケットの閲覧はこのロールを持つ人だけに限られます。"
+    if code == "above_bot":
+        return (
+            f"{mention} は Bot（`{data.get('bot')}`）より上位のロールです。チケットの閲覧権限の付与には影響しません。"
+        )
+    if code == "above_actor":
+        return f"{mention} はあなたの最上位ロール（`{data.get('actor')}`）以上です。"
+    return mention
+
+
 def support_role_problems(
     guild: discord.Guild,
     role_ids: list[int],
@@ -78,53 +117,29 @@ def support_role_problems(
 
     戻り値は `(保存できない問題, 警告)`。`RoleSelect` を表示してから確定するまでの間に
     ロールの権限・状態は変わり得るので、保存・設置の直前に必ずもう一度通す。
-    判定は他の機能と同じ `services/tuning.DANGEROUS_ROLE_PERMISSIONS`（`cogs/ui.py` の
-    `dangerous_role_permissions`）を使う。
+    拒否・警告の判断そのものは `services/tickets.evaluate_support_roles()` に置き、
+    Discord オブジェクトの取得と文面の組み立てだけをここで行う。
     """
-    problems: list[str] = []
-    warnings: list[str] = []
     if len(role_ids) > ticket_service.MAX_SUPPORT_ROLES:
-        return [f"サポートロールは {ticket_service.MAX_SUPPORT_ROLES} 個までです。"], warnings
+        return [f"サポートロールは {ticket_service.MAX_SUPPORT_ROLES} 個までです。"], []
+    states: list[dict[str, object]] = []
     for role_id in role_ids:
         role = guild.get_role(int(role_id))
-        if role is None:
-            problems.append(f"`{role_id}`: ロールが見つかりません（削除された可能性があります）。")
-            continue
-        if role.is_default():
-            problems.append("`@everyone` はサポートロールに指定できません（チケットが全員に公開されます）。")
-            continue
-        if role.managed:
-            problems.append(
-                f"{role.mention} は Bot・連携が管理するロール（managed）のため指定できません。"
-                "スタッフ用のロールを指定してください。"
-            )
-            continue
-        permissions = dangerous_role_permissions(role)
-        if any(name in permissions for name in TICKET_BLOCKED_ROLE_PERMISSIONS):
-            problems.append(
-                f"{role.mention} は全権限（`administrator`）を持つため指定できません。\n"
-                "管理者はもともと全チャンネルを閲覧できるので、スタッフ用のロールを指定してください。"
-            )
-            continue
-        if permissions:
-            names = ", ".join(f"`{name}`" for name in permissions)
-            warnings.append(
-                f"{role.mention} は強い権限（{names}）を持っています。"
-                "チケットの閲覧はこのロールを持つ人だけに限られます。"
-            )
-        me = guild.me
-        if me is not None and role.position >= me.top_role.position:
-            warnings.append(
-                f"{role.mention} は Bot（`{me.top_role.name}`）より上位のロールです。"
-                "チケットの閲覧権限の付与には影響しません。"
-            )
-        if (
-            isinstance(actor, discord.Member)
-            and actor.id != guild.owner_id
-            and role.position >= actor.top_role.position
-        ):
-            warnings.append(f"{role.mention} はあなたの最上位ロール（`{actor.top_role.name}`）以上です。")
-    return problems, warnings
+        states.append(_role_state(role) if role is not None else {"id": int(role_id), "exists": False})
+    me = guild.me
+    member = actor if isinstance(actor, discord.Member) else None
+    problems, warnings = ticket_service.evaluate_support_roles(
+        states,
+        bot_top_position=me.top_role.position if me is not None else None,
+        bot_top_name=me.top_role.name if me is not None else None,
+        actor_top_position=member.top_role.position if member is not None else None,
+        actor_top_name=member.top_role.name if member is not None else None,
+        actor_is_owner=bool(member is not None and member.id == guild.owner_id),
+    )
+    return (
+        [_support_role_message(code, data) for code, data in problems],
+        [_support_role_message(code, data) for code, data in warnings],
+    )
 
 
 async def _fresh_member(guild: discord.Guild, user: discord.abc.User) -> discord.Member | None:
@@ -1094,7 +1109,8 @@ async def panel_autocomplete(interaction: discord.Interaction, current: str) -> 
         if _panel_view_problem(guild, panel, interaction.user) is not None:
             continue
         channel = guild.get_channel(panel.channel_id)
-        where = f"#{channel.name}" if isinstance(channel, discord.TextChannel) else ""
+        # チャンネルが消えたパネルも整理できるよう候補には出すが、そうと分かる表示にする。
+        where = f"#{channel.name}" if isinstance(channel, discord.TextChannel) else "チャンネル削除済み"
         title, _ = ticket_service.panel_text(panel)
         label = f"{where}: {title}"
         if current and current.lower() not in label.lower() and current not in str(panel.message_id):
@@ -1108,6 +1124,18 @@ async def panel_autocomplete(interaction: discord.Interaction, current: str) -> 
 class Tickets(commands.Cog):
     def __init__(self, bot: DiscordBot) -> None:
         self.bot = bot
+        # 同じパネルの「保存 → 再描画」を直列化し、古い内容が見た目に残らないようにする。
+        self._panel_locks: dict[int, asyncio.Lock] = {}
+
+    @asynccontextmanager
+    async def _panel_lock(self, message_id: int) -> AsyncIterator[None]:
+        """パネル（メッセージ ID）単位で保存と再描画を直列化する。"""
+        lock = self._panel_locks.get(int(message_id))
+        if lock is None:
+            lock = asyncio.Lock()
+            self._panel_locks[int(message_id)] = lock
+        async with lock:
+            yield
 
     async def cog_load(self) -> None:
         self.bot.add_view(TicketPanelView())
@@ -1328,6 +1356,15 @@ class Tickets(commands.Cog):
                 panel=state["panel"],  # type: ignore[arg-type]
             )
 
+        async def channel_problem() -> str | None:
+            """設置先のチャンネルが今も使えるか（権限の取り消しを設置前に知らせる）。"""
+            if channel is None:
+                return "設置先のチャンネルが見つかりません。"
+            fresh = guild.get_channel(channel.id)
+            if not isinstance(fresh, discord.TextChannel):
+                return "設置先のチャンネルが見つかりません。"
+            return channel_usable_problem(fresh, guild.me)
+
         async def ensure(interaction: discord.Interaction, *, allow_publishing: bool = False) -> bool:
             """押した人が開始した本人で、今も「チャンネルの管理」を持つか。"""
             if interaction.user.id != owner_id:
@@ -1393,41 +1430,43 @@ class Tickets(commands.Cog):
                     view=view,
                 )
                 return
-            try:
-                updated = await ticket_service.update_panel(
-                    self.bot.db,
-                    latest.message_id,
-                    guild_id=guild.id,
-                    title=title,
-                    description=description,
-                    support_role_ids=None if role_ids is None else target_ids,
-                    # ロールを変えない編集は、検証に使った一覧を期待値にして同時編集を守る。
-                    expect_support_role_ids=target_ids if role_ids is None else None,
-                )
-            except ValueError as error:
-                await _respond_panel(interaction, error_embed("保存できません", str(error)), view=view)
-                return
-            if updated is None:
-                await _respond_panel(
-                    interaction,
-                    error_embed("パネルが見つかりません", "削除された可能性があります。"),
-                    view=view,
-                )
-                return
-            state["panel"] = updated
-            state["title"] = updated.title
-            state["description"] = updated.description
-            state["role_ids"] = list(updated.support_role_ids)
-            embed = current_embed()
-            if warnings:
-                field(embed, "⚠️ 注意", _clip("\n".join(warnings), 1000), inline=False)
-            if not await self._refresh_panel_message(guild, updated):
-                field(
-                    embed,
-                    "⚠️ パネルを更新できませんでした",
-                    "元のメッセージが削除されたか、権限がありません。`/ticket panel` で設置し直してください。",
-                    inline=False,
-                )
+            # 保存と再描画をパネル単位で直列化する（後から保存した内容が先に描画されるのを防ぐ）。
+            async with self._panel_lock(latest.message_id):
+                try:
+                    updated = await ticket_service.update_panel(
+                        self.bot.db,
+                        latest.message_id,
+                        guild_id=guild.id,
+                        title=title,
+                        description=description,
+                        support_role_ids=None if role_ids is None else target_ids,
+                        # 読んだ時点の一覧を期待値にする（ロールを変えるときも同時編集を検知する）。
+                        expect_support_role_ids=list(latest.support_role_ids),
+                    )
+                except ValueError as error:
+                    await _respond_panel(interaction, error_embed("保存できません", str(error)), view=view)
+                    return
+                if updated is None:
+                    await _respond_panel(
+                        interaction,
+                        error_embed("パネルが見つかりません", "削除された可能性があります。"),
+                        view=view,
+                    )
+                    return
+                state["panel"] = updated
+                state["title"] = updated.title
+                state["description"] = updated.description
+                state["role_ids"] = list(updated.support_role_ids)
+                embed = current_embed()
+                if warnings:
+                    field(embed, "⚠️ 注意", _clip("\n".join(warnings), 1000), inline=False)
+                if not await self._refresh_panel_message(guild, updated):
+                    field(
+                        embed,
+                        "⚠️ パネルを更新できませんでした",
+                        "元のメッセージが削除されたか、権限がありません。`/ticket panel` で設置し直してください。",
+                        inline=False,
+                    )
             await _respond_panel(interaction, embed, view=view)
 
         async def save_draft(
@@ -1438,6 +1477,9 @@ class Tickets(commands.Cog):
         ) -> None:
             """作成モード: 入力したタイトル・説明文をプレビューに反映する（まだ保存しない）。"""
             if not await ensure(interaction):
+                return
+            if not editing and (problem := await channel_problem()):
+                await _respond_panel(interaction, error_embed("設置できません", problem), view=view)
                 return
             if title is not None:
                 state["title"] = title
@@ -1593,6 +1635,9 @@ class Tickets(commands.Cog):
                 return
             if editing:
                 await save(interaction, role_ids=role_ids)
+                return
+            if problem := await channel_problem():
+                await interaction.response.send_message(embed=error_embed("設置できません", problem), ephemeral=True)
                 return
             state["role_ids"] = role_ids
             embed = current_embed()
@@ -1767,12 +1812,25 @@ class Tickets(commands.Cog):
             )
             return
         visible = [panel for panel in panels if _panel_view_problem(guild, panel, ctx.author) is None]
+        if ctx.interaction is None:
+            # プレフィックスの返信はチャンネル全員が読める。非公開チャンネルのパネル名や ID を
+            # 流さないよう、`@everyone` が見られるチャンネルのパネルだけを出す。
+            visible = [
+                panel
+                for panel in visible
+                if (
+                    (channel := guild.get_channel(panel.channel_id)) is not None
+                    and isinstance(channel, discord.TextChannel)
+                    and channel.permissions_for(guild.default_role).view_channel
+                )
+            ]
         if not visible:
             await personal_reply(
                 ctx,
                 embed=info_embed(
                     "表示できるチケットパネルはありません",
-                    "パネルのチャンネルを見る権限がないか、チャンネルが削除されています。",
+                    "パネルのチャンネルを見る権限がないか、チャンネルが削除されています。\n"
+                    "非公開チャンネルのパネルは、スラッシュの `/ticket list` で実行した人だけに表示できます。",
                 ),
             )
             return

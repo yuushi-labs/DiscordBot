@@ -152,6 +152,66 @@ def panel_text(panel: TicketPanel | None) -> tuple[str, str]:
     return title, description
 
 
+# サポートロールの「保存しない」権限（他の強い権限は警告だけにする）。
+#
+# サポートロールは「付与」ではなく、チケットチャンネルの閲覧・送信を許可する**参照ロール**。
+# ロールパネルのように危険権限を一律で拒否すると、管理・モデレーション用のスタッフ
+# ロール（`manage_messages` など）が使えず、チケットの主要用途が成立しない。全チャンネルを
+# 閲覧できる `administrator` だけは指定する意味がなく対象がぼやけるため拒否する。
+SUPPORT_ROLE_BLOCKED_PERMISSIONS: tuple[str, ...] = ("administrator",)
+
+
+def evaluate_support_roles(
+    roles: Iterable[Mapping[str, object]],
+    *,
+    bot_top_position: int | None = None,
+    bot_top_name: str | None = None,
+    actor_top_position: int | None = None,
+    actor_top_name: str | None = None,
+    actor_is_owner: bool = False,
+) -> tuple[list[tuple[str, dict[str, object]]], list[tuple[str, dict[str, object]]]]:
+    """サポートロールの拒否条件と警告を判定する（Discord 非依存の純粋関数）。
+
+    `roles` の各要素は `id` / `exists`（既定 `True`）/ `name` / `mention` /
+    `is_default` / `managed` / `permissions`（危険権限の名前の並び）/ `position` を持つ辞書。
+    戻り値は `(拒否, 警告)` の並びで、各要素は `(コード, 表示に使う値)`。
+    Discord オブジェクトの取得・実行者権限の確認・文面の組み立ては Cog に残す。
+    """
+    problems: list[tuple[str, dict[str, object]]] = []
+    warnings: list[tuple[str, dict[str, object]]] = []
+    for role in roles:
+        role_id = role.get("id")
+        if not role.get("exists", True):
+            problems.append(("missing", {"id": role_id}))
+            continue
+        name = str(role.get("name") or role_id)
+        mention = str(role.get("mention") or name)
+        if role.get("is_default"):
+            problems.append(("everyone", {"mention": mention}))
+            continue
+        if role.get("managed"):
+            problems.append(("managed", {"mention": mention}))
+            continue
+        permissions = [str(value) for value in role.get("permissions") or []]
+        blocked = [value for value in permissions if value in SUPPORT_ROLE_BLOCKED_PERMISSIONS]
+        if blocked:
+            problems.append(("blocked_permission", {"mention": mention, "permissions": blocked}))
+            continue
+        if permissions:
+            warnings.append(("dangerous", {"mention": mention, "permissions": permissions}))
+        position = role.get("position")
+        if bot_top_position is not None and isinstance(position, int) and position >= bot_top_position:
+            warnings.append(("above_bot", {"mention": mention, "bot": bot_top_name or "Bot"}))
+        if (
+            actor_top_position is not None
+            and isinstance(position, int)
+            and not actor_is_owner
+            and position >= actor_top_position
+        ):
+            warnings.append(("above_actor", {"mention": mention, "actor": actor_top_name or "実行者"}))
+    return problems, warnings
+
+
 def channel_name(username: str, number: int) -> str:
     """チケットチャンネル名（`ticket-0001-username`）を作る。Discord の 100 文字制限に収める。"""
     safe = re.sub(r"[^a-z0-9_-]+", "-", (username or "user").lower()).strip("-")
@@ -247,21 +307,21 @@ async def update_panel(
     """パネルのタイトル・説明文・サポートロールを編集する（渡した項目だけ変える）。
 
     `guild_id` のギルドのパネルだけを対象にし、存在しない・別ギルドなら `None`（何も書かない）。
-    `support_role_ids` を渡さない編集では、検証に使った一覧を `expect_support_role_ids` に渡す。
-    トランザクション内の最新値と違っていたら（他の人が同時にロールを変えた）、古い一覧で
-    上書きせず `ValueError` にする。
+    `expect_support_role_ids` は**ロールを変えるときも**渡せる（検証に使った一覧＝読み取った
+    時点の値）。トランザクション内の最新値と違っていたら（他の人が同時に変えた）、
+    最後の書き込みで黙って上書きせず `ValueError` にする。
     """
     async with db.transaction() as conn:
         panel = await get_panel(db, message_id)
         if panel is None or panel.guild_id != int(guild_id):
             return None
-        if support_role_ids is not None:
-            panel.support_role_ids = normalize_support_roles(support_role_ids)
-        elif (
+        if (
             expect_support_role_ids is not None
             and [int(role_id) for role_id in expect_support_role_ids] != panel.support_role_ids
         ):
             raise ValueError("他の操作でサポートロールが変更されました。もう一度 `/ticket edit` を開いてください。")
+        if support_role_ids is not None:
+            panel.support_role_ids = normalize_support_roles(support_role_ids)
         if title is not None:
             panel.title = clean_title(title)
         if description is not None:

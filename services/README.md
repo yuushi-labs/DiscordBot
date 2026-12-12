@@ -604,6 +604,7 @@
 | `await get_panel_by_channel(db, guild_id, channel_id)` / `await list_panels(db, guild_id)` | チャンネルの最新パネル・ギルドのパネル一覧（`/ticket edit` の候補） |
 | `await update_panel(db, message_id, *, guild_id, title=None, description=None, support_role_ids=None, expect_support_role_ids=None)` | パネルの部分更新。別ギルド・存在しないパネルは `None`、`expect_support_role_ids` の不一致（同時編集）は `ValueError` |
 | `clean_title` / `clean_description` / `panel_text` | タイトル・説明文の検証（`clean_title` は空なら既定のタイトル、`clean_description` は空文字）。`panel_text` が表示用に既定の文面を補い、保存値が壊れていても例外を出さない |
+| `evaluate_support_roles(roles, *, bot_top_position=None, bot_top_name=None, actor_top_position=None, actor_top_name=None, actor_is_owner=False)` | サポートロールの拒否（`missing` / `everyone` / `managed` / `blocked_permission`）と警告（`dangerous` / `above_bot` / `above_actor`）を、ロール状態の辞書から判定する純粋関数。Discord オブジェクトの取得と文面は Cog 側。`SUPPORT_ROLE_BLOCKED_PERMISSIONS` は `administrator` だけ（参照ロールなので他の強い権限は警告） |
 | `await next_number(db, message_id)` | 連番を原子的に 1 つ進める |
 | `await open_ticket(db, *, guild_id, channel_id, user_id)` | チケット作成（既に開いていれば `None`） |
 | `await get_open_by_user` / `await get_by_channel` / `await open_count` | 照会 |
