@@ -388,6 +388,26 @@ async def test_flush_queues_rewards_only_for_configured_levels(db):
     assert await levels_service.pending_rewards(db, GUILD) == []
 
 
+async def test_reset_discards_pending_rewards(db):
+    # XP リセットで付与待ち報酬も捨てる（残すとリセット後に古い報酬が付与される）。
+    await levels_service.save_config(db, GUILD, enabled=True)
+    await levels_service.set_reward(db, GUILD, 1, 9001)
+    buffer = levels_service.XPBuffer()
+    buffer.add(GUILD, 1, 150)
+    buffer.add(GUILD, 2, 150)
+    await levels_service.flush(db, buffer)
+    assert len(await levels_service.pending_rewards(db, GUILD)) == 2
+
+    # 1 人のリセットでは本人の待ち行だけが消え、他人の行は残る。
+    assert await levels_service.reset_user(db, GUILD, 1) is True
+    assert [(row.user_id, row.level) for row in await levels_service.pending_rewards(db, GUILD)] == [(2, 1)]
+
+    # ギルド全リセットでは全員の待ち行が消える（行自体が消えていることも掃除件数で確かめる）。
+    await levels_service.reset_guild(db, GUILD)
+    assert await levels_service.pending_rewards(db, GUILD) == []
+    assert await levels_service.cleanup_pending_rewards(db, GUILD) == 0
+
+
 async def test_pending_rewards_are_dropped_when_the_reward_is_removed(db):
     await levels_service.save_config(db, GUILD, enabled=True)
     await levels_service.set_reward(db, GUILD, 1, 9001)

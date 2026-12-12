@@ -340,8 +340,8 @@ def validate_overrides(overrides: Any) -> dict[str, Any]:
             decay = float(raw_decay)
         except (TypeError, ValueError) as exc:
             raise ValueError("減衰量は数値で指定してください。") from exc
-        if not math.isfinite(decay) or decay < 0:
-            raise ValueError("減衰量は 0 以上の有限の数値にしてください。")
+        if not math.isfinite(decay) or not 0 <= decay <= heat.MAX_DECAY_PER_MINUTE:
+            raise ValueError(f"減衰量は 0〜{heat.MAX_DECAY_PER_MINUTE:g} の有限の数値にしてください。")
 
     weights = overrides.get("weights") or {}
     if not isinstance(weights, dict):
@@ -355,8 +355,8 @@ def validate_overrides(overrides: Any) -> dict[str, Any]:
             number = float(value)
         except (TypeError, ValueError) as exc:
             raise ValueError(f"配点 `{key}` は数値で指定してください。") from exc
-        if not math.isfinite(number) or number < 0:
-            raise ValueError(f"配点 `{key}` は 0 以上の有限の数値にしてください。")
+        if not math.isfinite(number) or not 0 <= number <= heat.MAX_WEIGHT:
+            raise ValueError(f"配点 `{key}` は 0〜{heat.MAX_WEIGHT:g} の有限の数値にしてください。")
 
     thresholds = overrides.get("thresholds") or {}
     if not isinstance(thresholds, dict):
