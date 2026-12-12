@@ -79,32 +79,8 @@ def _role_state(role: discord.Role) -> dict[str, object]:
 
 
 def _support_role_message(code: str, data: dict[str, object]) -> str:
-    """サービス層の判定結果 `(コード, 値)` を、利用者向けの日本語にする。"""
-    mention = str(data.get("mention") or "@everyone")
-    if code == "missing":
-        return f"`{data.get('id')}`: ロールが見つかりません（削除された可能性があります）。"
-    if code == "everyone":
-        return "`@everyone` はサポートロールに指定できません（チケットが全員に公開されます）。"
-    if code == "managed":
-        return (
-            f"{mention} は Bot・連携が管理するロール（managed）のため指定できません。"
-            "スタッフ用のロールを指定してください。"
-        )
-    if code == "blocked_permission":
-        return (
-            f"{mention} は全権限（`administrator`）を持つため指定できません。\n"
-            "管理者はもともと全チャンネルを閲覧できるので、スタッフ用のロールを指定してください。"
-        )
-    if code == "dangerous":
-        names = ", ".join(f"`{name}`" for name in data.get("permissions") or [])
-        return f"{mention} は強い権限（{names}）を持っています。チケットの閲覧はこのロールを持つ人だけに限られます。"
-    if code == "above_bot":
-        return (
-            f"{mention} は Bot（`{data.get('bot')}`）より上位のロールです。チケットの閲覧権限の付与には影響しません。"
-        )
-    if code == "above_actor":
-        return f"{mention} はあなたの最上位ロール（`{data.get('actor')}`）以上です。"
-    return mention
+    """サービス層の判定結果 `(コード, 値)` を、利用者向けの日本語にする（文面はサービス側で共有）。"""
+    return ticket_service.describe_support_role(code, data)
 
 
 def support_role_problems(

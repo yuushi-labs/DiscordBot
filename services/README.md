@@ -64,7 +64,7 @@
 | `services/slowmode.py` | 分散スパム検知時の一時スローモード（元の秒数の保存・クールダウン・復元予定時刻の判定） | `channel_guards` | `cogs/antiraid.py` | Discord 非依存。`channel.edit` は Cog 側。再起動後も `due()` で復元できる |
 | `services/view_state.py` | 永続 View の状態（`message.id` キー、種別＋JSON）と、実行中の保護（取得トークン付き `mark_active` / `unmark_active`） | `view_states` | `cogs/admin.py` / `cogs/antiraid.py` / `cogs/sticky.py` | 確認 Button・検知ログ・パニックパネル |
 | `services/backup.py` | サーバー構成スナップショットの保存・取得・削除、最大 3 枠のローテーション（手動は自動で押し出さない）、定期自動保存の設定と期限判定、payload のハッシュ・サイズ上限、**復元プレビュー（ドライラン差分）と復元プランの純粋計算**、復元で作った項目の対応（リンク） | `backups` / `backup_config` / `backup_restore_links` | `cogs/backup.py` / `cogs/setup.py` / Web | ペイロードは Cog 側で組み立てる（`cogs/ui.snapshot_payload`）。旧形式の行も読み、ハッシュ・件数・サイズは payload から導出して補う。`create_auto_snapshot()` は 1 トランザクションで設定・重複判定・古い自動の削除・保存まで行う。`build_preview()` は DB も `discord` も使わない同期関数で、`BackupPreview.plan` に実行計画（作成・更新・上書き・位置）を返す。`backup_restore_links` で再実行時の二重作成を防ぐ |
-| `services/role_validation.py` | Bot スナップショット（辞書）からロール・チャンネル設定を検証（実在・`@everyone`・`managed`・危険権限・**チャンネル権限の上書き**・Bot 階層・テキスト/アナウンス）。ロール系設定の認可判定、ドライラン解除時の隔離ロール再検証（`validate_dry_run_release`）、役割の違うロールの重なり判定、レベル報酬ロールの付与直前検証（`reward_role_problem`）、ID の並びを順序に依存せず比べる `ids_equal`（複数選択の送信順が保存順と違っても「変更なし」と扱う）— 純粋関数 | なし | `web/` / `cogs/setup.py` / `cogs/levels.py` / `services/guild_settings.py`（`services/tuning.py` の危険権限リストを共有） | Discord 非依存。チャンネル上書きは非公開チャンネルの `view_channel` と上書き内の危険権限を検出。判定に必要な項目が欠けたスナップショットは fail-closed（設定・付与を拒否） |
+| `services/role_validation.py` | Bot スナップショット（辞書）からロール・チャンネル設定を検証（実在・`@everyone`・`managed`・危険権限・**チャンネル権限の上書き**・Bot 階層・テキスト/アナウンス）。ロール系設定の認可判定、**Web 用の配布ロール検証 `grant_role_problem` / `grant_role_problems`**（Bot の `role_assign_problem` と同じ基準）、**非公開ログチャンネルの検証 `private_log_channel_problem`**（`@everyone` 閲覧可・確認不能は拒否）、チケットパネル編集の認可 `can_manage_tickets`、ドライラン解除時の隔離ロール再検証（`validate_dry_run_release`）、役割の違うロールの重なり判定、レベル報酬ロールの付与直前検証（`reward_role_problem`）、ID の並びを順序に依存せず比べる `ids_equal`（複数選択の送信順が保存順と違っても「変更なし」と扱う）— 純粋関数 | なし | `web/` / `cogs/setup.py` / `cogs/levels.py` / `services/guild_settings.py`（`services/tuning.py` の危険権限リストを共有） | Discord 非依存。チャンネル上書きは非公開チャンネルの `view_channel` と上書き内の危険権限を検出。判定に必要な項目が欠けたスナップショットは fail-closed（設定・付与を拒否） |
 | `services/role_conflicts.py` | 予約ロール（管理者/Mod・除外・隔離）と配布ロール（自動付与・ロールパネル）の重なりを調べる | `guild_settings` / `welcome_settings` / `rolepanel_panels`（読取） | `services/guild_settings.py` / `services/welcome.py` / `services/rolepanel.py` | 誰でも取れるロールが Bot 内特権と重なるのを保存時に拒否する（自動付与とパネルの共有・管理者/Mod と除外の重なりは許可） |
 | `services/timeutil.py` | ISO 8601 日時の解釈・UTC 正規化・期限比較・秒数のクランプ — 純粋関数 | なし | `services/polls.py` / `services/giveaway.py` / `services/reminders.py` | Discord 非依存。`+09:00` などの表記揺れでも期限判定を誤らない |
 | `services/search.py` | LIKE 検索のワイルドカード（`%` `_`）を無効化するパターン生成 — 純粋関数 | なし | `services/detections.py` / `services/moderation.py` / `services/dashboard.py` | SQL 側は `LIKE ? ESCAPE '\\'` |
@@ -566,11 +566,11 @@
 | `await search_panels(db, guild_id, query, *, limit)` | 専用ID・メッセージID・タイトルで検索（一致した結果に件数制限。オートコンプリート用） |
 | `await add_roles(db, message_id, role_ids)` | 対象ロールを追加（上限 25 個）。管理者/除外/隔離ロールとの重なりは `ValueError` |
 | `await remove_roles(db, message_id, role_ids)` | 対象ロールを削除（最後の 1 個は不可） |
-| `await update_panel(db, message_id, *, guild_id, ...)` | タイトル・説明・モード・ロールを編集（渡した項目だけ。専用IDは不変、予約ロールとの重なりは `ValueError`）。ロールを変えない編集は `expect_role_ids` で同時変更を検出 |
+| `await update_panel(db, message_id, *, guild_id, ...)` | タイトル・説明・モード・ロールを編集（渡した項目だけ。専用IDは不変、予約ロールとの重なりは `ValueError`）。ロールを変えない編集は `expect_role_ids` で同時変更を検出。`audit` を渡すと**同じトランザクションで監査ログに記録**する（Web からの変更） |
 | `await move_panel(db, message_id, *, guild_id, new_message_id, new_channel_id)` | 再投稿したメッセージへ付け替え（専用IDはそのまま） |
 | `await restore_panel_location(db, *, guild_id, expected_message_id, message_id, channel_id)` | 再投稿が失敗したとき、登録が `expected_message_id` のままなら元へ戻す（条件付き・`True`/`False`） |
 | `iter_panels(db, guild_id, *, batch_size)` | ギルドの全パネルを 1 つのクエリから分割して順に返す（`db.read()` で書き込みと排他し、未確定の行を数えない・非同期ジェネレーター） |
-| `await delete_panel(db, message_id, *, guild_id)` | パネル削除（`guild_id` を渡すとそのギルドのパネルだけ） |
+| `await delete_panel(db, message_id, *, guild_id, audit=None)` | パネル削除（`guild_id` を渡すとそのギルドのパネルだけ）。`audit` を渡すと削除と同じトランザクションで監査ログに記録する |
 | `toggle(role_ids, role_id)` | 付け外しの判定（`added` / `removed`） |
 | `plan_toggle(member_role_ids, panel_role_ids, selected, *, multiple)` | 選ばれた全ロールから一括の付け外し計画（`TogglePlan`：`add` / `remove` / `ignored`）を作る（複数選択対応・純粋関数） |
 | `validate_mode` / `clean_title` / `clean_description` / `normalize_role_ids` | 入力検証 |
@@ -603,9 +603,11 @@
 | --- | --- |
 | `await create_panel(db, ..., title=None, description=None)` / `await get_panel(db, message_id)` | パネルの保存・取得（タイトル・説明文は空なら既定値） |
 | `await get_panel_by_channel(db, guild_id, channel_id)` / `await list_panels(db, guild_id)` | チャンネルの最新パネル・ギルドのパネル一覧（`/ticket edit` の候補） |
-| `await update_panel(db, message_id, *, guild_id, title=None, description=None, support_role_ids=None, expect_support_role_ids=None)` | パネルの部分更新。別ギルド・存在しないパネルは `None`、`expect_support_role_ids` の不一致（同時編集）は `ValueError` |
+| `await update_panel(db, message_id, *, guild_id, title=None, description=None, support_role_ids=None, expect_support_role_ids=None, audit=None)` | パネルの部分更新。別ギルド・存在しないパネルは `None`、`expect_support_role_ids` の不一致（同時編集）は `ValueError`。`audit` を渡すと同じトランザクションで監査ログに記録する |
 | `clean_title` / `clean_description` / `panel_text` | タイトル・説明文の検証（`clean_title` は空なら既定のタイトル、`clean_description` は空文字）。`panel_text` が表示用に既定の文面を補い、保存値が壊れていても例外を出さない |
-| `evaluate_support_roles(roles, *, bot_top_position=None, bot_top_name=None, actor_top_position=None, actor_top_name=None, actor_is_owner=False)` | サポートロールの拒否（`missing` / `everyone` / `managed` / `blocked_permission`）と警告（`dangerous` / `above_bot` / `above_actor`）を、ロール状態の辞書から判定する純粋関数。Discord オブジェクトの取得と文面は Cog 側。`SUPPORT_ROLE_BLOCKED_PERMISSIONS` は `administrator` だけ（参照ロールなので他の強い権限は警告） |
+| `evaluate_support_roles(roles, *, bot_top_position=None, bot_top_name=None, actor_top_position=None, actor_top_name=None, actor_is_owner=False)` | サポートロールの拒否（`missing` / `everyone` / `managed` / `blocked_permission`）と警告（`dangerous` / `above_bot` / `above_actor`）を、ロール状態の辞書から判定する純粋関数。`SUPPORT_ROLE_BLOCKED_PERMISSIONS` は `administrator` だけ（参照ロールなので他の強い権限は警告） |
+| `describe_support_role(code, data)` | 判定結果 `(コード, 値)` を利用者向けの日本語にする（Bot と Web で同じ文面を共有） |
+| `support_role_problems_from_snapshot(snapshot, role_ids, *, bot_top_name=None)` | `bot_bridge` のスナップショットからロール状態を組み立て、`evaluate_support_roles()` と同じ基準で `(保存できない問題, 警告)` を返す（Web 用。スナップショット無し・権限の型不正は fail-closed、実行者階層 `above_actor` は見ない） |
 | `await next_number(db, message_id)` | 連番を原子的に 1 つ進める |
 | `await open_ticket(db, *, guild_id, channel_id, user_id)` | チケット作成（既に開いていれば `None`） |
 | `await get_open_by_user` / `await get_by_channel` / `await open_count` | 照会 |

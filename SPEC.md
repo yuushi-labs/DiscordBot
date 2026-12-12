@@ -398,9 +398,9 @@ Ticket Tool / Carl-bot / MEE6 / ProBot / GiveawayBot / Wick などのレビュ�
 - **開発用**: `DASHBOARD_DEV_TOKEN` を明示的に設定したときだけローカル確認用ログインを有効にする（既定は無効）。
 - **セキュリティ**: 秘密情報を画面・API に出さない、変更系は CSRF トークン必須、設定変更は `dashboard_audit_logs` に記録、`127.0.0.1` 既定で外部公開しない。**アクセストークンが無い／復号できないセッションは無効**（開発ログ以外は保存済みギルドで認可しない・再ログイン要求）。
 - **ロール設定の権限**: 管理者/除外ロールの変更は `ADMINISTRATOR` または `MANAGE_GUILD`＋`MANAGE_ROLES`。**実際に対象者へ付与する隔離ロールと welcome の自動付与ロールの変更（および自動付与の有効化）は `ADMINISTRATOR` のみ**（HTML 画面・API とも。OAuth のギルド一覧からは実行者のロール階層を検証できないため）。**保存後に隔離ロールが設定されドライランが OFF になる操作（隔離の実発動）も `ADMINISTRATOR` のみ**で、隔離ロールの再検証を保存トランザクション内でも通す。ロール・チャンネルの ID はスナップショットと照合し、配布するロールはチャンネル権限の上書きも検証する。
-- **画面**: 概要（ギルド別カード・稼働状態）、管理設定（プリセット・ドライラン・ログ/隔離・ロール・Heat）、ウェルカム（ライブプレビュー）、**統計**（日別検知・誤検知解除・処罰内訳・検知ルール・チケット担当者別・コマンド成功率・利用状況・稼働時間/レイテンシ、CSS/SVG グラフ）、ログ運用（**Web から誤検知解除**・処罰履歴・監査ログ）。
+- **画面**: 概要（ギルド別カード・稼働状態）、管理設定（プリセット・ドライラン・ログ/隔離・ロール・Heat）、ウェルカム（ライブプレビュー）、**統計**（日別検知・誤検知解除・処罰内訳・検知ルール・チケット担当者別・コマンド成功率・利用状況・稼働時間/レイテンシ、CSS/SVG グラフ）、ログ運用（**Web から誤検知解除**・処罰履歴・監査ログ）、**ロールパネル**（一覧・編集・削除）、**チケット**（ログ保存先・パネルのタイトル/説明/サポートロール）。
 - **UX**: 保存前の確認ダイアログ、送信の二重押し防止、未保存離脱の警告、スマホ幅の 1 列レイアウト、値は Bot と同じ検証を通す。
-- **導線**: ギルド切り替えチップは今開いているタブ（設定 / ウェルカム / 統計 / ログ）を保ったまま移動する。Bot 未導入のギルドには `DISCORD_CLIENT_ID` から組み立てた **Bot 招待 URL**（管理者権限は要求せず、運用に必要な権限のみ）を出す。
+- **導線**: ギルド切り替えチップは今開いているタブ（管理設定 / ウェルカム / ロールパネル / チケット / 統計 / ログ）を保ったまま移動する。Bot 未導入のギルドには `DISCORD_CLIENT_ID` から組み立てた **Bot 招待 URL**（管理者権限は要求せず、運用に必要な権限のみ）を出す。
 
 ### 9.9 第 5 弾（OAuth 戻り修正・ダークモード・`/dashboard`・ephemeral・自己再起動）
 
@@ -1298,6 +1298,85 @@ Embed で紹介する。実装は `services/starboard.py`（設定・転載対�
 
 ---
 
+### 9.18 第 14 弾（実装済み: Web ダッシュボード第 2 弾 — ロールパネル・チケットの Web 化と UI 総点検）
+
+「コマンドでできることはダッシュボードでもできるように」という方針（9.8）に沿って、
+ロールパネルとチケットの確認・設定を Web に追加し、ナビゲーションと表示を点検した。
+Jev AI の設定画面（opt-in・AI 専用ドライラン・除外チャンネル・月間利用状況/予算上限）は
+9.11 の時点で Web に実装済みのため、今回は既存実装を仕様どおりか確認する対象とした。
+
+#### 1. ロールパネル（`/guilds/{id}/rolepanel`）
+
+- **一覧**: 登録済みパネルを専用ID・タイトル・投稿先チャンネル・メッセージID・選択モード・
+  ロール数・**状態**付きで表示する。状態は `bot_bridge` のスナップショット（20 秒ごと）から
+  判定し、削除されたロール・Bot が付けられないロール（危険な権限・チャンネル上書き・
+  `@everyone`・`managed`・Bot より上位）・投稿先チャンネルの消失を「要確認」として出す。
+  Bot が未参加・未接続（スナップショット無し）のときは、ロール名と検証を出さずに
+  その旨を表示する（1 ロールずつ同じ理由を並べない）。
+- **編集**: タイトル（256 文字）・説明文（2000 文字）・モード（`single` / `multi`）・
+  配布ロール（最大 25 個）を編集できる。保存は `services/rolepanel.update_panel()` で行い、
+  `services/role_validation.grant_role_problem()` で **Bot の `cogs/ui.role_assign_problem()` と
+  同じ基準**（`@everyone`・`managed`・危険な権限・チャンネル権限の上書き・Bot の階層）を通し、
+  予約ロール（管理者/Mod・除外・隔離）との重なりは `services/role_conflicts` が保存時に拒否する。
+- **権限**: タイトル・説明文・モードの変更は `ADMINISTRATOR` または「サーバー管理」＋
+  「ロールの管理」（`can_change_role_settings`）。**配布ロールの変更は `ADMINISTRATOR` のみ**
+  （`can_assign_role_hierarchy`）。OAuth のギルド一覧からは実行者自身のロール階層を検証できない
+  ため、隔離・自動付与ロールと同じ扱いにする。ボット側の付与直前チェック
+  （`role_assign_problem`）は従来どおり残る。
+- **削除**: 確認ダイアログ付きで DB の登録だけを削除する。Discord 上のメッセージは残るため、
+  画面で「先に `/rolepanel delete` を使うか Discord で削除する」ことを明示する。
+- **同時編集**: ロールを変えない編集は `expect_role_ids` を渡し、トランザクション内の最新値と
+  違えば保存しない（他の人のロール変更を古い一覧で上書きしない）。
+- **Discord 表示の更新**: Web からはメッセージを編集しない。設定はすぐ有効になり、
+  見た目はパネルの **「表示を更新」** ボタン（`rolepanel:refresh`）または `/rolepanel repost` で
+  新しくなることを画面に明記する（DB 更新＋再描画案内）。
+
+#### 2. チケット（`/guilds/{id}/tickets`）
+
+- **ログの保存先**: ギルド設定の `log_channel_id`（チケットの会話ログ・処罰記録の送信先）を
+  この画面からも変更できる。`services/role_validation.private_log_channel_problem()` で
+  **Bot の `cogs/ui.private_log_channel_problem()` と同じ規則**を適用し、`@everyone` が閲覧できる
+  公開チャンネル・閲覧権限を確認できないチャンネル（`private` が無い/`None`）・テキスト以外・
+  存在しないチャンネルは拒否する（fail-closed）。保存は `services/guild_settings.update_settings()`
+  に `log_channel_checked_against` を渡し、検証の後に別の保存が直していたら書き戻さない。
+- **パネル一覧**: 設置済みパネルの投稿先・メッセージID・連番・タイトル/説明文（空なら既定の
+  文面）・サポートロールと、その検証結果（保存できない問題・警告）を表示する。
+- **編集**: タイトル（100 文字）・説明文（1000 文字）・サポートロール（最大 10 個）を編集できる。
+  サポートロールは **`services/tickets.evaluate_support_roles()` を再利用**し、`@everyone`・
+  `managed`・`administrator`・存在しないロールは保存しない。強い権限（`manage_messages` など）と
+  Bot より上位のロールは警告だけにする（付与ではなく参照ロールのため）。判定の文面は
+  `services/tickets.describe_support_role()` に集約し、Bot の Cog と同じ文面を出す。
+- **権限**: パネルの編集は Bot の `_can_manage_tickets()` と同じ基準（`ADMINISTRATOR` または
+  「チャンネルを管理」）。ログの保存先の変更は 9.8 の設定画面と同じ（操作可能ギルドの条件）。
+- **同時編集**: `expect_support_role_ids` を渡して、保存までの同時編集を検知する。
+- **Discord 表示の更新**: サポートロール・ログ先はすぐ反映される。パネルの見た目は
+  `/ticket edit`（保存するだけ）または `/ticket panel` の再設置で更新されることを画面に明記する。
+
+#### 3. 共通の安全条件
+
+- 追加したすべての書き込みルート（`POST /guilds/{id}/rolepanel/{panel_id}`、
+  `.../delete`、`/guilds/{id}/tickets/log-channel`、`/guilds/{id}/tickets/{message_id}`）は、
+  本文を受け切った後に CSRF を検証し、`write_guild_access()` で Discord へ権限を問い合わせ直す
+  （読み取りの 60 秒キャッシュを使わない）。AST のルート検査（`tests/test_manus_security.py`）の
+  対象に自動で入る。
+- 入力は ID の厳密な数値検証（`tuning.MAX_SNOWFLAKE`）・文字数（`clean_title` など）を通す。
+- 監査ログは `services/rolepanel.update_panel()` / `delete_panel()` / `services/tickets.update_panel()` /
+  `services/guild_settings.update_settings()` の**書き込みと同じトランザクション**で
+  `dashboard_audit_logs` に残す（`rolepanel.update` / `rolepanel.delete` / `ticket.update` /
+  `ticket.log_channel`。操作者・IP・変更前後を含む）。
+- 別ギルドのパネルは `guild_id` を必ず照合して取得し、触れない（一覧・編集・削除とも）。
+
+#### 4. UI 総点検
+
+- ギルド内のタブに **🎭 ロールパネル**・**🎫 チケット** を追加し、サーバー切り替えでも
+  今開いているタブを保つ。スマホ幅ではタブが横スクロールする。
+- 未定義だった `.alert-info`（設定画面の AI 告知で使用）を CSS に追加し、ダークテーマでも
+  `--surface-2` と `--ink` で読めるようにした。
+- 両画面とも、Bot 未接続・チャンネル消失・危険なロールを「何が起きているか／どうすればよいか」
+  の形で出し、エラーは日本語で理由をそのまま表示する（スタックトレースは出さない）。
+
+---
+
 ## 10. ライセンス方針
 
 **All Rights Reserved（無断利用禁止）**
@@ -1336,6 +1415,7 @@ Embed で紹介する。実装は `services/starboard.py`（設定・転載対�
 
 | 日付 | 決定内容 |
 | --- | --- |
+| 2026-12-12 | **Web ダッシュボード第 2 弾（ロールパネル・チケットの Web 化・UI 総点検）を実装**。`/guilds/{id}/rolepanel` で登録済みパネルの専用ID・タイトル・投稿先・ロール数・状態（削除されたロール／`@everyone`／`managed`／危険な権限／チャンネル上書き／Bot より上位／投稿先の消失）を一覧し、タイトル・説明文・モード・配布ロールを編集、登録を削除できる（Discord のメッセージは消さず、「表示を更新」/`repost` で反映する旨を明記）。保存は `services/role_validation.grant_role_problem()` で Bot の `role_assign_problem()` と同じ基準を通し、配布ロールの変更は `ADMINISTRATOR` のみ（OAuth から実行者階層を検証できないため）。`/guilds/{id}/tickets` ではログの保存先（`services/role_validation.private_log_channel_problem()`＝公開・確認不能は拒否）と、パネルのタイトル・説明文・サポートロール（`services/tickets.evaluate_support_roles()` を再利用、`@everyone`/`managed`/`administrator`/存在しないロールは拒否・強い権限は警告）を編集できる。編集の認可は Bot の `_can_manage_tickets()` と同じ（`ADMINISTRATOR` または「チャンネルを管理」）。書き込みルートはすべて CSRF＋`write_guild_access()` の再照会を通し、監査ログは `services/rolepanel.update_panel` / `delete_panel` / `services/tickets.update_panel` / `services/guild_settings.update_settings` の**書き込みと同じトランザクション**で `rolepanel.update` / `rolepanel.delete` / `ticket.update` / `ticket.log_channel` として残す。判定の文面は `services/tickets.describe_support_role()` に 1 本化（Cog と共有）。タブに 🎭 ロールパネル・🎫 チケットを追加し、未定義だった `.alert-info` を CSS に追加 |
 | 2026-12-12 | **全体バグ探索・セキュリティ監査（第 2 回・深部）**。`cogs/antiraid.py`・`cogs/backup.py`・`cogs/tickets.py`・`services/backup.py`・`services/ai_moderation.py`・`services/bot_guard.py`・`services/antispam.py`・`services/heat.py` を全件読み直した。見つかった不具合: 区切りの無い長い本文（空白の無い ASCII・base64 など）は、`normalize_text()` がトークン（メール・URL）の境界を無制限に探していたため先頭も末尾も丸ごと落ちて送信本文が `…` だけになり、AI には何も判定できず予算だけ使っていた（ローカル判定のフェイルオープンなので誤処罰は無いが、AI 補助が黙って効かなくなる）。トークン境界へずらす量を 96 文字までに区切り、足りなければ途中で切って本文を残す。あわせて、上限まで動かしても区切りが見つからない長い URL・メールの**途中から始まる末尾の断片**は、マスクの正規表現に当たらずパス・クエリが残り得るため、その断片ごと落とす（`_drop_leading_token()`）。ほかに、マージ済み PR の説明ファイル `pr-body-followup.md` が残っていたため削除し、`.gitignore` に `pr-body*.md` を追加して再発を防ぐ |
 | 2026-12-12 | **全体バグ探索・セキュリティ監査（第 2 回）の指摘を修正**。(1) AFK の理由は誰でも入力できるのに、Bot のメッセージ（`/afk` の応答・おかえりメッセージ・メンションへの自動返信）へ生のまま出していたため、改行とマークダウンで通知の行・見出し・リンクを偽装できた。表示のときだけ 1 行にまとめてマークダウンをエスケープする（`cogs/afk.py::display_reason`。保存値は変えない）。(2) 暗号化が入る前に作られたセッションの**平文アクセストークン**が期限切れまで DB・バックアップに残っていたため、読み出したときに暗号文へ置き換える（平文のままの値だけを条件付き UPDATE で置換。移行に失敗してもログインは続ける）。(3) Web の統計ページは `?days=abc` や空の `?days=` で 422（JSON）になり画面が壊れていたため、読めない値は既定の 30 日・範囲外は 1〜90 日に丸めて表示する。(4) マージ済み PR の説明ファイル `pr-body*.md` がリポジトリに残っていたため削除する |
 | 2026-12-12 | **UX 第 4 弾: スティッキーの Embed 化とチケットパネルの選択式・タイトル編集・`/ticket edit` を実装**。スティッキーの投稿をプレーンテキストから Embed（見出し「📌 固定メッセージ」・フッター「このメッセージは常に最新の下に表示されます」）に変え、本文は Embed の説明文に収める（`AllowedMentions.none()`・文字数・一時停止・削除/権限喪失時の自動停止はそのまま）。送信途中の照合は本文、または**スティッキーの見出し／フッターを持つ Embed** の説明文が一致したときだけ引き継ぎ（`/embed` の別投稿と取り違えない）、Embed 化前に貼った 1 件も見失わない。チケットは `ticket_panels.title` / `description` を追加（スキーマ v22・既存行は空で見た目は従来どおり、空は既定の文面）。`/ticket panel` は `title` / `description` を受け付け、スラッシュで `support_roles` を省略すると実行者のみに見える `RoleSelect`（複数可）＋「設置する」のプレビュー付きメニューを開く（`.!` の文字列指定は即時設置の互換を残す）。`/ticket edit` は `message_id`（`#チャンネル: タイトル` のオートコンプリート）または実行チャンネルの最新パネルを対象に、タイトル・説明文（Modal）・サポートロール（`RoleSelect`、全部外すボタン付き）を編集して元メッセージを即時更新し、`/ticket list` で一覧を出す。編集・再描画のたびに `guild_id` とパネルの存在を DB で確認し、別ギルドのパネルは見せない。サポートロールは選択時と確定時の 2 回（設置・保存の直前はギルドの最新状態で）検証し、`@everyone`・`managed`・削除済み・`administrator` は拒否、モデレーション用の強い権限と Bot／実行者より上位のロールは警告に留める（参照ロールなので付与機能のロールパネルとは扱いを分ける）。判定は `services.tickets.evaluate_support_roles()`（Discord 非依存の純粋関数）に置き、Cog はロール状態の辞書を渡して文面だけを組み立てる。編集の保存はパネル単位の `asyncio.Lock` で DB 更新とメッセージ更新を直列化し、`expect_support_role_ids` はロールを変えるときも渡して同時編集を検知する。`services/tickets` に `clean_title` / `clean_description` / `panel_text` / `get_panel_by_channel` / `list_panels` / `update_panel`（`expect_support_role_ids` で同時編集を検知）を追加した |

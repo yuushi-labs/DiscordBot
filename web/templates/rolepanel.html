@@ -1,0 +1,139 @@
+{% extends "base.html" %}
+{% block title %}ロールパネル{% endblock %}
+{% block content %}
+<section class="hero">
+  <div>
+    <h1>ロールパネル</h1>
+    <p class="lead">
+      サーバーに設置した「ボタン／セレクトでロールを付け外しできるパネル」を、ここから確認・編集できます。
+      設定はすぐに保存され、変更は監査ログに残ります。
+    </p>
+  </div>
+</section>
+
+{% if saved == '1' %}
+<p class="alert alert-ok">
+  パネルの設定を保存しました。Discord 上の見た目は、パネルの <b>「表示を更新」</b> ボタンを押すか、
+  Bot の <code>/rolepanel repost</code> で投稿し直すと新しくなります（設定はすでに有効です）。
+</p>
+{% elif saved == 'unchanged' %}
+<p class="alert alert-warn">変更はありませんでした（保存していません）。</p>
+{% endif %}
+{% if deleted %}
+<p class="alert alert-ok">
+  パネルの登録を削除しました。Discord 上のメッセージは自動では消えないため、必要なら Discord で削除するか、
+  先に Bot の <code>/rolepanel delete</code> で消してください。
+</p>
+{% endif %}
+{% if error %}<p class="alert alert-error">{{ error }}</p>{% endif %}
+{% if not bot_online %}
+<p class="alert alert-warn">
+  Bot がこのサーバーに参加していない（または状態を取得できない）ため、ロール名の表示と権限の検証ができません。
+  保存するには Bot を起動してください。
+</p>
+{% endif %}
+
+<section class="card">
+  <div class="card-head">
+    <h2>登録済みパネル（{{ panel_count }} 件）</h2>
+  </div>
+  <p class="muted small">
+    専用ID（Discord のパネル左下に出る番号）・投稿先・ロール数・状態を確認できます。ロールの付け外しは今までどおり
+    Discord のパネルから行います。{% if panel_count >= list_limit %}（新しい順に {{ list_limit }} 件まで表示しています）{% endif %}
+  </p>
+  {% if not panels %}
+  <p class="empty">
+    まだパネルがありません。Discord で <code>/rolepanel create</code> を実行して設置すると、ここに表示されます。
+  </p>
+  {% endif %}
+</section>
+
+{% for panel in panels %}
+<section class="card" id="panel-{{ panel.short_id }}">
+  <div class="card-head">
+    <h2>パネルID {{ panel.short_id }} ・ {{ panel.title }}</h2>
+    <span class="badge badge-muted">{{ panel.mode_label }}</span>
+  </div>
+  <p class="muted small">
+    投稿先: {% if panel.channel_name %}<b>#{{ panel.channel_name }}</b>{% else %}ID {{ panel.channel_id }}{% endif %}
+    ・ メッセージ ID {{ panel.message_id }} ・ ロール {{ panel.role_count }} 個
+    {% if not panel.channel_name and bot_online %}・ <span class="badge badge-warn">チャンネルが見つかりません</span>{% endif %}
+  </p>
+  {% if panel.description %}<p class="small">{{ panel.description }}</p>{% endif %}
+
+  <h3>配布しているロール</h3>
+  {% if panel.roles %}
+  <ul class="plain-list">
+    {% for role in panel.roles %}
+    <li>
+      {% if role.name %}<b>{{ role.name }}</b>{% else %}<b>ID {{ role.id }}</b>{% endif %}
+      <span class="muted small">（ID {{ role.id }}）</span>
+      {% if role.problem %}<span class="badge badge-warn">要確認</span>{% endif %}
+    </li>
+    {% endfor %}
+  </ul>
+  {% else %}
+  <p class="muted small">ロールが設定されていません。</p>
+  {% endif %}
+
+  {% if panel.problems %}
+  <div class="alert alert-warn small">
+    <b>このままだと正しく動かない可能性があります</b>
+    <ul>
+      {% for problem in panel.problems %}<li>{{ problem }}</li>{% endfor %}
+    </ul>
+  </div>
+  {% endif %}
+
+  <details class="details-inset">
+    <summary>このパネルを編集する</summary>
+    <form method="post" action="/guilds/{{ guild.id }}/rolepanel/{{ panel.short_id }}" class="stack" data-confirm="この内容でパネルを保存しますか？" data-dirty-form>
+      <input type="hidden" name="csrf" value="{{ csrf }}" />
+      <div class="form-grid">
+        <label class="field">
+          <span>タイトル（最大 256 文字）</span>
+          <input type="text" name="title" value="{{ panel.title }}" maxlength="256" required />
+        </label>
+        <label class="field">
+          <span>選択モード</span>
+          <select name="mode">
+            {% for key, label in mode_labels.items() %}
+            <option value="{{ key }}" {{ 'selected' if panel.mode == key }}>{{ label }}</option>
+            {% endfor %}
+          </select>
+          <span class="hint">「1 つだけ」は、別のロールを選ぶと今のロールが外れます。</span>
+        </label>
+      </div>
+      <label class="field">
+        <span>説明文（最大 2000 文字・空でもよい）</span>
+        <textarea name="description" rows="3" maxlength="2000">{{ panel.description }}</textarea>
+      </label>
+      <input type="hidden" name="roles_present" value="1" />
+      {% with name='role_ids', label='配布するロール（最大 25 個）', hint='パネルに出すロールです。@everyone・外部連携のロール・危険な権限を持つロールは保存できません。', current_ids=panel.role_ids, extra_roles=panel.extra_roles, size=8 %}
+      {% include "_role_multiselect.html" %}
+      {% endwith %}
+      {% if not can_manage %}
+      <p class="muted small">
+        パネルの編集には管理者、または「サーバー管理」と「ロールの管理」の両方の権限が必要です。
+      </p>
+      {% elif not can_distribute %}
+      <p class="muted small">配布するロールの変更は管理者（Administrator）だけが行えます。タイトル・説明文・モードは保存できます。</p>
+      {% endif %}
+      <p class="muted small">
+        ロールパネルのロールは「押した人に付く」ため、保存時に Bot と同じ基準（階層・危険な権限・チャンネル権限の上書き・
+        管理者/除外/隔離ロールとの重なり）で検証します。
+      </p>
+      <div class="actions">
+        <button class="button button-primary" type="submit">この内容で保存する</button>
+      </div>
+    </form>
+
+    <form method="post" action="/guilds/{{ guild.id }}/rolepanel/{{ panel.short_id }}/delete" class="actions" data-confirm="パネルID {{ panel.short_id }} の登録を削除します。Discord 上のメッセージは残ります。よろしいですか？">
+      <input type="hidden" name="csrf" value="{{ csrf }}" />
+      <button class="button button-small" type="submit">このパネルを削除する</button>
+      <span class="muted small">Discord 上のメッセージは自動では消えません。</span>
+    </form>
+  </details>
+</section>
+{% endfor %}
+{% endblock %}

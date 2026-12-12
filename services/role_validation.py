@@ -16,6 +16,7 @@ from typing import Any
 from services import tuning
 
 ADMINISTRATOR = 1 << 3
+MANAGE_CHANNELS = 1 << 4
 MANAGE_GUILD = 1 << 5
 MANAGE_ROLES = 1 << 28
 # チャンネル権限の上書きで「非公開チャンネルの閲覧」を判定するためのビット。
@@ -134,6 +135,18 @@ def can_change_role_settings(guild: dict[str, Any] | None, *, dev: bool) -> bool
     if permissions & ADMINISTRATOR:
         return True
     return bool(permissions & MANAGE_GUILD) and bool(permissions & MANAGE_ROLES)
+
+
+def can_manage_tickets(guild: dict[str, Any] | None, *, dev: bool) -> bool:
+    """チケットパネルを設置・編集してよいか（Bot の `_can_manage_tickets()` と同じ基準）。
+
+    Bot 側は `administrator` または `manage_channels` を持つ人にパネルの設置・編集を
+    許している（サポートロールは付与ではなくチャンネル権限の参照ロール）。
+    """
+    if dev:
+        return True
+    permissions = guild_permissions(guild)
+    return bool(permissions & ADMINISTRATOR) or bool(permissions & MANAGE_CHANNELS)
 
 
 def can_assign_role_hierarchy(guild: dict[str, Any] | None, *, dev: bool) -> bool:
@@ -577,6 +590,111 @@ def validate_role_and_channel_fields(
                 "ログチャンネルには、`@everyone` が閲覧できない非公開チャンネルを指定してください"
                 "（チケットの会話ログや処罰の記録が公開されるため）。"
             )
+
+
+def grant_role_problem(
+    snapshot: dict[str, Any] | None,
+    role_id: Any,
+    *,
+    label: str = "ロールパネル",
+) -> str | None:
+    """Web から「利用者に配るロール」に指定してよいかを 1 件ずつ判定する。
+
+    Bot 側の `cogs/ui.role_assign_problem()` と同じ基準（`@everyone`・外部連携の
+    `managed`・危険な権限・チャンネル権限の上書き・Bot の階層）を、`bot_bridge` の
+    スナップショットで判定する。実行者自身のロール階層は OAuth のギルド一覧からは
+    分からないため、ここでは見ない（Web は配布ロールの変更を `ADMINISTRATOR` に限る）。
+
+    問題があれば利用者向けの理由を返す。判定に必要な項目が欠けたスナップショットは
+    fail-closed（設定させない）。
+    """
+    roles, bot_top = snapshot_roles(snapshot)
+    if snapshot is None or roles is None:
+        return f"Bot がこのサーバーに参加していないため、{label}のロールを検証できません。"
+    try:
+        target_id = int(role_id)
+    except (TypeError, ValueError):
+        return f"{label}のロール ID を確認できません。"
+    role = roles.get(target_id)
+    if role is None:
+        return f"ロール `{target_id}` はこのサーバーに存在しません（削除された可能性があります）。"
+    return _role_problem(
+        role,
+        allow_dangerous=False,
+        check_bot_hierarchy=True,
+        bot_top=bot_top,
+        channel_names=_channel_names(snapshot),
+    )
+
+
+def grant_role_problems(
+    snapshot: dict[str, Any] | None,
+    role_ids: list[int] | tuple[int, ...],
+    *,
+    label: str = "ロールパネル",
+) -> list[str]:
+    """配布ロールの一覧を検証し、問題のある理由を並べて返す（空なら保存してよい）。"""
+    problems: list[str] = []
+    for role_id in role_ids:
+        if problem := grant_role_problem(snapshot, role_id, label=label):
+            problems.append(problem)
+    return problems
+
+
+def private_log_channel_problem(
+    snapshot: dict[str, Any] | None,
+    channel_id: Any,
+    *,
+    label: str = "ログチャンネル",
+) -> str | None:
+    """Web から非公開ログの送信先に指定してよいチャンネルかを判定する。
+
+    Bot 側の `cogs/ui.private_log_channel_problem()` と同じ規則を、`bot_bridge` の
+    スナップショット（チャンネルの `private`）で判定する。
+
+    - `@everyone` が閲覧できる公開チャンネルは拒否する（会話ログ・処罰記録が漏れるため）
+    - 閲覧権限を確認できない（`private` が無い・`None`・型違い）場合も拒否する（fail-closed）
+    - Bot のスナップショットが無い（Bot 未参加・未接続）場合も拒否する
+
+    問題があれば利用者向けの理由を返す（送信先に使えるときは `None`）。
+    """
+    if snapshot is None:
+        return (
+            f"Bot がこのサーバーに参加していないため、{label}の公開・非公開を確認できません。"
+            f"{label}には、`@everyone` が閲覧できない非公開チャンネルを指定してください。"
+        )
+    try:
+        target_id = int(channel_id)
+    except (TypeError, ValueError):
+        return f"{label}の ID を確認できません。"
+
+    def _matches(item: Any) -> bool:
+        if not isinstance(item, dict):
+            return False
+        try:
+            return int(item.get("id")) == target_id
+        except (TypeError, ValueError):
+            return False
+
+    entry = next((item for item in snapshot.get("channels") or [] if _matches(item)), None)
+    if entry is None:
+        return f"{label} `{target_id}` はこのサーバーに見つかりません（削除された可能性があります）。"
+    if str(entry.get("type")) not in TEXT_CHANNEL_TYPES:
+        return f"{label}には、サーバー内のテキストチャンネルを指定してください。"
+    is_private = entry.get("private")
+    if is_private is not True:
+        if is_private is False:
+            return (
+                f"`#{entry.get('name') or target_id}` は `@everyone` が閲覧できる公開チャンネルです。"
+                f"チケットの会話ログや処罰の記録には非公開の情報が含まれるため、{label}には"
+                "`@everyone` の「チャンネルを見る」を拒否した非公開チャンネルを指定してください。"
+            )
+        # `private` が無い・`None` は「確認できない」＝公開として扱う（fail-closed）。
+        return (
+            f"`#{entry.get('name') or target_id}` の閲覧権限を確認できませんでした。"
+            f"{label}には、`@everyone` が閲覧できない非公開チャンネルを指定してください。"
+        )
+    return None
 
 
 def validate_welcome_fields(snapshot: dict[str, Any] | None, fields: dict[str, Any], *, current: Any = None) -> None:
