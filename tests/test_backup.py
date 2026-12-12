@@ -401,7 +401,15 @@ def test_delete_command_is_guild_owner_only_and_others_need_manage_guild():
     names = _decorator_names(delete)
     assert "guild_owner_only" in names
     assert "is_owner" not in names  # Bot オーナーではない（サーバーオーナー）
-    for name in ("create_command", "list_command", "show_command", "auto_on", "auto_off", "auto_interval"):
+    for name in (
+        "create_command",
+        "list_command",
+        "show_command",
+        "auto_toggle",
+        "auto_on",
+        "auto_off",
+        "auto_interval",
+    ):
         assert "has_guild_permissions" in _decorator_names(functions[name]), name
 
 
@@ -425,6 +433,7 @@ def test_backup_commands_are_registered_as_hybrid(bot):
         "backup delete",
         "backup auto",
         "backup auto status",
+        "backup auto toggle",
         "backup auto on",
         "backup auto off",
         "backup auto interval",

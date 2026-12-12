@@ -298,6 +298,9 @@ Cogs の管理を Bot オーナー専用コマンドとして用意する。
   - `⚙️ 数値詳細(Modal)` — Heat の配点・しきい値・段階的処置の条件などを Modal で編集する（数値そのものは第 11 章 #1 で決める）。
   - `💾 今すぐ構成バックアップ` — チャンネル・ロール・権限構成のスナップショットを SQLite に保存する（9.2）。
   - `👁️ 一般コマンドの表示を切り替え` — 一般向けコマンドの返信を「実行した人だけに表示（ephemeral）」へ ON/OFF する（9.9）。
+  - `🏆 レベル ON/OFF` — レベル機能（9.13）の ON/OFF。各機能側の権限線に合わせて **`ADMINISTRATOR`** を要求し（`/levels toggle` と同じ）、保存はレベル Cog の `apply_enabled_change()` を通す（同じロック・設定キャッシュ・OFF 時の未確定 XP の破棄・`settings_update` の監査記録）。応答には「OFF → ON」の形で変更前後を出す。レベル Cog が未ロードなら何も変えずに案内する。
+  - `👋 ウェルカム設定` — ウェルカム（9.6）の **ON/OFF・通知先チャンネル・入室/退室メッセージの文面** を編集する画面（`manage_guild`）。値は `/welcome setup` と同じ `services/welcome.update_settings()` を通し、通知先は Bot の閲覧・送信・埋め込みリンク権限を確認する。ON/OFF の応答には変更前後を出し、詳細監査ログが ON なら `settings_update` に残す。ON で通知先が未設定のときは「メッセージは送られない」と警告する（設定自体は `/welcome` と同じく許可）。
+  - **自動付与ロールが設定されているときにウェルカムを ON に戻すときは `MANAGE_ROLES` と対象ロールより上の階層を要求する**: ロールの設定は OFF のあいだも残るため、権限のない人（または対象ロールより下位の人）が再開して参加者へロールを配れないようにする（`/welcome` の ON/OFF Button も同じ）。ロールが未設定なら `MANAGE_GUILD` だけで再開できる。OFF にする操作はこの制限を受けない。可否は反転トランザクション内の最新状態でも確認し、確認した後に別の操作でロールが追加・差し替えられていたら再開しない（`approved_auto_role_ids`）。パネルと ON/OFF の応答には、このスイッチが自動付与ロールの付与も止める／再開することを明記する。文面 Modal は固定 `custom_id` を持たせず（同時に開いた別の編集へ送信内容が配送されるため）、インスタンスごとの一意な ID と有限の寿命（300 秒）を使い、**変更した項目だけ** を保存する。
   - `🔁 最初からやり直す` と、各項目から該当ステップだけを開く変更 Button。
 - **2 回目以降の `/setup`**（設定が保存済みのギルド）は、ウィザードを開かず最初からこのダッシュボードを表示する。項目ごとにすぐ変更でき、保存するとダッシュボードに戻る。
 - ダッシュボードは永続 View として `add_view` に登録し、Bot 再起動後もボタンが動くようにする（第 6 章）。
@@ -305,6 +308,7 @@ Cogs の管理を Bot オーナー専用コマンドとして用意する。
 #### 永続 View の扱い
 
 - ウィザード／ダッシュボードの Button・Select はすべて `timeout=None` と固定の `custom_id` を持たせる（例: `setup:wizard:next`、`setup:preset:standard`、`setup:log:create`、`setup:role:admin`、`setup:dashboard:backup`。命名規則の最終確定は第 11 章 #11）。
+- ウェルカム文面の Modal（`setup:welcome:message` から開く）だけは **固定の `custom_id` を持たせない**。discord.py は同じ `custom_id` の View/Modal を 1 つだけ保持するため、同時に開いた別の編集へ送信内容が配送される。インスタンスごとに一意な ID を自動生成させ、`timeout`（300 秒）で破棄する。保存は **変更された項目だけ** を送り、触っていない項目で開いている間の別の変更を戻さない。
 - 選択途中の値は `custom_id` に埋め込まず、`message.id` をキーに SQLite から引く（第 6 章）。
 
 ### 9.6 実用コマンド群（第 2 弾）
@@ -314,7 +318,7 @@ Cogs の管理を Bot オーナー専用コマンドとして用意する。
 | 機能 | Cog / サービス | コマンド | 主な永続化 |
 | --- | --- | --- | --- |
 | ページ制ヘルプ | `cogs/help.py` | `/help [genre]` | なし（表示はロード中のコマンドから自動生成） |
-| ロールパネル | `cogs/rolepanel.py` / `services/rolepanel.py` | `/rolepanel create` `add` `remove` `list` | `rolepanel_panels` |
+| ロールパネル | `cogs/rolepanel.py` / `services/rolepanel.py` | `/rolepanel create` `add` `remove` `edit` `delete` `repost` `list` | `rolepanel_panels` |
 | ウェルカム＆自動ロール | `cogs/welcome.py` / `services/welcome.py` | `/welcome setup` `status` | `welcome_settings` |
 | チケット | `cogs/tickets.py` / `services/tickets.py` | `/ticket panel` `add` `remove` `unclaim` `close` `status` | `ticket_panels`・`tickets` |
 | 投票・アンケート | `cogs/polls.py` / `services/polls.py` | `/poll [duration]` | `polls`・`poll_votes` |
@@ -357,7 +361,7 @@ Ticket Tool / Carl-bot / MEE6 / ProBot / GiveawayBot / Wick などのレビュ�
 | 機能 | 口コミの不満 | この Bot の対応 |
 | --- | --- | --- |
 | チケット | 誰が対応中か分からない／Transcript が残らない／誤爆クローズ／連打作成／`@everyone` 閲覧漏れ。Ticket Tool の Claim は有料 | **🙋 担当する**（無料・永続 Button・Embed 即更新・ログ記録）、**担当の解除**（再押下の確認 Button と `/ticket unclaim`）、`/ticket remove` でメンバーを外す、終了時に **Markdown Transcript** をログチャンネル（未設定なら作成者 DM）へ添付、確認 Button、1 人 1 件、`@everyone` の `view_channel=False` を明示 |
-| ロールパネル | 階層不足で黙って失敗／排他選択がない／自分のロールが分からない | Bot のロールを上へ移動するよう具体案内＋パネルに問題一覧、`single`（排他）/ `multi`、**複数選択は選んだ全ロールを一括処理**、**📋 所持ロール確認** |
+| ロールパネル | 階層不足で黙って失敗／排他選択がない／自分のロールが分からない／メッセージ ID が長すぎて操作しづらい | Bot のロールを上へ移動するよう具体案内＋パネルに問題一覧、`single`（排他）/ `multi`、**複数選択は選んだ全ロールを一括処理**、**📋 所持ロール確認**、**専用ID（Embed 左下の `パネルID: 3`）＋オートコンプリート**、**ロールは選択メニューからポチポチ選ぶだけ**、**タイトル・説明・モードの編集／再投稿／確認付き削除**（9.7.1） |
 | ウェルカム | 保存前に見た目が分からない／退室・サムネイルが貧弱 | Embed タイトル・カラー、**ライブプレビュー**とテスト送信、自動付与ロールの階層警告 |
 | 投票 | 割合が見づらい／取り消せない／自分の投票が分からない | バー付き集計、**自分の投票を確認**、**投票を取り消す**、`duration` 指定で**自動締切**（`<t:...:R>` 表示） |
 | リマインダー | DM / チャンネルを選べない／スヌーズできない | 通知先の選択（DM 失敗時はチャンネルへフォールバック）、**+10分 / +1時間 / 完了** の永続 Button |
@@ -366,6 +370,21 @@ Ticket Tool / Carl-bot / MEE6 / ProBot / GiveawayBot / Wick などのレビュ�
 | Embed | 投稿後に直せない | `/embed edit <message_id>`（Bot 投稿のみ・Modal で編集） |
 | ヘルプ | 目的のコマンドを探せない | `query` によるキーワード検索、権限バッジ（全員 / 管理者 / オーナー） |
 | 荒らし対策 | 理由も分からず黙って処罰されて不信感（Wick / Auttaja） | 処罰（タイムアウト / 隔離 / Kick / BAN）時に**対象へ理由付き DM**（サーバー名・処置・検知項目・スタッフ連絡先）。Kick / BAN は実行前、DM 拒否は握りつぶして処置を続行 |
+
+#### 9.7.1 ロールパネルの専用ID・選択式・編集・再生成・削除（2026-12-12）
+
+- **専用短縮 ID（スキーマ v20）**: `rolepanel_panels.short_id` を追加し、`UNIQUE (guild_id, short_id)` でギルド内だけ一意にする。`create_panel()` は同じトランザクション内で `COALESCE(MAX(short_id), 0) + 1` を採番する（同時作成でも重複しない）。パネル Embed の左下（footer）に `パネルID: 3` を出し、`/rolepanel add` `remove` `edit` `delete` `repost` はこの番号で操作する。検索は**必ず `(guild_id, short_id)` の複合条件**で行い、別ギルドの同じ番号は取得できない。従来の長いメッセージ ID でも解決できる（17 桁以上はメッセージ ID として先に照合）。
+- **オートコンプリート**: `panel_id` 引数に `{専用ID}: {タイトル}` の候補を返す（ギルド内のパネルを最大 25 件、入力で絞り込み）。
+- **一覧の見せ方**: パネルのタイトル・専用ID・メッセージID は、そのチャンネルを見られない人には見せない。`/rolepanel list` はスラッシュ実行では実行者のみに表示し、プレフィックス実行では内容を出さずに `/rolepanel list` を案内する。
+- **メンション不要の選択式**: `/rolepanel create` の `roles` を任意にし、省略時は**実行した人だけに見える**`RoleSelect`（最大 25 個）＋「このロールで作成」を出す。`add` / `remove` は `role: discord.Role` 型にしてスラッシュ UI のロール選択を使う（プレフィックスではメンション・ID・名前で解決）。
+- **確定時の再検証**: `RoleSelect` は表示した時点の権限を固定しないため、**作成ボタン・編集の保存を押した瞬間**に、全ロールを最新の状態で（Bot 階層・実行者の階層・危険権限・チャンネル上書き・`managed`/`@everyone`・予約ロール）再検証し、1 つでも外れたら保存しない。あわせて押した人が**今も「ロールの管理」権限を持つか**（コマンドの権限チェックは開始時だけなので）、作成では**投稿先を本人と Bot が見られるか**も直前に再確認し、そのときは**確定の Interaction 側の最新ギルド**からチャンネルを取り直して使う（再同期で作り直された古いギルド・チャンネルのオブジェクトを使わない。ギルドが取れなければ拒否）。作成・削除の確認は連打しても 1 回だけ実行する。
+- **閲覧範囲**: `edit`・`delete`・`repost`・`add`・`remove` と `list`・オートコンプリートは、パネルの元チャンネルを実行者が見られない場合にタイトル・説明文を見せない（`manage_roles` はチャンネルの閲覧権限ではない）。元チャンネルが削除済みのパネルは、整理できるよう管理権限だけで許可する。
+- **編集の同時変更**: タイトル・説明・モードだけの編集は、検証に使ったロール一覧を `expect_role_ids` として渡し、トランザクション内で最新値と違えば保存しない（他のモデレーターのロール変更を古い一覧で上書きしない）。
+- **表示の一貫性**: パネルのメッセージ更新（管理側の編集・再投稿・公開パネルの「表示を更新」）はパネルごとに直列化し、ロック内で最新の行を読み直して描画する。ロックは利用者（待ち人を含む）を数え、0 になったときだけ片付ける（解放直後〜待ち人の取得前を「未使用」と誤認して 2 本にならない。再投稿でメッセージ ID が変わっても古いロックは残らない）。登録が消えたメッセージは更新しない（古い写しで描き直さない）。プレフィックス実行では、パネルの内容を含む編集・削除メニューをチャンネルへ流さず、スラッシュコマンドの案内だけを返す。オートコンプリートと一覧は、閲覧できないパネルが混ざっても候補・件数を正しく数える（一覧は 1 つのクエリを `db.read()`（書き込みと排他）の中で分割して全件を数え、25 件の候補に制限するのは閲覧できるものだけ）。プレフィックス実行の `list` は一覧を問い合わせずに `/rolepanel list` を案内する。
+- **再生成（`repost`）**: 同じ設定・同じ専用 ID のまま指定チャンネル（省略時は元のチャンネル）へ投稿し直す。読み直した最新の設定で本文を投稿し、`message_id` / `channel_id` を付け替えてから、**最新の行を読み直して操作ボタン（永続 View）を付ける**（登録前の一瞬に押されて «パネルが見つかりません» にならないように）。再投稿は**パネルの身元（ギルド＋専用ID）単位で直列化**し、付け替えとボタン取り付けの間の一時的な状態に別の再投稿・設定変更（`add`/`remove`/`edit`）が割り込まないようにする（ロックを待つ操作は、待った後に**ギルドの最新メンバー**で「ロールの管理」権限・投稿先/元チャンネルの閲覧権限・最新の登録を再確認する。Interaction の `user` とスラッシュで受け取った `Role` は受信時の写しなので、ロック後は ID からギルドの最新ロール・メンバーを引き直して検証し、取れないときは拒否する。スラッシュの `add`/`remove` はロック待ちの前に応答を保留する）。付け替えに失敗したら新しい投稿を消して元のパネルを残す。操作ボタンを付けられなかったときは、**元メッセージがまだ存在し、登録がまだ失敗した投稿を指している場合だけ**元へ戻してから新しい投稿を消す（元メッセージが無い・巻き戻しに失敗した場合は、どちらが登録されているかを伝える）。旧メッセージは削除を試みる（消えていても成功扱い）。
+- **削除（`delete`）**: 実行者本人だけが押せる確認 Button を挟み、**DB から削除できたときだけ**元メッセージの削除を試みる（古い確認画面から別のパネルのメッセージを消さない）。作成・削除の確認は、完了後のクリックに「作成済み」「削除済み」を返し、成功通知の失敗で再試行を促さない。
+- **編集（`edit`）**: 実行者だけに見えるメニューから、**タイトル・説明文の Modal 編集**（変えた項目だけを保存し、他の人の同時編集を巻き戻さない）、**`single` / `multi` の切替**、**`RoleSelect` によるロールの入れ替え**ができる。保存時は全ロールを再検証し、元メッセージの Embed と View を即座に更新する（元メッセージが消えていれば `/rolepanel repost` を案内）。
+- **永続 View は増やさない**: 選択・編集・削除確認はすべて一時的（実行者限定・15 分）な View なので `custom_id` を持たず、既存の `rolepanel:select` / `rolepanel:refresh` / `rolepanel:check` の 3 つだけを `add_view` 登録したままにする。認可は従来どおり `manage_roles`（設定変更）と押下ごとの再検証で担保し、専用 ID は公開情報として扱う。
 
 ### 9.8 Web ダッシュボード（第 3 弾）
 
@@ -593,7 +612,12 @@ AI に送るのは「ローカル判定で何も検知しなかった投稿」�
   一括削除の件数は Gateway が通知したメッセージ ID の数を使う。
 - `services/logging.py` は `discord` を import しない（Web からも同じ設定・記録を使える）。
 - コマンド（すべて `ADMINISTRATOR`・ハイブリッド）: `.!logging`（引数なし。スラッシュはサブコマンドが必要）と
-  `/logging status` `enable` `disable` `channel` `content` `retention` `exclude` `include` `test`。
+  `/logging status` `toggle [state]` `channel` `content` `retention` `exclude` `include` `test`。
+  `toggle` は `state` 省略で現在の逆へ、指定時は `on` / `off` に固定する（反転先は設定ロックの中で
+  最新の設定から決める）。応答には必ず「OFF → ON」の形で変更前後を出し、`settings_update` の
+  監査記録にも同じ変更前後を残す。ON にするときは送信先の設定と公開判定（従来の `enable` と
+  同じ事前条件）を省略しない。旧 `.!logging enable` / `.!logging disable` はプレフィックス限定の
+  互換として残す。
   除外の追加・解除はサービス側で最新の一覧に 1 件ずつ反映する（同時に別のチャンネルを除外した管理者の変更を上書きしない）。
 - Web ダッシュボードの設定画面は今回の範囲には含めていない（`services/logging.py` は Discord 非依存なので、
   追加するときは既存の `ADMINISTRATOR`・CSRF・監査ログの規約に合わせて同じ関数を呼ぶ）。
@@ -656,8 +680,17 @@ AI に送るのは「ローカル判定で何も検知しなかった投稿」�
 - ユーザー向け（全員）: `/rank [member]`（レベル・XP・順位・次のレベルまでの進捗バー）、
   `/leaderboard [page]`（上位 10 人・ページ切替）。返信は `personal_reply`（ギルド設定
   `ephemeral_public_commands` に従う）。
-- 管理者向け（`administrator` 限定）: `.!levels`（引数なし）/ `/levels status` `enable` `disable`
-  `cooldown` `xprange` `exclude` `include` `notify` `reward` `reward_add` `reward_remove` `addxp` `setxp` `reset`。
+- 管理者向け（`administrator` 限定）: `.!levels`（引数なし）/ `/levels status` `toggle [state]`
+  `cooldown` `xprange` `channel <channel>` `notify` `reward [type] [level] [role]` `addxp` `setxp` `reset`。
+  - `toggle` は `state` 省略で現在の逆へ、指定時は `on` / `off` に固定する（反転先は書き込み
+    ロックの中で最新の設定から決める）。応答に必ず「OFF → ON」の形で変更前後を出し、
+    `settings_update` の監査記録にも残す。
+  - `channel` は除外チャンネルのトグル（未除外なら除外に追加、除外中なら対象に戻す）。追加・解除の
+    判定は書き込みトランザクション内で行い、応答に現在の除外状態（除外中 / 対象）を出す。
+  - `reward` は `type:list`（一覧・省略時）/ `type:add`（`level` と `role` が必須。登録時の
+    `reward_role_problem()` 検証を維持）/ `type:remove`（`level` が必須）の 1 コマンドに統合する。
+  - 旧 `.!levels enable` `disable` `exclude` `include` `reward_add` `reward_remove` は
+    プレフィックス限定の互換（`with_app_command=False`）として残す。
   リセットは確認 Button（`levels:reset:confirm` / `levels:reset:cancel`、`timeout=None`・状態は
   `view_states` の `message.id` キー）を出し、押下時に `administrator` を再検証する。
 - 管理向けの返信（`/levels status` など）は、スラッシュ実行では実行者だけに表示する（`ephemeral`）。
@@ -724,7 +757,7 @@ AI に送るのは「ローカル判定で何も検知しなかった投稿」�
 - 削除確認の Button は、押下時に**現在ロードされている** `Sticky` Cog に削除を委譲する
   （拡張の再読み込みでは Cog のクラス自体が作り直されるため、旧 View が持つクラスでの
   型検査はしない）。Cog が取得できないときは削除せず、再試行を案内する。
-- 起動時（`on_ready`）と `/sticky enable` のときに、キャッシュに無い登録は REST で
+- 起動時（`on_ready`）と `/sticky toggle state:on` のときに、キャッシュに無い登録は REST で
   チャンネルの存在を確かめ、`NotFound` のものだけ登録を解除する（オフライン中に消えた
   チャンネルが上限と一覧を埋めない）。機能が OFF のギルドでも同じ整理をする。
   キャッシュに無いだけのチャンネルは残す。
@@ -804,9 +837,13 @@ AI に送るのは「ローカル判定で何も検知しなかった投稿」�
 
 - `services/sticky.py` は `discord` を import しない（将来の Web ダッシュボードと共有）。
   `cogs/sticky.py` は Discord のイベント受信・送信/削除・Embed・コマンドだけを持つ。
-- `/sticky status` `enable` `disable` `set <text> [channel]` `remove [channel]` `list`
+- `/sticky status` `toggle [state]` `set <text> [channel]` `remove [channel]` `list`
   `interval [debounce] [min_interval]` `pause [channel]` `resume [channel]`（すべて
   `administrator`、`.!` でも可）。`remove` だけ確認 Button を使う永続 View を持つ。
+  `toggle` は `state` 省略で現在の逆へ、指定時は `on` / `off` に固定し、応答に
+  「OFF → ON」の形で変更前後を出す（OFF は進行中の貼り直しを待って予約を取り消し、
+  ON は登録済みを貼り直す。どちらも従来の `enable` / `disable` と同じ手順）。
+  旧 `.!sticky enable` / `.!sticky disable` はプレフィックス限定の互換として残す。
 - 登録・送信の前提として、Bot が対象チャンネルで `メッセージを送信` と
   `メッセージの管理` を持つことを確認する（`メッセージの管理` が無いと古い 1 件を消せず
   重複するため、登録・再開・投稿前のすべてで拒否・自動停止する）。
@@ -856,7 +893,11 @@ AI に送るのは「ローカル判定で何も検知しなかった投稿」�
 
 - `/backup create`（旧 `/backup` の後継。引数なしの `.!backup` も同じ）・`/backup list [page]`・`/backup show <id>`・
   `/backup preview <id>`（別名 `/backup diff <id>`）・
-  `/backup auto <on|off|interval|status>` は `manage_guild` 権限限定。ハイブリッド（`.!backup ...` 可）。
+  `/backup auto status` `toggle [state]` `interval <hours>` は `manage_guild` 権限限定。
+  ハイブリッド（`.!backup ...` 可）。
+- `/backup auto toggle` は `state` 省略で現在の逆へ、指定時は `on` / `off` に固定し、応答と
+  `backup_settings_update` の監査記録に「OFF → ON」の形で変更前後を残す。
+  旧 `.!backup auto on` / `.!backup auto off` はプレフィックス限定の互換として残す。
 - `/backup delete <id>` は**サーバーオーナー（`guild.owner_id`）限定**。実行の直前に
   オーナーを再確認し、永続 View の確認 Button（`backup:delete:confirm` / `backup:delete:cancel`）を挟む。
   確認の状態は `view_states`（種別 `backup_delete`）に保存し、再起動後も押せる。
@@ -999,7 +1040,7 @@ AI に送るのは「ローカル判定で何も検知しなかった投稿」�
 - **メディアチャンネル**: バックアップの種別 `media` は、discord.py 2.6 未満ではフォーラムとして作る。
   そのため種別の比較では `media` と `forum` を同じものとして扱い（種別違いで更新を止めない）、
   既存のメディア・フォーラムの `topic`・低速モード・NSFW も更新する。
-- スキーマ **v20**（`backup_restore_links`）。
+- スキーマ **v21**（`backup_restore_links`）。
 
 ### 9.16 不正 Bot 追加・外部 Bot/Webhook 監視 `bot_guard`（実装済み）
 
@@ -1082,7 +1123,10 @@ Embed で紹介する。実装は `services/starboard.py`（設定・転載対�
 - 新規・既存ギルドともに `starboard` は **既定 OFF**。設定行が無い・OFF のギルドでは、
   リアクションを受けても DB に 1 行も書かず、何もしない（`get_config()` は既定値を返すだけ）。
 - ON には転載先チャンネル（`board_channel_id`）の設定を必須にする（`save_config()` が
-  転載先なしの ON を `ValueError` で拒否する）。転載先の保存は明示の `None` だけを
+  転載先なしの ON を `ValueError` で拒否する）。ON にする操作（`/starboard toggle` と互換の
+  `.!starboard enable`）の事前条件は「転載先がサーバー内のテキストチャンネル」「Bot が送信・
+  埋め込みリンク・履歴閲覧の権限を持つ」で、**転載先そのものの公開・NSFW は判定しない**
+  （公開・非 NSFW の条件は下の「転載対象」＝転載元チャンネルにだけ掛かる）。転載先の保存は明示の `None` だけを
   「未設定」とし、不正な ID（0・負数・小数・数字でない値）は既存の設定を変えずに `ValueError` にする。転載先が消えた・権限が無い場合は送らずに
   警告ログだけ残す（何も起きない状態を黙って作らない）。
 
@@ -1220,14 +1264,18 @@ Embed で紹介する。実装は `services/starboard.py`（設定・転載対�
 
 - `services/starboard.py` は `discord` を import しない（将来の Web ダッシュボードと共有）。
   `cogs/starboard.py` は Discord のイベント受信・権限判定・送信・Embed・コマンドだけを持つ。
-- `/starboard status` `enable` `disable` `channel [channel]` `threshold <count>`
+- `/starboard status` `toggle [state]` `channel [channel]` `threshold <count>`
   `emoji <emoji>` `allow [channel]` `disallow [channel]` `list`（すべて `administrator`、
   `.!` でも可）。確認 Button を使わないため永続 View は持たない。
+  `toggle` は `state` 省略で現在の逆へ切り替え、省略しない場合は `on` / `off` に固定する。
+  応答には必ず「OFF → ON」の形で変更前後を出し、監査ログが ON のギルドでは
+  `settings_update` に同じ変更前後を記録する（`toggle` は冪等ではないため）。
+  旧 `.!starboard enable` / `.!starboard disable` はプレフィックス限定の互換として残す。
 - 管理向けの返信は、スラッシュ実行では実行者だけに表示する（`ephemeral`）。`.!` 実行では
   通常の返信になる。
-- `/starboard enable` は、転載先と Bot の権限（`メッセージを送信`・`埋め込みリンク`）を
-  確認してから ON にし、転載対象が無い・いま転載できないチャンネルがある場合は注意として
-  表示する。
+- `/starboard toggle` は、転載先と Bot の権限（`メッセージを送信`・`埋め込みリンク`）を
+  確認してから ON にし（事前条件は `enable` と同じく省略しない）、転載対象が無い・いま
+  転載できないチャンネルがある場合は注意として表示する。
 - Web ダッシュボードの設定画面は今回の範囲に含めていない（`services/starboard.py` は
   Discord 非依存なので、追加するときは同じ関数を既存の `ADMINISTRATOR`・CSRF・監査ログの
   規約に合わせて呼ぶ）。
@@ -1273,7 +1321,9 @@ Embed で紹介する。実装は `services/starboard.py`（設定・転載対�
 | 日付 | 決定内容 |
 | --- | --- |
 | 2026-12-12 | **安全モード復元の Qodo レビュー指摘（17 件）を反映**。確認した差分と実行内容を一致させるため復元プランの指紋（`plan_digest()`）を確認状態に保存して実行直前に照合し、違えば実行しない。オーナー・同一ギルドの再検証を実行の直前に移し、復元中は `view_state.mark_active()` で中断扱いを防ぐ。スラッシュ実行の確認・結果を常に実行者だけに表示し、`.!` 実行ではチャンネル名を伏せる。今回の実行で作ったカテゴリの中に子チャンネルを作れるよう、親カテゴリをバックアップ上の ID でも解決する（既に削除された対応先も再作成できる）。復元できない閲覧拒否（メンバー個別・復元されないロール）がある新規チャンネルは `@everyone` から見えないように作成して注意に出す。位置が現在のロール数・チャンネル数に収まらないときは動かさず注意に出す。カテゴリの権限変更が同期している子チャンネルに影響しうることを注記する。対応（リンク）を記録できなかったときは再実行で重複しうる旨を結果に明記する。自動ローテーションで消えるバックアップの対応も削除し、`backup_restore_links` が増え続けないようにする。メディアチャンネルは discord.py 2.6 未満ではフォーラムとして作成し、既存メディアの設定（topic・低速・NSFW）も更新する |
-| 2026-12-12 | **第 11 弾（サーバー構成バックアップ）第 3 段階「安全モード復元 `/backup restore <id>`」を実装**。サーバーオーナー限定（`manage_guild`・`administrator` では不可）・同一ギルド限定で、プレビュー → 確認 Button（`backup:restore:confirm` / `backup:restore:cancel`、実行者は毎回 `guild.owner_id` で検証）→ **バックアップ ID の手入力 Modal**（`backup:restore:id`、10 分で失効）→ 実行直前の再検証（オーナー移譲・同一ギルド・期限）→ ギルドごとの `asyncio.Lock` の順に確認する。実行内容は `build_preview()` が返す `RestorePlan`（`BackupPreview.plan`）にそのまま従い、プレビューの表示と実行を一致させた。既存のロール・チャンネルは削除せず、不足分の作成と ID 一致分の更新だけを行い、順序は ロール → カテゴリ → チャンネル → 権限上書き → 位置調整。新規チャンネルの上書きは作成と同じリクエストで付け（公開される瞬間を作らない）、既存への上書きは `set_permissions()` で 1 件ずつ適用する。危険権限はロールとチャンネル上書きの `allow` 側から剥離し、`managed`・Bot/実行者の階層・`@everyone` の強化・メンバー個別上書きはスキップする。1 件失敗しても続行し、`backup_restore_links`（スキーマ v20）で作成済みの項目を既存として扱うことで、再実行では二重に作らず失敗分から続きを復元できる（`/backup preview` も同じ対応で読み替える）。結果は Embed・監査記録 `backup_restore`（作成・更新・上書き・位置・失敗・スキップ・剥離の件数）に残す |
+| 2026-12-12 | **第 11 弾（サーバー構成バックアップ）第 3 段階「安全モード復元 `/backup restore <id>`」を実装**。サーバーオーナー限定（`manage_guild`・`administrator` では不可）・同一ギルド限定で、プレビュー → 確認 Button（`backup:restore:confirm` / `backup:restore:cancel`、実行者は毎回 `guild.owner_id` で検証）→ **バックアップ ID の手入力 Modal**（`backup:restore:id`、10 分で失効）→ 実行直前の再検証（オーナー移譲・同一ギルド・期限）→ ギルドごとの `asyncio.Lock` の順に確認する。実行内容は `build_preview()` が返す `RestorePlan`（`BackupPreview.plan`）にそのまま従い、プレビューの表示と実行を一致させた。既存のロール・チャンネルは削除せず、不足分の作成と ID 一致分の更新だけを行い、順序は ロール → カテゴリ → チャンネル → 権限上書き → 位置調整。新規チャンネルの上書きは作成と同じリクエストで付け（公開される瞬間を作らない）、既存への上書きは `set_permissions()` で 1 件ずつ適用する。危険権限はロールとチャンネル上書きの `allow` 側から剥離し、`managed`・Bot/実行者の階層・`@everyone` の強化・メンバー個別上書きはスキップする。1 件失敗しても続行し、`backup_restore_links`（スキーマ v21）で作成済みの項目を既存として扱うことで、再実行では二重に作らず失敗分から続きを復元できる（`/backup preview` も同じ対応で読み替える）。結果は Embed・監査記録 `backup_restore`（作成・更新・上書き・位置・失敗・スキップ・剥離の件数）に残す |
+| 2026-12-12 | **UX 第 3 弾: `enable` / `disable` を `toggle` に統合し、`/levels` を整理、`/setup` からレベルとウェルカムを設定できるようにした**。対象は `levels`・`logging`・`sticky`・`starboard`・`backup auto`。`/xxx toggle [state]` は `state` 省略で現在の逆へ、`on` / `off` 指定でその状態に固定し、**応答に必ず「変更前 → 変更後」**（例 `OFF → ON`）を出し、詳細監査ログが ON のギルドでは `settings_update`（バックアップは `backup_settings_update`）にも同じ変更前後を記録する（`toggle` は冪等ではないため）。ON にする側の事前条件（`logging` の送信先の未設定・非公開判定、`starboard` の転載先と権限、`sticky` の貼り直し準備）は従来の `enable` から省略せずに引き継ぐ。スラッシュ一覧を整理するため旧 `enable` / `disable`（`backup auto` は `on` / `off`）はスラッシュから外し、`.!` のプレフィックス限定の互換（`with_app_command=False`）として残す（`/help` はスラッシュに同期されない互換コマンドを一覧・使い方に出さない）。`/levels` は `exclude` / `include` を `/levels channel <channel>` のトグル（未除外なら追加、除外中なら解除。応答に現在の除外状態）に、`reward` / `reward_add` / `reward_remove` を `/levels reward type:<list\|add\|remove> [level] [role]` に統合した（`add` の `reward_role_problem()` 検証は維持）。`/setup` ダッシュボードに `🏆 レベル ON/OFF`（`ADMINISTRATOR`・レベル Cog の `apply_enabled_change()` 経由）と `👋 ウェルカム設定`（`manage_guild`・ON/OFF・通知先・文面、`setup:welcome:*`）を追加し、ダッシュボードに両機能の状態を表示する |
+| 2026-12-12 | **ロールパネルの UX 改善（専用 ID・選択式・編集・再生成・削除）を実装**。パネルごとにギルド内一意の短縮 ID（`rolepanel_panels.short_id`・`UNIQUE (guild_id, short_id)`・スキーマ v20）を振り、既存パネルはギルドごとに作成順で `1, 2, 3...` を自動採番する（ギルドをまたいでも同じ番号は衝突しない）。Embed 左下に `パネルID: 3` を出し、`add` / `remove` / `edit` / `delete` / `repost` は `(guild_id, short_id)` の複合条件で検索する（従来のメッセージ ID も可、別ギルドの ID は取得不可）。`panel_id` には `{専用ID}: {タイトル}` のオートコンプリートを付ける。`/rolepanel create` の `roles` を任意にし、省略時は実行者のみに見える `RoleSelect`（最大 25 個）＋作成ボタンで選べるように、`add`/`remove` は `role: discord.Role` にしてスラッシュ UI のロール選択を使う。`RoleSelect` は表示後に権限が変わり得るため、**確定時（作成・保存）に全ロールを最新の状態で再検証**し（Bot／実行者の階層・危険権限・チャンネル上書き・`managed`/`@everyone`・予約ロール）、不適合なら保存しない。`repost` は同じ設定・同じ専用 ID のまま投稿し直して `message_id`/`channel_id` を付け替え（表示失敗時は元へ戻す）、`delete` は実行者限定の確認 Button を挟んで DB とメッセージを削除し、`edit` は実行者限定メニューからタイトル・説明文（Modal）・`single`/`multi`・ロール入れ替えを編集して元メッセージを即時更新する。一時 UI は `custom_id` を持たず永続 View を増やさない（認可は `manage_roles` と押下ごとの再検証で担保し、専用 ID は公開情報として扱う） |
 | 2026-12-12 | **第 11 弾（サーバー構成バックアップ）第 2 段階「ドライラン差分表示」を実装**。`/backup preview <id>`（別名 `/backup diff <id>`、`manage_guild`）で、指定したバックアップを安全モード復元したときの差分を、Discord サーバーにも DB にも書き込まずに表示する。`services/backup.build_preview()` は `discord`・DB を使わない同期の純粋関数で、作成・更新（名前/色/位置/権限/topic/低速/NSFW/VC/上書きの要約）・変更なし・スキップ（`managed`・Bot と実行者の階層・`@everyone` の権限強化・メンバー個別上書き・種別違い）・危険権限の剥離（ロールとチャンネル上書きの `allow` 側、新規付与分だけ。権限名を明示）を件数と名前で返す。同一ギルドのみ（`get_snapshot` の `guild_id` と payload の `guild.id` を照合）。旧形式 v1 は保存されていない項目を比較しない。Embed は 1024 文字/25 フィールド/6000 文字に収め、topic の本文・権限ビット列・生 JSON など秘密値になりうる値は表示しない。テストは「実行前後で全テーブルの行数が変わらない」「プレビュー経路に書き込み呼び出しが無い」ことを検証 |
 | 2026-12-12 | **`/help` の実機不具合（「サーバー管理」の応答失敗・グループ親の二重表示・一般メンバーへの過剰表示）を修正**。ジャンル内もコマンド件数（最大 7 件）とフィールドの合計文字数（目安 4,800 文字）の両方でページ分割し、タイトルに `(1/3)` を出して全ジャンルのサブページを 1 本のページ列でめくる。`build_genre_embed` / `build_search_embed` は 25 フィールド・各値 1,024 文字・合計 5,800 文字を超えないよう安全にクリップする。`fallback` のない `HybridGroup` 親（`/antiraid` `/backup` `/tag` など。スラッシュに同期されない）は一覧・検索・件数から除外し、実行できるサブコマンドだけを出す。表示は見る人の権限で絞り、一般メンバーと DM には `👤 全員` だけ、🛡️ 管理者向けは Bot オーナー・サーバーオーナー・管理権限（`ADMIN_PERMISSIONS`）・ギルド設定の管理者/Mod ロールを持つ人だけに出す。**除外（exempt）ロールは管理者表示の根拠にしない**。ボタン押下時は押した人の権限で判定し直し、見えないジャンルを選ぶとエラーにする（コマンド側の権限チェックは維持） |
 | 2026-12-12 | **不正 Bot 追加・外部 Bot/Webhook 監視 `bot_guard` を実装**。ギルドごとの明示 opt-in（既定 OFF）とし、`guild_settings` に `anti_bot_add_enabled` / `allowed_bot_ids` / `bot_webhook_guard_enabled` / `webhook_auto_delete_enabled` / `allowed_webhook_ids` / `bot_guard_exempt_channel_ids` を追加（スキーマ v17）。`dry_run` 中は削除・キック・タイムアウト・ロール剥離・Webhook 削除を一切行わず、ログと検知記録だけ残す。Bot 追加は監査ログ `bot_add` の対象 ID 一致（2 分以内）で実行者を特定し、オーナー・`administrator`/`manage_guild`・管理者/Mod ロール・除外ロールだけを正規として通す。許可外は初回に Bot キック＋実行者タイムアウト＋通知、同じ Bot の再追加は BAN＋Bot より下位の危険権限ロールだけを剥離し、実行者不明・階層不足では推測で処罰せず Bot の停止だけ（または通知のみ）に落とす。外部 Bot・Webhook の投稿は招待リンク・`@everyone`/`@here`・大量メンションの強いシグナルだけで削除し、Webhook 本体の削除は「許可リスト外・2 回以上の違反・自動削除 ON」の 3 条件が揃ったときだけ。`services/bot_guard.py`（Discord 非依存）と `cogs/antiraid.py`（`/antibot`・イベント）に分離し、履歴は `bot_guard_events` |

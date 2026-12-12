@@ -17,7 +17,7 @@ from typing import Any
 
 import aiosqlite
 
-SCHEMA_VERSION = 20
+SCHEMA_VERSION = 21
 
 SCHEMA_V1 = """
 CREATE TABLE IF NOT EXISTS schema_version (
@@ -698,13 +698,39 @@ CREATE INDEX IF NOT EXISTS idx_starboard_entries_guild
 """
 
 
-# v20: 安全モード復元で作った項目の対応（サーバー構成バックアップ第 3 段階）。
+# v20: ロールパネルごとの専用短縮 ID（ギルド内で一意）。
+#
+# - `/rolepanel add` などが長いメッセージ ID ではなく `3` のような短い ID で操作できるようにする。
+# - 既存パネルはギルドごとに作成順（`created_at` → `rowid`）で `1, 2, 3...` を自動採番する。
+# - `UNIQUE (guild_id, short_id)` で、別ギルドの同じ番号とは衝突せず、同じギルド内の重複は
+#   保存できないようにする（検索は必ず `guild_id` と複合で行う）。
+# - 列は NOT NULL のため既定値 0 を付けているが、新規保存は必ず採番した値を入れる
+#   （0 のままの行が 2 つできると一意索引で弾かれる＝黙って重複しない）。
+SCHEMA_V20 = """
+ALTER TABLE rolepanel_panels ADD COLUMN short_id INTEGER NOT NULL DEFAULT 0;
+
+UPDATE rolepanel_panels
+   SET short_id = (
+       SELECT COUNT(*)
+         FROM rolepanel_panels AS earlier
+        WHERE earlier.guild_id = rolepanel_panels.guild_id
+          AND (
+              earlier.created_at < rolepanel_panels.created_at
+              OR (earlier.created_at = rolepanel_panels.created_at AND earlier.rowid <= rolepanel_panels.rowid)
+          )
+   );
+
+CREATE UNIQUE INDEX IF NOT EXISTS idx_rolepanel_panels_short_id
+    ON rolepanel_panels (guild_id, short_id);
+"""
+
+# v21: 安全モード復元で作った項目の対応（サーバー構成バックアップ第 3 段階）。
 #
 # 復元で新しく作ったロール・チャンネルは Discord 側の ID がバックアップと変わるため、
 # 「バックアップのどの ID を、実際のどの ID として作ったか」を残す。再実行ではこの
 # 対応で同じ項目を既存として更新し、同じ名前で二重に作らない（冪等な復元）。
 # バックアップの削除時に対応も消す（行を残さない）。
-SCHEMA_V20 = """
+SCHEMA_V21 = """
 CREATE TABLE IF NOT EXISTS backup_restore_links (
     guild_id         INTEGER NOT NULL,
     backup_id        INTEGER NOT NULL,
@@ -739,6 +765,7 @@ MIGRATIONS: tuple[tuple[int, str], ...] = (
     (18, SCHEMA_V18),
     (19, SCHEMA_V19),
     (20, SCHEMA_V20),
+    (21, SCHEMA_V21),
 )
 
 

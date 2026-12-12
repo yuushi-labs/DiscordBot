@@ -224,9 +224,23 @@ def is_hidden_group(command: commands.Command) -> bool:
     )
 
 
+def is_prefix_only(command: commands.Command) -> bool:
+    """スラッシュに同期されない（`.!` だけで使える）互換コマンドか。
+
+    後方互換のために残した旧コマンド（`with_app_command=False`）はスラッシュでは
+    実行できないため、一覧に `/levels enable` のように出すと存在しないコマンドを
+    案内してしまう。プレフィックス専用のものは一覧から外す。
+    """
+    return (
+        isinstance(command, commands.HybridCommand)
+        and not isinstance(command, commands.HybridGroup)
+        and command.app_command is None
+    )
+
+
 def display_commands(bot: DiscordBot) -> list[commands.Command]:
-    """実際に実行・同期されるコマンド（隠すグループ親を除いたもの）。"""
-    return [command for command in hybrid_commands(bot) if not is_hidden_group(command)]
+    """実際に実行・同期されるコマンド（隠すグループ親は除いたもの）。"""
+    return [command for command in hybrid_commands(bot) if not is_hidden_group(command) and not is_prefix_only(command)]
 
 
 def is_guild_only(command: commands.Command) -> bool:
@@ -290,7 +304,7 @@ def usage_lines(command: commands.Command) -> str:
         if command.fallback:
             slash = f"`/{command.qualified_name} {command.fallback}{signature}`"
         else:
-            subcommands = [f"`/{sub.qualified_name}`" for sub in command.walk_commands()]
+            subcommands = [f"`/{sub.qualified_name}`" for sub in command.walk_commands() if not is_prefix_only(sub)]
             slash = " / ".join(subcommands) if subcommands else f"`/{command.qualified_name}{signature}`"
         return f"{slash}\n`{PREFIX}{command.qualified_name}{signature}`"
     return f"`/{command.qualified_name}{signature}`\n`{PREFIX}{command.qualified_name}{signature}`"

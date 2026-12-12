@@ -2,7 +2,7 @@
 
 **Discord 側の Cog と、将来の Web ダッシュボード（`web/`）の両方から使う共通ロジックを置く場所です。**
 
-> 第 1 弾・第 2 弾・第 3 弾（UX 改良と Web ダッシュボード）・第 4 弾（口コミ改善の追加対応）・第 5 弾（自己再起動 / 一般コマンドの ephemeral 設定）・第 6 弾（サーバーサイドセッション / ダッシュボード改善）・第 7 弾（Jev AI モデレーション）・第 8 弾（詳細監査ログ）・第 9 弾（レベル・XP）・第 10 弾（スティッキーメッセージ `sticky`）・第 11 弾の第 1 段階（サーバー構成バックアップ `backup`）・バックアップ第 2 段階（ドライラン差分表示）・バックアップ第 3 段階（安全モード復元）・第 11 弾の第 2 段階（不正 Bot 追加・外部 Bot/Webhook 監視 `bot_guard`）・第 13 弾（スターボード `starboard`）・分散スパム（クロスユーザー連投）とソルト対策の実装に合わせて更新済み（スキーマ v20・43 テーブル）。サービスを追加・変更・削除したら、**同一コミット / PR 内で**このファイルを更新してください（[`../AGENTS.md`](../AGENTS.md) 第 1 章・第 2 章）。
+> 第 1 弾・第 2 弾・第 3 弾（UX 改良と Web ダッシュボード）・第 4 弾（口コミ改善の追加対応）・第 5 弾（自己再起動 / 一般コマンドの ephemeral 設定）・第 6 弾（サーバーサイドセッション / ダッシュボード改善）・第 7 弾（Jev AI モデレーション）・第 8 弾（詳細監査ログ）・第 9 弾（レベル・XP）・第 10 弾（スティッキーメッセージ `sticky`）・第 11 弾の第 1 段階（サーバー構成バックアップ `backup`）・バックアップ第 2 段階（ドライラン差分表示）・バックアップ第 3 段階（安全モード復元）・第 11 弾の第 2 段階（不正 Bot 追加・外部 Bot/Webhook 監視 `bot_guard`）・第 13 弾（スターボード `starboard`）・分散スパム（クロスユーザー連投）とソルト対策の実装に合わせて更新済み（**スキーマ v21**・43 テーブル。v20 は `rolepanel_panels.short_id` の追加、v21 は `backup_restore_links` の追加）。サービスを追加・変更・削除したら、**同一コミット / PR 内で**このファイルを更新してください（[`../AGENTS.md`](../AGENTS.md) 第 1 章・第 2 章）。
 
 ## この層に置くもの
 
@@ -32,7 +32,7 @@
 
 | ファイルパス | 機能概要 | 主に扱うテーブル | 利用元（Cog / Web） | 備考 |
 | --- | --- | --- | --- | --- |
-| `services/database.py` | SQLite 接続・PRAGMA・マイグレーション・トランザクション・`VACUUM INTO` バックアップ | 全テーブル / `schema_version` | 全 Cog / Web | 接続の唯一の入口（スキーマ v20） |
+| `services/database.py` | SQLite 接続・PRAGMA・マイグレーション・トランザクション・`VACUUM INTO` バックアップ | 全テーブル / `schema_version` | 全 Cog / Web | 接続の唯一の入口（スキーマ v21） |
 | `services/update.py` | 自己更新（`git pull --ff-only` の実行と結果分類、`requirements*.txt` 変更時の `pip install`、`.env.example` に増えた項目の `.env` への自動追記） | なし | `cogs/owner.py`（`/update`）・`main.py`（起動時の `sync_env_at_startup()`） | Discord 非依存。失敗理由を日本語に分類し、成功時だけ再起動する。`.env` は既存の値を変えず、差分が無ければ書き換えない |
 | `services/bot_bridge.py` | Bot → Web の読み取り専用スナップショット（ギルド名・チャンネル・ロール・レイテンシ・稼働時間）。`discord` 非依存 | なし（メモリ） | `main.py` / `web/` | 同一プロセスで動く Web が Bot のライブ状態を参照するためのブリッジ |
 | `services/command_stats.py` | コマンド実行の日別集計（成功 / 失敗） | `command_stats` | `main.py` / `web/` | 統計画面の「よく使うコマンド」の元データ |
@@ -64,7 +64,7 @@
 | `services/timeutil.py` | ISO 8601 日時の解釈・UTC 正規化・期限比較・秒数のクランプ — 純粋関数 | なし | `services/polls.py` / `services/giveaway.py` / `services/reminders.py` | Discord 非依存。`+09:00` などの表記揺れでも期限判定を誤らない |
 | `services/search.py` | LIKE 検索のワイルドカード（`%` `_`）を無効化するパターン生成 — 純粋関数 | なし | `services/detections.py` / `services/moderation.py` / `services/dashboard.py` | SQL 側は `LIKE ? ESCAPE '\\'` |
 | `services/duration.py` | 期間文字列（`10m` / `2h` / `1d` / `1h30m`）の解析と日本語表示 — 純粋関数 | なし | `cogs/reminders.py` / `cogs/giveaway.py` / Web | Discord 非依存 |
-| `services/rolepanel.py` | ロールパネルの設定（タイトル・説明・モード・対象ロール）と、選択されたロールの付け外し計画 | `rolepanel_panels` | `cogs/rolepanel.py` / Web | ロールの付け外し自体は Discord 側。`plan_toggle` で複数選択を一括処理 |
+| `services/rolepanel.py` | ロールパネルの設定（タイトル・説明・モード・対象ロール・専用ID）と、選択されたロールの付け外し計画、再投稿・編集・削除 | `rolepanel_panels` | `cogs/rolepanel.py` / Web | 専用IDはギルド内で一意（採番はトランザクション内の `MAX+1`）。検索は `(guild_id, short_id)` の複合条件。ロールの付け外し自体は Discord 側。`plan_toggle` で複数選択を一括処理 |
 | `services/welcome.py` | 入退室メッセージ・Embed タイトル/カラー・自動ロールの設定とプレースホルダー置換 | `welcome_settings` | `cogs/welcome.py` / Web | `{user}` `{mention}` `{server}` `{count}` |
 | `services/tickets.py` | チケットパネル・チケット状態・連番・担当者の決定/解除・会話ログ（Transcript）・チャンネル名 | `ticket_panels` / `tickets` | `cogs/tickets.py` / Web | 1 人 1 件の重複制限・担当の付け外し・`force` で管理者解除 |
 | `services/polls.py` | 投票の作成・投票（単一/複数）・自分の投票確認・取り消し・集計・自動締切（`ends_at`） | `polls` / `poll_votes` | `cogs/polls.py` / Web | 選択肢は最大 5 個（`a`〜`e`）。`duration` 付きは期限で自動締切 |
@@ -75,7 +75,7 @@
 | `services/tools.py` | サイコロ・候補選択・コイントス・Embed 内容の検証 — 純粋関数 | なし | `cogs/tools.py` / Web | Discord 非依存 |
 | `services/info.py` | DB 応答時間・処罰件数の集計・稼働時間の表示 | `punishments`（読取） | `cogs/info.py` / Web | `/ping` `/userinfo` 用 |
 
-## テーブル対応（スキーマ v20・43 テーブル）
+## テーブル対応（スキーマ v21・43 テーブル）
 
 | テーブル | 所有サービス | 用途 |
 | --- | --- | --- |
@@ -107,7 +107,7 @@
 | `backup_restore_links` | `services/backup.py` | 安全モード復元で作った項目の対応（ギルド・バックアップ・種別 `role`/`channel`・バックアップ上の ID → 実際の ID）。再実行で同じ項目を既存として扱う（バックアップを削除すると一緒に消える） |
 | `lockdowns` | `services/lockdown.py` | 緊急ロックダウンの復旧情報（有効なものはギルドごとに 1 件） |
 | `channel_guards` | `services/slowmode.py` | 分散スパム検知時の一時スローモード（元の秒数・設定した秒数・発動中フラグ・復元予定時刻・最終発動時刻） |
-| `rolepanel_panels` | `services/rolepanel.py` | ロールパネルの設定（メッセージ ID キー） |
+| `rolepanel_panels` | `services/rolepanel.py` | ロールパネルの設定（メッセージ ID キー・専用ID `short_id` はギルド内で一意） |
 | `welcome_settings` | `services/welcome.py` | ギルドごとの入退室メッセージ・Embed（タイトル/カラー）・自動ロール・有効フラグ |
 | `ticket_panels` | `services/tickets.py` | チケットパネルの設定と連番 |
 | `tickets` | `services/tickets.py` | チケット（チャンネル・作成者・状態・終了情報・担当者 `claimed_by` / `claimed_at`） |
@@ -525,19 +525,28 @@
 
 ## services/rolepanel.py — ロールパネル
 
-- **機能概要**: ロールパネルの設定（タイトル・説明・`single`/`multi`・対象ロール ID）を `message.id` キーで保存する。ロールの付け外しは Discord API 側の責務。
+- **機能概要**: ロールパネルの設定（タイトル・説明・`single`/`multi`・対象ロール ID・専用ID）を `message.id` キーで保存する。ロールの付け外しは Discord API 側の責務。
 - **利用元**: `cogs/rolepanel.py` / Web。
-- **扱うテーブル**: `rolepanel_panels`。
+- **扱うテーブル**: `rolepanel_panels`（`short_id` はギルド内で一意・`UNIQUE (guild_id, short_id)`、スキーマ v20）。
 
 ### 公開関数
 
 | 関数 | 説明 |
 | --- | --- |
-| `await create_panel(db, ...)` | パネルを保存（upsert）。モード・ロール数を検証し、管理者/除外/隔離ロールとの重なりは `ValueError` |
-| `await get_panel(db, message_id)` | パネル取得 |
+| `await create_panel(db, ...)` | パネルを保存（upsert）。専用IDを同一トランザクションで採番（`MAX+1`、upsert 時は既存 ID を維持）。モード・ロール数を検証し、管理者/除外/隔離ロールとの重なりは `ValueError` |
+| `await get_panel(db, message_id)` | パネル取得（メッセージ ID） |
+| `await get_panel_by_short_id(db, guild_id, short_id)` | 専用IDで取得（`(guild_id, short_id)` の複合条件。別ギルドは不可） |
+| `await resolve_panel(db, guild_id, value)` | `panel_id` 引数の解決。専用ID（6 桁まで）を優先し、17 桁以上はメッセージ ID としても照合。数字以外・桁外れは `ValueError` |
+| `parse_panel_ref(value)` | `panel_id` 引数の検証（数字のみ・SQLite INTEGER の範囲内） |
 | `await list_panels(db, guild_id, *, limit)` | 新しい順の一覧 |
+| `await search_panels(db, guild_id, query, *, limit)` | 専用ID・メッセージID・タイトルで検索（一致した結果に件数制限。オートコンプリート用） |
 | `await add_roles(db, message_id, role_ids)` | 対象ロールを追加（上限 25 個）。管理者/除外/隔離ロールとの重なりは `ValueError` |
 | `await remove_roles(db, message_id, role_ids)` | 対象ロールを削除（最後の 1 個は不可） |
+| `await update_panel(db, message_id, *, guild_id, ...)` | タイトル・説明・モード・ロールを編集（渡した項目だけ。専用IDは不変、予約ロールとの重なりは `ValueError`）。ロールを変えない編集は `expect_role_ids` で同時変更を検出 |
+| `await move_panel(db, message_id, *, guild_id, new_message_id, new_channel_id)` | 再投稿したメッセージへ付け替え（専用IDはそのまま） |
+| `await restore_panel_location(db, *, guild_id, expected_message_id, message_id, channel_id)` | 再投稿が失敗したとき、登録が `expected_message_id` のままなら元へ戻す（条件付き・`True`/`False`） |
+| `iter_panels(db, guild_id, *, batch_size)` | ギルドの全パネルを 1 つのクエリから分割して順に返す（`db.read()` で書き込みと排他し、未確定の行を数えない・非同期ジェネレーター） |
+| `await delete_panel(db, message_id, *, guild_id)` | パネル削除（`guild_id` を渡すとそのギルドのパネルだけ） |
 | `toggle(role_ids, role_id)` | 付け外しの判定（`added` / `removed`） |
 | `plan_toggle(member_role_ids, panel_role_ids, selected, *, multiple)` | 選ばれた全ロールから一括の付け外し計画（`TogglePlan`：`add` / `remove` / `ignored`）を作る（複数選択対応・純粋関数） |
 | `validate_mode` / `clean_title` / `clean_description` / `normalize_role_ids` | 入力検証 |
@@ -553,8 +562,8 @@
 | 関数 | 説明 |
 | --- | --- |
 | `await get_settings(db, guild_id)` | 設定取得（未保存は既定値） |
-| `await toggle_enabled(db, guild_id)` | ON/OFF を保存時点の値から 1 回だけ反転して保存（同時操作でも失わない）。戻り値は `WelcomeSettings` |
-| `await update_settings(db, guild_id, *, audit, expect_auto_role_ids=None, expect_enabled=None, **fields)` | 部分更新（未知キー・長すぎる文・範囲外のロール ID は `ValueError`）。`auto_role_ids` が管理者/除外/隔離ロールと重なる場合も `ValueError`。`expect_auto_role_ids` / `expect_enabled` を渡すと、書き込みトランザクション内で読み直した値と一致するときだけ保存する（認可に使った状態が同時操作で変わっていたら `ValueError`。ロール ID は順序を無視して集合で比較） |
+| `await toggle_enabled(db, guild_id, *, allow_role_resume=True)` | ON/OFF を保存時点の値から 1 回だけ反転して保存（同時操作でも失わない）。戻り値は **`(updated_settings, was_enabled)`**（commit 後に読み直さず、トランザクション内の値から作る）。`allow_role_resume=False` で OFF→ON になる場合に自動付与ロールが残っていれば `ValueError`（呼び出し側が読んでから反転するまでの間に OFF になっても、ロール付与を再開できない）。`approved_auto_role_ids` を渡すと、その範囲のロールだけを確認済みとして扱い、確認後にロールが追加・差し替えられていたら `ValueError` |
+| `await update_settings(db, guild_id, *, audit, expect_auto_role_ids=None, expect_enabled=None, changes=None, **fields)` | 部分更新（未知キー・長すぎる文・範囲外のロール ID は `ValueError`）。`changes` を渡すと、**書き込みトランザクション内で確定した差分** `{キー: (変更前, 変更後)}` を埋める（正規化・同時更新後の値で判定）。`auto_role_ids` が管理者/除外/隔離ロールと重なる場合も `ValueError`。`expect_auto_role_ids` / `expect_enabled` を渡すと、書き込みトランザクション内で読み直した値と一致するときだけ保存する（認可に使った状態が同時操作で変わっていたら `ValueError`。ロール ID は順序を無視して集合で比較） |
 | `render(template, *, user, mention, server, count)` | プレースホルダー置換（未知の `{}` は残す） |
 | `validate_message` / `normalize_auto_roles` | 入力検証 |
 

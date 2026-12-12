@@ -447,6 +447,7 @@ async def save_config(
     updated_by: int | None = None,
     exclude_add: int | None = None,
     exclude_remove: int | None = None,
+    exclude_toggle: int | None = None,
     **fields: Any,
 ) -> tuple[LevelConfig, dict[str, dict[str, Any]]]:
     """設定を部分更新する（upsert）。戻り値は（新しい設定, 変わった項目）。
@@ -456,6 +457,9 @@ async def save_config(
 
     - 除外チャンネルの追加・解除は 1 件ずつ渡す（同じトランザクション内の最新の
       一覧へ反映し、同時に別のチャンネルを除外した管理者の変更を上書きしない）。
+    - `exclude_toggle` は「入っていなければ追加、入っていれば解除」を **書き込み
+      トランザクション内の最新の一覧**で決める（画面で読んでから反転すると、同時操作で
+      片方の変更が失われるため）。
     - 通知は「チャンネル未設定」または `notify_enabled=False` のどちらでも止まる。
     """
     allowed = {
@@ -474,6 +478,10 @@ async def save_config(
         raise ValueError("除外チャンネルの一覧と、追加・解除は同時に指定できません。")
     if exclude_add is not None and exclude_remove is not None:
         raise ValueError("除外の追加と解除は同時に指定できません。")
+    if exclude_toggle is not None and (exclude_add is not None or exclude_remove is not None):
+        raise ValueError("除外の切り替えと、追加・解除は同時に指定できません。")
+    if exclude_toggle is not None and "excluded_channel_ids" in fields:
+        raise ValueError("除外チャンネルの一覧と、切り替えは同時に指定できません。")
     for key, label in (("enabled", "レベル機能の ON/OFF"), ("notify_enabled", "レベルアップ通知")):
         if key in fields and not isinstance(fields[key], bool):
             raise ValueError(f"{label} は True / False で指定してください。")
@@ -508,6 +516,14 @@ async def save_config(
             if removed is None or removed <= 0:
                 raise ValueError("解除するチャンネル ID が不正です。")
             new_excluded = [channel_id for channel_id in new_excluded if channel_id != removed]
+        if exclude_toggle is not None:
+            toggled = _safe_id(exclude_toggle)
+            if toggled is None or toggled <= 0:
+                raise ValueError("除外を切り替えるチャンネル ID が不正です。")
+            if toggled in new_excluded:
+                new_excluded = [channel_id for channel_id in new_excluded if channel_id != toggled]
+            else:
+                new_excluded.append(toggled)
         new_excluded = _coerce_id_list(new_excluded, field_name="XP の対象から外すチャンネル")
 
         new_cooldown = (
