@@ -29,6 +29,7 @@
   - `db.read()` はトランザクションを開いた本人のタスクならその接続を返し（ロックを取り直さない）、トランザクション中の**子タスク**からは `RuntimeError` にする（親の commit を待って止まらないため）。
 - **トランザクション内で他のサービス関数や `db.write()` を呼ばない。** `transaction()` は接続単位のロックを取るため、ブロック内で書き込み系サービス（例: `backup.create_snapshot()`）を呼ぶと同じロックを再取得しようとして停止する。ブロック内は取得した `conn` で SQL を実行し、他のサービスはブロックの外で呼ぶ。
 - 日時は `datetime.now(UTC)` の ISO 8601 文字列で保存する（`datetime.utcnow()` は使わない）。
+- **文字列の ID は `isdecimal()`（十進数字）で検証し、`int()` の変換は try で守る。** `isdigit()` は `²`・`①` のような「数字に見えるが `int()` で読めない文字」も通し、`invalid literal for int() ...`（英語の内部メッセージ）が利用者向けの案内に出てしまう。4300 桁を超える数字も `int()` の変換上限で `ValueError` になるため、日本語の `ValueError` にそろえる（2026-12-13 の第 3 弾監査）。
 - 公開関数には型ヒントを付け、戻り値は Discord 側で扱いやすい `dataclass` / `dict` にする。discord.py のオブジェクトを引数・戻り値にしない。
 
 ---
@@ -58,7 +59,7 @@
 | `services/antinuke.py` | 監査ログの危険操作判定（大量削除・大量 BAN/Kick・管理者付与）— 純粋関数 | なし | `cogs/antiraid.py` / Web | Discord 非依存 |
 | `services/moderation.py` | 警告・処罰履歴の記録 / 照会、タイムアウト上限クランプ | `punishments` | `cogs/admin.py` / `cogs/antiraid.py` / Web | 履歴は新しい順 |
 | `services/punishment_notice.py` | 処罰内容を対象メンバーへ伝える DM の文面（サーバー名・処置・検知項目・スタッフ連絡先）を組み立てる — 純粋関数 | なし | `cogs/antiraid.py` | Discord 非依存・マークダウン無効化と長さ制限込み |
-| `services/detections.py` | 荒らし検知ログの記録と誤検知解除（`released_at` は一度きり） | `detections` | `cogs/antiraid.py` / Web | 解除 Button の状態 |
+| `services/detections.py` | 荒らし検知ログの記録と誤検知解除（`released_at` は一度きり）、解除済みの古いアラートで処置を誤解除しないための `has_newer()`（同じ人により新しい、実際にタイムアウト・隔離をかけた検知があるか。お試し監視・解除済み・警告だけの検知は数えない） | `detections` | `cogs/antiraid.py` / Web | 解除 Button の状態 |
 | `services/setup_sessions.py` | `/setup` ウィザードの進行状態（`message.id` キー、JSON ドラフト） | `setup_sessions` | `cogs/setup.py` | `cog_unload()` 時に最終更新から 24 時間を超えた行を掃除 |
 | `services/lockdown.py` | 緊急ロックダウンの復旧情報（ギルド単位で 1 件、変更前の `@everyone` 送信権限） | `lockdowns` | `cogs/antiraid.py` / Web | パネル送信の成否に依存せず先に永続化 |
 | `services/slowmode.py` | 分散スパム検知時の一時スローモード（元の秒数の保存・クールダウン・復元予定時刻の判定） | `channel_guards` | `cogs/antiraid.py` | Discord 非依存。`channel.edit` は Cog 側。再起動後も `due()` で復元できる |

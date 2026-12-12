@@ -463,7 +463,7 @@
 
 | `custom_id` | 種類 | 対象メッセージの持ち方 | 説明 |
 | --- | --- | --- | --- |
-| `antiraid:alert:release` | Button | `message.id` → `view_states`（kind `detection_alert`） | 誤検知として解除（先に解除と Heat リセットを確定し、Discord 側のタイムアウト・隔離解除は冪等に実行。失敗した処置はボタンを残して再試行できる） |
+| `antiraid:alert:release` | Button | `message.id` → `view_states`（kind `detection_alert`） | 誤検知として解除（先に解除と Heat リセットを確定し、Discord 側のタイムアウト・隔離解除は冪等に実行。失敗した処置はボタンを残して再試行できる。Web ダッシュボードで先に解除済みでも DB の解除記録を確かめて続行し payload に `released: true` を残す。その人により新しい**処置を伴う**検知があるときは、その検知のタイムアウト・隔離を誤って消さないよう処置は解除せず手動確認を案内する） |
 | `antiraid:panic:confirm` | Button | `message.id` → `view_states`（kind `panic_confirm`） | 確認後に緊急ロックダウンを開始（復旧情報を先に永続化）。元の権限の取得からロック完了まで `lockdown.guild_lock()` で解除と排他 |
 | `antiraid:panic:abort` | Button | `message.id` → `view_states`（kind `panic_confirm`） | 緊急ロックダウンを中止 |
 | `antiraid:panic:off` | Button | `message.id` → `view_states`（kind `panic_panel`）＋`lockdowns` | 緊急ロックダウンを解除（失敗したチャンネルは再試行用に保持。解除はギルド単位で排他し、開始時刻の世代が一致する行だけを更新） |

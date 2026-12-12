@@ -130,6 +130,37 @@ async def release_and_reset_heat(
     return True
 
 
+# タイムアウト・隔離を実際にかけ得る検知の `action` の目印。
+# 記録される `action` は自由文（`処置: \`timeout\`` / `delete+timeout` / `failed` など）なので、
+# 完全一致では拾えない。実処置の段階名を含むものだけを「処置を伴う検知」とみなす。
+_PUNISHING_ACTIONS = ("timeout", "quarantine", "隔離")
+
+
+async def has_newer(db: Database, guild_id: int, user_id: int, detection_id: int) -> bool:
+    """その人にもっと新しい「処置を伴う」検知があるか（解除済みのアラートで処置を消さないため）。
+
+    解除済みの検知のボタンは Discord に残り続けるため、その人がその後にもう一度検知されて
+    タイムアウト・隔離をかけられている場合、いまかかっている処置は新しい検知によるものかも
+    しれない。誤って解除しないよう、呼び出し側はこれが True のときは自動解除しない。
+
+    お試し監視（`dry_run`）・解除済み・タイムアウト／隔離をかけていない検知（警告だけ・
+    削除だけ・AI の加点だけなど）は数えない（数えると、正当な解除まで止まってしまう）。
+    """
+    clause = " OR ".join("action LIKE ?" for _ in _PUNISHING_ACTIONS)
+    params: list[object] = [int(guild_id), int(user_id), int(detection_id)]
+    params.extend(f"%{word}%" for word in _PUNISHING_ACTIONS)
+    async with db.read() as conn:
+        cursor = await conn.execute(
+            "SELECT 1 FROM detections WHERE guild_id = ? AND user_id = ? AND id > ?"
+            " AND dry_run = 0 AND released_at IS NULL"
+            f" AND ({clause}) LIMIT 1",
+            tuple(params),
+        )
+        row = await cursor.fetchone()
+        await cursor.close()
+    return row is not None
+
+
 async def recent(db: Database, guild_id: int, *, limit: int = 20, query: str | None = None) -> list[Detection]:
     """新しい順に検知を返す。`query` を渡すとルール・処置・ユーザー ID で絞り込む。"""
     sql = "SELECT * FROM detections WHERE guild_id = ?"

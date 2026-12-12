@@ -327,11 +327,19 @@ input:focus, select:focus, textarea:focus { outline: 2px solid var(--accent-soft
 .preview-body { white-space: pre-wrap; font-size: 0.92rem; }
 .preview-footer { margin-top: 0.7rem; font-size: 0.72rem; color: var(--discord-soft, #a3a6aa); }
 
+/* 90 日表示では柱が 90 本（各 3px ＋ 間 3px ≈ 537px）になり、スマホ幅ではカードからはみ出す。
+   柱と日付軸を同じ幅の .chart-inner に入れ、この箱の中だけ横スクロールさせる
+   （軸だけ動かないと、表示中の柱と日付の対応が分からなくなる）。 */
+.chart-scroll { overflow-x: auto; }
+.chart-scroll::-webkit-scrollbar { height: 6px; }
+.chart-inner { min-width: 100%; padding-right: 1.6rem; }
 .chart { display: flex; align-items: flex-end; gap: 3px; height: 170px; padding: 0.4rem 0; }
 .chart-col { flex: 1; display: flex; align-items: flex-end; height: 100%; min-width: 3px; }
 .bar { width: 100%; background: var(--accent); border-radius: 4px 4px 0 0; position: relative; min-height: 2px; }
 .bar-released { position: absolute; bottom: 0; left: 0; right: 0; background: var(--warm); border-radius: 4px 4px 0 0; }
-.chart-axis { display: flex; justify-content: space-between; font-size: 0.72rem; color: var(--ink-soft); margin-top: 0.2rem; }
+/* ラベルは柱の中心の下に置く（7 日ごと。均等割りにすると柱とずれる）。 */
+.chart-axis { position: relative; height: 1.15rem; font-size: 0.72rem; color: var(--ink-soft); margin-top: 0.2rem; }
+.chart-axis span { position: absolute; top: 0; transform: translateX(-50%); white-space: nowrap; }
 .legend { display: inline-block; width: 10px; height: 10px; border-radius: 2px; margin-right: 0.25rem; }
 .legend-total { background: var(--accent); }
 .legend-released { background: var(--warm); }

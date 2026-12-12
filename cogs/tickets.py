@@ -1747,7 +1747,7 @@ class Tickets(commands.Cog):
             if not await ensure(interaction):
                 return
             values = interaction.data.get("values") if interaction.data else None
-            role_ids = [int(value) for value in values or [] if str(value).isdigit()]
+            role_ids = [int(value) for value in values or [] if str(value).isdecimal()]
             if not role_ids:
                 await interaction.response.send_message(
                     embed=error_embed("ロールを選んでください", "サポートロールを 1 つ以上選んでください。"),

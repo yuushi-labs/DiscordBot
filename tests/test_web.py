@@ -3,7 +3,7 @@ from __future__ import annotations
 import asyncio
 import re
 from pathlib import Path
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, unquote, urlparse
 
 import pytest
 from fastapi.testclient import TestClient
@@ -1842,3 +1842,260 @@ def test_format_audit_detail_clips_long_values():
             return "token=super-secret"
 
     assert "super-secret" not in format_audit_detail({"memo": Secret()})
+
+
+# --------------------------------------------------------------------------- #
+# ダッシュボード総点検（第 3 弾）
+# --------------------------------------------------------------------------- #
+def test_page_error_is_shown_as_readable_html(seeded):
+    """画面のページで権限がないときは、JSON ではなく読める案内を返す。"""
+    app = create_app(settings=web_settings(seeded.parent), oauth_client=FakeOAuth())
+    with TestClient(app) as client:
+        login(client)
+        page = client.get(f"/guilds/{NO_PERMISSION_GUILD}/settings")
+        assert page.status_code == 403
+        assert page.headers["content-type"].startswith("text/html")
+        assert "この操作をする権限がありません" in page.text
+        assert "このサーバーを操作する権限がありません。" in page.text  # 理由（日本語）をそのまま出す
+        assert 'href="/"' in page.text  # 戻る導線がある
+        assert '{"detail"' not in page.text  # 生の JSON を見せない
+
+        # 403 でも JSON API は従来どおり JSON（呼び出し側が detail を読む）。
+        api = client.get(f"/api/guilds/{NO_PERMISSION_GUILD}/settings")
+        assert api.status_code == 403
+        assert api.headers["content-type"].startswith("application/json")
+        assert api.json()["detail"] == "このサーバーを操作する権限がありません。"
+
+
+def test_page_error_redirects_to_login_without_session(seeded):
+    """ログインしていないページ要求は、これまでどおりログインへ戻す。"""
+    app = create_app(settings=web_settings(seeded.parent), oauth_client=FakeOAuth())
+    with TestClient(app) as client:
+        response = client.get(f"/guilds/{GOOD_GUILD}/logs", follow_redirects=False)
+        assert response.status_code == 302
+        assert response.headers["location"] == "/login"
+
+
+def test_non_decimal_digits_in_id_fields_show_friendly_message(seeded):
+    """`²` のような「数字に見えるが読めない文字」でも、Python の内部文を出さない。"""
+    from web.app import _require_int
+
+    for value in ("²", "①", "1e5", "abc"):
+        with pytest.raises(ValueError) as error:
+            _require_int(value, field_name="ログチャンネル")
+        assert str(error.value) == "ログチャンネル は数値の ID で指定してください。"
+    # 全角数字（日本語入力）はこれまでどおり受け付ける。
+    assert _require_int("１２３", field_name="ログチャンネル") == 123
+
+    app = create_app(settings=web_settings(seeded.parent), oauth_client=FakeOAuth())
+    with TestClient(app) as client:
+        login(client)
+        csrf = client.get("/api/me").json()["csrf"]
+        response = client.post(
+            f"/guilds/{GOOD_GUILD}/logging",
+            data={"csrf": csrf, "enabled": "1", "log_channel_id": "²", "retention_days": "14"},
+            follow_redirects=False,
+        )
+        assert response.status_code == 302
+        location = unquote(response.headers["location"])
+        assert "error=" in location
+        assert "数値の ID で指定してください" in location
+        assert "invalid literal" not in location
+
+
+def test_overview_distinguishes_permission_failure_from_no_guilds(seeded):
+    """Discord の権限を確認できないときは「サーバーがありません」と誤解させない。"""
+
+    class FlakyGuildsOAuth(FakeOAuth):
+        """最初の一覧取得（ログイン）だけ成功し、その後の確認で失敗する。"""
+
+        def __init__(self) -> None:
+            super().__init__()
+            self.calls = 0
+
+        async def fetch_guilds(self, token: str) -> list[dict]:
+            self.calls += 1
+            if self.calls > 1:
+                raise RuntimeError("guilds fetch failed")
+            return await super().fetch_guilds(token)
+
+    app = create_app(settings=web_settings(seeded.parent), oauth_client=FlakyGuildsOAuth())
+    with TestClient(app) as client:
+        login(client)
+        page = client.get("/")
+        assert page.status_code == 200
+        assert "Discord の権限を確認できませんでした" in page.text
+        assert "操作できるサーバーがありません" not in page.text
+
+
+def test_settings_page_explains_admin_only_items_for_manage_guild_user(seeded):
+    """MANAGE_GUILD だけの利用者には、管理者限定の項目を先に伝える（操作可否の一貫性）。"""
+    app = create_app(settings=web_settings(seeded.parent), oauth_client=FakeOAuth())
+    with TestClient(app) as client:
+        login(client)
+        manage_only = client.get(f"/guilds/{MANAGE_GUILD_ONLY}/settings")
+        assert manage_only.status_code == 200
+        assert "ロールの設定（管理者・モデレーター、除外ロール）を変えるには" in manage_only.text
+        assert "隔離ロールの変更と AI モデレーションの設定変更は管理者" in manage_only.text
+        assert (
+            "隔離ロールが設定されているときに「お試し監視」を OFF にすることも、管理者だけが行えます"
+            in manage_only.text
+        )
+
+        admin = client.get(f"/guilds/{GOOD_GUILD}/settings")
+        assert admin.status_code == 200
+        assert "ロールの設定（管理者・モデレーター、除外ロール）を変えるには" not in admin.text
+        assert "隔離ロールの変更と AI モデレーションの設定変更は管理者" not in admin.text
+
+
+def test_feature_pages_use_the_same_error_alert_style(seeded):
+    """保存に失敗したときの見た目を、機能設定の各ページでそろえる。"""
+    app = create_app(settings=web_settings(seeded.parent), oauth_client=FakeOAuth())
+    with TestClient(app) as client:
+        login(client)
+        for page_name in ("logging", "levels", "starboard", "sticky", "welcome", "backup"):
+            page = client.get(f"/guilds/{GOOD_GUILD}/{page_name}?error=テスト")
+            assert page.status_code == 200
+            assert 'class="alert alert-error"' in page.text, page_name
+
+
+def test_navigation_tabs_are_complete_and_mark_the_current_page(seeded):
+    """全ページのナビ（大タブ＋機能設定の小タブ）に抜けがなく、現在地が 1 つだけ強調される。"""
+    import re
+
+    app = create_app(settings=web_settings(seeded.parent), oauth_client=FakeOAuth())
+    global_links = {
+        "settings": "⚙️ 管理設定",
+        "logging": "🧩 機能設定",  # 機能設定の入口は監査ログのページ
+        "welcome": "👋 ウェルカム",
+        "rolepanel": "🎭 ロールパネル",
+        "tickets": "🎫 チケット",
+        "analytics": "📊 統計",
+        "logs": "📋 ログ・運用",
+    }
+    feature_pages = {
+        "logging": "🛡️ 監査ログ",
+        "levels": "🏆 レベル",
+        "starboard": "⭐ スターボード",
+        "sticky": "📌 固定メッセージ",
+        "backup": "💾 バックアップ",
+    }
+    hrefs: set[str] = set()
+    with TestClient(app) as client:
+        login(client)
+        for page in [*global_links, *(p for p in feature_pages if p not in global_links)]:
+            response = client.get(f"/guilds/{GOOD_GUILD}/{page}")
+            assert response.status_code == 200, page
+            html = response.text
+            main_nav = re.search(r'<nav class="guild-tabs" aria-label="サーバー内のページ">(.*?)</nav>', html, re.S)
+            assert main_nav is not None, page
+            nav = main_nav.group(1)
+            for label in global_links.values():
+                assert label in nav, (page, label)
+            # 大タブの強調はちょうど 1 つ（機能設定の配下ページでは「機能設定」が強調される）。
+            assert nav.count('class="active"') == 1, page
+            expected_page = page if page in global_links else "logging"
+            expected_label = global_links[expected_page]
+            assert re.search(
+                rf'<a class="active" href="/guilds/{GOOD_GUILD}/{expected_page}">{re.escape(expected_label)}</a>',
+                nav,
+            ), (page, expected_label)
+
+            sub_nav = re.search(r'<nav class="guild-tabs feature-tabs"[^>]*>(.*?)</nav>', html, re.S)
+            if page in feature_pages:
+                assert sub_nav is not None, page
+                assert sub_nav.group(1).count('class="active"') == 1, page
+                for label in feature_pages.values():
+                    assert label in sub_nav.group(1), (page, label)
+                assert sub_nav.group(1).count("active") >= 1
+                assert re.search(rf'class="active" href="/guilds/{GOOD_GUILD}/{page}"', sub_nav.group(1)), page
+            else:
+                assert sub_nav is None, page
+
+            hrefs.update(re.findall(r'href="(/guilds/\d+/[^"#]*)"', html))
+        # ページ内のサーバー内リンクはすべて開ける（リンク切れがない）。
+        assert hrefs
+        for href in sorted(hrefs):
+            assert client.get(href).status_code == 200, href
+
+
+def test_unknown_page_returns_html_not_found_for_browsers(seeded):
+    """存在しない URL を開いたときも、ブラウザには JSON ではなく案内を返す。"""
+    app = create_app(settings=web_settings(seeded.parent), oauth_client=FakeOAuth())
+    with TestClient(app) as client:
+        login(client)
+        page = client.get("/guilds/not-a-number")
+        assert page.status_code == 404
+        assert page.headers["content-type"].startswith("text/html")
+        assert "ページが見つかりません" in page.text
+        # API はこれまでどおり JSON。
+        api = client.get("/api/missing")
+        assert api.status_code == 404
+        assert api.headers["content-type"].startswith("application/json")
+
+
+def test_non_numeric_guild_id_in_url_shows_guidance_page(seeded):
+    """`/guilds/abc/settings` のように URL の型が違うときも、画面には案内を出す。"""
+    app = create_app(settings=web_settings(seeded.parent), oauth_client=FakeOAuth())
+    with TestClient(app) as client:
+        login(client)
+        page = client.get("/guilds/abc/settings")
+        assert page.status_code == 400
+        assert page.headers["content-type"].startswith("text/html")
+        assert "URL の指定" in page.text
+
+
+def test_welcome_page_explains_admin_only_auto_roles_for_manage_guild_user(seeded):
+    """ウェルカムの自動付与ロールが管理者限定であることも、保存前に伝える。"""
+    app = create_app(settings=web_settings(seeded.parent), oauth_client=FakeOAuth())
+    with TestClient(app) as client:
+        login(client)
+        manage_only = client.get(f"/guilds/{MANAGE_GUILD_ONLY}/welcome")
+        assert manage_only.status_code == 200
+        assert (
+            "自動付与ロールが設定されている場合、その変更とウェルカムの有効化は管理者（Administrator）だけ"
+            in manage_only.text
+        )
+        assert "自動付与ロールが空のときの有効化" in manage_only.text
+
+        admin = client.get(f"/guilds/{GOOD_GUILD}/welcome")
+        assert admin.status_code == 200
+        assert (
+            "自動付与ロールが設定されている場合、その変更とウェルカムの有効化は管理者（Administrator）だけ"
+            not in admin.text
+        )
+
+
+def test_api_validation_error_stays_json_and_does_not_500(seeded):
+    """`/api/...` の型違いは 422 の JSON（`ctx` に例外が入っても 500 にしない）。"""
+    app = create_app(settings=web_settings(seeded.parent), oauth_client=FakeOAuth())
+    with TestClient(app) as client:
+        login(client)
+        response = client.get("/api/guilds/abc/settings")
+        assert response.status_code == 422
+        assert response.headers["content-type"].startswith("application/json")
+        assert isinstance(response.json()["detail"], list)
+
+
+def test_analytics_chart_scrolls_with_its_axis_on_narrow_screens(seeded):
+    """狭い画面では柱と日付軸を同じ箱に入れて一緒に横スクロールさせる。"""
+    import re
+
+    app = create_app(settings=web_settings(seeded.parent), oauth_client=FakeOAuth())
+    with TestClient(app) as client:
+        login(client)
+        page = client.get(f"/guilds/{GOOD_GUILD}/analytics?days=90")
+        assert page.status_code == 200
+        assert '<div class="chart-scroll">' in page.text
+        # 柱と軸が同じ .chart-inner の中にある（軸だけ画面に残らない）。
+        inner = re.search(
+            r'<div class="chart-inner" style="min-width: (\d+)px">(.*?)<div class="chart-axis"[^>]*>', page.text, re.S
+        )
+        assert inner is not None
+        assert int(inner.group(1)) == 90 * 6
+        assert 'class="chart"' in inner.group(2)
+        # ラベルは柱の中心の下に置く（7 日ごと。左端 0% や均等割りにしない）。
+        labels = re.findall(r'<span style="left: ([0-9.]+)%">', page.text)
+        assert len(labels) == len([i for i in range(90) if i % 7 == 0 or i == 89])
+        assert labels[0] == f"{(0.5 / 90 * 100):.3f}".rstrip("0").rstrip(".")
+        assert labels[-1] == f"{(89.5 / 90 * 100):.3f}".rstrip("0").rstrip(".")

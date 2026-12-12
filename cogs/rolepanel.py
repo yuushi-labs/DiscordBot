@@ -837,7 +837,7 @@ class RolePanel(commands.Cog):
             if not await ensure_panel_manager(interaction, owner_id):
                 return
             values = interaction.data.get("values") if interaction.data else None
-            state["role_ids"] = [int(value) for value in values or [] if str(value).isdigit()]
+            state["role_ids"] = [int(value) for value in values or [] if str(value).isdecimal()]
             # 選んだだけでは何も作らない（「このロールで作成」で確定する）。
             await interaction.response.defer()
 
@@ -1789,7 +1789,7 @@ class RolePanel(commands.Cog):
                 if not await ensure_panel_manager(interaction, owner_id):
                     return
                 values = interaction.data.get("values") if interaction.data else None
-                role_ids = [int(value) for value in values or [] if str(value).isdigit()]
+                role_ids = [int(value) for value in values or [] if str(value).isdecimal()]
                 if not role_ids:
                     await interaction.response.send_message(
                         embed=error_embed("ロールを選んでください", "入れ替えるロールを 1 つ以上選んでください。"),

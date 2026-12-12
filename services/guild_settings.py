@@ -296,9 +296,13 @@ def _coerce_id(value: Any, *, field_name: str) -> int | None:
         text = value.strip()
         if not text:
             return None
-        if not text.isdigit():
+        if not text.isdecimal():
             raise ValueError(f"{field_name} は数値の ID で指定してください。")
-        value = int(text)
+        try:
+            # 4300 桁を超える数字は `int()` が ValueError になる（英語の内部メッセージを出さない）。
+            value = int(text)
+        except ValueError as exc:
+            raise ValueError(f"{field_name} は数値の ID で指定してください。") from exc
     if not isinstance(value, int):
         raise ValueError(f"{field_name} は数値の ID で指定してください。")
     if not 1 <= value <= tuning.MAX_SNOWFLAKE:

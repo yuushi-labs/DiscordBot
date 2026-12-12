@@ -56,19 +56,28 @@
 
 <section class="card">
   <h2>日別の検知件数</h2>
-  <div class="chart" role="img" aria-label="日別の検知件数グラフ">
-    {% for item in data.detections %}
-    <div class="chart-col" title="{{ item.day }}: 検知 {{ item.total }} 件 / 解除 {{ item.released }} 件">
-      <div class="bar" style="height: {{ (item.total / peak * 100) | round(1) }}%">
-        {% if item.total and item.released %}<div class="bar-released" style="height: {{ (item.released / item.total * 100) | round(1) }}%"></div>{% endif %}
+  {# 狭い画面では柱と日付軸を同じ幅の箱に入れて一緒に横スクロールさせる（軸だけ動かないと対応が分からなくなる）。 #}
+  <div class="chart-scroll">
+    <div class="chart-inner" style="min-width: {{ data.detections | length * 6 }}px">
+      <div class="chart" role="img" aria-label="日別の検知件数グラフ">
+        {% for item in data.detections %}
+        <div class="chart-col" title="{{ item.day }}: 検知 {{ item.total }} 件 / 解除 {{ item.released }} 件">
+          <div class="bar" style="height: {{ (item.total / peak * 100) | round(1) }}%">
+            {% if item.total and item.released %}<div class="bar-released" style="height: {{ (item.released / item.total * 100) | round(1) }}%"></div>{% endif %}
+          </div>
+        </div>
+        {% endfor %}
+      </div>
+      <div class="chart-axis" aria-hidden="true">
+        {% set column_count = data.detections | length %}
+        {% for item in data.detections %}
+          {# 7 日ごとのラベルを、対応する柱の中心（(i + 0.5) / 本数）の下に置く。 #}
+          {% if loop.index0 % 7 == 0 or loop.last %}
+          <span style="left: {{ ((loop.index0 + 0.5) * 100 / column_count) | round(3) }}%">{{ item.day[5:] }}</span>
+          {% endif %}
+        {% endfor %}
       </div>
     </div>
-    {% endfor %}
-  </div>
-  <div class="chart-axis">
-    {% for item in data.detections %}
-      {% if loop.index0 % 7 == 0 or loop.last %}<span>{{ item.day[5:] }}</span>{% endif %}
-    {% endfor %}
   </div>
   <p class="muted small"><span class="legend legend-total"></span>検知　<span class="legend legend-released"></span>誤検知解除</p>
 </section>
