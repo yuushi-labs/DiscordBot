@@ -156,7 +156,7 @@ class FakeChannel:
         return self
 
     def permissions_for(self, member: object) -> SimpleNamespace:
-        return SimpleNamespace(view_channel=True)
+        return SimpleNamespace(view_channel=True, manage_channels=True)
 
     def delete(self, *args: object, **kwargs: object) -> None:
         raise AssertionError("既存のチャンネル・ロールを削除してはいけません")
@@ -180,7 +180,7 @@ class FakeGuild:
         self.bot_role = FakeRole(self.name, 950, "Bot", position=9)
         self.roles.append(self.bot_role)
         self.channels: list[FakeChannel] = []
-        self.me = SimpleNamespace(top_role=self.bot_role)
+        self.me = SimpleNamespace(top_role=self.bot_role, guild_permissions=discord.Permissions.all())
 
     # -- 組み立て -------------------------------------------------------------
     def add_role(self, role_id: int, name: str, position: int = 1, permissions: int = 0, **kwargs: object) -> FakeRole:
@@ -716,6 +716,115 @@ async def test_auto_rotation_removes_restore_links_of_pruned_backups(db):
     row = await cursor.fetchone()
     await cursor.close()
     assert row["count"] == 0
+
+
+async def test_existing_dangerous_permissions_are_not_stripped(db):
+    """既存がすでに持っている危険権限は外さない（新しく付く分だけ剥離する）。"""
+    current = _payload(
+        GUILD,
+        roles=[
+            _role(GUILD, "@everyone", position=0),
+            _role(9, "既存管理者", position=1, permissions=(1 << 3) | 1024),
+        ],
+        channels=[
+            _channel(
+                21,
+                "general",
+                overwrites=[{"target_id": 30, "target_type": "role", "allow": (1 << 28) | 1024, "deny": 0}],
+            )
+        ],
+    )
+    backup_payload = _payload(
+        GUILD,
+        roles=[
+            _role(GUILD, "@everyone", position=0),
+            _role(9, "既存管理者", position=1, permissions=(1 << 3) | 1024),
+        ],
+        channels=[
+            _channel(
+                21,
+                "general",
+                overwrites=[{"target_id": 30, "target_type": "role", "allow": (1 << 28) | 1024, "deny": 0}],
+            )
+        ],
+    )
+    preview = backup_service.build_preview(
+        backup_payload, current, guild_id=GUILD, bot_top_position=50, actor_top_position=None
+    )
+    # すでに持っている危険権限は剥離として数えない（新しく付く分だけ）。
+    assert preview.stripped == []
+    assert preview.plan is not None
+    # 既存の上書きは変わらないので適用対象にもならない（今の許可をそのまま残す）。
+    assert preview.plan.channel_items() == []
+    assert [item.id for item in preview.unchanged if item.id == 21] == [21]
+
+    # 実行しても、既存ロールの危険権限は勝手に外さない。
+    guild = FakeGuild()
+    role = guild.add_role(9, "既存管理者", position=1, permissions=(1 << 3) | 1024)
+    payload = _payload(
+        GUILD,
+        roles=[
+            _role(GUILD, "@everyone", position=0),
+            _role(9, "既存管理者", position=1, permissions=(1 << 3) | 1024),
+        ],
+        channels=[],
+    )
+    outcome = await backup_cog.apply_restore_plan(db, guild, _preview(guild, payload).plan, backup_id=BACKUP_ID)
+    assert outcome.failed == 0
+    assert role.permissions.administrator
+
+
+async def test_existing_overwrites_not_in_the_backup_are_kept(db):
+    """バックアップに無い既存の権限上書きは削除しない（非破壊）。"""
+    guild = FakeGuild()
+    extra_role = guild.add_role(30, "追加ロール", position=2)
+    channel = guild.add_channel(
+        21,
+        "general",
+        overwrites={
+            extra_role: discord.PermissionOverwrite.from_pair(discord.Permissions(1024), discord.Permissions.none())
+        },
+    )
+    payload = _payload(
+        GUILD,
+        roles=[_role(GUILD, "@everyone", position=0)],
+        channels=[_channel(21, "総合")],
+    )
+    preview = _preview(guild, payload)
+    outcome = await backup_cog.apply_restore_plan(db, guild, preview.plan, backup_id=BACKUP_ID)
+    assert outcome.failed == 0
+    assert channel.name == "総合"
+    assert extra_role in channel.overwrites  # 残っている
+    # 上書きを丸ごと置き換える編集（overwrites=...）は使わない。
+    assert all("overwrites" not in edit for edit in channel.edits)
+
+
+async def test_execution_time_hierarchy_and_permissions_are_checked(db):
+    guild = FakeGuild()
+    role = guild.add_role(9, "Member", position=1, permissions=1024)
+    payload = _payload(
+        GUILD,
+        roles=[_role(GUILD, "@everyone", position=0), _role(9, "メンバー", position=1, permissions=2048)],
+        channels=[],
+    )
+    preview = _preview(guild, payload)
+    # プレビューのあとで、対象ロールが Bot より上へ動いた（実行時点では触れない）。
+    role.position = 9
+    outcome = await backup_cog.apply_restore_plan(db, guild, preview.plan, backup_id=BACKUP_ID)
+    assert outcome.failed == 0
+    assert role.name == "Member"  # 変更していない
+    assert any("Bot の最上位" in note for note in outcome.notes)
+
+    # Bot にロール管理権限が無ければ作らない（実行時点の権限で判定）。
+    guild.me.guild_permissions = discord.Permissions.none()
+    payload2 = _payload(
+        GUILD, roles=[_role(GUILD, "@everyone", position=0), _role(11, "新ロール", position=1)], channels=[]
+    )
+    preview2 = _preview(guild, payload2)
+    outcome2 = await backup_cog.apply_restore_plan(db, guild, preview2.plan, backup_id=BACKUP_ID)
+    assert outcome2.failed == 1
+    assert "管理権限" in outcome2.failures[0]
+    assert not any(item.name == "新ロール" for item in guild.roles)
 
 
 # --------------------------------------------------------------------------- #

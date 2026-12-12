@@ -730,6 +730,7 @@ async def apply_restore_plan(
     plan: backup_service.RestorePlan,
     *,
     backup_id: int,
+    actor: Any = None,
     mask_names: bool = False,
 ) -> RestoreOutcome:
     """復元プランを Discord に適用する（1 件失敗しても続行し、続きは再実行で復元できる）。
@@ -744,9 +745,45 @@ async def apply_restore_plan(
     channels: dict[int, Any] = {int(channel.id): channel for channel in getattr(guild, "channels", []) or []}
     resolved_roles: dict[int, Any] = {}
     resolved_channels: dict[int, Any] = {}
-    bot_top = getattr(getattr(guild, "me", None), "top_role", None)
+    me = getattr(guild, "me", None)
+    bot_top = getattr(me, "top_role", None)
     bot_top_position = _to_int_or_none(getattr(bot_top, "position", None))
     default_role = getattr(guild, "default_role", None)
+    # 実行者（オーナー）の階層も、プレビュー時点ではなく実行のたびに取り直す。
+    actor_top_position = _actor_top_position_for(actor, guild) if actor is not None else None
+    bot_permissions = getattr(me, "guild_permissions", None)
+
+    def can_manage_roles() -> bool:
+        """Bot がロールを作成・変更できるか（実行時点の権限で判定）。"""
+        return bool(getattr(bot_permissions, "manage_roles", False)) or bool(
+            getattr(bot_permissions, "administrator", False)
+        )
+
+    def can_manage_channels(channel: Any = None) -> bool:
+        """Bot がチャンネル（と権限上書き）を変更できるか（実行時点の権限で判定）。"""
+        if channel is not None and me is not None:
+            permissions_for = getattr(channel, "permissions_for", None)
+            if callable(permissions_for):
+                try:
+                    return bool(permissions_for(me).manage_channels)
+                except Exception:
+                    return False
+        return bool(getattr(bot_permissions, "manage_channels", False)) or bool(
+            getattr(bot_permissions, "administrator", False)
+        )
+
+    def hierarchy_block(role: Any) -> str | None:
+        """既存ロールが Bot・実行者の上にある（触れない）なら理由を返す（実行時点の位置で判定）。"""
+        if bool(getattr(role, "managed", False)):
+            return "Bot 管理・連携ロールのため変更しません"
+        position = _to_int_or_none(getattr(role, "position", None))
+        if position is None:
+            return None
+        if bot_top_position is not None and position >= bot_top_position:
+            return f"Bot の最上位ロール以上（位置 {position}）のため変更しません"
+        if actor_top_position is not None and position >= actor_top_position:
+            return f"実行者より上のロール（位置 {position}）のため変更しません"
+        return None
 
     def label_of(spec: backup_service.RestoreChannel) -> str:
         return _channel_label(spec, masked=mask_names)
@@ -780,6 +817,11 @@ async def apply_restore_plan(
     # 1. ロールの作成・更新
     for spec in plan.roles:
         label = f"ロール {spec.name or spec.backup_id}"
+        if not can_manage_roles():
+            outcome.add_failure(
+                f"{label} の{'作成' if spec.creates else '更新'}", reason="Bot にロールの管理権限がありません"
+            )
+            continue
         if spec.creates:
             try:
                 created = await guild.create_role(**_role_create_kwargs(spec))
@@ -795,6 +837,10 @@ async def apply_restore_plan(
         role = roles.get(int(spec.current_id or 0))
         if role is None:
             outcome.add_failure(label, reason="見つかりません")
+            continue
+        blocked = hierarchy_block(role)
+        if blocked is not None:
+            outcome.add_note(f"{label} は{blocked}")
             continue
         resolved_roles[spec.backup_id] = role
         kwargs = _role_edit_kwargs(spec)
@@ -824,6 +870,9 @@ async def apply_restore_plan(
                 return
             category = candidate
         if spec.creates:
+            if not can_manage_channels():
+                outcome.add_failure(f"{label} の作成", reason="Bot にチャンネルの管理権限がありません")
+                return
             overwrites = overwrites_for(spec)
             try:
                 created = await _create_channel(guild, spec, overwrites, category)
@@ -841,6 +890,9 @@ async def apply_restore_plan(
         channel = channels.get(int(spec.current_id or 0))
         if channel is None:
             outcome.add_failure(label, reason="見つかりません")
+            return
+        if not can_manage_channels(channel):
+            outcome.add_failure(f"{label} の更新", reason="Bot にチャンネルの管理権限がありません")
             return
         kwargs = _channel_edit_kwargs(spec)
         # カテゴリ自身には親カテゴリを指定しない（指定できるのはチャンネルだけ）。
@@ -1254,7 +1306,9 @@ class BackupRestoreModal(discord.ui.Modal):
                     error_embed("復元できません", "サーバーオーナーが変わったため、復元を中止しました。"),
                 )
                 return None
-            outcome = await apply_restore_plan(db, live_guild, plan, backup_id=snapshot.id, mask_names=masked)
+            outcome = await apply_restore_plan(
+                db, live_guild, plan, backup_id=snapshot.id, actor=interaction.user, mask_names=masked
+            )
             return snapshot, preview, outcome
         finally:
             lock.release()

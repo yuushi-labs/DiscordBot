@@ -498,7 +498,7 @@
 | `await due_guilds(db, *, now=None)` | 自動保存の期限が来たギルド ID（前回の保存・見送りの新しい方から間隔を過ぎたもの） |
 | `await record_audit(db, guild_id, event_type, *, actor_id, actor_name, detail)` | 詳細監査ログが ON のギルドだけ 1 件記録し、記録した設定を返す（OFF は `None`）。Cog の外に置き、Cog 再読み込みで参照が古くならないようにする |
 | `await record_created(db, guild_id, backup, *, actor_id, actor_name)` | 手動バックアップ作成の監査記録（`/backup create` と `/setup` ダッシュボードで共通） |
-| `build_preview(backup_payload, current_payload, *, guild_id=None, bot_top_position=None, actor_top_position=None, default_role_id=None, schema_version=None, hidden_channel_ids=frozenset(), links=None)` | **復元プレビュー（ドライラン差分）の純粋関数**。同期・`discord` 非依存・I/O なし。作成／更新（何が変わるかの要約）／変更なし／スキップ（理由つき）／危険権限の剥離を `BackupPreview` で返す。旧形式 v1 は保存されていない項目を比較しない |
+| `build_preview(backup_payload, current_payload, *, guild_id=None, bot_top_position=None, actor_top_position=None, default_role_id=None, schema_version=None, hidden_channel_ids=frozenset(), links=None)` | **復元プレビュー（ドライラン差分）の純粋関数**。同期・`discord` 非依存・I/O なし。作成／更新（何が変わるかの要約）／変更なし／スキップ（理由つき）／危険権限の剥離（新しく付く分だけ）を `BackupPreview` で返す。旧形式 v1 は保存されていない項目を比較しない |
 | `ensure_same_guild(payload, guild_id)` | payload の `guild.id` が別ギルドなら `PreviewGuildMismatch`（同一ギルド限定）。`id` が読めない・範囲外なら fail-closed。`get_snapshot()` / `delete_snapshot()` も範囲外の ID は `None` にする（SQLite の `OverflowError` を出さない） |
 | `permission_names_for_bits(bits)` / `DISPLAY_PERMISSION_BITS` | 権限ビットを表示用の権限名に直す（危険権限は `services/role_validation.PERMISSION_BITS` が唯一の出どころ） |
 | `PreviewItem` / `PreviewChange` / `PreviewSkip` / `StrippedPermission` / `BackupPreview` | 差分の結果。`BackupPreview.creates_of(kind)`・`unchanged_of(kind)`・`stripped_count`・`skip_counts()` を Embed 側が使う。`BackupPreview.plan` に復元の実行計画（`RestorePlan`）が入る |

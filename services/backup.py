@@ -1587,6 +1587,7 @@ def _plan_overwrites(
                 # 追加されようとしている許可は落とし、解除しようとしている拒否は維持する。
                 allow &= ~widened_allow
                 deny |= lifted_deny
+        # 新しく許可される危険権限だけを剥離する（既存の許可はそのまま残す）。
         dangerous = allow & ~current_allow & DANGEROUS_PERMISSION_MASK
         if dangerous:
             names, _unknown = permission_names_for_bits(dangerous)
@@ -1694,7 +1695,8 @@ class _PreviewBuilder:
                     )
                     continue
 
-            # 危険権限は「新しく付与される分」だけを剥離する（既にある分はそのまま）。
+            # 危険権限は「新しく付与される分」だけを剥離する。既存ロールが今もっている
+            # 危険権限は勝手に外さない（安全モードは非破壊。新規作成は current=0 なので全部剥離）。
             dangerous = 0
             if "permissions" in role:
                 dangerous = target_permissions & ~current_permissions & DANGEROUS_PERMISSION_MASK
