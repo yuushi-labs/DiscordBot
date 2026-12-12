@@ -17,7 +17,7 @@ from typing import Any
 
 import aiosqlite
 
-SCHEMA_VERSION = 15
+SCHEMA_VERSION = 16
 
 SCHEMA_V1 = """
 CREATE TABLE IF NOT EXISTS schema_version (
@@ -549,6 +549,63 @@ ALTER TABLE sticky_messages ADD COLUMN pending_content TEXT;
 """
 
 
+# v16: スターボード（`starboard`）。ギルドごとの明示 opt-in（既定 OFF）と、
+# 転載先・絵文字・しきい値、転載対象チャンネルの明示許可、スターの記録、転載の記録。
+#
+# - 設定行が無い・OFF のギルドは、リアクションを受けても 1 行も作らない。
+# - 転載対象は `starboard_channels` に許可されたチャンネルだけ（転載先自身は自動で外す）。
+# - 誰が星を付けたかを `starboard_stars` に 1 行ずつ残す（自己スター・Bot は記録しない）。
+# - 転載は 1 メッセージにつき 1 件。`board_message_id` が NULL の間は「送信中」で、
+#   送信できたら条件付き UPDATE で ID を記録する（二重投稿を防ぐ）。
+SCHEMA_V16 = """
+CREATE TABLE IF NOT EXISTS starboard_config (
+    guild_id         INTEGER PRIMARY KEY,
+    enabled          INTEGER NOT NULL DEFAULT 0,
+    board_channel_id INTEGER,
+    emoji            TEXT    NOT NULL DEFAULT '⭐',
+    threshold        INTEGER NOT NULL DEFAULT 3,
+    updated_at       TEXT    NOT NULL,
+    updated_by       INTEGER
+);
+
+CREATE TABLE IF NOT EXISTS starboard_channels (
+    guild_id   INTEGER NOT NULL,
+    channel_id INTEGER NOT NULL,
+    added_at   TEXT    NOT NULL,
+    added_by   INTEGER,
+    PRIMARY KEY (guild_id, channel_id)
+);
+CREATE INDEX IF NOT EXISTS idx_starboard_channels_guild
+    ON starboard_channels (guild_id, added_at);
+
+CREATE TABLE IF NOT EXISTS starboard_stars (
+    guild_id          INTEGER NOT NULL,
+    source_message_id INTEGER NOT NULL,
+    user_id           INTEGER NOT NULL,
+    emoji             TEXT    NOT NULL,
+    created_at        TEXT    NOT NULL,
+    PRIMARY KEY (guild_id, source_message_id, user_id, emoji)
+);
+CREATE INDEX IF NOT EXISTS idx_starboard_stars_message
+    ON starboard_stars (guild_id, source_message_id, emoji);
+
+CREATE TABLE IF NOT EXISTS starboard_entries (
+    guild_id          INTEGER NOT NULL,
+    source_message_id INTEGER NOT NULL,
+    source_channel_id INTEGER NOT NULL,
+    board_channel_id  INTEGER,
+    board_message_id  INTEGER,
+    author_id         INTEGER NOT NULL,
+    star_count        INTEGER NOT NULL DEFAULT 0,
+    created_at        TEXT    NOT NULL,
+    updated_at        TEXT    NOT NULL,
+    PRIMARY KEY (guild_id, source_message_id)
+);
+CREATE INDEX IF NOT EXISTS idx_starboard_entries_guild
+    ON starboard_entries (guild_id, created_at DESC);
+"""
+
+
 MIGRATIONS: tuple[tuple[int, str], ...] = (
     (1, SCHEMA_V1),
     (2, SCHEMA_V2),
@@ -565,6 +622,7 @@ MIGRATIONS: tuple[tuple[int, str], ...] = (
     (13, SCHEMA_V13),
     (14, SCHEMA_V14),
     (15, SCHEMA_V15),
+    (16, SCHEMA_V16),
 )
 
 

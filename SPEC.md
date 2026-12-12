@@ -808,6 +808,103 @@ AI に送るのは「ローカル判定で何も検知しなかった投稿」�
   非依存なので、追加するときは同じ関数を既存の `ADMINISTRATOR`・CSRF・監査ログの規約に
   合わせて呼ぶ）。
 
+### 9.15 第 11 弾（実装済み: スターボード `starboard`）
+
+リアクション（既定 `⭐`）を集めたメッセージを、ギルドごとに指定した転載先チャンネルへ
+Embed で紹介する。実装は `services/starboard.py`（設定・転載対象の許可・スター集計・
+転載記録）と `cogs/starboard.py`（リアクション受信・権限判定・送信・コマンド）。スキーマ
+**v16**（`starboard_config` / `starboard_channels` / `starboard_stars` / `starboard_entries`）。
+
+#### 1. ギルドごとの明示 opt-in（既定 OFF）
+
+- 新規・既存ギルドともに `starboard` は **既定 OFF**。設定行が無い・OFF のギルドでは、
+  リアクションを受けても DB に 1 行も書かず、何もしない（`get_config()` は既定値を返すだけ）。
+- ON には転載先チャンネル（`board_channel_id`）の設定を必須にする（`save_config()` が
+  転載先なしの ON を `ValueError` で拒否する）。転載先が消えた・権限が無い場合は送らずに
+  警告ログだけ残す（何も起きない状態を黙って作らない）。
+
+#### 2. 転載対象は明示許可制（非公開・NSFW からの漏えい防止）
+
+- 転載対象は `/starboard allow` で **明示的に許可したチャンネルだけ**（`starboard_channels`）。
+  許可の設定時・リアクションを受けたとき・**転載の実行直前**の 3 回、毎回次を検証する。
+  - サーバー内のテキストチャンネルであること。
+  - `@everyone` が閲覧できる（`channel.permissions_for(guild.default_role).view_channel` が
+    `True`）**公開チャンネル**であること。カテゴリ・チャンネル上書きの合成結果で判定する。
+  - **非 NSFW**（`channel.nsfw` が `False`）であること。
+- 許可したあとに非公開化・NSFW 化されたチャンネルからは、記録も転載もしない（スターも
+  数えない）。判定は `services/starboard.py` の純粋関数 `channel_problem()` に真偽値を
+  渡して行い、`services/` は `discord` を import しない。
+- 転載先チャンネル（`board_channel_id`）自身は転載対象から**自動で外す**（設定を保存する
+  同じトランザクションで許可を削除）。転載先のリアクションは受信時点で無視し、無限ループ
+  を作らない。
+- 許可できるのは 1 ギルド **50 件**まで。転載先自身の許可は拒否する。
+
+#### 3. 自己スターの除外・Bot の除外
+
+- メッセージ投稿者本人によるスターと、Bot（この Bot 自身を含む）のリアクションは数えない
+  （`qualifies_reactor()`）。リアクションした人を特定できない場合（退出済みなど）も数えない
+  （fail-closed）。スターは「誰が付けたか」を `starboard_stars` に 1 行ずつ残し、同じ人の
+  付け直しは 1 票のまま（主キー `(guild_id, source_message_id, user_id, emoji)`）。
+
+#### 4. メンション無効化
+
+- 転載・編集・コマンドの返信は、すべて `allowed_mentions=discord.AllowedMentions.none()`
+  を明示する（`tests/test_starboard.py` が `cogs/starboard.py` を AST で検査し、`send` に
+  `AllowedMentions.none()` が無ければ落とす）。
+- 転載に載せる本文・表示名は `escape_mentions` / `escape_markdown` を通し、本文は
+  1,500 文字まで（`clip_content()`）、添付は画像 URL を最大 4 枚まで（1 枚目は Embed の
+  画像、残りはリンク）に制限する。Embed の各上限（title 256 / description 4096 /
+  field value 1024 / field 25 個）に収める。
+
+#### 5. 設定変更は管理者限定・変更履歴を記録
+
+- すべての操作（`status` / `enable` / `disable` / `channel` / `threshold` / `emoji` /
+  `allow` / `disallow` / `list`）は `administrator` 限定の `/starboard`（ハイブリッド・
+  `.!starboard` も可）から行う。
+- `starboard_config.updated_by` / `updated_at` と、許可の `added_by` / `added_at` に
+  「誰がいつ変えたか」を残す。詳細監査ログが ON のギルドでは、設定変更を `settings_update`、
+  許可・解除を `starboard_admin_action` の監査イベント（`audit_log_events`）にも残す。
+
+#### 6. リアクション集計・しきい値・二重投稿の防止
+
+- `on_raw_reaction_add` / `on_raw_reaction_remove` / `on_raw_reaction_clear` /
+  `on_raw_reaction_clear_emoji` で受けるため、**再起動前に投稿された（キャッシュに無い）
+  メッセージ**にも反応できる（必要なら `fetch_message()` で取得する）。
+- 絵文字はギルド単位で設定できる（既定 `⭐`・カスタム絵文字は `name:id` で保存）。しきい値は
+  **1〜25 個（既定 3）**。設定できるのは `/starboard emoji` / `/starboard threshold`。
+- 集計は `starboard_stars` の記録に基づく（1 人 1 票）。Bot の停止中に付いたスターは記録に
+  無いため、記録だけでしきい値に届かないときは、メッセージのリアクションから投稿者本人と
+  Bot を除いた人を拾い直して記録する（`reaction.count` がしきい値以上で、最大 200 人まで。
+  権限が無いときは記録済みの数で判定する）。
+- 転載は **1 メッセージにつき 1 件**。`(guild_id, source_message_id)` を主キーにし、
+  「確保（`board_message_id` が NULL の行を作る）→ 送信 → 条件付き UPDATE で ID を記録」の
+  順で行う。メッセージ単位の `asyncio.Lock` で同じメッセージの推論を直列化し、確保できた
+  1 本だけが送信する。記録できなかった 1 件は自分で削除して二重を残さない。
+- 送信に失敗したら（`Forbidden` / `HTTPException`）確保を外して次回のリアクションで再挑戦する。
+  確保したままプロセスが止まった場合に永久に転載できない状態を残さないよう、
+  **300 秒（`CLAIM_STALE_SECONDS`）を過ぎた確保は取り直す**。
+- 転載の Embed には、本文（整形済み）・投稿者の名前とアイコン・画像・スター数・
+  **元メッセージへのジャンプ URL**（タイトルのリンクと「元のメッセージを開く」）・転載元
+  チャンネル名をまとめる。スターが減ったときは記録上のスター数だけ更新し、転載済みの Embed
+  は残す（付け外しのたびに編集してレート制限に当たらないようにする）。
+- 転載元メッセージが削除されたら、そのスター記録だけを片付ける（転載済みの投稿は残す）。
+
+#### 7. アーキテクチャ・コマンド
+
+- `services/starboard.py` は `discord` を import しない（将来の Web ダッシュボードと共有）。
+  `cogs/starboard.py` は Discord のイベント受信・権限判定・送信・Embed・コマンドだけを持つ。
+- `/starboard status` `enable` `disable` `channel [channel]` `threshold <count>`
+  `emoji <emoji>` `allow [channel]` `disallow [channel]` `list`（すべて `administrator`、
+  `.!` でも可）。確認 Button を使わないため永続 View は持たない。
+- 管理向けの返信は、スラッシュ実行では実行者だけに表示する（`ephemeral`）。`.!` 実行では
+  通常の返信になる。
+- `/starboard enable` は、転載先と Bot の権限（`メッセージを送信`・`埋め込みリンク`）を
+  確認してから ON にし、転載対象が無い・いま転載できないチャンネルがある場合は注意として
+  表示する。
+- Web ダッシュボードの設定画面は今回の範囲に含めていない（`services/starboard.py` は
+  Discord 非依存なので、追加するときは同じ関数を既存の `ADMINISTRATOR`・CSRF・監査ログの
+  規約に合わせて呼ぶ）。
+
 ---
 
 ## 10. ライセンス方針
@@ -848,6 +945,7 @@ AI に送るのは「ローカル判定で何も検知しなかった投稿」�
 
 | 日付 | 決定内容 |
 | --- | --- |
+| 2026-12-12 | **第 11 弾（スターボード `starboard`）を実装**。ギルドごとの明示 opt-in（既定 OFF）とし、OFF のギルドではリアクションを受けても DB に書かない。ON には転載先チャンネルを必須にした。転載対象は明示許可制（`/starboard allow`）とし、許可時・リアクション受信時・転載の実行直前の 3 回、対象が `@everyone` 閲覧可能な公開チャンネルかつ非 NSFW であることを検証して、非公開化・NSFW 化されたチャンネルからは転載しない。転載先自身は許可から自動で外し、無限ループを防ぐ。投稿者本人の自己スターと Bot のリアクションは数えず、スターは `starboard_stars` に 1 人 1 票で記録する（Bot 停止中に付いた分はリアクションから拾い直す）。絵文字（既定 ⭐）としきい値（1〜25・既定 3）をギルド単位で設定でき、転載は 1 メッセージ 1 件（メッセージ単位ロック＋「確保 → 送信 → 条件付き UPDATE で記録」、300 秒を過ぎた確保は取り直す）。raw イベントで再起動前のメッセージにも反応し、Embed には本文・画像・スター数・元メッセージへのジャンプ URL をまとめる。送信はすべて `AllowedMentions.none()`（AST テストで強制）。設定は `administrator` 限定で `updated_by` / `updated_at` を記録し、監査ログが ON なら `settings_update` / `starboard_admin_action` も残す。`services/starboard.py`（Discord 非依存）と `cogs/starboard.py`（`/starboard` ハイブリッドコマンド）に分離。スキーマ v16（`starboard_config` / `starboard_channels` / `starboard_stars` / `starboard_entries`） |
 | 2026-12-12 | **第 10 弾（スティッキーメッセージ `sticky`）を実装**。ギルドごとの明示 opt-in（既定 OFF）とし、OFF のギルドではメッセージを受けてもタイマーを立てず DB にも書かない。新着のたびに即座に貼り直さないようデバウンス 1〜60 秒（既定 5）と再投稿間隔の下限 10〜3600 秒（既定 20）を設け、チャンネルごとのロック・タスク管理で二重投稿と Bot 自身の投稿による再帰を防ぐ。最新メッセージが現在のスティッキーなら再投稿せず、古い 1 件の削除（`NotFound` / `Forbidden` を個別に処理）→ 送信 → `last_message_id` の compare-and-set の順で記録して、再起動後も重複を残さない。チャンネル削除や送信・管理権限の喪失を検知したら、そのチャンネルのスティッキーを自動で一時停止（削除時は登録解除）し、`paused_reason`・警告ログ・監査記録を残して再試行ループを止める（`/sticky resume` は権限を再確認してから再開）。設定・登録・削除・一時停止は `administrator` 限定で `updated_by` / `updated_at` を記録し、監査ログが ON なら `settings_update` / `sticky_admin_action` も残す。送信はすべて `AllowedMentions.none()`（AST テストで強制）。`services/sticky.py`（Discord 非依存）と `cogs/sticky.py`（`/sticky` ハイブリッドコマンド）に分離。スキーマ v14〜15（`sticky_config` / `sticky_messages`・v15 で送信時の本文 `pending_content`） |
 | 2026-12-12 | **`.env` の自動補完（`/update` 時と起動時）を実装（PR #11）**。`services/update.sync_env_from_example()` が `.env.example` と `.env` を比較し、`.env` に無いキーだけを既定値と直前の説明コメントごと追記する。既存キー（`KEY=` の空値も含む）の値・行は変更せず、`.env.example` から消えたキーも削除しない。差分が無ければ書き換えず、`.env` が無いときは自動作成せずスキップする。`export KEY=...`・`KEY = value`・値の `=` / `#` / クォート / スペース・複数行クォートを壊さずキーだけを判定し、同一ディレクトリの一時ファイル → `0o600` → `os.replace()` で原子的に置換する（シンボリックリンクは実体を更新）。Embeds・ログには追加したキー名だけを出し、値は出さない。起動時は `load_settings()` の前に実行し、失敗しても起動は止めない |
 | 2026-12-11 | **第 9 弾（レベル・XP `levels`）を実装（PR #8）**。ギルドごとの明示 opt-in（既定 OFF。設定されるまでメッセージを受けてもバッファ・DB のどちらにも書かない）とし、設定はすべて `administrator` 限定で `updated_by` / `updated_at` を記録（詳細監査ログが ON なら `settings_update` も記録）。Bot・Webhook・システムメッセージと Bot コマンドは XP 対象外、クールダウン 5〜3600 秒（既定 60）・除外チャンネル（スレッドは親に従う）でファームを防ぐ。メッセージごとにコミットせずメモリバッファへ加算し、20 秒ごとと `cog_unload()` で 1 トランザクションにまとめて書き込む（`/rank`・`/leaderboard` は未確定分も合算）。報酬ロールは登録時と付与のたびに `services/role_validation.py` で危険権限・チャンネル上書き・Bot 階層・`managed`/`@everyone`・予約ロールを再検証し、不適格ならスキップして警告と監査記録を残す。XP 関数は `25L²+75L`（最大 Lv1000）、送信は `AllowedMentions` を明示。`services/levels.py`（Discord 非依存）と `cogs/levels.py`（`/rank` `/leaderboard`・管理者向け `/levels`）に分離。スキーマ v13（`level_config` / `level_users` / `level_rewards`） |

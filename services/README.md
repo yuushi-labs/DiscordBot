@@ -2,7 +2,7 @@
 
 **Discord 側の Cog と、将来の Web ダッシュボード（`web/`）の両方から使う共通ロジックを置く場所です。**
 
-> 第 1 弾・第 2 弾・第 3 弾（UX 改良と Web ダッシュボード）・第 4 弾（口コミ改善の追加対応）・第 5 弾（自己再起動 / 一般コマンドの ephemeral 設定）・第 6 弾（サーバーサイドセッション / ダッシュボード改善）・第 7 弾（Jev AI モデレーション）・第 8 弾（詳細監査ログ）・第 9 弾（レベル・XP）・第 10 弾（スティッキーメッセージ `sticky`）の実装に合わせて更新済み（スキーマ v15・35 テーブル）。サービスを追加・変更・削除したら、**同一コミット / PR 内で**このファイルを更新してください（[`../AGENTS.md`](../AGENTS.md) 第 1 章・第 2 章）。
+> 第 1 弾・第 2 弾・第 3 弾（UX 改良と Web ダッシュボード）・第 4 弾（口コミ改善の追加対応）・第 5 弾（自己再起動 / 一般コマンドの ephemeral 設定）・第 6 弾（サーバーサイドセッション / ダッシュボード改善）・第 7 弾（Jev AI モデレーション）・第 8 弾（詳細監査ログ）・第 9 弾（レベル・XP）・第 10 弾（スティッキーメッセージ `sticky`）・第 11 弾（スターボード `starboard`）の実装に合わせて更新済み（スキーマ v16・39 テーブル）。サービスを追加・変更・削除したら、**同一コミット / PR 内で**このファイルを更新してください（[`../AGENTS.md`](../AGENTS.md) 第 1 章・第 2 章）。
 
 ## この層に置くもの
 
@@ -45,6 +45,7 @@
 | `services/logging.py` | 詳細監査ログの設定（ギルド単位の opt-in 既定 OFF・送信先・除外チャンネル・本文記録・保持日数）と、イベントの保存・保持期限のクリーンアップ。監査ログの実行者特定は厳密一致のみ | `audit_log_config` / `audit_log_events` | `cogs/logging.py` / `cogs/levels.py`（報酬スキップの記録） / Web（予定） | 保存可否・本文の扱い・保持日数は書き込みトランザクション内の最新設定で判断。本文は `record_content` が ON のときだけ保存。記録時に同じトランザクションで期限切れを削除 |
 | `services/levels.py` | レベル・XP の設定（opt-in 既定 OFF・クールダウン・除外 CH・通知・XP 範囲）、XP とレベルの計算、加算バッファと一括フラッシュ、ランキング、報酬ロール | `level_config` / `level_users` / `level_rewards` | `cogs/levels.py` / Web（予定） | Discord 非依存。メッセージごとにコミットせず `XPBuffer` に溜め、フラッシュ時はトランザクション内の最新設定で OFF のギルドを除外。失敗時はバッファへ戻す |
 | `services/sticky.py` | スティッキーメッセージ（チャンネル下部に残る固定メッセージ）の設定（opt-in 既定 OFF・デバウンス・再投稿間隔の下限）、チャンネルごとの登録・削除・一時停止、再投稿の判定（最新メッセージが自分か・間隔の残り）、投稿 ID の compare-and-set | `sticky_config` / `sticky_messages` | `cogs/sticky.py` / Web（予定） | Discord 非依存。送信・削除は Cog 側。`record_post()` は読んだ時点の `last_message_id` が一致したときだけ記録する（`expected_created_at` を渡したときは登録の世代 `created_at` も照合。Cog は毎回渡す）。世代が違う場合は作り直された登録なので記録せず、呼び出し側が自分が貼った 1 件を取り消す。`remove_sticky()` も `expected_created_at` を渡したときだけ世代を照合する（Cog は確認画面の世代を渡す）。`set_paused()` は自動停止の理由（`paused_reason`）を残し、再開で消す |
+| `services/starboard.py` | スターボード（リアクションを集めたメッセージの転載）の設定（opt-in 既定 OFF・転載先・絵文字・しきい値）、転載対象の明示許可、スターの記録（1 人 1 票・自己スターと Bot の除外）、転載の確保 → 記録（二重投稿の防止） | `starboard_config` / `starboard_channels` / `starboard_stars` / `starboard_entries` | `cogs/starboard.py` / Web（予定） | Discord 非依存。公開・非 NSFW の判定は Cog が `channel_problem()` に真偽値を渡して行う。`claim_post()` は未登録なら「送信中」の行を作り、`CLAIM_STALE_SECONDS` を過ぎた送信中は取り直す。`complete_post()` は `board_message_id IS NULL` のときだけ記録する（二重転載を防ぐ） |
 | `services/heat.py` | Heat の加算・減衰・段階決定・プリセットしきい値 | `heat_state` | `cogs/antiraid.py` / Web | `Stage`（`none`〜`ban`） |
 | `services/antispam.py` | メッセージ 1 件のスパムシグナル（招待・リンク・メンション・絵文字・連投・類似文）— 純粋関数 | なし | `cogs/antiraid.py` / Web | Discord 非依存 |
 | `services/raid.py` | 参加急増（レイド）判定・JoinGate 条件判定 — 純粋関数 | なし | `cogs/antiraid.py` / Web | Discord 非依存 |
@@ -90,6 +91,10 @@
 | `level_pending_rewards` | `services/levels.py` | 付与待ちの報酬ロール（ギルド＋ユーザー＋レベル。付与・断念で削除、試行回数を持つ） |
 | `sticky_config` | `services/sticky.py` | ギルドごとのスティッキー設定（ON/OFF・デバウンス・再投稿間隔の下限・最終変更者） |
 | `sticky_messages` | `services/sticky.py` | チャンネルごとの固定メッセージ（本文・一時停止と理由 `paused_reason`・送信中の印 `pending_since` と送信した本文 `pending_content`・貼ってあるメッセージ ID・投稿回数・作成/更新者） |
+| `starboard_config` | `services/starboard.py` | ギルドごとのスターボード設定（ON/OFF・転載先チャンネル・絵文字・しきい値・最終変更者） |
+| `starboard_channels` | `services/starboard.py` | 転載対象として明示許可されたチャンネル（ギルド＋チャンネルが主キー。許可した人・時刻） |
+| `starboard_stars` | `services/starboard.py` | 誰がどのメッセージに付けたスターか（ギルド＋メッセージ＋ユーザー＋絵文字が主キー。1 人 1 票） |
+| `starboard_entries` | `services/starboard.py` | 1 メッセージの転載記録（ギルド＋メッセージが主キー。転載先と転載メッセージ ID・スター数。`board_message_id` が NULL の間は送信中） |
 | `punishments` | `services/moderation.py` | 警告・処罰履歴（`message_id` で確認メッセージと紐づけ） |
 | `detections` | `services/detections.py` | 荒らし検知ログ・誤検知解除（`released_at` / `released_by`） |
 | `setup_sessions` | `services/setup_sessions.py` | `/setup` ウィザードの進行状態 |
@@ -220,6 +225,37 @@
 
 - 公開定数: `MAX_LEVEL=1000` / `MIN_COOLDOWN_SECONDS=5` / `MAX_COOLDOWN_SECONDS=3600` / `DEFAULT_COOLDOWN_SECONDS=60` / `DEFAULT_XP_MIN=15` / `DEFAULT_XP_MAX=25` / `MAX_EXCLUDED_CHANNELS=50` / `FLUSH_INTERVAL_SECONDS=20` / `LEADERBOARD_PAGE_SIZE=10` / `MAX_XP_AMOUNT=1,000,000`（管理者入力の上限） / `MAX_STORED_XP=1,000,000,000`（累計の保存上限） / `MAX_REWARD_ATTEMPTS=5`（報酬付与の再試行上限）。
 - `discord` を import しない。報酬ロールの付与可否は `services/role_validation.reward_role_problem()` にサーバーのスナップショット（辞書）を渡して判定する。
+
+## services/starboard.py — スターボード
+
+- **機能概要**: リアクション（既定 `⭐`）を集めたメッセージを、ギルドごとに指定した転載先チャンネルへ紹介するスターボードの設定・転載対象の許可・スター集計・転載記録。ギルドごとの明示 opt-in（既定 OFF）で、設定されていないギルドはリアクションを受けても 1 行も書かない。
+- **利用元**: `cogs/starboard.py` / Web（今後）。
+- **扱うテーブル**: `starboard_config` / `starboard_channels` / `starboard_stars` / `starboard_entries`。
+- **既定**: OFF・絵文字 `⭐`・しきい値 3 個・転載対象の許可なし。ON には転載先（`board_channel_id`）が必要（無いまま ON にすると `ValueError`）。
+- **安全側の考え方**: 転載対象は明示許可制で、転載先自身は許可から自動で外す。公開・非 NSFW かどうかの Discord 側の判定は Cog が行い、`channel_problem()` には真偽値だけを渡す（`discord` 非依存を保つ）。自己スター・Bot・不明な相手は `qualifies_reactor()` で数えない。
+
+### 公開関数
+
+| 関数 | 説明 | 主な引数 / 戻り値 |
+| --- | --- | --- |
+| `validate_threshold(value)` / `validate_channel_id(value)` | しきい値（1〜25 の整数）・チャンネル ID の検証 — 純粋関数 | → `int`（不正は `ValueError`） |
+| `normalize_emoji(value)` / `emoji_key(value)` / `matches_emoji(configured, reaction)` | 絵文字の正規化（`<:name:id>` → `name:id`。空白・改行・長すぎる値は拒否）とリアクションとの比較 — 純粋関数 | → `str` / `bool` |
+| `channel_problem(*, is_text, nsfw, everyone_can_view)` / `is_safe_target(...)` | 転載元にしてよいチャンネルかの判定（テキスト・非 NSFW・`@everyone` が閲覧可能）— 純粋関数 | → `str \| None` / `bool` |
+| `qualifies_reactor(*, reactor_id, reactor_is_bot, author_id, bot_id)` | そのリアクションを数えてよいか（自己スター・Bot・不明は不可）— 純粋関数 | → `bool` |
+| `clip_content(value, *, limit)` / `image_urls(attachments, *, limit)` | 転載する本文の長さ制限（既定 1,500 文字）と、添付から画像 URL だけを取り出す — 純粋関数 | → `str` / `list[str]` |
+| `describe_change(key, values)` | 設定変更の 1 行日本語（結果表示・監査記録用） | → `str` |
+| `get_config(db, guild_id)` / `has_config(db, guild_id)` | 設定の取得（未保存なら既定値、DB へは書かない） | → `StarboardConfig` / `bool` |
+| `save_config(db, guild_id, *, updated_by, **fields)` | 部分更新（upsert）。未知キー・範囲外・真偽値でない `enabled`・転載先なしの ON は `ValueError`。転載先に指定したチャンネルは同じトランザクションで許可から外す。戻り値は（新設定, `{キー: {old, new}}`） | → `tuple[StarboardConfig, dict]` |
+| `touch_config(db, guild_id, *, updated_by)` | 許可・解除などの管理操作で `updated_by` / `updated_at` を更新（行が無ければ OFF で作る） | → `None` |
+| `list_allowed` / `is_allowed` / `allow_channel` / `disallow_channel` | 転載対象の一覧・判定・許可（転載先自身と上限 `MAX_ALLOWED_CHANNELS` は拒否）・解除 | → `list[int]` / `bool` |
+| `add_star` / `add_stars` / `remove_star` / `count_stars` / `clear_stars` | スターの記録（同じ人の付け直しは増えない）・まとめて記録（照合時の拾い直し）・取り消し・集計・一括削除（絵文字単位も可） | → `bool` / `None` / `int` |
+| `get_entry` / `list_entries` / `count_entries` / `delete_entry` | 転載記録の取得・一覧（新しい順）・件数・削除 | → `StarboardEntry \| None` / `list[StarboardEntry]` / `int` / `bool` |
+| `claim_post(db, guild_id, *, source_message_id, source_channel_id, author_id, star_count, now)` | 送信前の確保。未登録なら「送信中」の行を作る。猶予（`CLAIM_STALE_SECONDS`＝300 秒）を過ぎた送信中は取り直す | → `bool` |
+| `complete_post(db, guild_id, source_message_id, *, board_message_id, board_channel_id, star_count)` | 送信できた転載 ID の記録（`board_message_id IS NULL` のときだけ） | → `bool` |
+| `release_claim(db, guild_id, source_message_id)` / `set_entry_star_count(...)` | 失敗した確保の取り消し（送信済みの行は消さない）/ 転載済みのスター数の更新 | → `bool` |
+
+- 公開定数: `DEFAULT_EMOJI="⭐"` / `DEFAULT_THRESHOLD=3` / `MIN_THRESHOLD=1` / `MAX_THRESHOLD=25` / `MAX_ALLOWED_CHANNELS=50` / `MAX_CONTENT_LENGTH=1500` / `MAX_IMAGES=4` / `CLAIM_STALE_SECONDS=300`。
+- `discord` を import しない。エスケープ（`escape_mentions` / `escape_markdown`）と Embed の組み立ては Cog 側で行う。
 
 ## services/heat.py — Heat 計算
 
