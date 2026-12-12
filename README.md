@@ -60,6 +60,7 @@ python main.py         # Bot と Web ダッシュボード（http://127.0.0.1:80
 ```
 
 - 開発用のテスト: `pip install -r requirements-dev.txt && python -m pytest -q`
+- `.env.example` に新しい項目が増えたときは、`python main.py` での起動時と `/update` のあとに**不足しているキーだけ**を `.env` へ自動追記します（既存の値は変更しません。追加されたのはキー名だけログ・Embed に表示）。Web ダッシュボードだけを単体起動する場合はこの処理は行わず、プロセスの環境変数を使います。
 - Lint / 整形: `python -m ruff check . && python -m ruff format --check .`
 - Web ダッシュボードだけを起動: `uvicorn web.app:create_app --factory --host 127.0.0.1 --port 8080`
 - スラッシュコマンドは `DEV_GUILD_ID` を設定した場合だけ起動時に即時同期します。設定しない新規環境では起動時に同期されないため、**Bot オーナーが初回に `.!sync` を実行**してコマンドを登録してください（以降の変更は `/sync` で同期）。

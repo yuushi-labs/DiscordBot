@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import re
 from typing import TYPE_CHECKING
@@ -32,6 +33,42 @@ def _extension_error_hint(error: commands.ExtensionError) -> str:
     if isinstance(error, commands.NoEntryPointError):
         return "Cog に `setup()` 関数がありません。実装を確認してください。"
     return "Cog の読み込み中にエラーが発生しました。詳しくは Bot のログを確認してください。"
+
+
+def _env_sync_field(embed: discord.Embed, result: update_service.EnvSyncResult, *, note: str = "") -> None:
+    """`.env` の自動補完の結果を、追加したキー名だけで 1 フィールドにする（値は絶対に出さない）。"""
+    if not result.ok:
+        field(
+            embed,
+            "`.env` の自動補完",
+            f"{result.summary}\n既存の設定は変更していません。必要なら `.env.example` を見て手で追加してください。",
+            inline=False,
+        )
+        return
+    if result.skipped:
+        # `.env` が無いときの作成案内など（何も追加しなかったが伝えるべきこと）。
+        field(embed, "`.env` の自動補完", result.summary, inline=False)
+        return
+    if result.added_keys:
+        keys = [f"`{name}`" for name in result.added_keys[:20]]
+        if len(result.added_keys) > 20:
+            keys.append(f"ほか {len(result.added_keys) - 20} 項目")
+        body = "既存の値は変更せず、不足していた項目だけを追加しました。\n" + "\n".join(keys)
+        if note:
+            body += f"\n{note}"
+        field(embed, "追加した .env 項目", body, inline=False)
+    if result.malformed_keys:
+        # 値は出さず、追加できなかったキー名だけを知らせる。
+        names = [f"`{name}`" for name in result.malformed_keys[:20]]
+        if len(result.malformed_keys) > 20:
+            names.append(f"ほか {len(result.malformed_keys) - 20} 項目")
+        field(
+            embed,
+            "`.env` に追加できなかった項目",
+            "`.env.example` の項目が自動追加できない形式です（値のクォートが閉じていない／環境変数名に使えない文字がある）。手で確認してください。\n"
+            + "\n".join(names),
+            inline=False,
+        )
 
 
 class Owner(commands.Cog):
@@ -159,8 +196,20 @@ class Owner(commands.Cog):
                 )
             )
             return
+        # 新しいバージョンで追加された設定項目を、既存の値を壊さず `.env` に補う。
+        # ファイル I/O（fsync）でイベントループを止めないよう、スレッドで実行する。
+        try:
+            env_sync = await asyncio.to_thread(update_service.sync_env_from_example)
+        except Exception:
+            # 補完の失敗で、依存の更新や再起動まで止めない。
+            logger.exception("`.env` の自動補完で予期しないエラーが発生しました")
+            env_sync = update_service.EnvSyncResult(
+                ok=False, summary="`.env` の自動補完で予期しないエラーが発生しました（既存の設定は変更していません）"
+            )
         if result.already_latest:
-            await ctx.send(embed=info_embed("すでに最新です", "`git pull --ff-only` で変更はありませんでした。"))
+            embed = info_embed("すでに最新です", "`git pull --ff-only` で変更はありませんでした。")
+            _env_sync_field(embed, env_sync, note="追加した項目は次回の起動から有効になります。")
+            await ctx.send(embed=embed)
             return
 
         embed = success_embed("最新のコードに更新しました", "依存関係を確認してから自動で再起動します。")
@@ -170,6 +219,7 @@ class Owner(commands.Cog):
             if len(result.changed_files) > 20:
                 files.append(f"ほか {len(result.changed_files) - 20} ファイル")
             field(embed, "変更されたファイル", "\n".join(files), inline=False)
+        _env_sync_field(embed, env_sync, note="追加した項目は再起動後に有効になります。")
         if result.requirements_changed:
             install = await update_service.install_requirements()
             field(embed, "依存パッケージ", install.summary, inline=False)
