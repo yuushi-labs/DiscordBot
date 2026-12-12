@@ -1082,9 +1082,18 @@ class RolePanel(commands.Cog):
                 mention_author=False,
             )
             return
+        # ロック待ちやメッセージ更新で 3 秒を超えても失敗しないよう、先に応答を保留する
+        # （プレフィックス実行では何もしない）。
+        await ctx.defer()
         # 再投稿（メッセージ ID の付け替え）と直列化する。ロックの後に読み直し、
-        # 投稿先が変わっていれば新しい場所の閲覧権限でもう一度確認する。
+        # 権限が変わっていればもう一度確認する。
         async with self._panel_lock(panel.guild_id, panel.short_id):
+            if not can_manage_roles(ctx.author):
+                await ctx.reply(
+                    embed=error_embed("変更できません", "「ロールの管理」権限がなくなったため実行できません。"),
+                    mention_author=False,
+                )
+                return
             current = await rolepanel_service.get_panel(self.bot.db, panel.message_id)
             if current is None:
                 await ctx.reply(
@@ -1214,7 +1223,22 @@ class RolePanel(commands.Cog):
         # 再投稿は「メッセージの付け替え」と「ボタンの取り付け」の間が一時的な状態になる。
         # その間に別の再投稿や設定変更（add/remove/edit）が割り込まないよう、パネル単位で直列化する。
         async with self._panel_lock(panel.guild_id, panel.short_id):
-            # ロックの後に読み直す（待っている間に別の操作が終わっているかもしれない）。
+            # ロックの後に読み直す（待っている間に権限・パネルが変わっているかもしれない）。
+            if not can_manage_roles(ctx.author):
+                await ctx.reply(
+                    embed=error_embed("投稿できません", "「ロールの管理」権限がなくなったため実行できません。"),
+                    mention_author=False,
+                )
+                return
+            if problem := channel_usable_problem(target, ctx.author):
+                await ctx.reply(embed=error_embed("投稿できません", problem), mention_author=False)
+                return
+            if problem := channel_usable_problem(target, guild.me):
+                await ctx.reply(
+                    embed=error_embed("投稿できません", f"Bot がこのチャンネルに投稿できません。\n{problem}"),
+                    mention_author=False,
+                )
+                return
             latest = await rolepanel_service.get_panel(self.bot.db, panel.message_id)
             if latest is None:
                 await ctx.reply(
@@ -1586,6 +1610,12 @@ class RolePanel(commands.Cog):
             mode: str | None = None,
             role_ids: list[int] | None = None,
         ) -> None:
+            # ロックを待っている間に権限を外されているかもしれないので、ここでも確認する。
+            if not can_manage_roles(interaction.user):
+                await _respond_ephemeral(
+                    interaction, error_embed("保存できません", "「ロールの管理」権限がなくなったため実行できません。")
+                )
+                return
             current = state["panel"]
             fresh = await rolepanel_service.get_panel(self.bot.db, current.message_id)
             if fresh is None:

@@ -931,3 +931,24 @@ async def test_delete_keeps_message_when_database_delete_fails(bot):
 
     assert panel.message_id not in channel.partials  # メッセージ削除の API を呼んでいない
     assert "既に削除されています" in interaction.edit_original_response.await_args.kwargs["embed"].description
+
+
+async def test_add_defers_before_waiting_and_rechecks_manage_roles(bot):
+    """add/remove はロック待ちの前に defer し、ロックの後で権限を再確認する。"""
+    cog: RolePanel = bot.get_cog("RolePanel")
+    channel = _channel()
+    guild = _guild([_role(50001)], channels=[channel])
+    author = _member()
+    panel = await _make_panel(bot)
+
+    ctx = _ctx(guild=guild, channel=channel, author=author)
+    await cog.add.callback(cog, ctx, str(panel.short_id), "<@&50001>", None)
+
+    ctx.defer.assert_awaited()
+    stored = await rolepanel.get_panel(bot.db, panel.message_id)
+    assert stored is not None and 50001 in stored.role_ids
+
+    # 権限を外された状態では保存しない（ロック取得後の再確認）。
+    ctx2 = _ctx(guild=guild, channel=channel, author=_member(manage_roles=False))
+    await cog.add.callback(cog, ctx2, str(panel.short_id), "<@&50001>", None)
+    assert "「ロールの管理」権限がなくなった" in ctx2.reply.await_args.kwargs["embed"].description
