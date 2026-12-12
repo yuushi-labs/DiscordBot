@@ -89,7 +89,7 @@ WEIGHT_LABELS = {
     "mass_mention": "大量メンション",
     "similar": "類似文の連投",
     "rapid": "連投",
-    "emoji": "絵文字・スタンプの過多",
+    "emoji": "絵文字の過多（スタンプは数えません）",
     "link": "通常リンク",
 }
 
@@ -215,6 +215,17 @@ def build_invite_url(client_id: str, guild_id: int | None = None) -> str | None:
         params["guild_id"] = str(guild_id)
         params["disable_guild_select"] = "true"
     return "https://discord.com/oauth2/authorize?" + urlencode(params)
+
+
+def _extra_role_options(ids: list[int], roles: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """選択肢に出ない保存済みロール ID を、選択状態のまま残すための一覧を作る。
+
+    既定ロール（@everyone）は新しい選択肢には出さないが、保存済みなら表示して残す
+    （見えなくして、無関係な保存で黙って消さない）。名前はスナップショットにあれば使う。
+    """
+    selectable = {str(role.get("id")) for role in roles if not role.get("is_default")}
+    names = {str(role.get("id")): role.get("name") for role in roles}
+    return [{"id": role_id, "name": names.get(str(role_id))} for role_id in ids if str(role_id) not in selectable]
 
 
 async def _json_body(request: Request) -> dict[str, Any]:
@@ -964,7 +975,8 @@ def create_app(
             guild_id = _to_int(guild.get("id"))
             if guild_id is None:
                 continue
-            summary = await analytics.summary(database, guild_id, days=7)
+            # 概要は要約だけを出すので、統計画面の全項目は集計しない（サーバーごとに重い）。
+            counts = await analytics.overview_counts(database, guild_id, days=7)
             snapshot = bot_bridge.find_guild(guild_id) or {}
             name = snapshot.get("name") or guild.get("name") or "名称不明のサーバー"
             cards.append(
@@ -974,13 +986,9 @@ def create_app(
                     "icon_url": guild_icon_url(guild_id, guild.get("icon")),
                     "initial": str(name)[:1],
                     "bot_present": bool(snapshot),
-                    "detections": summary["detections_total"],
-                    "released": summary["detections_released"],
-                    "punishments": sum(item["total"] for item in summary["punishments"]),
-                    "tickets_open": summary["tickets"]["open"],
-                    "tickets_closed": summary["tickets"]["closed"],
-                    "giveaways_active": summary["usage"]["giveaways_active"],
-                    "commands": summary["commands"]["totals"],
+                    "detections": counts["detections"],
+                    "punishments": counts["punishments"],
+                    "tickets_open": counts["tickets_open"],
                     "members": snapshot.get("member_count"),
                     "invite_url": None if snapshot else build_invite_url(web_settings.client_id, guild_id),
                 }
@@ -1129,10 +1137,9 @@ def create_app(
             database, cycle=ai_moderation.cycle_key(reset_day=ai_config.cycle_reset_day), config=ai_config
         )
         roles = snapshot.get("roles") or []
-        # 保存済みなのに一覧に無いロール（削除済み・スナップショット未取得）も、選んだまま残す。
-        known_role_ids = {str(role.get("id")) for role in roles}
-        extra_admin_ids = [role_id for role_id in current.admin_role_ids if str(role_id) not in known_role_ids]
-        extra_exempt_ids = [role_id for role_id in current.exempt_role_ids if str(role_id) not in known_role_ids]
+        # 保存済みなのに一覧に無いロール（既定ロール・削除済み・未取得）も、選んだまま残す。
+        extra_admin_roles = _extra_role_options(current.admin_role_ids, roles)
+        extra_exempt_roles = _extra_role_options(current.exempt_role_ids, roles)
         return render(
             request,
             "settings.html",
@@ -1145,8 +1152,8 @@ def create_app(
             weight_labels=WEIGHT_LABELS,
             channels=snapshot.get("channels") or [],
             roles=roles,
-            extra_admin_ids=extra_admin_ids,
-            extra_exempt_ids=extra_exempt_ids,
+            extra_admin_roles=extra_admin_roles,
+            extra_exempt_roles=extra_exempt_roles,
             ai_usage=ai_usage,
             ai_available=ai_config.enabled,
             extra_excluded_ids=[
@@ -1216,6 +1223,13 @@ def create_app(
         check_csrf(request, session, payload)
         database = db(request)
         current = await guild_settings.get_settings(database, guild_id)
+        # 並び順だけが違うロール送信は「変更なし」として捨てる（書き込みもしない）。
+        # 権限のない利用者が、同時に入った管理者の変更を古い並びで上書きしないようにする。
+        for key in ("admin_role_ids", "exempt_role_ids"):
+            if key in payload and role_validation.ids_equal(
+                _require_int_list(payload.get(key), field_name="ロール"), getattr(current, key)
+            ):
+                payload.pop(key)
         # ドライラン OFF（隔離の実発動）を含め、付与系の設定はここで認可する。
         # 保存トランザクション内でも同じ状態で再確認する（下の dry_run_disable_authorized）。
         can_assign = role_validation.can_assign_role_hierarchy(guild, dev=session.dev)
@@ -1291,9 +1305,8 @@ def create_app(
         current = await welcome.get_settings(database, guild_id)
         snapshot = bot_bridge.find_guild(guild_id) or {}
         roles = snapshot.get("roles") or []
-        # 保存済みなのに一覧に無いロール（削除済み・スナップショット未取得）も、選んだまま残す。
-        known_role_ids = {str(role.get("id")) for role in roles}
-        extra_auto_ids = [role_id for role_id in current.auto_role_ids if str(role_id) not in known_role_ids]
+        # 保存済みなのに一覧に無いロール（既定ロール・削除済み・未取得）も、選んだまま残す。
+        extra_auto_roles = _extra_role_options(current.auto_role_ids, roles)
         return render(
             request,
             "welcome.html",
@@ -1303,7 +1316,7 @@ def create_app(
             settings=current,
             channels=snapshot.get("channels") or [],
             roles=roles,
-            extra_auto_ids=extra_auto_ids,
+            extra_auto_roles=extra_auto_roles,
             saved=request.query_params.get("saved"),
             error=request.query_params.get("error"),
         )
@@ -1337,6 +1350,9 @@ def create_app(
                 fields["auto_role_ids"] = _require_int_list(payload.get("auto_role_ids"), field_name="自動付与ロール")
             fields["enabled"] = form.get("enabled") in ("1", "true", "on", "yes")
             current = await welcome.get_settings(database, guild_id)
+            # 並び順だけが違う送信は「変更なし」として捨てる（同時に入った変更を上書きしない）。
+            if "auto_role_ids" in fields and role_validation.ids_equal(fields["auto_role_ids"], current.auto_role_ids):
+                fields.pop("auto_role_ids")
             role_validation.validate_welcome_fields(bot_bridge.find_guild(guild_id), fields, current=current)
             auto_roles = fields.get("auto_role_ids", current.auto_role_ids)
             auto_roles_changed = not role_validation.ids_equal(auto_roles, current.auto_role_ids)
@@ -1446,7 +1462,7 @@ def create_app(
             active="logs",
             detections=detections,
             punishments=punishments,
-            tickets=await analytics.ticket_summary(database, guild_id),
+            tickets=await analytics.ticket_summary(database, guild_id, include_staff=False),
             usage=await analytics.usage_summary(database, guild_id),
             audit=audit,
             channels=snapshot.get("channels") or [],
@@ -1700,6 +1716,9 @@ def create_app(
                 fields["auto_role_ids"] = _require_int_list(payload.get("auto_role_ids"), field_name="自動付与ロール")
             if "enabled" in payload:
                 fields["enabled"] = welcome.strict_bool(payload["enabled"], field_name="enabled")
+            # 並び順だけが違う送信は「変更なし」として捨てる（同時に入った変更を上書きしない）。
+            if "auto_role_ids" in fields and role_validation.ids_equal(fields["auto_role_ids"], current.auto_role_ids):
+                fields.pop("auto_role_ids")
             auto_roles = fields.get("auto_role_ids", current.auto_role_ids)
             auto_roles_changed = not role_validation.ids_equal(auto_roles, current.auto_role_ids)
             enabling = bool(fields.get("enabled", current.enabled)) and not current.enabled

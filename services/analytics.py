@@ -78,8 +78,12 @@ async def detection_rules(db: Database, guild_id: int, *, days: int = 30) -> lis
     return [{"rule": str(row["rule"]), "total": int(row["total"])} for row in rows]
 
 
-async def ticket_summary(db: Database, guild_id: int) -> dict[str, Any]:
-    """チケットの状態と担当者別の件数。"""
+async def ticket_summary(db: Database, guild_id: int, *, include_staff: bool = True) -> dict[str, Any]:
+    """チケットの状態と担当者別の件数。
+
+    `include_staff=False` は担当者別の集計を行わない（担当者別は統計画面だけが使うため、
+    ログ画面で余計な GROUP BY を走らせない）。`by_staff` は空のまま返す。
+    """
     cursor = await db.conn.execute(
         """
         SELECT status, COUNT(*) AS total
@@ -90,18 +94,20 @@ async def ticket_summary(db: Database, guild_id: int) -> dict[str, Any]:
     rows = await cursor.fetchall()
     await cursor.close()
     counts = {str(row["status"]): int(row["total"]) for row in rows}
-    cursor = await db.conn.execute(
-        """
-        SELECT claimed_by, COUNT(*) AS total
-        FROM tickets
-        WHERE guild_id = ? AND claimed_by IS NOT NULL
-        GROUP BY claimed_by
-        ORDER BY total DESC
-        """,
-        (int(guild_id),),
-    )
-    staff_rows = await cursor.fetchall()
-    await cursor.close()
+    staff_rows: list[Any] = []
+    if include_staff:
+        cursor = await db.conn.execute(
+            """
+            SELECT claimed_by, COUNT(*) AS total
+            FROM tickets
+            WHERE guild_id = ? AND claimed_by IS NOT NULL
+            GROUP BY claimed_by
+            ORDER BY total DESC
+            """,
+            (int(guild_id),),
+        )
+        staff_rows = await cursor.fetchall()
+        await cursor.close()
     cursor = await db.conn.execute(
         "SELECT COUNT(*) AS total FROM tickets WHERE guild_id = ? AND status = 'open' AND claimed_by IS NULL",
         (int(guild_id),),
@@ -176,4 +182,34 @@ async def summary(db: Database, guild_id: int, *, days: int = 30) -> dict[str, A
             "top": await command_stats.top_commands(db, guild_id, days=days),
             "totals": await command_stats.totals(db, guild_id, days=days),
         },
+    }
+
+
+async def overview_counts(db: Database, guild_id: int, *, days: int = 7) -> dict[str, int]:
+    """概要カード用の最小限の集計（検知・処罰・対応中チケットだけ）。
+
+    統計画面は `summary()` で全部を集計するが、概要は各サーバー分を並べるため、
+    表示しない項目（日別の推移・ルール別・利用状況・コマンド）は数えない。
+    """
+
+    async def scalar(query: str, params: tuple[Any, ...]) -> int:
+        cursor = await db.conn.execute(query, params)
+        row = await cursor.fetchone()
+        await cursor.close()
+        return int(row[0]) if row and row[0] is not None else 0
+
+    window = _window(days)
+    return {
+        "detections": await scalar(
+            "SELECT COUNT(*) FROM detections WHERE guild_id = ? AND substr(created_at, 1, 10) >= date('now', ?)",
+            (int(guild_id), window),
+        ),
+        "punishments": await scalar(
+            "SELECT COUNT(*) FROM punishments WHERE guild_id = ? AND substr(created_at, 1, 10) >= date('now', ?)",
+            (int(guild_id), window),
+        ),
+        "tickets_open": await scalar(
+            "SELECT COUNT(*) FROM tickets WHERE guild_id = ? AND status = 'open'",
+            (int(guild_id),),
+        ),
     }

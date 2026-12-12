@@ -1,17 +1,18 @@
 {# ロール ID の入力欄（共通部品）。
    ロール一覧が取れるときは複数選択、取れないときだけ ID のカンマ区切り入力にする。
    複数選択では、未選択（空）も送れるよう hidden を先に置き、保存側で文字列／配列の両方を受ける。
-   呼び出し側で name / label / hint / current_ids / extra_ids を渡す。 #}
+   同名のロールを見分けられるよう、選択肢には名前と ID を並べて出す。
+   呼び出し側で name / label / hint / current_ids / extra_roles を渡す。 #}
 <label class="field">
   <span>{{ label }}</span>
   {% if roles %}
   <input type="hidden" name="{{ name }}" value="" />
   <select name="{{ name }}" multiple size="{{ size|default(6) }}">
     {% for role in roles if not role.get('is_default') %}
-    <option value="{{ role.id }}" {{ 'selected' if role.id|string in current_ids|map('string')|list }}>{{ role.name }}</option>
+    <option value="{{ role.id }}" {{ 'selected' if role.id|string in current_ids|map('string')|list }}>{{ role.name }}（ID {{ role.id }}）</option>
     {% endfor %}
-    {% for role_id in extra_ids %}
-    <option value="{{ role_id }}" selected>ID {{ role_id }}（一覧にないロール）</option>
+    {% for role in extra_roles %}
+    <option value="{{ role.id }}" selected>{% if role.name %}{{ role.name }}（ID {{ role.id }}・保存済み）{% else %}ID {{ role.id }}（一覧にないロール）{% endif %}</option>
     {% endfor %}
   </select>
   <span class="hint">Ctrl / ⌘ を押しながら複数選べます。{{ hint }}</span>

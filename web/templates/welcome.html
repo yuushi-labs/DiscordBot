@@ -61,7 +61,7 @@
 
     <section class="card">
       <h2>自動付与ロール</h2>
-      {% with name='auto_role_ids', label='入室時に付けるロール', hint='入室した人全員に付きます。', current_ids=settings.auto_role_ids, extra_ids=extra_auto_ids, size=5 %}
+      {% with name='auto_role_ids', label='入室時に付けるロール', hint='入室した人全員に付きます。', current_ids=settings.auto_role_ids, extra_roles=extra_auto_roles, size=5 %}
       {% include "_role_multiselect.html" %}
       {% endwith %}
       <p class="alert alert-warn small">Bot のロールが対象ロールより下にあると付与に失敗します。サーバー設定 → ロール で Bot を上へ移動してください。</p>

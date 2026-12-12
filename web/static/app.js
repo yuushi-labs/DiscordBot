@@ -274,3 +274,25 @@
     });
   });
 })();
+
+// 折りたたんだ「詳細設定」の中に不正な入力があると、ブラウザは送信を止めるが、
+// 閉じたままではどこを直せばよいか見えない。エラーになった入力を含む <details> を開く。
+(function () {
+  "use strict";
+
+  document.querySelectorAll("form").forEach(function (form) {
+    form.addEventListener(
+      "invalid",
+      function (event) {
+        var node = event.target;
+        while (node && node !== form) {
+          if (node.tagName === "DETAILS") {
+            node.open = true;
+          }
+          node = node.parentElement;
+        }
+      },
+      true
+    );
+  });
+})();

@@ -78,18 +78,18 @@
         {% if roles %}
         <select name="quarantine_role_id">
           <option value="">未設定（タイムアウトのみ）</option>
-          {% for role in roles if not role.get('is_default') %}
-          <option value="{{ role.id }}" {{ 'selected' if settings.quarantine_role_id|string == role.id|string }}>{{ role.name }}</option>
+          {% for role in roles %}
+          <option value="{{ role.id }}" {{ 'selected' if settings.quarantine_role_id|string == role.id|string }}>{{ role.name }}（ID {{ role.id }}）</option>
           {% endfor %}
         </select>
         {% else %}
         <input type="text" inputmode="numeric" name="quarantine_role_id" value="{{ settings.quarantine_role_id or '' }}" />
         {% endif %}
       </label>
-      {% with name='admin_role_ids', label='管理者・モデレーターロール', hint='このロールを持つ人はモデレーション操作と誤検知解除ができます。', current_ids=settings.admin_role_ids, extra_ids=extra_admin_ids %}
+      {% with name='admin_role_ids', label='管理者・モデレーターロール', hint='このロールを持つ人はモデレーション操作と誤検知解除ができます。', current_ids=settings.admin_role_ids, extra_roles=extra_admin_roles %}
       {% include "_role_multiselect.html" %}
       {% endwith %}
-      {% with name='exempt_role_ids', label='除外ロール', hint='このロールを持つ人は荒らし検知の対象外になります。', current_ids=settings.exempt_role_ids, extra_ids=extra_exempt_ids %}
+      {% with name='exempt_role_ids', label='除外ロール', hint='このロールを持つ人は荒らし検知の対象外になります。', current_ids=settings.exempt_role_ids, extra_roles=extra_exempt_roles %}
       {% include "_role_multiselect.html" %}
       {% endwith %}
     </div>

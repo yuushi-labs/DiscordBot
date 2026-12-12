@@ -18,7 +18,10 @@
   <div class="stat"><span class="stat-value">{{ data.detections_released }}</span><span class="stat-label">誤検知解除</span></div>
   <div class="stat"><span class="stat-value">{{ data.tickets.open }}</span><span class="stat-label">対応中チケット</span></div>
   <div class="stat"><span class="stat-value">{{ data.tickets.closed }}</span><span class="stat-label">終了チケット</span></div>
-  <div class="stat"><span class="stat-value">{{ data.commands.totals.success + data.commands.totals.failure }}</span><span class="stat-label">コマンド実行</span></div>
+  <div class="stat">
+    <span class="stat-value">{{ data.commands.totals.success + data.commands.totals.failure }}</span>
+    <span class="stat-label">コマンド実行（成功 {{ data.commands.totals.success }} / 失敗 {{ data.commands.totals.failure }}）</span>
+  </div>
   <div class="stat">
     <span class="stat-value">{{ data.status.latency_ms if data.status.latency_ms is not none else '—' }}</span>
     <span class="stat-label">レイテンシ (ms)</span>
