@@ -29,9 +29,11 @@ from cogs.ui import (
     error_embed,
     field,
     info_embed,
+    parse_toggle_state,
     personal_reply,
     snapshot_payload,
     success_embed,
+    toggle_state_choices,
     warning_embed,
 )
 from services import backup as backup_service
@@ -672,7 +674,8 @@ class Backup(commands.Cog):
                 embed=error_embed(
                     "サブコマンドが正しくありません",
                     f"`{_safe_text(ctx.subcommand_passed)}` は見つかりません。"
-                    "`on`・`off`・`interval`・`status` のいずれかを指定してください。",
+                    "`toggle`・`interval`・`status` のいずれかを指定してください。"
+                    "（スラッシュは `/backup auto toggle` など）",
                 ),
             )
             return
@@ -711,19 +714,49 @@ class Backup(commands.Cog):
         field(
             embed,
             "設定",
-            "`/backup auto on`・`/backup auto off`・`/backup auto interval <時間>`",
+            "`/backup auto toggle`（省略で反転）・`/backup auto toggle state:on|off`・`/backup auto interval <時間>`",
             inline=False,
         )
         field(embed, "対象外", backup_service.OUT_OF_SCOPE_TEXT, inline=False)
         await personal_reply(ctx, embed=embed)
 
-    @auto_group.command(name="on", description="定期自動保存を ON にします（間隔の既定は24時間）。")
+    @auto_group.command(
+        name="toggle",
+        description="定期自動保存の ON/OFF を切り替えます（state を省略すると現在の逆へ切り替えます）。",
+    )
+    @app_commands.describe(state="on で ON、off で OFF（省略すると現在と逆）")
+    @app_commands.choices(state=toggle_state_choices())
+    @commands.guild_only()
+    @commands.has_guild_permissions(manage_guild=True)
+    async def auto_toggle(self, ctx: commands.Context, state: str | None = None) -> None:
+        if ctx.guild is None:
+            return
+        try:
+            target = parse_toggle_state(state)
+        except ValueError as exc:
+            await personal_reply(ctx, embed=error_embed("切り替えできません", str(exc)))
+            return
+        if target is None:
+            config = await backup_service.get_config(self.bot.db, ctx.guild.id)
+            target = not config.auto_enabled
+        # 応答（変更前 → 変更後）と監査記録は `_save_auto` が行う。
+        await self._save_auto(ctx, auto_enabled=target)
+
+    @auto_group.command(
+        name="on",
+        description="定期自動保存を ON にします（互換用。スラッシュは /backup auto toggle state:on）。",
+        with_app_command=False,
+    )
     @commands.guild_only()
     @commands.has_guild_permissions(manage_guild=True)
     async def auto_on(self, ctx: commands.Context) -> None:
         await self._save_auto(ctx, auto_enabled=True)
 
-    @auto_group.command(name="off", description="定期自動保存を OFF にします（保存済みのバックアップは残ります）。")
+    @auto_group.command(
+        name="off",
+        description="定期自動保存を OFF にします（互換用。スラッシュは /backup auto toggle state:off）。",
+        with_app_command=False,
+    )
     @commands.guild_only()
     @commands.has_guild_permissions(manage_guild=True)
     async def auto_off(self, ctx: commands.Context) -> None:

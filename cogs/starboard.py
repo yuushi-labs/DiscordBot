@@ -28,7 +28,16 @@ import discord
 from discord import app_commands
 from discord.ext import commands
 
-from cogs.ui import _clip, error_embed, field, info_embed, success_embed, warning_embed
+from cogs.ui import (
+    _clip,
+    error_embed,
+    field,
+    info_embed,
+    parse_toggle_state,
+    success_embed,
+    toggle_state_choices,
+    warning_embed,
+)
 from services import logging as audit_service
 from services import starboard as starboard_service
 from services.timeutil import parse_datetime
@@ -1037,14 +1046,39 @@ class Starboard(commands.Cog):
         await self._defer(ctx)
         await self._show_status(ctx)
 
-    @starboard_group.command(name="enable", description="スターボードを ON にします（転載先の設定が必要です）。")
-    @commands.guild_only()
-    @commands.has_guild_permissions(administrator=True)
-    async def enable_command(self, ctx: commands.Context) -> None:
-        await self._defer(ctx)
+    async def _apply_enabled(self, ctx: commands.Context, *, enabled: bool) -> None:
+        """スターボードの ON/OFF を確定する（`toggle` と互換コマンドの共通処理）。
+
+        ON にするときは、転載先が設定済みで Bot が送れる公開・非 NSFW のチャンネルかを
+        必ず確認する（従来の `enable` と同じ事前条件を toggle でも省略しない）。
+        応答には「変更前 → 変更後」を必ず出す。
+        """
         if ctx.guild is None:
             return
         config = await starboard_service.get_config(self.bot.db, ctx.guild.id)
+        if config.enabled == enabled:
+            await self._reply(
+                ctx,
+                info_embed(
+                    "変更はありません",
+                    f"スターボードは **{'ON' if enabled else 'OFF'}** のままです。"
+                    "状態を反転させるには `state` を省略して `/starboard toggle` を実行してください。",
+                ),
+            )
+            return
+        note = starboard_service.describe_change("enabled", {"old": config.enabled, "new": enabled})
+        if not enabled:
+            saved = await self._save(ctx, enabled=False)
+            if saved is None:
+                return
+            await self._reply(
+                ctx,
+                success_embed(
+                    "⭐ スターボードを OFF にしました",
+                    f"{note}\nリアクションを数えるのを止めました。すでに転載した投稿はそのまま残しています。",
+                ),
+            )
+            return
         if config.board_channel_id is None:
             await self._reply(
                 ctx,
@@ -1063,7 +1097,7 @@ class Starboard(commands.Cog):
             return
         allowed = await starboard_service.list_allowed(self.bot.db, ctx.guild.id)
         problems = await self._allowed_problems(ctx.guild)
-        lines = ["転載先: " + _mention_channel(config.board_channel_id)]
+        lines = [note, "転載先: " + _mention_channel(config.board_channel_id)]
         if not allowed:
             lines.append("転載対象がまだありません。`/starboard allow` でチャンネルを許可してください。")
         if problems:
@@ -1076,21 +1110,49 @@ class Starboard(commands.Cog):
         )
         await self._reply(ctx, embed)
 
-    @starboard_group.command(name="disable", description="スターボードを OFF にします（転載済みの投稿は残します）。")
+    @starboard_group.command(
+        name="toggle",
+        description="スターボードの ON/OFF を切り替えます（state を省略すると現在の逆へ切り替えます）。",
+    )
+    @app_commands.describe(state="on で ON、off で OFF（省略すると現在と逆）")
+    @app_commands.choices(state=toggle_state_choices())
+    @commands.guild_only()
+    @commands.has_guild_permissions(administrator=True)
+    async def toggle_command(self, ctx: commands.Context, state: str | None = None) -> None:
+        await self._defer(ctx)
+        if ctx.guild is None:
+            return
+        try:
+            target = parse_toggle_state(state)
+        except ValueError as exc:
+            await self._reply(ctx, error_embed("切り替えできません", str(exc)))
+            return
+        if target is None:
+            config = await starboard_service.get_config(self.bot.db, ctx.guild.id)
+            target = not config.enabled
+        await self._apply_enabled(ctx, enabled=target)
+
+    @starboard_group.command(
+        name="enable",
+        description="スターボードを ON にします（互換用。スラッシュは /starboard toggle state:on）。",
+        with_app_command=False,
+    )
+    @commands.guild_only()
+    @commands.has_guild_permissions(administrator=True)
+    async def enable_command(self, ctx: commands.Context) -> None:
+        await self._defer(ctx)
+        await self._apply_enabled(ctx, enabled=True)
+
+    @starboard_group.command(
+        name="disable",
+        description="スターボードを OFF にします（互換用。スラッシュは /starboard toggle state:off）。",
+        with_app_command=False,
+    )
     @commands.guild_only()
     @commands.has_guild_permissions(administrator=True)
     async def disable_command(self, ctx: commands.Context) -> None:
         await self._defer(ctx)
-        saved = await self._save(ctx, enabled=False)
-        if saved is None:
-            return
-        await self._reply(
-            ctx,
-            success_embed(
-                "⭐ スターボードを OFF にしました",
-                "リアクションを数えるのを止めました。すでに転載した投稿はそのまま残しています。",
-            ),
-        )
+        await self._apply_enabled(ctx, enabled=False)
 
     @starboard_group.command(
         name="channel", description="スターボードの転載先チャンネルを設定します（転載対象からは自動で外します）。"
@@ -1118,7 +1180,7 @@ class Starboard(commands.Cog):
         if not changes:
             body = f"転載先はすでに {target.mention} です。"
         if not config.enabled:
-            body += "\n機能は OFF のままです。転載を始めるには `/starboard enable` を実行してください。"
+            body += "\n機能は OFF のままです。転載を始めるには `/starboard toggle state:on` を実行してください。"
         await self._reply(ctx, success_embed("⭐ 転載先を設定しました", body))
 
     @starboard_group.command(name="threshold", description="転載に必要なスターの数を設定します。")
@@ -1203,7 +1265,7 @@ class Starboard(commands.Cog):
         )
         body = f"{target.mention} を転載対象に許可しました。"
         if not config.active:
-            body += "\n機能が OFF のままなので、転載するには `/starboard enable` を実行してください。"
+            body += "\n機能が OFF のままなので、転載するには `/starboard toggle state:on` を実行してください。"
         await self._reply(ctx, success_embed("⭐ 転載対象を許可しました", body))
 
     @starboard_group.command(name="disallow", description="転載対象からチャンネルを外します。")

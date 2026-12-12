@@ -36,8 +36,10 @@ from cogs.ui import (
     field,
     guild_validation_snapshot,
     info_embed,
+    parse_toggle_state,
     personal_reply,
     success_embed,
+    toggle_state_choices,
     warning_embed,
 )
 from services import levels as levels_service
@@ -512,11 +514,15 @@ class Levels(commands.Cog):
         *,
         participants: int | None,
         rewards: int | None,
+        change_note: str | None = None,
     ) -> discord.Embed:
         embed = info_embed(
             "🏆 レベル・XP（levels）",
             "メッセージで XP を貯めてレベルアップする機能です（既定 OFF）。",
         )
+        if change_note:
+            # `toggle` は冪等ではないため、何から何に変わったかを必ず応答に残す。
+            field(embed, "変更", change_note, inline=False)
         field(embed, "状態", "ON（XP を加算しています）" if config.enabled else "OFF（何も記録していません）")
         field(
             embed, "クールダウン", f"{config.cooldown_seconds} 秒（{config.xp_min}〜{config.xp_max} XP / 1 メッセージ）"
@@ -541,7 +547,7 @@ class Levels(commands.Cog):
             field(embed, "最終変更", f"{config.updated_at}\n{who}", inline=False)
         return embed
 
-    async def _show_status(self, ctx: commands.Context) -> None:
+    async def _show_status(self, ctx: commands.Context, *, change_note: str | None = None) -> None:
         if ctx.guild is None:
             return
         config = await self._config_for(ctx.guild.id, fresh=True)
@@ -551,7 +557,11 @@ class Levels(commands.Cog):
         except Exception:
             logger.exception("レベル機能の件数を取得できませんでした guild=%s", ctx.guild.id)
             participants = rewards = None
-        await ctx.send(embed=self._status_embed(ctx.guild, config, participants=participants, rewards=rewards))
+        await ctx.send(
+            embed=self._status_embed(
+                ctx.guild, config, participants=participants, rewards=rewards, change_note=change_note
+            )
+        )
 
     def _describe_change(self, key: str, values: dict[str, Any]) -> str:
         old, new = values.get("old"), values.get("new")
@@ -575,7 +585,7 @@ class Levels(commands.Cog):
             return f"{label}: {old} 秒 → {new} 秒"
         return f"{label}: {old} → {new}"
 
-    async def _save(self, ctx: commands.Context, **fields: Any) -> None:
+    async def _save(self, ctx: commands.Context, *, change_note: str | None = None, **fields: Any) -> None:
         if ctx.guild is None:
             return
         # フラッシュと同じロックで排他する（OFF の確定と書き込みがすれ違わないように）。
@@ -598,15 +608,31 @@ class Levels(commands.Cog):
             self._config_cache[ctx.guild.id] = (new, time.monotonic() + CONFIG_TTL_SECONDS)
         if changes:
             await self._record_settings_change(ctx, changes)
-        await self._show_status(ctx)
+        await self._show_status(ctx, change_note=change_note)
 
     async def _record_settings_change(self, ctx: commands.Context, changes: dict[str, dict[str, Any]]) -> None:
-        """設定変更を監査記録に残す（詳細監査ログが OFF のギルドでは書き込まない）。"""
+        """設定変更を監査記録に残す（コマンドからの変更）。"""
         if ctx.guild is None:
             return
+        await self._record_settings_change_for(
+            ctx.guild.id, changes, actor_id=ctx.author.id, actor_name=str(ctx.author)
+        )
+
+    async def _record_settings_change_for(
+        self,
+        guild_id: int,
+        changes: dict[str, dict[str, Any]],
+        *,
+        actor_id: int | None,
+        actor_name: str | None,
+    ) -> None:
+        """設定変更を監査記録に残す（詳細監査ログが OFF のギルドでは書き込まない）。
+
+        `/levels` と `/setup` の両方から使うため、実行者の `Context` ではなく ID で受け取る。
+        """
         detail = {"changes": [self._describe_change(key, values) for key, values in changes.items()]}
         try:
-            config = await audit_service.get_config(self.bot.db, ctx.guild.id)
+            config = await audit_service.get_config(self.bot.db, guild_id)
             if not config.enabled:
                 return
             await audit_service.record_event(
@@ -614,13 +640,44 @@ class Levels(commands.Cog):
                 config,
                 audit_service.LogEvent(
                     event_type="settings_update",
-                    actor_id=ctx.author.id,
-                    actor_name=str(ctx.author),
+                    actor_id=actor_id,
+                    actor_name=actor_name,
                     detail=detail,
                 ),
             )
         except Exception:
-            logger.exception("レベル設定の変更を監査記録に残せませんでした guild=%s", ctx.guild.id)
+            logger.exception("レベル設定の変更を監査記録に残せませんでした guild=%s", guild_id)
+
+    async def apply_enabled_change(
+        self,
+        guild_id: int,
+        *,
+        enabled: bool,
+        actor_id: int | None,
+        actor_name: str | None,
+    ) -> tuple[bool, bool]:
+        """`/setup` のダッシュボードからレベル機能の ON/OFF を変える。
+
+        コマンドと同じロック・キャッシュ・OFF 時のバッファ破棄を通す（設定画面から
+        変えても、20 秒後のフラッシュが OFF のギルドへ書き込まない）。
+        戻り値は（変更前, 変更後）。変化が無ければ同じ値を 2 つ返す。
+        """
+        async with self._flush_lock:
+            old = await levels_service.get_config(self.bot.db, guild_id)
+            if old.enabled == enabled:
+                self._config_cache[guild_id] = (old, time.monotonic() + CONFIG_TTL_SECONDS)
+                return old.enabled, old.enabled
+            new, changes = await levels_service.save_config(self.bot.db, guild_id, updated_by=actor_id, enabled=enabled)
+            if not new.enabled:
+                cleared = self.buffer.clear_guild(guild_id)
+                if cleared:
+                    logger.info(
+                        "レベル機能の OFF に伴い未確定の XP を破棄しました guild=%s users=%s", guild_id, cleared
+                    )
+            self._config_cache[guild_id] = (new, time.monotonic() + CONFIG_TTL_SECONDS)
+        if changes:
+            await self._record_settings_change_for(guild_id, changes, actor_id=actor_id, actor_name=actor_name)
+        return old.enabled, new.enabled
 
     async def record_admin_action(
         self,
@@ -694,19 +751,73 @@ class Levels(commands.Cog):
         await self._defer(ctx)
         await self._show_status(ctx)
 
-    @levels_group.command(name="enable", description="レベル機能を ON にします（XP の記録を開始します）。")
+    async def _apply_enabled(self, ctx: commands.Context, *, enabled: bool) -> None:
+        """レベル機能の ON/OFF を確定する（`toggle` と互換コマンドの共通処理）。
+
+        応答には必ず「変更前 → 変更後」を出す（`toggle` は冪等ではなく、同じ状態への
+        `on` と反転の区別がつかないため）。変化が無ければ何も書き換えない。
+        """
+        if ctx.guild is None:
+            return
+        config = await self._config_for(ctx.guild.id, fresh=True)
+        if config.enabled == enabled:
+            await ctx.send(
+                embed=info_embed(
+                    "変更はありません",
+                    f"レベル機能は **{'ON' if enabled else 'OFF'}** のままです。"
+                    "状態を反転させるには `state` を省略して `/levels toggle` を実行してください。",
+                )
+            )
+            return
+        await self._save(
+            ctx,
+            enabled=enabled,
+            change_note=self._describe_change("enabled", {"old": config.enabled, "new": enabled}),
+        )
+
+    @levels_group.command(
+        name="toggle",
+        description="レベル機能の ON/OFF を切り替えます（state を省略すると現在の逆へ切り替えます）。",
+    )
+    @app_commands.describe(state="on で ON、off で OFF（省略すると現在と逆）")
+    @app_commands.choices(state=toggle_state_choices())
+    @commands.guild_only()
+    @commands.has_guild_permissions(administrator=True)
+    async def toggle_command(self, ctx: commands.Context, state: str | None = None) -> None:
+        await self._defer(ctx)
+        if ctx.guild is None:
+            return
+        try:
+            target = parse_toggle_state(state)
+        except ValueError as exc:
+            await ctx.send(embed=error_embed("切り替えできません", str(exc)))
+            return
+        if target is None:
+            config = await self._config_for(ctx.guild.id, fresh=True)
+            target = not config.enabled
+        await self._apply_enabled(ctx, enabled=target)
+
+    @levels_group.command(
+        name="enable",
+        description="レベル機能を ON にします（互換用。スラッシュは /levels toggle state:on）。",
+        with_app_command=False,
+    )
     @commands.guild_only()
     @commands.has_guild_permissions(administrator=True)
     async def enable_command(self, ctx: commands.Context) -> None:
         await self._defer(ctx)
-        await self._save(ctx, enabled=True)
+        await self._apply_enabled(ctx, enabled=True)
 
-    @levels_group.command(name="disable", description="レベル機能を OFF にします（XP の加算と記録を停止します）。")
+    @levels_group.command(
+        name="disable",
+        description="レベル機能を OFF にします（互換用。スラッシュは /levels toggle state:off）。",
+        with_app_command=False,
+    )
     @commands.guild_only()
     @commands.has_guild_permissions(administrator=True)
     async def disable_command(self, ctx: commands.Context) -> None:
         await self._defer(ctx)
-        await self._save(ctx, enabled=False)
+        await self._apply_enabled(ctx, enabled=False)
 
     @levels_group.command(name="cooldown", description="XP を加算する間隔（クールダウン）を秒で設定します。")
     @app_commands.describe(
@@ -729,8 +840,30 @@ class Levels(commands.Cog):
         await self._defer(ctx)
         await self._save(ctx, xp_min=minimum, xp_max=maximum)
 
-    @levels_group.command(name="exclude", description="XP を加算しないチャンネルを追加します。")
-    @app_commands.describe(channel="XP の対象から外すチャンネル（スレッドは親チャンネルの設定に従います）")
+    @levels_group.command(
+        name="channel",
+        description="XP の対象外チャンネルを切り替えます（未除外なら除外に追加、除外中なら対象に戻します）。",
+    )
+    @app_commands.describe(channel="除外に追加するチャンネル（すでに除外中なら対象に戻します）")
+    @commands.guild_only()
+    @commands.has_guild_permissions(administrator=True)
+    async def channel_command(self, ctx: commands.Context, channel: discord.TextChannel) -> None:
+        await self._defer(ctx)
+        if ctx.guild is None:
+            return
+        config = await self._config_for(ctx.guild.id, fresh=True)
+        if channel.id in config.excluded_channel_set:
+            note = f"{channel.mention} の XP: 除外中 → 対象（XP を加算します）"
+            await self._save(ctx, exclude_remove=channel.id, change_note=note)
+            return
+        note = f"{channel.mention} の XP: 対象 → 除外（XP を加算しません）"
+        await self._save(ctx, exclude_add=channel.id, change_note=note)
+
+    @levels_group.command(
+        name="exclude",
+        description="XP を加算しないチャンネルを追加します（互換用。スラッシュは /levels channel）。",
+        with_app_command=False,
+    )
     @commands.guild_only()
     @commands.has_guild_permissions(administrator=True)
     async def exclude_command(self, ctx: commands.Context, channel: discord.TextChannel) -> None:
@@ -741,10 +874,17 @@ class Levels(commands.Cog):
         if channel.id in config.excluded_channel_set:
             await ctx.send(embed=info_embed("すでに除外されています", f"{channel.mention} では XP を加算しません。"))
             return
-        await self._save(ctx, exclude_add=channel.id)
+        await self._save(
+            ctx,
+            exclude_add=channel.id,
+            change_note=f"{channel.mention} の XP: 対象 → 除外（XP を加算しません）",
+        )
 
-    @levels_group.command(name="include", description="XP の対象外にしているチャンネルを戻します。")
-    @app_commands.describe(channel="XP の対象に戻すチャンネル")
+    @levels_group.command(
+        name="include",
+        description="XP の対象外にしているチャンネルを戻します（互換用。スラッシュは /levels channel）。",
+        with_app_command=False,
+    )
     @commands.guild_only()
     @commands.has_guild_permissions(administrator=True)
     async def include_command(self, ctx: commands.Context, channel: discord.TextChannel) -> None:
@@ -755,7 +895,11 @@ class Levels(commands.Cog):
         if channel.id not in config.excluded_channel_set:
             await ctx.send(embed=info_embed("除外されていません", f"{channel.mention} では XP を加算しています。"))
             return
-        await self._save(ctx, exclude_remove=channel.id)
+        await self._save(
+            ctx,
+            exclude_remove=channel.id,
+            change_note=f"{channel.mention} の XP: 除外中 → 対象（XP を加算します）",
+        )
 
     @levels_group.command(name="notify", description="レベルアップの通知先を設定します（省略すると通知を止めます）。")
     @app_commands.describe(channel="レベルアップを通知するチャンネル（省略すると通知 OFF）")
@@ -779,17 +923,14 @@ class Levels(commands.Cog):
             return
         await self._save(ctx, notify_channel_id=channel.id, notify_enabled=True)
 
-    @levels_group.command(name="reward", description="設定済みの報酬ロール（レベルとロールの対応）を表示します。")
-    @commands.guild_only()
-    @commands.has_guild_permissions(administrator=True)
-    async def reward_command(self, ctx: commands.Context) -> None:
-        await self._defer(ctx)
+    async def _reward_list(self, ctx: commands.Context) -> None:
+        """設定済みの報酬ロール（レベルとロールの対応）を表示する。"""
         if ctx.guild is None:
             return
         rows = await levels_service.rewards(self.bot.db, ctx.guild.id)
         embed = info_embed("🎁 レベル報酬ロール", "指定したレベルに到達すると、該当のロールを付与します。")
         if not rows:
-            embed.description = "報酬ロールはまだ設定されていません。`/levels reward_add` で追加できます。"
+            embed.description = "報酬ロールはまだ設定されていません。`/levels reward type:add` で追加できます。"
         else:
             lines = []
             for row in rows:
@@ -799,12 +940,8 @@ class Levels(commands.Cog):
             field(embed, "設定済み", _clip("\n".join(lines), 1000), inline=False)
         await ctx.send(embed=embed)
 
-    @levels_group.command(name="reward_add", description="レベルに到達したときに付与するロールを設定します。")
-    @app_commands.describe(level="対象のレベル（1〜1000）", role="付与するロール")
-    @commands.guild_only()
-    @commands.has_guild_permissions(administrator=True)
-    async def reward_add_command(self, ctx: commands.Context, level: int, role: discord.Role) -> None:
-        await self._defer(ctx)
+    async def _reward_add(self, ctx: commands.Context, level: int, role: discord.Role) -> None:
+        """レベルに到達したときに付与するロールを設定する（登録時に再検証）。"""
         if ctx.guild is None:
             return
         try:
@@ -846,12 +983,8 @@ class Levels(commands.Cog):
         )
         await ctx.send(embed=embed)
 
-    @levels_group.command(name="reward_remove", description="レベルに設定した報酬ロールを削除します。")
-    @app_commands.describe(level="削除する報酬のレベル")
-    @commands.guild_only()
-    @commands.has_guild_permissions(administrator=True)
-    async def reward_remove_command(self, ctx: commands.Context, level: int) -> None:
-        await self._defer(ctx)
+    async def _reward_remove(self, ctx: commands.Context, level: int) -> None:
+        """レベルに設定した報酬ロールを削除する。"""
         if ctx.guild is None:
             return
         try:
@@ -871,6 +1004,88 @@ class Levels(commands.Cog):
             detail={"level": level},
         )
         await ctx.send(embed=success_embed("報酬ロールを削除しました", f"Lv{level} の設定を削除しました。"))
+
+    @levels_group.command(
+        name="reward", description="レベルに到達したときに付与する報酬ロールを、一覧表示・追加・削除します。"
+    )
+    @app_commands.describe(
+        type="list（一覧）/ add（追加）/ remove（削除）",
+        level="対象のレベル（1〜1000。add・remove で必要）",
+        role="付与するロール（add で必要）",
+    )
+    @app_commands.choices(
+        type=[
+            app_commands.Choice(name="list（一覧を表示）", value="list"),
+            app_commands.Choice(name="add（追加・置き換え）", value="add"),
+            app_commands.Choice(name="remove（削除）", value="remove"),
+        ]
+    )
+    @commands.guild_only()
+    @commands.has_guild_permissions(administrator=True)
+    async def reward_command(
+        self,
+        ctx: commands.Context,
+        type: str = "list",
+        level: int | None = None,
+        role: discord.Role | None = None,
+    ) -> None:
+        await self._defer(ctx)
+        if ctx.guild is None:
+            return
+        kind = str(type or "list").strip().lower()
+        if kind == "list":
+            await self._reward_list(ctx)
+            return
+        if kind == "add":
+            if level is None or role is None:
+                await ctx.send(
+                    embed=error_embed(
+                        "報酬ロールを設定できません",
+                        "`type:add` には `level` と `role` が必要です。例: `/levels reward type:add level:5 role:@Lv5`",
+                    )
+                )
+                return
+            await self._reward_add(ctx, level, role)
+            return
+        if kind == "remove":
+            if level is None:
+                await ctx.send(
+                    embed=error_embed(
+                        "報酬ロールを削除できません",
+                        "`type:remove` には `level` が必要です。例: `/levels reward type:remove level:5`",
+                    )
+                )
+                return
+            await self._reward_remove(ctx, level)
+            return
+        await ctx.send(
+            embed=error_embed(
+                "指定が正しくありません",
+                "`type` には `list`（一覧）・`add`（追加）・`remove`（削除）のいずれかを指定してください。",
+            )
+        )
+
+    @levels_group.command(
+        name="reward_add",
+        description="レベルに到達したときに付与するロールを設定します（互換用。スラッシュは /levels reward type:add）。",
+        with_app_command=False,
+    )
+    @commands.guild_only()
+    @commands.has_guild_permissions(administrator=True)
+    async def reward_add_command(self, ctx: commands.Context, level: int, role: discord.Role) -> None:
+        await self._defer(ctx)
+        await self._reward_add(ctx, level, role)
+
+    @levels_group.command(
+        name="reward_remove",
+        description="レベルに設定した報酬ロールを削除します（互換用。スラッシュは /levels reward type:remove）。",
+        with_app_command=False,
+    )
+    @commands.guild_only()
+    @commands.has_guild_permissions(administrator=True)
+    async def reward_remove_command(self, ctx: commands.Context, level: int) -> None:
+        await self._defer(ctx)
+        await self._reward_remove(ctx, level)
 
     @levels_group.command(name="addxp", description="メンバーの XP を加算・減算します（報酬ロールも付与します）。")
     @app_commands.describe(member="対象のメンバー", amount="増減する XP（負の値で減算）")
@@ -1011,7 +1226,7 @@ class Levels(commands.Cog):
                 ctx,
                 embed=info_embed(
                     "レベル機能はオフです",
-                    "このサーバーではレベル機能が有効になっていません。管理者が `/levels enable` で有効にできます。",
+                    "このサーバーではレベル機能が有効になっていません。管理者が `/levels toggle` で有効にできます。",
                 ),
             )
             return
@@ -1055,7 +1270,7 @@ class Levels(commands.Cog):
                 ctx,
                 embed=info_embed(
                     "レベル機能はオフです",
-                    "このサーバーではレベル機能が有効になっていません。管理者が `/levels enable` で有効にできます。",
+                    "このサーバーではレベル機能が有効になっていません。管理者が `/levels toggle` で有効にできます。",
                 ),
             )
             return

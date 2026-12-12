@@ -298,6 +298,8 @@ Cogs の管理を Bot オーナー専用コマンドとして用意する。
   - `⚙️ 数値詳細(Modal)` — Heat の配点・しきい値・段階的処置の条件などを Modal で編集する（数値そのものは第 11 章 #1 で決める）。
   - `💾 今すぐ構成バックアップ` — チャンネル・ロール・権限構成のスナップショットを SQLite に保存する（9.2）。
   - `👁️ 一般コマンドの表示を切り替え` — 一般向けコマンドの返信を「実行した人だけに表示（ephemeral）」へ ON/OFF する（9.9）。
+  - `🏆 レベル ON/OFF` — レベル機能（9.13）の ON/OFF。各機能側の権限線に合わせて **`ADMINISTRATOR`** を要求し（`/levels toggle` と同じ）、保存はレベル Cog の `apply_enabled_change()` を通す（同じロック・設定キャッシュ・OFF 時の未確定 XP の破棄・`settings_update` の監査記録）。応答には「OFF → ON」の形で変更前後を出す。レベル Cog が未ロードなら何も変えずに案内する。
+  - `👋 ウェルカム設定` — ウェルカム（9.6）の **ON/OFF・通知先チャンネル・入室/退室メッセージの文面** を編集する画面（`manage_guild`）。値は `/welcome setup` と同じ `services/welcome.update_settings()` を通し、通知先は Bot の閲覧・送信・埋め込みリンク権限を確認する。ON/OFF の応答には変更前後を出し、詳細監査ログが ON なら `settings_update` に残す。ON で通知先が未設定のときは「メッセージは送られない」と警告する（設定自体は `/welcome` と同じく許可）。
   - `🔁 最初からやり直す` と、各項目から該当ステップだけを開く変更 Button。
 - **2 回目以降の `/setup`**（設定が保存済みのギルド）は、ウィザードを開かず最初からこのダッシュボードを表示する。項目ごとにすぐ変更でき、保存するとダッシュボードに戻る。
 - ダッシュボードは永続 View として `add_view` に登録し、Bot 再起動後もボタンが動くようにする（第 6 章）。
@@ -804,9 +806,13 @@ AI に送るのは「ローカル判定で何も検知しなかった投稿」�
 
 - `services/sticky.py` は `discord` を import しない（将来の Web ダッシュボードと共有）。
   `cogs/sticky.py` は Discord のイベント受信・送信/削除・Embed・コマンドだけを持つ。
-- `/sticky status` `enable` `disable` `set <text> [channel]` `remove [channel]` `list`
+- `/sticky status` `toggle [state]` `set <text> [channel]` `remove [channel]` `list`
   `interval [debounce] [min_interval]` `pause [channel]` `resume [channel]`（すべて
   `administrator`、`.!` でも可）。`remove` だけ確認 Button を使う永続 View を持つ。
+  `toggle` は `state` 省略で現在の逆へ、指定時は `on` / `off` に固定し、応答に
+  「OFF → ON」の形で変更前後を出す（OFF は進行中の貼り直しを待って予約を取り消し、
+  ON は登録済みを貼り直す。どちらも従来の `enable` / `disable` と同じ手順）。
+  旧 `.!sticky enable` / `.!sticky disable` はプレフィックス限定の互換として残す。
 - 登録・送信の前提として、Bot が対象チャンネルで `メッセージを送信` と
   `メッセージの管理` を持つことを確認する（`メッセージの管理` が無いと古い 1 件を消せず
   重複するため、登録・再開・投稿前のすべてで拒否・自動停止する）。
@@ -855,7 +861,11 @@ AI に送るのは「ローカル判定で何も検知しなかった投稿」�
 #### 4. コマンド・権限
 
 - `/backup create`（旧 `/backup` の後継。引数なしの `.!backup` も同じ）・`/backup list [page]`・`/backup show <id>`・
-  `/backup auto <on|off|interval|status>` は `manage_guild` 権限限定。ハイブリッド（`.!backup ...` 可）。
+  `/backup auto status` `toggle [state]` `interval <hours>` は `manage_guild` 権限限定。
+  ハイブリッド（`.!backup ...` 可）。
+- `/backup auto toggle` は `state` 省略で現在の逆へ、指定時は `on` / `off` に固定し、応答と
+  `backup_settings_update` の監査記録に「OFF → ON」の形で変更前後を残す。
+  旧 `.!backup auto on` / `.!backup auto off` はプレフィックス限定の互換として残す。
 - `/backup delete <id>` は**サーバーオーナー（`guild.owner_id`）限定**。実行の直前に
   オーナーを再確認し、永続 View の確認 Button（`backup:delete:confirm` / `backup:delete:cancel`）を挟む。
   確認の状態は `view_states`（種別 `backup_delete`）に保存し、再起動後も押せる。
@@ -1099,14 +1109,18 @@ Embed で紹介する。実装は `services/starboard.py`（設定・転載対�
 
 - `services/starboard.py` は `discord` を import しない（将来の Web ダッシュボードと共有）。
   `cogs/starboard.py` は Discord のイベント受信・権限判定・送信・Embed・コマンドだけを持つ。
-- `/starboard status` `enable` `disable` `channel [channel]` `threshold <count>`
+- `/starboard status` `toggle [state]` `channel [channel]` `threshold <count>`
   `emoji <emoji>` `allow [channel]` `disallow [channel]` `list`（すべて `administrator`、
   `.!` でも可）。確認 Button を使わないため永続 View は持たない。
+  `toggle` は `state` 省略で現在の逆へ切り替え、省略しない場合は `on` / `off` に固定する。
+  応答には必ず「OFF → ON」の形で変更前後を出し、監査ログが ON のギルドでは
+  `settings_update` に同じ変更前後を記録する（`toggle` は冪等ではないため）。
+  旧 `.！starboard enable` / `.!starboard disable` はプレフィックス限定の互換として残す。
 - 管理向けの返信は、スラッシュ実行では実行者だけに表示する（`ephemeral`）。`.!` 実行では
   通常の返信になる。
-- `/starboard enable` は、転載先と Bot の権限（`メッセージを送信`・`埋め込みリンク`）を
-  確認してから ON にし、転載対象が無い・いま転載できないチャンネルがある場合は注意として
-  表示する。
+- `/starboard toggle` は、転載先と Bot の権限（`メッセージを送信`・`埋め込みリンク`）を
+  確認してから ON にし（事前条件は `enable` と同じく省略しない）、転載対象が無い・いま
+  転載できないチャンネルがある場合は注意として表示する。
 - Web ダッシュボードの設定画面は今回の範囲に含めていない（`services/starboard.py` は
   Discord 非依存なので、追加するときは同じ関数を既存の `ADMINISTRATOR`・CSRF・監査ログの
   規約に合わせて呼ぶ）。
@@ -1151,6 +1165,7 @@ Embed で紹介する。実装は `services/starboard.py`（設定・転載対�
 
 | 日付 | 決定内容 |
 | --- | --- |
+| 2026-12-12 | **UX 第 3 弾: `enable` / `disable` を `toggle` に統合し、`/levels` を整理、`/setup` からレベルとウェルカムを設定できるようにした**。対象は `levels`・`logging`・`sticky`・`starboard`・`backup auto`。`/xxx toggle [state]` は `state` 省略で現在の逆へ、`on` / `off` 指定でその状態に固定し、**応答に必ず「変更前 → 変更後」**（例 `OFF → ON`）を出し、詳細監査ログが ON のギルドでは `settings_update`（バックアップは `backup_settings_update`）にも同じ変更前後を記録する（`toggle` は冪等ではないため）。ON にする側の事前条件（`logging` の送信先の未設定・非公開判定、`starboard` の転載先と権限、`sticky` の貼り直し準備）は従来の `enable` から省略せずに引き継ぐ。スラッシュ一覧を整理するため旧 `enable` / `disable`（`backup auto` は `on` / `off`）はスラッシュから外し、`.!` のプレフィックス限定の互換（`with_app_command=False`）として残す（`/help` はスラッシュに同期されない互換コマンドを一覧・使い方に出さない）。`/levels` は `exclude` / `include` を `/levels channel <channel>` のトグル（未除外なら追加、除外中なら解除。応答に現在の除外状態）に、`reward` / `reward_add` / `reward_remove` を `/levels reward type:<list\|add\|remove> [level] [role]` に統合した（`add` の `reward_role_problem()` 検証は維持）。`/setup` ダッシュボードに `🏆 レベル ON/OFF`（`ADMINISTRATOR`・レベル Cog の `apply_enabled_change()` 経由）と `👋 ウェルカム設定`（`manage_guild`・ON/OFF・通知先・文面、`setup:welcome:*`）を追加し、ダッシュボードに両機能の状態を表示する |
 | 2026-12-12 | **`/help` の実機不具合（「サーバー管理」の応答失敗・グループ親の二重表示・一般メンバーへの過剰表示）を修正**。ジャンル内もコマンド件数（最大 7 件）とフィールドの合計文字数（目安 4,800 文字）の両方でページ分割し、タイトルに `(1/3)` を出して全ジャンルのサブページを 1 本のページ列でめくる。`build_genre_embed` / `build_search_embed` は 25 フィールド・各値 1,024 文字・合計 5,800 文字を超えないよう安全にクリップする。`fallback` のない `HybridGroup` 親（`/antiraid` `/backup` `/tag` など。スラッシュに同期されない）は一覧・検索・件数から除外し、実行できるサブコマンドだけを出す。表示は見る人の権限で絞り、一般メンバーと DM には `👤 全員` だけ、🛡️ 管理者向けは Bot オーナー・サーバーオーナー・管理権限（`ADMIN_PERMISSIONS`）・ギルド設定の管理者/Mod ロールを持つ人だけに出す。**除外（exempt）ロールは管理者表示の根拠にしない**。ボタン押下時は押した人の権限で判定し直し、見えないジャンルを選ぶとエラーにする（コマンド側の権限チェックは維持） |
 | 2026-12-12 | **不正 Bot 追加・外部 Bot/Webhook 監視 `bot_guard` を実装**。ギルドごとの明示 opt-in（既定 OFF）とし、`guild_settings` に `anti_bot_add_enabled` / `allowed_bot_ids` / `bot_webhook_guard_enabled` / `webhook_auto_delete_enabled` / `allowed_webhook_ids` / `bot_guard_exempt_channel_ids` を追加（スキーマ v17）。`dry_run` 中は削除・キック・タイムアウト・ロール剥離・Webhook 削除を一切行わず、ログと検知記録だけ残す。Bot 追加は監査ログ `bot_add` の対象 ID 一致（2 分以内）で実行者を特定し、オーナー・`administrator`/`manage_guild`・管理者/Mod ロール・除外ロールだけを正規として通す。許可外は初回に Bot キック＋実行者タイムアウト＋通知、同じ Bot の再追加は BAN＋Bot より下位の危険権限ロールだけを剥離し、実行者不明・階層不足では推測で処罰せず Bot の停止だけ（または通知のみ）に落とす。外部 Bot・Webhook の投稿は招待リンク・`@everyone`/`@here`・大量メンションの強いシグナルだけで削除し、Webhook 本体の削除は「許可リスト外・2 回以上の違反・自動削除 ON」の 3 条件が揃ったときだけ。`services/bot_guard.py`（Discord 非依存）と `cogs/antiraid.py`（`/antibot`・イベント）に分離し、履歴は `bot_guard_events` |
 | 2026-12-12 | **アンチスパムの強化（末尾ソルト対策と複数人の分散スパム検知）を実装**。本文全体の類似閾値は 0.9 のまま維持し、(1) 末尾・先頭の 6〜40 文字の ASCII 英数字・識別子（英字を含み数字 2 つ以上等）をソルトとして除去した核で比較、(2) 核が 10 文字以上のときだけ 0.8 の緩い閾値＋包含率 0.9 を使い、(3) 核が短くても両方からソルトを除けた場合は核 4 文字以上で同一文とみなす。短文・挨拶（`おはよう 1` / `おはよう 2` / `わかりました！`）は誤検知しないことをテストのコーパスで固定。チャンネル単位の履歴（直近 12 秒・最大 50 件）から、別ユーザーが「核の類似」又は「同じ外部リンク（自サーバーの招待は除外）」でつながったときだけ `cross_spam`（Heat 6.0）をクラスタの投稿者だけに加算し、管理者ログへ通知する（同じ顔ぶれ・同じ人への加算は 60 秒間繰り返さない）。件数だけでは発火させない。チャンネルは一時スローモード（10 秒・5 分後に元の秒数へ自動復元・同一チャンネルは 10 分間再発動しない）にし、`dry_run` ではログのみ、`manage_channels` 不在（チャンネル単位の上書きで判定）・テキストチャンネル以外・設定失敗時は通知のみにフォールバックする。復元予定と実際に設定した秒数を `channel_guards`（スキーマ v19）に保存し、再起動後も 30 秒周期のタスクで戻す。復元の判断は API で取得した最新の値で行い（キャッシュは編集直後・再接続で古いことがある）、モデレーターが後から変えた値は上書きしない。戻せないとき（権限不足・接続断）は記録を残して再試行し、24 時間たっても戻せない場合だけ諦める。長文（正規化後 600 文字超）はファジー比較をせず完全一致だけで判定する。個人単位の判定が終わっていない投稿者へのクラスタ Heat の加算は、その判定の完了まで後回しにする。人数は類似文・他サーバーの招待が 3 人以上、通常の URL が 4 人以上（イベント中の共有を誤検知しないため）とし、招待一覧を取得できなかったときは招待での加点をしない。分散スパム検知では自動の削除・タイムアウト等は行わない |

@@ -15,6 +15,7 @@ from discord.ext import commands
 
 from cogs.ui import (
     EPHEMERAL_SETTING_LABEL,
+    channel_usable_problem,
     ensure_setup_operator,
     error_embed,
     field,
@@ -25,7 +26,10 @@ from cogs.ui import (
     success_embed,
     warning_embed,
 )
+from services import levels as levels_service
+from services import logging as audit_service
 from services import setup_sessions, tuning
+from services import welcome as welcome_service
 from services.backup import BackupLimitReached, PayloadTooLarge, create_snapshot, record_created
 from services.guild_settings import (
     GuildSettings,
@@ -188,7 +192,12 @@ def step5_embed(draft: dict[str, Any]) -> discord.Embed:
     return embed
 
 
-def dashboard_embed(settings: GuildSettings) -> discord.Embed:
+def dashboard_embed(
+    settings: GuildSettings,
+    *,
+    levels: levels_service.LevelConfig | None = None,
+    welcome: welcome_service.WelcomeSettings | None = None,
+) -> discord.Embed:
     embed = info_embed("⚙️ DiscordBot セットアップ（完了ダッシュボード）", "設定を確認・変更できます。")
     field(embed, "プリセット", PRESET_LABELS.get(settings.preset, settings.preset), inline=True)
     field(embed, "ドライラン", "ON" if settings.dry_run else "OFF", inline=True)
@@ -236,7 +245,93 @@ def dashboard_embed(settings: GuildSettings) -> discord.Embed:
         inline=False,
     )
     field(embed, "有効な機能", "アンチスパム・アンチレイド・Anti-Nuke", inline=False)
+    if levels is not None:
+        field(
+            embed,
+            "🏆 レベル機能",
+            "ON（メッセージで XP を加算）" if levels.enabled else "OFF（既定）",
+            inline=True,
+        )
+    if welcome is not None:
+        channel = f"<#{welcome.channel_id}>" if welcome.channel_id else "未設定"
+        field(
+            embed,
+            "👋 ウェルカム",
+            f"{'ON' if welcome.enabled else 'OFF（既定）'}・通知先: {channel}",
+            inline=True,
+        )
     return embed
+
+
+def welcome_panel_embed(settings: welcome_service.WelcomeSettings, guild: discord.Guild) -> discord.Embed:
+    """`/setup` のウェルカム設定画面の Embed（`/welcome` と同じ項目をここでも見せる）。"""
+    embed = info_embed(
+        "👋 ウェルカム設定",
+        "入室・退室メッセージの ON/OFF・通知先・文面をここから変更できます（`/welcome` と同じ設定）。",
+    )
+    channel = guild.get_channel(settings.channel_id) if settings.channel_id else None
+    field(embed, "状態", "ON" if settings.enabled else "OFF（既定）", inline=True)
+    field(
+        embed, "通知チャンネル", channel.mention if isinstance(channel, discord.TextChannel) else "未設定", inline=True
+    )
+    field(embed, "入室メッセージ", settings.join_message, inline=False)
+    field(embed, "退室メッセージ", settings.leave_message, inline=False)
+    field(
+        embed,
+        "使えるプレースホルダー",
+        "`{user}`（名前） `{mention}`（メンション） `{server}`（サーバー名） `{count}`（メンバー数）",
+        inline=False,
+    )
+    if settings.enabled and settings.channel_id is None:
+        field(
+            embed,
+            "⚠️ 通知先が未設定です",
+            "ON ですが通知チャンネルが無いため、メッセージは送られません。下のセレクトで選んでください。",
+            inline=False,
+        )
+    return embed
+
+
+async def _record_setup_change(
+    bot: DiscordBot,
+    guild: discord.Guild,
+    *,
+    actor: discord.abc.User | discord.Member,
+    changes: list[str],
+) -> None:
+    """`/setup` からの機能設定の変更を監査記録に残す（詳細監査ログが OFF のギルドでは書かない）。"""
+    try:
+        config = await audit_service.get_config(bot.db, guild.id)
+        if not config.enabled:
+            return
+        await audit_service.record_event(
+            bot.db,
+            config,
+            audit_service.LogEvent(
+                event_type="settings_update",
+                actor_id=actor.id,
+                actor_name=str(actor),
+                detail={"changes": changes},
+            ),
+        )
+    except Exception:
+        logger.exception("セットアップ画面の設定変更を監査記録に残せませんでした guild=%s", guild.id)
+
+
+async def _dashboard_message(bot: DiscordBot, guild_id: int) -> tuple[discord.Embed, DashboardView]:
+    """ダッシュボードの Embed と View を作る（レベル・ウェルカムの現在値も読む）。"""
+    settings = await get_settings(bot.db, guild_id)
+    try:
+        levels = await levels_service.get_config(bot.db, guild_id)
+    except Exception:
+        logger.exception("レベル設定を読めませんでした guild=%s", guild_id)
+        levels = None
+    try:
+        welcome = await welcome_service.get_settings(bot.db, guild_id)
+    except Exception:
+        logger.exception("ウェルカム設定を読めませんでした guild=%s", guild_id)
+        welcome = None
+    return dashboard_embed(settings, levels=levels, welcome=welcome), DashboardView(bot)
 
 
 # --------------------------------------------------------------------------- #
@@ -485,14 +580,15 @@ async def _show_dashboard(interaction: discord.Interaction, bot: DiscordBot, ses
     try:
         # ロールパネル・自動付与との重なり（サービス層の検査）でも保存を止め、
         # 下書きを残したまま理由を返す（修正してやり直せる）。
-        settings = await _apply_draft(
+        await _apply_draft(
             bot, interaction.guild.id, draft, actor_is_admin=member_has_permission(interaction.user, "administrator")
         )
     except ValueError as error:
         await interaction.response.send_message(embed=error_embed("保存できません", str(error)), ephemeral=True)
         return
     await setup_sessions.delete(bot.db, session.message_id)
-    await interaction.response.edit_message(embed=dashboard_embed(settings), view=DashboardView(bot))
+    embed, view = await _dashboard_message(bot, interaction.guild.id)
+    await interaction.response.edit_message(embed=embed, view=view)
 
 
 # --------------------------------------------------------------------------- #
@@ -1127,7 +1223,7 @@ class Step5View(discord.ui.View):
             await interaction.response.send_message(embed=error_embed("保存できません", problem), ephemeral=True)
             return
         try:
-            settings = await _apply_draft(
+            await _apply_draft(
                 self.bot,
                 interaction.guild.id,
                 draft,
@@ -1137,7 +1233,8 @@ class Step5View(discord.ui.View):
             await interaction.response.send_message(embed=error_embed("保存できません", str(error)), ephemeral=True)
             return
         await setup_sessions.delete(self.bot.db, session.message_id)
-        await interaction.response.edit_message(embed=dashboard_embed(settings), view=DashboardView(self.bot))
+        embed, view = await _dashboard_message(self.bot, interaction.guild.id)
+        await interaction.response.edit_message(embed=embed, view=view)
 
 
 # --------------------------------------------------------------------------- #
@@ -1208,7 +1305,7 @@ class NumbersModal(discord.ui.Modal, title="数値詳細（暫定値の上書き
             "thresholds": dict(zip(_THRESHOLD_KEYS, thresholds, strict=True)),
         }
         try:
-            settings = await update_settings(self.bot.db, interaction.guild.id, overrides=overrides)
+            await update_settings(self.bot.db, interaction.guild.id, overrides=overrides)
         except ValueError:
             # 不正値（しきい値の順序など）は保存せず、既存設定を維持する。
             await interaction.response.send_message(
@@ -1220,7 +1317,8 @@ class NumbersModal(discord.ui.Modal, title="数値詳細（暫定値の上書き
                 ephemeral=True,
             )
             return
-        await interaction.response.edit_message(embed=dashboard_embed(settings), view=DashboardView(self.bot))
+        embed, view = await _dashboard_message(self.bot, interaction.guild.id)
+        await interaction.response.edit_message(embed=embed, view=view)
 
 
 # --------------------------------------------------------------------------- #
@@ -1339,15 +1437,80 @@ class DashboardView(discord.ui.View):
         if not await ensure_setup_operator(interaction):
             return
         settings = await get_settings(self.bot.db, interaction.guild.id)
-        updated = await update_settings(
+        await update_settings(
             self.bot.db,
             interaction.guild.id,
             ephemeral_public_commands=not settings.ephemeral_public_commands,
         )
-        await interaction.response.edit_message(embed=dashboard_embed(updated), view=self)
+        embed, view = await _dashboard_message(self.bot, interaction.guild.id)
+        await interaction.response.edit_message(embed=embed, view=view)
 
     @discord.ui.button(
-        label="🔁 最初からやり直す", style=discord.ButtonStyle.danger, custom_id="setup:dashboard:restart", row=3
+        label="🏆 レベル ON/OFF",
+        style=discord.ButtonStyle.primary,
+        custom_id="setup:dashboard:levels",
+        row=3,
+    )
+    async def toggle_levels(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        """レベル機能の ON/OFF を切り替える（`/levels toggle` と同じ権限と安全条件）。"""
+        if not await ensure_setup_operator(interaction):
+            return
+        if not member_has_permission(interaction.user, "administrator"):
+            await interaction.response.send_message(
+                embed=error_embed(
+                    "権限がありません",
+                    "レベル機能の ON/OFF は `/levels toggle` と同じく管理者（Administrator）権限が必要です。",
+                ),
+                ephemeral=True,
+            )
+            return
+        levels_cog = self.bot.get_cog("Levels")
+        if levels_cog is None:
+            await interaction.response.send_message(
+                embed=error_embed(
+                    "操作できません",
+                    "レベル機能が読み込まれていません。少し待ってから、もう一度お試しください。",
+                ),
+                ephemeral=True,
+            )
+            return
+        # 設定の読み書きとバッファの破棄をレベル Cog のロックに任せる（フラッシュと競合させない）。
+        await interaction.response.defer()
+        current = await levels_service.get_config(self.bot.db, interaction.guild.id)
+        before, after = await levels_cog.apply_enabled_change(
+            interaction.guild.id,
+            enabled=not current.enabled,
+            actor_id=interaction.user.id,
+            actor_name=str(interaction.user),
+        )
+        embed, view = await _dashboard_message(self.bot, interaction.guild.id)
+        await interaction.edit_original_response(embed=embed, view=view)
+        note = f"レベル機能: {'ON' if before else 'OFF'} → {'ON' if after else 'OFF'}"
+        await interaction.followup.send(
+            embed=(
+                success_embed("🏆 レベル機能を切り替えました", note)
+                if before != after
+                else info_embed("変更はありません", note)
+            ),
+            ephemeral=True,
+        )
+
+    @discord.ui.button(
+        label="👋 ウェルカム設定",
+        style=discord.ButtonStyle.secondary,
+        custom_id="setup:dashboard:welcome",
+        row=3,
+    )
+    async def open_welcome(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        if not await ensure_setup_operator(interaction):
+            return
+        settings = await welcome_service.get_settings(self.bot.db, interaction.guild.id)
+        await interaction.response.edit_message(
+            embed=welcome_panel_embed(settings, interaction.guild), view=WelcomeSetupView(self.bot)
+        )
+
+    @discord.ui.button(
+        label="🔁 最初からやり直す", style=discord.ButtonStyle.danger, custom_id="setup:dashboard:restart", row=4
     )
     async def restart(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
         if not await ensure_setup_operator(interaction):
@@ -1383,6 +1546,161 @@ class DashboardView(discord.ui.View):
 
 
 # --------------------------------------------------------------------------- #
+# ウェルカム設定（ダッシュボードから開く）
+# --------------------------------------------------------------------------- #
+class WelcomeMessagesModal(discord.ui.Modal, title="ウェルカムメッセージの文面"):
+    def __init__(self, bot: DiscordBot, settings: welcome_service.WelcomeSettings) -> None:
+        super().__init__(timeout=None, custom_id="setup:welcome:modal")
+        self.bot = bot
+        self.join_message = discord.ui.TextInput(
+            label="入室メッセージ",
+            default=settings.join_message,
+            style=discord.TextStyle.paragraph,
+            max_length=welcome_service.MAX_MESSAGE,
+            required=True,
+        )
+        self.leave_message = discord.ui.TextInput(
+            label="退室メッセージ",
+            default=settings.leave_message,
+            style=discord.TextStyle.paragraph,
+            max_length=welcome_service.MAX_MESSAGE,
+            required=True,
+        )
+        self.add_item(self.join_message)
+        self.add_item(self.leave_message)
+
+    async def on_submit(self, interaction: discord.Interaction) -> None:
+        if not await ensure_setup_operator(interaction):
+            return
+        if interaction.guild is None:
+            return
+        try:
+            # 文字数・空文字の検証はサービス層（`/welcome` と同じ規則）に任せる。
+            updated = await welcome_service.update_settings(
+                self.bot.db,
+                interaction.guild.id,
+                join_message=str(self.join_message.value),
+                leave_message=str(self.leave_message.value),
+            )
+        except ValueError as error:
+            await interaction.response.send_message(embed=error_embed("保存できません", str(error)), ephemeral=True)
+            return
+        await _record_setup_change(
+            self.bot,
+            interaction.guild,
+            actor=interaction.user,
+            changes=["ウェルカムの入室・退室メッセージの文面を変更"],
+        )
+        await interaction.response.edit_message(
+            embed=welcome_panel_embed(updated, interaction.guild), view=WelcomeSetupView(self.bot)
+        )
+
+
+class WelcomeSetupView(discord.ui.View):
+    """`/setup` ダッシュボードから開くウェルカム設定（永続 View）。"""
+
+    def __init__(self, bot: DiscordBot) -> None:
+        super().__init__(timeout=None)
+        self.bot = bot
+        self.channel_select = discord.ui.ChannelSelect(
+            channel_types=[discord.ChannelType.text],
+            custom_id="setup:welcome:channel",
+            placeholder="通知チャンネルを選択",
+            min_values=1,
+            max_values=1,
+            row=0,
+        )
+        self.channel_select.callback = self._on_channel
+        self.add_item(self.channel_select)
+
+    @discord.ui.button(
+        label="ON / OFF",
+        style=discord.ButtonStyle.primary,
+        custom_id="setup:welcome:toggle",
+        row=1,
+    )
+    async def toggle(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        if not await ensure_setup_operator(interaction):
+            return
+        current = await welcome_service.get_settings(self.bot.db, interaction.guild.id)
+        target = not current.enabled
+        updated = await welcome_service.update_settings(self.bot.db, interaction.guild.id, enabled=target)
+        note = f"ウェルカム: {'ON' if current.enabled else 'OFF'} → {'ON' if target else 'OFF'}"
+        await _record_setup_change(self.bot, interaction.guild, actor=interaction.user, changes=[note])
+        await interaction.response.edit_message(
+            embed=welcome_panel_embed(updated, interaction.guild), view=WelcomeSetupView(self.bot)
+        )
+        body = note
+        if updated.enabled and updated.channel_id is None:
+            body += "\n通知チャンネルが未設定のため、メッセージは送られません。上のセレクトで選んでください。"
+        await interaction.followup.send(embed=success_embed("👋 ウェルカムを切り替えました", body), ephemeral=True)
+
+    @discord.ui.button(
+        label="✏️ 文面を編集",
+        style=discord.ButtonStyle.secondary,
+        custom_id="setup:welcome:message",
+        row=1,
+    )
+    async def edit_messages(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        if not await ensure_setup_operator(interaction):
+            return
+        settings = await welcome_service.get_settings(self.bot.db, interaction.guild.id)
+        await interaction.response.send_modal(WelcomeMessagesModal(self.bot, settings))
+
+    @discord.ui.button(
+        label="◀ ダッシュボードへ戻る",
+        style=discord.ButtonStyle.secondary,
+        custom_id="setup:welcome:back",
+        row=2,
+    )
+    async def back(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        if not await ensure_setup_operator(interaction):
+            return
+        embed, view = await _dashboard_message(self.bot, interaction.guild.id)
+        await interaction.response.edit_message(embed=embed, view=view)
+
+    async def _on_channel(self, interaction: discord.Interaction) -> None:
+        if not await ensure_setup_operator(interaction):
+            return
+        target = interaction.guild.get_channel(self.channel_select.values[0].id)
+        if not isinstance(target, discord.TextChannel):
+            await interaction.response.send_message(
+                embed=error_embed("設定できません", "テキストチャンネルを選んでください。"), ephemeral=True
+            )
+            return
+        if problem := channel_usable_problem(target, interaction.user):
+            await interaction.response.send_message(embed=error_embed("設定できません", problem), ephemeral=True)
+            return
+        me = interaction.guild.me
+        if me is not None:
+            permissions = target.permissions_for(me)
+            if not (permissions.view_channel and permissions.send_messages and permissions.embed_links):
+                await interaction.response.send_message(
+                    embed=error_embed(
+                        "設定できません",
+                        f"Bot が {target.mention} に Embed を投稿できません"
+                        "（閲覧・送信・埋め込みリンクの権限を確認してください）。",
+                    ),
+                    ephemeral=True,
+                )
+                return
+        updated = await welcome_service.update_settings(self.bot.db, interaction.guild.id, channel_id=target.id)
+        await _record_setup_change(
+            self.bot,
+            interaction.guild,
+            actor=interaction.user,
+            changes=[f"ウェルカムの通知先: <#{target.id}> に変更"],
+        )
+        await interaction.response.edit_message(
+            embed=welcome_panel_embed(updated, interaction.guild), view=WelcomeSetupView(self.bot)
+        )
+        body = f"{target.mention} に送ります。"
+        if not updated.enabled:
+            body += "\n現在は OFF です。ON にするには「ON / OFF」を押してください。"
+        await interaction.followup.send(embed=success_embed("通知チャンネルを設定しました", body), ephemeral=True)
+
+
+# --------------------------------------------------------------------------- #
 # Cog
 # --------------------------------------------------------------------------- #
 class Setup(commands.Cog):
@@ -1398,6 +1716,7 @@ class Setup(commands.Cog):
             Step4View(self.bot),
             Step5View(self.bot),
             DashboardView(self.bot),
+            WelcomeSetupView(self.bot),
         ]
         for view in self._views:
             self.bot.add_view(view)
@@ -1420,9 +1739,9 @@ class Setup(commands.Cog):
     async def setup_command(self, ctx: commands.Context) -> None:
         await ctx.defer()
         configured = await has_settings(self.bot.db, ctx.guild.id)
-        settings = await get_settings(self.bot.db, ctx.guild.id)
         if configured:
-            await ctx.send(embed=dashboard_embed(settings), view=DashboardView(self.bot))
+            embed, view = await _dashboard_message(self.bot, ctx.guild.id)
+            await ctx.send(embed=embed, view=view)
             return
 
         draft: dict[str, Any] = {"dry_run": tuning.DEFAULT_DRY_RUN, "preset": None}

@@ -7,6 +7,7 @@ import re
 from typing import Any
 
 import discord
+from discord import app_commands
 from discord.ext import commands
 
 from services import role_validation, tuning
@@ -22,6 +23,18 @@ COLOR_INFO = discord.Color.blurple()
 
 REASON_MAX_LENGTH = 400
 _ID_RE = re.compile(r"\d{5,25}")
+
+# `toggle` の `state` 引数の選択肢（スラッシュ）。プレフィックスは on/off を手入力できる。
+_ON_WORDS = frozenset({"on", "true", "1", "yes", "enable", "enabled", "オン", "有効"})
+_OFF_WORDS = frozenset({"off", "false", "0", "no", "disable", "disabled", "オフ", "無効"})
+
+
+def toggle_state_choices() -> list[app_commands.Choice[str]]:
+    """`toggle` の `state` 引数の選択肢を返す（`app_commands.choices` 用に毎回新しいリスト）。"""
+    return [
+        app_commands.Choice(name="on（ON にする）", value="on"),
+        app_commands.Choice(name="off（OFF にする）", value="off"),
+    ]
 
 
 def _split_role_tokens(text: str) -> list[str]:
@@ -55,6 +68,22 @@ def parse_role_ids(text: str, guild: discord.Guild) -> tuple[list[discord.Role],
         elif all(role.id != existing.id for existing in roles):
             roles.append(role)
     return roles, missing
+
+
+def parse_toggle_state(value: str | None) -> bool | None:
+    """`toggle` の `state` 引数を真偽値にする（省略時は `None` = 現在の逆へ切り替える）。
+
+    スラッシュは `on` / `off` の選択肢だけだが、プレフィックス（`.!`）は手入力なので
+    `true` / `オン` なども受け付ける。解釈できない値は `ValueError`。
+    """
+    if value is None:
+        return None
+    text = str(value).strip().lower()
+    if text in _ON_WORDS:
+        return True
+    if text in _OFF_WORDS:
+        return False
+    raise ValueError("state には `on`（ON にする）か `off`（OFF にする）を指定してください。")
 
 
 def _clip(text: str, limit: int) -> str:
