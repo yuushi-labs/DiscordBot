@@ -68,9 +68,13 @@
         </div>
         {% endfor %}
       </div>
-      <div class="chart-axis">
+      <div class="chart-axis" aria-hidden="true">
+        {% set column_count = data.detections | length %}
         {% for item in data.detections %}
-          {% if loop.index0 % 7 == 0 or loop.last %}<span>{{ item.day[5:] }}</span>{% endif %}
+          {# 7 日ごとのラベルを、対応する柱の中心（(i + 0.5) / 本数）の下に置く。 #}
+          {% if loop.index0 % 7 == 0 or loop.last %}
+          <span style="left: {{ ((loop.index0 + 0.5) * 100 / column_count) | round(3) }}%">{{ item.day[5:] }}</span>
+          {% endif %}
         {% endfor %}
       </div>
     </div>

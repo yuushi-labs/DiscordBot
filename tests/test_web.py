@@ -2089,8 +2089,13 @@ def test_analytics_chart_scrolls_with_its_axis_on_narrow_screens(seeded):
         assert '<div class="chart-scroll">' in page.text
         # 柱と軸が同じ .chart-inner の中にある（軸だけ画面に残らない）。
         inner = re.search(
-            r'<div class="chart-inner" style="min-width: (\d+)px">(.*?)<div class="chart-axis">', page.text, re.S
+            r'<div class="chart-inner" style="min-width: (\d+)px">(.*?)<div class="chart-axis"[^>]*>', page.text, re.S
         )
         assert inner is not None
         assert int(inner.group(1)) == 90 * 6
         assert 'class="chart"' in inner.group(2)
+        # ラベルは柱の中心の下に置く（7 日ごと。左端 0% や均等割りにしない）。
+        labels = re.findall(r'<span style="left: ([0-9.]+)%">', page.text)
+        assert len(labels) == len([i for i in range(90) if i % 7 == 0 or i == 89])
+        assert labels[0] == f"{(0.5 / 90 * 100):.3f}".rstrip("0").rstrip(".")
+        assert labels[-1] == f"{(89.5 / 90 * 100):.3f}".rstrip("0").rstrip(".")

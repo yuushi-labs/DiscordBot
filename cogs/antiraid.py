@@ -290,9 +290,8 @@ class DetectionReleaseView(discord.ui.View):
         await interaction.response.defer()
 
         # 検知の解除（一度きり・guild/user 一致）は最初の 1 回だけ確定する。
-        # ただし Web ダッシュボードから先に解除されている（DB は解除済み・このボタンの
-        # payload は未更新）ことがある。そのときも Discord 側の処置解除は続行する
-        # （下の処置解除は冪等。ここで打ち切るとタイムアウト・隔離が残ったままになる）。
+        # Web ダッシュボードから先に解除されている（DB は解除済み・このボタンの payload は
+        # 未更新）こともあるため、その場合も記録を確かめて先へ進む。
         if not state.payload.get("released"):
             released = await detections.release_and_reset_heat(
                 self.bot.db,
@@ -324,25 +323,9 @@ class DetectionReleaseView(discord.ui.View):
                     )
                     return
                 # Web の解除は DB の Heat だけを消し、この Cog のメモリ上の「直前に出した段階」は
-                # 残る。同じままにすると次の同段階の検知でアラートが抑止されるため、
-                # 処置を解除するときはここでも消す。
-                # 解除済みの古いアラートは残り続けるため、その人にもっと新しい検知があると、
-                # いまかかっている処置は新しい検知によるものかもしれない。誤って解除しない。
-                if await detections.has_newer(self.bot.db, interaction.guild.id, user_id, detection_id):
-                    await view_state.delete(self.bot.db, interaction.message.id)
-                    await interaction.edit_original_response(
-                        embed=warning_embed(
-                            "新しい検知があるため解除しません",
-                            "この検知は解除済みですが、同じ人により新しい検知が記録されています。"
-                            "いまかかっている処置がその検知によるものかもしれないため、自動では解除しません。"
-                            "処置を外す場合は、Discord のメンバー設定で対象を確かめてから解除してください。",
-                        ),
-                        view=None,
-                    )
-                    return
+                # 残る。同じままにすると次の同段階の検知でアラートが抑止されるため、ここでも消す。
                 self.cog.forget_stage(interaction.guild.id, user_id)
-                # ほかの経路で解除済みの記録を残し、この後も処置解除だけ続ける
-                # （再起動や押し直しで、解除済みの検知をもう一度書き換えない）。
+                # ほかの経路で解除済みの記録を残し、押し直しで検知をもう一度書き換えない。
                 await view_state.update_payload(
                     self.bot.db,
                     interaction.message.id,
@@ -350,6 +333,24 @@ class DetectionReleaseView(discord.ui.View):
                     fields={"released": True},
                     require_status=None,
                 )
+
+        # 解除済みのアラートは Discord に残り続けるため、その人に**より新しい検知**（実際に
+        # タイムアウト・隔離を適用したもの）があると、いまかかっている処置はその検知に
+        # よるものかもしれない。誤って処置を消さないよう、そのときは検知の解除だけにして
+        # 手動確認を案内する（検知 A の解除は済んでいるので、A の処置はもう残っていない）。
+        if await detections.has_newer(self.bot.db, interaction.guild.id, user_id, detection_id):
+            await view_state.delete(self.bot.db, interaction.message.id)
+            await interaction.edit_original_response(
+                embed=warning_embed(
+                    "検知は解除しました（処置は残しています）",
+                    "この検知は解除して危険度もリセットしましたが、同じ人により新しい検知が"
+                    "記録されています。いまかかっているタイムアウト・隔離がその検知によるもの"
+                    "かもしれないため、自動では解除しません。\n"
+                    "処置を外す場合は、Discord のメンバー設定で対象を確かめてから解除してください。",
+                ),
+                view=None,
+            )
+            return
 
         # Discord 側の処置解除（冪等）。失敗しても「解除済み」の記録は残し、
         # ボタンを残して失敗した処置だけ再試行できるようにする。
