@@ -946,3 +946,72 @@ async def test_update_panel_detects_a_concurrent_role_change_even_when_setting_r
         await ticket_service.update_panel(db, 402, guild_id=1, support_role_ids=[60], expect_support_role_ids=[99])
     stored = await ticket_service.get_panel(db, 402)
     assert stored is not None and stored.support_role_ids == [50]
+
+
+async def test_edit_detects_a_role_change_since_the_menu_was_opened(bot):
+    """メニューを開いた後に他の人がロールを変えていたら、古い画面のまま上書きしない。"""
+    cog = bot.get_cog("Tickets")
+    channel = _channel()
+    guild = _guild([_role(50), _role(60)], channels=[channel])
+    member = _member()
+    panel = await _make_panel(bot)
+    view = cog._build_panel_view(
+        guild=guild,
+        owner_id=member.id,
+        channel=channel,
+        category_id=None,
+        title_text=panel.title,
+        description_text=panel.description,
+        panel=panel,
+    )
+    # メニューを開いた後に、別の管理者がロールを入れ替えた。
+    await ticket_service.update_panel(bot.db, panel.message_id, guild_id=1, support_role_ids=[60])
+
+    interaction = _interaction(user=member, guild=guild, db=bot.db)
+    await _button(view, "サポートロールを外す").callback(interaction)
+
+    embed = interaction.edit_original_response.await_args.kwargs["embed"]
+    assert "他の操作で" in embed.description
+    stored = await ticket_service.get_panel(bot.db, panel.message_id)
+    assert stored is not None and stored.support_role_ids == [60]
+
+
+async def test_panel_locks_are_released_after_use(bot):
+    """使っていないパネルのロックは辞書に残さない（長期稼働で増え続けない）。"""
+    cog = bot.get_cog("Tickets")
+    channel = _channel()
+    guild = _guild([_role(50)], channels=[channel])
+    member = _member()
+    panel = await _make_panel(bot)
+    view = cog._build_panel_view(
+        guild=guild,
+        owner_id=member.id,
+        channel=channel,
+        category_id=None,
+        title_text=panel.title,
+        description_text=panel.description,
+        panel=panel,
+    )
+
+    await _button(view, "サポートロールを外す").callback(_interaction(user=member, guild=guild, db=bot.db))
+
+    assert cog._panel_locks == {}
+    assert cog._panel_lock_users == {}
+
+
+async def test_panel_view_problem_fetches_a_channel_missing_from_cache(bot):
+    """キャッシュに無いだけのチャンネルを「削除済み」と誤判定しない（REST で取り直す）。"""
+    channel = _channel(permissions={"view_channel": False})
+    guild = _guild([_role(50)], channels=[])
+    guild.get_channel = lambda channel_id: None
+    guild.fetch_channel = AsyncMock(return_value=channel)
+    member = _member()
+    _remember(guild, member)
+    panel = ticket_service.TicketPanel(message_id=1, guild_id=1, channel_id=2)
+
+    problem = await tickets_module._panel_view_problem(guild, panel, member)
+    assert problem is not None and "見る権限" in problem
+
+    # REST でも見つからない（本当に削除済み）なら、管理権限だけで扱えるよう許可する。
+    guild.fetch_channel = AsyncMock(side_effect=discord.NotFound(MagicMock(status=404), "unknown channel"))
+    assert await tickets_module._panel_view_problem(guild, panel, member) is None

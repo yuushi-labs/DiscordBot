@@ -173,7 +173,8 @@ def evaluate_support_roles(
     """サポートロールの拒否条件と警告を判定する（Discord 非依存の純粋関数）。
 
     `roles` の各要素は `id` / `exists`（既定 `True`）/ `name` / `mention` /
-    `is_default` / `managed` / `permissions`（危険権限の名前の並び）/ `position` を持つ辞書。
+    `is_default` / `managed` / `permissions`（危険権限の**名前のリスト**。それ以外の型は
+    空として扱う）/ `position` を持つ辞書。
     戻り値は `(拒否, 警告)` の並びで、各要素は `(コード, 表示に使う値)`。
     Discord オブジェクトの取得・実行者権限の確認・文面の組み立ては Cog に残す。
     """
@@ -192,7 +193,13 @@ def evaluate_support_roles(
         if role.get("managed"):
             problems.append(("managed", {"mention": mention}))
             continue
-        permissions = [str(value) for value in role.get("permissions") or []]
+        raw_permissions = role.get("permissions")
+        # 想定は権限名（文字列）の並び。型が違うものは「危険権限なし」として扱わず空にする。
+        permissions = (
+            [str(value) for value in raw_permissions]
+            if isinstance(raw_permissions, (list, tuple, set, frozenset))
+            else []
+        )
         blocked = [value for value in permissions if value in SUPPORT_ROLE_BLOCKED_PERMISSIONS]
         if blocked:
             problems.append(("blocked_permission", {"mention": mention, "permissions": blocked}))

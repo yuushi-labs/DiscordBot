@@ -160,7 +160,31 @@ def _can_manage_tickets(member: discord.abc.User | discord.Member | None) -> boo
     return bool(member.guild_permissions.administrator or member.guild_permissions.manage_channels)
 
 
-def _panel_view_problem(
+async def _fetch_category(guild: discord.Guild, category_id: int) -> discord.abc.GuildChannel | None:
+    """カテゴリをキャッシュから、無ければ REST で取得する。"""
+    channel = guild.get_channel(int(category_id))
+    if channel is not None:
+        return channel
+    try:
+        return await guild.fetch_channel(int(category_id))
+    except (discord.NotFound, discord.Forbidden, discord.HTTPException):
+        return None
+
+
+async def _text_channel(guild: discord.Guild, channel_id: int | None) -> discord.TextChannel | None:
+    """テキストチャンネルをキャッシュから、無ければ REST で取得する（キャッシュ切れを「削除」と誤判定しない）。"""
+    if channel_id is None:
+        return None
+    channel = guild.get_channel(int(channel_id))
+    if channel is None:
+        try:
+            channel = await guild.fetch_channel(int(channel_id))
+        except (discord.NotFound, discord.Forbidden, discord.HTTPException):
+            return None
+    return channel if isinstance(channel, discord.TextChannel) else None
+
+
+async def _panel_view_problem(
     guild: discord.Guild, panel: ticket_service.TicketPanel, member: discord.abc.User | discord.Member | None
 ) -> str | None:
     """パネルの元チャンネルを見られるか（見られない理由を返す）。
@@ -170,7 +194,10 @@ def _panel_view_problem(
     """
     channel = guild.get_channel(panel.channel_id)
     if channel is None:
-        return None
+        # キャッシュに無いだけかもしれない。取り直して、本当に無いときだけ「削除」として扱う。
+        channel = await _text_channel(guild, panel.channel_id)
+        if channel is None:
+            return None
     if not isinstance(channel, discord.TextChannel):
         return f"`{panel.channel_id}` はテキストチャンネルではありません。"
     if not isinstance(member, discord.Member) or not channel.permissions_for(member).view_channel:
@@ -1106,7 +1133,7 @@ async def panel_autocomplete(interaction: discord.Interaction, current: str) -> 
     choices: list[app_commands.Choice[str]] = []
     for panel in panels:
         # 見られない（チャンネルが無い・テキストではない・閲覧権限が無い）パネルは候補に出さない。
-        if _panel_view_problem(guild, panel, interaction.user) is not None:
+        if await _panel_view_problem(guild, panel, interaction.user) is not None:
             continue
         channel = guild.get_channel(panel.channel_id)
         # チャンネルが消えたパネルも整理できるよう候補には出すが、そうと分かる表示にする。
@@ -1126,16 +1153,28 @@ class Tickets(commands.Cog):
         self.bot = bot
         # 同じパネルの「保存 → 再描画」を直列化し、古い内容が見た目に残らないようにする。
         self._panel_locks: dict[int, asyncio.Lock] = {}
+        # ロックを使っている（待っている）人数。0 になったら辞書から外して増え続けないようにする。
+        self._panel_lock_users: dict[int, int] = {}
 
     @asynccontextmanager
     async def _panel_lock(self, message_id: int) -> AsyncIterator[None]:
         """パネル（メッセージ ID）単位で保存と再描画を直列化する。"""
-        lock = self._panel_locks.get(int(message_id))
+        key = int(message_id)
+        lock = self._panel_locks.get(key)
         if lock is None:
             lock = asyncio.Lock()
-            self._panel_locks[int(message_id)] = lock
-        async with lock:
-            yield
+            self._panel_locks[key] = lock
+            self._panel_lock_users[key] = 0
+        self._panel_lock_users[key] += 1
+        try:
+            async with lock:
+                yield
+        finally:
+            # 待っている人がいれば 0 にならないので、解放直後に別の利用者が来ても取り違えない。
+            self._panel_lock_users[key] -= 1
+            if self._panel_lock_users[key] <= 0:
+                self._panel_lock_users.pop(key, None)
+                self._panel_locks.pop(key, None)
 
     async def cog_load(self) -> None:
         self.bot.add_view(TicketPanelView())
@@ -1341,6 +1380,8 @@ class Tickets(commands.Cog):
             "title": title_text,
             "description": description_text,
             "role_ids": list(panel.support_role_ids) if panel is not None else [],
+            # メニューを開いた時点のロール一覧。保存時の同時編集の検知に使う。
+            "original_role_ids": list(panel.support_role_ids) if panel is not None else [],
             # 設置中の二重実行を防ぐ（連打でパネルが 2 枚できるのを阻止する）。
             "publishing": False,
         }
@@ -1360,8 +1401,8 @@ class Tickets(commands.Cog):
             """設置先のチャンネルが今も使えるか（権限の取り消しを設置前に知らせる）。"""
             if channel is None:
                 return "設置先のチャンネルが見つかりません。"
-            fresh = guild.get_channel(channel.id)
-            if not isinstance(fresh, discord.TextChannel):
+            fresh = await _text_channel(guild, channel.id)
+            if fresh is None:
                 return "設置先のチャンネルが見つかりません。"
             return channel_usable_problem(fresh, guild.me)
 
@@ -1418,7 +1459,7 @@ class Tickets(commands.Cog):
                 )
                 return
             # メニューを開いたあとにパネルのチャンネルの閲覧権限を外されていたら、内容を扱わない。
-            if problem := _panel_view_problem(guild, latest, await _fresh_member(guild, interaction.user)):
+            if problem := await _panel_view_problem(guild, latest, await _fresh_member(guild, interaction.user)):
                 await _respond_panel(interaction, error_embed("保存できません", problem), view=view)
                 return
             target_ids = list(latest.support_role_ids) if role_ids is None else list(role_ids)
@@ -1440,8 +1481,9 @@ class Tickets(commands.Cog):
                         title=title,
                         description=description,
                         support_role_ids=None if role_ids is None else target_ids,
-                        # 読んだ時点の一覧を期待値にする（ロールを変えるときも同時編集を検知する）。
-                        expect_support_role_ids=list(latest.support_role_ids),
+                        # メニューを開いた時点の一覧を期待値にする（開いた後に他の人が変えていたら
+                        # 古い画面のまま上書きせず、開き直しを促す）。
+                        expect_support_role_ids=list(state["original_role_ids"]),
                     )
                 except ValueError as error:
                     await _respond_panel(interaction, error_embed("保存できません", str(error)), view=view)
@@ -1457,6 +1499,7 @@ class Tickets(commands.Cog):
                 state["title"] = updated.title
                 state["description"] = updated.description
                 state["role_ids"] = list(updated.support_role_ids)
+                state["original_role_ids"] = list(updated.support_role_ids)
                 embed = current_embed()
                 if warnings:
                     field(embed, "⚠️ 注意", _clip("\n".join(warnings), 1000), inline=False)
@@ -1512,8 +1555,8 @@ class Tickets(commands.Cog):
                 )
                 return
             # メニューを開いている間にチャンネルやカテゴリが変わっている可能性がある。
-            fresh_channel = guild.get_channel(channel.id)
-            if not isinstance(fresh_channel, discord.TextChannel):
+            fresh_channel = await _text_channel(guild, channel.id)
+            if fresh_channel is None:
                 await _respond_panel(
                     interaction,
                     error_embed("設置できません", "設置先のチャンネルが見つかりません。"),
@@ -1524,7 +1567,9 @@ class Tickets(commands.Cog):
             if problem:
                 await _respond_panel(interaction, error_embed("設置できません", problem), view=view)
                 return
-            if category_id is not None and not isinstance(guild.get_channel(category_id), discord.CategoryChannel):
+            if category_id is not None and not isinstance(
+                guild.get_channel(category_id) or await _fetch_category(guild, category_id), discord.CategoryChannel
+            ):
                 await _respond_panel(
                     interaction,
                     error_embed("設置できません", "カテゴリが見つかりません。"),
@@ -1765,7 +1810,7 @@ class Tickets(commands.Cog):
             )
             return
         channel = guild.get_channel(panel.channel_id)
-        if problem := _panel_view_problem(guild, panel, ctx.author):
+        if problem := await _panel_view_problem(guild, panel, ctx.author):
             await ctx.reply(embed=error_embed("操作できません", problem), mention_author=False)
             return
         if ctx.interaction is None:
@@ -1811,7 +1856,10 @@ class Tickets(commands.Cog):
                 embed=info_embed("チケットパネルはありません", "`/ticket panel` でパネルを設置できます。"),
             )
             return
-        visible = [panel for panel in panels if _panel_view_problem(guild, panel, ctx.author) is None]
+        visible = []
+        for panel in panels:
+            if await _panel_view_problem(guild, panel, ctx.author) is None:
+                visible.append(panel)
         if ctx.interaction is None:
             # プレフィックスの返信はチャンネル全員が読める。非公開チャンネルのパネル名や ID を
             # 流さないよう、`@everyone` が見られるチャンネルのパネルだけを出す。
