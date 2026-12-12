@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import re
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
@@ -515,6 +516,52 @@ def test_settings_role_fields_use_multi_select_and_accept_lists(seeded):
         bot_bridge.set_snapshot({"ready": False, "guilds": [], "latency_ms": None})
 
 
+def test_settings_role_order_only_change_is_not_blocked(seeded):
+    """複数選択は一覧順で送られる。保存値と並び順が違うだけなら「変更」とみなさず、権限で止めない。"""
+
+    async def seed() -> None:
+        database = Database(seeded)
+        await database.connect()
+        await guild_settings.update_settings(database, MANAGE_GUILD_ONLY, admin_role_ids=[2, 1])
+        await database.close()
+
+    asyncio.run(seed())
+    bot_bridge.set_snapshot(_ROLE_SNAPSHOT)
+    try:
+        app = create_app(settings=web_settings(seeded.parent), oauth_client=FakeOAuth())
+        with TestClient(app) as client:
+            me = login(client)
+            page = client.get(f"/guilds/{MANAGE_GUILD_ONLY}/settings")
+            assert page.status_code == 200
+            # ブラウザと同じく、表示時点の AI 設定（ai_base_*）と ON のチェックボックスも一緒に送る。
+            ai_base = dict(re.findall(r'name="(ai_base_[^"]+)" value="([^"]*)"', page.text))
+            assert ai_base
+            checked = dict.fromkeys(
+                re.findall(
+                    r'name="(dry_run|ephemeral_public_commands|ai_moderation_enabled|ai_dry_run)" value="1"\s+checked',
+                    page.text,
+                ),
+                "1",
+            )
+            # サーバー管理のみ（MANAGE_GUILD）でも、並び順だけの送信は保存できる。
+            response = client.post(
+                f"/guilds/{MANAGE_GUILD_ONLY}/settings",
+                data={
+                    "csrf": me["csrf"],
+                    "preset": "standard",
+                    "admin_role_ids": ["", "1", "2"],
+                    **ai_base,
+                    **checked,
+                },
+                follow_redirects=False,
+            )
+            assert response.status_code == 302
+            assert "saved=1" in response.headers["location"]
+            assert client.get(f"/api/guilds/{MANAGE_GUILD_ONLY}/settings").json()["admin_role_ids"] == [1, 2]
+    finally:
+        bot_bridge.set_snapshot({"ready": False, "guilds": [], "latency_ms": None})
+
+
 def test_settings_keeps_saved_roles_missing_from_the_role_list(seeded):
     """Bot のロール一覧に無い保存済み ID（削除済み・未取得）も選択状態で表示し、保存で消さない。"""
 
@@ -534,6 +581,42 @@ def test_settings_keeps_saved_roles_missing_from_the_role_list(seeded):
             assert page.status_code == 200
             assert 'value="42" selected' in page.text
             assert "一覧にないロール" in page.text
+    finally:
+        bot_bridge.set_snapshot({"ready": False, "guilds": [], "latency_ms": None})
+
+
+def test_welcome_auto_role_order_only_change_is_not_blocked(tmp_path):
+    """自動付与ロールも並び順だけの違いは「変更」とみなさない（サーバー管理のみでも保存できる）。"""
+    from services import welcome as welcome_service
+
+    async def seed() -> None:
+        database = Database(tmp_path / "web.db")
+        await database.connect()
+        await guild_settings.update_settings(database, MANAGE_GUILD_ONLY, log_channel_id=555)
+        await welcome_service.update_settings(database, MANAGE_GUILD_ONLY, auto_role_ids=[2, 1], enabled=True)
+        await database.close()
+
+    asyncio.run(seed())
+    bot_bridge.set_snapshot(_ROLE_SNAPSHOT)
+    try:
+        app = create_app(settings=web_settings(tmp_path), oauth_client=FakeOAuth())
+        with TestClient(app) as client:
+            me = login(client)
+            response = client.post(
+                f"/guilds/{MANAGE_GUILD_ONLY}/welcome",
+                data={
+                    "csrf": me["csrf"],
+                    "auto_role_ids": ["", "1", "2"],
+                    "enabled": "1",
+                    "embed_color": "#123456",
+                    "embed_title": "ようこそ",
+                    "join_message": "{user} さん、ようこそ！",
+                    "leave_message": "またね",
+                },
+                follow_redirects=False,
+            )
+            assert response.status_code == 302
+            assert "saved=1" in response.headers["location"]
     finally:
         bot_bridge.set_snapshot({"ready": False, "guilds": [], "latency_ms": None})
 

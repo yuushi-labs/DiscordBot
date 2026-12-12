@@ -1094,7 +1094,10 @@ def create_app(
     def role_settings_changed(current: guild_settings.GuildSettings, payload: dict[str, Any]) -> bool:
         """ロール系の値が実際に変わるか（変わらないフォーム送信で権限を要求しない）。"""
         for key in ("admin_role_ids", "exempt_role_ids"):
-            if key in payload and _require_int_list(payload.get(key), field_name="ロール") != getattr(current, key):
+            # 複数選択は画面の並び順で送られるため、順序だけの違いは変更とみなさない。
+            if key in payload and not role_validation.ids_equal(
+                _require_int_list(payload.get(key), field_name="ロール"), getattr(current, key)
+            ):
                 return True
         return bool(
             "quarantine_role_id" in payload
@@ -1336,7 +1339,7 @@ def create_app(
             current = await welcome.get_settings(database, guild_id)
             role_validation.validate_welcome_fields(bot_bridge.find_guild(guild_id), fields, current=current)
             auto_roles = fields.get("auto_role_ids", current.auto_role_ids)
-            auto_roles_changed = fields.get("auto_role_ids", current.auto_role_ids) != current.auto_role_ids
+            auto_roles_changed = not role_validation.ids_equal(auto_roles, current.auto_role_ids)
             enabling = bool(fields["enabled"]) and not current.enabled
             if (auto_roles_changed or (enabling and auto_roles)) and not role_validation.can_assign_role_hierarchy(
                 guild, dev=session.dev
@@ -1698,7 +1701,7 @@ def create_app(
             if "enabled" in payload:
                 fields["enabled"] = welcome.strict_bool(payload["enabled"], field_name="enabled")
             auto_roles = fields.get("auto_role_ids", current.auto_role_ids)
-            auto_roles_changed = fields.get("auto_role_ids", current.auto_role_ids) != current.auto_role_ids
+            auto_roles_changed = not role_validation.ids_equal(auto_roles, current.auto_role_ids)
             enabling = bool(fields.get("enabled", current.enabled)) and not current.enabled
             if (auto_roles_changed or (enabling and auto_roles)) and not role_validation.can_assign_role_hierarchy(
                 guild, dev=session.dev
