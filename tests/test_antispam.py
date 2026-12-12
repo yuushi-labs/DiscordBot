@@ -552,3 +552,10 @@ def test_wrapped_ipv6_urls_match_bare_urls():
 def test_query_bracket_variants_are_different_links():
     # 7-10: クエリの `]` の有無で URL が違えば、同じリンクとして数えない。
     assert antispam.extract_links("https://example.com/?q=[x]") != antispam.extract_links("https://example.com/?q=[x")
+
+
+def test_wrapped_url_with_trailing_punctuation_matches_bare():
+    # 9: `[URL]。` のように括弧の外に句読点が付いても、素の URL と同じキーになる。
+    assert antispam.extract_links("[https://example.com/path]。") == antispam.extract_links("https://example.com/path")
+    # 囲んだ自サーバー招待も自サーバーのものとして除外される。
+    assert antispam.extract_links("[discord.gg/ourcode]。", own_invite_codes={"ourcode"}) == set()

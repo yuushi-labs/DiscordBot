@@ -194,7 +194,9 @@ def _links_for(content: str) -> frozenset[str]:
         outside.append(content[last : match.start()])
         last = match.end()
         before = content[match.start() - 1] if match.start() > 0 else ""
-        url = _unwrap_brackets(match.group(0), before)
+        # 末尾の句読点を先に落としてから、貼り付け時の角括弧の囲みを外す
+        # （`[https://…]。` のように括弧の外に句読点が付くことがある）。
+        url = _unwrap_brackets(_strip_url_trail(match.group(0)), before)
         code = _invite_code_of(url)
         if code is not None:
             links.add(f"invite:{code}")
