@@ -335,15 +335,19 @@ async def test_paging_uses_the_message_page_after_restart(bot):
     assert "(2/" in edited.title
 
 
-async def test_legacy_genre_title_still_pages_correctly(bot):
-    """名前を変える前のタイトル（📌 固定メッセージ）のメッセージでも前後移動できる。"""
+@pytest.mark.parametrize("legacy_title", [title for title, _ in help_cog.LEGACY_GENRE_TITLES])
+async def test_legacy_genre_title_still_pages_correctly(bot, legacy_title):
+    """名前を変える前のタイトルのメッセージでも前後移動できる（別名の経路を通る）。"""
     viewer = help_cog.Viewer(is_admin=True)
     pages = help_cog.help_pages(bot, viewer)
     sticky_pages = [page for page in pages if page.genre_key == "sticky"]
     assert len(sticky_pages) >= 2
 
     legacy_embed = help_cog.build_genre_embed(bot, help_cog.GENRE_BY_KEY["sticky"], sticky_pages[-1].sub_page, viewer)
-    legacy_embed.title = f"📌 固定メッセージ ({len(sticky_pages)}/{len(sticky_pages)})"
+    assert not legacy_title.startswith(
+        f"{help_cog.GENRE_BY_KEY['sticky'].emoji} {help_cog.GENRE_BY_KEY['sticky'].label}"
+    )
+    legacy_embed.title = f"{legacy_title} ({len(sticky_pages)}/{len(sticky_pages)})"
     interaction = _interaction(_member(perms=("administrator",)), embed=legacy_embed)
 
     view = help_cog.HelpView(bot, 0)  # 再起動後の登録済み View
