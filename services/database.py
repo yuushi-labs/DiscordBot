@@ -17,7 +17,7 @@ from typing import Any
 
 import aiosqlite
 
-SCHEMA_VERSION = 18
+SCHEMA_VERSION = 19
 
 SCHEMA_V1 = """
 CREATE TABLE IF NOT EXISTS schema_version (
@@ -580,6 +580,21 @@ CREATE TABLE IF NOT EXISTS backup_config (
 """
 
 
+# v19: 分散スパム（クロスユーザー連投）検知時の一時スローモード。
+# 元の秒数・実際に設定した秒数・復元予定時刻を残し、再起動後も自動復元できるようにする。
+SCHEMA_V19 = """
+CREATE TABLE IF NOT EXISTS channel_guards (
+    channel_id        INTEGER PRIMARY KEY,
+    guild_id          INTEGER NOT NULL,
+    original_delay    INTEGER NOT NULL DEFAULT 0,
+    applied_delay     INTEGER NOT NULL DEFAULT 0,
+    active            INTEGER NOT NULL DEFAULT 0,
+    applied_at        TEXT,
+    restore_at        TEXT,
+    last_trigger_at   TEXT NOT NULL
+);
+"""
+
 # v17: 不正 Bot 追加・外部 Bot/Webhook 監視（`bot_guard`）。ギルドごとの明示 opt-in（既定 OFF）。
 #
 # - `anti_bot_add_enabled` / `bot_webhook_guard_enabled` はギルドが明示的に ON にしたときだけ動く。
@@ -702,6 +717,7 @@ MIGRATIONS: tuple[tuple[int, str], ...] = (
     (16, SCHEMA_V16),
     (17, SCHEMA_V17),
     (18, SCHEMA_V18),
+    (19, SCHEMA_V19),
 )
 
 

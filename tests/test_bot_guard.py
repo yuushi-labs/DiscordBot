@@ -1070,3 +1070,15 @@ async def test_partial_role_removal_is_reported(bot, db, monkeypatch):
     removed = [role.id for call in actor.removed_roles for role in call]
     assert removed == [11]
     assert logs and "一部" in str(logs[-1].to_dict())
+
+
+def test_strong_signals_can_skip_unverified_invites():
+    """招待一覧を取得できなかったときは、招待を理由に削除しない（include_invites=False）。"""
+    from services import bot_guard
+
+    content = "招待 https://discord.gg/somecode"
+    assert [s.kind for s in bot_guard.strong_signals(content)] == ["invite"]
+    assert bot_guard.strong_signals(content, include_invites=False) == []
+    # 招待以外の強いシグナルは残る。
+    signs = bot_guard.strong_signals("https://discord.gg/somecode @everyone", everyone=True, include_invites=False)
+    assert [s.kind for s in signs] == ["everyone"]
