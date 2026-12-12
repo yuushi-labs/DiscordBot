@@ -1633,11 +1633,23 @@ def create_app(
         database = db(request)
         current = await guild_settings.get_settings(database, guild_id)
         # 並び順だけが違うロール指定は「変更なし」として捨てる（HTML の保存と同じ扱い）。
+        # 認可（role_settings_changed）は数値に直した ID で比べるので、ここでも先に数値へ直す。
+        # 直さずに比べると `["01"]` のような表記の違いで「変更」と読まれ、
+        # 権限のない利用者が書き込みまで通ってしまう。
+        dropped_unchanged_roles = False
         for key in ("admin_role_ids", "exempt_role_ids"):
-            if key in payload and role_validation.ids_equal(payload.get(key), getattr(current, key)):
-                payload.pop(key)
-        if not {key for key in payload if key != "csrf"}:
-            # 変更する項目がない（並び順だけのロール指定など）。書き込まずに現在の設定を返す。
+            if key in payload:
+                try:
+                    # null も「空のリスト」として扱う（認可・保存の解釈にそろえる）。
+                    parsed_role_ids = _require_int_list(payload[key], field_name="ロール")
+                except ValueError as error:
+                    raise HTTPException(status_code=400, detail=str(error)) from error
+                payload[key] = parsed_role_ids
+                if role_validation.ids_equal(parsed_role_ids, getattr(current, key)):
+                    payload.pop(key)
+                    dropped_unchanged_roles = True
+        if dropped_unchanged_roles and not {key for key in payload if key != "csrf"}:
+            # 並び順だけのロール指定で、ほかに変更がない。書き込まずに現在の設定を返す。
             return settings_api_view(current)
         # ドライラン OFF（隔離の実発動）を含め、付与系の設定はここで認可する。
         # 保存トランザクション内でも同じ状態で再確認する（下の dry_run_disable_authorized）。
