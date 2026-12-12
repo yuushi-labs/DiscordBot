@@ -1403,6 +1403,8 @@ async def test_reconcile_keeps_the_mark_when_the_history_is_truncated(bot, db):
     kept = await sticky_service.get_sticky(db, GUILD, CHANNEL)
     assert kept.last_message_id is None
     assert kept.pending_since is not None
+    # 削除確認には「見つからなかった」ではなく「特定できなかった」と伝える。
+    assert "200" in cog._reconcile_notes[CHANNEL]
 
 
 async def test_post_waits_for_the_interval_after_adopting(bot, db):
@@ -1634,6 +1636,8 @@ async def test_reconcile_does_not_guess_between_identical_messages(bot, db):
     kept = await sticky_service.get_sticky(db, GUILD, CHANNEL)
     assert kept.last_message_id is None
     assert kept.pending_since is not None
+    # 削除確認には「見つからなかった」ではなく「特定できなかった」と伝える。
+    assert "複数" in cog._reconcile_notes[CHANNEL]
 
 
 async def test_prune_runs_for_a_disabled_guild(bot, db):

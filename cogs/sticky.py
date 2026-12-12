@@ -501,7 +501,7 @@ class Sticky(commands.Cog):
                 guild_id,
                 channel_id,
             )
-            self._reconcile_notes[channel_id] = "メッセージ履歴を 200 件さかのぼっても見つかりません"
+            self._reconcile_notes[channel_id] = "履歴が 200 件を超えているため、送信した投稿を特定できませんでした"
             return False
         # 同じ本文の投稿が 1 件だけなら、それを引き継ぐ。複数あるときは、どれが送信した
         # ものか履歴から区別できないので、取り違えて別の投稿を消さないよう印を残して
