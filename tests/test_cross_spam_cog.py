@@ -15,7 +15,7 @@ from unittest.mock import AsyncMock, MagicMock
 import discord
 import pytest
 
-from services import guild_settings, heat, slowmode, tuning
+from services import antispam, guild_settings, heat, slowmode, tuning
 
 GUILD = 99
 CHANNEL = 11
@@ -415,3 +415,47 @@ async def test_restore_gives_up_after_max_age(bot, db):
     )
     assert await cog.restore_slowmodes(now=later) == 0
     assert await slowmode.active_guards(db, GUILD) == []
+
+
+async def test_cluster_heat_is_deferred_while_local_decision_is_pending(bot, db):
+    # 1: 個人単位の判定が終わっていない投稿者には、クラスタの Heat を後回しにする。
+    await _enable(db)
+    cog = _cog(bot)
+    channel = _channel()
+    settings = await guild_settings.get_settings(db, GUILD)
+    history = (
+        antispam.ChannelPost(author_id=9800, content="参加しませんか a8F3kL9z", timestamp=100.0),
+        antispam.ChannelPost(author_id=9801, content="参加しませんか x7K2pQ9", timestamp=100.4),
+    )
+    cog._pending_local.add((GUILD, 9800))
+    message = _message("参加しませんか m4N8vB2", author=_member(9802), channel=channel)
+    detected = await cog._handle_cross_spam(message, settings, 101.0, set(), history=history, include_invites=True)
+    assert detected is True
+    # 個人判定中の人にはまだ加算しない（後回し）。
+    assert await _get_heat(db, 9800) == 0.0
+    assert (GUILD, 9800) in cog._deferred_cross
+    # 判定が終わったら加算される。
+    cog._pending_local.discard((GUILD, 9800))
+    await cog._flush_deferred_cross(message, settings, (GUILD, 9800))
+    assert await _get_heat(db, 9800) == pytest.approx(6.0, abs=0.1)
+    assert (GUILD, 9800) not in cog._deferred_cross
+
+
+async def test_restore_keeps_guard_on_transport_error(bot, db):
+    # 8: 通信エラー（OSError）でも他のチャンネルの復元を止めず、記録は残して再試行する。
+    await _enable(db)
+    cog = _cog(bot)
+    channel = _channel(slowmode_delay=3)
+    for index, salt in enumerate(("a8F3kL9z", "x7K2pQ9", "m4N8vB2")):
+        await cog.on_message(
+            _message(
+                f"無料配布中です。今すぐこちらへ {salt}",
+                author=_member(9900 + index),
+                channel=channel,
+                message_id=2000 + index,
+            )
+        )
+    bot.fetch_channel = AsyncMock(side_effect=OSError("connection reset"))  # type: ignore[method-assign]
+    later = datetime.now(UTC) + timedelta(seconds=tuning.CROSS_SPAM_SLOWMODE_RESTORE_SECONDS + 1)
+    assert await cog.restore_slowmodes(now=later) == 0
+    assert len(await slowmode.active_guards(db, GUILD)) == 1

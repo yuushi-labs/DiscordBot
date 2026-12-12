@@ -480,6 +480,10 @@ class AntiRaid(commands.Cog):
         self._cross_alert: dict[tuple[int, int, frozenset[int]], float] = {}
         # 分散スパムで Heat を加算した時刻（ユーザー単位。同じ人に繰り返し加算しない）。
         self._cross_heat: dict[tuple[int, int], float] = {}
+        # 個人単位の判定がまだ終わっていない投稿者（その人の処置段階をクラスタの Heat で
+        # 押し上げないよう、加算を後回しにする）。
+        self._pending_local: set[tuple[int, int]] = set()
+        self._deferred_cross: dict[tuple[int, int], tuple[float, int]] = {}
         self._last_stage: dict[tuple[int, int], str] = {}
         self._joins: dict[int, deque[float]] = defaultdict(deque)
         self._audit_counts: dict[tuple[int, int, str], deque[float]] = defaultdict(deque)
@@ -549,7 +553,13 @@ class AntiRaid(commands.Cog):
         current = timeutil.parse_datetime(now) or datetime.now(UTC)
         restored = 0
         for guard in guards:
-            if await self._restore_guard(guard, now=current):
+            try:
+                done = await self._restore_guard(guard, now=current)
+            except Exception:
+                # 想定外の失敗が 1 件あっても、他のチャンネルの復元は続ける。
+                logger.exception("一時スローモードの復元中にエラーが発生しました channel=%s", guard.channel_id)
+                continue
+            if done:
                 restored += 1
         self._prune_channel_history()
         return restored
@@ -567,7 +577,7 @@ class AntiRaid(commands.Cog):
         except discord.NotFound:
             await self._close_guard(guard)
             return False
-        except (discord.Forbidden, discord.HTTPException):
+        except (discord.Forbidden, discord.HTTPException, OSError):
             logger.warning("チャンネルを取得できないため復元を保留します channel=%s", guard.channel_id)
             return await self._abandon_stale_guard(guard, now=now)
         current = max(0, int(getattr(channel, "slowmode_delay", 0) or 0))
@@ -587,7 +597,7 @@ class AntiRaid(commands.Cog):
         except discord.Forbidden:
             logger.warning("権限がないため一時スローモードを戻せませんでした channel=%s", guard.channel_id)
             return await self._abandon_stale_guard(guard, now=now)
-        except discord.HTTPException:
+        except (discord.HTTPException, OSError):
             # 一時的な失敗は次回の周期で再試行する（24 時間たっても戻せなければ諦める）。
             logger.warning("一時スローモードの復元に失敗しました（再試行します） channel=%s", guard.channel_id)
             return await self._abandon_stale_guard(guard, now=now)
@@ -624,8 +634,9 @@ class AntiRaid(commands.Cog):
         ]
         for key in idle:
             self._channel_recent.pop(key, None)
-        for mapping in (self._cross_alert, self._cross_heat):
-            for key, stamp in list(mapping.items()):
+        for mapping in (self._cross_alert, self._cross_heat, self._deferred_cross):
+            for key, value in list(mapping.items()):
+                stamp = value[0] if isinstance(value, tuple) else value
                 if now - stamp > _CHANNEL_HISTORY_IDLE_SECONDS:
                     mapping.pop(key, None)
 
@@ -1054,6 +1065,7 @@ class AntiRaid(commands.Cog):
         now: float,
         own_invite_codes: set[str],
         *,
+        history: tuple[antispam.ChannelPost, ...] = (),
         include_invites: bool = True,
     ) -> bool:
         """チャンネル直近の投稿から分散スパムを検知し、Heat 加算・通知・一時スローモードを行う。
@@ -1064,9 +1076,8 @@ class AntiRaid(commands.Cog):
         戻り値は「分散スパムとして扱った（AI 判定へ回さない）」かどうか。
         """
         channel_key = (message.guild.id, message.channel.id)
-        posts = self._channel_recent[channel_key]
         cluster = antispam.detect_cross_spam(
-            list(posts),
+            list(history),
             author_id=message.author.id,
             content=message.content,
             now=now,
@@ -1088,30 +1099,21 @@ class AntiRaid(commands.Cog):
         added: dict[int, float] = {}
         for user_id in cluster.author_ids:
             heat_key = (message.guild.id, user_id)
-            last_heat = self._cross_heat.get(heat_key)
-            if last_heat is not None and now - last_heat < tuning.CROSS_SPAM_CLUSTER_COOLDOWN_SECONDS:
+            if heat_key in self._pending_local:
+                # その人の個人単位の判定が終わるまで加算を後回しにする（処置段階を押し上げない）。
+                self._deferred_cross.setdefault(heat_key, (weight, message.channel.id))
                 continue
-            self._cross_heat[heat_key] = now
-            total_heat, _stage = await heat.register_violation(
-                self.bot.db,
-                message.guild.id,
+            total_heat = await self._add_cross_heat(
+                message,
+                settings,
                 user_id,
                 weight,
-                preset=settings.preset,
-                overrides=settings.overrides,
-            )
-            added[user_id] = total_heat
-            await detections.record(
-                self.bot.db,
-                guild_id=message.guild.id,
-                user_id=user_id,
-                rule="cross_spam",
-                heat=total_heat,
-                action="log_only" if settings.dry_run else "cross_spam_alert",
-                dry_run=settings.dry_run,
+                now,
                 channel_id=message.channel.id,
                 message_id=message.id if user_id == message.author.id else None,
             )
+            if total_heat is not None:
+                added[user_id] = total_heat
 
         slowmode_result = await self._guard_channel(message.channel, settings)
         embed = _cross_spam_alert_embed(
@@ -1142,9 +1144,10 @@ class AntiRaid(commands.Cog):
         now = time.monotonic()
         # チャンネル履歴は待ち合わせの前に記録する（後から届いた投稿を先に処理したときに、
         # 時刻の順序と時間窓がずれないように）。自分の投稿は判定で同じ投稿者として除外される。
-        self._channel_recent[(message.guild.id, message.channel.id)].append(
-            antispam.ChannelPost(author_id=message.author.id, content=message.content, timestamp=now)
-        )
+        channel_posts = self._channel_recent[(message.guild.id, message.channel.id)]
+        channel_posts.append(antispam.ChannelPost(author_id=message.author.id, content=message.content, timestamp=now))
+        # 待ち合わせの間に履歴が押し出されても取りこぼさないよう、その時点の写しを渡す。
+        channel_snapshot = tuple(channel_posts)
         own_invite_codes, invites_verified = await self._own_invite_codes(message.guild)
         signals = antispam.detect_signals(
             message.content,
@@ -1168,7 +1171,7 @@ class AntiRaid(commands.Cog):
         # 複数人の分散スパム（クロスユーザー連投）。個人単位のシグナルが無くても、
         # チャンネル内で別ユーザーの投稿と類似又は同じリンクでつながれば検知する。
         clustered = await self._handle_cross_spam(
-            message, settings, now, own_invite_codes, include_invites=invites_verified
+            message, settings, now, own_invite_codes, history=channel_snapshot, include_invites=invites_verified
         )
         if signals:
             return
@@ -1176,6 +1179,44 @@ class AntiRaid(commands.Cog):
         # ローカルでも分散スパムでも検知しなかった投稿だけを AI へ回す。
         if not clustered:
             await self._ai_review(message, settings)
+
+    async def _add_cross_heat(
+        self,
+        message: discord.Message,
+        settings: GuildSettings,
+        user_id: int,
+        weight: float,
+        now: float,
+        *,
+        channel_id: int,
+        message_id: int | None = None,
+    ) -> float | None:
+        """分散スパムの Heat を 1 人分加算し、検知として記録する（クールダウン中は None）。"""
+        heat_key = (message.guild.id, user_id)
+        last_heat = self._cross_heat.get(heat_key)
+        if last_heat is not None and now - last_heat < tuning.CROSS_SPAM_CLUSTER_COOLDOWN_SECONDS:
+            return None
+        self._cross_heat[heat_key] = now
+        total_heat, _stage = await heat.register_violation(
+            self.bot.db,
+            message.guild.id,
+            user_id,
+            weight,
+            preset=settings.preset,
+            overrides=settings.overrides,
+        )
+        await detections.record(
+            self.bot.db,
+            guild_id=message.guild.id,
+            user_id=user_id,
+            rule="cross_spam",
+            heat=total_heat,
+            action="log_only" if settings.dry_run else "cross_spam_alert",
+            dry_run=settings.dry_run,
+            channel_id=channel_id,
+            message_id=message_id,
+        )
+        return total_heat
 
     async def _handle_local_signals(
         self,
@@ -1185,6 +1226,30 @@ class AntiRaid(commands.Cog):
         signals: list[antispam.Signal],
     ) -> None:
         """1 投稿分のシグナルから Heat を加算し、段階的処置・記録・通知を行う。"""
+        self._pending_local.add(key)
+        try:
+            await self._apply_local_signals(message, settings, key, signals)
+        finally:
+            self._pending_local.discard(key)
+            await self._flush_deferred_cross(message, settings, key)
+
+    async def _flush_deferred_cross(
+        self, message: discord.Message, settings: GuildSettings, key: tuple[int, int]
+    ) -> None:
+        """後回しにした分散スパムの Heat を、個人単位の判定が終わった後に加算する。"""
+        deferred = self._deferred_cross.pop(key, None)
+        if deferred is None:
+            return
+        weight, channel_id = deferred
+        await self._add_cross_heat(message, settings, key[1], weight, time.monotonic(), channel_id=channel_id)
+
+    async def _apply_local_signals(
+        self,
+        message: discord.Message,
+        settings: GuildSettings,
+        key: tuple[int, int],
+        signals: list[antispam.Signal],
+    ) -> None:
         weights = heat.weights_for(settings.overrides)
         total_heat, stage = await heat.register_violation(
             self.bot.db,

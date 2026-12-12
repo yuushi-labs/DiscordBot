@@ -92,40 +92,56 @@ def has_foreign_invite(content: str, own_codes: set[str] | None = None) -> bool:
 
 # 招待リンクとして扱うホスト（`discord.gg/xxx` 等）。パスやクエリに招待の文字列が
 # 入っているだけの別サイトを招待と誤認しないため、ホストで判定する。
-_INVITE_HOSTS = frozenset(
-    {
-        "discord.gg",
-        "discord.me",
-        "discord.com",
-        "discordapp.com",
-        "www.discord.gg",
-        "www.discord.me",
-        "www.discord.com",
-        "www.discordapp.com",
-    }
-)
+_INVITE_SHORT_HOSTS = frozenset({"discord.gg", "discord.me", "www.discord.gg", "www.discord.me"})
+_INVITE_PATH_HOSTS = frozenset({"discord.com", "discordapp.com", "www.discord.com", "www.discordapp.com"})
+# 招待コードとして受け付ける文字（`_INVITE_RE` と同じ）。
+_INVITE_CODE_RE = re.compile(r"[A-Za-z0-9-]+\Z")
+
+
+def _strip_url_trail(url: str) -> str:
+    """URL 末尾の句読点を落とす（IPv6 ホストの閉じ括弧 `]` は残す）。"""
+    cleaned = url
+    while cleaned and cleaned[-1] in _URL_TRAIL:
+        if cleaned[-1] == "]" and "[" in cleaned:
+            break
+        cleaned = cleaned[:-1]
+    return cleaned
 
 
 def _url_parts(url: str) -> SplitResult | None:
-    """比較用に分解した URL。ホストが無い・壊れているものは `None`。"""
+    """比較用に分解した URL。ホストが無い・ポートが不正・壊れているものは `None`。"""
     try:
-        parts = urlsplit(url.rstrip(_URL_TRAIL))
+        parts = urlsplit(_strip_url_trail(url))
+        # 不正なポート（数値以外・範囲外）はここで ValueError になる。
+        _ = parts.port
     except ValueError:
         return None
-    if not parts.netloc or any(char.isspace() for char in parts.netloc):
+    if not parts.hostname or any(char.isspace() for char in parts.netloc):
         return None
     return parts
 
 
-def _is_invite_url(url: str) -> bool:
-    """Discord の招待 URL か（ホストとパスで判定する）。"""
+def _invite_code_of(url: str) -> str | None:
+    """招待 URL なら招待コードを返す（ホストとパスで判定する）。"""
     parts = _url_parts(url)
     if parts is None:
-        return False
-    host = parts.netloc.lower().split(":")[0]
-    if host not in _INVITE_HOSTS:
-        return False
-    return host.endswith((".gg", ".me")) or parts.path.lower().startswith(("/invite/", "/invite"))
+        return None
+    host = (parts.hostname or "").lower()
+    segments = [segment for segment in parts.path.split("/") if segment]
+    if host in _INVITE_SHORT_HOSTS:
+        code = segments[0] if segments else ""
+    elif host in _INVITE_PATH_HOSTS:
+        if len(segments) < 2 or segments[0].lower() != "invite":
+            return None  # `/invite` で始まるだけの別ページは招待ではない
+        code = segments[1]
+    else:
+        return None
+    return code.lower() if _INVITE_CODE_RE.fullmatch(code) else None
+
+
+def _is_invite_url(url: str) -> bool:
+    """Discord の招待 URL か（ホストとパスで判定する）。"""
+    return _invite_code_of(url) is not None
 
 
 def _normalize_url(url: str) -> str:
@@ -145,16 +161,29 @@ def _normalize_url(url: str) -> str:
 
 @lru_cache(maxsize=2048)
 def _links_for(content: str) -> frozenset[str]:
-    """本文に含まれる外部リンクの正規化セット（自サーバー判定は呼び出し側で行う）。"""
+    """本文に含まれる外部リンクの正規化セット（自サーバー判定は呼び出し側で行う）。
+
+    完全な URL はホストとパスから「招待」か「通常の URL」のどちらか 1 つに分類し、
+    スキームの無い招待（`discord.gg/xxx`）は URL の外側の本文からだけ拾う。
+    別サイトのパス・クエリに招待の文字列があるだけの URL を招待扱いしないため。
+    """
     links: set[str] = set()
-    for code in extract_invite_codes(content):
-        links.add(f"invite:{code.lower()}")
-    for url in _URL_RE.findall(content):
-        if _is_invite_url(url):
-            continue  # 招待は `invite:<コード>` で別に扱う（自サーバー判定のため）
+    outside: list[str] = []
+    last = 0
+    for match in _URL_RE.finditer(content):
+        outside.append(content[last : match.start()])
+        last = match.end()
+        url = match.group(0)
+        code = _invite_code_of(url)
+        if code is not None:
+            links.add(f"invite:{code}")
+            continue
         cleaned = _normalize_url(url)
         if cleaned:
             links.add(cleaned)
+    outside.append(content[last:])
+    for code in extract_invite_codes(" ".join(outside)):
+        links.add(f"invite:{code.lower()}")
     return frozenset(links)
 
 
@@ -411,6 +440,9 @@ def is_similar_cross_user(a: str, b: str) -> bool:
         if left != right:
             return False
         return bool(salt_a) and bool(salt_b) and shortest >= tuning.SALT_SHORT_CORE_MIN_LENGTH
+    if max(len(left), len(right)) > tuning.SIMILARITY_MAX_COMPARE_CHARS:
+        # 長文はファジー比較をしない（完全一致だけ。イベントループを止めない）。
+        return left == right
     # ソルトが無い（又は短い）長文でも、本文全体が 0.9 以上似ていれば同じ文面のばらまき。
     if SequenceMatcher(None, left, right).ratio() >= tuning.SIMILARITY_RATIO:
         return True

@@ -469,3 +469,37 @@ def test_very_long_texts_are_compared_exactly_only():
     base = "あ" * 700
     assert antispam.is_similar(base, base) is True
     assert antispam.is_similar(base, base[:-1] + "い") is False
+
+
+def test_nested_invite_inside_another_url_is_not_an_invite():
+    # 9: 別サイトの URL の中に招待の文字列があっても、招待キーは作らない（通常リンクだけ）。
+    links = antispam.extract_links("https://example.com/?u=https://discord.gg/abc123")
+    assert not any(link.startswith("invite:") for link in links)
+    assert any(link.startswith("https://example.com") for link in links)
+    # 招待ルートだけを招待として扱う（`/invite` で始まる別ページは通常リンク）。
+    assert antispam._invite_code_of("https://discord.com/invite/abc123") == "abc123"
+    assert antispam._invite_code_of("https://discord.com/invite-guide") is None
+    assert antispam.extract_links("https://discord.com/invite-guide") == {"https://discord.com/invite-guide"}
+
+
+def test_invalid_authorities_are_not_link_keys():
+    # 10: ホストの無い権限部・不正なポートは比較キーにしない。
+    assert antispam.extract_links("https://:8080") == set()
+    assert antispam.extract_links("https://example.com:abc/path") == set()
+    assert antispam.extract_links("https://example.com:99999/path") == set()
+
+
+def test_ipv6_urls_are_normalized():
+    # 29: IPv6 ホストの閉じ括弧を落とさない（末尾スラッシュの有無は同一視）。
+    assert antispam.extract_links("http://[::1]") == {"https://[::1]"}
+    assert antispam.extract_links("http://[::1]/") == {"https://[::1]"}
+
+
+def test_very_long_near_matches_are_not_cross_user_spam():
+    # 2: 長文（600 文字超）は完全一致だけ。1 文字違いではクラスタにしない。
+    base = "無料配布中です。" + "あ" * 700
+    history = _posts((1, base, 100.0), (2, base, 100.4))
+    cluster = antispam.detect_cross_spam(history, author_id=3, content=base[:-1] + "い", now=100.8)
+    assert cluster is None
+    # 完全一致なら（長文でも）検知する。
+    assert antispam.detect_cross_spam(history, author_id=3, content=base, now=100.8) is not None
