@@ -1602,3 +1602,21 @@ async def test_prune_keeps_a_channel_that_is_only_missing_from_the_cache(bot, db
     await cog._prune_guild_missing_channels(guild)
 
     assert await sticky_service.get_sticky(db, GUILD, CHANNEL) is not None
+
+
+async def test_reconcile_does_not_guess_between_identical_messages(bot, db):
+    """同じ本文の投稿が複数あるときは、取り違えないよう引き継がない（印を残す）。"""
+    cog = bot.get_cog("Sticky")
+    await sticky_service.save_config(db, GUILD, enabled=True)
+    await sticky_service.upsert_sticky(db, GUILD, CHANNEL, "本文")
+    sticky = await sticky_service.get_sticky(db, GUILD, CHANNEL)
+    assert await sticky_service.begin_send(db, GUILD, CHANNEL, expected_created_at=sticky.created_at)
+    channel = _HistoryChannel([_bot_message(701), _bot_message(700)])
+    guild = SimpleNamespace(id=GUILD, me=SimpleNamespace(id=1), get_channel=lambda channel_id: channel)
+
+    with _patched_guild(cog, guild):
+        assert await cog._reconcile_channel(GUILD, CHANNEL) is False
+
+    kept = await sticky_service.get_sticky(db, GUILD, CHANNEL)
+    assert kept.last_message_id is None
+    assert kept.pending_since is not None

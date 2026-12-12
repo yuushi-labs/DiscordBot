@@ -482,23 +482,22 @@ class Sticky(commands.Cog):
                 "送信途中のスティッキーの照合に失敗しました（印を残します）guild=%s channel=%s", guild_id, channel_id
             )
             return False
-        # 同じ本文の投稿が複数あるときは、印に一番近い（直後に送られた）1 件を引き継ぐ。
-        adopted = None
-        if candidates:
-            if since is None:
-                adopted = candidates[0]
-            else:
-                adopted = min(candidates, key=lambda message: abs((message.created_at - since).total_seconds()))
-            if len(candidates) > 1:
-                logger.warning(
-                    "送信途中のスティッキーと本文が同じ投稿が複数ありました（印に一番近い 1 件を引き継ぎます）"
-                    " guild=%s channel=%s count=%s message=%s",
-                    guild_id,
-                    channel_id,
-                    len(candidates),
-                    adopted.id,
-                )
+        # 同じ本文の投稿が 1 件だけなら、それを引き継ぐ。複数あるときは、どれが送信した
+        # ものか履歴から区別できないので、取り違えて別の投稿を消さないよう印を残して
+        # 管理者の確認に回す（`/sticky remove force` で印ごと片付けられる）。
+        adopted = candidates[0] if len(candidates) == 1 else None
+        if len(candidates) > 1:
+            logger.warning(
+                "送信途中のスティッキーと本文が同じ投稿が複数あるため、引き継ぎません（印を残します）"
+                " guild=%s channel=%s count=%s",
+                guild_id,
+                channel_id,
+                len(candidates),
+            )
         if adopted is None:
+            if len(candidates) > 1:
+                # 区別できず引き継げない。印を残して止める（force での片付けを案内）。
+                return False
             if truncated:
                 logger.warning(
                     "送信途中のスティッキーを探しきれませんでした（印を残します）guild=%s channel=%s",
