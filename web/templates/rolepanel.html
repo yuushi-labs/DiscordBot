@@ -112,7 +112,11 @@
       {% with name='role_ids', label='配布するロール（最大 25 個）', hint='パネルに出すロールです。@everyone・外部連携のロール・危険な権限を持つロールは保存できません。', current_ids=panel.role_ids, extra_roles=panel.extra_roles, size=8 %}
       {% include "_role_multiselect.html" %}
       {% endwith %}
-      {% if not can_distribute %}
+      {% if not can_manage %}
+      <p class="muted small">
+        パネルの編集には管理者、または「サーバー管理」と「ロールの管理」の両方の権限が必要です。
+      </p>
+      {% elif not can_distribute %}
       <p class="muted small">配布するロールの変更は管理者（Administrator）だけが行えます。タイトル・説明文・モードは保存できます。</p>
       {% endif %}
       <p class="muted small">

@@ -50,10 +50,10 @@
       <b>未設定</b>（会話ログは作成者と管理者への DM になります）
     {% endif %}
   </p>
-  {% if log_channel_id and not log_channels %}
+  {% if log_channel_id and not log_channel_selectable %}
   <p class="alert alert-warn small">
-    現在の保存先は、非公開と確認できるチャンネルの一覧にありません。公開に変わっている・削除されている可能性があるため、
-    非公開チャンネルを選び直してください。
+    現在の保存先は、非公開と確認できるチャンネルの一覧にありません（公開に変わった・削除された・閲覧権限を確認できない、のいずれか）。
+    会話ログの漏えいを防ぐため、下から非公開チャンネルを選び直してください。
   </p>
   {% endif %}
   <form method="post" action="/guilds/{{ guild.id }}/tickets/log-channel" class="form-grid" data-confirm="ログの保存先を変更しますか？">

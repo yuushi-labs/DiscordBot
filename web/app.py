@@ -1760,6 +1760,18 @@ def create_app(
         channel_map = _snapshot_channel_map(snapshot)
         channels = (snapshot or {}).get("channels") or []
         current_channel = channel_map.get(int(current.log_channel_id)) if current.log_channel_id else None
+        # 候補は「@everyone が閲覧できない」と確認できたチャンネルだけ。保存済みの値が
+        # 候補に無い（公開に変わった・削除済み・確認できない）ときは、画面で選び直しを促す。
+        log_channels = [
+            channel
+            for channel in channels
+            if isinstance(channel, dict)
+            and str(channel.get("type")) in role_validation.TEXT_CHANNEL_TYPES
+            and channel.get("private") is True
+        ]
+        log_channel_selectable = bool(current.log_channel_id) and any(
+            str(channel.get("id")) == str(current.log_channel_id) for channel in log_channels
+        )
         return render(
             request,
             "tickets.html",
@@ -1774,14 +1786,8 @@ def create_app(
             can_manage=role_validation.can_manage_tickets(guild, dev=session.dev),
             log_channel_id=current.log_channel_id,
             log_channel_name=str(current_channel.get("name")) if current_channel else None,
-            # ログ送信先は「@everyone が閲覧できない」と確認できたチャンネルだけを候補にする。
-            log_channels=[
-                channel
-                for channel in channels
-                if isinstance(channel, dict)
-                and str(channel.get("type")) in role_validation.TEXT_CHANNEL_TYPES
-                and channel.get("private") is True
-            ],
+            log_channels=log_channels,
+            log_channel_selectable=log_channel_selectable,
             open_count=await ticket_service.open_count(database, guild_id),
             claimed_count=await ticket_service.claimed_count(database, guild_id),
             support_role_limit=ticket_service.MAX_SUPPORT_ROLES,

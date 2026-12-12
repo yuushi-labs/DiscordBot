@@ -552,6 +552,29 @@ def test_tickets_page_lists_panels_and_log_channel(web):
 # --------------------------------------------------------------------------- #
 # チケット: ログの保存先（非公開必須）
 # --------------------------------------------------------------------------- #
+
+
+def test_tickets_page_warns_when_saved_log_channel_is_not_private(web):
+    """保存済みのログ先が公開チャンネルに変わっていたら、選び直しを促す。"""
+    client, _oauth = web()
+    path = client.app.state.web_settings.db_path
+
+    async def point_to_public() -> None:
+        database = Database(path)
+        await database.connect()
+        try:
+            await guild_settings.update_settings(database, GUILD, log_channel_id=GENERAL)
+        finally:
+            await database.close()
+
+    asyncio.run(point_to_public())
+    with client:
+        _login(client)
+        page = client.get(f"/guilds/{GUILD}/tickets")
+        assert page.status_code == 200
+        assert "非公開と確認できるチャンネルの一覧にありません" in page.text
+
+
 def test_ticket_log_channel_accepts_private_channel_with_audit(web):
     client, _oauth = web()
     path = client.app.state.web_settings.db_path
