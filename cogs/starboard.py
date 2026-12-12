@@ -857,7 +857,11 @@ class Starboard(commands.Cog):
 
     @staticmethod
     def _board_problem(board: Any, guild: discord.Guild) -> str | None:
-        """転載先として使えるチャンネルか（テキスト・Bot の送信権限）。"""
+        """転載先として使えるチャンネルか（サーバー内のテキスト・Bot の送信権限）。
+
+        転載先そのものの公開・NSFW は見ない（公開・非 NSFW の条件は転載元チャンネルにだけ
+        掛かる。9.17 の「転載対象は明示許可制」を参照）。
+        """
         if not isinstance(board, discord.TextChannel):
             return "転載先にはサーバー内のテキストチャンネルを指定してください。"
         if getattr(getattr(board, "guild", None), "id", None) != guild.id:
