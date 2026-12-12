@@ -1691,16 +1691,19 @@ class WelcomeSetupView(discord.ui.View):
         if problem:
             await interaction.response.send_message(embed=error_embed("有効にできません", problem), ephemeral=True)
             return
+        # 「このロールなら再開してよい」と確認した範囲。反転トランザクション内でロールが
+        # 増えていたら再開しない（確認していないロールを配らない）。
+        approved = list(current.auto_role_ids) if not current.enabled and current.auto_role_ids else []
         # 設定の保存の前に応答を保留する（3 秒の期限切れで「失敗」に見せない）。
         await interaction.response.defer()
         # 反転はサービス側の 1 トランザクションで行う（読んでから反転すると同時操作で失われる）。
         # 変更前後の値もサービスが返す（commit 後の読み直しで別の操作の結果を混ぜない）。
-        # ロール付与を再開する権限は、反転する瞬間の状態でもう一度確認する。
         try:
             updated, was_enabled = await welcome_service.toggle_enabled(
                 self.bot.db,
                 interaction.guild.id,
-                allow_role_resume=welcome_enable_problem(interaction, current) is None,
+                allow_role_resume=problem is None,
+                approved_auto_role_ids=approved,
             )
         except ValueError as error:
             await interaction.followup.send(embed=error_embed("有効にできません", str(error)), ephemeral=True)

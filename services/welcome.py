@@ -180,7 +180,11 @@ def render(template: str, *, user: str, mention: str, server: str, count: int) -
 
 
 async def toggle_enabled(
-    db: Database, guild_id: int, *, allow_role_resume: bool = True
+    db: Database,
+    guild_id: int,
+    *,
+    allow_role_resume: bool = True,
+    approved_auto_role_ids: list[int] | None = None,
 ) -> tuple[WelcomeSettings, bool]:
     """ウェルカム通知の ON/OFF を、保存時点の値を 1 回だけ反転して保存する。
 
@@ -193,17 +197,25 @@ async def toggle_enabled(
     `allow_role_resume=False` のときは、**書き込みトランザクション内の最新状態**で
     OFF→ON になる場合に自動付与ロールが残っていれば `ValueError` にする（呼び出し側が
     OFF を読んでから反転するまでの間に別の操作で OFF になっても、ロール付与を再開できない）。
+    `approved_auto_role_ids` を渡すと、その範囲のロールだけを確認済みとして扱う
+    （確認後に別の操作でロールが追加・差し替えられていたら `ValueError`）。
     """
     async with db.transaction() as conn:
         cursor = await conn.execute("SELECT * FROM welcome_settings WHERE guild_id = ?", (int(guild_id),))
         row = await cursor.fetchone()
         await cursor.close()
         current = _row(row) if row is not None else WelcomeSettings(guild_id=int(guild_id))
-        if not current.enabled and current.auto_role_ids and not allow_role_resume:
-            raise ValueError(
-                "自動付与ロールが設定されています。有効にするには「ロールの管理」権限と、"
-                "対象ロールより上のロールが必要です。"
+        if not current.enabled and current.auto_role_ids:
+            # 呼び出し側が「このロールなら再開してよい」と確認した範囲だけを信じる。
+            # 確認した後に別の操作でロールが追加・差し替えられていたら、再開しない。
+            approved = allow_role_resume and (
+                approved_auto_role_ids is None or set(current.auto_role_ids) <= set(approved_auto_role_ids)
             )
+            if not approved:
+                raise ValueError(
+                    "自動付与ロールが設定されています。有効にするには「ロールの管理」権限と、"
+                    "対象ロールより上のロールが必要です。"
+                )
         now = _now()
         await conn.execute(
             """

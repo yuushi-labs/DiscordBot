@@ -1015,7 +1015,9 @@ class Backup(commands.Cog):
                 ctx, embed=error_embed("設定を変更できませんでした", "時間をおいて、もう一度やり直してください。")
             )
             return
-        if result is not None:
+        if isinstance(result, str):
+            await personal_reply(ctx, embed=error_embed("設定を変更できません", result))
+        elif result is not None:
             await self._reply_auto(ctx, *result)
 
     @auto_group.command(
@@ -1030,7 +1032,9 @@ class Backup(commands.Cog):
         # `auto_toggle` と同じギルド単位のロックで直列化する（反転の読み取りとすれ違わないように）。
         async with self._auto_lock(ctx.guild.id if ctx.guild else 0):
             result = await self._write_auto(ctx, auto_enabled=True)
-        if result is not None:
+        if isinstance(result, str):
+            await personal_reply(ctx, embed=error_embed("設定を変更できません", result))
+        elif result is not None:
             await self._reply_auto(ctx, *result)
 
     @auto_group.command(
@@ -1045,7 +1049,9 @@ class Backup(commands.Cog):
         # `auto_toggle` と同じギルド単位のロックで直列化する（反転の読み取りとすれ違わないように）。
         async with self._auto_lock(ctx.guild.id if ctx.guild else 0):
             result = await self._write_auto(ctx, auto_enabled=False)
-        if result is not None:
+        if isinstance(result, str):
+            await personal_reply(ctx, embed=error_embed("設定を変更できません", result))
+        elif result is not None:
             await self._reply_auto(ctx, *result)
 
     @auto_group.command(name="interval", description="定期自動保存の間隔（時間）を変更します。")
@@ -1055,6 +1061,8 @@ class Backup(commands.Cog):
     @commands.guild_only()
     @commands.has_guild_permissions(manage_guild=True)
     async def auto_interval(self, ctx: commands.Context, hours: int) -> None:
+        # ロック待ちを含めて 3 秒を超えても「失敗」に見えないよう、先に応答を保留する。
+        await self._defer(ctx)
         await self._save_auto(ctx, interval_hours=hours)
 
     async def _defer(self, ctx: commands.Context) -> None:

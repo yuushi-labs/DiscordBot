@@ -609,9 +609,12 @@ def test_welcome_resume_requires_permission_and_role_hierarchy():
         assert problem is not None and "ロールの管理" in problem
 
         ui_module.member_has_permission = lambda member, permission: True
-        ui_module.role_assign_problem = lambda guild, role, *, actor, allow_dangerous=False: "上のロールです"
+        ui_module.role_assign_problem = lambda guild, role, *, actor, allow_dangerous=False: (
+            "非公開 #secret を見られます"
+        )
         problem = ui_module.welcome_resume_problem(guild, [9001], actor)
-        assert problem is not None and "上のロールです" in problem
+        # 理由の詳細（非公開チャンネル名を含みうる）は出さず、種類だけを伝える。
+        assert problem is not None and "#secret" not in problem and "付与できない設定" in problem
 
         ui_module.role_assign_problem = lambda guild, role, *, actor, allow_dangerous=False: None
         assert ui_module.welcome_resume_problem(guild, [9001], actor) is None
@@ -650,3 +653,56 @@ async def test_welcome_toggle_service_refuses_role_resume_at_commit(db):
 
     updated, before = await welcome_service.toggle_enabled(db, GUILD, allow_role_resume=True)
     assert (before, updated.enabled) == (False, True)
+
+
+async def test_welcome_toggle_rejects_roles_added_after_approval(db):
+    """確認した後にロールが増えていたら、権限のある人でも再開しない（確認範囲を超えない）。"""
+    await welcome_service.update_settings(db, GUILD, auto_role_ids=[9001], enabled=False)
+    with pytest.raises(ValueError):
+        await welcome_service.toggle_enabled(db, GUILD, approved_auto_role_ids=[])
+    assert (await welcome_service.get_settings(db, GUILD)).enabled is False
+    # 確認したロールだけなら再開できる。
+    updated, before = await welcome_service.toggle_enabled(db, GUILD, approved_auto_role_ids=[9001])
+    assert (before, updated.enabled) == (False, True)
+
+
+async def test_backup_auto_reports_save_errors_without_crashing(bot, db, monkeypatch):
+    from services import backup as backup_service
+
+    cog = bot.get_cog("Backup")
+    ctx = _Ctx(_guild())
+
+    async def boom(*args, **kwargs):
+        raise ValueError("保存できません")
+
+    monkeypatch.setattr(backup_service, "save_config", boom)
+    await cog.auto_toggle(ctx, "on")
+    assert "設定を変更できません" in (ctx.replied[-1].title or "")
+
+    await cog.auto_off(ctx)
+    assert "設定を変更できません" in (ctx.replied[-1].title or "")
+
+
+async def test_welcome_button_refusal_uses_the_initial_response(bot, db, monkeypatch):
+    """サービスが再開を拒否したら followup ではなく最初の応答で理由を返す。"""
+    from cogs import welcome as welcome_cog
+
+    await welcome_service.update_settings(db, GUILD, auto_role_ids=[9001], enabled=False)
+    interaction = _interaction(_guild())
+    interaction.client = bot
+
+    async def refuse(*args, **kwargs):
+        raise ValueError("再開できません")
+
+    monkeypatch.setattr(welcome_service, "toggle_enabled", refuse)
+    # 事前チェックは通し、サービス側（トランザクション内）の拒否だけを見る。
+    monkeypatch.setattr(welcome_cog, "welcome_resume_problem", lambda *args, **kwargs: None)
+    original_action = welcome_cog.ensure_action
+    welcome_cog.ensure_action = AsyncMock(return_value=True)
+    try:
+        await welcome_cog.WelcomeView().toggle_enabled(interaction)
+    finally:
+        welcome_cog.ensure_action = original_action
+    assert interaction.response.send_message.await_count == 1
+    assert interaction.followup.send.await_count == 0
+    assert "再開できません" in (interaction.response.send_message.await_args.kwargs["embed"].description or "")

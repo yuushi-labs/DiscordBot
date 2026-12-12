@@ -383,8 +383,13 @@ def welcome_resume_problem(
         role = guild.get_role(role_id)
         if role is None:
             continue
-        if problem := role_assign_problem(guild, role, actor=actor, allow_dangerous=False):
-            return f"自動付与ロールを再開できません。{role.mention}: {problem}"
+        if role_assign_problem(guild, role, actor=actor, allow_dangerous=False):
+            # 詳細（`role_assign_problem`）には、実行者が見られない非公開チャンネルの名前が
+            # 含まれることがある。ここでは理由の種類だけを伝え、名前は出さない。
+            return (
+                f"自動付与ロールを再開できません。{role.mention} はあなたでは付与できない設定です"
+                "（危険な権限・非公開チャンネルの閲覧・ロールの位置を確認してください）。"
+            )
     return None
 
 

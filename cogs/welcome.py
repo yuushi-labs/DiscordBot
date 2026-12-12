@@ -239,13 +239,18 @@ class WelcomeView(discord.ui.View):
         if problem:
             await interaction.response.send_message(embed=error_embed("有効にできません", problem), ephemeral=True)
             return
+        approved = list(current.auto_role_ids) if not current.enabled and current.auto_role_ids else []
         try:
             # 反転する瞬間の状態でもう一度確認する（読んでから反転するまでの変化で抜けない）。
             updated, _was_enabled = await welcome_service.toggle_enabled(
-                db, interaction.guild.id, allow_role_resume=problem is None
+                db,
+                interaction.guild.id,
+                allow_role_resume=problem is None,
+                approved_auto_role_ids=approved,
             )
         except ValueError as error:
-            await interaction.followup.send(embed=error_embed("有効にできません", str(error)), ephemeral=True)
+            # まだ最初の応答をしていないので、`followup` ではなく `response` で返す。
+            await interaction.response.send_message(embed=error_embed("有効にできません", str(error)), ephemeral=True)
             return
         await interaction.response.edit_message(embed=settings_embed(updated, interaction.guild))
         body = "ウェルカムを有効にしました。" if updated.enabled else "ウェルカムを無効にしました。"
