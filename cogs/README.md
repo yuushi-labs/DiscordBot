@@ -24,7 +24,7 @@
 | ファイルパス | 機能概要 | 所属コマンド（ハイブリッド・オーナー専用含む） | 永続View | 備考 |
 | --- | --- | --- | --- | --- |
 | `cogs/ui.py` | 共通 UI ヘルパー（Embed ビルダー・権限チェック・理由の保存/表示・返信の共通化） | なし | なし | Cog ではない共通モジュール。Embed の色分け・切り詰め・`moderator_only` / `ensure_moderator` / `ensure_action`（操作別権限）/ `ensure_setup_operator` / `store_reason` / `display_reason` / `personal_reply`（ギルド設定 `ephemeral_public_commands` が ON ならスラッシュ実行の返信を実行者だけに表示）/ `ephemeral_public_enabled` を提供。付与可否の `role_assign_problem` は、ロール全体の危険権限に加えて **チャンネル権限の上書き**（`channel_overwrite_entries` / `role_channel_overwrite_problem`。非公開チャンネルの `view_channel`・チャンネル内の危険権限）も検出する |
-| `cogs/owner.py` | オーナー専用: Cog のロード / アンロード / リロード・同期・再起動・自己更新 | `/cog list` `/cog load` `/cog unload` `/cog reload` `/sync` `/restart` `/update`（`@commands.is_owner()`） | なし | 依存: discord.py の extension API・`services/update`。`/restart` `/update` は Web（8080）を閉じてから `main.restart_process()` で再起動 |
+| `cogs/owner.py` | オーナー専用: Cog のロード / アンロード / リロード・同期・再起動・自己更新 | `/cog list` `/cog load` `/cog unload` `/cog reload` `/sync` `/restart` `/update`（`@commands.is_owner()`） | なし | 依存: discord.py の extension API・`services/update`。`/restart` `/update` は Web（8080）を閉じてから `main.restart_process()` で再起動。`/update` は `git pull` 後に `.env.example` に増えた項目だけを `.env` へ追記（既存値は不変・画面とログにはキー名だけ） |
 | `cogs/help.py` | ジャンル別ページ制ヘルプ（Button＋Select で切り替え）＋キーワード検索＋権限バッジ | `/help [genre] [query]` | あり（前へ / 目次 / 次へ Button・ジャンル Select） | 既定 `help` は `help_command=None` で無効化済み。表示はロード中のコマンドから自動生成。各コマンドに `👑 オーナー` / `🛡️ 管理者` / `👤 全員` のバッジを付ける |
 | `cogs/setup.py` | `/setup` 日本語ウィザード（Step 1〜5・Step 5 は AI モデレーション）と完了ダッシュボード（一般コマンドの表示切替を含む） | `/setup` | あり（ウィザード各ステップ・ダッシュボード・数値詳細 Modal） | 依存: `services/guild_settings`・`services/setup_sessions`・`services/backup`。ダッシュボードの「一般コマンドの表示を切り替え」で `ephemeral_public_commands` を ON/OFF。隔離ロールを残したままドライランを OFF にする保存は管理者（Administrator）限定で、保存時に隔離ロールを再検証（`_dry_run_disable_problem`・`_apply_draft` の `actor_is_admin`） |
 | `cogs/admin.py` | 管理: モデレーション・履歴・監査ログ・構成バックアップ・AI モデレーションの状態/切替 | `/warn` `/timeout` `/kick` `/ban` `/unban` `/purge` `/slowmode` `/lock` `/unlock` `/history` `/backup` `/ai` | あり（BAN / Kick / purge / lock の確認 Button・理由 Modal） | 依存: `services/moderation`・`services/view_state`・`services/backup`・`services/ai_moderation`。`/ai` は状態と当サイクルの使用額を表示し、`on` / `off` / `dryrun_on` / `dryrun_off` は管理者（Administrator）のみ |
@@ -59,9 +59,9 @@
 
 ## cogs/owner.py — オーナー専用
 
-- **機能概要**: Cog の個別ロード・アンロード・リロードと、スラッシュコマンドの同期。
+- **機能概要**: Cog の個別ロード・アンロード・リロードと、スラッシュコマンドの同期。オーナー専用の `/restart`・`/update`（自己更新）。
 - **ロード方法**: 常時ロード。
-- **依存**: discord.py の extension API、`services/database`（間接）。
+- **依存**: discord.py の extension API、`services/update`（`git pull`・`pip install`・`.env` の自動補完）、`services/database`（間接）。
 
 ### コマンド
 
@@ -73,7 +73,7 @@
 | `/cog reload` | ハイブリッド | Bot オーナー | 指定 Cog をリロード | `name`（必須） |
 | `/sync` | ハイブリッド | Bot オーナー | `DEV_GUILD_ID` があればギルド同期、続けてグローバル同期 | なし |
 | `/restart` | ハイブリッド | Bot オーナー | 「再起動しています…」を返したあと、Web（8080）を閉じてプロセスを再起動（systemd は exit 42、直実行は `os.execv`） | なし |
-| `/update` | ハイブリッド | Bot オーナー | `git pull --ff-only` で最新化。更新があれば `requirements*.txt` の変更を検出して `pip install` し、そのまま再起動。失敗時は理由を返して再起動しない | なし |
+| `/update` | ハイブリッド | Bot オーナー | `git pull --ff-only` で最新化。更新があれば `requirements*.txt` の変更を検出して `pip install` し、そのまま再起動。失敗時は理由を返して再起動しない。`.env.example` に増えた項目は `.env` へ追記（既存の値は変更せず、追加したキー名だけを表示） | なし |
 
 - 権限はすべて `@commands.is_owner()`。`has_permissions` では代替していない。
 
