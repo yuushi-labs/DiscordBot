@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import dataclasses
 import json
+import re
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 
@@ -162,21 +163,25 @@ def normalize_auto_roles(role_ids: list[int]) -> list[int]:
     return unique
 
 
+_PLACEHOLDER_RE = re.compile(r"\{(user|mention|server|count)\}")
+
+
 def render(template: str, *, user: str, mention: str, server: str, count: int) -> str:
     """プレースホルダーを置換する（未知の `{}` はそのまま残す）。
 
     `str.format` を使わないのは、ユーザー名などに含まれる `{}` で例外にならないようにするため。
+    逐次 `replace` ではなく 1 回だけ置換する（ユーザー名やサーバー名に `{server}` のような
+    文字列が含まれても二重に展開されないようにする。`services/tags.py` と同じ方式）。
     """
     text = template or ""
     replacements = {
-        "{user}": user,
-        "{mention}": mention,
-        "{server}": server,
-        "{count}": str(count),
+        "user": user,
+        "mention": mention,
+        "server": server,
+        "count": str(count),
     }
-    for key, value in replacements.items():
-        text = text.replace(key, value)
-    return text[:MAX_MESSAGE]
+    rendered = _PLACEHOLDER_RE.sub(lambda match: str(replacements.get(match.group(1), match.group(0))), text)
+    return rendered[:MAX_MESSAGE]
 
 
 async def toggle_enabled(

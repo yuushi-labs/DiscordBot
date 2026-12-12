@@ -37,6 +37,8 @@ META_SESSION_SECRET = "session_secret"
 logger = logging.getLogger(__name__)
 # `SESSION_SECRET` 未設定時に使う鍵ファイル（DB の外・0600）。
 SECRET_FILE_NAME = ".session_secret"
+# 鍵ファイルの公開・修復をプロセス間で直列化するロックファイル。
+SECRET_LOCK_FILE_NAME = ".session_secret.lock"
 # DB に保存するアクセストークンの暗号文の先頭。
 ENCRYPTED_PREFIX = "enc:v1:"
 
@@ -263,6 +265,56 @@ async def cleanup(db: Database, *, now: int | None = None) -> int:
     return cursor.rowcount
 
 
+def _acquire_secret_lock(lock_path: os.PathLike[str]) -> int | None:
+    """鍵ファイルの公開・修復を直列化するプロセス間ロックを取る（取れなければ `None`）。
+
+    保持区間は同期処理だけ（`await` を挟まない）ため、同一プロセス内の同時呼び出しと
+    競合しない。ハードリンクが使えない環境でも、ロック内での読み直しにより
+    先に決まった鍵を採用できる。
+    """
+    try:
+        fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+    except OSError:
+        return None
+    try:
+        try:
+            import fcntl
+
+            fcntl.flock(fd, fcntl.LOCK_EX)
+        except ImportError:
+            # Windows。`msvcrt.locking` は 1 バイト以上の領域を要求するため先に 1 バイト書く。
+            import msvcrt
+
+            os.lseek(fd, 0, os.SEEK_END)
+            if os.tell(fd) == 0:
+                os.write(fd, b"0")
+            os.lseek(fd, 0, os.SEEK_SET)
+            msvcrt.locking(fd, msvcrt.LK_LOCK, 1)
+    except (AttributeError, ImportError, OSError):
+        with suppress(OSError):
+            os.close(fd)
+        return None
+    return fd
+
+
+def _release_secret_lock(fd: int) -> None:
+    try:
+        try:
+            import fcntl
+
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        except ImportError:
+            import msvcrt
+
+            os.lseek(fd, 0, os.SEEK_SET)
+            msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+    except (AttributeError, ImportError, OSError):
+        pass
+    finally:
+        with suppress(OSError):
+            os.close(fd)
+
+
 async def resolve_secret(db: Database, configured: str) -> str:
     """セッション Cookie の署名鍵・トークン暗号鍵を決める。
 
@@ -291,14 +343,76 @@ async def resolve_secret(db: Database, configured: str) -> str:
             legacy = str(row["value"])
     generated = legacy or secrets.token_urlsafe(48)
 
+    adopted: str | None = None
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
-        temporary = path.with_suffix(".tmp")
-        temporary.write_text(generated, encoding="utf-8")
-        with suppress(OSError):
-            os.chmod(temporary, 0o600)
-        os.replace(temporary, path)
-        with suppress(OSError):
+        # 公開・修復はプロセス間ロックで直列化する。ハードリンクが使えない環境でも
+        # ロック内での読み直しにより先に決まった鍵を採用でき、無条件の置換で
+        # 他プロセスが採用済みの鍵を上書きしない。ロックを取れない場合は DB 保存へ落とす。
+        lock_fd = _acquire_secret_lock(path.parent / SECRET_LOCK_FILE_NAME)
+        if lock_fd is None:
+            raise OSError("セッション鍵ファイルのロックを作成できません")
+        try:
+            existing = ""
+            with suppress(OSError):
+                existing = path.read_text(encoding="utf-8").strip()
+            if len(existing) >= 32:
+                adopted = existing
+            else:
+                # 一時ファイルはプロセスごとに分ける（共有の `.tmp` だと同時起動時に上書きし合う）。
+                temporary = path.parent / f".{SECRET_FILE_NAME}.{os.getpid()}.{secrets.token_hex(4)}.tmp"
+                # 書き込み時から 0600 で作る。`write_text` → `chmod` の順だと、chmod するまでの間は
+                # 通常の umask（0644）で鍵ファイルが存在し、その間に異常終了すると
+                # 他ユーザーに読める権限のまま残ってしまう。
+                fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+                fd_owned = True
+                try:
+                    # Windows の Python 3.11/3.12 には `os.fchmod` が無い。`os.open` の
+                    # 0600 指定だけでも作成直後から緩い権限にならない環境ではそれで足り、
+                    # 無い環境では DB フォールバックより起動失敗を避けることを優先する。
+                    fchmod = getattr(os, "fchmod", None)
+                    if fchmod is not None:
+                        fchmod(fd, 0o600)
+                    with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                        fd_owned = False
+                        handle.write(generated)
+                except BaseException:
+                    if fd_owned:
+                        with suppress(OSError):
+                            os.close(fd)
+                    with suppress(OSError):
+                        os.unlink(temporary)
+                    raise
+                try:
+                    # 排他リンクで公開する（先に置いたプロセスの鍵を採用し、自分の鍵で上書きしない）。
+                    os.link(temporary, path)
+                    published = True
+                except FileExistsError:
+                    published = False
+                except OSError:
+                    # ハードリンクが使えない環境。無条件に置換せず、まず読み直す。
+                    published = False
+                if published:
+                    with suppress(OSError):
+                        os.unlink(temporary)
+                    adopted = generated
+                else:
+                    # 同時起動で負けた側は、先着プロセスが公開した鍵を採用する
+                    # （自分の生成値を返すと、プロセスごとに署名鍵が食い違って固定される）。
+                    existing = ""
+                    with suppress(OSError):
+                        existing = path.read_text(encoding="utf-8").strip()
+                    if len(existing) >= 32:
+                        with suppress(OSError):
+                            os.unlink(temporary)
+                        adopted = existing
+                    else:
+                        # 既存ファイルが無い・壊れている場合は、ロック内で自分の鍵で置き換えて確定する。
+                        os.replace(temporary, path)
+                        adopted = generated
+        finally:
+            _release_secret_lock(lock_fd)
+        with suppress(AttributeError, OSError):
             os.chmod(path, 0o600)
     except OSError:
         # 書き込めない環境（読み取り専用など）では、従来どおり DB に保存して動作を優先する。
@@ -311,10 +425,16 @@ async def resolve_secret(db: Database, configured: str) -> str:
                 """,
                 (META_SESSION_SECRET, generated, datetime.now(UTC).isoformat()),
             )
+            cursor = await conn.execute("SELECT value FROM app_meta WHERE key = ?", (META_SESSION_SECRET,))
+            row = await cursor.fetchone()
+            await cursor.close()
+        if row is not None and row["value"]:
+            # 同時起動した別プロセスが保存した鍵を採用する（自分の生成値を返さない）。
+            return str(row["value"])
         return generated
 
     if legacy:
         with suppress(Exception):
             async with db.transaction() as conn:
                 await conn.execute("DELETE FROM app_meta WHERE key = ?", (META_SESSION_SECRET,))
-    return generated
+    return adopted if adopted is not None else generated
