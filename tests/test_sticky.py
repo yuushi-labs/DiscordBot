@@ -506,6 +506,7 @@ class _FakeChannel:
         *,
         last_message_id: int | None = None,
         can_send: bool = True,
+        can_embed: bool = True,
         can_manage: bool = True,
         can_read_history: bool = True,
         delete_error: Exception | None = None,
@@ -517,6 +518,7 @@ class _FakeChannel:
         self.sent: list[dict] = []
         self.deleted: list[int] = []
         self._can_send = can_send
+        self._can_embed = can_embed
         self._can_manage = can_manage
         self._can_read_history = can_read_history
         self._delete_error = delete_error
@@ -531,6 +533,7 @@ class _FakeChannel:
     def permissions_for(self, member) -> SimpleNamespace:
         return SimpleNamespace(
             send_messages=self._can_send,
+            embed_links=self._can_embed,
             manage_messages=self._can_manage,
             read_message_history=self._can_read_history,
         )
@@ -664,6 +667,29 @@ async def test_post_does_not_duplicate_when_the_old_message_cannot_be_deleted(bo
     assert await cog._post(_fake_guild(), channel) is None
     assert channel.sent == []
     assert (await sticky_service.get_sticky(db, GUILD, CHANNEL)).last_message_id == 900
+
+
+async def test_post_stops_before_deleting_when_embed_links_is_missing(bot, db):
+    """Embed を送れないチャンネルでは、古い 1 件を消す前に自動停止する。"""
+    cog = bot.get_cog("Sticky")
+    await sticky_service.save_config(db, GUILD, enabled=True)
+    await sticky_service.upsert_sticky(db, GUILD, CHANNEL, "本文")
+    await sticky_service.record_post(
+        db,
+        GUILD,
+        CHANNEL,
+        message_id=900,
+        posted_at=datetime.now(UTC) - timedelta(seconds=120),
+        expected_last_message_id=None,
+    )
+    channel = _FakeChannel(last_message_id=901, can_embed=False)
+
+    assert await cog._post(_fake_guild(), channel) is None
+    assert channel.deleted == []
+    assert channel.sent == []
+    sticky = await sticky_service.get_sticky(db, GUILD, CHANNEL)
+    assert sticky.paused is True
+    assert sticky.paused_reason and "リンクの埋め込み" in sticky.paused_reason
 
 
 async def test_post_skips_when_send_permission_is_missing(bot, db):
@@ -983,7 +1009,7 @@ class _FakeTextChannel(discord.TextChannel):
         return f"<#{self.id}>"
 
     def permissions_for(self, member) -> SimpleNamespace:
-        return SimpleNamespace(send_messages=self._can_send, manage_messages=self._can_manage)
+        return SimpleNamespace(send_messages=self._can_send, embed_links=True, manage_messages=self._can_manage)
 
 
 class _Ctx:

@@ -1304,6 +1304,13 @@ class Sticky(commands.Cog):
         permissions = channel.permissions_for(member)
         if not permissions.send_messages:
             return f"{channel.mention} にメッセージを送る権限がありません。"
+        if not permissions.embed_links:
+            # スティッキーは Embed で投稿するため、この権限が無いと送信が拒否される。
+            # 古い 1 件を消したあとに失敗すると見失うので、先に確認して止める。
+            return (
+                f"{channel.mention} で `リンクの埋め込み` 権限がありません。"
+                "スティッキーは Embed で表示するため、権限を付けてから登録してください。"
+            )
         if not permissions.manage_messages:
             return (
                 f"{channel.mention} で `メッセージの管理` 権限がありません。"

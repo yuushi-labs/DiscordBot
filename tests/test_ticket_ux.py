@@ -575,8 +575,8 @@ async def test_edit_opens_the_menu_for_the_panel_in_this_channel(bot):
 
     await cog.edit.callback(cog, ctx, None)
 
-    kwargs = interaction.response.send_message.await_args.kwargs
-    assert kwargs["ephemeral"] is True
+    assert interaction.response.defer.await_args.kwargs["ephemeral"] is True
+    kwargs = interaction.edit_original_response.await_args.kwargs
     assert kwargs["embed"].title == "元タイトル"
     assert _role_select(kwargs["view"]) is not None
     assert _button(kwargs["view"], "サポートロールを外す") is not None
@@ -682,9 +682,9 @@ async def test_edit_refuses_a_panel_from_another_guild(bot):
 
     await cog.edit.callback(cog, ctx, str(panel.message_id))
 
-    interaction.response.send_message.assert_not_awaited()
-    embed = ctx.reply.await_args.kwargs["embed"]
+    embed = interaction.edit_original_response.await_args.kwargs["embed"]
     assert "見つかりません" in embed.title
+    assert ctx.reply.await_count == 0
 
 
 async def test_edit_prefix_only_guides_to_the_slash_command(bot):
@@ -883,8 +883,8 @@ async def test_list_is_ephemeral_for_slash_and_skips_unviewable_channels(bot):
 
     await cog.list_panels.callback(cog, ctx)
 
-    kwargs = interaction.response.send_message.await_args.kwargs
-    assert kwargs["ephemeral"] is True
+    assert interaction.response.defer.await_args.kwargs["ephemeral"] is True
+    kwargs = interaction.edit_original_response.await_args.kwargs
     assert [field.name for field in kwargs["embed"].fields] == ["見える"]
     assert "1 件" in kwargs["embed"].description
 
@@ -1051,3 +1051,84 @@ async def test_prefix_list_hides_panels_with_a_member_level_view_deny(bot):
     await cog.list_panels.callback(cog, allowed)
     shown = allowed.reply.await_args.kwargs["embed"]
     assert [field.name for field in shown.fields] == ["限定公開"]
+
+
+async def test_edit_rejects_a_message_id_outside_the_sqlite_range(bot):
+    """SQLite の整数範囲を超える ID は、検索する前にエラーとして返す（例外にしない）。"""
+    cog = bot.get_cog("Tickets")
+    channel = _channel()
+    guild = _guild([_role(50)], channels=[channel])
+    member = _member()
+    interaction = _interaction(user=member, guild=guild, db=bot.db)
+    ctx = _ctx(guild=guild, channel=channel, author=member, interaction=interaction)
+
+    await cog.edit.callback(cog, ctx, "9223372036854775808")
+
+    embed = interaction.edit_original_response.await_args.kwargs["embed"]
+    assert "メッセージIDは数字で" in embed.description
+
+
+async def test_install_twice_is_blocked_after_success(bot):
+    """設置が終わったメニューのボタンが残っていても、二重設置はしない。"""
+    cog = bot.get_cog("Tickets")
+    channel = _channel()
+    guild = _guild([_role(50)], channels=[channel])
+    member = _member()
+    view = cog._build_panel_view(guild=guild, owner_id=member.id, channel=channel, category_id=None)
+    await _role_select(view).callback(_interaction(user=member, guild=guild, db=bot.db, data={"values": ["50"]}))
+    first = _interaction(user=member, guild=guild, db=bot.db)
+    await _button(view, "設置する").callback(first)
+
+    second = _interaction(user=member, guild=guild, db=bot.db)
+    await _button(view, "設置する").callback(second)
+
+    channel.send.assert_awaited_once()
+    embed = second.response.send_message.await_args.kwargs["embed"]
+    assert "設置済み" in embed.title
+
+
+async def test_save_rechecks_permission_after_waiting_for_the_lock(bot, monkeypatch):
+    """ロック待ちの間に実行者の権限が外れていたら、保存しない。"""
+    from contextlib import asynccontextmanager
+
+    cog = bot.get_cog("Tickets")
+    channel = _channel()
+    guild = _guild([_role(50)], channels=[channel])
+    member = _member()
+    panel = await _make_panel(bot)
+    view = cog._build_panel_view(
+        guild=guild,
+        owner_id=member.id,
+        channel=channel,
+        category_id=None,
+        title_text=panel.title,
+        description_text=panel.description,
+        panel=panel,
+    )
+
+    @asynccontextmanager
+    async def revoked_lock(_message_id):
+        member.guild_permissions = SimpleNamespace(administrator=False, manage_channels=False)
+        yield
+
+    monkeypatch.setattr(cog, "_panel_lock", revoked_lock)
+    interaction = _interaction(user=member, guild=guild, db=bot.db)
+    await _button(view, "サポートロールを外す").callback(interaction)
+
+    embed = interaction.edit_original_response.await_args.kwargs["embed"]
+    assert "権限がなくなった" in embed.description
+    stored = await ticket_service.get_panel(bot.db, panel.message_id)
+    assert stored is not None and stored.support_role_ids == [50]
+
+
+async def test_panel_view_problem_is_fail_closed_when_the_channel_cannot_be_checked(bot):
+    """権限不足・一時的なエラーでチャンネルを確認できないときは、閲覧を許可しない。"""
+    guild = _guild([_role(50)], channels=[])
+    guild.get_channel = lambda channel_id: None
+    guild.fetch_channel = AsyncMock(side_effect=discord.Forbidden(MagicMock(status=403), "Missing Access"))
+    member = _member()
+    _remember(guild, member)
+    panel = ticket_service.TicketPanel(message_id=1, guild_id=1, channel_id=2)
+
+    problem = await tickets_module._panel_view_problem(guild, panel, member)
+    assert problem is not None and "確認できません" in problem
