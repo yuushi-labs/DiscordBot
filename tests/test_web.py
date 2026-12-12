@@ -272,12 +272,17 @@ def test_overview_counts_match_the_statistics_summary(seeded):
         finally:
             await database.close()
 
+    before = asyncio.run(compare())
     # 時計のずれなどで「今日より後」の日付が入っても、統計画面と同じく数えない。
     asyncio.run(add_future_rows())
     counts, summary = asyncio.run(compare())
     assert counts["detections"] == summary["detections_total"]
     assert counts["punishments"] == sum(item["total"] for item in summary["punishments"])
     assert counts["tickets_open"] == summary["tickets"]["open"]
+    # 未来の行は、どちらの集計でも数も内訳も変わらない。
+    assert counts == before[0]
+    assert summary["rules"] == before[1]["rules"]
+    assert "future_spam" not in {item["rule"] for item in summary["rules"]}
 
 
 def test_ticket_summary_can_skip_the_staff_breakdown(seeded):
@@ -294,7 +299,23 @@ def test_ticket_summary_can_skip_the_staff_breakdown(seeded):
         finally:
             await database.close()
 
+    async def add_ticket() -> None:
+        database = Database(seeded)
+        await database.connect()
+        try:
+            async with database.transaction() as conn:
+                await conn.execute(
+                    "INSERT INTO tickets (guild_id, channel_id, user_id, status, created_at, claimed_by)"
+                    " VALUES (?, 9001, 42, 'open', datetime('now'), 7)",
+                    (GOOD_GUILD,),
+                )
+        finally:
+            await database.close()
+
+    asyncio.run(add_ticket())
     with_staff, without = asyncio.run(compare())
+    # 担当者がいるので、既定（統計画面）は担当者別を返し、省いたときは空になる。
+    assert with_staff["by_staff"] == [{"user_id": 7, "total": 1}]
     assert without["by_staff"] == []
     keys = ("open", "closed", "total", "unclaimed")
     assert {key: with_staff[key] for key in keys} == {key: without[key] for key in keys}
@@ -689,18 +710,91 @@ def test_welcome_update_rejects_a_concurrent_auto_role_change(tmp_path):
                     expect_enabled=False,
                 )
             assert (await welcome_service.get_settings(database, GOOD_GUILD)).enabled is True
+            # 逆方向: 管理者が止めたあとに、止める前の状態で保存しようとしても再開させない。
+            await welcome_service.update_settings(database, GOOD_GUILD, enabled=False)
+            with pytest.raises(ValueError):
+                await welcome_service.update_settings(
+                    database,
+                    GOOD_GUILD,
+                    enabled=True,
+                    expect_auto_role_ids=[1],
+                    expect_enabled=True,
+                )
+            assert (await welcome_service.get_settings(database, GOOD_GUILD)).enabled is False
             # 変わっていなければ保存できる。
             await welcome_service.update_settings(
                 database,
                 GOOD_GUILD,
                 enabled=False,
                 expect_auto_role_ids=[1],
-                expect_enabled=True,
+                expect_enabled=False,
             )
         finally:
             await database.close()
 
     asyncio.run(run())
+
+
+def test_welcome_html_passes_the_authorized_state_to_the_writer(seeded):
+    """画面の保存も、認可に使った有効状態を書き込みへ渡す（古い状態で自動付与を止め直させない）。"""
+    import dataclasses
+
+    from services import welcome as welcome_service
+
+    async def enable() -> None:
+        database = Database(seeded)
+        await database.connect()
+        try:
+            await welcome_service.update_settings(database, GOOD_GUILD, enabled=True)
+        finally:
+            await database.close()
+
+    asyncio.run(enable())
+    real_get = welcome_service.get_settings
+    calls = {"count": 0}
+
+    async def stale_first(database, guild_id):
+        current = await real_get(database, guild_id)
+        calls["count"] += 1
+        if calls["count"] == 1:
+            # ハンドラが見る「認可の基準」だけを古い（無効だった）状態にする。
+            return dataclasses.replace(current, enabled=False)
+        return current
+
+    welcome_service.get_settings = stale_first
+    try:
+        app = create_app(settings=web_settings(seeded.parent), oauth_client=FakeOAuth())
+        with TestClient(app) as client:
+            me = login(client)
+            response = client.post(
+                f"/guilds/{GOOD_GUILD}/welcome",
+                data={
+                    "csrf": me["csrf"],
+                    "enabled": "1",
+                    "embed_color": "#123456",
+                    "embed_title": "ようこそ",
+                    "join_message": "{user} さん、ようこそ！",
+                    "leave_message": "またね",
+                },
+                follow_redirects=False,
+            )
+        assert response.status_code == 302
+        assert "error=" in response.headers["location"]
+        stored = asyncio.run(real_state(seeded))
+        assert stored.enabled is True  # 古い状態の保存で上書きされない
+    finally:
+        welcome_service.get_settings = real_get
+
+
+async def real_state(seeded):
+    from services import welcome as welcome_service
+
+    database = Database(seeded)
+    await database.connect()
+    try:
+        return await welcome_service.get_settings(database, GOOD_GUILD)
+    finally:
+        await database.close()
 
 
 def test_settings_keeps_a_saved_default_role_as_a_legacy_option(seeded):
