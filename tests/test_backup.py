@@ -489,7 +489,7 @@ async def test_oversized_attempt_does_not_touch_disabled_config(db):
 def test_hash_ignores_channel_and_overwrite_order():
     overwrites = [
         {"target_id": 5, "target_type": "role", "allow": 1024, "deny": 0},
-        {"target_id": 7, "target_type": "member", "allow": 0, "deny": 2048},
+        {"target_id": 7, "target_type": "role", "allow": 0, "deny": 2048},
     ]
     one = {
         "channels": [
@@ -633,6 +633,16 @@ async def test_dashboard_creation_uses_the_shared_audit_helper(db):
     assert "from cogs.backup import" not in setup_source
 
 
+async def test_record_audit_returns_none_when_logging_is_off(db):
+    """監査ログが OFF のギルドでは設定を返さない（通知の宛先に使わせない）。"""
+    snapshot = await backup.create_snapshot(db, guild_id=GUILD, payload={"roles": [], "channels": []})
+    assert await backup.record_created(db, GUILD, snapshot, actor_id=1, actor_name="管理者") is None
+    assert await backup.record_audit(db, GUILD, "backup_delete", detail={}) is None
+    # 記録の直前に設定を読み直してから通知する（古い宛先に送らない）。
+    source = (ROOT / "cogs" / "backup.py").read_text(encoding="utf-8")
+    assert "live = await audit_service.get_config" in source
+
+
 def test_generic_check_failure_stays_japanese_and_custom_message_is_used():
     generic = main_module.command_error_embed(commands.CheckFailure())
     assert "このコマンドを実行する権限がありません。" in generic.description
@@ -668,8 +678,8 @@ def test_private_replies_defer_as_ephemeral():
 
 
 async def test_show_keeps_the_highest_roles_when_names_are_long(bot, db, monkeypatch):
-    """名前が長くて 1024 文字に収まらないときも、位置の高いロールから見せる。"""
-    roles = [{"id": index, "name": f"ロール{index}-" + "あ" * 40, "position": index} for index in range(1, 31)]
+    """名前が長くて 1024 文字に収まらないときも、位置の高いロールから順に完全な名前で見せる。"""
+    roles = [{"id": index, "name": f"ロール{index}-" + "あ" * 90, "position": index} for index in range(1, 31)]
     snapshot = await backup.create_snapshot(db, guild_id=GUILD, payload={"roles": roles, "channels": []})
     cog = bot.get_cog("Backup")
     embeds: list[object] = []
@@ -682,9 +692,14 @@ async def test_show_keeps_the_highest_roles_when_names_are_long(bot, db, monkeyp
     await cog.show_command.callback(cog, ctx, snapshot.id)
     embed = embeds[-1]
     role_field = next(item for item in embed.fields if item.name.startswith("ロール名"))
-    assert "ロール30-" in role_field.value  # 最上位が切られていない
+    names = role_field.value.split("、")
+    assert names[0].startswith("ロール30-")  # 最上位から並ぶ
     assert "ロール1-" not in role_field.value  # 下位は上限まで
-    assert "15 件" in role_field.name or "件中" in role_field.name
+    assert len(names) < 15  # 文字数の上限で 15 件より少なくなる
+    assert all(not name.endswith("…") for name in names)  # 途中で切れた名前が無い
+    assert len(set(names)) == len(names)
+    # 表示した件数とラベルの件数が一致する。
+    assert f"{len(names)} 件" in role_field.name
     assert len(role_field.value) <= 1024
 
 

@@ -619,7 +619,7 @@ async def record_audit(
         config = await audit_service.get_config(db, guild_id)
         if not config.enabled:
             return None
-        await audit_service.record_event(
+        event_id = await audit_service.record_event(
             db,
             config,
             audit_service.LogEvent(
@@ -629,7 +629,8 @@ async def record_audit(
                 detail=detail or {},
             ),
         )
-        return config
+        # 書き込みの直前に OFF・送信先未設定へ変わっていたら記録されていない。設定を返さない。
+        return config if event_id is not None else None
     except Exception:
         logger.exception("バックアップ操作を監査記録に残せませんでした guild=%s type=%s", guild_id, event_type)
         return None

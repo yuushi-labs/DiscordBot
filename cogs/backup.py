@@ -300,8 +300,17 @@ async def audit_event(
         actor_name=actor_name,
         detail=detail,
     )
-    if config is not None and notify is not None:
-        await notify_log_channel(guild, config, notify)
+    if config is None or notify is None:
+        return
+    # 通知の直前に設定を読み直す（記録の後に OFF・送信先変更されても古い宛先へ送らない）。
+    try:
+        live = await audit_service.get_config(bot.db, guild.id)
+    except Exception:
+        logger.exception("監査ログの設定を読み直せませんでした guild=%s", guild.id)
+        return
+    if not live.enabled or live.log_channel_id is None:
+        return
+    await notify_log_channel(guild, live, notify)
 
 
 async def notify_log_channel(guild: discord.Guild, config: audit_service.LoggingConfig, embed: discord.Embed) -> None:
