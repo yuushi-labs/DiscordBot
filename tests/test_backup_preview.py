@@ -619,7 +619,7 @@ def test_hidden_channel_name_is_masked_in_the_name_change_line():
     assert change.changes == ("名前: 非公開チャンネル → 非公開チャンネル",)
 
 
-def test_everyone_overwrite_that_widens_access_is_skipped():
+def test_everyone_overwrite_that_widens_access_keeps_the_deny():
     current_payload = _payload(
         GUILD,
         roles=[_role(100, "@everyone", position=0)],
@@ -627,9 +627,7 @@ def test_everyone_overwrite_that_widens_access_is_skipped():
             _channel(
                 21,
                 "general",
-                overwrites=[
-                    {"target_id": 100, "target_type": "role", "allow": 0, "deny": 1 << 10},
-                ],
+                overwrites=[{"target_id": 100, "target_type": "role", "allow": 0, "deny": 1 << 10}],
             )
         ],
     )
@@ -640,19 +638,38 @@ def test_everyone_overwrite_that_widens_access_is_skipped():
             _channel(
                 21,
                 "general",
-                overwrites=[
-                    {"target_id": 100, "target_type": "role", "allow": 1 << 10, "deny": 0},
-                ],
+                overwrites=[{"target_id": 100, "target_type": "role", "allow": 1 << 10, "deny": 0}],
             )
         ],
     )
     preview = backup_service.build_preview(backup_payload, current_payload, guild_id=GUILD)
-    skip = next(s for s in preview.skips if s.reason == backup_service.SKIP_EVERYONE_ESCALATION)
-    assert skip.item.id == 21
-    assert "view_channel" in skip.detail
-    # 上書きは適用しないので、チャンネル自体は「変更なし」（@everyone ロールも変更なし）。
-    assert {item.id for item in preview.unchanged} == {100, 21}
-    assert preview.updates == []
+    changes = next(change for change in preview.updates if change.item.id == 21).changes
+    assert "@everyone の権限は強めません: view_channel" in changes
+    # 許可を足さず拒否も維持するので、上書き自体の変更は無い。
+    assert not any(line.startswith("権限上書き:") for line in changes)
+
+
+def test_new_channel_keeps_saved_everyone_deny_and_drops_dangerous_allow():
+    backup_payload = _payload(
+        GUILD,
+        roles=[_role(100, "@everyone", position=0)],
+        channels=[
+            _channel(
+                21,
+                "new-private",
+                overwrites=[
+                    {"target_id": 100, "target_type": "role", "allow": 1 << 13 | 1 << 11, "deny": 1 << 10},
+                ],
+            )
+        ],
+    )
+    current_payload = _payload(GUILD, roles=[_role(100, "@everyone", position=0)], channels=[])
+    preview = backup_service.build_preview(backup_payload, current_payload, guild_id=GUILD)
+    # 危険権限（manage_messages）だけを剥離し、@everyone の deny（非公開）は保存どおりに残す。
+    channel_strip = [strip for strip in preview.stripped if strip.target_kind == "channel"]
+    assert len(channel_strip) == 1
+    assert channel_strip[0].permissions == ("manage_messages",)
+    assert [item.id for item in preview.creates] == [21]
 
 
 async def test_oversized_backup_ids_are_not_bound_to_sqlite(db):
@@ -687,13 +704,24 @@ def test_actor_top_role_itself_cannot_be_changed():
     assert [skip.reason for skip in preview.skips] == [backup_service.SKIP_ACTOR_HIERARCHY]
 
 
-def test_position_above_the_bot_is_not_promised_as_a_move():
+def test_position_above_the_bot_is_a_named_skip_not_a_move():
     backup_payload = _payload(GUILD, roles=[_role(9, "Member", position=12, permissions=1024)], channels=[])
     current_payload = _payload(GUILD, roles=[_role(9, "Member", position=1, permissions=1024)], channels=[])
     preview = backup_service.build_preview(backup_payload, current_payload, guild_id=GUILD, bot_top_position=10)
     assert preview.updates == []
-    assert [item.id for item in preview.unchanged] == [9]
-    assert backup_service.PREVIEW_POSITION_NOTICE in preview.notes
+    # 位置だけが差分のときは「変更なし」と言わず、名前つきのスキップで伝える。
+    assert preview.unchanged == []
+    skip = next(s for s in preview.skips if s.reason == backup_service.SKIP_POSITION)
+    assert skip.item.id == 9
+    assert "位置 1 → 12" in skip.detail
+
+
+def test_position_above_the_bot_still_reports_other_changes():
+    backup_payload = _payload(GUILD, roles=[_role(9, "新しい名前", position=12, permissions=1024)], channels=[])
+    current_payload = _payload(GUILD, roles=[_role(9, "古い名前", position=1, permissions=1024)], channels=[])
+    preview = backup_service.build_preview(backup_payload, current_payload, guild_id=GUILD, bot_top_position=10)
+    assert [change.changes for change in preview.updates] == [("名前: 古い名前 → 新しい名前",)]
+    assert [skip.reason for skip in preview.skips] == [backup_service.SKIP_POSITION]
 
 
 def test_overwrites_for_roles_that_will_not_exist_are_skipped():
@@ -725,7 +753,8 @@ def test_headline_says_nothing_will_change_when_only_skips_exist():
 
 
 def test_malformed_guild_identity_is_rejected():
-    for value in ("abc", 1.5, True):
+    # `isdigit()` は真でも `int()` に通らない上付き数字・数字でない文字列・長すぎる数字も拒否する。
+    for value in ("abc", 1.5, True, "\u00b2", "9" * 30, ""):
         payload = {"guild": {"id": value}, "roles": [], "channels": []}
         with pytest.raises(backup_service.PreviewGuildMismatch):
             backup_service.ensure_same_guild(payload, GUILD)

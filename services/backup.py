@@ -788,6 +788,7 @@ SKIP_EVERYONE_ESCALATION = "everyone_escalation"
 SKIP_MEMBER_OVERWRITE = "member_overwrite"
 SKIP_TYPE_MISMATCH = "type_mismatch"
 SKIP_ROLE_UNAVAILABLE = "role_unavailable"
+SKIP_POSITION = "position_unreachable"
 
 SKIP_REASON_LABELS = {
     SKIP_MANAGED: "Bot 管理・連携ロールのため復元しません",
@@ -797,6 +798,7 @@ SKIP_REASON_LABELS = {
     SKIP_MEMBER_OVERWRITE: "メンバー個別の権限上書きは復元対象外です",
     SKIP_TYPE_MISMATCH: "チャンネルの種別が違うため復元しません",
     SKIP_ROLE_UNAVAILABLE: "復元されないロールの権限上書きは見送ります",
+    SKIP_POSITION: "位置が Bot の最上位ロール以上になるため移動しません",
 }
 
 EVERYONE_NAME = "@everyone"
@@ -822,10 +824,6 @@ PREVIEW_LEGACY_NOTICE = (
 # 閲覧権限の無いチャンネルの名前を伏せたときの案内。
 PREVIEW_HIDDEN_NOTICE = (
     "実行した人が閲覧できないチャンネルは、名前を「非公開チャンネル」と表示します（件数と種類はそのまま出します）。"
-)
-# 位置を戻せないロールがあったときの案内。
-PREVIEW_POSITION_NOTICE = (
-    "バックアップの位置が Bot の最上位ロール以上になるロールは、位置を変更しません（他の項目だけ更新します）。"
 )
 
 
@@ -1159,14 +1157,14 @@ def _role_changes(
     target_permissions: int,
     *,
     bot_top_position: int | None = None,
-) -> tuple[list[str], bool]:
+) -> tuple[list[str], str | None]:
     """既存ロールの差分を「名前: 旧 → 新」の形で返す（保存されていない項目は比較しない）。
 
-    戻り値は `(変更の一覧, 位置を戻せなかったか)`。バックアップの位置が Bot の最上位ロール以上に
-    なる場合は移動できないので、位置の変更として数えない（`True` を返して注記に使う）。
+    戻り値は `(変更の一覧, 位置を戻せない理由)`。バックアップの位置が Bot の最上位ロール以上に
+    なる場合は移動できないので位置の変更として数えず、理由を返す（スキップとして名前つきで出す）。
     """
     changes: list[str] = []
-    unreachable_position = False
+    position_blocked: str | None = None
     if "name" in snapshot and "name" in current and snapshot["name"] != current["name"]:
         changes.append(f"名前: {current['name']} → {snapshot['name']}")
     if "color" in snapshot and "color" in current and snapshot["color"] != current["color"]:
@@ -1174,7 +1172,9 @@ def _role_changes(
     if "position" in snapshot and "position" in current and snapshot["position"] != current["position"]:
         target = _to_int(snapshot["position"])
         if bot_top_position is not None and target is not None and target >= bot_top_position:
-            unreachable_position = True
+            position_blocked = (
+                f"位置 {current['position']} → {snapshot['position']}（Bot の最上位 {bot_top_position} 以上）"
+            )
         else:
             changes.append(f"位置: {current['position']} → {snapshot['position']}")
     if "permissions" in snapshot and "permissions" in current:
@@ -1185,7 +1185,7 @@ def _role_changes(
         changes.append(f"表示を分ける: {_on_off(current['hoist'])} → {_on_off(snapshot['hoist'])}")
     if "mentionable" in snapshot and "mentionable" in current and snapshot["mentionable"] != current["mentionable"]:
         changes.append(f"メンション可: {_on_off(current['mentionable'])} → {_on_off(snapshot['mentionable'])}")
-    return changes, unreachable_position
+    return changes, position_blocked
 
 
 def _channel_changes(
@@ -1255,8 +1255,8 @@ class _OverwritePlan:
     changes: list[str] = field(default_factory=list)
     stripped: list[tuple[int, str, tuple[str, ...]]] = field(default_factory=list)
     out_of_scope: int = 0
-    # @everyone の上書きで「今より権限が強くなる」ために見送るもの（権限名）。
-    escalations: list[str] = field(default_factory=list)
+    # @everyone の上書きで「今より権限が強くなる」ため付与しないもの（権限名）。
+    restricted: list[str] = field(default_factory=list)
     # 復元されないロール（管理ロール・別ギルドなど）向けの上書きの件数。
     unavailable: int = 0
 
@@ -1272,8 +1272,9 @@ def _plan_overwrites(
     """ロール向け上書きだけを対象に、追加・変更の件数と剥離する危険権限を求める。
 
     - メンバー個別の上書き（と種別が判別できないもの）は復元対象外として数えるだけ。
-    - `@everyone` の上書きは、今より権限が強くなる方向（`allow` の追加・`deny` の解除）なら
-      丸ごと見送る（安全側。ロール本体の `@everyone` と同じ規則）。
+    - 既存チャンネルの `@everyone` 上書きは、今より権限が強くなる方向（`allow` の追加・`deny` の
+      解除）を付与しない（安全側。ロール本体の `@everyone` と同じ規則）。新規作成のチャンネルは
+      比べる相手が無いので保存どおりに適用し、危険権限だけを剥離する。
     - 復元されないロール（存在しない `managed` ロールなど）向けの上書きは適用できないので数えるだけ。
     - 危険権限は「現在その上書きで許可されていないもの」だけを剥離する（既存の許可は戻さない）。
     """
@@ -1299,11 +1300,14 @@ def _plan_overwrites(
         existing = current_overwrites.get(("role", target_id))
         current_allow = int(existing.get("allow", 0)) if existing else 0
         current_deny = int(existing.get("deny", 0)) if existing else 0
-        if target_id == default_role_id:
-            gained = (allow & ~current_allow) | (current_deny & ~deny)
-            if gained:
-                plan.escalations.append(_permission_label(gained))
-                continue
+        if target_id == default_role_id and current is not None:
+            widened_allow = allow & ~current_allow
+            lifted_deny = current_deny & ~deny
+            if widened_allow or lifted_deny:
+                plan.restricted.append(_permission_label(widened_allow | lifted_deny))
+                # 追加されようとしている許可は落とし、解除しようとしている拒否は維持する。
+                allow &= ~widened_allow
+                deny |= lifted_deny
         dangerous = allow & ~current_allow & DANGEROUS_PERMISSION_MASK
         if dangerous:
             names, _unknown = permission_names_for_bits(dangerous)
@@ -1314,6 +1318,8 @@ def _plan_overwrites(
                 added += 1
         elif (allow, deny) != (current_allow, current_deny):
             changed += 1
+    if plan.restricted:
+        plan.changes.append("@everyone の権限は強めません: " + " / ".join(plan.restricted))
     parts: list[str] = []
     if added:
         parts.append(f"追加 {added}")
@@ -1348,7 +1354,6 @@ class _PreviewBuilder:
         self.preview = BackupPreview(guild_id=guild_id, schema_version=schema_version)
         self.current_roles = {int(role["id"]): role for role in current.roles}
         self.current_channels = {int(channel["id"]): channel for channel in current.channels}
-        self.position_unreachable = False
         # 権限上書きの表示に使う名前。今の名前を優先し、無ければバックアップの名前を使う。
         self.role_names = {int(role["id"]): (role.get("name") or f"ID {role['id']}") for role in snapshot.roles}
         self.role_names.update({int(role["id"]): (role.get("name") or f"ID {role['id']}") for role in current.roles})
@@ -1372,8 +1377,6 @@ class _PreviewBuilder:
             item.id for item in preview.creates if item.kind == PREVIEW_KIND_ROLE
         }
         self._add_channels(restorable_roles)
-        if self.position_unreachable:
-            preview.notes.append(PREVIEW_POSITION_NOTICE)
         if self.hidden_channel_ids:
             preview.notes.append(PREVIEW_HIDDEN_NOTICE)
         return preview
@@ -1420,12 +1423,13 @@ class _PreviewBuilder:
             if current is None:
                 self.preview.creates.append(item)
                 continue
-            changes, unreachable = _role_changes(role, current, effective, bot_top_position=self.bot_top_position)
-            if unreachable:
-                self.position_unreachable = True
+            changes, position_blocked = _role_changes(role, current, effective, bot_top_position=self.bot_top_position)
+            if position_blocked:
+                # 位置だけが差分のときは「変更なし」と一緒に出さない（移動できないことを明示する）。
+                self.preview.skips.append(PreviewSkip(item, SKIP_POSITION, position_blocked))
             if changes:
                 self.preview.updates.append(PreviewChange(item, tuple(changes)))
-            else:
+            elif position_blocked is None:
                 self.preview.unchanged.append(item)
 
     def _skip_by_hierarchy(self, item: PreviewItem, current: dict[str, Any], snapshot: dict[str, Any]) -> bool:
@@ -1480,14 +1484,6 @@ class _PreviewBuilder:
                 self.preview.skips.append(
                     PreviewSkip(item, SKIP_ROLE_UNAVAILABLE, f"復元されないロールの上書き {plan.unavailable} 件")
                 )
-            if plan.escalations:
-                self.preview.skips.append(
-                    PreviewSkip(
-                        item,
-                        SKIP_EVERYONE_ESCALATION,
-                        "@everyone の上書きで強まる権限: " + " / ".join(plan.escalations),
-                    )
-                )
             for role_id, role_name, permissions in plan.stripped:
                 self.preview.stripped.append(
                     StrippedPermission(
@@ -1526,8 +1522,16 @@ def _snowflake_id(value: Any) -> int | None:
         return None
     if isinstance(value, int):
         number = value
-    elif isinstance(value, str) and value.strip().isdigit():
-        number = int(value.strip())
+    elif isinstance(value, str):
+        text = value.strip()
+        # `isdigit()` は上付き数字など int() に通らない文字も真になるので `isdecimal()` を使い、
+        # 極端に長い数字（int() の桁数上限）でも例外を出さない。
+        if not text.isdecimal() or len(text) > 20:
+            return None
+        try:
+            number = int(text)
+        except (TypeError, ValueError):
+            return None
     else:
         return None
     return number if 0 < number <= tuning.MAX_SNOWFLAKE else None
