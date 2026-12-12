@@ -109,7 +109,7 @@ Cloudflare Tunnel など HTTPS 終端が前段にある構成で「承認後に 
 
 ## JSON API
 
-認証は Cookie セッション。変更系は `GET /api/me` の `csrf` を `X-CSRF-Token` か JSON の `csrf` に付ける。
+認証は Cookie セッション。変更系は `GET /api/me` の `csrf` を `X-CSRF-Token` か JSON の `csrf` に付ける。変更系 API は本文を受けて CSRF を確認した**後**に Discord へ権限を問い合わせ直す（受信中の剥奪を古い認可のまま使わない）。プレビュー（`POST /api/guilds/{id}/welcome/preview`）は保存しないため、表示用の 60 秒キャッシュを使う。
 
 | メソッド | パス | 内容 |
 | --- | --- | --- |

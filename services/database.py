@@ -920,16 +920,31 @@ class Database:
     async def backup_to(self, target: str | Path) -> Path:
         """WAL 中の DB を一貫性のある 1 ファイルへ複製する（`VACUUM INTO`）。
 
-        書き込みロックを取ってから実行する（トランザクション中の `VACUUM` は失敗し、
-        同時書き込みで不整合なバックアップになるのを防ぐ）。
+        独立した接続（読み取り専用）で実行する。`VACUUM INTO` は自分の読み取りトランザクションの
+        時点で一貫したコピーを作るため、共有接続の書き込みロックを長く占有する必要がない。
+        共有ロックを取ると、判断用の読み取り（`read()`）が大きい DB のバックアップ完了まで
+        待ってしまう（メッセージ処理・Web の応答が止まる）。
+        トランザクションの中からは呼べない（同じタスクの `VACUUM` は失敗するため）。
         """
         target = Path(target)
         target.parent.mkdir(parents=True, exist_ok=True)
         if self._in_transaction():
             raise RuntimeError(_locked_by_caller("backup_to"))
-        async with self._write_lock:
-            await self.conn.execute("VACUUM INTO ?", (str(target),))
-            await self.conn.commit()
+        if str(self.path) == ":memory:":
+            # ファイルでない DB は別の接続から見えないので、共有接続で実行する。
+            async with self._write_lock:
+                await self.conn.execute("VACUUM INTO ?", (str(target),))
+                await self.conn.commit()
+            return target
+        conn = await aiosqlite.connect(self.path)
+        try:
+            pragma = await conn.execute("PRAGMA busy_timeout=5000;")
+            await pragma.close()
+            cursor = await conn.execute("VACUUM INTO ?", (str(target),))
+            await cursor.close()
+            await conn.commit()
+        finally:
+            await conn.close()
         return target
 
     @asynccontextmanager

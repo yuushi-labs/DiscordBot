@@ -424,6 +424,13 @@ async def apply_guild_settings(
         raise ValueError("変更する項目を指定してください。")
     current = await guild_settings.get_settings(db, guild_id)
     role_validation.validate_role_and_channel_fields(bot_bridge.find_guild(guild_id), fields, current=current)
+    # 変わっていないログチャンネルは保存しない（検証した基準と同じ値で比べる）。
+    # 検証の後・保存の前に他の保存が公開チャンネルから直した場合、古い値を書き戻して
+    # 公開に戻してしまうため（2026-12-12・Qodo 指摘）。
+    if fields.get("log_channel_id") is not None and fields["log_channel_id"] == current.log_channel_id:
+        fields.pop("log_channel_id", None)
+    if not fields:
+        return current
     return await guild_settings.update_settings(
         db,
         guild_id,
@@ -1211,7 +1218,6 @@ def create_app(
 
     @app.post("/guilds/{guild_id}/settings")
     async def settings_save(request: Request, guild_id: int, session: Session = Depends(page_session)):
-        guild = await write_guild_access(session, guild_id)
         form = await request.form()
         payload = dict(form)
         # チェックボックスは未チェックだと送信されないため、明示的に真偽を入れる。
@@ -1242,6 +1248,9 @@ def create_app(
             key: form.get(f"weight_{key}") for key in tuning.HEAT_WEIGHTS if form.get(f"weight_{key}") not in (None, "")
         }
         check_csrf(request, session, payload)
+        # 本文を受け切って CSRF を確認したあとに、Discord の権限を問い合わせ直す
+        # （受信中の剥奪を、古い認可のまま保存させない）。
+        guild = await write_guild_access(session, guild_id)
         database = db(request)
         current = await guild_settings.get_settings(database, guild_id)
         # 並び順だけが違うロール送信は「変更なし」として捨てる（書き込みもしない）。
@@ -1348,7 +1357,6 @@ def create_app(
 
     @app.post("/guilds/{guild_id}/welcome")
     async def welcome_save(request: Request, guild_id: int, session: Session = Depends(page_session)):
-        guild = await write_guild_access(session, guild_id)
         form = await request.form()
         payload = dict(form)
         # 自動付与ロールは複数選択（select multiple）とカンマ区切りテキストの両方を受ける。
@@ -1356,6 +1364,7 @@ def create_app(
         if raw_auto_role_ids:
             payload["auto_role_ids"] = raw_auto_role_ids[0] if len(raw_auto_role_ids) == 1 else raw_auto_role_ids
         check_csrf(request, session, payload)
+        guild = await write_guild_access(session, guild_id)
         database = db(request)
         try:
             fields: dict[str, Any] = {}
@@ -1509,9 +1518,9 @@ def create_app(
         detection_id: int,
         session: Session = Depends(page_session),
     ):
-        await write_guild_access(session, guild_id)
         form = await request.form()
         check_csrf(request, session, dict(form))
+        await write_guild_access(session, guild_id)
         detection = await detection_service.get(db(request), detection_id)
         if detection is None or detection.guild_id != guild_id:
             return RedirectResponse(f"/guilds/{guild_id}/logs?error=not_found", status_code=302)
@@ -1644,9 +1653,9 @@ def create_app(
         request: Request,
         session: Session = Depends(api_session),
     ) -> dict[str, Any]:
-        guild = await write_guild_access(session, guild_id)
         payload = await _json_body(request)
         check_csrf(request, session, payload)
+        guild = await write_guild_access(session, guild_id)
         # JSON API では配列以外を受け付けない（文字列を 1 文字ずつ分解して保存しない）。
         for key in ("admin_role_ids", "exempt_role_ids", "ai_excluded_channel_ids"):
             if key in payload and not isinstance(payload[key], list | None):
@@ -1745,9 +1754,9 @@ def create_app(
         request: Request,
         session: Session = Depends(api_session),
     ) -> dict[str, Any]:
-        guild = await write_guild_access(session, guild_id)
         payload = await _json_body(request)
         check_csrf(request, session, payload)
+        guild = await write_guild_access(session, guild_id)
         database = db(request)
         current = await welcome.get_settings(database, guild_id)
         try:
@@ -1827,9 +1836,10 @@ def create_app(
         request: Request,
         session: Session = Depends(api_session),
     ) -> dict[str, Any]:
-        guild = await write_guild_access(session, guild_id)
+        # プレビューは保存しない（本文を受け切ってから、表示用の権限確認だけ行う）。
         payload = await _json_body(request)
         check_csrf(request, session, payload)
+        guild = await guild_access(session, guild_id)
         message = str(payload.get("join_message") or payload.get("message") or "")
         if not message.strip():
             raise HTTPException(status_code=400, detail="プレビューするメッセージを入力してください。")
@@ -1875,9 +1885,9 @@ def create_app(
         request: Request,
         session: Session = Depends(api_session),
     ) -> dict[str, Any]:
-        await write_guild_access(session, guild_id)
         payload = await _json_body(request)
         check_csrf(request, session, payload)
+        await write_guild_access(session, guild_id)
         detection = await detection_service.get(db(request), detection_id)
         if detection is None or detection.guild_id != guild_id:
             raise HTTPException(status_code=404, detail="検知ログが見つかりません。")

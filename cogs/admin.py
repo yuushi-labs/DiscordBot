@@ -22,6 +22,7 @@ from cogs.ui import (
     member_has_permission,
     member_outranks,
     moderator_only,
+    private_log_channel_problem,
     store_reason,
     success_embed,
     warning_embed,
@@ -121,6 +122,10 @@ async def _log_punishment(
             return
         channel = guild.get_channel(settings.log_channel_id)
         if not isinstance(channel, discord.TextChannel):
+            return
+        # 処罰ログには理由（利用者の入力）が入る。公開チャンネルへは送らない。
+        if problem := private_log_channel_problem(channel, guild, guild.me):
+            logger.warning("処罰ログの送信を中止しました guild=%s: %s", guild.id, problem)
             return
         embed = warning_embed(
             f"処罰: {moderation.ACTION_LABELS.get(action, action)}",
@@ -698,6 +703,10 @@ class Admin(commands.Cog):
             return
         channel = guild.get_channel(settings.log_channel_id)
         if not isinstance(channel, discord.TextChannel):
+            return
+        # 削除・編集されたメッセージの本文などが入る。公開チャンネルへは送らない。
+        if problem := private_log_channel_problem(channel, guild, guild.me):
+            logger.warning("ログの送信を中止しました guild=%s: %s", guild.id, problem)
             return
         try:
             await channel.send(embed=embed)

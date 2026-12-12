@@ -702,11 +702,13 @@ async def adopt_message(
 
 async def pending_channels(db: Database) -> list[tuple[int, int]]:
     """「送信中」の印が残っている（＝送信の途中で止まった）ギルドとチャンネルを返す。"""
-    cursor = await db.conn.execute(
-        "SELECT guild_id, channel_id FROM sticky_messages WHERE pending_since IS NOT NULL ORDER BY guild_id, channel_id"
-    )
-    rows = await cursor.fetchall()
-    await cursor.close()
+    async with db.read() as conn:
+        cursor = await conn.execute(
+            "SELECT guild_id, channel_id FROM sticky_messages WHERE pending_since IS NOT NULL"
+            " ORDER BY guild_id, channel_id"
+        )
+        rows = await cursor.fetchall()
+        await cursor.close()
     return [(int(row["guild_id"]), int(row["channel_id"])) for row in rows]
 
 

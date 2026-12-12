@@ -25,6 +25,7 @@ from cogs.ui import (
     member_is_moderator,
     moderator_only,
     personal_reply,
+    private_log_channel_problem,
     role_channel_overwrite_problem,
     role_hierarchy_problem,
     role_is_dangerous,
@@ -886,6 +887,10 @@ class AntiRaid(commands.Cog):
         channel = guild.get_channel(settings.log_channel_id)
         if not isinstance(channel, discord.TextChannel):
             return
+        # 検知ログには投稿者・本文が入る。公開チャンネルへは送らない（解除ボタンも置かない）。
+        if problem := private_log_channel_problem(channel, guild, guild.me):
+            logger.warning("検知ログの送信を中止しました guild=%s: %s", guild.id, problem)
+            return
         try:
             message = await channel.send(embed=embed, view=DetectionReleaseView(self))
         except discord.HTTPException:
@@ -905,6 +910,9 @@ class AntiRaid(commands.Cog):
             return False
         channel = guild.get_channel(settings.log_channel_id)
         if not isinstance(channel, discord.TextChannel):
+            return False
+        if problem := private_log_channel_problem(channel, guild, guild.me):
+            logger.warning("検知ログへの通知を中止しました guild=%s: %s", guild.id, problem)
             return False
         try:
             await channel.send(embed=embed, allowed_mentions=discord.AllowedMentions.none())
@@ -1089,6 +1097,9 @@ class AntiRaid(commands.Cog):
             return False
         channel = guild.get_channel(settings.log_channel_id)
         if not isinstance(channel, discord.TextChannel):
+            return False
+        if problem := private_log_channel_problem(channel, guild, guild.me):
+            logger.warning("不正 Bot・Webhook 検知のログ送信を中止しました guild=%s: %s", guild.id, problem)
             return False
         try:
             await channel.send(embed=embed, allowed_mentions=discord.AllowedMentions.none())
@@ -2493,10 +2504,13 @@ class AntiRaid(commands.Cog):
         if settings.log_channel_id is not None:
             channel = guild.get_channel(settings.log_channel_id)
             if isinstance(channel, discord.TextChannel):
-                try:
-                    await channel.send(embed=embed)
-                except discord.HTTPException:
-                    logger.warning("Anti-Nuke ログの送信に失敗しました guild=%s", guild.id)
+                if problem := private_log_channel_problem(channel, guild, guild.me):
+                    logger.warning("Anti-Nuke ログの送信を中止しました guild=%s: %s", guild.id, problem)
+                else:
+                    try:
+                        await channel.send(embed=embed)
+                    except discord.HTTPException:
+                        logger.warning("Anti-Nuke ログの送信に失敗しました guild=%s", guild.id)
 
     async def _notify_owner(self, embed: discord.Embed) -> None:
         try:

@@ -23,8 +23,9 @@
 - DB アクセスは `aiosqlite` で非同期に行い、Discord のイベントループをブロックしない。
 - **書き込みは必ず `db.transaction()`（または `db.write()`）を通す。** 接続は全サービスで 1 本を共有するため、モジュールごとの `asyncio.Lock` では `BEGIN` / `commit()` / `rollback()` を排他できない（別サービスの `commit()` が進行中の書き込みを確定し、`BEGIN` が `OperationalError` になる）。
 - **判断に使う読み取りは `db.read()` を通す。** 接続は 1 本のため、`db.conn` を直接使う `SELECT` は別コルーチンがまだ commit していない（あとで rollback され得る）書き込みを見てしまう。処罰・認可・送信先・自動保存などの判断に使う値は `async with db.read() as conn:` で書き込みと排他して読む。表示専用の集計・一覧は `db.conn` を直接使ってよいが、判断に使うことが分かった時点で `read()` へ移す（2026-12-12 の Manus レビュー `[中]` 対応）。
-  - `db.read()` に移した判断用 getter: `guild_settings.get_settings` / `has_settings`、`logging.get_config` / `has_config`、`welcome.get_settings`、`levels.get_config` / `has_config` / `pending_reward_guilds`、`sticky.get_config` / `has_config`、`backup.get_config` / `due_guilds`、`role_conflicts.current_role_groups`、`detections.get`、`slowmode.get` / `due`、`setup_sessions.get`、`tickets.get_panel`、`sessions.get`、`giveaway.get`、`polls.get`、`view_state.get`、`rolepanel.get_panel` / `get_panel_by_short_id`。
-  - 棚卸しの結果 `db.conn` を直接読んでいるままの関数は、`count_*` などの**件数集計**（各サービスの表示用）、`database.schema_version()` / `pragma()`（診断）、`info.db_latency_ms`（ヘルスチェック）、`sessions.resolve_secret`（起動時の鍵解決）だけ。**判断には使っていない**が、使うようになったら `read()` に移すこと。
+  - `db.read()` に移した判断用 getter: `guild_settings.get_settings` / `has_settings`、`logging.get_config` / `has_config`、`welcome.get_settings`、`levels.get_config` / `has_config` / `pending_reward_guilds`、`sticky.get_config` / `has_config` / `pending_channels`、`backup.get_config` / `due_guilds`、`role_conflicts.current_role_groups`、`detections.get`、`slowmode.get` / `due`、`setup_sessions.get`、`tickets.get_panel` / `get_open_by_user` / `get_latest_by_user` / `get_by_channel`、`sessions.get`、`giveaway.get`、`polls.get`、`view_state.get`、`rolepanel.get_panel` / `get_panel_by_short_id`、`lockdown.get_active`、`reminders.list_active`。
+  - 棚卸しの結果 `db.conn` を直接読んでいるままの関数は次のとおり。いずれも**表示・一覧・候補列挙**で、状態を変える判断は `transaction()` 内の条件付き UPDATE で行う（読んだ値が古くても二重実行にならない）。**メッセージごとのホットパス**（`heat.get_heat`・`levels.get_user`・`afk.get_afk`・`bot_guard.has_message_event` など）は、書き込みトランザクションの後ろに並ぶと返信が遅れるため、意図的に直接読むままにしている（値はスコア計算・表示に使い、書き込みは条件付き UPDATE）。
+  - `db.read()` は書き込みロックを取るため、**書き込みトランザクション中は待つ**（未コミット値を読まない代償）。トランザクションは短く保ち、長くかかる `backup_to()`（`VACUUM INTO`）は独立した接続で実行して共有ロックを占有しない。
   - `db.read()` はトランザクションを開いた本人のタスクならその接続を返し（ロックを取り直さない）、トランザクション中の**子タスク**からは `RuntimeError` にする（親の commit を待って止まらないため）。
 - **トランザクション内で他のサービス関数や `db.write()` を呼ばない。** `transaction()` は接続単位のロックを取るため、ブロック内で書き込み系サービス（例: `backup.create_snapshot()`）を呼ぶと同じロックを再取得しようとして停止する。ブロック内は取得した `conn` で SQL を実行し、他のサービスはブロックの外で呼ぶ。
 - 日時は `datetime.now(UTC)` の ISO 8601 文字列で保存する（`datetime.utcnow()` は使わない）。
@@ -36,7 +37,7 @@
 
 | ファイルパス | 機能概要 | 主に扱うテーブル | 利用元（Cog / Web） | 備考 |
 | --- | --- | --- | --- | --- |
-| `services/database.py` | SQLite 接続・PRAGMA・マイグレーション・トランザクション・`VACUUM INTO` バックアップ | 全テーブル / `schema_version` | 全 Cog / Web | 接続の唯一の入口（スキーマ v20） |
+| `services/database.py` | SQLite 接続・PRAGMA・マイグレーション・トランザクション・`VACUUM INTO` バックアップ | 全テーブル / `schema_version` | 全 Cog / Web | 接続の唯一の入口（スキーマ v20）。`backup_to()` は独立した接続で実行し、共有の書き込みロックを長時間占有しない |
 | `services/update.py` | 自己更新（`git pull --ff-only` の実行と結果分類、`requirements*.txt` 変更時の `pip install`、`.env.example` に増えた項目の `.env` への自動追記） | なし | `cogs/owner.py`（`/update`）・`main.py`（起動時の `sync_env_at_startup()`） | Discord 非依存。失敗理由を日本語に分類し、成功時だけ再起動する。`.env` は既存の値を変えず、差分が無ければ書き換えない |
 | `services/bot_bridge.py` | Bot → Web の読み取り専用スナップショット（ギルド名・チャンネル・ロール・レイテンシ・稼働時間）。`discord` 非依存 | なし（メモリ） | `main.py` / `web/` | 同一プロセスで動く Web が Bot のライブ状態を参照するためのブリッジ |
 | `services/command_stats.py` | コマンド実行の日別集計（成功 / 失敗） | `command_stats` | `main.py` / `web/` | 統計画面の「よく使うコマンド」の元データ |

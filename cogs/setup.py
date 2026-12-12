@@ -467,14 +467,22 @@ def _dry_run_disable_problem(
 
 
 async def _apply_draft(
-    bot: DiscordBot, guild_id: int, draft: dict[str, Any], *, actor_is_admin: bool = False
+    bot: DiscordBot,
+    guild_id: int,
+    draft: dict[str, Any],
+    *,
+    actor_is_admin: bool = False,
+    current: GuildSettings | None = None,
 ) -> GuildSettings:
     """下書きのうち、現在の設定から変わった項目だけを保存する。
 
     下書きに含まれる未変更の値で最新設定を上書きしない（他の操作の変更を守る）。
+    `current` は呼び出し側が検証に使った基準を渡す（未指定なら読み直す）。検証した値と
+    保存の基準をそろえ、検証の後・保存の前に別の保存が入っても、未検証の値を書き戻さない。
     `actor_is_admin` はドライラン解除の認可（実行者の管理者確認）を保存層へ伝える。
     """
-    current = await get_settings(bot.db, guild_id)
+    if current is None:
+        current = await get_settings(bot.db, guild_id)
     changes: dict[str, Any] = {}
     if "preset" in draft and draft["preset"] and draft["preset"] != current.preset:
         changes["preset"] = draft["preset"]
@@ -517,7 +525,11 @@ async def _show_dashboard(interaction: discord.Interaction, bot: DiscordBot, ses
         # ロールパネル・自動付与との重なり（サービス層の検査）でも保存を止め、
         # 下書きを残したまま理由を返す（修正してやり直せる）。
         settings = await _apply_draft(
-            bot, interaction.guild.id, draft, actor_is_admin=member_has_permission(interaction.user, "administrator")
+            bot,
+            interaction.guild.id,
+            draft,
+            actor_is_admin=member_has_permission(interaction.user, "administrator"),
+            current=current,
         )
     except ValueError as error:
         await interaction.response.send_message(embed=error_embed("保存できません", str(error)), ephemeral=True)
@@ -1183,6 +1195,7 @@ class Step5View(discord.ui.View):
                 interaction.guild.id,
                 draft,
                 actor_is_admin=member_has_permission(interaction.user, "administrator"),
+                current=current,
             )
         except ValueError as error:
             await interaction.response.send_message(embed=error_embed("保存できません", str(error)), ephemeral=True)

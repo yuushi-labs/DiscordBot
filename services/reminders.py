@@ -118,16 +118,17 @@ async def create(
 
 
 async def list_active(db: Database, user_id: int, *, limit: int = MAX_ACTIVE_PER_USER) -> list[Reminder]:
-    cursor = await db.conn.execute(
-        """
-        SELECT * FROM reminders
-        WHERE user_id = ? AND sent_at IS NULL AND canceled = 0
-        ORDER BY due_at ASC LIMIT ?
-        """,
-        (int(user_id), int(limit)),
-    )
-    rows = await cursor.fetchall()
-    await cursor.close()
+    async with db.read() as conn:
+        cursor = await conn.execute(
+            """
+            SELECT * FROM reminders
+            WHERE user_id = ? AND sent_at IS NULL AND canceled = 0
+            ORDER BY due_at ASC LIMIT ?
+            """,
+            (int(user_id), int(limit)),
+        )
+        rows = await cursor.fetchall()
+        await cursor.close()
     return [_row(row) for row in rows]
 
 

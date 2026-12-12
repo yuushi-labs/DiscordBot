@@ -61,6 +61,8 @@ def _guild(channel: MagicMock, *, admins: list[MagicMock] | None = None) -> Magi
     guild.owner = owner
     guild.members = list(admins or [])
     guild.get_channel.return_value = channel
+    # 送信の直前に Discord から取り直す（キャッシュの遅れを見ない）。
+    guild.fetch_channel = AsyncMock(return_value=channel)
     creator = MagicMock(spec=discord.Member)
     creator.id = 7
     creator.send = AsyncMock()
@@ -477,6 +479,10 @@ def test_permission_cache_is_dropped_when_discord_lookup_fails(tmp_path: Path):
         assert oauth.fetches == before + 1, "失敗時にキャッシュを捨て、次の要求で問い合わせ直す"
 
 
+# 保存せず表示だけを返す POST（プレビュー）。権限はキャッシュで足りる。
+READ_ONLY_POST_ROUTES = {"api_welcome_preview"}
+
+
 def test_every_state_changing_route_skips_the_permission_cache():
     """POST/PUT/PATCH/DELETE のルートは `write_guild_access`（毎回照会）を通す。"""
     source = (ROOT / "web" / "app.py").read_text(encoding="utf-8")
@@ -498,9 +504,97 @@ def test_every_state_changing_route_skips_the_permission_cache():
             "{guild_id}" in str(getattr(decorator.args[0], "value", "")) for decorator in routes if decorator.args
         ):
             continue
+        if node.name in READ_ONLY_POST_ROUTES:
+            continue
         body = "\n".join(lines[node.lineno - 1 : node.end_lineno])
         if "write_guild_access(" not in body:
             offenders.append(f"{node.name}: 権限を問い合わせ直していない")
         if "current_guilds(" in body:
             offenders.append(f"{node.name}: 古い一覧を使っている")
     assert offenders == []
+
+
+async def test_transcript_warns_when_the_log_channel_is_missing(db: Database):
+    """設定済みのチャンネルが削除されている場合も、黙って成功扱いにしない。"""
+    from cogs import tickets as tickets_cog
+
+    tickets_cog._ADMIN_WARNED.clear()
+    channel = _channel(public=False)
+    guild = _guild(channel)
+    guild.fetch_channel = AsyncMock(side_effect=discord.NotFound(MagicMock(status=404), "unknown channel"))
+    await guild_settings.update_settings(db, GUILD, log_channel_id=LOG_CHANNEL)
+
+    sent, warning = await tickets_cog._send_transcript(
+        db, MagicMock(), guild, _ticket(), "会話ログ", "ticket-0001.txt", MagicMock()
+    )
+
+    assert sent is True, "作成者の DM へは保存する"
+    assert channel.send.await_count == 0
+    assert warning is not None and "見つかりません" in warning
+    assert guild.owner.send.await_count == 1
+
+
+async def test_admin_warning_is_not_repeated_for_the_same_problem(db: Database):
+    from cogs import tickets as tickets_cog
+
+    tickets_cog._ADMIN_WARNED.clear()
+    channel = _channel(public=True)
+    guild = _guild(channel)
+    await guild_settings.update_settings(db, GUILD, log_channel_id=LOG_CHANNEL)
+
+    for _ in range(2):
+        await tickets_cog._send_transcript(
+            db, MagicMock(), guild, _ticket(), "会話ログ", "ticket-0001.txt", MagicMock()
+        )
+
+    assert guild.owner.send.await_count == 1, "同じ理由の警告 DM を再試行のたびに送らない"
+
+
+async def test_admin_warning_reports_that_nothing_was_saved(db: Database):
+    """作成者の DM も失敗したら、どこにも保存されていないことを管理者へ伝える。"""
+    from cogs import tickets as tickets_cog
+
+    tickets_cog._ADMIN_WARNED.clear()
+    channel = _channel(public=True)
+    guild = _guild(channel)
+    guild.get_member.return_value.send = AsyncMock(side_effect=discord.Forbidden(MagicMock(status=403), "closed"))
+    await guild_settings.update_settings(db, GUILD, log_channel_id=LOG_CHANNEL)
+
+    sent, warning = await tickets_cog._send_transcript(
+        db, MagicMock(), guild, _ticket(), "会話ログ", "ticket-0001.txt", MagicMock()
+    )
+
+    assert sent is False and warning is not None
+    embed = guild.owner.send.await_args.kwargs["embed"]
+    assert "どこにも保存されていません" in embed.description
+
+
+async def test_moderation_log_is_not_sent_to_a_public_channel():
+    from cogs.admin import _log_punishment
+
+    channel = _channel(public=True)
+    guild = _guild(channel)
+    bot = MagicMock()
+    bot.db = None
+    # 設定は「ログチャンネルあり」として返す（DB を使わない差し替え）。
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr("cogs.admin.get_settings", AsyncMock(return_value=SimpleNamespace(log_channel_id=LOG_CHANNEL)))
+        await _log_punishment(bot, guild, "ban", 7, 3, "理由")
+
+    assert channel.send.await_count == 0
+
+
+async def test_apply_draft_uses_the_validated_baseline_for_the_log_channel(bot, db: Database):
+    """検証後に別の保存が入っても、未検証のログチャンネルを書き戻さない。"""
+    from cogs import setup
+
+    await guild_settings.update_settings(db, GUILD, log_channel_id=555)
+    validated = await guild_settings.get_settings(db, GUILD)
+    # 検証の後・保存の前に、別の保存が公開の 555 から非公開の 777 へ直した。
+    await guild_settings.update_settings(db, GUILD, log_channel_id=777)
+    draft = setup._draft_from_settings(validated)
+
+    await setup._apply_draft(bot, GUILD, draft, current=validated)
+
+    stored = await guild_settings.get_settings(db, GUILD)
+    assert stored.log_channel_id == 777, "検証していない値（555）を書き戻さない"
