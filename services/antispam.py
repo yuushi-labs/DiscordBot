@@ -17,6 +17,8 @@ _INVITE_RE = re.compile(
     re.IGNORECASE,
 )
 _URL_RE = re.compile(r"https?://\S+", re.IGNORECASE)
+# Markdown のリンク `[表示名](URL)`（表示名の長さに上限を置いて、長文で重くならないようにする）。
+_MARKDOWN_LINK_RE = re.compile(r"\[[^\[\]\n]{1,200}\]\([^()\s]{1,2048}\)")
 _CUSTOM_EMOJI_RE = re.compile(r"<a?:[A-Za-z0-9_]+:\d+>")
 
 # 表示上の 1 個として数える絵文字の単位。
@@ -43,9 +45,10 @@ _SALT_TOKEN_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]*\Z")
 _GLUED_TAIL_RE = re.compile(r"[A-Za-z0-9_-]{6,40}\Z")
 # 先頭に貼り付いたソルト（`a8F3kL9z本文です`）を探す。
 _GLUED_HEAD_RE = re.compile(r"\A[A-Za-z0-9_-]{6,40}")
-# スキームの無い招待（`discord.gg/abc`）を拾う。コードの後ろに別のパスが続くものは除く。
+# スキームの無い招待（`discord.gg/abc`）を拾う。コードの後ろに別のパスが続くものは除く
+# （`/` の直後が空白か末尾のときだけ「末尾スラッシュ付きの招待」とみなす）。
 _SCHEMELESS_INVITE_RE = re.compile(
-    r"(?<![A-Za-z0-9.-])(?:www\.)?discord(?:\.gg|\.me|(?:app)?\.com/invite)/([A-Za-z0-9-]+)(?![A-Za-z0-9-])(?!/[A-Za-z0-9])",
+    r"(?<![A-Za-z0-9.-])(?:www\.)?discord(?:\.gg|\.me|(?:app)?\.com/invite)/([A-Za-z0-9-]+)(?![A-Za-z0-9-])(?!/[^\s])",
     re.IGNORECASE,
 )
 # URL の末尾に付く句読点（リンク比較の前に落とす）。`]` は URL の一部（IPv6 ホスト・
@@ -122,9 +125,14 @@ def _unwrap_brackets(url: str, before: str) -> str:
 
 
 def _url_parts(url: str) -> SplitResult | None:
-    """比較用に分解した URL。ホストが無い・ポートが不正・壊れているものは `None`。"""
+    """比較用に分解した URL。ホストが無い・ポートが不正・壊れているものは `None`。
+
+    末尾の句読点は、呼び出し側が URL の外側の文脈（角括弧の囲み・本文の句読点）を見て
+    落としてから渡す。ここで再度落とすと `[https://example.com/?q=abc!]` の `!` のように
+    明示された URL の一部まで消え、別のクエリを同じリンクとしてしまう。
+    """
     try:
-        parts = urlsplit(_strip_url_trail(url))
+        parts = urlsplit(url)
         # 不正なポート（数値以外・範囲外）はここで ValueError になる。
         _ = parts.port
     except ValueError:
@@ -234,9 +242,13 @@ def extract_links(
 
 @lru_cache(maxsize=2048)
 def _text_without_links(content: str) -> str:
-    """リンク部分を取り除いた本文（リンクの共有は別途、本文の類似は文章だけで見る）。"""
-    # URL を先に消してから招待を消し、`< >` などの残骸も落とす。
-    text = _INVITE_RE.sub(" ", _URL_RE.sub(" ", content))
+    """リンク部分を取り除いた本文（リンクの共有は別途、本文の類似は文章だけで見る）。
+
+    `[表示名](URL)` は表示名まで消す。URL だけを消すと表示名が残り、別々の URL を
+    貼っただけの複数人が「同じ文面」に見えてしまう。
+    """
+    text = _MARKDOWN_LINK_RE.sub(" ", content)
+    text = _INVITE_RE.sub(" ", _URL_RE.sub(" ", text))
     return text.replace("<", " ").replace(">", " ")
 
 
@@ -484,8 +496,14 @@ def is_similar(a: str, b: str, *, ratio: float | None = None) -> bool:
     if left == right:
         return True
     if max(len(left), len(right)) > tuning.SIMILARITY_MAX_COMPARE_CHARS:
-        # 長文のファジー比較は重いので、完全一致だけを類似とみなす（イベントループを止めない）。
-        return False
+        # 全文のファジー比較だけを省略する（ソルトで長くなっただけの同一文をここで諦めると、
+        # 同じ投稿者の類似シグナルが消えてしまう）。核も上限を超えるときは完全一致だけ。
+        core_left, core_right = _normalize(strip_salt(a)[0]), _normalize(strip_salt(b)[0])
+        if not core_left or not core_right:
+            return False
+        if max(len(core_left), len(core_right)) > tuning.SIMILARITY_MAX_COMPARE_CHARS:
+            return core_left == core_right
+        left, right = core_left, core_right
     if ratio is not None:
         return SequenceMatcher(None, left, right).ratio() >= ratio
     if SequenceMatcher(None, left, right).ratio() >= tuning.SIMILARITY_RATIO:
