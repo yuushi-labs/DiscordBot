@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 import ast
+import asyncio
 import contextlib
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -1381,11 +1382,43 @@ async def test_publish_state_does_not_see_uncommitted_allowance(db) -> None:
             return
 
     task = _asyncio.create_task(writer())
-    await started.wait()
-    read_task = _asyncio.create_task(starboard_service.get_publish_state(db, GUILD, CHANNEL))
-    await _asyncio.sleep(0.05)
-    assert not read_task.done(), "未コミットの書き込みを待たずに読んでいます"
-    release.set()
-    state = await read_task
-    await task
-    assert state is not None and state.allowed is False
+    try:
+        await started.wait()
+        read_task = _asyncio.create_task(starboard_service.get_publish_state(db, GUILD, CHANNEL))
+        try:
+            await _asyncio.sleep(0.05)
+            assert not read_task.done(), "未コミットの書き込みを待たずに読んでいます"
+            release.set()
+            state = await _asyncio.wait_for(read_task, timeout=5)
+        finally:
+            release.set()
+            if not read_task.done():
+                read_task.cancel()
+                with contextlib.suppress(BaseException):
+                    await read_task
+        assert state is not None and state.allowed is False
+    finally:
+        release.set()
+        await _asyncio.wait_for(task, timeout=5)
+
+
+async def test_nested_reads_do_not_hang(db) -> None:
+    """同じタスクのネストした read() はロックを取り直さずに読める。"""
+    import asyncio as _asyncio
+
+    async with db.read() as conn:
+        cursor = await conn.execute("SELECT 1 AS n")
+        await cursor.fetchone()
+        await cursor.close()
+        async with db.read() as inner:
+            cursor = await _asyncio.wait_for(inner.execute("SELECT 2 AS n"), timeout=2)
+            row = await cursor.fetchone()
+            await cursor.close()
+    assert row["n"] == 2
+
+
+async def test_child_task_read_inside_a_transaction_is_refused(db) -> None:
+    """トランザクション中の子タスクから read() を呼ぶと、未コミットの値を読まずに断る。"""
+    with pytest.raises(RuntimeError):
+        async with db.transaction():
+            await asyncio.create_task(starboard_service.get_config(db, GUILD))

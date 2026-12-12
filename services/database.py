@@ -681,8 +681,15 @@ class Database:
         # 値そのものではなく「今も開いているトランザクション」の印を共有し、終了時に
         # 印を無効化する。そうしないと、ブロック内で作って終了後に動く子タスクが
         # 引き継いだ文脈のせいで永久に拒否されてしまう。
-        self._tx_context: ContextVar[object | None] = ContextVar(f"database-tx-{id(self)}", default=None)
+        # 値は（印, そのトランザクションを開いたタスク）。子タスクと区別するためにタスクも持つ。
+        self._tx_context: ContextVar[tuple[object, asyncio.Task[Any] | None] | None] = ContextVar(
+            f"database-tx-{id(self)}", default=None
+        )
         self._active_tx: set[object] = set()
+        # このタスクが今持っている読み取りの印（ネストした read() をそのまま通すため）。
+        self._read_context: ContextVar[tuple[object, asyncio.Task[Any] | None] | None] = ContextVar(
+            f"database-read-{id(self)}", default=None
+        )
         # このプロセスで実行中の確認メッセージ（`message.id`）。
         # プロセス停止で残った `executing` と、今も動いている処置を区別するために使う。
         self.active_claims: set[int] = set()
@@ -758,8 +765,20 @@ class Database:
 
     def _in_transaction(self) -> bool:
         """今の実行文脈（親・子タスク）が進行中のトランザクションの中にいるか。"""
-        marker = self._tx_context.get()
-        return marker is not None and marker in self._active_tx
+        entry = self._tx_context.get()
+        return entry is not None and entry[0] in self._active_tx
+
+    def _owns_transaction(self) -> bool:
+        """今のタスク自身がトランザクションを開いているか（子タスクは False）。"""
+        entry = self._tx_context.get()
+        if entry is None or entry[0] not in self._active_tx:
+            return False
+        return entry[1] is asyncio.current_task()
+
+    def _owns_read(self) -> bool:
+        """今のタスク自身が読み取りのロックを持っているか（子タスクは False）。"""
+        entry = self._read_context.get()
+        return entry is not None and entry[1] is asyncio.current_task()
 
     async def schema_version(self) -> int:
         if self._in_transaction():
@@ -827,7 +846,7 @@ class Database:
             conn = self.conn
             marker = object()
             self._active_tx.add(marker)
-            token = self._tx_context.set(marker)
+            token = self._tx_context.set((marker, asyncio.current_task()))
             try:
                 # `BEGIN` の待機中にキャンセルされると、aiosqlite はキューにある BEGIN を
                 # 実行してしまうことがある。開始からロールバックまでを try に入れる。
@@ -860,11 +879,26 @@ class Database:
         すでにトランザクションの中（同じ実行文脈）から呼ばれたときは、そのトランザクションの
         変更を読むのが正しいので、ロックを取らずに接続を返す（取ると停止する）。
         """
+        if self._owns_transaction():
+            # トランザクションを開いた本人は、その変更を読むのが正しい。
+            yield self.conn
+            return
         if self._in_transaction():
+            # トランザクション中の子タスク。ロックを待つと親を待って止まるので、明確に断る。
+            raise RuntimeError(
+                "トランザクション内の子タスクから read() は呼べません。"
+                "親のトランザクションが終わってから実行してください。"
+            )
+        if self._owns_read():
+            # 同じタスクのネストした読み取り（ロックは再入できない）。
             yield self.conn
             return
         async with self._write_lock:
-            yield self.conn
+            token = self._read_context.set((object(), asyncio.current_task()))
+            try:
+                yield self.conn
+            finally:
+                self._read_context.reset(token)
 
     async def write(self, sql: str, parameters: Sequence[Any] = ()) -> int:
         """1 文だけの書き込みを、他サービスのトランザクションと排他した状態で実行する。"""
