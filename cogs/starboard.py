@@ -13,7 +13,7 @@
   `escape_mentions` / `escape_markdown` と長さ制限を通す（メンション誤爆を防ぐ）。
 
 判定・DB 操作は `services/starboard.py` にあり、この Cog は Discord のイベント受信・
-権限判定・送信・コマンドだけを持つ（SPEC 9.15）。
+権限判定・送信・コマンドだけを持つ（SPEC 9.17）。
 """
 
 from __future__ import annotations

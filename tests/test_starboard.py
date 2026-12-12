@@ -73,9 +73,11 @@ async def test_migrate_from_v15_adds_starboard_tables_and_keeps_data(tmp_path):
         await database.close()
 
 
-def test_schema_version_is_bumped() -> None:
-    # バックアップ（v16）・bot_guard（v17）のあとにスターボードを足したので v18。
-    assert database_module.SCHEMA_VERSION == 18
+def test_starboard_migration_is_registered() -> None:
+    # スターボードは v18 として登録されている（あとから別の移行が増えても壊れない）。
+    migrations = dict(database_module.MIGRATIONS)
+    assert migrations[18] is database_module.SCHEMA_V18
+    assert "starboard_config" in database_module.SCHEMA_V18
 
 
 # --------------------------------------------------------------------------- #
