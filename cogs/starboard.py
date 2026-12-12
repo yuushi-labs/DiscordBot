@@ -20,7 +20,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from contextlib import asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 
@@ -64,9 +64,13 @@ def _mention_channel(channel_id: int | None) -> str:
 
 
 def _reaction_type(payload: Any) -> str:
-    """raw イベントのリアクションの種類（通常 / スーパー）を返す。"""
+    """raw イベントのリアクションの種類（通常 / スーパー）を返す。
+
+    `payload.event_type` は追加・取り消しの種別（`REACTION_ADD` / `REACTION_REMOVE`）なので、
+    リアクションの種類は `payload.type`（`ReactionType`）で判定する。
+    """
     burst = getattr(getattr(discord, "ReactionType", None), "burst", None)
-    if burst is not None and getattr(payload, "event_type", None) is burst:
+    if burst is not None and getattr(payload, "type", None) is burst:
         return starboard_service.REACTION_BURST
     return starboard_service.REACTION_NORMAL
 
@@ -188,10 +192,13 @@ class Starboard(commands.Cog):
             if not await starboard_service.has_config(self.bot.db, guild_id):
                 return
             # 追加ハンドラと同じメッセージ単位のロックを使い、取得待ちの追加が票を書いた
-            # あとで消す（削除した投稿の票が復活しない）。ロックは ID の小さい順に取る。
-            for message_id in sorted({int(message_id) for message_id in message_ids}):
-                async with self._message_lock(guild_id, message_id):
-                    await starboard_service.clear_stars(self.bot.db, guild_id, message_id)
+            # あとで消す（削除した投稿の票が復活しない）。ロックは ID の小さい順に取り、
+            # 消すのは 1 つのトランザクションにまとめる（一括削除で DB を占有しない）。
+            targets = sorted({int(message_id) for message_id in message_ids})
+            async with AsyncExitStack() as stack:
+                for message_id in targets:
+                    await stack.enter_async_context(self._message_lock(guild_id, message_id))
+                await starboard_service.clear_stars_many(self.bot.db, guild_id, targets)
         except Exception:
             logger.exception(
                 "スターボードのスター記録を片付けられませんでした guild=%s messages=%s",
@@ -280,21 +287,25 @@ class Starboard(commands.Cog):
                 bot_id=getattr(self.bot.user, "id", None),
             ):
                 return
-            # 取得を待つ間に OFF・許可解除・絵文字の変更がありうる。票を書く直前に確かめる。
-            current = await starboard_service.get_publish_state(self.bot.db, guild.id, payload.channel_id)
-            if current is None or not current.active or not current.allowed:
+            # 取得を待つ間に、チャンネルが非公開・NSFW になっていないかもう一度確かめる。
+            channel = guild.get_channel(payload.channel_id)
+            if not isinstance(channel, discord.TextChannel):
                 return
-            if not starboard_service.matches_emoji(current.emoji, emoji):
+            if self._target_problem(channel, guild) is not None:
                 return
             # 自己スター・Bot のリアクションは `qualifies_reactor()` で弾いている。
-            await starboard_service.add_star(
+            # 書き込みと同じトランザクションで「いまも転載してよい設定か」を確かめる。
+            added = await starboard_service.add_star(
                 self.bot.db,
                 guild.id,
                 payload.message_id,
                 payload.user_id,
                 emoji,
                 reaction_type=_reaction_type(payload),
+                require_channel_id=channel.id,
             )
+            if added is None:
+                return
             entry = await starboard_service.get_entry(self.bot.db, guild.id, payload.message_id)
             if entry is not None and entry.posted:
                 count = await starboard_service.count_stars(self.bot.db, guild.id, payload.message_id, emoji)
@@ -302,7 +313,9 @@ class Starboard(commands.Cog):
                 return
             # 送信中の行（別の処理が送信中・落ちた送信）はここでは諦めず、しきい値に届いていれば
             # `_publish()` の確保に任せる（猶予を過ぎた送信中の行は `claim_post()` が取り直す）。
-            count = await self._qualified_count(guild, message, config, author_id=author.id, emoji=emoji)
+            count = await self._qualified_count(
+                guild, message, config, author_id=author.id, emoji=emoji, channel_id=channel.id
+            )
             if count is None or count < config.threshold:
                 return
             await self._publish(guild, channel, message, config, count)
@@ -399,6 +412,7 @@ class Starboard(commands.Cog):
         *,
         author_id: int | None,
         emoji: str,
+        channel_id: int,
     ) -> int | None:
         """しきい値の判定に使うスター数（しきい値に届きうるときは Discord から数え直す）。
 
@@ -414,7 +428,9 @@ class Starboard(commands.Cog):
             if not (getattr(message, "reactions", None) or []):
                 # 取得できたメッセージにリアクションが 1 つも無い（＝停止中に全部外された）。
                 # 記録だけが残っているので、数え直して 0 にする。
-                await starboard_service.replace_stars(self.bot.db, guild.id, message.id, {}, emoji)
+                await starboard_service.replace_stars(
+                    self.bot.db, guild.id, message.id, {}, emoji, require_channel_id=channel_id
+                )
                 return 0
             # ほかの絵文字のリアクションはあるが、対象の絵文字が無い（取得が欠けている可能性）。
             # 記録を消さず、記録済みの数で判定する。
@@ -426,7 +442,11 @@ class Starboard(commands.Cog):
         users = await self._reaction_users(reaction, author_id=author_id)
         if users is None:
             return stored
-        await starboard_service.replace_stars(self.bot.db, guild.id, message.id, users, emoji)
+        saved = await starboard_service.replace_stars(
+            self.bot.db, guild.id, message.id, users, emoji, require_channel_id=channel_id
+        )
+        if saved is None:
+            return None
         return await starboard_service.count_stars(self.bot.db, guild.id, message.id, emoji)
 
     async def _reaction_users(self, reaction: Any, *, author_id: int | None) -> dict[str, list[int]] | None:

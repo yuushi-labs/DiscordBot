@@ -127,6 +127,9 @@ def _iso(moment: datetime) -> str:
 def _safe_id(value: Any) -> int | None:
     if isinstance(value, bool) or value is None:
         return None
+    if isinstance(value, float) and not value.is_integer():
+        # 12.9 のような値は ID ではない（int() で切り捨てて別の ID にしない）。
+        return None
     try:
         number = int(value)
     except (TypeError, ValueError, OverflowError):
@@ -324,6 +327,29 @@ def describe_change(key: str, values: dict[str, Any]) -> str:
     if key == "threshold":
         return f"しきい値: {old} 個 → {new} 個"
     return f"{key}: {old} → {new}"
+
+
+async def _publish_allowed(conn: Any, guild_id: int, channel_id: int, emoji: str) -> bool:
+    """書き込みと同じトランザクションで「いまも転載してよい設定か」を確かめる。"""
+    cursor = await conn.execute(
+        """
+        SELECT 1
+        FROM starboard_config c
+        WHERE c.guild_id = ?
+          AND c.enabled = 1
+          AND c.board_channel_id IS NOT NULL
+          AND c.board_channel_id <> ?
+          AND c.emoji = ?
+          AND EXISTS (
+              SELECT 1 FROM starboard_channels s
+              WHERE s.guild_id = c.guild_id AND s.channel_id = ?
+          )
+        """,
+        (guild_id, int(channel_id), emoji, int(channel_id)),
+    )
+    row = await cursor.fetchone()
+    await cursor.close()
+    return row is not None
 
 
 def _board_channel_value(fields: dict[str, Any], current: StarboardConfig) -> int | None:
@@ -603,13 +629,22 @@ async def add_star(
     emoji: str,
     *,
     reaction_type: str = REACTION_NORMAL,
-) -> bool:
-    """スターを記録する（同じ人の同じ種類の付け直しは増えない）。"""
+    require_channel_id: int | None = None,
+) -> bool | None:
+    """スターを記録する（同じ人の同じ種類の付け直しは増えない）。
+
+    `require_channel_id` を渡すと、**同じトランザクションの中で**「ON・転載先あり・その
+    チャンネルが転載対象・絵文字が一致」を確かめてから書き込む（確かめてから書くまでの間に
+    OFF・許可解除が入るのを防ぐ）。条件を満たさなければ書かずに `None` を返す。
+    """
     message_id = validate_channel_id(source_message_id)
     safe_user = validate_channel_id(user_id)
     key = normalize_emoji(emoji)
     kind = normalize_reaction_type(reaction_type)
+    channel_id = validate_channel_id(require_channel_id) if require_channel_id is not None else None
     async with db.transaction() as conn:
+        if channel_id is not None and not await _publish_allowed(conn, guild_id, channel_id, key):
+            return None
         cursor = await conn.execute(
             """
             INSERT INTO starboard_stars (guild_id, source_message_id, user_id, emoji, reaction_type, created_at)
@@ -754,7 +789,9 @@ async def replace_stars(
     source_message_id: int,
     users_by_type: dict[str, list[int]],
     emoji: str,
-) -> int:
+    *,
+    require_channel_id: int | None = None,
+) -> int | None:
     """そのメッセージのスター記録を、渡した人だけに置き換える（照合時の数え直し）。
 
     Discord のリアクションから数え直した結果で記録を丸ごと置き換えるため、Bot の停止中に
@@ -762,6 +799,7 @@ async def replace_stars(
     """
     message_id = validate_channel_id(source_message_id)
     key = normalize_emoji(emoji)
+    channel_id = validate_channel_id(require_channel_id) if require_channel_id is not None else None
     stamp = _iso(_now())
     rows: list[tuple[int, int, int, str, str, str]] = []
     for reaction_type, user_ids in users_by_type.items():
@@ -769,6 +807,8 @@ async def replace_stars(
         for user_id in {int(value) for value in user_ids if _safe_id(value) is not None}:
             rows.append((guild_id, message_id, user_id, key, kind, stamp))
     async with db.transaction() as conn:
+        if channel_id is not None and not await _publish_allowed(conn, guild_id, channel_id, key):
+            return None
         await conn.execute(
             "DELETE FROM starboard_stars WHERE guild_id = ? AND source_message_id = ? AND emoji = ?",
             (guild_id, message_id, key),

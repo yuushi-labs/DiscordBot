@@ -1490,3 +1490,76 @@ async def test_no_reactions_at_all_means_no_votes(bot, db) -> None:
         await cog.on_raw_reaction_add(_payload())
     assert board.sent == []
     assert await starboard_service.count_stars(db, GUILD, 500, "⭐") == 0
+
+
+def test_reaction_type_reads_payload_type_not_event_type() -> None:
+    """リアクションの種類は `payload.type`（`event_type` は追加/取り消しの別）。"""
+    from cogs import starboard as starboard_cog
+
+    burst = discord.ReactionType.burst
+    normal = discord.ReactionType.normal
+    assert (
+        starboard_cog._reaction_type(SimpleNamespace(type=burst, event_type="REACTION_ADD"))
+        == starboard_service.REACTION_BURST
+    )
+    assert (
+        starboard_cog._reaction_type(SimpleNamespace(type=normal, event_type="REACTION_REMOVE"))
+        == starboard_service.REACTION_NORMAL
+    )
+
+
+async def test_super_and_normal_from_one_user_count_once(bot, db) -> None:
+    """同じ人が通常＋スーパーを付け、通常だけ外しても票は残る。"""
+    cog = bot.get_cog("Starboard")
+    await _configured(db, threshold=1)
+    message = _fake_message(reactions=[_FakeReaction("⭐", [SimpleNamespace(id=7, bot=False)])])
+    channel = _FakeTextChannel(CHANNEL, guild=SimpleNamespace(id=GUILD), message=message)
+    board = _FakeTextChannel(BOARD, guild=SimpleNamespace(id=GUILD), name="starboard")
+    guild = _fake_guild(channel=channel, board=board, members={7: SimpleNamespace(id=7, bot=False)})
+    burst = discord.ReactionType.burst
+    with _patched_bot(cog, guild):
+        await cog.on_raw_reaction_add(_payload())
+        burst_payload = _payload()
+        burst_payload.type = burst
+        burst_payload.event_type = "REACTION_ADD"
+        await cog.on_raw_reaction_add(burst_payload)
+        assert await starboard_service.count_stars(db, GUILD, 500, "⭐") == 1
+        # 通常リアクションだけ外す（スーパーは残っている）。
+        normal_payload = _payload()
+        normal_payload.type = discord.ReactionType.normal
+        normal_payload.event_type = "REACTION_REMOVE"
+        await cog.on_raw_reaction_remove(normal_payload)
+        assert await starboard_service.count_stars(db, GUILD, 500, "⭐") == 1
+
+
+async def test_vote_write_is_guarded_by_the_live_config(db) -> None:
+    """書き込みと同じトランザクションで、ON・許可・絵文字を確かめる。"""
+    assert await starboard_service.add_star(db, GUILD, 500, 7, "⭐", require_channel_id=CHANNEL) is None
+    await _configured(db, threshold=1)
+    assert await starboard_service.add_star(db, GUILD, 500, 7, "⭐", require_channel_id=CHANNEL) is True
+    # 転載対象から外したら書かない。
+    await starboard_service.disallow_channel(db, GUILD, CHANNEL)
+    assert await starboard_service.add_star(db, GUILD, 500, 8, "⭐", require_channel_id=CHANNEL) is None
+    assert (
+        await starboard_service.replace_stars(
+            db, GUILD, 500, {starboard_service.REACTION_NORMAL: [9]}, "⭐", require_channel_id=CHANNEL
+        )
+        is None
+    )
+
+
+async def test_fractional_ids_are_rejected(db) -> None:
+    await starboard_service.save_config(db, GUILD, board_channel_id=BOARD, updated_by=7)
+    with pytest.raises(ValueError):
+        await starboard_service.save_config(db, GUILD, board_channel_id=12.9, updated_by=7)
+    assert (await starboard_service.get_config(db, GUILD)).board_channel_id == BOARD
+
+
+async def test_bulk_delete_clears_many_messages(bot, db) -> None:
+    cog = bot.get_cog("Starboard")
+    await _configured(db, threshold=3)
+    for message_id in (500, 501, 502):
+        await starboard_service.add_star(db, GUILD, message_id, 7, "⭐")
+    await cog.on_raw_bulk_message_delete(SimpleNamespace(guild_id=GUILD, message_ids=[500, 501, 502]))
+    for message_id in (500, 501, 502):
+        assert await starboard_service.count_stars(db, GUILD, message_id, "⭐") == 0

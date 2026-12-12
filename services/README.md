@@ -250,8 +250,8 @@
 | `save_config(db, guild_id, *, updated_by, **fields)` | 部分更新（upsert）。未知キー・範囲外・真偽値でない `enabled`・転載先なしの ON は `ValueError`。転載先に指定したチャンネルは同じトランザクションで許可から外す。戻り値は（新設定, `{キー: {old, new}}`） | → `tuple[StarboardConfig, dict]` |
 | `touch_config(db, guild_id, *, updated_by)` | 許可・解除などの管理操作で `updated_by` / `updated_at` を更新（行が無ければ OFF で作る） | → `None` |
 | `list_allowed` / `is_allowed` / `allow_channel` / `disallow_channel` | 転載対象の一覧・判定・許可（転載先自身と上限 `MAX_ALLOWED_CHANNELS` は拒否）・解除 | → `list[int]` / `bool` |
-| `add_star` / `add_stars` / `remove_star` / `count_stars` / `clear_stars` / `clear_stars_many` | スターの記録（通常・スーパーを `reaction_type` で分け、集計は人を重複なく数える）・まとめて記録・取り消し・集計・一括削除（絵文字単位・複数メッセージも可） | → `bool` / `None` / `int` |
-| `replace_stars(db, guild_id, source_message_id, user_ids, emoji)` | Discord のリアクションから数え直した結果で、そのメッセージのスター記録を置き換える（停止中に外された票を消す） | → `int`（置き換え後の件数） |
+| `add_star` / `add_stars` / `remove_star` / `count_stars` / `clear_stars` / `clear_stars_many` | スターの記録（通常・スーパーを `reaction_type` で分け、集計は人を重複なく数える）・まとめて記録・取り消し・集計・一括削除（絵文字単位・複数メッセージも可）。`add_star(require_channel_id=...)` は書き込みと同じトランザクションで設定を確かめる | → `bool` / `None` / `int` |
+| `replace_stars(db, guild_id, source_message_id, users_by_type, emoji, *, require_channel_id)` | Discord のリアクションから数え直した結果で、そのメッセージのスター記録を置き換える（停止中に外された票を消す）。`require_channel_id` を渡すと書き込みと同じトランザクションで設定を確かめる | → `int`（置き換え後の人数。条件を満たさなければ `None`） |
 | `get_entry` / `list_entries` / `count_entries` / `delete_entry` | 転載記録の取得・一覧（新しい順）・件数・削除 | → `StarboardEntry \| None` / `list[StarboardEntry]` / `int` / `bool` |
 | `claim_post(db, guild_id, *, source_message_id, source_channel_id, author_id, star_count, now)` | 送信前の確保。未登録なら「送信中」の行を作り、**所有トークン**を返す。猶予（`CLAIM_STALE_SECONDS`＝300 秒）を過ぎた送信中は新しいトークンで取り直す（試行時刻と試行時の転載先は変えない） | → `str \| None` |
 | `mark_attempt(db, guild_id, source_message_id, *, token, board_channel_id, now, reset)` | 送信を試みる直前に、試行時刻とそのときの転載先を記録する（再起動後の重複確認の基準）。`reset=False` は最も早い試行時刻を保ち、`reset=True` は前回の試行が解決済みのときに置き換える | → `bool` |
