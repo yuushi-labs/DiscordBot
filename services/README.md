@@ -2,7 +2,7 @@
 
 **Discord 側の Cog と、将来の Web ダッシュボード（`web/`）の両方から使う共通ロジックを置く場所です。**
 
-> 第 1 弾・第 2 弾・第 3 弾（UX 改良と Web ダッシュボード）・第 4 弾（口コミ改善の追加対応）・第 5 弾（自己再起動 / 一般コマンドの ephemeral 設定）・第 6 弾（サーバーサイドセッション / ダッシュボード改善）・第 7 弾（Jev AI モデレーション）・第 8 弾（詳細監査ログ）・第 9 弾（レベル・XP）・第 10 弾（スティッキーメッセージ `sticky`）・第 11 弾の第 1 段階（サーバー構成バックアップ `backup`）・第 11 弾の第 2 段階（不正 Bot 追加・外部 Bot/Webhook 監視 `bot_guard`）・第 13 弾（スターボード `starboard`）の実装に合わせて更新済み（スキーマ v18・41 テーブル）。サービスを追加・変更・削除したら、**同一コミット / PR 内で**このファイルを更新してください（[`../AGENTS.md`](../AGENTS.md) 第 1 章・第 2 章）。
+> 第 1 弾・第 2 弾・第 3 弾（UX 改良と Web ダッシュボード）・第 4 弾（口コミ改善の追加対応）・第 5 弾（自己再起動 / 一般コマンドの ephemeral 設定）・第 6 弾（サーバーサイドセッション / ダッシュボード改善）・第 7 弾（Jev AI モデレーション）・第 8 弾（詳細監査ログ）・第 9 弾（レベル・XP）・第 10 弾（スティッキーメッセージ `sticky`）・第 11 弾の第 1 段階（サーバー構成バックアップ `backup`）・バックアップ第 2 段階（ドライラン差分表示）・第 11 弾の第 2 段階（不正 Bot 追加・外部 Bot/Webhook 監視 `bot_guard`）・第 13 弾（スターボード `starboard`）の実装に合わせて更新済み（スキーマ v18・41 テーブル）。サービスを追加・変更・削除したら、**同一コミット / PR 内で**このファイルを更新してください（[`../AGENTS.md`](../AGENTS.md) 第 1 章・第 2 章）。
 
 ## この層に置くもの
 
@@ -57,7 +57,7 @@
 | `services/setup_sessions.py` | `/setup` ウィザードの進行状態（`message.id` キー、JSON ドラフト） | `setup_sessions` | `cogs/setup.py` | `cog_unload()` 時に最終更新から 24 時間を超えた行を掃除 |
 | `services/lockdown.py` | 緊急ロックダウンの復旧情報（ギルド単位で 1 件、変更前の `@everyone` 送信権限） | `lockdowns` | `cogs/antiraid.py` / Web | パネル送信の成否に依存せず先に永続化 |
 | `services/view_state.py` | 永続 View の状態（`message.id` キー、種別＋JSON）と、実行中の保護（取得トークン付き `mark_active` / `unmark_active`） | `view_states` | `cogs/admin.py` / `cogs/antiraid.py` / `cogs/sticky.py` | 確認 Button・検知ログ・パニックパネル |
-| `services/backup.py` | サーバー構成スナップショットの保存・取得・削除、最大 3 枠のローテーション（手動は自動で押し出さない）、定期自動保存の設定と期限判定、payload のハッシュ・サイズ上限 | `backups` / `backup_config` | `cogs/backup.py` / `cogs/setup.py` / Web | ペイロードは Cog 側で組み立てる（`cogs/ui.snapshot_payload`）。旧形式の行も読み、ハッシュ・件数・サイズは payload から導出して補う。`create_auto_snapshot()` は 1 トランザクションで設定・重複判定・古い自動の削除・保存まで行う |
+| `services/backup.py` | サーバー構成スナップショットの保存・取得・削除、最大 3 枠のローテーション（手動は自動で押し出さない）、定期自動保存の設定と期限判定、payload のハッシュ・サイズ上限、**復元プレビュー（ドライラン差分）の純粋計算** | `backups` / `backup_config` | `cogs/backup.py` / `cogs/setup.py` / Web | ペイロードは Cog 側で組み立てる（`cogs/ui.snapshot_payload`）。旧形式の行も読み、ハッシュ・件数・サイズは payload から導出して補う。`create_auto_snapshot()` は 1 トランザクションで設定・重複判定・古い自動の削除・保存まで行う。`build_preview()` は DB も `discord` も使わない同期関数 |
 | `services/role_validation.py` | Bot スナップショット（辞書）からロール・チャンネル設定を検証（実在・`@everyone`・`managed`・危険権限・**チャンネル権限の上書き**・Bot 階層・テキスト/アナウンス）。ロール系設定の認可判定、ドライラン解除時の隔離ロール再検証（`validate_dry_run_release`）、役割の違うロールの重なり判定、レベル報酬ロールの付与直前検証（`reward_role_problem`）、ID の並びを順序に依存せず比べる `ids_equal`（複数選択の送信順が保存順と違っても「変更なし」と扱う）— 純粋関数 | なし | `web/` / `cogs/setup.py` / `cogs/levels.py` / `services/guild_settings.py`（`services/tuning.py` の危険権限リストを共有） | Discord 非依存。チャンネル上書きは非公開チャンネルの `view_channel` と上書き内の危険権限を検出。判定に必要な項目が欠けたスナップショットは fail-closed（設定・付与を拒否） |
 | `services/role_conflicts.py` | 予約ロール（管理者/Mod・除外・隔離）と配布ロール（自動付与・ロールパネル）の重なりを調べる | `guild_settings` / `welcome_settings` / `rolepanel_panels`（読取） | `services/guild_settings.py` / `services/welcome.py` / `services/rolepanel.py` | 誰でも取れるロールが Bot 内特権と重なるのを保存時に拒否する（自動付与とパネルの共有・管理者/Mod と除外の重なりは許可） |
 | `services/timeutil.py` | ISO 8601 日時の解釈・UTC 正規化・期限比較・秒数のクランプ — 純粋関数 | なし | `services/polls.py` / `services/giveaway.py` / `services/reminders.py` | Discord 非依存。`+09:00` などの表記揺れでも期限判定を誤らない |
@@ -442,10 +442,10 @@
 
 ## services/backup.py — 構成バックアップ
 
-- **機能概要**: サーバー構成スナップショット（チャンネル・ロール・権限の JSON）の保存・取得・削除、最大 3 枠のローテーション、定期自動保存の設定と期限判定、payload のハッシュ（SHA-256）・サイズ上限（2MB）を扱う。Discord オブジェクトからペイロードを組み立てるのは Cog 側の責務。
+- **機能概要**: サーバー構成スナップショット（チャンネル・ロール・権限の JSON）の保存・取得・削除、最大 3 枠のローテーション、定期自動保存の設定と期限判定、payload のハッシュ（SHA-256）・サイズ上限（2MB）、復元プレビュー（ドライラン差分）の純粋計算を扱う。Discord オブジェクトからペイロードを組み立てるのは Cog 側の責務。
 - **利用元**: `cogs/backup.py` / `cogs/setup.py` / Web（予定）。
 - **扱うテーブル**: `backups` / `backup_config`。
-- **定数**: `MAX_SLOTS=3`・`MIN_INTERVAL_HOURS=6`・`MAX_INTERVAL_HOURS=720`・`DEFAULT_INTERVAL_HOURS=24`・`MAX_PAYLOAD_BYTES=2MB`・`OUT_OF_SCOPE_TEXT`（対象外の文言の唯一の出どころ）。
+- **定数**: `MAX_SLOTS=3`・`MIN_INTERVAL_HOURS=6`・`MAX_INTERVAL_HOURS=720`・`DEFAULT_INTERVAL_HOURS=24`・`MAX_PAYLOAD_BYTES=2MB`・`OUT_OF_SCOPE_TEXT`（対象外の文言の唯一の出どころ）・`SKIP_REASON_LABELS`（見送り理由の日本語。Embed とテストで共有）・`PREVIEW_NOTES`（安全モードの前提）・`PREVIEW_STRIP_NOTICE`・`PREVIEW_LEGACY_NOTICE`。
 
 ### 公開関数
 
@@ -465,6 +465,11 @@
 | `await due_guilds(db, *, now=None)` | 自動保存の期限が来たギルド ID（前回の保存・見送りの新しい方から間隔を過ぎたもの） |
 | `await record_audit(db, guild_id, event_type, *, actor_id, actor_name, detail)` | 詳細監査ログが ON のギルドだけ 1 件記録し、記録した設定を返す（OFF は `None`）。Cog の外に置き、Cog 再読み込みで参照が古くならないようにする |
 | `await record_created(db, guild_id, backup, *, actor_id, actor_name)` | 手動バックアップ作成の監査記録（`/backup create` と `/setup` ダッシュボードで共通） |
+| `build_preview(backup_payload, current_payload, *, guild_id=None, bot_top_position=None, actor_top_position=None, default_role_id=None, schema_version=None)` | **復元プレビュー（ドライラン差分）の純粋関数**。同期・`discord` 非依存・I/O なし。作成／更新（何が変わるかの要約）／変更なし／スキップ（理由つき）／危険権限の剥離を `BackupPreview` で返す。旧形式 v1 は保存されていない項目を比較しない |
+| `ensure_same_guild(payload, guild_id)` | payload の `guild.id` が別ギルドなら `PreviewGuildMismatch`（同一ギルド限定） |
+| `permission_names_for_bits(bits)` / `DISPLAY_PERMISSION_BITS` | 権限ビットを表示用の権限名に直す（危険権限は `services/role_validation.PERMISSION_BITS` が唯一の出どころ） |
+| `PreviewItem` / `PreviewChange` / `PreviewSkip` / `StrippedPermission` / `BackupPreview` | 差分の結果。`BackupPreview.creates_of(kind)`・`unchanged_of(kind)`・`stripped_count`・`skip_counts()` を Embed 側が使う |
+| `PREVIEW_KIND_ROLE` / `PREVIEW_KIND_CATEGORY` / `PREVIEW_KIND_CHANNEL`・`SKIP_*` | 種別とスキップ理由の定数（文言は `SKIP_REASON_LABELS`） |
 
 ## services/duration.py — 期間解析
 

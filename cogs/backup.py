@@ -54,6 +54,11 @@ SHOW_ROLE_BUDGET = 1000
 LIST_PAGE_SIZE = 10
 # 一覧の Embed の合計文字数の目安。
 LIST_EMBED_BUDGET = 4000
+# `/backup preview` の Embed に並べる件数の上限（1024 文字 / 25 フィールド / 6000 文字対策）。
+PREVIEW_NAME_LIMIT = 10
+PREVIEW_UPDATE_LIMIT = 8
+PREVIEW_STRIP_LIMIT = 10
+PREVIEW_EMBED_BUDGET = 5200
 
 
 def _safe_text(value: Any) -> str:
@@ -117,6 +122,146 @@ def _channel_breakdown(payload: dict[str, Any]) -> str:
 def _remaining_slots(manual: int, auto: int) -> str:
     total = manual + auto
     return f"手動 {manual} / 自動 {auto}（合計 {total}/{backup_service.MAX_SLOTS}）"
+
+
+# --------------------------------------------------------------------------- #
+# 復元プレビュー（ドライラン差分）の表示
+# --------------------------------------------------------------------------- #
+def _to_int_or_none(value: Any) -> int | None:
+    if isinstance(value, bool):
+        return None
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def _actor_top_position(ctx: commands.Context, guild: discord.Guild) -> int | None:
+    """実行者の最上位ロールの位置（オーナー・管理者は階層の制限なしで `None`）。"""
+    author = ctx.author
+    if getattr(author, "id", None) == getattr(guild, "owner_id", None):
+        return None
+    permissions = getattr(author, "guild_permissions", None)
+    if permissions is not None and getattr(permissions, "administrator", False):
+        return None
+    top_role = getattr(author, "top_role", None)
+    return _to_int_or_none(getattr(top_role, "position", None))
+
+
+def _joined_names(names: list[str], limit: int = PREVIEW_NAME_LIMIT) -> str:
+    """名前を「A、B、C …ほか N 件」の形にする（多すぎても 1 行に収める）。"""
+    shown = [_safe_text(name) for name in names[:limit]]
+    text = "、".join(shown)
+    if len(names) > limit:
+        text += f" …ほか {len(names) - limit} 件"
+    return text or "なし"
+
+
+def _named_list(items: list[Any], limit: int = PREVIEW_NAME_LIMIT) -> str:
+    return _joined_names([item.name for item in items], limit)
+
+
+def _limited_lines(lines: list[str], limit: int) -> str:
+    """行を上限まで並べ、残りは「…ほか N 件」にする。"""
+    shown = lines[:limit]
+    text = "\n".join(shown)
+    if len(lines) > len(shown):
+        text += f"\n…ほか {len(lines) - len(shown)} 件"
+    return text or "なし"
+
+
+class _EmbedWriter:
+    """Embed の上限（1 フィールド 1024 文字・25 フィールド・合計 6000 文字）に収める。"""
+
+    def __init__(self, embed: discord.Embed, budget: int = PREVIEW_EMBED_BUDGET) -> None:
+        self.embed = embed
+        self.budget = budget
+        self.used = len(embed.title or "") + len(embed.description or "")
+        self.dropped = False
+
+    def add(self, name: str, value: str) -> bool:
+        if len(self.embed.fields) >= 25:
+            self.dropped = True
+            return False
+        room = self.budget - self.used - len(name) - 2
+        if room <= 20:
+            self.dropped = True
+            return False
+        text = value if len(value) <= room else value[: max(0, room - 1)] + "…"
+        field(self.embed, name, text)
+        self.used += len(name) + len(text)
+        return True
+
+
+def preview_embed(snapshot: backup_service.Backup, preview: backup_service.BackupPreview) -> discord.Embed:
+    """ドライラン差分の Embed を組み立てる（秘密値は表示しない）。
+
+    名前・件数・変更の種類だけを見せ、チャンネルのトピック本文や権限のビット列、
+    Webhook URL などは出さない（`services/backup.py` も値を持ち込まない）。
+    """
+    description = (
+        f"バックアップ `#{snapshot.id}`（{_kind_badge(snapshot.kind)}・{_format_time(snapshot.created_at)}）を"
+        "安全モードで復元したときの差分です。\n"
+        f"作成 {len(preview.creates)} 件・更新 {len(preview.updates)} 件・"
+        f"変更なし {len(preview.unchanged)} 件・スキップ {len(preview.skips)} 件・"
+        f"剥離 {preview.stripped_count} 件\n"
+    )
+    if preview.has_changes:
+        description += "この表示はサーバーにも DB にも何も書き込みません。"
+    else:
+        description += "今の構成との差分はありません（このバックアップはサーバーにも DB にも何も変更しません）。"
+    embed = info_embed(f"🔍 復元プレビュー（ドライラン）#{snapshot.id}", description)
+    writer = _EmbedWriter(embed)
+
+    for kind, label in (
+        (backup_service.PREVIEW_KIND_ROLE, "ロール"),
+        (backup_service.PREVIEW_KIND_CATEGORY, "カテゴリ"),
+        (backup_service.PREVIEW_KIND_CHANNEL, "チャンネル"),
+    ):
+        items = preview.creates_of(kind)
+        writer.add(f"作成（{label}）", f"{len(items)} 件\n{_named_list(items)}" if items else "なし")
+
+    role_updates = [change for change in preview.updates if change.item.kind == backup_service.PREVIEW_KIND_ROLE]
+    other_updates = [change for change in preview.updates if change.item.kind != backup_service.PREVIEW_KIND_ROLE]
+    for title, entries in (("更新（ロール）", role_updates), ("更新（カテゴリ・チャンネル）", other_updates)):
+        if not entries:
+            continue
+        lines = [f"{_safe_text(entry.item.name)}: {_safe_text(' / '.join(entry.changes))}" for entry in entries]
+        writer.add(title, _limited_lines(lines, PREVIEW_UPDATE_LIMIT))
+
+    if preview.stripped:
+        lines = []
+        for strip in preview.stripped:
+            if strip.target_kind == "channel":
+                label = f"#{strip.channel_name or strip.channel_id} → {strip.role_name}"
+            else:
+                label = strip.role_name
+            lines.append(f"{_safe_text(label)}: {', '.join(strip.permissions)}")
+        writer.add(
+            "⚠️ 剥離される危険権限",
+            _limited_lines(lines, PREVIEW_STRIP_LIMIT) + "\n" + backup_service.PREVIEW_STRIP_NOTICE,
+        )
+
+    if preview.skips:
+        lines = []
+        for reason, label in backup_service.SKIP_REASON_LABELS.items():
+            skips = [skip for skip in preview.skips if skip.reason == reason]
+            if not skips:
+                continue
+            lines.append(f"{label}: {len(skips)} 件（{_joined_names([skip.item.name for skip in skips])}）")
+        writer.add("スキップ", _limited_lines(lines, len(lines)))
+
+    writer.add(
+        "変更なし",
+        f"ロール {len(preview.unchanged_of(backup_service.PREVIEW_KIND_ROLE))} 件・"
+        f"カテゴリ {len(preview.unchanged_of(backup_service.PREVIEW_KIND_CATEGORY))} 件・"
+        f"チャンネル {len(preview.unchanged_of(backup_service.PREVIEW_KIND_CHANNEL))} 件",
+    )
+    writer.add("注記", "\n".join(f"・{note}" for note in preview.notes))
+    writer.add("対象外", backup_service.OUT_OF_SCOPE_TEXT)
+    if writer.dropped:
+        embed.set_footer(text="文字数の上限のため、一部の項目は表示を省略しました。")
+    return embed
 
 
 class GuildOwnerOnly(commands.CheckFailure):
@@ -621,6 +766,76 @@ class Backup(commands.Cog):
         field(embed, "種別の意味", "手動 = `/backup create`・自動 = 定期自動保存", inline=False)
         field(embed, "対象外", backup_service.OUT_OF_SCOPE_TEXT, inline=False)
         await personal_reply(ctx, embed=embed)
+
+    @backup_group.command(
+        name="preview", description="バックアップを復元したときの差分を表示します（サーバーは変更しません）。"
+    )
+    @app_commands.describe(backup_id="バックアップの ID（`/backup list` で確認できます）")
+    @commands.guild_only()
+    @commands.has_guild_permissions(manage_guild=True)
+    async def preview_command(self, ctx: commands.Context, backup_id: int) -> None:
+        await self._show_preview(ctx, backup_id)
+
+    @backup_group.command(
+        name="diff", description="復元したときの差分を表示します（preview と同じ・サーバーは変更しません）。"
+    )
+    @app_commands.describe(backup_id="バックアップの ID（`/backup list` で確認できます）")
+    @commands.guild_only()
+    @commands.has_guild_permissions(manage_guild=True)
+    async def diff_command(self, ctx: commands.Context, backup_id: int) -> None:
+        await self._show_preview(ctx, backup_id)
+
+    async def _show_preview(self, ctx: commands.Context, backup_id: int) -> None:
+        """ドライラン差分を計算して表示する。**DB にも Discord にも書き込まない**。
+
+        読み取りはバックアップ 1 行とギルドの状態（メモリ上のキャッシュ）だけ。
+        `build_preview()` は純粋関数で、Embed を作って返信する以外の処理はしない。
+        """
+        guild = ctx.guild
+        if guild is None:
+            return
+        # 他ギルドの ID はここで見つからない（`get_snapshot` が guild_id で絞る）。
+        snapshot = await backup_service.get_snapshot(self.bot.db, guild.id, backup_id)
+        if snapshot is None:
+            await personal_reply(
+                ctx,
+                embed=error_embed(
+                    "バックアップが見つかりません",
+                    f"ID `{backup_id}` のバックアップはありません。`/backup list` で確認してください。",
+                ),
+            )
+            return
+        try:
+            backup_service.ensure_same_guild(snapshot.payload, guild.id)
+        except backup_service.BackupError as exc:
+            await personal_reply(ctx, embed=error_embed("復元プレビューを表示できません", str(exc)))
+            return
+
+        me = getattr(guild, "me", None)
+        top_role = getattr(me, "top_role", None) if me is not None else None
+        bot_top_position = _to_int_or_none(getattr(top_role, "position", None))
+        actor_top_position = _actor_top_position(ctx, guild)
+        try:
+            preview = backup_service.build_preview(
+                snapshot.payload,
+                snapshot_payload(guild),
+                guild_id=guild.id,
+                bot_top_position=bot_top_position,
+                actor_top_position=actor_top_position,
+                default_role_id=guild.id,
+                schema_version=snapshot.schema_version,
+            )
+        except backup_service.BackupError as exc:
+            await personal_reply(ctx, embed=error_embed("復元プレビューを表示できません", str(exc)))
+            return
+        except Exception:
+            logger.exception("復元プレビューを作れませんでした guild=%s id=%s", guild.id, backup_id)
+            await personal_reply(
+                ctx,
+                embed=error_embed("復元プレビューを表示できませんでした", "時間をおいて、もう一度やり直してください。"),
+            )
+            return
+        await personal_reply(ctx, embed=preview_embed(snapshot, preview))
 
     @backup_group.command(name="delete", description="バックアップを削除します（サーバーオーナーのみ）。")
     @app_commands.describe(backup_id="削除するバックアップの ID（`/backup list` で確認できます）")

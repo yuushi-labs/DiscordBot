@@ -808,10 +808,10 @@ AI に送るのは「ローカル判定で何も検知しなかった投稿」�
   非依存なので、追加するときは同じ関数を既存の `ADMINISTRATOR`・CSRF・監査ログの規約に
   合わせて呼ぶ）。
 
-### 9.15 第 11 弾（サーバー構成バックアップ 第 1 段階: 3 枠・定期自動保存・項目拡張）
+### 9.15 第 11 弾（サーバー構成バックアップ: 3 枠・定期自動保存・ドライラン差分表示）
 
-「サーバー丸ごとバックアップ」を 3 つの PR に分けた**第 1 段階**（実装済み）。ここでは
-保存・保持・定期自動保存までを扱い、復元（ロード）は次の PR に回す。
+「サーバー丸ごとバックアップ」を 3 つの PR に分けた**第 1 段階**（保存・保持・定期自動保存）と
+**第 2 段階**（ドライラン差分表示）まで実装済み。実際の復元（ロード）は次の PR に回す。
 
 #### 1. 枠（最大 3 つ）とローテーション
 
@@ -844,6 +844,7 @@ AI に送るのは「ローカル判定で何も検知しなかった投稿」�
 #### 4. コマンド・権限
 
 - `/backup create`（旧 `/backup` の後継。引数なしの `.!backup` も同じ）・`/backup list [page]`・`/backup show <id>`・
+  `/backup preview <id>`（別名 `/backup diff <id>`）・
   `/backup auto <on|off|interval|status>` は `manage_guild` 権限限定。ハイブリッド（`.!backup ...` 可）。
 - `/backup delete <id>` は**サーバーオーナー（`guild.owner_id`）限定**。実行の直前に
   オーナーを再確認し、永続 View の確認 Button（`backup:delete:confirm` / `backup:delete:cancel`）を挟む。
@@ -863,9 +864,45 @@ AI に送るのは「ローカル判定で何も検知しなかった投稿」�
   `last_skip_at` / `last_skip_reason` / `updated_at` / `updated_by`）を作る。既存行は壊さず、
   ハッシュ・件数・サイズは読むときに payload から導出する。
 
-#### 6. 次の PR（未実装）
+#### 6. ドライラン差分表示（第 2 段階・実装済み）
 
-- 第 2 段階: ドライラン差分表示（作成・更新・スキップ・危険権限の剥離を件数と名前で出す）。
+- `/backup preview <id>`（同じ処理の別名 `/backup diff <id>`）は `manage_guild` 限定の
+  ハイブリッドコマンド。指定したバックアップを**安全モード**（不足分を作成し、同一ギルド内で
+  ID が一致する既存のものだけを更新。既存のロール・チャンネルは削除しない）で復元した場合に
+  何が起きるかを、**Discord サーバーにも DB にも一切書き込まずに**計算して表示する。
+- **同一ギルド限定**: `get_snapshot()` が `guild_id` で絞り、payload の `guild.id` も照合する
+  （不一致は `PreviewGuildMismatch`。別ギルドの ID は「見つかりません」）。
+- 計算は `services/backup.build_preview()` の**同期の純粋関数**だけ（`discord`・`Database`・
+  ファイル・ネットワークを使わない）。入力はバックアップ payload（旧形式 v1 も可）と
+  `cogs.ui.snapshot_payload(guild)` と同じ形の現在の構成。
+- 分類と表示:
+  - **作成**: 現在のギルドに ID が無いロール・カテゴリ・チャンネル。
+  - **更新**: ID が一致して存在し、名前・色・位置・権限・`hoist`・`mentionable`・`topic`・
+    `slowmode_delay`・`nsfw`・VC の `bitrate`/`user_limit`・カテゴリ・権限上書きに差分があるもの。
+    「名前: 旧 → 新」「権限: 追加 … / 削除 …」のように何が変わるかを要約する。
+  - **変更なし**: ID が一致して差分が無いもの。
+  - **スキップ（理由つき）**: `managed`（Bot 管理・連携ロール）／Bot の最上位ロール以上／
+    実行者より上のロール（新規作成は Bot の下に作るため階層では止めない）／`@everyone` の
+    権限を強める方向の変更／メンバー個別の権限上書き（復元対象外）／既存チャンネルと種別が違うもの。
+  - **危険権限の剥離**: `services/role_validation.py` の `DANGEROUS_ROLE_PERMISSIONS` に含まれる
+    権限が**新しく付与されようとしている**ロールとチャンネル上書き（`allow` 側）を、
+    ロール名（チャンネル上書きは `#チャンネル → ロール`）と権限名で示し、
+    「安全モード復元時は自動で剥離されます（必要ならオーナーが手動で付与）」と明記する。
+    すでに持っている危険権限と `deny` 側は剥離の対象にしない（既存の許可を勝手に弱めない）。
+- **秘密値を出さない**: チャンネルの `topic` は本文を表示せず「未設定 → 設定」「設定 → 未設定」
+  「変更」とだけ出す（Webhook URL・トークンなどが入りうる）。権限はビット列ではなく権限名で出し、
+  payload の生データ（JSON・上書きの `allow`/`deny` の数値）は Embed に出さない。
+- Embed は 1 フィールド 1024 文字・25 フィールド・合計 6000 文字の上限に収める（名前は
+  10 件まで＋「…ほか N 件」、更新は 8 件まで、剥離は 10 件まで。入りきらないときは
+  フッターで「一部の項目は表示を省略しました」と伝える）。
+- 旧形式（payload 形式 v1）で保存されていない項目（`managed`・`topic`・チャンネルの詳細など）は
+  比較も剥離もせず、注記でその旨を伝える。
+- 監査記録・`view_states`・設定・バックアップ行のいずれにも書き込まない（読み取りはバックアップ
+  1 行とギルドのキャッシュだけ）。テスト（`tests/test_backup_preview.py`）が、実行前後で全テーブルの
+  行数が変わらないことと、プレビュー経路に書き込み・変更の呼び出しが無いことを検査する。
+
+#### 7. 次の PR（未実装）
+
 - 第 3 段階: 安全モード復元（同一ギルド限定・オーナー限定・確認 Button と ID 入力・
   階層チェック・危険権限の剥離・レート制限配慮・部分失敗からの冪等な再実行）。
 
@@ -1140,6 +1177,7 @@ Embed で紹介する。実装は `services/starboard.py`（設定・転載対�
 
 | 日付 | 決定内容 |
 | --- | --- |
+| 2026-12-12 | **第 11 弾（サーバー構成バックアップ）第 2 段階「ドライラン差分表示」を実装**。`/backup preview <id>`（別名 `/backup diff <id>`、`manage_guild`）で、指定したバックアップを安全モード復元したときの差分を、Discord サーバーにも DB にも書き込まずに表示する。`services/backup.build_preview()` は `discord`・DB を使わない同期の純粋関数で、作成・更新（名前/色/位置/権限/topic/低速/NSFW/VC/上書きの要約）・変更なし・スキップ（`managed`・Bot と実行者の階層・`@everyone` の権限強化・メンバー個別上書き・種別違い）・危険権限の剥離（ロールとチャンネル上書きの `allow` 側、新規付与分だけ。権限名を明示）を件数と名前で返す。同一ギルドのみ（`get_snapshot` の `guild_id` と payload の `guild.id` を照合）。旧形式 v1 は保存されていない項目を比較しない。Embed は 1024 文字/25 フィールド/6000 文字に収め、topic の本文・権限ビット列・生 JSON など秘密値になりうる値は表示しない。テストは「実行前後で全テーブルの行数が変わらない」「プレビュー経路に書き込み呼び出しが無い」ことを検証 |
 | 2026-12-12 | **不正 Bot 追加・外部 Bot/Webhook 監視 `bot_guard` を実装**。ギルドごとの明示 opt-in（既定 OFF）とし、`guild_settings` に `anti_bot_add_enabled` / `allowed_bot_ids` / `bot_webhook_guard_enabled` / `webhook_auto_delete_enabled` / `allowed_webhook_ids` / `bot_guard_exempt_channel_ids` を追加（スキーマ v17）。`dry_run` 中は削除・キック・タイムアウト・ロール剥離・Webhook 削除を一切行わず、ログと検知記録だけ残す。Bot 追加は監査ログ `bot_add` の対象 ID 一致（2 分以内）で実行者を特定し、オーナー・`administrator`/`manage_guild`・管理者/Mod ロール・除外ロールだけを正規として通す。許可外は初回に Bot キック＋実行者タイムアウト＋通知、同じ Bot の再追加は BAN＋Bot より下位の危険権限ロールだけを剥離し、実行者不明・階層不足では推測で処罰せず Bot の停止だけ（または通知のみ）に落とす。外部 Bot・Webhook の投稿は招待リンク・`@everyone`/`@here`・大量メンションの強いシグナルだけで削除し、Webhook 本体の削除は「許可リスト外・2 回以上の違反・自動削除 ON」の 3 条件が揃ったときだけ。`services/bot_guard.py`（Discord 非依存）と `cogs/antiraid.py`（`/antibot`・イベント）に分離し、履歴は `bot_guard_events` |
 | 2026-12-12 | **第 11 弾（サーバー構成バックアップ）第 1 段階を実装（PR #14）**。3 枠（手動＋自動の合計 3 件）とし、手動は自動保存で押し出さず、自動は古い自動だけを消して枠を空ける。3 枠すべて手動なら自動保存を見送り、`last_skip_reason`・警告ログ・監査記録（管理ログが ON なら通知）に残す。定期自動保存はギルドごとの明示 opt-in（既定 OFF・既定 24 時間・6〜720 時間）で、1 時間おきの `tasks.loop` が期限到来ギルドだけを処理する。前回と同じ `payload_hash` なら保存せず、確認時刻だけ進める。payload は 2MB 上限。保存項目に `topic`・`slowmode_delay`・`nsfw`・VC の `bitrate`・`user_limit`・`managed` を追加し、メッセージ履歴・メンバーのロール付与・BAN・招待・Webhook・絵文字は対象外と明記。`/backup create|list|show|auto` は `manage_guild`、`/backup delete` はサーバーオーナー限定（実行直前の再確認＋永続 View の確認 Button、状態は `view_states`）。スキーマ v16（`backups` の拡張列＋`backup_config`）。`services/backup.py`（Discord 非依存）と `cogs/backup.py` に分離。復元（ドライラン差分・安全モード）は次の PR |
 | 2026-12-12 | **第 13 弾（スターボード `starboard`）を実装**。ギルドごとの明示 opt-in（既定 OFF）とし、OFF のギルドではリアクションを受けても DB に書かない。ON には転載先チャンネルを必須にした。転載対象は明示許可制（`/starboard allow`）とし、許可時・リアクション受信時・転載の実行直前の 3 回、対象が `@everyone` 閲覧可能な公開チャンネルかつ非 NSFW であることを検証して、非公開化・NSFW 化されたチャンネルからは転載しない。転載先自身は許可から自動で外し、無限ループを防ぐ。投稿者本人の自己スターと Bot のリアクションは数えず、スターは `starboard_stars` に 1 人 1 票で記録する（Bot 停止中に付いた分はリアクションから拾い直す）。絵文字（既定 ⭐）としきい値（1〜25・既定 3）をギルド単位で設定でき、転載は 1 メッセージ 1 件（メッセージ単位ロックでイベントを届いた順に直列化＋「確保 → 送信 → 条件付き UPDATE で記録」、所有トークンで古い送信から守り、300 秒を過ぎた確保は取り直す。確保の直前に加えて送信直前にも設定・許可・公開状態を再確認し、再起動後は転載先の履歴から同じ元メッセージの投稿を引き継いで二重転載を防ぐ。公開チャンネルは `@everyone` の閲覧に加えてロール・メンバー単位の閲覧拒否が無いことまで確認する）。raw イベントで再起動前のメッセージにも反応し、Embed には本文・画像・スター数・元メッセージへのジャンプ URL をまとめる。送信はすべて `AllowedMentions.none()`（AST テストで強制）。設定は `administrator` 限定で `updated_by` / `updated_at` を記録し、監査ログが ON なら `settings_update` / `starboard_admin_action` も残す。`services/starboard.py`（Discord 非依存）と `cogs/starboard.py`（`/starboard` ハイブリッドコマンド）に分離。スキーマ v18（`starboard_config` / `starboard_channels` / `starboard_stars` / `starboard_entries`） |
