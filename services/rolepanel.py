@@ -447,20 +447,23 @@ async def update_panel(
     `guild_id` を渡したギルドのパネルだけを対象にする。ロールの入れ替えは保存時に
     予約ロール（管理者/Mod・除外・隔離）との重なりを再検証し、不適合は `ValueError`。
 
-    `role_ids` を渡さない編集（タイトル・説明・モードだけ）では、検証に使ったロール一覧を
-    `expect_role_ids` に渡す。トランザクション内の最新値と違っていたら（他のモデレーターが
-    同時にロールを変えた）、古い一覧で上書きせず `ValueError` にする。
+    `expect_role_ids`（検証に使ったロール一覧）は、**ロールを変えるときも**渡せる。トランザクション内の
+    最新値と違っていたら（他のモデレーターが同時にロールを変えた）、古い一覧で上書きせず
+    `ValueError` にする（読み取ってから保存するまでの間に、別の操作のロール変更を消さない）。
     """
     async with db.transaction() as conn:
         panel = await get_panel(db, message_id)
         if panel is None or panel.guild_id != int(guild_id):
             return None
+        if expect_role_ids is not None and [int(role_id) for role_id in expect_role_ids] != panel.role_ids:
+            raise ValueError(
+                "他の操作でパネルのロールが変更されました。最新の内容を読み直してから、もう一度保存してください"
+                "（Bot は `/rolepanel edit` を開き直してください）。"
+            )
         if role_ids is not None:
             panel.role_ids = normalize_role_ids(role_ids)
             if problem := await role_conflicts.conflict_problem(db, panel.guild_id, "panel_role_ids", panel.role_ids):
                 raise ValueError(problem)
-        elif expect_role_ids is not None and [int(role_id) for role_id in expect_role_ids] != panel.role_ids:
-            raise ValueError("他の操作でパネルのロールが変更されました。もう一度 `/rolepanel edit` を開いてください。")
         if title is not None:
             panel.title = clean_title(title)
         if description is not None:

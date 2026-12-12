@@ -372,6 +372,20 @@ def _require_float(value: Any, *, field_name: str) -> float:
     return number
 
 
+def _form_id_list(form: Any, name: str, *, field_name: str) -> list[int]:
+    """フォームの ID の並びを検証する（複数選択・カンマ区切りテキストの両方を受ける）。
+
+    ロール一覧を取得できないときの入力欄は 1 本のテキスト（`123, 456`）になるため、
+    複数選択の配列と同じように解釈する（区切りのカンマ・読点は `_require_int_list` が扱う）。
+    未選択（空文字のみ）は空の一覧にする。
+    """
+    values = [value for value in form.getlist(name) if str(value).strip()]
+    if len(values) == 1:
+        # テキスト入力（カンマ区切り）はまとめて 1 つの文字列として渡す。
+        return _require_int_list(values[0], field_name=field_name)
+    return _require_int_list(values, field_name=field_name)
+
+
 def _to_int_list(value: Any) -> list[int]:
     if value is None:
         return []
@@ -1591,9 +1605,7 @@ def create_app(
             description = rolepanel_service.clean_description(str(form.get("description") or ""))
             mode = rolepanel_service.validate_mode(str(form.get("mode") or panel.mode))
             roles_submitted = form.get("roles_present") not in (None, "")
-            new_role_ids = _require_int_list(
-                [value for value in form.getlist("role_ids") if str(value).strip()], field_name="ロール"
-            )
+            new_role_ids = _form_id_list(form, "role_ids", field_name="ロール")
         except ValueError as error:
             return RedirectResponse(f"{back}?error={quote(str(error))}", status_code=302)
         if roles_submitted and not new_role_ids:
@@ -1630,8 +1642,8 @@ def create_app(
                 description=description,
                 mode=mode,
                 role_ids=new_role_ids if roles_changed else None,
-                # ロールを変えないときも、検証に使った一覧を渡して同時編集を検知する。
-                expect_role_ids=None if roles_changed else list(panel.role_ids),
+                # 検証に使った一覧を渡し、読み取りから書き込みまでの同時編集（ロール変更を含む）を検知する。
+                expect_role_ids=list(panel.role_ids),
                 audit={
                     "actor": session.name,
                     "action": "rolepanel.update",
@@ -1872,10 +1884,7 @@ def create_app(
             title = ticket_service.clean_title(str(form.get("title") or ""))
             description = ticket_service.clean_description(str(form.get("description") or ""))
             roles_submitted = form.get("roles_present") not in (None, "")
-            new_role_ids = _require_int_list(
-                [value for value in form.getlist("support_role_ids") if str(value).strip()],
-                field_name="サポートロール",
-            )
+            new_role_ids = _form_id_list(form, "support_role_ids", field_name="サポートロール")
         except ValueError as error:
             return RedirectResponse(f"{back}?error={quote(str(error))}", status_code=302)
         support_changed = roles_submitted and not role_validation.ids_equal(new_role_ids, panel.support_role_ids)
@@ -1916,9 +1925,13 @@ def create_app(
                             "support_role_ids": list(panel.support_role_ids),
                         },
                         "changes": {
-                            "title": title_value,
-                            "description": description_value,
-                            "support_role_ids": new_role_ids if support_changed else list(panel.support_role_ids),
+                            key: value
+                            for key, value in (
+                                ("title", title_value),
+                                ("description", description_value),
+                                ("support_role_ids", new_role_ids if support_changed else None),
+                            )
+                            if value is not None
                         },
                     },
                 },

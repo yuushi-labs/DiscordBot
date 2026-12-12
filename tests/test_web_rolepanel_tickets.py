@@ -534,6 +534,63 @@ def test_rolepanel_of_another_guild_is_not_touchable(web):
     assert _panel(path, guild_id=OTHER_GUILD, short_id=1).title == "別のサーバーのパネル"
 
 
+def test_rolepanel_text_input_fallback_accepts_comma_separated_ids(web):
+    """ロール一覧を取得できない（スナップショットに roles が無い）ときの ID 入力でも保存できる。"""
+    client, _oauth = web()
+    path = client.app.state.web_settings.db_path
+    snapshot = _snapshot()
+    snapshot["guilds"][0].pop("roles")
+    bot_bridge.set_snapshot(snapshot)
+    with client:
+        me = _login(client)
+        page = client.get(f"/guilds/{GUILD}/rolepanel")
+        assert page.status_code == 200
+        assert 'name="role_ids"' in page.text and "カンマ区切り" in page.text
+        response = client.post(
+            f"/guilds/{GUILD}/rolepanel/1",
+            data={
+                "csrf": me["csrf"],
+                "title": "色ロール（テキスト入力）",
+                "description": "",
+                "mode": "multi",
+                "roles_present": "1",
+                "role_ids": "10",
+            },
+            follow_redirects=False,
+        )
+        assert "saved=1" in _loc(response), _loc(response)
+    assert _panel(path).title == "色ロール（テキスト入力）"
+
+
+def test_rolepanel_update_detects_concurrent_role_changes_even_when_roles_change(web):
+    """ロールを変える保存でも、読み取った後に別の人が変えていたら上書きしない。"""
+    client, _oauth = web()
+    db_path = client.app.state.web_settings.db_path
+
+    async def run() -> None:
+        database = Database(db_path)
+        await database.connect()
+        try:
+            panel = await rolepanel_service.get_panel_by_short_id(database, GUILD, 1)
+            assert panel is not None
+            # 読み取った後に、別の人がロールを 15 へ変えた
+            await rolepanel_service.update_panel(database, panel.message_id, guild_id=GUILD, role_ids=[15])
+            with pytest.raises(ValueError, match="ロールが変更されました"):
+                await rolepanel_service.update_panel(
+                    database,
+                    panel.message_id,
+                    guild_id=GUILD,
+                    title="上書き",
+                    role_ids=[10],
+                    expect_role_ids=[10],
+                )
+        finally:
+            await database.close()
+
+    asyncio.run(run())
+    assert _panel(db_path).role_ids == [15]
+
+
 # --------------------------------------------------------------------------- #
 # チケット: 表示
 # --------------------------------------------------------------------------- #
@@ -647,7 +704,10 @@ def test_ticket_panel_text_is_saved_with_audit(web):
     panel = _ticket_panel(path)
     assert panel.title == "お問い合わせ"
     assert panel.description == "こちらからどうぞ。"
-    assert "ticket.update" in [log.action for log in _audit(path)]
+    logs = [log for log in _audit(path) if log.action == "ticket.update"]
+    assert logs, "監査ログに記録する"
+    assert logs[0].detail["changes"] == {"title": "お問い合わせ", "description": "こちらからどうぞ。"}
+    assert None not in logs[0].detail["changes"].values()
     # 別ギルドのパネルは変わらない。
     assert _ticket_panel(path, 8002).title == tickets.DEFAULT_PANEL_TITLE
 
