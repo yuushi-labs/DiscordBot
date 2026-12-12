@@ -17,7 +17,7 @@ from typing import Any
 
 import aiosqlite
 
-SCHEMA_VERSION = 20
+SCHEMA_VERSION = 21
 
 SCHEMA_V1 = """
 CREATE TABLE IF NOT EXISTS schema_version (
@@ -724,6 +724,25 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_rolepanel_panels_short_id
     ON rolepanel_panels (guild_id, short_id);
 """
 
+# v21: 安全モード復元で作った項目の対応（サーバー構成バックアップ第 3 段階）。
+#
+# 復元で新しく作ったロール・チャンネルは Discord 側の ID がバックアップと変わるため、
+# 「バックアップのどの ID を、実際のどの ID として作ったか」を残す。再実行ではこの
+# 対応で同じ項目を既存として更新し、同じ名前で二重に作らない（冪等な復元）。
+# バックアップの削除時に対応も消す（行を残さない）。
+SCHEMA_V21 = """
+CREATE TABLE IF NOT EXISTS backup_restore_links (
+    guild_id         INTEGER NOT NULL,
+    backup_id        INTEGER NOT NULL,
+    kind             TEXT    NOT NULL,
+    backup_target_id INTEGER NOT NULL,
+    live_id          INTEGER NOT NULL,
+    created_at       TEXT    NOT NULL,
+    PRIMARY KEY (guild_id, backup_id, kind, backup_target_id)
+);
+CREATE INDEX IF NOT EXISTS idx_backup_restore_links_live
+    ON backup_restore_links (guild_id, live_id);
+"""
 
 MIGRATIONS: tuple[tuple[int, str], ...] = (
     (1, SCHEMA_V1),
@@ -746,6 +765,7 @@ MIGRATIONS: tuple[tuple[int, str], ...] = (
     (18, SCHEMA_V18),
     (19, SCHEMA_V19),
     (20, SCHEMA_V20),
+    (21, SCHEMA_V21),
 )
 
 
