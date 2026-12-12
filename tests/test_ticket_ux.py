@@ -1015,3 +1015,23 @@ async def test_panel_view_problem_fetches_a_channel_missing_from_cache(bot):
     # REST でも見つからない（本当に削除済み）なら、管理権限だけで扱えるよう許可する。
     guild.fetch_channel = AsyncMock(side_effect=discord.NotFound(MagicMock(status=404), "unknown channel"))
     assert await tickets_module._panel_view_problem(guild, panel, member) is None
+
+
+async def test_prefix_list_hides_panels_with_a_member_level_view_deny(bot):
+    """`@everyone` が見られても、個人・ロール単位の閲覧拒否があるチャンネルは公開返信に出さない。"""
+    cog = bot.get_cog("Tickets")
+    channel = _channel()
+    channel.category = None
+    denied_member = MagicMock(spec=discord.Member)
+    denied_member.id = 999
+    denied_member.name = "denied"
+    channel.overwrites = {denied_member: SimpleNamespace(view_channel=False)}
+    guild = _guild([_role(50)], channels=[channel])
+    member = _member()
+    await ticket_service.create_panel(bot.db, message_id=110000000000000005, guild_id=1, channel_id=2, title="限定公開")
+    ctx = _ctx(guild=guild, channel=channel, author=member)
+
+    await cog.list_panels.callback(cog, ctx)
+
+    embed = ctx.reply.await_args.kwargs["embed"]
+    assert "表示できるチケットパネルはありません" in embed.title

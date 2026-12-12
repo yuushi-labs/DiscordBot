@@ -160,6 +160,24 @@ def _can_manage_tickets(member: discord.abc.User | discord.Member | None) -> boo
     return bool(member.guild_permissions.administrator or member.guild_permissions.manage_channels)
 
 
+def _publicly_viewable(channel: discord.TextChannel) -> bool:
+    """チャンネルが「サーバーの誰でも見られる」か（プレフィックスの公開返信の判定）。
+
+    `@everyone` の権限だけでなく、メンバー個別・ロール個別の閲覧拒否（カテゴリを含む）も
+    確認する。拒否された人がいるチャンネルのパネル名を公開返信に出すと、その人に
+    見えてはいけない情報が渡るため。
+    """
+    sources = [channel]
+    if channel.category is not None:
+        sources.append(channel.category)
+    for source in sources:
+        for overwrite in source.overwrites.values():
+            if overwrite.view_channel is False:
+                return False
+    default_role = channel.guild.default_role
+    return bool(channel.permissions_for(default_role).view_channel)
+
+
 async def _fetch_category(guild: discord.Guild, category_id: int) -> discord.CategoryChannel | None:
     """カテゴリをキャッシュから、無ければ REST で取得する（他の種別は `None`）。"""
     channel = guild.get_channel(int(category_id))
@@ -1868,7 +1886,7 @@ class Tickets(commands.Cog):
                 if (
                     (channel := guild.get_channel(panel.channel_id)) is not None
                     and isinstance(channel, discord.TextChannel)
-                    and channel.permissions_for(guild.default_role).view_channel
+                    and _publicly_viewable(channel)
                 )
             ]
         if not visible:

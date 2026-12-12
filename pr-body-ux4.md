@@ -33,11 +33,11 @@
 
 ## テスト
 - `ruff check .` / `ruff format --check .` クリーン
-- `pytest`: **1246 passed**（新規 `tests/test_ticket_ux.py` 43 件、`tests/test_sticky.py` に Embed 送信・Embed 照合の 3 件を追加）
+- `pytest`: **1247 passed**（新規 `tests/test_ticket_ux.py` 44 件、`tests/test_sticky.py` に Embed 送信・Embed 照合の 3 件を追加）
 - 主な回帰: スキーマ v20 → v22 の移行で既存チケットパネルが消えないこと、別ギルドのパネルを `/ticket edit` で操作できないこと、セレクト後に `administrator` が付いたロールを設置・保存時に拒否すること、`@everyone` / `managed` / 削除済みの拒否、`/ticket panel` の文字列指定（`.!`）互換。
 
 ## レビュー対応
-- **Kilo Code（1 回目・16 件 / 2 回目・6 件 / 3 回目・8 件）**: すべて確認し、Modal は変更した項目だけ送る／設置の二重実行を `publishing` フラグで防止／保存と再描画をパネル単位の `asyncio.Lock` で直列化し `expect_support_role_ids` はロール変更時も渡す／編集・設定の押下ごとにチャンネルの閲覧・投稿権限を再検証／`/ticket list` はスラッシュで常に ephemeral・`.!` は `@everyone` が見られるチャンネルのパネルだけ／デプロイ先チャンネルが消えたパネルは「チャンネル削除済み」と表示。テストの偽物は権限・Interaction 種別を切り替えられるようにして回帰を追加。3 回目は、同時編集の期待値を**メニューを開いた時点**のロール一覧に変更／キャッシュに無いチャンネルは REST で取り直す（`_text_channel`・`_fetch_category`）／ロックを利用者数で片付ける、を反映。
+- **Kilo Code（1 回目・16 件 / 2 回目・6 件 / 3 回目・8 件）**: すべて確認し、Modal は変更した項目だけ送る／設置の二重実行を `publishing` フラグで防止／保存と再描画をパネル単位の `asyncio.Lock` で直列化し `expect_support_role_ids` はロール変更時も渡す／編集・設定の押下ごとにチャンネルの閲覧・投稿権限を再検証／`/ticket list` はスラッシュで常に ephemeral・`.!` は「メンバー個別・ロール個別の閲覧拒否も含めて誰でも見られる」チャンネルのパネルだけ／デプロイ先チャンネルが消えたパネルは「チャンネル削除済み」と表示。テストの偽物は権限・Interaction 種別を切り替えられるようにして回帰を追加。3 回目は、同時編集の期待値を**メニューを開いた時点**のロール一覧に変更／キャッシュに無いチャンネルは REST で取り直す（`_text_channel`・`_fetch_category`）／ロックを利用者数で片付ける、を反映。
 - **CodeRabbit（rate limit 回復後のレビュー）**: Embed 照合は**スティッキーの見出し／フッターを持つ Embed** のときだけ引き継ぐ（`/embed` の別投稿と取り違えない）／サポートロールの拒否・警告判定を `services/tickets.evaluate_support_roles()`（Discord 非依存の純粋関数）へ分離／保存と再描画の直列化（上記）を反映。
 - **Qodo**: 本日の trial 上限（100 回）でレビューが実行されませんでした（`00:00 UTC` リセット）。マージ基準は Kilo Code レビュー＋CI 緑＋未解決スレッド 0 に切り替えています。
 
