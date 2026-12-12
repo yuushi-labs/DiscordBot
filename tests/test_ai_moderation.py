@@ -175,6 +175,35 @@ def test_normalize_text_caps_head_and_tail():
     assert normalized.startswith("あ") and normalized.endswith("あ")
 
 
+def test_normalize_text_keeps_long_text_without_separators():
+    """区切りの無い長い本文を "…" だけに潰さない（AI に判定材料を残す）。
+
+    トークン境界を探す処理が無制限に戻ると、ASCII だけの長文では先頭も末尾も
+    丸ごと落ちて本文が "…" になり、AI は何も判定できないのに予算だけ使っていた。
+    """
+    text = "spam" * 500
+    normalized = ai_moderation.normalize_text(text, max_chars=600)
+    assert len(normalized) <= 600
+    assert normalized.count("spam") >= 100
+
+
+def test_normalize_text_keeps_a_long_token_like_blob():
+    text = "QUJDREVG" * 400
+    normalized = ai_moderation.normalize_text(text, max_chars=600)
+    assert len(normalized) <= 600
+    assert len(normalized) >= 599
+    assert "QUJDREVG" in normalized
+
+
+def test_normalize_text_drops_a_cut_url_tail_fragment():
+    """長い URL の途中から始まる末尾は、パス・クエリごと落とす（断片で漏らさない）。"""
+    url = "https://example.com/p?token=" + "z" * 970
+    normalized = ai_moderation.normalize_text("y" * 1000 + " " + url, max_chars=600)
+    assert len(normalized) <= 600
+    assert "token=" not in normalized and "zzzz" not in normalized
+    assert "[url:example.com]" in normalized
+
+
 def test_link_only_and_emoji_only_are_skipped():
     assert ai_moderation.is_link_only("https://example.com/a") is True
     assert ai_moderation.is_link_only("見て https://example.com") is False
@@ -405,6 +434,19 @@ async def test_judged_message_returns_band_and_heat(db):
     assert outcome.band == "out"
     assert outcome.heat == pytest.approx(8.0)
     assert outcome.action == "timeout"
+
+
+async def test_long_unbroken_message_is_sent_with_its_content(db):
+    """区切りの無い長文でも、判定材料を残したまま API へ送る（本文が "…" にならない）。"""
+    api = FakeApi(answer(score=7, category="spam_scam", confidence=0.9))
+    judge = moderator(db, api)
+    settings = GuildSettings(guild_id=1, ai_moderation_enabled=True, ai_dry_run=False)
+    outcome = await judge.evaluate(1, settings, "k9F3xQ2z" * 250)
+    assert outcome.status == "judged"
+    assert len(api.calls) == 1
+    state = api.calls[0]["state"]
+    assert len(state) > 400
+    assert state.count("k9F3xQ2z") >= 50
 
 
 async def test_low_confidence_and_uncertain_do_nothing(db):

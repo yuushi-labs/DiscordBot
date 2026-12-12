@@ -28,3 +28,6 @@ data/
 .vscode/
 *.swp
 .pytest-tmp/
+
+# === PR 本文などの一時ファイル ===
+pr-body*.md

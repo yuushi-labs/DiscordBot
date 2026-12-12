@@ -318,6 +318,7 @@
 ## services/ai_moderation.py — Jev AI 判定
 
 - **機能概要**: Jev AI（TypeSafe System One）の判定、応答の厳格検証、本文のマスク・圧縮、予算（仮予約→実精算）、レート制限・サーキットブレーカー・短期キャッシュ、任意のデバッグ出力。
+- **本文の圧縮（`normalize_text()`）**: ID・メール・電話・URL を伏せて `max_chars`（既定 600）に収める。長文は先頭＋末尾を残し、メール・URL の途中では切らない（境界へずらすのは 96 文字（`_TOKEN_SNAP_MAX`）まで。区切りの無い長い本文では本文が消えないよう途中で切り、そのとき**途中から始まる末尾の URL・メール断片は捨てる**）。
 - **利用元**: `cogs/antiraid.py`（`on_message`）/ `cogs/admin.py`（`/ai`）/ `web/`。
 - **扱うテーブル**: `ai_usage_cycles` / `ai_reservations` / `ai_detections`（本文は保存しない）。
 
