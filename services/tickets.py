@@ -280,24 +280,27 @@ async def get_panel(db: Database, message_id: int) -> TicketPanel | None:
 
 async def get_panel_by_channel(db: Database, guild_id: int, channel_id: int) -> TicketPanel | None:
     """そのチャンネルに設置された最新のパネルを返す（`/ticket edit` の引数省略用）。"""
-    cursor = await db.conn.execute(
-        "SELECT * FROM ticket_panels WHERE guild_id = ? AND channel_id = ? ORDER BY created_at DESC, rowid DESC LIMIT 1",
-        (int(guild_id), int(channel_id)),
-    )
-    row = await cursor.fetchone()
-    await cursor.close()
+    async with db.read() as conn:
+        cursor = await conn.execute(
+            "SELECT * FROM ticket_panels WHERE guild_id = ? AND channel_id = ? "
+            "ORDER BY created_at DESC, rowid DESC LIMIT 1",
+            (int(guild_id), int(channel_id)),
+        )
+        row = await cursor.fetchone()
+        await cursor.close()
     return _panel_row(row) if row else None
 
 
 async def list_panels(db: Database, guild_id: int, *, limit: int = MAX_LISTED_PANELS) -> list[TicketPanel]:
     """ギルドのパネルを新しい順に返す（オートコンプリート・一覧用）。"""
     safe_limit = max(1, min(int(limit), MAX_LISTED_PANELS))
-    cursor = await db.conn.execute(
-        "SELECT * FROM ticket_panels WHERE guild_id = ? ORDER BY created_at DESC, rowid DESC LIMIT ?",
-        (int(guild_id), safe_limit),
-    )
-    rows = await cursor.fetchall()
-    await cursor.close()
+    async with db.read() as conn:
+        cursor = await conn.execute(
+            "SELECT * FROM ticket_panels WHERE guild_id = ? ORDER BY created_at DESC, rowid DESC LIMIT ?",
+            (int(guild_id), safe_limit),
+        )
+        rows = await cursor.fetchall()
+        await cursor.close()
     return [_panel_row(row) for row in rows]
 
 
