@@ -899,6 +899,10 @@ def test_api_settings_null_role_list_is_treated_as_empty(seeded):
             )
             assert denied.status_code == 403
             assert client.get(f"/api/guilds/{MANAGE_GUILD_ONLY}/settings").json()["admin_role_ids"] == [1]
+            # 保存済みが空なら、null は「変更なし」で成功する（落とす側の分岐も確認する）。
+            noop = client.put(f"/api/guilds/{GOOD_GUILD}/settings", json={"csrf": me["csrf"], "admin_role_ids": None})
+            assert noop.status_code == 200
+            assert noop.json()["admin_role_ids"] == []
     finally:
         bot_bridge.set_snapshot({"ready": False, "guilds": [], "latency_ms": None})
 
