@@ -342,17 +342,15 @@ async def test_starboard_toggle_still_requires_a_board_channel(bot, db):
 # --------------------------------------------------------------------------- #
 async def test_sticky_toggle_passes_the_target_state(bot, db, monkeypatch):
     cog = bot.get_cog("Sticky")
-    calls: list[bool] = []
+    calls: list[bool | None] = []
     monkeypatch.setattr(cog, "_apply_enabled", AsyncMock(side_effect=lambda ctx, *, enabled: calls.append(enabled)))
 
     ctx = _Ctx(_guild())
     await cog.toggle_command(ctx, "on")
     await cog.toggle_command(ctx, "off")
-    assert calls == [True, False]
-
-    await sticky_service.save_config(db, GUILD, enabled=True)
+    # state を省略したときは「反転」を伝える（反転先はロックの中で決める）。
     await cog.toggle_command(ctx, None)
-    assert calls == [True, False, False]
+    assert calls == [True, False, None]
 
     await cog.toggle_command(ctx, "maybe")
     assert "切り替えできません" in _text(ctx.sent[-1])
@@ -364,7 +362,7 @@ async def test_sticky_enable_reports_before_after(bot, db, monkeypatch):
     monkeypatch.setattr(cog, "_schedule_guild_stickies", AsyncMock(return_value=0))
     ctx = _Ctx(_guild())
 
-    await cog._apply_enabled(ctx, enabled=True)
+    await cog._apply_enabled(ctx, enabled=None)
     assert (await sticky_service.get_config(db, GUILD)).enabled is True
     assert "スティッキー機能: OFF → ON" in _text(ctx.sent[-1])
 
@@ -417,6 +415,19 @@ def test_welcome_panel_warns_when_enabled_without_channel():
     assert "通知先が未設定です" in _text(embed)
 
 
+def _interaction(guild):
+    """モーダル送信のテスト用 Interaction（defer / message.edit / followup）。"""
+    return SimpleNamespace(
+        guild=guild,
+        user=SimpleNamespace(id=7, __str__=lambda _self: "管理者"),
+        client=None,
+        message=SimpleNamespace(edit=AsyncMock()),
+        response=SimpleNamespace(send_message=AsyncMock(), defer=AsyncMock(), edit_message=AsyncMock()),
+        followup=SimpleNamespace(send=AsyncMock()),
+        edit_original_response=AsyncMock(),
+    )
+
+
 async def test_setup_welcome_change_updates_settings_and_audit(bot, db):
     await audit_service.save_config(db, GUILD, updated_by=1, log_channel_id=CHANNEL, enabled=True)
     guild = _guild()
@@ -441,12 +452,7 @@ async def test_setup_welcome_modal_rejects_blank_messages(bot, db):
     modal = setup_cog.WelcomeMessagesModal(bot, welcome_service.WelcomeSettings(guild_id=GUILD))
     modal.join_message._value = " "
     modal.leave_message._value = "またね"
-    interaction = SimpleNamespace(
-        guild=guild,
-        user=SimpleNamespace(id=7),
-        client=bot,
-        response=SimpleNamespace(send_message=AsyncMock(), edit_message=AsyncMock()),
-    )
+    interaction = _interaction(guild)
     # `ensure_setup_operator` を権限ありとして通す（モーダル側の検証だけを見る）。
     original = setup_cog.ensure_setup_operator
     setup_cog.ensure_setup_operator = AsyncMock(return_value=True)
@@ -454,6 +460,54 @@ async def test_setup_welcome_modal_rejects_blank_messages(bot, db):
         await modal.on_submit(interaction)
     finally:
         setup_cog.ensure_setup_operator = original
-    assert interaction.response.send_message.await_count == 1
-    embed = interaction.response.send_message.await_args.kwargs["embed"]
+    assert interaction.followup.send.await_count == 1
+    embed = interaction.followup.send.await_args.kwargs["embed"]
     assert "保存できません" in (embed.title or "")
+
+
+async def test_setup_welcome_modal_saves_only_changed_fields(bot, db):
+    """入室だけ変えたときに、開いている間の退室の変更（別の管理者）を戻さない。"""
+    await welcome_service.update_settings(db, GUILD, join_message="入室（元）", leave_message="退室（元）")
+    modal = setup_cog.WelcomeMessagesModal(bot, await welcome_service.get_settings(db, GUILD))
+    # 開いている間に別の管理者が退室メッセージを変えた。
+    await welcome_service.update_settings(db, GUILD, leave_message="退室（新しい）")
+    modal.join_message._value = "入室（新しい）"
+    modal.leave_message._value = "退室（元）"
+
+    interaction = _interaction(_guild())
+    original = setup_cog.ensure_setup_operator
+    setup_cog.ensure_setup_operator = AsyncMock(return_value=True)
+    try:
+        await modal.on_submit(interaction)
+    finally:
+        setup_cog.ensure_setup_operator = original
+
+    saved = await welcome_service.get_settings(db, GUILD)
+    assert saved.join_message == "入室（新しい）"
+    assert saved.leave_message == "退室（新しい）"
+    assert interaction.followup.send.await_count == 1
+
+
+async def test_setup_welcome_modal_skips_audit_and_write_when_unchanged(bot, db):
+    await audit_service.save_config(db, GUILD, updated_by=1, log_channel_id=CHANNEL, enabled=True)
+    settings = await welcome_service.get_settings(db, GUILD)
+    modal = setup_cog.WelcomeMessagesModal(bot, settings)
+    interaction = _interaction(_guild())
+    original = setup_cog.ensure_setup_operator
+    setup_cog.ensure_setup_operator = AsyncMock(return_value=True)
+    try:
+        await modal.on_submit(interaction)
+    finally:
+        setup_cog.ensure_setup_operator = original
+
+    assert "変更はありません" in (interaction.followup.send.await_args.kwargs["embed"].title or "")
+    assert await _audit_details(db, GUILD) == ""
+
+
+def test_welcome_modal_does_not_share_a_custom_id():
+    """同じ custom_id だと、同時に開いた別の編集へ送信内容が配送される。"""
+    settings = welcome_service.WelcomeSettings(guild_id=GUILD)
+    first = setup_cog.WelcomeMessagesModal(bot=None, settings=settings)  # type: ignore[arg-type]
+    second = setup_cog.WelcomeMessagesModal(bot=None, settings=settings)  # type: ignore[arg-type]
+    assert first.custom_id != second.custom_id
+    assert first.timeout is not None

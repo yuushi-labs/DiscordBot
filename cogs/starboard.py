@@ -109,6 +109,8 @@ class Starboard(commands.Cog):
         # メッセージ単位のロック（同じメッセージの転載を直列化する）。
         # 値は [ロック, 使用中の数]。使い終わったら片付けて増え続けないようにする。
         self._locks: dict[tuple[int, int], list[Any]] = {}
+        # ギルド単位の設定ロック（toggle の「読んでから反転」を直列化する）。
+        self._config_locks: dict[int, asyncio.Lock] = {}
 
     # -- ライフサイクル -------------------------------------------------------
     async def cog_load(self) -> None:
@@ -119,6 +121,14 @@ class Starboard(commands.Cog):
     async def cog_unload(self) -> None:
         # 実行中の転載は完了まで待たない（送信は短く、失敗したら確保を外して次回に任せる）。
         self._locks.clear()
+        self._config_locks.clear()
+
+    def _config_lock(self, guild_id: int) -> asyncio.Lock:
+        lock = self._config_locks.get(guild_id)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._config_locks[guild_id] = lock
+        return lock
 
     @asynccontextmanager
     async def _message_lock(self, guild_id: int, message_id: int):
@@ -1046,31 +1056,44 @@ class Starboard(commands.Cog):
         await self._defer(ctx)
         await self._show_status(ctx)
 
-    async def _apply_enabled(self, ctx: commands.Context, *, enabled: bool) -> None:
+    async def _apply_enabled(self, ctx: commands.Context, *, enabled: bool | None) -> None:
         """スターボードの ON/OFF を確定する（`toggle` と互換コマンドの共通処理）。
 
-        ON にするときは、転載先が設定済みで Bot が送れる公開・非 NSFW のチャンネルかを
-        必ず確認する（従来の `enable` と同じ事前条件を toggle でも省略しない）。
-        応答には「変更前 → 変更後」を必ず出す。
+        `enabled=None` は現在の逆へ反転で、反転先はギルド単位のロックの中で最新の設定から
+        決める（同時操作で片方の変更が失われるため）。ON にするときは、転載先が設定済みで
+        Bot が送れるチャンネルかを必ず確認する（従来の `enable` と同じ事前条件を
+        toggle でも省略しない）。応答には「変更前 → 変更後」を必ず出す。
         """
         if ctx.guild is None:
             return
-        config = await starboard_service.get_config(self.bot.db, ctx.guild.id)
-        if config.enabled == enabled:
+        async with self._config_lock(ctx.guild.id):
+            config = await starboard_service.get_config(self.bot.db, ctx.guild.id)
+            target = (not config.enabled) if enabled is None else enabled
+            note = starboard_service.describe_change("enabled", {"old": config.enabled, "new": target})
+            problem: str | None = None
+            if config.enabled != target and target:
+                if config.board_channel_id is None:
+                    problem = "先に `/starboard channel` で転載先のチャンネルを設定してください。"
+                else:
+                    problem = self._board_problem(ctx.guild.get_channel(config.board_channel_id), ctx.guild)
+            saved = await self._save(ctx, enabled=target) if config.enabled != target and problem is None else None
+        if config.enabled == target:
             await self._reply(
                 ctx,
                 info_embed(
                     "変更はありません",
-                    f"スターボードは **{'ON' if enabled else 'OFF'}** のままです。"
+                    f"スターボードは **{'ON' if target else 'OFF'}** のままです。"
                     "状態を反転させるには `state` を省略して `/starboard toggle` を実行してください。",
                 ),
             )
             return
-        note = starboard_service.describe_change("enabled", {"old": config.enabled, "new": enabled})
-        if not enabled:
-            saved = await self._save(ctx, enabled=False)
-            if saved is None:
-                return
+        if problem is not None:
+            title = "転載先が未設定です" if config.board_channel_id is None else "ON にできません"
+            await self._reply(ctx, error_embed(title, problem))
+            return
+        if saved is None:
+            return
+        if not target:
             await self._reply(
                 ctx,
                 success_embed(
@@ -1078,22 +1101,6 @@ class Starboard(commands.Cog):
                     f"{note}\nリアクションを数えるのを止めました。すでに転載した投稿はそのまま残しています。",
                 ),
             )
-            return
-        if config.board_channel_id is None:
-            await self._reply(
-                ctx,
-                error_embed(
-                    "転載先が未設定です",
-                    "先に `/starboard channel` で転載先のチャンネルを設定してください。",
-                ),
-            )
-            return
-        problem = self._board_problem(ctx.guild.get_channel(config.board_channel_id), ctx.guild)
-        if problem is not None:
-            await self._reply(ctx, error_embed("ON にできません", problem))
-            return
-        saved = await self._save(ctx, enabled=True)
-        if saved is None:
             return
         allowed = await starboard_service.list_allowed(self.bot.db, ctx.guild.id)
         problems = await self._allowed_problems(ctx.guild)
@@ -1127,9 +1134,6 @@ class Starboard(commands.Cog):
         except ValueError as exc:
             await self._reply(ctx, error_embed("切り替えできません", str(exc)))
             return
-        if target is None:
-            config = await starboard_service.get_config(self.bot.db, ctx.guild.id)
-            target = not config.enabled
         await self._apply_enabled(ctx, enabled=target)
 
     @starboard_group.command(

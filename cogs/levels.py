@@ -585,19 +585,29 @@ class Levels(commands.Cog):
             return f"{label}: {old} 秒 → {new} 秒"
         return f"{label}: {old} → {new}"
 
-    async def _save(self, ctx: commands.Context, *, change_note: str | None = None, **fields: Any) -> None:
+    async def _write_config(
+        self, ctx: commands.Context, *, flip_enabled: bool = False, **fields: Any
+    ) -> tuple[levels_service.LevelConfig, dict[str, dict[str, Any]]] | None:
+        """設定を保存して監査記録まで行う（応答はしない）。
+
+        `flip_enabled=True` のときは **ロックを取った後に最新の設定を読んで** ON/OFF を
+        反転する（画面で読んでから反転すると、同時操作で片方の変更が失われるため）。
+        戻り値は（保存後の設定, 変わった項目）。失敗時は `None`（エラーはここで返す）。
+        """
         if ctx.guild is None:
-            return
+            return None
         # フラッシュと同じロックで排他する（OFF の確定と書き込みがすれ違わないように）。
         async with self._flush_lock:
             old = await levels_service.get_config(self.bot.db, ctx.guild.id)
+            if flip_enabled:
+                fields["enabled"] = not old.enabled
             try:
                 new, changes = await levels_service.save_config(
                     self.bot.db, ctx.guild.id, updated_by=ctx.author.id, **fields
                 )
             except ValueError as exc:
                 await ctx.send(embed=error_embed("設定を保存できませんでした", str(exc)))
-                return
+                return None
             if old.enabled and not new.enabled:
                 # OFF にしたら未確定分は捨てる（OFF のギルドに DB 行を作らない）。
                 cleared = self.buffer.clear_guild(ctx.guild.id)
@@ -608,6 +618,13 @@ class Levels(commands.Cog):
             self._config_cache[ctx.guild.id] = (new, time.monotonic() + CONFIG_TTL_SECONDS)
         if changes:
             await self._record_settings_change(ctx, changes)
+        return new, changes
+
+    async def _save(self, ctx: commands.Context, *, change_note: str | None = None, **fields: Any) -> None:
+        """設定を保存して現在の状態を返す（`/levels` の各コマンド用）。"""
+        result = await self._write_config(ctx, **fields)
+        if result is None:
+            return
         await self._show_status(ctx, change_note=change_note)
 
     async def _record_settings_change(self, ctx: commands.Context, changes: dict[str, dict[str, Any]]) -> None:
@@ -652,22 +669,25 @@ class Levels(commands.Cog):
         self,
         guild_id: int,
         *,
-        enabled: bool,
+        enabled: bool | None,
         actor_id: int | None,
         actor_name: str | None,
     ) -> tuple[bool, bool]:
         """`/setup` のダッシュボードからレベル機能の ON/OFF を変える。
 
+        `enabled=None` は現在の逆へ反転で、反転先はロック内の最新の設定から決める
+        （ダッシュボードで読んでから反転すると、同時操作で変更が失われるため）。
         コマンドと同じロック・キャッシュ・OFF 時のバッファ破棄を通す（設定画面から
         変えても、20 秒後のフラッシュが OFF のギルドへ書き込まない）。
         戻り値は（変更前, 変更後）。変化が無ければ同じ値を 2 つ返す。
         """
         async with self._flush_lock:
             old = await levels_service.get_config(self.bot.db, guild_id)
-            if old.enabled == enabled:
+            target = (not old.enabled) if enabled is None else enabled
+            if old.enabled == target:
                 self._config_cache[guild_id] = (old, time.monotonic() + CONFIG_TTL_SECONDS)
                 return old.enabled, old.enabled
-            new, changes = await levels_service.save_config(self.bot.db, guild_id, updated_by=actor_id, enabled=enabled)
+            new, changes = await levels_service.save_config(self.bot.db, guild_id, updated_by=actor_id, enabled=target)
             if not new.enabled:
                 cleared = self.buffer.clear_guild(guild_id)
                 if cleared:
@@ -751,28 +771,30 @@ class Levels(commands.Cog):
         await self._defer(ctx)
         await self._show_status(ctx)
 
-    async def _apply_enabled(self, ctx: commands.Context, *, enabled: bool) -> None:
+    async def _apply_enabled(self, ctx: commands.Context, *, enabled: bool | None) -> None:
         """レベル機能の ON/OFF を確定する（`toggle` と互換コマンドの共通処理）。
 
-        応答には必ず「変更前 → 変更後」を出す（`toggle` は冪等ではなく、同じ状態への
-        `on` と反転の区別がつかないため）。変化が無ければ何も書き換えない。
+        `enabled=None` は「現在の逆へ反転」で、反転先は書き込みロックの中で最新の設定から
+        決める（同時操作で変更が失われないように）。応答には必ず「変更前 → 変更後」を出す
+        （`toggle` は冪等ではなく、同じ状態への `on` と反転の区別がつかないため）。
+        変化が無ければ何も書き換えない。
         """
         if ctx.guild is None:
             return
-        config = await self._config_for(ctx.guild.id, fresh=True)
-        if config.enabled == enabled:
-            await ctx.send(
-                embed=info_embed(
-                    "変更はありません",
-                    f"レベル機能は **{'ON' if enabled else 'OFF'}** のままです。"
-                    "状態を反転させるには `state` を省略して `/levels toggle` を実行してください。",
-                )
-            )
+        fields: dict[str, Any] = {} if enabled is None else {"enabled": enabled}
+        result = await self._write_config(ctx, flip_enabled=enabled is None, **fields)
+        if result is None:
             return
-        await self._save(
-            ctx,
-            enabled=enabled,
-            change_note=self._describe_change("enabled", {"old": config.enabled, "new": enabled}),
+        new, changes = result
+        if (change := changes.get("enabled")) is not None:
+            await self._show_status(ctx, change_note=self._describe_change("enabled", change))
+            return
+        await ctx.send(
+            embed=info_embed(
+                "変更はありません",
+                f"レベル機能は **{'ON' if new.enabled else 'OFF'}** のままです。"
+                "状態を反転させるには `state` を省略して `/levels toggle` を実行してください。",
+            )
         )
 
     @levels_group.command(
@@ -792,9 +814,6 @@ class Levels(commands.Cog):
         except ValueError as exc:
             await ctx.send(embed=error_embed("切り替えできません", str(exc)))
             return
-        if target is None:
-            config = await self._config_for(ctx.guild.id, fresh=True)
-            target = not config.enabled
         await self._apply_enabled(ctx, enabled=target)
 
     @levels_group.command(
@@ -851,13 +870,21 @@ class Levels(commands.Cog):
         await self._defer(ctx)
         if ctx.guild is None:
             return
-        config = await self._config_for(ctx.guild.id, fresh=True)
-        if channel.id in config.excluded_channel_set:
-            note = f"{channel.mention} の XP: 除外中 → 対象（XP を加算します）"
-            await self._save(ctx, exclude_remove=channel.id, change_note=note)
+        result = await self._write_config(ctx, exclude_toggle=channel.id)
+        if result is None:
             return
-        note = f"{channel.mention} の XP: 対象 → 除外（XP を加算しません）"
-        await self._save(ctx, exclude_add=channel.id, change_note=note)
+        change = result[1].get("excluded_channel_ids")
+        if change is None:
+            # 同時操作で既に同じ状態になっていた（書き込みトランザクション内で判定した結果）。
+            await ctx.send(embed=info_embed("変更はありません", f"{channel.mention} の除外状態は変わりませんでした。"))
+            return
+        added = channel.id in set(change["new"]) and channel.id not in set(change["old"])
+        note = (
+            f"{channel.mention} の XP: 対象 → 除外（XP を加算しません）"
+            if added
+            else f"{channel.mention} の XP: 除外中 → 対象（XP を加算します）"
+        )
+        await self._show_status(ctx, change_note=note)
 
     @levels_group.command(
         name="exclude",

@@ -307,6 +307,7 @@ Cogs の管理を Bot オーナー専用コマンドとして用意する。
 #### 永続 View の扱い
 
 - ウィザード／ダッシュボードの Button・Select はすべて `timeout=None` と固定の `custom_id` を持たせる（例: `setup:wizard:next`、`setup:preset:standard`、`setup:log:create`、`setup:role:admin`、`setup:dashboard:backup`。命名規則の最終確定は第 11 章 #11）。
+- ウェルカム文面の Modal（`setup:welcome:message` から開く）だけは **固定の `custom_id` を持たせない**。discord.py は同じ `custom_id` の View/Modal を 1 つだけ保持するため、同時に開いた別の編集へ送信内容が配送される。インスタンスごとに一意な ID を自動生成させ、`timeout`（300 秒）で破棄する。保存は **変更された項目だけ** を送り、触っていない項目で開いている間の別の変更を戻さない。
 - 選択途中の値は `custom_id` に埋め込まず、`message.id` をキーに SQLite から引く（第 6 章）。
 
 ### 9.6 実用コマンド群（第 2 弾）
@@ -595,7 +596,12 @@ AI に送るのは「ローカル判定で何も検知しなかった投稿」�
   一括削除の件数は Gateway が通知したメッセージ ID の数を使う。
 - `services/logging.py` は `discord` を import しない（Web からも同じ設定・記録を使える）。
 - コマンド（すべて `ADMINISTRATOR`・ハイブリッド）: `.!logging`（引数なし。スラッシュはサブコマンドが必要）と
-  `/logging status` `enable` `disable` `channel` `content` `retention` `exclude` `include` `test`。
+  `/logging status` `toggle [state]` `channel` `content` `retention` `exclude` `include` `test`。
+  `toggle` は `state` 省略で現在の逆へ、指定時は `on` / `off` に固定する（反転先は設定ロックの中で
+  最新の設定から決める）。応答には必ず「OFF → ON」の形で変更前後を出し、`settings_update` の
+  監査記録にも同じ変更前後を残す。ON にするときは送信先の設定と公開判定（従来の `enable` と
+  同じ事前条件）を省略しない。旧 `.!logging enable` / `.!logging disable` はプレフィックス限定の
+  互換として残す。
   除外の追加・解除はサービス側で最新の一覧に 1 件ずつ反映する（同時に別のチャンネルを除外した管理者の変更を上書きしない）。
 - Web ダッシュボードの設定画面は今回の範囲には含めていない（`services/logging.py` は Discord 非依存なので、
   追加するときは既存の `ADMINISTRATOR`・CSRF・監査ログの規約に合わせて同じ関数を呼ぶ）。
@@ -658,8 +664,17 @@ AI に送るのは「ローカル判定で何も検知しなかった投稿」�
 - ユーザー向け（全員）: `/rank [member]`（レベル・XP・順位・次のレベルまでの進捗バー）、
   `/leaderboard [page]`（上位 10 人・ページ切替）。返信は `personal_reply`（ギルド設定
   `ephemeral_public_commands` に従う）。
-- 管理者向け（`administrator` 限定）: `.!levels`（引数なし）/ `/levels status` `enable` `disable`
-  `cooldown` `xprange` `exclude` `include` `notify` `reward` `reward_add` `reward_remove` `addxp` `setxp` `reset`。
+- 管理者向け（`administrator` 限定）: `.!levels`（引数なし）/ `/levels status` `toggle [state]`
+  `cooldown` `xprange` `channel <channel>` `notify` `reward [type] [level] [role]` `addxp` `setxp` `reset`。
+  - `toggle` は `state` 省略で現在の逆へ、指定時は `on` / `off` に固定する（反転先は書き込み
+    ロックの中で最新の設定から決める）。応答に必ず「OFF → ON」の形で変更前後を出し、
+    `settings_update` の監査記録にも残す。
+  - `channel` は除外チャンネルのトグル（未除外なら除外に追加、除外中なら対象に戻す）。追加・解除の
+    判定は書き込みトランザクション内で行い、応答に現在の除外状態（除外中 / 対象）を出す。
+  - `reward` は `type:list`（一覧・省略時）/ `type:add`（`level` と `role` が必須。登録時の
+    `reward_role_problem()` 検証を維持）/ `type:remove`（`level` が必須）の 1 コマンドに統合する。
+  - 旧 `.!levels enable` `disable` `exclude` `include` `reward_add` `reward_remove` は
+    プレフィックス限定の互換（`with_app_command=False`）として残す。
   リセットは確認 Button（`levels:reset:confirm` / `levels:reset:cancel`、`timeout=None`・状態は
   `view_states` の `message.id` キー）を出し、押下時に `administrator` を再検証する。
 - 管理向けの返信（`/levels status` など）は、スラッシュ実行では実行者だけに表示する（`ephemeral`）。
@@ -726,7 +741,7 @@ AI に送るのは「ローカル判定で何も検知しなかった投稿」�
 - 削除確認の Button は、押下時に**現在ロードされている** `Sticky` Cog に削除を委譲する
   （拡張の再読み込みでは Cog のクラス自体が作り直されるため、旧 View が持つクラスでの
   型検査はしない）。Cog が取得できないときは削除せず、再試行を案内する。
-- 起動時（`on_ready`）と `/sticky enable` のときに、キャッシュに無い登録は REST で
+- 起動時（`on_ready`）と `/sticky toggle state:on` のときに、キャッシュに無い登録は REST で
   チャンネルの存在を確かめ、`NotFound` のものだけ登録を解除する（オフライン中に消えた
   チャンネルが上限と一覧を埋めない）。機能が OFF のギルドでも同じ整理をする。
   キャッシュに無いだけのチャンネルは残す。

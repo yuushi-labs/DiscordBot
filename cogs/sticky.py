@@ -1299,9 +1299,11 @@ class Sticky(commands.Cog):
         await self._defer(ctx)
         await self._show_status(ctx)
 
-    async def _apply_enabled(self, ctx: commands.Context, *, enabled: bool) -> None:
+    async def _apply_enabled(self, ctx: commands.Context, *, enabled: bool | None) -> None:
         """スティッキー機能の ON/OFF を確定する（`toggle` と互換コマンドの共通処理）。
 
+        `enabled=None` は現在の逆へ反転で、反転先はギルド単位のロックの中で最新の設定から
+        決める（同時操作で片方の変更が失われるため）。
         ON では登録済みの固定メッセージを貼り直し、OFF では進行中の貼り直しを待って
         予約を取り消す（従来の `enable` / `disable` と同じ手順）。
         応答には「変更前 → 変更後」を必ず出す。
@@ -1312,6 +1314,8 @@ class Sticky(commands.Cog):
         # 取り消さないように）。
         async with self._config_lock(ctx.guild.id):
             current = await sticky_service.get_config(self.bot.db, ctx.guild.id)
+            if enabled is None:
+                enabled = not current.enabled
             if current.enabled == enabled:
                 await self._reply(
                     ctx,
@@ -1386,9 +1390,6 @@ class Sticky(commands.Cog):
         except ValueError as exc:
             await self._reply(ctx, error_embed("切り替えできません", str(exc)))
             return
-        if target is None:
-            current = await sticky_service.get_config(self.bot.db, ctx.guild.id)
-            target = not current.enabled
         await self._apply_enabled(ctx, enabled=target)
 
     @sticky_group.command(

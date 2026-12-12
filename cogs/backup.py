@@ -15,6 +15,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import math
 from datetime import datetime
@@ -532,6 +533,8 @@ class Backup(commands.Cog):
 
     def __init__(self, bot: DiscordBot) -> None:
         self.bot = bot
+        # 定期自動保存の設定を「読んでから反転」する toggle を直列化する。
+        self._auto_lock = asyncio.Lock()
 
     # -- ライフサイクル -------------------------------------------------------
     async def cog_load(self) -> None:
@@ -984,11 +987,23 @@ class Backup(commands.Cog):
         except ValueError as exc:
             await personal_reply(ctx, embed=error_embed("切り替えできません", str(exc)))
             return
-        if target is None:
-            config = await backup_service.get_config(self.bot.db, ctx.guild.id)
-            target = not config.auto_enabled
-        # 応答（変更前 → 変更後）と監査記録は `_save_auto` が行う。
-        await self._save_auto(ctx, auto_enabled=target)
+        # 設定の読み取り→保存で 3 秒を超えても「失敗」に見えないよう、先に応答を保留する。
+        await self._defer(ctx)
+        # 読み取りと反転先の決定をロックで直列化する（同時操作で変更を失わない）。
+        async with self._auto_lock:
+            if target is None:
+                try:
+                    config = await backup_service.get_config(self.bot.db, ctx.guild.id)
+                except Exception:
+                    logger.exception("自動保存の設定を読めませんでした guild=%s", ctx.guild.id)
+                    await personal_reply(
+                        ctx,
+                        embed=error_embed("設定を変更できませんでした", "時間をおいて、もう一度やり直してください。"),
+                    )
+                    return
+                target = not config.auto_enabled
+            # 応答（変更前 → 変更後）と監査記録は `_save_auto` が行う。
+            await self._save_auto(ctx, auto_enabled=target)
 
     @auto_group.command(
         name="on",
@@ -1018,6 +1033,11 @@ class Backup(commands.Cog):
     @commands.has_guild_permissions(manage_guild=True)
     async def auto_interval(self, ctx: commands.Context, hours: int) -> None:
         await self._save_auto(ctx, interval_hours=hours)
+
+    async def _defer(self, ctx: commands.Context) -> None:
+        """スラッシュ実行は 3 秒ルールに間に合わせるため、DB の前に応答を保留する。"""
+        if ctx.interaction is not None and not ctx.interaction.response.is_done():
+            await ctx.defer(ephemeral=await ephemeral_public_enabled(ctx))
 
     async def _save_auto(
         self,

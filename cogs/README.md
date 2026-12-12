@@ -165,7 +165,7 @@
 | `setup:welcome:toggle` | Button | なし（都度 `welcome_settings` を読む） | ウェルカムの ON/OFF（応答に「OFF → ON」の形で変更前後） |
 | `setup:welcome:channel` | ChannelSelect | なし | ウェルカムの通知チャンネルを設定（テキスト限定・Bot の閲覧/送信/埋め込みリンク権限を確認） |
 | `setup:welcome:message` | Button | なし | 文面編集 Modal（`setup:welcome:modal`）を開く |
-| `setup:welcome:modal` | Modal（永続ではない） | なし | 入室・退室メッセージの文面（`services/welcome` の検証を通す） |
+| `setup:welcome:modal` | Modal（**固定 custom_id なし**・インスタンスごとに一意・300 秒で失効） | なし | 入室・退室メッセージの文面。変更した項目だけを保存し、`services/welcome` の検証を通す |
 | `setup:welcome:back` | Button | なし | ダッシュボードへ戻る |
 | `setup:dashboard:restart` | Button | `message.id` → `setup_sessions` | 最初からやり直す |
 | `setup:numbers:modal` | Modal（永続ではない） | なし | Heat 配点・減衰・しきい値の上書き |
