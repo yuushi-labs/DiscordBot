@@ -90,6 +90,7 @@ def _cross_spam_alert_embed(
     cluster: antispam.CrossSpamCluster,
     channel: discord.abc.GuildChannel | None,
     added_heat: dict[int, float],
+    queued: tuple[int, ...],
     dry_run: bool,
     slowmode_result: str,
 ) -> discord.Embed:
@@ -100,12 +101,23 @@ def _cross_spam_alert_embed(
     targets = " ".join(users) + (f" ほか {hidden} 人" if hidden > 0 else "")
     embed = warning_embed(title, f"対象: {targets}")
     field(embed, "検知項目", f"cross_spam（{cluster.kind}）", inline=True)
-    field(embed, "Heat 加算", f"{len(added_heat)} 人", inline=True)
+    heat_text = f"{len(added_heat)} 人"
+    if queued:
+        heat_text += f"（{len(queued)} 人は判定後に加算）"
+    field(embed, "Heat 加算", heat_text, inline=True)
     field(embed, "チャンネル", channel.mention if channel is not None else "不明", inline=True)
     field(embed, "詳細", cluster.detail, inline=False)
     if added_heat:
         lines = [f"• <@{user_id}> 合計 {total:.1f}" for user_id, total in list(added_heat.items())[:10]]
         field(embed, "Heat（加算後）", "\n".join(lines), inline=False)
+    if queued:
+        users = " ".join(f"<@{user_id}>" for user_id in queued[:10])
+        field(
+            embed,
+            "加算待ち",
+            f"{users}\n個人単位の判定が終わってから加算します（この通知の時点では未加算）。",
+            inline=False,
+        )
     field(embed, "動作", slowmode_result, inline=False)
     field(
         embed,
@@ -481,8 +493,8 @@ class AntiRaid(commands.Cog):
         # 分散スパムで Heat を加算した時刻（ユーザー単位。同じ人に繰り返し加算しない）。
         self._cross_heat: dict[tuple[int, int], float] = {}
         # 個人単位の判定がまだ終わっていない投稿者（その人の処置段階をクラスタの Heat で
-        # 押し上げないよう、加算を後回しにする）。
-        self._pending_local: set[tuple[int, int]] = set()
+        # 押し上げないよう、加算を後回しにする）。重なった処理で消し合わないよう件数で持つ。
+        self._pending_local: dict[tuple[int, int], int] = {}
         self._deferred_cross: dict[tuple[int, int], tuple[float, int]] = {}
         self._last_stage: dict[tuple[int, int], str] = {}
         self._joins: dict[int, deque[float]] = defaultdict(deque)
@@ -634,7 +646,8 @@ class AntiRaid(commands.Cog):
         ]
         for key in idle:
             self._channel_recent.pop(key, None)
-        for mapping in (self._cross_alert, self._cross_heat, self._deferred_cross):
+        # 後回し中の加算（`_deferred_cross`）は判定中のハンドラが持つので、時刻で消さない。
+        for mapping in (self._cross_alert, self._cross_heat):
             for key, value in list(mapping.items()):
                 stamp = value[0] if isinstance(value, tuple) else value
                 if now - stamp > _CHANNEL_HISTORY_IDLE_SECONDS:
@@ -1097,11 +1110,13 @@ class AntiRaid(commands.Cog):
 
         weight = antispam.total_weight([antispam.Signal("cross_spam")], heat.weights_for(settings.overrides))
         added: dict[int, float] = {}
+        queued: list[int] = []
         for user_id in cluster.author_ids:
             heat_key = (message.guild.id, user_id)
             if heat_key in self._pending_local:
                 # その人の個人単位の判定が終わるまで加算を後回しにする（処置段階を押し上げない）。
                 self._deferred_cross.setdefault(heat_key, (weight, message.channel.id))
+                queued.append(user_id)
                 continue
             total_heat = await self._add_cross_heat(
                 message,
@@ -1120,6 +1135,7 @@ class AntiRaid(commands.Cog):
             cluster=cluster,
             channel=message.channel,
             added_heat=added,
+            queued=tuple(queued),
             dry_run=settings.dry_run,
             slowmode_result=slowmode_result,
         )
@@ -1142,6 +1158,27 @@ class AntiRaid(commands.Cog):
         key = (message.guild.id, message.author.id)
         history = self._recent[key]
         now = time.monotonic()
+        # 個人単位の判定が終わるまでは「判定中」として登録する（履歴に載せる前に行い、
+        # 別のハンドラが先にクラスタの Heat を加算して処置段階を押し上げないようにする）。
+        self._pending_local[key] = self._pending_local.get(key, 0) + 1
+        try:
+            await self._process_message(message, settings, key, history, now)
+        finally:
+            remaining = self._pending_local.get(key, 1) - 1
+            if remaining > 0:
+                self._pending_local[key] = remaining
+            else:
+                self._pending_local.pop(key, None)
+                await self._flush_deferred_cross(message, settings, key)
+
+    async def _process_message(
+        self,
+        message: discord.Message,
+        settings: GuildSettings,
+        key: tuple[int, int],
+        history: deque[tuple[float, str]],
+        now: float,
+    ) -> None:
         # チャンネル履歴は待ち合わせの前に記録する（後から届いた投稿を先に処理したときに、
         # 時刻の順序と時間窓がずれないように）。自分の投稿は判定で同じ投稿者として除外される。
         channel_posts = self._channel_recent[(message.guild.id, message.channel.id)]
@@ -1226,12 +1263,7 @@ class AntiRaid(commands.Cog):
         signals: list[antispam.Signal],
     ) -> None:
         """1 投稿分のシグナルから Heat を加算し、段階的処置・記録・通知を行う。"""
-        self._pending_local.add(key)
-        try:
-            await self._apply_local_signals(message, settings, key, signals)
-        finally:
-            self._pending_local.discard(key)
-            await self._flush_deferred_cross(message, settings, key)
+        await self._apply_local_signals(message, settings, key, signals)
 
     async def _flush_deferred_cross(
         self, message: discord.Message, settings: GuildSettings, key: tuple[int, int]

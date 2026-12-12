@@ -43,6 +43,11 @@ _SALT_TOKEN_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]*\Z")
 _GLUED_TAIL_RE = re.compile(r"[A-Za-z0-9_-]{6,40}\Z")
 # 先頭に貼り付いたソルト（`a8F3kL9z本文です`）を探す。
 _GLUED_HEAD_RE = re.compile(r"\A[A-Za-z0-9_-]{6,40}")
+# スキームの無い招待（`discord.gg/abc`）を拾う。コードの後ろに別のパスが続くものは除く。
+_SCHEMELESS_INVITE_RE = re.compile(
+    r"(?<![A-Za-z0-9.-])(?:www\.)?discord(?:\.gg|\.me|(?:app)?\.com/invite)/([A-Za-z0-9-]+)(?![A-Za-z0-9-])(?!/[A-Za-z0-9])",
+    re.IGNORECASE,
+)
 # URL の末尾に付く句読点（リンク比較の前に落とす）。
 _URL_TRAIL = ".,;:!?、。！？)]}>」』\"'"
 
@@ -102,8 +107,8 @@ def _strip_url_trail(url: str) -> str:
     """URL 末尾の句読点を落とす（IPv6 ホストの閉じ括弧 `]` は残す）。"""
     cleaned = url
     while cleaned and cleaned[-1] in _URL_TRAIL:
-        if cleaned[-1] == "]" and "[" in cleaned:
-            break
+        if cleaned[-1] == "]" and cleaned.count("]") <= cleaned.count("["):
+            break  # 対応する `[` がある閉じ括弧（IPv6 ホストの一部）
         cleaned = cleaned[:-1]
     return cleaned
 
@@ -122,17 +127,24 @@ def _url_parts(url: str) -> SplitResult | None:
 
 
 def _invite_code_of(url: str) -> str | None:
-    """招待 URL なら招待コードを返す（ホストとパスで判定する）。"""
+    """招待 URL なら招待コードを返す（ホストとパスで判定する）。
+
+    受け付けるのは `discord.gg/<コード>`・`discord.me/<コード>`・
+    `discord(app).com/invite/<コード>` だけ。余分なパスが続くものは招待とみなさない
+    （別のパスを指す URL を同じ招待として数えないため）。
+    """
     parts = _url_parts(url)
     if parts is None:
         return None
     host = (parts.hostname or "").lower()
     segments = [segment for segment in parts.path.split("/") if segment]
     if host in _INVITE_SHORT_HOSTS:
-        code = segments[0] if segments else ""
+        if len(segments) != 1:
+            return None
+        code = segments[0]
     elif host in _INVITE_PATH_HOSTS:
-        if len(segments) < 2 or segments[0].lower() != "invite":
-            return None  # `/invite` で始まるだけの別ページは招待ではない
+        if len(segments) != 2 or segments[0].lower() != "invite":
+            return None  # `/invite` で始まるだけの別ページ・余分なパスは招待ではない
         code = segments[1]
     else:
         return None
@@ -182,7 +194,7 @@ def _links_for(content: str) -> frozenset[str]:
         if cleaned:
             links.add(cleaned)
     outside.append(content[last:])
-    for code in extract_invite_codes(" ".join(outside)):
+    for code in _SCHEMELESS_INVITE_RE.findall(" ".join(outside)):
         links.add(f"invite:{code.lower()}")
     return frozenset(links)
 

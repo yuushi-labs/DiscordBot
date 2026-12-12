@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from services import antispam
+from services import antispam, tuning
 from services.antispam import ChannelPost, Signal
 
 # シロの要求による「誤検知防止コーパス」。短い挨拶・自然な会話は類似扱いにしない。
@@ -503,3 +503,32 @@ def test_very_long_near_matches_are_not_cross_user_spam():
     assert cluster is None
     # 完全一致なら（長文でも）検知する。
     assert antispam.detect_cross_spam(history, author_id=3, content=base, now=100.8) is not None
+
+
+def test_invite_requires_exact_supported_path():
+    # 10: 余分なパスが続くものは同じ招待として数えない（完全な URL・スキーム無しの両方）。
+    assert antispam.extract_links("https://discord.gg/abc/def") == {"https://discord.gg/abc/def"}
+    assert antispam.extract_links("discord.gg/abc/def") == set()
+    assert antispam.extract_links("https://discord.com/invite/abc/def") == {"https://discord.com/invite/abc/def"}
+    assert antispam.extract_links("discord.com/invite/abc/def") == set()
+    # 末尾スラッシュ・スキーム無しの正しい形は招待として扱う。
+    assert antispam.extract_links("discord.gg/abc/") == {"invite:abc"}
+    assert antispam.extract_links("ほら discord.gg/xyz987 だよ") == {"invite:xyz987"}
+
+
+def test_bracketed_urls_match_bare_urls():
+    # 11: 角括弧で囲んだ URL も素の URL と同じキーになる（IPv6 の閉じ括弧は残す）。
+    assert antispam.extract_links("[https://example.com]") == antispam.extract_links("https://example.com")
+    assert antispam.extract_links("[http://[::1]]") == {"https://[::1]"}
+
+
+def test_long_limit_is_applied_to_the_core():
+    # 12: 長文の上限（600 文字）はソルトを除いた正規化後の核で判定する。
+    core = "無料配布中です。" + "あ" * 578  # 585 文字
+    salt = "a8F3kL9zx7K2pQ9m4N8vB2c5D6e7Fg8H9j0K"  # 34 文字（ソルトの上限内）
+    # ソルト込みで 600 文字を超えても、核は上限未満なので比較する。
+    assert len(f"{core} {salt}") > tuning.SIMILARITY_MAX_COMPARE_CHARS
+    assert antispam.is_similar_cross_user(f"{core} {salt}", f"{core} x7K2pQ9") is True
+    # 核そのものが上限を超えるものは完全一致だけ。
+    long_core = "無料配布中です。" + "あ" * 600
+    assert antispam.is_similar_cross_user(long_core, long_core[:-1] + "い") is False

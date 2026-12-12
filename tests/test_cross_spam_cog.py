@@ -427,7 +427,7 @@ async def test_cluster_heat_is_deferred_while_local_decision_is_pending(bot, db)
         antispam.ChannelPost(author_id=9800, content="参加しませんか a8F3kL9z", timestamp=100.0),
         antispam.ChannelPost(author_id=9801, content="参加しませんか x7K2pQ9", timestamp=100.4),
     )
-    cog._pending_local.add((GUILD, 9800))
+    cog._pending_local[(GUILD, 9800)] = 1
     message = _message("参加しませんか m4N8vB2", author=_member(9802), channel=channel)
     detected = await cog._handle_cross_spam(message, settings, 101.0, set(), history=history, include_invites=True)
     assert detected is True
@@ -435,7 +435,7 @@ async def test_cluster_heat_is_deferred_while_local_decision_is_pending(bot, db)
     assert await _get_heat(db, 9800) == 0.0
     assert (GUILD, 9800) in cog._deferred_cross
     # 判定が終わったら加算される。
-    cog._pending_local.discard((GUILD, 9800))
+    cog._pending_local.pop((GUILD, 9800))
     await cog._flush_deferred_cross(message, settings, (GUILD, 9800))
     assert await _get_heat(db, 9800) == pytest.approx(6.0, abs=0.1)
     assert (GUILD, 9800) not in cog._deferred_cross
@@ -459,3 +459,42 @@ async def test_restore_keeps_guard_on_transport_error(bot, db):
     later = datetime.now(UTC) + timedelta(seconds=tuning.CROSS_SPAM_SLOWMODE_RESTORE_SECONDS + 1)
     assert await cog.restore_slowmodes(now=later) == 0
     assert len(await slowmode.active_guards(db, GUILD)) == 1
+
+
+async def test_prune_keeps_queued_cross_heat(bot, db):
+    # 8: 復元タスクの掃除で、後回しにした加算が消えない。
+    await _enable(db)
+    cog = _cog(bot)
+    channel = _channel()
+    settings = await guild_settings.get_settings(db, GUILD)
+    history = (
+        antispam.ChannelPost(author_id=9810, content="参加しませんか a8F3kL9z", timestamp=100.0),
+        antispam.ChannelPost(author_id=9811, content="参加しませんか x7K2pQ9", timestamp=100.4),
+    )
+    cog._pending_local[(GUILD, 9810)] = 1
+    message = _message("参加しませんか m4N8vB2", author=_member(9812), channel=channel)
+    await cog._handle_cross_spam(message, settings, 101.0, set(), history=history, include_invites=True)
+    cog._prune_channel_history()
+    assert (GUILD, 9810) in cog._deferred_cross
+    cog._pending_local.pop((GUILD, 9810))
+    await cog._flush_deferred_cross(message, settings, (GUILD, 9810))
+    assert await _get_heat(db, 9810) == pytest.approx(6.0, abs=0.1)
+
+
+async def test_alert_shows_queued_members(bot, db):
+    # 9: 通知に「加算待ち」を出し、実際に加算した人数と区別する。
+    await _enable(db)
+    cog = _cog(bot)
+    channel = _channel()
+    settings = await guild_settings.get_settings(db, GUILD)
+    history = (
+        antispam.ChannelPost(author_id=9820, content="参加しませんか a8F3kL9z", timestamp=100.0),
+        antispam.ChannelPost(author_id=9821, content="参加しませんか x7K2pQ9", timestamp=100.4),
+    )
+    cog._pending_local[(GUILD, 9820)] = 1
+    message = _message("参加しませんか m4N8vB2", author=_member(9822), channel=channel)
+    await cog._handle_cross_spam(message, settings, 101.0, set(), history=history, include_invites=True)
+    embed = channel.guild.get_channel(LOG_CHANNEL).send.await_args.kwargs["embed"]
+    values = " ".join(field.value for field in embed.fields)
+    assert "加算待ち" in " ".join(f.name for f in embed.fields)
+    assert "1 人は判定後に加算" in values
