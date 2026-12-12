@@ -252,6 +252,18 @@ def _to_int(value: Any) -> int | None:
         return None
 
 
+def analytics_period(value: Any, *, default: int = 30, maximum: int = 90) -> int:
+    """統計の表示期間（日数）を 1〜`maximum` に丸める。
+
+    画面の URL は誰でも書き換えられる（古いブックマーク・手入力・空の `?days=`）ため、
+    解釈できない値でページ全体を 422 にしない。読めない値は既定の期間で表示する。
+    """
+    number = _to_int(value)
+    if number is None:
+        return default
+    return max(1, min(number, maximum))
+
+
 def _require_int(value: Any, *, field_name: str) -> int | None:
     """ID 系の入力を厳密に検証する（空は None、非数値・範囲外は `ValueError`）。"""
     if value is None or (isinstance(value, str) and not value.strip()):
@@ -1432,11 +1444,12 @@ def create_app(
     async def analytics_page(
         request: Request,
         guild_id: int,
-        days: int = 30,
+        days: str | None = None,
         session: Session = Depends(page_session),
     ) -> HTMLResponse:
         guild = await guild_access(session, guild_id)
-        period = max(1, min(int(days or 30), 90))
+        # `?days=abc` や空の `?days=` でもページを出す（既定の 30 日で表示する）。
+        period = analytics_period(days)
         data = await analytics.summary(db(request), guild_id, days=period)
         data["status"] = {
             "ready": bool(bot_bridge.get_snapshot().get("ready")),

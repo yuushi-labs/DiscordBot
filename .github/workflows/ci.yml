@@ -5,6 +5,11 @@ on:
     branches: ["main", "fix/**", "feature/**"]
   pull_request:
 
+# 既定の `GITHUB_TOKEN` はリポジトリ設定によっては書き込み権限を持つ。
+# この CI はチェックアウトとテストだけなので、読み取りだけを明示する（最小権限）。
+permissions:
+  contents: read
+
 jobs:
   test:
     runs-on: ubuntu-latest

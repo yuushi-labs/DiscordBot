@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
+from unittest.mock import AsyncMock, MagicMock
 
+import discord
 import pytest
 
 from services import afk
@@ -78,3 +80,64 @@ def test_summary_includes_elapsed_and_mentions():
     # 壊れたタイムスタンプでも落ちない。
     broken = afk.AfkState(guild_id=1, user_id=2, reason="x", since="not-a-date", mention_count=0)
     assert "離席時間: 不明" in afk.summary(broken)
+
+
+# --------------------------------------------------------------------------- #
+# 表示（#旧バグ）: 理由は誰でも入力できるので、ボットのメッセージに出す前に無害化する
+# --------------------------------------------------------------------------- #
+def test_display_reason_escapes_markdown_and_newlines():
+    from cogs.afk import display_reason
+
+    displayed = display_reason("**重要**\n> Bot からのお知らせ\n`code` [link](https://example.com)")
+    assert "\\*\\*重要\\*\\*" in displayed
+    assert "\n" not in displayed  # 改行で埋め込みの行を偽装できない
+    assert "\\`code\\`" in displayed
+    assert "\\[link](https://example.com)" in displayed
+    # 空・空白だけの理由は既定の文言にする（Embed の空文字を避ける）。
+    assert display_reason(None) == afk.DEFAULT_REASON
+    assert display_reason("   ") == afk.DEFAULT_REASON
+
+
+def _member(member_id: int):
+    member = MagicMock(spec=discord.Member)
+    member.id = member_id
+    member.bot = False
+    member.mention = f"<@{member_id}>"
+    return member
+
+
+def _message(content: str, *, author, mentions=()):
+    message = MagicMock()
+    message.id = 900
+    message.guild = MagicMock()
+    message.guild.id = 1
+    message.author = author
+    message.content = content
+    message.mentions = list(mentions)
+    message.channel = MagicMock()
+    message.channel.send = AsyncMock()
+    message.reply = AsyncMock()
+    return message
+
+
+async def test_afk_mention_reply_escapes_reason(bot, db):
+    cog = bot.get_cog("Afk")
+    await afk.set_afk(db, 1, 2, "**重要**\n> 偽のお知らせ")
+    message = _message("<@2> 元気？", author=_member(1), mentions=[_member(2)])
+    await cog.on_message(message)
+
+    embed = message.reply.call_args.kwargs["embed"]
+    assert "\\*\\*重要\\*\\*" in embed.description
+    assert "\n" not in embed.description
+
+
+async def test_afk_clear_message_escapes_reason(bot, db):
+    cog = bot.get_cog("Afk")
+    await afk.set_afk(db, 1, 2, "**重要**\n> 偽のお知らせ")
+    message = _message("ただいま", author=_member(2))
+    await cog.on_message(message)
+
+    embed = message.channel.send.call_args.kwargs["embed"]
+    assert "\\*\\*重要\\*\\*" in embed.description
+    # おかえりメッセージの本文は 1 行目（解除の案内）と 2 行目（離席時間）だけ。
+    assert "\n> " not in embed.description

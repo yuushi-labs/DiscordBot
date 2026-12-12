@@ -1785,3 +1785,20 @@ def test_settings_api_rejects_non_numeric_and_list_values(seeded):
             json={"admin_role_ids": "1,2", "csrf": me["csrf"]},
         )
         assert bad_roles.status_code == 400
+
+
+def test_analytics_page_tolerates_unreadable_days_parameter(seeded):
+    """`?days=abc` や空の `?days=` でもページを出す（JSON の 422 で画面を壊さない）。"""
+    app = create_app(settings=web_settings(seeded.parent), oauth_client=FakeOAuth())
+    with TestClient(app) as client:
+        login(client)
+        for query in ("?days=abc", "?days=", "?days=-5", "?days=1000"):
+            page = client.get(f"/guilds/{GOOD_GUILD}/analytics{query}", follow_redirects=False)
+            assert page.status_code == 200, (query, page.text[:200])
+            assert "text/html" in page.headers["content-type"]
+        # 読めない値は既定の 30 日として表示する。
+        default = client.get(f"/guilds/{GOOD_GUILD}/analytics?days=abc").text
+        assert "検知（30日）" in default
+        # 範囲外の値は 1〜90 日に丸める。
+        clamped = client.get(f"/guilds/{GOOD_GUILD}/analytics?days=1000").text
+        assert "検知（90日）" in clamped
