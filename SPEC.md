@@ -833,8 +833,9 @@ Embed の説明文に収める（UX 改善④）。実装は `services/sticky.py
 #### 5. メンション無効化
 
 - 投稿はプレーンテキストではなく Embed（`sticky_embed()`）で行い、送信途中の照合は
-  本文（`content`）と Embed の説明文のどちらでも一致を判定する（Embed 化前に貼った 1 件も
-  見失わず、再起動後に二重投稿しない）。
+  本文（`content`）、または見出し／フッターがスティッキーのもの（`is_sticky_embed()`）で
+  説明文が一致する Embed のときだけ引き継ぐ（Embed 化前に貼った 1 件も見失わず、
+  `/embed` の別投稿と取り違えない）。
 - スティッキーの送信・更新、およびコマンドの返信は、すべて
   `allowed_mentions=discord.AllowedMentions.none()` を明示する。`@everyone` / `@here` /
   ロール / ユーザーへの誤爆メンションは起きない（`tests/test_sticky.py` が `cogs/sticky.py` を
