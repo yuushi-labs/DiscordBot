@@ -7,6 +7,7 @@ import re
 from typing import Any
 
 import discord
+from discord import app_commands
 from discord.ext import commands
 
 from services import role_validation, tuning
@@ -22,6 +23,18 @@ COLOR_INFO = discord.Color.blurple()
 
 REASON_MAX_LENGTH = 400
 _ID_RE = re.compile(r"\d{5,25}")
+
+# `toggle` の `state` 引数の選択肢（スラッシュ）。プレフィックスは on/off を手入力できる。
+_ON_WORDS = frozenset({"on", "true", "1", "yes", "enable", "enabled", "オン", "有効"})
+_OFF_WORDS = frozenset({"off", "false", "0", "no", "disable", "disabled", "オフ", "無効"})
+
+
+def toggle_state_choices() -> list[app_commands.Choice[str]]:
+    """`toggle` の `state` 引数の選択肢を返す（`app_commands.choices` 用に毎回新しいリスト）。"""
+    return [
+        app_commands.Choice(name="on（ON にする）", value="on"),
+        app_commands.Choice(name="off（OFF にする）", value="off"),
+    ]
 
 
 def _split_role_tokens(text: str) -> list[str]:
@@ -55,6 +68,22 @@ def parse_role_ids(text: str, guild: discord.Guild) -> tuple[list[discord.Role],
         elif all(role.id != existing.id for existing in roles):
             roles.append(role)
     return roles, missing
+
+
+def parse_toggle_state(value: str | None) -> bool | None:
+    """`toggle` の `state` 引数を真偽値にする（省略時は `None` = 現在の逆へ切り替える）。
+
+    スラッシュは `on` / `off` の選択肢だけだが、プレフィックス（`.!`）は手入力なので
+    `true` / `オン` なども受け付ける。解釈できない値は `ValueError`。
+    """
+    if value is None:
+        return None
+    text = str(value).strip().lower()
+    if text in _ON_WORDS:
+        return True
+    if text in _OFF_WORDS:
+        return False
+    raise ValueError("state には `on`（ON にする）か `off`（OFF にする）を指定してください。")
 
 
 def _clip(text: str, limit: int) -> str:
@@ -355,6 +384,34 @@ def role_assign_problem(
     if not allow_dangerous and (reason := role_channel_overwrite_problem(guild, role)):
         problems.append(reason)
     return "\n".join(problems) if problems else None
+
+
+def welcome_resume_problem(
+    guild: discord.Guild,
+    role_ids: list[int],
+    actor: discord.abc.User | discord.Member,
+) -> str | None:
+    """保存済みの自動付与ロールを再開してよいか（実行者が付与できる範囲か）。
+
+    ウェルカムを ON に戻すと、参加者へ保存済みのロールを配る。`manage_roles` だけでは
+    自分の最上位ロール以上のロールを配れない（Discord の階層）ため、設定時の
+    `/welcome setup` と同じ `role_assign_problem()` で実行者の階層・危険権限・
+    チャンネル上書きを確認する。削除済みのロールは付与時にスキップされるので無視する。
+    """
+    if not member_has_permission(actor, "manage_roles"):
+        return "自動付与ロールが設定されています。有効にするには「ロールの管理」権限が必要です。"
+    for role_id in role_ids:
+        role = guild.get_role(role_id)
+        if role is None:
+            continue
+        if role_assign_problem(guild, role, actor=actor, allow_dangerous=False):
+            # 詳細（`role_assign_problem`）には、実行者が見られない非公開チャンネルの名前が
+            # 含まれることがある。ここでは理由の種類だけを伝え、名前は出さない。
+            return (
+                f"自動付与ロールを再開できません。{role.mention} はあなたでは付与できない設定です"
+                "（危険な権限・非公開チャンネルの閲覧・ロールの位置を確認してください）。"
+            )
+    return None
 
 
 def member_outranks(actor: discord.abc.User | discord.Member, target: discord.Member) -> str | None:

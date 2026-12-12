@@ -166,6 +166,25 @@ async def test_guild_settings_validate_overrides_limits_keys(db):
         await guild_settings.update_settings(db, 1, overrides={"weights": {"not-a-signal": 1}})
 
 
+async def test_guild_settings_validate_overrides_enforces_shared_caps(db):
+    # Modal・ダッシュボードと共有する上限を、保存層でも拒否する（経路で検証が食い違わない）。
+    with pytest.raises(ValueError):
+        await guild_settings.update_settings(db, 1, overrides={"decay_per_minute": heat.MAX_DECAY_PER_MINUTE + 1})
+    with pytest.raises(ValueError):
+        await guild_settings.update_settings(db, 1, overrides={"weights": {"invite": heat.MAX_WEIGHT + 1}})
+    with pytest.raises(ValueError):
+        await guild_settings.update_settings(db, 1, overrides={"thresholds": {"delete": heat.MAX_THRESHOLD + 1}})
+    # 上限ちょうどの減衰量・配点は保存できる。
+    await guild_settings.update_settings(
+        db,
+        1,
+        overrides={
+            "decay_per_minute": heat.MAX_DECAY_PER_MINUTE,
+            "weights": {"invite": heat.MAX_WEIGHT},
+        },
+    )
+
+
 # --------------------------------------------------------------------------- #
 # 検知の解除（#9）
 # --------------------------------------------------------------------------- #

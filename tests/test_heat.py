@@ -55,6 +55,10 @@ def test_thresholds_must_be_monotonic():
         heat.validate_thresholds({"delete": -1.0})
     with pytest.raises(ValueError):
         heat.validate_thresholds({"delete": float("inf")})
+    # 上限（全経路で共有）を超えるしきい値は保存できない。
+    heat.validate_thresholds({"delete": heat.MAX_THRESHOLD})
+    with pytest.raises(ValueError):
+        heat.validate_thresholds({"delete": heat.MAX_THRESHOLD + 1})
 
 
 def test_sanitize_overrides_drops_broken_thresholds():
@@ -64,6 +68,20 @@ def test_sanitize_overrides_drops_broken_thresholds():
     assert cleaned["weights"] == {"invite": 9.0}
     valid = {"thresholds": {"delete": 1.0, "warn": 2.0}}
     assert heat.sanitize_overrides(valid) == valid
+
+
+def test_sanitize_overrides_drops_values_over_the_shared_caps():
+    # 保存済みの手作業・別経路の値が上限を超えていても判定に使わない。
+    cleaned = heat.sanitize_overrides(
+        {
+            "decay_per_minute": heat.MAX_DECAY_PER_MINUTE + 1,
+            "weights": {"invite": heat.MAX_WEIGHT + 1, "link": 2.0},
+            "thresholds": {"delete": heat.MAX_THRESHOLD + 1},
+        }
+    )
+    assert "decay_per_minute" not in cleaned
+    assert cleaned["weights"] == {"link": 2.0}
+    assert "thresholds" not in cleaned
 
 
 def test_first_ban_requires_prior_stage():

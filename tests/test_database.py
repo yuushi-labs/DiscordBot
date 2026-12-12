@@ -15,6 +15,8 @@ EXPECTED_TABLES = {
     "setup_sessions",
     "view_states",
     "backups",
+    "backup_config",
+    "backup_restore_links",
     "lockdowns",
     "rolepanel_panels",
     "welcome_settings",
@@ -46,7 +48,6 @@ EXPECTED_TABLES = {
     "starboard_channels",
     "starboard_stars",
     "starboard_entries",
-    "backup_config",
     "channel_guards",
     "bot_guard_events",
 }

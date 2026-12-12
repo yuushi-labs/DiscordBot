@@ -24,7 +24,16 @@ import discord
 from discord import app_commands
 from discord.ext import commands, tasks
 
-from cogs.ui import error_embed, field, info_embed, private_log_channel_problem, success_embed, warning_embed
+from cogs.ui import (
+    error_embed,
+    field,
+    info_embed,
+    parse_toggle_state,
+    private_log_channel_problem,
+    success_embed,
+    toggle_state_choices,
+    warning_embed,
+)
 from services import logging as audit_service
 
 if TYPE_CHECKING:
@@ -934,12 +943,17 @@ class AuditLogging(commands.Cog):
         guild: discord.Guild,
         config: audit_service.LoggingConfig,
         stored: int | None,
+        *,
+        change_note: str | None = None,
     ) -> discord.Embed:
         embed = info_embed(
             "🛡️ 詳細監査ログ（logging）",
             "サーバー内の削除・編集・参加・処罰・構成変更を、非公開のログチャンネルへ記録します。"
             "ギルドごとの明示 opt-in で、既定は OFF です。",
         )
+        if change_note:
+            # `toggle` は冪等ではないため、何から何に変わったかを必ず応答に残す。
+            field(embed, "変更", change_note, inline=False)
         field(embed, "状態", "ON" if config.enabled else "OFF（既定）", inline=True)
         field(embed, "ログ送信先", _mention_channel(config.log_channel_id), inline=True)
         field(
@@ -971,7 +985,7 @@ class AuditLogging(commands.Cog):
             field(embed, "⚠️ 直近の警告", config.last_warning, inline=False)
         return embed
 
-    async def _show_status(self, ctx: commands.Context) -> None:
+    async def _show_status(self, ctx: commands.Context, *, change_note: str | None = None) -> None:
         if ctx.guild is None:
             return
         config = await audit_service.get_config(self.bot.db, ctx.guild.id)
@@ -980,22 +994,34 @@ class AuditLogging(commands.Cog):
         except Exception:
             logger.exception("監査ログの件数を取得できませんでした guild=%s", ctx.guild.id)
             stored = None
-        await ctx.send(embed=self._status_embed(ctx.guild, config, stored))
+        await ctx.send(embed=self._status_embed(ctx.guild, config, stored, change_note=change_note))
 
-    async def _save(self, ctx: commands.Context, **fields: Any) -> None:
-        if ctx.guild is None:
-            return
-        # 送信（`_emit`）と同じロックで排他する。送信の「設定読み直し→送信」の間に
-        # OFF が確定して、古い ON のまま送ってしまうのを防ぐ。
-        async with self._guild_lock(ctx.guild.id):
-            old = await audit_service.get_config(self.bot.db, ctx.guild.id)
-            try:
-                new, changes = await audit_service.save_config(
-                    self.bot.db, ctx.guild.id, updated_by=ctx.author.id, **fields
-                )
-            except ValueError as exc:
-                await ctx.send(embed=error_embed("設定を保存できませんでした", str(exc)))
-                return
+    async def _save_locked(
+        self, ctx: commands.Context, **fields: Any
+    ) -> tuple[audit_service.LoggingConfig, audit_service.LoggingConfig, dict[str, dict[str, Any]]] | None:
+        """ロックを取った状態で設定を保存する（応答と監査記録は呼び出し側）。"""
+        assert ctx.guild is not None
+        old = await audit_service.get_config(self.bot.db, ctx.guild.id)
+        try:
+            new, changes = await audit_service.save_config(
+                self.bot.db, ctx.guild.id, updated_by=ctx.author.id, **fields
+            )
+        except ValueError as exc:
+            await ctx.send(embed=error_embed("設定を保存できませんでした", str(exc)))
+            return None
+        return old, new, changes
+
+    async def _finish_save(
+        self,
+        ctx: commands.Context,
+        old: audit_service.LoggingConfig,
+        new: audit_service.LoggingConfig,
+        changes: dict[str, dict[str, Any]],
+        *,
+        change_note: str | None,
+    ) -> None:
+        """設定変更の監査記録と状態表示（ロックの外で行う）。"""
+        assert ctx.guild is not None
         if changes:
             event = audit_service.LogEvent(
                 event_type="settings_update",
@@ -1012,7 +1038,36 @@ class AuditLogging(commands.Cog):
                     deliver=new.enabled,
                     allow_disabled=not new.enabled,
                 )
-        await self._show_status(ctx)
+        await self._show_status(ctx, change_note=change_note)
+
+    async def _save(self, ctx: commands.Context, *, change_note: str | None = None, **fields: Any) -> None:
+        if ctx.guild is None:
+            return
+        # 送信（`_emit`）と同じロックで排他する。送信の「設定読み直し→送信」の間に
+        # OFF が確定して、古い ON のまま送ってしまうのを防ぐ。
+        async with self._guild_lock(ctx.guild.id):
+            result = await self._save_locked(ctx, **fields)
+        if result is None:
+            return
+        old, new, changes = result
+        # ON/OFF の変更は「変更前 → 変更後」を必ず応答に出す。
+        if change_note is None and "enabled" in changes:
+            change_note = _describe_change("enabled", changes["enabled"])
+        await self._finish_save(ctx, old, new, changes, change_note=change_note)
+
+    def _enable_problem(self, guild: discord.Guild, config: audit_service.LoggingConfig) -> str | None:
+        """監査ログを ON にしてよい送信先か（未設定・削除済み・公開・権限不足を拒否）。"""
+        if config.log_channel_id is None:
+            return (
+                "先に `/logging channel` で、`@everyone` が閲覧できない非公開のテキストチャンネルを指定してください。"
+            )
+        channel = guild.get_channel(config.log_channel_id)
+        if channel is None:
+            return (
+                "ログ送信先のチャンネルが見つかりません（削除された可能性があります）。"
+                "`/logging channel` で設定し直してください。"
+            )
+        return log_channel_problem(channel, guild, guild.me)
 
     @commands.hybrid_group(
         name="logging",
@@ -1032,40 +1087,82 @@ class AuditLogging(commands.Cog):
         await self._defer(ctx)
         await self._show_status(ctx)
 
-    @logging_group.command(name="enable", description="詳細監査ログを ON にします（ログ送信先の設定が必要です）。")
+    async def _apply_enabled(self, ctx: commands.Context, *, enabled: bool | None) -> None:
+        """監査ログの ON/OFF を確定する（`toggle` と互換コマンドの共通処理）。
+
+        `enabled=None` は現在の逆へ反転で、反転先はロック内の最新の設定から決める
+        （同時操作で片方の変更が失われるため）。ON にするときは、送信先が設定済みで
+        使える非公開チャンネルかを必ず確認する（従来の `/logging enable` と同じ事前条件を
+        toggle でも省略しない）。応答には「変更前 → 変更後」を必ず出す。
+        """
+        if ctx.guild is None:
+            return
+        async with self._guild_lock(ctx.guild.id):
+            config = await audit_service.get_config(self.bot.db, ctx.guild.id)
+            target = (not config.enabled) if enabled is None else enabled
+            problem = self._enable_problem(ctx.guild, config) if target and config.enabled != target else None
+            result = None
+            if config.enabled != target and problem is None:
+                result = await self._save_locked(ctx, enabled=target)
+        if config.enabled == target:
+            await ctx.send(
+                embed=info_embed(
+                    "変更はありません",
+                    f"詳細監査ログは **{'ON' if target else 'OFF'}** のままです。"
+                    "状態を反転させるには `state` を省略して `/logging toggle` を実行してください。",
+                )
+            )
+            return
+        if problem is not None:
+            title = "ログ送信先が未設定です" if config.log_channel_id is None else "監査ログを有効にできません"
+            await ctx.send(embed=error_embed(title, problem))
+            return
+        if result is None:
+            return
+        old, new, changes = result
+        note = _describe_change("enabled", changes["enabled"]) if "enabled" in changes else None
+        await self._finish_save(ctx, old, new, changes, change_note=note)
+
+    @logging_group.command(
+        name="toggle",
+        description="詳細監査ログの ON/OFF を切り替えます（state を省略すると現在の逆へ切り替えます）。",
+    )
+    @app_commands.describe(state="on で ON、off で OFF（省略すると現在と逆）")
+    @app_commands.choices(state=toggle_state_choices())
+    @commands.guild_only()
+    @commands.has_guild_permissions(administrator=True)
+    async def toggle_command(self, ctx: commands.Context, state: str | None = None) -> None:
+        await self._defer(ctx)
+        if ctx.guild is None:
+            return
+        try:
+            target = parse_toggle_state(state)
+        except ValueError as exc:
+            await ctx.send(embed=error_embed("切り替えできません", str(exc)))
+            return
+        await self._apply_enabled(ctx, enabled=target)
+
+    @logging_group.command(
+        name="enable",
+        description="詳細監査ログを ON にします（互換用。スラッシュは /logging toggle state:on）。",
+        with_app_command=False,
+    )
     @commands.guild_only()
     @commands.has_guild_permissions(administrator=True)
     async def enable_command(self, ctx: commands.Context) -> None:
         await self._defer(ctx)
-        if ctx.guild is None:
-            return
-        config = await audit_service.get_config(self.bot.db, ctx.guild.id)
-        if config.log_channel_id is None:
-            await ctx.send(
-                embed=error_embed(
-                    "ログ送信先が未設定です",
-                    "先に `/logging channel` で、`@everyone` が閲覧できない非公開のテキストチャンネルを指定してください。",
-                )
-            )
-            return
-        channel = ctx.guild.get_channel(config.log_channel_id)
-        problem = (
-            "ログ送信先のチャンネルが見つかりません（削除された可能性があります）。"
-            "`/logging channel` で設定し直してください。"
-            if channel is None
-            else log_channel_problem(channel, ctx.guild, ctx.guild.me)
-        )
-        if problem is not None:
-            await ctx.send(embed=error_embed("監査ログを有効にできません", problem))
-            return
-        await self._save(ctx, enabled=True)
+        await self._apply_enabled(ctx, enabled=True)
 
-    @logging_group.command(name="disable", description="詳細監査ログを OFF にします（記録と送信を停止します）。")
+    @logging_group.command(
+        name="disable",
+        description="詳細監査ログを OFF にします（互換用。スラッシュは /logging toggle state:off）。",
+        with_app_command=False,
+    )
     @commands.guild_only()
     @commands.has_guild_permissions(administrator=True)
     async def disable_command(self, ctx: commands.Context) -> None:
         await self._defer(ctx)
-        await self._save(ctx, enabled=False)
+        await self._apply_enabled(ctx, enabled=False)
 
     @logging_group.command(name="channel", description="ログの送信先チャンネルを設定します（非公開のみ）。")
     @app_commands.describe(channel="ログの送信先にする非公開のテキストチャンネル")

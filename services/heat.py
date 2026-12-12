@@ -35,6 +35,13 @@ _STAGES: tuple[Stage, ...] = (
     Stage.BAN,
 )
 
+# 数値上書き（減衰量・配点・しきい値）の上限。保存層（`guild_settings.validate_overrides`）・
+# `/setup` の数値詳細 Modal・Web ダッシュボードのすべてで共有し、経路で検証が食い違わないようにする。
+# しきい値の巨大化でアンチスパムを無効化したり、配点の巨大化で即処置にしたりしないため。
+MAX_DECAY_PER_MINUTE: float = 1000.0
+MAX_WEIGHT: float = 1000.0
+MAX_THRESHOLD: float = 10000.0
+
 # 同一ユーザーの Heat 読み取り→加算→保存を直列化する（並行違反の加算を取りこぼさない）。
 # 排他は `Database.transaction()`（接続単位）が行う。
 
@@ -92,6 +99,8 @@ def validate_thresholds(values: dict[str, Any]) -> None:
             raise ValueError(f"しきい値 `{stage}` が数値ではありません。") from exc
         if not math.isfinite(value) or value < 0:
             raise ValueError(f"しきい値 `{stage}` は 0 以上の有限の数値にしてください。")
+        if value > MAX_THRESHOLD:
+            raise ValueError(f"しきい値 `{stage}` は {MAX_THRESHOLD:g} 以下で指定してください。")
         if previous is not None and value < previous:
             raise ValueError("しきい値は 削除 → 警告 → タイムアウト → 隔離 → Kick → BAN の順に小さくできません。")
         previous = value
@@ -101,7 +110,7 @@ def sanitize_overrides(overrides: dict[str, Any] | None) -> dict[str, Any]:
     """保存済みの数値上書きから、不正な値を取り除いたものを返す。
 
     古い DB・手作業・別経路の値が残っていても判定が壊れないようにする（安全側へ倒す）。
-    しきい値は順序・有限性、配点と減衰量は有限・非負だけを通す。
+    しきい値は順序・有限性・上限、配点と減衰量は有限・非負・上限だけを通す。
     """
     if not overrides or not isinstance(overrides, dict):
         return {}
@@ -124,7 +133,7 @@ def sanitize_overrides(overrides: dict[str, Any] | None) -> dict[str, Any]:
                 number = float(value)
             except (TypeError, ValueError):
                 continue
-            if math.isfinite(number) and number >= 0:
+            if math.isfinite(number) and 0 <= number <= MAX_WEIGHT:
                 weights[str(key)] = number
         if weights:
             cleaned["weights"] = weights
@@ -134,7 +143,7 @@ def sanitize_overrides(overrides: dict[str, Any] | None) -> dict[str, Any]:
             decay = float(raw_decay)
         except (TypeError, ValueError):
             decay = -1.0
-        if math.isfinite(decay) and decay >= 0:
+        if math.isfinite(decay) and 0 <= decay <= MAX_DECAY_PER_MINUTE:
             cleaned["decay_per_minute"] = decay
     return cleaned
 

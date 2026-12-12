@@ -100,6 +100,30 @@ def parse_options(raw: str | list[str]) -> list[PollOption]:
     return [PollOption(id=option_id, label=label) for option_id, label in zip(OPTION_IDS, labels, strict=False)]
 
 
+def _validate_options(options: list[PollOption]) -> list[PollOption]:
+    """`create` で受け取る選択肢も `parse_options` と同じ規則で検証する。
+
+    Cog は `parse_options` 経由で渡すため通常は問題にならないが、サービスを
+    直接呼ぶ経路でも件数・ID・ラベルの不正な選択肢が保存されないようにする。
+    """
+    if len(options) < MIN_OPTIONS:
+        raise ValueError("選択肢は 2 つ以上指定してください（`|` で区切ります）。")
+    if len(options) > MAX_OPTIONS:
+        raise ValueError(f"選択肢は {MAX_OPTIONS} 個までです。")
+    ids = [str(option.id) for option in options]
+    if len(set(ids)) != len(ids) or any(option_id not in OPTION_IDS for option_id in ids):
+        raise ValueError("選択肢の ID が不正です。")
+    labels = [str(option.label or "").strip() for option in options]
+    if any(not label for label in labels):
+        raise ValueError("空の選択肢は指定できません。")
+    if len(set(labels)) != len(labels):
+        raise ValueError("同じ選択肢が重複しています。")
+    for label in labels:
+        if len(label) > MAX_OPTION_LENGTH:
+            raise ValueError(f"選択肢は {MAX_OPTION_LENGTH} 文字以内にしてください。")
+    return [PollOption(id=option_id, label=label) for option_id, label in zip(ids, labels, strict=True)]
+
+
 def deadline_after(seconds: int, *, now: datetime | None = None) -> str:
     """今から `seconds` 秒後の締切時刻（UTC の ISO 8601）を返す。
 
@@ -142,7 +166,7 @@ async def create(
         channel_id=int(channel_id),
         author_id=int(author_id),
         title=clean_title(title),
-        options=options,
+        options=_validate_options(options),
         multiple=bool(multiple),
         anonymous=bool(anonymous),
         created_at=_now(),

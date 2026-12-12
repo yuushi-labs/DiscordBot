@@ -202,3 +202,21 @@ async def test_clear_votes_after_end(db):
     await polls.end(db, 50)
     assert await polls.clear_votes(db, 50, 7) == 0
     assert await polls.votes_of(db, 50, 7) == ["a"]
+
+
+async def test_create_rejects_invalid_options(db):
+    # サービス境界でも選択肢を検証する（`parse_options` を経ない直接呼び出し）。
+    base = {"message_id": 60, "guild_id": 1, "channel_id": 2, "author_id": 3, "title": "質問"}
+    invalid = [
+        [polls.PollOption(id="a", label="only")],
+        [polls.PollOption(id=str(i), label=f"x{i}") for i in range(6)],
+        [polls.PollOption(id="a", label="x"), polls.PollOption(id="a", label="y")],
+        [polls.PollOption(id="a", label="x"), polls.PollOption(id="z", label="y")],
+        [polls.PollOption(id="a", label="same"), polls.PollOption(id="b", label=" same ")],
+        [polls.PollOption(id="a", label="x" * (polls.MAX_OPTION_LENGTH + 1)), polls.PollOption(id="b", label="y")],
+        [polls.PollOption(id="a", label="  "), polls.PollOption(id="b", label="y")],
+    ]
+    for options in invalid:
+        with pytest.raises(ValueError):
+            await polls.create(db, options=options, **base)
+    assert await polls.get(db, 60) is None

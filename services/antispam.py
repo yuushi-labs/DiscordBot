@@ -50,8 +50,9 @@ _SCHEMELESS_INVITE_RE = re.compile(
 )
 # URL の末尾に付く句読点（リンク比較の前に落とす）。`]` は URL の一部（IPv6 ホスト・
 # パス・クエリのリテラル）になりうるので含めない。貼り付け時の角括弧の囲みは、URL の
-# 直前が `[` かどうかで判定する（`_unwrap_brackets`）。
-_URL_TRAIL = ".,;:!?、。！？)>」』\"'"
+# 直前が `[` かどうかで判定する（`_unwrap_brackets`）。全角の閉じ括弧類は URL の
+# 末尾文字として現実的でないため、句読点として落とす（`（URL）` の形で貼られた招待を拾うため）。
+_URL_TRAIL = ".,;:!?、。！？)>」』）】｝》〉〕\"'"
 
 
 @dataclass(frozen=True, slots=True)
@@ -84,8 +85,27 @@ def count_emojis(content: str) -> int:
 
 
 def extract_invite_codes(content: str) -> list[str]:
-    """メッセージ内の Discord 招待コードを返す。"""
-    return _INVITE_RE.findall(content)
+    """メッセージ内の Discord 招待コードを返す。
+
+    完全な URL はホストとパスで判定する（`_invite_code_of`）ため、
+    `https://example.com/discord.gg/abc` のような別サイトの URL は招待にしない。
+    スキームの無い招待（`discord.gg/abc`）は URL の外側の本文からだけ拾う
+    （`_links_for` と同じ分類に揃える）。
+    """
+    codes: list[str] = []
+    outside: list[str] = []
+    last = 0
+    for match in _URL_RE.finditer(content):
+        outside.append(content[last : match.start()])
+        last = match.end()
+        before = content[match.start() - 1] if match.start() > 0 else ""
+        url = _unwrap_brackets(_strip_url_trail(match.group(0)), before)
+        code = _invite_code_of(url)
+        if code is not None:
+            codes.append(code)
+    outside.append(content[last:])
+    codes.extend(_SCHEMELESS_INVITE_RE.findall(" ".join(outside)))
+    return codes
 
 
 def has_foreign_invite(content: str, own_codes: set[str] | None = None) -> bool:
@@ -106,8 +126,19 @@ _INVITE_CODE_RE = re.compile(r"[A-Za-z0-9-]+\Z")
 
 
 def _strip_url_trail(url: str) -> str:
-    """URL 末尾の句読点を落とす（`]` は URL の一部かもしれないので残す）。"""
-    cleaned = url.rstrip(_URL_TRAIL)
+    """URL 末尾の句読点を落とす（`]` は URL の一部かもしれないので残す）。
+
+    Discord のスポイラー囲み（`||URL||`）の閉じ側と句読点が絡む場合があるため、
+    句読点除去とスポイラー除去を交互に繰り返す（`URL。||` / `URL||。` の両対応）。
+    """
+    cleaned = url
+    while cleaned:
+        stripped = cleaned.rstrip(_URL_TRAIL)
+        if stripped.endswith("||"):
+            stripped = stripped[:-2]
+        if stripped == cleaned:
+            break
+        cleaned = stripped
     return cleaned or url
 
 

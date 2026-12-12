@@ -2,7 +2,7 @@
 
 **Discord 側の Cog と、将来の Web ダッシュボード（`web/`）の両方から使う共通ロジックを置く場所です。**
 
-> 第 1 弾・第 2 弾・第 3 弾（UX 改良と Web ダッシュボード）・第 4 弾（口コミ改善の追加対応）・第 5 弾（自己再起動 / 一般コマンドの ephemeral 設定）・第 6 弾（サーバーサイドセッション / ダッシュボード改善）・第 7 弾（Jev AI モデレーション）・第 8 弾（詳細監査ログ）・第 9 弾（レベル・XP）・第 10 弾（スティッキーメッセージ `sticky`）・第 11 弾の第 1 段階（サーバー構成バックアップ `backup`）・バックアップ第 2 段階（ドライラン差分表示）・第 11 弾の第 2 段階（不正 Bot 追加・外部 Bot/Webhook 監視 `bot_guard`）・第 13 弾（スターボード `starboard`）・分散スパム（クロスユーザー連投）とソルト対策の実装に合わせて更新済み（**スキーマ v20**・42 テーブル。v20 は `rolepanel_panels.short_id` の追加のみ）。サービスを追加・変更・削除したら、**同一コミット / PR 内で**このファイルを更新してください（[`../AGENTS.md`](../AGENTS.md) 第 1 章・第 2 章）。
+> 第 1 弾・第 2 弾・第 3 弾（UX 改良と Web ダッシュボード）・第 4 弾（口コミ改善の追加対応）・第 5 弾（自己再起動 / 一般コマンドの ephemeral 設定）・第 6 弾（サーバーサイドセッション / ダッシュボード改善）・第 7 弾（Jev AI モデレーション）・第 8 弾（詳細監査ログ）・第 9 弾（レベル・XP）・第 10 弾（スティッキーメッセージ `sticky`）・第 11 弾の第 1 段階（サーバー構成バックアップ `backup`）・バックアップ第 2 段階（ドライラン差分表示）・バックアップ第 3 段階（安全モード復元）・第 11 弾の第 2 段階（不正 Bot 追加・外部 Bot/Webhook 監視 `bot_guard`）・第 13 弾（スターボード `starboard`）・分散スパム（クロスユーザー連投）とソルト対策の実装に合わせて更新済み（**スキーマ v21**・43 テーブル。v20 は `rolepanel_panels.short_id` の追加、v21 は `backup_restore_links` の追加）。サービスを追加・変更・削除したら、**同一コミット / PR 内で**このファイルを更新してください（[`../AGENTS.md`](../AGENTS.md) 第 1 章・第 2 章）。
 
 ## この層に置くもの
 
@@ -37,7 +37,7 @@
 
 | ファイルパス | 機能概要 | 主に扱うテーブル | 利用元（Cog / Web） | 備考 |
 | --- | --- | --- | --- | --- |
-| `services/database.py` | SQLite 接続・PRAGMA・マイグレーション・トランザクション・`VACUUM INTO` バックアップ | 全テーブル / `schema_version` | 全 Cog / Web | 接続の唯一の入口（スキーマ v20）。`backup_to()` は独立した接続で実行し、共有の書き込みロックを長時間占有しない |
+| `services/database.py` | SQLite 接続・PRAGMA・マイグレーション・トランザクション・`VACUUM INTO` バックアップ | 全テーブル / `schema_version` | 全 Cog / Web | 接続の唯一の入口（スキーマ v21）。`backup_to()` は独立した接続で実行し、共有の書き込みロックを長時間占有しない |
 | `services/update.py` | 自己更新（`git pull --ff-only` の実行と結果分類、`requirements*.txt` 変更時の `pip install`、`.env.example` に増えた項目の `.env` への自動追記） | なし | `cogs/owner.py`（`/update`）・`main.py`（起動時の `sync_env_at_startup()`） | Discord 非依存。失敗理由を日本語に分類し、成功時だけ再起動する。`.env` は既存の値を変えず、差分が無ければ書き換えない |
 | `services/bot_bridge.py` | Bot → Web の読み取り専用スナップショット（ギルド名・チャンネル・ロール・レイテンシ・稼働時間）。`discord` 非依存 | なし（メモリ） | `main.py` / `web/` | 同一プロセスで動く Web が Bot のライブ状態を参照するためのブリッジ |
 | `services/command_stats.py` | コマンド実行の日別集計（成功 / 失敗） | `command_stats` | `main.py` / `web/` | 統計画面の「よく使うコマンド」の元データ |
@@ -48,11 +48,11 @@
 | `services/guild_settings.py` | ギルド設定（プリセット・ドライラン・ログ CH・管理者/Mod ロール・除外ロール・隔離ロール・数値上書き・一般コマンドの ephemeral 表示・不正 Bot/Webhook 監視） | `guild_settings` | `cogs/setup.py` / `cogs/admin.py` / `cogs/antiraid.py` / `cogs/ui.py` / Web | `get_settings` は未保存なら既定値を返す（書き込まない）。`ephemeral_public_commands`（既定 `False`）。隔離ロールを残したままドライランを OFF にする保存は、`dry_run_disable_authorized`（実行者の管理者確認）が無いと拒否し、書き込みトランザクション内の最新状態で隔離ロールを再検証する |
 | `services/ai_moderation.py` | Jev AI（TypeSafe System One）による悪質度の補助判定。本文の正規化・マスク・圧縮、応答の厳格検証、サイクル（毎月 17 日 00:00 UTC）ごとの予算を仮予約→実精算、ギルド別レート制限・同時実行上限・サーキットブレーカー・短期キャッシュ | `ai_usage_cycles` / `ai_reservations` / `ai_detections` | `cogs/antiraid.py`（`on_message`）/ `cogs/admin.py`（`/ai`）/ `web/` | API キー未設定・ギルド未 opt-in なら何もしない。仮予約は条件付き UPDATE で二重精算を防ぎ、起動時に未精算を回収。処罰の実行可否は Cog 側の独立ルール（AI 単独の Kick/BAN なし） |
 | `services/logging.py` | 詳細監査ログの設定（ギルド単位の opt-in 既定 OFF・送信先・除外チャンネル・本文記録・保持日数）と、イベントの保存・保持期限のクリーンアップ。監査ログの実行者特定は厳密一致のみ | `audit_log_config` / `audit_log_events` | `cogs/logging.py` / `cogs/levels.py`（報酬スキップの記録） / Web（予定） | 保存可否・本文の扱い・保持日数は書き込みトランザクション内の最新設定で判断。本文は `record_content` が ON のときだけ保存。記録時に同じトランザクションで期限切れを削除 |
-| `services/levels.py` | レベル・XP の設定（opt-in 既定 OFF・クールダウン・除外 CH・通知・XP 範囲）、XP とレベルの計算、加算バッファと一括フラッシュ、ランキング、報酬ロール | `level_config` / `level_users` / `level_rewards` | `cogs/levels.py` / Web（予定） | Discord 非依存。メッセージごとにコミットせず `XPBuffer` に溜め、フラッシュ時はトランザクション内の最新設定で OFF のギルドを除外。失敗時はバッファへ戻す |
+| `services/levels.py` | レベル・XP の設定（opt-in 既定 OFF・クールダウン・除外 CH・通知・XP 範囲）、XP とレベルの計算、加算バッファと一括フラッシュ、ランキング、報酬ロール（XP リセット時は付与待ち報酬も捨てる） | `level_config` / `level_users` / `level_rewards` | `cogs/levels.py` / Web（予定） | Discord 非依存。メッセージごとにコミットせず `XPBuffer` に溜め、フラッシュ時はトランザクション内の最新設定で OFF のギルドを除外。失敗時はバッファへ戻す |
 | `services/bot_guard.py` | 不正な Bot 追加の許可判定（オーナー・管理者・管理者/Mod ロール・除外ロール）と、外部 Bot・Webhook 投稿の強いシグナル（招待・`@everyone`・大量メンション）抽出、Webhook 自動削除の条件、剥離してよい危険権限ロールの判定（純粋関数）、Bot 追加・Webhook 違反の履歴 | `bot_guard_events` | `cogs/antiraid.py` / Web（予定） | Discord 非依存。実行者が特定できない場合は許可しない（fail-closed）。**Bot 本体は実行者を特定できなくても止め、実行者への処罰だけを特定できたときに限定する**。履歴で再追加・繰り返し違反を数える |
 | `services/sticky.py` | スティッキーメッセージ（チャンネル下部に残る固定メッセージ）の設定（opt-in 既定 OFF・デバウンス・再投稿間隔の下限）、チャンネルごとの登録・削除・一時停止、再投稿の判定（最新メッセージが自分か・間隔の残り）、投稿 ID の compare-and-set | `sticky_config` / `sticky_messages` | `cogs/sticky.py` / Web（予定） | Discord 非依存。送信・削除は Cog 側。`record_post()` は読んだ時点の `last_message_id` が一致したときだけ記録する（`expected_created_at` を渡したときは登録の世代 `created_at` も照合。Cog は毎回渡す）。世代が違う場合は作り直された登録なので記録せず、呼び出し側が自分が貼った 1 件を取り消す。`remove_sticky()` も `expected_created_at` を渡したときだけ世代を照合する（Cog は確認画面の世代を渡す）。`set_paused()` は自動停止の理由（`paused_reason`）を残し、再開で消す |
 | `services/starboard.py` | スターボード（リアクションを集めたメッセージの転載）の設定（opt-in 既定 OFF・転載先・絵文字・しきい値）、転載対象の明示許可、スターの記録（1 人 1 票・自己スターと Bot の除外）、転載の確保 → 記録（二重投稿の防止） | `starboard_config` / `starboard_channels` / `starboard_stars` / `starboard_entries` | `cogs/starboard.py` / Web（予定） | Discord 非依存。公開・非 NSFW の判定は Cog が `channel_problem()` に真偽値を渡して行う。`claim_post()` は未登録なら「送信中」の行を作り、`CLAIM_STALE_SECONDS` を過ぎた送信中は取り直す。`complete_post()` は `board_message_id IS NULL` のときだけ記録する（二重転載を防ぐ） |
-| `services/heat.py` | Heat の加算・減衰・段階決定・プリセットしきい値 | `heat_state` | `cogs/antiraid.py` / Web | `Stage`（`none`〜`ban`） |
+| `services/heat.py` | Heat の加算・減衰・段階決定・プリセットしきい値。数値上書きの上限（`MAX_DECAY_PER_MINUTE` / `MAX_WEIGHT` / `MAX_THRESHOLD`）を保存層・`/setup` Modal・Web で共有 | `heat_state` | `cogs/antiraid.py` / `cogs/setup.py` / Web | `Stage`（`none`〜`ban`） |
 | `services/antispam.py` | メッセージ 1 件のスパムシグナル（招待・リンク・メンション・絵文字・連投・類似文）と、末尾ソルト（ランダム文字列）を除いた核の類似判定、チャンネル単位の複数人分散スパム（クロスユーザー連投）— 純粋関数 | なし | `cogs/antiraid.py` / Web | Discord 非依存。短文は厳しい閾値（0.9）のまま、核が長いときだけ緩い閾値（0.8）を使う |
 | `services/raid.py` | 参加急増（レイド）判定・JoinGate 条件判定 — 純粋関数 | なし | `cogs/antiraid.py` / Web | Discord 非依存 |
 | `services/antinuke.py` | 監査ログの危険操作判定（大量削除・大量 BAN/Kick・管理者付与）— 純粋関数 | なし | `cogs/antiraid.py` / Web | Discord 非依存 |
@@ -63,7 +63,7 @@
 | `services/lockdown.py` | 緊急ロックダウンの復旧情報（ギルド単位で 1 件、変更前の `@everyone` 送信権限） | `lockdowns` | `cogs/antiraid.py` / Web | パネル送信の成否に依存せず先に永続化 |
 | `services/slowmode.py` | 分散スパム検知時の一時スローモード（元の秒数の保存・クールダウン・復元予定時刻の判定） | `channel_guards` | `cogs/antiraid.py` | Discord 非依存。`channel.edit` は Cog 側。再起動後も `due()` で復元できる |
 | `services/view_state.py` | 永続 View の状態（`message.id` キー、種別＋JSON）と、実行中の保護（取得トークン付き `mark_active` / `unmark_active`） | `view_states` | `cogs/admin.py` / `cogs/antiraid.py` / `cogs/sticky.py` | 確認 Button・検知ログ・パニックパネル |
-| `services/backup.py` | サーバー構成スナップショットの保存・取得・削除、最大 3 枠のローテーション（手動は自動で押し出さない）、定期自動保存の設定と期限判定、payload のハッシュ・サイズ上限、**復元プレビュー（ドライラン差分）の純粋計算** | `backups` / `backup_config` | `cogs/backup.py` / `cogs/setup.py` / Web | ペイロードは Cog 側で組み立てる（`cogs/ui.snapshot_payload`）。旧形式の行も読み、ハッシュ・件数・サイズは payload から導出して補う。`create_auto_snapshot()` は 1 トランザクションで設定・重複判定・古い自動の削除・保存まで行う。`build_preview()` は DB も `discord` も使わない同期関数 |
+| `services/backup.py` | サーバー構成スナップショットの保存・取得・削除、最大 3 枠のローテーション（手動は自動で押し出さない）、定期自動保存の設定と期限判定、payload のハッシュ・サイズ上限、**復元プレビュー（ドライラン差分）と復元プランの純粋計算**、復元で作った項目の対応（リンク） | `backups` / `backup_config` / `backup_restore_links` | `cogs/backup.py` / `cogs/setup.py` / Web | ペイロードは Cog 側で組み立てる（`cogs/ui.snapshot_payload`）。旧形式の行も読み、ハッシュ・件数・サイズは payload から導出して補う。`create_auto_snapshot()` は 1 トランザクションで設定・重複判定・古い自動の削除・保存まで行う。`build_preview()` は DB も `discord` も使わない同期関数で、`BackupPreview.plan` に実行計画（作成・更新・上書き・位置）を返す。`backup_restore_links` で再実行時の二重作成を防ぐ |
 | `services/role_validation.py` | Bot スナップショット（辞書）からロール・チャンネル設定を検証（実在・`@everyone`・`managed`・危険権限・**チャンネル権限の上書き**・Bot 階層・テキスト/アナウンス）。ロール系設定の認可判定、ドライラン解除時の隔離ロール再検証（`validate_dry_run_release`）、役割の違うロールの重なり判定、レベル報酬ロールの付与直前検証（`reward_role_problem`）、ID の並びを順序に依存せず比べる `ids_equal`（複数選択の送信順が保存順と違っても「変更なし」と扱う）— 純粋関数 | なし | `web/` / `cogs/setup.py` / `cogs/levels.py` / `services/guild_settings.py`（`services/tuning.py` の危険権限リストを共有） | Discord 非依存。チャンネル上書きは非公開チャンネルの `view_channel` と上書き内の危険権限を検出。判定に必要な項目が欠けたスナップショットは fail-closed（設定・付与を拒否） |
 | `services/role_conflicts.py` | 予約ロール（管理者/Mod・除外・隔離）と配布ロール（自動付与・ロールパネル）の重なりを調べる | `guild_settings` / `welcome_settings` / `rolepanel_panels`（読取） | `services/guild_settings.py` / `services/welcome.py` / `services/rolepanel.py` | 誰でも取れるロールが Bot 内特権と重なるのを保存時に拒否する（自動付与とパネルの共有・管理者/Mod と除外の重なりは許可） |
 | `services/timeutil.py` | ISO 8601 日時の解釈・UTC 正規化・期限比較・秒数のクランプ — 純粋関数 | なし | `services/polls.py` / `services/giveaway.py` / `services/reminders.py` | Discord 非依存。`+09:00` などの表記揺れでも期限判定を誤らない |
@@ -80,7 +80,7 @@
 | `services/tools.py` | サイコロ・候補選択・コイントス・Embed 内容の検証 — 純粋関数 | なし | `cogs/tools.py` / Web | Discord 非依存 |
 | `services/info.py` | DB 応答時間・処罰件数の集計・稼働時間の表示 | `punishments`（読取） | `cogs/info.py` / Web | `/ping` `/userinfo` 用 |
 
-## テーブル対応（スキーマ v20・42 テーブル）
+## テーブル対応（スキーマ v21・43 テーブル）
 
 | テーブル | 所有サービス | 用途 |
 | --- | --- | --- |
@@ -109,6 +109,7 @@
 | `view_states` | `services/view_state.py` | 永続 View の状態（`message.id` キー） |
 | `backups` | `services/backup.py` | サーバー構成スナップショット（種別 `kind`・作成者・SHA-256 ハッシュ・payload 形式・ロール/チャンネル数・サイズ） |
 | `backup_config` | `services/backup.py` | ギルドごとの定期自動保存の設定（ON/OFF・間隔・前回の自動保存/ハッシュ・前回の見送り理由・最終変更者） |
+| `backup_restore_links` | `services/backup.py` | 安全モード復元で作った項目の対応（ギルド・バックアップ・種別 `role`/`channel`・バックアップ上の ID → 実際の ID）。再実行で同じ項目を既存として扱う（バックアップを削除すると一緒に消える） |
 | `lockdowns` | `services/lockdown.py` | 緊急ロックダウンの復旧情報（有効なものはギルドごとに 1 件） |
 | `channel_guards` | `services/slowmode.py` | 分散スパム検知時の一時スローモード（元の秒数・設定した秒数・発動中フラグ・復元予定時刻・最終発動時刻） |
 | `rolepanel_panels` | `services/rolepanel.py` | ロールパネルの設定（メッセージ ID キー・専用ID `short_id` はギルド内で一意） |
@@ -146,7 +147,7 @@
 | `await close()` | 接続を閉じる |
 | `conn` | `aiosqlite.Connection`（未接続なら例外） |
 | `connected` | 接続済みかどうか |
-| `await schema_version()` | 現在のスキーマバージョン（v19） |
+| `await schema_version()` | 現在のスキーマバージョン（v21） |
 | `await pragma(name)` | PRAGMA の値を文字列で取得 |
 | `await backup_to(path)` | WAL 中の DB を 1 ファイルへ複製 |
 | `transaction()` | 接続単位で排他した書き込みトランザクション。`async with db.transaction() as conn:` で `BEGIN IMMEDIATE` 〜 `commit()` / `rollback()` を 1 本のロックで直列化する（内部で `commit()` するサービス関数の書き込みは巻き戻せない点に注意） |
@@ -310,7 +311,7 @@
 | `await get_heat(db, guild_id, user_id, ...)` | 現在の Heat（減衰込み） |
 | `await register_violation(db, guild_id, user_id, weight, ...)` | 加算・減衰・保存し、`(合計, Stage)` を返す（同一ユーザーの加算は直列化） |
 | `await reset_heat(db, guild_id, user_id)` | Heat を削除 |
-| `validate_thresholds(values)` / `sanitize_overrides(overrides)` | しきい値の順序・範囲を検証し、保存済みの不正値を無視 |
+| `validate_thresholds(values)` / `sanitize_overrides(overrides)` | しきい値の順序・上限（`MAX_THRESHOLD`）を検証し、保存済みの上限超過・不正値を無視（配点・減衰量の上限も共有） |
 | `cap_stage(stage, *, quarantine_available)` | 隔離ロールが無いサーバーでは実行段階をタイムアウトまでに制限 |
 | `effective_stage(stage, prior_stages)` | 初回違反で BAN まで飛ばないよう実効段階を丸める。BAN の前提が無ければ DELETE で止めず、未実行の手前の段階（警告 → タイムアウト → 隔離 → Kick）へ進める |
 
@@ -479,9 +480,9 @@
 
 ## services/backup.py — 構成バックアップ
 
-- **機能概要**: サーバー構成スナップショット（チャンネル・ロール・権限の JSON）の保存・取得・削除、最大 3 枠のローテーション、定期自動保存の設定と期限判定、payload のハッシュ（SHA-256）・サイズ上限（2MB）、復元プレビュー（ドライラン差分）の純粋計算を扱う。Discord オブジェクトからペイロードを組み立てるのは Cog 側の責務。
+- **機能概要**: サーバー構成スナップショット（チャンネル・ロール・権限の JSON）の保存・取得・削除、最大 3 枠のローテーション、定期自動保存の設定と期限判定、payload のハッシュ（SHA-256）・サイズ上限（2MB）、復元プレビュー（ドライラン差分）と**復元プラン**の純粋計算、復元で作った項目の対応（リンク）の保存を扱う。Discord オブジェクトからペイロードを組み立てるのは Cog 側の責務で、実際の Discord API 呼び出し（復元の実行）も Cog 側。
 - **利用元**: `cogs/backup.py` / `cogs/setup.py` / Web（予定）。
-- **扱うテーブル**: `backups` / `backup_config`。
+- **扱うテーブル**: `backups` / `backup_config` / `backup_restore_links`。
 - **定数**: `MAX_SLOTS=3`・`MIN_INTERVAL_HOURS=6`・`MAX_INTERVAL_HOURS=720`・`DEFAULT_INTERVAL_HOURS=24`・`MAX_PAYLOAD_BYTES=2MB`・`OUT_OF_SCOPE_TEXT`（対象外の文言の唯一の出どころ）・`SKIP_REASON_LABELS`（見送り理由の日本語。Embed とテストで共有）・`PREVIEW_NOTES`（安全モードの前提）・`PREVIEW_STRIP_NOTICE`・`PREVIEW_LEGACY_NOTICE`。
 
 ### 公開関数
@@ -502,10 +503,15 @@
 | `await due_guilds(db, *, now=None)` | 自動保存の期限が来たギルド ID（前回の保存・見送りの新しい方から間隔を過ぎたもの） |
 | `await record_audit(db, guild_id, event_type, *, actor_id, actor_name, detail)` | 詳細監査ログが ON のギルドだけ 1 件記録し、記録した設定を返す（OFF は `None`）。Cog の外に置き、Cog 再読み込みで参照が古くならないようにする |
 | `await record_created(db, guild_id, backup, *, actor_id, actor_name)` | 手動バックアップ作成の監査記録（`/backup create` と `/setup` ダッシュボードで共通） |
-| `build_preview(backup_payload, current_payload, *, guild_id=None, bot_top_position=None, actor_top_position=None, default_role_id=None, schema_version=None, hidden_channel_ids=frozenset())` | **復元プレビュー（ドライラン差分）の純粋関数**。同期・`discord` 非依存・I/O なし。作成／更新（何が変わるかの要約）／変更なし／スキップ（理由つき）／危険権限の剥離を `BackupPreview` で返す。旧形式 v1 は保存されていない項目を比較しない |
+| `build_preview(backup_payload, current_payload, *, guild_id=None, bot_top_position=None, actor_top_position=None, default_role_id=None, schema_version=None, hidden_channel_ids=frozenset(), links=None)` | **復元プレビュー（ドライラン差分）の純粋関数**。同期・`discord` 非依存・I/O なし。作成／更新（何が変わるかの要約）／変更なし／スキップ（理由つき）／危険権限の剥離（新しく付く分だけ）を `BackupPreview` で返す。旧形式 v1 は保存されていない項目を比較しない |
 | `ensure_same_guild(payload, guild_id)` | payload の `guild.id` が別ギルドなら `PreviewGuildMismatch`（同一ギルド限定）。`id` が読めない・範囲外なら fail-closed。`get_snapshot()` / `delete_snapshot()` も範囲外の ID は `None` にする（SQLite の `OverflowError` を出さない） |
 | `permission_names_for_bits(bits)` / `DISPLAY_PERMISSION_BITS` | 権限ビットを表示用の権限名に直す（危険権限は `services/role_validation.PERMISSION_BITS` が唯一の出どころ） |
-| `PreviewItem` / `PreviewChange` / `PreviewSkip` / `StrippedPermission` / `BackupPreview` | 差分の結果。`BackupPreview.creates_of(kind)`・`unchanged_of(kind)`・`stripped_count`・`skip_counts()` を Embed 側が使う |
+| `PreviewItem` / `PreviewChange` / `PreviewSkip` / `StrippedPermission` / `BackupPreview` | 差分の結果。`BackupPreview.creates_of(kind)`・`unchanged_of(kind)`・`stripped_count`・`skip_counts()` を Embed 側が使う。`BackupPreview.plan` に復元の実行計画（`RestorePlan`）が入る |
+| `plan_digest(plan, current_payload=None)` | 復元プラン（と、その計算に使った今の構成）の SHA-256。`/backup restore` が「確認した差分」と「実行する内容」を比べる（構成が変わっていたら実行しない） |
+| `RestorePlan` / `RestoreRole` / `RestoreChannel` / `RestoreOverwrite` | 復元プラン。`build_preview()` がプレビューと同じ計算から作り、Cog の `apply_restore_plan()` がそのまま実行する。`current_id` が `None` なら作成、値が `None` の項目は「変更しない」。`links` を渡すとバックアップ上の ID を実際の ID に読み替える（冪等な再実行） |
+| `await get_restore_links(db, guild_id, backup_id)` | 復元で作った項目の対応 `{("role"|"channel", バックアップ上の ID): 実際の ID}` |
+| `await add_restore_link(db, guild_id, backup_id, *, kind, backup_target_id, live_id)` | 1 件の対応を保存（同じキーは上書き）。作成直後に 1 件ずつ呼び、途中で止まっても作り直さない。バックアップが既に消えているときは保存せず `BackupError`（呼び出し側が作成を取り消す） |
+| `await clear_restore_links(db, guild_id, backup_id)` | 対応をすべて消して件数を返す（`delete_snapshot()` も同じトランザクションで消す） |
 | `PREVIEW_KIND_ROLE` / `PREVIEW_KIND_CATEGORY` / `PREVIEW_KIND_CHANNEL`・`SKIP_*` | 種別とスキップ理由の定数（文言は `SKIP_REASON_LABELS`） |
 
 ## services/duration.py — 期間解析
@@ -561,8 +567,8 @@
 | 関数 | 説明 |
 | --- | --- |
 | `await get_settings(db, guild_id)` | 設定取得（未保存は既定値） |
-| `await toggle_enabled(db, guild_id)` | ON/OFF を保存時点の値から 1 回だけ反転して保存（同時操作でも失わない）。戻り値は `WelcomeSettings` |
-| `await update_settings(db, guild_id, *, audit, expect_auto_role_ids=None, expect_enabled=None, **fields)` | 部分更新（未知キー・長すぎる文・範囲外のロール ID は `ValueError`）。`auto_role_ids` が管理者/除外/隔離ロールと重なる場合も `ValueError`。`expect_auto_role_ids` / `expect_enabled` を渡すと、書き込みトランザクション内で読み直した値と一致するときだけ保存する（認可に使った状態が同時操作で変わっていたら `ValueError`。ロール ID は順序を無視して集合で比較） |
+| `await toggle_enabled(db, guild_id, *, allow_role_resume=True)` | ON/OFF を保存時点の値から 1 回だけ反転して保存（同時操作でも失わない）。戻り値は **`(updated_settings, was_enabled)`**（commit 後に読み直さず、トランザクション内の値から作る）。`allow_role_resume=False` で OFF→ON になる場合に自動付与ロールが残っていれば `ValueError`（呼び出し側が読んでから反転するまでの間に OFF になっても、ロール付与を再開できない）。`approved_auto_role_ids` を渡すと、その範囲のロールだけを確認済みとして扱い、確認後にロールが追加・差し替えられていたら `ValueError` |
+| `await update_settings(db, guild_id, *, audit, expect_auto_role_ids=None, expect_enabled=None, changes=None, **fields)` | 部分更新（未知キー・長すぎる文・範囲外のロール ID は `ValueError`）。`changes` を渡すと、**書き込みトランザクション内で確定した差分** `{キー: (変更前, 変更後)}` を埋める（正規化・同時更新後の値で判定）。`auto_role_ids` が管理者/除外/隔離ロールと重なる場合も `ValueError`。`expect_auto_role_ids` / `expect_enabled` を渡すと、書き込みトランザクション内で読み直した値と一致するときだけ保存する（認可に使った状態が同時操作で変わっていたら `ValueError`。ロール ID は順序を無視して集合で比較） |
 | `render(template, *, user, mention, server, count)` | プレースホルダー置換（未知の `{}` は残す） |
 | `validate_message` / `normalize_auto_roles` | 入力検証 |
 

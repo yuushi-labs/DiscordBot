@@ -17,6 +17,13 @@ Discord オブジェクトから dict を組み立てるのは Cog 側の責務�
   payload から導出して埋める（既存行は `kind='manual'` として扱う）。
 - 第 2 段階の「ドライラン差分表示」（`build_preview()`）は完全な純粋関数で、
   DB・Discord・ファイルへは読み書きとも一切触れない（SPEC 9.15 の 7）。
+- 第 3 段階の「安全モード復元」も同じ `build_preview()` が計算した **復元プラン**
+  （`BackupPreview.plan`）に従って実行する。プレビューと実行が同じ計算を共有するので、
+  「表示した差分」と「実際に変わる内容」がずれない（危険権限の剥離・階層スキップを含む）。
+  実行（Discord API の呼び出し）は Cog 側にあり、この層は「何をどう変えるか」だけを持つ。
+- 復元で新しく作ったロール・チャンネルは Discord 側の ID が変わるため、
+  `backup_restore_links`（ギルド・バックアップ・種別・バックアップ上の ID → 実際の ID）に
+  対応を残す。再実行ではこの対応で同じ項目を「既存」として扱い、二重作成しない（冪等）。
 """
 
 from __future__ import annotations
@@ -24,7 +31,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
@@ -354,7 +361,12 @@ async def _prune_old_autos(conn: Any, guild_id: int, rows: list[Any]) -> None:
     autos = [row for row in rows if _row_kind(row) == KIND_AUTO]
     remove_count = max(0, len(rows) + 1 - MAX_SLOTS)
     for row in list(reversed(autos))[:remove_count]:
-        await conn.execute("DELETE FROM backups WHERE id = ? AND guild_id = ?", (int(row["id"]), guild_id))
+        backup_id = int(row["id"])
+        # 消したバックアップの対応（リンク）は残さない（行が増え続けないように）。
+        await conn.execute(
+            "DELETE FROM backup_restore_links WHERE guild_id = ? AND backup_id = ?", (guild_id, backup_id)
+        )
+        await conn.execute("DELETE FROM backups WHERE id = ? AND guild_id = ?", (backup_id, guild_id))
 
 
 async def create_snapshot(
@@ -570,7 +582,11 @@ async def list_snapshots(db: Database, guild_id: int, *, limit: int = MAX_SLOTS,
 
 
 async def delete_snapshot(db: Database, guild_id: int, backup_id: int) -> Backup | None:
-    """指定 ID のスナップショットを削除して、削除した内容を返す（他ギルドは消さない）。"""
+    """指定 ID のスナップショットを削除して、削除した内容を返す（他ギルドは消さない）。
+
+    復元で作った項目の対応（`backup_restore_links`）も一緒に消す（バックアップがなくなれば
+    もう参照しないため、行を残さない）。
+    """
     wanted = _snowflake_id(backup_id)
     if wanted is None:
         return None
@@ -583,8 +599,115 @@ async def delete_snapshot(db: Database, guild_id: int, backup_id: int) -> Backup
         await cursor.close()
         if row is None:
             return None
+        await conn.execute("DELETE FROM backup_restore_links WHERE guild_id = ? AND backup_id = ?", (guild_id, wanted))
         await conn.execute("DELETE FROM backups WHERE guild_id = ? AND id = ?", (guild_id, wanted))
     return _row(row)
+
+
+# --------------------------------------------------------------------------- #
+# 復元で作った項目の対応（冪等な再実行のためのリンク）
+# --------------------------------------------------------------------------- #
+# 復元で新しく作ったロール・チャンネルは Discord 側の ID がバックアップと変わる。
+# 「どのバックアップのどの ID を、実際のどの ID として作ったか」を残しておき、
+# 再実行では同じ項目を「既存」として更新する（同じ名前で二重に作らない）。
+RESTORE_LINK_ROLE = "role"
+RESTORE_LINK_CHANNEL = "channel"
+RESTORE_LINK_KINDS = (RESTORE_LINK_ROLE, RESTORE_LINK_CHANNEL)
+
+
+def validate_link_kind(value: Any) -> str:
+    kind = str(value or "")
+    if kind not in RESTORE_LINK_KINDS:
+        raise ValueError("リンクの種別は role か channel を指定してください。")
+    return kind
+
+
+async def get_restore_links(db: Database, guild_id: int, backup_id: int) -> dict[tuple[str, int], int]:
+    """このバックアップの復元で作った項目の対応を返す（未作成のバックアップは空）。
+
+    ID が読めない行は無視する（壊れた行で復元を止めない。リンクがなければ「未作成」と
+    みなして作り直す側に倒れる）。
+    """
+    wanted = _snowflake_id(backup_id)
+    if wanted is None:
+        return {}
+    cursor = await db.conn.execute(
+        "SELECT kind, backup_target_id, live_id FROM backup_restore_links WHERE guild_id = ? AND backup_id = ?",
+        (guild_id, wanted),
+    )
+    rows = await cursor.fetchall()
+    await cursor.close()
+    links: dict[tuple[str, int], int] = {}
+    for row in rows:
+        kind = str(_get(row, "kind", ""))
+        target = _snowflake_id(_get(row, "backup_target_id"))
+        live = _snowflake_id(_get(row, "live_id"))
+        if kind in RESTORE_LINK_KINDS and target is not None and live is not None:
+            links[(kind, target)] = live
+    return links
+
+
+async def add_restore_link(
+    db: Database,
+    guild_id: int,
+    backup_id: int,
+    *,
+    kind: str,
+    backup_target_id: int,
+    live_id: int,
+) -> None:
+    """復元で作った 1 件の対応を保存する（同じキーは上書き）。
+
+    作成に成功した直後に 1 件ずつ呼ぶ。途中で止まっても、作った分の対応が残って
+    再実行で二重に作らないようにするため。
+    """
+    wanted_backup = _snowflake_id(backup_id)
+    wanted_target = _snowflake_id(backup_target_id)
+    wanted_live = _snowflake_id(live_id)
+    if wanted_backup is None or wanted_target is None or wanted_live is None:
+        raise ValueError("リンクの ID が不正です。")
+    kind = validate_link_kind(kind)
+    async with db.transaction() as conn:
+        # 回転・削除でバックアップが消えていたら保存しない（誰も読めない行を残さない）。
+        cursor = await conn.execute(
+            """
+            INSERT INTO backup_restore_links (guild_id, backup_id, kind, backup_target_id, live_id, created_at)
+            SELECT ?, ?, ?, ?, ?, ?
+            WHERE EXISTS (SELECT 1 FROM backups WHERE guild_id = ? AND id = ?)
+            ON CONFLICT(guild_id, backup_id, kind, backup_target_id) DO UPDATE SET
+                live_id = excluded.live_id,
+                created_at = excluded.created_at
+            """,
+            (
+                guild_id,
+                wanted_backup,
+                kind,
+                wanted_target,
+                wanted_live,
+                _iso(_now()),
+                guild_id,
+                wanted_backup,
+            ),
+        )
+        saved = int(cursor.rowcount or 0)
+        await cursor.close()
+        if saved == 0:
+            # 保存されなかった（バックアップが消えた）ことを呼び出し側に伝え、作成を取り消させる。
+            raise BackupError("バックアップが削除されたため、復元した項目の対応を記録できませんでした。")
+
+
+async def clear_restore_links(db: Database, guild_id: int, backup_id: int) -> int:
+    """このバックアップの対応をすべて消す（消した件数を返す）。"""
+    wanted = _snowflake_id(backup_id)
+    if wanted is None:
+        return 0
+    async with db.transaction() as conn:
+        cursor = await conn.execute(
+            "DELETE FROM backup_restore_links WHERE guild_id = ? AND backup_id = ?", (guild_id, wanted)
+        )
+        removed = int(cursor.rowcount or 0)
+        await cursor.close()
+    return removed
 
 
 async def count_snapshots(db: Database, guild_id: int) -> int:
@@ -792,6 +915,7 @@ SKIP_BOT_HIERARCHY = "bot_hierarchy"
 SKIP_ACTOR_HIERARCHY = "actor_hierarchy"
 SKIP_EVERYONE_ESCALATION = "everyone_escalation"
 SKIP_MEMBER_OVERWRITE = "member_overwrite"
+SKIP_MEMBER_VIEW_DENY = "member_view_deny"
 SKIP_TYPE_MISMATCH = "type_mismatch"
 SKIP_ROLE_UNAVAILABLE = "role_unavailable"
 SKIP_POSITION = "position_unreachable"
@@ -802,6 +926,7 @@ SKIP_REASON_LABELS = {
     SKIP_ACTOR_HIERARCHY: "実行者より上のロールのため変更しません",
     SKIP_EVERYONE_ESCALATION: "@everyone の権限を強める変更のため見送ります",
     SKIP_MEMBER_OVERWRITE: "メンバー個別の権限上書きは復元対象外です",
+    SKIP_MEMBER_VIEW_DENY: "メンバー個別の閲覧拒否を復元できないため作成しません（必要なら手動で作成してください）",
     SKIP_TYPE_MISMATCH: "チャンネルの種別が違うため復元しません",
     SKIP_ROLE_UNAVAILABLE: "復元されないロールの権限上書きは見送ります",
     SKIP_POSITION: "位置が Bot の最上位ロール以上になるため移動しません",
@@ -809,6 +934,16 @@ SKIP_REASON_LABELS = {
 
 EVERYONE_NAME = "@everyone"
 CHANNEL_TYPE_CATEGORY = "category"
+CHANNEL_TYPE_TEXT = "text"
+
+
+def channel_types_match(left: Any, right: Any) -> bool:
+    """チャンネル種別が実質同じか（メディアは discord.py 2.6 未満でフォーラムとして作る）。"""
+    if left == right:
+        return True
+    return {str(left), str(right)} == {"media", "forum"}
+
+
 # 実行者が閲覧できない（または判定できない）チャンネルは名前を伏せる。
 MASKED_CHANNEL_NAME = "非公開チャンネル"
 
@@ -826,6 +961,11 @@ PREVIEW_STRIP_NOTICE = "安全モード復元時は自動で剥離されます�
 PREVIEW_LEGACY_NOTICE = (
     "旧形式（v1）のバックアップは managed・チャンネルの詳細項目などが保存されていないため、"
     "それらの比較と剥離は行いません（比較できる項目だけを表示します）。"
+)
+# カテゴリの権限を変えると、そのカテゴリと同期している子チャンネルの見え方も変わる。
+CATEGORY_SYNC_NOTICE = (
+    "カテゴリの権限上書きを変更するため、そのカテゴリと同期しているチャンネル"
+    "（バックアップに無い、あとから作られたものを含む）の閲覧権限も変わる可能性があります。"
 )
 # 閲覧権限の無いチャンネルの名前を伏せたときの案内。
 PREVIEW_HIDDEN_NOTICE = (
@@ -895,6 +1035,8 @@ class BackupPreview:
     skips: list[PreviewSkip] = field(default_factory=list)
     stripped: list[StrippedPermission] = field(default_factory=list)
     notes: list[str] = field(default_factory=list)
+    # 安全モード復元の実行計画（`build_preview()` が同じ計算から組み立てる）。
+    plan: RestorePlan | None = None
 
     def creates_of(self, kind: str) -> list[PreviewItem]:
         return [item for item in self.creates if item.kind == kind]
@@ -915,6 +1057,117 @@ class BackupPreview:
         for skip in self.skips:
             counts[skip.reason] = counts.get(skip.reason, 0) + 1
         return counts
+
+
+@dataclass(frozen=True, slots=True)
+class RestoreRole:
+    """復元で作成・更新するロール 1 件（`current_id` が `None` なら作成）。
+
+    値は `build_preview()` が計算した**適用後の値**（危険権限を剥離済み）。
+    `None` の項目は「バックアップに保存されていない＝変更しない」を表す。
+    """
+
+    backup_id: int
+    current_id: int | None
+    name: str | None = None
+    permissions: int | None = None
+    color: int | None = None
+    hoist: bool | None = None
+    mentionable: bool | None = None
+    position: int | None = None
+
+    @property
+    def creates(self) -> bool:
+        return self.current_id is None
+
+
+@dataclass(frozen=True, slots=True)
+class RestoreOverwrite:
+    """復元で適用するチャンネル権限上書き 1 件（ロール向けだけ・適用後の値）。"""
+
+    role_id: int
+    allow: int
+    deny: int
+    # バックアップ上のロール ID（読み替え先が削除されていても作り直したロールを引くため）。
+    role_backup_id: int | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class RestoreChannel:
+    """復元で作成・更新するカテゴリ・チャンネル 1 件（`current_id` が `None` なら作成）。
+
+    `topic_known` / `category_known` は「バックアップにその項目が保存されていたか」。
+    `topic` を空にする・カテゴリから外す、といった「値を消す変更」を実行できるように、
+    値が `None` でも保存されていれば適用する（旧形式で未保存の項目には触れない）。
+    """
+
+    backup_id: int
+    current_id: int | None
+    kind: str
+    name: str = ""
+    category_id: int | None = None
+    # 親カテゴリのバックアップ上の ID（復元で新しく作ったカテゴリを引くため）。
+    category_backup_id: int | None = None
+    category_known: bool = False
+    position: int | None = None
+    topic: str | None = None
+    topic_known: bool = False
+    slowmode_delay: int | None = None
+    nsfw: bool | None = None
+    bitrate: int | None = None
+    user_limit: int | None = None
+    overwrites: tuple[RestoreOverwrite, ...] = ()
+
+    @property
+    def creates(self) -> bool:
+        return self.current_id is None
+
+
+@dataclass(slots=True)
+class RestorePlan:
+    """安全モード復元の実行計画（`build_preview()` と同じ計算から作る）。
+
+    実行順は ロール → カテゴリ → チャンネル → 権限上書き → 位置調整（SPEC 9.15）。
+    1 件でも失敗したら他を続け、再実行では `backup_restore_links` で作成済みの項目を
+    既存として扱う（同じものを作り直さない）。
+    """
+
+    guild_id: int
+    roles: list[RestoreRole] = field(default_factory=list)
+    categories: list[RestoreChannel] = field(default_factory=list)
+    channels: list[RestoreChannel] = field(default_factory=list)
+
+    @property
+    def is_empty(self) -> bool:
+        return not (self.roles or self.categories or self.channels)
+
+    @property
+    def role_creates(self) -> list[RestoreRole]:
+        return [item for item in self.roles if item.creates]
+
+    @property
+    def role_updates(self) -> list[RestoreRole]:
+        return [item for item in self.roles if not item.creates]
+
+    def channel_items(self) -> list[RestoreChannel]:
+        return [*self.categories, *self.channels]
+
+    @property
+    def channel_creates(self) -> list[RestoreChannel]:
+        return [item for item in self.channel_items() if item.creates]
+
+    @property
+    def channel_updates(self) -> list[RestoreChannel]:
+        return [item for item in self.channel_items() if not item.creates]
+
+    @property
+    def overwrite_count(self) -> int:
+        return sum(len(item.overwrites) for item in self.channel_items())
+
+    @property
+    def category_overwrite_updates(self) -> int:
+        """既存カテゴリの権限上書きを変える件数（同期している子チャンネルに影響しうる）。"""
+        return sum(1 for item in self.categories if item.overwrites and not item.creates)
 
 
 def _to_int(value: Any) -> int | None:
@@ -962,7 +1215,9 @@ def _normalize_role(raw: Any) -> dict[str, Any] | None:
     role_id = _to_int(raw.get("id"))
     if role_id is None:
         return None
-    item: dict[str, Any] = {"id": role_id}
+    # `origin_id` はバックアップ上の ID。復元で作った項目は実際の ID が変わるため、
+    # リンク（`backup_restore_links`）で `id` を読み替えても元の ID を失わないようにする。
+    item: dict[str, Any] = {"id": role_id, "origin_id": role_id}
     name = _to_text(raw.get("name"))
     if name is not None:
         item["name"] = name
@@ -1007,7 +1262,7 @@ def _normalize_channel(raw: Any) -> tuple[dict[str, Any] | None, bool]:
     channel_id = _to_int(raw.get("id"))
     if channel_id is None:
         return None, False
-    item: dict[str, Any] = {"id": channel_id}
+    item: dict[str, Any] = {"id": channel_id, "origin_id": channel_id}
     name = _to_text(raw.get("name"))
     if name is not None:
         item["name"] = name
@@ -1019,6 +1274,8 @@ def _normalize_channel(raw: Any) -> tuple[dict[str, Any] | None, bool]:
         item["topic"] = _to_text(raw.get("topic"))
     if "category_id" in raw:
         item["category_id"] = _to_int(raw.get("category_id"))
+        # 読み替えても失わないよう、バックアップ上の親カテゴリ ID を残す。
+        item["category_origin_id"] = item["category_id"]
     for key in _CHANNEL_INT_FIELDS:
         if key in raw:
             item[key] = _to_int(raw.get(key))
@@ -1070,6 +1327,50 @@ def _normalize_state(payload: Any) -> _State:
         legacy = True
 
     return _State(guild_id, roles, channels, legacy)
+
+
+def _remap_ids(state: _State, links: dict[tuple[str, int], int]) -> _State:
+    """バックアップ上の ID を、復元で作った実際の ID に読み替える（冪等のための対応表）。
+
+    `links` は `{("role" | "channel", バックアップ上の ID): 実際の ID}`。
+    読み替えても `origin_id` には元の ID を残す（作成した項目をリンクとして記録するため）。
+    """
+    if not links:
+        return state
+
+    def _channel_target(value: Any) -> Any:
+        number = _to_int(value)
+        return links.get(("channel", number), number) if number is not None else value
+
+    roles: list[dict[str, Any]] = []
+    for role in state.roles:
+        item = dict(role)
+        origin = _to_int(item.get("origin_id")) or int(item["id"])
+        item["id"] = links.get(("role", origin), origin)
+        roles.append(item)
+
+    channels: list[dict[str, Any]] = []
+    for channel in state.channels:
+        item = dict(channel)
+        origin = _to_int(item.get("origin_id")) or int(item["id"])
+        item["id"] = links.get(("channel", origin), origin)
+        if item.get("category_id") is not None:
+            item["category_id"] = _channel_target(item["category_id"])
+        overwrites = item.get("overwrites")
+        if isinstance(overwrites, dict):
+            remapped: dict[tuple[str, int], dict[str, int]] = {}
+            origins: dict[int, int] = {}
+            for (kind, target_id), values in overwrites.items():
+                new_id = links.get((kind, target_id), target_id) if kind == "role" else target_id
+                remapped[(kind, new_id)] = values
+                if kind == "role" and new_id != target_id:
+                    # 対応先が後から削除されても、元の ID から作り直したロールを引けるようにする。
+                    origins[new_id] = target_id
+            item["overwrites"] = remapped
+            if origins:
+                item["overwrite_origins"] = origins
+        channels.append(item)
+    return _State(state.guild_id, roles, channels, state.legacy)
 
 
 def _dangerous_mask() -> int:
@@ -1265,8 +1566,13 @@ class _OverwritePlan:
     restricted: list[str] = field(default_factory=list)
     # 復元されないロール（管理ロール・別ギルドなど）向けの上書きの件数。
     unavailable: int = 0
+    # 復元できずに落とす上書きのうち、メンバー個別の「閲覧拒否」の件数。
+    # これを落として新規作成すると、その人が見えてしまうため、作成自体を見送る（安全側）。
+    member_view_denies: int = 0
     # 実際に適用する内容（`("role", ID) -> {"allow": .., "deny": ..}`）。テストで検証できるように残す。
     effective: dict[tuple[str, int], dict[str, int]] = field(default_factory=dict)
+    # このうち、実際に追加・変更するもの（`(ロール ID, allow, deny)`）。復元の実行に使う。
+    apply: list[tuple[int, int, int, int]] = field(default_factory=list)  # (ロール ID, allow, deny, 元の ID)
 
 
 def _plan_overwrites(
@@ -1276,6 +1582,7 @@ def _plan_overwrites(
     role_names: dict[int, str],
     default_role_id: int | None = None,
     available_role_ids: set[int] | None = None,
+    origins: dict[int, int] | None = None,
 ) -> _OverwritePlan:
     """ロール向け上書きだけを対象に、追加・変更の件数と剥離する危険権限を求める。
 
@@ -1287,6 +1594,7 @@ def _plan_overwrites(
     - 危険権限は「現在その上書きで許可されていないもの」だけを剥離する（既存の許可は戻さない）。
     """
     plan = _OverwritePlan()
+    origins = origins or {}
     target = snapshot.get("overwrites")
     if not isinstance(target, dict):
         return plan
@@ -1296,8 +1604,11 @@ def _plan_overwrites(
     added = 0
     changed = 0
     for (target_type, target_id), values in target.items():
+        deny_bits = int(values.get("deny", 0))
         if target_type != "role":
             plan.out_of_scope += 1
+            if deny_bits & role_validation.VIEW_CHANNEL:
+                plan.member_view_denies += 1
             continue
         if available_role_ids is not None and target_id != default_role_id and target_id not in available_role_ids:
             plan.unavailable += 1
@@ -1316,17 +1627,21 @@ def _plan_overwrites(
                 # 追加されようとしている許可は落とし、解除しようとしている拒否は維持する。
                 allow &= ~widened_allow
                 deny |= lifted_deny
+        # 新しく許可される危険権限だけを剥離する（既存の許可はそのまま残す）。
         dangerous = allow & ~current_allow & DANGEROUS_PERMISSION_MASK
         if dangerous:
             names, _unknown = permission_names_for_bits(dangerous)
             plan.stripped.append((target_id, role_name, tuple(names)))
             allow &= ~dangerous
         plan.effective[("role", target_id)] = {"allow": allow, "deny": deny}
+        origin = origins.get(target_id, target_id)
         if existing is None:
             if allow or deny:
                 added += 1
+                plan.apply.append((target_id, allow, deny, origin))
         elif (allow, deny) != (current_allow, current_deny):
             changed += 1
+            plan.apply.append((target_id, allow, deny, origin))
     parts: list[str] = []
     if added:
         parts.append(f"追加 {added}")
@@ -1359,6 +1674,9 @@ class _PreviewBuilder:
         self.default_role_id = default_role_id
         self.hidden_channel_ids = set(hidden_channel_ids)
         self.preview = BackupPreview(guild_id=guild_id, schema_version=schema_version)
+        # プレビューと同じ計算で作る実行計画（表示と実際の変更をずらさない）。
+        self.plan = RestorePlan(guild_id=guild_id)
+        self.preview.plan = self.plan
         self.current_roles = {int(role["id"]): role for role in current.roles}
         self.current_channels = {int(channel["id"]): channel for channel in current.channels}
         # 権限上書きの表示に使う名前。今の名前を優先し、無ければバックアップの名前を使う。
@@ -1418,7 +1736,8 @@ class _PreviewBuilder:
                     )
                     continue
 
-            # 危険権限は「新しく付与される分」だけを剥離する（既にある分はそのまま）。
+            # 危険権限は「新しく付与される分」だけを剥離する。既存ロールが今もっている
+            # 危険権限は勝手に外さない（安全モードは非破壊。新規作成は current=0 なので全部剥離）。
             dangerous = 0
             if "permissions" in role:
                 dangerous = target_permissions & ~current_permissions & DANGEROUS_PERMISSION_MASK
@@ -1429,6 +1748,18 @@ class _PreviewBuilder:
 
             if current is None:
                 self.preview.creates.append(item)
+                self.plan.roles.append(
+                    RestoreRole(
+                        backup_id=int(role.get("origin_id", role_id)),
+                        current_id=None,
+                        name=role.get("name"),
+                        permissions=effective,
+                        color=_to_int(role.get("color")),
+                        hoist=_to_bool(role.get("hoist")),
+                        mentionable=_to_bool(role.get("mentionable")),
+                        position=_to_int(role.get("position")),
+                    )
+                )
                 continue
             changes, position_blocked = _role_changes(role, current, effective, bot_top_position=self.bot_top_position)
             if position_blocked:
@@ -1436,8 +1767,28 @@ class _PreviewBuilder:
                 self.preview.skips.append(PreviewSkip(item, SKIP_POSITION, position_blocked))
             if changes:
                 self.preview.updates.append(PreviewChange(item, tuple(changes)))
+                self.plan.roles.append(
+                    RestoreRole(
+                        backup_id=int(role.get("origin_id", role_id)),
+                        current_id=role_id,
+                        name=role.get("name") if "name" in role else None,
+                        permissions=effective if "permissions" in role else None,
+                        color=_to_int(role.get("color")) if "color" in role else None,
+                        hoist=_to_bool(role.get("hoist")) if "hoist" in role else None,
+                        mentionable=_to_bool(role.get("mentionable")) if "mentionable" in role else None,
+                        position=None if position_blocked else self._role_position_change(role, current),
+                    )
+                )
             elif position_blocked is None:
                 self.preview.unchanged.append(item)
+
+    @staticmethod
+    def _role_position_change(role: dict[str, Any], current: dict[str, Any]) -> int | None:
+        """位置を実際に変える必要があるときだけ目標位置を返す（同じなら None）。"""
+        target = _to_int(role.get("position"))
+        if target is None:
+            return None
+        return None if target == _to_int(current.get("position")) else target
 
     def _skip_by_hierarchy(self, item: PreviewItem, current: dict[str, Any], snapshot: dict[str, Any]) -> bool:
         """既存ロールが Bot・実行者の上部にあれば見送る（新規作成は Bot の下に作るので止めない）。"""
@@ -1464,34 +1815,51 @@ class _PreviewBuilder:
     def _add_channels(self, restorable_roles: set[int]) -> None:
         for channel in self.snapshot.channels:
             channel_id = int(channel["id"])
+            origin_id = int(channel.get("origin_id", channel_id))
             hidden = channel_id in self.hidden_channel_ids
             name = self._channel_name(channel)
             kind = PREVIEW_KIND_CATEGORY if channel.get("type") == CHANNEL_TYPE_CATEGORY else PREVIEW_KIND_CHANNEL
             item = PreviewItem(kind, channel_id, name)
             current = self.current_channels.get(channel_id)
 
-            if current is not None and "type" in channel and "type" in current and channel["type"] != current["type"]:
+            if (
+                current is not None
+                and "type" in channel
+                and "type" in current
+                and not channel_types_match(channel["type"], current["type"])
+            ):
                 self.preview.skips.append(
                     PreviewSkip(item, SKIP_TYPE_MISMATCH, f"{current['type']} → {channel['type']}")
                 )
                 continue
 
-            plan = _plan_overwrites(
+            ow_plan = _plan_overwrites(
                 channel,
                 current,
                 role_names=self.role_names,
                 default_role_id=self.default_role_id,
                 available_role_ids=restorable_roles,
             )
-            if plan.out_of_scope:
+            if current is None and ow_plan.member_view_denies:
+                # メンバー個別の「閲覧拒否」は復元できない。作るとその人が見えてしまうので、
+                # 新規作成そのものを見送る（オーナーが手動で作る）。
                 self.preview.skips.append(
-                    PreviewSkip(item, SKIP_MEMBER_OVERWRITE, f"メンバー個別の上書き {plan.out_of_scope} 件")
+                    PreviewSkip(
+                        item,
+                        SKIP_MEMBER_VIEW_DENY,
+                        f"メンバー個別の閲覧拒否 {ow_plan.member_view_denies} 件は復元できないため作成しません",
+                    )
                 )
-            if plan.unavailable:
+                continue
+            if ow_plan.out_of_scope:
                 self.preview.skips.append(
-                    PreviewSkip(item, SKIP_ROLE_UNAVAILABLE, f"復元されないロールの上書き {plan.unavailable} 件")
+                    PreviewSkip(item, SKIP_MEMBER_OVERWRITE, f"メンバー個別の上書き {ow_plan.out_of_scope} 件")
                 )
-            for role_id, role_name, permissions in plan.stripped:
+            if ow_plan.unavailable:
+                self.preview.skips.append(
+                    PreviewSkip(item, SKIP_ROLE_UNAVAILABLE, f"復元されないロールの上書き {ow_plan.unavailable} 件")
+                )
+            for role_id, role_name, permissions in ow_plan.stripped:
                 self.preview.stripped.append(
                     StrippedPermission(
                         "channel",
@@ -1505,31 +1873,76 @@ class _PreviewBuilder:
 
             # @everyone の権限を強めなかったことは、実際の変更が残るときだけ更新の要約に添える。
             # それだけが差分なら「変更なし」に数えず、スキップとして名前つきで出す。
-            if plan.restricted:
+            if ow_plan.restricted:
                 self.preview.skips.append(
                     PreviewSkip(
                         item,
                         SKIP_EVERYONE_ESCALATION,
-                        "強めない権限: " + " / ".join(plan.restricted),
+                        "強めない権限: " + " / ".join(ow_plan.restricted),
                     )
                 )
 
+            spec = self._channel_spec(channel, origin_id, channel_id, current, ow_plan)
             if current is None:
                 self.preview.creates.append(item)
+                self._add_channel_spec(spec)
                 continue
             changes = _channel_changes(
                 channel,
                 current,
                 names=self.channel_names,
-                overwrite_changes=plan.changes,
+                overwrite_changes=ow_plan.changes,
                 hidden=hidden,
             )
             if changes:
-                if plan.restricted:
-                    changes.append("@everyone の権限は強めません: " + " / ".join(plan.restricted))
+                if ow_plan.restricted:
+                    changes.append("@everyone の権限は強めません: " + " / ".join(ow_plan.restricted))
                 self.preview.updates.append(PreviewChange(item, tuple(changes)))
-            elif not plan.restricted:
+                self._add_channel_spec(spec)
+            elif not ow_plan.restricted:
                 self.preview.unchanged.append(item)
+
+    def _channel_spec(
+        self,
+        channel: dict[str, Any],
+        origin_id: int,
+        channel_id: int,
+        current: dict[str, Any] | None,
+        ow_plan: _OverwritePlan,
+    ) -> RestoreChannel:
+        """復元 1 件分の適用内容（作成は `current_id=None`）。位置は実際に変わる分だけ入れる。"""
+        position = _to_int(channel.get("position"))
+        if current is not None and position is not None and position == _to_int(current.get("position")):
+            position = None
+        return RestoreChannel(
+            backup_id=origin_id,
+            current_id=None if current is None else channel_id,
+            kind=str(channel.get("type") or CHANNEL_TYPE_TEXT),
+            name=str(channel.get("name") or f"channel-{origin_id}"),
+            category_id=_to_int(channel.get("category_id")),
+            category_backup_id=_to_int(channel.get("category_origin_id")),
+            category_known="category_id" in channel,
+            position=position,
+            topic=_to_text(channel.get("topic")),
+            topic_known="topic" in channel,
+            slowmode_delay=_to_int(channel.get("slowmode_delay")),
+            nsfw=_to_bool(channel.get("nsfw")),
+            bitrate=_to_int(channel.get("bitrate")),
+            user_limit=_to_int(channel.get("user_limit")),
+            overwrites=tuple(
+                RestoreOverwrite(role_id, allow, deny, role_backup_id=origin)
+                for role_id, allow, deny, origin in ow_plan.apply
+            ),
+        )
+
+    def _add_channel_spec(self, spec: RestoreChannel) -> None:
+        """カテゴリは先に、それ以外はチャンネルとして実行計画に入れる（実行順は Cog 側）。"""
+        if spec.kind == CHANNEL_TYPE_CATEGORY:
+            self.plan.categories.append(spec)
+            if not spec.creates and spec.overwrites and CATEGORY_SYNC_NOTICE not in self.preview.notes:
+                self.preview.notes.append(CATEGORY_SYNC_NOTICE)
+        else:
+            self.plan.channels.append(spec)
 
 
 def _snowflake_id(value: Any) -> int | None:
@@ -1587,12 +2000,15 @@ def build_preview(
     default_role_id: int | None = None,
     schema_version: int | None = None,
     hidden_channel_ids: frozenset[int] | set[int] = frozenset(),
+    links: dict[tuple[str, int], int] | None = None,
 ) -> BackupPreview:
-    """安全モード復元の差分を計算する（純粋関数・同期・I/O なし）。
+    """安全モード復元の差分と実行計画を計算する（純粋関数・同期・I/O なし）。
 
     - `backup_payload` は `/backup create` が保存した payload（旧形式 v1 も可）。
     - `current_payload` は `cogs.ui.snapshot_payload(guild)` と同じ形の今の構成。
     - `hidden_channel_ids` は実行者が閲覧できないチャンネル（名前を伏せる）。
+    - `links` は復元で作った項目の対応（`backup_restore_links`）。渡すとバックアップ上の ID を
+      実際の ID に読み替え、前回作成済みの項目を「既存」として扱う（再実行で二重に作らない）。
     - サーバーにも DB にも何も書き込まない（迷ったら何もしない側に倒す）。
     """
     snapshot_state = _normalize_state(backup_payload)
@@ -1600,6 +2016,8 @@ def build_preview(
     target_guild = guild_id or current_state.guild_id or snapshot_state.guild_id or 0
     if target_guild:
         ensure_same_guild(backup_payload, target_guild)
+    # 読み替えはバックアップ側だけ。今の構成は実際の ID のまま持っている。
+    snapshot_state = _remap_ids(snapshot_state, links or {})
     default_id = default_role_id
     if default_id is None:
         default_id = target_guild or None
@@ -1619,3 +2037,25 @@ def build_preview(
         hidden_channel_ids=frozenset(hidden_channel_ids),
     )
     return builder.build()
+
+
+def plan_digest(plan: RestorePlan, current_payload: dict[str, Any] | None = None) -> str:
+    """復元プランの内容を表す SHA-256（確認した差分と実行する内容が同じか確かめる）。
+
+    `/backup restore` はプレビューを見せたあとに Modal で ID を入力させるまでに時間が空く。
+    その間にサーバーの構成が変わると、見せた差分と実行内容がずれるため、確認したときの
+    プランの指紋を `view_states` に保存し、実行直前に作り直したプランと比べる。
+
+    `current_payload`（プレビューに使った今の構成）も混ぜる。実行は「今の値を目標値で置き換える」
+    ため、プランが同じでも、今の値が変われば「消える権限」など実際の結果が変わるため。
+    """
+    # 今の構成のうち、計画が使う部分（ロール・チャンネル）だけを正規化して混ぜる。
+    # ギルド名など計画に使わない値や、配列の並び順では変わらせない（無関係な変更で確認を捨てない）。
+    current_digest: str | None = None
+    if isinstance(current_payload, dict):
+        current_digest = payload_hash(
+            {"roles": current_payload.get("roles"), "channels": current_payload.get("channels")}
+        )
+    data: dict[str, Any] = {"plan": asdict(plan), "current": current_digest}
+    text = json.dumps(data, ensure_ascii=False, sort_keys=True, default=str)
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()

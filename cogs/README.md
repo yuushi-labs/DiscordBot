@@ -2,7 +2,7 @@
 
 **このリポジトリの Cogs 構成をひと目で分かるようにするカタログです。**
 
-> 第 1 弾（コア土台・オーナー Cog・`/setup`・管理・荒らし対策）、第 2 弾（ページ制 `/help`・ロールパネル・ウェルカム・チケット・投票・リマインダー・タグ・AFK・抽選・便利ツール・情報統計）、第 3 弾（人気 Bot の口コミを踏まえた UX 改良と Web ダッシュボード）、第 9 弾（レベル・XP `levels`）・第 10 弾（スティッキーメッセージ `sticky`）・第 11 弾の第 1 段階（サーバー構成バックアップ `backup`）・バックアップ第 2 段階（ドライラン差分表示）・第 11 弾の第 2 段階（不正 Bot 追加・外部 Bot/Webhook 監視 `bot_guard`）・第 13 弾（スターボード `starboard`）に合わせて更新済み。`cogs/` を変更したら、**同一コミット / PR 内で**このファイルを更新してください（[`../AGENTS.md`](../AGENTS.md) 第 2 章・厳守）。
+> 第 1 弾（コア土台・オーナー Cog・`/setup`・管理・荒らし対策）、第 2 弾（ページ制 `/help`・ロールパネル・ウェルカム・チケット・投票・リマインダー・タグ・AFK・抽選・便利ツール・情報統計）、第 3 弾（人気 Bot の口コミを踏まえた UX 改良と Web ダッシュボード）、第 9 弾（レベル・XP `levels`）・第 10 弾（スティッキーメッセージ `sticky`）・第 11 弾の第 1 段階（サーバー構成バックアップ `backup`）・バックアップ第 2 段階（ドライラン差分表示）・バックアップ第 3 段階（安全モード復元）・第 11 弾の第 2 段階（不正 Bot 追加・外部 Bot/Webhook 監視 `bot_guard`）・第 13 弾（スターボード `starboard`）に合わせて更新済み。`cogs/` を変更したら、**同一コミット / PR 内で**このファイルを更新してください（[`../AGENTS.md`](../AGENTS.md) 第 2 章・厳守）。
 
 ## 目的
 
@@ -26,13 +26,13 @@
 | `cogs/ui.py` | 共通 UI ヘルパー（Embed ビルダー・権限チェック・理由の保存/表示・返信の共通化） | なし | なし | Cog ではない共通モジュール。Embed の色分け・切り詰め・`moderator_only` / `ensure_moderator` / `ensure_action`（操作別権限）/ `ensure_setup_operator` / `store_reason` / `display_reason` / `personal_reply`（ギルド設定 `ephemeral_public_commands` が ON ならスラッシュ実行の返信を実行者だけに表示）/ `ephemeral_public_enabled` / `private_log_channel_problem`（`@everyone` が閲覧できる公開チャンネルをログ送信先として拒否する共通判定）を提供。付与可否の `role_assign_problem` は、ロール全体の危険権限に加えて **チャンネル権限の上書き**（`channel_overwrite_entries` / `role_channel_overwrite_problem`。非公開チャンネルの `view_channel`・チャンネル内の危険権限）も検出する。`guild_validation_snapshot` にはチャンネルごとの `private` を含め、Web のログチャンネル検証に使う |
 | `cogs/owner.py` | オーナー専用: Cog のロード / アンロード / リロード・同期・再起動・自己更新 | `/cog list` `/cog load` `/cog unload` `/cog reload` `/sync` `/restart` `/update`（`@commands.is_owner()`） | なし | 依存: discord.py の extension API・`services/update`。`/restart` `/update` は Web（8080）を閉じてから `main.restart_process()` で再起動。`/update` は `git pull` 後に `.env.example` に増えた項目だけを `.env` へ追記（既存値は不変・画面とログにはキー名だけ） |
 | `cogs/help.py` | ジャンル別ページ制ヘルプ（Button＋Select で切り替え、ジャンル内もページ分割）＋キーワード検索＋権限バッジ＋見る人の権限による絞り込み | `/help [genre] [query]` | あり（前へ / 目次 / 次へ Button・ジャンル Select） | 既定 `help` は `help_command=None` で無効化済み。表示はロード中のコマンドから自動生成。各コマンドに `👑 オーナー` / `🛡️ 管理者` / `👤 全員` のバッジを付ける |
-| `cogs/setup.py` | `/setup` 日本語ウィザード（Step 1〜5・Step 5 は AI モデレーション）と完了ダッシュボード（一般コマンドの表示切替を含む） | `/setup` | あり（ウィザード各ステップ・ダッシュボード・数値詳細 Modal） | 依存: `services/guild_settings`・`services/setup_sessions`・`services/backup`。ダッシュボードの「一般コマンドの表示を切り替え」で `ephemeral_public_commands` を ON/OFF。隔離ロールを残したままドライランを OFF にする保存は管理者（Administrator）限定で、保存時に隔離ロールを再検証（`_dry_run_disable_problem`・`_apply_draft` の `actor_is_admin`） |
+| `cogs/setup.py` | `/setup` 日本語ウィザード（Step 1〜5・Step 5 は AI モデレーション）と完了ダッシュボード（一般コマンドの表示切替・レベル機能の ON/OFF・ウェルカム設定を含む） | `/setup` | あり（ウィザード各ステップ・ダッシュボード・ウェルカム設定・数値詳細 Modal） | 依存: `services/guild_settings`・`services/setup_sessions`・`services/backup`・`services/levels`・`services/welcome`・`services/logging`（変更の監査記録）・`services/heat`（数値詳細 Modal の入力上限を保存層と共有）。ダッシュボードの「一般コマンドの表示を切り替え」で `ephemeral_public_commands` を ON/OFF、「レベル ON/OFF」でレベル機能を切替（`/levels toggle` と同じく管理者限定・レベル Cog と同じロックで保存）、「ウェルカム設定」で ON/OFF・通知先・文面を編集（`/welcome` と同じ設定・`manage_guild`）。隔離ロールを残したままドライランを OFF にする保存は管理者（Administrator）限定で、保存時に隔離ロールを再検証（`_dry_run_disable_problem`・`_apply_draft` の `actor_is_admin`） |
 | `cogs/admin.py` | 管理: モデレーション・履歴・監査ログ・AI モデレーションの状態/切替 | `/warn` `/timeout` `/kick` `/ban` `/unban` `/purge` `/slowmode` `/lock` `/unlock` `/history` `/ai` | あり（BAN / Kick / purge / lock の確認 Button・理由 Modal） | 依存: `services/moderation`・`services/view_state`・`services/ai_moderation`。`/ai` は状態と当サイクルの使用額を表示し、`on` / `off` / `dryrun_on` / `dryrun_off` は管理者（Administrator）のみ |
-| `cogs/backup.py` | サーバー構成バックアップ: スナップショットの作成・一覧・詳細・削除・復元プレビュー（ドライラン差分）と定期自動保存（最大3枠・既定OFF） | `.!backup`（引数なし＝create）`/backup create` `list` `show` `preview` `diff` `delete` `auto status` `auto on` `auto off` `auto interval` | あり（削除の確認 Button） | 依存: `services/backup`・`services/view_state`・`services/logging`（作成・削除・設定変更・自動保存の監査記録）。作成・一覧・詳細・プレビュー・定期設定は `manage_guild`、削除は**サーバーオーナー限定**（実行直前の再確認＋確認 Button）。1 時間ごとの `tasks.loop` で期限到来ギルドだけ自動保存。手動は自動で消さず、3 枠が手動で埋まれば見送り（理由を設定状態・監査記録に残す）。`preview`/`diff` は `services/backup.build_preview()` の純粋計算だけで、サーバーにも DB にも書き込まない |
-| `cogs/logging.py` | 詳細監査ログ: ギルドごとの明示 opt-in（既定 OFF）で、削除・編集・参加/退出・処罰・構成変更・Bot 設定変更を非公開ログチャンネルへ記録 | `.!logging`（引数なし）`/logging status` `enable` `disable` `channel` `content` `retention` `exclude` `include` `test`（すべて `administrator`） | なし | 依存: `services/logging`。ログ送信先は `@everyone` が閲覧できるチャンネルを拒否し、送信直前にも再確認（公開なら送らず警告）。本文は既定 OFF。1 時間ごとに保持期限のクリーンアップ |
-| `cogs/levels.py` | レベル・XP: メッセージで XP を貯めてレベルアップ。ランキング（`/rank` `/leaderboard`）とレベルに応じた報酬ロール | `.!levels`（引数なし）`/levels status` `enable` `disable` `cooldown` `xprange` `exclude` `include` `notify` `reward` `reward_add` `reward_remove` `addxp` `setxp` `reset`（すべて `administrator`）／`/rank [member]` `/leaderboard [page]`（全員） | あり（XP リセットの確認 Button） | 依存: `services/levels`・`services/role_validation`・`services/view_state`・`services/logging`（報酬スキップの監査記録）。ギルドごとの opt-in（既定 OFF）。メッセージごとに DB へ書かず、20 秒ごとと `cog_unload()` でまとめて書き込む。報酬ロールは付与のたびに危険権限・Bot 階層・`managed`/`@everyone`・予約ロールを再検証 |
-| `cogs/sticky.py` | スティッキーメッセージ: チャンネルの下部に残る固定メッセージ。新着のたびにデバウンスと再投稿間隔の下限を守って貼り直す | `.!sticky`（引数なし）`/sticky status` `enable` `disable` `set` `remove` `list` `interval` `pause` `resume`（すべて `administrator`） | あり（削除の確認 Button） | 依存: `services/sticky`・`services/view_state`・`services/logging`（管理操作の監査記録）。ギルドごとの opt-in（既定 OFF）。チャンネルごとのロックとタスクで二重投稿を防ぎ、貼り直した ID を DB に永続化。チャンネル削除・権限喪失時は自動で停止（理由を記録）。送信はすべて `AllowedMentions.none()` |
-| `cogs/starboard.py` | スターボード: リアクション（既定 ⭐）を集めたメッセージを、指定した転載先チャンネルへ Embed で紹介する | `.!starboard`（引数なし）`/starboard status` `enable` `disable` `channel` `threshold` `emoji` `allow` `disallow` `list`（すべて `administrator`） | なし（確認ボタンを使わない） | 依存: `services/starboard`・`services/logging`（設定・管理操作の監査記録）。ギルドごとの opt-in（既定 OFF）。転載対象は明示許可制で、許可の設定時・リアクション受信時・転載の実行直前に公開（`@everyone` が閲覧可能）かつ非 NSFW かを検証。自己スターと Bot は数えず、転載は 1 メッセージ 1 件（メッセージ単位ロック＋DB の確保 → 記録）。送信はすべて `AllowedMentions.none()` |
+| `cogs/backup.py` | サーバー構成バックアップ: スナップショットの作成・一覧・詳細・削除・復元プレビュー（ドライラン差分）と定期自動保存（最大3枠・既定OFF） | `.!backup`（引数なし＝create）`/backup create` `list` `show` `preview` `diff` `delete` `auto status` `auto toggle` `auto interval` | あり（削除の確認 Button） | 依存: `services/backup`・`services/view_state`・`services/logging`（作成・削除・設定変更・自動保存の監査記録）。作成・一覧・詳細・プレビュー・定期設定は `manage_guild`、削除は**サーバーオーナー限定**（実行直前の再確認＋確認 Button）。1 時間ごとの `tasks.loop` で期限到来ギルドだけ自動保存。手動は自動で消さず、3 枠が手動で埋まれば見送り（理由を設定状態・監査記録に残す）。`preview`/`diff` は `services/backup.build_preview()` の純粋計算だけで、サーバーにも DB にも書き込まない |
+| `cogs/logging.py` | 詳細監査ログ: ギルドごとの明示 opt-in（既定 OFF）で、削除・編集・参加/退出・処罰・構成変更・Bot 設定変更を非公開ログチャンネルへ記録 | `.!logging`（引数なし）`/logging status` `toggle` `channel` `content` `retention` `exclude` `include` `test`（すべて `administrator`） | なし | 依存: `services/logging`。ログ送信先は `@everyone` が閲覧できるチャンネルを拒否し、送信直前にも再確認（公開なら送らず警告）。本文は既定 OFF。1 時間ごとに保持期限のクリーンアップ |
+| `cogs/levels.py` | レベル・XP: メッセージで XP を貯めてレベルアップ。ランキング（`/rank` `/leaderboard`）とレベルに応じた報酬ロール | `.!levels`（引数なし）`/levels status` `toggle` `cooldown` `xprange` `channel` `notify` `reward`（`type:list|add|remove`）`addxp` `setxp` `reset`（すべて `administrator`）／`/rank [member]` `/leaderboard [page]`（全員） | あり（XP リセットの確認 Button） | 依存: `services/levels`・`services/role_validation`・`services/view_state`・`services/logging`（報酬スキップの監査記録）。ギルドごとの opt-in（既定 OFF）。メッセージごとに DB へ書かず、20 秒ごとと `cog_unload()` でまとめて書き込む。報酬ロールは付与のたびに危険権限・Bot 階層・`managed`/`@everyone`・予約ロールを再検証 |
+| `cogs/sticky.py` | スティッキーメッセージ: チャンネルの下部に残る固定メッセージ。新着のたびにデバウンスと再投稿間隔の下限を守って貼り直す | `.!sticky`（引数なし）`/sticky status` `toggle` `set` `remove` `list` `interval` `pause` `resume`（すべて `administrator`） | あり（削除の確認 Button） | 依存: `services/sticky`・`services/view_state`・`services/logging`（管理操作の監査記録）。ギルドごとの opt-in（既定 OFF）。チャンネルごとのロックとタスクで二重投稿を防ぎ、貼り直した ID を DB に永続化。チャンネル削除・権限喪失時は自動で停止（理由を記録）。送信はすべて `AllowedMentions.none()` |
+| `cogs/starboard.py` | スターボード: リアクション（既定 ⭐）を集めたメッセージを、指定した転載先チャンネルへ Embed で紹介する | `.!starboard`（引数なし）`/starboard status` `toggle` `channel` `threshold` `emoji` `allow` `disallow` `list`（すべて `administrator`） | なし（確認ボタンを使わない） | 依存: `services/starboard`・`services/logging`（設定・管理操作の監査記録）。ギルドごとの opt-in（既定 OFF）。転載対象は明示許可制で、許可の設定時・リアクション受信時・転載の実行直前に公開（`@everyone` が閲覧可能）かつ非 NSFW かを検証。自己スターと Bot は数えず、転載は 1 メッセージ 1 件（メッセージ単位ロック＋DB の確保 → 記録）。送信はすべて `AllowedMentions.none()` |
 | `cogs/antiraid.py` | 荒らし対策: Heat 式アンチスパム（ソルト対策・分散スパム）・JoinGate・`/panic`・Anti-Nuke・不正な Bot 追加/外部 Bot・Webhook 監視 | `/panic on` `/panic off` `/antiraid status` `/antibot` | あり（検知ログの誤検知解除 Button・緊急ロックダウン確認/解除パネル） | 依存: `services/heat`・`antispam`・`raid`・`antinuke`・`bot_guard`・`detections`・`lockdown`・`slowmode`・`view_state`・`punishment_notice`。処罰時は対象へ理由付き DM。隔離ロールの付与直前にも危険権限・チャンネル上書き・Bot 階層を再検証し、不適合ならタイムアウトで代用。不正な Bot 追加は監査ログの対象 ID 一致（今回の参加時刻以降）で実行者を特定し、オーナー・管理者（`administrator` / `manage_guild`）・管理者/Mod ロール・除外ロールだけを正規として通す。許可外の Bot 本体は実行者を特定できなくても停止し、実行者へのタイムアウト・ロール剥離は特定できたときだけ行う |
 | `cogs/rolepanel.py` | ロールパネル: セレクトでロールを付け外しするパネルと設定管理 | `/rolepanel` `/rolepanel create` `/rolepanel add` `/rolepanel remove` `/rolepanel edit` `/rolepanel delete` `/rolepanel repost` `/rolepanel list` | あり（ロール選択セレクト・表示更新 Button・所持ロール確認 Button） | 依存: `services/rolepanel`。パネルごとの専用ID（Embed 左下）で操作し、`panel_id` はオートコンプリート対応。複数選択は選んだ全ロールを一括処理。階層不足は「Bot のロールを上へ」と具体的に案内。付与の直前に管理者/除外/隔離ロール・危険権限・チャンネル権限の上書き（非公開チャンネル閲覧など）を再検証して配らない。`create` のロール省略時は実行者限定の `RoleSelect`、確定時に全ロールを再検証 |
 | `cogs/welcome.py` | 入室・退室メッセージ（Embed タイトル・カラー）と自動ロール | `/welcome` `/welcome setup` `/welcome status` | あり（プレビュー・テスト送信・ON/OFF Button） | 依存: `services/welcome`。ライブプレビューとロール階層の警告つき。参加時の付与直前に管理者/除外/隔離ロール・危険権限・チャンネル権限の上書きを再検証して配らない |
@@ -46,6 +46,12 @@
 | `cogs/info.py` | 情報・統計（ユーザー・サーバー・アバター・応答速度・Web ダッシュボードの案内） | `/userinfo` `/serverinfo` `/avatar` `/ping` `/dashboard` | なし（`/dashboard` のリンクボタンはその場限りの View） | 依存: `services/info`・`services/moderation`（間接）・`config.settings.derive_dashboard_url` |
 
 - すべてのユーザー向けコマンドはハイブリッド（`/`・`.!`・`@Bot`）で実装している。プレフィックスは **`.!` の 2 文字**。
+- **プレフィックス専用の互換コマンド（スラッシュには出ない）**: 機能の ON/OFF を `toggle` に統合したため、次の旧コマンドは `with_app_command=False` のプレフィックス限定で残している。`/help` はこれらを一覧・使い方に出さない（スラッシュに同期されないため）。
+  - `.!levels enable` / `.!levels disable` / `.!levels exclude` / `.!levels include` / `.!levels reward_add` / `.!levels reward_remove`
+  - `.!logging enable` / `.!logging disable`
+  - `.!sticky enable` / `.!sticky disable`
+  - `.!starboard enable` / `.!starboard disable`
+  - `.!backup auto on` / `.!backup auto off`
 - `cogs/` には DB 操作・判定ロジックを書かず、`services/` の関数を呼ぶだけにしている。
 
 ---
@@ -114,7 +120,7 @@
 
 - **機能概要**: 1 つの Embed を編集して Step 1〜5（Step 5 は任意の AI モデレーション）→ 完了ダッシュボードへ進む日本語ウィザード。進行状態は `message.id` をキーに `setup_sessions` へ保存し、再起動後も続きから再開できる。2 回目以降はダッシュボードを直接表示する。
 - **ロード方法**: 常時ロード。`cog_load()` で全 View を `bot.add_view()` に登録する。
-- **依存**: `services/guild_settings`・`services/setup_sessions`・`services/backup`・`services/tuning`。
+- **依存**: `services/guild_settings`・`services/setup_sessions`・`services/backup`・`services/tuning`・`services/heat`（数値詳細 Modal の入力上限）。
 
 ### コマンド
 
@@ -160,11 +166,20 @@
 | `setup:dashboard:quarantine` | Button | `message.id` → `setup_sessions` | 隔離ロール変更（Step 4 を再表示） |
 | `setup:dashboard:ai` | Button | `message.id` → `setup_sessions` | AI 設定変更（Step 5 を再表示） |
 | `setup:dashboard:ephemeral` | Button | なし（都度 `guild_settings` を読む） | 一般コマンドの返信を実行した人だけに表示する設定を ON/OFF |
+| `setup:dashboard:levels` | Button | なし（都度 `level_config` を読む） | レベル機能の ON/OFF（`/levels toggle` と同じく**管理者限定**。レベル Cog のロック・キャッシュ・OFF 時のバッファ破棄を通し、変更前後を返す） |
+| `setup:dashboard:welcome` | Button | なし（都度 `welcome_settings` を読む） | ウェルカム設定画面（`WelcomeSetupView`）を開く |
+| `setup:welcome:toggle` | Button | なし（都度 `welcome_settings` を読む） | ウェルカムの ON/OFF（応答に「OFF → ON」の形で変更前後）。自動付与ロールがある状態で再開するには `manage_roles` と対象ロールより上の階層が必要 |
+| `setup:welcome:channel` | ChannelSelect | なし | ウェルカムの通知チャンネルを設定（テキスト限定・Bot の閲覧/送信/埋め込みリンク権限を確認） |
+| `setup:welcome:message` | Button | なし | 文面編集 Modal（`setup:welcome:modal`）を開く |
+| `setup:welcome:modal` | Modal（**固定 custom_id なし**・インスタンスごとに一意・300 秒で失効） | なし | 入室・退室メッセージの文面。変更した項目だけを保存し、`services/welcome` の検証を通す |
+| `setup:welcome:back` | Button | なし | ダッシュボードへ戻る |
 | `setup:dashboard:restart` | Button | `message.id` → `setup_sessions` | 最初からやり直す |
 | `setup:numbers:modal` | Modal（永続ではない） | なし | Heat 配点・減衰・しきい値の上書き |
 
 - ウィザード／ダッシュボードの Button・Select は押下のたびに `ensure_setup_operator` で権限を検証する。全体設定（ロール・ログチャンネル・しきい値・バックアップ）を変えるため、**`manage_guild`（または管理者）だけ**が操作できる（設定済みの Mod ロールだけでは操作できない）。
-- ロール選択は、参照用（管理者/Mod・除外）は `@everyone`・`managed`・実行者より上のロールを拒否し（危険権限は許可）、隔離ロール（実際に付与する）は Bot の階層・`managed`・危険権限も検証する。予約ロールと自動付与・パネルロールの重なり、および隔離ロールと管理者/Mod・除外の兼用は保存時に拒否する。未変更の項目は保存を止めない。
+- ダッシュボードの **レベル ON/OFF** は各機能側の権限線に合わせて **`administrator`** を要求する（`/levels toggle` と同じ）。ウェルカム設定は `/welcome setup` と同じ `manage_guild`。どちらの変更も、詳細監査ログが ON のギルドでは `settings_update` に変更前後を記録する（レベルはレベル Cog の `apply_enabled_change()` 経由）。
+- **ウェルカムを ON に戻すときの権限**: 自動付与ロールが設定されている場合は、参加者へロールを配るため「ロールの管理」権限（`manage_roles`）と、対象ロールより上の階層（`role_assign_problem()`）も要求する（`/welcome` の ON/OFF Button も同じ。可否は反転トランザクション内でも再確認する）。ロールが未設定なら `manage_guild` だけで再開できる。OFF にする操作はこの制限を受けない。
+- ロール選択は、参照用（管理者/Mod・除外）は `@everyone`・`managed`・実行者より上のロールを拒否し（危険権限は許可）、隔離ロール（実際に付与する）は Bot の階層・`managed`・危険権限も検証する。予約ロール（管理者/Mod・除外・隔離）と自動付与・パネルロールの重なり、および隔離ロールと管理者/Mod・除外の兼用は保存時に拒否する。未変更の項目は保存を止めない。
 - **ログチャンネルは非公開限定**: Step 2 の選択・`#mod-log` 自動再利用・保存（Bot と Web）のすべてで、`@everyone` が閲覧できる（または権限を確認できない）チャンネルを拒否する。判定は `cogs/ui.py` の `private_log_channel_problem()`（監査ログ・チケットと共通）。チケットの会話ログや処罰の記録が公開されないようにするためで、公開のままの `#mod-log` は再利用しない（2026-12-12・Manus レビュー `[高]` 対応）。
 - ダッシュボードから項目を開いた場合は「編集モード」になり、「次へ」でその項目だけを保存してダッシュボードへ戻る（下書きの未変更値で他の項目を上書きしない）。
 - 数値詳細 Modal は個数・有限性・非負・しきい値の昇順を検証し、不正値なら保存せず既存設定を維持する。
@@ -233,8 +248,8 @@
 | --- | --- | --- | --- | --- |
 | `.!logging`（引数なし） | ハイブリッド（引数なしは `.!` のみ。スラッシュは `status` を使う） | `administrator` | 設定と保存件数を表示 | なし |
 | `/logging status` | ハイブリッド | `administrator` | 設定・保存中の記録数・直近の警告を表示 | なし |
-| `/logging enable` | ハイブリッド | `administrator` | 監査ログを ON（送信先未設定・公開チャンネルは拒否） | なし |
-| `/logging disable` | ハイブリッド | `administrator` | 監査ログを OFF（記録と送信を停止） | なし |
+| `/logging toggle [state]` | ハイブリッド | `administrator` | 監査ログの ON/OFF を切替（`state` 省略で反転。ON は送信先未設定・公開チャンネルを拒否）。応答は「OFF → ON」の形で変更前後を明記 | `state`（任意） |
+| `.!logging enable` / `.!logging disable` | プレフィックスのみ（互換用。`with_app_command=False`） | `administrator` | 旧コマンドの後方互換。同じ処理を `state:on` / `state:off` として実行 | なし |
 | `/logging channel` | ハイブリッド | `administrator` | ログ送信先を設定（非公開のテキストチャンネルのみ） | `channel`（必須） |
 | `/logging content` | ハイブリッド | `administrator` | 削除・編集された本文を記録するか（既定 `False`） | `enabled`（必須・bool） |
 | `/logging retention` | ハイブリッド | `administrator` | 保持日数（1〜30 日） | `days`（必須） |
@@ -271,16 +286,15 @@
 | `/leaderboard` | ハイブリッド | 全員 | 上位 10 人のランキング（ページ切替） | `page`（任意・既定 1） |
 | `.!levels`（引数なし） | ハイブリッド（引数なしは `.!` のみ。スラッシュは `status` を使う） | `administrator` | 現在の設定を表示 | なし |
 | `/levels status` | ハイブリッド | `administrator` | 設定・記録人数・報酬ロール数を表示 | なし |
-| `/levels enable` | ハイブリッド | `administrator` | レベル機能を ON（XP の記録を開始） | なし |
-| `/levels disable` | ハイブリッド | `administrator` | レベル機能を OFF（未確定の XP は破棄） | なし |
+| `/levels toggle [state]` | ハイブリッド | `administrator` | レベル機能の ON/OFF を切替（`state` 省略で反転。OFF は未確定 XP を破棄）。応答は「OFF → ON」の形で変更前後を明記 | `state`（任意） |
+| `.!levels enable` / `.!levels disable` | プレフィックスのみ（互換用。`with_app_command=False`） | `administrator` | 旧コマンドの後方互換。同じ処理を `state:on` / `state:off` として実行 | なし |
 | `/levels cooldown` | ハイブリッド | `administrator` | XP を加算する間隔（5〜3600 秒） | `seconds`（必須） |
 | `/levels xprange` | ハイブリッド | `administrator` | 1 メッセージあたりの XP 範囲（1〜100） | `minimum` `maximum`（必須） |
-| `/levels exclude` | ハイブリッド | `administrator` | XP を加算しないチャンネルを追加 | `channel`（必須） |
-| `/levels include` | ハイブリッド | `administrator` | 除外を解除して対象に戻す | `channel`（必須） |
+| `/levels channel` | ハイブリッド | `administrator` | 除外チャンネルのトグル（未除外なら除外に追加、除外中なら対象に戻す）。応答に現在の除外状態を表示 | `channel`（必須） |
+| `.!levels exclude` / `.!levels include` | プレフィックスのみ（互換用。`with_app_command=False`） | `administrator` | 旧コマンドの後方互換（追加のみ・解除のみ） | `channel`（必須） |
 | `/levels notify` | ハイブリッド | `administrator` | レベルアップの通知先を設定（省略で通知 OFF） | `channel`（任意） |
-| `/levels reward` | ハイブリッド | `administrator` | 報酬ロールの一覧を表示 | なし |
-| `/levels reward_add` | ハイブリッド | `administrator` | レベルに報酬ロールを設定（登録時に再検証） | `level` `role`（必須） |
-| `/levels reward_remove` | ハイブリッド | `administrator` | レベルの報酬ロールを削除 | `level`（必須） |
+| `/levels reward` | ハイブリッド | `administrator` | 報酬ロールの一覧（`type:list`・省略時）／追加（`type:add`）／削除（`type:remove`）を 1 コマンドに統合 | `type`（任意・既定 list）, `level`（add/remove で必須）, `role`（add で必須） |
+| `.!levels reward_add` / `.!levels reward_remove` | プレフィックスのみ（互換用。`with_app_command=False`） | `administrator` | 旧コマンドの後方互換（`type:add` / `type:remove` と同じ） | `level` `role`（必須） |
 | `/levels addxp` | ハイブリッド | `administrator` | XP を加算・減算（レベルが上がれば報酬も付与） | `member` `amount`（必須） |
 | `/levels setxp` | ハイブリッド | `administrator` | XP を指定値に置き換え | `member` `amount`（必須） |
 | `/levels reset` | ハイブリッド | `administrator` | 確認 Button 付きで XP をリセット（全体 or 1 人） | `member`（任意） |
@@ -314,8 +328,8 @@
 | --- | --- | --- | --- | --- |
 | `.!sticky`（引数なし） | ハイブリッド（引数なしは `.!` のみ。スラッシュは `status` を使う） | `administrator` | 現在の設定を表示 | なし |
 | `/sticky status` | ハイブリッド | `administrator` | 状態・デバウンス・再投稿間隔・登録数を表示 | なし |
-| `/sticky enable` | ハイブリッド | `administrator` | 機能を ON（登録済みの固定メッセージを貼り直す） | なし |
-| `/sticky disable` | ハイブリッド | `administrator` | 機能を OFF（保留中の予約を取り消す。貼ってあるメッセージは残す） | なし |
+| `/sticky toggle [state]` | ハイブリッド | `administrator` | ON/OFF を切替（`state` 省略で反転。ON は登録済みを貼り直し、OFF は進行中を待って予約取消）。応答は「OFF → ON」の形で変更前後を明記 | `state`（任意） |
+| `.!sticky enable` / `.!sticky disable` | プレフィックスのみ（互換用。`with_app_command=False`） | `administrator` | 旧コマンドの後方互換 | なし |
 | `/sticky set` | ハイブリッド | `administrator` | チャンネルに固定メッセージを登録・更新（ON ならすぐ貼る） | `text`（必須）`channel`（任意） |
 | `/sticky remove` | ハイブリッド | `administrator` | 確認 Button 付きで登録と貼ってあるメッセージを削除 | `channel`（任意） |
 | `/sticky list` | ハイブリッド | `administrator` | 登録済みの一覧（本文プレビュー・状態・投稿回数・最終投稿） | なし |
@@ -345,9 +359,9 @@
 
 ## cogs/backup.py — サーバー構成バックアップ
 
-- **機能概要**: サーバーのチャンネル・ロール・権限のスナップショットを最大 3 枠で保存し、一覧・詳細・削除・復元プレビュー（ドライラン差分）と、ギルドごとの定期自動保存（既定 OFF）を行う。スナップショットの組み立ては `cogs/ui.snapshot_payload()`。対象外はメッセージ履歴・メンバーのロール付与・BAN・招待・Webhook・絵文字。
-- **ロード方法**: 常時ロード。`cog_load()` で削除確認 View を `bot.add_view()` に登録し、`on_ready` で 1 時間ごとの自動保存チェック（`tasks.loop`）を開始する（起動前のテストでは開始しない）。
-- **依存**: `services/backup`・`services/view_state`・`services/logging`（作成・削除・設定変更・自動保存の監査記録）・`services/timeutil`（`services/backup` 経由）。判定・DB 操作・枠の管理・期限判定は `services/backup.py` にあり、Cog は Embed・コマンド・確認 View だけを持つ。
+- **機能概要**: サーバーのチャンネル・ロール・権限のスナップショットを最大 3 枠で保存し、一覧・詳細・削除・復元プレビュー（ドライラン差分）・**安全モード復元（`/backup restore`）** と、ギルドごとの定期自動保存（既定 OFF）を行う。スナップショットの組み立ては `cogs/ui.snapshot_payload()`。対象外はメッセージ履歴・メンバーのロール付与・BAN・招待・Webhook・絵文字。
+- **ロード方法**: 常時ロード。`cog_load()` で削除確認 View と復元確認 View を `bot.add_view()` に登録し、`on_ready` で 1 時間ごとの自動保存チェック（`tasks.loop`）を開始する（起動前のテストでは開始しない）。
+- **依存**: `services/backup`（判定・DB 操作・枠の管理・期限判定・**復元プラン**）・`services/view_state`（削除・復元の確認状態）・`services/logging`（作成・削除・設定変更・自動保存・復元の監査記録）・`services/timeutil`（`services/backup` 経由）。Cog は Embed・コマンド・確認 View・Modal と、復元プランを Discord API に適用する実行部（`apply_restore_plan()`）を持つ。
 
 ### コマンド
 
@@ -358,9 +372,11 @@
 | `/backup list` | ハイブリッド | `manage_guild` | 保存済みの一覧（ID・種別・件数・サイズ・作成日時・作成者）。旧バージョンで 3 件を超える場合はページ送り（1 ページ 10 件） | `page`（任意） |
 | `/backup show` | ハイブリッド | `manage_guild` | 1 件の詳細（種別・作成者・ロール/チャンネル数・種別内訳・サイズ・ハッシュ・ロール名） | `backup_id`（必須） |
 | `/backup preview`（別名 `/backup diff`） | ハイブリッド | `manage_guild` | 安全モードで復元したときの差分（作成・更新・変更なし・スキップ・危険権限の剥離）を表示。**サーバーにも DB にも書き込まない** | `backup_id`（必須） |
+| `/backup restore` | ハイブリッド | **サーバーオーナー限定**（`guild_owner_only("復元")`） | 安全モードで復元。プレビュー → 確認 Button（オーナー本人・10 分で失効）→ **ID 入力の Modal** → 実行直前にオーナー・同一ギルド・二重実行ロックを再検証。既存のロール・チャンネルは削除せず、不足分の作成・ID 一致分の更新・危険権限の剥離だけを行う | `backup_id`（必須） |
 | `/backup delete` | ハイブリッド | **サーバーオーナー限定**（`guild_owner_only`） | 確認 Button 付きで削除（実行直前に `guild.owner_id` を再確認） | `backup_id`（必須） |
 | `/backup auto status` | ハイブリッド | `manage_guild` | 自動保存の状態・間隔・次回予定・前回の見送り理由・枠 | なし |
-| `/backup auto on` / `off` | ハイブリッド | `manage_guild` | 定期自動保存の ON / OFF（保存済みのバックアップは残る） | なし |
+| `/backup auto toggle [state]` | ハイブリッド | `manage_guild` | 定期自動保存の ON/OFF を切替（`state` 省略で反転）。応答・監査記録は「OFF → ON」の形で変更前後を明記 | `state`（任意） |
+| `.!backup auto on` / `.!backup auto off` | プレフィックスのみ（互換用。`with_app_command=False`） | `manage_guild` | 旧コマンドの後方互換 | なし |
 | `/backup auto interval` | ハイブリッド | `manage_guild` | 間隔を 6〜720 時間で変更 | `hours`（必須） |
 
 
@@ -370,6 +386,8 @@
 | --- | --- | --- | --- |
 | `backup:delete:confirm` | Button | `message.id` → `view_states`（kind `backup_delete`） | バックアップを削除（状態を `pending` → `executing` に原子的に遷移させて二重実行を防ぐ。ギルドとオーナーを再確認） |
 | `backup:delete:cancel` | Button | `message.id` → `view_states` | 削除を中止する |
+| `backup:restore:confirm` | Button | `message.id` → `view_states`（kind `backup_restore`） | ID 入力の Modal（`backup:restore:id`）を開く。押した人の `guild.owner_id` を毎回検証する |
+| `backup:restore:cancel` | Button | `message.id` → `view_states` | 復元を中止する（サーバーは変更しない） |
 
 ### 備考
 
@@ -379,6 +397,9 @@
 - **監査**: 監査ログが ON なら `backup_create` / `backup_delete` / `backup_settings_update` / `backup_auto_saved` / `backup_auto_skipped` を記録する。管理ログチャンネルへの通知は `@everyone` が閲覧できない非公開チャンネルのときだけ送る。
 - **返信の見え方**: 一覧・詳細・設定・プレビューは共通の `personal_reply` を通し、ギルド設定で「一般コマンドの返信を実行した人だけに表示」が ON ならスラッシュ実行では実行者だけに表示する。
 - **ドライラン差分（`/backup preview` / `/backup diff`）**: 計算は `services/backup.build_preview()` だけ（`discord`・DB を使わない同期の純粋関数）。作成・更新（何が変わるかの要約つき）・変更なし・スキップ（`managed`・Bot と実行者の階層・`@everyone` の権限強化（チャンネル上書きは許可を落として拒否を維持）・復元されないロール向けの上書き・メンバー個別上書き・種別違い）・危険権限の剥離（ロールとチャンネル上書きの `allow` 側の新規付与分）を、件数と名前で Embed に出す。チャンネルの `topic` は本文を出さず「未設定 → 設定 / 設定 → 未設定 / 変更」とだけ表示し、権限ビット列・生 JSON など秘密値になりうる値は出さない。**実行者が閲覧できないチャンネルは名前を「非公開チャンネル」と伏せる**（`_hidden_channel_ids`。判定できないときも伏せる）。Embed は 1024 文字/25 フィールド/6000 文字に収め、切り詰めたときは「…ほか N 件」とフッターで必ず伝える。他ギルドの ID は `get_snapshot()` と payload の `guild.id` で拒否し、範囲外の ID は SQLite に渡さず「見つかりません」を返す。
+
+- **安全モード復元（`/backup restore`）**: 確認した差分と実行内容を一致させるため、確認時点の復元プランの指紋を保存し、実行直前に作り直したプランと比べる（違えば実行しない）。実行中は `view_state.mark_active()` で中断扱いを防ぐ。プランの指紋は、その計算に使った今の構成も含めて比べる（構成が変われば実行しない）。対応（リンク）を記録できなかったときは作ったばかりの項目を取り消す。 実行内容は `services/backup.build_preview()` が返す復元プラン（`BackupPreview.plan`）にそのまま従うため、`/backup preview` の表示と実際に変わる内容がずれることはない。サーバーオーナーだけが実行でき（`manage_guild`・`administrator` でも不可）、確認 Button → **バックアップ ID の手入力 Modal** → 実行直前の再検証（オーナー移譲・同一ギルド・確認の期限）を経る。ギルドごとの `asyncio.Lock` で二重復元を防ぐ。実行順は ロール → カテゴリ → チャンネル → 権限上書き → 位置調整で、既存のロール・チャンネルは削除せず、不足分の作成と ID 一致分の更新だけを行う（バックアップに無い既存の上書きは残す）。各項目の適用時に Bot の `manage_roles`・`manage_channels` と対象ロールの現在の階層・`managed` をその場で確認する。`managed`・Bot/実行者より上のロール・`@everyone` の権限強化・メンバー個別上書きはスキップし、危険権限（`DANGEROUS_ROLE_PERMISSIONS`）は**バックアップで新しく付く分だけ**をロールとチャンネル上書きの `allow` 側から剥離して名前つきで報告する（既存が持っている分は外さない。新規作成は全部剥離）。1 件失敗しても他を続行し、結果（作成・更新・上書き・位置調整・失敗・スキップ・剥離）を Embed・監査記録（`backup_restore`）に残す。作成した項目は `backup_restore_links` に対応を残すため、再実行では同じものを作り直さず、失敗した分から続きを復元できる（対応先が消えている壊れたリンクは無視して作り直し、対応を記録できなかった作成は取り消す）。`/backup preview` もこの対応を読み替えて表示する。
+- **復元の権限上書き**: 新規作成するチャンネルは、作成と同じリクエストで権限上書きを付ける（作った直後に公開される瞬間を作らない）。既存チャンネルへの上書きは作成・更新のあとに `set_permissions()` で 1 件ずつ適用し、バックアップに無い上書きは削除しない。
 
 ## cogs/starboard.py — スターボード
 
@@ -392,8 +413,8 @@
 | --- | --- | --- | --- | --- |
 | `.!starboard`（引数なし） | ハイブリッド（引数なしは `.!` のみ。スラッシュは `status` を使う） | `administrator` | 現在の設定を表示 | なし |
 | `/starboard status` | ハイブリッド | `administrator` | 状態・転載先・絵文字・しきい値・転載対象数・転載済み件数を表示 | なし |
-| `/starboard enable` | ハイブリッド | `administrator` | スターボードを ON（転載先の設定と Bot の送信権限が必要） | なし |
-| `/starboard disable` | ハイブリッド | `administrator` | OFF（リアクションを数えるのを止める。転載済みは残す） | なし |
+| `/starboard toggle [state]` | ハイブリッド | `administrator` | ON/OFF を切替（`state` 省略で反転。ON は転載先と Bot の送信権限を必須確認）。応答は「OFF → ON」の形で変更前後を明記 | `state`（任意） |
+| `.!starboard enable` / `.!starboard disable` | プレフィックスのみ（互換用。`with_app_command=False`） | `administrator` | 旧コマンドの後方互換 | なし |
 | `/starboard channel` | ハイブリッド | `administrator` | 転載先チャンネルを設定（転載対象からは自動で外す） | `channel`（任意） |
 | `/starboard threshold` | ハイブリッド | `administrator` | 転載に必要なスター数（1〜25・既定 3） | `count`（必須） |
 | `/starboard emoji` | ハイブリッド | `administrator` | 数えるリアクションの絵文字（既定 `⭐`・カスタム絵文字も可） | `emoji`（必須） |

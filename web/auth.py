@@ -105,8 +105,12 @@ def load_session_id(value: str | None, secret: str) -> str | None:
     _, session_id, signature = parts
     if not session_id or not signature:
         return None
-    expected = _b64encode(hmac.new(secret.encode("utf-8"), session_id.encode("ascii"), hashlib.sha256).digest())
-    if not hmac.compare_digest(expected, signature):
+    # 正規の session_id は ASCII なので utf-8 でも同じバイト列になる。
+    # 壊れた Cookie の非 ASCII を ascii 変換で例外にしないためにも utf-8 で計算する。
+    expected = _b64encode(hmac.new(secret.encode("utf-8"), session_id.encode("utf-8"), hashlib.sha256).digest())
+    # 署名側は Cookie の文字列そのままなので、非 ASCII を含むと str 同士の
+    # compare_digest が TypeError になる。state_is_valid と同じく bytes で比較する。
+    if not hmac.compare_digest(expected.encode("utf-8"), signature.encode("utf-8")):
         return None
     return session_id
 
