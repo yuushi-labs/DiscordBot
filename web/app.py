@@ -1395,6 +1395,7 @@ def create_app(
                 },
                 # 表示・認可に使った自動付与ロールが、書き込みまでに変わっていないか確認する。
                 expect_auto_role_ids=list(current.auto_role_ids),
+                expect_enabled=current.enabled,
                 **fields,
             )
         except ValueError as error:
@@ -1762,6 +1763,7 @@ def create_app(
                 },
                 # 表示・認可に使った自動付与ロールが、書き込みまでに変わっていないか確認する。
                 expect_auto_role_ids=list(current.auto_role_ids),
+                expect_enabled=current.enabled,
                 **fields,
             )
         except ValueError as error:

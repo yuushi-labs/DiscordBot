@@ -678,8 +678,25 @@ def test_welcome_update_rejects_a_concurrent_auto_role_change(tmp_path):
             with pytest.raises(ValueError):
                 await welcome_service.update_settings(database, GOOD_GUILD, enabled=True, expect_auto_role_ids=[])
             assert (await welcome_service.get_settings(database, GOOD_GUILD)).enabled is False
+            # ロールが同じでも、有効状態が変わっていたら保存しない（止めた自動付与を再開させない）。
+            await welcome_service.update_settings(database, GOOD_GUILD, enabled=True)
+            with pytest.raises(ValueError):
+                await welcome_service.update_settings(
+                    database,
+                    GOOD_GUILD,
+                    enabled=False,
+                    expect_auto_role_ids=[1],
+                    expect_enabled=False,
+                )
+            assert (await welcome_service.get_settings(database, GOOD_GUILD)).enabled is True
             # 変わっていなければ保存できる。
-            await welcome_service.update_settings(database, GOOD_GUILD, enabled=True, expect_auto_role_ids=[1])
+            await welcome_service.update_settings(
+                database,
+                GOOD_GUILD,
+                enabled=False,
+                expect_auto_role_ids=[1],
+                expect_enabled=True,
+            )
         finally:
             await database.close()
 
