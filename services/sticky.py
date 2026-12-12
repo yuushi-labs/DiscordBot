@@ -281,19 +281,24 @@ def _row_to_sticky(row: Any) -> StickyMessage:
 
 
 async def get_config(db: Database, guild_id: int) -> StickyConfig:
-    """設定を返す。未保存なら OFF の既定値を返し、DB には書き込まない。"""
-    cursor = await db.conn.execute("SELECT * FROM sticky_config WHERE guild_id = ?", (guild_id,))
-    row = await cursor.fetchone()
-    await cursor.close()
+    """設定を返す。未保存なら OFF の既定値を返し、DB には書き込まない。
+
+    貼り直しの判断に使うため `db.read()` で読む（未 commit の値を見ない）。
+    """
+    async with db.read() as conn:
+        cursor = await conn.execute("SELECT * FROM sticky_config WHERE guild_id = ?", (guild_id,))
+        row = await cursor.fetchone()
+        await cursor.close()
     if row is None:
         return StickyConfig(guild_id=guild_id)
     return _row_to_config(row)
 
 
 async def has_config(db: Database, guild_id: int) -> bool:
-    cursor = await db.conn.execute("SELECT 1 FROM sticky_config WHERE guild_id = ?", (guild_id,))
-    row = await cursor.fetchone()
-    await cursor.close()
+    async with db.read() as conn:
+        cursor = await conn.execute("SELECT 1 FROM sticky_config WHERE guild_id = ?", (guild_id,))
+        row = await cursor.fetchone()
+        await cursor.close()
     return row is not None
 
 
@@ -697,11 +702,13 @@ async def adopt_message(
 
 async def pending_channels(db: Database) -> list[tuple[int, int]]:
     """「送信中」の印が残っている（＝送信の途中で止まった）ギルドとチャンネルを返す。"""
-    cursor = await db.conn.execute(
-        "SELECT guild_id, channel_id FROM sticky_messages WHERE pending_since IS NOT NULL ORDER BY guild_id, channel_id"
-    )
-    rows = await cursor.fetchall()
-    await cursor.close()
+    async with db.read() as conn:
+        cursor = await conn.execute(
+            "SELECT guild_id, channel_id FROM sticky_messages WHERE pending_since IS NOT NULL"
+            " ORDER BY guild_id, channel_id"
+        )
+        rows = await cursor.fetchall()
+        await cursor.close()
     return [(int(row["guild_id"]), int(row["channel_id"])) for row in rows]
 
 

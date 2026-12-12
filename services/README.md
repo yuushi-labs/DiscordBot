@@ -21,7 +21,12 @@
 - 1 ファイル = 1 機能領域。名前は扱う機能が分かるものにする。
 - DB 接続は [`services/database.py`](database.py) の `Database` に集約し、接続時に `PRAGMA journal_mode=WAL;`・`PRAGMA busy_timeout=5000;`・`PRAGMA foreign_keys=ON;` を設定する（SPEC 第 2 章）。
 - DB アクセスは `aiosqlite` で非同期に行い、Discord のイベントループをブロックしない。
-- **書き込みは必ず `db.transaction()`（または `db.write()`）を通す。** 接続は全サービスで 1 本を共有するため、モジュールごとの `asyncio.Lock` では `BEGIN` / `commit()` / `rollback()` を排他できない（別サービスの `commit()` が進行中の書き込みを確定し、`BEGIN` が `OperationalError` になる）。読み取りは `db.conn` を直接使ってよい。
+- **書き込みは必ず `db.transaction()`（または `db.write()`）を通す。** 接続は全サービスで 1 本を共有するため、モジュールごとの `asyncio.Lock` では `BEGIN` / `commit()` / `rollback()` を排他できない（別サービスの `commit()` が進行中の書き込みを確定し、`BEGIN` が `OperationalError` になる）。
+- **判断に使う読み取りは `db.read()` を通す。** 接続は 1 本のため、`db.conn` を直接使う `SELECT` は別コルーチンがまだ commit していない（あとで rollback され得る）書き込みを見てしまう。処罰・認可・送信先・自動保存などの判断に使う値は `async with db.read() as conn:` で書き込みと排他して読む。表示専用の集計・一覧は `db.conn` を直接使ってよいが、判断に使うことが分かった時点で `read()` へ移す（2026-12-12 の Manus レビュー `[中]` 対応）。
+  - `db.read()` に移した判断用 getter: `guild_settings.get_settings` / `has_settings`、`logging.get_config` / `has_config`、`welcome.get_settings`、`levels.get_config` / `has_config` / `pending_reward_guilds`、`sticky.get_config` / `has_config` / `pending_channels`、`backup.get_config` / `due_guilds`、`role_conflicts.current_role_groups`、`detections.get`、`slowmode.get` / `due`、`setup_sessions.get`、`tickets.get_panel` / `get_open_by_user` / `get_latest_by_user` / `get_by_channel`、`sessions.get`、`giveaway.get`、`polls.get`、`view_state.get`、`rolepanel.get_panel` / `get_panel_by_short_id`、`lockdown.get_active`、`reminders.list_active`。
+  - 棚卸しの結果 `db.conn` を直接読んでいるままの関数は次のとおり。いずれも**表示・一覧・候補列挙**で、状態を変える判断は `transaction()` 内の条件付き UPDATE で行う（読んだ値が古くても二重実行にならない）。**メッセージごとのホットパス**（`heat.get_heat`・`levels.get_user`・`afk.get_afk`・`bot_guard.has_message_event` など）は、書き込みトランザクションの後ろに並ぶと返信が遅れるため、意図的に直接読むままにしている（値はスコア計算・表示に使い、書き込みは条件付き UPDATE）。
+  - `db.read()` は書き込みロックを取るため、**書き込みトランザクション中は待つ**（未コミット値を読まない代償）。トランザクションは短く保ち、長くかかる `backup_to()`（`VACUUM INTO`）は独立した接続で実行して共有ロックを占有しない。
+  - `db.read()` はトランザクションを開いた本人のタスクならその接続を返し（ロックを取り直さない）、トランザクション中の**子タスク**からは `RuntimeError` にする（親の commit を待って止まらないため）。
 - **トランザクション内で他のサービス関数や `db.write()` を呼ばない。** `transaction()` は接続単位のロックを取るため、ブロック内で書き込み系サービス（例: `backup.create_snapshot()`）を呼ぶと同じロックを再取得しようとして停止する。ブロック内は取得した `conn` で SQL を実行し、他のサービスはブロックの外で呼ぶ。
 - 日時は `datetime.now(UTC)` の ISO 8601 文字列で保存する（`datetime.utcnow()` は使わない）。
 - 公開関数には型ヒントを付け、戻り値は Discord 側で扱いやすい `dataclass` / `dict` にする。discord.py のオブジェクトを引数・戻り値にしない。
@@ -32,7 +37,7 @@
 
 | ファイルパス | 機能概要 | 主に扱うテーブル | 利用元（Cog / Web） | 備考 |
 | --- | --- | --- | --- | --- |
-| `services/database.py` | SQLite 接続・PRAGMA・マイグレーション・トランザクション・`VACUUM INTO` バックアップ | 全テーブル / `schema_version` | 全 Cog / Web | 接続の唯一の入口（スキーマ v21） |
+| `services/database.py` | SQLite 接続・PRAGMA・マイグレーション・トランザクション・`VACUUM INTO` バックアップ | 全テーブル / `schema_version` | 全 Cog / Web | 接続の唯一の入口（スキーマ v21）。`backup_to()` は独立した接続で実行し、共有の書き込みロックを長時間占有しない |
 | `services/update.py` | 自己更新（`git pull --ff-only` の実行と結果分類、`requirements*.txt` 変更時の `pip install`、`.env.example` に増えた項目の `.env` への自動追記） | なし | `cogs/owner.py`（`/update`）・`main.py`（起動時の `sync_env_at_startup()`） | Discord 非依存。失敗理由を日本語に分類し、成功時だけ再起動する。`.env` は既存の値を変えず、差分が無ければ書き換えない |
 | `services/bot_bridge.py` | Bot → Web の読み取り専用スナップショット（ギルド名・チャンネル・ロール・レイテンシ・稼働時間）。`discord` 非依存 | なし（メモリ） | `main.py` / `web/` | 同一プロセスで動く Web が Bot のライブ状態を参照するためのブリッジ |
 | `services/command_stats.py` | コマンド実行の日別集計（成功 / 失敗） | `command_stats` | `main.py` / `web/` | 統計画面の「よく使うコマンド」の元データ |
@@ -40,7 +45,7 @@
 | `services/dashboard.py` | Web からの設定変更監査ログの記録・一覧 | `dashboard_audit_logs` | `web/` | 誰がいつ何を変えたかを残す |
 | `services/sessions.py` | Web ダッシュボードのサーバーサイドセッション（保存・取得・削除・期限切れ掃除・署名鍵の解決） | `web_sessions` / `app_meta` | `web/` | Cookie には短い `session_id` だけ。`SESSION_SECRET` 未設定時は DB に保存した鍵で再起動後も維持 |
 | `services/tuning.py` | 第 1 弾の暫定数値（Heat 配点・しきい値・プリセット倍率・レイド/Anti-Nuke 閾値など）を 1 か所に集約 | なし | 全サービス | **暫定値**。SPEC 第 11 章 #1 の決定後にここだけ直す |
-| `services/guild_settings.py` | ギルド設定（プリセット・ドライラン・ログ CH・管理者/Mod ロール・除外ロール・隔離ロール・数値上書き・一般コマンドの ephemeral 表示・不正 Bot/Webhook 監視） | `guild_settings` | `cogs/setup.py` / `cogs/admin.py` / `cogs/antiraid.py` / `cogs/ui.py` / Web | `get_settings` は未保存なら既定値を返す（書き込まない）。`ephemeral_public_commands`（既定 `False`）。隔離ロールを残したままドライランを OFF にする保存は、`dry_run_disable_authorized`（実行者の管理者確認）が無いと拒否し、書き込みトランザクション内の最新状態で隔離ロールを再検証する |
+| `services/guild_settings.py` | ギルド設定（プリセット・ドライラン・ログ CH・管理者/Mod ロール・除外ロール・隔離ロール・数値上書き・一般コマンドの ephemeral 表示・不正 Bot/Webhook 監視） | `guild_settings` | `cogs/setup.py` / `cogs/admin.py` / `cogs/antiraid.py` / `cogs/ui.py` / Web | `get_settings` は未保存なら既定値を返す（書き込まない）。`ephemeral_public_commands`（既定 `False`）。隔離ロールを残したままドライランを OFF にする保存は、`dry_run_disable_authorized`（実行者の管理者確認）が無いと拒否し、書き込みトランザクション内の最新状態で隔離ロールを再検証する。ログチャンネルは、検証した基準（`log_channel_checked_against`）と書き込みトランザクション内の最新値が違えば保存しない（後から直された値を古い値で戻さない） |
 | `services/ai_moderation.py` | Jev AI（TypeSafe System One）による悪質度の補助判定。本文の正規化・マスク・圧縮、応答の厳格検証、サイクル（毎月 17 日 00:00 UTC）ごとの予算を仮予約→実精算、ギルド別レート制限・同時実行上限・サーキットブレーカー・短期キャッシュ、既定 OFF のデバッグ出力（点数／本文の 2 段階） | `ai_usage_cycles` / `ai_reservations` / `ai_detections` | `cogs/antiraid.py`（`on_message`）/ `cogs/admin.py`（`/ai`）/ `web/` | API キー未設定・ギルド未 opt-in なら何もしない。仮予約は条件付き UPDATE で二重精算を防ぎ、起動時に未精算を回収。処罰の実行可否は Cog 側の独立ルール（AI 単独の Kick/BAN なし）。デバッグ出力はローカルの標準出力だけに出し、Discord・Web には流さない |
 | `services/logging.py` | 詳細監査ログの設定（ギルド単位の opt-in 既定 OFF・送信先・除外チャンネル・本文記録・保持日数）と、イベントの保存・保持期限のクリーンアップ。監査ログの実行者特定は厳密一致のみ | `audit_log_config` / `audit_log_events` | `cogs/logging.py` / `cogs/levels.py`（報酬スキップの記録） / Web（予定） | 保存可否・本文の扱い・保持日数は書き込みトランザクション内の最新設定で判断。本文は `record_content` が ON のときだけ保存。記録時に同じトランザクションで期限切れを削除 |
 | `services/levels.py` | レベル・XP の設定（opt-in 既定 OFF・クールダウン・除外 CH・通知・XP 範囲）、XP とレベルの計算、加算バッファと一括フラッシュ、ランキング、報酬ロール（XP リセット時は付与待ち報酬も捨てる） | `level_config` / `level_users` / `level_rewards` | `cogs/levels.py` / Web（予定） | Discord 非依存。メッセージごとにコミットせず `XPBuffer` に溜め、フラッシュ時はトランザクション内の最新設定で OFF のギルドを除外。失敗時はバッファへ戻す |
@@ -66,7 +71,7 @@
 | `services/duration.py` | 期間文字列（`10m` / `2h` / `1d` / `1h30m`）の解析と日本語表示 — 純粋関数 | なし | `cogs/reminders.py` / `cogs/giveaway.py` / Web | Discord 非依存 |
 | `services/rolepanel.py` | ロールパネルの設定（タイトル・説明・モード・対象ロール・専用ID）と、選択されたロールの付け外し計画、再投稿・編集・削除 | `rolepanel_panels` | `cogs/rolepanel.py` / Web | 専用IDはギルド内で一意（採番はトランザクション内の `MAX+1`）。検索は `(guild_id, short_id)` の複合条件。ロールの付け外し自体は Discord 側。`plan_toggle` で複数選択を一括処理 |
 | `services/welcome.py` | 入退室メッセージ・Embed タイトル/カラー・自動ロールの設定とプレースホルダー置換 | `welcome_settings` | `cogs/welcome.py` / Web | `{user}` `{mention}` `{server}` `{count}` |
-| `services/tickets.py` | チケットパネル・チケット状態・連番・担当者の決定/解除・会話ログ（Transcript）・チャンネル名 | `ticket_panels` / `tickets` | `cogs/tickets.py` / Web | 1 人 1 件の重複制限・担当の付け外し・`force` で管理者解除 |
+| `services/tickets.py` | チケットパネル・チケット状態・連番・担当者の決定/解除・会話ログ（Transcript）・チャンネル名 | `ticket_panels` / `tickets` | `cogs/tickets.py` / Web | 1 人 1 件の重複制限・担当の付け外し・`force` で管理者解除。送信先の公開チェックは Cog 側（`cogs/ui.py` の `private_log_channel_problem`）で送信の直前に再確認する |
 | `services/polls.py` | 投票の作成・投票（単一/複数）・自分の投票確認・取り消し・集計・自動締切（`ends_at`） | `polls` / `poll_votes` | `cogs/polls.py` / Web | 選択肢は最大 5 個（`a`〜`e`）。`duration` 付きは期限で自動締切 |
 | `services/reminders.py` | リマインダーの登録・一覧・取消・期限判定・送信済み記録・DM 指定・スヌーズ・完了 | `reminders` | `cogs/reminders.py` / Web | スヌーズは既存の完了と新規作成を 1 トランザクションで行う |
 | `services/tags.py` | サーバーごとのカスタムタグ（登録・取得・一覧・削除・利用回数・変数展開） | `tags` | `cogs/tags.py` / Web | `{user}` `{mention}` `{server}` `{channel}` |

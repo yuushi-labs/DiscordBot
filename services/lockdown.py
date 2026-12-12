@@ -58,12 +58,13 @@ def _row(row) -> Lockdown:
 
 
 async def get_active(db: Database, guild_id: int) -> Lockdown | None:
-    cursor = await db.conn.execute(
-        "SELECT * FROM lockdowns WHERE guild_id = ? AND active = 1",
-        (guild_id,),
-    )
-    row = await cursor.fetchone()
-    await cursor.close()
+    async with db.read() as conn:
+        cursor = await conn.execute(
+            "SELECT * FROM lockdowns WHERE guild_id = ? AND active = 1",
+            (guild_id,),
+        )
+        row = await cursor.fetchone()
+        await cursor.close()
     return _row(row) if row else None
 
 

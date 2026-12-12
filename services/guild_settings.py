@@ -367,19 +367,25 @@ def validate_overrides(overrides: Any) -> dict[str, Any]:
 
 
 async def get_settings(db: Database, guild_id: int) -> GuildSettings:
-    """設定を返す。未保存なら既定値（DB には書き込まない）。"""
-    cursor = await db.conn.execute("SELECT * FROM guild_settings WHERE guild_id = ?", (guild_id,))
-    row = await cursor.fetchone()
-    await cursor.close()
+    """設定を返す。未保存なら既定値（DB には書き込まない）。
+
+    処罰・ログ送信先などの判断に使うため、`db.read()` で書き込みと排他して読む。
+    別コルーチンがまだ commit していない（あとで rollback され得る）値を見ない。
+    """
+    async with db.read() as conn:
+        cursor = await conn.execute("SELECT * FROM guild_settings WHERE guild_id = ?", (guild_id,))
+        row = await cursor.fetchone()
+        await cursor.close()
     if row is None:
         return GuildSettings(guild_id=guild_id)
     return _row_to_settings(row)
 
 
 async def has_settings(db: Database, guild_id: int) -> bool:
-    cursor = await db.conn.execute("SELECT 1 FROM guild_settings WHERE guild_id = ?", (guild_id,))
-    row = await cursor.fetchone()
-    await cursor.close()
+    async with db.read() as conn:
+        cursor = await conn.execute("SELECT 1 FROM guild_settings WHERE guild_id = ?", (guild_id,))
+        row = await cursor.fetchone()
+        await cursor.close()
     return row is not None
 
 
@@ -411,6 +417,7 @@ async def update_settings(
     dry_run_disable_authorized: bool = False,
     dry_run_disable_role_validated: bool = False,
     ai_fields_authorized: set[str] | None = None,
+    log_channel_checked_against: int | None = None,
     **fields: Any,
 ) -> GuildSettings:
     """部分更新（upsert）。指定しなかった項目は現在値を保つ（並行更新でも失わない）。
@@ -441,6 +448,16 @@ async def update_settings(
 
     async with db.transaction() as conn:
         current = await get_settings(db, guild_id)
+        if "log_channel_id" in fields:
+            # 変わっていないログチャンネルは書き込まない（トランザクション内の最新値と比べる）。
+            # 呼び出し側が検証した基準（`log_channel_checked_against`）と最新値が違うときも
+            # 書かない（検証の後に別の保存が公開チャンネルから直した場合に、古い値を
+            # 書き戻して公開に戻さないため。2026-12-12・Qodo/Kilo 指摘）。
+            checked = log_channel_checked_against
+            if fields["log_channel_id"] == current.log_channel_id or (
+                checked is not None and int(checked) != current.log_channel_id
+            ):
+                fields.pop("log_channel_id")
         if merge_overrides_flag and "overrides" in fields:
             fields["overrides"] = merge_overrides(current.overrides, fields["overrides"])
         if "overrides" in fields:

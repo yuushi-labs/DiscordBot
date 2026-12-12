@@ -497,6 +497,7 @@ def validate_role_and_channel_fields(
     - 自動付与・隔離ロールは「危険な権限を持たない」「Bot より下」のロールだけ許可
     - 管理者/除外ロールは @everyone・administrator を拒否
     - ログチャンネルは実在するテキスト/アナウンスチャンネルだけ許可
+      （スナップショットが `private` を持つ場合、`@everyone` が閲覧できる公開チャンネルは拒否）
     - 変わっていない値は検証しない（フォームが常に送る項目で保存を止めない）
     - ただしドライランを OFF にするときは、未変更の隔離ロールも再検証する
     """
@@ -558,6 +559,24 @@ def validate_role_and_channel_fields(
         and int(fields["log_channel_id"]) not in textable_channels(snapshot)
     ):
         raise RoleValidationError("ログチャンネルはこのサーバーのテキストチャンネルから選んでください。")
+    if "log_channel_id" in fields and fields["log_channel_id"] is not None:
+        # チケットの会話ログ・処罰の記録はログチャンネルへ送られる。`@everyone` が閲覧できる
+        # 公開チャンネルを選ぶと非公開の会話が全員に見えるため拒否する（Bot 側の `/setup` と同じ規則）。
+        # 古いブリッジ（`private` を持たないスナップショット）では判定できないので、その場合は
+        # 送信直前の再確認（`cogs/tickets.py`）で守る。
+        entry = next(
+            (
+                item
+                for item in snapshot.get("channels") or []
+                if int(item.get("id") or 0) == int(fields["log_channel_id"])
+            ),
+            None,
+        )
+        if entry is not None and "private" in entry and entry.get("private") is not True:
+            raise RoleValidationError(
+                "ログチャンネルには、`@everyone` が閲覧できない非公開チャンネルを指定してください"
+                "（チケットの会話ログや処罰の記録が公開されるため）。"
+            )
 
 
 def validate_welcome_fields(snapshot: dict[str, Any] | None, fields: dict[str, Any], *, current: Any = None) -> None:

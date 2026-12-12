@@ -147,9 +147,10 @@ async def create_panel(
 
 
 async def get_panel(db: Database, message_id: int) -> TicketPanel | None:
-    cursor = await db.conn.execute("SELECT * FROM ticket_panels WHERE message_id = ?", (int(message_id),))
-    row = await cursor.fetchone()
-    await cursor.close()
+    async with db.read() as conn:
+        cursor = await conn.execute("SELECT * FROM ticket_panels WHERE message_id = ?", (int(message_id),))
+        row = await cursor.fetchone()
+        await cursor.close()
     return _panel_row(row) if row else None
 
 
@@ -197,33 +198,36 @@ async def open_ticket(db: Database, *, guild_id: int, channel_id: int, user_id: 
 
 
 async def get_open_by_user(db: Database, guild_id: int, user_id: int) -> Ticket | None:
-    cursor = await db.conn.execute(
-        "SELECT * FROM tickets WHERE guild_id = ? AND user_id = ? AND status = 'open' ORDER BY id DESC LIMIT 1",
-        (int(guild_id), int(user_id)),
-    )
-    row = await cursor.fetchone()
-    await cursor.close()
+    async with db.read() as conn:
+        cursor = await conn.execute(
+            "SELECT * FROM tickets WHERE guild_id = ? AND user_id = ? AND status = 'open' ORDER BY id DESC LIMIT 1",
+            (int(guild_id), int(user_id)),
+        )
+        row = await cursor.fetchone()
+        await cursor.close()
     return _ticket_row(row) if row else None
 
 
 async def get_latest_by_user(db: Database, guild_id: int, user_id: int) -> Ticket | None:
     """その利用者の最新チケット（状態を問わない）。終了処理中の重複作成を防ぐために使う。"""
-    cursor = await db.conn.execute(
-        "SELECT * FROM tickets WHERE guild_id = ? AND user_id = ? ORDER BY id DESC LIMIT 1",
-        (int(guild_id), int(user_id)),
-    )
-    row = await cursor.fetchone()
-    await cursor.close()
+    async with db.read() as conn:
+        cursor = await conn.execute(
+            "SELECT * FROM tickets WHERE guild_id = ? AND user_id = ? ORDER BY id DESC LIMIT 1",
+            (int(guild_id), int(user_id)),
+        )
+        row = await cursor.fetchone()
+        await cursor.close()
     return _ticket_row(row) if row else None
 
 
 async def get_by_channel(db: Database, channel_id: int) -> Ticket | None:
-    cursor = await db.conn.execute(
-        "SELECT * FROM tickets WHERE channel_id = ? ORDER BY id DESC LIMIT 1",
-        (int(channel_id),),
-    )
-    row = await cursor.fetchone()
-    await cursor.close()
+    async with db.read() as conn:
+        cursor = await conn.execute(
+            "SELECT * FROM tickets WHERE channel_id = ? ORDER BY id DESC LIMIT 1",
+            (int(channel_id),),
+        )
+        row = await cursor.fetchone()
+        await cursor.close()
     return _ticket_row(row) if row else None
 
 

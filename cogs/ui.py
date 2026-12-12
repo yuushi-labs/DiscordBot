@@ -128,6 +128,18 @@ def display_reason(reason: str | None, *, default: str = "理由なし") -> str:
     return _clip(discord.utils.escape_markdown(text), REASON_MAX_LENGTH)
 
 
+def channel_is_private_for_everyone(channel: Any, guild: discord.Guild) -> bool | None:
+    """`@everyone` から閲覧できない（非公開の）チャンネルかを返す（判定できなければ `None`）。
+
+    カテゴリ・チャンネル単位の上書きは `permissions_for()` が合成して判定する。
+    戻り値が `None` のときは「確認不能」として、呼び出し側で公開と同じ厳しさに倒す。
+    """
+    try:
+        return not bool(channel.permissions_for(guild.default_role).view_channel)
+    except Exception:  # noqa: BLE001 - 判定できないときは確認不能として扱う
+        return None
+
+
 def guild_validation_snapshot(guild: discord.Guild) -> dict[str, Any]:
     """ロール・チャンネルの検証用にギルドのスナップショットを辞書で返す。
 
@@ -144,7 +156,16 @@ def guild_validation_snapshot(guild: discord.Guild) -> dict[str, Any]:
         # Web 側で「Bot が付けられるロールか」を判定するために最上位ロールの位置を渡す。
         "bot_top_role_position": me.top_role.position if me is not None else None,
         "bot_permissions": me.guild_permissions.value if me is not None else 0,
-        "channels": [{"id": channel.id, "name": channel.name, "type": str(channel.type)} for channel in guild.channels],
+        "channels": [
+            {
+                "id": channel.id,
+                "name": channel.name,
+                "type": str(channel.type),
+                # `@everyone` が閲覧できない（非公開）か。ログ送信先の検証に使う（None は確認不能）。
+                "private": channel_is_private_for_everyone(channel, guild),
+            }
+            for channel in guild.channels
+        ],
         "roles": [
             {
                 "id": role.id,
@@ -441,6 +462,85 @@ def channel_usable_problem(
         }
         return f"{channel.mention} で{labels.get(permission, permission)}権限がありません。"
     return None
+
+
+def private_log_channel_problem(
+    channel: Any,
+    guild: discord.Guild,
+    me: discord.Member | None = None,
+    *,
+    label: str = "ログチャンネル",
+    leak_note: str = "チケットの会話ログや処罰の記録には、非公開の情報が含まれるため、",
+) -> str | None:
+    """非公開ログの送信先として使えるチャンネルかを検証する（公開なら拒否）。
+
+    `@everyone` が閲覧できるチャンネル（`view_channel` が許可されている）は、
+    チケットの会話ログ・処罰の記録・削除されたメッセージの本文が閲覧者全員に漏れるため、
+    送信先にしない。カテゴリの権限やチャンネル単位の上書きは `permissions_for()` が
+    合成して判定する。権限を取得できない（サーバー未参加・種別違いなど）場合も、
+    公開として扱って拒否する（fail-closed）。
+
+    戻り値は「使えない理由」。使えるときは `None`。
+    """
+    if not isinstance(channel, discord.TextChannel):
+        return f"{label}には、サーバー内のテキストチャンネルを指定してください。"
+    if channel.guild.id != guild.id:
+        return f"このサーバーのチャンネルを{label}に指定してください。"
+    try:
+        everyone_can_view = bool(channel.permissions_for(guild.default_role).view_channel)
+    except Exception:  # noqa: BLE001 - 判定できないときは安全側（公開扱い）に倒す
+        logger.warning("チャンネルの閲覧権限を確認できませんでした channel=%s", getattr(channel, "id", None))
+        return (
+            f"{channel.mention} の閲覧権限を確認できませんでした。"
+            f"{label}には、`@everyone` が閲覧できない非公開チャンネルを指定してください。"
+        )
+    if everyone_can_view:
+        return (
+            f"{channel.mention} は `@everyone` が閲覧できる公開チャンネルです。"
+            f"{leak_note}"
+            "`@everyone` の「チャンネルを見る」を拒否した非公開チャンネルを指定してください。"
+        )
+    if me is not None:
+        permissions = channel.permissions_for(me)
+        missing = [
+            label_text
+            for name, label_text in (("send_messages", "メッセージを送信"), ("embed_links", "埋め込みリンク"))
+            if not getattr(permissions, name, False)
+        ]
+        if missing:
+            return (
+                f"Bot に {channel.mention} の「{'」「'.join(missing)}」権限がありません。"
+                "チャンネルの権限を修正してから、もう一度設定してください。"
+            )
+    return None
+
+
+async def fetch_private_log_channel(
+    guild: discord.Guild,
+    channel_id: int,
+    *,
+    leak_note: str = "非公開の情報が含まれるため、",
+) -> tuple[discord.TextChannel | None, str | None]:
+    """ログ送信先を Discord から取り直して検証する（送信の直前にだけ使う）。
+
+    `guild.get_channel()` はキャッシュなので、Discord 側で公開に変えた直後の短い間は
+    古い権限を見る。非公開の内容を送る直前だけは REST で取り直し、取得できない・
+    種別違い・公開（または判定不能）なら `(None, 理由)` を返す（fail-closed）。
+    戻り値の 2 番目が `None` のときだけ、そのチャンネルへ送ってよい。
+    メッセージごとのイベント（監査・検知の連続通知）では API 呼び出しが増えるため使わず、
+    頻度の低い送信（チケットの終了・処罰ログ）で使う。
+    """
+    try:
+        channel = await guild.fetch_channel(channel_id)
+    except discord.NotFound:
+        return None, f"ログチャンネル `{channel_id}` が見つかりません（削除された可能性があります）。"
+    except (discord.Forbidden, discord.HTTPException):
+        return None, f"ログチャンネル `{channel_id}` の権限を確認できませんでした（Discord へ問い合わせできません）。"
+    if not isinstance(channel, discord.TextChannel):
+        return None, f"ログチャンネル `{channel_id}` はテキストチャンネルではありません。"
+    if problem := private_log_channel_problem(channel, guild, guild.me, leak_note=leak_note):
+        return None, problem
+    return channel, None
 
 
 def member_is_moderator(member: discord.abc.User | discord.Member, settings: GuildSettings) -> bool:

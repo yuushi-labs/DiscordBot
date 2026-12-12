@@ -798,10 +798,14 @@ async def record_created(
 # 定期自動保存の設定
 # --------------------------------------------------------------------------- #
 async def get_config(db: Database, guild_id: int) -> BackupConfig:
-    """設定を返す（未保存なら既定値。書き込みはしない）。"""
-    cursor = await db.conn.execute("SELECT * FROM backup_config WHERE guild_id = ?", (guild_id,))
-    row = await cursor.fetchone()
-    await cursor.close()
+    """設定を返す（未保存なら既定値。書き込みはしない）。
+
+    自動保存の判定に使うため `db.read()` で読む（未 commit の値を見ない）。
+    """
+    async with db.read() as conn:
+        cursor = await conn.execute("SELECT * FROM backup_config WHERE guild_id = ?", (guild_id,))
+        row = await cursor.fetchone()
+        await cursor.close()
     return _config_from_row(row, guild_id)
 
 
@@ -871,9 +875,11 @@ async def due_guilds(db: Database, *, now: datetime | None = None) -> list[int]:
     `interval_hours` を過ぎたギルドを対象にする。見送り直後に毎時再試行・再通知しない。
     """
     moment = parse_datetime(now) or _now()
-    cursor = await db.conn.execute("SELECT * FROM backup_config WHERE auto_enabled = 1")
-    rows = await cursor.fetchall()
-    await cursor.close()
+    # どのギルドを保存するかの判断に使うため、書き込みと排他して読む。
+    async with db.read() as conn:
+        cursor = await conn.execute("SELECT * FROM backup_config WHERE auto_enabled = 1")
+        rows = await cursor.fetchall()
+        await cursor.close()
     due: list[int] = []
     for row in rows:
         config = _config_from_row(row, int(row["guild_id"]))

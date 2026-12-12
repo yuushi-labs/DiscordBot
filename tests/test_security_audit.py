@@ -250,27 +250,48 @@ async def test_nested_transaction_is_rejected_immediately(db):
             await db.write("SELECT 1")
 
 
-async def test_backup_to_waits_for_write_lock(db, tmp_path):
-    """トランザクション保持中はバックアップが完了せず、解放後に完了する。"""
+async def test_backup_to_uses_a_separate_connection(db, tmp_path):
+    """バックアップは独立した接続で取る（書き込み中でも完了し、コミット済みだけを含む）。
+
+    共有接続の書き込みロックを長く取ると、判断用の読み取り（`db.read()`）が
+    バックアップの完了まで待ってしまう（2026-12-12・Qodo 指摘）。
+    """
     import asyncio
+
+    from services.database import Database
 
     started = asyncio.Event()
     release = asyncio.Event()
 
     async def hold_transaction() -> None:
-        async with db.transaction():
+        async with db.transaction() as conn:
+            await conn.execute(
+                """
+                INSERT INTO guild_settings (guild_id, preset, dry_run, updated_at)
+                VALUES (7, 'strict', 0, '2026-01-01T00:00:00+00:00')
+                """
+            )
             started.set()
             await release.wait()
 
     holder = asyncio.create_task(hold_transaction())
     await started.wait()
-    backup = asyncio.create_task(db.backup_to(tmp_path / "backup.db"))
-    await asyncio.sleep(0.1)
-    assert not backup.done(), "書き込みロック中にバックアップが完了してはいけない"
-    release.set()
-    await holder
-    path = await asyncio.wait_for(backup, timeout=5)
-    assert path.exists()
+    try:
+        # 書き込みトランザクション中でも完了する（未コミットの行は含まない）。
+        path = await asyncio.wait_for(db.backup_to(tmp_path / "backup.db"), timeout=5)
+        assert path.exists()
+        copy = Database(path)
+        await copy.connect()
+        try:
+            cursor = await copy.conn.execute("SELECT COUNT(*) AS count FROM guild_settings")
+            row = await cursor.fetchone()
+            await cursor.close()
+        finally:
+            await copy.close()
+        assert int(row["count"]) == 0, "未コミットの書き込みをバックアップに含めない"
+    finally:
+        release.set()
+        await holder
 
 
 # --------------------------------------------------------------------------- #

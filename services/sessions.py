@@ -214,12 +214,17 @@ async def create(
 
 
 async def get(db: Database, session_id: str, *, now: int | None = None, token_key: str = "") -> StoredSession | None:
-    """セッションを読み出す（見つからない・期限切れは `None`）。"""
+    """セッションを読み出す（見つからない・期限切れは `None`）。
+
+    認可の判断に使うため `db.read()` で読む（ログアウト・更新の書き込みと排他し、
+    未 commit の値を見ない）。
+    """
     if not session_id:
         return None
-    cursor = await db.conn.execute("SELECT * FROM web_sessions WHERE session_id = ?", (session_key(session_id),))
-    row = await cursor.fetchone()
-    await cursor.close()
+    async with db.read() as conn:
+        cursor = await conn.execute("SELECT * FROM web_sessions WHERE session_id = ?", (session_key(session_id),))
+        row = await cursor.fetchone()
+        await cursor.close()
     if row is None:
         return None
     stored = _row(row, token_key=token_key)

@@ -14,6 +14,7 @@ from discord.ext import commands
 from cogs.ui import (
     channel_usable_problem,
     error_embed,
+    fetch_private_log_channel,
     field,
     info_embed,
     parse_role_ids,
@@ -28,6 +29,9 @@ if TYPE_CHECKING:
     from main import DiscordBot
 
 logger = logging.getLogger(__name__)
+
+# ログ送信先の判定で使う「なぜ非公開が必要か」の説明（チケット共通）。
+TICKET_LEAK_NOTE = "チケットの会話ログには、利用者の非公開の相談内容が含まれるため、"
 
 
 def panel_embed() -> discord.Embed:
@@ -278,13 +282,19 @@ class TicketPanelView(discord.ui.View):
         log_channel = interaction.guild.get_channel(settings.log_channel_id) if settings.log_channel_id else None
         if not isinstance(log_channel, discord.TextChannel):
             return
+        # 公開チャンネルにはチケットの存在（作成者・チャンネル名）も残さない。
+        # 権限は送信の直前に Discord から取り直す（キャッシュの遅れで公開先に送らない）。
+        fresh, problem = await fetch_private_log_channel(interaction.guild, log_channel.id, leak_note=TICKET_LEAK_NOTE)
+        if fresh is None:
+            logger.warning("チケットログの送信を中止しました（%s）: %s", problem, log_channel.id)
+            return
         title = "🎫 チケット作成" if opened else "🔒 チケット終了"
         embed = info_embed(
             title,
             f"作成者: <@{ticket.user_id}>\nチャンネル: `{channel.name}` (`{channel.id}`)\nチケット ID: `{ticket.id}`",
         )
         try:
-            await log_channel.send(embed=embed)
+            await fresh.send(embed=embed)
         except discord.HTTPException:
             logger.warning("チケットログの送信に失敗しました")
 
@@ -523,14 +533,21 @@ class TicketCloseView(discord.ui.View):
                 )
                 return
             closed = latest
-        transcript_sent = await _log_close(interaction, closed, channel)
+        transcript_sent, log_warning = await _log_close(interaction, closed, channel)
         if not transcript_sent:
+            details = (
+                f"設定されているログチャンネルへは送っていません（会話ログはどこにも保存されていません）。\n\n{log_warning}"
+                if log_warning
+                else "会話ログ（Transcript）を保存できませんでした。ログチャンネルの権限を確認し、"
+                "もう一度「チケットを閉じる」で再試行してください（保存できるまでチャンネルは削除しません）。"
+            )
+            if log_warning:
+                details += (
+                    "\n\n（保存できるまでチャンネルは削除しません。ログCHと作成者の DM 設定を確認し、"
+                    "もう一度「チケットを閉じる」で再試行してください）"
+                )
             await interaction.followup.send(
-                embed=error_embed(
-                    "チャンネルは残しました",
-                    "会話ログ（Transcript）を保存できませんでした。ログチャンネルの権限を確認し、"
-                    "もう一度「チケットを閉じる」で再試行してください（保存できるまでチャンネルは削除しません）。",
-                ),
+                embed=error_embed("チャンネルは残しました", details),
                 ephemeral=True,
             )
             return
@@ -546,10 +563,15 @@ class TicketCloseView(discord.ui.View):
                 ephemeral=True,
             )
             return
-        await interaction.followup.send(
-            embed=success_embed("チケットを閉じました", "会話ログも保存しました。ご利用ありがとうございました。"),
-            ephemeral=True,
-        )
+        done_embed = success_embed("チケットを閉じました", "会話ログも保存しました。ご利用ありがとうございました。")
+        if log_warning:
+            done_embed = warning_embed(
+                "チケットを閉じました（ログ送信先を確認してください）",
+                "会話ログはチケット作成者へ DM で送りましたが、設定されているログチャンネルには送っていません。\n\n"
+                f"{log_warning}\n\n"
+                "`/setup` の「ログCH変更」で `@everyone` が閲覧できない非公開チャンネルに変更してください。",
+            )
+        await interaction.followup.send(embed=done_embed, ephemeral=True)
 
     async def cancel_close(self, interaction: discord.Interaction) -> None:
         await interaction.response.edit_message(
@@ -684,33 +706,110 @@ async def _send_transcript(
     text: str,
     filename: str,
     closure_embed: discord.Embed,
-) -> bool:
-    """Transcript をログチャンネル（未設定なら作成者の DM）へ送る。"""
+) -> tuple[bool, str | None]:
+    """Transcript をログチャンネル（未設定なら作成者の DM）へ送る。
+
+    戻り値は `(送れたか, ログ送信先についての警告)`。ログチャンネルが `@everyone` から
+    閲覧できる公開チャンネル（または確認できない・削除されている）場合、そのチャンネルには
+    **絶対に送らない**（警告ログ＋管理者への DM＋作成者への DM に切り替える）。
+    会話ログには利用者の非公開の相談内容が含まれるため。
+    """
     try:
         settings = await guild_settings.get_settings(db, guild.id)  # type: ignore[arg-type]
     except Exception:
         logger.exception("ログチャンネル設定の取得に失敗しました")
         settings = None
-    log_channel = guild.get_channel(settings.log_channel_id) if settings and settings.log_channel_id else None
-    # 送信に失敗したときに同じ File を使い回すと中身が空になるため、送信先ごとに作り直す。
-    if isinstance(log_channel, discord.TextChannel):
-        try:
-            await log_channel.send(
-                embed=closure_embed,
-                file=discord.File(io.BytesIO(text.encode("utf-8")), filename=filename),
-                allowed_mentions=discord.AllowedMentions.none(),
+    log_channel: discord.TextChannel | None = None
+    warning: str | None = None
+    channel_id = settings.log_channel_id if settings else None
+    if channel_id:
+        # キャッシュ（`get_channel`）は権限変更が Gateway で届くまで古いことがあるため、
+        # 送信の直前に Discord から取り直す（削除・権限確認不能もここで分かる）。
+        log_channel, warning = await fetch_private_log_channel(guild, channel_id, leak_note=TICKET_LEAK_NOTE)
+        if warning is not None:
+            logger.warning(
+                "チケット会話ログの送信を中止しました guild=%s channel=%s: %s", guild.id, channel_id, warning
             )
-            return True
-        except discord.HTTPException:
-            logger.warning("チケット終了ログの送信に失敗しました（DM へ切り替えます）")
+        elif log_channel is not None:
+            # 送信に失敗したときに同じ File を使い回すと中身が空になるため、送信先ごとに作り直す。
+            try:
+                await log_channel.send(
+                    embed=closure_embed,
+                    file=discord.File(io.BytesIO(text.encode("utf-8")), filename=filename),
+                    allowed_mentions=discord.AllowedMentions.none(),
+                )
+                # 正常に送れたら「同じ理由の警告を送った」印を消す（次に壊れたらまた知らせる）。
+                _ADMIN_WARNED.pop((guild.id, channel_id), None)
+                return True, None
+            except discord.HTTPException:
+                logger.warning("チケット終了ログの送信に失敗しました（DM へ切り替えます）")
+    # 作成者への DM を先に試し、管理者への警告は実際の結果で作る。
+    creator_sent = False
     try:
         user = guild.get_member(ticket.user_id) or await _fetch_user(client, ticket.user_id)
         if user is not None:
             await user.send(embed=closure_embed, file=discord.File(io.BytesIO(text.encode("utf-8")), filename=filename))
-            return True
+            creator_sent = True
     except (discord.Forbidden, discord.HTTPException):
         logger.warning("チケットログを DM で送れませんでした: %s", ticket.user_id)
-    return False
+    if warning is not None and settings is not None and channel_id:
+        await _notify_admins(guild, settings, channel_id, warning, creator_sent=creator_sent)
+    if creator_sent:
+        return True, warning
+    return False, warning
+
+
+# 送信を止めた理由が変わったときだけ管理者へ DM する（再試行で同じ DM を繰り返さない）。
+_ADMIN_WARNED: dict[tuple[int, int], str] = {}
+
+
+async def _notify_admins(
+    guild: discord.Guild,
+    settings: guild_settings.GuildSettings,
+    log_channel_id: int,
+    problem: str,
+    *,
+    creator_sent: bool,
+) -> None:
+    """ログ送信先が使えないことを管理者へ DM で知らせる（失敗しても終了処理は続ける）。
+
+    送信先の公開チャンネルには書かない（それ自体が漏えいになるため）。オーナーと、
+    管理者権限または管理者/Mod ロールを持つメンバーへ 1 人 1 回だけ送る。同じチャンネルで
+    同じ理由の警告は、理由が変わるまで繰り返さない（「閉じる」の再試行で毎回送らない）。
+    """
+    key = (guild.id, log_channel_id)
+    if _ADMIN_WARNED.get(key) == problem:
+        return
+    if len(_ADMIN_WARNED) >= 256:
+        _ADMIN_WARNED.clear()
+    _ADMIN_WARNED[key] = problem
+    delivery = (
+        "会話ログはチケット作成者へ DM で送りました。"
+        if creator_sent
+        else "会話ログはチケット作成者への DM でも送れませんでした（内容はどこにも保存されていません）。"
+    )
+    embed = warning_embed(
+        "⚠️ チケット会話ログの送信を中止しました",
+        f"サーバー「{guild.name}」で、チケットの会話ログを設定済みのログチャンネルへ送れませんでした。\n\n"
+        f"{problem}\n\n"
+        f"{delivery}\n"
+        "`/setup` の「ログCH変更」で `@everyone` が閲覧できない非公開チャンネルを設定し直してください。",
+    )
+    recipients: dict[int, discord.abc.User] = {}
+    owner = guild.owner
+    if owner is not None:
+        recipients[owner.id] = owner
+    admin_role_ids = settings.admin_role_set
+    for member in guild.members:
+        if member.bot or member.id in recipients:
+            continue
+        if member.guild_permissions.administrator or any(role.id in admin_role_ids for role in member.roles):
+            recipients[member.id] = member
+    for user in list(recipients.values())[:10]:
+        try:
+            await user.send(embed=embed, allowed_mentions=discord.AllowedMentions.none())
+        except (discord.Forbidden, discord.HTTPException):
+            logger.info("チケットログの警告 DM を送れませんでした: %s", user.id)
 
 
 async def _fetch_user(client: discord.Client, user_id: int) -> discord.User | None:
@@ -736,13 +835,18 @@ async def _log_claim(
     log_channel = interaction.guild.get_channel(settings.log_channel_id) if settings.log_channel_id else None
     if not isinstance(log_channel, discord.TextChannel):
         return
+    # 公開チャンネルにはチケットの担当者・作成者も残さない（送信直前に権限を取り直す）。
+    fresh, problem = await fetch_private_log_channel(interaction.guild, log_channel.id, leak_note=TICKET_LEAK_NOTE)
+    if fresh is None:
+        logger.warning("チケット担当ログの送信を中止しました（%s）: %s", problem, log_channel.id)
+        return
     embed = info_embed(
         "🙋 チケット担当者決定",
         f"担当者: {interaction.user.mention}\n作成者: <@{ticket.user_id}>\n"
         f"チャンネル: `{channel.name}` (`{channel.id}`)\nチケット ID: `{ticket.id}`",
     )
     try:
-        await log_channel.send(embed=embed, allowed_mentions=discord.AllowedMentions.none())
+        await fresh.send(embed=embed, allowed_mentions=discord.AllowedMentions.none())
     except discord.HTTPException:
         logger.warning("チケット担当ログの送信に失敗しました")
 
@@ -751,10 +855,10 @@ async def _log_close(
     interaction: discord.Interaction,
     ticket: ticket_service.Ticket,
     channel: discord.abc.GuildChannel,
-) -> bool:
-    """終了ログと会話ログ（Markdown）を送る。送れたら `True`。"""
+) -> tuple[bool, str | None]:
+    """終了ログと会話ログ（Markdown）を送る。送れたら `(True, 警告)`。"""
     if interaction.guild is None:
-        return False
+        return False, None
     embed = info_embed(
         "🔒 チケット終了",
         f"作成者: <@{ticket.user_id}>\nチャンネル: `{channel.name}` (`{channel.id}`)\n"
@@ -765,7 +869,7 @@ async def _log_close(
         messages, complete, truncated = await _collect_messages(channel)
         if not complete:
             logger.warning("会話ログを最後まで取得できなかったため、保存成功として扱いません: %s", channel.id)
-            return False
+            return False, None
         if truncated:
             embed.add_field(
                 name="⚠️ 会話ログの上限",
