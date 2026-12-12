@@ -97,7 +97,20 @@ def is_trusted_actor(
     return bool(roles & (set(admin_role_ids) | set(exempt_role_ids)))
 
 
-def dangerous_role_ids_to_strip(roles: Iterable[RoleInfo], *, bot_top_position: int) -> list[int]:
+def role_is_below_target(*, position: int, role_id: int, other_position: int, other_role_id: int) -> bool:
+    """Discord の並び順で「下位」か（同じ position は ID で決まる）。
+
+    discord.py の `Role.__lt__` と同じ順序（position が小さいほど下位、同じなら ID が小さいほど下位）を使う。
+    """
+    return (int(position), int(role_id)) < (int(other_position), int(other_role_id))
+
+
+def dangerous_role_ids_to_strip(
+    roles: Iterable[RoleInfo],
+    *,
+    bot_position: int,
+    bot_role_id: int,
+) -> list[int]:
     """実行者から剥離してよい危険権限ロールの ID を返す。
 
     オーナー・管理者・除外ロール（`protected`）・`@everyone`・外部連携（`managed`）・
@@ -107,7 +120,12 @@ def dangerous_role_ids_to_strip(roles: Iterable[RoleInfo], *, bot_top_position: 
     for role in roles:
         if role.is_default or role.managed or role.protected or not role.dangerous:
             continue
-        if role.position >= bot_top_position:
+        if not role_is_below_target(
+            position=role.position,
+            role_id=role.role_id,
+            other_position=bot_position,
+            other_role_id=bot_role_id,
+        ):
             continue
         stripped.append(role.role_id)
     return stripped
@@ -193,3 +211,70 @@ async def count_events(
     row = await cursor.fetchone()
     await cursor.close()
     return int(row["total"]) if row is not None else 0
+
+
+async def has_message_event(db: Database, *, guild_id: int, message_id: int) -> bool:
+    """このメッセージがすでに違反として記録されているか（編集で二重に数えない）。"""
+    cursor = await db.conn.execute(
+        "SELECT 1 FROM bot_guard_events WHERE guild_id = ? AND message_id = ? LIMIT 1",
+        (int(guild_id), int(message_id)),
+    )
+    row = await cursor.fetchone()
+    await cursor.close()
+    return row is not None
+
+
+async def record_violation(
+    db: Database,
+    *,
+    guild_id: int,
+    kind: str,
+    target_id: int,
+    actor_id: int | None = None,
+    channel_id: int | None = None,
+    message_id: int | None = None,
+    window_hours: int,
+) -> tuple[int, int]:
+    """違反を 1 件記録し、その時点の違反件数を同じトランザクションで数えて返す。
+
+    件数の確認と記録を分けると、同じ Webhook の連続投稿が同時に「初回」と判定されて
+    エスカレーションを取りこぼすため、1 つの書き込みで確定させる（戻り値: イベント ID, 件数）。
+    """
+    now = _now()
+    async with db.transaction() as conn:
+        cursor = await conn.execute(
+            """
+            INSERT INTO bot_guard_events
+                (guild_id, kind, actor_id, target_id, channel_id, message_id, detail, dry_run, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, '', 0, ?)
+            """,
+            (
+                int(guild_id),
+                str(kind),
+                int(actor_id) if actor_id is not None else None,
+                int(target_id),
+                int(channel_id) if channel_id is not None else None,
+                int(message_id) if message_id is not None else None,
+                now,
+            ),
+        )
+        event_id = int(cursor.lastrowid or 0)
+        count_cursor = await conn.execute(
+            """
+            SELECT COUNT(*) AS total FROM bot_guard_events
+            WHERE guild_id = ? AND kind = ? AND target_id = ? AND dry_run = 0 AND created_at >= ?
+            """,
+            (int(guild_id), str(kind), int(target_id), _since(window_hours)),
+        )
+        row = await count_cursor.fetchone()
+        await count_cursor.close()
+    return event_id, int(row["total"]) if row is not None else 1
+
+
+async def set_event_detail(db: Database, event_id: int, detail: str) -> None:
+    """記録した違反の結果（実際に行った処置）を後から書き込む。"""
+    async with db.transaction() as conn:
+        await conn.execute(
+            "UPDATE bot_guard_events SET detail = ? WHERE id = ?",
+            (str(detail)[:1000], int(event_id)),
+        )

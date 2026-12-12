@@ -648,3 +648,58 @@ async def update_settings(
 async def delete_settings(db: Database, guild_id: int) -> None:
     async with db.transaction() as conn:
         await conn.execute("DELETE FROM guild_settings WHERE guild_id = ?", (guild_id,))
+
+
+# `update_id_list()` で追加・削除できる ID の一覧（列名は SQL に埋め込むため許可制にする）。
+_ID_LIST_FIELDS: frozenset[str] = frozenset(
+    {
+        "allowed_bot_ids",
+        "allowed_webhook_ids",
+        "bot_guard_exempt_channel_ids",
+    }
+)
+ID_LIST_MAX: int = 50
+
+
+async def update_id_list(
+    db: Database,
+    guild_id: int,
+    *,
+    field: str,
+    target_id: int,
+    add: bool,
+) -> tuple[GuildSettings, bool]:
+    """ID の一覧へ 1 件追加・削除し、変更があったかを返す（読みと書きを 1 トランザクションで直結）。
+
+    呼び出し側が読んだ古い一覧を丸ごと保存しないため、同時に別の管理者が別の ID を足しても
+    上書きで失われない。上限（`ID_LIST_MAX`）を超える追加は `ValueError`。
+    """
+    if field not in _ID_LIST_FIELDS:
+        raise ValueError(f"更新できない一覧です: {field}")
+    target = _coerce_id(target_id, field_name="ID")
+    if target is None:
+        raise ValueError("ID を指定してください。")
+    async with db.transaction() as conn:
+        await conn.execute(
+            "INSERT OR IGNORE INTO guild_settings (guild_id, updated_at) VALUES (?, ?)",
+            (int(guild_id), _now()),
+        )
+        cursor = await conn.execute(f"SELECT {field} FROM guild_settings WHERE guild_id = ?", (int(guild_id),))
+        row = await cursor.fetchone()
+        await cursor.close()
+        values = _safe_int_list(row[field]) if row is not None else []
+        changed = False
+        if add and target not in values:
+            if len(values) >= ID_LIST_MAX:
+                raise ValueError(f"一覧に追加できるのは {ID_LIST_MAX} 件までです。")
+            values.append(target)
+            changed = True
+        elif not add and target in values:
+            values.remove(target)
+            changed = True
+        if changed:
+            await conn.execute(
+                f"UPDATE guild_settings SET {field} = ?, updated_at = ? WHERE guild_id = ?",
+                (json.dumps(values), _now(), int(guild_id)),
+            )
+    return await get_settings(db, guild_id), changed
