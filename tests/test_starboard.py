@@ -1563,3 +1563,27 @@ async def test_bulk_delete_clears_many_messages(bot, db) -> None:
     await cog.on_raw_bulk_message_delete(SimpleNamespace(guild_id=GUILD, message_ids=[500, 501, 502]))
     for message_id in (500, 501, 502):
         assert await starboard_service.count_stars(db, GUILD, message_id, "⭐") == 0
+
+
+async def test_old_handler_does_not_delete_an_adopted_post(bot, db, monkeypatch) -> None:
+    """別の確保が記録した投稿を、古い処理が「記録できなかった」と消してしまわない。"""
+    cog = bot.get_cog("Starboard")
+    await _configured(db, threshold=1)
+    message = _fake_message(reactions=[_FakeReaction("⭐", [SimpleNamespace(id=7, bot=False)])])
+    channel = _FakeTextChannel(CHANNEL, guild=SimpleNamespace(id=GUILD), message=message)
+    board = _FakeTextChannel(BOARD, guild=SimpleNamespace(id=GUILD), name="starboard")
+    guild = _fake_guild(channel=channel, board=board, members={7: SimpleNamespace(id=7, bot=False)})
+    original_complete = starboard_service.complete_post
+
+    async def complete_then_report_loss(*args, **kwargs):
+        # 別の確保が同じ投稿を記録した状態にしてから「記録できなかった」を返す。
+        await original_complete(*args, **kwargs)
+        return False
+
+    monkeypatch.setattr(starboard_service, "complete_post", complete_then_report_loss)
+    with _patched_bot(cog, guild):
+        await cog.on_raw_reaction_add(_payload())
+    assert len(board.sent) == 1
+    assert board.deleted == []
+    entry = await starboard_service.get_entry(db, GUILD, 500)
+    assert entry is not None and entry.posted is True
