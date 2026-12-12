@@ -23,6 +23,7 @@ from typing import Any
 from urllib.parse import quote, urlencode
 
 from fastapi import Depends, FastAPI, HTTPException, Request
+from fastapi.encoders import jsonable_encoder
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
@@ -3667,6 +3668,9 @@ def create_app(
         session = None
         try:
             session = await current_session(request)
+        except HTTPException:
+            # 未ログイン（＝セッションが無い）は想定内。トレースバックをログに出さない。
+            session = None
         except Exception:  # noqa: BLE001 - 案内の表示をセッションの読み取りに依存させない
             logger.exception("エラー画面用のセッションを読めませんでした")
         context: dict[str, Any] = {
@@ -3700,7 +3704,9 @@ def create_app(
                 status_code=400,
                 detail="URL の指定（サーバー ID など）を確認してください。ダッシュボードの一覧から開き直すと確実です。",
             )
-        return JSONResponse({"detail": exc.errors()}, status_code=422)
+        # `errors()` の `ctx` には `ValueError` などのオブジェクトが入るため、
+        # そのまま JSON にすると 500 になる（FastAPI 既定と同じ `jsonable_encoder` を通す）。
+        return JSONResponse({"detail": jsonable_encoder(exc.errors())}, status_code=422)
 
     # `StarletteHTTPException` で登録する（FastAPI の `HTTPException` はその派生なので、
     # 存在しない URL の 404 も同じ案内になる）。

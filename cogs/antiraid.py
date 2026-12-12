@@ -323,6 +323,9 @@ class DetectionReleaseView(discord.ui.View):
                         view=None,
                     )
                     return
+                # Web の解除は DB の Heat だけを消し、この Cog のメモリ上の「直前に出した段階」は
+                # 残る。同じままにすると次の同段階の検知でアラートが抑止されるため、ここでも消す。
+                self.cog.forget_stage(interaction.guild.id, user_id)
                 # ほかの経路で解除済みの記録を残し、この後も処置解除だけ続ける
                 # （再起動や押し直しで、解除済みの検知をもう一度書き換えない）。
                 await view_state.update_payload(

@@ -48,3 +48,17 @@ def test_backup_sort_key_survives_unreadable_ids():
     key = backup_service._list_sort_key({"id": "²"})
     assert key == ("id", 1, "²")
     assert backup_service._list_sort_key({"id": "12"}) == ("id", 0, 12)
+
+
+@pytest.mark.parametrize("builder", ["coerce", "sort"])
+def test_huge_digit_strings_do_not_leak_internal_errors(builder):
+    """4300 桁を超える数字でも、Python の変換上限メッセージを出さない。"""
+    huge = "1" * 5000
+    if builder == "coerce":
+        with pytest.raises(ValueError) as error:
+            guild_settings._coerce_id(huge, field_name="隔離ロール")
+        assert str(error.value) == "隔離ロール は数値の ID で指定してください。"
+        assert "Exceeds the limit" not in str(error.value)
+    else:
+        # 並べ替えは例外にせず、文字列として扱う（バックアップの一覧・差分を止めない）。
+        assert backup_service._list_sort_key({"id": huge}) == ("id", 1, huge)

@@ -88,7 +88,9 @@ async def test_release_after_web_release_removes_discord_punishment(bot, db):
     target = _target()
     guild = SimpleNamespace(id=GUILD, get_member=MagicMock(return_value=target), get_role=MagicMock(return_value=None))
     interaction, _ = _interaction(bot, user=_moderator(), guild=guild, member=target)
-    view = DetectionReleaseView(bot.get_cog("AntiRaid"))
+    cog = bot.get_cog("AntiRaid")
+    cog.forget_stage = MagicMock()
+    view = DetectionReleaseView(cog)
 
     await view.children[0].callback(interaction)
 
@@ -101,6 +103,8 @@ async def test_release_after_web_release_removes_discord_punishment(bot, db):
     # 2 回押しても Discord 側の処置解除を繰り返さない（記録で分かる）。
     state = await view_state.get(db, MESSAGE_ID)
     assert state is None or state.payload.get("released") is True
+    # メモリ上の「直前に出した段階」も消す（残すと次の同段階のアラートが抑止される）。
+    cog.forget_stage.assert_called_once_with(GUILD, USER_ID)
 
 
 async def test_release_unknown_detection_keeps_safe_message(bot, db):

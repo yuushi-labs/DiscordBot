@@ -2053,3 +2053,14 @@ def test_welcome_page_explains_admin_only_auto_roles_for_manage_guild_user(seede
         admin = client.get(f"/guilds/{GOOD_GUILD}/welcome")
         assert admin.status_code == 200
         assert "自動付与ロールの変更と、自動付与を有効にすることは管理者（Administrator）だけ" not in admin.text
+
+
+def test_api_validation_error_stays_json_and_does_not_500(seeded):
+    """`/api/...` の型違いは 422 の JSON（`ctx` に例外が入っても 500 にしない）。"""
+    app = create_app(settings=web_settings(seeded.parent), oauth_client=FakeOAuth())
+    with TestClient(app) as client:
+        login(client)
+        response = client.get("/api/guilds/abc/settings")
+        assert response.status_code == 422
+        assert response.headers["content-type"].startswith("application/json")
+        assert isinstance(response.json()["detail"], list)

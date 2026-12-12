@@ -192,7 +192,13 @@ def _list_sort_key(item: dict[str, Any]) -> tuple[str, int, Any]:
     kind = str(item.get("target_type") or "id")
     text = str(item.get("id", item.get("target_id")))
     # `isdigit()` は `²` のような `int()` で変換できない文字も通すため、十進数字だけを受け付ける。
-    return (kind, 0, int(text)) if text.isdecimal() else (kind, 1, text)
+    # 4300 桁を超える数字は `int()` が ValueError になるので、文字列の側に回す（並べ替えを止めない）。
+    if text.isdecimal():
+        try:
+            return (kind, 0, int(text))
+        except ValueError:
+            pass
+    return (kind, 1, text)
 
 
 def _has_stable_key(item: Any) -> bool:
