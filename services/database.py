@@ -17,7 +17,7 @@ from typing import Any
 
 import aiosqlite
 
-SCHEMA_VERSION = 17
+SCHEMA_VERSION = 19
 
 SCHEMA_V1 = """
 CREATE TABLE IF NOT EXISTS schema_version (
@@ -580,9 +580,9 @@ CREATE TABLE IF NOT EXISTS backup_config (
 """
 
 
-# 分散スパム（クロスユーザー連投）検知時の一時スローモード。
-# 元の秒数と復元予定時刻を残し、再起動後も自動復元できるようにする。
-SCHEMA_V17 = """
+# v19: 分散スパム（クロスユーザー連投）検知時の一時スローモード。
+# 元の秒数・実際に設定した秒数・復元予定時刻を残し、再起動後も自動復元できるようにする。
+SCHEMA_V19 = """
 CREATE TABLE IF NOT EXISTS channel_guards (
     channel_id        INTEGER PRIMARY KEY,
     guild_id          INTEGER NOT NULL,
@@ -593,6 +593,108 @@ CREATE TABLE IF NOT EXISTS channel_guards (
     restore_at        TEXT,
     last_trigger_at   TEXT NOT NULL
 );
+"""
+
+# v17: 不正 Bot 追加・外部 Bot/Webhook 監視（`bot_guard`）。ギルドごとの明示 opt-in（既定 OFF）。
+#
+# - `anti_bot_add_enabled` / `bot_webhook_guard_enabled` はギルドが明示的に ON にしたときだけ動く。
+# - `allowed_bot_ids` / `allowed_webhook_ids` は正規の Bot・Webhook の許可リスト（既定は空）。
+# - `webhook_auto_delete_enabled` は「許可リスト外・2 回以上の違反・ON」の 3 条件が揃ったときだけ
+#   Webhook 本体を自動削除する許可フラグ（既定 OFF）。
+# - `bot_guard_exempt_channel_ids` は監視しないチャンネル（スレッドは親チャンネルも照合する）。
+# - `bot_guard_events` は Bot 追加・Webhook 違反の履歴（再追加の判定と監査に使う）。
+SCHEMA_V17 = """
+ALTER TABLE guild_settings ADD COLUMN anti_bot_add_enabled INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE guild_settings ADD COLUMN allowed_bot_ids TEXT NOT NULL DEFAULT '[]';
+ALTER TABLE guild_settings ADD COLUMN bot_webhook_guard_enabled INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE guild_settings ADD COLUMN webhook_auto_delete_enabled INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE guild_settings ADD COLUMN allowed_webhook_ids TEXT NOT NULL DEFAULT '[]';
+ALTER TABLE guild_settings ADD COLUMN bot_guard_exempt_channel_ids TEXT NOT NULL DEFAULT '[]';
+
+CREATE TABLE IF NOT EXISTS bot_guard_events (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    guild_id   INTEGER NOT NULL,
+    kind       TEXT    NOT NULL,
+    actor_id   INTEGER,
+    target_id  INTEGER NOT NULL,
+    channel_id INTEGER,
+    message_id INTEGER,
+    detail     TEXT    NOT NULL DEFAULT '',
+    dry_run    INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT    NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_bot_guard_events_target
+    ON bot_guard_events (guild_id, kind, target_id, created_at DESC);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_bot_guard_events_message
+    ON bot_guard_events (guild_id, message_id) WHERE message_id IS NOT NULL;
+"""
+
+
+# v18: スターボード（`starboard`）。ギルドごとの明示 opt-in（既定 OFF）と、
+# 転載先・絵文字・しきい値、転載対象チャンネルの明示許可、スターの記録、転載の記録。
+#
+# - 設定行が無い・OFF のギルドは、リアクションを受けても 1 行も作らない。
+# - 転載対象は `starboard_channels` に許可されたチャンネルだけ（転載先自身は自動で外す）。
+# - 誰が星を付けたかを `starboard_stars` に 1 行ずつ残す（自己スター・Bot は記録しない）。
+#   `reaction_type` は通常リアクションとスーパーリアクションの区別（同じ人の 1 票として
+#   数えつつ、片方だけ外したときに票を消さないため）。
+# - 転載は 1 メッセージにつき 1 件。`board_message_id` が NULL の間は「送信中」で、
+#   送信できたら条件付き UPDATE で ID を記録する（二重投稿を防ぐ）。
+# - `claim_token` は送信を確保した 1 本だけが記録・取り消しできるようにする所有トークン
+#   （古い送信が、取り直した新しい確保を消さない）。
+# - `attempt_at` は**実際に送信を試みた時刻**（確保では動かさない）。再起動後に「前回の
+#   送信が届いたか」を履歴で確かめる範囲の基準にする。`pending_channel_id` はそのときの
+#   転載先（転載先を変えたあとに、別のチャンネルを探して二重に送らないため）。
+SCHEMA_V18 = """
+CREATE TABLE IF NOT EXISTS starboard_config (
+    guild_id         INTEGER PRIMARY KEY,
+    enabled          INTEGER NOT NULL DEFAULT 0,
+    board_channel_id INTEGER,
+    emoji            TEXT    NOT NULL DEFAULT '⭐',
+    threshold        INTEGER NOT NULL DEFAULT 3,
+    updated_at       TEXT    NOT NULL,
+    updated_by       INTEGER
+);
+
+CREATE TABLE IF NOT EXISTS starboard_channels (
+    guild_id   INTEGER NOT NULL,
+    channel_id INTEGER NOT NULL,
+    added_at   TEXT    NOT NULL,
+    added_by   INTEGER,
+    PRIMARY KEY (guild_id, channel_id)
+);
+CREATE INDEX IF NOT EXISTS idx_starboard_channels_guild
+    ON starboard_channels (guild_id, added_at);
+
+CREATE TABLE IF NOT EXISTS starboard_stars (
+    guild_id          INTEGER NOT NULL,
+    source_message_id INTEGER NOT NULL,
+    user_id           INTEGER NOT NULL,
+    emoji             TEXT    NOT NULL,
+    reaction_type     TEXT    NOT NULL DEFAULT 'normal',
+    created_at        TEXT    NOT NULL,
+    PRIMARY KEY (guild_id, source_message_id, user_id, emoji, reaction_type)
+);
+CREATE INDEX IF NOT EXISTS idx_starboard_stars_message
+    ON starboard_stars (guild_id, source_message_id, emoji);
+
+CREATE TABLE IF NOT EXISTS starboard_entries (
+    guild_id          INTEGER NOT NULL,
+    source_message_id INTEGER NOT NULL,
+    source_channel_id INTEGER NOT NULL,
+    board_channel_id  INTEGER,
+    board_message_id  INTEGER,
+    author_id         INTEGER NOT NULL,
+    star_count        INTEGER NOT NULL DEFAULT 0,
+    claim_token       TEXT,
+    attempt_at        TEXT,
+    pending_channel_id INTEGER,
+    created_at        TEXT    NOT NULL,
+    updated_at        TEXT    NOT NULL,
+    PRIMARY KEY (guild_id, source_message_id)
+);
+CREATE INDEX IF NOT EXISTS idx_starboard_entries_guild
+    ON starboard_entries (guild_id, created_at DESC);
 """
 
 
@@ -614,6 +716,8 @@ MIGRATIONS: tuple[tuple[int, str], ...] = (
     (15, SCHEMA_V15),
     (16, SCHEMA_V16),
     (17, SCHEMA_V17),
+    (18, SCHEMA_V18),
+    (19, SCHEMA_V19),
 )
 
 
@@ -664,8 +768,15 @@ class Database:
         # 値そのものではなく「今も開いているトランザクション」の印を共有し、終了時に
         # 印を無効化する。そうしないと、ブロック内で作って終了後に動く子タスクが
         # 引き継いだ文脈のせいで永久に拒否されてしまう。
-        self._tx_context: ContextVar[object | None] = ContextVar(f"database-tx-{id(self)}", default=None)
+        # 値は（印, そのトランザクションを開いたタスク）。子タスクと区別するためにタスクも持つ。
+        self._tx_context: ContextVar[tuple[object, asyncio.Task[Any] | None] | None] = ContextVar(
+            f"database-tx-{id(self)}", default=None
+        )
         self._active_tx: set[object] = set()
+        # このタスクが今持っている読み取りの印（ネストした read() をそのまま通すため）。
+        self._read_context: ContextVar[tuple[object, asyncio.Task[Any] | None] | None] = ContextVar(
+            f"database-read-{id(self)}", default=None
+        )
         # このプロセスで実行中の確認メッセージ（`message.id`）。
         # プロセス停止で残った `executing` と、今も動いている処置を区別するために使う。
         self.active_claims: set[int] = set()
@@ -741,8 +852,20 @@ class Database:
 
     def _in_transaction(self) -> bool:
         """今の実行文脈（親・子タスク）が進行中のトランザクションの中にいるか。"""
-        marker = self._tx_context.get()
-        return marker is not None and marker in self._active_tx
+        entry = self._tx_context.get()
+        return entry is not None and entry[0] in self._active_tx
+
+    def _owns_transaction(self) -> bool:
+        """今のタスク自身がトランザクションを開いているか（子タスクは False）。"""
+        entry = self._tx_context.get()
+        if entry is None or entry[0] not in self._active_tx:
+            return False
+        return entry[1] is asyncio.current_task()
+
+    def _owns_read(self) -> bool:
+        """今のタスク自身が読み取りのロックを持っているか（子タスクは False）。"""
+        entry = self._read_context.get()
+        return entry is not None and entry[1] is asyncio.current_task()
 
     async def schema_version(self) -> int:
         if self._in_transaction():
@@ -810,7 +933,7 @@ class Database:
             conn = self.conn
             marker = object()
             self._active_tx.add(marker)
-            token = self._tx_context.set(marker)
+            token = self._tx_context.set((marker, asyncio.current_task()))
             try:
                 # `BEGIN` の待機中にキャンセルされると、aiosqlite はキューにある BEGIN を
                 # 実行してしまうことがある。開始からロールバックまでを try に入れる。
@@ -830,6 +953,39 @@ class Database:
             finally:
                 self._active_tx.discard(marker)
                 self._tx_context.reset(token)
+
+    @asynccontextmanager
+    async def read(self) -> AsyncIterator[aiosqlite.Connection]:
+        """書き込みと排他した読み取り（未コミットの書き込みを見ない）。
+
+        接続は 1 本を共有しているため、他のコルーチンが `transaction()` の中でまだ commit して
+        いない書き込みは、同じ接続の SELECT から見えてしまう（SQLite は同じ接続の未確定の
+        変更を読む）。判断に使う読み取りをここで行うと、書き込みが終わる（commit / rollback）
+        まで待ってから読むので、あとで取り消される値を判断に使わない。
+
+        すでにトランザクションの中（同じ実行文脈）から呼ばれたときは、そのトランザクションの
+        変更を読むのが正しいので、ロックを取らずに接続を返す（取ると停止する）。
+        """
+        if self._owns_transaction():
+            # トランザクションを開いた本人は、その変更を読むのが正しい。
+            yield self.conn
+            return
+        if self._in_transaction():
+            # トランザクション中の子タスク。ロックを待つと親を待って止まるので、明確に断る。
+            raise RuntimeError(
+                "トランザクション内の子タスクから read() は呼べません。"
+                "親のトランザクションが終わってから実行してください。"
+            )
+        if self._owns_read():
+            # 同じタスクのネストした読み取り（ロックは再入できない）。
+            yield self.conn
+            return
+        async with self._write_lock:
+            token = self._read_context.set((object(), asyncio.current_task()))
+            try:
+                yield self.conn
+            finally:
+                self._read_context.reset(token)
 
     async def write(self, sql: str, parameters: Sequence[Any] = ()) -> int:
         """1 文だけの書き込みを、他サービスのトランザクションと排他した状態で実行する。"""

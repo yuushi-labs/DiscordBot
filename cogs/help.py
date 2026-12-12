@@ -74,6 +74,13 @@ GENRES: tuple[Genre, ...] = (
         cog_names=("Sticky",),
     ),
     Genre(
+        key="starboard",
+        label="スターボード",
+        emoji="⭐",
+        summary="リアクションを集めたメッセージを、別のチャンネルへ自動で紹介します。",
+        cog_names=("Starboard",),
+    ),
+    Genre(
         key="tickets",
         label="チケット",
         emoji="🎫",
