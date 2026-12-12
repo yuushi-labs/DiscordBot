@@ -31,7 +31,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
@@ -361,7 +361,12 @@ async def _prune_old_autos(conn: Any, guild_id: int, rows: list[Any]) -> None:
     autos = [row for row in rows if _row_kind(row) == KIND_AUTO]
     remove_count = max(0, len(rows) + 1 - MAX_SLOTS)
     for row in list(reversed(autos))[:remove_count]:
-        await conn.execute("DELETE FROM backups WHERE id = ? AND guild_id = ?", (int(row["id"]), guild_id))
+        backup_id = int(row["id"])
+        # 消したバックアップの対応（リンク）は残さない（行が増え続けないように）。
+        await conn.execute(
+            "DELETE FROM backup_restore_links WHERE guild_id = ? AND backup_id = ?", (guild_id, backup_id)
+        )
+        await conn.execute("DELETE FROM backups WHERE id = ? AND guild_id = ?", (backup_id, guild_id))
 
 
 async def create_snapshot(
@@ -924,6 +929,11 @@ PREVIEW_LEGACY_NOTICE = (
     "旧形式（v1）のバックアップは managed・チャンネルの詳細項目などが保存されていないため、"
     "それらの比較と剥離は行いません（比較できる項目だけを表示します）。"
 )
+# カテゴリの権限を変えると、そのカテゴリと同期している子チャンネルの見え方も変わる。
+CATEGORY_SYNC_NOTICE = (
+    "カテゴリの権限上書きを変更するため、そのカテゴリと同期しているチャンネル"
+    "（バックアップに無い、あとから作られたものを含む）の閲覧権限も変わる可能性があります。"
+)
 # 閲覧権限の無いチャンネルの名前を伏せたときの案内。
 PREVIEW_HIDDEN_NOTICE = (
     "実行した人が閲覧できないチャンネルは、名前を「非公開チャンネル」と表示します（件数と種類はそのまま出します）。"
@@ -1061,7 +1071,11 @@ class RestoreChannel:
     kind: str
     name: str = ""
     category_id: int | None = None
+    # 親カテゴリのバックアップ上の ID（復元で新しく作ったカテゴリを引くため）。
+    category_backup_id: int | None = None
     category_known: bool = False
+    # 復元できない「閲覧拒否」があるため、作成時に @everyone から見えないようにする。
+    guard_private: bool = False
     position: int | None = None
     topic: str | None = None
     topic_known: bool = False
@@ -1116,6 +1130,11 @@ class RestorePlan:
     @property
     def overwrite_count(self) -> int:
         return sum(len(item.overwrites) for item in self.channel_items())
+
+    @property
+    def category_overwrite_updates(self) -> int:
+        """既存カテゴリの権限上書きを変える件数（同期している子チャンネルに影響しうる）。"""
+        return sum(1 for item in self.categories if item.overwrites and not item.creates)
 
 
 def _to_int(value: Any) -> int | None:
@@ -1222,6 +1241,8 @@ def _normalize_channel(raw: Any) -> tuple[dict[str, Any] | None, bool]:
         item["topic"] = _to_text(raw.get("topic"))
     if "category_id" in raw:
         item["category_id"] = _to_int(raw.get("category_id"))
+        # 読み替えても失わないよう、バックアップ上の親カテゴリ ID を残す。
+        item["category_origin_id"] = item["category_id"]
     for key in _CHANNEL_INT_FIELDS:
         if key in raw:
             item[key] = _to_int(raw.get(key))
@@ -1505,6 +1526,9 @@ class _OverwritePlan:
     restricted: list[str] = field(default_factory=list)
     # 復元されないロール（管理ロール・別ギルドなど）向けの上書きの件数。
     unavailable: int = 0
+    # 復元できずに落とす上書きのうち「閲覧を拒否している」ものの件数。
+    # これを落とすとチャンネルが意図より広く見えるため、新規作成時に @everyone の閲覧を守る。
+    dropped_view_denies: int = 0
     # 実際に適用する内容（`("role", ID) -> {"allow": .., "deny": ..}`）。テストで検証できるように残す。
     effective: dict[tuple[str, int], dict[str, int]] = field(default_factory=dict)
     # このうち、実際に追加・変更するもの（`(ロール ID, allow, deny)`）。復元の実行に使う。
@@ -1538,11 +1562,16 @@ def _plan_overwrites(
     added = 0
     changed = 0
     for (target_type, target_id), values in target.items():
+        deny_bits = int(values.get("deny", 0))
         if target_type != "role":
             plan.out_of_scope += 1
+            if deny_bits & role_validation.VIEW_CHANNEL:
+                plan.dropped_view_denies += 1
             continue
         if available_role_ids is not None and target_id != default_role_id and target_id not in available_role_ids:
             plan.unavailable += 1
+            if deny_bits & role_validation.VIEW_CHANNEL:
+                plan.dropped_view_denies += 1
             continue
         role_name = role_names.get(target_id) or f"ID {target_id}"
         allow = int(values.get("allow", 0))
@@ -1832,7 +1861,9 @@ class _PreviewBuilder:
             kind=str(channel.get("type") or CHANNEL_TYPE_TEXT),
             name=str(channel.get("name") or f"channel-{origin_id}"),
             category_id=_to_int(channel.get("category_id")),
+            category_backup_id=_to_int(channel.get("category_origin_id")),
             category_known="category_id" in channel,
+            guard_private=ow_plan.dropped_view_denies > 0,
             position=position,
             topic=_to_text(channel.get("topic")),
             topic_known="topic" in channel,
@@ -1847,6 +1878,8 @@ class _PreviewBuilder:
         """カテゴリは先に、それ以外はチャンネルとして実行計画に入れる（実行順は Cog 側）。"""
         if spec.kind == CHANNEL_TYPE_CATEGORY:
             self.plan.categories.append(spec)
+            if not spec.creates and spec.overwrites and CATEGORY_SYNC_NOTICE not in self.preview.notes:
+                self.preview.notes.append(CATEGORY_SYNC_NOTICE)
         else:
             self.plan.channels.append(spec)
 
@@ -1943,3 +1976,14 @@ def build_preview(
         hidden_channel_ids=frozenset(hidden_channel_ids),
     )
     return builder.build()
+
+
+def plan_digest(plan: RestorePlan) -> str:
+    """復元プランの内容を表す SHA-256（確認した差分と実行する内容が同じか確かめる）。
+
+    `/backup restore` はプレビューを見せたあとに Modal で ID を入力させるまでに時間が空く。
+    その間にサーバーの構成が変わると、見せた差分と実行内容がずれるため、確認したときの
+    プランの指紋を `view_states` に保存し、実行直前に作り直したプランと比べる。
+    """
+    text = json.dumps(asdict(plan), ensure_ascii=False, sort_keys=True, default=str)
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()

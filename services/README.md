@@ -32,7 +32,7 @@
 
 | ファイルパス | 機能概要 | 主に扱うテーブル | 利用元（Cog / Web） | 備考 |
 | --- | --- | --- | --- | --- |
-| `services/database.py` | SQLite 接続・PRAGMA・マイグレーション・トランザクション・`VACUUM INTO` バックアップ | 全テーブル / `schema_version` | 全 Cog / Web | 接続の唯一の入口（スキーマ v19） |
+| `services/database.py` | SQLite 接続・PRAGMA・マイグレーション・トランザクション・`VACUUM INTO` バックアップ | 全テーブル / `schema_version` | 全 Cog / Web | 接続の唯一の入口（スキーマ v20） |
 | `services/update.py` | 自己更新（`git pull --ff-only` の実行と結果分類、`requirements*.txt` 変更時の `pip install`、`.env.example` に増えた項目の `.env` への自動追記） | なし | `cogs/owner.py`（`/update`）・`main.py`（起動時の `sync_env_at_startup()`） | Discord 非依存。失敗理由を日本語に分類し、成功時だけ再起動する。`.env` は既存の値を変えず、差分が無ければ書き換えない |
 | `services/bot_bridge.py` | Bot → Web の読み取り専用スナップショット（ギルド名・チャンネル・ロール・レイテンシ・稼働時間）。`discord` 非依存 | なし（メモリ） | `main.py` / `web/` | 同一プロセスで動く Web が Bot のライブ状態を参照するためのブリッジ |
 | `services/command_stats.py` | コマンド実行の日別集計（成功 / 失敗） | `command_stats` | `main.py` / `web/` | 統計画面の「よく使うコマンド」の元データ |
@@ -502,6 +502,7 @@
 | `ensure_same_guild(payload, guild_id)` | payload の `guild.id` が別ギルドなら `PreviewGuildMismatch`（同一ギルド限定）。`id` が読めない・範囲外なら fail-closed。`get_snapshot()` / `delete_snapshot()` も範囲外の ID は `None` にする（SQLite の `OverflowError` を出さない） |
 | `permission_names_for_bits(bits)` / `DISPLAY_PERMISSION_BITS` | 権限ビットを表示用の権限名に直す（危険権限は `services/role_validation.PERMISSION_BITS` が唯一の出どころ） |
 | `PreviewItem` / `PreviewChange` / `PreviewSkip` / `StrippedPermission` / `BackupPreview` | 差分の結果。`BackupPreview.creates_of(kind)`・`unchanged_of(kind)`・`stripped_count`・`skip_counts()` を Embed 側が使う。`BackupPreview.plan` に復元の実行計画（`RestorePlan`）が入る |
+| `plan_digest(plan)` | 復元プランの SHA-256。`/backup restore` が「確認した差分」と「実行する内容」を比べる（構成が変わっていたら実行しない） |
 | `RestorePlan` / `RestoreRole` / `RestoreChannel` / `RestoreOverwrite` | 復元プラン。`build_preview()` がプレビューと同じ計算から作り、Cog の `apply_restore_plan()` がそのまま実行する。`current_id` が `None` なら作成、値が `None` の項目は「変更しない」。`links` を渡すとバックアップ上の ID を実際の ID に読み替える（冪等な再実行） |
 | `await get_restore_links(db, guild_id, backup_id)` | 復元で作った項目の対応 `{("role"|"channel", バックアップ上の ID): 実際の ID}` |
 | `await add_restore_link(db, guild_id, backup_id, *, kind, backup_target_id, live_id)` | 1 件の対応を保存（同じキーは上書き）。作成直後に 1 件ずつ呼び、途中で止まっても作り直さない |
