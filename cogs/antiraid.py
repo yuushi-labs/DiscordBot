@@ -54,6 +54,12 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
+
+def _monotonic() -> float:
+    """クールダウン用の単調時計（テストで差し替えられるよう 1 か所にまとめる）。"""
+    return time.monotonic()
+
+
 _AUDIT_ACTIONS = {
     discord.AuditLogAction.channel_delete: "channel_delete",
     discord.AuditLogAction.channel_create: "channel_create",
@@ -1821,8 +1827,8 @@ class AntiRaid(commands.Cog):
     async def _guard_channel(self, channel: discord.abc.GuildChannel, settings: GuildSettings) -> str:
         """検知したチャンネルを一時スローモードにする。実行したこと（又はできなかった理由）を返す。
 
-        元の秒数を保存して一定時間後に自動で戻す。ドライラン中・権限不足・クールダウン中は
-        変更せず、その旨を返して通知だけにとどめる（安全にフォールバック）。
+        元の秒数は API から取り直した最新値で保存し、一定時間後に自動で戻す。
+        ドライラン中・権限不足・クールダウン中は変更せず、その旨を返して通知だけにとどめる。
         """
         seconds = tuning.CROSS_SPAM_SLOWMODE_SECONDS
         if settings.dry_run:
@@ -1831,7 +1837,21 @@ class AntiRaid(commands.Cog):
             return "テキストチャンネル以外なのでスローモードは変更せず通知のみ"
         if not self._can_manage_channel(channel):
             return "Bot にチャンネル管理権限がないため通知のみ"
-        original = max(0, int(getattr(channel, "slowmode_delay", 0) or 0))
+        try:
+            # キャッシュの値は古いことがある（モデレーターが直前に変えた・編集直後の遅延）。
+            # 適用前にも API から最新の状態を取り、その値で「触ってよいか」と元の秒数を決める
+            # （古い 0 秒を保存すると、あとで 30 秒の設定を 0 秒へ戻してしまう）。
+            fresh = await self.bot.fetch_channel(channel.id)
+        except (discord.Forbidden, discord.NotFound):
+            return "最新の状態を取得できないためスローモードは変更せず通知のみ"
+        except (discord.HTTPException, OSError):
+            logger.warning("最新のスローモードを取得できないため変更を見送ります channel=%s", channel.id)
+            return "最新の状態を取得できなかったためスローモードは変更せず通知のみ"
+        if not isinstance(fresh, discord.TextChannel):
+            return "テキストチャンネル以外なのでスローモードは変更せず通知のみ"
+        if not self._can_manage_channel(fresh):
+            return "Bot にチャンネル管理権限がないため通知のみ"
+        original = max(0, int(getattr(fresh, "slowmode_delay", 0) or 0))
         if original >= seconds:
             # すでに同じかそれ以上に遅い。元の値を壊さないよう触らない。
             return f"すでにスローモード {original} 秒のため変更なし"
@@ -1845,7 +1865,7 @@ class AntiRaid(commands.Cog):
         if guard is None:
             return "一時スローモードはクールダウン中（又は発動中）のため通知のみ"
         try:
-            await channel.edit(slowmode_delay=seconds, reason="荒らし対策: 分散スパム（クロスユーザー連投）")
+            await fresh.edit(slowmode_delay=seconds, reason="荒らし対策: 分散スパム（クロスユーザー連投）")
         except discord.HTTPException:
             # 設定できなかったら復元待ちを残さない（後で元の値へ戻す必要がない）。
             await slowmode.finish(self.bot.db, channel.id)
@@ -1883,13 +1903,17 @@ class AntiRaid(commands.Cog):
         if cluster is None:
             return False
 
+        # クラスタの判定は投稿の到着時刻（now）で行い、「どのくらい前に加算したか」の
+        # クールダウンだけは実際に処理した時刻で測る（招待一覧の取得等で待たされた場合に、
+        # 加算の間隔を短く見て二重に加算しないため）。
+        processed_at = _monotonic()
         # 同じ顔ぶれのクラスタで、短時間に何度も通知・加算を繰り返さない。
         # 別の顔ぶれのクラスタが交互に来ても、それぞれのクールダウンを保つ。
         alert_key = (*channel_key, frozenset(cluster.author_ids))
         previous = self._cross_alert.get(alert_key)
-        if previous is not None and now - previous < tuning.CROSS_SPAM_CLUSTER_COOLDOWN_SECONDS:
+        if previous is not None and processed_at - previous < tuning.CROSS_SPAM_CLUSTER_COOLDOWN_SECONDS:
             return True
-        self._cross_alert[alert_key] = now
+        self._cross_alert[alert_key] = processed_at
 
         weight = antispam.total_weight([antispam.Signal("cross_spam")], heat.weights_for(settings.overrides))
         added: dict[int, float] = {}
@@ -1901,21 +1925,27 @@ class AntiRaid(commands.Cog):
                 # クールダウン中の人・すでに積んでいる人は「加算待ち」に数えない
                 # （通知で実際には加算されない人を待ちとして見せない）。
                 last_heat = self._cross_heat.get(heat_key)
-                if last_heat is not None and now - last_heat < tuning.CROSS_SPAM_CLUSTER_COOLDOWN_SECONDS:
+                if last_heat is not None and processed_at - last_heat < tuning.CROSS_SPAM_CLUSTER_COOLDOWN_SECONDS:
                     continue
                 if heat_key not in self._deferred_cross:
                     self._deferred_cross[heat_key] = (weight, message.channel.id)
                     queued.append(user_id)
                 continue
-            total_heat = await self._add_cross_heat(
-                message,
-                settings,
-                user_id,
-                weight,
-                now,
-                channel_id=message.channel.id,
-                message_id=message.id if user_id == message.author.id else None,
-            )
+            try:
+                total_heat = await self._add_cross_heat(
+                    message,
+                    settings,
+                    user_id,
+                    weight,
+                    processed_at,
+                    channel_id=message.channel.id,
+                    message_id=message.id if user_id == message.author.id else None,
+                )
+            except Exception:
+                # 1 人の加算失敗でクラスタ全体の加算・スローモード・通知を止めない
+                # （`_add_cross_heat` は自分のクールダウン予約を戻すので、次の検知で再試行できる）。
+                logger.exception("分散スパムの Heat を加算できませんでした guild=%s user=%s", message.guild.id, user_id)
+                continue
             if total_heat is not None:
                 added[user_id] = total_heat
 
@@ -2052,7 +2082,11 @@ class AntiRaid(commands.Cog):
         channel_id: int,
         message_id: int | None = None,
     ) -> float | None:
-        """分散スパムの Heat を 1 人分加算し、検知として記録する（クールダウン中は None）。"""
+        """分散スパムの Heat を 1 人分加算し、検知として記録する（クールダウン中は None）。
+
+        `now` は加算を実際に処理した時刻（`time.monotonic()`）を渡す。投稿の到着時刻を
+        渡すと、処理が遅れたときに実際の加算間隔より短い間隔で再加算してしまう。
+        """
         heat_key = (message.guild.id, user_id)
         last_heat = self._cross_heat.get(heat_key)
         if last_heat is not None and now - last_heat < tuning.CROSS_SPAM_CLUSTER_COOLDOWN_SECONDS:
