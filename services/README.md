@@ -141,6 +141,7 @@
 | `await backup_to(path)` | WAL 中の DB を 1 ファイルへ複製 |
 | `transaction()` | 接続単位で排他した書き込みトランザクション。`async with db.transaction() as conn:` で `BEGIN IMMEDIATE` 〜 `commit()` / `rollback()` を 1 本のロックで直列化する（内部で `commit()` するサービス関数の書き込みは巻き戻せない点に注意） |
 | `await write(sql, params)` | 1 文だけの書き込みを、他サービスのトランザクションと排他して実行する |
+| `read()` | 書き込みと排他した読み取り。`async with db.read() as conn:` で、他のコルーチンの**未コミットの書き込み**（あとで rollback されうる値）を見ずに読む。判断に使う読み取りに使う（トランザクション内から呼ぶとその接続をそのまま返す） |
 
 - `pragma()` / `schema_version()` / `backup_to()` は `transaction()` の中から呼ぶと、ロック待ちで止まらず即 `RuntimeError` になる（コミット後に呼ぶ）。
 - トランザクションの所有者は contextvar で子タスクにも伝わるため、`transaction()` の中で作った子タスクから DB を書きに行っても即 `RuntimeError` になる。

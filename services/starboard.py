@@ -356,18 +356,20 @@ def _row_to_entry(row: Any) -> StarboardEntry:
 # --------------------------------------------------------------------------- #
 async def get_config(db: Database, guild_id: int) -> StarboardConfig:
     """設定を返す。未保存なら OFF の既定値を返し、DB には書き込まない。"""
-    cursor = await db.conn.execute("SELECT * FROM starboard_config WHERE guild_id = ?", (guild_id,))
-    row = await cursor.fetchone()
-    await cursor.close()
+    async with db.read() as conn:
+        cursor = await conn.execute("SELECT * FROM starboard_config WHERE guild_id = ?", (guild_id,))
+        row = await cursor.fetchone()
+        await cursor.close()
     if row is None:
         return StarboardConfig(guild_id=guild_id)
     return _row_to_config(row)
 
 
 async def has_config(db: Database, guild_id: int) -> bool:
-    cursor = await db.conn.execute("SELECT 1 FROM starboard_config WHERE guild_id = ?", (guild_id,))
-    row = await cursor.fetchone()
-    await cursor.close()
+    async with db.read() as conn:
+        cursor = await conn.execute("SELECT 1 FROM starboard_config WHERE guild_id = ?", (guild_id,))
+        row = await cursor.fetchone()
+        await cursor.close()
     return row is not None
 
 
@@ -486,22 +488,25 @@ async def touch_config(db: Database, guild_id: int, *, updated_by: int | None) -
 # --------------------------------------------------------------------------- #
 async def list_allowed(db: Database, guild_id: int) -> list[int]:
     """転載対象として許可されたチャンネル ID を、許可した順に返す。"""
-    cursor = await db.conn.execute(
-        "SELECT channel_id FROM starboard_channels WHERE guild_id = ? ORDER BY added_at ASC, channel_id ASC LIMIT ?",
-        (guild_id, MAX_ALLOWED_CHANNELS),
-    )
-    rows = await cursor.fetchall()
-    await cursor.close()
+    async with db.read() as conn:
+        cursor = await conn.execute(
+            "SELECT channel_id FROM starboard_channels WHERE guild_id = ? "
+            "ORDER BY added_at ASC, channel_id ASC LIMIT ?",
+            (guild_id, MAX_ALLOWED_CHANNELS),
+        )
+        rows = await cursor.fetchall()
+        await cursor.close()
     return [int(row["channel_id"]) for row in rows]
 
 
 async def is_allowed(db: Database, guild_id: int, channel_id: int) -> bool:
-    cursor = await db.conn.execute(
-        "SELECT 1 FROM starboard_channels WHERE guild_id = ? AND channel_id = ?",
-        (guild_id, channel_id),
-    )
-    row = await cursor.fetchone()
-    await cursor.close()
+    async with db.read() as conn:
+        cursor = await conn.execute(
+            "SELECT 1 FROM starboard_channels WHERE guild_id = ? AND channel_id = ?",
+            (guild_id, channel_id),
+        )
+        row = await cursor.fetchone()
+        await cursor.close()
     return row is not None
 
 
@@ -624,15 +629,16 @@ async def remove_star(db: Database, guild_id: int, source_message_id: int, user_
 async def count_stars(db: Database, guild_id: int, source_message_id: int, emoji: str) -> int:
     """そのメッセージに付いたスターの数（記録済みの分だけ）。"""
     key = normalize_emoji(emoji)
-    cursor = await db.conn.execute(
-        """
-        SELECT COUNT(*) AS n FROM starboard_stars
-        WHERE guild_id = ? AND source_message_id = ? AND emoji = ?
-        """,
-        (guild_id, int(source_message_id), key),
-    )
-    row = await cursor.fetchone()
-    await cursor.close()
+    async with db.read() as conn:
+        cursor = await conn.execute(
+            """
+            SELECT COUNT(*) AS n FROM starboard_stars
+            WHERE guild_id = ? AND source_message_id = ? AND emoji = ?
+            """,
+            (guild_id, int(source_message_id), key),
+        )
+        row = await cursor.fetchone()
+        await cursor.close()
     return int(row["n"]) if row is not None else 0
 
 
@@ -723,23 +729,24 @@ async def get_publish_state(db: Database, guild_id: int, channel_id: int) -> Pub
     「許可は古い・転載先は新しい」といった食い違った判断になる。1 文で読んで同時点の値にする。
     設定行が無ければ `None`。
     """
-    cursor = await db.conn.execute(
-        """
-        SELECT c.enabled AS enabled,
-               c.board_channel_id AS board_channel_id,
-               c.emoji AS emoji,
-               c.threshold AS threshold,
-               EXISTS(
-                   SELECT 1 FROM starboard_channels s
-                   WHERE s.guild_id = c.guild_id AND s.channel_id = ?
-               ) AS allowed
-        FROM starboard_config c
-        WHERE c.guild_id = ?
-        """,
-        (int(channel_id), guild_id),
-    )
-    row = await cursor.fetchone()
-    await cursor.close()
+    async with db.read() as conn:
+        cursor = await conn.execute(
+            """
+            SELECT c.enabled AS enabled,
+                   c.board_channel_id AS board_channel_id,
+                   c.emoji AS emoji,
+                   c.threshold AS threshold,
+                   EXISTS(
+                       SELECT 1 FROM starboard_channels s
+                       WHERE s.guild_id = c.guild_id AND s.channel_id = ?
+                   ) AS allowed
+            FROM starboard_config c
+            WHERE c.guild_id = ?
+            """,
+            (int(channel_id), guild_id),
+        )
+        row = await cursor.fetchone()
+        await cursor.close()
     if row is None:
         return None
     try:
@@ -763,35 +770,38 @@ async def get_publish_state(db: Database, guild_id: int, channel_id: int) -> Pub
 # 転載の記録（1 メッセージ 1 件・二重投稿の防止）
 # --------------------------------------------------------------------------- #
 async def get_entry(db: Database, guild_id: int, source_message_id: int) -> StarboardEntry | None:
-    cursor = await db.conn.execute(
-        "SELECT * FROM starboard_entries WHERE guild_id = ? AND source_message_id = ?",
-        (guild_id, int(source_message_id)),
-    )
-    row = await cursor.fetchone()
-    await cursor.close()
+    async with db.read() as conn:
+        cursor = await conn.execute(
+            "SELECT * FROM starboard_entries WHERE guild_id = ? AND source_message_id = ?",
+            (guild_id, int(source_message_id)),
+        )
+        row = await cursor.fetchone()
+        await cursor.close()
     return _row_to_entry(row) if row is not None else None
 
 
 async def list_entries(db: Database, guild_id: int, *, limit: int = MAX_LISTED_ENTRIES) -> list[StarboardEntry]:
     """ギルドの**転載済み**の記録を新しい順に返す（送信中の確保は含めない）。"""
-    cursor = await db.conn.execute(
-        "SELECT * FROM starboard_entries WHERE guild_id = ? AND board_message_id IS NOT NULL "
-        "ORDER BY created_at DESC, source_message_id DESC LIMIT ?",
-        (guild_id, max(1, min(int(limit), MAX_LISTED_ENTRIES))),
-    )
-    rows = await cursor.fetchall()
-    await cursor.close()
+    async with db.read() as conn:
+        cursor = await conn.execute(
+            "SELECT * FROM starboard_entries WHERE guild_id = ? AND board_message_id IS NOT NULL "
+            "ORDER BY created_at DESC, source_message_id DESC LIMIT ?",
+            (guild_id, max(1, min(int(limit), MAX_LISTED_ENTRIES))),
+        )
+        rows = await cursor.fetchall()
+        await cursor.close()
     return [_row_to_entry(row) for row in rows]
 
 
 async def count_entries(db: Database, guild_id: int) -> int:
     """ギルドの**転載済み**の件数（送信中の確保は数えない）。"""
-    cursor = await db.conn.execute(
-        "SELECT COUNT(*) AS n FROM starboard_entries WHERE guild_id = ? AND board_message_id IS NOT NULL",
-        (guild_id,),
-    )
-    row = await cursor.fetchone()
-    await cursor.close()
+    async with db.read() as conn:
+        cursor = await conn.execute(
+            "SELECT COUNT(*) AS n FROM starboard_entries WHERE guild_id = ? AND board_message_id IS NOT NULL",
+            (guild_id,),
+        )
+        row = await cursor.fetchone()
+        await cursor.close()
     return int(row["n"]) if row is not None else 0
 
 

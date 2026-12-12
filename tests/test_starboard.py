@@ -1357,3 +1357,35 @@ async def test_recount_counts_a_user_who_left_one_of_two_reaction_types(bot, db)
         await cog.on_raw_reaction_add(_payload())
     assert len(board.sent) == 1
     assert await starboard_service.count_stars(db, GUILD, 500, "⭐") == 1
+
+
+async def test_publish_state_does_not_see_uncommitted_allowance(db) -> None:
+    """あとで取り消される（未コミットの）許可を、転載の判断に使わない。"""
+    import asyncio as _asyncio
+
+    await starboard_service.save_config(db, GUILD, board_channel_id=BOARD, updated_by=7)
+    started = _asyncio.Event()
+    release = _asyncio.Event()
+
+    async def writer() -> None:
+        try:
+            async with db.transaction() as conn:
+                await conn.execute(
+                    "INSERT INTO starboard_channels (guild_id, channel_id, added_at) VALUES (?, ?, ?)",
+                    (GUILD, CHANNEL, "2026-12-12T00:00:00+00:00"),
+                )
+                started.set()
+                await release.wait()
+                raise RuntimeError("rollback")
+        except RuntimeError:
+            return
+
+    task = _asyncio.create_task(writer())
+    await started.wait()
+    read_task = _asyncio.create_task(starboard_service.get_publish_state(db, GUILD, CHANNEL))
+    await _asyncio.sleep(0.05)
+    assert not read_task.done(), "未コミットの書き込みを待たずに読んでいます"
+    release.set()
+    state = await read_task
+    await task
+    assert state is not None and state.allowed is False

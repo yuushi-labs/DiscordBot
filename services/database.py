@@ -848,6 +848,24 @@ class Database:
                 self._active_tx.discard(marker)
                 self._tx_context.reset(token)
 
+    @asynccontextmanager
+    async def read(self) -> AsyncIterator[aiosqlite.Connection]:
+        """書き込みと排他した読み取り（未コミットの書き込みを見ない）。
+
+        接続は 1 本を共有しているため、他のコルーチンが `transaction()` の中でまだ commit して
+        いない書き込みは、同じ接続の SELECT から見えてしまう（SQLite は同じ接続の未確定の
+        変更を読む）。判断に使う読み取りをここで行うと、書き込みが終わる（commit / rollback）
+        まで待ってから読むので、あとで取り消される値を判断に使わない。
+
+        すでにトランザクションの中（同じ実行文脈）から呼ばれたときは、そのトランザクションの
+        変更を読むのが正しいので、ロックを取らずに接続を返す（取ると停止する）。
+        """
+        if self._in_transaction():
+            yield self.conn
+            return
+        async with self._write_lock:
+            yield self.conn
+
     async def write(self, sql: str, parameters: Sequence[Any] = ()) -> int:
         """1 文だけの書き込みを、他サービスのトランザクションと排他した状態で実行する。"""
         async with self.transaction() as conn:
