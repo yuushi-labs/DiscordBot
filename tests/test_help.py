@@ -262,13 +262,47 @@ async def test_resolve_viewer_permissions_and_owners(bot, monkeypatch):
     assert guild_owner.is_guild_owner and guild_owner.sees_admin_commands
 
     monkeypatch.setattr(bot, "owner_id", MEMBER_ID, raising=False)
-    # DM はサーバー権限を持たないため、Bot オーナーでも「全員向け」だけ
+    # DM はサーバー権限を判定できないため、リファレンスとして全コマンドを表示する
     bot_owner_dm = await help_cog.resolve_viewer(bot, _member(MEMBER_ID), None)
-    assert not bot_owner_dm.is_bot_owner
-    assert not bot_owner_dm.sees_admin_commands
+    assert bot_owner_dm.is_bot_owner
+    assert bot_owner_dm.sees_admin_commands
+    assert not bot_owner_dm.in_guild
 
+    # 一般ユーザーでも DM では管理者向けまで見えるが、👑 オーナー専用は見えない。
     dm = await help_cog.resolve_viewer(bot, _member(MEMBER_ID + 1), None)
-    assert not dm.sees_admin_commands
+    assert not dm.is_bot_owner
+    assert dm.sees_admin_commands
+    assert not dm.in_guild
+
+    # 実行者が分からないときは保守的に「全員向け」だけ。
+    anonymous = await help_cog.resolve_viewer(bot, None, None)
+    assert not anonymous.sees_admin_commands
+    assert not anonymous.in_guild
+
+
+async def test_dm_help_lists_every_command_as_a_reference(bot, monkeypatch):
+    """DM では Bot オーナーは文字通り全件、一般ユーザーは 👑 オーナー専用以外の全件を見られる。"""
+    monkeypatch.setattr(bot, "owner_id", MEMBER_ID, raising=False)
+    every = help_cog.display_commands(bot)
+
+    owner_viewer = await help_cog.resolve_viewer(bot, _member(MEMBER_ID), None)
+    owner_grouped = help_cog.commands_by_genre(bot, owner_viewer)
+    assert sum(len(commands_in_genre) for commands_in_genre in owner_grouped.values()) == len(every)
+    assert owner_grouped["owner"]
+    assert "owner" in {page.genre_key for page in help_cog.help_pages(bot, owner_viewer)}
+
+    member_viewer = await help_cog.resolve_viewer(bot, _member(MEMBER_ID + 1), None)
+    member_grouped = help_cog.commands_by_genre(bot, member_viewer)
+    expected = [
+        command
+        for command in every
+        if help_cog.command_visible(command, help_cog.Viewer(is_guild_owner=True, is_admin=True, in_guild=False))
+    ]
+    assert sum(len(commands_in_genre) for commands_in_genre in member_grouped.values()) == len(expected)
+    assert member_grouped["owner"] == []
+    # サーバー専用・管理者向けも参照用に見えている。
+    assert any(help_cog.permission_badge(command).startswith("🛡️") for command in member_grouped["manage"])
+    assert any(help_cog.is_guild_only(command) for command in member_grouped["manage"])
 
 
 async def test_bot_owner_detection_handles_teams_and_cache(bot, monkeypatch):
@@ -578,23 +612,40 @@ def test_fallback_group_uses_its_slash_name(bot):
     assert "/embed" not in names
 
 
-def test_overview_hides_guild_only_shortcuts_in_dm(bot):
-    """DM ではサーバー専用（guild_only）のプレフィックスショートカットを案内しない。"""
+def test_overview_lists_all_shortcuts_in_dm(bot):
+    """DM でもショートカットを全部案内し、サーバー専用は分けて示す。"""
     genre = help_cog.GENRE_BY_KEY["overview"]
-    guild_text = "\n".join(
-        embed_field.value
-        for embed_field in help_cog.build_genre_embed(bot, genre, 1, help_cog.Viewer(is_admin=True)).fields
-    )
-    dm_text = "\n".join(
+    viewer = help_cog.Viewer(is_admin=True, in_guild=False)
+    embed = help_cog.build_genre_embed(bot, genre, 1, viewer)
+    text = "\n".join(embed_field.value for embed_field in embed.fields)
+    names = [embed_field.name for embed_field in embed.fields]
+    assert "`.!backup`" in text
+    assert "`.!giveaway`" in text
+    assert "`.!levels`" in text
+    # サーバー専用のショートカットは専用のフィールドにまとめ、実行場所を添える。
+    server_only = next(name for name in names if "サーバー専用" in name)
+    assert server_only
+    assert "サーバー内でのみ実行できます" in text
+
+
+def test_overview_notes_that_dm_is_a_reference(bot):
+    genre = help_cog.GENRE_BY_KEY["overview"]
+    dm_usage = next(
         embed_field.value
         for embed_field in help_cog.build_genre_embed(
             bot, genre, 1, help_cog.Viewer(is_admin=True, in_guild=False)
         ).fields
+        if embed_field.name == "使い方"
     )
-    assert "`.!backup`" in guild_text
-    assert "`.!backup`" not in dm_text
-    assert "`.!giveaway`" in guild_text
-    assert "`.!giveaway`" not in dm_text
+    assert "DM ではコマンドリファレンスとして全コマンドを表示" in dm_usage
+    assert "サーバー専用のコマンドはサーバー内で実行" in dm_usage
+
+    guild_usage = next(
+        embed_field.value
+        for embed_field in help_cog.build_genre_embed(bot, genre, 1, help_cog.Viewer(is_admin=True)).fields
+        if embed_field.name == "使い方"
+    )
+    assert "コマンドリファレンス" not in guild_usage
 
 
 def test_overview_lists_prefix_only_shortcuts(bot):

@@ -6,6 +6,8 @@ Button（前へ / 次へ / 目次）と Select（ジャンル直接選択）で�
 - ジャンル内はコマンド件数と Embed の文字数の両方で動的にページ分割する（25 フィールド / 6000 文字対策）。
 - スラッシュに同期されない `fallback` なしの `HybridGroup` 親は一覧・検索・件数から除外する。
 - 実行者に権限がない管理者・オーナー向けコマンドは、目次・ジャンル・検索から隠す。
+- DM ではサーバーの権限を判定できないため、コマンドリファレンスとして全コマンドを表示する
+  （👑 オーナー専用だけは Bot オーナー本人に限る。サーバー専用コマンドはサーバー内で実行する旨を添える）。
 """
 
 from __future__ import annotations
@@ -177,7 +179,7 @@ class Viewer:
     is_bot_owner: bool = False
     is_guild_owner: bool = False
     is_admin: bool = False
-    # サーバー内での表示か（DM では guild_only のショートカットを案内しない）。
+    # サーバー内での表示か（DM ではリファレンス表示として全コマンドを出し、案内文を変える）。
     in_guild: bool = True
 
     @property
@@ -257,20 +259,23 @@ def prefix_only_groups(bot: DiscordBot, viewer: Viewer | None = None) -> list[co
     `fallback` がなくても `invoke_without_command=True` のグループは、
     `.!backup` のようにプレフィックスで直接実行できる。行を出すとサブコマンドと
     二重表示になるため、目次にまとめて「プレフィックス専用」として案内する。
-    DM ではサーバー専用（`guild_only`）のショートカットは案内しない。
+    DM でも一覧を全部見られるようにする方針なので、サーバー専用（`guild_only`）の
+    ショートカットも含めて返し、DM での案内の分け方は `build_genre_embed` 側で行う。
     """
     groups = []
     for command in hybrid_commands(bot):
         if not is_hidden_group(command) or not getattr(command, "invoke_without_command", False):
             continue
-        if viewer is not None:
-            if not command_visible(command, viewer):
-                continue
-            if not viewer.in_guild and is_guild_only(command):
-                continue
+        if viewer is not None and not command_visible(command, viewer):
+            continue
         groups.append(command)
     groups.sort(key=lambda command: command.qualified_name)
     return groups
+
+
+def shortcut_list(commands_in_group: list[commands.Command]) -> str:
+    """プレフィックス専用ショートカットを `.!backup` 形式で列挙する。"""
+    return "、".join(f"`{PREFIX}{command.qualified_name}`" for command in commands_in_group)
 
 
 def commands_by_genre(bot: DiscordBot, viewer: Viewer | None = None) -> dict[str, list[commands.Command]]:
@@ -412,12 +417,18 @@ async def resolve_viewer(
 ) -> Viewer:
     """ヘルプを見ている人の表示権限を調べる。
 
-    DM はサーバー権限を持たないため、Bot オーナーでも「全員向け」だけを表示する
-    （サーバー向けのコマンドは DM では実行できない）。
+    DM はサーバーの権限を判定できない。そのため DM ではコマンドリファレンスとして
+    全コマンドを表示できるよう、管理者・サーバーオーナー相当として扱う
+    （`👑 オーナー` だけは `is_bot_owner` に従うので、Bot オーナー本人以外には
+    Bot オーナー専用コマンドは出ない）。サーバー専用コマンドは DM では実行できない旨を
+    目次に添える（`build_genre_embed`）。
     """
-    if user is None or guild is None:
+    if user is None:
         return Viewer(in_guild=False)
     is_bot_owner = await _is_bot_owner(bot, user)
+    if guild is None:
+        # サーバー権限が分からないので、参照用に管理者向けも含めて表示する。
+        return Viewer(is_bot_owner=is_bot_owner, is_guild_owner=True, is_admin=True, in_guild=False)
     is_guild_owner = getattr(user, "id", None) == getattr(guild, "owner_id", None)
     is_admin = _has_admin_permission(user) or await _has_admin_role(bot, user, guild)
     return Viewer(is_bot_owner=is_bot_owner, is_guild_owner=is_guild_owner, is_admin=is_admin, in_guild=True)
@@ -593,19 +604,38 @@ def build_genre_embed(
             f"コマンドは `/コマンド名` と `{PREFIX}コマンド名` のどちらでも実行できます"
             f"（例: `/help` と `{PREFIX}help`）。"
         )
+        in_dm = viewer is not None and not viewer.in_guild
         if viewer is not None and not viewer.sees_admin_commands:
             usage += "\n管理者・オーナー向けのコマンドは、権限のある人にだけ表示しています。"
+        if in_dm:
+            usage += (
+                "\nDM ではコマンドリファレンスとして全コマンドを表示しています。"
+                "サーバー専用のコマンドはサーバー内で実行してください。"
+            )
         embed.add_field(name="使い方", value=_clip(usage, MAX_FIELD_VALUE), inline=False)
         # スラッシュにないプレフィックス専用のグループ（`.!backup` など）は、行を出さずに
         # ここでまとめて案内する（サブコマンドとの二重表示を避けつつ発見できるようにする）。
         shortcuts = prefix_only_groups(bot, viewer)
-        if shortcuts:
+        if shortcuts and in_dm:
+            # DM では実行できるものと、サーバー内でしか実行できないものを分けて案内する。
+            server_only = [command for command in shortcuts if is_guild_only(command)]
+            available = [command for command in shortcuts if not is_guild_only(command)]
+            if available:
+                embed.add_field(
+                    name=f"`{PREFIX}` だけでも使えるショートカット",
+                    value=_clip(shortcut_list(available), MAX_FIELD_VALUE),
+                    inline=False,
+                )
+            if server_only:
+                embed.add_field(
+                    name=f"`{PREFIX}` だけで使えるショートカット（サーバー専用）",
+                    value=_clip(f"{shortcut_list(server_only)}\nサーバー内でのみ実行できます。", MAX_FIELD_VALUE),
+                    inline=False,
+                )
+        elif shortcuts:
             embed.add_field(
                 name=f"`{PREFIX}` だけで使えるショートカット",
-                value=_clip(
-                    "、".join(f"`{PREFIX}{command.qualified_name}`" for command in shortcuts),
-                    MAX_FIELD_VALUE,
-                ),
+                value=_clip(shortcut_list(shortcuts), MAX_FIELD_VALUE),
                 inline=False,
             )
         embed.set_footer(text=f"全 {sum(len(values) for values in grouped.values())} コマンドを表示できます。")
