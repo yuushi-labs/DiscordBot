@@ -201,7 +201,7 @@ def dashboard_embed(
     levels: levels_service.LevelConfig | None = None,
     welcome: welcome_service.WelcomeSettings | None = None,
 ) -> discord.Embed:
-    embed = info_embed("⚙️ DiscordBot セットアップ（完了ダッシュボード）", "設定を確認・変更できます。")
+    embed = info_embed("⚙️ Moriq セットアップ（完了ダッシュボード）", "設定を確認・変更できます。")
     field(embed, "プリセット", PRESET_LABELS.get(settings.preset, settings.preset), inline=True)
     field(embed, "ドライラン", "ON" if settings.dry_run else "OFF", inline=True)
     field(
@@ -1003,7 +1003,7 @@ class Step4View(discord.ui.View):
                 role = await guild.create_role(
                     name=tuning.QUARANTINE_ROLE_NAME,
                     permissions=discord.Permissions(send_messages=False, send_messages_in_threads=False),
-                    reason="DiscordBot の /setup による隔離ロール作成",
+                    reason="Moriq の /setup による隔離ロール作成",
                 )
             except discord.Forbidden:
                 await interaction.edit_original_response(

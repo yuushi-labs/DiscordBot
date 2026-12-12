@@ -1,4 +1,6 @@
-# DiscordBot
+# Moriq
+
+> 旧名: DiscordBot。リポジトリ名（`yuushi-labs/DiscordBot`）・内部クラス名・DB パス（`data/discordbot.db`）は互換性のため旧名のままです。
 
 **yuushi-labs** のオールインワン Discord Bot（Python）＋ セルフホスト Web ダッシュボード。
 

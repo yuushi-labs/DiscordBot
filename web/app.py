@@ -488,7 +488,7 @@ def create_app(
                 await cleanup_task
             await db.close()
 
-    app = FastAPI(title="DiscordBot ダッシュボード", docs_url=None, redoc_url=None, lifespan=lifespan)
+    app = FastAPI(title="Moriq ダッシュボード", docs_url=None, redoc_url=None, lifespan=lifespan)
     app.add_middleware(BodyLimitMiddleware)
     app.state.web_settings = web_settings
     # 明示設定があれば起動前から使える。未設定なら lifespan で DB から解決する。
