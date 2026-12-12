@@ -84,8 +84,27 @@ def count_emojis(content: str) -> int:
 
 
 def extract_invite_codes(content: str) -> list[str]:
-    """メッセージ内の Discord 招待コードを返す。"""
-    return _INVITE_RE.findall(content)
+    """メッセージ内の Discord 招待コードを返す。
+
+    完全な URL はホストとパスで判定する（`_invite_code_of`）ため、
+    `https://example.com/discord.gg/abc` のような別サイトの URL は招待にしない。
+    スキームの無い招待（`discord.gg/abc`）は URL の外側の本文からだけ拾う
+    （`_links_for` と同じ分類に揃える）。
+    """
+    codes: list[str] = []
+    outside: list[str] = []
+    last = 0
+    for match in _URL_RE.finditer(content):
+        outside.append(content[last : match.start()])
+        last = match.end()
+        before = content[match.start() - 1] if match.start() > 0 else ""
+        url = _unwrap_brackets(_strip_url_trail(match.group(0)), before)
+        code = _invite_code_of(url)
+        if code is not None:
+            codes.append(code)
+    outside.append(content[last:])
+    codes.extend(_SCHEMELESS_INVITE_RE.findall(" ".join(outside)))
+    return codes
 
 
 def has_foreign_invite(content: str, own_codes: set[str] | None = None) -> bool:
