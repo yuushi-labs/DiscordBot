@@ -89,7 +89,11 @@ class FakeRole:
     hoist: bool = False
     mentionable: bool = False
     managed: bool = False
+    deleted: bool = False
     edits: list[dict[str, object]] = field(default_factory=list)
+
+    async def delete(self, reason: str | None = None) -> None:
+        self.deleted = True
 
     async def edit(self, **kwargs: object) -> FakeRole:
         self.edits.append(kwargs)
@@ -902,6 +906,59 @@ async def test_link_failure_rolls_back_the_created_item(db, monkeypatch):
     assert created.deleted is True
     assert outcome.link_failures == 1
     assert "取り消しました" in outcome.failures[0]
+
+
+async def test_broken_links_are_ignored_and_items_are_recreated(db, backup_id):
+    """対応先が Discord 上から消えていても、壊れたリンクを無視して作り直す。"""
+    guild = FakeGuild()
+    # 前回の復元で作ったロール 6001・カテゴリ 6002・チャンネル 6003 は、もう存在しない。
+    for kind, target, live in (("role", 11, 6001), ("channel", 20, 6002), ("channel", 21, 6003)):
+        await backup_service.add_restore_link(db, GUILD, backup_id, kind=kind, backup_target_id=target, live_id=live)
+    # 21 は生きているが、親カテゴリ（20）の対応先は消えている。
+    guild.add_channel(21, "general", category_id=None)
+    payload = _payload(
+        GUILD,
+        roles=[_role(GUILD, "@everyone", position=0), _role(11, "新ロール", position=1)],
+        channels=[
+            _channel(20, "カテゴリA", type="category", position=0),
+            _channel(21, "general", category_id=20, position=0),
+        ],
+    )
+    links = await backup_service.get_restore_links(db, GUILD, backup_id)
+    preview = _preview(guild, payload, links=links)
+    assert [item.backup_id for item in preview.plan.role_creates] == [11]
+    assert [item.backup_id for item in preview.plan.channel_creates] == [20]
+
+    outcome = await backup_cog.apply_restore_plan(db, guild, preview.plan, backup_id=backup_id)
+    assert outcome.failed == 0, outcome.failures
+    # 作り直され、対応（リンク）も新しい ID に更新される。
+    new_links = await backup_service.get_restore_links(db, GUILD, backup_id)
+    assert new_links[("role", 11)] != 6001
+    assert new_links[("channel", 20)] != 6002
+    category = next(item for item in guild.channels if item.name == "カテゴリA")
+    general = next(item for item in guild.channels if item.name == "general")
+    assert general.category_id == category.id  # 新しいカテゴリの中へ移る
+
+
+async def test_link_write_failure_removes_the_created_item(db, backup_id, monkeypatch):
+    """対応を記録できなかった作成は取り消し、再実行で二重に作らない（部分失敗でリンクを失わない）。"""
+
+    async def boom(*args: object, **kwargs: object) -> None:
+        raise RuntimeError("database is down")
+
+    monkeypatch.setattr(backup_service, "add_restore_link", boom)
+    guild = FakeGuild()
+    payload = _payload(
+        GUILD,
+        roles=[_role(GUILD, "@everyone", position=0), _role(11, "新ロール", position=1)],
+        channels=[],
+    )
+    preview = _preview(guild, payload)
+    outcome = await backup_cog.apply_restore_plan(db, guild, preview.plan, backup_id=backup_id)
+    assert outcome.failed == 1
+    assert outcome.link_failures == 1
+    assert any(item.deleted for item in guild.roles if item.name == "新ロール")
+    assert outcome.created == 0
 
 
 # --------------------------------------------------------------------------- #

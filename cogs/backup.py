@@ -1040,6 +1040,27 @@ def _actor_top_position_for(author: Any, guild: Any) -> int | None:
     return _to_int_or_none(getattr(top_role, "position", None))
 
 
+def live_restore_links(guild: Any, links: dict[tuple[str, int], int] | None) -> dict[tuple[str, int], int]:
+    """実際に存在する対応（リンク）だけを残す。
+
+    復元で作った項目が後から削除されていると、保存された対応は存在しない ID を指す。それを
+    そのまま使うと「無いもの」として別の項目を作ってしまうため、壊れたリンクは無視して
+    バックアップ上の ID で照合し直す（消えていれば作り直す）。
+    """
+    if not links:
+        return {}
+    live_roles = {int(role.id) for role in getattr(guild, "roles", []) or [] if getattr(role, "id", None)}
+    live_channels = {
+        int(channel.id) for channel in getattr(guild, "channels", []) or [] if getattr(channel, "id", None)
+    }
+    result: dict[tuple[str, int], int] = {}
+    for (kind, target), live_id in links.items():
+        live = live_roles if kind == backup_service.RESTORE_LINK_ROLE else live_channels
+        if int(live_id) in live:
+            result[(kind, target)] = int(live_id)
+    return result
+
+
 def build_restore_preview(
     guild: Any,
     snapshot: backup_service.Backup,
@@ -1062,13 +1083,13 @@ def build_restore_preview(
     return backup_service.build_preview(
         snapshot.payload,
         current_payload if current_payload is not None else snapshot_payload(guild),
+        links=live_restore_links(guild, links),
         guild_id=guild.id,
         bot_top_position=_to_int_or_none(getattr(top_role, "position", None)),
         actor_top_position=_actor_top_position_for(author, guild),
         default_role_id=guild.id,
         schema_version=snapshot.schema_version,
         hidden_channel_ids=hidden,
-        links=links,
     )
 
 
