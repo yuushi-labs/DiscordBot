@@ -10,6 +10,7 @@ Button（前へ / 次へ / 目次）と Select（ジャンル直接選択）で�
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import re
 from dataclasses import dataclass
@@ -38,6 +39,10 @@ MAX_EMBED_TOTAL = 5800
 PAGE_FIELD_BUDGET = 4800
 # 1 ページに並べるコマンド数の上限（文字数が少なくても詰め込みすぎない）。
 MAX_COMMANDS_PER_PAGE = 7
+
+# ギルド設定の読み込みに使う上限（秒）。これを超えたら安全側（非表示・公開）に倒し、
+# Discord の 3 秒の初回応答期限を設定読み込みで使い切らないようにする。
+SETTINGS_READ_TIMEOUT = 1.0
 
 # 管理者向けコマンドの表示判定に使う Discord 権限。
 # 除外（exempt）ロールは「荒らし対策の処罰対象外」という意味だけなので含めない。
@@ -165,6 +170,8 @@ class Viewer:
     is_bot_owner: bool = False
     is_guild_owner: bool = False
     is_admin: bool = False
+    # サーバー内での表示か（DM では guild_only のショートカットを案内しない）。
+    in_guild: bool = True
 
     @property
     def sees_admin_commands(self) -> bool:
@@ -215,20 +222,32 @@ def display_commands(bot: DiscordBot) -> list[commands.Command]:
     return [command for command in hybrid_commands(bot) if not is_hidden_group(command)]
 
 
+def is_guild_only(command: commands.Command) -> bool:
+    """サーバー内でのみ実行できるコマンドか（`@commands.guild_only()` の有無）。
+
+    `commands.guild_only()` のチェック関数は `guild_only.<locals>.predicate` という名前で届く。
+    """
+    return any((getattr(check, "__qualname__", "") or "").startswith("guild_only.") for check in command.checks)
+
+
 def prefix_only_groups(bot: DiscordBot, viewer: Viewer | None = None) -> list[commands.Command]:
     """`.!` だけで実行できるグループ親（一覧には行を出さず、目次で案内する）。
 
     `fallback` がなくても `invoke_without_command=True` のグループは、
     `.!backup` のようにプレフィックスで直接実行できる。行を出すとサブコマンドと
     二重表示になるため、目次にまとめて「プレフィックス専用」として案内する。
+    DM ではサーバー専用（`guild_only`）のショートカットは案内しない。
     """
-    groups = [
-        command
-        for command in hybrid_commands(bot)
-        if is_hidden_group(command)
-        and getattr(command, "invoke_without_command", False)
-        and (viewer is None or command_visible(command, viewer))
-    ]
+    groups = []
+    for command in hybrid_commands(bot):
+        if not is_hidden_group(command) or not getattr(command, "invoke_without_command", False):
+            continue
+        if viewer is not None:
+            if not command_visible(command, viewer):
+                continue
+            if not viewer.in_guild and is_guild_only(command):
+                continue
+        groups.append(command)
     groups.sort(key=lambda command: command.qualified_name)
     return groups
 
@@ -321,15 +340,16 @@ async def _is_bot_owner(bot: DiscordBot, user: discord.abc.User) -> bool:
     application = getattr(bot, "application", None)
     if application is None:
         return False
-    owner = getattr(application, "owner", None)
-    if owner is not None:
-        return getattr(owner, "id", None) == user_id
     team = getattr(application, "team", None)
-    team_roles = {discord.TeamMemberRole.admin, discord.TeamMemberRole.developer}
-    return any(
-        getattr(member, "id", None) == user_id and getattr(member, "role", None) in team_roles
-        for member in getattr(team, "members", None) or ()
-    )
+    if team is not None:
+        # チーム所有では管理者 / 開発者だけがオーナー（discord.py の is_owner と同じ）。
+        team_roles = {discord.TeamMemberRole.admin, discord.TeamMemberRole.developer}
+        return any(
+            getattr(member, "id", None) == user_id and getattr(member, "role", None) in team_roles
+            for member in getattr(team, "members", None) or ()
+        )
+    owner = getattr(application, "owner", None)
+    return owner is not None and getattr(owner, "id", None) == user_id
 
 
 def _has_admin_permission(user: discord.abc.User) -> bool:
@@ -354,7 +374,10 @@ async def _has_admin_role(bot: DiscordBot, user: discord.abc.User, guild: discor
     if not role_ids:
         return False
     try:
-        settings = await get_settings(db, guild_id)
+        settings = await asyncio.wait_for(get_settings(db, guild_id), SETTINGS_READ_TIMEOUT)
+    except TimeoutError:
+        logger.warning("ヘルプの表示権限の判定がタイムアウトしました（guild=%s）", guild_id)
+        return False
     except Exception:  # noqa: BLE001 - 設定を読めないときは安全側（非表示）に倒す
         logger.exception("ヘルプの表示権限を判定できませんでした（guild=%s）", guild_id)
         return False
@@ -372,11 +395,11 @@ async def resolve_viewer(
     （サーバー向けのコマンドは DM では実行できない）。
     """
     if user is None or guild is None:
-        return Viewer()
+        return Viewer(in_guild=False)
     is_bot_owner = await _is_bot_owner(bot, user)
     is_guild_owner = getattr(user, "id", None) == getattr(guild, "owner_id", None)
     is_admin = _has_admin_permission(user) or await _has_admin_role(bot, user, guild)
-    return Viewer(is_bot_owner=is_bot_owner, is_guild_owner=is_guild_owner, is_admin=is_admin)
+    return Viewer(is_bot_owner=is_bot_owner, is_guild_owner=is_guild_owner, is_admin=is_admin, in_guild=True)
 
 
 def command_field_name(command: commands.Command) -> str:
@@ -470,6 +493,7 @@ def search_commands(bot: DiscordBot, query: str, viewer: Viewer | None = None) -
         haystacks = [
             command.qualified_name,
             slash_name(command),
+            f"/{slash_name(command)}",
             command.description or "",
             *command.aliases,
         ]
@@ -896,9 +920,15 @@ class Help(commands.Cog):
             # プレフィックスで `.help チケット` のように打たれたら検索として扱う。
             query, genre = genre, None
         # スラッシュは設定と権限の読み込みより先に応答を確定させる（3 秒の期限回避）。
+        # 設定の読み込みにも上限を付け、遅いときは公開（既定）に倒す。
         deferred = False
         if ctx.interaction is not None:
-            await ctx.defer(ephemeral=await ephemeral_public_enabled(ctx))
+            try:
+                ephemeral = await asyncio.wait_for(ephemeral_public_enabled(ctx), SETTINGS_READ_TIMEOUT)
+            except TimeoutError:
+                logger.warning("一般コマンドの表示設定の読み込みがタイムアウトしました")
+                ephemeral = False
+            await ctx.defer(ephemeral=ephemeral)
             deferred = True
         viewer = await resolve_viewer(self.bot, ctx.author, ctx.guild)
         if query:
@@ -915,7 +945,16 @@ class Help(commands.Cog):
         embed = build_genre_embed(self.bot, GENRE_BY_KEY[page.genre_key], page.sub_page, viewer)
         view = build_help_view(self.bot, index, self._views, viewer=viewer)
         if not self._views.add(view):
+            # Cog がアンロード済み。defer した応答を宙ぶらりんにしない（押しても動かない View も付けない）。
             view.stop()
+            await self._reply(
+                ctx,
+                error_embed(
+                    "ヘルプを表示できません",
+                    "ヘルプを読み込み直しました。もう一度 `/help` を実行してください。",
+                ),
+                deferred=deferred,
+            )
             return
         await self._reply(ctx, embed, view=view, deferred=deferred)
 

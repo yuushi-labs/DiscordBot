@@ -36,10 +36,15 @@ def _member(
 
 
 def _interaction(user: SimpleNamespace, *, embed=None, values: list[str] | None = None) -> SimpleNamespace:
+    acknowledged_step = {"done": False}
+
+    async def _defer(**kwargs) -> None:
+        acknowledged_step["done"] = True
+
     response = SimpleNamespace(
         send_message=AsyncMock(),
-        is_done=lambda: False,
-        defer=AsyncMock(),
+        is_done=lambda: acknowledged_step["done"],
+        defer=AsyncMock(side_effect=_defer),
     )
     return SimpleNamespace(
         user=user,
@@ -264,15 +269,21 @@ async def test_bot_owner_detection_handles_teams_and_cache(bot, monkeypatch):
 
     monkeypatch.setattr(bot, "owner_ids", set(), raising=False)
     team = SimpleNamespace(
-        owner=None,
         members=[
             SimpleNamespace(id=MEMBER_ID, role=discord.TeamMemberRole.admin),
             SimpleNamespace(id=MEMBER_ID + 1, role=discord.TeamMemberRole.read_only),
         ],
     )
-    monkeypatch.setattr(bot, "_application", SimpleNamespace(owner=None, team=team), raising=False)
+    # チーム所有では `application.owner` も入るが、オーナー判定はチームの役割で行う。
+    monkeypatch.setattr(
+        bot,
+        "_application",
+        SimpleNamespace(owner=SimpleNamespace(id=MEMBER_ID + 2), team=team),
+        raising=False,
+    )
     assert await help_cog._is_bot_owner(bot, _member(MEMBER_ID))
     assert not await help_cog._is_bot_owner(bot, _member(MEMBER_ID + 1))
+    assert not await help_cog._is_bot_owner(bot, _member(MEMBER_ID + 2))
 
 
 async def test_search_hides_commands_the_viewer_cannot_use(bot):
@@ -287,9 +298,12 @@ async def test_selecting_a_hidden_genre_shows_an_error(bot):
     view = help_cog.HelpView(bot, 0, viewer=help_cog.Viewer())
     await view.select_genre(interaction)
 
-    interaction.response.send_message.assert_awaited_once()
+    # 実際の Select 押下は defer 済みなので、エラーは実行した人だけに見えるフォローアップで返す。
+    interaction.response.send_message.assert_not_awaited()
     interaction.edit_original_response.assert_not_awaited()
-    embed = interaction.response.send_message.await_args.kwargs["embed"]
+    interaction.followup.send.assert_awaited_once()
+    assert interaction.followup.send.await_args.kwargs["ephemeral"] is True
+    embed = interaction.followup.send.await_args.kwargs["embed"]
     assert "表示できません" in embed.title
 
 
@@ -361,6 +375,58 @@ async def test_slash_help_defers_before_viewer_lookup(bot, monkeypatch):
 
     assert calls[:2] == ["defer", "resolve"]
     ctx.send.assert_awaited_once()
+
+
+async def test_slash_help_defers_even_when_settings_read_is_slow(bot, monkeypatch):
+    """設定の読み込みが遅くても、上限付きで待ってから必ず先に defer する。"""
+    import asyncio
+    import time
+
+    calls: list[str] = []
+    cog = bot.get_cog("Help")
+    ctx = SimpleNamespace(
+        interaction=SimpleNamespace(response=SimpleNamespace(is_done=lambda: False)),
+        author=_member(),
+        guild=GUILD,
+        bot=bot,
+        defer=AsyncMock(side_effect=lambda **kwargs: calls.append("defer")),
+        send=AsyncMock(),
+    )
+
+    async def slow_settings_read(_ctx):
+        await asyncio.sleep(5)
+        return False
+
+    command_callback = cog.help_command.callback
+    monkeypatch.setitem(command_callback.__globals__, "ephemeral_public_enabled", slow_settings_read)
+
+    started = time.monotonic()
+    await command_callback(cog, ctx)
+    elapsed = time.monotonic() - started
+
+    assert calls == ["defer"]
+    assert elapsed < 3, "設定の読み込みで Discord の初回応答期限を使い切ってはいけない"
+
+
+async def test_slash_help_completes_response_when_registry_closed(bot):
+    """アンロード済み（登録簿 closed）でも、defer した応答を宙ぶらりんにしない。"""
+    cog = bot.get_cog("Help")
+    cog._views.close()
+    ctx = SimpleNamespace(
+        interaction=SimpleNamespace(response=SimpleNamespace(is_done=lambda: False)),
+        author=_member(),
+        guild=GUILD,
+        bot=bot,
+        defer=AsyncMock(),
+        send=AsyncMock(),
+    )
+
+    await cog.help_command.callback(cog, ctx)
+
+    ctx.send.assert_awaited_once()
+    embed = ctx.send.await_args.kwargs["embed"]
+    assert "表示できません" in embed.title
+    assert ctx.send.await_args.kwargs.get("view") is None
 
 
 async def test_component_press_is_acknowledged_before_settings_lookup(bot, monkeypatch):
@@ -471,10 +537,30 @@ def test_fallback_group_uses_its_slash_name(bot):
     """`/embed create` のように fallback 付きグループは実際のスラッシュ名で出す・検索する。"""
     found = {command.qualified_name for command in help_cog.search_commands(bot, "embed create")}
     assert "embed" in found
+    assert {command.qualified_name for command in help_cog.search_commands(bot, "/embed create")} == found
     embed = help_cog.build_search_embed(bot, "embed create")
     names = [embed_field.name for embed_field in embed.fields]
     assert "/embed create" in names
     assert "/embed" not in names
+
+
+def test_overview_hides_guild_only_shortcuts_in_dm(bot):
+    """DM ではサーバー専用（guild_only）のプレフィックスショートカットを案内しない。"""
+    genre = help_cog.GENRE_BY_KEY["overview"]
+    guild_text = "\n".join(
+        embed_field.value
+        for embed_field in help_cog.build_genre_embed(bot, genre, 1, help_cog.Viewer(is_admin=True)).fields
+    )
+    dm_text = "\n".join(
+        embed_field.value
+        for embed_field in help_cog.build_genre_embed(
+            bot, genre, 1, help_cog.Viewer(is_admin=True, in_guild=False)
+        ).fields
+    )
+    assert "`.!backup`" in guild_text
+    assert "`.!backup`" not in dm_text
+    assert "`.!giveaway`" in guild_text
+    assert "`.!giveaway`" not in dm_text
 
 
 def test_overview_lists_prefix_only_shortcuts(bot):
