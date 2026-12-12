@@ -56,6 +56,10 @@ _SCHEMELESS_INVITE_RE = re.compile(
 # 直前が `[` かどうかで判定する（`_unwrap_brackets`）。全角の閉じ括弧類は URL の
 # 末尾文字として現実的でないため、句読点として落とす（`（URL）` の形で貼られた招待を拾うため）。
 _URL_TRAIL = ".,;:!?、。！？)>」』）】｝》〉〕\"'"
+# 角括弧の内側に残った「本文の句読点」（全角）。`[https://example.com/path。]` のように
+# 囲みの内側に句点が入った貼り方でも、素の URL と同じリンクとして扱うために落とす。
+# ASCII の `!` `?` `&` などはクエリの一部になり得るので残す（`?q=abc!` と `?q=abc` は別）。
+_INNER_TRAIL = "。、，．！？）】｝》〉〕」』"
 
 
 @dataclass(frozen=True, slots=True)
@@ -149,9 +153,12 @@ def _unwrap_brackets(url: str, before: str) -> str:
     """`[` で囲んで貼られた URL の閉じ括弧を落とす。
 
     直前に `[` があるときだけ囲みとみなす（本文中の URL の `]` はそのまま残す）。
+    囲みを外したあとに残る本文の句読点（`[URL。]` の `。`）も落とすが、URL のクエリと
+    して意味を持つ ASCII の記号（`[URL?q=abc!]` の `!`）は落とさない。
     """
     if before == "[" and url.endswith("]"):
-        return url[:-1]
+        inner = url[:-1]
+        return inner.rstrip(_INNER_TRAIL) or inner
     return url
 
 

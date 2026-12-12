@@ -674,3 +674,21 @@ def test_formatted_invite_wrappers_are_detected():
     assert antispam.extract_links("||https://discord.gg/ourcode||", own_invite_codes={"ourcode"}) == set()
     # 別サイト URL 内の招待文字列は、囲まれていても招待にしない。
     assert antispam.extract_invite_codes("||https://example.com/discord.gg/abc123||") == []
+
+
+def test_wrapped_url_with_inner_sentence_punctuation_matches_bare():
+    # 4: `[URL。]` のように囲みの内側に句読点が入っても、素の URL と同じキーにする
+    # （ASCII の `!` はクエリの一部なので残す。`test_wrapped_url_keeps_explicit_query_tail`）。
+    for wrapped in (
+        "[https://example.com/path。]",
+        "[https://example.com/path、]",
+        "[https://example.com/path！]",
+    ):
+        assert antispam.extract_links(wrapped) == antispam.extract_links("https://example.com/path"), wrapped
+    # 囲まれた招待も、内側の句読点があれば招待として扱う。
+    assert antispam.extract_invite_codes("[https://discord.gg/abc123。]") == ["abc123"]
+    assert antispam.extract_links("[https://discord.gg/abc123。]") == {"invite:abc123"}
+    # 囲みの内側のクエリ記号は落とさない。
+    assert antispam.extract_links("[https://example.com/?q=abc!]") != antispam.extract_links(
+        "[https://example.com/?q=abc]"
+    )

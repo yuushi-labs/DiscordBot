@@ -340,7 +340,7 @@
 | `detect_signals(content, *, mention_count, everyone, emoji_count, own_invite_codes)` | 1 メッセージ分の `Signal` 一覧（自サーバーの招待は除外） |
 | `count_emojis(content)` | Unicode（ZWJ・肌色・国旗・キーキャップを 1 個と数える）/ カスタム絵文字の数 |
 | `extract_invite_codes(content)` / `has_foreign_invite(content, own_codes)` | 招待コードの抽出と他サーバー判定 |
-| `extract_links(content, *, own_invite_codes, include_invites)` | 外部リンクの正規化セット（招待は `invite:<コード>`。`http`/`https`・末尾スラッシュは同一視し、ホストだけ小文字化してパス・クエリの大文字小文字は区別する。ホストが無い・ポートが不正・壊れた URL はキーにしない。`]` は URL の一部として扱い、`[` 〜 `]` で囲んで貼られた URL は直前の `[` で判定して閉じ括弧を落とし、**囲みの内側の句読点（`?q=abc!`）は削らない**。招待はホストとパス（`discord.gg/<code>`・`discord.com/invite/<code>` の 1 コードだけ）で判定し、余分なパスが続くものはスキーム無しでも除外する） |
+| `extract_links(content, *, own_invite_codes, include_invites)` | 外部リンクの正規化セット（招待は `invite:<コード>`。`http`/`https`・末尾スラッシュは同一視し、ホストだけ小文字化してパス・クエリの大文字小文字は区別する。ホストが無い・ポートが不正・壊れた URL はキーにしない。`]` は URL の一部として扱い、`[` 〜 `]` で囲んで貼られた URL は直前の `[` で判定して閉じ括弧を落とし、**囲みの内側は URL として扱う（`?q=abc!` の `!` は残し、`[URL。]` の全角の句読点だけは落とす）**。招待はホストとパス（`discord.gg/<code>`・`discord.com/invite/<code>` の 1 コードだけ）で判定し、余分なパスが続くものはスキーム無しでも除外する） |
 | `detect_rapid(timestamps, now, *, window, threshold)` | 連投判定 |
 | `detect_similar(recent_contents, content)` | 類似文の連投判定（同一ユーザー） |
 | `is_similar(a, b, *, ratio)` | 類似度判定（全体が 0.9 未満でも、ソルトを除いた核で判定する） |
