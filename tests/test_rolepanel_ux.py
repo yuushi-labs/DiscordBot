@@ -60,8 +60,11 @@ def _guild(roles: list[MagicMock], *, channels: list | None = None, bot_position
     guild.default_role = SimpleNamespace(permissions=SimpleNamespace(view_channel=True))
     guild.channels = channels or []
     guild.roles = roles
+    guild.members = []
     guild.get_role = lambda role_id: next((role for role in roles if role.id == role_id), None)
     guild.get_channel = lambda channel_id: next((c for c in guild.channels if c.id == channel_id), None)
+    guild.get_member = lambda member_id: next((m for m in guild.members if m.id == member_id), None)
+    guild.fetch_member = AsyncMock(side_effect=discord.NotFound(MagicMock(status=404), "unknown member"))
     return guild
 
 
@@ -91,7 +94,12 @@ def _channel(channel_id: int = 2, *, sent_message_id: int = 987654321098765432) 
     return channel
 
 
+def _remember(guild: MagicMock, member: MagicMock) -> None:
+    guild.members = [existing for existing in guild.members if existing.id != member.id] + [member]
+
+
 def _interaction(*, user: MagicMock, guild: MagicMock, db, done: bool = False, data: dict | None = None):
+    _remember(guild, user)
     state = {"done": done}
 
     async def defer(**_kwargs) -> None:
@@ -117,6 +125,7 @@ def _interaction(*, user: MagicMock, guild: MagicMock, db, done: bool = False, d
 
 
 def _ctx(*, guild: MagicMock, channel: MagicMock, author: MagicMock):
+    _remember(guild, author)
     return SimpleNamespace(
         guild=guild,
         channel=channel,
@@ -952,3 +961,22 @@ async def test_add_defers_before_waiting_and_rechecks_manage_roles(bot):
     ctx2 = _ctx(guild=guild, channel=channel, author=_member(manage_roles=False))
     await cog.add.callback(cog, ctx2, str(panel.short_id), "<@&50001>", None)
     assert "「ロールの管理」権限がなくなった" in ctx2.reply.await_args.kwargs["embed"].description
+
+
+async def test_add_uses_fresh_member_not_interaction_snapshot(bot):
+    """Interaction のメンバーは受信時の写し。ロック待ちの間に権限を外されていたら保存しない。"""
+    cog: RolePanel = bot.get_cog("RolePanel")
+    channel = _channel()
+    guild = _guild([_role(50001)], channels=[channel])
+    author = _member(manage_roles=True)
+    ctx = _ctx(guild=guild, channel=channel, author=author)  # 権限ありの写し
+    panel = await _make_panel(bot)
+
+    # ギルドの最新メンバーは権限なし（Interaction の author は古いまま）。
+    guild.members = [_member(author.id, manage_roles=False)]
+
+    await cog.add.callback(cog, ctx, str(panel.short_id), "<@&50001>", None)
+
+    stored = await rolepanel.get_panel(bot.db, panel.message_id)
+    assert stored is not None and 50001 not in stored.role_ids
+    assert "「ロールの管理」権限がなくなった" in ctx.reply.await_args.kwargs["embed"].description

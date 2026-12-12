@@ -179,6 +179,24 @@ async def _respond_ephemeral(
     await interaction.response.edit_message(embed=embed, view=view)
 
 
+async def resolve_actor(guild: discord.Guild, user: discord.abc.User | discord.Member | None) -> discord.Member | None:
+    """操作する人の「今の」ギルドメンバーを返す（取れなければ `None` ＝ fail-closed）。
+
+    Interaction の `user` / `Context.author` は受信時の写しで、待っている間に外されたロールが
+    反映されない。権限判定は必ずギルドの最新メンバーで行う（キャッシュに無ければ API で取る）。
+    """
+    user_id = getattr(user, "id", 0)
+    if not user_id:
+        return None
+    member = guild.get_member(user_id)
+    if member is not None:
+        return member
+    try:
+        return await guild.fetch_member(user_id)
+    except discord.HTTPException:
+        return None
+
+
 def can_manage_roles(member: discord.abc.User | discord.Member | None) -> bool:
     """その人が今も「ロールの管理」権限を持つか（コマンド実行時のチェックは古くなるため再確認する）。"""
     if not isinstance(member, discord.Member):
@@ -1088,7 +1106,8 @@ class RolePanel(commands.Cog):
         # 再投稿（メッセージ ID の付け替え）と直列化する。ロックの後に読み直し、
         # 権限が変わっていればもう一度確認する。
         async with self._panel_lock(panel.guild_id, panel.short_id):
-            if not can_manage_roles(ctx.author):
+            actor = await resolve_actor(guild, ctx.author)
+            if actor is None or not can_manage_roles(actor):
                 await ctx.reply(
                     embed=error_embed("変更できません", "「ロールの管理」権限がなくなったため実行できません。"),
                     mention_author=False,
@@ -1101,12 +1120,12 @@ class RolePanel(commands.Cog):
                     mention_author=False,
                 )
                 return
-            if problem := panel_access_problem(guild, current, ctx.author):
+            if problem := panel_access_problem(guild, current, actor):
                 await ctx.reply(embed=error_embed("操作できません", problem), mention_author=False)
                 return
             if adding:
                 settings = await get_settings(self.bot.db, guild.id)
-                problems = role_setup_problems(guild, roles, actor=ctx.author, settings=settings)
+                problems = role_setup_problems(guild, roles, actor=actor, settings=settings)
                 if problems:
                     await ctx.reply(
                         embed=error_embed("追加できません", _clip("\n".join(problems), 1000)), mention_author=False
@@ -1224,13 +1243,14 @@ class RolePanel(commands.Cog):
         # その間に別の再投稿や設定変更（add/remove/edit）が割り込まないよう、パネル単位で直列化する。
         async with self._panel_lock(panel.guild_id, panel.short_id):
             # ロックの後に読み直す（待っている間に権限・パネルが変わっているかもしれない）。
-            if not can_manage_roles(ctx.author):
+            actor = await resolve_actor(guild, ctx.author)
+            if actor is None or not can_manage_roles(actor):
                 await ctx.reply(
                     embed=error_embed("投稿できません", "「ロールの管理」権限がなくなったため実行できません。"),
                     mention_author=False,
                 )
                 return
-            if problem := channel_usable_problem(target, ctx.author):
+            if problem := channel_usable_problem(target, actor):
                 await ctx.reply(embed=error_embed("投稿できません", problem), mention_author=False)
                 return
             if problem := channel_usable_problem(target, guild.me):
@@ -1248,7 +1268,7 @@ class RolePanel(commands.Cog):
                     mention_author=False,
                 )
                 return
-            if problem := panel_access_problem(guild, latest, ctx.author):
+            if problem := panel_access_problem(guild, latest, actor):
                 await ctx.reply(embed=error_embed("操作できません", problem), mention_author=False)
                 return
             try:
@@ -1610,8 +1630,10 @@ class RolePanel(commands.Cog):
             mode: str | None = None,
             role_ids: list[int] | None = None,
         ) -> None:
-            # ロックを待っている間に権限を外されているかもしれないので、ここでも確認する。
-            if not can_manage_roles(interaction.user):
+            # ロックを待っている間に権限を外されているかもしれないので、ここでも確認する
+            # （Interaction の user は受信時の写しなので、ギルドの最新メンバーで判定する）。
+            actor = await resolve_actor(guild, interaction.user)
+            if actor is None or not can_manage_roles(actor):
                 await _respond_ephemeral(
                     interaction, error_embed("保存できません", "「ロールの管理」権限がなくなったため実行できません。")
                 )
@@ -1627,7 +1649,7 @@ class RolePanel(commands.Cog):
                 )
                 return
             # メニューを開いたあとに元チャンネルの閲覧権限を外されたら、内容も返さず変更もしない。
-            if problem := panel_access_problem(guild, fresh, interaction.user):
+            if problem := panel_access_problem(guild, fresh, actor):
                 await _respond_ephemeral(interaction, error_embed("保存できません", problem))
                 return
             if mode is not None and title is None and description is None and role_ids is None and fresh.mode == mode:
@@ -1641,7 +1663,7 @@ class RolePanel(commands.Cog):
             target_ids = list(fresh.role_ids) if role_ids is None else list(role_ids)
             # 確定時（モード変更・ロール入れ替え・タイトル変更のすべて）に全ロールを最新状態で検証する。
             settings = await get_settings(self.bot.db, guild.id)
-            problems = role_picker_problems(guild, target_ids, actor=interaction.user, settings=settings)
+            problems = role_picker_problems(guild, target_ids, actor=actor, settings=settings)
             if problems:
                 await _respond_ephemeral(
                     interaction,
