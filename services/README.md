@@ -252,7 +252,8 @@
 | `replace_stars(db, guild_id, source_message_id, user_ids, emoji)` | Discord のリアクションから数え直した結果で、そのメッセージのスター記録を置き換える（停止中に外された票を消す） | → `int`（置き換え後の件数） |
 | `get_entry` / `list_entries` / `count_entries` / `delete_entry` | 転載記録の取得・一覧（新しい順）・件数・削除 | → `StarboardEntry \| None` / `list[StarboardEntry]` / `int` / `bool` |
 | `claim_post(db, guild_id, *, source_message_id, source_channel_id, author_id, star_count, now)` | 送信前の確保。未登録なら「送信中」の行を作り、**所有トークン**を返す。猶予（`CLAIM_STALE_SECONDS`＝300 秒）を過ぎた送信中は新しいトークンで取り直す（試行時刻と試行時の転載先は変えない） | → `str \| None` |
-| `mark_attempt(db, guild_id, source_message_id, *, token, board_channel_id, now)` | 送信を試みる直前に、試行時刻（最も早い値）とそのときの転載先を記録する（再起動後の重複確認の基準） | → `bool` |
+| `mark_attempt(db, guild_id, source_message_id, *, token, board_channel_id, now, reset)` | 送信を試みる直前に、試行時刻とそのときの転載先を記録する（再起動後の重複確認の基準）。`reset=False` は最も早い試行時刻を保ち、`reset=True` は前回の試行が解決済みのときに置き換える | → `bool` |
+| `clear_attempt(db, guild_id, source_message_id, *, token)` | 送っていないことが確かなときに、試行の記録を取り消す（所有トークンの行だけ） | → `bool` |
 | `complete_post(db, guild_id, source_message_id, *, token, board_message_id, board_channel_id, star_count)` / `release_claim(db, guild_id, source_message_id, *, token)` | 送信できた転載 ID の記録・失敗した確保の取り消し（どちらも所有トークンが一致したときだけ。古い送信が新しい確保を壊さない） | → `bool` |
 | `set_entry_star_count(...)` | 転載済みのスター数の更新（転載の有無は変えない） | → `bool` |
 

@@ -795,23 +795,56 @@ async def mark_attempt(
     token: str,
     board_channel_id: int,
     now: datetime | None = None,
+    reset: bool = False,
 ) -> bool:
     """送信を試みる直前に、試行時刻と転載先を記録する（確保した所有トークンの行だけ）。
 
-    `attempt_at` は最も早い試行時刻を保つ（取り直しても、最初に送った可能性のある時刻を
-    失わない）。再起動後はこの時刻より新しい範囲を履歴で確かめればよい。
+    `reset=False` では最も早い試行時刻を保つ（取り直しても、最初に送った可能性のある時刻を
+    失わない）。`reset=True` は、前回の試行先に投稿が無いことを履歴で確かめられたときに使う
+    （前回の試行は解決済みなので、今回の試行時刻・転載先で置き換える）。
     """
     if not token:
         return False
     stamp = _iso(now or _now())
+    attempt = stamp if reset else None
     async with db.transaction() as conn:
         cursor = await conn.execute(
             """
             UPDATE starboard_entries
-            SET attempt_at = COALESCE(attempt_at, ?), pending_channel_id = ?, updated_at = ?
+            SET attempt_at = COALESCE(?, attempt_at, ?), pending_channel_id = ?, updated_at = ?
             WHERE guild_id = ? AND source_message_id = ? AND board_message_id IS NULL AND claim_token = ?
             """,
-            (stamp, validate_channel_id(board_channel_id), stamp, guild_id, int(source_message_id), str(token)),
+            (
+                attempt,
+                stamp,
+                validate_channel_id(board_channel_id),
+                stamp,
+                guild_id,
+                int(source_message_id),
+                str(token),
+            ),
+        )
+        changed = cursor.rowcount == 1
+        await cursor.close()
+    return changed
+
+
+async def clear_attempt(db: Database, guild_id: int, source_message_id: int, *, token: str) -> bool:
+    """送信の直前に記録した試行を取り消す（送っていないことが確かなとき）。
+
+    前回の未確定の試行を引き継いでいる行では、履歴で投稿が無いことを確かめたうえで
+    呼ぶ（確かめていない未確定の記録は消さない）。
+    """
+    if not token:
+        return False
+    async with db.transaction() as conn:
+        cursor = await conn.execute(
+            """
+            UPDATE starboard_entries
+            SET attempt_at = NULL, pending_channel_id = NULL, updated_at = ?
+            WHERE guild_id = ? AND source_message_id = ? AND board_message_id IS NULL AND claim_token = ?
+            """,
+            (_iso(_now()), guild_id, int(source_message_id), str(token)),
         )
         changed = cursor.rowcount == 1
         await cursor.close()

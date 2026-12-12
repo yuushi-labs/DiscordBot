@@ -400,6 +400,7 @@ class Starboard(commands.Cog):
         通常リアクションとスーパーリアクションの両方から集める。取得できない（権限不足・
         API エラー）ときは `None`（数え直せない）。
         """
+        raw: set[int] = set()
         collected: set[int] = set()
         try:
             types: list[Any] = [None]
@@ -410,8 +411,11 @@ class Starboard(commands.Cog):
                 count = 0
                 async for user in reaction.users(limit=RECONCILE_USER_LIMIT, type=type_value):
                     count += 1
+                    user_id = getattr(user, "id", None)
+                    if user_id is not None:
+                        raw.add(int(user_id))
                     if starboard_service.qualifies_reactor(
-                        reactor_id=getattr(user, "id", None),
+                        reactor_id=user_id,
                         reactor_is_bot=bool(getattr(user, "bot", False)),
                         author_id=author_id,
                         bot_id=getattr(self.bot.user, "id", None),
@@ -423,6 +427,14 @@ class Starboard(commands.Cog):
             logger.warning(
                 "スターボードのリアクションを取得できないため、記録済みのスター数で判定します",
                 exc_info=True,
+            )
+            return None
+        if len(raw) < int(getattr(reaction, "count", 0)):
+            # 全員を読み切れていない（上限に達した）。一部の記録で置き換えて票を失わない。
+            logger.info(
+                "スターボードのリアクションが多く、全員を確認できないため記録済みの数で判定します count=%s read=%s",
+                getattr(reaction, "count", 0),
+                len(raw),
             )
             return None
         return sorted(collected)
@@ -447,6 +459,8 @@ class Starboard(commands.Cog):
         # 前回の送信結果が分からない行（`attempt_at` があるのに未記録）を引き継ぐ。
         # 送信を試みていない行（確保だけ・失敗して送っていない行）は、二重の心配がない。
         recovering = previous is not None and not previous.posted and previous.attempt_at is not None
+        # 前回の試行先に投稿が無いと履歴で確かめられたか（確かめられたら試行を置き換える）。
+        conclusive_absence = False
         token = await starboard_service.claim_post(
             self.bot.db,
             guild.id,
@@ -510,31 +524,52 @@ class Starboard(commands.Cog):
                     message.id,
                 )
                 return
-        # 履歴の取得を待つ間にも状態が変わりうる。送る直前にもう一度、同じ転載先で確かめる。
-        latest = await starboard_service.get_config(self.bot.db, guild.id)
-        reason = await self._publish_problem(guild, channel, latest, config)
-        if reason is not None or latest.board_channel_id != getattr(board, "id", None):
-            await abort(reason or "転載先が変わりました", keep=recovering)
-            return
+            # 前回の試行先には投稿が無いと確かめられた（今回の試行で置き換えてよい）。
+            conclusive_absence = True
         # 「送ったが記録できなかった」を後から確かめられるよう、送る前に試行時刻と転載先を残す。
+        # 前回の試行先に投稿が無いことを履歴で確かめられたなら、今回の試行で置き換える。
         marked = await starboard_service.mark_attempt(
-            self.bot.db, guild.id, message.id, token=token, board_channel_id=board.id
+            self.bot.db,
+            guild.id,
+            message.id,
+            token=token,
+            board_channel_id=board.id,
+            reset=conclusive_absence,
         )
         if not marked:
             await abort("確保が変わっていました", keep=False)
             return
+        # 記録を待つ間にも状態が変わりうる。送る直前にもう一度、同じ転載先で確かめる。
+        latest = await starboard_service.get_config(self.bot.db, guild.id)
+        reason = await self._publish_problem(guild, channel, latest, config)
+        if reason is not None or latest.board_channel_id != getattr(board, "id", None):
+            # まだ送っていないので、記録した試行を取り消す（送ったか未確定の記録は残さない）。
+            await starboard_service.clear_attempt(self.bot.db, guild.id, message.id, token=token)
+            await abort(reason or "転載先が変わりました", keep=recovering and not conclusive_absence)
+            return
         embed = self._post_embed(message, channel, star_count=star_count, emoji=config.emoji)
         try:
             posted = await board.send(embed=embed, allowed_mentions=discord.AllowedMentions.none())
-        except (discord.Forbidden, discord.HTTPException):
+        except discord.Forbidden:
+            logger.warning(
+                "スターボードの転載を拒否されました guild=%s channel=%s message=%s",
+                guild.id,
+                board.id,
+                message.id,
+            )
+            # 権限不足の拒否は投稿を作らない（確実に送れていない）。試行を取り消して再挑戦できるようにする。
+            await starboard_service.clear_attempt(self.bot.db, guild.id, message.id, token=token)
+            await abort("送信を拒否されました", keep=False)
+            return
+        except discord.HTTPException:
             logger.warning(
                 "スターボードの転載に失敗しました guild=%s channel=%s message=%s",
                 guild.id,
                 board.id,
                 message.id,
             )
-            # 届いたか分からない失敗（5xx・タイムアウト）がありうるので、確保は残す。
-            await abort("送信に失敗しました", keep=True)
+            # 5xx・タイムアウトは届いたか分からない。記録を残し、次の機会に履歴で確かめる。
+            await abort("送信に失敗しました（結果不明）", keep=True)
             return
         recorded = await starboard_service.complete_post(
             self.bot.db,
@@ -711,7 +746,12 @@ class Starboard(commands.Cog):
         permissions = board.permissions_for(me)
         missing = [
             label
-            for name, label in (("send_messages", "メッセージを送信"), ("embed_links", "埋め込みリンク"))
+            for name, label in (
+                ("send_messages", "メッセージを送信"),
+                ("embed_links", "埋め込みリンク"),
+                # 「送ったが記録できなかった」転載を再起動後に確かめるために必要。
+                ("read_message_history", "メッセージ履歴を読む"),
+            )
             if not getattr(permissions, name, False)
         ]
         if missing:
