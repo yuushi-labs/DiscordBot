@@ -17,6 +17,7 @@ from cogs.ui import (
     display_reason,
     ensure_action,
     error_embed,
+    fetch_private_log_channel,
     field,
     info_embed,
     member_has_permission,
@@ -123,8 +124,14 @@ async def _log_punishment(
         channel = guild.get_channel(settings.log_channel_id)
         if not isinstance(channel, discord.TextChannel):
             return
-        # 処罰ログには理由（利用者の入力）が入る。公開チャンネルへは送らない。
-        if problem := private_log_channel_problem(channel, guild, guild.me):
+        # 処罰ログには理由（利用者の入力）が入る。頻度が低いので、送信の直前に Discord から
+        # 宛先を取り直して非公開かを確認する（キャッシュの遅れを見ない）。
+        channel, problem = await fetch_private_log_channel(
+            guild,
+            settings.log_channel_id,
+            leak_note="処罰の記録には、理由などの非公開の情報が含まれるため、",
+        )
+        if channel is None:
             logger.warning("処罰ログの送信を中止しました guild=%s: %s", guild.id, problem)
             return
         embed = warning_embed(

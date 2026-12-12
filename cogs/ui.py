@@ -515,6 +515,34 @@ def private_log_channel_problem(
     return None
 
 
+async def fetch_private_log_channel(
+    guild: discord.Guild,
+    channel_id: int,
+    *,
+    leak_note: str = "非公開の情報が含まれるため、",
+) -> tuple[discord.TextChannel | None, str | None]:
+    """ログ送信先を Discord から取り直して検証する（送信の直前にだけ使う）。
+
+    `guild.get_channel()` はキャッシュなので、Discord 側で公開に変えた直後の短い間は
+    古い権限を見る。非公開の内容を送る直前だけは REST で取り直し、取得できない・
+    種別違い・公開（または判定不能）なら `(None, 理由)` を返す（fail-closed）。
+    戻り値の 2 番目が `None` のときだけ、そのチャンネルへ送ってよい。
+    メッセージごとのイベント（監査・検知の連続通知）では API 呼び出しが増えるため使わず、
+    頻度の低い送信（チケットの終了・処罰ログ）で使う。
+    """
+    try:
+        channel = await guild.fetch_channel(channel_id)
+    except discord.NotFound:
+        return None, f"ログチャンネル `{channel_id}` が見つかりません（削除された可能性があります）。"
+    except (discord.Forbidden, discord.HTTPException):
+        return None, f"ログチャンネル `{channel_id}` の権限を確認できませんでした（Discord へ問い合わせできません）。"
+    if not isinstance(channel, discord.TextChannel):
+        return None, f"ログチャンネル `{channel_id}` はテキストチャンネルではありません。"
+    if problem := private_log_channel_problem(channel, guild, guild.me, leak_note=leak_note):
+        return None, problem
+    return channel, None
+
+
 def member_is_moderator(member: discord.abc.User | discord.Member, settings: GuildSettings) -> bool:
     """Discord 権限を優先し、無ければ Step 3 の管理者/Mod ロールで判定する。"""
     if not isinstance(member, discord.Member):

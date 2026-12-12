@@ -590,6 +590,21 @@ async def test_moderation_log_is_not_sent_to_a_public_channel():
         await _log_punishment(bot, guild, "ban", 7, 3, "理由")
 
     assert channel.send.await_count == 0
+    assert guild.fetch_channel.await_count == 1, "宛先はキャッシュではなく送信直前に取り直す"
+
+
+async def test_moderation_log_is_sent_to_a_private_channel():
+    from cogs.admin import _log_punishment
+
+    channel = _channel(public=False)
+    guild = _guild(channel)
+    bot = MagicMock()
+    bot.db = None
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr("cogs.admin.get_settings", AsyncMock(return_value=SimpleNamespace(log_channel_id=LOG_CHANNEL)))
+        await _log_punishment(bot, guild, "ban", 7, 3, "理由")
+
+    assert channel.send.await_count == 1
 
 
 async def test_apply_draft_uses_the_validated_baseline_for_the_log_channel(bot, db: Database):
