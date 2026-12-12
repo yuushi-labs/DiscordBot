@@ -340,18 +340,22 @@ async def iter_panels(db: Database, guild_id: int, *, batch_size: int = 500) -> 
     途中の削除・作成で件数がずれない。呼び出し側は返ってきた分だけ数えればよく、
     全件をメモリに持たなくてよい。
     """
-    cursor = await db.conn.execute(
-        "SELECT * FROM rolepanel_panels WHERE guild_id = ? ORDER BY short_id ASC",
-        (int(guild_id),),
-    )
-    try:
-        while True:
-            rows = await cursor.fetchmany(max(1, int(batch_size)))
-            if not rows:
-                break
-            yield [_row(row) for row in rows]
-    finally:
-        await cursor.close()
+    # 同じ接続を共有しているため、書き込みと排他した読み取り（db.read()）の中でカーソルを開く。
+    # 途中で別のコルーチンが commit / rollback しても、未確定の行を数えない。
+    # Discord の API 呼び出しは、この読み取りの外（呼び出し側）で行うこと。
+    async with db.read() as conn:
+        cursor = await conn.execute(
+            "SELECT * FROM rolepanel_panels WHERE guild_id = ? ORDER BY short_id ASC",
+            (int(guild_id),),
+        )
+        try:
+            while True:
+                rows = await cursor.fetchmany(max(1, int(batch_size)))
+                if not rows:
+                    break
+                yield [_row(row) for row in rows]
+        finally:
+            await cursor.close()
 
 
 async def _save_role_ids(db: Database, panel: RolePanel) -> RolePanel:

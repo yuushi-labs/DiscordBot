@@ -394,3 +394,40 @@ async def test_iter_panels_streams_all_rows_in_batches(db):
     batches = [batch async for batch in rolepanel.iter_panels(db, 1, batch_size=2)]
     assert [len(batch) for batch in batches] == [2, 2, 1]
     assert [panel.short_id for batch in batches for panel in batch] == [1, 2, 3, 4, 5]
+
+
+async def test_iter_panels_does_not_count_uncommitted_rows(db):
+    """一覧の読み取りは書き込みと排他し、未確定（あとで取り消される）行を数えない。"""
+    import asyncio
+
+    await rolepanel.create_panel(
+        db, message_id=410000000000000001, guild_id=1, channel_id=2, title="確定", role_ids=[10]
+    )
+
+    inserted = asyncio.Event()
+    release = asyncio.Event()
+
+    async def writer() -> None:
+        async with db.transaction():
+            await db.conn.execute(
+                "INSERT INTO rolepanel_panels"
+                " (message_id, guild_id, channel_id, short_id, title, description, mode, role_ids, created_at)"
+                " VALUES (410000000000000002, 1, 2, 2, '未確定', '', 'multi', '[10]', 'now')"
+            )
+            inserted.set()
+            await release.wait()
+            raise RuntimeError("rollback")
+
+    async def read_all() -> list[rolepanel.RolePanel]:
+        return [panel async for batch in rolepanel.iter_panels(db, 1, batch_size=2) for panel in batch]
+
+    task = asyncio.create_task(writer())
+    await inserted.wait()
+    reader = asyncio.create_task(read_all())
+    await asyncio.sleep(0.05)
+    assert not reader.done()  # 書き込みが終わるまで読まない（未確定の行を見ない）
+    release.set()
+    with pytest.raises(RuntimeError):
+        await task
+    panels = await reader
+    assert [panel.short_id for panel in panels] == [1]
