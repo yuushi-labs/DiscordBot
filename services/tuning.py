@@ -15,7 +15,8 @@ HEAT_WEIGHTS: Final[dict[str, float]] = {
     "invite": 5.0,  # 他サーバーの招待リンク
     "everyone": 4.0,  # @everyone / @here
     "mass_mention": 3.0,  # 大量メンション
-    "similar": 3.0,  # 類似文の連投
+    "similar": 3.0,  # 類似文の連投（同一ユーザー）
+    "cross_spam": 6.0,  # 複数人の分散スパム（クロスユーザー連投）
     "rapid": 2.0,  # 連投
     "emoji": 2.0,  # 絵文字・スタンプの過多
     "link": 1.0,  # 通常リンク
@@ -49,8 +50,39 @@ MASS_MENTION_THRESHOLD: Final[int] = 5
 EMOJI_THRESHOLD: Final[int] = 8
 RAPID_WINDOW_SECONDS: Final[int] = 8
 RAPID_COUNT_THRESHOLD: Final[int] = 5
+# 正規化した本文全体の類似度。短文・挨拶でも誤爆しないよう厳しめに保つ。
 SIMILARITY_RATIO: Final[float] = 0.9
 RECENT_HISTORY: Final[int] = 8
+
+# --- 類似判定のソルト（末尾ランダム文字列）対策 ------------------------------
+# 末尾に付いた乱数・識別子を除いた「核」がこの長さ以上のときだけ、緩い閾値を使う。
+SALT_CORE_MIN_LENGTH: Final[int] = 10
+# 核が短くても、両方の投稿からソルトを除けているならコピペとみなす（挨拶 1 語 + 乱数 等）。
+SALT_SHORT_CORE_MIN_LENGTH: Final[int] = 4
+# ソルト（末尾トークン）とみなす長さの範囲。1 桁の数字や「!!」は対象外。
+SALT_TOKEN_MIN_LENGTH: Final[int] = 6
+SALT_TOKEN_MAX_LENGTH: Final[int] = 40
+# 核同士の類似度と、短い核が長い核に含まれる割合（包含率）の閾値。
+SALT_SIMILARITY_RATIO: Final[float] = 0.8
+SALT_CONTAINMENT_RATIO: Final[float] = 0.9
+
+# --- クロスユーザー連投（チャンネル単位の分散スパム） ------------------------
+# 件数だけでは発火させない。この時間内の別ユーザーの投稿が「類似 or 同じリンク」で
+# つながったときだけクラスタとして検知する（イベント時の盛り上がりを誤検知しない）。
+CHANNEL_HISTORY_WINDOW_SECONDS: Final[int] = 12
+CHANNEL_HISTORY_MAX: Final[int] = 50
+CROSS_SPAM_MIN_USERS: Final[int] = 3
+# 同じ顔ぶれのクラスタで Heat と通知を繰り返さない間隔。
+CROSS_SPAM_CLUSTER_COOLDOWN_SECONDS: Final[int] = 60
+
+# --- 分散スパム時の一時スローモード ------------------------------------------
+# 元の秒数を保存し、一定時間後に自動で戻す（`dry_run` では実行しない）。
+CROSS_SPAM_SLOWMODE_SECONDS: Final[int] = 10
+CROSS_SPAM_SLOWMODE_RESTORE_SECONDS: Final[int] = 300
+# 同じチャンネルで続けて発動しない間隔（自動復元後もこの間は再発動しない）。
+CROSS_SPAM_SLOWMODE_COOLDOWN_SECONDS: Final[int] = 600
+# 復元待ちを確認する間隔（タスクの周期）。
+SLOWMODE_RESTORE_CHECK_SECONDS: Final[int] = 30
 
 # --- 段階的処置のパラメータ ------------------------------------------------
 STAGE_ORDER: Final[tuple[str, ...]] = ("delete", "warn", "timeout", "quarantine", "kick", "ban")

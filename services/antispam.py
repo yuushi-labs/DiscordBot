@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+from collections.abc import Sequence
 from dataclasses import dataclass
 from difflib import SequenceMatcher
 
@@ -30,10 +31,42 @@ _UNICODE_EMOJI_RE = re.compile(
 )
 
 
+# ソルト（末尾に付くランダム文字列）の判定と切り離しに使う記号。
+# 本文とソルトの区切りになる記号だけをここに入れる（英数字は入れない）。
+_SALT_BOUNDARY_PUNCT = " \t\r\n、。,.!?！？…・:：;；-―—~〜\"'’”“「」『』()（）[]［］{}｛｝<>«»"
+# ソルトとみなすトークンは ASCII の英数字・ハイフン・アンダースコアだけ。
+# URL（`/` `.`）・メンション（`@`）・絵文字・日本語を含むものは対象外にする。
+_SALT_TOKEN_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]*\Z")
+# 区切りなしで本文に貼り付いた末尾のソルト（`本文a8F3kL9z`）を探す。
+_GLUED_TAIL_RE = re.compile(r"[A-Za-z0-9_-]{6,40}\Z")
+# 先頭に貼り付いたソルト（`a8F3kL9z本文です`）を探す。
+_GLUED_HEAD_RE = re.compile(r"\A[A-Za-z0-9_-]{6,40}")
+# URL の末尾に付く句読点（リンク比較の前に落とす）。
+_URL_TRAIL = ".,;:!?、。！？)]}>」』\"'"
+
+
 @dataclass(frozen=True, slots=True)
 class Signal:
     kind: str
     detail: str = ""
+
+
+@dataclass(frozen=True, slots=True)
+class CrossSpamCluster:
+    """同じチャンネルで別ユーザーが同じ文面・リンクを連投したクラスタ。"""
+
+    author_ids: tuple[int, ...]
+    kind: str
+    detail: str
+
+
+@dataclass(frozen=True, slots=True)
+class ChannelPost:
+    """チャンネルに届いた 1 投稿（クロスユーザー連投の判定材料）。"""
+
+    author_id: int
+    content: str
+    timestamp: float
 
 
 def count_emojis(content: str) -> int:
@@ -53,6 +86,33 @@ def has_foreign_invite(content: str, own_codes: set[str] | None = None) -> bool:
         return False
     own = {code.lower() for code in (own_codes or set())}
     return any(code.lower() not in own for code in codes)
+
+
+def extract_links(content: str, *, own_invite_codes: set[str] | None = None) -> set[str]:
+    """本文に含まれる外部リンクの正規化セット（招待は `invite:<コード>`）。
+
+    同じリンクを複数人が貼ったかを見るために使う。自サーバーの招待は除外し、
+    `http` / `https` と末尾のスラッシュ・句読点の違いは同じリンクとして扱う。
+    """
+    links: set[str] = set()
+    own = {code.lower() for code in (own_invite_codes or set())}
+    for code in extract_invite_codes(content):
+        if code.lower() not in own:
+            links.add(f"invite:{code.lower()}")
+    for url in _URL_RE.findall(_INVITE_RE.sub(" ", content)):
+        cleaned = url.rstrip(_URL_TRAIL).lower()
+        cleaned = re.sub(r"^http://", "https://", cleaned)
+        # 末尾のスラッシュの有無は同じリンクとして扱う（スキームの `//` は残す）。
+        if len(cleaned) > len("https://"):
+            cleaned = cleaned.rstrip("/")
+        if cleaned:
+            links.add(cleaned)
+    return links
+
+
+def _text_without_links(content: str) -> str:
+    """リンク部分を取り除いた本文（リンクの共有は別途、本文の類似は文章だけで見る）。"""
+    return _URL_RE.sub(" ", _INVITE_RE.sub(" ", content))
 
 
 def _strip_own_invites(content: str, own_codes: set[str]) -> str:
@@ -112,20 +172,215 @@ def _normalize(text: str) -> str:
     return re.sub(r"\s+", "", text).strip().lower()
 
 
+def looks_like_salt(token: str) -> bool:
+    """末尾に付いたランダムな英数字・識別子らしいトークンか。
+
+    短い数字（`おはよう 1`）・記号だけ（`ありがとう!!`）・自然な英単語（`server`）は
+    ソルトとみなさない。英字を 1 文字以上含み、数字が 2 つ以上（または数字＋大文字
+    小文字の混在／記号）あるものだけを対象にする。
+    """
+    token = token.strip(_SALT_BOUNDARY_PUNCT)
+    if not (tuning.SALT_TOKEN_MIN_LENGTH <= len(token) <= tuning.SALT_TOKEN_MAX_LENGTH):
+        return False
+    if not _SALT_TOKEN_RE.fullmatch(token):
+        return False
+    if not any(char.isalpha() for char in token):
+        return False  # 数字だけの並び（カウント遊び等）はソルト扱いしない
+    digits = sum(char.isdigit() for char in token)
+    letters = sum(char.isalpha() for char in token)
+    mixed_case = any(char.isupper() for char in token) and any(char.islower() for char in token)
+    has_symbol = "-" in token or "_" in token
+    if digits >= 2:
+        return True
+    if digits == 1 and (mixed_case or has_symbol):
+        return True
+    return mixed_case and has_symbol and letters >= 4
+
+
+def _core_long_enough(core: str) -> bool:
+    """ソルトを除いたあとに、本文として残るだけの長さがあるか。"""
+    return len(_normalize(core)) >= tuning.SALT_SHORT_CORE_MIN_LENGTH
+
+
+def _glued_salt(text: str) -> tuple[str, str] | None:
+    """区切りなしで末尾に貼り付いたソルトを切り離す（`本文a8F3kL9z`）。"""
+    match = _GLUED_TAIL_RE.search(text)
+    if match is None:
+        return None
+    tail = match.group(0)
+    if not looks_like_salt(tail):
+        return None
+    head = text[: match.start()].rstrip(_SALT_BOUNDARY_PUNCT)
+    if not _core_long_enough(head):
+        return None
+    # 区切りが無いぶん慎重に: 核が日本語などを含むか、記号で区切られているときだけ切り離す。
+    boundary = text[match.start() - 1] if match.start() > 0 else ""
+    if head.isascii() and boundary not in _SALT_BOUNDARY_PUNCT:
+        return None
+    return head, tail
+
+
+def _glued_head_salt(text: str) -> tuple[str, str] | None:
+    """区切りなしで先頭に貼り付いたソルトを切り離す（`a8F3kL9z本文です`）。"""
+    match = _GLUED_HEAD_RE.match(text)
+    if match is None:
+        return None
+    head = match.group(0)
+    if not looks_like_salt(head):
+        return None
+    tail = text[match.end() :].lstrip(_SALT_BOUNDARY_PUNCT)
+    if not _core_long_enough(tail):
+        return None
+    boundary = text[match.end()] if match.end() < len(text) else ""
+    if tail.isascii() and boundary not in _SALT_BOUNDARY_PUNCT:
+        return None
+    return tail, head
+
+
+def strip_salt(content: str) -> tuple[str, str]:
+    """末尾（又は先頭）に付いたソルトを取り除き、(核, 取り除いた部分) を返す。
+
+    ソルトは「本文として残る核がある程度長い」ときだけ取り除く。`おはよう 1` の
+    ような短い挨拶や `ありがとう!!` のような自然な文はそのまま返す（誤爆防止）。
+    末尾は最大 2 個、先頭は 1 個まで（`a8F3kL9z 本文 x7K2pQ9` のような付け方に対応）。
+    """
+    core = content.strip()
+    removed: list[str] = []
+    for _ in range(2):
+        probe = core.rstrip()
+        parts = probe.rsplit(maxsplit=1)
+        if len(parts) == 2 and looks_like_salt(parts[1]):
+            head = parts[0].rstrip(_SALT_BOUNDARY_PUNCT)
+            if _core_long_enough(head):
+                removed.append(parts[1])
+                core = head
+                continue
+        glued = _glued_salt(probe)
+        if glued is None:
+            break
+        core, tail = glued
+        removed.append(tail)
+
+    probe = core.lstrip()
+    parts = probe.split(maxsplit=1)
+    if len(parts) == 2 and looks_like_salt(parts[0]):
+        tail = parts[1].lstrip(_SALT_BOUNDARY_PUNCT)
+        if _core_long_enough(tail):
+            removed.append(parts[0])
+            core = tail
+    else:
+        glued_head = _glued_head_salt(probe)
+        if glued_head is not None:
+            core, head = glued_head
+            removed.append(head)
+    return core, " ".join(removed)
+
+
+def core_of(content: str) -> str:
+    """類似判定に使う「核」（末尾ソルトを除いて正規化した本文）。"""
+    return _normalize(strip_salt(content)[0])
+
+
+def _containment_ratio(shorter: str, longer: str) -> float:
+    """短い方が長い方に含まれる割合（最長共通部分列ベース）。"""
+    if not shorter:
+        return 0.0
+    matcher = SequenceMatcher(None, shorter, longer, autojunk=False)
+    matched = sum(block.size for block in matcher.get_matching_blocks())
+    return matched / len(shorter)
+
+
+def _cores_similar(a: str, b: str) -> bool:
+    """ソルトを除いた核同士で類似を判定する（短文は緩めない）。"""
+    core_a, salt_a = strip_salt(a)
+    core_b, salt_b = strip_salt(b)
+    left, right = _normalize(core_a), _normalize(core_b)
+    if not left or not right:
+        return False
+    shortest = min(len(left), len(right))
+    if left == right:
+        if shortest >= tuning.SALT_CORE_MIN_LENGTH:
+            return True
+        # 短い核でも、両方からソルトを除けているなら同じ文の使い回しと判断する。
+        return bool(salt_a) and bool(salt_b) and shortest >= tuning.SALT_SHORT_CORE_MIN_LENGTH
+    if shortest < tuning.SALT_CORE_MIN_LENGTH:
+        # 核が短いものは全体の厳しい閾値（0.9）だけで判定する（挨拶の誤爆防止）。
+        return False
+    if SequenceMatcher(None, left, right).ratio() >= tuning.SALT_SIMILARITY_RATIO:
+        return True
+    shorter, longer = (left, right) if len(left) <= len(right) else (right, left)
+    return _containment_ratio(shorter, longer) >= tuning.SALT_CONTAINMENT_RATIO
+
+
 def is_similar(a: str, b: str, *, ratio: float | None = None) -> bool:
-    ratio = tuning.SIMILARITY_RATIO if ratio is None else ratio
+    """2 つの本文が類似しているか。
+
+    まず本文全体を厳しい閾値（既定 0.9）で比べ、足りない場合だけ末尾ソルトを
+    除いた核で比べる。`ratio` を明示したときは従来どおり全体比較だけを行う。
+    """
     left, right = _normalize(a), _normalize(b)
     if not left or not right:
         return False
     if left == right:
         return True
-    return SequenceMatcher(None, left, right).ratio() >= ratio
+    if ratio is not None:
+        return SequenceMatcher(None, left, right).ratio() >= ratio
+    if SequenceMatcher(None, left, right).ratio() >= tuning.SIMILARITY_RATIO:
+        return True
+    return _cores_similar(a, b)
 
 
 def detect_similar(recent_contents: list[str], content: str) -> Signal | None:
     if any(is_similar(previous, content) for previous in recent_contents):
         return Signal("similar", "類似文の連投")
     return None
+
+
+def detect_cross_spam(
+    history: Sequence[ChannelPost],
+    *,
+    author_id: int,
+    content: str,
+    now: float,
+    window: int | None = None,
+    min_users: int | None = None,
+    own_invite_codes: set[str] | None = None,
+) -> CrossSpamCluster | None:
+    """チャンネル直近の投稿から、複数人による分散スパム（クロスユーザー連投）を検知する。
+
+    件数だけでは発火させない。時間窓内の**別ユーザー**の投稿と、本文の核の類似または
+    同じ外部リンクの共有でつながったときだけ、その一致した投稿者のクラスタを返す。
+    同じ時間帯に普通に会話していた人（一致しない人）はクラスタに含めない。
+    """
+    window = tuning.CHANNEL_HISTORY_WINDOW_SECONDS if window is None else window
+    min_users = tuning.CROSS_SPAM_MIN_USERS if min_users is None else min_users
+    if min_users < 2:
+        raise ValueError("min_users は 2 以上にしてください。")
+    recent = [post for post in history if post.author_id != author_id and 0 <= now - post.timestamp <= window]
+    if not recent:
+        return None
+    links = extract_links(content, own_invite_codes=own_invite_codes)
+    text = _text_without_links(content)
+    similar_users: set[int] = set()
+    link_users: set[int] = set()
+    for post in recent:
+        if post.author_id not in similar_users and is_similar(_text_without_links(post.content), text):
+            similar_users.add(post.author_id)
+        shared_links = links & extract_links(post.content, own_invite_codes=own_invite_codes)
+        if post.author_id not in link_users and shared_links:
+            link_users.add(post.author_id)
+    matched = similar_users | link_users
+    if len(matched) + 1 < min_users:
+        return None
+    author_ids = tuple(sorted({author_id, *matched}))
+    if similar_users and link_users:
+        detail = f"{window} 秒間に {len(author_ids)} 人が同じ文面・同じリンクを連投"
+    elif similar_users:
+        detail = f"{window} 秒間に {len(author_ids)} 人が同じ（ほぼ同じ）文面を連投"
+    else:
+        detail = f"{window} 秒間に {len(author_ids)} 人が同じリンクを連投"
+    kinds = [kind for kind, users in (("similar", similar_users), ("link", link_users)) if users]
+    return CrossSpamCluster(author_ids=author_ids, kind="+".join(kinds), detail=detail)
 
 
 def total_weight(signals: list[Signal], weights: dict[str, float] | None = None) -> float:

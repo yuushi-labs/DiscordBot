@@ -1,7 +1,21 @@
 from __future__ import annotations
 
 from services import antispam
-from services.antispam import Signal
+from services.antispam import ChannelPost, Signal
+
+# シロの要求による「誤検知防止コーパス」。短い挨拶・自然な会話は類似扱いにしない。
+CONVERSATION_CORPUS = (
+    "おはよう 1",
+    "おはよう 2",
+    "草",
+    "わかりました！",
+    "今日もよろしく",
+    "ありがとう!!",
+    "おつかれさまです",
+    "了解です",
+    "それはいいね",
+    "あとで見るね",
+)
 
 
 def test_detect_invite_link():
@@ -73,3 +87,229 @@ def test_own_invite_with_other_link_is_still_flagged():
     # 自サーバーの招待だけの本文は引き続き除外する。
     only_own = "https://discord.gg/ourcode"
     assert antispam.detect_signals(only_own, own_invite_codes={"ourcode"}) == []
+
+
+# --- ソルト（末尾ランダム文字列）対策 --------------------------------------
+
+
+def test_looks_like_salt_accepts_random_identifiers():
+    for token in ("a8F3kL9z", "x7K2pQ9", "9f2b1c4e", "Ab3-x9_Q", "2024abc"):
+        assert antispam.looks_like_salt(token) is True, token
+
+
+def test_looks_like_salt_rejects_natural_words_and_short_tokens():
+    for token in ("1", "2", "!!", "server", "Discord", "ありがとう", "abc", "123456", "happy"):
+        assert antispam.looks_like_salt(token) is False, token
+
+
+def test_strip_salt_removes_trailing_random_token_only():
+    core, salt = antispam.strip_salt("こんにちは、サーバーに参加しませんか？ a8F3kL9z")
+    assert core == "こんにちは、サーバーに参加しませんか"
+    assert salt == "a8F3kL9z"
+    # 区切りなしで貼り付いたソルトも、核が長ければ切り離す。
+    assert antispam.strip_salt("よろしくお願いしますa8F3kL9z") == ("よろしくお願いします", "a8F3kL9z")
+    # 重ね付け（最大 2 個）にも対応する。
+    core, salt = antispam.strip_salt("サーバーに参加しませんか a8F3kL9z x7K2pQ9")
+    assert core == "サーバーに参加しませんか"
+    assert "a8F3kL9z" in salt and "x7K2pQ9" in salt
+
+
+def test_strip_salt_removes_leading_random_token():
+    # 先頭に付けられたソルトも（核が長ければ）取り除く。
+    assert antispam.strip_salt("a8F3kL9z サーバーに参加しませんか") == ("サーバーに参加しませんか", "a8F3kL9z")
+    assert antispam.strip_salt("a8F3kL9zサーバーに参加しませんか") == ("サーバーに参加しませんか", "a8F3kL9z")
+    assert antispam.is_similar("a8F3kL9z サーバーに参加しませんか", "x7K2pQ9 サーバーに参加しませんか") is True
+    # 数字だけ・短い語はソルト扱いしない（`1 おはよう` が化けない）。
+    assert antispam.strip_salt("1 おはよう") == ("1 おはよう", "")
+    assert antispam.is_similar("1 おはよう", "2 おはよう") is False
+
+
+def test_strip_salt_keeps_natural_short_messages():
+    for text in ("おはよう 1", "おはよう 2", "ありがとう!!", "草", "わかりました！", "今日は2024年12月12日"):
+        assert antispam.strip_salt(text) == (text, ""), text
+    # 英語の自然な文も末尾の単語を削らない。
+    assert antispam.strip_salt("I love this server") == ("I love this server", "")
+
+
+def test_salted_similar_messages_are_detected():
+    # ⑥ 同じ文面に別のソルトを付けても類似として検知する。
+    base = "こんにちは、Discordサーバーに参加しませんか？"
+    assert antispam.is_similar(f"{base} a8F3kL9z", f"{base} x7K2pQ9") is True
+    # ソルト付きの短い文（核 6 文字）も、両方にソルトがあれば検知する。
+    assert antispam.is_similar("参加しませんか a8F3kL9z", "参加しませんか x7K2pQ9") is True
+    # 長い核は緩い閾値で、末尾が少し違っても同系統として拾う。
+    assert (
+        antispam.is_similar(
+            "無料で配布中です。今すぐこちらのサーバーへお越しください a8F3kL9z",
+            "無料で配布中です。今すぐこちらのサーバーへお越しください！ x7K2pQ9",
+        )
+        is True
+    )
+
+
+def test_short_greetings_are_not_similar():
+    # ① 短い挨拶・相槌はソルトが無ければ類似にしない（従来の厳しい閾値のまま）。
+    for left in CONVERSATION_CORPUS:
+        for right in CONVERSATION_CORPUS:
+            if left == right:
+                continue
+            assert antispam.is_similar(left, right) is False, (left, right)
+
+
+def test_detect_similar_ignores_conversation_corpus():
+    # ① 会話コーパスを履歴に入れても、類似文の連投にならない。
+    for content in CONVERSATION_CORPUS:
+        others = [item for item in CONVERSATION_CORPUS if item != content]
+        assert antispam.detect_similar(others, content) is None, content
+
+
+def test_normal_long_messages_are_not_similar():
+    assert (
+        antispam.is_similar(
+            "今日の科学部の活動は体育館で行います。体操服を持ってきてください。",
+            "明日の数学の宿題は教科書の 42 ページから 48 ページまでです。",
+        )
+        is False
+    )
+
+
+# --- 複数人の分散スパム（クロスユーザー連投） -----------------------------
+
+
+def _posts(*entries: tuple[int, str, float]) -> list[ChannelPost]:
+    return [ChannelPost(author_id=author, content=content, timestamp=stamp) for author, content, stamp in entries]
+
+
+def test_cross_spam_detected_for_salted_similar_cluster():
+    # ④ 3 人が末尾ランダム文字列付きの類似スパムを送ったらクラスタ検知する。
+    history = _posts(
+        (1, "無料配布中です。今すぐこちらへ a8F3kL9z", 100.0),
+        (2, "無料配布中です。今すぐこちらへ x7K2pQ9", 101.5),
+    )
+    cluster = antispam.detect_cross_spam(
+        history, author_id=3, content="無料配布中です。今すぐこちらへ m4N8vB2", now=103.0
+    )
+    assert cluster is not None
+    assert cluster.author_ids == (1, 2, 3)
+    assert cluster.kind == "similar"
+    assert "3 人" in cluster.detail
+
+
+def test_cross_spam_requires_minimum_users():
+    # 2 人だけでは（既定の 3 人に届かないので）発火しない。
+    history = _posts((1, "無料配布中です。今すぐこちらへ a8F3kL9z", 100.0))
+    assert (
+        antispam.detect_cross_spam(history, author_id=2, content="無料配布中です。今すぐこちらへ x7K2pQ9", now=101.0)
+        is None
+    )
+    # 4 人目のしきい値なら 3 人でも足りない。
+    history = _posts(
+        (1, "無料配布中です。今すぐこちらへ a8F3kL9z", 100.0),
+        (2, "無料配布中です。今すぐこちらへ x7K2pQ9", 101.0),
+    )
+    cluster = antispam.detect_cross_spam(
+        history,
+        author_id=3,
+        content="無料配布中です。今すぐこちらへ m4N8vB2",
+        now=102.0,
+        min_users=4,
+    )
+    assert cluster is None
+
+
+def test_cross_spam_not_fired_by_count_alone():
+    # ⑤ 4 人が短時間に普通の別々の会話を連投しても発火しない。
+    history = _posts(
+        (1, "おはよう 1", 100.0),
+        (2, "今日もよろしく", 100.4),
+        (3, "わかりました！", 100.9),
+        (4, "それはいいね", 101.2),
+    )
+    assert antispam.detect_cross_spam(history, author_id=5, content="おつかれさまです", now=101.6) is None
+
+
+def test_cross_spam_excludes_unrelated_talkers_from_cluster():
+    # クラスタに一致した投稿者だけを返す（同じ時間帯に普通に会話していた人は含めない）。
+    history = _posts(
+        (1, "無料配布中です。今すぐこちらへ a8F3kL9z", 100.0),
+        (2, "今日の部活どうする？", 100.5),
+        (3, "無料配布中です。今すぐこちらへ x7K2pQ9", 101.0),
+    )
+    cluster = antispam.detect_cross_spam(
+        history, author_id=4, content="無料配布中です。今すぐこちらへ m4N8vB2", now=101.5
+    )
+    assert cluster is not None
+    assert cluster.author_ids == (1, 3, 4)
+    assert 2 not in cluster.author_ids
+
+
+def test_cross_spam_detected_for_shared_link():
+    # 文面が違っても、同じ外部リンクを 3 人が貼ればクラスタとして検知する。
+    history = _posts(
+        (1, "見てこれ https://evil.example/join", 100.0),
+        (2, "登録はここから https://evil.example/join", 100.8),
+    )
+    cluster = antispam.detect_cross_spam(
+        history, author_id=3, content="まだ間に合う https://evil.example/join", now=101.2
+    )
+    assert cluster is not None
+    assert cluster.kind == "link"
+    assert cluster.author_ids == (1, 2, 3)
+
+
+def test_cross_spam_ignores_own_server_invite():
+    # 自サーバーの招待をみんなが貼るのはスパムではない。
+    history = _posts(
+        (1, "招待 https://discord.gg/ourcode", 100.0),
+        (2, "こちら https://discord.gg/ourcode", 100.5),
+    )
+    assert (
+        antispam.detect_cross_spam(
+            history,
+            author_id=3,
+            content="どうぞ https://discord.gg/ourcode",
+            now=101.0,
+            own_invite_codes={"ourcode"},
+        )
+        is None
+    )
+
+
+def test_cross_spam_ignores_messages_outside_window():
+    history = _posts(
+        (1, "無料配布中です。今すぐこちらへ a8F3kL9z", 50.0),
+        (2, "無料配布中です。今すぐこちらへ x7K2pQ9", 60.0),
+    )
+    assert (
+        antispam.detect_cross_spam(history, author_id=3, content="無料配布中です。今すぐこちらへ m4N8vB2", now=200.0)
+        is None
+    )
+
+
+def test_cross_spam_ignores_same_author_repeats():
+    # 同一人物の連投は個人単位の similar / rapid で扱う（ここでは発火しない）。
+    history = _posts(
+        (1, "無料配布中です。今すぐこちらへ a8F3kL9z", 100.0),
+        (1, "無料配布中です。今すぐこちらへ x7K2pQ9", 100.5),
+    )
+    assert (
+        antispam.detect_cross_spam(history, author_id=1, content="無料配布中です。今すぐこちらへ m4N8vB2", now=101.0)
+        is None
+    )
+
+
+def test_cross_spam_rejects_invalid_min_users():
+    try:
+        antispam.detect_cross_spam([], author_id=1, content="x", now=0.0, min_users=1)
+    except ValueError as exc:
+        assert "min_users" in str(exc)
+    else:  # pragma: no cover - 例外が出なければ失敗
+        raise AssertionError("min_users=1 は ValueError にすべき")
+
+
+def test_extract_links_normalizes():
+    assert antispam.extract_links("https://Example.com/page/") == {"https://example.com/page"}
+    assert antispam.extract_links("http://example.com") == {"https://example.com"}
+    assert antispam.extract_links("https://discord.gg/abc123") == {"invite:abc123"}
+    assert antispam.extract_links("https://discord.gg/abc123", own_invite_codes={"abc123"}) == set()
+    assert antispam.extract_links("リンクなし") == set()

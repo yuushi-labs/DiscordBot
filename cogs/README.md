@@ -32,7 +32,7 @@
 | `cogs/logging.py` | 詳細監査ログ: ギルドごとの明示 opt-in（既定 OFF）で、削除・編集・参加/退出・処罰・構成変更・Bot 設定変更を非公開ログチャンネルへ記録 | `.!logging`（引数なし）`/logging status` `enable` `disable` `channel` `content` `retention` `exclude` `include` `test`（すべて `administrator`） | なし | 依存: `services/logging`。ログ送信先は `@everyone` が閲覧できるチャンネルを拒否し、送信直前にも再確認（公開なら送らず警告）。本文は既定 OFF。1 時間ごとに保持期限のクリーンアップ |
 | `cogs/levels.py` | レベル・XP: メッセージで XP を貯めてレベルアップ。ランキング（`/rank` `/leaderboard`）とレベルに応じた報酬ロール | `.!levels`（引数なし）`/levels status` `enable` `disable` `cooldown` `xprange` `exclude` `include` `notify` `reward` `reward_add` `reward_remove` `addxp` `setxp` `reset`（すべて `administrator`）／`/rank [member]` `/leaderboard [page]`（全員） | あり（XP リセットの確認 Button） | 依存: `services/levels`・`services/role_validation`・`services/view_state`・`services/logging`（報酬スキップの監査記録）。ギルドごとの opt-in（既定 OFF）。メッセージごとに DB へ書かず、20 秒ごとと `cog_unload()` でまとめて書き込む。報酬ロールは付与のたびに危険権限・Bot 階層・`managed`/`@everyone`・予約ロールを再検証 |
 | `cogs/sticky.py` | スティッキーメッセージ: チャンネルの下部に残る固定メッセージ。新着のたびにデバウンスと再投稿間隔の下限を守って貼り直す | `.!sticky`（引数なし）`/sticky status` `enable` `disable` `set` `remove` `list` `interval` `pause` `resume`（すべて `administrator`） | あり（削除の確認 Button） | 依存: `services/sticky`・`services/view_state`・`services/logging`（管理操作の監査記録）。ギルドごとの opt-in（既定 OFF）。チャンネルごとのロックとタスクで二重投稿を防ぎ、貼り直した ID を DB に永続化。チャンネル削除・権限喪失時は自動で停止（理由を記録）。送信はすべて `AllowedMentions.none()` |
-| `cogs/antiraid.py` | 荒らし対策: Heat 式アンチスパム・JoinGate・`/panic`・Anti-Nuke | `/panic on` `/panic off` `/antiraid status` | あり（検知ログの誤検知解除 Button・緊急ロックダウン確認/解除パネル） | 依存: `services/heat`・`antispam`・`raid`・`antinuke`・`detections`・`lockdown`・`view_state`・`punishment_notice`。処罰時は対象へ理由付き DM。隔離ロールの付与直前にも危険権限・チャンネル上書き・Bot 階層を再検証し、不適合ならタイムアウトで代用 |
+| `cogs/antiraid.py` | 荒らし対策: Heat 式アンチスパム（ソルト対策・分散スパム）・JoinGate・`/panic`・Anti-Nuke | `/panic on` `/panic off` `/antiraid status` | あり（検知ログの誤検知解除 Button・緊急ロックダウン確認/解除パネル） | 依存: `services/heat`・`antispam`・`raid`・`antinuke`・`detections`・`lockdown`・`slowmode`・`view_state`・`punishment_notice`。処罰時は対象へ理由付き DM。隔離ロールの付与直前にも危険権限・チャンネル上書き・Bot 階層を再検証し、不適合ならタイムアウトで代用 |
 | `cogs/rolepanel.py` | ロールパネル: セレクトでロールを付け外しするパネルと設定管理 | `/rolepanel` `/rolepanel create` `/rolepanel add` `/rolepanel remove` `/rolepanel list` | あり（ロール選択セレクト・表示更新 Button・所持ロール確認 Button） | 依存: `services/rolepanel`。複数選択は選んだ全ロールを一括処理。階層不足は「Bot のロールを上へ」と具体的に案内。付与の直前に管理者/除外/隔離ロール・危険権限・チャンネル権限の上書き（非公開チャンネル閲覧など）を再検証して配らない |
 | `cogs/welcome.py` | 入室・退室メッセージ（Embed タイトル・カラー）と自動ロール | `/welcome` `/welcome setup` `/welcome status` | あり（プレビュー・テスト送信・ON/OFF Button） | 依存: `services/welcome`。ライブプレビューとロール階層の警告つき。参加時の付与直前に管理者/除外/隔離ロール・危険権限・チャンネル権限の上書きを再検証して配らない |
 | `cogs/tickets.py` | サポートチケット: パネル設置・専用チャンネル作成・担当者・担当解除・終了＋会話ログ | `/ticket` `/ticket panel` `/ticket add` `/ticket remove` `/ticket unclaim` `/ticket close` `/ticket status` | あり（作成 Button・担当 Button・担当解除 Button・閉じる確認 Button） | 依存: `services/tickets`・`services/guild_settings`（ログ）。終了時に Markdown の Transcript を添付 |
@@ -374,9 +374,9 @@
 
 ## cogs/antiraid.py — 荒らし対策
 
-- **機能概要**: Heat 式アンチスパム（連投・類似文・大量メンション・絵文字過多・招待/リンク）、JoinGate（新規アカウント・アイコン未設定・不審名）、`/panic` 緊急ロックダウン、Anti-Nuke（監査ログ検知→権限剥奪→オーナー DM）。
+- **機能概要**: Heat 式アンチスパム（連投・類似文・大量メンション・絵文字過多・招待/リンク。末尾ソルトを除いた核の類似と、複数人の分散スパム＝クロスユーザー連投を含む）、JoinGate（新規アカウント・アイコン未設定・不審名）、`/panic` 緊急ロックダウン、Anti-Nuke（監査ログ検知→権限剥奪→オーナー DM）。
 - **ロード方法**: 常時ロード。`cog_load()` で確認 View を `bot.add_view()` に登録し、実行中のまま残った確認を `interrupted` へ移す。
-- **依存**: `services/heat`・`services/antispam`・`services/raid`・`services/antinuke`・`services/detections`・`services/lockdown`・`services/view_state`・`services/moderation`・`services/guild_settings`・`services/tuning`。
+- **依存**: `services/heat`・`services/antispam`・`services/raid`・`services/antinuke`・`services/detections`・`services/lockdown`・`services/slowmode`・`services/view_state`・`services/moderation`・`services/guild_settings`・`services/tuning`。
 
 ### コマンド
 
@@ -384,7 +384,7 @@
 | --- | --- | --- | --- | --- |
 | `/panic on` | ハイブリッド | `manage_guild`＋Bot `manage_channels` | 確認 Button を出し、承認後に全テキストチャンネルで `@everyone` の送信を停止 | なし |
 | `/panic off` | ハイブリッド | `manage_guild`＋Bot `manage_channels` | ロックダウンを解除して権限を復元 | なし |
-| `/antiraid status` | ハイブリッド | 管理者/Mod ロール or `manage_guild`/`administrator` | 設定と最近の検知を表示 | なし |
+| `/antiraid status` | ハイブリッド | 管理者/Mod ロール or `manage_guild`/`administrator` | 設定・最近の検知・発動中の一時スローモードを表示 | なし |
 
 ### 永続 View
 
@@ -403,7 +403,11 @@
 - **処罰時は対象メンバーへ DM 通知する**（`TIMEOUT` / `QUARANTINE` / `KICK` / `BAN`、ドライラン時は送らない）。DM には「サーバー名・処置内容・検知項目・理由・スタッフへの連絡先」を入れ、Kick / BAN は追放前に送る。DM 拒否（`discord.Forbidden`）や `HTTPException` は握りつぶして処置を続行する（「理由も分からず黙って処罰された」という Wick / Auttaja の不満を潰す）。
 - 自サーバーの招待リンクはスパム判定から除外する（招待コードは 5 分キャッシュ）。
 - 隔離は隔離ロールの付与だけでなく、各テキストチャンネルに当該ロールの拒否上書きを設定する。
-- 連投・類似文の判定履歴はプロセス内メモリで保持する（永続 View の状態ではない）。
+- 連投・類似文の判定履歴はプロセス内メモリで保持する（永続 View の状態ではない）。チャンネル単位の履歴（直近 12 秒・最大 50 件）も同じくメモリで、120 秒使われなかったチャンネルは復元タスクのついでに捨てる。
+- **ソルト（末尾ランダム文字列）対策**: 本文全体が 0.9 未満でも、末尾の乱数・識別子を除いた核が一致・類似していれば類似文として扱う。短文（核が 10 文字未満）は核比較を行わないため、`おはよう 1` / `おはよう 2` のような挨拶は誤検知しない。両方の投稿からソルトを除けた場合だけ、核 4 文字以上でも同じ文の使い回しとみなす。
+- **分散スパム（クロスユーザー連投）**: チャンネル単位の履歴から、10 秒前後（既定 12 秒）に**別ユーザー 3 人以上**が「核の類似」又は「同じ外部リンク（自サーバーの招待を除く）」でつながったときだけ検知する。**件数だけでは発火させない**（イベント時の盛り上がりを誤検知しない）。Heat（`cross_spam` 6.0）は**クラスタに一致した投稿者だけ**に付け、同じ時間帯に普通に会話していた人には付けない。同じ顔ぶれ・同じ人への加算は 60 秒間繰り返さない。分散スパムでは自動の削除・タイムアウト等は行わず、通知と一時スローモードまで（個人単位の処置は通常の検知に任せる）。
+- **一時スローモード**: 検知したチャンネルの元の秒数を `channel_guards` に保存し、既定 10 秒へ変更、5 分後に元の秒数へ自動復元する（30 秒周期のタスク。再起動後も復元できる）。同じチャンネルでは 10 分間再発動しない。ドライラン中は変更せずログのみ、Bot に `manage_channels` がない・テキストチャンネル以外・設定に失敗した場合は通知のみにフォールバックする。すでに 10 秒以上に設定されているチャンネルは触らない。
+- 分散スパムの通知は View なし（解除ボタンなし）で送る。Heat は投稿者ごとに加算しているため、誤検知の解除は Web ダッシュボードの検知履歴から 1 件ずつ行う。
 
 ## cogs/rolepanel.py — ロールパネル
 

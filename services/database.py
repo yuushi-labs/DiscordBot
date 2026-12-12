@@ -17,7 +17,7 @@ from typing import Any
 
 import aiosqlite
 
-SCHEMA_VERSION = 16
+SCHEMA_VERSION = 17
 
 SCHEMA_V1 = """
 CREATE TABLE IF NOT EXISTS schema_version (
@@ -580,6 +580,21 @@ CREATE TABLE IF NOT EXISTS backup_config (
 """
 
 
+# 分散スパム（クロスユーザー連投）検知時の一時スローモード。
+# 元の秒数と復元予定時刻を残し、再起動後も自動復元できるようにする。
+SCHEMA_V17 = """
+CREATE TABLE IF NOT EXISTS channel_guards (
+    channel_id        INTEGER PRIMARY KEY,
+    guild_id          INTEGER NOT NULL,
+    original_delay    INTEGER NOT NULL DEFAULT 0,
+    active            INTEGER NOT NULL DEFAULT 0,
+    applied_at        TEXT,
+    restore_at        TEXT,
+    last_trigger_at   TEXT NOT NULL
+);
+"""
+
+
 MIGRATIONS: tuple[tuple[int, str], ...] = (
     (1, SCHEMA_V1),
     (2, SCHEMA_V2),
@@ -597,6 +612,7 @@ MIGRATIONS: tuple[tuple[int, str], ...] = (
     (14, SCHEMA_V14),
     (15, SCHEMA_V15),
     (16, SCHEMA_V16),
+    (17, SCHEMA_V17),
 )
 
 
