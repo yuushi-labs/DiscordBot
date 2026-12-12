@@ -2,7 +2,7 @@
 
 **このリポジトリの Cogs 構成をひと目で分かるようにするカタログです。**
 
-> 第 1 弾（コア土台・オーナー Cog・`/setup`・管理・荒らし対策）、第 2 弾（ページ制 `/help`・ロールパネル・ウェルカム・チケット・投票・リマインダー・タグ・AFK・抽選・便利ツール・情報統計）、第 3 弾（人気 Bot の口コミを踏まえた UX 改良と Web ダッシュボード）、第 9 弾（レベル・XP `levels`）・第 10 弾（スティッキーメッセージ `sticky`）・第 11 弾の第 1 段階（サーバー構成バックアップ `backup`）・第 11 弾の第 2 段階（不正 Bot 追加・外部 Bot/Webhook 監視 `bot_guard`）・第 13 弾（スターボード `starboard`）に合わせて更新済み。`cogs/` を変更したら、**同一コミット / PR 内で**このファイルを更新してください（[`../AGENTS.md`](../AGENTS.md) 第 2 章・厳守）。
+> 第 1 弾（コア土台・オーナー Cog・`/setup`・管理・荒らし対策）、第 2 弾（ページ制 `/help`・ロールパネル・ウェルカム・チケット・投票・リマインダー・タグ・AFK・抽選・便利ツール・情報統計）、第 3 弾（人気 Bot の口コミを踏まえた UX 改良と Web ダッシュボード）、第 9 弾（レベル・XP `levels`）・第 10 弾（スティッキーメッセージ `sticky`）・第 11 弾の第 1 段階（サーバー構成バックアップ `backup`）・バックアップ第 2 段階（ドライラン差分表示）・第 11 弾の第 2 段階（不正 Bot 追加・外部 Bot/Webhook 監視 `bot_guard`）・第 13 弾（スターボード `starboard`）に合わせて更新済み。`cogs/` を変更したら、**同一コミット / PR 内で**このファイルを更新してください（[`../AGENTS.md`](../AGENTS.md) 第 2 章・厳守）。
 
 ## 目的
 
@@ -25,10 +25,10 @@
 | --- | --- | --- | --- | --- |
 | `cogs/ui.py` | 共通 UI ヘルパー（Embed ビルダー・権限チェック・理由の保存/表示・返信の共通化） | なし | なし | Cog ではない共通モジュール。Embed の色分け・切り詰め・`moderator_only` / `ensure_moderator` / `ensure_action`（操作別権限）/ `ensure_setup_operator` / `store_reason` / `display_reason` / `personal_reply`（ギルド設定 `ephemeral_public_commands` が ON ならスラッシュ実行の返信を実行者だけに表示）/ `ephemeral_public_enabled` を提供。付与可否の `role_assign_problem` は、ロール全体の危険権限に加えて **チャンネル権限の上書き**（`channel_overwrite_entries` / `role_channel_overwrite_problem`。非公開チャンネルの `view_channel`・チャンネル内の危険権限）も検出する |
 | `cogs/owner.py` | オーナー専用: Cog のロード / アンロード / リロード・同期・再起動・自己更新 | `/cog list` `/cog load` `/cog unload` `/cog reload` `/sync` `/restart` `/update`（`@commands.is_owner()`） | なし | 依存: discord.py の extension API・`services/update`。`/restart` `/update` は Web（8080）を閉じてから `main.restart_process()` で再起動。`/update` は `git pull` 後に `.env.example` に増えた項目だけを `.env` へ追記（既存値は不変・画面とログにはキー名だけ） |
-| `cogs/help.py` | ジャンル別ページ制ヘルプ（Button＋Select で切り替え）＋キーワード検索＋権限バッジ | `/help [genre] [query]` | あり（前へ / 目次 / 次へ Button・ジャンル Select） | 既定 `help` は `help_command=None` で無効化済み。表示はロード中のコマンドから自動生成。各コマンドに `👑 オーナー` / `🛡️ 管理者` / `👤 全員` のバッジを付ける |
+| `cogs/help.py` | ジャンル別ページ制ヘルプ（Button＋Select で切り替え、ジャンル内もページ分割）＋キーワード検索＋権限バッジ＋見る人の権限による絞り込み | `/help [genre] [query]` | あり（前へ / 目次 / 次へ Button・ジャンル Select） | 既定 `help` は `help_command=None` で無効化済み。表示はロード中のコマンドから自動生成。各コマンドに `👑 オーナー` / `🛡️ 管理者` / `👤 全員` のバッジを付ける |
 | `cogs/setup.py` | `/setup` 日本語ウィザード（Step 1〜5・Step 5 は AI モデレーション）と完了ダッシュボード（一般コマンドの表示切替を含む） | `/setup` | あり（ウィザード各ステップ・ダッシュボード・数値詳細 Modal） | 依存: `services/guild_settings`・`services/setup_sessions`・`services/backup`。ダッシュボードの「一般コマンドの表示を切り替え」で `ephemeral_public_commands` を ON/OFF。隔離ロールを残したままドライランを OFF にする保存は管理者（Administrator）限定で、保存時に隔離ロールを再検証（`_dry_run_disable_problem`・`_apply_draft` の `actor_is_admin`） |
 | `cogs/admin.py` | 管理: モデレーション・履歴・監査ログ・AI モデレーションの状態/切替 | `/warn` `/timeout` `/kick` `/ban` `/unban` `/purge` `/slowmode` `/lock` `/unlock` `/history` `/ai` | あり（BAN / Kick / purge / lock の確認 Button・理由 Modal） | 依存: `services/moderation`・`services/view_state`・`services/ai_moderation`。`/ai` は状態と当サイクルの使用額を表示し、`on` / `off` / `dryrun_on` / `dryrun_off` は管理者（Administrator）のみ |
-| `cogs/backup.py` | サーバー構成バックアップ: スナップショットの作成・一覧・詳細・削除と定期自動保存（最大3枠・既定OFF） | `.!backup`（引数なし＝create）`/backup create` `list` `show` `delete` `auto status` `auto on` `auto off` `auto interval` | あり（削除の確認 Button） | 依存: `services/backup`・`services/view_state`・`services/logging`（作成・削除・設定変更・自動保存の監査記録）。作成・一覧・詳細・定期設定は `manage_guild`、削除は**サーバーオーナー限定**（実行直前の再確認＋確認 Button）。1 時間ごとの `tasks.loop` で期限到来ギルドだけ自動保存。手動は自動で消さず、3 枠が手動で埋まれば見送り（理由を設定状態・監査記録に残す） |
+| `cogs/backup.py` | サーバー構成バックアップ: スナップショットの作成・一覧・詳細・削除・復元プレビュー（ドライラン差分）と定期自動保存（最大3枠・既定OFF） | `.!backup`（引数なし＝create）`/backup create` `list` `show` `preview` `diff` `delete` `auto status` `auto on` `auto off` `auto interval` | あり（削除の確認 Button） | 依存: `services/backup`・`services/view_state`・`services/logging`（作成・削除・設定変更・自動保存の監査記録）。作成・一覧・詳細・プレビュー・定期設定は `manage_guild`、削除は**サーバーオーナー限定**（実行直前の再確認＋確認 Button）。1 時間ごとの `tasks.loop` で期限到来ギルドだけ自動保存。手動は自動で消さず、3 枠が手動で埋まれば見送り（理由を設定状態・監査記録に残す）。`preview`/`diff` は `services/backup.build_preview()` の純粋計算だけで、サーバーにも DB にも書き込まない |
 | `cogs/logging.py` | 詳細監査ログ: ギルドごとの明示 opt-in（既定 OFF）で、削除・編集・参加/退出・処罰・構成変更・Bot 設定変更を非公開ログチャンネルへ記録 | `.!logging`（引数なし）`/logging status` `enable` `disable` `channel` `content` `retention` `exclude` `include` `test`（すべて `administrator`） | なし | 依存: `services/logging`。ログ送信先は `@everyone` が閲覧できるチャンネルを拒否し、送信直前にも再確認（公開なら送らず警告）。本文は既定 OFF。1 時間ごとに保持期限のクリーンアップ |
 | `cogs/levels.py` | レベル・XP: メッセージで XP を貯めてレベルアップ。ランキング（`/rank` `/leaderboard`）とレベルに応じた報酬ロール | `.!levels`（引数なし）`/levels status` `enable` `disable` `cooldown` `xprange` `exclude` `include` `notify` `reward` `reward_add` `reward_remove` `addxp` `setxp` `reset`（すべて `administrator`）／`/rank [member]` `/leaderboard [page]`（全員） | あり（XP リセットの確認 Button） | 依存: `services/levels`・`services/role_validation`・`services/view_state`・`services/logging`（報酬スキップの監査記録）。ギルドごとの opt-in（既定 OFF）。メッセージごとに DB へ書かず、20 秒ごとと `cog_unload()` でまとめて書き込む。報酬ロールは付与のたびに危険権限・Bot 階層・`managed`/`@everyone`・予約ロールを再検証 |
 | `cogs/sticky.py` | スティッキーメッセージ: チャンネルの下部に残る固定メッセージ。新着のたびにデバウンスと再投稿間隔の下限を守って貼り直す | `.!sticky`（引数なし）`/sticky status` `enable` `disable` `set` `remove` `list` `interval` `pause` `resume`（すべて `administrator`） | あり（削除の確認 Button） | 依存: `services/sticky`・`services/view_state`・`services/logging`（管理操作の監査記録）。ギルドごとの opt-in（既定 OFF）。チャンネルごとのロックとタスクで二重投稿を防ぎ、貼り直した ID を DB に永続化。チャンネル削除・権限喪失時は自動で停止（理由を記録）。送信はすべて `AllowedMentions.none()` |
@@ -85,9 +85,9 @@
 
 ## cogs/help.py — ヘルプ
 
-- **機能概要**: コマンドをジャンル（概要・目次 / サーバー管理 / 荒らし対策 / ロール・案内 / チケット / 便利ツール / 情報・統計 / オーナー / その他）に分け、1 ジャンル 1 ページの Embed で表示する。Button（前へ / 目次 / 次へ）と Select（ジャンル直接選択）でページを切り替える。表示内容はロード中のハイブリッドコマンドから毎回組み立てるため、Cog を追加すれば自動で反映される。
+- **機能概要**: コマンドをジャンル（概要・目次 / サーバー管理 / 荒らし対策 / ロール・案内 / レベル・ランキング / 固定メッセージ / スターボード / チケット / 便利ツール / 情報・統計 / オーナー / その他）に分け、ジャンルごとの Embed を表示する。ジャンル内はコマンド件数（最大 7 件）とフィールドの合計文字数の両方でページ分割し、タイトルに `🛡️ サーバー管理 (1/3)` のようなページ表記を出す。Button（前へ / 目次 / 次へ）と Select（ジャンル直接選択）でページを切り替え、「前へ / 次へ」は全ジャンルのサブページを並べた 1 本のページ列をめくる（Select はそのジャンルの 1 ページ目へ）。表示中のページは Embed のタイトルから復元し、ジャンル名を変える前の旧タイトルも別名として受け付ける。表示内容はロード中のハイブリッドコマンドから毎回組み立てるため、Cog を追加すれば自動で反映される。
 - **ロード方法**: 常時ロード。`cog_load()` でヘルプの永続 View を `bot.add_view()` に登録する。
-- **依存**: なし（`cogs.ui` の Embed ビルダーのみ）。
+- **依存**: `services/guild_settings`（管理者/Mod ロールの判定）と `cogs.ui` の Embed ビルダーのみ。
 
 ### コマンド
 
@@ -96,16 +96,19 @@
 | `/help` | ハイブリッド | 全員 | ジャンル別のコマンド一覧・キーワード検索を表示 | `genre`（任意・ジャンルキー）, `query`（任意・検索語） |
 
 - 各コマンドに権限の目安（`👑 オーナー` / `🛡️ 管理者（権限名）` / `👤 全員`）を表示する。
-- `query` を渡すと、コマンド名・説明・エイリアスから検索して結果を 1 ページにまとめる（`.!help チケット` のようにジャンルに無い語を渡した場合も検索として扱う）。
+- `query` を渡すと、コマンド名・説明・エイリアスから検索して結果を 1 ページにまとめる（`.!help チケット` のようにジャンルに無い語を渡した場合も検索として扱う）。`fallback` 付きグループは `/embed create` でも `embed create` でも検索でき、検索結果も 25 フィールド・合計 5,800 文字に収める（省略件数は実際に表示できた件数から数える）。
+- **実行・同期されるコマンドだけを表示する**: `fallback` のない `HybridGroup` 親（例: `/antiraid` `/backup` `/tag`。スラッシュに同期されず実行できない）は一覧・検索・件数から除外し、サブコマンド（`/antiraid status` など）だけを出す。ただし `.!backup` のようにプレフィックスで実行できるグループは、目次に「`.!` だけで使えるショートカット」としてまとめて案内する（行は作らない・DM では `guild_only` を除く）。`fallback` 付きのグループ（`/embed create`）は親も表示する。
+- **見る人の権限で絞る**: Bot オーナー・サーバーオーナー・管理権限（`ADMIN_PERMISSIONS`）またはギルド設定の管理者/Mod ロールを持つ人には 🛡️ 管理者向けも表示する。一般メンバーと DM（Bot オーナーでも）には `👤 全員` だけを表示し、`🛡️`・`👑` 系は目次・ジャンル・検索結果から除外する（0 件のジャンルは目次・セレクトからも外す）。**除外（exempt）ロールは管理者表示の根拠にしない**。`👑 オーナー` 専用は Bot オーナーだけ、`👑 サーバーオーナー` 専用は Bot オーナーとそのサーバーの所有者にだけ表示する。これは表示整理で、コマンド側の権限チェックは維持する。
+- **押した人の権限で判定し直す**: Button / Select のハンドラは、表示したときの権限ではなく押した人の権限でページ列を作り直す（一度解決した結果は同じ処理内で使い回す）。見えないジャンルを選ばれたらメッセージを編集せず、押した人だけに見えるエラーを返す。権限の読み込みより先に `defer()` で応答を確定し、`edit_original_response` で表示中のメッセージを編集する（3 秒の期限切れ防止・公開範囲は変わらない）。ギルド設定の管理者/Mod ロールの読み込みが 1 秒を超えたときは、そのロールによる管理者表示はしない（Bot オーナー・サーバーオーナー・Discord の管理権限は別途判定したとおり）。`/help` 自体の可視性設定の読み込みも 1 秒で打ち切り、間に合わないときは実行者だけに表示（ephemeral）する。Cog のアンロード後は `HelpRegistry` が closed になり、新しい View を作らず、`/help` の応答は「読み込み直しました」の案内で完了させる。
 
 ### 永続 View
 
 | `custom_id` | 種類 | 対象メッセージの持ち方 | 説明 |
 | --- | --- | --- | --- |
-| `help:page:prev` | Button | なし（ページ番号は View が保持） | 前のジャンルへ |
+| `help:page:prev` | Button | なし（表示中の Embed のタイトルからジャンルとサブページを復元） | 前のページへ |
 | `help:page:home` | Button | なし | 目次（概要）へ戻る |
-| `help:page:next` | Button | なし | 次のジャンルへ |
-| `help:genre:select` | Select | なし | ジャンルを直接選択して移動 |
+| `help:page:next` | Button | なし | 次のページへ（ジャンルの最終ページなら次のジャンルへ） |
+| `help:genre:select` | Select | なし | ジャンルを直接選択してその 1 ページ目へ移動（見えないジャンルは選択肢に出さない） |
 
 ## cogs/setup.py — `/setup` ウィザード
 
@@ -341,7 +344,7 @@
 
 ## cogs/backup.py — サーバー構成バックアップ
 
-- **機能概要**: サーバーのチャンネル・ロール・権限のスナップショットを最大 3 枠で保存し、一覧・詳細・削除と、ギルドごとの定期自動保存（既定 OFF）を行う。スナップショットの組み立ては `cogs/ui.snapshot_payload()`。対象外はメッセージ履歴・メンバーのロール付与・BAN・招待・Webhook・絵文字。
+- **機能概要**: サーバーのチャンネル・ロール・権限のスナップショットを最大 3 枠で保存し、一覧・詳細・削除・復元プレビュー（ドライラン差分）と、ギルドごとの定期自動保存（既定 OFF）を行う。スナップショットの組み立ては `cogs/ui.snapshot_payload()`。対象外はメッセージ履歴・メンバーのロール付与・BAN・招待・Webhook・絵文字。
 - **ロード方法**: 常時ロード。`cog_load()` で削除確認 View を `bot.add_view()` に登録し、`on_ready` で 1 時間ごとの自動保存チェック（`tasks.loop`）を開始する（起動前のテストでは開始しない）。
 - **依存**: `services/backup`・`services/view_state`・`services/logging`（作成・削除・設定変更・自動保存の監査記録）・`services/timeutil`（`services/backup` 経由）。判定・DB 操作・枠の管理・期限判定は `services/backup.py` にあり、Cog は Embed・コマンド・確認 View だけを持つ。
 
@@ -353,6 +356,7 @@
 | `/backup create` | ハイブリッド | `manage_guild` | 今の構成をスナップショットとして保存（3 枠が埋まっていれば拒否） | なし |
 | `/backup list` | ハイブリッド | `manage_guild` | 保存済みの一覧（ID・種別・件数・サイズ・作成日時・作成者）。旧バージョンで 3 件を超える場合はページ送り（1 ページ 10 件） | `page`（任意） |
 | `/backup show` | ハイブリッド | `manage_guild` | 1 件の詳細（種別・作成者・ロール/チャンネル数・種別内訳・サイズ・ハッシュ・ロール名） | `backup_id`（必須） |
+| `/backup preview`（別名 `/backup diff`） | ハイブリッド | `manage_guild` | 安全モードで復元したときの差分（作成・更新・変更なし・スキップ・危険権限の剥離）を表示。**サーバーにも DB にも書き込まない** | `backup_id`（必須） |
 | `/backup delete` | ハイブリッド | **サーバーオーナー限定**（`guild_owner_only`） | 確認 Button 付きで削除（実行直前に `guild.owner_id` を再確認） | `backup_id`（必須） |
 | `/backup auto status` | ハイブリッド | `manage_guild` | 自動保存の状態・間隔・次回予定・前回の見送り理由・枠 | なし |
 | `/backup auto on` / `off` | ハイブリッド | `manage_guild` | 定期自動保存の ON / OFF（保存済みのバックアップは残る） | なし |
@@ -372,7 +376,8 @@
 - **定期自動保存**: 既定 OFF・既定 24 時間。1 時間ごとに期限到来ギルドだけを処理し、前回と同じ `payload_hash` なら保存しない（確認時刻だけ進める）。見送りからも間隔が経つまで再試行しない。
 - **サイズ**: payload は 2MB 上限。超えたら保存を拒否し、自動保存は見送る。
 - **監査**: 監査ログが ON なら `backup_create` / `backup_delete` / `backup_settings_update` / `backup_auto_saved` / `backup_auto_skipped` を記録する。管理ログチャンネルへの通知は `@everyone` が閲覧できない非公開チャンネルのときだけ送る。
-- **返信の見え方**: 一覧・詳細・設定は共通の `personal_reply` を通し、ギルド設定で「一般コマンドの返信を実行した人だけに表示」が ON ならスラッシュ実行では実行者だけに表示する。
+- **返信の見え方**: 一覧・詳細・設定・プレビューは共通の `personal_reply` を通し、ギルド設定で「一般コマンドの返信を実行した人だけに表示」が ON ならスラッシュ実行では実行者だけに表示する。
+- **ドライラン差分（`/backup preview` / `/backup diff`）**: 計算は `services/backup.build_preview()` だけ（`discord`・DB を使わない同期の純粋関数）。作成・更新（何が変わるかの要約つき）・変更なし・スキップ（`managed`・Bot と実行者の階層・`@everyone` の権限強化（チャンネル上書きは許可を落として拒否を維持）・復元されないロール向けの上書き・メンバー個別上書き・種別違い）・危険権限の剥離（ロールとチャンネル上書きの `allow` 側の新規付与分）を、件数と名前で Embed に出す。チャンネルの `topic` は本文を出さず「未設定 → 設定 / 設定 → 未設定 / 変更」とだけ表示し、権限ビット列・生 JSON など秘密値になりうる値は出さない。**実行者が閲覧できないチャンネルは名前を「非公開チャンネル」と伏せる**（`_hidden_channel_ids`。判定できないときも伏せる）。Embed は 1024 文字/25 フィールド/6000 文字に収め、切り詰めたときは「…ほか N 件」とフッターで必ず伝える。他ギルドの ID は `get_snapshot()` と payload の `guild.id` で拒否し、範囲外の ID は SQLite に渡さず「見つかりません」を返す。
 
 ## cogs/starboard.py — スターボード
 
@@ -472,9 +477,9 @@
 | `/rolepanel add` | ハイブリッド | `manage_roles`＋Bot 権限 | 対象ロールを追加 | `panel_id`（専用ID・オートコンプリート） `roles`（メンション・ID・名前をカンマ区切り） `role`（スラッシュのロール選択・任意） |
 | `/rolepanel remove` | ハイブリッド | `manage_roles`＋Bot 権限 | 対象ロールを外す | `panel_id`（専用ID・オートコンプリート） `roles` `role`（同上） |
 | `/rolepanel edit` | ハイブリッド | `manage_roles`＋Bot 権限 | タイトル・説明文・モード・対象ロールを編集（メニューはスラッシュ実行のみ） | `panel_id`（専用ID・オートコンプリート） |
-| `/rolepanel delete` | ハイブリッド | `manage_roles`＋Bot 権限 | 確認 Button 付きで削除（確認メニューはスラッシュ実行のみ） | `panel_id`（専用ID・オートコンプリート） |
+| `/rolepanel delete` | ハイブリッド | `manage_roles`＋Bot 権限 | 確認 Button 付きで削除（DB の登録を削除し、元メッセージの削除を試みる。確認メニューはスラッシュ実行のみ） | `panel_id`（専用ID・オートコンプリート） |
 | `/rolepanel repost` | ハイブリッド | `manage_roles`＋Bot 権限 | 同じ設定・同じ専用IDのまま投稿し直す | `panel_id`（専用ID・オートコンプリート） `channel`（任意） |
-| `/rolepanel list` | ハイブリッド | `manage_roles` | パネル一覧（専用ID・メッセージ ID・チャンネル） | なし |
+| `/rolepanel list` | ハイブリッド | `manage_roles` | パネル一覧（専用ID・メッセージ ID・チャンネル）。スラッシュ実行は実行者のみに表示し、プレフィックス実行は内容を出さず `/rolepanel list` を案内 | なし |
 
 ### 永続 View
 
@@ -489,14 +494,14 @@
 | 画面 | 種類 | 使える人 | 説明 |
 | --- | --- | --- | --- |
 | ロール選択（`create` で `roles` 省略時） | `RoleSelect`＋Button | 実行した人だけ | 選んだロールでパネルを作成。**確定時に全ロールを再検証**（表示後に危険権限・予約ロールへ変わったものを拒否） |
-| 編集メニュー（`edit`） | `RoleSelect`＋Button＋Modal | 実行した人だけ | タイトル・説明文（Modal）、`single`/`multi`、ロールの入れ替え。保存時に全ロールを再検証し、元メッセージを即時更新 |
-| 削除確認（`delete`） | Button | 実行した人だけ | 「削除する」で DB と元メッセージを削除、「キャンセル」で何もしない |
+| 編集メニュー（`edit`） | `RoleSelect`＋Button＋Modal | 実行した人だけ | タイトル・説明文（Modal。変えた項目だけ保存）、`single`/`multi`、ロールの入れ替え。保存時に全ロールを再検証し、元メッセージを即時更新 |
+| 削除確認（`delete`） | Button | 実行した人だけ | 「削除する」で DB の登録を削除し元メッセージの削除を試みる（失敗しても登録は消える）。「キャンセル」は削除の処理中・完了後には「削除していない」と言わない |
 
 一時 UI は `timeout=900`（Modal も同じ）で `custom_id` を持たず、`add_view` 登録もしない（再起動をまたいで押される画面ではないため）。押下のたびに `interaction.user` の本人確認と**「ロールの管理」権限の再確認**を行い、削除は連打しても 1 回だけ実行する（作成も連打で 2 つ投稿しない）。プレフィックス実行では、パネルの内容を含む編集・削除メニューをチャンネルに流さず、`/rolepanel edit`・`/rolepanel delete` の案内だけを返す。
 
 - パネルごとの専用IDは `services/rolepanel.py` がギルド内で一意に採番し、検索は必ず `(guild_id, short_id)` の複合条件。従来の 17 桁以上のメッセージ ID でも解決できる（SQLite INTEGER の範囲外は日本語エラーで拒否）。認可は ID ではなく **`manage_roles` と押下ごとの再検証**で担保する（専用IDは公開情報）。
 - **チャンネルの閲覧範囲を守る**: `edit`・`delete`・`repost`・`add`・`remove` と一覧・オートコンプリートは、パネルの元チャンネルを実行者が見られない場合にタイトル・説明文を見せない（元チャンネルが削除済みなら管理権限だけで許可）。
-- 表示の更新はパネルごとに直列化し、ロック内で最新の行を読み直して描画する（管理側の編集・再投稿・公開パネルの `rolepanel:refresh` が同じ経路。古い表示があとから新しい表示を上書きしない）。ロックはパネル（ギルド＋専用ID）単位で、利用者（待ち人を含む）を数えて 0 になったときだけ片付ける（解放直後の「未使用」を誤認して 2 本にしない。再投稿で ID が変わっても同じロックになる）。登録が消えたメッセージは更新しない。削除は DB から消せたときだけメッセージを消し、完了後のクリックには「作成済み／削除済み」を返す。
+- 表示の更新はパネルごとに直列化し、ロック内で最新の行を読み直して描画する（管理側の編集・再投稿・公開パネルの `rolepanel:refresh` が同じ経路。古い表示があとから新しい表示を上書きしない）。ロックはパネル（ギルド＋専用ID）単位で、利用者（待ち人を含む）を数えて 0 になったときだけ片付ける（解放直後の「未使用」を誤認して 2 本にしない。再投稿で ID が変わっても同じロックになる）。登録が消えたメッセージは更新しない。削除は DB から消せたときだけメッセージを消し、完了後のクリックには「作成済み／削除済み」を返す。作成の確定時は投稿先チャンネルをギルドから取り直して検査・投稿する。
 - **再投稿の順序**: 最新の設定で本文を投稿 → `message_id`/`channel_id` を付け替え → 最新の行で操作ボタンを付ける。登録前に押されて «パネルが見つかりません» にならず、再投稿は**パネル（ギルド＋専用ID）単位のロック**で直列化し、付け替えとボタン取り付けの間に別の再投稿・設定変更が割り込まないようにする。付け替えに失敗したら新しい投稿を消して元のパネルを残す。操作ボタンを付けられなかったときは、元メッセージが残っていて登録がまだ新しい投稿を指している場合だけ元へ戻してから新しい投稿を消す（元が無い・巻き戻し失敗は実際の登録状態を伝える）。
 - オートコンプリートと一覧は、閲覧できないパネルが混ざってもページを進めて数える（候補 25 件・登録数/非表示件数は閲覧範囲で正しく数える）。
 - `panel_id` 引数はギルド内のパネルを `{専用ID}: {タイトル}` として最大 25 件オートコンプリートする。

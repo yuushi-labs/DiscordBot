@@ -9,6 +9,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
 import discord
+import pytest
 
 from cogs.rolepanel import PanelTextModal, RolePanel, panel_embed
 from services import rolepanel
@@ -167,8 +168,8 @@ def test_panel_embed_shows_short_id_in_footer():
 async def test_create_view_confirm_publishes_panel_with_selected_roles(bot):
     cog: RolePanel = bot.get_cog("RolePanel")
     role = _role(50)
-    guild = _guild([role])
     channel = _channel()
+    guild = _guild([role], channels=[channel])
     member = _member()
     view = cog._build_create_view(
         guild=guild, channel=channel, title="色ロール", description="好きな色", mode="multi", owner_id=member.id
@@ -198,8 +199,8 @@ async def test_create_view_revalidates_role_that_became_dangerous(bot):
     """セレクト表示後に危険な権限が付いたロールは、作成ボタンの時点で拒否する（シロ指摘）。"""
     cog: RolePanel = bot.get_cog("RolePanel")
     role = _role(50)
-    guild = _guild([role])
     channel = _channel()
+    guild = _guild([role], channels=[channel])
     member = _member()
     view = cog._build_create_view(
         guild=guild, channel=channel, title="危険", description="", mode="multi", owner_id=member.id
@@ -535,8 +536,8 @@ async def test_create_confirm_rechecks_manage_roles(bot):
     """メニューを開いたあとに「ロールの管理」を外されたら、作成できない。"""
     cog: RolePanel = bot.get_cog("RolePanel")
     role = _role(50)
-    guild = _guild([role])
     channel = _channel()
+    guild = _guild([role], channels=[channel])
     owner = _member()
     view = cog._build_create_view(
         guild=guild, channel=channel, title="色", description="", mode="multi", owner_id=owner.id
@@ -556,8 +557,8 @@ async def test_create_confirm_rechecks_destination_access(bot):
     """メニューを開いたあとに投稿先が見られなくなったら、Bot の権限で押し通さない。"""
     cog: RolePanel = bot.get_cog("RolePanel")
     role = _role(50)
-    guild = _guild([role])
     channel = _channel()
+    guild = _guild([role], channels=[channel])
     owner = _member()
     view = cog._build_create_view(
         guild=guild, channel=channel, title="色", description="", mode="multi", owner_id=owner.id
@@ -576,8 +577,8 @@ async def test_create_confirm_double_click_publishes_once(bot):
     """作成ボタンの連打でパネルが 2 つ投稿されない。"""
     cog: RolePanel = bot.get_cog("RolePanel")
     role = _role(50)
-    guild = _guild([role])
     channel = _channel()
+    guild = _guild([role], channels=[channel])
     owner = _member()
     view = cog._build_create_view(
         guild=guild, channel=channel, title="色", description="", mode="multi", owner_id=owner.id
@@ -631,10 +632,12 @@ async def test_list_hides_panels_in_channels_actor_cannot_view(bot):
     guild = _guild([_role(50)], channels=[channel])
     guild.get_channel = lambda channel_id: channel  # 見られないが存在する
     ctx = _ctx(guild=guild, channel=channel, author=_member())
+    ctx.interaction = SimpleNamespace(response=SimpleNamespace(send_message=AsyncMock()))
     await _make_panel(bot, title="秘密のパネル")
 
     await cog.list_panels.callback(cog, ctx)
-    embed = ctx.reply.await_args.kwargs["embed"]
+    embed = ctx.interaction.response.send_message.await_args.kwargs["embed"]
+    assert ctx.interaction.response.send_message.await_args.kwargs["ephemeral"] is True
     assert "秘密のパネル" not in str(embed.to_dict())
     assert "表示していません" in embed.footer.text
 
@@ -776,8 +779,9 @@ async def test_list_counts_hidden_panels_beyond_first_page(bot):
             role_ids=[50],
         )
     ctx = _ctx(guild=guild, channel=visible, author=_member())
+    ctx.interaction = SimpleNamespace(response=SimpleNamespace(send_message=AsyncMock()))
     await cog.list_panels.callback(cog, ctx)
-    embed = ctx.reply.await_args.kwargs["embed"]
+    embed = ctx.interaction.response.send_message.await_args.kwargs["embed"]
     assert embed.description == "登録数: 205 件"
     assert embed.footer.text == "見る権限の無いチャンネルのパネル 2 件は表示していません。"
 
@@ -998,3 +1002,53 @@ async def test_add_validates_current_role_not_slash_snapshot(bot):
     stored = await rolepanel.get_panel(bot.db, panel.message_id)
     assert stored is not None and 50001 not in stored.role_ids
     assert "以上にあるため操作できません" in ctx.reply.await_args.kwargs["embed"].description
+
+
+async def test_modal_saves_only_changed_text_fields(bot):
+    """Modal で変えていない項目は送らない（他の人の同時編集を巻き戻さない）。"""
+    cog: RolePanel = bot.get_cog("RolePanel")
+    channel = _channel()
+    guild = _guild([_role(50)], channels=[channel])
+    member = _member()
+    panel = await _make_panel(bot, title="元のタイトル")
+
+    view = cog._build_edit_view(guild=guild, panel=panel, owner_id=member.id)
+    open_interaction = _interaction(user=member, guild=guild, db=bot.db)
+    await _button(view, "タイトル・説明を編集").callback(open_interaction)
+    modal: PanelTextModal = open_interaction.response.send_modal.await_args.args[0]
+
+    # 開いた後に別の管理者が説明文を変えた。
+    await rolepanel.update_panel(bot.db, panel.message_id, guild_id=1, description="他の人の説明")
+
+    modal.title_input._value = "新しいタイトル"
+    modal.description_input._value = "説明"  # 開いた時点のまま（変更していない）
+    submit = _interaction(user=member, guild=guild, db=bot.db)
+    await modal.on_submit(submit)
+
+    stored = await rolepanel.get_panel(bot.db, panel.message_id)
+    assert stored is not None
+    assert stored.title == "新しいタイトル"
+    assert stored.description == "他の人の説明"  # 巻き戻さない
+
+
+async def test_modal_reports_when_nothing_changed(bot):
+    cog: RolePanel = bot.get_cog("RolePanel")
+    channel = _channel()
+    guild = _guild([_role(50)], channels=[channel])
+    member = _member()
+    panel = await _make_panel(bot)
+
+    view = cog._build_edit_view(guild=guild, panel=panel, owner_id=member.id)
+    open_interaction = _interaction(user=member, guild=guild, db=bot.db)
+    await _button(view, "タイトル・説明を編集").callback(open_interaction)
+    modal: PanelTextModal = open_interaction.response.send_modal.await_args.args[0]
+    submit = _interaction(user=member, guild=guild, db=bot.db)
+    await modal.on_submit(submit)
+    assert "変更はありません" in submit.response.send_message.await_args.kwargs["embed"].title
+
+
+def test_parse_panel_ref_rejects_superscript_digits():
+    from services import rolepanel as rolepanel_service
+
+    with pytest.raises(ValueError):
+        rolepanel_service.parse_panel_ref("²")

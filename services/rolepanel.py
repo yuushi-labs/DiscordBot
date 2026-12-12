@@ -85,7 +85,8 @@ def parse_panel_ref(value: object) -> str:
     SQLite の INTEGER を超える値は、パラメータ結合時の `OverflowError` になる前にここで拒否する。
     """
     text = str(value or "").strip().lstrip("#").strip()
-    if not text.isdigit() or not 1 <= len(text) <= 20:
+    # `isdigit()` は `²` のように `int()` で変換できない文字も通すため、十進数字だけを受け付ける。
+    if not text.isdecimal() or not 1 <= len(text) <= 20:
         raise ValueError("パネルIDは Embed 左下の専用ID（例: 3）か、メッセージ ID（数字）で指定してください。")
     if int(text) > MAX_SQLITE_INT:
         raise ValueError("パネルIDが大きすぎます。Embed 左下の専用ID（例: 3）で指定してください。")
@@ -97,7 +98,7 @@ def _looks_like_message_id(text: str) -> bool:
 
 
 def _short_id_value(text: str) -> int | None:
-    if not text.isdigit() or len(text) > len(str(MAX_SHORT_ID)):
+    if not text.isdecimal() or len(text) > len(str(MAX_SHORT_ID)):
         return None
     value = int(text)
     return value if 1 <= value <= MAX_SHORT_ID else None
@@ -319,7 +320,7 @@ async def search_panels(
         pattern = search.like_pattern(text)
         clauses = ["title LIKE ? ESCAPE ?", "CAST(short_id AS TEXT) LIKE ? ESCAPE ?"]
         params.extend([pattern, search.LIKE_ESCAPE, pattern, search.LIKE_ESCAPE])
-        if text.isdigit():
+        if text.isdecimal():
             clauses.append("CAST(message_id AS TEXT) LIKE ? ESCAPE ?")
             params.extend([pattern, search.LIKE_ESCAPE])
         sql += " AND (" + " OR ".join(clauses) + ")"
@@ -331,24 +332,20 @@ async def search_panels(
     return [_row(row) for row in rows]
 
 
-async def list_all_panels(db: Database, guild_id: int, *, page_size: int = 200) -> list[RolePanel]:
-    """ギルドの全パネルを返す（一覧の件数を「一部の抜き出し」ではなく実際の登録数に合わせる）。"""
-    panels: list[RolePanel] = []
-    after = 0
-    while True:
-        cursor = await db.conn.execute(
-            "SELECT * FROM rolepanel_panels WHERE guild_id = ? AND short_id > ? ORDER BY short_id ASC LIMIT ?",
-            (int(guild_id), after, max(1, int(page_size))),
-        )
-        rows = await cursor.fetchall()
-        await cursor.close()
-        if not rows:
-            break
-        panels.extend(_row(row) for row in rows)
-        after = max(panel.short_id for panel in panels[-len(rows) :])
-        if len(rows) < page_size:
-            break
-    return panels
+async def list_all_panels(db: Database, guild_id: int, *, maximum: int = 10_000) -> list[RolePanel]:
+    """ギルドの全パネルを 1 回のクエリで返す。
+
+    一覧の件数を「一部の抜き出し」ではなく実際の登録数に合わせるためのもの。
+    ページごとに SELECT すると、途中で削除・作成が入ったときに件数がずれるため、
+    1 つの読み取りで取る（`maximum` は暴走を防ぐ上限）。
+    """
+    cursor = await db.conn.execute(
+        "SELECT * FROM rolepanel_panels WHERE guild_id = ? ORDER BY short_id ASC LIMIT ?",
+        (int(guild_id), max(1, int(maximum))),
+    )
+    rows = await cursor.fetchall()
+    await cursor.close()
+    return [_row(row) for row in rows]
 
 
 async def _save_role_ids(db: Database, panel: RolePanel) -> RolePanel:

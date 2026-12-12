@@ -26,7 +26,6 @@ from cogs.ui import (
     field,
     info_embed,
     parse_role_ids,
-    personal_reply,
     reserved_role_problem,
     role_assign_problem,
     role_channel_overwrite_problem,
@@ -547,6 +546,9 @@ class PanelTextModal(discord.ui.Modal):
         super().__init__(title="パネルのタイトルと説明文を編集", timeout=EPHEMERAL_UI_TIMEOUT)
         self.guild = guild
         self.save = save
+        # 開いた時点の値。変わっていない項目は送らない（他の人の同時編集を上書きしない）。
+        self.original_title = panel.title
+        self.original_description = panel.description
         self.title_input = discord.ui.TextInput(
             label="タイトル",
             default=panel.title,
@@ -565,10 +567,22 @@ class PanelTextModal(discord.ui.Modal):
 
     async def on_submit(self, interaction: discord.Interaction) -> None:
         try:
-            title = rolepanel_service.clean_title(str(self.title_input.value or ""))
-            description = rolepanel_service.clean_description(str(self.description_input.value or ""))
+            title_text = str(self.title_input.value or "")
+            description_text = str(self.description_input.value or "")
+            # 変えた項目だけを保存する（変えていない説明文で、他の人の変更を巻き戻さない）。
+            title = None if title_text.strip() == self.original_title else rolepanel_service.clean_title(title_text)
+            description = (
+                None
+                if description_text.strip() == self.original_description
+                else rolepanel_service.clean_description(description_text)
+            )
         except ValueError as error:
             await interaction.response.send_message(embed=error_embed("保存できません", str(error)), ephemeral=True)
+            return
+        if title is None and description is None:
+            await interaction.response.send_message(
+                embed=info_embed("変更はありません", "タイトルも説明文も変わっていません。"), ephemeral=True
+            )
             return
         await self.save(interaction, title=title, description=description)
 
@@ -894,14 +908,24 @@ class RolePanel(commands.Cog):
                 )
                 return
             # 表示したあとに投稿先の権限も変わり得るため、投稿の直前にもう一度確認する。
+            # ギルドの再同期などでチャンネルは作り直されることがあるので、ID から取り直す。
+            current_channel = guild.get_channel(channel.id)
+            if not isinstance(current_channel, discord.TextChannel):
+                state["submitted"] = False
+                await interaction.response.send_message(
+                    embed=error_embed("作成できません", "投稿先のチャンネルが見つかりません。"),
+                    ephemeral=True,
+                )
+                return
             for target_member, label in ((interaction.user, "あなた"), (guild.me, "Bot")):
                 if target_member is None:
                     continue
-                if problem := channel_usable_problem(channel, target_member):
+                if problem := channel_usable_problem(current_channel, target_member):
                     state["submitted"] = False
                     await interaction.response.send_message(
                         embed=error_embed(
-                            "作成できません", f"{label}が {channel.mention} に投稿できません。\n{problem}"
+                            "作成できません",
+                            f"{label}が {current_channel.mention} に投稿できません。\n{problem}",
                         ),
                         ephemeral=True,
                     )
@@ -909,7 +933,7 @@ class RolePanel(commands.Cog):
             await interaction.response.defer(ephemeral=True)
             panel, problem = await self._publish_panel(
                 guild,
-                channel,
+                current_channel,
                 title=title,
                 description=description,
                 mode=mode,
@@ -1187,7 +1211,18 @@ class RolePanel(commands.Cog):
             )
         if hidden:
             embed.set_footer(text=f"見る権限の無いチャンネルのパネル {hidden} 件は表示していません。")
-        await personal_reply(ctx, embed=embed)
+        # パネルのタイトル・ID は、そのチャンネルを見られない人には見せない。
+        if ctx.interaction is not None:
+            await ctx.interaction.response.send_message(embed=embed, ephemeral=True)
+            return
+        await ctx.reply(
+            embed=info_embed(
+                "一覧はスラッシュコマンドで表示します",
+                "パネルの一覧にはタイトルや専用IDが含まれるため、実行した人だけに見える形で表示します。\n"
+                "`/rolepanel list` を実行してください。",
+            ),
+            mention_author=False,
+        )
 
     # ------------------------------------------------------------------ #
     # 再生成・削除・編集
@@ -1548,6 +1583,17 @@ class RolePanel(commands.Cog):
 
         async def on_cancel(interaction: discord.Interaction) -> None:
             if not await ensure_panel_manager(interaction, owner_id):
+                return
+            if state["deleted"]:
+                await _respond_ephemeral(interaction, info_embed("削除済みです", "このパネルは削除が完了しています。"))
+                return
+            if state["submitted"]:
+                await _respond_ephemeral(
+                    interaction,
+                    info_embed(
+                        "削除を処理中です", "削除の結果が表示されるまで待ってください（キャンセルできません）。"
+                    ),
+                )
                 return
             await _respond_ephemeral(interaction, info_embed("キャンセルしました", "パネルは削除していません。"))
 
