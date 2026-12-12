@@ -1268,6 +1268,7 @@ class AntiRaid(commands.Cog):
         last_heat = self._cross_heat.get(heat_key)
         if last_heat is not None and now - last_heat < tuning.CROSS_SPAM_CLUSTER_COOLDOWN_SECONDS:
             return None
+        # 先にクールダウンを予約して、同時に来た別のクラスタと二重に加算しないようにする。
         self._cross_heat[heat_key] = now
         try:
             total_heat, _stage = await heat.register_violation(
@@ -1278,6 +1279,16 @@ class AntiRaid(commands.Cog):
                 preset=settings.preset,
                 overrides=settings.overrides,
             )
+        except Exception:
+            # 加算そのものが失敗したときだけ予約を取り消す（自分が入れた予約のときだけ。
+            # 別の呼び出しが新しい予約を入れていれば、そちらを消さない）。
+            if self._cross_heat.get(heat_key) == now:
+                if last_heat is None:
+                    self._cross_heat.pop(heat_key, None)
+                else:
+                    self._cross_heat[heat_key] = last_heat
+            raise
+        try:
             await detections.record(
                 self.bot.db,
                 guild_id=message.guild.id,
@@ -1290,12 +1301,8 @@ class AntiRaid(commands.Cog):
                 message_id=message_id,
             )
         except Exception:
-            # 書き込みに失敗したらクールダウンも戻す（次の検知で加算できるようにする）。
-            if last_heat is None:
-                self._cross_heat.pop(heat_key, None)
-            else:
-                self._cross_heat[heat_key] = last_heat
-            raise
+            # Heat は加算済みなので、クールダウンは残したまま記録の失敗だけログに残す。
+            logger.exception("分散スパムの検知を記録できませんでした guild=%s user=%s", message.guild.id, user_id)
         return total_heat
 
     async def _handle_local_signals(

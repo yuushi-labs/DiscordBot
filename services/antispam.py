@@ -48,8 +48,10 @@ _SCHEMELESS_INVITE_RE = re.compile(
     r"(?<![A-Za-z0-9.-])(?:www\.)?discord(?:\.gg|\.me|(?:app)?\.com/invite)/([A-Za-z0-9-]+)(?![A-Za-z0-9-])(?!/[A-Za-z0-9])",
     re.IGNORECASE,
 )
-# URL の末尾に付く句読点（リンク比較の前に落とす）。
-_URL_TRAIL = ".,;:!?、。！？)]}>」』\"'"
+# URL の末尾に付く句読点（リンク比較の前に落とす）。`]` は URL の一部（IPv6 ホスト・
+# パス・クエリのリテラル）になりうるので含めない。貼り付け時の角括弧の囲みは、URL の
+# 直前が `[` かどうかで判定する（`_unwrap_brackets`）。
+_URL_TRAIL = ".,;:!?、。！？)>」』\"'"
 
 
 @dataclass(frozen=True, slots=True)
@@ -104,18 +106,19 @@ _INVITE_CODE_RE = re.compile(r"[A-Za-z0-9-]+\Z")
 
 
 def _strip_url_trail(url: str) -> str:
-    """URL 末尾の句読点を落とす（IPv6 ホストの閉じ括弧 `]` は残す）。
+    """URL 末尾の句読点を落とす（`]` は URL の一部かもしれないので残す）。"""
+    cleaned = url.rstrip(_URL_TRAIL)
+    return cleaned or url
 
-    `]` は、対応する `[` があるときだけ URL の一部（IPv6 ホストやパス・クエリの
-    リテラル）として残す。角括弧で囲んで貼られた URL（`[https://…]`）の閉じ括弧は、
-    開き括弧より閉じ括弧が多いので落ちる。
+
+def _unwrap_brackets(url: str, before: str) -> str:
+    """`[` で囲んで貼られた URL の閉じ括弧を落とす。
+
+    直前に `[` があるときだけ囲みとみなす（本文中の URL の `]` はそのまま残す）。
     """
-    cleaned = url
-    while cleaned and cleaned[-1] in _URL_TRAIL:
-        if cleaned[-1] == "]" and cleaned.count("]") <= cleaned.count("["):
-            break
-        cleaned = cleaned[:-1]
-    return cleaned
+    if before == "[" and url.endswith("]"):
+        return url[:-1]
+    return url
 
 
 def _url_parts(url: str) -> SplitResult | None:
@@ -190,7 +193,8 @@ def _links_for(content: str) -> frozenset[str]:
     for match in _URL_RE.finditer(content):
         outside.append(content[last : match.start()])
         last = match.end()
-        url = match.group(0)
+        before = content[match.start() - 1] if match.start() > 0 else ""
+        url = _unwrap_brackets(match.group(0), before)
         code = _invite_code_of(url)
         if code is not None:
             links.add(f"invite:{code}")

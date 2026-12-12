@@ -16,7 +16,7 @@ from unittest.mock import AsyncMock, MagicMock
 import discord
 import pytest
 
-from services import antispam, guild_settings, heat, slowmode, tuning
+from services import antispam, detections, guild_settings, heat, slowmode, tuning
 
 GUILD = 99
 CHANNEL = 11
@@ -554,3 +554,22 @@ async def test_failed_heat_write_releases_cooldown(bot, db, monkeypatch):
     with contextlib.suppress(RuntimeError):
         await cog._add_cross_heat(message, settings, 9850, 6.0, 100.0, channel_id=CHANNEL)
     assert (GUILD, 9850) not in cog._cross_heat
+
+
+async def test_detection_record_failure_keeps_cooldown(bot, db, monkeypatch):
+    # 8-9: Heat の加算が確定した後に検知記録が失敗しても、クールダウンは残す（二重加算しない）。
+    await _enable(db)
+    cog = _cog(bot)
+    channel = _channel()
+    settings = await guild_settings.get_settings(db, GUILD)
+
+    async def boom(*args, **kwargs):
+        raise RuntimeError("db error")
+
+    monkeypatch.setattr(detections, "record", boom)
+    message = _message("x", author=_member(9860), channel=channel)
+    total = await cog._add_cross_heat(message, settings, 9860, 6.0, 100.0, channel_id=CHANNEL)
+    assert total == pytest.approx(6.0, abs=0.1)
+    assert cog._cross_heat[(GUILD, 9860)] == 100.0
+    # クールダウン中の再検知では加算しない。
+    assert await cog._add_cross_heat(message, settings, 9860, 6.0, 130.0, channel_id=CHANNEL) is None

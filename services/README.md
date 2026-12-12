@@ -259,7 +259,7 @@
 | `detect_signals(content, *, mention_count, everyone, emoji_count, own_invite_codes)` | 1 メッセージ分の `Signal` 一覧（自サーバーの招待は除外） |
 | `count_emojis(content)` | Unicode（ZWJ・肌色・国旗・キーキャップを 1 個と数える）/ カスタム絵文字の数 |
 | `extract_invite_codes(content)` / `has_foreign_invite(content, own_codes)` | 招待コードの抽出と他サーバー判定 |
-| `extract_links(content, *, own_invite_codes, include_invites)` | 外部リンクの正規化セット（招待は `invite:<コード>`。`http`/`https`・末尾スラッシュは同一視し、ホストだけ小文字化してパス・クエリの大文字小文字は区別する。ホストが無い・ポートが不正・壊れた URL はキーにしない。IPv6 ホストの閉じ括弧は残す。招待はホストとパス（`discord.gg/<code>`・`discord.com/invite/<code>` の 1 コードだけ）で判定し、余分なパスが続くもの・別サイトの URL 内に招待の文字列があるものは通常リンクとして扱う） |
+| `extract_links(content, *, own_invite_codes, include_invites)` | 外部リンクの正規化セット（招待は `invite:<コード>`。`http`/`https`・末尾スラッシュは同一視し、ホストだけ小文字化してパス・クエリの大文字小文字は区別する。ホストが無い・ポートが不正・壊れた URL はキーにしない。`]` は URL の一部として扱い、`[` 〜 `]` で囲んで貼られた URL は直前の `[` で判定して閉じ括弧を落とす。招待はホストとパス（`discord.gg/<code>`・`discord.com/invite/<code>` の 1 コードだけ）で判定し、余分なパスが続くもの・別サイトの URL 内に招待の文字列があるものは通常リンクとして扱う） |
 | `detect_rapid(timestamps, now, *, window, threshold)` | 連投判定 |
 | `detect_similar(recent_contents, content)` | 類似文の連投判定（同一ユーザー） |
 | `is_similar(a, b, *, ratio)` | 類似度判定（全体が 0.9 未満でも、ソルトを除いた核で判定する） |
