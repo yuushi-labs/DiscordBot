@@ -10,7 +10,7 @@ from pathlib import Path
 import pytest
 
 import main as main_module
-from services.update import EnvSyncResult, sync_env_from_example
+from services.update import EnvSyncResult, _parse_env_entries, sync_env_from_example
 
 
 def _write(path: Path, text: str) -> Path:
@@ -204,6 +204,15 @@ def test_duplicate_keys_in_example_are_added_once(tmp_path: Path):
     assert result.added_keys == ["DUP"]
     content = (tmp_path / ".env").read_text(encoding="utf-8")
     assert content.count("DUP=") == 1
+
+
+def test_repository_env_example_keys_are_all_detected():
+    example = Path(__file__).resolve().parents[1] / ".env.example"
+    keys = [entry.key for entry in _parse_env_entries(example.read_text(encoding="utf-8"))]
+
+    assert "DISCORD_TOKEN" in keys
+    assert "JEV_API_KEY" in keys
+    assert len(keys) == len(set(keys))  # キーの重複が無い
 
 
 # ------------------------------------------------------------- 安全なファイル操作
