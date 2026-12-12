@@ -543,10 +543,10 @@ class _FakeChannel:
 
         return SimpleNamespace(id=message_id, delete=delete)
 
-    async def send(self, content: str | None = None, *, allowed_mentions=None) -> SimpleNamespace:
+    async def send(self, content: str | None = None, *, embed=None, allowed_mentions=None) -> SimpleNamespace:
         if self._send_error is not None:
             raise self._send_error
-        self.sent.append({"content": content, "allowed_mentions": allowed_mentions})
+        self.sent.append({"content": content, "embed": embed, "allowed_mentions": allowed_mentions})
         self._next_id += 1
         message_id = self._next_id
 
@@ -569,7 +569,7 @@ def _no_mentions(mentions) -> bool:
     return mentions is not None and mentions.everyone is False and mentions.roles is False and mentions.users is False
 
 
-async def test_post_sends_content_without_mentions_and_records_the_id(bot, db):
+async def test_post_sends_an_embed_without_mentions_and_records_the_id(bot, db):
     cog = bot.get_cog("Sticky")
     await sticky_service.save_config(db, GUILD, enabled=True)
     await sticky_service.upsert_sticky(db, GUILD, CHANNEL, "固定の本文")
@@ -578,7 +578,12 @@ async def test_post_sends_content_without_mentions_and_records_the_id(bot, db):
     message = await cog._post(_fake_guild(), channel)
 
     assert message is not None
-    assert channel.sent[0]["content"] == "固定の本文"
+    # 本文は Embed の説明文に入れ、プレーンテキストでは送らない（SPEC 9.14）。
+    assert channel.sent[0]["content"] is None
+    embed = channel.sent[0]["embed"]
+    assert embed.description == "固定の本文"
+    assert embed.title == "📌 固定メッセージ"
+    assert embed.footer.text == "このメッセージは常に最新の下に表示されます"
     assert _no_mentions(channel.sent[0]["allowed_mentions"])
     sticky = await sticky_service.get_sticky(db, GUILD, CHANNEL)
     assert sticky.last_message_id == message.id
@@ -817,7 +822,7 @@ async def test_force_republishes_updated_content(bot, db):
     message = await cog._post(_fake_guild(), channel, force=True)
     assert channel.deleted == [900]
     assert message is not None
-    assert channel.sent[0]["content"] == "新本文"
+    assert channel.sent[0]["embed"].description == "新本文"
 
 
 async def test_remove_requires_the_confirmed_registration(db):
@@ -899,7 +904,7 @@ async def test_force_intent_survives_a_replacement(bot, db):
     task = cog._tasks[CHANNEL]
     await asyncio.wait_for(task, timeout=5)
     assert channel.deleted == [900]
-    assert channel.sent[0]["content"] == "新本文"
+    assert channel.sent[0]["embed"].description == "新本文"
     assert CHANNEL not in cog._force_channels
 
 
@@ -1017,6 +1022,17 @@ def _bot_message(message_id: int, content: str = "本文", *, seconds_ago: int =
     )
 
 
+def _bot_embed_message(message_id: int, text: str, *, seconds_ago: int = 0) -> SimpleNamespace:
+    """Embed だけで貼られたスティッキー（Embed 化後の投稿）。"""
+    return SimpleNamespace(
+        id=message_id,
+        author=SimpleNamespace(id=1),
+        content="",
+        embeds=[SimpleNamespace(description=text, title="📌 固定メッセージ")],
+        created_at=datetime.now(UTC) - timedelta(seconds=seconds_ago),
+    )
+
+
 async def test_record_post_clears_pending_and_keeps_updated_at(db):
     await sticky_service.upsert_sticky(db, GUILD, CHANNEL, "本文")
     before = await sticky_service.get_sticky(db, GUILD, CHANNEL)
@@ -1073,6 +1089,40 @@ async def test_reconcile_adopts_the_message_posted_before_the_stop(bot, db):
     assert adopted.pending_since is None
     assert adopted.post_count == 1
     assert await sticky_service.pending_channels(db) == []
+
+
+async def test_reconcile_adopts_an_embed_only_post(bot, db):
+    """Embed 化後の投稿（本文が空で Embed にだけ本文がある）も照合して引き継ぐ。"""
+    cog = bot.get_cog("Sticky")
+    await sticky_service.save_config(db, GUILD, enabled=True)
+    await sticky_service.upsert_sticky(db, GUILD, CHANNEL, "本文")
+    sticky = await sticky_service.get_sticky(db, GUILD, CHANNEL)
+    assert await sticky_service.begin_send(db, GUILD, CHANNEL, content="本文", expected_created_at=sticky.created_at)
+    channel = _HistoryChannel([_bot_embed_message(701, "本文")])
+    guild = SimpleNamespace(id=GUILD, me=SimpleNamespace(id=1), get_channel=lambda channel_id: channel)
+    with patch.object(type(bot), "user", new_callable=PropertyMock) as user:
+        user.return_value = SimpleNamespace(id=1)
+        cog.bot.get_guild = lambda guild_id: guild
+        try:
+            await cog._reconcile_sending()
+        finally:
+            del cog.bot.get_guild
+
+    adopted = await sticky_service.get_sticky(db, GUILD, CHANNEL)
+    assert adopted.last_message_id == 701
+    assert adopted.pending_since is None
+
+
+def test_message_body_reads_content_or_embed_description():
+    """照合用の本文は、プレーンテキストと Embed のどちらでも取り出せる。"""
+    from cogs.sticky import message_body
+
+    assert message_body(_bot_message(1, "本文")) == "本文"
+    assert message_body(_bot_embed_message(2, " Embedded 本文 ")) == "Embedded 本文"
+    # 本文と Embed の両方がある場合は本文を優先する（旧仕様の投稿）。
+    both = SimpleNamespace(content="本文", embeds=[SimpleNamespace(description="別の文")])
+    assert message_body(both) == "本文"
+    assert message_body(SimpleNamespace(content="", embeds=[])) == ""
 
 
 async def test_reconcile_clears_the_mark_when_no_message_matches(bot, db):
@@ -1567,9 +1617,10 @@ async def test_list_stays_within_the_embed_limit(bot, db, monkeypatch):
     assert all(field.name != "ほか" for field in embed.fields)
 
     # 予算が足りないときは、入るところまで表示して残りを件数で伝える。
-    from cogs import sticky as sticky_module
-
-    monkeypatch.setattr(sticky_module, "LIST_EMBED_BUDGET", 800)
+    # 拡張機能として読み込まれた Cog のモジュール（sys.modules とは別の実体になりうる）を
+    # 直接書き換える。`from cogs import sticky` では古いモジュールを掴むことがある。
+    globals_ = cog.list_command.callback.__globals__
+    monkeypatch.setitem(globals_, "LIST_EMBED_BUDGET", 800)
     ctx.sent.clear()
     await cog.list_command(ctx)
     limited = ctx.sent[0]

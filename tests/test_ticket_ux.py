@@ -1,0 +1,733 @@
+"""チケットの UX 改善（選択式サポートロール・タイトル／説明文の編集・`/ticket edit`）の回帰テスト。
+
+Discord へは接続せず、サービスの DB 操作と Cog の UI ハンドラを偽の Interaction / Guild で
+直接呼ぶ。シロ指摘の「確定（submit）時の再検証」も、セレクト表示後に権限が変わったケースで固定する。
+"""
+
+from __future__ import annotations
+
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock
+
+import discord
+import pytest
+
+from cogs import tickets as tickets_module
+from cogs.tickets import TicketPanelTextModal, panel_embed, support_role_problems
+from services import database as database_module
+from services import tickets as ticket_service
+
+
+# --------------------------------------------------------------------------- #
+# 偽の Discord オブジェクト
+# --------------------------------------------------------------------------- #
+class _Positioned:
+    """`>=` 比較（階層判定）ができるロール。"""
+
+    def __init__(self, position: int, name: str) -> None:
+        self.position = position
+        self.name = name
+
+
+def _role(
+    role_id: int = 50,
+    *,
+    position: int = 10,
+    permissions: discord.Permissions | None = None,
+    managed: bool = False,
+    default: bool = False,
+) -> MagicMock:
+    role = MagicMock(spec=discord.Role)
+    role.id = role_id
+    role.name = f"ロール{role_id}"
+    role.mention = f"<@&{role_id}>"
+    role.position = position
+    role.managed = managed
+    role.is_default.return_value = default
+    role.permissions = permissions if permissions is not None else discord.Permissions.none()
+    return role
+
+
+def _member(
+    member_id: int = 7, *, top_position: int = 30, manage_channels: bool = True, administrator: bool = False
+) -> MagicMock:
+    member = MagicMock(spec=discord.Member)
+    member.id = member_id
+    member.mention = f"<@{member_id}>"
+    member.top_role = _Positioned(top_position, "実行者")
+    member.roles = []
+    member.guild_permissions = SimpleNamespace(administrator=administrator, manage_channels=manage_channels)
+    return member
+
+
+def _guild(
+    roles: list[MagicMock],
+    *,
+    channels: list | None = None,
+    bot_position: int = 50,
+    owner_id: int = 1,
+) -> MagicMock:
+    guild = MagicMock()
+    guild.id = 1
+    guild.owner_id = owner_id
+    me = MagicMock(spec=discord.Member)
+    me.id = 999
+    me.top_role = _Positioned(bot_position, "Bot")
+    me.guild_permissions = SimpleNamespace(manage_channels=True, send_messages=True)
+    guild.me = me
+    guild.channels = channels or []
+    guild.roles = roles
+    guild.members = []
+    guild.get_role = lambda role_id: next((role for role in roles if role.id == role_id), None)
+    guild.get_channel = lambda channel_id: next((c for c in guild.channels if c.id == channel_id), None)
+    guild.get_member = lambda member_id: next((m for m in guild.members if m.id == member_id), None)
+    guild.fetch_member = AsyncMock(side_effect=discord.NotFound(MagicMock(status=404), "unknown member"))
+    guild.fetch_channel = AsyncMock(side_effect=discord.NotFound(MagicMock(status=404), "unknown channel"))
+    return guild
+
+
+def _channel(channel_id: int = 2, *, sent_message_id: int = 987654321098765432) -> MagicMock:
+    channel = MagicMock(spec=discord.TextChannel)
+    channel.id = channel_id
+    channel.mention = f"<#{channel_id}>"
+    channel.name = "ticket-support"
+    channel.permissions_for = lambda member: SimpleNamespace(
+        view_channel=True, send_messages=True, manage_messages=True, manage_channels=True
+    )
+    sent = MagicMock(spec=discord.Message)
+    sent.id = sent_message_id
+    sent.edit = AsyncMock()
+    sent.delete = AsyncMock()
+    channel.send = AsyncMock(return_value=sent)
+    channel.fetch_message = AsyncMock(return_value=sent)
+    channel.partials: dict[int, MagicMock] = {}
+
+    def partial(message_id: int) -> MagicMock:
+        if message_id not in channel.partials:
+            message = MagicMock(spec=discord.Message)
+            message.id = message_id
+            message.edit = AsyncMock()
+            message.delete = AsyncMock()
+            channel.partials[message_id] = message
+        return channel.partials[message_id]
+
+    channel.get_partial_message = partial
+    return channel
+
+
+def _remember(guild: MagicMock, member: MagicMock) -> None:
+    guild.members = [existing for existing in guild.members if existing.id != member.id] + [member]
+
+
+def _interaction(*, user: MagicMock, guild: MagicMock, db, done: bool = False, data: dict | None = None):
+    _remember(guild, user)
+    state = {"done": done}
+
+    async def defer(**_kwargs) -> None:
+        state["done"] = True
+
+    response = SimpleNamespace(
+        is_done=lambda: state["done"],
+        defer=AsyncMock(side_effect=defer),
+        send_message=AsyncMock(),
+        edit_message=AsyncMock(),
+        send_modal=AsyncMock(),
+    )
+    return SimpleNamespace(
+        user=user,
+        guild=guild,
+        client=SimpleNamespace(db=db),
+        data=data or {},
+        response=response,
+        followup=AsyncMock(),
+        edit_original_response=AsyncMock(),
+        message=None,
+        type=discord.InteractionType.component,
+    )
+
+
+def _ctx(*, guild: MagicMock, channel: MagicMock, author: MagicMock, interaction=None):
+    _remember(guild, author)
+    return SimpleNamespace(
+        guild=guild,
+        channel=channel,
+        author=author,
+        reply=AsyncMock(),
+        send=AsyncMock(),
+        defer=AsyncMock(),
+        interaction=interaction,
+    )
+
+
+def _button(view: discord.ui.View, label: str) -> discord.ui.Button:
+    for item in view.children:
+        if isinstance(item, discord.ui.Button) and item.label == label:
+            return item
+    raise AssertionError(f"ボタンが見つかりません: {label}")
+
+
+def _role_select(view: discord.ui.View) -> discord.ui.RoleSelect:
+    for item in view.children:
+        if isinstance(item, discord.ui.RoleSelect):
+            return item
+    raise AssertionError("RoleSelect が見つかりません")
+
+
+# --------------------------------------------------------------------------- #
+# サービス層（タイトル・説明文・検索・更新）
+# --------------------------------------------------------------------------- #
+async def test_create_panel_stores_title_and_description(db):
+    panel = await ticket_service.create_panel(
+        db,
+        message_id=111,
+        guild_id=1,
+        channel_id=2,
+        support_role_ids=[50],
+        title="  お問い合わせ  ",
+        description="  ここから相談できます。  ",
+    )
+    stored = await ticket_service.get_panel(db, 111)
+    assert stored is not None
+    assert stored.title == "お問い合わせ"
+    assert stored.description == "ここから相談できます。"
+    assert panel.title == "お問い合わせ"
+
+
+async def test_create_panel_blank_title_falls_back_to_default(db):
+    await ticket_service.create_panel(db, message_id=112, guild_id=1, channel_id=2, title="   ")
+    stored = await ticket_service.get_panel(db, 112)
+    assert stored is not None
+    assert stored.title == ticket_service.DEFAULT_PANEL_TITLE
+    assert stored.description == ""
+
+
+def test_clean_title_and_description_reject_too_long():
+    assert ticket_service.clean_title("") == ticket_service.DEFAULT_PANEL_TITLE
+    assert ticket_service.clean_title("タイ\nトル") == "タイ トル"
+    with pytest.raises(ValueError):
+        ticket_service.clean_title("あ" * (ticket_service.MAX_TITLE + 1))
+    assert ticket_service.clean_description("   ") == ""
+    with pytest.raises(ValueError):
+        ticket_service.clean_description("あ" * (ticket_service.MAX_DESCRIPTION + 1))
+
+
+def test_panel_text_uses_defaults_and_never_raises():
+    assert ticket_service.panel_text(None) == (
+        ticket_service.DEFAULT_PANEL_TITLE,
+        ticket_service.DEFAULT_PANEL_DESCRIPTION,
+    )
+    broken = ticket_service.TicketPanel(
+        message_id=1,
+        guild_id=1,
+        channel_id=2,
+        title="あ" * (ticket_service.MAX_TITLE + 5),
+        description="",
+    )
+    title, description = ticket_service.panel_text(broken)
+    assert title == ticket_service.DEFAULT_PANEL_TITLE
+    assert description == ticket_service.DEFAULT_PANEL_DESCRIPTION
+
+
+async def test_get_panel_by_channel_returns_the_latest(db):
+    await ticket_service.create_panel(db, message_id=201, guild_id=1, channel_id=9, title="古い")
+    await ticket_service.create_panel(db, message_id=202, guild_id=1, channel_id=9, title="新しい")
+    await ticket_service.create_panel(db, message_id=203, guild_id=2, channel_id=9, title="別ギルド")
+
+    latest = await ticket_service.get_panel_by_channel(db, 1, 9)
+    assert latest is not None
+    assert latest.message_id == 202
+    assert await ticket_service.get_panel_by_channel(db, 1, 999) is None
+
+
+async def test_list_panels_is_scoped_to_the_guild(db):
+    await ticket_service.create_panel(db, message_id=301, guild_id=1, channel_id=2, title="A")
+    await ticket_service.create_panel(db, message_id=302, guild_id=2, channel_id=3, title="B")
+    panels = await ticket_service.list_panels(db, 1)
+    assert [panel.message_id for panel in panels] == [301]
+
+
+async def test_update_panel_only_touches_the_given_fields(db):
+    await ticket_service.create_panel(
+        db, message_id=401, guild_id=1, channel_id=2, support_role_ids=[50], title="元", description="説明"
+    )
+    updated = await ticket_service.update_panel(db, 401, guild_id=1, title="新タイトル")
+    assert updated is not None
+    assert updated.title == "新タイトル"
+    assert updated.description == "説明"
+    assert updated.support_role_ids == [50]
+
+    updated = await ticket_service.update_panel(db, 401, guild_id=1, support_role_ids=[])
+    assert updated is not None
+    assert updated.support_role_ids == []
+
+
+async def test_update_panel_rejects_another_guild_and_concurrent_changes(db):
+    await ticket_service.create_panel(db, message_id=402, guild_id=1, channel_id=2, support_role_ids=[50])
+    assert await ticket_service.update_panel(db, 402, guild_id=2, title="乗っ取り") is None
+    stored = await ticket_service.get_panel(db, 402)
+    assert stored is not None and stored.title != "乗っ取り"
+
+    with pytest.raises(ValueError):
+        await ticket_service.update_panel(db, 402, guild_id=1, title="同時編集", expect_support_role_ids=[99])
+
+
+async def test_migrate_from_v20_keeps_panels_and_adds_empty_text(tmp_path):
+    import aiosqlite
+
+    path = tmp_path / "v20.db"
+    conn = await aiosqlite.connect(path)
+    for version, script in database_module.MIGRATIONS:
+        if version > 20:
+            break
+        await conn.executescript(script)
+    await conn.execute("INSERT INTO schema_version (version) VALUES (20)")
+    await conn.execute(
+        "INSERT INTO ticket_panels (message_id, guild_id, channel_id, support_role_ids, counter, created_at) "
+        "VALUES (500, 1, 2, '[50]', 3, '2026-12-12T00:00:00+00:00')"
+    )
+    await conn.commit()
+    await conn.close()
+
+    database = database_module.Database(path)
+    await database.connect()
+    try:
+        assert await database.schema_version() == database_module.SCHEMA_VERSION
+        panel = await ticket_service.get_panel(database, 500)
+        assert panel is not None
+        assert panel.title == ""
+        assert panel.description == ""
+        assert panel.support_role_ids == [50]
+        assert panel.counter == 3
+    finally:
+        await database.close()
+
+
+# --------------------------------------------------------------------------- #
+# サポートロールの検証（選択時・確定時の再検証に使う）
+# --------------------------------------------------------------------------- #
+def test_support_roles_block_everyone_managed_and_administrator():
+    everyone = _role(1, default=True)
+    managed = _role(51, managed=True)
+    admin = _role(52, permissions=discord.Permissions(administrator=True))
+    guild = _guild([everyone, managed, admin])
+
+    problems, _ = support_role_problems(guild, [1], actor=_member())
+    assert any("@everyone" in problem for problem in problems)
+    problems, _ = support_role_problems(guild, [51], actor=_member())
+    assert any("managed" in problem for problem in problems)
+    problems, _ = support_role_problems(guild, [52], actor=_member())
+    assert any("administrator" in problem for problem in problems)
+
+
+def test_support_roles_accept_staff_roles_with_a_warning():
+    """モデレーション用のロール（manage_messages など）は拒否せず警告だけにする。"""
+    staff = _role(50, permissions=discord.Permissions(manage_messages=True))
+    guild = _guild([staff])
+    problems, warnings = support_role_problems(guild, [50], actor=_member())
+    assert problems == []
+    assert any("manage_messages" in warning for warning in warnings)
+
+
+def test_support_roles_warn_about_hierarchy_but_do_not_block():
+    role = _role(50, position=80)  # Bot（50）より上位
+    guild = _guild([role], bot_position=50)
+    problems, warnings = support_role_problems(guild, [50], actor=_member(top_position=30))
+    assert problems == []
+    assert any("上位" in warning for warning in warnings)
+
+
+def test_support_roles_report_deleted_roles_and_limits():
+    guild = _guild([_role(50)])
+    problems, _ = support_role_problems(guild, [123], actor=_member())
+    assert any("見つかりません" in problem for problem in problems)
+    problems, _ = support_role_problems(guild, list(range(1, 12)), actor=_member())
+    assert any("10 個まで" in problem for problem in problems)
+
+
+# --------------------------------------------------------------------------- #
+# パネル Embed のカスタマイズ
+# --------------------------------------------------------------------------- #
+def test_panel_embed_uses_custom_title_and_description():
+    panel = ticket_service.TicketPanel(
+        message_id=1, guild_id=1, channel_id=2, title="質問コーナー", description="気軽にどうぞ"
+    )
+    embed = panel_embed(panel)
+    assert embed.title == "質問コーナー"
+    assert embed.description == "気軽にどうぞ"
+    assert any(field.name == "使い方" for field in embed.fields)
+
+
+def test_panel_embed_defaults_without_a_panel():
+    embed = panel_embed()
+    assert embed.title == ticket_service.DEFAULT_PANEL_TITLE
+    assert embed.description == ticket_service.DEFAULT_PANEL_DESCRIPTION
+
+
+async def test_text_modal_reports_no_change_and_validation_errors():
+    calls: list[dict] = []
+
+    async def save(_interaction, **_kwargs) -> None:
+        calls.append(_kwargs)
+
+    modal = TicketPanelTextModal(title_text="同じ", description_text="説明", save=save)
+    modal.title_input._value = "同じ"
+    modal.description_input._value = "説明"
+    same = _interaction(user=_member(), guild=_guild([]), db=None)
+    await modal.on_submit(same)
+    assert calls == []
+    assert "変更はありません" in same.response.send_message.await_args.kwargs["embed"].title
+
+    modal = TicketPanelTextModal(title_text="", description_text="", save=save)
+    modal.title_input._value = "あ" * (ticket_service.MAX_TITLE + 1)
+    too_long = _interaction(user=_member(), guild=_guild([]), db=None)
+    await modal.on_submit(too_long)
+    assert calls == []
+    assert "保存できません" in too_long.response.send_message.await_args.kwargs["embed"].title
+
+    modal = TicketPanelTextModal(title_text="", description_text="", save=save)
+    modal.title_input._value = "新タイトル"
+    modal.description_input._value = ""
+    saved = _interaction(user=_member(), guild=_guild([]), db=None)
+    await modal.on_submit(saved)
+    assert calls == [{"title": "新タイトル", "description": ""}]
+
+
+# --------------------------------------------------------------------------- #
+# /ticket panel（選択式・文字列の互換）
+# --------------------------------------------------------------------------- #
+async def test_panel_slash_without_roles_opens_the_ephemeral_menu(bot):
+    cog = bot.get_cog("Tickets")
+    role = _role(50)
+    channel = _channel()
+    guild = _guild([role], channels=[channel])
+    member = _member()
+    interaction = _interaction(user=member, guild=guild, db=bot.db)
+    ctx = _ctx(guild=guild, channel=channel, author=member, interaction=interaction)
+
+    await cog.panel.callback(cog, ctx, None, None, None, None, None)
+
+    channel.send.assert_not_awaited()
+    kwargs = interaction.response.send_message.await_args.kwargs
+    assert kwargs["ephemeral"] is True
+    assert _role_select(kwargs["view"]) is not None
+    assert kwargs["embed"].title == ticket_service.DEFAULT_PANEL_TITLE
+
+
+async def test_panel_prefix_with_roles_still_posts_immediately(bot, db):
+    """.! の文字列指定（既存の使い方）はそのまま動く。"""
+    cog = bot.get_cog("Tickets")
+    role = _role(500000000000000050)
+    channel = _channel()
+    guild = _guild([role], channels=[channel])
+    member = _member()
+    ctx = _ctx(guild=guild, channel=channel, author=member)
+
+    await cog.panel.callback(cog, ctx, None, None, "<@&500000000000000050>", "質問", "どうぞ")
+
+    channel.send.assert_awaited_once()
+    embed = channel.send.await_args.kwargs["embed"]
+    assert embed.title == "質問"
+    assert embed.description == "どうぞ"
+    stored = await ticket_service.get_panel(db, channel.send.return_value.id)
+    assert stored is not None and stored.support_role_ids == [500000000000000050]
+
+
+async def test_panel_prefix_accepts_the_legacy_support_roles_string(bot, db):
+    cog = bot.get_cog("Tickets")
+    role = _role(500000000000000050)
+    channel = _channel()
+    guild = _guild([role], channels=[channel])
+    member = _member()
+    ctx = _ctx(guild=guild, channel=channel, author=member)
+
+    await cog.panel.callback(cog, ctx, None, None, "<@&500000000000000050>")
+
+    stored = await ticket_service.get_panel(db, channel.send.return_value.id)
+    assert stored is not None and stored.support_role_ids == [500000000000000050]
+    assert stored.title == ticket_service.DEFAULT_PANEL_TITLE
+
+
+async def test_panel_rejects_administrator_roles_without_posting(bot):
+    cog = bot.get_cog("Tickets")
+    admin = _role(500000000000000052, permissions=discord.Permissions(administrator=True))
+    channel = _channel()
+    guild = _guild([admin], channels=[channel])
+    member = _member()
+    ctx = _ctx(guild=guild, channel=channel, author=member)
+
+    await cog.panel.callback(cog, ctx, None, None, "<@&500000000000000052>")
+
+    channel.send.assert_not_awaited()
+    embed = ctx.reply.await_args.kwargs["embed"]
+    assert "administrator" in embed.description
+
+
+# --------------------------------------------------------------------------- #
+# 作成前のメニュー: RoleSelect → タイトル編集 → 設置（確定時に再検証）
+# --------------------------------------------------------------------------- #
+async def test_create_menu_publishes_with_selected_roles_and_title(bot, db):
+    cog = bot.get_cog("Tickets")
+    role = _role(50)
+    channel = _channel()
+    guild = _guild([role], channels=[channel])
+    member = _member()
+    view = cog._build_panel_view(guild=guild, owner_id=member.id, channel=channel, category_id=None)
+
+    await _role_select(view).callback(_interaction(user=member, guild=guild, db=bot.db, data={"values": ["50"]}))
+    text = _button(view, "タイトル・説明を編集")
+    modal_interaction = _interaction(user=member, guild=guild, db=bot.db)
+    await text.callback(modal_interaction)
+    modal = modal_interaction.response.send_modal.await_args.args[0]
+    modal.title_input._value = "質問コーナー"
+    modal.description_input._value = "お気軽に"
+
+    submit = _interaction(user=member, guild=guild, db=bot.db)
+    await modal.on_submit(submit)
+
+    install = _interaction(user=member, guild=guild, db=bot.db, done=True)
+    await _button(view, "設置する").callback(install)
+
+    channel.send.assert_awaited_once()
+    embed = channel.send.await_args.kwargs["embed"]
+    assert embed.title == "質問コーナー"
+    assert embed.description == "お気軽に"
+    stored = await ticket_service.get_panel(db, channel.send.return_value.id)
+    assert stored is not None
+    assert stored.support_role_ids == [50]
+    assert stored.title == "質問コーナー"
+    assert "設置しました" in install.edit_original_response.await_args.kwargs["embed"].title
+
+
+async def test_create_menu_revalidates_roles_at_submit(bot, db):
+    """セレクト後に administrator が付いたロールは、設置ボタンの時点で拒否する（シロ指摘）。"""
+    cog = bot.get_cog("Tickets")
+    role = _role(50)
+    channel = _channel()
+    guild = _guild([role], channels=[channel])
+    member = _member()
+    view = cog._build_panel_view(guild=guild, owner_id=member.id, channel=channel, category_id=None)
+    await _role_select(view).callback(_interaction(user=member, guild=guild, db=bot.db, data={"values": ["50"]}))
+
+    role.permissions = discord.Permissions(administrator=True)
+
+    install = _interaction(user=member, guild=guild, db=bot.db)
+    await _button(view, "設置する").callback(install)
+
+    channel.send.assert_not_awaited()
+    embed = install.edit_original_response.await_args.kwargs["embed"]
+    assert "administrator" in embed.description
+    assert await ticket_service.get_panel(db, channel.send.return_value.id) is None
+
+
+async def test_create_menu_rejects_other_users(bot):
+    cog = bot.get_cog("Tickets")
+    guild = _guild([_role(50)])
+    channel = _channel()
+    owner = _member(7)
+    view = cog._build_panel_view(guild=guild, owner_id=owner.id, channel=channel, category_id=None)
+
+    stranger = _interaction(user=_member(8), guild=guild, db=bot.db)
+    await _button(view, "設置する").callback(stranger)
+    embed = stranger.response.send_message.await_args.kwargs["embed"]
+    assert "実行した人だけ" in embed.description
+    channel.send.assert_not_awaited()
+
+
+# --------------------------------------------------------------------------- #
+# /ticket edit
+# --------------------------------------------------------------------------- #
+async def _make_panel(bot, *, guild_id: int = 1, channel_id: int = 2, title: str = "元タイトル"):
+    return await ticket_service.create_panel(
+        bot.db,
+        message_id=110000000000000001,
+        guild_id=guild_id,
+        channel_id=channel_id,
+        support_role_ids=[50],
+        title=title,
+        description="元の説明",
+    )
+
+
+async def test_edit_opens_the_menu_for_the_panel_in_this_channel(bot):
+    cog = bot.get_cog("Tickets")
+    role = _role(50)
+    channel = _channel()
+    guild = _guild([role], channels=[channel])
+    member = _member()
+    await _make_panel(bot)
+    interaction = _interaction(user=member, guild=guild, db=bot.db)
+    ctx = _ctx(guild=guild, channel=channel, author=member, interaction=interaction)
+
+    await cog.edit.callback(cog, ctx, None)
+
+    kwargs = interaction.response.send_message.await_args.kwargs
+    assert kwargs["ephemeral"] is True
+    assert kwargs["embed"].title == "元タイトル"
+    assert _role_select(kwargs["view"]) is not None
+    assert _button(kwargs["view"], "サポートロールを外す") is not None
+
+
+async def test_edit_saves_title_and_updates_the_panel_message(bot):
+    cog = bot.get_cog("Tickets")
+    role = _role(50)
+    channel = _channel()
+    guild = _guild([role], channels=[channel])
+    member = _member()
+    panel = await _make_panel(bot)
+    view = cog._build_panel_view(
+        guild=guild,
+        owner_id=member.id,
+        channel=channel,
+        category_id=None,
+        title_text=panel.title,
+        description_text=panel.description,
+        panel=panel,
+    )
+
+    text = _button(view, "タイトル・説明を編集")
+    modal_interaction = _interaction(user=member, guild=guild, db=bot.db)
+    await text.callback(modal_interaction)
+    modal = modal_interaction.response.send_modal.await_args.args[0]
+    modal.title_input._value = "新タイトル"
+    submit = _interaction(user=member, guild=guild, db=bot.db)
+    await modal.on_submit(submit)
+
+    stored = await ticket_service.get_panel(bot.db, panel.message_id)
+    assert stored is not None and stored.title == "新タイトル"
+    assert stored.description == "元の説明"
+    edited = channel.partials[panel.message_id].edit.await_args.kwargs["embed"]
+    assert edited.title == "新タイトル"
+
+
+async def test_edit_replaces_roles_and_can_clear_them(bot):
+    cog = bot.get_cog("Tickets")
+    old_role = _role(50)
+    new_role = _role(60)
+    channel = _channel()
+    guild = _guild([old_role, new_role], channels=[channel])
+    member = _member()
+    panel = await _make_panel(bot)
+    view = cog._build_panel_view(
+        guild=guild,
+        owner_id=member.id,
+        channel=channel,
+        category_id=None,
+        title_text=panel.title,
+        description_text=panel.description,
+        panel=panel,
+    )
+
+    await _role_select(view).callback(_interaction(user=member, guild=guild, db=bot.db, data={"values": ["60"]}))
+    stored = await ticket_service.get_panel(bot.db, panel.message_id)
+    assert stored is not None and stored.support_role_ids == [60]
+
+    await _button(view, "サポートロールを外す").callback(_interaction(user=member, guild=guild, db=bot.db))
+    stored = await ticket_service.get_panel(bot.db, panel.message_id)
+    assert stored is not None and stored.support_role_ids == []
+
+
+async def test_edit_rejects_a_role_that_became_administrator(bot):
+    cog = bot.get_cog("Tickets")
+    role = _role(50)
+    channel = _channel()
+    guild = _guild([role], channels=[channel])
+    member = _member()
+    panel = await _make_panel(bot)
+    view = cog._build_panel_view(
+        guild=guild,
+        owner_id=member.id,
+        channel=channel,
+        category_id=None,
+        title_text=panel.title,
+        description_text=panel.description,
+        panel=panel,
+    )
+
+    role.permissions = discord.Permissions(administrator=True)
+    clear = _interaction(user=member, guild=guild, db=bot.db)
+    await _button(view, "サポートロールを外す").callback(clear)
+    # 「外す」は通る（空にはできる）が、administrator のロールを選び直すのは拒否する。
+    select = _interaction(user=member, guild=guild, db=bot.db, data={"values": ["50"]})
+    await _role_select(view).callback(select)
+    stored = await ticket_service.get_panel(bot.db, panel.message_id)
+    assert stored is not None and stored.support_role_ids == []
+    assert select.response.send_message.await_args is not None
+    assert "administrator" in select.response.send_message.await_args.kwargs["embed"].description
+
+
+async def test_edit_refuses_a_panel_from_another_guild(bot):
+    cog = bot.get_cog("Tickets")
+    role = _role(50)
+    channel = _channel()
+    guild = _guild([role], channels=[channel])
+    member = _member()
+    panel = await _make_panel(bot, guild_id=99)
+    interaction = _interaction(user=member, guild=guild, db=bot.db)
+    ctx = _ctx(guild=guild, channel=channel, author=member, interaction=interaction)
+
+    await cog.edit.callback(cog, ctx, str(panel.message_id))
+
+    interaction.response.send_message.assert_not_awaited()
+    embed = ctx.reply.await_args.kwargs["embed"]
+    assert "見つかりません" in embed.title
+
+
+async def test_edit_prefix_only_guides_to_the_slash_command(bot):
+    cog = bot.get_cog("Tickets")
+    role = _role(50)
+    channel = _channel()
+    guild = _guild([role], channels=[channel])
+    member = _member()
+    await _make_panel(bot)
+    ctx = _ctx(guild=guild, channel=channel, author=member)
+
+    await cog.edit.callback(cog, ctx, None)
+
+    embed = ctx.reply.await_args.kwargs["embed"]
+    assert "スラッシュコマンド" in embed.title
+
+
+async def test_edit_menu_rejects_another_user(bot):
+    cog = bot.get_cog("Tickets")
+    role = _role(50)
+    channel = _channel()
+    guild = _guild([role], channels=[channel])
+    owner = _member(7)
+    await _make_panel(bot)
+    view = cog._build_panel_view(
+        guild=guild,
+        owner_id=owner.id,
+        channel=channel,
+        category_id=None,
+        title_text="元タイトル",
+        description_text="元の説明",
+        panel=await ticket_service.get_panel(bot.db, 110000000000000001),
+    )
+
+    stranger = _interaction(user=_member(8), guild=guild, db=bot.db)
+    await _button(view, "サポートロールを外す").callback(stranger)
+    embed = stranger.response.send_message.await_args.kwargs["embed"]
+    assert "実行した人だけ" in embed.description
+
+
+# --------------------------------------------------------------------------- #
+# オートコンプリート
+# --------------------------------------------------------------------------- #
+async def test_panel_autocomplete_lists_visible_panels(bot):
+    await _make_panel(bot, title="質問")
+    channel = _channel()
+    guild = _guild([_role(50)], channels=[channel])
+    member = _member()
+    _remember(guild, member)
+    interaction = SimpleNamespace(
+        guild=guild,
+        user=member,
+        client=SimpleNamespace(db=bot.db),
+    )
+
+    choices = await tickets_module.panel_autocomplete(interaction, "")
+    assert len(choices) == 1
+    assert choices[0].value == "110000000000000001"
+    assert "質問" in choices[0].name
+
+    assert await tickets_module.panel_autocomplete(interaction, "一致しない") == []

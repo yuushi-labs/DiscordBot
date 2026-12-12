@@ -8,6 +8,8 @@
   再帰トリガーを防ぐ。
 - 貼り直したメッセージの ID は DB（`sticky_messages.last_message_id`）に永続化し、
   再起動後も古い 1 件を確実に消す（重複したスティッキーを残さない）。
+- 投稿はプレーンテキストではなく Embed（見出し「📌 固定メッセージ」＋フッター）で行い、
+  本文を Embed の説明文に収める。チャンネルに流れて見失わないようにするため（SPEC 9.14）。
 - 送信・返信はすべて `allowed_mentions=discord.AllowedMentions.none()` を明示し、
   `@everyone` / `@here` / ロール / ユーザーへの誤爆メンションを防ぐ。
 
@@ -62,6 +64,33 @@ RECONCILE_CLOCK_SKEW_SECONDS = 300
 REMOVE_KIND = "sticky_remove"
 # `/sticky list` の Embed の合計文字数の目安（Discord の上限 6000 文字に余裕を持たせる）。
 LIST_EMBED_BUDGET = 5200
+# スティッキーを Embed で表示するときの見出しとフッター（固定メッセージだと分かるようにする）。
+STICKY_EMBED_TITLE = "📌 固定メッセージ"
+STICKY_EMBED_FOOTER = "このメッセージは常に最新の下に表示されます"
+
+
+def sticky_embed(content: str) -> discord.Embed:
+    """スティッキーの本文を Embed に収める（プレーンテキストで流れて見失わないように）。"""
+    embed = info_embed(STICKY_EMBED_TITLE, _clip(content, sticky_service.MAX_CONTENT_LENGTH))
+    embed.set_footer(text=STICKY_EMBED_FOOTER)
+    return embed
+
+
+def message_body(message: Any) -> str:
+    """投稿から「スティッキーの本文」を取り出す（Embed 送信・旧プレーンテキストの両対応）。
+
+    送信途中の印を照合するときに、本文（`content`）と Embed の説明文のどちらの投稿でも
+    一致を判定できるようにする。Embed 化する前に貼った 1 件が残っているチャンネルでも、
+    再起動後に「消すべき 1 件」を見失って二重投稿しないために必要。
+    """
+    content = getattr(message, "content", "") or ""
+    if content.strip():
+        return content.strip()
+    for embed in getattr(message, "embeds", None) or []:
+        description = getattr(embed, "description", None) or ""
+        if description.strip():
+            return description.strip()
+    return ""
 
 
 # 送信途中の投稿を照合できないときの例外（再読み込みでも同じ型になるよう `services` 側で定義）。
@@ -481,7 +510,7 @@ class Sticky(commands.Cog):
                     break
                 if message.author.id != getattr(self.bot.user, "id", None):
                     continue
-                if message.content.strip() != expected:
+                if message_body(message) != expected:
                     continue
                 candidates.append(message)
         except (discord.Forbidden, discord.HTTPException):
@@ -897,7 +926,7 @@ class Sticky(commands.Cog):
             return None
         try:
             message = await channel.send(
-                content=_clip(sticky.content, sticky_service.MAX_CONTENT_LENGTH),
+                embed=sticky_embed(sticky.content),
                 allowed_mentions=discord.AllowedMentions.none(),
             )
         except discord.NotFound:
