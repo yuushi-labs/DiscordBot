@@ -610,6 +610,8 @@ CREATE TABLE IF NOT EXISTS bot_guard_events (
 );
 CREATE INDEX IF NOT EXISTS idx_bot_guard_events_target
     ON bot_guard_events (guild_id, kind, target_id, created_at DESC);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_bot_guard_events_message
+    ON bot_guard_events (guild_id, message_id) WHERE message_id IS NOT NULL;
 """
 
 

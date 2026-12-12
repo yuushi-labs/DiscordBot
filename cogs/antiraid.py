@@ -1012,13 +1012,14 @@ class AntiRaid(commands.Cog):
                 detail=action,
             )
 
+        detection_action = "dry_run:" + "+".join(planned) if dry_run and planned else action
         await detections.record(
             self.bot.db,
             guild_id=guild.id,
             user_id=member.id,
             rule="antibot:bot_add",
             heat=0.0,
-            action=action,
+            action=detection_action,
             dry_run=dry_run,
             channel_id=settings.log_channel_id,
         )
@@ -1121,12 +1122,12 @@ class AntiRaid(commands.Cog):
         performed: list[str] = []
         failed: list[str] = []
         message_id = getattr(message, "id", None)
-        # 編集で同じメッセージが何度も届いても、違反としては 1 回だけ数える。
-        duplicate = bool(
-            message_id is not None
-            and await bot_guard.has_message_event(self.bot.db, guild_id=guild.id, message_id=int(message_id))
-        )
         if dry_run:
+            # 同じメッセージの再編集で回数が増えないよう、記録済みかは読み取りで確認する。
+            duplicate = bool(
+                message_id is not None
+                and await bot_guard.has_message_event(self.bot.db, guild_id=guild.id, message_id=int(message_id))
+            )
             prior_hits = await bot_guard.count_events(
                 self.bot.db,
                 guild_id=guild.id,
@@ -1144,34 +1145,28 @@ class AntiRaid(commands.Cog):
                 dry_run=False,
             ):
                 planned.append("webhook_delete")
-            action = "dry_run"
+            # 実行しなかった予定も検知履歴に残す（お試し監視で何が起きるか分かるように）。
+            action = "dry_run:" + "+".join(planned) if planned else "dry_run"
             preview = (
                 f"本番なら: {_describe_guard_actions(planned)}"
                 if planned
                 else "処罰せずログのみ（できる処置がありません）"
             )
         else:
-            if duplicate:
-                event_id = 0
-                hits = await bot_guard.count_events(
-                    self.bot.db,
-                    guild_id=guild.id,
-                    kind=kind,
-                    target_id=target_id,
-                    window_hours=tuning.ANTIBOT_REPEAT_WINDOW_HOURS,
-                )
-            else:
-                # 件数の確認と記録を 1 トランザクションで行う（同時投稿でも escalation を取りこぼさない）。
-                event_id, hits = await bot_guard.record_violation(
-                    self.bot.db,
-                    guild_id=guild.id,
-                    kind=kind,
-                    target_id=target_id,
-                    actor_id=message.author.id,
-                    channel_id=message.channel.id,
-                    message_id=message_id,
-                    window_hours=tuning.ANTIBOT_REPEAT_WINDOW_HOURS,
-                )
+            # 件数の確認と記録を 1 トランザクションで行う（同時投稿でも escalation を取りこぼさない）。
+            # 同じメッセージは一意なので、投稿と編集が同時に届いても 1 回だけ数える。
+            event_id, hits, recorded = await bot_guard.record_violation(
+                self.bot.db,
+                guild_id=guild.id,
+                kind=kind,
+                target_id=target_id,
+                actor_id=message.author.id,
+                channel_id=message.channel.id,
+                message_id=message_id,
+                window_hours=tuning.ANTIBOT_REPEAT_WINDOW_HOURS,
+            )
+            if not recorded:
+                logger.debug("同じメッセージの違反は記録済みです guild=%s message=%s", guild.id, message_id)
             if self._can_delete_message(message):
                 try:
                     await message.delete()
@@ -1608,19 +1603,36 @@ class AntiRaid(commands.Cog):
         )
 
     @commands.Cog.listener()
-    async def on_message_edit(self, before: discord.Message, after: discord.Message) -> None:
-        """外部 Bot・Webhook が投稿を編集して荒らしのシグナルを入れた場合も監視する。"""
-        if after.guild is None:
+    async def on_raw_message_edit(self, payload: discord.RawMessageUpdateEvent) -> None:
+        """外部 Bot・Webhook が投稿を編集して荒らしのシグナルを入れた場合も監視する。
+
+        `on_message_edit` はキャッシュにあるメッセージしか届かないため、再起動前の投稿や
+        キャッシュから落ちた投稿も拾える `on_raw_message_edit` を使う。
+        """
+        if payload.guild_id is None:
             return
-        if self.bot.user is not None and after.author.id == self.bot.user.id:
+        message = payload.message
+        if self.bot.user is not None and message.author.id == self.bot.user.id:
             return
-        if not (after.author.bot or _message_webhook_id(after) is not None):
+        if not (message.author.bot or _message_webhook_id(message) is not None):
             return
-        if before.content == after.content and list(getattr(before, "embeds", []) or []) == list(
-            getattr(after, "embeds", []) or []
+        cached = payload.cached_message
+        if (
+            cached is not None
+            and cached.content == message.content
+            and list(getattr(cached, "embeds", []) or []) == list(getattr(message, "embeds", []) or [])
         ):
-            return
-        await self._guard_external_message(after)
+            return  # ピン留めなど本文・Embed が変わらない編集
+        if message.guild is None:
+            guild = self.bot.get_guild(payload.guild_id)
+            channel = guild.get_channel(payload.channel_id) if guild is not None else None
+            if channel is None:
+                return
+            try:
+                message = await channel.fetch_message(payload.message_id)
+            except (discord.NotFound, discord.Forbidden, discord.HTTPException):
+                return
+        await self._guard_external_message(message)
 
     # -- アンチレイド -------------------------------------------------------
     @commands.Cog.listener()

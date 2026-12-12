@@ -98,11 +98,14 @@ def is_trusted_actor(
 
 
 def role_is_below_target(*, position: int, role_id: int, other_position: int, other_role_id: int) -> bool:
-    """Discord の並び順で「下位」か（同じ position は ID で決まる）。
+    """Discord の並び順で「下位」か。
 
-    discord.py の `Role.__lt__` と同じ順序（position が小さいほど下位、同じなら ID が小さいほど下位）を使う。
+    discord.py の `Role.__lt__` と同じ順序を使う（position が小さいほど下位、同じ position なら
+    **ID が大きいほど下位**）。`@everyone` は呼び出し側で別扱いにする（`RoleInfo.is_default`）。
     """
-    return (int(position), int(role_id)) < (int(other_position), int(other_role_id))
+    if int(position) != int(other_position):
+        return int(position) < int(other_position)
+    return int(role_id) > int(other_role_id)
 
 
 def dangerous_role_ids_to_strip(
@@ -234,17 +237,21 @@ async def record_violation(
     channel_id: int | None = None,
     message_id: int | None = None,
     window_hours: int,
-) -> tuple[int, int]:
+) -> tuple[int, int, bool]:
     """違反を 1 件記録し、その時点の違反件数を同じトランザクションで数えて返す。
 
     件数の確認と記録を分けると、同じ Webhook の連続投稿が同時に「初回」と判定されて
-    エスカレーションを取りこぼすため、1 つの書き込みで確定させる（戻り値: イベント ID, 件数）。
+    エスカレーションを取りこぼすため、1 つの書き込みで確定させる。同じメッセージ
+    （`guild_id` + `message_id`）は一意なので、投稿とその編集が同時に届いても 1 回だけ数える。
+
+    戻り値は（イベント ID, その対象の違反件数, 新しく記録したか）。すでに記録済みの
+    メッセージでは `新しく記録したか` が `False` になり、件数も増えない。
     """
     now = _now()
     async with db.transaction() as conn:
         cursor = await conn.execute(
             """
-            INSERT INTO bot_guard_events
+            INSERT OR IGNORE INTO bot_guard_events
                 (guild_id, kind, actor_id, target_id, channel_id, message_id, detail, dry_run, created_at)
             VALUES (?, ?, ?, ?, ?, ?, '', 0, ?)
             """,
@@ -258,7 +265,17 @@ async def record_violation(
                 now,
             ),
         )
+        recorded = cursor.rowcount > 0
         event_id = int(cursor.lastrowid or 0)
+        if not recorded and message_id is not None:
+            existing = await conn.execute(
+                "SELECT id FROM bot_guard_events WHERE guild_id = ? AND message_id = ? LIMIT 1",
+                (int(guild_id), int(message_id)),
+            )
+            existing_row = await existing.fetchone()
+            await existing.close()
+            if existing_row is not None:
+                event_id = int(existing_row["id"])
         count_cursor = await conn.execute(
             """
             SELECT COUNT(*) AS total FROM bot_guard_events
@@ -268,7 +285,7 @@ async def record_violation(
         )
         row = await count_cursor.fetchone()
         await count_cursor.close()
-    return event_id, int(row["total"]) if row is not None else 1
+    return event_id, int(row["total"]) if row is not None else 1, recorded
 
 
 async def set_event_detail(db: Database, event_id: int, detail: str) -> None:

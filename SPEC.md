@@ -880,8 +880,9 @@ AI に送るのは「ローカル判定で何も検知しなかった投稿」�
   `webhook_auto_delete_enabled` / `allowed_webhook_ids` / `bot_guard_exempt_channel_ids` を追加
   （スキーマ v17）。すべて既定 OFF・空で、設定されていないギルドは今までどおり何もしない。
 - `dry_run` が ON のあいだは、削除・キック・BAN・タイムアウト・ロール剥離・Webhook 削除を
-  一切行わず、管理ログと `detections` に「本番ならこの処置」を残す（`bot_guard_events` は
-  本番の違反だけを数える）。
+  一切行わず、管理ログと `detections` に「本番ならこの処置」を残す（`detections.action` は
+  `dry_run:bot_kick+actor_timeout` のように予定を含み、`dry_run` フラグは別に持つ。
+  `bot_guard_events` は本番の違反だけを数える）。
 - 設定の変更は `/antibot`（`administrator`）だけ。状態の表示は管理者/Mod ロール以上。
 
 #### 2. 不正な Bot 追加（`on_member_join` の `member.bot`）
@@ -911,8 +912,9 @@ AI に送るのは「ローカル判定で何も検知しなかった投稿」�
 - 削除するのは**招待リンク・`@everyone` / `@here`・大量メンション**の強いシグナルがある投稿だけ。
   通常のシステム通知・GitHub 連携・リンクだけの投稿は消さない。
 - 投稿の削除には Bot の `メッセージの管理` が必要（無ければ削除せず通知に失敗理由を残す）。
-- 編集（`on_message_edit`）でも同じ判定を行い、あとから招待や `@everyone` を入れた投稿も止める。
-  同じメッセージ（`message.id`）は違反として 1 回だけ数え、再編集で回数が増えないようにする。
+- 編集（`on_raw_message_edit`。キャッシュに無い古い投稿・再起動前の投稿も含む）でも同じ判定を行い、
+  あとから招待や `@everyone` を入れた投稿も止める。同じメッセージ（`message.id`）は違反として
+  1 回だけ数え（DB の一意制約で担保）、再編集や投稿と編集の同時到着で回数が増えないようにする。
 - Embed のタイトル・説明・フィールド・フッター・作成者名も検知対象に含める（Embed だけの招待投稿を
   見逃さない）。通常のリンクだけの Embed は消さない。
 - Webhook 本体の自動削除は、①許可リスト外 ②同じ Webhook の 24 時間以内の 2 回以上の違反

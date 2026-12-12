@@ -160,6 +160,18 @@ def _entry(*, user: object, target_id: int, age_seconds: int = 5) -> types.Simpl
     )
 
 
+def _edit_payload(before: object, after: object) -> types.SimpleNamespace:
+    """`on_raw_message_edit` の payload（キャッシュあり・なしの両方に使う）。"""
+    return types.SimpleNamespace(
+        guild_id=GUILD,
+        channel_id=after.channel.id,
+        message_id=after.id,
+        data={},
+        cached_message=before,
+        message=after,
+    )
+
+
 def _message(
     guild: FakeGuild,
     *,
@@ -348,7 +360,9 @@ async def test_dry_run_only_logs_without_kicking(bot, db, monkeypatch):
     assert actor.timeouts == []
     assert logs and "お試し監視" in logs[0].title
     rows = await detections.recent(db, guild_id=GUILD)
-    assert rows and rows[0].action == "dry_run" and rows[0].dry_run is True
+    assert rows and rows[0].dry_run is True
+    assert rows[0].action.startswith("dry_run:")
+    assert "bot_kick" in rows[0].action
 
 
 # --- 外部 Bot・Webhook の投稿監視（③） --------------------------------------
@@ -450,7 +464,8 @@ async def test_exempt_channel_and_dry_run_keep_messages(bot, db):
     await cog.on_message(dry)
     assert dry.deleted is False
     rows = await detections.recent(db, guild_id=GUILD)
-    assert rows and rows[0].action == "dry_run"
+    assert rows and rows[0].action.startswith("dry_run")
+    assert "delete" in rows[0].action
 
 
 # --- 設定・純粋関数 ---------------------------------------------------------
@@ -547,11 +562,11 @@ def test_role_strip_never_touches_protected_or_default_roles():
         bot_guard.RoleInfo(role_id=1, position=1, is_default=True, dangerous=True),
         bot_guard.RoleInfo(role_id=2, position=1, dangerous=True, protected=True),
         bot_guard.RoleInfo(role_id=3, position=1, dangerous=True),
-        bot_guard.RoleInfo(role_id=4, position=10, dangerous=True),
+        bot_guard.RoleInfo(role_id=4, position=11, dangerous=True),
         bot_guard.RoleInfo(role_id=5, position=1, dangerous=False),
     ]
     assert bot_guard.dangerous_role_ids_to_strip(roles, bot_position=10, bot_role_id=1) == [3]
-    assert bot_guard.dangerous_role_ids_to_strip(roles, bot_position=1, bot_role_id=1) == []
+    assert bot_guard.dangerous_role_ids_to_strip(roles, bot_position=0, bot_role_id=1) == []
 
 
 def test_webhook_delete_needs_all_three_conditions():
@@ -667,14 +682,14 @@ async def test_edited_message_does_not_add_a_second_strike(bot, db):
     assert await bot_guard.count_events(db, guild_id=GUILD, kind="webhook", target_id=901, window_hours=1) == 0
 
     edited = _message(guild, author=author, content="discord.gg/evil", webhook_id=901, message_id=700)
-    await cog.on_message_edit(original, edited)
+    await cog.on_raw_message_edit(_edit_payload(original, edited))
     assert edited.deleted is True
     assert await bot_guard.count_events(db, guild_id=GUILD, kind="webhook", target_id=901, window_hours=1) == 1
     assert webhook.deleted is False
 
     # 同じメッセージをもう一度編集しても違反は増えない。
     again = _message(guild, author=author, content="discord.gg/evil2", webhook_id=901, message_id=700)
-    await cog.on_message_edit(edited, again)
+    await cog.on_raw_message_edit(_edit_payload(edited, again))
     assert await bot_guard.count_events(db, guild_id=GUILD, kind="webhook", target_id=901, window_hours=1) == 1
 
     # 別の投稿なら 2 回目の違反として Webhook 本体を削除する。
@@ -733,9 +748,11 @@ async def test_allowed_bot_interaction_response_is_kept(bot, db):
 
 
 def test_role_order_uses_id_tie_break():
+    # Discord（discord.py の Role.__lt__）は、同じ position なら ID が大きいほど下位。
     assert bot_guard.role_is_below_target(position=9, role_id=1, other_position=10, other_role_id=1) is True
-    assert bot_guard.role_is_below_target(position=10, role_id=2, other_position=10, other_role_id=5) is True
-    assert bot_guard.role_is_below_target(position=10, role_id=7, other_position=10, other_role_id=5) is False
+    assert bot_guard.role_is_below_target(position=10, role_id=7, other_position=10, other_role_id=5) is True
+    assert bot_guard.role_is_below_target(position=10, role_id=2, other_position=10, other_role_id=5) is False
+    assert bot_guard.role_is_below_target(position=11, role_id=2, other_position=10, other_role_id=5) is False
 
 
 async def test_id_list_updates_apply_to_the_latest_row(db):
@@ -763,3 +780,48 @@ def test_antibot_id_parser_rejects_unicode_digits_and_help_shows_moderator_badge
     command = bot.get_command("antibot")
     assert command is not None
     assert "管理者/Mod" in permission_badge(command)
+
+
+async def test_raw_edit_of_an_uncached_message_is_checked(bot, db):
+    """キャッシュに無い（再起動前の）投稿でも、編集で招待が入れば削除する。"""
+    await _enable(db, bot_webhook_guard_enabled=True)
+    cog = bot.get_cog("AntiRaid")
+    _capture_logs(cog)
+    guild = FakeGuild()
+    author = FakeMember(member_id=901, guild=guild, bot=True)
+
+    edited = _message(guild, author=author, content="discord.gg/evil", webhook_id=901, message_id=730)
+    payload = types.SimpleNamespace(
+        guild_id=GUILD,
+        channel_id=edited.channel.id,
+        message_id=edited.id,
+        data={},
+        cached_message=None,
+        message=edited,
+    )
+    await cog.on_raw_message_edit(payload)
+    assert edited.deleted is True
+
+
+async def test_same_message_is_recorded_once_even_if_delivered_twice(db):
+    """投稿と編集が同時に届いても、同じメッセージは 1 回だけ数える（Webhook を早く消さない）。"""
+    first, hits, recorded = await bot_guard.record_violation(
+        db,
+        guild_id=GUILD,
+        kind=bot_guard.KIND_WEBHOOK,
+        target_id=901,
+        message_id=740,
+        window_hours=24,
+    )
+    assert recorded is True and hits == 1 and first > 0
+
+    second, hits, recorded = await bot_guard.record_violation(
+        db,
+        guild_id=GUILD,
+        kind=bot_guard.KIND_WEBHOOK,
+        target_id=901,
+        message_id=740,
+        window_hours=24,
+    )
+    assert recorded is False and hits == 1
+    assert second == first

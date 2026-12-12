@@ -89,7 +89,7 @@
 | `level_users` | `services/levels.py` | 利用者ごとの累計 XP・レベル・メッセージ数（ギルド＋ユーザーが主キー） |
 | `level_rewards` | `services/levels.py` | レベルに紐づく報酬ロール（ギルド＋レベルが主キー） |
 | `level_pending_rewards` | `services/levels.py` | 付与待ちの報酬ロール（ギルド＋ユーザー＋レベル。付与・断念で削除、試行回数を持つ） |
-| `bot_guard_events` | `services/bot_guard.py` | 不正な Bot 追加・外部 Bot/Webhook の違反履歴（種別・実行者・対象 ID・チャンネル・メッセージ・ドライラン・作成時刻） |
+| `bot_guard_events` | `services/bot_guard.py` | 不正な Bot 追加・外部 Bot/Webhook の違反履歴（種別・実行者・対象 ID・チャンネル・メッセージ・ドライラン・作成時刻）。メッセージ ID はギルド内で一意（同じ投稿・編集を二重に数えない） |
 | `sticky_config` | `services/sticky.py` | ギルドごとのスティッキー設定（ON/OFF・デバウンス・再投稿間隔の下限・最終変更者） |
 | `sticky_messages` | `services/sticky.py` | チャンネルごとの固定メッセージ（本文・一時停止と理由 `paused_reason`・送信中の印 `pending_since` と送信した本文 `pending_content`・貼ってあるメッセージ ID・投稿回数・作成/更新者） |
 | `punishments` | `services/moderation.py` | 警告・処罰履歴（`message_id` で確認メッセージと紐づけ） |
@@ -238,10 +238,14 @@
 | `strong_signals(content, *, mention_count, everyone, own_invite_codes)` | 招待リンク・`@everyone`/`@here`・大量メンションだけを `GuardSignal` として返す（リンク・連投・絵文字では反応しない）— 純粋関数 | → `list[GuardSignal]` |
 | `signal_rule(signals)` | 検知項目を `invite+everyone` のようなルール名にする — 純粋関数 | → `str` |
 | `is_trusted_actor(*, actor_id, guild_owner_id, has_manage_guild, has_administrator, role_ids, admin_role_ids, exempt_role_ids)` | Bot を追加した実行者を正規とみなせるか。実行者不明（`actor_id is None`）は常に `False` — 純粋関数 | → `bool` |
-| `dangerous_role_ids_to_strip(roles, *, bot_top_position)` | 剥離してよい危険権限ロールの ID。`@everyone`・`managed`・保護ロール（管理者/除外）・Bot 以上・危険権限なしは対象外 — 純粋関数 | → `list[int]` |
+| `role_is_below_target(*, position, role_id, other_position, other_role_id)` | Discord の並び順で下位か（position、同じなら **ID が大きいほど下位**）— 純粋関数 | → `bool` |
+| `dangerous_role_ids_to_strip(roles, *, bot_position, bot_role_id)` | 剥離してよい危険権限ロールの ID。`@everyone`・`managed`・保護ロール（管理者/除外）・Bot 以上・危険権限なしは対象外 — 純粋関数 | → `list[int]` |
 | `should_delete_webhook(*, allowed, hits, auto_delete_enabled, dry_run)` | Webhook 本体を削除するか（許可外・2 回以上の違反・ON・本番の 4 条件） — 純粋関数 | → `bool` |
 | `record_event(db, *, guild_id, kind, target_id, actor_id, channel_id, message_id, detail, dry_run)` | Bot 追加・Webhook 違反を 1 件記録 | → `int`（イベント ID） |
 | `count_events(db, *, guild_id, kind, target_id, window_hours)` | 直近の同じ対象の違反件数（ドライランの記録は数えない。再追加・繰り返し判定） | → `int` |
+| `record_violation(db, *, guild_id, kind, target_id, actor_id, channel_id, message_id, window_hours)` | 違反の記録と件数確認を 1 トランザクションで行う。同じメッセージ（`guild_id` + `message_id`）は一意なので二重計上しない | → `tuple[event_id, hits, recorded]` |
+| `has_message_event(db, *, guild_id, message_id)` | このメッセージが記録済みか（ドライランの予定表示用） | → `bool` |
+| `set_event_detail(db, event_id, detail)` | 記録した違反の実際の処置（結果）を後から書く | → `None` |
 
 - 公開定数: `STRONG_SIGNAL_KINDS` / `WEBHOOK_REPEAT_THRESHOLD=2` / `KIND_BOT_ADD` / `KIND_WEBHOOK` / `KIND_BOT_MESSAGE`。
 - `discord` を import しない。キック・BAN・タイムアウト・ロール剥離・投稿/Webhook の削除は `cogs/antiraid.py` の責務。
