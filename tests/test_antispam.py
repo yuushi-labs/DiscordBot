@@ -296,16 +296,30 @@ def test_unverified_invites_are_not_matched():
 
 def test_two_different_links_are_not_summed():
     # 別々のリンクを 1 人ずつ貼っただけでは、人数を足し合わせて 1 つのクラスタにしない。
+    # 現在の投稿者が両方を貼り、過去の 2 人が片方、別の 1 人がもう片方を貼る（全体では 4 人）。
+    # リンク別に見ると 3 人と 2 人で、通常 URL のしきい値（4 人）には届かない。
     history = _posts(
         (1, "A https://one.example/a", 100.0),
-        (2, "B https://two.example/b", 100.5),
+        (2, "A も https://one.example/a", 100.5),
+        (3, "B はこちら https://two.example/b", 100.8),
     )
     assert (
         antispam.detect_cross_spam(
-            history, author_id=3, content="A と B https://one.example/a https://two.example/b", now=101.0
+            history, author_id=4, content="A と B https://one.example/a https://two.example/b", now=101.0
         )
         is None
     )
+    # 同じ入力でも、1 つのリンクの投稿者がしきい値に達していれば検知する（実装の正例）。
+    history = _posts(
+        (1, "A https://one.example/a", 100.0),
+        (2, "A も https://one.example/a", 100.5),
+        (3, "A だよ https://one.example/a", 100.8),
+    )
+    cluster = antispam.detect_cross_spam(
+        history, author_id=4, content="A と B https://one.example/a https://two.example/b", now=101.0
+    )
+    assert cluster is not None
+    assert cluster.author_ids == (1, 2, 3, 4)
 
 
 def test_same_short_reply_is_not_cross_user_spam():
@@ -528,7 +542,9 @@ def test_long_limit_is_applied_to_the_core():
     salt = "a8F3kL9zx7K2pQ9m4N8vB2c5D6e7Fg8H9j0K"  # 34 文字（ソルトの上限内）
     # ソルト込みで 600 文字を超えても、核は上限未満なので比較する。
     assert len(f"{core} {salt}") > tuning.SIMILARITY_MAX_COMPARE_CHARS
-    assert antispam.is_similar_cross_user(f"{core} {salt}", f"{core} x7K2pQ9") is True
+    # 核は 1 文字だけ違う（完全一致の実装では通らない。ファジー比較が効いていること）。
+    near_core = core[:-1] + "い"
+    assert antispam.is_similar_cross_user(f"{core} {salt}", f"{near_core} x7K2pQ9") is True
     # 核そのものが上限を超えるものは完全一致だけ。
     long_core = "無料配布中です。" + "あ" * 600
     assert antispam.is_similar_cross_user(long_core, long_core[:-1] + "い") is False
@@ -559,6 +575,69 @@ def test_wrapped_url_with_trailing_punctuation_matches_bare():
     assert antispam.extract_links("[https://example.com/path]。") == antispam.extract_links("https://example.com/path")
     # 囲んだ自サーバー招待も自サーバーのものとして除外される。
     assert antispam.extract_links("[discord.gg/ourcode]。", own_invite_codes={"ourcode"}) == set()
+
+
+def test_schemeless_invite_with_another_path_is_not_an_invite():
+    # スキーム無しでも、コードの後ろに別のパスが続くものは招待として扱わない。
+    assert antispam.extract_links("discord.gg/abc/_archive") == set()
+    assert antispam.extract_links("discord.com/invite/abc/_archive") == set()
+    # 末尾スラッシュだけは引き続き招待として扱う。
+    assert antispam.extract_links("discord.gg/abc/") == {"invite:abc"}
+    assert antispam.extract_links("discord.com/invite/abc/") == {"invite:abc"}
+    assert antispam.extract_links("ほら discord.gg/xyz987 だよ") == {"invite:xyz987"}
+
+
+def test_wrapped_url_keeps_explicit_query_tail():
+    # 角括弧の内側は URL の一部。囲みを外したあとに句読点を削り直さない。
+    wrapped_bang = antispam.extract_links("[https://example.com/?q=abc!]")
+    wrapped_plain = antispam.extract_links("[https://example.com/?q=abc]")
+    assert len(wrapped_bang) == 1 and next(iter(wrapped_bang)).endswith("?q=abc!")
+    assert len(wrapped_plain) == 1 and next(iter(wrapped_plain)).endswith("?q=abc")
+    assert wrapped_bang != wrapped_plain
+    # 囲みの外側の句点は引き続き落とす。
+    assert antispam.extract_links("[https://example.com/path]。") == {"https://example.com/path"}
+
+
+def test_masked_link_display_name_is_not_body_similarity():
+    # 表示名だけが同じで URL が別々の 3 人を「同じ文面」と見なさない。
+    history = _posts(
+        (1, "[Meeting agenda](https://example.com/a)", 100.0),
+        (2, "[Meeting agenda](https://example.com/b)", 100.5),
+    )
+    assert (
+        antispam.detect_cross_spam(
+            history,
+            author_id=3,
+            content="[Meeting agenda](https://example.com/c)",
+            now=101.0,
+        )
+        is None
+    )
+    # リンクの外の本文が同じなら、表示名が同じでも引き続き検知する。
+    body = "会議の資料をまとめました。みんなで確認してください"
+    history = _posts(
+        (1, f"{body} [Meeting agenda](https://example.com/a)", 100.0),
+        (2, f"{body} [Meeting agenda](https://example.com/b)", 100.5),
+    )
+    assert (
+        antispam.detect_cross_spam(
+            history, author_id=3, content=f"{body} [Meeting agenda](https://example.com/c)", now=101.0
+        )
+        is not None
+    )
+
+
+def test_same_user_similarity_compares_core_when_full_text_exceeds_limit():
+    # 同一ユーザーの既定経路でも、ソルト付きで全文が上限を超えただけなら核で比較する。
+    core = "無料配布中です。" + "あ" * 578  # 585 文字
+    salt = "a8F3kL9zx7K2pQ9m4N8vB2c5D6e7Fg8H9j0K"
+    left = f"{core} {salt}"
+    right = f"{core} x7K2pQ9"
+    assert len("".join(left.split())) > tuning.SIMILARITY_MAX_COMPARE_CHARS
+    assert antispam.is_similar(left, right) is True
+    # 核も上限を超える場合は完全一致だけ（1 文字違いは類似としない）。
+    long_core = "無料配布中です。" + "あ" * 600
+    assert antispam.is_similar(long_core, long_core[:-1] + "い") is False
 
 
 def test_invite_in_other_site_url_path_is_not_an_invite():
@@ -595,3 +674,21 @@ def test_formatted_invite_wrappers_are_detected():
     assert antispam.extract_links("||https://discord.gg/ourcode||", own_invite_codes={"ourcode"}) == set()
     # 別サイト URL 内の招待文字列は、囲まれていても招待にしない。
     assert antispam.extract_invite_codes("||https://example.com/discord.gg/abc123||") == []
+
+
+def test_wrapped_url_with_inner_sentence_punctuation_matches_bare():
+    # 4: `[URL。]` のように囲みの内側に句読点が入っても、素の URL と同じキーにする
+    # （ASCII の `!` はクエリの一部なので残す。`test_wrapped_url_keeps_explicit_query_tail`）。
+    for wrapped in (
+        "[https://example.com/path。]",
+        "[https://example.com/path、]",
+        "[https://example.com/path！]",
+    ):
+        assert antispam.extract_links(wrapped) == antispam.extract_links("https://example.com/path"), wrapped
+    # 囲まれた招待も、内側の句読点があれば招待として扱う。
+    assert antispam.extract_invite_codes("[https://discord.gg/abc123。]") == ["abc123"]
+    assert antispam.extract_links("[https://discord.gg/abc123。]") == {"invite:abc123"}
+    # 囲みの内側のクエリ記号は落とさない。
+    assert antispam.extract_links("[https://example.com/?q=abc!]") != antispam.extract_links(
+        "[https://example.com/?q=abc]"
+    )

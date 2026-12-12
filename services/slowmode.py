@@ -93,6 +93,20 @@ async def begin(
     cooldown = tuning.CROSS_SPAM_SLOWMODE_COOLDOWN_SECONDS if cooldown_seconds is None else int(cooldown_seconds)
     applied = tuning.CROSS_SPAM_SLOWMODE_SECONDS if applied_delay is None else int(applied_delay)
     restore_at = (now + timedelta(seconds=max(1, hold))).isoformat()
+    original = max(0, int(original_delay))
+    applied = max(0, applied)
+    # 書き込む値からそのまま組み立てる（書き込み後の再 SELECT が失敗すると、コミット済みなのに
+    # 例外で終わり、呼び出し側がスローモードの変更・通知に進めなくなるため）。
+    guard = ChannelGuard(
+        channel_id=int(channel_id),
+        guild_id=int(guild_id),
+        original_delay=original,
+        applied_delay=applied,
+        active=True,
+        applied_at=now.isoformat(),
+        restore_at=restore_at,
+        last_trigger_at=now.isoformat(),
+    )
     async with db.transaction() as conn:
         cursor = await conn.execute("SELECT * FROM channel_guards WHERE channel_id = ?", (int(channel_id),))
         row = await cursor.fetchone()
@@ -119,14 +133,14 @@ async def begin(
             (
                 int(channel_id),
                 int(guild_id),
-                max(0, int(original_delay)),
-                max(0, applied),
+                original,
+                applied,
                 now.isoformat(),
                 restore_at,
                 now.isoformat(),
             ),
         )
-    return await get(db, channel_id)
+    return guard
 
 
 async def due(db: Database, *, now: datetime | None = None) -> list[ChannelGuard]:
@@ -157,11 +171,16 @@ async def finish(db: Database, channel_id: int) -> bool:
 
 
 async def active_guards(db: Database, guild_id: int) -> list[ChannelGuard]:
-    """そのギルドで発動中の（復元待ちの）ガード一覧。"""
-    cursor = await db.conn.execute(
-        "SELECT * FROM channel_guards WHERE guild_id = ? AND active = 1 ORDER BY channel_id",
-        (int(guild_id),),
-    )
-    rows = await cursor.fetchall()
-    await cursor.close()
+    """そのギルドで発動中の（復元待ちの）ガード一覧。
+
+    他のコルーチンがまだコミットしていない書き込みを見ないよう、`db.read()` で読む
+    （ロールバックされる値をステータスに使わない）。
+    """
+    async with db.read() as conn:
+        cursor = await conn.execute(
+            "SELECT * FROM channel_guards WHERE guild_id = ? AND active = 1 ORDER BY channel_id",
+            (int(guild_id),),
+        )
+        rows = await cursor.fetchall()
+        await cursor.close()
     return [_row(row) for row in rows]

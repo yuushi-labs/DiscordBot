@@ -7,6 +7,8 @@
 - 送るのは 1 件の本文だけ。ユーザー ID・名前・サーバー名などは送らず、本文はマスク・圧縮する。
 - 予算は仮予約 → API 呼び出し → 条件付き UPDATE で実精算（二重計上しない）。
 - 429 / 402 / 5xx / タイムアウト / 不正 JSON はリトライせずローカル判定へ戻す。
+- デバッグ出力（`JEV_DEBUG_LOG` / `JEV_DEBUG_LOG_CONTENT`、既定 OFF）は **ローカルの
+  標準出力（logger）だけ** に出す。Discord のチャンネル・Web 画面へは流さない。
 
 このモジュールは Discord に依存しない（`services/` の他のモジュールと同じ）。
 """
@@ -51,6 +53,9 @@ RESERVATION_TTL_SECONDS: Final[int] = 300
 SEMAPHORE_WAIT_SECONDS: Final[float] = 5.0
 PROMPT_VERSION: Final[str] = "ai-moderation-v1"
 SEVERITY_LEVELS: Final[int] = 10
+# デバッグ出力（`JEV_DEBUG_LOG`）で本文を出すときの 1 項目あたりの最大文字数。
+# ログ肥大化と、本文に仕込まれた制御文字による行の注入（ログ偽装）を防ぐ。
+DEBUG_LOG_TEXT_MAX_CHARS: Final[int] = 240
 
 # カテゴリは `Choice` の選択肢名。ここに無い値が返ったら不正応答として捨てる。
 CATEGORIES: Final[tuple[str, ...]] = (
@@ -91,6 +96,8 @@ _PHONE: Final[re.Pattern[str]] = re.compile(
     r"|0\d{1,4}[-\s]?\d{1,4}[-\s]?\d{3,4})(?!\d)"
 )
 _WHITESPACE: Final[re.Pattern[str]] = re.compile(r"\s+")
+# ログに出す前に落とす制御文字（改行・タブ・ANSI エスケープの ESC を含む）。
+_CONTROL_CHARS: Final[re.Pattern[str]] = re.compile(r"[\x00-\x1f\x7f-\x9f]")
 # 文字として数えないもの（絵文字・記号・空白）だけで構成された投稿を足切りするため。
 _NOT_SUBSTANTIVE: Final[re.Pattern[str]] = re.compile(r"[\s\W_]+", re.UNICODE)
 
@@ -116,6 +123,13 @@ def _env_float(env: Mapping[str, str], name: str, default: float, *, minimum: fl
         logger.warning("%s が範囲外です。既定値 %.4g を使います。", name, default)
         return default
     return value
+
+
+def _env_bool(env: Mapping[str, str], name: str, default: bool = False) -> bool:
+    raw = (env.get(name) or "").strip().lower()
+    if not raw:
+        return default
+    return raw in {"1", "true", "yes", "on"}
 
 
 def _env_int(env: Mapping[str, str], name: str, default: int, *, minimum: int = 1) -> int:
@@ -150,6 +164,10 @@ class AiConfig:
     breaker_failures: int = DEFAULT_BREAKER_FAILURES
     breaker_cooldown_seconds: float = DEFAULT_BREAKER_COOLDOWN_SECONDS
     cycle_reset_day: int = 17
+    # デバッグ出力（既定 OFF。ローカルの標準出力だけに出す）。
+    debug_log: bool = False
+    # 本文も出す（`debug_log` と両方 ON のときだけ効く）。
+    debug_log_content: bool = False
 
     @property
     def enabled(self) -> bool:
@@ -178,6 +196,8 @@ class AiConfig:
                 source, "JEV_BREAKER_COOLDOWN_SECONDS", DEFAULT_BREAKER_COOLDOWN_SECONDS
             ),
             cycle_reset_day=_env_int(source, "JEV_CYCLE_RESET_DAY", 17),
+            debug_log=_env_bool(source, "JEV_DEBUG_LOG"),
+            debug_log_content=_env_bool(source, "JEV_DEBUG_LOG_CONTENT"),
         )
 
 
@@ -315,6 +335,20 @@ def is_substantive(text: str, *, minimum: int = 4) -> bool:
 
 def cache_key(model: str, text: str) -> str:
     return hashlib.sha256(f"{PROMPT_VERSION}|{model}|{text}".encode()).hexdigest()
+
+
+def sanitize_log_value(value: object, *, max_chars: int = DEBUG_LOG_TEXT_MAX_CHARS) -> str:
+    """ログに出す値を 1 行に安全化する（制御文字を落とし、長い値は切る）。
+
+    本文には改行・タブ・ANSI エスケープ（ESC）などの制御文字が入り得る。そのまま書くと
+    ログが複数行に割れて偽の行を注入できてしまうため、制御文字を空白に置き換えて 1 行に
+    まとめ、長すぎる値は末尾を `…` で切る。
+    """
+    text = _CONTROL_CHARS.sub(" ", str(value if value is not None else ""))
+    text = _WHITESPACE.sub(" ", text).strip()
+    if len(text) <= max_chars:
+        return text
+    return text[: max(0, max_chars - 1)] + "…"
 
 
 # --------------------------------------------------------------------------- #
@@ -1078,7 +1112,7 @@ class AiModerator:
         key = cache_key(self.config.model, normalized)
         cached = self._cache.get(key)
         if cached is not None:
-            return self._outcome("cached", cached, settings)
+            return self._outcome("cached", cached, settings, text=text, content=normalized)
 
         if not self._breaker.available():
             return AiOutcome(status="circuit_open", reason="circuit_open")
@@ -1157,12 +1191,52 @@ class AiModerator:
             latency_ms=latency_ms,
         )
         self._cache.put(key, judged)
-        return self._outcome("judged", judged, settings)
+        return self._outcome("judged", judged, settings, text=text, content=normalized)
 
-    def _outcome(self, status: str, judgment: Judgment, settings: GuildSettings) -> AiOutcome:
+    def _outcome(
+        self,
+        status: str,
+        judgment: Judgment,
+        settings: GuildSettings,
+        *,
+        text: str = "",
+        content: str = "",
+    ) -> AiOutcome:
         # 確信度の下限はサーバーごとの設定（`/setup`・Web で変更可）を使う。
         band, heat, action, reason = decide(judgment, settings, min_confidence=settings.ai_min_confidence)
+        self._debug_log(status, judgment, band, reason, text, content)
         return AiOutcome(status=status, judgment=judgment, band=band, heat=heat, action=action, reason=reason)
+
+    def _debug_log(
+        self,
+        status: str,
+        judgment: Judgment,
+        band: str,
+        reason: str,
+        text: str,
+        content: str,
+    ) -> None:
+        """`JEV_DEBUG_LOG` が ON のときだけ、判定結果をローカルの標準出力へ 1 行で出す。
+
+        出さないもの: メンバーの ID・名前など本文以外の個人情報、Discord への投稿、Web 画面。
+        本文は `JEV_DEBUG_LOG_CONTENT` も ON のときだけ、マスク済みの内容を制御文字除去と
+        長さ制限をしたうえで `text="…"` として出す（ログ注入対策）。
+        """
+        if not self.config.debug_log:
+            return
+        fields = [
+            f"status={status}",
+            f"score={judgment.score}",
+            f"category={sanitize_log_value(judgment.category, max_chars=32)}",
+            f"confidence={judgment.confidence:.2f}",
+            f"chars={len(text)}",
+            f"model={sanitize_log_value(judgment.model, max_chars=64)}",
+            f"band={band}",
+            f"reason={sanitize_log_value(reason, max_chars=64)}",
+        ]
+        if self.config.debug_log_content:
+            fields.append(f"text={sanitize_log_value(content)!r}")
+        logger.info("Jev debug: %s", " ".join(fields))
 
     def reset_runtime_state(self) -> None:
         """テスト・再起動時にレート制限・ブレーカー・キャッシュを初期化する。"""
@@ -1268,6 +1342,7 @@ __all__ = [
     "record_judgment",
     "recover_open_reservations",
     "reserve",
+    "sanitize_log_value",
     "settle",
     "usd_for_tokens",
 ]

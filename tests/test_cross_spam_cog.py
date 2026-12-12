@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 import contextlib
+import sys
 import types
 from datetime import UTC, datetime, timedelta
 from unittest.mock import AsyncMock, MagicMock
@@ -21,6 +22,22 @@ from services import antispam, detections, guild_settings, heat, slowmode, tunin
 GUILD = 99
 CHANNEL = 11
 LOG_CHANNEL = 555
+
+# `_channel()` が作ったチャンネル（`_guard_channel` が API から取り直す先）。
+_CHANNELS: dict[int, object] = {}
+
+
+@pytest.fixture(autouse=True)
+async def _live_channel(bot):
+    """一時スローモードは適用前に API から最新状態を取り直す。手元のチャンネルを返す。"""
+
+    async def _fetch(channel_id: int):
+        channel = _CHANNELS.get(channel_id)
+        if channel is None:
+            raise discord.NotFound(types.SimpleNamespace(status=404, reason="Not Found"), "unknown channel")
+        return channel
+
+    bot.fetch_channel = AsyncMock(side_effect=_fetch)  # type: ignore[method-assign]
 
 
 def _member(member_id: int):
@@ -72,6 +89,7 @@ def _channel(*, slowmode_delay: int = 0, manage_channels: bool = True, log_chann
     # ログ送信先の判定（`@everyone` の閲覧）は同じギルドのチャンネルで行う。
     guild.get_channel(LOG_CHANNEL).guild = guild
     channel.guild = guild
+    _CHANNELS[CHANNEL] = channel
     return channel
 
 
@@ -93,6 +111,11 @@ def _cog(bot):
     cog = bot.get_cog("AntiRaid")
     assert cog is not None
     return cog
+
+
+def _cog_module(cog):
+    """Cog が実際に使っているモジュール（テストからの import と別物になることがある）。"""
+    return sys.modules[type(cog).__module__]
 
 
 async def _enable(db, *, dry_run: bool = False):
@@ -508,12 +531,14 @@ async def test_alert_shows_queued_members(bot, db):
     assert "1 人は判定後に加算" in values
 
 
-async def test_queued_members_respect_cooldown(bot, db):
+async def test_queued_members_respect_cooldown(bot, db, monkeypatch):
     # 5-2: クールダウン中の人は「加算待ち」に数えない（実際に加算されない人を見せない）。
     await _enable(db)
     cog = _cog(bot)
     channel = _channel()
     settings = await guild_settings.get_settings(db, GUILD)
+    # クールダウンは「処理した時刻」で測るので、時計を固定して検証する。
+    monkeypatch.setattr(_cog_module(cog), "_monotonic", lambda: 101.0)
     cog._cross_heat[(GUILD, 9830)] = 100.9  # 直前に加算済み（クールダウン中）
     history = (
         antispam.ChannelPost(author_id=9830, content="参加しませんか a8F3kL9z", timestamp=100.0),
@@ -580,3 +605,77 @@ async def test_detection_record_failure_keeps_cooldown(bot, db, monkeypatch):
     assert cog._cross_heat[(GUILD, 9860)] == 100.0
     # クールダウン中の再検知では加算しない。
     assert await cog._add_cross_heat(message, settings, 9860, 6.0, 130.0, channel_id=CHANNEL) is None
+
+
+async def test_slowmode_uses_live_value_before_applying(bot, db):
+    # 適用前にも API の最新値を確認する（古い 0 秒を保存して、あとで 30 秒を戻さない）。
+    await _enable(db)
+    cog = _cog(bot)
+    channel = _channel(slowmode_delay=0)  # ゲートウェイのキャッシュは 0 秒のまま
+    live = _channel(slowmode_delay=30)  # API の最新値はすでに 30 秒
+    bot.fetch_channel = AsyncMock(return_value=live)  # type: ignore[method-assign]
+    for index, salt in enumerate(("a8F3kL9z", "x7K2pQ9", "m4N8vB2")):
+        await cog.on_message(
+            _message(
+                f"無料配布中です。今すぐこちらへ {salt}",
+                author=_member(8600 + index),
+                channel=channel,
+                message_id=2600 + index,
+            )
+        )
+
+    live.edit.assert_not_awaited()
+    channel.edit.assert_not_awaited()
+    assert await slowmode.get(db, CHANNEL) is None
+    log = channel.guild.get_channel(LOG_CHANNEL)
+    values = " ".join(field.value for field in log.send.await_args.kwargs["embed"].fields)
+    assert "すでにスローモード 30 秒のため変更なし" in values
+
+
+async def test_cluster_cooldown_uses_processing_time(bot, db, monkeypatch):
+    # 2: Heat のクールダウンは投稿の到着時刻ではなく、実際に処理した時刻で記録する。
+    await _enable(db, dry_run=True)
+    cog = _cog(bot)
+    channel = _channel()
+    settings = await guild_settings.get_settings(db, GUILD)
+    monkeypatch.setattr(_cog_module(cog), "_monotonic", lambda: 170.0)
+    history = (
+        antispam.ChannelPost(author_id=9700, content="参加しませんか a8F3kL9z", timestamp=99.0),
+        antispam.ChannelPost(author_id=9701, content="参加しませんか x7K2pQ9", timestamp=99.4),
+    )
+    message = _message("参加しませんか m4N8vB2", author=_member(9702), channel=channel)
+    assert await cog._handle_cross_spam(message, settings, 100.0, set(), history=history) is True
+    # 到着時刻（100.0）ではなく、実際に処理した時刻（170.0）で記録する。
+    assert cog._cross_heat[(GUILD, 9702)] == 170.0
+
+
+async def test_one_heat_failure_does_not_skip_other_members(bot, db, monkeypatch):
+    # 3: 1 人の Heat 書き込みが失敗しても、他の人の加算・スローモード・通知は続ける。
+    await _enable(db)
+    cog = _cog(bot)
+    channel = _channel(slowmode_delay=5)
+    original = heat.register_violation
+
+    async def flaky(db_, guild_id, user_id, weight, *, preset=heat.tuning.DEFAULT_PRESET, overrides=None, now=None):
+        if user_id == 8801:
+            raise RuntimeError("db error")
+        return await original(db_, guild_id, user_id, weight, preset=preset, overrides=overrides, now=now)
+
+    monkeypatch.setattr(heat, "register_violation", flaky)
+    contents = [
+        "無料配布中です。今すぐこちらへ a8F3kL9z",
+        "無料配布中です。今すぐこちらへ x7K2pQ9",
+        "無料配布中です。今すぐこちらへ m4N8vB2",
+    ]
+    for index, content in enumerate(contents):
+        await cog.on_message(_message(content, author=_member(8801 + index), channel=channel, message_id=2100 + index))
+
+    # 失敗した人以外は加算され、スローモードと通知も実行される。
+    assert await _get_heat(db, 8801) == 0.0
+    assert await _get_heat(db, 8802) == pytest.approx(6.0, abs=0.1)
+    assert await _get_heat(db, 8803) == pytest.approx(6.0, abs=0.1)
+    channel.edit.assert_awaited_once()
+    log = channel.guild.get_channel(LOG_CHANNEL)
+    assert log.send.await_count == 1
+    # 失敗した人だけ、次の検知で再試行できる（クールダウンを残さない）。
+    assert (GUILD, 8801) not in cog._cross_heat
