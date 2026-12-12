@@ -100,10 +100,10 @@ GENRES: tuple[Genre, ...] = (
     ),
     Genre(
         key="sticky",
-        label="固定メッセージ",
+        label="固定・スター",
         emoji="📌",
-        summary="チャンネルの下部に残る固定メッセージ（スティッキー）の登録と貼り直しです。",
-        cog_names=("Sticky",),
+        summary="チャンネルの下部に残る固定メッセージ（スティッキー）と、リアクションを集めた投稿を別チャンネルへ紹介するスターボードの設定です。",
+        cog_names=("Sticky", "Starboard"),
     ),
     Genre(
         key="starboard",
