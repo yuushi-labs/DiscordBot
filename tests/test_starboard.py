@@ -1263,6 +1263,28 @@ async def test_attempt_time_is_kept_across_reclaims(db) -> None:
     assert second.pending_channel_id == BOARD
 
 
+async def test_mark_attempt_without_reset_keeps_attempt_pair(db) -> None:
+    """`reset=False` では、別の転載先で呼び直しても試行時刻と転載先のペアがずれない。"""
+    now = datetime.now(UTC)
+    token = await starboard_service.claim_post(db, GUILD, **_claim(), now=now)
+    assert token
+    assert await starboard_service.mark_attempt(db, GUILD, 500, token=token, board_channel_id=BOARD, now=now)
+    later = now + timedelta(seconds=10)
+    assert await starboard_service.mark_attempt(db, GUILD, 500, token=token, board_channel_id=OTHER_CHANNEL, now=later)
+    entry = await starboard_service.get_entry(db, GUILD, 500)
+    assert entry is not None
+    assert entry.attempt_at == now.isoformat()
+    assert entry.pending_channel_id == BOARD
+    # `reset=True` のときだけ、今回の転載先・時刻で置き換わる。
+    assert await starboard_service.mark_attempt(
+        db, GUILD, 500, token=token, board_channel_id=OTHER_CHANNEL, now=later, reset=True
+    )
+    entry = await starboard_service.get_entry(db, GUILD, 500)
+    assert entry is not None
+    assert entry.attempt_at == later.isoformat()
+    assert entry.pending_channel_id == OTHER_CHANNEL
+
+
 async def test_final_check_failure_clears_the_unsent_attempt(bot, db, monkeypatch) -> None:
     """送信直前に崩れたら、送っていない試行の記録を残さない（確保も外す）。"""
     cog = bot.get_cog("Starboard")

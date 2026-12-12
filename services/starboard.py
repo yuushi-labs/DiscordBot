@@ -970,25 +970,31 @@ async def mark_attempt(
 ) -> bool:
     """送信を試みる直前に、試行時刻と転載先を記録する（確保した所有トークンの行だけ）。
 
-    `reset=False` では最も早い試行時刻を保つ（取り直しても、最初に送った可能性のある時刻を
-    失わない）。`reset=True` は、前回の試行先に投稿が無いことを履歴で確かめられたときに使う
+    `reset=False` では最も早い試行時刻と、その転載先のペアを保つ（取り直しても、
+    最初に送った可能性のある時刻・転載先を失わない。復旧時の履歴検索はこのペアで
+    既存投稿を探すため、時刻だけ残して転載先を変えると二重転載の原因になる）。
+    `reset=True` は、前回の試行先に投稿が無いことを履歴で確かめられたときに使う
     （前回の試行は解決済みなので、今回の試行時刻・転載先で置き換える）。
     """
     if not token:
         return False
     stamp = _iso(now or _now())
     attempt = stamp if reset else None
+    board_id = validate_channel_id(board_channel_id)
     async with db.transaction() as conn:
         cursor = await conn.execute(
             """
             UPDATE starboard_entries
-            SET attempt_at = COALESCE(?, attempt_at, ?), pending_channel_id = ?, updated_at = ?
+            SET attempt_at = COALESCE(?, attempt_at, ?),
+                pending_channel_id = COALESCE(?, pending_channel_id, ?),
+                updated_at = ?
             WHERE guild_id = ? AND source_message_id = ? AND board_message_id IS NULL AND claim_token = ?
             """,
             (
                 attempt,
                 stamp,
-                validate_channel_id(board_channel_id),
+                board_id if reset else None,
+                board_id,
                 stamp,
                 guild_id,
                 int(source_message_id),
