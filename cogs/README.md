@@ -36,7 +36,7 @@
 | `cogs/antiraid.py` | 荒らし対策: Heat 式アンチスパム（ソルト対策・分散スパム）・JoinGate・`/panic`・Anti-Nuke・不正な Bot 追加/外部 Bot・Webhook 監視 | `/panic on` `/panic off` `/antiraid status` `/antibot` | あり（検知ログの誤検知解除 Button・緊急ロックダウン確認/解除パネル） | 依存: `services/heat`・`antispam`・`raid`・`antinuke`・`bot_guard`・`detections`・`lockdown`・`slowmode`・`view_state`・`punishment_notice`。処罰時は対象へ理由付き DM。隔離ロールの付与直前にも危険権限・チャンネル上書き・Bot 階層を再検証し、不適合ならタイムアウトで代用。不正な Bot 追加は監査ログの対象 ID 一致（今回の参加時刻以降）で実行者を特定し、オーナー・管理者（`administrator` / `manage_guild`）・管理者/Mod ロール・除外ロールだけを正規として通す。許可外の Bot 本体は実行者を特定できなくても停止し、実行者へのタイムアウト・ロール剥離は特定できたときだけ行う |
 | `cogs/rolepanel.py` | ロールパネル: セレクトでロールを付け外しするパネルと設定管理 | `/rolepanel` `/rolepanel create` `/rolepanel add` `/rolepanel remove` `/rolepanel edit` `/rolepanel delete` `/rolepanel repost` `/rolepanel list` | あり（ロール選択セレクト・表示更新 Button・所持ロール確認 Button） | 依存: `services/rolepanel`。パネルごとの専用ID（Embed 左下）で操作し、`panel_id` はオートコンプリート対応。複数選択は選んだ全ロールを一括処理。階層不足は「Bot のロールを上へ」と具体的に案内。付与の直前に管理者/除外/隔離ロール・危険権限・チャンネル権限の上書き（非公開チャンネル閲覧など）を再検証して配らない。`create` のロール省略時は実行者限定の `RoleSelect`、確定時に全ロールを再検証 |
 | `cogs/welcome.py` | 入室・退室メッセージ（Embed タイトル・カラー）と自動ロール | `/welcome` `/welcome setup` `/welcome status` | あり（プレビュー・テスト送信・ON/OFF Button） | 依存: `services/welcome`。ライブプレビューとロール階層の警告つき。参加時の付与直前に管理者/除外/隔離ロール・危険権限・チャンネル権限の上書きを再検証して配らない |
-| `cogs/tickets.py` | サポートチケット: パネル設置・専用チャンネル作成・担当者・担当解除・終了＋会話ログ | `/ticket` `/ticket panel` `/ticket add` `/ticket remove` `/ticket unclaim` `/ticket close` `/ticket status` | あり（作成 Button・担当 Button・担当解除 Button・閉じる確認 Button） | 依存: `services/tickets`・`services/guild_settings`（ログ）。終了時に Markdown の Transcript を添付。送信の直前にログチャンネルの非公開を再確認し、公開なら添付しない |
+| `cogs/tickets.py` | サポートチケット: パネル設置（選択式のサポートロール・タイトル編集）・専用チャンネル作成・担当者・担当解除・終了＋会話ログ | `/ticket` `/ticket panel` `/ticket edit` `/ticket list` `/ticket add` `/ticket remove` `/ticket unclaim` `/ticket close` `/ticket status` | あり（作成 Button・担当 Button・担当解除 Button・閉じる確認 Button） | 依存: `services/tickets`・`services/guild_settings`（ログ）。終了時に Markdown の Transcript を添付。送信の直前にログチャンネルの非公開を再確認し、公開なら添付しない |
 | `cogs/polls.py` | ボタン式の投票・アンケート（リアルタイム集計・手動/自動締切） | `/poll` | あり（選択肢 5 つ＋自分の投票確認・取り消し・締切 Button） | 依存: `services/polls`・`services/duration`。`duration` 指定で `tasks.loop` が自動締切 |
 | `cogs/reminders.py` | リマインダー（SQLite 保存＋`tasks.loop` で通知） | `/remind` `/remind set` `/remind list` `/remind cancel` | あり（通知メッセージの +10分 / +1時間 / 完了 Button） | 依存: `services/reminders`・`services/duration`。DM 指定とチャンネルへのフォールバック |
 | `cogs/tags.py` | サーバーごとのカスタムタグ（定型文・FAQ・変数展開） | `/tag` `/tag set` `/tag get` `/tag list` `/tag delete` | あり（一覧から選んで表示する Select） | 依存: `services/tags`。`{user}` `{mention}` `{server}` `{channel}` を展開 |
@@ -349,8 +349,9 @@
 - **opt-in とデバウンス**: 設定行が無い・OFF のギルドでは `on_message` で何もしない。ON でも、Bot・Webhook・システムメッセージとスティッキー自身の投稿では再帰しない。新着のたびに即座に貼り直さず、デバウンス（既定 5 秒）＋再投稿間隔の下限（既定 20 秒、最短 10 秒）を守る。新しい新着が来たら前の予約を取り消して待ち直す。
 - **二重投稿の防止**: チャンネルごとの `asyncio.Lock` とタスク管理で同じチャンネルの投稿を直列化し、貼り直しの記録は `last_message_id` の compare-and-set（条件付き UPDATE）で行う。別経路が先に投稿した・一時停止された場合は、自分が貼った 1 件を消して取り消す。
 - **再起動後**: 貼ってあるメッセージの ID は `sticky_messages.last_message_id` に永続化する。再起動後もこの ID で古い 1 件を消してから貼るため、重複したスティッキーを残さない。古い 1 件が外部で消えていたら `NotFound` を無視して記録を消し、権限不足（`Forbidden`）なら重複を避けて投稿しない。
-- **メンション**: 送信・返信はすべて `AllowedMentions.none()`（`tests/test_sticky.py` が AST で検査する）。一覧の本文プレビューは `escape_mentions` / `escape_markdown` を通す。
+- **表示**: 投稿はプレーンテキストではなく Embed（見出し「📌 固定メッセージ」・フッター案内）で行い、本文は Embed の説明文に入れる。送信途中の照合は本文（`content`）、または見出し／フッターがスティッキーの Embed（`is_sticky_embed()`）の説明文が一致したときだけ引き継ぐため、Embed 化前に貼った 1 件も見失わず、`/embed` の別投稿と取り違えない。
 - **管理操作の記録**: 登録・更新・削除・一時停止は `sticky_config.updated_by` / `updated_at` を更新し、監査ログが ON なら `sticky_admin_action`、設定変更は `settings_update` に残す。
+- **メンション**: 送信・返信はすべて `AllowedMentions.none()`（`tests/test_sticky.py` が AST で検査する）。一覧の本文プレビューは `escape_mentions` / `escape_markdown` を通す。
 - **本文の更新と世代**: `/sticky set` で本文を変えたら `force` で（最短間隔を守って）貼り直す。登録の世代（`created_at`）を投稿 ID の記録と削除の条件に使い、確認後に作り直された登録を誤って消さない。`/sticky list` は全件を表示する。
 - **削除と OFF の順序**: `/sticky remove` は貼ってあるメッセージの削除（`NotFound` は許容）を先に確かめてから登録を消し、消せなければ登録と ID を残して再試行を促す。押下時は、いまロードされている `Sticky` Cog に委譲する。`/sticky disable` は進行中の貼り直しが終わって OFF が確定してから予約を取り消す（後からの ON の予約を消さない）。送信中の 1 件は `cog_unload()` でも完了まで待つ。
 - **送信途中の照合**: 送信の直前に `pending_since` を記録し、再起動時（`on_ready`）に同じ本文の自分の投稿を探して投稿 ID を引き継ぐ（送信と記録の間で止まっても二重にしない）。
@@ -571,7 +572,9 @@
 | コマンド | 種別 | 権限 | 説明 | 主な引数 |
 | --- | --- | --- | --- | --- |
 | `/ticket` | ハイブリッド | 全員 | 使い方の案内 | なし |
-| `/ticket panel` | ハイブリッド | `manage_channels`＋Bot 権限 | パネルを設置 | `channel` `category` `support_roles` |
+| `/ticket panel` | ハイブリッド | `manage_channels`＋Bot 権限 | パネルを設置。スラッシュで `support_roles` を省略すると、実行した人だけに見える `RoleSelect` の設定メニュー（設置前にプレビュー） | `channel` `category` `support_roles` `title` `description` |
+| `/ticket edit` | ハイブリッド | `manage_channels`＋Bot 権限 | パネルのタイトル・説明文（Modal）とサポートロール（`RoleSelect`）を編集し、元メッセージを即時更新 | `message_id`（任意・候補から選択。省略時はそのチャンネルのパネル） |
+| `/ticket list` | ハイブリッド | `manage_channels` | このサーバーのパネル一覧（チャンネル・メッセージ ID・ロール数・編集コマンド） | なし |
 | `/ticket add` | ハイブリッド | `manage_channels`＋Bot 権限 | このチケットにメンバーを追加 | `member` |
 | `/ticket remove` | ハイブリッド | `manage_channels`＋Bot 権限 | このチケットからメンバーを外す（個別の閲覧権限を削除） | `member` |
 | `/ticket unclaim` | ハイブリッド | 担当者本人 or スタッフ | このチケットの担当を外す | なし |
@@ -590,6 +593,11 @@
 | `tickets:close:cancel` | Button | なし | 閉じるのをキャンセル |
 
 - チケット作成は `defer` 後に行い、チャンネル作成に失敗した場合はエラー Embed を返す。
+- **パネルの見た目**: タイトル・説明文は `ticket_panels.title` / `description` に保存し、空なら既定の文面を使う。`/ticket panel` はスラッシュで `support_roles` を省略すると設定メニューを開き、`RoleSelect`（複数可）でスタッフロールを選ぶ。`.!` の文字列指定（メンション・ID・名前）は従来どおり即時設置する互換を残す。
+- **`/ticket edit`**: 引数の `message_id` は候補（`#チャンネル: タイトル`）から選べる。省略時は実行したチャンネルの最新パネル。DB の `guild_id` が実行したギルドと一致するパネルだけを対象にし、編集のたびに対象パネルの存在とギルドを DB で確認し直す。プレフィックス実行では本文入りのメニューを出さず、スラッシュ実行を案内する（非公開チャンネルの内容を公開返信に出さない）。
+- **サポートロールの検証（選択時と確定時の 2 回）**: `@everyone`・`managed`（Bot・連携ロール）・削除済みロール・`administrator` は保存しない。モデレーション用の強い権限（`manage_messages` など）は、付与ではなくチャンネル上書きの参照ロールなので拒否せず警告にし、Bot／実行者より上位のロールも警告だけにする。判定は `services/tickets.evaluate_support_roles()`（Discord 非依存）に置き、Cog はロールを辞書にして渡して文面を組み立てる。`RoleSelect` の表示後にロールの権限が変わっていても、設置・保存の直前にもう一度検証して不適合なら書き込まない（シロ指摘）。
+- **同時編集と再描画**: 編集の保存はパネル（メッセージ ID）ごとの `asyncio.Lock` で「DB 更新 → パネルメッセージ更新」を直列化し、古い内容が公開 Embed に残らないようにする。`expect_support_role_ids` はロールを変えるときも渡し、他の人の同時変更を検知したら保存しない。
+- **公開範囲**: `/ticket list` はスラッシュでは常に実行者だけに返し、`.!` はチャンネル全員が読めるため、カテゴリ・ロール・メンバー個別の閲覧拒否も含めて「誰でも見られる」チャンネルのパネルだけを出す（`_publicly_viewable()`）。オートコンプリートは REST を呼ばず（レート制限対策）、キャッシュに無い・閲覧できないパネルは候補に出さない。
 - `@everyone` の閲覧を明示的に拒否し、作成者・サポートロール・Bot だけが見られる。
 - 連番は `ticket_panels.counter` を `BEGIN IMMEDIATE` で原子的に増やす（同時押しでも重複しない）。
 - チケットチャンネルが Discord 側で削除されていた場合は、作成時に `fetch_channel` で確認して `NotFound` のときだけ行を閉じる（作成者が新しいチケットを開けるように）。会話ログ（Transcript）を保存できない間はチャンネルを削除せず、もう一度「閉じる」で再試行できる。

@@ -322,7 +322,7 @@ Cogs の管理を Bot オーナー専用コマンドとして用意する。
 | ページ制ヘルプ | `cogs/help.py` | `/help [genre]` | なし（表示はロード中のコマンドから自動生成） |
 | ロールパネル | `cogs/rolepanel.py` / `services/rolepanel.py` | `/rolepanel create` `add` `remove` `edit` `delete` `repost` `list` | `rolepanel_panels` |
 | ウェルカム＆自動ロール | `cogs/welcome.py` / `services/welcome.py` | `/welcome setup` `status` | `welcome_settings` |
-| チケット | `cogs/tickets.py` / `services/tickets.py` | `/ticket panel` `add` `remove` `unclaim` `close` `status` | `ticket_panels`・`tickets` |
+| チケット | `cogs/tickets.py` / `services/tickets.py` | `/ticket panel` `edit` `list` `add` `remove` `unclaim` `close` `status` | `ticket_panels`・`tickets` |
 | 投票・アンケート | `cogs/polls.py` / `services/polls.py` | `/poll [duration]` | `polls`・`poll_votes` |
 | リマインダー | `cogs/reminders.py` / `services/reminders.py` | `/remind set` `list` `cancel` | `reminders` |
 | カスタムタグ | `cogs/tags.py` / `services/tags.py` | `/tag set` `get` `list` `delete` | `tags` |
@@ -351,6 +351,8 @@ Cogs の管理を Bot オーナー専用コマンドとして用意する。
 
 - **選択肢・ボタンの上限を固定する**: 投票の選択肢は最大 5 個（`poll:vote:a`〜`poll:vote:e`）、ロールパネルは 1 パネル 25 ロールまで。固定 `custom_id` を維持するための上限で、超過は日本語エラーで拒否する。
 - **チケットは 1 人 1 件**: 同じサーバーで開いているチケットがある場合は新規作成せず、既存チャンネルを案内する。連番は `ticket_panels.counter` を `BEGIN IMMEDIATE` で原子的に増やす。
+- **パネルの見た目と選択式（UX 改善④）**: パネルのタイトル・説明文を `ticket_panels.title` / `description` に保存し（空なら既定の文面。スキーマ v22）、`/ticket panel` の `title` / `description` でも指定できる。スラッシュで `support_roles` を省略したときは、実行した人だけに見える `RoleSelect`（複数可）＋「設置する」のメニューを開き、設置前にプレビューを見せる（`.!` の文字列指定は即時設置の互換を残す）。`/ticket edit` は `message_id`（候補は `#チャンネル: タイトル`）か実行したチャンネルの最新パネルを対象に、タイトル・説明文（Modal）とサポートロール（`RoleSelect`）を編集して元メッセージを即時更新する。編集・再描画のたびに DB で `guild_id` とパネルの存在を確認し、別ギルドのパネルは内容も操作も見せない。`/ticket list` はスラッシュでは常に実行者だけに返し、`.!` はチャンネル全員が読めるため、カテゴリ・ロール・メンバー個別の閲覧拒否も含めて「誰でも見られる」チャンネルのパネルだけを出す（`_publicly_viewable()`）。
+- **サポートロールの検証は選択時と確定時の 2 回**: `@everyone`（全員に公開される）・`managed`（Bot・連携ロール）・削除済み・`administrator` は保存しない。`administrator` を拒むのは、全チャンネルを閲覧できるロールをサポートに指定しても意味がなく対象がぼやけるため。モデレーション用の強い権限（`manage_messages` など）は「付与」ではなくチャンネル上書きの参照ロールなので拒否せず警告にし、Bot／実行者より上位のロールも警告だけにする（ロールパネルのような付与機能とは目的が違う）。`RoleSelect` の表示後にロールの権限・状態が変わっていても、設置・保存の直前にギルドの最新状態で再検証し、不適合なら書き込まない（シロ指摘）。
 - **期限もの（リマインダー・抽選・`duration` 付き投票）は `tasks.loop`（20 秒間隔）で処理**する。ループは `on_ready` で開始し、`cog_unload()` で停止する。期限は UTC の ISO 8601 で保存する。
 - **AFK の自動返信はメッセージ 1 件につき 1 回**。本人の通常発言で自動解除し、解除時に「おかえりなさい！離席時間: ○分 ／ 離席中のメンション: ○件」を表示する（`afk_states.mention_count`）。
 - **ユーザー入力は `allowed_mentions` を明示**してメンションの暴発を防ぐ（タグ・Embed・抽選結果を除き `AllowedMentions.none()`）。
@@ -709,8 +711,9 @@ AI に送るのは「ローカル判定で何も検知しなかった投稿」�
 ### 9.14 第 10 弾（実装済み: スティッキーメッセージ `sticky`）
 
 チャンネルの下部に残る固定メッセージ（スティッキー）を、新着が落ち着いたタイミングで
-貼り直す。実装は `services/sticky.py`（設定・登録・再投稿の判定・DB 操作）と
-`cogs/sticky.py`（メッセージ受信・デバウンス・送信/削除・コマンド）。スキーマ **v15（現在はスターボードの v18 まで進んでいる）**
+貼り直す。投稿は Embed（見出し「📌 固定メッセージ」・フッター案内）で行い、本文は
+Embed の説明文に収める（UX 改善④）。実装は `services/sticky.py`（設定・登録・再投稿の判定・DB 操作）と
+`cogs/sticky.py`（メッセージ受信・デバウンス・送信/削除・コマンド）。スキーマ **v15（その後 v20 のロールパネル専用 ID・v21 の復元リンク・v22 のチケットパネル本文まで進んでいる）**
 （`sticky_config` / `sticky_messages`）。
 
 #### 1. ギルドごとの明示 opt-in（既定 OFF）
@@ -829,6 +832,10 @@ AI に送るのは「ローカル判定で何も検知しなかった投稿」�
 
 #### 5. メンション無効化
 
+- 投稿はプレーンテキストではなく Embed（`sticky_embed()`）で行い、送信途中の照合は
+  本文（`content`）、または見出し／フッターがスティッキーのもの（`is_sticky_embed()`）で
+  説明文が一致する Embed のときだけ引き継ぐ（Embed 化前に貼った 1 件も見失わず、
+  `/embed` の別投稿と取り違えない）。
 - スティッキーの送信・更新、およびコマンドの返信は、すべて
   `allowed_mentions=discord.AllowedMentions.none()` を明示する。`@everyone` / `@here` /
   ロール / ユーザーへの誤爆メンションは起きない（`tests/test_sticky.py` が `cogs/sticky.py` を
@@ -1329,6 +1336,7 @@ Embed で紹介する。実装は `services/starboard.py`（設定・転載対�
 
 | 日付 | 決定内容 |
 | --- | --- |
+| 2026-12-12 | **UX 第 4 弾: スティッキーの Embed 化とチケットパネルの選択式・タイトル編集・`/ticket edit` を実装**。スティッキーの投稿をプレーンテキストから Embed（見出し「📌 固定メッセージ」・フッター「このメッセージは常に最新の下に表示されます」）に変え、本文は Embed の説明文に収める（`AllowedMentions.none()`・文字数・一時停止・削除/権限喪失時の自動停止はそのまま）。送信途中の照合は本文、または**スティッキーの見出し／フッターを持つ Embed** の説明文が一致したときだけ引き継ぎ（`/embed` の別投稿と取り違えない）、Embed 化前に貼った 1 件も見失わない。チケットは `ticket_panels.title` / `description` を追加（スキーマ v22・既存行は空で見た目は従来どおり、空は既定の文面）。`/ticket panel` は `title` / `description` を受け付け、スラッシュで `support_roles` を省略すると実行者のみに見える `RoleSelect`（複数可）＋「設置する」のプレビュー付きメニューを開く（`.!` の文字列指定は即時設置の互換を残す）。`/ticket edit` は `message_id`（`#チャンネル: タイトル` のオートコンプリート）または実行チャンネルの最新パネルを対象に、タイトル・説明文（Modal）・サポートロール（`RoleSelect`、全部外すボタン付き）を編集して元メッセージを即時更新し、`/ticket list` で一覧を出す。編集・再描画のたびに `guild_id` とパネルの存在を DB で確認し、別ギルドのパネルは見せない。サポートロールは選択時と確定時の 2 回（設置・保存の直前はギルドの最新状態で）検証し、`@everyone`・`managed`・削除済み・`administrator` は拒否、モデレーション用の強い権限と Bot／実行者より上位のロールは警告に留める（参照ロールなので付与機能のロールパネルとは扱いを分ける）。判定は `services.tickets.evaluate_support_roles()`（Discord 非依存の純粋関数）に置き、Cog はロール状態の辞書を渡して文面だけを組み立てる。編集の保存はパネル単位の `asyncio.Lock` で DB 更新とメッセージ更新を直列化し、`expect_support_role_ids` はロールを変えるときも渡して同時編集を検知する。`services/tickets` に `clean_title` / `clean_description` / `panel_text` / `get_panel_by_channel` / `list_panels` / `update_panel`（`expect_support_role_ids` で同時編集を検知）を追加した |
 | 2026-12-12 | **ユーザー向け表示名を `Moriq` に統一（Issue #23）**。README・SPEC の見出し、`/setup` の完了ダッシュボード Embed タイトル、隔離ロール作成時の監査ログ理由、Web ダッシュボードの FastAPI タイトルとページタイトル・ブランド表示を `Moriq` にする。リポジトリ slug `yuushi-labs/DiscordBot`・内部クラス `main.DiscordBot`・DB 既定パス `data/discordbot.db`・過去の決定履歴は互換性と履歴の情報として旧名のまま維持する（Discord Developer Portal 上の Bot 表示名は Discord 側のアプリ設定で変更する） |
 | 2026-12-12 | **Manus レビュー（高 1 件・中 2 件）の指摘を修正**。(1) `[高]` チケット Transcript の公開チャンネル送信: ログ送信先を「`@everyone` が閲覧できない非公開チャンネル」に限定する判定を `cogs/ui.py` の `private_log_channel_problem()` に集約し、`/setup` の選択・`#mod-log` 自動再利用・保存時（Bot・Web 共通）で拒否する。送信の直前にも再確認し、公開に変わっていた・確認できない場合は設定済みのログチャンネルへ**絶対に投稿せず**、警告ログ＋管理者 DM＋作成者 DM に切り替える（チケット作成・担当の通知も同じ判定）。(2) `[中]` Web 管理権限の剥奪後 60 秒認可が残る問題: 状態を変えるルート（POST / PUT / PATCH / DELETE）は権限キャッシュを使わず `write_guild_access()` で毎回 Discord へ問い合わせ、剥奪・問い合わせ失敗を検知したらキャッシュを即時破棄する（読み取りは 60 秒キャッシュのまま。AST テストで新規ルートの漏れも検査）。(3) `[中]` 設定 Getter が未コミット値を読む問題: `get_settings()` ほか判断に使う getter（監査ログ・welcome・levels・sticky・backup・role_conflicts・detections・slowmode・setup_sessions・tickets・sessions）を `db.read()` 経由に変更し、トランザクション中の未コミット値（ロールバックされる値）を判断に使わない。回帰テスト 18 件を追加。Qodo レビューの追加指摘にも対応: 送信直前に `fetch_channel()` で取り直して Gateway の遅れを避け、本文を受けてから権限を照会し、処罰・検知・Anti-Nuke・不正 Bot 検知のログ送信にも同じ非公開判定を適用、削除済みのログチャンネルは警告対象にし、`backup_to()` は独立した接続で実行して読み取りを止めない。棚卸しの残り（件数集計・ホットパスのスコア計算）は `services/README.md` に明記 |
 | 2026-12-12 | **Jev AI のデバッグ出力（2 段階・既定 OFF・ローカル標準出力限定）と、分散スパム/スパム判定の残件修正を実装**。(1) `services/ai_moderation.AiConfig` に `debug_log` / `debug_log_content` を追加し、`JEV_DEBUG_LOG`（判定の点数・カテゴリ・確信度・本文文字数・モデル・帯・理由を 1 行）と `JEV_DEBUG_LOG_CONTENT`（両方 ON のときだけマスク済み本文も）を実装。出し先は `logger`（標準出力）だけで、Discord・Web・`ai_detections` には出さない。本文とメタ項目は制御文字（改行・タブ・ANSI エスケープの ESC）を空白に置換して 1 行化し、240 文字で切る（ログ注入対策）。(2) 一時スローモードの適用前に API から最新の秒数を取得してから保存し（古い 0 秒で 30 秒の設定を潰さない）、1 人の Heat 書き込みが失敗しても他の参加者の加算・スローモード・通知を続け、Heat と通知のクールダウンは投稿の到着時刻ではなく実際に処理した時刻で測る。(3) スキーム無しの招待はコードの後ろに別パスが続くものを除外、角括弧で囲んだ URL の内側の句読点を削り直さない、`[表示名](URL)` は表示名まで本文類似から除く、ソルト付きで全文が 600 文字を超えても核が上限内なら同一ユーザーの類似を判定する、`slowmode.begin()` は書き込み後の再 SELECT をしない、`active_guards()` は `db.read()` でコミット済みの行だけを返す |
