@@ -192,13 +192,13 @@ class ReasonModal(discord.ui.Modal, title="理由を入力"):
             await interaction.response.send_message(embed=embed, ephemeral=True)
             return
         # 確認 Embed の理由も新しい理由にそろえる（表示と実行で使う理由を一致させる）。
-        if interaction.message is not None:
-            try:
-                await interaction.message.edit(
-                    embed=confirm_embed(self.kind, state.payload), view=_view_for_kind(self.bot, self.kind)
-                )
-            except discord.HTTPException:
-                logger.warning("確認メッセージの更新に失敗しました message=%s", self.message_id)
+        # Modal 送信の interaction に message が無い経路でも更新できるよう、
+        # 保持している確認メッセージ ID から取得して編集する。
+        try:
+            message = await interaction.channel.fetch_message(self.message_id)  # type: ignore[union-attr]
+            await message.edit(embed=confirm_embed(self.kind, state.payload), view=_view_for_kind(self.bot, self.kind))
+        except (discord.HTTPException, AttributeError):
+            logger.warning("確認メッセージの更新に失敗しました message=%s", self.message_id)
         await interaction.response.send_message(
             embed=success_embed("理由を更新しました", "「実行」を押すとこの理由で処置します。"), ephemeral=True
         )
@@ -617,6 +617,11 @@ class LockConfirmView(discord.ui.View):
             await _finish(
                 self.bot, interaction, error_embed("ロックできませんでした", "対象チャンネルが見つかりません。")
             )
+            return
+        # 実行する人のチャンネル単位の権限も再確認する（ギルド単位の権限だけでは、
+        # 対象チャンネルで権限を剥奪された人がロックできてしまう）。
+        if problem := channel_usable_problem(channel, interaction.user, permission="manage_channels"):
+            await _finish(self.bot, interaction, error_embed("ロックできませんでした", problem))
             return
         try:
             # @everyone の既存上書きを残し、send_messages だけを変更する。
