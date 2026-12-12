@@ -8,6 +8,8 @@
   再帰トリガーを防ぐ。
 - 貼り直したメッセージの ID は DB（`sticky_messages.last_message_id`）に永続化し、
   再起動後も古い 1 件を確実に消す（重複したスティッキーを残さない）。
+- 投稿はプレーンテキストではなく Embed（見出し「📌 固定メッセージ」＋フッター）で行い、
+  本文を Embed の説明文に収める。チャンネルに流れて見失わないようにするため（SPEC 9.14）。
 - 送信・返信はすべて `allowed_mentions=discord.AllowedMentions.none()` を明示し、
   `@everyone` / `@here` / ロール / ユーザーへの誤爆メンションを防ぐ。
 
@@ -62,6 +64,57 @@ RECONCILE_CLOCK_SKEW_SECONDS = 300
 REMOVE_KIND = "sticky_remove"
 # `/sticky list` の Embed の合計文字数の目安（Discord の上限 6000 文字に余裕を持たせる）。
 LIST_EMBED_BUDGET = 5200
+# スティッキーを Embed で表示するときの見出しとフッター（固定メッセージだと分かるようにする）。
+STICKY_EMBED_TITLE = "📌 固定メッセージ"
+STICKY_EMBED_FOOTER = "このメッセージは常に最新の下に表示されます"
+# Embed の説明文の上限（Discord の仕様）。本文の上限が将来これを超えても、
+# 実際に投稿される文と照合用の記録（`pending_content`）が食い違わないよう clip する。
+EMBED_DESCRIPTION_LIMIT = 4096
+
+
+def sticky_body_text(content: str) -> str:
+    """実際に Embed の説明文へ入る本文（投稿と照合で同じ関数を使う）。
+
+    本文の上限（`MAX_CONTENT_LENGTH`）が将来 Embed の説明文の上限を超えても、
+    投稿する文と記録する `pending_content` がずれないよう `min()` で丸める（意図した挙動）。
+    """
+    return _clip(content, min(sticky_service.MAX_CONTENT_LENGTH, EMBED_DESCRIPTION_LIMIT))
+
+
+def sticky_embed(content: str) -> discord.Embed:
+    """スティッキーの本文を Embed に収める（プレーンテキストで流れて見失わないように）。"""
+    embed = info_embed(STICKY_EMBED_TITLE, sticky_body_text(content))
+    embed.set_footer(text=STICKY_EMBED_FOOTER)
+    return embed
+
+
+def is_sticky_embed(embed: Any) -> bool:
+    """その Embed がスティッキーの投稿か（見出しかフッターの固定表示で見分ける）。
+
+    `/embed` など同じ Bot の他の Embed 投稿と本文が一致しても、取り違えて削除しないため。
+    """
+    if ((getattr(embed, "title", None) or "").strip()) == STICKY_EMBED_TITLE:
+        return True
+    footer = getattr(embed, "footer", None)
+    return ((getattr(footer, "text", None) or "").strip()) == STICKY_EMBED_FOOTER
+
+
+def message_matches(message: Any, expected: str) -> bool:
+    """その投稿が「照合したい本文」のスティッキーか（Embed 送信・旧プレーンテキストの両対応）。
+
+    本文（`content`）はそのまま比較し、Embed は**見出しかフッターがスティッキーのもの**で、
+    説明文が一致するときだけ引き継ぐ。Embed 化する前に貼った 1 件が残っているチャンネルでも、
+    再起動後に「消すべき 1 件」を見失って二重投稿しないために必要。
+    """
+    if ((getattr(message, "content", "") or "").strip()) == expected:
+        return True
+    for embed in getattr(message, "embeds", None) or []:
+        if not is_sticky_embed(embed):
+            continue
+        description = getattr(embed, "description", None) or ""
+        if description.strip() == expected:
+            return True
+    return False
 
 
 # 送信途中の投稿を照合できないときの例外（再読み込みでも同じ型になるよう `services` 側で定義）。
@@ -481,7 +534,7 @@ class Sticky(commands.Cog):
                     break
                 if message.author.id != getattr(self.bot.user, "id", None):
                     continue
-                if message.content.strip() != expected:
+                if not message_matches(message, expected):
                     continue
                 candidates.append(message)
         except (discord.Forbidden, discord.HTTPException):
@@ -887,17 +940,18 @@ class Sticky(commands.Cog):
 
         # 送信の直前に「送信中」を記録する。送信の途中でプロセスが止まっても、
         # 再起動後にチャンネルの直近メッセージと照合して投稿 ID を引き継げるようにする。
+        body = sticky_body_text(sticky.content)
         if not await sticky_service.begin_send(
             self.bot.db,
             guild.id,
             channel.id,
-            content=_clip(sticky.content, sticky_service.MAX_CONTENT_LENGTH),
+            content=body,
             expected_created_at=sticky.created_at,
         ):
             return None
         try:
             message = await channel.send(
-                content=_clip(sticky.content, sticky_service.MAX_CONTENT_LENGTH),
+                embed=sticky_embed(sticky.content),
                 allowed_mentions=discord.AllowedMentions.none(),
             )
         except discord.NotFound:

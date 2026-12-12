@@ -17,7 +17,7 @@ from typing import Any
 
 import aiosqlite
 
-SCHEMA_VERSION = 21
+SCHEMA_VERSION = 22
 
 SCHEMA_V1 = """
 CREATE TABLE IF NOT EXISTS schema_version (
@@ -744,6 +744,16 @@ CREATE INDEX IF NOT EXISTS idx_backup_restore_links_live
     ON backup_restore_links (guild_id, live_id);
 """
 
+# v22: チケットパネルのタイトル・説明文を編集できるようにする（UX 改善④）。
+#
+# - 既定は空文字で、空のときは Cog 側が既定の文面（`services.tickets.DEFAULT_PANEL_*`）を表示する。
+# - 既存パネルは空のまま移行され、見た目は今までと同じ。
+SCHEMA_V22 = """
+ALTER TABLE ticket_panels ADD COLUMN title TEXT NOT NULL DEFAULT '';
+ALTER TABLE ticket_panels ADD COLUMN description TEXT NOT NULL DEFAULT '';
+"""
+
+
 MIGRATIONS: tuple[tuple[int, str], ...] = (
     (1, SCHEMA_V1),
     (2, SCHEMA_V2),
@@ -766,6 +776,7 @@ MIGRATIONS: tuple[tuple[int, str], ...] = (
     (19, SCHEMA_V19),
     (20, SCHEMA_V20),
     (21, SCHEMA_V21),
+    (22, SCHEMA_V22),
 )
 
 
