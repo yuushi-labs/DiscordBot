@@ -17,7 +17,7 @@ from typing import Any
 
 import aiosqlite
 
-SCHEMA_VERSION = 16
+SCHEMA_VERSION = 17
 
 SCHEMA_V1 = """
 CREATE TABLE IF NOT EXISTS schema_version (
@@ -580,6 +580,39 @@ CREATE TABLE IF NOT EXISTS backup_config (
 """
 
 
+# v17: 不正 Bot 追加・外部 Bot/Webhook 監視（`bot_guard`）。ギルドごとの明示 opt-in（既定 OFF）。
+#
+# - `anti_bot_add_enabled` / `bot_webhook_guard_enabled` はギルドが明示的に ON にしたときだけ動く。
+# - `allowed_bot_ids` / `allowed_webhook_ids` は正規の Bot・Webhook の許可リスト（既定は空）。
+# - `webhook_auto_delete_enabled` は「許可リスト外・2 回以上の違反・ON」の 3 条件が揃ったときだけ
+#   Webhook 本体を自動削除する許可フラグ（既定 OFF）。
+# - `bot_guard_exempt_channel_ids` は監視しないチャンネル（スレッドは親チャンネルも照合する）。
+# - `bot_guard_events` は Bot 追加・Webhook 違反の履歴（再追加の判定と監査に使う）。
+SCHEMA_V17 = """
+ALTER TABLE guild_settings ADD COLUMN anti_bot_add_enabled INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE guild_settings ADD COLUMN allowed_bot_ids TEXT NOT NULL DEFAULT '[]';
+ALTER TABLE guild_settings ADD COLUMN bot_webhook_guard_enabled INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE guild_settings ADD COLUMN webhook_auto_delete_enabled INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE guild_settings ADD COLUMN allowed_webhook_ids TEXT NOT NULL DEFAULT '[]';
+ALTER TABLE guild_settings ADD COLUMN bot_guard_exempt_channel_ids TEXT NOT NULL DEFAULT '[]';
+
+CREATE TABLE IF NOT EXISTS bot_guard_events (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    guild_id   INTEGER NOT NULL,
+    kind       TEXT    NOT NULL,
+    actor_id   INTEGER,
+    target_id  INTEGER NOT NULL,
+    channel_id INTEGER,
+    message_id INTEGER,
+    detail     TEXT    NOT NULL DEFAULT '',
+    dry_run    INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT    NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_bot_guard_events_target
+    ON bot_guard_events (guild_id, kind, target_id, created_at DESC);
+"""
+
+
 MIGRATIONS: tuple[tuple[int, str], ...] = (
     (1, SCHEMA_V1),
     (2, SCHEMA_V2),
@@ -597,6 +630,7 @@ MIGRATIONS: tuple[tuple[int, str], ...] = (
     (14, SCHEMA_V14),
     (15, SCHEMA_V15),
     (16, SCHEMA_V16),
+    (17, SCHEMA_V17),
 )
 
 

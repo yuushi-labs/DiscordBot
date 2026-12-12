@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import time
 from collections import defaultdict, deque
@@ -10,6 +11,7 @@ from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any
 
 import discord
+from discord import app_commands
 from discord.ext import commands
 
 from cogs.ui import (
@@ -18,6 +20,7 @@ from cogs.ui import (
     error_embed,
     field,
     info_embed,
+    member_has_permission,
     member_is_moderator,
     moderator_only,
     personal_reply,
@@ -31,6 +34,7 @@ from services import (
     ai_moderation,
     antinuke,
     antispam,
+    bot_guard,
     detections,
     heat,
     lockdown,
@@ -40,7 +44,7 @@ from services import (
     tuning,
     view_state,
 )
-from services.guild_settings import GuildSettings, get_settings
+from services.guild_settings import GuildSettings, get_settings, update_settings
 
 if TYPE_CHECKING:
     from main import DiscordBot
@@ -76,6 +80,16 @@ _STAGE_ACTIONS = {
 
 # 対象メンバーへ DM で知らせる処置（警告はチャンネルで伝わるため DM しない）。
 _DM_STAGES = frozenset({heat.Stage.TIMEOUT, heat.Stage.QUARANTINE, heat.Stage.KICK, heat.Stage.BAN})
+
+# 不正な Bot 追加・外部 Bot/Webhook 監視で実際に行った処置の表示名。
+_GUARD_ACTION_LABELS = {
+    "bot_kick": "Bot をキック",
+    "bot_ban": "Bot を BAN",
+    "actor_timeout": "実行者をタイムアウト",
+    "role_strip": "実行者の危険権限ロールを剥離",
+    "delete": "投稿を削除",
+    "webhook_delete": "Webhook を削除",
+}
 
 
 def _alert_embed(
@@ -427,6 +441,88 @@ class PanicConfirmView(discord.ui.View):
         )
 
 
+def _describe_guard_actions(actions: list[str]) -> str:
+    """実行した処置の一覧を日本語にする（1 つも無ければ「未実施」）。"""
+    if not actions:
+        return "処置なし"
+    return "、".join(_GUARD_ACTION_LABELS.get(action, action) for action in actions)
+
+
+_ANTIBOT_USAGE = (
+    "`.!antibot status` / `on` / `off` / `webhook_on` / `webhook_off` / `autodelete_on` / `autodelete_off`\n"
+    "`allowbot <Bot ID>` / `unallowbot <Bot ID>` / `allowwebhook <Webhook ID>` / "
+    "`unallowwebhook <Webhook ID>` / `exempt <#チャンネル>` / `unexempt <#チャンネル>`"
+)
+
+_ANTIBOT_TOGGLE_LABELS = {
+    "anti_bot_add_enabled": "不正なBot追加の監視",
+    "bot_webhook_guard_enabled": "外部Bot/Webhookの投稿監視",
+    "webhook_auto_delete_enabled": "Webhookの自動削除",
+}
+
+_ANTIBOT_LIST_LABELS = {
+    "allowed_bot_ids": "許可Bot",
+    "allowed_webhook_ids": "許可Webhook",
+    "bot_guard_exempt_channel_ids": "監視除外チャンネル",
+}
+
+
+def _message_webhook_id(message: discord.Message) -> int | None:
+    """Webhook から投稿されたメッセージの Webhook ID（通常の投稿は `None`）。"""
+    webhook_id = getattr(message, "webhook_id", None)
+    return int(webhook_id) if isinstance(webhook_id, int) else None
+
+
+def _parse_snowflake(value: str | None) -> int | None:
+    """`123456789012345678` / `<#123...>` / `<@&123...>` から ID を取り出す。"""
+    if not value:
+        return None
+    text = value.strip().strip("<>").lstrip("#&@").strip()
+    if not text.isdigit():
+        return None
+    number = int(text)
+    if not 1 <= number <= tuning.MAX_SNOWFLAKE:
+        return None
+    return number
+
+
+def _antibot_status_embed(settings: GuildSettings) -> discord.Embed:
+    """`/antibot status` の表示（設定と有効な対象の件数）。"""
+    embed = info_embed(
+        "🤖 不正 Bot・外部 Webhook の監視", "許可外の Bot 追加と外部 Bot/Webhook の荒らし投稿を監視します。"
+    )
+    field(embed, "不正なBot追加", "ON" if settings.anti_bot_add_enabled else "OFF（既定）", inline=True)
+    field(embed, "外部Bot/Webhook", "ON" if settings.bot_webhook_guard_enabled else "OFF（既定）", inline=True)
+    field(embed, "ドライラン", "ON（ログのみ）" if settings.dry_run else "OFF", inline=True)
+    field(
+        embed,
+        "Webhookの自動削除",
+        "ON" if settings.webhook_auto_delete_enabled else "OFF（既定）",
+        inline=True,
+    )
+    field(embed, "許可Bot", f"{len(settings.allowed_bot_ids)} 件", inline=True)
+    field(embed, "許可Webhook", f"{len(settings.allowed_webhook_ids)} 件", inline=True)
+    excluded = settings.bot_guard_exempt_channel_ids
+    field(
+        embed,
+        "監視除外チャンネル",
+        "、".join(f"<#{channel_id}>" for channel_id in excluded[:10]) + (" ほか" if len(excluded) > 10 else "")
+        if excluded
+        else "なし",
+        inline=False,
+    )
+    field(
+        embed,
+        "判定の条件",
+        "Bot 追加は実行者がオーナー・管理者・管理者/Mod ロール・除外ロールのときだけ許可します。"
+        "投稿の監視は招待リンク・@everyone/@here・大量メンションだけで動き、"
+        "Webhook 本体の削除は「許可外・2 回以上の違反・自動削除 ON」の 3 条件が揃ったときだけです。",
+        inline=False,
+    )
+    field(embed, "使い方", _ANTIBOT_USAGE, inline=False)
+    return embed
+
+
 class AntiRaid(commands.Cog):
     def __init__(self, bot: DiscordBot) -> None:
         self.bot = bot
@@ -540,6 +636,413 @@ class AntiRaid(commands.Cog):
             logger.debug("招待一覧を取得できませんでした guild=%s", guild.id)
         self._invite_cache[guild.id] = (now, codes)
         return codes
+
+    # -- 不正な Bot 追加・外部 Bot/Webhook 監視 -----------------------------
+    def _bot_has_permission(self, guild: discord.Guild, permission: str) -> bool:
+        """Bot 自身がギルド全体の権限を持っているか（管理者は全権限を持つものとして扱う）。"""
+        me = getattr(guild, "me", None)
+        permissions = getattr(me, "guild_permissions", None)
+        if permissions is None:
+            return False
+        return bool(getattr(permissions, "administrator", False) or getattr(permissions, permission, False))
+
+    def _bot_can_act_on(self, member: Any, guild: discord.Guild) -> bool:
+        """Bot がこのメンバーをキック・タイムアウトできる階層か（Bot より下位か）。"""
+        me = getattr(guild, "me", None)
+        if me is None:
+            return False
+        bot_top_role = getattr(me, "top_role", None)
+        member_top_role = getattr(member, "top_role", None)
+        if bot_top_role is None or member_top_role is None:
+            return False
+        return bool(member_top_role.position < bot_top_role.position)
+
+    async def _find_bot_add_audit_entry(
+        self,
+        guild: discord.Guild,
+        bot_id: int,
+        *,
+        delay: float | None = None,
+        attempts: int | None = None,
+    ) -> Any:
+        """監査ログから、この Bot を追加した実行者を特定する。
+
+        監査ログは反映が少し遅れるため、少し待ってから対象 ID の一致を数回まで確認する。
+        権限不足・取得失敗・一致なしでは `None` を返す（推測で実行者を確定しない）。
+        """
+        wait = tuning.ANTIBOT_AUDIT_DELAY_SECONDS if delay is None else delay
+        max_attempts = tuning.ANTIBOT_AUDIT_ATTEMPTS if attempts is None else attempts
+        action = discord.AuditLogAction.bot_add
+        for _attempt in range(max(1, max_attempts)):
+            if wait > 0:
+                await asyncio.sleep(wait)
+            try:
+                async for entry in guild.audit_logs(limit=10, action=action):
+                    if entry.action is not action:
+                        continue
+                    target = getattr(entry, "target", None)
+                    if target is None or getattr(target, "id", None) != bot_id:
+                        continue
+                    created = getattr(entry, "created_at", None)
+                    if created is not None:
+                        age = (datetime.now(UTC) - created.astimezone(UTC)).total_seconds()
+                        if age > tuning.ANTIBOT_AUDIT_MAX_AGE_SECONDS:
+                            continue
+                    return getattr(entry, "user", None)
+            except discord.Forbidden:
+                logger.info("監査ログを読む権限がないため、Bot 追加の実行者を特定できません guild=%s", guild.id)
+                return None
+            except discord.HTTPException:
+                logger.warning("監査ログの取得に失敗しました guild=%s", guild.id)
+        return None
+
+    async def _strip_dangerous_roles(
+        self,
+        member: discord.Member,
+        guild: discord.Guild,
+        settings: GuildSettings,
+    ) -> list[int]:
+        """再追加を行った実行者から、Bot より下位の危険権限ロールだけを剥離する。"""
+        me = getattr(guild, "me", None)
+        bot_top_role = getattr(me, "top_role", None)
+        if bot_top_role is None:
+            return []
+        protected = settings.admin_role_set | settings.exempt_role_set
+        infos = [
+            bot_guard.RoleInfo(
+                role_id=role.id,
+                position=role.position,
+                is_default=role.is_default(),
+                managed=role.managed,
+                dangerous=not antinuke.is_safe_role(_permission_map(role.permissions)),
+                protected=role.id in protected,
+            )
+            for role in member.roles
+        ]
+        strip_ids = set(bot_guard.dangerous_role_ids_to_strip(infos, bot_top_position=bot_top_role.position))
+        if not strip_ids:
+            return []
+        keep = [role for role in member.roles if role.id not in strip_ids]
+        try:
+            await member.edit(roles=keep, reason="不正な Bot の再追加: 危険権限ロールの剥離")
+        except discord.HTTPException:
+            logger.warning("実行者の危険権限ロールを剥離できませんでした user=%s", member.id)
+            return []
+        return sorted(strip_ids)
+
+    async def _send_guard_log(
+        self,
+        guild: discord.Guild,
+        settings: GuildSettings,
+        embed: discord.Embed,
+    ) -> bool:
+        """不正 Bot・Webhook の検知を管理ログへ送る（解除ボタンは付けない）。"""
+        if settings.log_channel_id is None:
+            return False
+        channel = guild.get_channel(settings.log_channel_id)
+        if not isinstance(channel, discord.TextChannel):
+            return False
+        try:
+            await channel.send(embed=embed, allowed_mentions=discord.AllowedMentions.none())
+        except discord.HTTPException:
+            logger.warning("不正 Bot・Webhook 検知のログ送信に失敗しました guild=%s", guild.id)
+            return False
+        return True
+
+    async def _handle_bot_join(self, member: discord.Member) -> None:
+        """`anti_bot_add_enabled` が ON のギルドで、許可外の Bot 追加を段階的に止める。
+
+        実行者がオーナー・管理者・管理者/Mod ロール・除外ロールなら正規の追加として通す。
+        実行者の特定は監査ログの対象 ID 一致だけで行い、特定できなければ Bot だけを止める。
+        """
+        guild = member.guild
+        if self.bot.user is not None and member.id == self.bot.user.id:
+            return
+        settings = await get_settings(self.bot.db, guild.id)
+        if member.id in settings.allowed_bot_id_set:
+            return
+        if not settings.anti_bot_add_enabled:
+            return
+
+        actor = await self._find_bot_add_audit_entry(guild, member.id)
+        actor_id = getattr(actor, "id", None) if actor is not None else None
+        # 自 Bot が追加した Bot は対象外（自分自身を処置しようとしない）。
+        if self.bot.user is not None and actor_id == self.bot.user.id:
+            return
+        actor_member = guild.get_member(actor_id) if actor_id is not None else None
+        actor_permissions = getattr(actor_member, "guild_permissions", None)
+        trusted = bot_guard.is_trusted_actor(
+            actor_id=actor_id,
+            guild_owner_id=getattr(guild, "owner_id", None),
+            has_manage_guild=bool(actor_permissions is not None and actor_permissions.manage_guild),
+            has_administrator=bool(actor_permissions is not None and actor_permissions.administrator),
+            role_ids=[role.id for role in getattr(actor_member, "roles", [])],
+            admin_role_ids=settings.admin_role_set,
+            exempt_role_ids=settings.exempt_role_set,
+        )
+        if trusted:
+            logger.info("正規の Bot 追加として許可しました guild=%s bot=%s actor=%s", guild.id, member.id, actor_id)
+            return
+
+        prior = await bot_guard.count_events(
+            self.bot.db,
+            guild_id=guild.id,
+            kind=bot_guard.KIND_BOT_ADD,
+            target_id=member.id,
+            window_hours=tuning.ANTIBOT_REPEAT_WINDOW_HOURS,
+        )
+        repeat = prior > 0
+        owner_id = getattr(guild, "owner_id", None)
+        performed: list[str] = []
+        failed: list[str] = []
+        dry_run = settings.dry_run
+        if dry_run:
+            action = "dry_run"
+        else:
+            stopped = False
+            if not self._bot_can_act_on(member, guild):
+                failed.append("Bot を停止できませんでした（Bot の階層・権限が不足）")
+            else:
+                if repeat and self._bot_has_permission(guild, "ban_members"):
+                    try:
+                        await member.ban(reason="不正な Bot の再追加", delete_message_days=0)
+                        performed.append("bot_ban")
+                        stopped = True
+                    except discord.HTTPException:
+                        logger.warning("不正な Bot を BAN できませんでした bot=%s", member.id)
+                if not stopped:
+                    try:
+                        await member.kick(reason="許可外の Bot 追加")
+                        performed.append("bot_kick")
+                        stopped = True
+                    except discord.HTTPException:
+                        failed.append("Bot のキックに失敗しました（未処置）")
+            # Bot を止められたときだけ実行者へ処置する（階層不足では推測で処罰しない）。
+            if stopped:
+                if actor_id is None:
+                    failed.append("実行者を特定できませんでした（Bot のみ停止）")
+                elif actor_id == owner_id:
+                    failed.append("実行者はサーバー所有者のため処置していません")
+                elif actor_member is None:
+                    failed.append("実行者のメンバー情報を取得できませんでした（Bot のみ停止）")
+                elif not self._bot_can_act_on(actor_member, guild):
+                    failed.append("実行者を処置できませんでした（Bot の階層が不足）")
+                else:
+                    try:
+                        await actor_member.timeout(
+                            timedelta(minutes=tuning.ANTIBOT_ACTOR_TIMEOUT_MINUTES),
+                            reason="不正な Bot の追加",
+                        )
+                        performed.append("actor_timeout")
+                    except discord.HTTPException:
+                        failed.append("実行者のタイムアウトに失敗しました")
+                    if repeat:
+                        stripped = await self._strip_dangerous_roles(actor_member, guild, settings)
+                        if stripped:
+                            performed.append("role_strip")
+                    if "actor_timeout" in performed:
+                        await self._notify_punishment(
+                            actor_member,
+                            action=moderation.ACTION_TIMEOUT,
+                            rule="不正な Bot の追加",
+                            detail=f"許可外の Bot: {discord.utils.escape_markdown(str(member))}",
+                            duration_text=f"{tuning.ANTIBOT_ACTOR_TIMEOUT_MINUTES}分間",
+                        )
+                        await moderation.record(
+                            self.bot.db,
+                            guild_id=guild.id,
+                            user_id=actor_member.id,
+                            moderator_id=None,
+                            action=moderation.ACTION_TIMEOUT,
+                            reason="不正な Bot の追加（Anti-Bot Add）",
+                            expires_at=moderation.expiry_after(tuning.ANTIBOT_ACTOR_TIMEOUT_MINUTES * 60),
+                        )
+            action = "+".join(performed) if performed else "failed"
+            await bot_guard.record_event(
+                self.bot.db,
+                guild_id=guild.id,
+                kind=bot_guard.KIND_BOT_ADD,
+                target_id=member.id,
+                actor_id=actor_id,
+                channel_id=settings.log_channel_id,
+                detail=action,
+            )
+
+        await detections.record(
+            self.bot.db,
+            guild_id=guild.id,
+            user_id=member.id,
+            rule="antibot:bot_add",
+            heat=0.0,
+            action=action,
+            dry_run=dry_run,
+            channel_id=settings.log_channel_id,
+        )
+        title = "🤖 不正な Bot 追加を検知（お試し監視）" if dry_run else "🤖 不正な Bot 追加を検知"
+        embed = error_embed(title, f"Bot: {member.mention}（{discord.utils.escape_markdown(str(member))}）")
+        field(
+            embed,
+            "実行者",
+            f"<@{actor_id}>" if actor_id is not None else "不明（監査ログから特定できません）",
+            inline=True,
+        )
+        field(embed, "再追加", "あり" if repeat else "なし", inline=True)
+        field(
+            embed,
+            "Bot の停止",
+            "BAN" if "bot_ban" in performed else ("キック" if "bot_kick" in performed else "なし"),
+            inline=True,
+        )
+        field(
+            embed,
+            "動作",
+            (
+                "処罰せずログのみ（本番なら Bot を BAN し、実行者をタイムアウト）"
+                if repeat
+                else "処罰せずログのみ（本番なら Bot をキックし、実行者をタイムアウト）"
+            )
+            if dry_run
+            else _describe_guard_actions(performed),
+            inline=False,
+        )
+        if failed:
+            field(embed, "未実行・失敗", "\n".join(failed), inline=False)
+        await self._send_guard_log(guild, settings, embed)
+
+    async def _delete_webhook(self, message: discord.Message, *, hits: int) -> bool:
+        """許可外 Webhook を削除する（対象ギルドの Webhook かを確認してから消す）。"""
+        guild = message.guild
+        webhook_id = _message_webhook_id(message)
+        if guild is None or webhook_id is None:
+            return False
+        if not self._bot_has_permission(guild, "manage_webhooks"):
+            return False
+        try:
+            webhook = await self.bot.fetch_webhook(webhook_id)
+        except (discord.NotFound, discord.Forbidden, discord.HTTPException):
+            logger.warning("Webhook の取得に失敗しました guild=%s webhook=%s", guild.id, webhook_id)
+            return False
+        if getattr(webhook, "guild_id", None) != guild.id:
+            logger.warning("別ギルドの Webhook は削除しません guild=%s webhook=%s", guild.id, webhook_id)
+            return False
+        try:
+            await webhook.delete(reason=f"荒らし対策: 許可外 Webhook の繰り返し違反（{hits} 回）")
+        except (discord.NotFound, discord.Forbidden, discord.HTTPException):
+            logger.warning("Webhook の削除に失敗しました guild=%s webhook=%s", guild.id, webhook_id)
+            return False
+        return True
+
+    async def _guard_external_message(self, message: discord.Message) -> None:
+        """外部 Bot・Webhook の投稿を、強いシグナル（招待・全体メンション・大量メンション）だけで止める。"""
+        if message.guild is None:
+            return
+        settings = await get_settings(self.bot.db, message.guild.id)
+        if not settings.bot_webhook_guard_enabled:
+            return
+        exempt = settings.bot_guard_exempt_channel_set
+        if exempt:
+            channel_ids = {message.channel.id}
+            parent_id = getattr(message.channel, "parent_id", None)
+            if parent_id is not None:
+                channel_ids.add(int(parent_id))
+            if channel_ids & exempt:
+                return
+        webhook_id = _message_webhook_id(message)
+        is_webhook = webhook_id is not None
+        allowed = (
+            int(webhook_id) in settings.allowed_webhook_id_set
+            if is_webhook
+            else message.author.id in settings.allowed_bot_id_set
+        )
+        if allowed:
+            return
+        signals = bot_guard.strong_signals(
+            message.content or "",
+            mention_count=len(message.mentions) + len(message.role_mentions),
+            everyone=message.mention_everyone,
+            own_invite_codes=await self._own_invite_codes(message.guild),
+        )
+        if not signals:
+            return
+        target_id = int(webhook_id) if webhook_id is not None else message.author.id
+        kind = bot_guard.KIND_WEBHOOK if is_webhook else bot_guard.KIND_BOT_MESSAGE
+        rule = "botguard:" + bot_guard.signal_rule(signals)
+        detail = " / ".join(signal.detail for signal in signals if signal.detail)
+        dry_run = settings.dry_run
+        performed: list[str] = []
+        failed: list[str] = []
+        if dry_run:
+            action = "dry_run"
+        else:
+            prior_hits = await bot_guard.count_events(
+                self.bot.db,
+                guild_id=message.guild.id,
+                kind=kind,
+                target_id=target_id,
+                window_hours=tuning.ANTIBOT_REPEAT_WINDOW_HOURS,
+            )
+            hits = prior_hits + 1
+            me = getattr(message.guild, "me", None)
+            can_delete = False
+            if me is not None:
+                try:
+                    can_delete = bool(message.channel.permissions_for(me).manage_messages)
+                except (AttributeError, TypeError):
+                    can_delete = False
+            if can_delete:
+                try:
+                    await message.delete()
+                    performed.append("delete")
+                except discord.HTTPException:
+                    failed.append("投稿の削除に失敗しました")
+            else:
+                failed.append("投稿を削除できませんでした（メッセージ管理の権限がありません）")
+            if is_webhook and bot_guard.should_delete_webhook(
+                allowed=False,
+                hits=hits,
+                auto_delete_enabled=settings.webhook_auto_delete_enabled,
+                dry_run=dry_run,
+            ):
+                if await self._delete_webhook(message, hits=hits):
+                    performed.append("webhook_delete")
+                else:
+                    failed.append("Webhook の削除に失敗しました")
+            action = "+".join(performed) if performed else "failed"
+            await bot_guard.record_event(
+                self.bot.db,
+                guild_id=message.guild.id,
+                kind=kind,
+                target_id=target_id,
+                actor_id=message.author.id,
+                channel_id=message.channel.id,
+                message_id=message.id,
+                detail=action,
+            )
+
+        await detections.record(
+            self.bot.db,
+            guild_id=message.guild.id,
+            user_id=target_id,
+            rule=rule,
+            heat=0.0,
+            action=action,
+            dry_run=dry_run,
+            channel_id=message.channel.id,
+            message_id=message.id,
+        )
+        title = "🧹 外部 Bot/Webhook の投稿を検知（お試し監視）" if dry_run else "🧹 外部 Bot/Webhook の投稿を検知"
+        source = f"Webhook（`{webhook_id}`）" if is_webhook else f"Bot: {message.author.mention}"
+        embed = warning_embed(title, f"送信元: {source}")
+        field(embed, "検知項目", detail or rule, inline=False)
+        field(
+            embed,
+            "動作",
+            "処罰せずログのみ（本番なら投稿を削除）" if dry_run else _describe_guard_actions(performed),
+            inline=False,
+        )
+        if failed:
+            field(embed, "未実行・失敗", "\n".join(failed), inline=False)
+        await self._send_guard_log(message.guild, settings, embed)
 
     async def _quarantine(self, member: discord.Member, settings: GuildSettings) -> str:
         """隔離ロールを付与する。ロールが無い/消えている場合はタイムアウトで代用し、実際の処置を返す。"""
@@ -820,7 +1323,14 @@ class AntiRaid(commands.Cog):
     # -- アンチスパム -------------------------------------------------------
     @commands.Cog.listener()
     async def on_message(self, message: discord.Message) -> None:
-        if message.guild is None or message.author.bot:
+        if message.guild is None:
+            return
+        # 自 Bot の投稿は何もしない（Bot 自身の通知で再帰しない）。
+        if self.bot.user is not None and message.author.id == self.bot.user.id:
+            return
+        # 外部 Bot・Webhook の投稿は、荒らしの強いシグナルだけを別経路で監視する。
+        if message.author.bot or _message_webhook_id(message) is not None:
+            await self._guard_external_message(message)
             return
         if not isinstance(message.author, discord.Member):
             return
@@ -930,6 +1440,7 @@ class AntiRaid(commands.Cog):
     @commands.Cog.listener()
     async def on_member_join(self, member: discord.Member) -> None:
         if member.bot:
+            await self._handle_bot_join(member)
             return
         settings = await get_settings(self.bot.db, member.guild.id)
         exempt = settings.exempt_role_set
@@ -1234,6 +1745,94 @@ class AntiRaid(commands.Cog):
             return
         await ctx.send(embed=success_embed("ロックダウンを解除しました", f"{restored} 件のチャンネルを復元しました。"))
 
+    # -- /antibot -----------------------------------------------------------
+    @commands.hybrid_command(
+        name="antibot",
+        description="不正な Bot 追加・外部 Bot/Webhook の監視設定を表示し、切り替えます。",
+    )
+    @app_commands.describe(
+        action="操作: status / on / off / webhook_on / webhook_off / autodelete_on / autodelete_off / allowbot など",
+        value="対象（Bot ID・Webhook ID・#チャンネル）",
+    )
+    @commands.guild_only()
+    async def antibot(self, ctx: commands.Context, action: str | None = None, value: str | None = None) -> None:
+        """許可外の Bot 追加と外部 Bot・Webhook の投稿監視を設定する（変更は管理者だけ）。"""
+        await ctx.defer()
+        settings = await get_settings(self.bot.db, ctx.guild.id)
+        mode = (action or "status").strip().lower()
+        if mode == "status":
+            if not member_is_moderator(ctx.author, settings):
+                await ctx.send(
+                    embed=error_embed(
+                        "権限がありません", "この設定の確認には管理者権限、または管理者/Mod ロールが必要です。"
+                    )
+                )
+                return
+            await personal_reply(ctx, embed=_antibot_status_embed(settings))
+            return
+        if not member_has_permission(ctx.author, "administrator"):
+            await ctx.send(
+                embed=error_embed("権限がありません", "この設定の変更は管理者（Administrator）だけが行えます。")
+            )
+            return
+
+        toggles = {
+            "on": ("anti_bot_add_enabled", True),
+            "off": ("anti_bot_add_enabled", False),
+            "webhook_on": ("bot_webhook_guard_enabled", True),
+            "webhook_off": ("bot_webhook_guard_enabled", False),
+            "autodelete_on": ("webhook_auto_delete_enabled", True),
+            "autodelete_off": ("webhook_auto_delete_enabled", False),
+        }
+        list_ops = {
+            "allowbot": ("allowed_bot_ids", True),
+            "unallowbot": ("allowed_bot_ids", False),
+            "allowwebhook": ("allowed_webhook_ids", True),
+            "unallowwebhook": ("allowed_webhook_ids", False),
+            "exempt": ("bot_guard_exempt_channel_ids", True),
+            "unexempt": ("bot_guard_exempt_channel_ids", False),
+        }
+        if mode in toggles:
+            key, enabled = toggles[mode]
+            await update_settings(self.bot.db, ctx.guild.id, **{key: enabled})
+            await ctx.send(
+                embed=success_embed(
+                    "設定を変更しました",
+                    f"`{_ANTIBOT_TOGGLE_LABELS[key]}` を **{'ON' if enabled else 'OFF'}** にしました。",
+                )
+            )
+            return
+        if mode in list_ops:
+            key, add = list_ops[mode]
+            target = _parse_snowflake(value)
+            if target is None:
+                await ctx.send(
+                    embed=error_embed(
+                        "使い方",
+                        f"`/antibot {mode} <ID>` の形で指定してください（`#チャンネル` のメンションも可）。",
+                    )
+                )
+                return
+            current = list(getattr(settings, key))
+            if add and target not in current:
+                current.append(target)
+            elif not add and target in current:
+                current.remove(target)
+            else:
+                await ctx.send(embed=info_embed("変更はありません", "すでに同じ状態です。"))
+                return
+            await update_settings(self.bot.db, ctx.guild.id, **{key: current})
+            label = _ANTIBOT_LIST_LABELS[key]
+            target_text = f"<#{target}>（`{target}`）" if key == "bot_guard_exempt_channel_ids" else f"`{target}`"
+            message = (
+                f"`{label}` に {target_text} を追加しました。"
+                if add
+                else f"`{label}` から {target_text} を削除しました。"
+            )
+            await ctx.send(embed=success_embed("設定を変更しました", message))
+            return
+        await ctx.send(embed=error_embed("使い方", _ANTIBOT_USAGE))
+
     # -- /antiraid status ---------------------------------------------------
     @commands.hybrid_group(name="antiraid", description="荒らし対策の状態を確認します。", invoke_without_command=True)
     @commands.guild_only()
@@ -1266,6 +1865,8 @@ class AntiRaid(commands.Cog):
         )
         active = await lockdown.get_active(self.bot.db, ctx.guild.id)
         field(embed, "緊急ロックダウン", "有効" if active is not None else "なし", inline=True)
+        field(embed, "不正なBot追加", "ON" if settings.anti_bot_add_enabled else "OFF", inline=True)
+        field(embed, "外部Bot/Webhook", "ON" if settings.bot_webhook_guard_enabled else "OFF", inline=True)
         if recent:
             lines = [
                 f"• {discord.utils.format_dt(datetime.fromisoformat(item.created_at), 'R')} "

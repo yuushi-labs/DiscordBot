@@ -67,6 +67,17 @@ JOIN_MIN_ACCOUNT_AGE_DAYS: Final[int] = 3
 JOIN_REQUIRE_AVATAR: Final[bool] = True
 SUSPICIOUS_NAME_PATTERNS: Final[tuple[str, ...]] = ("discord.gg/", "discord.com/invite", "http://", "https://")
 
+# --- 不正 Bot 追加・外部 Bot/Webhook 監視 ------------------------------------
+# Bot 追加の監査ログは反映が少し遅れるため、少し待ってから対象 ID の一致を確認する。
+ANTIBOT_AUDIT_DELAY_SECONDS: Final[float] = 1.0
+ANTIBOT_AUDIT_ATTEMPTS: Final[int] = 3
+# この秒数より古い監査ログは「今回の追加」とみなさない（起動直後の過去分を拾わない）。
+ANTIBOT_AUDIT_MAX_AGE_SECONDS: Final[int] = 120
+# 未許可の Bot 追加を行った実行者へ付けるタイムアウトの長さ。
+ANTIBOT_ACTOR_TIMEOUT_MINUTES: Final[int] = 60
+# 同じ Bot の再追加・同じ Webhook の繰り返し違反を数える期間。
+ANTIBOT_REPEAT_WINDOW_HOURS: Final[int] = 24
+
 # --- アンチ Nuke ------------------------------------------------------------
 ANTINUKE_WINDOW_SECONDS: Final[int] = 10
 ANTINUKE_CHANNEL_DELETE_THRESHOLD: Final[int] = 3

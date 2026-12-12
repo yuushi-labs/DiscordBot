@@ -43,6 +43,7 @@ EXPECTED_TABLES = {
     "sticky_config",
     "sticky_messages",
     "backup_config",
+    "bot_guard_events",
 }
 
 

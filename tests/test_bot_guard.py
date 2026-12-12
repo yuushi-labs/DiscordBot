@@ -1,0 +1,583 @@
+"""不正な Bot 追加・外部 Bot/Webhook 監視（`bot_guard`）の設定・判定・Cog 連携テスト。"""
+
+from __future__ import annotations
+
+import types
+from datetime import UTC, datetime, timedelta
+from unittest.mock import AsyncMock
+
+import discord
+import pytest
+
+from services import bot_guard, detections, guild_settings, tuning
+
+GUILD = 99
+BOT_ID = 200000000000000001
+ACTOR = 300000000000000001
+OWNER = 300000000000000009
+LOG_CHANNEL = 555
+EXEMPT_ROLE = 777
+
+
+# --- 偽の Discord オブジェクト（Discord へは接続しない） --------------------
+
+
+class FakeRole:
+    def __init__(
+        self,
+        role_id: int = 1,
+        *,
+        position: int = 1,
+        permissions: discord.Permissions | None = None,
+        default: bool = False,
+        managed: bool = False,
+    ) -> None:
+        self.id = role_id
+        self.position = position
+        self.permissions = permissions or discord.Permissions.none()
+        self.managed = managed
+        self._default = default
+
+    def is_default(self) -> bool:
+        return self._default
+
+
+class FakeMember:
+    def __init__(
+        self,
+        *,
+        member_id: int,
+        guild: FakeGuild,
+        bot: bool = False,
+        top_position: int = 1,
+        guild_permissions: discord.Permissions | None = None,
+        roles: list[FakeRole] | None = None,
+    ) -> None:
+        self.id = member_id
+        self.bot = bot
+        self.guild = guild
+        self.top_role = FakeRole(position=top_position)
+        self.roles = roles or []
+        self.guild_permissions = guild_permissions or discord.Permissions.none()
+        self.name = f"user{member_id}"
+        self.mention = f"<@{member_id}>"
+        self.kicked = False
+        self.banned = False
+        self.timeouts: list[object] = []
+        self.role_edits: list[list[FakeRole]] = []
+        self.dms: list[discord.Embed] = []
+
+    def __str__(self) -> str:
+        return f"{self.name}#0001"
+
+    async def kick(self, *, reason: str | None = None) -> None:
+        self.kicked = True
+
+    async def ban(self, *, reason: str | None = None, delete_message_days: int = 0) -> None:
+        self.banned = True
+
+    async def timeout(self, duration: object, *, reason: str | None = None) -> None:
+        self.timeouts.append(duration)
+
+    async def edit(self, *, roles: list[FakeRole], reason: str | None = None) -> None:
+        self.role_edits.append(list(roles))
+
+    async def send(self, *, embed: discord.Embed, allowed_mentions: object = None) -> None:
+        self.dms.append(embed)
+
+
+class FakeChannel:
+    def __init__(self, channel_id: int = 11) -> None:
+        self.id = channel_id
+        self.parent_id = None
+        self.mention = f"<#{channel_id}>"
+
+    def permissions_for(self, member: object) -> discord.Permissions:
+        return discord.Permissions(manage_messages=True, manage_webhooks=True)
+
+
+class FakeAuditIterator:
+    def __init__(self, entries: list[types.SimpleNamespace]) -> None:
+        self._iterator = iter(entries)
+
+    def __aiter__(self) -> FakeAuditIterator:
+        return self
+
+    async def __anext__(self) -> types.SimpleNamespace:
+        try:
+            return next(self._iterator)
+        except StopIteration as exc:
+            raise StopAsyncIteration from exc
+
+
+class FakeGuild:
+    def __init__(self, *, owner_id: int = OWNER) -> None:
+        self.id = GUILD
+        self.name = "永山テストサーバー"
+        self.owner_id = owner_id
+        self.vanity_url_code = None
+        self.entries: list[types.SimpleNamespace] = []
+        self.members: dict[int, FakeMember] = {}
+        self.me = FakeMember(
+            member_id=999,
+            guild=self,
+            bot=True,
+            top_position=10,
+            guild_permissions=discord.Permissions(administrator=True),
+        )
+
+    def get_member(self, member_id: int) -> FakeMember | None:
+        return self.members.get(member_id)
+
+    def get_channel(self, channel_id: int) -> FakeChannel | None:
+        return FakeChannel() if channel_id == LOG_CHANNEL else None
+
+    def audit_logs(self, *, limit: int = 10, action: object = None) -> FakeAuditIterator:
+        return FakeAuditIterator(self.entries)
+
+    async def invites(self) -> list[object]:
+        return []
+
+
+class FakeWebhook:
+    def __init__(self, *, guild_id: int, webhook_id: int) -> None:
+        self.guild_id = guild_id
+        self.id = webhook_id
+        self.deleted = False
+
+    async def delete(self, *, reason: str | None = None) -> None:
+        self.deleted = True
+
+
+def _entry(*, user: object, target_id: int, age_seconds: int = 5) -> types.SimpleNamespace:
+    return types.SimpleNamespace(
+        action=discord.AuditLogAction.bot_add,
+        user=user,
+        target=types.SimpleNamespace(id=target_id),
+        created_at=datetime.now(UTC) - timedelta(seconds=age_seconds),
+    )
+
+
+def _message(
+    guild: FakeGuild,
+    *,
+    author: FakeMember,
+    content: str = "",
+    webhook_id: int | None = None,
+    everyone: bool = False,
+) -> object:
+    message = types.SimpleNamespace(
+        id=500,
+        guild=guild,
+        author=author,
+        content=content,
+        webhook_id=webhook_id,
+        channel=FakeChannel(),
+        mentions=[],
+        role_mentions=[],
+        mention_everyone=everyone,
+        deleted=False,
+    )
+
+    async def delete() -> None:
+        message.deleted = True
+
+    message.delete = delete
+    return message
+
+
+async def _enable(db, **fields) -> None:
+    base = {"anti_bot_add_enabled": True, "dry_run": False, "log_channel_id": LOG_CHANNEL}
+    base.update(fields)
+    await guild_settings.update_settings(db, GUILD, **base)
+
+
+def _capture_logs(cog) -> list[discord.Embed]:
+    logs: list[discord.Embed] = []
+
+    async def capture(guild: object, settings: object, embed: discord.Embed) -> bool:
+        logs.append(embed)
+        return True
+
+    cog._send_guard_log = capture
+    return logs
+
+
+# --- 正規の Bot 追加は止めない（①） ------------------------------------------
+
+
+async def test_owner_admin_and_exempt_role_bot_adds_are_allowed(bot, db, monkeypatch):
+    monkeypatch.setattr(tuning, "ANTIBOT_AUDIT_DELAY_SECONDS", 0)
+    await _enable(db, exempt_role_ids=[EXEMPT_ROLE])
+    cog = bot.get_cog("AntiRaid")
+    logs = _capture_logs(cog)
+
+    guild = FakeGuild()
+    owner = FakeMember(member_id=OWNER, guild=guild)
+    admin = FakeMember(member_id=ACTOR, guild=guild, guild_permissions=discord.Permissions(administrator=True))
+    exempt = FakeMember(member_id=ACTOR + 1, guild=guild, roles=[FakeRole(EXEMPT_ROLE)])
+    guild.members = {OWNER: owner, ACTOR: admin, ACTOR + 1: exempt}
+
+    for index, actor in enumerate((owner, admin, exempt)):
+        new_bot = FakeMember(member_id=BOT_ID + index, guild=guild, bot=True)
+        guild.entries = [_entry(user=actor, target_id=new_bot.id)]
+        await cog.on_member_join(new_bot)
+        assert new_bot.kicked is False and new_bot.banned is False
+        assert actor.timeouts == []
+
+    assert logs == []
+    assert await detections.recent(db, guild_id=GUILD) == []
+
+
+async def test_allowed_bot_and_disabled_feature_are_ignored(bot, db, monkeypatch):
+    monkeypatch.setattr(tuning, "ANTIBOT_AUDIT_DELAY_SECONDS", 0)
+    cog = bot.get_cog("AntiRaid")
+    _capture_logs(cog)
+
+    # 既定（OFF）では何も起きない。
+    guild = FakeGuild()
+    actor = FakeMember(member_id=ACTOR, guild=guild)
+    guild.members = {ACTOR: actor}
+    new_bot = FakeMember(member_id=BOT_ID, guild=guild, bot=True)
+    guild.entries = [_entry(user=actor, target_id=BOT_ID)]
+    await cog.on_member_join(new_bot)
+    assert new_bot.kicked is False
+
+    # ON でも許可リスト入りの Bot は通す。
+    await _enable(db, allowed_bot_ids=[BOT_ID])
+    await cog.on_member_join(new_bot)
+    assert new_bot.kicked is False
+    assert actor.timeouts == []
+
+
+# --- 許可外の Bot 追加は Bot を止めて実行者を処置する（②） --------------------
+
+
+async def test_unauthorized_bot_add_kicks_bot_and_times_out_actor(bot, db, monkeypatch):
+    monkeypatch.setattr(tuning, "ANTIBOT_AUDIT_DELAY_SECONDS", 0)
+    await _enable(db)
+    cog = bot.get_cog("AntiRaid")
+    logs = _capture_logs(cog)
+
+    guild = FakeGuild()
+    actor = FakeMember(member_id=ACTOR, guild=guild)
+    guild.members = {ACTOR: actor}
+    new_bot = FakeMember(member_id=BOT_ID, guild=guild, bot=True)
+    guild.entries = [_entry(user=actor, target_id=BOT_ID)]
+
+    await cog.on_member_join(new_bot)
+
+    assert new_bot.kicked is True
+    assert new_bot.banned is False
+    assert len(actor.timeouts) == 1
+    assert actor.dms, "実行者へ処罰内容の DM を送る"
+    assert logs and "不正な Bot 追加" in logs[0].title
+    rows = await detections.recent(db, guild_id=GUILD)
+    assert rows and rows[0].rule == "antibot:bot_add"
+    assert "bot_kick" in rows[0].action and "actor_timeout" in rows[0].action
+
+
+async def test_unauthorized_bot_add_without_audit_actor_stops_bot_only(bot, db, monkeypatch):
+    monkeypatch.setattr(tuning, "ANTIBOT_AUDIT_DELAY_SECONDS", 0)
+    await _enable(db)
+    cog = bot.get_cog("AntiRaid")
+    logs = _capture_logs(cog)
+
+    guild = FakeGuild()
+    actor = FakeMember(member_id=ACTOR, guild=guild)
+    guild.members = {ACTOR: actor}
+    new_bot = FakeMember(member_id=BOT_ID, guild=guild, bot=True)
+    guild.entries = []  # 監査ログから実行者を特定できない
+
+    await cog.on_member_join(new_bot)
+
+    assert new_bot.kicked is True
+    assert actor.timeouts == []  # 推測で誰かを処罰しない
+    assert actor.dms == []
+    assert logs and "不明" in str(logs[0].to_dict())
+
+
+async def test_unauthorized_bot_readd_bans_bot_and_strips_only_dangerous_roles(bot, db, monkeypatch):
+    monkeypatch.setattr(tuning, "ANTIBOT_AUDIT_DELAY_SECONDS", 0)
+    await _enable(db)
+    cog = bot.get_cog("AntiRaid")
+    _capture_logs(cog)
+
+    guild = FakeGuild()
+    dangerous = FakeRole(11, position=2, permissions=discord.Permissions(kick_members=True))
+    managed = FakeRole(14, position=1, permissions=discord.Permissions(manage_roles=True), managed=True)
+    harmless = FakeRole(12, position=1)
+    above_bot = FakeRole(13, position=20, permissions=discord.Permissions(ban_members=True))
+    actor = FakeMember(member_id=ACTOR, guild=guild, roles=[dangerous, managed, harmless, above_bot])
+    guild.members = {ACTOR: actor}
+    new_bot = FakeMember(member_id=BOT_ID, guild=guild, bot=True)
+    guild.entries = [_entry(user=actor, target_id=BOT_ID)]
+
+    # 1 回目はキック、同じ Bot の再追加は BAN。
+    await cog.on_member_join(new_bot)
+    assert new_bot.kicked is True
+    second = FakeMember(member_id=BOT_ID, guild=guild, bot=True)
+    await cog.on_member_join(second)
+
+    assert second.banned is True
+    assert len(actor.role_edits) == 1
+    kept = {role.id for role in actor.role_edits[0]}
+    assert 11 not in kept  # 危険権限かつ Bot より下位 → 剥離
+    assert {12, 13, 14} <= kept  # 危険権限なし・Bot より上位・外部連携は残す
+
+
+async def test_dry_run_only_logs_without_kicking(bot, db, monkeypatch):
+    monkeypatch.setattr(tuning, "ANTIBOT_AUDIT_DELAY_SECONDS", 0)
+    await _enable(db, dry_run=True)
+    cog = bot.get_cog("AntiRaid")
+    logs = _capture_logs(cog)
+
+    guild = FakeGuild()
+    actor = FakeMember(member_id=ACTOR, guild=guild)
+    guild.members = {ACTOR: actor}
+    new_bot = FakeMember(member_id=BOT_ID, guild=guild, bot=True)
+    guild.entries = [_entry(user=actor, target_id=BOT_ID)]
+
+    await cog.on_member_join(new_bot)
+
+    assert new_bot.kicked is False
+    assert actor.timeouts == []
+    assert logs and "お試し監視" in logs[0].title
+    rows = await detections.recent(db, guild_id=GUILD)
+    assert rows and rows[0].action == "dry_run" and rows[0].dry_run is True
+
+
+# --- 外部 Bot・Webhook の投稿監視（③） --------------------------------------
+
+
+async def test_allowed_webhook_and_normal_bot_message_are_kept(bot, db):
+    await _enable(db, bot_webhook_guard_enabled=True, allowed_webhook_ids=[900])
+    cog = bot.get_cog("AntiRaid")
+    _capture_logs(cog)
+    guild = FakeGuild()
+    webhook_author = FakeMember(member_id=901, guild=guild, bot=True)
+    bot_author = FakeMember(member_id=BOT_ID, guild=guild, bot=True)
+
+    allowed = _message(guild, author=webhook_author, content="discord.gg/other", webhook_id=900)
+    await cog.on_message(allowed)
+    assert allowed.deleted is False
+
+    # 許可リスト外の Webhook でも、強いシグナルが無い投稿は消さない。
+    quiet = _message(guild, author=webhook_author, content="GitHub: 1 new commit", webhook_id=901)
+    await cog.on_message(quiet)
+    assert quiet.deleted is False
+
+    allowed_bot = _message(guild, author=bot_author, content="discord.gg/other")
+    await guild_settings.update_settings(db, GUILD, allowed_bot_ids=[BOT_ID])
+    await cog.on_message(allowed_bot)
+    assert allowed_bot.deleted is False
+
+
+async def test_disallowed_webhook_invite_and_everyone_are_deleted(bot, db):
+    await _enable(db, bot_webhook_guard_enabled=True)
+    cog = bot.get_cog("AntiRaid")
+    logs = _capture_logs(cog)
+    guild = FakeGuild()
+    author = FakeMember(member_id=901, guild=guild, bot=True)
+
+    invite = _message(guild, author=author, content="discord.gg/evil", webhook_id=901)
+    await cog.on_message(invite)
+    assert invite.deleted is True
+
+    everyone = _message(guild, author=author, content="緊急のお知らせ", webhook_id=901, everyone=True)
+    await cog.on_message(everyone)
+    assert everyone.deleted is True
+
+    assert len(logs) == 2
+    rows = await detections.recent(db, guild_id=GUILD)
+    assert {row.rule for row in rows} == {"botguard:invite", "botguard:everyone"}
+
+
+async def test_webhook_is_deleted_only_after_repeat_violation(bot, db):
+    await _enable(db, bot_webhook_guard_enabled=True, webhook_auto_delete_enabled=True)
+    cog = bot.get_cog("AntiRaid")
+    _capture_logs(cog)
+    guild = FakeGuild()
+    author = FakeMember(member_id=901, guild=guild, bot=True)
+    webhook = FakeWebhook(guild_id=GUILD, webhook_id=901)
+    bot.fetch_webhook = AsyncMock(return_value=webhook)
+
+    first = _message(guild, author=author, content="discord.gg/evil", webhook_id=901)
+    await cog.on_message(first)
+    assert first.deleted is True
+    assert webhook.deleted is False  # 1 回目は投稿の削除だけ
+
+    second = _message(guild, author=author, content="discord.gg/evil", webhook_id=901)
+    await cog.on_message(second)
+    assert second.deleted is True
+    assert webhook.deleted is True
+
+
+async def test_webhook_auto_delete_is_off_by_default(bot, db):
+    await _enable(db, bot_webhook_guard_enabled=True)
+    cog = bot.get_cog("AntiRaid")
+    _capture_logs(cog)
+    guild = FakeGuild()
+    author = FakeMember(member_id=901, guild=guild, bot=True)
+    webhook = FakeWebhook(guild_id=GUILD, webhook_id=901)
+    bot.fetch_webhook = AsyncMock(return_value=webhook)
+
+    for _ in range(2):
+        await cog.on_message(_message(guild, author=author, content="discord.gg/evil", webhook_id=901))
+
+    assert webhook.deleted is False
+
+
+async def test_exempt_channel_and_dry_run_keep_messages(bot, db):
+    await _enable(db, bot_webhook_guard_enabled=True, bot_guard_exempt_channel_ids=[11], dry_run=True)
+    cog = bot.get_cog("AntiRaid")
+    _capture_logs(cog)
+    guild = FakeGuild()
+    author = FakeMember(member_id=901, guild=guild, bot=True)
+
+    exempt = _message(guild, author=author, content="discord.gg/evil", webhook_id=901)
+    await cog.on_message(exempt)
+    assert exempt.deleted is False
+
+    await guild_settings.update_settings(db, GUILD, bot_guard_exempt_channel_ids=[])
+    dry = _message(guild, author=author, content="discord.gg/evil", webhook_id=901)
+    await cog.on_message(dry)
+    assert dry.deleted is False
+    rows = await detections.recent(db, guild_id=GUILD)
+    assert rows and rows[0].action == "dry_run"
+
+
+# --- 設定・純粋関数 ---------------------------------------------------------
+
+
+async def test_settings_default_off_and_store_lists(db):
+    settings = await guild_settings.get_settings(db, GUILD)
+    assert settings.anti_bot_add_enabled is False
+    assert settings.bot_webhook_guard_enabled is False
+    assert settings.webhook_auto_delete_enabled is False
+    assert settings.allowed_bot_ids == []
+    assert settings.allowed_webhook_ids == []
+    assert settings.bot_guard_exempt_channel_ids == []
+
+    saved = await guild_settings.update_settings(
+        db,
+        GUILD,
+        anti_bot_add_enabled=True,
+        allowed_bot_ids=[BOT_ID],
+        bot_guard_exempt_channel_ids=[11, 12],
+    )
+    assert saved.anti_bot_add_enabled is True
+    assert saved.allowed_bot_id_set == {BOT_ID}
+    assert saved.bot_guard_exempt_channel_set == {11, 12}
+
+    with pytest.raises(ValueError):
+        await guild_settings.update_settings(db, GUILD, allowed_bot_ids="1234")
+
+
+def test_trusted_actor_requires_a_known_actor():
+    assert (
+        bot_guard.is_trusted_actor(
+            actor_id=None,
+            guild_owner_id=OWNER,
+            has_manage_guild=True,
+            has_administrator=True,
+            role_ids=[],
+            admin_role_ids=[],
+            exempt_role_ids=[],
+        )
+        is False
+    )
+    assert (
+        bot_guard.is_trusted_actor(
+            actor_id=ACTOR,
+            guild_owner_id=OWNER,
+            has_manage_guild=True,
+            has_administrator=False,
+            role_ids=[],
+            admin_role_ids=[],
+            exempt_role_ids=[],
+        )
+        is True
+    )
+    assert (
+        bot_guard.is_trusted_actor(
+            actor_id=ACTOR,
+            guild_owner_id=OWNER,
+            has_manage_guild=False,
+            has_administrator=False,
+            role_ids=[EXEMPT_ROLE],
+            admin_role_ids=[],
+            exempt_role_ids=[EXEMPT_ROLE],
+        )
+        is True
+    )
+    assert (
+        bot_guard.is_trusted_actor(
+            actor_id=ACTOR,
+            guild_owner_id=OWNER,
+            has_manage_guild=False,
+            has_administrator=False,
+            role_ids=[1],
+            admin_role_ids=[2],
+            exempt_role_ids=[3],
+        )
+        is False
+    )
+
+
+def test_strong_signals_ignore_plain_messages_and_links():
+    assert bot_guard.strong_signals("GitHub: 1 new commit") == []
+    assert bot_guard.strong_signals("https://example.com") == []
+    kinds = {signal.kind for signal in bot_guard.strong_signals("discord.gg/other")}
+    assert kinds == {"invite"}
+    kinds = {signal.kind for signal in bot_guard.strong_signals("hello", everyone=True)}
+    assert kinds == {"everyone"}
+    kinds = {signal.kind for signal in bot_guard.strong_signals("", own_invite_codes=set())}
+    assert kinds == set()
+
+
+def test_role_strip_never_touches_protected_or_default_roles():
+    roles = [
+        bot_guard.RoleInfo(role_id=1, position=1, is_default=True, dangerous=True),
+        bot_guard.RoleInfo(role_id=2, position=1, dangerous=True, protected=True),
+        bot_guard.RoleInfo(role_id=3, position=1, dangerous=True),
+        bot_guard.RoleInfo(role_id=4, position=10, dangerous=True),
+        bot_guard.RoleInfo(role_id=5, position=1, dangerous=False),
+    ]
+    assert bot_guard.dangerous_role_ids_to_strip(roles, bot_top_position=10) == [3]
+    assert bot_guard.dangerous_role_ids_to_strip(roles, bot_top_position=1) == []
+
+
+def test_webhook_delete_needs_all_three_conditions():
+    assert bot_guard.should_delete_webhook(allowed=False, hits=2, auto_delete_enabled=True, dry_run=False) is True
+    assert bot_guard.should_delete_webhook(allowed=True, hits=5, auto_delete_enabled=True, dry_run=False) is False
+    assert bot_guard.should_delete_webhook(allowed=False, hits=1, auto_delete_enabled=True, dry_run=False) is False
+    assert bot_guard.should_delete_webhook(allowed=False, hits=5, auto_delete_enabled=False, dry_run=False) is False
+    assert bot_guard.should_delete_webhook(allowed=False, hits=5, auto_delete_enabled=True, dry_run=True) is False
+
+
+async def test_count_events_skips_dry_run_rows(db):
+    await bot_guard.record_event(db, guild_id=GUILD, kind=bot_guard.KIND_WEBHOOK, target_id=901, dry_run=True)
+    await bot_guard.record_event(db, guild_id=GUILD, kind=bot_guard.KIND_WEBHOOK, target_id=901, dry_run=False)
+    assert (
+        await bot_guard.count_events(db, guild_id=GUILD, kind=bot_guard.KIND_WEBHOOK, target_id=901, window_hours=1)
+        == 1
+    )
+    assert (
+        await bot_guard.count_events(db, guild_id=GUILD, kind=bot_guard.KIND_WEBHOOK, target_id=902, window_hours=1)
+        == 0
+    )
+
+
+def test_antibot_id_parser_and_status_embed():
+    from cogs.antiraid import _antibot_status_embed, _parse_snowflake
+
+    assert _parse_snowflake("<#123456789012345678>") == 123456789012345678
+    assert _parse_snowflake("<@&123456789012345678>") == 123456789012345678
+    assert _parse_snowflake(" abc ") is None
+    assert _parse_snowflake(None) is None
+    assert _parse_snowflake("0") is None
+
+    text = str(_antibot_status_embed(guild_settings.GuildSettings(guild_id=GUILD)).to_dict())
+    assert "OFF（既定）" in text
+    assert "antibot" in text
