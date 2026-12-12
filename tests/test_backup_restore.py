@@ -22,6 +22,7 @@ import discord
 import pytest
 
 from cogs import backup as backup_cog
+from cogs.ui import snapshot_payload
 from services import backup as backup_service
 from services import logging as audit_service
 from services import view_state
@@ -329,6 +330,43 @@ class FakeGuild:
         return self._add(name, discord.ChannelType.media if media else discord.ChannelType.forum)
 
 
+async def _new_backup_id(db, payload: dict[str, object] | None = None) -> int:
+    """実行テスト用に、リンクを保存できる実在のバックアップを作る。"""
+    snapshot = await backup_service.create_snapshot(
+        db,
+        guild_id=GUILD,
+        payload=payload or _payload(GUILD, roles=[_role(GUILD, "@everyone", position=0)], channels=[]),
+    )
+    return snapshot.id
+
+
+@pytest.fixture
+async def backup_id(db) -> int:
+    """実行テスト用に、リンクを保存できる実在のバックアップ ID を用意する。"""
+    return await _new_backup_id(db)
+
+
+def _restore_state_payload(guild: FakeGuild, snapshot: object, **overrides: object) -> dict[str, object]:
+    """`/backup restore` が保存する確認状態（プランの指紋つき）。"""
+    current = snapshot_payload(guild)
+    preview = backup_cog.build_restore_preview(
+        guild,
+        snapshot,
+        SimpleNamespace(id=OWNER, top_role=SimpleNamespace(position=0)),
+        current_payload=current,
+    )
+    payload: dict[str, object] = {
+        "backup_id": snapshot.id,
+        "guild_id": GUILD,
+        "owner_id": OWNER,
+        "expires_at": (datetime.now(UTC) + timedelta(minutes=5)).isoformat(),
+        "plan_digest": backup_service.plan_digest(preview.plan, current),
+        "ephemeral": True,
+    }
+    payload.update(overrides)
+    return payload
+
+
 def _preview(
     guild: FakeGuild,
     backup_payload: dict[str, object],
@@ -496,7 +534,7 @@ async def test_restore_links_roundtrip_and_are_removed_with_the_backup(db):
 # --------------------------------------------------------------------------- #
 # 実行（作成・更新・上書き・位置）
 # --------------------------------------------------------------------------- #
-async def test_execute_creates_missing_updates_existing_and_keeps_everything(db):
+async def test_execute_creates_missing_updates_existing_and_keeps_everything(db, backup_id):
     guild = FakeGuild()
     role = guild.add_role(9, "Member", position=1, permissions=1024)
     channel = guild.add_channel(21, "general", topic="ルール")
@@ -513,7 +551,7 @@ async def test_execute_creates_missing_updates_existing_and_keeps_everything(db)
         ],
     )
     preview = _preview(guild, payload)
-    outcome = await backup_cog.apply_restore_plan(db, guild, preview.plan, backup_id=BACKUP_ID)
+    outcome = await backup_cog.apply_restore_plan(db, guild, preview.plan, backup_id=backup_id)
 
     assert outcome.failed == 0, outcome.failures
     assert outcome.created == 2  # ロール 11・チャンネル 23
@@ -523,14 +561,14 @@ async def test_execute_creates_missing_updates_existing_and_keeps_everything(db)
     # 既存のオブジェクトは削除されず、そのまま残る。
     assert role in guild.roles and channel in guild.channels
     # 作成した項目はリンクとして記録され、次のプレビューでは「既存」になる。
-    links = await backup_service.get_restore_links(db, GUILD, BACKUP_ID)
+    links = await backup_service.get_restore_links(db, GUILD, backup_id)
     assert {kind for kind, _ in links} == {"role", "channel"}
     assert ("role", 11) in links and ("channel", 23) in links
     again = _preview(guild, payload, links=links)
     assert again.creates == []
 
 
-async def test_execute_skips_everyone_escalation_and_strips_dangerous_permissions(db):
+async def test_execute_skips_everyone_escalation_and_strips_dangerous_permissions(db, backup_id):
     guild = FakeGuild()
     guild.add_channel(21, "general")
     payload = _payload(
@@ -548,7 +586,7 @@ async def test_execute_skips_everyone_escalation_and_strips_dangerous_permission
         ],
     )
     preview = _preview(guild, payload)
-    outcome = await backup_cog.apply_restore_plan(db, guild, preview.plan, backup_id=BACKUP_ID)
+    outcome = await backup_cog.apply_restore_plan(db, guild, preview.plan, backup_id=backup_id)
 
     assert outcome.failed == 0
     # @everyone は権限を強めない（administrator を付与しない）。
@@ -564,7 +602,7 @@ async def test_execute_skips_everyone_escalation_and_strips_dangerous_permission
     assert not allow.manage_roles
 
 
-async def test_execute_reports_partial_failure_and_rerun_finishes_without_duplicates(db):
+async def test_execute_reports_partial_failure_and_rerun_finishes_without_duplicates(db, backup_id):
     guild = FakeGuild()
     guild.add_role(9, "Member", position=1)
     forbidden = discord.Forbidden(SimpleNamespace(status=403, reason="Forbidden"), "no")
@@ -576,31 +614,31 @@ async def test_execute_reports_partial_failure_and_rerun_finishes_without_duplic
     )
 
     first = _preview(guild, payload)
-    outcome = await backup_cog.apply_restore_plan(db, guild, first.plan, backup_id=BACKUP_ID)
+    outcome = await backup_cog.apply_restore_plan(db, guild, first.plan, backup_id=backup_id)
     assert outcome.failed == 1
     assert "お知らせ" in outcome.failures[0]
     assert "権限が足りません" in outcome.failures[0]
     # 失敗しても他の項目は続行し、成功した分はリンクに残る。
     assert outcome.created == 1
-    links = await backup_service.get_restore_links(db, GUILD, BACKUP_ID)
+    links = await backup_service.get_restore_links(db, GUILD, backup_id)
     assert ("role", 11) in links
 
     # 再実行では作成済みのロールを作り直さず、失敗したチャンネルだけを作る。
     guild.fail.clear()
     second = _preview(guild, payload, links=links)
-    retry = await backup_cog.apply_restore_plan(db, guild, second.plan, backup_id=BACKUP_ID)
+    retry = await backup_cog.apply_restore_plan(db, guild, second.plan, backup_id=backup_id)
     assert retry.failed == 0
     assert retry.created == 1
     assert [item.name for item in guild.roles].count("新ロール") == 1
     assert [item.name for item in guild.channels].count("お知らせ") == 1
 
     # 3 回目のプレビューは差分なし（同じバックアップを何度実行しても増えない）。
-    links = await backup_service.get_restore_links(db, GUILD, BACKUP_ID)
+    links = await backup_service.get_restore_links(db, GUILD, backup_id)
     third = _preview(guild, payload, links=links)
     assert third.plan is not None and third.plan.is_empty
 
 
-async def test_execute_applies_positions_after_creating_roles_and_channels(db):
+async def test_execute_applies_positions_after_creating_roles_and_channels(db, backup_id):
     guild = FakeGuild()
     for index in range(4):  # 位置 3 まで置けるだけのチャンネルを用意する
         guild.add_channel(700 + index, f"既存{index}", position=index)
@@ -610,7 +648,7 @@ async def test_execute_applies_positions_after_creating_roles_and_channels(db):
         channels=[_channel(23, "上のお知らせ", position=3)],
     )
     preview = _preview(guild, payload)
-    outcome = await backup_cog.apply_restore_plan(db, guild, preview.plan, backup_id=BACKUP_ID)
+    outcome = await backup_cog.apply_restore_plan(db, guild, preview.plan, backup_id=backup_id)
     assert outcome.failed == 0
     created_role = next(item for item in guild.roles if item.name == "上に置く")
     created_channel = next(item for item in guild.channels if item.name == "上のお知らせ")
@@ -618,7 +656,7 @@ async def test_execute_applies_positions_after_creating_roles_and_channels(db):
     assert created_channel.position == 3
 
 
-async def test_new_category_and_its_children_are_linked_in_one_run(db):
+async def test_new_category_and_its_children_are_linked_in_one_run(db, backup_id):
     """今回の実行で作ったカテゴリの中に、同じ実行で作るチャンネルを入れる（Qodo 指摘）。"""
     guild = FakeGuild()
     payload = _payload(
@@ -630,15 +668,15 @@ async def test_new_category_and_its_children_are_linked_in_one_run(db):
         ],
     )
     preview = _preview(guild, payload)
-    outcome = await backup_cog.apply_restore_plan(db, guild, preview.plan, backup_id=BACKUP_ID)
+    outcome = await backup_cog.apply_restore_plan(db, guild, preview.plan, backup_id=backup_id)
     assert outcome.failed == 0, outcome.failures
     category = next(item for item in guild.channels if item.type == discord.ChannelType.category)
     child = next(item for item in guild.channels if item.name == "general")
     assert child.category_id == category.id
 
 
-async def test_restored_channel_with_unrestorable_view_deny_is_created_hidden(db):
-    """復元できない閲覧拒否（メンバー個別）があるチャンネルは @everyone から見えなく作る。"""
+async def test_channel_with_unrestorable_member_view_deny_is_not_created(db, backup_id):
+    """復元できないメンバー個別の閲覧拒否があるチャンネルは、作らずにスキップ報告する。"""
     guild = FakeGuild()
     payload = _payload(
         GUILD,
@@ -652,18 +690,16 @@ async def test_restored_channel_with_unrestorable_view_deny_is_created_hidden(db
         ],
     )
     preview = _preview(guild, payload)
-    spec = preview.plan.channels[0]
-    assert spec.guard_private is True
-    outcome = await backup_cog.apply_restore_plan(db, guild, preview.plan, backup_id=BACKUP_ID)
+    assert preview.plan.channels == []
+    assert preview.plan.is_empty
+    assert [item.id for item in preview.creates] == []
+    assert backup_service.SKIP_MEMBER_VIEW_DENY in {skip.reason for skip in preview.skips}
+    outcome = await backup_cog.apply_restore_plan(db, guild, preview.plan, backup_id=backup_id)
     assert outcome.failed == 0
-    created = next(item for item in guild.channels if item.name == "スタッフ")
-    everyone = created.overwrites[guild.default_role]
-    _allow, deny = everyone.pair()
-    assert deny.view_channel
-    assert any("見えないように作成" in note for note in outcome.notes)
+    assert all(item.name != "スタッフ" for item in guild.channels)
 
 
-async def test_unreachable_positions_are_reported_instead_of_moved_wrongly(db):
+async def test_unreachable_positions_are_reported_instead_of_moved_wrongly(db, backup_id):
     guild = FakeGuild()
     guild.add_channel(700, "既存", position=0)
     payload = _payload(
@@ -672,7 +708,7 @@ async def test_unreachable_positions_are_reported_instead_of_moved_wrongly(db):
         channels=[_channel(23, "遠い位置", position=30)],
     )
     preview = _preview(guild, payload)
-    outcome = await backup_cog.apply_restore_plan(db, guild, preview.plan, backup_id=BACKUP_ID)
+    outcome = await backup_cog.apply_restore_plan(db, guild, preview.plan, backup_id=backup_id)
     assert outcome.failed == 0
     created = next(item for item in guild.channels if item.name == "遠い位置")
     assert created.position == 0  # 置けない位置へは動かさない
@@ -718,7 +754,7 @@ async def test_auto_rotation_removes_restore_links_of_pruned_backups(db):
     assert row["count"] == 0
 
 
-async def test_existing_dangerous_permissions_are_not_stripped(db):
+async def test_existing_dangerous_permissions_are_not_stripped(db, backup_id):
     """既存がすでに持っている危険権限は外さない（新しく付く分だけ剥離する）。"""
     current = _payload(
         GUILD,
@@ -769,12 +805,12 @@ async def test_existing_dangerous_permissions_are_not_stripped(db):
         ],
         channels=[],
     )
-    outcome = await backup_cog.apply_restore_plan(db, guild, _preview(guild, payload).plan, backup_id=BACKUP_ID)
+    outcome = await backup_cog.apply_restore_plan(db, guild, _preview(guild, payload).plan, backup_id=backup_id)
     assert outcome.failed == 0
     assert role.permissions.administrator
 
 
-async def test_existing_overwrites_not_in_the_backup_are_kept(db):
+async def test_existing_overwrites_not_in_the_backup_are_kept(db, backup_id):
     """バックアップに無い既存の権限上書きは削除しない（非破壊）。"""
     guild = FakeGuild()
     extra_role = guild.add_role(30, "追加ロール", position=2)
@@ -791,7 +827,7 @@ async def test_existing_overwrites_not_in_the_backup_are_kept(db):
         channels=[_channel(21, "総合")],
     )
     preview = _preview(guild, payload)
-    outcome = await backup_cog.apply_restore_plan(db, guild, preview.plan, backup_id=BACKUP_ID)
+    outcome = await backup_cog.apply_restore_plan(db, guild, preview.plan, backup_id=backup_id)
     assert outcome.failed == 0
     assert channel.name == "総合"
     assert extra_role in channel.overwrites  # 残っている
@@ -799,7 +835,7 @@ async def test_existing_overwrites_not_in_the_backup_are_kept(db):
     assert all("overwrites" not in edit for edit in channel.edits)
 
 
-async def test_execution_time_hierarchy_and_permissions_are_checked(db):
+async def test_execution_time_hierarchy_and_permissions_are_checked(db, backup_id):
     guild = FakeGuild()
     role = guild.add_role(9, "Member", position=1, permissions=1024)
     payload = _payload(
@@ -810,7 +846,7 @@ async def test_execution_time_hierarchy_and_permissions_are_checked(db):
     preview = _preview(guild, payload)
     # プレビューのあとで、対象ロールが Bot より上へ動いた（実行時点では触れない）。
     role.position = 9
-    outcome = await backup_cog.apply_restore_plan(db, guild, preview.plan, backup_id=BACKUP_ID)
+    outcome = await backup_cog.apply_restore_plan(db, guild, preview.plan, backup_id=backup_id)
     assert outcome.failed == 0
     assert role.name == "Member"  # 変更していない
     assert any("Bot の最上位" in note for note in outcome.notes)
@@ -821,10 +857,51 @@ async def test_execution_time_hierarchy_and_permissions_are_checked(db):
         GUILD, roles=[_role(GUILD, "@everyone", position=0), _role(11, "新ロール", position=1)], channels=[]
     )
     preview2 = _preview(guild, payload2)
-    outcome2 = await backup_cog.apply_restore_plan(db, guild, preview2.plan, backup_id=BACKUP_ID)
+    outcome2 = await backup_cog.apply_restore_plan(db, guild, preview2.plan, backup_id=backup_id)
     assert outcome2.failed == 1
     assert "管理権限" in outcome2.failures[0]
     assert not any(item.name == "新ロール" for item in guild.roles)
+
+
+def test_media_and_forum_are_treated_as_the_same_channel_type():
+    """discord.py 2.4/2.5 ではメディアをフォーラムとして作るため、種別違いでスキップしない。"""
+    guild = FakeGuild()
+    guild.add_channel(21, "メディア", type=discord.ChannelType.forum, topic="古い")
+    payload = _payload(
+        GUILD,
+        roles=[_role(GUILD, "@everyone", position=0)],
+        channels=[_channel(21, "メディア", type="media", topic="新しい")],
+    )
+    preview = _preview(guild, payload)
+    assert backup_service.SKIP_TYPE_MISMATCH not in {skip.reason for skip in preview.skips}
+    assert [change.item.id for change in preview.updates] == [21]
+
+
+async def test_restore_link_is_not_saved_when_the_backup_is_gone(db):
+    """回転・削除でバックアップが消えていたら、リンクの行を残さない。"""
+    await backup_service.add_restore_link(db, GUILD, 123456, kind="role", backup_target_id=11, live_id=6001)
+    assert await backup_service.get_restore_links(db, GUILD, 123456) == {}
+
+
+async def test_link_failure_rolls_back_the_created_item(db, monkeypatch):
+    """対応を記録できなければ、作ったばかりの項目を取り消して冪等性を守る。"""
+
+    async def boom(*args: object, **kwargs: object) -> None:
+        raise RuntimeError("database is down")
+
+    monkeypatch.setattr(backup_service, "add_restore_link", boom)
+    created = SimpleNamespace(deleted=False)
+
+    async def delete(reason: str | None = None) -> None:
+        created.deleted = True
+
+    created.delete = delete
+    outcome = backup_cog.RestoreOutcome()
+    ok = await backup_cog._save_restore_link(db, GUILD, 1, "role", 11, 6001, outcome, "ロール 新", created)
+    assert ok is False
+    assert created.deleted is True
+    assert outcome.link_failures == 1
+    assert "取り消しました" in outcome.failures[0]
 
 
 # --------------------------------------------------------------------------- #
@@ -953,12 +1030,7 @@ async def test_modal_runs_the_restore_records_audit_and_cleans_up(db):
         message_id=message.id,
         guild_id=GUILD,
         kind=backup_cog.RESTORE_KIND,
-        payload={
-            "backup_id": snapshot.id,
-            "guild_id": GUILD,
-            "owner_id": OWNER,
-            "expires_at": (datetime.now(UTC) + timedelta(minutes=5)).isoformat(),
-        },
+        payload=_restore_state_payload(guild, snapshot),
     )
     modal = backup_cog.BackupRestoreModal(guild_id=GUILD, backup_id=snapshot.id, message_id=message.id)
     modal.confirm_id._value = str(snapshot.id)
@@ -1065,6 +1137,33 @@ async def test_modal_aborts_when_the_server_changed_after_the_preview(db):
     assert [item.name for item in guild.channels].count("お知らせ") == 0  # 何も作らない
     assert interaction.followup.sent and "構成が変わりました" in str(interaction.followup.sent[0].title)
     assert await view_state.get(db, message.id) is None
+
+
+async def test_missing_plan_digest_is_rejected(db):
+    """指紋が無い・読めない確認では実行しない（見ていない変更を適用しない）。"""
+    guild = FakeGuild()
+    client = SimpleNamespace(db=db, get_guild=lambda guild_id: guild, _backup_restore_locks={})
+    snapshot = await backup_service.create_snapshot(
+        db,
+        guild_id=GUILD,
+        payload=_payload(GUILD, roles=[_role(GUILD, "@everyone", position=0)], channels=[_channel(23, "お知らせ")]),
+    )
+    message = SimpleNamespace(id=654, edits=[], flags=SimpleNamespace(ephemeral=False))
+
+    async def edit(**kwargs: object) -> None:
+        message.edits.append(kwargs)
+
+    message.edit = edit  # type: ignore[attr-defined]
+    payload = _restore_state_payload(guild, snapshot)
+    payload.pop("plan_digest")
+    await view_state.save(db, message_id=message.id, guild_id=GUILD, kind=backup_cog.RESTORE_KIND, payload=payload)
+    modal = backup_cog.BackupRestoreModal(guild_id=GUILD, backup_id=snapshot.id, message_id=message.id)
+    modal.confirm_id._value = str(snapshot.id)
+    interaction = _interaction(client=client, guild=guild, user_id=OWNER, message=message)
+    await modal.on_submit(interaction)
+
+    assert all(item.name != "お知らせ" for item in guild.channels)
+    assert interaction.followup.sent and "構成が変わりました" in str(interaction.followup.sent[0].title)
 
 
 async def test_confirm_button_requires_the_owner_and_opens_the_modal(db):

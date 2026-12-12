@@ -668,15 +668,26 @@ async def add_restore_link(
         raise ValueError("リンクの ID が不正です。")
     kind = validate_link_kind(kind)
     async with db.transaction() as conn:
+        # 回転・削除でバックアップが消えていたら保存しない（誰も読めない行を残さない）。
         await conn.execute(
             """
             INSERT INTO backup_restore_links (guild_id, backup_id, kind, backup_target_id, live_id, created_at)
-            VALUES (?, ?, ?, ?, ?, ?)
+            SELECT ?, ?, ?, ?, ?, ?
+            WHERE EXISTS (SELECT 1 FROM backups WHERE guild_id = ? AND id = ?)
             ON CONFLICT(guild_id, backup_id, kind, backup_target_id) DO UPDATE SET
                 live_id = excluded.live_id,
                 created_at = excluded.created_at
             """,
-            (guild_id, wanted_backup, kind, wanted_target, wanted_live, _iso(_now())),
+            (
+                guild_id,
+                wanted_backup,
+                kind,
+                wanted_target,
+                wanted_live,
+                _iso(_now()),
+                guild_id,
+                wanted_backup,
+            ),
         )
 
 
@@ -893,6 +904,7 @@ SKIP_BOT_HIERARCHY = "bot_hierarchy"
 SKIP_ACTOR_HIERARCHY = "actor_hierarchy"
 SKIP_EVERYONE_ESCALATION = "everyone_escalation"
 SKIP_MEMBER_OVERWRITE = "member_overwrite"
+SKIP_MEMBER_VIEW_DENY = "member_view_deny"
 SKIP_TYPE_MISMATCH = "type_mismatch"
 SKIP_ROLE_UNAVAILABLE = "role_unavailable"
 SKIP_POSITION = "position_unreachable"
@@ -903,6 +915,7 @@ SKIP_REASON_LABELS = {
     SKIP_ACTOR_HIERARCHY: "実行者より上のロールのため変更しません",
     SKIP_EVERYONE_ESCALATION: "@everyone の権限を強める変更のため見送ります",
     SKIP_MEMBER_OVERWRITE: "メンバー個別の権限上書きは復元対象外です",
+    SKIP_MEMBER_VIEW_DENY: "メンバー個別の閲覧拒否を復元できないため作成しません（必要なら手動で作成してください）",
     SKIP_TYPE_MISMATCH: "チャンネルの種別が違うため復元しません",
     SKIP_ROLE_UNAVAILABLE: "復元されないロールの権限上書きは見送ります",
     SKIP_POSITION: "位置が Bot の最上位ロール以上になるため移動しません",
@@ -911,6 +924,15 @@ SKIP_REASON_LABELS = {
 EVERYONE_NAME = "@everyone"
 CHANNEL_TYPE_CATEGORY = "category"
 CHANNEL_TYPE_TEXT = "text"
+
+
+def channel_types_match(left: Any, right: Any) -> bool:
+    """チャンネル種別が実質同じか（メディアは discord.py 2.6 未満でフォーラムとして作る）。"""
+    if left == right:
+        return True
+    return {str(left), str(right)} == {"media", "forum"}
+
+
 # 実行者が閲覧できない（または判定できない）チャンネルは名前を伏せる。
 MASKED_CHANNEL_NAME = "非公開チャンネル"
 
@@ -1055,6 +1077,8 @@ class RestoreOverwrite:
     role_id: int
     allow: int
     deny: int
+    # バックアップ上のロール ID（読み替え先が削除されていても作り直したロールを引くため）。
+    role_backup_id: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -1074,8 +1098,6 @@ class RestoreChannel:
     # 親カテゴリのバックアップ上の ID（復元で新しく作ったカテゴリを引くため）。
     category_backup_id: int | None = None
     category_known: bool = False
-    # 復元できない「閲覧拒否」があるため、作成時に @everyone から見えないようにする。
-    guard_private: bool = False
     position: int | None = None
     topic: str | None = None
     topic_known: bool = False
@@ -1325,10 +1347,17 @@ def _remap_ids(state: _State, links: dict[tuple[str, int], int]) -> _State:
             item["category_id"] = _channel_target(item["category_id"])
         overwrites = item.get("overwrites")
         if isinstance(overwrites, dict):
-            item["overwrites"] = {
-                (kind, links.get((kind, target_id), target_id) if kind == "role" else target_id): values
-                for (kind, target_id), values in overwrites.items()
-            }
+            remapped: dict[tuple[str, int], dict[str, int]] = {}
+            origins: dict[int, int] = {}
+            for (kind, target_id), values in overwrites.items():
+                new_id = links.get((kind, target_id), target_id) if kind == "role" else target_id
+                remapped[(kind, new_id)] = values
+                if kind == "role" and new_id != target_id:
+                    # 対応先が後から削除されても、元の ID から作り直したロールを引けるようにする。
+                    origins[new_id] = target_id
+            item["overwrites"] = remapped
+            if origins:
+                item["overwrite_origins"] = origins
         channels.append(item)
     return _State(state.guild_id, roles, channels, state.legacy)
 
@@ -1526,13 +1555,13 @@ class _OverwritePlan:
     restricted: list[str] = field(default_factory=list)
     # 復元されないロール（管理ロール・別ギルドなど）向けの上書きの件数。
     unavailable: int = 0
-    # 復元できずに落とす上書きのうち「閲覧を拒否している」ものの件数。
-    # これを落とすとチャンネルが意図より広く見えるため、新規作成時に @everyone の閲覧を守る。
-    dropped_view_denies: int = 0
+    # 復元できずに落とす上書きのうち、メンバー個別の「閲覧拒否」の件数。
+    # これを落として新規作成すると、その人が見えてしまうため、作成自体を見送る（安全側）。
+    member_view_denies: int = 0
     # 実際に適用する内容（`("role", ID) -> {"allow": .., "deny": ..}`）。テストで検証できるように残す。
     effective: dict[tuple[str, int], dict[str, int]] = field(default_factory=dict)
     # このうち、実際に追加・変更するもの（`(ロール ID, allow, deny)`）。復元の実行に使う。
-    apply: list[tuple[int, int, int]] = field(default_factory=list)
+    apply: list[tuple[int, int, int, int]] = field(default_factory=list)  # (ロール ID, allow, deny, 元の ID)
 
 
 def _plan_overwrites(
@@ -1542,6 +1571,7 @@ def _plan_overwrites(
     role_names: dict[int, str],
     default_role_id: int | None = None,
     available_role_ids: set[int] | None = None,
+    origins: dict[int, int] | None = None,
 ) -> _OverwritePlan:
     """ロール向け上書きだけを対象に、追加・変更の件数と剥離する危険権限を求める。
 
@@ -1553,6 +1583,7 @@ def _plan_overwrites(
     - 危険権限は「現在その上書きで許可されていないもの」だけを剥離する（既存の許可は戻さない）。
     """
     plan = _OverwritePlan()
+    origins = origins or {}
     target = snapshot.get("overwrites")
     if not isinstance(target, dict):
         return plan
@@ -1566,12 +1597,10 @@ def _plan_overwrites(
         if target_type != "role":
             plan.out_of_scope += 1
             if deny_bits & role_validation.VIEW_CHANNEL:
-                plan.dropped_view_denies += 1
+                plan.member_view_denies += 1
             continue
         if available_role_ids is not None and target_id != default_role_id and target_id not in available_role_ids:
             plan.unavailable += 1
-            if deny_bits & role_validation.VIEW_CHANNEL:
-                plan.dropped_view_denies += 1
             continue
         role_name = role_names.get(target_id) or f"ID {target_id}"
         allow = int(values.get("allow", 0))
@@ -1594,13 +1623,14 @@ def _plan_overwrites(
             plan.stripped.append((target_id, role_name, tuple(names)))
             allow &= ~dangerous
         plan.effective[("role", target_id)] = {"allow": allow, "deny": deny}
+        origin = origins.get(target_id, target_id)
         if existing is None:
             if allow or deny:
                 added += 1
-                plan.apply.append((target_id, allow, deny))
+                plan.apply.append((target_id, allow, deny, origin))
         elif (allow, deny) != (current_allow, current_deny):
             changed += 1
-            plan.apply.append((target_id, allow, deny))
+            plan.apply.append((target_id, allow, deny, origin))
     parts: list[str] = []
     if added:
         parts.append(f"追加 {added}")
@@ -1781,7 +1811,12 @@ class _PreviewBuilder:
             item = PreviewItem(kind, channel_id, name)
             current = self.current_channels.get(channel_id)
 
-            if current is not None and "type" in channel and "type" in current and channel["type"] != current["type"]:
+            if (
+                current is not None
+                and "type" in channel
+                and "type" in current
+                and not channel_types_match(channel["type"], current["type"])
+            ):
                 self.preview.skips.append(
                     PreviewSkip(item, SKIP_TYPE_MISMATCH, f"{current['type']} → {channel['type']}")
                 )
@@ -1794,6 +1829,17 @@ class _PreviewBuilder:
                 default_role_id=self.default_role_id,
                 available_role_ids=restorable_roles,
             )
+            if current is None and ow_plan.member_view_denies:
+                # メンバー個別の「閲覧拒否」は復元できない。作るとその人が見えてしまうので、
+                # 新規作成そのものを見送る（オーナーが手動で作る）。
+                self.preview.skips.append(
+                    PreviewSkip(
+                        item,
+                        SKIP_MEMBER_VIEW_DENY,
+                        f"メンバー個別の閲覧拒否 {ow_plan.member_view_denies} 件は復元できないため作成しません",
+                    )
+                )
+                continue
             if ow_plan.out_of_scope:
                 self.preview.skips.append(
                     PreviewSkip(item, SKIP_MEMBER_OVERWRITE, f"メンバー個別の上書き {ow_plan.out_of_scope} 件")
@@ -1865,7 +1911,6 @@ class _PreviewBuilder:
             category_id=_to_int(channel.get("category_id")),
             category_backup_id=_to_int(channel.get("category_origin_id")),
             category_known="category_id" in channel,
-            guard_private=ow_plan.dropped_view_denies > 0,
             position=position,
             topic=_to_text(channel.get("topic")),
             topic_known="topic" in channel,
@@ -1873,7 +1918,10 @@ class _PreviewBuilder:
             nsfw=_to_bool(channel.get("nsfw")),
             bitrate=_to_int(channel.get("bitrate")),
             user_limit=_to_int(channel.get("user_limit")),
-            overwrites=tuple(RestoreOverwrite(role_id, allow, deny) for role_id, allow, deny in ow_plan.apply),
+            overwrites=tuple(
+                RestoreOverwrite(role_id, allow, deny, role_backup_id=origin)
+                for role_id, allow, deny, origin in ow_plan.apply
+            ),
         )
 
     def _add_channel_spec(self, spec: RestoreChannel) -> None:
@@ -1980,12 +2028,23 @@ def build_preview(
     return builder.build()
 
 
-def plan_digest(plan: RestorePlan) -> str:
+def plan_digest(plan: RestorePlan, current_payload: dict[str, Any] | None = None) -> str:
     """復元プランの内容を表す SHA-256（確認した差分と実行する内容が同じか確かめる）。
 
     `/backup restore` はプレビューを見せたあとに Modal で ID を入力させるまでに時間が空く。
     その間にサーバーの構成が変わると、見せた差分と実行内容がずれるため、確認したときの
     プランの指紋を `view_states` に保存し、実行直前に作り直したプランと比べる。
+
+    `current_payload`（プレビューに使った今の構成）も混ぜる。実行は「今の値を目標値で置き換える」
+    ため、プランが同じでも、今の値が変われば「消える権限」など実際の結果が変わるため。
     """
-    text = json.dumps(asdict(plan), ensure_ascii=False, sort_keys=True, default=str)
+    data: dict[str, Any] = {"plan": asdict(plan)}
+    if current_payload is not None:
+        normalized = _normalize_state(current_payload)
+        data["current"] = {
+            "guild_id": normalized.guild_id,
+            "roles": normalized.roles,
+            "channels": normalized.channels,
+        }
+    text = json.dumps(data, ensure_ascii=False, sort_keys=True, default=str)
     return hashlib.sha256(text.encode("utf-8")).hexdigest()

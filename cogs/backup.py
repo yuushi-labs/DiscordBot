@@ -707,8 +707,14 @@ async def _save_restore_link(
     live_id: int,
     outcome: RestoreOutcome,
     label: str,
-) -> None:
-    """作成した項目の対応を残す（残せないと再実行で二重に作るため、失敗として報告する）。"""
+    created: Any,
+) -> bool:
+    """作成した項目の対応を残す。残せなければ作ったものも取り消して冪等性を守る。
+
+    対応が無いまま残すと、再実行で同じものを二重に作ってしまう。作ったばかり（中身が無い）
+    ロール・チャンネルなので、対応を記録できなかったときは削除して元に戻す。
+    戻り値は「作成を確定できたか」。
+    """
     try:
         await backup_service.add_restore_link(
             db,
@@ -718,10 +724,25 @@ async def _save_restore_link(
             backup_target_id=backup_target_id,
             live_id=live_id,
         )
+        return True
     except Exception:
         logger.exception("復元した項目の対応を保存できませんでした guild=%s backup=%s", guild_id, backup_id)
         outcome.link_failures += 1
-        outcome.add_failure(label, reason="作成できましたが対応を記録できませんでした（再実行で重複する可能性）")
+        delete = getattr(created, "delete", None)
+        rolled_back = False
+        if callable(delete):
+            try:
+                await delete(reason="復元の対応を記録できなかったため取り消しました")
+                rolled_back = True
+            except Exception:
+                logger.exception("対応を記録できなかった項目を取り消せませんでした guild=%s live=%s", guild_id, live_id)
+        reason = (
+            "対応を記録できなかったため作成を取り消しました（再実行でやり直せます）"
+            if rolled_back
+            else "作成しましたが対応を記録できませんでした（再実行で重複する可能性）"
+        )
+        outcome.add_failure(label, reason=reason)
+        return False
 
 
 async def apply_restore_plan(
@@ -745,22 +766,27 @@ async def apply_restore_plan(
     channels: dict[int, Any] = {int(channel.id): channel for channel in getattr(guild, "channels", []) or []}
     resolved_roles: dict[int, Any] = {}
     resolved_channels: dict[int, Any] = {}
-    me = getattr(guild, "me", None)
-    bot_top = getattr(me, "top_role", None)
-    bot_top_position = _to_int_or_none(getattr(bot_top, "position", None))
-    default_role = getattr(guild, "default_role", None)
-    # 実行者（オーナー）の階層も、プレビュー時点ではなく実行のたびに取り直す。
-    actor_top_position = _actor_top_position_for(actor, guild) if actor is not None else None
-    bot_permissions = getattr(me, "guild_permissions", None)
+
+    def bot_top_position() -> int | None:
+        """Bot の最上位ロールの位置（毎回取り直す。途中の変更に追随する）。"""
+        me = getattr(guild, "me", None)
+        return _to_int_or_none(getattr(getattr(me, "top_role", None), "position", None))
+
+    def actor_top_position() -> int | None:
+        """実行者の最上位ロールの位置（毎回取り直す）。"""
+        return _actor_top_position_for(actor, guild) if actor is not None else None
+
+    def bot_permissions() -> Any:
+        return getattr(getattr(guild, "me", None), "guild_permissions", None)
 
     def can_manage_roles() -> bool:
-        """Bot がロールを作成・変更できるか（実行時点の権限で判定）。"""
-        return bool(getattr(bot_permissions, "manage_roles", False)) or bool(
-            getattr(bot_permissions, "administrator", False)
-        )
+        """Bot がロールを作成・変更できるか（その時点の権限で判定）。"""
+        permissions = bot_permissions()
+        return bool(getattr(permissions, "manage_roles", False)) or bool(getattr(permissions, "administrator", False))
 
     def can_manage_channels(channel: Any = None) -> bool:
-        """Bot がチャンネル（と権限上書き）を変更できるか（実行時点の権限で判定）。"""
+        """Bot がチャンネル（と権限上書き）を変更できるか（その時点の権限で判定）。"""
+        me = getattr(guild, "me", None)
         if channel is not None and me is not None:
             permissions_for = getattr(channel, "permissions_for", None)
             if callable(permissions_for):
@@ -768,20 +794,23 @@ async def apply_restore_plan(
                     return bool(permissions_for(me).manage_channels)
                 except Exception:
                     return False
-        return bool(getattr(bot_permissions, "manage_channels", False)) or bool(
-            getattr(bot_permissions, "administrator", False)
+        permissions = bot_permissions()
+        return bool(getattr(permissions, "manage_channels", False)) or bool(
+            getattr(permissions, "administrator", False)
         )
 
     def hierarchy_block(role: Any) -> str | None:
-        """既存ロールが Bot・実行者の上にある（触れない）なら理由を返す（実行時点の位置で判定）。"""
+        """既存ロールが Bot・実行者の上にある（触れない）なら理由を返す（その時点の位置で判定）。"""
         if bool(getattr(role, "managed", False)):
             return "Bot 管理・連携ロールのため変更しません"
         position = _to_int_or_none(getattr(role, "position", None))
         if position is None:
             return None
-        if bot_top_position is not None and position >= bot_top_position:
+        top = bot_top_position()
+        if top is not None and position >= top:
             return f"Bot の最上位ロール以上（位置 {position}）のため変更しません"
-        if actor_top_position is not None and position >= actor_top_position:
+        actor_top = actor_top_position()
+        if actor_top is not None and position >= actor_top:
             return f"実行者より上のロール（位置 {position}）のため変更しません"
         return None
 
@@ -795,23 +824,13 @@ async def apply_restore_plan(
         result: dict[Any, discord.PermissionOverwrite] = {}
         for item in spec.overwrites:
             role = role_target(item.role_id)
+            if role is None and item.role_backup_id is not None:
+                # 前回作った対応先が削除されていても、今回作り直したロールを使う。
+                role = resolved_roles.get(item.role_backup_id)
             if role is None:
                 outcome.add_failure(f"{label_of(spec)} の権限上書き", reason="対象のロールが見つかりません")
                 continue
             result[role] = _overwrite(item.allow, item.deny)
-        if spec.guard_private and default_role is not None:
-            # メンバー個別・復元されないロール向けの「閲覧拒否」は復元できない。そのまま作ると
-            # 意図より広く見えるため、@everyone から見えないように作る（fail-closed）。
-            current = result.get(default_role)
-            allow, deny = current.pair() if current is not None else (discord.Permissions(), discord.Permissions())
-            if not deny.view_channel:
-                result[default_role] = discord.PermissionOverwrite.from_pair(
-                    allow, _permissions(int(deny.value) | (1 << 10))
-                )
-                outcome.add_note(
-                    f"{label_of(spec)} は復元できない閲覧拒否があるため、@everyone から見えないように作成しました"
-                    "（必要ならオーナーが権限を調整してください）"
-                )
         return result
 
     # 1. ロールの作成・更新
@@ -831,8 +850,13 @@ async def apply_restore_plan(
                 continue
             roles[int(created.id)] = created
             resolved_roles[spec.backup_id] = created
+            if not await _save_restore_link(
+                db, guild.id, backup_id, "role", spec.backup_id, int(created.id), outcome, label, created
+            ):
+                roles.pop(int(created.id), None)
+                resolved_roles.pop(spec.backup_id, None)
+                continue
             outcome.created += 1
-            await _save_restore_link(db, guild.id, backup_id, "role", spec.backup_id, int(created.id), outcome, label)
             continue
         role = roles.get(int(spec.current_id or 0))
         if role is None:
@@ -882,10 +906,15 @@ async def apply_restore_plan(
                 return
             channels[int(created.id)] = created
             resolved_channels[spec.backup_id] = created
+            kind = backup_service.RESTORE_LINK_CHANNEL
+            if not await _save_restore_link(
+                db, guild.id, backup_id, kind, spec.backup_id, int(created.id), outcome, label, created
+            ):
+                channels.pop(int(created.id), None)
+                resolved_channels.pop(spec.backup_id, None)
+                return
             outcome.created += 1
             outcome.overwrites += len(overwrites)
-            kind = backup_service.RESTORE_LINK_CHANNEL
-            await _save_restore_link(db, guild.id, backup_id, kind, spec.backup_id, int(created.id), outcome, label)
             return
         channel = channels.get(int(spec.current_id or 0))
         if channel is None:
@@ -908,6 +937,8 @@ async def apply_restore_plan(
             outcome.updated += 1
         for item in spec.overwrites:
             role = role_target(item.role_id)
+            if role is None and item.role_backup_id is not None:
+                role = resolved_roles.get(item.role_backup_id)
             if role is None:
                 outcome.add_failure(f"{label} の権限上書き", reason="対象のロールが見つかりません")
                 continue
@@ -930,7 +961,8 @@ async def apply_restore_plan(
         role = resolved_roles.get(spec.backup_id)
         if role is None or spec.position is None:
             continue
-        if bot_top_position is not None and spec.position >= bot_top_position:
+        top = bot_top_position()
+        if top is not None and spec.position >= top:
             continue
         if _to_int_or_none(getattr(role, "position", None)) == spec.position:
             continue
@@ -963,6 +995,9 @@ async def apply_restore_plan(
             continue
         channel_moves.append((spec.position, channel))
     for position, channel in sorted(channel_moves, key=lambda item: item[0]):
+        if not can_manage_channels(channel):
+            outcome.add_failure("チャンネルの位置", reason="Bot にチャンネルの管理権限がありません")
+            continue
         siblings = [
             other
             for other in getattr(guild, "channels", []) or []
@@ -1012,6 +1047,7 @@ def build_restore_preview(
     *,
     links: dict[tuple[str, int], int] | None = None,
     mask_all_channels: bool = False,
+    current_payload: dict[str, Any] | None = None,
 ) -> backup_service.BackupPreview:
     """`/backup preview` と復元の実行が共有する差分計算（プレビューと実行を一致させる）。
 
@@ -1025,7 +1061,7 @@ def build_restore_preview(
         hidden |= {int(channel.id) for channel in getattr(guild, "channels", []) or [] if getattr(channel, "id", None)}
     return backup_service.build_preview(
         snapshot.payload,
-        snapshot_payload(guild),
+        current_payload if current_payload is not None else snapshot_payload(guild),
         guild_id=guild.id,
         bot_top_position=_to_int_or_none(getattr(top_role, "position", None)),
         actor_top_position=_actor_top_position_for(author, guild),
@@ -1260,8 +1296,14 @@ class BackupRestoreModal(discord.ui.Modal):
                     return None
                 backup_service.ensure_same_guild(snapshot.payload, live_guild.id)
                 links = await backup_service.get_restore_links(db, live_guild.id, snapshot.id)
+                current = snapshot_payload(live_guild)
                 preview = build_restore_preview(
-                    live_guild, snapshot, interaction.user, links=links, mask_all_channels=masked
+                    live_guild,
+                    snapshot,
+                    interaction.user,
+                    links=links,
+                    mask_all_channels=masked,
+                    current_payload=current,
                 )
                 plan = preview.plan or backup_service.RestorePlan(guild_id=live_guild.id)
             except backup_service.BackupError as exc:
@@ -1281,7 +1323,8 @@ class BackupRestoreModal(discord.ui.Modal):
                 return None
 
             # 見せた差分と実行する内容が同じか（確認のあとに構成が変わっていないか）。
-            if digest and backup_service.plan_digest(plan) != digest:
+            # 指紋が無い・読めない確認は、見ていない変更を適用しないよう実行しない（fail-closed）。
+            if not digest or backup_service.plan_digest(plan, current) != digest:
                 await _discard_restore_state(db, self.message_id)
                 if interaction.message is not None:
                     try:
@@ -1897,9 +1940,12 @@ class Backup(commands.Cog):
         try:
             backup_service.ensure_same_guild(snapshot.payload, guild.id)
             links = await backup_service.get_restore_links(self.bot.db, guild.id, snapshot.id)
-            preview = build_restore_preview(guild, snapshot, ctx.author, links=links, mask_all_channels=masked)
+            current = snapshot_payload(guild)
+            preview = build_restore_preview(
+                guild, snapshot, ctx.author, links=links, mask_all_channels=masked, current_payload=current
+            )
             plan = preview.plan or backup_service.RestorePlan(guild_id=guild.id)
-            digest = backup_service.plan_digest(plan)
+            digest = backup_service.plan_digest(plan, current)
         except backup_service.BackupError as exc:
             await personal_reply(ctx, embed=error_embed("復元できません", str(exc)))
             return
