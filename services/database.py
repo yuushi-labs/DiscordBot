@@ -559,6 +559,9 @@ ALTER TABLE sticky_messages ADD COLUMN pending_content TEXT;
 #   送信できたら条件付き UPDATE で ID を記録する（二重投稿を防ぐ）。
 # - `claim_token` は送信を確保した 1 本だけが記録・取り消しできるようにする所有トークン
 #   （古い送信が、取り直した新しい確保を消さない）。
+# - `attempt_at` は**実際に送信を試みた時刻**（確保では動かさない）。再起動後に「前回の
+#   送信が届いたか」を履歴で確かめる範囲の基準にする。`pending_channel_id` はそのときの
+#   転載先（転載先を変えたあとに、別のチャンネルを探して二重に送らないため）。
 SCHEMA_V16 = """
 CREATE TABLE IF NOT EXISTS starboard_config (
     guild_id         INTEGER PRIMARY KEY,
@@ -600,6 +603,8 @@ CREATE TABLE IF NOT EXISTS starboard_entries (
     author_id         INTEGER NOT NULL,
     star_count        INTEGER NOT NULL DEFAULT 0,
     claim_token       TEXT,
+    attempt_at        TEXT,
+    pending_channel_id INTEGER,
     created_at        TEXT    NOT NULL,
     updated_at        TEXT    NOT NULL,
     PRIMARY KEY (guild_id, source_message_id)

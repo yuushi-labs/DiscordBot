@@ -86,6 +86,9 @@ class StarboardEntry:
     star_count: int = 0
     # 送信を確保した 1 本だけが記録・取り消しできるようにする所有トークン。
     claim_token: str | None = None
+    # 実際に送信を試みた時刻（確保では動かさない）と、そのときの転載先。
+    attempt_at: str | None = None
+    pending_channel_id: int | None = None
     created_at: str | None = None
     updated_at: str | None = None
 
@@ -326,6 +329,8 @@ def _row_to_entry(row: Any) -> StarboardEntry:
         author_id=int(row["author_id"] or 0),
         star_count=int(row["star_count"] or 0),
         claim_token=row["claim_token"],
+        attempt_at=row["attempt_at"],
+        pending_channel_id=_safe_id(row["pending_channel_id"]),
         created_at=row["created_at"],
         updated_at=row["updated_at"],
     )
@@ -780,6 +785,37 @@ async def claim_post(
         reclaimed = cursor.rowcount == 1
         await cursor.close()
     return token if reclaimed else None
+
+
+async def mark_attempt(
+    db: Database,
+    guild_id: int,
+    source_message_id: int,
+    *,
+    token: str,
+    board_channel_id: int,
+    now: datetime | None = None,
+) -> bool:
+    """送信を試みる直前に、試行時刻と転載先を記録する（確保した所有トークンの行だけ）。
+
+    `attempt_at` は最も早い試行時刻を保つ（取り直しても、最初に送った可能性のある時刻を
+    失わない）。再起動後はこの時刻より新しい範囲を履歴で確かめればよい。
+    """
+    if not token:
+        return False
+    stamp = _iso(now or _now())
+    async with db.transaction() as conn:
+        cursor = await conn.execute(
+            """
+            UPDATE starboard_entries
+            SET attempt_at = COALESCE(attempt_at, ?), pending_channel_id = ?, updated_at = ?
+            WHERE guild_id = ? AND source_message_id = ? AND board_message_id IS NULL AND claim_token = ?
+            """,
+            (stamp, validate_channel_id(board_channel_id), stamp, guild_id, int(source_message_id), str(token)),
+        )
+        changed = cursor.rowcount == 1
+        await cursor.close()
+    return changed
 
 
 async def complete_post(

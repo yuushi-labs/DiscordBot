@@ -398,6 +398,7 @@ class _FakeTextChannel(discord.TextChannel):
         overwrites: dict | None = None,
         history: list[SimpleNamespace] | None = None,
         history_error: Exception | None = None,
+        can_read_history: bool = True,
     ) -> None:
         self.id = channel_id
         self.name = name
@@ -410,6 +411,7 @@ class _FakeTextChannel(discord.TextChannel):
         self._send_error = send_error
         self._history = history or []
         self._history_error = history_error
+        self._can_read_history = can_read_history
         self.sent: list[dict] = []
         self.deleted: list[int] = []
         self._next_id = 9000
@@ -437,7 +439,7 @@ class _FakeTextChannel(discord.TextChannel):
             send_messages=True,
             embed_links=True,
             manage_messages=True,
-            read_message_history=True,
+            read_message_history=self._can_read_history,
         )
 
     async def fetch_message(self, message_id: int) -> SimpleNamespace:
@@ -705,7 +707,7 @@ async def test_publish_rechecks_the_channel_right_before_posting(bot, db, monkey
     assert await starboard_service.get_entry(db, GUILD, 500) is None
 
 
-async def test_send_failure_releases_the_claim(bot, db) -> None:
+async def test_send_failure_keeps_the_claim_for_retry(bot, db) -> None:
     cog = bot.get_cog("Starboard")
     await _configured(db, threshold=1)
     message = _fake_message()
@@ -715,8 +717,11 @@ async def test_send_failure_releases_the_claim(bot, db) -> None:
     guild = _fake_guild(channel=channel, board=board, members={7: SimpleNamespace(id=7, bot=False)})
     with _patched_bot(cog, guild):
         await cog.on_raw_reaction_add(_payload())
-    # 確保を残すと、次にリアクションが来ても転載できない（次の受信で再挑戦できる）。
-    assert await starboard_service.get_entry(db, GUILD, 500) is None
+    # 届いたか分からない失敗（5xx など）は、確保を残して次の機会に結果を確かめる。
+    entry = await starboard_service.get_entry(db, GUILD, 500)
+    assert entry is not None and entry.posted is False
+    assert entry.attempt_at is not None
+    assert entry.pending_channel_id == BOARD
 
 
 async def test_missing_board_permissions_skip_the_post(bot, db) -> None:
@@ -1004,7 +1009,7 @@ async def test_recovery_adopts_an_existing_board_post(bot, db) -> None:
     board = _FakeTextChannel(BOARD, guild=SimpleNamespace(id=GUILD), name="starboard", history=[existing])
     guild = _fake_guild(channel=channel, board=board, members={7: SimpleNamespace(id=7, bot=False)})
     stale = datetime.now(UTC) - timedelta(seconds=starboard_service.CLAIM_STALE_SECONDS + 5)
-    assert await starboard_service.claim_post(
+    token = await starboard_service.claim_post(
         db,
         GUILD,
         source_message_id=500,
@@ -1013,6 +1018,9 @@ async def test_recovery_adopts_an_existing_board_post(bot, db) -> None:
         star_count=1,
         now=stale,
     )
+    assert token
+    # 送信はしたが ID を記録できなかった状態（試行時刻と転載先が残っている）。
+    assert await starboard_service.mark_attempt(db, GUILD, 500, token=token, board_channel_id=BOARD, now=stale)
     with _patched_bot(cog, guild):
         await cog.on_raw_reaction_add(_payload())
     assert board.sent == []
@@ -1065,7 +1073,7 @@ async def test_recovery_does_not_post_when_history_is_unreadable(bot, db) -> Non
     board = _FakeTextChannel(BOARD, guild=SimpleNamespace(id=GUILD), name="starboard", history_error=forbidden)
     guild = _fake_guild(channel=channel, board=board, members={7: SimpleNamespace(id=7, bot=False)})
     stale = datetime.now(UTC) - timedelta(seconds=starboard_service.CLAIM_STALE_SECONDS + 5)
-    assert await starboard_service.claim_post(
+    token = await starboard_service.claim_post(
         db,
         GUILD,
         source_message_id=500,
@@ -1074,6 +1082,8 @@ async def test_recovery_does_not_post_when_history_is_unreadable(bot, db) -> Non
         star_count=1,
         now=stale,
     )
+    assert token
+    assert await starboard_service.mark_attempt(db, GUILD, 500, token=token, board_channel_id=BOARD, now=stale)
     with _patched_bot(cog, guild):
         await cog.on_raw_reaction_add(_payload())
     assert board.sent == []
@@ -1090,7 +1100,7 @@ async def test_cancelled_recovery_keeps_the_pending_row(bot, db, monkeypatch) ->
     board = _FakeTextChannel(BOARD, guild=SimpleNamespace(id=GUILD), name="starboard")
     guild = _fake_guild(channel=channel, board=board, members={7: SimpleNamespace(id=7, bot=False)})
     stale = datetime.now(UTC) - timedelta(seconds=starboard_service.CLAIM_STALE_SECONDS + 5)
-    await starboard_service.claim_post(
+    stale_token = await starboard_service.claim_post(
         db,
         GUILD,
         source_message_id=500,
@@ -1099,6 +1109,8 @@ async def test_cancelled_recovery_keeps_the_pending_row(bot, db, monkeypatch) ->
         star_count=1,
         now=stale,
     )
+    assert stale_token
+    assert await starboard_service.mark_attempt(db, GUILD, 500, token=stale_token, board_channel_id=BOARD, now=stale)
     original = starboard_service.claim_post
 
     async def claim_then_raise_threshold(*args, **kwargs):
@@ -1120,3 +1132,107 @@ async def test_history_search_reports_absent_only_when_it_can_be_sure(bot, db) -
     with _patched_bot(cog, _fake_guild(channel=board, board=board)):
         state, found = await cog._find_existing_post(board, message, attempt_at=None)
     assert (state, found) == ("absent", None)
+
+
+async def test_history_without_read_permission_is_not_conclusive(bot, db) -> None:
+    """履歴を読む権限が無いと Discord は空の履歴を返す。「無い」と決めつけない。"""
+    cog = bot.get_cog("Starboard")
+    await _configured(db, threshold=1)
+    message = _fake_message(reactions=[_FakeReaction("⭐", [SimpleNamespace(id=7, bot=False)])])
+    channel = _FakeTextChannel(CHANNEL, guild=SimpleNamespace(id=GUILD), message=message)
+    board = _FakeTextChannel(
+        BOARD, guild=SimpleNamespace(id=GUILD), name="starboard", history=[], can_read_history=False
+    )
+    guild = _fake_guild(channel=channel, board=board, members={7: SimpleNamespace(id=7, bot=False)})
+    stale = datetime.now(UTC) - timedelta(seconds=starboard_service.CLAIM_STALE_SECONDS + 5)
+    token = await starboard_service.claim_post(
+        db, GUILD, source_message_id=500, source_channel_id=CHANNEL, author_id=AUTHOR, star_count=1, now=stale
+    )
+    assert token
+    assert await starboard_service.mark_attempt(db, GUILD, 500, token=token, board_channel_id=BOARD, now=stale)
+    with _patched_bot(cog, guild):
+        await cog.on_raw_reaction_add(_payload())
+    assert board.sent == []
+    entry = await starboard_service.get_entry(db, GUILD, 500)
+    assert entry is not None and entry.posted is False
+
+
+async def test_board_change_during_recovery_does_not_send_to_the_old_board(bot, db, monkeypatch) -> None:
+    """履歴を調べている間に転載先が変わったら、古い転載先へは送らない。"""
+    cog = bot.get_cog("Starboard")
+    await _configured(db, threshold=1)
+    message = _fake_message(reactions=[_FakeReaction("⭐", [SimpleNamespace(id=7, bot=False)])])
+    channel = _FakeTextChannel(CHANNEL, guild=SimpleNamespace(id=GUILD), message=message)
+    board = _FakeTextChannel(BOARD, guild=SimpleNamespace(id=GUILD), name="starboard")
+    guild = _fake_guild(channel=channel, board=board, members={7: SimpleNamespace(id=7, bot=False)})
+    stale = datetime.now(UTC) - timedelta(seconds=starboard_service.CLAIM_STALE_SECONDS + 5)
+    token = await starboard_service.claim_post(
+        db, GUILD, source_message_id=500, source_channel_id=CHANNEL, author_id=AUTHOR, star_count=1, now=stale
+    )
+    assert token
+    assert await starboard_service.mark_attempt(db, GUILD, 500, token=token, board_channel_id=BOARD, now=stale)
+    original_find = cog._find_existing_post
+
+    async def find_then_move_board(*args, **kwargs):
+        state, found = await original_find(*args, **kwargs)
+        await starboard_service.save_config(db, GUILD, board_channel_id=OTHER_CHANNEL, updated_by=7)
+        return state, found
+
+    monkeypatch.setattr(cog, "_find_existing_post", find_then_move_board)
+    with _patched_bot(cog, guild):
+        await cog.on_raw_reaction_add(_payload())
+    assert board.sent == []
+    entry = await starboard_service.get_entry(db, GUILD, 500)
+    assert entry is not None and entry.posted is False
+
+
+async def test_recovery_searches_the_original_destination(bot, db) -> None:
+    """転載先が変わっていても、前回送った転載先に既存の投稿があれば引き継ぐ。"""
+    cog = bot.get_cog("Starboard")
+    await _configured(db, threshold=1)
+    message = _fake_message(reactions=[_FakeReaction("⭐", [SimpleNamespace(id=7, bot=False)])])
+    channel = _FakeTextChannel(CHANNEL, guild=SimpleNamespace(id=GUILD), message=message)
+    existing = SimpleNamespace(
+        id=700,
+        author=SimpleNamespace(id=BOT_ID),
+        embeds=[SimpleNamespace(url=message.jump_url)],
+    )
+    old_board = _FakeTextChannel(BOARD, guild=SimpleNamespace(id=GUILD), name="starboard", history=[existing])
+    new_board = _FakeTextChannel(OTHER_CHANNEL, guild=SimpleNamespace(id=GUILD), name="starboard2")
+    guild = _fake_guild(channel=channel, board=old_board, members={7: SimpleNamespace(id=7, bot=False)})
+    guild.get_channel = lambda channel_id: {
+        channel.id: channel,
+        old_board.id: old_board,
+        new_board.id: new_board,
+    }.get(channel_id)
+    stale = datetime.now(UTC) - timedelta(seconds=starboard_service.CLAIM_STALE_SECONDS + 5)
+    token = await starboard_service.claim_post(
+        db, GUILD, source_message_id=500, source_channel_id=CHANNEL, author_id=AUTHOR, star_count=1, now=stale
+    )
+    assert token
+    assert await starboard_service.mark_attempt(db, GUILD, 500, token=token, board_channel_id=BOARD, now=stale)
+    await starboard_service.save_config(db, GUILD, board_channel_id=OTHER_CHANNEL, updated_by=7)
+    with _patched_bot(cog, guild):
+        await cog.on_raw_reaction_add(_payload())
+    assert new_board.sent == []
+    entry = await starboard_service.get_entry(db, GUILD, 500)
+    assert entry is not None and entry.posted is True
+    assert entry.board_message_id == 700
+    assert entry.board_channel_id == BOARD
+
+
+async def test_attempt_time_is_kept_across_reclaims(db) -> None:
+    """取り直しても、最初に送った可能性のある時刻と転載先を失わない。"""
+    now = datetime.now(UTC)
+    token = await starboard_service.claim_post(db, GUILD, **_claim(), now=now)
+    assert token
+    assert await starboard_service.mark_attempt(db, GUILD, 500, token=token, board_channel_id=BOARD, now=now)
+    first = await starboard_service.get_entry(db, GUILD, 500)
+    assert first is not None and first.attempt_at is not None
+    later = now + timedelta(seconds=starboard_service.CLAIM_STALE_SECONDS + 10)
+    token2 = await starboard_service.claim_post(db, GUILD, **_claim(), now=later)
+    assert token2
+    second = await starboard_service.get_entry(db, GUILD, 500)
+    assert second is not None
+    assert second.attempt_at == first.attempt_at
+    assert second.pending_channel_id == BOARD

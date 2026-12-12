@@ -436,10 +436,17 @@ class Starboard(commands.Cog):
         star_count: int,
     ) -> None:
         """転載する。確保したあとにもう一度、設定・許可・チャンネルの安全性を確かめてから送る。"""
+        # 転載先を先に決めて、送る直前に変わっていないことを確かめる（変っていたら送らない）。
+        latest = await starboard_service.get_config(self.bot.db, guild.id)
+        reason = await self._publish_problem(guild, channel, latest, config)
+        if reason is not None:
+            logger.info("スターボードの転載を見送りました guild=%s message=%s: %s", guild.id, message.id, reason)
+            return
+        board = guild.get_channel(latest.board_channel_id)
         previous = await starboard_service.get_entry(self.bot.db, guild.id, message.id)
-        # 前回の送信結果が分からない行（送信中）を引き継いでいるなら、消さずに残す
-        # （消すと、次のリアクションで二重に転載してしまう）。
-        recovering = previous is not None and not previous.posted
+        # 前回の送信結果が分からない行（`attempt_at` があるのに未記録）を引き継ぐ。
+        # 送信を試みていない行（確保だけ・失敗して送っていない行）は、二重の心配がない。
+        recovering = previous is not None and not previous.posted and previous.attempt_at is not None
         token = await starboard_service.claim_post(
             self.bot.db,
             guild.id,
@@ -451,10 +458,11 @@ class Starboard(commands.Cog):
         if token is None:
             return
 
-        async def abort(reason: str) -> None:
-            logger.info("スターボードの転載を見送りました guild=%s message=%s: %s", guild.id, message.id, reason)
-            if recovering:
-                # 前回の送信結果を確かめられていない行は、確保を残して次の機会に引き継ぐ。
+        async def abort(note: str, *, keep: bool) -> None:
+            logger.info("スターボードの転載を見送りました guild=%s message=%s: %s", guild.id, message.id, note)
+            if keep:
+                # 送信したかどうかを確かめられていない行は残す（消すと次のリアクションで
+                # 二重に転載してしまう）。
                 logger.warning(
                     "スターボードの転載結果が未確定のため、確保を残します guild=%s message=%s", guild.id, message.id
                 )
@@ -462,17 +470,21 @@ class Starboard(commands.Cog):
             await starboard_service.release_claim(self.bot.db, guild.id, message.id, token=token)
 
         # 確保のあと（DB の書き込みを待つ間）に、転載先・許可・公開状態・投票ルールが
-        # 変わっている可能性がある。送る直前に読み直し、1 つでも崩れていたら送らない。
+        # 変わっている可能性がある。1 つでも崩れていたら送らない。
         latest = await starboard_service.get_config(self.bot.db, guild.id)
         reason = await self._publish_problem(guild, channel, latest, config)
         if reason is not None:
-            await abort(reason)
+            await abort(reason, keep=recovering)
             return
-        board = guild.get_channel(latest.board_channel_id)
+        if latest.board_channel_id != getattr(board, "id", None):
+            # 転載先が変わった。古い転載先へ送らない（次のリアクションで新しい転載先に送る）。
+            await abort("転載先が変わりました", keep=recovering)
+            return
         if recovering:
-            # 前回の送信が「送ったが記録できなかった」可能性がある。転載先に同じ元メッセージの
-            # 投稿が既にあれば、それを引き継ぐ（再起動で二重に転載しない）。
-            state, existing = await self._find_existing_post(board, message, attempt_at=previous.updated_at)
+            # 前回の送信が「送ったが記録できなかった」可能性がある。**そのときの転載先**に
+            # 同じ元メッセージの投稿が既にあれば、それを引き継ぐ（再起動で二重に転載しない）。
+            destination = guild.get_channel(previous.pending_channel_id) if previous.pending_channel_id else None
+            state, existing = await self._find_existing_post(destination, message, attempt_at=previous.attempt_at)
             if state == HISTORY_FOUND and existing is not None:
                 await starboard_service.complete_post(
                     self.bot.db,
@@ -480,7 +492,7 @@ class Starboard(commands.Cog):
                     message.id,
                     token=token,
                     board_message_id=existing.id,
-                    board_channel_id=board.id,
+                    board_channel_id=destination.id,
                     star_count=star_count,
                 )
                 logger.info(
@@ -498,11 +510,18 @@ class Starboard(commands.Cog):
                     message.id,
                 )
                 return
-        # 履歴の取得を待つ間にも状態が変わりうる。送る直前にもう一度確かめる。
+        # 履歴の取得を待つ間にも状態が変わりうる。送る直前にもう一度、同じ転載先で確かめる。
         latest = await starboard_service.get_config(self.bot.db, guild.id)
         reason = await self._publish_problem(guild, channel, latest, config)
-        if reason is not None:
-            await abort(reason)
+        if reason is not None or latest.board_channel_id != getattr(board, "id", None):
+            await abort(reason or "転載先が変わりました", keep=recovering)
+            return
+        # 「送ったが記録できなかった」を後から確かめられるよう、送る前に試行時刻と転載先を残す。
+        marked = await starboard_service.mark_attempt(
+            self.bot.db, guild.id, message.id, token=token, board_channel_id=board.id
+        )
+        if not marked:
+            await abort("確保が変わっていました", keep=False)
             return
         embed = self._post_embed(message, channel, star_count=star_count, emoji=config.emoji)
         try:
@@ -514,7 +533,8 @@ class Starboard(commands.Cog):
                 board.id,
                 message.id,
             )
-            await abort("送信に失敗しました")
+            # 届いたか分からない失敗（5xx・タイムアウト）がありうるので、確保は残す。
+            await abort("送信に失敗しました", keep=True)
             return
         recorded = await starboard_service.complete_post(
             self.bot.db,
@@ -577,11 +597,23 @@ class Starboard(commands.Cog):
         """転載先に、同じ元メッセージの転載が既にないか探す（再起動時の重複防止）。
 
         戻り値は（`HISTORY_FOUND` / `HISTORY_ABSENT` / `HISTORY_UNKNOWN`, 見つかった投稿）。
-        履歴を読めないとき・直近の窓を使い切っても前回の送信時刻まで届かないときは
-        `HISTORY_UNKNOWN`（「無い」と決めつけない＝二重投稿を避ける）。
+        転載先が無い・履歴を読む権限が無い・履歴を読めないとき・直近の窓を使い切っても
+        前回の送信時刻まで届かないときは `HISTORY_UNKNOWN`（「無い」と決めつけない＝
+        二重投稿を避ける）。
         """
         jump_url = str(getattr(message, "jump_url", "") or "")
         if not jump_url or not isinstance(board, discord.TextChannel):
+            return HISTORY_UNKNOWN, None
+        me = getattr(getattr(board, "guild", None), "me", None)
+        if me is None:
+            # Bot のメンバー情報が分からない（権限を確かめられない）。履歴を読めば分かるので進む。
+            me = getattr(self.bot, "user", None)
+        if not getattr(board.permissions_for(me), "read_message_history", False):
+            # 権限が無いと Discord は例外ではなく空の履歴を返すため、権限で先に判断する。
+            logger.warning(
+                "スターボードの転載先で「メッセージ履歴を読む」権限がないため、重複を確認できません board=%s",
+                board.id,
+            )
             return HISTORY_UNKNOWN, None
         bot_id = getattr(self.bot.user, "id", None)
         attempt_time = parse_datetime(attempt_at)
