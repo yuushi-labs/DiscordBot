@@ -284,9 +284,7 @@ class TicketPanelView(discord.ui.View):
             return
         # 公開チャンネルにはチケットの存在（作成者・チャンネル名）も残さない。
         # 権限は送信の直前に Discord から取り直す（キャッシュの遅れで公開先に送らない）。
-        fresh, problem = await fetch_private_log_channel(
-            interaction.guild, log_channel.id, leak_note=TICKET_LEAK_NOTE
-        )
+        fresh, problem = await fetch_private_log_channel(interaction.guild, log_channel.id, leak_note=TICKET_LEAK_NOTE)
         if fresh is None:
             logger.warning("チケットログの送信を中止しました（%s）: %s", problem, log_channel.id)
             return
