@@ -424,13 +424,6 @@ async def apply_guild_settings(
         raise ValueError("変更する項目を指定してください。")
     current = await guild_settings.get_settings(db, guild_id)
     role_validation.validate_role_and_channel_fields(bot_bridge.find_guild(guild_id), fields, current=current)
-    # 変わっていないログチャンネルは保存しない（検証した基準と同じ値で比べる）。
-    # 検証の後・保存の前に他の保存が公開チャンネルから直した場合、古い値を書き戻して
-    # 公開に戻してしまうため（2026-12-12・Qodo 指摘）。
-    if fields.get("log_channel_id") is not None and fields["log_channel_id"] == current.log_channel_id:
-        fields.pop("log_channel_id", None)
-    if not fields:
-        return current
     return await guild_settings.update_settings(
         db,
         guild_id,
@@ -438,6 +431,9 @@ async def apply_guild_settings(
         audit=audit,
         dry_run_disable_authorized=dry_run_disable_authorized,
         ai_fields_authorized=ai_fields_authorized,
+        # 検証した基準のログチャンネルを渡す（書き込みトランザクション内で最新値と照合し、
+        # 検証後に別の保存が直していれば上書きしない）。
+        log_channel_checked_against=current.log_channel_id,
         **fields,
     )
 

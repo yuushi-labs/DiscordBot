@@ -14,11 +14,11 @@ from discord.ext import commands
 from cogs.ui import (
     channel_usable_problem,
     error_embed,
+    fetch_private_log_channel,
     field,
     info_embed,
     parse_role_ids,
     personal_reply,
-    private_log_channel_problem,
     success_embed,
     warning_embed,
 )
@@ -29,6 +29,9 @@ if TYPE_CHECKING:
     from main import DiscordBot
 
 logger = logging.getLogger(__name__)
+
+# ログ送信先の判定で使う「なぜ非公開が必要か」の説明（チケット共通）。
+TICKET_LEAK_NOTE = "チケットの会話ログには、利用者の非公開の相談内容が含まれるため、"
 
 
 def panel_embed() -> discord.Embed:
@@ -281,7 +284,9 @@ class TicketPanelView(discord.ui.View):
             return
         # 公開チャンネルにはチケットの存在（作成者・チャンネル名）も残さない。
         # 権限は送信の直前に Discord から取り直す（キャッシュの遅れで公開先に送らない）。
-        fresh, problem = await _fresh_log_channel(interaction.guild, log_channel.id)
+        fresh, problem = await fetch_private_log_channel(
+            interaction.guild, log_channel.id, leak_note=TICKET_LEAK_NOTE
+        )
         if fresh is None:
             logger.warning("チケットログの送信を中止しました（%s）: %s", problem, log_channel.id)
             return
@@ -722,7 +727,7 @@ async def _send_transcript(
     if channel_id:
         # キャッシュ（`get_channel`）は権限変更が Gateway で届くまで古いことがあるため、
         # 送信の直前に Discord から取り直す（削除・権限確認不能もここで分かる）。
-        log_channel, warning = await _fresh_log_channel(guild, channel_id)
+        log_channel, warning = await fetch_private_log_channel(guild, channel_id, leak_note=TICKET_LEAK_NOTE)
         if warning is not None:
             logger.warning(
                 "チケット会話ログの送信を中止しました guild=%s channel=%s: %s", guild.id, channel_id, warning
@@ -754,32 +759,6 @@ async def _send_transcript(
     if creator_sent:
         return True, warning
     return False, warning
-
-
-async def _fresh_log_channel(guild: discord.Guild, channel_id: int) -> tuple[discord.TextChannel | None, str | None]:
-    """ログ送信先を Discord から取り直して検証する（送信の直前にだけ使う）。
-
-    `guild.get_channel()` はキャッシュなので、Discord 側で公開に変えた直後の短い間は
-    古い権限を見る。非公開の内容を送る直前だけは REST で取り直し、取得できない・
-    種別違い・公開（または判定不能）なら `(None, 理由)` を返す（fail-closed）。
-    戻り値の 2 番目が `None` のときだけ、そのチャンネルへ送ってよい。
-    """
-    try:
-        channel = await guild.fetch_channel(channel_id)
-    except discord.NotFound:
-        return None, f"ログチャンネル `{channel_id}` が見つかりません（削除された可能性があります）。"
-    except (discord.Forbidden, discord.HTTPException):
-        return None, (f"ログチャンネル `{channel_id}` の権限を確認できませんでした（Discord へ問い合わせできません）。")
-    if not isinstance(channel, discord.TextChannel):
-        return None, f"ログチャンネル `{channel_id}` はテキストチャンネルではありません。"
-    if problem := private_log_channel_problem(
-        channel,
-        guild,
-        guild.me,
-        leak_note="チケットの会話ログには、利用者の非公開の相談内容が含まれるため、",
-    ):
-        return None, problem
-    return channel, None
 
 
 # 送信を止めた理由が変わったときだけ管理者へ DM する（再試行で同じ DM を繰り返さない）。
@@ -859,7 +838,7 @@ async def _log_claim(
     if not isinstance(log_channel, discord.TextChannel):
         return
     # 公開チャンネルにはチケットの担当者・作成者も残さない（送信直前に権限を取り直す）。
-    fresh, problem = await _fresh_log_channel(interaction.guild, log_channel.id)
+    fresh, problem = await fetch_private_log_channel(interaction.guild, log_channel.id, leak_note=TICKET_LEAK_NOTE)
     if fresh is None:
         logger.warning("チケット担当ログの送信を中止しました（%s）: %s", problem, log_channel.id)
         return

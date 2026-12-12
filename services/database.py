@@ -951,7 +951,8 @@ class Database:
         if self._in_transaction():
             raise RuntimeError(_locked_by_caller("backup_to"))
         if str(self.path) == ":memory:":
-            # ファイルでない DB は別の接続から見えないので、共有接続で実行する。
+            # ファイルでない DB は別の接続から見えないので、共有接続で実行する
+            # （この経路だけは `db.read()` の呼び出しを待たせる。本番はファイル DB のみ）。
             async with self._write_lock:
                 await self.conn.execute("VACUUM INTO ?", (str(target),))
                 await self.conn.commit()

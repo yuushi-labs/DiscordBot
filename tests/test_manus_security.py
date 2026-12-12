@@ -621,3 +621,23 @@ async def test_apply_draft_uses_the_validated_baseline_for_the_log_channel(bot, 
 
     stored = await guild_settings.get_settings(db, GUILD)
     assert stored.log_channel_id == 777, "検証していない値（555）を書き戻さない"
+
+
+async def test_update_settings_does_not_restore_a_stale_log_channel(db: Database):
+    """検証の後に別の保存がログチャンネルを直したら、古い値で上書きしない（期待値チェック）。"""
+    await guild_settings.update_settings(db, GUILD, log_channel_id=555)
+    checked = (await guild_settings.get_settings(db, GUILD)).log_channel_id
+    # 検証の後・保存の前に、別の保存が非公開の 777 へ直した。
+    await guild_settings.update_settings(db, GUILD, log_channel_id=777)
+
+    await guild_settings.update_settings(
+        db,
+        GUILD,
+        log_channel_checked_against=checked,
+        log_channel_id=555,
+        preset="strict",
+    )
+
+    stored = await guild_settings.get_settings(db, GUILD)
+    assert stored.log_channel_id == 777, "検証後に直された値を古い値で戻さない"
+    assert stored.preset == "strict", "他の項目は保存する"

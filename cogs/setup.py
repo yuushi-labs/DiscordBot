@@ -634,6 +634,8 @@ async def _apply_draft(
         dry_run_disable_authorized=actor_is_admin,
         # この経路は呼び出し前に Bot のライブ状態（ギルドのロール）で検証済み。
         dry_run_disable_role_validated=True,
+        # 検証した基準のログチャンネル（検証後に別の保存が直していれば上書きしない）。
+        log_channel_checked_against=current.log_channel_id,
         **changes,
     )
 
