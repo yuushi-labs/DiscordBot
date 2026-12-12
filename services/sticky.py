@@ -42,6 +42,13 @@ MAX_LISTED_STICKIES = 50
 MAX_PAUSE_REASON_LENGTH = 200
 
 
+class SendingUnresolved(Exception):
+    """送信途中の投稿を照合できず、削除を確定できない（登録と印は残す）。
+
+    Cog の再読み込みでクラスが作り直されても同じ型で受け取れるよう、`services` 側に置く。
+    """
+
+
 @dataclass(slots=True)
 class StickyConfig:
     """ギルド単位のスティッキー設定（既定は OFF）。"""

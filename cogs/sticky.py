@@ -58,10 +58,12 @@ RECONCILE_HISTORY_LIMIT = 200
 RECONCILE_CLOCK_SKEW_SECONDS = 300
 # 削除確認 Button の状態（`view_states` の種別）。
 REMOVE_KIND = "sticky_remove"
+# `/sticky list` の Embed の合計文字数の目安（Discord の上限 6000 文字に余裕を持たせる）。
+LIST_EMBED_BUDGET = 5200
 
 
-class SendingUnresolved(Exception):
-    """送信途中の投稿を照合できず、削除を確定できない（登録と印は残す）。"""
+# 送信途中の投稿を照合できないときの例外（再読み込みでも同じ型になるよう `services` 側で定義）。
+SendingUnresolved = sticky_service.SendingUnresolved
 
 
 def _safe_text(value: Any) -> str:
@@ -160,6 +162,7 @@ class StickyRemoveView(discord.ui.View):
                 actor_id=interaction.user.id,
                 actor_name=str(interaction.user),
                 expected_created_at=expected_created_at,
+                allow_unresolved=bool(state.payload.get("force")),
             )
         except SendingUnresolved:
             # 送信途中の投稿が残っているかもしれない。投稿 ID を知らないまま登録を消すと、
@@ -345,6 +348,35 @@ class Sticky(commands.Cog):
     async def on_ready(self) -> None:
         # 送信の途中で止まった投稿を照合して引き継ぐ（再起動後に二重に貼らない）。
         await self._reconcile_sending()
+        # オフライン中に消えたチャンネルの登録を片付ける（上限と一覧を埋めない）。
+        await self._prune_missing_channels()
+
+    async def _prune_missing_channels(self) -> None:
+        """起動時に、存在しないチャンネルの登録を解除する（削除イベントを取りこぼした分）。"""
+        for guild in list(self.bot.guilds):
+            await self._prune_guild_missing_channels(guild)
+
+    async def _prune_guild_missing_channels(self, guild: discord.Guild) -> None:
+        """そのギルドの、消えたチャンネルの登録を解除する。"""
+        try:
+            state = await self._guild_state(guild.id, fresh=True)
+        except Exception:
+            logger.exception("スティッキーの設定を読めませんでした guild=%s", guild.id)
+            return
+        if not state.config.enabled:
+            return
+        for channel_id in list(state.stickies):
+            if guild.get_channel(channel_id) is not None:
+                continue
+            try:
+                # キャッシュに無いだけなら、ここで見つかる。
+                await guild.fetch_channel(channel_id)
+            except discord.NotFound:
+                await self._drop_missing_channel(guild, channel_id)
+            except Exception:
+                logger.warning(
+                    "スティッキーのチャンネルを確認できませんでした guild=%s channel=%s", guild.id, channel_id
+                )
 
     async def _reconcile_sending(self) -> None:
         try:
@@ -385,9 +417,13 @@ class Sticky(commands.Cog):
             return True
         guild = self.bot.get_guild(guild_id)
         if guild is None:
-            # サーバーにいない・取得できない。投稿できる見込みが無いので印だけ消す。
-            await sticky_service.clear_sending(self.bot.db, guild_id, channel_id)
-            return True
+            # キャッシュに無いだけかもしれない。投稿が残っている可能性を消せないので印は残す。
+            logger.warning(
+                "送信途中のスティッキーを照合できません（サーバーが見つかりません。印を残します）guild=%s channel=%s",
+                guild_id,
+                channel_id,
+            )
+            return False
         channel = guild.get_channel(channel_id)
         if channel is None:
             # キャッシュに無いだけかもしれないので、取り直してから判断する。
@@ -621,7 +657,9 @@ class Sticky(commands.Cog):
         debounce: bool = True,
     ) -> None:
         try:
-            state = await self._guild_state(guild.id, fresh=True)
+            # デバウンス待ちの前に毎回 DB を読み直さない（新着のたびに読むと、すぐ取り消される
+            # タスクのために 2 クエリずつ消費する）。待ったあとの判断は下のループで読み直す。
+            state = await self._guild_state(guild.id)
             if not state.config.enabled:
                 return
             sticky = state.active(channel.id)
@@ -859,8 +897,11 @@ class Sticky(commands.Cog):
             )
             return None
         except discord.HTTPException:
-            await sticky_service.clear_sending(self.bot.db, guild.id, channel.id)
-            logger.warning("スティッキーの投稿に失敗しました guild=%s channel=%s", guild.id, channel.id)
+            # 5xx などは「届いたか分からない」。印を残して、次に照合してから貼り直す
+            # （消してしまうと、届いていた 1 件を見失って二重になる）。
+            logger.warning(
+                "スティッキーの投稿の結果が分かりません（印を残します）guild=%s channel=%s", guild.id, channel.id
+            )
             return None
 
         try:
@@ -876,13 +917,16 @@ class Sticky(commands.Cog):
             # 記録できなかった（DB エラー等）。古い 1 件はもう消しているので、残すと
             # 次回の貼り直しで二重になる。自分が貼った 1 件を取り消す。
             logger.exception("スティッキーの投稿を記録できませんでした guild=%s channel=%s", guild.id, channel.id)
-            await self._discard_message(guild, channel, message)
+            if await self._discard_message(guild, channel, message):
+                # 貼った 1 件を消せたので、送信の印も残さない（次回の照合で詰まらない）。
+                await sticky_service.clear_sending(self.bot.db, guild.id, channel.id)
             return None
         self.forget_guild(guild.id)
         if not recorded:
             # 別の経路が先に投稿した・一時停止・削除・作り直された。自分が貼った 1 件は消す。
             logger.info("スティッキーの記録が更新されなかったため、貼った 1 件を消します channel=%s", channel.id)
-            await self._discard_message(guild, channel, message)
+            if await self._discard_message(guild, channel, message):
+                await sticky_service.clear_sending(self.bot.db, guild.id, channel.id)
             return None
         return message
 
@@ -946,17 +990,48 @@ class Sticky(commands.Cog):
 
     # -- 共通 UI -------------------------------------------------------------
     async def _defer(self, ctx: commands.Context) -> None:
-        """スラッシュ実行は 3 秒ルールに間に合わせるため、DB・送信の前に応答を保留する。"""
+        """スラッシュ実行は 3 秒ルールに間に合わせるため、DB・送信の前に応答を保留する。
+
+        `ephemeral=True` で保留する（保留の公開範囲を後続の返信が引き継ぐため、非公開
+        チャンネルの本文プレビューが公開側に出ないようにする）。
+        """
         if ctx.interaction is not None and not ctx.interaction.response.is_done():
-            await ctx.defer()
+            await ctx.defer(ephemeral=True)
 
     async def _reply(self, ctx: commands.Context, embed: discord.Embed) -> None:
-        """管理向けの返信（スラッシュでは実行者だけに表示する）。"""
-        await ctx.send(
-            embed=embed,
-            ephemeral=ctx.interaction is not None,
-            allowed_mentions=discord.AllowedMentions.none(),
-        )
+        """管理向けの返信（スラッシュでは実行者だけに表示する）。
+
+        interaction が期限切れになると `ctx.send()` は通常の公開送信へ落ちるため、
+        スラッシュでは followup を直接使い、送れないときは何も投稿しない。
+        """
+        interaction = ctx.interaction
+        if interaction is not None:
+            try:
+                await interaction.followup.send(
+                    embed=embed,
+                    ephemeral=True,
+                    allowed_mentions=discord.AllowedMentions.none(),
+                )
+            except discord.HTTPException:
+                logger.warning("スティッキーの返信を送れませんでした（interaction の期限切れ）", exc_info=True)
+            return
+        await ctx.send(embed=embed, allowed_mentions=discord.AllowedMentions.none())
+
+    async def _send_admin_prompt(self, ctx: commands.Context, embed: discord.Embed) -> discord.Message | None:
+        """確認用のメッセージを送る（スラッシュでは実行者だけに表示し、失敗したら何も出さない）。"""
+        interaction = ctx.interaction
+        if interaction is not None:
+            try:
+                return await interaction.followup.send(
+                    embed=embed,
+                    ephemeral=True,
+                    allowed_mentions=discord.AllowedMentions.none(),
+                    wait=True,
+                )
+            except discord.HTTPException:
+                logger.warning("スティッキーの確認を送れませんでした（interaction の期限切れ）", exc_info=True)
+                return None
+        return await ctx.send(embed=embed, allowed_mentions=discord.AllowedMentions.none())
 
     @staticmethod
     def _slash(ctx: commands.Context) -> bool:
@@ -1045,10 +1120,12 @@ class Sticky(commands.Cog):
         detail: dict[str, Any] | None = None,
     ) -> None:
         """設定以外の管理操作（登録・削除・一時停止）を記録する。"""
-        try:
-            await sticky_service.touch_config(self.bot.db, guild_id, updated_by=actor_id)
-        except Exception:
-            logger.exception("スティッキーの管理操作の更新者を記録できませんでした guild=%s", guild_id)
+        if actor_id is not None:
+            # 自動の操作（actor_id が None）で最終変更者を NULL に上書きしない。
+            try:
+                await sticky_service.touch_config(self.bot.db, guild_id, updated_by=actor_id)
+            except Exception:
+                logger.exception("スティッキーの管理操作の更新者を記録できませんでした guild=%s", guild_id)
         self.forget_guild(guild_id)
         try:
             config = await audit_service.get_config(self.bot.db, guild_id)
@@ -1076,12 +1153,16 @@ class Sticky(commands.Cog):
         actor_id: int | None,
         actor_name: str | None = None,
         expected_created_at: str | None = None,
+        allow_unresolved: bool = False,
     ) -> bool | None:
         """登録を消し、貼ってあったメッセージも消す。
 
         貼ってあるメッセージの削除を先に確かめてから登録を消す（削除に失敗したときに
         投稿 ID を失わない）。削除できなかった場合は例外（`Forbidden` / `HTTPException`）
         を送出し、登録は残す。登録が無い・確認した登録と違う場合は None。
+
+        `allow_unresolved=True` は、送信途中の投稿を照合できないときでも管理者の指示で
+        印ごと消す（残った投稿は手動で確認・削除してもらう）。
         """
         # 進行中の貼り直し（削除→送信）と直列化する。
         async with self._lock_for(channel_id):
@@ -1094,7 +1175,14 @@ class Sticky(commands.Cog):
             if sticky.pending_since is not None:
                 # 送信途中の投稿が残っているかもしれない。照合できるまで削除しない
                 # （投稿 ID を知らないまま登録を消すと、孤児の投稿が残る）。
-                if not await self._reconcile_channel_locked(guild_id, channel_id, sticky=sticky):
+                if allow_unresolved:
+                    await sticky_service.clear_sending(self.bot.db, guild_id, channel_id)
+                    logger.warning(
+                        "送信途中の印を残したまま、管理者の指示で削除します guild=%s channel=%s",
+                        guild_id,
+                        channel_id,
+                    )
+                elif not await self._reconcile_channel_locked(guild_id, channel_id, sticky=sticky):
                     raise SendingUnresolved("送信途中の投稿を照合できませんでした。")
                 sticky = await sticky_service.get_sticky(self.bot.db, guild_id, channel_id)
                 if sticky is None:
@@ -1106,10 +1194,18 @@ class Sticky(commands.Cog):
             if sticky.last_message_id is not None:
                 guild = self.bot.get_guild(guild_id)
                 channel = guild.get_channel(channel_id) if guild is not None else None
-                if isinstance(channel, discord.TextChannel):
-                    with contextlib.suppress(discord.NotFound):
-                        await channel.get_partial_message(sticky.last_message_id).delete()
-                    # Forbidden / HTTPException は呼び出し側で扱う（登録は残す）。
+                if channel is None and guild is not None:
+                    # キャッシュに無いだけかもしれない。REST で取り直す。
+                    try:
+                        channel = await guild.fetch_channel(channel_id)
+                    except discord.NotFound:
+                        channel = None
+                # 取り直せないときも、ID だけでメッセージを消せる口を使う
+                # （キャッシュに無いことを理由に投稿 ID を失わない）。
+                messageable = channel if channel is not None else self.bot.get_partial_messageable(channel_id)
+                with contextlib.suppress(discord.NotFound):
+                    await messageable.get_partial_message(sticky.last_message_id).delete()
+                # Forbidden / HTTPException は呼び出し側で扱う（登録は残す）。
             removed = await sticky_service.remove_sticky(
                 self.bot.db, guild_id, channel_id, expected_created_at=sticky.created_at
             )
@@ -1196,6 +1292,8 @@ class Sticky(commands.Cog):
         async with self._config_lock(ctx.guild.id):
             if await self._save(ctx, enabled=True) is None:
                 return
+            # ON にする前に、消えたチャンネルの登録を片付ける（上限を無駄に使わない）。
+            await self._prune_guild_missing_channels(ctx.guild)
             scheduled = await self._schedule_guild_stickies(ctx.guild, force=True)
             note = (
                 f"{scheduled} 件のチャンネルに貼り直します。"
@@ -1315,10 +1413,18 @@ class Sticky(commands.Cog):
         await self._reply(ctx, success_embed(title, body))
 
     @sticky_group.command(name="remove", description="チャンネルの固定メッセージを削除します（確認ボタン付き）。")
-    @app_commands.describe(channel="対象のテキストチャンネル（省略すると実行したチャンネル）")
+    @app_commands.describe(
+        channel="対象のテキストチャンネル（省略すると実行したチャンネル）",
+        force="前回の送信結果を確認できないときも、登録と印を消します（残った投稿は手動で削除）",
+    )
     @commands.guild_only()
     @commands.has_guild_permissions(administrator=True)
-    async def remove_command(self, ctx: commands.Context, channel: discord.TextChannel | None = None) -> None:
+    async def remove_command(
+        self,
+        ctx: commands.Context,
+        channel: discord.TextChannel | None = None,
+        force: bool = False,
+    ) -> None:
         await self._defer(ctx)
         if ctx.guild is None:
             return
@@ -1342,11 +1448,14 @@ class Sticky(commands.Cog):
             "\n貼ってあるメッセージも消します。実行するには下の「削除する」を押してください"
             "（押せるのは管理者だけです）。"
         )
-        message = await ctx.send(
-            embed=warning_embed("⚠️ スティッキーの削除", detail),
-            ephemeral=self._slash(ctx),
-            allowed_mentions=discord.AllowedMentions.none(),
-        )
+        if force:
+            detail += (
+                "\n\n⚠️ 前回の送信結果を確認できないときも、登録と送信の印を消します。"
+                "残った投稿はチャンネルから手動で削除してください。"
+            )
+        message = await self._send_admin_prompt(ctx, warning_embed("⚠️ スティッキーの削除", detail))
+        if message is None:
+            return
         try:
             # 押せるボタンを見せる前に確認の状態を保存する（保存できなければ押しても動かない）。
             await view_state.save(
@@ -1358,6 +1467,8 @@ class Sticky(commands.Cog):
                     "channel_id": target.id,
                     # この確認を出した時点の登録（世代）。作り直された登録を誤って消さない。
                     "created_at": sticky.created_at,
+                    # 送信結果を確認できないときも消すか（管理者が明示したときだけ）。
+                    "force": bool(force),
                     "status": view_state.STATUS_PENDING,
                 },
             )
@@ -1394,7 +1505,7 @@ class Sticky(commands.Cog):
         embed = info_embed(
             "📌 スティッキーの一覧", f"{len(stickies)} 件（上限 {sticky_service.MAX_STICKIES_PER_GUILD} 件）"
         )
-        for sticky in stickies:
+        for index, sticky in enumerate(stickies):
             posted_at = parse_datetime(sticky.last_posted_at)
             when = discord.utils.format_dt(posted_at, "R") if posted_at is not None else "未投稿"
             if sticky.paused and sticky.paused_reason:
@@ -1405,7 +1516,12 @@ class Sticky(commands.Cog):
             if self._slash(ctx):
                 # 非公開チャンネルの本文を公開返信に出さない（スラッシュは実行者だけに表示）。
                 detail = f"本文: {_safe_text(_preview(sticky.content))}\n{detail}"
-            field(embed, f"{_mention_channel(sticky.channel_id)}（{status}）", detail, inline=False)
+            name = f"{_mention_channel(sticky.channel_id)}（{status}）"
+            # Embed 全体の上限（6000 文字）に近づいたら、残りは件数だけ伝える。
+            if len(embed) + len(name) + len(detail) > LIST_EMBED_BUDGET or len(embed.fields) >= 24:
+                field(embed, "ほか", f"{len(stickies) - index} 件は表示していません（上限に達しました）。")
+                break
+            field(embed, name, detail, inline=False)
         await self._reply(ctx, embed)
 
     @sticky_group.command(name="interval", description="デバウンスと再投稿間隔の下限（秒）を設定します。")

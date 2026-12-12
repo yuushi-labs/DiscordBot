@@ -1447,3 +1447,158 @@ def test_schema_v15_adds_pending_content():
     assert database_module.SCHEMA_VERSION == 15
     versions = dict(database_module.MIGRATIONS)
     assert "pending_content" in versions[15]
+
+
+async def test_post_keeps_the_mark_when_the_send_result_is_unclear(bot, db):
+    """5xx など「届いたか分からない」失敗では印を残し、次に照合してから貼る。"""
+    cog = bot.get_cog("Sticky")
+    await sticky_service.save_config(db, GUILD, enabled=True)
+    await sticky_service.upsert_sticky(db, GUILD, CHANNEL, "本文")
+    error = discord.HTTPException(SimpleNamespace(status=500, reason="Server Error"), "boom")
+    channel = _FakeChannel(send_error=error)
+
+    assert await cog._post(_fake_guild(), channel) is None
+    sticky = await sticky_service.get_sticky(db, GUILD, CHANNEL)
+    assert sticky.pending_since is not None
+    assert sticky.pending_content == "本文"
+    assert channel.sent == []
+
+
+async def test_post_clears_the_mark_after_discarding_an_unrecorded_message(bot, db, monkeypatch):
+    """記録できなかった 1 件を消せたら、送信の印も残さない。"""
+    cog = bot.get_cog("Sticky")
+    await sticky_service.save_config(db, GUILD, enabled=True)
+    await sticky_service.upsert_sticky(db, GUILD, CHANNEL, "本文")
+    channel = _FakeChannel()
+
+    async def not_recorded(*args, **kwargs):
+        return False
+
+    monkeypatch.setattr(sticky_service, "record_post", not_recorded)
+
+    assert await cog._post(_fake_guild(), channel) is None
+    assert channel.sent_deleted
+    assert (await sticky_service.get_sticky(db, GUILD, CHANNEL)).pending_since is None
+
+
+async def test_reconcile_keeps_the_mark_when_the_guild_is_not_cached(bot, db):
+    """サーバーがキャッシュに無いだけで、印を消さない。"""
+    cog = bot.get_cog("Sticky")
+    await sticky_service.save_config(db, GUILD, enabled=True)
+    await sticky_service.upsert_sticky(db, GUILD, CHANNEL, "本文")
+    sticky = await sticky_service.get_sticky(db, GUILD, CHANNEL)
+    assert await sticky_service.begin_send(db, GUILD, CHANNEL, expected_created_at=sticky.created_at)
+
+    with _patched_guild(cog, None):
+        assert await cog._reconcile_channel(GUILD, CHANNEL) is False
+
+    assert (await sticky_service.get_sticky(db, GUILD, CHANNEL)).pending_since is not None
+
+
+async def test_remove_deletes_via_partial_messageable_when_the_channel_is_uncached(bot, db, monkeypatch):
+    """チャンネルがキャッシュに無くても、投稿 ID を失わずに消す。"""
+    cog = bot.get_cog("Sticky")
+    await sticky_service.upsert_sticky(db, GUILD, CHANNEL, "本文")
+    await sticky_service.record_post(db, GUILD, CHANNEL, message_id=900, expected_last_message_id=None)
+    deleted: list[int] = []
+
+    class _Messageable:
+        def get_partial_message(self, message_id: int):
+            async def delete() -> None:
+                deleted.append(message_id)
+
+            return SimpleNamespace(id=message_id, delete=delete)
+
+    async def missing_channel(channel_id):
+        raise discord.NotFound(SimpleNamespace(status=404, reason="Not Found"), "Unknown Channel")
+
+    guild = SimpleNamespace(
+        id=GUILD,
+        me=SimpleNamespace(id=1),
+        get_channel=lambda channel_id: None,
+        fetch_channel=missing_channel,
+    )
+    monkeypatch.setattr(cog.bot, "get_partial_messageable", lambda channel_id: _Messageable())
+    monkeypatch.setattr(cog.bot, "get_guild", lambda guild_id: guild)
+
+    assert await cog.delete_sticky(GUILD, CHANNEL, actor_id=7) is True
+    assert deleted == [900]
+    assert await sticky_service.get_sticky(db, GUILD, CHANNEL) is None
+
+
+async def test_remove_force_clears_an_unresolved_marker(bot, db):
+    """管理者が force を選んだときは、照合できなくても登録と印を消す。"""
+    cog = bot.get_cog("Sticky")
+    await sticky_service.save_config(db, GUILD, enabled=True)
+    await sticky_service.upsert_sticky(db, GUILD, CHANNEL, "本文")
+    sticky = await sticky_service.get_sticky(db, GUILD, CHANNEL)
+    assert await sticky_service.begin_send(db, GUILD, CHANNEL, expected_created_at=sticky.created_at)
+    error = discord.HTTPException(SimpleNamespace(status=500, reason="Server Error"), "boom")
+    channel = _HistoryChannel([], history_error=error)
+    guild = SimpleNamespace(id=GUILD, me=SimpleNamespace(id=1), get_channel=lambda channel_id: channel)
+
+    with _patched_guild(cog, guild):
+        assert await cog.delete_sticky(GUILD, CHANNEL, actor_id=7, allow_unresolved=True) is True
+
+    assert await sticky_service.get_sticky(db, GUILD, CHANNEL) is None
+
+
+async def test_list_stays_within_the_embed_limit(bot, db, monkeypatch):
+    """登録が上限まであり本文も長くても、Embed の合計文字数の上限を超えない。"""
+    cog = bot.get_cog("Sticky")
+    await sticky_service.save_config(db, GUILD, enabled=True)
+    for index in range(sticky_service.MAX_STICKIES_PER_GUILD):
+        await sticky_service.upsert_sticky(db, GUILD, CHANNEL + index, "長い本文" * 40)
+    channel = _FakeTextChannel()
+    guild = SimpleNamespace(id=GUILD, me=SimpleNamespace(id=1), get_channel=lambda channel_id: channel)
+    ctx = _Ctx(guild, channel)
+    monkeypatch.setattr(cog, "_slash", staticmethod(lambda ctx: True))
+
+    await cog.list_command(ctx)
+
+    embed = ctx.sent[0]
+    assert len(embed) <= 6000
+    assert any(field.name == "ほか" for field in embed.fields)
+
+
+async def test_prune_removes_a_channel_deleted_while_offline(bot, db, monkeypatch):
+    """オフライン中に消えたチャンネルの登録を、起動時に片付ける。"""
+    cog = bot.get_cog("Sticky")
+    await sticky_service.save_config(db, GUILD, enabled=True)
+    await sticky_service.upsert_sticky(db, GUILD, CHANNEL, "本文")
+
+    async def missing_channel(channel_id):
+        raise discord.NotFound(SimpleNamespace(status=404, reason="Not Found"), "Unknown Channel")
+
+    guild = SimpleNamespace(
+        id=GUILD,
+        me=SimpleNamespace(id=1),
+        get_channel=lambda channel_id: None,
+        fetch_channel=missing_channel,
+    )
+    monkeypatch.setattr(cog.bot, "get_guild", lambda guild_id: guild)
+
+    await cog._prune_guild_missing_channels(guild)
+
+    assert await sticky_service.get_sticky(db, GUILD, CHANNEL) is None
+
+
+async def test_prune_keeps_a_channel_that_is_only_missing_from_the_cache(bot, db):
+    """キャッシュに無いだけで存在するチャンネルは消さない。"""
+    cog = bot.get_cog("Sticky")
+    await sticky_service.save_config(db, GUILD, enabled=True)
+    await sticky_service.upsert_sticky(db, GUILD, CHANNEL, "本文")
+
+    async def found_channel(channel_id):
+        return _FakeTextChannel(channel_id)
+
+    guild = SimpleNamespace(
+        id=GUILD,
+        me=SimpleNamespace(id=1),
+        get_channel=lambda channel_id: None,
+        fetch_channel=found_channel,
+    )
+
+    await cog._prune_guild_missing_channels(guild)
+
+    assert await sticky_service.get_sticky(db, GUILD, CHANNEL) is not None
