@@ -405,6 +405,18 @@ def _parse_env_entries(text: str) -> list[_EnvEntry]:
         raw_value = body[match.end() :]
         if _logical_key(token) == "":
             # python-dotenv は `''=...` の行を丸ごと無効として読み飛ばす（続きの行は別の設定）。
+            # 黙って捨てず、キー名 `''` として「追加できなかった項目」に残す。
+            entries.append(
+                _EnvEntry(
+                    key="''",
+                    key_token=token,
+                    value=raw_value,
+                    comments=tuple(comments),
+                    new_block=pending_blank and bool(entries),
+                    closed=False,
+                    exportable=False,
+                )
+            )
             comments = []
             pending_blank = False
             continue
@@ -496,7 +508,15 @@ def _malformed_detail(keys: list[str]) -> str:
 
 
 class _EnvTargetChanged(Exception):
-    """書き込み直前に `.env` のリンク先が変わった（最新の状態からやり直す）。"""
+    """書き込み直前に `.env` のリンク先や中身が変わった（最新の状態からやり直す）。"""
+
+
+class _EnvReadError(Exception):
+    """置換直前の確認で `.env` を読めなかった（やり直したうえで、読み取りエラーとして報告する）。"""
+
+    def __init__(self, error: OSError) -> None:
+        super().__init__(str(error))
+        self.error = error
 
 
 def _replace_file_atomically(
@@ -526,8 +546,8 @@ def _replace_file_atomically(
             if expected is not None and _read_env_bytes(path) != expected:
                 raise _EnvTargetChanged
         except OSError as error:
-            # 置換の直前に対象が消えた・読めなくなったのも「変わった」としてやり直す。
-            raise _EnvTargetChanged from error
+            # 置換の直前に対象が消えた・読めなくなったのもやり直す（原因は呼び出し側で区別する）。
+            raise _EnvReadError(error) from error
         os.replace(temporary, path)
     finally:
         # 失敗時（と置換前）に一時ファイルを残さない。成功時はすでに消えている。
@@ -563,6 +583,7 @@ def sync_env_from_example(
             skipped=True,
         )
 
+    read_error: OSError | None = None
     for _attempt in range(2):
         try:
             # `.env` のリンク先は毎回解決し直す（読む先と書く先を揃える）。
@@ -590,13 +611,17 @@ def sync_env_from_example(
             # 読んだ後にリンク先や中身が変わっていたら、最新の状態から作り直す。
             if _env_target(env_path) != target or _read_env_bytes(target) != env_bytes:
                 continue
-        except OSError:
+        except OSError as error:
+            read_error = error
             continue
         try:
             # 置換の直前にも、リンク先（通常ファイルがシンボリックリンクに変わる場合も含む）と
             # 中身が変わっていないかを確かめる。
             _replace_file_atomically(target, content, link=env_path, expected=env_bytes)
         except _EnvTargetChanged:
+            continue
+        except _EnvReadError as failure:
+            read_error = failure.error
             continue
         except OSError as error:
             return EnvSyncResult(ok=False, summary=f"`{env_name}` に書き込めませんでした", detail=str(error))
@@ -611,6 +636,8 @@ def sync_env_from_example(
             malformed_keys=malformed,
         )
 
+    if read_error is not None:
+        return EnvSyncResult(ok=False, summary=f"`{env_name}` を読み込めませんでした", detail=str(read_error))
     return EnvSyncResult(
         ok=False,
         summary="`.env` がほかの操作で書き換わったため、自動補完を見送りました（次回の起動か /update で再試行します）",

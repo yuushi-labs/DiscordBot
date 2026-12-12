@@ -543,6 +543,7 @@ def test_empty_single_quoted_name_is_ignored_like_dotenv(tmp_path: Path):
 
     # python-dotenv は `''=...` の行を無効として読み飛ばし、次の行は独立した設定として読む。
     assert result.added_keys == ["GOOD"]
+    assert result.malformed_keys == ["''"]  # 黙って捨てず、キー名だけ知らせる
     assert dotenv_values(tmp_path / ".env")["GOOD"] == "1"
 
 
@@ -577,6 +578,27 @@ def test_vanishing_env_during_final_check_is_retried_not_written(tmp_path: Path,
     assert result.ok is False
     assert "読み込めませんでした" in result.summary
     assert calls["count"] >= 4  # 即失敗せず、もう一度スナップショットを取っている
+
+
+def test_unreadable_env_reports_read_error_not_concurrent_edit(tmp_path: Path, monkeypatch):
+    _env(tmp_path, "DISCORD_TOKEN=x\n")
+    _example(tmp_path, "NEW_KEY=on\n")
+    real_read = update_module._read_env_bytes
+    calls = {"count": 0}
+
+    def failing_read(path: Path) -> bytes:
+        calls["count"] += 1
+        if calls["count"] >= 3:  # 置換直前の確認から読めない（権限エラー等）
+            raise PermissionError("denied")
+        return real_read(path)
+
+    monkeypatch.setattr(update_module, "_read_env_bytes", failing_read)
+
+    result = sync_env_from_example(tmp_path)
+
+    assert result.ok is False
+    assert "読み込めませんでした" in result.summary
+    assert "書き換わった" not in result.summary  # 実際には編集されていないので誤解させない
 
 
 def test_result_never_contains_values(tmp_path: Path):
