@@ -105,10 +105,10 @@ GENRES: tuple[Genre, ...] = (
     ),
     Genre(
         key="sticky",
-        label="固定・スター",
+        label="固定メッセージ",
         emoji="📌",
-        summary="チャンネルの下部に残る固定メッセージ（スティッキー）と、リアクションを集めた投稿を別チャンネルへ紹介するスターボードの設定です。",
-        cog_names=("Sticky", "Starboard"),
+        summary="チャンネルの下部に残る固定メッセージ（スティッキー）の登録と貼り直しです。",
+        cog_names=("Sticky",),
     ),
     Genre(
         key="starboard",
@@ -926,8 +926,9 @@ class Help(commands.Cog):
             try:
                 ephemeral = await asyncio.wait_for(ephemeral_public_enabled(ctx), SETTINGS_READ_TIMEOUT)
             except TimeoutError:
+                # 設定を読めないときは「実行者だけに表示」に倒し、非公開のはずの応答を公開しない。
                 logger.warning("一般コマンドの表示設定の読み込みがタイムアウトしました")
-                ephemeral = False
+                ephemeral = True
             await ctx.defer(ephemeral=ephemeral)
             deferred = True
         viewer = await resolve_viewer(self.bot, ctx.author, ctx.guild)

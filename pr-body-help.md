@@ -40,7 +40,7 @@
 
 ## テスト
 
-`tests/test_help.py` を 13 → 36 件に拡充（既存テストはページ分割に合わせて更新）。
+`tests/test_help.py` を 13 → 39 件に拡充（既存テストはページ分割に合わせて更新）。
 
 - ジャンル内ページ分割: 件数上限・文字数上限・25 フィールド / 5,800 文字以内・全ページで全コマンドを網羅・タイトルのページ表記
 - `HybridGroup` 親の非表示（一覧・ジャンル件数・検索）と、サブコマンド・`fallback` 付きグループ（`/embed create`）の表示・検索
@@ -64,9 +64,22 @@
 - Bot オーナー判定を `owner_id` → `owner_ids` → `application`（チームは admin / developer のみ）の順にし、`Bot.is_owner()` と同じ規則に。
 - 「サーバー管理」のジャンル概要から `/setup` の名指しを削除（一般メンバーの画面に非表示コマンド名を出さない）。
 
+## Qodo レビュー（2 回目）への対応
+
+- スラッシュ `/help` の可視性設定の読み込みも 1 秒で打ち切り、タイムアウト時は**実行者だけに表示（非公開）**に倒して先に `defer()` する（DB の `busy_timeout` 5 秒でも 3 秒の期限を使い切らず、非公開設定の応答を公開しない）。
+- アプリ情報のフォールバックは、チームがあればチームの admin / developer を先に判定し、チームでない場合だけ `application.owner.id` を比べる。
+- 登録簿が closed（Cog アンロード済み）で View を付けられないときも、defer 済みの `/help` 応答を案内文で完了させる。
+- `Viewer.in_guild` を追加し、DM では `@commands.guild_only()` 付きのグループを目次のショートカットから除く。
+- 検索の対象に先頭スラッシュ付きの名前（`/embed create`）も追加。
+- テストの interaction 偽物を `defer()` で acknowledged にし、見えないジャンルのエラーが `followup.send(ephemeral=True)` で返ることを検証。
+
+## main の取り込み
+
+- `main`（PR #16 マージ後）を取り込み、`main` で追加された `スターボード` ジャンルと `Starboard` Cog をそのまま使い、ジャンル定義の重複がないことをテストで固定（`test_each_cog_belongs_to_at_most_one_genre`）。CI / テストはマージ後の最終 head で実行しています。
+
 ## 動作確認
 
 - `python -m ruff check .` → All checks passed
 - `python -m ruff format --check .` → 115 files already formatted
-- `pytest`（分割実行）→ 850 件すべて成功（環境の `/tmp` が 128MB のため、`TMPDIR` をワークスペースへ向けて実行）
+- `pytest`（分割実行）→ 853 件すべて成功（環境の `/tmp` が 128MB のため、`TMPDIR` をワークスペースへ向けて実行）
 - CI（Python 3.11 / 3.12）で確認中

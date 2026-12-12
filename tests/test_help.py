@@ -67,6 +67,16 @@ def test_every_loaded_cog_has_a_genre(bot):
     assert not other, f"ジャンル未分類のコマンドがあります: {[command.qualified_name for command in other]}"
 
 
+def test_each_cog_belongs_to_at_most_one_genre():
+    """同じ Cog を複数のジャンルに書かない（GENRE_BY_COG の取り合いを防ぐ）。"""
+    owners: dict[str, list[str]] = {}
+    for genre in help_cog.GENRES:
+        for cog_name in genre.cog_names:
+            owners.setdefault(cog_name, []).append(genre.key)
+    duplicates = {cog: keys for cog, keys in owners.items() if len(keys) > 1}
+    assert not duplicates, f"複数のジャンルに属しています: {duplicates}"
+
+
 def test_every_genre_has_commands(bot):
     grouped = help_cog.commands_by_genre(bot)
     for genre in help_cog.GENRES:
@@ -389,7 +399,7 @@ async def test_slash_help_defers_even_when_settings_read_is_slow(bot, monkeypatc
         author=_member(),
         guild=GUILD,
         bot=bot,
-        defer=AsyncMock(side_effect=lambda **kwargs: calls.append("defer")),
+        defer=AsyncMock(side_effect=lambda **kwargs: calls.append(kwargs)),
         send=AsyncMock(),
     )
 
@@ -404,7 +414,9 @@ async def test_slash_help_defers_even_when_settings_read_is_slow(bot, monkeypatc
     await command_callback(cog, ctx)
     elapsed = time.monotonic() - started
 
-    assert calls == ["defer"]
+    assert len(calls) == 1
+    # 設定を読めないときは非公開（実行者だけ）に倒す（プライバシー設定の取り違え防止）。
+    assert calls[0]["ephemeral"] is True
     assert elapsed < 3, "設定の読み込みで Discord の初回応答期限を使い切ってはいけない"
 
 
