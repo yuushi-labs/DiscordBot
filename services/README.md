@@ -71,7 +71,7 @@
 | `services/duration.py` | 期間文字列（`10m` / `2h` / `1d` / `1h30m`）の解析と日本語表示 — 純粋関数 | なし | `cogs/reminders.py` / `cogs/giveaway.py` / Web | Discord 非依存 |
 | `services/rolepanel.py` | ロールパネルの設定（タイトル・説明・モード・対象ロール・専用ID）と、選択されたロールの付け外し計画、再投稿・編集・削除 | `rolepanel_panels` | `cogs/rolepanel.py` / Web | 専用IDはギルド内で一意（採番はトランザクション内の `MAX+1`）。検索は `(guild_id, short_id)` の複合条件。ロールの付け外し自体は Discord 側。`plan_toggle` で複数選択を一括処理 |
 | `services/welcome.py` | 入退室メッセージ・Embed タイトル/カラー・自動ロールの設定とプレースホルダー置換 | `welcome_settings` | `cogs/welcome.py` / Web | `{user}` `{mention}` `{server}` `{count}` |
-| `services/tickets.py` | チケットパネル（タイトル・説明文・サポートロール）・チケット状態・連番・担当者の決定/解除・会話ログ（Transcript）・チャンネル名 | `ticket_panels` / `tickets` | `cogs/tickets.py` / Web | 1 人 1 件の重複制限・担当の付け外し・`force` で管理者解除・タイトル/説明文は `clean_title` / `clean_description` で検証（`clean_title` は空なら既定のタイトル、`clean_description` は空文字＝表示時に `panel_text` が既定の案内文）。送信先の公開チェックは Cog 側（`cogs/ui.py` の `private_log_channel_problem`）で送信の直前に再確認する |
+| `services/tickets.py` | チケットパネル（タイトル・説明文・サポートロール）・チケット状態・連番・担当者の決定/解除・会話ログ（Transcript）・チャンネル名 | `ticket_panels` / `tickets` | `cogs/tickets.py` / Web | 1 人 1 件の重複制限・担当の付け外し・`force` で管理者解除・タイトル/説明文は `clean_title` / `clean_description` で検証（`clean_title` は空なら既定のタイトルを返し、`clean_description` は空文字を返す＝表示時に `panel_text` が既定の案内文を使う）。送信先の公開チェックは Cog 側（`cogs/ui.py` の `private_log_channel_problem`）で送信の直前に再確認する |
 | `services/polls.py` | 投票の作成・投票（単一/複数）・自分の投票確認・取り消し・集計・自動締切（`ends_at`） | `polls` / `poll_votes` | `cogs/polls.py` / Web | 選択肢は最大 5 個（`a`〜`e`）。`duration` 付きは期限で自動締切 |
 | `services/reminders.py` | リマインダーの登録・一覧・取消・期限判定・送信済み記録・DM 指定・スヌーズ・完了 | `reminders` | `cogs/reminders.py` / Web | スヌーズは既存の完了と新規作成を 1 トランザクションで行う |
 | `services/tags.py` | サーバーごとのカスタムタグ（登録・取得・一覧・削除・利用回数・変数展開） | `tags` | `cogs/tags.py` / Web | `{user}` `{mention}` `{server}` `{channel}` |
@@ -603,7 +603,7 @@
 | `await create_panel(db, ..., title=None, description=None)` / `await get_panel(db, message_id)` | パネルの保存・取得（タイトル・説明文は空なら既定値） |
 | `await get_panel_by_channel(db, guild_id, channel_id)` / `await list_panels(db, guild_id)` | チャンネルの最新パネル・ギルドのパネル一覧（`/ticket edit` の候補） |
 | `await update_panel(db, message_id, *, guild_id, title=None, description=None, support_role_ids=None, expect_support_role_ids=None)` | パネルの部分更新。別ギルド・存在しないパネルは `None`、`expect_support_role_ids` の不一致（同時編集）は `ValueError` |
-| `clean_title` / `clean_description` / `panel_text` | タイトル・説明文の検証（空は既定の文面）。`panel_text` は保存値が壊れていても例外を出さない |
+| `clean_title` / `clean_description` / `panel_text` | タイトル・説明文の検証（`clean_title` は空なら既定のタイトル、`clean_description` は空文字）。`panel_text` が表示用に既定の文面を補い、保存値が壊れていても例外を出さない |
 | `await next_number(db, message_id)` | 連番を原子的に 1 つ進める |
 | `await open_ticket(db, *, guild_id, channel_id, user_id)` | チケット作成（既に開いていれば `None`） |
 | `await get_open_by_user` / `await get_by_channel` / `await open_count` | 照会 |

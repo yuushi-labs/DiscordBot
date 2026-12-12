@@ -1113,16 +1113,16 @@ async def test_reconcile_adopts_an_embed_only_post(bot, db):
     assert adopted.pending_since is None
 
 
-def test_message_body_reads_content_or_embed_description():
-    """照合用の本文は、プレーンテキストと Embed のどちらでも取り出せる。"""
-    from cogs.sticky import message_body
+def test_message_matches_accepts_content_and_embed_descriptions():
+    """照合は本文（旧仕様）と Embed の説明文（Embed 化後）のどちらでも一致を認める。"""
+    from cogs.sticky import message_matches
 
-    assert message_body(_bot_message(1, "本文")) == "本文"
-    assert message_body(_bot_embed_message(2, " Embedded 本文 ")) == "Embedded 本文"
-    # 本文と Embed の両方がある場合は本文を優先する（旧仕様の投稿）。
-    both = SimpleNamespace(content="本文", embeds=[SimpleNamespace(description="別の文")])
-    assert message_body(both) == "本文"
-    assert message_body(SimpleNamespace(content="", embeds=[])) == ""
+    assert message_matches(_bot_message(1, "本文"), "本文") is True
+    assert message_matches(_bot_embed_message(2, " Embedded 本文 "), "Embedded 本文") is True
+    # 本文が別でも、Embed の説明文が一致していれば貼ったスティッキーとして扱う。
+    both = SimpleNamespace(content="別の文", embeds=[SimpleNamespace(description="本文")])
+    assert message_matches(both, "本文") is True
+    assert message_matches(SimpleNamespace(content="", embeds=[]), "本文") is False
 
 
 async def test_reconcile_clears_the_mark_when_no_message_matches(bot, db):

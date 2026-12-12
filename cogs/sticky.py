@@ -67,30 +67,37 @@ LIST_EMBED_BUDGET = 5200
 # スティッキーを Embed で表示するときの見出しとフッター（固定メッセージだと分かるようにする）。
 STICKY_EMBED_TITLE = "📌 固定メッセージ"
 STICKY_EMBED_FOOTER = "このメッセージは常に最新の下に表示されます"
+# Embed の説明文の上限（Discord の仕様）。本文の上限が将来これを超えても、
+# 実際に投稿される文と照合用の記録（`pending_content`）が食い違わないよう clip する。
+EMBED_DESCRIPTION_LIMIT = 4096
+
+
+def sticky_body_text(content: str) -> str:
+    """実際に Embed の説明文へ入る本文（投稿と照合で同じ関数を使う）。"""
+    return _clip(content, min(sticky_service.MAX_CONTENT_LENGTH, EMBED_DESCRIPTION_LIMIT))
 
 
 def sticky_embed(content: str) -> discord.Embed:
     """スティッキーの本文を Embed に収める（プレーンテキストで流れて見失わないように）。"""
-    embed = info_embed(STICKY_EMBED_TITLE, _clip(content, sticky_service.MAX_CONTENT_LENGTH))
+    embed = info_embed(STICKY_EMBED_TITLE, sticky_body_text(content))
     embed.set_footer(text=STICKY_EMBED_FOOTER)
     return embed
 
 
-def message_body(message: Any) -> str:
-    """投稿から「スティッキーの本文」を取り出す（Embed 送信・旧プレーンテキストの両対応）。
+def message_matches(message: Any, expected: str) -> bool:
+    """その投稿が「照合したい本文」のスティッキーか（Embed 送信・旧プレーンテキストの両対応）。
 
-    送信途中の印を照合するときに、本文（`content`）と Embed の説明文のどちらの投稿でも
-    一致を判定できるようにする。Embed 化する前に貼った 1 件が残っているチャンネルでも、
-    再起動後に「消すべき 1 件」を見失って二重投稿しないために必要。
+    本文（`content`）とすべての Embed の説明文のどちらでも一致を認める。Embed 化する前に
+    貼った 1 件が残っているチャンネルでも、再起動後に「消すべき 1 件」を見失って
+    二重投稿しないために必要。
     """
-    content = getattr(message, "content", "") or ""
-    if content.strip():
-        return content.strip()
+    if ((getattr(message, "content", "") or "").strip()) == expected:
+        return True
     for embed in getattr(message, "embeds", None) or []:
         description = getattr(embed, "description", None) or ""
-        if description.strip():
-            return description.strip()
-    return ""
+        if description.strip() == expected:
+            return True
+    return False
 
 
 # 送信途中の投稿を照合できないときの例外（再読み込みでも同じ型になるよう `services` 側で定義）。
@@ -510,7 +517,7 @@ class Sticky(commands.Cog):
                     break
                 if message.author.id != getattr(self.bot.user, "id", None):
                     continue
-                if message_body(message) != expected:
+                if not message_matches(message, expected):
                     continue
                 candidates.append(message)
         except (discord.Forbidden, discord.HTTPException):
@@ -916,11 +923,12 @@ class Sticky(commands.Cog):
 
         # 送信の直前に「送信中」を記録する。送信の途中でプロセスが止まっても、
         # 再起動後にチャンネルの直近メッセージと照合して投稿 ID を引き継げるようにする。
+        body = sticky_body_text(sticky.content)
         if not await sticky_service.begin_send(
             self.bot.db,
             guild.id,
             channel.id,
-            content=_clip(sticky.content, sticky_service.MAX_CONTENT_LENGTH),
+            content=body,
             expected_created_at=sticky.created_at,
         ):
             return None

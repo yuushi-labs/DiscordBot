@@ -86,14 +86,20 @@ def _guild(
     return guild
 
 
-def _channel(channel_id: int = 2, *, sent_message_id: int = 987654321098765432) -> MagicMock:
+def _channel(
+    channel_id: int = 2,
+    *,
+    sent_message_id: int = 987654321098765432,
+    permissions: dict[str, bool] | None = None,
+) -> MagicMock:
     channel = MagicMock(spec=discord.TextChannel)
     channel.id = channel_id
     channel.mention = f"<#{channel_id}>"
     channel.name = "ticket-support"
-    channel.permissions_for = lambda member: SimpleNamespace(
-        view_channel=True, send_messages=True, manage_messages=True, manage_channels=True
-    )
+    # 権限は呼び出し側で上書きできる（権限ガードの回帰を隠さない）。
+    granted = {"view_channel": True, "send_messages": True, "manage_messages": True, "manage_channels": True}
+    granted.update(permissions or {})
+    channel.permissions_for = lambda member: SimpleNamespace(**granted)
     sent = MagicMock(spec=discord.Message)
     sent.id = sent_message_id
     sent.edit = AsyncMock()
@@ -119,7 +125,15 @@ def _remember(guild: MagicMock, member: MagicMock) -> None:
     guild.members = [existing for existing in guild.members if existing.id != member.id] + [member]
 
 
-def _interaction(*, user: MagicMock, guild: MagicMock, db, done: bool = False, data: dict | None = None):
+def _interaction(
+    *,
+    user: MagicMock,
+    guild: MagicMock,
+    db,
+    done: bool = False,
+    data: dict | None = None,
+    type_: discord.InteractionType = discord.InteractionType.component,
+):
     _remember(guild, user)
     state = {"done": done}
 
@@ -142,7 +156,7 @@ def _interaction(*, user: MagicMock, guild: MagicMock, db, done: bool = False, d
         followup=AsyncMock(),
         edit_original_response=AsyncMock(),
         message=None,
-        type=discord.InteractionType.component,
+        type=type_,
     )
 
 
@@ -389,7 +403,8 @@ async def test_text_modal_reports_no_change_and_validation_errors():
     modal.description_input._value = ""
     saved = _interaction(user=_member(), guild=_guild([]), db=None)
     await modal.on_submit(saved)
-    assert calls == [{"title": "新タイトル", "description": ""}]
+    # 変えた項目だけを送る（未変更の説明文で他の人の同時編集を巻き戻さない）。
+    assert calls == [{"title": "新タイトル", "description": None}]
 
 
 # --------------------------------------------------------------------------- #
@@ -731,3 +746,166 @@ async def test_panel_autocomplete_lists_visible_panels(bot):
     assert "質問" in choices[0].name
 
     assert await tickets_module.panel_autocomplete(interaction, "一致しない") == []
+
+
+# --------------------------------------------------------------------------- #
+# Kilo Code レビューの指摘（権限ガード・二重実行・公開範囲）
+# --------------------------------------------------------------------------- #
+async def test_panel_slash_rejects_a_channel_without_send_permission(bot):
+    cog = bot.get_cog("Tickets")
+    channel = _channel(permissions={"send_messages": False})
+    guild = _guild([_role(50)], channels=[channel])
+    member = _member()
+    interaction = _interaction(user=member, guild=guild, db=bot.db)
+    ctx = _ctx(guild=guild, channel=channel, author=member, interaction=interaction)
+
+    await cog.panel.callback(cog, ctx, None, None, None, None, None)
+
+    interaction.response.send_message.assert_not_awaited()
+    embed = ctx.reply.await_args.kwargs["embed"]
+    assert "投稿" in embed.description
+
+
+async def test_create_menu_rejects_the_owner_who_lost_manage_channels(bot):
+    """メニューを開いたあとに実行者の権限が外れていたら、設置させない（押下ごとに再検証）。"""
+    cog = bot.get_cog("Tickets")
+    channel = _channel()
+    guild = _guild([_role(50)], channels=[channel])
+    member = _member()
+    view = cog._build_panel_view(guild=guild, owner_id=member.id, channel=channel, category_id=None)
+
+    member.guild_permissions = SimpleNamespace(administrator=False, manage_channels=False)
+    interaction = _interaction(user=member, guild=guild, db=bot.db)
+    await _button(view, "設置する").callback(interaction)
+
+    channel.send.assert_not_awaited()
+    embed = interaction.response.send_message.await_args.kwargs["embed"]
+    assert "権限がなくなった" in embed.description
+
+
+async def test_create_menu_blocks_a_second_install_while_publishing(bot):
+    """設置中に「設置する」を連打しても、パネルは 1 枚しか作らない。"""
+    import asyncio
+
+    cog = bot.get_cog("Tickets")
+    channel = _channel()
+    guild = _guild([_role(50)], channels=[channel])
+    member = _member()
+    view = cog._build_panel_view(guild=guild, owner_id=member.id, channel=channel, category_id=None)
+    await _role_select(view).callback(_interaction(user=member, guild=guild, db=bot.db, data={"values": ["50"]}))
+
+    started = asyncio.Event()
+    gate = asyncio.Event()
+    sent = channel.send.return_value
+
+    async def slow_send(**_kwargs):
+        started.set()
+        await gate.wait()
+        return sent
+
+    channel.send = AsyncMock(side_effect=slow_send)
+    first = _interaction(user=member, guild=guild, db=bot.db)
+    task = asyncio.create_task(_button(view, "設置する").callback(first))
+    await asyncio.wait_for(started.wait(), timeout=5)
+
+    second = _interaction(user=member, guild=guild, db=bot.db)
+    await _button(view, "設置する").callback(second)
+    blocked = second.response.send_message.await_args.kwargs["embed"]
+    assert "設置しています" in blocked.title
+
+    gate.set()
+    await asyncio.wait_for(task, timeout=5)
+    channel.send.assert_awaited_once()
+    assert second.response.send_message.call_count == 1
+
+
+async def test_save_draft_defers_a_modal_submit_as_ephemeral(bot):
+    """Modal 送信では defer(ephemeral=True) で受け、実行者のメニューだけを書き換える。"""
+    cog = bot.get_cog("Tickets")
+    channel = _channel()
+    guild = _guild([_role(50)], channels=[channel])
+    member = _member()
+    view = cog._build_panel_view(guild=guild, owner_id=member.id, channel=channel, category_id=None)
+
+    open_modal = _interaction(user=member, guild=guild, db=bot.db)
+    await _button(view, "タイトル・説明を編集").callback(open_modal)
+    modal = open_modal.response.send_modal.await_args.args[0]
+    modal.title_input._value = "新しいタイトル"
+
+    submit = _interaction(
+        user=member,
+        guild=guild,
+        db=bot.db,
+        type_=discord.InteractionType.modal_submit,
+    )
+    await modal.on_submit(submit)
+
+    assert submit.response.defer.await_args.kwargs["ephemeral"] is True
+    edited = submit.edit_original_response.await_args.kwargs["embed"]
+    assert edited.title == "新しいタイトル"
+
+
+async def test_edit_save_rechecks_the_panel_channel_view_permission(bot):
+    cog = bot.get_cog("Tickets")
+    channel = _channel(permissions={"view_channel": False})
+    guild = _guild([_role(50)], channels=[channel])
+    member = _member()
+    panel = await _make_panel(bot)
+    view = cog._build_panel_view(
+        guild=guild,
+        owner_id=member.id,
+        channel=channel,
+        category_id=None,
+        title_text=panel.title,
+        description_text=panel.description,
+        panel=panel,
+    )
+
+    interaction = _interaction(user=member, guild=guild, db=bot.db)
+    await _button(view, "サポートロールを外す").callback(interaction)
+
+    embed = interaction.edit_original_response.await_args.kwargs["embed"]
+    assert "見る権限" in embed.description
+    stored = await ticket_service.get_panel(bot.db, panel.message_id)
+    assert stored is not None and stored.support_role_ids == [50]
+
+
+async def test_list_is_ephemeral_for_slash_and_skips_unviewable_channels(bot):
+    cog = bot.get_cog("Tickets")
+    visible = _channel()
+    hidden = _channel(3, permissions={"view_channel": False})
+    guild = _guild([_role(50)], channels=[visible, hidden])
+    member = _member()
+    await ticket_service.create_panel(bot.db, message_id=110000000000000002, guild_id=1, channel_id=2, title="見える")
+    await ticket_service.create_panel(bot.db, message_id=110000000000000003, guild_id=1, channel_id=3, title="見えない")
+    interaction = _interaction(user=member, guild=guild, db=bot.db)
+    ctx = _ctx(guild=guild, channel=visible, author=member, interaction=interaction)
+
+    await cog.list_panels.callback(cog, ctx)
+
+    kwargs = interaction.response.send_message.await_args.kwargs
+    assert kwargs["ephemeral"] is True
+    assert [field.name for field in kwargs["embed"].fields] == ["見える"]
+    assert "1 件" in kwargs["embed"].description
+
+
+async def test_autocomplete_requires_manage_channels_and_view_permission(bot):
+    hidden = _channel(3, permissions={"view_channel": False})
+    guild = _guild([_role(50)], channels=[hidden])
+    await ticket_service.create_panel(bot.db, message_id=110000000000000004, guild_id=1, channel_id=3, title="非公開")
+
+    viewer = _member()
+    _remember(guild, viewer)
+    interaction = SimpleNamespace(guild=guild, user=viewer, client=SimpleNamespace(db=bot.db))
+    # 閲覧できないチャンネルのパネルは候補に出さない。
+    assert await tickets_module.panel_autocomplete(interaction, "") == []
+
+    # 「チャンネルの管理」が無い人は候補を出さない。
+    manager = _member(9, manage_channels=False)
+    _remember(guild, manager)
+    assert (
+        await tickets_module.panel_autocomplete(
+            SimpleNamespace(guild=guild, user=manager, client=SimpleNamespace(db=bot.db)), ""
+        )
+        == []
+    )
