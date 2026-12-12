@@ -146,6 +146,8 @@ class WelcomeView(discord.ui.View):
 
     async def show_preview(self, interaction: discord.Interaction) -> None:
         """保存前の見た目を、押した人の情報でエフェメラル表示する（送信はしない）。"""
+        if not await ensure_action(interaction, "manage_guild", action_label="設定の確認"):
+            return
         if interaction.guild is None:
             return
         settings = await welcome_service.get_settings(interaction.client.db, interaction.guild.id)  # type: ignore[attr-defined]
@@ -276,6 +278,7 @@ class Welcome(commands.Cog):
         invoke_without_command=True,
     )
     @commands.guild_only()
+    @commands.has_guild_permissions(manage_guild=True)
     async def welcome(self, ctx: commands.Context) -> None:
         settings = await welcome_service.get_settings(self.bot.db, ctx.guild.id)  # type: ignore[union-attr]
         await personal_reply(
@@ -415,6 +418,7 @@ class Welcome(commands.Cog):
 
     @welcome.command(name="status", description="現在のウェルカム設定を表示します。")
     @commands.guild_only()
+    @commands.has_guild_permissions(manage_guild=True)
     async def status(self, ctx: commands.Context) -> None:
         settings = await welcome_service.get_settings(self.bot.db, ctx.guild.id)  # type: ignore[union-attr]
         await ctx.reply(

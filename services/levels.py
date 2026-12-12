@@ -967,20 +967,30 @@ async def add_xp(db: Database, guild_id: int, user_id: int, amount: int) -> tupl
 
 
 async def reset_user(db: Database, guild_id: int, user_id: int) -> bool:
-    """1 人の XP を削除する。戻り値は削除したかどうか。"""
+    """1 人の XP を削除する。戻り値は削除したかどうか。
+
+    付与待ちの報酬（`level_pending_rewards`）も同じトランザクションで捨てる。
+    残すと、リセット後に定期処理・再開処理が古いレベルの報酬ロールを付与してしまう。
+    （メモリ上の未確定 XP は呼び出し側の Cog が `XPBuffer.clear_user` で捨てる。）
+    """
     async with db.transaction() as conn:
         cursor = await conn.execute("DELETE FROM level_users WHERE guild_id = ? AND user_id = ?", (guild_id, user_id))
         deleted = cursor.rowcount
         await cursor.close()
+        await conn.execute("DELETE FROM level_pending_rewards WHERE guild_id = ? AND user_id = ?", (guild_id, user_id))
     return bool(deleted and deleted > 0)
 
 
 async def reset_guild(db: Database, guild_id: int) -> int:
-    """ギルド全員の XP を削除する（設定は残す）。戻り値は削除件数。"""
+    """ギルド全員の XP を削除する（設定は残す）。戻り値は削除件数。
+
+    付与待ちの報酬も全員分まとめて捨てる（`reset_user` と同じ理由）。
+    """
     async with db.transaction() as conn:
         cursor = await conn.execute("DELETE FROM level_users WHERE guild_id = ?", (guild_id,))
         deleted = max(cursor.rowcount, 0)
         await cursor.close()
+        await conn.execute("DELETE FROM level_pending_rewards WHERE guild_id = ?", (guild_id,))
     return deleted
 
 

@@ -43,6 +43,14 @@ def test_render_placeholders():
     assert text == "<@1> さん、永山 へようこそ！ゆうし / 12 人 / {unknown}"
 
 
+def test_render_does_not_expand_placeholders_inside_values():
+    # 置換後の値に含まれるプレースホルダ文字列が二重に展開されないこと。
+    kw = {"mention": "<@1>", "count": 3}
+    assert welcome.render("{user}", user="{server}", server="SERVER", **kw) == "{server}"
+    assert welcome.render("{server}", server="{count}", user="U", **kw) == "{count}"
+    assert welcome.render("{user}", user="{count}", server="S", **kw) == "{count}"
+
+
 def test_render_does_not_break_on_braces():
     assert welcome.render("{user} {", user="a", mention="b", server="c", count=1) == "a {"
 

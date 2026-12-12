@@ -831,6 +831,18 @@ class GuildRateLimiter:
         self._calls.clear()
 
 
+@dataclass(frozen=True, slots=True)
+class BreakerPermit:
+    """ブレーカーが 1 回の呼び出しに貸した許可証。
+
+    通常時（閉）のコールと半開時の試験コールを区別する。停止前に送った古い通常コールが
+    終わったとき、別のコールが持つ現在の試験権を奪わないための識別子として使う。
+    """
+
+    is_probe: bool
+    probe_id: int | None = None
+
+
 class CircuitBreaker:
     """連続エラーで一定時間 AI 呼び出しを止める（半開時は 1 件だけ試験する）。"""
 
@@ -841,6 +853,9 @@ class CircuitBreaker:
         self._opened_at: float | None = None
         # 冷却後に許可した試験呼び出しが進行中か（同時に 2 件以上試さない）。
         self._probe_in_flight = False
+        # 現在の試験権を持つコールの識別子（許可証なしでは現在の試験かどうか分からない）。
+        self._probe_id = 0
+        self._probe_seq = 0
 
     @property
     def failures(self) -> int:
@@ -859,35 +874,80 @@ class CircuitBreaker:
             return True
         return self._moment(now) - self._opened_at >= self.cooldown and not self._probe_in_flight
 
-    def allow_call(self, *, now: float | None = None) -> bool:
-        """送信直前に呼ぶ。半開状態なら試験呼び出しの権利を 1 件だけ与える。"""
+    def acquire(self, *, now: float | None = None) -> BreakerPermit | None:
+        """送信直前に呼ぶ。半開状態なら試験呼び出しの権利を 1 件だけ与える許可証を返す。
+
+        通常コールは試験権を持たない許可証、半開時のコールだけ現在の試験権の許可証を持つ。
+        終了時の返上・記録はこの許可証で行う（古いコールが現在の試験権に触れない）。
+        許可できない場合は `None`。
+        """
         if self._opened_at is None:
-            return True
+            return BreakerPermit(is_probe=False)
         if self._moment(now) - self._opened_at < self.cooldown or self._probe_in_flight:
-            return False
+            return None
+        self._probe_seq += 1
+        self._probe_id = self._probe_seq
         self._probe_in_flight = True
-        return True
+        return BreakerPermit(is_probe=True, probe_id=self._probe_seq)
 
-    def release_probe(self) -> None:
-        """試験の権利を返上する（送信せずに終わったとき）。"""
+    def allow_call(self, *, now: float | None = None) -> bool:
+        """送信直前に呼ぶ。半開状態なら試験呼び出しの権利を 1 件だけ与える（許可証なしの互換用）。"""
+        return self.acquire(now=now) is not None
+
+    def _is_current_probe(self, permit: BreakerPermit) -> bool:
+        return permit.is_probe and self._probe_in_flight and permit.probe_id == self._probe_id
+
+    def _clear_probe(self) -> None:
         self._probe_in_flight = False
+        self._probe_id = 0
 
-    def record_success(self) -> None:
-        if self._opened_at is not None and not self._probe_in_flight:
+    def release_probe(self, permit: BreakerPermit | None = None) -> None:
+        """試験の権利を返上する（送信せずに終わったとき）。
+
+        許可証を渡した場合は、そのコールが現在の試験権を持つときだけ返上する
+        （通常コールや古い試験コールが現在の試験権を奪わない）。
+        """
+        if permit is not None:
+            if self._is_current_probe(permit):
+                self._clear_probe()
+            return
+        self._clear_probe()
+
+    def record_success(self, permit: BreakerPermit | None = None) -> None:
+        if permit is not None:
+            if permit.is_probe:
+                if not self._is_current_probe(permit):
+                    return  # 既に終わった試験の成功は現在の状態に触れない。
+            elif self._opened_at is not None:
+                # 停止より前に送信した呼び出しの成功で、新しい停止状態を解除しない。
+                return
+        elif self._opened_at is not None and not self._probe_in_flight:
             # 停止より前に送信した呼び出しの成功で、新しい停止状態を解除しない。
             return
         self._failures = 0
         self._opened_at = None
-        self._probe_in_flight = False
+        self._clear_probe()
 
-    def record_failure(self, *, now: float | None = None) -> None:
-        if self._opened_at is not None and not self._probe_in_flight:
+    def record_failure(self, permit: BreakerPermit | None = None, *, now: float | None = None) -> None:
+        if permit is not None:
+            if permit.is_probe:
+                if not self._is_current_probe(permit):
+                    return
+                probe_current = True
+            elif self._opened_at is not None:
+                # 既に停止中なら、古い呼び出しの失敗で冷却を延長しない。
+                return
+            else:
+                probe_current = False
+        elif self._opened_at is not None and not self._probe_in_flight:
             # 既に停止中なら、古い呼び出しの失敗で冷却を延長しない。
             return
+        else:
+            probe_current = self._probe_in_flight
         self._failures += 1
-        if self._probe_in_flight or self._failures >= self.threshold:
+        if probe_current or self._failures >= self.threshold:
             self._opened_at = self._moment(now)
-            self._probe_in_flight = False
+            self._clear_probe()
             logger.warning(
                 "Jev API の連続エラーが %d 回に達したため、%.0f 秒間 AI 判定を停止します",
                 self._failures,
@@ -897,7 +957,7 @@ class CircuitBreaker:
     def reset(self) -> None:
         self._failures = 0
         self._opened_at = None
-        self._probe_in_flight = False
+        self._clear_probe()
 
 
 class VerdictCache:
@@ -1071,8 +1131,15 @@ class AiModerator:
         try:
             # 枠を取った直後にブレーカーを確認・試験呼び出しの権利を取る
             # （待っている間に停止した場合、ここで送らない）。
-            if not self._breaker.allow_call():
+            permit = self._breaker.acquire()
+            if permit is None:
                 return AiOutcome(status="circuit_open", reason="circuit_open")
+            # 半開状態で試験の権利を取った場合は、成功・失敗のどちらかで記録するか必ず返上する。
+            # 送信中・精算中のキャンセル（`CancelledError` は `Exception` では捕まえられない）で
+            # 取りっぱなしにすると、再起動までブレーカーが半開のまま塞がってしまう。
+            # 返上・記録は許可証ごとに行う。通常コール（試験権なし）が、別のコールが持つ
+            # 現在の試験権を奪ったり、その結果を上書きしたりしないようにするため。
+            breaker_recorded = False
             try:
                 reservation = await reserve(
                     self.db,
@@ -1082,35 +1149,36 @@ class AiModerator:
                     now=moment,
                     guild_id=guild_id,
                 )
-            except Exception:
-                # 半開状態で試験の権利を取ったままにしない（DB 復旧後に再開できる）。
-                self._breaker.release_probe()
-                raise
-            if reservation is None:
-                self._breaker.release_probe()
-                return AiOutcome(status="budget_exhausted", reason="budget")
+                if reservation is None:
+                    return AiOutcome(status="budget_exhausted", reason="budget")
 
-            payload = build_payload(normalized, self.config)
-            started = time.monotonic()
-            try:
-                raw = await asyncio.wait_for(self.client.send(payload), timeout=self.config.timeout_seconds)
-                judgment = parse_answer(raw, model=self.config.model)
-            except (JevError, TimeoutError):
-                # 課金済みの可能性があるため、見積もり額で安全側に確定計上する。
-                # 精算の失敗でブレーカーの記録を失わないよう、先に失敗を数える。
-                self._breaker.record_failure()
-                await self._safe_settle(reservation, actual_tokens=None, now=moment)
-                logger.info("Jev API の判定に失敗したため、ローカル判定のみで続行します guild=%s", guild_id)
-                return AiOutcome(status="error", reason="api_error")
-            except Exception:
-                self._breaker.record_failure()
-                await self._safe_settle(reservation, actual_tokens=None, now=moment)
-                logger.warning("Jev API の判定で想定外のエラーが発生しました guild=%s", guild_id)
-                return AiOutcome(status="error", reason="api_error")
+                payload = build_payload(normalized, self.config)
+                started = time.monotonic()
+                try:
+                    raw = await asyncio.wait_for(self.client.send(payload), timeout=self.config.timeout_seconds)
+                    judgment = parse_answer(raw, model=self.config.model)
+                except (JevError, TimeoutError):
+                    # 課金済みの可能性があるため、見積もり額で安全側に確定計上する。
+                    # 精算の失敗でブレーカーの記録を失わないよう、先に失敗を数える。
+                    self._breaker.record_failure(permit)
+                    breaker_recorded = True
+                    await self._safe_settle(reservation, actual_tokens=None, now=moment)
+                    logger.info("Jev API の判定に失敗したため、ローカル判定のみで続行します guild=%s", guild_id)
+                    return AiOutcome(status="error", reason="api_error")
+                except Exception:
+                    self._breaker.record_failure(permit)
+                    breaker_recorded = True
+                    await self._safe_settle(reservation, actual_tokens=None, now=moment)
+                    logger.warning("Jev API の判定で想定外のエラーが発生しました guild=%s", guild_id)
+                    return AiOutcome(status="error", reason="api_error")
 
-            actual_tokens = judgment.input_tokens if judgment.input_tokens > 0 else None
-            await self._safe_settle(reservation, actual_tokens=actual_tokens, now=moment)
-            self._breaker.record_success()
+                actual_tokens = judgment.input_tokens if judgment.input_tokens > 0 else None
+                await self._safe_settle(reservation, actual_tokens=actual_tokens, now=moment)
+                self._breaker.record_success(permit)
+                breaker_recorded = True
+            finally:
+                if not breaker_recorded and permit.is_probe:
+                    self._breaker.release_probe(permit)
         finally:
             self._semaphore.release()
         latency_ms = int((time.monotonic() - started) * 1000)

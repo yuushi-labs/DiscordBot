@@ -116,4 +116,4 @@ python main.py         # Bot と Web ダッシュボード（http://127.0.0.1:80
 | 情報・統計 | `/userinfo` `/serverinfo` `/avatar` `/ping` | — |
 | Web ダッシュボードの案内 | `/dashboard` | 公開 URL を開くリンク Button |
 
-すべて `/` と `.!` の両方で動き、状態は SQLite（スキーマ v9・24 テーブル）に保存するため再起動後もボタン・リマインダー・抽選がそのまま動きます。実装の詳細とコマンド一覧は [`cogs/README.md`](cogs/README.md)、サービスとテーブルの対応は [`services/README.md`](services/README.md) を参照してください。数値の暫定値は [`services/tuning.py`](services/tuning.py) に集約しており、SPEC 第 11 章の決定後に更新します。
+すべて `/` と `.!` の両方で動き、状態は SQLite（スキーマ v19・42 テーブル）に保存するため再起動後もボタン・リマインダー・抽選がそのまま動きます。実装の詳細とコマンド一覧は [`cogs/README.md`](cogs/README.md)、サービスとテーブルの対応は [`services/README.md`](services/README.md) を参照してください。数値の暫定値は [`services/tuning.py`](services/tuning.py) に集約しており、SPEC 第 11 章の決定後に更新します。

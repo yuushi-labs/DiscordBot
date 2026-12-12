@@ -4,7 +4,7 @@
 - スターの記録（自己スター・Bot の除外、1 人 1 票）と取り消し
 - 転載の確保 → 送信 → 記録（二重投稿の防止・落ちた送信の取り直し）
 - 公開・非 NSFW の検証（許可時と実行直前の両方）
-- メンション無効化の強制（AST）とスキーマ v16 への移行
+- メンション無効化の強制（AST）とスキーマ v18 への移行
 """
 
 from __future__ import annotations
@@ -33,7 +33,7 @@ BOT_ID = 1
 
 
 # --------------------------------------------------------------------------- #
-# スキーマ v16 への移行
+# スキーマ v18 への移行
 # --------------------------------------------------------------------------- #
 async def test_migrate_from_v15_adds_starboard_tables_and_keeps_data(tmp_path):
     """v15 の DB を開いても既存のスティッキーを保ったまま、スターボードの表が増える。"""
@@ -1261,6 +1261,28 @@ async def test_attempt_time_is_kept_across_reclaims(db) -> None:
     assert second is not None
     assert second.attempt_at == first.attempt_at
     assert second.pending_channel_id == BOARD
+
+
+async def test_mark_attempt_without_reset_keeps_attempt_pair(db) -> None:
+    """`reset=False` では、別の転載先で呼び直しても試行時刻と転載先のペアがずれない。"""
+    now = datetime.now(UTC)
+    token = await starboard_service.claim_post(db, GUILD, **_claim(), now=now)
+    assert token
+    assert await starboard_service.mark_attempt(db, GUILD, 500, token=token, board_channel_id=BOARD, now=now)
+    later = now + timedelta(seconds=10)
+    assert await starboard_service.mark_attempt(db, GUILD, 500, token=token, board_channel_id=OTHER_CHANNEL, now=later)
+    entry = await starboard_service.get_entry(db, GUILD, 500)
+    assert entry is not None
+    assert entry.attempt_at == now.isoformat()
+    assert entry.pending_channel_id == BOARD
+    # `reset=True` のときだけ、今回の転載先・時刻で置き換わる。
+    assert await starboard_service.mark_attempt(
+        db, GUILD, 500, token=token, board_channel_id=OTHER_CHANNEL, now=later, reset=True
+    )
+    entry = await starboard_service.get_entry(db, GUILD, 500)
+    assert entry is not None
+    assert entry.attempt_at == later.isoformat()
+    assert entry.pending_channel_id == OTHER_CHANNEL
 
 
 async def test_final_check_failure_clears_the_unsent_attempt(bot, db, monkeypatch) -> None:

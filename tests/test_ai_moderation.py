@@ -487,6 +487,32 @@ async def test_circuit_breaker_probes_one_call_after_cooldown(db):
     assert breaker.available(now=112.0) is False
 
 
+async def test_stale_normal_call_cannot_release_current_probe(db):
+    """停止前に送った通常コールの終了が、別のコールの試験権を奪わない（許可証で識別する）。"""
+    breaker = ai_moderation.CircuitBreaker(threshold=1, cooldown_seconds=10.0)
+    # 通常コール（試験権なし）を取得した後、別の失敗でブレーカーが開く。
+    stale_normal = breaker.acquire(now=0.0)
+    assert stale_normal is not None and stale_normal.is_probe is False
+    breaker.record_failure(now=0.0)
+    assert breaker.open is True
+    # 冷却後に別のコールが試験権を取得する。
+    probe = breaker.acquire(now=11.0)
+    assert probe is not None and probe.is_probe is True
+    # 古い通常コールがキャンセルされて返上しても、現在の試験権は維持される。
+    breaker.release_probe(stale_normal)
+    assert breaker._probe_in_flight is True
+    assert breaker.acquire(now=11.0) is None
+    # 古い通常コールの成功・失敗の記録でも、現在の試験状態は変わらない。
+    breaker.record_success(stale_normal)
+    assert breaker.open is True and breaker._probe_in_flight is True
+    breaker.record_failure(stale_normal, now=11.0)
+    assert breaker._probe_in_flight is True
+    # 試験権を持つコール自身の返上でのみ解放される。
+    breaker.release_probe(probe)
+    assert breaker._probe_in_flight is False
+    assert breaker.acquire(now=11.0) is not None
+
+
 async def test_startup_recovery_runs_without_api_key(db):
     config = make_config(api_key="", monthly_budget_usd=1.0)
     reservation = await ai_moderation.reserve(db, cycle="2026-12-17", estimated_tokens=700, config=config)
@@ -511,6 +537,20 @@ async def test_probe_is_released_when_reservation_fails(db, monkeypatch):
     monkeypatch.setattr(ai_moderation, "reserve", boom)
     with pytest.raises(RuntimeError):
         await judge.evaluate(1, settings, "予約に失敗する文章です")
+    assert breaker._probe_in_flight is False
+    assert breaker.allow_call() is True
+
+
+async def test_probe_is_released_when_send_is_cancelled(db):
+    """送信中のキャンセルでも試験の権利を返上する（永久に半開で塞がない）。"""
+    api = FakeApi(error=asyncio.CancelledError())
+    judge = moderator(db, api)
+    settings = GuildSettings(guild_id=1, ai_moderation_enabled=True)
+    breaker = judge._breaker
+    breaker._opened_at = time.monotonic() - 1000
+    breaker._failures = 1
+    with pytest.raises(asyncio.CancelledError):
+        await judge.evaluate(1, settings, "送信中にキャンセルされる文章です")
     assert breaker._probe_in_flight is False
     assert breaker.allow_call() is True
 
