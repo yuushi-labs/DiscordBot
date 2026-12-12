@@ -618,18 +618,18 @@ class Starboard(commands.Cog):
             star_count=star_count,
         )
         if not recorded:
-            # 別の経路が先に記録していた。その記録がこの投稿を指しているなら、消してはいけない
-            # （Cog のリロード前の処理が、復旧で引き継いだ投稿を消してしまう）。
             current = await starboard_service.get_entry(self.bot.db, guild.id, message.id)
-            if current is not None and current.board_message_id == posted.id:
+            if current is None or not current.posted or current.board_message_id == posted.id:
+                # 記録がまだ無い・未確定・この投稿を指している。消してはいけない
+                # （Cog のリロード前の処理が、復旧で引き継いだ投稿を消してしまわない）。
                 logger.info(
-                    "スターボードの転載は別の確保が記録済みです（投稿は消しません） guild=%s message=%s board=%s",
+                    "スターボードの転載は別の確保が扱っています（投稿は消しません） guild=%s message=%s board=%s",
                     guild.id,
                     message.id,
                     posted.id,
                 )
                 return
-            # 二重転載になるので、自分が送った 1 件を取り消す。
+            # 別の投稿が記録されている（＝二重転載）。自分が送った 1 件を取り消す。
             logger.warning(
                 "スターボードの転載を記録できなかったため、送った投稿を取り消します guild=%s message=%s",
                 guild.id,

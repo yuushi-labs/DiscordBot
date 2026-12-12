@@ -1587,3 +1587,28 @@ async def test_old_handler_does_not_delete_an_adopted_post(bot, db, monkeypatch)
     assert board.deleted == []
     entry = await starboard_service.get_entry(db, GUILD, 500)
     assert entry is not None and entry.posted is True
+
+
+async def test_duplicate_post_is_deleted_when_another_post_is_recorded(bot, db, monkeypatch) -> None:
+    """別の投稿が記録されているときだけ、自分が送った重複を消す。"""
+    cog = bot.get_cog("Starboard")
+    await _configured(db, threshold=1)
+    message = _fake_message(reactions=[_FakeReaction("⭐", [SimpleNamespace(id=7, bot=False)])])
+    channel = _FakeTextChannel(CHANNEL, guild=SimpleNamespace(id=GUILD), message=message)
+    board = _FakeTextChannel(BOARD, guild=SimpleNamespace(id=GUILD), name="starboard")
+    guild = _fake_guild(channel=channel, board=board, members={7: SimpleNamespace(id=7, bot=False)})
+    original_complete = starboard_service.complete_post
+
+    async def complete_with_other_post(*args, **kwargs):
+        # 別の投稿（999）が記録済みの状態にしてから「記録できなかった」を返す。
+        await original_complete(
+            *args,
+            **{**kwargs, "board_message_id": 999},
+        )
+        return False
+
+    monkeypatch.setattr(starboard_service, "complete_post", complete_with_other_post)
+    with _patched_bot(cog, guild):
+        await cog.on_raw_reaction_add(_payload())
+    assert len(board.sent) == 1
+    assert board.deleted, "重複した投稿が消されていません"
