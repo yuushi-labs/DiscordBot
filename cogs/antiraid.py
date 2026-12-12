@@ -1407,6 +1407,12 @@ class AntiRaid(commands.Cog):
         if self._guard_source_allowed(message, settings, webhook_id):
             return
         own_invite_codes, invites_verified = await self._own_invite_codes(guild)
+        if not invites_verified:
+            # 招待一覧を取得できない間は招待での検知ができない。黙って監視が弱くならないよう警告する。
+            logger.warning(
+                "招待一覧を取得できないため、外部 Bot/Webhook の招待検知を一時的に無効にしています guild=%s",
+                guild.id,
+            )
         signals = bot_guard.strong_signals(
             _message_scan_text(message),
             mention_count=len(message.mentions) + len(message.role_mentions),
