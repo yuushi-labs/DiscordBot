@@ -25,7 +25,7 @@
 | --- | --- | --- | --- | --- |
 | `cogs/ui.py` | 共通 UI ヘルパー（Embed ビルダー・権限チェック・理由の保存/表示・返信の共通化） | なし | なし | Cog ではない共通モジュール。Embed の色分け・切り詰め・`moderator_only` / `ensure_moderator` / `ensure_action`（操作別権限）/ `ensure_setup_operator` / `store_reason` / `display_reason` / `personal_reply`（ギルド設定 `ephemeral_public_commands` が ON ならスラッシュ実行の返信を実行者だけに表示）/ `ephemeral_public_enabled` を提供。付与可否の `role_assign_problem` は、ロール全体の危険権限に加えて **チャンネル権限の上書き**（`channel_overwrite_entries` / `role_channel_overwrite_problem`。非公開チャンネルの `view_channel`・チャンネル内の危険権限）も検出する |
 | `cogs/owner.py` | オーナー専用: Cog のロード / アンロード / リロード・同期・再起動・自己更新 | `/cog list` `/cog load` `/cog unload` `/cog reload` `/sync` `/restart` `/update`（`@commands.is_owner()`） | なし | 依存: discord.py の extension API・`services/update`。`/restart` `/update` は Web（8080）を閉じてから `main.restart_process()` で再起動。`/update` は `git pull` 後に `.env.example` に増えた項目だけを `.env` へ追記（既存値は不変・画面とログにはキー名だけ） |
-| `cogs/help.py` | ジャンル別ページ制ヘルプ（Button＋Select で切り替え）＋キーワード検索＋権限バッジ | `/help [genre] [query]` | あり（前へ / 目次 / 次へ Button・ジャンル Select） | 既定 `help` は `help_command=None` で無効化済み。表示はロード中のコマンドから自動生成。各コマンドに `👑 オーナー` / `🛡️ 管理者` / `👤 全員` のバッジを付ける |
+| `cogs/help.py` | ジャンル別ページ制ヘルプ（Button＋Select で切り替え、ジャンル内もページ分割）＋キーワード検索＋権限バッジ＋見る人の権限による絞り込み | `/help [genre] [query]` | あり（前へ / 目次 / 次へ Button・ジャンル Select） | 既定 `help` は `help_command=None` で無効化済み。表示はロード中のコマンドから自動生成。各コマンドに `👑 オーナー` / `🛡️ 管理者` / `👤 全員` のバッジを付ける |
 | `cogs/setup.py` | `/setup` 日本語ウィザード（Step 1〜5・Step 5 は AI モデレーション）と完了ダッシュボード（一般コマンドの表示切替を含む） | `/setup` | あり（ウィザード各ステップ・ダッシュボード・数値詳細 Modal） | 依存: `services/guild_settings`・`services/setup_sessions`・`services/backup`。ダッシュボードの「一般コマンドの表示を切り替え」で `ephemeral_public_commands` を ON/OFF。隔離ロールを残したままドライランを OFF にする保存は管理者（Administrator）限定で、保存時に隔離ロールを再検証（`_dry_run_disable_problem`・`_apply_draft` の `actor_is_admin`） |
 | `cogs/admin.py` | 管理: モデレーション・履歴・監査ログ・AI モデレーションの状態/切替 | `/warn` `/timeout` `/kick` `/ban` `/unban` `/purge` `/slowmode` `/lock` `/unlock` `/history` `/ai` | あり（BAN / Kick / purge / lock の確認 Button・理由 Modal） | 依存: `services/moderation`・`services/view_state`・`services/ai_moderation`。`/ai` は状態と当サイクルの使用額を表示し、`on` / `off` / `dryrun_on` / `dryrun_off` は管理者（Administrator）のみ |
 | `cogs/backup.py` | サーバー構成バックアップ: スナップショットの作成・一覧・詳細・削除と定期自動保存（最大3枠・既定OFF） | `.!backup`（引数なし＝create）`/backup create` `list` `show` `delete` `auto status` `auto on` `auto off` `auto interval` | あり（削除の確認 Button） | 依存: `services/backup`・`services/view_state`・`services/logging`（作成・削除・設定変更・自動保存の監査記録）。作成・一覧・詳細・定期設定は `manage_guild`、削除は**サーバーオーナー限定**（実行直前の再確認＋確認 Button）。1 時間ごとの `tasks.loop` で期限到来ギルドだけ自動保存。手動は自動で消さず、3 枠が手動で埋まれば見送り（理由を設定状態・監査記録に残す） |
@@ -85,9 +85,9 @@
 
 ## cogs/help.py — ヘルプ
 
-- **機能概要**: コマンドをジャンル（概要・目次 / サーバー管理 / 荒らし対策 / ロール・案内 / チケット / 便利ツール / 情報・統計 / オーナー / その他）に分け、1 ジャンル 1 ページの Embed で表示する。Button（前へ / 目次 / 次へ）と Select（ジャンル直接選択）でページを切り替える。表示内容はロード中のハイブリッドコマンドから毎回組み立てるため、Cog を追加すれば自動で反映される。
+- **機能概要**: コマンドをジャンル（概要・目次 / サーバー管理 / 荒らし対策 / ロール・案内 / レベル・ランキング / 固定メッセージ / スターボード / チケット / 便利ツール / 情報・統計 / オーナー / その他）に分け、ジャンルごとの Embed を表示する。ジャンル内はコマンド件数（最大 7 件）とフィールドの合計文字数の両方でページ分割し、タイトルに `🛡️ サーバー管理 (1/3)` のようなページ表記を出す。Button（前へ / 目次 / 次へ）と Select（ジャンル直接選択）でページを切り替え、「前へ / 次へ」は全ジャンルのサブページを並べた 1 本のページ列をめくる（Select はそのジャンルの 1 ページ目へ）。表示中のページは Embed のタイトルから復元し、ジャンル名を変える前の旧タイトルも別名として受け付ける。表示内容はロード中のハイブリッドコマンドから毎回組み立てるため、Cog を追加すれば自動で反映される。
 - **ロード方法**: 常時ロード。`cog_load()` でヘルプの永続 View を `bot.add_view()` に登録する。
-- **依存**: なし（`cogs.ui` の Embed ビルダーのみ）。
+- **依存**: `services/guild_settings`（管理者/Mod ロールの判定）と `cogs.ui` の Embed ビルダーのみ。
 
 ### コマンド
 
@@ -96,16 +96,19 @@
 | `/help` | ハイブリッド | 全員 | ジャンル別のコマンド一覧・キーワード検索を表示 | `genre`（任意・ジャンルキー）, `query`（任意・検索語） |
 
 - 各コマンドに権限の目安（`👑 オーナー` / `🛡️ 管理者（権限名）` / `👤 全員`）を表示する。
-- `query` を渡すと、コマンド名・説明・エイリアスから検索して結果を 1 ページにまとめる（`.!help チケット` のようにジャンルに無い語を渡した場合も検索として扱う）。
+- `query` を渡すと、コマンド名・説明・エイリアスから検索して結果を 1 ページにまとめる（`.!help チケット` のようにジャンルに無い語を渡した場合も検索として扱う）。`fallback` 付きグループは `/embed create` でも `embed create` でも検索でき、検索結果も 25 フィールド・合計 5,800 文字に収める（省略件数は実際に表示できた件数から数える）。
+- **実行・同期されるコマンドだけを表示する**: `fallback` のない `HybridGroup` 親（例: `/antiraid` `/backup` `/tag`。スラッシュに同期されず実行できない）は一覧・検索・件数から除外し、サブコマンド（`/antiraid status` など）だけを出す。ただし `.!backup` のようにプレフィックスで実行できるグループは、目次に「`.!` だけで使えるショートカット」としてまとめて案内する（行は作らない・DM では `guild_only` を除く）。`fallback` 付きのグループ（`/embed create`）は親も表示する。
+- **見る人の権限で絞る**: Bot オーナー・サーバーオーナー・管理権限（`ADMIN_PERMISSIONS`）またはギルド設定の管理者/Mod ロールを持つ人には 🛡️ 管理者向けも表示する。一般メンバーと DM（Bot オーナーでも）には `👤 全員` だけを表示し、`🛡️`・`👑` 系は目次・ジャンル・検索結果から除外する（0 件のジャンルは目次・セレクトからも外す）。**除外（exempt）ロールは管理者表示の根拠にしない**。`👑 オーナー` 専用は Bot オーナーだけ、`👑 サーバーオーナー` 専用は Bot オーナーとそのサーバーの所有者にだけ表示する。これは表示整理で、コマンド側の権限チェックは維持する。
+- **押した人の権限で判定し直す**: Button / Select のハンドラは、表示したときの権限ではなく押した人の権限でページ列を作り直す（一度解決した結果は同じ処理内で使い回す）。見えないジャンルを選ばれたらメッセージを編集せず、押した人だけに見えるエラーを返す。権限の読み込みより先に `defer()` で応答を確定し、`edit_original_response` で表示中のメッセージを編集する（3 秒の期限切れ防止・公開範囲は変わらない）。ギルド設定の管理者/Mod ロールの読み込みが 1 秒を超えたときは、そのロールによる管理者表示はしない（Bot オーナー・サーバーオーナー・Discord の管理権限は別途判定したとおり）。`/help` 自体の可視性設定の読み込みも 1 秒で打ち切り、間に合わないときは実行者だけに表示（ephemeral）する。Cog のアンロード後は `HelpRegistry` が closed になり、新しい View を作らず、`/help` の応答は「読み込み直しました」の案内で完了させる。
 
 ### 永続 View
 
 | `custom_id` | 種類 | 対象メッセージの持ち方 | 説明 |
 | --- | --- | --- | --- |
-| `help:page:prev` | Button | なし（ページ番号は View が保持） | 前のジャンルへ |
+| `help:page:prev` | Button | なし（表示中の Embed のタイトルからジャンルとサブページを復元） | 前のページへ |
 | `help:page:home` | Button | なし | 目次（概要）へ戻る |
-| `help:page:next` | Button | なし | 次のジャンルへ |
-| `help:genre:select` | Select | なし | ジャンルを直接選択して移動 |
+| `help:page:next` | Button | なし | 次のページへ（ジャンルの最終ページなら次のジャンルへ） |
+| `help:genre:select` | Select | なし | ジャンルを直接選択してその 1 ページ目へ移動（見えないジャンルは選択肢に出さない） |
 
 ## cogs/setup.py — `/setup` ウィザード
 
