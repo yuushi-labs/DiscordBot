@@ -576,3 +576,22 @@ def test_invite_in_other_site_url_path_is_not_an_invite():
     assert antispam.extract_invite_codes("https://discord.gg/abc") == ["abc"]
     assert antispam.extract_invite_codes("discord.gg/abc") == ["abc"]
     assert [signal.kind for signal in antispam.detect_signals("https://discord.gg/abc")] == ["invite"]
+
+
+def test_formatted_invite_wrappers_are_detected():
+    # Discord のスポイラー囲み・全角括弧に包まれた招待も招待として拾う
+    # （囲みが招待コードの一部になり、判定から漏れていた）。
+    for content in (
+        "||https://discord.gg/abc123||",
+        "https://discord.gg/abc123||",
+        "（https://discord.gg/abc123）",
+        "https://discord.gg/abc123）。",
+        "||https://discord.gg/abc123。||",
+    ):
+        assert antispam.extract_invite_codes(content) == ["abc123"], content
+        assert antispam.has_foreign_invite(content) is True, content
+    # 囲まれた自サーバー招待は自サーバーのものとして除外される。
+    assert antispam.has_foreign_invite("||https://discord.gg/ourcode||", own_codes={"ourcode"}) is False
+    assert antispam.extract_links("||https://discord.gg/ourcode||", own_invite_codes={"ourcode"}) == set()
+    # 別サイト URL 内の招待文字列は、囲まれていても招待にしない。
+    assert antispam.extract_invite_codes("||https://example.com/discord.gg/abc123||") == []

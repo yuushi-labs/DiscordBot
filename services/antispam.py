@@ -50,8 +50,9 @@ _SCHEMELESS_INVITE_RE = re.compile(
 )
 # URL の末尾に付く句読点（リンク比較の前に落とす）。`]` は URL の一部（IPv6 ホスト・
 # パス・クエリのリテラル）になりうるので含めない。貼り付け時の角括弧の囲みは、URL の
-# 直前が `[` かどうかで判定する（`_unwrap_brackets`）。
-_URL_TRAIL = ".,;:!?、。！？)>」』\"'"
+# 直前が `[` かどうかで判定する（`_unwrap_brackets`）。全角の閉じ括弧類は URL の
+# 末尾文字として現実的でないため、句読点として落とす（`（URL）` の形で貼られた招待を拾うため）。
+_URL_TRAIL = ".,;:!?、。！？)>」』）】｝》〉〕\"'"
 
 
 @dataclass(frozen=True, slots=True)
@@ -125,8 +126,19 @@ _INVITE_CODE_RE = re.compile(r"[A-Za-z0-9-]+\Z")
 
 
 def _strip_url_trail(url: str) -> str:
-    """URL 末尾の句読点を落とす（`]` は URL の一部かもしれないので残す）。"""
-    cleaned = url.rstrip(_URL_TRAIL)
+    """URL 末尾の句読点を落とす（`]` は URL の一部かもしれないので残す）。
+
+    Discord のスポイラー囲み（`||URL||`）の閉じ側と句読点が絡む場合があるため、
+    句読点除去とスポイラー除去を交互に繰り返す（`URL。||` / `URL||。` の両対応）。
+    """
+    cleaned = url
+    while cleaned:
+        stripped = cleaned.rstrip(_URL_TRAIL)
+        if stripped.endswith("||"):
+            stripped = stripped[:-2]
+        if stripped == cleaned:
+            break
+        cleaned = stripped
     return cleaned or url
 
 
