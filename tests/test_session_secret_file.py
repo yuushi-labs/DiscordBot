@@ -38,10 +38,6 @@ async def test_resolve_secret_never_world_readable_even_if_chmod_fails(tmp_path,
     def _failing_chmod(*args, **kwargs):
         raise OSError("chmod unavailable")
 
-    # 緩い権限のまま残った前回の .tmp を再現しておく。
-    stale = tmp_path / (sessions.SECRET_FILE_NAME + ".tmp")
-    stale.write_text("stale", encoding="utf-8")
-    os.chmod(stale, 0o644)
     monkeypatch.setattr(os, "chmod", _failing_chmod)
 
     database = Database(tmp_path / "app.db")
@@ -51,5 +47,47 @@ async def test_resolve_secret_never_world_readable_even_if_chmod_fails(tmp_path,
         secret_path = tmp_path / sessions.SECRET_FILE_NAME
         assert secret_path.read_text(encoding="utf-8").strip() == secret
         assert _mode(secret_path) == 0o600
+    finally:
+        await database.close()
+
+
+async def test_resolve_secret_adopts_first_publisher_key(tmp_path, monkeypatch):
+    # 同時初回起動で負けた側は、先着プロセスが公開した鍵を採用する。
+    winner = "winner-secret-value-0123456789abcdef"
+    secret_path = tmp_path / sessions.SECRET_FILE_NAME
+
+    def _losing_link(src, dst):
+        secret_path.write_text(winner, encoding="utf-8")
+        raise FileExistsError("already published")
+
+    monkeypatch.setattr(os, "link", _losing_link)
+    database = Database(tmp_path / "app.db")
+    await database.connect()
+    try:
+        assert await sessions.resolve_secret(database, "") == winner
+        assert secret_path.read_text(encoding="utf-8").strip() == winner
+    finally:
+        await database.close()
+
+
+async def test_resolve_secret_db_fallback_persists_and_reuses(tmp_path, monkeypatch):
+    # 鍵ファイルに書き込めない環境では DB の鍵を使い、次回も同じ鍵を返す。
+    def _failing_open(*args, **kwargs):
+        raise OSError("read-only filesystem")
+
+    monkeypatch.setattr(os, "open", _failing_open)
+    database = Database(tmp_path / "app.db")
+    await database.connect()
+    try:
+        first = await sessions.resolve_secret(database, "")
+        assert len(first) >= 32
+        assert not (tmp_path / sessions.SECRET_FILE_NAME).exists()
+        cursor = await database.conn.execute(
+            "SELECT value FROM app_meta WHERE key = ?", (sessions.META_SESSION_SECRET,)
+        )
+        row = await cursor.fetchone()
+        await cursor.close()
+        assert row is not None and str(row["value"]) == first
+        assert await sessions.resolve_secret(database, "") == first
     finally:
         await database.close()

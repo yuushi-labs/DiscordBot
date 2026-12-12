@@ -293,16 +293,45 @@ async def resolve_secret(db: Database, configured: str) -> str:
 
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
-        temporary = path.with_suffix(".tmp")
+        # 一時ファイルはプロセスごとに分ける（共有の `.tmp` だと同時起動時に上書きし合う）。
+        temporary = path.parent / f".{SECRET_FILE_NAME}.{os.getpid()}.{secrets.token_hex(4)}.tmp"
         # 書き込み時から 0600 で作る。`write_text` → `chmod` の順だと、chmod するまでの間は
         # 通常の umask（0644）で鍵ファイルが存在し、その間に異常終了すると
         # 他ユーザーに読める権限のまま残ってしまう。
-        fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        # 前回の異常終了で緩い権限のまま残っていた .tmp を引き継ぐ場合も、書き込む前に締める。
-        os.fchmod(fd, 0o600)
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            handle.write(generated)
-        os.replace(temporary, path)
+        fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        try:
+            os.fchmod(fd, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                handle.write(generated)
+        except BaseException:
+            with suppress(OSError):
+                os.unlink(temporary)
+            raise
+        try:
+            # 排他リンクで公開する（先に置いたプロセスの鍵を採用し、自分の鍵で上書きしない）。
+            os.link(temporary, path)
+            published = True
+        except FileExistsError:
+            published = False
+        except OSError:
+            # ハードリンクが使えない環境では置換に寄せる。
+            os.replace(temporary, path)
+            published = True
+        if published:
+            with suppress(OSError):
+                os.unlink(temporary)
+        else:
+            # 同時起動で負けた側は、先着プロセスが公開した鍵を採用する
+            # （自分の生成値を返すと、プロセスごとに署名鍵が食い違って固定される）。
+            existing = ""
+            with suppress(OSError):
+                existing = path.read_text(encoding="utf-8").strip()
+            if len(existing) >= 32:
+                with suppress(OSError):
+                    os.unlink(temporary)
+                return existing
+            # 既存ファイルが壊れている場合は自分の鍵で置き換えて確定する。
+            os.replace(temporary, path)
         with suppress(OSError):
             os.chmod(path, 0o600)
     except OSError:
@@ -316,6 +345,12 @@ async def resolve_secret(db: Database, configured: str) -> str:
                 """,
                 (META_SESSION_SECRET, generated, datetime.now(UTC).isoformat()),
             )
+            cursor = await conn.execute("SELECT value FROM app_meta WHERE key = ?", (META_SESSION_SECRET,))
+            row = await cursor.fetchone()
+            await cursor.close()
+        if row is not None and row["value"]:
+            # 同時起動した別プロセスが保存した鍵を採用する（自分の生成値を返さない）。
+            return str(row["value"])
         return generated
 
     if legacy:
