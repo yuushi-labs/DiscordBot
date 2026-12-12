@@ -32,6 +32,7 @@
 | `cogs/logging.py` | 詳細監査ログ: ギルドごとの明示 opt-in（既定 OFF）で、削除・編集・参加/退出・処罰・構成変更・Bot 設定変更を非公開ログチャンネルへ記録 | `.!logging`（引数なし）`/logging status` `enable` `disable` `channel` `content` `retention` `exclude` `include` `test`（すべて `administrator`） | なし | 依存: `services/logging`。ログ送信先は `@everyone` が閲覧できるチャンネルを拒否し、送信直前にも再確認（公開なら送らず警告）。本文は既定 OFF。1 時間ごとに保持期限のクリーンアップ |
 | `cogs/levels.py` | レベル・XP: メッセージで XP を貯めてレベルアップ。ランキング（`/rank` `/leaderboard`）とレベルに応じた報酬ロール | `.!levels`（引数なし）`/levels status` `enable` `disable` `cooldown` `xprange` `exclude` `include` `notify` `reward` `reward_add` `reward_remove` `addxp` `setxp` `reset`（すべて `administrator`）／`/rank [member]` `/leaderboard [page]`（全員） | あり（XP リセットの確認 Button） | 依存: `services/levels`・`services/role_validation`・`services/view_state`・`services/logging`（報酬スキップの監査記録）。ギルドごとの opt-in（既定 OFF）。メッセージごとに DB へ書かず、20 秒ごとと `cog_unload()` でまとめて書き込む。報酬ロールは付与のたびに危険権限・Bot 階層・`managed`/`@everyone`・予約ロールを再検証 |
 | `cogs/sticky.py` | スティッキーメッセージ: チャンネルの下部に残る固定メッセージ。新着のたびにデバウンスと再投稿間隔の下限を守って貼り直す | `.!sticky`（引数なし）`/sticky status` `enable` `disable` `set` `remove` `list` `interval` `pause` `resume`（すべて `administrator`） | あり（削除の確認 Button） | 依存: `services/sticky`・`services/view_state`・`services/logging`（管理操作の監査記録）。ギルドごとの opt-in（既定 OFF）。チャンネルごとのロックとタスクで二重投稿を防ぎ、貼り直した ID を DB に永続化。チャンネル削除・権限喪失時は自動で停止（理由を記録）。送信はすべて `AllowedMentions.none()` |
+| `cogs/antiraid.py` | 荒らし対策: Heat 式アンチスパム・JoinGate・`/panic`・Anti-Nuke・不正な Bot 追加/外部 Bot・Webhook 監視 | `/panic on` `/panic off` `/antiraid status` `/antibot` | あり（検知ログの誤検知解除 Button・緊急ロックダウン確認/解除パネル） | 依存: `services/heat`・`antispam`・`raid`・`antinuke`・`bot_guard`・`detections`・`lockdown`・`view_state`・`punishment_notice`。処罰時は対象へ理由付き DM。隔離ロールの付与直前にも危険権限・チャンネル上書き・Bot 階層を再検証し、不適合ならタイムアウトで代用。不正な Bot 追加は監査ログの対象 ID 一致（今回の参加時刻以降）で実行者を特定し、オーナー・管理者（`administrator` / `manage_guild`）・管理者/Mod ロール・除外ロールだけを正規として通す。許可外の Bot 本体は実行者を特定できなくても停止し、実行者へのタイムアウト・ロール剥離は特定できたときだけ行う |
 | `cogs/starboard.py` | スターボード: リアクション（既定 ⭐）を集めたメッセージを、指定した転載先チャンネルへ Embed で紹介する | `.!starboard`（引数なし）`/starboard status` `enable` `disable` `channel` `threshold` `emoji` `allow` `disallow` `list`（すべて `administrator`） | なし（確認ボタンを使わない） | 依存: `services/starboard`・`services/logging`（設定・管理操作の監査記録）。ギルドごとの opt-in（既定 OFF）。転載対象は明示許可制で、許可の設定時・リアクション受信時・転載の実行直前に公開（`@everyone` が閲覧可能）かつ非 NSFW かを検証。自己スターと Bot は数えず、転載は 1 メッセージ 1 件（メッセージ単位ロック＋DB の確保 → 記録）。送信はすべて `AllowedMentions.none()` |
 | `cogs/antiraid.py` | 荒らし対策: Heat 式アンチスパム・JoinGate・`/panic`・Anti-Nuke | `/panic on` `/panic off` `/antiraid status` | あり（検知ログの誤検知解除 Button・緊急ロックダウン確認/解除パネル） | 依存: `services/heat`・`antispam`・`raid`・`antinuke`・`detections`・`lockdown`・`view_state`・`punishment_notice`。処罰時は対象へ理由付き DM。隔離ロールの付与直前にも危険権限・チャンネル上書き・Bot 階層を再検証し、不適合ならタイムアウトで代用 |
 | `cogs/rolepanel.py` | ロールパネル: セレクトでロールを付け外しするパネルと設定管理 | `/rolepanel` `/rolepanel create` `/rolepanel add` `/rolepanel remove` `/rolepanel list` | あり（ロール選択セレクト・表示更新 Button・所持ロール確認 Button） | 依存: `services/rolepanel`。複数選択は選んだ全ロールを一括処理。階層不足は「Bot のロールを上へ」と具体的に案内。付与の直前に管理者/除外/隔離ロール・危険権限・チャンネル権限の上書き（非公開チャンネル閲覧など）を再検証して配らない |
@@ -418,9 +419,9 @@
 
 ## cogs/antiraid.py — 荒らし対策
 
-- **機能概要**: Heat 式アンチスパム（連投・類似文・大量メンション・絵文字過多・招待/リンク）、JoinGate（新規アカウント・アイコン未設定・不審名）、`/panic` 緊急ロックダウン、Anti-Nuke（監査ログ検知→権限剥奪→オーナー DM）。
+- **機能概要**: Heat 式アンチスパム（連投・類似文・大量メンション・絵文字過多・招待/リンク）、JoinGate（新規アカウント・アイコン未設定・不審名）、`/panic` 緊急ロックダウン、Anti-Nuke（監査ログ検知→権限剥奪→オーナー DM）、不正な Bot 追加と外部 Bot・Webhook 投稿の監視（`anti_bot_add_enabled` / `bot_webhook_guard_enabled`・既定 OFF）。
 - **ロード方法**: 常時ロード。`cog_load()` で確認 View を `bot.add_view()` に登録し、実行中のまま残った確認を `interrupted` へ移す。
-- **依存**: `services/heat`・`services/antispam`・`services/raid`・`services/antinuke`・`services/detections`・`services/lockdown`・`services/view_state`・`services/moderation`・`services/guild_settings`・`services/tuning`。
+- **依存**: `services/heat`・`services/antispam`・`services/raid`・`services/antinuke`・`services/bot_guard`・`services/detections`・`services/lockdown`・`services/view_state`・`services/moderation`・`services/guild_settings`・`services/tuning`。
 
 ### コマンド
 
@@ -429,6 +430,7 @@
 | `/panic on` | ハイブリッド | `manage_guild`＋Bot `manage_channels` | 確認 Button を出し、承認後に全テキストチャンネルで `@everyone` の送信を停止 | なし |
 | `/panic off` | ハイブリッド | `manage_guild`＋Bot `manage_channels` | ロックダウンを解除して権限を復元 | なし |
 | `/antiraid status` | ハイブリッド | 管理者/Mod ロール or `manage_guild`/`administrator` | 設定と最近の検知を表示 | なし |
+| `/antibot [action] [value]` | ハイブリッド | `status` は管理者/Mod ロール以上、変更は `administrator` | 不正な Bot 追加・外部 Bot/Webhook 監視の状態表示と切替（`on` `off` `webhook_on` `webhook_off` `autodelete_on` `autodelete_off` `allowbot` `unallowbot` `allowwebhook` `unallowwebhook` `exempt` `unexempt`） | `action`・`value`（Bot ID・Webhook ID・`#チャンネル`） |
 
 ### 永続 View
 
@@ -446,6 +448,8 @@
 - 自動処置が成功した場合は `punishments` へ履歴を残す。初回違反で BAN まで飛ばず、手前の段階の実績がある場合だけ BAN する。
 - **処罰時は対象メンバーへ DM 通知する**（`TIMEOUT` / `QUARANTINE` / `KICK` / `BAN`、ドライラン時は送らない）。DM には「サーバー名・処置内容・検知項目・理由・スタッフへの連絡先」を入れ、Kick / BAN は追放前に送る。DM 拒否（`discord.Forbidden`）や `HTTPException` は握りつぶして処置を続行する（「理由も分からず黙って処罰された」という Wick / Auttaja の不満を潰す）。
 - 自サーバーの招待リンクはスパム判定から除外する（招待コードは 5 分キャッシュ）。
+- **不正な Bot 追加**: `anti_bot_add_enabled` が ON のギルドで、許可リスト（`allowed_bot_ids`）外の Bot が参加したときだけ動く。監査ログ `bot_add` を少し待ってから読み、対象 ID と時刻（2 分以内）が一致する 1 件だけで実行者を特定する。実行者がオーナー・`administrator`/`manage_guild`・管理者/Mod ロール・除外ロールなら正規として通す。許可外なら Bot をキックし、実行者をタイムアウトして管理ログへ通知する（同じ Bot の再追加は BAN、実行者の危険権限ロールは Bot より下位のものだけ剥離）。実行者を特定できなければ Bot だけを止め、推測で誰かを処罰しない。階層・権限が足りないときも処置せず通知だけにする。ドライラン中は何も実行せずログだけ残す。
+- **外部 Bot・Webhook の投稿**: `bot_webhook_guard_enabled` が ON で、除外チャンネル（`bot_guard_exempt_channel_ids`。スレッドは親も照合）でなく、許可リスト（`allowed_webhook_ids` / `allowed_bot_ids`）外の投稿だけを対象にする。消すのは招待リンク・`@everyone`/`@here`・大量メンションの強いシグナルがある投稿だけで、通常のシステム通知や GitHub 連携の投稿は消さない。Webhook 本体の削除は「許可リスト外・同じ Webhook が 2 回以上の違反・`webhook_auto_delete_enabled` が ON」の 3 条件が揃ったときだけ行う。編集（`on_raw_message_edit`。キャッシュ外の投稿・スレッドも含む）でも同じ判定を行い、同じメッセージは違反として 1 回だけ数える。監視していないギルドでは取得せず、履歴閲覧権限が無いチャンネルでも payload が完全なら部分メッセージで削除する。
 - 隔離は隔離ロールの付与だけでなく、各テキストチャンネルに当該ロールの拒否上書きを設定する。
 - 連投・類似文の判定履歴はプロセス内メモリで保持する（永続 View の状態ではない）。
 
@@ -733,7 +737,7 @@
 `guild_settings.ephemeral_public_commands`（既定 `False`）を ON にすると、**スラッシュコマンドで実行した一般向けコマンドの返信が実行した本人にだけ見える**（`ephemeral=True`）。`/setup` の完了ダッシュボードの「👁️ 一般コマンドの表示を切り替え」と、Web ダッシュボードの「管理設定 → 一般コマンドの返信の見え方」から切り替えられる。
 
 - 返信は `cogs/ui.py` の `personal_reply(ctx, ...)` に統一する（内部で `ephemeral_public_enabled(ctx)` を見て `ephemeral` を決める。設定はギルド単位で、`.!` プレフィックス実行時は常に通常表示）。
-- 対象（個人の確認・ツール系）: `help`・`userinfo`・`serverinfo`・`avatar`・`ping`・`dashboard`・`dice`・`choose`・`coinflip`・`rank`・`leaderboard`・`tag` 一式・`afk`・`remind` 一式・`giveaway list`・`rolepanel list`・`welcome status`・`antiraid status`・`ticket status`。
+- 対象（個人の確認・ツール系）: `help`・`userinfo`・`serverinfo`・`avatar`・`ping`・`dashboard`・`dice`・`choose`・`coinflip`・`rank`・`leaderboard`・`tag` 一式・`afk`・`remind` 一式・`giveaway list`・`rolepanel list`・`welcome status`・`antiraid status`・`antibot status`・`ticket status`。
 - 対象外（全員に見せる必要があるもの）: パネル / 抽選 / 投票の**投稿そのもの**、ウェルカムのプレビュー送信、管理・荒らし対策の処置（`/warn` など）、`/setup` のウィザード。
 - **`.!` プレフィックスの制約**: Discord の仕様上、通常のメッセージは ephemeral にできない（`discord.py` の `Context.send` も interaction 以外では `ephemeral` を無視する）。この制約はテストでも固定している。
 

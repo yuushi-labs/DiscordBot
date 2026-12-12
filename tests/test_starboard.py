@@ -74,8 +74,8 @@ async def test_migrate_from_v15_adds_starboard_tables_and_keeps_data(tmp_path):
 
 
 def test_schema_version_is_bumped() -> None:
-    # バックアップ（v16）のあとにスターボードを足したので v17。
-    assert database_module.SCHEMA_VERSION == 17
+    # バックアップ（v16）・bot_guard（v17）のあとにスターボードを足したので v18。
+    assert database_module.SCHEMA_VERSION == 18
 
 
 # --------------------------------------------------------------------------- #

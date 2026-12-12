@@ -657,7 +657,7 @@ AI に送るのは「ローカル判定で何も検知しなかった投稿」�
 
 チャンネルの下部に残る固定メッセージ（スティッキー）を、新着が落ち着いたタイミングで
 貼り直す。実装は `services/sticky.py`（設定・登録・再投稿の判定・DB 操作）と
-`cogs/sticky.py`（メッセージ受信・デバウンス・送信/削除・コマンド）。スキーマ **v15（現在はスターボードの v17 まで進んでいる）**
+`cogs/sticky.py`（メッセージ受信・デバウンス・送信/削除・コマンド）。スキーマ **v15（現在はスターボードの v18 まで進んでいる）**
 （`sticky_config` / `sticky_messages`）。
 
 #### 1. ギルドごとの明示 opt-in（既定 OFF）
@@ -869,12 +869,81 @@ AI に送るのは「ローカル判定で何も検知しなかった投稿」�
 - 第 3 段階: 安全モード復元（同一ギルド限定・オーナー限定・確認 Button と ID 入力・
   階層チェック・危険権限の剥離・レート制限配慮・部分失敗からの冪等な再実行）。
 
-### 9.16 第 12 弾（実装済み: スターボード `starboard`）
+### 9.16 不正 Bot 追加・外部 Bot/Webhook 監視 `bot_guard`（実装済み）
+
+許可外の Bot 追加と、乗っ取られた Webhook・外部 Bot による荒らし投稿を止める。設定は
+ギルドごとの明示 opt-in（既定 OFF）で、`dry_run` 中は何も実行しない。
+
+#### 1. ギルドごとの明示 opt-in（既定 OFF）
+
+- `guild_settings` に `anti_bot_add_enabled` / `allowed_bot_ids` / `bot_webhook_guard_enabled` /
+  `webhook_auto_delete_enabled` / `allowed_webhook_ids` / `bot_guard_exempt_channel_ids` を追加
+  （スキーマ v17）。すべて既定 OFF・空で、設定されていないギルドは今までどおり何もしない。
+- `dry_run` が ON のあいだは、削除・キック・BAN・タイムアウト・ロール剥離・Webhook 削除を
+  一切行わず、管理ログと `detections` に「本番ならこの処置」を残す（`detections.action` は
+  `dry_run:bot_kick+actor_timeout` のように予定を含み、`dry_run` フラグは別に持つ。
+  `bot_guard_events` は本番の違反だけを数える）。
+- 設定の変更は `/antibot`（`administrator`）だけ。状態の表示は管理者/Mod ロール以上。
+
+#### 2. 不正な Bot 追加（`on_member_join` の `member.bot`）
+
+- 自 Bot は無視する。`allowed_bot_ids` は常に許可し、`anti_bot_add_enabled` が OFF なら
+  従来どおり何もしない。
+- 監査ログ `bot_add` を少し待ってから読み、**対象 ID が一致し、2 分以内**の 1 件だけで実行者を
+  特定する（遅延・権限不足・一致なしでは実行者を推測しない）。
+- 実行者がサーバー所有者・`administrator` / `manage_guild`・管理者/Mod ロール・除外ロールを
+  持つ場合は正規の追加として通す（委任された管理者による正当な追加を止めないための方針。
+  乗っ取り等でこれらの権限を失ったアカウントや、権限を持たないメンバー・実行者不明の追加が対象）。
+- 許可外の追加は段階的に処置する:
+  - 初回: その Bot をキックし、実行者を 60 分タイムアウトして管理ログへ通知する（Bot の
+    キック/BAN と実行者のタイムアウトは `punishments` にも残す）。実行者がすでに長い
+    タイムアウト中なら短い期限で上書きしない。
+  - 同じ Bot の再追加（24 時間以内）: Bot を BAN し、実行者の**危険権限ロールだけ**を 1 件ずつ剥離する（途中で失敗しても、外せた分と失敗した件数を通知に残す）。
+    剥離対象は Bot より下位・`@everyone` 以外・`managed` 以外・管理者/除外ロール以外に限定し、
+    危険権限の一覧は Anti-Nuke（`services/antinuke.py`）と同じものを使う。
+  - 実行者を特定できない／実行者が退出している／Bot の階層・権限が足りない: Bot 本体の停止は
+    行い、実行者への処罰だけを見送って、失敗理由を通知に残す（推測で誰かを処罰しない）。
+
+#### 3. 外部 Bot・Webhook の投稿（`on_message`）
+
+- 自 Bot・人間の投稿は従来のアンチスパム経路。`bot_webhook_guard_enabled` が ON のギルドで、
+  除外チャンネル（`bot_guard_exempt_channel_ids`。スレッドは親も照合）でなく、許可リスト外の
+  Webhook / Bot の投稿だけを監視する。
+- 削除するのは**招待リンク・`@everyone` / `@here`・大量メンション**の強いシグナルがある投稿だけ。
+  通常のシステム通知・GitHub 連携・リンクだけの投稿は消さない。
+- 投稿の削除には Bot の `メッセージの管理` が必要（無ければ削除せず通知に失敗理由を残す）。
+- 編集（`on_raw_message_edit`。キャッシュに無い古い投稿・再起動前の投稿・スレッドも含む）でも同じ判定を
+  行い、あとから招待や `@everyone` を入れた投稿も止める。監視していないギルドでは取得（REST）をせず、
+  履歴を読む権限が無いチャンネルでも payload が完全なら部分メッセージの削除で止める（通常の Bot は
+  `member` の有無で見分け、送信元が Webhook か確認できないときは許可済み Webhook を消さないよう
+  何もしない）。discord.py 2.4 でも動くよう
+  `payload.message` は使わず、payload のデータと取得したメッセージで送信元を判定する（部分更新で
+  著者が省略されても取得して確認）。同じメッセージ（`message.id`）は違反として 1 回だけ数え
+  （DB の一意制約で担保）、再編集や投稿と編集の同時到着で回数・検知件数が増えないようにする
+  （先に記録した処置の結果を、再配信の失敗で上書きしない）。
+- Embed のタイトル・説明・フィールド・フッター・作成者名も検知対象に含める（Embed だけの招待投稿を
+  見逃さない）。通常のリンクだけの Embed は消さない。
+- Webhook 本体の自動削除は、①許可リスト外 ②同じ Webhook の 24 時間以内の 2 回以上の違反
+  ③`webhook_auto_delete_enabled` が ON の 3 条件がすべて揃ったときだけ行う。削除はその
+  チャンネルの実効 `manage_webhooks` で行い、対象が同じギルドの Webhook であることを確認する。
+
+#### 4. アーキテクチャ・コマンド・履歴
+
+- `services/bot_guard.py`（Discord 非依存。許可判定・強いシグナル・削除条件・ロール剥離の
+  対象・履歴）と `cogs/antiraid.py`（イベント受信・処置・Embed・コマンド）に分離する。
+- 履歴は `bot_guard_events`（種別・実行者・対象 ID・チャンネル・メッセージ・ドライラン・
+  作成時刻）に残し、検知は既存の `detections` にも記録する（`/antiraid status` と Web の
+  検知一覧で確認できる）。
+- `/antibot [action] [value]`: `status` / `on` / `off` / `webhook_on` / `webhook_off` /
+  `autodelete_on` / `autodelete_off` / `allowbot` / `unallowbot` / `allowwebhook` /
+  `unallowwebhook` / `exempt` / `unexempt`。
+
+### 9.17 第 13 弾（実装済み: スターボード `starboard`）
 
 リアクション（既定 `⭐`）を集めたメッセージを、ギルドごとに指定した転載先チャンネルへ
 Embed で紹介する。実装は `services/starboard.py`（設定・転載対象の許可・スター集計・
 転載記録）と `cogs/starboard.py`（リアクション受信・権限判定・送信・コマンド）。スキーマ
-**v17**（`starboard_config` / `starboard_channels` / `starboard_stars` / `starboard_entries`）。
+**v18**（`starboard_config` / `starboard_channels` / `starboard_stars` / `starboard_entries`）。
 
 #### 1. ギルドごとの明示 opt-in（既定 OFF）
 
@@ -1071,8 +1140,9 @@ Embed で紹介する。実装は `services/starboard.py`（設定・転載対�
 
 | 日付 | 決定内容 |
 | --- | --- |
+| 2026-12-12 | **不正 Bot 追加・外部 Bot/Webhook 監視 `bot_guard` を実装**。ギルドごとの明示 opt-in（既定 OFF）とし、`guild_settings` に `anti_bot_add_enabled` / `allowed_bot_ids` / `bot_webhook_guard_enabled` / `webhook_auto_delete_enabled` / `allowed_webhook_ids` / `bot_guard_exempt_channel_ids` を追加（スキーマ v17）。`dry_run` 中は削除・キック・タイムアウト・ロール剥離・Webhook 削除を一切行わず、ログと検知記録だけ残す。Bot 追加は監査ログ `bot_add` の対象 ID 一致（2 分以内）で実行者を特定し、オーナー・`administrator`/`manage_guild`・管理者/Mod ロール・除外ロールだけを正規として通す。許可外は初回に Bot キック＋実行者タイムアウト＋通知、同じ Bot の再追加は BAN＋Bot より下位の危険権限ロールだけを剥離し、実行者不明・階層不足では推測で処罰せず Bot の停止だけ（または通知のみ）に落とす。外部 Bot・Webhook の投稿は招待リンク・`@everyone`/`@here`・大量メンションの強いシグナルだけで削除し、Webhook 本体の削除は「許可リスト外・2 回以上の違反・自動削除 ON」の 3 条件が揃ったときだけ。`services/bot_guard.py`（Discord 非依存）と `cogs/antiraid.py`（`/antibot`・イベント）に分離し、履歴は `bot_guard_events` |
 | 2026-12-12 | **第 11 弾（サーバー構成バックアップ）第 1 段階を実装（PR #14）**。3 枠（手動＋自動の合計 3 件）とし、手動は自動保存で押し出さず、自動は古い自動だけを消して枠を空ける。3 枠すべて手動なら自動保存を見送り、`last_skip_reason`・警告ログ・監査記録（管理ログが ON なら通知）に残す。定期自動保存はギルドごとの明示 opt-in（既定 OFF・既定 24 時間・6〜720 時間）で、1 時間おきの `tasks.loop` が期限到来ギルドだけを処理する。前回と同じ `payload_hash` なら保存せず、確認時刻だけ進める。payload は 2MB 上限。保存項目に `topic`・`slowmode_delay`・`nsfw`・VC の `bitrate`・`user_limit`・`managed` を追加し、メッセージ履歴・メンバーのロール付与・BAN・招待・Webhook・絵文字は対象外と明記。`/backup create|list|show|auto` は `manage_guild`、`/backup delete` はサーバーオーナー限定（実行直前の再確認＋永続 View の確認 Button、状態は `view_states`）。スキーマ v16（`backups` の拡張列＋`backup_config`）。`services/backup.py`（Discord 非依存）と `cogs/backup.py` に分離。復元（ドライラン差分・安全モード）は次の PR |
-| 2026-12-12 | **第 12 弾（スターボード `starboard`）を実装**。ギルドごとの明示 opt-in（既定 OFF）とし、OFF のギルドではリアクションを受けても DB に書かない。ON には転載先チャンネルを必須にした。転載対象は明示許可制（`/starboard allow`）とし、許可時・リアクション受信時・転載の実行直前の 3 回、対象が `@everyone` 閲覧可能な公開チャンネルかつ非 NSFW であることを検証して、非公開化・NSFW 化されたチャンネルからは転載しない。転載先自身は許可から自動で外し、無限ループを防ぐ。投稿者本人の自己スターと Bot のリアクションは数えず、スターは `starboard_stars` に 1 人 1 票で記録する（Bot 停止中に付いた分はリアクションから拾い直す）。絵文字（既定 ⭐）としきい値（1〜25・既定 3）をギルド単位で設定でき、転載は 1 メッセージ 1 件（メッセージ単位ロックでイベントを届いた順に直列化＋「確保 → 送信 → 条件付き UPDATE で記録」、所有トークンで古い送信から守り、300 秒を過ぎた確保は取り直す。確保の直前に加えて送信直前にも設定・許可・公開状態を再確認し、再起動後は転載先の履歴から同じ元メッセージの投稿を引き継いで二重転載を防ぐ。公開チャンネルは `@everyone` の閲覧に加えてロール・メンバー単位の閲覧拒否が無いことまで確認する）。raw イベントで再起動前のメッセージにも反応し、Embed には本文・画像・スター数・元メッセージへのジャンプ URL をまとめる。送信はすべて `AllowedMentions.none()`（AST テストで強制）。設定は `administrator` 限定で `updated_by` / `updated_at` を記録し、監査ログが ON なら `settings_update` / `starboard_admin_action` も残す。`services/starboard.py`（Discord 非依存）と `cogs/starboard.py`（`/starboard` ハイブリッドコマンド）に分離。スキーマ v17（`starboard_config` / `starboard_channels` / `starboard_stars` / `starboard_entries`） |
+| 2026-12-12 | **第 13 弾（スターボード `starboard`）を実装**。ギルドごとの明示 opt-in（既定 OFF）とし、OFF のギルドではリアクションを受けても DB に書かない。ON には転載先チャンネルを必須にした。転載対象は明示許可制（`/starboard allow`）とし、許可時・リアクション受信時・転載の実行直前の 3 回、対象が `@everyone` 閲覧可能な公開チャンネルかつ非 NSFW であることを検証して、非公開化・NSFW 化されたチャンネルからは転載しない。転載先自身は許可から自動で外し、無限ループを防ぐ。投稿者本人の自己スターと Bot のリアクションは数えず、スターは `starboard_stars` に 1 人 1 票で記録する（Bot 停止中に付いた分はリアクションから拾い直す）。絵文字（既定 ⭐）としきい値（1〜25・既定 3）をギルド単位で設定でき、転載は 1 メッセージ 1 件（メッセージ単位ロックでイベントを届いた順に直列化＋「確保 → 送信 → 条件付き UPDATE で記録」、所有トークンで古い送信から守り、300 秒を過ぎた確保は取り直す。確保の直前に加えて送信直前にも設定・許可・公開状態を再確認し、再起動後は転載先の履歴から同じ元メッセージの投稿を引き継いで二重転載を防ぐ。公開チャンネルは `@everyone` の閲覧に加えてロール・メンバー単位の閲覧拒否が無いことまで確認する）。raw イベントで再起動前のメッセージにも反応し、Embed には本文・画像・スター数・元メッセージへのジャンプ URL をまとめる。送信はすべて `AllowedMentions.none()`（AST テストで強制）。設定は `administrator` 限定で `updated_by` / `updated_at` を記録し、監査ログが ON なら `settings_update` / `starboard_admin_action` も残す。`services/starboard.py`（Discord 非依存）と `cogs/starboard.py`（`/starboard` ハイブリッドコマンド）に分離。スキーマ v18（`starboard_config` / `starboard_channels` / `starboard_stars` / `starboard_entries`） |
 | 2026-12-12 | **第 10 弾（スティッキーメッセージ `sticky`）を実装**。ギルドごとの明示 opt-in（既定 OFF）とし、OFF のギルドではメッセージを受けてもタイマーを立てず DB にも書かない。新着のたびに即座に貼り直さないようデバウンス 1〜60 秒（既定 5）と再投稿間隔の下限 10〜3600 秒（既定 20）を設け、チャンネルごとのロック・タスク管理で二重投稿と Bot 自身の投稿による再帰を防ぐ。最新メッセージが現在のスティッキーなら再投稿せず、古い 1 件の削除（`NotFound` / `Forbidden` を個別に処理）→ 送信 → `last_message_id` の compare-and-set の順で記録して、再起動後も重複を残さない。チャンネル削除や送信・管理権限の喪失を検知したら、そのチャンネルのスティッキーを自動で一時停止（削除時は登録解除）し、`paused_reason`・警告ログ・監査記録を残して再試行ループを止める（`/sticky resume` は権限を再確認してから再開）。設定・登録・削除・一時停止は `administrator` 限定で `updated_by` / `updated_at` を記録し、監査ログが ON なら `settings_update` / `sticky_admin_action` も残す。送信はすべて `AllowedMentions.none()`（AST テストで強制）。`services/sticky.py`（Discord 非依存）と `cogs/sticky.py`（`/sticky` ハイブリッドコマンド）に分離。スキーマ v14〜15（`sticky_config` / `sticky_messages`・v15 で送信時の本文 `pending_content`） |
 | 2026-12-12 | **`.env` の自動補完（`/update` 時と起動時）を実装（PR #11）**。`services/update.sync_env_from_example()` が `.env.example` と `.env` を比較し、`.env` に無いキーだけを既定値と直前の説明コメントごと追記する。既存キー（`KEY=` の空値も含む）の値・行は変更せず、`.env.example` から消えたキーも削除しない。差分が無ければ書き換えず、`.env` が無いときは自動作成せずスキップする。`export KEY=...`・`KEY = value`・値の `=` / `#` / クォート / スペース・複数行クォートを壊さずキーだけを判定し、同一ディレクトリの一時ファイル → `0o600` → `os.replace()` で原子的に置換する（シンボリックリンクは実体を更新）。Embeds・ログには追加したキー名だけを出し、値は出さない。起動時は `load_settings()` の前に実行し、失敗しても起動は止めない |
 | 2026-12-11 | **第 9 弾（レベル・XP `levels`）を実装（PR #8）**。ギルドごとの明示 opt-in（既定 OFF。設定されるまでメッセージを受けてもバッファ・DB のどちらにも書かない）とし、設定はすべて `administrator` 限定で `updated_by` / `updated_at` を記録（詳細監査ログが ON なら `settings_update` も記録）。Bot・Webhook・システムメッセージと Bot コマンドは XP 対象外、クールダウン 5〜3600 秒（既定 60）・除外チャンネル（スレッドは親に従う）でファームを防ぐ。メッセージごとにコミットせずメモリバッファへ加算し、20 秒ごとと `cog_unload()` で 1 トランザクションにまとめて書き込む（`/rank`・`/leaderboard` は未確定分も合算）。報酬ロールは登録時と付与のたびに `services/role_validation.py` で危険権限・チャンネル上書き・Bot 階層・`managed`/`@everyone`・予約ロールを再検証し、不適格ならスキップして警告と監査記録を残す。XP 関数は `25L²+75L`（最大 Lv1000）、送信は `AllowedMentions` を明示。`services/levels.py`（Discord 非依存）と `cogs/levels.py`（`/rank` `/leaderboard`・管理者向け `/levels`）に分離。スキーマ v13（`level_config` / `level_users` / `level_rewards`） |

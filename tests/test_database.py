@@ -47,6 +47,7 @@ EXPECTED_TABLES = {
     "starboard_stars",
     "starboard_entries",
     "backup_config",
+    "bot_guard_events",
 }
 
 
