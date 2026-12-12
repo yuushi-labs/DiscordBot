@@ -245,6 +245,7 @@
 | `clip_content(value, *, limit)` / `image_urls(attachments, *, limit)` | 転載する本文の長さ制限（既定 1,500 文字）と、添付から画像 URL だけを取り出す — 純粋関数 | → `str` / `list[str]` |
 | `describe_change(key, values)` | 設定変更の 1 行日本語（結果表示・監査記録用） | → `str` |
 | `get_config(db, guild_id)` / `has_config(db, guild_id)` | 設定の取得（未保存なら既定値、DB へは書かない） | → `StarboardConfig` / `bool` |
+| `get_publish_state(db, guild_id, channel_id)` | 転載の可否を判断する状態（ON・転載先・絵文字・しきい値・転載対象の許可）を **1 文の SELECT** でまとめて読む（設定変更と食い違わない） | → `PublishState \| None` |
 | `save_config(db, guild_id, *, updated_by, **fields)` | 部分更新（upsert）。未知キー・範囲外・真偽値でない `enabled`・転載先なしの ON は `ValueError`。転載先に指定したチャンネルは同じトランザクションで許可から外す。戻り値は（新設定, `{キー: {old, new}}`） | → `tuple[StarboardConfig, dict]` |
 | `touch_config(db, guild_id, *, updated_by)` | 許可・解除などの管理操作で `updated_by` / `updated_at` を更新（行が無ければ OFF で作る） | → `None` |
 | `list_allowed` / `is_allowed` / `allow_channel` / `disallow_channel` | 転載対象の一覧・判定・許可（転載先自身と上限 `MAX_ALLOWED_CHANNELS` は拒否）・解除 | → `list[int]` / `bool` |

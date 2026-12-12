@@ -707,8 +707,8 @@ async def test_publish_rechecks_the_channel_right_before_posting(bot, db, monkey
     assert await starboard_service.get_entry(db, GUILD, 500) is None
 
 
-async def test_forbidden_send_releases_the_claim(bot, db) -> None:
-    """権限不足の拒否は投稿を作らない（確実に届いていない）ので、確保を外して再挑戦できる。"""
+async def test_forbidden_send_keeps_the_claim_for_recovery(bot, db) -> None:
+    """拒否の応答だけでは「送れていない」と決められないので、記録を残して次に履歴で確かめる。"""
     cog = bot.get_cog("Starboard")
     await _configured(db, threshold=1)
     message = _fake_message()
@@ -718,7 +718,9 @@ async def test_forbidden_send_releases_the_claim(bot, db) -> None:
     guild = _fake_guild(channel=channel, board=board, members={7: SimpleNamespace(id=7, bot=False)})
     with _patched_bot(cog, guild):
         await cog.on_raw_reaction_add(_payload())
-    assert await starboard_service.get_entry(db, GUILD, 500) is None
+    entry = await starboard_service.get_entry(db, GUILD, 500)
+    assert entry is not None and entry.posted is False
+    assert entry.attempt_at is not None
 
 
 async def test_unknown_send_failure_keeps_the_claim_for_retry(bot, db) -> None:
@@ -1261,10 +1263,29 @@ async def test_final_check_failure_clears_the_unsent_attempt(bot, db, monkeypatc
     channel = _FakeTextChannel(CHANNEL, guild=SimpleNamespace(id=GUILD), message=message)
     board = _FakeTextChannel(BOARD, guild=SimpleNamespace(id=GUILD), name="starboard")
     guild = _fake_guild(channel=channel, board=board, members={7: SimpleNamespace(id=7, bot=False)})
-    answers = iter([None, None, "転載対象から外されました"])
-    monkeypatch.setattr(cog, "_publish_problem", lambda *args, **kwargs: next(answers, "転載対象から外されました"))
+    original_state = cog._state_problem
+    calls = {"count": 0}
+    seen_attempts: list[bool] = []
+    original_mark = starboard_service.mark_attempt
+
+    async def record_attempt(*args, **kwargs):
+        marked = await original_mark(*args, **kwargs)
+        entry = await starboard_service.get_entry(db, GUILD, 500)
+        seen_attempts.append(bool(entry and entry.attempt_at))
+        return marked
+
+    async def state_problem(*args, **kwargs):
+        calls["count"] += 1
+        if calls["count"] >= 3:
+            return "転載対象から外されました", None
+        return await original_state(*args, **kwargs)
+
+    monkeypatch.setattr(cog, "_state_problem", state_problem)
+    monkeypatch.setattr(starboard_service, "mark_attempt", record_attempt)
     with _patched_bot(cog, guild):
         await cog.on_raw_reaction_add(_payload())
+    # 送信直前の判定の前に試行が記録され、判定で崩れたあとは取り消されている。
+    assert seen_attempts == [True]
     assert board.sent == []
     assert await starboard_service.get_entry(db, GUILD, 500) is None
 
@@ -1306,3 +1327,33 @@ async def test_clear_attempt_only_for_the_owner(db) -> None:
     assert await starboard_service.clear_attempt(db, GUILD, 500, token=token) is True
     entry = await starboard_service.get_entry(db, GUILD, 500)
     assert entry is not None and entry.attempt_at is None and entry.pending_channel_id is None
+
+
+async def test_publish_state_reads_config_and_allowance_together(db) -> None:
+    assert await starboard_service.get_publish_state(db, GUILD, CHANNEL) is None
+    await _configured(db, threshold=2, emoji="🔥")
+    state = await starboard_service.get_publish_state(db, GUILD, CHANNEL)
+    assert state is not None
+    assert state.active is True
+    assert state.allowed is True
+    assert state.board_channel_id == BOARD
+    assert state.emoji == "🔥"
+    assert state.threshold == 2
+    other = await starboard_service.get_publish_state(db, GUILD, OTHER_CHANNEL)
+    assert other is not None and other.allowed is False
+
+
+async def test_recount_counts_a_user_who_left_one_of_two_reaction_types(bot, db) -> None:
+    """同じ人が通常＋スーパーの両方にいても、数え直しを「読めていない」と誤判定しない。"""
+    cog = bot.get_cog("Starboard")
+    await _configured(db, threshold=1)
+    user = SimpleNamespace(id=7, bot=False)
+    reaction = _FakeReaction("⭐", [user], burst_users=[user])
+    message = _fake_message(reactions=[reaction])
+    channel = _FakeTextChannel(CHANNEL, guild=SimpleNamespace(id=GUILD), message=message)
+    board = _FakeTextChannel(BOARD, guild=SimpleNamespace(id=GUILD), name="starboard")
+    guild = _fake_guild(channel=channel, board=board, members={7: SimpleNamespace(id=7, bot=False)})
+    with _patched_bot(cog, guild):
+        await cog.on_raw_reaction_add(_payload())
+    assert len(board.sent) == 1
+    assert await starboard_service.count_stars(db, GUILD, 500, "⭐") == 1

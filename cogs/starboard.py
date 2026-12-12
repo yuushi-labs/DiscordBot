@@ -400,7 +400,7 @@ class Starboard(commands.Cog):
         通常リアクションとスーパーリアクションの両方から集める。取得できない（権限不足・
         API エラー）ときは `None`（数え直せない）。
         """
-        raw: set[int] = set()
+        raw_total = 0
         collected: set[int] = set()
         try:
             types: list[Any] = [None]
@@ -411,9 +411,8 @@ class Starboard(commands.Cog):
                 count = 0
                 async for user in reaction.users(limit=RECONCILE_USER_LIMIT, type=type_value):
                     count += 1
+                    raw_total += 1
                     user_id = getattr(user, "id", None)
-                    if user_id is not None:
-                        raw.add(int(user_id))
                     if starboard_service.qualifies_reactor(
                         reactor_id=user_id,
                         reactor_is_bot=bool(getattr(user, "bot", False)),
@@ -429,12 +428,12 @@ class Starboard(commands.Cog):
                 exc_info=True,
             )
             return None
-        if len(raw) < int(getattr(reaction, "count", 0)):
+        if raw_total < int(getattr(reaction, "count", 0)):
             # 全員を読み切れていない（上限に達した）。一部の記録で置き換えて票を失わない。
             logger.info(
                 "スターボードのリアクションが多く、全員を確認できないため記録済みの数で判定します count=%s read=%s",
                 getattr(reaction, "count", 0),
-                len(raw),
+                raw_total,
             )
             return None
         return sorted(collected)
@@ -448,13 +447,11 @@ class Starboard(commands.Cog):
         star_count: int,
     ) -> None:
         """転載する。確保したあとにもう一度、設定・許可・チャンネルの安全性を確かめてから送る。"""
-        # 転載先を先に決めて、送る直前に変わっていないことを確かめる（変っていたら送らない）。
-        latest = await starboard_service.get_config(self.bot.db, guild.id)
-        reason = await self._publish_problem(guild, channel, latest, config)
-        if reason is not None:
+        reason, state = await self._state_problem(guild, channel, config, None)
+        if reason is not None or state is None or state.board_channel_id is None:
             logger.info("スターボードの転載を見送りました guild=%s message=%s: %s", guild.id, message.id, reason)
             return
-        board = guild.get_channel(latest.board_channel_id)
+        board = guild.get_channel(state.board_channel_id)
         previous = await starboard_service.get_entry(self.bot.db, guild.id, message.id)
         # 前回の送信結果が分からない行（`attempt_at` があるのに未記録）を引き継ぐ。
         # 送信を試みていない行（確保だけ・失敗して送っていない行）は、二重の心配がない。
@@ -483,16 +480,10 @@ class Starboard(commands.Cog):
                 return
             await starboard_service.release_claim(self.bot.db, guild.id, message.id, token=token)
 
-        # 確保のあと（DB の書き込みを待つ間）に、転載先・許可・公開状態・投票ルールが
-        # 変わっている可能性がある。1 つでも崩れていたら送らない。
-        latest = await starboard_service.get_config(self.bot.db, guild.id)
-        reason = await self._publish_problem(guild, channel, latest, config)
+        # 確保のあと（DB の書き込みを待つ間）に状態が変わっていないか、1 回の読み取りで確かめる。
+        reason, _ = await self._state_problem(guild, channel, config, getattr(board, "id", None))
         if reason is not None:
             await abort(reason, keep=recovering)
-            return
-        if latest.board_channel_id != getattr(board, "id", None):
-            # 転載先が変わった。古い転載先へ送らない（次のリアクションで新しい転載先に送る）。
-            await abort("転載先が変わりました", keep=recovering)
             return
         if recovering:
             # 前回の送信が「送ったが記録できなかった」可能性がある。**そのときの転載先**に
@@ -527,7 +518,6 @@ class Starboard(commands.Cog):
             # 前回の試行先には投稿が無いと確かめられた（今回の試行で置き換えてよい）。
             conclusive_absence = True
         # 「送ったが記録できなかった」を後から確かめられるよう、送る前に試行時刻と転載先を残す。
-        # 前回の試行先に投稿が無いことを履歴で確かめられたなら、今回の試行で置き換える。
         marked = await starboard_service.mark_attempt(
             self.bot.db,
             guild.id,
@@ -540,35 +530,24 @@ class Starboard(commands.Cog):
             await abort("確保が変わっていました", keep=False)
             return
         # 記録を待つ間にも状態が変わりうる。送る直前にもう一度、同じ転載先で確かめる。
-        latest = await starboard_service.get_config(self.bot.db, guild.id)
-        reason = await self._publish_problem(guild, channel, latest, config)
-        if reason is not None or latest.board_channel_id != getattr(board, "id", None):
-            # まだ送っていないので、記録した試行を取り消す（送ったか未確定の記録は残さない）。
+        reason, _ = await self._state_problem(guild, channel, config, board.id)
+        if reason is not None:
+            # まだ送っていないので、記録した試行を取り消す（送っていない記録を残さない）。
             await starboard_service.clear_attempt(self.bot.db, guild.id, message.id, token=token)
-            await abort(reason or "転載先が変わりました", keep=recovering and not conclusive_absence)
+            await abort(reason, keep=recovering and not conclusive_absence)
             return
         embed = self._post_embed(message, channel, star_count=star_count, emoji=config.emoji)
         try:
             posted = await board.send(embed=embed, allowed_mentions=discord.AllowedMentions.none())
-        except discord.Forbidden:
-            logger.warning(
-                "スターボードの転載を拒否されました guild=%s channel=%s message=%s",
-                guild.id,
-                board.id,
-                message.id,
-            )
-            # 権限不足の拒否は投稿を作らない（確実に送れていない）。試行を取り消して再挑戦できるようにする。
-            await starboard_service.clear_attempt(self.bot.db, guild.id, message.id, token=token)
-            await abort("送信を拒否されました", keep=False)
-            return
-        except discord.HTTPException:
+        except (discord.Forbidden, discord.HTTPException):
+            # 失敗の応答だけでは「送れていない」と決められない（内部で再試行して別の応答を
+            # 受けていることがある）。記録を残し、次の機会に履歴で確かめる。
             logger.warning(
                 "スターボードの転載に失敗しました guild=%s channel=%s message=%s",
                 guild.id,
                 board.id,
                 message.id,
             )
-            # 5xx・タイムアウトは届いたか分からない。記録を残し、次の機会に履歴で確かめる。
             await abort("送信に失敗しました（結果不明）", keep=True)
             return
         recorded = await starboard_service.complete_post(
@@ -606,27 +585,34 @@ class Starboard(commands.Cog):
             star_count,
         )
 
-    async def _publish_problem(
+    async def _state_problem(
         self,
         guild: discord.Guild,
         channel: discord.TextChannel,
-        latest: starboard_service.StarboardConfig,
         config: starboard_service.StarboardConfig,
-    ) -> str | None:
-        """確保の直後に、転載してよい状態かをもう一度確かめる（よくない理由を返す）。"""
-        if not latest.active:
-            return "スターボードが OFF・転載先未設定になっています"
-        if latest.board_channel_id is None or latest.board_channel_id == channel.id:
-            return "転載先が変わっています"
-        if latest.emoji != config.emoji or latest.threshold != config.threshold:
+        board_id: int | None,
+    ) -> tuple[str | None, starboard_service.PublishState | None]:
+        """転載してよい状態かを、設定＋許可を 1 回の読み取りで確かめる。
+
+        戻り値は（よくない理由, 読んだ状態）。`board_id` を渡すと、転載先がその
+        チャンネルのままかも確かめる（送信と記録は、確かめた同じ転載先で行う）。
+        """
+        state = await starboard_service.get_publish_state(self.bot.db, guild.id, channel.id)
+        if state is None or not state.active:
+            return "スターボードが OFF・転載先未設定です", state
+        if not state.allowed:
+            return "転載対象から外されました", state
+        if state.board_channel_id == channel.id:
+            return "転載先が転載対象になっています", state
+        if board_id is not None and state.board_channel_id != board_id:
+            return "転載先が変わりました", state
+        if state.emoji != config.emoji or state.threshold != config.threshold:
             # 数えたときと違うルールでは転載しない（古い票を新しい絵文字・しきい値で出さない）。
-            return "絵文字またはしきい値が変わりました"
-        if not await starboard_service.is_allowed(self.bot.db, guild.id, channel.id):
-            return "転載対象から外されました"
+            return "絵文字またはしきい値が変わりました", state
         problem = self._target_problem(channel, guild)
         if problem is not None:
-            return problem
-        return self._board_problem(guild.get_channel(latest.board_channel_id), guild)
+            return problem, state
+        return self._board_problem(guild.get_channel(state.board_channel_id), guild), state
 
     async def _find_existing_post(self, board: Any, message: Any, *, attempt_at: str | None) -> tuple[str, Any | None]:
         """転載先に、同じ元メッセージの転載が既にないか探す（再起動時の重複防止）。

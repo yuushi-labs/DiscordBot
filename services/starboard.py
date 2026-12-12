@@ -74,6 +74,21 @@ class StarboardConfig:
 
 
 @dataclass(slots=True)
+class PublishState:
+    """転載してよいかを 1 回の読み取りで判断するための状態（設定＋転載対象の許可）。"""
+
+    enabled: bool
+    board_channel_id: int | None
+    emoji: str
+    threshold: int
+    allowed: bool
+
+    @property
+    def active(self) -> bool:
+        return self.enabled and self.board_channel_id is not None
+
+
+@dataclass(slots=True)
 class StarboardEntry:
     """1 メッセージの転載記録。`board_message_id` が NULL の間は「送信中」。"""
 
@@ -699,6 +714,49 @@ async def replace_stars(
                 rows,
             )
     return len(rows)
+
+
+async def get_publish_state(db: Database, guild_id: int, channel_id: int) -> PublishState | None:
+    """転載の可否を判断する状態を、**1 文の SELECT** でまとめて読む。
+
+    設定（ON・転載先・絵文字・しきい値）と転載対象の許可を別々に読むと、その間の設定変更で
+    「許可は古い・転載先は新しい」といった食い違った判断になる。1 文で読んで同時点の値にする。
+    設定行が無ければ `None`。
+    """
+    cursor = await db.conn.execute(
+        """
+        SELECT c.enabled AS enabled,
+               c.board_channel_id AS board_channel_id,
+               c.emoji AS emoji,
+               c.threshold AS threshold,
+               EXISTS(
+                   SELECT 1 FROM starboard_channels s
+                   WHERE s.guild_id = c.guild_id AND s.channel_id = ?
+               ) AS allowed
+        FROM starboard_config c
+        WHERE c.guild_id = ?
+        """,
+        (int(channel_id), guild_id),
+    )
+    row = await cursor.fetchone()
+    await cursor.close()
+    if row is None:
+        return None
+    try:
+        threshold = validate_threshold(row["threshold"])
+    except (ValueError, KeyError):
+        threshold = DEFAULT_THRESHOLD
+    try:
+        emoji = normalize_emoji(row["emoji"])
+    except (ValueError, KeyError):
+        emoji = DEFAULT_EMOJI
+    return PublishState(
+        enabled=bool(row["enabled"]),
+        board_channel_id=_safe_id(row["board_channel_id"]),
+        emoji=emoji,
+        threshold=threshold,
+        allowed=bool(row["allowed"]),
+    )
 
 
 # --------------------------------------------------------------------------- #
