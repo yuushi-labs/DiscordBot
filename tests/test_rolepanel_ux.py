@@ -688,3 +688,119 @@ async def test_edit_modal_submit_requires_manage_roles(bot):
     await modal.on_submit(submit)
     stored = await rolepanel.get_panel(bot.db, panel.message_id)
     assert stored is not None and stored.title == "色"
+
+
+# --------------------------------------------------------------------------- #
+# 2 回目レビュー対応（repost の順序・閲覧不可の候補・一覧の件数・更新ボタン）
+# --------------------------------------------------------------------------- #
+async def test_repost_renders_latest_settings_and_attaches_view_after_link(bot):
+    """再投稿は最新の設定で描画し、操作ボタンは登録が終わってから付ける。"""
+    cog: RolePanel = bot.get_cog("RolePanel")
+    channel = _channel()
+    guild = _guild([_role(50)], channels=[channel])
+    ctx = _ctx(guild=guild, channel=channel, author=_member())
+    panel = await _make_panel(bot, title="色")
+    await rolepanel.update_panel(bot.db, panel.message_id, guild_id=1, title="新しい色")
+
+    await cog.repost.callback(cog, ctx, str(panel.short_id), None)
+
+    # 送信時点は本文だけ（登録前の一瞬に押されるボタンを見せない）。
+    send_kwargs = channel.send.await_args.kwargs
+    assert "view" not in send_kwargs
+    assert send_kwargs["embed"].title == "新しい色"
+    # 登録後に、新しいメッセージへ永続 View が付く。
+    new_message_id = channel.send.return_value.id
+    edit_kwargs = channel.partials[new_message_id].edit.await_args.kwargs
+    assert edit_kwargs["view"].timeout is None
+    assert edit_kwargs["embed"].footer.text == f"パネルID: {panel.short_id}"
+
+
+async def test_autocomplete_skips_invisible_matches_and_finds_visible_one(bot):
+    """閲覧できないパネルが 25 件以上あっても、その先の見えるパネルを候補に出す。"""
+    from cogs.rolepanel import panel_autocomplete
+
+    hidden = _hidden_channel()
+    visible = _channel(channel_id=3)
+    guild = _guild([], channels=[hidden, visible])
+    for index in range(30):
+        await rolepanel.create_panel(
+            bot.db,
+            message_id=120000000000000000 + index,
+            guild_id=1,
+            channel_id=hidden.id,
+            title=f"秘密{index}",
+            role_ids=[50],
+        )
+    await rolepanel.create_panel(
+        bot.db, message_id=120000000000000999, guild_id=1, channel_id=visible.id, title="秘密の見える版", role_ids=[50]
+    )
+
+    choices = await panel_autocomplete(_autocomplete_interaction(guild, bot.db), "秘密")
+    assert [choice.value for choice in choices] == ["31"]
+
+
+async def test_list_counts_hidden_panels_beyond_first_page(bot):
+    """一覧の件数は、抜き出した一部ではなく実際の登録数と隠した件数で出す。"""
+    cog: RolePanel = bot.get_cog("RolePanel")
+    hidden = _hidden_channel()
+    visible = _channel(channel_id=3)
+    guild = _guild([], channels=[hidden, visible])
+    for index in range(22):
+        await rolepanel.create_panel(
+            bot.db,
+            message_id=130000000000000000 + index,
+            guild_id=1,
+            channel_id=visible.id,
+            title=f"見える{index}",
+            role_ids=[50],
+        )
+    for index in range(2):
+        await rolepanel.create_panel(
+            bot.db,
+            message_id=130000000000000900 + index,
+            guild_id=1,
+            channel_id=hidden.id,
+            title=f"見えない{index}",
+            role_ids=[50],
+        )
+    ctx = _ctx(guild=guild, channel=visible, author=_member())
+    await cog.list_panels.callback(cog, ctx)
+    embed = ctx.reply.await_args.kwargs["embed"]
+    assert embed.description == "登録数: 22 件"
+    assert embed.footer.text == "見る権限の無いチャンネルのパネル 2 件は表示していません。"
+
+
+async def test_refresh_button_uses_serialized_refresh(bot):
+    """公開パネルの「表示を更新」も、管理側と同じ直列化された更新を通る。"""
+    cog: RolePanel = bot.get_cog("RolePanel")
+    channel = _channel()
+    guild = _guild([_role(50)], channels=[channel])
+    panel = await _make_panel(bot)
+    view = cog.panel_view(panel, guild)
+
+    interaction = _interaction(user=_member(), guild=guild, db=bot.db, data={"values": []})
+    interaction.message = SimpleNamespace(id=panel.message_id)
+    await view.refresh_panel(interaction)
+
+    interaction.response.defer.assert_awaited()
+    edit_kwargs = channel.partials[panel.message_id].edit.await_args.kwargs
+    assert edit_kwargs["view"].timeout is None
+
+
+async def test_edit_save_refuses_after_channel_access_revoked(bot):
+    """メニューを開いたあとに元チャンネルを見られなくなったら、保存しない。"""
+    cog: RolePanel = bot.get_cog("RolePanel")
+    channel = _channel()
+    guild = _guild([_role(50)], channels=[channel])
+    member = _member()
+    panel = await _make_panel(bot, mode="single")
+    view = cog._build_edit_view(guild=guild, panel=panel, owner_id=member.id)
+
+    channel.permissions_for = lambda target: SimpleNamespace(view_channel=False, send_messages=True)
+    interaction = _interaction(user=member, guild=guild, db=bot.db)
+    await _button(view, "複数選べる").callback(interaction)
+
+    embed = interaction.edit_original_response.await_args.kwargs["embed"]
+    assert "見る権限がありません" in embed.description
+    stored = await rolepanel.get_panel(bot.db, panel.message_id)
+    assert stored is not None and stored.mode == "single"

@@ -276,15 +276,24 @@ async def list_panels(db: Database, guild_id: int, *, limit: int = 20) -> list[R
     return [_row(row) for row in rows]
 
 
-async def search_panels(db: Database, guild_id: int, query: str = "", *, limit: int = 25) -> list[RolePanel]:
+async def search_panels(
+    db: Database,
+    guild_id: int,
+    query: str = "",
+    *,
+    limit: int = 25,
+    after_short_id: int = 0,
+) -> list[RolePanel]:
     """専用 ID とタイトルでパネルを探す（ギルド内・件数で先に切らない）。
 
     オートコンプリート用。`limit` は**一致した結果**に適用する（新しい順に 100 件読んでから
-    探すと、古いパネルが候補に出ないため）。`LIKE` のワイルドカードはエスケープする。
+    探すと、古いパネルが候補に出ないため）。呼び出し側は `after_short_id` に前ページの最後の
+    専用 ID を渡して、閲覧できないパネルが混ざっても次のページへ進める。
+    `LIKE` のワイルドカードはエスケープする。
     """
     text = str(query or "").strip().lstrip("#").strip()
-    sql = "SELECT * FROM rolepanel_panels WHERE guild_id = ?"
-    params: list[int | str] = [int(guild_id)]
+    sql = "SELECT * FROM rolepanel_panels WHERE guild_id = ? AND short_id > ?"
+    params: list[int | str] = [int(guild_id), int(after_short_id)]
     if text:
         pattern = search.like_pattern(text)
         clauses = ["title LIKE ? ESCAPE ?", "CAST(short_id AS TEXT) LIKE ? ESCAPE ?"]
@@ -299,6 +308,26 @@ async def search_panels(db: Database, guild_id: int, query: str = "", *, limit: 
     rows = await cursor.fetchall()
     await cursor.close()
     return [_row(row) for row in rows]
+
+
+async def list_all_panels(db: Database, guild_id: int, *, page_size: int = 200) -> list[RolePanel]:
+    """ギルドの全パネルを返す（一覧の件数を「一部の抜き出し」ではなく実際の登録数に合わせる）。"""
+    panels: list[RolePanel] = []
+    after = 0
+    while True:
+        cursor = await db.conn.execute(
+            "SELECT * FROM rolepanel_panels WHERE guild_id = ? AND short_id > ? ORDER BY short_id ASC LIMIT ?",
+            (int(guild_id), after, max(1, int(page_size))),
+        )
+        rows = await cursor.fetchall()
+        await cursor.close()
+        if not rows:
+            break
+        panels.extend(_row(row) for row in rows)
+        after = max(panel.short_id for panel in panels[-len(rows) :])
+        if len(rows) < page_size:
+            break
+    return panels
 
 
 async def _save_role_ids(db: Database, panel: RolePanel) -> RolePanel:
