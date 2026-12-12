@@ -13,7 +13,6 @@ from typing import TYPE_CHECKING, Any
 import discord
 from discord.ext import commands
 
-from cogs.backup import record_backup_created
 from cogs.ui import (
     EPHEMERAL_SETTING_LABEL,
     ensure_setup_operator,
@@ -27,7 +26,7 @@ from cogs.ui import (
     warning_embed,
 )
 from services import setup_sessions, tuning
-from services.backup import BackupLimitReached, PayloadTooLarge, create_snapshot
+from services.backup import BackupLimitReached, PayloadTooLarge, create_snapshot, record_created
 from services.guild_settings import (
     GuildSettings,
     check_ai_confidence,
@@ -1250,6 +1249,8 @@ class DashboardView(discord.ui.View):
     async def backup(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
         if not await ensure_setup_operator(interaction):
             return
+        # 保存と監査記録で 3 秒を超えても「失敗」に見えないよう、先に応答を保留する。
+        await interaction.response.defer(ephemeral=True)
         try:
             snapshot = await create_snapshot(
                 self.bot.db,
@@ -1258,31 +1259,29 @@ class DashboardView(discord.ui.View):
                 created_by=interaction.user.id,
             )
         except BackupLimitReached as exc:
-            await interaction.response.send_message(
+            await interaction.followup.send(
                 embed=warning_embed("バックアップを作成できません", str(exc)), ephemeral=True
             )
             return
         except PayloadTooLarge as exc:
-            await interaction.response.send_message(
-                embed=error_embed("バックアップを作成できません", str(exc)), ephemeral=True
-            )
+            await interaction.followup.send(embed=error_embed("バックアップを作成できません", str(exc)), ephemeral=True)
             return
         except Exception:
             logger.exception("構成バックアップを作成できませんでした guild=%s", interaction.guild.id)
-            await interaction.response.send_message(
+            await interaction.followup.send(
                 embed=error_embed("バックアップを作成できませんでした", "時間をおいて、もう一度やり直してください。"),
                 ephemeral=True,
             )
             return
         # コマンドからの作成と同じ監査記録を残す（返信より先に。返信が失敗しても記録を失わない）。
-        await record_backup_created(
-            self.bot,
-            interaction.guild,
+        await record_created(
+            self.bot.db,
+            interaction.guild.id,
             snapshot,
             actor_id=interaction.user.id,
             actor_name=str(interaction.user),
         )
-        await interaction.response.send_message(
+        await interaction.followup.send(
             embed=success_embed(
                 "構成バックアップを保存しました",
                 f"バックアップ ID: `{snapshot.id}`（{snapshot.kind_label}）\n"

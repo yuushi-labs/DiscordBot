@@ -21,12 +21,16 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
+from services import logging as audit_service
 from services.database import Database
 from services.timeutil import parse_datetime
+
+logger = logging.getLogger(__name__)
 
 # 1 ギルドあたりの保持枠（手動＋自動の合計）。
 MAX_SLOTS = 3
@@ -170,10 +174,18 @@ def validate_interval(value: Any) -> int:
     return hours
 
 
-def _list_sort_key(item: dict[str, Any]) -> tuple[int, Any]:
-    """`id` を持つ要素の並びを ID 順に固定する（数値 ID は数値として比べる）。"""
-    text = str(item.get("id"))
-    return (0, int(text)) if text.isdigit() else (1, text)
+def _list_sort_key(item: dict[str, Any]) -> tuple[str, int, Any]:
+    """`id`（権限上書きは `target_id`）を持つ要素の並びを固定する。
+
+    権限上書きの要素は `id` ではなく `target_id` を持つため、両方を見る。
+    """
+    kind = str(item.get("target_type") or "id")
+    text = str(item.get("id", item.get("target_id")))
+    return (kind, 0, int(text)) if text.isdigit() else (kind, 1, text)
+
+
+def _has_stable_key(item: Any) -> bool:
+    return isinstance(item, dict) and ("id" in item or "target_id" in item)
 
 
 def _normalize(value: Any) -> Any:
@@ -186,7 +198,7 @@ def _normalize(value: Any) -> Any:
         return {key: _normalize(item) for key, item in sorted(value.items())}
     if isinstance(value, list):
         items = [_normalize(item) for item in value]
-        if items and all(isinstance(item, dict) and "id" in item for item in items):
+        if items and all(_has_stable_key(item) for item in items):
             items.sort(key=_list_sort_key)
         return items
     return value
@@ -584,6 +596,68 @@ async def slot_counts(db: Database, guild_id: int) -> tuple[int, int]:
     manual = counts.get(KIND_MANUAL, 0)
     auto = counts.get(KIND_AUTO, 0)
     return manual, auto
+
+
+# --------------------------------------------------------------------------- #
+# 監査記録（詳細監査ログが ON のギルドだけ）
+# --------------------------------------------------------------------------- #
+async def record_audit(
+    db: Database,
+    guild_id: int,
+    event_type: str,
+    *,
+    actor_id: int | None = None,
+    actor_name: str | None = None,
+    detail: dict[str, Any] | None = None,
+) -> audit_service.LoggingConfig | None:
+    """監査イベントを 1 件記録する。記録したときは設定を返す（OFF なら `None`）。
+
+    Cog の再読み込みで参照が古くならないよう、作成の記録はこの層に置き、
+    `/backup create` と `/setup` ダッシュボードの両方から同じ関数を呼ぶ。
+    """
+    try:
+        config = await audit_service.get_config(db, guild_id)
+        if not config.enabled:
+            return None
+        await audit_service.record_event(
+            db,
+            config,
+            audit_service.LogEvent(
+                event_type=event_type,
+                actor_id=actor_id,
+                actor_name=actor_name,
+                detail=detail or {},
+            ),
+        )
+        return config
+    except Exception:
+        logger.exception("バックアップ操作を監査記録に残せませんでした guild=%s type=%s", guild_id, event_type)
+        return None
+
+
+async def record_created(
+    db: Database,
+    guild_id: int,
+    backup: Backup,
+    *,
+    actor_id: int | None,
+    actor_name: str | None,
+) -> audit_service.LoggingConfig | None:
+    """手動バックアップの作成を監査記録に残す（`/backup create` と `/setup` の共通経路）。"""
+    return await record_audit(
+        db,
+        guild_id,
+        "backup_create",
+        actor_id=actor_id,
+        actor_name=actor_name,
+        detail={
+            "backup_id": backup.id,
+            "kind": backup.kind,
+            "roles": backup.role_count,
+            "channels": backup.channel_count,
+            "size": backup.size_bytes,
+        },
+    )
 
 
 # --------------------------------------------------------------------------- #

@@ -487,21 +487,39 @@ async def test_oversized_attempt_does_not_touch_disabled_config(db):
 
 
 def test_hash_ignores_channel_and_overwrite_order():
+    overwrites = [
+        {"target_id": 5, "target_type": "role", "allow": 1024, "deny": 0},
+        {"target_id": 7, "target_type": "member", "allow": 0, "deny": 2048},
+    ]
     one = {
         "channels": [
-            {"id": 11, "name": "a", "position": 0},
-            {"id": 12, "name": "b", "position": 1},
+            {"id": 11, "name": "a", "position": 0, "overwrites": overwrites},
+            {"id": 12, "name": "b", "position": 1, "overwrites": []},
         ],
         "roles": [{"id": 3, "name": "r"}, {"id": 1, "name": "@everyone"}],
     }
     reordered = {
         "roles": [{"id": 1, "name": "@everyone"}, {"id": 3, "name": "r"}],
         "channels": [
-            {"id": 12, "name": "b", "position": 1},
-            {"id": 11, "name": "a", "position": 0},
+            {"id": 12, "name": "b", "position": 1, "overwrites": []},
+            {"id": 11, "name": "a", "position": 0, "overwrites": list(reversed(overwrites))},
         ],
     }
     assert backup.payload_hash(one) == backup.payload_hash(reordered)
+    # 権限のビットが変われば別の構成。
+    changed_bits = {
+        **one,
+        "channels": [
+            {
+                "id": 11,
+                "name": "a",
+                "position": 0,
+                "overwrites": [dict(overwrites[0], allow=2048), overwrites[1]],
+            },
+            {"id": 12, "name": "b", "position": 1, "overwrites": []},
+        ],
+    }
+    assert backup.payload_hash(one) != backup.payload_hash(changed_bits)
     # 位置が変われば別の構成として扱う。
     changed = {
         "channels": [
@@ -602,14 +620,17 @@ async def test_create_records_audit_even_if_the_reply_fails(bot, db, monkeypatch
 
 
 async def test_dashboard_creation_uses_the_shared_audit_helper(db):
-    """`/setup` ダッシュボードからの作成も、コマンドと同じ `backup_create` を記録する。"""
+    """`/setup` ダッシュボードからの作成も、コマンドと同じ `backup_create` を記録する。
+
+    記録は Cog の外（`services/backup.py`）に置き、Cog を再読み込みしても参照が古くならない。
+    """
     await audit_service.save_config(db, GUILD, enabled=True, log_channel_id=999, updated_by=1)
     snapshot = await backup.create_snapshot(db, guild_id=GUILD, payload={"roles": [], "channels": []})
-    bot = SimpleNamespace(db=db)
-    await backup_cog.record_backup_created(bot, SimpleNamespace(id=GUILD), snapshot, actor_id=7, actor_name="管理者")
+    await backup.record_created(db, GUILD, snapshot, actor_id=7, actor_name="管理者")
     assert await audit_service.count_events(db, GUILD) == 1
     setup_source = (ROOT / "cogs" / "setup.py").read_text(encoding="utf-8")
-    assert "record_backup_created(" in setup_source
+    assert "record_created(" in setup_source
+    assert "from cogs.backup import" not in setup_source
 
 
 def test_generic_check_failure_stays_japanese_and_custom_message_is_used():
@@ -644,6 +665,27 @@ def test_private_replies_defer_as_ephemeral():
     """「実行した人だけに表示」のギルドで、defer が公開のまま残らないようにする。"""
     assert _defer_is_ephemeral(_function_node("_create"))
     assert _defer_is_ephemeral(_function_node("delete_command"))
+
+
+async def test_show_keeps_the_highest_roles_when_names_are_long(bot, db, monkeypatch):
+    """名前が長くて 1024 文字に収まらないときも、位置の高いロールから見せる。"""
+    roles = [{"id": index, "name": f"ロール{index}-" + "あ" * 40, "position": index} for index in range(1, 31)]
+    snapshot = await backup.create_snapshot(db, guild_id=GUILD, payload={"roles": roles, "channels": []})
+    cog = bot.get_cog("Backup")
+    embeds: list[object] = []
+
+    async def capture(ctx, *_args, **kwargs):
+        embeds.append(kwargs["embed"])
+
+    monkeypatch.setattr(_loaded_cog_module(), "personal_reply", capture)
+    ctx = SimpleNamespace(guild=SimpleNamespace(id=GUILD), interaction=None)
+    await cog.show_command.callback(cog, ctx, snapshot.id)
+    embed = embeds[-1]
+    role_field = next(item for item in embed.fields if item.name.startswith("ロール名"))
+    assert "ロール30-" in role_field.value  # 最上位が切られていない
+    assert "ロール1-" not in role_field.value  # 下位は上限まで
+    assert "15 件" in role_field.name or "件中" in role_field.name
+    assert len(role_field.value) <= 1024
 
 
 def test_owner_is_rechecked_after_claiming_the_confirmation():

@@ -47,8 +47,9 @@ logger = logging.getLogger(__name__)
 AUTO_CHECK_HOURS = 1
 # 削除確認 Button の状態（`view_states` の種別）。
 DELETE_KIND = "backup_delete"
-# `/backup show` でロール名を並べるときの上限（Embed の文字数上限対策）。
+# `/backup show` でロール名を並べるときの上限（Embed の 1 フィールド 1024 文字対策）。
 SHOW_ROLE_LIMIT = 15
+SHOW_ROLE_BUDGET = 1000
 # 一覧の 1 ページに出す件数（旧バージョンで増えた分もページで全部たどれるようにする）。
 LIST_PAGE_SIZE = 10
 # 一覧の Embed の合計文字数の目安。
@@ -291,24 +292,15 @@ async def audit_event(
     記録が残るように）。バックアップの作成は `/backup create` と `/setup` の
     ダッシュボードの両方から来るため、記録もここに 1 つだけ置く。
     """
-    try:
-        config = await audit_service.get_config(bot.db, guild.id)
-        if not config.enabled:
-            return
-        await audit_service.record_event(
-            bot.db,
-            config,
-            audit_service.LogEvent(
-                event_type=event_type,
-                actor_id=actor_id,
-                actor_name=actor_name,
-                detail=detail or {},
-            ),
-        )
-    except Exception:
-        logger.exception("バックアップ操作を監査記録に残せませんでした guild=%s type=%s", guild.id, event_type)
-        return
-    if notify is not None:
+    config = await backup_service.record_audit(
+        bot.db,
+        guild.id,
+        event_type,
+        actor_id=actor_id,
+        actor_name=actor_name,
+        detail=detail,
+    )
+    if config is not None and notify is not None:
         await notify_log_channel(guild, config, notify)
 
 
@@ -327,31 +319,6 @@ async def notify_log_channel(guild: discord.Guild, config: audit_service.Logging
         await channel.send(embed=embed, allowed_mentions=discord.AllowedMentions.none())
     except (discord.Forbidden, discord.HTTPException):
         logger.warning("管理ログチャンネルへ通知できませんでした guild=%s channel=%s", guild.id, channel.id)
-
-
-async def record_backup_created(
-    bot: Any,
-    guild: discord.Guild,
-    backup: backup_service.Backup,
-    *,
-    actor_id: int | None,
-    actor_name: str | None,
-) -> None:
-    """手動バックアップの作成を監査記録に残す（`/backup create` と `/setup` の共通経路）。"""
-    await audit_event(
-        bot,
-        guild,
-        "backup_create",
-        actor_id=actor_id,
-        actor_name=actor_name,
-        detail={
-            "backup_id": backup.id,
-            "kind": backup.kind,
-            "roles": backup.role_count,
-            "channels": backup.channel_count,
-            "size": backup.size_bytes,
-        },
-    )
 
 
 async def record_backup_deleted(bot: Any, guild: discord.Guild, deleted: backup_service.Backup, actor: Any) -> None:
@@ -521,7 +488,9 @@ class Backup(commands.Cog):
             )
             return
         # 保存できた時点で監査記録を残す（返信・集計が失敗しても記録を失わない）。
-        await record_backup_created(self.bot, guild, snapshot, actor_id=ctx.author.id, actor_name=str(ctx.author))
+        await backup_service.record_created(
+            self.bot.db, guild.id, snapshot, actor_id=ctx.author.id, actor_name=str(ctx.author)
+        )
         try:
             manual, auto = await backup_service.slot_counts(self.bot.db, guild.id)
         except Exception:
@@ -626,10 +595,19 @@ class Backup(commands.Cog):
         roles = snapshot.payload.get("roles")
         if isinstance(roles, list) and roles:
             # 並び順は保存時に ID 順へ正規化されるので、表示は position の高い順に直す。
+            # 文字数の上限で切られても上位のロールが欠けないよう、高い順に詰める。
             named = [role for role in roles if isinstance(role, dict) and role.get("name")]
-            named.sort(key=lambda role: int(role.get("position") or 0))
-            shown = [_safe_text(role["name"]) for role in named[-SHOW_ROLE_LIMIT:]]
-            label = f"ロール名（{len(named)} 件中 {len(shown)} 件）"
+            named.sort(key=lambda role: int(role.get("position") or 0), reverse=True)
+            shown: list[str] = []
+            used = 0
+            for role in named:
+                name = _safe_text(role["name"])
+                cost = len(name) + (1 if shown else 0)  # 区切りの「、」
+                if len(shown) >= SHOW_ROLE_LIMIT or used + cost > SHOW_ROLE_BUDGET:
+                    break
+                shown.append(name)
+                used += cost
+            label = f"ロール名（{len(named)} 件中 {len(shown)} 件・位置の高い順）"
             field(embed, label, "、".join(shown) or "—", inline=False)
         field(embed, "種別の意味", "手動 = `/backup create`・自動 = 定期自動保存", inline=False)
         field(embed, "対象外", backup_service.OUT_OF_SCOPE_TEXT, inline=False)

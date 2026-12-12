@@ -393,13 +393,15 @@
 | `await create_snapshot(db, *, guild_id, payload, kind='manual', created_by=None)` | 手動（または明示的な自動）保存。3 枠が埋まっていれば `BackupLimitReached`、2MB 超は `PayloadTooLarge`。自動は古い自動だけを消す |
 | `await create_auto_snapshot(db, *, guild_id, payload, now=None)` | 定期自動保存の 1 回分。`AutoSaveResult`（`created` / `unchanged` / `blocked` / `disabled` / `too_large`）。設定・重複判定・古い自動の削除・保存を 1 トランザクションで行う |
 | `await latest(db, guild_id, *, kind=None)` / `await get_snapshot(db, guild_id, backup_id)` | 最新／指定 ID のスナップショット |
-| `await list_snapshots(db, guild_id, *, limit=3)` | 新しい順の一覧 |
+| `await list_snapshots(db, guild_id, *, limit=3, offset=0)` | 新しい順の一覧（ページ送り用に `offset`） |
 | `await delete_snapshot(db, guild_id, backup_id)` | 指定 ID を削除して内容を返す（他ギルドは消さない） |
 | `await count_snapshots(db, guild_id)` / `await slot_counts(db, guild_id)` | 件数／`(手動, 自動)` の件数 |
 | `await get_config(db, guild_id)` | 自動保存の設定（未保存なら既定 OFF・24 時間。書き込まない） |
 | `await save_config(db, guild_id, *, auto_enabled=None, interval_hours=None, updated_by=None)` | 設定を保存し `(最新の設定, 変更点)` を返す（変更なしなら書き込まない） |
 | `describe_change(key, values)` | 設定変更の日本語表記（監査記録用） |
 | `await due_guilds(db, *, now=None)` | 自動保存の期限が来たギルド ID（前回の保存・見送りの新しい方から間隔を過ぎたもの） |
+| `await record_audit(db, guild_id, event_type, *, actor_id, actor_name, detail)` | 詳細監査ログが ON のギルドだけ 1 件記録し、記録した設定を返す（OFF は `None`）。Cog の外に置き、Cog 再読み込みで参照が古くならないようにする |
+| `await record_created(db, guild_id, backup, *, actor_id, actor_name)` | 手動バックアップ作成の監査記録（`/backup create` と `/setup` ダッシュボードで共通） |
 
 ## services/duration.py — 期間解析
 
