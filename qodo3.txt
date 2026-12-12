@@ -1,0 +1,614 @@
+### 1. Channel overrides block restore 🐞 Bug ≡ Correctness ⭐ New
+Channel overrides block restore 🐞 Bug ≡ Correctness ⭐ New
+>
+> Description
+>
+>
+>
+> plan_digest() passes normalized channel overwrites to json.dumps() with `(target_type,
+>target_id)` tuples as dictionary keys, which the JSON encoder rejects. A single overwrite on any
+>live channel or category makes /backup restore return its generic preparation error before showing
+>the confirmation, even if the selected backup does not touch that channel.
+>
+>
+>
+> Code
+>
+>
+> [services/backup.py[R2047-2049]](
+>
+>```diff
+>+ "channels": normalized.channels,
+>+ }
+>+ text = json.dumps(data, ensure_ascii=False, sort_keys=True, default=str)
+
+### 2. Restore keeps untracked creations 🐞 Bug ≡ Correctness ⭐ New
+Restore keeps untracked creations 🐞 Bug ≡ Correctness ⭐ New
+>
+> Description
+>
+>
+>
+> add_restore_link() treats a zero-row insert as success when the parent backup no longer exists, so
+> _save_restore_link() does not attempt rollback. If deletion or rotation removes the backup while
+>Discord is creating a role or channel, restore keeps the new object and counts it as successful even
+>though it never recorded the mapping.
+>
+>
+>
+> Code
+>
+>
+> [services/backup.py[R675-676]](
+>
+>```diff
+>+ SELECT ?, ?, ?, ?, ?, ?
+>+ WHERE EXISTS (SELECT 1 FROM backups WHERE guild_id = ? AND id = ?)
+>```
+
+### 3. Children of new categories fail on first restore ✓ Resolved Bug Correctness
+Children of new categories fail on first restore ✓ Resolved Bug Correctness
+Resolving commit: 09c64f0
+>
+> Resolution reason
+>
+>
+>
+>apply_channel now resolves the parent category first via resolved_channels keyed by the
+>backup-origin category ID (spec.category_backup_id or spec.category_id), then falls back to live
+>channels by category_id, and checks the channel type is category. The new plan field
+>category_backup_id is populated from a preserved category_origin_id. This fixes the same-run
+>recreated-category lookup for both creating missing children and moving existing children. A
+>regression test (test_new_category_and_its_children_are_linked_in_one_run) was added as well.
+>
+>
+↗ cogs/backup.py[R779-787] ●●● Strong
+-->
+>
+> Description
+>
+>
+>
+
+### 4. Restores can revoke unreviewed access ✓ Resolved Bug Correctness
+Restores can revoke unreviewed access ✓ Resolved Bug Correctness
+Resolving commit: 3434bd1
+>
+> Resolution reason
+>
+>
+>
+>plan_digest now takes the current guild payload (normalized roles and channels) and includes it in
+>the fingerprint; the confirmation step and the pre-execution recheck both compute the digest with
+>the live state, so a live permission change between preview and confirm causes the restore to be
+>aborted instead of revoking the newly granted permissions.
+>
+>
+↗ services/backup.py[R1990-1991] ●● Moderate
+-->
+>
+> Description
+>
+>
+>
+> plan_digest() hashes the desired role permission mask but omits the live mask used to show which
+>permissions will be removed. If an owner previews a restore that removes Send Messages and the role
+
+### 5. Blocked members can see restored rooms ✓ Resolved Bug Security
+Blocked members can see restored rooms ✓ Resolved Bug Security
+Resolving commit: 3434bd1
+>
+> Resolution reason
+>
+>
+>
+>Channels with an unrestorable member-specific view deny are no longer created; the fallback
+>@everyone deny that could be overridden by a role allow is removed, and the creation is reported as
+>skipped (member_view_deny) for the owner to create manually.
+>
+>
+↗ cogs/backup.py[R805-810] ●● Moderate
+-->
+>
+> Description
+>
+>
+>
+> overwrites_for() adds an @everyone viewing deny when it drops a restriction, but leaves role
+>overwrites that explicitly allow viewing in the same creation request. If a member who was
+>individually denied access holds one of those roles, Discord applies the role allow after the
+
+### 6. Former owners can start a restore ✓ Resolved Bug Security
+Former owners can start a restore ✓ Resolved Bug Security
+Resolving commit: 09c64f0
+>
+> Resolution reason
+>
+>
+>
+>The modal now does the owner check, snapshot fetch, and link lookup inside _run() while holding the
+>guild lock, and then re-checks live_guild.owner_id == interaction.user.id immediately before
+>apply_restore_plan() (failing closed with release_claim and an error reply). Plan digest comparison
+>also guards against changes since confirmation. The expiry check is not re-run at that point, but
+>the ownership re-check after all awaits closes the stale-authorization window described by the
+>finding.
+>
+>
+↗ cogs/backup.py[R1095-1096] ●● Moderate
+-->
+>
+> Description
+>
+>
+>
+
+### 7. Recreated channels can lose restrictions ✓ Resolved Bug Security
+Recreated channels can lose restrictions ✓ Resolved Bug Security
+Resolving commit: 09c64f0
+>
+> Resolution reason
+>
+>
+>
+>The commit tracks dropped view-deny overwrites during planning (_OverwritePlan.dropped_view_denies
+>incremented for non-role targets and unavailable roles in _plan_overwrites), sets
+>RestoreChannel.guard_private, and in apply_restore_plan's overwrites_for, when guard_private is set
+>and the default role does not already deny view_channel, it adds a view_channel deny to @everyone at
+>creation time and reports a note. This fail-closes the member-specific view-deny case the finding
+>describes, so members cannot see the recreated channel. It does not block creation as the fix prompt
+>suggests, and runtime role-creation failures for overwrite targets are not separately blocked, but
+>the core failure (channel becoming visible to members after a dropped view deny) is addressed.
+>
+>
+↗ cogs/backup.py[R788-791] ●● Moderate
+-->
+>
+> Description
+>
+
+### 8. Restore changes access to newer channels ✓ Resolved Bug Security
+Restore changes access to newer channels ✓ Resolved Bug Security
+Resolving commit: 09c64f0
+>
+> Resolution reason
+>
+>
+>
+>Adds CATEGORY_SYNC_NOTICE to the preview notes whenever a restore plan updates an existing
+>category's overwrites (services/backup.py), and a category_overwrite_updates count, so the owner is
+>told that synchronized children, including ones created after the backup, may see changed access.
+>
+>
+↗ cogs/backup.py[R824-826] ●● Moderate
+-->
+>
+> Description
+>
+>
+>
+> apply_channel() writes category overwrites without accounting for live children that sync their
+>permissions from the category. A child created after the snapshot can gain or lose access even
+>though it is absent from the preview and restore plan.
+
+### 9. Restore replies reveal private names ✓ Resolved Bug Security
+Restore replies reveal private names ✓ Resolved Bug Security
+Resolving commit: 09c64f0
+>
+> Resolution reason
+>
+>
+>
+>The commit masks channel names when the reply is public: .! prefix runs set masked=True, so
+>build_restore_preview(mask_all_channels=True) hides every channel name in the preview
+>(hidden_channel_ids covers all channels), the confirmation note says names are hidden, and the
+>confirmation is sent ephemeral only for slash commands. apply_restore_plan(mask_names=masked)
+>replaces failure and position-note labels with "非公開チャンネル" (via _channel_label(masked=True) and
+>label_of), and the modal reuses the masked flag for the result reply and the ephemeral state, so the
+>published result and audit detail do not carry raw names. The slash path stays owner/ephemeral-only
+>as the fix prompt suggests, and the audit log now records notes/link failures; the audit record
+>still stores failure strings built from the masked labels when masked. This addresses the leak of
+>private names to public-reply and management-log readers.
+>
+>
+↗ cogs/backup.py[R1716-1718] ●● Moderate
+-->
+>
+
+### 10. Owners can confirm unseen changes ✓ Resolved Bug Correctness
+Owners can confirm unseen changes ✓ Resolved Bug Correctness
+Resolving commit: 09c64f0
+>
+> Resolution reason
+>
+>
+>
+>Stores a SHA-256 fingerprint of the executable RestorePlan at confirmation time and, under the
+>per-guild lock before any mutation, recomputes the plan and aborts (discarding the confirmation and
+>asking the owner to re-preview) if it differs.
+>
+>
+↗ cogs/backup.py[R1733-1736] ●● Moderate
+-->
+>
+> Description
+>
+>
+>
+> restore_command() saves the backup ID and deadline but no identity for the plan shown to the
+>owner, while on_submit() recomputes and applies a fresh plan. If server state changes between the
+>preview and modal submission, a confirmation that showed no differences can still lead to channel
+
+### 11. An unchanged guild can reject restore 🐞 Bug ≡ Correctness ⭐ New
+An unchanged guild can reject restore 🐞 Bug ≡ Correctness ⭐ New
+>
+> Description
+>
+>
+>
+> plan_digest() hashes live role and channel lists in their input order because sort_keys=True
+>only sorts dictionary keys. If Discord supplies the same configuration in a different list order
+>between preview and confirmation, the modal discards the confirmation as stale even though the saved
+>positions and intended changes are identical.
+>
+>
+>
+> Code
+>
+>
+> [services/backup.py[R2046-2049]](
+>
+>```diff
+>+ "roles": normalized.roles,
+>+ "channels": normalized.channels,
+>+ }
+
+### 12. Restore can finish with no audit record ✓ Resolved Bug Reliability
+Restore can finish with no audit record ✓ Resolved Bug Reliability
+Resolving commit: 09c64f0
+>
+> Resolution reason
+>
+>
+>
+>The audit record (_record_restore) is now written before the result follow-up is sent, and the
+>follow-up is wrapped in a try/except for discord.Forbidden/HTTPException, so a rejected follow-up no
+>longer skips the backup_restore audit entry or admin-log notification.
+>
+>
+↗ cogs/backup.py[R1107-1121] ●●● Strong
+-->
+>
+> Description
+>
+>
+>
+> BackupRestoreModal.on_submit calls _record_restore only after the unguarded
+> interaction.followup.send(...) returns. A large restore can outlast Discord’s 15-minute
+>interaction token, so a rejected follow-up after server changes have been applied skips both the
+
+### 13. Rotation can leave orphan restore links ✓ Resolved Bug Reliability
+Rotation can leave orphan restore links ✓ Resolved Bug Reliability
+Resolving commit: 3434bd1
+>
+> Resolution reason
+>
+>
+>
+>add_restore_link now inserts the backup_restore_links row only via INSERT...SELECT guarded by EXISTS
+>on the backups table for the same guild, so a mapping is never stored for a pruned/deleted backup.
+>
+>
+↗ services/backup.py[R366-369] ●● Moderate
+-->
+>
+> Description
+>
+>
+>
+> _prune_old_autos() deletes existing mappings, but add_restore_link() can still insert one after
+>its backup is gone because the insert does not validate the parent. If rotation commits while a
+>restore is waiting for Discord to create an item, the subsequent mapping write succeeds and stores a
+>row for a backup that can no longer be loaded.
+
+### 14. Fallback media rooms stop updating ✓ Resolved Bug Correctness
+Fallback media rooms stop updating ✓ Resolved Bug Correctness
+Resolving commit: 3434bd1
+>
+> Resolution reason
+>
+>
+>
+>Added channel_types_match() in services/backup.py that treats 'media' and 'forum' as equivalent, and
+>the planner's type-mismatch check now uses it (so linked forums that replaced media are no longer
+>skipped). Also RESTORE_TEXT_KINDS/update behavior for media is covered by the SPEC change to update
+>topic/slowmode/NSFW on existing media/forum channels. The fix is at the planner layer rather than
+>the suggested cogs-level change, but addresses the same failure: the linked fallback forum is no
+>longer treated as a type mismatch.
+>
+>
+↗ cogs/backup.py[R694-696] ●● Moderate
+-->
+>
+> Description
+>
+>
+>
+
+### 15. Restore uses stale Bot and owner permissions ✓ Resolved Bug Correctness
+Restore uses stale Bot and owner permissions ✓ Resolved Bug Correctness
+Resolving commit: 3434bd1
+>
+> Resolution reason
+>
+>
+>
+>Replaced the startup-captured bot/actor permission and hierarchy values with per-call closures that
+>re-read guild.me permissions, bot top-role position and actor top-role position; added per-move live
+>checks for role position edits (bot top re-read) and channel position edits (can_manage_channels per
+>channel).
+>
+>
+↗ cogs/backup.py[R748-754] ●● Moderate
+-->
+>
+> Description
+>
+>
+>
+> apply_restore_plan() snapshots the bot’s guild permissions and top-role position and the actor’s
+>top-role position at startup, so can_manage_roles() , can_manage_channels() and
+
+### 16. Restored channels land out of order ✓ Resolved Bug Correctness
+Restored channels land out of order ✓ Resolved Bug Correctness
+Resolving commit: 09c64f0
+>
+> Resolution reason
+>
+>
+>
+>The post-finding commit removes the min(position, limit) cap for channel positions. Channels whose
+>saved position exceeds the local sibling count are now skipped with a note ("置けません... 移動していません")
+>instead of being moved to a wrong position, so the next preview no longer shows a silently-wrong
+>move. Roles get the same treatment. The sibling-count check remains as a guard, but the
+>wrong-position placement the finding describes no longer happens.
+>
+>
+↗ cogs/backup.py[R874-876] ●● Moderate
+-->
+>
+> Description
+>
+>
+>
+> apply_restore_plan() caps a saved Discord channel position at the number of channels sharing its
+
+### 17. Older installs cannot restore media ✓ Resolved Bug Correctness
+Older installs cannot restore media ✓ Resolved Bug Correctness
+Resolving commit: 09c64f0
+>
+> Resolution reason
+>
+>
+>
+>Media channel creation now checks discord.version_info >= (2, 6) and only sets media=True on those
+>versions; older versions fall back to creating a forum channel, so retries no longer fail with the
+>unsupported argument.
+>
+>
+↗ cogs/backup.py[R681-683] ●● Moderate
+-->
+>
+> Description
+>
+>
+>
+> _create_channel() passes media=True to Guild.create_forum() even though the project's
+>dependency range allows discord.py versions before that argument existed. On a supported 2.4 or 2.5
+>installation, a missing media channel is reported as a creation failure every time the owner
+
+### 18. Deleted replacements leave broken links ✓ Resolved Bug Correctness
+Deleted replacements leave broken links ✓ Resolved Bug Correctness
+Resolving commit: 3434bd1
+>
+> Resolution reason
+>
+>
+>
+>The post-finding commit changes _remap_ids() to preserve the original backup key for remapped role
+>overwrites (origins map, overwrite_origins ), and the planner passes the origin ID through to
+>RestoreOverwrite.role_backup_id. The cog's overwrite resolution falls back to
+>resolved_roles[role_backup_id] when the stored live role ID is gone, so a dependent overwrite can be
+>attached to a role recreated in the same run. Parent categories are similarly resolved via
+>category_backup_id against resolved_channels first. This addresses the dangling-replacement-ID
+>failure described in the finding, though it does not validate links against live objects as the fix
+>prompt suggests.
+>
+>
+↗ services/backup.py[R1303-1306] ●● Moderate
+-->
+>
+> Description
+>
+
+### 19. Restore errors strand confirmations ✓ Resolved Bug Reliability
+Restore errors strand confirmations ✓ Resolved Bug Reliability
+Resolving commit: 09c64f0
+>
+> Resolution reason
+>
+>
+>
+>Added an except Exception: branch around the preflight lookups in the restore run path that logs
+>the exception, releases the claim with the token, and replies privately with a retry message, so a
+>failed lookup no longer strands the confirmation in executing state.
+>
+>
+↗ cogs/backup.py[R1085-1088] ●● Moderate
+-->
+>
+> Description
+>
+>
+>
+> on_submit() releases the claim for a missing snapshot or BackupError , but unexpected database
+>errors during preflight only reach the lock's finally block. If the snapshot or link lookup raises
+>after the modal is acknowledged, the owner gets no recovery message and the confirmation remains in
+
+### 20. Auto-pruned backups leave orphan restore links ✓ Resolved Bug Maintainability
+Auto-pruned backups leave orphan restore links ✓ Resolved Bug Maintainability
+Resolving commit: 09c64f0
+>
+> Resolution reason
+>
+>
+>
+>In _prune_old_autos, before deleting each pruned automatic backup row, the change deletes its
+>matching backup_restore_links rows (guild_id and backup_id), so rotation no longer leaves orphan
+>links; a regression test verifies this.
+>
+>
+↗ services/backup.py[R597-598] ●● Moderate
+-->
+>
+> Description
+>
+>
+>
+> _prune_old_autos issues a bare DELETE FROM backups , unlike delete_snapshot , which also removes
+>matching backup_restore_links rows. When rotation removes a previously restored automatic
+>snapshot, its mappings remain unreachable despite the three-snapshot cap; only delete_snapshot and
+
+### 21. Media channel settings stay unrestored ✓ Resolved Bug Correctness
+Media channel settings stay unrestored ✓ Resolved Bug Correctness
+Resolving commit: 09c64f0
+>
+> Resolution reason
+>
+>
+>
+>RESTORE_TEXT_KINDS now includes "media", so media channels are treated as text-kind channels for
+>topic, slowmode and NSFW restoration, covering existing media channels as well as new ones.
+>
+>
+↗ cogs/backup.py[R481] ●● Moderate
+-->
+>
+> Description
+>
+>
+>
+> _channel_edit_kwargs() excludes media from RESTORE_TEXT_KINDS even though _create_channel()
+>treats media like a forum. For an existing media channel with a changed topic, slowmode, or age
+>restriction, the preview shows an update but the edit drops those fields and the difference
+>persists.
+
+### 22. Database errors can duplicate channels ✓ Resolved Bug Reliability
+Database errors can duplicate channels ✓ Resolved Bug Reliability
+Resolving commit: 3434bd1
+>
+> Resolution reason
+>
+>
+>
+>When a backup_restore_links write fails after Discord creation, the code now deletes the newly
+>created role or channel and reports that it was rolled back so a retry can recreate it cleanly; only
+>if the rollback itself fails is the duplicate warning shown. Callers also drop the item from
+>in-memory maps and do not count it as created.
+>
+>
+↗ cogs/backup.py[R706-708] ●● Moderate
+-->
+>
+> Description
+>
+>
+>
+> _save_restore_link() logs a failed mapping write and continues after Discord has already created
+>the role or channel. On retry, the planner cannot recognize that successful creation without its
+
+### 23. Missing plan fingerprint skips the change check ✓ Resolved Bug Security
+Missing plan fingerprint skips the change check ✓ Resolved Bug Security
+Resolving commit: 3434bd1
+>
+> Resolution reason
+>
+>
+>
+>The empty-digest bypass is closed: the restore condition now becomes `if not digest or
+>plan_digest(plan, current) != digest`, so a missing or blank plan_digest aborts the restore instead
+>of applying an unreviewed plan, matching the fail-closed expiry behavior.
+>
+>
+↗ cogs/backup.py[R1283-1284] ●●● Strong
+-->
+>
+> Description
+>
+>
+>
+> BackupRestoreModal._run only compares plan_digest(plan) when the stored expected_digest is
+>non-empty ( if digest and ... ). A confirmation state with a missing or blank plan_digest
+>therefore applies a freshly built plan that the owner never saw, unlike _restore_expired , which
+
+### 24. Database catalog lists the old schema ✓ Resolved Bug Maintainability
+Database catalog lists the old schema ✓ Resolved Bug Maintainability
+Resolving commit: 09c64f0
+>
+> Resolution reason
+>
+>
+>
+>Updated the services/database.py catalog row in services/README.md from schema v19 to v20, so it
+>agrees with the v20 heading and migration.
+>
+>
+↗ services/README.md[R78] ●●● Strong
+-->
+>
+> Description
+>
+>
+>
+> services/README.md updates the schema heading to v20 but leaves the services/database.py catalog
+>row at v19. A maintainer looking up the connection service sees a different version from the one the
+>migration and table inventory report.
+>
+
+### 25. PR description file committed to repo root ⊘ Outdated Bug Maintainability
+PR description file committed to repo root ⊘ Outdated Bug Maintainability
+↗ pr-body-safe-restore.md[R1-3] ●● Moderate
+-->
+>
+> Description
+>
+>
+>
+> pr-body-safe-restore.md is a copy of the PR description and was added at the repository root. It
+>is not part of the bot's documentation catalogs, so it will go stale and clutter the repo.
+>
+>
+View low (1)
+
+### 26. Running restores can look interrupted ✓ Resolved Bug Reliability
+Running restores can look interrupted ✓ Resolved Bug Reliability
+Resolving commit: 09c64f0
+>
+> Resolution reason
+>
+>
+>
+>The post-finding commit wraps the restore run in view_state.mark_active(db, message_id, token=token)
+>before execution and unmark_active(...) in a finally block, with a comment that it prevents running
+>restores from being mistaken for interrupted (結果不明). This uses the view_state active-marking
+>mechanism instead of db.active_claims helpers named in the suggested fix, but addresses the same
+>failure: recovery no longer sees the running restore as an interrupted claim. The restore execution
+>is also moved into _run() under the same try/finally.
+>
+>
+↗ cogs/backup.py[R1046-1047] ●● Moderate
+-->
+>
+> Description
+>
+>
+>

@@ -882,9 +882,47 @@ def test_media_and_forum_are_treated_as_the_same_channel_type():
 
 
 async def test_restore_link_is_not_saved_when_the_backup_is_gone(db):
-    """回転・削除でバックアップが消えていたら、リンクの行を残さない。"""
-    await backup_service.add_restore_link(db, GUILD, 123456, kind="role", backup_target_id=11, live_id=6001)
+    """回転・削除でバックアップが消えていたら、リンクの行を残さず、呼び出し側に失敗として伝える。"""
+    with pytest.raises(backup_service.BackupError):
+        await backup_service.add_restore_link(db, GUILD, 123456, kind="role", backup_target_id=11, live_id=6001)
     assert await backup_service.get_restore_links(db, GUILD, 123456) == {}
+
+
+def test_plan_digest_handles_overwrites_and_ignores_list_order():
+    """権限上書き（タプルキー）があっても指紋を作れ、ロール・チャンネルの並び順に依存しない。"""
+    payload = _payload(
+        GUILD,
+        roles=[
+            _role(GUILD, "@everyone", position=0),
+            _role(9, "Member", position=1, permissions=1024),
+        ],
+        channels=[
+            _channel(
+                21,
+                "general",
+                overwrites=[{"target_id": 9, "target_type": "role", "allow": 1024, "deny": 0}],
+            ),
+            _channel(
+                22,
+                "private",
+                overwrites=[{"target_id": 55, "target_type": "member", "allow": 0, "deny": 1 << 10}],
+            ),
+        ],
+    )
+    preview = backup_service.build_preview(
+        payload, _payload(GUILD, roles=[_role(GUILD, "@everyone", position=0)], channels=[])
+    )
+    first = backup_service.plan_digest(preview.plan, payload)
+    # 並び順だけを変えても同じ指紋になる（Discord の返す順序で揺れない）。
+    reordered = {
+        "guild": payload["guild"],
+        "roles": list(reversed(payload["roles"])),
+        "channels": list(reversed(payload["channels"])),
+    }
+    preview2 = backup_service.build_preview(
+        reordered, _payload(GUILD, roles=[_role(GUILD, "@everyone", position=0)], channels=[])
+    )
+    assert backup_service.plan_digest(preview2.plan, reordered) == first
 
 
 async def test_link_failure_rolls_back_the_created_item(db, monkeypatch):

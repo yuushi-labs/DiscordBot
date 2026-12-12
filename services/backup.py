@@ -669,7 +669,7 @@ async def add_restore_link(
     kind = validate_link_kind(kind)
     async with db.transaction() as conn:
         # 回転・削除でバックアップが消えていたら保存しない（誰も読めない行を残さない）。
-        await conn.execute(
+        cursor = await conn.execute(
             """
             INSERT INTO backup_restore_links (guild_id, backup_id, kind, backup_target_id, live_id, created_at)
             SELECT ?, ?, ?, ?, ?, ?
@@ -689,6 +689,11 @@ async def add_restore_link(
                 wanted_backup,
             ),
         )
+        saved = int(cursor.rowcount or 0)
+        await cursor.close()
+        if saved == 0:
+            # 保存されなかった（バックアップが消えた）ことを呼び出し側に伝え、作成を取り消させる。
+            raise BackupError("バックアップが削除されたため、復元した項目の対応を記録できませんでした。")
 
 
 async def clear_restore_links(db: Database, guild_id: int, backup_id: int) -> int:
@@ -2038,13 +2043,10 @@ def plan_digest(plan: RestorePlan, current_payload: dict[str, Any] | None = None
     `current_payload`（プレビューに使った今の構成）も混ぜる。実行は「今の値を目標値で置き換える」
     ため、プランが同じでも、今の値が変われば「消える権限」など実際の結果が変わるため。
     """
-    data: dict[str, Any] = {"plan": asdict(plan)}
-    if current_payload is not None:
-        normalized = _normalize_state(current_payload)
-        data["current"] = {
-            "guild_id": normalized.guild_id,
-            "roles": normalized.roles,
-            "channels": normalized.channels,
-        }
+    # 今の構成は payload のまま正規化して混ぜる（キー順・ID 配列の順に依存せず、JSON として安全）。
+    data: dict[str, Any] = {
+        "plan": asdict(plan),
+        "current": payload_hash(current_payload) if current_payload is not None else None,
+    }
     text = json.dumps(data, ensure_ascii=False, sort_keys=True, default=str)
     return hashlib.sha256(text.encode("utf-8")).hexdigest()

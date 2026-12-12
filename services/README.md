@@ -505,7 +505,7 @@
 | `plan_digest(plan, current_payload=None)` | 復元プラン（と、その計算に使った今の構成）の SHA-256。`/backup restore` が「確認した差分」と「実行する内容」を比べる（構成が変わっていたら実行しない） |
 | `RestorePlan` / `RestoreRole` / `RestoreChannel` / `RestoreOverwrite` | 復元プラン。`build_preview()` がプレビューと同じ計算から作り、Cog の `apply_restore_plan()` がそのまま実行する。`current_id` が `None` なら作成、値が `None` の項目は「変更しない」。`links` を渡すとバックアップ上の ID を実際の ID に読み替える（冪等な再実行） |
 | `await get_restore_links(db, guild_id, backup_id)` | 復元で作った項目の対応 `{("role"|"channel", バックアップ上の ID): 実際の ID}` |
-| `await add_restore_link(db, guild_id, backup_id, *, kind, backup_target_id, live_id)` | 1 件の対応を保存（同じキーは上書き）。作成直後に 1 件ずつ呼び、途中で止まっても作り直さない |
+| `await add_restore_link(db, guild_id, backup_id, *, kind, backup_target_id, live_id)` | 1 件の対応を保存（同じキーは上書き）。作成直後に 1 件ずつ呼び、途中で止まっても作り直さない。バックアップが既に消えているときは保存せず `BackupError`（呼び出し側が作成を取り消す） |
 | `await clear_restore_links(db, guild_id, backup_id)` | 対応をすべて消して件数を返す（`delete_snapshot()` も同じトランザクションで消す） |
 | `PREVIEW_KIND_ROLE` / `PREVIEW_KIND_CATEGORY` / `PREVIEW_KIND_CHANNEL`・`SKIP_*` | 種別とスキップ理由の定数（文言は `SKIP_REASON_LABELS`） |
 

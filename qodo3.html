@@ -1,0 +1,1190 @@
+<h3>Code Review by Qodo</h3>
+
+<code>🐞 Bugs (3)</code>  <code>📘 Rule violations (0)</code>  <code>📜 Skill insights (0)</code>
+
+<img src="https://www.qodo.ai/wp-content/uploads/2025/11/light-grey-line.svg" height="10%" alt="Grey Divider">
+
+<br/>
+
+<img src="https://img.shields.io/badge/High-634FD1?style=flat-square" height="20px" alt="Action required">
+
+<details>
+<summary>  1.  Channel overrides block restore <code>🐞 Bug</code> <code>≡ Correctness</code> <code>⭐ New</code></summary>
+
+<br/>
+
+> <details open>
+><summary>Description</summary>
+><br/>
+>
+><pre>
+><b><i>plan_digest()</i></b> passes normalized channel overwrites to <b><i>json.dumps()</i></b> with `(target_type,
+>target_id)` tuples as dictionary keys, which the JSON encoder rejects. A single overwrite on any
+>live channel or category makes <b><i>/backup restore</i></b> return its generic preparation error before showing
+>the confirmation, even if the selected backup does not touch that channel.
+></pre>
+></details>
+
+> <details>
+><summary>Code</summary>
+><br/>
+>
+><code>[services/backup.py[R2047-2049]](https://github.com/yuushi-labs/DiscordBot/pull/25/files#diff-b33ff124d77048aec0bce3904832966e4e2d10c1344c2174b98666f3d5ad54f8R2047-R2049)</code>
+>
+>```diff
+>+            "channels": normalized.channels,
+>+        }
+>+    text = json.dumps(data, ensure_ascii=False, sort_keys=True, default=str)
+>```
+></details>
+
+> <details>
+><summary>Relevance</summary>
+><br/>
+>
+> `●●● Strong`
+>
+><pre>
+>Concrete deterministic bug: tuple dict keys make json.dumps raise TypeError, which default=str
+>cannot fix; trivial local fix, consistent with team&#x27;s accepted hash/digest correctness fixes.
+></pre>
+>
+> [PR-#14](https://github.com/yuushi-labs/DiscordBot/pull/14)
+> [PR-#19](https://github.com/yuushi-labs/DiscordBot/pull/19)
+>
+> <code>ⓘ Recommendations generated based on similar findings in past PRs</code>
+></details>
+
+> <details>
+><summary>Evidence</summary>
+><br/>
+>
+><pre>
+><b><i>snapshot_payload()</i></b> includes live channel overwrites. The service turns those entries into a
+>dictionary with tuple keys, which <b><i>default=str</i></b> does not convert because JSON&#x27;s default hook applies
+>to values, not dictionary keys. The command catches the resulting <b><i>TypeError</i></b> before sending its
+>confirmation.
+></pre>
+>
+> <code>[cogs/ui.py\[140-162\]](https://github.com/yuushi-labs/DiscordBot/blob/252c4fea08fe4c52afbebdb1878823ffe16c1b51/cogs/ui.py/#L140-L162)</code>
+> <code>[services/backup.py\[1226-1243\]](https://github.com/yuushi-labs/DiscordBot/blob/252c4fea08fe4c52afbebdb1878823ffe16c1b51/services/backup.py/#L1226-L1243)</code>
+> <code>[services/backup.py\[1274-1279\]](https://github.com/yuushi-labs/DiscordBot/blob/252c4fea08fe4c52afbebdb1878823ffe16c1b51/services/backup.py/#L1274-L1279)</code>
+> <code>[services/backup.py\[2041-2050\]](https://github.com/yuushi-labs/DiscordBot/blob/252c4fea08fe4c52afbebdb1878823ffe16c1b51/services/backup.py/#L2041-L2050)</code>
+> <code>[cogs/backup.py\[1963-1979\]](https://github.com/yuushi-labs/DiscordBot/blob/252c4fea08fe4c52afbebdb1878823ffe16c1b51/cogs/backup.py/#L1963-L1979)</code>
+></details>
+
+> <details>
+><summary>Agent prompt</summary>
+><br/>
+>
+>```
+>The issue below was found during a code review. Follow the provided context and guidance below and implement a solution
+>
+>## Issue description
+>Normalized overwrites use tuple keys that JSON cannot encode. The error prevents owners from starting a restore on any guild with live channel overrides.
+>
+>## Fix Focus Areas
+>- services/backup.py[1226-1244]
+>- services/backup.py[2041-2050]
+>- cogs/backup.py[1963-1979]
+>
+>## Recommended Fix
+>Serialize the live-state portion of the digest with a JSON-safe representation. Encode each overwrite as a record carrying the target type, target ID, allow bits, and deny bits; do not use `skipkeys` or remove the overwrites from the digest. Add a confirmation test with a live channel overwrite and verify that changing its allow or deny bits changes the digest.
+>```
+> <code>ⓘ Copy this prompt and use it to remediate the issue with your preferred AI generation tools</code>
+></details>
+
+[Dismiss ↗](https://app.qodo.ai/findings/ee6be0dd-e29a-40ac-8861-7cfc07fca31c?action=dismiss&origin=git) | [View ↗](https://app.qodo.ai/findings/ee6be0dd-e29a-40ac-8861-7cfc07fca31c)
+
+<hr/>
+</details>
+
+
+<details>
+<summary>  2.  Restore keeps untracked creations <code>🐞 Bug</code> <code>≡ Correctness</code> <code>⭐ New</code></summary>
+
+<br/>
+
+> <details open>
+><summary>Description</summary>
+><br/>
+>
+><pre>
+><b><i>add_restore_link()</i></b> treats a zero-row insert as success when the parent backup no longer exists, so
+><b><i>_save_restore_link()</i></b> does not attempt rollback. If deletion or rotation removes the backup while
+>Discord is creating a role or channel, restore keeps the new object and counts it as successful even
+>though it never recorded the mapping.
+></pre>
+></details>
+
+> <details>
+><summary>Code</summary>
+><br/>
+>
+><code>[services/backup.py[R675-676]](https://github.com/yuushi-labs/DiscordBot/pull/25/files#diff-b33ff124d77048aec0bce3904832966e4e2d10c1344c2174b98666f3d5ad54f8R675-R676)</code>
+>
+>```diff
+>+            SELECT ?, ?, ?, ?, ?, ?
+>+            WHERE EXISTS (SELECT 1 FROM backups WHERE guild_id = ? AND id = ?)
+>```
+></details>
+
+> <details>
+><summary>Relevance</summary>
+><br/>
+>
+> `●● Moderate`
+>
+><pre>
+>Semantic rollback/race concern with no closely matching accepted or rejected backup precedent;
+>rollback-related suggestions were undetermined.
+></pre>
+>
+> [PR-#14](https://github.com/yuushi-labs/DiscordBot/pull/14)
+> [PR-#19](https://github.com/yuushi-labs/DiscordBot/pull/19)
+>
+> <code>ⓘ Recommendations generated based on similar findings in past PRs</code>
+></details>
+
+> <details>
+><summary>Evidence</summary>
+><br/>
+>
+><pre>
+>The guarded <b><i>INSERT ... SELECT</i></b> produces no row if the backup is gone. <b><i>_save_restore_link()</i></b>
+>returns true whenever the service does not raise, so both creation branches bypass rollback and
+>increment the success count.
+></pre>
+>
+> <code>[services/backup.py\[668-691\]](https://github.com/yuushi-labs/DiscordBot/blob/252c4fea08fe4c52afbebdb1878823ffe16c1b51/services/backup.py/#L668-L691)</code>
+> <code>[cogs/backup.py\[718-745\]](https://github.com/yuushi-labs/DiscordBot/blob/252c4fea08fe4c52afbebdb1878823ffe16c1b51/cogs/backup.py/#L718-L745)</code>
+> <code>[cogs/backup.py\[851-860\]](https://github.com/yuushi-labs/DiscordBot/blob/252c4fea08fe4c52afbebdb1878823ffe16c1b51/cogs/backup.py/#L851-L860)</code>
+> <code>[cogs/backup.py\[907-918\]](https://github.com/yuushi-labs/DiscordBot/blob/252c4fea08fe4c52afbebdb1878823ffe16c1b51/cogs/backup.py/#L907-L918)</code>
+></details>
+
+> <details>
+><summary>Agent prompt</summary>
+><br/>
+>
+>```
+>The issue below was found during a code review. Follow the provided context and guidance below and implement a solution
+>
+>## Issue description
+>The guarded insert correctly avoids an orphan database row when a backup disappears, but its caller mistakes the no-op for a saved mapping and retains the newly created Discord object.
+>
+>## Fix Focus Areas
+>- services/backup.py[650-691]
+>- cogs/backup.py[718-745]
+>- tests/test_backup_restore.py[884-907]
+>
+>## Recommended Fix
+>Keep the atomic existence guard and check the affected row count. Raise a specific error or return an explicit failure when no mapping is written, and route it through the existing compensating deletion and result reporting. Add a test using the real database in which the parent disappears before the link insert and the newly created object is rolled back.
+>```
+> <code>ⓘ Copy this prompt and use it to remediate the issue with your preferred AI generation tools</code>
+></details>
+
+[Dismiss ↗](https://app.qodo.ai/findings/890fa5ea-2b8e-4957-a360-bcc837960b14?action=dismiss&origin=git) | [View ↗](https://app.qodo.ai/findings/890fa5ea-2b8e-4957-a360-bcc837960b14)
+
+<hr/>
+</details>
+
+
+<details>
+<summary>  3.  <s>Children of new categories fail on first restore</s> <code>✓ Resolved</code> <code>Bug</code> <code>Correctness</code></summary>
+
+<br/>
+
+<p><b>Resolving commit:</b> <a href="https://github.com/yuushi-labs/DiscordBot/commit/09c64f06cf4c3c62189a8bbd3068c80037e3c1bb"><code>09c64f0</code></a></p>
+
+> <details>
+><summary>Resolution reason</summary>
+><br/>
+>
+><pre>
+>apply_channel now resolves the parent category first via resolved_channels keyed by the
+>backup-origin category ID (spec.category_backup_id or spec.category_id), then falls back to live
+>channels by category_id, and checks the channel type is category. The new plan field
+>category_backup_id is populated from a preserved category_origin_id. This fixes the same-run
+>recreated-category lookup for both creating missing children and moving existing children. A
+>regression test (test_new_category_and_its_children_are_linked_in_one_run) was added as well.
+></pre>
+></details>
+
+<!-- qodo-finding-reference
+<code>↗ cogs/backup.py[R779-787]</code> <code>●●● Strong</code>
+-->
+> <details>
+><summary>Description</summary>
+><br/>
+>
+><pre>
+><b><i>apply_channel</i></b> looks up <b><i>spec.category_id</i></b> only in <b><i>channels</i></b>, which is keyed by live Discord IDs,
+>and ignores the backup-ID mapping in <b><i>resolved_channels</i></b>. On a first restore with no existing link
+>for a missing category, the child still references the backup ID after the executor creates the
+>category under a new live ID, so the lookup blocks both creating missing children and moving
+>existing channels into that category.
+></pre>
+></details>
+
+<hr/>
+</details>
+
+
+<details><summary><ins><strong>View high (7)</strong></ins></summary><br/>
+<details>
+<summary>  4.  <s>Restores can revoke unreviewed access</s> <code>✓ Resolved</code> <code>Bug</code> <code>Correctness</code></summary>
+
+<br/>
+
+<p><b>Resolving commit:</b> <a href="https://github.com/yuushi-labs/DiscordBot/commit/3434bd1880a6e3958a72cde385f1f4cb1ebbb345"><code>3434bd1</code></a></p>
+
+> <details>
+><summary>Resolution reason</summary>
+><br/>
+>
+><pre>
+>plan_digest now takes the current guild payload (normalized roles and channels) and includes it in
+>the fingerprint; the confirmation step and the pre-execution recheck both compute the digest with
+>the live state, so a live permission change between preview and confirm causes the restore to be
+>aborted instead of revoking the newly granted permissions.
+></pre>
+></details>
+
+<!-- qodo-finding-reference
+<code>↗ services/backup.py[R1990-1991]</code> <code>●● Moderate</code>
+-->
+> <details>
+><summary>Description</summary>
+><br/>
+>
+><pre>
+><b><i>plan_digest()</i></b> hashes the desired role permission mask but omits the live mask used to show which
+>permissions will be removed. If an owner previews a restore that removes Send Messages and the role
+>gains Attach Files before confirmation, the hash can still match and the restore removes both
+>permissions.
+></pre>
+></details>
+
+<hr/>
+</details>
+
+
+<details>
+<summary>  5.  <s>Blocked members can see restored rooms</s> <code>✓ Resolved</code> <code>Bug</code> <code>Security</code></summary>
+
+<br/>
+
+<p><b>Resolving commit:</b> <a href="https://github.com/yuushi-labs/DiscordBot/commit/3434bd1880a6e3958a72cde385f1f4cb1ebbb345"><code>3434bd1</code></a></p>
+
+> <details>
+><summary>Resolution reason</summary>
+><br/>
+>
+><pre>
+>Channels with an unrestorable member-specific view deny are no longer created; the fallback
+>@everyone deny that could be overridden by a role allow is removed, and the creation is reported as
+>skipped (member_view_deny) for the owner to create manually.
+></pre>
+></details>
+
+<!-- qodo-finding-reference
+<code>↗ cogs/backup.py[R805-810]</code> <code>●● Moderate</code>
+-->
+> <details>
+><summary>Description</summary>
+><br/>
+>
+><pre>
+><b><i>overwrites_for()</i></b> adds an <b><i>@everyone</i></b> viewing deny when it drops a restriction, but leaves role
+>overwrites that explicitly allow viewing in the same creation request. If a member who was
+>individually denied access holds one of those roles, Discord applies the role allow after the
+>fallback deny, exposing the recreated channel and its topic.
+></pre>
+></details>
+
+<hr/>
+</details>
+
+
+<details>
+<summary>  6.  <s>Former owners can start a restore</s> <code>✓ Resolved</code> <code>Bug</code> <code>Security</code></summary>
+
+<br/>
+
+<p><b>Resolving commit:</b> <a href="https://github.com/yuushi-labs/DiscordBot/commit/09c64f06cf4c3c62189a8bbd3068c80037e3c1bb"><code>09c64f0</code></a></p>
+
+> <details>
+><summary>Resolution reason</summary>
+><br/>
+>
+><pre>
+>The modal now does the owner check, snapshot fetch, and link lookup inside _run() while holding the
+>guild lock, and then re-checks live_guild.owner_id == interaction.user.id immediately before
+>apply_restore_plan() (failing closed with release_claim and an error reply). Plan digest comparison
+>also guards against changes since confirmation. The expiry check is not re-run at that point, but
+>the ownership re-check after all awaits closes the stale-authorization window described by the
+>finding.
+></pre>
+></details>
+
+<!-- qodo-finding-reference
+<code>↗ cogs/backup.py[R1095-1096]</code> <code>●● Moderate</code>
+-->
+> <details>
+><summary>Description</summary>
+><br/>
+>
+><pre>
+><b><i>BackupRestoreModal.on_submit()</i></b> checks ownership before awaiting the snapshot and restore links,
+>and checks expiry even earlier, before claiming the confirmation. An ownership transfer or deadline
+>crossing during those waits is not checked again before <b><i>apply_restore_plan()</i></b> starts mutating the
+>guild.
+></pre>
+></details>
+
+<hr/>
+</details>
+
+
+<details>
+<summary>  7.  <s>Recreated channels can lose restrictions</s> <code>✓ Resolved</code> <code>Bug</code> <code>Security</code></summary>
+
+<br/>
+
+<p><b>Resolving commit:</b> <a href="https://github.com/yuushi-labs/DiscordBot/commit/09c64f06cf4c3c62189a8bbd3068c80037e3c1bb"><code>09c64f0</code></a></p>
+
+> <details>
+><summary>Resolution reason</summary>
+><br/>
+>
+><pre>
+>The commit tracks dropped view-deny overwrites during planning (_OverwritePlan.dropped_view_denies
+>incremented for non-role targets and unavailable roles in _plan_overwrites), sets
+>RestoreChannel.guard_private, and in apply_restore_plan&#x27;s overwrites_for, when guard_private is set
+>and the default role does not already deny view_channel, it adds a view_channel deny to @everyone at
+>creation time and reports a note. This fail-closes the member-specific view-deny case the finding
+>describes, so members cannot see the recreated channel. It does not block creation as the fix prompt
+>suggests, and runtime role-creation failures for overwrite targets are not separately blocked, but
+>the core failure (channel becoming visible to members after a dropped view deny) is addressed.
+></pre>
+></details>
+
+<!-- qodo-finding-reference
+<code>↗ cogs/backup.py[R788-791]</code> <code>●● Moderate</code>
+-->
+> <details>
+><summary>Description</summary>
+><br/>
+>
+><pre>
+><b><i>_plan_overwrites()</i></b> discards member overwrites, and <b><i>overwrites_for()</i></b> drops unresolved roles
+>without blocking creation when a discarded entry denies access. If a recreated channel relied on one
+>of those denies, the remaining overwrites or inherited permissions can let members see the channel
+>and its restored topic.
+></pre>
+></details>
+
+<hr/>
+</details>
+
+
+<details>
+<summary>  8.  <s>Restore changes access to newer channels</s> <code>✓ Resolved</code> <code>Bug</code> <code>Security</code></summary>
+
+<br/>
+
+<p><b>Resolving commit:</b> <a href="https://github.com/yuushi-labs/DiscordBot/commit/09c64f06cf4c3c62189a8bbd3068c80037e3c1bb"><code>09c64f0</code></a></p>
+
+> <details>
+><summary>Resolution reason</summary>
+><br/>
+>
+><pre>
+>Adds CATEGORY_SYNC_NOTICE to the preview notes whenever a restore plan updates an existing
+>category&#x27;s overwrites (services/backup.py), and a category_overwrite_updates count, so the owner is
+>told that synchronized children, including ones created after the backup, may see changed access.
+></pre>
+></details>
+
+<!-- qodo-finding-reference
+<code>↗ cogs/backup.py[R824-826]</code> <code>●● Moderate</code>
+-->
+> <details>
+><summary>Description</summary>
+><br/>
+>
+><pre>
+><b><i>apply_channel()</i></b> writes category overwrites without accounting for live children that sync their
+>permissions from the category. A child created after the snapshot can gain or lose access even
+>though it is absent from the preview and restore plan.
+></pre>
+></details>
+
+<hr/>
+</details>
+
+
+<details>
+<summary>  9.  <s>Restore replies reveal private names</s> <code>✓ Resolved</code> <code>Bug</code> <code>Security</code></summary>
+
+<br/>
+
+<p><b>Resolving commit:</b> <a href="https://github.com/yuushi-labs/DiscordBot/commit/09c64f06cf4c3c62189a8bbd3068c80037e3c1bb"><code>09c64f0</code></a></p>
+
+> <details>
+><summary>Resolution reason</summary>
+><br/>
+>
+><pre>
+>The commit masks channel names when the reply is public: <b><i>.!</i></b> prefix runs set masked=True, so
+>build_restore_preview(mask_all_channels=True) hides every channel name in the preview
+>(hidden_channel_ids covers all channels), the confirmation note says names are hidden, and the
+>confirmation is sent ephemeral only for slash commands. apply_restore_plan(mask_names=masked)
+>replaces failure and position-note labels with &quot;非公開チャンネル&quot; (via _channel_label(masked=True) and
+>label_of), and the modal reuses the masked flag for the result reply and the ephemeral state, so the
+>published result and audit detail do not carry raw names. The slash path stays owner/ephemeral-only
+>as the fix prompt suggests, and the audit log now records notes/link failures; the audit record
+>still stores failure strings built from the masked labels when masked. This addresses the leak of
+>private names to public-reply and management-log readers.
+></pre>
+></details>
+
+<!-- qodo-finding-reference
+<code>↗ cogs/backup.py[R1716-1718]</code> <code>●● Moderate</code>
+-->
+> <details>
+><summary>Description</summary>
+><br/>
+>
+><pre>
+><b><i>restore_command()</i></b> can publish a detailed preview based on the owner&#x27;s visibility, and
+><b><i>restore_result_embed()</i></b> can include raw channel names from failed operations. When someone can read
+>the command or management-log channel but not the affected channel, they can learn its name,
+>including historical names of deleted channels in the preview.
+></pre>
+></details>
+
+<hr/>
+</details>
+
+
+<details>
+<summary>  10.  <s>Owners can confirm unseen changes</s> <code>✓ Resolved</code> <code>Bug</code> <code>Correctness</code></summary>
+
+<br/>
+
+<p><b>Resolving commit:</b> <a href="https://github.com/yuushi-labs/DiscordBot/commit/09c64f06cf4c3c62189a8bbd3068c80037e3c1bb"><code>09c64f0</code></a></p>
+
+> <details>
+><summary>Resolution reason</summary>
+><br/>
+>
+><pre>
+>Stores a SHA-256 fingerprint of the executable RestorePlan at confirmation time and, under the
+>per-guild lock before any mutation, recomputes the plan and aborts (discarding the confirmation and
+>asking the owner to re-preview) if it differs.
+></pre>
+></details>
+
+<!-- qodo-finding-reference
+<code>↗ cogs/backup.py[R1733-1736]</code> <code>●● Moderate</code>
+-->
+> <details>
+><summary>Description</summary>
+><br/>
+>
+><pre>
+><b><i>restore_command()</i></b> saves the backup ID and deadline but no identity for the plan shown to the
+>owner, while <b><i>on_submit()</i></b> recomputes and applies a fresh plan. If server state changes between the
+>preview and modal submission, a confirmation that showed no differences can still lead to channel
+>creation or other unreviewed writes.
+></pre>
+></details>
+
+<hr/>
+</details>
+
+
+</details>
+<br/>
+
+<img src="https://img.shields.io/badge/Medium-634FD1?style=flat-square" height="20px" alt="Remediation recommended">
+
+<details>
+<summary>  11.  An unchanged guild can reject restore <code>🐞 Bug</code> <code>≡ Correctness</code> <code>⭐ New</code></summary>
+
+<br/>
+
+> <details open>
+><summary>Description</summary>
+><br/>
+>
+><pre>
+><b><i>plan_digest()</i></b> hashes live role and channel lists in their input order because <b><i>sort_keys=True</i></b>
+>only sorts dictionary keys. If Discord supplies the same configuration in a different list order
+>between preview and confirmation, the modal discards the confirmation as stale even though the saved
+>positions and intended changes are identical.
+></pre>
+></details>
+
+> <details>
+><summary>Code</summary>
+><br/>
+>
+><code>[services/backup.py[R2046-2049]](https://github.com/yuushi-labs/DiscordBot/pull/25/files#diff-b33ff124d77048aec0bce3904832966e4e2d10c1344c2174b98666f3d5ad54f8R2046-R2049)</code>
+>
+>```diff
+>+            "roles": normalized.roles,
+>+            "channels": normalized.channels,
+>+        }
+>+    text = json.dumps(data, ensure_ascii=False, sort_keys=True, default=str)
+>```
+></details>
+
+> <details>
+><summary>Relevance</summary>
+><br/>
+>
+> `●●● Strong`
+>
+><pre>
+>Team previously accepted canonicalizing ID-bearing lists in the snapshot hash because Discord
+>returns the same config in different orders; this is the same class of fix.
+></pre>
+>
+> [PR-#14](https://github.com/yuushi-labs/DiscordBot/pull/14)
+>
+> <code>ⓘ Recommendations generated based on similar findings in past PRs</code>
+></details>
+
+> <details>
+><summary>Evidence</summary>
+><br/>
+>
+><pre>
+>The normalizer appends roles and channels in payload order, and the new digest stores those lists
+>verbatim. The mismatch branch invalidates the confirmation; this occurs even in a guild with no
+>channel overwrites. The existing snapshot hash already canonicalizes these collections because
+>Discord can return them in different orders.
+></pre>
+>
+> <code>[services/backup.py\[1290-1315\]](https://github.com/yuushi-labs/DiscordBot/blob/252c4fea08fe4c52afbebdb1878823ffe16c1b51/services/backup.py/#L1290-L1315)</code>
+> <code>[services/backup.py\[2041-2050\]](https://github.com/yuushi-labs/DiscordBot/blob/252c4fea08fe4c52afbebdb1878823ffe16c1b51/services/backup.py/#L2041-L2050)</code>
+> <code>[cogs/backup.py\[1344-1360\]](https://github.com/yuushi-labs/DiscordBot/blob/252c4fea08fe4c52afbebdb1878823ffe16c1b51/cogs/backup.py/#L1344-L1360)</code>
+> <code>[services/backup.py\[196-222\]](https://github.com/yuushi-labs/DiscordBot/blob/252c4fea08fe4c52afbebdb1878823ffe16c1b51/services/backup.py/#L196-L222)</code>
+> <code>[PR-#14](https://github.com/yuushi-labs/DiscordBot/pull/14)</code>
+></details>
+
+> <details>
+><summary>Agent prompt</summary>
+><br/>
+>
+>```
+>The issue below was found during a code review. Follow the provided context and guidance below and implement a solution
+>
+>## Issue description
+>Reordering the live roles or channels without changing any values changes the restore fingerprint and invalidates an otherwise valid confirmation.
+>
+>## Fix Focus Areas
+>- services/backup.py[196-222]
+>- services/backup.py[1290-1315]
+>- services/backup.py[2041-2050]
+>
+>## Recommended Fix
+>Hash a canonical representation of the live configuration: sort role and channel records by ID and JSON-safe overwrite records by target type and ID. Preserve saved position fields and any execution-plan order that is meaningful. Test that reordering the same live records keeps the digest stable, while a real position or permissions change alters it.
+>```
+> <code>ⓘ Copy this prompt and use it to remediate the issue with your preferred AI generation tools</code>
+></details>
+
+[Dismiss ↗](https://app.qodo.ai/findings/9cc1e5a0-e72f-45a5-8b91-b399390c7271?action=dismiss&origin=git) | [View ↗](https://app.qodo.ai/findings/9cc1e5a0-e72f-45a5-8b91-b399390c7271)
+
+<hr/>
+</details>
+
+
+<details>
+<summary>  12.  <s>Restore can finish with no audit record</s> <code>✓ Resolved</code> <code>Bug</code> <code>Reliability</code></summary>
+
+<br/>
+
+<p><b>Resolving commit:</b> <a href="https://github.com/yuushi-labs/DiscordBot/commit/09c64f06cf4c3c62189a8bbd3068c80037e3c1bb"><code>09c64f0</code></a></p>
+
+> <details>
+><summary>Resolution reason</summary>
+><br/>
+>
+><pre>
+>The audit record (_record_restore) is now written before the result follow-up is sent, and the
+>follow-up is wrapped in a try/except for discord.Forbidden/HTTPException, so a rejected follow-up no
+>longer skips the backup_restore audit entry or admin-log notification.
+></pre>
+></details>
+
+<!-- qodo-finding-reference
+<code>↗ cogs/backup.py[R1107-1121]</code> <code>●●● Strong</code>
+-->
+> <details>
+><summary>Description</summary>
+><br/>
+>
+><pre>
+><b><i>BackupRestoreModal.on_submit</i></b> calls <b><i>_record_restore</i></b> only after the unguarded
+><b><i>interaction.followup.send(...)</i></b> returns. A large restore can outlast Discord’s 15-minute
+>interaction token, so a rejected follow-up after server changes have been applied skips both the
+><b><i>backup_restore</i></b> audit entry and the corresponding admin-log notification for an audit-enabled
+>guild.
+></pre>
+></details>
+
+<hr/>
+</details>
+
+
+<details>
+<summary>  13.  <s>Rotation can leave orphan restore links</s> <code>✓ Resolved</code> <code>Bug</code> <code>Reliability</code></summary>
+
+<br/>
+
+<p><b>Resolving commit:</b> <a href="https://github.com/yuushi-labs/DiscordBot/commit/3434bd1880a6e3958a72cde385f1f4cb1ebbb345"><code>3434bd1</code></a></p>
+
+> <details>
+><summary>Resolution reason</summary>
+><br/>
+>
+><pre>
+>add_restore_link now inserts the backup_restore_links row only via INSERT...SELECT guarded by EXISTS
+>on the backups table for the same guild, so a mapping is never stored for a pruned/deleted backup.
+></pre>
+></details>
+
+<!-- qodo-finding-reference
+<code>↗ services/backup.py[R366-369]</code> <code>●● Moderate</code>
+-->
+> <details>
+><summary>Description</summary>
+><br/>
+>
+><pre>
+><b><i>_prune_old_autos()</i></b> deletes existing mappings, but <b><i>add_restore_link()</i></b> can still insert one after
+>its backup is gone because the insert does not validate the parent. If rotation commits while a
+>restore is waiting for Discord to create an item, the subsequent mapping write succeeds and stores a
+>row for a backup that can no longer be loaded.
+></pre>
+></details>
+
+<hr/>
+</details>
+
+
+<details><summary><ins><strong>View medium (9)</strong></ins></summary><br/>
+<details>
+<summary>  14.  <s>Fallback media rooms stop updating</s> <code>✓ Resolved</code> <code>Bug</code> <code>Correctness</code></summary>
+
+<br/>
+
+<p><b>Resolving commit:</b> <a href="https://github.com/yuushi-labs/DiscordBot/commit/3434bd1880a6e3958a72cde385f1f4cb1ebbb345"><code>3434bd1</code></a></p>
+
+> <details>
+><summary>Resolution reason</summary>
+><br/>
+>
+><pre>
+>Added channel_types_match() in services/backup.py that treats &#x27;media&#x27; and &#x27;forum&#x27; as equivalent, and
+>the planner&#x27;s type-mismatch check now uses it (so linked forums that replaced media are no longer
+>skipped). Also RESTORE_TEXT_KINDS/update behavior for media is covered by the SPEC change to update
+>topic/slowmode/NSFW on existing media/forum channels. The fix is at the planner layer rather than
+>the suggested cogs-level change, but addresses the same failure: the linked fallback forum is no
+>longer treated as a type mismatch.
+></pre>
+></details>
+
+<!-- qodo-finding-reference
+<code>↗ cogs/backup.py[R694-696]</code> <code>●● Moderate</code>
+-->
+> <details>
+><summary>Description</summary>
+><br/>
+>
+><pre>
+><b><i>_create_channel()</i></b> creates a forum for a saved media channel on discord.py 2.4 or 2.5, but the
+>planner compares the saved <b><i>media</i></b> type to the linked channel’s live <b><i>forum</i></b> type literally. On
+>later previews and restores, the type-mismatch branch skips the linked channel before checking
+>changes to its topic, slow mode, or age restriction.
+></pre>
+></details>
+
+<hr/>
+</details>
+
+
+<details>
+<summary>  15.  <s>Restore uses stale Bot and owner permissions</s> <code>✓ Resolved</code> <code>Bug</code> <code>Correctness</code></summary>
+
+<br/>
+
+<p><b>Resolving commit:</b> <a href="https://github.com/yuushi-labs/DiscordBot/commit/3434bd1880a6e3958a72cde385f1f4cb1ebbb345"><code>3434bd1</code></a></p>
+
+> <details>
+><summary>Resolution reason</summary>
+><br/>
+>
+><pre>
+>Replaced the startup-captured bot/actor permission and hierarchy values with per-call closures that
+>re-read guild.me permissions, bot top-role position and actor top-role position; added per-move live
+>checks for role position edits (bot top re-read) and channel position edits (can_manage_channels per
+>channel).
+></pre>
+></details>
+
+<!-- qodo-finding-reference
+<code>↗ cogs/backup.py[R748-754]</code> <code>●● Moderate</code>
+-->
+> <details>
+><summary>Description</summary>
+><br/>
+>
+><pre>
+><b><i>apply_restore_plan()</i></b> snapshots the bot’s guild permissions and top-role position and the actor’s
+>top-role position at startup, so <b><i>can_manage_roles()</i></b>, <b><i>can_manage_channels()</i></b> and
+><b><i>hierarchy_block()</i></b> reuse stale values across awaited writes. If permissions or hierarchy change
+>during an earlier request, a later guard can skip a newly editable role or allow a request that
+>Discord rejects, while final position edits lack equivalent per-operation checks.
+></pre>
+></details>
+
+<hr/>
+</details>
+
+
+<details>
+<summary>  16.  <s>Restored channels land out of order</s> <code>✓ Resolved</code> <code>Bug</code> <code>Correctness</code></summary>
+
+<br/>
+
+<p><b>Resolving commit:</b> <a href="https://github.com/yuushi-labs/DiscordBot/commit/09c64f06cf4c3c62189a8bbd3068c80037e3c1bb"><code>09c64f0</code></a></p>
+
+> <details>
+><summary>Resolution reason</summary>
+><br/>
+>
+><pre>
+>The post-finding commit removes the min(position, limit) cap for channel positions. Channels whose
+>saved position exceeds the local sibling count are now skipped with a note (&quot;置けません... 移動していません&quot;)
+>instead of being moved to a wrong position, so the next preview no longer shows a silently-wrong
+>move. Roles get the same treatment. The sibling-count check remains as a guard, but the
+>wrong-position placement the finding describes no longer happens.
+></pre>
+></details>
+
+<!-- qodo-finding-reference
+<code>↗ cogs/backup.py[R874-876]</code> <code>●● Moderate</code>
+-->
+> <details>
+><summary>Description</summary>
+><br/>
+>
+><pre>
+><b><i>apply_restore_plan()</i></b> caps a saved Discord channel position at the number of channels sharing its
+>category minus one. A channel whose saved position exceeds that local count is moved to a different
+>position, leaving the next preview with an ordering difference.
+></pre>
+></details>
+
+<hr/>
+</details>
+
+
+<details>
+<summary>  17.  <s>Older installs cannot restore media</s> <code>✓ Resolved</code> <code>Bug</code> <code>Correctness</code></summary>
+
+<br/>
+
+<p><b>Resolving commit:</b> <a href="https://github.com/yuushi-labs/DiscordBot/commit/09c64f06cf4c3c62189a8bbd3068c80037e3c1bb"><code>09c64f0</code></a></p>
+
+> <details>
+><summary>Resolution reason</summary>
+><br/>
+>
+><pre>
+>Media channel creation now checks discord.version_info &gt;= (2, 6) and only sets media=True on those
+>versions; older versions fall back to creating a forum channel, so retries no longer fail with the
+>unsupported argument.
+></pre>
+></details>
+
+<!-- qodo-finding-reference
+<code>↗ cogs/backup.py[R681-683]</code> <code>●● Moderate</code>
+-->
+> <details>
+><summary>Description</summary>
+><br/>
+>
+><pre>
+><b><i>_create_channel()</i></b> passes <b><i>media=True</i></b> to <b><i>Guild.create_forum()</i></b> even though the project&#x27;s
+>dependency range allows discord.py versions before that argument existed. On a supported 2.4 or 2.5
+>installation, a missing media channel is reported as a creation failure every time the owner
+>retries.
+></pre>
+></details>
+
+<hr/>
+</details>
+
+
+<details>
+<summary>  18.  <s>Deleted replacements leave broken links</s> <code>✓ Resolved</code> <code>Bug</code> <code>Correctness</code></summary>
+
+<br/>
+
+<p><b>Resolving commit:</b> <a href="https://github.com/yuushi-labs/DiscordBot/commit/3434bd1880a6e3958a72cde385f1f4cb1ebbb345"><code>3434bd1</code></a></p>
+
+> <details>
+><summary>Resolution reason</summary>
+><br/>
+>
+><pre>
+>The post-finding commit changes _remap_ids() to preserve the original backup key for remapped role
+>overwrites (origins map, <b><i>overwrite_origins</i></b>), and the planner passes the origin ID through to
+>RestoreOverwrite.role_backup_id. The cog&#x27;s overwrite resolution falls back to
+>resolved_roles[role_backup_id] when the stored live role ID is gone, so a dependent overwrite can be
+>attached to a role recreated in the same run. Parent categories are similarly resolved via
+>category_backup_id against resolved_channels first. This addresses the dangling-replacement-ID
+>failure described in the finding, though it does not validate links against live objects as the fix
+>prompt suggests.
+></pre>
+></details>
+
+<!-- qodo-finding-reference
+<code>↗ services/backup.py[R1303-1306]</code> <code>●● Moderate</code>
+-->
+> <details>
+><summary>Description</summary>
+><br/>
+>
+><pre>
+><b><i>_remap_ids()</i></b> rewrites parent and overwrite references using persisted IDs without checking that
+>those targets still exist. When a previously restored role or category has since been deleted, the
+>retry recreates it under its original backup key but tries to attach dependent operations to the
+>dead replacement ID.
+></pre>
+></details>
+
+<hr/>
+</details>
+
+
+<details>
+<summary>  19.  <s>Restore errors strand confirmations</s> <code>✓ Resolved</code> <code>Bug</code> <code>Reliability</code></summary>
+
+<br/>
+
+<p><b>Resolving commit:</b> <a href="https://github.com/yuushi-labs/DiscordBot/commit/09c64f06cf4c3c62189a8bbd3068c80037e3c1bb"><code>09c64f0</code></a></p>
+
+> <details>
+><summary>Resolution reason</summary>
+><br/>
+>
+><pre>
+>Added an <b><i>except Exception:</i></b> branch around the preflight lookups in the restore run path that logs
+>the exception, releases the claim with the token, and replies privately with a retry message, so a
+>failed lookup no longer strands the confirmation in executing state.
+></pre>
+></details>
+
+<!-- qodo-finding-reference
+<code>↗ cogs/backup.py[R1085-1088]</code> <code>●● Moderate</code>
+-->
+> <details>
+><summary>Description</summary>
+><br/>
+>
+><pre>
+><b><i>on_submit()</i></b> releases the claim for a missing snapshot or <b><i>BackupError</i></b>, but unexpected database
+>errors during preflight only reach the lock&#x27;s <b><i>finally</i></b> block. If the snapshot or link lookup raises
+>after the modal is acknowledged, the owner gets no recovery message and the confirmation remains in
+><b><i>executing</i></b> even though no restore began.
+></pre>
+></details>
+
+<hr/>
+</details>
+
+
+<details>
+<summary>  20.  <s>Auto-pruned backups leave orphan restore links</s> <code>✓ Resolved</code> <code>Bug</code> <code>Maintainability</code></summary>
+
+<br/>
+
+<p><b>Resolving commit:</b> <a href="https://github.com/yuushi-labs/DiscordBot/commit/09c64f06cf4c3c62189a8bbd3068c80037e3c1bb"><code>09c64f0</code></a></p>
+
+> <details>
+><summary>Resolution reason</summary>
+><br/>
+>
+><pre>
+>In _prune_old_autos, before deleting each pruned automatic backup row, the change deletes its
+>matching backup_restore_links rows (guild_id and backup_id), so rotation no longer leaves orphan
+>links; a regression test verifies this.
+></pre>
+></details>
+
+<!-- qodo-finding-reference
+<code>↗ services/backup.py[R597-598]</code> <code>●● Moderate</code>
+-->
+> <details>
+><summary>Description</summary>
+><br/>
+>
+><pre>
+><b><i>_prune_old_autos</i></b> issues a bare <b><i>DELETE FROM backups</i></b>, unlike <b><i>delete_snapshot</i></b>, which also removes
+>matching <b><i>backup_restore_links</i></b> rows. When rotation removes a previously restored automatic
+>snapshot, its mappings remain unreachable despite the three-snapshot cap; only <b><i>delete_snapshot</i></b> and
+>the unused <b><i>clear_restore_links</i></b> perform link cleanup.
+></pre>
+></details>
+
+<hr/>
+</details>
+
+
+<details>
+<summary>  21.  <s>Media channel settings stay unrestored</s> <code>✓ Resolved</code> <code>Bug</code> <code>Correctness</code></summary>
+
+<br/>
+
+<p><b>Resolving commit:</b> <a href="https://github.com/yuushi-labs/DiscordBot/commit/09c64f06cf4c3c62189a8bbd3068c80037e3c1bb"><code>09c64f0</code></a></p>
+
+> <details>
+><summary>Resolution reason</summary>
+><br/>
+>
+><pre>
+>RESTORE_TEXT_KINDS now includes &quot;media&quot;, so media channels are treated as text-kind channels for
+>topic, slowmode and NSFW restoration, covering existing media channels as well as new ones.
+></pre>
+></details>
+
+<!-- qodo-finding-reference
+<code>↗ cogs/backup.py[R481]</code> <code>●● Moderate</code>
+-->
+> <details>
+><summary>Description</summary>
+><br/>
+>
+><pre>
+><b><i>_channel_edit_kwargs()</i></b> excludes media from <b><i>RESTORE_TEXT_KINDS</i></b> even though <b><i>_create_channel()</i></b>
+>treats media like a forum. For an existing media channel with a changed topic, slowmode, or age
+>restriction, the preview shows an update but the edit drops those fields and the difference
+>persists.
+></pre>
+></details>
+
+<hr/>
+</details>
+
+
+<details>
+<summary>  22.  <s>Database errors can duplicate channels</s> <code>✓ Resolved</code> <code>Bug</code> <code>Reliability</code></summary>
+
+<br/>
+
+<p><b>Resolving commit:</b> <a href="https://github.com/yuushi-labs/DiscordBot/commit/3434bd1880a6e3958a72cde385f1f4cb1ebbb345"><code>3434bd1</code></a></p>
+
+> <details>
+><summary>Resolution reason</summary>
+><br/>
+>
+><pre>
+>When a backup_restore_links write fails after Discord creation, the code now deletes the newly
+>created role or channel and reports that it was rolled back so a retry can recreate it cleanly; only
+>if the rollback itself fails is the duplicate warning shown. Callers also drop the item from
+>in-memory maps and do not count it as created.
+></pre>
+></details>
+
+<!-- qodo-finding-reference
+<code>↗ cogs/backup.py[R706-708]</code> <code>●● Moderate</code>
+-->
+> <details>
+><summary>Description</summary>
+><br/>
+>
+><pre>
+><b><i>_save_restore_link()</i></b> logs a failed mapping write and continues after Discord has already created
+>the role or channel. On retry, the planner cannot recognize that successful creation without its
+>mapping, while the result message tells the owner that successful items will not be recreated.
+></pre>
+></details>
+
+<hr/>
+</details>
+
+
+</details>
+<br/>
+
+<img src="https://img.shields.io/badge/Low-634FD1?style=flat-square" height="20px" alt="Informational">
+
+<details>
+<summary>  23.  <s>Missing plan fingerprint skips the change check</s> <code>✓ Resolved</code> <code>Bug</code> <code>Security</code></summary>
+
+<br/>
+
+<p><b>Resolving commit:</b> <a href="https://github.com/yuushi-labs/DiscordBot/commit/3434bd1880a6e3958a72cde385f1f4cb1ebbb345"><code>3434bd1</code></a></p>
+
+> <details>
+><summary>Resolution reason</summary>
+><br/>
+>
+><pre>
+>The empty-digest bypass is closed: the restore condition now becomes `if not digest or
+>plan_digest(plan, current) != digest`, so a missing or blank plan_digest aborts the restore instead
+>of applying an unreviewed plan, matching the fail-closed expiry behavior.
+></pre>
+></details>
+
+<!-- qodo-finding-reference
+<code>↗ cogs/backup.py[R1283-1284]</code> <code>●●● Strong</code>
+-->
+> <details>
+><summary>Description</summary>
+><br/>
+>
+><pre>
+><b><i>BackupRestoreModal._run</i></b> only compares <b><i>plan_digest(plan)</i></b> when the stored <b><i>expected_digest</i></b> is
+>non-empty (<b><i>if digest and ...</i></b>). A confirmation state with a missing or blank <b><i>plan_digest</i></b>
+>therefore applies a freshly built plan that the owner never saw, unlike <b><i>_restore_expired</i></b>, which
+>treats unreadable values as expired.
+></pre>
+></details>
+
+<hr/>
+</details>
+
+
+<details>
+<summary>  24.  <s>Database catalog lists the old schema</s> <code>✓ Resolved</code> <code>Bug</code> <code>Maintainability</code></summary>
+
+<br/>
+
+<p><b>Resolving commit:</b> <a href="https://github.com/yuushi-labs/DiscordBot/commit/09c64f06cf4c3c62189a8bbd3068c80037e3c1bb"><code>09c64f0</code></a></p>
+
+> <details>
+><summary>Resolution reason</summary>
+><br/>
+>
+><pre>
+>Updated the services/database.py catalog row in services/README.md from schema v19 to v20, so it
+>agrees with the v20 heading and migration.
+></pre>
+></details>
+
+<!-- qodo-finding-reference
+<code>↗ services/README.md[R78]</code> <code>●●● Strong</code>
+-->
+> <details>
+><summary>Description</summary>
+><br/>
+>
+><pre>
+><b><i>services/README.md</i></b> updates the schema heading to v20 but leaves the <b><i>services/database.py</i></b> catalog
+>row at v19. A maintainer looking up the connection service sees a different version from the one the
+>migration and table inventory report.
+></pre>
+></details>
+
+<hr/>
+</details>
+
+
+<details>
+<summary>  25.  <s>PR description file committed to repo root</s> <code>⊘ Outdated</code> <code>Bug</code> <code>Maintainability</code></summary>
+
+<br/>
+
+<!-- qodo-finding-reference
+<code>↗ pr-body-safe-restore.md[R1-3]</code> <code>●● Moderate</code>
+-->
+> <details>
+><summary>Description</summary>
+><br/>
+>
+><pre>
+><b><i>pr-body-safe-restore.md</i></b> is a copy of the PR description and was added at the repository root. It
+>is not part of the bot&#x27;s documentation catalogs, so it will go stale and clutter the repo.
+></pre>
+></details>
+
+<hr/>
+</details>
+
+
+<details><summary><ins><strong>View low (1)</strong></ins></summary><br/>
+<details>
+<summary>  26.  <s>Running restores can look interrupted</s> <code>✓ Resolved</code> <code>Bug</code> <code>Reliability</code></summary>
+
+<br/>
+
+<p><b>Resolving commit:</b> <a href="https://github.com/yuushi-labs/DiscordBot/commit/09c64f06cf4c3c62189a8bbd3068c80037e3c1bb"><code>09c64f0</code></a></p>
+
+> <details>
+><summary>Resolution reason</summary>
+><br/>
+>
+><pre>
+>The post-finding commit wraps the restore run in view_state.mark_active(db, message_id, token=token)
+>before execution and unmark_active(...) in a finally block, with a comment that it prevents running
+>restores from being mistaken for interrupted (結果不明). This uses the view_state active-marking
+>mechanism instead of db.active_claims helpers named in the suggested fix, but addresses the same
+>failure: recovery no longer sees the running restore as an interrupted claim. The restore execution
+>is also moved into _run() under the same try/finally.
+></pre>
+></details>
+
+<!-- qodo-finding-reference
+<code>↗ cogs/backup.py[R1046-1047]</code> <code>●● Moderate</code>
+-->
+> <details>
+><summary>Description</summary>
+><br/>
+>
+><pre>
+><b><i>on_submit()</i></b> acquires a restore claim without registering it in <b><i>db.active_claims</i></b>. If the admin or
+>anti-raid cog runs recovery during a restore, it can mark the still-running confirmation as
+>interrupted while the handler continues writing to Discord.
+></pre>
+></details>
+
+<hr/>
+</details>
+
+
+</details>
+
+<img src="https://www.qodo.ai/wp-content/uploads/2025/11/light-grey-line.svg" height="10%" alt="Grey Divider">
+
+<!-- qodo-self-review-slot -->
+
+
+<!-- qodo-context:start -->
+<details><summary><strong>Context sources</strong></summary>
+
+<div>&#x2705; Compliance rules (platform): <a href="https://app.qodo.ai/rules?state=active&amp;scopes=/yuushi-labs/DiscordBot/"><code>1 rule</code></a></div>
+<div>&#x2705; Context preparation</div>
+<div>&nbsp;&nbsp;Past issues: summarized; full text retained for this review</div>
+<div>Review mode: <code>Auto: 🧠 Deep</code>: Security-sensitive restore workflow spans multiple independent, defect-prone logic paths.</div>
+<!-- qodo-context:end -->
+</details>
+
+<img src="https://www.qodo.ai/wp-content/uploads/2025/11/light-grey-line.svg" height="10%" alt="Grey Divider">
+
+<!-- https://github.com/yuushi-labs/DiscordBot/commit/252c4fea08fe4c52afbebdb1878823ffe16c1b51 -->
+
+<!-- qodo-summary-omitted-findings -->
+<pre>⚠️ Warning | Comment size exceeded, non finding content trimmed <a href="https://docs.qodo.ai/code-review/comment-size-limits">Learn more</a></pre>
+
+<img src="https://www.qodo.ai/wp-content/uploads/2025/11/light-grey-line.svg" height="10%" alt="Grey Divider">
+
+<a href="https://www.qodo.ai"><img src="https://www.qodo.ai/wp-content/uploads/2025/03/qodo-logo.svg" width="80" alt="Qodo Logo"></a>
+[Code review](https://github.com/yuushi-labs/DiscordBot/pull/25#issuecomment-7647503801) by qodo was updated up to the latest commit https://github.com/yuushi-labs/DiscordBot/commit/97aec344c758b755c7a429c1046f9b2e70d2909d
+[Code review](https://github.com/yuushi-labs/DiscordBot/pull/25#issuecomment-7647503801) by qodo was updated up to the latest commit https://github.com/yuushi-labs/DiscordBot/commit/252c4fea08fe4c52afbebdb1878823ffe16c1b51
