@@ -643,10 +643,13 @@ def test_everyone_overwrite_that_widens_access_keeps_the_deny():
         ],
     )
     preview = backup_service.build_preview(backup_payload, current_payload, guild_id=GUILD)
-    changes = next(change for change in preview.updates if change.item.id == 21).changes
-    assert "@everyone の権限は強めません: view_channel" in changes
-    # 許可を足さず拒否も維持するので、上書き自体の変更は無い。
-    assert not any(line.startswith("権限上書き:") for line in changes)
+    # 許可を足さず拒否も維持するので実際の変更は無い → 「変更なし」ではなく名前つきのスキップ。
+    assert preview.updates == []
+    assert 21 not in {item.id for item in preview.unchanged}
+    skip = next(s for s in preview.skips if s.reason == backup_service.SKIP_EVERYONE_ESCALATION)
+    assert skip.item.id == 21
+    assert "view_channel" in skip.detail
+    assert preview.has_changes is False
 
 
 def test_new_channel_keeps_saved_everyone_deny_and_drops_dangerous_allow():
@@ -670,6 +673,47 @@ def test_new_channel_keeps_saved_everyone_deny_and_drops_dangerous_allow():
     assert len(channel_strip) == 1
     assert channel_strip[0].permissions == ("manage_messages",)
     assert [item.id for item in preview.creates] == [21]
+
+    # 実際に適用する上書き: manage_messages を落とし、send_messages の許可と view_channel の拒否は残す。
+    plan = backup_service._plan_overwrites(
+        {"overwrites": {("role", GUILD): {"allow": 1 << 13 | 1 << 11, "deny": 1 << 10}}},
+        None,
+        role_names={},
+        default_role_id=GUILD,
+        available_role_ids={GUILD},
+    )
+    assert plan.effective[("role", GUILD)] == {"allow": 1 << 11, "deny": 1 << 10}
+
+
+def test_everyone_restriction_is_reported_alongside_other_changes():
+    current_payload = _payload(
+        GUILD,
+        roles=[_role(100, "@everyone", position=0)],
+        channels=[
+            _channel(
+                21,
+                "general",
+                slowmode_delay=0,
+                overwrites=[{"target_id": 100, "target_type": "role", "allow": 0, "deny": 1 << 10}],
+            )
+        ],
+    )
+    backup_payload = _payload(
+        GUILD,
+        roles=[_role(100, "@everyone", position=0)],
+        channels=[
+            _channel(
+                21,
+                "general",
+                slowmode_delay=10,
+                overwrites=[{"target_id": 100, "target_type": "role", "allow": 1 << 10, "deny": 0}],
+            )
+        ],
+    )
+    preview = backup_service.build_preview(backup_payload, current_payload, guild_id=GUILD)
+    changes = next(change for change in preview.updates if change.item.id == 21).changes
+    assert "低速モード: 0 秒 → 10 秒" in changes
+    assert "@everyone の権限は強めません: view_channel" in changes
 
 
 async def test_oversized_backup_ids_are_not_bound_to_sqlite(db):

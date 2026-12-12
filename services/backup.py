@@ -1259,6 +1259,8 @@ class _OverwritePlan:
     restricted: list[str] = field(default_factory=list)
     # 復元されないロール（管理ロール・別ギルドなど）向けの上書きの件数。
     unavailable: int = 0
+    # 実際に適用する内容（`("role", ID) -> {"allow": .., "deny": ..}`）。テストで検証できるように残す。
+    effective: dict[tuple[str, int], dict[str, int]] = field(default_factory=dict)
 
 
 def _plan_overwrites(
@@ -1313,13 +1315,12 @@ def _plan_overwrites(
             names, _unknown = permission_names_for_bits(dangerous)
             plan.stripped.append((target_id, role_name, tuple(names)))
             allow &= ~dangerous
+        plan.effective[("role", target_id)] = {"allow": allow, "deny": deny}
         if existing is None:
             if allow or deny:
                 added += 1
         elif (allow, deny) != (current_allow, current_deny):
             changed += 1
-    if plan.restricted:
-        plan.changes.append("@everyone の権限は強めません: " + " / ".join(plan.restricted))
     parts: list[str] = []
     if added:
         parts.append(f"追加 {added}")
@@ -1496,6 +1497,17 @@ class _PreviewBuilder:
                     )
                 )
 
+            # @everyone の権限を強めなかったことは、実際の変更が残るときだけ更新の要約に添える。
+            # それだけが差分なら「変更なし」に数えず、スキップとして名前つきで出す。
+            if plan.restricted:
+                self.preview.skips.append(
+                    PreviewSkip(
+                        item,
+                        SKIP_EVERYONE_ESCALATION,
+                        "強めない権限: " + " / ".join(plan.restricted),
+                    )
+                )
+
             if current is None:
                 self.preview.creates.append(item)
                 continue
@@ -1507,8 +1519,10 @@ class _PreviewBuilder:
                 hidden=hidden,
             )
             if changes:
+                if plan.restricted:
+                    changes.append("@everyone の権限は強めません: " + " / ".join(plan.restricted))
                 self.preview.updates.append(PreviewChange(item, tuple(changes)))
-            else:
+            elif not plan.restricted:
                 self.preview.unchanged.append(item)
 
 
