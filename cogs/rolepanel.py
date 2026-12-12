@@ -600,7 +600,7 @@ class RolePanel(commands.Cog):
     def __init__(self, bot: DiscordBot) -> None:
         self.bot = bot
         # パネルごとのメッセージ更新を直列化し、古い表示があとから上書きしないようにする。
-        self._refresh_locks: dict[int, _RefreshLock] = {}
+        self._refresh_locks: dict[tuple[int, int], _RefreshLock] = {}
 
     async def cog_load(self) -> None:
         self.bot.add_view(RolePanelView(refresh=self._refresh_message))
@@ -816,6 +816,12 @@ class RolePanel(commands.Cog):
 
         async def on_confirm(interaction: discord.Interaction) -> None:
             # 連打で 2 つ投稿しないよう、await の前に確保する（失敗時に戻す）。
+            if state["published"]:
+                await interaction.response.send_message(
+                    embed=info_embed("作成済みです", "パネルは作成済みです。`/rolepanel list` で確認できます。"),
+                    ephemeral=True,
+                )
+                return
             if state["submitted"]:
                 await interaction.response.send_message(
                     embed=info_embed("作成中です", "少し待ってから、もう一度確認してください。"), ephemeral=True
@@ -827,10 +833,18 @@ class RolePanel(commands.Cog):
             try:
                 await confirm_once(interaction)
             except Exception:
-                # 投稿まで終わっていれば、通知が失敗してもパネルはできている（連打で増やさない）。
-                if not state["published"]:
-                    state["submitted"] = False
                 logger.exception("ロールパネルの作成中に想定外の失敗をしました")
+                if state["published"]:
+                    # 投稿は終わっている。再試行させず、結果だけ伝える（通知が失敗してもガードは維持）。
+                    await send_failure_notice(
+                        interaction,
+                        info_embed(
+                            "作成しました",
+                            "パネルは作成済みです。結果の表示だけ失敗しました。`/rolepanel list` で確認できます。",
+                        ),
+                    )
+                    return
+                state["submitted"] = False
                 await send_failure_notice(
                     interaction, error_embed("作成できません", "時間をおいて、もう一度お試しください。")
                 )
@@ -1068,36 +1082,49 @@ class RolePanel(commands.Cog):
                 mention_author=False,
             )
             return
-        if adding:
-            settings = await get_settings(self.bot.db, guild.id)
-            problems = role_setup_problems(guild, roles, actor=ctx.author, settings=settings)
-            if problems:
+        # 再投稿（メッセージ ID の付け替え）と直列化する。ロックの後に読み直し、
+        # 投稿先が変わっていれば新しい場所の閲覧権限でもう一度確認する。
+        async with self._panel_lock(panel.guild_id, panel.short_id):
+            current = await rolepanel_service.get_panel(self.bot.db, panel.message_id)
+            if current is None:
                 await ctx.reply(
-                    embed=error_embed("追加できません", _clip("\n".join(problems), 1000)), mention_author=False
+                    embed=error_embed("パネルが見つかりません", "削除された可能性があります。"),
+                    mention_author=False,
                 )
                 return
-        try:
-            updated = (
-                await rolepanel_service.add_roles(
-                    self.bot.db, panel.message_id, [role.id for role in roles], guild_id=guild.id
+            if problem := panel_access_problem(guild, current, ctx.author):
+                await ctx.reply(embed=error_embed("操作できません", problem), mention_author=False)
+                return
+            if adding:
+                settings = await get_settings(self.bot.db, guild.id)
+                problems = role_setup_problems(guild, roles, actor=ctx.author, settings=settings)
+                if problems:
+                    await ctx.reply(
+                        embed=error_embed("追加できません", _clip("\n".join(problems), 1000)), mention_author=False
+                    )
+                    return
+            try:
+                updated = (
+                    await rolepanel_service.add_roles(
+                        self.bot.db, current.message_id, [role.id for role in roles], guild_id=guild.id
+                    )
+                    if adding
+                    else await rolepanel_service.remove_roles(
+                        self.bot.db, current.message_id, [role.id for role in roles], guild_id=guild.id
+                    )
                 )
-                if adding
-                else await rolepanel_service.remove_roles(
-                    self.bot.db, panel.message_id, [role.id for role in roles], guild_id=guild.id
+            except ValueError as error:
+                await ctx.reply(embed=error_embed("変更できません", str(error)), mention_author=False)
+                return
+            if updated is None:
+                await ctx.reply(
+                    embed=error_embed(
+                        "パネルが見つかりません", "削除された可能性があります。`/rolepanel list` を確認してください。"
+                    ),
+                    mention_author=False,
                 )
-            )
-        except ValueError as error:
-            await ctx.reply(embed=error_embed("変更できません", str(error)), mention_author=False)
-            return
-        if updated is None:
-            await ctx.reply(
-                embed=error_embed(
-                    "パネルが見つかりません", "削除された可能性があります。`/rolepanel list` を確認してください。"
-                ),
-                mention_author=False,
-            )
-            return
-        refreshed = await self._refresh_message(guild, updated)
+                return
+            refreshed = await self._refresh_locked(guild, updated)
         description = f"パネルID: `{updated.short_id}` / 対象ロール: {len(updated.role_ids)} 個"
         if not refreshed:
             description += "\n⚠️ 元のメッセージを更新できませんでした。`/rolepanel repost` で投稿し直してください。"
@@ -1184,92 +1211,156 @@ class RolePanel(commands.Cog):
             return
 
         await ctx.defer()
-        # 再投稿の間にも他のモデレーターが設定を変え得るので、いったん最新の行を読んで描画する。
-        current = await rolepanel_service.get_panel(self.bot.db, panel.message_id) or panel
-        try:
-            # 操作ボタン（永続 View）は登録が終わるまで付けない。
-            # 先に付けると、登録前の一瞬に押された人が «パネルが見つかりません» になる。
-            message = await target.send(
-                embed=panel_embed(current, guild), allowed_mentions=discord.AllowedMentions.none()
-            )
-        except discord.HTTPException:
-            logger.exception("ロールパネルの再投稿に失敗しました channel=%s", target.id)
-            await ctx.reply(
-                embed=error_embed("投稿できません", "パネルを投稿できませんでした（Bot の権限を確認してください）。"),
-                mention_author=False,
-            )
-            return
-
-        try:
-            updated = await rolepanel_service.move_panel(
-                self.bot.db,
-                panel.message_id,
-                guild_id=guild.id,
-                new_message_id=message.id,
-                new_channel_id=target.id,
-            )
-        except Exception:
-            logger.exception("ロールパネルの再投稿を登録できませんでした: %s", message.id)
-            with contextlib.suppress(discord.HTTPException):
-                await message.delete()
-            await ctx.reply(
-                embed=error_embed("投稿できません", "パネルの登録に失敗しました。もう一度お試しください。"),
-                mention_author=False,
-            )
-            return
-        if updated is None:
-            with contextlib.suppress(discord.HTTPException):
-                await message.delete()
-            await ctx.reply(
-                embed=error_embed(
-                    "パネルが見つかりません", "削除された可能性があります。`/rolepanel list` を確認してください。"
-                ),
-                mention_author=False,
-            )
-            return
-
-        # 登録できたら、最新の設定を読み直して操作ボタンを付ける（描画と保存内容をずらさない）。
-        if not await self._refresh_message(guild, updated):
-            logger.error("ロールパネルの再投稿に操作ボタンを付けられませんでした: %s", message.id)
-            # 失敗した投稿がまだ登録されている場合だけ、元のメッセージへ戻す（他の操作を巻き戻さない）。
-            restored = await rolepanel_service.restore_panel_location(
-                self.bot.db,
-                guild_id=guild.id,
-                expected_message_id=updated.message_id,
-                message_id=panel.message_id,
-                channel_id=panel.channel_id,
-            )
-            if restored:
-                with contextlib.suppress(discord.HTTPException):
-                    await message.delete()
+        # 再投稿は「メッセージの付け替え」と「ボタンの取り付け」の間が一時的な状態になる。
+        # その間に別の再投稿や設定変更（add/remove/edit）が割り込まないよう、パネル単位で直列化する。
+        async with self._panel_lock(panel.guild_id, panel.short_id):
+            # ロックの後に読み直す（待っている間に別の操作が終わっているかもしれない）。
+            latest = await rolepanel_service.get_panel(self.bot.db, panel.message_id)
+            if latest is None:
                 await ctx.reply(
                     embed=error_embed(
-                        "投稿し直せませんでした",
-                        "元のパネルはそのまま使えます。時間をおいて、もう一度お試しください。",
+                        "パネルが見つかりません", "削除された可能性があります。`/rolepanel list` を確認してください。"
                     ),
                     mention_author=False,
                 )
                 return
-            await ctx.reply(
-                embed=error_embed(
-                    "投稿しましたが操作ボタンを付けられませんでした",
-                    "登録を元に戻せませんでした。`/rolepanel list` で状態を確認し、"
-                    "必要なら `/rolepanel repost` でやり直してください。",
-                ),
-                mention_author=False,
-            )
-            return
+            if problem := panel_access_problem(guild, latest, ctx.author):
+                await ctx.reply(embed=error_embed("操作できません", problem), mention_author=False)
+                return
+            try:
+                # 操作ボタン（永続 View）は登録が終わるまで付けない。
+                # 先に付けると、登録前の一瞬に押された人が «パネルが見つかりません» になる。
+                message = await target.send(
+                    embed=panel_embed(latest, guild), allowed_mentions=discord.AllowedMentions.none()
+                )
+            except discord.HTTPException:
+                logger.exception("ロールパネルの再投稿に失敗しました channel=%s", target.id)
+                await ctx.reply(
+                    embed=error_embed(
+                        "投稿できません", "パネルを投稿できませんでした（Bot の権限を確認してください）。"
+                    ),
+                    mention_author=False,
+                )
+                return
 
-        # 旧メッセージが残っていれば消す（残っていなくても成功扱い）。
-        old_channel = guild.get_channel(panel.channel_id)
-        if isinstance(old_channel, discord.TextChannel) and panel.message_id != message.id:
-            with contextlib.suppress(discord.HTTPException):
-                await old_channel.get_partial_message(panel.message_id).delete()
+            try:
+                updated = await rolepanel_service.move_panel(
+                    self.bot.db,
+                    latest.message_id,
+                    guild_id=guild.id,
+                    new_message_id=message.id,
+                    new_channel_id=target.id,
+                )
+            except Exception:
+                logger.exception("ロールパネルの再投稿を登録できませんでした: %s", message.id)
+                with contextlib.suppress(discord.HTTPException):
+                    await message.delete()
+                await ctx.reply(
+                    embed=error_embed("投稿できません", "パネルの登録に失敗しました。もう一度お試しください。"),
+                    mention_author=False,
+                )
+                return
+            if updated is None:
+                with contextlib.suppress(discord.HTTPException):
+                    await message.delete()
+                await ctx.reply(
+                    embed=error_embed(
+                        "パネルが見つかりません", "削除された可能性があります。`/rolepanel list` を確認してください。"
+                    ),
+                    mention_author=False,
+                )
+                return
+
+            # 登録できたら、最新の設定を読み直して操作ボタンを付ける（描画と保存内容をずらさない）。
+            if not await self._refresh_locked(guild, updated):
+                logger.error("ロールパネルの再投稿に操作ボタンを付けられませんでした: %s", message.id)
+                await self._recover_failed_repost(ctx, guild, original=latest, replacement=message)
+                return
+
+            # 旧メッセージが残っていれば消す（残っていなくても成功扱い）。
+            old_channel = guild.get_channel(latest.channel_id)
+            if isinstance(old_channel, discord.TextChannel) and latest.message_id != message.id:
+                with contextlib.suppress(discord.HTTPException):
+                    await old_channel.get_partial_message(latest.message_id).delete()
 
         await ctx.reply(
             embed=success_embed(
                 "ロールパネルを投稿し直しました",
                 f"{target.mention} に投稿しました（パネルID: `{updated.short_id}` / メッセージ ID: `{updated.message_id}`）。",
+            ),
+            mention_author=False,
+        )
+
+    async def _recover_failed_repost(
+        self,
+        ctx: commands.Context,
+        guild: discord.Guild,
+        *,
+        original: rolepanel_service.RolePanel,
+        replacement: discord.Message,
+    ) -> None:
+        """再投稿で操作ボタンを付けられなかったときの後始末（ロックを持ったまま呼ぶ）。
+
+        元のメッセージがまだ残っていて、登録がまだ失敗した投稿を指している場合だけ元へ戻す。
+        戻せない場合は、どちらの投稿が登録されているかを正直に伝える（黙って両方壊さない）。
+        """
+        original_available = False
+        old_channel = guild.get_channel(original.channel_id)
+        if isinstance(old_channel, discord.TextChannel):
+            try:
+                await old_channel.fetch_message(original.message_id)
+                original_available = True
+            except discord.HTTPException:
+                logger.warning("再投稿の元メッセージを確認できませんでした: %s", original.message_id)
+
+        if not original_available:
+            await ctx.reply(
+                embed=error_embed(
+                    "投稿しましたが操作ボタンを付けられませんでした",
+                    "元のメッセージは既に無いため、戻さずに新しい投稿を登録したままにしています。"
+                    "`/rolepanel repost` でもう一度やり直してください。",
+                ),
+                mention_author=False,
+            )
+            return
+
+        try:
+            restored = await rolepanel_service.restore_panel_location(
+                self.bot.db,
+                guild_id=guild.id,
+                expected_message_id=replacement.id,
+                message_id=original.message_id,
+                channel_id=original.channel_id,
+            )
+        except Exception:
+            logger.exception(
+                "再投稿の巻き戻しに失敗しました original=%s replacement=%s", original.message_id, replacement.id
+            )
+            await ctx.reply(
+                embed=error_embed(
+                    "投稿しましたが操作ボタンを付けられませんでした",
+                    "登録の巻き戻しにも失敗しました。パネルは新しいメッセージに登録されています。"
+                    "`/rolepanel list` で確認し、`/rolepanel repost` でやり直してください。",
+                ),
+                mention_author=False,
+            )
+            return
+        if not restored:
+            await ctx.reply(
+                embed=error_embed(
+                    "投稿しましたが操作ボタンを付けられませんでした",
+                    "登録を元に戻せませんでした（別の操作で変更された可能性があります）。"
+                    "`/rolepanel list` で状態を確認し、必要なら `/rolepanel repost` でやり直してください。",
+                ),
+                mention_author=False,
+            )
+            return
+        with contextlib.suppress(discord.HTTPException):
+            await replacement.delete()
+        await ctx.reply(
+            embed=error_embed(
+                "投稿し直せませんでした",
+                "元のパネルはそのまま使えます。時間をおいて、もう一度お試しください。",
             ),
             mention_author=False,
         )
@@ -1339,6 +1430,11 @@ class RolePanel(commands.Cog):
         async def on_confirm(interaction: discord.Interaction) -> None:
             if not await ensure_panel_manager(interaction, owner_id):
                 return
+            if state["deleted"]:
+                await interaction.response.send_message(
+                    embed=info_embed("削除済みです", "このパネルは削除が完了しています。"), ephemeral=True
+                )
+                return
             if state["submitted"]:
                 await interaction.response.send_message(
                     embed=info_embed("削除しています", "結果が表示されるまで待ってください。"), ephemeral=True
@@ -1348,10 +1444,18 @@ class RolePanel(commands.Cog):
             try:
                 await delete_once(interaction)
             except Exception:
-                # 削除まで終わっていれば、通知が失敗しても再試行させない（2 回目は «既に削除» になる）。
-                if not state["deleted"]:
-                    state["submitted"] = False
                 logger.exception("ロールパネルの削除中に想定外の失敗をしました")
+                if state["deleted"]:
+                    # 削除は終わっている。再試行させず、結果だけ伝える（通知が失敗してもガードは維持）。
+                    await send_failure_notice(
+                        interaction,
+                        info_embed(
+                            "削除しました",
+                            "パネルは削除済みです。結果の表示だけ失敗しました。`/rolepanel list` で確認できます。",
+                        ),
+                    )
+                    return
+                state["submitted"] = False
                 await send_failure_notice(
                     interaction, error_embed("削除できません", "時間をおいて、もう一度お試しください。")
                 )
@@ -1366,15 +1470,9 @@ class RolePanel(commands.Cog):
                 )
                 return
             await interaction.response.defer(ephemeral=True)
+            # 先に DB から消す。消せなかった（既に無い）ときは、メッセージを消さない
+            # （古い確認画面から、再投稿で使われているメッセージを消してしまわないため）。
             deleted = await rolepanel_service.delete_panel(self.bot.db, panel.message_id, guild_id=guild.id)
-            message_deleted = False
-            channel = guild.get_channel(panel.channel_id)
-            if isinstance(channel, discord.TextChannel):
-                try:
-                    await channel.get_partial_message(panel.message_id).delete()
-                    message_deleted = True
-                except discord.HTTPException:
-                    logger.warning("ロールパネルのメッセージを削除できませんでした: %s", panel.message_id)
             if not deleted:
                 state["submitted"] = False
                 await _respond_ephemeral(
@@ -1385,6 +1483,14 @@ class RolePanel(commands.Cog):
                 )
                 return
             state["deleted"] = True
+            message_deleted = False
+            channel = guild.get_channel(panel.channel_id)
+            if isinstance(channel, discord.TextChannel):
+                try:
+                    await channel.get_partial_message(panel.message_id).delete()
+                    message_deleted = True
+                except discord.HTTPException:
+                    logger.warning("ロールパネルのメッセージを削除できませんでした: %s", panel.message_id)
             description = f"パネルID `{panel.short_id}`（{_clip(panel.title, 100)}）を削除しました。"
             if not message_deleted:
                 description += "\n⚠️ 元のメッセージは削除できませんでした（権限を確認してください）。"
@@ -1467,6 +1573,19 @@ class RolePanel(commands.Cog):
             # DB 読み書きとパネルメッセージの更新で 3 秒を超えても失敗しないよう、先に応答を保留する。
             if not interaction.response.is_done():
                 await interaction.response.defer()
+            # 同じパネルの再投稿・設定変更と直列化する（途中の状態を読んで書き戻さない）。
+            current = state["panel"]
+            async with self._panel_lock(guild.id, current.short_id):
+                await save_locked(interaction, title=title, description=description, mode=mode, role_ids=role_ids)
+
+        async def save_locked(
+            interaction: discord.Interaction,
+            *,
+            title: str | None = None,
+            description: str | None = None,
+            mode: str | None = None,
+            role_ids: list[int] | None = None,
+        ) -> None:
             current = state["panel"]
             fresh = await rolepanel_service.get_panel(self.bot.db, current.message_id)
             if fresh is None:
@@ -1527,7 +1646,7 @@ class RolePanel(commands.Cog):
                 return
             state["panel"] = updated
             embed = edit_embed(updated, guild)
-            if not await self._refresh_message(guild, updated):
+            if not await self._refresh_locked(guild, updated):
                 field(
                     embed,
                     "⚠️ 元のメッセージを更新できませんでした",
@@ -1629,14 +1748,16 @@ class RolePanel(commands.Cog):
         return build_view(panel)
 
     @asynccontextmanager
-    async def _refresh_check(self, message_id: int) -> AsyncIterator[None]:
-        """同じパネルの更新を直列化する（使っている人がいなくなったらロックを片付ける）。
+    async def _panel_lock(self, guild_id: int, short_id: int) -> AsyncIterator[None]:
+        """パネル（ギルド＋専用ID）単位の操作を直列化する。
 
+        メッセージ ID ではなく**パネルの身元**でロックするので、再投稿でメッセージ ID が
+        変わっても同じロックになる（再投稿の途中に別の再投稿や設定変更が割り込まない）。
         `locked()` だけを見て「未使用」と判断すると、解放直後〜待ち人の取得前を取り違えて
-        同じパネルに 2 本のロックができてしまう。ここでは利用者（待ち人を含む）を数え、
-        0 になったときだけエントリを外す。再投稿でメッセージ ID が変わっても古いロックは残らない。
+        同じパネルに 2 本のロックができてしまうため、利用者（待ち人を含む）を数え、
+        0 になったときだけエントリを外す。
         """
-        key = int(message_id)
+        key = (int(guild_id), int(short_id))
         entry = self._refresh_locks.get(key)
         if entry is None:
             entry = _RefreshLock()
@@ -1650,28 +1771,31 @@ class RolePanel(commands.Cog):
             if entry.users <= 0 and self._refresh_locks.get(key) is entry:
                 del self._refresh_locks[key]
 
+    async def _refresh_locked(self, guild: discord.Guild, panel: rolepanel_service.RolePanel) -> bool:
+        """ロックを持ったまま、最新の行を読み直してパネルの表示を更新する（成功したかを返す）。"""
+        latest = await rolepanel_service.get_panel(self.bot.db, panel.message_id)
+        if latest is None:
+            # 削除・再投稿で登録が無くなったメッセージは描画しない（古い写しで復活させない）。
+            return False
+        channel = guild.get_channel(latest.channel_id)
+        if not isinstance(channel, discord.TextChannel):
+            return False
+        try:
+            message = channel.get_partial_message(latest.message_id)
+            await message.edit(embed=panel_embed(latest, guild), view=self.panel_view(latest, guild))
+        except discord.HTTPException:
+            logger.warning("ロールパネルのメッセージ更新に失敗しました: %s", latest.message_id)
+            return False
+        return True
+
     async def _refresh_message(self, guild: discord.Guild, panel: rolepanel_service.RolePanel) -> bool:
         """パネルのメッセージ（Embed と View）を今の設定で更新する。成功したかを返す。
 
-        同じパネルの更新を直列化し、**ロックを取ってから最新の行を読み直して**描画する。
+        同じパネルの操作を直列化し、**ロックを取ってから最新の行を読み直して**描画する。
         古いスナップショットで描画した表示が、あとから新しい表示を上書きしない。
         """
-        async with self._refresh_check(panel.message_id):
-            latest = await rolepanel_service.get_panel(self.bot.db, panel.message_id)
-            if latest is None:
-                # 削除・再投稿で登録が無くなったメッセージは描画しない（古い写しで復活させない）。
-                return False
-            target = latest
-            channel = guild.get_channel(target.channel_id)
-            if not isinstance(channel, discord.TextChannel):
-                return False
-            try:
-                message = channel.get_partial_message(target.message_id)
-                await message.edit(embed=panel_embed(target, guild), view=self.panel_view(target, guild))
-            except discord.HTTPException:
-                logger.warning("ロールパネルのメッセージ更新に失敗しました: %s", target.message_id)
-                return False
-        return True
+        async with self._panel_lock(panel.guild_id, panel.short_id):
+            return await self._refresh_locked(guild, panel)
 
 
 async def setup(bot: DiscordBot) -> None:

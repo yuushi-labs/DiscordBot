@@ -75,6 +75,7 @@ def _channel(channel_id: int = 2, *, sent_message_id: int = 987654321098765432) 
     sent.edit = AsyncMock()
     sent.delete = AsyncMock()
     channel.send = AsyncMock(return_value=sent)
+    channel.fetch_message = AsyncMock(return_value=sent)
     channel.partials: dict[int, MagicMock] = {}
 
     def partial(message_id: int) -> MagicMock:
@@ -582,7 +583,7 @@ async def test_create_confirm_double_click_publishes_once(bot):
 
     assert channel.send.await_count == 1
     assert await rolepanel.get_panel_by_short_id(bot.db, 1, 2) is None
-    assert "作成中" in second.response.send_message.await_args.kwargs["embed"].title
+    assert "作成済み" in second.response.send_message.await_args.kwargs["embed"].title
 
 
 async def test_edit_refuses_panel_in_channel_actor_cannot_view(bot):
@@ -838,7 +839,7 @@ async def test_repost_restores_original_panel_when_controls_cannot_attach(bot):
     async def failing_refresh(_guild_arg, _panel):
         return False
 
-    cog._refresh_message = failing_refresh  # type: ignore[method-assign]
+    cog._refresh_locked = failing_refresh  # type: ignore[method-assign]
     await cog.repost.callback(cog, ctx, str(panel.short_id), None)
 
     stored = await rolepanel.get_panel(bot.db, panel.message_id)
@@ -846,3 +847,87 @@ async def test_repost_restores_original_panel_when_controls_cannot_attach(bot):
     assert await rolepanel.get_panel(bot.db, channel.send.return_value.id) is None
     channel.send.return_value.delete.assert_awaited()
     assert "元のパネルはそのまま使えます" in ctx.reply.await_args.kwargs["embed"].description
+
+
+async def test_repost_keeps_replacement_when_original_message_is_gone(bot):
+    """元メッセージが既に無いときは、登録を戻さずに新しい投稿を残して案内する。"""
+    cog: RolePanel = bot.get_cog("RolePanel")
+    channel = _channel()
+    guild = _guild([_role(50)], channels=[channel])
+    ctx = _ctx(guild=guild, channel=channel, author=_member())
+    panel = await _make_panel(bot)
+    channel.fetch_message = AsyncMock(side_effect=discord.NotFound(MagicMock(status=404), "missing"))
+
+    async def failing_refresh(_guild_arg, _panel):
+        return False
+
+    cog._refresh_locked = failing_refresh  # type: ignore[method-assign]
+    await cog.repost.callback(cog, ctx, str(panel.short_id), None)
+
+    stored = await rolepanel.get_panel(bot.db, channel.send.return_value.id)
+    assert stored is not None  # 新しい投稿が登録されたまま（行き場を失わない）
+    channel.send.return_value.delete.assert_not_awaited()
+    assert "元のメッセージは既に無い" in ctx.reply.await_args.kwargs["embed"].description
+
+
+async def test_repost_reports_when_rollback_itself_fails(bot):
+    """巻き戻しに失敗しても、どちらが登録されているかを伝える。"""
+    from services import rolepanel as rolepanel_service
+
+    cog: RolePanel = bot.get_cog("RolePanel")
+    channel = _channel()
+    guild = _guild([_role(50)], channels=[channel])
+    ctx = _ctx(guild=guild, channel=channel, author=_member())
+    panel = await _make_panel(bot)
+
+    async def failing_refresh(_guild_arg, _panel):
+        return False
+
+    async def failing_restore(**_kwargs):
+        raise RuntimeError("db down")
+
+    cog._refresh_locked = failing_refresh  # type: ignore[method-assign]
+    original_restore = rolepanel_service.restore_panel_location
+    rolepanel_service.restore_panel_location = failing_restore  # type: ignore[assignment]
+    try:
+        await cog.repost.callback(cog, ctx, str(panel.short_id), None)
+    finally:
+        rolepanel_service.restore_panel_location = original_restore  # type: ignore[assignment]
+
+    stored = await rolepanel.get_panel(bot.db, channel.send.return_value.id)
+    assert stored is not None
+    channel.send.return_value.delete.assert_not_awaited()
+    assert "巻き戻しにも失敗" in ctx.reply.await_args.kwargs["embed"].description
+
+
+async def test_recover_does_not_restore_when_registration_already_moved(bot):
+    """別の操作で登録が動いていたら、巻き戻しで上書きしない。"""
+    cog: RolePanel = bot.get_cog("RolePanel")
+    channel = _channel()
+    guild = _guild([_role(50)], channels=[channel])
+    ctx = _ctx(guild=guild, channel=channel, author=_member())
+    panel = await _make_panel(bot)
+    replacement = MagicMock(spec=discord.Message)
+    replacement.id = 140000000000000001
+    replacement.delete = AsyncMock()
+
+    await cog._recover_failed_repost(ctx, guild, original=panel, replacement=replacement)
+    replacement.delete.assert_not_awaited()
+    assert "登録を元に戻せませんでした" in ctx.reply.await_args.kwargs["embed"].description
+
+
+async def test_delete_keeps_message_when_database_delete_fails(bot):
+    """DB から消せなかったときは、メッセージを消さない（再投稿先のメッセージを巻き込まない）。"""
+    cog: RolePanel = bot.get_cog("RolePanel")
+    channel = _channel()
+    guild = _guild([_role(50)], channels=[channel])
+    member = _member()
+    panel = await _make_panel(bot)
+    await rolepanel.delete_panel(bot.db, panel.message_id, guild_id=1)  # 既に別の操作で削除済み
+
+    view = cog._build_delete_view(guild=guild, panel=panel, owner_id=member.id)
+    interaction = _interaction(user=member, guild=guild, db=bot.db, done=True)
+    await _button(view, "削除する").callback(interaction)
+
+    assert panel.message_id not in channel.partials  # メッセージ削除の API を呼んでいない
+    assert "既に削除されています" in interaction.edit_original_response.await_args.kwargs["embed"].description
