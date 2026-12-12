@@ -251,7 +251,7 @@ def test_unterminated_example_value_is_not_written(tmp_path: Path):
     assert result.ok is True
     assert result.added_keys == []
     assert result.malformed_keys == ["BROKEN"]
-    assert "閉じていない" in result.summary
+    assert "追加できない形式" in result.summary
     assert "BROKEN" in result.detail
     assert "BROKEN" not in (tmp_path / ".env").read_text(encoding="utf-8")
 
@@ -429,6 +429,30 @@ def test_invalid_env_name_is_not_written(tmp_path: Path):
     assert dotenv_values(tmp_path / ".env")["GOOD"] == "1"
 
 
+def test_invalid_env_name_does_not_expose_quoted_continuation(tmp_path: Path):
+    _env(tmp_path, "DISCORD_TOKEN=x\n")
+    _example(tmp_path, "'BAD=KEY'=\"multi\nWEB_PORT=9000\nend\"\nGOOD=1\n")
+
+    result = sync_env_from_example(tmp_path)
+
+    # 不正な名前の項目の複数行値の中身を、別の設定として拾わない。
+    assert result.added_keys == ["GOOD"]
+    assert "BAD=KEY" in result.malformed_keys
+    assert "WEB_PORT" not in (tmp_path / ".env").read_text(encoding="utf-8")
+
+
+def test_nul_in_continuation_is_not_written(tmp_path: Path):
+    _env(tmp_path, "DISCORD_TOKEN=x\n")
+    _example(tmp_path, 'MULTI="a\nb\x00c"\nGOOD=1\n')
+
+    result = sync_env_from_example(tmp_path)
+
+    # NUL を含む値は os.environ に置けず起動が落ちるので追記しない。
+    assert result.added_keys == ["GOOD"]
+    assert "MULTI" in result.malformed_keys
+    assert "MULTI" not in (tmp_path / ".env").read_text(encoding="utf-8")
+
+
 @pytest.mark.parametrize(
     "example_text",
     [
@@ -488,6 +512,26 @@ def test_symlink_retargeted_while_staging_keeps_old_file(tmp_path: Path, monkeyp
 
     assert result.added_keys == ["NEW_KEY"]
     assert first.read_text(encoding="utf-8") == "DISCORD_TOKEN=x\n"  # 古い実体には書かない
+    assert "NEW_KEY=on" in second.read_text(encoding="utf-8")
+
+
+def test_regular_env_replaced_by_symlink_while_staging_keeps_original(tmp_path: Path, monkeypatch):
+    original = _write(tmp_path / ".env", "DISCORD_TOKEN=x\n")
+    second = _write(tmp_path / "second.env", "DISCORD_TOKEN=y\n")
+    _example(tmp_path, "NEW_KEY=on\n")
+    calls = {"count": 0}
+
+    def racing_target(path: Path) -> Path:
+        calls["count"] += 1
+        # 3 回目（staging の後・置換の直前）に、通常ファイルがシンボリックリンクに変わったことにする。
+        return second if calls["count"] >= 3 else original
+
+    monkeypatch.setattr(update_module, "_env_target", racing_target)
+
+    result = sync_env_from_example(tmp_path)
+
+    assert result.added_keys == ["NEW_KEY"]
+    assert original.read_text(encoding="utf-8") == "DISCORD_TOKEN=x\n"
     assert "NEW_KEY=on" in second.read_text(encoding="utf-8")
 
 

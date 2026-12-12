@@ -65,7 +65,7 @@ def _env_sync_field(embed: discord.Embed, result: update_service.EnvSyncResult, 
         field(
             embed,
             "`.env` に追加できなかった項目",
-            "`.env.example` の値が正しく閉じていないため、自動追加していません。手で確認してください。\n"
+            "`.env.example` の項目が自動追加できない形式です（値のクォートが閉じていない／環境変数名に使えない文字がある）。手で確認してください。\n"
             + "\n".join(names),
             inline=False,
         )

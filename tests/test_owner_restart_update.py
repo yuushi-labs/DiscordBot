@@ -345,7 +345,7 @@ async def test_update_reports_malformed_env_entries(monkeypatch):
     malformed = next(field for field in embed.fields if "追加できなかった項目" in field.name)
     assert "`OK_KEY`" in added.value
     assert "`BROKEN_KEY`" in malformed.value
-    assert "正しく閉じていない" in malformed.value
+    assert "自動追加できない形式" in malformed.value
     restart.assert_awaited_once()
 
 

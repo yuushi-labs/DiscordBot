@@ -309,6 +309,8 @@ class _EnvEntry:
     extra_lines: list[str] = field(default_factory=list)
     # クォートが正しく閉じているか。閉じていない項目は `.env` へ写さない。
     closed: bool = True
+    # `os.environ` に置ける名前・値か。置けない項目は `.env` へ写さない（起動を落とさない）。
+    exportable: bool = True
 
 
 def _quote_end(text: str, quote: str) -> int | None:
@@ -372,6 +374,8 @@ def _parse_env_entries(text: str) -> list[_EnvEntry]:
             # 複数行クォートの続き。正しく閉じたら通常の行に戻る。
             if current is not None:
                 current.extra_lines.append(line)
+                if "\x00" in line:
+                    current.exportable = False
                 if _binding_closed(stripped, open_quote):
                     current.closed = True
                     open_quote = None
@@ -408,10 +412,9 @@ def _parse_env_entries(text: str) -> list[_EnvEntry]:
         current = entry
         comments = []
         pending_blank = False
-        if not _valid_env_name(entry.key, raw_value):
-            # `'BAD=KEY'=value` のような、os.environ に置けない名前は追記しない（起動を落とさない）。
-            entry.closed = False
-            continue
+        # `'BAD=KEY'=value` のような、os.environ に置けない名前は追記しない（起動を落とさない）。
+        # クォートの追跡は続ける（続きの行を別の設定として拾わない）。
+        entry.exportable = _valid_env_name(entry.key, raw_value)
         if value[:1] in {'"', "'"}:
             quote = value[0]
             if _binding_closed(value[1:], quote):
@@ -431,7 +434,7 @@ def _missing_entries(example_text: str, env_text: str) -> tuple[list[tuple[_EnvE
     malformed: list[str] = []
     pending_break = False
     for entry in _parse_env_entries(example_text):
-        if not entry.closed:
+        if not entry.closed or not entry.exportable:
             if entry.key not in existing:
                 malformed.append(entry.key)
             continue
@@ -478,19 +481,29 @@ def _read_env_bytes(path: Path) -> bytes:
 def _malformed_detail(keys: list[str]) -> str:
     if not keys:
         return ""
-    return "`.env.example` の値が正しく閉じていないため追加しなかった項目: " + ", ".join(keys)
+    return (
+        "自動追加できなかった項目（`.env.example` の値のクォートが閉じていない、"
+        "または環境変数名に使えない文字がある）: " + ", ".join(keys)
+    )
 
 
 class _EnvTargetChanged(Exception):
     """書き込み直前に `.env` のリンク先が変わった（最新の状態からやり直す）。"""
 
 
-def _replace_file_atomically(path: Path, content: str, *, link: Path | None = None) -> None:
+def _replace_file_atomically(
+    path: Path,
+    content: str,
+    *,
+    link: Path | None = None,
+    expected: bytes | None = None,
+) -> None:
     """同じディレクトリに一時ファイルを作り、`0o600` にしてから `os.replace()` で差し替える。
 
     途中で失敗しても元のファイルは壊れず、書きかけの内容が残らない。`link` を渡すと、
-    書き込み（fsync）の直後・置換の直前にリンク先がまだ `path` を指しているか確かめ、
-    変わっていれば置換せず `_EnvTargetChanged` でやり直させる。
+    書き込み（fsync）の直後・置換の直前にリンク先がまだ `path` を指しているかを、
+    `expected` を渡すとその時点で中身がまだ同じかを確かめ、変わっていれば置換せず
+    `_EnvTargetChanged` でやり直させる。
     """
     descriptor, temporary = tempfile.mkstemp(dir=str(path.parent), prefix=f".{path.name}.", suffix=".tmp")
     try:
@@ -500,6 +513,8 @@ def _replace_file_atomically(path: Path, content: str, *, link: Path | None = No
             handle.flush()
             os.fsync(handle.fileno())
         if link is not None and _env_target(link) != path:
+            raise _EnvTargetChanged
+        if expected is not None and _read_env_bytes(path) != expected:
             raise _EnvTargetChanged
         os.replace(temporary, path)
     finally:
@@ -551,7 +566,7 @@ def sync_env_from_example(
         detail = _malformed_detail(malformed)
         if not additions:
             if malformed:
-                summary = f"追加する項目はありません（閉じていない値の {len(malformed)} 項目は追加していません）"
+                summary = f"追加する項目はありません（追加できない形式の {len(malformed)} 項目は追加していません）"
             else:
                 summary = "追加する項目はありません（既存の設定はそのままです）"
             return EnvSyncResult(ok=True, summary=summary, detail=detail, malformed_keys=malformed)
@@ -566,7 +581,9 @@ def sync_env_from_example(
         except OSError:
             continue
         try:
-            _replace_file_atomically(target, content, link=env_path if env_path.is_symlink() else None)
+            # 置換の直前にも、リンク先（通常ファイルがシンボリックリンクに変わる場合も含む）と
+            # 中身が変わっていないかを確かめる。
+            _replace_file_atomically(target, content, link=env_path, expected=env_bytes)
         except _EnvTargetChanged:
             continue
         except OSError as error:
