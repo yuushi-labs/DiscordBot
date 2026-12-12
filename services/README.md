@@ -259,12 +259,12 @@
 | `detect_signals(content, *, mention_count, everyone, emoji_count, own_invite_codes)` | 1 メッセージ分の `Signal` 一覧（自サーバーの招待は除外） |
 | `count_emojis(content)` | Unicode（ZWJ・肌色・国旗・キーキャップを 1 個と数える）/ カスタム絵文字の数 |
 | `extract_invite_codes(content)` / `has_foreign_invite(content, own_codes)` | 招待コードの抽出と他サーバー判定 |
-| `extract_links(content, *, own_invite_codes, include_invites)` | 外部リンクの正規化セット（招待は `invite:<コード>`。`http`/`https`・末尾スラッシュは同一視し、ホストだけ小文字化してパス・クエリの大文字小文字は区別する） |
+| `extract_links(content, *, own_invite_codes, include_invites)` | 外部リンクの正規化セット（招待は `invite:<コード>`。`http`/`https`・末尾スラッシュは同一視し、ホストだけ小文字化してパス・クエリの大文字小文字は区別する。ホストが無い・壊れた URL はキーにしない。招待はホストとパスで判定し、別サイトの URL 内に招待の文字列があっても通常リンクとして扱う） |
 | `detect_rapid(timestamps, now, *, window, threshold)` | 連投判定 |
 | `detect_similar(recent_contents, content)` | 類似文の連投判定（同一ユーザー） |
 | `is_similar(a, b, *, ratio)` | 類似度判定（全体が 0.9 未満でも、ソルトを除いた核で判定する） |
 | `looks_like_salt(token)` / `strip_salt(content)` / `core_of(content)` | 末尾・先頭のソルトの判定と除去、核の取得 |
-| `detect_cross_spam(history, *, author_id, content, now, window, min_users, link_min_users, own_invite_codes, include_invites)` | 別ユーザーが「核の類似」（3 人以上）又は「同じ 1 つのリンク」（招待 3 人以上・通常 URL 4 人以上）でつながったときだけ `CrossSpamCluster`（一致した投稿者だけ）を返す。件数だけでは発火しない |
+| `detect_cross_spam(history, *, author_id, content, now, window, min_users, link_min_users, own_invite_codes, include_invites)` | 別ユーザーが「核の類似」（3 人以上）又は「同じ 1 つのリンク」（招待 3 人以上・通常 URL 4 人以上）でつながったときだけ `CrossSpamCluster`（一致した投稿者だけ）を返す。件数だけでは発火しない。複数のリンクが別々に人数を満たしたときは、1 つのリンクの人数としてまとめず説明文に分けて出す |
 | `is_similar_cross_user(a, b)` | 別ユーザー同士の「同じ文面のばらまき」判定。短い同一文（`草`・`おはよう`）は対象外 |
 | `total_weight(signals, weights=None)` | 合計配点 |
 | `combine_rule(signals)` | ルール名（`invite+emoji` など） |
@@ -274,7 +274,8 @@
 - **短文は緩めない**: 本文全体の類似が 0.9 未満のときだけ核で比べる。核が 10 文字未満のものは核比較を行わない（`おはよう 1` と `おはよう 2` を誤検知しないため）。例外は「両方の投稿からソルトを除けた」場合で、核が 4 文字以上なら同じ文の使い回しとみなす。
 - **ソルトの条件**: 6〜40 文字の ASCII 英数字・`-`・`_` で、英字を 1 文字以上含み、数字 2 つ以上（又は数字＋大文字小文字の混在／記号）のもの。`1` や `!!`、`server` のような自然な語はソルト扱いしない。
 - **リンクは別枠**: クロスユーザー判定の本文類似はリンク部分を除いて比べ、リンクの共有は別に数える（同じサーバー招待を別々の文で貼るのは誤検知しない）。URL はリンクごとに人数を数え、別々のリンクを足し合わせない。
-- **ソルトが無い組は緩めない**: 核比較（0.8・包含率 0.9）は、どちらかから実際にソルトを除去できたときだけ使う。前の文を引用して続きを書いただけの投稿を類似扱いにしないため。
+- **ソルトが無い組は緩めない**: 核比較（0.8・包含率 0.9）は、どちらかから実際にソルトを除去できたときだけ使う。前の文を引用して続きを書いただけの投稿を類似扱いにしないため。本文全体が 0.9 以上似ている組（1 文字違いの宣伝文など）はソルトが無くても類似とみなす。
+- **長文の上限**: 正規化後 600 文字を超える本文はファジー比較をせず、完全一致だけを類似とみなす（`SequenceMatcher` でイベントループを止めないため）。
 - **別ユーザーは短文を対象外**: 3 人が同じ「草」「おはよう」と返すのは会話なので、クロスユーザー判定では核 10 文字未満の同一文を数えない（両方にソルトがある場合だけ 4 文字以上で同一文とみなす）。同一ユーザーの連投（`is_similar`）は従来どおり同一文も検知する。
 
 ## services/slowmode.py — 一時スローモード

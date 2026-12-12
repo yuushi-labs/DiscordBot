@@ -404,3 +404,68 @@ def test_extract_links_normalizes():
     assert antispam.extract_links("https://discord.gg/abc123") == {"invite:abc123"}
     assert antispam.extract_links("https://discord.gg/abc123", own_invite_codes={"abc123"}) == set()
     assert antispam.extract_links("リンクなし") == set()
+
+
+def test_long_salts_do_not_hide_matching_cores():
+    # 5: ソルトの長さが違っても、核が同じなら比較する（前置フィルタは核の長さで見る）。
+    short = "参加しませんか a8F3kL9z"
+    long = "参加しませんか a8F3kL9zx7K2pQ9m4N8vB2c5D6e7Fg8H9j0K x7K2pQ9m4N8vB2c5D6e7Fg8H9j0K"
+    assert len(long) > len(short) * 4
+    history = _posts((1, long, 100.0), (2, "参加しませんか x7K2pQ9", 100.4))
+    cluster = antispam.detect_cross_spam(history, author_id=3, content=short, now=100.8)
+    assert cluster is not None
+    assert cluster.author_ids == (1, 2, 3)
+
+
+def test_malformed_urls_are_not_link_keys():
+    # 6: ホストが無い・壊れた URL は比較キーにしない（共有しても加点しない）。
+    assert antispam.extract_links("https://") == set()
+    assert antispam.extract_links("https:///path") == set()
+    history = _posts((1, "https://", 100.0), (2, "https://", 100.4), (3, "https://", 100.8))
+    assert antispam.detect_cross_spam(history, author_id=4, content="https://", now=101.0) is None
+
+
+def test_url_containing_invite_text_is_not_an_invite():
+    # 7: 別サイトのパス・クエリに招待の文字列があっても、その URL は通常リンクとして扱う。
+    links = antispam.extract_links("https://example.com/?u=https://discord.gg/abc123")
+    assert any(link.startswith("https://example.com") for link in links)
+    assert antispam._is_invite_url("https://discord.gg/abc123") is True
+    assert antispam._is_invite_url("https://example.com/?u=https://discord.gg/abc123") is False
+
+
+def test_two_qualifying_link_groups_are_described_separately():
+    # 8: 2 つのリンクが別々に人数を満たしたら、1 つのリンクの人数としてまとめない。
+    history = _posts(
+        (1, "A https://one.example/a", 100.0),
+        (2, "A https://one.example/a", 100.2),
+        (3, "A https://one.example/a", 100.4),
+        (4, "B https://two.example/b", 100.6),
+        (5, "B https://two.example/b", 100.8),
+        (6, "B https://two.example/b", 101.0),
+    )
+    cluster = antispam.detect_cross_spam(
+        history,
+        author_id=7,
+        content="A B https://one.example/a https://two.example/b",
+        now=101.2,
+    )
+    assert cluster is not None
+    assert "複数のリンク" in cluster.detail
+    assert "最大 4 人" in cluster.detail
+
+
+def test_near_identical_unsalted_ads_are_cross_user_spam():
+    # 10: ソルトが無くても、長い宣伝文が 1 文字違いなら分散スパムとして検知する。
+    base = "無料でDiscordサーバーを配布しています。今すぐこちらのリンクから参加してください。限定10名です。"
+    variants = [base, base.replace("限定10名", "限定11名"), base.replace("限定10名", "限定12名")]
+    history = _posts((1, variants[0], 100.0), (2, variants[1], 100.4))
+    cluster = antispam.detect_cross_spam(history, author_id=3, content=variants[2], now=100.8)
+    assert cluster is not None
+    assert cluster.author_ids == (1, 2, 3)
+
+
+def test_very_long_texts_are_compared_exactly_only():
+    # 14: 長文はファジー比較をせず完全一致だけ（イベントループを止めない）。
+    base = "あ" * 700
+    assert antispam.is_similar(base, base) is True
+    assert antispam.is_similar(base, base[:-1] + "い") is False

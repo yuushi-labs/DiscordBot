@@ -251,8 +251,8 @@ async def test_restore_slowmodes_returns_original_delay(bot, db):
         )
     assert channel.edit.await_args.kwargs["slowmode_delay"] == 10
 
-    # Bot のキャッシュから同じチャンネルを返すようにして復元を走らせる。
-    bot.get_channel = lambda channel_id: channel if channel_id == CHANNEL else None  # type: ignore[method-assign]
+    # 復元は API で最新状態を取得する。
+    bot.fetch_channel = AsyncMock(return_value=channel)  # type: ignore[method-assign]
     later = datetime.now(UTC) + timedelta(seconds=tuning.CROSS_SPAM_SLOWMODE_RESTORE_SECONDS + 1)
     assert await cog.restore_slowmodes(now=later) == 1
     assert channel.edit.await_args.kwargs["slowmode_delay"] == 7
@@ -341,7 +341,7 @@ async def test_restore_keeps_guard_when_forbidden(bot, db):
     channel.edit = AsyncMock(
         side_effect=discord.Forbidden(types.SimpleNamespace(status=403, reason="Forbidden"), "missing access")
     )
-    bot.get_channel = lambda channel_id: channel if channel_id == CHANNEL else None  # type: ignore[method-assign]
+    bot.fetch_channel = AsyncMock(return_value=channel)  # type: ignore[method-assign]
     later = datetime.now(UTC) + timedelta(seconds=tuning.CROSS_SPAM_SLOWMODE_RESTORE_SECONDS + 1)
     assert await cog.restore_slowmodes(now=later) == 0
     assert len(await slowmode.active_guards(db, GUILD)) == 1
@@ -363,8 +363,55 @@ async def test_restore_does_not_undo_moderator_edit(bot, db):
         )
     channel.slowmode_delay = 30  # モデレーターが手で変更
     channel.edit.reset_mock()
-    bot.get_channel = lambda channel_id: channel if channel_id == CHANNEL else None  # type: ignore[method-assign]
+    bot.fetch_channel = AsyncMock(return_value=channel)  # type: ignore[method-assign]
     later = datetime.now(UTC) + timedelta(seconds=tuning.CROSS_SPAM_SLOWMODE_RESTORE_SECONDS + 1)
     assert await cog.restore_slowmodes(now=later) == 0
     channel.edit.assert_not_awaited()
+    assert await slowmode.active_guards(db, GUILD) == []
+
+
+async def test_restore_uses_live_state_not_stale_cache(bot, db):
+    # 9: キャッシュが古くても、API の最新値で「自分が設定した値のまま」と判断して復元する。
+    await _enable(db)
+    cog = _cog(bot)
+    channel = _channel(slowmode_delay=0)
+    for index, salt in enumerate(("a8F3kL9z", "x7K2pQ9", "m4N8vB2")):
+        await cog.on_message(
+            _message(
+                f"無料配布中です。今すぐこちらへ {salt}",
+                author=_member(9500 + index),
+                channel=channel,
+                message_id=1800 + index,
+            )
+        )
+    stale = MagicMock(spec=discord.TextChannel)
+    stale.id = CHANNEL
+    stale.slowmode_delay = 0  # ゲートウェイのキャッシュが古いまま
+    bot.get_channel = lambda channel_id: stale  # type: ignore[method-assign]
+    bot.fetch_channel = AsyncMock(return_value=channel)  # type: ignore[method-assign]
+    later = datetime.now(UTC) + timedelta(seconds=tuning.CROSS_SPAM_SLOWMODE_RESTORE_SECONDS + 1)
+    assert await cog.restore_slowmodes(now=later) == 1
+    assert channel.slowmode_delay == 0
+
+
+async def test_restore_gives_up_after_max_age(bot, db):
+    # 11: 24 時間たっても戻せないときは、記録を閉じて無限に再試行しない。
+    await _enable(db)
+    cog = _cog(bot)
+    channel = _channel(slowmode_delay=1)
+    for index, salt in enumerate(("a8F3kL9z", "x7K2pQ9", "m4N8vB2")):
+        await cog.on_message(
+            _message(
+                f"無料配布中です。今すぐこちらへ {salt}",
+                author=_member(9600 + index),
+                channel=channel,
+                message_id=1900 + index,
+            )
+        )
+    bot.fetch_channel = AsyncMock(return_value=channel)  # type: ignore[method-assign]
+    channel.edit = AsyncMock(side_effect=discord.HTTPException(MagicMock(status=500), "server error"))
+    later = datetime.now(UTC) + timedelta(
+        seconds=tuning.CROSS_SPAM_SLOWMODE_RESTORE_SECONDS + tuning.SLOWMODE_RESTORE_MAX_AGE_SECONDS + 1
+    )
+    assert await cog.restore_slowmodes(now=later) == 0
     assert await slowmode.active_guards(db, GUILD) == []

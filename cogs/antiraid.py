@@ -546,30 +546,30 @@ class AntiRaid(commands.Cog):
         except Exception:
             logger.exception("一時スローモードの復元待ちを取得できませんでした")
             return 0
+        current = timeutil.parse_datetime(now) or datetime.now(UTC)
         restored = 0
         for guard in guards:
-            if await self._restore_guard(guard):
+            if await self._restore_guard(guard, now=current):
                 restored += 1
         self._prune_channel_history()
         return restored
 
-    async def _restore_guard(self, guard: slowmode.ChannelGuard) -> bool:
+    async def _restore_guard(self, guard: slowmode.ChannelGuard, *, now: datetime) -> bool:
         """1 件の一時スローモードを戻す。戻せた（又は閉じてよいと判断した）ら True。
 
         キャッシュに無いチャンネルは API で取り直す（ギルドが一時的に利用できないだけの
         ことがあり、そこで諦めると 10 秒のまま残ってしまう）。権限不足・接続断は
         記録を残して次の周期で再試行し、一定時間たっても戻せないときだけ諦める。
         """
-        channel = self.bot.get_channel(guard.channel_id)
-        if channel is None:
-            try:
-                channel = await self.bot.fetch_channel(guard.channel_id)
-            except discord.NotFound:
-                await self._close_guard(guard)
-                return False
-            except (discord.Forbidden, discord.HTTPException):
-                logger.warning("チャンネルを取得できないため復元を保留します channel=%s", guard.channel_id)
-                return await self._abandon_stale_guard(guard)
+        try:
+            # キャッシュは古いことがある（編集直後の遅延・再接続）。復元の判断は API の値で行う。
+            channel = await self.bot.fetch_channel(guard.channel_id)
+        except discord.NotFound:
+            await self._close_guard(guard)
+            return False
+        except (discord.Forbidden, discord.HTTPException):
+            logger.warning("チャンネルを取得できないため復元を保留します channel=%s", guard.channel_id)
+            return await self._abandon_stale_guard(guard, now=now)
         current = max(0, int(getattr(channel, "slowmode_delay", 0) or 0))
         if not slowmode.still_ours(guard, current):
             # モデレーターが後から変えた値は上書きしない（自動復元だけ閉じる）。
@@ -586,11 +586,11 @@ class AntiRaid(commands.Cog):
             return False
         except discord.Forbidden:
             logger.warning("権限がないため一時スローモードを戻せませんでした channel=%s", guard.channel_id)
-            return await self._abandon_stale_guard(guard)
+            return await self._abandon_stale_guard(guard, now=now)
         except discord.HTTPException:
-            # 一時的な失敗は次回の周期で再試行する（記録は閉じない）。
+            # 一時的な失敗は次回の周期で再試行する（24 時間たっても戻せなければ諦める）。
             logger.warning("一時スローモードの復元に失敗しました（再試行します） channel=%s", guard.channel_id)
-            return False
+            return await self._abandon_stale_guard(guard, now=now)
         await self._close_guard(guard)
         return True
 
@@ -601,10 +601,9 @@ class AntiRaid(commands.Cog):
         except Exception:
             logger.exception("一時スローモードの記録を閉じられませんでした channel=%s", guard.channel_id)
 
-    async def _abandon_stale_guard(self, guard: slowmode.ChannelGuard) -> bool:
+    async def _abandon_stale_guard(self, guard: slowmode.ChannelGuard, *, now: datetime) -> bool:
         """権限不足などが続いたガードを、一定時間後に諦めて閉じるか判定する。"""
         applied_at = timeutil.parse_datetime(guard.applied_at)
-        now = datetime.now(UTC)
         if applied_at is None or (now - applied_at).total_seconds() >= tuning.SLOWMODE_RESTORE_MAX_AGE_SECONDS:
             logger.warning(
                 "一時スローモードを戻せないまま期限を過ぎたため諦めます channel=%s（元 %s 秒）",
@@ -1074,7 +1073,6 @@ class AntiRaid(commands.Cog):
             own_invite_codes=own_invite_codes,
             include_invites=include_invites,
         )
-        posts.append(antispam.ChannelPost(author_id=message.author.id, content=message.content, timestamp=now))
         if cluster is None:
             return False
 
@@ -1142,6 +1140,11 @@ class AntiRaid(commands.Cog):
         key = (message.guild.id, message.author.id)
         history = self._recent[key]
         now = time.monotonic()
+        # チャンネル履歴は待ち合わせの前に記録する（後から届いた投稿を先に処理したときに、
+        # 時刻の順序と時間窓がずれないように）。自分の投稿は判定で同じ投稿者として除外される。
+        self._channel_recent[(message.guild.id, message.channel.id)].append(
+            antispam.ChannelPost(author_id=message.author.id, content=message.content, timestamp=now)
+        )
         own_invite_codes, invites_verified = await self._own_invite_codes(message.guild)
         signals = antispam.detect_signals(
             message.content,

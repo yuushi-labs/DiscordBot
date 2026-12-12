@@ -65,6 +65,9 @@ SALT_TOKEN_MAX_LENGTH: Final[int] = 40
 # 核同士の類似度と、短い核が長い核に含まれる割合（包含率）の閾値。
 SALT_SIMILARITY_RATIO: Final[float] = 0.8
 SALT_CONTAINMENT_RATIO: Final[float] = 0.9
+# これを超える長さの本文はファジー比較をせず、完全一致だけで類似とみなす
+# （長い本文の SequenceMatcher でイベントループを止めないための上限）。
+SIMILARITY_MAX_COMPARE_CHARS: Final[int] = 600
 
 # --- クロスユーザー連投（チャンネル単位の分散スパム） ------------------------
 # 件数だけでは発火させない。この時間内の別ユーザーの投稿が「類似 or 同じリンク」で

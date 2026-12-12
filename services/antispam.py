@@ -7,7 +7,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from difflib import SequenceMatcher
 from functools import lru_cache
-from urllib.parse import urlsplit
+from urllib.parse import SplitResult, urlsplit
 
 from services import tuning
 
@@ -90,13 +90,52 @@ def has_foreign_invite(content: str, own_codes: set[str] | None = None) -> bool:
     return any(code.lower() not in own for code in codes)
 
 
-def _normalize_url(url: str) -> str:
-    """URL を比較用のキーにする（ホストだけ小文字化し、パス・クエリの大文字小文字は保つ）。"""
-    cleaned = url.rstrip(_URL_TRAIL)
+# 招待リンクとして扱うホスト（`discord.gg/xxx` 等）。パスやクエリに招待の文字列が
+# 入っているだけの別サイトを招待と誤認しないため、ホストで判定する。
+_INVITE_HOSTS = frozenset(
+    {
+        "discord.gg",
+        "discord.me",
+        "discord.com",
+        "discordapp.com",
+        "www.discord.gg",
+        "www.discord.me",
+        "www.discord.com",
+        "www.discordapp.com",
+    }
+)
+
+
+def _url_parts(url: str) -> SplitResult | None:
+    """比較用に分解した URL。ホストが無い・壊れているものは `None`。"""
     try:
-        parts = urlsplit(cleaned)
+        parts = urlsplit(url.rstrip(_URL_TRAIL))
     except ValueError:
-        return cleaned.lower()
+        return None
+    if not parts.netloc or any(char.isspace() for char in parts.netloc):
+        return None
+    return parts
+
+
+def _is_invite_url(url: str) -> bool:
+    """Discord の招待 URL か（ホストとパスで判定する）。"""
+    parts = _url_parts(url)
+    if parts is None:
+        return False
+    host = parts.netloc.lower().split(":")[0]
+    if host not in _INVITE_HOSTS:
+        return False
+    return host.endswith((".gg", ".me")) or parts.path.lower().startswith(("/invite/", "/invite"))
+
+
+def _normalize_url(url: str) -> str:
+    """URL を比較用のキーにする（ホストだけ小文字化し、パス・クエリの大文字小文字は保つ）。
+
+    ホストが無い・壊れている URL は外部の宛先を特定できないのでキーにしない（空文字）。
+    """
+    parts = _url_parts(url)
+    if parts is None:
+        return ""
     host = parts.netloc.lower()
     path = parts.path.rstrip("/")
     query = f"?{parts.query}" if parts.query else ""
@@ -111,7 +150,7 @@ def _links_for(content: str) -> frozenset[str]:
     for code in extract_invite_codes(content):
         links.add(f"invite:{code.lower()}")
     for url in _URL_RE.findall(content):
-        if _INVITE_RE.search(url):
+        if _is_invite_url(url):
             continue  # 招待は `invite:<コード>` で別に扱う（自サーバー判定のため）
         cleaned = _normalize_url(url)
         if cleaned:
@@ -333,6 +372,9 @@ def _cores_similar(a: str, b: str) -> bool:
     left, right = _normalize(core_a), _normalize(core_b)
     if not left or not right:
         return False
+    if max(len(left), len(right)) > tuning.SIMILARITY_MAX_COMPARE_CHARS:
+        # 長文のファジー比較は重いので、完全一致だけを類似とみなす（イベントループを止めない）。
+        return left == right
     shortest = min(len(left), len(right))
     if left == right:
         if shortest >= tuning.SALT_CORE_MIN_LENGTH:
@@ -369,6 +411,9 @@ def is_similar_cross_user(a: str, b: str) -> bool:
         if left != right:
             return False
         return bool(salt_a) and bool(salt_b) and shortest >= tuning.SALT_SHORT_CORE_MIN_LENGTH
+    # ソルトが無い（又は短い）長文でも、本文全体が 0.9 以上似ていれば同じ文面のばらまき。
+    if SequenceMatcher(None, left, right).ratio() >= tuning.SIMILARITY_RATIO:
+        return True
     return _cores_similar(a, b)
 
 
@@ -383,6 +428,9 @@ def is_similar(a: str, b: str, *, ratio: float | None = None) -> bool:
         return False
     if left == right:
         return True
+    if max(len(left), len(right)) > tuning.SIMILARITY_MAX_COMPARE_CHARS:
+        # 長文のファジー比較は重いので、完全一致だけを類似とみなす（イベントループを止めない）。
+        return False
     if ratio is not None:
         return SequenceMatcher(None, left, right).ratio() >= ratio
     if SequenceMatcher(None, left, right).ratio() >= tuning.SIMILARITY_RATIO:
@@ -438,15 +486,17 @@ def detect_cross_spam(
     if not recent:
         return None
     text = _text_without_links(content)
+    core = core_of(text)
     links = extract_links(content, own_invite_codes=own_invite_codes, include_invites=include_invites)
     similar_users: set[int] = set()
     invite_authors: dict[str, set[int]] = {}
     url_authors: dict[str, set[int]] = {}
     for post in recent:
         other_text = _text_without_links(post.content)
+        # 長さの前置フィルタはソルトを除いた核で見る（長いソルトのせいで取りこぼさない）。
         if (
             post.author_id not in similar_users
-            and _lengths_comparable(text, other_text)
+            and _lengths_comparable(core, core_of(other_text))
             and is_similar_cross_user(other_text, text)
         ):
             similar_users.add(post.author_id)
@@ -460,12 +510,15 @@ def detect_cross_spam(
 
     # しきい値を満たした 1 つのリンクの投稿者だけを採用する（別々のリンクは足し合わせない）。
     link_users: set[int] = set()
+    link_group_sizes: list[int] = []
     for authors in invite_authors.values():
         if len(authors) + 1 >= min_users:
             link_users |= authors
+            link_group_sizes.append(len(authors) + 1)
     for authors in url_authors.values():
         if len(authors) + 1 >= link_min_users:
             link_users |= authors
+            link_group_sizes.append(len(authors) + 1)
     similar_cluster = similar_users if len(similar_users) + 1 >= min_users else set()
     matched = similar_cluster | link_users
     if not matched:
@@ -475,8 +528,14 @@ def detect_cross_spam(
         detail = f"{window} 秒間に {len(author_ids)} 人が同じ文面・同じリンクを連投"
     elif similar_cluster:
         detail = f"{window} 秒間に {len(author_ids)} 人が同じ（ほぼ同じ）文面を連投"
+    elif len(link_group_sizes) == 1:
+        detail = f"{window} 秒間に {link_group_sizes[0]} 人が同じリンクを連投"
     else:
-        detail = f"{window} 秒間に {len(author_ids)} 人が同じリンクを連投"
+        # 複数のリンクが別々に人数を満たした場合は、1 つのリンクの人数としてまとめない。
+        detail = (
+            f"{window} 秒間に {len(author_ids)} 人が複数のリンクを連投"
+            f"（1 つのリンクあたり最大 {max(link_group_sizes)} 人）"
+        )
     kinds = [kind for kind, users in (("similar", similar_cluster), ("link", link_users)) if users]
     return CrossSpamCluster(author_ids=author_ids, kind="+".join(kinds), detail=detail)
 
