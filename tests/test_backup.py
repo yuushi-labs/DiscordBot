@@ -60,7 +60,7 @@ async def test_migrate_from_v15_keeps_old_snapshots_and_adds_columns(tmp_path):
     database = database_module.Database(path)
     await database.connect()
     try:
-        assert await database.schema_version() == 16
+        assert await database.schema_version() == database_module.SCHEMA_VERSION
         snapshots = await backup.list_snapshots(database, 5)
         assert len(snapshots) == 1
         old = snapshots[0]

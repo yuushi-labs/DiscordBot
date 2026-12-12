@@ -44,6 +44,14 @@ class GuildSettings:
     # アウト帯で行う処置（AI 単独の Kick / Ban は不可）。
     ai_out_action: str = "timeout"
     ai_min_confidence: float = 0.6
+    # --- 不正 Bot 追加・外部 Bot/Webhook 監視（SPEC 9.15） -------------------
+    # ギルドごとに明示的に ON にしたときだけ動く（既定 OFF）。
+    anti_bot_add_enabled: bool = False
+    allowed_bot_ids: list[int] = field(default_factory=list)
+    bot_webhook_guard_enabled: bool = False
+    webhook_auto_delete_enabled: bool = False
+    allowed_webhook_ids: list[int] = field(default_factory=list)
+    bot_guard_exempt_channel_ids: list[int] = field(default_factory=list)
     updated_at: str | None = None
 
     @property
@@ -64,6 +72,21 @@ class GuildSettings:
     def ai_excluded_channel_set(self) -> set[int]:
         return {int(channel_id) for channel_id in self.ai_excluded_channel_ids}
 
+    @property
+    def allowed_bot_id_set(self) -> set[int]:
+        """正規の Bot として許可する Bot ID（既定は空）。"""
+        return {int(bot_id) for bot_id in self.allowed_bot_ids}
+
+    @property
+    def allowed_webhook_id_set(self) -> set[int]:
+        """正規の Webhook として許可する Webhook ID（既定は空）。"""
+        return {int(webhook_id) for webhook_id in self.allowed_webhook_ids}
+
+    @property
+    def bot_guard_exempt_channel_set(self) -> set[int]:
+        """外部 Bot・Webhook 監視の対象外にするチャンネル。"""
+        return {int(channel_id) for channel_id in self.bot_guard_exempt_channel_ids}
+
 
 _SETTABLE = {
     "preset",
@@ -83,6 +106,12 @@ _SETTABLE = {
     "ai_out_heat",
     "ai_out_action",
     "ai_min_confidence",
+    "anti_bot_add_enabled",
+    "allowed_bot_ids",
+    "bot_webhook_guard_enabled",
+    "webhook_auto_delete_enabled",
+    "allowed_webhook_ids",
+    "bot_guard_exempt_channel_ids",
 }
 
 # AI 設定のキー（書き込み時点の権限再確認・対象の絞り込みに使う）。
@@ -188,6 +217,12 @@ def _row_to_settings(row: aiosqlite.Row) -> GuildSettings:
         ai_out_heat=safe_heat(row["ai_out_heat"], default=8.0),
         ai_out_action=str(row["ai_out_action"]) if row["ai_out_action"] in {"delete", "warn", "timeout"} else "timeout",
         ai_min_confidence=safe_confidence(row["ai_min_confidence"], default=0.6),
+        anti_bot_add_enabled=bool(row["anti_bot_add_enabled"]),
+        allowed_bot_ids=_safe_int_list(row["allowed_bot_ids"]),
+        bot_webhook_guard_enabled=bool(row["bot_webhook_guard_enabled"]),
+        webhook_auto_delete_enabled=bool(row["webhook_auto_delete_enabled"]),
+        allowed_webhook_ids=_safe_int_list(row["allowed_webhook_ids"]),
+        bot_guard_exempt_channel_ids=_safe_int_list(row["bot_guard_exempt_channel_ids"]),
         updated_at=row["updated_at"],
     )
 
@@ -484,6 +519,22 @@ async def update_settings(
             if "ai_excluded_channel_ids" in fields
             else list(current.ai_excluded_channel_ids)
         )
+        # --- 不正 Bot 追加・外部 Bot/Webhook 監視 -----------------------------
+        allowed_bots = (
+            _coerce_id_list(fields["allowed_bot_ids"], field_name="許可 Bot ID")
+            if "allowed_bot_ids" in fields
+            else list(current.allowed_bot_ids)
+        )
+        allowed_webhooks = (
+            _coerce_id_list(fields["allowed_webhook_ids"], field_name="許可 Webhook ID")
+            if "allowed_webhook_ids" in fields
+            else list(current.allowed_webhook_ids)
+        )
+        guard_excluded = (
+            _coerce_id_list(fields["bot_guard_exempt_channel_ids"], field_name="監視除外チャンネル ID")
+            if "bot_guard_exempt_channel_ids" in fields
+            else list(current.bot_guard_exempt_channel_ids)
+        )
         values = {
             "guild_id": guild_id,
             "preset": fields.get("preset", current.preset),
@@ -522,6 +573,16 @@ async def update_settings(
                 if "ai_min_confidence" in fields
                 else current.ai_min_confidence
             ),
+            "anti_bot_add_enabled": int(bool(fields.get("anti_bot_add_enabled", current.anti_bot_add_enabled))),
+            "allowed_bot_ids": json.dumps(allowed_bots),
+            "bot_webhook_guard_enabled": int(
+                bool(fields.get("bot_webhook_guard_enabled", current.bot_webhook_guard_enabled))
+            ),
+            "webhook_auto_delete_enabled": int(
+                bool(fields.get("webhook_auto_delete_enabled", current.webhook_auto_delete_enabled))
+            ),
+            "allowed_webhook_ids": json.dumps(allowed_webhooks),
+            "bot_guard_exempt_channel_ids": json.dumps(guard_excluded),
             "updated_at": _now(),
         }
         await conn.execute(
@@ -531,13 +592,17 @@ async def update_settings(
                     exempt_role_ids, quarantine_role_id, overrides, ephemeral_public_commands,
                     ai_moderation_enabled, ai_dry_run, ai_excluded_channel_ids,
                     ai_gray_threshold, ai_out_threshold, ai_gray_heat, ai_out_heat,
-                    ai_out_action, ai_min_confidence, updated_at
+                    ai_out_action, ai_min_confidence, anti_bot_add_enabled, allowed_bot_ids,
+                    bot_webhook_guard_enabled, webhook_auto_delete_enabled,
+                    allowed_webhook_ids, bot_guard_exempt_channel_ids, updated_at
                 ) VALUES (
                     :guild_id, :preset, :dry_run, :log_channel_id, :admin_role_ids,
                     :exempt_role_ids, :quarantine_role_id, :overrides, :ephemeral_public_commands,
                     :ai_moderation_enabled, :ai_dry_run, :ai_excluded_channel_ids,
                     :ai_gray_threshold, :ai_out_threshold, :ai_gray_heat, :ai_out_heat,
-                    :ai_out_action, :ai_min_confidence, :updated_at
+                    :ai_out_action, :ai_min_confidence, :anti_bot_add_enabled, :allowed_bot_ids,
+                    :bot_webhook_guard_enabled, :webhook_auto_delete_enabled,
+                    :allowed_webhook_ids, :bot_guard_exempt_channel_ids, :updated_at
                 )
                 ON CONFLICT(guild_id) DO UPDATE SET
                     preset = excluded.preset,
@@ -557,6 +622,12 @@ async def update_settings(
                     ai_out_heat = excluded.ai_out_heat,
                     ai_out_action = excluded.ai_out_action,
                     ai_min_confidence = excluded.ai_min_confidence,
+                    anti_bot_add_enabled = excluded.anti_bot_add_enabled,
+                    allowed_bot_ids = excluded.allowed_bot_ids,
+                    bot_webhook_guard_enabled = excluded.bot_webhook_guard_enabled,
+                    webhook_auto_delete_enabled = excluded.webhook_auto_delete_enabled,
+                    allowed_webhook_ids = excluded.allowed_webhook_ids,
+                    bot_guard_exempt_channel_ids = excluded.bot_guard_exempt_channel_ids,
                     updated_at = excluded.updated_at
                 """,
             values,
@@ -577,3 +648,58 @@ async def update_settings(
 async def delete_settings(db: Database, guild_id: int) -> None:
     async with db.transaction() as conn:
         await conn.execute("DELETE FROM guild_settings WHERE guild_id = ?", (guild_id,))
+
+
+# `update_id_list()` で追加・削除できる ID の一覧（列名は SQL に埋め込むため許可制にする）。
+_ID_LIST_FIELDS: frozenset[str] = frozenset(
+    {
+        "allowed_bot_ids",
+        "allowed_webhook_ids",
+        "bot_guard_exempt_channel_ids",
+    }
+)
+ID_LIST_MAX: int = 50
+
+
+async def update_id_list(
+    db: Database,
+    guild_id: int,
+    *,
+    field: str,
+    target_id: int,
+    add: bool,
+) -> tuple[GuildSettings, bool]:
+    """ID の一覧へ 1 件追加・削除し、変更があったかを返す（読みと書きを 1 トランザクションで直結）。
+
+    呼び出し側が読んだ古い一覧を丸ごと保存しないため、同時に別の管理者が別の ID を足しても
+    上書きで失われない。上限（`ID_LIST_MAX`）を超える追加は `ValueError`。
+    """
+    if field not in _ID_LIST_FIELDS:
+        raise ValueError(f"更新できない一覧です: {field}")
+    target = _coerce_id(target_id, field_name="ID")
+    if target is None:
+        raise ValueError("ID を指定してください。")
+    async with db.transaction() as conn:
+        await conn.execute(
+            "INSERT OR IGNORE INTO guild_settings (guild_id, updated_at) VALUES (?, ?)",
+            (int(guild_id), _now()),
+        )
+        cursor = await conn.execute(f"SELECT {field} FROM guild_settings WHERE guild_id = ?", (int(guild_id),))
+        row = await cursor.fetchone()
+        await cursor.close()
+        values = _safe_int_list(row[field]) if row is not None else []
+        changed = False
+        if add and target not in values:
+            if len(values) >= ID_LIST_MAX:
+                raise ValueError(f"一覧に追加できるのは {ID_LIST_MAX} 件までです。")
+            values.append(target)
+            changed = True
+        elif not add and target in values:
+            values.remove(target)
+            changed = True
+        if changed:
+            await conn.execute(
+                f"UPDATE guild_settings SET {field} = ?, updated_at = ? WHERE guild_id = ?",
+                (json.dumps(values), _now(), int(guild_id)),
+            )
+    return await get_settings(db, guild_id), changed

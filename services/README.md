@@ -2,7 +2,7 @@
 
 **Discord 側の Cog と、将来の Web ダッシュボード（`web/`）の両方から使う共通ロジックを置く場所です。**
 
-> 第 1 弾・第 2 弾・第 3 弾（UX 改良と Web ダッシュボード）・第 4 弾（口コミ改善の追加対応）・第 5 弾（自己再起動 / 一般コマンドの ephemeral 設定）・第 6 弾（サーバーサイドセッション / ダッシュボード改善）・第 7 弾（Jev AI モデレーション）・第 8 弾（詳細監査ログ）・第 9 弾（レベル・XP）・第 10 弾（スティッキーメッセージ `sticky`）・第 11 弾の第 1 段階（サーバー構成バックアップ `backup`）の実装に合わせて更新済み（スキーマ v16・36 テーブル）。サービスを追加・変更・削除したら、**同一コミット / PR 内で**このファイルを更新してください（[`../AGENTS.md`](../AGENTS.md) 第 1 章・第 2 章）。
+> 第 1 弾・第 2 弾・第 3 弾（UX 改良と Web ダッシュボード）・第 4 弾（口コミ改善の追加対応）・第 5 弾（自己再起動 / 一般コマンドの ephemeral 設定）・第 6 弾（サーバーサイドセッション / ダッシュボード改善）・第 7 弾（Jev AI モデレーション）・第 8 弾（詳細監査ログ）・第 9 弾（レベル・XP）・第 10 弾（スティッキーメッセージ `sticky`）・第 11 弾の第 1 段階（サーバー構成バックアップ `backup`）・第 11 弾の第 2 段階（不正 Bot 追加・外部 Bot/Webhook 監視 `bot_guard`）の実装に合わせて更新済み（スキーマ v17・37 テーブル）。サービスを追加・変更・削除したら、**同一コミット / PR 内で**このファイルを更新してください（[`../AGENTS.md`](../AGENTS.md) 第 1 章・第 2 章）。
 
 ## この層に置くもの
 
@@ -32,7 +32,7 @@
 
 | ファイルパス | 機能概要 | 主に扱うテーブル | 利用元（Cog / Web） | 備考 |
 | --- | --- | --- | --- | --- |
-| `services/database.py` | SQLite 接続・PRAGMA・マイグレーション・トランザクション・`VACUUM INTO` バックアップ | 全テーブル / `schema_version` | 全 Cog / Web | 接続の唯一の入口（スキーマ v16） |
+| `services/database.py` | SQLite 接続・PRAGMA・マイグレーション・トランザクション・`VACUUM INTO` バックアップ | 全テーブル / `schema_version` | 全 Cog / Web | 接続の唯一の入口（スキーマ v17） |
 | `services/update.py` | 自己更新（`git pull --ff-only` の実行と結果分類、`requirements*.txt` 変更時の `pip install`、`.env.example` に増えた項目の `.env` への自動追記） | なし | `cogs/owner.py`（`/update`）・`main.py`（起動時の `sync_env_at_startup()`） | Discord 非依存。失敗理由を日本語に分類し、成功時だけ再起動する。`.env` は既存の値を変えず、差分が無ければ書き換えない |
 | `services/bot_bridge.py` | Bot → Web の読み取り専用スナップショット（ギルド名・チャンネル・ロール・レイテンシ・稼働時間）。`discord` 非依存 | なし（メモリ） | `main.py` / `web/` | 同一プロセスで動く Web が Bot のライブ状態を参照するためのブリッジ |
 | `services/command_stats.py` | コマンド実行の日別集計（成功 / 失敗） | `command_stats` | `main.py` / `web/` | 統計画面の「よく使うコマンド」の元データ |
@@ -40,10 +40,11 @@
 | `services/dashboard.py` | Web からの設定変更監査ログの記録・一覧 | `dashboard_audit_logs` | `web/` | 誰がいつ何を変えたかを残す |
 | `services/sessions.py` | Web ダッシュボードのサーバーサイドセッション（保存・取得・削除・期限切れ掃除・署名鍵の解決） | `web_sessions` / `app_meta` | `web/` | Cookie には短い `session_id` だけ。`SESSION_SECRET` 未設定時は DB に保存した鍵で再起動後も維持 |
 | `services/tuning.py` | 第 1 弾の暫定数値（Heat 配点・しきい値・プリセット倍率・レイド/Anti-Nuke 閾値など）を 1 か所に集約 | なし | 全サービス | **暫定値**。SPEC 第 11 章 #1 の決定後にここだけ直す |
-| `services/guild_settings.py` | ギルド設定（プリセット・ドライラン・ログ CH・管理者/Mod ロール・除外ロール・隔離ロール・数値上書き・一般コマンドの ephemeral 表示） | `guild_settings` | `cogs/setup.py` / `cogs/admin.py` / `cogs/antiraid.py` / `cogs/ui.py` / Web | `get_settings` は未保存なら既定値を返す（書き込まない）。`ephemeral_public_commands`（既定 `False`）。隔離ロールを残したままドライランを OFF にする保存は、`dry_run_disable_authorized`（実行者の管理者確認）が無いと拒否し、書き込みトランザクション内の最新状態で隔離ロールを再検証する |
+| `services/guild_settings.py` | ギルド設定（プリセット・ドライラン・ログ CH・管理者/Mod ロール・除外ロール・隔離ロール・数値上書き・一般コマンドの ephemeral 表示・不正 Bot/Webhook 監視） | `guild_settings` | `cogs/setup.py` / `cogs/admin.py` / `cogs/antiraid.py` / `cogs/ui.py` / Web | `get_settings` は未保存なら既定値を返す（書き込まない）。`ephemeral_public_commands`（既定 `False`）。隔離ロールを残したままドライランを OFF にする保存は、`dry_run_disable_authorized`（実行者の管理者確認）が無いと拒否し、書き込みトランザクション内の最新状態で隔離ロールを再検証する |
 | `services/ai_moderation.py` | Jev AI（TypeSafe System One）による悪質度の補助判定。本文の正規化・マスク・圧縮、応答の厳格検証、サイクル（毎月 17 日 00:00 UTC）ごとの予算を仮予約→実精算、ギルド別レート制限・同時実行上限・サーキットブレーカー・短期キャッシュ | `ai_usage_cycles` / `ai_reservations` / `ai_detections` | `cogs/antiraid.py`（`on_message`）/ `cogs/admin.py`（`/ai`）/ `web/` | API キー未設定・ギルド未 opt-in なら何もしない。仮予約は条件付き UPDATE で二重精算を防ぎ、起動時に未精算を回収。処罰の実行可否は Cog 側の独立ルール（AI 単独の Kick/BAN なし） |
 | `services/logging.py` | 詳細監査ログの設定（ギルド単位の opt-in 既定 OFF・送信先・除外チャンネル・本文記録・保持日数）と、イベントの保存・保持期限のクリーンアップ。監査ログの実行者特定は厳密一致のみ | `audit_log_config` / `audit_log_events` | `cogs/logging.py` / `cogs/levels.py`（報酬スキップの記録） / Web（予定） | 保存可否・本文の扱い・保持日数は書き込みトランザクション内の最新設定で判断。本文は `record_content` が ON のときだけ保存。記録時に同じトランザクションで期限切れを削除 |
 | `services/levels.py` | レベル・XP の設定（opt-in 既定 OFF・クールダウン・除外 CH・通知・XP 範囲）、XP とレベルの計算、加算バッファと一括フラッシュ、ランキング、報酬ロール | `level_config` / `level_users` / `level_rewards` | `cogs/levels.py` / Web（予定） | Discord 非依存。メッセージごとにコミットせず `XPBuffer` に溜め、フラッシュ時はトランザクション内の最新設定で OFF のギルドを除外。失敗時はバッファへ戻す |
+| `services/bot_guard.py` | 不正な Bot 追加の許可判定（オーナー・管理者・管理者/Mod ロール・除外ロール）と、外部 Bot・Webhook 投稿の強いシグナル（招待・`@everyone`・大量メンション）抽出、Webhook 自動削除の条件、剥離してよい危険権限ロールの判定（純粋関数）、Bot 追加・Webhook 違反の履歴 | `bot_guard_events` | `cogs/antiraid.py` / Web（予定） | Discord 非依存。実行者が特定できない場合は許可しない（fail-closed）。**Bot 本体は実行者を特定できなくても止め、実行者への処罰だけを特定できたときに限定する**。履歴で再追加・繰り返し違反を数える |
 | `services/sticky.py` | スティッキーメッセージ（チャンネル下部に残る固定メッセージ）の設定（opt-in 既定 OFF・デバウンス・再投稿間隔の下限）、チャンネルごとの登録・削除・一時停止、再投稿の判定（最新メッセージが自分か・間隔の残り）、投稿 ID の compare-and-set | `sticky_config` / `sticky_messages` | `cogs/sticky.py` / Web（予定） | Discord 非依存。送信・削除は Cog 側。`record_post()` は読んだ時点の `last_message_id` が一致したときだけ記録する（`expected_created_at` を渡したときは登録の世代 `created_at` も照合。Cog は毎回渡す）。世代が違う場合は作り直された登録なので記録せず、呼び出し側が自分が貼った 1 件を取り消す。`remove_sticky()` も `expected_created_at` を渡したときだけ世代を照合する（Cog は確認画面の世代を渡す）。`set_paused()` は自動停止の理由（`paused_reason`）を残し、再開で消す |
 | `services/heat.py` | Heat の加算・減衰・段階決定・プリセットしきい値 | `heat_state` | `cogs/antiraid.py` / Web | `Stage`（`none`〜`ban`） |
 | `services/antispam.py` | メッセージ 1 件のスパムシグナル（招待・リンク・メンション・絵文字・連投・類似文）— 純粋関数 | なし | `cogs/antiraid.py` / Web | Discord 非依存 |
@@ -72,7 +73,7 @@
 | `services/tools.py` | サイコロ・候補選択・コイントス・Embed 内容の検証 — 純粋関数 | なし | `cogs/tools.py` / Web | Discord 非依存 |
 | `services/info.py` | DB 応答時間・処罰件数の集計・稼働時間の表示 | `punishments`（読取） | `cogs/info.py` / Web | `/ping` `/userinfo` 用 |
 
-## テーブル対応（スキーマ v16・36 テーブル）
+## テーブル対応（スキーマ v17・37 テーブル）
 
 | テーブル | 所有サービス | 用途 |
 | --- | --- | --- |
@@ -88,6 +89,7 @@
 | `level_users` | `services/levels.py` | 利用者ごとの累計 XP・レベル・メッセージ数（ギルド＋ユーザーが主キー） |
 | `level_rewards` | `services/levels.py` | レベルに紐づく報酬ロール（ギルド＋レベルが主キー） |
 | `level_pending_rewards` | `services/levels.py` | 付与待ちの報酬ロール（ギルド＋ユーザー＋レベル。付与・断念で削除、試行回数を持つ） |
+| `bot_guard_events` | `services/bot_guard.py` | 不正な Bot 追加・外部 Bot/Webhook の違反履歴（種別・実行者・対象 ID・チャンネル・メッセージ・ドライラン・作成時刻）。メッセージ ID はギルド内で一意（同じ投稿・編集を二重に数えない） |
 | `sticky_config` | `services/sticky.py` | ギルドごとのスティッキー設定（ON/OFF・デバウンス・再投稿間隔の下限・最終変更者） |
 | `sticky_messages` | `services/sticky.py` | チャンネルごとの固定メッセージ（本文・一時停止と理由 `paused_reason`・送信中の印 `pending_since` と送信した本文 `pending_content`・貼ってあるメッセージ ID・投稿回数・作成/更新者） |
 | `punishments` | `services/moderation.py` | 警告・処罰履歴（`message_id` で確認メッセージと紐づけ） |
@@ -132,7 +134,7 @@
 | `await close()` | 接続を閉じる |
 | `conn` | `aiosqlite.Connection`（未接続なら例外） |
 | `connected` | 接続済みかどうか |
-| `await schema_version()` | 現在のスキーマバージョン（v16） |
+| `await schema_version()` | 現在のスキーマバージョン（v17） |
 | `await pragma(name)` | PRAGMA の値を文字列で取得 |
 | `await backup_to(path)` | WAL 中の DB を 1 ファイルへ複製 |
 | `transaction()` | 接続単位で排他した書き込みトランザクション。`async with db.transaction() as conn:` で `BEGIN IMMEDIATE` 〜 `commit()` / `rollback()` を 1 本のロックで直列化する（内部で `commit()` するサービス関数の書き込みは巻き戻せない点に注意） |
@@ -221,6 +223,32 @@
 
 - 公開定数: `MAX_LEVEL=1000` / `MIN_COOLDOWN_SECONDS=5` / `MAX_COOLDOWN_SECONDS=3600` / `DEFAULT_COOLDOWN_SECONDS=60` / `DEFAULT_XP_MIN=15` / `DEFAULT_XP_MAX=25` / `MAX_EXCLUDED_CHANNELS=50` / `FLUSH_INTERVAL_SECONDS=20` / `LEADERBOARD_PAGE_SIZE=10` / `MAX_XP_AMOUNT=1,000,000`（管理者入力の上限） / `MAX_STORED_XP=1,000,000,000`（累計の保存上限） / `MAX_REWARD_ATTEMPTS=5`（報酬付与の再試行上限）。
 - `discord` を import しない。報酬ロールの付与可否は `services/role_validation.reward_role_problem()` にサーバーのスナップショット（辞書）を渡して判定する。
+
+## services/bot_guard.py — 不正 Bot 追加・外部 Bot/Webhook 監視
+
+- **機能概要**: 不正な Bot 追加の許可判定、外部 Bot・Webhook 投稿から削除対象の強いシグナルを抽出、Webhook 本体の自動削除条件、実行者から剥離してよい危険権限ロールの判定（純粋関数）と、Bot 追加・Webhook 違反の履歴。
+- **利用元**: `cogs/antiraid.py` / Web（予定）。
+- **扱うテーブル**: `bot_guard_events`。
+- **既定**: ギルド設定はすべて OFF・許可リストは空（`guild_settings`。`services/guild_settings.py`）。
+
+### 公開関数
+
+| 関数 | 説明 | 主な引数 / 戻り値 |
+| --- | --- | --- |
+| `strong_signals(content, *, mention_count, everyone, own_invite_codes)` | 招待リンク・`@everyone`/`@here`・大量メンションだけを `GuardSignal` として返す（リンク・連投・絵文字では反応しない）— 純粋関数 | → `list[GuardSignal]` |
+| `signal_rule(signals)` | 検知項目を `invite+everyone` のようなルール名にする — 純粋関数 | → `str` |
+| `is_trusted_actor(*, actor_id, guild_owner_id, has_manage_guild, has_administrator, role_ids, admin_role_ids, exempt_role_ids)` | Bot を追加した実行者を正規とみなせるか。実行者不明（`actor_id is None`）は常に `False` — 純粋関数 | → `bool` |
+| `role_is_below_target(*, position, role_id, other_position, other_role_id)` | Discord の並び順で下位か（position、同じなら **ID が大きいほど下位**）— 純粋関数 | → `bool` |
+| `dangerous_role_ids_to_strip(roles, *, bot_position, bot_role_id)` | 剥離してよい危険権限ロールの ID。`@everyone`・`managed`・保護ロール（管理者/除外）・Bot 以上・危険権限なしは対象外 — 純粋関数 | → `list[int]` |
+| `should_delete_webhook(*, allowed, hits, auto_delete_enabled, dry_run)` | Webhook 本体を削除するか（許可外・2 回以上の違反・ON・本番の 4 条件） — 純粋関数 | → `bool` |
+| `record_event(db, *, guild_id, kind, target_id, actor_id, channel_id, message_id, detail, dry_run)` | Bot 追加・Webhook 違反を 1 件記録 | → `int`（イベント ID） |
+| `count_events(db, *, guild_id, kind, target_id, window_hours)` | 直近の同じ対象の違反件数（ドライランの記録は数えない。再追加・繰り返し判定） | → `int` |
+| `record_violation(db, *, guild_id, kind, target_id, actor_id, channel_id, message_id, window_hours)` | 違反の記録と件数確認を 1 トランザクションで行う。同じメッセージ（`guild_id` + `message_id`）は一意なので二重計上しない | → `tuple[event_id, hits, recorded]` |
+| `has_message_event(db, *, guild_id, message_id)` | このメッセージが記録済みか（ドライランの予定表示用） | → `bool` |
+| `set_event_detail(db, event_id, detail)` | 記録した違反の実際の処置（結果）を後から書く | → `None` |
+
+- 公開定数: `STRONG_SIGNAL_KINDS` / `WEBHOOK_REPEAT_THRESHOLD=2` / `KIND_BOT_ADD` / `KIND_WEBHOOK` / `KIND_BOT_MESSAGE`。
+- `discord` を import しない。キック・BAN・タイムアウト・ロール剥離・投稿/Webhook の削除は `cogs/antiraid.py` の責務。
 
 ## services/heat.py — Heat 計算
 
