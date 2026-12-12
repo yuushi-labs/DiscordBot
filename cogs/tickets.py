@@ -160,15 +160,15 @@ def _can_manage_tickets(member: discord.abc.User | discord.Member | None) -> boo
     return bool(member.guild_permissions.administrator or member.guild_permissions.manage_channels)
 
 
-async def _fetch_category(guild: discord.Guild, category_id: int) -> discord.abc.GuildChannel | None:
-    """カテゴリをキャッシュから、無ければ REST で取得する。"""
+async def _fetch_category(guild: discord.Guild, category_id: int) -> discord.CategoryChannel | None:
+    """カテゴリをキャッシュから、無ければ REST で取得する（他の種別は `None`）。"""
     channel = guild.get_channel(int(category_id))
-    if channel is not None:
-        return channel
-    try:
-        return await guild.fetch_channel(int(category_id))
-    except (discord.NotFound, discord.Forbidden, discord.HTTPException):
-        return None
+    if channel is None:
+        try:
+            channel = await guild.fetch_channel(int(category_id))
+        except (discord.NotFound, discord.Forbidden, discord.HTTPException):
+            return None
+    return channel if isinstance(channel, discord.CategoryChannel) else None
 
 
 async def _text_channel(guild: discord.Guild, channel_id: int | None) -> discord.TextChannel | None:
@@ -185,7 +185,11 @@ async def _text_channel(guild: discord.Guild, channel_id: int | None) -> discord
 
 
 async def _panel_view_problem(
-    guild: discord.Guild, panel: ticket_service.TicketPanel, member: discord.abc.User | discord.Member | None
+    guild: discord.Guild,
+    panel: ticket_service.TicketPanel,
+    member: discord.abc.User | discord.Member | None,
+    *,
+    fetch: bool = True,
 ) -> str | None:
     """パネルの元チャンネルを見られるか（見られない理由を返す）。
 
@@ -194,6 +198,9 @@ async def _panel_view_problem(
     """
     channel = guild.get_channel(panel.channel_id)
     if channel is None:
+        if not fetch:
+            # オートコンプリートは REST を呼ばない（50 件分の取得でレート制限を消費しない）。
+            return f"`{panel.channel_id}` のチャンネルがキャッシュにありません。"
         # キャッシュに無いだけかもしれない。取り直して、本当に無いときだけ「削除」として扱う。
         channel = await _text_channel(guild, panel.channel_id)
         if channel is None:
@@ -1133,7 +1140,7 @@ async def panel_autocomplete(interaction: discord.Interaction, current: str) -> 
     choices: list[app_commands.Choice[str]] = []
     for panel in panels:
         # 見られない（チャンネルが無い・テキストではない・閲覧権限が無い）パネルは候補に出さない。
-        if await _panel_view_problem(guild, panel, interaction.user) is not None:
+        if await _panel_view_problem(guild, panel, interaction.user, fetch=False) is not None:
             continue
         channel = guild.get_channel(panel.channel_id)
         # チャンネルが消えたパネルも整理できるよう候補には出すが、そうと分かる表示にする。
@@ -1160,12 +1167,11 @@ class Tickets(commands.Cog):
     async def _panel_lock(self, message_id: int) -> AsyncIterator[None]:
         """パネル（メッセージ ID）単位で保存と再描画を直列化する。"""
         key = int(message_id)
-        lock = self._panel_locks.get(key)
-        if lock is None:
-            lock = asyncio.Lock()
-            self._panel_locks[key] = lock
-            self._panel_lock_users[key] = 0
-        self._panel_lock_users[key] += 1
+        # `setdefault` は 1 回の呼び出しで取得と作成を行う。ここから `async with` までに
+        # `await` が無いため、同じイベントループ上で別のタスクが割り込んで別のロックを
+        # 作ることはない（取得と作成が分かれていない）。
+        lock = self._panel_locks.setdefault(key, asyncio.Lock())
+        self._panel_lock_users[key] = self._panel_lock_users.get(key, 0) + 1
         try:
             async with lock:
                 yield
@@ -1567,9 +1573,7 @@ class Tickets(commands.Cog):
             if problem:
                 await _respond_panel(interaction, error_embed("設置できません", problem), view=view)
                 return
-            if category_id is not None and not isinstance(
-                guild.get_channel(category_id) or await _fetch_category(guild, category_id), discord.CategoryChannel
-            ):
+            if category_id is not None and await _fetch_category(guild, category_id) is None:
                 await _respond_panel(
                     interaction,
                     error_embed("設置できません", "カテゴリが見つかりません。"),
@@ -1748,14 +1752,9 @@ class Tickets(commands.Cog):
 
     async def _refresh_panel_message(self, guild: discord.Guild, panel: ticket_service.TicketPanel) -> bool:
         """保存済みパネルのメッセージ（Embed）を最新の内容に更新する。"""
-        channel = guild.get_channel(panel.channel_id)
+        channel = await _text_channel(guild, panel.channel_id)
         if channel is None:
-            try:
-                channel = await guild.fetch_channel(panel.channel_id)
-            except (discord.NotFound, discord.Forbidden, discord.HTTPException):
-                logger.warning("パネルのチャンネルを取得できませんでした: %s", panel.channel_id)
-                return False
-        if not isinstance(channel, discord.TextChannel):
+            logger.warning("パネルのチャンネルを取得できませんでした: %s", panel.channel_id)
             return False
         try:
             message = channel.get_partial_message(panel.message_id)
