@@ -355,6 +355,11 @@ def sync_env_at_startup() -> None:
         logger.warning("`.env` の自動補完に失敗しました: %s", result.summary)
     elif result.skipped:
         logger.warning("`.env` の自動補完: %s", result.summary)
+    if result.malformed_keys:
+        logger.warning(
+            "`.env.example` の値が正しく閉じていないため追加しなかった項目（値は表示しません）: %s",
+            ", ".join(result.malformed_keys),
+        )
 
 
 async def main() -> None:

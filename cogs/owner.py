@@ -49,15 +49,26 @@ def _env_sync_field(embed: discord.Embed, result: update_service.EnvSyncResult, 
         # `.env` が無いときの作成案内など（何も追加しなかったが伝えるべきこと）。
         field(embed, "`.env` の自動補完", result.summary, inline=False)
         return
-    if not result.added_keys:
-        return
-    keys = [f"`{name}`" for name in result.added_keys[:20]]
-    if len(result.added_keys) > 20:
-        keys.append(f"ほか {len(result.added_keys) - 20} 項目")
-    body = "既存の値は変更せず、不足していた項目だけを追加しました。\n" + "\n".join(keys)
-    if note:
-        body += f"\n{note}"
-    field(embed, "追加した .env 項目", body, inline=False)
+    if result.added_keys:
+        keys = [f"`{name}`" for name in result.added_keys[:20]]
+        if len(result.added_keys) > 20:
+            keys.append(f"ほか {len(result.added_keys) - 20} 項目")
+        body = "既存の値は変更せず、不足していた項目だけを追加しました。\n" + "\n".join(keys)
+        if note:
+            body += f"\n{note}"
+        field(embed, "追加した .env 項目", body, inline=False)
+    if result.malformed_keys:
+        # 値は出さず、追加できなかったキー名だけを知らせる。
+        names = [f"`{name}`" for name in result.malformed_keys[:20]]
+        if len(result.malformed_keys) > 20:
+            names.append(f"ほか {len(result.malformed_keys) - 20} 項目")
+        field(
+            embed,
+            "`.env` に追加できなかった項目",
+            "`.env.example` の値が正しく閉じていないため、自動追加していません。手で確認してください。\n"
+            + "\n".join(names),
+            inline=False,
+        )
 
 
 class Owner(commands.Cog):

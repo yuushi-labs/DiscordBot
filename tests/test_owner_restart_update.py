@@ -323,6 +323,32 @@ async def test_update_shows_setup_hint_when_env_is_missing(monkeypatch):
     restart.assert_not_awaited()
 
 
+async def test_update_reports_malformed_env_entries(monkeypatch):
+    restart = AsyncMock()
+    cog, _bot = _cog(restart)
+    ctx = _ctx()
+
+    async def fake_pull(*args, **kwargs):
+        return PullResult(ok=True, already_latest=False, summary="更新", changed_files=["cogs/owner.py"])
+
+    monkeypatch.setattr("cogs.owner.update_service.git_pull", fake_pull)
+    monkeypatch.setattr(
+        "cogs.owner.update_service.sync_env_from_example",
+        lambda *args, **kwargs: EnvSyncResult(
+            ok=True, added_keys=["OK_KEY"], malformed_keys=["BROKEN_KEY"], summary="1 件の項目を追加しました"
+        ),
+    )
+    await cog.update_command.callback(cog, ctx)
+
+    embed = ctx.send.await_args.kwargs["embed"]
+    added = next(field for field in embed.fields if "追加した .env 項目" in field.name)
+    malformed = next(field for field in embed.fields if "追加できなかった項目" in field.name)
+    assert "`OK_KEY`" in added.value
+    assert "`BROKEN_KEY`" in malformed.value
+    assert "正しく閉じていない" in malformed.value
+    restart.assert_awaited_once()
+
+
 async def test_update_failure_does_not_touch_env(monkeypatch):
     restart = AsyncMock()
     cog, _bot = _cog(restart)

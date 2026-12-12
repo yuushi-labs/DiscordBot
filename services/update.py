@@ -29,7 +29,8 @@ ENV_EXAMPLE_FILENAME = ".env.example"
 
 # `KEY=` / `export KEY=` のキー部分だけを見る（値の中身は解釈しない）。
 # python-dotenv と同じく、英数字・`_`・`.`・`-` のキーと `'KEY'` のクォートを認める（既存キーの誤検知を防ぐ）。
-_ENV_ASSIGN_RE = re.compile(r"^(?:'(?P<single>[^']*)'|(?P<plain>[A-Za-z0-9_.-]+))\s*=")
+# キーの原文（クォート込み）は書き戻しにも使う（キーの意味を変えないため）。
+_ENV_ASSIGN_RE = re.compile(r"^(?P<key>'[^']*'|\"[^\"]*\"|[A-Za-z0-9_.-]+)\s*=")
 _ENV_EXPORT_RE = re.compile(r"^export\s+")
 
 # `/update` の同時実行で git pull / pip が競合しないよう、プロセス内で直列化する。
@@ -278,7 +279,7 @@ async def _install_requirements(
 
 @dataclass(slots=True)
 class EnvSyncResult:
-    """`.env` の自動補完の結果（値は持たない。画面・ログに出してよいのは追加したキー名だけ）。"""
+    """`.env` の自動補完の結果（値は持たない。画面・ログに出してよいのはキー名だけ）。"""
 
     ok: bool
     added_keys: list[str] = field(default_factory=list)
@@ -286,6 +287,8 @@ class EnvSyncResult:
     detail: str = ""
     # `.env` / `.env.example` が無くて補完できなかった（案内だけを返す）。
     skipped: bool = False
+    # `.env.example` の値が正しく閉じていない等で追加できなかったキー（キー名だけ）。
+    malformed_keys: list[str] = field(default_factory=list)
 
     @property
     def changed(self) -> bool:
@@ -297,20 +300,21 @@ class _EnvEntry:
     """`.env.example` の 1 項目（キー・既定値・説明コメント・複数行クォートの続き）。"""
 
     key: str
+    key_token: str
     value: str
     comments: tuple[str, ...] = ()
     # 直前の項目との間に空行があるか（追記時に `.env.example` のグループ分けを保つ）。
     new_block: bool = False
     # 複数行クォートの 2 行目以降（そのまま写す）。
     extra_lines: list[str] = field(default_factory=list)
-    # クォートが閉じているか。閉じていない項目は `.env` へ写さない。
+    # クォートが正しく閉じているか。閉じていない項目は `.env` へ写さない。
     closed: bool = True
 
 
-def _quote_closed(text: str, quote: str) -> bool:
-    """`text` の中に閉じクォートがあるか（バックスラッシュで escaped されたクォートは数えない）。"""
+def _quote_end(text: str, quote: str) -> int | None:
+    """`text` の中で最初のエスケープされていないクォートの位置（なければ `None`）。"""
     escaped = False
-    for char in text:
+    for index, char in enumerate(text):
         if escaped:
             escaped = False
             continue
@@ -318,22 +322,33 @@ def _quote_closed(text: str, quote: str) -> bool:
             escaped = True
             continue
         if char == quote:
-            return True
-    return False
+            return index
+    return None
 
 
-def _entry_key(match: re.Match[str]) -> str:
-    """`_ENV_ASSIGN_RE` の一致からキー名を取り出す（`'KEY'` のクォートは外す）。"""
-    single = match.group("single")
-    return single if single is not None else match.group("plain")
+def _binding_closed(text: str, quote: str) -> bool:
+    """クォートがこの行で正しく閉じているか（閉じた後は空白かコメントだけ）。"""
+    end = _quote_end(text, quote)
+    if end is None:
+        return False
+    rest = text[end + 1 :].strip()
+    return not rest or rest.startswith("#")
+
+
+def _logical_key(token: str) -> str:
+    """キーの原文から比較用のキー名を作る（python-dotenv と同じく `'KEY'` のクォートは外す）。"""
+    if len(token) >= 2 and token.startswith("'") and token.endswith("'"):
+        return token[1:-1]
+    return token
 
 
 def _parse_env_entries(text: str) -> list[_EnvEntry]:
     """`.env` 形式のテキストから `KEY=VALUE` の一覧を順番どおりに取り出す（値は解釈しない）。
 
     - 空行・`#` コメント・`export KEY=...`・`KEY = value`・`'KEY'=value`（python-dotenv と同じ）を扱う。
-    - 値の中の `=` / `#` / クォート / スペースはそのまま保持する。
+    - 値の中の `=` / `#` / クォート / スペース・タブはそのまま保持する（追記時に原文を写す）。
     - 複数行にまたがるクォート値の続きを、誤ってキーとして拾わない（続きは `extra_lines` に保持）。
+    - クォートの後に別の代入が続くなど正しく閉じていない項目は `closed=False` にし、追記の対象から外す。
     - キーの直前に続くコメント行は、そのキーの説明として覚えておく（追記時に一緒に写す）。
     """
     entries: list[_EnvEntry] = []
@@ -345,16 +360,22 @@ def _parse_env_entries(text: str) -> list[_EnvEntry]:
         # BOM 付きでも先頭のキーを取りこぼさない（判定だけに使い、書き戻しには使わない）。
         text = text[1:]
     for raw_line in text.splitlines():
-        line = raw_line.rstrip()
+        # 右側の空白・タブは値の一部になり得るため落とさない（改行コードだけ外す）。
+        line = raw_line[:-1] if raw_line.endswith("\r") else raw_line
         stripped = line.strip()
         if open_quote is not None:
-            # 複数行クォートの続き。閉じクォートが出たら通常の行に戻る。
+            # 複数行クォートの続き。正しく閉じたら通常の行に戻る。
             if current is not None:
                 current.extra_lines.append(line)
-            if _quote_closed(stripped, open_quote):
-                open_quote = None
-                if current is not None:
+                if _binding_closed(stripped, open_quote):
                     current.closed = True
+                    open_quote = None
+                elif _quote_end(stripped, open_quote) is not None:
+                    # クォートの後に別の代入が続くなど、正しく閉じていない。
+                    current.closed = False
+                    open_quote = None
+            else:
+                open_quote = None
             continue
         if not stripped:
             comments = []
@@ -363,15 +384,18 @@ def _parse_env_entries(text: str) -> list[_EnvEntry]:
         if stripped.startswith("#"):
             comments.append(stripped)
             continue
-        body = _ENV_EXPORT_RE.sub("", stripped, count=1)
+        body = _ENV_EXPORT_RE.sub("", line.lstrip(), count=1)
         match = _ENV_ASSIGN_RE.match(body)
         if match is None:
             comments = []
             continue
-        value = body[match.end() :].strip()
+        token = match.group("key")
+        raw_value = body[match.end() :]
+        value = raw_value.strip()
         entry = _EnvEntry(
-            key=_entry_key(match),
-            value=value,
+            key=_logical_key(token),
+            key_token=token,
+            value=raw_value,
             comments=tuple(comments),
             new_block=pending_blank and bool(entries),
         )
@@ -379,23 +403,28 @@ def _parse_env_entries(text: str) -> list[_EnvEntry]:
         current = entry
         comments = []
         pending_blank = False
-        if value[:1] in {'"', "'"} and not _quote_closed(value[1:], value[0]):
-            open_quote = value[0]
+        if value[:1] in {'"', "'"}:
+            quote = value[0]
+            if _binding_closed(value[1:], quote):
+                continue
+            if _quote_end(value[1:], quote) is None:
+                # 次の行以降に続く（閉じるまで値の一部）。
+                open_quote = quote
             entry.closed = False
     return entries
 
 
 def _missing_entries(example_text: str, env_text: str) -> tuple[list[tuple[_EnvEntry, bool]], list[str]]:
-    """`.env` に無い項目を（項目, 直前に空行を入れるか）で返し、閉じていない値のキーを別に返す。"""
+    """`.env` に無い項目を（項目, 直前に空行を入れるか）で返し、追加できなかったキーを別に返す。"""
     existing = {entry.key for entry in _parse_env_entries(env_text)}
     additions: list[tuple[_EnvEntry, bool]] = []
     seen: set[str] = set()
-    unclosed: list[str] = []
+    malformed: list[str] = []
     pending_break = False
     for entry in _parse_env_entries(example_text):
         if not entry.closed:
             if entry.key not in existing:
-                unclosed.append(entry.key)
+                malformed.append(entry.key)
             continue
         if entry.key in existing or entry.key in seen:
             # 既にある項目が持っていたグループの区切りは、次の追記項目へ引き継ぐ。
@@ -404,7 +433,7 @@ def _missing_entries(example_text: str, env_text: str) -> tuple[list[tuple[_EnvE
         seen.add(entry.key)
         additions.append((entry, pending_break or entry.new_block))
         pending_break = False
-    return additions, unclosed
+    return additions, malformed
 
 
 def _env_with_additions(env_text: str, additions: list[tuple[_EnvEntry, bool]], newline: str) -> str:
@@ -413,7 +442,8 @@ def _env_with_additions(env_text: str, additions: list[tuple[_EnvEntry, bool]], 
     for entry, break_before in additions:
         if blocks and break_before:
             blocks.append("")
-        lines = [*entry.comments, f"{entry.key}={entry.value}", *entry.extra_lines]
+        # キーは原文（`'KEY'` 等のクォート込み）のまま、値も原文のまま写す。
+        lines = [*entry.comments, f"{entry.key_token}={entry.value}", *entry.extra_lines]
         blocks.append(newline.join(lines))
     prefix = env_text
     if prefix and not prefix.endswith("\n"):
@@ -424,15 +454,20 @@ def _env_with_additions(env_text: str, additions: list[tuple[_EnvEntry, bool]], 
     return prefix + newline.join(blocks) + newline
 
 
+def _env_target(env_path: Path) -> Path:
+    """`.env` がシンボリックリンクなら実体を返す（リンクを壊さず、読む先と書く先を揃える）。"""
+    return Path(os.path.realpath(env_path)) if env_path.is_symlink() else env_path
+
+
 def _read_env_bytes(path: Path) -> bytes:
     """`.env` の現在の中身を読む（書き込み直前の変更検知にも使う）。"""
     return path.read_bytes()
 
 
-def _unclosed_detail(unclosed: list[str]) -> str:
-    if not unclosed:
+def _malformed_detail(keys: list[str]) -> str:
+    if not keys:
         return ""
-    return "`.env.example` の値のクォートが閉じていないため追加しなかった項目: " + ", ".join(unclosed)
+    return "`.env.example` の値が正しく閉じていないため追加しなかった項目: " + ", ".join(keys)
 
 
 def _replace_file_atomically(path: Path, content: str) -> None:
@@ -481,14 +516,11 @@ def sync_env_from_example(
             summary=f"`{env_name}` が無いためスキップしました（`cp {example_name} {env_name}` で作成できます）",
             skipped=True,
         )
-    try:
-        # `.env` がシンボリックリンクなら、リンクを壊さず実体を読み書きする（読む先と書く先を揃える）。
-        target = Path(os.path.realpath(env_path)) if env_path.is_symlink() else env_path
-    except OSError as error:
-        return EnvSyncResult(ok=False, summary=f"`{env_name}` の場所を確認できませんでした", detail=str(error))
 
     for _attempt in range(2):
         try:
+            # `.env` のリンク先は毎回解決し直す（読む先と書く先を揃える）。
+            target = _env_target(env_path)
             # 改行コード（CRLF）を変換しないよう、バイトで読んでから UTF-8 で復号する。
             example_text = example_path.read_bytes().decode("utf-8")
             env_bytes = _read_env_bytes(target)
@@ -496,24 +528,24 @@ def sync_env_from_example(
         except (OSError, UnicodeDecodeError) as error:
             return EnvSyncResult(ok=False, summary=f"`{env_name}` を読み込めませんでした", detail=str(error))
 
-        additions, unclosed = _missing_entries(example_text, env_text)
-        detail = _unclosed_detail(unclosed)
+        additions, malformed = _missing_entries(example_text, env_text)
+        detail = _malformed_detail(malformed)
         if not additions:
-            if unclosed:
-                summary = f"追加する項目はありません（閉じていない値の {len(unclosed)} 項目は追加していません）"
+            if malformed:
+                summary = f"追加する項目はありません（閉じていない値の {len(malformed)} 項目は追加していません）"
             else:
                 summary = "追加する項目はありません（既存の設定はそのままです）"
-            return EnvSyncResult(ok=True, summary=summary, detail=detail)
+            return EnvSyncResult(ok=True, summary=summary, detail=detail, malformed_keys=malformed)
 
         # CRLF の `.env` に LF を混ぜない。
         newline = "\r\n" if "\r\n" in env_text else "\n"
         content = _env_with_additions(env_text, additions, newline)
         try:
-            if _read_env_bytes(target) != env_bytes:
-                # 読んだ後に書き換えられた → 最新の中身から作り直す。
+            # 読んだ後にリンク先や中身が変わっていたら、最新の状態から作り直す。
+            if _env_target(env_path) != target or _read_env_bytes(target) != env_bytes:
                 continue
-        except OSError as error:
-            return EnvSyncResult(ok=False, summary=f"`{env_name}` を読み込めませんでした", detail=str(error))
+        except OSError:
+            continue
         try:
             _replace_file_atomically(target, content)
         except OSError as error:
@@ -526,6 +558,7 @@ def sync_env_from_example(
             added_keys=keys,
             summary=f"{len(keys)} 件の項目を追加しました（既存の値は変更していません）",
             detail=detail,
+            malformed_keys=malformed,
         )
 
     return EnvSyncResult(

@@ -250,9 +250,65 @@ def test_unterminated_example_value_is_not_written(tmp_path: Path):
 
     assert result.ok is True
     assert result.added_keys == []
+    assert result.malformed_keys == ["BROKEN"]
     assert "閉じていない" in result.summary
     assert "BROKEN" in result.detail
     assert "BROKEN" not in (tmp_path / ".env").read_text(encoding="utf-8")
+
+
+def test_malformed_template_does_not_override_existing_setting(tmp_path: Path):
+    _env(tmp_path, "WEB_PORT=9000\n")
+    _example(tmp_path, 'BROKEN="abc\nWEB_PORT="8080"\n')
+
+    result = sync_env_from_example(tmp_path)
+
+    assert result.added_keys == []
+    assert result.malformed_keys == ["BROKEN"]
+    assert "BROKEN" not in (tmp_path / ".env").read_text(encoding="utf-8")
+    # 壊れた複数行の続きにある代入を、既存の設定の上書きに使わない。
+    assert dotenv_values(tmp_path / ".env")["WEB_PORT"] == "9000"
+
+
+def test_quoted_key_token_is_written_as_is(tmp_path: Path):
+    _env(tmp_path, "WEB_PORT=9000\n")
+    _example(tmp_path, "'WEB_PORT '=8080\n")
+
+    result = sync_env_from_example(tmp_path)
+
+    assert result.added_keys == ["WEB_PORT "]
+    values = dotenv_values(tmp_path / ".env")
+    assert values["WEB_PORT"] == "9000"  # 既存の設定は変わらない
+    assert values["WEB_PORT "] == "8080"  # 例と同じキーとして読める
+
+
+def test_multiline_whitespace_is_preserved(tmp_path: Path):
+    _env(tmp_path, "DISCORD_TOKEN=x\n")
+    _example(tmp_path, 'MULTI="a \t\nb\t\nc"\nAFTER=1\n')
+
+    sync_env_from_example(tmp_path)
+
+    assert dotenv_values(tmp_path / ".env")["MULTI"] == dotenv_values(tmp_path / ".env.example")["MULTI"]
+
+
+def test_symlink_retargeted_during_sync_keeps_old_file(tmp_path: Path, monkeypatch):
+    first = _write(tmp_path / "first.env", "DISCORD_TOKEN=x\n")
+    second = _write(tmp_path / "second.env", "DISCORD_TOKEN=y\n")
+    (tmp_path / ".env").symlink_to(first)
+    _example(tmp_path, "NEW_KEY=on\n")
+    calls = {"count": 0}
+
+    def racing_target(path: Path) -> Path:
+        calls["count"] += 1
+        # 最初の解決の後で、デプロイが `.env` のリンク先を切り替えたことにする。
+        return second if calls["count"] >= 2 else first
+
+    monkeypatch.setattr(update_module, "_env_target", racing_target)
+
+    result = sync_env_from_example(tmp_path)
+
+    assert result.added_keys == ["NEW_KEY"]
+    assert first.read_text(encoding="utf-8") == "DISCORD_TOKEN=x\n"  # 古い実体は変わらない
+    assert "NEW_KEY=on" in second.read_text(encoding="utf-8")
 
 
 def test_group_boundary_survives_present_first_key(tmp_path: Path):
@@ -432,6 +488,19 @@ def test_startup_helper_logs_setup_hint(monkeypatch, caplog):
     with caplog.at_level(logging.WARNING):
         main_module.sync_env_at_startup()
     assert ".env` が無いためスキップ" in caplog.text
+
+
+def test_startup_helper_logs_malformed_keys(monkeypatch, caplog):
+    monkeypatch.setattr(
+        "main.update_service.sync_env_from_example",
+        lambda *args, **kwargs: EnvSyncResult(
+            ok=True, added_keys=["OK_KEY"], malformed_keys=["BROKEN_KEY"], summary="1 件の項目を追加しました"
+        ),
+    )
+    with caplog.at_level(logging.WARNING):
+        main_module.sync_env_at_startup()
+    assert "OK_KEY" in caplog.text
+    assert "BROKEN_KEY" in caplog.text
 
 
 def test_startup_helper_does_not_raise_on_failure(monkeypatch):
