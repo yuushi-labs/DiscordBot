@@ -3,7 +3,7 @@
 {% block content %}
 <section class="hero">
   <div>
-    <h1>統計・アナリティクス</h1>
+    <h1>統計</h1>
     <p class="lead">検知・処罰・チケット・コマンド利用の流れを、期間を変えて確認できます。</p>
   </div>
   <div class="segmented" role="group" aria-label="集計する期間">
@@ -18,7 +18,10 @@
   <div class="stat"><span class="stat-value">{{ data.detections_released }}</span><span class="stat-label">誤検知解除</span></div>
   <div class="stat"><span class="stat-value">{{ data.tickets.open }}</span><span class="stat-label">対応中チケット</span></div>
   <div class="stat"><span class="stat-value">{{ data.tickets.closed }}</span><span class="stat-label">終了チケット</span></div>
-  <div class="stat"><span class="stat-value">{{ data.commands.totals.success + data.commands.totals.failure }}</span><span class="stat-label">コマンド実行</span></div>
+  <div class="stat">
+    <span class="stat-value">{{ data.commands.totals.success + data.commands.totals.failure }}</span>
+    <span class="stat-label">コマンド実行（成功 {{ data.commands.totals.success }} / 失敗 {{ data.commands.totals.failure }}）</span>
+  </div>
   <div class="stat">
     <span class="stat-value">{{ data.status.latency_ms if data.status.latency_ms is not none else '—' }}</span>
     <span class="stat-label">レイテンシ (ms)</span>
@@ -48,7 +51,7 @@
       <span class="bar-value">{{ ticket_ratio | round(0) | int }}%</span>
     </li>
   </ul>
-  <p class="muted small">検知のうち誤検知として解除した割合が高いほど、検知が厳しすぎる可能性があります（プリセットを「ゆるめ」に）。</p>
+  <p class="muted small">検知のうち誤検知として解除した割合が高いほど、検知が厳しすぎる可能性があります（厳しさ設定を「ゆるめ」に）。</p>
 </section>
 
 <section class="card">
@@ -107,38 +110,36 @@
   </section>
 </div>
 
-<div class="split">
-  <section class="card">
-    <h2>チケット</h2>
-    <p class="big-number">{{ data.tickets.open }} <span class="muted">/ {{ data.tickets.total }} 件対応中</span></p>
-    <p class="muted small">未担当 {{ data.tickets.unclaimed }} 件 ・ 終了 {{ data.tickets.closed }} 件</p>
-    {% if data.tickets.by_staff %}
-    <h3>担当者別</h3>
-    <ul class="plain-list">
-      {% for staff in data.tickets.by_staff %}
-      <li><code>{{ staff.user_id }}</code> — {{ staff.total }} 件</li>
-      {% endfor %}
-    </ul>
-    {% else %}
-    <p class="muted small">まだ担当者が設定されていません。</p>
-    {% endif %}
-  </section>
-
-  <section class="card">
-    <h2>便利機能の利用状況</h2>
-    <div class="mini-grid">
-      <div class="mini"><span class="mini-value">{{ data.usage.polls }}</span><span class="mini-label">投票</span></div>
-      <div class="mini"><span class="mini-value">{{ data.usage.poll_votes }}</span><span class="mini-label">投票数</span></div>
-      <div class="mini"><span class="mini-value">{{ data.usage.giveaways_active }}</span><span class="mini-label">開催中の抽選</span></div>
-      <div class="mini"><span class="mini-value">{{ data.usage.giveaway_entries }}</span><span class="mini-label">抽選参加</span></div>
-      <div class="mini"><span class="mini-value">{{ data.usage.tags }}</span><span class="mini-label">タグ</span></div>
-      <div class="mini"><span class="mini-value">{{ data.usage.reminders_active }}</span><span class="mini-label">有効なリマインダー</span></div>
-    </div>
-  </section>
-</div>
-
 <section class="card">
-  <h2>よく使われるコマンド</h2>
+  <h2>チケット</h2>
+  <p class="big-number">{{ data.tickets.open }} <span class="muted">/ {{ data.tickets.total }} 件対応中</span></p>
+  <p class="muted small">未担当 {{ data.tickets.unclaimed }} 件 ・ 終了 {{ data.tickets.closed }} 件</p>
+  {% if data.tickets.by_staff %}
+  <h3>担当者別</h3>
+  <ul class="plain-list">
+    {% for staff in data.tickets.by_staff %}
+    <li><code>{{ staff.user_id }}</code> — {{ staff.total }} 件</li>
+    {% endfor %}
+  </ul>
+  {% else %}
+  <p class="muted small">まだ担当者が設定されていません。</p>
+  {% endif %}
+</section>
+
+<details class="card">
+  <summary>もっと見る：便利機能の利用状況とよく使われるコマンド</summary>
+
+  <h3>便利機能の利用状況</h3>
+  <div class="mini-grid">
+    <div class="mini"><span class="mini-value">{{ data.usage.polls }}</span><span class="mini-label">投票</span></div>
+    <div class="mini"><span class="mini-value">{{ data.usage.poll_votes }}</span><span class="mini-label">投票数</span></div>
+    <div class="mini"><span class="mini-value">{{ data.usage.giveaways_active }}</span><span class="mini-label">開催中の抽選</span></div>
+    <div class="mini"><span class="mini-value">{{ data.usage.giveaway_entries }}</span><span class="mini-label">抽選参加</span></div>
+    <div class="mini"><span class="mini-value">{{ data.usage.tags }}</span><span class="mini-label">タグ</span></div>
+    <div class="mini"><span class="mini-value">{{ data.usage.reminders_active }}</span><span class="mini-label">有効なリマインダー</span></div>
+  </div>
+
+  <h3>よく使われるコマンド</h3>
   {% if data.commands.top %}
   <table class="table">
     <thead><tr><th>コマンド</th><th>実行</th><th>成功</th><th>失敗</th><th>成功率</th></tr></thead>
@@ -157,5 +158,5 @@
   {% else %}
   <p class="muted">この期間のコマンド実行はありません。</p>
   {% endif %}
-</section>
+</details>
 {% endblock %}

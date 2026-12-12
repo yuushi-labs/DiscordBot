@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import re
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
@@ -239,6 +240,87 @@ def test_analytics_api_reports_detections_tickets_and_commands(seeded):
         assert "日別の検知件数" in page.text
 
 
+def test_overview_counts_match_the_statistics_summary(seeded):
+    """概要用の軽い集計が、統計画面の集計と同じ数字になる（表示を減らしても数は変わらない）。"""
+    from services import analytics as analytics_service
+
+    async def compare():
+        database = Database(seeded)
+        await database.connect()
+        try:
+            counts = await analytics_service.overview_counts(database, GOOD_GUILD, days=7)
+            summary = await analytics_service.summary(database, GOOD_GUILD, days=7)
+            return counts, summary
+        finally:
+            await database.close()
+
+    async def add_future_rows() -> None:
+        database = Database(seeded)
+        await database.connect()
+        try:
+            async with database.transaction() as conn:
+                await conn.execute(
+                    "INSERT INTO detections (guild_id, user_id, rule, heat, action, created_at)"
+                    " VALUES (?, 9, 'future_spam', 3.0, 'delete', date('now', '+1 day'))",
+                    (GOOD_GUILD,),
+                )
+                await conn.execute(
+                    "INSERT INTO punishments (guild_id, user_id, action, reason, created_at)"
+                    " VALUES (?, 9, 'warn', 'future', date('now', '+1 day'))",
+                    (GOOD_GUILD,),
+                )
+        finally:
+            await database.close()
+
+    before = asyncio.run(compare())
+    # 時計のずれなどで「今日より後」の日付が入っても、統計画面と同じく数えない。
+    asyncio.run(add_future_rows())
+    counts, summary = asyncio.run(compare())
+    assert counts["detections"] == summary["detections_total"]
+    assert counts["punishments"] == sum(item["total"] for item in summary["punishments"])
+    assert counts["tickets_open"] == summary["tickets"]["open"]
+    # 未来の行は、どちらの集計でも数も内訳も変わらない。
+    assert counts == before[0]
+    assert summary["rules"] == before[1]["rules"]
+    assert "future_spam" not in {item["rule"] for item in summary["rules"]}
+
+
+def test_ticket_summary_can_skip_the_staff_breakdown(seeded):
+    """担当者別を使わない画面（ログ）は、担当者ごとの集計を走らせずに同じ件数を取れる。"""
+    from services import analytics as analytics_service
+
+    async def compare():
+        database = Database(seeded)
+        await database.connect()
+        try:
+            with_staff = await analytics_service.ticket_summary(database, GOOD_GUILD)
+            without = await analytics_service.ticket_summary(database, GOOD_GUILD, include_staff=False)
+            return with_staff, without
+        finally:
+            await database.close()
+
+    async def add_ticket() -> None:
+        database = Database(seeded)
+        await database.connect()
+        try:
+            async with database.transaction() as conn:
+                await conn.execute(
+                    "INSERT INTO tickets (guild_id, channel_id, user_id, status, created_at, claimed_by)"
+                    " VALUES (?, 9001, 42, 'open', datetime('now'), 7)",
+                    (GOOD_GUILD,),
+                )
+        finally:
+            await database.close()
+
+    asyncio.run(add_ticket())
+    with_staff, without = asyncio.run(compare())
+    # 担当者がいるので、既定（統計画面）は担当者別を返し、省いたときは空になる。
+    assert with_staff["by_staff"] == [{"user_id": 7, "total": 1}]
+    assert without["by_staff"] == []
+    keys = ("open", "closed", "total", "unclaimed")
+    assert {key: with_staff[key] for key in keys} == {key: without[key] for key in keys}
+
+
 def test_release_detection_from_web(seeded):
     app = create_app(settings=web_settings(seeded.parent), oauth_client=FakeOAuth())
     with TestClient(app) as client:
@@ -372,7 +454,7 @@ def test_all_pages_render_after_login(seeded):
         pages = {
             "/": "おかえりなさい",
             "/guilds/100/settings": "管理・荒らし対策の設定",
-            "/guilds/100/welcome": "ライブプレビュー",
+            "/guilds/100/welcome": "プレビュー",
             "/guilds/100/analytics": "日別の検知件数",
             "/guilds/100/logs": "検知ログ",
         }
@@ -437,6 +519,480 @@ def test_settings_html_form_saves_and_unchecks_dry_run(seeded):
         assert fetched["preset"] == "relaxed"
         assert fetched["dry_run"] is False
         assert fetched["admin_role_ids"] == [1, 2]
+
+
+_ROLE_SNAPSHOT = {
+    "ready": True,
+    "guilds": [
+        {
+            "id": GOOD_GUILD,
+            "name": "管理サーバー",
+            "bot_top_role_position": 50,
+            "channels": [{"id": 555, "name": "mod-log", "type": "text"}],
+            "roles": [
+                {
+                    "id": 1,
+                    "name": "モデレーター",
+                    "position": 10,
+                    "permissions": 0,
+                    "managed": False,
+                    "is_default": False,
+                    "channel_overwrites": {},
+                },
+                {
+                    "id": 2,
+                    "name": "準モデレーター",
+                    "position": 5,
+                    "permissions": 0,
+                    "managed": False,
+                    "is_default": False,
+                    "channel_overwrites": {},
+                },
+                {
+                    "id": 77,
+                    "name": "@everyone",
+                    "position": 0,
+                    "permissions": 0,
+                    "managed": False,
+                    "is_default": True,
+                    "channel_overwrites": {},
+                },
+            ],
+        }
+    ],
+    "latency_ms": 5,
+}
+
+
+def test_settings_role_fields_use_multi_select_and_accept_lists(seeded):
+    """ロール一覧が取れるときは複数選択（@everyone は除く）。選択なしの送信で消え、既存の文字列送信も動く。"""
+    bot_bridge.set_snapshot(_ROLE_SNAPSHOT)
+    try:
+        app = create_app(settings=web_settings(seeded.parent), oauth_client=FakeOAuth())
+        with TestClient(app) as client:
+            me = login(client)
+            page = client.get(f"/guilds/{GOOD_GUILD}/settings")
+            assert page.status_code == 200
+            assert 'name="admin_role_ids" multiple' in page.text
+            assert "管理者・モデレーターロール" in page.text
+            # @everyone は複数選択の候補に出さない（選択させない）。
+            start = page.text.index('name="admin_role_ids" multiple')
+            assert 'value="77"' not in page.text[start : page.text.index("</select>", start)]
+            assert 'value="77" selected' not in page.text
+
+            response = client.post(
+                f"/guilds/{GOOD_GUILD}/settings",
+                data={
+                    "csrf": me["csrf"],
+                    "preset": "standard",
+                    "admin_role_ids": ["", "1", "2"],
+                    "exempt_role_ids": [""],
+                },
+                follow_redirects=False,
+            )
+            assert response.status_code == 302
+            assert "saved=1" in response.headers["location"]
+            fetched = client.get(f"/api/guilds/{GOOD_GUILD}/settings").json()
+            assert fetched["admin_role_ids"] == [1, 2]
+            assert fetched["exempt_role_ids"] == []
+    finally:
+        bot_bridge.set_snapshot({"ready": False, "guilds": [], "latency_ms": None})
+
+
+def test_settings_role_order_only_change_is_not_blocked(seeded):
+    """複数選択は一覧順で送られる。保存値と並び順が違うだけなら「変更」とみなさず、権限で止めない。"""
+
+    async def seed() -> None:
+        database = Database(seeded)
+        await database.connect()
+        await guild_settings.update_settings(database, MANAGE_GUILD_ONLY, admin_role_ids=[2, 1])
+        await database.close()
+
+    asyncio.run(seed())
+    bot_bridge.set_snapshot(_ROLE_SNAPSHOT)
+    try:
+        app = create_app(settings=web_settings(seeded.parent), oauth_client=FakeOAuth())
+        with TestClient(app) as client:
+            me = login(client)
+            page = client.get(f"/guilds/{MANAGE_GUILD_ONLY}/settings")
+            assert page.status_code == 200
+            # ブラウザと同じく、表示時点の AI 設定（ai_base_*）と ON のチェックボックスも一緒に送る。
+            ai_base = dict(re.findall(r'name="(ai_base_[^"]+)" value="([^"]*)"', page.text))
+            assert ai_base
+            checked = dict.fromkeys(
+                re.findall(
+                    r'name="(dry_run|ephemeral_public_commands|ai_moderation_enabled|ai_dry_run)" value="1"\s+checked',
+                    page.text,
+                ),
+                "1",
+            )
+            # サーバー管理のみ（MANAGE_GUILD）でも、並び順だけの送信は保存できる。
+            response = client.post(
+                f"/guilds/{MANAGE_GUILD_ONLY}/settings",
+                data={
+                    "csrf": me["csrf"],
+                    "preset": "standard",
+                    "admin_role_ids": ["", "1", "2"],
+                    **ai_base,
+                    **checked,
+                },
+                follow_redirects=False,
+            )
+            assert response.status_code == 302
+            assert "saved=1" in response.headers["location"]
+            # 並び順だけの送信は書き込まない（同時に入った変更を上書きしない）。
+            assert client.get(f"/api/guilds/{MANAGE_GUILD_ONLY}/settings").json()["admin_role_ids"] == [2, 1]
+    finally:
+        bot_bridge.set_snapshot({"ready": False, "guilds": [], "latency_ms": None})
+
+
+def test_settings_keeps_saved_roles_missing_from_the_role_list(seeded):
+    """Bot のロール一覧に無い保存済み ID（削除済み・未取得）も選択状態で表示し、保存で消さない。"""
+
+    async def seed() -> None:
+        database = Database(seeded)
+        await database.connect()
+        await guild_settings.update_settings(database, GOOD_GUILD, admin_role_ids=[42])
+        await database.close()
+
+    asyncio.run(seed())
+    bot_bridge.set_snapshot(_ROLE_SNAPSHOT)
+    try:
+        app = create_app(settings=web_settings(seeded.parent), oauth_client=FakeOAuth())
+        with TestClient(app) as client:
+            login(client)
+            page = client.get(f"/guilds/{GOOD_GUILD}/settings")
+            assert page.status_code == 200
+            assert 'value="42" selected' in page.text
+            assert "一覧にないロール" in page.text
+    finally:
+        bot_bridge.set_snapshot({"ready": False, "guilds": [], "latency_ms": None})
+
+
+def test_settings_invalid_role_id_redirects_instead_of_crashing(seeded):
+    """ID 入力の綴りが違っても 500 にせず、設定画面にエラーを返す。"""
+    bot_bridge.set_snapshot(_ROLE_SNAPSHOT)
+    try:
+        app = create_app(settings=web_settings(seeded.parent), oauth_client=FakeOAuth())
+        with TestClient(app) as client:
+            me = login(client)
+            response = client.post(
+                f"/guilds/{GOOD_GUILD}/settings",
+                data={"csrf": me["csrf"], "preset": "standard", "admin_role_ids": ["", "1"], "exempt_role_ids": "abc"},
+                follow_redirects=False,
+            )
+            assert response.status_code == 302
+            assert "error=" in response.headers["location"]
+    finally:
+        bot_bridge.set_snapshot({"ready": False, "guilds": [], "latency_ms": None})
+
+
+def test_welcome_update_rejects_a_concurrent_auto_role_change(tmp_path):
+    """認可に使った自動付与ロールが書き込みまでに変わっていたら、保存しない（権限昇格を防ぐ）。"""
+    from services import welcome as welcome_service
+
+    async def run() -> None:
+        database = Database(tmp_path / "cas.db")
+        await database.connect()
+        try:
+            await welcome_service.update_settings(database, GOOD_GUILD, auto_role_ids=[1])
+            with pytest.raises(ValueError):
+                await welcome_service.update_settings(database, GOOD_GUILD, enabled=True, expect_auto_role_ids=[])
+            assert (await welcome_service.get_settings(database, GOOD_GUILD)).enabled is False
+            # ロールが同じでも、有効状態が変わっていたら保存しない（止めた自動付与を再開させない）。
+            await welcome_service.update_settings(database, GOOD_GUILD, enabled=True)
+            with pytest.raises(ValueError):
+                await welcome_service.update_settings(
+                    database,
+                    GOOD_GUILD,
+                    enabled=False,
+                    expect_auto_role_ids=[1],
+                    expect_enabled=False,
+                )
+            assert (await welcome_service.get_settings(database, GOOD_GUILD)).enabled is True
+            # 逆方向: 管理者が止めたあとに、止める前の状態で保存しようとしても再開させない。
+            await welcome_service.update_settings(database, GOOD_GUILD, enabled=False)
+            with pytest.raises(ValueError):
+                await welcome_service.update_settings(
+                    database,
+                    GOOD_GUILD,
+                    enabled=True,
+                    expect_auto_role_ids=[1],
+                    expect_enabled=True,
+                )
+            assert (await welcome_service.get_settings(database, GOOD_GUILD)).enabled is False
+            # 変わっていなければ保存できる（ID の順序だけが違う場合も同じ扱い）。
+            await welcome_service.update_settings(
+                database,
+                GOOD_GUILD,
+                enabled=False,
+                expect_auto_role_ids=[1],
+                expect_enabled=False,
+            )
+        finally:
+            await database.close()
+
+    asyncio.run(run())
+
+
+def test_welcome_html_passes_the_authorized_state_to_the_writer(seeded):
+    """画面の保存も、認可に使った有効状態を書き込みへ渡す（古い状態で自動付与を止め直させない）。"""
+    import dataclasses
+
+    from services import welcome as welcome_service
+
+    async def enable() -> None:
+        database = Database(seeded)
+        await database.connect()
+        try:
+            await welcome_service.update_settings(database, GOOD_GUILD, enabled=True)
+        finally:
+            await database.close()
+
+    asyncio.run(enable())
+    real_get = welcome_service.get_settings
+    calls = {"count": 0}
+
+    async def stale_first(database, guild_id):
+        current = await real_get(database, guild_id)
+        calls["count"] += 1
+        if calls["count"] == 1:
+            # ハンドラが見る「認可の基準」だけを古い（無効だった）状態にする。
+            return dataclasses.replace(current, enabled=False)
+        return current
+
+    welcome_service.get_settings = stale_first
+    try:
+        app = create_app(settings=web_settings(seeded.parent), oauth_client=FakeOAuth())
+        with TestClient(app) as client:
+            me = login(client)
+            response = client.post(
+                f"/guilds/{GOOD_GUILD}/welcome",
+                data={
+                    "csrf": me["csrf"],
+                    "enabled": "1",
+                    "embed_color": "#123456",
+                    "embed_title": "ようこそ",
+                    "join_message": "{user} さん、ようこそ！",
+                    "leave_message": "またね",
+                },
+                follow_redirects=False,
+            )
+        assert response.status_code == 302
+        assert "error=" in response.headers["location"]
+        stored = asyncio.run(real_state(seeded))
+        assert stored.enabled is True  # 古い状態の保存で上書きされない
+    finally:
+        welcome_service.get_settings = real_get
+
+
+async def real_state(seeded):
+    from services import welcome as welcome_service
+
+    database = Database(seeded)
+    await database.connect()
+    try:
+        return await welcome_service.get_settings(database, GOOD_GUILD)
+    finally:
+        await database.close()
+
+
+def test_welcome_update_accepts_a_reordered_expectation(tmp_path):
+    """期待値のロール ID は順序を無視して比べる（並び順の違いで保存を止めない）。"""
+    from services import welcome as welcome_service
+
+    async def run() -> None:
+        database = Database(tmp_path / "order.db")
+        await database.connect()
+        try:
+            await welcome_service.update_settings(database, GOOD_GUILD, auto_role_ids=[1, 2])
+            await welcome_service.update_settings(
+                database,
+                GOOD_GUILD,
+                enabled=True,
+                expect_auto_role_ids=[2, 1],
+            )
+            assert (await welcome_service.get_settings(database, GOOD_GUILD)).enabled is True
+        finally:
+            await database.close()
+
+    asyncio.run(run())
+
+
+def test_api_settings_accepts_a_reorder_only_role_change(seeded):
+    """JSON API も、ID の集合が同じ（順序だけ違う）ならロール変更として扱わない。"""
+
+    async def seed() -> None:
+        database = Database(seeded)
+        await database.connect()
+        await guild_settings.update_settings(database, MANAGE_GUILD_ONLY, admin_role_ids=[2, 1])
+        await database.close()
+
+    asyncio.run(seed())
+    bot_bridge.set_snapshot(_ROLE_SNAPSHOT)
+    try:
+        app = create_app(settings=web_settings(seeded.parent), oauth_client=FakeOAuth())
+        with TestClient(app) as client:
+            me = login(client)
+            response = client.put(
+                f"/api/guilds/{MANAGE_GUILD_ONLY}/settings",
+                json={"csrf": me["csrf"], "admin_role_ids": [1, 2]},
+            )
+            assert response.status_code == 200
+            # 並び順だけの指定は書き込まない。
+            assert client.get(f"/api/guilds/{MANAGE_GUILD_ONLY}/settings").json()["admin_role_ids"] == [2, 1]
+    finally:
+        bot_bridge.set_snapshot({"ready": False, "guilds": [], "latency_ms": None})
+
+
+def test_settings_keeps_a_saved_default_role_as_a_legacy_option(seeded):
+    """既定ロール（@everyone）は新しくは選べないが、保存済みなら消さずに選択状態で出す。"""
+
+    async def seed() -> None:
+        database = Database(seeded)
+        await database.connect()
+        await guild_settings.update_settings(database, GOOD_GUILD, exempt_role_ids=[77])
+        await database.close()
+
+    asyncio.run(seed())
+    bot_bridge.set_snapshot(_ROLE_SNAPSHOT)
+    try:
+        app = create_app(settings=web_settings(seeded.parent), oauth_client=FakeOAuth())
+        with TestClient(app) as client:
+            login(client)
+            page = client.get(f"/guilds/{GOOD_GUILD}/settings")
+            assert page.status_code == 200
+            # 選択肢としては出さないが、保存済みの値は「保存済み」として残す。
+            assert 'value="77" selected' in page.text
+            assert "（ID 77・保存済み）" in page.text
+    finally:
+        bot_bridge.set_snapshot({"ready": False, "guilds": [], "latency_ms": None})
+
+
+def test_settings_role_options_show_ids_to_tell_same_named_roles_apart(seeded):
+    """同名のロールがあっても、ID 付きで表示して選び間違えないようにする。"""
+
+    async def seed() -> None:
+        database = Database(seeded)
+        await database.connect()
+        await guild_settings.update_settings(database, GOOD_GUILD, admin_role_ids=[5])
+        await database.close()
+
+    asyncio.run(seed())
+    snapshot = {
+        "ready": True,
+        "guilds": [
+            {
+                "id": GOOD_GUILD,
+                "name": "管理サーバー",
+                "bot_top_role_position": 50,
+                "channels": [],
+                "roles": [
+                    {
+                        "id": 5,
+                        "name": "モデレーター",
+                        "position": 10,
+                        "permissions": 0,
+                        "managed": False,
+                        "is_default": False,
+                        "channel_overwrites": {},
+                    },
+                    {
+                        "id": 6,
+                        "name": "モデレーター",
+                        "position": 9,
+                        "permissions": 0,
+                        "managed": False,
+                        "is_default": False,
+                        "channel_overwrites": {},
+                    },
+                ],
+            }
+        ],
+        "latency_ms": 5,
+    }
+    bot_bridge.set_snapshot(snapshot)
+    try:
+        app = create_app(settings=web_settings(seeded.parent), oauth_client=FakeOAuth())
+        with TestClient(app) as client:
+            login(client)
+            page = client.get(f"/guilds/{GOOD_GUILD}/settings")
+            assert page.status_code == 200
+            assert "モデレーター（ID 5）" in page.text
+            assert "モデレーター（ID 6）" in page.text
+    finally:
+        bot_bridge.set_snapshot({"ready": False, "guilds": [], "latency_ms": None})
+
+
+def test_welcome_auto_role_order_only_change_is_not_blocked(tmp_path):
+    """自動付与ロールも並び順だけの違いは「変更」とみなさない（サーバー管理のみでも保存できる）。"""
+    from services import welcome as welcome_service
+
+    async def seed() -> None:
+        database = Database(tmp_path / "web.db")
+        await database.connect()
+        await guild_settings.update_settings(database, MANAGE_GUILD_ONLY, log_channel_id=555)
+        await welcome_service.update_settings(database, MANAGE_GUILD_ONLY, auto_role_ids=[2, 1], enabled=True)
+        await database.close()
+
+    asyncio.run(seed())
+    bot_bridge.set_snapshot(_ROLE_SNAPSHOT)
+    try:
+        app = create_app(settings=web_settings(tmp_path), oauth_client=FakeOAuth())
+        with TestClient(app) as client:
+            me = login(client)
+            response = client.post(
+                f"/guilds/{MANAGE_GUILD_ONLY}/welcome",
+                data={
+                    "csrf": me["csrf"],
+                    "auto_role_ids": ["", "1", "2"],
+                    "enabled": "1",
+                    "embed_color": "#123456",
+                    "embed_title": "ようこそ",
+                    "join_message": "{user} さん、ようこそ！",
+                    "leave_message": "またね",
+                },
+                follow_redirects=False,
+            )
+            assert response.status_code == 302
+            assert "saved=1" in response.headers["location"]
+            # 並び順だけの送信は書き込まない。
+            assert client.get(f"/api/guilds/{MANAGE_GUILD_ONLY}/welcome").json()["auto_role_ids"] == [2, 1]
+    finally:
+        bot_bridge.set_snapshot({"ready": False, "guilds": [], "latency_ms": None})
+
+
+def test_welcome_auto_roles_use_multi_select_and_accept_lists(seeded):
+    """ウェルカムの自動付与ロールも、ロール一覧があるときは複数選択で送れる。"""
+    bot_bridge.set_snapshot(_ROLE_SNAPSHOT)
+    try:
+        app = create_app(settings=web_settings(seeded.parent), oauth_client=FakeOAuth())
+        with TestClient(app) as client:
+            me = login(client)
+            page = client.get(f"/guilds/{GOOD_GUILD}/welcome")
+            assert page.status_code == 200
+            assert 'name="auto_role_ids" multiple' in page.text
+            assert "カードの色" in page.text
+            assert "カードのタイトル" in page.text
+            assert "プレビュー" in page.text
+            response = client.post(
+                f"/guilds/{GOOD_GUILD}/welcome",
+                data={
+                    "csrf": me["csrf"],
+                    "auto_role_ids": ["", "1"],
+                    "enabled": "1",
+                    "embed_color": "#123456",
+                    "embed_title": "ようこそ",
+                    "join_message": "{user} さん、ようこそ！",
+                    "leave_message": "またね",
+                },
+                follow_redirects=False,
+            )
+            assert response.status_code == 302
+            assert "saved=1" in response.headers["location"]
+            assert client.get(f"/api/guilds/{GOOD_GUILD}/welcome").json()["auto_role_ids"] == [1]
+    finally:
+        bot_bridge.set_snapshot({"ready": False, "guilds": [], "latency_ms": None})
 
 
 async def test_run_bot_and_web_starts_both(monkeypatch):
@@ -917,7 +1473,7 @@ def test_settings_page_explains_terms_and_marks_unsaved_changes(seeded):
         login(client)
         page = client.get(f"/guilds/{GOOD_GUILD}/settings")
     assert "用語の説明" in page.text
-    assert "Heat（ヒート）" in page.text
+    assert "危険度スコア（Heat）" in page.text
     assert "data-dirty-indicator" in page.text
     assert "data-dirty-form" in page.text
 
