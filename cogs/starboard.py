@@ -653,6 +653,49 @@ class Starboard(commands.Cog):
             posted.id,
             star_count,
         )
+        # リロード前の送信が遅れて届いていた場合などに、同じ元メッセージの転載が 2 つ残らないよう、
+        # 記録した 1 件以外の重複を片付ける（記録は残さない）。
+        await self._remove_duplicate_posts(board, message, keep_id=posted.id)
+
+    async def _remove_duplicate_posts(self, board: Any, message: Any, *, keep_id: int) -> None:
+        """転載先に残った、同じ元メッセージの重複投稿を消す（記録した 1 件は残す）。"""
+        jump_url = str(getattr(message, "jump_url", "") or "")
+        if not jump_url or not isinstance(board, discord.TextChannel):
+            return
+        bot_id = getattr(self.bot.user, "id", None)
+        duplicates: list[Any] = []
+        try:
+            async for posted in board.history(limit=RECONCILE_HISTORY_LIMIT):
+                if getattr(posted, "id", None) == keep_id:
+                    continue
+                if getattr(getattr(posted, "author", None), "id", None) != bot_id:
+                    continue
+                for embed in getattr(posted, "embeds", None) or []:
+                    if str(getattr(embed, "url", "") or "") == jump_url:
+                        duplicates.append(posted)
+                        break
+        except (discord.Forbidden, discord.HTTPException):
+            logger.warning(
+                "スターボードの重複確認に失敗しました（手動で確認してください） board=%s message=%s",
+                getattr(board, "id", None),
+                getattr(message, "id", None),
+            )
+            return
+        for duplicate in duplicates:
+            try:
+                await duplicate.delete()
+                logger.info(
+                    "スターボードの重複した転載を削除しました guild=%s message=%s board=%s",
+                    getattr(getattr(message, "guild", None), "id", None),
+                    getattr(message, "id", None),
+                    duplicate.id,
+                )
+            except (discord.Forbidden, discord.HTTPException):
+                logger.warning(
+                    "スターボードの重複した転載を削除できませんでした（手動で確認してください） board=%s message=%s",
+                    getattr(board, "id", None),
+                    getattr(message, "id", None),
+                )
 
     async def _state_problem(
         self,

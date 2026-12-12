@@ -1612,3 +1612,30 @@ async def test_duplicate_post_is_deleted_when_another_post_is_recorded(bot, db, 
         await cog.on_raw_reaction_add(_payload())
     assert len(board.sent) == 1
     assert board.deleted, "重複した投稿が消されていません"
+
+
+async def test_duplicate_reposts_left_by_a_reload_are_removed(bot, db) -> None:
+    """リロード前の送信が遅れて届いても、同じ元メッセージの重複は 1 件に片付ける。"""
+    cog = bot.get_cog("Starboard")
+    await _configured(db, threshold=1)
+    message = _fake_message(reactions=[_FakeReaction("⭐", [SimpleNamespace(id=7, bot=False)])])
+    channel = _FakeTextChannel(CHANNEL, guild=SimpleNamespace(id=GUILD), message=message)
+
+    async def old_delete() -> None:
+        board.deleted.append(555)
+
+    old_post = SimpleNamespace(
+        id=555,
+        author=SimpleNamespace(id=BOT_ID),
+        embeds=[SimpleNamespace(url=message.jump_url)],
+        delete=old_delete,
+    )
+    board = _FakeTextChannel(BOARD, guild=SimpleNamespace(id=GUILD), name="starboard", history=[old_post])
+    guild = _fake_guild(channel=channel, board=board, members={7: SimpleNamespace(id=7, bot=False)})
+    with _patched_bot(cog, guild):
+        await cog.on_raw_reaction_add(_payload())
+    assert len(board.sent) == 1
+    assert 555 in board.deleted
+    entry = await starboard_service.get_entry(db, GUILD, 500)
+    assert entry is not None and entry.posted is True
+    assert entry.board_message_id != 555
