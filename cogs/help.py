@@ -2,10 +2,16 @@
 
 Button（前へ / 次へ / 目次）と Select（ジャンル直接選択）でページを切り替える。
 表示内容はロード中のハイブリッドコマンドから毎回組み立てるので、Cog を増やしても自動で追従する。
+
+- ジャンル内はコマンド件数と Embed の文字数の両方で動的にページ分割する（25 フィールド / 6000 文字対策）。
+- スラッシュに同期されない `fallback` なしの `HybridGroup` 親は一覧・検索・件数から除外する。
+- 実行者に権限がない管理者・オーナー向けコマンドは、目次・ジャンル・検索から隠す。
 """
 
 from __future__ import annotations
 
+import logging
+import re
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
@@ -13,12 +19,38 @@ import discord
 from discord import app_commands
 from discord.ext import commands
 
-from cogs.ui import _clip, info_embed, personal_reply
+from cogs.ui import _clip, error_embed, info_embed, personal_reply
+from services.guild_settings import get_settings
 
 if TYPE_CHECKING:
     from main import DiscordBot
 
+logger = logging.getLogger(__name__)
+
 PREFIX = ".!"
+
+# Discord の Embed 上限（実際の上限は 25 フィールド / 6000 文字。安全側の値で止める）。
+MAX_EMBED_FIELDS = 25
+MAX_FIELD_NAME = 256
+MAX_FIELD_VALUE = 1024
+MAX_EMBED_TOTAL = 5800
+# 1 ページのフィールド（名前＋値）で使う文字数の目安。超えたら次のページへ送る。
+PAGE_FIELD_BUDGET = 4800
+# 1 ページに並べるコマンド数の上限（文字数が少なくても詰め込みすぎない）。
+MAX_COMMANDS_PER_PAGE = 7
+
+# 管理者向けコマンドの表示判定に使う Discord 権限。
+# 除外（exempt）ロールは「荒らし対策の処罰対象外」という意味だけなので含めない。
+ADMIN_PERMISSIONS: tuple[str, ...] = (
+    "administrator",
+    "manage_guild",
+    "manage_messages",
+    "moderate_members",
+    "kick_members",
+    "ban_members",
+    "manage_roles",
+    "manage_channels",
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -113,6 +145,34 @@ GENRES: tuple[Genre, ...] = (
 GENRE_BY_KEY = {genre.key: genre for genre in GENRES}
 GENRE_BY_COG = {cog_name: genre for genre in GENRES for cog_name in genre.cog_names}
 
+_PAGE_SUFFIX_RE = re.compile(r"\((\d+)\s*/\s*(\d+)\)")
+
+
+@dataclass(frozen=True, slots=True)
+class Viewer:
+    """ヘルプを見ている人の権限（表示するコマンドの絞り込みにだけ使う）。
+
+    コマンド自体の権限チェックは各コマンド側に残す。ここは UX 上の表示整理。
+    """
+
+    is_bot_owner: bool = False
+    is_guild_owner: bool = False
+    is_admin: bool = False
+
+    @property
+    def sees_admin_commands(self) -> bool:
+        """管理者向け（🛡️）コマンドを見てよいか。"""
+        return self.is_bot_owner or self.is_guild_owner or self.is_admin
+
+
+@dataclass(frozen=True, slots=True)
+class HelpPage:
+    """ページ列の 1 ページ（ジャンルと、そのジャンル内のサブページ番号）。"""
+
+    genre_key: str
+    sub_page: int = 1
+    sub_pages: int = 1
+
 
 def genre_for(command: commands.Command) -> Genre:
     """コマンドの Cog 名からジャンルを決める（未分類は「その他」）。"""
@@ -121,6 +181,7 @@ def genre_for(command: commands.Command) -> Genre:
 
 
 def hybrid_commands(bot: DiscordBot) -> list[commands.Command]:
+    """ロード中のハイブリッドコマンド（グループ親も含む）。"""
     return [
         command
         for command in bot.walk_commands()
@@ -128,9 +189,31 @@ def hybrid_commands(bot: DiscordBot) -> list[commands.Command]:
     ]
 
 
-def commands_by_genre(bot: DiscordBot) -> dict[str, list[commands.Command]]:
+def is_hidden_group(command: commands.Command) -> bool:
+    """`fallback` のない `HybridGroup` 親か（サブコマンドを持つ場合だけ隠す）。
+
+    これらはスラッシュに同期されず、`/antiraid` のような親は実行できない。
+    一覧に親とサブコマンドの両方を出すと二重表示になるため、実行できる
+    サブコマンドだけを表示する。
+    """
+    return (
+        isinstance(command, commands.HybridGroup)
+        and not command.fallback
+        and any(True for _ in command.walk_commands())
+    )
+
+
+def display_commands(bot: DiscordBot) -> list[commands.Command]:
+    """実際に実行・同期されるコマンド（隠すグループ親を除いたもの）。"""
+    return [command for command in hybrid_commands(bot) if not is_hidden_group(command)]
+
+
+def commands_by_genre(bot: DiscordBot, viewer: Viewer | None = None) -> dict[str, list[commands.Command]]:
+    """ジャンル別のコマンド一覧。`viewer` を渡すと見えないコマンドを除外する。"""
     grouped: dict[str, list[commands.Command]] = {genre.key: [] for genre in GENRES}
-    for command in hybrid_commands(bot):
+    for command in display_commands(bot):
+        if viewer is not None and not command_visible(command, viewer):
+            continue
         grouped[genre_for(command).key].append(command)
     for commands_in_genre in grouped.values():
         commands_in_genre.sort(key=lambda command: command.qualified_name)
@@ -140,13 +223,17 @@ def commands_by_genre(bot: DiscordBot) -> dict[str, list[commands.Command]]:
 def usage_lines(command: commands.Command) -> str:
     """実行できる形（スラッシュ / プレフィックス）の使い方を返す。
 
-    `fallback` のない HybridGroup はスラッシュで直接実行できないため、
-    サブコマンドを列挙する（プレフィックスはグループ本体も実行できる）。
+    `fallback` のある HybridGroup はスラッシュでは `/<group> <fallback>` で実行される。
+    `fallback` のない HybridGroup はスラッシュで直接実行できないため、サブコマンドを列挙する
+    （プレフィックスはグループ本体も実行できる）。
     """
     signature = f" {command.signature}" if command.signature else ""
-    if isinstance(command, commands.HybridGroup) and not command.fallback:
-        subcommands = [f"`/{sub.qualified_name}`" for sub in command.walk_commands()]
-        slash = " / ".join(subcommands) if subcommands else f"`/{command.qualified_name}`"
+    if isinstance(command, commands.HybridGroup):
+        if command.fallback:
+            slash = f"`/{command.qualified_name} {command.fallback}{signature}`"
+        else:
+            subcommands = [f"`/{sub.qualified_name}`" for sub in command.walk_commands()]
+            slash = " / ".join(subcommands) if subcommands else f"`/{command.qualified_name}{signature}`"
         return f"{slash}\n`{PREFIX}{command.qualified_name}{signature}`"
     return f"`/{command.qualified_name}{signature}`\n`{PREFIX}{command.qualified_name}{signature}`"
 
@@ -174,13 +261,169 @@ def permission_badge(command: commands.Command) -> str:
     return "👤 全員"
 
 
-def search_commands(bot: DiscordBot, query: str) -> list[commands.Command]:
+def command_visible(command: commands.Command, viewer: Viewer) -> bool:
+    """実行者に見せてよいコマンドか（バッジの権限目安で判定）。"""
+    badge = permission_badge(command)
+    if badge.startswith("👑 サーバーオーナー"):
+        return viewer.is_bot_owner or viewer.is_guild_owner
+    if badge.startswith("👑"):
+        return viewer.is_bot_owner
+    if badge.startswith("🛡️"):
+        return viewer.sees_admin_commands
+    return True
+
+
+async def _is_bot_owner(bot: DiscordBot, user: discord.abc.User) -> bool:
+    """Bot オーナーか（ネットワーク呼び出しをせずに判定する）。"""
+    user_id = getattr(user, "id", None)
+    if user_id is None:
+        return False
+    owner_id = getattr(bot, "owner_id", None)
+    if owner_id is not None:
+        return user_id == owner_id
+    application = getattr(bot, "application", None)
+    if application is None:
+        return False
+    owner = getattr(application, "owner", None)
+    if owner is not None and getattr(owner, "id", None) == user_id:
+        return True
+    team = getattr(application, "team", None)
+    return any(getattr(member, "id", None) == user_id for member in getattr(team, "members", None) or ())
+
+
+def _has_admin_permission(user: discord.abc.User) -> bool:
+    permissions = getattr(user, "guild_permissions", None)
+    if permissions is None:
+        return False
+    return any(bool(getattr(permissions, name, False)) for name in ADMIN_PERMISSIONS)
+
+
+async def _has_admin_role(bot: DiscordBot, user: discord.abc.User, guild: discord.Guild) -> bool:
+    """ギルド設定の管理者/Mod ロールを持っているか。
+
+    除外（exempt）ロールは「荒らし対策の処罰対象外」という意味だけなので、
+    管理者コマンドの表示根拠にはしない（過剰な開示を避ける）。
+    """
+    guild_id = getattr(guild, "id", None)
+    db = getattr(bot, "db", None)
+    if guild_id is None or db is None:
+        return False
+    roles = getattr(user, "roles", None) or ()
+    role_ids = {getattr(role, "id", None) for role in roles} - {None, guild_id}
+    if not role_ids:
+        return False
+    try:
+        settings = await get_settings(db, guild_id)
+    except Exception:  # noqa: BLE001 - 設定を読めないときは安全側（非表示）に倒す
+        logger.exception("ヘルプの表示権限を判定できませんでした（guild=%s）", guild_id)
+        return False
+    return bool(role_ids & settings.admin_role_set)
+
+
+async def resolve_viewer(
+    bot: DiscordBot,
+    user: discord.abc.User | None,
+    guild: discord.Guild | None,
+) -> Viewer:
+    """ヘルプを見ている人の表示権限を調べる（DM は「全員向け」だけ）。"""
+    if user is None:
+        return Viewer()
+    is_bot_owner = await _is_bot_owner(bot, user)
+    if guild is None:
+        return Viewer(is_bot_owner=is_bot_owner)
+    is_guild_owner = getattr(user, "id", None) == getattr(guild, "owner_id", None)
+    is_admin = _has_admin_permission(user) or await _has_admin_role(bot, user, guild)
+    return Viewer(is_bot_owner=is_bot_owner, is_guild_owner=is_guild_owner, is_admin=is_admin)
+
+
+def command_field_name(command: commands.Command) -> str:
+    return _clip(f"/{command.qualified_name}", MAX_FIELD_NAME)
+
+
+def _command_field_value(command: commands.Command, *, with_genre: bool) -> str:
+    genre = genre_for(command)
+    badge = permission_badge(command)
+    header = f"{badge} ・ {genre.emoji} {genre.label}" if with_genre else badge
+    description = _clip(command.description or "説明なし", 200)
+    return _clip(f"{header}\n{description}\n{usage_lines(command)}", MAX_FIELD_VALUE)
+
+
+def _enforce_embed_limits(embed: discord.Embed, *, max_total: int = MAX_EMBED_TOTAL) -> discord.Embed:
+    """Embed を Discord の上限内に必ず収める（フィールド数・各値・合計文字数）。"""
+    embed.title = _clip(embed.title or "", 256)
+    embed.description = _clip(embed.description or "", 4096)
+    while len(embed.fields) > MAX_EMBED_FIELDS:
+        embed.remove_field(len(embed.fields) - 1)
+    for index, embed_field in enumerate(list(embed.fields)):
+        embed.set_field_at(
+            index,
+            name=_clip(embed_field.name, MAX_FIELD_NAME),
+            value=_clip(embed_field.value or "—", MAX_FIELD_VALUE) or "—",
+            inline=embed_field.inline,
+        )
+    # それでも合計が上限を超える場合は、最後のフィールドから詰める（空にするなら削除）。
+    while len(embed) > max_total and embed.fields:
+        last_index = len(embed.fields) - 1
+        last = embed.fields[last_index]
+        keep = len(last.value) - (len(embed) - max_total)
+        if keep > 1:
+            embed.set_field_at(last_index, name=last.name, value=_clip(last.value, keep), inline=last.inline)
+        else:
+            embed.remove_field(last_index)
+    if len(embed) > max_total:
+        # タイトル・説明・フッターだけで超える異常時も、説明とフッターを削って守る。
+        embed.description = _clip(
+            embed.description or "", max(0, len(embed.description or "") - (len(embed) - max_total))
+        )
+    if len(embed) > max_total and embed.footer and embed.footer.text:
+        excess = len(embed) - max_total
+        embed.set_footer(text=_clip(embed.footer.text, max(0, len(embed.footer.text) - excess)))
+    return embed
+
+
+def command_pages(commands_in_genre: list[commands.Command]) -> list[list[commands.Command]]:
+    """ジャンル内のコマンドを、件数と文字数の両方でページに分ける。"""
+    pages: list[list[commands.Command]] = []
+    current: list[commands.Command] = []
+    used = 0
+    for command in commands_in_genre:
+        cost = len(command_field_name(command)) + len(_command_field_value(command, with_genre=False)) + 1
+        if current and (len(current) >= MAX_COMMANDS_PER_PAGE or used + cost > PAGE_FIELD_BUDGET):
+            pages.append(current)
+            current = []
+            used = 0
+        current.append(command)
+        used += cost
+    if current:
+        pages.append(current)
+    return pages
+
+
+def help_pages(bot: DiscordBot, viewer: Viewer | None = None) -> list[HelpPage]:
+    """「前へ / 次へ」でめくる全ページ（目次＋各ジャンルのサブページ）の並び。
+
+    表示できるコマンドが 0 件のジャンルは、目次にもページ列にも出さない。
+    """
+    grouped = commands_by_genre(bot, viewer)
+    pages = [HelpPage("overview", 1, 1)]
+    for genre in GENRES:
+        if genre.key == "overview":
+            continue
+        chunks = command_pages(grouped[genre.key])
+        for index in range(1, len(chunks) + 1):
+            pages.append(HelpPage(genre.key, index, len(chunks)))
+    return pages
+
+
+def search_commands(bot: DiscordBot, query: str, viewer: Viewer | None = None) -> list[commands.Command]:
     """コマンド名・説明・エイリアスからキーワード検索する。"""
     needle = (query or "").strip().lower()
     if not needle:
         return []
     found: list[commands.Command] = []
-    for command in hybrid_commands(bot):
+    for command in display_commands(bot):
+        if viewer is not None and not command_visible(command, viewer):
+            continue
         haystacks = [command.qualified_name, command.description or "", *command.aliases]
         if any(needle in text.lower() for text in haystacks):
             found.append(command)
@@ -188,8 +431,8 @@ def search_commands(bot: DiscordBot, query: str) -> list[commands.Command]:
     return found
 
 
-def build_search_embed(bot: DiscordBot, query: str) -> discord.Embed:
-    matches = search_commands(bot, query)
+def build_search_embed(bot: DiscordBot, query: str, viewer: Viewer | None = None) -> discord.Embed:
+    matches = search_commands(bot, query, viewer)
     embed = info_embed(f"🔎 検索: {query}", f"{len(matches)} 件見つかりました。")
     if not matches:
         embed.description = _clip(
@@ -198,70 +441,101 @@ def build_search_embed(bot: DiscordBot, query: str) -> discord.Embed:
             4096,
         )
         return embed
-    for command in matches[:20]:
-        genre = genre_for(command)
+    shown = matches[:MAX_EMBED_FIELDS]
+    hidden = len(matches) - len(shown)
+    if hidden:
+        embed.description = _clip(
+            f"{len(matches)} 件見つかりました（{hidden} 件は省略）。キーワードを絞ると見つけやすくなります。",
+            4096,
+        )
+    for command in shown:
         embed.add_field(
-            name=_clip(f"/{command.qualified_name}", 256),
-            value=(
-                f"{permission_badge(command)} ・ {genre.emoji} {genre.label}\n"
-                f"{_clip(command.description or '説明なし', 180)}\n{usage_lines(command)}"
-            ),
+            name=command_field_name(command),
+            value=_command_field_value(command, with_genre=True),
             inline=False,
         )
-    return embed
+    return _enforce_embed_limits(embed)
 
 
-def build_genre_embed(bot: DiscordBot, genre: Genre) -> discord.Embed:
-    grouped = commands_by_genre(bot)
-    embed = info_embed(f"{genre.emoji} {genre.label}", genre.summary)
+def build_genre_embed(
+    bot: DiscordBot,
+    genre: Genre,
+    sub_page: int = 1,
+    viewer: Viewer | None = None,
+) -> discord.Embed:
+    """ジャンル（または目次）の 1 ページ分の Embed を作る。
+
+    タイトルに `(1/3)` のようなページ表記を入れ、再起動後の永続 View でも
+    表示中のページを復元できるようにする。
+    """
+    grouped = commands_by_genre(bot, viewer)
     if genre.key == "overview":
+        embed = info_embed(f"{genre.emoji} {genre.label}", genre.summary)
         lines = []
         for item in GENRES:
             if item.key == "overview":
                 continue
             count = len(grouped[item.key])
+            if not count:
+                continue
             lines.append(f"{item.emoji} **{item.label}** — {count} コマンド")
         embed.add_field(
             name="ジャンル一覧",
-            value="\n".join(lines) or "コマンドがまだありません。",
+            value=_clip("\n".join(lines) or "表示できるコマンドがまだありません。", MAX_FIELD_VALUE),
             inline=False,
         )
-        embed.add_field(
-            name="使い方",
-            value=(
-                f"下の **セレクトメニュー** でジャンルを選ぶか、**前へ / 次へ** でページを切り替えられます。\n"
-                f"コマンドは `/コマンド名` と `{PREFIX}コマンド名` のどちらでも実行できます"
-                f"（例: `/help` と `{PREFIX}help`）。"
-            ),
-            inline=False,
+        usage = (
+            f"下の **セレクトメニュー** でジャンルを選ぶか、**前へ / 次へ** でページを切り替えられます。\n"
+            f"コマンドは `/コマンド名` と `{PREFIX}コマンド名` のどちらでも実行できます"
+            f"（例: `/help` と `{PREFIX}help`）。"
         )
-        return embed
+        if viewer is not None and not viewer.sees_admin_commands:
+            usage += "\n管理者・オーナー向けのコマンドは、権限のある人にだけ表示しています。"
+        embed.add_field(name="使い方", value=_clip(usage, MAX_FIELD_VALUE), inline=False)
+        embed.set_footer(text=f"全 {sum(len(values) for values in grouped.values())} コマンドを表示できます。")
+        return _enforce_embed_limits(embed)
 
-    commands_in_genre = grouped[genre.key]
-    if not commands_in_genre:
-        embed.add_field(name="コマンド", value="このジャンルには現在コマンドがありません。", inline=False)
-        return embed
-    for command in commands_in_genre:
-        description = _clip(command.description or "説明なし", 200)
+    chunks = command_pages(grouped[genre.key])
+    total_pages = len(chunks)
+    page = max(1, min(int(sub_page), total_pages)) if total_pages else 1
+    title = f"{genre.emoji} {genre.label}"
+    if total_pages > 1:
+        title += f" ({page}/{total_pages})"
+    embed = info_embed(title, genre.summary)
+    commands_in_page = chunks[page - 1] if chunks else []
+    if not commands_in_page:
+        embed.add_field(name="コマンド", value="このジャンルには表示できるコマンドがありません。", inline=False)
+    for command in commands_in_page:
         embed.add_field(
-            name=_clip(f"/{command.qualified_name}", 256),
-            value=f"{permission_badge(command)}\n{description}\n{usage_lines(command)}",
+            name=command_field_name(command),
+            value=_command_field_value(command, with_genre=False),
             inline=False,
         )
-    embed.set_footer(
-        text=f"全 {sum(len(values) for values in grouped.values())} コマンドをジャンル別に表示しています。"
-    )
-    return embed
+    total_commands = sum(len(values) for values in grouped.values())
+    footer = f"全 {total_commands} コマンド"
+    if total_pages > 1:
+        footer += f" ・ {genre.label} {page}/{total_pages} ページ"
+    embed.set_footer(text=_clip(footer, 2048))
+    return _enforce_embed_limits(embed)
 
 
 def build_help_view(
-    bot: DiscordBot, page: int = 0, registry: list[discord.ui.View] | None = None, *, persistent: bool = False
+    bot: DiscordBot,
+    page: int = 0,
+    registry: list[discord.ui.View] | None = None,
+    *,
+    persistent: bool = False,
+    viewer: Viewer | None = None,
 ) -> HelpView:
-    return HelpView(bot, page, registry, persistent=persistent)
+    return HelpView(bot, page, registry, persistent=persistent, viewer=viewer)
 
 
 class HelpView(discord.ui.View):
-    """ヘルプのページ送り（永続 View。`cog_load()` で登録する）。"""
+    """ヘルプのページ送り（永続 View。`cog_load()` で登録する）。
+
+    `page` は「目次＋各ジャンルのサブページ」を並べたページ列の位置。
+    `viewer` は表示を作ったときの権限で、押されたときは押した人で判定し直す。
+    """
 
     def __init__(
         self,
@@ -270,14 +544,26 @@ class HelpView(discord.ui.View):
         registry: list[discord.ui.View] | None = None,
         *,
         persistent: bool = False,
+        viewer: Viewer | None = None,
     ) -> None:
         super().__init__(timeout=None)
         self.bot = bot
-        self.page = max(0, min(int(page), len(GENRES) - 1))
+        self.viewer = viewer
+        self.pages = help_pages(bot, viewer)
+        self.page = self._clamp(page)
         self._registry = registry
         # 再起動後も押下を処理する登録済み View は停止しない（それ以外は置き換えたら停止する）。
         self._persistent = persistent
         self._build_items()
+
+    def _clamp(self, index: int) -> int:
+        if not self.pages:
+            return 0
+        return max(0, min(int(index), len(self.pages) - 1))
+
+    @property
+    def current(self) -> HelpPage:
+        return self.pages[self.page] if self.pages else HelpPage("overview")
 
     def _build_items(self) -> None:
         previous = discord.ui.Button(
@@ -307,34 +593,82 @@ class HelpView(discord.ui.View):
             row=0,
         )
         following.callback = self.next_page  # type: ignore[method-assign]
-        following.disabled = self.page >= len(GENRES) - 1
+        following.disabled = self.page >= len(self.pages) - 1
         self.add_item(following)
 
+        # 見えないジャンル（0 件・権限なし）はセレクトにも出さない。
+        visible_keys = {page.genre_key for page in self.pages}
+        current_key = self.current.genre_key
+        options = [
+            discord.SelectOption(
+                label=genre.label,
+                value=genre.key,
+                emoji=genre.emoji,
+                default=genre.key == current_key,
+            )
+            for genre in GENRES
+            if genre.key in visible_keys
+        ]
         select = discord.ui.Select(
             placeholder="ジャンルを選択して移動",
             custom_id="help:genre:select",
             min_values=1,
             max_values=1,
-            options=[
-                discord.SelectOption(label=genre.label, value=genre.key, emoji=genre.emoji, default=index == self.page)
-                for index, genre in enumerate(GENRES)
-            ],
+            options=options or [discord.SelectOption(label="概要・目次", value="overview", emoji="📖", default=True)],
             row=1,
         )
         select.callback = self.select_genre  # type: ignore[method-assign]
         self.add_item(select)
 
-    async def _show(self, interaction: discord.Interaction, page: int) -> None:
+    def _page_from_message(self, interaction: discord.Interaction) -> HelpPage | None:
+        """いま表示されているページをメッセージの Embed から求める。
+
+        再起動後は登録済みの永続 View（初期ページ 0）が押下を処理するため、
+        View の属性ではなく表示中の Embed のタイトル（`🛡️ サーバー管理 (2/3)`）を見る。
+        """
+        message = getattr(interaction, "message", None)
+        embeds = getattr(message, "embeds", None) or []
+        if not embeds:
+            return None
+        title = getattr(embeds[0], "title", "") or ""
+        for genre in GENRES:
+            if not title.startswith(f"{genre.emoji} {genre.label}"):
+                continue
+            match = _PAGE_SUFFIX_RE.search(title)
+            if match:
+                return HelpPage(genre.key, int(match.group(1)), int(match.group(2)))
+            return HelpPage(genre.key, 1, 1)
+        return None
+
+    def _index_of(self, pages: list[HelpPage], target: HelpPage | None) -> int:
+        if target is None or not pages:
+            return self._clamp(self.page)
+        for index, page in enumerate(pages):
+            if page.genre_key == target.genre_key and page.sub_page == target.sub_page:
+                return index
+        for index, page in enumerate(pages):
+            if page.genre_key == target.genre_key:
+                return index
+        # 表示中のページがその人には見えない（権限が変わった等）場合は目次へ戻す。
+        return 0
+
+    async def _show(self, interaction: discord.Interaction, index: int) -> None:
+        # 押した人の権限で毎回作り直す（表示した人と押した人が違う場合もある）。
+        viewer = await resolve_viewer(self.bot, interaction.user, interaction.guild)
+        pages = help_pages(self.bot, viewer)
+        if not pages:
+            return
+        index = max(0, min(int(index), len(pages) - 1))
+        page = pages[index]
+        genre = GENRE_BY_KEY.get(page.genre_key, GENRE_BY_KEY["overview"])
         # 表示ページに合わせた View を作り、Cog の解除時にまとめて停止できるよう登録する。
-        self.page = max(0, min(int(page), len(GENRES) - 1))
-        genre = GENRES[self.page]
-        view = build_help_view(self.bot, self.page, self._registry)
+        view = build_help_view(self.bot, index, self._registry, viewer=viewer)
         # 編集を待つ間（アンロード時）も新しい View を止められるよう、先に登録する。
         if self._registry is not None:
             self._registry.append(view)
         try:
             await interaction.response.edit_message(
-                embed=build_genre_embed(self.bot, genre),
+                embed=build_genre_embed(self.bot, genre, page.sub_page, viewer),
                 view=view,
             )
         except Exception:
@@ -348,36 +682,48 @@ class HelpView(discord.ui.View):
         if self._registry is not None and not self._persistent and self in self._registry:
             self._registry.remove(self)
 
-    def _page_from_message(self, interaction: discord.Interaction) -> int:
-        """いま表示されているページをメッセージの Embed から求める。
-
-        再起動後は登録済みの永続 View（初期ページ 0）が押下を処理するため、
-        View の属性ではなく表示中の Embed を見て前後ページを決める。
-        """
-        message = getattr(interaction, "message", None)
-        embeds = getattr(message, "embeds", None) or []
-        if embeds:
-            title = getattr(embeds[0], "title", "") or ""
-            for index, genre in enumerate(GENRES):
-                if genre.label in title:
-                    return index
-        return self.page
+    async def _show_relative(self, interaction: discord.Interaction, delta: int) -> None:
+        viewer = await resolve_viewer(self.bot, interaction.user, interaction.guild)
+        pages = help_pages(self.bot, viewer)
+        if not pages:
+            return
+        index = self._index_of(pages, self._page_from_message(interaction))
+        await self._show(interaction, index + delta)
 
     async def previous_page(self, interaction: discord.Interaction) -> None:
-        await self._show(interaction, self._page_from_message(interaction) - 1)
+        await self._show_relative(interaction, -1)
 
     async def next_page(self, interaction: discord.Interaction) -> None:
-        await self._show(interaction, self._page_from_message(interaction) + 1)
+        await self._show_relative(interaction, 1)
 
     async def home_page(self, interaction: discord.Interaction) -> None:
         await self._show(interaction, 0)
 
     async def select_genre(self, interaction: discord.Interaction) -> None:
-        # セレクトの値（ジャンルキー）からページを決め直す。
-        values = getattr(interaction, "data", {}).get("values") or []
+        # セレクトの値（ジャンルキー）からページを決め直す。押した人の権限で確認する。
+        viewer = await resolve_viewer(self.bot, interaction.user, interaction.guild)
+        pages = help_pages(self.bot, viewer)
+        values = (getattr(interaction, "data", None) or {}).get("values") or []
         key = values[0] if values else "overview"
-        page = next((index for index, genre in enumerate(GENRES) if genre.key == key), 0)
-        await self._show(interaction, page)
+        index = next(
+            (position for position, page in enumerate(pages) if page.genre_key == key and page.sub_page == 1),
+            None,
+        )
+        if index is None:
+            await self._respond_unavailable(interaction)
+            return
+        await self._show(interaction, index)
+
+    async def _respond_unavailable(self, interaction: discord.Interaction) -> None:
+        """見えないジャンルを選ばれたとき（権限がない / コマンドが 0 件）。"""
+        embed = error_embed(
+            "このジャンルは表示できません",
+            "このジャンルには、あなたが表示できるコマンドがありません。\n目次から別のジャンルを選んでください。",
+        )
+        if interaction.response.is_done():
+            await interaction.followup.send(embed=embed, ephemeral=True)
+        else:
+            await interaction.response.send_message(embed=embed, ephemeral=True)
 
 
 class Help(commands.Cog):
@@ -416,12 +762,23 @@ class Help(commands.Cog):
         if genre is not None and genre not in GENRE_BY_KEY and query is None:
             # プレフィックスで `.help チケット` のように打たれたら検索として扱う。
             query, genre = genre, None
+        viewer = await resolve_viewer(self.bot, ctx.author, ctx.guild)
         if query:
-            await personal_reply(ctx, embed=build_search_embed(self.bot, query), mention_author=False)
+            await personal_reply(
+                ctx,
+                embed=build_search_embed(self.bot, query, viewer),
+                mention_author=False,
+            )
             return
-        page = next((index for index, item in enumerate(GENRES) if item.key == genre), 0)
-        embed = build_genre_embed(self.bot, GENRES[page])
-        view = build_help_view(self.bot, page, self._views)
+        pages = help_pages(self.bot, viewer)
+        genre_key = genre if genre in GENRE_BY_KEY else "overview"
+        index = next(
+            (position for position, page in enumerate(pages) if page.genre_key == genre_key and page.sub_page == 1),
+            0,
+        )
+        page = pages[index] if pages else HelpPage("overview")
+        embed = build_genre_embed(self.bot, GENRE_BY_KEY[page.genre_key], page.sub_page, viewer)
+        view = build_help_view(self.bot, index, self._views, viewer=viewer)
         self._views.append(view)
         await personal_reply(ctx, embed=embed, view=view, mention_author=False)
 

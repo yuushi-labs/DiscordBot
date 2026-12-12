@@ -1,8 +1,58 @@
 from __future__ import annotations
 
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
+
 import pytest
 
 from cogs import help as help_cog
+
+GUILD_ID = 424242424242424242
+GUILD_OWNER_ID = 111111111111111111
+MEMBER_ID = 222222222222222222
+ADMIN_ROLE_ID = 333333333333333333
+EXEMPT_ROLE_ID = 444444444444444444
+
+GUILD = SimpleNamespace(id=GUILD_ID, owner_id=GUILD_OWNER_ID)
+
+
+def _permissions(*names: str) -> SimpleNamespace:
+    return SimpleNamespace(**{name: name in names for name in help_cog.ADMIN_PERMISSIONS})
+
+
+def _member(
+    member_id: int = MEMBER_ID,
+    *,
+    perms: tuple[str, ...] = (),
+    role_ids: tuple[int, ...] = (),
+) -> SimpleNamespace:
+    """discord.Member の代わりに、判定に必要な属性だけ持つメンバー。"""
+    return SimpleNamespace(
+        id=member_id,
+        guild_permissions=_permissions(*perms),
+        roles=[SimpleNamespace(id=role_id) for role_id in role_ids],
+    )
+
+
+def _interaction(user: SimpleNamespace, *, embed=None, values: list[str] | None = None) -> SimpleNamespace:
+    response = SimpleNamespace(
+        edit_message=AsyncMock(),
+        send_message=AsyncMock(),
+        is_done=lambda: False,
+        defer=AsyncMock(),
+    )
+    return SimpleNamespace(
+        user=user,
+        guild=GUILD,
+        message=SimpleNamespace(embeds=[embed] if embed is not None else []),
+        data={"values": values} if values else {},
+        response=response,
+        followup=SimpleNamespace(send=AsyncMock()),
+    )
+
+
+def _all_field_text(embed) -> str:
+    return "\n".join(field.value for field in embed.fields)
 
 
 def test_every_loaded_cog_has_a_genre(bot):
@@ -27,9 +77,9 @@ def test_overview_embed_has_index(bot):
     assert "使い方" in names
 
 
-def test_genre_embed_lists_usage_for_both_prefixes(bot):
-    embed = help_cog.build_genre_embed(bot, help_cog.GENRE_BY_KEY["tools"])
-    text = "\n".join(field.value for field in embed.fields)
+def test_genre_page_lists_usage_for_both_prefixes(bot):
+    genre = help_cog.GENRE_BY_KEY["tools"]
+    text = "\n".join(_all_field_text(help_cog.build_genre_embed(bot, genre, sub_page)) for sub_page in range(1, 10))
     assert "`/poll" in text
     assert "`.!poll" in text
 
@@ -46,23 +96,256 @@ def test_help_view_has_expected_children(bot):
     assert view.timeout is None
 
 
-async def test_paging_uses_the_message_page_after_restart(bot, monkeypatch):
+# --------------------------------------------------------------------------- #
+# 1. ジャンル内ページ分割と Embed 上限
+# --------------------------------------------------------------------------- #
+def test_genre_is_split_into_bounded_pages(bot):
+    genre = help_cog.GENRE_BY_KEY["manage"]
+    commands_in_genre = help_cog.commands_by_genre(bot)[genre.key]
+    chunks = help_cog.command_pages(commands_in_genre)
+
+    assert len(chunks) > 1, "「サーバー管理」は 1 ページに収まらないはず"
+    assert [command for chunk in chunks for command in chunk] == commands_in_genre
+    for chunk in chunks:
+        assert 0 < len(chunk) <= help_cog.MAX_COMMANDS_PER_PAGE
+
+    for sub_page in range(1, len(chunks) + 1):
+        embed = help_cog.build_genre_embed(bot, genre, sub_page)
+        assert len(embed.fields) <= help_cog.MAX_EMBED_FIELDS
+        assert len(embed) <= help_cog.MAX_EMBED_TOTAL
+        assert f"({sub_page}/{len(chunks)})" in embed.title
+        for embed_field in embed.fields:
+            assert len(embed_field.name) <= help_cog.MAX_FIELD_NAME
+            assert len(embed_field.value) <= help_cog.MAX_FIELD_VALUE
+
+    shown = {
+        embed_field.name
+        for sub_page in range(1, len(chunks) + 1)
+        for embed_field in help_cog.build_genre_embed(bot, genre, sub_page).fields
+    }
+    assert shown == {help_cog.command_field_name(command) for command in commands_in_genre}
+
+
+def test_every_genre_page_stays_within_embed_limits(bot):
+    for genre in help_cog.GENRES:
+        if genre.key in {"overview", "other"}:
+            continue
+        chunks = help_cog.command_pages(help_cog.commands_by_genre(bot)[genre.key])
+        for sub_page in range(1, len(chunks) + 1):
+            embed = help_cog.build_genre_embed(bot, genre, sub_page)
+            assert len(embed.fields) <= help_cog.MAX_EMBED_FIELDS
+            assert len(embed) <= help_cog.MAX_EMBED_TOTAL
+
+
+def test_help_pages_lists_subpages_in_order(bot):
+    pages = help_cog.help_pages(bot)
+    assert pages[0] == help_cog.HelpPage("overview", 1, 1)
+    keys = [page.genre_key for page in pages]
+    # 目次 → ジャンルの並び順（GENRES）どおり
+    order = [genre.key for genre in help_cog.GENRES if genre.key != "overview"]
+    seen = []
+    for key in keys[1:]:
+        if not seen or seen[-1] != key:
+            seen.append(key)
+    assert seen == [key for key in order if key in seen]
+    manage_pages = [page for page in pages if page.genre_key == "manage"]
+    assert [page.sub_page for page in manage_pages] == list(range(1, len(manage_pages) + 1))
+    assert manage_pages[0].sub_pages == len(manage_pages)
+
+
+# --------------------------------------------------------------------------- #
+# 2. fallback のない HybridGroup 親の重複除外
+# --------------------------------------------------------------------------- #
+def test_groups_without_fallback_are_not_listed(bot):
+    names = {command.qualified_name for command in help_cog.display_commands(bot)}
+    for parent in ("antiraid", "backup", "backup auto", "cog", "logging", "panic", "tag", "levels", "ticket"):
+        assert parent not in names
+        assert f"{parent} " in " ".join(names), f"{parent} のサブコマンドが消えています"
+    # 実際に同期されるサブコマンドは残る
+    for child in ("antiraid status", "backup create", "cog list", "panic on"):
+        assert child in names
+    # fallback 付きのグループはスラッシュで実行できるので残す
+    assert "embed" in names
+
+
+def test_hidden_groups_are_excluded_from_genre_counts_and_search(bot):
+    grouped = help_cog.commands_by_genre(bot)
+    assert "antiraid" not in {command.qualified_name for command in grouped["antiraid"]}
+    found = {command.qualified_name for command in help_cog.search_commands(bot, "backup")}
+    assert "backup" not in found
+    assert "backup create" in found
+
+
+def test_hidden_group_usage_points_at_subcommands(bot):
+    # fallback なしのグループは表示しないが、誤って出てもサブコマンドの使い方を出す
+    group = bot.get_command("tag")
+    assert group is not None and not group.fallback
+    text = help_cog.usage_lines(group)
+    assert "/tag set" in text
+    assert ".!tag" in text
+
+
+# --------------------------------------------------------------------------- #
+# 3. 権限による表示の絞り込み
+# --------------------------------------------------------------------------- #
+async def test_general_member_sees_only_everyone_commands(bot):
+    viewer = help_cog.Viewer()
+    grouped = help_cog.commands_by_genre(bot, viewer)
+    for commands_in_genre in grouped.values():
+        for command in commands_in_genre:
+            assert help_cog.permission_badge(command).startswith("👤"), command.qualified_name
+    assert grouped["owner"] == []
+    assert grouped["other"] == []
+    assert "owner" not in {page.genre_key for page in help_cog.help_pages(bot, viewer)}
+
+
+async def test_admin_sees_admin_commands_but_not_owner_commands(bot):
+    viewer = help_cog.Viewer(is_admin=True)
+    grouped = help_cog.commands_by_genre(bot, viewer)
+    assert grouped["manage"]
+    assert any(help_cog.permission_badge(command).startswith("🛡️") for command in grouped["manage"])
+    # 👑 オーナー専用は Bot オーナーだけ
+    assert grouped["owner"] == []
+
+
+async def test_bot_owner_sees_every_command(bot):
+    viewer = help_cog.Viewer(is_bot_owner=True)
+    grouped = help_cog.commands_by_genre(bot, viewer)
+    assert len(help_cog.display_commands(bot)) == sum(len(commands_in_genre) for commands_in_genre in grouped.values())
+    assert grouped["owner"]
+    assert "owner" in {page.genre_key for page in help_cog.help_pages(bot, viewer)}
+
+
+async def test_resolve_viewer_uses_admin_role_but_not_exempt_role(bot, db):
+    from services import guild_settings
+
+    await guild_settings.update_settings(
+        db,
+        GUILD_ID,
+        admin_role_ids=[ADMIN_ROLE_ID],
+        exempt_role_ids=[EXEMPT_ROLE_ID],
+    )
+
+    admin = await help_cog.resolve_viewer(bot, _member(role_ids=(ADMIN_ROLE_ID,)), GUILD)
+    assert admin.is_admin and admin.sees_admin_commands
+
+    # 除外ロールは「処罰対象外」であって管理者ではない（管理者コマンドは見せない）。
+    exempt = await help_cog.resolve_viewer(bot, _member(role_ids=(EXEMPT_ROLE_ID,)), GUILD)
+    assert not exempt.is_admin
+    assert not exempt.sees_admin_commands
+
+
+async def test_resolve_viewer_permissions_and_owners(bot, monkeypatch):
+    admin = await help_cog.resolve_viewer(bot, _member(perms=("manage_messages",)), GUILD)
+    assert admin.is_admin
+
+    plain = await help_cog.resolve_viewer(bot, _member(), GUILD)
+    assert not plain.is_admin and not plain.sees_admin_commands
+
+    guild_owner = await help_cog.resolve_viewer(bot, _member(GUILD_OWNER_ID), GUILD)
+    assert guild_owner.is_guild_owner and guild_owner.sees_admin_commands
+
+    monkeypatch.setattr(bot, "owner_id", MEMBER_ID, raising=False)
+    bot_owner = await help_cog.resolve_viewer(bot, _member(MEMBER_ID), None)
+    assert bot_owner.is_bot_owner and bot_owner.sees_admin_commands
+
+    # DM ではサーバー権限がないので「全員向け」だけ
+    dm = await help_cog.resolve_viewer(bot, _member(MEMBER_ID + 1), None)
+    assert not dm.sees_admin_commands
+
+
+async def test_search_hides_commands_the_viewer_cannot_use(bot):
+    member_results = help_cog.search_commands(bot, "ban", help_cog.Viewer())
+    assert all(help_cog.permission_badge(command).startswith("👤") for command in member_results)
+    admin_results = help_cog.search_commands(bot, "ban", help_cog.Viewer(is_admin=True))
+    assert any(command.qualified_name == "ban" for command in admin_results)
+
+
+async def test_selecting_a_hidden_genre_shows_an_error(bot):
+    interaction = _interaction(_member(), values=["owner"])
+    view = help_cog.HelpView(bot, 0, viewer=help_cog.Viewer())
+    await view.select_genre(interaction)
+
+    interaction.response.send_message.assert_awaited_once()
+    interaction.response.edit_message.assert_not_awaited()
+    embed = interaction.response.send_message.await_args.kwargs["embed"]
+    assert "表示できません" in embed.title
+
+
+# --------------------------------------------------------------------------- #
+# 4. 再起動後のページ復元と押した人の権限
+# --------------------------------------------------------------------------- #
+async def test_paging_uses_the_message_page_after_restart(bot):
     """永続 View の初期ページ（0）ではなく、表示中の Embed から前後を決める。"""
-    from types import SimpleNamespace
-    from unittest.mock import AsyncMock, MagicMock
+    viewer = help_cog.Viewer(is_admin=True)
+    tools_embed = help_cog.build_genre_embed(bot, help_cog.GENRE_BY_KEY["tools"], 1, viewer)
+    assert "(1/" in tools_embed.title
+    interaction = _interaction(_member(perms=("administrator",)), embed=tools_embed)
 
-    tools_embed = help_cog.build_genre_embed(bot, help_cog.GENRE_BY_KEY["tools"])
-    interaction = MagicMock()
-    interaction.message = SimpleNamespace(embeds=[tools_embed])
-    interaction.response = SimpleNamespace(edit_message=AsyncMock())
+    view = help_cog.HelpView(bot, 0)  # 再起動直後の登録済み View（viewer なし）を想定
+    await view.next_page(interaction)
 
-    view = help_cog.HelpView(bot, 0)  # 再起動直後の登録済み View を想定
+    edited = interaction.response.edit_message.await_args.kwargs["embed"]
+    assert "便利ツール" in edited.title
+    assert "(2/" in edited.title
+
+
+async def test_paging_across_genre_boundary_after_restart(bot):
+    viewer = help_cog.Viewer(is_admin=True)
+    pages = help_cog.help_pages(bot, viewer)
+    # 「便利ツール」の最終サブページ → 次のジャンル（情報・統計）へ。
+    last_tools = max(index for index, page in enumerate(pages) if page.genre_key == "tools")
+    tools_embed = help_cog.build_genre_embed(bot, help_cog.GENRE_BY_KEY["tools"], pages[last_tools].sub_page, viewer)
+    interaction = _interaction(_member(perms=("administrator",)), embed=tools_embed)
+
+    view = help_cog.HelpView(bot, 0)
     await view.next_page(interaction)
 
     edited = interaction.response.edit_message.await_args.kwargs["embed"]
     assert "情報・統計" in edited.title
 
 
+async def test_member_cannot_page_into_admin_commands_from_an_admin_message(bot):
+    admin_embed = help_cog.build_genre_embed(bot, help_cog.GENRE_BY_KEY["manage"], 2, help_cog.Viewer(is_admin=True))
+    interaction = _interaction(_member(), embed=admin_embed)
+    view = help_cog.HelpView(bot, 0, viewer=help_cog.Viewer(is_admin=True))
+    await view.next_page(interaction)
+
+    edited = interaction.response.edit_message.await_args.kwargs["embed"]
+    assert "🛡️" not in _all_field_text(edited)
+    assert "👑" not in _all_field_text(edited)
+
+
+async def test_paging_replaces_view_in_registry(bot):
+    """置き換えた View は登録リストから外れ、新しい View だけが残る。"""
+    registry: list = []
+    view = help_cog.build_help_view(bot, 0, registry)
+    registry.append(view)
+    interaction = _interaction(_member(perms=("administrator",)))
+
+    await view.next_page(interaction)
+
+    assert view not in registry
+    assert registry and registry[-1] is not view
+
+
+async def test_paging_failure_leaves_no_new_view(bot):
+    """表示更新に失敗したら、登録した新しい View を停止して登録から外す。"""
+    registry: list = []
+    view = help_cog.build_help_view(bot, 0, registry)
+    registry.append(view)
+    interaction = _interaction(_member(perms=("administrator",)))
+    interaction.response.edit_message = AsyncMock(side_effect=RuntimeError("boom"))
+
+    with pytest.raises(RuntimeError):
+        await view.next_page(interaction)
+
+    assert registry == [view]
+
+
+# --------------------------------------------------------------------------- #
+# 5. 検索と永続 View
+# --------------------------------------------------------------------------- #
 def test_search_commands_by_keyword(bot):
     found = help_cog.search_commands(bot, "チケット")
     assert found
@@ -81,9 +364,17 @@ def test_permission_badges(bot):
 
 def test_search_embed_lists_usage(bot):
     embed = help_cog.build_search_embed(bot, "poll")
-    text = "\n".join(field.value for field in embed.fields)
+    text = _all_field_text(embed)
     assert "/poll" in text and ".!poll" in text
     assert "全員" in text
+
+
+def test_search_embed_stays_within_limits(bot):
+    embed = help_cog.build_search_embed(bot, "。", help_cog.Viewer(is_bot_owner=True))
+    assert len(embed.fields) <= help_cog.MAX_EMBED_FIELDS
+    assert len(embed) <= help_cog.MAX_EMBED_TOTAL
+    for embed_field in embed.fields:
+        assert len(embed_field.value) <= help_cog.MAX_FIELD_VALUE
 
 
 def test_persistent_help_view_shares_cog_registry(bot):
@@ -92,39 +383,3 @@ def test_persistent_help_view_shares_cog_registry(bot):
     assert cog is not None
     assert cog._view._registry is cog._views
     assert cog._view in cog._views
-
-
-async def test_paging_replaces_view_in_registry(bot):
-    """置き換えた View は登録リストから外れ、新しい View だけが残る。"""
-    from types import SimpleNamespace
-    from unittest.mock import AsyncMock, MagicMock
-
-    registry: list = []
-    view = help_cog.build_help_view(bot, 0, registry)
-    registry.append(view)
-    interaction = MagicMock()
-    interaction.message = SimpleNamespace(embeds=[])
-    interaction.response = SimpleNamespace(edit_message=AsyncMock())
-
-    await view.next_page(interaction)
-
-    assert view not in registry
-    assert registry and registry[-1] is not view
-
-
-async def test_paging_failure_leaves_no_new_view(bot):
-    """表示更新に失敗したら、登録した新しい View を停止して登録から外す。"""
-    from types import SimpleNamespace
-    from unittest.mock import AsyncMock, MagicMock
-
-    registry: list = []
-    view = help_cog.build_help_view(bot, 0, registry)
-    registry.append(view)
-    interaction = MagicMock()
-    interaction.message = SimpleNamespace(embeds=[])
-    interaction.response = SimpleNamespace(edit_message=AsyncMock(side_effect=RuntimeError("boom")))
-
-    with pytest.raises(RuntimeError):
-        await view.next_page(interaction)
-
-    assert registry == [view]
