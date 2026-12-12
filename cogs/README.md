@@ -404,7 +404,7 @@
 - **処罰時は対象メンバーへ DM 通知する**（`TIMEOUT` / `QUARANTINE` / `KICK` / `BAN`、ドライラン時は送らない）。DM には「サーバー名・処置内容・検知項目・理由・スタッフへの連絡先」を入れ、Kick / BAN は追放前に送る。DM 拒否（`discord.Forbidden`）や `HTTPException` は握りつぶして処置を続行する（「理由も分からず黙って処罰された」という Wick / Auttaja の不満を潰す）。
 - 自サーバーの招待リンクはスパム判定から除外する（招待コードは 5 分キャッシュ）。
 - **不正な Bot 追加**: `anti_bot_add_enabled` が ON のギルドで、許可リスト（`allowed_bot_ids`）外の Bot が参加したときだけ動く。監査ログ `bot_add` を少し待ってから読み、対象 ID と時刻（2 分以内）が一致する 1 件だけで実行者を特定する。実行者がオーナー・`administrator`/`manage_guild`・管理者/Mod ロール・除外ロールなら正規として通す。許可外なら Bot をキックし、実行者をタイムアウトして管理ログへ通知する（同じ Bot の再追加は BAN、実行者の危険権限ロールは Bot より下位のものだけ剥離）。実行者を特定できなければ Bot だけを止め、推測で誰かを処罰しない。階層・権限が足りないときも処置せず通知だけにする。ドライラン中は何も実行せずログだけ残す。
-- **外部 Bot・Webhook の投稿**: `bot_webhook_guard_enabled` が ON で、除外チャンネル（`bot_guard_exempt_channel_ids`。スレッドは親も照合）でなく、許可リスト（`allowed_webhook_ids` / `allowed_bot_ids`）外の投稿だけを対象にする。消すのは招待リンク・`@everyone`/`@here`・大量メンションの強いシグナルがある投稿だけで、通常のシステム通知や GitHub 連携の投稿は消さない。Webhook 本体の削除は「許可リスト外・同じ Webhook が 2 回以上の違反・`webhook_auto_delete_enabled` が ON」の 3 条件が揃ったときだけ行う。編集（`on_raw_message_edit`。キャッシュ外の投稿も含む）でも同じ判定を行い、同じメッセージは違反として 1 回だけ数える。
+- **外部 Bot・Webhook の投稿**: `bot_webhook_guard_enabled` が ON で、除外チャンネル（`bot_guard_exempt_channel_ids`。スレッドは親も照合）でなく、許可リスト（`allowed_webhook_ids` / `allowed_bot_ids`）外の投稿だけを対象にする。消すのは招待リンク・`@everyone`/`@here`・大量メンションの強いシグナルがある投稿だけで、通常のシステム通知や GitHub 連携の投稿は消さない。Webhook 本体の削除は「許可リスト外・同じ Webhook が 2 回以上の違反・`webhook_auto_delete_enabled` が ON」の 3 条件が揃ったときだけ行う。編集（`on_raw_message_edit`。キャッシュ外の投稿・スレッドも含む）でも同じ判定を行い、同じメッセージは違反として 1 回だけ数える。監視していないギルドでは取得せず、履歴閲覧権限が無いチャンネルでも payload が完全なら部分メッセージで削除する。
 - 隔離は隔離ロールの付与だけでなく、各テキストチャンネルに当該ロールの拒否上書きを設定する。
 - 連投・類似文の判定履歴はプロセス内メモリで保持する（永続 View の状態ではない）。
 

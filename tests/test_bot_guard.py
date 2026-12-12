@@ -88,17 +88,35 @@ class FakeMember:
         self.dms.append(embed)
 
 
+class FakePartialMessage:
+    def __init__(self, channel: FakeChannel, message_id: int) -> None:
+        self.channel = channel
+        self.id = message_id
+
+    async def delete(self) -> None:
+        self.channel.deleted_ids.append(self.id)
+
+
 class FakeChannel:
     def __init__(self, channel_id: int = 11) -> None:
         self.id = channel_id
         self.parent_id = None
         self.mention = f"<#{channel_id}>"
         self.fetch_result: object | None = None
+        self.fetch_error: BaseException | None = None
+        self.fetch_calls = 0
+        self.deleted_ids: list[int] = []
 
     def permissions_for(self, member: object) -> discord.Permissions:
         return discord.Permissions(manage_messages=True, manage_webhooks=True)
 
+    def get_partial_message(self, message_id: int) -> FakePartialMessage:
+        return FakePartialMessage(self, message_id)
+
     async def fetch_message(self, message_id: int) -> object:
+        self.fetch_calls += 1
+        if self.fetch_error is not None:
+            raise self.fetch_error
         if self.fetch_result is None:
             raise discord.NotFound(types.SimpleNamespace(status=404, reason="Not Found"), "unknown message")
         return self.fetch_result
@@ -878,3 +896,55 @@ async def test_duplicate_delivery_does_not_overwrite_recorded_action(bot, db, mo
     await cursor.close()
     assert row is not None and row["detail"] == "delete"
     assert len(await detections.recent(db, guild_id=GUILD)) == 1
+
+
+async def test_disabled_guild_does_not_spend_rest_calls_on_edits(bot, db, monkeypatch):
+    """監視していないギルドでは、編集でチャンネル・メッセージの取得をしない。"""
+    cog = bot.get_cog("AntiRaid")
+    _capture_logs(cog)
+    guild = FakeGuild()
+    author = FakeMember(member_id=901, guild=guild, bot=True)
+    monkeypatch.setattr(bot, "get_guild", lambda guild_id: guild)
+
+    before = _message(guild, author=author, content="hello", webhook_id=901, message_id=770)
+    after = _message(guild, author=author, content="discord.gg/evil", webhook_id=901, message_id=770)
+    await cog.on_raw_message_edit(_edit_payload(before, after))
+
+    assert after.channel.fetch_calls == 0
+    assert after.deleted is False
+
+
+async def test_edit_is_deleted_without_message_history_permission(bot, db, monkeypatch):
+    """履歴を読めないチャンネルでも、payload が完全なら投稿を削除して違反を記録する。"""
+    await _enable(db, bot_webhook_guard_enabled=True)
+    cog = bot.get_cog("AntiRaid")
+    _capture_logs(cog)
+    guild = FakeGuild()
+    author = FakeMember(member_id=901, guild=guild, bot=True)
+    monkeypatch.setattr(bot, "get_guild", lambda guild_id: guild)
+
+    edited = _message(guild, author=author, content="お知らせ", webhook_id=901, message_id=780)
+    edited.channel.fetch_error = discord.Forbidden(
+        types.SimpleNamespace(status=403, reason="Forbidden"), "Missing Read Message History"
+    )
+    payload = types.SimpleNamespace(
+        guild_id=GUILD,
+        channel_id=edited.channel.id,
+        message_id=edited.id,
+        data={
+            "author": {"id": 901, "bot": True, "username": "webhook"},
+            "content": "discord.gg/evil",
+            "embeds": [],
+            "mentions": [],
+            "mention_roles": [],
+            "mention_everyone": False,
+            "webhook_id": 901,
+        },
+        cached_message=None,
+    )
+    await cog.on_raw_message_edit(payload)
+
+    assert edited.channel.fetch_calls == 1
+    assert edited.channel.deleted_ids == [edited.id]
+    rows = await detections.recent(db, guild_id=GUILD)
+    assert rows and rows[0].rule == "botguard:invite"

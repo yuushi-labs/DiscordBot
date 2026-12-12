@@ -490,22 +490,69 @@ def _message_changed(before: discord.Message, after: discord.Message) -> bool:
     }
 
 
-def _message_scan_text(message: discord.Message) -> str:
-    """本文と Embed の表示テキストを 1 つにまとめる（Embed だけの招待投稿を見逃さない）。"""
-    parts: list[str] = [message.content or ""]
+def _value(obj: Any, key: str) -> Any:
+    """Embed などのオブジェクトと、gateway の payload（dict）の両方から値を取り出す。"""
+    if obj is None:
+        return None
+    if isinstance(obj, dict):
+        return obj.get(key)
+    return getattr(obj, key, None)
+
+
+def _message_scan_text(message: Any) -> str:
+    """本文と Embed の表示テキストを 1 つにまとめる（Embed だけの招待投稿を見逃さない）。
+
+    `discord.Embed` だけでなく、gateway の payload（dict）で渡される Embed にも対応する。
+    """
+    parts: list[str] = [str(getattr(message, "content", "") or "")]
     for embed in getattr(message, "embeds", None) or []:
-        parts.append(embed.title or "")
-        parts.append(embed.description or "")
-        for embed_field in getattr(embed, "fields", None) or []:
-            parts.append(embed_field.name or "")
-            parts.append(embed_field.value or "")
-        footer = getattr(embed, "footer", None)
-        if footer is not None:
-            parts.append(footer.text or "")
-        author = getattr(embed, "author", None)
-        if author is not None:
-            parts.append(author.name or "")
+        parts.append(str(_value(embed, "title") or ""))
+        parts.append(str(_value(embed, "description") or ""))
+        for embed_field in _value(embed, "fields") or []:
+            parts.append(str(_value(embed_field, "name") or ""))
+            parts.append(str(_value(embed_field, "value") or ""))
+        parts.append(str(_value(_value(embed, "footer"), "text") or ""))
+        parts.append(str(_value(_value(embed, "author"), "name") or ""))
     return "\n".join(part for part in parts if part)
+
+
+class _PayloadAuthor:
+    """gateway の payload から作る、最小限の送信者情報。"""
+
+    def __init__(self, data: dict[str, Any]) -> None:
+        self.id = int(data.get("id") or 0)
+        self.bot = bool(data.get("bot"))
+        self.name = str(data.get("username") or "")
+
+    @property
+    def mention(self) -> str:
+        return f"<@{self.id}>"
+
+    def __str__(self) -> str:
+        return self.name or str(self.id)
+
+
+class _PayloadMessage:
+    """`fetch_message` できない（履歴閲覧権限が無い）編集を、gateway の payload から扱う入れ物。
+
+    削除は部分メッセージ（`channel.get_partial_message`）で行うため、履歴閲覧権限は要らない。
+    """
+
+    def __init__(self, *, guild: Any, channel: Any, message_id: int, data: dict[str, Any]) -> None:
+        self.id = int(message_id)
+        self.guild = guild
+        self.channel = channel
+        self.author = _PayloadAuthor(dict(data.get("author") or {}))
+        self.content = str(data.get("content") or "")
+        self.embeds = list(data.get("embeds") or [])
+        self.mentions = list(data.get("mentions") or [])
+        self.role_mentions = [{"id": role_id} for role_id in data.get("mention_roles") or []]
+        self.mention_everyone = bool(data.get("mention_everyone"))
+        webhook_id = data.get("webhook_id")
+        self.webhook_id = int(webhook_id) if webhook_id is not None else None
+
+    async def delete(self) -> None:
+        await self.channel.get_partial_message(self.id).delete()
 
 
 def _parse_snowflake(value: str | None) -> int | None:
@@ -1664,18 +1711,30 @@ class AntiRaid(commands.Cog):
         # 著者が分かっていて人間の編集なら、取得せずに終わる。
         if "author" in data and not known_bot:
             return
+        # 監視していないギルドでは、チャンネル・メッセージの取得（Discord の REST 枠）を使わない。
+        settings = await get_settings(self.bot.db, guild.id)
+        if not settings.bot_webhook_guard_enabled:
+            return
         channel = await self._resolve_channel(guild, payload.channel_id)
         if channel is None:
             return
         try:
-            message = await channel.fetch_message(payload.message_id)
+            message: Any = await channel.fetch_message(payload.message_id)
         except (discord.NotFound, discord.Forbidden, discord.HTTPException):
-            return
+            # 履歴を読む権限が無いチャンネルでも、payload が完全なら投稿の削除だけは行える。
+            if not data.get("author"):
+                return
+            message = _PayloadMessage(
+                guild=guild,
+                channel=channel,
+                message_id=payload.message_id,
+                data=data,
+            )
         if self.bot.user is not None and message.author.id == self.bot.user.id:
             return
         if not (message.author.bot or _message_webhook_id(message) is not None):
             return
-        if cached is not None and not _message_changed(cached, message):
+        if cached is not None and isinstance(message, discord.Message) and not _message_changed(cached, message):
             return  # 本文・Embed・メンションが変わらない編集（ピン留めなど）
         await self._guard_external_message(message)
 
