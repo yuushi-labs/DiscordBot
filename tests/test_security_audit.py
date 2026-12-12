@@ -434,3 +434,46 @@ async def test_sessions_store_hash_and_encrypt_token(tmp_path):
         assert wrong.access_token is None
     finally:
         await database.close()
+
+
+async def test_sessions_migrate_legacy_plaintext_token_on_read(tmp_path):
+    """暗号化前の平文トークンは、読み出したときに暗号文へ移行する（DB に平文を残さない）。"""
+    from services import sessions
+
+    database = Database(tmp_path / "legacy-sessions.db")
+    await database.connect()
+    try:
+        key = "server-secret"
+        await sessions.create(
+            database,
+            "raw-session-id",
+            user_id="1",
+            name="n",
+            csrf="c",
+            access_token="new-token",
+            token_key=key,
+        )
+        # 旧版が書いた行を再現する（暗号化の接頭辞がない平文のトークン）。
+        stored_key = sessions.session_key("raw-session-id")
+        await database.write(
+            "UPDATE web_sessions SET access_token = ? WHERE session_id = ?",
+            ("legacy-plain-token", stored_key),
+        )
+        migrated = await sessions.get(database, "raw-session-id", token_key=key)
+        assert migrated is not None
+        assert migrated.access_token == "legacy-plain-token"
+
+        cursor = await database.conn.execute(
+            "SELECT access_token FROM web_sessions WHERE session_id = ?", (stored_key,)
+        )
+        row = await cursor.fetchone()
+        await cursor.close()
+        assert row["access_token"].startswith(sessions.ENCRYPTED_PREFIX)
+        assert "legacy-plain-token" not in row["access_token"]
+
+        # 移行後も同じセッションでそのまま使える（再ログインを要求しない）。
+        again = await sessions.get(database, "raw-session-id", token_key=key)
+        assert again is not None
+        assert again.access_token == "legacy-plain-token"
+    finally:
+        await database.close()
