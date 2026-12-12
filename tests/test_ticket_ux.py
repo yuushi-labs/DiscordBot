@@ -1035,3 +1035,19 @@ async def test_prefix_list_hides_panels_with_a_member_level_view_deny(bot):
 
     embed = ctx.reply.await_args.kwargs["embed"]
     assert "表示できるチケットパネルはありません" in embed.title
+
+    # カテゴリ側の閲覧拒否も同じ扱いにする。
+    category = MagicMock(spec=discord.CategoryChannel)
+    category.overwrites = {denied_member: SimpleNamespace(view_channel=False)}
+    channel.category = category
+    denied = _ctx(guild=guild, channel=channel, author=member)
+    await cog.list_panels.callback(cog, denied)
+    assert "表示できるチケットパネルはありません" in denied.reply.await_args.kwargs["embed"].title
+
+    # 閲覧拒否が無ければ公開返信に出す（`.!` でも見えるパネルは案内する）。
+    channel.category = None
+    channel.overwrites = {}
+    allowed = _ctx(guild=guild, channel=channel, author=member)
+    await cog.list_panels.callback(cog, allowed)
+    shown = allowed.reply.await_args.kwargs["embed"]
+    assert [field.name for field in shown.fields] == ["限定公開"]
