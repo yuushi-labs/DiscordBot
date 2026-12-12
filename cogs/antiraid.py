@@ -473,6 +473,23 @@ def _message_webhook_id(message: discord.Message) -> int | None:
     return int(webhook_id) if isinstance(webhook_id, int) else None
 
 
+def _message_changed(before: discord.Message, after: discord.Message) -> bool:
+    """編集で、ガードの判定に使う項目（本文・Embed・メンション）が変わったか。"""
+    if (before.content or "") != (after.content or ""):
+        return True
+    if list(getattr(before, "embeds", None) or []) != list(getattr(after, "embeds", None) or []):
+        return True
+    if bool(before.mention_everyone) != bool(after.mention_everyone):
+        return True
+    if {mention.id for mention in getattr(before, "mentions", None) or []} != {
+        mention.id for mention in getattr(after, "mentions", None) or []
+    }:
+        return True
+    return {role.id for role in getattr(before, "role_mentions", None) or []} != {
+        role.id for role in getattr(after, "role_mentions", None) or []
+    }
+
+
 def _message_scan_text(message: discord.Message) -> str:
     """本文と Embed の表示テキストを 1 つにまとめる（Embed だけの招待投稿を見逃さない）。"""
     parts: list[str] = [message.content or ""]
@@ -1052,6 +1069,21 @@ class AntiRaid(commands.Cog):
             field(embed, "未実行・失敗", "\n".join(notes), inline=False)
         await self._send_guard_log(guild, settings, embed)
 
+    async def _resolve_channel(self, guild: discord.Guild, channel_id: int) -> Any:
+        """チャンネル・スレッドをキャッシュから探し、無ければ取得する。"""
+        channel = guild.get_channel(channel_id)
+        if channel is not None:
+            return channel
+        get_thread = getattr(guild, "get_thread", None)
+        if get_thread is not None:
+            thread = get_thread(channel_id)
+            if thread is not None:
+                return thread
+        try:
+            return await self.bot.fetch_channel(channel_id)
+        except (discord.NotFound, discord.Forbidden, discord.HTTPException):
+            return None
+
     def _can_delete_message(self, message: discord.Message) -> bool:
         """このチャンネルで投稿を削除できるか（実効権限で確認）。"""
         me = getattr(message.guild, "me", None) if message.guild is not None else None
@@ -1121,6 +1153,8 @@ class AntiRaid(commands.Cog):
         dry_run = settings.dry_run
         performed: list[str] = []
         failed: list[str] = []
+        recorded = False
+        event_id = 0
         message_id = getattr(message, "id", None)
         if dry_run:
             # 同じメッセージの再編集で回数が増えないよう、記録済みかは読み取りで確認する。
@@ -1186,21 +1220,24 @@ class AntiRaid(commands.Cog):
                 else:
                     failed.append("Webhook の削除に失敗しました")
             action = "+".join(performed) if performed else "failed"
-            if event_id:
+            if recorded and event_id:
+                # 同じメッセージの再配信で、成功した記録を失敗で上書きしない。
                 await bot_guard.set_event_detail(self.bot.db, event_id, action)
             preview = _describe_guard_actions(performed)
 
-        await detections.record(
-            self.bot.db,
-            guild_id=guild.id,
-            user_id=target_id,
-            rule=rule,
-            heat=0.0,
-            action=action,
-            dry_run=dry_run,
-            channel_id=message.channel.id,
-            message_id=message_id,
-        )
+        if dry_run or recorded:
+            # 同じメッセージの編集で検知件数が増えないようにする（ドライランは毎回残す）。
+            await detections.record(
+                self.bot.db,
+                guild_id=guild.id,
+                user_id=target_id,
+                rule=rule,
+                heat=0.0,
+                action=action,
+                dry_run=dry_run,
+                channel_id=message.channel.id,
+                message_id=message_id,
+            )
         title = "🧹 外部 Bot/Webhook の投稿を検知（お試し監視）" if dry_run else "🧹 外部 Bot/Webhook の投稿を検知"
         source = f"Webhook（`{webhook_id}`）" if is_webhook else f"Bot: {message.author.mention}"
         embed = warning_embed(title, f"送信元: {source}")
@@ -1607,31 +1644,39 @@ class AntiRaid(commands.Cog):
         """外部 Bot・Webhook が投稿を編集して荒らしのシグナルを入れた場合も監視する。
 
         `on_message_edit` はキャッシュにあるメッセージしか届かないため、再起動前の投稿や
-        キャッシュから落ちた投稿も拾える `on_raw_message_edit` を使う。
+        キャッシュから落ちた投稿・スレッドも拾える `on_raw_message_edit` を使う。
+        `payload.message` は discord.py 2.5 以降にしか無いので使わず、payload のデータと
+        取得したメッセージだけで判定する（部分更新で著者が省略されても取得して確認する）。
         """
         if payload.guild_id is None:
             return
-        message = payload.message
+        guild = self.bot.get_guild(payload.guild_id)
+        if guild is None:
+            return
+        data = payload.data or {}
+        author_data = data.get("author") or {}
+        cached = getattr(payload, "cached_message", None)
+        known_bot = bool(author_data.get("bot") or data.get("webhook_id"))
+        if cached is not None:
+            if self.bot.user is not None and cached.author.id == self.bot.user.id:
+                return
+            known_bot = known_bot or bool(cached.author.bot) or _message_webhook_id(cached) is not None
+        # 著者が分かっていて人間の編集なら、取得せずに終わる。
+        if "author" in data and not known_bot:
+            return
+        channel = await self._resolve_channel(guild, payload.channel_id)
+        if channel is None:
+            return
+        try:
+            message = await channel.fetch_message(payload.message_id)
+        except (discord.NotFound, discord.Forbidden, discord.HTTPException):
+            return
         if self.bot.user is not None and message.author.id == self.bot.user.id:
             return
         if not (message.author.bot or _message_webhook_id(message) is not None):
             return
-        cached = payload.cached_message
-        if (
-            cached is not None
-            and cached.content == message.content
-            and list(getattr(cached, "embeds", []) or []) == list(getattr(message, "embeds", []) or [])
-        ):
-            return  # ピン留めなど本文・Embed が変わらない編集
-        if message.guild is None:
-            guild = self.bot.get_guild(payload.guild_id)
-            channel = guild.get_channel(payload.channel_id) if guild is not None else None
-            if channel is None:
-                return
-            try:
-                message = await channel.fetch_message(payload.message_id)
-            except (discord.NotFound, discord.Forbidden, discord.HTTPException):
-                return
+        if cached is not None and not _message_changed(cached, message):
+            return  # 本文・Embed・メンションが変わらない編集（ピン留めなど）
         await self._guard_external_message(message)
 
     # -- アンチレイド -------------------------------------------------------

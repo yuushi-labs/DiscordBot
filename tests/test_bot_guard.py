@@ -93,9 +93,15 @@ class FakeChannel:
         self.id = channel_id
         self.parent_id = None
         self.mention = f"<#{channel_id}>"
+        self.fetch_result: object | None = None
 
     def permissions_for(self, member: object) -> discord.Permissions:
         return discord.Permissions(manage_messages=True, manage_webhooks=True)
+
+    async def fetch_message(self, message_id: int) -> object:
+        if self.fetch_result is None:
+            raise discord.NotFound(types.SimpleNamespace(status=404, reason="Not Found"), "unknown message")
+        return self.fetch_result
 
 
 class FakeAuditIterator:
@@ -120,6 +126,7 @@ class FakeGuild:
         self.vanity_url_code = None
         self.entries: list[types.SimpleNamespace] = []
         self.members: dict[int, FakeMember] = {}
+        self.channels: dict[int, FakeChannel] = {}
         self.me = FakeMember(
             member_id=999,
             guild=self,
@@ -132,6 +139,8 @@ class FakeGuild:
         return self.members.get(member_id)
 
     def get_channel(self, channel_id: int) -> FakeChannel | None:
+        if channel_id in self.channels:
+            return self.channels[channel_id]
         return FakeChannel() if channel_id == LOG_CHANNEL else None
 
     def audit_logs(self, *, limit: int = 10, action: object = None) -> FakeAuditIterator:
@@ -161,14 +170,13 @@ def _entry(*, user: object, target_id: int, age_seconds: int = 5) -> types.Simpl
 
 
 def _edit_payload(before: object, after: object) -> types.SimpleNamespace:
-    """`on_raw_message_edit` の payload（キャッシュあり・なしの両方に使う）。"""
+    """`on_raw_message_edit` の payload（discord.py 2.4 相当。`message` 属性は持たない）。"""
     return types.SimpleNamespace(
         guild_id=GUILD,
         channel_id=after.channel.id,
         message_id=after.id,
-        data={},
+        data={"author": {"bot": True}},
         cached_message=before,
-        message=after,
     )
 
 
@@ -200,6 +208,8 @@ def _message(
         message.deleted = True
 
     message.delete = delete
+    message.channel.fetch_result = message
+    guild.channels[message.channel.id] = message.channel
     return message
 
 
@@ -668,7 +678,7 @@ async def test_bot_removal_is_recorded_in_punishment_history(bot, db, monkeypatc
     assert history and history[0].action == moderation.ACTION_KICK
 
 
-async def test_edited_message_does_not_add_a_second_strike(bot, db):
+async def test_edited_message_does_not_add_a_second_strike(bot, db, monkeypatch):
     await _enable(db, bot_webhook_guard_enabled=True, webhook_auto_delete_enabled=True)
     cog = bot.get_cog("AntiRaid")
     _capture_logs(cog)
@@ -676,6 +686,7 @@ async def test_edited_message_does_not_add_a_second_strike(bot, db):
     author = FakeMember(member_id=901, guild=guild, bot=True)
     webhook = FakeWebhook(guild_id=GUILD, webhook_id=901)
     bot.fetch_webhook = AsyncMock(return_value=webhook)
+    monkeypatch.setattr(bot, "get_guild", lambda guild_id: guild)
 
     original = _message(guild, author=author, content="普通のお知らせ", webhook_id=901, message_id=700)
     await cog.on_message(original)
@@ -782,22 +793,22 @@ def test_antibot_id_parser_rejects_unicode_digits_and_help_shows_moderator_badge
     assert "管理者/Mod" in permission_badge(command)
 
 
-async def test_raw_edit_of_an_uncached_message_is_checked(bot, db):
+async def test_raw_edit_of_an_uncached_message_is_checked(bot, db, monkeypatch):
     """キャッシュに無い（再起動前の）投稿でも、編集で招待が入れば削除する。"""
     await _enable(db, bot_webhook_guard_enabled=True)
     cog = bot.get_cog("AntiRaid")
     _capture_logs(cog)
     guild = FakeGuild()
     author = FakeMember(member_id=901, guild=guild, bot=True)
+    monkeypatch.setattr(bot, "get_guild", lambda guild_id: guild)
 
     edited = _message(guild, author=author, content="discord.gg/evil", webhook_id=901, message_id=730)
     payload = types.SimpleNamespace(
         guild_id=GUILD,
         channel_id=edited.channel.id,
         message_id=edited.id,
-        data={},
+        data={"author": {"bot": True}},
         cached_message=None,
-        message=edited,
     )
     await cog.on_raw_message_edit(payload)
     assert edited.deleted is True
@@ -825,3 +836,45 @@ async def test_same_message_is_recorded_once_even_if_delivered_twice(db):
     )
     assert recorded is False and hits == 1
     assert second == first
+
+
+async def test_mention_only_edit_is_checked(bot, db, monkeypatch):
+    """本文が同じでも、メンションの変化（@everyone 化）は監視対象にする。"""
+    await _enable(db, bot_webhook_guard_enabled=True)
+    cog = bot.get_cog("AntiRaid")
+    _capture_logs(cog)
+    guild = FakeGuild()
+    author = FakeMember(member_id=901, guild=guild, bot=True)
+    monkeypatch.setattr(bot, "get_guild", lambda guild_id: guild)
+
+    before = _message(guild, author=author, content="hello", webhook_id=901, message_id=750)
+    after = _message(guild, author=author, content="hello", webhook_id=901, message_id=750, everyone=True, embeds=[])
+    await cog.on_raw_message_edit(_edit_payload(before, after))
+    assert after.deleted is True
+
+
+async def test_duplicate_delivery_does_not_overwrite_recorded_action(bot, db, monkeypatch):
+    """再配信で削除に失敗しても、先に成功した処置の記録と検知件数を壊さない。"""
+    await _enable(db, bot_webhook_guard_enabled=True)
+    cog = bot.get_cog("AntiRaid")
+    _capture_logs(cog)
+    guild = FakeGuild()
+    author = FakeMember(member_id=901, guild=guild, bot=True)
+
+    message = _message(guild, author=author, content="discord.gg/evil", webhook_id=901, message_id=760)
+    await cog.on_message(message)
+
+    async def not_found() -> None:
+        raise discord.HTTPException(types.SimpleNamespace(status=404, reason="Not Found"), "gone")
+
+    message.delete = not_found  # 2 回目は Discord 側ですでに消えている
+    await cog.on_message(message)
+
+    cursor = await db.conn.execute(
+        "SELECT detail FROM bot_guard_events WHERE guild_id = ? AND message_id = ?",
+        (GUILD, 760),
+    )
+    row = await cursor.fetchone()
+    await cursor.close()
+    assert row is not None and row["detail"] == "delete"
+    assert len(await detections.recent(db, guild_id=GUILD)) == 1
