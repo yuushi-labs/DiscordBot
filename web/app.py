@@ -88,6 +88,7 @@ WEIGHT_LABELS = {
     "everyone": "@everyone・@here",
     "mass_mention": "大量メンション",
     "similar": "類似文の連投",
+    "cross_spam": "複数人の分散スパム（クロスユーザー連投）",
     "rapid": "連投",
     "emoji": "絵文字の過多（スタンプは数えません）",
     "link": "通常リンク",

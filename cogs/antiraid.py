@@ -38,6 +38,7 @@ from services import (
     punishment_notice,
     raid,
     slowmode,
+    timeutil,
     tuning,
     view_state,
 )
@@ -475,15 +476,15 @@ class AntiRaid(commands.Cog):
         self._channel_recent: dict[tuple[int, int], deque[antispam.ChannelPost]] = defaultdict(
             lambda: deque(maxlen=tuning.CHANNEL_HISTORY_MAX)
         )
-        # 同じ顔ぶれのクラスタで通知を繰り返さないための記録（チャンネル単位）。
-        self._cross_alert: dict[tuple[int, int], tuple[float, frozenset[int]]] = {}
+        # 同じ顔ぶれのクラスタで通知を繰り返さないための記録（チャンネル + 顔ぶれ単位）。
+        self._cross_alert: dict[tuple[int, int, frozenset[int]], float] = {}
         # 分散スパムで Heat を加算した時刻（ユーザー単位。同じ人に繰り返し加算しない）。
         self._cross_heat: dict[tuple[int, int], float] = {}
         self._last_stage: dict[tuple[int, int], str] = {}
         self._joins: dict[int, deque[float]] = defaultdict(deque)
         self._audit_counts: dict[tuple[int, int, str], deque[float]] = defaultdict(deque)
         self._audit_cooldown: dict[tuple[int, int, str], float] = {}
-        self._invite_cache: dict[int, tuple[float, set[str]]] = {}
+        self._invite_cache: dict[int, tuple[float, set[str], bool]] = {}
         self._views: list[discord.ui.View] = []
         # Jev AI（TypeSafe）による補助判定。API キー未設定・ギルド未 opt-in なら何もしない。
         self.ai = ai_moderation.AiModerator(self.bot.db)
@@ -502,6 +503,10 @@ class AntiRaid(commands.Cog):
         self._views = [DetectionReleaseView(self), PanicPanelView(self.bot), PanicConfirmView(self.bot)]
         for view in self._views:
             self.bot.add_view(view)
+        # 接続済みの Bot に読み込み直したときは `on_ready` が来ないため、ここでも開始する
+        # （reload で復元タスクが止まったままにならないように）。
+        if self.bot.is_ready() and not self._slowmode_restore.is_running():
+            self._slowmode_restore.start()
 
     async def cog_unload(self) -> None:
         if self._slowmode_restore.is_running():
@@ -524,7 +529,11 @@ class AntiRaid(commands.Cog):
 
     @tasks.loop(seconds=tuning.SLOWMODE_RESTORE_CHECK_SECONDS)
     async def _slowmode_restore(self) -> None:
-        await self.restore_slowmodes()
+        try:
+            await self.restore_slowmodes()
+        except Exception:
+            # タスクが例外で止まると、以降どのチャンネルも復元されなくなる。
+            logger.exception("一時スローモードの自動復元タスクでエラーが発生しました")
 
     async def restore_slowmodes(self, *, now: datetime | None = None) -> int:
         """復元予定時刻を過ぎた一時スローモードを元の秒数に戻す（再起動後も動く）。
@@ -539,30 +548,72 @@ class AntiRaid(commands.Cog):
             return 0
         restored = 0
         for guard in guards:
-            channel = self.bot.get_channel(guard.channel_id)
-            if channel is None:
-                await slowmode.finish(self.bot.db, guard.channel_id)
-                continue
-            try:
-                await channel.edit(
-                    slowmode_delay=slowmode.restore_delay(guard),
-                    reason="荒らし対策: 一時スローモードの自動復元",
-                )
-            except discord.NotFound:
-                await slowmode.finish(self.bot.db, guard.channel_id)
-                continue
-            except discord.Forbidden:
-                logger.warning("権限がないため一時スローモードを戻せませんでした channel=%s", guard.channel_id)
-                await slowmode.finish(self.bot.db, guard.channel_id)
-                continue
-            except discord.HTTPException:
-                # 一時的な失敗は次回の周期で再試行する（記録は閉じない）。
-                logger.warning("一時スローモードの復元に失敗しました（再試行します） channel=%s", guard.channel_id)
-                continue
-            await slowmode.finish(self.bot.db, guard.channel_id)
-            restored += 1
+            if await self._restore_guard(guard):
+                restored += 1
         self._prune_channel_history()
         return restored
+
+    async def _restore_guard(self, guard: slowmode.ChannelGuard) -> bool:
+        """1 件の一時スローモードを戻す。戻せた（又は閉じてよいと判断した）ら True。
+
+        キャッシュに無いチャンネルは API で取り直す（ギルドが一時的に利用できないだけの
+        ことがあり、そこで諦めると 10 秒のまま残ってしまう）。権限不足・接続断は
+        記録を残して次の周期で再試行し、一定時間たっても戻せないときだけ諦める。
+        """
+        channel = self.bot.get_channel(guard.channel_id)
+        if channel is None:
+            try:
+                channel = await self.bot.fetch_channel(guard.channel_id)
+            except discord.NotFound:
+                await self._close_guard(guard)
+                return False
+            except (discord.Forbidden, discord.HTTPException):
+                logger.warning("チャンネルを取得できないため復元を保留します channel=%s", guard.channel_id)
+                return await self._abandon_stale_guard(guard)
+        current = max(0, int(getattr(channel, "slowmode_delay", 0) or 0))
+        if not slowmode.still_ours(guard, current):
+            # モデレーターが後から変えた値は上書きしない（自動復元だけ閉じる）。
+            logger.info("スローモードが変更済みのため自動復元しません channel=%s", guard.channel_id)
+            await self._close_guard(guard)
+            return False
+        try:
+            await channel.edit(
+                slowmode_delay=slowmode.restore_delay(guard),
+                reason="荒らし対策: 一時スローモードの自動復元",
+            )
+        except discord.NotFound:
+            await self._close_guard(guard)
+            return False
+        except discord.Forbidden:
+            logger.warning("権限がないため一時スローモードを戻せませんでした channel=%s", guard.channel_id)
+            return await self._abandon_stale_guard(guard)
+        except discord.HTTPException:
+            # 一時的な失敗は次回の周期で再試行する（記録は閉じない）。
+            logger.warning("一時スローモードの復元に失敗しました（再試行します） channel=%s", guard.channel_id)
+            return False
+        await self._close_guard(guard)
+        return True
+
+    async def _close_guard(self, guard: slowmode.ChannelGuard) -> None:
+        """復元待ちを閉じる（DB 失敗でタスク全体を止めない）。"""
+        try:
+            await slowmode.finish(self.bot.db, guard.channel_id)
+        except Exception:
+            logger.exception("一時スローモードの記録を閉じられませんでした channel=%s", guard.channel_id)
+
+    async def _abandon_stale_guard(self, guard: slowmode.ChannelGuard) -> bool:
+        """権限不足などが続いたガードを、一定時間後に諦めて閉じるか判定する。"""
+        applied_at = timeutil.parse_datetime(guard.applied_at)
+        now = datetime.now(UTC)
+        if applied_at is None or (now - applied_at).total_seconds() >= tuning.SLOWMODE_RESTORE_MAX_AGE_SECONDS:
+            logger.warning(
+                "一時スローモードを戻せないまま期限を過ぎたため諦めます channel=%s（元 %s 秒）",
+                guard.channel_id,
+                guard.original_delay,
+            )
+            await self._close_guard(guard)
+            return False
+        return False
 
     def _prune_channel_history(self) -> None:
         """使われなくなったチャンネルの履歴・クラスタ記録をメモリから捨てる。"""
@@ -575,8 +626,7 @@ class AntiRaid(commands.Cog):
         for key in idle:
             self._channel_recent.pop(key, None)
         for mapping in (self._cross_alert, self._cross_heat):
-            for key, value in list(mapping.items()):
-                stamp = value[0] if isinstance(value, tuple) else value
+            for key, stamp in list(mapping.items()):
                 if now - stamp > _CHANNEL_HISTORY_IDLE_SECONDS:
                     mapping.pop(key, None)
 
@@ -650,22 +700,28 @@ class AntiRaid(commands.Cog):
             return False
         return True
 
-    async def _own_invite_codes(self, guild: discord.Guild) -> set[str]:
-        """自サーバーの招待コード（5 分キャッシュ）。取得できなければ空集合。"""
+    async def _own_invite_codes(self, guild: discord.Guild) -> tuple[set[str], bool]:
+        """自サーバーの招待コード（5 分キャッシュ）と、一覧を取得できたか。
+
+        取得に失敗したときはバニティ URL だけの不完全な集合になる。招待コードを
+        「自サーバーのものではない」と決めつけないよう、呼び出し側は 2 つ目の戻り値を見る。
+        """
         cached = self._invite_cache.get(guild.id)
         now = time.monotonic()
         if cached is not None and now - cached[0] < 300:
-            return cached[1]
+            return cached[1], cached[2]
         codes: set[str] = set()
         if guild.vanity_url_code:
             codes.add(guild.vanity_url_code)
+        verified = True
         try:
             for invite in await guild.invites():
                 codes.add(invite.code)
         except discord.HTTPException:
+            verified = False
             logger.debug("招待一覧を取得できませんでした guild=%s", guild.id)
-        self._invite_cache[guild.id] = (now, codes)
-        return codes
+        self._invite_cache[guild.id] = (now, codes, verified)
+        return codes, verified
 
     async def _quarantine(self, member: discord.Member, settings: GuildSettings) -> str:
         """隔離ロールを付与する。ロールが無い/消えている場合はタイムアウトで代用し、実際の処置を返す。"""
@@ -944,6 +1000,18 @@ class AntiRaid(commands.Cog):
         )
 
     # -- アンチスパム -------------------------------------------------------
+    def _can_manage_channel(self, channel: discord.abc.GuildChannel) -> bool:
+        """そのチャンネルで `channel.edit()` できるか（チャンネル上書きを反映して判定する）。"""
+        me = getattr(channel.guild, "me", None)
+        if me is None:
+            return False
+        try:
+            return bool(channel.permissions_for(me).manage_channels)
+        except (AttributeError, TypeError):
+            # 判定できない種類のチャンネルはギルド全体の権限で代用する。
+            permissions = getattr(me, "guild_permissions", None)
+            return bool(permissions and permissions.manage_channels)
+
     async def _guard_channel(self, channel: discord.abc.GuildChannel, settings: GuildSettings) -> str:
         """検知したチャンネルを一時スローモードにする。実行したこと（又はできなかった理由）を返す。
 
@@ -955,15 +1023,18 @@ class AntiRaid(commands.Cog):
             return f"処置せずログのみ（本番なら {seconds} 秒の一時スローモード）"
         if not isinstance(channel, discord.TextChannel):
             return "テキストチャンネル以外なのでスローモードは変更せず通知のみ"
-        me = channel.guild.me
-        if me is None or not me.guild_permissions.manage_channels:
+        if not self._can_manage_channel(channel):
             return "Bot にチャンネル管理権限がないため通知のみ"
         original = max(0, int(getattr(channel, "slowmode_delay", 0) or 0))
         if original >= seconds:
             # すでに同じかそれ以上に遅い。元の値を壊さないよう触らない。
             return f"すでにスローモード {original} 秒のため変更なし"
         guard = await slowmode.begin(
-            self.bot.db, guild_id=channel.guild.id, channel_id=channel.id, original_delay=original
+            self.bot.db,
+            guild_id=channel.guild.id,
+            channel_id=channel.id,
+            original_delay=original,
+            applied_delay=seconds,
         )
         if guard is None:
             return "一時スローモードはクールダウン中（又は発動中）のため通知のみ"
@@ -983,6 +1054,8 @@ class AntiRaid(commands.Cog):
         settings: GuildSettings,
         now: float,
         own_invite_codes: set[str],
+        *,
+        include_invites: bool = True,
     ) -> bool:
         """チャンネル直近の投稿から分散スパムを検知し、Heat 加算・通知・一時スローモードを行う。
 
@@ -999,21 +1072,19 @@ class AntiRaid(commands.Cog):
             content=message.content,
             now=now,
             own_invite_codes=own_invite_codes,
+            include_invites=include_invites,
         )
         posts.append(antispam.ChannelPost(author_id=message.author.id, content=message.content, timestamp=now))
         if cluster is None:
             return False
 
         # 同じ顔ぶれのクラスタで、短時間に何度も通知・加算を繰り返さない。
-        members = frozenset(cluster.author_ids)
-        previous = self._cross_alert.get(channel_key)
-        if (
-            previous is not None
-            and previous[1] == members
-            and now - previous[0] < tuning.CROSS_SPAM_CLUSTER_COOLDOWN_SECONDS
-        ):
+        # 別の顔ぶれのクラスタが交互に来ても、それぞれのクールダウンを保つ。
+        alert_key = (*channel_key, frozenset(cluster.author_ids))
+        previous = self._cross_alert.get(alert_key)
+        if previous is not None and now - previous < tuning.CROSS_SPAM_CLUSTER_COOLDOWN_SECONDS:
             return True
-        self._cross_alert[channel_key] = (now, members)
+        self._cross_alert[alert_key] = now
 
         weight = antispam.total_weight([antispam.Signal("cross_spam")], heat.weights_for(settings.overrides))
         added: dict[int, float] = {}
@@ -1071,7 +1142,7 @@ class AntiRaid(commands.Cog):
         key = (message.guild.id, message.author.id)
         history = self._recent[key]
         now = time.monotonic()
-        own_invite_codes = await self._own_invite_codes(message.guild)
+        own_invite_codes, invites_verified = await self._own_invite_codes(message.guild)
         signals = antispam.detect_signals(
             message.content,
             mention_count=len(message.mentions) + len(message.role_mentions),
@@ -1086,18 +1157,31 @@ class AntiRaid(commands.Cog):
             signals.append(similar)
         history.append((now, message.content))
 
+        # 個人単位の判定を先に確定させる（分散スパムの Heat が同じ投稿の処置段階を
+        # 押し上げないように、処置を決めた後にクラスタを見る）。
+        if signals:
+            await self._handle_local_signals(message, settings, key, signals)
+
         # 複数人の分散スパム（クロスユーザー連投）。個人単位のシグナルが無くても、
         # チャンネル内で別ユーザーの投稿と類似又は同じリンクでつながれば検知する。
-        clustered = await self._handle_cross_spam(message, settings, now, own_invite_codes)
-
-        if not signals:
-            # ローカルで何も検知しない投稿だけを AI へ回す。
-            # リンクのみ・連投・類似文・NG ワード（シグナルあり）と、分散スパムとして
-            # 処置済みの投稿はここに来ない。
-            if not clustered:
-                await self._ai_review(message, settings)
+        clustered = await self._handle_cross_spam(
+            message, settings, now, own_invite_codes, include_invites=invites_verified
+        )
+        if signals:
             return
 
+        # ローカルでも分散スパムでも検知しなかった投稿だけを AI へ回す。
+        if not clustered:
+            await self._ai_review(message, settings)
+
+    async def _handle_local_signals(
+        self,
+        message: discord.Message,
+        settings: GuildSettings,
+        key: tuple[int, int],
+        signals: list[antispam.Signal],
+    ) -> None:
+        """1 投稿分のシグナルから Heat を加算し、段階的処置・記録・通知を行う。"""
         weights = heat.weights_for(settings.overrides)
         total_heat, stage = await heat.register_violation(
             self.bot.db,

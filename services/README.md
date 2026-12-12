@@ -98,7 +98,7 @@
 | `backups` | `services/backup.py` | サーバー構成スナップショット（種別 `kind`・作成者・SHA-256 ハッシュ・payload 形式・ロール/チャンネル数・サイズ） |
 | `backup_config` | `services/backup.py` | ギルドごとの定期自動保存の設定（ON/OFF・間隔・前回の自動保存/ハッシュ・前回の見送り理由・最終変更者） |
 | `lockdowns` | `services/lockdown.py` | 緊急ロックダウンの復旧情報（有効なものはギルドごとに 1 件） |
-| `channel_guards` | `services/slowmode.py` | 分散スパム検知時の一時スローモード（元の秒数・発動中フラグ・復元予定時刻・最終発動時刻） |
+| `channel_guards` | `services/slowmode.py` | 分散スパム検知時の一時スローモード（元の秒数・設定した秒数・発動中フラグ・復元予定時刻・最終発動時刻） |
 | `rolepanel_panels` | `services/rolepanel.py` | ロールパネルの設定（メッセージ ID キー） |
 | `welcome_settings` | `services/welcome.py` | ギルドごとの入退室メッセージ・Embed（タイトル/カラー）・自動ロール・有効フラグ |
 | `ticket_panels` | `services/tickets.py` | チケットパネルの設定と連番 |
@@ -259,12 +259,13 @@
 | `detect_signals(content, *, mention_count, everyone, emoji_count, own_invite_codes)` | 1 メッセージ分の `Signal` 一覧（自サーバーの招待は除外） |
 | `count_emojis(content)` | Unicode（ZWJ・肌色・国旗・キーキャップを 1 個と数える）/ カスタム絵文字の数 |
 | `extract_invite_codes(content)` / `has_foreign_invite(content, own_codes)` | 招待コードの抽出と他サーバー判定 |
-| `extract_links(content, *, own_invite_codes)` | 外部リンクの正規化セット（招待は `invite:<コード>`。`http`/`https`・末尾スラッシュは同一視） |
+| `extract_links(content, *, own_invite_codes, include_invites)` | 外部リンクの正規化セット（招待は `invite:<コード>`。`http`/`https`・末尾スラッシュは同一視し、ホストだけ小文字化してパス・クエリの大文字小文字は区別する） |
 | `detect_rapid(timestamps, now, *, window, threshold)` | 連投判定 |
 | `detect_similar(recent_contents, content)` | 類似文の連投判定（同一ユーザー） |
 | `is_similar(a, b, *, ratio)` | 類似度判定（全体が 0.9 未満でも、ソルトを除いた核で判定する） |
 | `looks_like_salt(token)` / `strip_salt(content)` / `core_of(content)` | 末尾・先頭のソルトの判定と除去、核の取得 |
-| `detect_cross_spam(history, *, author_id, content, now, window, min_users, own_invite_codes)` | 別ユーザー 3 人以上が「核の類似」又は「同じリンク」でつながったときだけ `CrossSpamCluster`（一致した投稿者だけ）を返す。件数だけでは発火しない |
+| `detect_cross_spam(history, *, author_id, content, now, window, min_users, link_min_users, own_invite_codes, include_invites)` | 別ユーザーが「核の類似」（3 人以上）又は「同じ 1 つのリンク」（招待 3 人以上・通常 URL 4 人以上）でつながったときだけ `CrossSpamCluster`（一致した投稿者だけ）を返す。件数だけでは発火しない |
+| `is_similar_cross_user(a, b)` | 別ユーザー同士の「同じ文面のばらまき」判定。短い同一文（`草`・`おはよう`）は対象外 |
 | `total_weight(signals, weights=None)` | 合計配点 |
 | `combine_rule(signals)` | ルール名（`invite+emoji` など） |
 
@@ -272,7 +273,9 @@
 
 - **短文は緩めない**: 本文全体の類似が 0.9 未満のときだけ核で比べる。核が 10 文字未満のものは核比較を行わない（`おはよう 1` と `おはよう 2` を誤検知しないため）。例外は「両方の投稿からソルトを除けた」場合で、核が 4 文字以上なら同じ文の使い回しとみなす。
 - **ソルトの条件**: 6〜40 文字の ASCII 英数字・`-`・`_` で、英字を 1 文字以上含み、数字 2 つ以上（又は数字＋大文字小文字の混在／記号）のもの。`1` や `!!`、`server` のような自然な語はソルト扱いしない。
-- **リンクは別枠**: クロスユーザー判定の本文類似はリンク部分を除いて比べ、リンクの共有は別に数える（同じサーバー招待を別々の文で貼るのは誤検知しない）。
+- **リンクは別枠**: クロスユーザー判定の本文類似はリンク部分を除いて比べ、リンクの共有は別に数える（同じサーバー招待を別々の文で貼るのは誤検知しない）。URL はリンクごとに人数を数え、別々のリンクを足し合わせない。
+- **ソルトが無い組は緩めない**: 核比較（0.8・包含率 0.9）は、どちらかから実際にソルトを除去できたときだけ使う。前の文を引用して続きを書いただけの投稿を類似扱いにしないため。
+- **別ユーザーは短文を対象外**: 3 人が同じ「草」「おはよう」と返すのは会話なので、クロスユーザー判定では核 10 文字未満の同一文を数えない（両方にソルトがある場合だけ 4 文字以上で同一文とみなす）。同一ユーザーの連投（`is_similar`）は従来どおり同一文も検知する。
 
 ## services/slowmode.py — 一時スローモード
 
@@ -285,11 +288,11 @@
 
 | 関数 | 説明 |
 | --- | --- |
-| `begin(db, *, guild_id, channel_id, original_delay, hold_seconds, cooldown_seconds, now)` | 一時スローモードを開始（実行中・クールダウン中は `None`） |
+| `begin(db, *, guild_id, channel_id, original_delay, applied_delay, hold_seconds, cooldown_seconds, now)` | 一時スローモードを開始（実行中・クールダウン中は `None`） |
 | `due(db, *, now)` | 復元予定時刻を過ぎた発動中のガード一覧 |
 | `finish(db, channel_id)` | 復元済みとして閉じる（クールダウンは維持） |
 | `get(db, channel_id)` / `active_guards(db, guild_id)` | 1 件取得 / ギルドの発動中一覧 |
-| `should_trigger(last_trigger_at, now, cooldown_seconds)` / `restore_delay(guard)` | クールダウン判定（純粋関数）/ 復元する秒数 |
+| `should_trigger(last_trigger_at, now, cooldown_seconds)` / `restore_delay(guard)` / `still_ours(guard, current_delay)` | クールダウン判定 / 復元する秒数 / 現在値がガードの設定したままか（純粋関数） |
 
 ## services/raid.py — アンチレイド
 

@@ -72,6 +72,9 @@ SALT_CONTAINMENT_RATIO: Final[float] = 0.9
 CHANNEL_HISTORY_WINDOW_SECONDS: Final[int] = 12
 CHANNEL_HISTORY_MAX: Final[int] = 50
 CROSS_SPAM_MIN_USERS: Final[int] = 3
+# 通常の URL の共有だけでクラスタとする人数。イベント中に同じ動画リンクを数人が貼るのを
+# 誤検知しないよう、招待（3 人）より 1 人多くする。
+CROSS_SPAM_LINK_MIN_USERS: Final[int] = 4
 # 同じ顔ぶれのクラスタで Heat と通知を繰り返さない間隔。
 CROSS_SPAM_CLUSTER_COOLDOWN_SECONDS: Final[int] = 60
 
@@ -83,6 +86,8 @@ CROSS_SPAM_SLOWMODE_RESTORE_SECONDS: Final[int] = 300
 CROSS_SPAM_SLOWMODE_COOLDOWN_SECONDS: Final[int] = 600
 # 復元待ちを確認する間隔（タスクの周期）。
 SLOWMODE_RESTORE_CHECK_SECONDS: Final[int] = 30
+# 復元できない状態（権限不足・接続断）が続いたときに諦めるまでの時間。
+SLOWMODE_RESTORE_MAX_AGE_SECONDS: Final[int] = 24 * 60 * 60
 
 # --- 段階的処置のパラメータ ------------------------------------------------
 STAGE_ORDER: Final[tuple[str, ...]] = ("delete", "warn", "timeout", "quarantine", "kick", "ban")

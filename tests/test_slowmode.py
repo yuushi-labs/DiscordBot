@@ -61,6 +61,23 @@ async def test_active_guards_lists_only_active(db):
     assert guards[0].original_delay == 5
 
 
+def test_still_ours_detects_moderator_changes():
+    guard = slowmode.ChannelGuard(
+        channel_id=CHANNEL,
+        guild_id=GUILD,
+        original_delay=0,
+        applied_delay=10,
+        active=True,
+        applied_at=_at().isoformat(),
+        restore_at=_at(300).isoformat(),
+        last_trigger_at=_at().isoformat(),
+    )
+    assert slowmode.still_ours(guard, 10) is True
+    # モデレーターが 30 秒へ変えた／解除した場合は、自動復元で上書きしない。
+    assert slowmode.still_ours(guard, 30) is False
+    assert slowmode.still_ours(guard, 0) is False
+
+
 async def test_begin_clamps_negative_delay(db):
     guard = await slowmode.begin(db, guild_id=GUILD, channel_id=CHANNEL, original_delay=-10, now=_at())
     assert guard is not None

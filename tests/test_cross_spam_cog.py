@@ -8,6 +8,7 @@
 
 from __future__ import annotations
 
+import types
 from datetime import UTC, datetime, timedelta
 from unittest.mock import AsyncMock, MagicMock
 
@@ -46,8 +47,14 @@ def _channel(*, slowmode_delay: int = 0, manage_channels: bool = True, log_chann
     channel.id = CHANNEL
     channel.mention = f"<#{CHANNEL}>"
     channel.slowmode_delay = slowmode_delay
-    channel.edit = AsyncMock()
+
+    async def _edit(*, slowmode_delay: int | None = None, reason: str | None = None) -> None:
+        if slowmode_delay is not None:
+            channel.slowmode_delay = slowmode_delay
+
+    channel.edit = AsyncMock(side_effect=_edit)
     channel.send = AsyncMock()
+    channel.permissions_for = MagicMock(return_value=discord.Permissions(manage_channels=manage_channels))
     guild = MagicMock()
     guild.id = GUILD
     guild.name = "永山テストサーバー"
@@ -216,12 +223,13 @@ async def test_shared_link_cluster_is_detected(bot, db):
         "見てこれ https://evil.example/join",
         "登録はここから https://evil.example/join",
         "まだ間に合う https://evil.example/join",
+        "ここから https://evil.example/join",
     ]
     for index, content in enumerate(contents):
         await cog.on_message(_message(content, author=_member(7000 + index), channel=channel, message_id=1100 + index))
 
     # リンク単体のシグナル（1.0）に分散スパム（6.0）が上乗せされる。
-    for index in range(3):
+    for index in range(4):
         assert await _get_heat(db, 7000 + index) == pytest.approx(7.0, abs=0.1)
     log = channel.guild.get_channel(LOG_CHANNEL)
     titles = [call.kwargs["embed"].title for call in log.send.await_args_list]
@@ -248,4 +256,115 @@ async def test_restore_slowmodes_returns_original_delay(bot, db):
     later = datetime.now(UTC) + timedelta(seconds=tuning.CROSS_SPAM_SLOWMODE_RESTORE_SECONDS + 1)
     assert await cog.restore_slowmodes(now=later) == 1
     assert channel.edit.await_args.kwargs["slowmode_delay"] == 7
+    assert await slowmode.active_guards(db, GUILD) == []
+
+
+async def test_short_identical_replies_are_not_cluster(bot, db):
+    # 13: 3 人が同じ「草」と返すのは会話。Heat も通知もスローモードも付かない。
+    await _enable(db)
+    cog = _cog(bot)
+    channel = _channel()
+    for index in range(3):
+        await cog.on_message(_message("草", author=_member(9000 + index), channel=channel, message_id=1300 + index))
+
+    for index in range(3):
+        assert await _get_heat(db, 9000 + index) == 0.0
+    assert channel.edit.await_count == 0
+    assert channel.guild.get_channel(LOG_CHANNEL).send.await_count == 0
+
+
+async def test_cluster_heat_does_not_escalate_the_same_message(bot, db):
+    # 3: 分散スパムの Heat で、その投稿だけが削除・警告されない（処置は個人単位の判定だけ）。
+    await _enable(db)
+    cog = _cog(bot)
+    channel = _channel()
+    contents = [
+        "見てこれ https://evil.example/join",
+        "登録はここから https://evil.example/join",
+        "まだ間に合う https://evil.example/join",
+        "ここから https://evil.example/join",
+    ]
+    messages = []
+    for index, content in enumerate(contents):
+        message = _message(content, author=_member(9100 + index), channel=channel, message_id=1400 + index)
+        messages.append(message)
+        await cog.on_message(message)
+
+    # リンク単体では削除段階に届かないので、削除も警告も実行されない。
+    for message in messages:
+        message.delete.assert_not_awaited()
+    assert all(
+        call.kwargs.get("embed") is None or "警告" not in str(call.kwargs.get("embed").title)
+        for call in channel.send.await_args_list
+    )
+    # 分散スパムの通知は出ている。
+    titles = [call.kwargs["embed"].title for call in channel.guild.get_channel(LOG_CHANNEL).send.await_args_list]
+    assert any("分散スパム検知" in str(title) for title in titles)
+
+
+async def test_restore_uses_api_when_channel_is_not_cached(bot, db):
+    # 2: キャッシュに無いだけのチャンネルは API で取り直して復元する（諦めない）。
+    await _enable(db)
+    cog = _cog(bot)
+    channel = _channel(slowmode_delay=2)
+    for index, salt in enumerate(("a8F3kL9z", "x7K2pQ9", "m4N8vB2")):
+        await cog.on_message(
+            _message(
+                f"無料配布中です。今すぐこちらへ {salt}",
+                author=_member(9200 + index),
+                channel=channel,
+                message_id=1500 + index,
+            )
+        )
+    bot.get_channel = lambda channel_id: None  # type: ignore[method-assign]
+    bot.fetch_channel = AsyncMock(return_value=channel)  # type: ignore[method-assign]
+    later = datetime.now(UTC) + timedelta(seconds=tuning.CROSS_SPAM_SLOWMODE_RESTORE_SECONDS + 1)
+    assert await cog.restore_slowmodes(now=later) == 1
+    assert channel.slowmode_delay == 2
+    assert await slowmode.active_guards(db, GUILD) == []
+
+
+async def test_restore_keeps_guard_when_forbidden(bot, db):
+    # 2: 権限不足で戻せないときは記録を残し、次の周期で再試行する。
+    await _enable(db)
+    cog = _cog(bot)
+    channel = _channel(slowmode_delay=4)
+    for index, salt in enumerate(("a8F3kL9z", "x7K2pQ9", "m4N8vB2")):
+        await cog.on_message(
+            _message(
+                f"無料配布中です。今すぐこちらへ {salt}",
+                author=_member(9300 + index),
+                channel=channel,
+                message_id=1600 + index,
+            )
+        )
+    channel.edit = AsyncMock(
+        side_effect=discord.Forbidden(types.SimpleNamespace(status=403, reason="Forbidden"), "missing access")
+    )
+    bot.get_channel = lambda channel_id: channel if channel_id == CHANNEL else None  # type: ignore[method-assign]
+    later = datetime.now(UTC) + timedelta(seconds=tuning.CROSS_SPAM_SLOWMODE_RESTORE_SECONDS + 1)
+    assert await cog.restore_slowmodes(now=later) == 0
+    assert len(await slowmode.active_guards(db, GUILD)) == 1
+
+
+async def test_restore_does_not_undo_moderator_edit(bot, db):
+    # 5: モデレーターが後から変えたスローモードは自動復元で上書きしない。
+    await _enable(db)
+    cog = _cog(bot)
+    channel = _channel(slowmode_delay=0)
+    for index, salt in enumerate(("a8F3kL9z", "x7K2pQ9", "m4N8vB2")):
+        await cog.on_message(
+            _message(
+                f"無料配布中です。今すぐこちらへ {salt}",
+                author=_member(9400 + index),
+                channel=channel,
+                message_id=1700 + index,
+            )
+        )
+    channel.slowmode_delay = 30  # モデレーターが手で変更
+    channel.edit.reset_mock()
+    bot.get_channel = lambda channel_id: channel if channel_id == CHANNEL else None  # type: ignore[method-assign]
+    later = datetime.now(UTC) + timedelta(seconds=tuning.CROSS_SPAM_SLOWMODE_RESTORE_SECONDS + 1)
+    assert await cog.restore_slowmodes(now=later) == 0
+    channel.edit.assert_not_awaited()
     assert await slowmode.active_guards(db, GUILD) == []

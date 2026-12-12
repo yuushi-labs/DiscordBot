@@ -244,17 +244,108 @@ def test_cross_spam_excludes_unrelated_talkers_from_cluster():
 
 
 def test_cross_spam_detected_for_shared_link():
-    # 文面が違っても、同じ外部リンクを 3 人が貼ればクラスタとして検知する。
+    # 文面が違っても、同じ外部リンクを 4 人が貼ればクラスタとして検知する
+    # （通常の URL はイベント中の共有を誤検知しないよう 3 人では発火しない）。
     history = _posts(
         (1, "見てこれ https://evil.example/join", 100.0),
         (2, "登録はここから https://evil.example/join", 100.8),
+        (3, "まだ間に合う https://evil.example/join", 101.0),
     )
-    cluster = antispam.detect_cross_spam(
-        history, author_id=3, content="まだ間に合う https://evil.example/join", now=101.2
+    cluster = antispam.detect_cross_spam(history, author_id=4, content="ここから https://evil.example/join", now=101.2)
+    assert cluster is not None
+    assert cluster.kind == "link"
+    assert cluster.author_ids == (1, 2, 3, 4)
+
+
+def test_popular_link_shared_by_three_is_not_flagged():
+    # イベント中に同じ動画リンクを 3 人が貼るのは spam ではない。
+    history = _posts(
+        (1, "これ面白い https://youtu.be/abc123", 100.0),
+        (2, "見た https://youtu.be/abc123", 100.4),
     )
+    assert (
+        antispam.detect_cross_spam(history, author_id=3, content="おすすめ https://youtu.be/abc123", now=101.2) is None
+    )
+
+
+def test_foreign_invite_cluster_needs_three_users():
+    # 他サーバーの招待は宣伝の典型なので 3 人で検知する。
+    history = _posts(
+        (1, "招待 https://discord.gg/evilcode", 100.0),
+        (2, "こちら https://discord.gg/evilcode", 100.5),
+    )
+    cluster = antispam.detect_cross_spam(history, author_id=3, content="どうぞ https://discord.gg/evilcode", now=101.0)
     assert cluster is not None
     assert cluster.kind == "link"
     assert cluster.author_ids == (1, 2, 3)
+
+
+def test_unverified_invites_are_not_matched():
+    # 招待一覧を取得できないとき（include_invites=False）は招待で加点しない。
+    history = _posts(
+        (1, "招待 https://discord.gg/xyz987", 100.0),
+        (2, "こちら https://discord.gg/xyz987", 100.5),
+    )
+    assert (
+        antispam.detect_cross_spam(
+            history, author_id=3, content="どうぞ https://discord.gg/xyz987", now=101.0, include_invites=False
+        )
+        is None
+    )
+
+
+def test_two_different_links_are_not_summed():
+    # 別々のリンクを 1 人ずつ貼っただけでは、人数を足し合わせて 1 つのクラスタにしない。
+    history = _posts(
+        (1, "A https://one.example/a", 100.0),
+        (2, "B https://two.example/b", 100.5),
+    )
+    assert (
+        antispam.detect_cross_spam(
+            history, author_id=3, content="A と B https://one.example/a https://two.example/b", now=101.0
+        )
+        is None
+    )
+
+
+def test_same_short_reply_is_not_cross_user_spam():
+    # 13: 3 人が同じ短い相槌（草・おはよう）を返すのは会話であって分散スパムではない。
+    for reply in ("草", "おはよう", "w", "ありがとう"):
+        history = _posts((1, reply, 100.0), (2, reply, 100.3))
+        assert antispam.detect_cross_spam(history, author_id=3, content=reply, now=100.6) is None, reply
+
+
+def test_identical_long_messages_are_cross_user_spam():
+    # 長い同一文を 3 人が連投するのは分散スパム。
+    body = "無料でDiscordサーバーを配布しています。今すぐこちらのリンクから参加してください。"
+    history = _posts((1, body, 100.0), (2, body, 100.4))
+    cluster = antispam.detect_cross_spam(history, author_id=3, content=body, now=100.8)
+    assert cluster is not None
+    assert cluster.author_ids == (1, 2, 3)
+
+
+def test_salted_short_cores_are_cross_user_spam():
+    # 短い核でも、両方にソルトが付いていればコピペとみなす。
+    history = _posts((1, "参加しませんか a8F3kL9z", 100.0), (2, "参加しませんか x7K2pQ9", 100.4))
+    cluster = antispam.detect_cross_spam(history, author_id=3, content="参加しませんか m4N8vB2", now=100.8)
+    assert cluster is not None
+    assert cluster.author_ids == (1, 2, 3)
+
+
+def test_unsalted_long_follow_up_is_not_similar():
+    # 10: 前の文を引用して続きを書いただけの投稿は類似扱いにしない。
+    quoted = "今日の部活は体育館で行います。体操服を持ってきてください。"
+    longer = quoted + "あと、飲み物も忘れずに持ってきてください。補欠の人は見学で大丈夫です。"
+    assert antispam.is_similar(quoted, longer) is False
+
+
+def test_url_case_handling():
+    # 9: ホストの大文字小文字は同一視し、パス・クエリの大文字小文字は区別する。
+    assert antispam.extract_links("https://Example.COM/A") == {"https://example.com/A"}
+    assert antispam.extract_links("https://example.com/A") != antispam.extract_links("https://example.com/a")
+    assert antispam.extract_links("https://example.com/x?id=ABC") != antispam.extract_links(
+        "https://example.com/x?id=abc"
+    )
 
 
 def test_cross_spam_ignores_own_server_invite():

@@ -587,6 +587,7 @@ CREATE TABLE IF NOT EXISTS channel_guards (
     channel_id        INTEGER PRIMARY KEY,
     guild_id          INTEGER NOT NULL,
     original_delay    INTEGER NOT NULL DEFAULT 0,
+    applied_delay     INTEGER NOT NULL DEFAULT 0,
     active            INTEGER NOT NULL DEFAULT 0,
     applied_at        TEXT,
     restore_at        TEXT,
