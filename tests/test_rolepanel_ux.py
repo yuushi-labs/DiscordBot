@@ -37,13 +37,14 @@ def _role(role_id: int = 50, *, position: int = 10, permissions=None) -> MagicMo
     return role
 
 
-def _member(member_id: int = 7, *, top_position: int = 30) -> MagicMock:
+def _member(member_id: int = 7, *, top_position: int = 30, manage_roles: bool = True) -> MagicMock:
     member = MagicMock(spec=discord.Member)
     member.id = member_id
     member.mention = f"<@{member_id}>"
     member.top_role = _Positioned(top_position, "実行者")
     member.guild = SimpleNamespace(owner_id=1)
     member.roles = []
+    member.guild_permissions = SimpleNamespace(administrator=False, manage_roles=manage_roles)
     return member
 
 
@@ -90,9 +91,14 @@ def _channel(channel_id: int = 2, *, sent_message_id: int = 987654321098765432) 
 
 
 def _interaction(*, user: MagicMock, guild: MagicMock, db, done: bool = False, data: dict | None = None):
+    state = {"done": done}
+
+    async def defer(**_kwargs) -> None:
+        state["done"] = True
+
     response = SimpleNamespace(
-        is_done=lambda: done,
-        defer=AsyncMock(),
+        is_done=lambda: state["done"],
+        defer=AsyncMock(side_effect=defer),
         send_message=AsyncMock(),
         edit_message=AsyncMock(),
         send_modal=AsyncMock(),
@@ -253,7 +259,7 @@ async def test_edit_view_switches_mode_and_updates_panel_message(bot):
     edit_kwargs = channel.partials[panel.message_id].edit.await_args.kwargs
     assert edit_kwargs["embed"].footer.text == f"パネルID: {panel.short_id}"
     assert edit_kwargs["view"].timeout is None
-    embed = interaction.response.edit_message.await_args.kwargs["embed"]
+    embed = interaction.edit_original_response.await_args.kwargs["embed"]
     assert "`single`" in embed.fields[-1].value
 
 
@@ -289,7 +295,7 @@ async def test_edit_view_rejects_role_that_became_reserved(bot):
     interaction = _interaction(user=member, guild=guild, db=bot.db)
     await _button(view, "複数選べる").callback(interaction)
 
-    embed = interaction.response.edit_message.await_args.kwargs["embed"]
+    embed = interaction.edit_original_response.await_args.kwargs["embed"]
     assert "管理者/Mod ロール" in embed.description
     stored = await rolepanel.get_panel(bot.db, panel.message_id)
     assert stored is not None and stored.mode == "single"  # 変更されていない
@@ -319,7 +325,7 @@ async def test_edit_view_modal_updates_title_and_description(bot):
     assert stored.title == "新しいタイトル" and stored.description == "新しい説明"
     assert stored.mode == "multi" and stored.role_ids == [50]
     channel.partials[panel.message_id].edit.assert_awaited()
-    embed = submit.response.edit_message.await_args.kwargs["embed"]
+    embed = submit.edit_original_response.await_args.kwargs["embed"]
     assert "新しいタイトル" in embed.description
 
 
@@ -419,11 +425,21 @@ async def test_delete_view_cancel_keeps_panel(bot):
 # --------------------------------------------------------------------------- #
 # オートコンプリート
 # --------------------------------------------------------------------------- #
+def _autocomplete_interaction(guild, db, member=None):
+    return SimpleNamespace(
+        guild=guild,
+        user=member or _member(),
+        client=SimpleNamespace(db=db),
+    )
+
+
 async def test_panel_autocomplete_lists_short_id_and_title(bot):
     from cogs.rolepanel import panel_autocomplete
 
+    channel = _channel()
+    guild = _guild([], channels=[channel])
     await _make_panel(bot, title="色ロール")
-    interaction = SimpleNamespace(guild=SimpleNamespace(id=1), client=SimpleNamespace(db=bot.db))
+    interaction = _autocomplete_interaction(guild, bot.db)
 
     choices = await panel_autocomplete(interaction, "")
     assert [choice.value for choice in choices] == ["1"]
@@ -436,8 +452,57 @@ async def test_panel_autocomplete_lists_short_id_and_title(bot):
 async def test_panel_autocomplete_without_guild_returns_empty(bot):
     from cogs.rolepanel import panel_autocomplete
 
-    interaction = SimpleNamespace(guild=None, client=SimpleNamespace(db=bot.db))
+    interaction = SimpleNamespace(guild=None, user=_member(), client=SimpleNamespace(db=bot.db))
     assert await panel_autocomplete(interaction, "") == []
+
+
+async def test_panel_autocomplete_requires_manage_roles(bot):
+    """オートコンプリートはコマンドの権限チェックを通らないので、ここでも権限を確認する。"""
+    from cogs.rolepanel import panel_autocomplete
+
+    channel = _channel()
+    guild = _guild([], channels=[channel])
+    await _make_panel(bot, title="色ロール")
+    interaction = _autocomplete_interaction(guild, bot.db, member=_member(manage_roles=False))
+    assert await panel_autocomplete(interaction, "") == []
+
+
+async def test_panel_autocomplete_hides_channels_actor_cannot_view(bot):
+    from cogs.rolepanel import panel_autocomplete
+
+    hidden = _channel()  # `_make_panel` の投稿先（channel_id=2）
+    hidden.permissions_for = lambda member: SimpleNamespace(view_channel=False)
+    guild = _guild([], channels=[hidden])
+    await _make_panel(bot, title="秘密")
+    interaction = _autocomplete_interaction(guild, bot.db)
+    assert await panel_autocomplete(interaction, "") == []
+
+
+async def test_panel_autocomplete_finds_old_panel_beyond_100_newer(bot):
+    """新しい順に 100 件だけ読んで絞るのではなく、検索してから件数を制限する。"""
+    from cogs.rolepanel import panel_autocomplete
+
+    channel = _channel()
+    guild = _guild([], channels=[channel])
+    for index in range(105):
+        await rolepanel.create_panel(
+            bot.db,
+            message_id=110000000000000000 + index,
+            guild_id=1,
+            channel_id=channel.id,
+            title=f"パネル{index}",
+            role_ids=[50 + index],
+        )
+    # 専用ID 1（最初に作った、新しい順では 105 番目）も候補に出る。
+    choices = await panel_autocomplete(_autocomplete_interaction(guild, bot.db), "パネル0")
+    assert "1" in [choice.value for choice in choices]
+    # 専用ID 102 / タイトル「パネル102」（専用ID 103）の両方が「102」で見つかる。
+    matched = [choice.value for choice in await panel_autocomplete(_autocomplete_interaction(guild, bot.db), "102")]
+    assert matched == ["102", "103"]
+
+
+def _autocomplete_interaction_dummy():  # pragma: no cover - 予約（上の関数で代用）
+    return None
 
 
 def test_panel_text_modal_has_expected_inputs():
@@ -445,3 +510,181 @@ def test_panel_text_modal_has_expected_inputs():
     modal = PanelTextModal(SimpleNamespace(), panel, save=AsyncMock())
     assert modal.title_input.default == "色"
     assert modal.description_input.default == "説明"
+
+
+# --------------------------------------------------------------------------- #
+# 権限・閲覧範囲・連打の再検証（Qodo レビュー対応）
+# --------------------------------------------------------------------------- #
+def _hidden_channel(channel_id: int = 2) -> MagicMock:
+    channel = _channel(channel_id=channel_id)
+    channel.permissions_for = lambda member: SimpleNamespace(view_channel=False, send_messages=True)
+    return channel
+
+
+async def test_create_confirm_rechecks_manage_roles(bot):
+    """メニューを開いたあとに「ロールの管理」を外されたら、作成できない。"""
+    cog: RolePanel = bot.get_cog("RolePanel")
+    role = _role(50)
+    guild = _guild([role])
+    channel = _channel()
+    owner = _member()
+    view = cog._build_create_view(
+        guild=guild, channel=channel, title="色", description="", mode="multi", owner_id=owner.id
+    )
+    await _role_select(view).callback(_interaction(user=owner, guild=guild, db=bot.db, data={"values": ["50"]}))
+
+    revoked = _member(owner.id, manage_roles=False)
+    interaction = _interaction(user=revoked, guild=guild, db=bot.db)
+    await _button(view, "このロールで作成").callback(interaction)
+
+    channel.send.assert_not_awaited()
+    embed = interaction.response.send_message.await_args.kwargs["embed"]
+    assert "「ロールの管理」権限がなくなった" in embed.description
+
+
+async def test_create_confirm_rechecks_destination_access(bot):
+    """メニューを開いたあとに投稿先が見られなくなったら、Bot の権限で押し通さない。"""
+    cog: RolePanel = bot.get_cog("RolePanel")
+    role = _role(50)
+    guild = _guild([role])
+    channel = _channel()
+    owner = _member()
+    view = cog._build_create_view(
+        guild=guild, channel=channel, title="色", description="", mode="multi", owner_id=owner.id
+    )
+    await _role_select(view).callback(_interaction(user=owner, guild=guild, db=bot.db, data={"values": ["50"]}))
+
+    channel.permissions_for = lambda member: SimpleNamespace(view_channel=True, send_messages=False)
+    interaction = _interaction(user=owner, guild=guild, db=bot.db)
+    await _button(view, "このロールで作成").callback(interaction)
+
+    channel.send.assert_not_awaited()
+    assert "作成できません" in interaction.response.send_message.await_args.kwargs["embed"].title
+
+
+async def test_create_confirm_double_click_publishes_once(bot):
+    """作成ボタンの連打でパネルが 2 つ投稿されない。"""
+    cog: RolePanel = bot.get_cog("RolePanel")
+    role = _role(50)
+    guild = _guild([role])
+    channel = _channel()
+    owner = _member()
+    view = cog._build_create_view(
+        guild=guild, channel=channel, title="色", description="", mode="multi", owner_id=owner.id
+    )
+    await _role_select(view).callback(_interaction(user=owner, guild=guild, db=bot.db, data={"values": ["50"]}))
+    confirm = _button(view, "このロールで作成")
+
+    first = _interaction(user=owner, guild=guild, db=bot.db, done=True)
+    second = _interaction(user=owner, guild=guild, db=bot.db)
+    await confirm.callback(first)
+    await confirm.callback(second)
+
+    assert channel.send.await_count == 1
+    assert await rolepanel.get_panel_by_short_id(bot.db, 1, 2) is None
+    assert "作成中" in second.response.send_message.await_args.kwargs["embed"].title
+
+
+async def test_edit_refuses_panel_in_channel_actor_cannot_view(bot):
+    """見られないチャンネルのパネルは、タイトル・説明文を見せない（管理権限≠閲覧権限）。"""
+    cog: RolePanel = bot.get_cog("RolePanel")
+    channel = _hidden_channel()
+    guild = _guild([_role(50)], channels=[channel])
+    ctx = _ctx(guild=guild, channel=channel, author=_member())
+    panel = await _make_panel(bot)
+
+    await cog.edit.callback(cog, ctx, str(panel.short_id))
+    embed = ctx.reply.await_args.kwargs["embed"]
+    assert "見る権限がありません" in embed.description
+
+
+async def test_delete_and_repost_refuse_panel_in_channel_actor_cannot_view(bot):
+    cog: RolePanel = bot.get_cog("RolePanel")
+    channel = _hidden_channel()
+    guild = _guild([_role(50)], channels=[channel])
+    ctx = _ctx(guild=guild, channel=channel, author=_member())
+    panel = await _make_panel(bot)
+
+    await cog.delete_panel.callback(cog, ctx, str(panel.short_id))
+    assert "見る権限がありません" in ctx.reply.await_args.kwargs["embed"].description
+    assert await rolepanel.get_panel(bot.db, panel.message_id) is not None
+
+    ctx2 = _ctx(guild=guild, channel=channel, author=_member())
+    await cog.repost.callback(cog, ctx2, str(panel.short_id), None)
+    assert "見る権限がありません" in ctx2.reply.await_args.kwargs["embed"].description
+    channel.send.assert_not_awaited()
+
+
+async def test_list_hides_panels_in_channels_actor_cannot_view(bot):
+    cog: RolePanel = bot.get_cog("RolePanel")
+    channel = _hidden_channel()
+    guild = _guild([_role(50)], channels=[channel])
+    guild.get_channel = lambda channel_id: channel  # 見られないが存在する
+    ctx = _ctx(guild=guild, channel=channel, author=_member())
+    await _make_panel(bot, title="秘密のパネル")
+
+    await cog.list_panels.callback(cog, ctx)
+    embed = ctx.reply.await_args.kwargs["embed"]
+    assert "秘密のパネル" not in str(embed.to_dict())
+    assert "表示していません" in embed.footer.text
+
+
+async def test_add_accepts_comma_separated_roles_from_prefix(bot):
+    """従来のプレフィックス構文 `.!rolepanel add 1 @a,@b` が壊れていない。"""
+    cog: RolePanel = bot.get_cog("RolePanel")
+    role_a = _role(50001)
+    role_b = _role(50002)
+    channel = _channel()
+    guild = _guild([role_a, role_b], channels=[channel])
+    ctx = _ctx(guild=guild, channel=channel, author=_member())
+    panel = await _make_panel(bot)
+
+    await cog.add.callback(cog, ctx, str(panel.short_id), "<@&50001>,<@&50002>", None)
+
+    stored = await rolepanel.get_panel(bot.db, panel.message_id)
+    assert stored is not None and stored.role_ids == [50, 50001, 50002]
+    assert "更新しました" in ctx.reply.await_args.kwargs["embed"].title
+
+
+async def test_add_requires_a_role(bot):
+    cog: RolePanel = bot.get_cog("RolePanel")
+    channel = _channel()
+    guild = _guild([_role(50)], channels=[channel])
+    ctx = _ctx(guild=guild, channel=channel, author=_member())
+    panel = await _make_panel(bot)
+
+    await cog.add.callback(cog, ctx, str(panel.short_id), None, None)
+    assert "ロールを指定してください" in ctx.reply.await_args.kwargs["embed"].title
+
+
+async def test_delete_prefix_does_not_publish_menu(bot):
+    """プレフィックス実行では、パネルの内容入りの確認メニューをチャンネルに出さない。"""
+    cog: RolePanel = bot.get_cog("RolePanel")
+    channel = _channel()
+    guild = _guild([_role(50)], channels=[channel])
+    ctx = _ctx(guild=guild, channel=channel, author=_member())
+    panel = await _make_panel(bot, title="秘密のパネル")
+
+    await cog.delete_panel.callback(cog, ctx, str(panel.short_id))
+    assert "view" not in ctx.reply.await_args.kwargs
+    assert "`/rolepanel delete`" in ctx.reply.await_args.kwargs["embed"].description
+
+
+async def test_edit_modal_submit_requires_manage_roles(bot):
+    """Modal を開いたあとに権限を外されたら、送信しても保存しない。"""
+    cog: RolePanel = bot.get_cog("RolePanel")
+    channel = _channel()
+    guild = _guild([_role(50)], channels=[channel])
+    owner = _member()
+    panel = await _make_panel(bot)
+
+    view = cog._build_edit_view(guild=guild, panel=panel, owner_id=owner.id)
+    open_interaction = _interaction(user=owner, guild=guild, db=bot.db)
+    await _button(view, "タイトル・説明を編集").callback(open_interaction)
+    modal: PanelTextModal = open_interaction.response.send_modal.await_args.args[0]
+    modal.title_input._value = "書き換え"
+
+    submit = _interaction(user=_member(owner.id, manage_roles=False), guild=guild, db=bot.db)
+    await modal.on_submit(submit)
+    stored = await rolepanel.get_panel(bot.db, panel.message_id)
+    assert stored is not None and stored.title == "色"

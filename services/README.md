@@ -2,7 +2,7 @@
 
 **Discord 側の Cog と、将来の Web ダッシュボード（`web/`）の両方から使う共通ロジックを置く場所です。**
 
-> 第 1 弾・第 2 弾・第 3 弾（UX 改良と Web ダッシュボード）・第 4 弾（口コミ改善の追加対応）・第 5 弾（自己再起動 / 一般コマンドの ephemeral 設定）・第 6 弾（サーバーサイドセッション / ダッシュボード改善）・第 7 弾（Jev AI モデレーション）・第 8 弾（詳細監査ログ）・第 9 弾（レベル・XP）・第 10 弾（スティッキーメッセージ `sticky`）・第 11 弾の第 1 段階（サーバー構成バックアップ `backup`）・第 11 弾の第 2 段階（不正 Bot 追加・外部 Bot/Webhook 監視 `bot_guard`）・第 13 弾（スターボード `starboard`）・分散スパム（クロスユーザー連投）とソルト対策の実装に合わせて更新済み（スキーマ v19・42 テーブル）。サービスを追加・変更・削除したら、**同一コミット / PR 内で**このファイルを更新してください（[`../AGENTS.md`](../AGENTS.md) 第 1 章・第 2 章）。
+> 第 1 弾・第 2 弾・第 3 弾（UX 改良と Web ダッシュボード）・第 4 弾（口コミ改善の追加対応）・第 5 弾（自己再起動 / 一般コマンドの ephemeral 設定）・第 6 弾（サーバーサイドセッション / ダッシュボード改善）・第 7 弾（Jev AI モデレーション）・第 8 弾（詳細監査ログ）・第 9 弾（レベル・XP）・第 10 弾（スティッキーメッセージ `sticky`）・第 11 弾の第 1 段階（サーバー構成バックアップ `backup`）・第 11 弾の第 2 段階（不正 Bot 追加・外部 Bot/Webhook 監視 `bot_guard`）・第 13 弾（スターボード `starboard`）・分散スパム（クロスユーザー連投）とソルト対策の実装に合わせて更新済み（**スキーマ v20**・42 テーブル。v20 は `rolepanel_panels.short_id` の追加のみ）。サービスを追加・変更・削除したら、**同一コミット / PR 内で**このファイルを更新してください（[`../AGENTS.md`](../AGENTS.md) 第 1 章・第 2 章）。
 
 ## この層に置くもの
 
@@ -32,7 +32,7 @@
 
 | ファイルパス | 機能概要 | 主に扱うテーブル | 利用元（Cog / Web） | 備考 |
 | --- | --- | --- | --- | --- |
-| `services/database.py` | SQLite 接続・PRAGMA・マイグレーション・トランザクション・`VACUUM INTO` バックアップ | 全テーブル / `schema_version` | 全 Cog / Web | 接続の唯一の入口（スキーマ v19） |
+| `services/database.py` | SQLite 接続・PRAGMA・マイグレーション・トランザクション・`VACUUM INTO` バックアップ | 全テーブル / `schema_version` | 全 Cog / Web | 接続の唯一の入口（スキーマ v20） |
 | `services/update.py` | 自己更新（`git pull --ff-only` の実行と結果分類、`requirements*.txt` 変更時の `pip install`、`.env.example` に増えた項目の `.env` への自動追記） | なし | `cogs/owner.py`（`/update`）・`main.py`（起動時の `sync_env_at_startup()`） | Discord 非依存。失敗理由を日本語に分類し、成功時だけ再起動する。`.env` は既存の値を変えず、差分が無ければ書き換えない |
 | `services/bot_bridge.py` | Bot → Web の読み取り専用スナップショット（ギルド名・チャンネル・ロール・レイテンシ・稼働時間）。`discord` 非依存 | なし（メモリ） | `main.py` / `web/` | 同一プロセスで動く Web が Bot のライブ状態を参照するためのブリッジ |
 | `services/command_stats.py` | コマンド実行の日別集計（成功 / 失敗） | `command_stats` | `main.py` / `web/` | 統計画面の「よく使うコマンド」の元データ |
@@ -75,7 +75,7 @@
 | `services/tools.py` | サイコロ・候補選択・コイントス・Embed 内容の検証 — 純粋関数 | なし | `cogs/tools.py` / Web | Discord 非依存 |
 | `services/info.py` | DB 応答時間・処罰件数の集計・稼働時間の表示 | `punishments`（読取） | `cogs/info.py` / Web | `/ping` `/userinfo` 用 |
 
-## テーブル対応（スキーマ v19・42 テーブル）
+## テーブル対応（スキーマ v20・42 テーブル）
 
 | テーブル | 所有サービス | 用途 |
 | --- | --- | --- |
@@ -526,11 +526,12 @@
 | `await get_panel(db, message_id)` | パネル取得（メッセージ ID） |
 | `await get_panel_by_short_id(db, guild_id, short_id)` | 専用IDで取得（`(guild_id, short_id)` の複合条件。別ギルドは不可） |
 | `await resolve_panel(db, guild_id, value)` | `panel_id` 引数の解決。専用ID（6 桁まで）を優先し、17 桁以上はメッセージ ID としても照合。数字以外・桁外れは `ValueError` |
-| `parse_panel_ref(value)` | `panel_id` 引数の検証（数字のみ・1〜20 桁） |
+| `parse_panel_ref(value)` | `panel_id` 引数の検証（数字のみ・SQLite INTEGER の範囲内） |
 | `await list_panels(db, guild_id, *, limit)` | 新しい順の一覧 |
+| `await search_panels(db, guild_id, query, *, limit)` | 専用ID・メッセージID・タイトルで検索（一致した結果に件数制限。オートコンプリート用） |
 | `await add_roles(db, message_id, role_ids)` | 対象ロールを追加（上限 25 個）。管理者/除外/隔離ロールとの重なりは `ValueError` |
 | `await remove_roles(db, message_id, role_ids)` | 対象ロールを削除（最後の 1 個は不可） |
-| `await update_panel(db, message_id, *, guild_id, ...)` | タイトル・説明・モード・ロールを編集（渡した項目だけ。専用IDは不変、予約ロールとの重なりは `ValueError`） |
+| `await update_panel(db, message_id, *, guild_id, ...)` | タイトル・説明・モード・ロールを編集（渡した項目だけ。専用IDは不変、予約ロールとの重なりは `ValueError`）。ロールを変えない編集は `expect_role_ids` で同時変更を検出 |
 | `await move_panel(db, message_id, *, guild_id, new_message_id, new_channel_id)` | 再投稿したメッセージへ付け替え（専用IDはそのまま） |
 | `await delete_panel(db, message_id, *, guild_id)` | パネル削除（`guild_id` を渡すとそのギルドのパネルだけ） |
 | `toggle(role_ids, role_id)` | 付け外しの判定（`added` / `removed`） |

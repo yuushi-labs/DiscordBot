@@ -11,7 +11,7 @@ import json
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 
-from services import role_conflicts
+from services import role_conflicts, search
 from services.database import Database, clamp_limit
 
 MODES: tuple[str, ...] = ("single", "multi")
@@ -22,6 +22,8 @@ MAX_DESCRIPTION = 2000
 MAX_SHORT_ID = 999_999
 # メッセージ ID（スノーフレーク）と専用 ID を桁数で見分ける境界。
 MESSAGE_ID_MIN_DIGITS = 17
+# SQLite の INTEGER（符号付き 64 ビット）に収まる最大値。これを超える値を SQL に渡すと OverflowError になる。
+MAX_SQLITE_INT = 2**63 - 1
 
 
 # パネルごとの読み取り→更新を直列化する。
@@ -76,14 +78,17 @@ def _row(row) -> RolePanel:
 
 
 def parse_panel_ref(value: object) -> str:
-    """`panel_id` 引数を検証する（数字のみ・1〜20 桁）。
+    """`panel_id` 引数を検証する（数字のみ・SQLite に収まる範囲）。
 
     専用 ID（例: `3`）と従来のメッセージ ID（17〜20 桁）の両方を受け付ける。
     不正な値は日本語の `ValueError` にする（コマンド側で Embed にして返す）。
+    SQLite の INTEGER を超える値は、パラメータ結合時の `OverflowError` になる前にここで拒否する。
     """
     text = str(value or "").strip().lstrip("#").strip()
     if not text.isdigit() or not 1 <= len(text) <= 20:
         raise ValueError("パネルIDは Embed 左下の専用ID（例: 3）か、メッセージ ID（数字）で指定してください。")
+    if int(text) > MAX_SQLITE_INT:
+        raise ValueError("パネルIDが大きすぎます。Embed 左下の専用ID（例: 3）で指定してください。")
     return text
 
 
@@ -271,6 +276,31 @@ async def list_panels(db: Database, guild_id: int, *, limit: int = 20) -> list[R
     return [_row(row) for row in rows]
 
 
+async def search_panels(db: Database, guild_id: int, query: str = "", *, limit: int = 25) -> list[RolePanel]:
+    """専用 ID とタイトルでパネルを探す（ギルド内・件数で先に切らない）。
+
+    オートコンプリート用。`limit` は**一致した結果**に適用する（新しい順に 100 件読んでから
+    探すと、古いパネルが候補に出ないため）。`LIKE` のワイルドカードはエスケープする。
+    """
+    text = str(query or "").strip().lstrip("#").strip()
+    sql = "SELECT * FROM rolepanel_panels WHERE guild_id = ?"
+    params: list[int | str] = [int(guild_id)]
+    if text:
+        pattern = search.like_pattern(text)
+        clauses = ["title LIKE ? ESCAPE ?", "CAST(short_id AS TEXT) LIKE ? ESCAPE ?"]
+        params.extend([pattern, search.LIKE_ESCAPE, pattern, search.LIKE_ESCAPE])
+        if text.isdigit():
+            clauses.append("CAST(message_id AS TEXT) LIKE ? ESCAPE ?")
+            params.extend([pattern, search.LIKE_ESCAPE])
+        sql += " AND (" + " OR ".join(clauses) + ")"
+    sql += " ORDER BY short_id ASC LIMIT ?"
+    params.append(clamp_limit(limit, default=25, maximum=100))
+    cursor = await db.conn.execute(sql, tuple(params))
+    rows = await cursor.fetchall()
+    await cursor.close()
+    return [_row(row) for row in rows]
+
+
 async def _save_role_ids(db: Database, panel: RolePanel) -> RolePanel:
     await db.write(
         "UPDATE rolepanel_panels SET role_ids = ? WHERE message_id = ?",
@@ -329,26 +359,33 @@ async def update_panel(
     description: str | None = None,
     mode: str | None = None,
     role_ids: list[int] | None = None,
+    expect_role_ids: list[int] | None = None,
 ) -> RolePanel | None:
     """パネルの設定を編集する（渡した項目だけ変える。専用 ID は変わらない）。
 
     `guild_id` を渡したギルドのパネルだけを対象にする。ロールの入れ替えは保存時に
     予約ロール（管理者/Mod・除外・隔離）との重なりを再検証し、不適合は `ValueError`。
+
+    `role_ids` を渡さない編集（タイトル・説明・モードだけ）では、検証に使ったロール一覧を
+    `expect_role_ids` に渡す。トランザクション内の最新値と違っていたら（他のモデレーターが
+    同時にロールを変えた）、古い一覧で上書きせず `ValueError` にする。
     """
     async with db.transaction() as conn:
         panel = await get_panel(db, message_id)
         if panel is None or panel.guild_id != int(guild_id):
             return None
+        if role_ids is not None:
+            panel.role_ids = normalize_role_ids(role_ids)
+            if problem := await role_conflicts.conflict_problem(db, panel.guild_id, "panel_role_ids", panel.role_ids):
+                raise ValueError(problem)
+        elif expect_role_ids is not None and [int(role_id) for role_id in expect_role_ids] != panel.role_ids:
+            raise ValueError("他の操作でパネルのロールが変更されました。もう一度 `/rolepanel edit` を開いてください。")
         if title is not None:
             panel.title = clean_title(title)
         if description is not None:
             panel.description = clean_description(description)
         if mode is not None:
             panel.mode = validate_mode(mode)
-        if role_ids is not None:
-            panel.role_ids = normalize_role_ids(role_ids)
-            if problem := await role_conflicts.conflict_problem(db, panel.guild_id, "panel_role_ids", panel.role_ids):
-                raise ValueError(problem)
         await conn.execute(
             "UPDATE rolepanel_panels SET title = ?, description = ?, mode = ?, role_ids = ? WHERE message_id = ?",
             (panel.title, panel.description, panel.mode, json.dumps(panel.role_ids), panel.message_id),

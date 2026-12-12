@@ -318,3 +318,68 @@ async def test_migration_v20_backfills_short_ids_per_guild(tmp_path):
 
     assert got == [(101, 1, 1), (102, 1, 2), (103, 2, 1), (104, 1, 3)]
     assert panel.short_id == 4
+
+
+def test_parse_panel_ref_rejects_out_of_range_and_non_numeric():
+    """SQLite の INTEGER を超える値は SQL に渡す前に日本語エラーで拒否する。"""
+    assert rolepanel.parse_panel_ref("3") == "3"
+    assert rolepanel.parse_panel_ref("#1234567890123456789") == "1234567890123456789"
+    assert rolepanel.parse_panel_ref(rolepanel.MAX_SQLITE_INT) == str(rolepanel.MAX_SQLITE_INT)
+    with pytest.raises(ValueError):
+        rolepanel.parse_panel_ref("9223372036854775808")  # 2^63（20 桁だが範囲外）
+    with pytest.raises(ValueError):
+        rolepanel.parse_panel_ref("abc")
+    with pytest.raises(ValueError):
+        rolepanel.parse_panel_ref("123456789012345678901")
+
+
+async def test_resolve_panel_rejects_out_of_range_without_crashing(db):
+    with pytest.raises(ValueError):
+        await rolepanel.resolve_panel(db, 1, "9223372036854775808")
+
+
+async def test_update_panel_detects_concurrent_role_change(db):
+    """ロールを変えない編集が、他のモデレーターの同時変更を古い一覧で上書きしない。"""
+    panel = await rolepanel.create_panel(db, message_id=81, guild_id=1, channel_id=2, title="A", role_ids=[10])
+    updated = await rolepanel.update_panel(db, 81, guild_id=1, role_ids=[11])
+    assert updated is not None
+
+    with pytest.raises(ValueError, match="ロールが変更されました"):
+        await rolepanel.update_panel(db, 81, guild_id=1, title="新しいタイトル", expect_role_ids=panel.role_ids)
+    stored = await rolepanel.get_panel(db, 81)
+    assert stored is not None and stored.title == "A" and stored.role_ids == [11]
+
+    # 最新の一覧を期待値にすれば保存できる。
+    edited = await rolepanel.update_panel(db, 81, guild_id=1, title="新しいタイトル", expect_role_ids=[11])
+    assert edited is not None and edited.title == "新しいタイトル" and edited.role_ids == [11]
+
+
+async def test_search_panels_matches_title_and_ids_without_newest_cap(db):
+    """検索は「新しい 100 件」で切らず、一致したものに件数制限をかける。"""
+    for index in range(110):
+        await rolepanel.create_panel(
+            db,
+            message_id=210000000000000000 + index,
+            guild_id=1,
+            channel_id=2,
+            title=f"パネル{index}",
+            role_ids=[50 + index],
+        )
+    await rolepanel.create_panel(
+        db, message_id=210000000000000999, guild_id=2, channel_id=2, title="パネル0", role_ids=[10]
+    )
+
+    await rolepanel.create_panel(db, message_id=210000000000000100, guild_id=1, channel_id=2, title="色", role_ids=[10])
+    found = await rolepanel.search_panels(db, 1, "パネル3", limit=25)
+    ids = {panel.short_id for panel in found}
+    assert {4, 31, 32} <= ids
+    assert 2 not in ids and 3 not in ids
+    # 新しい順では 100 件より後ろになる古いパネル（専用ID 104）もタイトルで見つかる。
+    old = await rolepanel.search_panels(db, 1, "パネル103")
+    assert [panel.short_id for panel in old] == [104]
+
+    by_id = await rolepanel.search_panels(db, 1, "1", limit=25)
+    assert by_id and by_id[0].short_id == 1
+    assert all(panel.guild_id == 1 for panel in by_id)
+    # LIKE のワイルドカードは文字として扱う。
+    assert await rolepanel.search_panels(db, 1, "%", limit=25) == []
