@@ -46,6 +46,12 @@
 | `cogs/info.py` | 情報・統計（ユーザー・サーバー・アバター・応答速度・Web ダッシュボードの案内） | `/userinfo` `/serverinfo` `/avatar` `/ping` `/dashboard` | なし（`/dashboard` のリンクボタンはその場限りの View） | 依存: `services/info`・`services/moderation`（間接）・`config.settings.derive_dashboard_url` |
 
 - すべてのユーザー向けコマンドはハイブリッド（`/`・`.!`・`@Bot`）で実装している。プレフィックスは **`.!` の 2 文字**。
+- **プレフィックス専用の互換コマンド（スラッシュには出ない）**: 機能の ON/OFF を `toggle` に統合したため、次の旧コマンドは `with_app_command=False` のプレフィックス限定で残している。`/help` はこれらを一覧・使い方に出さない（スラッシュに同期されないため）。
+  - `.!levels enable` / `.!levels disable` / `.!levels exclude` / `.!levels include` / `.!levels reward_add` / `.!levels reward_remove`
+  - `.!logging enable` / `.!logging disable`
+  - `.!sticky enable` / `.!sticky disable`
+  - `.!starboard enable` / `.!starboard disable`
+  - `.!backup auto on` / `.!backup auto off`
 - `cogs/` には DB 操作・判定ロジックを書かず、`services/` の関数を呼ぶだけにしている。
 
 ---
