@@ -533,13 +533,23 @@ def _restore_lock(client: Any, guild_id: int) -> asyncio.Lock:
     return lock
 
 
+def _payload_int(value: Any) -> int:
+    """`view_states` の payload から整数を読む（壊れた値は 0 として扱う＝一致しない）。"""
+    if isinstance(value, bool):
+        return 0
+    try:
+        return int(value or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
 def _state_problem(state: view_state.ViewState | None, guild_id: int, backup_id: int) -> str | None:
     """確認の状態が「このサーバー・このバックアップの未処理の確認」かどうか。"""
     if state is None or state.kind != RESTORE_KIND:
         return "この確認はすでに処理されています。必要なら `/backup restore <id>` からやり直してください。"
-    if int(state.payload.get("guild_id") or 0) != int(guild_id):
+    if _payload_int(state.payload.get("guild_id")) != int(guild_id):
         return "この確認は別のサーバーのものです。"
-    if int(state.payload.get("backup_id") or 0) != int(backup_id):
+    if _payload_int(state.payload.get("backup_id")) != int(backup_id):
         return "この確認は別のバックアップのものです。"
     if view_state.status_of(state) != view_state.STATUS_PENDING:
         return "この確認はすでに処理されています。必要なら `/backup restore <id>` からやり直してください。"
