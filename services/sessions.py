@@ -260,7 +260,7 @@ async def get(db: Database, session_id: str, *, now: int | None = None, token_ke
         try:
             await _migrate_plaintext_token(db, str(row["session_id"]), str(raw_token), token_key)
         except Exception:  # noqa: BLE001 - 移行の失敗でログインを止めない
-            logger.warning("旧形式（平文）のアクセストークンを暗号化へ移行できませんでした")
+            logger.warning("旧形式（平文）のアクセストークンを暗号化へ移行できませんでした", exc_info=True)
     # 呼び出し側（Web）は生の `session_id` で delete / update_guilds を呼ぶ。
     stored.session_id = session_id
     return stored

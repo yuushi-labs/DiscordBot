@@ -93,6 +93,10 @@ def test_display_reason_escapes_markdown_and_newlines():
     assert "\n" not in displayed  # 改行で埋め込みの行を偽装できない
     assert "\\`code\\`" in displayed
     assert "\\[link](https://example.com)" in displayed
+    # メンション（17〜20 桁の ID）は崩して、生の `<@…>` が並ばないようにする。
+    displayed_mention = display_reason("呼んで <@123456789012345678> と <@&234567890123456789>")
+    assert "<@123456789012345678>" not in displayed_mention
+    assert "<@\u200b123456789012345678>" in displayed_mention
     # 空・空白だけの理由は既定の文言にする（Embed の空文字を避ける）。
     assert display_reason(None) == afk.DEFAULT_REASON
     assert display_reason("   ") == afk.DEFAULT_REASON

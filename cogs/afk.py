@@ -23,12 +23,15 @@ def display_reason(reason: str | None) -> str:
 
     理由は誰でも入力できるため、改行とマークダウン（太字・見出し・引用・コード・
     リンク）をそのまま出すと、Bot の通知を装った見た目や、埋め込みの行の偽装ができる。
-    表示のときだけ 1 行にまとめてエスケープし、保存する値（`services/afk.py`）は変えない。
+    表示のときだけ 1 行にまとめ、マークダウン（太字・引用・コード・リンク）と
+    メンション（`<@123>` / `@everyone`）を崩し、保存する値（`services/afk.py`）は変えない。
     """
     text = " ".join(str(reason or "").split())
     if not text:
         return afk_service.DEFAULT_REASON
-    return discord.utils.escape_markdown(text)
+    # メンション（`<@123>` / `<@&123>`）も無効化する。Embed は ping しないが、
+    # 生の `<@123>` が並ぶと壊れた表示になるため、`escape_mentions` で崩す。
+    return discord.utils.escape_markdown(discord.utils.escape_mentions(text))
 
 
 class Afk(commands.Cog):

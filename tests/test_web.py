@@ -1831,4 +1831,14 @@ def test_format_audit_detail_clips_long_values():
     text = format_audit_detail({"settings": {"before": {"x": 1}}, "memo": "あ" * 1000})
     assert len(text) <= AUDIT_DETAIL_PREVIEW_CHARS
     assert text.endswith("…")
-    assert "\n" not in format_audit_detail({"memo": "1行目\n2行目"})
+    # 改行は LF / CRLF / CR のどれでも 1 行にまとめる。
+    for raw in ("1行目\n2行目", "1行目\r\n2行目", "1行目\r2行目"):
+        rendered = format_audit_detail({"memo": raw})
+        assert "\n" not in rendered and "\r" not in rendered
+
+    # 直列化できない値は中身を出さず、表示しない扱いにする（`__str__` を画面に出さない）。
+    class Secret:
+        def __str__(self) -> str:
+            return "token=super-secret"
+
+    assert "super-secret" not in format_audit_detail({"memo": Secret()})

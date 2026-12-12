@@ -269,10 +269,14 @@ def format_audit_detail(detail: Any, *, limit: int = AUDIT_DETAIL_PREVIEW_CHARS)
         text = detail
     else:
         try:
-            text = json.dumps(detail, ensure_ascii=False, separators=(",", ":"), default=str)
+            # `default=str` は使わない。保存値は JSON なので、直列化できない値が
+            # 入っていた場合は中身（`__str__`）を画面に出さず、表示しない扱いにする。
+            text = json.dumps(detail, ensure_ascii=False, separators=(",", ":"))
         except (TypeError, ValueError):
-            text = str(detail)
-    text = text.replace("\n", " ")
+            logger.warning("監査ログの内容を JSON にできませんでした type=%s", type(detail).__name__)
+            return "（表示できません）"
+    # CRLF / CR / LF をまとめて空白にする（Windows 由来の値でも 1 行にする）。
+    text = text.replace("\r\n", " ").replace("\r", " ").replace("\n", " ")
     return text if len(text) <= limit else text[: limit - 1] + "…"
 
 
