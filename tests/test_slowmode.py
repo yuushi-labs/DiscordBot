@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from datetime import UTC, datetime, timedelta
 
 from services import slowmode
@@ -83,3 +84,55 @@ async def test_begin_clamps_negative_delay(db):
     assert guard is not None
     assert guard.original_delay == 0
     assert slowmode.restore_delay(guard) == 0
+
+
+async def test_begin_returns_written_guard_without_rereading(db, monkeypatch):
+    # 書き込み後の再 SELECT が失敗しても、コミット済みのガードを呼び出し側へ返す
+    # （スローモードの変更と通知に進めなくなるため）。
+    original_get = slowmode.get
+
+    async def boom(*args, **kwargs):
+        raise RuntimeError("select failed")
+
+    monkeypatch.setattr(slowmode, "get", boom)
+    guard = await slowmode.begin(db, guild_id=GUILD, channel_id=CHANNEL, original_delay=5, now=_at())
+    assert guard is not None
+    assert guard.original_delay == 5
+    assert guard.applied_delay == 10
+    assert guard.active is True
+
+    monkeypatch.setattr(slowmode, "get", original_get)
+    stored = await slowmode.get(db, CHANNEL)
+    assert stored is not None
+    assert (stored.original_delay, stored.applied_delay, stored.active) == (5, 10, True)
+
+
+async def test_active_guards_ignores_uncommitted_rows(db):
+    # まだコミットしていない（あとでロールバックされる）行をステータスに使わない。
+    inserted = asyncio.Event()
+    release = asyncio.Event()
+
+    async def writer() -> None:
+        try:
+            async with db.transaction() as conn:
+                await conn.execute(
+                    """
+                    INSERT INTO channel_guards
+                        (channel_id, guild_id, original_delay, applied_delay, active,
+                         applied_at, restore_at, last_trigger_at)
+                    VALUES (?, ?, 0, 10, 1, ?, ?, ?)
+                    """,
+                    (CHANNEL, GUILD, _at().isoformat(), _at(300).isoformat(), _at().isoformat()),
+                )
+                inserted.set()
+                await release.wait()
+                raise RuntimeError("rollback")
+        except RuntimeError:
+            pass
+
+    task = asyncio.create_task(writer())
+    await inserted.wait()
+    reader = asyncio.create_task(slowmode.active_guards(db, GUILD))
+    release.set()
+    assert await reader == []
+    await task

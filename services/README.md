@@ -41,7 +41,7 @@
 | `services/sessions.py` | Web ダッシュボードのサーバーサイドセッション（保存・取得・削除・期限切れ掃除・署名鍵の解決） | `web_sessions` / `app_meta` | `web/` | Cookie には短い `session_id` だけ。`SESSION_SECRET` 未設定時は DB に保存した鍵で再起動後も維持 |
 | `services/tuning.py` | 第 1 弾の暫定数値（Heat 配点・しきい値・プリセット倍率・レイド/Anti-Nuke 閾値など）を 1 か所に集約 | なし | 全サービス | **暫定値**。SPEC 第 11 章 #1 の決定後にここだけ直す |
 | `services/guild_settings.py` | ギルド設定（プリセット・ドライラン・ログ CH・管理者/Mod ロール・除外ロール・隔離ロール・数値上書き・一般コマンドの ephemeral 表示・不正 Bot/Webhook 監視） | `guild_settings` | `cogs/setup.py` / `cogs/admin.py` / `cogs/antiraid.py` / `cogs/ui.py` / Web | `get_settings` は未保存なら既定値を返す（書き込まない）。`ephemeral_public_commands`（既定 `False`）。隔離ロールを残したままドライランを OFF にする保存は、`dry_run_disable_authorized`（実行者の管理者確認）が無いと拒否し、書き込みトランザクション内の最新状態で隔離ロールを再検証する |
-| `services/ai_moderation.py` | Jev AI（TypeSafe System One）による悪質度の補助判定。本文の正規化・マスク・圧縮、応答の厳格検証、サイクル（毎月 17 日 00:00 UTC）ごとの予算を仮予約→実精算、ギルド別レート制限・同時実行上限・サーキットブレーカー・短期キャッシュ | `ai_usage_cycles` / `ai_reservations` / `ai_detections` | `cogs/antiraid.py`（`on_message`）/ `cogs/admin.py`（`/ai`）/ `web/` | API キー未設定・ギルド未 opt-in なら何もしない。仮予約は条件付き UPDATE で二重精算を防ぎ、起動時に未精算を回収。処罰の実行可否は Cog 側の独立ルール（AI 単独の Kick/BAN なし） |
+| `services/ai_moderation.py` | Jev AI（TypeSafe System One）による悪質度の補助判定。本文の正規化・マスク・圧縮、応答の厳格検証、サイクル（毎月 17 日 00:00 UTC）ごとの予算を仮予約→実精算、ギルド別レート制限・同時実行上限・サーキットブレーカー・短期キャッシュ、既定 OFF のデバッグ出力（点数／本文の 2 段階） | `ai_usage_cycles` / `ai_reservations` / `ai_detections` | `cogs/antiraid.py`（`on_message`）/ `cogs/admin.py`（`/ai`）/ `web/` | API キー未設定・ギルド未 opt-in なら何もしない。仮予約は条件付き UPDATE で二重精算を防ぎ、起動時に未精算を回収。処罰の実行可否は Cog 側の独立ルール（AI 単独の Kick/BAN なし）。デバッグ出力はローカルの標準出力だけに出し、Discord・Web には流さない |
 | `services/logging.py` | 詳細監査ログの設定（ギルド単位の opt-in 既定 OFF・送信先・除外チャンネル・本文記録・保持日数）と、イベントの保存・保持期限のクリーンアップ。監査ログの実行者特定は厳密一致のみ | `audit_log_config` / `audit_log_events` | `cogs/logging.py` / `cogs/levels.py`（報酬スキップの記録） / Web（予定） | 保存可否・本文の扱い・保持日数は書き込みトランザクション内の最新設定で判断。本文は `record_content` が ON のときだけ保存。記録時に同じトランザクションで期限切れを削除 |
 | `services/levels.py` | レベル・XP の設定（opt-in 既定 OFF・クールダウン・除外 CH・通知・XP 範囲）、XP とレベルの計算、加算バッファと一括フラッシュ、ランキング、報酬ロール（XP リセット時は付与待ち報酬も捨てる） | `level_config` / `level_users` / `level_rewards` | `cogs/levels.py` / Web（予定） | Discord 非依存。メッセージごとにコミットせず `XPBuffer` に溜め、フラッシュ時はトランザクション内の最新設定で OFF のギルドを除外。失敗時はバッファへ戻す |
 | `services/bot_guard.py` | 不正な Bot 追加の許可判定（オーナー・管理者・管理者/Mod ロール・除外ロール）と、外部 Bot・Webhook 投稿の強いシグナル（招待・`@everyone`・大量メンション）抽出、Webhook 自動削除の条件、剥離してよい危険権限ロールの判定（純粋関数）、Bot 追加・Webhook 違反の履歴 | `bot_guard_events` | `cogs/antiraid.py` / Web（予定） | Discord 非依存。実行者が特定できない場合は許可しない（fail-closed）。**Bot 本体は実行者を特定できなくても止め、実行者への処罰だけを特定できたときに限定する**。履歴で再追加・繰り返し違反を数える |
@@ -310,6 +310,23 @@
 | `cap_stage(stage, *, quarantine_available)` | 隔離ロールが無いサーバーでは実行段階をタイムアウトまでに制限 |
 | `effective_stage(stage, prior_stages)` | 初回違反で BAN まで飛ばないよう実効段階を丸める。BAN の前提が無ければ DELETE で止めず、未実行の手前の段階（警告 → タイムアウト → 隔離 → Kick）へ進める |
 
+## services/ai_moderation.py — Jev AI 判定
+
+- **機能概要**: Jev AI（TypeSafe System One）の判定、応答の厳格検証、本文のマスク・圧縮、予算（仮予約→実精算）、レート制限・サーキットブレーカー・短期キャッシュ、任意のデバッグ出力。
+- **利用元**: `cogs/antiraid.py`（`on_message`）/ `cogs/admin.py`（`/ai`）/ `web/`。
+- **扱うテーブル**: `ai_usage_cycles` / `ai_reservations` / `ai_detections`（本文は保存しない）。
+
+### デバッグ出力（既定 OFF）
+
+| 環境変数 | 既定 | 内容 |
+| --- | --- | --- |
+| `JEV_DEBUG_LOG` | `false` | 判定のたびに 1 行（`status` / `score` / `category` / `confidence` / `chars` / `model` / `band` / `reason`）。本文は出さない |
+| `JEV_DEBUG_LOG_CONTENT` | `false` | `JEV_DEBUG_LOG` と両方 `true` のときだけ、マスク済み本文を `text="…"` として付ける |
+
+- 出し先は `logger`（標準出力）だけ。Discord のチャンネル・Web 画面・`ai_detections` には出さない。
+- 本文とメタ項目は制御文字（`\r`/`\n`/`\t`・ANSI エスケープの ESC 等）を空白に置換して 1 行にし、1 項目 **240 文字**（`DEBUG_LOG_TEXT_MAX_CHARS`）で切る（`sanitize_log_value()`）。ログ行を偽装されないため。
+- 本文は `normalize_text()` のマスク済み（`@user` / `[email]` / `[phone]` 等）のもの。ギルドの opt-in は本文の保存への同意ではないため、既定は点数だけにしてある。
+
 ## services/antispam.py — スパムシグナル
 
 - **機能概要**: 1 メッセージから招待リンク・通常リンク・`@everyone`・大量メンション・絵文字過多を抽出し、履歴から連投・類似文を判定する純粋関数群。末尾に付いたランダム文字列（ソルト）を除いた「核」で類似を見るため、`本文 + a8F3kL9z` のような類似文の貫通も検知できる。チャンネル直近の投稿から複数人の分散スパム（クロスユーザー連投）も判定する。
@@ -323,7 +340,7 @@
 | `detect_signals(content, *, mention_count, everyone, emoji_count, own_invite_codes)` | 1 メッセージ分の `Signal` 一覧（自サーバーの招待は除外） |
 | `count_emojis(content)` | Unicode（ZWJ・肌色・国旗・キーキャップを 1 個と数える）/ カスタム絵文字の数 |
 | `extract_invite_codes(content)` / `has_foreign_invite(content, own_codes)` | 招待コードの抽出と他サーバー判定 |
-| `extract_links(content, *, own_invite_codes, include_invites)` | 外部リンクの正規化セット（招待は `invite:<コード>`。`http`/`https`・末尾スラッシュは同一視し、ホストだけ小文字化してパス・クエリの大文字小文字は区別する。ホストが無い・ポートが不正・壊れた URL はキーにしない。`]` は URL の一部として扱い、`[` 〜 `]` で囲んで貼られた URL は直前の `[` で判定して閉じ括弧を落とす。招待はホストとパス（`discord.gg/<code>`・`discord.com/invite/<code>` の 1 コードだけ）で判定し、余分なパスが続くもの・別サイトの URL 内に招待の文字列があるものは通常リンクとして扱う） |
+| `extract_links(content, *, own_invite_codes, include_invites)` | 外部リンクの正規化セット（招待は `invite:<コード>`。`http`/`https`・末尾スラッシュは同一視し、ホストだけ小文字化してパス・クエリの大文字小文字は区別する。ホストが無い・ポートが不正・壊れた URL はキーにしない。`]` は URL の一部として扱い、`[` 〜 `]` で囲んで貼られた URL は直前の `[` で判定して閉じ括弧を落とし、**囲みの内側は URL として扱う（`?q=abc!` の `!` は残し、`[URL。]` の全角の句読点だけは落とす）**。招待はホストとパス（`discord.gg/<code>`・`discord.com/invite/<code>` の 1 コードだけ）で判定し、余分なパスが続くものはスキーム無しでも除外する） |
 | `detect_rapid(timestamps, now, *, window, threshold)` | 連投判定 |
 | `detect_similar(recent_contents, content)` | 類似文の連投判定（同一ユーザー） |
 | `is_similar(a, b, *, ratio)` | 類似度判定（全体が 0.9 未満でも、ソルトを除いた核で判定する） |
@@ -339,7 +356,8 @@
 - **ソルトの条件**: 6〜40 文字の ASCII 英数字・`-`・`_` で、英字を 1 文字以上含み、数字 2 つ以上（又は数字＋大文字小文字の混在／記号）のもの。`1` や `!!`、`server` のような自然な語はソルト扱いしない。
 - **リンクは別枠**: クロスユーザー判定の本文類似はリンク部分を除いて比べ、リンクの共有は別に数える（同じサーバー招待を別々の文で貼るのは誤検知しない）。URL はリンクごとに人数を数え、別々のリンクを足し合わせない。
 - **ソルトが無い組は緩めない**: 核比較（0.8・包含率 0.9）は、どちらかから実際にソルトを除去できたときだけ使う。前の文を引用して続きを書いただけの投稿を類似扱いにしないため。本文全体が 0.9 以上似ている組（1 文字違いの宣伝文など）はソルトが無くても類似とみなす。
-- **長文の上限**: 正規化後 600 文字を超える本文はファジー比較をせず、完全一致だけを類似とみなす（`SequenceMatcher` でイベントループを止めないため）。同一ユーザー・別ユーザーのどちらの判定にも適用する。上限は**ソルトを除いた核**の長さで見る（長いソルトが付いても核が短ければ比較する。`test_long_limit_is_applied_to_the_core` で固定）。
+- **長文の上限**: 正規化後 600 文字を超える本文はファジー比較をせず、完全一致だけを類似とみなす（`SequenceMatcher` でイベントループを止めないため）。同一ユーザー・別ユーザーのどちらの判定にも適用する。上限は**ソルトを除いた核**の長さで見る（長いソルトが付いても核が短ければ比較する。`test_long_limit_is_applied_to_the_core` で固定）。同一ユーザーの既定経路（`is_similar`）も、全文が上限を超えただけなら核で比較を続ける。
+- **リンクの表示名は本文に含めない**: `[表示名](URL)` は表示名ごと本文類似の対象から外す（表示名だけが同じで URL が別々の投稿を「同じ文面」と見なさない）。リンクの共有はリンクごとに別途数える。
 - **別ユーザーは短文を対象外**: 3 人が同じ「草」「おはよう」と返すのは会話なので、クロスユーザー判定では核 10 文字未満の同一文を数えない（両方にソルトがある場合だけ 4 文字以上で同一文とみなす）。同一ユーザーの連投（`is_similar`）は従来どおり同一文も検知する。
 
 ## services/slowmode.py — 一時スローモード
@@ -353,10 +371,10 @@
 
 | 関数 | 説明 |
 | --- | --- |
-| `begin(db, *, guild_id, channel_id, original_delay, applied_delay, hold_seconds, cooldown_seconds, now)` | 一時スローモードを開始（実行中・クールダウン中は `None`） |
+| `begin(db, *, guild_id, channel_id, original_delay, applied_delay, hold_seconds, cooldown_seconds, now)` | 一時スローモードを開始（実行中・クールダウン中は `None`）。コミット後に再 SELECT せず、書き込んだ値から `ChannelGuard` を組み立てて返す |
 | `due(db, *, now)` | 復元予定時刻を過ぎた発動中のガード一覧 |
 | `finish(db, channel_id)` | 復元済みとして閉じる（クールダウンは維持） |
-| `get(db, channel_id)` / `active_guards(db, guild_id)` | 1 件取得 / ギルドの発動中一覧 |
+| `get(db, channel_id)` / `active_guards(db, guild_id)` | 1 件取得 / ギルドの発動中一覧（`active_guards` は `db.read()` でコミット済みの行だけを見る） |
 | `should_trigger(last_trigger_at, now, cooldown_seconds)` / `restore_delay(guard)` / `still_ours(guard, current_delay)` | クールダウン判定 / 復元する秒数 / 現在値がガードの設定したままか（純粋関数） |
 
 ## services/raid.py — アンチレイド
