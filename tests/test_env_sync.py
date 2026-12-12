@@ -416,6 +416,37 @@ def test_invalid_utf8_fails_without_writing(tmp_path: Path):
     assert path.read_bytes() == b"DISCORD_TOKEN=\xff\xfe\n"
 
 
+def test_invalid_env_name_is_not_written(tmp_path: Path):
+    _env(tmp_path, "DISCORD_TOKEN=x\n")
+    _example(tmp_path, "'BAD=KEY'=value\nGOOD=1\n")
+
+    result = sync_env_from_example(tmp_path)
+
+    # dotenv は読めても os.environ に置けない名前は追記しない（次回の起動を落とさない）。
+    assert result.added_keys == ["GOOD"]
+    assert "BAD=KEY" in result.malformed_keys
+    assert "BAD=KEY" not in (tmp_path / ".env").read_text(encoding="utf-8")
+    assert dotenv_values(tmp_path / ".env")["GOOD"] == "1"
+
+
+@pytest.mark.parametrize(
+    "example_text",
+    [
+        'X_KEY="a" junk\nX_KEY=on\n',  # 壊れた宣言が先
+        'X_KEY=on\nX_KEY="a" junk\n',  # 壊れた宣言が後
+    ],
+)
+def test_malformed_declaration_does_not_contradict_added_key(tmp_path: Path, example_text: str):
+    _env(tmp_path, "DISCORD_TOKEN=x\n")
+    _example(tmp_path, example_text)
+
+    result = sync_env_from_example(tmp_path)
+
+    # 同じキーの有効な宣言を追加したなら、「追加できなかった」とは言わない。
+    assert result.added_keys == ["X_KEY"]
+    assert result.malformed_keys == []
+
+
 def test_concurrent_edit_by_another_writer_is_not_lost(tmp_path: Path, monkeypatch):
     _env(tmp_path, "DISCORD_TOKEN=x\n")
     _example(tmp_path, "NEW_KEY=on\n")
@@ -437,6 +468,27 @@ def test_concurrent_edit_by_another_writer_is_not_lost(tmp_path: Path, monkeypat
     assert result.added_keys == ["NEW_KEY"]
     assert "OPERATOR_EDIT=1" in content  # 他の書き手の編集を消さない
     assert "NEW_KEY=on" in content
+
+
+def test_symlink_retargeted_while_staging_keeps_old_file(tmp_path: Path, monkeypatch):
+    first = _write(tmp_path / "first.env", "DISCORD_TOKEN=x\n")
+    second = _write(tmp_path / "second.env", "DISCORD_TOKEN=y\n")
+    (tmp_path / ".env").symlink_to(first)
+    _example(tmp_path, "NEW_KEY=on\n")
+    calls = {"count": 0}
+
+    def racing_target(path: Path) -> Path:
+        calls["count"] += 1
+        # 3 回目（一時ファイルの書き込み後・置換の直前）に、リンクが切り替わったことにする。
+        return second if calls["count"] >= 3 else first
+
+    monkeypatch.setattr(update_module, "_env_target", racing_target)
+
+    result = sync_env_from_example(tmp_path)
+
+    assert result.added_keys == ["NEW_KEY"]
+    assert first.read_text(encoding="utf-8") == "DISCORD_TOKEN=x\n"  # 古い実体には書かない
+    assert "NEW_KEY=on" in second.read_text(encoding="utf-8")
 
 
 def test_result_never_contains_values(tmp_path: Path):

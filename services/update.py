@@ -342,6 +342,11 @@ def _logical_key(token: str) -> str:
     return token
 
 
+def _valid_env_name(name: str, value: str) -> bool:
+    """dotenv が読めても `os.environ` に置けず起動を落とす名前・値を弾く。"""
+    return bool(name) and "=" not in name and "\x00" not in name and "\x00" not in value
+
+
 def _parse_env_entries(text: str) -> list[_EnvEntry]:
     """`.env` 形式のテキストから `KEY=VALUE` の一覧を順番どおりに取り出す（値は解釈しない）。
 
@@ -403,6 +408,10 @@ def _parse_env_entries(text: str) -> list[_EnvEntry]:
         current = entry
         comments = []
         pending_blank = False
+        if not _valid_env_name(entry.key, raw_value):
+            # `'BAD=KEY'=value` のような、os.environ に置けない名前は追記しない（起動を落とさない）。
+            entry.closed = False
+            continue
         if value[:1] in {'"', "'"}:
             quote = value[0]
             if _binding_closed(value[1:], quote):
@@ -433,7 +442,9 @@ def _missing_entries(example_text: str, env_text: str) -> tuple[list[tuple[_EnvE
         seen.add(entry.key)
         additions.append((entry, pending_break or entry.new_block))
         pending_break = False
-    return additions, malformed
+    added = {entry.key for entry, _ in additions}
+    # 同じキーの有効な宣言を追加したなら「追加できなかった」とは言わない（順序はテンプレート順）。
+    return additions, [key for key in dict.fromkeys(malformed) if key not in added]
 
 
 def _env_with_additions(env_text: str, additions: list[tuple[_EnvEntry, bool]], newline: str) -> str:
@@ -470,10 +481,16 @@ def _malformed_detail(keys: list[str]) -> str:
     return "`.env.example` の値が正しく閉じていないため追加しなかった項目: " + ", ".join(keys)
 
 
-def _replace_file_atomically(path: Path, content: str) -> None:
+class _EnvTargetChanged(Exception):
+    """書き込み直前に `.env` のリンク先が変わった（最新の状態からやり直す）。"""
+
+
+def _replace_file_atomically(path: Path, content: str, *, link: Path | None = None) -> None:
     """同じディレクトリに一時ファイルを作り、`0o600` にしてから `os.replace()` で差し替える。
 
-    途中で失敗しても元のファイルは壊れず、書きかけの内容が残らない。
+    途中で失敗しても元のファイルは壊れず、書きかけの内容が残らない。`link` を渡すと、
+    書き込み（fsync）の直後・置換の直前にリンク先がまだ `path` を指しているか確かめ、
+    変わっていれば置換せず `_EnvTargetChanged` でやり直させる。
     """
     descriptor, temporary = tempfile.mkstemp(dir=str(path.parent), prefix=f".{path.name}.", suffix=".tmp")
     try:
@@ -482,6 +499,8 @@ def _replace_file_atomically(path: Path, content: str) -> None:
             handle.write(content)
             handle.flush()
             os.fsync(handle.fileno())
+        if link is not None and _env_target(link) != path:
+            raise _EnvTargetChanged
         os.replace(temporary, path)
     finally:
         # 失敗時（と置換前）に一時ファイルを残さない。成功時はすでに消えている。
@@ -547,7 +566,9 @@ def sync_env_from_example(
         except OSError:
             continue
         try:
-            _replace_file_atomically(target, content)
+            _replace_file_atomically(target, content, link=env_path if env_path.is_symlink() else None)
+        except _EnvTargetChanged:
+            continue
         except OSError as error:
             return EnvSyncResult(ok=False, summary=f"`{env_name}` に書き込めませんでした", detail=str(error))
 
