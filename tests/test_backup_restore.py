@@ -1,0 +1,906 @@
+"""サーバー構成バックアップ第 3 段階（安全モード復元 `/backup restore`）のテスト。
+
+- サーバーオーナー限定（`administrator`・`manage_guild` では実行できない）
+- 確認 Button → Modal（ID 手入力）→ 実行直前の再検証（オーナー移譲・同一ギルド）
+- 確認の期限切れ・同じギルドでの二重実行ロック
+- 不足分の作成＋ID 一致分の更新（既存のロール・チャンネルは削除しない）
+- 危険権限の剥離（ロールとチャンネル上書きの allow 側）
+- managed・階層・@everyone の強化・メンバー個別上書きのスキップ
+- 部分失敗の報告と、再実行で二重に作らない（冪等な続きの復元）
+"""
+
+from __future__ import annotations
+
+import ast
+import json
+from dataclasses import dataclass, field
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from types import SimpleNamespace
+
+import discord
+import pytest
+
+from cogs import backup as backup_cog
+from services import backup as backup_service
+from services import logging as audit_service
+from services import view_state
+
+ROOT = Path(__file__).resolve().parents[1]
+GUILD = 100
+OTHER_GUILD = 200
+OWNER = 1
+ADMIN = 2
+BACKUP_ID = 7
+
+
+# --------------------------------------------------------------------------- #
+# テスト用の payload
+# --------------------------------------------------------------------------- #
+def _role(role_id: int, name: str, **overrides: object) -> dict[str, object]:
+    role: dict[str, object] = {
+        "id": role_id,
+        "name": name,
+        "position": 0,
+        "permissions": 0,
+        "color": 0,
+        "hoist": False,
+        "mentionable": False,
+        "managed": False,
+    }
+    role.update(overrides)
+    return role
+
+
+def _channel(channel_id: int, name: str, **overrides: object) -> dict[str, object]:
+    channel: dict[str, object] = {
+        "id": channel_id,
+        "name": name,
+        "type": "text",
+        "position": 0,
+        "category_id": None,
+        "overwrites": [],
+        "topic": None,
+        "slowmode_delay": 0,
+        "nsfw": False,
+        "bitrate": None,
+        "user_limit": None,
+    }
+    channel.update(overrides)
+    return channel
+
+
+def _payload(guild_id: int, roles: list[dict[str, object]], channels: list[dict[str, object]]) -> dict[str, object]:
+    return {"guild": {"id": guild_id, "name": "テスト"}, "roles": roles, "channels": channels}
+
+
+# --------------------------------------------------------------------------- #
+# テスト用の Discord もどき（discord.py の実オブジェクトと同じ属性だけを持つ）
+# --------------------------------------------------------------------------- #
+@dataclass(eq=False)
+class FakeRole:
+    guild_name: str
+    id: int
+    name: str
+    position: int = 1
+    permissions: discord.Permissions = field(default_factory=discord.Permissions)
+    color: discord.Colour = field(default_factory=lambda: discord.Colour(0))
+    hoist: bool = False
+    mentionable: bool = False
+    managed: bool = False
+    edits: list[dict[str, object]] = field(default_factory=list)
+
+    async def edit(self, **kwargs: object) -> FakeRole:
+        self.edits.append(kwargs)
+        if "name" in kwargs:
+            self.name = str(kwargs["name"])
+        if "permissions" in kwargs:
+            self.permissions = kwargs["permissions"]  # type: ignore[assignment]
+        if "colour" in kwargs:
+            self.color = kwargs["colour"]  # type: ignore[assignment]
+        if "hoist" in kwargs:
+            self.hoist = bool(kwargs["hoist"])
+        if "mentionable" in kwargs:
+            self.mentionable = bool(kwargs["mentionable"])
+        if "position" in kwargs:
+            self.position = int(kwargs["position"])  # type: ignore[arg-type]
+        return self
+
+
+@dataclass(eq=False)
+class FakeChannel:
+    guild_name: str
+    id: int
+    name: str
+    type: discord.ChannelType
+    position: int = 0
+    category_id: int | None = None
+    overwrites: dict[object, discord.PermissionOverwrite] = field(default_factory=dict)
+    topic: str | None = None
+    slowmode_delay: int = 0
+    nsfw: bool = False
+    bitrate: int | None = None
+    user_limit: int | None = None
+    edits: list[dict[str, object]] = field(default_factory=list)
+    permission_edits: list[dict[str, object]] = field(default_factory=list)
+
+    async def edit(self, **kwargs: object) -> FakeChannel:
+        self.edits.append(kwargs)
+        if "name" in kwargs:
+            self.name = str(kwargs["name"])
+        if "topic" in kwargs:
+            self.topic = kwargs["topic"]  # type: ignore[assignment]
+        if "position" in kwargs:
+            self.position = int(kwargs["position"])  # type: ignore[arg-type]
+        if "category" in kwargs:
+            self.category_id = getattr(kwargs["category"], "id", None)
+        if "slowmode_delay" in kwargs:
+            self.slowmode_delay = int(kwargs["slowmode_delay"])  # type: ignore[arg-type]
+        if "nsfw" in kwargs:
+            self.nsfw = bool(kwargs["nsfw"])
+        if "bitrate" in kwargs:
+            self.bitrate = int(kwargs["bitrate"])  # type: ignore[arg-type]
+        if "user_limit" in kwargs:
+            self.user_limit = int(kwargs["user_limit"])  # type: ignore[arg-type]
+        return self
+
+    async def set_permissions(
+        self,
+        target: object,
+        *,
+        overwrite: discord.PermissionOverwrite | None = None,
+        reason: str | None = None,
+    ) -> FakeChannel:
+        self.permission_edits.append({"target": target, "overwrite": overwrite, "reason": reason})
+        self.overwrites[target] = overwrite  # type: ignore[assignment]
+        return self
+
+    def permissions_for(self, member: object) -> SimpleNamespace:
+        return SimpleNamespace(view_channel=True)
+
+    def delete(self, *args: object, **kwargs: object) -> None:
+        raise AssertionError("既存のチャンネル・ロールを削除してはいけません")
+
+
+class FakeGuild:
+    """`snapshot_payload()` と復元の実行に必要な最小限のギルド。"""
+
+    def __init__(self, guild_id: int = GUILD, owner_id: int = OWNER) -> None:
+        self.id = guild_id
+        self.name = "テストサーバー"
+        self.owner_id = owner_id
+        self._next_id = 9000
+        self.fail: dict[str, Exception] = {}
+        # 位置調整は「ロール数 - 1」までしか指定できない。実際のサーバーと同じように
+        # ダミーのロールと Bot の最上位ロールを置いておく（Bot は位置 9）。
+        self.roles: list[FakeRole] = [FakeRole(self.name, guild_id, "@everyone", position=0)]
+        for index in range(1, 9):
+            self.roles.append(FakeRole(self.name, 8000 + index, f"ダミー{index}", position=index))
+        self.bot_role = FakeRole(self.name, 950, "Bot", position=9)
+        self.roles.append(self.bot_role)
+        self.channels: list[FakeChannel] = []
+        self.me = SimpleNamespace(top_role=self.bot_role)
+
+    # -- 組み立て -------------------------------------------------------------
+    def add_role(self, role_id: int, name: str, position: int = 1, permissions: int = 0, **kwargs: object) -> FakeRole:
+        role = FakeRole(
+            self.name,
+            role_id,
+            name,
+            position=position,
+            permissions=discord.Permissions(permissions),
+            **kwargs,  # type: ignore[arg-type]
+        )
+        self.roles.append(role)
+        return role
+
+    def add_channel(
+        self,
+        channel_id: int,
+        name: str,
+        *,
+        type: discord.ChannelType = discord.ChannelType.text,
+        position: int = 0,
+        category_id: int | None = None,
+        topic: str | None = None,
+        overwrites: dict[object, discord.PermissionOverwrite] | None = None,
+    ) -> FakeChannel:
+        channel = FakeChannel(
+            self.name,
+            channel_id,
+            name,
+            type,
+            position=position,
+            category_id=category_id,
+            topic=topic,
+            overwrites=dict(overwrites or {}),
+        )
+        self.channels.append(channel)
+        return channel
+
+    def get_channel(self, channel_id: int) -> FakeChannel | None:
+        return next((channel for channel in self.channels if channel.id == channel_id), None)
+
+    def _new_id(self) -> int:
+        self._next_id += 1
+        return self._next_id
+
+    def _check(self, key: str) -> None:
+        exc = self.fail.get(key)
+        if exc is not None:
+            raise exc
+
+    def _add(self, name: str, type: discord.ChannelType, **kwargs: object) -> FakeChannel:
+        channel = FakeChannel(self.name, self._new_id(), name, type, **kwargs)  # type: ignore[arg-type]
+        self.channels.append(channel)
+        return channel
+
+    # -- Discord API もどき ---------------------------------------------------
+    async def create_role(
+        self,
+        *,
+        name: str,
+        permissions: discord.Permissions | None = None,
+        colour: discord.Colour | None = None,
+        hoist: bool = False,
+        mentionable: bool = False,
+        reason: str | None = None,
+    ) -> FakeRole:
+        self._check("create_role")
+        role = FakeRole(
+            self.name,
+            self._new_id(),
+            name,
+            position=1,
+            permissions=permissions or discord.Permissions(),
+            color=colour or discord.Colour(0),
+            hoist=hoist,
+            mentionable=mentionable,
+        )
+        self.roles.append(role)
+        return role
+
+    async def create_category(
+        self,
+        name: str,
+        *,
+        overwrites: dict[object, discord.PermissionOverwrite] | None = None,
+        reason: str | None = None,
+        position: int | None = None,
+    ) -> FakeChannel:
+        self._check(f"create_category:{name}")
+        return self._add(name, discord.ChannelType.category, overwrites=dict(overwrites or {}))
+
+    async def create_text_channel(
+        self,
+        name: str,
+        *,
+        category: FakeChannel | None = None,
+        topic: str | None = None,
+        slowmode_delay: int | None = None,
+        nsfw: bool | None = None,
+        overwrites: dict[object, discord.PermissionOverwrite] | None = None,
+        news: bool = False,
+        reason: str | None = None,
+        position: int | None = None,
+    ) -> FakeChannel:
+        self._check(f"create_text_channel:{name}")
+        return self._add(
+            name,
+            discord.ChannelType.news if news else discord.ChannelType.text,
+            category_id=getattr(category, "id", None),
+            topic=topic,
+            slowmode_delay=int(slowmode_delay or 0),
+            nsfw=bool(nsfw),
+            overwrites=dict(overwrites or {}),
+        )
+
+    async def create_voice_channel(
+        self,
+        name: str,
+        *,
+        category: FakeChannel | None = None,
+        bitrate: int | None = None,
+        user_limit: int | None = None,
+        nsfw: bool | None = None,
+        overwrites: dict[object, discord.PermissionOverwrite] | None = None,
+        reason: str | None = None,
+        position: int | None = None,
+    ) -> FakeChannel:
+        self._check(f"create_voice_channel:{name}")
+        return self._add(
+            name,
+            discord.ChannelType.voice,
+            category_id=getattr(category, "id", None),
+            bitrate=bitrate,
+            user_limit=user_limit,
+            nsfw=bool(nsfw),
+            overwrites=dict(overwrites or {}),
+        )
+
+    async def create_stage_channel(self, name: str, **kwargs: object) -> FakeChannel:
+        self._check(f"create_stage_channel:{name}")
+        return self._add(name, discord.ChannelType.stage_voice)
+
+    async def create_forum(self, name: str, **kwargs: object) -> FakeChannel:
+        self._check(f"create_forum:{name}")
+        media = bool(kwargs.get("media"))
+        return self._add(name, discord.ChannelType.media if media else discord.ChannelType.forum)
+
+
+def _preview(
+    guild: FakeGuild,
+    backup_payload: dict[str, object],
+    *,
+    links: dict[tuple[str, int], int] | None = None,
+    author: object | None = None,
+) -> backup_service.BackupPreview:
+    return backup_cog.build_restore_preview(
+        guild,
+        SimpleNamespace(payload=backup_payload, schema_version=2),
+        author or SimpleNamespace(id=OWNER, top_role=SimpleNamespace(position=0)),
+        links=links,
+    )
+
+
+# --------------------------------------------------------------------------- #
+# プレビューと実行計画が一致すること
+# --------------------------------------------------------------------------- #
+def test_plan_matches_preview_and_only_targets_creates_and_updates():
+    guild = FakeGuild()
+    guild.add_role(9, "Member", position=1, permissions=1024)
+    guild.add_channel(21, "general", topic="ルール")
+    payload = _payload(
+        GUILD,
+        roles=[
+            _role(GUILD, "@everyone", position=0),
+            _role(9, "メンバー", position=1, permissions=1024),
+            _role(11, "新ロール", position=2, permissions=2048),
+        ],
+        channels=[
+            _channel(21, "総合", topic="ルール"),
+            _channel(23, "お知らせ"),
+        ],
+    )
+    preview = _preview(guild, payload)
+    plan = preview.plan
+    assert plan is not None
+
+    assert [item.id for item in preview.creates] == [11, 23]
+    assert [item.item.id for item in preview.updates] == [9, 21]
+    # 計画はプレビューの作成・更新と同じ対象だけを持つ（表示と実行がずれない）。
+    assert [item.backup_id for item in plan.roles] == [9, 11]
+    assert [item.current_id for item in plan.roles] == [9, None]
+    assert [item.backup_id for item in plan.channel_items()] == [21, 23]
+    assert [item.current_id for item in plan.channel_items()] == [21, None]
+    assert plan.role_creates[0].name == "新ロール"
+    assert plan.channel_updates[0].name == "総合"
+
+
+def test_plan_never_contains_deletes_and_skips_protected_roles():
+    guild = FakeGuild()
+    guild.add_role(50, "Bot 管理", position=8, managed=True)
+    guild.add_role(60, "上のロール", position=55)
+    payload = _payload(
+        GUILD,
+        roles=[
+            _role(GUILD, "@everyone", position=0),
+            _role(50, "Bot 管理", position=8, managed=True),
+            _role(60, "改名", position=55),
+        ],
+        channels=[],
+    )
+    preview = _preview(guild, payload)
+    assert preview.plan is not None
+    assert preview.plan.roles == []
+    reasons = {skip.reason for skip in preview.skips}
+    assert backup_service.SKIP_MANAGED in reasons
+    assert backup_service.SKIP_BOT_HIERARCHY in reasons
+
+
+def test_everyone_escalation_is_skipped_and_member_overwrites_are_not_restored():
+    guild = FakeGuild()
+    guild.add_channel(21, "general")
+    payload = _payload(
+        GUILD,
+        roles=[_role(GUILD, "@everyone", position=0, permissions=1 << 3)],
+        channels=[
+            _channel(
+                21,
+                "general",
+                overwrites=[
+                    {"target_id": ADMIN, "target_type": "member", "allow": 1024, "deny": 0},
+                    {"target_id": GUILD, "target_type": "role", "allow": 1 << 11, "deny": 0},
+                ],
+            )
+        ],
+    )
+    preview = _preview(guild, payload)
+    reasons = {skip.reason for skip in preview.skips}
+    assert backup_service.SKIP_EVERYONE_ESCALATION in reasons
+    assert backup_service.SKIP_MEMBER_OVERWRITE in reasons
+    assert preview.plan is not None
+    # メンバー個別の上書きは計画に入れない（ロール向けの @everyone 上書きだけ）。
+    for spec in preview.plan.channel_items():
+        assert all(item.role_id == GUILD for item in spec.overwrites)
+
+
+def test_dangerous_permissions_are_stripped_from_role_and_channel_allow():
+    guild = FakeGuild()
+    guild.add_channel(21, "general")
+    payload = _payload(
+        GUILD,
+        roles=[
+            _role(GUILD, "@everyone", position=0),
+            _role(11, "危険ロール", position=2, permissions=(1 << 3) | 1024),
+        ],
+        channels=[
+            _channel(
+                21,
+                "general",
+                overwrites=[{"target_id": 11, "target_type": "role", "allow": (1 << 28) | 1024, "deny": 0}],
+            )
+        ],
+    )
+    preview = _preview(guild, payload)
+    assert preview.plan is not None
+    created = preview.plan.role_creates[0]
+    assert created.permissions is not None
+    assert not created.permissions & (1 << 3)  # administrator は剥離される
+    assert created.permissions & 1024  # 危険でない権限は残す
+    stripped_names = {name for strip in preview.stripped for name in strip.permissions}
+    assert "administrator" in stripped_names and "manage_roles" in stripped_names
+    overwrite = preview.plan.channels[0].overwrites[0]
+    assert not overwrite.allow & (1 << 28)
+    assert overwrite.allow & 1024
+
+
+def test_links_make_created_items_existing_and_hide_them_from_the_plan():
+    guild = FakeGuild()
+    # 前回の復元で、バックアップ ID 11 のロールは 6001、チャンネル 23 は 6002 として作られた。
+    guild.add_role(6001, "新ロール", position=2, permissions=2048)
+    guild.add_channel(6002, "お知らせ", position=1)
+    payload = _payload(
+        GUILD,
+        roles=[_role(GUILD, "@everyone", position=0), _role(11, "新ロール", position=2, permissions=2048)],
+        channels=[_channel(23, "お知らせ", position=1)],
+    )
+    preview = _preview(guild, payload, links={("role", 11): 6001, ("channel", 23): 6002})
+    assert preview.creates == []
+    assert preview.plan is not None and preview.plan.is_empty
+    # バックアップ上の ID 11・23 は、実際の ID 6001・6002 として「変更なし」に出る。
+    assert {item.id for item in preview.unchanged} == {GUILD, 6001, 6002}
+
+
+# --------------------------------------------------------------------------- #
+# リンク（復元で作った項目の対応）
+# --------------------------------------------------------------------------- #
+async def test_restore_links_roundtrip_and_are_removed_with_the_backup(db):
+    snapshot = await backup_service.create_snapshot(db, guild_id=GUILD, payload=_payload(GUILD, roles=[], channels=[]))
+    await backup_service.add_restore_link(db, GUILD, snapshot.id, kind="role", backup_target_id=11, live_id=6001)
+    await backup_service.add_restore_link(db, GUILD, snapshot.id, kind="channel", backup_target_id=23, live_id=6002)
+    # 同じキーは上書き（作り直したときに対応が古いままにならない）。
+    await backup_service.add_restore_link(db, GUILD, snapshot.id, kind="role", backup_target_id=11, live_id=6003)
+    links = await backup_service.get_restore_links(db, GUILD, snapshot.id)
+    assert links == {("role", 11): 6003, ("channel", 23): 6002}
+    # 他ギルドからは見えない。
+    assert await backup_service.get_restore_links(db, OTHER_GUILD, snapshot.id) == {}
+    with pytest.raises(ValueError):
+        await backup_service.add_restore_link(db, GUILD, snapshot.id, kind="member", backup_target_id=1, live_id=2)
+
+    await backup_service.delete_snapshot(db, GUILD, snapshot.id)
+    assert await backup_service.get_restore_links(db, GUILD, snapshot.id) == {}
+
+
+# --------------------------------------------------------------------------- #
+# 実行（作成・更新・上書き・位置）
+# --------------------------------------------------------------------------- #
+async def test_execute_creates_missing_updates_existing_and_keeps_everything(db):
+    guild = FakeGuild()
+    role = guild.add_role(9, "Member", position=1, permissions=1024)
+    channel = guild.add_channel(21, "general", topic="ルール")
+    payload = _payload(
+        GUILD,
+        roles=[
+            _role(GUILD, "@everyone", position=0),
+            _role(9, "メンバー", position=1, permissions=1024),
+            _role(11, "新ロール", position=2, permissions=2048),
+        ],
+        channels=[
+            _channel(21, "総合", topic="新しいルール"),
+            _channel(23, "お知らせ"),
+        ],
+    )
+    preview = _preview(guild, payload)
+    outcome = await backup_cog.apply_restore_plan(db, guild, preview.plan, backup_id=BACKUP_ID)
+
+    assert outcome.failed == 0, outcome.failures
+    assert outcome.created == 2  # ロール 11・チャンネル 23
+    assert outcome.updated == 2  # ロール 9・チャンネル 21
+    assert role.name == "メンバー"
+    assert channel.name == "総合" and channel.topic == "新しいルール"
+    # 既存のオブジェクトは削除されず、そのまま残る。
+    assert role in guild.roles and channel in guild.channels
+    # 作成した項目はリンクとして記録され、次のプレビューでは「既存」になる。
+    links = await backup_service.get_restore_links(db, GUILD, BACKUP_ID)
+    assert {kind for kind, _ in links} == {"role", "channel"}
+    assert ("role", 11) in links and ("channel", 23) in links
+    again = _preview(guild, payload, links=links)
+    assert again.creates == []
+
+
+async def test_execute_skips_everyone_escalation_and_strips_dangerous_permissions(db):
+    guild = FakeGuild()
+    guild.add_channel(21, "general")
+    payload = _payload(
+        GUILD,
+        roles=[
+            _role(GUILD, "@everyone", position=0, permissions=1 << 3),
+            _role(11, "危険ロール", position=2, permissions=1 << 3),
+        ],
+        channels=[
+            _channel(
+                21,
+                "general",
+                overwrites=[{"target_id": 11, "target_type": "role", "allow": (1 << 28) | 1024, "deny": 0}],
+            )
+        ],
+    )
+    preview = _preview(guild, payload)
+    outcome = await backup_cog.apply_restore_plan(db, guild, preview.plan, backup_id=BACKUP_ID)
+
+    assert outcome.failed == 0
+    # @everyone は権限を強めない（administrator を付与しない）。
+    everyone = guild.roles[0]
+    assert not everyone.permissions.administrator
+    # 新規ロールの危険権限は剥離される。
+    created = next(item for item in guild.roles if item.name == "危険ロール")
+    assert not created.permissions.administrator
+    # チャンネル上書きの allow 側も剥離される。
+    overwrite = guild.channels[0].overwrites.get(created)
+    assert overwrite is not None
+    allow, _deny = overwrite.pair()
+    assert not allow.manage_roles
+
+
+async def test_execute_reports_partial_failure_and_rerun_finishes_without_duplicates(db):
+    guild = FakeGuild()
+    guild.add_role(9, "Member", position=1)
+    forbidden = discord.Forbidden(SimpleNamespace(status=403, reason="Forbidden"), "no")
+    guild.fail["create_text_channel:お知らせ"] = forbidden
+    payload = _payload(
+        GUILD,
+        roles=[_role(GUILD, "@everyone", position=0), _role(11, "新ロール", position=2)],
+        channels=[_channel(23, "お知らせ")],
+    )
+
+    first = _preview(guild, payload)
+    outcome = await backup_cog.apply_restore_plan(db, guild, first.plan, backup_id=BACKUP_ID)
+    assert outcome.failed == 1
+    assert "お知らせ" in outcome.failures[0]
+    assert "権限が足りません" in outcome.failures[0]
+    # 失敗しても他の項目は続行し、成功した分はリンクに残る。
+    assert outcome.created == 1
+    links = await backup_service.get_restore_links(db, GUILD, BACKUP_ID)
+    assert ("role", 11) in links
+
+    # 再実行では作成済みのロールを作り直さず、失敗したチャンネルだけを作る。
+    guild.fail.clear()
+    second = _preview(guild, payload, links=links)
+    retry = await backup_cog.apply_restore_plan(db, guild, second.plan, backup_id=BACKUP_ID)
+    assert retry.failed == 0
+    assert retry.created == 1
+    assert [item.name for item in guild.roles].count("新ロール") == 1
+    assert [item.name for item in guild.channels].count("お知らせ") == 1
+
+    # 3 回目のプレビューは差分なし（同じバックアップを何度実行しても増えない）。
+    links = await backup_service.get_restore_links(db, GUILD, BACKUP_ID)
+    third = _preview(guild, payload, links=links)
+    assert third.plan is not None and third.plan.is_empty
+
+
+async def test_execute_applies_positions_after_creating_roles_and_channels(db):
+    guild = FakeGuild()
+    for index in range(4):  # 位置 3 まで置けるだけのチャンネルを用意する
+        guild.add_channel(700 + index, f"既存{index}", position=index)
+    payload = _payload(
+        GUILD,
+        roles=[_role(GUILD, "@everyone", position=0), _role(11, "上に置く", position=5)],
+        channels=[_channel(23, "上のお知らせ", position=3)],
+    )
+    preview = _preview(guild, payload)
+    outcome = await backup_cog.apply_restore_plan(db, guild, preview.plan, backup_id=BACKUP_ID)
+    assert outcome.failed == 0
+    created_role = next(item for item in guild.roles if item.name == "上に置く")
+    created_channel = next(item for item in guild.channels if item.name == "上のお知らせ")
+    assert created_role.position == 5
+    assert created_channel.position == 3
+
+
+# --------------------------------------------------------------------------- #
+# 権限（コマンド・Button・Modal）
+# --------------------------------------------------------------------------- #
+def _command_source() -> ast.Module:
+    return ast.parse((ROOT / "cogs" / "backup.py").read_text(encoding="utf-8"))
+
+
+def _decorator_names(node: ast.AST) -> set[str]:
+    names: set[str] = set()
+    for decorator in getattr(node, "decorator_list", []):
+        target = decorator.func if isinstance(decorator, ast.Call) else decorator
+        if isinstance(target, ast.Attribute):
+            names.add(target.attr)
+        elif isinstance(target, ast.Name):
+            names.add(target.id)
+    return names
+
+
+def test_restore_command_is_guild_owner_only_and_hybrid(bot):
+    tree = _command_source()
+    functions = {
+        node.name: node for node in ast.walk(tree) if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+    }
+    names = _decorator_names(functions["restore_command"])
+    assert "guild_owner_only" in names
+    assert "has_guild_permissions" not in names  # manage_guild では実行できない
+    assert "is_owner" not in names  # Bot オーナーではない（サーバーオーナー）
+    cog = bot.get_cog("Backup")
+    assert "backup restore" in {command.qualified_name for command in cog.walk_commands()}
+
+
+def test_restore_view_is_persistent_and_checks_the_owner_on_every_press():
+    source = (ROOT / "cogs" / "backup.py").read_text(encoding="utf-8")
+    assert "backup:restore:confirm" in source and "backup:restore:cancel" in source
+    assert "backup:restore:id" in source
+    # 押されたときに、その場の guild.owner_id で再確認する。
+    assert "interaction.user.id != interaction.guild.owner_id" in source
+    # View は再起動後も押せる永続 View（期限は view_states の expires_at で判定する）。
+    assert "RESTORE_TTL_SECONDS" in source
+
+
+async def test_modal_rejects_wrong_id_expired_confirmation_and_owner_transfer(db):
+    guild = FakeGuild()
+    client = SimpleNamespace(db=db, get_guild=lambda guild_id: guild, _backup_restore_locks={})
+    snapshot = await backup_service.create_snapshot(
+        db,
+        guild_id=GUILD,
+        payload=_payload(GUILD, roles=[_role(GUILD, "@everyone", position=0)], channels=[]),
+    )
+    message = SimpleNamespace(id=777, edits=[], flags=SimpleNamespace(ephemeral=False))
+
+    async def edit(**kwargs: object) -> None:
+        message.edits.append(kwargs)
+
+    message.edit = edit  # type: ignore[attr-defined]
+
+    async def save_state(*, expires_at: str) -> None:
+        await view_state.save(
+            db,
+            message_id=message.id,
+            guild_id=GUILD,
+            kind=backup_cog.RESTORE_KIND,
+            payload={
+                "backup_id": snapshot.id,
+                "guild_id": GUILD,
+                "owner_id": OWNER,
+                "expires_at": expires_at,
+            },
+        )
+
+    # 1. ID が一致しない → 実行しない（状態も pending のまま）。
+    await save_state(expires_at=(datetime.now(UTC) + timedelta(minutes=5)).isoformat())
+    modal = backup_cog.BackupRestoreModal(guild_id=GUILD, backup_id=snapshot.id, message_id=message.id)
+    modal.confirm_id._value = "999"
+    interaction = _interaction(client=client, guild=guild, user_id=OWNER, message=message)
+    await modal.on_submit(interaction)
+    assert interaction.response.sent and "一致しません" in str(interaction.response.sent[0].title)
+    state = await view_state.get(db, message.id)
+    assert state is not None and view_state.status_of(state) == view_state.STATUS_PENDING
+
+    # 2. 期限切れ → 実行しない（状態は片付ける）。
+    await save_state(expires_at=(datetime.now(UTC) - timedelta(minutes=1)).isoformat())
+    modal = backup_cog.BackupRestoreModal(guild_id=GUILD, backup_id=snapshot.id, message_id=message.id)
+    modal.confirm_id._value = str(snapshot.id)
+    interaction = _interaction(client=client, guild=guild, user_id=OWNER, message=message)
+    await modal.on_submit(interaction)
+    assert interaction.response.sent and "期限" in str(interaction.response.sent[0].title)
+    assert await view_state.get(db, message.id) is None
+
+    # 3. 送信の直前にオーナーが移譲された → 実行しない。
+    await save_state(expires_at=(datetime.now(UTC) + timedelta(minutes=5)).isoformat())
+    guild.owner_id = 4242
+    modal = backup_cog.BackupRestoreModal(guild_id=GUILD, backup_id=snapshot.id, message_id=message.id)
+    modal.confirm_id._value = str(snapshot.id)
+    interaction = _interaction(client=client, guild=guild, user_id=OWNER, message=message)
+    await modal.on_submit(interaction)
+    assert interaction.response.sent and "オーナーが変わった" in str(interaction.response.sent[0].description)
+    state = await view_state.get(db, message.id)
+    assert state is not None and view_state.status_of(state) == view_state.STATUS_PENDING
+
+
+async def test_modal_runs_the_restore_records_audit_and_cleans_up(db):
+    guild = FakeGuild()
+    guild.add_role(9, "Member", position=1)
+    client = SimpleNamespace(db=db, get_guild=lambda guild_id: guild, _backup_restore_locks={})
+    snapshot = await backup_service.create_snapshot(
+        db,
+        guild_id=GUILD,
+        payload=_payload(
+            GUILD,
+            roles=[_role(GUILD, "@everyone", position=0), _role(11, "新ロール", position=2)],
+            channels=[_channel(23, "お知らせ")],
+        ),
+    )
+    await audit_service.save_config(db, GUILD, updated_by=OWNER, enabled=True, log_channel_id=555, record_content=False)
+    message = SimpleNamespace(id=888, edits=[], flags=SimpleNamespace(ephemeral=False))
+
+    async def edit(**kwargs: object) -> None:
+        message.edits.append(kwargs)
+
+    message.edit = edit  # type: ignore[attr-defined]
+    await view_state.save(
+        db,
+        message_id=message.id,
+        guild_id=GUILD,
+        kind=backup_cog.RESTORE_KIND,
+        payload={
+            "backup_id": snapshot.id,
+            "guild_id": GUILD,
+            "owner_id": OWNER,
+            "expires_at": (datetime.now(UTC) + timedelta(minutes=5)).isoformat(),
+        },
+    )
+    modal = backup_cog.BackupRestoreModal(guild_id=GUILD, backup_id=snapshot.id, message_id=message.id)
+    modal.confirm_id._value = str(snapshot.id)
+    interaction = _interaction(client=client, guild=guild, user_id=OWNER, message=message)
+    await modal.on_submit(interaction)
+
+    assert [item.name for item in guild.roles].count("新ロール") == 1
+    assert [item.name for item in guild.channels].count("お知らせ") == 1
+    # 結果は実行者に返し（元メッセージのボタンは外す）、確認状態は残さない。
+    assert interaction.followup.sent
+    assert message.edits and message.edits[0]["view"] is None
+    assert await view_state.get(db, message.id) is None
+    # 誰が・いつ・どのバックアップを復元したか（件数つき）を監査記録に残す。
+    cursor = await db.conn.execute(
+        "SELECT event_type, actor_id, detail FROM audit_log_events WHERE guild_id = ? ORDER BY id DESC LIMIT 1",
+        (GUILD,),
+    )
+    row = await cursor.fetchone()
+    await cursor.close()
+    assert row is not None
+    assert row["event_type"] == "backup_restore"
+    assert int(row["actor_id"]) == OWNER
+    detail = json.loads(row["detail"])
+    assert detail["backup_id"] == snapshot.id
+    assert detail["created"] == 2 and detail["failed"] == 0
+
+
+async def test_second_restore_in_the_same_guild_is_rejected_while_one_is_running(db):
+    guild = FakeGuild()
+    client = SimpleNamespace(db=db, get_guild=lambda guild_id: guild, _backup_restore_locks={})
+    snapshot = await backup_service.create_snapshot(
+        db,
+        guild_id=GUILD,
+        payload=_payload(GUILD, roles=[_role(GUILD, "@everyone", position=0)], channels=[]),
+    )
+    message = SimpleNamespace(id=999, edits=[], flags=SimpleNamespace(ephemeral=False))
+
+    async def edit(**kwargs: object) -> None:
+        message.edits.append(kwargs)
+
+    message.edit = edit  # type: ignore[attr-defined]
+    await view_state.save(
+        db,
+        message_id=message.id,
+        guild_id=GUILD,
+        kind=backup_cog.RESTORE_KIND,
+        payload={
+            "backup_id": snapshot.id,
+            "guild_id": GUILD,
+            "owner_id": OWNER,
+            "expires_at": (datetime.now(UTC) + timedelta(minutes=5)).isoformat(),
+        },
+    )
+    lock = backup_cog._restore_lock(client, GUILD)
+    await lock.acquire()  # ほかの復元が実行中
+    try:
+        modal = backup_cog.BackupRestoreModal(guild_id=GUILD, backup_id=snapshot.id, message_id=message.id)
+        modal.confirm_id._value = str(snapshot.id)
+        interaction = _interaction(client=client, guild=guild, user_id=OWNER, message=message)
+        await modal.on_submit(interaction)
+    finally:
+        lock.release()
+    assert interaction.followup.sent
+    assert "実行中" in str(interaction.followup.sent[0].title)
+    # 実行していないので、確認は pending に戻して再試行できる。
+    state = await view_state.get(db, message.id)
+    assert state is not None and view_state.status_of(state) == view_state.STATUS_PENDING
+
+
+async def test_confirm_button_requires_the_owner_and_opens_the_modal(db):
+    guild = FakeGuild()
+    client = SimpleNamespace(db=db, get_guild=lambda guild_id: guild, _backup_restore_locks={})
+    snapshot = await backup_service.create_snapshot(
+        db,
+        guild_id=GUILD,
+        payload=_payload(GUILD, roles=[_role(GUILD, "@everyone", position=0)], channels=[]),
+    )
+    message = SimpleNamespace(id=555, edits=[], flags=SimpleNamespace(ephemeral=False))
+    await view_state.save(
+        db,
+        message_id=message.id,
+        guild_id=GUILD,
+        kind=backup_cog.RESTORE_KIND,
+        payload={
+            "backup_id": snapshot.id,
+            "guild_id": GUILD,
+            "owner_id": OWNER,
+            "expires_at": (datetime.now(UTC) + timedelta(minutes=5)).isoformat(),
+        },
+    )
+    view = backup_cog.BackupRestoreView()
+    confirm = next(child for child in view.children if child.custom_id == "backup:restore:confirm")
+
+    # オーナー以外（administrator でも）は Modal を開けない。
+    outsider = _interaction(client=client, guild=guild, user_id=ADMIN, message=message)
+    await confirm.callback(outsider)
+    assert outsider.response.modal is None
+    assert outsider.response.sent and "オーナー" in str(outsider.response.sent[0].description)
+
+    # オーナーは ID 入力の Modal へ進む。
+    owner = _interaction(client=client, guild=guild, user_id=OWNER, message=message)
+    await confirm.callback(owner)
+    assert isinstance(owner.response.modal, backup_cog.BackupRestoreModal)
+    assert owner.response.modal.backup_id == snapshot.id
+
+
+# --------------------------------------------------------------------------- #
+# テスト用の Interaction / Context
+# --------------------------------------------------------------------------- #
+class FakeResponse:
+    def __init__(self) -> None:
+        self.done = False
+        self.sent: list[object] = []
+        self.modal: object | None = None
+        self.edited: list[dict[str, object]] = []
+        self.deferred = False
+
+    def is_done(self) -> bool:
+        return self.done
+
+    async def send_message(self, embed: object = None, ephemeral: bool = False, **kwargs: object) -> None:
+        self.sent.append(embed)
+        self.done = True
+
+    async def send_modal(self, modal: object) -> None:
+        self.modal = modal
+        self.done = True
+
+    async def edit_message(self, **kwargs: object) -> None:
+        self.edited.append(kwargs)
+        self.done = True
+
+    async def defer(self, **kwargs: object) -> None:
+        self.deferred = True
+        self.done = True
+
+
+class FakeFollowup:
+    def __init__(self) -> None:
+        self.sent: list[object] = []
+
+    async def send(self, embed: object = None, ephemeral: bool = False, **kwargs: object) -> None:
+        self.sent.append(embed)
+
+
+def _interaction(*, client: object, guild: FakeGuild, user_id: int, message: object) -> SimpleNamespace:
+    return SimpleNamespace(
+        client=client,
+        guild=guild,
+        guild_id=guild.id,
+        user=SimpleNamespace(id=user_id, __str__=lambda self: f"user-{user_id}"),
+        message=message,
+        response=FakeResponse(),
+        followup=FakeFollowup(),
+    )

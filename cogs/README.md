@@ -2,7 +2,7 @@
 
 **このリポジトリの Cogs 構成をひと目で分かるようにするカタログです。**
 
-> 第 1 弾（コア土台・オーナー Cog・`/setup`・管理・荒らし対策）、第 2 弾（ページ制 `/help`・ロールパネル・ウェルカム・チケット・投票・リマインダー・タグ・AFK・抽選・便利ツール・情報統計）、第 3 弾（人気 Bot の口コミを踏まえた UX 改良と Web ダッシュボード）、第 9 弾（レベル・XP `levels`）・第 10 弾（スティッキーメッセージ `sticky`）・第 11 弾の第 1 段階（サーバー構成バックアップ `backup`）・バックアップ第 2 段階（ドライラン差分表示）・第 11 弾の第 2 段階（不正 Bot 追加・外部 Bot/Webhook 監視 `bot_guard`）・第 13 弾（スターボード `starboard`）に合わせて更新済み。`cogs/` を変更したら、**同一コミット / PR 内で**このファイルを更新してください（[`../AGENTS.md`](../AGENTS.md) 第 2 章・厳守）。
+> 第 1 弾（コア土台・オーナー Cog・`/setup`・管理・荒らし対策）、第 2 弾（ページ制 `/help`・ロールパネル・ウェルカム・チケット・投票・リマインダー・タグ・AFK・抽選・便利ツール・情報統計）、第 3 弾（人気 Bot の口コミを踏まえた UX 改良と Web ダッシュボード）、第 9 弾（レベル・XP `levels`）・第 10 弾（スティッキーメッセージ `sticky`）・第 11 弾の第 1 段階（サーバー構成バックアップ `backup`）・バックアップ第 2 段階（ドライラン差分表示）・バックアップ第 3 段階（安全モード復元）・第 11 弾の第 2 段階（不正 Bot 追加・外部 Bot/Webhook 監視 `bot_guard`）・第 13 弾（スターボード `starboard`）に合わせて更新済み。`cogs/` を変更したら、**同一コミット / PR 内で**このファイルを更新してください（[`../AGENTS.md`](../AGENTS.md) 第 2 章・厳守）。
 
 ## 目的
 
@@ -344,9 +344,9 @@
 
 ## cogs/backup.py — サーバー構成バックアップ
 
-- **機能概要**: サーバーのチャンネル・ロール・権限のスナップショットを最大 3 枠で保存し、一覧・詳細・削除・復元プレビュー（ドライラン差分）と、ギルドごとの定期自動保存（既定 OFF）を行う。スナップショットの組み立ては `cogs/ui.snapshot_payload()`。対象外はメッセージ履歴・メンバーのロール付与・BAN・招待・Webhook・絵文字。
-- **ロード方法**: 常時ロード。`cog_load()` で削除確認 View を `bot.add_view()` に登録し、`on_ready` で 1 時間ごとの自動保存チェック（`tasks.loop`）を開始する（起動前のテストでは開始しない）。
-- **依存**: `services/backup`・`services/view_state`・`services/logging`（作成・削除・設定変更・自動保存の監査記録）・`services/timeutil`（`services/backup` 経由）。判定・DB 操作・枠の管理・期限判定は `services/backup.py` にあり、Cog は Embed・コマンド・確認 View だけを持つ。
+- **機能概要**: サーバーのチャンネル・ロール・権限のスナップショットを最大 3 枠で保存し、一覧・詳細・削除・復元プレビュー（ドライラン差分）・**安全モード復元（`/backup restore`）** と、ギルドごとの定期自動保存（既定 OFF）を行う。スナップショットの組み立ては `cogs/ui.snapshot_payload()`。対象外はメッセージ履歴・メンバーのロール付与・BAN・招待・Webhook・絵文字。
+- **ロード方法**: 常時ロード。`cog_load()` で削除確認 View と復元確認 View を `bot.add_view()` に登録し、`on_ready` で 1 時間ごとの自動保存チェック（`tasks.loop`）を開始する（起動前のテストでは開始しない）。
+- **依存**: `services/backup`（判定・DB 操作・枠の管理・期限判定・**復元プラン**）・`services/view_state`（削除・復元の確認状態）・`services/logging`（作成・削除・設定変更・自動保存・復元の監査記録）・`services/timeutil`（`services/backup` 経由）。Cog は Embed・コマンド・確認 View・Modal と、復元プランを Discord API に適用する実行部（`apply_restore_plan()`）を持つ。
 
 ### コマンド
 
@@ -357,6 +357,7 @@
 | `/backup list` | ハイブリッド | `manage_guild` | 保存済みの一覧（ID・種別・件数・サイズ・作成日時・作成者）。旧バージョンで 3 件を超える場合はページ送り（1 ページ 10 件） | `page`（任意） |
 | `/backup show` | ハイブリッド | `manage_guild` | 1 件の詳細（種別・作成者・ロール/チャンネル数・種別内訳・サイズ・ハッシュ・ロール名） | `backup_id`（必須） |
 | `/backup preview`（別名 `/backup diff`） | ハイブリッド | `manage_guild` | 安全モードで復元したときの差分（作成・更新・変更なし・スキップ・危険権限の剥離）を表示。**サーバーにも DB にも書き込まない** | `backup_id`（必須） |
+| `/backup restore` | ハイブリッド | **サーバーオーナー限定**（`guild_owner_only("復元")`） | 安全モードで復元。プレビュー → 確認 Button（オーナー本人・10 分で失効）→ **ID 入力の Modal** → 実行直前にオーナー・同一ギルド・二重実行ロックを再検証。既存のロール・チャンネルは削除せず、不足分の作成・ID 一致分の更新・危険権限の剥離だけを行う | `backup_id`（必須） |
 | `/backup delete` | ハイブリッド | **サーバーオーナー限定**（`guild_owner_only`） | 確認 Button 付きで削除（実行直前に `guild.owner_id` を再確認） | `backup_id`（必須） |
 | `/backup auto status` | ハイブリッド | `manage_guild` | 自動保存の状態・間隔・次回予定・前回の見送り理由・枠 | なし |
 | `/backup auto on` / `off` | ハイブリッド | `manage_guild` | 定期自動保存の ON / OFF（保存済みのバックアップは残る） | なし |
@@ -369,6 +370,8 @@
 | --- | --- | --- | --- |
 | `backup:delete:confirm` | Button | `message.id` → `view_states`（kind `backup_delete`） | バックアップを削除（状態を `pending` → `executing` に原子的に遷移させて二重実行を防ぐ。ギルドとオーナーを再確認） |
 | `backup:delete:cancel` | Button | `message.id` → `view_states` | 削除を中止する |
+| `backup:restore:confirm` | Button | `message.id` → `view_states`（kind `backup_restore`） | ID 入力の Modal（`backup:restore:id`）を開く。押した人の `guild.owner_id` を毎回検証する |
+| `backup:restore:cancel` | Button | `message.id` → `view_states` | 復元を中止する（サーバーは変更しない） |
 
 ### 備考
 
@@ -378,6 +381,9 @@
 - **監査**: 監査ログが ON なら `backup_create` / `backup_delete` / `backup_settings_update` / `backup_auto_saved` / `backup_auto_skipped` を記録する。管理ログチャンネルへの通知は `@everyone` が閲覧できない非公開チャンネルのときだけ送る。
 - **返信の見え方**: 一覧・詳細・設定・プレビューは共通の `personal_reply` を通し、ギルド設定で「一般コマンドの返信を実行した人だけに表示」が ON ならスラッシュ実行では実行者だけに表示する。
 - **ドライラン差分（`/backup preview` / `/backup diff`）**: 計算は `services/backup.build_preview()` だけ（`discord`・DB を使わない同期の純粋関数）。作成・更新（何が変わるかの要約つき）・変更なし・スキップ（`managed`・Bot と実行者の階層・`@everyone` の権限強化（チャンネル上書きは許可を落として拒否を維持）・復元されないロール向けの上書き・メンバー個別上書き・種別違い）・危険権限の剥離（ロールとチャンネル上書きの `allow` 側の新規付与分）を、件数と名前で Embed に出す。チャンネルの `topic` は本文を出さず「未設定 → 設定 / 設定 → 未設定 / 変更」とだけ表示し、権限ビット列・生 JSON など秘密値になりうる値は出さない。**実行者が閲覧できないチャンネルは名前を「非公開チャンネル」と伏せる**（`_hidden_channel_ids`。判定できないときも伏せる）。Embed は 1024 文字/25 フィールド/6000 文字に収め、切り詰めたときは「…ほか N 件」とフッターで必ず伝える。他ギルドの ID は `get_snapshot()` と payload の `guild.id` で拒否し、範囲外の ID は SQLite に渡さず「見つかりません」を返す。
+
+- **安全モード復元（`/backup restore`）**: 実行内容は `services/backup.build_preview()` が返す復元プラン（`BackupPreview.plan`）にそのまま従うため、`/backup preview` の表示と実際に変わる内容がずれることはない。サーバーオーナーだけが実行でき（`manage_guild`・`administrator` でも不可）、確認 Button → **バックアップ ID の手入力 Modal** → 実行直前の再検証（オーナー移譲・同一ギルド・確認の期限）を経る。ギルドごとの `asyncio.Lock` で二重復元を防ぐ。実行順は ロール → カテゴリ → チャンネル → 権限上書き → 位置調整で、既存のロール・チャンネルは削除せず、不足分の作成と ID 一致分の更新だけを行う。`managed`・Bot/実行者より上のロール・`@everyone` の権限強化・メンバー個別上書きはスキップし、危険権限（`DANGEROUS_ROLE_PERMISSIONS`）はロールとチャンネル上書きの `allow` 側から剥離して名前つきで報告する。1 件失敗しても他を続行し、結果（作成・更新・上書き・位置調整・失敗・スキップ・剥離）を Embed・監査記録（`backup_restore`）に残す。作成した項目は `backup_restore_links` に対応を残すため、再実行では同じものを作り直さず、失敗した分から続きを復元できる。`/backup preview` もこの対応を読み替えて表示する。
+- **復元の権限上書き**: 新規作成するチャンネルは、作成と同じリクエストで権限上書きを付ける（作った直後に公開される瞬間を作らない）。既存チャンネルへの上書きは作成・更新のあとに `set_permissions()` で 1 件ずつ適用し、バックアップに無い上書きは削除しない。
 
 ## cogs/starboard.py — スターボード
 

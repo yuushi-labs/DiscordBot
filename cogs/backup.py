@@ -15,9 +15,12 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import math
-from datetime import datetime
+from dataclasses import dataclass
+from dataclasses import field as dataclass_field
+from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any
 
 import discord
@@ -47,6 +50,16 @@ logger = logging.getLogger(__name__)
 AUTO_CHECK_HOURS = 1
 # 削除確認 Button の状態（`view_states` の種別）。
 DELETE_KIND = "backup_delete"
+# 復元確認（Button → Modal）の状態（`view_states` の種別）。
+RESTORE_KIND = "backup_restore"
+# 復元確認の有効期限（秒）。View 自体は永続（timeout=None）にし、押されたときに
+# 保存した期限を確かめる（再起動で View が死なないという規約と、短時間で失効させる
+# 確認の両方を満たすため）。
+RESTORE_TTL_SECONDS = 600
+# 復元で Discord API に渡す監査理由。
+RESTORE_REASON = "サーバー構成バックアップの復元（/backup restore）"
+# 結果の Embed・監査記録に並べる失敗の上限（多すぎても読めないため）。
+RESTORE_FAILURE_LIMIT = 5
 # `/backup show` でロール名を並べるときの上限（Embed の 1 フィールド 1024 文字対策）。
 SHOW_ROLE_LIMIT = 15
 SHOW_ROLE_BUDGET = 1000
@@ -55,7 +68,7 @@ LIST_PAGE_SIZE = 10
 # 一覧の Embed の合計文字数の目安。
 LIST_EMBED_BUDGET = 4000
 # `/backup` のサブコマンド（プレフィックスの打ち間違い案内と一致をテストで確認する）。
-BACKUP_SUBCOMMANDS = ("create", "list", "show", "preview", "diff", "delete", "auto")
+BACKUP_SUBCOMMANDS = ("create", "list", "show", "preview", "diff", "restore", "delete", "auto")
 # `/backup preview` の Embed に並べる件数の上限（1024 文字 / 25 フィールド / 6000 文字対策）。
 PREVIEW_NAME_LIMIT = 10
 PREVIEW_UPDATE_LIMIT = 8
@@ -138,18 +151,6 @@ def _to_int_or_none(value: Any) -> int | None:
         return None
 
 
-def _actor_top_position(ctx: commands.Context, guild: discord.Guild) -> int | None:
-    """実行者の最上位ロールの位置（オーナー・管理者は階層の制限なしで `None`）。"""
-    author = ctx.author
-    if getattr(author, "id", None) == getattr(guild, "owner_id", None):
-        return None
-    permissions = getattr(author, "guild_permissions", None)
-    if permissions is not None and getattr(permissions, "administrator", False):
-        return None
-    top_role = getattr(author, "top_role", None)
-    return _to_int_or_none(getattr(top_role, "position", None))
-
-
 def _hidden_channel_ids(guild: discord.Guild, author: Any) -> set[int]:
     """実行者が閲覧できないチャンネルの ID（プレビューで名前を伏せる）。
 
@@ -223,11 +224,18 @@ class _EmbedWriter:
         return True
 
 
-def preview_embed(snapshot: backup_service.Backup, preview: backup_service.BackupPreview) -> discord.Embed:
+def preview_embed(
+    snapshot: backup_service.Backup,
+    preview: backup_service.BackupPreview,
+    *,
+    title: str | None = None,
+    note: str | None = None,
+) -> discord.Embed:
     """ドライラン差分の Embed を組み立てる（秘密値は表示しない）。
 
     名前・件数・変更の種類だけを見せ、チャンネルのトピック本文や権限のビット列、
     Webhook URL などは出さない（`services/backup.py` も値を持ち込まない）。
+    `title` と `note` は `/backup restore` のように同じ差分を実行の確認に使うときに差し込む。
     """
     description = (
         f"バックアップ `#{snapshot.id}`（{_kind_badge(snapshot.kind)}・{_format_time(snapshot.created_at)}）を"
@@ -242,7 +250,9 @@ def preview_embed(snapshot: backup_service.Backup, preview: backup_service.Backu
         description += "復元してもサーバーは変わりません（差分はすべてスキップされます）。"
     else:
         description += "今の構成との差分はありません（このバックアップはサーバーにも DB にも何も変更しません）。"
-    embed = info_embed(f"🔍 復元プレビュー（ドライラン）#{snapshot.id}", description)
+    if note:
+        description += f"\n{note}"
+    embed = info_embed(title or f"🔍 復元プレビュー（ドライラン）#{snapshot.id}", description)
     writer = _EmbedWriter(embed)
 
     for kind, label in (
@@ -308,18 +318,19 @@ class GuildOwnerOnly(commands.CheckFailure):
         self.user_message = user_message
 
 
-def guild_owner_only():
+def guild_owner_only(action: str = "削除"):
     """そのサーバーのオーナーだけに許可するチェック。
 
     Bot オーナー（`@commands.is_owner()`）ではない。押された時点の
     `guild.owner_id` で判定し、スラッシュ・プレフィックスの両方に同じ条件をかける。
+    `action` は案内文に使う操作名（削除・復元など）。
     """
 
     async def predicate(ctx: commands.Context) -> bool:
         if ctx.guild is None or not isinstance(ctx.author, discord.Member):
             return False
         if ctx.author.id != ctx.guild.owner_id:
-            raise GuildOwnerOnly("バックアップの削除はサーバーオーナーだけが行えます。")
+            raise GuildOwnerOnly(f"バックアップの{action}はサーバーオーナーだけが行えます。")
         return True
 
     return commands.check(predicate)
@@ -437,20 +448,794 @@ class BackupDeleteView(discord.ui.View):
         )
 
 
-async def _ensure_guild_owner(interaction: discord.Interaction) -> bool:
-    """押した人がこのサーバーのオーナーか（毎回、今の `owner_id` で検証する）。"""
-    if interaction.guild is None or not isinstance(interaction.user, discord.Member):
+async def _ensure_guild_owner(interaction: discord.Interaction, *, action: str = "削除") -> bool:
+    """押した人がこのサーバーのオーナーか（毎回、今の `owner_id` で検証する）。
+
+    `guild` が無い（DM など）はサーバーオーナーが存在しないので拒否する。
+    """
+    if interaction.guild is None:
         await interaction.response.send_message(
             embed=error_embed("操作できません", "この操作はサーバー内でのみ実行できます。"), ephemeral=True
         )
         return False
     if interaction.user.id != interaction.guild.owner_id:
         await interaction.response.send_message(
-            embed=error_embed("削除できません", "バックアップの削除はサーバーオーナーだけが行えます。"),
+            embed=error_embed(f"{action}できません", f"バックアップの{action}はサーバーオーナーだけが行えます。"),
             ephemeral=True,
         )
         return False
     return True
+
+
+# --------------------------------------------------------------------------- #
+# 安全モード復元（第 3 段階）
+# --------------------------------------------------------------------------- #
+# 実行は `services/backup.build_preview()` が返す復元プラン（`BackupPreview.plan`）に
+# そのまま従う。プレビューと同じ計算を使うので、表示した内容と実際に変わる内容がずれない。
+# 1 件失敗しても他を続け、結果（成功・スキップ・失敗）を必ず報告する。再実行では
+# `backup_restore_links` で作成済みの項目を既存として扱い、続きから復元する（冪等）。
+
+# 復元で作成できるチャンネル種別（バックアップの `type` と同じ文字列）。
+RESTORE_CREATABLE_KINDS = frozenset({"category", "text", "news", "voice", "stage_voice", "forum", "media"})
+# トピック・低速モードを持つ種別（それ以外に渡すと Discord 側で無視されるが、意図を明確にする）。
+RESTORE_TEXT_KINDS = frozenset({"text", "news", "forum"})
+RESTORE_VOICE_KINDS = frozenset({"voice", "stage_voice"})
+
+
+@dataclass(slots=True)
+class RestoreOutcome:
+    """復元の実行結果（報告・監査記録に使う件数と失敗の一覧）。"""
+
+    created: int = 0
+    updated: int = 0
+    overwrites: int = 0
+    positions: int = 0
+    failed: int = 0
+    failures: list[str] = dataclass_field(default_factory=list)
+
+    def add_failure(self, label: str, exc: BaseException | None = None, *, reason: str | None = None) -> None:
+        """1 件の失敗を記録する（Embed には上限まで、監査記録にも同じ内容を残す）。"""
+        self.failed += 1
+        detail = reason or _failure_reason(exc)
+        logger.warning("復元に失敗しました: %s（%s）", label, detail)
+        if len(self.failures) < RESTORE_FAILURE_LIMIT:
+            self.failures.append(f"{label}: {detail}")
+
+
+def _failure_reason(exc: BaseException | None) -> str:
+    """失敗の理由を、内部情報を出さない短い日本語にする。"""
+    if exc is None:
+        return "理由不明"
+    if isinstance(exc, discord.Forbidden):
+        return "Bot の権限が足りません"
+    if isinstance(exc, discord.NotFound):
+        return "対象が見つかりません（削除された可能性）"
+    if isinstance(exc, discord.HTTPException):
+        return f"Discord のエラー（{getattr(exc, 'status', '不明')}）"
+    if isinstance(exc, TimeoutError):
+        return "応答がありません（時間切れ）"
+    return "予期しないエラー"
+
+
+def _restore_lock(client: Any, guild_id: int) -> asyncio.Lock:
+    """ギルドごとの復元ロック（同じギルドで二重に復元を走らせない）。
+
+    Bot インスタンスに持たせる（Cog の再読み込みや永続 View の再登録でも同じロックを使う）。
+    """
+    locks = getattr(client, "_backup_restore_locks", None)
+    if not isinstance(locks, dict):
+        locks = {}
+        client._backup_restore_locks = locks  # noqa: SLF001 - Bot インスタンスに持たせる
+    lock = locks.get(guild_id)
+    if lock is None:
+        lock = asyncio.Lock()
+        locks[guild_id] = lock
+    return lock
+
+
+def _state_problem(state: view_state.ViewState | None, guild_id: int, backup_id: int) -> str | None:
+    """確認の状態が「このサーバー・このバックアップの未処理の確認」かどうか。"""
+    if state is None or state.kind != RESTORE_KIND:
+        return "この確認はすでに処理されています。必要なら `/backup restore <id>` からやり直してください。"
+    if int(state.payload.get("guild_id") or 0) != int(guild_id):
+        return "この確認は別のサーバーのものです。"
+    if int(state.payload.get("backup_id") or 0) != int(backup_id):
+        return "この確認は別のバックアップのものです。"
+    if view_state.status_of(state) != view_state.STATUS_PENDING:
+        return "この確認はすでに処理されています。必要なら `/backup restore <id>` からやり直してください。"
+    return None
+
+
+def _restore_expires_at() -> str:
+    return (datetime.now(UTC) + timedelta(seconds=RESTORE_TTL_SECONDS)).isoformat()
+
+
+def _restore_expired(state: view_state.ViewState) -> bool:
+    """確認の期限が切れているか（読めない値は期限切れとして扱う＝fail-closed）。"""
+    raw = state.payload.get("expires_at")
+    if not raw:
+        return True
+    try:
+        expires = datetime.fromisoformat(str(raw))
+    except (TypeError, ValueError):
+        return True
+    if expires.tzinfo is None:
+        expires = expires.replace(tzinfo=UTC)
+    return datetime.now(UTC) >= expires
+
+
+def _permissions(value: int | None) -> discord.Permissions:
+    return discord.Permissions(int(value or 0))
+
+
+def _overwrite(allow: int, deny: int) -> discord.PermissionOverwrite:
+    return discord.PermissionOverwrite.from_pair(_permissions(allow), _permissions(deny))
+
+
+def _role_create_kwargs(spec: backup_service.RestoreRole) -> dict[str, Any]:
+    kwargs: dict[str, Any] = {"name": spec.name or f"role-{spec.backup_id}", "reason": RESTORE_REASON}
+    if spec.permissions is not None:
+        kwargs["permissions"] = _permissions(spec.permissions)
+    if spec.color is not None:
+        kwargs["colour"] = discord.Colour(int(spec.color))
+    if spec.hoist is not None:
+        kwargs["hoist"] = bool(spec.hoist)
+    if spec.mentionable is not None:
+        kwargs["mentionable"] = bool(spec.mentionable)
+    return kwargs
+
+
+def _role_edit_kwargs(spec: backup_service.RestoreRole) -> dict[str, Any]:
+    kwargs: dict[str, Any] = {}
+    if spec.name:
+        kwargs["name"] = spec.name
+    if spec.permissions is not None:
+        kwargs["permissions"] = _permissions(spec.permissions)
+    if spec.color is not None:
+        kwargs["colour"] = discord.Colour(int(spec.color))
+    if spec.hoist is not None:
+        kwargs["hoist"] = bool(spec.hoist)
+    if spec.mentionable is not None:
+        kwargs["mentionable"] = bool(spec.mentionable)
+    return kwargs
+
+
+def _channel_edit_kwargs(spec: backup_service.RestoreChannel) -> dict[str, Any]:
+    """既存チャンネルの更新で渡す項目（種別ごとに意味のあるものだけ）。"""
+    kwargs: dict[str, Any] = {}
+    if spec.name:
+        kwargs["name"] = spec.name
+    if spec.topic_known and spec.kind in RESTORE_TEXT_KINDS:
+        # トピックを消す変更（None）も空文字で反映する。
+        kwargs["topic"] = spec.topic or ""
+    if spec.slowmode_delay is not None and spec.kind in RESTORE_TEXT_KINDS:
+        kwargs["slowmode_delay"] = spec.slowmode_delay
+    if spec.nsfw is not None and spec.kind in (RESTORE_TEXT_KINDS | {"voice"}):
+        kwargs["nsfw"] = bool(spec.nsfw)
+    if spec.bitrate is not None and spec.kind in RESTORE_VOICE_KINDS:
+        kwargs["bitrate"] = spec.bitrate
+    if spec.user_limit is not None and spec.kind in RESTORE_VOICE_KINDS:
+        kwargs["user_limit"] = spec.user_limit
+    return kwargs
+
+
+async def _create_channel(
+    guild: Any,
+    spec: backup_service.RestoreChannel,
+    overwrites: dict[Any, discord.PermissionOverwrite],
+    category: Any,
+) -> Any:
+    """バックアップの種別に合わせてチャンネルを作る。
+
+    権限上書きは作成と同じリクエストで付ける（作った直後に公開される瞬間を作らない）。
+    """
+    kind = spec.kind
+    if kind not in RESTORE_CREATABLE_KINDS:
+        raise ValueError(f"種別 {kind} のチャンネルは復元できません")
+    base: dict[str, Any] = {"reason": RESTORE_REASON}
+    if overwrites:
+        base["overwrites"] = overwrites
+    if kind == "category":
+        return await guild.create_category(spec.name, **base)
+    if category is not None:
+        base["category"] = category
+    if kind in ("text", "news"):
+        if spec.topic_known and spec.topic:
+            base["topic"] = spec.topic
+        if spec.slowmode_delay is not None:
+            base["slowmode_delay"] = spec.slowmode_delay
+        if spec.nsfw is not None:
+            base["nsfw"] = bool(spec.nsfw)
+        if kind == "news":
+            base["news"] = True
+        return await guild.create_text_channel(spec.name, **base)
+    if kind in ("voice", "stage_voice"):
+        if spec.bitrate is not None:
+            base["bitrate"] = spec.bitrate
+        if spec.user_limit is not None:
+            base["user_limit"] = spec.user_limit
+        if spec.nsfw is not None:
+            base["nsfw"] = bool(spec.nsfw)
+        if kind == "voice":
+            return await guild.create_voice_channel(spec.name, **base)
+        if spec.topic_known and spec.topic:
+            base["topic"] = spec.topic
+        return await guild.create_stage_channel(spec.name, **base)
+    # forum / media
+    if spec.topic_known and spec.topic:
+        base["topic"] = spec.topic
+    if spec.slowmode_delay is not None:
+        base["slowmode_delay"] = spec.slowmode_delay
+    if spec.nsfw is not None:
+        base["nsfw"] = bool(spec.nsfw)
+    if kind == "media":
+        base["media"] = True
+    return await guild.create_forum(spec.name, **base)
+
+
+async def _save_restore_link(
+    db: Any,
+    guild_id: int,
+    backup_id: int,
+    kind: str,
+    backup_target_id: int,
+    live_id: int,
+    outcome: RestoreOutcome,
+    label: str,
+) -> None:
+    """作成した項目の対応を残す（残せないと再実行で二重に作るため、失敗として報告する）。"""
+    try:
+        await backup_service.add_restore_link(
+            db,
+            guild_id,
+            backup_id,
+            kind=kind,
+            backup_target_id=backup_target_id,
+            live_id=live_id,
+        )
+    except Exception:
+        logger.exception("復元した項目の対応を保存できませんでした guild=%s backup=%s", guild_id, backup_id)
+        outcome.add_failure(label, reason="作成できましたが対応を記録できませんでした（再実行で重複する可能性）")
+
+
+async def apply_restore_plan(
+    db: Any,
+    guild: Any,
+    plan: backup_service.RestorePlan,
+    *,
+    backup_id: int,
+) -> RestoreOutcome:
+    """復元プランを Discord に適用する（1 件失敗しても続行し、続きは再実行で復元できる）。
+
+    実行順は ロール → カテゴリ → チャンネル → 権限上書き → 位置調整。Discord の 429 は
+    discord.py が自動で待つため、自前のリトライループは書かず、1 件ずつ順番に呼ぶ。
+    既存のロール・チャンネルは削除しない（`delete()` は呼ばない）。
+    """
+    outcome = RestoreOutcome()
+    roles: dict[int, Any] = {int(role.id): role for role in getattr(guild, "roles", []) or []}
+    channels: dict[int, Any] = {int(channel.id): channel for channel in getattr(guild, "channels", []) or []}
+    resolved_roles: dict[int, Any] = {}
+    resolved_channels: dict[int, Any] = {}
+    bot_top = getattr(getattr(guild, "me", None), "top_role", None)
+    bot_top_position = _to_int_or_none(getattr(bot_top, "position", None))
+
+    def role_target(role_id: int) -> Any:
+        return resolved_roles.get(role_id) or roles.get(role_id)
+
+    def overwrites_for(spec: backup_service.RestoreChannel) -> dict[Any, discord.PermissionOverwrite]:
+        result: dict[Any, discord.PermissionOverwrite] = {}
+        for item in spec.overwrites:
+            role = role_target(item.role_id)
+            if role is None:
+                outcome.add_failure(f"{_channel_label(spec)} の権限上書き", reason="対象のロールが見つかりません")
+                continue
+            result[role] = _overwrite(item.allow, item.deny)
+        return result
+
+    # 1. ロールの作成・更新
+    for spec in plan.roles:
+        label = f"ロール {spec.name or spec.backup_id}"
+        if spec.creates:
+            try:
+                created = await guild.create_role(**_role_create_kwargs(spec))
+            except Exception as exc:
+                logger.exception("復元でロールを作成できませんでした guild=%s", guild.id)
+                outcome.add_failure(f"{label} の作成", exc)
+                continue
+            roles[int(created.id)] = created
+            resolved_roles[spec.backup_id] = created
+            outcome.created += 1
+            await _save_restore_link(db, guild.id, backup_id, "role", spec.backup_id, int(created.id), outcome, label)
+            continue
+        role = roles.get(int(spec.current_id or 0))
+        if role is None:
+            outcome.add_failure(label, reason="見つかりません")
+            continue
+        resolved_roles[spec.backup_id] = role
+        kwargs = _role_edit_kwargs(spec)
+        if not kwargs:
+            continue
+        try:
+            await role.edit(**kwargs, reason=RESTORE_REASON)
+        except Exception as exc:
+            logger.exception("復元でロールを更新できませんでした guild=%s role=%s", guild.id, role.id)
+            outcome.add_failure(f"{label} の更新", exc)
+            continue
+        outcome.updated += 1
+
+    # 2〜4. カテゴリ・チャンネルの作成・更新と権限上書き
+    async def apply_channel(spec: backup_service.RestoreChannel) -> None:
+        label = _channel_label(spec)
+        category = None
+        if spec.category_known and spec.category_id is not None:
+            candidate = channels.get(int(spec.category_id))
+            if not isinstance(candidate, discord.CategoryChannel):
+                outcome.add_failure(
+                    f"{label} の{'作成' if spec.creates else '更新'}", reason="カテゴリが見つかりません"
+                )
+                return
+            category = candidate
+        if spec.creates:
+            overwrites = overwrites_for(spec)
+            try:
+                created = await _create_channel(guild, spec, overwrites, category)
+            except Exception as exc:
+                logger.exception("復元でチャンネルを作成できませんでした guild=%s", guild.id)
+                outcome.add_failure(f"{label} の作成", exc)
+                return
+            channels[int(created.id)] = created
+            resolved_channels[spec.backup_id] = created
+            outcome.created += 1
+            outcome.overwrites += len(overwrites)
+            kind = backup_service.RESTORE_LINK_CHANNEL
+            await _save_restore_link(db, guild.id, backup_id, kind, spec.backup_id, int(created.id), outcome, label)
+            return
+        channel = channels.get(int(spec.current_id or 0))
+        if channel is None:
+            outcome.add_failure(label, reason="見つかりません")
+            return
+        kwargs = _channel_edit_kwargs(spec)
+        # カテゴリ自身には親カテゴリを指定しない（指定できるのはチャンネルだけ）。
+        if spec.category_known and spec.kind != backup_service.CHANNEL_TYPE_CATEGORY:
+            kwargs["category"] = category
+        if kwargs:
+            try:
+                await channel.edit(**kwargs, reason=RESTORE_REASON)
+            except Exception as exc:
+                logger.exception("復元でチャンネルを更新できませんでした guild=%s channel=%s", guild.id, channel.id)
+                outcome.add_failure(f"{label} の更新", exc)
+                return
+            outcome.updated += 1
+        for item in spec.overwrites:
+            role = role_target(item.role_id)
+            if role is None:
+                outcome.add_failure(f"{label} の権限上書き", reason="対象のロールが見つかりません")
+                continue
+            try:
+                await channel.set_permissions(role, overwrite=_overwrite(item.allow, item.deny), reason=RESTORE_REASON)
+            except Exception as exc:
+                logger.exception("復元で権限上書きを適用できませんでした guild=%s channel=%s", guild.id, channel.id)
+                outcome.add_failure(f"{label} の権限上書き", exc)
+                continue
+            outcome.overwrites += 1
+
+    for spec in plan.categories:
+        await apply_channel(spec)
+    for spec in plan.channels:
+        await apply_channel(spec)
+
+    # 5. 位置調整（作成した分も含めて最後にまとめて並べる）
+    role_moves: list[tuple[int, Any]] = []
+    for spec in plan.roles:
+        role = resolved_roles.get(spec.backup_id)
+        if role is None or spec.position is None:
+            continue
+        if bot_top_position is not None and spec.position >= bot_top_position:
+            continue
+        if _to_int_or_none(getattr(role, "position", None)) == spec.position:
+            continue
+        role_moves.append((spec.position, role))
+    role_limit = max(0, len(getattr(guild, "roles", []) or []) - 1)
+    for position, role in sorted(role_moves, key=lambda item: item[0]):
+        try:
+            await role.edit(position=min(position, role_limit), reason=RESTORE_REASON)
+        except Exception as exc:
+            logger.exception("復元でロールの位置を変更できませんでした guild=%s role=%s", guild.id, role.id)
+            outcome.add_failure(f"ロール {getattr(role, 'name', role.id)} の位置", exc)
+            continue
+        outcome.positions += 1
+
+    channel_moves: list[tuple[int, Any]] = []
+    for spec in plan.channel_items():
+        channel = resolved_channels.get(spec.backup_id)
+        if channel is None and spec.current_id is not None:
+            channel = channels.get(int(spec.current_id))
+        if channel is None or spec.position is None:
+            continue
+        if _to_int_or_none(getattr(channel, "position", None)) == spec.position:
+            continue
+        channel_moves.append((spec.position, channel))
+    for position, channel in sorted(channel_moves, key=lambda item: item[0]):
+        siblings = [
+            other
+            for other in getattr(guild, "channels", []) or []
+            if getattr(other, "category_id", None) == getattr(channel, "category_id", None)
+        ]
+        limit = max(0, len(siblings) - 1)
+        try:
+            await channel.edit(position=min(position, limit), reason=RESTORE_REASON)
+        except Exception as exc:
+            logger.exception("復元でチャンネルの位置を変更できませんでした guild=%s channel=%s", guild.id, channel.id)
+            outcome.add_failure(f"{getattr(channel, 'name', channel.id)} の位置", exc)
+            continue
+        outcome.positions += 1
+
+    return outcome
+
+
+def _channel_label(spec: backup_service.RestoreChannel) -> str:
+    return f"#{spec.name or spec.backup_id}"
+
+
+def _actor_top_position_for(author: Any, guild: Any) -> int | None:
+    """実行者（メンバー）の最上位ロールの位置。オーナー・管理者は階層の制限なしで `None`。"""
+    if getattr(author, "id", None) == getattr(guild, "owner_id", None):
+        return None
+    permissions = getattr(author, "guild_permissions", None)
+    if permissions is not None and getattr(permissions, "administrator", False):
+        return None
+    top_role = getattr(author, "top_role", None)
+    return _to_int_or_none(getattr(top_role, "position", None))
+
+
+def build_restore_preview(
+    guild: Any,
+    snapshot: backup_service.Backup,
+    author: Any,
+    *,
+    links: dict[tuple[str, int], int] | None = None,
+) -> backup_service.BackupPreview:
+    """`/backup preview` と復元の実行が共有する差分計算（プレビューと実行を一致させる）。"""
+    me = getattr(guild, "me", None)
+    top_role = getattr(me, "top_role", None) if me is not None else None
+    return backup_service.build_preview(
+        snapshot.payload,
+        snapshot_payload(guild),
+        guild_id=guild.id,
+        bot_top_position=_to_int_or_none(getattr(top_role, "position", None)),
+        actor_top_position=_actor_top_position_for(author, guild),
+        default_role_id=guild.id,
+        schema_version=snapshot.schema_version,
+        hidden_channel_ids=_hidden_channel_ids(guild, author),
+        links=links,
+    )
+
+
+def restore_result_embed(
+    snapshot: backup_service.Backup,
+    preview: backup_service.BackupPreview,
+    outcome: RestoreOutcome,
+) -> discord.Embed:
+    """復元の結果を報告する Embed（件数・失敗・スキップ・剥離の案内）。"""
+    title = "♻️ 安全モード復元を実行しました" if outcome.failed == 0 else "⚠️ 安全モード復元を実行しました（一部失敗）"
+    lines = [
+        f"バックアップ `#{snapshot.id}`（{_kind_badge(snapshot.kind)}・{_format_time(snapshot.created_at)}）",
+        "",
+        f"作成 {outcome.created} 件・更新 {outcome.updated} 件・権限上書き {outcome.overwrites} 件・"
+        f"位置調整 {outcome.positions} 件・失敗 {outcome.failed} 件",
+        f"スキップ {len(preview.skips)} 件・剥離した危険権限 {preview.stripped_count} 件",
+        "",
+        "既存のチャンネル・ロールは削除していません。",
+    ]
+    embed = success_embed(title, "\n".join(lines)) if outcome.failed == 0 else warning_embed(title, "\n".join(lines))
+    if outcome.failures:
+        field(
+            embed,
+            "失敗した項目",
+            _limited_lines(outcome.failures, RESTORE_FAILURE_LIMIT)
+            + f"\n同じバックアップでもう一度 `/backup restore {snapshot.id}` を実行すると、"
+            "失敗した分から続きを復元できます（成功した分は作り直しません）。",
+            inline=False,
+        )
+    if preview.stripped_count:
+        lines = []
+        for strip in preview.stripped[:PREVIEW_STRIP_LIMIT]:
+            if strip.target_kind == "channel":
+                label = f"#{strip.channel_name or strip.channel_id} → {strip.role_name}"
+            else:
+                label = strip.role_name
+            lines.append(f"{_safe_text(label)}: {', '.join(strip.permissions)}")
+        field(
+            embed,
+            "⚠️ 付与しなかった危険権限",
+            _limited_lines(lines, PREVIEW_STRIP_LIMIT) + "\n" + backup_service.PREVIEW_STRIP_NOTICE,
+            inline=False,
+        )
+    if preview.skips:
+        skip_lines = []
+        for reason, label in backup_service.SKIP_REASON_LABELS.items():
+            skips = [skip for skip in preview.skips if skip.reason == reason]
+            if not skips:
+                continue
+            skip_lines.append(f"{label}: {len(skips)} 件（{_joined_names([skip.item.name for skip in skips])}）")
+        field(embed, "スキップ（変更していません）", _limited_lines(skip_lines, len(skip_lines)), inline=False)
+    field(embed, "対象外", backup_service.OUT_OF_SCOPE_TEXT, inline=False)
+    return embed
+
+
+class BackupRestoreModal(discord.ui.Modal):
+    """復元の最終確認（バックアップ ID の手入力）。
+
+    Button で開く一時的な Modal。送信時に「まだサーバーオーナーか」「まだ同一ギルドか」
+    「ID が一致するか」「確認の期限が切れていないか」をすべて確かめてから実行する。
+    """
+
+    def __init__(self, *, guild_id: int, backup_id: int, message_id: int) -> None:
+        super().__init__(title="構成バックアップの復元", timeout=RESTORE_TTL_SECONDS)
+        self.guild_id = guild_id
+        self.backup_id = backup_id
+        self.message_id = message_id
+        self.confirm_id: discord.ui.TextInput = discord.ui.TextInput(
+            label=f"確認のためバックアップ ID（{backup_id}）を入力",
+            placeholder=str(backup_id),
+            custom_id="backup:restore:id",
+            min_length=1,
+            max_length=20,
+            required=True,
+        )
+        self.add_item(self.confirm_id)
+
+    async def on_submit(self, interaction: discord.Interaction) -> None:
+        db = interaction.client.db  # type: ignore[attr-defined]
+        guild = interaction.guild
+        if guild is None or int(guild.id) != int(self.guild_id):
+            await interaction.response.send_message(
+                embed=error_embed("復元できません", "この確認は別のサーバーのものです。"), ephemeral=True
+            )
+            return
+        if interaction.user.id != guild.owner_id:
+            await interaction.response.send_message(
+                embed=error_embed("復元できません", "サーバーオーナーが変わったため、復元を中止しました。"),
+                ephemeral=True,
+            )
+            return
+        if (self.confirm_id.value or "").strip() != str(self.backup_id):
+            await interaction.response.send_message(
+                embed=error_embed(
+                    "バックアップ ID が一致しません",
+                    f"復元を中止しました。実行するには `{self.backup_id}` をそのまま入力してください。",
+                ),
+                ephemeral=True,
+            )
+            return
+        state = await view_state.get(db, self.message_id)
+        problem = _state_problem(state, guild.id, self.backup_id)
+        if problem is not None or state is None:
+            await interaction.response.send_message(embed=error_embed("復元できません", problem or ""), ephemeral=True)
+            return
+        if _restore_expired(state):
+            await _discard_restore_state(db, self.message_id)
+            await interaction.response.send_message(
+                embed=error_embed(
+                    "確認の期限が切れています",
+                    f"確認は {RESTORE_TTL_SECONDS // 60} 分で失効します。`/backup restore {self.backup_id}` からやり直してください。",
+                ),
+                ephemeral=True,
+            )
+            return
+
+        await interaction.response.defer()
+        claimed = await view_state.claim(db, self.message_id, RESTORE_KIND)
+        if claimed is None:
+            await interaction.followup.send(
+                embed=error_embed("この確認はすでに処理されています"),
+                ephemeral=True,
+                allowed_mentions=discord.AllowedMentions.none(),
+            )
+            return
+        token = claimed.payload.get("claim_token")
+        lock = _restore_lock(interaction.client, guild.id)
+        if lock.locked():
+            await view_state.release_claim(db, self.message_id, token=token)
+            await interaction.followup.send(
+                embed=warning_embed(
+                    "ほかの復元が実行中です",
+                    "同じサーバーで復元が実行中です。終わってからやり直してください。",
+                ),
+                ephemeral=True,
+                allowed_mentions=discord.AllowedMentions.none(),
+            )
+            return
+        await lock.acquire()
+        try:
+            # 実行直前の再検証（オーナー移譲・ギルド不一致・バックアップ削除に備える）。
+            live_guild = interaction.client.get_guild(guild.id) or guild
+            if live_guild.owner_id != interaction.user.id:
+                await view_state.release_claim(db, self.message_id, token=token)
+                await interaction.followup.send(
+                    embed=error_embed("復元できません", "サーバーオーナーが変わったため、復元を中止しました。"),
+                    ephemeral=True,
+                    allowed_mentions=discord.AllowedMentions.none(),
+                )
+                return
+            snapshot = await backup_service.get_snapshot(db, live_guild.id, self.backup_id)
+            if snapshot is None:
+                await view_state.release_claim(db, self.message_id, token=token)
+                await interaction.followup.send(
+                    embed=error_embed(
+                        "バックアップが見つかりません",
+                        f"ID `{self.backup_id}` は、確認を作ったあとに削除されています。`/backup list` で確認してください。",
+                    ),
+                    ephemeral=True,
+                    allowed_mentions=discord.AllowedMentions.none(),
+                )
+                return
+            try:
+                backup_service.ensure_same_guild(snapshot.payload, live_guild.id)
+                links = await backup_service.get_restore_links(db, live_guild.id, snapshot.id)
+                preview = build_restore_preview(live_guild, snapshot, interaction.user, links=links)
+            except backup_service.BackupError as exc:
+                await view_state.release_claim(db, self.message_id, token=token)
+                await interaction.followup.send(
+                    embed=error_embed("復元できません", str(exc)),
+                    ephemeral=True,
+                    allowed_mentions=discord.AllowedMentions.none(),
+                )
+                return
+            plan = preview.plan or backup_service.RestorePlan(guild_id=live_guild.id)
+            outcome = await apply_restore_plan(db, live_guild, plan, backup_id=snapshot.id)
+        finally:
+            lock.release()
+
+        # 実行後の後始末（状態の削除・元メッセージのボタン無効化・結果の報告）。
+        await _discard_restore_state(db, self.message_id)
+        if interaction.message is not None:
+            try:
+                await interaction.message.edit(view=None)
+            except (discord.Forbidden, discord.HTTPException):
+                logger.warning("復元の確認メッセージを更新できませんでした message=%s", self.message_id)
+        result = restore_result_embed(snapshot, preview, outcome)
+        await interaction.followup.send(
+            embed=result,
+            ephemeral=await _interaction_ephemeral(interaction),
+            allowed_mentions=discord.AllowedMentions.none(),
+        )
+        await _record_restore(
+            interaction.client,
+            live_guild,
+            snapshot,
+            preview,
+            outcome,
+            actor=interaction.user,
+            result=result,
+        )
+
+
+async def _interaction_ephemeral(interaction: discord.Interaction) -> bool:
+    """元のコマンドが実行者だけに表示されていたら、結果も実行者だけに返す。"""
+    message = interaction.message
+    if message is None:
+        return False
+    return bool(getattr(message, "flags", None) and message.flags.ephemeral)
+
+
+async def _discard_restore_state(db: Any, message_id: int) -> None:
+    """復元の確認状態を片付ける（失敗してもログだけ残して続ける）。"""
+    try:
+        await view_state.delete(db, message_id)
+    except Exception:
+        logger.exception("復元の確認状態を片付けられませんでした message=%s", message_id)
+
+
+async def _record_restore(
+    bot: Any,
+    guild: discord.Guild,
+    snapshot: backup_service.Backup,
+    preview: backup_service.BackupPreview,
+    outcome: RestoreOutcome,
+    *,
+    actor: Any,
+    result: discord.Embed,
+) -> None:
+    """復元を監査記録に残し、管理ログが ON なら通知する（誰が・いつ・どの ID を）。"""
+    await audit_event(
+        bot,
+        guild,
+        "backup_restore",
+        actor_id=getattr(actor, "id", None),
+        actor_name=str(actor),
+        detail={
+            "backup_id": snapshot.id,
+            "kind": snapshot.kind,
+            "created": outcome.created,
+            "updated": outcome.updated,
+            "overwrites": outcome.overwrites,
+            "positions": outcome.positions,
+            "failed": outcome.failed,
+            "failures": list(outcome.failures),
+            "skipped": len(preview.skips),
+            "stripped": preview.stripped_count,
+        },
+        notify=result,
+    )
+
+
+class BackupRestoreView(discord.ui.View):
+    """`/backup restore` の確認 Button（永続 View・実行者は毎回オーナーを検証）。
+
+    View 自体は `timeout=None`（再起動後も押せる）。確認の有効期限は `view_states` の
+    `expires_at` で判定し、期限切れなら Modal を開かずにエラーを返す。
+    """
+
+    def __init__(self) -> None:
+        super().__init__(timeout=None)
+
+    @discord.ui.button(label="復元を確認する", style=discord.ButtonStyle.danger, custom_id="backup:restore:confirm")
+    async def confirm(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        if not await _ensure_guild_owner(interaction, action="復元"):
+            return
+        if interaction.guild is None or interaction.message is None:
+            return
+        db = interaction.client.db  # type: ignore[attr-defined]
+        state = await view_state.get(db, interaction.message.id)
+        if state is None or state.kind != RESTORE_KIND:
+            await interaction.response.send_message(
+                embed=error_embed(
+                    "この確認はすでに処理されています", "必要なら `/backup restore <id>` からやり直してください。"
+                ),
+                ephemeral=True,
+            )
+            return
+        try:
+            backup_id = int(state.payload.get("backup_id") or 0)
+        except (TypeError, ValueError):
+            backup_id = 0
+        problem = (
+            _state_problem(state, interaction.guild.id, backup_id)
+            if backup_id
+            else "確認の内容を読み取れませんでした。"
+        )
+        if problem is not None:
+            await interaction.response.send_message(embed=error_embed("復元できません", problem), ephemeral=True)
+            return
+        if _restore_expired(state):
+            await _discard_restore_state(db, interaction.message.id)
+            await interaction.response.edit_message(
+                embed=error_embed(
+                    "確認の期限が切れています",
+                    f"確認は {RESTORE_TTL_SECONDS // 60} 分で失効します。`/backup restore {backup_id}` からやり直してください。",
+                ),
+                view=None,
+            )
+            return
+        await interaction.response.send_modal(
+            BackupRestoreModal(
+                guild_id=interaction.guild.id,
+                backup_id=backup_id,
+                message_id=interaction.message.id,
+            )
+        )
+
+    @discord.ui.button(label="キャンセル", style=discord.ButtonStyle.secondary, custom_id="backup:restore:cancel")
+    async def cancel(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        if not await _ensure_guild_owner(interaction, action="復元"):
+            return
+        if interaction.guild is None or interaction.message is None:
+            return
+        db = interaction.client.db  # type: ignore[attr-defined]
+        await interaction.response.defer()
+        claimed = await view_state.claim(db, interaction.message.id, RESTORE_KIND, status=view_state.STATUS_CANCELED)
+        if claimed is None:
+            await interaction.followup.send(
+                embed=error_embed("この確認はすでに処理されています"),
+                ephemeral=True,
+                allowed_mentions=discord.AllowedMentions.none(),
+            )
+            return
+        await _discard_restore_state(db, interaction.message.id)
+        await interaction.edit_original_response(
+            embed=info_embed("復元を中止しました", "サーバーの構成は変更していません。"), view=None
+        )
 
 
 async def audit_event(
@@ -535,6 +1320,8 @@ class Backup(commands.Cog):
     async def cog_load(self) -> None:
         # 削除確認 Button は再起動後も押せるように永続 View として登録する。
         self.bot.add_view(BackupDeleteView())
+        # 復元の確認 Button（押すと ID 入力の Modal へ進む）も永続 View。
+        self.bot.add_view(BackupRestoreView())
         # Bot の起動前（テスト・リロード）は開始しない。`on_ready` で始める。
         if self.bot.is_ready() and not self.auto_save_loop.is_running():
             self.auto_save_loop.start()
@@ -843,21 +1630,11 @@ class Backup(commands.Cog):
             await personal_reply(ctx, embed=error_embed("復元プレビューを表示できません", str(exc)))
             return
 
-        me = getattr(guild, "me", None)
-        top_role = getattr(me, "top_role", None) if me is not None else None
-        bot_top_position = _to_int_or_none(getattr(top_role, "position", None))
-        actor_top_position = _actor_top_position(ctx, guild)
         try:
-            preview = backup_service.build_preview(
-                snapshot.payload,
-                snapshot_payload(guild),
-                guild_id=guild.id,
-                bot_top_position=bot_top_position,
-                actor_top_position=actor_top_position,
-                default_role_id=guild.id,
-                schema_version=snapshot.schema_version,
-                hidden_channel_ids=_hidden_channel_ids(guild, ctx.author),
-            )
+            # 前回の復元で作った項目は、実際の ID に読み替えて「既存」として表示する
+            # （実行後と同じ見え方にし、再実行で二重に作らないことを示す）。
+            links = await backup_service.get_restore_links(self.bot.db, guild.id, snapshot.id)
+            preview = build_restore_preview(guild, snapshot, ctx.author, links=links)
         except backup_service.BackupError as exc:
             await personal_reply(ctx, embed=error_embed("復元プレビューを表示できません", str(exc)))
             return
@@ -869,6 +1646,97 @@ class Backup(commands.Cog):
             )
             return
         await personal_reply(ctx, embed=preview_embed(snapshot, preview))
+
+    @backup_group.command(
+        name="restore",
+        description="バックアップからサーバー構成を安全モードで復元します（サーバーオーナーのみ）。",
+    )
+    @app_commands.describe(backup_id="復元するバックアップの ID（`/backup list` で確認できます）")
+    @commands.guild_only()
+    @guild_owner_only("復元")
+    async def restore_command(self, ctx: commands.Context, backup_id: int) -> None:
+        """安全モード復元の入口（プレビュー → 確認 Button → ID 入力 → 実行）。
+
+        `administrator` や `manage_guild` では実行できない（サーバーオーナーだけ）。
+        実行の直前にもう一度オーナーを確かめ、ギルドごとのロックで二重実行を防ぐ。
+        """
+        guild = ctx.guild
+        if guild is None:
+            return
+        # スラッシュ実行のチェック失敗は別経路（`main.on_tree_error`）に出ることもあるため、
+        # コマンド本体でも今の `owner_id` を確かめる（多層防御）。
+        if ctx.author.id != guild.owner_id:
+            await personal_reply(
+                ctx,
+                embed=error_embed("復元できません", "バックアップの復元はサーバーオーナーだけが行えます。"),
+            )
+            return
+        # 他ギルドの ID はここで見つからない（`get_snapshot` が guild_id で絞る）。
+        snapshot = await backup_service.get_snapshot(self.bot.db, guild.id, backup_id)
+        if snapshot is None:
+            await personal_reply(
+                ctx,
+                embed=error_embed(
+                    "バックアップが見つかりません",
+                    f"ID `{backup_id}` のバックアップはありません。`/backup list` で確認してください。",
+                ),
+            )
+            return
+        try:
+            backup_service.ensure_same_guild(snapshot.payload, guild.id)
+            links = await backup_service.get_restore_links(self.bot.db, guild.id, snapshot.id)
+            preview = build_restore_preview(guild, snapshot, ctx.author, links=links)
+        except backup_service.BackupError as exc:
+            await personal_reply(ctx, embed=error_embed("復元できません", str(exc)))
+            return
+        except Exception:
+            logger.exception("復元の確認を作れませんでした guild=%s id=%s", guild.id, backup_id)
+            await personal_reply(
+                ctx,
+                embed=error_embed("復元できませんでした", "時間をおいて、もう一度やり直してください。"),
+            )
+            return
+
+        ephemeral = await ephemeral_public_enabled(ctx)
+        await ctx.defer(ephemeral=ephemeral)
+        note = (
+            f"下の「復元を確認する」を押すと ID の入力に進みます。ID が一致したときだけ実行します"
+            f"（確認は {RESTORE_TTL_SECONDS // 60} 分で失効します）。"
+        )
+        embed = preview_embed(snapshot, preview, title=f"♻️ 復元の確認 #{snapshot.id}", note=note)
+        try:
+            message = await ctx.send(embed=embed, view=BackupRestoreView(), ephemeral=ephemeral)
+        except Exception:
+            logger.exception("復元の確認を送れませんでした guild=%s id=%s", guild.id, backup_id)
+            await personal_reply(
+                ctx,
+                embed=error_embed("復元の確認を送れませんでした", "時間をおいて、もう一度やり直してください。"),
+            )
+            return
+        try:
+            await view_state.save(
+                self.bot.db,
+                message_id=message.id,
+                guild_id=guild.id,
+                kind=RESTORE_KIND,
+                payload={
+                    "backup_id": snapshot.id,
+                    "guild_id": guild.id,
+                    "owner_id": guild.owner_id,
+                    "expires_at": _restore_expires_at(),
+                },
+            )
+        except Exception:
+            # 状態を保存できないとボタンが動かない。押せるままにせず、View を外して案内する。
+            logger.exception("復元の確認状態を保存できませんでした guild=%s id=%s", guild.id, backup_id)
+            try:
+                await message.edit(view=None)
+            except (discord.Forbidden, discord.HTTPException):
+                logger.warning("復元の確認メッセージを更新できませんでした message=%s", getattr(message, "id", None))
+            await personal_reply(
+                ctx,
+                embed=error_embed("復元の確認を作れませんでした", "時間をおいて、もう一度やり直してください。"),
+            )
 
     @backup_group.command(name="delete", description="バックアップを削除します（サーバーオーナーのみ）。")
     @app_commands.describe(backup_id="削除するバックアップの ID（`/backup list` で確認できます）")
