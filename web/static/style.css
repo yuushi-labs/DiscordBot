@@ -327,10 +327,13 @@ input:focus, select:focus, textarea:focus { outline: 2px solid var(--accent-soft
 .preview-body { white-space: pre-wrap; font-size: 0.92rem; }
 .preview-footer { margin-top: 0.7rem; font-size: 0.72rem; color: var(--discord-soft, #a3a6aa); }
 
-.chart { display: flex; align-items: flex-end; gap: 3px; height: 170px; padding: 0.4rem 0; overflow-x: auto; }
 /* 90 日表示では柱が 90 本（各 3px ＋ 間 3px ≈ 537px）になり、スマホ幅ではカードからはみ出す。
-   グラフの中だけ横スクロールさせ、ページ全体が横にずれないようにする。 */
-.chart::-webkit-scrollbar { height: 6px; }
+   柱と日付軸を同じ幅の .chart-inner に入れ、この箱の中だけ横スクロールさせる
+   （軸だけ動かないと、表示中の柱と日付の対応が分からなくなる）。 */
+.chart-scroll { overflow-x: auto; }
+.chart-scroll::-webkit-scrollbar { height: 6px; }
+.chart-inner { min-width: 100%; }
+.chart { display: flex; align-items: flex-end; gap: 3px; height: 170px; padding: 0.4rem 0; }
 .chart-col { flex: 1; display: flex; align-items: flex-end; height: 100%; min-width: 3px; }
 .bar { width: 100%; background: var(--accent); border-radius: 4px 4px 0 0; position: relative; min-height: 2px; }
 .bar-released { position: absolute; bottom: 0; left: 0; right: 0; background: var(--warm); border-radius: 4px 4px 0 0; }

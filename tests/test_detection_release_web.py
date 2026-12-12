@@ -124,3 +124,35 @@ async def test_release_unknown_detection_keeps_safe_message(bot, db):
     target.timeout.assert_not_awaited()
     embed = interaction.edit_original_response.await_args.kwargs["embed"]
     assert "すでに解除されています" in embed.description
+
+
+async def test_release_does_not_clear_a_newer_detection_punishment(bot, db):
+    """解除済みの古いアラートで、同じ人の「より新しい検知」の処置を消さない。"""
+    old_id = await _seed_alert(db, released=True)
+    # 同じ人に、あとから新しい検知（＝いまのタイムアウトの原因かもしれない）。
+    await detections.record(
+        db,
+        guild_id=GUILD,
+        user_id=USER_ID,
+        rule="rapid",
+        heat=12.0,
+        action="timeout",
+        dry_run=False,
+        channel_id=555,
+    )
+    target = _target()
+    guild = SimpleNamespace(id=GUILD, get_member=MagicMock(return_value=target), get_role=MagicMock(return_value=None))
+    interaction, _ = _interaction(bot, user=_moderator(), guild=guild, member=target)
+    cog = bot.get_cog("AntiRaid")
+    cog.forget_stage = MagicMock()
+    view = DetectionReleaseView(cog)
+
+    await view.children[0].callback(interaction)
+
+    target.timeout.assert_not_awaited()  # 新しい検知のタイムアウトを消さない
+    embed = interaction.edit_original_response.await_args.kwargs["embed"]
+    assert "新しい検知" in embed.description
+    assert interaction.edit_original_response.await_args.kwargs.get("view", "unset") is None
+    # 押し直しても同じなので、ボタンは残さない（状態は消す）。
+    assert await view_state.get(db, MESSAGE_ID) is None
+    assert await detections.get(db, old_id) is not None

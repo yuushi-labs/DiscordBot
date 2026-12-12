@@ -15,7 +15,10 @@ from services import backup as backup_service
 from services import guild_settings, rolepanel
 
 
-@pytest.mark.parametrize("value", ["²", "①", "1e5", "abc", "12a", "-1", "1.5"])
+@pytest.mark.parametrize(
+    "value",
+    ["²", "①", "1e5", "abc", "12a", "-1", "1.5", "²" * 18, "①" * 18],
+)
 def test_parse_message_id_rejects_unreadable_values_with_friendly_error(value):
     with pytest.raises(ValueError) as error:
         parse_message_id(value)

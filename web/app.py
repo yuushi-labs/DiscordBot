@@ -3619,7 +3619,7 @@ def create_app(
             "detection_id": detection_id,
             "released": True,
             "discord_punishment_released": False,
-            "note": "検知の解除と危険度のリセットのみ行いました。Discord 上のタイムアウト・隔離は、検知ログの「誤検知として解除」ボタンで解除できます。",
+            "note": "検知の解除と危険度のリセットのみ行いました。Discord 上のタイムアウト・隔離は、検知ログの「誤検知として解除」ボタンで解除できます（同じ人にもっと新しい検知があるときは自動では解除しません）。",
         }
 
     @app.get("/api/guilds/{guild_id}/audit-logs")

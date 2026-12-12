@@ -1937,6 +1937,10 @@ def test_settings_page_explains_admin_only_items_for_manage_guild_user(seeded):
         assert manage_only.status_code == 200
         assert "ロールの設定（管理者・モデレーター、除外ロール）を変えるには" in manage_only.text
         assert "隔離ロールの変更と AI モデレーションの設定変更は管理者" in manage_only.text
+        assert (
+            "隔離ロールが設定されているときに「お試し監視」を OFF にすることも、管理者だけが行えます"
+            in manage_only.text
+        )
 
         admin = client.get(f"/guilds/{GOOD_GUILD}/settings")
         assert admin.status_code == 200
@@ -2048,11 +2052,18 @@ def test_welcome_page_explains_admin_only_auto_roles_for_manage_guild_user(seede
         login(client)
         manage_only = client.get(f"/guilds/{MANAGE_GUILD_ONLY}/welcome")
         assert manage_only.status_code == 200
-        assert "自動付与ロールの変更と、自動付与を有効にすることは管理者（Administrator）だけ" in manage_only.text
+        assert (
+            "自動付与ロールが設定されている場合、その変更とウェルカムの有効化は管理者（Administrator）だけ"
+            in manage_only.text
+        )
+        assert "自動付与ロールが空のときの有効化" in manage_only.text
 
         admin = client.get(f"/guilds/{GOOD_GUILD}/welcome")
         assert admin.status_code == 200
-        assert "自動付与ロールの変更と、自動付与を有効にすることは管理者（Administrator）だけ" not in admin.text
+        assert (
+            "自動付与ロールが設定されている場合、その変更とウェルカムの有効化は管理者（Administrator）だけ"
+            not in admin.text
+        )
 
 
 def test_api_validation_error_stays_json_and_does_not_500(seeded):
@@ -2064,3 +2075,22 @@ def test_api_validation_error_stays_json_and_does_not_500(seeded):
         assert response.status_code == 422
         assert response.headers["content-type"].startswith("application/json")
         assert isinstance(response.json()["detail"], list)
+
+
+def test_analytics_chart_scrolls_with_its_axis_on_narrow_screens(seeded):
+    """狭い画面では柱と日付軸を同じ箱に入れて一緒に横スクロールさせる。"""
+    import re
+
+    app = create_app(settings=web_settings(seeded.parent), oauth_client=FakeOAuth())
+    with TestClient(app) as client:
+        login(client)
+        page = client.get(f"/guilds/{GOOD_GUILD}/analytics?days=90")
+        assert page.status_code == 200
+        assert '<div class="chart-scroll">' in page.text
+        # 柱と軸が同じ .chart-inner の中にある（軸だけ画面に残らない）。
+        inner = re.search(
+            r'<div class="chart-inner" style="min-width: (\d+)px">(.*?)<div class="chart-axis">', page.text, re.S
+        )
+        assert inner is not None
+        assert int(inner.group(1)) == 90 * 6
+        assert 'class="chart"' in inner.group(2)

@@ -130,6 +130,23 @@ async def release_and_reset_heat(
     return True
 
 
+async def has_newer(db: Database, guild_id: int, user_id: int, detection_id: int) -> bool:
+    """その人にもっと新しい検知があるか（解除済みの古いアラートで処置を消さないための確認）。
+
+    解除済みの検知のボタンは Discord に残り続けるため、その人がその後にもう一度検知されている
+    場合、いまかかっている処置は新しい検知によるものかもしれない。誤って解除しないよう、
+    呼び出し側はこれが True のときは自動解除しない。
+    """
+    async with db.read() as conn:
+        cursor = await conn.execute(
+            "SELECT 1 FROM detections WHERE guild_id = ? AND user_id = ? AND id > ? LIMIT 1",
+            (int(guild_id), int(user_id), int(detection_id)),
+        )
+        row = await cursor.fetchone()
+        await cursor.close()
+    return row is not None
+
+
 async def recent(db: Database, guild_id: int, *, limit: int = 20, query: str | None = None) -> list[Detection]:
     """新しい順に検知を返す。`query` を渡すとルール・処置・ユーザー ID で絞り込む。"""
     sql = "SELECT * FROM detections WHERE guild_id = ?"

@@ -324,7 +324,22 @@ class DetectionReleaseView(discord.ui.View):
                     )
                     return
                 # Web の解除は DB の Heat だけを消し、この Cog のメモリ上の「直前に出した段階」は
-                # 残る。同じままにすると次の同段階の検知でアラートが抑止されるため、ここでも消す。
+                # 残る。同じままにすると次の同段階の検知でアラートが抑止されるため、
+                # 処置を解除するときはここでも消す。
+                # 解除済みの古いアラートは残り続けるため、その人にもっと新しい検知があると、
+                # いまかかっている処置は新しい検知によるものかもしれない。誤って解除しない。
+                if await detections.has_newer(self.bot.db, interaction.guild.id, user_id, detection_id):
+                    await view_state.delete(self.bot.db, interaction.message.id)
+                    await interaction.edit_original_response(
+                        embed=warning_embed(
+                            "新しい検知があるため解除しません",
+                            "この検知は解除済みですが、同じ人により新しい検知が記録されています。"
+                            "いまかかっている処置がその検知によるものかもしれないため、自動では解除しません。"
+                            "処置を外す場合は、Discord のメンバー設定で対象を確かめてから解除してください。",
+                        ),
+                        view=None,
+                    )
+                    return
                 self.cog.forget_stage(interaction.guild.id, user_id)
                 # ほかの経路で解除済みの記録を残し、この後も処置解除だけ続ける
                 # （再起動や押し直しで、解除済みの検知をもう一度書き換えない）。
