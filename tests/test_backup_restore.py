@@ -923,6 +923,13 @@ def test_plan_digest_handles_overwrites_and_ignores_list_order():
         reordered, _payload(GUILD, roles=[_role(GUILD, "@everyone", position=0)], channels=[])
     )
     assert backup_service.plan_digest(preview2.plan, reordered) == first
+    # ギルド名が変わっても指紋は変わらない（計画に使わない値で確認を捨てない）。
+    renamed = dict(reordered)
+    renamed["guild"] = {"id": GUILD, "name": "改名したサーバー"}
+    preview3 = backup_service.build_preview(
+        renamed, _payload(GUILD, roles=[_role(GUILD, "@everyone", position=0)], channels=[])
+    )
+    assert backup_service.plan_digest(preview3.plan, renamed) == first
 
 
 async def test_link_failure_rolls_back_the_created_item(db, monkeypatch):

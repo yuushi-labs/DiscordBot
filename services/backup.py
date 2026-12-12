@@ -2043,10 +2043,13 @@ def plan_digest(plan: RestorePlan, current_payload: dict[str, Any] | None = None
     `current_payload`（プレビューに使った今の構成）も混ぜる。実行は「今の値を目標値で置き換える」
     ため、プランが同じでも、今の値が変われば「消える権限」など実際の結果が変わるため。
     """
-    # 今の構成は payload のまま正規化して混ぜる（キー順・ID 配列の順に依存せず、JSON として安全）。
-    data: dict[str, Any] = {
-        "plan": asdict(plan),
-        "current": payload_hash(current_payload) if current_payload is not None else None,
-    }
+    # 今の構成のうち、計画が使う部分（ロール・チャンネル）だけを正規化して混ぜる。
+    # ギルド名など計画に使わない値や、配列の並び順では変わらせない（無関係な変更で確認を捨てない）。
+    current_digest: str | None = None
+    if isinstance(current_payload, dict):
+        current_digest = payload_hash(
+            {"roles": current_payload.get("roles"), "channels": current_payload.get("channels")}
+        )
+    data: dict[str, Any] = {"plan": asdict(plan), "current": current_digest}
     text = json.dumps(data, ensure_ascii=False, sort_keys=True, default=str)
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
