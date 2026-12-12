@@ -607,9 +607,11 @@ def build_genre_embed(
         in_dm = viewer is not None and not viewer.in_guild
         if viewer is not None and not viewer.sees_admin_commands:
             usage += "\n管理者・オーナー向けのコマンドは、権限のある人にだけ表示しています。"
-        if in_dm:
+        if in_dm and viewer.sees_admin_commands:
+            # 実際に見える範囲に合わせる（実行者が分からないときは管理者向けを出さないので案内しない）。
+            scope = "全コマンド" if viewer.is_bot_owner else "Bot オーナー専用を除く全コマンド"
             usage += (
-                "\nDM ではコマンドリファレンスとして全コマンドを表示しています。"
+                f"\nDM ではコマンドリファレンスとして{scope}を表示しています。"
                 "サーバー専用のコマンドはサーバー内で実行してください。"
             )
         embed.add_field(name="使い方", value=_clip(usage, MAX_FIELD_VALUE), inline=False)

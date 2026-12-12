@@ -617,15 +617,18 @@ def test_overview_lists_all_shortcuts_in_dm(bot):
     genre = help_cog.GENRE_BY_KEY["overview"]
     viewer = help_cog.Viewer(is_admin=True, in_guild=False)
     embed = help_cog.build_genre_embed(bot, genre, 1, viewer)
-    text = "\n".join(embed_field.value for embed_field in embed.fields)
-    names = [embed_field.name for embed_field in embed.fields]
-    assert "`.!backup`" in text
-    assert "`.!giveaway`" in text
-    assert "`.!levels`" in text
-    # サーバー専用のショートカットは専用のフィールドにまとめ、実行場所を添える。
-    server_only = next(name for name in names if "サーバー専用" in name)
-    assert server_only
-    assert "サーバー内でのみ実行できます" in text
+    values = {embed_field.name: embed_field.value for embed_field in embed.fields}
+    server_only = next(value for name, value in values.items() if "サーバー専用" in name)
+    available = next(value for name, value in values.items() if "ショートカット" in name and "サーバー専用" not in name)
+    # サーバー専用（guild_only）は専用のフィールドに入れ、実行できる側には入れない。
+    assert "`.!backup`" in server_only
+    assert "`.!levels`" in server_only
+    assert "`.!backup`" not in available
+    assert "`.!levels`" not in available
+    # DM でも実行できるものはその逆。
+    assert "`.!remind`" in available
+    assert "`.!remind`" not in server_only
+    assert "サーバー内でのみ実行できます" in server_only
 
 
 def test_overview_notes_that_dm_is_a_reference(bot):
@@ -637,8 +640,28 @@ def test_overview_notes_that_dm_is_a_reference(bot):
         ).fields
         if embed_field.name == "使い方"
     )
-    assert "DM ではコマンドリファレンスとして全コマンドを表示" in dm_usage
+    # 一般ユーザーの DM では 👑 オーナー専用が見えないので「除外」を明記する。
+    assert "DM ではコマンドリファレンスとしてBot オーナー専用を除く全コマンドを表示" in dm_usage
     assert "サーバー専用のコマンドはサーバー内で実行" in dm_usage
+
+    owner_usage = next(
+        embed_field.value
+        for embed_field in help_cog.build_genre_embed(
+            bot, genre, 1, help_cog.Viewer(is_bot_owner=True, is_guild_owner=True, is_admin=True, in_guild=False)
+        ).fields
+        if embed_field.name == "使い方"
+    )
+    assert "DM ではコマンドリファレンスとして全コマンドを表示" in owner_usage
+    assert "Bot オーナー専用を除く" not in owner_usage
+
+    # 実行者が分からない（管理者向けを出さない）ときは「全表示」と言わない。
+    unknown_usage = next(
+        embed_field.value
+        for embed_field in help_cog.build_genre_embed(bot, genre, 1, help_cog.Viewer(in_guild=False)).fields
+        if embed_field.name == "使い方"
+    )
+    assert "コマンドリファレンス" not in unknown_usage
+    assert "管理者・オーナー向けのコマンドは、権限のある人にだけ表示しています" in unknown_usage
 
     guild_usage = next(
         embed_field.value
