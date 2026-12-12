@@ -1,0 +1,772 @@
+"""Web ダッシュボードのロールパネル・チケット画面（第 2 弾）の回帰テスト。
+
+- 一覧・編集・削除が動くこと（DB と監査ログ）
+- 権限拒否（書き込みは毎回 Discord に問い合わせる・ロール種別ごとの制限）
+- 配布ロール・サポートロールの検証（危険権限・@everyone・managed・階層・存在しないロール）
+- ログ先チャンネルの非公開必須（公開・確認不能は拒否）
+- 別ギルドのパネルに触れない
+"""
+
+from __future__ import annotations
+
+import asyncio
+from pathlib import Path
+from urllib.parse import parse_qs, unquote, urlparse
+
+import pytest
+from fastapi.testclient import TestClient
+
+from services import bot_bridge, dashboard, guild_settings, role_validation, tickets
+from services import rolepanel as rolepanel_service
+from services.database import Database
+from web.app import create_app
+from web.config import WebSettings
+
+GUILD = 111
+OTHER_GUILD = 222
+MOD_LOG = 500
+GENERAL = 501
+VOICE = 502
+UNKNOWN_PRIVACY = 503
+
+ADMINISTRATOR = 8
+MANAGE_CHANNELS = 16
+MANAGE_GUILD = 32
+MANAGE_ROLES = 1 << 28
+
+
+def _role(
+    role_id: int,
+    name: str,
+    *,
+    position: int = 5,
+    permissions: int = 0,
+    managed: bool = False,
+    is_default: bool = False,
+) -> dict:
+    return {
+        "id": role_id,
+        "name": name,
+        "position": position,
+        "permissions": permissions,
+        "managed": managed,
+        "is_default": is_default,
+        "channel_overwrites": {},
+    }
+
+
+def _snapshot() -> dict:
+    return {
+        "ready": True,
+        "guilds": [
+            {
+                "id": str(GUILD),
+                "name": "テストサーバー",
+                "member_count": 3,
+                "bot_top_role_position": 50,
+                "bot_permissions": MANAGE_ROLES,
+                "channels": [
+                    {"id": MOD_LOG, "name": "mod-log", "type": "text", "private": True},
+                    {"id": GENERAL, "name": "general", "type": "text", "private": False},
+                    {"id": VOICE, "name": "通話", "type": "voice", "private": None},
+                    {"id": UNKNOWN_PRIVACY, "name": "秘密", "type": "text", "private": None},
+                ],
+                "roles": [
+                    _role(400, "@everyone", position=0, is_default=True),
+                    _role(10, "色ロール"),
+                    _role(11, "管理者", position=40, permissions=ADMINISTRATOR),
+                    _role(12, "BOTロール", position=30, managed=True),
+                    _role(13, "上級", position=60),
+                    _role(15, "モデレーター", position=20, permissions=1 << 13),
+                ],
+            }
+        ],
+        "latency_ms": 5,
+    }
+
+
+def _seed(path: Path) -> None:
+    async def seed() -> None:
+        database = Database(path)
+        await database.connect()
+        try:
+            await guild_settings.update_settings(database, GUILD, preset="standard")
+            await rolepanel_service.create_panel(
+                database,
+                message_id=9001,
+                guild_id=GUILD,
+                channel_id=GENERAL,
+                title="色ロール",
+                description="好きな色を選んでください。",
+                mode="multi",
+                role_ids=[10],
+            )
+            await rolepanel_service.create_panel(
+                database,
+                message_id=9002,
+                guild_id=OTHER_GUILD,
+                channel_id=GENERAL,
+                title="別のサーバーのパネル",
+                role_ids=[10],
+            )
+            await tickets.create_panel(
+                database,
+                message_id=8001,
+                guild_id=GUILD,
+                channel_id=GENERAL,
+                support_role_ids=[10],
+            )
+            await tickets.create_panel(
+                database,
+                message_id=8002,
+                guild_id=OTHER_GUILD,
+                channel_id=GENERAL,
+                support_role_ids=[10],
+            )
+        finally:
+            await database.close()
+
+    asyncio.run(seed())
+
+
+async def _read(path: Path, reader):
+    database = Database(path)
+    await database.connect()
+    try:
+        return await reader(database)
+    finally:
+        await database.close()
+
+
+def _settings(path: Path):
+    return asyncio.run(_read(path, lambda database: guild_settings.get_settings(database, GUILD)))
+
+
+def _panel(path: Path, guild_id: int = GUILD, short_id: int = 1):
+    return asyncio.run(
+        _read(path, lambda database: rolepanel_service.get_panel_by_short_id(database, guild_id, short_id))
+    )
+
+
+def _ticket_panel(path: Path, message_id: int = 8001):
+    return asyncio.run(_read(path, lambda database: tickets.get_panel(database, message_id)))
+
+
+def _audit(path: Path, guild_id: int = GUILD) -> list[dashboard.AuditLog]:
+    return asyncio.run(_read(path, lambda database: dashboard.list_logs(database, guild_id, limit=50)))
+
+
+class _OAuth:
+    """Discord OAuth2 の差し替え（ギルドの権限と剥奪を再現する）。"""
+
+    def __init__(self, permissions: int = ADMINISTRATOR) -> None:
+        self.permissions = permissions
+        self.revoked = False
+
+    def authorize_url(self, state: str) -> str:
+        return f"https://discord.com/oauth2/authorize?client_id=test&state={state}"
+
+    async def exchange_code(self, code: str) -> str:
+        return "access-token"
+
+    async def fetch_user(self, token: str) -> dict:
+        return {"id": "1", "username": "tester", "global_name": "テスター", "avatar": None}
+
+    async def fetch_guilds(self, token: str) -> list[dict]:
+        if self.revoked:
+            return []
+        return [
+            {
+                "id": str(GUILD),
+                "name": "テストサーバー",
+                "permissions": str(self.permissions),
+                "icon": None,
+                "owner": False,
+            }
+        ]
+
+
+def _web_settings(tmp_path: Path) -> WebSettings:
+    return WebSettings(
+        db_path=tmp_path / "web.db",
+        client_id="client-id",
+        client_secret="client-secret",
+        redirect_uri="http://testserver/auth/callback",
+        session_secret="test-session-secret",
+        dev_token="",
+    )
+
+
+def _loc(response) -> str:
+    """リダイレクト先の URL（日本語のエラー文を比較できるようデコードする）。"""
+    return unquote(response.headers.get("location", ""))
+
+
+def _login(client: TestClient) -> dict:
+    response = client.get("/auth/login", follow_redirects=False)
+    assert response.status_code == 302, response.text
+    state = parse_qs(urlparse(_loc(response)).query)["state"][0]
+    callback = client.get(f"/auth/callback?code=abc&state={state}", follow_redirects=False)
+    assert callback.status_code == 302, callback.text
+    return client.get("/api/me").json()
+
+
+@pytest.fixture
+def web(tmp_path):
+    _seed(tmp_path / "web.db")
+    bot_bridge.set_snapshot(_snapshot())
+
+    def make(permissions: int = ADMINISTRATOR) -> tuple[TestClient, _OAuth]:
+        oauth = _OAuth(permissions)
+        app = create_app(settings=_web_settings(tmp_path), oauth_client=oauth)
+        client = TestClient(app)
+        return client, oauth
+
+    try:
+        yield make
+    finally:
+        bot_bridge.set_snapshot({"ready": False, "guilds": [], "latency_ms": None})
+
+
+# --------------------------------------------------------------------------- #
+# ロールパネル: 表示
+# --------------------------------------------------------------------------- #
+def test_rolepanel_page_lists_panels_with_channel_and_roles(web):
+    client, _oauth = web()
+    with client:
+        _login(client)
+        page = client.get(f"/guilds/{GUILD}/rolepanel")
+        assert page.status_code == 200
+        assert "パネルID 1" in page.text
+        assert "色ロール" in page.text
+        assert "#general" in page.text
+        assert "複数選べる" in page.text
+        # 別ギルドのパネルは出さない。
+        assert "別のサーバーのパネル" not in page.text
+
+
+def test_rolepanel_page_is_forbidden_without_guild_permission(web):
+    client, _oauth = web(permissions=0)
+    with client:
+        _login(client)
+        assert client.get(f"/guilds/{GUILD}/rolepanel").status_code == 403
+
+
+def test_rolepanel_page_warns_when_bot_is_offline(web):
+    bot_bridge.set_snapshot({"ready": False, "guilds": [], "latency_ms": None})
+    client, _oauth = web()
+    with client:
+        _login(client)
+        page = client.get(f"/guilds/{GUILD}/rolepanel")
+        assert page.status_code == 200
+        assert "Bot がこのサーバーに参加していない" in page.text
+
+
+# --------------------------------------------------------------------------- #
+# ロールパネル: 編集
+# --------------------------------------------------------------------------- #
+def test_rolepanel_title_and_description_are_saved_with_audit(web):
+    client, _oauth = web()
+    path = client.app.state.web_settings.db_path
+    with client:
+        me = _login(client)
+        response = client.post(
+            f"/guilds/{GUILD}/rolepanel/1",
+            data={
+                "csrf": me["csrf"],
+                "title": "新しいタイトル",
+                "description": "新しい説明です。",
+                "mode": "single",
+                "roles_present": "1",
+                "role_ids": ["10"],
+            },
+            follow_redirects=False,
+        )
+        assert response.status_code == 302
+        assert "saved=1" in _loc(response)
+    panel = _panel(path)
+    assert panel.title == "新しいタイトル"
+    assert panel.description == "新しい説明です。"
+    assert panel.mode == "single"
+    assert "rolepanel.update" in [log.action for log in _audit(path)]
+
+
+def test_rolepanel_unchanged_submit_does_not_write(web):
+    client, _oauth = web()
+    path = client.app.state.web_settings.db_path
+    with client:
+        me = _login(client)
+        response = client.post(
+            f"/guilds/{GUILD}/rolepanel/1",
+            data={
+                "csrf": me["csrf"],
+                "title": "色ロール",
+                "description": "好きな色を選んでください。",
+                "mode": "multi",
+                "roles_present": "1",
+                "role_ids": ["10"],
+            },
+            follow_redirects=False,
+        )
+        assert "saved=unchanged" in _loc(response)
+    assert [log.action for log in _audit(path)] == []
+
+
+def test_rolepanel_role_change_requires_administrator(web):
+    """MANAGE_GUILD + MANAGE_ROLES でも、配布ロールの変更は Administrator だけ。"""
+    client, _oauth = web(permissions=MANAGE_GUILD | MANAGE_ROLES)
+    path = client.app.state.web_settings.db_path
+    with client:
+        me = _login(client)
+        ok = client.post(
+            f"/guilds/{GUILD}/rolepanel/1",
+            data={
+                "csrf": me["csrf"],
+                "title": "色ロール（改）",
+                "description": "",
+                "mode": "multi",
+                "roles_present": "1",
+                "role_ids": ["10"],
+            },
+            follow_redirects=False,
+        )
+        assert "saved=1" in _loc(ok)
+        assert _panel(path).title == "色ロール（改）"
+        denied = client.post(
+            f"/guilds/{GUILD}/rolepanel/1",
+            data={
+                "csrf": me["csrf"],
+                "title": "色ロール（改）",
+                "description": "",
+                "mode": "multi",
+                "roles_present": "1",
+                "role_ids": ["10", "15"],
+            },
+            follow_redirects=False,
+        )
+        assert "error=" in _loc(denied)
+        assert "管理者" in _loc(denied)
+    assert _panel(path).role_ids == [10]
+
+
+@pytest.mark.parametrize(
+    ("role_id", "expected"),
+    [
+        (11, "危険な権限"),
+        (400, "@everyone"),
+        (12, "外部連携"),
+        (13, "Bot の最上位ロール以上"),
+        (999, "存在しません"),
+    ],
+)
+def test_rolepanel_rejects_unsafe_roles(web, role_id, expected):
+    client, _oauth = web()
+    path = client.app.state.web_settings.db_path
+    with client:
+        me = _login(client)
+        response = client.post(
+            f"/guilds/{GUILD}/rolepanel/1",
+            data={
+                "csrf": me["csrf"],
+                "title": "色ロール",
+                "description": "",
+                "mode": "multi",
+                "roles_present": "1",
+                "role_ids": ["10", str(role_id)],
+            },
+            follow_redirects=False,
+        )
+        assert "error=" in _loc(response), _loc(response)
+        assert expected in _loc(response)
+    assert _panel(path).role_ids == [10]
+
+
+def test_rolepanel_rejects_role_change_without_bot_snapshot(web):
+    client, _oauth = web()
+    path = client.app.state.web_settings.db_path
+    with client:
+        me = _login(client)
+        assert client.get(f"/guilds/{GUILD}/rolepanel").status_code == 200
+        bot_bridge.set_snapshot({"ready": False, "guilds": [], "latency_ms": None})
+        response = client.post(
+            f"/guilds/{GUILD}/rolepanel/1",
+            data={
+                "csrf": me["csrf"],
+                "title": "色ロール",
+                "description": "",
+                "mode": "multi",
+                "roles_present": "1",
+                "role_ids": ["10", "15"],
+            },
+            follow_redirects=False,
+        )
+        assert "error=" in _loc(response)
+    assert _panel(path).role_ids == [10]
+
+
+def test_rolepanel_rejects_empty_role_list(web):
+    client, _oauth = web()
+    path = client.app.state.web_settings.db_path
+    with client:
+        me = _login(client)
+        response = client.post(
+            f"/guilds/{GUILD}/rolepanel/1",
+            data={
+                "csrf": me["csrf"],
+                "title": "色ロール",
+                "description": "",
+                "mode": "multi",
+                "roles_present": "1",
+                "role_ids": [""],
+            },
+            follow_redirects=False,
+        )
+        assert "error=" in _loc(response)
+    assert _panel(path).role_ids == [10]
+
+
+def test_rolepanel_requires_csrf(web):
+    client, _oauth = web()
+    with client:
+        _login(client)
+        response = client.post(
+            f"/guilds/{GUILD}/rolepanel/1",
+            data={"title": "乗っ取り", "description": "", "mode": "multi"},
+        )
+        assert response.status_code == 403
+
+
+def test_rolepanel_write_rechecks_permissions(web):
+    client, oauth = web()
+    path = client.app.state.web_settings.db_path
+    with client:
+        me = _login(client)
+        assert client.get(f"/guilds/{GUILD}/rolepanel").status_code == 200
+        oauth.revoked = True
+        response = client.post(
+            f"/guilds/{GUILD}/rolepanel/1",
+            data={
+                "csrf": me["csrf"],
+                "title": "乗っ取り",
+                "description": "",
+                "mode": "multi",
+                "roles_present": "1",
+                "role_ids": ["10"],
+            },
+        )
+        assert response.status_code == 403
+    assert _panel(path).title == "色ロール"
+
+
+def test_rolepanel_title_too_long_is_rejected(web):
+    client, _oauth = web()
+    path = client.app.state.web_settings.db_path
+    with client:
+        me = _login(client)
+        response = client.post(
+            f"/guilds/{GUILD}/rolepanel/1",
+            data={
+                "csrf": me["csrf"],
+                "title": "あ" * 257,
+                "description": "",
+                "mode": "multi",
+                "roles_present": "1",
+                "role_ids": ["10"],
+            },
+            follow_redirects=False,
+        )
+        assert "error=" in _loc(response)
+    assert _panel(path).title == "色ロール"
+
+
+# --------------------------------------------------------------------------- #
+# ロールパネル: 削除
+# --------------------------------------------------------------------------- #
+def test_rolepanel_delete_removes_registration_and_keeps_other_guilds(web):
+    client, _oauth = web()
+    path = client.app.state.web_settings.db_path
+    with client:
+        me = _login(client)
+        response = client.post(
+            f"/guilds/{GUILD}/rolepanel/1/delete",
+            data={"csrf": me["csrf"]},
+            follow_redirects=False,
+        )
+        assert "deleted=1" in _loc(response)
+    assert _panel(path) is None
+    assert _panel(path, guild_id=OTHER_GUILD, short_id=1) is not None
+    assert "rolepanel.delete" in [log.action for log in _audit(path)]
+
+
+def test_rolepanel_delete_requires_manage_roles(web):
+    client, _oauth = web(permissions=MANAGE_GUILD)
+    path = client.app.state.web_settings.db_path
+    with client:
+        me = _login(client)
+        response = client.post(
+            f"/guilds/{GUILD}/rolepanel/1/delete",
+            data={"csrf": me["csrf"]},
+            follow_redirects=False,
+        )
+        assert "error=" in _loc(response)
+    assert _panel(path) is not None
+
+
+def test_rolepanel_of_another_guild_is_not_touchable(web):
+    client, _oauth = web()
+    path = client.app.state.web_settings.db_path
+    with client:
+        me = _login(client)
+        response = client.post(
+            f"/guilds/{GUILD}/rolepanel/7",
+            data={
+                "csrf": me["csrf"],
+                "title": "X",
+                "description": "",
+                "mode": "multi",
+                "roles_present": "1",
+                "role_ids": ["10"],
+            },
+            follow_redirects=False,
+        )
+        assert "error=" in _loc(response)
+        assert "見つかりません" in _loc(response)
+    assert _panel(path, guild_id=OTHER_GUILD, short_id=1).title == "別のサーバーのパネル"
+
+
+# --------------------------------------------------------------------------- #
+# チケット: 表示
+# --------------------------------------------------------------------------- #
+def test_tickets_page_lists_panels_and_log_channel(web):
+    client, _oauth = web()
+    with client:
+        _login(client)
+        page = client.get(f"/guilds/{GUILD}/tickets")
+        assert page.status_code == 200
+        assert "#general" in page.text
+        assert "色ロール" in page.text
+        assert "未設定" in page.text
+        assert "別のサーバーのパネル" not in page.text
+
+
+# --------------------------------------------------------------------------- #
+# チケット: ログの保存先（非公開必須）
+# --------------------------------------------------------------------------- #
+def test_ticket_log_channel_accepts_private_channel_with_audit(web):
+    client, _oauth = web()
+    path = client.app.state.web_settings.db_path
+    with client:
+        me = _login(client)
+        response = client.post(
+            f"/guilds/{GUILD}/tickets/log-channel",
+            data={"csrf": me["csrf"], "log_channel_id": str(MOD_LOG)},
+            follow_redirects=False,
+        )
+        assert "saved=log_channel" in _loc(response)
+    assert _settings(path).log_channel_id == MOD_LOG
+    assert "ticket.log_channel" in [log.action for log in _audit(path)]
+
+
+@pytest.mark.parametrize(
+    ("channel_id", "expected"),
+    [
+        (GENERAL, "@everyone"),
+        (VOICE, "テキストチャンネル"),
+        (UNKNOWN_PRIVACY, "確認できません"),
+        (123456, "見つかりません"),
+    ],
+)
+def test_ticket_log_channel_rejects_public_or_unverifiable(web, channel_id, expected):
+    client, _oauth = web()
+    path = client.app.state.web_settings.db_path
+    with client:
+        me = _login(client)
+        response = client.post(
+            f"/guilds/{GUILD}/tickets/log-channel",
+            data={"csrf": me["csrf"], "log_channel_id": str(channel_id)},
+            follow_redirects=False,
+        )
+        assert "error=" in _loc(response), _loc(response)
+        assert expected in _loc(response)
+    assert _settings(path).log_channel_id is None
+
+
+def test_ticket_log_channel_requires_csrf(web):
+    client, _oauth = web()
+    path = client.app.state.web_settings.db_path
+    with client:
+        _login(client)
+        response = client.post(f"/guilds/{GUILD}/tickets/log-channel", data={"log_channel_id": str(MOD_LOG)})
+        assert response.status_code == 403
+    assert _settings(path).log_channel_id is None
+
+
+# --------------------------------------------------------------------------- #
+# チケット: パネルの編集
+# --------------------------------------------------------------------------- #
+def test_ticket_panel_text_is_saved_with_audit(web):
+    client, _oauth = web()
+    path = client.app.state.web_settings.db_path
+    with client:
+        me = _login(client)
+        response = client.post(
+            f"/guilds/{GUILD}/tickets/8001",
+            data={
+                "csrf": me["csrf"],
+                "title": "お問い合わせ",
+                "description": "こちらからどうぞ。",
+                "roles_present": "1",
+                "support_role_ids": ["10"],
+            },
+            follow_redirects=False,
+        )
+        assert "saved=panel" in _loc(response)
+    panel = _ticket_panel(path)
+    assert panel.title == "お問い合わせ"
+    assert panel.description == "こちらからどうぞ。"
+    assert "ticket.update" in [log.action for log in _audit(path)]
+    # 別ギルドのパネルは変わらない。
+    assert _ticket_panel(path, 8002).title == tickets.DEFAULT_PANEL_TITLE
+
+
+def test_ticket_panel_support_role_change_is_saved(web):
+    client, _oauth = web()
+    path = client.app.state.web_settings.db_path
+    with client:
+        me = _login(client)
+        response = client.post(
+            f"/guilds/{GUILD}/tickets/8001",
+            data={
+                "csrf": me["csrf"],
+                "title": "",
+                "description": "",
+                "roles_present": "1",
+                "support_role_ids": ["10", "15"],
+            },
+            follow_redirects=False,
+        )
+        assert "saved=panel" in _loc(response)
+    assert _ticket_panel(path).support_role_ids == [10, 15]
+
+
+@pytest.mark.parametrize(
+    ("role_id", "expected"),
+    [
+        (11, "administrator"),
+        (400, "@everyone"),
+        (12, "managed"),
+        (999, "見つかりません"),
+    ],
+)
+def test_ticket_panel_rejects_unsafe_support_roles(web, role_id, expected):
+    client, _oauth = web()
+    path = client.app.state.web_settings.db_path
+    with client:
+        me = _login(client)
+        response = client.post(
+            f"/guilds/{GUILD}/tickets/8001",
+            data={
+                "csrf": me["csrf"],
+                "title": "",
+                "description": "",
+                "roles_present": "1",
+                "support_role_ids": ["10", str(role_id)],
+            },
+            follow_redirects=False,
+        )
+        assert "error=" in _loc(response), _loc(response)
+        assert expected in _loc(response)
+    assert _ticket_panel(path).support_role_ids == [10]
+
+
+def test_ticket_panel_rejects_more_than_ten_support_roles(web):
+    client, _oauth = web()
+    path = client.app.state.web_settings.db_path
+    with client:
+        me = _login(client)
+        response = client.post(
+            f"/guilds/{GUILD}/tickets/8001",
+            data={
+                "csrf": me["csrf"],
+                "title": "",
+                "description": "",
+                "roles_present": "1",
+                "support_role_ids": [str(role_id) for role_id in range(100, 111)],
+            },
+            follow_redirects=False,
+        )
+        assert "error=" in _loc(response)
+        assert "10" in _loc(response)
+    assert _ticket_panel(path).support_role_ids == [10]
+
+
+def test_ticket_panel_edit_requires_manage_channels(web):
+    """MANAGE_GUILD + MANAGE_ROLES だけでは、チケットパネルは編集できない（Bot と同じ基準）。"""
+    client, _oauth = web(permissions=MANAGE_GUILD | MANAGE_ROLES)
+    path = client.app.state.web_settings.db_path
+    with client:
+        me = _login(client)
+        response = client.post(
+            f"/guilds/{GUILD}/tickets/8001",
+            data={
+                "csrf": me["csrf"],
+                "title": "乗っ取り",
+                "description": "",
+                "roles_present": "1",
+                "support_role_ids": ["10"],
+            },
+            follow_redirects=False,
+        )
+        assert "error=" in _loc(response)
+        assert "チャンネルを管理" in _loc(response)
+    assert _ticket_panel(path).title == tickets.DEFAULT_PANEL_TITLE
+
+
+def test_ticket_panel_write_rechecks_permissions(web):
+    client, oauth = web()
+    path = client.app.state.web_settings.db_path
+    with client:
+        me = _login(client)
+        assert client.get(f"/guilds/{GUILD}/tickets").status_code == 200
+        oauth.revoked = True
+        response = client.post(
+            f"/guilds/{GUILD}/tickets/8001",
+            data={
+                "csrf": me["csrf"],
+                "title": "乗っ取り",
+                "description": "",
+                "roles_present": "1",
+                "support_role_ids": ["10"],
+            },
+        )
+        assert response.status_code == 403
+    assert _ticket_panel(path).title == tickets.DEFAULT_PANEL_TITLE
+
+
+# --------------------------------------------------------------------------- #
+# 共通ヘルパー（サービス層）
+# --------------------------------------------------------------------------- #
+def test_private_log_channel_problem_rules():
+    snapshot = _snapshot()["guilds"][0]
+    assert role_validation.private_log_channel_problem(snapshot, MOD_LOG) is None
+    assert "非公開" in (role_validation.private_log_channel_problem(snapshot, GENERAL) or "")
+    assert "テキストチャンネル" in (role_validation.private_log_channel_problem(snapshot, VOICE) or "")
+    assert "確認できません" in (role_validation.private_log_channel_problem(snapshot, UNKNOWN_PRIVACY) or "")
+    assert "見つかりません" in (role_validation.private_log_channel_problem(snapshot, 123456) or "")
+    assert role_validation.private_log_channel_problem(None, MOD_LOG) is not None
+    # `private` を持たない古いスナップショットは拒否する（fail-closed）。
+    legacy = {"channels": [{"id": MOD_LOG, "name": "mod-log", "type": "text"}]}
+    assert "確認できません" in (role_validation.private_log_channel_problem(legacy, MOD_LOG) or "")
+
+
+def test_support_role_problems_are_fail_closed_without_snapshot():
+    problems, warnings = tickets.support_role_problems_from_snapshot(None, [10])
+    assert problems and "参加していない" in problems[0]
+    assert warnings == []
+
+
+def test_support_role_warns_for_strong_permissions_but_saves():
+    """強い権限（manage_messages など）は拒否せず警告だけ（参照ロールのため）。"""
+    problems, warnings = tickets.support_role_problems_from_snapshot(_snapshot()["guilds"][0], [15])
+    assert problems == []
+    assert warnings and "強い権限" in warnings[0]

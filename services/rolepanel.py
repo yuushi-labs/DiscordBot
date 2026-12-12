@@ -12,7 +12,7 @@ from collections.abc import AsyncIterator
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 
-from services import role_conflicts, search
+from services import dashboard, role_conflicts, search
 from services.database import Database, clamp_limit
 
 MODES: tuple[str, ...] = ("single", "multi")
@@ -234,16 +234,37 @@ async def restore_panel_location(
         return bool(cursor.rowcount)
 
 
-async def delete_panel(db: Database, message_id: int, *, guild_id: int | None = None) -> bool:
-    """パネルを削除する（`guild_id` を渡すと、そのギルドのパネルだけを削除する）。"""
-    if guild_id is None:
-        deleted = await db.write("DELETE FROM rolepanel_panels WHERE message_id = ?", (int(message_id),))
-    else:
-        deleted = await db.write(
-            "DELETE FROM rolepanel_panels WHERE message_id = ? AND guild_id = ?",
-            (int(message_id), int(guild_id)),
-        )
-    return bool(deleted)
+async def delete_panel(
+    db: Database,
+    message_id: int,
+    *,
+    guild_id: int | None = None,
+    audit: dict[str, object] | None = None,
+) -> bool:
+    """パネルを削除する（`guild_id` を渡すと、そのギルドのパネルだけを削除する）。
+
+    `audit` を渡すと、削除と同じトランザクションで監査ログ（`dashboard_audit_logs`）に 1 件残す。
+    """
+    async with db.transaction() as conn:
+        if guild_id is None:
+            cursor = await conn.execute("DELETE FROM rolepanel_panels WHERE message_id = ?", (int(message_id),))
+        else:
+            cursor = await conn.execute(
+                "DELETE FROM rolepanel_panels WHERE message_id = ? AND guild_id = ?",
+                (int(message_id), int(guild_id)),
+            )
+        deleted = bool(cursor.rowcount)
+        if deleted and audit is not None:
+            await dashboard.record_with_conn(
+                conn,
+                guild_id=int(audit.get("guild_id") or guild_id or 0),
+                actor=str(audit.get("actor") or "unknown"),
+                action=str(audit.get("action") or "rolepanel.delete"),
+                detail=dict(audit.get("detail") or {}),  # type: ignore[arg-type]
+                actor_id=audit.get("actor_id"),  # type: ignore[arg-type]
+                dev=bool(audit.get("dev")),
+            )
+    return deleted
 
 
 async def get_panel(db: Database, message_id: int) -> RolePanel | None:
@@ -419,6 +440,7 @@ async def update_panel(
     mode: str | None = None,
     role_ids: list[int] | None = None,
     expect_role_ids: list[int] | None = None,
+    audit: dict[str, object] | None = None,
 ) -> RolePanel | None:
     """パネルの設定を編集する（渡した項目だけ変える。専用 ID は変わらない）。
 
@@ -449,6 +471,16 @@ async def update_panel(
             "UPDATE rolepanel_panels SET title = ?, description = ?, mode = ?, role_ids = ? WHERE message_id = ?",
             (panel.title, panel.description, panel.mode, json.dumps(panel.role_ids), panel.message_id),
         )
+        if audit is not None:
+            await dashboard.record_with_conn(
+                conn,
+                guild_id=int(guild_id),
+                actor=str(audit.get("actor") or "unknown"),
+                action=str(audit.get("action") or "rolepanel.update"),
+                detail=dict(audit.get("detail") or {}),  # type: ignore[arg-type]
+                actor_id=audit.get("actor_id"),  # type: ignore[arg-type]
+                dev=bool(audit.get("dev")),
+            )
     return panel
 
 

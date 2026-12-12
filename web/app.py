@@ -39,6 +39,8 @@ from services import (
     welcome,
 )
 from services import detections as detection_service
+from services import rolepanel as rolepanel_service
+from services import tickets as ticket_service
 from services.database import Database
 from services.moderation import ACTION_LABELS as PUNISHMENT_LABELS
 from web.auth import (
@@ -227,6 +229,32 @@ def _extra_role_options(ids: list[int], roles: list[dict[str, Any]]) -> list[dic
     selectable = {str(role.get("id")) for role in roles if not role.get("is_default")}
     names = {str(role.get("id")): role.get("name") for role in roles}
     return [{"id": role_id, "name": names.get(str(role_id))} for role_id in ids if str(role_id) not in selectable]
+
+
+def _snapshot_role_map(snapshot: dict[str, Any] | None) -> dict[int, dict[str, Any]]:
+    """スナップショットのロール一覧を ID で引ける表にする（壊れた項目は無視する）。"""
+    roles: dict[int, dict[str, Any]] = {}
+    for role in (snapshot or {}).get("roles") or []:
+        if not isinstance(role, dict):
+            continue
+        try:
+            roles[int(role.get("id"))] = role
+        except (TypeError, ValueError):
+            continue
+    return roles
+
+
+def _snapshot_channel_map(snapshot: dict[str, Any] | None) -> dict[int, dict[str, Any]]:
+    """スナップショットのチャンネル一覧を ID で引ける表にする（壊れた項目は無視する）。"""
+    channels: dict[int, dict[str, Any]] = {}
+    for channel in (snapshot or {}).get("channels") or []:
+        if not isinstance(channel, dict):
+            continue
+        try:
+            channels[int(channel.get("id"))] = channel
+        except (TypeError, ValueError):
+            continue
+    return channels
 
 
 async def _json_body(request: Request) -> dict[str, Any]:
@@ -1427,6 +1455,436 @@ def create_app(
         except ValueError as error:
             return RedirectResponse(f"/guilds/{guild_id}/welcome?error={quote(str(error))}", status_code=302)
         return RedirectResponse(f"/guilds/{guild_id}/welcome?saved=1", status_code=302)
+
+    # --------------------------------------------------------- ロールパネル（Web）
+    ROLE_PANEL_MODE_LABELS = {"single": "1 つだけ選べる", "multi": "複数選べる"}
+    ROLE_PANEL_LIST_LIMIT = 100
+    TICKET_LIST_LIMIT = ticket_service.MAX_LISTED_PANELS
+
+    def rolepanel_rows(
+        snapshot: dict[str, Any] | None, panels: list[rolepanel_service.RolePanel]
+    ) -> list[dict[str, Any]]:
+        """一覧に出すパネルの表示用データ（ロール名・問題点を含む）を作る。"""
+        role_map = _snapshot_role_map(snapshot)
+        channel_map = _snapshot_channel_map(snapshot)
+        rows: list[dict[str, Any]] = []
+        for panel in panels:
+            channel = channel_map.get(int(panel.channel_id))
+            role_views: list[dict[str, Any]] = []
+            problems: list[str] = []
+            for role_id in panel.role_ids:
+                role = role_map.get(int(role_id))
+                # Bot のスナップショットが無いときは、ロール 1 つずつに同じ理由を並べない。
+                problem = role_validation.grant_role_problem(snapshot, role_id) if snapshot else None
+                role_views.append({"id": int(role_id), "name": role.get("name") if role else None, "problem": problem})
+                if problem:
+                    problems.append(problem)
+            if snapshot is not None and channel is None:
+                problems.append(
+                    f"投稿先のチャンネル `{panel.channel_id}` が見つかりません（削除された可能性があります）。"
+                    "投稿し直すには Bot の `/rolepanel repost` を使ってください。"
+                )
+            rows.append(
+                {
+                    "short_id": panel.short_id,
+                    "message_id": panel.message_id,
+                    "channel_id": panel.channel_id,
+                    "channel_name": str(channel.get("name")) if channel else None,
+                    "title": panel.title,
+                    "description": panel.description,
+                    "mode": panel.mode,
+                    "mode_label": ROLE_PANEL_MODE_LABELS.get(panel.mode, panel.mode),
+                    "role_ids": list(panel.role_ids),
+                    "roles": role_views,
+                    "role_count": len(panel.role_ids),
+                    "problems": problems,
+                    "extra_roles": _extra_role_options(panel.role_ids, list(role_map.values())),
+                }
+            )
+        return rows
+
+    @app.get("/guilds/{guild_id}/rolepanel", response_class=HTMLResponse)
+    async def rolepanel_page(request: Request, guild_id: int, session: Session = Depends(page_session)) -> HTMLResponse:
+        guild = await guild_access(session, guild_id)
+        snapshot = bot_bridge.find_guild(guild_id)
+        panels = await rolepanel_service.list_panels(db(request), guild_id, limit=ROLE_PANEL_LIST_LIMIT)
+        return render(
+            request,
+            "rolepanel.html",
+            session=session,
+            guild=guild,
+            active="rolepanel",
+            panels=rolepanel_rows(snapshot, panels),
+            panel_count=len(panels),
+            list_limit=ROLE_PANEL_LIST_LIMIT,
+            roles=(snapshot or {}).get("roles") or [],
+            bot_online=snapshot is not None,
+            can_manage=role_validation.can_change_role_settings(guild, dev=session.dev),
+            can_distribute=role_validation.can_assign_role_hierarchy(guild, dev=session.dev),
+            mode_labels=ROLE_PANEL_MODE_LABELS,
+            saved=request.query_params.get("saved"),
+            deleted=request.query_params.get("deleted"),
+            error=request.query_params.get("error"),
+        )
+
+    @app.post("/guilds/{guild_id}/rolepanel/{panel_id}")
+    async def rolepanel_save(
+        request: Request,
+        guild_id: int,
+        panel_id: int,
+        session: Session = Depends(page_session),
+    ):
+        """パネルのタイトル・説明文・モード・配布ロールを Web から変更する。"""
+        form = await request.form()
+        payload = dict(form)
+        check_csrf(request, session, payload)
+        # 本文を受け切って CSRF を確認したあとに、Discord の権限を問い合わせ直す。
+        guild = await write_guild_access(session, guild_id)
+        database = db(request)
+        back = f"/guilds/{guild_id}/rolepanel"
+        not_found = f"{back}?error={quote('パネルが見つかりません（削除された可能性があります）。')}"
+        panel = await rolepanel_service.get_panel_by_short_id(database, guild_id, panel_id)
+        if panel is None:
+            return RedirectResponse(not_found, status_code=302)
+        try:
+            title = rolepanel_service.clean_title(str(form.get("title") or ""))
+            description = rolepanel_service.clean_description(str(form.get("description") or ""))
+            mode = rolepanel_service.validate_mode(str(form.get("mode") or panel.mode))
+            roles_submitted = form.get("roles_present") not in (None, "")
+            new_role_ids = _require_int_list(
+                [value for value in form.getlist("role_ids") if str(value).strip()], field_name="ロール"
+            )
+        except ValueError as error:
+            return RedirectResponse(f"{back}?error={quote(str(error))}", status_code=302)
+        if roles_submitted and not new_role_ids:
+            return RedirectResponse(
+                f"{back}?error={quote('ロールを 1 つ以上選んでください。パネル自体を消すには「パネルを削除」を使ってください。')}",
+                status_code=302,
+            )
+        roles_changed = roles_submitted and not role_validation.ids_equal(new_role_ids, panel.role_ids)
+        text_changed = (title, description, mode) != (panel.title, panel.description, panel.mode)
+        if not roles_changed and not text_changed:
+            return RedirectResponse(f"{back}?saved=unchanged", status_code=302)
+        if text_changed and not role_validation.can_change_role_settings(guild, dev=session.dev):
+            return RedirectResponse(
+                f"{back}?error={quote('パネルの編集には管理者、または「サーバー管理」と「ロールの管理」の両方の権限が必要です。')}",
+                status_code=302,
+            )
+        if roles_changed:
+            if not role_validation.can_assign_role_hierarchy(guild, dev=session.dev):
+                return RedirectResponse(
+                    f"{back}?error={quote('配布するロールの変更は管理者（Administrator）だけが行えます。')}",
+                    status_code=302,
+                )
+            problems = role_validation.grant_role_problems(bot_bridge.find_guild(guild_id), new_role_ids)
+            if problems:
+                return RedirectResponse(
+                    f"{back}?error={quote('ロールを変更できません: ' + ' / '.join(problems))}", status_code=302
+                )
+        try:
+            updated = await rolepanel_service.update_panel(
+                database,
+                panel.message_id,
+                guild_id=guild_id,
+                title=title,
+                description=description,
+                mode=mode,
+                role_ids=new_role_ids if roles_changed else None,
+                # ロールを変えないときも、検証に使った一覧を渡して同時編集を検知する。
+                expect_role_ids=None if roles_changed else list(panel.role_ids),
+                audit={
+                    "actor": session.name,
+                    "action": "rolepanel.update",
+                    "actor_id": session.user_id,
+                    "dev": session.dev,
+                    "detail": {
+                        **audit_context(session, client_ip(request)),
+                        "short_id": panel.short_id,
+                        "message_id": panel.message_id,
+                        "channel_id": panel.channel_id,
+                        "before": {
+                            "title": panel.title,
+                            "description": panel.description,
+                            "mode": panel.mode,
+                            "role_ids": list(panel.role_ids),
+                        },
+                        "changes": {
+                            "title": title,
+                            "description": description,
+                            "mode": mode,
+                            "role_ids": new_role_ids if roles_changed else list(panel.role_ids),
+                        },
+                    },
+                },
+            )
+        except ValueError as error:
+            return RedirectResponse(f"{back}?error={quote(str(error))}", status_code=302)
+        if updated is None:
+            return RedirectResponse(not_found, status_code=302)
+        return RedirectResponse(f"{back}?saved=1", status_code=302)
+
+    @app.post("/guilds/{guild_id}/rolepanel/{panel_id}/delete")
+    async def rolepanel_delete(
+        request: Request,
+        guild_id: int,
+        panel_id: int,
+        session: Session = Depends(page_session),
+    ):
+        """パネルの登録を削除する（Discord 上のメッセージは消さない）。"""
+        form = await request.form()
+        check_csrf(request, session, dict(form))
+        guild = await write_guild_access(session, guild_id)
+        back = f"/guilds/{guild_id}/rolepanel"
+        if not role_validation.can_change_role_settings(guild, dev=session.dev):
+            return RedirectResponse(
+                f"{back}?error={quote('パネルの削除には管理者、または「サーバー管理」と「ロールの管理」の両方の権限が必要です。')}",
+                status_code=302,
+            )
+        database = db(request)
+        panel = await rolepanel_service.get_panel_by_short_id(database, guild_id, panel_id)
+        if panel is None:
+            return RedirectResponse(
+                f"{back}?error={quote('すでに削除されています（別の操作で消えた可能性があります）。')}",
+                status_code=302,
+            )
+        deleted = await rolepanel_service.delete_panel(
+            database,
+            panel.message_id,
+            guild_id=guild_id,
+            audit={
+                "guild_id": guild_id,
+                "actor": session.name,
+                "action": "rolepanel.delete",
+                "actor_id": session.user_id,
+                "dev": session.dev,
+                "detail": {
+                    **audit_context(session, client_ip(request)),
+                    "short_id": panel.short_id,
+                    "message_id": panel.message_id,
+                    "channel_id": panel.channel_id,
+                    "title": panel.title,
+                    "role_ids": list(panel.role_ids),
+                },
+            },
+        )
+        if not deleted:
+            return RedirectResponse(
+                f"{back}?error={quote('すでに削除されています（別の操作で消えた可能性があります）。')}",
+                status_code=302,
+            )
+        return RedirectResponse(f"{back}?deleted=1", status_code=302)
+
+    # ------------------------------------------------------------ チケット（Web）
+    def ticket_rows(snapshot: dict[str, Any] | None, panels: list[ticket_service.TicketPanel]) -> list[dict[str, Any]]:
+        """一覧に出すチケットパネルの表示用データ（サポートロールの検証結果を含む）。"""
+        role_map = _snapshot_role_map(snapshot)
+        channel_map = _snapshot_channel_map(snapshot)
+        rows: list[dict[str, Any]] = []
+        for panel in panels:
+            channel = channel_map.get(int(panel.channel_id))
+            display_title, display_description = ticket_service.panel_text(panel)
+            problems, warnings = ticket_service.support_role_problems_from_snapshot(snapshot, panel.support_role_ids)
+            rows.append(
+                {
+                    "message_id": panel.message_id,
+                    "channel_id": panel.channel_id,
+                    "channel_name": str(channel.get("name")) if channel else None,
+                    "channel_missing": snapshot is not None and channel is None,
+                    "title": panel.title,
+                    "description": panel.description,
+                    "display_title": display_title,
+                    "display_description": display_description,
+                    "support_role_ids": list(panel.support_role_ids),
+                    "support_roles": [
+                        {
+                            "id": int(role_id),
+                            "name": role_map[int(role_id)].get("name") if int(role_id) in role_map else None,
+                        }
+                        for role_id in panel.support_role_ids
+                    ],
+                    "problems": problems,
+                    "warnings": warnings,
+                    "counter": panel.counter,
+                    "extra_roles": _extra_role_options(panel.support_role_ids, list(role_map.values())),
+                }
+            )
+        return rows
+
+    @app.get("/guilds/{guild_id}/tickets", response_class=HTMLResponse)
+    async def tickets_page(request: Request, guild_id: int, session: Session = Depends(page_session)) -> HTMLResponse:
+        guild = await guild_access(session, guild_id)
+        database = db(request)
+        snapshot = bot_bridge.find_guild(guild_id)
+        current = await guild_settings.get_settings(database, guild_id)
+        panels = await ticket_service.list_panels(database, guild_id, limit=TICKET_LIST_LIMIT)
+        channel_map = _snapshot_channel_map(snapshot)
+        channels = (snapshot or {}).get("channels") or []
+        current_channel = channel_map.get(int(current.log_channel_id)) if current.log_channel_id else None
+        return render(
+            request,
+            "tickets.html",
+            session=session,
+            guild=guild,
+            active="tickets",
+            panels=ticket_rows(snapshot, panels),
+            panel_count=len(panels),
+            list_limit=TICKET_LIST_LIMIT,
+            roles=(snapshot or {}).get("roles") or [],
+            bot_online=snapshot is not None,
+            can_manage=role_validation.can_manage_tickets(guild, dev=session.dev),
+            log_channel_id=current.log_channel_id,
+            log_channel_name=str(current_channel.get("name")) if current_channel else None,
+            # ログ送信先は「@everyone が閲覧できない」と確認できたチャンネルだけを候補にする。
+            log_channels=[
+                channel
+                for channel in channels
+                if isinstance(channel, dict)
+                and str(channel.get("type")) in role_validation.TEXT_CHANNEL_TYPES
+                and channel.get("private") is True
+            ],
+            open_count=await ticket_service.open_count(database, guild_id),
+            claimed_count=await ticket_service.claimed_count(database, guild_id),
+            support_role_limit=ticket_service.MAX_SUPPORT_ROLES,
+            saved=request.query_params.get("saved"),
+            error=request.query_params.get("error"),
+        )
+
+    @app.post("/guilds/{guild_id}/tickets/log-channel")
+    async def tickets_log_channel_save(
+        request: Request,
+        guild_id: int,
+        session: Session = Depends(page_session),
+    ):
+        """チケットの会話ログの送信先（ギルド設定のログチャンネル）を変える。"""
+        form = await request.form()
+        payload = dict(form)
+        check_csrf(request, session, payload)
+        await write_guild_access(session, guild_id)
+        back = f"/guilds/{guild_id}/tickets"
+        database = db(request)
+        try:
+            log_channel_id = _require_int(form.get("log_channel_id"), field_name="ログチャンネル")
+        except ValueError as error:
+            return RedirectResponse(f"{back}?error={quote(str(error))}", status_code=302)
+        current = await guild_settings.get_settings(database, guild_id)
+        if log_channel_id is not None:
+            # Bot の `private_log_channel_problem()` と同じ規則（公開・確認不能は拒否）。
+            problem = role_validation.private_log_channel_problem(bot_bridge.find_guild(guild_id), log_channel_id)
+            if problem:
+                return RedirectResponse(f"{back}?error={quote(problem)}", status_code=302)
+        try:
+            await guild_settings.update_settings(
+                database,
+                guild_id,
+                log_channel_id=log_channel_id,
+                # 検証した基準の値を渡し、書き込みまでに別の保存が直していたら書かない。
+                log_channel_checked_against=current.log_channel_id,
+                audit={
+                    "actor": session.name,
+                    "action": "ticket.log_channel",
+                    "actor_id": session.user_id,
+                    "dev": session.dev,
+                    "detail": {
+                        **audit_context(session, client_ip(request)),
+                        "before": {"log_channel_id": current.log_channel_id},
+                        "changes": {"log_channel_id": log_channel_id},
+                    },
+                },
+            )
+        except ValueError as error:
+            return RedirectResponse(f"{back}?error={quote(str(error))}", status_code=302)
+        return RedirectResponse(f"{back}?saved=log_channel", status_code=302)
+
+    @app.post("/guilds/{guild_id}/tickets/{message_id}")
+    async def tickets_panel_save(
+        request: Request,
+        guild_id: int,
+        message_id: int,
+        session: Session = Depends(page_session),
+    ):
+        """チケットパネルのタイトル・説明文・サポートロールを Web から変更する。"""
+        form = await request.form()
+        payload = dict(form)
+        check_csrf(request, session, payload)
+        guild = await write_guild_access(session, guild_id)
+        database = db(request)
+        back = f"/guilds/{guild_id}/tickets"
+        if not role_validation.can_manage_tickets(guild, dev=session.dev):
+            return RedirectResponse(
+                f"{back}?error={quote('チケットパネルの編集には管理者（Administrator）または「チャンネルを管理」権限が必要です。')}",
+                status_code=302,
+            )
+        panel = await ticket_service.get_panel(database, message_id)
+        if panel is None or panel.guild_id != int(guild_id):
+            return RedirectResponse(
+                f"{back}?error={quote('チケットパネルが見つかりません（削除された可能性があります）。')}",
+                status_code=302,
+            )
+        try:
+            original_title = ticket_service.clean_title(panel.title)
+            original_description = ticket_service.clean_description(panel.description)
+            title = ticket_service.clean_title(str(form.get("title") or ""))
+            description = ticket_service.clean_description(str(form.get("description") or ""))
+            roles_submitted = form.get("roles_present") not in (None, "")
+            new_role_ids = _require_int_list(
+                [value for value in form.getlist("support_role_ids") if str(value).strip()],
+                field_name="サポートロール",
+            )
+        except ValueError as error:
+            return RedirectResponse(f"{back}?error={quote(str(error))}", status_code=302)
+        support_changed = roles_submitted and not role_validation.ids_equal(new_role_ids, panel.support_role_ids)
+        if support_changed:
+            problems, _warnings = ticket_service.support_role_problems_from_snapshot(
+                bot_bridge.find_guild(guild_id), new_role_ids
+            )
+            if problems:
+                return RedirectResponse(
+                    f"{back}?error={quote('サポートロールを変更できません: ' + ' / '.join(problems))}", status_code=302
+                )
+        title_value = None if title == original_title else title
+        description_value = None if description == original_description else description
+        if title_value is None and description_value is None and not support_changed:
+            return RedirectResponse(f"{back}?saved=unchanged", status_code=302)
+        try:
+            updated = await ticket_service.update_panel(
+                database,
+                panel.message_id,
+                guild_id=guild_id,
+                title=title_value,
+                description=description_value,
+                support_role_ids=new_role_ids if support_changed else None,
+                # 検証に使った一覧を渡し、書き込みまでの同時編集を検知する。
+                expect_support_role_ids=list(panel.support_role_ids),
+                audit={
+                    "actor": session.name,
+                    "action": "ticket.update",
+                    "actor_id": session.user_id,
+                    "dev": session.dev,
+                    "detail": {
+                        **audit_context(session, client_ip(request)),
+                        "message_id": panel.message_id,
+                        "channel_id": panel.channel_id,
+                        "before": {
+                            "title": panel.title,
+                            "description": panel.description,
+                            "support_role_ids": list(panel.support_role_ids),
+                        },
+                        "changes": {
+                            "title": title_value,
+                            "description": description_value,
+                            "support_role_ids": new_role_ids if support_changed else list(panel.support_role_ids),
+                        },
+                    },
+                },
+            )
+        except ValueError as error:
+            return RedirectResponse(f"{back}?error={quote(str(error))}", status_code=302)
+        if updated is None:
+            return RedirectResponse(
+                f"{back}?error={quote('チケットパネルが見つかりません（削除された可能性があります）。')}",
+                status_code=302,
+            )
+        return RedirectResponse(f"{back}?saved=panel", status_code=302)
 
     @app.get("/guilds/{guild_id}/analytics", response_class=HTMLResponse)
     async def analytics_page(

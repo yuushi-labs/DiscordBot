@@ -254,6 +254,7 @@ a.stat:hover { background: var(--accent-soft); text-decoration: none; }
 .alert { padding: 0.75rem 0.9rem; border-radius: 10px; margin: 0 0 1rem; font-size: 0.9rem; }
 .alert-ok { background: var(--alert-ok-bg); color: var(--alert-ok-ink); }
 .alert-warn { background: var(--alert-warn-bg); color: var(--alert-warn-ink); }
+.alert-info { background: var(--surface-2); color: var(--ink); }
 .alert-error { background: var(--alert-error-bg); color: var(--alert-error-ink); }
 
 .stack { display: flex; flex-direction: column; gap: 1rem; }

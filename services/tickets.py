@@ -14,6 +14,7 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from itertools import islice
 
+from services import dashboard
 from services.database import Database
 
 MAX_SUPPORT_ROLES = 10
@@ -226,6 +227,124 @@ def channel_name(username: str, number: int) -> str:
     return f"ticket-{number:04d}-{safe}"[:100]
 
 
+def describe_support_role(code: str, data: Mapping[str, object]) -> str:
+    """`evaluate_support_roles()` の判定 `(コード, 値)` を、利用者向けの日本語にする。
+
+    Bot（ロール選択・設置）と Web ダッシュボードで同じ文面を出すために、文面を
+    サービス層に 1 つだけ置く（Discord に依存しない）。
+    """
+    mention = str(data.get("mention") or "@everyone")
+    if code == "missing":
+        return f"`{data.get('id')}`: ロールが見つかりません（削除された可能性があります）。"
+    if code == "everyone":
+        return "`@everyone` はサポートロールに指定できません（チケットが全員に公開されます）。"
+    if code == "managed":
+        return (
+            f"{mention} は Bot・連携が管理するロール（managed）のため指定できません。"
+            "スタッフ用のロールを指定してください。"
+        )
+    if code == "blocked_permission":
+        return (
+            f"{mention} は全権限（`administrator`）を持つため指定できません。\n"
+            "管理者はもともと全チャンネルを閲覧できるので、スタッフ用のロールを指定してください。"
+        )
+    if code == "dangerous":
+        names = ", ".join(f"`{name}`" for name in data.get("permissions") or [])
+        return f"{mention} は強い権限（{names}）を持っています。チケットの閲覧はこのロールを持つ人だけに限られます。"
+    if code == "above_bot":
+        return (
+            f"{mention} は Bot（`{data.get('bot')}`）より上位のロールです。チケットの閲覧権限の付与には影響しません。"
+        )
+    if code == "above_actor":
+        return f"{mention} はあなたの最上位ロール（`{data.get('actor')}`）以上です。"
+    if code == "unreadable":
+        return f"`{data.get('id')}`: ロールの権限を確認できないため検証できません（Bot を再起動してください）。"
+    return mention
+
+
+def support_role_states_from_snapshot(
+    snapshot: Mapping[str, object] | None,
+    role_ids: list[int],
+) -> list[dict[str, object]] | None:
+    """`bot_bridge` のスナップショットから、`evaluate_support_roles()` 用のロール状態を作る。
+
+    スナップショットが無い・ロール一覧が無いなど判定できないときは `None`（呼び出し側で
+    fail-closed）。危険権限の名前は `services/role_validation.permission_names()` で作る。
+    """
+    from services import role_validation  # 循環 import を避けるため関数内で読む
+
+    if snapshot is None or not isinstance(snapshot.get("roles"), list):
+        return None
+    roles: dict[int, Mapping[str, object]] = {}
+    for role in snapshot.get("roles") or []:  # type: ignore[union-attr]
+        if not isinstance(role, Mapping):
+            continue
+        try:
+            roles[int(role.get("id"))] = role  # type: ignore[arg-type]
+        except (TypeError, ValueError):
+            continue
+    states: list[dict[str, object]] = []
+    for role_id in role_ids:
+        role = roles.get(int(role_id))
+        if role is None:
+            states.append({"id": int(role_id), "exists": False})
+            continue
+        permissions = role.get("permissions")
+        is_default = role.get("is_default")
+        managed = role.get("managed")
+        if not isinstance(permissions, int) or isinstance(permissions, bool) or permissions < 0:
+            # 壊れたスナップショットで「危険権限なし」と読み替えない。
+            states.append({"id": int(role_id), "exists": True, "unreadable": True})
+            continue
+        if not isinstance(is_default, bool) or not isinstance(managed, bool):
+            states.append({"id": int(role_id), "exists": True, "unreadable": True})
+            continue
+        states.append(
+            {
+                "id": int(role_id),
+                "exists": True,
+                "name": role.get("name") or str(role_id),
+                "mention": f"`{role.get('name') or role_id}`",
+                "is_default": is_default,
+                "managed": managed,
+                "permissions": role_validation.permission_names(permissions),
+            }
+        )
+    return states
+
+
+def support_role_problems_from_snapshot(
+    snapshot: Mapping[str, object] | None,
+    role_ids: list[int],
+    *,
+    bot_top_name: str | None = None,
+) -> tuple[list[str], list[str]]:
+    """Web ダッシュボード用のサポートロール検証（`(保存できない問題, 警告)`）。
+
+    Bot 側の `cogs/tickets.support_role_problems()` と同じ基準・同じ文面を使う。
+    実行者自身のロール階層は OAuth のギルド一覧からは分からないため、`above_actor` は見ない。
+    """
+    if len(role_ids) > MAX_SUPPORT_ROLES:
+        return [f"サポートロールは {MAX_SUPPORT_ROLES} 個までです。"], []
+    states = support_role_states_from_snapshot(snapshot, role_ids)
+    if states is None:
+        return (
+            ["Bot がこのサーバーに参加していないため、サポートロールを検証できません。"],
+            [],
+        )
+    unreadable = [state for state in states if state.get("unreadable")]
+    readable = [state for state in states if not state.get("unreadable")]
+    top = snapshot.get("bot_top_role_position") if snapshot is not None else None
+    problems, warnings = evaluate_support_roles(
+        readable,
+        bot_top_position=int(top) if isinstance(top, int) and not isinstance(top, bool) else None,
+        bot_top_name=bot_top_name,
+    )
+    messages = [describe_support_role(code, data) for code, data in problems]
+    messages.extend(describe_support_role("unreadable", state) for state in unreadable)
+    return messages, [describe_support_role(code, data) for code, data in warnings]
+
+
 async def create_panel(
     db: Database,
     *,
@@ -313,6 +432,7 @@ async def update_panel(
     description: str | None = None,
     support_role_ids: list[int] | None = None,
     expect_support_role_ids: list[int] | None = None,
+    audit: dict[str, object] | None = None,
 ) -> TicketPanel | None:
     """パネルのタイトル・説明文・サポートロールを編集する（渡した項目だけ変える）。
 
@@ -320,6 +440,7 @@ async def update_panel(
     `expect_support_role_ids` は**ロールを変えるときも**渡せる（検証に使った一覧＝読み取った
     時点の値）。トランザクション内の最新値と違っていたら（他の人が同時に変えた）、
     最後の書き込みで黙って上書きせず `ValueError` にする。
+    `audit` を渡すと、同じトランザクションで監査ログ（`dashboard_audit_logs`）に 1 件残す。
     """
     async with db.transaction() as conn:
         panel = await get_panel(db, message_id)
@@ -347,6 +468,16 @@ async def update_panel(
                 panel.guild_id,
             ),
         )
+        if audit is not None:
+            await dashboard.record_with_conn(
+                conn,
+                guild_id=int(guild_id),
+                actor=str(audit.get("actor") or "unknown"),
+                action=str(audit.get("action") or "ticket.update"),
+                detail=dict(audit.get("detail") or {}),  # type: ignore[arg-type]
+                actor_id=audit.get("actor_id"),  # type: ignore[arg-type]
+                dev=bool(audit.get("dev")),
+            )
     return panel
 
 
