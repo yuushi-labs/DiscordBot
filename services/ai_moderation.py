@@ -1039,6 +1039,10 @@ class AiModerator:
             # （待っている間に停止した場合、ここで送らない）。
             if not self._breaker.allow_call():
                 return AiOutcome(status="circuit_open", reason="circuit_open")
+            # 半開状態で試験の権利を取った場合は、成功・失敗のどちらかで記録するか必ず返上する。
+            # 送信中・精算中のキャンセル（`CancelledError` は `Exception` では捕まえられない）で
+            # 取りっぱなしにすると、再起動までブレーカーが半開のまま塞がってしまう。
+            breaker_recorded = False
             try:
                 reservation = await reserve(
                     self.db,
@@ -1048,35 +1052,36 @@ class AiModerator:
                     now=moment,
                     guild_id=guild_id,
                 )
-            except Exception:
-                # 半開状態で試験の権利を取ったままにしない（DB 復旧後に再開できる）。
-                self._breaker.release_probe()
-                raise
-            if reservation is None:
-                self._breaker.release_probe()
-                return AiOutcome(status="budget_exhausted", reason="budget")
+                if reservation is None:
+                    return AiOutcome(status="budget_exhausted", reason="budget")
 
-            payload = build_payload(normalized, self.config)
-            started = time.monotonic()
-            try:
-                raw = await asyncio.wait_for(self.client.send(payload), timeout=self.config.timeout_seconds)
-                judgment = parse_answer(raw, model=self.config.model)
-            except (JevError, TimeoutError):
-                # 課金済みの可能性があるため、見積もり額で安全側に確定計上する。
-                # 精算の失敗でブレーカーの記録を失わないよう、先に失敗を数える。
-                self._breaker.record_failure()
-                await self._safe_settle(reservation, actual_tokens=None, now=moment)
-                logger.info("Jev API の判定に失敗したため、ローカル判定のみで続行します guild=%s", guild_id)
-                return AiOutcome(status="error", reason="api_error")
-            except Exception:
-                self._breaker.record_failure()
-                await self._safe_settle(reservation, actual_tokens=None, now=moment)
-                logger.warning("Jev API の判定で想定外のエラーが発生しました guild=%s", guild_id)
-                return AiOutcome(status="error", reason="api_error")
+                payload = build_payload(normalized, self.config)
+                started = time.monotonic()
+                try:
+                    raw = await asyncio.wait_for(self.client.send(payload), timeout=self.config.timeout_seconds)
+                    judgment = parse_answer(raw, model=self.config.model)
+                except (JevError, TimeoutError):
+                    # 課金済みの可能性があるため、見積もり額で安全側に確定計上する。
+                    # 精算の失敗でブレーカーの記録を失わないよう、先に失敗を数える。
+                    self._breaker.record_failure()
+                    breaker_recorded = True
+                    await self._safe_settle(reservation, actual_tokens=None, now=moment)
+                    logger.info("Jev API の判定に失敗したため、ローカル判定のみで続行します guild=%s", guild_id)
+                    return AiOutcome(status="error", reason="api_error")
+                except Exception:
+                    self._breaker.record_failure()
+                    breaker_recorded = True
+                    await self._safe_settle(reservation, actual_tokens=None, now=moment)
+                    logger.warning("Jev API の判定で想定外のエラーが発生しました guild=%s", guild_id)
+                    return AiOutcome(status="error", reason="api_error")
 
-            actual_tokens = judgment.input_tokens if judgment.input_tokens > 0 else None
-            await self._safe_settle(reservation, actual_tokens=actual_tokens, now=moment)
-            self._breaker.record_success()
+                actual_tokens = judgment.input_tokens if judgment.input_tokens > 0 else None
+                await self._safe_settle(reservation, actual_tokens=actual_tokens, now=moment)
+                self._breaker.record_success()
+                breaker_recorded = True
+            finally:
+                if not breaker_recorded:
+                    self._breaker.release_probe()
         finally:
             self._semaphore.release()
         latency_ms = int((time.monotonic() - started) * 1000)

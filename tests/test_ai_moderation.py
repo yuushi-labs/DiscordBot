@@ -514,6 +514,20 @@ async def test_probe_is_released_when_reservation_fails(db, monkeypatch):
     assert breaker.allow_call() is True
 
 
+async def test_probe_is_released_when_send_is_cancelled(db):
+    """送信中のキャンセルでも試験の権利を返上する（永久に半開で塞がない）。"""
+    api = FakeApi(error=asyncio.CancelledError())
+    judge = moderator(db, api)
+    settings = GuildSettings(guild_id=1, ai_moderation_enabled=True)
+    breaker = judge._breaker
+    breaker._opened_at = time.monotonic() - 1000
+    breaker._failures = 1
+    with pytest.raises(asyncio.CancelledError):
+        await judge.evaluate(1, settings, "送信中にキャンセルされる文章です")
+    assert breaker._probe_in_flight is False
+    assert breaker.allow_call() is True
+
+
 async def test_invalid_response_is_not_used_for_punishment(db):
     api = FakeApi(answer(score=99, category="harassment"))
     judge = moderator(db, api)
