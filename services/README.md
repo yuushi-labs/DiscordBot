@@ -556,8 +556,8 @@
 | 関数 | 説明 |
 | --- | --- |
 | `await get_settings(db, guild_id)` | 設定取得（未保存は既定値） |
-| `await toggle_enabled(db, guild_id)` | ON/OFF を保存時点の値から 1 回だけ反転して保存（同時操作でも失わない）。戻り値は `WelcomeSettings` |
-| `await update_settings(db, guild_id, *, audit, expect_auto_role_ids=None, expect_enabled=None, **fields)` | 部分更新（未知キー・長すぎる文・範囲外のロール ID は `ValueError`）。`auto_role_ids` が管理者/除外/隔離ロールと重なる場合も `ValueError`。`expect_auto_role_ids` / `expect_enabled` を渡すと、書き込みトランザクション内で読み直した値と一致するときだけ保存する（認可に使った状態が同時操作で変わっていたら `ValueError`。ロール ID は順序を無視して集合で比較） |
+| `await toggle_enabled(db, guild_id, *, allow_role_resume=True)` | ON/OFF を保存時点の値から 1 回だけ反転して保存（同時操作でも失わない）。戻り値は **`(updated_settings, was_enabled)`**（commit 後に読み直さず、トランザクション内の値から作る）。`allow_role_resume=False` で OFF→ON になる場合に自動付与ロールが残っていれば `ValueError`（呼び出し側が読んでから反転するまでの間に OFF になっても、ロール付与を再開できない）。`approved_auto_role_ids` を渡すと、その範囲のロールだけを確認済みとして扱い、確認後にロールが追加・差し替えられていたら `ValueError` |
+| `await update_settings(db, guild_id, *, audit, expect_auto_role_ids=None, expect_enabled=None, changes=None, **fields)` | 部分更新（未知キー・長すぎる文・範囲外のロール ID は `ValueError`）。`changes` を渡すと、**書き込みトランザクション内で確定した差分** `{キー: (変更前, 変更後)}` を埋める（正規化・同時更新後の値で判定）。`auto_role_ids` が管理者/除外/隔離ロールと重なる場合も `ValueError`。`expect_auto_role_ids` / `expect_enabled` を渡すと、書き込みトランザクション内で読み直した値と一致するときだけ保存する（認可に使った状態が同時操作で変わっていたら `ValueError`。ロール ID は順序を無視して集合で比較） |
 | `render(template, *, user, mention, server, count)` | プレースホルダー置換（未知の `{}` は残す） |
 | `validate_message` / `normalize_auto_roles` | 入力検証 |
 

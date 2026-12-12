@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import json
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -178,17 +179,43 @@ def render(template: str, *, user: str, mention: str, server: str, count: int) -
     return text[:MAX_MESSAGE]
 
 
-async def toggle_enabled(db: Database, guild_id: int) -> WelcomeSettings:
+async def toggle_enabled(
+    db: Database,
+    guild_id: int,
+    *,
+    allow_role_resume: bool = True,
+    approved_auto_role_ids: list[int] | None = None,
+) -> tuple[WelcomeSettings, bool]:
     """ウェルカム通知の ON/OFF を、保存時点の値を 1 回だけ反転して保存する。
 
     Cog 側で読んでから反転すると、同時操作で片方の変更が失われるため、
     読み取りと保存を 1 つのトランザクションで行う。
+    戻り値は（保存した設定, 変更前の ON/OFF）。保存後の設定はトランザクション内で
+    読み取った行から組み立てる（commit 後に読み直すと、別の操作が挟まった後の値を
+    「自分の変更」として応答・監査記録に使ってしまうため）。
+
+    `allow_role_resume=False` のときは、**書き込みトランザクション内の最新状態**で
+    OFF→ON になる場合に自動付与ロールが残っていれば `ValueError` にする（呼び出し側が
+    OFF を読んでから反転するまでの間に別の操作で OFF になっても、ロール付与を再開できない）。
+    `approved_auto_role_ids` を渡すと、その範囲のロールだけを確認済みとして扱う
+    （確認後に別の操作でロールが追加・差し替えられていたら `ValueError`）。
     """
     async with db.transaction() as conn:
         cursor = await conn.execute("SELECT * FROM welcome_settings WHERE guild_id = ?", (int(guild_id),))
         row = await cursor.fetchone()
         await cursor.close()
         current = _row(row) if row is not None else WelcomeSettings(guild_id=int(guild_id))
+        if not current.enabled and current.auto_role_ids:
+            # 呼び出し側が「このロールなら再開してよい」と確認した範囲だけを信じる。
+            # 確認した後に別の操作でロールが追加・差し替えられていたら、再開しない。
+            approved = allow_role_resume and (
+                approved_auto_role_ids is None or set(current.auto_role_ids) <= set(approved_auto_role_ids)
+            )
+            if not approved:
+                raise ValueError(
+                    "自動付与ロールが設定されています。有効にするには「ロールの管理」権限と、"
+                    "対象ロールより上のロールが必要です。"
+                )
         now = _now()
         await conn.execute(
             """
@@ -212,7 +239,8 @@ async def toggle_enabled(db: Database, guild_id: int) -> WelcomeSettings:
                 now,
             ),
         )
-    return await get_settings(db, guild_id)
+    updated = dataclasses.replace(current, enabled=not current.enabled, updated_at=now)
+    return updated, current.enabled
 
 
 async def get_settings(db: Database, guild_id: int) -> WelcomeSettings:
@@ -231,10 +259,14 @@ async def update_settings(
     audit: dict[str, object] | None = None,
     expect_auto_role_ids: list[int] | None = None,
     expect_enabled: bool | None = None,
+    changes: dict[str, tuple[object, object]] | None = None,
     **fields: object,
 ) -> WelcomeSettings:
     """ウェルカム設定を更新する。
 
+    `changes` を渡すと、**書き込みトランザクション内で**実際に変わった項目
+    （`{キー: (変更前, 変更後)}`）を埋める（画面が保存前に読んだ値と比べるのではなく、
+    正規化・同時更新後の確定した差分を監査記録に使うため）。
     `expect_auto_role_ids` / `expect_enabled` を渡すと、書き込みトランザクションの中で
     読み直した自動付与ロール・有効状態がその値と一致するときだけ保存する
     （**このリクエストの認可に使った状態**から変わっていたら `ValueError`）。
@@ -286,6 +318,11 @@ async def update_settings(
                 values[key] = clean_embed_title(value)
             elif key == "embed_color":
                 values[key] = parse_color(value)  # type: ignore[arg-type]
+        if changes is not None:
+            for key, value in values.items():
+                before = getattr(current, key)
+                if before != value:
+                    changes[key] = (before, value)
         now = _now()
         await conn.execute(
             """

@@ -24,6 +24,7 @@ from cogs.ui import (
     role_hierarchy_problem,
     role_is_dangerous,
     success_embed,
+    welcome_resume_problem,
 )
 from services import welcome as welcome_service
 from services.guild_settings import get_settings as get_guild_settings
@@ -226,18 +227,40 @@ class WelcomeView(discord.ui.View):
             return
         if interaction.guild is None:
             return
-        updated = await welcome_service.toggle_enabled(
-            interaction.client.db,
-            interaction.guild.id,  # type: ignore[attr-defined]
+        db = interaction.client.db  # type: ignore[attr-defined]
+        current = await welcome_service.get_settings(db, interaction.guild.id)
+        # OFF のあいだも自動付与ロールの設定は残る。ON に戻すと参加者へロールを配るため、
+        # ロールを管理できる人（かつ対象ロールより上位の人）だけが再開できる。
+        problem = (
+            welcome_resume_problem(interaction.guild, current.auto_role_ids, interaction.user)
+            if not current.enabled and current.auto_role_ids
+            else None
         )
+        if problem:
+            await interaction.response.send_message(embed=error_embed("有効にできません", problem), ephemeral=True)
+            return
+        approved = list(current.auto_role_ids) if not current.enabled and current.auto_role_ids else []
+        try:
+            # 反転する瞬間の状態でもう一度確認する（読んでから反転するまでの変化で抜けない）。
+            updated, _was_enabled = await welcome_service.toggle_enabled(
+                db,
+                interaction.guild.id,
+                allow_role_resume=problem is None,
+                approved_auto_role_ids=approved,
+            )
+        except ValueError as error:
+            # まだ最初の応答をしていないので、`followup` ではなく `response` で返す。
+            await interaction.response.send_message(embed=error_embed("有効にできません", str(error)), ephemeral=True)
+            return
         await interaction.response.edit_message(embed=settings_embed(updated, interaction.guild))
-        await interaction.followup.send(
-            embed=success_embed(
-                "設定を変更しました",
-                "ウェルカムを有効にしました。" if updated.enabled else "ウェルカムを無効にしました。",
-            ),
-            ephemeral=True,
-        )
+        body = "ウェルカムを有効にしました。" if updated.enabled else "ウェルカムを無効にしました。"
+        if updated.auto_role_ids:
+            body += (
+                "\n自動付与ロールが設定されているため、参加時のロール付与も再開します。"
+                if updated.enabled
+                else "\n自動付与ロールが設定されているため、その付与も停止します。"
+            )
+        await interaction.followup.send(embed=success_embed("設定を変更しました", body), ephemeral=True)
 
 
 class Welcome(commands.Cog):

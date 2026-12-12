@@ -34,7 +34,9 @@ from cogs.ui import (
     error_embed,
     field,
     info_embed,
+    parse_toggle_state,
     success_embed,
+    toggle_state_choices,
     warning_embed,
 )
 from services import logging as audit_service
@@ -1297,48 +1299,55 @@ class Sticky(commands.Cog):
         await self._defer(ctx)
         await self._show_status(ctx)
 
-    @sticky_group.command(
-        name="enable", description="スティッキー機能を ON にします（登録済みの固定メッセージを貼り直します）。"
-    )
-    @commands.guild_only()
-    @commands.has_guild_permissions(administrator=True)
-    async def enable_command(self, ctx: commands.Context) -> None:
-        await self._defer(ctx)
+    async def _apply_enabled(self, ctx: commands.Context, *, enabled: bool | None) -> None:
+        """スティッキー機能の ON/OFF を確定する（`toggle` と互換コマンドの共通処理）。
+
+        `enabled=None` は現在の逆へ反転で、反転先はギルド単位のロックの中で最新の設定から
+        決める（同時操作で片方の変更が失われるため）。
+        ON では登録済みの固定メッセージを貼り直し、OFF では進行中の貼り直しを待って
+        予約を取り消す（従来の `enable` / `disable` と同じ手順）。
+        応答には「変更前 → 変更後」を必ず出す。
+        """
         if ctx.guild is None:
             return
-        # 設定の保存と予約を同じギルドのロックで直列化する（同時の disable が新品の予約を
+        # 設定の保存と予約を同じギルドのロックで直列化する（同時の OFF が新品の予約を
         # 取り消さないように）。
         async with self._config_lock(ctx.guild.id):
-            if await self._save(ctx, enabled=True) is None:
+            current = await sticky_service.get_config(self.bot.db, ctx.guild.id)
+            if enabled is None:
+                enabled = not current.enabled
+            if current.enabled == enabled:
+                await self._reply(
+                    ctx,
+                    info_embed(
+                        "変更はありません",
+                        f"スティッキー機能は **{'ON' if enabled else 'OFF'}** のままです。"
+                        "状態を反転させるには `state` を省略して `/sticky toggle` を実行してください。",
+                    ),
+                )
                 return
-            # ON にする前に、消えたチャンネルの登録を片付ける（上限を無駄に使わない）。
-            await self._prune_guild_missing_channels(ctx.guild)
-            scheduled = await self._schedule_guild_stickies(ctx.guild, force=True)
-            note = (
-                f"{scheduled} 件のチャンネルに貼り直します。"
-                if scheduled
-                else "登録済みのチャンネルがありません。`/sticky set` で登録してください。"
-            )
-            await self._reply(
-                ctx,
-                success_embed("📌 スティッキー機能を ON にしました", note)
-                if scheduled
-                else warning_embed("📌 スティッキー機能を ON にしました", note),
-            )
-
-    @sticky_group.command(name="disable", description="スティッキー機能を OFF にします（貼り直しを停止します）。")
-    @commands.guild_only()
-    @commands.has_guild_permissions(administrator=True)
-    async def disable_command(self, ctx: commands.Context) -> None:
-        await self._defer(ctx)
-        if ctx.guild is None:
-            return
-        # OFF の保存・進行中の貼り直しの待機・予約の取消を、ギルド単位で直列化する。
-        # （待っている間に別の管理者が ON にした予約を、古い OFF の処理が消さないように）
-        async with self._config_lock(ctx.guild.id):
-            if await self._save(ctx, enabled=False) is None:
+            note = sticky_service.describe_change("enabled", {"old": current.enabled, "new": enabled})
+            if await self._save(ctx, enabled=enabled) is None:
                 return
-            # すでに始まっている貼り直し（削除→送信）が終わるまで待ってから「停止しました」と返す。
+            if enabled:
+                # ON にする前に、消えたチャンネルの登録を片付ける（上限を無駄に使わない）。
+                await self._prune_guild_missing_channels(ctx.guild)
+                scheduled = await self._schedule_guild_stickies(ctx.guild, force=True)
+                detail = (
+                    f"{scheduled} 件のチャンネルに貼り直します。"
+                    if scheduled
+                    else "登録済みのチャンネルがありません。`/sticky set` で登録してください。"
+                )
+                body = f"{note}\n{detail}"
+                await self._reply(
+                    ctx,
+                    success_embed("📌 スティッキー機能を ON にしました", body)
+                    if scheduled
+                    else warning_embed("📌 スティッキー機能を ON にしました", body),
+                )
+                return
+            # OFF の保存・進行中の貼り直しの待機・予約の取消を、ギルド単位で直列化する。
+            # （待っている間に別の管理者が ON にした予約を、古い OFF の処理が消さないように）
             await self._wait_guild_posts(ctx.guild.id)
             latest = await sticky_service.get_config(self.bot.db, ctx.guild.id)
             if latest.enabled:
@@ -1348,7 +1357,7 @@ class Sticky(commands.Cog):
                     warning_embed(
                         "⚠️ 設定が ON に戻っています",
                         "OFF にしたあと、待っている間に別の管理者が ON に戻しました。現在は ON です。"
-                        "OFF にする場合は、もう一度 `/sticky disable` を実行してください。",
+                        "OFF にする場合は、もう一度 `/sticky toggle state:off` を実行してください。",
                     ),
                 )
                 return
@@ -1358,10 +1367,52 @@ class Sticky(commands.Cog):
                 ctx,
                 success_embed(
                     "📌 スティッキー機能を OFF にしました",
+                    f"{note}\n"
                     f"貼り直しを停止しました（保留中の予約 {canceled} 件を取り消しました）。"
                     "すでに貼ってあるメッセージはそのまま残しています。",
                 ),
             )
+
+    @sticky_group.command(
+        name="toggle",
+        description="スティッキー機能の ON/OFF を切り替えます（state を省略すると現在の逆へ切り替えます）。",
+    )
+    @app_commands.describe(state="on で ON、off で OFF（省略すると現在と逆）")
+    @app_commands.choices(state=toggle_state_choices())
+    @commands.guild_only()
+    @commands.has_guild_permissions(administrator=True)
+    async def toggle_command(self, ctx: commands.Context, state: str | None = None) -> None:
+        await self._defer(ctx)
+        if ctx.guild is None:
+            return
+        try:
+            target = parse_toggle_state(state)
+        except ValueError as exc:
+            await self._reply(ctx, error_embed("切り替えできません", str(exc)))
+            return
+        await self._apply_enabled(ctx, enabled=target)
+
+    @sticky_group.command(
+        name="enable",
+        description="スティッキー機能を ON にします（互換用。スラッシュは /sticky toggle state:on）。",
+        with_app_command=False,
+    )
+    @commands.guild_only()
+    @commands.has_guild_permissions(administrator=True)
+    async def enable_command(self, ctx: commands.Context) -> None:
+        await self._defer(ctx)
+        await self._apply_enabled(ctx, enabled=True)
+
+    @sticky_group.command(
+        name="disable",
+        description="スティッキー機能を OFF にします（互換用。スラッシュは /sticky toggle state:off）。",
+        with_app_command=False,
+    )
+    @commands.guild_only()
+    @commands.has_guild_permissions(administrator=True)
+    async def disable_command(self, ctx: commands.Context) -> None:
+        await self._defer(ctx)
+        await self._apply_enabled(ctx, enabled=False)
 
     @sticky_group.command(name="set", description="チャンネルに固定メッセージを登録・更新します。")
     @app_commands.describe(
@@ -1424,7 +1475,7 @@ class Sticky(commands.Cog):
             # 本文は非公開チャンネルのこともあるため、実行者にだけ見せる返信に載せる。
             body += f"\n本文: {_safe_text(_preview(sticky.content))}"
         if not enabled:
-            body += "\n\n機能が OFF のままなので、貼り直すには `/sticky enable` を実行してください。"
+            body += "\n\n機能が OFF のままなので、貼り直すには `/sticky toggle state:on` を実行してください。"
         title = "📌 スティッキーを登録しました" if created else "📌 スティッキーを更新しました"
         if not changed:
             # 予約していない（OFF）のに「貼り直します」と案内しない。
