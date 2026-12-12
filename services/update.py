@@ -28,7 +28,8 @@ ENV_FILENAME = ".env"
 ENV_EXAMPLE_FILENAME = ".env.example"
 
 # `KEY=` / `export KEY=` のキー部分だけを見る（値の中身は解釈しない）。
-_ENV_ASSIGN_RE = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)\s*=")
+# python-dotenv と同じく、英数字・`_`・`.`・`-` を使ったキーを認める（既存キーの誤検知を防ぐ）。
+_ENV_ASSIGN_RE = re.compile(r"^([A-Za-z0-9_.-]+)\s*=")
 _ENV_EXPORT_RE = re.compile(r"^export\s+")
 
 # `/update` の同時実行で git pull / pip が競合しないよう、プロセス内で直列化する。
@@ -327,6 +328,9 @@ def _parse_env_entries(text: str) -> list[_EnvEntry]:
     comments: list[str] = []
     open_quote: str | None = None
     pending_blank = False
+    if text.startswith("\ufeff"):
+        # BOM 付きでも先頭のキーを取りこぼさない（判定だけに使い、書き戻しには使わない）。
+        text = text[1:]
     for raw_line in text.splitlines():
         line = raw_line.rstrip()
         stripped = line.strip()
@@ -376,10 +380,10 @@ def _replace_file_atomically(path: Path, content: str) -> None:
             handle.flush()
             os.fsync(handle.fileno())
         os.replace(temporary, path)
-    except BaseException:
+    finally:
+        # 失敗時（と置換前）に一時ファイルを残さない。成功時はすでに消えている。
         with suppress(OSError):
             os.unlink(temporary)
-        raise
 
 
 def sync_env_from_example(

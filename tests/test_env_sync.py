@@ -147,6 +147,15 @@ def test_present_keys_with_equals_in_value_are_not_duplicated(tmp_path: Path):
     assert result.added_keys == []
 
 
+def test_keys_with_dots_and_hyphens_are_recognised(tmp_path: Path):
+    _env(tmp_path, "DISCORD_TOKEN=x\nMY-KEY=1\nMY.KEY=2\nA1=3\n")
+    _example(tmp_path, "MY-KEY=other\nMY.KEY=other\nA1=other\n")
+
+    result = sync_env_from_example(tmp_path)
+
+    assert result.added_keys == []
+
+
 def test_export_and_spaced_assignment_are_recognised(tmp_path: Path):
     _env(tmp_path, "export EXPORTED=1\nSPACED_KEY = value\n")
     _example(tmp_path, "export EXPORTED=2\nSPACED_KEY = other\nNEW_EXPORTED=3\n")
@@ -156,6 +165,15 @@ def test_export_and_spaced_assignment_are_recognised(tmp_path: Path):
     assert result.added_keys == ["NEW_EXPORTED"]
     added = (tmp_path / ".env").read_text(encoding="utf-8").splitlines()[-1]
     assert added == "NEW_EXPORTED=3"  # `export` は付け直さない
+
+
+def test_example_with_bom_keeps_first_key_detectable(tmp_path: Path):
+    _env(tmp_path, "DISCORD_TOKEN=x\n")
+    _example(tmp_path, "\ufeffNEW_KEY=on\n")
+
+    result = sync_env_from_example(tmp_path)
+
+    assert result.added_keys == ["NEW_KEY"]
 
 
 def test_comment_lines_are_not_keys(tmp_path: Path):

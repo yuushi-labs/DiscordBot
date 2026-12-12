@@ -35,7 +35,7 @@ def _extension_error_hint(error: commands.ExtensionError) -> str:
     return "Cog の読み込み中にエラーが発生しました。詳しくは Bot のログを確認してください。"
 
 
-def _env_sync_field(embed: discord.Embed, result: update_service.EnvSyncResult) -> None:
+def _env_sync_field(embed: discord.Embed, result: update_service.EnvSyncResult, *, note: str = "") -> None:
     """`.env` の自動補完の結果を、追加したキー名だけで 1 フィールドにする（値は絶対に出さない）。"""
     if not result.ok:
         field(
@@ -50,12 +50,10 @@ def _env_sync_field(embed: discord.Embed, result: update_service.EnvSyncResult) 
     keys = [f"`{name}`" for name in result.added_keys[:20]]
     if len(result.added_keys) > 20:
         keys.append(f"ほか {len(result.added_keys) - 20} 項目")
-    field(
-        embed,
-        "追加した .env 項目",
-        "既存の値は変更せず、不足していた項目だけを追加しました。\n" + "\n".join(keys),
-        inline=False,
-    )
+    body = "既存の値は変更せず、不足していた項目だけを追加しました。\n" + "\n".join(keys)
+    if note:
+        body += f"\n{note}"
+    field(embed, "追加した .env 項目", body, inline=False)
 
 
 class Owner(commands.Cog):
@@ -188,7 +186,7 @@ class Owner(commands.Cog):
         env_sync = await asyncio.to_thread(update_service.sync_env_from_example)
         if result.already_latest:
             embed = info_embed("すでに最新です", "`git pull --ff-only` で変更はありませんでした。")
-            _env_sync_field(embed, env_sync)
+            _env_sync_field(embed, env_sync, note="追加した項目は次回の起動から有効になります。")
             await ctx.send(embed=embed)
             return
 
@@ -199,7 +197,7 @@ class Owner(commands.Cog):
             if len(result.changed_files) > 20:
                 files.append(f"ほか {len(result.changed_files) - 20} ファイル")
             field(embed, "変更されたファイル", "\n".join(files), inline=False)
-        _env_sync_field(embed, env_sync)
+        _env_sync_field(embed, env_sync, note="追加した項目は再起動後に有効になります。")
         if result.requirements_changed:
             install = await update_service.install_requirements()
             field(embed, "依存パッケージ", install.summary, inline=False)

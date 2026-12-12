@@ -273,7 +273,9 @@ async def test_update_already_latest_still_completes_env(monkeypatch):
 
     assert calls == ["sync"]
     embed = ctx.send.await_args.kwargs["embed"]
-    assert any("NEW_SETTING" in (field.value or "") for field in embed.fields)
+    env_field = next(field for field in embed.fields if "追加した .env 項目" in field.name)
+    assert "NEW_SETTING" in env_field.value
+    assert "次回の起動から有効" in env_field.value
     restart.assert_not_awaited()
 
 
