@@ -31,6 +31,7 @@ from discord.ext import commands
 from cogs.ui import _clip, error_embed, field, info_embed, success_embed, warning_embed
 from services import logging as audit_service
 from services import starboard as starboard_service
+from services.timeutil import parse_datetime
 
 if TYPE_CHECKING:
     from main import DiscordBot
@@ -43,6 +44,10 @@ EMBED_COLOR = discord.Color.gold()
 RECONCILE_USER_LIMIT = 200
 # 再起動後に「送ったが記録できなかった」転載を探すときに遡る、転載先のメッセージ数。
 RECONCILE_HISTORY_LIMIT = 100
+# 転載先の履歴から既存の転載を探した結果。
+HISTORY_FOUND = "found"
+HISTORY_ABSENT = "absent"
+HISTORY_UNKNOWN = "unknown"
 # `/starboard list` に並べる件数（Embed のフィールド上限 25 に収める）。
 LIST_ALLOWED_LIMIT = 10
 LIST_ENTRY_LIMIT = 10
@@ -232,6 +237,12 @@ class Starboard(commands.Cog):
         # 追加・取り消し・クリアをメッセージ単位で直列化する（届いた順に処理し、
         # 取得待ちの間に別のイベントが割り込んで票が復活するのを防ぐ）。
         async with self._message_lock(guild.id, payload.message_id):
+            # ロックを待つ間に OFF・許可解除・転載先の変更がありうる。記録の前にもう一度確かめる。
+            latest = await starboard_service.get_config(self.bot.db, guild.id)
+            if not latest.active or latest.board_channel_id == payload.channel_id:
+                return
+            if not await starboard_service.is_allowed(self.bot.db, guild.id, payload.channel_id):
+                return
             reactor = await self._resolve_reactor(guild, payload.user_id)
             if reactor is None:
                 return
@@ -280,6 +291,11 @@ class Starboard(commands.Cog):
         if not starboard_service.matches_emoji(config.emoji, emoji):
             return
         async with self._message_lock(guild.id, payload.message_id):
+            latest = await starboard_service.get_config(self.bot.db, guild.id)
+            if not latest.active:
+                return
+            if not await starboard_service.is_allowed(self.bot.db, guild.id, payload.channel_id):
+                return
             removed = await starboard_service.remove_star(
                 self.bot.db, guild.id, payload.message_id, payload.user_id, emoji
             )
@@ -298,6 +314,11 @@ class Starboard(commands.Cog):
         if emoji is not None and not starboard_service.matches_emoji(config.emoji, emoji):
             return
         async with self._message_lock(guild.id, payload.message_id):
+            latest = await starboard_service.get_config(self.bot.db, guild.id)
+            if not latest.active:
+                return
+            if not await starboard_service.is_allowed(self.bot.db, guild.id, payload.channel_id):
+                return
             await starboard_service.clear_stars(
                 self.bot.db,
                 guild.id,
@@ -416,6 +437,9 @@ class Starboard(commands.Cog):
     ) -> None:
         """転載する。確保したあとにもう一度、設定・許可・チャンネルの安全性を確かめてから送る。"""
         previous = await starboard_service.get_entry(self.bot.db, guild.id, message.id)
+        # 前回の送信結果が分からない行（送信中）を引き継いでいるなら、消さずに残す
+        # （消すと、次のリアクションで二重に転載してしまう）。
+        recovering = previous is not None and not previous.posted
         token = await starboard_service.claim_post(
             self.bot.db,
             guild.id,
@@ -426,20 +450,30 @@ class Starboard(commands.Cog):
         )
         if token is None:
             return
+
+        async def abort(reason: str) -> None:
+            logger.info("スターボードの転載を見送りました guild=%s message=%s: %s", guild.id, message.id, reason)
+            if recovering:
+                # 前回の送信結果を確かめられていない行は、確保を残して次の機会に引き継ぐ。
+                logger.warning(
+                    "スターボードの転載結果が未確定のため、確保を残します guild=%s message=%s", guild.id, message.id
+                )
+                return
+            await starboard_service.release_claim(self.bot.db, guild.id, message.id, token=token)
+
         # 確保のあと（DB の書き込みを待つ間）に、転載先・許可・公開状態・投票ルールが
         # 変わっている可能性がある。送る直前に読み直し、1 つでも崩れていたら送らない。
         latest = await starboard_service.get_config(self.bot.db, guild.id)
         reason = await self._publish_problem(guild, channel, latest, config)
         if reason is not None:
-            logger.info("スターボードの転載を見送りました guild=%s message=%s: %s", guild.id, message.id, reason)
-            await starboard_service.release_claim(self.bot.db, guild.id, message.id, token=token)
+            await abort(reason)
             return
         board = guild.get_channel(latest.board_channel_id)
-        if previous is not None and not previous.posted:
+        if recovering:
             # 前回の送信が「送ったが記録できなかった」可能性がある。転載先に同じ元メッセージの
             # 投稿が既にあれば、それを引き継ぐ（再起動で二重に転載しない）。
-            existing = await self._find_existing_post(board, message)
-            if existing is not None:
+            state, existing = await self._find_existing_post(board, message, attempt_at=previous.updated_at)
+            if state == HISTORY_FOUND and existing is not None:
                 await starboard_service.complete_post(
                     self.bot.db,
                     guild.id,
@@ -456,6 +490,20 @@ class Starboard(commands.Cog):
                     existing.id,
                 )
                 return
+            if state == HISTORY_UNKNOWN:
+                # 履歴を確かめられないまま送ると二重になりうる。送らずに確保を残す。
+                logger.warning(
+                    "スターボードの転載先の履歴を確かめられないため、転載しませんでした guild=%s message=%s",
+                    guild.id,
+                    message.id,
+                )
+                return
+        # 履歴の取得を待つ間にも状態が変わりうる。送る直前にもう一度確かめる。
+        latest = await starboard_service.get_config(self.bot.db, guild.id)
+        reason = await self._publish_problem(guild, channel, latest, config)
+        if reason is not None:
+            await abort(reason)
+            return
         embed = self._post_embed(message, channel, star_count=star_count, emoji=config.emoji)
         try:
             posted = await board.send(embed=embed, allowed_mentions=discord.AllowedMentions.none())
@@ -466,7 +514,7 @@ class Starboard(commands.Cog):
                 board.id,
                 message.id,
             )
-            await starboard_service.release_claim(self.bot.db, guild.id, message.id, token=token)
+            await abort("送信に失敗しました")
             return
         recorded = await starboard_service.complete_post(
             self.bot.db,
@@ -525,26 +573,41 @@ class Starboard(commands.Cog):
             return problem
         return self._board_problem(guild.get_channel(latest.board_channel_id), guild)
 
-    async def _find_existing_post(self, board: Any, message: Any) -> Any | None:
-        """転載先に、同じ元メッセージの転載が既にないか探す（再起動時の重複防止）。"""
+    async def _find_existing_post(self, board: Any, message: Any, *, attempt_at: str | None) -> tuple[str, Any | None]:
+        """転載先に、同じ元メッセージの転載が既にないか探す（再起動時の重複防止）。
+
+        戻り値は（`HISTORY_FOUND` / `HISTORY_ABSENT` / `HISTORY_UNKNOWN`, 見つかった投稿）。
+        履歴を読めないとき・直近の窓を使い切っても前回の送信時刻まで届かないときは
+        `HISTORY_UNKNOWN`（「無い」と決めつけない＝二重投稿を避ける）。
+        """
         jump_url = str(getattr(message, "jump_url", "") or "")
         if not jump_url or not isinstance(board, discord.TextChannel):
-            return None
+            return HISTORY_UNKNOWN, None
         bot_id = getattr(self.bot.user, "id", None)
+        attempt_time = parse_datetime(attempt_at)
+        seen = 0
+        oldest_created_at: datetime | None = None
         try:
             async for posted in board.history(limit=RECONCILE_HISTORY_LIMIT):
+                seen += 1
+                oldest_created_at = getattr(posted, "created_at", None) or oldest_created_at
                 if getattr(getattr(posted, "author", None), "id", None) != bot_id:
                     continue
                 for embed in getattr(posted, "embeds", None) or []:
                     if str(getattr(embed, "url", "") or "") == jump_url:
-                        return posted
+                        return HISTORY_FOUND, posted
         except (discord.Forbidden, discord.HTTPException):
             logger.warning(
                 "スターボードの転載先の履歴を読めないため、重複の確認をしませんでした board=%s",
                 getattr(board, "id", None),
             )
-            return None
-        return None
+            return HISTORY_UNKNOWN, None
+        if seen < RECONCILE_HISTORY_LIMIT:
+            return HISTORY_ABSENT, None
+        # 窓を使い切った。前回の送信時刻より古いところまで見えていれば「無い」と判断できる。
+        if attempt_time is not None and oldest_created_at is not None and oldest_created_at < attempt_time:
+            return HISTORY_ABSENT, None
+        return HISTORY_UNKNOWN, None
 
     # -- Embed ----------------------------------------------------------------
     def _post_embed(

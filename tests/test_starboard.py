@@ -397,6 +397,7 @@ class _FakeTextChannel(discord.TextChannel):
         send_error: Exception | None = None,
         overwrites: dict | None = None,
         history: list[SimpleNamespace] | None = None,
+        history_error: Exception | None = None,
     ) -> None:
         self.id = channel_id
         self.name = name
@@ -408,6 +409,7 @@ class _FakeTextChannel(discord.TextChannel):
         self._message = message
         self._send_error = send_error
         self._history = history or []
+        self._history_error = history_error
         self.sent: list[dict] = []
         self.deleted: list[int] = []
         self._next_id = 9000
@@ -422,6 +424,8 @@ class _FakeTextChannel(discord.TextChannel):
         return self._overwrite_map
 
     async def history(self, limit: int = 100):  # noqa: ANN201 - discord のシグネチャに合わせる
+        if self._history_error is not None:
+            raise self._history_error
         for posted in self._history[:limit]:
             yield posted
 
@@ -1023,3 +1027,96 @@ async def test_deleting_a_channel_releases_its_allowance(bot, db) -> None:
     await starboard_service.allow_channel(db, GUILD, OTHER_CHANNEL, actor_id=7)
     await cog.on_guild_channel_delete(SimpleNamespace(id=OTHER_CHANNEL, guild=SimpleNamespace(id=GUILD)))
     assert await starboard_service.is_allowed(db, GUILD, OTHER_CHANNEL) is False
+
+
+async def test_opt_out_while_waiting_does_not_record_the_star(bot, db, monkeypatch) -> None:
+    """ロックを待つ間に OFF にされたら、そのリアクションは記録しない。"""
+    cog = bot.get_cog("Starboard")
+    await _configured(db, threshold=1)
+    message = _fake_message(reactions=[_FakeReaction("⭐", [SimpleNamespace(id=7, bot=False)])])
+    channel = _FakeTextChannel(CHANNEL, guild=SimpleNamespace(id=GUILD), message=message)
+    board = _FakeTextChannel(BOARD, guild=SimpleNamespace(id=GUILD), name="starboard")
+    guild = _fake_guild(channel=channel, board=board, members={7: SimpleNamespace(id=7, bot=False)})
+    original = starboard_service.get_config
+    calls = {"count": 0}
+
+    async def config_then_disable(database, guild_id):
+        config = await original(database, guild_id)
+        calls["count"] += 1
+        if calls["count"] == 1:
+            await starboard_service.save_config(database, guild_id, enabled=False, updated_by=7)
+        return config
+
+    monkeypatch.setattr(starboard_service, "get_config", config_then_disable)
+    with _patched_bot(cog, guild):
+        await cog.on_raw_reaction_add(_payload())
+    assert calls["count"] >= 2
+    assert await starboard_service.count_stars(db, GUILD, 500, "⭐") == 0
+    assert board.sent == []
+
+
+async def test_recovery_does_not_post_when_history_is_unreadable(bot, db) -> None:
+    """送信結果が不明なうえ履歴も読めないときは、二重を避けて送らない（確保は残す）。"""
+    cog = bot.get_cog("Starboard")
+    await _configured(db, threshold=1)
+    message = _fake_message(reactions=[_FakeReaction("⭐", [SimpleNamespace(id=7, bot=False)])])
+    channel = _FakeTextChannel(CHANNEL, guild=SimpleNamespace(id=GUILD), message=message)
+    forbidden = discord.Forbidden(SimpleNamespace(status=403, reason="Forbidden"), "Missing Permissions")
+    board = _FakeTextChannel(BOARD, guild=SimpleNamespace(id=GUILD), name="starboard", history_error=forbidden)
+    guild = _fake_guild(channel=channel, board=board, members={7: SimpleNamespace(id=7, bot=False)})
+    stale = datetime.now(UTC) - timedelta(seconds=starboard_service.CLAIM_STALE_SECONDS + 5)
+    assert await starboard_service.claim_post(
+        db,
+        GUILD,
+        source_message_id=500,
+        source_channel_id=CHANNEL,
+        author_id=AUTHOR,
+        star_count=1,
+        now=stale,
+    )
+    with _patched_bot(cog, guild):
+        await cog.on_raw_reaction_add(_payload())
+    assert board.sent == []
+    entry = await starboard_service.get_entry(db, GUILD, 500)
+    assert entry is not None and entry.posted is False
+
+
+async def test_cancelled_recovery_keeps_the_pending_row(bot, db, monkeypatch) -> None:
+    """送信結果が不明な行は、見送っても消さない（次の転載で二重にしない）。"""
+    cog = bot.get_cog("Starboard")
+    await _configured(db, threshold=1)
+    message = _fake_message(reactions=[_FakeReaction("⭐", [SimpleNamespace(id=7, bot=False)])])
+    channel = _FakeTextChannel(CHANNEL, guild=SimpleNamespace(id=GUILD), message=message)
+    board = _FakeTextChannel(BOARD, guild=SimpleNamespace(id=GUILD), name="starboard")
+    guild = _fake_guild(channel=channel, board=board, members={7: SimpleNamespace(id=7, bot=False)})
+    stale = datetime.now(UTC) - timedelta(seconds=starboard_service.CLAIM_STALE_SECONDS + 5)
+    await starboard_service.claim_post(
+        db,
+        GUILD,
+        source_message_id=500,
+        source_channel_id=CHANNEL,
+        author_id=AUTHOR,
+        star_count=1,
+        now=stale,
+    )
+    original = starboard_service.claim_post
+
+    async def claim_then_raise_threshold(*args, **kwargs):
+        token = await original(*args, **kwargs)
+        await starboard_service.save_config(db, GUILD, threshold=5, updated_by=7)
+        return token
+
+    monkeypatch.setattr(starboard_service, "claim_post", claim_then_raise_threshold)
+    with _patched_bot(cog, guild):
+        await cog.on_raw_reaction_add(_payload())
+    assert board.sent == []
+    assert await starboard_service.get_entry(db, GUILD, 500) is not None
+
+
+async def test_history_search_reports_absent_only_when_it_can_be_sure(bot, db) -> None:
+    cog = bot.get_cog("Starboard")
+    message = _fake_message()
+    board = _FakeTextChannel(BOARD, guild=SimpleNamespace(id=GUILD), name="starboard", history=[])
+    with _patched_bot(cog, _fake_guild(channel=board, board=board)):
+        state, found = await cog._find_existing_post(board, message, attempt_at=None)
+    assert (state, found) == ("absent", None)
