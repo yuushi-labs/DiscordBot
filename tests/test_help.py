@@ -335,6 +335,24 @@ async def test_paging_uses_the_message_page_after_restart(bot):
     assert "(2/" in edited.title
 
 
+async def test_legacy_genre_title_still_pages_correctly(bot):
+    """名前を変える前のタイトル（📌 固定メッセージ）のメッセージでも前後移動できる。"""
+    viewer = help_cog.Viewer(is_admin=True)
+    pages = help_cog.help_pages(bot, viewer)
+    sticky_pages = [page for page in pages if page.genre_key == "sticky"]
+    assert len(sticky_pages) >= 2
+
+    legacy_embed = help_cog.build_genre_embed(bot, help_cog.GENRE_BY_KEY["sticky"], sticky_pages[-1].sub_page, viewer)
+    legacy_embed.title = f"📌 固定メッセージ ({len(sticky_pages)}/{len(sticky_pages)})"
+    interaction = _interaction(_member(perms=("administrator",)), embed=legacy_embed)
+
+    view = help_cog.HelpView(bot, 0)  # 再起動後の登録済み View
+    await view.next_page(interaction)
+
+    edited = interaction.edit_original_response.await_args.kwargs["embed"]
+    assert edited.title.startswith("⭐ スターボード")
+
+
 async def test_paging_across_genre_boundary_after_restart(bot):
     viewer = help_cog.Viewer(is_admin=True)
     pages = help_cog.help_pages(bot, viewer)

@@ -159,6 +159,13 @@ GENRE_BY_COG = {cog_name: genre for genre in GENRES for cog_name in genre.cog_na
 
 _PAGE_SUFFIX_RE = re.compile(r"\((\d+)\s*/\s*(\d+)\)")
 
+# 以前のバージョンが付けたタイトル。宛先のジャンル名を変えても、既存のメッセージの
+# 「前へ / 次へ」が正しく動くよう、旧タイトルを受け付ける。
+LEGACY_GENRE_TITLES: tuple[tuple[str, str], ...] = (
+    ("📌 固定メッセージ", "sticky"),
+    ("📌 固定・スター", "sticky"),
+)
+
 
 @dataclass(frozen=True, slots=True)
 class Viewer:
@@ -764,13 +771,19 @@ class HelpView(discord.ui.View):
             return None
         title = getattr(embeds[0], "title", "") or ""
         for genre in GENRES:
-            if not title.startswith(f"{genre.emoji} {genre.label}"):
-                continue
-            match = _PAGE_SUFFIX_RE.search(title)
-            if match:
-                return HelpPage(genre.key, int(match.group(1)), int(match.group(2)))
-            return HelpPage(genre.key, 1, 1)
+            if title.startswith(f"{genre.emoji} {genre.label}"):
+                return self._page_of(genre.key, title)
+        for legacy_title, genre_key in LEGACY_GENRE_TITLES:
+            if title.startswith(legacy_title):
+                return self._page_of(genre_key, title)
         return None
+
+    @staticmethod
+    def _page_of(genre_key: str, title: str) -> HelpPage:
+        match = _PAGE_SUFFIX_RE.search(title)
+        if match:
+            return HelpPage(genre_key, int(match.group(1)), int(match.group(2)))
+        return HelpPage(genre_key, 1, 1)
 
     def _index_of(self, pages: list[HelpPage], target: HelpPage | None) -> int:
         if target is None or not pages:
