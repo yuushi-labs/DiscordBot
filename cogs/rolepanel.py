@@ -10,6 +10,9 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
+from contextlib import asynccontextmanager
+from dataclasses import dataclass
+from dataclasses import field as dc_field
 from typing import TYPE_CHECKING
 
 import discord
@@ -36,12 +39,22 @@ from services import rolepanel as rolepanel_service
 from services.guild_settings import GuildSettings, get_settings
 
 if TYPE_CHECKING:
+    from collections.abc import AsyncIterator
+
     from main import DiscordBot
 
 logger = logging.getLogger(__name__)
 
 # 実行した人だけが使う一時的な UI（ロール選択・編集・削除確認）の寿命。
 EPHEMERAL_UI_TIMEOUT = 900
+
+
+@dataclass
+class _RefreshLock:
+    """パネルごとの更新ロックと、それを使っている（待っている）人の数。"""
+
+    lock: asyncio.Lock = dc_field(default_factory=asyncio.Lock)
+    users: int = 0
 
 
 def can_assign(guild: discord.Guild, role: discord.Role) -> str | None:
@@ -193,6 +206,21 @@ def panel_access_problem(guild: discord.Guild, panel: rolepanel_service.RolePane
     if channel is None:
         return None
     return channel_access_problem(channel, member)
+
+
+async def send_failure_notice(interaction: discord.Interaction, embed: discord.Embed) -> None:
+    """失敗を実行者だけに伝える（まだ応答していない Interaction でも送れるようにする）。"""
+    try:
+        if interaction.response.is_done():
+            await interaction.followup.send(
+                embed=embed, ephemeral=True, allowed_mentions=discord.AllowedMentions.none()
+            )
+        else:
+            await interaction.response.send_message(
+                embed=embed, ephemeral=True, allowed_mentions=discord.AllowedMentions.none()
+            )
+    except discord.HTTPException:
+        logger.warning("失敗の通知を送れませんでした", exc_info=True)
 
 
 async def ensure_panel_manager(interaction: discord.Interaction, owner_id: int) -> bool:
@@ -572,7 +600,7 @@ class RolePanel(commands.Cog):
     def __init__(self, bot: DiscordBot) -> None:
         self.bot = bot
         # パネルごとのメッセージ更新を直列化し、古い表示があとから上書きしないようにする。
-        self._refresh_locks: dict[int, asyncio.Lock] = {}
+        self._refresh_locks: dict[int, _RefreshLock] = {}
 
     async def cog_load(self) -> None:
         self.bot.add_view(RolePanelView(refresh=self._refresh_message))
@@ -763,7 +791,7 @@ class RolePanel(commands.Cog):
         owner_id: int,
     ) -> discord.ui.View:
         """`create` のロール選択メニューを組み立てる（永続化しない・実行者だけが操作できる）。"""
-        state: dict[str, object] = {"role_ids": [], "submitted": False}
+        state: dict[str, object] = {"role_ids": [], "submitted": False, "published": False}
         view = discord.ui.View(timeout=EPHEMERAL_UI_TIMEOUT)
 
         select = discord.ui.RoleSelect(
@@ -799,14 +827,13 @@ class RolePanel(commands.Cog):
             try:
                 await confirm_once(interaction)
             except Exception:
-                # 想定外の失敗で「作成中」のまま固まらないよう、確保を戻して再試行できるようにする。
-                state["submitted"] = False
+                # 投稿まで終わっていれば、通知が失敗してもパネルはできている（連打で増やさない）。
+                if not state["published"]:
+                    state["submitted"] = False
                 logger.exception("ロールパネルの作成中に想定外の失敗をしました")
-                with contextlib.suppress(discord.HTTPException):
-                    await interaction.followup.send(
-                        embed=error_embed("作成できません", "時間をおいて、もう一度お試しください。"),
-                        ephemeral=True,
-                    )
+                await send_failure_notice(
+                    interaction, error_embed("作成できません", "時間をおいて、もう一度お試しください。")
+                )
 
         async def confirm_once(interaction: discord.Interaction) -> None:
             role_ids = [int(role_id) for role_id in state["role_ids"]]  # type: ignore[union-attr]
@@ -863,6 +890,7 @@ class RolePanel(commands.Cog):
                     interaction, error_embed("作成できません", problem or "パネルを作成できませんでした。")
                 )
                 return
+            state["published"] = True
             await _respond_ephemeral(
                 interaction,
                 success_embed(
@@ -1203,10 +1231,30 @@ class RolePanel(commands.Cog):
         # 登録できたら、最新の設定を読み直して操作ボタンを付ける（描画と保存内容をずらさない）。
         if not await self._refresh_message(guild, updated):
             logger.error("ロールパネルの再投稿に操作ボタンを付けられませんでした: %s", message.id)
+            # 失敗した投稿がまだ登録されている場合だけ、元のメッセージへ戻す（他の操作を巻き戻さない）。
+            restored = await rolepanel_service.restore_panel_location(
+                self.bot.db,
+                guild_id=guild.id,
+                expected_message_id=updated.message_id,
+                message_id=panel.message_id,
+                channel_id=panel.channel_id,
+            )
+            if restored:
+                with contextlib.suppress(discord.HTTPException):
+                    await message.delete()
+                await ctx.reply(
+                    embed=error_embed(
+                        "投稿し直せませんでした",
+                        "元のパネルはそのまま使えます。時間をおいて、もう一度お試しください。",
+                    ),
+                    mention_author=False,
+                )
+                return
             await ctx.reply(
                 embed=error_embed(
                     "投稿しましたが操作ボタンを付けられませんでした",
-                    "パネルは新しいメッセージに登録済みです。`/rolepanel repost` でもう一度やり直してください。",
+                    "登録を元に戻せませんでした。`/rolepanel list` で状態を確認し、"
+                    "必要なら `/rolepanel repost` でやり直してください。",
                 ),
                 mention_author=False,
             )
@@ -1283,7 +1331,7 @@ class RolePanel(commands.Cog):
         owner_id: int,
     ) -> discord.ui.View:
         """削除の確認メニューを組み立てる（実行者だけが押せる・永続化しない）。"""
-        state: dict[str, bool] = {"submitted": False}
+        state: dict[str, bool] = {"submitted": False, "deleted": False}
         view = discord.ui.View(timeout=EPHEMERAL_UI_TIMEOUT)
 
         confirm = discord.ui.Button(label="削除する", style=discord.ButtonStyle.danger, emoji="🗑️", row=0)
@@ -1300,13 +1348,13 @@ class RolePanel(commands.Cog):
             try:
                 await delete_once(interaction)
             except Exception:
-                state["submitted"] = False
+                # 削除まで終わっていれば、通知が失敗しても再試行させない（2 回目は «既に削除» になる）。
+                if not state["deleted"]:
+                    state["submitted"] = False
                 logger.exception("ロールパネルの削除中に想定外の失敗をしました")
-                with contextlib.suppress(discord.HTTPException):
-                    await interaction.followup.send(
-                        embed=error_embed("削除できません", "時間をおいて、もう一度お試しください。"),
-                        ephemeral=True,
-                    )
+                await send_failure_notice(
+                    interaction, error_embed("削除できません", "時間をおいて、もう一度お試しください。")
+                )
 
         async def delete_once(interaction: discord.Interaction) -> None:
             # メニューを開いたあとに権限・パネルが変わっているかもしれないので、直前にも確認する。
@@ -1336,7 +1384,7 @@ class RolePanel(commands.Cog):
                     ),
                 )
                 return
-            self._refresh_locks.pop(panel.message_id, None)
+            state["deleted"] = True
             description = f"パネルID `{panel.short_id}`（{_clip(panel.title, 100)}）を削除しました。"
             if not message_deleted:
                 description += "\n⚠️ 元のメッセージは削除できませんでした（権限を確認してください）。"
@@ -1580,18 +1628,27 @@ class RolePanel(commands.Cog):
 
         return build_view(panel)
 
-    def _refresh_lock(self, message_id: int) -> asyncio.Lock:
-        """パネルごとの更新ロックを返す。
+    @asynccontextmanager
+    async def _refresh_check(self, message_id: int) -> AsyncIterator[None]:
+        """同じパネルの更新を直列化する（使っている人がいなくなったらロックを片付ける）。
 
-        ロックを持っている人が待っている間（解放直後〜取得前）は `locked()` が False になるため、
-        「使っていないロック」を推測して捨てると同じパネルに 2 本のロックができてしまう。
-        ここでは捨てず、パネルが削除されたときに明示的に外す（パネル数ぶんだけ増える）。
+        `locked()` だけを見て「未使用」と判断すると、解放直後〜待ち人の取得前を取り違えて
+        同じパネルに 2 本のロックができてしまう。ここでは利用者（待ち人を含む）を数え、
+        0 になったときだけエントリを外す。再投稿でメッセージ ID が変わっても古いロックは残らない。
         """
-        lock = self._refresh_locks.get(int(message_id))
-        if lock is None:
-            lock = asyncio.Lock()
-            self._refresh_locks[int(message_id)] = lock
-        return lock
+        key = int(message_id)
+        entry = self._refresh_locks.get(key)
+        if entry is None:
+            entry = _RefreshLock()
+            self._refresh_locks[key] = entry
+        entry.users += 1
+        try:
+            async with entry.lock:
+                yield
+        finally:
+            entry.users -= 1
+            if entry.users <= 0 and self._refresh_locks.get(key) is entry:
+                del self._refresh_locks[key]
 
     async def _refresh_message(self, guild: discord.Guild, panel: rolepanel_service.RolePanel) -> bool:
         """パネルのメッセージ（Embed と View）を今の設定で更新する。成功したかを返す。
@@ -1599,9 +1656,12 @@ class RolePanel(commands.Cog):
         同じパネルの更新を直列化し、**ロックを取ってから最新の行を読み直して**描画する。
         古いスナップショットで描画した表示が、あとから新しい表示を上書きしない。
         """
-        async with self._refresh_lock(panel.message_id):
+        async with self._refresh_check(panel.message_id):
             latest = await rolepanel_service.get_panel(self.bot.db, panel.message_id)
-            target = latest or panel
+            if latest is None:
+                # 削除・再投稿で登録が無くなったメッセージは描画しない（古い写しで復活させない）。
+                return False
+            target = latest
             channel = guild.get_channel(target.channel_id)
             if not isinstance(channel, discord.TextChannel):
                 return False

@@ -722,7 +722,8 @@ async def test_autocomplete_skips_invisible_matches_and_finds_visible_one(bot):
     hidden = _hidden_channel()
     visible = _channel(channel_id=3)
     guild = _guild([], channels=[hidden, visible])
-    for index in range(30):
+    # 1 ページ（50 件）を埋め尽くす閲覧不可のパネルを先に置く。
+    for index in range(60):
         await rolepanel.create_panel(
             bot.db,
             message_id=120000000000000000 + index,
@@ -736,7 +737,7 @@ async def test_autocomplete_skips_invisible_matches_and_finds_visible_one(bot):
     )
 
     choices = await panel_autocomplete(_autocomplete_interaction(guild, bot.db), "秘密")
-    assert [choice.value for choice in choices] == ["31"]
+    assert [choice.value for choice in choices] == ["61"]
 
 
 async def test_list_counts_hidden_panels_beyond_first_page(bot):
@@ -745,7 +746,8 @@ async def test_list_counts_hidden_panels_beyond_first_page(bot):
     hidden = _hidden_channel()
     visible = _channel(channel_id=3)
     guild = _guild([], channels=[hidden, visible])
-    for index in range(22):
+    # 一覧の取得は 200 件ずつページを進めるので、2 ページ目まで埋める。
+    for index in range(205):
         await rolepanel.create_panel(
             bot.db,
             message_id=130000000000000000 + index,
@@ -766,7 +768,7 @@ async def test_list_counts_hidden_panels_beyond_first_page(bot):
     ctx = _ctx(guild=guild, channel=visible, author=_member())
     await cog.list_panels.callback(cog, ctx)
     embed = ctx.reply.await_args.kwargs["embed"]
-    assert embed.description == "登録数: 22 件"
+    assert embed.description == "登録数: 205 件"
     assert embed.footer.text == "見る権限の無いチャンネルのパネル 2 件は表示していません。"
 
 
@@ -804,3 +806,43 @@ async def test_edit_save_refuses_after_channel_access_revoked(bot):
     assert "見る権限がありません" in embed.description
     stored = await rolepanel.get_panel(bot.db, panel.message_id)
     assert stored is not None and stored.mode == "single"
+
+
+async def test_refresh_of_deleted_panel_does_not_redraw(bot):
+    """登録が消えたメッセージは、古い写しで描き直さない。"""
+    cog: RolePanel = bot.get_cog("RolePanel")
+    channel = _channel()
+    guild = _guild([_role(50)], channels=[channel])
+    panel = await _make_panel(bot)
+    view = cog.panel_view(panel, guild)
+    await rolepanel.delete_panel(bot.db, panel.message_id, guild_id=1)
+
+    interaction = _interaction(user=_member(), guild=guild, db=bot.db)
+    interaction.message = SimpleNamespace(id=panel.message_id)
+    await view.refresh_panel(interaction)
+
+    assert panel.message_id not in channel.partials
+    assert "パネルが見つかりません" in interaction.response.send_message.await_args.kwargs["embed"].title
+    # 直に更新を呼ばれても、登録が消えたメッセージは描画しない。
+    assert await cog._refresh_message(guild, panel) is False
+
+
+async def test_repost_restores_original_panel_when_controls_cannot_attach(bot):
+    """操作ボタンを付けられなかった再投稿は、登録を元のメッセージへ戻して新しい投稿を消す。"""
+    cog: RolePanel = bot.get_cog("RolePanel")
+    channel = _channel()
+    guild = _guild([_role(50)], channels=[channel])
+    ctx = _ctx(guild=guild, channel=channel, author=_member())
+    panel = await _make_panel(bot)
+
+    async def failing_refresh(_guild_arg, _panel):
+        return False
+
+    cog._refresh_message = failing_refresh  # type: ignore[method-assign]
+    await cog.repost.callback(cog, ctx, str(panel.short_id), None)
+
+    stored = await rolepanel.get_panel(bot.db, panel.message_id)
+    assert stored is not None and stored.message_id == panel.message_id
+    assert await rolepanel.get_panel(bot.db, channel.send.return_value.id) is None
+    channel.send.return_value.delete.assert_awaited()
+    assert "元のパネルはそのまま使えます" in ctx.reply.await_args.kwargs["embed"].description

@@ -211,6 +211,27 @@ async def create_panel(
     return panel
 
 
+async def restore_panel_location(
+    db: Database,
+    *,
+    guild_id: int,
+    expected_message_id: int,
+    message_id: int,
+    channel_id: int,
+) -> bool:
+    """再投稿が失敗したとき、登録を元のメッセージへ戻す（条件付き）。
+
+    登録が `expected_message_id` のままのときだけ戻す（別の操作で既に動いていれば触らない）。
+    戻せたら `True`。
+    """
+    async with db.transaction() as conn:
+        cursor = await conn.execute(
+            "UPDATE rolepanel_panels SET message_id = ?, channel_id = ? WHERE message_id = ? AND guild_id = ?",
+            (int(message_id), int(channel_id), int(expected_message_id), int(guild_id)),
+        )
+        return bool(cursor.rowcount)
+
+
 async def delete_panel(db: Database, message_id: int, *, guild_id: int | None = None) -> bool:
     """パネルを削除する（`guild_id` を渡すと、そのギルドのパネルだけを削除する）。"""
     if guild_id is None:
