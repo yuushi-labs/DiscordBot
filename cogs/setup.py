@@ -21,6 +21,7 @@ from cogs.ui import (
     field,
     info_embed,
     member_has_permission,
+    private_log_channel_problem,
     role_assign_problem,
     snapshot_payload,
     success_embed,
@@ -528,6 +529,33 @@ def _role_draft_problem(
     return "\n".join(problems) if problems else None
 
 
+def _log_draft_problem(
+    guild: discord.Guild,
+    draft: dict[str, Any],
+    current: GuildSettings | None = None,
+) -> str | None:
+    """ログチャンネルの下書きを保存前に検証する（変わったときだけ）。
+
+    チケットの会話ログ・処罰の記録はログチャンネルへ送られる。`@everyone` が閲覧できる
+    公開チャンネルを送信先にすると非公開の会話が全員に見えるため、保存を拒否する。
+    送信の直前にも `cogs/tickets.py` が同じ判定で再確認する（後から公開に変えられた場合）。
+    """
+    raw = draft.get("log_channel_id")
+    if not raw:
+        return None
+    try:
+        channel_id = int(raw)
+    except (TypeError, ValueError):
+        return "ログチャンネルの指定が正しくありません。選び直してください。"
+    if current is not None and channel_id == current.log_channel_id:
+        # 未変更の値は検証しない（旧データが公開でも、他の項目の保存を止めない）。
+        return None
+    channel = guild.get_channel(channel_id)
+    if channel is None:
+        return f"ログチャンネル `{channel_id}` が見つかりません。選び直してください。"
+    return private_log_channel_problem(channel, guild, guild.me)
+
+
 def _dry_run_disable_problem(
     guild: discord.Guild,
     draft: dict[str, Any],
@@ -567,14 +595,22 @@ def _dry_run_disable_problem(
 
 
 async def _apply_draft(
-    bot: DiscordBot, guild_id: int, draft: dict[str, Any], *, actor_is_admin: bool = False
+    bot: DiscordBot,
+    guild_id: int,
+    draft: dict[str, Any],
+    *,
+    actor_is_admin: bool = False,
+    current: GuildSettings | None = None,
 ) -> GuildSettings:
     """下書きのうち、現在の設定から変わった項目だけを保存する。
 
     下書きに含まれる未変更の値で最新設定を上書きしない（他の操作の変更を守る）。
+    `current` は呼び出し側が検証に使った基準を渡す（未指定なら読み直す）。検証した値と
+    保存の基準をそろえ、検証の後・保存の前に別の保存が入っても、未検証の値を書き戻さない。
     `actor_is_admin` はドライラン解除の認可（実行者の管理者確認）を保存層へ伝える。
     """
-    current = await get_settings(bot.db, guild_id)
+    if current is None:
+        current = await get_settings(bot.db, guild_id)
     changes: dict[str, Any] = {}
     if "preset" in draft and draft["preset"] and draft["preset"] != current.preset:
         changes["preset"] = draft["preset"]
@@ -598,6 +634,8 @@ async def _apply_draft(
         dry_run_disable_authorized=actor_is_admin,
         # この経路は呼び出し前に Bot のライブ状態（ギルドのロール）で検証済み。
         dry_run_disable_role_validated=True,
+        # 検証した基準のログチャンネル（検証後に別の保存が直していれば上書きしない）。
+        log_channel_checked_against=current.log_channel_id,
         **changes,
     )
 
@@ -610,11 +648,18 @@ async def _show_dashboard(interaction: discord.Interaction, bot: DiscordBot, ses
     if problem := _role_draft_problem(interaction.guild, draft, interaction.user, current=current):
         await interaction.response.send_message(embed=error_embed("保存できません", problem), ephemeral=True)
         return
+    if problem := _log_draft_problem(interaction.guild, draft, current):
+        await interaction.response.send_message(embed=error_embed("保存できません", problem), ephemeral=True)
+        return
     try:
         # ロールパネル・自動付与との重なり（サービス層の検査）でも保存を止め、
         # 下書きを残したまま理由を返す（修正してやり直せる）。
         await _apply_draft(
-            bot, interaction.guild.id, draft, actor_is_admin=member_has_permission(interaction.user, "administrator")
+            bot,
+            interaction.guild.id,
+            draft,
+            actor_is_admin=member_has_permission(interaction.user, "administrator"),
+            current=current,
         )
     except ValueError as error:
         await interaction.response.send_message(embed=error_embed("保存できません", str(error)), ephemeral=True)
@@ -733,20 +778,27 @@ class Step2View(discord.ui.View):
         if session is None:
             return
         channel_id = self.log_select.values[0].id
+        channel = interaction.guild.get_channel(channel_id)
+        if channel is None:
+            await interaction.response.send_message(
+                embed=error_embed(
+                    "ログチャンネルを設定できません", "チャンネルが見つかりません。もう一度選び直してください。"
+                ),
+                ephemeral=True,
+            )
+            return
+        # 公開チャンネルを送信先にすると、チケットの会話ログや処罰の記録が全員に見える。
+        if problem := private_log_channel_problem(channel, interaction.guild, interaction.guild.me):
+            await interaction.response.send_message(
+                embed=error_embed("このチャンネルはログ送信先に使えません", problem), ephemeral=True
+            )
+            return
         session = await setup_sessions.update(self.bot.db, session.message_id, draft={"log_channel_id": channel_id})
         draft = session.draft if session else {}
-        channel = interaction.guild.get_channel(channel_id)
-        note = ""
-        if isinstance(channel, discord.TextChannel):
-            me = interaction.guild.me
-            perms = channel.permissions_for(me) if me else None
-            if perms and perms.send_messages and perms.embed_links:
-                note = "Bot はこのチャンネルへ投稿できます。"
-            else:
-                note = "⚠️ Bot に「メッセージ送信」「埋め込みリンク」権限がありません。"
         embed = step2_embed(draft)
-        if note:
-            field(embed, "権限チェック", note, inline=False)
+        field(
+            embed, "🔒 非公開チェック", "✅ 非公開（`@everyone` は閲覧できません）。Bot も投稿できます。", inline=False
+        )
         await interaction.response.edit_message(embed=embed, view=Step2View(self.bot))
 
     @discord.ui.button(
@@ -766,6 +818,16 @@ class Step2View(discord.ui.View):
         guild = interaction.guild
         existing = discord.utils.get(guild.text_channels, name=tuning.MOD_LOG_CHANNEL_NAME)
         if existing is not None:
+            # 既存の `#mod-log` が公開のままなら再利用しない（会話ログが全員に見えるため）。
+            if problem := private_log_channel_problem(existing, guild, guild.me):
+                await interaction.edit_original_response(
+                    embed=error_embed(
+                        "既存の #mod-log は再利用できません",
+                        f"{problem}\n\n"
+                        "既存のチャンネルの権限を直すか、上のセレクトから別の非公開チャンネルを選んでください。",
+                    )
+                )
+                return
             channel = existing
         else:
             overwrites = {
@@ -1255,12 +1317,16 @@ class Step5View(discord.ui.View):
         if problem := _role_draft_problem(interaction.guild, draft, interaction.user, current=current):
             await interaction.response.send_message(embed=error_embed("保存できません", problem), ephemeral=True)
             return
+        if problem := _log_draft_problem(interaction.guild, draft, current):
+            await interaction.response.send_message(embed=error_embed("保存できません", problem), ephemeral=True)
+            return
         try:
             await _apply_draft(
                 self.bot,
                 interaction.guild.id,
                 draft,
                 actor_is_admin=member_has_permission(interaction.user, "administrator"),
+                current=current,
             )
         except ValueError as error:
             await interaction.response.send_message(embed=error_embed("保存できません", str(error)), ephemeral=True)

@@ -183,19 +183,24 @@ def _row_to_config(row: Any) -> LoggingConfig:
 
 
 async def get_config(db: Database, guild_id: int) -> LoggingConfig:
-    """設定を返す。未保存なら既定値（すべて OFF）を返し、DB には書き込まない。"""
-    cursor = await db.conn.execute("SELECT * FROM audit_log_config WHERE guild_id = ?", (guild_id,))
-    row = await cursor.fetchone()
-    await cursor.close()
+    """設定を返す。未保存なら既定値（すべて OFF）を返し、DB には書き込まない。
+
+    送信可否の判断に使うため、`db.read()` で書き込みと排他して読む（未 commit の値を見ない）。
+    """
+    async with db.read() as conn:
+        cursor = await conn.execute("SELECT * FROM audit_log_config WHERE guild_id = ?", (guild_id,))
+        row = await cursor.fetchone()
+        await cursor.close()
     if row is None:
         return LoggingConfig(guild_id=guild_id)
     return _row_to_config(row)
 
 
 async def has_config(db: Database, guild_id: int) -> bool:
-    cursor = await db.conn.execute("SELECT 1 FROM audit_log_config WHERE guild_id = ?", (guild_id,))
-    row = await cursor.fetchone()
-    await cursor.close()
+    async with db.read() as conn:
+        cursor = await conn.execute("SELECT 1 FROM audit_log_config WHERE guild_id = ?", (guild_id,))
+        row = await cursor.fetchone()
+        await cursor.close()
     return row is not None
 
 

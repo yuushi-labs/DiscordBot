@@ -431,6 +431,9 @@ async def apply_guild_settings(
         audit=audit,
         dry_run_disable_authorized=dry_run_disable_authorized,
         ai_fields_authorized=ai_fields_authorized,
+        # 検証した基準のログチャンネルを渡す（書き込みトランザクション内で最新値と照合し、
+        # 検証後に別の保存が直していれば上書きしない）。
+        log_channel_checked_against=current.log_channel_id,
         **fields,
     )
 
@@ -616,12 +619,20 @@ def create_app(
 
     permission_cache: dict[str, tuple[float, list[dict[str, Any]]]] = {}
 
+    # 読み取り（画面表示）は最大 60 秒古い一覧を使えるが、状態を変える操作（POST/PUT/PATCH/DELETE）は
+    # `fresh=True` で毎回 Discord へ問い合わせる（権限を剥奪された直後に設定を変えられないようにする）。
+    permission_cache_ttl_seconds = 60
+
     def permission_cache_key(session: Session) -> str:
         """同じ人の別セッション（別ブラウザ・別端末）で権限結果を共有しない。"""
         return session.session_id or f"user:{session.user_id}"
 
-    async def current_guilds(session: Session) -> list[dict[str, Any]]:
-        """現在の Discord 権限で操作可能なギルドを返す（Cookie は本人の識別だけに使う）。"""
+    async def current_guilds(session: Session, *, fresh: bool = False) -> list[dict[str, Any]]:
+        """現在の Discord 権限で操作可能なギルドを返す（Cookie は本人の識別だけに使う）。
+
+        `fresh=True` はキャッシュを使わず、Discord へ問い合わせ直す。権限を剥奪された
+        直後に、キャッシュ済みの古い権限で状態を変える操作を許さないために使う。
+        """
         if session.dev:
             # 開発ログインでは Discord へ問い合わせない（Bot のギルド一覧を使う）。
             return session.guilds
@@ -630,13 +641,16 @@ def create_app(
             raise HTTPException(
                 status_code=403, detail="ログイン情報の有効期限が切れました。もう一度ログインしてください。"
             )
-        cached = permission_cache.get(permission_cache_key(session))
+        key = permission_cache_key(session)
+        cached = None if fresh else permission_cache.get(key)
         now = time.monotonic()
-        if cached is not None and now - cached[0] < 60:
+        if cached is not None and now - cached[0] < permission_cache_ttl_seconds:
             return cached[1]
         try:
             guilds = await oauth.fetch_guilds(session.access_token)
         except Exception:
+            # 問い合わせに失敗したら、古い権限のキャッシュは捨てる（次の操作で再確認する）。
+            permission_cache.pop(key, None)
             logger.exception("Discord の権限確認に失敗しました")
             raise HTTPException(
                 status_code=403, detail="Discord の権限を確認できませんでした。時間をおいて再ログインしてください。"
@@ -645,7 +659,7 @@ def create_app(
         if len(permission_cache) >= 512:
             # 長く動かしてもユーザーごとのギルド一覧でメモリが増え続けないようにする。
             permission_cache.clear()
-        permission_cache[permission_cache_key(session)] = (now, manageable)
+        permission_cache[key] = (now, manageable)
         # ログイン後に参加サーバーが増減したら、セッションの一覧も更新する
         # （再ログインしなくても新しいサーバーがダッシュボードに出る）。
         if manageable != session.guilds:
@@ -658,11 +672,13 @@ def create_app(
                     logger.exception("セッションのギルド一覧を更新できませんでした")
         return manageable
 
-    async def guild_access(session: Session, guild_id: int) -> dict[str, Any]:
+    async def guild_access(session: Session, guild_id: int, *, fresh: bool = False) -> dict[str, Any]:
         # 現在の Discord 権限で判定する（ログイン後に権限を失ったサーバーは拒否する）。
-        live = await current_guilds(session)
+        live = await current_guilds(session, fresh=fresh)
         guild = next((item for item in live if str(item.get("id")) == str(guild_id)), None)
         if guild is None:
+            # 権限を失った（剥奪された）ので、古い一覧を残さない。
+            permission_cache.pop(permission_cache_key(session), None)
             raise HTTPException(status_code=403, detail="このサーバーを操作する権限がありません。")
         snapshot = bot_bridge.find_guild(guild_id)
         merged = dict(guild)
@@ -673,6 +689,13 @@ def create_app(
         else:
             merged["bot_present"] = False
         return merged
+
+    async def write_guild_access(session: Session, guild_id: int) -> dict[str, Any]:
+        """状態を変える操作の前の認可（キャッシュを使わず、毎回 Discord に問い合わせる）。
+
+        権限剥奪の反映が最大 60 秒遅れると、その間に設定を変えられてしまうため。
+        """
+        return await guild_access(session, guild_id, fresh=True)
 
     def check_csrf(request: Request, session: Session, payload: dict[str, Any] | None = None) -> None:
         token = request.headers.get("x-csrf-token") or (payload or {}).get("csrf")
@@ -1191,7 +1214,6 @@ def create_app(
 
     @app.post("/guilds/{guild_id}/settings")
     async def settings_save(request: Request, guild_id: int, session: Session = Depends(page_session)):
-        guild = await guild_access(session, guild_id)
         form = await request.form()
         payload = dict(form)
         # チェックボックスは未チェックだと送信されないため、明示的に真偽を入れる。
@@ -1222,6 +1244,9 @@ def create_app(
             key: form.get(f"weight_{key}") for key in tuning.HEAT_WEIGHTS if form.get(f"weight_{key}") not in (None, "")
         }
         check_csrf(request, session, payload)
+        # 本文を受け切って CSRF を確認したあとに、Discord の権限を問い合わせ直す
+        # （受信中の剥奪を、古い認可のまま保存させない）。
+        guild = await write_guild_access(session, guild_id)
         database = db(request)
         current = await guild_settings.get_settings(database, guild_id)
         # 並び順だけが違うロール送信は「変更なし」として捨てる（書き込みもしない）。
@@ -1328,7 +1353,6 @@ def create_app(
 
     @app.post("/guilds/{guild_id}/welcome")
     async def welcome_save(request: Request, guild_id: int, session: Session = Depends(page_session)):
-        guild = await guild_access(session, guild_id)
         form = await request.form()
         payload = dict(form)
         # 自動付与ロールは複数選択（select multiple）とカンマ区切りテキストの両方を受ける。
@@ -1336,6 +1360,7 @@ def create_app(
         if raw_auto_role_ids:
             payload["auto_role_ids"] = raw_auto_role_ids[0] if len(raw_auto_role_ids) == 1 else raw_auto_role_ids
         check_csrf(request, session, payload)
+        guild = await write_guild_access(session, guild_id)
         database = db(request)
         try:
             fields: dict[str, Any] = {}
@@ -1489,9 +1514,9 @@ def create_app(
         detection_id: int,
         session: Session = Depends(page_session),
     ):
-        await guild_access(session, guild_id)
         form = await request.form()
         check_csrf(request, session, dict(form))
+        await write_guild_access(session, guild_id)
         detection = await detection_service.get(db(request), detection_id)
         if detection is None or detection.guild_id != guild_id:
             return RedirectResponse(f"/guilds/{guild_id}/logs?error=not_found", status_code=302)
@@ -1624,9 +1649,9 @@ def create_app(
         request: Request,
         session: Session = Depends(api_session),
     ) -> dict[str, Any]:
-        guild = await guild_access(session, guild_id)
         payload = await _json_body(request)
         check_csrf(request, session, payload)
+        guild = await write_guild_access(session, guild_id)
         # JSON API では配列以外を受け付けない（文字列を 1 文字ずつ分解して保存しない）。
         for key in ("admin_role_ids", "exempt_role_ids", "ai_excluded_channel_ids"):
             if key in payload and not isinstance(payload[key], list | None):
@@ -1725,9 +1750,9 @@ def create_app(
         request: Request,
         session: Session = Depends(api_session),
     ) -> dict[str, Any]:
-        guild = await guild_access(session, guild_id)
         payload = await _json_body(request)
         check_csrf(request, session, payload)
+        guild = await write_guild_access(session, guild_id)
         database = db(request)
         current = await welcome.get_settings(database, guild_id)
         try:
@@ -1807,9 +1832,10 @@ def create_app(
         request: Request,
         session: Session = Depends(api_session),
     ) -> dict[str, Any]:
-        guild = await guild_access(session, guild_id)
+        # プレビューは保存しない（本文を受け切ってから、表示用の権限確認だけ行う）。
         payload = await _json_body(request)
         check_csrf(request, session, payload)
+        guild = await guild_access(session, guild_id)
         message = str(payload.get("join_message") or payload.get("message") or "")
         if not message.strip():
             raise HTTPException(status_code=400, detail="プレビューするメッセージを入力してください。")
@@ -1855,9 +1881,9 @@ def create_app(
         request: Request,
         session: Session = Depends(api_session),
     ) -> dict[str, Any]:
-        await guild_access(session, guild_id)
         payload = await _json_body(request)
         check_csrf(request, session, payload)
+        await write_guild_access(session, guild_id)
         detection = await detection_service.get(db(request), detection_id)
         if detection is None or detection.guild_id != guild_id:
             raise HTTPException(status_code=404, detail="検知ログが見つかりません。")

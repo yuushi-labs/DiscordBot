@@ -146,9 +146,11 @@ async def save(
 
 
 async def get(db: Database, message_id: int) -> ViewState | None:
-    cursor = await db.conn.execute("SELECT * FROM view_states WHERE message_id = ?", (message_id,))
-    row = await cursor.fetchone()
-    await cursor.close()
+    """確認メッセージの状態を返す（二重実行の防止に使う。トランザクション内は同じ接続）。"""
+    async with db.read() as conn:
+        cursor = await conn.execute("SELECT * FROM view_states WHERE message_id = ?", (message_id,))
+        row = await cursor.fetchone()
+        await cursor.close()
     return _row(row) if row else None
 
 

@@ -57,6 +57,11 @@ def _log_channel():
     sent = MagicMock()
     sent.id = 777
     channel.send = AsyncMock(return_value=sent)
+    channel.id = LOG_CHANNEL
+    # 検知ログの送信先は非公開（`@everyone` から閲覧できない）であること。
+    channel.permissions_for = MagicMock(
+        return_value=discord.Permissions(view_channel=False, send_messages=True, embed_links=True)
+    )
     return channel
 
 
@@ -81,6 +86,8 @@ def _channel(*, slowmode_delay: int = 0, manage_channels: bool = True, log_chann
     guild.me = MagicMock()
     guild.me.guild_permissions = discord.Permissions(manage_channels=manage_channels)
     guild.get_channel = MagicMock(return_value=log_channel if log_channel is not None else _log_channel())
+    # ログ送信先の判定（`@everyone` の閲覧）は同じギルドのチャンネルで行う。
+    guild.get_channel(LOG_CHANNEL).guild = guild
     channel.guild = guild
     _CHANNELS[CHANNEL] = channel
     return channel
