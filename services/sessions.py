@@ -294,9 +294,14 @@ async def resolve_secret(db: Database, configured: str) -> str:
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
         temporary = path.with_suffix(".tmp")
-        temporary.write_text(generated, encoding="utf-8")
-        with suppress(OSError):
-            os.chmod(temporary, 0o600)
+        # 書き込み時から 0600 で作る。`write_text` → `chmod` の順だと、chmod するまでの間は
+        # 通常の umask（0644）で鍵ファイルが存在し、その間に異常終了すると
+        # 他ユーザーに読める権限のまま残ってしまう。
+        fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        # 前回の異常終了で緩い権限のまま残っていた .tmp を引き継ぐ場合も、書き込む前に締める。
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(generated)
         os.replace(temporary, path)
         with suppress(OSError):
             os.chmod(path, 0o600)
