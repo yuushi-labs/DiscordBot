@@ -229,13 +229,24 @@ async def update_settings(
     guild_id: int,
     *,
     audit: dict[str, object] | None = None,
+    expect_auto_role_ids: list[int] | None = None,
     **fields: object,
 ) -> WelcomeSettings:
+    """ウェルカム設定を更新する。
+
+    `expect_auto_role_ids` を渡すと、書き込みトランザクションの中で読み直した
+    自動付与ロールがその値と一致するときだけ保存する（画面が見せた状態から
+    変わっていたら `ValueError`）。認可を画面表示時の状態で判断しているため、
+    同時に別の管理者がロールを足した場合に、権限のない保存がそれを有効化して
+    しまう経路を塞ぐ。
+    """
     unknown = set(fields) - _SETTABLE
     if unknown:
         raise ValueError(f"変更できない設定です: {', '.join(sorted(unknown))}")
     async with db.transaction() as conn:
         current = await get_settings(db, guild_id)
+        if expect_auto_role_ids is not None and list(current.auto_role_ids) != list(expect_auto_role_ids):
+            raise ValueError("自動付与ロールがほかの操作で変わりました。画面を読み直して、もう一度保存してください。")
         values = {
             "channel_id": current.channel_id,
             "join_message": current.join_message,

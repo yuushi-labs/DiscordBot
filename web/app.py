@@ -1225,11 +1225,15 @@ def create_app(
         current = await guild_settings.get_settings(database, guild_id)
         # 並び順だけが違うロール送信は「変更なし」として捨てる（書き込みもしない）。
         # 権限のない利用者が、同時に入った管理者の変更を古い並びで上書きしないようにする。
-        for key in ("admin_role_ids", "exempt_role_ids"):
-            if key in payload and role_validation.ids_equal(
-                _require_int_list(payload.get(key), field_name="ロール"), getattr(current, key)
-            ):
-                payload.pop(key)
+        # ID の解釈は既存の保存経路と同じエラー扱いにする（不正な ID で 500 にしない）。
+        try:
+            for key in ("admin_role_ids", "exempt_role_ids"):
+                if key in payload and role_validation.ids_equal(
+                    _require_int_list(payload.get(key), field_name="ロール"), getattr(current, key)
+                ):
+                    payload.pop(key)
+        except ValueError as error:
+            return RedirectResponse(f"/guilds/{guild_id}/settings?error={quote(str(error))}", status_code=302)
         # ドライラン OFF（隔離の実発動）を含め、付与系の設定はここで認可する。
         # 保存トランザクション内でも同じ状態で再確認する（下の dry_run_disable_authorized）。
         can_assign = role_validation.can_assign_role_hierarchy(guild, dev=session.dev)
@@ -1389,6 +1393,8 @@ def create_app(
                         "changes": {key: fields.get(key) for key in ("channel_id", "auto_role_ids", "enabled")},
                     },
                 },
+                # 表示・認可に使った自動付与ロールが、書き込みまでに変わっていないか確認する。
+                expect_auto_role_ids=list(current.auto_role_ids),
                 **fields,
             )
         except ValueError as error:
@@ -1754,6 +1760,8 @@ def create_app(
                         "changes": {key: fields.get(key) for key in ("channel_id", "auto_role_ids", "enabled")},
                     },
                 },
+                # 表示・認可に使った自動付与ロールが、書き込みまでに変わっていないか確認する。
+                expect_auto_role_ids=list(current.auto_role_ids),
                 **fields,
             )
         except ValueError as error:

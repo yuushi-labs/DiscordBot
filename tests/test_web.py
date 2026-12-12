@@ -254,6 +254,26 @@ def test_overview_counts_match_the_statistics_summary(seeded):
         finally:
             await database.close()
 
+    async def add_future_rows() -> None:
+        database = Database(seeded)
+        await database.connect()
+        try:
+            async with database.transaction() as conn:
+                await conn.execute(
+                    "INSERT INTO detections (guild_id, user_id, rule, heat, action, created_at)"
+                    " VALUES (?, 9, 'future_spam', 3.0, 'delete', date('now', '+1 day'))",
+                    (GOOD_GUILD,),
+                )
+                await conn.execute(
+                    "INSERT INTO punishments (guild_id, user_id, action, reason, created_at)"
+                    " VALUES (?, 9, 'warn', 'future', date('now', '+1 day'))",
+                    (GOOD_GUILD,),
+                )
+        finally:
+            await database.close()
+
+    # 時計のずれなどで「今日より後」の日付が入っても、統計画面と同じく数えない。
+    asyncio.run(add_future_rows())
     counts, summary = asyncio.run(compare())
     assert counts["detections"] == summary["detections_total"]
     assert counts["punishments"] == sum(item["total"] for item in summary["punishments"])
@@ -626,6 +646,46 @@ def test_settings_keeps_saved_roles_missing_from_the_role_list(seeded):
             assert "一覧にないロール" in page.text
     finally:
         bot_bridge.set_snapshot({"ready": False, "guilds": [], "latency_ms": None})
+
+
+def test_settings_invalid_role_id_redirects_instead_of_crashing(seeded):
+    """ID 入力の綴りが違っても 500 にせず、設定画面にエラーを返す。"""
+    bot_bridge.set_snapshot(_ROLE_SNAPSHOT)
+    try:
+        app = create_app(settings=web_settings(seeded.parent), oauth_client=FakeOAuth())
+        with TestClient(app) as client:
+            me = login(client)
+            response = client.post(
+                f"/guilds/{GOOD_GUILD}/settings",
+                data={"csrf": me["csrf"], "preset": "standard", "admin_role_ids": ["", "1"], "exempt_role_ids": "abc"},
+                follow_redirects=False,
+            )
+            assert response.status_code == 302
+            assert "error=" in response.headers["location"]
+    finally:
+        bot_bridge.set_snapshot({"ready": False, "guilds": [], "latency_ms": None})
+
+
+def test_welcome_update_rejects_a_concurrent_auto_role_change(tmp_path):
+    """認可に使った自動付与ロールが書き込みまでに変わっていたら、保存しない（権限昇格を防ぐ）。"""
+    from services import welcome as welcome_service
+
+    async def run() -> None:
+        database = Database(tmp_path / "cas.db")
+        await database.connect()
+        try:
+            await welcome_service.update_settings(database, GOOD_GUILD, auto_role_ids=[1])
+            with pytest.raises(ValueError):
+                await welcome_service.update_settings(
+                    database, GOOD_GUILD, enabled=True, expect_auto_role_ids=[]
+                )
+            assert (await welcome_service.get_settings(database, GOOD_GUILD)).enabled is False
+            # 変わっていなければ保存できる。
+            await welcome_service.update_settings(database, GOOD_GUILD, enabled=True, expect_auto_role_ids=[1])
+        finally:
+            await database.close()
+
+    asyncio.run(run())
 
 
 def test_settings_keeps_a_saved_default_role_as_a_legacy_option(seeded):

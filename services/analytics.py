@@ -50,7 +50,7 @@ async def punishment_breakdown(db: Database, guild_id: int, *, days: int = 30) -
         """
         SELECT action, COUNT(*) AS total
         FROM punishments
-        WHERE guild_id = ? AND substr(created_at, 1, 10) >= date('now', ?)
+        WHERE guild_id = ? AND substr(created_at, 1, 10) >= date('now', ?) AND substr(created_at, 1, 10) <= date('now')
         GROUP BY action
         ORDER BY total DESC, action ASC
         """,
@@ -67,7 +67,7 @@ async def detection_rules(db: Database, guild_id: int, *, days: int = 30) -> lis
         """
         SELECT rule, COUNT(*) AS total
         FROM detections
-        WHERE guild_id = ? AND substr(created_at, 1, 10) >= date('now', ?)
+        WHERE guild_id = ? AND substr(created_at, 1, 10) >= date('now', ?) AND substr(created_at, 1, 10) <= date('now')
         GROUP BY rule
         ORDER BY total DESC, rule ASC
         """,
@@ -199,13 +199,15 @@ async def overview_counts(db: Database, guild_id: int, *, days: int = 7) -> dict
         return int(row[0]) if row and row[0] is not None else 0
 
     window = _window(days)
+    # 統計画面（日別のバケツ）と同じく、今日より後の日付は数えない。
+    in_window = "substr(created_at, 1, 10) BETWEEN date('now', ?) AND date('now')"
     return {
         "detections": await scalar(
-            "SELECT COUNT(*) FROM detections WHERE guild_id = ? AND substr(created_at, 1, 10) >= date('now', ?)",
+            f"SELECT COUNT(*) FROM detections WHERE guild_id = ? AND {in_window}",
             (int(guild_id), window),
         ),
         "punishments": await scalar(
-            "SELECT COUNT(*) FROM punishments WHERE guild_id = ? AND substr(created_at, 1, 10) >= date('now', ?)",
+            f"SELECT COUNT(*) FROM punishments WHERE guild_id = ? AND {in_window}",
             (int(guild_id), window),
         ),
         "tickets_open": await scalar(
