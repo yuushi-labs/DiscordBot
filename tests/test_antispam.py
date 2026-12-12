@@ -539,7 +539,7 @@ def test_wrapped_link_with_literal_bracket_matches_bare():
     assert antispam.extract_links("[https://example.com/?q=[x]]") == antispam.extract_links(
         "https://example.com/?q=[x]"
     )
-    assert antispam.extract_links("https://example.com/a[b]") == {"https://example.com/a[b"}
+    assert antispam.extract_links("https://example.com/a[b]") == {"https://example.com/a[b]"}
 
 
 def test_wrapped_ipv6_urls_match_bare_urls():
@@ -547,3 +547,8 @@ def test_wrapped_ipv6_urls_match_bare_urls():
     for bare in ("http://[::1]", "http://[::1]/p", "http://[::1]/?q=1", "http://user@[::1]"):
         assert antispam.extract_links(f"[{bare}]") == antispam.extract_links(bare), bare
         assert antispam.extract_links(bare), bare
+
+
+def test_query_bracket_variants_are_different_links():
+    # 7-10: クエリの `]` の有無で URL が違えば、同じリンクとして数えない。
+    assert antispam.extract_links("https://example.com/?q=[x]") != antispam.extract_links("https://example.com/?q=[x")

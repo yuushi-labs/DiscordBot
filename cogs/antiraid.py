@@ -1269,25 +1269,33 @@ class AntiRaid(commands.Cog):
         if last_heat is not None and now - last_heat < tuning.CROSS_SPAM_CLUSTER_COOLDOWN_SECONDS:
             return None
         self._cross_heat[heat_key] = now
-        total_heat, _stage = await heat.register_violation(
-            self.bot.db,
-            message.guild.id,
-            user_id,
-            weight,
-            preset=settings.preset,
-            overrides=settings.overrides,
-        )
-        await detections.record(
-            self.bot.db,
-            guild_id=message.guild.id,
-            user_id=user_id,
-            rule="cross_spam",
-            heat=total_heat,
-            action="log_only" if settings.dry_run else "cross_spam_alert",
-            dry_run=settings.dry_run,
-            channel_id=channel_id,
-            message_id=message_id,
-        )
+        try:
+            total_heat, _stage = await heat.register_violation(
+                self.bot.db,
+                message.guild.id,
+                user_id,
+                weight,
+                preset=settings.preset,
+                overrides=settings.overrides,
+            )
+            await detections.record(
+                self.bot.db,
+                guild_id=message.guild.id,
+                user_id=user_id,
+                rule="cross_spam",
+                heat=total_heat,
+                action="log_only" if settings.dry_run else "cross_spam_alert",
+                dry_run=settings.dry_run,
+                channel_id=channel_id,
+                message_id=message_id,
+            )
+        except Exception:
+            # 書き込みに失敗したらクールダウンも戻す（次の検知で加算できるようにする）。
+            if last_heat is None:
+                self._cross_heat.pop(heat_key, None)
+            else:
+                self._cross_heat[heat_key] = last_heat
+            raise
         return total_heat
 
     async def _handle_local_signals(

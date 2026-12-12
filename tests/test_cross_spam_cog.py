@@ -8,6 +8,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import types
 from datetime import UTC, datetime, timedelta
 from unittest.mock import AsyncMock, MagicMock
@@ -536,3 +537,20 @@ async def test_deferred_write_failure_does_not_skip_moderation(bot, db, monkeypa
     monkeypatch.setattr(heat, "register_violation", boom)
     await cog._flush_deferred_cross(_message("x", author=_member(9840), channel=channel), settings, (GUILD, 9840))
     assert (GUILD, 9840) not in cog._deferred_cross
+
+
+async def test_failed_heat_write_releases_cooldown(bot, db, monkeypatch):
+    # 7-9: 加算の書き込みに失敗したらクールダウンを戻し、次の検知で加算できるようにする。
+    await _enable(db)
+    cog = _cog(bot)
+    channel = _channel()
+    settings = await guild_settings.get_settings(db, GUILD)
+
+    async def boom(*args, **kwargs):
+        raise RuntimeError("db error")
+
+    monkeypatch.setattr(heat, "register_violation", boom)
+    message = _message("x", author=_member(9850), channel=channel)
+    with contextlib.suppress(RuntimeError):
+        await cog._add_cross_heat(message, settings, 9850, 6.0, 100.0, channel_id=CHANNEL)
+    assert (GUILD, 9850) not in cog._cross_heat
