@@ -574,7 +574,7 @@ async def _configured(db, *, threshold: int = 1, emoji: str = "⭐", channel_id:
 async def test_reaction_below_threshold_only_records_a_star(bot, db) -> None:
     cog = bot.get_cog("Starboard")
     await _configured(db, threshold=3)
-    message = _fake_message()
+    message = _fake_message(reactions=[_FakeReaction("⭐", [SimpleNamespace(id=7, bot=False)])])
     channel = _FakeTextChannel(CHANNEL, guild=SimpleNamespace(id=GUILD), message=message)
     board = _FakeTextChannel(BOARD, guild=SimpleNamespace(id=GUILD), name="starboard")
     guild = _fake_guild(channel=channel, board=board, members={7: SimpleNamespace(id=7, bot=False)})
@@ -588,7 +588,8 @@ async def test_reaction_below_threshold_only_records_a_star(bot, db) -> None:
 async def test_reaction_at_threshold_posts_once(bot, db) -> None:
     cog = bot.get_cog("Starboard")
     await _configured(db, threshold=2)
-    message = _fake_message()
+    reactors = [SimpleNamespace(id=7, bot=False)]
+    message = _fake_message(reactions=[_FakeReaction("⭐", reactors)])
     channel = _FakeTextChannel(CHANNEL, guild=SimpleNamespace(id=GUILD), message=message)
     board = _FakeTextChannel(BOARD, guild=SimpleNamespace(id=GUILD), name="starboard")
     guild = _fake_guild(
@@ -597,6 +598,7 @@ async def test_reaction_at_threshold_posts_once(bot, db) -> None:
     with _patched_bot(cog, guild):
         await cog.on_raw_reaction_add(_payload(user_id=7))
         assert board.sent == []
+        reactors.append(SimpleNamespace(id=8, bot=False))
         await cog.on_raw_reaction_add(_payload(user_id=8))
         # 同じ人の連続イベントでも二重投稿しない。
         await cog.on_raw_reaction_add(_payload(user_id=8))
@@ -712,7 +714,7 @@ async def test_forbidden_send_keeps_the_claim_for_recovery(bot, db) -> None:
     """拒否の応答だけでは「送れていない」と決められないので、記録を残して次に履歴で確かめる。"""
     cog = bot.get_cog("Starboard")
     await _configured(db, threshold=1)
-    message = _fake_message()
+    message = _fake_message(reactions=[_FakeReaction("⭐", [SimpleNamespace(id=7, bot=False)])])
     channel = _FakeTextChannel(CHANNEL, guild=SimpleNamespace(id=GUILD), message=message)
     forbidden = discord.Forbidden(SimpleNamespace(status=403, reason="Forbidden"), "Missing Permissions")
     board = _FakeTextChannel(BOARD, guild=SimpleNamespace(id=GUILD), name="starboard", send_error=forbidden)
@@ -728,7 +730,7 @@ async def test_unknown_send_failure_keeps_the_claim_for_retry(bot, db) -> None:
     """5xx・タイムアウトなど届いたか分からない失敗は、記録を残して次の機会に履歴で確かめる。"""
     cog = bot.get_cog("Starboard")
     await _configured(db, threshold=1)
-    message = _fake_message()
+    message = _fake_message(reactions=[_FakeReaction("⭐", [SimpleNamespace(id=7, bot=False)])])
     channel = _FakeTextChannel(CHANNEL, guild=SimpleNamespace(id=GUILD), message=message)
     unavailable = discord.HTTPException(SimpleNamespace(status=503, reason="Service Unavailable"), "boom")
     board = _FakeTextChannel(BOARD, guild=SimpleNamespace(id=GUILD), name="starboard", send_error=unavailable)
@@ -768,7 +770,7 @@ async def test_stale_sending_row_does_not_block_a_later_post(bot, db) -> None:
         star_count=1,
         now=stale,
     )
-    message = _fake_message()
+    message = _fake_message(reactions=[_FakeReaction("⭐", [SimpleNamespace(id=7, bot=False)])])
     channel = _FakeTextChannel(CHANNEL, guild=SimpleNamespace(id=GUILD), message=message)
     board = _FakeTextChannel(BOARD, guild=SimpleNamespace(id=GUILD), name="starboard")
     guild = _fake_guild(channel=channel, board=board, members={7: SimpleNamespace(id=7, bot=False)})
@@ -807,7 +809,9 @@ async def test_stars_from_before_the_start_are_reconciled_from_the_message(bot, 
 async def test_reaction_remove_and_clear_update_the_entry(bot, db) -> None:
     cog = bot.get_cog("Starboard")
     await _configured(db, threshold=2)
-    message = _fake_message()
+    message = _fake_message(
+        reactions=[_FakeReaction("⭐", [SimpleNamespace(id=7, bot=False), SimpleNamespace(id=8, bot=False)])]
+    )
     channel = _FakeTextChannel(CHANNEL, guild=SimpleNamespace(id=GUILD), message=message)
     board = _FakeTextChannel(BOARD, guild=SimpleNamespace(id=GUILD), name="starboard")
     members = {7: SimpleNamespace(id=7, bot=False), 8: SimpleNamespace(id=8, bot=False)}
@@ -1422,3 +1426,67 @@ async def test_child_task_read_inside_a_transaction_is_refused(db) -> None:
     with pytest.raises(RuntimeError):
         async with db.transaction():
             await asyncio.create_task(starboard_service.get_config(db, GUILD))
+
+
+async def test_removing_one_reaction_type_keeps_the_vote(db) -> None:
+    """通常とスーパーの両方を付けている人が片方だけ外しても、票は消えない。"""
+    assert await starboard_service.add_star(db, GUILD, 500, 7, "⭐")
+    assert await starboard_service.add_star(db, GUILD, 500, 7, "⭐", reaction_type=starboard_service.REACTION_BURST)
+    assert await starboard_service.count_stars(db, GUILD, 500, "⭐") == 1
+    assert await starboard_service.remove_star(db, GUILD, 500, 7, "⭐")
+    assert await starboard_service.count_stars(db, GUILD, 500, "⭐") == 1
+    assert await starboard_service.remove_star(db, GUILD, 500, 7, "⭐", reaction_type=starboard_service.REACTION_BURST)
+    assert await starboard_service.count_stars(db, GUILD, 500, "⭐") == 0
+
+
+async def test_replace_stars_records_reaction_types(db) -> None:
+    await starboard_service.add_star(db, GUILD, 500, 9, "⭐")
+    replaced = await starboard_service.replace_stars(
+        db,
+        GUILD,
+        500,
+        {starboard_service.REACTION_NORMAL: [7, 9], starboard_service.REACTION_BURST: [8, 9]},
+        "⭐",
+    )
+    assert replaced == 3
+    assert await starboard_service.count_stars(db, GUILD, 500, "⭐") == 3
+    # 通常だけ外しても、スーパーが残っている 9 の票は残る。
+    assert await starboard_service.remove_star(db, GUILD, 500, 9, "⭐")
+    assert await starboard_service.count_stars(db, GUILD, 500, "⭐") == 3
+
+
+async def test_invalid_board_channel_id_is_not_saved_as_unset(db) -> None:
+    await starboard_service.save_config(db, GUILD, board_channel_id=BOARD, updated_by=7)
+    for invalid in (0, -1, "abc"):
+        with pytest.raises(ValueError):
+            await starboard_service.save_config(db, GUILD, board_channel_id=invalid, updated_by=7)
+    assert (await starboard_service.get_config(db, GUILD)).board_channel_id == BOARD
+    # 明示の None だけが「未設定」。
+    await starboard_service.save_config(db, GUILD, board_channel_id=None, updated_by=7)
+    assert (await starboard_service.get_config(db, GUILD)).board_channel_id is None
+
+
+async def test_allow_is_idempotent_even_at_the_cap(db, monkeypatch) -> None:
+    monkeypatch.setattr(starboard_service, "MAX_ALLOWED_CHANNELS", 2)
+    assert await starboard_service.allow_channel(db, GUILD, CHANNEL)
+    assert await starboard_service.allow_channel(db, GUILD, OTHER_CHANNEL)
+    # 上限に達していても、すでに許可済みならエラーにせず「許可済み」を返す。
+    assert await starboard_service.allow_channel(db, GUILD, CHANNEL) is False
+    with pytest.raises(ValueError):
+        await starboard_service.allow_channel(db, GUILD, 12)
+
+
+async def test_no_reactions_at_all_means_no_votes(bot, db) -> None:
+    """取得できたメッセージにリアクションが無ければ、古い票で転載しない（0 票に直す）。"""
+    cog = bot.get_cog("Starboard")
+    await _configured(db, threshold=2)
+    for user_id in (7, 8, 9):
+        await starboard_service.add_star(db, GUILD, 500, user_id, "⭐")
+    message = _fake_message(reactions=[])
+    channel = _FakeTextChannel(CHANNEL, guild=SimpleNamespace(id=GUILD), message=message)
+    board = _FakeTextChannel(BOARD, guild=SimpleNamespace(id=GUILD), name="starboard")
+    guild = _fake_guild(channel=channel, board=board, members={7: SimpleNamespace(id=7, bot=False)})
+    with _patched_bot(cog, guild):
+        await cog.on_raw_reaction_add(_payload())
+    assert board.sent == []
+    assert await starboard_service.count_stars(db, GUILD, 500, "⭐") == 0

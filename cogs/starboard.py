@@ -63,6 +63,14 @@ def _mention_channel(channel_id: int | None) -> str:
     return f"<#{channel_id}>" if channel_id else "未設定"
 
 
+def _reaction_type(payload: Any) -> str:
+    """raw イベントのリアクションの種類（通常 / スーパー）を返す。"""
+    burst = getattr(getattr(discord, "ReactionType", None), "burst", None)
+    if burst is not None and getattr(payload, "event_type", None) is burst:
+        return starboard_service.REACTION_BURST
+    return starboard_service.REACTION_NORMAL
+
+
 def _has_view_deny(channel: Any) -> bool:
     """ロール・メンバー単位の上書きで「チャンネルを見る」を拒否している人がいるか。
 
@@ -179,7 +187,11 @@ class Starboard(commands.Cog):
         try:
             if not await starboard_service.has_config(self.bot.db, guild_id):
                 return
-            await starboard_service.clear_stars_many(self.bot.db, guild_id, message_ids)
+            # 追加ハンドラと同じメッセージ単位のロックを使い、取得待ちの追加が票を書いた
+            # あとで消す（削除した投稿の票が復活しない）。ロックは ID の小さい順に取る。
+            for message_id in sorted({int(message_id) for message_id in message_ids}):
+                async with self._message_lock(guild_id, message_id):
+                    await starboard_service.clear_stars(self.bot.db, guild_id, message_id)
         except Exception:
             logger.exception(
                 "スターボードのスター記録を片付けられませんでした guild=%s messages=%s",
@@ -268,8 +280,21 @@ class Starboard(commands.Cog):
                 bot_id=getattr(self.bot.user, "id", None),
             ):
                 return
+            # 取得を待つ間に OFF・許可解除・絵文字の変更がありうる。票を書く直前に確かめる。
+            current = await starboard_service.get_publish_state(self.bot.db, guild.id, payload.channel_id)
+            if current is None or not current.active or not current.allowed:
+                return
+            if not starboard_service.matches_emoji(current.emoji, emoji):
+                return
             # 自己スター・Bot のリアクションは `qualifies_reactor()` で弾いている。
-            await starboard_service.add_star(self.bot.db, guild.id, payload.message_id, payload.user_id, emoji)
+            await starboard_service.add_star(
+                self.bot.db,
+                guild.id,
+                payload.message_id,
+                payload.user_id,
+                emoji,
+                reaction_type=_reaction_type(payload),
+            )
             entry = await starboard_service.get_entry(self.bot.db, guild.id, payload.message_id)
             if entry is not None and entry.posted:
                 count = await starboard_service.count_stars(self.bot.db, guild.id, payload.message_id, emoji)
@@ -297,7 +322,12 @@ class Starboard(commands.Cog):
             if not await starboard_service.is_allowed(self.bot.db, guild.id, payload.channel_id):
                 return
             removed = await starboard_service.remove_star(
-                self.bot.db, guild.id, payload.message_id, payload.user_id, emoji
+                self.bot.db,
+                guild.id,
+                payload.message_id,
+                payload.user_id,
+                emoji,
+                reaction_type=_reaction_type(payload),
             )
             if not removed:
                 return
@@ -381,8 +411,13 @@ class Starboard(commands.Cog):
         stored = await starboard_service.count_stars(self.bot.db, guild.id, message.id, emoji)
         reaction = self._matching_reaction(message, emoji)
         if reaction is None:
-            # 取得したメッセージにリアクションの情報が無い（数え直せない）。記録を消さず、
-            # 記録済みの数で判定する（全リアクションが消えた場合はクリアのイベントで片付く）。
+            if not (getattr(message, "reactions", None) or []):
+                # 取得できたメッセージにリアクションが 1 つも無い（＝停止中に全部外された）。
+                # 記録だけが残っているので、数え直して 0 にする。
+                await starboard_service.replace_stars(self.bot.db, guild.id, message.id, {}, emoji)
+                return 0
+            # ほかの絵文字のリアクションはあるが、対象の絵文字が無い（取得が欠けている可能性）。
+            # 記録を消さず、記録済みの数で判定する。
             return stored
         reaction_total = int(getattr(reaction, "count", 0))
         if stored < config.threshold and reaction_total < config.threshold:
@@ -394,20 +429,23 @@ class Starboard(commands.Cog):
         await starboard_service.replace_stars(self.bot.db, guild.id, message.id, users, emoji)
         return await starboard_service.count_stars(self.bot.db, guild.id, message.id, emoji)
 
-    async def _reaction_users(self, reaction: Any, *, author_id: int | None) -> list[int] | None:
+    async def _reaction_users(self, reaction: Any, *, author_id: int | None) -> dict[str, list[int]] | None:
         """リアクションした人のうち、数えてよい人（自己スター・Bot を除く）の ID を集める。
 
         通常リアクションとスーパーリアクションの両方から集める。取得できない（権限不足・
         API エラー）ときは `None`（数え直せない）。
         """
         raw_total = 0
-        collected: set[int] = set()
+        collected: dict[str, list[int]] = {
+            starboard_service.REACTION_NORMAL: [],
+            starboard_service.REACTION_BURST: [],
+        }
         try:
-            types: list[Any] = [None]
+            types: list[tuple[str, Any]] = [(starboard_service.REACTION_NORMAL, None)]
             burst = getattr(getattr(discord, "ReactionType", None), "burst", None)
             if burst is not None:
-                types.append(burst)
-            for type_value in types:
+                types.append((starboard_service.REACTION_BURST, burst))
+            for kind, type_value in types:
                 count = 0
                 async for user in reaction.users(limit=RECONCILE_USER_LIMIT, type=type_value):
                     count += 1
@@ -419,7 +457,7 @@ class Starboard(commands.Cog):
                         author_id=author_id,
                         bot_id=getattr(self.bot.user, "id", None),
                     ):
-                        collected.add(int(user.id))
+                        collected[kind].append(int(user.id))
                     if count >= RECONCILE_USER_LIMIT:
                         break
         except (discord.Forbidden, discord.HTTPException, TypeError):
@@ -436,7 +474,7 @@ class Starboard(commands.Cog):
                 raw_total,
             )
             return None
-        return sorted(collected)
+        return collected
 
     async def _publish(
         self,

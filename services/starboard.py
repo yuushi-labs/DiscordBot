@@ -32,6 +32,10 @@ logger = logging.getLogger(__name__)
 
 # リアクションの絵文字（既定は ⭐）。カスタム絵文字は `name:id` の形で保存する。
 DEFAULT_EMOJI = "⭐"
+# リアクションの種類（通常 / スーパー）。同じ人の 1 票として数えるが、片方だけ外しても票を消さない。
+REACTION_NORMAL = "normal"
+REACTION_BURST = "burst"
+REACTION_TYPES = (REACTION_NORMAL, REACTION_BURST)
 MAX_EMOJI_LENGTH = 64
 # 転載に必要なスター数（既定 3・1〜25）。多すぎる値は実質「転載しない」になるため上限を置く。
 DEFAULT_THRESHOLD = 3
@@ -185,6 +189,14 @@ def normalize_emoji(value: Any) -> str:
     return text
 
 
+def normalize_reaction_type(value: Any) -> str:
+    """リアクションの種類（`normal` / `burst`）を検証する。"""
+    text = str(value or REACTION_NORMAL).strip().lower()
+    if text not in REACTION_TYPES:
+        raise ValueError("リアクションの種類が不正です。")
+    return text
+
+
 def emoji_key(value: Any) -> str:
     """リアクションの絵文字を、設定値と比べられる文字列にする（一致しなければ空文字）。"""
     try:
@@ -314,6 +326,19 @@ def describe_change(key: str, values: dict[str, Any]) -> str:
     return f"{key}: {old} → {new}"
 
 
+def _board_channel_value(fields: dict[str, Any], current: StarboardConfig) -> int | None:
+    """`board_channel_id` の保存値を決める（明示の `None` だけが「未設定」）。
+
+    不正な値（0・負数・数字でない文字列）を「未設定」として黙って保存しない。
+    """
+    if "board_channel_id" not in fields:
+        return current.board_channel_id
+    value = fields["board_channel_id"]
+    if value is None:
+        return None
+    return validate_channel_id(value)
+
+
 def _row_to_config(row: Any) -> StarboardConfig:
     try:
         threshold = validate_threshold(row["threshold"])
@@ -402,9 +427,7 @@ async def save_config(
         new_config = StarboardConfig(
             guild_id=guild_id,
             enabled=bool(fields.get("enabled", current.enabled)),
-            board_channel_id=(
-                _safe_id(fields["board_channel_id"]) if "board_channel_id" in fields else current.board_channel_id
-            ),
+            board_channel_id=_board_channel_value(fields, current),
             emoji=normalize_emoji(fields["emoji"]) if "emoji" in fields else current.emoji,
             threshold=validate_threshold(fields["threshold"]) if "threshold" in fields else current.threshold,
             updated_at=current.updated_at,
@@ -529,6 +552,15 @@ async def allow_channel(
         await cursor.close()
         if row is not None and _safe_id(row["board_channel_id"]) == safe_channel:
             raise ValueError("転載先のチャンネル自身は転載対象にできません。")
+        cursor = await conn.execute(
+            "SELECT 1 FROM starboard_channels WHERE guild_id = ? AND channel_id = ?",
+            (guild_id, safe_channel),
+        )
+        existing = await cursor.fetchone()
+        await cursor.close()
+        if existing is not None:
+            # すでに許可済み（上限に達していても「許可済み」を返す）。
+            return False
         cursor = await conn.execute("SELECT COUNT(*) AS n FROM starboard_channels WHERE guild_id = ?", (guild_id,))
         count_row = await cursor.fetchone()
         await cursor.close()
@@ -563,19 +595,28 @@ async def disallow_channel(db: Database, guild_id: int, channel_id: int) -> bool
 # --------------------------------------------------------------------------- #
 # スターの集計
 # --------------------------------------------------------------------------- #
-async def add_star(db: Database, guild_id: int, source_message_id: int, user_id: int, emoji: str) -> bool:
-    """1 人 1 票のスターを記録する（既に記録済みなら `False`）。"""
+async def add_star(
+    db: Database,
+    guild_id: int,
+    source_message_id: int,
+    user_id: int,
+    emoji: str,
+    *,
+    reaction_type: str = REACTION_NORMAL,
+) -> bool:
+    """スターを記録する（同じ人の同じ種類の付け直しは増えない）。"""
     message_id = validate_channel_id(source_message_id)
     safe_user = validate_channel_id(user_id)
     key = normalize_emoji(emoji)
+    kind = normalize_reaction_type(reaction_type)
     async with db.transaction() as conn:
         cursor = await conn.execute(
             """
-            INSERT INTO starboard_stars (guild_id, source_message_id, user_id, emoji, created_at)
-            VALUES (?, ?, ?, ?, ?)
-            ON CONFLICT(guild_id, source_message_id, user_id, emoji) DO NOTHING
+            INSERT INTO starboard_stars (guild_id, source_message_id, user_id, emoji, reaction_type, created_at)
+            VALUES (?, ?, ?, ?, ?, ?)
+            ON CONFLICT(guild_id, source_message_id, user_id, emoji, reaction_type) DO NOTHING
             """,
-            (guild_id, message_id, safe_user, key, _iso(_now())),
+            (guild_id, message_id, safe_user, key, kind, _iso(_now())),
         )
         created = cursor.rowcount == 1
         await cursor.close()
@@ -588,38 +629,56 @@ async def add_stars(
     source_message_id: int,
     user_ids: list[int],
     emoji: str,
+    *,
+    reaction_type: str = REACTION_NORMAL,
 ) -> None:
     """複数人のスターを 1 トランザクションでまとめて記録する（照合時の拾い直し用）。"""
     message_id = validate_channel_id(source_message_id)
     key = normalize_emoji(emoji)
+    kind = normalize_reaction_type(reaction_type)
     rows = [
-        (guild_id, message_id, int(user_id), key, _iso(_now())) for user_id in user_ids if _safe_id(user_id) is not None
+        (guild_id, message_id, int(user_id), key, kind, _iso(_now()))
+        for user_id in user_ids
+        if _safe_id(user_id) is not None
     ]
     if not rows:
         return
     async with db.transaction() as conn:
         await conn.executemany(
             """
-            INSERT INTO starboard_stars (guild_id, source_message_id, user_id, emoji, created_at)
-            VALUES (?, ?, ?, ?, ?)
-            ON CONFLICT(guild_id, source_message_id, user_id, emoji) DO NOTHING
+            INSERT INTO starboard_stars (guild_id, source_message_id, user_id, emoji, reaction_type, created_at)
+            VALUES (?, ?, ?, ?, ?, ?)
+            ON CONFLICT(guild_id, source_message_id, user_id, emoji, reaction_type) DO NOTHING
             """,
             rows,
         )
 
 
-async def remove_star(db: Database, guild_id: int, source_message_id: int, user_id: int, emoji: str) -> bool:
-    """スターを取り消す（記録が無ければ `False`）。"""
+async def remove_star(
+    db: Database,
+    guild_id: int,
+    source_message_id: int,
+    user_id: int,
+    emoji: str,
+    *,
+    reaction_type: str = REACTION_NORMAL,
+) -> bool:
+    """スターを取り消す（その種類の記録が無ければ `False`）。
+
+    通常とスーパーの両方を付けている人が片方だけ外したときは、もう片方の記録が残るので
+    票は消えない（`count_stars()` は人を重複なく数える）。
+    """
     message_id = validate_channel_id(source_message_id)
     safe_user = validate_channel_id(user_id)
     key = normalize_emoji(emoji)
+    kind = normalize_reaction_type(reaction_type)
     async with db.transaction() as conn:
         cursor = await conn.execute(
             """
             DELETE FROM starboard_stars
-            WHERE guild_id = ? AND source_message_id = ? AND user_id = ? AND emoji = ?
+            WHERE guild_id = ? AND source_message_id = ? AND user_id = ? AND emoji = ? AND reaction_type = ?
             """,
-            (guild_id, message_id, safe_user, key),
+            (guild_id, message_id, safe_user, key, kind),
         )
         removed = cursor.rowcount == 1
         await cursor.close()
@@ -632,7 +691,7 @@ async def count_stars(db: Database, guild_id: int, source_message_id: int, emoji
     async with db.read() as conn:
         cursor = await conn.execute(
             """
-            SELECT COUNT(*) AS n FROM starboard_stars
+            SELECT COUNT(DISTINCT user_id) AS n FROM starboard_stars
             WHERE guild_id = ? AND source_message_id = ? AND emoji = ?
             """,
             (guild_id, int(source_message_id), key),
@@ -693,7 +752,7 @@ async def replace_stars(
     db: Database,
     guild_id: int,
     source_message_id: int,
-    user_ids: list[int],
+    users_by_type: dict[str, list[int]],
     emoji: str,
 ) -> int:
     """そのメッセージのスター記録を、渡した人だけに置き換える（照合時の数え直し）。
@@ -703,8 +762,12 @@ async def replace_stars(
     """
     message_id = validate_channel_id(source_message_id)
     key = normalize_emoji(emoji)
-    unique_ids = list({int(user_id) for user_id in user_ids if _safe_id(user_id) is not None})
-    rows = [(guild_id, message_id, user_id, key, _iso(_now())) for user_id in unique_ids]
+    stamp = _iso(_now())
+    rows: list[tuple[int, int, int, str, str, str]] = []
+    for reaction_type, user_ids in users_by_type.items():
+        kind = normalize_reaction_type(reaction_type)
+        for user_id in {int(value) for value in user_ids if _safe_id(value) is not None}:
+            rows.append((guild_id, message_id, user_id, key, kind, stamp))
     async with db.transaction() as conn:
         await conn.execute(
             "DELETE FROM starboard_stars WHERE guild_id = ? AND source_message_id = ? AND emoji = ?",
@@ -713,13 +776,13 @@ async def replace_stars(
         if rows:
             await conn.executemany(
                 """
-                INSERT INTO starboard_stars (guild_id, source_message_id, user_id, emoji, created_at)
-                VALUES (?, ?, ?, ?, ?)
-                ON CONFLICT(guild_id, source_message_id, user_id, emoji) DO NOTHING
+                INSERT INTO starboard_stars (guild_id, source_message_id, user_id, emoji, reaction_type, created_at)
+                VALUES (?, ?, ?, ?, ?, ?)
+                ON CONFLICT(guild_id, source_message_id, user_id, emoji, reaction_type) DO NOTHING
                 """,
                 rows,
             )
-    return len(rows)
+    return len({row[2] for row in rows})
 
 
 async def get_publish_state(db: Database, guild_id: int, channel_id: int) -> PublishState | None:

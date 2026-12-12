@@ -555,6 +555,8 @@ ALTER TABLE sticky_messages ADD COLUMN pending_content TEXT;
 # - 設定行が無い・OFF のギルドは、リアクションを受けても 1 行も作らない。
 # - 転載対象は `starboard_channels` に許可されたチャンネルだけ（転載先自身は自動で外す）。
 # - 誰が星を付けたかを `starboard_stars` に 1 行ずつ残す（自己スター・Bot は記録しない）。
+#   `reaction_type` は通常リアクションとスーパーリアクションの区別（同じ人の 1 票として
+#   数えつつ、片方だけ外したときに票を消さないため）。
 # - 転載は 1 メッセージにつき 1 件。`board_message_id` が NULL の間は「送信中」で、
 #   送信できたら条件付き UPDATE で ID を記録する（二重投稿を防ぐ）。
 # - `claim_token` は送信を確保した 1 本だけが記録・取り消しできるようにする所有トークン
@@ -588,8 +590,9 @@ CREATE TABLE IF NOT EXISTS starboard_stars (
     source_message_id INTEGER NOT NULL,
     user_id           INTEGER NOT NULL,
     emoji             TEXT    NOT NULL,
+    reaction_type     TEXT    NOT NULL DEFAULT 'normal',
     created_at        TEXT    NOT NULL,
-    PRIMARY KEY (guild_id, source_message_id, user_id, emoji)
+    PRIMARY KEY (guild_id, source_message_id, user_id, emoji, reaction_type)
 );
 CREATE INDEX IF NOT EXISTS idx_starboard_stars_message
     ON starboard_stars (guild_id, source_message_id, emoji);
