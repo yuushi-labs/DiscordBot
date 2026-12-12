@@ -168,7 +168,7 @@
 | `setup:dashboard:ephemeral` | Button | なし（都度 `guild_settings` を読む） | 一般コマンドの返信を実行した人だけに表示する設定を ON/OFF |
 | `setup:dashboard:levels` | Button | なし（都度 `level_config` を読む） | レベル機能の ON/OFF（`/levels toggle` と同じく**管理者限定**。レベル Cog のロック・キャッシュ・OFF 時のバッファ破棄を通し、変更前後を返す） |
 | `setup:dashboard:welcome` | Button | なし（都度 `welcome_settings` を読む） | ウェルカム設定画面（`WelcomeSetupView`）を開く |
-| `setup:welcome:toggle` | Button | なし（都度 `welcome_settings` を読む） | ウェルカムの ON/OFF（応答に「OFF → ON」の形で変更前後） |
+| `setup:welcome:toggle` | Button | なし（都度 `welcome_settings` を読む） | ウェルカムの ON/OFF（応答に「OFF → ON」の形で変更前後）。自動付与ロールがある状態で再開するには `manage_roles` が必要 |
 | `setup:welcome:channel` | ChannelSelect | なし | ウェルカムの通知チャンネルを設定（テキスト限定・Bot の閲覧/送信/埋め込みリンク権限を確認） |
 | `setup:welcome:message` | Button | なし | 文面編集 Modal（`setup:welcome:modal`）を開く |
 | `setup:welcome:modal` | Modal（**固定 custom_id なし**・インスタンスごとに一意・300 秒で失効） | なし | 入室・退室メッセージの文面。変更した項目だけを保存し、`services/welcome` の検証を通す |
@@ -178,6 +178,7 @@
 
 - ウィザード／ダッシュボードの Button・Select は押下のたびに `ensure_setup_operator` で権限を検証する。全体設定（ロール・ログチャンネル・しきい値・バックアップ）を変えるため、**`manage_guild`（または管理者）だけ**が操作できる（設定済みの Mod ロールだけでは操作できない）。
 - ダッシュボードの **レベル ON/OFF** は各機能側の権限線に合わせて **`administrator`** を要求する（`/levels toggle` と同じ）。ウェルカム設定は `/welcome setup` と同じ `manage_guild`。どちらの変更も、詳細監査ログが ON のギルドでは `settings_update` に変更前後を記録する（レベルはレベル Cog の `apply_enabled_change()` 経由）。
+- **ウェルカムを ON に戻すときの権限**: 自動付与ロールが設定されている場合は、参加者へロールを配るため「ロールの管理」権限（`manage_roles`）も要求する（`/welcome` の ON/OFF Button も同じ）。OFF のあいだもロール設定は残るため、権限のない人が再開できないようにしている。
 - ロール選択は、参照用（管理者/Mod・除外）は `@everyone`・`managed`・実行者より上のロールを拒否し（危険権限は許可）、隔離ロール（実際に付与する）は Bot の階層・`managed`・危険権限も検証する。予約ロール（管理者/Mod・除外・隔離）と自動付与・パネルロールの重なり、および隔離ロールと管理者/Mod・除外の兼用は保存時に拒否する。未変更の項目は保存を止めない。
 - ダッシュボードから項目を開いた場合は「編集モード」になり、「次へ」でその項目だけを保存してダッシュボードへ戻る（下書きの未変更値で他の項目を上書きしない）。
 - 数値詳細 Modal は個数・有限性・非負・しきい値の昇順を検証し、不正値なら保存せず既存設定を維持する。

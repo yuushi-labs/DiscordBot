@@ -11,6 +11,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -511,3 +512,79 @@ def test_welcome_modal_does_not_share_a_custom_id():
     second = setup_cog.WelcomeMessagesModal(bot=None, settings=settings)  # type: ignore[arg-type]
     assert first.custom_id != second.custom_id
     assert first.timeout is not None
+
+
+# --------------------------------------------------------------------------- #
+# Qodo 2 回目の指摘（互換コマンドの直列化・確定した差分・ロール再開の権限）
+# --------------------------------------------------------------------------- #
+async def test_backup_legacy_auto_commands_share_the_toggle_lock(bot, db):
+    """`.!backup auto on/off` も toggle と同じロックで直列化する。"""
+    from services import backup as backup_service
+
+    cog = bot.get_cog("Backup")
+    inside: list[bool] = []
+
+    class _RecordingLock:
+        def __init__(self) -> None:
+            self.lock = asyncio.Lock()
+
+        async def __aenter__(self):
+            inside.append(True)
+            await self.lock.acquire()
+            return self
+
+        async def __aexit__(self, *exc):
+            inside.append(False)
+            self.lock.release()
+
+    cog._auto_lock = _RecordingLock()  # type: ignore[assignment]
+    ctx = _Ctx(_guild())
+    await cog.auto_on(ctx)
+    assert inside == [True, False]
+    assert (await backup_service.get_config(db, GUILD)).auto_enabled is True
+    await cog.auto_off(ctx)
+    assert inside == [True, False, True, False]
+    assert (await backup_service.get_config(db, GUILD)).auto_enabled is False
+
+
+async def test_welcome_toggle_reports_the_committed_transition(db):
+    """commit 後の読み直しではなく、トランザクション内で決めた変更前後を返す。"""
+    updated, before = await welcome_service.toggle_enabled(db, GUILD)
+    assert (before, updated.enabled) == (False, True)
+
+    # commit の直後に別の操作が ON に戻しても、返した値は自分の変更を表す。
+    await welcome_service.update_settings(db, GUILD, enabled=True)
+    updated, before = await welcome_service.toggle_enabled(db, GUILD)
+    assert (before, updated.enabled) == (True, False)
+
+
+async def test_welcome_update_settings_reports_committed_changes(db):
+    await welcome_service.update_settings(db, GUILD, join_message="入室（元）", leave_message="退室（元）")
+    changes: dict[str, tuple[object, object]] = {}
+    await welcome_service.update_settings(db, GUILD, changes=changes, join_message="入室（新しい）")
+    assert changes == {"join_message": ("入室（元）", "入室（新しい）")}
+
+    # 正規化して同じ文面になる（前後の空白だけ）変更は差分に数えない。
+    unchanged: dict[str, tuple[object, object]] = {}
+    await welcome_service.update_settings(db, GUILD, changes=unchanged, join_message="  入室（新しい）  ")
+    assert unchanged == {}
+
+
+async def test_setup_welcome_toggle_requires_manage_roles_to_resume_roles(bot, db):
+    """自動付与ロールがある状態で再開するには「ロールの管理」が要る（/welcome と同じ線）。"""
+    await welcome_service.update_settings(db, GUILD, auto_role_ids=[9001], enabled=False)
+    settings = await welcome_service.get_settings(db, GUILD)
+    interaction = _interaction(_guild())
+    original_permission = setup_cog.member_has_permission
+    try:
+        setup_cog.member_has_permission = lambda member, permission: False
+        problem = setup_cog.welcome_enable_problem(interaction, settings)
+        assert problem is not None and "ロールの管理" in problem
+        setup_cog.member_has_permission = lambda member, permission: True
+        assert setup_cog.welcome_enable_problem(interaction, settings) is None
+    finally:
+        setup_cog.member_has_permission = original_permission
+    # 自動付与ロールが無ければ、ロールの管理権限が無くても有効化できる。
+    await welcome_service.update_settings(db, GUILD, auto_role_ids=[])
+    await welcome_service.toggle_enabled(db, GUILD)  # 何度でも反転できる（前提の確認）
+    assert setup_cog.welcome_enable_problem(interaction, await welcome_service.get_settings(db, GUILD)) is None

@@ -81,7 +81,6 @@ _AI_OUT_ACTION_LABELS = {
     "timeout": "削除＋タイムアウト",
 }
 
-# 数値詳細 Modal の入力上限（実用上十分な範囲に制限する）。
 # ウェルカム文面 Modal の寿命（秒）。固定 custom_id を使わないため、開いたまま放置した分は自動で破棄する。
 WELCOME_MODAL_TIMEOUT_SECONDS = 300.0
 
@@ -300,6 +299,19 @@ def welcome_panel_embed(settings: welcome_service.WelcomeSettings, guild: discor
             note += "\n自動付与ロールは参加時に付与されます。"
         field(embed, "⚠️ 通知先が未設定です", note, inline=False)
     return embed
+
+
+def welcome_enable_problem(interaction: discord.Interaction, settings: welcome_service.WelcomeSettings) -> str | None:
+    """ウェルカムを ON に戻してよいか（自動付与ロールの再開は「ロールの管理」が必要）。
+
+    OFF のあいだも自動付与ロールの設定は残る。ON にすると参加者へロールを配るため、
+    ロールを管理できない人が有効化できないようにする（`/welcome setup` と同じ線）。
+    """
+    if settings.enabled or not settings.auto_role_ids:
+        return None
+    if member_has_permission(interaction.user, "manage_roles"):
+        return None
+    return "自動付与ロールが設定されています。有効にするには「ロールの管理」権限が必要です。"
 
 
 async def _record_setup_change(
@@ -1594,25 +1606,29 @@ class WelcomeMessagesModal(discord.ui.Modal, title="ウェルカムメッセー�
         join_message = str(self.join_message.value)
         leave_message = str(self.leave_message.value)
         fields: dict[str, object] = {}
-        changed: list[str] = []
         if join_message != self._original_join:
             fields["join_message"] = join_message
-            changed.append("入室メッセージ")
         if leave_message != self._original_leave:
             fields["leave_message"] = leave_message
-            changed.append("退室メッセージ")
         # DB と監査記録の前に応答を保留する（3 秒の期限切れで「失敗」に見せない）。
         await interaction.response.defer()
+        # 監査記録には「送信内容」ではなく、サービスがトランザクション内で確定した差分を使う
+        # （正規化で同じ文面になった・別の管理者が先に同じ変更をした場合を「変更」と数えない）。
+        committed: dict[str, tuple[object, object]] = {}
         try:
             if fields:
                 # 文字数・空文字の検証はサービス層（`/welcome` と同じ規則）に任せる。
-                updated = await welcome_service.update_settings(self.bot.db, interaction.guild.id, **fields)
+                updated = await welcome_service.update_settings(
+                    self.bot.db, interaction.guild.id, changes=committed, **fields
+                )
             else:
                 updated = await welcome_service.get_settings(self.bot.db, interaction.guild.id)
         except ValueError as error:
             await interaction.followup.send(embed=error_embed("保存できません", str(error)), ephemeral=True)
             return
-        if not fields:
+        labels = {"join_message": "入室メッセージ", "leave_message": "退室メッセージ"}
+        changed = [labels[key] for key in committed if key in labels]
+        if not changed:
             await self._edit_panel(interaction, updated)
             await interaction.followup.send(
                 embed=info_embed("変更はありません", "文面は変わっていません。"), ephemeral=True
@@ -1670,11 +1686,27 @@ class WelcomeSetupView(discord.ui.View):
             return
         if interaction.guild is None:
             return
+        current = await welcome_service.get_settings(self.bot.db, interaction.guild.id)
+        if (
+            not current.enabled
+            and current.auto_role_ids
+            and not member_has_permission(interaction.user, "manage_roles")
+        ):
+            # OFF のあいだも自動付与ロールの設定は残る。再開すると参加者へロールを配るため、
+            # ロールを管理できない人が有効化できないようにする（`/welcome setup` と同じ線）。
+            await interaction.response.send_message(
+                embed=error_embed(
+                    "有効にできません",
+                    "自動付与ロールが設定されています。有効にするには「ロールの管理」権限が必要です。",
+                ),
+                ephemeral=True,
+            )
+            return
         # 設定の保存の前に応答を保留する（3 秒の期限切れで「失敗」に見せない）。
         await interaction.response.defer()
         # 反転はサービス側の 1 トランザクションで行う（読んでから反転すると同時操作で失われる）。
-        updated = await welcome_service.toggle_enabled(self.bot.db, interaction.guild.id)
-        was_enabled = not updated.enabled
+        # 変更前後の値もサービスが返す（commit 後の読み直しで別の操作の結果を混ぜない）。
+        updated, was_enabled = await welcome_service.toggle_enabled(self.bot.db, interaction.guild.id)
         note = f"ウェルカム: {'ON' if was_enabled else 'OFF'} → {'ON' if updated.enabled else 'OFF'}"
         await _record_setup_change(self.bot, interaction.guild, actor=interaction.user, changes=[note])
         await interaction.edit_original_response(
@@ -1744,9 +1776,13 @@ class WelcomeSetupView(discord.ui.View):
                 return
         # 設定の保存の前に応答を保留する（3 秒の期限切れで「失敗」に見せない）。
         await interaction.response.defer()
-        current = await welcome_service.get_settings(self.bot.db, interaction.guild.id)
-        updated = await welcome_service.update_settings(self.bot.db, interaction.guild.id, channel_id=target.id)
-        if current.channel_id == target.id:
+        # 監査記録には、サービスがトランザクション内で確定した変更前後を使う。
+        committed: dict[str, tuple[object, object]] = {}
+        updated = await welcome_service.update_settings(
+            self.bot.db, interaction.guild.id, changes=committed, channel_id=target.id
+        )
+        change = committed.get("channel_id")
+        if change is None:
             await interaction.edit_original_response(
                 embed=welcome_panel_embed(updated, interaction.guild), view=WelcomeSetupView(self.bot)
             )
@@ -1754,7 +1790,7 @@ class WelcomeSetupView(discord.ui.View):
                 embed=info_embed("変更はありません", f"通知先はすでに {target.mention} です。"), ephemeral=True
             )
             return
-        old_label = f"<#{current.channel_id}>" if current.channel_id else "未設定"
+        old_label = f"<#{change[0]}>" if change[0] else "未設定"
         await _record_setup_change(
             self.bot,
             interaction.guild,

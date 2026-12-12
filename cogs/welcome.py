@@ -226,18 +226,35 @@ class WelcomeView(discord.ui.View):
             return
         if interaction.guild is None:
             return
-        updated = await welcome_service.toggle_enabled(
+        current = await welcome_service.get_settings(interaction.client.db, interaction.guild.id)  # type: ignore[attr-defined]
+        if (
+            not current.enabled
+            and current.auto_role_ids
+            and not member_has_permission(interaction.user, "manage_roles")
+        ):
+            # OFF のあいだも自動付与ロールの設定は残る。再開すると参加者へロールを配るため、
+            # ロールを管理できない人が有効化できないようにする（`/welcome setup` と同じ線）。
+            await interaction.response.send_message(
+                embed=error_embed(
+                    "有効にできません",
+                    "自動付与ロールが設定されています。有効にするには「ロールの管理」権限が必要です。",
+                ),
+                ephemeral=True,
+            )
+            return
+        updated, _was_enabled = await welcome_service.toggle_enabled(
             interaction.client.db,
             interaction.guild.id,  # type: ignore[attr-defined]
         )
         await interaction.response.edit_message(embed=settings_embed(updated, interaction.guild))
-        await interaction.followup.send(
-            embed=success_embed(
-                "設定を変更しました",
-                "ウェルカムを有効にしました。" if updated.enabled else "ウェルカムを無効にしました。",
-            ),
-            ephemeral=True,
-        )
+        body = "ウェルカムを有効にしました。" if updated.enabled else "ウェルカムを無効にしました。"
+        if updated.auto_role_ids:
+            body += (
+                "\n自動付与ロールが設定されているため、参加時のロール付与も再開します。"
+                if updated.enabled
+                else "\n自動付与ロールが設定されているため、その付与も停止します。"
+            )
+        await interaction.followup.send(embed=success_embed("設定を変更しました", body), ephemeral=True)
 
 
 class Welcome(commands.Cog):

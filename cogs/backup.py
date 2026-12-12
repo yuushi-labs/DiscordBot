@@ -1013,7 +1013,9 @@ class Backup(commands.Cog):
     @commands.guild_only()
     @commands.has_guild_permissions(manage_guild=True)
     async def auto_on(self, ctx: commands.Context) -> None:
-        await self._save_auto(ctx, auto_enabled=True)
+        # `auto_toggle` と同じロックで直列化する（反転の読み取りとすれ違わないように）。
+        async with self._auto_lock:
+            await self._save_auto(ctx, auto_enabled=True)
 
     @auto_group.command(
         name="off",
@@ -1023,7 +1025,9 @@ class Backup(commands.Cog):
     @commands.guild_only()
     @commands.has_guild_permissions(manage_guild=True)
     async def auto_off(self, ctx: commands.Context) -> None:
-        await self._save_auto(ctx, auto_enabled=False)
+        # `auto_toggle` と同じロックで直列化する（反転の読み取りとすれ違わないように）。
+        async with self._auto_lock:
+            await self._save_auto(ctx, auto_enabled=False)
 
     @auto_group.command(name="interval", description="定期自動保存の間隔（時間）を変更します。")
     @app_commands.describe(
