@@ -54,15 +54,24 @@ def strong_signals(
     mention_count: int = 0,
     everyone: bool = False,
     own_invite_codes: set[str] | None = None,
+    include_invites: bool = True,
 ) -> list[GuardSignal]:
-    """外部 Bot・Webhook の投稿から、削除の対象になる強いシグナルだけを返す。"""
+    """外部 Bot・Webhook の投稿から、削除の対象になる強いシグナルだけを返す。
+
+    `include_invites=False` は招待一覧を取得できなかったときに使う（自サーバーの招待か
+    どうかを確かめられないまま、正規の招待を含む投稿を削除しないため）。
+    """
     detected = antispam.detect_signals(
         content,
         mention_count=mention_count,
         everyone=everyone,
         own_invite_codes=own_invite_codes,
     )
-    return [GuardSignal(signal.kind, signal.detail) for signal in detected if signal.kind in STRONG_SIGNAL_KINDS]
+    return [
+        GuardSignal(signal.kind, signal.detail)
+        for signal in detected
+        if signal.kind in STRONG_SIGNAL_KINDS and (include_invites or signal.kind != "invite")
+    ]
 
 
 def signal_rule(signals: Sequence[GuardSignal]) -> str:

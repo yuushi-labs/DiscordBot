@@ -1406,12 +1406,13 @@ class AntiRaid(commands.Cog):
         is_webhook = webhook_id is not None
         if self._guard_source_allowed(message, settings, webhook_id):
             return
-        own_invite_codes, _verified = await self._own_invite_codes(guild)
+        own_invite_codes, invites_verified = await self._own_invite_codes(guild)
         signals = bot_guard.strong_signals(
             _message_scan_text(message),
             mention_count=len(message.mentions) + len(message.role_mentions),
             everyone=message.mention_everyone,
             own_invite_codes=own_invite_codes,
+            include_invites=invites_verified,
         )
         if not signals:
             return
