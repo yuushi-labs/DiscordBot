@@ -486,6 +486,32 @@ async def test_circuit_breaker_probes_one_call_after_cooldown(db):
     assert breaker.available(now=112.0) is False
 
 
+async def test_stale_normal_call_cannot_release_current_probe(db):
+    """停止前に送った通常コールの終了が、別のコールの試験権を奪わない（許可証で識別する）。"""
+    breaker = ai_moderation.CircuitBreaker(threshold=1, cooldown_seconds=10.0)
+    # 通常コール（試験権なし）を取得した後、別の失敗でブレーカーが開く。
+    stale_normal = breaker.acquire(now=0.0)
+    assert stale_normal is not None and stale_normal.is_probe is False
+    breaker.record_failure(now=0.0)
+    assert breaker.open is True
+    # 冷却後に別のコールが試験権を取得する。
+    probe = breaker.acquire(now=11.0)
+    assert probe is not None and probe.is_probe is True
+    # 古い通常コールがキャンセルされて返上しても、現在の試験権は維持される。
+    breaker.release_probe(stale_normal)
+    assert breaker._probe_in_flight is True
+    assert breaker.acquire(now=11.0) is None
+    # 古い通常コールの成功・失敗の記録でも、現在の試験状態は変わらない。
+    breaker.record_success(stale_normal)
+    assert breaker.open is True and breaker._probe_in_flight is True
+    breaker.record_failure(stale_normal, now=11.0)
+    assert breaker._probe_in_flight is True
+    # 試験権を持つコール自身の返上でのみ解放される。
+    breaker.release_probe(probe)
+    assert breaker._probe_in_flight is False
+    assert breaker.acquire(now=11.0) is not None
+
+
 async def test_startup_recovery_runs_without_api_key(db):
     config = make_config(api_key="", monthly_budget_usd=1.0)
     reservation = await ai_moderation.reserve(db, cycle="2026-12-17", estimated_tokens=700, config=config)
