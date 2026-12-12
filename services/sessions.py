@@ -145,6 +145,29 @@ def _row(row: aiosqlite.Row, *, token_key: str = "") -> StoredSession:
     )
 
 
+async def _migrate_plaintext_token(db: Database, stored_key: str, token: str, token_key: str) -> bool:
+    """旧版が保存した平文のアクセストークンを、読み出し時に暗号文へ置き換える。
+
+    暗号化が入る前に作られたセッションは `access_token` が平文のまま残る。有効期限が来るまで
+    そのまま使うと、DB やバックアップが漏れたときに Discord のトークンが読めてしまう。
+    平文のままの値（`AND access_token = ?`）だけを条件付きで置き換え、別のコルーチンが
+    同時に暗号化を済ませていた場合は何もしない。
+    """
+    if not token_key:
+        return False
+    encrypted = encrypt_token(token, token_key, stored_key)
+    if not encrypted.startswith(ENCRYPTED_PREFIX):
+        return False
+    async with db.transaction() as conn:
+        cursor = await conn.execute(
+            "UPDATE web_sessions SET access_token = ? WHERE session_id = ? AND access_token = ?",
+            (encrypted, stored_key, token),
+        )
+        migrated = cursor.rowcount == 1
+        await cursor.close()
+    return migrated
+
+
 async def create(
     db: Database,
     session_id: str,
@@ -230,6 +253,14 @@ async def get(db: Database, session_id: str, *, now: int | None = None, token_ke
     stored = _row(row, token_key=token_key)
     if stored.expired(now):
         return None
+    raw_token = row["access_token"]
+    if token_key and raw_token and not str(raw_token).startswith(ENCRYPTED_PREFIX):
+        # 暗号化前の平文トークン（旧版のセッション）。読み出し時に暗号化へ移行し、
+        # DB ・バックアップに平文が残る時間を最短にする。移行に失敗してもログインは続ける。
+        try:
+            await _migrate_plaintext_token(db, str(row["session_id"]), str(raw_token), token_key)
+        except Exception:  # noqa: BLE001 - 移行の失敗でログインを止めない
+            logger.warning("旧形式（平文）のアクセストークンを暗号化へ移行できませんでした", exc_info=True)
     # 呼び出し側（Web）は生の `session_id` で delete / update_guilds を呼ぶ。
     stored.session_id = session_id
     return stored

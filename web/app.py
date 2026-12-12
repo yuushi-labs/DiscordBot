@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import hmac
+import json
 import logging
 import math
 import re
@@ -250,6 +251,45 @@ def _to_int(value: Any) -> int | None:
         return int(text)
     except ValueError:
         return None
+
+
+AUDIT_DETAIL_PREVIEW_CHARS = 300
+
+
+def format_audit_detail(detail: Any, *, limit: int = AUDIT_DETAIL_PREVIEW_CHARS) -> str:
+    """監査ログの「内容」を画面用の 1 行にする。
+
+    保存値は dict なので、そのまま出すと Python の表記（`{'actor_id': '1', ...}`）の
+    長い 1 行になり、設定変更の履歴では `before` の全設定まで並んで読めない。
+    JSON（日本語はそのまま）にし、長い場合は末尾を切って読める長さに収める。
+    """
+    if detail in (None, "", {}):
+        return "—"
+    if isinstance(detail, str):
+        text = detail
+    else:
+        try:
+            # `default=str` は使わない。保存値は JSON なので、直列化できない値が
+            # 入っていた場合は中身（`__str__`）を画面に出さず、表示しない扱いにする。
+            text = json.dumps(detail, ensure_ascii=False, separators=(",", ":"))
+        except (TypeError, ValueError):
+            logger.warning("監査ログの内容を JSON にできませんでした type=%s", type(detail).__name__)
+            return "（表示できません）"
+    # CRLF / CR / LF をまとめて空白にする（Windows 由来の値でも 1 行にする）。
+    text = text.replace("\r\n", " ").replace("\r", " ").replace("\n", " ")
+    return text if len(text) <= limit else text[: limit - 1] + "…"
+
+
+def analytics_period(value: Any, *, default: int = 30, maximum: int = 90) -> int:
+    """統計の表示期間（日数）を 1〜`maximum` に丸める。
+
+    画面の URL は誰でも書き換えられる（古いブックマーク・手入力・空の `?days=`）ため、
+    解釈できない値でページ全体を 422 にしない。読めない値は既定の期間で表示する。
+    """
+    number = _to_int(value)
+    if number is None:
+        return default
+    return max(1, min(number, maximum))
 
 
 def _require_int(value: Any, *, field_name: str) -> int | None:
@@ -1432,11 +1472,12 @@ def create_app(
     async def analytics_page(
         request: Request,
         guild_id: int,
-        days: int = 30,
+        days: str | None = None,
         session: Session = Depends(page_session),
     ) -> HTMLResponse:
         guild = await guild_access(session, guild_id)
-        period = max(1, min(int(days or 30), 90))
+        # `?days=abc` や空の `?days=` でもページを出す（既定の 30 日で表示する）。
+        period = analytics_period(days)
         data = await analytics.summary(db(request), guild_id, days=period)
         data["status"] = {
             "ready": bool(bot_bridge.get_snapshot().get("ready")),
@@ -1498,6 +1539,7 @@ def create_app(
             tickets=await analytics.ticket_summary(database, guild_id, include_staff=False),
             usage=await analytics.usage_summary(database, guild_id),
             audit=audit,
+            audit_details={log.id: format_audit_detail(log.detail) for log in audit},
             channels=snapshot.get("channels") or [],
             punishment_labels=PUNISHMENT_LABELS,
             log_kinds=LOG_KINDS,

@@ -124,7 +124,7 @@
           <td class="nowrap">{{ log.created_at[:16].replace('T', ' ') }}</td>
           <td>{{ log.actor }}</td>
           <td><code>{{ log.action }}</code></td>
-          <td class="muted small">{{ log.detail }}</td>
+          <td class="muted small">{{ audit_details.get(log.id, '—') }}</td>
         </tr>
         {% endfor %}
       </tbody>

@@ -18,6 +18,22 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 
+def display_reason(reason: str | None) -> str:
+    """利用者が入力した理由を、Embed に出す直前に安全な 1 行へ整える。
+
+    理由は誰でも入力できるため、改行とマークダウン（太字・見出し・引用・コード・
+    リンク）をそのまま出すと、Bot の通知を装った見た目や、埋め込みの行の偽装ができる。
+    表示のときだけ 1 行にまとめ、マークダウン（太字・引用・コード・リンク）と
+    メンション（`<@123>` / `@everyone`）を崩し、保存する値（`services/afk.py`）は変えない。
+    """
+    text = " ".join(str(reason or "").split())
+    if not text:
+        return afk_service.DEFAULT_REASON
+    # メンション（`<@123>` / `<@&123>`）も無効化する。Embed は ping しないが、
+    # 生の `<@123>` が並ぶと壊れた表示になるため、`escape_mentions` で崩す。
+    return discord.utils.escape_markdown(discord.utils.escape_mentions(text))
+
+
 class Afk(commands.Cog):
     def __init__(self, bot: DiscordBot) -> None:
         self.bot = bot
@@ -33,7 +49,7 @@ class Afk(commands.Cog):
             await personal_reply(ctx, embed=error_embed("登録できません", str(error)), mention_author=False)
             return
         embed = success_embed("離席中に設定しました", "メンションされたときに離席中と理由を自動で返します。")
-        embed.add_field(name="理由", value=state.reason, inline=False)
+        embed.add_field(name="理由", value=display_reason(state.reason), inline=False)
         embed.add_field(name="解除", value="このサーバーで通常のメッセージを送ると自動で解除されます。", inline=False)
         await personal_reply(ctx, embed=embed, mention_author=False)
 
@@ -67,7 +83,7 @@ class Afk(commands.Cog):
                 await message.channel.send(
                     embed=success_embed(
                         "おかえりなさい！",
-                        f"{author.mention} さんの AFK を解除しました（理由: {previous.reason}）。\n"
+                        f"{author.mention} さんの AFK を解除しました（理由: {display_reason(previous.reason)}）。\n"
                         f"{afk_service.summary(previous)}",
                     ),
                     allowed_mentions=discord.AllowedMentions(users=False),
@@ -93,7 +109,7 @@ class Afk(commands.Cog):
                     logger.exception("AFK のメンション件数を更新できませんでした")
                     count = state.mention_count
                 suffix = f"（離席中に {count} 件メンションされています）" if count else ""
-                lines.append(f"{member.mention} は離席中です（理由: {state.reason}）{suffix}")
+                lines.append(f"{member.mention} は離席中です（理由: {display_reason(state.reason)}）{suffix}")
         if not lines:
             return
         try:
