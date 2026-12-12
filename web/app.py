@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import hmac
+import json
 import logging
 import math
 import re
@@ -250,6 +251,29 @@ def _to_int(value: Any) -> int | None:
         return int(text)
     except ValueError:
         return None
+
+
+AUDIT_DETAIL_PREVIEW_CHARS = 300
+
+
+def format_audit_detail(detail: Any, *, limit: int = AUDIT_DETAIL_PREVIEW_CHARS) -> str:
+    """監査ログの「内容」を画面用の 1 行にする。
+
+    保存値は dict なので、そのまま出すと Python の表記（`{'actor_id': '1', ...}`）の
+    長い 1 行になり、設定変更の履歴では `before` の全設定まで並んで読めない。
+    JSON（日本語はそのまま）にし、長い場合は末尾を切って読める長さに収める。
+    """
+    if detail in (None, "", {}):
+        return "—"
+    if isinstance(detail, str):
+        text = detail
+    else:
+        try:
+            text = json.dumps(detail, ensure_ascii=False, separators=(",", ":"), default=str)
+        except (TypeError, ValueError):
+            text = str(detail)
+    text = text.replace("\n", " ")
+    return text if len(text) <= limit else text[: limit - 1] + "…"
 
 
 def analytics_period(value: Any, *, default: int = 30, maximum: int = 90) -> int:
@@ -1511,6 +1535,7 @@ def create_app(
             tickets=await analytics.ticket_summary(database, guild_id, include_staff=False),
             usage=await analytics.usage_summary(database, guild_id),
             audit=audit,
+            audit_details={log.id: format_audit_detail(log.detail) for log in audit},
             channels=snapshot.get("channels") or [],
             punishment_labels=PUNISHMENT_LABELS,
             log_kinds=LOG_KINDS,

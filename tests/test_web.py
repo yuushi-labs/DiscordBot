@@ -1802,3 +1802,33 @@ def test_analytics_page_tolerates_unreadable_days_parameter(seeded):
         # 範囲外の値は 1〜90 日に丸める。
         clamped = client.get(f"/guilds/{GOOD_GUILD}/analytics?days=1000").text
         assert "検知（90日）" in clamped
+
+
+def test_logs_page_renders_audit_detail_as_readable_json(seeded):
+    """監査ログの「内容」は Python の dict 表記ではなく、読める JSON（1 行・上限付き）で出す。"""
+    app = create_app(settings=web_settings(seeded.parent), oauth_client=FakeOAuth())
+    with TestClient(app) as client:
+        me = login(client)
+        response = client.put(
+            f"/api/guilds/{GOOD_GUILD}/settings",
+            json={"preset": "strict", "csrf": me["csrf"]},
+        )
+        assert response.status_code == 200, response.text
+        page = client.get(f"/guilds/{GOOD_GUILD}/logs?kind=audit")
+        assert page.status_code == 200
+        assert "settings.update" in page.text
+        # JSON 表記（ダブルクォート＝HTML では `&#34;`）で出し、Python の repr（{'…'}）は出さない。
+        assert "&#34;preset&#34;" in page.text
+        assert "{&#39;" not in page.text and "{'" not in page.text
+
+
+def test_format_audit_detail_clips_long_values():
+    from web.app import AUDIT_DETAIL_PREVIEW_CHARS, format_audit_detail
+
+    assert format_audit_detail(None) == "—"
+    assert format_audit_detail({}) == "—"
+    assert format_audit_detail("そのまま") == "そのまま"
+    text = format_audit_detail({"settings": {"before": {"x": 1}}, "memo": "あ" * 1000})
+    assert len(text) <= AUDIT_DETAIL_PREVIEW_CHARS
+    assert text.endswith("…")
+    assert "\n" not in format_audit_detail({"memo": "1行目\n2行目"})
