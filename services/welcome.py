@@ -9,7 +9,7 @@ import json
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 
-from services import dashboard, role_conflicts, tuning
+from services import dashboard, role_conflicts, role_validation, tuning
 from services.database import Database
 
 DEFAULT_JOIN_MESSAGE = "**{user}** さん、{server} へようこそ！現在のメンバー数は {count} 人です。"
@@ -229,13 +229,34 @@ async def update_settings(
     guild_id: int,
     *,
     audit: dict[str, object] | None = None,
+    expect_auto_role_ids: list[int] | None = None,
+    expect_enabled: bool | None = None,
     **fields: object,
 ) -> WelcomeSettings:
+    """ウェルカム設定を更新する。
+
+    `expect_auto_role_ids` / `expect_enabled` を渡すと、書き込みトランザクションの中で
+    読み直した自動付与ロール・有効状態がその値と一致するときだけ保存する
+    （**このリクエストの認可に使った状態**から変わっていたら `ValueError`）。
+    認可はリクエストの先頭で読んだ状態で判断しているため、認可から書き込みまでの間に
+    別の管理者がロールを足したり自動付与を止めたりした場合に、権限のない保存が
+    それを上書きしてしまう経路を塞ぐ（ページを開いてから保存するまでの変化ではなく、
+    同じリクエスト内の読み直しとの比較であることに注意）。
+    """
     unknown = set(fields) - _SETTABLE
     if unknown:
         raise ValueError(f"変更できない設定です: {', '.join(sorted(unknown))}")
     async with db.transaction() as conn:
         current = await get_settings(db, guild_id)
+        if expect_auto_role_ids is not None and not role_validation.ids_equal(
+            current.auto_role_ids, list(expect_auto_role_ids)
+        ):
+            # 並び順の違いは同じ設定として扱う（追加・削除だけを「変わった」とみなす）。
+            raise ValueError("自動付与ロールがほかの操作で変わりました。画面を読み直して、もう一度保存してください。")
+        if expect_enabled is not None and "enabled" in fields and bool(current.enabled) != bool(expect_enabled):
+            raise ValueError(
+                "ウェルカムの有効・無効がほかの操作で変わりました。画面を読み直して、もう一度保存してください。"
+            )
         values = {
             "channel_id": current.channel_id,
             "join_message": current.join_message,

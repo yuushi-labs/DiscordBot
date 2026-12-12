@@ -510,6 +510,22 @@ input:focus, select:focus, textarea:focus { outline: 2px solid var(--accent-soft
 
 .hint-box summary { cursor: pointer; font-weight: 700; }
 .hint-box[open] summary { margin-bottom: 0.6rem; }
+
+/* 詳細設定など、カードごと畳めるようにする（<details class="card">）。 */
+details.card > summary { cursor: pointer; font-weight: 700; font-size: 1.06rem; }
+details.card > summary::marker { color: var(--accent); }
+details.card[open] > summary { margin-bottom: 0.8rem; }
+details.card > summary:focus-visible { outline: 2px solid var(--accent-soft); border-radius: 6px; }
+.card h3 { margin: 1.1rem 0 0.3rem; font-size: 0.98rem; }
+
+/* カードの中の小さな折りたたみ（AI の判定しきい値など）。 */
+.details-inset { margin-top: 0.9rem; padding-top: 0.7rem; border-top: 1px dashed var(--line); }
+.details-inset > summary { cursor: pointer; font-weight: 600; font-size: 0.88rem; color: var(--ink-soft); }
+.details-inset[open] > summary { margin-bottom: 0.7rem; }
+
+/* 複数選択のロール入力は、選択肢が見える高さを確保する。 */
+select[multiple] { padding: 0.35rem; min-height: 9rem; }
+select[multiple] option { padding: 0.15rem 0.3rem; }
 .term-list { margin: 0; font-size: 0.88rem; }
 .term-list dt { font-weight: 700; margin-top: 0.55rem; color: var(--ink); }
 .term-list dt:first-child { margin-top: 0; }

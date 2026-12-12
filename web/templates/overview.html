@@ -59,30 +59,16 @@
         <span class="stat-value">{{ card.detections }}</span>
         <span class="stat-label">7日間の検知</span>
       </a>
-      <a class="stat" href="/guilds/{{ card.id }}/analytics">
-        <span class="stat-value">{{ card.released }}</span>
-        <span class="stat-label">誤検知解除</span>
-      </a>
       <a class="stat" href="/guilds/{{ card.id }}/logs">
         <span class="stat-value">{{ card.punishments }}</span>
         <span class="stat-label">7日間の処罰</span>
       </a>
-    </div>
-    <div class="stat-row">
       <a class="stat" href="/guilds/{{ card.id }}/logs">
         <span class="stat-value">{{ card.tickets_open }}</span>
         <span class="stat-label">対応中チケット</span>
       </a>
-      <a class="stat" href="/guilds/{{ card.id }}/logs">
-        <span class="stat-value">{{ card.tickets_closed }}</span>
-        <span class="stat-label">終了チケット</span>
-      </a>
-      <a class="stat" href="/guilds/{{ card.id }}/logs">
-        <span class="stat-value">{{ card.giveaways_active }}</span>
-        <span class="stat-label">開催中の抽選</span>
-      </a>
     </div>
-    <p class="muted small">7日間のコマンド実行: {{ card.commands.success + card.commands.failure }} 回（成功 {{ card.commands.success }} / 失敗 {{ card.commands.failure }}）</p>
+    <p class="muted small">誤検知解除・終了チケット・抽選などのくわしい数字は <a href="/guilds/{{ card.id }}/analytics">統計</a> にあります。</p>
     <div class="actions">
       <a class="button button-primary" href="/guilds/{{ card.id }}/settings">⚙️ 設定</a>
       <a class="button" href="/guilds/{{ card.id }}/analytics">📊 統計</a>

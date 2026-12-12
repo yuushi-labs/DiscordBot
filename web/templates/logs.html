@@ -8,7 +8,7 @@
   </div>
 </section>
 
-{% if released == 'web' %}<p class="alert alert-ok">検知を解除し、残留 Heat もリセットしました。Discord 上のタイムアウト・隔離ロールは残っているため、必要なら Bot の「誤検知として解除」で解除してください。</p>{% elif released %}<p class="alert alert-ok">誤検知として解除しました。残留 Heat もリセットしました。</p>{% endif %}
+{% if released == 'web' %}<p class="alert alert-ok">検知を解除し、残っている危険度もリセットしました。Discord 上のタイムアウト・隔離ロールは残っているため、必要なら Bot の「誤検知として解除」で解除してください。</p>{% elif released %}<p class="alert alert-ok">誤検知として解除しました。残っている危険度もリセットしました。</p>{% endif %}
 {% if error == 'already_released' %}<p class="alert alert-warn">この検知はすでに解除済みです。</p>{% endif %}
 {% if error == 'not_found' %}<p class="alert alert-error">検知ログが見つかりません。</p>{% endif %}
 
@@ -58,7 +58,7 @@
   <div class="table-wrap">
     <table class="query-table table">
       <thead>
-        <tr><th>日時</th><th>ユーザー</th><th>ルール</th><th>Heat</th><th>処置</th><th>状態</th><th></th></tr>
+        <tr><th>日時</th><th>ユーザー</th><th>ルール</th><th>危険度</th><th>処置</th><th>状態</th><th></th></tr>
       </thead>
       <tbody>
         {% for item in detections %}
@@ -67,7 +67,7 @@
           <td><code>{{ item.user_id }}</code></td>
           <td>{{ item.rule }}</td>
           <td>{{ '%.1f' | format(item.heat) }}</td>
-          <td>{{ item.action }}{% if item.dry_run %} <span class="badge badge-warn">ドライラン</span>{% endif %}</td>
+          <td>{{ item.action }}{% if item.dry_run %} <span class="badge badge-warn">お試し監視</span>{% endif %}</td>
           <td>
             {% if item.released_at %}<span class="badge badge-muted">解除済み</span>
             {% else %}<span class="badge badge-ok">有効</span>{% endif %}
@@ -91,40 +91,25 @@
 </section>
 {% endif %}
 
-<div class="split">
-  {% if active_kind in ('all', 'punishments') %}
-  <section class="card">
-    <h2>処罰履歴</h2>
-    {% if punishments %}
-    <ul class="plain-list">
-      {% for item in punishments %}
-      <li>
-        <strong>{{ punishment_labels.get(item.action, item.action) }}</strong>
-        <code>{{ item.user_id }}</code>
-        <span class="muted small">{{ item.created_at[:16].replace('T', ' ') }}</span>
-        {% if item.reason %}<div class="muted small">{{ item.reason }}</div>{% endif %}
-      </li>
-      {% endfor %}
-    </ul>
-    {% else %}
-    <p class="muted">{% if search %}このキーワードに合う処罰履歴はありません。{% else %}まだ処罰履歴がありません。{% endif %}</p>
-    {% endif %}
-  </section>
+{% if active_kind in ('all', 'punishments') %}
+<section class="card">
+  <h2>処罰履歴</h2>
+  {% if punishments %}
+  <ul class="plain-list">
+    {% for item in punishments %}
+    <li>
+      <strong>{{ punishment_labels.get(item.action, item.action) }}</strong>
+      <code>{{ item.user_id }}</code>
+      <span class="muted small">{{ item.created_at[:16].replace('T', ' ') }}</span>
+      {% if item.reason %}<div class="muted small">{{ item.reason }}</div>{% endif %}
+    </li>
+    {% endfor %}
+  </ul>
+  {% else %}
+  <p class="muted">{% if search %}このキーワードに合う処罰履歴はありません。{% else %}まだ処罰履歴がありません。{% endif %}</p>
   {% endif %}
-
-  <section class="card">
-    <h2>チケット担当者別</h2>
-    {% if tickets.by_staff %}
-    <ul class="plain-list">
-      {% for staff in tickets.by_staff %}
-      <li><code>{{ staff.user_id }}</code> — {{ staff.total }} 件</li>
-      {% endfor %}
-    </ul>
-    {% else %}
-    <p class="muted">まだ担当者が設定されていません。</p>
-    {% endif %}
-  </section>
-</div>
+</section>
+{% endif %}
 
 {% if active_kind in ('all', 'audit') %}
 <section class="card">

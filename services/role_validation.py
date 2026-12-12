@@ -305,10 +305,31 @@ def overlap_problem(groups: dict[str, list[int]], *, changed: set[str] | None = 
     return None
 
 
+def ids_equal(left: Any, right: Any) -> bool:
+    """ID の並びを順序に依存せず比較する。
+
+    複数選択（`<select multiple>`）は画面の並び順（ロール一覧の順）で送られるため、
+    保存値と並び順が違うだけの送信を「変更」と読み替えない。ID の集合として同じなら
+    同じ設定として扱う（追加・削除があれば `False`）。
+    """
+    if isinstance(left, (list, tuple, set)) or isinstance(right, (list, tuple, set)):
+
+        def as_set(value: Any) -> set[str]:
+            if value is None:
+                return set()
+            items = value if isinstance(value, (list, tuple, set)) else [value]
+            return {str(item) for item in items}
+
+        return as_set(left) == as_set(right)
+    return left == right
+
+
 def _unchanged(fields: dict[str, Any], current: Any, keys: frozenset[str]) -> dict[str, Any]:
     if current is None:
         return fields
-    return {key: value for key, value in fields.items() if key in keys and getattr(current, key, None) != value}
+    return {
+        key: value for key, value in fields.items() if key in keys and not ids_equal(getattr(current, key, None), value)
+    }
 
 
 def flag_enabled(value: Any) -> bool:
