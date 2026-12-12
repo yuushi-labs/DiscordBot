@@ -171,6 +171,8 @@ class Levels(commands.Cog):
         self.cooldowns = levels_service.CooldownTracker()
         # 設定の短いキャッシュ（毎メッセージの DB 読み取りを避ける）。
         self._config_cache: dict[int, tuple[levels_service.LevelConfig, float]] = {}
+        # Web からの保存で破棄したあとに古い読み取りが書き戻さないための世代番号。
+        self._config_epoch: dict[int, int] = {}
         # 書き込みと設定変更・管理操作を同じロックで直列化する（OFF やリセットとの競合を防ぐ）。
         self._flush_lock = asyncio.Lock()
 
@@ -194,7 +196,9 @@ class Levels(commands.Cog):
 
     # -- キャッシュ -----------------------------------------------------------
     def forget_config(self, guild_id: int) -> None:
+        # 破棄したあとに「破棄前に始まった読み取り」が古い値を書き戻さないよう、世代を進める。
         self._config_cache.pop(guild_id, None)
+        self._config_epoch[guild_id] = self._config_epoch.get(guild_id, 0) + 1
 
     async def _config_for(self, guild_id: int, *, fresh: bool = False) -> levels_service.LevelConfig:
         now = time.monotonic()
@@ -202,8 +206,10 @@ class Levels(commands.Cog):
             cached = self._config_cache.get(guild_id)
             if cached is not None and cached[1] > now:
                 return cached[0]
+        epoch = self._config_epoch.get(guild_id, 0)
         config = await levels_service.get_config(self.bot.db, guild_id)
-        self._config_cache[guild_id] = (config, now + CONFIG_TTL_SECONDS)
+        if self._config_epoch.get(guild_id, 0) == epoch:
+            self._config_cache[guild_id] = (config, now + CONFIG_TTL_SECONDS)
         return config
 
     # -- XP の加算 -----------------------------------------------------------

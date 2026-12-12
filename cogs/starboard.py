@@ -30,6 +30,7 @@ from discord.ext import commands
 
 from cogs.ui import (
     _clip,
+    channel_has_view_deny,
     error_embed,
     field,
     info_embed,
@@ -87,18 +88,9 @@ def _reaction_type(payload: Any) -> str:
 def _has_view_deny(channel: Any) -> bool:
     """ロール・メンバー単位の上書きで「チャンネルを見る」を拒否している人がいるか。
 
-    `@everyone` が見られても、その人だけは転載先で本文を読めてしまうため、転載元にしない。
-    カテゴリの上書き（同期していない子チャンネルにも効く）も含めて見る。
+    判定の本体は `cogs.ui.channel_has_view_deny`（Web のスナップショット検証と共通）。
     """
-    sources = [getattr(channel, "overwrites", None) or {}]
-    category = getattr(channel, "category", None)
-    if category is not None:
-        sources.append(getattr(category, "overwrites", None) or {})
-    for overwrites in sources:
-        for overwrite in overwrites.values():
-            if getattr(overwrite, "view_channel", None) is False:
-                return True
-    return False
+    return channel_has_view_deny(channel)
 
 
 class Starboard(commands.Cog):

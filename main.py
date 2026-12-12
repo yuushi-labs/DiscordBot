@@ -16,8 +16,9 @@ import uvicorn
 from discord import app_commands
 from discord.ext import commands, tasks
 
-from cogs.ui import error_embed, guild_validation_snapshot
+from cogs.ui import error_embed, guild_validation_snapshot, private_log_channel_problem, snapshot_payload
 from config.settings import Settings, load_settings
+from services import backup as backup_service
 from services import bot_bridge, command_stats
 from services import update as update_service
 from services.database import Database
@@ -151,6 +152,138 @@ def build_web_server(
         forwarded_allow_ips=forwarded_allow_ips or web_settings.forwarded_allow_ips,
     )
     return uvicorn.Server(config)
+
+
+def _cog_for_web_action(bot: commands.Bot, module: str) -> Any:
+    """Web から設定を変えたあとに、その機能の Bot 側キャッシュを捨てる Cog を返す。"""
+    names = {"levels": "Levels", "sticky": "Sticky"}
+    name = names.get(module)
+    return bot.get_cog(name) if name else None
+
+
+async def web_action(bot: DiscordBot, name: str, payload: dict[str, Any]) -> dict[str, Any]:
+    """Web ダッシュボードから Bot 側の処理を呼ぶ（同じイベントループ上で実行する）。
+
+    `services/bot_bridge.py` の操作ランナーとして登録する。Web は Discord の
+    オブジェクトを持たないため、ライブ状態が必要な操作（構成バックアップの作成）と、
+    メモリ上の設定キャッシュの破棄だけをここで受ける。
+    失敗は呼び出し側（Web）へ例外で返し、画面に理由を出す。
+    """
+    guild_id = int(payload.get("guild_id") or 0)
+    if name == "levels.set_enabled":
+        cog = bot.get_cog("Levels")
+        if cog is None:
+            raise RuntimeError("レベル機能の Cog が読み込まれていません。")
+        # コマンドと同じロック・キャッシュ・OFF 時のバッファ破棄を通す（未確定 XP を捨てる）。
+        before, after = await cog.apply_enabled_change(
+            guild_id,
+            enabled=None if payload.get("enabled") is None else bool(payload.get("enabled")),
+            actor_id=payload.get("actor_id"),
+            actor_name=payload.get("actor_name"),
+        )
+        return {"before": bool(before), "after": bool(after)}
+
+    if name in {"channel.check_private", "channel.check_send", "starboard.check_source", "sticky.check_channel"}:
+        guild = bot.get_guild(guild_id)
+        if guild is None:
+            return {"checked": False, "problem": "Bot がこのサーバーに参加していません。"}
+        channel_id = int(payload.get("channel_id") or 0)
+        # 公開範囲・NSFW・権限は変わり得るため、キャッシュを使わず REST で取り直す。
+        try:
+            channel = await guild.fetch_channel(channel_id)
+        except (discord.NotFound, discord.Forbidden):
+            return {"checked": True, "problem": "このサーバーのチャンネルが見つかりません（権限を確認できません）。"}
+        except discord.HTTPException:
+            return {"checked": False, "problem": None}
+        if name == "channel.check_private":
+            return {
+                "checked": True,
+                "problem": private_log_channel_problem(channel, guild, guild.me, label="ログ送信先"),
+            }
+        if name == "channel.check_send":
+            member = guild.me
+            if member is None:
+                return {"checked": True, "problem": "Bot のメンバー情報を取得できません。"}
+            if not channel.permissions_for(member).send_messages:
+                return {"checked": True, "problem": f"{channel.mention} にメッセージを送る権限がありません。"}
+            return {"checked": True, "problem": None}
+
+        if name == "starboard.check_source":
+            cog = bot.get_cog("Starboard")
+            if cog is None:
+                return {"checked": False, "problem": "スターボードの Cog が読み込まれていません。"}
+            return {"checked": True, "problem": cog._target_problem(channel, guild)}
+        cog = bot.get_cog("Sticky")
+        if cog is None:
+            return {"checked": False, "problem": "固定メッセージの Cog が読み込まれていません。"}
+        return {"checked": True, "problem": cog.web_channel_problem(guild_id, channel_id)}
+
+    if name == "sticky.sync":
+        cog = bot.get_cog("Sticky")
+        if cog is None:
+            return {"ok": False, "reason": "固定メッセージの Cog が読み込まれていません。"}
+        channel_id = payload.get("channel_id")
+        return await cog.web_sync(guild_id, channel_id=int(channel_id) if channel_id else None)
+
+    if name == "sticky.delete":
+        cog = bot.get_cog("Sticky")
+        if cog is None:
+            return {"ok": False, "reason": "固定メッセージの Cog が読み込まれていません。"}
+        return await cog.web_delete(
+            guild_id,
+            int(payload.get("channel_id") or 0),
+            actor_id=payload.get("actor_id"),
+            actor_name=payload.get("actor_name"),
+            expected_created_at=payload.get("expected_created_at") or None,
+        )
+
+    if name == "config.changed":
+        module = str(payload.get("module") or "")
+        cog = _cog_for_web_action(bot, module)
+        if cog is None:
+            return {"changed": False}
+        # Levels は `forget_config`、Sticky は `forget_guild`（どちらも引数はギルド ID）。
+        forget = getattr(cog, "forget_config", None) or getattr(cog, "forget_guild", None)
+        if forget is None:
+            return {"changed": False}
+        forget(guild_id)
+        logger.info("Web からの変更に合わせて %s の設定キャッシュを破棄しました guild=%s", module, guild_id)
+        return {"changed": True}
+
+    if name == "backup.create":
+        if not bot.is_ready():
+            # 起動直後・再接続中はギルドのキャッシュがまだ無い（「参加していない」と誤解させない）。
+            raise bot_bridge.BotUnavailable(
+                "Bot の接続がまだ完了していません。数秒待ってから、もう一度お試しください。"
+            )
+        guild = bot.get_guild(guild_id)
+        if guild is None:
+            raise RuntimeError("Bot がこのサーバーに参加していないため、バックアップを作成できません。")
+        snapshot = await backup_service.create_snapshot(
+            bot.db,
+            guild_id=guild_id,
+            payload=snapshot_payload(guild),
+            kind=backup_service.KIND_MANUAL,
+            created_by=payload.get("actor_id"),
+        )
+        # 保存できた時点で監査記録を残す（`/backup create` と同じ経路）。
+        await backup_service.record_created(
+            bot.db,
+            guild_id,
+            snapshot,
+            actor_id=payload.get("actor_id"),
+            actor_name=payload.get("actor_name"),
+        )
+        return {
+            "id": snapshot.id,
+            "kind": snapshot.kind,
+            "role_count": snapshot.role_count,
+            "channel_count": snapshot.channel_count,
+            "size_bytes": snapshot.size_bytes,
+            "created_at": snapshot.created_at,
+        }
+
+    raise ValueError(f"未対応の操作です: {name}")
 
 
 class DiscordBot(commands.Bot):
@@ -315,6 +448,8 @@ async def run_bot_and_web(bot: DiscordBot, settings: Settings) -> None:
     )
     # `/restart` から Web サーバーを止められるように持たせる。
     bot.web_server = web_server
+    # Web からライブ状態が要る操作（バックアップ作成・設定キャッシュの破棄）を呼べるようにする。
+    bot_bridge.set_action_runner(lambda name, payload: web_action(bot, name, payload))
     bot_task: asyncio.Task[Any] = asyncio.create_task(bot.start(settings.token), name="discord-bot")
     tasks_set: set[asyncio.Task[Any]] = {bot_task}
     if web_server is not None:
@@ -340,6 +475,7 @@ async def run_bot_and_web(bot: DiscordBot, settings: Settings) -> None:
             if exception is not None:
                 raise exception
     finally:
+        bot_bridge.set_action_runner(None)
         for task in tasks_set:
             if not task.done():
                 task.cancel()

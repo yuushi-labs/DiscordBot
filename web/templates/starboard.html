@@ -1,0 +1,116 @@
+{% extends "base.html" %}
+{% block title %}スターボード{% endblock %}
+{% block content %}
+{% include "_feature_tabs.html" %}
+<section class="hero">
+  <div>
+    <h1>⭐ スターボード</h1>
+    <p class="lead">⭐ を集めたメッセージを転載先チャンネルへ紹介します。転載するのは<b>許可したチャンネル</b>だけで、公開・非 NSFW のチャンネルに限ります。</p>
+  </div>
+  <div class="status-strip">
+    <span class="dot {{ 'dot-on' if settings.enabled else 'dot-off' }}"></span>
+    {{ 'ON' if settings.enabled else 'OFF' }} ・ 転載済み {{ entry_count }} 件 ・ 許可 {{ allowed|length }} 件
+  </div>
+</section>
+
+{% if not can_edit %}<p class="alert alert-warn">この設定の変更は管理者（Administrator）だけが行えます（Discord のコマンドと同じ権限です）。</p>{% endif %}
+{% if saved %}<p class="alert alert-ok">保存しました。次のリアクションから新しい設定で動きます。</p>{% endif %}
+{% if error %}<p class="alert alert-warn">保存できませんでした: {{ error }}</p>{% endif %}
+
+<form method="post" action="/guilds/{{ guild.id }}/starboard" class="stack" data-confirm="この内容でスターボードの設定を保存しますか？" data-dirty-form>
+  <input type="hidden" name="csrf" value="{{ csrf }}" />
+
+  <section class="card">
+    <h2>転載先と状態</h2>
+    <div class="form-grid">
+      <label class="field">
+        <span>転載先チャンネル</span>
+        {% if board_channels %}
+        <select name="board_channel_id">
+          <option value="">未設定</option>
+          {% for channel in board_channels %}
+          <option value="{{ channel.id }}" {{ 'selected' if settings.board_channel_id|string == channel.id|string }}>#{{ channel.name }}</option>
+          {% endfor %}
+          {% if settings.board_channel_id and settings.board_channel_id|string not in board_channels|map(attribute='id')|map('string')|list %}
+          <option value="{{ settings.board_channel_id }}" selected>ID {{ settings.board_channel_id }}（一覧にないチャンネル）</option>
+          {% endif %}
+        </select>
+        {% else %}
+        <input type="text" inputmode="numeric" name="board_channel_id" value="{{ settings.board_channel_id or '' }}" />
+        {% endif %}
+        <span class="hint">転載先そのものは転載対象から自動で外れます。</span>
+      </label>
+      <label class="field">
+        <span>数えるリアクション（絵文字）</span>
+        <input type="text" name="emoji" value="{{ settings.emoji }}" maxlength="64" />
+        <span class="hint">既定は ⭐。カスタム絵文字も指定できます。</span>
+      </label>
+      <label class="field">
+        <span>転載に必要なスター数（{{ threshold_min }}〜{{ threshold_max }}）</span>
+        <input type="number" min="{{ threshold_min }}" max="{{ threshold_max }}" step="1" name="threshold" value="{{ settings.threshold }}" />
+      </label>
+    </div>
+    <label class="check">
+      <input type="checkbox" name="enabled" value="1" {{ 'checked' if settings.enabled }} />
+      <span>⭐ スターボードを有効にする</span>
+    </label>
+    <p class="muted small">投稿者本人の自己スターと Bot のリアクションは、設定に関係なく数えません（1 メッセージにつき 1 回だけ転載します）。</p>
+  </section>
+
+  <div class="sticky-actions">
+    <button class="button button-primary" type="submit" {{ 'disabled' if not can_edit }}>この内容で保存する</button>
+    <span class="dirty-indicator" data-dirty-indicator hidden>● 未保存の変更があります</span>
+  </div>
+</form>
+
+<section class="card">
+  <h2>転載対象に許可したチャンネル</h2>
+  <p class="muted small">
+    リアクションを集めても、ここに許可したチャンネルのメッセージだけを転載します（最大 {{ max_allowed }} 件）。
+    非公開・NSFW・「チャンネルを見る」を拒否している人がいるチャンネルは許可できません（その人だけが転載先で本文を読めてしまうため）。
+  </p>
+  {% if allowed %}
+  <div class="table-wrap">
+    <table class="table">
+      <thead><tr><th>チャンネル</th><th>操作</th></tr></thead>
+      <tbody>
+        {% for item in allowed %}
+        <tr>
+          <td>{{ item.label }}</td>
+          <td>
+            <form method="post" action="/guilds/{{ guild.id }}/starboard/channels/{{ item.id }}/delete" data-confirm="このチャンネルを転載対象から外しますか？" class="inline-form">
+              <input type="hidden" name="csrf" value="{{ csrf }}" />
+              <button class="button button-danger button-small" type="submit" {{ 'disabled' if not can_edit }}>転載対象から外す</button>
+            </form>
+          </td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% else %}
+  <p class="muted small">まだ転載対象のチャンネルはありません。</p>
+  {% endif %}
+
+  <form method="post" action="/guilds/{{ guild.id }}/starboard/channels" class="form-grid" data-confirm="このチャンネルを転載対象に許可しますか？">
+    <input type="hidden" name="csrf" value="{{ csrf }}" />
+    <label class="field">
+      <span>転載対象にするチャンネル</span>
+      {% if source_channels %}
+      <select name="channel_id" required>
+        {% for channel in source_channels %}
+        <option value="{{ channel.id }}">#{{ channel.name }}</option>
+        {% endfor %}
+      </select>
+      <span class="hint">公開・非 NSFW のチャンネルだけを表示しています。</span>
+      {% else %}
+      <input type="text" inputmode="numeric" name="channel_id" placeholder="チャンネル ID" required />
+      <span class="hint">許可できるチャンネルが一覧に無いときは、Discord で公開・NSFW 解除を確認してから再読み込みしてください。</span>
+      {% endif %}
+    </label>
+    <div class="sticky-actions">
+      <button class="button button-primary" type="submit" {{ 'disabled' if not can_edit }}>転載対象に許可する</button>
+    </div>
+  </form>
+</section>
+{% endblock %}

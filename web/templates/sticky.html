@@ -1,0 +1,124 @@
+{% extends "base.html" %}
+{% block title %}固定メッセージ{% endblock %}
+{% block content %}
+{% include "_feature_tabs.html" %}
+<section class="hero">
+  <div>
+    <h1>📌 固定メッセージ</h1>
+    <p class="lead">チャンネルの一番下に貼り直し続ける案内メッセージです（既定 OFF）。登録・本文の変更・一時停止・解除をここで行えます。Discord には Embed（見出し「📌 固定メッセージ」）として投稿されます。</p>
+  </div>
+  <div class="status-strip">
+    <span class="dot {{ 'dot-on' if settings.enabled else 'dot-off' }}"></span>
+    {{ 'ON' if settings.enabled else 'OFF' }} ・ 登録 {{ stickies|length }} / {{ max_stickies }} 件
+  </div>
+</section>
+
+{% if not can_edit %}<p class="alert alert-warn">この設定の変更は管理者（Administrator）だけが行えます（Discord のコマンドと同じ権限です）。</p>{% endif %}
+{% if warning %}<p class="alert alert-warn">設定は保存しましたが、貼り直しを予約できませんでした: {{ warning }}</p>{% endif %}
+{% if saved %}<p class="alert alert-ok">保存しました。{% if bot_running %}Bot 側の設定キャッシュも破棄したので、すぐに反映されます。{% else %}Bot が起動していないため、貼り直しは Bot の起動後になります。{% endif %}</p>{% endif %}
+{% if error %}<p class="alert alert-warn">保存できませんでした: {{ error }}</p>{% endif %}
+
+<form method="post" action="/guilds/{{ guild.id }}/sticky" class="stack" data-confirm="この内容で固定メッセージの設定を保存しますか？" data-dirty-form>
+  <input type="hidden" name="csrf" value="{{ csrf }}" />
+  <section class="card">
+    <h2>動作の設定</h2>
+    <label class="check">
+      <input type="checkbox" name="enabled" value="1" {{ 'checked' if settings.enabled }} />
+      <span>📌 固定メッセージを有効にする</span>
+    </label>
+    <div class="form-grid">
+      <label class="field">
+        <span>再投稿までの待ち時間（{{ debounce_min }}〜{{ debounce_max }} 秒）</span>
+        <input type="number" min="{{ debounce_min }}" max="{{ debounce_max }}" step="1" name="debounce_seconds" value="{{ settings.debounce_seconds }}" />
+        <span class="hint">最後の新着からこの時間が過ぎてから貼り直します（連続投稿でのちらつきを防ぐ）。</span>
+      </label>
+      <label class="field">
+        <span>再投稿の最短間隔（{{ interval_min }}〜{{ interval_max }} 秒）</span>
+        <input type="number" min="{{ interval_min }}" max="{{ interval_max }}" step="1" name="min_interval_seconds" value="{{ settings.min_interval_seconds }}" />
+        <span class="hint">短くしすぎると、消して貼り直す回数が増えます。</span>
+      </label>
+    </div>
+  </section>
+  <div class="sticky-actions">
+    <button class="button button-primary" type="submit" {{ 'disabled' if not can_edit }}>この内容で保存する</button>
+    <span class="dirty-indicator" data-dirty-indicator hidden>● 未保存の変更があります</span>
+  </div>
+</form>
+
+<section class="card">
+  <h2>登録中の固定メッセージ</h2>
+  {% if stickies %}
+  <div class="stack">
+    {% for sticky in stickies %}
+    <details class="details-inset">
+      <summary>
+        {{ sticky.label }}
+        {% if sticky.paused %}<span class="badge badge-warn">一時停止中</span>{% else %}<span class="badge badge-ok">稼働中</span>{% endif %}
+        <span class="muted small">投稿 {{ sticky.post_count }} 回{% if sticky.last_posted_at %} ・ 最終 {{ sticky.last_posted_at[:16] | replace('T', ' ') }}{% endif %}</span>
+      </summary>
+      {% if sticky.paused and sticky.paused_reason %}<p class="alert alert-warn small">停止の理由: {{ sticky.paused_reason }}</p>{% endif %}
+      <form method="post" action="/guilds/{{ guild.id }}/sticky/{{ sticky.channel_id }}" class="stack" data-confirm="このチャンネルの固定メッセージを更新しますか？" data-dirty-form>
+        <input type="hidden" name="csrf" value="{{ csrf }}" />
+        <input type="hidden" name="action" value="save" />
+        {% if show_content %}
+        <label class="field">
+          <span>本文（{{ max_content }} 文字まで）</span>
+          <textarea name="content" rows="5" maxlength="{{ max_content }}" required>{{ sticky.content }}</textarea>
+        </label>
+        {% else %}
+        <p class="muted small">本文は、このサーバーの管理者（Administrator）だけに表示されます（非公開チャンネルの内容を含み得るため）。</p>
+        {% endif %}
+        <div class="actions">
+          <button class="button button-primary" type="submit" {{ 'disabled' if not can_edit }}>本文を更新する</button>
+        </div>
+      </form>
+      <div class="actions">
+        <form method="post" action="/guilds/{{ guild.id }}/sticky/{{ sticky.channel_id }}" data-confirm="{{ 'この固定メッセージを再開しますか？' if sticky.paused else 'この固定メッセージを一時停止しますか？（登録は残ります）' }}" class="inline-form">
+          <input type="hidden" name="csrf" value="{{ csrf }}" />
+          <input type="hidden" name="action" value="{{ 'resume' if sticky.paused else 'pause' }}" />
+          <button class="button button-small" type="submit" {{ 'disabled' if not can_edit }}>{{ '再開する' if sticky.paused else '一時停止する' }}</button>
+        </form>
+        <form method="post" action="/guilds/{{ guild.id }}/sticky/{{ sticky.channel_id }}/delete" data-confirm="{{ 'この固定メッセージの登録を解除しますか？（投稿済みのメッセージも消えます）' if bot_running else 'この固定メッセージの登録を解除しますか？Bot が起動していないため、投稿済みのメッセージは Discord に残ります（手動で削除してください）。' }}" class="inline-form">
+          <input type="hidden" name="csrf" value="{{ csrf }}" />
+          <input type="hidden" name="expected_created_at" value="{{ sticky.created_at or '' }}" />
+          <button class="button button-danger button-small" type="submit" {{ 'disabled' if not can_edit }}>登録を解除する</button>
+        </form>
+      </div>
+    </details>
+    {% endfor %}
+  </div>
+  {% else %}
+  <p class="muted small">まだ登録されていません。下のフォームからチャンネルを選んで本文を登録してください。</p>
+  {% endif %}
+</section>
+
+<section class="card">
+  <h2>新しく登録する</h2>
+  <form method="post" action="/guilds/{{ guild.id }}/sticky/0" class="stack" data-confirm="この内容で固定メッセージを登録しますか？" data-dirty-form>
+    <input type="hidden" name="csrf" value="{{ csrf }}" />
+    <label class="field">
+      <span>チャンネル</span>
+      {% if channels %}
+      <select name="channel_id">
+        {% for channel in channels %}
+        <option value="{{ channel.id }}">#{{ channel.name }}</option>
+        {% endfor %}
+      </select>
+      <span class="hint">同じチャンネルに登録し直すと本文を置き換えます。</span>
+      {% else %}
+      <input type="text" inputmode="numeric" name="channel_id" placeholder="チャンネル ID" />
+      {% endif %}
+    </label>
+    <label class="field">
+      <span>本文（{{ max_content }} 文字まで）</span>
+      <textarea name="content" rows="5" maxlength="{{ max_content }}" required></textarea>
+    </label>
+    <div class="sticky-actions">
+      <button class="button button-primary" type="submit" {{ 'disabled' if not can_edit }}>このチャンネルに登録する</button>
+    </div>
+  </form>
+  <p class="muted small">
+    登録は最大 {{ max_stickies }} 件までです。Bot に「メッセージの管理」と「メッセージ履歴を読む」権限が無いと貼り直せません。
+  </p>
+</section>
+{% endblock %}

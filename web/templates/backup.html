@@ -1,0 +1,87 @@
+{% extends "base.html" %}
+{% block title %}バックアップ{% endblock %}
+{% block content %}
+{% include "_feature_tabs.html" %}
+<section class="hero">
+  <div>
+    <h1>💾 サーバー構成バックアップ</h1>
+    <p class="lead">チャンネル・ロール・権限の構成を保存します。手動で保存するほか、決まった間隔で自動保存できます。</p>
+  </div>
+  <div class="status-strip">
+    <span class="dot {{ 'dot-on' if settings.auto_enabled else 'dot-off' }}"></span>
+    自動保存 {{ 'ON' if settings.auto_enabled else 'OFF' }} ・ 枠 {{ manual_slots + auto_slots }} / {{ max_slots }}
+  </div>
+</section>
+
+{% if saved %}<p class="alert alert-ok">保存しました。</p>{% endif %}
+{% if error %}<p class="alert alert-warn">実行できませんでした: {{ error }}</p>{% endif %}
+
+<section class="card">
+  <h2>保存済みのバックアップ</h2>
+  {% if snapshots %}
+  <div class="table-wrap">
+    <table class="table">
+      <thead><tr><th>ID</th><th>種別</th><th>作成日時</th><th>ロール</th><th>チャンネル</th><th>サイズ</th></tr></thead>
+      <tbody>
+        {% for snapshot in snapshots %}
+        <tr>
+          <td>{{ snapshot.id }}</td>
+          <td>{{ snapshot.kind }}</td>
+          <td>{{ snapshot.created_at[:16] | replace('T', ' ') }}</td>
+          <td>{{ snapshot.roles }}</td>
+          <td>{{ snapshot.channels }}</td>
+          <td>{{ snapshot.size }}</td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% else %}
+  <p class="muted small">まだバックアップはありません。下のボタンで今の構成を保存できます。</p>
+  {% endif %}
+  <form method="post" action="/guilds/{{ guild.id }}/backup" data-confirm="いまのサーバー構成をバックアップしますか？（最大 {{ max_slots }} 枠）">
+    <input type="hidden" name="csrf" value="{{ csrf }}" />
+    <div class="actions">
+      <button class="button button-primary" type="submit" {{ 'disabled' if not can_create }}>今すぐバックアップする</button>
+      {% if not can_create %}<span class="muted small">Bot が起動していないため、いまは作成できません（`python main.py` で起動してください）。</span>{% endif %}
+    </div>
+  </form>
+  <p class="muted small">
+    対象はチャンネル・ロール・権限・サーバー設定の構成です。メッセージ履歴・メンバー・BAN は含みません。
+    枠がいっぱいのときは、先に不要なバックアップを `/backup delete &lt;id&gt;` で削除してください。
+  </p>
+</section>
+
+<form method="post" action="/guilds/{{ guild.id }}/backup/config" class="stack" data-confirm="この内容で定期自動保存の設定を保存しますか？" data-dirty-form>
+  <input type="hidden" name="csrf" value="{{ csrf }}" />
+  <section class="card">
+    <h2>定期自動保存</h2>
+    <label class="check">
+      <input type="checkbox" name="auto_enabled" value="1" {{ 'checked' if settings.auto_enabled }} />
+      <span>⏱️ 定期自動保存を有効にする（構成が変わっていなければ保存しません）</span>
+    </label>
+    <div class="form-grid">
+      <label class="field">
+        <span>保存の間隔（{{ interval_min }}〜{{ interval_max }} 時間）</span>
+        <input type="number" min="{{ interval_min }}" max="{{ interval_max }}" step="1" name="interval_hours" value="{{ settings.interval_hours }}" />
+      </label>
+    </div>
+    <p class="muted small">
+      {% if settings.last_auto_at %}最終の自動保存: {{ settings.last_auto_at[:16] | replace('T', ' ') }}{% else %}まだ自動保存は実行されていません。{% endif %}
+      {% if settings.last_skip_reason %}（前回は「{{ settings.last_skip_reason }}」のため見送り）{% endif %}
+    </p>
+  </section>
+  <div class="sticky-actions">
+    <button class="button button-primary" type="submit">この内容で保存する</button>
+    <span class="dirty-indicator" data-dirty-indicator hidden>● 未保存の変更があります</span>
+  </div>
+</form>
+
+<section class="card hint-box">
+  <h2>復元について</h2>
+  <p class="muted small">
+    復元（`/backup restore`）は既存のチャンネル・ロールを作り直す破壊的な操作のため、<b>サーバーオーナー限定・二段階確認・バックアップ ID の手入力</b>が必要です。
+    誤操作を防ぐためダッシュボードには置いていません。復元するときは Discord で `/backup restore` を実行し、`/backup preview` で差分を確認してから進めてください。
+  </p>
+</section>
+{% endblock %}

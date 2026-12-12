@@ -1,0 +1,7 @@
+<nav class="guild-tabs feature-tabs" aria-label="機能設定のページ">
+  <a class="{{ 'active' if active == 'logging' }}" href="/guilds/{{ guild.id }}/logging">🛡️ 監査ログ</a>
+  <a class="{{ 'active' if active == 'levels' }}" href="/guilds/{{ guild.id }}/levels">🏆 レベル</a>
+  <a class="{{ 'active' if active == 'starboard' }}" href="/guilds/{{ guild.id }}/starboard">⭐ スターボード</a>
+  <a class="{{ 'active' if active == 'sticky' }}" href="/guilds/{{ guild.id }}/sticky">📌 固定メッセージ</a>
+  <a class="{{ 'active' if active == 'backup' }}" href="/guilds/{{ guild.id }}/backup">💾 バックアップ</a>
+</nav>

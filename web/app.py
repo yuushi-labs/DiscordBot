@@ -16,6 +16,7 @@ import math
 import re
 import time
 from collections import defaultdict
+from collections.abc import Callable, Mapping
 from contextlib import asynccontextmanager, suppress
 from pathlib import Path
 from typing import Any
@@ -39,8 +40,13 @@ from services import (
     tuning,
     welcome,
 )
+from services import backup as backup_service
 from services import detections as detection_service
+from services import levels as levels_service
+from services import logging as audit_service
 from services import rolepanel as rolepanel_service
+from services import starboard as starboard_service
+from services import sticky as sticky_service
 from services import tickets as ticket_service
 from services.database import Database
 from services.moderation import ACTION_LABELS as PUNISHMENT_LABELS
@@ -256,6 +262,194 @@ def _snapshot_channel_map(snapshot: dict[str, Any] | None) -> dict[int, dict[str
         except (TypeError, ValueError):
             continue
     return channels
+
+
+# 画面に出す設定項目の日本語名（監査記録の「変更内容」に使う）。
+LOGGING_LABELS = {
+    "enabled": "監査ログ",
+    "log_channel_id": "送信先チャンネル",
+    "excluded_channel_ids": "監視から除外するチャンネル",
+    "record_content": "本文の記録",
+    "retention_days": "保持日数",
+}
+LEVELS_LABELS = {
+    "enabled": "レベル機能",
+    "cooldown_seconds": "クールダウン",
+    "excluded_channel_ids": "XP の対象から外すチャンネル",
+    "notify_channel_id": "レベルアップ通知のチャンネル",
+    "notify_enabled": "レベルアップ通知",
+    "xp_min": "1 メッセージあたりの XP の下限",
+    "xp_max": "1 メッセージあたりの XP の上限",
+}
+STARBOARD_LABELS = {
+    "enabled": "スターボード",
+    "board_channel_id": "転載先チャンネル",
+    "emoji": "数える絵文字",
+    "threshold": "必要なスター数",
+}
+STICKY_LABELS = {
+    "enabled": "固定メッセージ",
+    "debounce_seconds": "再投稿までの待ち時間",
+    "min_interval_seconds": "再投稿の最短間隔",
+}
+BACKUP_LABELS = {"auto_enabled": "定期自動保存", "interval_hours": "自動保存の間隔"}
+
+
+def _display_value(value: Any) -> str:
+    """監査記録に載せる値を短い日本語にする（秘密情報は含まれない）。"""
+    if value is None:
+        return "未設定"
+    if isinstance(value, bool):
+        return "ON" if value else "OFF"
+    if isinstance(value, (list, tuple)):
+        return "、".join(str(item) for item in value) if value else "なし"
+    return str(value)
+
+
+def _change_lines(
+    labels: dict[str, str],
+    changes: Mapping[str, dict[str, Any]],
+    *,
+    describe: Callable[[str, Any, Any], str | None] | None = None,
+) -> list[str]:
+    """`{キー: {"old", "new"}}` 形式の差分を、監査ログ用の 1 行ずつにする。"""
+    lines: list[str] = []
+    for key, values in changes.items():
+        before, after = values.get("old", values.get("before")), values.get("new", values.get("after"))
+        if describe is not None and (line := describe(key, before, after)):
+            lines.append(line)
+            continue
+        lines.append(f"{labels.get(key, key)}: {_display_value(before)} → {_display_value(after)}")
+    return lines
+
+
+def _snapshot_channels(guild_id: int) -> list[dict[str, Any]]:
+    """Bot のスナップショットにあるチャンネル（未接続なら空）。"""
+    guild = bot_bridge.find_guild(guild_id) or {}
+    return [item for item in guild.get("channels") or [] if isinstance(item, dict)]
+
+
+def _snapshot_channel(guild_id: int, channel_id: int) -> dict[str, Any] | None:
+    for item in _snapshot_channels(guild_id):
+        try:
+            if int(item.get("id")) == int(channel_id):
+                return item
+        except (TypeError, ValueError):
+            continue
+    return None
+
+
+def _channel_label(entry: Mapping[str, Any]) -> str:
+    name = str(entry.get("name") or "").strip()
+    return f"#{name}" if name else f"`{entry.get('id')}`"
+
+
+def _is_text_entry(entry: Mapping[str, Any]) -> bool:
+    return str(entry.get("type")) in role_validation.TEXT_CHANNEL_TYPES
+
+
+def channel_id_of(entry: Mapping[str, Any]) -> int | None:
+    """スナップショットのチャンネル ID を安全に読む（壊れた項目は `None`）。"""
+    try:
+        return int(entry.get("id"))
+    except (TypeError, ValueError):
+        return None
+
+
+def text_channels(guild_id: int) -> list[dict[str, Any]]:
+    """投稿先に選べるテキストチャンネル（ID を読めない壊れた項目は除く）。"""
+    return [item for item in _snapshot_channels(guild_id) if _is_text_entry(item) and channel_id_of(item) is not None]
+
+
+def private_text_channels(guild_id: int) -> list[dict[str, Any]]:
+    """`@everyone` が閲覧できないテキストチャンネル（ログ送信先の候補）。"""
+    return [item for item in text_channels(guild_id) if item.get("private") is True]
+
+
+def starboard_source_channels(guild_id: int) -> list[dict[str, Any]]:
+    """転載元にできるチャンネル（公開・非 NSFW・見られない人がいない）。"""
+    return [
+        item
+        for item in text_channels(guild_id)
+        if item.get("private") is False and item.get("nsfw") is False and item.get("restricted") is False
+    ]
+
+
+def require_text_channel(guild_id: int, channel_id: int, *, label: str) -> dict[str, Any]:
+    """保存の直前に、そのチャンネルがこのサーバーのテキストチャンネルか確かめる。"""
+    entry = _snapshot_channel(guild_id, channel_id)
+    if entry is None:
+        raise ValueError(
+            f"{label}は、このサーバーのテキストチャンネルから選んでください（一覧に無い ID は指定できません）。"
+        )
+    if not _is_text_entry(entry):
+        raise ValueError(f"{label}にはテキストチャンネルを指定してください。")
+    return entry
+
+
+def require_private_channel(
+    guild_id: int,
+    channel_id: int,
+    *,
+    label: str,
+    leak_note: str = "非公開の情報が含まれるため、",
+) -> dict[str, Any]:
+    """`@everyone` が閲覧できない非公開チャンネルかを、保存の直前に確かめる。
+
+    確認できない（スナップショットが無い・非公開か不明）ときは拒否する（fail-closed）。
+    """
+    entry = require_text_channel(guild_id, channel_id, label=label)
+    if entry.get("private") is None:
+        raise ValueError(
+            f"{_channel_label(entry)} が `@everyone` から見えないかを確認できませんでした。"
+            f"{label}には、`@everyone` が閲覧できない非公開チャンネルを指定してください。"
+        )
+    if entry.get("private") is not True:
+        raise ValueError(
+            f"{_channel_label(entry)} は `@everyone` が閲覧できる公開チャンネルです。"
+            f"{leak_note}{label}には、`@everyone` の「チャンネルを見る」を拒否した非公開チャンネルを指定してください。"
+        )
+    return entry
+
+
+def require_starboard_source(guild_id: int, channel_id: int) -> dict[str, Any]:
+    """スターボードの転載元にしてよいチャンネルか（公開・非 NSFW・見られない人がいない）。
+
+    `/starboard allow` と同じ条件。判定に必要な情報が欠けているときは、公開・
+    NSFW・閲覧制限のいずれも「問題なし」と読み替えずに拒否する（fail-closed）。
+    """
+    entry = require_text_channel(guild_id, channel_id, label="転載対象")
+    label = _channel_label(entry)
+    if entry.get("private") is not False:
+        raise ValueError(
+            f"{label} は `@everyone` が閲覧できない非公開チャンネルです（または公開かを確認できませんでした）。"
+            "転載元には、`@everyone` が閲覧できる公開チャンネルを指定してください。"
+        )
+    if entry.get("nsfw") is not False:
+        raise ValueError(
+            f"{label} は NSFW チャンネルです（または NSFW かを確認できませんでした）。"
+            "NSFW を解除したチャンネルを転載元にしてください。"
+        )
+    if entry.get("restricted") is not False:
+        raise ValueError(
+            f"{label} は、ロール・メンバー単位で「チャンネルを見る」を拒否している人がいます"
+            "（または確認できませんでした）。その人だけが転載先で本文を読めてしまうため、転載元にできません。"
+            "Discord のチャンネル設定で上書きを外してから設定してください。"
+        )
+    return entry
+
+
+def format_bytes(value: Any) -> str:
+    """バイト数を読みやすくする（バックアップのサイズ表示）。"""
+    try:
+        size = float(value or 0)
+    except (TypeError, ValueError):
+        return "-"
+    for unit in ("B", "KB", "MB"):
+        if size < 1024 or unit == "MB":
+            return f"{size:.0f} {unit}" if unit == "B" else f"{size:.1f} {unit}"
+        size /= 1024
+    return f"{size:.1f} MB"
 
 
 async def _json_body(request: Request) -> dict[str, Any]:
@@ -2059,6 +2253,985 @@ def create_app(
             return RedirectResponse(f"/guilds/{guild_id}/logs?error=already_released", status_code=302)
         # Web からは Discord 側のタイムアウト・隔離ロールを解除できないため、その旨を明示する。
         return RedirectResponse(f"/guilds/{guild_id}/logs?released=web", status_code=302)
+
+    # 機能設定の変更は、Discord 側のコマンドと同じ権限に合わせる（`/logging` `/levels`
+    # `/starboard` `/sticky` はすべて `administrator=True`）。MANAGE_GUILD だけの保持者に
+    # 監査ログの OFF・報酬ロールの追加・XP の付与条件変更を許すと、証跡を消す・自分にロールを
+    # 配るといった権限昇格につながるため。
+    ADMIN_ONLY_ERROR = "この設定の変更は管理者（Administrator）だけが行えます（Discord のコマンドと同じ権限です）。"
+
+    def can_edit_feature(guild: dict[str, Any], session: Session) -> bool:
+        return role_validation.can_assign_role_hierarchy(guild, dev=session.dev)
+
+    def admin_only_redirect(guild_id: int, page: str) -> RedirectResponse:
+        return RedirectResponse(f"/guilds/{guild_id}/{page}?error={quote(ADMIN_ONLY_ERROR)}", status_code=302)
+
+    async def check_channel_live(action: str, guild_id: int, channel_id: int) -> tuple[bool, str | None]:
+        """Bot が動いていれば Discord から取り直してチャンネルを検証する。
+
+        戻り値は `(確認できたか, 使えない理由)`。Bot 未起動・Cog 無しのときは
+        `(False, None)` を返し、呼び出し側がスナップショットでの検証に切り替える。
+        スナップショットは最大 20 秒古いため、保存の直前に現在の状態で確かめる。
+        """
+        if not bot_bridge.has_action_runner():
+            return False, None
+        try:
+            result = await bot_bridge.run_action(action, {"guild_id": guild_id, "channel_id": channel_id})
+        except Exception:  # noqa: BLE001 - 確認できなければスナップショットで検証する
+            logger.exception("Bot にチャンネルの確認を依頼できませんでした action=%s guild=%s", action, guild_id)
+            return False, None
+        if not result.get("checked"):
+            return False, None
+        problem = result.get("problem")
+        return True, str(problem) if problem else None
+
+    async def sync_sticky(guild_id: int, *, channel_id: int | None = None) -> str | None:
+        """Web で変えた固定メッセージを Bot 側で貼り直す（理由があれば返す）。"""
+        if not bot_bridge.has_action_runner():
+            return None
+        try:
+            result = await bot_bridge.run_action("sticky.sync", {"guild_id": guild_id, "channel_id": channel_id})
+        except Exception:  # noqa: BLE001 - 貼り直しの失敗で保存結果を変えない
+            logger.exception("固定メッセージの貼り直しを依頼できませんでした guild=%s", guild_id)
+            return None
+        if result.get("ok"):
+            return None
+        return str(result.get("reason") or "貼り直しを予約できませんでした。")
+
+    async def touch_config(database: Database, module: str, guild_id: int, session: Session) -> None:
+        """設定以外の管理操作（報酬・許可・登録）の更新者を残す（失敗しても保存は成功扱い）。"""
+        try:
+            if module == "levels":
+                await levels_service.touch_config(database, guild_id, updated_by=_to_int(session.user_id))
+            elif module == "starboard":
+                await starboard_service.touch_config(database, guild_id, updated_by=_to_int(session.user_id))
+            elif module == "sticky":
+                await sticky_service.touch_config(database, guild_id, updated_by=_to_int(session.user_id))
+        except Exception:  # noqa: BLE001 - 更新者の記録失敗で保存結果を変えない
+            logger.exception("設定の更新者を記録できませんでした module=%s guild=%s", module, guild_id)
+
+    async def record_module_change(
+        database: Database,
+        guild_id: int,
+        session: Session,
+        *,
+        action: str,
+        changes: list[str],
+        event_type: str = "settings_update",
+        summary: str | None = None,
+        target_id: int | None = None,
+        audit_event: bool = True,
+        audit_changes: list[str] | None = None,
+    ) -> None:
+        """設定変更を Web の監査ログと詳細監査ログ（コマンドと同じ event_type）の両方に残す。
+
+        詳細監査ログはギルドが ON にしているときだけ書かれる（`/logging` と同じ条件）。
+        記録の失敗で保存結果を変えない（保存はすでに確定している）。
+        """
+        detail: dict[str, Any] = {**audit_context(session), "changes": changes}
+        if summary:
+            detail["summary"] = summary
+        try:
+            await dashboard.record(
+                database,
+                guild_id=guild_id,
+                actor=session.name,
+                action=action,
+                detail=detail,
+                actor_id=session.user_id,
+                dev=session.dev,
+            )
+        except Exception:  # noqa: BLE001 - 監査記録の失敗で保存を失敗にしない
+            logger.exception("Web の監査ログを記録できませんでした action=%s guild=%s", action, guild_id)
+        if not audit_event or audit_changes == []:
+            return
+        try:
+            config = await audit_service.get_config(database, guild_id)
+            if not config.enabled:
+                return
+            event_detail: dict[str, Any] = {"changes": audit_changes if audit_changes is not None else changes}
+            if summary:
+                event_detail["summary"] = summary
+            await audit_service.record_event(
+                database,
+                config,
+                audit_service.LogEvent(
+                    event_type=event_type,
+                    actor_id=_to_int(session.user_id),
+                    actor_name=session.name,
+                    target_id=target_id,
+                    detail=event_detail,
+                ),
+            )
+        except Exception:  # noqa: BLE001 - 監査記録の失敗で保存を失敗にしない
+            logger.exception("詳細監査ログを記録できませんでした action=%s guild=%s", action, guild_id)
+
+    # ------------------------------------------------------- 機能設定（各モジュール）
+    @app.get("/guilds/{guild_id}/logging", response_class=HTMLResponse)
+    async def logging_page(request: Request, guild_id: int, session: Session = Depends(page_session)):
+        """詳細監査ログ（`logging`）の設定画面（`/logging` と同じ項目）。"""
+        guild = await guild_access(session, guild_id)
+        database = db(request)
+        current = await audit_service.get_config(database, guild_id)
+        # 保存済みの除外チャンネルが一覧に無い（削除済み・未取得）ものだけを別枠で表示する。
+        known = {channel_id_of(item) for item in text_channels(guild_id)}
+        return render(
+            request,
+            "logging.html",
+            session=session,
+            guild=guild,
+            active="logging",
+            settings=current,
+            can_edit=can_edit_feature(guild, session),
+            bot_running=bot_bridge.has_action_runner(),
+            events=await audit_service.count_events(database, guild_id),
+            private_channels=private_text_channels(guild_id),
+            text_channels=text_channels(guild_id),
+            extra_excluded=[channel_id for channel_id in current.excluded_channel_ids if channel_id not in known],
+            retention_min=audit_service.MIN_RETENTION_DAYS,
+            retention_max=audit_service.MAX_RETENTION_DAYS,
+            saved=request.query_params.get("saved"),
+            error=request.query_params.get("error"),
+        )
+
+    @app.post("/guilds/{guild_id}/logging")
+    async def logging_save(request: Request, guild_id: int, session: Session = Depends(page_session)):
+        form = await request.form()
+        payload = dict(form)
+        check_csrf(request, session, payload)
+        guild = await write_guild_access(session, guild_id)
+        if not can_edit_feature(guild, session):
+            return admin_only_redirect(guild_id, "logging")
+        database = db(request)
+        current = await audit_service.get_config(database, guild_id)
+        try:
+            enabled = role_validation.flag_enabled(form.get("enabled"))
+            channel_id = _require_int(form.get("log_channel_id"), field_name="ログ送信先チャンネル")
+            if enabled and channel_id is None:
+                if current.enabled and current.log_channel_id is not None:
+                    raise ValueError(
+                        "送信先を未設定にするには、先に監査ログを OFF にしてください。"
+                        "ON のまま送信先を外すと、記録したイベントの送信先が無くなります。"
+                    )
+                raise ValueError(
+                    "監査ログを ON にするには、先に非公開の送信先チャンネルを選んでください。"
+                    "`@everyone` が閲覧できないテキストチャンネルだけを指定できます。"
+                )
+            # ON のまま保存するときも、送信先が公開に変わっていないかを毎回確かめる（fail-closed）。
+            # 新しい送信先は OFF のままでも検証する（不適格な宛先を保存しない）。
+            # 既存の送信先を変えずに OFF にする操作は許す（ログを止めるために詰まらせない）。
+            if channel_id is not None and (enabled or channel_id != current.log_channel_id):
+                checked, problem = await check_channel_live("channel.check_private", guild_id, channel_id)
+                if checked:
+                    if problem is not None:
+                        raise ValueError(problem)
+                else:
+                    require_private_channel(
+                        guild_id,
+                        channel_id,
+                        label="ログ送信先",
+                        leak_note="チケットの会話ログや処罰の記録には非公開の情報が含まれるため、",
+                    )
+            fields: dict[str, Any] = {"enabled": enabled, "log_channel_id": channel_id}
+            fields["record_content"] = role_validation.flag_enabled(form.get("record_content"))
+            if form.get("retention_days") not in (None, ""):
+                fields["retention_days"] = audit_service.validate_retention(form.get("retention_days"))
+            raw_excluded = form.getlist("excluded_channel_ids")
+            excluded = _require_int_list(
+                raw_excluded[0] if len(raw_excluded) == 1 else raw_excluded,
+                field_name="監視から除外するチャンネル",
+            )
+            if sorted(excluded) != sorted(current.excluded_channel_ids):
+                if channel_id is not None and channel_id in excluded:
+                    raise ValueError("ログ送信先のチャンネルは監視対象から自動で外れます（除外には指定できません）。")
+                # 保存済みの ID はそのまま残せる（削除済み・未取得のチャンネルで保存を詰まらせない）。
+                already_saved = set(current.excluded_channel_ids)
+                for excluded_id in excluded:
+                    if excluded_id in already_saved:
+                        continue
+                    require_text_channel(guild_id, excluded_id, label="監視から除外するチャンネル")
+                fields["excluded_channel_ids"] = excluded
+            config, changes = await audit_service.save_config(
+                database, guild_id, updated_by=_to_int(session.user_id), **fields
+            )
+        except ValueError as error:
+            return RedirectResponse(f"/guilds/{guild_id}/logging?error={quote(str(error))}", status_code=302)
+        if changes:
+            change_lines = _change_lines(
+                LOGGING_LABELS,
+                changes,
+                describe=lambda key, before, after: (
+                    f"保持日数: {_display_value(before)} 日 → {_display_value(after)} 日"
+                    if key == "retention_days"
+                    else None
+                ),
+            )
+            await record_module_change(database, guild_id, session, action="logging.update", changes=change_lines)
+            if current.enabled and not config.enabled:
+                # OFF にした操作自体は、OFF 前の設定（記録が有効）で 1 件だけ残す
+                # （コマンドの `/logging toggle state:off` と同じ。`allow_disabled` はこの経路専用）。
+                try:
+                    await audit_service.record_event(
+                        database,
+                        current,
+                        audit_service.LogEvent(
+                            event_type="settings_update",
+                            actor_id=_to_int(session.user_id),
+                            actor_name=session.name,
+                            detail={"changes": change_lines},
+                        ),
+                        allow_disabled=True,
+                    )
+                except Exception:  # noqa: BLE001 - 記録の失敗で保存結果を変えない
+                    logger.exception("監査ログを OFF にした操作を記録できませんでした guild=%s", guild_id)
+        return RedirectResponse(f"/guilds/{guild_id}/logging?saved=1", status_code=302)
+
+    @app.get("/guilds/{guild_id}/levels", response_class=HTMLResponse)
+    async def levels_page(request: Request, guild_id: int, session: Session = Depends(page_session)):
+        """レベル（`levels`）の設定と報酬ロールの管理画面。"""
+        guild = await guild_access(session, guild_id)
+        database = db(request)
+        current = await levels_service.get_config(database, guild_id)
+        rewards = await levels_service.rewards(database, guild_id)
+        snapshot = bot_bridge.find_guild(guild_id) or {}
+        roles = snapshot.get("roles") or []
+        role_names: dict[int, str] = {}
+        for role in roles:
+            try:
+                role_names[int(role.get("id"))] = str(role.get("name") or role.get("id"))
+            except (TypeError, ValueError):
+                continue
+        settings = await guild_settings.get_settings(database, guild_id)
+        reserved: dict[int, str] = {}
+        for role_id in settings.admin_role_set:
+            reserved.setdefault(role_id, "管理者/Mod ロール")
+        for role_id in settings.exempt_role_set:
+            reserved.setdefault(role_id, "荒らし対策の除外ロール")
+        if settings.quarantine_role_id:
+            reserved.setdefault(settings.quarantine_role_id, "隔離ロール")
+        channels = text_channels(guild_id)
+        known_channels = {channel_id_of(item) for item in channels}
+        return render(
+            request,
+            "levels.html",
+            session=session,
+            guild=guild,
+            active="levels",
+            can_edit=can_edit_feature(guild, session),
+            settings=current,
+            bot_running=bot_bridge.has_action_runner(),
+            rewards=[
+                {
+                    "level": reward.level,
+                    "role_id": reward.role_id,
+                    "name": role_names.get(reward.role_id),
+                    "reserved": reserved.get(reward.role_id),
+                }
+                for reward in rewards
+            ],
+            channels=channels,
+            roles=[role for role in roles if not role.get("is_default")],
+            reserved_roles=reserved,
+            extra_excluded=[
+                channel_id for channel_id in current.excluded_channel_ids if channel_id not in known_channels
+            ],
+            cooldown_min=levels_service.MIN_COOLDOWN_SECONDS,
+            cooldown_max=levels_service.MAX_COOLDOWN_SECONDS,
+            xp_min_limit=levels_service.MIN_XP_PER_MESSAGE,
+            xp_max_limit=levels_service.MAX_XP_PER_MESSAGE,
+            max_level=levels_service.MAX_LEVEL,
+            saved=request.query_params.get("saved"),
+            error=request.query_params.get("error"),
+        )
+
+    @app.post("/guilds/{guild_id}/levels")
+    async def levels_save(request: Request, guild_id: int, session: Session = Depends(page_session)):
+        form = await request.form()
+        payload = dict(form)
+        check_csrf(request, session, payload)
+        guild = await write_guild_access(session, guild_id)
+        if not can_edit_feature(guild, session):
+            return admin_only_redirect(guild_id, "levels")
+        database = db(request)
+        current = await levels_service.get_config(database, guild_id)
+        toggled_by_bot = False
+        try:
+            enabled = role_validation.flag_enabled(form.get("enabled"))
+            fields: dict[str, Any] = {
+                "notify_enabled": role_validation.flag_enabled(form.get("notify_enabled")),
+            }
+            notify_id = _require_int(form.get("notify_channel_id"), field_name="通知チャンネル")
+            fields["notify_channel_id"] = notify_id
+            # 既存の通知先（削除済み・未取得を含む）は、ほかの項目の保存で検証し直さない。
+            # 新しく指定する通知先は、テキストチャンネルかつ Bot が送信できることを確かめる。
+            if notify_id is not None and notify_id != current.notify_channel_id:
+                require_text_channel(guild_id, notify_id, label="レベルアップ通知のチャンネル")
+                checked, problem = await check_channel_live("channel.check_send", guild_id, notify_id)
+                if checked and problem is not None:
+                    raise ValueError(problem)
+            # 空の入力は「変更しない」（ほかのルートと同じ扱い。空文字を検証に渡さない）。
+            cooldown_raw = form.get("cooldown_seconds")
+            fields["cooldown_seconds"] = (
+                levels_service.validate_cooldown(cooldown_raw)
+                if cooldown_raw not in (None, "")
+                else current.cooldown_seconds
+            )
+            xp_min_raw = form.get("xp_min")
+            xp_max_raw = form.get("xp_max")
+            fields["xp_min"], fields["xp_max"] = levels_service.validate_xp_range(
+                xp_min_raw if xp_min_raw not in (None, "") else current.xp_min,
+                xp_max_raw if xp_max_raw not in (None, "") else current.xp_max,
+            )
+            raw_excluded = form.getlist("excluded_channel_ids")
+            excluded = _require_int_list(
+                raw_excluded[0] if len(raw_excluded) == 1 else raw_excluded,
+                field_name="XP の対象から外すチャンネル",
+            )
+            if sorted(excluded) != sorted(current.excluded_channel_ids):
+                # 保存済みの ID はそのまま残せる（削除済み・未取得のチャンネルで保存を詰まらせない）。
+                already_saved = set(current.excluded_channel_ids)
+                for excluded_id in excluded:
+                    if excluded_id in already_saved:
+                        continue
+                    require_text_channel(guild_id, excluded_id, label="XP の対象から外すチャンネル")
+                fields["excluded_channel_ids"] = excluded
+            changes: dict[str, dict[str, Any]] = {}
+            if enabled != current.enabled:
+                # ON/OFF は Bot 側のロック・キャッシュ・バッファ破棄を通す（コマンドと同じ）。
+                # OFF にしたときに未確定の XP を残すと、次のフラッシュで加算されてしまう。
+                if bot_bridge.has_action_runner():
+                    try:
+                        result = await bot_bridge.run_action(
+                            "levels.set_enabled",
+                            {
+                                "guild_id": guild_id,
+                                "enabled": enabled,
+                                "actor_id": _to_int(session.user_id),
+                                "actor_name": session.name,
+                            },
+                        )
+                        changes["enabled"] = {"old": result.get("before"), "new": result.get("after")}
+                        toggled_by_bot = True
+                    except Exception:  # noqa: BLE001 - Bot 側で失敗したら直接保存に切り替える
+                        logger.exception("レベルの ON/OFF を Bot に依頼できませんでした guild=%s", guild_id)
+                if not toggled_by_bot:
+                    _config, enabled_changes = await levels_service.save_config(
+                        database, guild_id, updated_by=_to_int(session.user_id), enabled=enabled
+                    )
+                    changes.update(enabled_changes)
+            _config, field_changes = await levels_service.save_config(
+                database, guild_id, updated_by=_to_int(session.user_id), **fields
+            )
+            changes.update(field_changes)
+        except ValueError as error:
+            return RedirectResponse(f"/guilds/{guild_id}/levels?error={quote(str(error))}", status_code=302)
+        if changes:
+            change_lines = _change_lines(LEVELS_LABELS, changes)
+            # ON/OFF を Cog に委譲できたときは、Cog も同じ設定変更を監査記録するためイベントでは
+            # enabled を除く（同じ保存で変わった他の項目はコマンドと同じように残す）。
+            # 直接保存に切り替えたときは Cog が記録しないので、enabled も詳細監査に含める。
+            other_lines = _change_lines(
+                LEVELS_LABELS,
+                {k: v for k, v in changes.items() if not (toggled_by_bot and k == "enabled")},
+            )
+            await record_module_change(
+                database,
+                guild_id,
+                session,
+                action="levels.update",
+                changes=change_lines,
+                # Cog が enabled を記録したときは重ねない（[]) 。直接保存なら全項目を残す。
+                audit_changes=other_lines,
+            )
+        # Bot 側の設定キャッシュ（30 秒）を捨てて、保存した値をすぐ使わせる。
+        await bot_bridge.notify_config_changed("levels", guild_id)
+        return RedirectResponse(f"/guilds/{guild_id}/levels?saved=1", status_code=302)
+
+    @app.post("/guilds/{guild_id}/levels/rewards")
+    async def levels_reward_add(request: Request, guild_id: int, session: Session = Depends(page_session)):
+        """報酬ロールの追加・置き換え（`/levels reward type:add` と同じ検証）。"""
+        form = await request.form()
+        payload = dict(form)
+        check_csrf(request, session, payload)
+        guild = await write_guild_access(session, guild_id)
+        if not can_edit_feature(guild, session):
+            return admin_only_redirect(guild_id, "levels")
+        database = db(request)
+        try:
+            level = levels_service.validate_level(form.get("level"))
+            role_id = _require_int(form.get("role_id"), field_name="報酬ロール")
+            if role_id is None:
+                raise ValueError("報酬ロールを選んでください。")
+            settings = await guild_settings.get_settings(database, guild_id)
+            reserved: dict[int, str] = {}
+            for item in settings.admin_role_set:
+                reserved.setdefault(item, "管理者/Mod ロール")
+            for item in settings.exempt_role_set:
+                reserved.setdefault(item, "荒らし対策の除外ロール")
+            if settings.quarantine_role_id:
+                reserved.setdefault(settings.quarantine_role_id, "隔離ロール")
+            problem = role_validation.reward_role_problem(
+                bot_bridge.find_guild(guild_id), role_id, reserved_role_ids=reserved
+            )
+            if problem is not None:
+                raise ValueError(problem)
+            reward, previous = await levels_service.set_reward(
+                database, guild_id, level, role_id, created_by=_to_int(session.user_id)
+            )
+        except ValueError as error:
+            return RedirectResponse(f"/guilds/{guild_id}/levels?error={quote(str(error))}", status_code=302)
+        await touch_config(database, "levels", guild_id, session)
+        summary = f"Lv{reward.level} の報酬ロールを設定: <@&{reward.role_id}>"
+        await record_module_change(
+            database,
+            guild_id,
+            session,
+            action="levels.reward_add",
+            event_type="level_admin_action",
+            summary=summary,
+            target_id=role_id,
+            changes=[f"{'置き換え' if previous else '追加'}: Lv{reward.level} → ロール {reward.role_id}"],
+        )
+        return RedirectResponse(f"/guilds/{guild_id}/levels?saved=1", status_code=302)
+
+    @app.post("/guilds/{guild_id}/levels/rewards/{level}/delete")
+    async def levels_reward_delete(
+        request: Request, guild_id: int, level: int, session: Session = Depends(page_session)
+    ):
+        form = await request.form()
+        check_csrf(request, session, dict(form))
+        guild = await write_guild_access(session, guild_id)
+        if not can_edit_feature(guild, session):
+            return admin_only_redirect(guild_id, "levels")
+        database = db(request)
+        try:
+            removed = await levels_service.remove_reward(database, guild_id, level)
+        except ValueError as error:
+            return RedirectResponse(f"/guilds/{guild_id}/levels?error={quote(str(error))}", status_code=302)
+        if not removed:
+            return RedirectResponse(
+                f"/guilds/{guild_id}/levels?error={quote('そのレベルの報酬ロールは設定されていません。')}",
+                status_code=302,
+            )
+        await touch_config(database, "levels", guild_id, session)
+        await record_module_change(
+            database,
+            guild_id,
+            session,
+            action="levels.reward_remove",
+            event_type="level_admin_action",
+            summary=f"Lv{level} の報酬ロールを解除",
+            changes=[f"解除: Lv{level}"],
+        )
+        return RedirectResponse(f"/guilds/{guild_id}/levels?saved=1", status_code=302)
+
+    @app.get("/guilds/{guild_id}/starboard", response_class=HTMLResponse)
+    async def starboard_page(request: Request, guild_id: int, session: Session = Depends(page_session)):
+        """スターボード（`starboard`）の設定と転載対象の許可リスト。"""
+        guild = await guild_access(session, guild_id)
+        database = db(request)
+        current = await starboard_service.get_config(database, guild_id)
+        allowed = await starboard_service.list_allowed(database, guild_id)
+        channels = text_channels(guild_id)
+        names = {channel_id_of(item): _channel_label(item) for item in channels}
+        return render(
+            request,
+            "starboard.html",
+            session=session,
+            guild=guild,
+            active="starboard",
+            can_edit=can_edit_feature(guild, session),
+            settings=current,
+            bot_running=bot_bridge.has_action_runner(),
+            allowed=[
+                {"id": channel_id, "label": names.get(channel_id, f"`{channel_id}`（一覧にない）")}
+                for channel_id in allowed
+            ],
+            source_channels=starboard_source_channels(guild_id),
+            board_channels=channels,
+            entry_count=await starboard_service.count_entries(database, guild_id),
+            threshold_min=starboard_service.MIN_THRESHOLD,
+            threshold_max=starboard_service.MAX_THRESHOLD,
+            max_allowed=starboard_service.MAX_ALLOWED_CHANNELS,
+            saved=request.query_params.get("saved"),
+            error=request.query_params.get("error"),
+        )
+
+    @app.post("/guilds/{guild_id}/starboard")
+    async def starboard_save(request: Request, guild_id: int, session: Session = Depends(page_session)):
+        form = await request.form()
+        payload = dict(form)
+        check_csrf(request, session, payload)
+        guild = await write_guild_access(session, guild_id)
+        if not can_edit_feature(guild, session):
+            return admin_only_redirect(guild_id, "starboard")
+        database = db(request)
+        current = await starboard_service.get_config(database, guild_id)
+        try:
+            enabled = role_validation.flag_enabled(form.get("enabled"))
+            board_id = _require_int(form.get("board_channel_id"), field_name="転載先チャンネル")
+            # 新しい転載先・ON のまま使う転載先だけ検証する（削除済みの宛先を残したまま OFF にできる）。
+            if board_id is not None and (enabled or board_id != current.board_channel_id):
+                require_text_channel(guild_id, board_id, label="転載先")
+            fields: dict[str, Any] = {"enabled": enabled, "board_channel_id": board_id}
+            if form.get("emoji") not in (None, ""):
+                fields["emoji"] = starboard_service.normalize_emoji(form.get("emoji"))
+            if form.get("threshold") not in (None, ""):
+                fields["threshold"] = starboard_service.validate_threshold(form.get("threshold"))
+            if enabled and board_id is None:
+                if current.enabled and current.board_channel_id is not None:
+                    raise ValueError(
+                        "転載先を未設定にするには、先にスターボードを OFF にしてください。"
+                        "ON のまま転載先を外すことはできません。"
+                    )
+                raise ValueError("スターボードを ON にするには、先に転載先チャンネルを選んでください。")
+            config, changes = await starboard_service.save_config(
+                database, guild_id, updated_by=_to_int(session.user_id), **fields
+            )
+        except ValueError as error:
+            return RedirectResponse(f"/guilds/{guild_id}/starboard?error={quote(str(error))}", status_code=302)
+        if changes:
+            await record_module_change(
+                database,
+                guild_id,
+                session,
+                action="starboard.update",
+                changes=_change_lines(STARBOARD_LABELS, changes),
+            )
+        return RedirectResponse(f"/guilds/{guild_id}/starboard?saved=1", status_code=302)
+
+    @app.post("/guilds/{guild_id}/starboard/channels")
+    async def starboard_allow(request: Request, guild_id: int, session: Session = Depends(page_session)):
+        """転載対象チャンネルの許可（`/starboard allow` と同じ条件）。"""
+        form = await request.form()
+        check_csrf(request, session, dict(form))
+        guild = await write_guild_access(session, guild_id)
+        if not can_edit_feature(guild, session):
+            return admin_only_redirect(guild_id, "starboard")
+        database = db(request)
+        try:
+            channel_id = _require_int(form.get("channel_id"), field_name="転載対象のチャンネル")
+            if channel_id is None:
+                raise ValueError("転載対象にするチャンネルを選んでください。")
+            checked, problem = await check_channel_live("starboard.check_source", guild_id, channel_id)
+            if checked:
+                if problem is not None:
+                    raise ValueError(problem)
+            else:
+                require_starboard_source(guild_id, channel_id)
+            config = await starboard_service.get_config(database, guild_id)
+            if config.board_channel_id == channel_id:
+                raise ValueError("転載先のチャンネル自身は転載対象にできません（先に別の転載先を指定してください）。")
+            created = await starboard_service.allow_channel(
+                database, guild_id, channel_id, actor_id=_to_int(session.user_id)
+            )
+        except ValueError as error:
+            return RedirectResponse(f"/guilds/{guild_id}/starboard?error={quote(str(error))}", status_code=302)
+        if not created:
+            return RedirectResponse(
+                f"/guilds/{guild_id}/starboard?error={quote('そのチャンネルはすでに転載対象に許可されています。')}",
+                status_code=302,
+            )
+        if created:
+            await touch_config(database, "starboard", guild_id, session)
+            await record_module_change(
+                database,
+                guild_id,
+                session,
+                action="starboard.allow",
+                event_type="starboard_admin_action",
+                summary=f"転載対象を許可: <#{channel_id}>",
+                target_id=channel_id,
+                changes=[f"転載対象に追加: {channel_id}"],
+            )
+        return RedirectResponse(f"/guilds/{guild_id}/starboard?saved=1", status_code=302)
+
+    @app.post("/guilds/{guild_id}/starboard/channels/{channel_id}/delete")
+    async def starboard_disallow(
+        request: Request, guild_id: int, channel_id: int, session: Session = Depends(page_session)
+    ):
+        form = await request.form()
+        check_csrf(request, session, dict(form))
+        guild = await write_guild_access(session, guild_id)
+        if not can_edit_feature(guild, session):
+            return admin_only_redirect(guild_id, "starboard")
+        database = db(request)
+        if not 1 <= channel_id <= tuning.MAX_SNOWFLAKE:
+            return RedirectResponse(
+                f"/guilds/{guild_id}/starboard?error={quote('チャンネルの ID が正しくありません。')}",
+                status_code=302,
+            )
+        removed = await starboard_service.disallow_channel(database, guild_id, channel_id)
+        if not removed:
+            return RedirectResponse(
+                f"/guilds/{guild_id}/starboard?error={quote('そのチャンネルは転載対象に許可されていません。')}",
+                status_code=302,
+            )
+        await touch_config(database, "starboard", guild_id, session)
+        await record_module_change(
+            database,
+            guild_id,
+            session,
+            action="starboard.disallow",
+            event_type="starboard_admin_action",
+            summary=f"転載対象の許可を解除: <#{channel_id}>",
+            target_id=channel_id,
+            changes=[f"転載対象から削除: {channel_id}"],
+        )
+        return RedirectResponse(f"/guilds/{guild_id}/starboard?saved=1", status_code=302)
+
+    @app.get("/guilds/{guild_id}/sticky", response_class=HTMLResponse)
+    async def sticky_page(request: Request, guild_id: int, session: Session = Depends(page_session)):
+        """固定メッセージ（`sticky`）の一覧と管理。"""
+        guild = await guild_access(session, guild_id)
+        database = db(request)
+        current = await sticky_service.get_config(database, guild_id)
+        stickies = await sticky_service.list_stickies(database, guild_id)
+        channels = text_channels(guild_id)
+        names = {channel_id_of(item): _channel_label(item) for item in channels}
+        return render(
+            request,
+            "sticky.html",
+            session=session,
+            guild=guild,
+            active="sticky",
+            can_edit=can_edit_feature(guild, session),
+            settings=current,
+            bot_running=bot_bridge.has_action_runner(),
+            # 本文は非公開チャンネルの内容を含み得るため、管理者（変更できる人）にだけ渡す。
+            show_content=can_edit_feature(guild, session),
+            stickies=[
+                {
+                    "channel_id": sticky.channel_id,
+                    "label": names.get(sticky.channel_id, f"`{sticky.channel_id}`（一覧にない）"),
+                    "content": sticky.content,
+                    "paused": sticky.paused,
+                    "paused_reason": sticky.paused_reason,
+                    "post_count": sticky.post_count,
+                    "last_posted_at": sticky.last_posted_at,
+                    "created_at": sticky.created_at,
+                }
+                for sticky in stickies
+            ],
+            channels=channels,
+            max_content=sticky_service.MAX_CONTENT_LENGTH,
+            max_stickies=sticky_service.MAX_STICKIES_PER_GUILD,
+            debounce_min=sticky_service.MIN_DEBOUNCE_SECONDS,
+            debounce_max=sticky_service.MAX_DEBOUNCE_SECONDS,
+            interval_min=sticky_service.MIN_REPOST_INTERVAL_SECONDS,
+            interval_max=sticky_service.MAX_REPOST_INTERVAL_SECONDS,
+            saved=request.query_params.get("saved"),
+            warning=request.query_params.get("warning"),
+            error=request.query_params.get("error"),
+        )
+
+    @app.post("/guilds/{guild_id}/sticky")
+    async def sticky_save(request: Request, guild_id: int, session: Session = Depends(page_session)):
+        form = await request.form()
+        payload = dict(form)
+        check_csrf(request, session, payload)
+        guild = await write_guild_access(session, guild_id)
+        if not can_edit_feature(guild, session):
+            return admin_only_redirect(guild_id, "sticky")
+        database = db(request)
+        try:
+            fields: dict[str, Any] = {"enabled": role_validation.flag_enabled(form.get("enabled"))}
+            if form.get("debounce_seconds") not in (None, ""):
+                fields["debounce_seconds"] = sticky_service.validate_debounce(form.get("debounce_seconds"))
+            if form.get("min_interval_seconds") not in (None, ""):
+                fields["min_interval_seconds"] = sticky_service.validate_interval(form.get("min_interval_seconds"))
+            config, changes = await sticky_service.save_config(
+                database, guild_id, updated_by=_to_int(session.user_id), **fields
+            )
+        except ValueError as error:
+            return RedirectResponse(f"/guilds/{guild_id}/sticky?error={quote(str(error))}", status_code=302)
+        if changes:
+            await record_module_change(
+                database, guild_id, session, action="sticky.update", changes=_change_lines(STICKY_LABELS, changes)
+            )
+        # ON/OFF が変わったときだけ、全登録の貼り直し・予約の取消を行う（コマンドと同じ）。
+        # 間隔などの変更で毎回貼り直すと、消して貼り直す回数が増えるだけで意味がない。
+        problem = await sync_sticky(guild_id) if "enabled" in changes else None
+        await bot_bridge.notify_config_changed("sticky", guild_id)
+        if problem is not None:
+            # 設定は保存済み。貼り直しだけができなかったことを警告として伝える。
+            return RedirectResponse(f"/guilds/{guild_id}/sticky?saved=1&warning={quote(problem)}", status_code=302)
+        return RedirectResponse(f"/guilds/{guild_id}/sticky?saved=1", status_code=302)
+
+    @app.post("/guilds/{guild_id}/sticky/{channel_id}")
+    async def sticky_save_one(
+        request: Request, guild_id: int, channel_id: int, session: Session = Depends(page_session)
+    ):
+        """1 チャンネルの固定メッセージを保存・一時停止・再開する。"""
+        form = await request.form()
+        check_csrf(request, session, dict(form))
+        guild = await write_guild_access(session, guild_id)
+        if not can_edit_feature(guild, session):
+            return admin_only_redirect(guild_id, "sticky")
+        database = db(request)
+        action = str(form.get("action") or "save")
+        if action not in {"save", "pause", "resume"}:
+            return RedirectResponse(
+                f"/guilds/{guild_id}/sticky?error={quote('操作が正しくありません。画面を再読み込みしてください。')}",
+                status_code=302,
+            )
+        try:
+            # 新規登録はフォームのチャンネル選択を使う（`/sticky/0` で送られてくる）。
+            if not channel_id:
+                channel_id = _require_int(form.get("channel_id"), field_name="チャンネル") or 0
+            if not channel_id:
+                raise ValueError("固定メッセージを登録するチャンネルを選んでください。")
+            config = await sticky_service.get_config(database, guild_id)
+            # 投稿権限の確認は「再開」と「ON のままの登録・本文変更」だけに必要。
+            # 一時停止や OFF 中の登録は、権限を失ったチャンネルでも行えるようにする。
+            if action == "resume" or (action == "save" and config.enabled):
+                checked, problem = await check_channel_live("sticky.check_channel", guild_id, channel_id)
+                if checked:
+                    if problem is not None:
+                        raise ValueError(problem)
+                else:
+                    require_text_channel(guild_id, channel_id, label="固定メッセージのチャンネル")
+            else:
+                require_text_channel(guild_id, channel_id, label="固定メッセージのチャンネル")
+            if action == "pause":
+                changed = await sticky_service.set_paused(
+                    database, guild_id, channel_id, paused=True, actor_id=_to_int(session.user_id)
+                )
+                summary = "固定メッセージを一時停止" if changed else None
+            elif action == "resume":
+                changed = await sticky_service.set_paused(
+                    database, guild_id, channel_id, paused=False, actor_id=_to_int(session.user_id)
+                )
+                summary = "固定メッセージを再開" if changed else None
+            else:
+                _saved, created, _changes = await sticky_service.upsert_sticky(
+                    database,
+                    guild_id,
+                    channel_id,
+                    str(form.get("content") or ""),
+                    actor_id=_to_int(session.user_id),
+                )
+                summary = "固定メッセージを登録" if created else ("固定メッセージの本文を変更" if _changes else None)
+        except ValueError as error:
+            return RedirectResponse(f"/guilds/{guild_id}/sticky?error={quote(str(error))}", status_code=302)
+        if action in {"pause", "resume"} and summary is None:
+            # すでにその状態、または他の管理者が先に削除した（何も変えていないのに成功にしない）。
+            return RedirectResponse(
+                f"/guilds/{guild_id}/sticky?error={quote('このチャンネルの固定メッセージは見つからないか、すでに同じ状態です。')}",
+                status_code=302,
+            )
+        if summary is not None:
+            await touch_config(database, "sticky", guild_id, session)
+            await record_module_change(
+                database,
+                guild_id,
+                session,
+                action="sticky.admin",
+                event_type="sticky_admin_action",
+                summary=f"{summary}: <#{channel_id}>",
+                target_id=channel_id,
+                changes=[f"{summary}: {channel_id}"],
+            )
+        problem = None
+        if action in {"save", "resume"}:
+            # 貼り直しをすぐ予約する（次に誰かが書き込むのを待たない）。
+            problem = await sync_sticky(guild_id, channel_id=channel_id)
+        await bot_bridge.notify_config_changed("sticky", guild_id)
+        if problem is not None:
+            return RedirectResponse(f"/guilds/{guild_id}/sticky?saved=1&warning={quote(problem)}", status_code=302)
+        return RedirectResponse(f"/guilds/{guild_id}/sticky?saved=1", status_code=302)
+
+    @app.post("/guilds/{guild_id}/sticky/{channel_id}/delete")
+    async def sticky_delete(request: Request, guild_id: int, channel_id: int, session: Session = Depends(page_session)):
+        form = await request.form()
+        check_csrf(request, session, dict(form))
+        guild = await write_guild_access(session, guild_id)
+        if not can_edit_feature(guild, session):
+            return admin_only_redirect(guild_id, "sticky")
+        database = db(request)
+        if bot_bridge.has_action_runner():
+            # Discord に貼ってある投稿も消す（`/sticky remove` と同じ処理。失敗したら登録は残す）。
+            try:
+                result = await bot_bridge.run_action(
+                    "sticky.delete",
+                    {
+                        "guild_id": guild_id,
+                        "channel_id": channel_id,
+                        "actor_id": _to_int(session.user_id),
+                        "actor_name": session.name,
+                        "expected_created_at": str(form.get("expected_created_at") or "") or None,
+                    },
+                )
+            except Exception:  # noqa: BLE001 - 予期しない失敗は画面に定型文で返す
+                logger.exception("Web から固定メッセージを解除できませんでした guild=%s", guild_id)
+                result = {"ok": False, "reason": "解除できませんでした。時間をおいて、もう一度やり直してください。"}
+            if not result.get("ok"):
+                reason = str(result.get("reason") or "解除できませんでした。")
+                return RedirectResponse(f"/guilds/{guild_id}/sticky?error={quote(reason)}", status_code=302)
+            # Bot 側が登録削除と監査記録まで済ませている。Web の監査行だけ残す。
+            await record_module_change(
+                database,
+                guild_id,
+                session,
+                action="sticky.delete",
+                event_type="sticky_admin_action",
+                summary=f"固定メッセージの設定を解除: <#{channel_id}>",
+                target_id=channel_id,
+                changes=[f"固定メッセージを解除: {channel_id}"],
+                audit_event=False,
+            )
+            return RedirectResponse(f"/guilds/{guild_id}/sticky?saved=1", status_code=302)
+        try:
+            removed = await sticky_service.remove_sticky(
+                database,
+                guild_id,
+                channel_id,
+                expected_created_at=str(form.get("expected_created_at") or "") or None,
+            )
+        except ValueError as error:
+            return RedirectResponse(f"/guilds/{guild_id}/sticky?error={quote(str(error))}", status_code=302)
+        if removed is None:
+            return RedirectResponse(
+                f"/guilds/{guild_id}/sticky?error={quote('そのチャンネルの固定メッセージは登録されていません（作り直された可能性があります）。')}",
+                status_code=302,
+            )
+        await touch_config(database, "sticky", guild_id, session)
+        await record_module_change(
+            database,
+            guild_id,
+            session,
+            action="sticky.delete",
+            event_type="sticky_admin_action",
+            summary=f"固定メッセージの設定を解除: <#{channel_id}>",
+            target_id=channel_id,
+            changes=[f"固定メッセージを解除: {channel_id}"],
+        )
+        await bot_bridge.notify_config_changed("sticky", guild_id)
+        return RedirectResponse(f"/guilds/{guild_id}/sticky?saved=1", status_code=302)
+
+    @app.get("/guilds/{guild_id}/backup", response_class=HTMLResponse)
+    async def backup_page(request: Request, guild_id: int, session: Session = Depends(page_session)):
+        """サーバー構成バックアップの一覧と定期自動保存の設定。
+
+        復元（`/backup restore`）は破壊的でオーナー限定・二段階確認が必要なため、
+        この画面には置かずコマンド案内だけを出す。
+        """
+        guild = await guild_access(session, guild_id)
+        database = db(request)
+        current = await backup_service.get_config(database, guild_id)
+        snapshots = await backup_service.list_snapshots(database, guild_id, limit=backup_service.MAX_SLOTS)
+        manual, auto = await backup_service.slot_counts(database, guild_id)
+        return render(
+            request,
+            "backup.html",
+            session=session,
+            guild=guild,
+            active="backup",
+            settings=current,
+            snapshots=[
+                {
+                    "id": snapshot.id,
+                    "kind": snapshot.kind_label,
+                    "created_at": snapshot.created_at,
+                    "roles": snapshot.role_count,
+                    "channels": snapshot.channel_count,
+                    "size": format_bytes(snapshot.size_bytes),
+                    "created_by": snapshot.created_by,
+                }
+                for snapshot in snapshots
+            ],
+            manual_slots=manual,
+            auto_slots=auto,
+            max_slots=backup_service.MAX_SLOTS,
+            interval_min=backup_service.MIN_INTERVAL_HOURS,
+            interval_max=backup_service.MAX_INTERVAL_HOURS,
+            can_create=bot_bridge.has_action_runner() and bot_bridge.find_guild(guild_id) is not None,
+            saved=request.query_params.get("saved"),
+            error=request.query_params.get("error"),
+        )
+
+    @app.post("/guilds/{guild_id}/backup")
+    async def backup_create(request: Request, guild_id: int, session: Session = Depends(page_session)):
+        """手動バックアップの作成（`/backup create` と同じく Bot のライブ状態から作る）。"""
+        form = await request.form()
+        check_csrf(request, session, dict(form))
+        await write_guild_access(session, guild_id)
+        database = db(request)
+        try:
+            result = await bot_bridge.run_action(
+                "backup.create",
+                {
+                    "guild_id": guild_id,
+                    "actor_id": _to_int(session.user_id),
+                    "actor_name": session.name,
+                },
+            )
+        except bot_bridge.BotUnavailable as error:
+            return RedirectResponse(f"/guilds/{guild_id}/backup?error={quote(str(error))}", status_code=302)
+        except backup_service.BackupLimitReached as error:
+            return RedirectResponse(f"/guilds/{guild_id}/backup?error={quote(str(error))}", status_code=302)
+        except backup_service.PayloadTooLarge as error:
+            return RedirectResponse(f"/guilds/{guild_id}/backup?error={quote(str(error))}", status_code=302)
+        except Exception:  # noqa: BLE001 - 予期しない失敗は画面に定型文で返す
+            logger.exception("Web からバックアップを作成できませんでした guild=%s", guild_id)
+            return RedirectResponse(
+                f"/guilds/{guild_id}/backup?error={quote('バックアップを作成できませんでした。時間をおいて、もう一度やり直してください。')}",
+                status_code=302,
+            )
+        try:
+            await dashboard.record(
+                database,
+                guild_id=guild_id,
+                actor=session.name,
+                action="backup.create",
+                detail={**audit_context(session), "backup": result},
+                actor_id=session.user_id,
+                dev=session.dev,
+            )
+        except Exception:  # noqa: BLE001 - 監査記録の失敗で作成結果を変えない
+            logger.exception("Web からのバックアップ作成を監査記録に残せませんでした guild=%s", guild_id)
+        return RedirectResponse(f"/guilds/{guild_id}/backup?saved=1", status_code=302)
+
+    @app.post("/guilds/{guild_id}/backup/config")
+    async def backup_config_save(request: Request, guild_id: int, session: Session = Depends(page_session)):
+        """定期自動保存の ON/OFF と間隔（`/backup auto` と同じ項目）。"""
+        form = await request.form()
+        payload = dict(form)
+        check_csrf(request, session, payload)
+        await write_guild_access(session, guild_id)
+        database = db(request)
+        try:
+            auto_enabled = role_validation.flag_enabled(form.get("auto_enabled"))
+            interval: int | None = None
+            if form.get("interval_hours") not in (None, ""):
+                interval = backup_service.validate_interval(form.get("interval_hours"))
+            config, changes = await backup_service.save_config(
+                database,
+                guild_id,
+                auto_enabled=auto_enabled,
+                interval_hours=interval,
+                updated_by=_to_int(session.user_id),
+            )
+        except ValueError as error:
+            return RedirectResponse(f"/guilds/{guild_id}/backup?error={quote(str(error))}", status_code=302)
+        if changes:
+            await record_module_change(
+                database,
+                guild_id,
+                session,
+                action="backup.config",
+                event_type="backup_settings_update",
+                changes=_change_lines(
+                    BACKUP_LABELS,
+                    changes,
+                    describe=lambda key, before, after: (
+                        f"自動保存の間隔: {_display_value(before)} 時間 → {_display_value(after)} 時間"
+                        if key == "interval_hours"
+                        else None
+                    ),
+                ),
+            )
+        return RedirectResponse(f"/guilds/{guild_id}/backup?saved=1", status_code=302)
 
     # ---------------------------------------------------------------------- api
     @app.get("/api/me")
