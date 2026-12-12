@@ -1,6 +1,9 @@
 from __future__ import annotations
 
-from cogs.setup import DashboardView, dashboard_embed
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
+
+from cogs.setup import DashboardView, _get_or_create_session, _load_session, dashboard_embed
 from services.guild_settings import GuildSettings
 
 
@@ -23,3 +26,16 @@ def test_dashboard_has_ephemeral_toggle_button():
     view = DashboardView(bot=None)  # type: ignore[arg-type]
     ids = {child.custom_id for child in view.children if getattr(child, "custom_id", None)}
     assert "setup:dashboard:ephemeral" in ids
+
+
+async def test_load_session_without_message_returns_none_instead_of_raising(bot):
+    """`interaction.message` が無い Modal 送信経路でも例外にせず案内を返す。"""
+    interaction = SimpleNamespace(
+        message=None,
+        guild=SimpleNamespace(id=1),
+        response=SimpleNamespace(send_message=AsyncMock()),
+    )
+    assert await _load_session(interaction, bot) is None
+    embed = interaction.response.send_message.await_args.kwargs["embed"]
+    assert "セッションが見つかりません" in embed.title
+    assert await _get_or_create_session(interaction, bot) is None

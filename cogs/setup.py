@@ -27,6 +27,7 @@ from cogs.ui import (
     warning_embed,
     welcome_resume_problem,
 )
+from services import heat as heat_service
 from services import levels as levels_service
 from services import logging as audit_service
 from services import setup_sessions, tuning
@@ -85,10 +86,8 @@ _AI_OUT_ACTION_LABELS = {
 # ウェルカム文面 Modal の寿命（秒）。固定 custom_id を使わないため、開いたまま放置した分は自動で破棄する。
 WELCOME_MODAL_TIMEOUT_SECONDS = 300.0
 
-# 数値詳細 Modal の入力上限（実用上十分な範囲に制限する）。
-_MAX_DECAY = 1000.0
-_MAX_WEIGHT = 1000.0
-_MAX_THRESHOLD = 10000.0
+# 数値詳細 Modal の入力上限は保存層と共有する（`services/heat.py` の MAX_*）。
+# 経路（Modal・ダッシュボード・サービス直接呼び出し）で上限が食い違わないようにするため。
 
 _WEIGHT_KEYS = ("invite", "everyone", "mass_mention", "emoji", "link")
 _THRESHOLD_KEYS = ("delete", "warn", "timeout", "quarantine", "kick", "ban")
@@ -401,17 +400,29 @@ def _ai_changes(draft: dict[str, Any], current: GuildSettings) -> dict[str, Any]
     return changes
 
 
+async def _session_not_found(interaction: discord.Interaction) -> None:
+    await interaction.response.send_message(
+        embed=error_embed("セッションが見つかりません", "もう一度 `/setup` を実行してください。"),
+        ephemeral=True,
+    )
+
+
 async def _load_session(interaction: discord.Interaction, bot: DiscordBot):
+    # Modal 送信など `interaction.message` が無い経路でも例外にせず、案内を返して終了する
+    # （通常はコンポーネント起点の送信に message が付くが、前提にしない）。
+    if interaction.message is None:
+        await _session_not_found(interaction)
+        return None
     session = await setup_sessions.get(bot.db, interaction.message.id)
     if session is None:
-        await interaction.response.send_message(
-            embed=error_embed("セッションが見つかりません", "もう一度 `/setup` を実行してください。"),
-            ephemeral=True,
-        )
+        await _session_not_found(interaction)
     return session
 
 
 async def _get_or_create_session(interaction: discord.Interaction, bot: DiscordBot):
+    if interaction.message is None:
+        await _session_not_found(interaction)
+        return None
     session = await setup_sessions.get(bot.db, interaction.message.id)
     if session is not None:
         return session
@@ -1307,9 +1318,9 @@ class NumbersModal(discord.ui.Modal, title="数値詳細（暫定値の上書き
                 if not math.isfinite(value) or value < 0:
                     raise ValueError("0 以上の有限の数値にしてください")
             # 上限を設ける（しきい値の巨大化でアンチスパムを無効化・配点で即 BAN 化させない）。
-            if decay > _MAX_DECAY or any(value > _MAX_WEIGHT for value in weights):
+            if decay > heat_service.MAX_DECAY_PER_MINUTE or any(value > heat_service.MAX_WEIGHT for value in weights):
                 raise ValueError("上限を超えています")
-            if any(value > _MAX_THRESHOLD for value in thresholds):
+            if any(value > heat_service.MAX_THRESHOLD for value in thresholds):
                 raise ValueError("上限を超えています")
         except ValueError:
             # Python の例外文や入力値をそのまま Embed に出さない（固定の案内を返す）。
@@ -1542,6 +1553,8 @@ class DashboardView(discord.ui.View):
         draft["preset"] = None
         draft["edit_mode"] = False
         session = await _get_or_create_session(interaction, self.bot)
+        if session is None:
+            return
         await setup_sessions.update(self.bot.db, session.message_id, step="preset", draft=draft)
         await interaction.response.edit_message(embed=step1_embed(draft), view=Step1View(self.bot, preset=None))
 
@@ -1550,6 +1563,8 @@ class DashboardView(discord.ui.View):
             return
         settings = await get_settings(self.bot.db, interaction.guild.id)
         session = await _get_or_create_session(interaction, self.bot)
+        if session is None:
+            return
         draft = {**_draft_from_settings(settings), **session.draft, "edit_mode": True}
         draft["_ai_base"] = {key: getattr(settings, key) for key in _AI_KEYS}
         session = await setup_sessions.update(self.bot.db, session.message_id, step=step, draft=draft)
