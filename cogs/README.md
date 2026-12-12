@@ -34,7 +34,7 @@
 | `cogs/sticky.py` | スティッキーメッセージ: チャンネルの下部に残る固定メッセージ。新着のたびにデバウンスと再投稿間隔の下限を守って貼り直す | `.!sticky`（引数なし）`/sticky status` `enable` `disable` `set` `remove` `list` `interval` `pause` `resume`（すべて `administrator`） | あり（削除の確認 Button） | 依存: `services/sticky`・`services/view_state`・`services/logging`（管理操作の監査記録）。ギルドごとの opt-in（既定 OFF）。チャンネルごとのロックとタスクで二重投稿を防ぎ、貼り直した ID を DB に永続化。チャンネル削除・権限喪失時は自動で停止（理由を記録）。送信はすべて `AllowedMentions.none()` |
 | `cogs/starboard.py` | スターボード: リアクション（既定 ⭐）を集めたメッセージを、指定した転載先チャンネルへ Embed で紹介する | `.!starboard`（引数なし）`/starboard status` `enable` `disable` `channel` `threshold` `emoji` `allow` `disallow` `list`（すべて `administrator`） | なし（確認ボタンを使わない） | 依存: `services/starboard`・`services/logging`（設定・管理操作の監査記録）。ギルドごとの opt-in（既定 OFF）。転載対象は明示許可制で、許可の設定時・リアクション受信時・転載の実行直前に公開（`@everyone` が閲覧可能）かつ非 NSFW かを検証。自己スターと Bot は数えず、転載は 1 メッセージ 1 件（メッセージ単位ロック＋DB の確保 → 記録）。送信はすべて `AllowedMentions.none()` |
 | `cogs/antiraid.py` | 荒らし対策: Heat 式アンチスパム（ソルト対策・分散スパム）・JoinGate・`/panic`・Anti-Nuke・不正な Bot 追加/外部 Bot・Webhook 監視 | `/panic on` `/panic off` `/antiraid status` `/antibot` | あり（検知ログの誤検知解除 Button・緊急ロックダウン確認/解除パネル） | 依存: `services/heat`・`antispam`・`raid`・`antinuke`・`bot_guard`・`detections`・`lockdown`・`slowmode`・`view_state`・`punishment_notice`。処罰時は対象へ理由付き DM。隔離ロールの付与直前にも危険権限・チャンネル上書き・Bot 階層を再検証し、不適合ならタイムアウトで代用。不正な Bot 追加は監査ログの対象 ID 一致（今回の参加時刻以降）で実行者を特定し、オーナー・管理者（`administrator` / `manage_guild`）・管理者/Mod ロール・除外ロールだけを正規として通す。許可外の Bot 本体は実行者を特定できなくても停止し、実行者へのタイムアウト・ロール剥離は特定できたときだけ行う |
-| `cogs/rolepanel.py` | ロールパネル: セレクトでロールを付け外しするパネルと設定管理 | `/rolepanel` `/rolepanel create` `/rolepanel add` `/rolepanel remove` `/rolepanel list` | あり（ロール選択セレクト・表示更新 Button・所持ロール確認 Button） | 依存: `services/rolepanel`。複数選択は選んだ全ロールを一括処理。階層不足は「Bot のロールを上へ」と具体的に案内。付与の直前に管理者/除外/隔離ロール・危険権限・チャンネル権限の上書き（非公開チャンネル閲覧など）を再検証して配らない |
+| `cogs/rolepanel.py` | ロールパネル: セレクトでロールを付け外しするパネルと設定管理 | `/rolepanel` `/rolepanel create` `/rolepanel add` `/rolepanel remove` `/rolepanel edit` `/rolepanel delete` `/rolepanel repost` `/rolepanel list` | あり（ロール選択セレクト・表示更新 Button・所持ロール確認 Button） | 依存: `services/rolepanel`。パネルごとの専用ID（Embed 左下）で操作し、`panel_id` はオートコンプリート対応。複数選択は選んだ全ロールを一括処理。階層不足は「Bot のロールを上へ」と具体的に案内。付与の直前に管理者/除外/隔離ロール・危険権限・チャンネル権限の上書き（非公開チャンネル閲覧など）を再検証して配らない。`create` のロール省略時は実行者限定の `RoleSelect`、確定時に全ロールを再検証 |
 | `cogs/welcome.py` | 入室・退室メッセージ（Embed タイトル・カラー）と自動ロール | `/welcome` `/welcome setup` `/welcome status` | あり（プレビュー・テスト送信・ON/OFF Button） | 依存: `services/welcome`。ライブプレビューとロール階層の警告つき。参加時の付与直前に管理者/除外/隔離ロール・危険権限・チャンネル権限の上書きを再検証して配らない |
 | `cogs/tickets.py` | サポートチケット: パネル設置・専用チャンネル作成・担当者・担当解除・終了＋会話ログ | `/ticket` `/ticket panel` `/ticket add` `/ticket remove` `/ticket unclaim` `/ticket close` `/ticket status` | あり（作成 Button・担当 Button・担当解除 Button・閉じる確認 Button） | 依存: `services/tickets`・`services/guild_settings`（ログ）。終了時に Markdown の Transcript を添付 |
 | `cogs/polls.py` | ボタン式の投票・アンケート（リアルタイム集計・手動/自動締切） | `/poll` | あり（選択肢 5 つ＋自分の投票確認・取り消し・締切 Button） | 依存: `services/polls`・`services/duration`。`duration` 指定で `tasks.loop` が自動締切 |
@@ -464,7 +464,7 @@
 
 ## cogs/rolepanel.py — ロールパネル
 
-- **機能概要**: セレクトメニューからロールを付け外しできるパネルを投稿・管理する。単一選択（`single`）では別のロールを選ぶと切り替わり、複数選択（`multi`）では複数持てる。
+- **機能概要**: セレクトメニューからロールを付け外しできるパネルを投稿・管理する。単一選択（`single`）では別のロールを選ぶと切り替わり、複数選択（`multi`）では複数持てる。パネルにはギルド内で一意な専用ID（Embed 左下の `パネルID: 3`）が付き、`add` / `remove` / `edit` / `delete` / `repost` はこの番号で操作する。
 - **ロード方法**: 常時ロード。`cog_load()` でパネル View を `bot.add_view()` に登録する。
 - **依存**: `services/rolepanel`。
 
@@ -473,10 +473,13 @@
 | コマンド | 種別 | 権限 | 説明 | 主な引数 |
 | --- | --- | --- | --- | --- |
 | `/rolepanel` | ハイブリッド | 全員 | 使い方の案内 | なし |
-| `/rolepanel create` | ハイブリッド | `manage_roles`＋Bot 権限 | パネルを投稿 | `title` `roles` `description` `mode` `channel` |
-| `/rolepanel add` | ハイブリッド | `manage_roles`＋Bot 権限 | 対象ロールを追加 | `message_id` `roles` |
-| `/rolepanel remove` | ハイブリッド | `manage_roles`＋Bot 権限 | 対象ロールを外す | `message_id` `roles` |
-| `/rolepanel list` | ハイブリッド | `manage_roles` | パネル一覧 | なし |
+| `/rolepanel create` | ハイブリッド | `manage_roles`＋Bot 権限 | パネルを投稿（`roles` 省略時は実行者限定の選択メニュー） | `title` `roles`（任意） `description` `mode` `channel` |
+| `/rolepanel add` | ハイブリッド | `manage_roles`＋Bot 権限 | 対象ロールを追加 | `panel_id`（専用ID・オートコンプリート） `roles`（メンション・ID・名前をカンマ区切り） `role`（スラッシュのロール選択・任意） |
+| `/rolepanel remove` | ハイブリッド | `manage_roles`＋Bot 権限 | 対象ロールを外す | `panel_id`（専用ID・オートコンプリート） `roles` `role`（同上） |
+| `/rolepanel edit` | ハイブリッド | `manage_roles`＋Bot 権限 | タイトル・説明文・モード・対象ロールを編集（メニューはスラッシュ実行のみ） | `panel_id`（専用ID・オートコンプリート） |
+| `/rolepanel delete` | ハイブリッド | `manage_roles`＋Bot 権限 | 確認 Button 付きで削除（DB の登録を削除し、元メッセージの削除を試みる。確認メニューはスラッシュ実行のみ） | `panel_id`（専用ID・オートコンプリート） |
+| `/rolepanel repost` | ハイブリッド | `manage_roles`＋Bot 権限 | 同じ設定・同じ専用IDのまま投稿し直す | `panel_id`（専用ID・オートコンプリート） `channel`（任意） |
+| `/rolepanel list` | ハイブリッド | `manage_roles` | パネル一覧（専用ID・メッセージ ID・チャンネル）。スラッシュ実行は実行者のみに表示し、プレフィックス実行は内容を出さず `/rolepanel list` を案内 | なし |
 
 ### 永続 View
 
@@ -486,6 +489,22 @@
 | `rolepanel:refresh` | Button | `message.id` → `rolepanel_panels` | パネルの表示を最新設定で更新 |
 | `rolepanel:check` | Button | `message.id` → `rolepanel_panels` | 押した人がこのパネルで今持っているロールをエフェメラル表示 |
 
+### 一時UI（永続化しない）
+
+| 画面 | 種類 | 使える人 | 説明 |
+| --- | --- | --- | --- |
+| ロール選択（`create` で `roles` 省略時） | `RoleSelect`＋Button | 実行した人だけ | 選んだロールでパネルを作成。**確定時に全ロールを再検証**（表示後に危険権限・予約ロールへ変わったものを拒否） |
+| 編集メニュー（`edit`） | `RoleSelect`＋Button＋Modal | 実行した人だけ | タイトル・説明文（Modal。変えた項目だけ保存）、`single`/`multi`、ロールの入れ替え。保存時に全ロールを再検証し、元メッセージを即時更新 |
+| 削除確認（`delete`） | Button | 実行した人だけ | 「削除する」で DB の登録を削除し元メッセージの削除を試みる（失敗しても登録は消える）。「キャンセル」は削除の処理中・完了後には「削除していない」と言わない |
+
+一時 UI は `timeout=900`（Modal も同じ）で `custom_id` を持たず、`add_view` 登録もしない（再起動をまたいで押される画面ではないため）。押下のたびに `interaction.user` の本人確認と**「ロールの管理」権限の再確認**を行い、削除は連打しても 1 回だけ実行する（作成も連打で 2 つ投稿しない）。プレフィックス実行では、パネルの内容を含む編集・削除メニューをチャンネルに流さず、`/rolepanel edit`・`/rolepanel delete` の案内だけを返す。
+
+- パネルごとの専用IDは `services/rolepanel.py` がギルド内で一意に採番し、検索は必ず `(guild_id, short_id)` の複合条件。従来の 17 桁以上のメッセージ ID でも解決できる（SQLite INTEGER の範囲外は日本語エラーで拒否）。認可は ID ではなく **`manage_roles` と押下ごとの再検証**で担保する（専用IDは公開情報）。
+- **チャンネルの閲覧範囲を守る**: `edit`・`delete`・`repost`・`add`・`remove` と一覧・オートコンプリートは、パネルの元チャンネルを実行者が見られない場合にタイトル・説明文を見せない（元チャンネルが削除済みなら管理権限だけで許可）。
+- 表示の更新はパネルごとに直列化し、ロック内で最新の行を読み直して描画する（管理側の編集・再投稿・公開パネルの `rolepanel:refresh` が同じ経路。古い表示があとから新しい表示を上書きしない）。ロックはパネル（ギルド＋専用ID）単位で、利用者（待ち人を含む）を数えて 0 になったときだけ片付ける（解放直後の「未使用」を誤認して 2 本にしない。再投稿で ID が変わっても同じロックになる）。登録が消えたメッセージは更新しない。削除は DB から消せたときだけメッセージを消し、完了後のクリックには「作成済み／削除済み」を返す。作成の確定時は、**確定の Interaction 側の最新ギルド**から投稿先チャンネルを取り直して検査・投稿する。
+- **再投稿の順序**: 最新の設定で本文を投稿 → `message_id`/`channel_id` を付け替え → 最新の行で操作ボタンを付ける。登録前に押されて «パネルが見つかりません» にならず、再投稿は**パネル（ギルド＋専用ID）単位のロック**で直列化し、付け替えとボタン取り付けの間に別の再投稿・設定変更が割り込まないようにする。付け替えに失敗したら新しい投稿を消して元のパネルを残す。操作ボタンを付けられなかったときは、元メッセージが残っていて登録がまだ新しい投稿を指している場合だけ元へ戻してから新しい投稿を消す（元が無い・巻き戻し失敗は実際の登録状態を伝える）。
+- オートコンプリートと一覧は、閲覧できないパネルが混ざっても数え落とさない（一覧は 1 クエリを `db.read()` の中で分割して全件を数え、候補 25 件・登録数/非表示件数は閲覧範囲で正しく数える）。プレフィックス実行の `list` は問い合わせずに `/rolepanel list` を案内する。
+- `panel_id` 引数はギルド内のパネルを `{専用ID}: {タイトル}` として最大 25 件オートコンプリートする。
 - 付与・剥奪の前に「Bot の最上位ロールより下か」「`managed` ロールでないか」「`manage_roles` 権限があるか」を毎回検証する。
 - 階層不足のときは「Bot のロール（`@Bot`）が `@対象` より下にあります。サーバー設定 → ロール で Bot を上へ移動してください」と、どこを直すかまで案内する（Carl-bot の FAQ でも最大の失敗原因とされている）。パネル Embed にも設定の問題を一覧で出す。
 - `single` は Carl-bot の「unique」と同じく、別のロールを選ぶと他の対象ロールを自動で外す。
