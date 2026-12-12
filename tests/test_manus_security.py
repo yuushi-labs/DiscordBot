@@ -549,6 +549,14 @@ async def test_admin_warning_is_not_repeated_for_the_same_problem(db: Database):
 
     assert guild.owner.send.await_count == 1, "同じ理由の警告 DM を再試行のたびに送らない"
 
+    # 非公開に直って送れるようになったら印を消し、また壊れたら知らせる。
+    private = _channel(public=False)
+    channel.permissions_for.side_effect = private.permissions_for.side_effect
+    await tickets_cog._send_transcript(db, MagicMock(), guild, _ticket(), "会話ログ", "ticket-0001.txt", MagicMock())
+    channel.permissions_for.side_effect = _channel(public=True).permissions_for.side_effect
+    await tickets_cog._send_transcript(db, MagicMock(), guild, _ticket(), "会話ログ", "ticket-0001.txt", MagicMock())
+    assert guild.owner.send.await_count == 2
+
 
 async def test_admin_warning_reports_that_nothing_was_saved(db: Database):
     """作成者の DM も失敗したら、どこにも保存されていないことを管理者へ伝える。"""

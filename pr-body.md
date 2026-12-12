@@ -39,8 +39,8 @@ Manus レビュー（`manus-review-20261212.md`・対象 `5887c31`）で指摘�
 
 - `python3 -m ruff check .` → All checks passed
 - `python3 -m ruff format --check .` → 124 files already formatted
-- `python3 -m pytest -q` → **1121 passed**（4 分割で実行。実行環境の `/tmp` が 128MB の tmpfs のため `TMPDIR` を作業領域へ向けて分割実行し、合計 1121 件＝collect 数と一致）
-- 追加した回帰テスト 18 件（`tests/test_manus_security.py`）:
+- `python3 -m pytest -q` → **1126 passed**（4 分割で実行。実行環境の `/tmp` が 128MB の tmpfs のため `TMPDIR` を作業領域へ向けて分割実行し、305 + 257 + 252 + 312 = 1126 件＝`--collect-only` の 1126 件と一致）
+- 追加した回帰テスト 23 件（`tests/test_manus_security.py`）:
   - 公開チャンネル・確認不能チャンネル・Bot 権限不足を拒否する
   - 公開のログチャンネルには Transcript を添付せず、管理者 DM＋作成者 DM に切り替える（送信数 0 を確認）
   - 非公開なら従来どおり添付する
@@ -51,7 +51,20 @@ Manus レビュー（`manus-review-20261212.md`・対象 `5887c31`）で指摘�
   - Discord 照会失敗時にキャッシュを捨てて再照会する
   - 変更系ルートの AST 検査
   - トランザクション保持中の `get_settings()` が待機し、ロールバックされた値を読まない
+  - 設定済みログチャンネルが削除されている場合の警告、管理者 DM の重複抑止、作成者 DM も失敗したときの文面、処罰ログの公開チャンネル抑止、検証基準の一貫性（未検証値を書き戻さない）
+
+### レビュー指摘への追加対応（`5d46690`）
+
+- 送信直前に `guild.fetch_channel()` でログチャンネルを Discord から取り直す（Gateway の反映待ちの間に公開先へ送らない）。チケット作成・担当の通知も同じ
+- 状態変更ルートは本文を受けて CSRF を確認した後に権限を照会する（受信中の剥奪を古い認可のまま使わない）
+- 処罰・検知・クラスタ通知・不正 Bot/Webhook 検知・Anti-Nuke のログ送信にも同じ非公開判定を適用
+- `/setup` は検証した基準の設定で変更を計算し、未検証のログチャンネルを書き戻さない（Web も変更のないログチャンネルは保存しない）
+- 保存しないプレビュー（`POST /api/guilds/{id}/welcome/preview`）は表示用キャッシュの認可に戻し、AST テストで read-only を明示
+- 閉じられなかったときの案内にログチャンネル側の理由を含める
+- `backup_to()` は独立した接続で実行（共有の書き込みロックを長時間占有しない・未コミット行を含まない）
+- 棚卸しに合わせて判断用 getter（`tickets.*`・`lockdown.get_active`・`reminders.list_active`・`sticky.pending_channels`）を `db.read()` へ移し、残りとトレードオフを `services/README.md` に明記
 
 ## 補足
 
 - この PR は `fix/manus-security-high-medium` のみを対象にしています（Kilo Code 側の PR #26・Issue には触れていません）。
+- 最終 head: `5d46690`（CI: Python 3.11/3.12）。テスト総数 **1126**。

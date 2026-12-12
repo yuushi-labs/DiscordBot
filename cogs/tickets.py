@@ -735,6 +735,8 @@ async def _send_transcript(
                     file=discord.File(io.BytesIO(text.encode("utf-8")), filename=filename),
                     allowed_mentions=discord.AllowedMentions.none(),
                 )
+                # 正常に送れたら「同じ理由の警告を送った」印を消す（次に壊れたらまた知らせる）。
+                _ADMIN_WARNED.pop((guild.id, channel_id), None)
                 return True, None
             except discord.HTTPException:
                 logger.warning("チケット終了ログの送信に失敗しました（DM へ切り替えます）")
