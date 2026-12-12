@@ -33,7 +33,7 @@
 
 ## テスト
 - `ruff check .` / `ruff format --check .` クリーン
-- `pytest`: **1288 passed**（CI・3.11/3.12 の両方）（新規 `tests/test_ticket_ux.py` 44 件、`tests/test_sticky.py` に Embed 送信・Embed 照合の 3 件を追加）
+- `pytest`: **1368 passed**（CI・3.11/3.12 の両方、最終 head の実測）（新規 `tests/test_ticket_ux.py` 44 件、`tests/test_sticky.py` に Embed 送信・Embed 照合の 3 件を追加）
 - 主な回帰: スキーマ v20 → v22 の移行で既存チケットパネルが消えないこと、別ギルドのパネルを `/ticket edit` で操作できないこと、セレクト後に `administrator` が付いたロールを設置・保存時に拒否すること、`@everyone` / `managed` / 削除済みの拒否、`/ticket panel` の文字列指定（`.!`）互換。
 
 ## レビュー対応
