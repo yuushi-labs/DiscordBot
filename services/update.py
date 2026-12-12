@@ -374,12 +374,15 @@ def _parse_env_entries(text: str) -> list[_EnvEntry]:
             # 複数行クォートの続き。正しく閉じたら通常の行に戻る。
             if current is not None:
                 current.extra_lines.append(line)
-                if "\x00" in line:
+                end = _quote_end(stripped, open_quote)
+                # NUL は値の部分だけで見る（閉じクォートの後のコメントは dotenv が捨てる）。
+                value_part = stripped[:end] if end is not None else line
+                if "\x00" in value_part:
                     current.exportable = False
-                if _binding_closed(stripped, open_quote):
+                if end is not None and _binding_closed(stripped, open_quote):
                     current.closed = True
                     open_quote = None
-                elif _quote_end(stripped, open_quote) is not None:
+                elif end is not None:
                     # クォートの後に別の代入が続くなど、正しく閉じていない。
                     current.closed = False
                     open_quote = None
@@ -400,6 +403,11 @@ def _parse_env_entries(text: str) -> list[_EnvEntry]:
             continue
         token = match.group("key")
         raw_value = body[match.end() :]
+        if _logical_key(token) == "":
+            # python-dotenv は `''=...` の行を丸ごと無効として読み飛ばす（続きの行は別の設定）。
+            comments = []
+            pending_blank = False
+            continue
         value = raw_value.strip()
         entry = _EnvEntry(
             key=_logical_key(token),
@@ -512,10 +520,14 @@ def _replace_file_atomically(
             handle.write(content)
             handle.flush()
             os.fsync(handle.fileno())
-        if link is not None and _env_target(link) != path:
-            raise _EnvTargetChanged
-        if expected is not None and _read_env_bytes(path) != expected:
-            raise _EnvTargetChanged
+        try:
+            if link is not None and _env_target(link) != path:
+                raise _EnvTargetChanged
+            if expected is not None and _read_env_bytes(path) != expected:
+                raise _EnvTargetChanged
+        except OSError as error:
+            # 置換の直前に対象が消えた・読めなくなったのも「変わった」としてやり直す。
+            raise _EnvTargetChanged from error
         os.replace(temporary, path)
     finally:
         # 失敗時（と置換前）に一時ファイルを残さない。成功時はすでに消えている。

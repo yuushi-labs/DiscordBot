@@ -535,6 +535,50 @@ def test_regular_env_replaced_by_symlink_while_staging_keeps_original(tmp_path: 
     assert "NEW_KEY=on" in second.read_text(encoding="utf-8")
 
 
+def test_empty_single_quoted_name_is_ignored_like_dotenv(tmp_path: Path):
+    _env(tmp_path, "DISCORD_TOKEN=x\n")
+    _example(tmp_path, "''=\"start\nGOOD=1\n")
+
+    result = sync_env_from_example(tmp_path)
+
+    # python-dotenv は `''=...` の行を無効として読み飛ばし、次の行は独立した設定として読む。
+    assert result.added_keys == ["GOOD"]
+    assert dotenv_values(tmp_path / ".env")["GOOD"] == "1"
+
+
+def test_nul_only_in_comment_does_not_block_the_default(tmp_path: Path):
+    _env(tmp_path, "DISCORD_TOKEN=x\n")
+    _example(tmp_path, 'MULTI="a\nb" # \x00note\nGOOD=1\n')
+
+    result = sync_env_from_example(tmp_path)
+
+    # 閉じクォートの後のコメントは dotenv が捨てるので、値には影響しない。
+    assert result.added_keys == ["MULTI", "GOOD"]
+    assert dotenv_values(tmp_path / ".env")["MULTI"] == "a\nb"
+
+
+def test_vanishing_env_during_final_check_is_retried_not_written(tmp_path: Path, monkeypatch):
+    _env(tmp_path, "DISCORD_TOKEN=x\n")
+    _example(tmp_path, "NEW_KEY=on\n")
+    real_read = update_module._read_env_bytes
+    calls = {"count": 0}
+
+    def vanishing_read(path: Path) -> bytes:
+        calls["count"] += 1
+        if calls["count"] == 3:
+            # 置換直前の確認中に、デプロイが一度ファイルを入れ替えている（一時的に消える）。
+            path.unlink()
+        return real_read(path)
+
+    monkeypatch.setattr(update_module, "_read_env_bytes", vanishing_read)
+
+    result = sync_env_from_example(tmp_path)
+
+    assert result.ok is False
+    assert "読み込めませんでした" in result.summary
+    assert calls["count"] >= 4  # 即失敗せず、もう一度スナップショットを取っている
+
+
 def test_result_never_contains_values(tmp_path: Path):
     _env(tmp_path, "DISCORD_TOKEN=EXISTING-SECRET\n")
     _example(tmp_path, "DISCORD_TOKEN=EXAMPLE-SECRET\nADDED_KEY=ADDED-SECRET\n")
