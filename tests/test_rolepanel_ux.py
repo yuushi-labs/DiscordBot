@@ -980,3 +980,21 @@ async def test_add_uses_fresh_member_not_interaction_snapshot(bot):
     stored = await rolepanel.get_panel(bot.db, panel.message_id)
     assert stored is not None and 50001 not in stored.role_ids
     assert "「ロールの管理」権限がなくなった" in ctx.reply.await_args.kwargs["embed"].description
+
+
+async def test_add_validates_current_role_not_slash_snapshot(bot):
+    """ロック待ちの間にロールが実行者より上へ動いたら、受信時の写しで通さない。"""
+    cog: RolePanel = bot.get_cog("RolePanel")
+    channel = _channel()
+    author = _member(top_position=30)  # 実行者は 30
+    cached_role = _role(50001, position=40)  # ギルドの最新では実行者より上（Bot 50 より下）
+    guild = _guild([cached_role], channels=[channel])
+    stale_role = _role(50001, position=10)  # コマンド受信時の写し（まだ下だった）
+    ctx = _ctx(guild=guild, channel=channel, author=author)
+    panel = await _make_panel(bot)
+
+    await cog.add.callback(cog, ctx, str(panel.short_id), None, stale_role)
+
+    stored = await rolepanel.get_panel(bot.db, panel.message_id)
+    assert stored is not None and 50001 not in stored.role_ids
+    assert "以上にあるため操作できません" in ctx.reply.await_args.kwargs["embed"].description

@@ -1125,7 +1125,8 @@ class RolePanel(commands.Cog):
                 return
             if adding:
                 settings = await get_settings(self.bot.db, guild.id)
-                problems = role_setup_problems(guild, roles, actor=actor, settings=settings)
+                # スラッシュの Role は受信時の写し（階層・権限が古い）。ID から最新のロールを引き直して検証する。
+                problems = role_picker_problems(guild, [role.id for role in roles], actor=actor, settings=settings)
                 if problems:
                     await ctx.reply(
                         embed=error_embed("追加できません", _clip("\n".join(problems), 1000)), mention_author=False
