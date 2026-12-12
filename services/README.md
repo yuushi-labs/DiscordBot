@@ -2,7 +2,7 @@
 
 **Discord 側の Cog と、将来の Web ダッシュボード（`web/`）の両方から使う共通ロジックを置く場所です。**
 
-> 第 1 弾・第 2 弾・第 3 弾（UX 改良と Web ダッシュボード）・第 4 弾（口コミ改善の追加対応）・第 5 弾（自己再起動 / 一般コマンドの ephemeral 設定）・第 6 弾（サーバーサイドセッション / ダッシュボード改善）・第 7 弾（Jev AI モデレーション）・第 8 弾（詳細監査ログ）・第 9 弾（レベル・XP）・第 10 弾（スティッキーメッセージ `sticky`）・第 11 弾の第 1 段階（サーバー構成バックアップ `backup`）・第 11 弾の第 2 段階（不正 Bot 追加・外部 Bot/Webhook 監視 `bot_guard`）の実装に合わせて更新済み（スキーマ v17・37 テーブル）。サービスを追加・変更・削除したら、**同一コミット / PR 内で**このファイルを更新してください（[`../AGENTS.md`](../AGENTS.md) 第 1 章・第 2 章）。
+> 第 1 弾・第 2 弾・第 3 弾（UX 改良と Web ダッシュボード）・第 4 弾（口コミ改善の追加対応）・第 5 弾（自己再起動 / 一般コマンドの ephemeral 設定）・第 6 弾（サーバーサイドセッション / ダッシュボード改善）・第 7 弾（Jev AI モデレーション）・第 8 弾（詳細監査ログ）・第 9 弾（レベル・XP）・第 10 弾（スティッキーメッセージ `sticky`）・第 11 弾の第 1 段階（サーバー構成バックアップ `backup`）・第 11 弾の第 2 段階（不正 Bot 追加・外部 Bot/Webhook 監視 `bot_guard`）・第 13 弾（スターボード `starboard`）・分散スパム（クロスユーザー連投）とソルト対策の実装に合わせて更新済み（スキーマ v19・42 テーブル）。サービスを追加・変更・削除したら、**同一コミット / PR 内で**このファイルを更新してください（[`../AGENTS.md`](../AGENTS.md) 第 1 章・第 2 章）。
 
 ## この層に置くもの
 
@@ -32,7 +32,7 @@
 
 | ファイルパス | 機能概要 | 主に扱うテーブル | 利用元（Cog / Web） | 備考 |
 | --- | --- | --- | --- | --- |
-| `services/database.py` | SQLite 接続・PRAGMA・マイグレーション・トランザクション・`VACUUM INTO` バックアップ | 全テーブル / `schema_version` | 全 Cog / Web | 接続の唯一の入口（スキーマ v17） |
+| `services/database.py` | SQLite 接続・PRAGMA・マイグレーション・トランザクション・`VACUUM INTO` バックアップ | 全テーブル / `schema_version` | 全 Cog / Web | 接続の唯一の入口（スキーマ v19） |
 | `services/update.py` | 自己更新（`git pull --ff-only` の実行と結果分類、`requirements*.txt` 変更時の `pip install`、`.env.example` に増えた項目の `.env` への自動追記） | なし | `cogs/owner.py`（`/update`）・`main.py`（起動時の `sync_env_at_startup()`） | Discord 非依存。失敗理由を日本語に分類し、成功時だけ再起動する。`.env` は既存の値を変えず、差分が無ければ書き換えない |
 | `services/bot_bridge.py` | Bot → Web の読み取り専用スナップショット（ギルド名・チャンネル・ロール・レイテンシ・稼働時間）。`discord` 非依存 | なし（メモリ） | `main.py` / `web/` | 同一プロセスで動く Web が Bot のライブ状態を参照するためのブリッジ |
 | `services/command_stats.py` | コマンド実行の日別集計（成功 / 失敗） | `command_stats` | `main.py` / `web/` | 統計画面の「よく使うコマンド」の元データ |
@@ -46,8 +46,9 @@
 | `services/levels.py` | レベル・XP の設定（opt-in 既定 OFF・クールダウン・除外 CH・通知・XP 範囲）、XP とレベルの計算、加算バッファと一括フラッシュ、ランキング、報酬ロール | `level_config` / `level_users` / `level_rewards` | `cogs/levels.py` / Web（予定） | Discord 非依存。メッセージごとにコミットせず `XPBuffer` に溜め、フラッシュ時はトランザクション内の最新設定で OFF のギルドを除外。失敗時はバッファへ戻す |
 | `services/bot_guard.py` | 不正な Bot 追加の許可判定（オーナー・管理者・管理者/Mod ロール・除外ロール）と、外部 Bot・Webhook 投稿の強いシグナル（招待・`@everyone`・大量メンション）抽出、Webhook 自動削除の条件、剥離してよい危険権限ロールの判定（純粋関数）、Bot 追加・Webhook 違反の履歴 | `bot_guard_events` | `cogs/antiraid.py` / Web（予定） | Discord 非依存。実行者が特定できない場合は許可しない（fail-closed）。**Bot 本体は実行者を特定できなくても止め、実行者への処罰だけを特定できたときに限定する**。履歴で再追加・繰り返し違反を数える |
 | `services/sticky.py` | スティッキーメッセージ（チャンネル下部に残る固定メッセージ）の設定（opt-in 既定 OFF・デバウンス・再投稿間隔の下限）、チャンネルごとの登録・削除・一時停止、再投稿の判定（最新メッセージが自分か・間隔の残り）、投稿 ID の compare-and-set | `sticky_config` / `sticky_messages` | `cogs/sticky.py` / Web（予定） | Discord 非依存。送信・削除は Cog 側。`record_post()` は読んだ時点の `last_message_id` が一致したときだけ記録する（`expected_created_at` を渡したときは登録の世代 `created_at` も照合。Cog は毎回渡す）。世代が違う場合は作り直された登録なので記録せず、呼び出し側が自分が貼った 1 件を取り消す。`remove_sticky()` も `expected_created_at` を渡したときだけ世代を照合する（Cog は確認画面の世代を渡す）。`set_paused()` は自動停止の理由（`paused_reason`）を残し、再開で消す |
+| `services/starboard.py` | スターボード（リアクションを集めたメッセージの転載）の設定（opt-in 既定 OFF・転載先・絵文字・しきい値）、転載対象の明示許可、スターの記録（1 人 1 票・自己スターと Bot の除外）、転載の確保 → 記録（二重投稿の防止） | `starboard_config` / `starboard_channels` / `starboard_stars` / `starboard_entries` | `cogs/starboard.py` / Web（予定） | Discord 非依存。公開・非 NSFW の判定は Cog が `channel_problem()` に真偽値を渡して行う。`claim_post()` は未登録なら「送信中」の行を作り、`CLAIM_STALE_SECONDS` を過ぎた送信中は取り直す。`complete_post()` は `board_message_id IS NULL` のときだけ記録する（二重転載を防ぐ） |
 | `services/heat.py` | Heat の加算・減衰・段階決定・プリセットしきい値 | `heat_state` | `cogs/antiraid.py` / Web | `Stage`（`none`〜`ban`） |
-| `services/antispam.py` | メッセージ 1 件のスパムシグナル（招待・リンク・メンション・絵文字・連投・類似文）— 純粋関数 | なし | `cogs/antiraid.py` / Web | Discord 非依存 |
+| `services/antispam.py` | メッセージ 1 件のスパムシグナル（招待・リンク・メンション・絵文字・連投・類似文）と、末尾ソルト（ランダム文字列）を除いた核の類似判定、チャンネル単位の複数人分散スパム（クロスユーザー連投）— 純粋関数 | なし | `cogs/antiraid.py` / Web | Discord 非依存。短文は厳しい閾値（0.9）のまま、核が長いときだけ緩い閾値（0.8）を使う |
 | `services/raid.py` | 参加急増（レイド）判定・JoinGate 条件判定 — 純粋関数 | なし | `cogs/antiraid.py` / Web | Discord 非依存 |
 | `services/antinuke.py` | 監査ログの危険操作判定（大量削除・大量 BAN/Kick・管理者付与）— 純粋関数 | なし | `cogs/antiraid.py` / Web | Discord 非依存 |
 | `services/moderation.py` | 警告・処罰履歴の記録 / 照会、タイムアウト上限クランプ | `punishments` | `cogs/admin.py` / `cogs/antiraid.py` / Web | 履歴は新しい順 |
@@ -55,6 +56,7 @@
 | `services/detections.py` | 荒らし検知ログの記録と誤検知解除（`released_at` は一度きり） | `detections` | `cogs/antiraid.py` / Web | 解除 Button の状態 |
 | `services/setup_sessions.py` | `/setup` ウィザードの進行状態（`message.id` キー、JSON ドラフト） | `setup_sessions` | `cogs/setup.py` | `cog_unload()` 時に最終更新から 24 時間を超えた行を掃除 |
 | `services/lockdown.py` | 緊急ロックダウンの復旧情報（ギルド単位で 1 件、変更前の `@everyone` 送信権限） | `lockdowns` | `cogs/antiraid.py` / Web | パネル送信の成否に依存せず先に永続化 |
+| `services/slowmode.py` | 分散スパム検知時の一時スローモード（元の秒数の保存・クールダウン・復元予定時刻の判定） | `channel_guards` | `cogs/antiraid.py` | Discord 非依存。`channel.edit` は Cog 側。再起動後も `due()` で復元できる |
 | `services/view_state.py` | 永続 View の状態（`message.id` キー、種別＋JSON）と、実行中の保護（取得トークン付き `mark_active` / `unmark_active`） | `view_states` | `cogs/admin.py` / `cogs/antiraid.py` / `cogs/sticky.py` | 確認 Button・検知ログ・パニックパネル |
 | `services/backup.py` | サーバー構成スナップショットの保存・取得・削除、最大 3 枠のローテーション（手動は自動で押し出さない）、定期自動保存の設定と期限判定、payload のハッシュ・サイズ上限 | `backups` / `backup_config` | `cogs/backup.py` / `cogs/setup.py` / Web | ペイロードは Cog 側で組み立てる（`cogs/ui.snapshot_payload`）。旧形式の行も読み、ハッシュ・件数・サイズは payload から導出して補う。`create_auto_snapshot()` は 1 トランザクションで設定・重複判定・古い自動の削除・保存まで行う |
 | `services/role_validation.py` | Bot スナップショット（辞書）からロール・チャンネル設定を検証（実在・`@everyone`・`managed`・危険権限・**チャンネル権限の上書き**・Bot 階層・テキスト/アナウンス）。ロール系設定の認可判定、ドライラン解除時の隔離ロール再検証（`validate_dry_run_release`）、役割の違うロールの重なり判定、レベル報酬ロールの付与直前検証（`reward_role_problem`）、ID の並びを順序に依存せず比べる `ids_equal`（複数選択の送信順が保存順と違っても「変更なし」と扱う）— 純粋関数 | なし | `web/` / `cogs/setup.py` / `cogs/levels.py` / `services/guild_settings.py`（`services/tuning.py` の危険権限リストを共有） | Discord 非依存。チャンネル上書きは非公開チャンネルの `view_channel` と上書き内の危険権限を検出。判定に必要な項目が欠けたスナップショットは fail-closed（設定・付与を拒否） |
@@ -73,7 +75,7 @@
 | `services/tools.py` | サイコロ・候補選択・コイントス・Embed 内容の検証 — 純粋関数 | なし | `cogs/tools.py` / Web | Discord 非依存 |
 | `services/info.py` | DB 応答時間・処罰件数の集計・稼働時間の表示 | `punishments`（読取） | `cogs/info.py` / Web | `/ping` `/userinfo` 用 |
 
-## テーブル対応（スキーマ v17・37 テーブル）
+## テーブル対応（スキーマ v19・42 テーブル）
 
 | テーブル | 所有サービス | 用途 |
 | --- | --- | --- |
@@ -92,6 +94,10 @@
 | `bot_guard_events` | `services/bot_guard.py` | 不正な Bot 追加・外部 Bot/Webhook の違反履歴（種別・実行者・対象 ID・チャンネル・メッセージ・ドライラン・作成時刻）。メッセージ ID はギルド内で一意（同じ投稿・編集を二重に数えない） |
 | `sticky_config` | `services/sticky.py` | ギルドごとのスティッキー設定（ON/OFF・デバウンス・再投稿間隔の下限・最終変更者） |
 | `sticky_messages` | `services/sticky.py` | チャンネルごとの固定メッセージ（本文・一時停止と理由 `paused_reason`・送信中の印 `pending_since` と送信した本文 `pending_content`・貼ってあるメッセージ ID・投稿回数・作成/更新者） |
+| `starboard_config` | `services/starboard.py` | ギルドごとのスターボード設定（ON/OFF・転載先チャンネル・絵文字・しきい値・最終変更者） |
+| `starboard_channels` | `services/starboard.py` | 転載対象として明示許可されたチャンネル（ギルド＋チャンネルが主キー。許可した人・時刻） |
+| `starboard_stars` | `services/starboard.py` | 誰がどのメッセージに付けたスターか（ギルド＋メッセージ＋ユーザー＋絵文字＋リアクションの種類が主キー。集計は人を重複なく数える） |
+| `starboard_entries` | `services/starboard.py` | 1 メッセージの転載記録（ギルド＋メッセージが主キー。転載先と転載メッセージ ID・スター数・所有トークン `claim_token`・試行時刻 `attempt_at` と試行時の転載先 `pending_channel_id`。`board_message_id` が NULL の間は送信中） |
 | `punishments` | `services/moderation.py` | 警告・処罰履歴（`message_id` で確認メッセージと紐づけ） |
 | `detections` | `services/detections.py` | 荒らし検知ログ・誤検知解除（`released_at` / `released_by`） |
 | `setup_sessions` | `services/setup_sessions.py` | `/setup` ウィザードの進行状態 |
@@ -99,6 +105,7 @@
 | `backups` | `services/backup.py` | サーバー構成スナップショット（種別 `kind`・作成者・SHA-256 ハッシュ・payload 形式・ロール/チャンネル数・サイズ） |
 | `backup_config` | `services/backup.py` | ギルドごとの定期自動保存の設定（ON/OFF・間隔・前回の自動保存/ハッシュ・前回の見送り理由・最終変更者） |
 | `lockdowns` | `services/lockdown.py` | 緊急ロックダウンの復旧情報（有効なものはギルドごとに 1 件） |
+| `channel_guards` | `services/slowmode.py` | 分散スパム検知時の一時スローモード（元の秒数・設定した秒数・発動中フラグ・復元予定時刻・最終発動時刻） |
 | `rolepanel_panels` | `services/rolepanel.py` | ロールパネルの設定（メッセージ ID キー） |
 | `welcome_settings` | `services/welcome.py` | ギルドごとの入退室メッセージ・Embed（タイトル/カラー）・自動ロール・有効フラグ |
 | `ticket_panels` | `services/tickets.py` | チケットパネルの設定と連番 |
@@ -134,11 +141,12 @@
 | `await close()` | 接続を閉じる |
 | `conn` | `aiosqlite.Connection`（未接続なら例外） |
 | `connected` | 接続済みかどうか |
-| `await schema_version()` | 現在のスキーマバージョン（v17） |
+| `await schema_version()` | 現在のスキーマバージョン（v19） |
 | `await pragma(name)` | PRAGMA の値を文字列で取得 |
 | `await backup_to(path)` | WAL 中の DB を 1 ファイルへ複製 |
 | `transaction()` | 接続単位で排他した書き込みトランザクション。`async with db.transaction() as conn:` で `BEGIN IMMEDIATE` 〜 `commit()` / `rollback()` を 1 本のロックで直列化する（内部で `commit()` するサービス関数の書き込みは巻き戻せない点に注意） |
 | `await write(sql, params)` | 1 文だけの書き込みを、他サービスのトランザクションと排他して実行する |
+| `read()` | 書き込みと排他した読み取り。`async with db.read() as conn:` で、他のコルーチンの**未コミットの書き込み**（あとで rollback されうる値）を見ずに読む。判断に使う読み取りに使う。トランザクションを開いた本人のタスクはその接続をそのまま使い、同じタスクのネストはロックを取り直さず、トランザクション中の**子タスク**からは停止を避けるため `RuntimeError` にする |
 
 - `pragma()` / `schema_version()` / `backup_to()` は `transaction()` の中から呼ぶと、ロック待ちで止まらず即 `RuntimeError` になる（コミット後に呼ぶ）。
 - トランザクションの所有者は contextvar で子タスクにも伝わるため、`transaction()` の中で作った子タスクから DB を書きに行っても即 `RuntimeError` になる。
@@ -230,6 +238,13 @@
 - **利用元**: `cogs/antiraid.py` / Web（予定）。
 - **扱うテーブル**: `bot_guard_events`。
 - **既定**: ギルド設定はすべて OFF・許可リストは空（`guild_settings`。`services/guild_settings.py`）。
+## services/starboard.py — スターボード
+
+- **機能概要**: リアクション（既定 `⭐`）を集めたメッセージを、ギルドごとに指定した転載先チャンネルへ紹介するスターボードの設定・転載対象の許可・スター集計・転載記録。ギルドごとの明示 opt-in（既定 OFF）で、設定されていないギルドはリアクションを受けても 1 行も書かない。
+- **利用元**: `cogs/starboard.py` / Web（今後）。
+- **扱うテーブル**: `starboard_config` / `starboard_channels` / `starboard_stars` / `starboard_entries`。
+- **既定**: OFF・絵文字 `⭐`・しきい値 3 個・転載対象の許可なし。ON には転載先（`board_channel_id`）が必要（無いまま ON にすると `ValueError`）。
+- **安全側の考え方**: 転載対象は明示許可制で、転載先自身は許可から自動で外す。公開・非 NSFW かどうかの Discord 側の判定は Cog が行い、`channel_problem()` には真偽値だけを渡す（`discord` 非依存を保つ）。自己スター・Bot・不明な相手は `qualifies_reactor()` で数えない。
 
 ### 公開関数
 
@@ -249,6 +264,28 @@
 
 - 公開定数: `STRONG_SIGNAL_KINDS` / `WEBHOOK_REPEAT_THRESHOLD=2` / `KIND_BOT_ADD` / `KIND_WEBHOOK` / `KIND_BOT_MESSAGE`。
 - `discord` を import しない。キック・BAN・タイムアウト・ロール剥離・投稿/Webhook の削除は `cogs/antiraid.py` の責務。
+| `validate_threshold(value)` / `validate_channel_id(value)` | しきい値（1〜25 の整数）・チャンネル ID の検証 — 純粋関数 | → `int`（不正は `ValueError`） |
+| `normalize_emoji(value)` / `emoji_key(value)` / `matches_emoji(configured, reaction)` | 絵文字の正規化（`<:name:id>` → `name:id`。空白・改行・長すぎる値は拒否）とリアクションとの比較 — 純粋関数 | → `str` / `bool` |
+| `channel_problem(*, is_text, nsfw, everyone_can_view)` / `is_safe_target(...)` | 転載元にしてよいチャンネルかの判定（テキスト・非 NSFW・`@everyone` が閲覧可能）— 純粋関数 | → `str \| None` / `bool` |
+| `qualifies_reactor(*, reactor_id, reactor_is_bot, author_id, bot_id)` | そのリアクションを数えてよいか（自己スター・Bot・不明は不可）— 純粋関数 | → `bool` |
+| `clip_content(value, *, limit)` / `image_urls(attachments, *, limit)` | 転載する本文の長さ制限（既定 1,500 文字）と、添付から画像 URL だけを取り出す — 純粋関数 | → `str` / `list[str]` |
+| `describe_change(key, values)` | 設定変更の 1 行日本語（結果表示・監査記録用） | → `str` |
+| `get_config(db, guild_id)` / `has_config(db, guild_id)` | 設定の取得（未保存なら既定値、DB へは書かない） | → `StarboardConfig` / `bool` |
+| `get_publish_state(db, guild_id, channel_id)` | 転載の可否を判断する状態（ON・転載先・絵文字・しきい値・転載対象の許可）を **1 文の SELECT** でまとめて読む（設定変更と食い違わない） | → `PublishState \| None` |
+| `save_config(db, guild_id, *, updated_by, **fields)` | 部分更新（upsert）。未知キー・範囲外・真偽値でない `enabled`・転載先なしの ON は `ValueError`。転載先に指定したチャンネルは同じトランザクションで許可から外す。戻り値は（新設定, `{キー: {old, new}}`） | → `tuple[StarboardConfig, dict]` |
+| `touch_config(db, guild_id, *, updated_by)` | 許可・解除などの管理操作で `updated_by` / `updated_at` を更新（行が無ければ OFF で作る） | → `None` |
+| `list_allowed` / `is_allowed` / `allow_channel` / `disallow_channel` | 転載対象の一覧・判定・許可（転載先自身と上限 `MAX_ALLOWED_CHANNELS` は拒否）・解除 | → `list[int]` / `bool` |
+| `add_star` / `add_stars` / `remove_star` / `count_stars` / `clear_stars` / `clear_stars_many` | スターの記録（通常・スーパーを `reaction_type` で分け、集計は人を重複なく数える）・まとめて記録・取り消し・集計・一括削除（絵文字単位・複数メッセージも可）。`add_star(require_channel_id=...)` は書き込みと同じトランザクションで設定を確かめる | → `bool` / `None` / `int` |
+| `replace_stars(db, guild_id, source_message_id, users_by_type, emoji, *, require_channel_id)` | Discord のリアクションから数え直した結果で、そのメッセージのスター記録を置き換える（停止中に外された票を消す）。`require_channel_id` を渡すと書き込みと同じトランザクションで設定を確かめる | → `int`（置き換え後の人数。条件を満たさなければ `None`） |
+| `get_entry` / `list_entries` / `count_entries` / `delete_entry` | 転載記録の取得・一覧（新しい順）・件数・削除 | → `StarboardEntry \| None` / `list[StarboardEntry]` / `int` / `bool` |
+| `claim_post(db, guild_id, *, source_message_id, source_channel_id, author_id, star_count, now)` | 送信前の確保。未登録なら「送信中」の行を作り、**所有トークン**を返す。猶予（`CLAIM_STALE_SECONDS`＝300 秒）を過ぎた送信中は新しいトークンで取り直す（試行時刻と試行時の転載先は変えない） | → `str \| None` |
+| `mark_attempt(db, guild_id, source_message_id, *, token, board_channel_id, now, reset)` | 送信を試みる直前に、試行時刻とそのときの転載先を記録する（再起動後の重複確認の基準）。`reset=False` は最も早い試行時刻を保ち、`reset=True` は前回の試行が解決済みのときに置き換える | → `bool` |
+| `clear_attempt(db, guild_id, source_message_id, *, token)` | 送っていないことが確かなときに、試行の記録を取り消す（所有トークンの行だけ） | → `bool` |
+| `complete_post(db, guild_id, source_message_id, *, token, board_message_id, board_channel_id, star_count)` / `release_claim(db, guild_id, source_message_id, *, token)` | 送信できた転載 ID の記録・失敗した確保の取り消し（どちらも所有トークンが一致したときだけ。古い送信が新しい確保を壊さない） | → `bool` |
+| `set_entry_star_count(...)` | 転載済みのスター数の更新（転載の有無は変えない） | → `bool` |
+
+- 公開定数: `DEFAULT_EMOJI="⭐"` / `DEFAULT_THRESHOLD=3` / `MIN_THRESHOLD=1` / `MAX_THRESHOLD=25` / `MAX_ALLOWED_CHANNELS=50` / `MAX_CONTENT_LENGTH=1500` / `MAX_IMAGES=4` / `CLAIM_STALE_SECONDS=300`。
+- `discord` を import しない。エスケープ（`escape_mentions` / `escape_markdown`）と Embed の組み立ては Cog 側で行う。
 
 ## services/heat.py — Heat 計算
 
@@ -274,7 +311,7 @@
 
 ## services/antispam.py — スパムシグナル
 
-- **機能概要**: 1 メッセージから招待リンク・通常リンク・`@everyone`・大量メンション・絵文字過多を抽出し、履歴から連投・類似文を判定する純粋関数群。
+- **機能概要**: 1 メッセージから招待リンク・通常リンク・`@everyone`・大量メンション・絵文字過多を抽出し、履歴から連投・類似文を判定する純粋関数群。末尾に付いたランダム文字列（ソルト）を除いた「核」で類似を見るため、`本文 + a8F3kL9z` のような類似文の貫通も検知できる。チャンネル直近の投稿から複数人の分散スパム（クロスユーザー連投）も判定する。
 - **利用元**: `cogs/antiraid.py` / Web。
 - **扱うテーブル**: なし。
 
@@ -285,11 +322,41 @@
 | `detect_signals(content, *, mention_count, everyone, emoji_count, own_invite_codes)` | 1 メッセージ分の `Signal` 一覧（自サーバーの招待は除外） |
 | `count_emojis(content)` | Unicode（ZWJ・肌色・国旗・キーキャップを 1 個と数える）/ カスタム絵文字の数 |
 | `extract_invite_codes(content)` / `has_foreign_invite(content, own_codes)` | 招待コードの抽出と他サーバー判定 |
+| `extract_links(content, *, own_invite_codes, include_invites)` | 外部リンクの正規化セット（招待は `invite:<コード>`。`http`/`https`・末尾スラッシュは同一視し、ホストだけ小文字化してパス・クエリの大文字小文字は区別する。ホストが無い・ポートが不正・壊れた URL はキーにしない。`]` は URL の一部として扱い、`[` 〜 `]` で囲んで貼られた URL は直前の `[` で判定して閉じ括弧を落とす。招待はホストとパス（`discord.gg/<code>`・`discord.com/invite/<code>` の 1 コードだけ）で判定し、余分なパスが続くもの・別サイトの URL 内に招待の文字列があるものは通常リンクとして扱う） |
 | `detect_rapid(timestamps, now, *, window, threshold)` | 連投判定 |
-| `detect_similar(recent_contents, content)` | 類似文の連投判定 |
-| `is_similar(a, b, *, ratio)` | 類似度判定 |
+| `detect_similar(recent_contents, content)` | 類似文の連投判定（同一ユーザー） |
+| `is_similar(a, b, *, ratio)` | 類似度判定（全体が 0.9 未満でも、ソルトを除いた核で判定する） |
+| `looks_like_salt(token)` / `strip_salt(content)` / `core_of(content)` | 末尾・先頭のソルトの判定と除去、核の取得 |
+| `detect_cross_spam(history, *, author_id, content, now, window, min_users, link_min_users, own_invite_codes, include_invites)` | 別ユーザーが「核の類似」（3 人以上）又は「同じ 1 つのリンク」（招待 3 人以上・通常 URL 4 人以上）でつながったときだけ `CrossSpamCluster`（一致した投稿者だけ）を返す。件数だけでは発火しない。複数のリンクが別々に人数を満たしたときは、1 つのリンクの人数としてまとめず説明文に分けて出す |
+| `is_similar_cross_user(a, b)` | 別ユーザー同士の「同じ文面のばらまき」判定。短い同一文（`草`・`おはよう`）は対象外 |
 | `total_weight(signals, weights=None)` | 合計配点 |
 | `combine_rule(signals)` | ルール名（`invite+emoji` など） |
+
+### 判定の考え方
+
+- **短文は緩めない**: 本文全体の類似が 0.9 未満のときだけ核で比べる。核が 10 文字未満のものは核比較を行わない（`おはよう 1` と `おはよう 2` を誤検知しないため）。例外は「両方の投稿からソルトを除けた」場合で、核が 4 文字以上なら同じ文の使い回しとみなす。
+- **ソルトの条件**: 6〜40 文字の ASCII 英数字・`-`・`_` で、英字を 1 文字以上含み、数字 2 つ以上（又は数字＋大文字小文字の混在／記号）のもの。`1` や `!!`、`server` のような自然な語はソルト扱いしない。
+- **リンクは別枠**: クロスユーザー判定の本文類似はリンク部分を除いて比べ、リンクの共有は別に数える（同じサーバー招待を別々の文で貼るのは誤検知しない）。URL はリンクごとに人数を数え、別々のリンクを足し合わせない。
+- **ソルトが無い組は緩めない**: 核比較（0.8・包含率 0.9）は、どちらかから実際にソルトを除去できたときだけ使う。前の文を引用して続きを書いただけの投稿を類似扱いにしないため。本文全体が 0.9 以上似ている組（1 文字違いの宣伝文など）はソルトが無くても類似とみなす。
+- **長文の上限**: 正規化後 600 文字を超える本文はファジー比較をせず、完全一致だけを類似とみなす（`SequenceMatcher` でイベントループを止めないため）。同一ユーザー・別ユーザーのどちらの判定にも適用する。上限は**ソルトを除いた核**の長さで見る（長いソルトが付いても核が短ければ比較する。`test_long_limit_is_applied_to_the_core` で固定）。
+- **別ユーザーは短文を対象外**: 3 人が同じ「草」「おはよう」と返すのは会話なので、クロスユーザー判定では核 10 文字未満の同一文を数えない（両方にソルトがある場合だけ 4 文字以上で同一文とみなす）。同一ユーザーの連投（`is_similar`）は従来どおり同一文も検知する。
+
+## services/slowmode.py — 一時スローモード
+
+- **機能概要**: 分散スパムを検知したチャンネルのスローモードを一時的に強め、元の秒数を保存して一定時間後に戻すための記録。発動中・クールダウン中は `begin()` が `None` を返し、二重発動しない。
+- **利用元**: `cogs/antiraid.py`（`on_message` の検知時と、30 秒ごとの復元タスク）。
+- **扱うテーブル**: `channel_guards`。
+- **Discord 非依存**: `channel.edit()` は Cog 側で行う。ここは「いつ・何秒に戻すか」だけを扱う。
+
+### 公開関数
+
+| 関数 | 説明 |
+| --- | --- |
+| `begin(db, *, guild_id, channel_id, original_delay, applied_delay, hold_seconds, cooldown_seconds, now)` | 一時スローモードを開始（実行中・クールダウン中は `None`） |
+| `due(db, *, now)` | 復元予定時刻を過ぎた発動中のガード一覧 |
+| `finish(db, channel_id)` | 復元済みとして閉じる（クールダウンは維持） |
+| `get(db, channel_id)` / `active_guards(db, guild_id)` | 1 件取得 / ギルドの発動中一覧 |
+| `should_trigger(last_trigger_at, now, cooldown_seconds)` / `restore_delay(guard)` / `still_ours(guard, current_delay)` | クールダウン判定 / 復元する秒数 / 現在値がガードの設定したままか（純粋関数） |
 
 ## services/raid.py — アンチレイド
 

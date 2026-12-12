@@ -42,7 +42,12 @@ EXPECTED_TABLES = {
     "level_pending_rewards",
     "sticky_config",
     "sticky_messages",
+    "starboard_config",
+    "starboard_channels",
+    "starboard_stars",
+    "starboard_entries",
     "backup_config",
+    "channel_guards",
     "bot_guard_events",
 }
 

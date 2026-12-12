@@ -2,7 +2,7 @@
 
 **このリポジトリの Cogs 構成をひと目で分かるようにするカタログです。**
 
-> 第 1 弾（コア土台・オーナー Cog・`/setup`・管理・荒らし対策）、第 2 弾（ページ制 `/help`・ロールパネル・ウェルカム・チケット・投票・リマインダー・タグ・AFK・抽選・便利ツール・情報統計）、第 3 弾（人気 Bot の口コミを踏まえた UX 改良と Web ダッシュボード）、第 9 弾（レベル・XP `levels`）・第 10 弾（スティッキーメッセージ `sticky`）・第 11 弾の第 1 段階（サーバー構成バックアップ `backup`）に合わせて更新済み。`cogs/` を変更したら、**同一コミット / PR 内で**このファイルを更新してください（[`../AGENTS.md`](../AGENTS.md) 第 2 章・厳守）。
+> 第 1 弾（コア土台・オーナー Cog・`/setup`・管理・荒らし対策）、第 2 弾（ページ制 `/help`・ロールパネル・ウェルカム・チケット・投票・リマインダー・タグ・AFK・抽選・便利ツール・情報統計）、第 3 弾（人気 Bot の口コミを踏まえた UX 改良と Web ダッシュボード）、第 9 弾（レベル・XP `levels`）・第 10 弾（スティッキーメッセージ `sticky`）・第 11 弾の第 1 段階（サーバー構成バックアップ `backup`）・第 11 弾の第 2 段階（不正 Bot 追加・外部 Bot/Webhook 監視 `bot_guard`）・第 13 弾（スターボード `starboard`）に合わせて更新済み。`cogs/` を変更したら、**同一コミット / PR 内で**このファイルを更新してください（[`../AGENTS.md`](../AGENTS.md) 第 2 章・厳守）。
 
 ## 目的
 
@@ -32,7 +32,8 @@
 | `cogs/logging.py` | 詳細監査ログ: ギルドごとの明示 opt-in（既定 OFF）で、削除・編集・参加/退出・処罰・構成変更・Bot 設定変更を非公開ログチャンネルへ記録 | `.!logging`（引数なし）`/logging status` `enable` `disable` `channel` `content` `retention` `exclude` `include` `test`（すべて `administrator`） | なし | 依存: `services/logging`。ログ送信先は `@everyone` が閲覧できるチャンネルを拒否し、送信直前にも再確認（公開なら送らず警告）。本文は既定 OFF。1 時間ごとに保持期限のクリーンアップ |
 | `cogs/levels.py` | レベル・XP: メッセージで XP を貯めてレベルアップ。ランキング（`/rank` `/leaderboard`）とレベルに応じた報酬ロール | `.!levels`（引数なし）`/levels status` `enable` `disable` `cooldown` `xprange` `exclude` `include` `notify` `reward` `reward_add` `reward_remove` `addxp` `setxp` `reset`（すべて `administrator`）／`/rank [member]` `/leaderboard [page]`（全員） | あり（XP リセットの確認 Button） | 依存: `services/levels`・`services/role_validation`・`services/view_state`・`services/logging`（報酬スキップの監査記録）。ギルドごとの opt-in（既定 OFF）。メッセージごとに DB へ書かず、20 秒ごとと `cog_unload()` でまとめて書き込む。報酬ロールは付与のたびに危険権限・Bot 階層・`managed`/`@everyone`・予約ロールを再検証 |
 | `cogs/sticky.py` | スティッキーメッセージ: チャンネルの下部に残る固定メッセージ。新着のたびにデバウンスと再投稿間隔の下限を守って貼り直す | `.!sticky`（引数なし）`/sticky status` `enable` `disable` `set` `remove` `list` `interval` `pause` `resume`（すべて `administrator`） | あり（削除の確認 Button） | 依存: `services/sticky`・`services/view_state`・`services/logging`（管理操作の監査記録）。ギルドごとの opt-in（既定 OFF）。チャンネルごとのロックとタスクで二重投稿を防ぎ、貼り直した ID を DB に永続化。チャンネル削除・権限喪失時は自動で停止（理由を記録）。送信はすべて `AllowedMentions.none()` |
-| `cogs/antiraid.py` | 荒らし対策: Heat 式アンチスパム・JoinGate・`/panic`・Anti-Nuke・不正な Bot 追加/外部 Bot・Webhook 監視 | `/panic on` `/panic off` `/antiraid status` `/antibot` | あり（検知ログの誤検知解除 Button・緊急ロックダウン確認/解除パネル） | 依存: `services/heat`・`antispam`・`raid`・`antinuke`・`bot_guard`・`detections`・`lockdown`・`view_state`・`punishment_notice`。処罰時は対象へ理由付き DM。隔離ロールの付与直前にも危険権限・チャンネル上書き・Bot 階層を再検証し、不適合ならタイムアウトで代用。不正な Bot 追加は監査ログの対象 ID 一致（今回の参加時刻以降）で実行者を特定し、オーナー・管理者（`administrator` / `manage_guild`）・管理者/Mod ロール・除外ロールだけを正規として通す。許可外の Bot 本体は実行者を特定できなくても停止し、実行者へのタイムアウト・ロール剥離は特定できたときだけ行う |
+| `cogs/starboard.py` | スターボード: リアクション（既定 ⭐）を集めたメッセージを、指定した転載先チャンネルへ Embed で紹介する | `.!starboard`（引数なし）`/starboard status` `enable` `disable` `channel` `threshold` `emoji` `allow` `disallow` `list`（すべて `administrator`） | なし（確認ボタンを使わない） | 依存: `services/starboard`・`services/logging`（設定・管理操作の監査記録）。ギルドごとの opt-in（既定 OFF）。転載対象は明示許可制で、許可の設定時・リアクション受信時・転載の実行直前に公開（`@everyone` が閲覧可能）かつ非 NSFW かを検証。自己スターと Bot は数えず、転載は 1 メッセージ 1 件（メッセージ単位ロック＋DB の確保 → 記録）。送信はすべて `AllowedMentions.none()` |
+| `cogs/antiraid.py` | 荒らし対策: Heat 式アンチスパム（ソルト対策・分散スパム）・JoinGate・`/panic`・Anti-Nuke・不正な Bot 追加/外部 Bot・Webhook 監視 | `/panic on` `/panic off` `/antiraid status` `/antibot` | あり（検知ログの誤検知解除 Button・緊急ロックダウン確認/解除パネル） | 依存: `services/heat`・`antispam`・`raid`・`antinuke`・`bot_guard`・`detections`・`lockdown`・`slowmode`・`view_state`・`punishment_notice`。処罰時は対象へ理由付き DM。隔離ロールの付与直前にも危険権限・チャンネル上書き・Bot 階層を再検証し、不適合ならタイムアウトで代用。不正な Bot 追加は監査ログの対象 ID 一致（今回の参加時刻以降）で実行者を特定し、オーナー・管理者（`administrator` / `manage_guild`）・管理者/Mod ロール・除外ロールだけを正規として通す。許可外の Bot 本体は実行者を特定できなくても停止し、実行者へのタイムアウト・ロール剥離は特定できたときだけ行う |
 | `cogs/rolepanel.py` | ロールパネル: セレクトでロールを付け外しするパネルと設定管理 | `/rolepanel` `/rolepanel create` `/rolepanel add` `/rolepanel remove` `/rolepanel list` | あり（ロール選択セレクト・表示更新 Button・所持ロール確認 Button） | 依存: `services/rolepanel`。複数選択は選んだ全ロールを一括処理。階層不足は「Bot のロールを上へ」と具体的に案内。付与の直前に管理者/除外/隔離ロール・危険権限・チャンネル権限の上書き（非公開チャンネル閲覧など）を再検証して配らない |
 | `cogs/welcome.py` | 入室・退室メッセージ（Embed タイトル・カラー）と自動ロール | `/welcome` `/welcome setup` `/welcome status` | あり（プレビュー・テスト送信・ON/OFF Button） | 依存: `services/welcome`。ライブプレビューとロール階層の警告つき。参加時の付与直前に管理者/除外/隔離ロール・危険権限・チャンネル権限の上書きを再検証して配らない |
 | `cogs/tickets.py` | サポートチケット: パネル設置・専用チャンネル作成・担当者・担当解除・終了＋会話ログ | `/ticket` `/ticket panel` `/ticket add` `/ticket remove` `/ticket unclaim` `/ticket close` `/ticket status` | あり（作成 Button・担当 Button・担当解除 Button・閉じる確認 Button） | 依存: `services/tickets`・`services/guild_settings`（ログ）。終了時に Markdown の Transcript を添付 |
@@ -360,6 +361,7 @@
 | `/backup auto on` / `off` | ハイブリッド | `manage_guild` | 定期自動保存の ON / OFF（保存済みのバックアップは残る） | なし |
 | `/backup auto interval` | ハイブリッド | `manage_guild` | 間隔を 6〜720 時間で変更 | `hours`（必須） |
 
+
 ### 永続 View
 
 | `custom_id` | 種類 | 対象メッセージの持ち方 | 説明 |
@@ -375,11 +377,53 @@
 - **監査**: 監査ログが ON なら `backup_create` / `backup_delete` / `backup_settings_update` / `backup_auto_saved` / `backup_auto_skipped` を記録する。管理ログチャンネルへの通知は `@everyone` が閲覧できない非公開チャンネルのときだけ送る。
 - **返信の見え方**: 一覧・詳細・設定は共通の `personal_reply` を通し、ギルド設定で「一般コマンドの返信を実行した人だけに表示」が ON ならスラッシュ実行では実行者だけに表示する。
 
+## cogs/starboard.py — スターボード
+
+- **機能概要**: リアクション（既定 `⭐`）を集めたメッセージを、ギルドごとに指定した転載先チャンネルへ Embed で紹介する。ギルドごとの明示 opt-in（既定 OFF）で、OFF のギルドではリアクションを受けても DB に何も書かない。転載対象は `/starboard allow` で明示許可したチャンネルだけで、自己スターと Bot のリアクションは数えない。
+- **ロード方法**: 常時ロード。永続 View は持たない（確認ボタンを使わないため）。
+- **依存**: `services/starboard`・`services/logging`（設定・管理操作の監査記録）。
+
+### コマンド
+
+| コマンド | 種別 | 権限 | 説明 | 主な引数 |
+| --- | --- | --- | --- | --- |
+| `.!starboard`（引数なし） | ハイブリッド（引数なしは `.!` のみ。スラッシュは `status` を使う） | `administrator` | 現在の設定を表示 | なし |
+| `/starboard status` | ハイブリッド | `administrator` | 状態・転載先・絵文字・しきい値・転載対象数・転載済み件数を表示 | なし |
+| `/starboard enable` | ハイブリッド | `administrator` | スターボードを ON（転載先の設定と Bot の送信権限が必要） | なし |
+| `/starboard disable` | ハイブリッド | `administrator` | OFF（リアクションを数えるのを止める。転載済みは残す） | なし |
+| `/starboard channel` | ハイブリッド | `administrator` | 転載先チャンネルを設定（転載対象からは自動で外す） | `channel`（任意） |
+| `/starboard threshold` | ハイブリッド | `administrator` | 転載に必要なスター数（1〜25・既定 3） | `count`（必須） |
+| `/starboard emoji` | ハイブリッド | `administrator` | 数えるリアクションの絵文字（既定 `⭐`・カスタム絵文字も可） | `emoji`（必須） |
+| `/starboard allow` | ハイブリッド | `administrator` | 転載対象に許可（公開・非 NSFW のテキストチャンネルのみ） | `channel`（任意） |
+| `/starboard disallow` | ハイブリッド | `administrator` | 転載対象から外す（転載済みは残す） | `channel`（任意） |
+| `/starboard list` | ハイブリッド | `administrator` | 転載対象（転載できるか）と最近の転載を表示 | なし |
+
+
+### 永続 View
+
+なし（設定は SQLite に保存し、確認ボタンを使わない）。
+
+### 備考
+
+- **opt-in と既定 OFF**: 設定行が無い・OFF のギルドでは、`on_raw_reaction_add` などで何もしない（DB にも書かない）。DM・転載先自身のリアクションも無視する。転載元メッセージの単体削除・一括削除ではスター記録だけを片付ける（転載済みの投稿は残す）。
+- **公開・非 NSFW の検証（明示許可制）**: 転載対象は `starboard_channels` に許可されたチャンネルだけ。`/starboard allow` の設定時、リアクションを受けたとき、転載の実行直前に毎回 `@everyone` が閲覧できるか（`permissions_for(guild.default_role).view_channel`）と `channel.nsfw` を確認する。あわせてロール・メンバー単位の上書きで「チャンネルを見る」を拒否している人がいないこと（カテゴリの上書きも含む）を確認する（その人だけが転載先で本文を読めてしまうため）。あとから非公開化・NSFW 化されたチャンネルからは転載しない（記録もしない）。転載先チャンネル自身は許可から自動で外し、無限ループを防ぐ。転載対象のチャンネルが削除されたら許可も外して上限の枠を解放する。
+- **自己スター・Bot の除外**: メッセージ投稿者本人のスター、Bot（この Bot 自身を含む）のリアクションは数えない。reactor が分からない（退出済みなど）場合も数えない（fail-closed）。
+- **スターの集計**: `starboard_stars` に「誰が付けたか」を 1 行ずつ残す（1 人 1 票。通常とスーパーは種類別の行にし、数えるときは人を重複なく数えるので、片方だけ外しても票は消えない）。Bot 停止中に付いた・外されたスターは記録とずれるため、記録だけでしきい値に届かないときはリアクションから拾い直し、記録が届いているときも転載の直前に一度リアクションから数え直して記録を置き換える（最大 200 人・投稿者と Bot は除外。取得できないときは記録済みの数で判定）。
+- **二重投稿の防止**: メッセージ単位の `asyncio.Lock`（追加・取り消し・クリアを届いた順に直列化）と、DB の「確保（`board_message_id` が NULL の行）→ 送信 → 条件付き UPDATE で記録」で、同じメッセージを 2 回転載しない。確保は所有トークン（`claim_token`）を発行し、記録・取り消しはそのトークンを持つ送信だけができる（古い送信が取り直した確保を壊さない）。送信に失敗したら確保を外し、次回に再挑戦する。`CLAIM_STALE_SECONDS` を過ぎた確保は落ちた送信とみなして取り直す。
+- **重複の後始末**: 転載を記録したあと、転載先の履歴に同じ元メッセージの転載がほかに残っていないか確かめ、あれば消す（リロード前の送信が遅れて届いた場合の後始末）。転載先を変えていた場合は、前回の転載先に残った重複も片付ける。
+- **送信直前の再確認と再起動後の引き継ぎ**: 確保のあと・試行の記録のあと・送信の直前に、OFF・転載先・転載対象・公開／非 NSFW・絵文字としきい値を読み直し、崩れていたら記録を取り消して送らない（送信結果が未確定の確保は消さずに残す）。送信の直前に試行時刻 `attempt_at` と転載先 `pending_channel_id` を記録し、再起動後は**そのときの転載先**の履歴（直近 100 件）から同じ元メッセージの転載を探して投稿 ID を引き継ぐ。履歴を読む権限が無い・読めない・窓を使い切ったときは「無い」と決めつけず送らない（二重を避ける）。転載先が変わっていたら古い転載先へは送らない。転載先には「メッセージ履歴を読む」権限も要求する。
+- **ロック内の再確認**: リアクションの追加・取り消し・クリアは、メッセージ単位のロックの中で設定と許可を読み直してから記録する（待っている間に OFF・許可解除されたら記録しない）。票の書き込みは同じトランザクションでも設定を確かめ、取得のあとにはチャンネルの公開・非 NSFW も確かめ直す。転載元メッセージの削除（単体・一括）も同じロックで直列化し、一括削除の書き込みは 1 トランザクションにまとめる。
+- **再起動後**: raw イベントで受けるため、再起動前に投稿されたメッセージにも反応する。転載済みかどうかは `starboard_entries` で判断し、記録は永続化される。
+- **メンション無効化**: 転載・返信の送信はすべて `AllowedMentions.none()`（`tests/test_starboard.py` が AST で検査する）。本文・表示名は `escape_mentions` / `escape_markdown` と長さ制限（本文 1,500 文字・Embed の各上限）を通す。
+- **管理操作の記録**: 設定変更は `starboard_config.updated_by` / `updated_at` を更新し、監査ログが ON なら `settings_update`、許可・解除は `starboard_admin_action` に残す。
+- **返信の見え方**: 管理向けの返信はスラッシュでは実行者だけに表示し、`.!` 実行では通常の返信になる。
+
+
 ## cogs/antiraid.py — 荒らし対策
 
-- **機能概要**: Heat 式アンチスパム（連投・類似文・大量メンション・絵文字過多・招待/リンク）、JoinGate（新規アカウント・アイコン未設定・不審名）、`/panic` 緊急ロックダウン、Anti-Nuke（監査ログ検知→権限剥奪→オーナー DM）、不正な Bot 追加と外部 Bot・Webhook 投稿の監視（`anti_bot_add_enabled` / `bot_webhook_guard_enabled`・既定 OFF）。
+- **機能概要**: Heat 式アンチスパム（連投・類似文・大量メンション・絵文字過多・招待/リンク。末尾ソルトを除いた核の類似と、複数人の分散スパム＝クロスユーザー連投を含む）、JoinGate（新規アカウント・アイコン未設定・不審名）、`/panic` 緊急ロックダウン、Anti-Nuke（監査ログ検知→権限剥奪→オーナー DM）、不正な Bot 追加と外部 Bot・Webhook 投稿の監視（`anti_bot_add_enabled` / `bot_webhook_guard_enabled`・既定 OFF）。
 - **ロード方法**: 常時ロード。`cog_load()` で確認 View を `bot.add_view()` に登録し、実行中のまま残った確認を `interrupted` へ移す。
-- **依存**: `services/heat`・`services/antispam`・`services/raid`・`services/antinuke`・`services/bot_guard`・`services/detections`・`services/lockdown`・`services/view_state`・`services/moderation`・`services/guild_settings`・`services/tuning`。
+- **依存**: `services/heat`・`services/antispam`・`services/raid`・`services/antinuke`・`services/bot_guard`・`services/detections`・`services/lockdown`・`services/slowmode`・`services/view_state`・`services/moderation`・`services/guild_settings`・`services/tuning`。
 
 ### コマンド
 
@@ -387,7 +431,7 @@
 | --- | --- | --- | --- | --- |
 | `/panic on` | ハイブリッド | `manage_guild`＋Bot `manage_channels` | 確認 Button を出し、承認後に全テキストチャンネルで `@everyone` の送信を停止 | なし |
 | `/panic off` | ハイブリッド | `manage_guild`＋Bot `manage_channels` | ロックダウンを解除して権限を復元 | なし |
-| `/antiraid status` | ハイブリッド | 管理者/Mod ロール or `manage_guild`/`administrator` | 設定と最近の検知を表示 | なし |
+| `/antiraid status` | ハイブリッド | 管理者/Mod ロール or `manage_guild`/`administrator` | 設定・最近の検知・発動中の一時スローモードを表示 | なし |
 | `/antibot [action] [value]` | ハイブリッド | `status` は管理者/Mod ロール以上、変更は `administrator` | 不正な Bot 追加・外部 Bot/Webhook 監視の状態表示と切替（`on` `off` `webhook_on` `webhook_off` `autodelete_on` `autodelete_off` `allowbot` `unallowbot` `allowwebhook` `unallowwebhook` `exempt` `unexempt`） | `action`・`value`（Bot ID・Webhook ID・`#チャンネル`） |
 
 ### 永続 View
@@ -409,7 +453,12 @@
 - **不正な Bot 追加**: `anti_bot_add_enabled` が ON のギルドで、許可リスト（`allowed_bot_ids`）外の Bot が参加したときだけ動く。監査ログ `bot_add` を少し待ってから読み、対象 ID と時刻（2 分以内）が一致する 1 件だけで実行者を特定する。実行者がオーナー・`administrator`/`manage_guild`・管理者/Mod ロール・除外ロールなら正規として通す。許可外なら Bot をキックし、実行者をタイムアウトして管理ログへ通知する（同じ Bot の再追加は BAN、実行者の危険権限ロールは Bot より下位のものだけ剥離）。実行者を特定できなければ Bot だけを止め、推測で誰かを処罰しない。階層・権限が足りないときも処置せず通知だけにする。ドライラン中は何も実行せずログだけ残す。
 - **外部 Bot・Webhook の投稿**: `bot_webhook_guard_enabled` が ON で、除外チャンネル（`bot_guard_exempt_channel_ids`。スレッドは親も照合）でなく、許可リスト（`allowed_webhook_ids` / `allowed_bot_ids`）外の投稿だけを対象にする。消すのは招待リンク・`@everyone`/`@here`・大量メンションの強いシグナルがある投稿だけで、通常のシステム通知や GitHub 連携の投稿は消さない。Webhook 本体の削除は「許可リスト外・同じ Webhook が 2 回以上の違反・`webhook_auto_delete_enabled` が ON」の 3 条件が揃ったときだけ行う。編集（`on_raw_message_edit`。キャッシュ外の投稿・スレッドも含む）でも同じ判定を行い、同じメッセージは違反として 1 回だけ数える。監視していないギルドでは取得せず、履歴閲覧権限が無いチャンネルでも payload が完全なら部分メッセージで削除する。
 - 隔離は隔離ロールの付与だけでなく、各テキストチャンネルに当該ロールの拒否上書きを設定する。
-- 連投・類似文の判定履歴はプロセス内メモリで保持する（永続 View の状態ではない）。
+- 連投・類似文の判定履歴はプロセス内メモリで保持する（永続 View の状態ではない）。チャンネル単位の履歴（直近 12 秒・最大 50 件）も同じくメモリで、120 秒使われなかったチャンネルは復元タスクのついでに捨てる。
+- **ソルト（末尾ランダム文字列）対策**: 本文全体が 0.9 未満でも、末尾の乱数・識別子を除いた核が一致・類似していれば類似文として扱う。短文（核が 10 文字未満）は核比較を行わないため、`おはよう 1` / `おはよう 2` のような挨拶は誤検知しない。両方の投稿からソルトを除けた場合だけ、核 4 文字以上でも同じ文の使い回しとみなす。
+- **分散スパム（クロスユーザー連投）**: チャンネル単位の履歴から、10 秒前後（既定 12 秒）に別ユーザーが「核の類似」又は「同じ 1 つの外部リンク（自サーバーの招待を除く）」でつながったときだけ検知する。人数は類似文・他サーバーの招待が 3 人以上、通常の URL は 4 人以上（イベント中に同じ動画リンクを貼るのを誤検知しない）。別々のリンクは足し合わせない。短い同一文（3 人が同じ「草」「おはよう」）は会話として扱い、検知しない。**件数だけでは発火させない**。Heat（`cross_spam` 6.0）は**クラスタに一致した投稿者だけ**に付け、同じ時間帯に普通に会話していた人には付けない。個人単位の処置を確定させた後に加算するので、クラスタの Heat が同じ投稿の処置段階を押し上げることはない。個人単位の判定がまだ終わっていない投稿者への加算は、その判定が終わるまで後回しにする（`_pending_local` を件数で持ち、履歴に載せる前に立て、**個人単位の判定が終わった時点**で解除。通知・スローモード・AI 判定などの後続処理は待たせない。後回し分は `_deferred_cross` に積み、最後の判定が終わった時点で加算）。通知には「加算待ち」として後回しにした人を別に表示し、クールダウン中の人は数えない。同じ顔ぶれ・同じ人への加算は 60 秒間繰り返さない。招待一覧を取得できなかったときは招待での加点をしない。分散スパムでは自動の削除・タイムアウト等は行わず、通知と一時スローモードまで（個人単位の処置は通常の検知に任せる）。
+- 外部 Bot・Webhook の監視でも、招待一覧を取得できなかった間は招待を理由に削除せず、警告ログで「招待検知が一時的に無効」であることを知らせる（黙って監視が弱くならないように）。
+- **一時スローモード**: 検知したチャンネルの元の秒数と実際に設定した秒数を `channel_guards` に保存し、既定 10 秒へ変更、5 分後に元の秒数へ自動復元する（30 秒周期のタスク。`cog_load()` でも開始するので reload 後も止まらない。再起動後も復元できる）。同じチャンネルでは 10 分間再発動しない。ドライラン中は変更せずログのみ、`channel.permissions_for(me).manage_channels` がない・テキストチャンネル以外・設定に失敗した場合は通知のみにフォールバックする。すでに 10 秒以上に設定されているチャンネルは触らない。復元の判断は `fetch_channel` で取得した最新値で行い（キャッシュは編集直後・再接続で古いことがある）、モデレーターが後から変えた値は上書きしない。取得・編集に失敗したときは記録を残して再試行し、24 時間たっても戻せない場合だけ諦める。チャンネル履歴は待ち合わせの前に記録し、その時点の写しを分散スパム判定に渡す（後から届いた投稿を先に処理しても時間窓がずれず、履歴が押し出されても取りこぼさない）。復元の取得・編集は通信エラー（`OSError`）もガード単位で扱い、他のチャンネルの復元を止めない。
+- 分散スパムの通知は View なし（解除ボタンなし）で送る。Heat は投稿者ごとに加算しているため、誤検知の解除は Web ダッシュボードの検知履歴から 1 件ずつ行う。
 
 ## cogs/rolepanel.py — ロールパネル
 

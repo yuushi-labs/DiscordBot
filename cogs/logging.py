@@ -58,6 +58,7 @@ EVENT_TITLES: dict[str, str] = {
     "level_reward_skipped": "🏆 レベル報酬ロールの付与スキップ",
     "level_admin_action": "🏆 レベル管理操作",
     "sticky_admin_action": "📌 スティッキー管理操作",
+    "starboard_admin_action": "⭐ スターボード管理操作",
 }
 
 EVENT_COLORS: dict[str, discord.Color] = {
@@ -82,6 +83,7 @@ EVENT_COLORS: dict[str, discord.Color] = {
     "level_reward_skipped": discord.Color.orange(),
     "level_admin_action": discord.Color.blurple(),
     "sticky_admin_action": discord.Color.blurple(),
+    "starboard_admin_action": discord.Color.gold(),
 }
 
 DETAIL_LABELS: dict[str, str] = {
