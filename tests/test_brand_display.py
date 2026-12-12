@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import ast
+import re
 from pathlib import Path
 
 import discord
@@ -110,13 +111,23 @@ def test_templates_carry_no_old_brand():
         assert NEW_BRAND in (TEMPLATES / name).read_text(encoding="utf-8"), name
 
 
+TITLE_BLOCK = re.compile(r"{%\s*block title\s*%\}(.*?){%\s*endblock\s*%}", re.DOTALL)
+
+
 def test_page_title_blocks_do_not_repeat_the_brand():
-    """`base.html` が ` · Moriq` を付けるので、各ページの block title はページ名だけにする。"""
+    """`base.html` が ` · Moriq` を付けるので、各ページの block title はページ名だけにする。
+
+    複数行の block（改行をはさんでブランドを書く形）も見逃さないよう、
+    block の中身をまとめて取り出して検査する。
+    """
     for path in sorted(TEMPLATES.rglob("*.html")):
-        for line in path.read_text(encoding="utf-8").splitlines():
-            if "{% block title %}" not in line or path.name == "base.html":
-                continue
-            assert NEW_BRAND not in line, f"{path.relative_to(ROOT)}: {line.strip()}"
+        if path.name == "base.html":
+            continue
+        text = path.read_text(encoding="utf-8")
+        for match in TITLE_BLOCK.finditer(text):
+            content = match.group(1)
+            assert NEW_BRAND not in content, f"{path.relative_to(ROOT)}: {content.strip()}"
+            assert "ダッシュボード" not in content, f"{path.relative_to(ROOT)}: {content.strip()}"
 
 
 @pytest.mark.parametrize(
