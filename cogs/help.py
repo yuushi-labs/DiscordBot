@@ -42,8 +42,8 @@ GENRES: tuple[Genre, ...] = (
         key="manage",
         label="サーバー管理",
         emoji="🛡️",
-        summary="警告・タイムアウト・BAN などのモデレーション、`/setup` の初期設定、詳細監査ログの設定です。",
-        cog_names=("Admin", "Setup", "AuditLogging"),
+        summary="警告・タイムアウト・BAN などのモデレーション、`/setup` の初期設定、詳細監査ログとサーバー構成バックアップの設定です。",
+        cog_names=("Admin", "Setup", "AuditLogging", "Backup"),
     ),
     Genre(
         key="antiraid",
@@ -160,6 +160,8 @@ def permission_badge(command: commands.Command) -> str:
         qualname = getattr(check, "__qualname__", "") or ""
         if "is_owner" in qualname:
             return "👑 オーナー"
+        if "guild_owner" in qualname:
+            return "👑 サーバーオーナー"
         closure = getattr(check, "__closure__", None) or ()
         permission_sets = [
             cell.cell_contents for cell in closure if isinstance(getattr(cell, "cell_contents", None), dict)

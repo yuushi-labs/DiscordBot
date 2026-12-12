@@ -1,4 +1,4 @@
-"""管理: モデレーション・履歴・監査ログ・構成バックアップ。"""
+"""管理: モデレーション・履歴・監査ログ。"""
 
 from __future__ import annotations
 
@@ -22,13 +22,11 @@ from cogs.ui import (
     member_has_permission,
     member_outranks,
     moderator_only,
-    snapshot_payload,
     store_reason,
     success_embed,
     warning_embed,
 )
 from services import ai_moderation, moderation, tuning, view_state
-from services.backup import create_snapshot
 from services.guild_settings import get_settings, update_settings
 from services.view_state import ViewState
 
@@ -1154,16 +1152,6 @@ class Admin(commands.Cog):
         ]
         embed = info_embed("処罰履歴", f"対象: {member.mention}\n\n" + "\n".join(lines))
         await ctx.reply(embed=embed, mention_author=False)
-
-    @commands.hybrid_command(name="backup", description="サーバー構成のスナップショットを保存します。")
-    @commands.guild_only()
-    @commands.has_guild_permissions(manage_guild=True)
-    async def backup(self, ctx: commands.Context) -> None:
-        snapshot_id = await create_snapshot(self.bot.db, guild_id=ctx.guild.id, payload=snapshot_payload(ctx.guild))
-        await ctx.reply(
-            embed=success_embed("構成バックアップを保存しました", f"スナップショット ID: `{snapshot_id}`"),
-            mention_author=False,
-        )
 
     # -- 監査ログ -----------------------------------------------------------
     @commands.Cog.listener()

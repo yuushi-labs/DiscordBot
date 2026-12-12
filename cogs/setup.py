@@ -23,9 +23,10 @@ from cogs.ui import (
     role_assign_problem,
     snapshot_payload,
     success_embed,
+    warning_embed,
 )
 from services import setup_sessions, tuning
-from services.backup import create_snapshot
+from services.backup import BackupLimitReached, PayloadTooLarge, create_snapshot, record_created
 from services.guild_settings import (
     GuildSettings,
     check_ai_confidence,
@@ -1248,11 +1249,44 @@ class DashboardView(discord.ui.View):
     async def backup(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
         if not await ensure_setup_operator(interaction):
             return
-        snapshot_id = await create_snapshot(
-            self.bot.db, guild_id=interaction.guild.id, payload=snapshot_payload(interaction.guild)
+        # 保存と監査記録で 3 秒を超えても「失敗」に見えないよう、先に応答を保留する。
+        await interaction.response.defer(ephemeral=True)
+        try:
+            snapshot = await create_snapshot(
+                self.bot.db,
+                guild_id=interaction.guild.id,
+                payload=snapshot_payload(interaction.guild),
+                created_by=interaction.user.id,
+            )
+        except BackupLimitReached as exc:
+            await interaction.followup.send(
+                embed=warning_embed("バックアップを作成できません", str(exc)), ephemeral=True
+            )
+            return
+        except PayloadTooLarge as exc:
+            await interaction.followup.send(embed=error_embed("バックアップを作成できません", str(exc)), ephemeral=True)
+            return
+        except Exception:
+            logger.exception("構成バックアップを作成できませんでした guild=%s", interaction.guild.id)
+            await interaction.followup.send(
+                embed=error_embed("バックアップを作成できませんでした", "時間をおいて、もう一度やり直してください。"),
+                ephemeral=True,
+            )
+            return
+        # コマンドからの作成と同じ監査記録を残す（返信より先に。返信が失敗しても記録を失わない）。
+        await record_created(
+            self.bot.db,
+            interaction.guild.id,
+            snapshot,
+            actor_id=interaction.user.id,
+            actor_name=str(interaction.user),
         )
-        await interaction.response.send_message(
-            embed=success_embed("構成バックアップを保存しました", f"スナップショット ID: `{snapshot_id}`"),
+        await interaction.followup.send(
+            embed=success_embed(
+                "構成バックアップを保存しました",
+                f"バックアップ ID: `{snapshot.id}`（{snapshot.kind_label}）\n"
+                "一覧・詳細・削除は `/backup list` から行えます。",
+            ),
             ephemeral=True,
         )
 
