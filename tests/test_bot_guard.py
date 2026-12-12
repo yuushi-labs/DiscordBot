@@ -68,6 +68,7 @@ class FakeMember:
         self.dms: list[discord.Embed] = []
         self.joined_at: datetime | None = None
         self.timed_out_until: datetime | None = None
+        self.remove_error_ids: set[int] = set()
 
     def __str__(self) -> str:
         return f"{self.name}#0001"
@@ -82,7 +83,12 @@ class FakeMember:
         self.timeouts.append(duration)
 
     async def remove_roles(self, *roles: FakeRole, reason: str | None = None) -> None:
-        self.removed_roles.append(list(roles))
+        for role in roles:
+            if role.id in self.remove_error_ids:
+                raise discord.HTTPException(
+                    types.SimpleNamespace(status=500, reason="Server Error"), "cannot remove role"
+                )
+            self.removed_roles.append([role])
 
     async def send(self, *, embed: discord.Embed, allowed_mentions: object = None) -> None:
         self.dms.append(embed)
@@ -1039,3 +1045,28 @@ async def test_uncached_regular_bot_edit_is_deleted_without_history(bot, db, mon
     assert message.channel.deleted_ids == [message.id]
     rows = await detections.recent(db, guild_id=GUILD)
     assert rows and rows[0].rule == "botguard:invite"
+
+
+async def test_partial_role_removal_is_reported(bot, db, monkeypatch):
+    """危険権限ロールの剥離が途中で失敗しても、外せた分を履歴と通知に残す。"""
+    monkeypatch.setattr(tuning, "ANTIBOT_AUDIT_DELAY_SECONDS", 0)
+    await _enable(db)
+    cog = bot.get_cog("AntiRaid")
+    logs = _capture_logs(cog)
+
+    guild = FakeGuild()
+    first = FakeRole(11, position=2, permissions=discord.Permissions(kick_members=True))
+    second = FakeRole(12, position=2, permissions=discord.Permissions(ban_members=True))
+    actor = FakeMember(member_id=ACTOR, guild=guild, roles=[first, second])
+    actor.remove_error_ids = {12}
+    guild.members = {ACTOR: actor}
+    new_bot = FakeMember(member_id=BOT_ID, guild=guild, bot=True)
+    guild.entries = [_entry(user=actor, target_id=BOT_ID)]
+
+    await cog.on_member_join(new_bot)  # 1 回目（キック・記録）
+    second_bot = FakeMember(member_id=BOT_ID, guild=guild, bot=True)
+    await cog.on_member_join(second_bot)  # 再追加（BAN・ロール剥離）
+
+    removed = [role.id for call in actor.removed_roles for role in call]
+    assert removed == [11]
+    assert logs and "一部" in str(logs[-1].to_dict())

@@ -855,12 +855,22 @@ class AntiRaid(commands.Cog):
         targets = [role for role in member.roles if role.id in strip_ids]
         if not targets:
             return [], None
-        try:
-            await member.remove_roles(*targets, reason="不正な Bot の再追加: 危険権限ロールの剥離")
-        except discord.HTTPException:
-            logger.warning("実行者の危険権限ロールを剥離できませんでした user=%s", member.id)
+        removed: list[int] = []
+        failed: list[int] = []
+        for role in targets:
+            # ロールは 1 件ずつ外す（途中で失敗しても、外せた分は履歴に残す）。
+            try:
+                await member.remove_roles(role, reason="不正な Bot の再追加: 危険権限ロールの剥離")
+            except discord.HTTPException:
+                logger.warning("実行者の危険権限ロールを剥離できませんでした user=%s role=%s", member.id, role.id)
+                failed.append(role.id)
+            else:
+                removed.append(role.id)
+        if failed and removed:
+            return sorted(removed), f"危険権限ロールの一部（{len(failed)} 件）を剥離できませんでした"
+        if failed:
             return [], "実行者の危険権限ロールを剥離できませんでした"
-        return sorted(strip_ids), None
+        return sorted(removed), None
 
     async def _send_guard_log(
         self,
