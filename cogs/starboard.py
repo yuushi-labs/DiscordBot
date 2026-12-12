@@ -654,8 +654,13 @@ class Starboard(commands.Cog):
             star_count,
         )
         # リロード前の送信が遅れて届いていた場合などに、同じ元メッセージの転載が 2 つ残らないよう、
-        # 記録した 1 件以外の重複を片付ける（記録は残さない）。
+        # 記録した 1 件以外の重複を片付ける（記録は残さない）。転載先を変えていた場合は、
+        # 前回の転載先に残った重複も片付ける。
         await self._remove_duplicate_posts(board, message, keep_id=posted.id)
+        if previous is not None and previous.pending_channel_id not in {None, board.id}:
+            previous_board = guild.get_channel(previous.pending_channel_id)
+            if previous_board is not None and previous_board is not board:
+                await self._remove_duplicate_posts(previous_board, message, keep_id=posted.id)
 
     async def _remove_duplicate_posts(self, board: Any, message: Any, *, keep_id: int) -> None:
         """転載先に残った、同じ元メッセージの重複投稿を消す（記録した 1 件は残す）。"""

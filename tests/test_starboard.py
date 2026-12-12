@@ -1639,3 +1639,54 @@ async def test_duplicate_reposts_left_by_a_reload_are_removed(bot, db) -> None:
     entry = await starboard_service.get_entry(db, GUILD, 500)
     assert entry is not None and entry.posted is True
     assert entry.board_message_id != 555
+
+
+async def test_duplicate_in_the_previous_board_is_removed_after_a_move(bot, db) -> None:
+    """転載先を変えたとき、前回の転載先に残った重複も片付ける。"""
+    cog = bot.get_cog("Starboard")
+    await _configured(db, threshold=1)
+    message = _fake_message(reactions=[_FakeReaction("⭐", [SimpleNamespace(id=7, bot=False)])])
+    channel = _FakeTextChannel(CHANNEL, guild=SimpleNamespace(id=GUILD), message=message)
+
+    async def old_delete() -> None:
+        old_board.deleted.append(600)
+
+    old_post = SimpleNamespace(
+        id=600,
+        author=SimpleNamespace(id=BOT_ID),
+        embeds=[SimpleNamespace(url=message.jump_url)],
+        delete=old_delete,
+    )
+    old_board = _FakeTextChannel(BOARD, guild=SimpleNamespace(id=GUILD), name="starboard", history=[old_post])
+    new_board = _FakeTextChannel(OTHER_CHANNEL, guild=SimpleNamespace(id=GUILD), name="starboard2")
+    guild = _fake_guild(channel=channel, board=old_board, members={7: SimpleNamespace(id=7, bot=False)})
+    guild.get_channel = lambda channel_id: {
+        channel.id: channel,
+        old_board.id: old_board,
+        new_board.id: new_board,
+    }.get(channel_id)
+    stale = datetime.now(UTC) - timedelta(seconds=starboard_service.CLAIM_STALE_SECONDS + 5)
+    token = await starboard_service.claim_post(
+        db, GUILD, source_message_id=500, source_channel_id=CHANNEL, author_id=AUTHOR, star_count=1, now=stale
+    )
+    assert token
+    assert await starboard_service.mark_attempt(db, GUILD, 500, token=token, board_channel_id=BOARD, now=stale)
+    # 前回の転載先の履歴を空にして「無い」と判定させる（そのあとに遅れて重複が届く想定）。
+    old_board._history = []
+    await starboard_service.save_config(db, GUILD, board_channel_id=OTHER_CHANNEL, updated_by=7)
+    with _patched_bot(cog, guild):
+        # 履歴の確認中に古い投稿が現れる状況を、確認後に差し込む。
+        original_find = cog._find_existing_post
+
+        async def find_then_show_old_copy(*args, **kwargs):
+            state, found = await original_find(*args, **kwargs)
+            old_board._history = [old_post]
+            return state, found
+
+        cog._find_existing_post = find_then_show_old_copy
+        try:
+            await cog.on_raw_reaction_add(_payload())
+        finally:
+            del cog._find_existing_post
+    assert len(new_board.sent) == 1
+    assert 600 in old_board.deleted
