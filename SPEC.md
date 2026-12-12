@@ -314,7 +314,7 @@ Cogs の管理を Bot オーナー専用コマンドとして用意する。
 | 機能 | Cog / サービス | コマンド | 主な永続化 |
 | --- | --- | --- | --- |
 | ページ制ヘルプ | `cogs/help.py` | `/help [genre]` | なし（表示はロード中のコマンドから自動生成） |
-| ロールパネル | `cogs/rolepanel.py` / `services/rolepanel.py` | `/rolepanel create` `add` `remove` `list` | `rolepanel_panels` |
+| ロールパネル | `cogs/rolepanel.py` / `services/rolepanel.py` | `/rolepanel create` `add` `remove` `edit` `delete` `repost` `list` | `rolepanel_panels` |
 | ウェルカム＆自動ロール | `cogs/welcome.py` / `services/welcome.py` | `/welcome setup` `status` | `welcome_settings` |
 | チケット | `cogs/tickets.py` / `services/tickets.py` | `/ticket panel` `add` `remove` `unclaim` `close` `status` | `ticket_panels`・`tickets` |
 | 投票・アンケート | `cogs/polls.py` / `services/polls.py` | `/poll [duration]` | `polls`・`poll_votes` |
@@ -348,7 +348,7 @@ Ticket Tool / Carl-bot / MEE6 / ProBot / GiveawayBot / Wick などのレビュ�
 | 機能 | 口コミの不満 | この Bot の対応 |
 | --- | --- | --- |
 | チケット | 誰が対応中か分からない／Transcript が残らない／誤爆クローズ／連打作成／`@everyone` 閲覧漏れ。Ticket Tool の Claim は有料 | **🙋 担当する**（無料・永続 Button・Embed 即更新・ログ記録）、**担当の解除**（再押下の確認 Button と `/ticket unclaim`）、`/ticket remove` でメンバーを外す、終了時に **Markdown Transcript** をログチャンネル（未設定なら作成者 DM）へ添付、確認 Button、1 人 1 件、`@everyone` の `view_channel=False` を明示 |
-| ロールパネル | 階層不足で黙って失敗／排他選択がない／自分のロールが分からない | Bot のロールを上へ移動するよう具体案内＋パネルに問題一覧、`single`（排他）/ `multi`、**複数選択は選んだ全ロールを一括処理**、**📋 所持ロール確認** |
+| ロールパネル | 階層不足で黙って失敗／排他選択がない／自分のロールが分からない／メッセージ ID が長すぎて操作しづらい | Bot のロールを上へ移動するよう具体案内＋パネルに問題一覧、`single`（排他）/ `multi`、**複数選択は選んだ全ロールを一括処理**、**📋 所持ロール確認**、**専用ID（Embed 左下の `パネルID: 3`）＋オートコンプリート**、**ロールは選択メニューからポチポチ選ぶだけ**、**タイトル・説明・モードの編集／再投稿／確認付き削除**（9.7.1） |
 | ウェルカム | 保存前に見た目が分からない／退室・サムネイルが貧弱 | Embed タイトル・カラー、**ライブプレビュー**とテスト送信、自動付与ロールの階層警告 |
 | 投票 | 割合が見づらい／取り消せない／自分の投票が分からない | バー付き集計、**自分の投票を確認**、**投票を取り消す**、`duration` 指定で**自動締切**（`<t:...:R>` 表示） |
 | リマインダー | DM / チャンネルを選べない／スヌーズできない | 通知先の選択（DM 失敗時はチャンネルへフォールバック）、**+10分 / +1時間 / 完了** の永続 Button |
@@ -357,6 +357,17 @@ Ticket Tool / Carl-bot / MEE6 / ProBot / GiveawayBot / Wick などのレビュ�
 | Embed | 投稿後に直せない | `/embed edit <message_id>`（Bot 投稿のみ・Modal で編集） |
 | ヘルプ | 目的のコマンドを探せない | `query` によるキーワード検索、権限バッジ（全員 / 管理者 / オーナー） |
 | 荒らし対策 | 理由も分からず黙って処罰されて不信感（Wick / Auttaja） | 処罰（タイムアウト / 隔離 / Kick / BAN）時に**対象へ理由付き DM**（サーバー名・処置・検知項目・スタッフ連絡先）。Kick / BAN は実行前、DM 拒否は握りつぶして処置を続行 |
+
+#### 9.7.1 ロールパネルの専用ID・選択式・編集・再生成・削除（2026-12-12）
+
+- **専用短縮 ID（スキーマ v20）**: `rolepanel_panels.short_id` を追加し、`UNIQUE (guild_id, short_id)` でギルド内だけ一意にする。`create_panel()` は同じトランザクション内で `COALESCE(MAX(short_id), 0) + 1` を採番する（同時作成でも重複しない）。パネル Embed の左下（footer）に `パネルID: 3` を出し、`/rolepanel add` `remove` `edit` `delete` `repost` はこの番号で操作する。検索は**必ず `(guild_id, short_id)` の複合条件**で行い、別ギルドの同じ番号は取得できない。従来の長いメッセージ ID でも解決できる（17 桁以上はメッセージ ID として先に照合）。
+- **オートコンプリート**: `panel_id` 引数に `{専用ID}: {タイトル}` の候補を返す（ギルド内のパネルを最大 25 件、入力で絞り込み）。
+- **メンション不要の選択式**: `/rolepanel create` の `roles` を任意にし、省略時は**実行した人だけに見える**`RoleSelect`（最大 25 個）＋「このロールで作成」を出す。`add` / `remove` は `role: discord.Role` 型にしてスラッシュ UI のロール選択を使う（プレフィックスではメンション・ID・名前で解決）。
+- **確定時の再検証**: `RoleSelect` は表示した時点の権限を固定しないため、**作成ボタン・編集の保存を押した瞬間**に、全ロールを最新の状態で（Bot 階層・実行者の階層・危険権限・チャンネル上書き・`managed`/`@everyone`・予約ロール）再検証し、1 つでも外れたら保存しない。
+- **再生成（`repost`）**: 同じ設定・同じ専用 ID のまま指定チャンネル（省略時は元のチャンネル）へ投稿し直し、`message_id` / `channel_id` を付け替えて永続 View を紐づける。旧メッセージは削除を試みる（消えていても成功扱い）。表示更新に失敗したら登録を元へ戻して新しい投稿を消す。
+- **削除（`delete`）**: 実行者本人だけが押せる確認 Button を挟み、DB から削除して元メッセージの削除も試みる。
+- **編集（`edit`）**: 実行者だけに見えるメニューから、**タイトル・説明文の Modal 編集**、**`single` / `multi` の切替**、**`RoleSelect` によるロールの入れ替え**ができる。保存時は全ロールを再検証し、元メッセージの Embed と View を即座に更新する（元メッセージが消えていれば `/rolepanel repost` を案内）。
+- **永続 View は増やさない**: 選択・編集・削除確認はすべて一時的（実行者限定・15 分）な View なので `custom_id` を持たず、既存の `rolepanel:select` / `rolepanel:refresh` / `rolepanel:check` の 3 つだけを `add_view` 登録したままにする。認可は従来どおり `manage_roles`（設定変更）と押下ごとの再検証で担保し、専用 ID は公開情報として扱う。
 
 ### 9.8 Web ダッシュボード（第 3 弾）
 
@@ -1142,6 +1153,7 @@ Embed で紹介する。実装は `services/starboard.py`（設定・転載対�
 
 | 日付 | 決定内容 |
 | --- | --- |
+| 2026-12-12 | **ロールパネルの UX 改善（専用 ID・選択式・編集・再生成・削除）を実装**。パネルごとにギルド内一意の短縮 ID（`rolepanel_panels.short_id`・`UNIQUE (guild_id, short_id)`・スキーマ v20）を振り、既存パネルはギルドごとに作成順で `1, 2, 3...` を自動採番する（ギルドをまたいでも同じ番号は衝突しない）。Embed 左下に `パネルID: 3` を出し、`add` / `remove` / `edit` / `delete` / `repost` は `(guild_id, short_id)` の複合条件で検索する（従来のメッセージ ID も可、別ギルドの ID は取得不可）。`panel_id` には `{専用ID}: {タイトル}` のオートコンプリートを付ける。`/rolepanel create` の `roles` を任意にし、省略時は実行者のみに見える `RoleSelect`（最大 25 個）＋作成ボタンで選べるように、`add`/`remove` は `role: discord.Role` にしてスラッシュ UI のロール選択を使う。`RoleSelect` は表示後に権限が変わり得るため、**確定時（作成・保存）に全ロールを最新の状態で再検証**し（Bot／実行者の階層・危険権限・チャンネル上書き・`managed`/`@everyone`・予約ロール）、不適合なら保存しない。`repost` は同じ設定・同じ専用 ID のまま投稿し直して `message_id`/`channel_id` を付け替え（表示失敗時は元へ戻す）、`delete` は実行者限定の確認 Button を挟んで DB とメッセージを削除し、`edit` は実行者限定メニューからタイトル・説明文（Modal）・`single`/`multi`・ロール入れ替えを編集して元メッセージを即時更新する。一時 UI は `custom_id` を持たず永続 View を増やさない（認可は `manage_roles` と押下ごとの再検証で担保し、専用 ID は公開情報として扱う） |
 | 2026-12-12 | **不正 Bot 追加・外部 Bot/Webhook 監視 `bot_guard` を実装**。ギルドごとの明示 opt-in（既定 OFF）とし、`guild_settings` に `anti_bot_add_enabled` / `allowed_bot_ids` / `bot_webhook_guard_enabled` / `webhook_auto_delete_enabled` / `allowed_webhook_ids` / `bot_guard_exempt_channel_ids` を追加（スキーマ v17）。`dry_run` 中は削除・キック・タイムアウト・ロール剥離・Webhook 削除を一切行わず、ログと検知記録だけ残す。Bot 追加は監査ログ `bot_add` の対象 ID 一致（2 分以内）で実行者を特定し、オーナー・`administrator`/`manage_guild`・管理者/Mod ロール・除外ロールだけを正規として通す。許可外は初回に Bot キック＋実行者タイムアウト＋通知、同じ Bot の再追加は BAN＋Bot より下位の危険権限ロールだけを剥離し、実行者不明・階層不足では推測で処罰せず Bot の停止だけ（または通知のみ）に落とす。外部 Bot・Webhook の投稿は招待リンク・`@everyone`/`@here`・大量メンションの強いシグナルだけで削除し、Webhook 本体の削除は「許可リスト外・2 回以上の違反・自動削除 ON」の 3 条件が揃ったときだけ。`services/bot_guard.py`（Discord 非依存）と `cogs/antiraid.py`（`/antibot`・イベント）に分離し、履歴は `bot_guard_events` |
 | 2026-12-12 | **アンチスパムの強化（末尾ソルト対策と複数人の分散スパム検知）を実装**。本文全体の類似閾値は 0.9 のまま維持し、(1) 末尾・先頭の 6〜40 文字の ASCII 英数字・識別子（英字を含み数字 2 つ以上等）をソルトとして除去した核で比較、(2) 核が 10 文字以上のときだけ 0.8 の緩い閾値＋包含率 0.9 を使い、(3) 核が短くても両方からソルトを除けた場合は核 4 文字以上で同一文とみなす。短文・挨拶（`おはよう 1` / `おはよう 2` / `わかりました！`）は誤検知しないことをテストのコーパスで固定。チャンネル単位の履歴（直近 12 秒・最大 50 件）から、別ユーザーが「核の類似」又は「同じ外部リンク（自サーバーの招待は除外）」でつながったときだけ `cross_spam`（Heat 6.0）をクラスタの投稿者だけに加算し、管理者ログへ通知する（同じ顔ぶれ・同じ人への加算は 60 秒間繰り返さない）。件数だけでは発火させない。チャンネルは一時スローモード（10 秒・5 分後に元の秒数へ自動復元・同一チャンネルは 10 分間再発動しない）にし、`dry_run` ではログのみ、`manage_channels` 不在（チャンネル単位の上書きで判定）・テキストチャンネル以外・設定失敗時は通知のみにフォールバックする。復元予定と実際に設定した秒数を `channel_guards`（スキーマ v19）に保存し、再起動後も 30 秒周期のタスクで戻す。復元の判断は API で取得した最新の値で行い（キャッシュは編集直後・再接続で古いことがある）、モデレーターが後から変えた値は上書きしない。戻せないとき（権限不足・接続断）は記録を残して再試行し、24 時間たっても戻せない場合だけ諦める。長文（正規化後 600 文字超）はファジー比較をせず完全一致だけで判定する。個人単位の判定が終わっていない投稿者へのクラスタ Heat の加算は、その判定の完了まで後回しにする。人数は類似文・他サーバーの招待が 3 人以上、通常の URL が 4 人以上（イベント中の共有を誤検知しないため）とし、招待一覧を取得できなかったときは招待での加点をしない。分散スパム検知では自動の削除・タイムアウト等は行わない |
 | 2026-12-12 | **第 11 弾（サーバー構成バックアップ）第 1 段階を実装（PR #14）**。3 枠（手動＋自動の合計 3 件）とし、手動は自動保存で押し出さず、自動は古い自動だけを消して枠を空ける。3 枠すべて手動なら自動保存を見送り、`last_skip_reason`・警告ログ・監査記録（管理ログが ON なら通知）に残す。定期自動保存はギルドごとの明示 opt-in（既定 OFF・既定 24 時間・6〜720 時間）で、1 時間おきの `tasks.loop` が期限到来ギルドだけを処理する。前回と同じ `payload_hash` なら保存せず、確認時刻だけ進める。payload は 2MB 上限。保存項目に `topic`・`slowmode_delay`・`nsfw`・VC の `bitrate`・`user_limit`・`managed` を追加し、メッセージ履歴・メンバーのロール付与・BAN・招待・Webhook・絵文字は対象外と明記。`/backup create|list|show|auto` は `manage_guild`、`/backup delete` はサーバーオーナー限定（実行直前の再確認＋永続 View の確認 Button、状態は `view_states`）。スキーマ v16（`backups` の拡張列＋`backup_config`）。`services/backup.py`（Discord 非依存）と `cogs/backup.py` に分離。復元（ドライラン差分・安全モード）は次の PR |

@@ -64,7 +64,7 @@
 | `services/timeutil.py` | ISO 8601 日時の解釈・UTC 正規化・期限比較・秒数のクランプ — 純粋関数 | なし | `services/polls.py` / `services/giveaway.py` / `services/reminders.py` | Discord 非依存。`+09:00` などの表記揺れでも期限判定を誤らない |
 | `services/search.py` | LIKE 検索のワイルドカード（`%` `_`）を無効化するパターン生成 — 純粋関数 | なし | `services/detections.py` / `services/moderation.py` / `services/dashboard.py` | SQL 側は `LIKE ? ESCAPE '\\'` |
 | `services/duration.py` | 期間文字列（`10m` / `2h` / `1d` / `1h30m`）の解析と日本語表示 — 純粋関数 | なし | `cogs/reminders.py` / `cogs/giveaway.py` / Web | Discord 非依存 |
-| `services/rolepanel.py` | ロールパネルの設定（タイトル・説明・モード・対象ロール）と、選択されたロールの付け外し計画 | `rolepanel_panels` | `cogs/rolepanel.py` / Web | ロールの付け外し自体は Discord 側。`plan_toggle` で複数選択を一括処理 |
+| `services/rolepanel.py` | ロールパネルの設定（タイトル・説明・モード・対象ロール・専用ID）と、選択されたロールの付け外し計画、再投稿・編集・削除 | `rolepanel_panels` | `cogs/rolepanel.py` / Web | 専用IDはギルド内で一意（採番はトランザクション内の `MAX+1`）。検索は `(guild_id, short_id)` の複合条件。ロールの付け外し自体は Discord 側。`plan_toggle` で複数選択を一括処理 |
 | `services/welcome.py` | 入退室メッセージ・Embed タイトル/カラー・自動ロールの設定とプレースホルダー置換 | `welcome_settings` | `cogs/welcome.py` / Web | `{user}` `{mention}` `{server}` `{count}` |
 | `services/tickets.py` | チケットパネル・チケット状態・連番・担当者の決定/解除・会話ログ（Transcript）・チャンネル名 | `ticket_panels` / `tickets` | `cogs/tickets.py` / Web | 1 人 1 件の重複制限・担当の付け外し・`force` で管理者解除 |
 | `services/polls.py` | 投票の作成・投票（単一/複数）・自分の投票確認・取り消し・集計・自動締切（`ends_at`） | `polls` / `poll_votes` | `cogs/polls.py` / Web | 選択肢は最大 5 個（`a`〜`e`）。`duration` 付きは期限で自動締切 |
@@ -106,7 +106,7 @@
 | `backup_config` | `services/backup.py` | ギルドごとの定期自動保存の設定（ON/OFF・間隔・前回の自動保存/ハッシュ・前回の見送り理由・最終変更者） |
 | `lockdowns` | `services/lockdown.py` | 緊急ロックダウンの復旧情報（有効なものはギルドごとに 1 件） |
 | `channel_guards` | `services/slowmode.py` | 分散スパム検知時の一時スローモード（元の秒数・設定した秒数・発動中フラグ・復元予定時刻・最終発動時刻） |
-| `rolepanel_panels` | `services/rolepanel.py` | ロールパネルの設定（メッセージ ID キー） |
+| `rolepanel_panels` | `services/rolepanel.py` | ロールパネルの設定（メッセージ ID キー・専用ID `short_id` はギルド内で一意） |
 | `welcome_settings` | `services/welcome.py` | ギルドごとの入退室メッセージ・Embed（タイトル/カラー）・自動ロール・有効フラグ |
 | `ticket_panels` | `services/tickets.py` | チケットパネルの設定と連番 |
 | `tickets` | `services/tickets.py` | チケット（チャンネル・作成者・状態・終了情報・担当者 `claimed_by` / `claimed_at`） |
@@ -514,19 +514,25 @@
 
 ## services/rolepanel.py — ロールパネル
 
-- **機能概要**: ロールパネルの設定（タイトル・説明・`single`/`multi`・対象ロール ID）を `message.id` キーで保存する。ロールの付け外しは Discord API 側の責務。
+- **機能概要**: ロールパネルの設定（タイトル・説明・`single`/`multi`・対象ロール ID・専用ID）を `message.id` キーで保存する。ロールの付け外しは Discord API 側の責務。
 - **利用元**: `cogs/rolepanel.py` / Web。
-- **扱うテーブル**: `rolepanel_panels`。
+- **扱うテーブル**: `rolepanel_panels`（`short_id` はギルド内で一意・`UNIQUE (guild_id, short_id)`、スキーマ v20）。
 
 ### 公開関数
 
 | 関数 | 説明 |
 | --- | --- |
-| `await create_panel(db, ...)` | パネルを保存（upsert）。モード・ロール数を検証し、管理者/除外/隔離ロールとの重なりは `ValueError` |
-| `await get_panel(db, message_id)` | パネル取得 |
+| `await create_panel(db, ...)` | パネルを保存（upsert）。専用IDを同一トランザクションで採番（`MAX+1`、upsert 時は既存 ID を維持）。モード・ロール数を検証し、管理者/除外/隔離ロールとの重なりは `ValueError` |
+| `await get_panel(db, message_id)` | パネル取得（メッセージ ID） |
+| `await get_panel_by_short_id(db, guild_id, short_id)` | 専用IDで取得（`(guild_id, short_id)` の複合条件。別ギルドは不可） |
+| `await resolve_panel(db, guild_id, value)` | `panel_id` 引数の解決。専用ID（6 桁まで）を優先し、17 桁以上はメッセージ ID としても照合。数字以外・桁外れは `ValueError` |
+| `parse_panel_ref(value)` | `panel_id` 引数の検証（数字のみ・1〜20 桁） |
 | `await list_panels(db, guild_id, *, limit)` | 新しい順の一覧 |
 | `await add_roles(db, message_id, role_ids)` | 対象ロールを追加（上限 25 個）。管理者/除外/隔離ロールとの重なりは `ValueError` |
 | `await remove_roles(db, message_id, role_ids)` | 対象ロールを削除（最後の 1 個は不可） |
+| `await update_panel(db, message_id, *, guild_id, ...)` | タイトル・説明・モード・ロールを編集（渡した項目だけ。専用IDは不変、予約ロールとの重なりは `ValueError`） |
+| `await move_panel(db, message_id, *, guild_id, new_message_id, new_channel_id)` | 再投稿したメッセージへ付け替え（専用IDはそのまま） |
+| `await delete_panel(db, message_id, *, guild_id)` | パネル削除（`guild_id` を渡すとそのギルドのパネルだけ） |
 | `toggle(role_ids, role_id)` | 付け外しの判定（`added` / `removed`） |
 | `plan_toggle(member_role_ids, panel_role_ids, selected, *, multiple)` | 選ばれた全ロールから一括の付け外し計画（`TogglePlan`：`add` / `remove` / `ignored`）を作る（複数選択対応・純粋関数） |
 | `validate_mode` / `clean_title` / `clean_description` / `normalize_role_ids` | 入力検証 |

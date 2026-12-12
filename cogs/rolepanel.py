@@ -1,4 +1,9 @@
-"""ロールパネル（`/rolepanel`）— ボタン／セレクトでロールを付け外しするパネル。"""
+"""ロールパネル（`/rolepanel`）— ボタン／セレクトでロールを付け外しするパネル。
+
+パネルにはギルド内で一意な専用 ID（Embed 左下の `パネルID: 3`）を付け、`add` / `remove` /
+`edit` / `delete` / `repost` はその専用 ID で操作する（従来のメッセージ ID でも解決できる）。
+ロールはメンションや ID の手打ちなしで、実行した人だけに見えるロール選択メニューから選べる。
+"""
 
 from __future__ import annotations
 
@@ -16,7 +21,6 @@ from cogs.ui import (
     error_embed,
     field,
     info_embed,
-    parse_message_id,
     parse_role_ids,
     personal_reply,
     reserved_role_problem,
@@ -25,14 +29,18 @@ from cogs.ui import (
     role_hierarchy_problem,
     role_is_dangerous,
     success_embed,
+    warning_embed,
 )
 from services import rolepanel as rolepanel_service
-from services.guild_settings import get_settings
+from services.guild_settings import GuildSettings, get_settings
 
 if TYPE_CHECKING:
     from main import DiscordBot
 
 logger = logging.getLogger(__name__)
+
+# 実行した人だけが使う一時的な UI（ロール選択・編集・削除確認）の寿命。
+EPHEMERAL_UI_TIMEOUT = 900
 
 
 def can_assign(guild: discord.Guild, role: discord.Role) -> str | None:
@@ -65,8 +73,96 @@ def panel_embed(panel: rolepanel_service.RolePanel, guild: discord.Guild) -> dis
     ]
     if problems:
         field(embed, "⚠️ 設定に問題があります", "\n".join(problems), inline=False)
-    embed.set_footer(text="このパネルは再起動後もそのまま使えます。下のボタンで自分のロールを確認できます。")
+    # 専用 ID は Embed 左下（footer）に出す。操作はこの番号で行う。
+    if panel.short_id:
+        embed.set_footer(text=f"パネルID: {panel.short_id}")
+    else:
+        embed.set_footer(text=f"メッセージ ID: {panel.message_id}")
     return embed
+
+
+def edit_embed(panel: rolepanel_service.RolePanel, guild: discord.Guild) -> discord.Embed:
+    """`/rolepanel edit` の操作メニュー（実行者だけに見える）の Embed。"""
+    embed = info_embed(f"パネルを編集 — パネルID: {panel.short_id}", _clip(panel.title, 256))
+    embed.add_field(name="説明文", value=_clip(panel.description or "（なし）", 1024), inline=False)
+    roles = [role for role_id in panel.role_ids if (role := guild.get_role(role_id)) is not None]
+    missing = [role_id for role_id in panel.role_ids if guild.get_role(role_id) is None]
+    lines = [f"• {role.mention}" for role in roles]
+    lines.extend(f"• `{role_id}`（削除済み）" for role_id in missing)
+    embed.add_field(name="対象ロール", value=_clip("\n".join(lines) or "なし", 1024), inline=False)
+    embed.add_field(
+        name="選択モード",
+        value="`single`（1 つだけ）" if not panel.multiple else "`multi`（複数可）",
+        inline=False,
+    )
+    embed.set_footer(text="下のメニューで編集できます。変更はすぐパネルに反映されます。")
+    return embed
+
+
+def role_setup_problems(
+    guild: discord.Guild,
+    roles: list[discord.Role],
+    *,
+    actor: discord.abc.User | discord.Member | None,
+    settings: GuildSettings,
+    allow_dangerous: bool = False,
+) -> list[str]:
+    """ロールを配布対象にできるか（階層・危険権限・予約ロール・チャンネル上書き）をまとめて検証する。
+
+    `RoleSelect` で選んだあと、確定（作成ボタン・保存）を押すまでにロールの権限が
+    変わることがあるため、保存の直前にもう一度この関数を通す。
+    """
+    problems: list[str] = []
+    for role in roles:
+        reason = role_assign_problem(guild, role, actor=actor, allow_dangerous=allow_dangerous)
+        if reason is None:
+            reason = reserved_role_problem(role, settings)
+        if reason is not None:
+            problems.append(f"{role.mention}: {reason}")
+    return problems
+
+
+def role_picker_problems(
+    guild: discord.Guild,
+    role_ids: list[int],
+    *,
+    actor: discord.abc.User | discord.Member | None,
+    settings: GuildSettings,
+) -> list[str]:
+    """ロール ID の一覧（選択メニュー・編集メニューの値）を、最新の状態で検証する。"""
+    problems: list[str] = []
+    roles: list[discord.Role] = []
+    for role_id in role_ids:
+        role = guild.get_role(int(role_id))
+        if role is None:
+            problems.append(f"`{role_id}`: ロールが削除された可能性があります。")
+            continue
+        roles.append(role)
+    problems.extend(role_setup_problems(guild, roles, actor=actor, settings=settings))
+    return problems
+
+
+async def _respond_ephemeral(
+    interaction: discord.Interaction,
+    embed: discord.Embed,
+    *,
+    view: discord.ui.View | None = None,
+) -> None:
+    """実行した人だけのメッセージを、状態に応じて更新する（返信済み・保留中でも落ちない）。"""
+    if interaction.response.is_done():
+        try:
+            await interaction.edit_original_response(embed=embed, view=view)
+            return
+        except discord.HTTPException:
+            logger.warning("実行した人だけのメッセージを更新できませんでした", exc_info=True)
+        await interaction.followup.send(
+            embed=embed,
+            view=view,
+            ephemeral=True,
+            allowed_mentions=discord.AllowedMentions.none(),
+        )
+        return
+    await interaction.response.edit_message(embed=embed, view=view)
 
 
 class RolePanelView(discord.ui.View):
@@ -329,6 +425,69 @@ class RolePanelView(discord.ui.View):
         )
 
 
+class PanelTextModal(discord.ui.Modal):
+    """パネルのタイトル・説明文を編集する Modal（`/rolepanel edit` から開く）。"""
+
+    def __init__(
+        self,
+        guild: discord.Guild,
+        panel: rolepanel_service.RolePanel,
+        *,
+        save,
+    ) -> None:
+        super().__init__(title="パネルのタイトルと説明文を編集")
+        self.guild = guild
+        self.save = save
+        self.title_input = discord.ui.TextInput(
+            label="タイトル",
+            default=panel.title,
+            max_length=rolepanel_service.MAX_TITLE,
+            required=True,
+        )
+        self.description_input = discord.ui.TextInput(
+            label="説明文（空にすると既定の案内文になります）",
+            default=panel.description,
+            style=discord.TextStyle.paragraph,
+            max_length=rolepanel_service.MAX_DESCRIPTION,
+            required=False,
+        )
+        self.add_item(self.title_input)
+        self.add_item(self.description_input)
+
+    async def on_submit(self, interaction: discord.Interaction) -> None:
+        try:
+            title = rolepanel_service.clean_title(str(self.title_input.value or ""))
+            description = rolepanel_service.clean_description(str(self.description_input.value or ""))
+        except ValueError as error:
+            await interaction.response.send_message(embed=error_embed("保存できません", str(error)), ephemeral=True)
+            return
+        await self.save(interaction, title=title, description=description)
+
+
+async def panel_autocomplete(interaction: discord.Interaction, current: str) -> list[app_commands.Choice[str]]:
+    """`panel_id` の候補（`{専用ID}: {タイトル}`）を返す。"""
+    guild = interaction.guild
+    db = getattr(interaction.client, "db", None)
+    if guild is None or db is None:
+        return []
+    try:
+        panels = await rolepanel_service.list_panels(db, guild.id, limit=100)
+    except Exception:  # noqa: BLE001 - 候補が出ないだけでコマンド自体は動かす
+        logger.exception("ロールパネルの候補を取得できませんでした guild=%s", getattr(guild, "id", None))
+        return []
+    query = (current or "").strip().lstrip("#").lower()
+    choices: list[app_commands.Choice[str]] = []
+    for panel in sorted(panels, key=lambda item: item.short_id):
+        if query and query not in str(panel.short_id) and query not in panel.title.lower():
+            continue
+        choices.append(
+            app_commands.Choice(name=_clip(f"{panel.short_id}: {panel.title}", 100), value=str(panel.short_id))
+        )
+        if len(choices) >= 25:
+            break
+    return choices
+
+
 class RolePanel(commands.Cog):
     def __init__(self, bot: DiscordBot) -> None:
         self.bot = bot
@@ -350,16 +509,20 @@ class RolePanel(commands.Cog):
         await ctx.reply(
             embed=info_embed(
                 "ロールパネルの使い方",
-                "`/rolepanel create` でパネルを作成します。\n"
-                "`/rolepanel add`・`/rolepanel remove` で対象ロールを変更、`/rolepanel list` で一覧を確認できます。",
+                "`/rolepanel create` でパネルを作成します（ロールを省略すると選択メニューが出ます）。\n"
+                "パネルには専用 ID（Embed 左下の `パネルID: 3`）が付き、`/rolepanel add`・`remove`・"
+                "`edit`・`delete`・`repost` はこの ID で操作できます。`/rolepanel list` で一覧を確認できます。",
             ),
             mention_author=False,
         )
 
+    # ------------------------------------------------------------------ #
+    # 作成
+    # ------------------------------------------------------------------ #
     @rolepanel.command(name="create", description="ロールパネルを投稿します。")
     @app_commands.describe(
         title="パネルのタイトル",
-        roles="付与するロール（メンション・ID・ロール名をカンマかスペース区切り）",
+        roles="付与するロール（メンション・ID・ロール名をカンマかスペース区切り）。省略すると選択メニューを表示します",
         description="パネルの説明文（任意）",
         mode="single は 1 つだけ、multi は複数選択できます",
         channel="投稿先のチャンネル（省略すると実行したチャンネル）",
@@ -376,34 +539,21 @@ class RolePanel(commands.Cog):
         self,
         ctx: commands.Context,
         title: str,
-        roles: str,
+        roles: str | None = None,
         description: str | None = None,
         mode: str = "multi",
         channel: discord.TextChannel | None = None,
     ) -> None:
         guild = ctx.guild
         assert guild is not None
-        resolved, missing = parse_role_ids(roles, guild)
-        if missing:
-            await ctx.reply(
-                embed=error_embed("ロールが見つかりません", f"確認してください: {', '.join(missing)}"),
-                mention_author=False,
-            )
-            return
         try:
-            rolepanel_service.validate_mode(mode)
-            rolepanel_service.clean_title(title)
-            rolepanel_service.clean_description(description)
-            rolepanel_service.normalize_role_ids([role.id for role in resolved])
+            title = rolepanel_service.clean_title(title)
+            description = rolepanel_service.clean_description(description)
+            mode = rolepanel_service.validate_mode(mode)
         except ValueError as error:
             await ctx.reply(embed=error_embed("設定を確認してください", str(error)), mention_author=False)
             return
-        # 実行者が扱えるロールか（階層・危険権限）を登録前に検証する。
-        blocked = [
-            f"{role.name}: {reason}"
-            for role in resolved
-            if (reason := role_assign_problem(guild, role, actor=ctx.author, allow_dangerous=False))
-        ]
+
         target = channel or ctx.channel
         if not isinstance(target, discord.TextChannel):
             await ctx.reply(
@@ -419,58 +569,243 @@ class RolePanel(commands.Cog):
                 mention_author=False,
             )
             return
-        bot_problem = [f"{role.name}: {reason}" for role in resolved if (reason := can_assign(guild, role))]
-        if bot_problem:
+
+        if roles is None:
+            await self._show_role_picker(ctx, title=title, description=description or "", mode=mode, channel=target)
+            return
+
+        resolved, missing = parse_role_ids(roles, guild)
+        if missing:
             await ctx.reply(
-                embed=error_embed(
-                    "作成できません",
-                    "次のロールは Bot の権限や階層の関係で操作できません。\n" + "\n".join(bot_problem),
-                ),
+                embed=error_embed("ロールが見つかりません", f"確認してください: {', '.join(missing)}"),
                 mention_author=False,
             )
             return
-        if blocked:
+        if not resolved:
+            await ctx.reply(
+                embed=error_embed("ロールを指定してください", "対象ロールを 1 つ以上指定してください。"),
+                mention_author=False,
+            )
+            return
+        try:
+            rolepanel_service.normalize_role_ids([role.id for role in resolved])
+        except ValueError as error:
+            await ctx.reply(embed=error_embed("設定を確認してください", str(error)), mention_author=False)
+            return
+        settings = await get_settings(self.bot.db, guild.id)
+        problems = role_setup_problems(guild, resolved, actor=ctx.author, settings=settings)
+        if problems:
             await ctx.reply(
                 embed=error_embed(
                     "作成できません",
-                    "あなたが付与できないロールが含まれています（自分より上のロール・管理者などの危険な権限を持つロール）。\n"
-                    + _clip("\n".join(blocked), 1000),
+                    "次のロールはこのパネルに設定できません（Bot かあなたの階層不足・危険な権限・予約ロール）。\n"
+                    + _clip("\n".join(problems), 1000),
                 ),
                 mention_author=False,
             )
             return
 
-        embed = info_embed(title, description or "下のメニューからロールを選んでください。")
-        field(embed, "選べるロール", "\n".join(f"• {role.mention}" for role in resolved), inline=False)
-        field(
-            embed,
-            "選択モード",
-            "1 つだけ選べます" if mode == "single" else "複数選べます",
-            inline=False,
+        panel, problem = await self._publish_panel(
+            guild,
+            target,
+            title=title,
+            description=description,
+            mode=mode,
+            role_ids=[role.id for role in resolved],
         )
-        message = await target.send(embed=embed)
+        if panel is None:
+            await ctx.reply(
+                embed=error_embed("作成できません", problem or "パネルを作成できませんでした。"),
+                mention_author=False,
+            )
+            return
+        await ctx.reply(
+            embed=success_embed(
+                "ロールパネルを作成しました",
+                f"{target.mention} に投稿しました（パネルID: `{panel.short_id}` / メッセージ ID: `{panel.message_id}`）。\n"
+                f"`/rolepanel add {panel.short_id}` のように専用IDで操作できます。",
+            ),
+            mention_author=False,
+        )
+
+    async def _show_role_picker(
+        self,
+        ctx: commands.Context,
+        *,
+        title: str,
+        description: str,
+        mode: str,
+        channel: discord.TextChannel,
+    ) -> None:
+        """ロールを省略した `create` で、実行した人だけに見えるロール選択メニューを出す。"""
+        if ctx.interaction is None:
+            await ctx.reply(
+                embed=error_embed(
+                    "ロールを指定してください",
+                    "ロールの選択メニューはスラッシュコマンド（`/rolepanel create`）で使えます。\n"
+                    "`.!rolepanel create タイトル @ロール` のように、ロールをメンションで指定することもできます。",
+                ),
+                mention_author=False,
+            )
+            return
+        view = self._build_create_view(
+            guild=ctx.guild,
+            channel=channel,
+            title=title,
+            description=description,
+            mode=mode,
+            owner_id=ctx.author.id,
+        )
+        embed = info_embed(
+            f"ロールを選択 — {title}", "このパネルに出すロールを選んでから「このロールで作成」を押してください。"
+        )
+        embed.add_field(name="選択モード", value="1 つだけ" if mode == "single" else "複数可", inline=False)
+        embed.add_field(name="投稿先", value=channel.mention, inline=False)
+        embed.set_footer(text="このメニューは実行した人だけに見えます。")
+        await ctx.interaction.response.send_message(embed=embed, view=view, ephemeral=True)
+
+    def _build_create_view(
+        self,
+        *,
+        guild: discord.Guild,
+        channel: discord.TextChannel,
+        title: str,
+        description: str,
+        mode: str,
+        owner_id: int,
+    ) -> discord.ui.View:
+        """`create` のロール選択メニューを組み立てる（永続化しない・実行者だけが操作できる）。"""
+        state: dict[str, list[int]] = {"role_ids": []}
+        view = discord.ui.View(timeout=EPHEMERAL_UI_TIMEOUT)
+
+        async def ensure_owner(interaction: discord.Interaction) -> bool:
+            if interaction.user.id != owner_id:
+                await interaction.response.send_message(
+                    embed=error_embed("操作できません", "このメニューは実行した人だけが使えます。"),
+                    ephemeral=True,
+                )
+                return False
+            return True
+
+        select = discord.ui.RoleSelect(
+            placeholder="パネルに出すロールを選択（最大 25 個）",
+            min_values=1,
+            max_values=rolepanel_service.MAX_ROLES,
+            row=0,
+        )
+
+        async def on_select(interaction: discord.Interaction) -> None:
+            if not await ensure_owner(interaction):
+                return
+            values = interaction.data.get("values") if interaction.data else None
+            state["role_ids"] = [int(value) for value in values or [] if str(value).isdigit()]
+            # 選んだだけでは何も作らない（「このロールで作成」で確定する）。
+            await interaction.response.defer()
+
+        select.callback = on_select
+        view.add_item(select)
+
+        confirm = discord.ui.Button(label="このロールで作成", style=discord.ButtonStyle.primary, emoji="✅", row=1)
+
+        async def on_confirm(interaction: discord.Interaction) -> None:
+            if not await ensure_owner(interaction):
+                return
+            role_ids = list(state["role_ids"])
+            if not role_ids:
+                await interaction.response.send_message(
+                    embed=error_embed(
+                        "ロールを選んでください",
+                        "選択メニューから 1 つ以上選んでから「このロールで作成」を押してください。",
+                    ),
+                    ephemeral=True,
+                )
+                return
+            # セレクトを表示したあとにロールの権限・設定が変わり得るため、確定時に最新状態で再検証する。
+            settings = await get_settings(self.bot.db, guild.id)
+            problems = role_picker_problems(guild, role_ids, actor=interaction.user, settings=settings)
+            if problems:
+                await interaction.response.send_message(
+                    embed=error_embed(
+                        "作成できません",
+                        "選んだロールのいずれかが、選択したあとに条件を外れました。\n"
+                        + _clip("\n".join(problems), 1000),
+                    ),
+                    ephemeral=True,
+                )
+                return
+            await interaction.response.defer(ephemeral=True)
+            panel, problem = await self._publish_panel(
+                guild,
+                channel,
+                title=title,
+                description=description,
+                mode=mode,
+                role_ids=role_ids,
+            )
+            if panel is None:
+                await _respond_ephemeral(
+                    interaction, error_embed("作成できません", problem or "パネルを作成できませんでした。")
+                )
+                return
+            await _respond_ephemeral(
+                interaction,
+                success_embed(
+                    "ロールパネルを作成しました",
+                    f"{channel.mention} に投稿しました（パネルID: `{panel.short_id}` / メッセージ ID: `{panel.message_id}`）。",
+                ),
+            )
+
+        confirm.callback = on_confirm
+        view.add_item(confirm)
+        return view
+
+    async def _publish_panel(
+        self,
+        guild: discord.Guild,
+        channel: discord.TextChannel,
+        *,
+        title: str,
+        description: str,
+        mode: str,
+        role_ids: list[int],
+    ) -> tuple[rolepanel_service.RolePanel | None, str | None]:
+        """パネルをチャンネルに投稿し、DB に登録して永続 View を付ける。
+
+        戻り値は `(パネル, 失敗理由)`。途中で失敗したら投稿したメッセージは残さない。
+        """
+        roles = [role for role_id in role_ids if (role := guild.get_role(role_id)) is not None]
+        embed = info_embed(title, description or "下のメニューからロールを選んでください。")
+        field(embed, "選べるロール", "\n".join(f"• {role.mention}" for role in roles) or "なし", inline=False)
+        field(embed, "選択モード", "1 つだけ選べます" if mode == "single" else "複数選べます", inline=False)
+        try:
+            message = await channel.send(embed=embed, allowed_mentions=discord.AllowedMentions.none())
+        except discord.HTTPException:
+            logger.exception("ロールパネルの投稿に失敗しました channel=%s", channel.id)
+            return None, "パネルを投稿できませんでした（Bot の権限を確認してください）。"
 
         try:
             panel = await rolepanel_service.create_panel(
                 self.bot.db,
                 message_id=message.id,
                 guild_id=guild.id,
-                channel_id=target.id,
+                channel_id=channel.id,
                 title=title,
-                description=description or "",
+                description=description,
                 mode=mode,
-                role_ids=[role.id for role in resolved],
+                role_ids=role_ids,
             )
+        except ValueError as error:
+            # 予約ロールとの重なりなど、設定そのものの問題はそのまま伝える。
+            with contextlib.suppress(discord.HTTPException):
+                await message.delete()
+            return None, str(error)
         except Exception:
             # 登録できなかったパネルを残さない（ボタンを押しても «パネルが見つかりません» になるため）。
             logger.exception("ロールパネルの登録に失敗しました: %s", message.id)
             with contextlib.suppress(discord.HTTPException):
                 await message.delete()
-            await ctx.reply(
-                embed=error_embed("作成できません", "パネルの登録に失敗しました。もう一度お試しください。"),
-                mention_author=False,
-            )
-            return
+            return None, "パネルの登録に失敗しました。もう一度お試しください。"
+
         try:
             await message.edit(embed=panel_embed(panel, guild), view=RolePanelView(panel, guild))
         except discord.HTTPException:
@@ -478,84 +813,126 @@ class RolePanel(commands.Cog):
             logger.warning("ロールパネルの表示更新に失敗しました: %s", message.id)
             with contextlib.suppress(discord.HTTPException):
                 await message.delete()
-            await rolepanel_service.delete_panel(self.bot.db, message.id)
+            with contextlib.suppress(Exception):
+                await rolepanel_service.delete_panel(self.bot.db, message.id, guild_id=guild.id)
+            return None, "パネルの表示に失敗しました。もう一度お試しください。"
+        return panel, None
+
+    # ------------------------------------------------------------------ #
+    # ロールの追加・削除
+    # ------------------------------------------------------------------ #
+    @rolepanel.command(name="add", description="既存のロールパネルに対象ロールを追加します。")
+    @app_commands.describe(
+        panel_id="パネルID（Embed 左下の専用ID。候補から選べます）",
+        role="追加するロール",
+        roles="さらに追加するロール（メンション・ID・名前をカンマ区切り・任意）",
+    )
+    @app_commands.autocomplete(panel_id=panel_autocomplete)
+    @commands.has_guild_permissions(manage_roles=True)
+    @commands.bot_has_guild_permissions(manage_roles=True)
+    async def add(
+        self,
+        ctx: commands.Context,
+        panel_id: str,
+        role: discord.Role,
+        roles: str | None = None,
+    ) -> None:
+        guild = ctx.guild
+        assert guild is not None
+        resolved, missing = parse_role_ids(roles, guild) if roles else ([], [])
+        if missing:
             await ctx.reply(
-                embed=error_embed("作成できません", "パネルの表示に失敗しました。もう一度お試しください。"),
+                embed=error_embed("ロールが見つかりません", f"確認してください: {', '.join(missing)}"),
                 mention_author=False,
             )
             return
-        await ctx.reply(
-            embed=success_embed(
-                "ロールパネルを作成しました",
-                f"{target.mention} に投稿しました（メッセージ ID: `{message.id}`）。",
-            ),
-            mention_author=False,
-        )
-
-    @rolepanel.command(name="add", description="既存のロールパネルに対象ロールを追加します。")
-    @app_commands.describe(message_id="パネルのメッセージ ID", roles="追加するロール（メンション・ID・名前）")
-    @commands.has_guild_permissions(manage_roles=True)
-    @commands.bot_has_guild_permissions(manage_roles=True)
-    async def add(self, ctx: commands.Context, message_id: str, roles: str) -> None:
-        await self._change_roles(ctx, message_id, roles, adding=True)
+        await self._change_roles(ctx, panel_id, [role, *resolved], adding=True)
 
     @rolepanel.command(name="remove", description="ロールパネルから対象ロールを外します。")
-    @app_commands.describe(message_id="パネルのメッセージ ID", roles="外すロール（メンション・ID・名前）")
+    @app_commands.describe(
+        panel_id="パネルID（Embed 左下の専用ID。候補から選べます）",
+        role="外すロール",
+        roles="さらに外すロール（メンション・ID・名前をカンマ区切り・任意）",
+    )
+    @app_commands.autocomplete(panel_id=panel_autocomplete)
     @commands.has_guild_permissions(manage_roles=True)
     @commands.bot_has_guild_permissions(manage_roles=True)
-    async def remove(self, ctx: commands.Context, message_id: str, roles: str) -> None:
-        await self._change_roles(ctx, message_id, roles, adding=False)
+    async def remove(
+        self,
+        ctx: commands.Context,
+        panel_id: str,
+        role: discord.Role,
+        roles: str | None = None,
+    ) -> None:
+        guild = ctx.guild
+        assert guild is not None
+        resolved, missing = parse_role_ids(roles, guild) if roles else ([], [])
+        if missing:
+            await ctx.reply(
+                embed=error_embed("ロールが見つかりません", f"確認してください: {', '.join(missing)}"),
+                mention_author=False,
+            )
+            return
+        await self._change_roles(ctx, panel_id, [role, *resolved], adding=False)
 
-    async def _change_roles(self, ctx: commands.Context, message_id: str, roles: str, *, adding: bool) -> None:
+    async def _change_roles(
+        self,
+        ctx: commands.Context,
+        panel_id: str,
+        roles: list[discord.Role],
+        *,
+        adding: bool,
+    ) -> None:
         guild = ctx.guild
         assert guild is not None
         try:
-            panel_id = parse_message_id(message_id)
+            panel = await rolepanel_service.resolve_panel(self.bot.db, guild.id, panel_id)
         except ValueError as error:
-            await ctx.reply(embed=error_embed("メッセージ ID が正しくありません", str(error)), mention_author=False)
+            await ctx.reply(embed=error_embed("パネルIDが正しくありません", str(error)), mention_author=False)
             return
-        resolved, missing = parse_role_ids(roles, guild)
-        if missing or not resolved:
+        if panel is None:
             await ctx.reply(
-                embed=error_embed("ロールが見つかりません", f"確認してください: {', '.join(missing) or roles}"),
+                embed=error_embed(
+                    "パネルが見つかりません",
+                    f"`{panel_id}` のパネルはこのサーバーに登録されていません。`/rolepanel list` で専用IDを確認してください。",
+                ),
                 mention_author=False,
             )
             return
         if adding:
-            blocked = [
-                f"{role.name}: {reason}"
-                for role in resolved
-                if (reason := role_assign_problem(guild, role, actor=ctx.author, allow_dangerous=False))
-            ]
-            if blocked:
+            settings = await get_settings(self.bot.db, guild.id)
+            problems = role_setup_problems(guild, roles, actor=ctx.author, settings=settings)
+            if problems:
                 await ctx.reply(
-                    embed=error_embed("追加できません", _clip("\n".join(blocked), 1000)), mention_author=False
+                    embed=error_embed("追加できません", _clip("\n".join(problems), 1000)), mention_author=False
                 )
                 return
         try:
-            panel = (
+            updated = (
                 await rolepanel_service.add_roles(
-                    self.bot.db, panel_id, [role.id for role in resolved], guild_id=guild.id
+                    self.bot.db, panel.message_id, [role.id for role in roles], guild_id=guild.id
                 )
                 if adding
                 else await rolepanel_service.remove_roles(
-                    self.bot.db, panel_id, [role.id for role in resolved], guild_id=guild.id
+                    self.bot.db, panel.message_id, [role.id for role in roles], guild_id=guild.id
                 )
             )
         except ValueError as error:
             await ctx.reply(embed=error_embed("変更できません", str(error)), mention_author=False)
             return
-        if panel is None:
+        if updated is None:
             await ctx.reply(
-                embed=error_embed("パネルが見つかりません", f"`{panel_id}` のパネルは登録されていません。"),
+                embed=error_embed(
+                    "パネルが見つかりません", "削除された可能性があります。`/rolepanel list` を確認してください。"
+                ),
                 mention_author=False,
             )
             return
-        await self._refresh_message(guild, panel)
-        await ctx.reply(
-            embed=success_embed("ロールパネルを更新しました", f"対象ロール: {len(panel.role_ids)} 個"),
-            mention_author=False,
-        )
+        refreshed = await self._refresh_message(guild, updated)
+        description = f"パネルID: `{updated.short_id}` / 対象ロール: {len(updated.role_ids)} 個"
+        if not refreshed:
+            description += "\n⚠️ 元のメッセージを更新できませんでした。`/rolepanel repost` で投稿し直してください。"
+        await ctx.reply(embed=success_embed("ロールパネルを更新しました", description), mention_author=False)
 
     @rolepanel.command(name="list", description="このサーバーのロールパネル一覧を表示します。")
     @commands.has_guild_permissions(manage_roles=True)
@@ -569,8 +946,9 @@ class RolePanel(commands.Cog):
         for panel in panels[:10]:
             channel = guild.get_channel(panel.channel_id)
             embed.add_field(
-                name=_clip(panel.title, 100),
+                name=_clip(f"#{panel.short_id} {panel.title}", 100),
                 value=(
+                    f"パネルID: `{panel.short_id}`\n"
                     f"メッセージ ID: `{panel.message_id}`\n"
                     f"チャンネル: {channel.mention if channel else '`不明`'}\n"
                     f"ロール数: {len(panel.role_ids)} / モード: `{panel.mode}`"
@@ -579,15 +957,438 @@ class RolePanel(commands.Cog):
             )
         await personal_reply(ctx, embed=embed)
 
-    async def _refresh_message(self, guild: discord.Guild, panel: rolepanel_service.RolePanel) -> None:
+    # ------------------------------------------------------------------ #
+    # 再生成・削除・編集
+    # ------------------------------------------------------------------ #
+    @rolepanel.command(name="repost", description="ロールパネルを同じ設定・同じ専用IDのまま投稿し直します。")
+    @app_commands.describe(
+        panel_id="パネルID（Embed 左下の専用ID。候補から選べます）",
+        channel="投稿先のチャンネル（省略すると元のチャンネル）",
+    )
+    @app_commands.autocomplete(panel_id=panel_autocomplete)
+    @commands.has_guild_permissions(manage_roles=True)
+    @commands.bot_has_guild_permissions(manage_roles=True)
+    async def repost(self, ctx: commands.Context, panel_id: str, channel: discord.TextChannel | None = None) -> None:
+        guild = ctx.guild
+        assert guild is not None
+        try:
+            panel = await rolepanel_service.resolve_panel(self.bot.db, guild.id, panel_id)
+        except ValueError as error:
+            await ctx.reply(embed=error_embed("パネルIDが正しくありません", str(error)), mention_author=False)
+            return
+        if panel is None:
+            await ctx.reply(
+                embed=error_embed(
+                    "パネルが見つかりません",
+                    f"`{panel_id}` のパネルはこのサーバーに登録されていません。`/rolepanel list` で専用IDを確認してください。",
+                ),
+                mention_author=False,
+            )
+            return
+
+        target = channel or guild.get_channel(panel.channel_id) or ctx.channel
+        if not isinstance(target, discord.TextChannel):
+            await ctx.reply(
+                embed=error_embed("投稿できません", "テキストチャンネルを指定してください。"), mention_author=False
+            )
+            return
+        if problem := channel_usable_problem(target, ctx.author):
+            await ctx.reply(embed=error_embed("投稿できません", problem), mention_author=False)
+            return
+        if problem := channel_usable_problem(target, guild.me):
+            await ctx.reply(
+                embed=error_embed("投稿できません", f"Bot がこのチャンネルに投稿できません。\n{problem}"),
+                mention_author=False,
+            )
+            return
+
+        await ctx.defer()
+        try:
+            message = await target.send(
+                embed=panel_embed(panel, guild), allowed_mentions=discord.AllowedMentions.none()
+            )
+        except discord.HTTPException:
+            logger.exception("ロールパネルの再投稿に失敗しました channel=%s", target.id)
+            await ctx.reply(
+                embed=error_embed("投稿できません", "パネルを投稿できませんでした（Bot の権限を確認してください）。"),
+                mention_author=False,
+            )
+            return
+
+        try:
+            updated = await rolepanel_service.move_panel(
+                self.bot.db,
+                panel.message_id,
+                guild_id=guild.id,
+                new_message_id=message.id,
+                new_channel_id=target.id,
+            )
+        except Exception:
+            logger.exception("ロールパネルの再投稿を登録できませんでした: %s", message.id)
+            with contextlib.suppress(discord.HTTPException):
+                await message.delete()
+            await ctx.reply(
+                embed=error_embed("投稿できません", "パネルの登録に失敗しました。もう一度お試しください。"),
+                mention_author=False,
+            )
+            return
+        if updated is None:
+            with contextlib.suppress(discord.HTTPException):
+                await message.delete()
+            await ctx.reply(
+                embed=error_embed(
+                    "パネルが見つかりません", "削除された可能性があります。`/rolepanel list` を確認してください。"
+                ),
+                mention_author=False,
+            )
+            return
+
+        try:
+            await message.edit(embed=panel_embed(updated, guild), view=RolePanelView(updated, guild))
+        except discord.HTTPException:
+            # 表示の更新に失敗したら、登録を元のメッセージへ戻して新しい投稿は消す。
+            logger.warning("ロールパネルの再投稿を表示できませんでした: %s", message.id)
+            with contextlib.suppress(discord.HTTPException):
+                await message.delete()
+            with contextlib.suppress(Exception):
+                await rolepanel_service.move_panel(
+                    self.bot.db,
+                    updated.message_id,
+                    guild_id=guild.id,
+                    new_message_id=panel.message_id,
+                    new_channel_id=panel.channel_id,
+                )
+            await ctx.reply(
+                embed=error_embed("投稿できません", "パネルの表示に失敗しました。もう一度お試しください。"),
+                mention_author=False,
+            )
+            return
+
+        # 旧メッセージが残っていれば消す（残っていなくても成功扱い）。
+        old_channel = guild.get_channel(panel.channel_id)
+        if isinstance(old_channel, discord.TextChannel) and panel.message_id != message.id:
+            with contextlib.suppress(discord.HTTPException):
+                await old_channel.get_partial_message(panel.message_id).delete()
+
+        await ctx.reply(
+            embed=success_embed(
+                "ロールパネルを投稿し直しました",
+                f"{target.mention} に投稿しました（パネルID: `{updated.short_id}` / メッセージ ID: `{updated.message_id}`）。",
+            ),
+            mention_author=False,
+        )
+
+    @rolepanel.command(name="delete", description="ロールパネルを削除します（確認ボタン付き）。")
+    @app_commands.describe(panel_id="パネルID（Embed 左下の専用ID。候補から選べます）")
+    @app_commands.autocomplete(panel_id=panel_autocomplete)
+    @commands.has_guild_permissions(manage_roles=True)
+    @commands.bot_has_guild_permissions(manage_roles=True)
+    async def delete_panel(self, ctx: commands.Context, panel_id: str) -> None:
+        guild = ctx.guild
+        assert guild is not None
+        try:
+            panel = await rolepanel_service.resolve_panel(self.bot.db, guild.id, panel_id)
+        except ValueError as error:
+            await ctx.reply(embed=error_embed("パネルIDが正しくありません", str(error)), mention_author=False)
+            return
+        if panel is None:
+            await ctx.reply(
+                embed=error_embed(
+                    "パネルが見つかりません",
+                    f"`{panel_id}` のパネルはこのサーバーに登録されていません。`/rolepanel list` で専用IDを確認してください。",
+                ),
+                mention_author=False,
+            )
+            return
+        view = self._build_delete_view(guild=guild, panel=panel, owner_id=ctx.author.id)
+        channel = guild.get_channel(panel.channel_id)
+        embed = warning_embed(
+            "このロールパネルを削除しますか？",
+            "削除するとパネルのメッセージも消え、元に戻せません。",
+        )
+        embed.add_field(name="パネルID", value=f"`{panel.short_id}`", inline=True)
+        embed.add_field(name="タイトル", value=_clip(panel.title, 256), inline=True)
+        embed.add_field(name="チャンネル", value=channel.mention if channel else "`不明`", inline=True)
+        embed.add_field(name="対象ロール", value=f"{len(panel.role_ids)} 個", inline=True)
+        embed.set_footer(text="この確認メニューは実行した人だけが操作できます。")
+        if ctx.interaction is not None:
+            await ctx.interaction.response.send_message(embed=embed, view=view, ephemeral=True)
+        else:
+            await ctx.reply(embed=embed, view=view, mention_author=False)
+
+    def _build_delete_view(
+        self,
+        *,
+        guild: discord.Guild,
+        panel: rolepanel_service.RolePanel,
+        owner_id: int,
+    ) -> discord.ui.View:
+        """削除の確認メニューを組み立てる（実行者だけが押せる・永続化しない）。"""
+        view = discord.ui.View(timeout=EPHEMERAL_UI_TIMEOUT)
+
+        async def ensure_owner(interaction: discord.Interaction) -> bool:
+            if interaction.user.id != owner_id:
+                await interaction.response.send_message(
+                    embed=error_embed("操作できません", "この確認メニューは実行した人だけが使えます。"),
+                    ephemeral=True,
+                )
+                return False
+            return True
+
+        confirm = discord.ui.Button(label="削除する", style=discord.ButtonStyle.danger, emoji="🗑️", row=0)
+
+        async def on_confirm(interaction: discord.Interaction) -> None:
+            if not await ensure_owner(interaction):
+                return
+            await interaction.response.defer(ephemeral=True)
+            deleted = await rolepanel_service.delete_panel(self.bot.db, panel.message_id, guild_id=guild.id)
+            message_deleted = False
+            channel = guild.get_channel(panel.channel_id)
+            if isinstance(channel, discord.TextChannel):
+                try:
+                    await channel.get_partial_message(panel.message_id).delete()
+                    message_deleted = True
+                except discord.HTTPException:
+                    logger.warning("ロールパネルのメッセージを削除できませんでした: %s", panel.message_id)
+            if not deleted:
+                await _respond_ephemeral(
+                    interaction,
+                    error_embed(
+                        "削除できません", "パネルが既に削除されています。`/rolepanel list` を確認してください。"
+                    ),
+                )
+                return
+            description = f"パネルID `{panel.short_id}`（{_clip(panel.title, 100)}）を削除しました。"
+            if not message_deleted:
+                description += "\n⚠️ 元のメッセージは削除できませんでした（権限を確認してください）。"
+            await _respond_ephemeral(interaction, success_embed("ロールパネルを削除しました", description))
+
+        confirm.callback = on_confirm
+        view.add_item(confirm)
+
+        cancel = discord.ui.Button(label="キャンセル", style=discord.ButtonStyle.secondary, row=0)
+
+        async def on_cancel(interaction: discord.Interaction) -> None:
+            if not await ensure_owner(interaction):
+                return
+            await _respond_ephemeral(interaction, info_embed("キャンセルしました", "パネルは削除していません。"))
+
+        cancel.callback = on_cancel
+        view.add_item(cancel)
+        return view
+
+    @rolepanel.command(name="edit", description="パネルのタイトル・説明文・選択モード・対象ロールを編集します。")
+    @app_commands.describe(panel_id="パネルID（Embed 左下の専用ID。候補から選べます）")
+    @app_commands.autocomplete(panel_id=panel_autocomplete)
+    @commands.has_guild_permissions(manage_roles=True)
+    @commands.bot_has_guild_permissions(manage_roles=True)
+    async def edit(self, ctx: commands.Context, panel_id: str) -> None:
+        guild = ctx.guild
+        assert guild is not None
+        try:
+            panel = await rolepanel_service.resolve_panel(self.bot.db, guild.id, panel_id)
+        except ValueError as error:
+            await ctx.reply(embed=error_embed("パネルIDが正しくありません", str(error)), mention_author=False)
+            return
+        if panel is None:
+            await ctx.reply(
+                embed=error_embed(
+                    "パネルが見つかりません",
+                    f"`{panel_id}` のパネルはこのサーバーに登録されていません。`/rolepanel list` で専用IDを確認してください。",
+                ),
+                mention_author=False,
+            )
+            return
+        view = self._build_edit_view(guild=guild, panel=panel, owner_id=ctx.author.id)
+        if ctx.interaction is not None:
+            await ctx.interaction.response.send_message(embed=edit_embed(panel, guild), view=view, ephemeral=True)
+        else:
+            await ctx.reply(embed=edit_embed(panel, guild), view=view, mention_author=False)
+
+    def _build_edit_view(
+        self,
+        *,
+        guild: discord.Guild,
+        panel: rolepanel_service.RolePanel,
+        owner_id: int,
+    ) -> discord.ui.View:
+        """/rolepanel edit の操作メニューを組み立てる（実行者だけ・永続化しない）。"""
+        state: dict[str, rolepanel_service.RolePanel] = {"panel": panel}
+
+        async def ensure_owner(interaction: discord.Interaction) -> bool:
+            if interaction.user.id != owner_id:
+                await interaction.response.send_message(
+                    embed=error_embed("操作できません", "このメニューは実行した人だけが使えます。"),
+                    ephemeral=True,
+                )
+                return False
+            return True
+
+        async def save(
+            interaction: discord.Interaction,
+            *,
+            title: str | None = None,
+            description: str | None = None,
+            mode: str | None = None,
+            role_ids: list[int] | None = None,
+        ) -> None:
+            current = state["panel"]
+            fresh = await rolepanel_service.get_panel(self.bot.db, current.message_id)
+            if fresh is None:
+                await _respond_ephemeral(
+                    interaction,
+                    error_embed(
+                        "パネルが見つかりません", "削除された可能性があります。`/rolepanel list` を確認してください。"
+                    ),
+                )
+                return
+            target_ids = list(fresh.role_ids) if role_ids is None else list(role_ids)
+            # 確定時（モード変更・ロール入れ替え・タイトル変更のすべて）に全ロールを最新状態で検証する。
+            settings = await get_settings(self.bot.db, guild.id)
+            problems = role_picker_problems(guild, target_ids, actor=interaction.user, settings=settings)
+            if problems:
+                await _respond_ephemeral(
+                    interaction,
+                    error_embed(
+                        "保存できません",
+                        "対象ロールのいずれかが条件を外れています（先にロールを入れ替えてください）。\n"
+                        + _clip("\n".join(problems), 1000),
+                    ),
+                    view=build_view(fresh),
+                )
+                return
+            try:
+                updated = await rolepanel_service.update_panel(
+                    self.bot.db,
+                    fresh.message_id,
+                    guild_id=guild.id,
+                    title=title,
+                    description=description,
+                    mode=mode,
+                    role_ids=target_ids,
+                )
+            except ValueError as error:
+                await _respond_ephemeral(interaction, error_embed("保存できません", str(error)), view=build_view(fresh))
+                return
+            if updated is None:
+                await _respond_ephemeral(
+                    interaction, error_embed("パネルが見つかりません", "削除された可能性があります。")
+                )
+                return
+            state["panel"] = updated
+            embed = edit_embed(updated, guild)
+            if not await self._refresh_message(guild, updated):
+                field(
+                    embed,
+                    "⚠️ 元のメッセージを更新できませんでした",
+                    "`/rolepanel repost` で投稿し直してください。",
+                    inline=False,
+                )
+            await _respond_ephemeral(interaction, embed, view=build_view(updated))
+
+        def build_view(current: rolepanel_service.RolePanel) -> discord.ui.View:
+            view = discord.ui.View(timeout=EPHEMERAL_UI_TIMEOUT)
+
+            select = discord.ui.RoleSelect(
+                placeholder="対象ロールを入れ替え（選んだロールに置き換えます）",
+                min_values=1,
+                max_values=rolepanel_service.MAX_ROLES,
+                row=0,
+            )
+
+            async def on_select(interaction: discord.Interaction) -> None:
+                if not await ensure_owner(interaction):
+                    return
+                values = interaction.data.get("values") if interaction.data else None
+                role_ids = [int(value) for value in values or [] if str(value).isdigit()]
+                if not role_ids:
+                    await interaction.response.send_message(
+                        embed=error_embed("ロールを選んでください", "入れ替えるロールを 1 つ以上選んでください。"),
+                        ephemeral=True,
+                    )
+                    return
+                await save(interaction, role_ids=role_ids)
+
+            select.callback = on_select
+            view.add_item(select)
+
+            text = discord.ui.Button(label="タイトル・説明を編集", style=discord.ButtonStyle.primary, emoji="📝", row=1)
+
+            async def on_text(interaction: discord.Interaction) -> None:
+                if not await ensure_owner(interaction):
+                    return
+                await interaction.response.send_modal(PanelTextModal(guild, state["panel"], save=save))
+
+            text.callback = on_text
+            view.add_item(text)
+
+            single = discord.ui.Button(
+                label="1 つだけ選べる",
+                style=discord.ButtonStyle.success if current.mode == "single" else discord.ButtonStyle.secondary,
+                row=1,
+            )
+
+            async def on_single(interaction: discord.Interaction) -> None:
+                if not await ensure_owner(interaction):
+                    return
+                if current.mode == "single":
+                    await interaction.response.send_message(
+                        embed=info_embed("すでに single です", "このパネルは 1 つだけ選べる設定です。"),
+                        ephemeral=True,
+                    )
+                    return
+                await save(interaction, mode="single")
+
+            single.callback = on_single
+            view.add_item(single)
+
+            multi = discord.ui.Button(
+                label="複数選べる",
+                style=discord.ButtonStyle.success if current.mode == "multi" else discord.ButtonStyle.secondary,
+                row=1,
+            )
+
+            async def on_multi(interaction: discord.Interaction) -> None:
+                if not await ensure_owner(interaction):
+                    return
+                if current.mode == "multi":
+                    await interaction.response.send_message(
+                        embed=info_embed("すでに multi です", "このパネルは複数選べる設定です。"),
+                        ephemeral=True,
+                    )
+                    return
+                await save(interaction, mode="multi")
+
+            multi.callback = on_multi
+            view.add_item(multi)
+
+            close = discord.ui.Button(label="閉じる", style=discord.ButtonStyle.secondary, row=2)
+
+            async def on_close(interaction: discord.Interaction) -> None:
+                if not await ensure_owner(interaction):
+                    return
+                await _respond_ephemeral(
+                    interaction, info_embed("編集メニューを閉じました", "パネルはそのまま使えます。")
+                )
+
+            close.callback = on_close
+            view.add_item(close)
+            return view
+
+        return build_view(panel)
+
+    async def _refresh_message(self, guild: discord.Guild, panel: rolepanel_service.RolePanel) -> bool:
+        """パネルのメッセージ（Embed と View）を今の設定で更新する。成功したかを返す。"""
         channel = guild.get_channel(panel.channel_id)
         if not isinstance(channel, discord.TextChannel):
-            return
+            return False
         try:
             message = channel.get_partial_message(panel.message_id)
             await message.edit(embed=panel_embed(panel, guild), view=RolePanelView(panel, guild))
         except discord.HTTPException:
             logger.warning("ロールパネルのメッセージ更新に失敗しました: %s", panel.message_id)
+            return False
+        return True
 
 
 async def setup(bot: DiscordBot) -> None:

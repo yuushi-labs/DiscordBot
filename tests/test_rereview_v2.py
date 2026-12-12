@@ -501,8 +501,8 @@ async def test_panel_does_not_grant_admin_role(bot, db):
     """パネル作成後に管理者ロールへ指定されたロールは、押されても配らない。"""
     await guild_settings.update_settings(db, 1, admin_role_ids=[50])
     await db.write(
-        "INSERT INTO rolepanel_panels (message_id, guild_id, channel_id, title, description, mode,"
-        " role_ids, created_at) VALUES (9001, 1, 2, 'パネル', '', 'single', '[50]', 'now')"
+        "INSERT INTO rolepanel_panels (message_id, guild_id, channel_id, short_id, title, description, mode,"
+        " role_ids, created_at) VALUES (9001, 1, 2, 1, 'パネル', '', 'single', '[50]', 'now')"
     )
     role = _discord_role(id=50, position=10)
     guild = _guild(role=role)

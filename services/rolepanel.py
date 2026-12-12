@@ -1,7 +1,8 @@
 """ロールパネル（ボタン／セレクトでロールを付け外しできるパネル）の設定を扱う。
 
 パネルの見た目と操作は `cogs/rolepanel.py`、ロールの付け外しは Discord API 側の責務。
-ここでは「どのメッセージに・どのロールを・単一/複数どちらで出すか」を SQLite に保存する。
+ここでは「どのメッセージに・どのロールを・単一/複数どちらで出すか」と、パネルごとの
+専用短縮 ID（ギルド内で一意）を SQLite に保存する。
 """
 
 from __future__ import annotations
@@ -17,6 +18,10 @@ MODES: tuple[str, ...] = ("single", "multi")
 MAX_ROLES = 25
 MAX_TITLE = 256
 MAX_DESCRIPTION = 2000
+# 専用 ID は 6 桁まで（スラッシュのオートコンプリートで入力しやすい長さに留める）。
+MAX_SHORT_ID = 999_999
+# メッセージ ID（スノーフレーク）と専用 ID を桁数で見分ける境界。
+MESSAGE_ID_MIN_DIGITS = 17
 
 
 # パネルごとの読み取り→更新を直列化する。
@@ -30,6 +35,8 @@ class RolePanel:
     mode: str = "multi"
     role_ids: list[int] = field(default_factory=list)
     created_at: str = ""
+    # ギルド内で一意な短縮 ID（Embed 左下に表示し、コマンドの `panel_id` に使う）。
+    short_id: int = 0
 
     @property
     def multiple(self) -> bool:
@@ -64,7 +71,31 @@ def _row(row) -> RolePanel:
         mode=str(row["mode"]),
         role_ids=_parse_ids(row["role_ids"]),
         created_at=str(row["created_at"]),
+        short_id=int(row["short_id"]),
     )
+
+
+def parse_panel_ref(value: object) -> str:
+    """`panel_id` 引数を検証する（数字のみ・1〜20 桁）。
+
+    専用 ID（例: `3`）と従来のメッセージ ID（17〜20 桁）の両方を受け付ける。
+    不正な値は日本語の `ValueError` にする（コマンド側で Embed にして返す）。
+    """
+    text = str(value or "").strip().lstrip("#").strip()
+    if not text.isdigit() or not 1 <= len(text) <= 20:
+        raise ValueError("パネルIDは Embed 左下の専用ID（例: 3）か、メッセージ ID（数字）で指定してください。")
+    return text
+
+
+def _looks_like_message_id(text: str) -> bool:
+    return len(text) >= MESSAGE_ID_MIN_DIGITS
+
+
+def _short_id_value(text: str) -> int | None:
+    if not text.isdigit() or len(text) > len(str(MAX_SHORT_ID)):
+        return None
+    value = int(text)
+    return value if 1 <= value <= MAX_SHORT_ID else None
 
 
 def validate_mode(mode: str) -> str:
@@ -104,6 +135,17 @@ def normalize_role_ids(role_ids: list[int]) -> list[int]:
     return unique
 
 
+async def _next_short_id(conn, guild_id: int) -> int:
+    """そのギルドで次の専用 ID を採番する（`transaction()` の中から呼ぶ）。"""
+    cursor = await conn.execute(
+        "SELECT COALESCE(MAX(short_id), 0) + 1 AS next_id FROM rolepanel_panels WHERE guild_id = ?",
+        (int(guild_id),),
+    )
+    row = await cursor.fetchone()
+    await cursor.close()
+    return int(row["next_id"]) if row else 1
+
+
 async def create_panel(
     db: Database,
     *,
@@ -130,14 +172,20 @@ async def create_panel(
         # 検査と保存の間に settings 側の保存が割り込まないよう、同じトランザクションで行う。
         if problem := await role_conflicts.conflict_problem(db, panel.guild_id, "panel_role_ids", panel.role_ids):
             raise ValueError(problem)
+        # 同じメッセージ ID の再登録（upsert）では既存の専用 ID を保つ。
+        cursor = await conn.execute("SELECT short_id FROM rolepanel_panels WHERE message_id = ?", (panel.message_id,))
+        existing = await cursor.fetchone()
+        await cursor.close()
+        panel.short_id = int(existing["short_id"]) if existing else await _next_short_id(conn, panel.guild_id)
         await conn.execute(
             """
             INSERT INTO rolepanel_panels
-                (message_id, guild_id, channel_id, title, description, mode, role_ids, created_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                (message_id, guild_id, channel_id, short_id, title, description, mode, role_ids, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(message_id) DO UPDATE SET
                 guild_id = excluded.guild_id,
                 channel_id = excluded.channel_id,
+                short_id = excluded.short_id,
                 title = excluded.title,
                 description = excluded.description,
                 mode = excluded.mode,
@@ -147,6 +195,7 @@ async def create_panel(
                 panel.message_id,
                 panel.guild_id,
                 panel.channel_id,
+                panel.short_id,
                 panel.title,
                 panel.description,
                 panel.mode,
@@ -174,6 +223,42 @@ async def get_panel(db: Database, message_id: int) -> RolePanel | None:
     row = await cursor.fetchone()
     await cursor.close()
     return _row(row) if row else None
+
+
+async def get_panel_by_short_id(db: Database, guild_id: int, short_id: int) -> RolePanel | None:
+    """専用 ID からパネルを引く。検索は必ず `(guild_id, short_id)` の複合条件で行う。"""
+    value = int(short_id)
+    if value <= 0:
+        return None
+    cursor = await db.conn.execute(
+        "SELECT * FROM rolepanel_panels WHERE guild_id = ? AND short_id = ?",
+        (int(guild_id), value),
+    )
+    row = await cursor.fetchone()
+    await cursor.close()
+    return _row(row) if row else None
+
+
+async def resolve_panel(db: Database, guild_id: int, value: object) -> RolePanel | None:
+    """`panel_id` 引数をパネルに解決する（専用 ID 優先・従来のメッセージ ID も可）。
+
+    どちらも `guild_id` を必ず照合するため、別ギルドのパネルは取得できない。
+    数字以外・桁外れの入力は `ValueError`。
+    """
+    text = parse_panel_ref(value)
+    prefer_message_id = _looks_like_message_id(text)
+
+    if not prefer_message_id:
+        short_id = _short_id_value(text)
+        if short_id is not None:
+            panel = await get_panel_by_short_id(db, guild_id, short_id)
+            if panel is not None:
+                return panel
+
+    panel = await get_panel(db, int(text))
+    if panel is not None and panel.guild_id == int(guild_id):
+        return panel
+    return None
 
 
 async def list_panels(db: Database, guild_id: int, *, limit: int = 20) -> list[RolePanel]:
@@ -232,6 +317,64 @@ async def remove_roles(
             "UPDATE rolepanel_panels SET role_ids = ? WHERE message_id = ?",
             (json.dumps(panel.role_ids), panel.message_id),
         )
+    return panel
+
+
+async def update_panel(
+    db: Database,
+    message_id: int,
+    *,
+    guild_id: int,
+    title: str | None = None,
+    description: str | None = None,
+    mode: str | None = None,
+    role_ids: list[int] | None = None,
+) -> RolePanel | None:
+    """パネルの設定を編集する（渡した項目だけ変える。専用 ID は変わらない）。
+
+    `guild_id` を渡したギルドのパネルだけを対象にする。ロールの入れ替えは保存時に
+    予約ロール（管理者/Mod・除外・隔離）との重なりを再検証し、不適合は `ValueError`。
+    """
+    async with db.transaction() as conn:
+        panel = await get_panel(db, message_id)
+        if panel is None or panel.guild_id != int(guild_id):
+            return None
+        if title is not None:
+            panel.title = clean_title(title)
+        if description is not None:
+            panel.description = clean_description(description)
+        if mode is not None:
+            panel.mode = validate_mode(mode)
+        if role_ids is not None:
+            panel.role_ids = normalize_role_ids(role_ids)
+            if problem := await role_conflicts.conflict_problem(db, panel.guild_id, "panel_role_ids", panel.role_ids):
+                raise ValueError(problem)
+        await conn.execute(
+            "UPDATE rolepanel_panels SET title = ?, description = ?, mode = ?, role_ids = ? WHERE message_id = ?",
+            (panel.title, panel.description, panel.mode, json.dumps(panel.role_ids), panel.message_id),
+        )
+    return panel
+
+
+async def move_panel(
+    db: Database,
+    message_id: int,
+    *,
+    guild_id: int,
+    new_message_id: int,
+    new_channel_id: int,
+) -> RolePanel | None:
+    """再投稿したパネルに、設定と専用 ID を引き継ぐ（新しいメッセージ ID / チャンネルへ付け替え）。"""
+    async with db.transaction() as conn:
+        panel = await get_panel(db, message_id)
+        if panel is None or panel.guild_id != int(guild_id):
+            return None
+        await conn.execute(
+            "UPDATE rolepanel_panels SET message_id = ?, channel_id = ? WHERE message_id = ? AND guild_id = ?",
+            (int(new_message_id), int(new_channel_id), int(message_id), int(guild_id)),
+        )
+    panel.message_id = int(new_message_id)
+    panel.channel_id = int(new_channel_id)
     return panel
 
 
