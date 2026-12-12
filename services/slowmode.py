@@ -66,9 +66,10 @@ def still_ours(guard: ChannelGuard, current_delay: int) -> bool:
 
 
 async def get(db: Database, channel_id: int) -> ChannelGuard | None:
-    cursor = await db.conn.execute("SELECT * FROM channel_guards WHERE channel_id = ?", (int(channel_id),))
-    row = await cursor.fetchone()
-    await cursor.close()
+    async with db.read() as conn:
+        cursor = await conn.execute("SELECT * FROM channel_guards WHERE channel_id = ?", (int(channel_id),))
+        row = await cursor.fetchone()
+        await cursor.close()
     return _row(row) if row else None
 
 
@@ -131,9 +132,11 @@ async def begin(
 async def due(db: Database, *, now: datetime | None = None) -> list[ChannelGuard]:
     """復元予定時刻を過ぎた発動中のガードを返す。"""
     now = timeutil.parse_datetime(now) or _now()
-    cursor = await db.conn.execute("SELECT * FROM channel_guards WHERE active = 1")
-    rows = await cursor.fetchall()
-    await cursor.close()
+    # 復元するかの判断に使うため、書き込みと排他して読む。
+    async with db.read() as conn:
+        cursor = await conn.execute("SELECT * FROM channel_guards WHERE active = 1")
+        rows = await cursor.fetchall()
+        await cursor.close()
     guards: list[ChannelGuard] = []
     for row in rows:
         guard = _row(row)

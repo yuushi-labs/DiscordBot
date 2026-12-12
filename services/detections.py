@@ -72,9 +72,11 @@ async def record(
 
 
 async def get(db: Database, detection_id: int) -> Detection | None:
-    cursor = await db.conn.execute("SELECT * FROM detections WHERE id = ?", (detection_id,))
-    row = await cursor.fetchone()
-    await cursor.close()
+    """検知 1 件を返す（誤検知解除の判断に使うため `db.read()` で読む）。"""
+    async with db.read() as conn:
+        cursor = await conn.execute("SELECT * FROM detections WHERE id = ?", (detection_id,))
+        row = await cursor.fetchone()
+        await cursor.close()
     return _row(row) if row else None
 
 

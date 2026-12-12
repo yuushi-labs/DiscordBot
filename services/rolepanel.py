@@ -247,9 +247,10 @@ async def delete_panel(db: Database, message_id: int, *, guild_id: int | None = 
 
 
 async def get_panel(db: Database, message_id: int) -> RolePanel | None:
-    cursor = await db.conn.execute("SELECT * FROM rolepanel_panels WHERE message_id = ?", (int(message_id),))
-    row = await cursor.fetchone()
-    await cursor.close()
+    async with db.read() as conn:
+        cursor = await conn.execute("SELECT * FROM rolepanel_panels WHERE message_id = ?", (int(message_id),))
+        row = await cursor.fetchone()
+        await cursor.close()
     return _row(row) if row else None
 
 
@@ -258,12 +259,13 @@ async def get_panel_by_short_id(db: Database, guild_id: int, short_id: int) -> R
     value = int(short_id)
     if value <= 0:
         return None
-    cursor = await db.conn.execute(
-        "SELECT * FROM rolepanel_panels WHERE guild_id = ? AND short_id = ?",
-        (int(guild_id), value),
-    )
-    row = await cursor.fetchone()
-    await cursor.close()
+    async with db.read() as conn:
+        cursor = await conn.execute(
+            "SELECT * FROM rolepanel_panels WHERE guild_id = ? AND short_id = ?",
+            (int(guild_id), value),
+        )
+        row = await cursor.fetchone()
+        await cursor.close()
     return _row(row) if row else None
 
 

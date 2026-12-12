@@ -147,9 +147,10 @@ async def create_panel(
 
 
 async def get_panel(db: Database, message_id: int) -> TicketPanel | None:
-    cursor = await db.conn.execute("SELECT * FROM ticket_panels WHERE message_id = ?", (int(message_id),))
-    row = await cursor.fetchone()
-    await cursor.close()
+    async with db.read() as conn:
+        cursor = await conn.execute("SELECT * FROM ticket_panels WHERE message_id = ?", (int(message_id),))
+        row = await cursor.fetchone()
+        await cursor.close()
     return _panel_row(row) if row else None
 
 

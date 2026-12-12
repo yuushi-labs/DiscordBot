@@ -24,7 +24,7 @@ import discord
 from discord import app_commands
 from discord.ext import commands, tasks
 
-from cogs.ui import error_embed, field, info_embed, success_embed, warning_embed
+from cogs.ui import error_embed, field, info_embed, private_log_channel_problem, success_embed, warning_embed
 from services import logging as audit_service
 
 if TYPE_CHECKING:
@@ -209,30 +209,15 @@ def log_channel_problem(
     `@everyone` が閲覧できるチャンネル（`view_channel` が許可されている）は、
     削除されたメッセージ本文などが漏れるため設定を拒否する。カテゴリの権限や
     チャンネル単位の上書きは `permissions_for()` が合成して判定する。
+    判定の本体は `cogs.ui.private_log_channel_problem`（チケット・`/setup` と共通）。
     """
-    if not isinstance(channel, discord.TextChannel):
-        return "ログ送信先には、サーバー内のテキストチャンネルを指定してください。"
-    if channel.guild.id != guild.id:
-        return "このサーバーのチャンネルを指定してください。"
-    if channel.permissions_for(guild.default_role).view_channel:
-        return (
-            f"{channel.mention} は `@everyone` が閲覧できる公開チャンネルです。"
-            "監査ログには削除・編集されたメッセージの情報が含まれるため、"
-            "`@everyone` の「チャンネルを見る」を拒否した非公開チャンネルを指定してください。"
-        )
-    if me is not None:
-        permissions = channel.permissions_for(me)
-        missing = [
-            label
-            for name, label in (("send_messages", "メッセージを送信"), ("embed_links", "埋め込みリンク"))
-            if not getattr(permissions, name, False)
-        ]
-        if missing:
-            return (
-                f"Bot に {channel.mention} の「{'」「'.join(missing)}」権限がありません。"
-                "チャンネルの権限を修正してから、もう一度設定してください。"
-            )
-    return None
+    return private_log_channel_problem(
+        channel,
+        guild,
+        me,
+        label="ログ送信先",
+        leak_note="監査ログには削除・編集されたメッセージの情報が含まれるため、",
+    )
 
 
 class AuditLogging(commands.Cog):

@@ -43,9 +43,10 @@ async def create(
 
 
 async def get(db: Database, message_id: int) -> SetupSession | None:
-    cursor = await db.conn.execute("SELECT * FROM setup_sessions WHERE message_id = ?", (message_id,))
-    row = await cursor.fetchone()
-    await cursor.close()
+    async with db.read() as conn:
+        cursor = await conn.execute("SELECT * FROM setup_sessions WHERE message_id = ?", (message_id,))
+        row = await cursor.fetchone()
+        await cursor.close()
     if row is None:
         return None
     try:

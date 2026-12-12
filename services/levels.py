@@ -424,19 +424,24 @@ def _row_to_config(row: Any) -> LevelConfig:
 
 
 async def get_config(db: Database, guild_id: int) -> LevelConfig:
-    """設定を返す。未保存なら既定値（OFF）を返し、DB には書き込まない。"""
-    cursor = await db.conn.execute("SELECT * FROM level_config WHERE guild_id = ?", (guild_id,))
-    row = await cursor.fetchone()
-    await cursor.close()
+    """設定を返す。未保存なら既定値（OFF）を返し、DB には書き込まない。
+
+    XP を加算するかの判断に使うため `db.read()` で読む（未 commit の値を見ない）。
+    """
+    async with db.read() as conn:
+        cursor = await conn.execute("SELECT * FROM level_config WHERE guild_id = ?", (guild_id,))
+        row = await cursor.fetchone()
+        await cursor.close()
     if row is None:
         return LevelConfig(guild_id=guild_id)
     return _row_to_config(row)
 
 
 async def has_config(db: Database, guild_id: int) -> bool:
-    cursor = await db.conn.execute("SELECT 1 FROM level_config WHERE guild_id = ?", (guild_id,))
-    row = await cursor.fetchone()
-    await cursor.close()
+    async with db.read() as conn:
+        cursor = await conn.execute("SELECT 1 FROM level_config WHERE guild_id = ?", (guild_id,))
+        row = await cursor.fetchone()
+        await cursor.close()
     return row is not None
 
 
@@ -1205,9 +1210,10 @@ async def cleanup_pending_rewards(db: Database, guild_id: int) -> int:
 
 async def pending_reward_guilds(db: Database) -> list[int]:
     """付与待ちが残っているギルド（アンロード・起動直後の再開用）。"""
-    cursor = await db.conn.execute("SELECT DISTINCT guild_id FROM level_pending_rewards")
-    rows = await cursor.fetchall()
-    await cursor.close()
+    async with db.read() as conn:
+        cursor = await conn.execute("SELECT DISTINCT guild_id FROM level_pending_rewards")
+        rows = await cursor.fetchall()
+        await cursor.close()
     return [int(row["guild_id"]) for row in rows]
 
 

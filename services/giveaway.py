@@ -149,9 +149,11 @@ async def create(
 
 
 async def get(db: Database, message_id: int) -> Giveaway | None:
-    cursor = await db.conn.execute("SELECT * FROM giveaways WHERE message_id = ?", (int(message_id),))
-    row = await cursor.fetchone()
-    await cursor.close()
+    """抽選を返す（参加・終了の判断に使う。トランザクション内からは同じ接続を使う）。"""
+    async with db.read() as conn:
+        cursor = await conn.execute("SELECT * FROM giveaways WHERE message_id = ?", (int(message_id),))
+        row = await cursor.fetchone()
+        await cursor.close()
     return _row(row) if row else None
 
 

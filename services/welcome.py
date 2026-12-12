@@ -216,9 +216,11 @@ async def toggle_enabled(db: Database, guild_id: int) -> WelcomeSettings:
 
 
 async def get_settings(db: Database, guild_id: int) -> WelcomeSettings:
-    cursor = await db.conn.execute("SELECT * FROM welcome_settings WHERE guild_id = ?", (int(guild_id),))
-    row = await cursor.fetchone()
-    await cursor.close()
+    """設定を返す（未保存なら既定値）。自動付与の判断に使うため `db.read()` で読む。"""
+    async with db.read() as conn:
+        cursor = await conn.execute("SELECT * FROM welcome_settings WHERE guild_id = ?", (int(guild_id),))
+        row = await cursor.fetchone()
+        await cursor.close()
     if row is None:
         return WelcomeSettings(guild_id=int(guild_id))
     return _row(row)

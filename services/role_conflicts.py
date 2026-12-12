@@ -45,34 +45,36 @@ async def current_role_groups(db: Database, guild_id: int) -> dict[str, list[int
         "auto_role_ids": [],
         "panel_role_ids": [],
     }
-    cursor = await db.conn.execute(
-        "SELECT admin_role_ids, exempt_role_ids, quarantine_role_id FROM guild_settings WHERE guild_id = ?",
-        (int(guild_id),),
-    )
-    row = await cursor.fetchone()
-    await cursor.close()
-    if row is not None:
-        groups["admin_role_ids"] = _parse_ids(row["admin_role_ids"])
-        groups["exempt_role_ids"] = _parse_ids(row["exempt_role_ids"])
-        try:
-            quarantine = row["quarantine_role_id"]
-        except (IndexError, KeyError):
-            quarantine = None
-        if quarantine is not None:
+    # ロールの重なり判定に使うため、3 つの読み取りを同じ読み取りブロックで行う。
+    async with db.read() as conn:
+        cursor = await conn.execute(
+            "SELECT admin_role_ids, exempt_role_ids, quarantine_role_id FROM guild_settings WHERE guild_id = ?",
+            (int(guild_id),),
+        )
+        row = await cursor.fetchone()
+        await cursor.close()
+        if row is not None:
+            groups["admin_role_ids"] = _parse_ids(row["admin_role_ids"])
+            groups["exempt_role_ids"] = _parse_ids(row["exempt_role_ids"])
             try:
-                groups["quarantine_role_id"] = [int(quarantine)]
-            except (TypeError, ValueError):
-                groups["quarantine_role_id"] = []
+                quarantine = row["quarantine_role_id"]
+            except (IndexError, KeyError):
+                quarantine = None
+            if quarantine is not None:
+                try:
+                    groups["quarantine_role_id"] = [int(quarantine)]
+                except (TypeError, ValueError):
+                    groups["quarantine_role_id"] = []
 
-    cursor = await db.conn.execute("SELECT auto_role_ids FROM welcome_settings WHERE guild_id = ?", (int(guild_id),))
-    row = await cursor.fetchone()
-    await cursor.close()
-    if row is not None:
-        groups["auto_role_ids"] = _parse_ids(row["auto_role_ids"])
+        cursor = await conn.execute("SELECT auto_role_ids FROM welcome_settings WHERE guild_id = ?", (int(guild_id),))
+        row = await cursor.fetchone()
+        await cursor.close()
+        if row is not None:
+            groups["auto_role_ids"] = _parse_ids(row["auto_role_ids"])
 
-    cursor = await db.conn.execute("SELECT role_ids FROM rolepanel_panels WHERE guild_id = ?", (int(guild_id),))
-    rows = await cursor.fetchall()
-    await cursor.close()
+        cursor = await conn.execute("SELECT role_ids FROM rolepanel_panels WHERE guild_id = ?", (int(guild_id),))
+        rows = await cursor.fetchall()
+        await cursor.close()
     panel_roles: list[int] = []
     for panel in rows:
         for role_id in _parse_ids(panel["role_ids"]):
