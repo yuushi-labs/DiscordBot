@@ -520,3 +520,19 @@ async def test_queued_members_respect_cooldown(bot, db):
     embed = channel.guild.get_channel(LOG_CHANNEL).send.await_args.kwargs["embed"]
     values = " ".join(field.value for field in embed.fields)
     assert "1 人は判定後に加算" in values
+
+
+async def test_deferred_write_failure_does_not_skip_moderation(bot, db, monkeypatch):
+    # 6-2: 後回し分の記録に失敗しても、現在の投稿のクラスタ判定・AI 判定は続く。
+    await _enable(db)
+    cog = _cog(bot)
+    channel = _channel()
+    settings = await guild_settings.get_settings(db, GUILD)
+    cog._deferred_cross[(GUILD, 9840)] = (6.0, CHANNEL)
+
+    async def boom(*args, **kwargs):
+        raise RuntimeError("db error")
+
+    monkeypatch.setattr(heat, "register_violation", boom)
+    await cog._flush_deferred_cross(_message("x", author=_member(9840), channel=channel), settings, (GUILD, 9840))
+    assert (GUILD, 9840) not in cog._deferred_cross

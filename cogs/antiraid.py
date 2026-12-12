@@ -1169,8 +1169,18 @@ class AntiRaid(commands.Cog):
         # 別のハンドラが先にクラスタの Heat を加算して処置段階を押し上げないようにする）。
         self._pending_local[key] = self._pending_local.get(key, 0) + 1
 
+        released = False
+
         async def release() -> None:
-            """「判定中」を 1 つ解除する（最後の 1 つなら後回しにした加算を反映する）。"""
+            """「判定中」を 1 つ解除する（最後の 1 つなら後回しにした加算を反映する）。
+
+            何度呼ばれても 1 回だけ効く（個人単位の判定直後と、例外時の後始末の両方から
+            呼ばれるため。2 回目で別の投稿の「判定中」を消してしまわないようにする）。
+            """
+            nonlocal released
+            if released:
+                return
+            released = True
             remaining = self._pending_local.get(key, 1) - 1
             if remaining > 0:
                 self._pending_local[key] = remaining
@@ -1178,10 +1188,8 @@ class AntiRaid(commands.Cog):
             self._pending_local.pop(key, None)
             await self._flush_deferred_cross(message, settings, key)
 
-        released = False
         try:
             await self._process_message(message, settings, key, history, now, on_local_done=release)
-            released = True
         finally:
             if not released:
                 # 判定の途中で失敗しても「判定中」を残さない。
@@ -1300,7 +1308,11 @@ class AntiRaid(commands.Cog):
         if deferred is None:
             return
         weight, channel_id = deferred
-        await self._add_cross_heat(message, settings, key[1], weight, time.monotonic(), channel_id=channel_id)
+        try:
+            await self._add_cross_heat(message, settings, key[1], weight, time.monotonic(), channel_id=channel_id)
+        except Exception:
+            # 後回し分の記録に失敗しても、現在の投稿の判定（クラスタ・AI）は続ける。
+            logger.exception("後回しにした分散スパムの Heat を記録できませんでした guild=%s user=%s", key[0], key[1])
 
     async def _apply_local_signals(
         self,

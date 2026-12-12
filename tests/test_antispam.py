@@ -540,3 +540,10 @@ def test_wrapped_link_with_literal_bracket_matches_bare():
         "https://example.com/?q=[x]"
     )
     assert antispam.extract_links("https://example.com/a[b]") == {"https://example.com/a[b"}
+
+
+def test_wrapped_ipv6_urls_match_bare_urls():
+    # 6-3: パス・クエリ付き・ユーザー情報付きの IPv6 URL でも、角括弧の有無でキーが変わらない。
+    for bare in ("http://[::1]", "http://[::1]/p", "http://[::1]/?q=1", "http://user@[::1]"):
+        assert antispam.extract_links(f"[{bare}]") == antispam.extract_links(bare), bare
+        assert antispam.extract_links(bare), bare

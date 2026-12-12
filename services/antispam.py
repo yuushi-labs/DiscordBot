@@ -104,17 +104,19 @@ _INVITE_CODE_RE = re.compile(r"[A-Za-z0-9-]+\Z")
 
 
 def _closes_ipv6_authority(url: str) -> bool:
-    """末尾の `]` が IPv6 ホストの閉じ括弧か（`[` 〜 `]` がホスト部分だけのとき）。"""
+    """末尾の `]` が IPv6 ホストの閉じ括弧か。
+
+    URL がホストの直後で終わっていて（パス・クエリ・フラグメントが続かない）、
+    ユーザー情報を除いたホストが `[…]` の形のときだけ真。
+    """
     _, separator, rest = url.partition("://")
     if not separator:
         return False
     authority = re.split(r"[/?#]", rest, maxsplit=1)[0]
-    return (
-        authority.startswith("[")
-        and authority.endswith("]")
-        and authority.count("[") == 1
-        and authority.count("]") == 1
-    )
+    if rest != authority:
+        return False  # パスなどが続く場合、末尾の `]` は URL の一部ではない
+    host = authority.rsplit("@", maxsplit=1)[-1]
+    return host.startswith("[") and host.endswith("]") and host.count("[") == 1 and host.count("]") == 1
 
 
 def _strip_url_trail(url: str) -> str:
