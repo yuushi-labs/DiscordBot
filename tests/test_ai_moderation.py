@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import math
 import time
 from datetime import UTC, datetime
@@ -634,3 +635,84 @@ def test_outcomesummary_has_no_raw_text():
     )
     summary = ai_moderation.outcome_summary(outcome)
     assert "75/100" in summary and "スパム" in summary and "score_out" in summary
+
+
+# --------------------------------------------------------------------------- #
+# デバッグ出力（`JEV_DEBUG_LOG` / `JEV_DEBUG_LOG_CONTENT`）
+# --------------------------------------------------------------------------- #
+def test_debug_flags_are_off_by_default_and_read_from_env():
+    conf = AiConfig.from_env({"JEV_API_KEY": "test-key"})
+    assert conf.debug_log is False
+    assert conf.debug_log_content is False
+
+    conf = AiConfig.from_env({"JEV_DEBUG_LOG": "true", "JEV_DEBUG_LOG_CONTENT": "1"})
+    assert conf.debug_log is True
+    assert conf.debug_log_content is True
+
+
+def test_sanitize_log_value_removes_control_characters_and_clips():
+    value = ai_moderation.sanitize_log_value("\x1b[31m警告\x1b[0m\n次の行\tタブ")
+    assert "\x1b" not in value
+    assert "\n" not in value
+    assert "\t" not in value
+    assert "警告" in value and "次の行" in value
+
+    long_value = ai_moderation.sanitize_log_value("あ" * 500)
+    assert len(long_value) <= ai_moderation.DEBUG_LOG_TEXT_MAX_CHARS
+    assert long_value.endswith("…")
+
+
+async def test_debug_log_is_silent_by_default(db, caplog):
+    api = FakeApi(answer(score=8, category="harassment", confidence=0.9))
+    settings = GuildSettings(guild_id=1, ai_moderation_enabled=True, ai_dry_run=False)
+    with caplog.at_level(logging.INFO, logger="services.ai_moderation"):
+        await moderator(db, api).evaluate(1, settings, "お前は本当に無能だな、消えろ")
+    assert "Jev debug" not in caplog.text
+
+
+async def test_debug_log_reports_metadata_without_the_message_body(db, caplog):
+    api = FakeApi(answer(score=8, category="harassment", confidence=0.9))
+    settings = GuildSettings(guild_id=1, ai_moderation_enabled=True, ai_dry_run=False)
+    text = "お前は本当に無能だな、消えろ"
+    with caplog.at_level(logging.INFO, logger="services.ai_moderation"):
+        await moderator(db, api, debug_log=True).evaluate(1, settings, text)
+
+    lines = [record.getMessage() for record in caplog.records if "Jev debug" in record.getMessage()]
+    assert len(lines) == 1
+    line = lines[0]
+    assert "status=judged" in line
+    assert "score=89" in line
+    assert "category=harassment" in line
+    assert "model=jev-1.14.0" in line
+    assert f"chars={len(text)}" in line
+    assert "band=out" in line and "reason=score_out" in line
+    # 第 1 段階だけでは本文を出さない。
+    assert text not in line
+    assert "text=" not in line
+
+
+async def test_debug_log_content_is_sanitized_and_clipped(db, caplog):
+    api = FakeApi(answer(score=1, category="safe", confidence=0.9))
+    settings = GuildSettings(guild_id=1, ai_moderation_enabled=True, ai_dry_run=False)
+    # 制御文字（ANSI エスケープ・改行）を混ぜた長文。
+    text = "\x1b[31m" + "あ" * 400 + "\n二行目をログに注入する\t"
+    with caplog.at_level(logging.INFO, logger="services.ai_moderation"):
+        await moderator(db, api, debug_log=True, debug_log_content=True).evaluate(1, settings, text)
+
+    lines = [record.getMessage() for record in caplog.records if "Jev debug" in record.getMessage()]
+    assert len(lines) == 1
+    line = lines[0]
+    assert "text=" in line
+    assert "\x1b" not in line
+    assert "\n" not in line
+    assert len(line) <= ai_moderation.DEBUG_LOG_TEXT_MAX_CHARS + 200
+    assert "…" in line
+
+
+async def test_debug_log_content_alone_outputs_nothing(db, caplog):
+    # 本文フラグだけ ON でも、第 1 段階（JEV_DEBUG_LOG）が OFF なら何も出さない。
+    api = FakeApi(answer(score=2, category="safe", confidence=0.9))
+    settings = GuildSettings(guild_id=1, ai_moderation_enabled=True)
+    with caplog.at_level(logging.INFO, logger="services.ai_moderation"):
+        await moderator(db, api, debug_log_content=True).evaluate(1, settings, "これは普通の文章です")
+    assert "Jev debug" not in caplog.text
