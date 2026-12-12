@@ -60,6 +60,7 @@
     {% if session and guild %}
     <nav class="guild-tabs" aria-label="サーバー内のページ">
       <a class="{{ 'active' if active == 'settings' }}" href="/guilds/{{ guild.id }}/settings">⚙️ 管理設定</a>
+      <a class="{{ 'active' if active in ('logging', 'levels', 'starboard', 'sticky', 'backup') }}" href="/guilds/{{ guild.id }}/logging">🧩 機能設定</a>
       <a class="{{ 'active' if active == 'welcome' }}" href="/guilds/{{ guild.id }}/welcome">👋 ウェルカム</a>
       <a class="{{ 'active' if active == 'rolepanel' }}" href="/guilds/{{ guild.id }}/rolepanel">🎭 ロールパネル</a>
       <a class="{{ 'active' if active == 'tickets' }}" href="/guilds/{{ guild.id }}/tickets">🎫 チケット</a>
@@ -86,7 +87,7 @@
             data-guild-search
             autocomplete="off"
           />
-          {% set tab = active if active in ('settings', 'welcome', 'rolepanel', 'tickets', 'analytics', 'logs') else 'settings' %}
+          {% set tab = active if active in ('settings', 'welcome', 'rolepanel', 'tickets', 'analytics', 'logs', 'logging', 'levels', 'starboard', 'sticky', 'backup') else 'settings' %}
           <ul class="server-list" data-guild-list>
             {% for g in guilds %}
             {% set icon = guild_icon_url(g.id, g.icon) %}

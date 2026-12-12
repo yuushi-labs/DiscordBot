@@ -128,6 +128,26 @@ def display_reason(reason: str | None, *, default: str = "理由なし") -> str:
     return _clip(discord.utils.escape_markdown(text), REASON_MAX_LENGTH)
 
 
+def channel_has_view_deny(channel: Any) -> bool:
+    """ロール・メンバー単位の上書きで「チャンネルを見る」を拒否している人がいるか。
+
+    `@everyone` が見られても、その人だけは転載先などで本文を読めてしまうため、
+    スターボードの転載元・Web の検証で使う。カテゴリの上書きは、そのチャンネルが
+    カテゴリと同期している（`permissions_synced` が False でない）ときだけ効くため、
+    同期していないチャンネルでは自分の上書きだけを見る（誤って転載元を禁止しない）。
+    """
+    sources = [getattr(channel, "overwrites", None) or {}]
+    if getattr(channel, "permissions_synced", True) is not False:
+        category = getattr(channel, "category", None)
+        if category is not None:
+            sources.append(getattr(category, "overwrites", None) or {})
+    for overwrites in sources:
+        for overwrite in overwrites.values():
+            if getattr(overwrite, "view_channel", None) is False:
+                return True
+    return False
+
+
 def channel_is_private_for_everyone(channel: Any, guild: discord.Guild) -> bool | None:
     """`@everyone` から閲覧できない（非公開の）チャンネルかを返す（判定できなければ `None`）。
 
@@ -163,6 +183,9 @@ def guild_validation_snapshot(guild: discord.Guild) -> dict[str, Any]:
                 "type": str(channel.type),
                 # `@everyone` が閲覧できない（非公開）か。ログ送信先の検証に使う（None は確認不能）。
                 "private": channel_is_private_for_everyone(channel, guild),
+                # スターボードの転載元の検証に使う（NSFW・「見る」を拒否された人がいるか）。
+                "nsfw": bool(getattr(channel, "nsfw", False)),
+                "restricted": channel_has_view_deny(channel),
             }
             for channel in guild.channels
         ],

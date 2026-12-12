@@ -94,6 +94,29 @@ Cloudflare Tunnel など HTTPS 終端が前段にある構成で「承認後に 
 | `/guilds/{id}/tickets` | チケットの確認・編集。**ログの保存先**（`@everyone` が閲覧できない非公開チャンネルのみ・確認できないチャンネルも拒否）、設置済みパネルのタイトル・説明文・**サポートロール**（`services/tickets.evaluate_support_roles()` と同じ基準：`@everyone`・`managed`・`administrator` は拒否、強い権限は警告）を編集できる。対応中・担当済みの件数も表示。編集は管理者（`ADMINISTRATOR`）または「チャンネルを管理」権限（Bot のチケット Cog と同じ基準）。Discord 上のパネルの見た目は `/ticket edit`（保存）か `/ticket panel` の再設置で更新される |
 | `/guilds/{id}/analytics` | 統計。期間は **7 / 30 / 90 日**のセグメントで切替。**誤検知解除率・コマンド成功率・チケット終了率の比率バー**、日別の検知（誤検知解除を重ねた棒グラフ）、処罰内訳、検知ルール、チケット（状態・担当者別）、便利機能の利用状況とよく使うコマンド（下部に折りたたみ）、レイテンシ |
 | `/guilds/{id}/logs` | **キーワード検索（ルール・ユーザー ID・処置・理由・監査内容）と種別フィルタ（すべて / 検知 / 処罰 / 設定変更）**、検知ログ（**その場で「誤検知として解除」**、残っている危険度もリセット）、処罰履歴、ダッシュボードからの設定変更履歴（チケット担当者別は統計へ集約） |
+| `/guilds/{id}/logging` | 詳細監査ログ。ON/OFF・**送信先（`private` が True の非公開テキストチャンネルだけを候補にし、保存の直前に再検証）**・本文の記録（既定 OFF）・保持日数（1〜30 日）・監視から除外するチャンネル。保存中のイベント件数を表示 |
+| `/guilds/{id}/levels` | レベル・XP。ON/OFF・レベルアップ通知（チャンネル）・クールダウン（5〜3600 秒）・1 メッセージあたりの XP 範囲（1〜100）・XP 対象外チャンネル。**報酬ロールの一覧・追加・解除**（危険権限・チャンネル上書き・Bot 階層・`managed`・`@everyone`・予約ロールを保存の直前に再検証） |
+| `/guilds/{id}/starboard` | スターボード。ON/OFF・転載先・絵文字・しきい値（1〜25）・**転載対象の許可/解除**（公開・非 NSFW・閲覧拒否者がいないことを保存の直前に再検証。転載先自身は許可できない） |
+| `/guilds/{id}/sticky` | 固定メッセージ。ON/OFF・デバウンス（1〜60 秒）・再投稿間隔（10〜3600 秒）、チャンネルごとの**登録・本文の変更・一時停止/再開・解除**（折りたたみで 1 件ずつ編集）。**本文は管理者（`ADMINISTRATOR`）にだけ表示**（非公開チャンネルの内容を含み得るため） |
+| `/guilds/{id}/backup` | バックアップ。保存済みの一覧（ID・種別・日時・ロール/チャンネル数・サイズ）・**今すぐ手動保存**・定期自動保存の ON/OFF と間隔（6〜720 時間）。復元は破壊的・オーナー限定なので置かず、`/backup restore` の案内を出す |
+
+### 機能設定（コマンドでできる管理を画面でも）
+
+`/logging`・`/levels`・`/starboard`・`/sticky`・`/backup auto` でできる設定を、上部タブの **「🧩 機能設定」** 配下の 5 画面から同じ `services/` の関数で変更できます（画面用の二重実装はしません）。
+
+- **権限**: Discord のコマンドと同じにする。`/logging` `/levels`（報酬ロールを含む） `/starboard` `/sticky` の変更は **`ADMINISTRATOR` のみ**（監査ログの OFF・報酬ロールの追加・XP 条件の変更が権限昇格・証跡消去につながるため）。バックアップの一覧・手動保存・自動保存設定は `MANAGE_GUILD`。管理者でない `MANAGE_GUILD` 保持者には画面を表示するが、保存ボタンを無効化しサーバー側でも拒否する。
+- **書き込みの規約**: すべての POST で CSRF を確認し、`write_guild_access()`（キャッシュを使わず毎回 Discord へ問い合わせ）を通す。チャンネル・ロールは**保存の直前**に `bot_bridge` の最新スナップショットで再検証する（画面を開いてから権限やチャンネルの公開設定が変わっても、古い判定で保存しない）。AST テスト（`tests/test_manus_security.py`）が新規ルートの漏れを検査する。
+- **非公開チャンネルの検証**: 監査ログの送信先は `private` が `True` のときだけ許可し、`None`・項目なし（確認不能）は拒否する（fail-closed）。ON にするときは未変更でも非公開かを確かめる。
+- **スターボードの検証**: 転載元は公開（`private: false`）・非 NSFW（`nsfw: false`）・閲覧拒否者がいない（`restricted: false`）をすべて満たすものだけ。スナップショットが `nsfw` / `restricted` を持たない古い Bot では許可しない。
+- **監査記録**: 変更は `dashboard_audit_logs` に記録し、詳細監査ログが ON のギルドでは**コマンドと同じ event_type**（`settings_update` / `level_admin_action` / `starboard_admin_action` / `sticky_admin_action` / `backup_settings_update`）でも `audit_log_events` に残す。
+- **Bot との連携**: ライブ状態が必要な操作は `bot_bridge.run_action(...)` で Bot 側（`main.web_action`）に依頼する。
+  - `backup.create`: 手動バックアップ（Bot 未起動時はボタンを無効化して理由を表示）
+  - `channel.check_private` / `starboard.check_source` / `sticky.check_channel`: 保存の直前に Discord から取り直してチャンネルの現在の状態を確認（取れないときはスナップショットで代用）
+  - `levels.set_enabled`: ON/OFF を Cog の `apply_enabled_change()` で確定（ロック・キャッシュ・OFF 時の未確定 XP の破棄）
+  - `sticky.sync` / `sticky.delete`: 貼り直しの予約・Discord 投稿の削除（`/sticky` と同じ処理。失敗したら登録を残して理由を表示）
+  - `config.changed`: レベル・固定メッセージの Cog キャッシュを破棄
+  設定の保存自体は DB へ直接行うので、Bot 未起動でも（Discord 側の反映を除いて）可能。
+- **キャッシュの破棄**: レベル・固定メッセージは Cog が 30 秒キャッシュを持つため、保存後に `config.changed` で Bot 側のキャッシュを捨てる（Bot 未起動なら何もしない）。
 
 ### 設定画面の UX（人気 Bot の口コミを踏まえた点）
 
@@ -135,7 +158,8 @@ web/
 ├── auth.py           # Discord OAuth2 クライアント・session_id の署名 / ギルド権限フィルタ
 ├── config.py         # WebSettings（環境変数・Settings からの変換）
 ├── templates/        # base / login / overview / settings / welcome / rolepanel / tickets / analytics / logs
-│                     # （_role_multiselect.html = ロール ID 入力の共通部品。一覧があれば複数選択）
+│                     # logging / levels / starboard / sticky / backup（機能設定の 5 画面）
+│                     # （_feature_tabs.html = 機能設定のサブタブ、_role_multiselect.html = ロール ID 入力の共通部品）
 ├── static/           # style.css（レスポンシブ・ダーク対応）/ app.js（テーマ・検索・確認・未保存警告・プレビュー）
 └── README.md
 
@@ -181,6 +205,14 @@ OAuth2 のクライアントは `create_app(oauth_client=...)` で差し替え�
 - ダークモードの初期適用スクリプト・3 択テーマ・`theme-color` の出力、CSS / JS の `?v=`（内容ハッシュ）
 - 開発用ログインが既定で無効 / 明示時だけ有効
 - `WEB_ENABLED` の既定 true、`main.py` の同時起動設定
+- 機能設定の 5 画面が開けること・タブが出ること・権限のないギルドは 403
+- `logging` / `levels` / `starboard` / `sticky` の変更が管理者（`ADMINISTRATOR`）限定で、`MANAGE_GUILD` だけでは拒否されること（書き込みルート全部の CSRF なし 403 も含む）
+- 監査ログの送信先が非公開のみ（公開・一覧にない ID は拒否）・CSRF なしは 403
+- 報酬ロールが危険権限・`managed`・`@everyone`・Bot 階層・予約ロールを拒否すること
+- スターボードの転載元が非公開・NSFW・閲覧制限・転載先自身を拒否すること
+- 固定メッセージの登録・本文変更・一時停止/再開・解除（空の本文・VC は拒否）
+- バックアップの一覧/設定と、作成が Bot 起動時だけ動くこと（操作ランナー）
+- レベル・固定メッセージの保存後に `config.changed` で Bot のキャッシュ破棄を呼ぶこと
 
 ## 本番運用の注意
 

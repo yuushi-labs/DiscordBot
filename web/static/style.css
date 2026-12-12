@@ -150,6 +150,11 @@ h3 { font-size: 0.98rem; }
   font-size: 0.9rem;
 }
 .guild-tabs a.active { background: var(--accent-soft); color: var(--accent); font-weight: 600; }
+/* 機能設定の各ページを切り替えるサブタブ（親のタブは「機能設定」のまま）。 */
+.feature-tabs { padding-top: 0; padding-left: 0; padding-right: 0; }
+.feature-tabs a { border: 1px solid var(--line); background: var(--surface); font-size: 0.85rem; }
+.feature-tabs a.active { border-color: var(--accent); }
+.inline-form { display: inline-block; margin: 0; }
 
 .guild-picker {
   display: flex;
@@ -248,6 +253,8 @@ a.stat:hover { background: var(--accent-soft); text-decoration: none; }
 .button:hover { background: var(--surface-2); text-decoration: none; }
 .button-primary { background: var(--accent); border-color: var(--accent); color: var(--on-accent); }
 .button-primary:hover { background: var(--accent-strong); border-color: var(--accent-strong); color: var(--on-accent); }
+.button-danger { border-color: var(--alert-error-ink); color: var(--alert-error-ink); }
+.button-danger:hover { background: var(--alert-error-bg); }
 .button-block { width: 100%; }
 .button-small { padding: 0.3rem 0.65rem; min-height: 34px; font-size: 0.8rem; white-space: nowrap; }
 

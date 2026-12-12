@@ -1,0 +1,97 @@
+{% extends "base.html" %}
+{% block title %}監査ログ{% endblock %}
+{% block content %}
+{% include "_feature_tabs.html" %}
+<section class="hero">
+  <div>
+    <h1>🛡️ 詳細監査ログ</h1>
+    <p class="lead">削除・編集・参加・処罰・構成変更を、スタッフだけが見られる非公開チャンネルへ記録します（既定 OFF）。</p>
+  </div>
+  <div class="status-strip">
+    <span class="dot {{ 'dot-on' if settings.enabled else 'dot-off' }}"></span>
+    {{ 'ON' if settings.enabled else 'OFF' }} ・ 保存中 {{ events }} 件
+  </div>
+</section>
+
+{% if not can_edit %}<p class="alert alert-warn">この設定の変更は管理者（Administrator）だけが行えます（Discord のコマンドと同じ権限です）。</p>{% endif %}
+{% if saved %}<p class="alert alert-ok">保存しました。{% if bot_running %}次の出来事から新しい設定で記録します。{% else %}Bot が起動していないため、記録は Bot の起動後になります。{% endif %}</p>{% endif %}
+{% if error %}<p class="alert alert-warn">保存できませんでした: {{ error }}</p>{% endif %}
+
+<form method="post" action="/guilds/{{ guild.id }}/logging" class="stack" data-confirm="この内容で監査ログの設定を保存しますか？" data-dirty-form>
+  <input type="hidden" name="csrf" value="{{ csrf }}" />
+
+  <section class="card">
+    <h2>送信先と状態</h2>
+    <p class="muted small">
+      送信先には <b>`@everyone` が閲覧できない非公開のテキストチャンネル</b>だけを選べます（削除されたメッセージの本文や処罰の記録が公開されるため）。
+      設定できるのは Bot が取得した最新の権限情報にもとづきます。
+    </p>
+    <div class="form-grid">
+      <label class="field">
+        <span>ログ送信先チャンネル（非公開のみ）</span>
+        {% if private_channels %}
+        <select name="log_channel_id">
+          <option value="">未設定</option>
+          {% for channel in private_channels %}
+          <option value="{{ channel.id }}" {{ 'selected' if settings.log_channel_id|string == channel.id|string }}>#{{ channel.name }}</option>
+          {% endfor %}
+          {% if settings.log_channel_id and settings.log_channel_id|string not in private_channels|map(attribute='id')|map('string')|list %}
+          <option value="{{ settings.log_channel_id }}" selected>ID {{ settings.log_channel_id }}（いまは非公開と確認できません）</option>
+          {% endif %}
+        </select>
+        <span class="hint">非公開のチャンネルが一覧に出ないときは、Discord で `@everyone` の「チャンネルを見る」を拒否してから再読み込みしてください。</span>
+        {% elif text_channels %}
+        <p class="alert alert-warn small">非公開（`@everyone` が見られない）テキストチャンネルが見つかりませんでした。Discord でチャンネルの権限を設定してください。</p>
+        <input type="text" inputmode="numeric" name="log_channel_id" value="{{ settings.log_channel_id or '' }}" placeholder="例: 123456789012345678" />
+        {% else %}
+        <input type="text" inputmode="numeric" name="log_channel_id" value="{{ settings.log_channel_id or '' }}" placeholder="例: 123456789012345678" />
+        <span class="hint">Bot と同一プロセスで動いているときはチャンネル名から選べます。</span>
+        {% endif %}
+      </label>
+      <label class="field">
+        <span>保持日数（{{ retention_min }}〜{{ retention_max }} 日）</span>
+        <input type="number" min="{{ retention_min }}" max="{{ retention_max }}" step="1" name="retention_days" value="{{ settings.retention_days }}" />
+        <span class="hint">期限を過ぎた記録は自動で削除されます。</span>
+      </label>
+    </div>
+    <label class="check">
+      <input type="checkbox" name="enabled" value="1" {{ 'checked' if settings.enabled }} />
+      <span>🛡️ 詳細監査ログを有効にする</span>
+    </label>
+    <label class="check">
+      <input type="checkbox" name="record_content" value="1" {{ 'checked' if settings.record_content }} />
+      <span>📝 削除・編集されたメッセージの本文も保存する（既定 OFF）</span>
+    </label>
+    <p class="muted small">
+      OFF のあいだは、送信者・チャンネル・時刻・メッセージ ID などのメタ情報だけを扱い、本文は保存も送信もしません。
+      本文には個人情報や相談内容が含まれ得るため、必要だと決めたときだけ ON にしてください。
+    </p>
+  </section>
+
+  <section class="card">
+    <h2>監視から除外するチャンネル</h2>
+    <label class="field">
+      <span>除外するチャンネル</span>
+      {% if text_channels %}
+      <select name="excluded_channel_ids" multiple size="6">
+        {% for channel in text_channels %}
+        <option value="{{ channel.id }}" {{ 'selected' if channel.id in settings.excluded_channel_ids }}>#{{ channel.name }}</option>
+        {% endfor %}
+        {% for channel_id in extra_excluded %}
+        <option value="{{ channel_id }}" selected>ID {{ channel_id }}（一覧にないチャンネル）</option>
+        {% endfor %}
+      </select>
+      <span class="hint">Ctrl / ⌘ を押しながら複数選べます。ログ送信先のチャンネルは自動で外れます。</span>
+      {% else %}
+      <input type="text" name="excluded_channel_ids" value="{{ settings.excluded_channel_ids | join(', ') }}" placeholder="123456789012345678, 234567890123456789" />
+      <span class="hint">チャンネル ID をカンマ区切りで指定します。</span>
+      {% endif %}
+    </label>
+  </section>
+
+  <div class="sticky-actions">
+    <button class="button button-primary" type="submit" {{ 'disabled' if not can_edit }}>この内容で保存する</button>
+    <span class="dirty-indicator" data-dirty-indicator hidden>● 未保存の変更があります</span>
+  </div>
+</form>
+{% endblock %}

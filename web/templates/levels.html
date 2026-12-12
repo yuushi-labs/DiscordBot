@@ -1,0 +1,149 @@
+{% extends "base.html" %}
+{% block title %}レベル{% endblock %}
+{% block content %}
+{% include "_feature_tabs.html" %}
+<section class="hero">
+  <div>
+    <h1>🏆 レベル・XP</h1>
+    <p class="lead">メッセージで XP を貯めてレベルアップする機能と、到達した人へ配る報酬ロールを管理します（既定 OFF）。</p>
+  </div>
+  <div class="status-strip">
+    <span class="dot {{ 'dot-on' if settings.enabled else 'dot-off' }}"></span>
+    {{ 'ON' if settings.enabled else 'OFF' }} ・ 報酬 {{ rewards|length }} 件
+  </div>
+</section>
+
+{% if not can_edit %}<p class="alert alert-warn">この設定の変更は管理者（Administrator）だけが行えます（Discord のコマンドと同じ権限です）。</p>{% endif %}
+{% if saved %}<p class="alert alert-ok">保存しました。{% if bot_running %}Bot 側の設定キャッシュも破棄したので、すぐに反映されます。{% else %}Bot が起動していないため、反映は Bot の起動後になります。{% endif %}</p>{% endif %}
+{% if error %}<p class="alert alert-warn">保存できませんでした: {{ error }}</p>{% endif %}
+
+<form method="post" action="/guilds/{{ guild.id }}/levels" class="stack" data-confirm="この内容でレベル設定を保存しますか？" data-dirty-form>
+  <input type="hidden" name="csrf" value="{{ csrf }}" />
+
+  <section class="card">
+    <h2>基本設定</h2>
+    <label class="check">
+      <input type="checkbox" name="enabled" value="1" {{ 'checked' if settings.enabled }} />
+      <span>🏆 レベル・XP を有効にする</span>
+    </label>
+    <label class="check">
+      <input type="checkbox" name="notify_enabled" value="1" {{ 'checked' if settings.notify_enabled }} />
+      <span>🎉 レベルアップを通知する</span>
+    </label>
+    <div class="form-grid">
+      <label class="field">
+        <span>通知チャンネル（未設定なら投稿されたチャンネルへ）</span>
+        {% if channels %}
+        <select name="notify_channel_id">
+          <option value="">未設定</option>
+          {% for channel in channels %}
+          <option value="{{ channel.id }}" {{ 'selected' if settings.notify_channel_id|string == channel.id|string }}>#{{ channel.name }}</option>
+          {% endfor %}
+          {% if settings.notify_channel_id and settings.notify_channel_id|string not in channels|map(attribute='id')|map('string')|list %}
+          <option value="{{ settings.notify_channel_id }}" selected>ID {{ settings.notify_channel_id }}（一覧にないチャンネル）</option>
+          {% endif %}
+        </select>
+        {% else %}
+        <input type="text" inputmode="numeric" name="notify_channel_id" value="{{ settings.notify_channel_id or '' }}" />
+        {% endif %}
+      </label>
+      <label class="field">
+        <span>クールダウン（秒・{{ cooldown_min }}〜{{ cooldown_max }}）</span>
+        <input type="number" min="{{ cooldown_min }}" max="{{ cooldown_max }}" step="1" name="cooldown_seconds" value="{{ settings.cooldown_seconds }}" />
+        <span class="hint">この間隔より短い連投では XP を加算しません。</span>
+      </label>
+      <label class="field">
+        <span>1 メッセージあたりの XP の下限（{{ xp_min_limit }}〜{{ xp_max_limit }}）</span>
+        <input type="number" min="{{ xp_min_limit }}" max="{{ xp_max_limit }}" step="1" name="xp_min" value="{{ settings.xp_min }}" />
+      </label>
+      <label class="field">
+        <span>1 メッセージあたりの XP の上限（{{ xp_min_limit }}〜{{ xp_max_limit }}）</span>
+        <input type="number" min="{{ xp_min_limit }}" max="{{ xp_max_limit }}" step="1" name="xp_max" value="{{ settings.xp_max }}" />
+      </label>
+    </div>
+  </section>
+
+  <section class="card">
+    <h2>XP の対象から外すチャンネル</h2>
+    <label class="field">
+      <span>除外するチャンネル</span>
+      {% if channels %}
+      <select name="excluded_channel_ids" multiple size="6">
+        {% for channel in channels %}
+        <option value="{{ channel.id }}" {{ 'selected' if channel.id in settings.excluded_channel_ids }}>#{{ channel.name }}</option>
+        {% endfor %}
+        {% for channel_id in extra_excluded %}
+        <option value="{{ channel_id }}" selected>ID {{ channel_id }}（一覧にないチャンネル）</option>
+        {% endfor %}
+      </select>
+      <span class="hint">雑談・作業チャンネルなどを外すと、XP の稼ぎ場を絞れます（Ctrl / ⌘ で複数選択）。</span>
+      {% else %}
+      <input type="text" name="excluded_channel_ids" value="{{ settings.excluded_channel_ids | join(', ') }}" placeholder="123456789012345678, 234567890123456789" />
+      {% endif %}
+    </label>
+  </section>
+
+  <div class="sticky-actions">
+    <button class="button button-primary" type="submit" {{ 'disabled' if not can_edit }}>この内容で保存する</button>
+    <span class="dirty-indicator" data-dirty-indicator hidden>● 未保存の変更があります</span>
+  </div>
+</form>
+
+<section class="card">
+  <h2>🎁 報酬ロール</h2>
+  <p class="muted small">
+    指定したレベルに到達した人へ、そのロールを自動で付与します。付与のたびに「危険な権限を持たない」「Bot のロールより下」などを再検証し、
+    管理者/Mod・除外・隔離に指定しているロールは配れません。
+  </p>
+  {% if rewards %}
+  <div class="table-wrap">
+    <table class="table">
+      <thead><tr><th>レベル</th><th>ロール</th><th>操作</th></tr></thead>
+      <tbody>
+        {% for reward in rewards %}
+        <tr>
+          <td>Lv{{ reward.level }}</td>
+          <td>
+            {% if reward.name %}{{ reward.name }}（ID {{ reward.role_id }}）{% else %}ID {{ reward.role_id }}（削除された可能性）{% endif %}
+            {% if reward.reserved %}<span class="badge badge-warn">{{ reward.reserved }}</span>{% endif %}
+          </td>
+          <td>
+            <form method="post" action="/guilds/{{ guild.id }}/levels/rewards/{{ reward.level }}/delete" data-confirm="Lv{{ reward.level }} の報酬ロールを解除しますか？" class="inline-form">
+              <input type="hidden" name="csrf" value="{{ csrf }}" />
+              <button class="button button-danger" type="submit" {{ 'disabled' if not can_edit }}>解除</button>
+            </form>
+          </td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% else %}
+  <p class="muted small">まだ報酬ロールは設定されていません。</p>
+  {% endif %}
+
+  <form method="post" action="/guilds/{{ guild.id }}/levels/rewards" class="form-grid" data-confirm="このレベルにこの報酬ロールを設定しますか？">
+    <input type="hidden" name="csrf" value="{{ csrf }}" />
+    <label class="field">
+      <span>到達レベル（1〜{{ max_level }}）</span>
+      <input type="number" min="1" max="{{ max_level }}" step="1" name="level" value="5" required />
+    </label>
+    <label class="field">
+      <span>配るロール</span>
+      {% if roles %}
+      <select name="role_id" required>
+        {% for role in roles %}
+        {% set reserved = reserved_roles.get(role.id) %}
+        <option value="{{ role.id }}" {{ 'disabled' if reserved or role.managed }}>{{ role.name }}（ID {{ role.id }}）{% if reserved %} — {{ reserved }}（設定不可）{% elif role.managed %} — 外部連携ロール（設定不可）{% endif %}</option>
+        {% endfor %}
+      </select>
+      {% else %}
+      <input type="text" inputmode="numeric" name="role_id" placeholder="ロール ID" required />
+      {% endif %}
+    </label>
+    <div class="sticky-actions">
+      <button class="button button-primary" type="submit" {{ 'disabled' if not can_edit }}>報酬ロールを設定する</button>
+    </div>
+  </form>
+</section>
+{% endblock %}
