@@ -1052,3 +1052,50 @@ def test_parse_panel_ref_rejects_superscript_digits():
 
     with pytest.raises(ValueError):
         rolepanel_service.parse_panel_ref("²")
+
+
+async def test_create_confirm_uses_confirmation_guild(bot):
+    """確定は Interaction 側の最新ギルドで検査・投稿する（開いたときの古いギルドを使わない）。"""
+    cog: RolePanel = bot.get_cog("RolePanel")
+    role = _role(50)
+    channel = _channel()
+    guild = _guild([role], channels=[channel])
+    member = _member()
+    view = cog._build_create_view(
+        guild=guild, channel=channel, title="色", description="", mode="multi", owner_id=member.id
+    )
+    await _role_select(view).callback(_interaction(user=member, guild=guild, db=bot.db, data={"values": ["50"]}))
+
+    # 再接続後の最新ギルド（同じ ID）では投稿先から外されている。
+    other_channel = _channel()
+    other_channel.permissions_for = lambda target: SimpleNamespace(view_channel=True, send_messages=False)
+    other_guild = _guild([role], channels=[other_channel])
+    interaction = _interaction(user=member, guild=other_guild, db=bot.db)
+    await _button(view, "このロールで作成").callback(interaction)
+
+    channel.send.assert_not_awaited()
+    other_channel.send.assert_not_awaited()
+    assert "作成できません" in interaction.response.send_message.await_args.kwargs["embed"].title
+
+
+async def test_list_prefix_returns_guidance_without_querying(bot, monkeypatch):
+    """プレフィックス実行は一覧を問い合わせず、案内だけ返す。"""
+    from services import rolepanel as rolepanel_service
+
+    cog: RolePanel = bot.get_cog("RolePanel")
+    channel = _channel()
+    guild = _guild([], channels=[channel])
+    ctx = _ctx(guild=guild, channel=channel, author=_member())
+
+    called = False
+
+    async def boom(*_args, **_kwargs):
+        nonlocal called
+        called = True
+        raise AssertionError("一覧を問い合わせてはいけない")
+
+    monkeypatch.setattr(rolepanel_service, "iter_panels", boom)
+    await cog.list_panels.callback(cog, ctx)
+
+    assert called is False
+    assert "`/rolepanel list`" in ctx.reply.await_args.kwargs["embed"].description

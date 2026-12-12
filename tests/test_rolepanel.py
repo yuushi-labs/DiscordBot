@@ -383,3 +383,14 @@ async def test_search_panels_matches_title_and_ids_without_newest_cap(db):
     assert all(panel.guild_id == 1 for panel in by_id)
     # LIKE のワイルドカードは文字として扱う。
     assert await rolepanel.search_panels(db, 1, "%", limit=25) == []
+
+
+async def test_iter_panels_streams_all_rows_in_batches(db):
+    """一覧用の読み取りは 1 つのクエリを分割して返し、上限で打ち切らない。"""
+    for index in range(5):
+        await rolepanel.create_panel(
+            db, message_id=310000000000000000 + index, guild_id=1, channel_id=2, title=f"P{index}", role_ids=[10]
+        )
+    batches = [batch async for batch in rolepanel.iter_panels(db, 1, batch_size=2)]
+    assert [len(batch) for batch in batches] == [2, 2, 1]
+    assert [panel.short_id for batch in batches for panel in batch] == [1, 2, 3, 4, 5]

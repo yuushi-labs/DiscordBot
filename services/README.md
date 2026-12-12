@@ -539,7 +539,7 @@
 | `await update_panel(db, message_id, *, guild_id, ...)` | タイトル・説明・モード・ロールを編集（渡した項目だけ。専用IDは不変、予約ロールとの重なりは `ValueError`）。ロールを変えない編集は `expect_role_ids` で同時変更を検出 |
 | `await move_panel(db, message_id, *, guild_id, new_message_id, new_channel_id)` | 再投稿したメッセージへ付け替え（専用IDはそのまま） |
 | `await restore_panel_location(db, *, guild_id, expected_message_id, message_id, channel_id)` | 再投稿が失敗したとき、登録が `expected_message_id` のままなら元へ戻す（条件付き・`True`/`False`） |
-| `await list_all_panels(db, guild_id, *, page_size)` | ギルドの全パネル（一覧の件数を実際の登録数に合わせる） |
+| `iter_panels(db, guild_id, *, batch_size)` | ギルドの全パネルを 1 つのクエリから分割して順に返す（一覧の件数を実際の登録数に合わせる・非同期ジェネレーター） |
 | `await delete_panel(db, message_id, *, guild_id)` | パネル削除（`guild_id` を渡すとそのギルドのパネルだけ） |
 | `toggle(role_ids, role_id)` | 付け外しの判定（`added` / `removed`） |
 | `plan_toggle(member_role_ids, panel_role_ids, selected, *, multiple)` | 選ばれた全ロールから一括の付け外し計画（`TogglePlan`：`add` / `remove` / `ignored`）を作る（複数選択対応・純粋関数） |

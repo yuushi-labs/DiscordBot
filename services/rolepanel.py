@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import json
+from collections.abc import AsyncIterator
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 
@@ -332,20 +333,25 @@ async def search_panels(
     return [_row(row) for row in rows]
 
 
-async def list_all_panels(db: Database, guild_id: int, *, maximum: int = 10_000) -> list[RolePanel]:
-    """ギルドの全パネルを 1 回のクエリで返す。
+async def iter_panels(db: Database, guild_id: int, *, batch_size: int = 500) -> AsyncIterator[list[RolePanel]]:
+    """ギルドの全パネルを 1 回のクエリで先頭から順に返す（件数を数える一覧用）。
 
-    一覧の件数を「一部の抜き出し」ではなく実際の登録数に合わせるためのもの。
-    ページごとに SELECT すると、途中で削除・作成が入ったときに件数がずれるため、
-    1 つの読み取りで取る（`maximum` は暴走を防ぐ上限）。
+    1 つのカーソルを分割して読むので、ページごとに SELECT し直す場合のように
+    途中の削除・作成で件数がずれない。呼び出し側は返ってきた分だけ数えればよく、
+    全件をメモリに持たなくてよい。
     """
     cursor = await db.conn.execute(
-        "SELECT * FROM rolepanel_panels WHERE guild_id = ? ORDER BY short_id ASC LIMIT ?",
-        (int(guild_id), max(1, int(maximum))),
+        "SELECT * FROM rolepanel_panels WHERE guild_id = ? ORDER BY short_id ASC",
+        (int(guild_id),),
     )
-    rows = await cursor.fetchall()
-    await cursor.close()
-    return [_row(row) for row in rows]
+    try:
+        while True:
+            rows = await cursor.fetchmany(max(1, int(batch_size)))
+            if not rows:
+                break
+            yield [_row(row) for row in rows]
+    finally:
+        await cursor.close()
 
 
 async def _save_role_ids(db: Database, panel: RolePanel) -> RolePanel:

@@ -882,6 +882,18 @@ class RolePanel(commands.Cog):
                 )
 
         async def confirm_once(interaction: discord.Interaction) -> None:
+            # メニューを開いたときのギルドは、再接続（READY）で作り直されると古い写しになる。
+            # 確定は Interaction 側の最新ギルドで行い、同じギルドでなければ拒否する。
+            current_guild = interaction.guild
+            if current_guild is None or current_guild.id != guild.id:
+                state["submitted"] = False
+                await interaction.response.send_message(
+                    embed=error_embed(
+                        "作成できません", "サーバーの情報を取得できませんでした。もう一度お試しください。"
+                    ),
+                    ephemeral=True,
+                )
+                return
             role_ids = [int(role_id) for role_id in state["role_ids"]]  # type: ignore[union-attr]
             if not role_ids:
                 state["submitted"] = False
@@ -894,8 +906,8 @@ class RolePanel(commands.Cog):
                 )
                 return
             # セレクトを表示したあとにロールの権限・設定が変わり得るため、確定時に最新状態で再検証する。
-            settings = await get_settings(self.bot.db, guild.id)
-            problems = role_picker_problems(guild, role_ids, actor=interaction.user, settings=settings)
+            settings = await get_settings(self.bot.db, current_guild.id)
+            problems = role_picker_problems(current_guild, role_ids, actor=interaction.user, settings=settings)
             if problems:
                 state["submitted"] = False
                 await interaction.response.send_message(
@@ -909,7 +921,7 @@ class RolePanel(commands.Cog):
                 return
             # 表示したあとに投稿先の権限も変わり得るため、投稿の直前にもう一度確認する。
             # ギルドの再同期などでチャンネルは作り直されることがあるので、ID から取り直す。
-            current_channel = guild.get_channel(channel.id)
+            current_channel = current_guild.get_channel(channel.id)
             if not isinstance(current_channel, discord.TextChannel):
                 state["submitted"] = False
                 await interaction.response.send_message(
@@ -917,7 +929,7 @@ class RolePanel(commands.Cog):
                     ephemeral=True,
                 )
                 return
-            for target_member, label in ((interaction.user, "あなた"), (guild.me, "Bot")):
+            for target_member, label in ((interaction.user, "あなた"), (current_guild.me, "Bot")):
                 if target_member is None:
                     continue
                 if problem := channel_usable_problem(current_channel, target_member):
@@ -932,7 +944,7 @@ class RolePanel(commands.Cog):
                     return
             await interaction.response.defer(ephemeral=True)
             panel, problem = await self._publish_panel(
-                guild,
+                current_guild,
                 current_channel,
                 title=title,
                 description=description,
@@ -1188,16 +1200,36 @@ class RolePanel(commands.Cog):
     async def list_panels(self, ctx: commands.Context) -> None:
         guild = ctx.guild
         assert guild is not None
-        panels = await rolepanel_service.list_all_panels(self.bot.db, guild.id)
+        # パネルのタイトル・ID は、そのチャンネルを見られない人には見せない。
+        # プレフィックス実行では内容を出さないので、問い合わせる前に案内だけ返す。
+        if ctx.interaction is None:
+            await ctx.reply(
+                embed=info_embed(
+                    "一覧はスラッシュコマンドで表示します",
+                    "パネルの一覧にはタイトルや専用IDが含まれるため、実行した人だけに見える形で表示します。\n"
+                    "`/rolepanel list` を実行してください。",
+                ),
+                mention_author=False,
+            )
+            return
         # 見られないチャンネルのパネルは、タイトルも含めて見せない（管理権限≠閲覧権限）。
-        # 件数は「一部の抜き出し」ではなく、実際の登録数を数える。
-        visible = [panel for panel in panels if panel_access_problem(guild, panel, ctx.author) is None]
-        visible.sort(key=lambda panel: panel.created_at, reverse=True)
-        hidden = len(panels) - len(visible)
-        embed = info_embed("ロールパネル一覧", f"登録数: {len(visible)} 件")
-        if not visible:
+        # 件数は「一部の抜き出し」ではなく、実際の登録数を数える（1 回のクエリを分割して読む）。
+        visible_count = 0
+        hidden = 0
+        newest: list[rolepanel_service.RolePanel] = []
+        async for batch in rolepanel_service.iter_panels(self.bot.db, guild.id):
+            for panel in batch:
+                if panel_access_problem(guild, panel, ctx.author) is not None:
+                    hidden += 1
+                    continue
+                visible_count += 1
+                newest.append(panel)
+                newest.sort(key=lambda item: item.created_at, reverse=True)
+                del newest[10:]
+        embed = info_embed("ロールパネル一覧", f"登録数: {visible_count} 件")
+        if not visible_count:
             embed.add_field(name="パネルなし", value="`/rolepanel create` で作成できます。", inline=False)
-        for panel in visible[:10]:
+        for panel in newest:
             channel = guild.get_channel(panel.channel_id)
             embed.add_field(
                 name=_clip(f"#{panel.short_id} {panel.title}", 100),
@@ -1211,18 +1243,7 @@ class RolePanel(commands.Cog):
             )
         if hidden:
             embed.set_footer(text=f"見る権限の無いチャンネルのパネル {hidden} 件は表示していません。")
-        # パネルのタイトル・ID は、そのチャンネルを見られない人には見せない。
-        if ctx.interaction is not None:
-            await ctx.interaction.response.send_message(embed=embed, ephemeral=True)
-            return
-        await ctx.reply(
-            embed=info_embed(
-                "一覧はスラッシュコマンドで表示します",
-                "パネルの一覧にはタイトルや専用IDが含まれるため、実行した人だけに見える形で表示します。\n"
-                "`/rolepanel list` を実行してください。",
-            ),
-            mention_author=False,
-        )
+        await ctx.interaction.response.send_message(embed=embed, ephemeral=True)
 
     # ------------------------------------------------------------------ #
     # 再生成・削除・編集
