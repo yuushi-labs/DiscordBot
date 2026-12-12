@@ -84,16 +84,26 @@ def _is_stale(updated_at: str | None, *, now: datetime | None = None, seconds: i
     return (now or datetime.now(UTC)) - parsed >= timedelta(seconds=seconds)
 
 
-def mark_active(db: Database, message_id: int) -> None:
+def mark_active(db: Database, message_id: int, *, token: str | None = None) -> None:
     """このプロセスで処置を実行中であることを記録する（プロセス内のみ）。
 
     実行中の確認を「中断」と誤認して二重に処置しないため、claim 直後に呼び、
-    完了・失敗時に `unmark_active()` で外す。
+    完了・失敗時に `unmark_active()` で外す。`token` を渡すと、その取得
+    （`claim()` が返す `claim_token`）の所有者として記録し、別の取得の保護を
+    誤って外さないようにする。
     """
     db.active_claims.add(message_id)
+    if token is not None:
+        db.active_owners[message_id] = str(token)
 
 
-def unmark_active(db: Database, message_id: int) -> None:
+def unmark_active(db: Database, message_id: int, *, token: str | None = None) -> None:
+    """実行中の記録を外す。`token` を渡した場合、別の取得が保護していれば外さない。"""
+    if token is not None:
+        owner = db.active_owners.get(message_id)
+        if owner is not None and owner != str(token):
+            return
+        db.active_owners.pop(message_id, None)
     db.active_claims.discard(message_id)
 
 

@@ -13,6 +13,7 @@ COGS = (
     "cogs.admin",
     "cogs.logging",
     "cogs.levels",
+    "cogs.sticky",
     "cogs.antiraid",
     "cogs.rolepanel",
     "cogs.welcome",

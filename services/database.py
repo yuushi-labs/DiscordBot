@@ -17,7 +17,7 @@ from typing import Any
 
 import aiosqlite
 
-SCHEMA_VERSION = 13
+SCHEMA_VERSION = 15
 
 SCHEMA_V1 = """
 CREATE TABLE IF NOT EXISTS schema_version (
@@ -499,6 +499,56 @@ CREATE INDEX IF NOT EXISTS idx_level_pending_rewards_guild
 """
 
 
+# v14: スティッキーメッセージ（`sticky`）。ギルドごとの明示 opt-in（既定 OFF）と、
+# チャンネルごとの本文・投稿済みメッセージ ID・一時停止。
+#
+# - 設定行が無い・OFF のギルドはメッセージを受信しても何もしない。
+# - 新着のたびに貼り直さないよう、デバウンスと再投稿間隔の下限をギルド単位で持つ。
+# - `last_message_id` は、いまチャンネルに貼ってある 1 件。再起動後もこれを使って
+#   古い 1 件を消してから貼り直す（重複したスティッキーを残さない）。
+# - `paused_reason` は自動で停止した理由（権限不足など）。手動の一時停止では NULL。
+# - `pending_since` は送信の直前に記録する「送信中」の印。送信の途中でプロセスが止まっても、
+#   再起動後にチャンネルの直近メッセージと照合して投稿 ID を引き継げるようにする。
+SCHEMA_V14 = """
+CREATE TABLE IF NOT EXISTS sticky_config (
+    guild_id             INTEGER PRIMARY KEY,
+    enabled              INTEGER NOT NULL DEFAULT 0,
+    debounce_seconds     INTEGER NOT NULL DEFAULT 5,
+    min_interval_seconds INTEGER NOT NULL DEFAULT 20,
+    updated_at           TEXT    NOT NULL,
+    updated_by           INTEGER
+);
+
+CREATE TABLE IF NOT EXISTS sticky_messages (
+    guild_id        INTEGER NOT NULL,
+    channel_id      INTEGER NOT NULL,
+    content         TEXT    NOT NULL,
+    paused          INTEGER NOT NULL DEFAULT 0,
+    paused_reason   TEXT,
+    pending_since   TEXT,
+    last_message_id INTEGER,
+    last_posted_at  TEXT,
+    post_count      INTEGER NOT NULL DEFAULT 0,
+    created_at      TEXT    NOT NULL,
+    created_by      INTEGER,
+    updated_at      TEXT    NOT NULL,
+    updated_by      INTEGER,
+    PRIMARY KEY (guild_id, channel_id)
+);
+CREATE INDEX IF NOT EXISTS idx_sticky_messages_guild
+    ON sticky_messages (guild_id, created_at);
+"""
+
+
+# v15: 送信中の印に「送信した本文」を持たせる。
+#
+# - 送信の直前に `pending_content` へ実際に送る本文を保存する。照合は登録の現在の本文では
+#   なくこの本文と比べる（送信後に `/sticky set` で本文を変えても、以前の送信を見失わない）。
+SCHEMA_V15 = """
+ALTER TABLE sticky_messages ADD COLUMN pending_content TEXT;
+"""
+
+
 MIGRATIONS: tuple[tuple[int, str], ...] = (
     (1, SCHEMA_V1),
     (2, SCHEMA_V2),
@@ -513,6 +563,8 @@ MIGRATIONS: tuple[tuple[int, str], ...] = (
     (11, SCHEMA_V11),
     (12, SCHEMA_V12),
     (13, SCHEMA_V13),
+    (14, SCHEMA_V14),
+    (15, SCHEMA_V15),
 )
 
 
@@ -568,6 +620,9 @@ class Database:
         # このプロセスで実行中の確認メッセージ（`message.id`）。
         # プロセス停止で残った `executing` と、今も動いている処置を区別するために使う。
         self.active_claims: set[int] = set()
+        # 実行中の確認ごとの所有者（`claim_token`）。古いハンドラが、別の取得の保護を
+        # 解除しないようにするために持つ。
+        self.active_owners: dict[int, str] = {}
 
     @property
     def conn(self) -> aiosqlite.Connection:

@@ -67,6 +67,13 @@ GENRES: tuple[Genre, ...] = (
         cog_names=("Levels",),
     ),
     Genre(
+        key="sticky",
+        label="固定メッセージ",
+        emoji="📌",
+        summary="チャンネルの下部に残る固定メッセージ（スティッキー）の登録と貼り直しです。",
+        cog_names=("Sticky",),
+    ),
+    Genre(
         key="tickets",
         label="チケット",
         emoji="🎫",
