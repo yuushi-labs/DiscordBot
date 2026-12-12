@@ -259,7 +259,12 @@ def normalize_text(text: str, *, max_chars: int = DEFAULT_MAX_INPUT_CHARS) -> st
         # マスク対象（メール・URL・電話番号）の途中で切らないよう、トークンの境界までずらす。
         cut = _safe_head_cut(value, head)
         end = _safe_tail_cut(value, len(value) - tail)
-        value = f"{value[:cut]} … {value[end:]}"
+        tail_text = value[end:]
+        if _inside_token(value, end):
+            # 区切りの無い長いトークンの途中から始まる末尾は、切れた URL・メールの断片に
+            # なり得るので落とす（先頭側は、URL ならホストだけに伏せる `_URL` が効く）。
+            tail_text = _drop_leading_token(tail_text)
+        value = f"{value[:cut]} … {tail_text}"
     # ロール→チャンネル→ユーザーの順（`<@&123>` をユーザー扱いしない）。
     value = _MENTION_ROLE.sub("@role", value)
     value = _MENTION_CHANNEL.sub("#channel", value)
@@ -293,23 +298,47 @@ _TOKEN_CHARS: Final[frozenset[str]] = frozenset(
     "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._%+-@:/?#=&~"
 )
 
+# 切り位置をトークンの境界へずらす上限（文字）。これを超える長さのトークンしか無い本文では、
+# 境界に合わせると本文が消えるため、途中で切る（`_safe_head_cut` / `_safe_tail_cut`）。
+_TOKEN_SNAP_MAX: Final[int] = 96
+
 
 def _inside_token(text: str, position: int) -> bool:
     return 0 < position < len(text) and text[position - 1] in _TOKEN_CHARS and text[position] in _TOKEN_CHARS
 
 
 def _safe_head_cut(text: str, position: int) -> int:
-    """先頭側の切り位置を、トークン（メール等）の途中にならない位置まで戻す。"""
-    while position > 0 and _inside_token(text, position):
+    """先頭側の切り位置を、トークン（メール等）の途中にならない位置まで戻す。
+
+    戻す量は `_TOKEN_SNAP_MAX` 文字まで。区切りの無い長い本文（ASCII だけの長文・
+    base64 など）では、いくらでも戻れてしまうと先頭側が丸ごと消えて本文が "…" だけに
+    なるため、そこまで戻れなければ途中で切る（本文を送らないよりは送る）。
+    """
+    limit = max(0, position - _TOKEN_SNAP_MAX)
+    while position > limit and _inside_token(text, position):
         position -= 1
     return position
 
 
 def _safe_tail_cut(text: str, position: int) -> int:
-    """末尾側の切り位置を、トークンの途中にならない位置まで進める。"""
-    while position < len(text) and _inside_token(text, position):
+    """末尾側の切り位置を、トークンの途中にならない位置まで進める（最大 `_TOKEN_SNAP_MAX` 文字）。"""
+    limit = min(len(text), position + _TOKEN_SNAP_MAX)
+    while position < limit and _inside_token(text, position):
         position += 1
     return position
+
+
+def _drop_leading_token(text: str) -> str:
+    """先頭がトークンの途中から始まっているとき、その断片を落とす。
+
+    トークンの上限まで動かしても区切りが見つからなかった場合（`_safe_tail_cut`）に使う。
+    途中で切れた URL・メールは、マスクの正規表現（スキームやドメインが揃っている前提）に
+    当たらず、パス・クエリ・ローカル部がそのまま残り得るため、断片ごと捨てる。
+    """
+    index = 0
+    while index < len(text) and text[index] in _TOKEN_CHARS:
+        index += 1
+    return text[index:]
 
 
 def _url_placeholder(url: str) -> str:
