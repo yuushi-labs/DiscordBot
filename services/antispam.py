@@ -103,12 +103,30 @@ _INVITE_PATH_HOSTS = frozenset({"discord.com", "discordapp.com", "www.discord.co
 _INVITE_CODE_RE = re.compile(r"[A-Za-z0-9-]+\Z")
 
 
+def _closes_ipv6_authority(url: str) -> bool:
+    """末尾の `]` が IPv6 ホストの閉じ括弧か（`[` 〜 `]` がホスト部分だけのとき）。"""
+    _, separator, rest = url.partition("://")
+    if not separator:
+        return False
+    authority = re.split(r"[/?#]", rest, maxsplit=1)[0]
+    return (
+        authority.startswith("[")
+        and authority.endswith("]")
+        and authority.count("[") == 1
+        and authority.count("]") == 1
+    )
+
+
 def _strip_url_trail(url: str) -> str:
-    """URL 末尾の句読点を落とす（IPv6 ホストの閉じ括弧 `]` は残す）。"""
+    """URL 末尾の句読点を落とす（IPv6 ホストの閉じ括弧 `]` は残す）。
+
+    角括弧で囲んで貼られた URL（`[https://…]`）の閉じ括弧は落とす。ホスト部分が
+    `[… ]` になっているときだけ IPv6 の閉じ括弧として残す。
+    """
     cleaned = url
     while cleaned and cleaned[-1] in _URL_TRAIL:
-        if cleaned[-1] == "]" and cleaned.count("]") <= cleaned.count("["):
-            break  # 対応する `[` がある閉じ括弧（IPv6 ホストの一部）
+        if cleaned[-1] == "]" and _closes_ipv6_authority(cleaned):
+            break
         cleaned = cleaned[:-1]
     return cleaned
 

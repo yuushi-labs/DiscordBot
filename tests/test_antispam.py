@@ -532,3 +532,11 @@ def test_long_limit_is_applied_to_the_core():
     # 核そのものが上限を超えるものは完全一致だけ。
     long_core = "無料配布中です。" + "あ" * 600
     assert antispam.is_similar_cross_user(long_core, long_core[:-1] + "い") is False
+
+
+def test_wrapped_link_with_literal_bracket_matches_bare():
+    # 5-3: 角括弧で囲んだ URL でも、URL の中に `[` がある場合に素の URL と同じキーになる。
+    assert antispam.extract_links("[https://example.com/?q=[x]]") == antispam.extract_links(
+        "https://example.com/?q=[x]"
+    )
+    assert antispam.extract_links("https://example.com/a[b]") == {"https://example.com/a[b"}

@@ -498,3 +498,25 @@ async def test_alert_shows_queued_members(bot, db):
     values = " ".join(field.value for field in embed.fields)
     assert "加算待ち" in " ".join(f.name for f in embed.fields)
     assert "1 人は判定後に加算" in values
+
+
+async def test_queued_members_respect_cooldown(bot, db):
+    # 5-2: クールダウン中の人は「加算待ち」に数えない（実際に加算されない人を見せない）。
+    await _enable(db)
+    cog = _cog(bot)
+    channel = _channel()
+    settings = await guild_settings.get_settings(db, GUILD)
+    cog._cross_heat[(GUILD, 9830)] = 100.9  # 直前に加算済み（クールダウン中）
+    history = (
+        antispam.ChannelPost(author_id=9830, content="参加しませんか a8F3kL9z", timestamp=100.0),
+        antispam.ChannelPost(author_id=9831, content="参加しませんか x7K2pQ9", timestamp=100.4),
+    )
+    cog._pending_local[(GUILD, 9830)] = 1
+    cog._pending_local[(GUILD, 9831)] = 1
+    message = _message("参加しませんか m4N8vB2", author=_member(9832), channel=channel)
+    await cog._handle_cross_spam(message, settings, 101.0, set(), history=history)
+    assert (GUILD, 9830) not in cog._deferred_cross  # クールダウン中は積まない
+    assert (GUILD, 9831) in cog._deferred_cross
+    embed = channel.guild.get_channel(LOG_CHANNEL).send.await_args.kwargs["embed"]
+    values = " ".join(field.value for field in embed.fields)
+    assert "1 人は判定後に加算" in values

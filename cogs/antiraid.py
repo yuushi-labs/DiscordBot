@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 import time
 from collections import defaultdict, deque
+from collections.abc import Awaitable, Callable
 from contextlib import suppress
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any
@@ -1115,8 +1116,14 @@ class AntiRaid(commands.Cog):
             heat_key = (message.guild.id, user_id)
             if heat_key in self._pending_local:
                 # その人の個人単位の判定が終わるまで加算を後回しにする（処置段階を押し上げない）。
-                self._deferred_cross.setdefault(heat_key, (weight, message.channel.id))
-                queued.append(user_id)
+                # クールダウン中の人・すでに積んでいる人は「加算待ち」に数えない
+                # （通知で実際には加算されない人を待ちとして見せない）。
+                last_heat = self._cross_heat.get(heat_key)
+                if last_heat is not None and now - last_heat < tuning.CROSS_SPAM_CLUSTER_COOLDOWN_SECONDS:
+                    continue
+                if heat_key not in self._deferred_cross:
+                    self._deferred_cross[heat_key] = (weight, message.channel.id)
+                    queued.append(user_id)
                 continue
             total_heat = await self._add_cross_heat(
                 message,
@@ -1161,15 +1168,24 @@ class AntiRaid(commands.Cog):
         # 個人単位の判定が終わるまでは「判定中」として登録する（履歴に載せる前に行い、
         # 別のハンドラが先にクラスタの Heat を加算して処置段階を押し上げないようにする）。
         self._pending_local[key] = self._pending_local.get(key, 0) + 1
-        try:
-            await self._process_message(message, settings, key, history, now)
-        finally:
+
+        async def release() -> None:
+            """「判定中」を 1 つ解除する（最後の 1 つなら後回しにした加算を反映する）。"""
             remaining = self._pending_local.get(key, 1) - 1
             if remaining > 0:
                 self._pending_local[key] = remaining
-            else:
-                self._pending_local.pop(key, None)
-                await self._flush_deferred_cross(message, settings, key)
+                return
+            self._pending_local.pop(key, None)
+            await self._flush_deferred_cross(message, settings, key)
+
+        released = False
+        try:
+            await self._process_message(message, settings, key, history, now, on_local_done=release)
+            released = True
+        finally:
+            if not released:
+                # 判定の途中で失敗しても「判定中」を残さない。
+                await release()
 
     async def _process_message(
         self,
@@ -1178,7 +1194,15 @@ class AntiRaid(commands.Cog):
         key: tuple[int, int],
         history: deque[tuple[float, str]],
         now: float,
+        *,
+        on_local_done: Callable[[], Awaitable[None]],
     ) -> None:
+        """1 投稿分の判定。個人単位の判定が終わった時点で「判定中」を解除する。
+
+        「判定中」のあいだは他のハンドラがこの投稿者へクラスタの Heat を加算しない。
+        ゆっくりした後続処理（通知・スローモード・AI 判定）まで待たせないよう、
+        個人単位の判定が終わったらすぐ解除する。
+        """
         # チャンネル履歴は待ち合わせの前に記録する（後から届いた投稿を先に処理したときに、
         # 時刻の順序と時間窓がずれないように）。自分の投稿は判定で同じ投稿者として除外される。
         channel_posts = self._channel_recent[(message.guild.id, message.channel.id)]
@@ -1202,8 +1226,11 @@ class AntiRaid(commands.Cog):
 
         # 個人単位の判定を先に確定させる（分散スパムの Heat が同じ投稿の処置段階を
         # 押し上げないように、処置を決めた後にクラスタを見る）。
-        if signals:
-            await self._handle_local_signals(message, settings, key, signals)
+        try:
+            if signals:
+                await self._handle_local_signals(message, settings, key, signals)
+        finally:
+            await on_local_done()
 
         # 複数人の分散スパム（クロスユーザー連投）。個人単位のシグナルが無くても、
         # チャンネル内で別ユーザーの投稿と類似又は同じリンクでつながれば検知する。
