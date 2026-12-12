@@ -1638,8 +1638,9 @@ def create_app(
         # 権限のない利用者が書き込みまで通ってしまう。
         dropped_unchanged_roles = False
         for key in ("admin_role_ids", "exempt_role_ids"):
-            if key in payload and payload[key] is not None:
+            if key in payload:
                 try:
+                    # null も「空のリスト」として扱う（認可・保存の解釈にそろえる）。
                     parsed_role_ids = _require_int_list(payload[key], field_name="ロール")
                 except ValueError as error:
                     raise HTTPException(status_code=400, detail=str(error)) from error

@@ -860,10 +860,10 @@ def test_api_settings_normalizes_role_ids_before_comparing(seeded):
         app = create_app(settings=web_settings(seeded.parent), oauth_client=FakeOAuth())
         with TestClient(app) as client:
             me = login(client)
-            # 文字列でも同じ ID 集合なら「変更なし」（書き込まない）。
+            # 表記が揺れていても（"01"・数値）同じ ID 集合なら「変更なし」（書き込まない）。
             response = client.put(
                 f"/api/guilds/{MANAGE_GUILD_ONLY}/settings",
-                json={"csrf": me["csrf"], "admin_role_ids": ["1", "2"]},
+                json={"csrf": me["csrf"], "admin_role_ids": ["01", 2]},
             )
             assert response.status_code == 200
             assert client.get(f"/api/guilds/{MANAGE_GUILD_ONLY}/settings").json()["admin_role_ids"] == [2, 1]
@@ -873,6 +873,32 @@ def test_api_settings_normalizes_role_ids_before_comparing(seeded):
                 json={"csrf": me["csrf"], "admin_role_ids": ["2", "1", "5"]},
             )
             assert denied.status_code == 403
+    finally:
+        bot_bridge.set_snapshot({"ready": False, "guilds": [], "latency_ms": None})
+
+
+def test_api_settings_null_role_list_is_treated_as_empty(seeded):
+    """null は「空のリスト」として扱い、保存済みのロールを権限なしで消させない。"""
+
+    async def seed() -> None:
+        database = Database(seeded)
+        await database.connect()
+        await guild_settings.update_settings(database, MANAGE_GUILD_ONLY, admin_role_ids=[1])
+        await database.close()
+
+    asyncio.run(seed())
+    bot_bridge.set_snapshot(_ROLE_SNAPSHOT)
+    try:
+        app = create_app(settings=web_settings(seeded.parent), oauth_client=FakeOAuth())
+        with TestClient(app) as client:
+            me = login(client)
+            # 保存済みと違う（＝消す）指定なので、ロール変更の権限が無ければ 403。
+            denied = client.put(
+                f"/api/guilds/{MANAGE_GUILD_ONLY}/settings",
+                json={"csrf": me["csrf"], "admin_role_ids": None},
+            )
+            assert denied.status_code == 403
+            assert client.get(f"/api/guilds/{MANAGE_GUILD_ONLY}/settings").json()["admin_role_ids"] == [1]
     finally:
         bot_bridge.set_snapshot({"ready": False, "guilds": [], "latency_ms": None})
 
