@@ -1391,15 +1391,18 @@ async def test_reconcile_keeps_the_mark_when_the_history_is_truncated(bot, db):
     await sticky_service.upsert_sticky(db, GUILD, CHANNEL, "本文")
     sticky = await sticky_service.get_sticky(db, GUILD, CHANNEL)
     assert await sticky_service.begin_send(db, GUILD, CHANNEL, expected_created_at=sticky.created_at)
-    # ほかの人の投稿 200 件のあとに、自分の投稿（見きれない位置）。
-    messages = [_bot_message(800 + index, "新着") for index in range(200)] + [_bot_message(700)]
+    # 200 件の中に自分の投稿らしきものが 1 件あっても、見きれていない以上は引き継がない。
+    messages = [_bot_message(800 + index, "新着") for index in range(199)] + [_bot_message(700)]
+    messages += [_bot_message(999)]
     channel = _HistoryChannel(messages)
     guild = SimpleNamespace(id=GUILD, me=SimpleNamespace(id=1), get_channel=lambda channel_id: channel)
 
     with _patched_guild(cog, guild):
         assert await cog._reconcile_channel(GUILD, CHANNEL) is False
 
-    assert (await sticky_service.get_sticky(db, GUILD, CHANNEL)).pending_since is not None
+    kept = await sticky_service.get_sticky(db, GUILD, CHANNEL)
+    assert kept.last_message_id is None
+    assert kept.pending_since is not None
 
 
 async def test_post_waits_for_the_interval_after_adopting(bot, db):
@@ -1554,11 +1557,22 @@ async def test_list_stays_within_the_embed_limit(bot, db, monkeypatch):
     ctx = _Ctx(guild, channel)
     monkeypatch.setattr(cog, "_slash", staticmethod(lambda ctx: True))
 
+    # 25 件すべてが収まるときは、省略の案内を出さずに最後の 1 件まで表示する。
     await cog.list_command(ctx)
-
     embed = ctx.sent[0]
     assert len(embed) <= 6000
-    assert any(field.name == "ほか" for field in embed.fields)
+    assert len(embed.fields) == sticky_service.MAX_STICKIES_PER_GUILD
+    assert all(field.name != "ほか" for field in embed.fields)
+
+    # 予算が足りないときは、入るところまで表示して残りを件数で伝える。
+    from cogs import sticky as sticky_module
+
+    monkeypatch.setattr(sticky_module, "LIST_EMBED_BUDGET", 800)
+    ctx.sent.clear()
+    await cog.list_command(ctx)
+    limited = ctx.sent[0]
+    assert len(limited) <= 6000
+    assert any(field.name == "ほか" for field in limited.fields)
 
 
 async def test_prune_removes_a_channel_deleted_while_offline(bot, db, monkeypatch):
@@ -1620,3 +1634,48 @@ async def test_reconcile_does_not_guess_between_identical_messages(bot, db):
     kept = await sticky_service.get_sticky(db, GUILD, CHANNEL)
     assert kept.last_message_id is None
     assert kept.pending_since is not None
+
+
+async def test_prune_runs_for_a_disabled_guild(bot, db):
+    """機能が OFF でも、消えたチャンネルの登録は片付ける（上限の枠を無駄に使わない）。"""
+    cog = bot.get_cog("Sticky")
+    await sticky_service.upsert_sticky(db, GUILD, CHANNEL, "本文")
+
+    async def missing_channel(channel_id):
+        raise discord.NotFound(SimpleNamespace(status=404, reason="Not Found"), "Unknown Channel")
+
+    guild = SimpleNamespace(
+        id=GUILD,
+        me=SimpleNamespace(id=1),
+        get_channel=lambda channel_id: None,
+        fetch_channel=missing_channel,
+    )
+
+    await cog._prune_guild_missing_channels(guild)
+
+    assert await sticky_service.get_sticky(db, GUILD, CHANNEL) is None
+
+
+async def test_force_remove_keeps_the_marker_when_deletion_fails(bot, db, monkeypatch):
+    """force でも、投稿を消せなかったときは印を残す（次の貼り直しで二重にしない）。"""
+    cog = bot.get_cog("Sticky")
+    await sticky_service.save_config(db, GUILD, enabled=True)
+    await sticky_service.upsert_sticky(db, GUILD, CHANNEL, "本文")
+    sticky = await sticky_service.get_sticky(db, GUILD, CHANNEL)
+    assert await sticky_service.begin_send(db, GUILD, CHANNEL, content="本文", expected_created_at=sticky.created_at)
+    # 送信済みの投稿 ID がある状態にする（印も残したまま）。
+    await db.write(
+        "UPDATE sticky_messages SET last_message_id = ? WHERE guild_id = ? AND channel_id = ?",
+        (900, GUILD, CHANNEL),
+    )
+    forbidden = discord.Forbidden(SimpleNamespace(status=403, reason="Forbidden"), "Missing Permissions")
+    channel = _FakeChannel(delete_error=forbidden)
+    guild = SimpleNamespace(id=GUILD, me=SimpleNamespace(id=1), get_channel=lambda channel_id: channel)
+
+    with _patched_guild(cog, guild), pytest.raises(discord.Forbidden):
+        await cog.delete_sticky(GUILD, CHANNEL, actor_id=7, allow_unresolved=True)
+
+    kept = await sticky_service.get_sticky(db, GUILD, CHANNEL)
+    assert kept is not None
+    assert kept.pending_since is not None
+    assert kept.pending_content == "本文"

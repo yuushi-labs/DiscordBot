@@ -164,21 +164,25 @@ class StickyRemoveView(discord.ui.View):
                 expected_created_at=expected_created_at,
                 allow_unresolved=bool(state.payload.get("force")),
             )
-        except SendingUnresolved:
+        except SendingUnresolved as exc:
             # 送信途中の投稿が残っているかもしれない。投稿 ID を知らないまま登録を消すと、
             # 孤児の投稿がチャンネルに残る。照合できるまで削除しない。
             released = await view_state.release_claim(
                 db, interaction.message.id, token=state.payload.get("claim_token")
             )
-            hint = (
+            retry = (
                 "もう一度このボタンを押してください。"
                 if released
                 else "この確認は再実行できないため、`/sticky remove` からやり直してください。"
             )
+            reason = _safe_text(str(exc)) if str(exc) else "前回の貼り直しの結果を確かめられませんでした。"
             await interaction.followup.send(
                 embed=error_embed(
                     "送信の結果を確認できないため、削除しませんでした（登録は残しています）",
-                    f"前回の貼り直しが完了したか確かめられませんでした。少し待ってから{hint}",
+                    f"理由: {reason}\n"
+                    f"少し待ってから{retry} それでも消せないときは、チャンネルの投稿を確認したうえで "
+                    "`/sticky remove ... force: true` を実行すると、登録と送信の印を消せます"
+                    "（残った投稿は手動で削除してください）。",
                 ),
                 ephemeral=True,
                 allowed_mentions=discord.AllowedMentions.none(),
@@ -315,6 +319,8 @@ class Sticky(commands.Cog):
         self._force_channels: set[int] = set()
         # ギルド設定とスティッキーの短いキャッシュ。
         self._cache: dict[int, tuple[sticky_service.GuildStickies, float]] = {}
+        # 照合できなかった理由（チャンネル ID → 理由）。削除確認の案内に使う。
+        self._reconcile_notes: dict[int, str] = {}
         # ギルドごとの設定変更（ON/OFF）と予約・取消のロック。
         # 「OFF を読む → 別の管理者が ON にして予約 → 古い OFF の処理がその予約を取り消す」
         # という競合を、同じギルドの設定変更を直列化して防ぐ。
@@ -342,6 +348,7 @@ class Sticky(commands.Cog):
         self._force_channels.clear()
         self._locks.clear()
         self._config_locks.clear()
+        self._reconcile_notes.clear()
         self._cache.clear()
 
     @commands.Cog.listener()
@@ -362,8 +369,6 @@ class Sticky(commands.Cog):
             state = await self._guild_state(guild.id, fresh=True)
         except Exception:
             logger.exception("スティッキーの設定を読めませんでした guild=%s", guild.id)
-            return
-        if not state.config.enabled:
             return
         for channel_id in list(state.stickies):
             if guild.get_channel(channel_id) is not None:
@@ -412,8 +417,10 @@ class Sticky(commands.Cog):
                 return False
         if sticky is None:
             # 登録が無い（印を保持する行も無い）。
+            self._reconcile_notes.pop(channel_id, None)
             return True
         if sticky.pending_since is None:
+            self._reconcile_notes.pop(channel_id, None)
             return True
         guild = self.bot.get_guild(guild_id)
         if guild is None:
@@ -423,6 +430,7 @@ class Sticky(commands.Cog):
                 guild_id,
                 channel_id,
             )
+            self._reconcile_notes[channel_id] = "サーバーが見つかりません"
             return False
         channel = guild.get_channel(channel_id)
         if channel is None:
@@ -436,6 +444,7 @@ class Sticky(commands.Cog):
                 logger.warning(
                     "送信途中のスティッキーのチャンネルを取得できませんでした guild=%s channel=%s", guild_id, channel_id
                 )
+                self._reconcile_notes[channel_id] = "チャンネルを取得できません"
                 return False
         # 履歴を読む権限が無いと、履歴は空で返る。「投稿が無い」と取り違えないよう先に確かめる。
         member = guild.me
@@ -445,6 +454,7 @@ class Sticky(commands.Cog):
                 guild_id,
                 channel_id,
             )
+            self._reconcile_notes[channel_id] = "メッセージ履歴を読む権限がありません"
             return False
         since = parse_datetime(sticky.pending_since)
         cutoff = since - timedelta(seconds=RECONCILE_CLOCK_SKEW_SECONDS) if since is not None else None
@@ -476,16 +486,26 @@ class Sticky(commands.Cog):
             logger.warning(
                 "送信途中のスティッキーを照合できませんでした（印を残します）guild=%s channel=%s", guild_id, channel_id
             )
+            self._reconcile_notes[channel_id] = "メッセージ履歴を取得できません"
             return False
         except Exception:
             logger.exception(
                 "送信途中のスティッキーの照合に失敗しました（印を残します）guild=%s channel=%s", guild_id, channel_id
             )
+            self._reconcile_notes[channel_id] = "メッセージ履歴を取得できません"
+            return False
+        if truncated:
+            # 履歴を見きれていない。1 件だけ見つかっても、それが唯一とは限らないので引き継がない。
+            logger.warning(
+                "送信途中のスティッキーを探しきれませんでした（印を残します）guild=%s channel=%s",
+                guild_id,
+                channel_id,
+            )
+            self._reconcile_notes[channel_id] = "メッセージ履歴を 200 件さかのぼっても見つかりません"
             return False
         # 同じ本文の投稿が 1 件だけなら、それを引き継ぐ。複数あるときは、どれが送信した
         # ものか履歴から区別できないので、取り違えて別の投稿を消さないよう印を残して
-        # 管理者の確認に回す（`/sticky remove force` で印ごと片付けられる）。
-        adopted = candidates[0] if len(candidates) == 1 else None
+        # 管理者の確認に回す（`/sticky remove force: true` で片付けられる）。
         if len(candidates) > 1:
             logger.warning(
                 "送信途中のスティッキーと本文が同じ投稿が複数あるため、引き継ぎません（印を残します）"
@@ -494,18 +514,13 @@ class Sticky(commands.Cog):
                 channel_id,
                 len(candidates),
             )
+            self._reconcile_notes[channel_id] = "同じ本文の投稿が複数あり、どれが送ったものか決められません"
+            return False
+        adopted = candidates[0] if candidates else None
         if adopted is None:
-            if len(candidates) > 1:
-                # 区別できず引き継げない。印を残して止める（force での片付けを案内）。
-                return False
-            if truncated:
-                logger.warning(
-                    "送信途中のスティッキーを探しきれませんでした（印を残します）guild=%s channel=%s",
-                    guild_id,
-                    channel_id,
-                )
-                return False
+            # 印より後の投稿に見つからなかった＝送信は届いていない。印だけ消す。
             await sticky_service.clear_sending(self.bot.db, guild_id, channel_id)
+            self._reconcile_notes.pop(channel_id, None)
             return True
         ok = await sticky_service.adopt_message(
             self.bot.db,
@@ -532,6 +547,7 @@ class Sticky(commands.Cog):
             channel_id,
             adopted.id,
         )
+        self._reconcile_notes.pop(channel_id, None)
         return True
 
     # -- キャッシュ -----------------------------------------------------------
@@ -1174,15 +1190,19 @@ class Sticky(commands.Cog):
             if sticky.pending_since is not None:
                 # 送信途中の投稿が残っているかもしれない。照合できるまで削除しない
                 # （投稿 ID を知らないまま登録を消すと、孤児の投稿が残る）。
+                if not allow_unresolved and not await self._reconcile_channel_locked(
+                    guild_id, channel_id, sticky=sticky
+                ):
+                    # 印はそのまま残す（登録を消すときに一緒に消える。途中で失敗しても
+                    # 印が残り、次の貼り直しで二重にならない）。
+                    note = self._reconcile_notes.get(channel_id, "送信の結果を確認できませんでした")
+                    raise SendingUnresolved(note)
                 if allow_unresolved:
-                    await sticky_service.clear_sending(self.bot.db, guild_id, channel_id)
                     logger.warning(
                         "送信途中の印を残したまま、管理者の指示で削除します guild=%s channel=%s",
                         guild_id,
                         channel_id,
                     )
-                elif not await self._reconcile_channel_locked(guild_id, channel_id, sticky=sticky):
-                    raise SendingUnresolved("送信途中の投稿を照合できませんでした。")
                 sticky = await sticky_service.get_sticky(self.bot.db, guild_id, channel_id)
                 if sticky is None:
                     return None
@@ -1516,8 +1536,12 @@ class Sticky(commands.Cog):
                 # 非公開チャンネルの本文を公開返信に出さない（スラッシュは実行者だけに表示）。
                 detail = f"本文: {_safe_text(_preview(sticky.content))}\n{detail}"
             name = f"{_mention_channel(sticky.channel_id)}（{status}）"
-            # Embed 全体の上限（6000 文字）に近づいたら、残りは件数だけ伝える。
-            if len(embed) + len(name) + len(detail) > LIST_EMBED_BUDGET or len(embed.fields) >= 24:
+            # Embed 全体の上限（6000 文字）とフィールド数（25）に収める。あとに続きが
+            # あるときだけ、省略の案内の分も空けておく（最後の 1 件は案内なしで入れる）。
+            tail = len(stickies) - index - 1
+            notice = f"{tail} 件は表示していません（上限に達しました）。" if tail else ""
+            needed = len(embed) + len(name) + len(detail) + len(notice) + (len("ほか") if notice else 0)
+            if needed > LIST_EMBED_BUDGET or len(embed.fields) >= 25 - (1 if notice else 0):
                 field(embed, "ほか", f"{len(stickies) - index} 件は表示していません（上限に達しました）。")
                 break
             field(embed, name, detail, inline=False)
