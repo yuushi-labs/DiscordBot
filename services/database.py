@@ -17,7 +17,7 @@ from typing import Any
 
 import aiosqlite
 
-SCHEMA_VERSION = 16
+SCHEMA_VERSION = 17
 
 SCHEMA_V1 = """
 CREATE TABLE IF NOT EXISTS schema_version (
@@ -549,7 +549,38 @@ ALTER TABLE sticky_messages ADD COLUMN pending_content TEXT;
 """
 
 
-# v16: スターボード（`starboard`）。ギルドごとの明示 opt-in（既定 OFF）と、
+# v16: サーバー構成バックアップの拡張（第 1 弾）。
+#
+# - 既存の `backups` の行はそのまま読めるよう、追加する列はすべて既定値か NULL 許容にする。
+#   `kind` は既存行を `manual` として扱う（`NOT NULL DEFAULT 'manual'`）。
+# - `payload_hash` / `schema_version` / 件数 / サイズは、作成時に記録するメタ情報。
+#   古い行では NULL になり、読むときに payload からハッシュを導出する（services/backup.py）。
+# - `backup_config` はギルドごとの定期自動保存の設定（既定 OFF・既定 24 時間・下限 6 時間）。
+#   `last_skip_at` / `last_skip_reason` は、自動保存を見送った理由（手動枠で満杯・変更なし）を
+#   設定状態として残すためのもの。
+SCHEMA_V16 = """
+ALTER TABLE backups ADD COLUMN kind TEXT NOT NULL DEFAULT 'manual';
+ALTER TABLE backups ADD COLUMN created_by INTEGER;
+ALTER TABLE backups ADD COLUMN payload_hash TEXT;
+ALTER TABLE backups ADD COLUMN schema_version INTEGER;
+ALTER TABLE backups ADD COLUMN role_count INTEGER;
+ALTER TABLE backups ADD COLUMN channel_count INTEGER;
+ALTER TABLE backups ADD COLUMN size_bytes INTEGER;
+CREATE TABLE IF NOT EXISTS backup_config (
+    guild_id          INTEGER PRIMARY KEY,
+    auto_enabled      INTEGER NOT NULL DEFAULT 0,
+    interval_hours    INTEGER NOT NULL DEFAULT 24,
+    last_auto_at      TEXT,
+    last_auto_hash    TEXT,
+    last_skip_at      TEXT,
+    last_skip_reason  TEXT,
+    updated_at        TEXT    NOT NULL,
+    updated_by        INTEGER
+);
+"""
+
+
+# v17: スターボード（`starboard`）。ギルドごとの明示 opt-in（既定 OFF）と、
 # 転載先・絵文字・しきい値、転載対象チャンネルの明示許可、スターの記録、転載の記録。
 #
 # - 設定行が無い・OFF のギルドは、リアクションを受けても 1 行も作らない。
@@ -564,7 +595,7 @@ ALTER TABLE sticky_messages ADD COLUMN pending_content TEXT;
 # - `attempt_at` は**実際に送信を試みた時刻**（確保では動かさない）。再起動後に「前回の
 #   送信が届いたか」を履歴で確かめる範囲の基準にする。`pending_channel_id` はそのときの
 #   転載先（転載先を変えたあとに、別のチャンネルを探して二重に送らないため）。
-SCHEMA_V16 = """
+SCHEMA_V17 = """
 CREATE TABLE IF NOT EXISTS starboard_config (
     guild_id         INTEGER PRIMARY KEY,
     enabled          INTEGER NOT NULL DEFAULT 0,
@@ -634,6 +665,7 @@ MIGRATIONS: tuple[tuple[int, str], ...] = (
     (14, SCHEMA_V14),
     (15, SCHEMA_V15),
     (16, SCHEMA_V16),
+    (17, SCHEMA_V17),
 )
 
 

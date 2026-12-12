@@ -15,6 +15,7 @@ COGS = (
     "cogs.levels",
     "cogs.sticky",
     "cogs.starboard",
+    "cogs.backup",
     "cogs.antiraid",
     "cogs.rolepanel",
     "cogs.welcome",
