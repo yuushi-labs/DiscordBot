@@ -533,8 +533,16 @@ class Backup(commands.Cog):
 
     def __init__(self, bot: DiscordBot) -> None:
         self.bot = bot
-        # 定期自動保存の設定を「読んでから反転」する toggle を直列化する。
-        self._auto_lock = asyncio.Lock()
+        # 定期自動保存の設定を「読んでから反転」する toggle をギルド単位で直列化する
+        # （1 サーバーの遅い応答が他のサーバーの設定変更を待たせないように）。
+        self._auto_locks: dict[int, asyncio.Lock] = {}
+
+    def _auto_lock(self, guild_id: int) -> asyncio.Lock:
+        lock = self._auto_locks.get(guild_id)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._auto_locks[guild_id] = lock
+        return lock
 
     # -- ライフサイクル -------------------------------------------------------
     async def cog_load(self) -> None:
@@ -989,21 +997,26 @@ class Backup(commands.Cog):
             return
         # 設定の読み取り→保存で 3 秒を超えても「失敗」に見えないよう、先に応答を保留する。
         await self._defer(ctx)
-        # 読み取りと反転先の決定をロックで直列化する（同時操作で変更を失わない）。
-        async with self._auto_lock:
+        # 読み取りと反転先の決定をギルド単位のロックで直列化する（同時操作で変更を失わない）。
+        # 応答（Discord への送信）はロックの外で行う（他のサーバーの設定変更を待たせない）。
+        read_error = False
+        async with self._auto_lock(ctx.guild.id):
             if target is None:
                 try:
                     config = await backup_service.get_config(self.bot.db, ctx.guild.id)
                 except Exception:
                     logger.exception("自動保存の設定を読めませんでした guild=%s", ctx.guild.id)
-                    await personal_reply(
-                        ctx,
-                        embed=error_embed("設定を変更できませんでした", "時間をおいて、もう一度やり直してください。"),
-                    )
-                    return
-                target = not config.auto_enabled
-            # 応答（変更前 → 変更後）と監査記録は `_save_auto` が行う。
-            await self._save_auto(ctx, auto_enabled=target)
+                    read_error = True
+                else:
+                    target = not config.auto_enabled
+            result = None if read_error else await self._write_auto(ctx, auto_enabled=target)
+        if read_error:
+            await personal_reply(
+                ctx, embed=error_embed("設定を変更できませんでした", "時間をおいて、もう一度やり直してください。")
+            )
+            return
+        if result is not None:
+            await self._reply_auto(ctx, *result)
 
     @auto_group.command(
         name="on",
@@ -1013,9 +1026,12 @@ class Backup(commands.Cog):
     @commands.guild_only()
     @commands.has_guild_permissions(manage_guild=True)
     async def auto_on(self, ctx: commands.Context) -> None:
-        # `auto_toggle` と同じロックで直列化する（反転の読み取りとすれ違わないように）。
-        async with self._auto_lock:
-            await self._save_auto(ctx, auto_enabled=True)
+        await self._defer(ctx)
+        # `auto_toggle` と同じギルド単位のロックで直列化する（反転の読み取りとすれ違わないように）。
+        async with self._auto_lock(ctx.guild.id if ctx.guild else 0):
+            result = await self._write_auto(ctx, auto_enabled=True)
+        if result is not None:
+            await self._reply_auto(ctx, *result)
 
     @auto_group.command(
         name="off",
@@ -1025,9 +1041,12 @@ class Backup(commands.Cog):
     @commands.guild_only()
     @commands.has_guild_permissions(manage_guild=True)
     async def auto_off(self, ctx: commands.Context) -> None:
-        # `auto_toggle` と同じロックで直列化する（反転の読み取りとすれ違わないように）。
-        async with self._auto_lock:
-            await self._save_auto(ctx, auto_enabled=False)
+        await self._defer(ctx)
+        # `auto_toggle` と同じギルド単位のロックで直列化する（反転の読み取りとすれ違わないように）。
+        async with self._auto_lock(ctx.guild.id if ctx.guild else 0):
+            result = await self._write_auto(ctx, auto_enabled=False)
+        if result is not None:
+            await self._reply_auto(ctx, *result)
 
     @auto_group.command(name="interval", description="定期自動保存の間隔（時間）を変更します。")
     @app_commands.describe(
@@ -1043,16 +1062,21 @@ class Backup(commands.Cog):
         if ctx.interaction is not None and not ctx.interaction.response.is_done():
             await ctx.defer(ephemeral=await ephemeral_public_enabled(ctx))
 
-    async def _save_auto(
+    async def _write_auto(
         self,
         ctx: commands.Context,
         *,
         auto_enabled: bool | None = None,
         interval_hours: int | None = None,
-    ) -> None:
+    ) -> tuple[Any, dict[str, dict[str, Any]]] | str:
+        """設定を保存して監査記録まで行う（応答はしない）。
+
+        戻り値は（保存後の設定, 変わった項目）か、失敗理由の文字列。
+        Discord への送信は呼び出し側がロックの外で行う。
+        """
         guild = ctx.guild
         if guild is None:
-            return
+            return "この操作はサーバー内でだけ実行できます。"
         try:
             config, changes = await backup_service.save_config(
                 self.bot.db,
@@ -1062,16 +1086,11 @@ class Backup(commands.Cog):
                 updated_by=ctx.author.id,
             )
         except ValueError as exc:
-            await personal_reply(ctx, embed=error_embed("設定を変更できません", str(exc)))
-            return
+            return str(exc)
         except Exception:
             logger.exception("自動保存の設定を変更できませんでした guild=%s", guild.id)
-            await personal_reply(
-                ctx, embed=error_embed("設定を変更できませんでした", "時間をおいて、もう一度やり直してください。")
-            )
-            return
+            return "時間をおいて、もう一度やり直してください。"
         if changes:
-            description = "\n".join(backup_service.describe_change(key, values) for key, values in changes.items())
             await audit_event(
                 self.bot,
                 guild,
@@ -1080,22 +1099,49 @@ class Backup(commands.Cog):
                 actor_name=str(ctx.author),
                 detail={"changes": [backup_service.describe_change(key, values) for key, values in changes.items()]},
             )
+        return config, changes
+
+    async def _reply_auto(
+        self,
+        ctx: commands.Context,
+        config: Any,
+        changes: dict[str, dict[str, Any]],
+    ) -> None:
+        if not changes:
             await personal_reply(
                 ctx,
-                embed=success_embed(
-                    "🕒 定期自動保存の設定を変更しました",
-                    f"{description}\n現在: {'ON' if config.auto_enabled else 'OFF'}・{config.interval_hours} 時間ごと",
+                embed=info_embed(
+                    "変更はありません",
+                    f"現在: {'ON' if config.auto_enabled else 'OFF'}・{config.interval_hours} 時間ごとです。"
+                    "状態は `/backup auto status` で確認できます。",
                 ),
             )
             return
+        description = "\n".join(backup_service.describe_change(key, values) for key, values in changes.items())
         await personal_reply(
             ctx,
-            embed=info_embed(
-                "変更はありません",
-                f"現在: {'ON' if config.auto_enabled else 'OFF'}・{config.interval_hours} 時間ごとです。"
-                "状態は `/backup auto status` で確認できます。",
+            embed=success_embed(
+                "🕒 定期自動保存の設定を変更しました",
+                f"{description}\n現在: {'ON' if config.auto_enabled else 'OFF'}・{config.interval_hours} 時間ごと",
             ),
         )
+
+    async def _save_auto(
+        self,
+        ctx: commands.Context,
+        *,
+        auto_enabled: bool | None = None,
+        interval_hours: int | None = None,
+    ) -> None:
+        """設定を保存して結果を返す（`/backup auto interval` などの共通処理）。"""
+        if ctx.guild is None:
+            return
+        async with self._auto_lock(ctx.guild.id):
+            result = await self._write_auto(ctx, auto_enabled=auto_enabled, interval_hours=interval_hours)
+        if isinstance(result, str):
+            await personal_reply(ctx, embed=error_embed("設定を変更できません", result))
+            return
+        await self._reply_auto(ctx, *result)
 
 
 async def setup(bot: DiscordBot) -> None:

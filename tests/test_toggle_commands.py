@@ -517,27 +517,30 @@ def test_welcome_modal_does_not_share_a_custom_id():
 # --------------------------------------------------------------------------- #
 # Qodo 2 回目の指摘（互換コマンドの直列化・確定した差分・ロール再開の権限）
 # --------------------------------------------------------------------------- #
-async def test_backup_legacy_auto_commands_share_the_toggle_lock(bot, db):
-    """`.!backup auto on/off` も toggle と同じロックで直列化する。"""
+class _RecordingLock:
+    def __init__(self, log: list[bool]) -> None:
+        self.lock = asyncio.Lock()
+        self.log = log
+
+    async def __aenter__(self):
+        self.log.append(True)
+        await self.lock.acquire()
+        return self
+
+    async def __aexit__(self, *exc):
+        self.log.append(False)
+        self.lock.release()
+
+
+async def test_backup_legacy_auto_commands_share_the_toggle_lock(bot, db, monkeypatch):
+    """`.!backup auto on/off` も toggle と同じギルド単位のロックで直列化する。"""
     from services import backup as backup_service
 
     cog = bot.get_cog("Backup")
     inside: list[bool] = []
+    locks: dict[int, _RecordingLock] = {}
+    monkeypatch.setattr(cog, "_auto_lock", lambda guild_id: locks.setdefault(guild_id, _RecordingLock(inside)))
 
-    class _RecordingLock:
-        def __init__(self) -> None:
-            self.lock = asyncio.Lock()
-
-        async def __aenter__(self):
-            inside.append(True)
-            await self.lock.acquire()
-            return self
-
-        async def __aexit__(self, *exc):
-            inside.append(False)
-            self.lock.release()
-
-    cog._auto_lock = _RecordingLock()  # type: ignore[assignment]
     ctx = _Ctx(_guild())
     await cog.auto_on(ctx)
     assert inside == [True, False]
@@ -545,6 +548,26 @@ async def test_backup_legacy_auto_commands_share_the_toggle_lock(bot, db):
     await cog.auto_off(ctx)
     assert inside == [True, False, True, False]
     assert (await backup_service.get_config(db, GUILD)).auto_enabled is False
+    # ロックはサーバーごと（別のサーバーの遅い応答でも待たない）。
+    other = cog._auto_lock(GUILD + 1)
+    assert other is not locks[GUILD]
+
+
+async def test_backup_auto_reply_happens_outside_the_lock(bot, db, monkeypatch):
+    """設定の返信（Discord 送信）はロックの外で行う（1 サーバーで他を止めない）。"""
+    cog = bot.get_cog("Backup")
+    events: list[str] = []
+    monkeypatch.setattr(cog, "_auto_lock", lambda guild_id: _RecordingLock(events))
+
+    ctx = _Ctx(_guild())
+
+    async def reply(content=None, *, embed=None, **kwargs):
+        events.append("reply")
+
+    ctx.reply = reply  # type: ignore[method-assign]
+    await cog.auto_toggle(ctx, "on")
+    assert events[0:2] == [True, False]  # ロックの取得→解放が先
+    assert events[2] == "reply"
 
 
 async def test_welcome_toggle_reports_the_committed_transition(db):
@@ -570,21 +593,60 @@ async def test_welcome_update_settings_reports_committed_changes(db):
     assert unchanged == {}
 
 
-async def test_setup_welcome_toggle_requires_manage_roles_to_resume_roles(bot, db):
-    """自動付与ロールがある状態で再開するには「ロールの管理」が要る（/welcome と同じ線）。"""
-    await welcome_service.update_settings(db, GUILD, auto_role_ids=[9001], enabled=False)
-    settings = await welcome_service.get_settings(db, GUILD)
-    interaction = _interaction(_guild())
-    original_permission = setup_cog.member_has_permission
+def test_welcome_resume_requires_permission_and_role_hierarchy():
+    """自動付与ロールの再開は「ロールの管理」と、対象ロールより上の階層が必要。"""
+    from cogs import ui as ui_module
+
+    role = SimpleNamespace(id=9001, name="Lv5", position=3, mention="<@&9001>")
+    guild = _guild(get_role=lambda role_id: role if role_id == role.id else None)
+    actor = SimpleNamespace(id=7)
+
+    original_permission = ui_module.member_has_permission
+    original_assign = ui_module.role_assign_problem
     try:
-        setup_cog.member_has_permission = lambda member, permission: False
-        problem = setup_cog.welcome_enable_problem(interaction, settings)
+        ui_module.member_has_permission = lambda member, permission: False
+        problem = ui_module.welcome_resume_problem(guild, [9001], actor)
         assert problem is not None and "ロールの管理" in problem
-        setup_cog.member_has_permission = lambda member, permission: True
-        assert setup_cog.welcome_enable_problem(interaction, settings) is None
+
+        ui_module.member_has_permission = lambda member, permission: True
+        ui_module.role_assign_problem = lambda guild, role, *, actor, allow_dangerous=False: "上のロールです"
+        problem = ui_module.welcome_resume_problem(guild, [9001], actor)
+        assert problem is not None and "上のロールです" in problem
+
+        ui_module.role_assign_problem = lambda guild, role, *, actor, allow_dangerous=False: None
+        assert ui_module.welcome_resume_problem(guild, [9001], actor) is None
+        # 削除済みのロールは付与時にスキップされるため、再開を妨げない。
+        assert ui_module.welcome_resume_problem(guild, [1234], actor) is None
     finally:
-        setup_cog.member_has_permission = original_permission
-    # 自動付与ロールが無ければ、ロールの管理権限が無くても有効化できる。
-    await welcome_service.update_settings(db, GUILD, auto_role_ids=[])
-    await welcome_service.toggle_enabled(db, GUILD)  # 何度でも反転できる（前提の確認）
-    assert setup_cog.welcome_enable_problem(interaction, await welcome_service.get_settings(db, GUILD)) is None
+        ui_module.member_has_permission = original_permission
+        ui_module.role_assign_problem = original_assign
+
+
+async def test_welcome_setup_button_itself_blocks_resume_without_manage_roles(bot, db):
+    """実際の ON/OFF ボタン（ハンドラ）がロール再開を止める（ヘルパーだけではない）。"""
+    await welcome_service.update_settings(db, GUILD, auto_role_ids=[9001], enabled=False)
+    interaction = _interaction(_guild())
+    view = setup_cog.WelcomeSetupView(bot)
+    original = setup_cog.ensure_setup_operator
+    setup_cog.ensure_setup_operator = AsyncMock(return_value=True)
+    try:
+        await view.toggle.callback(interaction)
+    finally:
+        setup_cog.ensure_setup_operator = original
+    assert interaction.response.send_message.await_count == 1
+    embed = interaction.response.send_message.await_args.kwargs["embed"]
+    assert "ロールの管理" in (embed.description or "")
+    assert (await welcome_service.get_settings(db, GUILD)).enabled is False
+    assert interaction.response.defer.await_count == 0
+
+
+async def test_welcome_toggle_service_refuses_role_resume_at_commit(db):
+    """ON に戻す瞬間の状態でロール再開の可否を判定する（読んでから反転するまでの変化で抜けない）。"""
+    await welcome_service.update_settings(db, GUILD, auto_role_ids=[9001], enabled=False)
+    with pytest.raises(ValueError):
+        await welcome_service.toggle_enabled(db, GUILD, allow_role_resume=False)
+    # OFF のまま変わらない（ロール付与も再開しない）。
+    assert (await welcome_service.get_settings(db, GUILD)).enabled is False
+
+    updated, before = await welcome_service.toggle_enabled(db, GUILD, allow_role_resume=True)
+    assert (before, updated.enabled) == (False, True)

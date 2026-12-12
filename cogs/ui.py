@@ -365,6 +365,29 @@ def role_assign_problem(
     return "\n".join(problems) if problems else None
 
 
+def welcome_resume_problem(
+    guild: discord.Guild,
+    role_ids: list[int],
+    actor: discord.abc.User | discord.Member,
+) -> str | None:
+    """保存済みの自動付与ロールを再開してよいか（実行者が付与できる範囲か）。
+
+    ウェルカムを ON に戻すと、参加者へ保存済みのロールを配る。`manage_roles` だけでは
+    自分の最上位ロール以上のロールを配れない（Discord の階層）ため、設定時の
+    `/welcome setup` と同じ `role_assign_problem()` で実行者の階層・危険権限・
+    チャンネル上書きを確認する。削除済みのロールは付与時にスキップされるので無視する。
+    """
+    if not member_has_permission(actor, "manage_roles"):
+        return "自動付与ロールが設定されています。有効にするには「ロールの管理」権限が必要です。"
+    for role_id in role_ids:
+        role = guild.get_role(role_id)
+        if role is None:
+            continue
+        if problem := role_assign_problem(guild, role, actor=actor, allow_dangerous=False):
+            return f"自動付与ロールを再開できません。{role.mention}: {problem}"
+    return None
+
+
 def member_outranks(actor: discord.abc.User | discord.Member, target: discord.Member) -> str | None:
     """実行者が対象より上位か（処罰の可否）。できない理由を返す。"""
     if not isinstance(actor, discord.Member):

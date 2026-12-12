@@ -25,6 +25,7 @@ from cogs.ui import (
     snapshot_payload,
     success_embed,
     warning_embed,
+    welcome_resume_problem,
 )
 from services import levels as levels_service
 from services import logging as audit_service
@@ -302,16 +303,15 @@ def welcome_panel_embed(settings: welcome_service.WelcomeSettings, guild: discor
 
 
 def welcome_enable_problem(interaction: discord.Interaction, settings: welcome_service.WelcomeSettings) -> str | None:
-    """ウェルカムを ON に戻してよいか（自動付与ロールの再開は「ロールの管理」が必要）。
+    """ウェルカムを ON に戻してよいか（自動付与ロールの再開は「ロールの管理」と階層が必要）。
 
     OFF のあいだも自動付与ロールの設定は残る。ON にすると参加者へロールを配るため、
-    ロールを管理できない人が有効化できないようにする（`/welcome setup` と同じ線）。
+    ロールを管理できない人（または対象ロールより下位の人）が有効化できないようにする。
+    実際の可否は反転トランザクション内でも再確認する（`toggle_enabled(allow_role_resume=...)`）。
     """
     if settings.enabled or not settings.auto_role_ids:
         return None
-    if member_has_permission(interaction.user, "manage_roles"):
-        return None
-    return "自動付与ロールが設定されています。有効にするには「ロールの管理」権限が必要です。"
+    return welcome_resume_problem(interaction.guild, settings.auto_role_ids, interaction.user)
 
 
 async def _record_setup_change(
@@ -1687,26 +1687,24 @@ class WelcomeSetupView(discord.ui.View):
         if interaction.guild is None:
             return
         current = await welcome_service.get_settings(self.bot.db, interaction.guild.id)
-        if (
-            not current.enabled
-            and current.auto_role_ids
-            and not member_has_permission(interaction.user, "manage_roles")
-        ):
-            # OFF のあいだも自動付与ロールの設定は残る。再開すると参加者へロールを配るため、
-            # ロールを管理できない人が有効化できないようにする（`/welcome setup` と同じ線）。
-            await interaction.response.send_message(
-                embed=error_embed(
-                    "有効にできません",
-                    "自動付与ロールが設定されています。有効にするには「ロールの管理」権限が必要です。",
-                ),
-                ephemeral=True,
-            )
+        problem = welcome_enable_problem(interaction, current)
+        if problem:
+            await interaction.response.send_message(embed=error_embed("有効にできません", problem), ephemeral=True)
             return
         # 設定の保存の前に応答を保留する（3 秒の期限切れで「失敗」に見せない）。
         await interaction.response.defer()
         # 反転はサービス側の 1 トランザクションで行う（読んでから反転すると同時操作で失われる）。
         # 変更前後の値もサービスが返す（commit 後の読み直しで別の操作の結果を混ぜない）。
-        updated, was_enabled = await welcome_service.toggle_enabled(self.bot.db, interaction.guild.id)
+        # ロール付与を再開する権限は、反転する瞬間の状態でもう一度確認する。
+        try:
+            updated, was_enabled = await welcome_service.toggle_enabled(
+                self.bot.db,
+                interaction.guild.id,
+                allow_role_resume=welcome_enable_problem(interaction, current) is None,
+            )
+        except ValueError as error:
+            await interaction.followup.send(embed=error_embed("有効にできません", str(error)), ephemeral=True)
+            return
         note = f"ウェルカム: {'ON' if was_enabled else 'OFF'} → {'ON' if updated.enabled else 'OFF'}"
         await _record_setup_change(self.bot, interaction.guild, actor=interaction.user, changes=[note])
         await interaction.edit_original_response(

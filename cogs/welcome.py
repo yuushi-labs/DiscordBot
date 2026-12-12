@@ -24,6 +24,7 @@ from cogs.ui import (
     role_hierarchy_problem,
     role_is_dangerous,
     success_embed,
+    welcome_resume_problem,
 )
 from services import welcome as welcome_service
 from services.guild_settings import get_settings as get_guild_settings
@@ -226,26 +227,26 @@ class WelcomeView(discord.ui.View):
             return
         if interaction.guild is None:
             return
-        current = await welcome_service.get_settings(interaction.client.db, interaction.guild.id)  # type: ignore[attr-defined]
-        if (
-            not current.enabled
-            and current.auto_role_ids
-            and not member_has_permission(interaction.user, "manage_roles")
-        ):
-            # OFF のあいだも自動付与ロールの設定は残る。再開すると参加者へロールを配るため、
-            # ロールを管理できない人が有効化できないようにする（`/welcome setup` と同じ線）。
-            await interaction.response.send_message(
-                embed=error_embed(
-                    "有効にできません",
-                    "自動付与ロールが設定されています。有効にするには「ロールの管理」権限が必要です。",
-                ),
-                ephemeral=True,
-            )
-            return
-        updated, _was_enabled = await welcome_service.toggle_enabled(
-            interaction.client.db,
-            interaction.guild.id,  # type: ignore[attr-defined]
+        db = interaction.client.db  # type: ignore[attr-defined]
+        current = await welcome_service.get_settings(db, interaction.guild.id)
+        # OFF のあいだも自動付与ロールの設定は残る。ON に戻すと参加者へロールを配るため、
+        # ロールを管理できる人（かつ対象ロールより上位の人）だけが再開できる。
+        problem = (
+            welcome_resume_problem(interaction.guild, current.auto_role_ids, interaction.user)
+            if not current.enabled and current.auto_role_ids
+            else None
         )
+        if problem:
+            await interaction.response.send_message(embed=error_embed("有効にできません", problem), ephemeral=True)
+            return
+        try:
+            # 反転する瞬間の状態でもう一度確認する（読んでから反転するまでの変化で抜けない）。
+            updated, _was_enabled = await welcome_service.toggle_enabled(
+                db, interaction.guild.id, allow_role_resume=problem is None
+            )
+        except ValueError as error:
+            await interaction.followup.send(embed=error_embed("有効にできません", str(error)), ephemeral=True)
+            return
         await interaction.response.edit_message(embed=settings_embed(updated, interaction.guild))
         body = "ウェルカムを有効にしました。" if updated.enabled else "ウェルカムを無効にしました。"
         if updated.auto_role_ids:
