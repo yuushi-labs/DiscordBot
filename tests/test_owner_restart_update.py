@@ -279,6 +279,50 @@ async def test_update_already_latest_still_completes_env(monkeypatch):
     restart.assert_not_awaited()
 
 
+async def test_update_survives_env_sync_exception(monkeypatch):
+    restart = AsyncMock()
+    cog, _bot = _cog(restart)
+    ctx = _ctx()
+
+    async def fake_pull(*args, **kwargs):
+        return PullResult(ok=True, already_latest=False, summary="更新", changed_files=["cogs/owner.py"])
+
+    def boom(*args, **kwargs):
+        raise RuntimeError("unexpected")
+
+    monkeypatch.setattr("cogs.owner.update_service.git_pull", fake_pull)
+    monkeypatch.setattr("cogs.owner.update_service.sync_env_from_example", boom)
+    await cog.update_command.callback(cog, ctx)
+
+    embed = ctx.send.await_args.kwargs["embed"]
+    env_field = next(field for field in embed.fields if "`.env` の自動補完" in field.name)
+    assert "予期しないエラー" in env_field.value
+    restart.assert_awaited_once()  # 補完の失敗で再起動を止めない
+
+
+async def test_update_shows_setup_hint_when_env_is_missing(monkeypatch):
+    restart = AsyncMock()
+    cog, _bot = _cog(restart)
+    ctx = _ctx()
+
+    async def fake_pull(*args, **kwargs):
+        return PullResult(ok=True, already_latest=True, summary="すでに最新です")
+
+    monkeypatch.setattr("cogs.owner.update_service.git_pull", fake_pull)
+    monkeypatch.setattr(
+        "cogs.owner.update_service.sync_env_from_example",
+        lambda *args, **kwargs: EnvSyncResult(
+            ok=True, summary="`.env` が無いためスキップしました（`cp .env.example .env` で作成できます）", skipped=True
+        ),
+    )
+    await cog.update_command.callback(cog, ctx)
+
+    embed = ctx.send.await_args.kwargs["embed"]
+    env_field = next(field for field in embed.fields if "`.env` の自動補完" in field.name)
+    assert "cp .env.example .env" in env_field.value
+    restart.assert_not_awaited()
+
+
 async def test_update_failure_does_not_touch_env(monkeypatch):
     restart = AsyncMock()
     cog, _bot = _cog(restart)

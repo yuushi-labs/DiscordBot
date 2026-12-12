@@ -352,7 +352,9 @@ def sync_env_at_startup() -> None:
     if result.added_keys:
         logger.warning("`.env` に不足していた項目を追加しました（値は表示しません）: %s", ", ".join(result.added_keys))
     elif not result.ok:
-        logger.warning("`.env` の自動補完をスキップしました: %s", result.summary)
+        logger.warning("`.env` の自動補完に失敗しました: %s", result.summary)
+    elif result.skipped:
+        logger.warning("`.env` の自動補完: %s", result.summary)
 
 
 async def main() -> None:

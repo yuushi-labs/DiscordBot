@@ -665,11 +665,11 @@
 | `changed_files_from(output)` | diffstat から変更ファイル名を抽出 |
 | `failure_hint(output)` | 失敗出力を日本語の対処案に変換 |
 | `await install_requirements(repo=None, *, files, timeout)` | `requirements*.txt` を `pip install -r` → `InstallResult(ok, summary, detail)` |
-| `sync_env_from_example(repo=None, *, example_name, env_name)` | `.env.example` にあり `.env` に無いキーだけを追記 → `EnvSyncResult(ok, added_keys, summary, detail)`。差分なし・`.env` / `.env.example` 不在は `ok=True` でスキップ、読み書き失敗は `ok=False` |
+| `sync_env_from_example(repo=None, *, example_name, env_name)` | `.env.example` にあり `.env` に無いキーだけを追記 → `EnvSyncResult(ok, added_keys, summary, detail, skipped)`。差分なし・`.env` / `.env.example` 不在は `ok=True`（不在は `skipped=True` で案内を返す）、読み書き失敗は `ok=False` |
 | `repo_root()` | このリポジトリのルート |
 
 - `PullResult.requirements_changed` は変更ファイルに `requirements*.txt` が含まれるか、`PullResult.commit_range` は `Updating a1b2c3..d4e5f6` の出力から作る。
-- `EnvSyncResult.added_keys` は追加したキー名だけ（値は持たない）。`changed` は追加の有無。既存キーは `KEY=` の空値でも「あり」と判定し、`export KEY=...` や `KEY = value`、値に `=` / `#` / クォート / スペースを含む行、複数行クォートを壊さない。書き込みは同一ディレクトリの一時ファイル → `0o600` → `os.replace()`（`.env` がシンボリックリンクなら実体を更新）。
+- `EnvSyncResult.added_keys` は追加したキー名だけ（値は持たない）。`changed` は追加の有無、`skipped` は `.env` / `.env.example` が無くて補完できなかったか（案内を表示する）。既存キーは `KEY=` の空値でも「あり」と判定し、`export KEY=...`・`KEY = value`・`'KEY'=value`（python-dotenv と同じ）・値に `=` / `#` / クォート / スペースを含む行・複数行クォートを壊さない。複数行の既定値は続きの行ごと写し、クォートが閉じていない項目は書き込まない（`detail` にキー名だけ残す）。書き込みは同一ディレクトリの一時ファイル → `0o600` → `os.replace()`（`.env` がシンボリックリンクなら実体を更新）。読んだ後に他の書き手が `.env` を保存していたら、その編集を消さないよう読み直して 1 回だけやり直す。
 
 ## 命名・衝突防止メモ
 

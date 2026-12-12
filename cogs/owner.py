@@ -45,6 +45,10 @@ def _env_sync_field(embed: discord.Embed, result: update_service.EnvSyncResult, 
             inline=False,
         )
         return
+    if result.skipped:
+        # `.env` が無いときの作成案内など（何も追加しなかったが伝えるべきこと）。
+        field(embed, "`.env` の自動補完", result.summary, inline=False)
+        return
     if not result.added_keys:
         return
     keys = [f"`{name}`" for name in result.added_keys[:20]]
@@ -183,7 +187,14 @@ class Owner(commands.Cog):
             return
         # 新しいバージョンで追加された設定項目を、既存の値を壊さず `.env` に補う。
         # ファイル I/O（fsync）でイベントループを止めないよう、スレッドで実行する。
-        env_sync = await asyncio.to_thread(update_service.sync_env_from_example)
+        try:
+            env_sync = await asyncio.to_thread(update_service.sync_env_from_example)
+        except Exception:
+            # 補完の失敗で、依存の更新や再起動まで止めない。
+            logger.exception("`.env` の自動補完で予期しないエラーが発生しました")
+            env_sync = update_service.EnvSyncResult(
+                ok=False, summary="`.env` の自動補完で予期しないエラーが発生しました（既存の設定は変更していません）"
+            )
         if result.already_latest:
             embed = info_embed("すでに最新です", "`git pull --ff-only` で変更はありませんでした。")
             _env_sync_field(embed, env_sync, note="追加した項目は次回の起動から有効になります。")

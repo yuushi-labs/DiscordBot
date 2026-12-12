@@ -8,9 +8,13 @@ import stat
 from pathlib import Path
 
 import pytest
+from dotenv import dotenv_values
 
 import main as main_module
+from services import update as update_module
 from services.update import EnvSyncResult, _parse_env_entries, sync_env_from_example
+
+REPOSITORY_EXAMPLE = Path(__file__).resolve().parents[1] / ".env.example"
 
 
 def _write(path: Path, text: str) -> Path:
@@ -206,13 +210,76 @@ def test_duplicate_keys_in_example_are_added_once(tmp_path: Path):
     assert content.count("DUP=") == 1
 
 
-def test_repository_env_example_keys_are_all_detected():
-    example = Path(__file__).resolve().parents[1] / ".env.example"
-    keys = [entry.key for entry in _parse_env_entries(example.read_text(encoding="utf-8"))]
+def test_single_quoted_keys_are_recognised(tmp_path: Path):
+    _env(tmp_path, "DISCORD_TOKEN=x\n'WEB_PORT'=9000\n")
+    _example(tmp_path, "WEB_PORT=8080\n")
 
-    assert "DISCORD_TOKEN" in keys
-    assert "JEV_API_KEY" in keys
-    assert len(keys) == len(set(keys))  # キーの重複が無い
+    result = sync_env_from_example(tmp_path)
+
+    # python-dotenv と同じく `'KEY'=...` はそのキーの設定として扱う（重複追記しない）。
+    assert result.added_keys == []
+
+
+def test_escaped_single_quote_in_multiline_value(tmp_path: Path):
+    _env(tmp_path, "DISCORD_TOKEN=x\nMULTI='line one \\' quoted\nFAKE_KEY=99'\n")
+    _example(tmp_path, "MULTI='x'\nFAKE_KEY=1\n")
+
+    result = sync_env_from_example(tmp_path)
+
+    # `\'` はクォートを閉じない（複数行の続きをキーと誤認しない）。
+    assert result.added_keys == ["FAKE_KEY"]
+
+
+def test_multiline_default_is_copied_intact(tmp_path: Path):
+    _env(tmp_path, "DISCORD_TOKEN=x\n")
+    _example(tmp_path, 'MULTI="line1\nline2"\nAFTER=1\n')
+
+    result = sync_env_from_example(tmp_path)
+
+    assert result.added_keys == ["MULTI", "AFTER"]
+    values = dotenv_values(tmp_path / ".env")
+    assert values["MULTI"] == "line1\nline2"
+    assert values["AFTER"] == "1"
+
+
+def test_unterminated_example_value_is_not_written(tmp_path: Path):
+    _env(tmp_path, "DISCORD_TOKEN=x\n")
+    _example(tmp_path, 'BROKEN="abc\nNEXT=1\n')
+
+    result = sync_env_from_example(tmp_path)
+
+    assert result.ok is True
+    assert result.added_keys == []
+    assert "閉じていない" in result.summary
+    assert "BROKEN" in result.detail
+    assert "BROKEN" not in (tmp_path / ".env").read_text(encoding="utf-8")
+
+
+def test_group_boundary_survives_present_first_key(tmp_path: Path):
+    _env(tmp_path, "C=3\n")  # 2 つ目のグループの先頭だけ既にある
+    _example(tmp_path, "A=1\nB=2\n\nC=3\nD=4\n")
+
+    sync_env_from_example(tmp_path)
+
+    assert (tmp_path / ".env").read_text(encoding="utf-8") == "C=3\n\nA=1\nB=2\n\nD=4\n"
+
+
+def test_repository_env_example_keys_match_dotenv():
+    detected = {entry.key for entry in _parse_env_entries(REPOSITORY_EXAMPLE.read_text(encoding="utf-8"))}
+
+    # 実際のローダー（python-dotenv）が読むキーと完全に一致する（取りこぼしも重複もしない）。
+    assert detected == set(dotenv_values(REPOSITORY_EXAMPLE).keys())
+
+
+def test_repository_example_copies_no_oauth_callback(tmp_path: Path):
+    _env(tmp_path, "DISCORD_TOKEN=x\n")
+    (tmp_path / ".env.example").write_bytes(REPOSITORY_EXAMPLE.read_bytes())
+
+    result = sync_env_from_example(tmp_path)
+
+    assert "DISCORD_REDIRECT_URI" in result.added_keys
+    # 例の既定値がそのまま入って OAuth2 / ダッシュボード URL の判定を変えないこと。
+    assert dotenv_values(tmp_path / ".env")["DISCORD_REDIRECT_URI"] == ""
 
 
 # ------------------------------------------------------------- 安全なファイル操作
@@ -263,8 +330,10 @@ def test_missing_env_is_skipped_and_not_created(tmp_path: Path):
     result = sync_env_from_example(tmp_path)
 
     assert result.ok is True
+    assert result.skipped is True
     assert result.added_keys == []
     assert "スキップ" in result.summary
+    assert "cp .env.example .env" in result.summary
     assert not (tmp_path / ".env").exists()
 
 
@@ -274,6 +343,7 @@ def test_missing_example_is_skipped(tmp_path: Path):
     result = sync_env_from_example(tmp_path)
 
     assert result.ok is True
+    assert result.skipped is True
     assert result.added_keys == []
     assert "スキップ" in result.summary
 
@@ -288,6 +358,29 @@ def test_invalid_utf8_fails_without_writing(tmp_path: Path):
     assert result.ok is False
     assert result.added_keys == []
     assert path.read_bytes() == b"DISCORD_TOKEN=\xff\xfe\n"
+
+
+def test_concurrent_edit_by_another_writer_is_not_lost(tmp_path: Path, monkeypatch):
+    _env(tmp_path, "DISCORD_TOKEN=x\n")
+    _example(tmp_path, "NEW_KEY=on\n")
+    real_read = update_module._read_env_bytes
+    calls = {"count": 0}
+
+    def racing_read(path: Path) -> bytes:
+        calls["count"] += 1
+        if calls["count"] == 2:
+            # 書き込み直前の確認のタイミングで、他の書き手が保存したことにする。
+            path.write_text("DISCORD_TOKEN=x\nOPERATOR_EDIT=1\n", encoding="utf-8")
+        return real_read(path)
+
+    monkeypatch.setattr(update_module, "_read_env_bytes", racing_read)
+
+    result = sync_env_from_example(tmp_path)
+
+    content = (tmp_path / ".env").read_text(encoding="utf-8")
+    assert result.added_keys == ["NEW_KEY"]
+    assert "OPERATOR_EDIT=1" in content  # 他の書き手の編集を消さない
+    assert "NEW_KEY=on" in content
 
 
 def test_result_never_contains_values(tmp_path: Path):
@@ -327,6 +420,18 @@ def test_startup_helper_logs_key_names_only(monkeypatch, caplog):
     with caplog.at_level(logging.WARNING):
         main_module.sync_env_at_startup()
     assert "NEW_KEY" in caplog.text
+
+
+def test_startup_helper_logs_setup_hint(monkeypatch, caplog):
+    monkeypatch.setattr(
+        "main.update_service.sync_env_from_example",
+        lambda *args, **kwargs: EnvSyncResult(
+            ok=True, summary="`.env` が無いためスキップしました（`cp .env.example .env` で作成できます）", skipped=True
+        ),
+    )
+    with caplog.at_level(logging.WARNING):
+        main_module.sync_env_at_startup()
+    assert ".env` が無いためスキップ" in caplog.text
 
 
 def test_startup_helper_does_not_raise_on_failure(monkeypatch):
