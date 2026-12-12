@@ -111,11 +111,15 @@ class BackupConfig:
     updated_at: str | None = None
     updated_by: int | None = None
 
-    def next_due_at(self, *, now: datetime | None = None) -> str | None:
+    def last_attempt_at(self) -> datetime | None:
+        """前回の自動保存（成功または見送り）のうち新しい時刻。"""
+        return _last_attempt_at(self.last_auto_at, self.last_skip_at)
+
+    def next_due_at(self) -> str | None:
         """次に自動保存を試す時刻（ISO 8601）。OFF または未実行なら `None`。"""
         if not self.auto_enabled:
             return None
-        base = parse_datetime(self.last_auto_at) or parse_datetime(self.last_skip_at)
+        base = self.last_attempt_at()
         if base is None:
             return None
         return (base + timedelta(hours=self.interval_hours)).isoformat()
@@ -142,6 +146,12 @@ def _iso(moment: datetime) -> str:
     return moment.astimezone(UTC).isoformat()
 
 
+def _last_attempt_at(*values: Any) -> datetime | None:
+    """保存・見送りの時刻のうち、解釈できる最も新しいもの（無ければ `None`）。"""
+    parsed = [parse_datetime(value) for value in values]
+    return max((moment for moment in parsed if moment is not None), default=None)
+
+
 def validate_kind(value: Any) -> str:
     kind = str(value or KIND_MANUAL)
     if kind not in (KIND_MANUAL, KIND_AUTO):
@@ -160,13 +170,35 @@ def validate_interval(value: Any) -> int:
     return hours
 
 
+def _list_sort_key(item: dict[str, Any]) -> tuple[int, Any]:
+    """`id` を持つ要素の並びを ID 順に固定する（数値 ID は数値として比べる）。"""
+    text = str(item.get("id"))
+    return (0, int(text)) if text.isdigit() else (1, text)
+
+
+def _normalize(value: Any) -> Any:
+    """ハッシュ用に、辞書のキー順と `id` を持つ配列の順を固定する。
+
+    Discord が同じ構成を違う順序で返しても、同じハッシュになるようにする。
+    位置（`position`）は各要素に入っているので、配列の並びは判定に使わない。
+    """
+    if isinstance(value, dict):
+        return {key: _normalize(item) for key, item in sorted(value.items())}
+    if isinstance(value, list):
+        items = [_normalize(item) for item in value]
+        if items and all(isinstance(item, dict) and "id" in item for item in items):
+            items.sort(key=_list_sort_key)
+        return items
+    return value
+
+
 def canonical_json(payload: dict[str, Any]) -> str:
-    """ハッシュとサイズの基準になる決定的な JSON 文字列。"""
-    return json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"), default=str)
+    """ハッシュと保存の基準になる決定的な JSON 文字列（キー・ID 配列の順を固定）。"""
+    return json.dumps(_normalize(payload), ensure_ascii=False, separators=(",", ":"), default=str)
 
 
 def payload_hash(payload: dict[str, Any]) -> str:
-    """payload の SHA-256（16 進）。同じ構成なら同じ値になる。"""
+    """payload の SHA-256（16 進）。同じ構成なら並び順が違っても同じ値になる。"""
     return hashlib.sha256(canonical_json(payload).encode("utf-8")).hexdigest()
 
 
@@ -391,23 +423,25 @@ async def create_auto_snapshot(
     """
     moment = parse_datetime(now) or _now()
     created_at = _iso(moment)
-    try:
-        text, digest, size, role_count, channel_count = _prepare(payload)
-    except PayloadTooLarge as exc:
-        async with db.transaction() as conn:
-            await _update_config_fields(conn, guild_id, last_skip_at=created_at, last_skip_reason=SKIP_TOO_LARGE)
-        return AutoSaveResult(AUTO_TOO_LARGE, reason=str(exc))
 
     async with db.transaction() as conn:
         cursor = await conn.execute("SELECT * FROM backup_config WHERE guild_id = ?", (guild_id,))
         config_row = await cursor.fetchone()
         await cursor.close()
         config = _config_from_row(config_row, guild_id)
+        # サイズ判定より先に設定を確認する（OFF にされたギルドの状態を書き換えない）。
         if not config.auto_enabled:
             return AutoSaveResult(AUTO_DISABLED, reason="定期自動保存は OFF です。")
+        try:
+            text, digest, size, role_count, channel_count = _prepare(payload)
+        except PayloadTooLarge as exc:
+            await _update_config_fields(conn, guild_id, last_skip_at=created_at, last_skip_reason=SKIP_TOO_LARGE)
+            return AutoSaveResult(AUTO_TOO_LARGE, reason=str(exc))
 
         rows = await _fetch_rows(conn, guild_id)
-        previous_hash = _latest_auto_hash(rows) or config.last_auto_hash
+        # 残っている自動バックアップのハッシュだけを比べる。全自動分が削除されたあとに
+        # 設定の古いハッシュを使うと、同じ内容のまま二度と保存されなくなる。
+        previous_hash = _latest_auto_hash(rows)
         if previous_hash and previous_hash == digest:
             # 保存はしないが「確認した時刻」は残す（毎時の再確認と再通知を防ぐ）。
             await _update_config_fields(
@@ -506,10 +540,10 @@ async def get_snapshot(db: Database, guild_id: int, backup_id: int) -> Backup | 
     return _row(row) if row else None
 
 
-async def list_snapshots(db: Database, guild_id: int, *, limit: int = MAX_SLOTS) -> list[Backup]:
+async def list_snapshots(db: Database, guild_id: int, *, limit: int = MAX_SLOTS, offset: int = 0) -> list[Backup]:
     cursor = await db.conn.execute(
-        "SELECT * FROM backups WHERE guild_id = ? ORDER BY created_at DESC, id DESC LIMIT ?",
-        (guild_id, max(1, int(limit))),
+        "SELECT * FROM backups WHERE guild_id = ? ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?",
+        (guild_id, max(1, int(limit)), max(0, int(offset))),
     )
     rows = await cursor.fetchall()
     await cursor.close()
@@ -635,8 +669,7 @@ async def due_guilds(db: Database, *, now: datetime | None = None) -> list[int]:
     due: list[int] = []
     for row in rows:
         config = _config_from_row(row, int(row["guild_id"]))
-        candidates = [parse_datetime(config.last_auto_at), parse_datetime(config.last_skip_at)]
-        last = max((value for value in candidates if value is not None), default=None)
+        last = config.last_attempt_at()
         if last is None or last + timedelta(hours=config.interval_hours) <= moment:
             due.append(config.guild_id)
     return due

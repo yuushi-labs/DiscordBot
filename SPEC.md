@@ -820,7 +820,7 @@ AI に送るのは「ローカル判定で何も検知しなかった投稿」�
 - 3 枠すべてが手動のときは自動保存を行わず、「手動枠で満杯のため見送り」を
   `backup_config.last_skip_reason`・警告ログ・監査記録（管理ログが ON なら通知）に残す。
 - 手動保存で 3 枠が埋まっているときは保存を拒否し、`/backup delete <id>` で枠を空けるよう案内する。
-- 旧バージョンで 3 件を超えて残っている行は削除しない（一覧にはすべて出す）。
+- 旧バージョンで 3 件を超えて残っている行は削除しない（一覧は 1 ページ 10 件のページ送りで最後までたどれる）。
   自動保存は、古い自動を消しても手動が 3 件以上残る場合は見送る。
 
 #### 2. 定期自動保存（既定 OFF）
@@ -843,7 +843,7 @@ AI に送るのは「ローカル判定で何も検知しなかった投稿」�
 
 #### 4. コマンド・権限
 
-- `/backup create`（引数なしの `/backup` も同じ）・`/backup list`・`/backup show <id>`・
+- `/backup create`（旧 `/backup` の後継。引数なしの `.!backup` も同じ）・`/backup list [page]`・`/backup show <id>`・
   `/backup auto <on|off|interval|status>` は `manage_guild` 権限限定。ハイブリッド（`.!backup ...` 可）。
 - `/backup delete <id>` は**サーバーオーナー（`guild.owner_id`）限定**。実行の直前に
   オーナーを再確認し、永続 View の確認 Button（`backup:delete:confirm` / `backup:delete:cancel`）を挟む。

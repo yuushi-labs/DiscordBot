@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import ast
 import json
+import sys
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
@@ -20,9 +21,12 @@ import aiosqlite
 import pytest
 from discord.ext import commands
 
+import main as main_module
+from cogs import backup as backup_cog
 from cogs.ui import snapshot_payload
 from services import backup
 from services import database as database_module
+from services import logging as audit_service
 
 ROOT = Path(__file__).resolve().parents[1]
 GUILD = 100
@@ -435,3 +439,214 @@ def test_auto_loop_runs_hourly_and_waits_for_ready(bot):
     # 起動前（ログイン前）は開始しない。`on_ready` で開始する。
     assert not cog.auto_save_loop.is_running()
     assert callable(cog.on_ready)
+
+
+# --------------------------------------------------------------------------- #
+# レビュー指摘の回帰テスト
+# --------------------------------------------------------------------------- #
+async def test_auto_save_recreates_after_the_only_auto_backup_is_deleted(db):
+    """残余の自動バックアップが無いときは、設定の古いハッシュで「変更なし」にしない。"""
+    await backup.save_config(db, GUILD, auto_enabled=True, updated_by=7)
+    first = await backup.create_auto_snapshot(db, guild_id=GUILD, payload={"n": 1})
+    assert first.status == backup.AUTO_CREATED
+    assert first.backup is not None
+    assert await backup.delete_snapshot(db, GUILD, first.backup.id) is not None
+    assert await backup.count_snapshots(db, GUILD) == 0
+
+    again = await backup.create_auto_snapshot(db, guild_id=GUILD, payload={"n": 1})
+    assert again.status == backup.AUTO_CREATED
+    assert again.backup is not None
+    assert await backup.count_snapshots(db, GUILD) == 1
+
+
+async def test_next_due_at_uses_the_newer_of_save_and_skip(db):
+    """成功した保存より新しい見送りがあれば、次回はその見送りから数える。"""
+    now = datetime(2026, 12, 12, 0, 0, tzinfo=UTC)
+    await backup.save_config(db, GUILD, auto_enabled=True, interval_hours=6, updated_by=1)
+    await backup.create_auto_snapshot(db, guild_id=GUILD, payload={"n": 1}, now=now)
+    huge = {"blob": "x" * (backup.MAX_PAYLOAD_BYTES + 10)}
+    oversized = await backup.create_auto_snapshot(db, guild_id=GUILD, payload=huge, now=now + timedelta(hours=8))
+    assert oversized.status == backup.AUTO_TOO_LARGE
+
+    config = await backup.get_config(db, GUILD)
+    assert config.last_skip_at is not None
+    # 画面の「次回の予定」は、スケジューラと同じく見送り（8 時間後）を基準にする。
+    assert config.next_due_at() == (now + timedelta(hours=8 + 6)).isoformat()
+    assert await backup.due_guilds(db, now=now + timedelta(hours=9)) == []
+
+
+async def test_oversized_attempt_does_not_touch_disabled_config(db):
+    """OFF にされたギルドでは、サイズ超過でも見送り状態を書き換えない。"""
+    await backup.save_config(db, GUILD, auto_enabled=False, updated_by=1)
+    huge = {"blob": "x" * (backup.MAX_PAYLOAD_BYTES + 10)}
+    result = await backup.create_auto_snapshot(db, guild_id=GUILD, payload=huge)
+    assert result.status == backup.AUTO_DISABLED
+    config = await backup.get_config(db, GUILD)
+    assert config.last_skip_at is None
+    assert config.last_skip_reason is None
+
+
+def test_hash_ignores_channel_and_overwrite_order():
+    one = {
+        "channels": [
+            {"id": 11, "name": "a", "position": 0},
+            {"id": 12, "name": "b", "position": 1},
+        ],
+        "roles": [{"id": 3, "name": "r"}, {"id": 1, "name": "@everyone"}],
+    }
+    reordered = {
+        "roles": [{"id": 1, "name": "@everyone"}, {"id": 3, "name": "r"}],
+        "channels": [
+            {"id": 12, "name": "b", "position": 1},
+            {"id": 11, "name": "a", "position": 0},
+        ],
+    }
+    assert backup.payload_hash(one) == backup.payload_hash(reordered)
+    # 位置が変われば別の構成として扱う。
+    changed = {
+        "channels": [
+            {"id": 11, "name": "a", "position": 1},
+            {"id": 12, "name": "b", "position": 0},
+        ],
+        "roles": one["roles"],
+    }
+    assert backup.payload_hash(one) != backup.payload_hash(changed)
+
+
+def _loaded_cog_module():
+    """Bot が実際にロードした `cogs.backup` モジュール。
+
+    discord.py の `load_extension()` はモジュールを再実行して `sys.modules` を
+    置き換えるため、テストの先頭で import したものとは別の関数オブジェクトになる。
+    Cog が使っているモジュールを直接差し替える。
+    """
+    return sys.modules["cogs.backup"]
+
+
+async def test_prefix_typo_does_not_create_a_backup(bot, db, monkeypatch):
+    """.!backup ls のような打ち間違いで保存しない（未一致のサブコマンドは案内だけ）。"""
+    cog = bot.get_cog("Backup")
+    calls: list[str] = []
+
+    async def fake_create(ctx):
+        calls.append("create")
+
+    async def fake_reply(ctx, *_args, **_kwargs):
+        calls.append("reply")
+
+    monkeypatch.setattr(cog, "_create", fake_create)
+    monkeypatch.setattr(_loaded_cog_module(), "personal_reply", fake_reply)
+
+    ctx = SimpleNamespace(guild=SimpleNamespace(id=GUILD), subcommand_passed="ls", interaction=None)
+    await cog.backup_group.callback(cog, ctx)
+    assert calls == ["reply"]
+
+    # 引数なしの .!backup は従来どおり作成する。
+    ctx = SimpleNamespace(guild=SimpleNamespace(id=GUILD), subcommand_passed=None, interaction=None)
+    await cog.backup_group.callback(cog, ctx)
+    assert calls == ["reply", "create"]
+
+
+async def test_list_pages_reach_every_backup(bot, db, monkeypatch):
+    """旧バージョンの超過分も、ページ送りで最後の ID まで確認できる。"""
+    for index in range(12):
+        await db.write(
+            "INSERT INTO backups (guild_id, created_at, payload) VALUES (?, ?, ?)",
+            (GUILD, f"2026-11-{index + 1:02d}T00:00:00+00:00", json.dumps({"n": index})),
+        )
+    cog = bot.get_cog("Backup")
+    embeds: list[object] = []
+
+    async def capture(ctx, *_args, **kwargs):
+        embeds.append(kwargs["embed"])
+
+    monkeypatch.setattr(_loaded_cog_module(), "personal_reply", capture)
+    ctx = SimpleNamespace(guild=SimpleNamespace(id=GUILD), interaction=None)
+
+    await cog.list_command.callback(cog, ctx, 1)
+    first = embeds[-1]
+    assert "`#12`" in first.description
+    assert "1/2 ページ" in str(first.fields)
+
+    await cog.list_command.callback(cog, ctx, 2)
+    second = embeds[-1]
+    assert "`#2`" in second.description and "`#1`" in second.description
+    assert "2/2 ページ" in str(second.fields)
+    # 1 ページ目に出ていない古い ID も、2 ページ目で確認できる。
+    assert "`#1`" not in first.description
+
+
+async def test_create_records_audit_even_if_the_reply_fails(bot, db, monkeypatch):
+    """返信が失敗しても、保存できた時点で監査記録を残す。"""
+    await audit_service.save_config(db, GUILD, enabled=True, log_channel_id=999, updated_by=1)
+    cog = bot.get_cog("Backup")
+    guild = _fake_guild()
+    guild.id = GUILD
+
+    async def noop(*_args, **_kwargs):
+        return None
+
+    async def boom(*_args, **_kwargs):
+        raise RuntimeError("reply failed")
+
+    monkeypatch.setattr(_loaded_cog_module(), "personal_reply", boom)
+    ctx = SimpleNamespace(
+        guild=guild,
+        author=SimpleNamespace(id=7, __str__=lambda self: "管理者"),
+        defer=noop,
+        interaction=None,
+    )
+    with pytest.raises(RuntimeError):
+        await cog._create(ctx)
+    assert await audit_service.count_events(db, GUILD) == 1
+
+
+async def test_dashboard_creation_uses_the_shared_audit_helper(db):
+    """`/setup` ダッシュボードからの作成も、コマンドと同じ `backup_create` を記録する。"""
+    await audit_service.save_config(db, GUILD, enabled=True, log_channel_id=999, updated_by=1)
+    snapshot = await backup.create_snapshot(db, guild_id=GUILD, payload={"roles": [], "channels": []})
+    bot = SimpleNamespace(db=db)
+    await backup_cog.record_backup_created(bot, SimpleNamespace(id=GUILD), snapshot, actor_id=7, actor_name="管理者")
+    assert await audit_service.count_events(db, GUILD) == 1
+    setup_source = (ROOT / "cogs" / "setup.py").read_text(encoding="utf-8")
+    assert "record_backup_created(" in setup_source
+
+
+def test_generic_check_failure_stays_japanese_and_custom_message_is_used():
+    generic = main_module.command_error_embed(commands.CheckFailure())
+    assert "このコマンドを実行する権限がありません。" in generic.description
+    custom = main_module.command_error_embed(backup_cog.GuildOwnerOnly("サーバーオーナーだけが行えます。"))
+    assert custom.description == "サーバーオーナーだけが行えます。"
+
+
+def _function_node(name: str) -> ast.FunctionDef | ast.AsyncFunctionDef:
+    for node in ast.walk(_command_source()):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name == name:
+            return node
+    raise AssertionError(f"{name} が見つかりません")
+
+
+def _defer_is_ephemeral(node: ast.FunctionDef | ast.AsyncFunctionDef) -> bool:
+    for sub in ast.walk(node):
+        if not isinstance(sub, ast.Call):
+            continue
+        func = sub.func
+        if (
+            isinstance(func, ast.Attribute)
+            and func.attr == "defer"
+            and any(keyword.arg == "ephemeral" for keyword in sub.keywords)
+        ):
+            return True
+    return False
+
+
+def test_private_replies_defer_as_ephemeral():
+    """「実行した人だけに表示」のギルドで、defer が公開のまま残らないようにする。"""
+    assert _defer_is_ephemeral(_function_node("_create"))
+    assert _defer_is_ephemeral(_function_node("delete_command"))
+
+
+def test_owner_is_rechecked_after_claiming_the_confirmation():
+    source = (ROOT / "cogs" / "backup.py").read_text(encoding="utf-8")
+    # 押されたとき（`_ensure_guild_owner`）と、取得したあとの削除直前の 2 回確認する。
+    assert source.count("interaction.user.id != interaction.guild.owner_id") >= 2

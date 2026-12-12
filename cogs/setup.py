@@ -13,6 +13,7 @@ from typing import TYPE_CHECKING, Any
 import discord
 from discord.ext import commands
 
+from cogs.backup import record_backup_created
 from cogs.ui import (
     EPHEMERAL_SETTING_LABEL,
     ensure_setup_operator,
@@ -1273,6 +1274,14 @@ class DashboardView(discord.ui.View):
                 ephemeral=True,
             )
             return
+        # コマンドからの作成と同じ監査記録を残す（返信より先に。返信が失敗しても記録を失わない）。
+        await record_backup_created(
+            self.bot,
+            interaction.guild,
+            snapshot,
+            actor_id=interaction.user.id,
+            actor_name=str(interaction.user),
+        )
         await interaction.response.send_message(
             embed=success_embed(
                 "構成バックアップを保存しました",

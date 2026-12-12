@@ -89,8 +89,10 @@ def command_error_embed(error: commands.CommandError) -> discord.Embed:
     if isinstance(error, commands.MissingPermissions):
         return error_embed("権限がありません", f"必要な権限: `{', '.join(error.missing_permissions)}`")
     if isinstance(error, commands.CheckFailure):
-        # 独自のチェック（バックアップ削除のサーバーオーナー限定など）は理由をそのまま案内する。
-        return error_embed("権限がありません", str(error) or "このコマンドを実行する権限がありません。")
+        # 独自のチェック（バックアップ削除のサーバーオーナー限定など）だけが `user_message` を持つ。
+        # discord.py の既定メッセージは英語の内部名を含むため、それ以外は日本語の定型文にする。
+        message = getattr(error, "user_message", None) or "このコマンドを実行する権限がありません。"
+        return error_embed("権限がありません", message)
     if isinstance(error, commands.MemberNotFound):
         return error_embed("メンバーが見つかりません", "対象のメンバーを指定し直してください。")
     if isinstance(error, commands.MissingRequiredArgument):
