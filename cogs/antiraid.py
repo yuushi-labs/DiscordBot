@@ -538,7 +538,15 @@ class _PayloadMessage:
     削除は部分メッセージ（`channel.get_partial_message`）で行うため、履歴閲覧権限は要らない。
     """
 
-    def __init__(self, *, guild: Any, channel: Any, message_id: int, data: dict[str, Any]) -> None:
+    def __init__(
+        self,
+        *,
+        guild: Any,
+        channel: Any,
+        message_id: int,
+        data: dict[str, Any],
+        webhook_id: int | None = None,
+    ) -> None:
         self.id = int(message_id)
         self.guild = guild
         self.channel = channel
@@ -548,8 +556,11 @@ class _PayloadMessage:
         self.mentions = list(data.get("mentions") or [])
         self.role_mentions = [{"id": role_id} for role_id in data.get("mention_roles") or []]
         self.mention_everyone = bool(data.get("mention_everyone"))
-        webhook_id = data.get("webhook_id")
-        self.webhook_id = int(webhook_id) if webhook_id is not None else None
+        if webhook_id is not None:
+            self.webhook_id = int(webhook_id)
+        else:
+            raw_webhook_id = data.get("webhook_id")
+            self.webhook_id = int(raw_webhook_id) if raw_webhook_id is not None else None
 
     async def delete(self) -> None:
         await self.channel.get_partial_message(self.id).delete()
@@ -1724,11 +1735,22 @@ class AntiRaid(commands.Cog):
             # 履歴を読む権限が無いチャンネルでも、payload が完全なら投稿の削除だけは行える。
             if not data.get("author"):
                 return
+            webhook_id = data.get("webhook_id")
+            if webhook_id is None and cached is not None:
+                webhook_id = _message_webhook_id(cached)
+            if webhook_id is None and "webhook_id" not in data and cached is None:
+                # Webhook かどうか確認できない（許可済み Webhook かもしれない）ときは、
+                # 推測で消さずに何もしない。
+                logger.info(
+                    "送信元を確認できない編集のため、処置しません guild=%s message=%s", guild.id, payload.message_id
+                )
+                return
             message = _PayloadMessage(
                 guild=guild,
                 channel=channel,
                 message_id=payload.message_id,
                 data=data,
+                webhook_id=webhook_id,
             )
         if self.bot.user is not None and message.author.id == self.bot.user.id:
             return

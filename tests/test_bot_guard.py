@@ -948,3 +948,62 @@ async def test_edit_is_deleted_without_message_history_permission(bot, db, monke
     assert edited.channel.deleted_ids == [edited.id]
     rows = await detections.recent(db, guild_id=GUILD)
     assert rows and rows[0].rule == "botguard:invite"
+
+
+async def test_edit_without_webhook_identity_is_not_deleted(bot, db, monkeypatch):
+    """payload に webhook_id が無く、履歴も読めないときは、許可済み Webhook かもしれないので消さない。"""
+    await _enable(db, bot_webhook_guard_enabled=True)
+    cog = bot.get_cog("AntiRaid")
+    _capture_logs(cog)
+    guild = FakeGuild()
+    author = FakeMember(member_id=901, guild=guild, bot=True)
+    monkeypatch.setattr(bot, "get_guild", lambda guild_id: guild)
+
+    message = _message(guild, author=author, content="お知らせ", webhook_id=901, message_id=790)
+    message.channel.fetch_error = discord.Forbidden(
+        types.SimpleNamespace(status=403, reason="Forbidden"), "Missing Read Message History"
+    )
+    payload = types.SimpleNamespace(
+        guild_id=GUILD,
+        channel_id=message.channel.id,
+        message_id=message.id,
+        data={
+            "author": {"id": 901, "bot": True, "username": "webhook"},
+            "content": "discord.gg/evil",
+            "embeds": [],
+        },
+        cached_message=None,
+    )
+    await cog.on_raw_message_edit(payload)
+
+    assert message.channel.deleted_ids == []
+
+
+async def test_edit_uses_cached_webhook_identity_for_the_allowlist(bot, db, monkeypatch):
+    """payload に webhook_id が無くても、キャッシュから送信元が分かれば許可リストを守る。"""
+    await _enable(db, bot_webhook_guard_enabled=True, allowed_webhook_ids=[901])
+    cog = bot.get_cog("AntiRaid")
+    _capture_logs(cog)
+    guild = FakeGuild()
+    author = FakeMember(member_id=901, guild=guild, bot=True)
+    monkeypatch.setattr(bot, "get_guild", lambda guild_id: guild)
+
+    before = _message(guild, author=author, content="お知らせ", webhook_id=901, message_id=791)
+    message = _message(guild, author=author, content="お知らせ", webhook_id=901, message_id=791)
+    message.channel.fetch_error = discord.Forbidden(
+        types.SimpleNamespace(status=403, reason="Forbidden"), "Missing Read Message History"
+    )
+    payload = types.SimpleNamespace(
+        guild_id=GUILD,
+        channel_id=message.channel.id,
+        message_id=message.id,
+        data={
+            "author": {"id": 901, "bot": True, "username": "webhook"},
+            "content": "discord.gg/evil",
+            "embeds": [],
+        },
+        cached_message=before,
+    )
+    await cog.on_raw_message_edit(payload)
+
+    assert message.channel.deleted_ids == []
