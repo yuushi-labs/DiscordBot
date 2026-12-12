@@ -19,6 +19,7 @@ from discord.ext import commands, tasks
 from cogs.ui import error_embed, guild_validation_snapshot
 from config.settings import Settings, load_settings
 from services import bot_bridge, command_stats
+from services import update as update_service
 from services.database import Database
 from web.config import WebSettings
 
@@ -338,7 +339,25 @@ async def run_bot_and_web(bot: DiscordBot, settings: Settings) -> None:
                 task.cancel()
 
 
+def sync_env_at_startup() -> None:
+    """起動時に `.env.example` との差分だけを `.env` に追記する（値はログに出さない）。
+
+    失敗しても起動は止めない（今の設定のまま動かし、警告だけ残す）。
+    """
+    try:
+        result = update_service.sync_env_from_example()
+    except Exception:
+        logger.exception("`.env` の自動補完で予期しないエラーが発生しました")
+        return
+    if result.added_keys:
+        logger.warning("`.env` に不足していた項目を追加しました（値は表示しません）: %s", ", ".join(result.added_keys))
+    elif not result.ok:
+        logger.warning("`.env` の自動補完をスキップしました: %s", result.summary)
+
+
 async def main() -> None:
+    # 新しいバージョンで増えた設定項目を、起動前に `.env` へ補っておく（既存の値は変えない）。
+    sync_env_at_startup()
     settings = load_settings()
     discord.utils.setup_logging(level=settings.log_level)
     bot = DiscordBot(settings=settings, db=Database(settings.db_path))

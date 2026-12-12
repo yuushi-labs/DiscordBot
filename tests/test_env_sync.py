@@ -1,0 +1,310 @@
+"""`.env.example` → `.env` の自動補完（`services/update.sync_env_from_example`）のテスト。"""
+
+from __future__ import annotations
+
+import logging
+import os
+import stat
+from pathlib import Path
+
+import pytest
+
+import main as main_module
+from services.update import EnvSyncResult, sync_env_from_example
+
+
+def _write(path: Path, text: str) -> Path:
+    path.write_text(text, encoding="utf-8")
+    return path
+
+
+def _example(tmp_path: Path, text: str) -> Path:
+    return _write(tmp_path / ".env.example", text)
+
+
+def _env(tmp_path: Path, text: str) -> Path:
+    return _write(tmp_path / ".env", text)
+
+
+# ----------------------------------------------------------- 追加と既存値の保護
+def test_adds_only_missing_keys_and_keeps_existing_values(tmp_path: Path):
+    _env(
+        tmp_path,
+        "DISCORD_TOKEN=super-secret-token\nDB_PATH=custom/path.db\n",
+    )
+    _example(
+        tmp_path,
+        "# Bot のトークン\n"
+        "DISCORD_TOKEN=\n"
+        "# SQLite の保存先\n"
+        "DB_PATH=data/discordbot.db\n"
+        "# 新しい機能の有効化\n"
+        "# 2 行目の説明\n"
+        "NEW_FEATURE_KEY=on\n",
+    )
+
+    result = sync_env_from_example(tmp_path)
+
+    assert result.ok is True
+    assert result.added_keys == ["NEW_FEATURE_KEY"]
+    assert result.changed is True
+    assert (tmp_path / ".env").read_text(encoding="utf-8") == (
+        "DISCORD_TOKEN=super-secret-token\n"
+        "DB_PATH=custom/path.db\n"
+        "\n"
+        "# 新しい機能の有効化\n"
+        "# 2 行目の説明\n"
+        "NEW_FEATURE_KEY=on\n"
+    )
+
+
+def test_example_blank_line_groups_are_preserved(tmp_path: Path):
+    _env(tmp_path, "DISCORD_TOKEN=x\n")
+    _example(tmp_path, "# グループ 1\nA=1\nB=2\n\n# グループ 2\nC=3\n")
+
+    sync_env_from_example(tmp_path)
+
+    assert (tmp_path / ".env").read_text(encoding="utf-8") == (
+        "DISCORD_TOKEN=x\n\n# グループ 1\nA=1\nB=2\n\n# グループ 2\nC=3\n"
+    )
+
+
+def test_empty_existing_key_counts_as_present(tmp_path: Path):
+    original = "DISCORD_TOKEN=\nJEV_API_KEY=\n"
+    _env(tmp_path, original)
+    _example(tmp_path, "DISCORD_TOKEN=example\nJEV_API_KEY=abc123\n")
+
+    result = sync_env_from_example(tmp_path)
+
+    assert result.ok is True
+    assert result.added_keys == []
+    assert (tmp_path / ".env").read_text(encoding="utf-8") == original
+
+
+def test_removed_keys_are_not_deleted(tmp_path: Path):
+    _env(tmp_path, "DISCORD_TOKEN=x\nOLD_KEY=keep-me\n")
+    _example(tmp_path, "DISCORD_TOKEN=\n")
+
+    result = sync_env_from_example(tmp_path)
+
+    assert result.added_keys == []
+    assert "OLD_KEY=keep-me" in (tmp_path / ".env").read_text(encoding="utf-8")
+
+
+def test_no_difference_does_not_touch_file(tmp_path: Path):
+    _env(tmp_path, "DISCORD_TOKEN=x\nNEW_KEY=1\n")
+    _example(tmp_path, "DISCORD_TOKEN=\nNEW_KEY=2\n")
+    path = tmp_path / ".env"
+    before_stat = os.stat(path)
+    before = path.read_bytes()
+
+    result = sync_env_from_example(tmp_path)
+
+    assert result.ok is True
+    assert result.added_keys == []
+    assert path.read_bytes() == before
+    assert os.stat(path).st_mtime_ns == before_stat.st_mtime_ns
+    assert not [p for p in tmp_path.iterdir() if p.suffix == ".tmp"]
+
+
+def test_sync_is_idempotent(tmp_path: Path):
+    _env(tmp_path, "DISCORD_TOKEN=x\n")
+    _example(tmp_path, "DISCORD_TOKEN=\nNEW_KEY=on\n")
+
+    first = sync_env_from_example(tmp_path)
+    content = (tmp_path / ".env").read_text(encoding="utf-8")
+    second = sync_env_from_example(tmp_path)
+
+    assert first.added_keys == ["NEW_KEY"]
+    assert second.added_keys == []
+    assert (tmp_path / ".env").read_text(encoding="utf-8") == content
+
+
+# --------------------------------------------------------------- `.env` のパース
+def test_values_with_equals_hash_quotes_and_spaces_are_preserved(tmp_path: Path):
+    _env(tmp_path, "DISCORD_TOKEN=x\n")
+    _example(
+        tmp_path,
+        'EQ_VALUE=a=b=c\nHASH_VALUE=abc#def\nQUOTED="a = b # c"\nSPACED="  padded value  "\nEMPTY=\n',
+    )
+
+    result = sync_env_from_example(tmp_path)
+
+    assert result.added_keys == ["EQ_VALUE", "HASH_VALUE", "QUOTED", "SPACED", "EMPTY"]
+    lines = (tmp_path / ".env").read_text(encoding="utf-8").splitlines()
+    assert "EQ_VALUE=a=b=c" in lines
+    assert "HASH_VALUE=abc#def" in lines
+    assert 'QUOTED="a = b # c"' in lines
+    assert 'SPACED="  padded value  "' in lines
+
+
+def test_present_keys_with_equals_in_value_are_not_duplicated(tmp_path: Path):
+    _env(tmp_path, "DISCORD_TOKEN=x\nEQ_VALUE=a=b=c\nHASH_VALUE=abc#def\n")
+    _example(tmp_path, "EQ_VALUE=default\nHASH_VALUE=default\n")
+
+    result = sync_env_from_example(tmp_path)
+
+    assert result.added_keys == []
+
+
+def test_export_and_spaced_assignment_are_recognised(tmp_path: Path):
+    _env(tmp_path, "export EXPORTED=1\nSPACED_KEY = value\n")
+    _example(tmp_path, "export EXPORTED=2\nSPACED_KEY = other\nNEW_EXPORTED=3\n")
+
+    result = sync_env_from_example(tmp_path)
+
+    assert result.added_keys == ["NEW_EXPORTED"]
+    added = (tmp_path / ".env").read_text(encoding="utf-8").splitlines()[-1]
+    assert added == "NEW_EXPORTED=3"  # `export` は付け直さない
+
+
+def test_comment_lines_are_not_keys(tmp_path: Path):
+    _env(tmp_path, "DISCORD_TOKEN=x\n")
+    _example(tmp_path, "# FAKE=1\n# COMMENTED=2\nREAL=3\n")
+
+    result = sync_env_from_example(tmp_path)
+
+    assert result.added_keys == ["REAL"]
+
+
+def test_multiline_quoted_value_continuation_is_not_a_key(tmp_path: Path):
+    _env(tmp_path, 'DISCORD_TOKEN=x\nMULTI="first\nFAKE_KEY=99"\n')
+    _example(tmp_path, 'MULTI="default"\nFAKE_KEY=1\n')
+
+    result = sync_env_from_example(tmp_path)
+
+    # `.env` の複数行クォートの中身（FAKE_KEY=99）をキーと誤認しない。
+    assert result.added_keys == ["FAKE_KEY"]
+
+
+def test_duplicate_keys_in_example_are_added_once(tmp_path: Path):
+    _env(tmp_path, "DISCORD_TOKEN=x\n")
+    _example(tmp_path, "DUP=first\nDUP=second\n")
+
+    result = sync_env_from_example(tmp_path)
+
+    assert result.added_keys == ["DUP"]
+    content = (tmp_path / ".env").read_text(encoding="utf-8")
+    assert content.count("DUP=") == 1
+
+
+# ------------------------------------------------------------- 安全なファイル操作
+def test_written_file_has_0600_permission(tmp_path: Path):
+    _env(tmp_path, "DISCORD_TOKEN=x\n")
+    _example(tmp_path, "DISCORD_TOKEN=\nNEW_KEY=on\n")
+
+    sync_env_from_example(tmp_path)
+
+    assert stat.S_IMODE(os.stat(tmp_path / ".env").st_mode) == 0o600
+
+
+def test_crlf_line_endings_are_preserved(tmp_path: Path):
+    _env(tmp_path, "DISCORD_TOKEN=x\r\nDB_PATH=data/db\r\n")
+    _example(tmp_path, "DISCORD_TOKEN=\nNEW_KEY=on\n")
+
+    sync_env_from_example(tmp_path)
+
+    content = (tmp_path / ".env").read_bytes().decode("utf-8")
+    assert "NEW_KEY=on\r\n" in content
+    assert "\n" not in content.replace("\r\n", "")
+
+
+def test_missing_trailing_newline_is_fixed_before_appending(tmp_path: Path):
+    _env(tmp_path, "DISCORD_TOKEN=x")
+    _example(tmp_path, "NEW_KEY=on\n")
+
+    sync_env_from_example(tmp_path)
+
+    assert (tmp_path / ".env").read_text(encoding="utf-8") == "DISCORD_TOKEN=x\n\nNEW_KEY=on\n"
+
+
+def test_symlinked_env_stays_a_symlink(tmp_path: Path):
+    real = _write(tmp_path / "real.env", "DISCORD_TOKEN=x\n")
+    (tmp_path / ".env").symlink_to(real)
+    _example(tmp_path, "NEW_KEY=on\n")
+
+    result = sync_env_from_example(tmp_path)
+
+    assert result.added_keys == ["NEW_KEY"]
+    assert (tmp_path / ".env").is_symlink()
+    assert "NEW_KEY=on" in real.read_text(encoding="utf-8")
+
+
+def test_missing_env_is_skipped_and_not_created(tmp_path: Path):
+    _example(tmp_path, "DISCORD_TOKEN=\nNEW_KEY=on\n")
+
+    result = sync_env_from_example(tmp_path)
+
+    assert result.ok is True
+    assert result.added_keys == []
+    assert "スキップ" in result.summary
+    assert not (tmp_path / ".env").exists()
+
+
+def test_missing_example_is_skipped(tmp_path: Path):
+    _env(tmp_path, "DISCORD_TOKEN=x\n")
+
+    result = sync_env_from_example(tmp_path)
+
+    assert result.ok is True
+    assert result.added_keys == []
+    assert "スキップ" in result.summary
+
+
+def test_invalid_utf8_fails_without_writing(tmp_path: Path):
+    path = tmp_path / ".env"
+    path.write_bytes(b"DISCORD_TOKEN=\xff\xfe\n")
+    _example(tmp_path, "NEW_KEY=on\n")
+
+    result = sync_env_from_example(tmp_path)
+
+    assert result.ok is False
+    assert result.added_keys == []
+    assert path.read_bytes() == b"DISCORD_TOKEN=\xff\xfe\n"
+
+
+def test_result_never_contains_values(tmp_path: Path):
+    _env(tmp_path, "DISCORD_TOKEN=EXISTING-SECRET\n")
+    _example(tmp_path, "DISCORD_TOKEN=EXAMPLE-SECRET\nADDED_KEY=ADDED-SECRET\n")
+
+    result = sync_env_from_example(tmp_path)
+
+    assert result.added_keys == ["ADDED_KEY"]
+    assert "EXISTING-SECRET" not in repr(result)
+    assert "ADDED-SECRET" not in repr(result)
+
+
+# ------------------------------------------------------- 起動時・`/update` の結線
+async def test_main_syncs_env_before_loading_settings(monkeypatch):
+    calls: list[str] = []
+    monkeypatch.setattr(main_module, "sync_env_at_startup", lambda: calls.append("sync"))
+
+    def fake_load_settings():
+        calls.append("load")
+        raise RuntimeError("設定の読み込みで停止（テスト用）")
+
+    monkeypatch.setattr(main_module, "load_settings", fake_load_settings)
+
+    with pytest.raises(RuntimeError):
+        await main_module.main()
+
+    assert calls == ["sync", "load"]
+
+
+def test_startup_helper_logs_key_names_only(monkeypatch, caplog):
+    monkeypatch.setattr(
+        main_module.update_service,
+        "sync_env_from_example",
+        lambda *args, **kwargs: EnvSyncResult(ok=True, added_keys=["NEW_KEY"], summary="1 件"),
+    )
+    with caplog.at_level(logging.WARNING):
+        main_module.sync_env_at_startup()
+    assert "NEW_KEY" in caplog.text
+
+
+def test_startup_helper_does_not_raise_on_failure(monkeypatch):
+    def boom(*args, **kwargs):
+        raise RuntimeError("unexpected")
+
+    monkeypatch.setattr(main_module.update_service, "sync_env_from_example", boom)
+    main_module.sync_env_at_startup()  # 例外を外に出さない

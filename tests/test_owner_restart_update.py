@@ -4,11 +4,21 @@ import sys
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
+import pytest
 from discord.ext import commands
 
 from cogs.owner import Owner
 from main import RESTART_EXIT_CODE, restart_process
-from services.update import InstallResult, PullResult
+from services.update import EnvSyncResult, InstallResult, PullResult
+
+
+@pytest.fixture(autouse=True)
+def _stub_env_sync(monkeypatch):
+    """`/update` のテストが実際の `.env` に触らないよう、自動補完を固定する。"""
+    monkeypatch.setattr(
+        "cogs.owner.update_service.sync_env_from_example",
+        lambda *args, **kwargs: EnvSyncResult(ok=True, summary="追加する項目はありません"),
+    )
 
 
 def _cog(restart: AsyncMock | None = None) -> tuple[Owner, SimpleNamespace]:
@@ -197,3 +207,91 @@ def test_restart_and_update_are_owner_only_and_hybrid():
         command = getattr(cog, name)
         assert isinstance(command, commands.HybridCommand), name
         assert any("is_owner" in getattr(check, "__qualname__", "") for check in command.checks), name
+
+
+# --------------------------------------------------------- /update と .env 自動補完
+async def test_update_reports_added_env_keys_without_values(monkeypatch):
+    restart = AsyncMock()
+    cog, _bot = _cog(restart)
+    ctx = _ctx()
+
+    async def fake_pull(*args, **kwargs):
+        return PullResult(ok=True, already_latest=False, summary="更新", changed_files=["cogs/owner.py"])
+
+    monkeypatch.setattr("cogs.owner.update_service.git_pull", fake_pull)
+    monkeypatch.setattr(
+        "cogs.owner.update_service.sync_env_from_example",
+        lambda *args, **kwargs: EnvSyncResult(ok=True, added_keys=["NEW_SETTING"], summary="1 件追加"),
+    )
+    await cog.update_command.callback(cog, ctx)
+
+    embed = ctx.send.await_args.kwargs["embed"]
+    env_field = next(field for field in embed.fields if "追加した .env 項目" in field.name)
+    assert "`NEW_SETTING`" in env_field.value
+    assert "=" not in env_field.value  # 値は出さない
+    restart.assert_awaited_once()
+
+
+async def test_update_shows_env_sync_failure_and_still_restarts(monkeypatch):
+    restart = AsyncMock()
+    cog, _bot = _cog(restart)
+    ctx = _ctx()
+
+    async def fake_pull(*args, **kwargs):
+        return PullResult(ok=True, already_latest=False, summary="更新", changed_files=["cogs/owner.py"])
+
+    monkeypatch.setattr("cogs.owner.update_service.git_pull", fake_pull)
+    monkeypatch.setattr(
+        "cogs.owner.update_service.sync_env_from_example",
+        lambda *args, **kwargs: EnvSyncResult(ok=False, summary="`.env` に書き込めませんでした"),
+    )
+    await cog.update_command.callback(cog, ctx)
+
+    embed = ctx.send.await_args.kwargs["embed"]
+    env_field = next(field for field in embed.fields if "`.env` の自動補完" in field.name)
+    assert "書き込めませんでした" in env_field.value
+    assert "既存の設定は変更していません" in env_field.value
+    restart.assert_awaited_once()
+
+
+async def test_update_already_latest_still_completes_env(monkeypatch):
+    restart = AsyncMock()
+    cog, _bot = _cog(restart)
+    ctx = _ctx()
+    calls: list[str] = []
+
+    async def fake_pull(*args, **kwargs):
+        return PullResult(ok=True, already_latest=True, summary="すでに最新です")
+
+    def fake_sync(*args, **kwargs):
+        calls.append("sync")
+        return EnvSyncResult(ok=True, added_keys=["NEW_SETTING"], summary="1 件追加")
+
+    monkeypatch.setattr("cogs.owner.update_service.git_pull", fake_pull)
+    monkeypatch.setattr("cogs.owner.update_service.sync_env_from_example", fake_sync)
+    await cog.update_command.callback(cog, ctx)
+
+    assert calls == ["sync"]
+    embed = ctx.send.await_args.kwargs["embed"]
+    assert any("NEW_SETTING" in (field.value or "") for field in embed.fields)
+    restart.assert_not_awaited()
+
+
+async def test_update_failure_does_not_touch_env(monkeypatch):
+    restart = AsyncMock()
+    cog, _bot = _cog(restart)
+    ctx = _ctx()
+    calls: list[str] = []
+
+    async def fake_pull(*args, **kwargs):
+        return PullResult(ok=False, already_latest=False, summary="失敗")
+
+    monkeypatch.setattr("cogs.owner.update_service.git_pull", fake_pull)
+    monkeypatch.setattr(
+        "cogs.owner.update_service.sync_env_from_example",
+        lambda *args, **kwargs: calls.append("sync") or EnvSyncResult(ok=True),
+    )
+    await cog.update_command.callback(cog, ctx)
+
+    assert calls == []
+    restart.assert_not_awaited()

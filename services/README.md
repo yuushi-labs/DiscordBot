@@ -33,7 +33,7 @@
 | ファイルパス | 機能概要 | 主に扱うテーブル | 利用元（Cog / Web） | 備考 |
 | --- | --- | --- | --- | --- |
 | `services/database.py` | SQLite 接続・PRAGMA・マイグレーション・トランザクション・`VACUUM INTO` バックアップ | 全テーブル / `schema_version` | 全 Cog / Web | 接続の唯一の入口（スキーマ v12） |
-| `services/update.py` | 自己更新（`git pull --ff-only` の実行と結果分類、`requirements*.txt` 変更時の `pip install`） | なし | `cogs/owner.py`（`/update`） | Discord 非依存。失敗理由を日本語に分類し、成功時だけ再起動する |
+| `services/update.py` | 自己更新（`git pull --ff-only` の実行と結果分類、`requirements*.txt` 変更時の `pip install`、`.env.example` に増えた項目の `.env` への自動追記） | なし | `cogs/owner.py`（`/update`）・`main.py`（起動時の `sync_env_at_startup()`） | Discord 非依存。失敗理由を日本語に分類し、成功時だけ再起動する。`.env` は既存の値を変えず、差分が無ければ書き換えない |
 | `services/bot_bridge.py` | Bot → Web の読み取り専用スナップショット（ギルド名・チャンネル・ロール・レイテンシ・稼働時間）。`discord` 非依存 | なし（メモリ） | `main.py` / `web/` | 同一プロセスで動く Web が Bot のライブ状態を参照するためのブリッジ |
 | `services/command_stats.py` | コマンド実行の日別集計（成功 / 失敗） | `command_stats` | `main.py` / `web/` | 統計画面の「よく使うコマンド」の元データ |
 | `services/analytics.py` | 検知・処罰・チケット・利用状況の集計（日別・内訳・担当者別） | `detections` / `punishments` / `tickets` ほか（読取） | `web/` | Web 統計画面と API の集計 |
@@ -651,10 +651,10 @@
 
 ## services/update.py — 自己更新（`/update` 用）
 
-- **機能概要**: オーナー専用 `/update` から呼ぶ `git pull --ff-only` の実行と結果分類。「すでに最新」「更新された」「失敗」を区別し、失敗は理由（未コミット変更・コンフリクト・認証・ネットワーク・fast-forward 不可）を日本語にして返す。`requirements*.txt` が変わっていれば `pip install -r` も実行する。
-- **利用元**: `cogs/owner.py`（`/update`）・`main.py`（再起動は `restart_process()`）。
-- **扱うテーブル**: なし。Discord 非依存（サブプロセスだけ）。
-- **設計方針**: マージコミットを作らない `--ff-only` のみ。失敗時に例外を投げず `PullResult` で返す（Cog 側は Embed にするだけ）。`pip install` が失敗したら **再起動しない**（依存不足のまま起動して落ちるのを防ぐ）。
+- **機能概要**: オーナー専用 `/update` から呼ぶ `git pull --ff-only` の実行と結果分類。「すでに最新」「更新された」「失敗」を区別し、失敗は理由（未コミット変更・コンフリクト・認証・ネットワーク・fast-forward 不可）を日本語にして返す。`requirements*.txt` が変わっていれば `pip install -r` も実行する。あわせて `.env.example` と `.env` を比較し、`.env` に無いキーだけを既定値・説明コメントごと追記する（`sync_env_from_example()`。起動時にも使う）。
+- **利用元**: `cogs/owner.py`（`/update`）・`main.py`（起動時の `sync_env_at_startup()`・再起動は `restart_process()`）。
+- **扱うテーブル**: なし。Discord 非依存（サブプロセスとファイル操作だけ）。
+- **設計方針**: マージコミットを作らない `--ff-only` のみ。失敗時に例外を投げず `PullResult` / `EnvSyncResult` で返す（Cog 側は Embed にするだけ）。`pip install` が失敗したら **再起動しない**（依存不足のまま起動して落ちるのを防ぐ）。`.env` の補完は既存の値・行に触れず、`.env.example` から消えたキーも削除しない。値は結果に含めない（画面・ログには追加したキー名だけ）。
 
 ### 公開関数
 
@@ -665,9 +665,11 @@
 | `changed_files_from(output)` | diffstat から変更ファイル名を抽出 |
 | `failure_hint(output)` | 失敗出力を日本語の対処案に変換 |
 | `await install_requirements(repo=None, *, files, timeout)` | `requirements*.txt` を `pip install -r` → `InstallResult(ok, summary, detail)` |
+| `sync_env_from_example(repo=None, *, example_name, env_name)` | `.env.example` にあり `.env` に無いキーだけを追記 → `EnvSyncResult(ok, added_keys, summary, detail)`。差分なし・`.env` / `.env.example` 不在は `ok=True` でスキップ、読み書き失敗は `ok=False` |
 | `repo_root()` | このリポジトリのルート |
 
 - `PullResult.requirements_changed` は変更ファイルに `requirements*.txt` が含まれるか、`PullResult.commit_range` は `Updating a1b2c3..d4e5f6` の出力から作る。
+- `EnvSyncResult.added_keys` は追加したキー名だけ（値は持たない）。`changed` は追加の有無。既存キーは `KEY=` の空値でも「あり」と判定し、`export KEY=...` や `KEY = value`、値に `=` / `#` / クォート / スペースを含む行、複数行クォートを壊さない。書き込みは同一ディレクトリの一時ファイル → `0o600` → `os.replace()`（`.env` がシンボリックリンクなら実体を更新）。
 
 ## 命名・衝突防止メモ
 

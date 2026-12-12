@@ -1,22 +1,35 @@
-"""自己更新（`git pull` / `pip install`）の処理。オーナー専用 `/update` から使う。
+"""自己更新（`git pull` / `pip install` / `.env` の自動補完）の処理。オーナー専用 `/update` から使う。
 
 - `git pull --ff-only` だけを使う（マージコミットや巻き戻しはしない）。
 - 実行結果は「すでに最新 / 更新された / 失敗」の 3 つに分類し、失敗理由は日本語で案内する。
 - `requirements*.txt` が変わっていたら依存も入れ直す（足りないまま再起動して落ちるのを防ぐ）。
+- `.env.example` に増えた項目だけを `.env` へ追記する（既存の値は変更・削除しない）。
 """
 
 from __future__ import annotations
 
 import asyncio
+import logging
 import os
 import re
 import sys
+import tempfile
 from contextlib import suppress
 from dataclasses import dataclass, field
 from pathlib import Path
 
+logger = logging.getLogger(__name__)
+
 GIT_TIMEOUT_SECONDS = 120.0
 PIP_TIMEOUT_SECONDS = 600.0
+
+# `.env` の自動補完で見るファイル名。
+ENV_FILENAME = ".env"
+ENV_EXAMPLE_FILENAME = ".env.example"
+
+# `KEY=` / `export KEY=` のキー部分だけを見る（値の中身は解釈しない）。
+_ENV_ASSIGN_RE = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)\s*=")
+_ENV_EXPORT_RE = re.compile(r"^export\s+")
 
 # `/update` の同時実行で git pull / pip が競合しないよう、プロセス内で直列化する。
 _UPDATE_LOCK = asyncio.Lock()
@@ -260,3 +273,185 @@ async def _install_requirements(
             detail=_tail(output),
         )
     return InstallResult(ok=True, summary="依存パッケージを更新しました", detail=_tail(output))
+
+
+@dataclass(slots=True)
+class EnvSyncResult:
+    """`.env` の自動補完の結果（値は持たない。画面・ログに出してよいのは追加したキー名だけ）。"""
+
+    ok: bool
+    added_keys: list[str] = field(default_factory=list)
+    summary: str = ""
+    detail: str = ""
+
+    @property
+    def changed(self) -> bool:
+        return bool(self.added_keys)
+
+
+@dataclass(slots=True, frozen=True)
+class _EnvEntry:
+    """`.env.example` の 1 項目（キー・既定値・直前の説明コメントと空行の区切り）。"""
+
+    key: str
+    value: str
+    comments: tuple[str, ...] = ()
+    # 直前の項目との間に空行があるか（追記時に `.env.example` のグループ分けを保つ）。
+    new_block: bool = False
+
+
+def _quote_closed(text: str, quote: str) -> bool:
+    """`text` の中に閉じクォートがあるか（ダブルクォート内の `\\"` は数えない）。"""
+    escaped = False
+    for char in text:
+        if escaped:
+            escaped = False
+            continue
+        if char == "\\" and quote == '"':
+            escaped = True
+            continue
+        if char == quote:
+            return True
+    return False
+
+
+def _parse_env_entries(text: str) -> list[_EnvEntry]:
+    """`.env` 形式のテキストから `KEY=VALUE` の一覧を順番どおりに取り出す（値は解釈しない）。
+
+    - 空行・`#` コメント・`export KEY=...`・`KEY = value` を扱う。
+    - 値の中の `=` / `#` / クォート / スペースはそのまま保持する。
+    - 複数行にまたがるクォート値の続きを、誤ってキーとして拾わない。
+    - キーの直前に続くコメント行は、そのキーの説明として覚えておく（追記時に一緒に写す）。
+    """
+    entries: list[_EnvEntry] = []
+    comments: list[str] = []
+    open_quote: str | None = None
+    pending_blank = False
+    for raw_line in text.splitlines():
+        line = raw_line.rstrip()
+        stripped = line.strip()
+        if open_quote is not None:
+            # 複数行クォートの続き。閉じクォートが出たら通常の行に戻る。
+            if _quote_closed(stripped, open_quote):
+                open_quote = None
+            continue
+        if not stripped:
+            comments = []
+            pending_blank = True
+            continue
+        if stripped.startswith("#"):
+            comments.append(stripped)
+            continue
+        body = _ENV_EXPORT_RE.sub("", stripped, count=1)
+        match = _ENV_ASSIGN_RE.match(body)
+        if match is None:
+            comments = []
+            continue
+        value = body[match.end() :].strip()
+        if value[:1] in {'"', "'"} and not _quote_closed(value[1:], value[0]):
+            open_quote = value[0]
+        entries.append(
+            _EnvEntry(
+                key=match.group(1),
+                value=value,
+                comments=tuple(comments),
+                new_block=pending_blank and bool(entries),
+            )
+        )
+        comments = []
+        pending_blank = False
+    return entries
+
+
+def _replace_file_atomically(path: Path, content: str) -> None:
+    """同じディレクトリに一時ファイルを作り、`0o600` にしてから `os.replace()` で差し替える。
+
+    途中で失敗しても元のファイルは壊れず、書きかけの内容が残らない。
+    """
+    descriptor, temporary = tempfile.mkstemp(dir=str(path.parent), prefix=f".{path.name}.", suffix=".tmp")
+    try:
+        os.fchmod(descriptor, 0o600)
+        with os.fdopen(descriptor, "w", encoding="utf-8", newline="") as handle:
+            handle.write(content)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temporary, path)
+    except BaseException:
+        with suppress(OSError):
+            os.unlink(temporary)
+        raise
+
+
+def sync_env_from_example(
+    repo: Path | None = None,
+    *,
+    example_name: str = ENV_EXAMPLE_FILENAME,
+    env_name: str = ENV_FILENAME,
+) -> EnvSyncResult:
+    """`.env.example` にあって `.env` に無いキーだけを、既定値と説明コメントごと追記する。
+
+    - `.env` に既にあるキー（`KEY=` の空値で明示されている場合も含む）の値・行には一切触れない。
+    - `.env.example` から消えたキーも `.env` からは削除しない。
+    - 差分が無ければ `.env` を書き換えない（更新時刻も変えない）。
+    - `.env` が無いときは、環境変数だけで動いている可能性があるため勝手に作らずスキップする。
+    - 値は結果に含めない（追加したキー名だけを返す）。
+    """
+    directory = Path(repo) if repo is not None else repo_root()
+    example_path = directory / example_name
+    env_path = directory / env_name
+    if not example_path.is_file():
+        return EnvSyncResult(ok=True, summary=f"`{example_name}` が無いためスキップしました")
+    if not env_path.is_file():
+        return EnvSyncResult(
+            ok=True,
+            summary=f"`{env_name}` が無いためスキップしました（`cp {example_name} {env_name}` で作成できます）",
+        )
+    try:
+        # 改行コード（CRLF）を変換しないよう、バイトで読んでから UTF-8 で復号する。
+        example_text = example_path.read_bytes().decode("utf-8")
+        env_text = env_path.read_bytes().decode("utf-8")
+    except (OSError, UnicodeDecodeError) as error:
+        return EnvSyncResult(ok=False, summary=f"`{env_name}` を読み込めませんでした", detail=str(error))
+
+    existing_keys = {entry.key for entry in _parse_env_entries(env_text)}
+    additions: list[_EnvEntry] = []
+    seen: set[str] = set()
+    for entry in _parse_env_entries(example_text):
+        # `.env.example` に同じキーが複数あっても、追記は最初の 1 回だけにする。
+        if entry.key in existing_keys or entry.key in seen:
+            continue
+        seen.add(entry.key)
+        additions.append(entry)
+    if not additions:
+        return EnvSyncResult(ok=True, summary="追加する項目はありません（既存の設定はそのままです）")
+
+    # CRLF の `.env` に LF を混ぜない。
+    newline = "\r\n" if "\r\n" in env_text else "\n"
+    blocks: list[str] = []
+    for entry in additions:
+        if blocks and entry.new_block:
+            # `.env.example` の空行によるグループ分けをそのまま残す。
+            blocks.append("")
+        blocks.append(newline.join((*entry.comments, f"{entry.key}={entry.value}")))
+    prefix = env_text
+    if prefix and not prefix.endswith("\n"):
+        prefix += newline
+    if prefix:
+        # 既存の設定との間に空行を 1 行入れる。
+        prefix += newline
+    content = prefix + newline.join(blocks) + newline
+
+    # `.env` がシンボリックリンクなら、リンクを壊さず実体を書き換える。
+    try:
+        target = Path(os.path.realpath(env_path)) if env_path.is_symlink() else env_path
+        _replace_file_atomically(target, content)
+    except OSError as error:
+        return EnvSyncResult(ok=False, summary=f"`{env_name}` に書き込めませんでした", detail=str(error))
+
+    keys = [entry.key for entry in additions]
+    logger.info("`.env` に不足していた項目を追加しました（値は出力しません）: %s", ", ".join(keys))
+    return EnvSyncResult(
+        ok=True,
+        added_keys=keys,
+        summary=f"{len(keys)} 件の項目を追加しました（既存の値は変更していません）",
+    )
