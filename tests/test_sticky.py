@@ -1449,7 +1449,7 @@ async def test_remove_refuses_while_the_send_is_unresolved(bot, db):
 
 def test_schema_v15_adds_pending_content():
     """v15 で送信時の本文（`pending_content`）を持てる。"""
-    assert database_module.SCHEMA_VERSION == 15
+    assert database_module.SCHEMA_VERSION >= 15
     versions = dict(database_module.MIGRATIONS)
     assert "pending_content" in versions[15]
 

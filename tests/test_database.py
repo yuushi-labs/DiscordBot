@@ -42,6 +42,7 @@ EXPECTED_TABLES = {
     "level_pending_rewards",
     "sticky_config",
     "sticky_messages",
+    "backup_config",
 }
 
 

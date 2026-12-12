@@ -195,7 +195,7 @@ Cogs の管理を Bot オーナー専用コマンドとして用意する。
 - **階層チェックは `/warn` にも適用する**。警告は履歴と AntiRaid の BAN 前提（`enforced_actions`）の材料になるため、timeout / kick / ban と同じく「対象が実行者以上・Bot 以上・自分自身」のときは記録しない（12 章 2026-12-11）。
 - **警告履歴・処罰履歴の保存と照会**: SQLite に「誰を / いつ / 誰が / 何の理由で / どんな処置を / いつまで」を記録し、ユーザー単位で履歴を照会できるようにする（照会コマンド名は実装時に確定）。
 - **監査 / モデレーションログ**: メッセージの削除・編集、参加・退出、処罰（理由付き）、チャンネル / ロールの変更を Embed でログチャンネルへ出力する。荒らし対策の検知ログと同じチャンネルに流し、誤検知対応 Button を付ける（9.1-4）。
-- **サーバー構成バックアップ**: チャンネル・ロール・権限構成を SQLite のスナップショットとして保存する。破壊後の復旧や、構成変更前の控えとして使う。
+- **サーバー構成バックアップ**: チャンネル・ロール・権限構成を SQLite のスナップショットとして保存する。破壊後の復旧や、構成変更前の控えとして使う（最大 3 枠・定期自動保存は 9.15）。
 - **権限管理**: ロールの付与・剥奪、権限の確認・補助を行う（コマンドの有無・名前は実装時に確定）。付与・剥奪も処罰履歴と同じくログに残す。
 
 ### 9.3 荒らし対策（Anti-Spam / Anti-Raid / Anti-Nuke）
@@ -657,7 +657,7 @@ AI に送るのは「ローカル判定で何も検知しなかった投稿」�
 
 チャンネルの下部に残る固定メッセージ（スティッキー）を、新着が落ち着いたタイミングで
 貼り直す。実装は `services/sticky.py`（設定・登録・再投稿の判定・DB 操作）と
-`cogs/sticky.py`（メッセージ受信・デバウンス・送信/削除・コマンド）。スキーマ **v15**
+`cogs/sticky.py`（メッセージ受信・デバウンス・送信/削除・コマンド）。スキーマ **v15（現在はバックアップの v16 まで進んでいる）**
 （`sticky_config` / `sticky_messages`）。
 
 #### 1. ギルドごとの明示 opt-in（既定 OFF）
@@ -808,6 +808,67 @@ AI に送るのは「ローカル判定で何も検知しなかった投稿」�
   非依存なので、追加するときは同じ関数を既存の `ADMINISTRATOR`・CSRF・監査ログの規約に
   合わせて呼ぶ）。
 
+### 9.15 第 11 弾（サーバー構成バックアップ 第 1 段階: 3 枠・定期自動保存・項目拡張）
+
+「サーバー丸ごとバックアップ」を 3 つの PR に分けた**第 1 段階**（実装済み）。ここでは
+保存・保持・定期自動保存までを扱い、復元（ロード）は次の PR に回す。
+
+#### 1. 枠（最大 3 つ）とローテーション
+
+- 1 ギルドあたり合計 **最大 3 バックアップ**。種別は手動（`manual`）と自動（`auto`）。
+- **手動は自動保存で押し出さない。** 自動保存は古い `auto` だけを消して枠を空ける。
+- 3 枠すべてが手動のときは自動保存を行わず、「手動枠で満杯のため見送り」を
+  `backup_config.last_skip_reason`・警告ログ・監査記録（管理ログが ON なら通知）に残す。
+- 手動保存で 3 枠が埋まっているときは保存を拒否し、`/backup delete <id>` で枠を空けるよう案内する。
+- 旧バージョンで 3 件を超えて残っている行は削除しない（一覧にはすべて出す）。
+  自動保存は、古い自動を消しても手動が 3 件以上残る場合は見送る。
+
+#### 2. 定期自動保存（既定 OFF）
+
+- ギルドごとの明示 opt-in。`backup_config.auto_enabled` の既定は `0`（OFF）。
+- 間隔は **6〜720 時間**（既定 24 時間）。`tasks.loop` が 1 時間おきに期限到来ギルドを確認する。
+- 前回の自動保存と `payload_hash` が同じなら保存しない（枠を無駄に使わない）。
+  このときも「確認した時刻」（`last_auto_at`）は進め、毎時の再試行・再通知を防ぐ。
+- 見送り（`last_skip_at`）からも間隔が経つまで再試行しない。
+- 設定変更は `updated_by` / `updated_at` を記録し、監査ログが ON なら `backup_settings_update` を残す。
+
+#### 3. 保存項目・サイズ上限
+
+- ロール: 名前・位置・権限・色・`hoist`・`mentionable`・`managed`・元 ID。
+- チャンネル: 名前・種別・位置・カテゴリ・権限上書き・元 ID に加え、`topic`・
+  `slowmode_delay`・`nsfw`・VC の `bitrate`・`user_limit`。
+- 1 件の payload は **2MB** を上限とし、超えたら保存を拒否する（自動保存は見送り）。
+- **対象外**（`SPEC`・ヘルプ・コマンド応答で明記）: メッセージ履歴、メンバーのロール付与、
+  BAN、招待、Webhook、絵文字。
+
+#### 4. コマンド・権限
+
+- `/backup create`（引数なしの `/backup` も同じ）・`/backup list`・`/backup show <id>`・
+  `/backup auto <on|off|interval|status>` は `manage_guild` 権限限定。ハイブリッド（`.!backup ...` 可）。
+- `/backup delete <id>` は**サーバーオーナー（`guild.owner_id`）限定**。実行の直前に
+  オーナーを再確認し、永続 View の確認 Button（`backup:delete:confirm` / `backup:delete:cancel`）を挟む。
+  確認の状態は `view_states`（種別 `backup_delete`）に保存し、再起動後も押せる。
+- 作成・削除・設定変更は、詳細監査ログが ON なら `backup_create` / `backup_delete` /
+  `backup_settings_update`、自動保存は `backup_auto_saved` / `backup_auto_skipped` として記録する。
+
+#### 5. アーキテクチャ・スキーマ
+
+- `services/backup.py`（`discord` 非依存）に保存・取得・枠の管理・設定・期限判定を置き、
+  `cogs/backup.py` はスナップショットの組み立て（`cogs/ui.snapshot_payload`）・Embed・
+  コマンド・確認 View だけを持つ。`/setup` ダッシュボードの「今すぐ構成バックアップ」も
+  同じ `create_snapshot()` を通す（3 枠・サイズ上限を守る）。
+- スキーマ **v16**。`backups` に `kind`（既定 `manual`）・`created_by`・`payload_hash`（SHA-256）・
+  `schema_version`（payload 形式 v2）・`role_count`・`channel_count`・`size_bytes` を追加し、
+  `backup_config`（`auto_enabled` / `interval_hours` / `last_auto_at` / `last_auto_hash` /
+  `last_skip_at` / `last_skip_reason` / `updated_at` / `updated_by`）を作る。既存行は壊さず、
+  ハッシュ・件数・サイズは読むときに payload から導出する。
+
+#### 6. 次の PR（未実装）
+
+- 第 2 段階: ドライラン差分表示（作成・更新・スキップ・危険権限の剥離を件数と名前で出す）。
+- 第 3 段階: 安全モード復元（同一ギルド限定・オーナー限定・確認 Button と ID 入力・
+  階層チェック・危険権限の剥離・レート制限配慮・部分失敗からの冪等な再実行）。
+
 ---
 
 ## 10. ライセンス方針
@@ -848,6 +909,7 @@ AI に送るのは「ローカル判定で何も検知しなかった投稿」�
 
 | 日付 | 決定内容 |
 | --- | --- |
+| 2026-12-12 | **第 11 弾（サーバー構成バックアップ）第 1 段階を実装（PR #13）**。3 枠（手動＋自動の合計 3 件）とし、手動は自動保存で押し出さず、自動は古い自動だけを消して枠を空ける。3 枠すべて手動なら自動保存を見送り、`last_skip_reason`・警告ログ・監査記録（管理ログが ON なら通知）に残す。定期自動保存はギルドごとの明示 opt-in（既定 OFF・既定 24 時間・6〜720 時間）で、1 時間おきの `tasks.loop` が期限到来ギルドだけを処理する。前回と同じ `payload_hash` なら保存せず、確認時刻だけ進める。payload は 2MB 上限。保存項目に `topic`・`slowmode_delay`・`nsfw`・VC の `bitrate`・`user_limit`・`managed` を追加し、メッセージ履歴・メンバーのロール付与・BAN・招待・Webhook・絵文字は対象外と明記。`/backup create|list|show|auto` は `manage_guild`、`/backup delete` はサーバーオーナー限定（実行直前の再確認＋永続 View の確認 Button、状態は `view_states`）。スキーマ v16（`backups` の拡張列＋`backup_config`）。`services/backup.py`（Discord 非依存）と `cogs/backup.py` に分離。復元（ドライラン差分・安全モード）は次の PR |
 | 2026-12-12 | **第 10 弾（スティッキーメッセージ `sticky`）を実装**。ギルドごとの明示 opt-in（既定 OFF）とし、OFF のギルドではメッセージを受けてもタイマーを立てず DB にも書かない。新着のたびに即座に貼り直さないようデバウンス 1〜60 秒（既定 5）と再投稿間隔の下限 10〜3600 秒（既定 20）を設け、チャンネルごとのロック・タスク管理で二重投稿と Bot 自身の投稿による再帰を防ぐ。最新メッセージが現在のスティッキーなら再投稿せず、古い 1 件の削除（`NotFound` / `Forbidden` を個別に処理）→ 送信 → `last_message_id` の compare-and-set の順で記録して、再起動後も重複を残さない。チャンネル削除や送信・管理権限の喪失を検知したら、そのチャンネルのスティッキーを自動で一時停止（削除時は登録解除）し、`paused_reason`・警告ログ・監査記録を残して再試行ループを止める（`/sticky resume` は権限を再確認してから再開）。設定・登録・削除・一時停止は `administrator` 限定で `updated_by` / `updated_at` を記録し、監査ログが ON なら `settings_update` / `sticky_admin_action` も残す。送信はすべて `AllowedMentions.none()`（AST テストで強制）。`services/sticky.py`（Discord 非依存）と `cogs/sticky.py`（`/sticky` ハイブリッドコマンド）に分離。スキーマ v14〜15（`sticky_config` / `sticky_messages`・v15 で送信時の本文 `pending_content`） |
 | 2026-12-12 | **`.env` の自動補完（`/update` 時と起動時）を実装（PR #11）**。`services/update.sync_env_from_example()` が `.env.example` と `.env` を比較し、`.env` に無いキーだけを既定値と直前の説明コメントごと追記する。既存キー（`KEY=` の空値も含む）の値・行は変更せず、`.env.example` から消えたキーも削除しない。差分が無ければ書き換えず、`.env` が無いときは自動作成せずスキップする。`export KEY=...`・`KEY = value`・値の `=` / `#` / クォート / スペース・複数行クォートを壊さずキーだけを判定し、同一ディレクトリの一時ファイル → `0o600` → `os.replace()` で原子的に置換する（シンボリックリンクは実体を更新）。Embeds・ログには追加したキー名だけを出し、値は出さない。起動時は `load_settings()` の前に実行し、失敗しても起動は止めない |
 | 2026-12-11 | **第 9 弾（レベル・XP `levels`）を実装（PR #8）**。ギルドごとの明示 opt-in（既定 OFF。設定されるまでメッセージを受けてもバッファ・DB のどちらにも書かない）とし、設定はすべて `administrator` 限定で `updated_by` / `updated_at` を記録（詳細監査ログが ON なら `settings_update` も記録）。Bot・Webhook・システムメッセージと Bot コマンドは XP 対象外、クールダウン 5〜3600 秒（既定 60）・除外チャンネル（スレッドは親に従う）でファームを防ぐ。メッセージごとにコミットせずメモリバッファへ加算し、20 秒ごとと `cog_unload()` で 1 トランザクションにまとめて書き込む（`/rank`・`/leaderboard` は未確定分も合算）。報酬ロールは登録時と付与のたびに `services/role_validation.py` で危険権限・チャンネル上書き・Bot 階層・`managed`/`@everyone`・予約ロールを再検証し、不適格ならスキップして警告と監査記録を残す。XP 関数は `25L²+75L`（最大 Lv1000）、送信は `AllowedMentions` を明示。`services/levels.py`（Discord 非依存）と `cogs/levels.py`（`/rank` `/leaderboard`・管理者向け `/levels`）に分離。スキーマ v13（`level_config` / `level_users` / `level_rewards`） |

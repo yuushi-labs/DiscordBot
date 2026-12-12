@@ -1,0 +1,731 @@
+"""サーバー構成バックアップ（`backup`）: スナップショットの作成・一覧・詳細・削除と定期自動保存。
+
+- 1 ギルドあたり合計 3 枠まで。手動（`manual`）は自動（`auto`）で押し出さない。
+  3 枠すべてが手動のときは自動保存を見送り、理由を設定状態と監査ログに残す。
+- 定期自動保存はギルドごとの明示 opt-in（既定 OFF・既定 24 時間・下限 6 時間）。
+  前回の自動保存と同じ内容なら保存しない（`services/backup.py`）。
+- `/backup delete` はサーバーオーナー限定。実行の直前にオーナーを再確認し、
+  永続 View の確認 Button を挟む（状態は `view_states` に保存する）。
+- メッセージ履歴・メンバーのロール付与・BAN・招待・Webhook・絵文字は対象外。
+  対象外の文言は `services/backup.py` の `OUT_OF_SCOPE_TEXT` を唯一の出どころにする。
+
+判定・DB 操作は `services/backup.py` にあり、この Cog は Discord の見せ方と操作、
+スナップショットの組み立て（`cogs/ui.py` の `snapshot_payload`）だけを持つ（SPEC 9.15）。
+"""
+
+from __future__ import annotations
+
+import logging
+from datetime import datetime
+from typing import TYPE_CHECKING, Any
+
+import discord
+from discord import app_commands
+from discord.ext import commands, tasks
+
+from cogs.ui import (
+    error_embed,
+    field,
+    info_embed,
+    personal_reply,
+    snapshot_payload,
+    success_embed,
+    warning_embed,
+)
+from services import backup as backup_service
+from services import logging as audit_service
+from services import view_state
+
+if TYPE_CHECKING:
+    from main import DiscordBot
+
+logger = logging.getLogger(__name__)
+
+# 自動保存の期限チェック間隔（時間）。実際に保存するかはギルドごとの設定で決まる。
+AUTO_CHECK_HOURS = 1
+# 削除確認 Button の状態（`view_states` の種別）。
+DELETE_KIND = "backup_delete"
+# `/backup show` でロール名を並べるときの上限（Embed の文字数上限対策）。
+SHOW_ROLE_LIMIT = 15
+# 一覧の Embed の合計文字数の目安。
+LIST_EMBED_BUDGET = 4000
+
+
+def _safe_text(value: Any) -> str:
+    """利用者由来の表示名を Embed に入れる前に無害化する。"""
+    return discord.utils.escape_markdown(discord.utils.escape_mentions(str(value)))
+
+
+def _format_time(value: str | None) -> str:
+    if not value:
+        return "—"
+    try:
+        return discord.utils.format_dt(datetime.fromisoformat(value), "f")
+    except (TypeError, ValueError):
+        return "—"
+
+
+def _format_size(size: int | None) -> str:
+    if size is None:
+        return "—"
+    if size < 1024:
+        return f"{size} B"
+    return f"{size / 1024:.1f} KB"
+
+
+def _format_hash(value: str | None) -> str:
+    return f"`{value[:16]}…`" if value else "—（旧形式）"
+
+
+def _kind_badge(kind: str) -> str:
+    return "🖐️ 手動" if kind == backup_service.KIND_MANUAL else "🕒 自動"
+
+
+def _created_by(value: int | None) -> str:
+    return f"<@{value}>" if value else "—（記録なし）"
+
+
+def _channel_breakdown(payload: dict[str, Any]) -> str:
+    """payload のチャンネル種別の件数を「テキスト 3 / ボイス 2」の形にする。"""
+    labels = {
+        "text": "テキスト",
+        "voice": "ボイス",
+        "category": "カテゴリ",
+        "stage_voice": "ステージ",
+        "news": "お知らせ",
+        "forum": "フォーラム",
+    }
+    counts: dict[str, int] = {}
+    channels = payload.get("channels")
+    if not isinstance(channels, list):
+        return "—"
+    for channel in channels:
+        if not isinstance(channel, dict):
+            continue
+        kind = str(channel.get("type") or "unknown")
+        counts[kind] = counts.get(kind, 0) + 1
+    if not counts:
+        return "なし"
+    return " / ".join(f"{labels.get(kind, kind)} {count}" for kind, count in sorted(counts.items()))
+
+
+def _remaining_slots(manual: int, auto: int) -> str:
+    total = manual + auto
+    return f"手動 {manual} / 自動 {auto}（合計 {total}/{backup_service.MAX_SLOTS}）"
+
+
+class GuildOwnerOnly(commands.CheckFailure):
+    """サーバーオーナー以外が実行したときのチェック失敗（メッセージをそのまま案内する）。"""
+
+
+def guild_owner_only():
+    """そのサーバーのオーナーだけに許可するチェック。
+
+    Bot オーナー（`@commands.is_owner()`）ではない。押された時点の
+    `guild.owner_id` で判定し、スラッシュ・プレフィックスの両方に同じ条件をかける。
+    """
+
+    async def predicate(ctx: commands.Context) -> bool:
+        if ctx.guild is None or not isinstance(ctx.author, discord.Member):
+            return False
+        if ctx.author.id != ctx.guild.owner_id:
+            raise GuildOwnerOnly("バックアップの削除はサーバーオーナーだけが行えます。")
+        return True
+
+    return commands.check(predicate)
+
+
+class BackupDeleteView(discord.ui.View):
+    """`/backup delete` の確認 Button（永続 View）。"""
+
+    def __init__(self) -> None:
+        super().__init__(timeout=None)
+
+    @discord.ui.button(label="バックアップを削除", style=discord.ButtonStyle.danger, custom_id="backup:delete:confirm")
+    async def confirm(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        if not await _ensure_guild_owner(interaction):
+            return
+        if interaction.guild is None or interaction.message is None:
+            return
+        db = interaction.client.db  # type: ignore[attr-defined]
+        state = await view_state.get(db, interaction.message.id)
+        if state is None or state.kind != DELETE_KIND:
+            await interaction.response.send_message(
+                embed=error_embed(
+                    "この確認はすでに処理されています", "`/backup list` で最新の状態を確認してください。"
+                ),
+                ephemeral=True,
+            )
+            return
+        payload = state.payload or {}
+        if int(payload.get("guild_id") or 0) != interaction.guild.id:
+            await interaction.response.send_message(
+                embed=error_embed("削除できません", "この確認は別のサーバーのものです。"),
+                ephemeral=True,
+            )
+            return
+        try:
+            backup_id = int(payload.get("backup_id") or 0)
+        except (TypeError, ValueError):
+            backup_id = 0
+        if backup_id <= 0:
+            await interaction.response.send_message(
+                embed=error_embed("削除できません", "確認の内容を読み取れませんでした。もう一度やり直してください。"),
+                ephemeral=True,
+            )
+            return
+
+        await interaction.response.defer()
+        claimed = await view_state.claim(db, interaction.message.id, DELETE_KIND)
+        if claimed is None:
+            await interaction.followup.send(
+                embed=error_embed("この確認はすでに処理されています"),
+                ephemeral=True,
+                allowed_mentions=discord.AllowedMentions.none(),
+            )
+            return
+        try:
+            deleted = await backup_service.delete_snapshot(db, interaction.guild.id, backup_id)
+        except Exception:
+            logger.exception("バックアップを削除できませんでした guild=%s id=%s", interaction.guild.id, backup_id)
+            await view_state.release_claim(db, interaction.message.id, token=claimed.payload.get("claim_token"))
+            await interaction.edit_original_response(
+                embed=error_embed("削除できませんでした", "時間をおいて、もう一度やり直してください。"), view=None
+            )
+            return
+        if deleted is None:
+            await view_state.delete(db, interaction.message.id)
+            await interaction.edit_original_response(
+                embed=info_embed(
+                    "バックアップが見つかりません",
+                    f"ID `{backup_id}` は、この確認を作ったあとに削除されています。`/backup list` で確認してください。",
+                ),
+                view=None,
+            )
+            return
+        await view_state.delete(db, interaction.message.id)
+        await interaction.edit_original_response(
+            embed=success_embed(
+                "🗑️ バックアップを削除しました",
+                f"ID `{deleted.id}`（{deleted.kind_label}・{_format_time(deleted.created_at)}）を削除しました。",
+            ),
+            view=None,
+        )
+        await _audit_delete(interaction.client, interaction.guild, deleted, interaction.user)
+
+    @discord.ui.button(label="やめる", style=discord.ButtonStyle.secondary, custom_id="backup:delete:cancel")
+    async def cancel(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        if not await _ensure_guild_owner(interaction):
+            return
+        if interaction.guild is None or interaction.message is None:
+            return
+        db = interaction.client.db  # type: ignore[attr-defined]
+        await interaction.response.defer()
+        state = await view_state.claim(db, interaction.message.id, DELETE_KIND, status=view_state.STATUS_CANCELED)
+        if state is None:
+            await interaction.followup.send(
+                embed=error_embed("この確認はすでに処理されています"),
+                ephemeral=True,
+                allowed_mentions=discord.AllowedMentions.none(),
+            )
+            return
+        try:
+            await view_state.delete(db, interaction.message.id)
+        except Exception:
+            logger.exception("削除確認の状態を片付けられませんでした message=%s", interaction.message.id)
+        await interaction.edit_original_response(
+            embed=info_embed("削除を中止しました", "バックアップはそのまま残しています。"), view=None
+        )
+
+
+async def _ensure_guild_owner(interaction: discord.Interaction) -> bool:
+    """押した人がこのサーバーのオーナーか（毎回、今の `owner_id` で検証する）。"""
+    if interaction.guild is None or not isinstance(interaction.user, discord.Member):
+        await interaction.response.send_message(
+            embed=error_embed("操作できません", "この操作はサーバー内でのみ実行できます。"), ephemeral=True
+        )
+        return False
+    if interaction.user.id != interaction.guild.owner_id:
+        await interaction.response.send_message(
+            embed=error_embed("削除できません", "バックアップの削除はサーバーオーナーだけが行えます。"),
+            ephemeral=True,
+        )
+        return False
+    return True
+
+
+async def _audit_delete(bot: Any, guild: discord.Guild, deleted: backup_service.Backup, actor: Any) -> None:
+    """削除を監査記録に残す（詳細監査ログが OFF のギルドでは書き込まない）。"""
+    try:
+        config = await audit_service.get_config(bot.db, guild.id)
+        if not config.enabled:
+            return
+        await audit_service.record_event(
+            bot.db,
+            config,
+            audit_service.LogEvent(
+                event_type="backup_delete",
+                actor_id=getattr(actor, "id", None),
+                actor_name=str(actor),
+                target_id=deleted.id,
+                detail={
+                    "backup_id": deleted.id,
+                    "kind": deleted.kind,
+                    "created_at": deleted.created_at,
+                    "roles": deleted.role_count,
+                    "channels": deleted.channel_count,
+                },
+            ),
+        )
+    except Exception:
+        logger.exception("バックアップの削除を監査記録に残せませんでした guild=%s id=%s", guild.id, deleted.id)
+
+
+class Backup(commands.Cog):
+    """サーバー構成のバックアップ（最大 3 枠・定期自動保存）。"""
+
+    def __init__(self, bot: DiscordBot) -> None:
+        self.bot = bot
+
+    # -- ライフサイクル -------------------------------------------------------
+    async def cog_load(self) -> None:
+        # 削除確認 Button は再起動後も押せるように永続 View として登録する。
+        self.bot.add_view(BackupDeleteView())
+        # Bot の起動前（テスト・リロード）は開始しない。`on_ready` で始める。
+        if self.bot.is_ready() and not self.auto_save_loop.is_running():
+            self.auto_save_loop.start()
+
+    async def cog_unload(self) -> None:
+        if self.auto_save_loop.is_running():
+            self.auto_save_loop.cancel()
+
+    @commands.Cog.listener()
+    async def on_ready(self) -> None:
+        if not self.auto_save_loop.is_running():
+            self.auto_save_loop.start()
+
+    @tasks.loop(hours=AUTO_CHECK_HOURS)
+    async def auto_save_loop(self) -> None:
+        """期限が来たギルドの自動保存を 1 時間おきに確認する（保存可否はギルド設定）。"""
+        try:
+            due = await backup_service.due_guilds(self.bot.db)
+        except Exception:
+            logger.exception("自動保存の期限を確認できませんでした")
+            return
+        for guild_id in due:
+            guild = self.bot.get_guild(guild_id)
+            if guild is None or guild.unavailable:
+                # Bot が抜けたギルドの設定は残る（再参加したら再開できる）。触らない。
+                continue
+            try:
+                payload = snapshot_payload(guild)
+                result = await backup_service.create_auto_snapshot(self.bot.db, guild_id=guild.id, payload=payload)
+            except Exception:
+                logger.exception("自動保存に失敗しました guild=%s", guild.id)
+                continue
+            if result.status == backup_service.AUTO_CREATED:
+                logger.info("構成バックアップを自動保存しました guild=%s id=%s", guild.id, result.backup.id)
+            elif result.status in (backup_service.AUTO_BLOCKED, backup_service.AUTO_TOO_LARGE):
+                logger.warning("自動保存を見送りました guild=%s status=%s", guild.id, result.status)
+            await self._record_auto_result(guild, result)
+
+    @auto_save_loop.before_loop
+    async def before_auto_save_loop(self) -> None:
+        await self.bot.wait_until_ready()
+
+    # -- 監査ログ -------------------------------------------------------------
+    async def _audit(
+        self,
+        guild: discord.Guild,
+        event_type: str,
+        *,
+        actor_id: int | None = None,
+        actor_name: str | None = None,
+        detail: dict[str, Any] | None = None,
+        notify: discord.Embed | None = None,
+    ) -> None:
+        """詳細監査ログが ON のギルドだけ記録し、必要なら管理ログチャンネルへも送る。"""
+        try:
+            config = await audit_service.get_config(self.bot.db, guild.id)
+            if not config.enabled:
+                return
+            await audit_service.record_event(
+                self.bot.db,
+                config,
+                audit_service.LogEvent(
+                    event_type=event_type,
+                    actor_id=actor_id,
+                    actor_name=actor_name,
+                    detail=detail or {},
+                ),
+            )
+        except Exception:
+            logger.exception("バックアップ操作を監査記録に残せませんでした guild=%s type=%s", guild.id, event_type)
+            return
+        if notify is not None:
+            await self._notify_log_channel(guild, config, notify)
+
+    async def _notify_log_channel(
+        self, guild: discord.Guild, config: audit_service.LoggingConfig, embed: discord.Embed
+    ) -> None:
+        """管理ログチャンネルへ通知する（公開チャンネルに変わっていたら送らない）。"""
+        if config.log_channel_id is None:
+            return
+        channel = guild.get_channel(config.log_channel_id)
+        if not isinstance(channel, discord.TextChannel):
+            return
+        if channel.permissions_for(guild.default_role).view_channel:
+            # 詳細監査ログと同じ基準（`@everyone` が見られるチャンネルには送らない）。
+            logger.warning("管理ログチャンネルが公開のため通知しません guild=%s channel=%s", guild.id, channel.id)
+            return
+        try:
+            await channel.send(embed=embed, allowed_mentions=discord.AllowedMentions.none())
+        except (discord.Forbidden, discord.HTTPException):
+            logger.warning("管理ログチャンネルへ通知できませんでした guild=%s channel=%s", guild.id, channel.id)
+
+    async def _record_auto_result(self, guild: discord.Guild, result: backup_service.AutoSaveResult) -> None:
+        if result.status == backup_service.AUTO_CREATED and result.backup is not None:
+            backup = result.backup
+            await self._audit(
+                guild,
+                "backup_auto_saved",
+                actor_id=self.bot.user.id if self.bot.user else None,
+                actor_name=str(self.bot.user) if self.bot.user else None,
+                detail={
+                    "backup_id": backup.id,
+                    "roles": backup.role_count,
+                    "channels": backup.channel_count,
+                    "size": backup.size_bytes,
+                },
+            )
+            return
+        if result.status not in (backup_service.AUTO_BLOCKED, backup_service.AUTO_TOO_LARGE):
+            # 変更なし（保存しない）・OFF は通知しない（毎時うるさくなるため）。
+            return
+        await self._audit(
+            guild,
+            "backup_auto_skipped",
+            actor_id=self.bot.user.id if self.bot.user else None,
+            actor_name=str(self.bot.user) if self.bot.user else None,
+            detail={"status": result.status, "reason": result.reason},
+            notify=warning_embed(
+                "🕒 定期自動保存を見送りました",
+                f"サーバー「{_safe_text(guild.name)}」の構成バックアップを自動保存できませんでした。\n\n"
+                f"{result.reason or ''}\n\n"
+                "`/backup list` と `/backup auto status` で状態を確認できます。",
+            ),
+        )
+
+    # -- コマンド -------------------------------------------------------------
+    @commands.hybrid_group(
+        name="backup",
+        description="サーバー構成のバックアップを保存・確認・削除します（最大3つ）。",
+        invoke_without_command=True,
+    )
+    @commands.guild_only()
+    @commands.has_guild_permissions(manage_guild=True)
+    async def backup_group(self, ctx: commands.Context) -> None:
+        """引数なしは構成バックアップの作成（これまでの `/backup` と同じ）。"""
+        await self._create(ctx)
+
+    @backup_group.command(name="create", description="今のサーバー構成をバックアップします（最大3つ）。")
+    @commands.guild_only()
+    @commands.has_guild_permissions(manage_guild=True)
+    async def create_command(self, ctx: commands.Context) -> None:
+        await self._create(ctx)
+
+    async def _create(self, ctx: commands.Context) -> None:
+        guild = ctx.guild
+        if guild is None:
+            return
+        await ctx.defer()
+        try:
+            snapshot = await backup_service.create_snapshot(
+                self.bot.db,
+                guild_id=guild.id,
+                payload=snapshot_payload(guild),
+                kind=backup_service.KIND_MANUAL,
+                created_by=ctx.author.id,
+            )
+        except backup_service.BackupLimitReached as exc:
+            await personal_reply(ctx, embed=warning_embed("バックアップを作成できません", str(exc)))
+            return
+        except backup_service.PayloadTooLarge as exc:
+            await personal_reply(ctx, embed=error_embed("バックアップを作成できません", str(exc)))
+            return
+        except Exception:
+            logger.exception("構成バックアップを作成できませんでした guild=%s", guild.id)
+            await personal_reply(
+                ctx,
+                embed=error_embed("バックアップを作成できませんでした", "時間をおいて、もう一度やり直してください。"),
+            )
+            return
+        manual, auto = await backup_service.slot_counts(self.bot.db, guild.id)
+        embed = success_embed(
+            "💾 構成バックアップを保存しました",
+            f"ID: `{snapshot.id}`（{_kind_badge(snapshot.kind)}）\n"
+            f"ロール {snapshot.role_count} 件・チャンネル {snapshot.channel_count} 件・{_format_size(snapshot.size_bytes)}\n"
+            f"枠: {_remaining_slots(manual, auto)}",
+        )
+        field(embed, "対象外", backup_service.OUT_OF_SCOPE_TEXT, inline=False)
+        await personal_reply(ctx, embed=embed)
+        await self._audit(
+            guild,
+            "backup_create",
+            actor_id=ctx.author.id,
+            actor_name=str(ctx.author),
+            detail={
+                "backup_id": snapshot.id,
+                "kind": snapshot.kind,
+                "roles": snapshot.role_count,
+                "channels": snapshot.channel_count,
+                "size": snapshot.size_bytes,
+            },
+        )
+
+    @backup_group.command(name="list", description="保存済みのバックアップを一覧します（最大3つ）。")
+    @commands.guild_only()
+    @commands.has_guild_permissions(manage_guild=True)
+    async def list_command(self, ctx: commands.Context) -> None:
+        guild = ctx.guild
+        if guild is None:
+            return
+        # 旧バージョンで 3 件を超えて保存されている場合も、削除できるようすべて出す。
+        total = await backup_service.count_snapshots(self.bot.db, guild.id)
+        snapshots = await backup_service.list_snapshots(
+            self.bot.db, guild.id, limit=max(backup_service.MAX_SLOTS, total)
+        )
+        manual, auto = await backup_service.slot_counts(self.bot.db, guild.id)
+        embed = info_embed("💾 構成バックアップ一覧", "")
+        if not snapshots:
+            embed.description = "まだバックアップはありません。`/backup create` で保存できます。"
+        else:
+            lines: list[str] = []
+            for snapshot in snapshots:
+                line = (
+                    f"`#{snapshot.id}` {_kind_badge(snapshot.kind)} "
+                    f"{_format_time(snapshot.created_at)}\n"
+                    f"　ロール {snapshot.role_count}・チャンネル {snapshot.channel_count}・"
+                    f"{_format_size(snapshot.size_bytes)} / 作成者 {_created_by(snapshot.created_by)}"
+                )
+                if len("\n".join(lines)) + len(line) > LIST_EMBED_BUDGET:
+                    lines.append(f"…ほかに {len(snapshots) - len(lines)} 件あります（表示上限）。")
+                    break
+                lines.append(line)
+            embed.description = "\n".join(lines)
+            if total > backup_service.MAX_SLOTS:
+                embed.description = (
+                    embed.description + f"\n\n※ 旧バージョンで保存した分を含むため、合計 {total} 件あります。"
+                    "不要なものを `/backup delete <id>` で削除すると 3 枠に戻ります。"
+                )[:4096]
+        field(
+            embed,
+            "枠",
+            _remaining_slots(manual, auto)
+            + "\n手動は自動保存で消えません。削除は `/backup delete <id>`（サーバーオーナー）。",
+            inline=False,
+        )
+        field(embed, "詳細", "`/backup show <id>` で内容を確認できます。", inline=False)
+        field(embed, "対象外", backup_service.OUT_OF_SCOPE_TEXT, inline=False)
+        await personal_reply(ctx, embed=embed)
+
+    @backup_group.command(name="show", description="バックアップの詳細を表示します。")
+    @app_commands.describe(backup_id="バックアップの ID（`/backup list` で確認できます）")
+    @commands.guild_only()
+    @commands.has_guild_permissions(manage_guild=True)
+    async def show_command(self, ctx: commands.Context, backup_id: int) -> None:
+        guild = ctx.guild
+        if guild is None:
+            return
+        snapshot = await backup_service.get_snapshot(self.bot.db, guild.id, backup_id)
+        if snapshot is None:
+            await personal_reply(
+                ctx,
+                embed=error_embed(
+                    "バックアップが見つかりません",
+                    f"ID `{backup_id}` のバックアップはありません。`/backup list` で確認してください。",
+                ),
+            )
+            return
+        embed = info_embed(
+            f"💾 バックアップ #{snapshot.id}",
+            f"{_kind_badge(snapshot.kind)}・{_format_time(snapshot.created_at)}",
+        )
+        field(embed, "作成者", _created_by(snapshot.created_by))
+        field(embed, "ロール", f"{snapshot.role_count} 件")
+        field(embed, "チャンネル", f"{snapshot.channel_count} 件")
+        field(embed, "内訳", _channel_breakdown(snapshot.payload))
+        field(embed, "サイズ", _format_size(snapshot.size_bytes))
+        field(embed, "ハッシュ", _format_hash(snapshot.payload_hash))
+        field(embed, "形式", f"v{snapshot.schema_version}" if snapshot.schema_version else "旧形式")
+        roles = snapshot.payload.get("roles")
+        if isinstance(roles, list) and roles:
+            names = [_safe_text(role.get("name")) for role in roles if isinstance(role, dict) and role.get("name")]
+            shown = names[-SHOW_ROLE_LIMIT:]  # 位置が上のロール（一覧の末尾）から見せる。
+            label = f"ロール名（{len(names)} 件中 {len(shown)} 件）"
+            field(embed, label, "、".join(shown) or "—", inline=False)
+        field(embed, "種別の意味", "手動 = `/backup create`・自動 = 定期自動保存", inline=False)
+        field(embed, "対象外", backup_service.OUT_OF_SCOPE_TEXT, inline=False)
+        await personal_reply(ctx, embed=embed)
+
+    @backup_group.command(name="delete", description="バックアップを削除します（サーバーオーナーのみ）。")
+    @app_commands.describe(backup_id="削除するバックアップの ID（`/backup list` で確認できます）")
+    @commands.guild_only()
+    @guild_owner_only()
+    async def delete_command(self, ctx: commands.Context, backup_id: int) -> None:
+        guild = ctx.guild
+        if guild is None:
+            return
+        snapshot = await backup_service.get_snapshot(self.bot.db, guild.id, backup_id)
+        if snapshot is None:
+            await personal_reply(
+                ctx,
+                embed=error_embed(
+                    "バックアップが見つかりません",
+                    f"ID `{backup_id}` のバックアップはありません。`/backup list` で確認してください。",
+                ),
+            )
+            return
+        await ctx.defer()
+        embed = warning_embed(
+            "⚠️ バックアップを削除しますか？",
+            f"ID `{snapshot.id}`（{_kind_badge(snapshot.kind)}・{_format_time(snapshot.created_at)}）\n"
+            f"ロール {snapshot.role_count}・チャンネル {snapshot.channel_count}・{_format_size(snapshot.size_bytes)}\n\n"
+            "この操作は取り消せません。下の「バックアップを削除」を押したときだけ削除します。",
+        )
+        message = await ctx.send(embed=embed, view=BackupDeleteView())
+        await view_state.save(
+            self.bot.db,
+            message_id=message.id,
+            guild_id=guild.id,
+            kind=DELETE_KIND,
+            payload={"backup_id": snapshot.id, "guild_id": guild.id, "owner_id": guild.owner_id},
+        )
+
+    # -- 定期自動保存 ---------------------------------------------------------
+    @backup_group.group(
+        name="auto",
+        description="定期自動保存の設定を表示・変更します（既定 OFF・最小6時間）。",
+        invoke_without_command=True,
+    )
+    @commands.guild_only()
+    @commands.has_guild_permissions(manage_guild=True)
+    async def auto_group(self, ctx: commands.Context) -> None:
+        await self._show_auto(ctx)
+
+    @auto_group.command(name="status", description="定期自動保存の設定と状態を表示します。")
+    @commands.guild_only()
+    @commands.has_guild_permissions(manage_guild=True)
+    async def auto_status(self, ctx: commands.Context) -> None:
+        await self._show_auto(ctx)
+
+    async def _show_auto(self, ctx: commands.Context) -> None:
+        guild = ctx.guild
+        if guild is None:
+            return
+        config = await backup_service.get_config(self.bot.db, guild.id)
+        manual, auto = await backup_service.slot_counts(self.bot.db, guild.id)
+        embed = info_embed(
+            "🕒 定期自動保存の設定",
+            "ON にしたギルドだけ、一定間隔で構成バックアップを自動保存します（変更が無ければ保存しません）。",
+        )
+        field(embed, "状態", "✅ ON" if config.auto_enabled else "⏸️ OFF（既定）")
+        field(embed, "間隔", f"{config.interval_hours} 時間")
+        field(embed, "次回の予定", _format_time(config.next_due_at()))
+        field(embed, "前回の自動保存", _format_time(config.last_auto_at))
+        if config.last_skip_reason:
+            reason = {
+                backup_service.SKIP_UNCHANGED: "前回から変更なし",
+                backup_service.SKIP_MANUAL_FULL: "手動のバックアップで満杯",
+                backup_service.SKIP_TOO_LARGE: "サイズ上限超過",
+            }.get(config.last_skip_reason, config.last_skip_reason)
+            field(embed, "前回の見送り", f"{_format_time(config.last_skip_at)}（{reason}）")
+        field(embed, "枠", _remaining_slots(manual, auto))
+        if config.updated_at:
+            field(embed, "最終変更", f"{_format_time(config.updated_at)} / {_created_by(config.updated_by)}")
+        field(
+            embed,
+            "設定",
+            "`/backup auto on`・`/backup auto off`・`/backup auto interval <時間>`",
+            inline=False,
+        )
+        field(embed, "対象外", backup_service.OUT_OF_SCOPE_TEXT, inline=False)
+        await personal_reply(ctx, embed=embed)
+
+    @auto_group.command(name="on", description="定期自動保存を ON にします（間隔の既定は24時間）。")
+    @commands.guild_only()
+    @commands.has_guild_permissions(manage_guild=True)
+    async def auto_on(self, ctx: commands.Context) -> None:
+        await self._save_auto(ctx, auto_enabled=True)
+
+    @auto_group.command(name="off", description="定期自動保存を OFF にします（保存済みのバックアップは残ります）。")
+    @commands.guild_only()
+    @commands.has_guild_permissions(manage_guild=True)
+    async def auto_off(self, ctx: commands.Context) -> None:
+        await self._save_auto(ctx, auto_enabled=False)
+
+    @auto_group.command(name="interval", description="定期自動保存の間隔（時間）を変更します。")
+    @app_commands.describe(
+        hours=f"間隔（時間）。{backup_service.MIN_INTERVAL_HOURS}〜{backup_service.MAX_INTERVAL_HOURS} の整数"
+    )
+    @commands.guild_only()
+    @commands.has_guild_permissions(manage_guild=True)
+    async def auto_interval(self, ctx: commands.Context, hours: int) -> None:
+        await self._save_auto(ctx, interval_hours=hours)
+
+    async def _save_auto(
+        self,
+        ctx: commands.Context,
+        *,
+        auto_enabled: bool | None = None,
+        interval_hours: int | None = None,
+    ) -> None:
+        guild = ctx.guild
+        if guild is None:
+            return
+        try:
+            config, changes = await backup_service.save_config(
+                self.bot.db,
+                guild.id,
+                auto_enabled=auto_enabled,
+                interval_hours=interval_hours,
+                updated_by=ctx.author.id,
+            )
+        except ValueError as exc:
+            await personal_reply(ctx, embed=error_embed("設定を変更できません", str(exc)))
+            return
+        except Exception:
+            logger.exception("自動保存の設定を変更できませんでした guild=%s", guild.id)
+            await personal_reply(
+                ctx, embed=error_embed("設定を変更できませんでした", "時間をおいて、もう一度やり直してください。")
+            )
+            return
+        if changes:
+            description = "\n".join(backup_service.describe_change(key, values) for key, values in changes.items())
+            await personal_reply(
+                ctx,
+                embed=success_embed(
+                    "🕒 定期自動保存の設定を変更しました",
+                    f"{description}\n現在: {'ON' if config.auto_enabled else 'OFF'}・{config.interval_hours} 時間ごと",
+                ),
+            )
+            await self._audit(
+                guild,
+                "backup_settings_update",
+                actor_id=ctx.author.id,
+                actor_name=str(ctx.author),
+                detail={"changes": [backup_service.describe_change(key, values) for key, values in changes.items()]},
+            )
+            return
+        await personal_reply(
+            ctx,
+            embed=info_embed(
+                "変更はありません",
+                f"現在: {'ON' if config.auto_enabled else 'OFF'}・{config.interval_hours} 時間ごとです。"
+                "状態は `/backup auto status` で確認できます。",
+            ),
+        )
+
+
+async def setup(bot: DiscordBot) -> None:
+    await bot.add_cog(Backup(bot))

@@ -160,6 +160,13 @@ def snapshot_payload(guild: discord.Guild) -> dict[str, Any]:
                 "position": channel.position,
                 "category_id": getattr(channel, "category_id", None),
                 "overwrites": overwrites,
+                # 復元でそのまま戻せるよう、チャンネルの見た目・挙動も保存する（SPEC 9.15）。
+                # テキスト系にしか無い項目は None になる。
+                "topic": getattr(channel, "topic", None),
+                "slowmode_delay": getattr(channel, "slowmode_delay", None),
+                "nsfw": getattr(channel, "nsfw", None),
+                "bitrate": getattr(channel, "bitrate", None),
+                "user_limit": getattr(channel, "user_limit", None),
             }
         )
     return {
@@ -174,6 +181,8 @@ def snapshot_payload(guild: discord.Guild) -> dict[str, Any]:
                 "color": role.color.value,
                 "hoist": role.hoist,
                 "mentionable": role.mentionable,
+                # 外部連携（Bot・連携ロール）は復元で作れない・触れないため、印を残す。
+                "managed": role.managed,
             }
             for role in guild.roles
         ],

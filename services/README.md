@@ -2,7 +2,7 @@
 
 **Discord 側の Cog と、将来の Web ダッシュボード（`web/`）の両方から使う共通ロジックを置く場所です。**
 
-> 第 1 弾・第 2 弾・第 3 弾（UX 改良と Web ダッシュボード）・第 4 弾（口コミ改善の追加対応）・第 5 弾（自己再起動 / 一般コマンドの ephemeral 設定）・第 6 弾（サーバーサイドセッション / ダッシュボード改善）・第 7 弾（Jev AI モデレーション）・第 8 弾（詳細監査ログ）・第 9 弾（レベル・XP）・第 10 弾（スティッキーメッセージ `sticky`）の実装に合わせて更新済み（スキーマ v15・35 テーブル）。サービスを追加・変更・削除したら、**同一コミット / PR 内で**このファイルを更新してください（[`../AGENTS.md`](../AGENTS.md) 第 1 章・第 2 章）。
+> 第 1 弾・第 2 弾・第 3 弾（UX 改良と Web ダッシュボード）・第 4 弾（口コミ改善の追加対応）・第 5 弾（自己再起動 / 一般コマンドの ephemeral 設定）・第 6 弾（サーバーサイドセッション / ダッシュボード改善）・第 7 弾（Jev AI モデレーション）・第 8 弾（詳細監査ログ）・第 9 弾（レベル・XP）・第 10 弾（スティッキーメッセージ `sticky`）・第 11 弾の第 1 段階（サーバー構成バックアップ `backup`）の実装に合わせて更新済み（スキーマ v16・36 テーブル）。サービスを追加・変更・削除したら、**同一コミット / PR 内で**このファイルを更新してください（[`../AGENTS.md`](../AGENTS.md) 第 1 章・第 2 章）。
 
 ## この層に置くもの
 
@@ -32,7 +32,7 @@
 
 | ファイルパス | 機能概要 | 主に扱うテーブル | 利用元（Cog / Web） | 備考 |
 | --- | --- | --- | --- | --- |
-| `services/database.py` | SQLite 接続・PRAGMA・マイグレーション・トランザクション・`VACUUM INTO` バックアップ | 全テーブル / `schema_version` | 全 Cog / Web | 接続の唯一の入口（スキーマ v15） |
+| `services/database.py` | SQLite 接続・PRAGMA・マイグレーション・トランザクション・`VACUUM INTO` バックアップ | 全テーブル / `schema_version` | 全 Cog / Web | 接続の唯一の入口（スキーマ v16） |
 | `services/update.py` | 自己更新（`git pull --ff-only` の実行と結果分類、`requirements*.txt` 変更時の `pip install`、`.env.example` に増えた項目の `.env` への自動追記） | なし | `cogs/owner.py`（`/update`）・`main.py`（起動時の `sync_env_at_startup()`） | Discord 非依存。失敗理由を日本語に分類し、成功時だけ再起動する。`.env` は既存の値を変えず、差分が無ければ書き換えない |
 | `services/bot_bridge.py` | Bot → Web の読み取り専用スナップショット（ギルド名・チャンネル・ロール・レイテンシ・稼働時間）。`discord` 非依存 | なし（メモリ） | `main.py` / `web/` | 同一プロセスで動く Web が Bot のライブ状態を参照するためのブリッジ |
 | `services/command_stats.py` | コマンド実行の日別集計（成功 / 失敗） | `command_stats` | `main.py` / `web/` | 統計画面の「よく使うコマンド」の元データ |
@@ -55,7 +55,7 @@
 | `services/setup_sessions.py` | `/setup` ウィザードの進行状態（`message.id` キー、JSON ドラフト） | `setup_sessions` | `cogs/setup.py` | `cog_unload()` 時に最終更新から 24 時間を超えた行を掃除 |
 | `services/lockdown.py` | 緊急ロックダウンの復旧情報（ギルド単位で 1 件、変更前の `@everyone` 送信権限） | `lockdowns` | `cogs/antiraid.py` / Web | パネル送信の成否に依存せず先に永続化 |
 | `services/view_state.py` | 永続 View の状態（`message.id` キー、種別＋JSON）と、実行中の保護（取得トークン付き `mark_active` / `unmark_active`） | `view_states` | `cogs/admin.py` / `cogs/antiraid.py` / `cogs/sticky.py` | 確認 Button・検知ログ・パニックパネル |
-| `services/backup.py` | サーバー構成スナップショットの保存・取得 | `backups` | `cogs/admin.py` / `cogs/setup.py` / Web | ペイロードは Cog 側で組み立てる |
+| `services/backup.py` | サーバー構成スナップショットの保存・取得・削除、最大 3 枠のローテーション（手動は自動で押し出さない）、定期自動保存の設定と期限判定、payload のハッシュ・サイズ上限 | `backups` / `backup_config` | `cogs/backup.py` / `cogs/setup.py` / Web | ペイロードは Cog 側で組み立てる（`cogs/ui.snapshot_payload`）。旧形式の行も読み、ハッシュ・件数・サイズは payload から導出して補う。`create_auto_snapshot()` は 1 トランザクションで設定・重複判定・古い自動の削除・保存まで行う |
 | `services/role_validation.py` | Bot スナップショット（辞書）からロール・チャンネル設定を検証（実在・`@everyone`・`managed`・危険権限・**チャンネル権限の上書き**・Bot 階層・テキスト/アナウンス）。ロール系設定の認可判定、ドライラン解除時の隔離ロール再検証（`validate_dry_run_release`）、役割の違うロールの重なり判定、レベル報酬ロールの付与直前検証（`reward_role_problem`）、ID の並びを順序に依存せず比べる `ids_equal`（複数選択の送信順が保存順と違っても「変更なし」と扱う）— 純粋関数 | なし | `web/` / `cogs/setup.py` / `cogs/levels.py` / `services/guild_settings.py`（`services/tuning.py` の危険権限リストを共有） | Discord 非依存。チャンネル上書きは非公開チャンネルの `view_channel` と上書き内の危険権限を検出。判定に必要な項目が欠けたスナップショットは fail-closed（設定・付与を拒否） |
 | `services/role_conflicts.py` | 予約ロール（管理者/Mod・除外・隔離）と配布ロール（自動付与・ロールパネル）の重なりを調べる | `guild_settings` / `welcome_settings` / `rolepanel_panels`（読取） | `services/guild_settings.py` / `services/welcome.py` / `services/rolepanel.py` | 誰でも取れるロールが Bot 内特権と重なるのを保存時に拒否する（自動付与とパネルの共有・管理者/Mod と除外の重なりは許可） |
 | `services/timeutil.py` | ISO 8601 日時の解釈・UTC 正規化・期限比較・秒数のクランプ — 純粋関数 | なし | `services/polls.py` / `services/giveaway.py` / `services/reminders.py` | Discord 非依存。`+09:00` などの表記揺れでも期限判定を誤らない |
@@ -72,7 +72,7 @@
 | `services/tools.py` | サイコロ・候補選択・コイントス・Embed 内容の検証 — 純粋関数 | なし | `cogs/tools.py` / Web | Discord 非依存 |
 | `services/info.py` | DB 応答時間・処罰件数の集計・稼働時間の表示 | `punishments`（読取） | `cogs/info.py` / Web | `/ping` `/userinfo` 用 |
 
-## テーブル対応（スキーマ v15・35 テーブル）
+## テーブル対応（スキーマ v16・36 テーブル）
 
 | テーブル | 所有サービス | 用途 |
 | --- | --- | --- |
@@ -94,7 +94,8 @@
 | `detections` | `services/detections.py` | 荒らし検知ログ・誤検知解除（`released_at` / `released_by`） |
 | `setup_sessions` | `services/setup_sessions.py` | `/setup` ウィザードの進行状態 |
 | `view_states` | `services/view_state.py` | 永続 View の状態（`message.id` キー） |
-| `backups` | `services/backup.py` | サーバー構成スナップショット |
+| `backups` | `services/backup.py` | サーバー構成スナップショット（種別 `kind`・作成者・SHA-256 ハッシュ・payload 形式・ロール/チャンネル数・サイズ） |
+| `backup_config` | `services/backup.py` | ギルドごとの定期自動保存の設定（ON/OFF・間隔・前回の自動保存/ハッシュ・前回の見送り理由・最終変更者） |
 | `lockdowns` | `services/lockdown.py` | 緊急ロックダウンの復旧情報（有効なものはギルドごとに 1 件） |
 | `rolepanel_panels` | `services/rolepanel.py` | ロールパネルの設定（メッセージ ID キー） |
 | `welcome_settings` | `services/welcome.py` | ギルドごとの入退室メッセージ・Embed（タイトル/カラー）・自動ロール・有効フラグ |
@@ -131,7 +132,7 @@
 | `await close()` | 接続を閉じる |
 | `conn` | `aiosqlite.Connection`（未接続なら例外） |
 | `connected` | 接続済みかどうか |
-| `await schema_version()` | 現在のスキーマバージョン（v15） |
+| `await schema_version()` | 現在のスキーマバージョン（v16） |
 | `await pragma(name)` | PRAGMA の値を文字列で取得 |
 | `await backup_to(path)` | WAL 中の DB を 1 ファイルへ複製 |
 | `transaction()` | 接続単位で排他した書き込みトランザクション。`async with db.transaction() as conn:` で `BEGIN IMMEDIATE` 〜 `commit()` / `rollback()` を 1 本のロックで直列化する（内部で `commit()` するサービス関数の書き込みは巻き戻せない点に注意） |
@@ -378,17 +379,27 @@
 
 ## services/backup.py — 構成バックアップ
 
-- **機能概要**: サーバー構成スナップショット（チャンネル・ロール・権限の JSON）を保存・取得する。Discord オブジェクトからペイロードを組み立てるのは Cog 側の責務。
-- **利用元**: `cogs/admin.py` / `cogs/setup.py` / Web。
-- **扱うテーブル**: `backups`。
+- **機能概要**: サーバー構成スナップショット（チャンネル・ロール・権限の JSON）の保存・取得・削除、最大 3 枠のローテーション、定期自動保存の設定と期限判定、payload のハッシュ（SHA-256）・サイズ上限（2MB）を扱う。Discord オブジェクトからペイロードを組み立てるのは Cog 側の責務。
+- **利用元**: `cogs/backup.py` / `cogs/setup.py` / Web（予定）。
+- **扱うテーブル**: `backups` / `backup_config`。
+- **定数**: `MAX_SLOTS=3`・`MIN_INTERVAL_HOURS=6`・`MAX_INTERVAL_HOURS=720`・`DEFAULT_INTERVAL_HOURS=24`・`MAX_PAYLOAD_BYTES=2MB`・`OUT_OF_SCOPE_TEXT`（対象外の文言の唯一の出どころ）。
 
 ### 公開関数
 
 | 関数 | 説明 |
 | --- | --- |
-| `await create_snapshot(db, *, guild_id, payload)` | スナップショットを保存し ID を返す |
-| `await latest(db, guild_id)` | 最新のスナップショット |
-| `await list_snapshots(db, guild_id, *, limit)` | 新しい順の一覧 |
+| `validate_kind(value)` / `validate_interval(value)` | 種別・間隔（時間）の検証。範囲外は `ValueError` |
+| `canonical_json(payload)` / `payload_hash(payload)` / `payload_size(payload)` | キー順に依存しない JSON・SHA-256・UTF-8 バイト数 |
+| `await create_snapshot(db, *, guild_id, payload, kind='manual', created_by=None)` | 手動（または明示的な自動）保存。3 枠が埋まっていれば `BackupLimitReached`、2MB 超は `PayloadTooLarge`。自動は古い自動だけを消す |
+| `await create_auto_snapshot(db, *, guild_id, payload, now=None)` | 定期自動保存の 1 回分。`AutoSaveResult`（`created` / `unchanged` / `blocked` / `disabled` / `too_large`）。設定・重複判定・古い自動の削除・保存を 1 トランザクションで行う |
+| `await latest(db, guild_id, *, kind=None)` / `await get_snapshot(db, guild_id, backup_id)` | 最新／指定 ID のスナップショット |
+| `await list_snapshots(db, guild_id, *, limit=3)` | 新しい順の一覧 |
+| `await delete_snapshot(db, guild_id, backup_id)` | 指定 ID を削除して内容を返す（他ギルドは消さない） |
+| `await count_snapshots(db, guild_id)` / `await slot_counts(db, guild_id)` | 件数／`(手動, 自動)` の件数 |
+| `await get_config(db, guild_id)` | 自動保存の設定（未保存なら既定 OFF・24 時間。書き込まない） |
+| `await save_config(db, guild_id, *, auto_enabled=None, interval_hours=None, updated_by=None)` | 設定を保存し `(最新の設定, 変更点)` を返す（変更なしなら書き込まない） |
+| `describe_change(key, values)` | 設定変更の日本語表記（監査記録用） |
+| `await due_guilds(db, *, now=None)` | 自動保存の期限が来たギルド ID（前回の保存・見送りの新しい方から間隔を過ぎたもの） |
 
 ## services/duration.py — 期間解析
 

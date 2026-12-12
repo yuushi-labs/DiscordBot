@@ -2,7 +2,7 @@
 
 **このリポジトリの Cogs 構成をひと目で分かるようにするカタログです。**
 
-> 第 1 弾（コア土台・オーナー Cog・`/setup`・管理・荒らし対策）、第 2 弾（ページ制 `/help`・ロールパネル・ウェルカム・チケット・投票・リマインダー・タグ・AFK・抽選・便利ツール・情報統計）、第 3 弾（人気 Bot の口コミを踏まえた UX 改良と Web ダッシュボード）、第 9 弾（レベル・XP `levels`）・第 10 弾（スティッキーメッセージ `sticky`）に合わせて更新済み。`cogs/` を変更したら、**同一コミット / PR 内で**このファイルを更新してください（[`../AGENTS.md`](../AGENTS.md) 第 2 章・厳守）。
+> 第 1 弾（コア土台・オーナー Cog・`/setup`・管理・荒らし対策）、第 2 弾（ページ制 `/help`・ロールパネル・ウェルカム・チケット・投票・リマインダー・タグ・AFK・抽選・便利ツール・情報統計）、第 3 弾（人気 Bot の口コミを踏まえた UX 改良と Web ダッシュボード）、第 9 弾（レベル・XP `levels`）・第 10 弾（スティッキーメッセージ `sticky`）・第 11 弾の第 1 段階（サーバー構成バックアップ `backup`）に合わせて更新済み。`cogs/` を変更したら、**同一コミット / PR 内で**このファイルを更新してください（[`../AGENTS.md`](../AGENTS.md) 第 2 章・厳守）。
 
 ## 目的
 
@@ -27,7 +27,8 @@
 | `cogs/owner.py` | オーナー専用: Cog のロード / アンロード / リロード・同期・再起動・自己更新 | `/cog list` `/cog load` `/cog unload` `/cog reload` `/sync` `/restart` `/update`（`@commands.is_owner()`） | なし | 依存: discord.py の extension API・`services/update`。`/restart` `/update` は Web（8080）を閉じてから `main.restart_process()` で再起動。`/update` は `git pull` 後に `.env.example` に増えた項目だけを `.env` へ追記（既存値は不変・画面とログにはキー名だけ） |
 | `cogs/help.py` | ジャンル別ページ制ヘルプ（Button＋Select で切り替え）＋キーワード検索＋権限バッジ | `/help [genre] [query]` | あり（前へ / 目次 / 次へ Button・ジャンル Select） | 既定 `help` は `help_command=None` で無効化済み。表示はロード中のコマンドから自動生成。各コマンドに `👑 オーナー` / `🛡️ 管理者` / `👤 全員` のバッジを付ける |
 | `cogs/setup.py` | `/setup` 日本語ウィザード（Step 1〜5・Step 5 は AI モデレーション）と完了ダッシュボード（一般コマンドの表示切替を含む） | `/setup` | あり（ウィザード各ステップ・ダッシュボード・数値詳細 Modal） | 依存: `services/guild_settings`・`services/setup_sessions`・`services/backup`。ダッシュボードの「一般コマンドの表示を切り替え」で `ephemeral_public_commands` を ON/OFF。隔離ロールを残したままドライランを OFF にする保存は管理者（Administrator）限定で、保存時に隔離ロールを再検証（`_dry_run_disable_problem`・`_apply_draft` の `actor_is_admin`） |
-| `cogs/admin.py` | 管理: モデレーション・履歴・監査ログ・構成バックアップ・AI モデレーションの状態/切替 | `/warn` `/timeout` `/kick` `/ban` `/unban` `/purge` `/slowmode` `/lock` `/unlock` `/history` `/backup` `/ai` | あり（BAN / Kick / purge / lock の確認 Button・理由 Modal） | 依存: `services/moderation`・`services/view_state`・`services/backup`・`services/ai_moderation`。`/ai` は状態と当サイクルの使用額を表示し、`on` / `off` / `dryrun_on` / `dryrun_off` は管理者（Administrator）のみ |
+| `cogs/admin.py` | 管理: モデレーション・履歴・監査ログ・AI モデレーションの状態/切替 | `/warn` `/timeout` `/kick` `/ban` `/unban` `/purge` `/slowmode` `/lock` `/unlock` `/history` `/ai` | あり（BAN / Kick / purge / lock の確認 Button・理由 Modal） | 依存: `services/moderation`・`services/view_state`・`services/ai_moderation`。`/ai` は状態と当サイクルの使用額を表示し、`on` / `off` / `dryrun_on` / `dryrun_off` は管理者（Administrator）のみ |
+| `cogs/backup.py` | サーバー構成バックアップ: スナップショットの作成・一覧・詳細・削除と定期自動保存（最大3枠・既定OFF） | `/backup`（引数なし＝create）`/backup create` `list` `show` `delete` `auto status` `auto on` `auto off` `auto interval` | あり（削除の確認 Button） | 依存: `services/backup`・`services/view_state`・`services/logging`（作成・削除・設定変更・自動保存の監査記録）。作成・一覧・詳細・定期設定は `manage_guild`、削除は**サーバーオーナー限定**（実行直前の再確認＋確認 Button）。1 時間ごとの `tasks.loop` で期限到来ギルドだけ自動保存。手動は自動で消さず、3 枠が手動で埋まれば見送り（理由を設定状態・監査記録に残す） |
 | `cogs/logging.py` | 詳細監査ログ: ギルドごとの明示 opt-in（既定 OFF）で、削除・編集・参加/退出・処罰・構成変更・Bot 設定変更を非公開ログチャンネルへ記録 | `.!logging`（引数なし）`/logging status` `enable` `disable` `channel` `content` `retention` `exclude` `include` `test`（すべて `administrator`） | なし | 依存: `services/logging`。ログ送信先は `@everyone` が閲覧できるチャンネルを拒否し、送信直前にも再確認（公開なら送らず警告）。本文は既定 OFF。1 時間ごとに保持期限のクリーンアップ |
 | `cogs/levels.py` | レベル・XP: メッセージで XP を貯めてレベルアップ。ランキング（`/rank` `/leaderboard`）とレベルに応じた報酬ロール | `.!levels`（引数なし）`/levels status` `enable` `disable` `cooldown` `xprange` `exclude` `include` `notify` `reward` `reward_add` `reward_remove` `addxp` `setxp` `reset`（すべて `administrator`）／`/rank [member]` `/leaderboard [page]`（全員） | あり（XP リセットの確認 Button） | 依存: `services/levels`・`services/role_validation`・`services/view_state`・`services/logging`（報酬スキップの監査記録）。ギルドごとの opt-in（既定 OFF）。メッセージごとに DB へ書かず、20 秒ごとと `cog_unload()` でまとめて書き込む。報酬ロールは付与のたびに危険権限・Bot 階層・`managed`/`@everyone`・予約ロールを再検証 |
 | `cogs/sticky.py` | スティッキーメッセージ: チャンネルの下部に残る固定メッセージ。新着のたびにデバウンスと再投稿間隔の下限を守って貼り直す | `.!sticky`（引数なし）`/sticky status` `enable` `disable` `set` `remove` `list` `interval` `pause` `resume`（すべて `administrator`） | あり（削除の確認 Button） | 依存: `services/sticky`・`services/view_state`・`services/logging`（管理操作の監査記録）。ギルドごとの opt-in（既定 OFF）。チャンネルごとのロックとタスクで二重投稿を防ぎ、貼り直した ID を DB に永続化。チャンネル削除・権限喪失時は自動で停止（理由を記録）。送信はすべて `AllowedMentions.none()` |
@@ -148,7 +149,7 @@
 | `setup:ai:back` | Button | `message.id` → `setup_sessions` | Step 5 → Step 4 |
 | `setup:ai:finish` | Button | `message.id` → `setup_sessions` | 設定を保存してダッシュボードへ |
 | `setup:dashboard:numbers` | Button | なし（都度取得） | 数値詳細 Modal を開く |
-| `setup:dashboard:backup` | Button | なし | 構成スナップショットを即時保存 |
+| `setup:dashboard:backup` | Button | なし | 構成スナップショットを即時保存（`services/backup.create_snapshot()`。3 枠・2MB 上限を守る） |
 | `setup:dashboard:preset` | Button | `message.id` → `setup_sessions` | プリセット変更（Step 1 を再表示） |
 | `setup:dashboard:log` | Button | `message.id` → `setup_sessions` | ログ CH 変更（Step 2 を再表示） |
 | `setup:dashboard:roles` | Button | `message.id` → `setup_sessions` | ロール変更（Step 3 を再表示） |
@@ -166,9 +167,9 @@
 
 ## cogs/admin.py — 管理
 
-- **機能概要**: モデレーション（警告・タイムアウト・キック・BAN・BAN 解除・一括削除・低速モード・ロック）、履歴照会、監査ログ（メッセージ削除/編集・参加/退出・チャンネル/ロール変更）、構成バックアップ、AI モデレーション（Jev AI）の状態表示と切替。
+- **機能概要**: モデレーション（警告・タイムアウト・キック・BAN・BAN 解除・一括削除・低速モード・ロック）、履歴照会、監査ログ（メッセージ削除/編集・参加/退出・チャンネル/ロール変更）、AI モデレーション（Jev AI）の状態表示と切替。構成バックアップは `cogs/backup.py` へ分離した。
 - **ロード方法**: 常時ロード。`cog_load()` で確認 View を `bot.add_view()` に登録する。
-- **依存**: `services/moderation`・`services/view_state`・`services/backup`・`services/guild_settings`・`services/tuning`・`services/ai_moderation`。
+- **依存**: `services/moderation`・`services/view_state`・`services/guild_settings`・`services/tuning`・`services/ai_moderation`。
 
 ### コマンド
 
@@ -185,7 +186,6 @@
 | `/lock` | ハイブリッド | `manage_channels`＋Bot 権限 | 確認 Button 付きロック | `channel`（任意） |
 | `/unlock` | ハイブリッド | `manage_channels`＋Bot 権限 | ロック解除 | `channel`（任意） |
 | `/history` | ハイブリッド | 管理者/Mod ロール or `manage_guild`/`administrator` | メンバーの処罰履歴を表示 | `member`（必須） |
-| `/backup` | ハイブリッド | `manage_guild` | チャンネル・ロール・権限のスナップショットを保存 | なし |
 
 - 破壊的操作は確認 Button を出し、理由は Modal でも入力できる。実行時はコマンドと同じ操作別の Discord 権限（BAN = `ban_members` / Kick = `kick_members` / 一括削除 = `manage_messages` / ロック = `manage_channels`）を `ensure_action` で再検証する。
 - 確認状態は `view_states` の `payload.status` を `pending` → `executing` / `canceled` へ原子的に遷移させ、実行とキャンセルを排他する。失敗時は `pending` に戻して再試行できる。実行中のまま残った確認（プロセス停止など）は起動時に `interrupted`（結果不明）へ移し、二重処置せず「結果を確認してください」と案内する。状態の確保より先に `defer()` する（`defer` の失敗で `executing` を残さない）。
@@ -337,6 +337,40 @@
 - **送信途中の照合**: 送信の直前に `pending_since` を記録し、再起動時（`on_ready`）に同じ本文の自分の投稿を探して投稿 ID を引き継ぐ（送信と記録の間で止まっても二重にしない）。
 - **返信の見え方**: 管理向けの返信はスラッシュでは実行者だけに表示し、`.!` 実行では本文プレビューを出さない（非公開チャンネルの本文を公開しない）。`set` は `.!sticky set #ch 本文…` で本文を残り全部受け取る。
 - **自動停止**: 送信・管理権限を失った（`Forbidden`・権限判定で不足）チャンネルは自動で一時停止し、`paused_reason` に理由・警告ログ・監査記録（実行者「システム」）を残す。チャンネルが削除されたら（`on_guild_channel_delete`・送信時の `NotFound` で `guild.get_channel()` が None）登録を解除して予約を取り消す。`/sticky resume` は権限を再確認し、足りないチャンネルは一時停止のままにする。
+
+## cogs/backup.py — サーバー構成バックアップ
+
+- **機能概要**: サーバーのチャンネル・ロール・権限のスナップショットを最大 3 枠で保存し、一覧・詳細・削除と、ギルドごとの定期自動保存（既定 OFF）を行う。スナップショットの組み立ては `cogs/ui.snapshot_payload()`。対象外はメッセージ履歴・メンバーのロール付与・BAN・招待・Webhook・絵文字。
+- **ロード方法**: 常時ロード。`cog_load()` で削除確認 View を `bot.add_view()` に登録し、`on_ready` で 1 時間ごとの自動保存チェック（`tasks.loop`）を開始する（起動前のテストでは開始しない）。
+- **依存**: `services/backup`・`services/view_state`・`services/logging`（作成・削除・設定変更・自動保存の監査記録）・`services/timeutil`（`services/backup` 経由）。判定・DB 操作・枠の管理・期限判定は `services/backup.py` にあり、Cog は Embed・コマンド・確認 View だけを持つ。
+
+### コマンド
+
+| コマンド | 種別 | 権限 | 説明 | 主な引数 |
+| --- | --- | --- | --- | --- |
+| `/backup`（引数なし） | ハイブリッド（引数なしは `.!` のみ） | `manage_guild` | `create` と同じ（これまでの `/backup` の動作） | なし |
+| `/backup create` | ハイブリッド | `manage_guild` | 今の構成をスナップショットとして保存（3 枠が埋まっていれば拒否） | なし |
+| `/backup list` | ハイブリッド | `manage_guild` | 保存済みの一覧（ID・種別・件数・サイズ・作成日時・作成者）。旧バージョンで 3 件を超える場合はすべて表示 | なし |
+| `/backup show` | ハイブリッド | `manage_guild` | 1 件の詳細（種別・作成者・ロール/チャンネル数・種別内訳・サイズ・ハッシュ・ロール名） | `backup_id`（必須） |
+| `/backup delete` | ハイブリッド | **サーバーオーナー限定**（`guild_owner_only`） | 確認 Button 付きで削除（実行直前に `guild.owner_id` を再確認） | `backup_id`（必須） |
+| `/backup auto status` | ハイブリッド | `manage_guild` | 自動保存の状態・間隔・次回予定・前回の見送り理由・枠 | なし |
+| `/backup auto on` / `off` | ハイブリッド | `manage_guild` | 定期自動保存の ON / OFF（保存済みのバックアップは残る） | なし |
+| `/backup auto interval` | ハイブリッド | `manage_guild` | 間隔を 6〜720 時間で変更 | `hours`（必須） |
+
+### 永続 View
+
+| `custom_id` | 種類 | 対象メッセージの持ち方 | 説明 |
+| --- | --- | --- | --- |
+| `backup:delete:confirm` | Button | `message.id` → `view_states`（kind `backup_delete`） | バックアップを削除（状態を `pending` → `executing` に原子的に遷移させて二重実行を防ぐ。ギルドとオーナーを再確認） |
+| `backup:delete:cancel` | Button | `message.id` → `view_states` | 削除を中止する |
+
+### 備考
+
+- **3 枠**: 手動（`manual`）と自動（`auto`）の合計が 3 件。手動は自動保存で押し出さず、自動保存は古い自動だけを消す。3 枠すべてが手動なら自動保存を見送り、`backup_config.last_skip_reason`・警告ログ・監査記録（管理ログが ON なら通知）に残す。
+- **定期自動保存**: 既定 OFF・既定 24 時間。1 時間ごとに期限到来ギルドだけを処理し、前回と同じ `payload_hash` なら保存しない（確認時刻だけ進める）。見送りからも間隔が経つまで再試行しない。
+- **サイズ**: payload は 2MB 上限。超えたら保存を拒否し、自動保存は見送る。
+- **監査**: 監査ログが ON なら `backup_create` / `backup_delete` / `backup_settings_update` / `backup_auto_saved` / `backup_auto_skipped` を記録する。管理ログチャンネルへの通知は `@everyone` が閲覧できない非公開チャンネルのときだけ送る。
+- **返信の見え方**: 一覧・詳細・設定は共通の `personal_reply` を通し、ギルド設定で「一般コマンドの返信を実行した人だけに表示」が ON ならスラッシュ実行では実行者だけに表示する。
 
 ## cogs/antiraid.py — 荒らし対策
 
