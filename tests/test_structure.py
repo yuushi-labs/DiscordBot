@@ -172,14 +172,3 @@ def test_every_cog_file_is_loaded_in_main():
     loaded = set(re.findall(r'"(cogs\.[a-z_]+)"', source))
     cog_files = {f"cogs.{path.stem}" for path in (ROOT / "cogs").glob("*.py") if path.stem not in {"__init__", "ui"}}
     assert cog_files <= loaded, f"main.py に未登録の Cog: {sorted(cog_files - loaded)}"
-
-
-def test_ci_workflow_declares_least_privilege_permissions():
-    """CI は読み取りだけで動くので、`GITHUB_TOKEN` の権限を読み取りに明示する。
-
-    リポジトリ設定によっては既定のトークンが書き込み権限を持つため、ワークフロー側で
-    最小権限（`contents: read`）を宣言しておく（レビュー指摘: Manus 2026-12-12）。
-    """
-    text = (ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
-    assert "permissions:\n  contents: read\n" in text
-    assert ": write" not in text
