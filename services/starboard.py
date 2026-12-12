@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import logging
 import re
+import secrets
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -83,6 +84,8 @@ class StarboardEntry:
     board_message_id: int | None = None
     author_id: int = 0
     star_count: int = 0
+    # 送信を確保した 1 本だけが記録・取り消しできるようにする所有トークン。
+    claim_token: str | None = None
     created_at: str | None = None
     updated_at: str | None = None
 
@@ -137,12 +140,21 @@ def validate_threshold(value: Any) -> int:
 def normalize_emoji(value: Any) -> str:
     """リアクションに使う絵文字を正規化する。
 
+    `discord.PartialEmoji` / `discord.Emoji` のような文字列以外の値も受け取り、`str()` を
+    通してから扱う（raw イベントの `payload.emoji` は `PartialEmoji` で届き、取得した
+    メッセージの `reaction.emoji` も `Emoji` / `PartialEmoji` になりうる）。
     `<:name:id>` / `<a:name:id>` 形式は `name:id`（Discord が返す形）に直す。
     空白・改行・制御文字を含む値は、リアクションとして一致しないため拒否する。
     """
-    if not isinstance(value, str):
-        raise ValueError("絵文字は文字列で指定してください。")
-    text = value.strip()
+    if value is None:
+        raise ValueError("絵文字が空です。`⭐` のような絵文字を指定してください。")
+    if isinstance(value, str):
+        text = value.strip()
+    else:
+        try:
+            text = str(value).strip()
+        except Exception as exc:  # noqa: BLE001 - 文字列化できない値は絵文字ではない
+            raise ValueError("絵文字は文字列か絵文字オブジェクトで指定してください。") from exc
     if not text:
         raise ValueError("絵文字が空です。`⭐` のような絵文字を指定してください。")
     match = _EMOJI_TAG_RE.fullmatch(text)
@@ -168,11 +180,20 @@ def matches_emoji(configured: str, reaction: Any) -> bool:
     return bool(configured) and emoji_key(reaction) == configured
 
 
-def channel_problem(*, is_text: bool, nsfw: bool, everyone_can_view: bool) -> str | None:
+def channel_problem(
+    *,
+    is_text: bool,
+    nsfw: bool,
+    everyone_can_view: bool,
+    restricted: bool = False,
+) -> str | None:
     """転載元にしてよいチャンネルかを判定する（よくない理由を返す）。
 
     `@everyone` が見られない非公開チャンネルや NSFW チャンネルから転載すると、
     見るべきでない人へ中身が漏れる。許可の設定時と、転載の実行直前に毎回通す。
+    `restricted` は、ロール・メンバー単位の上書きで「チャンネルを見る」を明示的に
+    拒否している人がいるか（`@everyone` が閲覧できても、その人だけは転載先で本文を
+    読めてしまうため、転載元にしない）。
     """
     if not is_text:
         return "転載元にはサーバー内のテキストチャンネルを指定してください。"
@@ -183,12 +204,32 @@ def channel_problem(*, is_text: bool, nsfw: bool, everyone_can_view: bool) -> st
             "`@everyone` が閲覧できない非公開チャンネルは転載元にできません。"
             "チャンネルの「チャンネルを見る」を `@everyone` に許可してから設定してください。"
         )
+    if restricted:
+        return (
+            "ロール・メンバー単位で「チャンネルを見る」を拒否している人がいるチャンネルは"
+            "転載元にできません（その人だけが転載先で本文を読めてしまうため）。"
+            "上書きを外してから設定してください。"
+        )
     return None
 
 
-def is_safe_target(*, is_text: bool, nsfw: bool, everyone_can_view: bool) -> bool:
+def is_safe_target(
+    *,
+    is_text: bool,
+    nsfw: bool,
+    everyone_can_view: bool,
+    restricted: bool = False,
+) -> bool:
     """`channel_problem()` が問題なしを返すか（呼び出し側の読みやすさ用）。"""
-    return channel_problem(is_text=is_text, nsfw=nsfw, everyone_can_view=everyone_can_view) is None
+    return (
+        channel_problem(
+            is_text=is_text,
+            nsfw=nsfw,
+            everyone_can_view=everyone_can_view,
+            restricted=restricted,
+        )
+        is None
+    )
 
 
 def qualifies_reactor(
@@ -284,6 +325,7 @@ def _row_to_entry(row: Any) -> StarboardEntry:
         board_message_id=_safe_id(row["board_message_id"]),
         author_id=int(row["author_id"] or 0),
         star_count=int(row["star_count"] or 0),
+        claim_token=row["claim_token"],
         created_at=row["created_at"],
         updated_at=row["updated_at"],
     )
@@ -592,6 +634,68 @@ async def clear_stars(db: Database, guild_id: int, source_message_id: int, *, em
     return int(deleted or 0)
 
 
+async def clear_stars_many(
+    db: Database,
+    guild_id: int,
+    source_message_ids: list[int],
+    *,
+    emoji: str | None = None,
+) -> int:
+    """複数メッセージのスター記録を 1 トランザクションで消す（一括削除の後始末用）。"""
+    message_ids = [int(message_id) for message_id in source_message_ids if _safe_id(message_id) is not None]
+    if not message_ids:
+        return 0
+    placeholders = ", ".join("?" for _ in message_ids)
+    async with db.transaction() as conn:
+        if emoji is None:
+            cursor = await conn.execute(
+                f"DELETE FROM starboard_stars WHERE guild_id = ? AND source_message_id IN ({placeholders})",  # noqa: S608
+                (guild_id, *message_ids),
+            )
+        else:
+            cursor = await conn.execute(
+                f"DELETE FROM starboard_stars WHERE guild_id = ? AND source_message_id IN ({placeholders}) "  # noqa: S608
+                "AND emoji = ?",
+                (guild_id, *message_ids, normalize_emoji(emoji)),
+            )
+        deleted = cursor.rowcount
+        await cursor.close()
+    return int(deleted or 0)
+
+
+async def replace_stars(
+    db: Database,
+    guild_id: int,
+    source_message_id: int,
+    user_ids: list[int],
+    emoji: str,
+) -> int:
+    """そのメッセージのスター記録を、渡した人だけに置き換える（照合時の数え直し）。
+
+    Discord のリアクションから数え直した結果で記録を丸ごと置き換えるため、Bot の停止中に
+    外されたスター（記録だけが残った票）も消える。戻り値は置き換え後の記録数。
+    """
+    message_id = validate_channel_id(source_message_id)
+    key = normalize_emoji(emoji)
+    unique_ids = list({int(user_id) for user_id in user_ids if _safe_id(user_id) is not None})
+    rows = [(guild_id, message_id, user_id, key, _iso(_now())) for user_id in unique_ids]
+    async with db.transaction() as conn:
+        await conn.execute(
+            "DELETE FROM starboard_stars WHERE guild_id = ? AND source_message_id = ? AND emoji = ?",
+            (guild_id, message_id, key),
+        )
+        if rows:
+            await conn.executemany(
+                """
+                INSERT INTO starboard_stars (guild_id, source_message_id, user_id, emoji, created_at)
+                VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT(guild_id, source_message_id, user_id, emoji) DO NOTHING
+                """,
+                rows,
+            )
+    return len(rows)
+
+
 # --------------------------------------------------------------------------- #
 # 転載の記録（1 メッセージ 1 件・二重投稿の防止）
 # --------------------------------------------------------------------------- #
@@ -606,9 +710,10 @@ async def get_entry(db: Database, guild_id: int, source_message_id: int) -> Star
 
 
 async def list_entries(db: Database, guild_id: int, *, limit: int = MAX_LISTED_ENTRIES) -> list[StarboardEntry]:
-    """ギルドの転載記録を新しい順に返す。"""
+    """ギルドの**転載済み**の記録を新しい順に返す（送信中の確保は含めない）。"""
     cursor = await db.conn.execute(
-        "SELECT * FROM starboard_entries WHERE guild_id = ? ORDER BY created_at DESC, source_message_id DESC LIMIT ?",
+        "SELECT * FROM starboard_entries WHERE guild_id = ? AND board_message_id IS NOT NULL "
+        "ORDER BY created_at DESC, source_message_id DESC LIMIT ?",
         (guild_id, max(1, min(int(limit), MAX_LISTED_ENTRIES))),
     )
     rows = await cursor.fetchall()
@@ -617,7 +722,11 @@ async def list_entries(db: Database, guild_id: int, *, limit: int = MAX_LISTED_E
 
 
 async def count_entries(db: Database, guild_id: int) -> int:
-    cursor = await db.conn.execute("SELECT COUNT(*) AS n FROM starboard_entries WHERE guild_id = ?", (guild_id,))
+    """ギルドの**転載済み**の件数（送信中の確保は数えない）。"""
+    cursor = await db.conn.execute(
+        "SELECT COUNT(*) AS n FROM starboard_entries WHERE guild_id = ? AND board_message_id IS NOT NULL",
+        (guild_id,),
+    )
     row = await cursor.fetchone()
     await cursor.close()
     return int(row["n"]) if row is not None else 0
@@ -632,43 +741,45 @@ async def claim_post(
     author_id: int,
     star_count: int,
     now: datetime | None = None,
-) -> bool:
-    """転載の権利を確保する（送信前）。確保できたら `True`。
+) -> str | None:
+    """転載の権利を確保し、所有トークンを返す（確保できなければ `None`）。
 
-    `(guild_id, source_message_id)` が未登録なら「送信中」の行を作る。すでに行がある
-    場合は確保しない（転載済み・別の処理が送信中）。ただし `CLAIM_STALE_SECONDS` 以上
-    前に作られた「送信中」の行は、落ちた送信とみなして取り直す（永久に転載できない
-    状態を残さない）。
+    `(guild_id, source_message_id)` が未登録なら「送信中」の行を作る。すでに転載済み・
+    別の処理が送信中なら確保しない。`CLAIM_STALE_SECONDS` 以上前に作られた「送信中」の行は、
+    落ちた送信とみなして取り直し、**新しい所有トークン**を発行する（取り直したあとに
+    古い送信が完了・取り消しをしても、新しい確保を壊さない）。
     """
     message_id = validate_channel_id(source_message_id)
     channel_id = validate_channel_id(source_channel_id)
     stamp = _iso(now or _now())
     stale_before = _iso((now or _now()) - timedelta(seconds=CLAIM_STALE_SECONDS))
+    token = secrets.token_hex(16)
     async with db.transaction() as conn:
         cursor = await conn.execute(
             """
             INSERT INTO starboard_entries (
-                guild_id, source_message_id, source_channel_id, author_id, star_count, created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                guild_id, source_message_id, source_channel_id, author_id, star_count,
+                claim_token, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(guild_id, source_message_id) DO NOTHING
             """,
-            (guild_id, message_id, channel_id, int(author_id), int(star_count), stamp, stamp),
+            (guild_id, message_id, channel_id, int(author_id), int(star_count), token, stamp, stamp),
         )
         if cursor.rowcount == 1:
             await cursor.close()
-            return True
+            return token
         await cursor.close()
         cursor = await conn.execute(
             """
             UPDATE starboard_entries
-            SET updated_at = ?, star_count = ?
+            SET updated_at = ?, star_count = ?, claim_token = ?
             WHERE guild_id = ? AND source_message_id = ? AND board_message_id IS NULL AND updated_at < ?
             """,
-            (stamp, int(star_count), guild_id, message_id, stale_before),
+            (stamp, int(star_count), token, guild_id, message_id, stale_before),
         )
         reclaimed = cursor.rowcount == 1
         await cursor.close()
-    return reclaimed
+    return token if reclaimed else None
 
 
 async def complete_post(
@@ -676,19 +787,22 @@ async def complete_post(
     guild_id: int,
     source_message_id: int,
     *,
+    token: str,
     board_message_id: int,
     board_channel_id: int,
     star_count: int,
 ) -> bool:
-    """送信できた転載の ID を記録する（確保した行だけを条件付きで更新する）。"""
+    """送信できた転載の ID を記録する（確保した所有トークンが一致したときだけ）。"""
     safe_board_message = validate_channel_id(board_message_id)
     safe_board_channel = validate_channel_id(board_channel_id)
+    if not token:
+        return False
     async with db.transaction() as conn:
         cursor = await conn.execute(
             """
             UPDATE starboard_entries
-            SET board_message_id = ?, board_channel_id = ?, star_count = ?, updated_at = ?
-            WHERE guild_id = ? AND source_message_id = ? AND board_message_id IS NULL
+            SET board_message_id = ?, board_channel_id = ?, star_count = ?, updated_at = ?, claim_token = NULL
+            WHERE guild_id = ? AND source_message_id = ? AND board_message_id IS NULL AND claim_token = ?
             """,
             (
                 safe_board_message,
@@ -697,6 +811,7 @@ async def complete_post(
                 _iso(_now()),
                 guild_id,
                 int(source_message_id),
+                str(token),
             ),
         )
         completed = cursor.rowcount == 1
@@ -704,15 +819,17 @@ async def complete_post(
     return completed
 
 
-async def release_claim(db: Database, guild_id: int, source_message_id: int) -> bool:
-    """送信に失敗した確保を取り消す（送信済みの行は消さない）。"""
+async def release_claim(db: Database, guild_id: int, source_message_id: int, *, token: str) -> bool:
+    """送信に失敗した確保を取り消す（自分の所有トークンの「送信中」の行だけ）。"""
+    if not token:
+        return False
     async with db.transaction() as conn:
         cursor = await conn.execute(
             """
             DELETE FROM starboard_entries
-            WHERE guild_id = ? AND source_message_id = ? AND board_message_id IS NULL
+            WHERE guild_id = ? AND source_message_id = ? AND board_message_id IS NULL AND claim_token = ?
             """,
-            (guild_id, int(source_message_id)),
+            (guild_id, int(source_message_id), str(token)),
         )
         released = cursor.rowcount == 1
         await cursor.close()

@@ -20,7 +20,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from contextlib import asynccontextmanager, suppress
+from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 
@@ -39,8 +39,10 @@ logger = logging.getLogger(__name__)
 
 # 転載先の Embed の色（⭐ の金色）。
 EMBED_COLOR = discord.Color.gold()
-# Bot 停止中に付いたスターを拾い直すときに見るリアクター数の上限（API 呼び出しを抑える）。
+# リアクションからスターを数え直すときに見るリアクター数の上限（API 呼び出しを抑える）。
 RECONCILE_USER_LIMIT = 200
+# 再起動後に「送ったが記録できなかった」転載を探すときに遡る、転載先のメッセージ数。
+RECONCILE_HISTORY_LIMIT = 100
 # `/starboard list` に並べる件数（Embed のフィールド上限 25 に収める）。
 LIST_ALLOWED_LIMIT = 10
 LIST_ENTRY_LIMIT = 10
@@ -54,6 +56,23 @@ def _safe_text(value: Any) -> str:
 
 def _mention_channel(channel_id: int | None) -> str:
     return f"<#{channel_id}>" if channel_id else "未設定"
+
+
+def _has_view_deny(channel: Any) -> bool:
+    """ロール・メンバー単位の上書きで「チャンネルを見る」を拒否している人がいるか。
+
+    `@everyone` が見られても、その人だけは転載先で本文を読めてしまうため、転載元にしない。
+    カテゴリの上書き（同期していない子チャンネルにも効く）も含めて見る。
+    """
+    sources = [getattr(channel, "overwrites", None) or {}]
+    category = getattr(channel, "category", None)
+    if category is not None:
+        sources.append(getattr(category, "overwrites", None) or {})
+    for overwrites in sources:
+        for overwrite in overwrites.values():
+            if getattr(overwrite, "view_channel", None) is False:
+                return True
+    return False
 
 
 class Starboard(commands.Cog):
@@ -142,16 +161,45 @@ class Starboard(commands.Cog):
         """転載元が消えたら、そのメッセージのスター記録だけ片付ける（転載は残す）。"""
         if payload.guild_id is None:
             return
+        await self._clear_deleted_stars(payload.guild_id, [payload.message_id])
+
+    @commands.Cog.listener()
+    async def on_raw_bulk_message_delete(self, payload: discord.RawBulkMessageDeleteEvent) -> None:
+        """一括削除でも、消えた転載元のスター記録をまとめて片付ける。"""
+        if payload.guild_id is None or not payload.message_ids:
+            return
+        await self._clear_deleted_stars(payload.guild_id, list(payload.message_ids))
+
+    async def _clear_deleted_stars(self, guild_id: int, message_ids: list[int]) -> None:
         try:
-            if not await starboard_service.has_config(self.bot.db, payload.guild_id):
+            if not await starboard_service.has_config(self.bot.db, guild_id):
                 return
-            await starboard_service.clear_stars(self.bot.db, payload.guild_id, payload.message_id)
+            await starboard_service.clear_stars_many(self.bot.db, guild_id, message_ids)
         except Exception:
             logger.exception(
-                "スターボードのスター記録を片付けられませんでした guild=%s message=%s",
-                payload.guild_id,
-                payload.message_id,
+                "スターボードのスター記録を片付けられませんでした guild=%s messages=%s",
+                guild_id,
+                len(message_ids),
             )
+
+    @commands.Cog.listener()
+    async def on_guild_channel_delete(self, channel: discord.abc.GuildChannel) -> None:
+        """転載対象のチャンネルが消えたら許可を外す（上限の枠を解放する）。"""
+        guild = getattr(channel, "guild", None)
+        if guild is None:
+            return
+        try:
+            if not await starboard_service.has_config(self.bot.db, guild.id):
+                return
+            if not await starboard_service.disallow_channel(self.bot.db, guild.id, channel.id):
+                return
+            logger.info(
+                "スターボードの転載対象から、削除されたチャンネルを外しました guild=%s channel=%s",
+                guild.id,
+                channel.id,
+            )
+        except Exception:
+            logger.exception("スターボードの許可を外せませんでした guild=%s channel=%s", guild.id, channel.id)
 
     async def _event_target(self, payload: Any) -> tuple[discord.Guild, starboard_service.StarboardConfig] | None:
         """raw イベントが対象にできるギルドと設定を返す（対象外なら None）。
@@ -177,46 +225,49 @@ class Starboard(commands.Cog):
         if target is None:
             return
         guild, config = target
-        if not starboard_service.matches_emoji(config.emoji, payload.emoji):
+        # リアクションの絵文字は `PartialEmoji` で届く（文字列ではない）。
+        emoji = starboard_service.emoji_key(payload.emoji)
+        if not starboard_service.matches_emoji(config.emoji, emoji):
             return
-        reactor = await self._resolve_reactor(guild, payload.user_id)
-        if reactor is None:
-            return
-        if payload.user_id == getattr(self.bot.user, "id", None) or getattr(reactor, "bot", False):
-            return
-        channel = guild.get_channel(payload.channel_id)
-        if not isinstance(channel, discord.TextChannel):
-            return
-        problem = self._target_problem(channel, guild)
-        if problem is not None:
-            logger.debug("スターボードの転載対象にできないチャンネルです guild=%s: %s", guild.id, problem)
-            return
-        message = await self._fetch_message(channel, payload.message_id)
-        if message is None:
-            return
-        author = getattr(message, "author", None)
-        if author is None or getattr(author, "bot", False):
-            return
-        if not starboard_service.qualifies_reactor(
-            reactor_id=payload.user_id,
-            reactor_is_bot=bool(getattr(reactor, "bot", False)),
-            author_id=getattr(author, "id", None),
-            bot_id=getattr(self.bot.user, "id", None),
-        ):
-            return
-        # 自己スター・Bot のリアクションは `qualifies_reactor()` で弾いている。
-        await starboard_service.add_star(self.bot.db, guild.id, payload.message_id, payload.user_id, config.emoji)
+        # 追加・取り消し・クリアをメッセージ単位で直列化する（届いた順に処理し、
+        # 取得待ちの間に別のイベントが割り込んで票が復活するのを防ぐ）。
         async with self._message_lock(guild.id, payload.message_id):
-            # ロックを取った後に読み直す（待っている間に別の経路が転載した可能性がある）。
+            reactor = await self._resolve_reactor(guild, payload.user_id)
+            if reactor is None:
+                return
+            if payload.user_id == getattr(self.bot.user, "id", None) or getattr(reactor, "bot", False):
+                return
+            channel = guild.get_channel(payload.channel_id)
+            if not isinstance(channel, discord.TextChannel):
+                return
+            problem = self._target_problem(channel, guild)
+            if problem is not None:
+                logger.debug("スターボードの転載対象にできないチャンネルです guild=%s: %s", guild.id, problem)
+                return
+            message = await self._fetch_message(channel, payload.message_id)
+            if message is None:
+                return
+            author = getattr(message, "author", None)
+            if author is None or getattr(author, "bot", False):
+                return
+            if not starboard_service.qualifies_reactor(
+                reactor_id=payload.user_id,
+                reactor_is_bot=bool(getattr(reactor, "bot", False)),
+                author_id=getattr(author, "id", None),
+                bot_id=getattr(self.bot.user, "id", None),
+            ):
+                return
+            # 自己スター・Bot のリアクションは `qualifies_reactor()` で弾いている。
+            await starboard_service.add_star(self.bot.db, guild.id, payload.message_id, payload.user_id, emoji)
             entry = await starboard_service.get_entry(self.bot.db, guild.id, payload.message_id)
             if entry is not None and entry.posted:
-                count = await starboard_service.count_stars(self.bot.db, guild.id, payload.message_id, config.emoji)
+                count = await starboard_service.count_stars(self.bot.db, guild.id, payload.message_id, emoji)
                 await starboard_service.set_entry_star_count(self.bot.db, guild.id, payload.message_id, count)
                 return
             # 送信中の行（別の処理が送信中・落ちた送信）はここでは諦めず、しきい値に届いていれば
             # `_publish()` の確保に任せる（猶予を過ぎた送信中の行は `claim_post()` が取り直す）。
-            count = await self._qualified_count(guild, message, config, author_id=author.id)
-            if count < config.threshold:
+            count = await self._qualified_count(guild, message, config, author_id=author.id, emoji=emoji)
+            if count is None or count < config.threshold:
                 return
             await self._publish(guild, channel, message, config, count)
 
@@ -225,17 +276,19 @@ class Starboard(commands.Cog):
         if target is None:
             return
         guild, config = target
-        if not starboard_service.matches_emoji(config.emoji, payload.emoji):
+        emoji = starboard_service.emoji_key(payload.emoji)
+        if not starboard_service.matches_emoji(config.emoji, emoji):
             return
-        removed = await starboard_service.remove_star(
-            self.bot.db, guild.id, payload.message_id, payload.user_id, config.emoji
-        )
-        if not removed:
-            return
-        count = await starboard_service.count_stars(self.bot.db, guild.id, payload.message_id, config.emoji)
-        entry = await starboard_service.get_entry(self.bot.db, guild.id, payload.message_id)
-        if entry is not None and entry.posted:
-            await starboard_service.set_entry_star_count(self.bot.db, guild.id, payload.message_id, count)
+        async with self._message_lock(guild.id, payload.message_id):
+            removed = await starboard_service.remove_star(
+                self.bot.db, guild.id, payload.message_id, payload.user_id, emoji
+            )
+            if not removed:
+                return
+            count = await starboard_service.count_stars(self.bot.db, guild.id, payload.message_id, emoji)
+            entry = await starboard_service.get_entry(self.bot.db, guild.id, payload.message_id)
+            if entry is not None and entry.posted:
+                await starboard_service.set_entry_star_count(self.bot.db, guild.id, payload.message_id, count)
 
     async def _handle_clear(self, payload: Any, *, emoji: str | None) -> None:
         target = await self._event_target(payload)
@@ -244,13 +297,17 @@ class Starboard(commands.Cog):
         guild, config = target
         if emoji is not None and not starboard_service.matches_emoji(config.emoji, emoji):
             return
-        await starboard_service.clear_stars(
-            self.bot.db, guild.id, payload.message_id, emoji=config.emoji if emoji is not None else None
-        )
-        entry = await starboard_service.get_entry(self.bot.db, guild.id, payload.message_id)
-        if entry is not None and entry.posted:
-            count = await starboard_service.count_stars(self.bot.db, guild.id, payload.message_id, config.emoji)
-            await starboard_service.set_entry_star_count(self.bot.db, guild.id, payload.message_id, count)
+        async with self._message_lock(guild.id, payload.message_id):
+            await starboard_service.clear_stars(
+                self.bot.db,
+                guild.id,
+                payload.message_id,
+                emoji=starboard_service.emoji_key(emoji) if emoji is not None else None,
+            )
+            entry = await starboard_service.get_entry(self.bot.db, guild.id, payload.message_id)
+            if entry is not None and entry.posted:
+                count = await starboard_service.count_stars(self.bot.db, guild.id, payload.message_id, config.emoji)
+                await starboard_service.set_entry_star_count(self.bot.db, guild.id, payload.message_id, count)
 
     async def _resolve_reactor(self, guild: discord.Guild, user_id: int) -> Any:
         """リアクションした人を解決する（Bot かどうかの判定に使う）。不明なら None。"""
@@ -290,38 +347,64 @@ class Starboard(commands.Cog):
         config: starboard_service.StarboardConfig,
         *,
         author_id: int | None,
-    ) -> int:
-        """しきい値の判定に使うスター数（記録済み＋必要なら API から拾い直す）。
+        emoji: str,
+    ) -> int | None:
+        """しきい値の判定に使うスター数（しきい値に届きうるときは Discord から数え直す）。
 
-        Bot の停止中に付いたスターは記録に無い。記録だけでしきい値に届かないときは、
-        メッセージのリアクションから**投稿者本人と Bot を除いた**人を拾い直して記録する
-        （拾い直しはしきい値に届きうるときだけ・最大 `RECONCILE_USER_LIMIT` 人まで）。
+        Bot の停止中に付いた・外されたスターは記録とずれる。記録だけでしきい値に届かない
+        ときは、メッセージのリアクションから拾い直して記録する。記録がしきい値に届いて
+        いるときも、**転載する前に一度だけ**リアクションから数え直し、記録を置き換える
+        （外されたスターを票として残さない）。数え直せないとき（権限不足・件数が多すぎる）は
+        記録済みの数で判定する（`None` は数えられなかったことを表す）。
         """
-        count = await starboard_service.count_stars(self.bot.db, guild.id, message.id, config.emoji)
-        if count >= config.threshold:
-            return count
-        reaction = self._matching_reaction(message, config.emoji)
-        # `reaction.count` は投稿者・Bot を含む上限値。届かないなら拾い直す必要はない。
-        if reaction is None or int(getattr(reaction, "count", 0)) < config.threshold:
-            return count
-        user_ids: list[int] = []
+        stored = await starboard_service.count_stars(self.bot.db, guild.id, message.id, emoji)
+        reaction = self._matching_reaction(message, emoji)
+        if reaction is None:
+            # 取得したメッセージにリアクションの情報が無い（数え直せない）。記録を消さず、
+            # 記録済みの数で判定する（全リアクションが消えた場合はクリアのイベントで片付く）。
+            return stored
+        reaction_total = int(getattr(reaction, "count", 0))
+        if stored < config.threshold and reaction_total < config.threshold:
+            # どちらも届かない（記録は信頼できる下限）。数え直す必要はない。
+            return stored
+        users = await self._reaction_users(reaction, author_id=author_id)
+        if users is None:
+            return stored
+        await starboard_service.replace_stars(self.bot.db, guild.id, message.id, users, emoji)
+        return await starboard_service.count_stars(self.bot.db, guild.id, message.id, emoji)
+
+    async def _reaction_users(self, reaction: Any, *, author_id: int | None) -> list[int] | None:
+        """リアクションした人のうち、数えてよい人（自己スター・Bot を除く）の ID を集める。
+
+        通常リアクションとスーパーリアクションの両方から集める。取得できない（権限不足・
+        API エラー）ときは `None`（数え直せない）。
+        """
+        collected: set[int] = set()
         try:
-            async for user in reaction.users(limit=RECONCILE_USER_LIMIT):
-                if starboard_service.qualifies_reactor(
-                    reactor_id=getattr(user, "id", None),
-                    reactor_is_bot=bool(getattr(user, "bot", False)),
-                    author_id=author_id,
-                    bot_id=getattr(self.bot.user, "id", None),
-                ):
-                    user_ids.append(user.id)
-        except (discord.Forbidden, discord.HTTPException):
+            types: list[Any] = [None]
+            burst = getattr(getattr(discord, "ReactionType", None), "burst", None)
+            if burst is not None:
+                types.append(burst)
+            for type_value in types:
+                count = 0
+                async for user in reaction.users(limit=RECONCILE_USER_LIMIT, type=type_value):
+                    count += 1
+                    if starboard_service.qualifies_reactor(
+                        reactor_id=getattr(user, "id", None),
+                        reactor_is_bot=bool(getattr(user, "bot", False)),
+                        author_id=author_id,
+                        bot_id=getattr(self.bot.user, "id", None),
+                    ):
+                        collected.add(int(user.id))
+                    if count >= RECONCILE_USER_LIMIT:
+                        break
+        except (discord.Forbidden, discord.HTTPException, TypeError):
             logger.warning(
-                "スターボードのリアクションを取得できないため、記録済みのスター数で判定します message=%s",
-                message.id,
+                "スターボードのリアクションを取得できないため、記録済みのスター数で判定します",
+                exc_info=True,
             )
-            return count
-        await starboard_service.add_stars(self.bot.db, guild.id, message.id, user_ids, config.emoji)
-        return await starboard_service.count_stars(self.bot.db, guild.id, message.id, config.emoji)
+            return None
+        return sorted(collected)
 
     async def _publish(
         self,
@@ -331,21 +414,9 @@ class Starboard(commands.Cog):
         config: starboard_service.StarboardConfig,
         star_count: int,
     ) -> None:
-        """転載する。設定・許可・チャンネルの安全性を読み直してから送る。"""
-        latest = await starboard_service.get_config(self.bot.db, guild.id)
-        if not latest.active or latest.board_channel_id == channel.id:
-            return
-        if not await starboard_service.is_allowed(self.bot.db, guild.id, channel.id):
-            return
-        # リアクションを受けてから送るまでの間に非公開化・NSFW 化されていないか、実行直前に再確認する。
-        if self._target_problem(channel, guild) is not None:
-            return
-        board = guild.get_channel(latest.board_channel_id)
-        problem = self._board_problem(board, guild)
-        if problem is not None:
-            logger.warning("スターボードの転載先を使えません guild=%s: %s", guild.id, problem)
-            return
-        claimed = await starboard_service.claim_post(
+        """転載する。確保したあとにもう一度、設定・許可・チャンネルの安全性を確かめてから送る。"""
+        previous = await starboard_service.get_entry(self.bot.db, guild.id, message.id)
+        token = await starboard_service.claim_post(
             self.bot.db,
             guild.id,
             source_message_id=message.id,
@@ -353,9 +424,39 @@ class Starboard(commands.Cog):
             author_id=message.author.id,
             star_count=star_count,
         )
-        if not claimed:
+        if token is None:
             return
-        embed = self._post_embed(message, channel, star_count=star_count, emoji=latest.emoji)
+        # 確保のあと（DB の書き込みを待つ間）に、転載先・許可・公開状態・投票ルールが
+        # 変わっている可能性がある。送る直前に読み直し、1 つでも崩れていたら送らない。
+        latest = await starboard_service.get_config(self.bot.db, guild.id)
+        reason = await self._publish_problem(guild, channel, latest, config)
+        if reason is not None:
+            logger.info("スターボードの転載を見送りました guild=%s message=%s: %s", guild.id, message.id, reason)
+            await starboard_service.release_claim(self.bot.db, guild.id, message.id, token=token)
+            return
+        board = guild.get_channel(latest.board_channel_id)
+        if previous is not None and not previous.posted:
+            # 前回の送信が「送ったが記録できなかった」可能性がある。転載先に同じ元メッセージの
+            # 投稿が既にあれば、それを引き継ぐ（再起動で二重に転載しない）。
+            existing = await self._find_existing_post(board, message)
+            if existing is not None:
+                await starboard_service.complete_post(
+                    self.bot.db,
+                    guild.id,
+                    message.id,
+                    token=token,
+                    board_message_id=existing.id,
+                    board_channel_id=board.id,
+                    star_count=star_count,
+                )
+                logger.info(
+                    "スターボードの転載を再起動後に引き継ぎました guild=%s message=%s board=%s",
+                    guild.id,
+                    message.id,
+                    existing.id,
+                )
+                return
+        embed = self._post_embed(message, channel, star_count=star_count, emoji=config.emoji)
         try:
             posted = await board.send(embed=embed, allowed_mentions=discord.AllowedMentions.none())
         except (discord.Forbidden, discord.HTTPException):
@@ -365,20 +466,34 @@ class Starboard(commands.Cog):
                 board.id,
                 message.id,
             )
-            await starboard_service.release_claim(self.bot.db, guild.id, message.id)
+            await starboard_service.release_claim(self.bot.db, guild.id, message.id, token=token)
             return
         recorded = await starboard_service.complete_post(
             self.bot.db,
             guild.id,
             message.id,
+            token=token,
             board_message_id=posted.id,
             board_channel_id=board.id,
             star_count=star_count,
         )
         if not recorded:
             # 別の経路が先に記録していた（＝二重転載）。自分が送った 1 件を取り消す。
-            with suppress(discord.Forbidden, discord.HTTPException):
+            logger.warning(
+                "スターボードの転載を記録できなかったため、送った投稿を取り消します guild=%s message=%s",
+                guild.id,
+                message.id,
+            )
+            try:
                 await posted.delete()
+            except (discord.Forbidden, discord.HTTPException):
+                logger.warning(
+                    "スターボードの重複投稿を削除できませんでした（手動で確認してください） "
+                    "guild=%s message=%s board=%s",
+                    guild.id,
+                    message.id,
+                    posted.id,
+                )
             return
         logger.info(
             "スターボードに転載しました guild=%s message=%s board=%s stars=%s",
@@ -387,6 +502,49 @@ class Starboard(commands.Cog):
             posted.id,
             star_count,
         )
+
+    async def _publish_problem(
+        self,
+        guild: discord.Guild,
+        channel: discord.TextChannel,
+        latest: starboard_service.StarboardConfig,
+        config: starboard_service.StarboardConfig,
+    ) -> str | None:
+        """確保の直後に、転載してよい状態かをもう一度確かめる（よくない理由を返す）。"""
+        if not latest.active:
+            return "スターボードが OFF・転載先未設定になっています"
+        if latest.board_channel_id is None or latest.board_channel_id == channel.id:
+            return "転載先が変わっています"
+        if latest.emoji != config.emoji or latest.threshold != config.threshold:
+            # 数えたときと違うルールでは転載しない（古い票を新しい絵文字・しきい値で出さない）。
+            return "絵文字またはしきい値が変わりました"
+        if not await starboard_service.is_allowed(self.bot.db, guild.id, channel.id):
+            return "転載対象から外されました"
+        problem = self._target_problem(channel, guild)
+        if problem is not None:
+            return problem
+        return self._board_problem(guild.get_channel(latest.board_channel_id), guild)
+
+    async def _find_existing_post(self, board: Any, message: Any) -> Any | None:
+        """転載先に、同じ元メッセージの転載が既にないか探す（再起動時の重複防止）。"""
+        jump_url = str(getattr(message, "jump_url", "") or "")
+        if not jump_url or not isinstance(board, discord.TextChannel):
+            return None
+        bot_id = getattr(self.bot.user, "id", None)
+        try:
+            async for posted in board.history(limit=RECONCILE_HISTORY_LIMIT):
+                if getattr(getattr(posted, "author", None), "id", None) != bot_id:
+                    continue
+                for embed in getattr(posted, "embeds", None) or []:
+                    if str(getattr(embed, "url", "") or "") == jump_url:
+                        return posted
+        except (discord.Forbidden, discord.HTTPException):
+            logger.warning(
+                "スターボードの転載先の履歴を読めないため、重複の確認をしませんでした board=%s",
+                getattr(board, "id", None),
+            )
+            return None
+        return None
 
     # -- Embed ----------------------------------------------------------------
     def _post_embed(
@@ -433,7 +591,7 @@ class Starboard(commands.Cog):
     # -- 権限・安全性の判定 ---------------------------------------------------
     @staticmethod
     def _target_problem(channel: Any, guild: discord.Guild) -> str | None:
-        """転載元にしてよいチャンネルか（公開・非 NSFW・テキスト）。"""
+        """転載元にしてよいチャンネルか（公開・非 NSFW・見られない人がいない）。"""
         if not isinstance(channel, discord.TextChannel):
             return "転載元にはサーバー内のテキストチャンネルを指定してください。"
         if getattr(getattr(channel, "guild", None), "id", None) != guild.id:
@@ -442,6 +600,7 @@ class Starboard(commands.Cog):
             is_text=True,
             nsfw=bool(getattr(channel, "nsfw", False)),
             everyone_can_view=bool(channel.permissions_for(guild.default_role).view_channel),
+            restricted=_has_view_deny(channel),
         )
 
     @staticmethod
@@ -479,6 +638,19 @@ class Starboard(commands.Cog):
             if problem is not None:
                 problems.append((channel_id, problem))
         return problems
+
+    async def _prune_missing_channels(self, guild: discord.Guild) -> list[int]:
+        """削除されたチャンネルの許可を外す（上限の枠を埋めたままにしない）。"""
+        removed: list[int] = []
+        for channel_id in await starboard_service.list_allowed(self.bot.db, guild.id):
+            if guild.get_channel(channel_id) is not None:
+                continue
+            try:
+                if await starboard_service.disallow_channel(self.bot.db, guild.id, channel_id):
+                    removed.append(channel_id)
+            except Exception:
+                logger.exception("スターボードの許可を外せませんでした guild=%s channel=%s", guild.id, channel_id)
+        return removed
 
     # -- 共通 UI --------------------------------------------------------------
     async def _defer(self, ctx: commands.Context) -> None:
@@ -598,6 +770,7 @@ class Starboard(commands.Cog):
     async def _show_status(self, ctx: commands.Context) -> None:
         if ctx.guild is None:
             return
+        await self._prune_missing_channels(ctx.guild)
         config = await starboard_service.get_config(self.bot.db, ctx.guild.id)
         allowed = await starboard_service.list_allowed(self.bot.db, ctx.guild.id)
         entries = await starboard_service.count_entries(self.bot.db, ctx.guild.id)
@@ -833,6 +1006,7 @@ class Starboard(commands.Cog):
         await self._defer(ctx)
         if ctx.guild is None:
             return
+        await self._prune_missing_channels(ctx.guild)
         config = await starboard_service.get_config(self.bot.db, ctx.guild.id)
         allowed = await starboard_service.list_allowed(self.bot.db, ctx.guild.id)
         entries = await starboard_service.list_entries(self.bot.db, ctx.guild.id)

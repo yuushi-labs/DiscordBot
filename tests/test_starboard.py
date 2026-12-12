@@ -296,15 +296,22 @@ def _claim(**overrides):
 
 
 async def test_claim_post_complete_and_release(db) -> None:
-    assert await starboard_service.claim_post(db, GUILD, **_claim()) is True
+    token = await starboard_service.claim_post(db, GUILD, **_claim())
+    assert token
     # 送信中の行がある間は、別の確保はできない（二重投稿を防ぐ）。
-    assert await starboard_service.claim_post(db, GUILD, **_claim()) is False
+    assert await starboard_service.claim_post(db, GUILD, **_claim()) is None
     entry = await starboard_service.get_entry(db, GUILD, 500)
     assert entry is not None
     assert entry.posted is False
     assert (
         await starboard_service.complete_post(
-            db, GUILD, 500, board_message_id=900, board_channel_id=BOARD, star_count=3
+            db,
+            GUILD,
+            500,
+            token=token,
+            board_message_id=900,
+            board_channel_id=BOARD,
+            star_count=3,
         )
         is True
     )
@@ -312,35 +319,60 @@ async def test_claim_post_complete_and_release(db) -> None:
     assert entry is not None and entry.posted is True
     assert entry.board_message_id == 900
     # 記録済みのメッセージは、あとから確保も取り消しもできない。
-    assert await starboard_service.claim_post(db, GUILD, **_claim()) is False
-    assert await starboard_service.release_claim(db, GUILD, 500) is False
+    assert await starboard_service.claim_post(db, GUILD, **_claim()) is None
+    assert await starboard_service.release_claim(db, GUILD, 500, token=token) is False
 
 
 async def test_release_claim_removes_only_unposted_rows(db) -> None:
-    assert await starboard_service.claim_post(db, GUILD, **_claim()) is True
-    assert await starboard_service.release_claim(db, GUILD, 500) is True
+    token = await starboard_service.claim_post(db, GUILD, **_claim())
+    assert token
+    # 持っていないトークンでは取り消せない（古い送信が新しい確保を消さない）。
+    assert await starboard_service.release_claim(db, GUILD, 500, token="other") is False
+    assert await starboard_service.release_claim(db, GUILD, 500, token=token) is True
     assert await starboard_service.get_entry(db, GUILD, 500) is None
 
 
 async def test_stale_claim_is_taken_over(db) -> None:
     now = datetime.now(UTC)
-    assert await starboard_service.claim_post(db, GUILD, **_claim(), now=now) is True
+    first = await starboard_service.claim_post(db, GUILD, **_claim(), now=now)
+    assert first
     # 送信中の行がある間は取り直さない。
-    assert await starboard_service.claim_post(db, GUILD, **_claim(), now=now + timedelta(seconds=5)) is False
+    assert await starboard_service.claim_post(db, GUILD, **_claim(), now=now + timedelta(seconds=5)) is None
     # 猶予を過ぎた「送信中」は落ちた送信とみなして取り直す（永久に転載できない状態を残さない）。
     later = now + timedelta(seconds=starboard_service.CLAIM_STALE_SECONDS + 10)
-    assert await starboard_service.claim_post(db, GUILD, **_claim(star_count=4), now=later) is True
+    second = await starboard_service.claim_post(db, GUILD, **_claim(star_count=4), now=later)
+    assert second and second != first
     entry = await starboard_service.get_entry(db, GUILD, 500)
     assert entry is not None and entry.star_count == 4
+    # 取り直したあと、古い確保では完了・取り消しができない（新しい確保を壊さない）。
+    assert (
+        await starboard_service.complete_post(
+            db, GUILD, 500, token=first, board_message_id=900, board_channel_id=BOARD, star_count=4
+        )
+        is False
+    )
+    assert await starboard_service.release_claim(db, GUILD, 500, token=first) is False
+    assert (
+        await starboard_service.complete_post(
+            db, GUILD, 500, token=second, board_message_id=901, board_channel_id=BOARD, star_count=4
+        )
+        is True
+    )
 
 
 async def test_entries_can_be_listed_and_counted(db) -> None:
-    assert await starboard_service.claim_post(db, GUILD, **_claim(source_message_id=500)) is True
-    assert await starboard_service.claim_post(db, GUILD, **_claim(source_message_id=501)) is True
-    await starboard_service.complete_post(db, GUILD, 500, board_message_id=900, board_channel_id=BOARD, star_count=3)
-    assert await starboard_service.count_entries(db, GUILD) == 2
+    token_500 = await starboard_service.claim_post(db, GUILD, **_claim(source_message_id=500))
+    assert token_500
+    # 送信中の確保は「転載済み」として数えない（管理画面で未送信を公開済みに見せない）。
+    assert await starboard_service.count_entries(db, GUILD) == 0
+    assert await starboard_service.list_entries(db, GUILD) == []
+    await starboard_service.complete_post(
+        db, GUILD, 500, token=token_500, board_message_id=900, board_channel_id=BOARD, star_count=3
+    )
+    assert await starboard_service.claim_post(db, GUILD, **_claim(source_message_id=501))
+    assert await starboard_service.count_entries(db, GUILD) == 1
     entries = await starboard_service.list_entries(db, GUILD)
-    assert {entry.source_message_id for entry in entries} == {500, 501}
+    assert {entry.source_message_id for entry in entries} == {500}
     assert await starboard_service.set_entry_star_count(db, GUILD, 500, 9) is True
     assert (await starboard_service.get_entry(db, GUILD, 500)).star_count == 9
     assert await starboard_service.delete_entry(db, GUILD, 500) is True
@@ -363,17 +395,35 @@ class _FakeTextChannel(discord.TextChannel):
         everyone_can_view: bool = True,
         message: SimpleNamespace | None = None,
         send_error: Exception | None = None,
+        overwrites: dict | None = None,
+        history: list[SimpleNamespace] | None = None,
     ) -> None:
         self.id = channel_id
         self.name = name
         self.guild = guild
         self.nsfw = nsfw
+        self._overwrite_map = overwrites or {}
+        self._category = None
         self._everyone_can_view = everyone_can_view
         self._message = message
         self._send_error = send_error
+        self._history = history or []
         self.sent: list[dict] = []
         self.deleted: list[int] = []
         self._next_id = 9000
+
+    @property
+    def category(self):
+        return self._category
+
+    @property
+    def overwrites(self) -> dict:
+        """テスト用に、上書きの有無だけを差し替えられるようにする。"""
+        return self._overwrite_map
+
+    async def history(self, limit: int = 100):  # noqa: ANN201 - discord のシグネチャに合わせる
+        for posted in self._history[:limit]:
+            yield posted
 
     def permissions_for(self, member) -> SimpleNamespace:  # noqa: ANN001 - discord のシグネチャに合わせる
         if getattr(member, "id", None) == getattr(self.guild, "id", None):
@@ -406,17 +456,29 @@ class _FakeTextChannel(discord.TextChannel):
 
 
 class _FakeReaction:
-    def __init__(self, emoji: str, users: list[SimpleNamespace]) -> None:
+    """通常リアクションとスーパーリアクションを分けて返す最小限のリアクション。"""
+
+    def __init__(
+        self,
+        emoji: str,
+        users: list[SimpleNamespace],
+        *,
+        burst_users: list[SimpleNamespace] | None = None,
+    ) -> None:
         self.emoji = emoji
         self._users = users
+        self._burst_users = burst_users or []
 
     @property
     def count(self) -> int:
-        return len(self._users)
+        return len(self._users) + len(self._burst_users)
 
-    def users(self, limit: int | None = None):  # noqa: ANN201 - discord のシグネチャに合わせる
+    def users(self, limit: int | None = None, type: object | None = None):  # noqa: ANN201,A002
+        burst = getattr(discord, "ReactionType", None)
+        source = self._burst_users if burst is not None and type is burst.burst else self._users
+
         async def generator():
-            for user in self._users[: limit or len(self._users)]:
+            for user in source[: limit or len(source)]:
                 yield user
 
         return generator()
@@ -479,7 +541,7 @@ def _payload(
     user_id: int = 7,
     message_id: int = 500,
     channel_id: int = CHANNEL,
-    emoji: str = "⭐",
+    emoji: object = "⭐",
     guild_id: int | None = GUILD,
 ) -> SimpleNamespace:
     return SimpleNamespace(
@@ -671,17 +733,14 @@ async def test_stale_sending_row_does_not_block_a_later_post(bot, db) -> None:
     cog = bot.get_cog("Starboard")
     await _configured(db, threshold=1)
     stale = datetime.now(UTC) - timedelta(seconds=starboard_service.CLAIM_STALE_SECONDS + 5)
-    assert (
-        await starboard_service.claim_post(
-            db,
-            GUILD,
-            source_message_id=500,
-            source_channel_id=CHANNEL,
-            author_id=AUTHOR,
-            star_count=1,
-            now=stale,
-        )
-        is True
+    assert await starboard_service.claim_post(
+        db,
+        GUILD,
+        source_message_id=500,
+        source_channel_id=CHANNEL,
+        author_id=AUTHOR,
+        star_count=1,
+        now=stale,
     )
     message = _fake_message()
     channel = _FakeTextChannel(CHANNEL, guild=SimpleNamespace(id=GUILD), message=message)
@@ -704,6 +763,7 @@ async def test_stars_from_before_the_start_are_reconciled_from_the_message(bot, 
                 SimpleNamespace(id=AUTHOR, bot=False),
                 SimpleNamespace(id=BOT_ID, bot=True),
                 SimpleNamespace(id=7, bot=False),
+                SimpleNamespace(id=8, bot=False),
             ],
         )
     ]
@@ -788,3 +848,178 @@ def test_starboard_cog_always_sends_with_allowed_mentions_none() -> None:
         assert mentions is not None, f"allowed_mentions がない送信: 行 {call.lineno}"
         assert isinstance(mentions, ast.Call), f"allowed_mentions が呼び出しでない: 行 {call.lineno}"
         assert _name_of(mentions.func) == "discord.AllowedMentions.none", f"行 {call.lineno}"
+
+
+# --------------------------------------------------------------------------- #
+# 追加の回帰テスト（Qodo レビューの指摘）
+# --------------------------------------------------------------------------- #
+def test_partial_emoji_objects_match_the_configured_emoji() -> None:
+    """raw イベントの絵文字は `PartialEmoji` で届く（文字列ではない）。"""
+    unicode_emoji = discord.PartialEmoji(name="⭐")
+    custom_emoji = discord.PartialEmoji(name="star", id=123456789012345678)
+    assert starboard_service.matches_emoji("⭐", unicode_emoji)
+    assert starboard_service.matches_emoji("star:123456789012345678", custom_emoji)
+    assert starboard_service.emoji_key(custom_emoji) == "star:123456789012345678"
+    assert not starboard_service.matches_emoji("🔥", unicode_emoji)
+
+
+async def test_reaction_event_with_partial_emoji_posts(bot, db) -> None:
+    cog = bot.get_cog("Starboard")
+    await _configured(db, threshold=1)
+    message = _fake_message(reactions=[_FakeReaction("⭐", [SimpleNamespace(id=7, bot=False)])])
+    channel = _FakeTextChannel(CHANNEL, guild=SimpleNamespace(id=GUILD), message=message)
+    board = _FakeTextChannel(BOARD, guild=SimpleNamespace(id=GUILD), name="starboard")
+    guild = _fake_guild(channel=channel, board=board, members={7: SimpleNamespace(id=7, bot=False)})
+    with _patched_bot(cog, guild):
+        await cog.on_raw_reaction_add(_payload(emoji=discord.PartialEmoji(name="⭐")))
+    assert len(board.sent) == 1
+
+
+async def test_channel_with_explicit_view_deny_is_rejected(bot, db) -> None:
+    """`@everyone` が見られても、ロール単位で見られない人がいるチャンネルは転載しない。"""
+    cog = bot.get_cog("Starboard")
+    await _configured(db, threshold=1)
+    message = _fake_message()
+    denied = SimpleNamespace(view_channel=False)
+    channel = _FakeTextChannel(
+        CHANNEL,
+        guild=SimpleNamespace(id=GUILD),
+        message=message,
+        overwrites={"role-777": denied},
+    )
+    board = _FakeTextChannel(BOARD, guild=SimpleNamespace(id=GUILD), name="starboard")
+    guild = _fake_guild(channel=channel, board=board, members={7: SimpleNamespace(id=7, bot=False)})
+    with _patched_bot(cog, guild):
+        await cog.on_raw_reaction_add(_payload())
+    assert board.sent == []
+    assert await starboard_service.count_stars(db, GUILD, 500, "⭐") == 0
+
+
+async def test_publish_is_cancelled_when_the_rules_change_during_the_claim(bot, db, monkeypatch) -> None:
+    """確保のあとでしきい値が変わったら、古い数で転載しない。"""
+    cog = bot.get_cog("Starboard")
+    await _configured(db, threshold=1)
+    message = _fake_message(reactions=[_FakeReaction("⭐", [SimpleNamespace(id=7, bot=False)])])
+    channel = _FakeTextChannel(CHANNEL, guild=SimpleNamespace(id=GUILD), message=message)
+    board = _FakeTextChannel(BOARD, guild=SimpleNamespace(id=GUILD), name="starboard")
+    guild = _fake_guild(channel=channel, board=board, members={7: SimpleNamespace(id=7, bot=False)})
+    original = starboard_service.claim_post
+
+    async def claim_then_raise_threshold(*args, **kwargs):
+        token = await original(*args, **kwargs)
+        await starboard_service.save_config(db, GUILD, threshold=5, updated_by=7)
+        return token
+
+    monkeypatch.setattr(starboard_service, "claim_post", claim_then_raise_threshold)
+    with _patched_bot(cog, guild):
+        await cog.on_raw_reaction_add(_payload())
+    assert board.sent == []
+    # 見送った確保は残さない（次のリアクションで正しいしきい値で判定できる）。
+    assert await starboard_service.get_entry(db, GUILD, 500) is None
+
+
+async def test_publish_is_cancelled_when_the_channel_becomes_private_during_the_claim(bot, db, monkeypatch) -> None:
+    """確保のあと（DB を待つ間）に非公開化されたら送らない。"""
+    cog = bot.get_cog("Starboard")
+    await _configured(db, threshold=1)
+    message = _fake_message(reactions=[_FakeReaction("⭐", [SimpleNamespace(id=7, bot=False)])])
+    channel = _FakeTextChannel(CHANNEL, guild=SimpleNamespace(id=GUILD), message=message)
+    board = _FakeTextChannel(BOARD, guild=SimpleNamespace(id=GUILD), name="starboard")
+    guild = _fake_guild(channel=channel, board=board, members={7: SimpleNamespace(id=7, bot=False)})
+    original = starboard_service.claim_post
+
+    async def claim_then_go_private(*args, **kwargs):
+        token = await original(*args, **kwargs)
+        channel._everyone_can_view = False
+        return token
+
+    monkeypatch.setattr(starboard_service, "claim_post", claim_then_go_private)
+    with _patched_bot(cog, guild):
+        await cog.on_raw_reaction_add(_payload())
+    assert board.sent == []
+    assert await starboard_service.get_entry(db, GUILD, 500) is None
+
+
+async def test_bulk_delete_clears_stars(bot, db) -> None:
+    cog = bot.get_cog("Starboard")
+    await _configured(db, threshold=3)
+    await starboard_service.add_star(db, GUILD, 500, 7, "⭐")
+    await starboard_service.add_star(db, GUILD, 501, 8, "⭐")
+    await cog.on_raw_bulk_message_delete(SimpleNamespace(guild_id=GUILD, message_ids=[500, 501]))
+    assert await starboard_service.count_stars(db, GUILD, 500, "⭐") == 0
+    assert await starboard_service.count_stars(db, GUILD, 501, "⭐") == 0
+
+
+async def test_stale_votes_are_pruned_before_posting(bot, db) -> None:
+    """記録に残った票でも、いまリアクションが無ければ転載しない（数え直して置き換える）。"""
+    cog = bot.get_cog("Starboard")
+    await _configured(db, threshold=2)
+    for user_id in (7, 8, 9):
+        await starboard_service.add_star(db, GUILD, 500, user_id, "⭐")
+    # 実際のリアクションは 1 人（8）だけ（停止中に 7・9 が外した）。
+    message = _fake_message(reactions=[_FakeReaction("⭐", [SimpleNamespace(id=8, bot=False)])])
+    channel = _FakeTextChannel(CHANNEL, guild=SimpleNamespace(id=GUILD), message=message)
+    board = _FakeTextChannel(BOARD, guild=SimpleNamespace(id=GUILD), name="starboard")
+    guild = _fake_guild(channel=channel, board=board, members={8: SimpleNamespace(id=8, bot=False)})
+    with _patched_bot(cog, guild):
+        await cog.on_raw_reaction_add(_payload(user_id=8))
+    assert board.sent == []
+    assert await starboard_service.count_stars(db, GUILD, 500, "⭐") == 1
+
+
+async def test_super_reactions_are_counted(bot, db) -> None:
+    """通常リアクションとスーパーリアクションは同じ 1 票として数える。"""
+    cog = bot.get_cog("Starboard")
+    await _configured(db, threshold=2)
+    reaction = _FakeReaction(
+        "⭐",
+        [SimpleNamespace(id=7, bot=False)],
+        burst_users=[SimpleNamespace(id=8, bot=False)],
+    )
+    message = _fake_message(reactions=[reaction])
+    channel = _FakeTextChannel(CHANNEL, guild=SimpleNamespace(id=GUILD), message=message)
+    board = _FakeTextChannel(BOARD, guild=SimpleNamespace(id=GUILD), name="starboard")
+    guild = _fake_guild(channel=channel, board=board, members={7: SimpleNamespace(id=7, bot=False)})
+    with _patched_bot(cog, guild):
+        await cog.on_raw_reaction_add(_payload(user_id=7))
+    assert len(board.sent) == 1
+    assert await starboard_service.count_stars(db, GUILD, 500, "⭐") == 2
+
+
+async def test_recovery_adopts_an_existing_board_post(bot, db) -> None:
+    """送信のあと記録の前に落ちた場合、転載先の既存の投稿を引き継いで二重にしない。"""
+    cog = bot.get_cog("Starboard")
+    await _configured(db, threshold=1)
+    message = _fake_message(reactions=[_FakeReaction("⭐", [SimpleNamespace(id=7, bot=False)])])
+    channel = _FakeTextChannel(CHANNEL, guild=SimpleNamespace(id=GUILD), message=message)
+    existing = SimpleNamespace(
+        id=700,
+        author=SimpleNamespace(id=BOT_ID),
+        embeds=[SimpleNamespace(url=message.jump_url)],
+    )
+    board = _FakeTextChannel(BOARD, guild=SimpleNamespace(id=GUILD), name="starboard", history=[existing])
+    guild = _fake_guild(channel=channel, board=board, members={7: SimpleNamespace(id=7, bot=False)})
+    stale = datetime.now(UTC) - timedelta(seconds=starboard_service.CLAIM_STALE_SECONDS + 5)
+    assert await starboard_service.claim_post(
+        db,
+        GUILD,
+        source_message_id=500,
+        source_channel_id=CHANNEL,
+        author_id=AUTHOR,
+        star_count=1,
+        now=stale,
+    )
+    with _patched_bot(cog, guild):
+        await cog.on_raw_reaction_add(_payload())
+    assert board.sent == []
+    entry = await starboard_service.get_entry(db, GUILD, 500)
+    assert entry is not None and entry.posted is True
+    assert entry.board_message_id == 700
+
+
+async def test_deleting_a_channel_releases_its_allowance(bot, db) -> None:
+    cog = bot.get_cog("Starboard")
+    await _configured(db, threshold=1)
+    await starboard_service.allow_channel(db, GUILD, OTHER_CHANNEL, actor_id=7)
+    await cog.on_guild_channel_delete(SimpleNamespace(id=OTHER_CHANNEL, guild=SimpleNamespace(id=GUILD)))
+    assert await starboard_service.is_allowed(db, GUILD, OTHER_CHANNEL) is False

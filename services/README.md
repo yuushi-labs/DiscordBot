@@ -32,7 +32,7 @@
 
 | ファイルパス | 機能概要 | 主に扱うテーブル | 利用元（Cog / Web） | 備考 |
 | --- | --- | --- | --- | --- |
-| `services/database.py` | SQLite 接続・PRAGMA・マイグレーション・トランザクション・`VACUUM INTO` バックアップ | 全テーブル / `schema_version` | 全 Cog / Web | 接続の唯一の入口（スキーマ v15） |
+| `services/database.py` | SQLite 接続・PRAGMA・マイグレーション・トランザクション・`VACUUM INTO` バックアップ | 全テーブル / `schema_version` | 全 Cog / Web | 接続の唯一の入口（スキーマ v16） |
 | `services/update.py` | 自己更新（`git pull --ff-only` の実行と結果分類、`requirements*.txt` 変更時の `pip install`、`.env.example` に増えた項目の `.env` への自動追記） | なし | `cogs/owner.py`（`/update`）・`main.py`（起動時の `sync_env_at_startup()`） | Discord 非依存。失敗理由を日本語に分類し、成功時だけ再起動する。`.env` は既存の値を変えず、差分が無ければ書き換えない |
 | `services/bot_bridge.py` | Bot → Web の読み取り専用スナップショット（ギルド名・チャンネル・ロール・レイテンシ・稼働時間）。`discord` 非依存 | なし（メモリ） | `main.py` / `web/` | 同一プロセスで動く Web が Bot のライブ状態を参照するためのブリッジ |
 | `services/command_stats.py` | コマンド実行の日別集計（成功 / 失敗） | `command_stats` | `main.py` / `web/` | 統計画面の「よく使うコマンド」の元データ |
@@ -73,7 +73,7 @@
 | `services/tools.py` | サイコロ・候補選択・コイントス・Embed 内容の検証 — 純粋関数 | なし | `cogs/tools.py` / Web | Discord 非依存 |
 | `services/info.py` | DB 応答時間・処罰件数の集計・稼働時間の表示 | `punishments`（読取） | `cogs/info.py` / Web | `/ping` `/userinfo` 用 |
 
-## テーブル対応（スキーマ v15・35 テーブル）
+## テーブル対応（スキーマ v16・39 テーブル）
 
 | テーブル | 所有サービス | 用途 |
 | --- | --- | --- |
@@ -94,7 +94,7 @@
 | `starboard_config` | `services/starboard.py` | ギルドごとのスターボード設定（ON/OFF・転載先チャンネル・絵文字・しきい値・最終変更者） |
 | `starboard_channels` | `services/starboard.py` | 転載対象として明示許可されたチャンネル（ギルド＋チャンネルが主キー。許可した人・時刻） |
 | `starboard_stars` | `services/starboard.py` | 誰がどのメッセージに付けたスターか（ギルド＋メッセージ＋ユーザー＋絵文字が主キー。1 人 1 票） |
-| `starboard_entries` | `services/starboard.py` | 1 メッセージの転載記録（ギルド＋メッセージが主キー。転載先と転載メッセージ ID・スター数。`board_message_id` が NULL の間は送信中） |
+| `starboard_entries` | `services/starboard.py` | 1 メッセージの転載記録（ギルド＋メッセージが主キー。転載先と転載メッセージ ID・スター数・所有トークン `claim_token`。`board_message_id` が NULL の間は送信中） |
 | `punishments` | `services/moderation.py` | 警告・処罰履歴（`message_id` で確認メッセージと紐づけ） |
 | `detections` | `services/detections.py` | 荒らし検知ログ・誤検知解除（`released_at` / `released_by`） |
 | `setup_sessions` | `services/setup_sessions.py` | `/setup` ウィザードの進行状態 |
@@ -136,7 +136,7 @@
 | `await close()` | 接続を閉じる |
 | `conn` | `aiosqlite.Connection`（未接続なら例外） |
 | `connected` | 接続済みかどうか |
-| `await schema_version()` | 現在のスキーマバージョン（v15） |
+| `await schema_version()` | 現在のスキーマバージョン（v16） |
 | `await pragma(name)` | PRAGMA の値を文字列で取得 |
 | `await backup_to(path)` | WAL 中の DB を 1 ファイルへ複製 |
 | `transaction()` | 接続単位で排他した書き込みトランザクション。`async with db.transaction() as conn:` で `BEGIN IMMEDIATE` 〜 `commit()` / `rollback()` を 1 本のロックで直列化する（内部で `commit()` するサービス関数の書き込みは巻き戻せない点に注意） |
@@ -248,11 +248,12 @@
 | `save_config(db, guild_id, *, updated_by, **fields)` | 部分更新（upsert）。未知キー・範囲外・真偽値でない `enabled`・転載先なしの ON は `ValueError`。転載先に指定したチャンネルは同じトランザクションで許可から外す。戻り値は（新設定, `{キー: {old, new}}`） | → `tuple[StarboardConfig, dict]` |
 | `touch_config(db, guild_id, *, updated_by)` | 許可・解除などの管理操作で `updated_by` / `updated_at` を更新（行が無ければ OFF で作る） | → `None` |
 | `list_allowed` / `is_allowed` / `allow_channel` / `disallow_channel` | 転載対象の一覧・判定・許可（転載先自身と上限 `MAX_ALLOWED_CHANNELS` は拒否）・解除 | → `list[int]` / `bool` |
-| `add_star` / `add_stars` / `remove_star` / `count_stars` / `clear_stars` | スターの記録（同じ人の付け直しは増えない）・まとめて記録（照合時の拾い直し）・取り消し・集計・一括削除（絵文字単位も可） | → `bool` / `None` / `int` |
+| `add_star` / `add_stars` / `remove_star` / `count_stars` / `clear_stars` / `clear_stars_many` | スターの記録（同じ人の付け直しは増えない）・まとめて記録・取り消し・集計・一括削除（絵文字単位・複数メッセージも可） | → `bool` / `None` / `int` |
+| `replace_stars(db, guild_id, source_message_id, user_ids, emoji)` | Discord のリアクションから数え直した結果で、そのメッセージのスター記録を置き換える（停止中に外された票を消す） | → `int`（置き換え後の件数） |
 | `get_entry` / `list_entries` / `count_entries` / `delete_entry` | 転載記録の取得・一覧（新しい順）・件数・削除 | → `StarboardEntry \| None` / `list[StarboardEntry]` / `int` / `bool` |
-| `claim_post(db, guild_id, *, source_message_id, source_channel_id, author_id, star_count, now)` | 送信前の確保。未登録なら「送信中」の行を作る。猶予（`CLAIM_STALE_SECONDS`＝300 秒）を過ぎた送信中は取り直す | → `bool` |
-| `complete_post(db, guild_id, source_message_id, *, board_message_id, board_channel_id, star_count)` | 送信できた転載 ID の記録（`board_message_id IS NULL` のときだけ） | → `bool` |
-| `release_claim(db, guild_id, source_message_id)` / `set_entry_star_count(...)` | 失敗した確保の取り消し（送信済みの行は消さない）/ 転載済みのスター数の更新 | → `bool` |
+| `claim_post(db, guild_id, *, source_message_id, source_channel_id, author_id, star_count, now)` | 送信前の確保。未登録なら「送信中」の行を作り、**所有トークン**を返す。猶予（`CLAIM_STALE_SECONDS`＝300 秒）を過ぎた送信中は新しいトークンで取り直す | → `str \| None` |
+| `complete_post(db, guild_id, source_message_id, *, token, board_message_id, board_channel_id, star_count)` / `release_claim(db, guild_id, source_message_id, *, token)` | 送信できた転載 ID の記録・失敗した確保の取り消し（どちらも所有トークンが一致したときだけ。古い送信が新しい確保を壊さない） | → `bool` |
+| `set_entry_star_count(...)` | 転載済みのスター数の更新（転載の有無は変えない） | → `bool` |
 
 - 公開定数: `DEFAULT_EMOJI="⭐"` / `DEFAULT_THRESHOLD=3` / `MIN_THRESHOLD=1` / `MAX_THRESHOLD=25` / `MAX_ALLOWED_CHANNELS=50` / `MAX_CONTENT_LENGTH=1500` / `MAX_IMAGES=4` / `CLAIM_STALE_SECONDS=300`。
 - `discord` を import しない。エスケープ（`escape_mentions` / `escape_markdown`）と Embed の組み立ては Cog 側で行う。

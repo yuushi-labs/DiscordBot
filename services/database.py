@@ -557,6 +557,8 @@ ALTER TABLE sticky_messages ADD COLUMN pending_content TEXT;
 # - 誰が星を付けたかを `starboard_stars` に 1 行ずつ残す（自己スター・Bot は記録しない）。
 # - 転載は 1 メッセージにつき 1 件。`board_message_id` が NULL の間は「送信中」で、
 #   送信できたら条件付き UPDATE で ID を記録する（二重投稿を防ぐ）。
+# - `claim_token` は送信を確保した 1 本だけが記録・取り消しできるようにする所有トークン
+#   （古い送信が、取り直した新しい確保を消さない）。
 SCHEMA_V16 = """
 CREATE TABLE IF NOT EXISTS starboard_config (
     guild_id         INTEGER PRIMARY KEY,
@@ -597,6 +599,7 @@ CREATE TABLE IF NOT EXISTS starboard_entries (
     board_message_id  INTEGER,
     author_id         INTEGER NOT NULL,
     star_count        INTEGER NOT NULL DEFAULT 0,
+    claim_token       TEXT,
     created_at        TEXT    NOT NULL,
     updated_at        TEXT    NOT NULL,
     PRIMARY KEY (guild_id, source_message_id)
