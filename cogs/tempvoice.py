@@ -14,7 +14,14 @@
   500 チャンネル上限を、作成の直前にまとめて判定する（`services.tempvoice.creation_problem`）。
 - **空室の自動削除**: チャンネル単位のロックを取り、削除の直前にメンバー数を取り直して
   0 人を確認し、DB の行を消せた 1 回だけがチャンネルを消す（二重削除しない）。
+  入室の記録も同じロックの中で行い、削除と入室が混ざらないようにする（削除が先なら
+  入室を記録しない・入室が先なら削除は人数の再確認で見送られる）。
   ハブ VC 自体は絶対に消さない。
+- **存在の確認**: チャンネルを取り直して 404（NotFound）だったときだけ「もう無い」と決める。
+  403（権限不足）や一時的な HTTP 障害では実在するかもしれないので、記録を消さずに残す。
+- **作成の取り消し**: 作った直後に失敗したときは、Discord 側の削除が成功した
+  （または NotFound だった）ことを確かめてから DB 行を消す。消せなかったときは
+  掃除で拾えるように記録を残し、記録の無い孤児を作らない。
 - **再起動後の孤児掃除**: `on_ready` で DB 上の部屋を点検し、存在しないチャンネルの記録を
   消し、0 人の部屋を削除する（設定で OFF にできる）。部屋主が不在なら残留メンバーへ譲る。
 - **権限**: Bot の `チャンネルを管理` / `メンバーを移動` を確認して案内する。部屋主が
@@ -24,6 +31,7 @@
 from __future__ import annotations
 
 import asyncio
+import enum
 import logging
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
@@ -59,6 +67,16 @@ MODAL_LIMIT = "tempvoice:modal:limit"
 MODAL_LIMIT_INPUT = "tempvoice:modal:limit_value"
 MODAL_RENAME = "tempvoice:modal:rename"
 MODAL_RENAME_INPUT = "tempvoice:modal:name_value"
+
+
+class ChannelLookup(enum.Enum):
+    """チャンネルを取得した結果（「もう無い」と決めつけてよい範囲を分ける）。"""
+
+    FOUND = "found"
+    #: Discord が 404 を返した（もう無いと確認できた）。
+    MISSING = "missing"
+    #: 403・一時的な HTTP 障害で、存在するか確かめられなかった（記録は消さない）。
+    UNKNOWN = "unknown"
 
 
 def owner_label(guild: discord.Guild | None, owner_id: int) -> str:
@@ -701,6 +719,10 @@ class TempVoice(commands.Cog):
         if not arrivals:
             self._arrivals.pop(int(channel_id), None)
 
+    def forget_all_arrivals(self, channel_id: int) -> None:
+        """部屋が消えたとき、その部屋の入室の記録をまとめて捨てる（記録だけ残さない）。"""
+        self._arrivals.pop(int(channel_id), None)
+
     async def member_or_none(self, guild: discord.Guild, user_id: int | None) -> discord.Member | None:
         """その人のメンバーを返す（キャッシュに無ければ取り直す・見つからなければ `None`）。"""
         if user_id is None:
@@ -738,9 +760,8 @@ class TempVoice(commands.Cog):
             after_channel is not None
             and after_channel.id != hub_id
             and getattr(before_channel, "id", None) != after_channel.id
-            and await tempvoice_service.get_room(self.bot.db, int(after_channel.id)) is not None
         ):
-            self.note_arrival(int(after_channel.id), member)
+            await self.handle_room_join(member, after_channel)
         # 部屋からの退出（空になったら片付ける・部屋主を譲る）。
         if before_channel is not None and before_channel.id != hub_id:
             if getattr(after_channel, "id", None) != before_channel.id:
@@ -749,6 +770,28 @@ class TempVoice(commands.Cog):
         # ハブ VC への入室（部屋を作る）。
         if settings.enabled and after_channel is not None and hub_id is not None and after_channel.id == hub_id:
             await self.handle_hub_join(member, settings)
+
+    async def handle_room_join(self, member: discord.Member, channel: Any) -> bool:
+        """部屋への入室を、部屋のロックの中で記録する（空室の削除と競合させない）。
+
+        入室と削除は同じ部屋のロックを取るため、必ずどちらかが先に終わる。
+
+        - 入室が先: その人がいま部屋にいる状態で記録されるので、削除側が直前に
+          取り直す人数で見つけ、部屋は消されない。
+        - 削除が先: 入室は削除の完了を待ち、記録が無ければ何もしない（消えた部屋に
+          対して「入室した」という記録だけを残さない）。この場合その人は Discord 側で
+          部屋から外れるため、Bot が部屋を消したままにする状態にはならない。
+
+        入室を記録できたら `True`。
+        """
+        channel_id = int(channel.id)
+        async with self._room_lock(channel_id):
+            room = await tempvoice_service.get_room(self.bot.db, channel_id)
+            if room is None:
+                self.forget_all_arrivals(channel_id)
+                return False
+            self.note_arrival(channel_id, member)
+            return True
 
     async def handle_hub_join(
         self, member: discord.Member, settings: tempvoice_service.TempVoiceSettings | None = None
@@ -772,16 +815,29 @@ class TempVoice(commands.Cog):
         async with self._user_lock(guild.id, member.id):
             existing = await tempvoice_service.get_room_by_owner(self.bot.db, guild.id, member.id)
             if existing is not None:
-                channel = guild.get_channel(existing.channel_id)
-                if isinstance(channel, discord.VoiceChannel):
+                state, channel = await self.lookup_voice_channel(guild, existing.channel_id)
+                if state is ChannelLookup.FOUND:
                     await self.move_to_room(member, channel, existing)
                     return
-                # チャンネルが消えている記録は捨てて、作り直す。
-                await tempvoice_service.remove_room(self.bot.db, existing.channel_id)
-                await self.delete_panel(guild, existing)
-            category = guild.get_channel(settings.category_id) if settings.category_id else None
-            if settings.category_id is not None and not isinstance(category, discord.CategoryChannel):
-                category = None
+                if state is ChannelLookup.MISSING:
+                    # チャンネルが消えている記録は捨てて、作り直す。
+                    await tempvoice_service.remove_room(self.bot.db, existing.channel_id)
+                    self.forget_all_arrivals(existing.channel_id)
+                    await self.delete_panel(guild, existing)
+                else:
+                    # 実在するかもしれない記録は消さない。確かめられないまま 2 つ目の部屋を作ると
+                    # 1 人 1 部屋を壊すので、この入室は見送る（次の入室でやり直せる）。
+                    logger.warning(
+                        "既存の部屋の状態を確認できないため作成しません guild=%s channel=%s",
+                        guild.id,
+                        existing.channel_id,
+                    )
+                    await self.notify_member(
+                        member,
+                        "部屋を確認できませんでした",
+                        "いまの部屋の状態を Discord から確認できませんでした。少し待ってから入り直してください。",
+                    )
+                    return
             async with self._guild_lock(guild.id):
                 # 上限の判定から記録までをギルド単位で直列化する（残り 1 室の同時入室で超えない）。
                 # 停止・削除と競合したときのために、ロックの中で設定を読み直す。
@@ -789,6 +845,29 @@ class TempVoice(commands.Cog):
                 if not live_settings.enabled or not live_settings.configured:
                     return
                 settings = live_settings
+                # カテゴリも、読み直したあとの設定で取り直す（別のカテゴリに変わっていても追従する）。
+                category = self.resolve_category(guild, settings)
+                if settings.category_id is not None and category is None:
+                    # 設定されたカテゴリが消えている。未分類のチャンネルとして作らずに中断する
+                    # （あとで気づきにくい場所に部屋を作らない）。
+                    logger.warning(
+                        "部屋を作るカテゴリが見つからないため作成しません guild=%s category=%s",
+                        guild.id,
+                        settings.category_id,
+                    )
+                    await self.notify_member(
+                        member,
+                        "部屋を作れません",
+                        "部屋を作るカテゴリが見つかりません（削除された可能性があります）。"
+                        "サーバーの管理者に `/tempvoice setup` で設定し直してもらってください。",
+                    )
+                    await self.record(
+                        guild,
+                        "tempvoice_denied",
+                        actor=member,
+                        detail={"reason": "category_missing", "category_id": settings.category_id},
+                    )
+                    return
                 problem = tempvoice_service.creation_problem(
                     owned_rooms=await tempvoice_service.count_owned(self.bot.db, guild.id, member.id),
                     guild_rooms=await tempvoice_service.count_rooms(self.bot.db, guild.id),
@@ -842,20 +921,32 @@ class TempVoice(commands.Cog):
                     )
                 except ValueError:
                     # 同時に入室した別のイベントが先に部屋を作った（一意索引）。作ったばかりの部屋は消す。
-                    await self.delete_channel(channel, reason="自動ボイスチャンネル: 二重作成の取り消し")
+                    await self.discard_channel(guild, channel, reason="自動ボイスチャンネル: 二重作成の取り消し")
                     return
                 except Exception:  # noqa: BLE001 - DB の失敗で、記録の無い部屋を残さない
                     logger.exception("部屋を記録できませんでした guild=%s channel=%s", guild.id, channel.id)
                     # 記録できなかったことを確かめてから、作ったばかりの部屋を片付ける。
                     if await tempvoice_service.get_room(self.bot.db, channel.id) is None:
-                        await self.delete_channel(channel, reason="自動ボイスチャンネル: 記録できなかったため取り消し")
+                        await self.discard_channel(
+                            guild, channel, reason="自動ボイスチャンネル: 記録できなかったため取り消し"
+                        )
                     return
             await self.post_panel(guild, room, settings)
             if not await self.move_to_room(member, channel, room):
                 # ハブから別の場所へ移っていた・移動できなかったときは、空の部屋を残さない。
-                if await tempvoice_service.remove_room(self.bot.db, room.channel_id):
-                    await self.delete_channel(channel, reason="自動ボイスチャンネル: 移動できなかったため取り消し")
-                    await self.delete_panel(guild, room)
+                # Discord 側の削除が成功した（またはすでに無い）ことを確かめてから記録を消す
+                # （消せなかったときに記録だけ失うと、起動時の掃除でも見つけられない孤児になる）。
+                if not await self.delete_channel(channel, reason="自動ボイスチャンネル: 移動できなかったため取り消し"):
+                    logger.warning(
+                        "移動できなかった部屋を削除できませんでした（記録を残して次の掃除で再試行します）"
+                        " guild=%s channel=%s",
+                        guild.id,
+                        channel.id,
+                    )
+                    return
+                await tempvoice_service.remove_room(self.bot.db, room.channel_id)
+                self.forget_all_arrivals(room.channel_id)
+                await self.delete_panel(guild, room)
                 return
             await self.record(
                 guild,
@@ -864,14 +955,16 @@ class TempVoice(commands.Cog):
                 detail={"channel_id": channel.id, "name": channel.name},
             )
 
-    def room_category(self, guild: discord.Guild, settings: tempvoice_service.TempVoiceSettings) -> Any:
-        """部屋を作るカテゴリ（設定が無い・消えているときはハブ VC のカテゴリ）。"""
-        configured = guild.get_channel(settings.category_id) if settings.category_id else None
-        if isinstance(configured, discord.CategoryChannel):
-            return configured
-        hub = guild.get_channel(settings.hub_channel_id) if settings.hub_channel_id else None
-        hub_category = getattr(hub, "category", None)
-        return hub_category if isinstance(hub_category, discord.CategoryChannel) else None
+    def resolve_category(self, guild: discord.Guild, settings: tempvoice_service.TempVoiceSettings) -> Any:
+        """設定された部屋用カテゴリを解決する（設定が無ければ `None`・消えていても `None`）。
+
+        `None` は「未分類でよい」と「設定されたカテゴリが見つからない」の両方を意味するため、
+        呼び出し側は `settings.category_id` と組み合わせて判定する。
+        """
+        if not settings.category_id:
+            return None
+        channel = guild.get_channel(settings.category_id)
+        return channel if isinstance(channel, discord.CategoryChannel) else None
 
     async def move_to_room(
         self, member: discord.Member, channel: discord.VoiceChannel, room: tempvoice_service.TempRoom
@@ -915,9 +1008,13 @@ class TempVoice(commands.Cog):
             return  # ハブ VC や、自動で作った部屋ではない
         guild = member.guild
         async with self._room_lock(room.channel_id):
-            live = await self.fresh_voice_channel(guild, room.channel_id)
-            if live is None:
+            state, live = await self.lookup_voice_channel(guild, room.channel_id)
+            if state is ChannelLookup.UNKNOWN:
+                # 権限不足・一時的な障害では「もう無い」と決めつけない（記録を残して次の掃除で確かめる）。
+                return
+            if state is ChannelLookup.MISSING:
                 await tempvoice_service.remove_room(self.bot.db, room.channel_id)
+                self.forget_all_arrivals(room.channel_id)
                 await self.delete_panel(guild, room)
                 return
             members = self.human_members(live)
@@ -948,16 +1045,23 @@ class TempVoice(commands.Cog):
         チャンネルを消せてから記録を消す（消せなかったときに、記録だけ失って
         誰も掃除できない部屋を残さない）。呼び出し側は部屋のロックを持っている前提。
         """
-        live = await self.fresh_voice_channel(guild, room.channel_id)
-        if live is None:
+        state, live = await self.lookup_voice_channel(guild, room.channel_id)
+        if state is ChannelLookup.UNKNOWN:
+            return False  # 実在するか確かめられない。記録を残して次の掃除に回す
+        if state is ChannelLookup.MISSING:
             await tempvoice_service.remove_room(self.bot.db, room.channel_id)
+            self.forget_all_arrivals(room.channel_id)
             await self.delete_panel(guild, room)
             return True
         if self.human_members(live):
             return False  # 直前に誰かが入った（消さない）
+        # ここまで部屋のロックを持っているので、入室の記録（同じロックを取る）は割り込めない。
+        # 人数は gateway のキャッシュ（イベントの発火前に更新される）から見るので、ここより前に
+        # 入った人は確実に見つかる。これより後に入る人は、Discord が部屋を消すのと同時になる。
         if not await self.delete_channel(live, reason=reason):
             return False  # 権限不足・一時的な失敗。記録は残して次の掃除で再試行する
         await tempvoice_service.remove_room(self.bot.db, room.channel_id)
+        self.forget_all_arrivals(room.channel_id)
         await self.delete_panel(guild, room)
         await self.record(
             guild, "tempvoice_delete", actor=actor, detail={"channel_id": room.channel_id, "reason": reason}
@@ -1777,9 +1881,19 @@ class TempVoice(commands.Cog):
             for room in await tempvoice_service.list_rooms(self.bot.db, guild.id):
                 try:
                     async with self._room_lock(room.channel_id):
-                        live = await self.fresh_voice_channel(guild, room.channel_id)
-                        if live is None:
+                        state, live = await self.lookup_voice_channel(guild, room.channel_id)
+                        if state is ChannelLookup.UNKNOWN:
+                            # 取得できなかっただけで、実在するチャンネルかもしれない。記録は消さない。
+                            logger.warning(
+                                "孤児かどうか確認できないため記録を残します guild=%s channel=%s",
+                                guild.id,
+                                room.channel_id,
+                            )
+                            kept += 1
+                            continue
+                        if state is ChannelLookup.MISSING:
                             await tempvoice_service.remove_room(self.bot.db, room.channel_id)
+                            self.forget_all_arrivals(room.channel_id)
                             await self.delete_panel(guild, room)
                             removed += 1
                             continue
@@ -1919,15 +2033,29 @@ class TempVoice(commands.Cog):
         except (discord.Forbidden, discord.HTTPException):
             logger.info("部屋を作れなかった理由を DM で送れませんでした user=%s", getattr(member, "id", None))
 
-    async def fresh_voice_channel(self, guild: discord.Guild, channel_id: int) -> Any:
-        """いまのボイスチャンネルを取り直す（消えていれば `None`）。"""
+    async def lookup_voice_channel(self, guild: discord.Guild, channel_id: int) -> tuple[ChannelLookup, Any]:
+        """いまのボイスチャンネルを取り直す（見つかったか・確かめられなかったかを区別する）。
+
+        Discord が 404 を返した（`MISSING`）ときだけ「もう無い」と決めてよい。権限不足（403）や
+        一時的な HTTP 障害（`UNKNOWN`）は、実在するかもしれないチャンネルの記録を
+        消してしまわないように区別して返す（呼び出し側は記録を残す）。
+        """
         channel = guild.get_channel(int(channel_id))
         if channel is None:
             try:
                 channel = await guild.fetch_channel(int(channel_id))
-            except (discord.NotFound, discord.Forbidden, discord.HTTPException):
-                return None
-        return channel if isinstance(channel, discord.VoiceChannel) else None
+            except discord.NotFound:
+                return ChannelLookup.MISSING, None
+            except (discord.Forbidden, discord.HTTPException):
+                logger.warning(
+                    "部屋の状態を確認できませんでした（記録は残します） guild=%s channel=%s",
+                    getattr(guild, "id", None),
+                    channel_id,
+                )
+                return ChannelLookup.UNKNOWN, None
+        if not isinstance(channel, discord.VoiceChannel):
+            return ChannelLookup.MISSING, None
+        return ChannelLookup.FOUND, channel
 
     async def delete_channel(self, channel: Any, *, reason: str) -> bool:
         """チャンネルを消す（消せた・すでに無いなら `True`、権限不足などは `False`）。"""
@@ -1939,6 +2067,50 @@ class TempVoice(commands.Cog):
             logger.warning("部屋を削除できませんでした channel=%s", getattr(channel, "id", None))
             return False
         return True
+
+    async def discard_channel(self, guild: discord.Guild, channel: Any, *, reason: str) -> bool:
+        """作ったばかりの部屋を片付ける（消せた・すでに無いなら `True`）。
+
+        消せなかった（403・一時的な失敗）ときに何もしないと、記録の無いチャンネルが
+        残り、起動時の掃除（DB 上の部屋を点検する）でも見つけられない孤児になる。
+        そのときは掃除で拾えるように仮の記録を残す（`keep_cleanup_record`）。
+        """
+        if await self.delete_channel(channel, reason=reason):
+            # 二重作成の取り消しなどで、消す前に別のイベントが記録した行があればそれも消す。
+            await tempvoice_service.remove_room(self.bot.db, int(channel.id))
+            self.forget_all_arrivals(int(channel.id))
+            return True
+        logger.warning(
+            "作ったばかりの部屋を削除できませんでした（掃除用の記録を残します） guild=%s channel=%s reason=%s",
+            guild.id,
+            getattr(channel, "id", None),
+            reason,
+        )
+        await self.keep_cleanup_record(guild, channel)
+        return False
+
+    async def keep_cleanup_record(self, guild: discord.Guild, channel: Any) -> None:
+        """消せなかった部屋を、起動時の掃除で拾えるように記録しておく（best effort）。
+
+        部屋主はそのチャンネル自身の ID にする（実在のメンバーを部屋主にせず、
+        同じギルドで複数の孤児が一意索引 (`guild_id, owner_id`) で衝突しないようにする）。
+        """
+        channel_id = int(getattr(channel, "id", 0) or 0)
+        if not channel_id or await tempvoice_service.get_room(self.bot.db, channel_id) is not None:
+            return
+        try:
+            await tempvoice_service.add_room(
+                self.bot.db,
+                guild.id,
+                channel_id,
+                channel_id,
+                name=str(getattr(channel, "name", "") or ""),
+                user_limit=int(getattr(channel, "user_limit", 0) or 0),
+            )
+        except Exception:  # noqa: BLE001 - 記録できなくても、作った部屋の結果は変えない（ログには残す）
+            logger.exception("消せなかった部屋を掃除用に記録できませんでした guild=%s channel=%s", guild.id, channel_id)
+            return
+        logger.warning("消せなかった部屋を掃除用に記録しました guild=%s channel=%s", guild.id, channel_id)
 
     async def record(
         self,

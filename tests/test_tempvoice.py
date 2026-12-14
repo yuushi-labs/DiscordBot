@@ -458,7 +458,27 @@ class UnsendableTextChannel(FakeTextChannel):
         raise discord.Forbidden(SimpleNamespace(status=403, reason="Forbidden"), "no permission")
 
 
+class SlowDeleteVoiceChannel(FakeVoiceChannel):
+    """削除 API を待っている間に、別のイベントが走る状況を作れる部屋。"""
+
+    __slots__ = ("deleting", "release")
+
+    def __init__(self, *args, **kwargs) -> None:
+        super().__init__(*args, **kwargs)
+        self.deleting = asyncio.Event()
+        self.release = asyncio.Event()
+
+    async def delete(self, reason: str | None = None) -> None:
+        self.delete_calls += 1
+        self.deleting.set()
+        await self.release.wait()
+        self.guild.remove_channel(self)
+
+
 class FakeGuild:
+    #: 作成するボイスチャンネルの型（テストで削除できない部屋などに差し替える）。
+    voice_channel_factory = FakeVoiceChannel
+
     def __init__(self, *, bot_permissions: discord.Permissions | None = None) -> None:
         self.id = GUILD
         self.name = "テストサーバー"
@@ -470,6 +490,8 @@ class FakeGuild:
         self._members: dict[int, FakeMember] = {}
         self.created: list[dict] = []
         self._next_id = 5000
+        # fetch_channel が投げる例外（403・一時的な HTTP 障害を再現する）。
+        self.fetch_error: Exception | None = None
         self.me = SimpleNamespace(
             id=999,
             top_role=SimpleNamespace(position=50, name="Moriq"),
@@ -495,6 +517,11 @@ class FakeGuild:
         self._members[int(member.id)] = member
         return member
 
+    def forget_channel(self, channel) -> None:
+        """Bot のキャッシュから消す（API から取り直す・消えた状況を作る）。"""
+        self.channels = [item for item in self.channels if int(item.id) != int(channel.id)]
+        self._channels.pop(int(channel.id), None)
+
     def get_channel(self, channel_id: int):
         if channel_id is None:
             return None
@@ -502,16 +529,18 @@ class FakeGuild:
 
     async def fetch_channel(self, channel_id: int):
         channel = self._channels.get(int(channel_id))
-        if channel is None:
-            raise discord.NotFound(SimpleNamespace(status=404, reason="Not Found"), "unknown channel")
-        return channel
+        if channel is not None:
+            return channel
+        if self.fetch_error is not None:
+            raise self.fetch_error
+        raise discord.NotFound(SimpleNamespace(status=404, reason="Not Found"), "unknown channel")
 
     def get_member(self, member_id: int):
         return self._members.get(int(member_id))
 
     async def create_voice_channel(self, name, *, category=None, user_limit=0, reason=None):
         self._next_id += 1
-        channel = FakeVoiceChannel(self._next_id, name, self, category)
+        channel = self.voice_channel_factory(self._next_id, name, self, category)
         channel.user_limit = user_limit
         self.add_channel(channel)
         self.created.append(
@@ -708,6 +737,23 @@ async def test_hub_join_reuses_an_existing_room(bot):
     assert member.moved == [existing]
 
 
+async def test_hub_join_keeps_the_record_when_the_existing_room_cannot_be_checked(bot):
+    """既存の部屋の記録は、取得できなかっただけで消さず、二重にも作らない。"""
+    guild = build_guild()
+    await enable(bot)
+    member = guild.add_member(FakeMember(guild, member_id=OWNER_ID))
+    room = await make_room(bot, guild, member)
+    guild.forget_channel(guild.get_channel(room.channel_id))
+    guild.fetch_error = discord.Forbidden(SimpleNamespace(status=403, reason="Forbidden"), "no permission")
+    place_in_hub(guild, member)
+
+    await temp_voice_cog(bot).handle_hub_join(member)
+
+    assert guild.created == []
+    assert await tempvoice_service.get_room(bot.db, room.channel_id) is not None
+    assert member.dms and "確認できません" in member.dms[0]["embed"].title
+
+
 async def test_hub_join_replaces_a_stale_record(bot):
     guild = build_guild()
     await enable(bot)
@@ -739,6 +785,41 @@ async def test_hub_join_refuses_at_the_category_channel_limit(bot):
     await temp_voice_cog(bot).handle_hub_join(member)
     assert guild.created == []
     assert member.dms and "カテゴリ" in member.dms[0]["embed"].description
+
+
+async def test_hub_join_does_not_create_an_uncategorized_room_when_the_category_is_gone(bot):
+    """設定されたカテゴリが消えていたら、未分類のまま作らずに中断する。"""
+    guild = build_guild()
+    await enable(bot)
+    guild.forget_channel(guild.get_channel(CATEGORY_ID))  # カテゴリが削除された
+    member = place_in_hub(guild, guild.add_member(FakeMember(guild, member_id=OWNER_ID)))
+
+    await temp_voice_cog(bot).handle_hub_join(member)
+
+    assert guild.created == []
+    assert member.dms and "カテゴリ" in member.dms[0]["embed"].description
+    assert await tempvoice_service.get_room_by_owner(bot.db, GUILD, OWNER_ID) is None
+
+
+async def test_the_category_is_resolved_again_after_reloading_the_settings(bot, monkeypatch):
+    """ロックの中で設定を読み直したら、カテゴリもその設定で取り直す。"""
+    guild = build_guild()
+    guild.add_channel(FakeCategory(920, "別のカテゴリ", guild))
+    await enable(bot)
+    member = place_in_hub(guild, guild.add_member(FakeMember(guild, member_id=OWNER_ID)))
+    real_get_settings = tempvoice_service.get_settings
+    calls = {"n": 0}
+
+    async def changing_get_settings(db, guild_id):
+        calls["n"] += 1
+        if calls["n"] == 2:  # ロックの中の読み直しで、カテゴリが変わっていた
+            await enable(bot, category_id=920)
+        return await real_get_settings(db, guild_id)
+
+    monkeypatch.setattr(tempvoice_service, "get_settings", changing_get_settings)
+    await temp_voice_cog(bot).handle_hub_join(member)
+
+    assert guild.created and guild.created[0]["category"].id == 920
 
 
 async def test_hub_join_refuses_without_the_move_members_permission(bot):
@@ -859,6 +940,56 @@ async def test_a_room_that_someone_joined_is_not_deleted(bot):
     assert updated.owner_id == MEMBER_ID  # いちばん早く入った人へ譲る
 
 
+async def test_an_arrival_that_wins_the_lock_keeps_the_room(bot):
+    """入室が先に部屋のロックを取れば、その人は部屋にいるので削除されない。"""
+    guild = build_guild()
+    await enable(bot)
+    owner = guild.add_member(FakeMember(guild, member_id=OWNER_ID))
+    other = guild.add_member(FakeMember(guild, member_id=MEMBER_ID))
+    room = await make_room(bot, guild, owner)
+    channel = guild.get_channel(room.channel_id)
+    channel._test_members.clear()
+    cog = temp_voice_cog(bot)
+
+    joining = asyncio.create_task(cog.handle_room_join(other, channel))
+    assert await asyncio.wait_for(joining, 5) is True
+    channel._test_members.append(other)
+    await cog.handle_room_leave(owner, channel)
+
+    assert channel.delete_calls == 0
+    assert (await tempvoice_service.get_room(bot.db, room.channel_id)) is not None
+    assert cog._arrivals[channel.id][other.id] is not None
+
+
+async def test_a_room_deleted_while_someone_joins_leaves_no_record_behind(bot):
+    """削除 API を待っている間に別の人の入室が来ても、部屋と入室の記録が食い違わない。
+
+    削除と入室は同じ部屋のロックを取るので、削除が先なら入室は削除の完了を待ち、
+    消えた部屋に対して「入室した」という記録だけを残さない。
+    """
+    guild = build_guild()
+    await enable(bot)
+    owner = guild.add_member(FakeMember(guild, member_id=OWNER_ID))
+    other = guild.add_member(FakeMember(guild, member_id=MEMBER_ID))
+    channel = SlowDeleteVoiceChannel(VOICE_ID, "部屋", guild, guild.get_channel(CATEGORY_ID))
+    guild.add_channel(channel)
+    await tempvoice_service.add_room(bot.db, GUILD, channel.id, owner.id)
+    cog = temp_voice_cog(bot)
+
+    leaving = asyncio.create_task(cog.handle_room_leave(owner, channel))
+    await asyncio.wait_for(channel.deleting.wait(), 5)  # 削除 API を待っている（ロックは退出側が持つ）
+    channel._test_members.append(other)  # この瞬間に別の人が入ってきた
+    joining = asyncio.create_task(cog.handle_room_join(other, channel))
+    await asyncio.sleep(0)
+    assert joining.done() is False  # 入室は削除が終わるまで待つ
+
+    channel.release.set()
+    await asyncio.wait_for(leaving, 5)
+    assert await asyncio.wait_for(joining, 5) is False
+    assert await tempvoice_service.get_room(bot.db, channel.id) is None
+    assert cog._arrivals == {}
+
+
 async def test_the_hub_channel_is_never_deleted(bot):
     guild = build_guild()
     await enable(bot)
@@ -916,6 +1047,67 @@ async def test_startup_cleanup_can_be_turned_off(bot):
     assert await tempvoice_service.get_room(bot.db, room.channel_id) is not None
 
 
+async def test_startup_cleanup_keeps_the_record_when_the_channel_cannot_be_fetched(bot):
+    """403（権限不足）を「存在しない」と決めつけず、記録を残す。"""
+    guild = build_guild()
+    await enable(bot)
+    owner = guild.add_member(FakeMember(guild, member_id=OWNER_ID))
+    room = await make_room(bot, guild, owner)
+    guild.forget_channel(guild.get_channel(room.channel_id))
+    guild.fetch_error = discord.Forbidden(SimpleNamespace(status=403, reason="Forbidden"), "no permission")
+
+    result = await temp_voice_cog(bot).sync_orphans([guild])
+
+    assert result == {"removed": 0, "kept": 1}
+    assert await tempvoice_service.get_room(bot.db, room.channel_id) is not None
+
+
+async def test_startup_cleanup_keeps_the_record_on_a_transient_http_error(bot):
+    """一時的な HTTP 障害でも、実在するかもしれない部屋の記録を消さない。"""
+    guild = build_guild()
+    await enable(bot)
+    owner = guild.add_member(FakeMember(guild, member_id=OWNER_ID))
+    room = await make_room(bot, guild, owner)
+    guild.forget_channel(guild.get_channel(room.channel_id))
+    guild.fetch_error = discord.HTTPException(SimpleNamespace(status=503, reason="Service Unavailable"), "boom")
+
+    result = await temp_voice_cog(bot).sync_orphans([guild])
+
+    assert result == {"removed": 0, "kept": 1}
+    assert await tempvoice_service.get_room(bot.db, room.channel_id) is not None
+
+
+async def test_startup_cleanup_removes_a_room_that_is_not_found(bot):
+    """404（NotFound）のときだけ、記録を消す。"""
+    guild = build_guild()
+    await enable(bot)
+    owner = guild.add_member(FakeMember(guild, member_id=OWNER_ID))
+    room = await make_room(bot, guild, owner)
+    guild.forget_channel(guild.get_channel(room.channel_id))  # 404 を返す（fetch_error なし）
+
+    result = await temp_voice_cog(bot).sync_orphans([guild])
+
+    assert result == {"removed": 1, "kept": 0}
+    assert await tempvoice_service.get_room(bot.db, room.channel_id) is None
+
+
+async def test_a_leave_keeps_the_record_when_the_channel_cannot_be_fetched(bot):
+    """退出の片付けでも、取得できなかっただけで記録を消さない。"""
+    guild = build_guild()
+    await enable(bot)
+    owner = guild.add_member(FakeMember(guild, member_id=OWNER_ID))
+    room = await make_room(bot, guild, owner)
+    channel = guild.get_channel(room.channel_id)
+    channel._test_members.clear()
+    guild.forget_channel(channel)
+    guild.fetch_error = discord.Forbidden(SimpleNamespace(status=403, reason="Forbidden"), "no permission")
+
+    await temp_voice_cog(bot).handle_room_leave(owner, channel)
+
+    assert channel.delete_calls == 0
+    assert await tempvoice_service.get_room(bot.db, room.channel_id) is not None
+
+
 # --------------------------------------------------------------------------- #
 # コントロールパネル
 # --------------------------------------------------------------------------- #
@@ -957,6 +1149,75 @@ async def test_a_failed_move_removes_the_new_room(bot):
     assert guild.created[0]["channel"].delete_calls == 1
     assert await tempvoice_service.get_room_by_owner(bot.db, GUILD, OWNER_ID) is None
     assert member.dms and "入り直して" in member.dms[0]["embed"].description
+
+
+async def test_a_failed_move_keeps_the_record_when_the_room_cannot_be_deleted(bot):
+    """移動に失敗し、Discord 側でも消せないときは記録を残す（先に記録を消さない）。
+
+    記録を先に消すと、削除が 403 になったときに、起動時の掃除でも見つけられない孤児になる。
+    """
+    guild = build_guild()
+    guild.voice_channel_factory = UndeletableVoiceChannel
+    await enable(bot)
+    member = place_in_hub(guild, guild.add_member(FakeMember(guild, member_id=OWNER_ID)))
+
+    member.move_error = discord.HTTPException(SimpleNamespace(status=400, reason="Bad Request"), "bad")
+    await temp_voice_cog(bot).handle_hub_join(member)
+
+    channel = guild.created[0]["channel"]
+    assert channel.delete_calls == 1
+    room = await tempvoice_service.get_room_by_owner(bot.db, GUILD, OWNER_ID)
+    assert room is not None and room.channel_id == channel.id  # 次の掃除で再試行できる
+
+
+async def test_a_database_failure_with_an_undeletable_room_keeps_a_cleanup_record(bot, monkeypatch):
+    """DB 登録に失敗し、Discord 側も消せないときは、起動時の掃除で拾える記録を残す。"""
+    guild = build_guild()
+    guild.voice_channel_factory = UndeletableVoiceChannel
+    await enable(bot)
+    member = place_in_hub(guild, guild.add_member(FakeMember(guild, member_id=OWNER_ID)))
+    real_add_room = tempvoice_service.add_room
+    calls = {"n": 0}
+
+    async def failing_add_room(db, guild_id, channel_id, owner_id, **kwargs):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise RuntimeError("database is locked")
+        return await real_add_room(db, guild_id, channel_id, owner_id, **kwargs)
+
+    monkeypatch.setattr(tempvoice_service, "add_room", failing_add_room)
+    await temp_voice_cog(bot).handle_hub_join(member)
+
+    channel = guild.created[0]["channel"]
+    assert channel.delete_calls == 1
+    room = await tempvoice_service.get_room(bot.db, channel.id)
+    assert room is not None and room.owner_id == channel.id  # 掃除用の仮の記録
+    assert [item.channel_id for item in await tempvoice_service.list_rooms(bot.db, GUILD)] == [channel.id]
+    assert member.dms == []  # 作成の失敗は DM ではなくログで扱う（作成の再試行は次の入室）
+
+
+async def test_a_database_error_after_the_row_is_written_does_not_delete_the_room(bot, monkeypatch):
+    """DB 登録のあとに例外が出ても、記録できていれば部屋を消さない（記録と実体を食い違わせない）。"""
+    guild = build_guild()
+    await enable(bot)
+    member = place_in_hub(guild, guild.add_member(FakeMember(guild, member_id=OWNER_ID)))
+    real_add_room = tempvoice_service.add_room
+    calls = {"n": 0}
+
+    async def half_failing_add_room(db, guild_id, channel_id, owner_id, **kwargs):
+        calls["n"] += 1
+        room = await real_add_room(db, guild_id, channel_id, owner_id, **kwargs)
+        if calls["n"] == 1:
+            raise RuntimeError("could not confirm the row")
+        return room
+
+    monkeypatch.setattr(tempvoice_service, "add_room", half_failing_add_room)
+    await temp_voice_cog(bot).handle_hub_join(member)
+
+    channel = guild.created[0]["channel"]
+    assert channel.delete_calls == 0  # 記録があるので部屋は消さない
+    room = await tempvoice_service.get_room(bot.db, channel.id)
+    assert room is not None and room.owner_id == OWNER_ID
 
 
 async def test_the_panel_falls_back_to_the_category_text_channel_when_posting_fails(bot):
