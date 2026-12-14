@@ -439,7 +439,9 @@ class FakeGuild:
             id=999,
             top_role=SimpleNamespace(position=50, name="Moriq"),
             guild_permissions=bot_permissions
-            or discord.Permissions(manage_channels=True, move_members=True, send_messages=True),
+            or discord.Permissions(
+                manage_channels=True, manage_roles=True, move_members=True, send_messages=True
+            ),
         )
 
     def add_channel(self, channel) -> None:
@@ -841,6 +843,17 @@ async def test_the_owner_can_lock_and_hide_the_room(bot):
     updated = await tempvoice_service.get_room(bot.db, room.channel_id)
     assert (updated.locked, updated.hidden) == (False, False)
     assert _overwrite_for(channel, guild.default_role) is None
+
+
+async def test_lock_is_refused_when_the_bot_cannot_manage_roles(bot):
+    guild = build_guild(bot_permissions=discord.Permissions(manage_channels=True, move_members=True))
+    await enable(bot)
+    owner = guild.add_member(FakeMember(guild, member_id=OWNER_ID))
+    room = await make_room(bot, guild, owner)
+    interaction = panel_interaction(bot, guild, owner, room)
+    await temp_voice_cog(bot).handle_panel_action(interaction, "lock")
+    assert "ロールの管理" in interaction.response.sent[0]["embed"].description
+    assert (await tempvoice_service.get_room(bot.db, room.channel_id)).locked is False
 
 
 async def test_a_manager_can_operate_the_panel(bot):

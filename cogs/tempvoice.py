@@ -556,6 +556,20 @@ class TempVoice(commands.Cog):
             )
         return None
 
+    def overwrite_permission_problem(self, guild: discord.Guild) -> str | None:
+        """ロック・非表示（チャンネルの権限の上書き）に必要な権限を確かめる。
+
+        Discord でチャンネルの権限の上書きを変えるには「ロールの管理」が要る
+        （部屋の作成・移動は「チャンネルを管理」「メンバーを移動」だけで足りる）。
+        """
+        me = guild.me
+        if me is not None and me.guild_permissions.manage_roles:
+            return None
+        return (
+            "ロック・非表示の切り替えには、Bot に「ロールの管理」の権限が必要です。"
+            "サーバー設定 → ロール で Bot に権限を付けてから、もう一度お試しください。"
+        )
+
     def hub_problem(self, guild: discord.Guild, settings: tempvoice_service.TempVoiceSettings) -> str | None:
         """ハブ VC が使える状態かを確かめる。"""
         if settings.hub_channel_id is None:
@@ -616,6 +630,8 @@ class TempVoice(commands.Cog):
         problems = []
         if problem := self.bot_permission_problem(guild):
             problems.append(problem)
+        if problem := self.overwrite_permission_problem(guild):
+            problems.append(problem)
         if problem := self.hub_problem(guild, settings):
             problems.append(problem)
         if problems:
@@ -631,6 +647,19 @@ class TempVoice(commands.Cog):
         """残留メンバーから次の部屋主を選ぶときの並び順（早く入った人が優先）。"""
         joined = getattr(member, "joined_at", None)
         return int(joined.timestamp()) if joined is not None else None
+
+    async def member_or_none(self, guild: discord.Guild, user_id: int | None) -> discord.Member | None:
+        """その人のメンバーを返す（キャッシュに無ければ取り直す・見つからなければ `None`）。"""
+        if user_id is None:
+            return None
+        member = guild.get_member(int(user_id))
+        if isinstance(member, discord.Member):
+            return member
+        try:
+            fetched = await guild.fetch_member(int(user_id))
+        except (discord.NotFound, discord.Forbidden, discord.HTTPException):
+            return None
+        return fetched if isinstance(fetched, discord.Member) else None
 
     def human_members(self, channel: Any) -> list[discord.Member]:
         """Bot を除いた、いまそのチャンネルにいるメンバー。"""
@@ -1020,6 +1049,9 @@ class TempVoice(commands.Cog):
         flag: str,
     ) -> None:
         """ロック・非表示を切り替え、@everyone の上書きを付け直す。"""
+        if problem := self.overwrite_permission_problem(guild):
+            await self.respond(interaction, error_embed("変更できません", problem))
+            return
         current = bool(getattr(room, flag))
         updates = {"locked": room.locked, "hidden": room.hidden}
         updates[flag] = not current
@@ -1278,13 +1310,16 @@ class TempVoice(commands.Cog):
         locked: bool,
         hidden: bool,
     ) -> None:
-        """`@everyone` の上書きと、部屋主だけの許可を付け直す（危険な権限は渡さない）。"""
+        """`@everyone` の上書きと、部屋主だけの許可を付け直す（危険な権限は渡さない）。
+
+        メンバー個別の上書きは `discord.Member` を渡す必要がある（`discord.Object` では
+        `set_permissions` が `ValueError` になる）ため、いまのメンバーを引き直して使う。
+        """
+        owner = await self.member_or_none(guild, owner_id)
         if not locked and not hidden:
             await channel.set_permissions(guild.default_role, overwrite=None, reason="部屋の公開設定を戻す")
-            if owner_id is not None:
-                await channel.set_permissions(
-                    discord.Object(id=int(owner_id)), overwrite=None, reason="部屋主の個別許可を外す"
-                )
+            if owner is not None:
+                await channel.set_permissions(owner, overwrite=None, reason="部屋主の個別許可を外す")
             return
         await channel.set_permissions(
             guild.default_role,
@@ -1294,12 +1329,14 @@ class TempVoice(commands.Cog):
             ),
             reason="部屋のロック・非表示",
         )
-        if owner_id is not None:
-            await channel.set_permissions(
-                discord.Object(id=int(owner_id)),
-                overwrite=discord.PermissionOverwrite(view_channel=True, connect=True, speak=True),
-                reason="部屋主だけは入れるようにする",
-            )
+        if owner is None:
+            logger.warning("部屋主が見つからないため個別許可を付けられません guild=%s owner=%s", guild.id, owner_id)
+            return
+        await channel.set_permissions(
+            owner,
+            overwrite=discord.PermissionOverwrite(view_channel=True, connect=True, speak=True),
+            reason="部屋主だけは入れるようにする",
+        )
 
     async def sync_owner_overwrites(
         self,
@@ -1315,15 +1352,19 @@ class TempVoice(commands.Cog):
         if not room.locked and not room.hidden:
             return
         if previous_owner_id is not None and previous_owner_id != room.owner_id:
-            try:
-                await channel.set_permissions(
-                    discord.Object(id=int(previous_owner_id)), overwrite=None, reason="部屋主が変わったため許可を外す"
-                )
-            except (discord.Forbidden, discord.HTTPException):
-                logger.info("前の部屋主の許可を外せませんでした channel=%s", room.channel_id)
+            previous = await self.member_or_none(guild, previous_owner_id)
+            if previous is not None:
+                try:
+                    await channel.set_permissions(previous, overwrite=None, reason="部屋主が変わったため許可を外す")
+                except (discord.Forbidden, discord.HTTPException):
+                    logger.info("前の部屋主の許可を外せませんでした channel=%s", room.channel_id)
+        owner = await self.member_or_none(guild, room.owner_id)
+        if owner is None:
+            logger.warning("新しい部屋主が見つかりません channel=%s owner=%s", room.channel_id, room.owner_id)
+            return
         try:
             await channel.set_permissions(
-                discord.Object(id=int(room.owner_id)),
+                owner,
                 overwrite=discord.PermissionOverwrite(view_channel=True, connect=True, speak=True),
                 reason="新しい部屋主を許可する",
             )

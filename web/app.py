@@ -3739,7 +3739,11 @@ def create_app(
         bot_permissions = int((snapshot or {}).get("bot_permissions") or 0)
         missing = [
             label
-            for key, label in (("manage_channels", "チャンネルを管理"), ("move_members", "メンバーを移動"))
+            for key, label in (
+                ("manage_channels", "チャンネルを管理"),
+                ("move_members", "メンバーを移動"),
+                ("manage_roles", "ロールの管理（ロック・非表示に必要）"),
+            )
             if snapshot is not None and not (bot_permissions & role_validation.PERMISSION_BITS.get(key, 0))
         ]
         problems: list[str] = []
