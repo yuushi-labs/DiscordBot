@@ -33,6 +33,18 @@ ACTIONS: tuple[str, ...] = (ACTION_TIMEOUT, ACTION_KICK, ACTION_BAN)
 ACTION_LABELS: dict[str, str] = {action: moderation.ACTION_LABELS[action] for action in ACTIONS}
 # 同じしきい値のルールが複数ある場合の優先順位（重い処置を先に選ぶ）。
 ACTION_WEIGHTS: dict[str, int] = {ACTION_TIMEOUT: 1, ACTION_KICK: 2, ACTION_BAN: 3}
+# その処置を Discord で実行するのに必要な権限（Bot の権限で自動実行するため、ルールを
+# 変える人にも同じ権限を求める。`cogs/admin.py` と `web/` で共有する）。
+ACTION_PERMISSIONS: dict[str, str] = {
+    ACTION_TIMEOUT: "moderate_members",
+    ACTION_KICK: "kick_members",
+    ACTION_BAN: "ban_members",
+}
+ACTION_PERMISSION_LABELS: dict[str, str] = {
+    ACTION_TIMEOUT: "メンバーをタイムアウト",
+    ACTION_KICK: "メンバーをキック",
+    ACTION_BAN: "メンバーをBAN",
+}
 
 MAX_RULES_PER_GUILD = 20
 MIN_THRESHOLD = 1
@@ -41,6 +53,12 @@ MAX_THRESHOLD = 50
 MIN_WINDOW_DAYS = 0
 MAX_WINDOW_DAYS = 365
 MAX_REASON = 200
+# 同じ段階を試す回数（初回 + やり直し 1 回）。2 回とも失敗したら、その段階は打ち切る
+# （権限が直らないまま警告のたびに処置を試し続けない）。
+MAX_ATTEMPTS = 2
+# `claimed` のまま残った発動（処理中のプロセス停止・タスクの強制終了）を「結果不明」として
+# 扱うまでの時間。これより古い `claimed` は次の警告でやり直せる。
+STALE_CLAIM_SECONDS = 15 * 60
 MIN_TIMEOUT_SECONDS = 60
 MAX_TIMEOUT_SECONDS = moderation.MAX_TIMEOUT_SECONDS  # Discord の上限（28 日）
 
@@ -458,14 +476,18 @@ async def update_rule(
             raise WarnRuleError(
                 "ほかの操作でこのルールが変更されました。画面を読み込み直してから、もう一度お試しください。"
             )
+        # 処置は正規化してから比べる（`TIMEOUT` のような大文字も受ける）。
+        requested_action = validate_action(current.action if action is None else action)
+        if action is not None and requested_action != current.action:
+            # 処置を変えたときに、前のタイムアウトの長さを引き継がない（明示があれば検証へ渡す）。
+            effective_duration = duration_seconds if duration_seconds is not None else 0
+        else:
+            effective_duration = current.duration_seconds if duration_seconds is None else duration_seconds
         new_threshold, new_window, new_action, new_duration = _validate_rule(
             threshold=current.threshold if threshold is None else threshold,
             window_days=current.window_days if window_days is None else window_days,
-            action=current.action if action is None else action,
-            # 処置をタイムアウト以外に変えるときは、前の長さを引き継がず 0 にする。
-            duration_seconds=0
-            if (action is not None and action != ACTION_TIMEOUT)
-            else (current.duration_seconds if duration_seconds is None else duration_seconds),
+            action=requested_action,
+            duration_seconds=effective_duration,
             duration_given=duration_seconds is not None,
         )
         new_reason = current.reason if reason is None else clean_reason(reason)
@@ -490,6 +512,9 @@ async def update_rule(
         ):
             if before != after:
                 changes[key] = {"old": before, "new": after}
+        if not changes:
+            # 何も変わらない保存では行を触らない（世代が同じなら内容も同じ、という前提を保つ）。
+            return current, changes
         now = _now()
         sql = """
             UPDATE warn_rules
@@ -506,9 +531,7 @@ async def update_rule(
             now,
             updated_by,
         ]
-        if changes:
-            sql += ", revision = revision + 1"
-        sql += " WHERE guild_id = ? AND id = ?"
+        sql += ", revision = revision + 1 WHERE guild_id = ? AND id = ?"
         params.extend((int(guild_id), int(rule_id)))
         await conn.execute(sql, tuple(params))
         cursor = await conn.execute(
@@ -521,9 +544,14 @@ async def update_rule(
     return _row(saved), changes
 
 
-async def delete_rule(db: Database, guild_id: int, rule_id: int) -> bool:
-    removed = await db.write("DELETE FROM warn_rules WHERE guild_id = ? AND id = ?", (int(guild_id), int(rule_id)))
-    return bool(removed)
+async def delete_rule(db: Database, guild_id: int, rule_id: int, *, expected_revision: int | None = None) -> bool:
+    """ルールを削除する（`expected_revision` を渡すと、その世代のままのときだけ消す）。"""
+    sql = "DELETE FROM warn_rules WHERE guild_id = ? AND id = ?"
+    params: list[object] = [int(guild_id), int(rule_id)]
+    if expected_revision is not None:
+        sql += " AND revision = ?"
+        params.append(int(expected_revision))
+    return bool(await db.write(sql, tuple(params)))
 
 
 async def count_warnings(
@@ -549,19 +577,36 @@ async def count_warnings(
     return int(row["total"]) if row is not None else 0
 
 
-async def fired_rule_ids(db: Database, guild_id: int, user_id: int) -> set[int]:
-    """このユーザーにすでに発動したルールの ID（同じ段階を二度発動しない）。
+async def attempted_rule_ids(db: Database, guild_id: int, user_id: int) -> set[int]:
+    """これ以上発動しないルールの ID（同じ段階を繰り返さない）。
 
-    `failed`（実行できなかった段階）は数えない（次の警告でもう一度試す）。
+    - 発動済み（`applied` / `skipped`）のルールはもう選ばない。
+    - `failed`（実行できなかった段階）は **`MAX_ATTEMPTS` 回まで**やり直す。
+      上限に達したら、権限が直るまで試し続けないよう選ばない。
     """
+    cutoff = _stale_claim_cutoff()
     async with db.read() as conn:
         cursor = await conn.execute(
-            "SELECT rule_id FROM warn_rule_firings WHERE guild_id = ? AND user_id = ? AND status != ?",
-            (int(guild_id), int(user_id), STATUS_FAILED),
+            "SELECT rule_id, status, created_at FROM warn_rule_firings WHERE guild_id = ? AND user_id = ?",
+            (int(guild_id), int(user_id)),
         )
         rows = await cursor.fetchall()
         await cursor.close()
-    return {int(row["rule_id"]) for row in rows}
+    attempts: dict[int, int] = {}
+    blocked: set[int] = set()
+    for row in rows:
+        rule_id = int(row["rule_id"])
+        attempts[rule_id] = attempts.get(rule_id, 0) + 1
+        status = str(row["status"])
+        # 古い `claimed`（処理が中断された回）は結果不明として、やり直しの対象にする。
+        if status == STATUS_CLAIMED and str(row["created_at"]) < cutoff:
+            continue
+        if status != STATUS_FAILED:
+            blocked.add(rule_id)
+    for rule_id, count in attempts.items():
+        if count >= MAX_ATTEMPTS:
+            blocked.add(rule_id)
+    return blocked
 
 
 async def plan(db: Database, guild_id: int, user_id: int, *, now: datetime | None = None) -> Escalation | None:
@@ -569,10 +614,10 @@ async def plan(db: Database, guild_id: int, user_id: int, *, now: datetime | Non
     rules = [rule for rule in await list_rules(db, guild_id) if rule.enabled]
     if not rules:
         return None
-    fired = await fired_rule_ids(db, guild_id, user_id)
+    blocked = await attempted_rule_ids(db, guild_id, user_id)
     best: tuple[tuple[int, int, int], Escalation] | None = None
     for rule in rules:
-        if rule.id in fired:
+        if rule.id in blocked:
             continue
         count = await count_warnings(db, guild_id, user_id, window_days=rule.window_days, now=now)
         if count < rule.threshold:
@@ -583,23 +628,75 @@ async def plan(db: Database, guild_id: int, user_id: int, *, now: datetime | Non
     return best[1] if best else None
 
 
-async def claim(db: Database, escalation: Escalation, *, user_id: int) -> int | None:
+def _stale_claim_cutoff(*, now: datetime | None = None) -> str:
+    return ((now or datetime.now(UTC)) - timedelta(seconds=STALE_CLAIM_SECONDS)).astimezone(UTC).isoformat()
+
+
+async def claim(
+    db: Database,
+    escalation: Escalation,
+    *,
+    user_id: int,
+    expected_revision: int | None = None,
+) -> int | None:
     """発動の権利を確保する（確保できた 1 件だけが処置を行う）。
 
+    `plan()` から時間が経っている可能性があるため、**同じトランザクションの中でルールを
+    読み直し**、存在・ON・処置・長さ・（渡されていれば）世代が選んだときと一致するときだけ
+    確保する（読み直しの間に OFF・変更・削除されたルールで処置しない）。
+
     同じルールを同じユーザーに二度確保できない（一意索引）。同時に警告が来ても
-    処置が二重に走らない。
+    処置が二重に走らない。`failed` は `MAX_ATTEMPTS` 回までやり直せる。
+    処理中のプロセス停止などで `claimed` のまま残った行は、`STALE_CLAIM_SECONDS` を
+    過ぎたら「結果不明」の `failed` にしてやり直せるようにする。
     """
     rule = escalation.rule
     now = _now()
+    cutoff = _stale_claim_cutoff()
     try:
         async with db.transaction() as conn:
             cursor = await conn.execute(
-                "SELECT id FROM warn_rule_firings WHERE guild_id = ? AND rule_id = ? AND user_id = ? AND status != ?",
-                (rule.guild_id, rule.id, int(user_id), STATUS_FAILED),
+                "SELECT * FROM warn_rules WHERE guild_id = ? AND id = ?", (rule.guild_id, rule.id)
             )
-            existing = await cursor.fetchone()
+            row = await cursor.fetchone()
             await cursor.close()
-            if existing is not None:
+            if row is None:
+                return None
+            latest = _row(row)
+            if not latest.enabled:
+                return None
+            if expected_revision is not None and latest.revision != int(expected_revision):
+                return None
+            if (latest.threshold, latest.action, latest.duration_seconds) != (
+                rule.threshold,
+                rule.action,
+                rule.duration_seconds,
+            ):
+                return None
+            # 古い `claimed`（処理が中断された回）は結果不明としてやり直せるようにする。
+            await conn.execute(
+                "UPDATE warn_rule_firings SET status = ?, reason = ?, updated_at = ? "
+                "WHERE guild_id = ? AND rule_id = ? AND user_id = ? AND status = ? AND created_at < ?",
+                (
+                    STATUS_FAILED,
+                    "結果不明（処理が中断されました）。",
+                    now,
+                    rule.guild_id,
+                    rule.id,
+                    int(user_id),
+                    STATUS_CLAIMED,
+                    cutoff,
+                ),
+            )
+            cursor = await conn.execute(
+                "SELECT status FROM warn_rule_firings WHERE guild_id = ? AND rule_id = ? AND user_id = ?",
+                (rule.guild_id, rule.id, int(user_id)),
+            )
+            statuses = [str(item["status"]) for item in await cursor.fetchall()]
+            await cursor.close()
+            if any(status != STATUS_FAILED for status in statuses):
+                return None
+            if len(statuses) >= MAX_ATTEMPTS:
                 return None
             cursor = await conn.execute(
                 """

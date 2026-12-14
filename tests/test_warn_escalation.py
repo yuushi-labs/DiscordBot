@@ -345,6 +345,14 @@ def _member(
     return member
 
 
+def _attach(guild: MagicMock, *members: MagicMock) -> MagicMock:
+    """`_fresh_escalation_target` 用に、ギルドのメンバー取得を差し替える。"""
+    mapping = {member.id: member for member in members}
+    guild.get_member = MagicMock(side_effect=lambda user_id: mapping.get(user_id))
+    guild.fetch_member = AsyncMock(side_effect=lambda user_id: mapping[user_id])
+    return guild
+
+
 def _ctx(bot, guild: MagicMock, actor: MagicMock) -> SimpleNamespace:
     return SimpleNamespace(
         bot=bot,
@@ -386,6 +394,7 @@ async def test_warn_escalates_when_the_threshold_is_reached(bot, db: Database) -
     await guild_settings.update_settings(db, GUILD, dry_run=False)
     guild = _guild()
     member = _member()
+    _attach(guild, member)
     actor = _member(member_id=9, position=40, permissions=discord.Permissions(manage_guild=True))
     ctx = _ctx(bot, guild, actor)
     await warn_escalation.create_rule(
@@ -430,11 +439,13 @@ async def test_warn_kicks_and_bans_with_the_rule_action(bot, db: Database) -> No
     actor = _member(member_id=9, position=40, permissions=discord.Permissions(manage_guild=True))
     await warn_escalation.create_rule(db, guild_id=GUILD, threshold=1, action="kick", enabled=True)
     kick_target = _member(member_id=USER)
+    _attach(guild, kick_target)
     await cog.warn.callback(cog, _ctx(bot, guild, actor), kick_target, "スパム")
     kick_target.kick.assert_awaited_once()
 
     await warn_escalation.create_rule(db, guild_id=GUILD, threshold=2, action="ban", enabled=True)
     ban_target = _member(member_id=USER + 1)
+    _attach(guild, kick_target, ban_target)
     ctx = _ctx(bot, guild, actor)
     await cog.warn.callback(cog, ctx, ban_target, "荒らし")
     guild.ban.assert_not_awaited()
@@ -478,6 +489,7 @@ async def test_escalation_respects_the_dry_run_and_retries_after_it_is_off(bot, 
     guild = _guild()
     actor = _member(member_id=9, position=40, permissions=discord.Permissions(manage_guild=True))
     member = _member()
+    _attach(guild, member)
     await warn_escalation.create_rule(
         db, guild_id=GUILD, threshold=1, action="timeout", duration_seconds=600, enabled=True
     )
@@ -502,6 +514,7 @@ async def test_escalation_reports_a_missing_bot_permission_and_retries(bot, db: 
     guild = _guild(me_permissions=discord.Permissions.none())
     actor = _member(member_id=9, position=40, permissions=discord.Permissions(manage_guild=True))
     member = _member()
+    _attach(guild, member)
     await warn_escalation.create_rule(db, guild_id=GUILD, threshold=1, action="kick", enabled=True)
     ctx = _ctx(bot, guild, actor)
     await cog.warn.callback(cog, ctx, member, "荒らし")
@@ -522,6 +535,7 @@ async def test_warn_still_records_the_warning_when_the_rule_lookup_fails(bot, db
     guild = _guild()
     actor = _member(member_id=9, position=40, permissions=discord.Permissions(manage_guild=True))
     member = _member()
+    _attach(guild, member)
 
     async def boom(*_args, **_kwargs):
         raise RuntimeError("DB が壊れた")
@@ -542,6 +556,7 @@ async def test_warn_records_the_escalation_in_the_audit_log(bot, db: Database) -
     guild = _guild()
     actor = _member(member_id=9, position=40, permissions=discord.Permissions(manage_guild=True))
     member = _member()
+    _attach(guild, member)
     await warn_escalation.create_rule(db, guild_id=GUILD, threshold=1, action="kick", enabled=True)
     await cog.warn.callback(cog, _ctx(bot, guild, actor), member, "荒らし")
     cursor = await db.conn.execute(
@@ -555,7 +570,11 @@ async def test_warn_records_the_escalation_in_the_audit_log(bot, db: Database) -
 async def test_warnrule_commands_add_edit_toggle_and_remove(bot, db: Database, monkeypatch) -> None:
     cog = bot.get_cog("Admin")
     guild = _guild()
-    actor = _member(member_id=9, position=40, permissions=discord.Permissions(manage_guild=True))
+    actor = _member(
+        member_id=9,
+        position=40,
+        permissions=discord.Permissions(manage_guild=True, moderate_members=True, kick_members=True, ban_members=True),
+    )
     ctx = _ctx(bot, guild, actor)
 
     await cog.warnrule_add.callback(cog, ctx, 3, "timeout", "10分", "30日", "荒らし行為")
@@ -594,3 +613,143 @@ async def test_warnrule_commands_add_edit_toggle_and_remove(bot, db: Database, m
     assert await warn_escalation.list_rules(db, GUILD) == []
     await cog.warnrule_remove.callback(cog, ctx, rule.id)
     assert "見つかりません" in ctx.reply.await_args.kwargs["embed"].description
+
+
+async def test_warnrule_requires_the_permission_of_its_own_action(bot, db: Database) -> None:
+    """ "サーバー管理" だけでは BAN のルールを作れない（自動処置は Bot の権限で動くため）。"""
+    cog = bot.get_cog("Admin")
+    guild = _guild()
+    manager = _member(member_id=9, position=40, permissions=discord.Permissions(manage_guild=True))
+    ctx = _ctx(bot, guild, manager)
+
+    await cog.warnrule_add.callback(cog, ctx, 3, "ban")
+    assert "「メンバーをBAN」の権限がない" in ctx.reply.await_args.kwargs["embed"].description
+    assert await warn_escalation.list_rules(db, GUILD) == []
+
+    rule = await warn_escalation.create_rule(db, guild_id=GUILD, threshold=3, action="ban")
+    await cog.warnrule_toggle.callback(cog, ctx, rule.id, "on")
+    assert "「メンバーをBAN」の権限がない" in ctx.reply.await_args.kwargs["embed"].description
+    stored = await warn_escalation.get_rule(db, GUILD, rule.id)
+    assert stored is not None and stored.enabled is False
+
+    # 処置を自分で実行できる権限があれば操作できる。
+    manager.guild_permissions = discord.Permissions(manage_guild=True, ban_members=True)
+    await cog.warnrule_toggle.callback(cog, ctx, rule.id, "on")
+    toggled = await warn_escalation.get_rule(db, GUILD, rule.id)
+    assert toggled is not None and toggled.enabled is True
+
+
+async def test_a_stage_stops_after_two_failed_attempts(db: Database) -> None:
+    """失敗のやり直しは 1 回まで（権限が直らないまま警告のたびに試し続けない）。"""
+    await warn_escalation.create_rule(db, guild_id=GUILD, threshold=1, action="kick", enabled=True)
+    await _warn(db)
+    for _ in range(warn_escalation.MAX_ATTEMPTS):
+        picked = await warn_escalation.plan(db, GUILD, USER)
+        assert picked is not None
+        firing_id = await warn_escalation.claim(db, picked, user_id=USER)
+        assert firing_id is not None
+        await warn_escalation.finish(db, firing_id, status="failed", reason="Bot の権限不足")
+    await _warn(db)
+    assert await warn_escalation.plan(db, GUILD, USER) is None, "2 回失敗した段階は打ち切る"
+    assert len(await warn_escalation.firings_for_user(db, GUILD, USER)) == warn_escalation.MAX_ATTEMPTS
+
+
+async def test_claim_revalidates_the_rule(db: Database) -> None:
+    """選んだあとにルールが OFF・変更・削除されたら発動しない。"""
+    rule = await warn_escalation.create_rule(
+        db, guild_id=GUILD, threshold=1, action="timeout", duration_seconds=600, enabled=True
+    )
+    await _warn(db)
+    picked = await warn_escalation.plan(db, GUILD, USER)
+    assert picked is not None
+    # OFF にされた。
+    await warn_escalation.update_rule(db, GUILD, rule.id, enabled=False)
+    assert await warn_escalation.claim(db, picked, user_id=USER) is None
+    # ON に戻しても、処置が変わっていたら確保しない。
+    await warn_escalation.update_rule(db, GUILD, rule.id, enabled=True, action="ban")
+    assert await warn_escalation.claim(db, picked, user_id=USER) is None, "選んだときと処置が違う"
+    # 世代が違えば確保しない（本文・理由だけの変更でも）。
+    latest = await warn_escalation.get_rule(db, GUILD, rule.id)
+    assert latest is not None
+    fresh = await warn_escalation.plan(db, GUILD, USER)
+    assert fresh is not None
+    await warn_escalation.update_rule(db, GUILD, rule.id, reason="方針変更")
+    assert await warn_escalation.claim(db, fresh, user_id=USER, expected_revision=fresh.rule.revision) is None
+    # 削除されたら確保しない。
+    newest = await warn_escalation.plan(db, GUILD, USER)
+    assert newest is not None
+    await warn_escalation.delete_rule(db, GUILD, rule.id)
+    assert await warn_escalation.claim(db, newest, user_id=USER) is None
+
+
+async def test_a_stale_claim_is_treated_as_unknown_and_retried(db: Database) -> None:
+    """処理が中断して `claimed` のまま残った回は、時間が経てばやり直せる。"""
+    rule = await warn_escalation.create_rule(db, guild_id=GUILD, threshold=1, action="kick", enabled=True)
+    await _warn(db)
+    old = (datetime.now(UTC) - timedelta(seconds=warn_escalation.STALE_CLAIM_SECONDS + 60)).isoformat()
+    await db.write(
+        "INSERT INTO warn_rule_firings (guild_id, rule_id, user_id, threshold, warn_count, action,"
+        " duration_seconds, status, reason, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, '', ?, ?)",
+        (GUILD, rule.id, USER, 1, 1, "kick", 0, "claimed", old, old),
+    )
+    picked = await warn_escalation.plan(db, GUILD, USER)
+    assert picked is not None, "中断した回は発動済みにしない"
+    firing_id = await warn_escalation.claim(db, picked, user_id=USER)
+    assert firing_id is not None
+    firings = await warn_escalation.firings_for_user(db, GUILD, USER)
+    assert {item.status for item in firings} == {"failed", "claimed"}
+    assert any("結果不明" in item.reason for item in firings)
+
+
+async def test_escalation_does_not_shorten_a_longer_timeout(bot, db: Database) -> None:
+    cog = bot.get_cog("Admin")
+    await guild_settings.update_settings(db, GUILD, dry_run=False)
+    guild = _guild()
+    actor = _member(member_id=9, position=40, permissions=discord.Permissions(manage_guild=True))
+    member = _member()
+    _attach(guild, member)
+    member.timed_out_until = datetime.now(UTC) + timedelta(days=3)
+    await warn_escalation.create_rule(
+        db, guild_id=GUILD, threshold=1, action="timeout", duration_seconds=600, enabled=True
+    )
+    ctx = _ctx(bot, guild, actor)
+    await cog.warn.callback(cog, ctx, member, "荒らし")
+    assert not member.timeout.await_count, "短いタイムアウトで解除を早めない"
+    assert "自動処置に失敗しました" in ctx.send.await_args.kwargs["embed"].description
+    firings = await warn_escalation.recent_firings(db, GUILD)
+    assert [firing.status for firing in firings] == ["failed"]
+    assert "より長いタイムアウト" in firings[0].reason
+
+
+async def test_warnrule_changes_are_audited(bot, db: Database) -> None:
+    from services import logging as audit_service
+
+    await audit_service.save_config(db, GUILD, enabled=True, log_channel_id=555)
+    cog = bot.get_cog("Admin")
+    guild = _guild()
+    actor = _member(member_id=9, position=40, permissions=discord.Permissions(manage_guild=True, kick_members=True))
+    ctx = _ctx(bot, guild, actor)
+    await cog.warnrule_add.callback(cog, ctx, 3, "kick")
+    rule = (await warn_escalation.list_rules(db, GUILD))[0]
+    await cog.warnrule_toggle.callback(cog, ctx, rule.id, "on")
+    await cog.warnrule_remove.callback(cog, ctx, rule.id)
+    cursor = await db.conn.execute(
+        "SELECT detail FROM audit_log_events WHERE guild_id = ? AND event_type = ? ORDER BY id",
+        (GUILD, "warn_rule_admin_action"),
+    )
+    rows = await cursor.fetchall()
+    await cursor.close()
+    assert len(rows) == 3
+    assert "追加" in rows[0]["detail"] and "ON" in rows[1]["detail"] and "削除" in rows[2]["detail"]
+
+
+async def test_update_normalizes_the_action_before_comparing(db: Database) -> None:
+    """`TIMEOUT` のような大文字も受け、処置を変えたときだけ前の長さを引き継がない。"""
+    rule = await warn_escalation.create_rule(db, guild_id=GUILD, threshold=3, action="timeout", duration_seconds=600)
+    same, changes = await warn_escalation.update_rule(db, GUILD, rule.id, action="TIMEOUT", reason="方針")
+    assert same.action == "timeout" and same.duration_seconds == 600
+    assert set(changes) == {"reason"}, "処置が同じなら長さは引き継ぐ"
+    with pytest.raises(warn_escalation.WarnRuleError, match="タイムアウト以外"):
+        await warn_escalation.update_rule(db, GUILD, rule.id, action="kick", duration_seconds=600)
+    switched, changes = await warn_escalation.update_rule(db, GUILD, rule.id, action="kick")
+    assert switched.duration_seconds == 0 and "duration_seconds" in changes

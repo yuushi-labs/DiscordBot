@@ -1668,11 +1668,26 @@ Bot が投稿できること（`view_channel` / `send_messages` / `embed_links`�
 - **同じルールは同じユーザーに 1 回だけ**。発動の権利は `warn_rule_firings` の
   `UNIQUE (guild_id, rule_id, user_id)`（`status != 'failed'` の部分索引）を条件付きで確保し（`claim()`）、
   確保できた 1 件だけが実際の処置を行う。**同じユーザーに同時に警告が来ても二重に処置しない**。
+- `claim()` は**同じトランザクションの中でルールを読み直し**、存在・ON・しきい値・処置・タイムアウトの長さ・
+  （渡されていれば）設定の世代が「選んだとき」と一致するときだけ確保する。`plan()` と確保の間に
+  OFF・変更・削除されたルールでは処置しない。
 - 処置の結果は `applied`（実行済み）/ `skipped`（見送り）/ `failed`（失敗）として残す。
   **対象側の理由で見送った段階はやり直さない**（除外が後で外れても、その段階は発動済みとして扱う）。
-  **Bot 側の理由（権限不足）で失敗した段階だけは、次の警告でもう一度だけ試す**（部分索引で `failed` を除く）。
+  **Bot 側の理由（権限不足・より長いタイムアウト中・Discord の失敗）で失敗した段階は、次の警告で
+  もう一度だけ試す**（部分索引で `failed` を除き、`MAX_ATTEMPTS = 2` に達したら打ち切る。
+  権限が直らないまま警告のたびに処置を試し続けない）。
+- 処理中のプロセス停止などで `claimed` のまま残った発動は、`STALE_CLAIM_SECONDS`（15 分）を過ぎたら
+  「結果不明」の `failed` として扱い、次の警告でやり直せる（`claimed` のまま永久に段階を塞がない）。
+  確保したあとの処理は例外・キャンセルでも結果を必ず `finish()` で残す。
 - ギルドが**ドライラン（お試し監視モード）中は処置しない**。発動の確保もしないので、ドライランを OFF にしたあとの
-  次の警告で発動する。予定は `/warn` の応答・`/warnrule list`・詳細監査ログ（`warn_escalation`）に出す。
+  次の警告で発動する。予定は `/warn` の応答・`/warnrule list`・詳細監査ログ（`warn_escalation`）に出す
+  （ドライラン中は発動の記録に行を作らないため、一覧の「最近の発動」には出ない）。確保の直後にも
+  ドライランを読み直し、その間に切り替わっていたら処置せず `failed`（やり直し対象）にする。
+- 処置の**直前にメンバーをキャッシュ → REST で取り直し**、その最新の状態で安全保護を判定する
+  （警告の確認から処置までの間にロールが付いた人を、古いロール情報で処置しない）。退出していれば見送る。
+- **タイムアウトは短くしない**: すでに設定より長いタイムアウトがかかっている場合は処置しない（`failed`）。
+- キック・BAN はサーバーから外れると DM を送れなくなるため、**処置の前に本人へ DM** で知らせる。
+  処置を実行したあと `punishments` に記録できなかった場合は、応答と記録にその旨を残す（処置は取り消せない）。
 
 #### 3. 安全保護（fail-closed）
 
@@ -1692,10 +1707,18 @@ Bot が投稿できること（`view_channel` / `send_messages` / `embed_links`�
 - コマンド: `.!warnrule`（案内。親グループは `fallback` がないためスラッシュには出ない）・`/warnrule list`（管理者/Mod ロール）・
   `/warnrule add`・`edit`・`toggle`・`remove`（変更系は `manage_guild`）。`toggle` の応答は「変更前 → 変更後」。
   `duration` は `10分`・`1時間`・`1時間30分`・`30秒`（数字だけなら分）、`window` は `全期間`・`7日`・`30日`。
+  処置をタイムアウト以外にするときに長さを明示した場合は取り違えとして断る。
   **既存の `/warn`（単発の警告）はそのまま**（グループ化せず、別名のグループを足した）。
+- **ルールを変える人には、その処置と同じ Discord 権限を求める**（`manage_guild` に加えて、タイムアウトは
+  `moderate_members`・キックは `kick_members`・BAN は `ban_members`）。自動処置は Bot の権限で動くため、
+  その処置を自分では実行できない人がルールを作れると権限の範囲を超えた処置を指示できてしまう。
+  `edit`・`toggle` は変更後の処置（toggle は現在の処置）で判定する。
+- コマンドの変更も詳細監査ログに `warn_rule_admin_action` として残す（`toggle` は `revision` を条件にする）。
 - Web: `/guilds/{id}/warn`（「🧩 機能設定」配下。**11 画面目**）。一覧・追加・1 件ごとの変更・ON/OFF・削除と、
   直近 10 件の発動（対象・しきい値・処置・結果・理由）。CSRF＋`write_guild_access()`、権限は Discord の
-  `/warnrule` と同じ `MANAGE_GUILD`。監査は `warn_rule.create` / `update` / `toggle` / `delete`、
+  `/warnrule` と同じ `MANAGE_GUILD`＋その処置の権限。**変更・ON/OFF・削除のフォームは設定の世代 `revision` を
+  必ず送り、欠落・不正な値は「読み込み直してください」として受け付けない**（世代の無いリクエストで
+  同時編集の検知をすり抜けさせない）。監査は `warn_rule.create` / `update` / `toggle` / `delete`、
   詳細監査ログが ON のギルドでは `warn_rule_admin_action` にも残す。
 
 #### 5. データ
@@ -1710,9 +1733,12 @@ Bot が投稿できること（`view_channel` / `send_messages` / `embed_links`�
 
 `tests/test_warn_escalation.py`（入力の解釈・ルールの検証/上限/しきい値の一意性・`revision` の同時編集検出・
 警告回数の期間集計・発動ルールの選択（高いしきい値・OFF を選ばない・未発動のみ）・同じ段階の一度だけ発動・
-同時確保で 1 件だけ・`failed` の再試行と `skipped` の再試行なし・`/warn` からのタイムアウト/キック/BAN・
-所有者/Bot/管理者/除外ロール/権限不足の見送り・ドライラン・ルール判定が失敗しても警告は記録・監査ログ）と、
-`tests/test_web_warn_rules.py`（画面・403・CSRF・作成は既定 OFF・入力検証・`revision` の照合・ON/OFF・削除・監査ログ・`MANAGE_GUILD` 保持者可）を追加。
+同時確保で 1 件だけ・`failed` の再試行（`MAX_ATTEMPTS` で打ち切り）・`skipped` の再試行なし・
+確保時のルール再検証（OFF・変更・削除・世代違い）・中断した `claimed` のやり直し・`/warn` からの
+タイムアウト/キック/BAN・より長いタイムアウトを短くしないこと・所有者/Bot/管理者/除外ロール/権限不足の見送り・
+ドライラン・ルール判定が失敗しても警告は記録・監査ログ・`/warnrule` の各サブコマンドと処置ごとの権限要求）と、
+`tests/test_web_warn_rules.py`（画面・403・CSRF・作成は既定 OFF・入力検証・`revision` の欠落/不一致の拒否・
+ON/OFF・削除・監査ログ・処置の権限が無い `MANAGE_GUILD` 保持者の拒否）を追加。
 
 ---
 
@@ -1756,8 +1782,9 @@ Bot が投稿できること（`view_channel` / `send_messages` / `embed_links`�
 
 | 日付 | 決定内容 |
 | --- | --- |
-| 2026-12-15 | **第 18 弾: 警告の累積オート処置（Warn Escalation）を実装**。サーバーごとのルール（しきい値 1〜50・しきい値は一意／対象期間 全期間 or 直近 N 日／処置 タイムアウト・キック・BAN／タイムアウトの長さ／理由／ON/OFF、既定 OFF・1 ギルド 20 件）を `/warnrule add\|list\|edit\|toggle\|remove` と Web の「🧩 機能設定」配下 `/guilds/{id}/warn`（11 画面目）の両方で管理。`/warn` の記録後に**警告 1 件につき 1 ルールだけ**発動し、条件を満たす未発動のルールのうち**いちばん高いしきい値**（同点は重い処置）を選ぶ。発動の権利は `warn_rule_firings` の `UNIQUE (guild_id, rule_id, user_id)`（`status != 'failed'` の部分索引）で確保し、同時の警告でも二重処置しない。対象側の理由（サーバー所有者・Bot 自身/アカウント・Bot 以上/同位のロール・管理者/Mod ロール・除外ロール・`administrator`/`manage_guild`）は**見送り**として記録してやり直さず、Bot の権限不足は**失敗**として次の警告で 1 回だけやり直す（fail-closed、判定不能も処置しない）。ドライラン中は確保もせず予定だけを残す。処置は `punishments`（実行者なし）・処罰ログ・本人 DM・詳細監査ログ `warn_escalation` に残し、どこで失敗しても警告の記録は壊さない。ルールの同時編集は `revision` で検知。スキーマ v27（`warn_rules` / `warn_rule_firings`）。回帰テスト（`tests/test_warn_escalation.py` / `tests/test_web_warn_rules.py`）を追加 |
-| 2026-12-15 | **Cue（Slack）の低優先度指摘 1 点を反映（PR #44）**。`tests/test_announce.py` に、`channel.send()` のゲートの中で OFF にする（＝送信を始めた後に設定が変わる）境界テストを追加し、**送信を始めた 1 件は送り切る**こと（SPEC 9.21。送信記録は世代が変わるため新しい設定の行には数えず、ON に戻しても確保済みの回は二度送らない）を決定的に固定した |(1) `[高]` 抽選の開始は**最初から「準備中」（`ended = 1`）で登録し、描画に成功したときだけ `activate()` で開催中にする**ようにし、描画失敗時は登録と投稿を取り消し（削除にも失敗したら準備中のまま）ため、**あとから「0 人当選の締切」が走る有効な孤児を残さない**（`/giveaway start` も同じ）。(2) `[高〜中]` 定期アナウンスの送信は、確保の条件に `revision` を加え、確保後と `channel.send()` 直前に最新の行を読み直して見出し・名前だけの編集も最新内容で送り、OFF・削除・投稿先の変更なら見送る（`channel.send()` 後に OFF にされた 1 件は取り消せないことを SPEC 9.21 に明記）。(3) `[中]` `announcements.revision`（作成時 1・設定編集で +1）を追加し、`claim_slot` / `mark_sent` / `mark_error` のすべてで CAS 条件に含めて、本文・見出し・名前だけの編集後に古い送信結果が新しい設定を上書きしないようにした。(4) `[中]` `/tag delete` も作者本人の削除は `expected_author_id` 付き DELETE と結果確認にし、確認から削除までの間に差し替えられたタグを消さない。(5) `[中]` 抽選は常に Embed なので、実行者と Bot 双方の `embed_links` を事前に確認し（`cogs/ui.embed_usable_problem()`）、誰のどの権限が足りないかを案内する。(6) `[中]` `mark_sent` は `last_sent_slot` を条件にして同じ回を二度計上しない。スキーマ v26（`announcements.revision` / `last_sent_slot`）。回帰テストを追加 |
+| 2026-12-15 | **第 18 弾: 警告の累積オート処置（Warn Escalation）を実装**。サーバーごとのルール（しきい値 1〜50・しきい値は一意／対象期間 全期間 or 直近 N 日／処置 タイムアウト・キック・BAN／タイムアウトの長さ／理由／ON/OFF、既定 OFF・1 ギルド 20 件）を `/warnrule add\|list\|edit\|toggle\|remove` と Web の「🧩 機能設定」配下 `/guilds/{id}/warn`（11 画面目）の両方で管理。`/warn` の記録後に**警告 1 件につき 1 ルールだけ**発動し、条件を満たす未発動のルールのうち**いちばん高いしきい値**（同点は重い処置）を選ぶ。発動の権利は `warn_rule_firings` の `UNIQUE (guild_id, rule_id, user_id)`（`status != 'failed'` の部分索引）で確保し、同時の警告でも二重処置しない。対象側の理由（サーバー所有者・Bot 自身/アカウント・Bot 以上/同位のロール・管理者/Mod ロール・除外ロール・`administrator`/`manage_guild`）は**見送り**として記録してやり直さず、Bot の権限不足は**失敗**として次の警告で 1 回だけやり直す（fail-closed、判定不能も処置しない）。ドライラン中は確保もせず予定だけを残す。処置は `punishments`（実行者なし）・処罰ログ・本人 DM・詳細監査ログ `warn_escalation` に残し、どこで失敗しても警告の記録は壊さない。ルールの同時編集は `revision` で検知。確保時にルールを読み直して OFF・変更・削除を検知し、失敗は 2 回で打ち切り（中断した `claimed` は 15 分でやり直し可）、ルールの変更には処置ごとの Discord 権限（`moderate_members` / `kick_members` / `ban_members`）も要求、Web の変更系は `revision` 必須、処置の前にメンバーを取り直し・DM を送り・長いタイムアウトは短くしない。スキーマ v27（`warn_rules` / `warn_rule_firings`）。回帰テスト（`tests/test_warn_escalation.py` / `tests/test_web_warn_rules.py`）を追加 |
+| 2026-12-15 | **Cue（Slack）の低優先度指摘 1 点を反映（PR #44）**。`tests/test_announce.py` に、`channel.send()` のゲートの中で OFF にする（＝送信を始めた後に設定が変わる）境界テストを追加し、**送信を始めた 1 件は送り切る**こと（SPEC 9.21。送信記録は世代が変わるため新しい設定の行には数えず、ON に戻しても確保済みの回は二度送らない）を決定的に固定した |
+| 2026-12-15 | **Cue（Slack）の再レビュー 6 点を反映（PR #44）**。(1) `[高]` 抽選の開始は**最初から「準備中」（`ended = 1`）で登録し、描画に成功したときだけ `activate()` で開催中にする**ようにし、描画失敗時は登録と投稿を取り消し（削除にも失敗したら準備中のまま）ため、**あとから「0 人当選の締切」が走る有効な孤児を残さない**（`/giveaway start` も同じ）。(2) `[高〜中]` 定期アナウンスの送信は、確保の条件に `revision` を加え、確保後と `channel.send()` 直前に最新の行を読み直して見出し・名前だけの編集も最新内容で送り、OFF・削除・投稿先の変更なら見送る（`channel.send()` 後に OFF にされた 1 件は取り消せないことを SPEC 9.21 に明記）。(3) `[中]` `announcements.revision`（作成時 1・設定編集で +1）を追加し、`claim_slot` / `mark_sent` / `mark_error` のすべてで CAS 条件に含めて、本文・見出し・名前だけの編集後に古い送信結果が新しい設定を上書きしないようにした。(4) `[中]` `/tag delete` も作者本人の削除は `expected_author_id` 付き DELETE と結果確認にし、確認から削除までの間に差し替えられたタグを消さない。(5) `[中]` 抽選は常に Embed なので、実行者と Bot 双方の `embed_links` を事前に確認し（`cogs/ui.embed_usable_problem()`）、誰のどの権限が足りないかを案内する。(6) `[中]` `mark_sent` は `last_sent_slot` を条件にして同じ回を二度計上しない。スキーマ v26（`announcements.revision` / `last_sent_slot`）。回帰テストを追加 |
 | 2026-12-15 | **第 17 弾: Web ダッシュボード拡充（タグ・抽選の Web 化と定期アナウンス `announce`）を実装**。ユーザーの「コマンドでできることはダッシュボードでも」の 3 本目。🏷️ タグ（一覧・作成・本文変更・削除。上書き・削除は Discord の `/tag` と同じく登録者本人か `manage_messages`）、🎁 抽選（開始・編集・締切・再抽選。投稿と結果発表は `bot_bridge` の `giveaway.create` / `edit` / `end` / `reroll` で Cog の処理をそのまま実行し、Bot 未起動なら理由を表示して実行しない。権限は `MANAGE_GUILD`）、📢 定期アナウンス（新規 `cogs/announce.py`・`services/announce.py`。毎日／毎週の決まった時刻に Embed を投稿。既定 OFF・明示 opt-in、時刻は IANA タイムゾーンで解釈して夏時間も自動、送信の前にローカルの予定時刻を冪等キーとして条件付き UPDATE で確保し同じ回を二度投稿しない、`AllowedMentions.none()`、投稿先の権限を送信の直前に再確認、`/announce list\|add\|edit\|toggle\|test\|remove`、削除は確認 Button）を追加。3 画面とも CSRF＋`write_guild_access()`・サーバー側の権限拒否・監査ログ（`tag_admin_action` / `giveaway_admin_action` / `announce_admin_action` / `announce_sent`）を通す。スキーマ v25（`announcements`）。`cogs/README.md`・`services/README.md`・`web/README.md` を同時更新 |
 | 2026-12-14 | **第 16 弾: 自動ボイスチャンネル（Temp Voice）を実装**。ハブ VC（`/tempvoice setup` で指定。省略時は「➕ 部屋を作る」を作成）に入った人へ個人専用の VC を作って移動し、部屋主用のコントロールパネル（ロック・非表示・人数制限・部屋名・譲渡・キック・引き継ぎ）を設定された**テキストチャンネル**へ投稿する（ボイスチャンネルのチャットには Bot から投稿できず、カテゴリの 50 チャンネル上限も圧迫しないため）。ギルドごとの明示 opt-in（既定 OFF）。同時入室は `(ギルド, ユーザー)` 単位のロック＋`(guild_id, owner_id)` の一意索引で二重生成を防ぎ、既存の部屋があれば移動だけ。1 人 1 部屋・ギルド全体の同時部屋数（既定 20・1〜100）・カテゴリ 50 チャンネル・ギルド 500 チャンネルを `creation_problem()` で判定し、上限では作らず DM で案内。空室はチャンネル単位のロックで削除直前に人数を取り直し、Discord の削除が成功（または NotFound）してから行を消す（ハブ VC は消さない）。`on_ready` で起動時の孤児掃除（0 人の部屋・消えたチャンネルの記録・部屋主不在時の譲渡）。ロック・非表示は `@everyone` の上書きと部屋主の個別許可だけで行い危険な権限は渡さず、部屋名・案内のメンションは無効化。`/tempvoice status` `enable` `disable` `delete`（確認 Button）を追加し、`/help` に「🔊 ボイス」ジャンルを追加。Web には「🧩 機能設定」配下の `/guilds/{id}/tempvoice` を追加。`services/tempvoice.py`（Discord 非依存）と `cogs/tempvoice.py` に分離し、スキーマ v24（`tempvoice_settings` / `temp_voice_channels`）。回帰テスト（同時入室の二重生成防止、既存部屋の再利用、ギルド上限・カテゴリ上限・権限不足の拒否、空室の二重削除防止と再確認、ハブ VC を消さないこと、部屋主の自動譲渡、起動時の孤児掃除、パネルの権限検証・ロック・人数制限・部屋名・譲渡・キック・引き継ぎ、設定の削除、監査ログ、Web の保存・CSRF・権限・チャンネル種別・同時編集）を追加 |
 | 2026-12-14 | **第 15 弾: 認証パネル（Verify）を実装**。`/verify setup`（`manage_roles`＋Bot 権限）で「✅ 認証する」ボタン付きの Embed を投稿し、押した人に認証済みロールを付与（任意で未認証ロールを剥奪）。認証方式は `button`（ワンクリック）と `math`（Modal の計算問題・10 分・3 回）で、**`button` は押すだけで通る簡易ゲート**であることを `/verify` の案内・設置時の警告・Web 画面・SPEC 9.19 に明記し、ギルドごとの明示 opt-in（既定 OFF）とした。ボタン（`verify:panel:start`）と Modal（`verify:math:answer`）は固定 `custom_id`＋`timeout=None` の永続 View として `cog_load()` で登録し、再起動後も動作する（計算問題は DB の出題と照合）。認証済み/未認証ロールは、危険な権限・`@everyone`・`managed`・Bot の最上位ロール以上・チャンネル権限の上書き・予約ロールとの重なり・同一指定を **保存時と付与時の両方** で検証し、判断できないときは付与しない（fail-closed）。連打は `(ギルド, ユーザー)` 単位のロックで直列化し、付与後もメンバーに実際に付いたかを確認する（冪等）。Bot アカウントの押下は拒否。認証成功は `verify_success`、拒否は `verify_denied` として詳細監査ログに記録する。`/verify status` `publish` `enable` `disable` `delete` を追加し、`/verify` を `/help` の「ロール・案内」に分類。Web には「🧩 機能設定」配下の `/guilds/{id}/verify` を追加し、設定の保存（`services/role_validation` で再検証・ロール変更は `ADMINISTRATOR`）と `bot_bridge`（`verify.publish` / `verify.delete`）経由の送信・削除を実装。`services/verify.py`（Discord 非依存）と `cogs/verify.py` に分離し、`services/role_conflicts` に `verify_role_ids` を追加（予約ロールとの重なり）。スキーマ v23（`verify_settings` / `verify_challenges`）。回帰テスト（危険権限ロールの保存・付与拒否、Bot 階層、Bot ユーザー、二重付与の防止、ロール削除済み、fail-closed、再起動後の永続 View 登録、計算問題の照合、Web の CSRF・権限・監査ログ）を追加 |

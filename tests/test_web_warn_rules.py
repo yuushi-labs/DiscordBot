@@ -84,6 +84,15 @@ async def _audit_actions(path: Path) -> list[str]:
         await database.close()
 
 
+async def _create_rule_for(path: Path, guild_id: int, *, threshold: int = 3, **kwargs):
+    database = Database(path)
+    await database.connect()
+    try:
+        return await warn_escalation.create_rule(database, guild_id=guild_id, threshold=threshold, **kwargs)
+    finally:
+        await database.close()
+
+
 async def _seed_rule(path: Path, *, threshold: int = 3, **kwargs) -> int:
     database = Database(path)
     await database.connect()
@@ -188,7 +197,8 @@ def test_create_requires_csrf(seeded, snapshot):  # noqa: F811
     assert _run(_rules(seeded)) == []
 
 
-def test_manage_guild_holder_can_manage_rules(seeded, snapshot):  # noqa: F811
+def test_manage_guild_without_the_action_permission_is_refused(seeded, snapshot):  # noqa: F811
+    """ "サーバー管理" だけでは BAN / キック / タイムアウトのルールを作れない（Bot の権限で実行するため）。"""
     with TestClient(_app(seeded)) as client:
         me = login(client)
         response = client.post(
@@ -196,9 +206,8 @@ def test_manage_guild_holder_can_manage_rules(seeded, snapshot):  # noqa: F811
             data={"csrf": me["csrf"], "threshold": "5", "window_days": "0", "action": "kick"},
             follow_redirects=False,
         )
-        assert "saved=1" in response.headers["location"]
-    rules = _run(_rules(seeded, guild_id=MANAGE_GUILD_ONLY))
-    assert len(rules) == 1 and rules[0].threshold == 5
+        assert "「メンバーをキック」の権限がない" in _error(response)
+    assert _run(_rules(seeded, guild_id=MANAGE_GUILD_ONLY)) == []
 
 
 # --------------------------------------------------------------------------- #
@@ -276,7 +285,7 @@ def test_delete_removes_the_rule_and_records_audit(seeded, snapshot):  # noqa: F
         me = login(client)
         response = client.post(
             f"/guilds/{GUILD}/warn/{rule_id}/delete",
-            data={"csrf": me["csrf"]},
+            data={"csrf": me["csrf"], "revision": "1"},
             follow_redirects=False,
         )
         assert "saved=1" in response.headers["location"]
@@ -296,3 +305,58 @@ def test_actions_require_manage_guild(seeded, snapshot):  # noqa: F811
         ):
             response = client.post(path, data={"csrf": me["csrf"], **payload}, follow_redirects=False)
             assert response.status_code == 403, path
+
+
+def test_missing_or_stale_revision_is_rejected(seeded, snapshot):  # noqa: F811
+    """世代が無い・古いリクエストでは、保存・ON/OFF・削除をしない（同時編集をすり抜けさせない）。"""
+    rule_id = _run(_seed_rule(seeded))
+    with TestClient(_app(seeded)) as client:
+        me = login(client)
+        base = {
+            "csrf": me["csrf"],
+            "threshold": "3",
+            "window_days": "0",
+            "action": "timeout",
+            "duration_value": "10",
+            "duration_unit": "minutes",
+        }
+        missing = client.post(f"/guilds/{GUILD}/warn/{rule_id}", data=base, follow_redirects=False)
+        assert "読み込み直して" in _error(missing)
+        stale = client.post(f"/guilds/{GUILD}/warn/{rule_id}", data={**base, "revision": "9"}, follow_redirects=False)
+        assert "変更されました" in _error(stale)
+
+        no_revision_toggle = client.post(
+            f"/guilds/{GUILD}/warn/{rule_id}/toggle", data={"csrf": me["csrf"], "state": "on"}, follow_redirects=False
+        )
+        assert "読み込み直して" in _error(no_revision_toggle)
+
+        no_revision_delete = client.post(
+            f"/guilds/{GUILD}/warn/{rule_id}/delete", data={"csrf": me["csrf"]}, follow_redirects=False
+        )
+        assert "読み込み直して" in _error(no_revision_delete)
+        stale_delete = client.post(
+            f"/guilds/{GUILD}/warn/{rule_id}/delete",
+            data={"csrf": me["csrf"], "revision": "9"},
+            follow_redirects=False,
+        )
+        assert "変更されました" in _error(stale_delete)
+
+    rules = _run(_rules(seeded))
+    assert len(rules) == 1 and rules[0].enabled is False and rules[0].revision == 1
+
+
+def test_toggle_requires_the_permission_of_the_rule_action(seeded, snapshot):  # noqa: F811
+    """BAN の権限が無い `MANAGE_GUILD` 保持者は、BAN のルールを ON にできない。"""
+    _run(_create_rule_for(seeded, MANAGE_GUILD_ONLY, action="ban"))
+    rules = _run(_rules(seeded, guild_id=MANAGE_GUILD_ONLY))
+    rule_id = rules[0].id
+    with TestClient(_app(seeded)) as client:
+        me = login(client)
+        response = client.post(
+            f"/guilds/{MANAGE_GUILD_ONLY}/warn/{rule_id}/toggle",
+            data={"csrf": me["csrf"], "state": "on", "revision": rules[0].revision},
+            follow_redirects=False,
+        )
+        assert "「メンバーをBAN」の権限がない" in _error(response)
+    stored = _run(_rules(seeded, guild_id=MANAGE_GUILD_ONLY))[0]
+    assert stored.enabled is False

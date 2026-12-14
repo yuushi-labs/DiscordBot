@@ -952,6 +952,9 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_warn_rule_firings_once
     WHERE status != 'failed';
 CREATE INDEX IF NOT EXISTS idx_warn_rule_firings_recent
     ON warn_rule_firings (guild_id, created_at);
+-- 警告のたびに引く「そのユーザーの発動」（`fired` の判定・履歴）を索引で絞る。
+CREATE INDEX IF NOT EXISTS idx_warn_rule_firings_user
+    ON warn_rule_firings (guild_id, user_id, rule_id);
 """
 
 

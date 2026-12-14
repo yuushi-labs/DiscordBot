@@ -25,6 +25,8 @@
     サーバー所有者・Bot 自身・Bot アカウント・Bot 以上/同位のロールを持つ人・管理者/Mod ロール・
     除外ロール・「管理者」「サーバー管理」権限を持つ人には、自動処置を行いません。該当した場合は
     「見送り」として理由を残します。判定できない場合も処置しません（fail-closed）。
+    また、ルールを変える人には、その処置と同じ Discord の権限（タイムアウトは「メンバーをタイムアウト」・
+    キック・BAN はそれぞれの権限）を求めます（自動処置は Bot の権限で実行されるため）。
   </p>
 </section>
 
@@ -70,7 +72,7 @@
             {% endfor %}
           </select>
         </span>
-        <span class="hint">19 秒以下は保存できません（最低 1 分）。現在: {{ rule.duration_label or 'なし' }}</span>
+        <span class="hint">59 秒以下は保存できません（最低 1 分・最長 28 日）。現在: {{ rule.duration_label or 'なし' }}</span>
       </label>
       <label class="field">
         <span>自動処置の理由（省略すると「警告の累積（N 回）」）</span>
@@ -92,6 +94,7 @@
     </form>
     <form method="post" action="/guilds/{{ guild.id }}/warn/{{ rule.id }}/delete" data-confirm="#{{ rule.id }} のルールを削除しますか？（発動の記録は残ります。Discord の処置は取り消しません）">
       <input type="hidden" name="csrf" value="{{ csrf }}" />
+      <input type="hidden" name="revision" value="{{ rule.revision }}" />
       <button type="submit" class="danger" {% if not can_manage %}disabled{% endif %}>削除する</button>
     </form>
   </div>
@@ -167,8 +170,10 @@
   <p class="muted">まだ発動していません。</p>
   {% endif %}
   <p class="muted">
-    同じルールは同じ人に一度だけ発動します。実行に失敗した段階（失敗）は、次の警告でもう一度だけ試します。
-    見送り（除外・ドライラン）の段階は、そのまま記録として残ります。
+    同じルールは同じ人に一度だけ発動します。実行に失敗した段階（失敗）は、次の警告でもう一度だけ試し、
+    2 回とも失敗したら（Bot の権限が直るまで）打ち切ります。除外による見送りは記録として残り、やり直しません。
+    ドライラン中は処置も確保もせず、予定だけを `/warn` の応答と詳細監査ログ（`warn_escalation`）に残します
+    （この表には出ません）。
   </p>
 </section>
 {% endblock %}

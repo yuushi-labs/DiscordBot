@@ -4696,6 +4696,28 @@ def create_app(
     def warn_rule_error(back: str, error: Exception) -> RedirectResponse:
         return RedirectResponse(f"{back}?error={quote(str(error))}", status_code=302)
 
+    WARN_REVISION_ERROR = "画面の状態を確認できませんでした。画面を読み込み直してから、もう一度お試しください。"
+
+    def warn_form_revision(form: Any) -> int:
+        """画面が送ってきた設定の世代（欠落・不正は受け付けない）。
+
+        世代が無いリクエストを通すと、古い画面からの保存が同時編集の検知をすり抜ける。
+        """
+        revision = _to_int(form.get("revision"))
+        if revision is None or revision < 1:
+            raise ValueError(WARN_REVISION_ERROR)
+        return revision
+
+    def warn_action_problem(guild: dict[str, Any], session: Session, action: str) -> str | None:
+        """その処置のルールを変えてよいか（Discord の権限を実行者にも求める）。"""
+        permission = warn_service.ACTION_PERMISSIONS.get(action)
+        if permission is None:
+            return None
+        if role_validation.can_use_permission(guild, permission, dev=session.dev):
+            return None
+        label = warn_service.ACTION_PERMISSION_LABELS.get(action, action)
+        return f"「{label}」の権限がないため、この処置のルールは変更できません（自動処置は Bot の権限で実行されます）。"
+
     @app.get("/guilds/{guild_id}/warn", response_class=HTMLResponse)
     async def warn_rules_page(
         request: Request, guild_id: int, session: Session = Depends(page_session)
@@ -4773,6 +4795,8 @@ def create_app(
         database = db(request)
         try:
             values = warn_rule_form_values(form)
+            if problem := warn_action_problem(guild, session, str(values["action"])):
+                raise ValueError(problem)
             rule = await warn_service.create_rule(
                 database,
                 guild_id=guild_id,
@@ -4809,7 +4833,10 @@ def create_app(
             return RedirectResponse(f"{back}?error={quote(ADMIN_ONLY_ERROR)}", status_code=302)
         database = db(request)
         try:
+            revision = warn_form_revision(form)
             values = warn_rule_form_values(form)
+            if problem := warn_action_problem(guild, session, str(values["action"])):
+                raise ValueError(problem)
             rule, changes = await warn_service.update_rule(
                 database,
                 guild_id,
@@ -4821,7 +4848,7 @@ def create_app(
                 reason=values["reason"],
                 updated_by=_to_int(session.user_id),
                 # 画面を開いたときの設定の世代（別の管理者が先に保存していたら上書きしない）。
-                expected_revision=_to_int(form.get("revision")),
+                expected_revision=revision,
             )
         except (ValueError, TypeError) as error:
             return warn_rule_error(back, error)
@@ -4859,6 +4886,8 @@ def create_app(
                 f"{back}?error={quote('画面の状態が古い可能性があります。再読み込みしてから、もう一度お試しください。')}",
                 status_code=302,
             )
+        if problem := warn_action_problem(guild, session, current.action):
+            return RedirectResponse(f"{back}?error={quote(problem)}", status_code=302)
         target = requested == "on"
         if target == current.enabled:
             return RedirectResponse(
@@ -4866,13 +4895,14 @@ def create_app(
                 status_code=302,
             )
         try:
+            revision = warn_form_revision(form)
             rule, _changes = await warn_service.update_rule(
                 database,
                 guild_id,
                 rule_id,
                 enabled=target,
                 updated_by=_to_int(session.user_id),
-                expected_revision=_to_int(form.get("revision")) or current.revision,
+                expected_revision=revision,
             )
         except (ValueError, TypeError) as error:
             return warn_rule_error(back, error)
@@ -4903,8 +4933,18 @@ def create_app(
             return RedirectResponse(
                 f"{back}?error={quote('ルールが見つかりません（削除された可能性があります）。')}", status_code=302
             )
-        removed = await warn_service.delete_rule(database, guild_id, rule_id)
+        try:
+            revision = warn_form_revision(form)
+        except ValueError as error:
+            return warn_rule_error(back, error)
+        removed = await warn_service.delete_rule(database, guild_id, rule_id, expected_revision=revision)
         if not removed:
+            latest = await warn_service.get_rule(database, guild_id, rule_id)
+            if latest is not None:
+                return RedirectResponse(
+                    f"{back}?error={quote('ほかの操作でこのルールが変更されました。画面を読み込み直してから、もう一度お試しください。')}",
+                    status_code=302,
+                )
             return RedirectResponse(
                 f"{back}?error={quote('削除できませんでした（ほかの操作で削除された可能性があります）。')}",
                 status_code=302,
