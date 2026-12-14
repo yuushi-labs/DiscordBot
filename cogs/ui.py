@@ -128,6 +128,17 @@ def display_reason(reason: str | None, *, default: str = "理由なし") -> str:
     return _clip(discord.utils.escape_markdown(text), REASON_MAX_LENGTH)
 
 
+def bot_can_post(channel: Any, me: Any) -> bool:
+    """Bot がそのチャンネルに Embed を投稿できるか（見られない・権限不明なら False）。"""
+    if me is None:
+        return False
+    try:
+        permissions = channel.permissions_for(me)
+    except Exception:  # noqa: BLE001 - 権限を計算できないチャンネルは使わない
+        return False
+    return bool(getattr(permissions, "send_messages", False) and getattr(permissions, "embed_links", False))
+
+
 def channel_has_view_deny(channel: Any) -> bool:
     """ロール・メンバー単位の上書きで「チャンネルを見る」を拒否している人がいるか。
 
@@ -188,6 +199,9 @@ def guild_validation_snapshot(guild: discord.Guild) -> dict[str, Any]:
                 # スターボードの転載元の検証に使う（NSFW・「見る」を拒否された人がいるか）。
                 "nsfw": bool(getattr(channel, "nsfw", False)),
                 "restricted": channel_has_view_deny(channel),
+                # 自動ボイスチャンネルの投稿先（代替）が使えるか。Bot がメッセージと埋め込みを
+                # 送れるかを Web 側でも確かめるため（実行時の判定と同じ基準）。
+                "bot_can_send": bot_can_post(channel, me),
                 # 自動ボイスチャンネルの画面で、いま部屋にいる人（部屋主の表示名）を出すために使う。
                 # テキストチャンネルの `members` は「見られる人全員」を返して重いので、声のチャンネルだけ。
                 "voice_members": voice_members_payload(channel),

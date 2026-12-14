@@ -3852,7 +3852,7 @@ def create_app(
         if panel_channel_id is None and hub_entry is not None:
             category_of_hub = hub_entry.get("category_id")
             fallback = any(
-                str(channel.get("category_id")) == str(category_of_hub)
+                str(channel.get("category_id")) == str(category_of_hub) and channel.get("bot_can_send", True)
                 for channel in _snapshot_channels(guild_id)
                 if _is_text_entry(channel)
             )

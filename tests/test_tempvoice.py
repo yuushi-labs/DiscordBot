@@ -2461,6 +2461,35 @@ def test_tempvoice_save_rechecks_an_unchanged_panel_destination_when_enabling(se
     assert asyncio.run(_settings(seeded)).enabled is False  # 保存しない
 
 
+def test_tempvoice_save_requires_a_panel_destination_the_bot_can_post_to(seeded, snapshot):  # noqa: F811
+    """投稿先が空でも、ハブのカテゴリのテキストチャンネルに Bot が投稿できなければ保存しない。"""
+    bot_bridge.set_snapshot(
+        {
+            **SNAPSHOT,
+            "guilds": [
+                {
+                    **SNAPSHOT["guilds"][0],
+                    "channels": [
+                        {**channel, "bot_can_send": False, "category_id": CATEGORY_ID}
+                        if channel["id"] == PANEL_ID
+                        else channel
+                        for channel in SNAPSHOT["guilds"][0]["channels"]
+                    ],
+                },
+                SNAPSHOT["guilds"][1],
+            ],
+        }
+    )
+    with TestClient(_app(seeded)) as client:
+        me = login(client)
+        response = client.post(
+            f"/guilds/{GUILD}/tempvoice",
+            data=_form(me["csrf"], panel_channel_id=""),
+            follow_redirects=False,
+        )
+        assert "投稿先を選んでください" in _redirect_error(response)
+
+
 def test_tempvoice_save_requires_a_usable_panel_destination(seeded, snapshot):  # noqa: F811
     with TestClient(_app(seeded)) as client:
         me = login(client)
