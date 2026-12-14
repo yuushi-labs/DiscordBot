@@ -38,6 +38,7 @@ from services import (
     guild_settings,
     heat,
     moderation,
+    role_conflicts,
     role_validation,
     sessions,
     tuning,
@@ -51,6 +52,7 @@ from services import rolepanel as rolepanel_service
 from services import starboard as starboard_service
 from services import sticky as sticky_service
 from services import tickets as ticket_service
+from services import verify as verify_service
 from services.database import Database
 from services.moderation import ACTION_LABELS as PUNISHMENT_LABELS
 from web.auth import (
@@ -3251,6 +3253,310 @@ def create_app(
                 ),
             )
         return RedirectResponse(f"/guilds/{guild_id}/backup?saved=1", status_code=302)
+
+    # ---------------------------------------------------------- 認証パネル（Web）
+    VERIFY_LABELS = {
+        "enabled": "認証の受け付け",
+        "mode": "認証方式",
+        "channel_id": "投稿チャンネル",
+        "verified_role_id": "認証済みロール",
+        "unverified_role_id": "未認証ロール",
+        "title": "パネルのタイトル",
+        "description": "パネルの説明文",
+    }
+
+    def verify_role_label(roles: list[dict[str, Any]], role_id: int | None) -> str:
+        """監査ログ用にロール名（無ければ ID）を返す。"""
+        if not role_id:
+            return "未設定"
+        for role in roles:
+            if str(role.get("id")) == str(role_id):
+                return f"@{role.get('name')}"
+        return f"`{role_id}`"
+
+    def verify_problems(snapshot: dict[str, Any] | None, current: verify_service.VerifySettings) -> list[str]:
+        """画面に出す「このままだと動かない」理由（Bot の判定と同じ基準）。"""
+        problems: list[str] = []
+        if current.verified_role_id is not None:
+            problem = role_validation.grant_role_problem(snapshot, current.verified_role_id, label="認証済みロール")
+            if problem:
+                problems.append(problem)
+        if current.posted and current.channel_id is not None and snapshot is not None:
+            channel = _snapshot_channel_map(snapshot).get(int(current.channel_id))
+            if channel is None:
+                problems.append(
+                    f"投稿先のチャンネル `{current.channel_id}` が見つかりません（削除された可能性があります）。"
+                    "設定で選び直してから、送信し直してください。"
+                )
+        elif not current.posted and current.configured:
+            problems.append("パネルがまだ投稿されていません。「パネルを送信 / 更新」を押してください。")
+        return problems
+
+    @app.get("/guilds/{guild_id}/verify", response_class=HTMLResponse)
+    async def verify_page(request: Request, guild_id: int, session: Session = Depends(page_session)) -> HTMLResponse:
+        """認証パネル（`verify`）の設定画面（`/verify setup` と同じ項目）。"""
+        guild = await guild_access(session, guild_id)
+        database = db(request)
+        current = await verify_service.get_settings(database, guild_id)
+        snapshot = bot_bridge.find_guild(guild_id)
+        settings_row = await guild_settings.get_settings(database, guild_id)
+        roles = (snapshot or {}).get("roles") or []
+        # 画面の候補からは、危険な権限・外部連携・Bot より上のロールを外す（保存時にも拒否する）。
+        assignable_roles = (
+            [
+                role
+                for role in roles
+                if role_validation.grant_role_problem(
+                    snapshot, role.get("id"), label="認証ロール", allow_private_channels=True
+                )
+                is None
+            ]
+            if snapshot is not None
+            else []
+        )
+        channel_map = _snapshot_channel_map(snapshot)
+        channel = channel_map.get(int(current.channel_id)) if current.channel_id else None
+        return render(
+            request,
+            "verify.html",
+            session=session,
+            guild=guild,
+            active="verify",
+            settings=current,
+            mode_labels=verify_service.MODE_LABELS,
+            channels=text_channels(guild_id),
+            roles=roles,
+            assignable_roles=assignable_roles,
+            channel_name=str(channel.get("name")) if channel else None,
+            verified_role_label=verify_role_label(roles, current.verified_role_id),
+            unverified_role_label=verify_role_label(roles, current.unverified_role_id),
+            quarantine_role_id=settings_row.quarantine_role_id,
+            bot_online=snapshot is not None,
+            bot_running=bot_bridge.has_action_runner(),
+            can_manage=role_validation.can_change_role_settings(guild, dev=session.dev),
+            can_assign_roles=role_validation.can_assign_role_hierarchy(guild, dev=session.dev),
+            problems=verify_problems(snapshot, current),
+            private_channel_grants=role_validation.private_channel_grants(snapshot, current.verified_role_id),
+            saved=request.query_params.get("saved"),
+            deleted=request.query_params.get("deleted"),
+            error=request.query_params.get("error"),
+        )
+
+    @app.post("/guilds/{guild_id}/verify")
+    async def verify_save(request: Request, guild_id: int, session: Session = Depends(page_session)):
+        """認証パネルの設定（方式・ロール・投稿先・文面・ON/OFF）を保存する。"""
+        form = await request.form()
+        payload = dict(form)
+        check_csrf(request, session, payload)
+        guild = await write_guild_access(session, guild_id)
+        database = db(request)
+        back = f"/guilds/{guild_id}/verify"
+        current = await verify_service.get_settings(database, guild_id)
+        snapshot = bot_bridge.find_guild(guild_id)
+        roles = (snapshot or {}).get("roles") or []
+        try:
+            mode = verify_service.validate_mode(str(form.get("mode") or current.mode))
+            title = verify_service.clean_title(str(form.get("title") or ""))
+            description = verify_service.clean_description(str(form.get("description") or ""))
+            verified_role_id = _require_int(form.get("verified_role_id"), field_name="認証済みロール")
+            unverified_role_id = _require_int(form.get("unverified_role_id"), field_name="未認証ロール")
+            channel_id = _require_int(form.get("channel_id"), field_name="投稿チャンネル")
+        except ValueError as error:
+            return RedirectResponse(f"{back}?error={quote(str(error))}", status_code=302)
+        if verified_role_id is None:
+            return RedirectResponse(f"{back}?error={quote('認証済みロールを選んでください。')}", status_code=302)
+        if channel_id is None:
+            return RedirectResponse(
+                f"{back}?error={quote('パネルを投稿するテキストチャンネルを選んでください。')}", status_code=302
+            )
+        if not role_validation.can_change_role_settings(guild, dev=session.dev):
+            return RedirectResponse(
+                f"{back}?error={quote('認証パネルの設定には管理者、または「サーバー管理」と「ロールの管理」の両方の権限が必要です。')}",
+                status_code=302,
+            )
+        # 危険な権限・Bot の階層・予約ロールとの重なりは、保存時にも必ず検証する（保存が漏れても付与時に再検証）。
+        problems = role_validation.grant_role_problems(
+            snapshot, [verified_role_id], label="認証済みロール", allow_private_channels=True
+        )
+        if unverified_role_id is not None:
+            problems += role_validation.grant_role_problems(
+                snapshot, [unverified_role_id], label="未認証ロール", allow_private_channels=True
+            )
+        if problems:
+            return RedirectResponse(f"{back}?error={quote(' / '.join(problems))}", status_code=302)
+        if unverified_role_id is not None and unverified_role_id == verified_role_id:
+            return RedirectResponse(
+                f"{back}?error={quote('認証済みロールと未認証ロールに同じロールは指定できません。')}", status_code=302
+            )
+        settings_row = await guild_settings.get_settings(database, guild_id)
+        if unverified_role_id is not None and unverified_role_id == settings_row.quarantine_role_id:
+            return RedirectResponse(
+                f"{back}?error={quote('未認証ロールに隔離ロールは指定できません（認証で隔離が解除されてしまうため）。')}",
+                status_code=302,
+            )
+        try:
+            require_text_channel(guild_id, channel_id, label="投稿チャンネル")
+        except ValueError as error:
+            return RedirectResponse(f"{back}?error={quote(str(error))}", status_code=302)
+        if (verified_role_id, unverified_role_id) != (
+            current.verified_role_id,
+            current.unverified_role_id,
+        ) and not role_validation.can_assign_role_hierarchy(guild, dev=session.dev):
+            # 実行者が対象ロールより上位かを Web からは確認できないため、ロールの変更は管理者（Administrator）だけ。
+            return RedirectResponse(
+                f"{back}?error={quote('認証ロールの変更は管理者（Administrator）だけが行えます。')}",
+                status_code=302,
+            )
+        if await role_conflicts.conflict_problem(database, guild_id, "verify_role_ids", [verified_role_id]):
+            return RedirectResponse(
+                f"{back}?error={quote('認証済みロールが管理者/Mod・除外・隔離ロールと重なっています。設定を見直してください。')}",
+                status_code=302,
+            )
+        enabled = role_validation.flag_enabled(form.get("enabled"))
+        try:
+            settings = await verify_service.save_settings(
+                database,
+                guild_id,
+                mode=mode,
+                verified_role_id=verified_role_id,
+                unverified_role_id=unverified_role_id,
+                channel_id=channel_id,
+                title=title,
+                description=description,
+                enabled=enabled,
+                updated_by=_to_int(session.user_id),
+                # 読み取ってから保存するまでの同時編集を検知する。
+                expect_updated_at=current.updated_at if current.created_at else None,
+            )
+        except ValueError as error:
+            return RedirectResponse(f"{back}?error={quote(str(error))}", status_code=302)
+        changes = _change_lines(
+            VERIFY_LABELS,
+            {
+                key: {"old": before, "new": after}
+                for key, before, after in (
+                    ("enabled", current.enabled, settings.enabled),
+                    ("mode", current.mode, settings.mode),
+                    ("channel_id", current.channel_id, settings.channel_id),
+                    ("verified_role_id", current.verified_role_id, settings.verified_role_id),
+                    ("unverified_role_id", current.unverified_role_id, settings.unverified_role_id),
+                    ("title", current.title, settings.title),
+                    ("description", current.description, settings.description),
+                )
+                if before != after
+            },
+            describe=lambda key, before, after: (
+                f"{VERIFY_LABELS[key]}: {verify_role_label(roles, before)} → {verify_role_label(roles, after)}"
+                if key in {"verified_role_id", "unverified_role_id"}
+                else None
+            ),
+        )
+        if changes:
+            await record_module_change(
+                database,
+                guild_id,
+                session,
+                action="verify.update",
+                event_type="verify_settings_update",
+                changes=changes,
+            )
+        return RedirectResponse(f"{back}?saved=1", status_code=302)
+
+    @app.post("/guilds/{guild_id}/verify/panel")
+    async def verify_panel_publish(request: Request, guild_id: int, session: Session = Depends(page_session)):
+        """保存済みの設定でパネルを送信（同じチャンネルなら同じメッセージを更新）する。"""
+        form = await request.form()
+        check_csrf(request, session, dict(form))
+        guild = await write_guild_access(session, guild_id)
+        if not role_validation.can_change_role_settings(guild, dev=session.dev):
+            return RedirectResponse(
+                f"/guilds/{guild_id}/verify?error={quote('パネルの送信には管理者、または「サーバー管理」と「ロールの管理」の両方の権限が必要です。')}",
+                status_code=302,
+            )
+        database = db(request)
+        current = await verify_service.get_settings(database, guild_id)
+        if not current.configured:
+            return RedirectResponse(
+                f"/guilds/{guild_id}/verify?error={quote('先に認証済みロールを選んで保存してください。')}",
+                status_code=302,
+            )
+        if not bot_bridge.has_action_runner():
+            return RedirectResponse(
+                f"/guilds/{guild_id}/verify?error={quote('Bot が起動していないため、パネルを送信できません。Bot を起動してからもう一度お試しください。')}",
+                status_code=302,
+            )
+        try:
+            result = await bot_bridge.run_action(
+                "verify.publish",
+                {"guild_id": guild_id, "actor_id": session.user_id, "actor_name": session.name},
+            )
+        except Exception as error:  # noqa: BLE001 - Bot 側の失敗は画面に理由を出す
+            logger.exception("Web から認証パネルを送信できませんでした guild=%s", guild_id)
+            return RedirectResponse(
+                f"/guilds/{guild_id}/verify?error={quote(f'パネルを送信できませんでした: {error}')}",
+                status_code=302,
+            )
+        if not result.get("ok"):
+            reason = str(result.get("reason") or "パネルを送信できませんでした。")
+            return RedirectResponse(f"/guilds/{guild_id}/verify?error={quote(reason)}", status_code=302)
+        await record_module_change(
+            database,
+            guild_id,
+            session,
+            action="verify.publish",
+            event_type="verify_panel_publish",
+            changes=[f"パネルを投稿しました（メッセージ ID `{result.get('message_id')}`）"],
+            target_id=_to_int(result.get("message_id")),
+            summary="パネルを送信 / 更新",
+        )
+        return RedirectResponse(f"/guilds/{guild_id}/verify?saved=panel", status_code=302)
+
+    @app.post("/guilds/{guild_id}/verify/delete")
+    async def verify_panel_delete(request: Request, guild_id: int, session: Session = Depends(page_session)):
+        """投稿したパネルを削除する（Bot がメッセージも消す）。"""
+        form = await request.form()
+        check_csrf(request, session, dict(form))
+        guild = await write_guild_access(session, guild_id)
+        if not role_validation.can_change_role_settings(guild, dev=session.dev):
+            return RedirectResponse(
+                f"/guilds/{guild_id}/verify?error={quote('パネルの削除には管理者、または「サーバー管理」と「ロールの管理」の両方の権限が必要です。')}",
+                status_code=302,
+            )
+        database = db(request)
+        current = await verify_service.get_settings(database, guild_id)
+        if not current.posted and not current.configured:
+            return RedirectResponse(
+                f"/guilds/{guild_id}/verify?error={quote('認証パネルが設置されていません。')}", status_code=302
+            )
+        if bot_bridge.has_action_runner():
+            try:
+                result = await bot_bridge.run_action(
+                    "verify.delete", {"guild_id": guild_id, "actor_id": session.user_id}
+                )
+            except Exception as error:  # noqa: BLE001 - Bot 側の失敗は画面に理由を出す
+                logger.exception("Web から認証パネルを削除できませんでした guild=%s", guild_id)
+                return RedirectResponse(
+                    f"/guilds/{guild_id}/verify?error={quote(f'パネルを削除できませんでした: {error}')}",
+                    status_code=302,
+                )
+            if not result.get("ok"):
+                reason = str(result.get("reason") or "パネルを削除できませんでした。")
+                return RedirectResponse(f"/guilds/{guild_id}/verify?error={quote(reason)}", status_code=302)
+        else:
+            # Bot が動いていなくても登録は解除できる（Discord 上のメッセージは残る）。
+            await verify_service.set_panel_message(database, guild_id, message_id=None, channel_id=None)
+            await verify_service.set_enabled(database, guild_id, False)
+            await verify_service.clear_guild_challenges(database, guild_id)
+        await record_module_change(
+            database,
+            guild_id,
+            session,
+            action="verify.delete",
+            event_type="verify_panel_delete",
+            changes=["認証パネルを削除しました"],
+            summary="パネルの削除",
+        )
+        return RedirectResponse(f"/guilds/{guild_id}/verify?deleted=1", status_code=302)
 
     # ---------------------------------------------------------------------- api
     @app.get("/api/me")

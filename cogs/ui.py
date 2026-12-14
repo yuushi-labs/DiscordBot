@@ -323,17 +323,23 @@ def channel_overwrite_entries(guild: discord.Guild) -> dict[int, dict[int, tuple
     return entries
 
 
-def role_channel_overwrite_problem(guild: discord.Guild, role: discord.Role) -> str | None:
+def role_channel_overwrite_problem(
+    guild: discord.Guild, role: discord.Role, *, allow_private_channels: bool = False
+) -> str | None:
     """チャンネル権限の上書きで危険な権限・非公開チャンネルの閲覧が付いていないか。
 
     ロールパネル・welcome の自動付与・隔離ロールは、ロール全体の危険権限に加えて
     チャンネル単位の上書きでも権限を上げられるため、付与の直前にあわせて確認する。
+    `allow_private_channels=True` は認証パネルの認証済みロール専用（非公開チャンネルを
+    見せることが目的のため）。危険な権限の上書きはこの指定でも拒否する。
     """
     entries = channel_overwrite_entries(guild).get(role.id)
     if not entries:
         return None
     channel_names = {channel.id: channel.name for channel in guild.channels if hasattr(channel, "name")}
-    return role_validation.channel_access_problem(role.name, entries, channel_names=channel_names)
+    return role_validation.channel_access_problem(
+        role.name, entries, channel_names=channel_names, allow_private_channels=allow_private_channels
+    )
 
 
 def reserved_role_problem(role: discord.Role, settings: GuildSettings) -> str | None:
@@ -392,6 +398,7 @@ def role_assign_problem(
     *,
     actor: discord.abc.User | discord.Member | None,
     allow_dangerous: bool = False,
+    allow_private_channels: bool = False,
 ) -> str | None:
     """「Bot が付与できるか」「実行者より下か」「危険権限を持たないか」をまとめて検証する。"""
     problems: list[str] = []
@@ -404,7 +411,9 @@ def role_assign_problem(
             f"`{role.name}` は危険な権限（{names}）を持つため、この設定では付与できません。"
             "必要な場合は Discord のサーバー設定から直接付与してください。"
         )
-    if not allow_dangerous and (reason := role_channel_overwrite_problem(guild, role)):
+    if not allow_dangerous and (
+        reason := role_channel_overwrite_problem(guild, role, allow_private_channels=allow_private_channels)
+    ):
         problems.append(reason)
     return "\n".join(problems) if problems else None
 

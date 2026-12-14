@@ -18,6 +18,7 @@ COGS = (
     "cogs.backup",
     "cogs.antiraid",
     "cogs.rolepanel",
+    "cogs.verify",
     "cogs.welcome",
     "cogs.tickets",
     "cogs.polls",

@@ -44,8 +44,9 @@ async def current_role_groups(db: Database, guild_id: int) -> dict[str, list[int
         "quarantine_role_id": [],
         "auto_role_ids": [],
         "panel_role_ids": [],
+        "verify_role_ids": [],
     }
-    # ロールの重なり判定に使うため、3 つの読み取りを同じ読み取りブロックで行う。
+    # ロールの重なり判定に使うため、読み取りはすべて同じ読み取りブロックで行う。
     async with db.read() as conn:
         cursor = await conn.execute(
             "SELECT admin_role_ids, exempt_role_ids, quarantine_role_id FROM guild_settings WHERE guild_id = ?",
@@ -75,12 +76,21 @@ async def current_role_groups(db: Database, guild_id: int) -> dict[str, list[int
         cursor = await conn.execute("SELECT role_ids FROM rolepanel_panels WHERE guild_id = ?", (int(guild_id),))
         rows = await cursor.fetchall()
         await cursor.close()
+        # 認証パネルで配るロール（認証済みロール）も、予約ロールと重ねられない。
+        cursor = await conn.execute("SELECT verified_role_id FROM verify_settings WHERE guild_id = ?", (int(guild_id),))
+        verify_row = await cursor.fetchone()
+        await cursor.close()
     panel_roles: list[int] = []
     for panel in rows:
         for role_id in _parse_ids(panel["role_ids"]):
             if role_id not in panel_roles:
                 panel_roles.append(role_id)
     groups["panel_role_ids"] = panel_roles
+    if verify_row is not None and verify_row["verified_role_id"] is not None:
+        try:
+            groups["verify_role_ids"] = [int(verify_row["verified_role_id"])]
+        except (TypeError, ValueError):
+            groups["verify_role_ids"] = []
     return groups
 
 
@@ -89,7 +99,14 @@ async def conflict_problem(db: Database, guild_id: int, group: str, role_ids: li
 
     変更する項目だけを差し替え、他の項目は保存済みの値で判定する。
     """
-    if group not in {"admin_role_ids", "exempt_role_ids", "quarantine_role_id", "auto_role_ids", "panel_role_ids"}:
+    if group not in {
+        "admin_role_ids",
+        "exempt_role_ids",
+        "quarantine_role_id",
+        "auto_role_ids",
+        "panel_role_ids",
+        "verify_role_ids",
+    }:
         return None
     if not role_ids:
         return None

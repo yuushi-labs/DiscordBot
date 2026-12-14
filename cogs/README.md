@@ -2,7 +2,7 @@
 
 **このリポジトリの Cogs 構成をひと目で分かるようにするカタログです。**
 
-> 第 1 弾（コア土台・オーナー Cog・`/setup`・管理・荒らし対策）、第 2 弾（ページ制 `/help`・ロールパネル・ウェルカム・チケット・投票・リマインダー・タグ・AFK・抽選・便利ツール・情報統計）、第 3 弾（人気 Bot の口コミを踏まえた UX 改良と Web ダッシュボード）、第 9 弾（レベル・XP `levels`）・第 10 弾（スティッキーメッセージ `sticky`）・第 11 弾の第 1 段階（サーバー構成バックアップ `backup`）・バックアップ第 2 段階（ドライラン差分表示）・バックアップ第 3 段階（安全モード復元）・第 11 弾の第 2 段階（不正 Bot 追加・外部 Bot/Webhook 監視 `bot_guard`）・第 13 弾（スターボード `starboard`）に合わせて更新済み。`cogs/` を変更したら、**同一コミット / PR 内で**このファイルを更新してください（[`../AGENTS.md`](../AGENTS.md) 第 2 章・厳守）。
+> 第 1 弾（コア土台・オーナー Cog・`/setup`・管理・荒らし対策）、第 2 弾（ページ制 `/help`・ロールパネル・ウェルカム・チケット・投票・リマインダー・タグ・AFK・抽選・便利ツール・情報統計）、第 3 弾（人気 Bot の口コミを踏まえた UX 改良と Web ダッシュボード）、第 9 弾（レベル・XP `levels`）・第 10 弾（スティッキーメッセージ `sticky`）・第 11 弾の第 1 段階（サーバー構成バックアップ `backup`）・バックアップ第 2 段階（ドライラン差分表示）・バックアップ第 3 段階（安全モード復元）・第 11 弾の第 2 段階（不正 Bot 追加・外部 Bot/Webhook 監視 `bot_guard`）・第 13 弾（スターボード `starboard`）・第 15 弾（認証パネル `verify`）に合わせて更新済み。`cogs/` を変更したら、**同一コミット / PR 内で**このファイルを更新してください（[`../AGENTS.md`](../AGENTS.md) 第 2 章・厳守）。
 
 ## 目的
 
@@ -35,6 +35,7 @@
 | `cogs/starboard.py` | スターボード: リアクション（既定 ⭐）を集めたメッセージを、指定した転載先チャンネルへ Embed で紹介する | `.!starboard`（引数なし）`/starboard status` `toggle` `channel` `threshold` `emoji` `allow` `disallow` `list`（すべて `administrator`） | なし（確認ボタンを使わない） | 依存: `services/starboard`・`services/logging`（設定・管理操作の監査記録）。ギルドごとの opt-in（既定 OFF）。転載対象は明示許可制で、許可の設定時・リアクション受信時・転載の実行直前に公開（`@everyone` が閲覧可能）かつ非 NSFW かを検証。自己スターと Bot は数えず、転載は 1 メッセージ 1 件（メッセージ単位ロック＋DB の確保 → 記録）。送信はすべて `AllowedMentions.none()` |
 | `cogs/antiraid.py` | 荒らし対策: Heat 式アンチスパム（ソルト対策・分散スパム）・JoinGate・`/panic`・Anti-Nuke・不正な Bot 追加/外部 Bot・Webhook 監視 | `/panic on` `/panic off` `/antiraid status` `/antibot` | あり（検知ログの誤検知解除 Button・緊急ロックダウン確認/解除パネル） | 依存: `services/heat`・`antispam`・`raid`・`antinuke`・`bot_guard`・`detections`・`lockdown`・`slowmode`・`view_state`・`punishment_notice`。処罰時は対象へ理由付き DM。隔離ロールの付与直前にも危険権限・チャンネル上書き・Bot 階層を再検証し、不適合ならタイムアウトで代用。不正な Bot 追加は監査ログの対象 ID 一致（今回の参加時刻以降）で実行者を特定し、オーナー・管理者（`administrator` / `manage_guild`）・管理者/Mod ロール・除外ロールだけを正規として通す。許可外の Bot 本体は実行者を特定できなくても停止し、実行者へのタイムアウト・ロール剥離は特定できたときだけ行う |
 | `cogs/rolepanel.py` | ロールパネル: セレクトでロールを付け外しするパネルと設定管理 | `/rolepanel` `/rolepanel create` `/rolepanel add` `/rolepanel remove` `/rolepanel edit` `/rolepanel delete` `/rolepanel repost` `/rolepanel list` | あり（ロール選択セレクト・表示更新 Button・所持ロール確認 Button） | 依存: `services/rolepanel`。パネルごとの専用ID（Embed 左下）で操作し、`panel_id` はオートコンプリート対応。複数選択は選んだ全ロールを一括処理。階層不足は「Bot のロールを上へ」と具体的に案内。付与の直前に管理者/除外/隔離ロール・危険権限・チャンネル権限の上書き（非公開チャンネル閲覧など）を再検証して配らない。`create` のロール省略時は実行者限定の `RoleSelect`、確定時に全ロールを再検証 |
+| `cogs/verify.py` | 認証パネル（Verify）: 「✅ 認証する」ボタン（または計算問題）で認証済みロールを付与。任意で未認証ロールを剥奪 | `/verify` `/verify setup` `/verify status` `/verify publish` `/verify enable` `/verify disable` `/verify delete` | あり（✅ 認証する Button・計算問題の Modal） | 依存: `services/verify`・`services/role_conflicts`・`services/guild_settings`・`services/logging`（認証の成功・拒否を記録）。ギルドごとの明示 opt-in（既定 OFF）。`button` 方式は押すだけで通る簡易ゲート（Web 画面と SPEC 9.19 に明記）。保存時・付与時の両方で危険な権限・Bot の階層・チャンネル権限の上書き・予約ロールとの重なりを検証し、判断できないときは付与しない（fail-closed）。同一人物の連打は (ギルド, ユーザー) 単位のロックで直列化し、既に持っている場合は何もしない（冪等）。Web からの送信・削除は `web_publish` / `web_delete`（`bot_bridge` の `verify.publish` / `verify.delete`） |
 | `cogs/welcome.py` | 入室・退室メッセージ（Embed タイトル・カラー）と自動ロール | `/welcome` `/welcome setup` `/welcome status` | あり（プレビュー・テスト送信・ON/OFF Button） | 依存: `services/welcome`。ライブプレビューとロール階層の警告つき。参加時の付与直前に管理者/除外/隔離ロール・危険権限・チャンネル権限の上書きを再検証して配らない |
 | `cogs/tickets.py` | サポートチケット: パネル設置（選択式のサポートロール・タイトル編集）・専用チャンネル作成・担当者・担当解除・終了＋会話ログ | `/ticket` `/ticket panel` `/ticket edit` `/ticket list` `/ticket add` `/ticket remove` `/ticket unclaim` `/ticket close` `/ticket status` | あり（作成 Button・担当 Button・担当解除 Button・閉じる確認 Button） | 依存: `services/tickets`・`services/guild_settings`（ログ）。終了時に Markdown の Transcript を添付。送信の直前にログチャンネルの非公開を再確認し、公開なら添付しない |
 | `cogs/polls.py` | ボタン式の投票・アンケート（リアルタイム集計・手動/自動締切） | `/poll` | あり（選択肢 5 つ＋自分の投票確認・取り消し・締切 Button） | 依存: `services/polls`・`services/duration`。`duration` 指定で `tasks.loop` が自動締切 |
@@ -533,6 +534,44 @@
 - `single` は Carl-bot の「unique」と同じく、別のロールを選ぶと他の対象ロールを自動で外す。
 - **複数選択（`multi`）はセレクトで選ばれたロールをすべて処理**し、付け外しを `add_roles` / `remove_roles` の一括呼び出しにする。結果は「付けた／外したロール」と「変更できなかったロール（理由付き）」を 1 つのエフェメラル Embed にまとめる。
 - ロールの付け外しは本人の操作なので、実行者はパネルの利用者（権限不要）。設定変更コマンドは `manage_roles` を要求する。
+
+## cogs/verify.py — 認証パネル（Verify）
+
+- **機能概要**: 「✅ 認証する」ボタン付きのパネルを 1 枚投稿し、押した人へ認証済みロール（`verified_role_id`）を付ける。任意で未認証ロール（`unverified_role_id`）を外す。認証方式は `button`（ワンクリック）と `math`（Modal で計算問題）の 2 種類で、**`button` は押すだけで通る簡易的なゲート**（荒らし・セルフボット対策としては弱い。`SPEC.md` 9.19 と Web 画面に明記）。
+- **ロード方法**: 常時ロード。`cog_load()` で `VerifyPanelView`（Button）と `MathVerifyModal`（Modal）を `bot.add_view()` に登録する（どちらも `timeout=None` ＋固定 `custom_id`）。
+- **依存**: `services/verify`（設定・計算問題）・`services/role_conflicts`（予約ロールとの重なり）・`services/guild_settings`（管理者/Mod・除外・隔離ロール）・`services/logging`（認証の成功・拒否の記録）。
+- **opt-in**: ギルドごとに明示的に ON にしたときだけ動く（`verify_settings.enabled` の既定は OFF）。`/verify setup`・Web の保存で ON になる。
+
+### コマンド
+
+| コマンド | 種別 | 権限 | 説明 | 主な引数 |
+| --- | --- | --- | --- | --- |
+| `/verify` | ハイブリッド | 全員 | 使い方の案内（`button` は簡易ゲートである旨も表示） | なし |
+| `/verify setup` | ハイブリッド | `manage_roles`＋Bot 権限 | パネルを設置（投稿済みなら同じメッセージを更新）。保存時に検証し、通らなければ投稿しない | `verified_role`（必須） `unverified_role`（任意） `channel` `mode` `title` `description` |
+| `/verify status` | ハイブリッド | 全員 | 現在の設定（方式・ロール・投稿先・ON/OFF）と、動かない原因を表示 | なし |
+| `/verify publish` | ハイブリッド | `manage_roles`＋Bot 権限 | 保存済みの設定で投稿し直す（同じチャンネルなら同じメッセージを更新） | `channel`（任意） |
+| `/verify enable` | ハイブリッド | `manage_roles` | 認証を受け付ける状態に戻す | なし |
+| `/verify disable` | ハイブリッド | `manage_roles` | 一時停止（パネルは残る。出題中の計算問題も消す） | なし |
+| `/verify delete` | ハイブリッド | `manage_roles` | パネルのメッセージを消し、登録を解除して停止（ロールの設定は残る） | なし |
+
+### 永続 View / Modal
+
+| `custom_id` | 種類 | 対象の持ち方 | 説明 |
+| --- | --- | --- | --- |
+| `verify:panel:start` | Button | `interaction.guild.id` → `verify_settings`（`message_id` を照合） | 認証を開始（`button` は即時付与、`math` は計算問題の Modal を出す） |
+| `verify:math:answer` | Modal | `(guild_id, user_id)` → `verify_challenges` | 計算問題の答えを送信（固定 `custom_id` の Modal として `add_view` 登録） |
+| `verify:math:input` | TextInput | 同上 | 答えの入力欄（答えは DB の出題と照合するため、再起動後も判定できる） |
+
+### 安全対策
+
+- **保存時と付与時の両方で検証**: 認証済みロールは、危険な権限（`administrator` / `manage_guild` / `manage_roles` / `manage_channels` / `kick_members` / `ban_members` / `moderate_members` / ほか `services/tuning.DANGEROUS_ROLE_PERMISSIONS`）・外部連携（`managed`）・`@everyone`・**Bot の最上位ロール以上**・チャンネル権限の上書きの**危険な権限**・予約ロール（管理者/Mod・除外・隔離）との重なりを、`/verify setup`・Web の保存・付与の直前にそれぞれ検証する。1 つでも通らなければ **ロールを付けない**（fail-closed）。
+- **未認証の隔離を前提にした例外**: 認証済みロールの「非公開チャンネルを閲覧できる」上書きだけは許可する（`@everyone` 拒否＋認証済みロール許可、という認証パネルの典型的な使い方のため）。ロールパネル・自動付与は従来どおり拒否し、認証パネルだけが `allow_private_channels=True` を渡す。対象チャンネルは設置時・`/verify status`・Web 画面に注意として表示し、上書きの**危険な権限**は許可しない。
+- **冪等性**: 付与は `(ギルド, ユーザー)` 単位のロックで直列化し、ロック内でメンバーを取り直して「すでに持っているか」を確認する（連打で二重付与しない）。付与の応答が成功でも、メンバーにロールが付いていなければ失敗として扱う。
+- **Bot は対象外**: Bot アカウントの押下は受け付けない（ボタン・Modal の両方）。
+- **ロール削除済み**: 認証済みロールが見つからない場合は付与せず、管理者へ連絡するよう案内する（監査ログにも `role_missing` を残す）。
+- **監査ログ**: 認証成功は `verify_success`、検証失敗・拒否は `verify_denied`（理由: `bot_user` / `disabled` / `role_missing` / `role_not_allowed` / `forbidden` / `http_error` / `role_not_applied` / `member_lookup_failed` / `unexpected_error`）として、`logging` が ON のギルドで詳細監査ログに残る（記録の失敗で認証結果は変えない）。
+- **古いパネル**: `verify_settings.message_id` と押されたメッセージが違う場合は「設定し直されています」と案内する（古いパネルからロールを配らない）。
+- 計算問題は 1 問 10 分・3 回まで。押し直すと新しい問題に切り替わり、正解・上限到達・期限切れで出題を消す。
 
 ## cogs/welcome.py — ウェルカム
 

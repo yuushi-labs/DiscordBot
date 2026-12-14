@@ -17,7 +17,7 @@ from typing import Any
 
 import aiosqlite
 
-SCHEMA_VERSION = 22
+SCHEMA_VERSION = 23
 
 SCHEMA_V1 = """
 CREATE TABLE IF NOT EXISTS schema_version (
@@ -754,6 +754,45 @@ ALTER TABLE ticket_panels ADD COLUMN description TEXT NOT NULL DEFAULT '';
 """
 
 
+# v23: 認証パネル（Verify Panel）。
+#
+# - `verify_settings` はギルドごとに 1 件（1 サーバー 1 パネル）。投稿したパネルの
+#   メッセージ ID・チャンネルもここに保存し、再起動後も同じパネルとして扱う。
+# - `verified_role_id` は認証成功時に付けるロール。`unverified_role_id` は任意で、
+#   認証時に外すロール（未認証ロールを運用しているサーバー向け）。
+# - `verify_challenges` は計算問題の出題と正解（ユーザーごとに 1 件・再出題で上書き）。
+#   桁あふれしない短い整数だけを保存し、正解は平文で持つ（推測しても意味がない値）。
+SCHEMA_V23 = """
+CREATE TABLE IF NOT EXISTS verify_settings (
+    guild_id           INTEGER PRIMARY KEY,
+    enabled            INTEGER NOT NULL DEFAULT 0,
+    mode               TEXT    NOT NULL DEFAULT 'button',
+    channel_id         INTEGER,
+    message_id         INTEGER,
+    verified_role_id   INTEGER,
+    unverified_role_id INTEGER,
+    title              TEXT    NOT NULL DEFAULT '',
+    description        TEXT    NOT NULL DEFAULT '',
+    created_at         TEXT    NOT NULL,
+    updated_at         TEXT    NOT NULL,
+    updated_by         INTEGER
+);
+
+CREATE TABLE IF NOT EXISTS verify_challenges (
+    guild_id   INTEGER NOT NULL,
+    user_id    INTEGER NOT NULL,
+    question   TEXT    NOT NULL,
+    answer     TEXT    NOT NULL,
+    attempts   INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT    NOT NULL,
+    expires_at TEXT    NOT NULL,
+    PRIMARY KEY (guild_id, user_id)
+);
+CREATE INDEX IF NOT EXISTS idx_verify_challenges_expires
+    ON verify_challenges (expires_at);
+"""
+
+
 MIGRATIONS: tuple[tuple[int, str], ...] = (
     (1, SCHEMA_V1),
     (2, SCHEMA_V2),
@@ -777,6 +816,7 @@ MIGRATIONS: tuple[tuple[int, str], ...] = (
     (20, SCHEMA_V20),
     (21, SCHEMA_V21),
     (22, SCHEMA_V22),
+    (23, SCHEMA_V23),
 )
 
 

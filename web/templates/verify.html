@@ -1,0 +1,184 @@
+{% extends "base.html" %}
+{% block title %}認証パネル{% endblock %}
+{% block content %}
+{% include "_feature_tabs.html" %}
+<section class="hero">
+  <div>
+    <h1>🛡️ 認証パネル（Verify）</h1>
+    <p class="lead">
+      サーバーに「✅ 認証する」ボタン付きのパネルを投稿し、押した人へ認証済みロールを付けます。
+      未認証ロールを運用している場合は、認証時に外すこともできます。
+    </p>
+  </div>
+</section>
+
+{% if saved == '1' %}<p class="alert alert-ok">認証パネルの設定を保存しました。パネルの見た目は「パネルを送信 / 更新」で反映されます。</p>{% endif %}
+{% if saved == 'panel' %}<p class="alert alert-ok">パネルを送信（または更新）しました。Discord のチャンネルを確認してください。</p>{% endif %}
+{% if deleted %}<p class="alert alert-ok">認証パネルを削除しました。パネルのメッセージも Bot が消しています（権限不足で消せなかった場合は、Discord 上に残ります）。</p>{% endif %}
+{% if error %}<p class="alert alert-error">{{ error }}</p>{% endif %}
+{% if not bot_online %}
+<p class="alert alert-warn">
+  Bot がこのサーバーに参加していない（または状態を取得できない）ため、ロールの表示と権限の検証ができません。
+  Bot を起動してから保存してください。
+</p>
+{% endif %}
+
+<section class="card">
+  <div class="card-head"><h2>この機能の位置づけ</h2></div>
+  <p class="small">
+    <span class="badge badge-warn">簡易ゲート</span>
+    <b>ワンクリック方式（<code>button</code>）は、ボタンを押すだけで認証できる簡易的なゲートです。</b>
+    荒らし・セルフボット対策としては弱いため、対策を強めるなら認証方式を
+    <b>計算問題（<code>math</code>）</b> にしてください。パネルは設置したサーバーだけが有効になり、
+    <b>「認証を受け付ける」を ON にしたときだけ</b>動きます（既定は OFF）。
+  </p>
+</section>
+
+<form method="post" action="/guilds/{{ guild.id }}/verify" class="stack" data-confirm="この内容で認証パネルの設定を保存しますか？">
+  <input type="hidden" name="csrf" value="{{ csrf }}" />
+
+  <section class="card">
+    <div class="card-head"><h2>状態と投稿先</h2></div>
+    <label class="check">
+      <input type="checkbox" name="enabled" value="1" {{ 'checked' if settings.enabled }} />
+      <span>認証を受け付ける（このサーバーでの明示的な ON。OFF の間はボタンを押しても案内だけ出ます）</span>
+    </label>
+    <div class="form-grid">
+      <label class="field">
+        <span>投稿チャンネル</span>
+        {% if channels %}
+        <select name="channel_id" required>
+          <option value="">選択してください</option>
+          {% for channel in channels %}
+          <option value="{{ channel.id }}" {{ 'selected' if settings.channel_id|string == channel.id|string }}>#{{ channel.name }}</option>
+          {% endfor %}
+        </select>
+        {% else %}
+        <input type="text" inputmode="numeric" name="channel_id" value="{{ settings.channel_id or '' }}" placeholder="チャンネル ID" />
+        <span class="hint">Bot が起動していないため、一覧から選べません。チャンネル ID（数字）を入力してください。</span>
+        {% endif %}
+      </label>
+      <label class="field">
+        <span>認証方式</span>
+        <select name="mode">
+          {% for key, label in mode_labels.items() %}
+          <option value="{{ key }}" {{ 'selected' if settings.mode == key }}>{{ label }}</option>
+          {% endfor %}
+        </select>
+        <span class="hint">計算問題は「7 + 5 = ?」のような式に正解すると認証します（1 問 3 回まで）。</span>
+      </label>
+    </div>
+    {% if settings.posted %}
+    <p class="muted small">
+      いまのパネル: {% if channel_name %}<b>#{{ channel_name }}</b>{% else %}チャンネル ID {{ settings.channel_id }}{% endif %}
+      ・ メッセージ ID {{ settings.message_id }}
+    </p>
+    {% else %}
+    <p class="muted small">パネルはまだ投稿されていません（設定を保存してから「パネルを送信 / 更新」を押してください）。</p>
+    {% endif %}
+  </section>
+
+  <section class="card">
+    <div class="card-head"><h2>認証で付ける / 外すロール</h2></div>
+    <div class="form-grid">
+      <label class="field">
+        <span>認証済みロール（必須）</span>
+        <select name="verified_role_id" required>
+          <option value="">選択してください</option>
+          {% for role in assignable_roles %}
+          {% if not role.is_default %}
+          <option value="{{ role.id }}" {{ 'selected' if settings.verified_role_id|string == role.id|string }}>@{{ role.name }}</option>
+          {% endif %}
+          {% endfor %}
+        </select>
+        <span class="hint">保存済み: {{ verified_role_label }}。管理者・モデレーション系の危険な権限を持つロール、外部連携（Bot）ロール、Bot の最上位ロール以上にあるロールは保存できません。</span>
+      </label>
+      <label class="field">
+        <span>未認証ロール（任意・認証時に外す）</span>
+        <select name="unverified_role_id">
+          <option value="">指定なし</option>
+          {% for role in assignable_roles %}
+          {% if not role.is_default and role.id|string != quarantine_role_id|string %}
+          <option value="{{ role.id }}" {{ 'selected' if settings.unverified_role_id|string == role.id|string }}>@{{ role.name }}</option>
+          {% endif %}
+          {% endfor %}
+        </select>
+        <span class="hint">保存済み: {{ unverified_role_label }}。隔離ロールは指定できません（認証で隔離が解除されてしまうため）。</span>
+      </label>
+    </div>
+    {% if private_channel_grants %}
+    <p class="alert alert-warn small">
+      認証済みロールは非公開チャンネル（{{ private_channel_grants|join('、') }}）を閲覧できます。
+      未認証の隔離（<code>@everyone</code> 拒否＋認証済みロール許可）のための設定か確認してください。
+      危険な権限（メッセージの管理など）を上書きで持つロールは保存できません。
+    </p>
+    {% endif %}
+    {% if not can_manage %}
+    <p class="alert alert-warn small">
+      この画面から保存するには、管理者、または「サーバー管理」と「ロールの管理」の両方の権限が必要です。
+    </p>
+    {% elif not can_assign_roles %}
+    <p class="alert alert-warn small">
+      認証ロール（付ける / 外すロール）の変更は管理者（Administrator）だけが行えます。
+      方式・投稿先・文面・ON/OFF の保存は、このまま行えます。
+    </p>
+    {% endif %}
+    <p class="alert alert-warn small">
+      Bot のロールが認証済みロールより下にあると付与に失敗します。サーバー設定 → ロール で Bot を上へ移動してください。
+    </p>
+  </section>
+
+  <section class="card">
+    <div class="card-head"><h2>パネルの文面</h2></div>
+    <label class="field">
+      <span>タイトル（最大 256 文字・空なら「サーバー認証」）</span>
+      <input type="text" name="title" value="{{ settings.title }}" maxlength="256" />
+    </label>
+    <label class="field">
+      <span>説明文（最大 2000 文字・空なら方式に合わせた既定の案内）</span>
+      <textarea name="description" rows="3" maxlength="2000">{{ settings.description }}</textarea>
+    </label>
+  </section>
+
+  <div class="actions">
+    <button class="button button-primary" type="submit">この内容で保存する</button>
+  </div>
+</form>
+
+<section class="card">
+  <div class="card-head"><h2>パネルの送信 / 更新</h2></div>
+  <p class="muted small">
+    保存済みの設定でパネルを投稿します。同じチャンネルに投稿済みなら、同じメッセージを更新します（増えません）。
+    {% if not bot_running %}<b>Bot が起動していないため、いまは実行できません。</b>{% endif %}
+  </p>
+  <form method="post" action="/guilds/{{ guild.id }}/verify/panel" class="actions" data-confirm="保存済みの設定で認証パネルを送信（または更新）しますか？">
+    <input type="hidden" name="csrf" value="{{ csrf }}" />
+    <button class="button button-primary" type="submit" {{ 'disabled' if not bot_running or not can_manage }}>パネルを送信 / 更新</button>
+    <span class="muted small">Bot が動いていないと送信できません。</span>
+  </form>
+  <form method="post" action="/guilds/{{ guild.id }}/verify/delete" class="actions" data-confirm="認証パネルを削除します（投稿したメッセージも Bot が消します）。よろしいですか？">
+    <input type="hidden" name="csrf" value="{{ csrf }}" />
+    <button class="button button-small" type="submit" {{ 'disabled' if not can_manage }}>パネルを削除</button>
+    <span class="muted small">ロールの設定は残るので、あとで設置し直せます。</span>
+  </form>
+</section>
+
+{% if problems %}
+<section class="card">
+  <div class="card-head"><h2>⚠️ 対応が必要な点</h2></div>
+  <ul class="plain-list">
+    {% for problem in problems %}<li>{{ problem }}</li>{% endfor %}
+  </ul>
+</section>
+{% endif %}
+
+<section class="card">
+  <div class="card-head"><h2>動作の確認ポイント</h2></div>
+  <ul class="plain-list small">
+    <li>ボタンは再起動後も反応します（固定 <code>custom_id</code> の永続 View）。</li>
+    <li>すでに認証済みの人が押しても、ロールは二重に付きません。</li>
+    <li>認証済みロールを削除した場合や、Bot の権限・階層が足りない場合は、ロールを付けずに案内を返します（fail-closed）。</li>
+    <li>認証の成功・拒否は、サーバーで「監査ログ」を ON にしているとき詳細監査ログに記録されます。</li>
+  </ul>
+</section>
+{% endblock %}
