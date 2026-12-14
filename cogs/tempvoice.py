@@ -846,6 +846,7 @@ class TempVoice(commands.Cog):
                     return
                 settings = live_settings
                 # カテゴリも、読み直したあとの設定で取り直す（別のカテゴリに変わっていても追従する）。
+                # 未設定ならハブ VC のカテゴリを使う（設定の説明と同じ）。
                 category = self.resolve_category(guild, settings)
                 if settings.category_id is not None and category is None:
                     # 設定されたカテゴリが消えている。未分類のチャンネルとして作らずに中断する
@@ -872,8 +873,8 @@ class TempVoice(commands.Cog):
                     owned_rooms=await tempvoice_service.count_owned(self.bot.db, guild.id, member.id),
                     guild_rooms=await tempvoice_service.count_rooms(self.bot.db, guild.id),
                     max_rooms=settings.max_rooms,
-                    category_channels=len(category.channels) if isinstance(category, discord.CategoryChannel) else None,
-                    has_category=settings.category_id is not None,
+                    category_channels=len(category.channels) if category is not None else None,
+                    has_category=category is not None,
                     guild_channels=len(guild.channels),
                 )
                 if problem:
@@ -956,15 +957,18 @@ class TempVoice(commands.Cog):
             )
 
     def resolve_category(self, guild: discord.Guild, settings: tempvoice_service.TempVoiceSettings) -> Any:
-        """設定された部屋用カテゴリを解決する（設定が無ければ `None`・消えていても `None`）。
+        """部屋を作るカテゴリを解決する。
 
-        `None` は「未分類でよい」と「設定されたカテゴリが見つからない」の両方を意味するため、
-        呼び出し側は `settings.category_id` と組み合わせて判定する。
+        設定されたカテゴリがあればそれ（見つからなければ `None`）。未設定のときは
+        ハブ VC のいまのカテゴリを使う（`/tempvoice setup` の「省略するとハブ VC と同じ
+        カテゴリ」・Web の空欄「ハブ VC と同じカテゴリ」と同じ扱い）。
         """
-        if not settings.category_id:
-            return None
-        channel = guild.get_channel(settings.category_id)
-        return channel if isinstance(channel, discord.CategoryChannel) else None
+        if settings.category_id:
+            channel = guild.get_channel(settings.category_id)
+            return channel if isinstance(channel, discord.CategoryChannel) else None
+        hub = guild.get_channel(settings.hub_channel_id) if settings.hub_channel_id else None
+        hub_category = getattr(hub, "category", None)
+        return hub_category if isinstance(hub_category, discord.CategoryChannel) else None
 
     async def move_to_room(
         self, member: discord.Member, channel: discord.VoiceChannel, room: tempvoice_service.TempRoom
@@ -1836,6 +1840,7 @@ class TempVoice(commands.Cog):
         if not room.locked and not room.hidden:
             return room
         saved = dict(room.saved_overwrites or {})
+        restore_failed = False
         if previous_owner_id is not None and previous_owner_id != room.owner_id:
             previous = await self.member_or_none(guild, previous_owner_id)
             if previous is not None:
@@ -1851,7 +1856,12 @@ class TempVoice(commands.Cog):
                         reason="部屋主が変わったため許可を元に戻す",
                     )
                 except (discord.Forbidden, discord.HTTPException):
-                    logger.info("前の部屋主の許可を戻せませんでした channel=%s", room.channel_id)
+                    # 前の部屋主（退出した人）にロック・非表示を無視して入れる許可が残るため、
+                    # 成功扱いにしない（呼び出し側が警告を出し、管理できる人が直せるようにする）。
+                    restore_failed = True
+                    logger.warning(
+                        "前の部屋主の許可を戻せませんでした channel=%s user=%s", room.channel_id, previous_owner_id
+                    )
         owner = await self.member_or_none(guild, room.owner_id)
         if owner is None:
             logger.warning("新しい部屋主が見つかりません channel=%s owner=%s", room.channel_id, room.owner_id)
@@ -1868,6 +1878,8 @@ class TempVoice(commands.Cog):
             logger.warning("新しい部屋主の許可を付けられませんでした channel=%s", room.channel_id)
             return None
         updated = await tempvoice_service.update_room(self.bot.db, room.channel_id, saved_overwrites=saved)
+        if restore_failed:
+            return None
         return updated or room
 
     # ------------------------------------------------------------------ 起動時の掃除

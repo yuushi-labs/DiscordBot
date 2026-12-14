@@ -458,6 +458,21 @@ class UnsendableTextChannel(FakeTextChannel):
         raise discord.Forbidden(SimpleNamespace(status=403, reason="Forbidden"), "no permission")
 
 
+class DenySetPermissionsVoiceChannel(FakeVoiceChannel):
+    """特定の相手への権限設定だけを拒否する部屋（復元の失敗を再現する）。"""
+
+    __slots__ = ("denied_target_id",)
+
+    def __init__(self, *args, **kwargs) -> None:
+        super().__init__(*args, **kwargs)
+        self.denied_target_id: int | None = None
+
+    async def set_permissions(self, target, *, overwrite=None, reason: str | None = None) -> None:
+        if getattr(target, "id", None) == self.denied_target_id:
+            raise discord.Forbidden(SimpleNamespace(status=403, reason="Forbidden"), "no permission")
+        await super().set_permissions(target, overwrite=overwrite, reason=reason)
+
+
 class SlowDeleteVoiceChannel(FakeVoiceChannel):
     """削除 API を待っている間に、別のイベントが走る状況を作れる部屋。"""
 
@@ -799,6 +814,30 @@ async def test_hub_join_does_not_create_an_uncategorized_room_when_the_category_
     assert guild.created == []
     assert member.dms and "カテゴリ" in member.dms[0]["embed"].description
     assert await tempvoice_service.get_room_by_owner(bot.db, GUILD, OWNER_ID) is None
+
+
+async def test_hub_join_uses_the_hub_category_when_no_category_is_configured(bot):
+    """カテゴリの設定が無いときは、ハブ VC のいまのカテゴリに作る（設定の説明どおり）。"""
+    guild = build_guild()
+    await enable(bot, category_id=None)
+    member = place_in_hub(guild, guild.add_member(FakeMember(guild, member_id=OWNER_ID)))
+
+    await temp_voice_cog(bot).handle_hub_join(member)
+
+    assert guild.created and guild.created[0]["category"].id == CATEGORY_ID
+
+
+async def test_hub_join_refuses_at_the_hub_category_limit_when_no_category_is_configured(bot):
+    guild = build_guild()
+    await enable(bot, category_id=None)
+    category = guild.get_channel(CATEGORY_ID)
+    category._test_channels.extend(SimpleNamespace(id=10_000 + index) for index in range(50))
+    member = place_in_hub(guild, guild.add_member(FakeMember(guild, member_id=OWNER_ID)))
+
+    await temp_voice_cog(bot).handle_hub_join(member)
+
+    assert guild.created == []
+    assert member.dms and "カテゴリ" in member.dms[0]["embed"].description
 
 
 async def test_the_category_is_resolved_again_after_reloading_the_settings(bot, monkeypatch):
@@ -1466,6 +1505,41 @@ async def test_a_room_can_be_transferred_while_locked(bot):
     assert (await tempvoice_service.get_room(bot.db, room.channel_id)).owner_id == MEMBER_ID
     assert channel.overwrites_for(member).connect is True
     assert channel.overwrites_for(owner) == discord.PermissionOverwrite()  # 前の部屋主の許可は外れる
+
+
+async def test_a_failed_restore_of_the_previous_owner_is_not_treated_as_success(bot):
+    """前の部屋主の許可を戻せなかったら、成功扱いにせず警告する（ロック中でも入れる状態を残さない）。"""
+    guild = build_guild()
+    await enable(bot)
+    owner = guild.add_member(FakeMember(guild, member_id=OWNER_ID))
+    member = guild.add_member(FakeMember(guild, member_id=MEMBER_ID))
+    channel = DenySetPermissionsVoiceChannel(VOICE_ID, "部屋", guild, guild.get_channel(CATEGORY_ID))
+    guild.add_channel(channel)
+    channel._test_members[:] = [member]
+    await tempvoice_service.add_room(bot.db, GUILD, channel.id, owner.id)
+    panel = guild.get_channel(PANEL_ID)
+    message = await panel.send(embed=SimpleNamespace(), view=None)
+    room = await tempvoice_service.update_room(
+        bot.db,
+        channel.id,
+        locked=True,
+        control_channel_id=PANEL_ID,
+        control_message_id=message.id,
+        saved_overwrites={
+            "everyone": {"connect": True},
+            "owner": {"view_channel": True},
+            "owner_id": owner.id,
+        },
+    )
+    channel.denied_target_id = owner.id  # 前の部屋主の許可だけ戻せない
+
+    interaction = panel_interaction(bot, guild, member, room)
+    await temp_voice_cog(bot).handle_panel_action(interaction, "claim")
+
+    assert "付け替えられませんでした" in replies(interaction)[0]["embed"].title
+    # 新しい部屋主の許可は付け、前の部屋主の許可が残ったことを黙って成功にしない。
+    assert channel.overwrites_for(member).connect is True
+    assert (await tempvoice_service.get_room(bot.db, channel.id)).owner_id == MEMBER_ID
 
 
 async def test_a_manager_can_operate_the_panel(bot):
