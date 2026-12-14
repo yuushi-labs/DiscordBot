@@ -1003,9 +1003,10 @@ class TempVoice(commands.Cog):
                         )
                     return
             room = await self.post_panel(guild, room, settings)
-            if room is None:
-                # パネルの位置を記録できなかった部屋は、部屋主が何も操作できないので作らない
-                # （移動してから「操作できない部屋」を残さない）。
+            if room is None or not room.has_panel:
+                # パネルを置けなかった部屋は、部屋主が何も操作できないので作らない
+                # （移動してから「操作できない部屋」を残さない）。`post_panel` は投稿先が無い・
+                # 送信に失敗したときも、記録の無い部屋を返す（`None` だけを見ると見落とす）。
                 await self.notify_member(
                     member,
                     "部屋を作れませんでした",

@@ -1585,6 +1585,45 @@ async def test_the_owner_is_told_when_no_panel_destination_is_available(bot):
     assert member.dms and "コントロールパネルを置けませんでした" in member.dms[0]["embed"].title
 
 
+async def test_a_new_room_is_not_left_behind_when_no_panel_destination_is_available(bot):
+    """ハブ入室からの新規作成で投稿先が無いときも、移動せず部屋を片付けて DM で案内する。
+
+    `post_panel` は投稿先が無いときも部屋を返す（記録に失敗したときの `None` とは別の形態）。
+    呼び出し側が `None` だけを見ると、操作できない部屋と記録が残る。
+    """
+    guild = build_guild(with_panel=False)
+    await enable(bot, panel_channel_id=None)
+    member = place_in_hub(guild, guild.add_member(FakeMember(guild, member_id=OWNER_ID)))
+
+    await temp_voice_cog(bot).handle_hub_join(member)
+
+    channel = guild.created[0]["channel"]
+    assert member.moved == []  # 操作できない部屋へは移さない
+    assert guild.get_channel(channel.id) is None  # 部屋は片付ける
+    assert await tempvoice_service.get_room(bot.db, channel.id) is None
+    assert await tempvoice_service.get_room_by_owner(bot.db, GUILD, OWNER_ID) is None
+    assert member.dms and "部屋を作れませんでした" in member.dms[-1]["embed"].title
+
+
+async def test_a_new_room_is_not_left_behind_when_posting_the_panel_fails(bot):
+    """新規作成でパネルを送れないときも、移動せず部屋を片付ける（投稿先なしだけに頼らない）。"""
+    guild = build_guild()
+    guild._channels.pop(PANEL_ID, None)
+    guild.channels = [item for item in guild.channels if int(item.id) != PANEL_ID]
+    guild.add_channel(UnsendableTextChannel(PANEL_ID, "sendできない", guild))
+    await enable(bot)
+    member = place_in_hub(guild, guild.add_member(FakeMember(guild, member_id=OWNER_ID)))
+
+    await temp_voice_cog(bot).handle_hub_join(member)
+
+    channel = guild.created[0]["channel"]
+    assert member.moved == []
+    assert guild.get_channel(channel.id) is None
+    assert await tempvoice_service.get_room(bot.db, channel.id) is None
+    assert await tempvoice_service.get_room_by_owner(bot.db, GUILD, OWNER_ID) is None
+    assert member.dms and "部屋を作れませんでした" in member.dms[-1]["embed"].title
+
+
 async def test_entering_a_room_without_a_panel_posts_it_again(bot):
     """パネルを置けなかった部屋でも、入り直したときに置き直す（操作できない部屋のままにしない）。"""
     guild = build_guild()
