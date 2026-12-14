@@ -2,7 +2,7 @@
 
 **Discord 側の Cog と、将来の Web ダッシュボード（`web/`）の両方から使う共通ロジックを置く場所です。**
 
-> 第 1 弾・第 2 弾・第 3 弾（UX 改良と Web ダッシュボード）・第 4 弾（口コミ改善の追加対応）・第 5 弾（自己再起動 / 一般コマンドの ephemeral 設定）・第 6 弾（サーバーサイドセッション / ダッシュボード改善）・第 7 弾（Jev AI モデレーション）・第 8 弾（詳細監査ログ）・第 9 弾（レベル・XP）・第 10 弾（スティッキーメッセージ `sticky`）・第 11 弾の第 1 段階（サーバー構成バックアップ `backup`）・バックアップ第 2 段階（ドライラン差分表示）・バックアップ第 3 段階（安全モード復元）・第 11 弾の第 2 段階（不正 Bot 追加・外部 Bot/Webhook 監視 `bot_guard`）・第 13 弾（スターボード `starboard`）・分散スパム（クロスユーザー連投）とソルト対策・UX 第 4 弾（スティッキーの Embed 化・チケットパネルの本文編集）・第 15 弾（認証パネル `verify`）・第 16 弾（自動ボイスチャンネル `tempvoice`）・第 17 弾（タグ・抽選の Web 化と定期アナウンス `announce`）に合わせて更新済み（**スキーマ v25**・48 テーブル。v20 は `rolepanel_panels.short_id`、v21 は `backup_restore_links`、v22 は `ticket_panels.title` / `description` の追加、v23 は `verify_settings` / `verify_challenges`、v24 は `tempvoice_settings` / `temp_voice_channels`、v25 は `announcements` の追加）。サービスを追加・変更・削除したら、**同一コミット / PR 内で**このファイルを更新してください（[`../AGENTS.md`](../AGENTS.md) 第 1 章・第 2 章）。
+> 第 1 弾・第 2 弾・第 3 弾（UX 改良と Web ダッシュボード）・第 4 弾（口コミ改善の追加対応）・第 5 弾（自己再起動 / 一般コマンドの ephemeral 設定）・第 6 弾（サーバーサイドセッション / ダッシュボード改善）・第 7 弾（Jev AI モデレーション）・第 8 弾（詳細監査ログ）・第 9 弾（レベル・XP）・第 10 弾（スティッキーメッセージ `sticky`）・第 11 弾の第 1 段階（サーバー構成バックアップ `backup`）・バックアップ第 2 段階（ドライラン差分表示）・バックアップ第 3 段階（安全モード復元）・第 11 弾の第 2 段階（不正 Bot 追加・外部 Bot/Webhook 監視 `bot_guard`）・第 13 弾（スターボード `starboard`）・分散スパム（クロスユーザー連投）とソルト対策・UX 第 4 弾（スティッキーの Embed 化・チケットパネルの本文編集）・第 15 弾（認証パネル `verify`）・第 16 弾（自動ボイスチャンネル `tempvoice`）・第 17 弾（タグ・抽選の Web 化と定期アナウンス `announce`）に合わせて更新済み（**スキーマ v26**・48 テーブル。v20 は `rolepanel_panels.short_id`、v21 は `backup_restore_links`、v22 は `ticket_panels.title` / `description` の追加、v23 は `verify_settings` / `verify_challenges`、v24 は `tempvoice_settings` / `temp_voice_channels`、v25 は `announcements` の追加、v26 は `announcements.revision` / `last_sent_slot` の追加）。サービスを追加・変更・削除したら、**同一コミット / PR 内で**このファイルを更新してください（[`../AGENTS.md`](../AGENTS.md) 第 1 章・第 2 章）。
 
 ## この層に置くもの
 
@@ -77,14 +77,14 @@
 | `services/tickets.py` | チケットパネル（タイトル・説明文・サポートロール）・チケット状態・連番・担当者の決定/解除・会話ログ（Transcript）・チャンネル名 | `ticket_panels` / `tickets` | `cogs/tickets.py` / Web | 1 人 1 件の重複制限・担当の付け外し・`force` で管理者解除・パネルの照会（`get_panel` / `get_panel_by_channel` / `list_panels`）は `db.read()` で他のタスクの未コミット行を見ない・タイトル/説明文は `clean_title` / `clean_description` で検証（`clean_title` は空なら既定のタイトルを返し、`clean_description` は空文字を返す＝表示時に `panel_text` が既定の案内文を使う）。送信先の公開チェックは Cog 側（`cogs/ui.py` の `private_log_channel_problem`）で送信の直前に再確認する |
 | `services/polls.py` | 投票の作成・投票（単一/複数）・自分の投票確認・取り消し・集計・自動締切（`ends_at`） | `polls` / `poll_votes` | `cogs/polls.py` / Web | 選択肢は最大 5 個（`a`〜`e`）。`duration` 付きは期限で自動締切 |
 | `services/reminders.py` | リマインダーの登録・一覧・取消・期限判定・送信済み記録・DM 指定・スヌーズ・完了 | `reminders` | `cogs/reminders.py` / Web | スヌーズは既存の完了と新規作成を 1 トランザクションで行う |
-| `services/announce.py` | 定期アナウンス（毎日・毎週の決まった時刻に自動投稿）の設定・予定計算・冪等キー — 時刻は IANA タイムゾーンで解釈し UTC で保存（夏時間も毎回計算し直す）。作成・変更・削除・ON/OFF・期限到来の取得・「その回」の送信権の確保（`claim_slot`）・失敗理由の記録 | `announcements` | `cogs/announce.py` / `web/`（機能設定の定期アナウンス画面） | Discord 非依存。作成しただけでは OFF（明示 opt-in）。`last_slot`（ローカルの予定時刻）を条件付き UPDATE で確保するため、再起動・ループの重複・Web からの同時操作でも同じ回を二度投稿しない。`due()` は表示・送信対象の列挙で `db.conn` を使い、実際の送信権は `claim_slot()`（`enabled = 1` と期待した `next_run_at` を条件にする）の条件付き UPDATE で確定する。送信できた回だけを `mark_sent()`（`last_slot` 条件）で、失敗は `mark_error()`（`next_run_at` / `last_slot` 条件）で記録し、送信待ちの設定変更を古い値で上書きしない |
+| `services/announce.py` | 定期アナウンス（毎日・毎週の決まった時刻に自動投稿）の設定・予定計算・冪等キー — 時刻は IANA タイムゾーンで解釈し UTC で保存（夏時間も毎回計算し直す）。作成・変更・削除・ON/OFF・期限到来の取得・「その回」の送信権の確保（`claim_slot`）・送信/失敗の記録 | `announcements` | `cogs/announce.py` / `web/`（機能設定の定期アナウンス画面） | Discord 非依存。作成しただけでは OFF（明示 opt-in）。`last_slot`（ローカルの予定時刻）を条件付き UPDATE で確保するため、再起動・ループの重複・Web からの同時操作でも同じ回を二度投稿しない。`due()` は表示・送信対象の列挙で `db.conn` を使い、実際の送信権は `claim_slot()`（`enabled = 1`・期待した `next_run_at`・設定の世代 `revision` を条件にする）の条件付き UPDATE で確定する。設定を変えるたびに `revision` を +1 し、送信できた回は `mark_sent()`（`last_slot` / `last_sent_slot` / `revision` 条件。同じ回は二度数えない）、失敗は `mark_error()`（`next_run_at` / `last_slot` / `revision` 条件）で記録するので、本文・見出し・名前だけの編集の後でも古い送信の結果が新しい設定を上書きしない |
 | `services/tags.py` | サーバーごとのカスタムタグ（登録・取得・一覧・削除・利用回数・変数展開） | `tags` | `cogs/tags.py` / `web/`（機能設定のタグ画面） | `{user}` `{mention}` `{server}` `{channel}`。Web からの上書き・削除は Bot の `/tag` と同じく「登録者本人か `manage_messages`」だけ。削除は `delete_tag(expected_author_id=...)` の条件付き DELETE で、読んでから消すまでに上書きされていたら消さない |
 | `services/afk.py` | AFK（離席中）状態の保存・取得・解除・離席中のメンション件数・解除時のサマリー | `afk_states` | `cogs/afk.py` / Web | 解除時に直前の状態を返す |
-| `services/giveaway.py` | 抽選の作成・参加・参加の取り消し・期限判定・締切・開催中の編集・当選者決定・再抽選（既当選者除外） | `giveaways` / `giveaway_entries` | `cogs/giveaway.py` / `web/`（機能設定の抽選画面。投稿・締切・再抽選は `bot_bridge` の `giveaway.*` で Cog の処理を呼ぶ） | 必須ロール・当選確率・`winner_ids`。Web からの開始が描画で失敗したときの後始末に `remove()` を使う |
+| `services/giveaway.py` | 抽選の作成・参加・参加の取り消し・期限判定・締切・開催中の編集・当選者決定・再抽選（既当選者除外） | `giveaways` / `giveaway_entries` | `cogs/giveaway.py` / `web/`（機能設定の抽選画面。投稿・締切・再抽選は `bot_bridge` の `giveaway.*` で Cog の処理を呼ぶ） | 必須ロール・当選確率・`winner_ids`。開始は `create(ended=True)` の**準備中**で登録し、描画に成功したら `activate()` で開催中にする（準備中は `due()` の対象外なので、描画に失敗して削除にも失敗しても「0 人当選の締切」が走る孤児を残さない）。後始末は `remove()` / `finish()` |
 | `services/tools.py` | サイコロ・候補選択・コイントス・Embed 内容の検証 — 純粋関数 | なし | `cogs/tools.py` / Web | Discord 非依存 |
 | `services/info.py` | DB 応答時間・処罰件数の集計・稼働時間の表示 | `punishments`（読取） | `cogs/info.py` / Web | `/ping` `/userinfo` 用 |
 
-## テーブル対応（スキーマ v25・48 テーブル）
+## テーブル対応（スキーマ v26・48 テーブル）
 
 | テーブル | 所有サービス | 用途 |
 | --- | --- | --- |
@@ -127,7 +127,7 @@
 | `polls` | `services/polls.py` | 投票の設定（メッセージ ID キー・自動締切 `ends_at`） |
 | `poll_votes` | `services/polls.py` | 投票 1 件（メッセージ・ユーザー・選択肢） |
 | `reminders` | `services/reminders.py` | リマインダー（期限・送信済み・取消・DM 指定 `dm`・完了 `completed_at`・通知 `message_id`・再試行 `next_attempt_at`） |
-| `announcements` | `services/announce.py` | 定期アナウンス（ギルド＋名前が一意）。投稿先・予定（`daily 09:00` / `weekly mon 09:00`）・タイムゾーン・見出し・本文・ON/OFF・次回 `next_run_at`（UTC）・送信済みの回 `last_slot`（冪等キー）・最終送信・送信回数・前回のエラー・作成/更新者 |
+| `announcements` | `services/announce.py` | 定期アナウンス（ギルド＋名前が一意）。投稿先・予定（`daily 09:00` / `weekly mon 09:00`）・タイムゾーン・見出し・本文・ON/OFF・次回 `next_run_at`（UTC）・送信済みの回 `last_slot`（冪等キー）・送信を記録した回 `last_sent_slot`（同じ回の二重計上を防ぐ）・最終送信・送信回数・前回のエラー・設定の世代 `revision`（作成時 1・設定編集で +1）・作成/更新者 |
 | `tags` | `services/tags.py` | サーバーごとのタグ（ギルド＋名前が主キー） |
 | `afk_states` | `services/afk.py` | ギルドごとの AFK 状態（離席中のメンション件数 `mention_count`） |
 | `giveaways` | `services/giveaway.py` | 抽選（メッセージ ID キー・締切・終了フラグ・必須ロール `required_role_id`・当選履歴 `winner_ids`） |

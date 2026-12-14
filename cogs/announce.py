@@ -259,65 +259,52 @@ class Announce(commands.Cog):
 
         投稿の前に冪等キー（ローカルの予定時刻）を確保する。確保できなかった
         （別の処理がすでに送った・再起動後の再確認）場合は何もしない。
+        確保したあとは、送信の直前に至るまで何度か最新の行を読み直し、送る内容は
+        常にその最新の行（見出し・名前・本文・投稿先）から作る。確認と送信の間に
+        OFF にされた・投稿先を変えられた場合は送らない。
         """
         schedule = item.parsed_schedule
         slot, next_at = announce_service.slot_key(schedule, item.timezone)
+        # 確保した設定の世代。この世代が変わるまでに行われた送信の結果だけを記録する
+        # （見出し・名前だけの編集でも、古い送信の結果を新しい設定に書かない）。
+        claimed = item.revision
         if not await announce_service.claim_slot(
-            self.bot.db, item.id, slot=slot, next_at=next_at, expected_next_at=item.next_run_at
+            self.bot.db,
+            item.id,
+            slot=slot,
+            next_at=next_at,
+            expected_next_at=item.next_run_at,
+            expected_revision=claimed,
         ):
             return False
-        # 確保するまでに停止・変更されていないかを、最新の行で確かめてから送る
-        # （読んだときの古い投稿先・古い本文で投稿しない）。
-        latest = await announce_service.get(self.bot.db, item.guild_id, item.id)
-        if latest is None or not latest.enabled:
+        prepared = await self._prepare(item, next_at=next_at, slot=slot, revision=claimed)
+        if prepared is None:
             return False
-        if latest.channel_id != item.channel_id or latest.content != item.content:
-            item = latest
-            schedule = item.parsed_schedule
-        channel = await self._resolve_channel(item.channel_id)
-        if channel is None:
-            await announce_service.mark_error(
-                self.bot.db,
-                item.id,
-                "投稿先のチャンネルが見つかりません（削除された可能性があります）。",
-                next_at=next_at,
-                slot=slot,
-            )
-            await self.record_event(
-                item.guild_id,
-                event_type="announce_admin_action",
-                actor_id=None,
-                actor_name="定期アナウンス",
-                target_id=item.id,
-                detail={"summary": "投稿先が見つからず送信できませんでした"},
-            )
+        channel, item = prepared
+        # `channel.send()` を呼ぶ直前にもう一度だけ最新の行を読む（権限の確認から送信までの
+        # 間に OFF・削除・投稿先の変更があった回を送らない）。Discord への送信を始めた後に
+        # OFF にされた場合は、すでに送信済みのその 1 件を取り消せない（SPEC 9.21）。
+        final = await announce_service.get(self.bot.db, item.guild_id, item.id)
+        if final is None or not final.enabled or final.channel_id != item.channel_id:
+            logger.info("定期アナウンスの送信直前に設定が変わったため見送りました id=%s", item.id)
             return False
-        guild = getattr(channel, "guild", None)
-        member = getattr(guild, "me", None)
-        if member is not None and isinstance(channel, discord.TextChannel):
-            permissions = channel.permissions_for(member)
-            if not (permissions.send_messages and permissions.embed_links):
-                reason = "投稿先に「メッセージを送信」「埋め込みリンク」の権限がありません。"
-                await announce_service.mark_error(self.bot.db, item.id, reason, next_at=next_at, slot=slot)
-                await self.record_event(
-                    item.guild_id,
-                    event_type="announce_admin_action",
-                    actor_id=None,
-                    actor_name="定期アナウンス",
-                    target_id=item.id,
-                    detail={"summary": reason},
-                )
-                return False
+        item = final
+        schedule = item.parsed_schedule
         try:
             await channel.send(embed=deliver_embed(item), allowed_mentions=discord.AllowedMentions.none())
         except discord.HTTPException:
             logger.exception("定期アナウンスの送信に失敗しました id=%s", item.id)
             await announce_service.mark_error(
-                self.bot.db, item.id, "Discord への送信に失敗しました。", next_at=next_at, slot=slot
+                self.bot.db,
+                item.id,
+                "Discord への送信に失敗しました。",
+                next_at=next_at,
+                slot=slot,
+                revision=claimed,
             )
             return False
         try:
-            await announce_service.mark_sent(self.bot.db, item.id, slot=slot)
+            await announce_service.mark_sent(self.bot.db, item.id, slot=slot, revision=claimed)
         except Exception:
             # 送信は成功している。記録の失敗で監査イベントまで落とさない。
             logger.exception("定期アナウンスの送信記録に失敗しました id=%s", item.id)
@@ -334,6 +321,65 @@ class Announce(commands.Cog):
             },
         )
         return True
+
+    async def _prepare(
+        self,
+        item: announce_service.Announcement,
+        *,
+        next_at: str,
+        slot: str,
+        revision: int,
+    ) -> tuple[discord.abc.Messageable, announce_service.Announcement] | None:
+        """確保した回について最新の設定を読み、投稿先の解決と権限の確認をする。
+
+        使えないときは理由を記録して `None` を返す（送信しない）。
+        """
+        latest = await announce_service.get(self.bot.db, item.guild_id, item.id)
+        if latest is None or not latest.enabled:
+            # 確保と読むの間に停止・削除された。この回は消費済み（次の回から送る）。
+            return None
+        item = latest
+        channel = await self._resolve_channel(item.channel_id)
+        if channel is None:
+            await self._report_failure(
+                item,
+                "投稿先のチャンネルが見つかりません（削除された可能性があります）。",
+                next_at=next_at,
+                slot=slot,
+                revision=revision,
+                summary="投稿先が見つからず送信できませんでした",
+            )
+            return None
+        guild = getattr(channel, "guild", None)
+        member = getattr(guild, "me", None)
+        if member is not None and isinstance(channel, discord.TextChannel):
+            permissions = channel.permissions_for(member)
+            if not (permissions.send_messages and permissions.embed_links):
+                reason = "投稿先に「メッセージを送信」「埋め込みリンク」の権限がありません。"
+                await self._report_failure(item, reason, next_at=next_at, slot=slot, revision=revision, summary=reason)
+                return None
+        return channel, item
+
+    async def _report_failure(
+        self,
+        item: announce_service.Announcement,
+        reason: str,
+        *,
+        next_at: str,
+        slot: str,
+        revision: int,
+        summary: str,
+    ) -> None:
+        """送れなかった理由を残す（設定が変わっていた場合は何も書かない）。"""
+        await announce_service.mark_error(self.bot.db, item.id, reason, next_at=next_at, slot=slot, revision=revision)
+        await self.record_event(
+            item.guild_id,
+            event_type="announce_admin_action",
+            actor_id=None,
+            actor_name="定期アナウンス",
+            target_id=item.id,
+            detail={"summary": summary},
+        )
 
     async def record_event(
         self,

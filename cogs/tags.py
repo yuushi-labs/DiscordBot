@@ -242,7 +242,22 @@ class Tags(commands.Cog):
                 mention_author=False,
             )
             return
-        await tag_service.delete_tag(self.bot.db, ctx.guild.id, tag.name)
+        # モデレーターは無条件に消せるが、作者本人の削除は「読んだときの作者のまま」だけ消す
+        # （確認してから削除するまでの間に、モデレーターがタグを差し替えていたら消さない）。
+        is_moderator = can_delete and tag.author_id != ctx.author.id
+        expected_author = None if is_moderator else tag.author_id
+        removed = await tag_service.delete_tag(self.bot.db, ctx.guild.id, tag.name, expected_author_id=expected_author)
+        if not removed:
+            await personal_reply(
+                ctx,
+                embed=error_embed(
+                    "削除できませんでした",
+                    "確認してから削除するまでの間に、ほかの人がこのタグを上書きしました。"
+                    "`/tag get 名前` で内容を見てから、もう一度お試しください。",
+                ),
+                mention_author=False,
+            )
+            return
         await personal_reply(
             ctx, embed=success_embed("タグを削除しました", f"`{tag.name}` を削除しました。"), mention_author=False
         )

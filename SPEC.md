@@ -1558,7 +1558,8 @@ Bot が投稿できること（`view_channel` / `send_messages` / `embed_links`�
   他人のタグを書き換えようとしたら理由を返して保存しない（`role_validation.can_manage_messages()`）。
 - タグ名は `^[a-z0-9_-]{1,32}$`・本文 1800 文字（`services/tags.clean_name` / `clean_content` を共有）。
 - 同じ名前を保存すると本文を置き換える（コマンドの `set` と同じ）。削除は**読んだときの作者を条件にした DELETE**
-  （`services/tags.delete_tag(expected_author_id=...)`）で、読んでから消すまでに別の管理者が上書きしていたら消さない。
+  （`services/tags.delete_tag(expected_author_id=...)`）で、読んでから消すまでに別の管理者が上書きしていたら消さない
+  （Discord の `/tag delete` も同じ。作者本人の削除は作者条件付き、モデレーターは無条件。結果が 0 件なら「上書きされた」と案内する）。
 - 監査は `dashboard_audit_logs` に `tag.update` / `tag.delete`、詳細監査ログが ON なら `tag_admin_action` にも残す。
 
 #### 2. 抽選（`/guilds/{id}/giveaway`）
@@ -1569,8 +1570,12 @@ Bot が投稿できること（`view_channel` / `send_messages` / `embed_links`�
   （`bot_bridge` の `giveaway.create` / `edit` / `end` / `reroll` → `cogs/giveaway.py` の `web_*`）。
   対象が同じギルドの抽選かを毎回確かめる。**Bot 未起動なら実行せず理由を表示する。**
 - 権限は Discord のコマンドと同じ `MANAGE_GUILD`（`role_validation.can_manage_guild()`）。CSRF＋`write_guild_access()`。
-- **投稿先の所属と実行者・Bot の権限を Cog 側でも確認**する（`channel.guild.id == guild_id`・実行者が閲覧/投稿できるか・Bot の権限）。
-  描画（最後の `message.edit`）に失敗したら、**DB の登録と準備中の投稿を取り消す**（生きている抽選を残して再試行で二重に作らない）。
+- **投稿先の所属と実行者・Bot の権限を Cog 側でも確認**する（`channel.guild.id == guild_id`・実行者が閲覧/投稿/`embed_links` できるか・Bot の
+  投稿/`embed_links`）。抽選は常に Embed で投稿するため、**実行者と Bot の両方の「埋め込みリンク」**を事前に確かめ、足りないときは
+  誰のどの権限が足りないかを画面に出す（`cogs/ui.embed_usable_problem()`。`.!`/`/` の `/giveaway start` も同じ）。
+  登録は**最初から「準備中」（`ended = 1`）で行い、描画（最後の `message.edit`）に成功したときだけ** `activate()` で開催中にする。
+  描画に失敗したら**DB の登録と準備中の投稿を取り消し**（`remove()`）、削除にも失敗したときは `ended = 1` のままにするため、
+  **あとから「当選者 0 人の締切」が流れる有効な孤児は残らない**（準備中の行は `due()` の対象外）。
   編集・再抽選では、DB の保存と Discord への反映を分けて返し、反映できなかったときは画面に「一部だけ完了」と出す（反映済みと断定しない）。
 - 監査は `giveaway.create` / `giveaway.edit` / `giveaway.end` / `giveaway.reroll`（詳細は `giveaway_admin_action`）。
 
@@ -1586,13 +1591,20 @@ Bot が投稿できること（`view_channel` / `send_messages` / `embed_links`�
   明示的に有効化したものだけが投稿される。ON にできるのは `manage_guild`（または管理者）だけ。
 - **同じ回を二度投稿しない（冪等キー）**: 送信の前に「ローカルの予定時刻」（例 `2026-12-15T09:00`）を
   `announcements.last_slot` へ**条件付き UPDATE** で確保し、確保できた 1 回だけが送信する。確保は
-  **`enabled = 1` と「読んだときの `next_run_at`」を条件**にするため、一覧を読んだあとに OFF にされた・時刻を変えられた
-  場合は送らない（確保したあとも最新の行を読み直し、投稿先・本文は最新のものを使う）。
+  **`enabled = 1`・「読んだときの `next_run_at`」・「読んだときの設定の世代 `revision`」を条件**にするため、
+  一覧を読んだあとに OFF にされた・時刻や文面を変えられた場合は送らない。
+  確保したあとも**最新の行を読み直してから**送り（投稿先・見出し・名前・本文は最新のものを使う。
+  見出し・名前だけの編集も反映する）、`channel.send()` を呼ぶ**直前にもう一度**最新の行を読んで、
+  **OFF・削除・投稿先の変更**があれば送らない。ただし `channel.send()` を呼んだ後に OFF にされた場合は、
+  すでに送信を始めたその 1 件を取り消せない（**確認から送信までの隙間を最小にする仕様で、その 1 件は送られ得る**）。
   同じ UPDATE で `next_run_at` を次の回へ進めるため、送信に失敗しても同じ回を連投しない
   （失敗理由は `last_error`・`/announce list`・監査ログに残す）。再起動・ループの重複・Web からの同時操作でも二度投稿しない
   （at-most-once。確保後にプロセスが落ちた回は送られないことを優先する）。**送信できた回だけ**を `mark_sent()`
-  （`last_slot` を条件にした UPDATE）で最終送信・送信回数に記録し、失敗した回は `last_error` だけを残す。
-  失敗の記録も `next_run_at` / `last_slot` を条件にした UPDATE なので、送信待ちの間に時刻を変えても新しい次回を上書きしない。
+  （`last_slot` と `last_sent_slot` を条件にした UPDATE）で最終送信・送信回数に記録し、同じ回をもう一度記録しても
+  `sent_count` は増えない（冪等）。失敗した回は `last_error` だけを残す。
+  `mark_sent()` / `mark_error()` も確保したときの `revision` を条件にするので、`next_run_at` や `last_slot` を変えない
+  本文・見出し・名前だけの編集の後でも、編集前から走っていた送信の結果が新しい設定を上書きしない
+  （時刻を変えた場合も従来どおり `next_run_at` の条件で書き戻さない）。
   Bot の停止中に過ぎた回は、起動後に**最新の 1 回だけ**を投稿する（何日分もまとめて送らない。毎週は 8 日前までさかのぼって直近の回を選ぶ）。
 - **メンションは飛ばさない**: 送信は `AllowedMentions.none()` を明示（AST テストで強制）。
   文面に `@everyone` を書いても通知されない。
@@ -1607,13 +1619,17 @@ Bot が投稿できること（`view_channel` / `send_messages` / `embed_links`�
 #### 4. データ
 
 `announcements`（ギルド＋名前が一意・投稿先・予定・タイムゾーン・見出し・本文・ON/OFF・`next_run_at`・
-送信済みの回 `last_slot`・最終送信・送信回数・前回のエラー・作成/更新者）。**スキーマ v25**。
+送信済みの回 `last_slot`・送信を記録した回 `last_sent_slot`・最終送信・送信回数・前回のエラー・
+設定の世代 `revision`（作成時 1・設定を変えるたびに +1）・作成/更新者）。**スキーマ v26**（v25 の `announcements` に
+`revision` / `last_sent_slot` を追加）。
 タイムゾーンの判定は標準の `zoneinfo` と `tzdata`（`requirements.txt`）を使う。
 
 #### 5. テスト
 
 `tests/test_announce.py`（時刻の解釈・タイムゾーンと夏時間・次回計算・保存/更新/削除/上限・
-`claim_slot` の冪等性・Cog の送信と二重送信の防止・`AllowedMentions.none()` の AST 検査）と、
+`claim_slot` の冪等性・Cog の送信と二重送信の防止・`AllowedMentions.none()` の AST 検査・
+設定の世代 `revision`（変更時だけ +1）・`mark_sent` の回ごとの冪等性・`mark_error` が本文/見出し/名前だけの
+編集を上書きしないこと・確認から送信の間に見出しの編集/OFF が入った場合の送信内容と見送り）と、
 `tests/test_web_tags_giveaway_announce.py`（3 画面の表示・権限・CSRF・タグの作者/`manage_messages`・
 抽選の `bot_bridge` 呼び出しと Bot 未起動時の拒否・定期アナウンスの既定 OFF と ON/OFF・タイムゾーン検証・削除・テスト送信）を追加。
 
@@ -1659,6 +1675,7 @@ Bot が投稿できること（`view_channel` / `send_messages` / `embed_links`�
 
 | 日付 | 決定内容 |
 | --- | --- |
+| 2026-12-15 | **Cue（Slack）の再レビュー 6 点を反映（PR #44）**。(1) `[高]` 抽選の開始は**最初から「準備中」（`ended = 1`）で登録し、描画に成功したときだけ `activate()` で開催中にする**ようにし、描画失敗時は登録と投稿を取り消し（削除にも失敗したら準備中のまま）ため、**あとから「0 人当選の締切」が走る有効な孤児を残さない**（`/giveaway start` も同じ）。(2) `[高〜中]` 定期アナウンスの送信は、確保の条件に `revision` を加え、確保後と `channel.send()` 直前に最新の行を読み直して見出し・名前だけの編集も最新内容で送り、OFF・削除・投稿先の変更なら見送る（`channel.send()` 後に OFF にされた 1 件は取り消せないことを SPEC 9.21 に明記）。(3) `[中]` `announcements.revision`（作成時 1・設定編集で +1）を追加し、`claim_slot` / `mark_sent` / `mark_error` のすべてで CAS 条件に含めて、本文・見出し・名前だけの編集後に古い送信結果が新しい設定を上書きしないようにした。(4) `[中]` `/tag delete` も作者本人の削除は `expected_author_id` 付き DELETE と結果確認にし、確認から削除までの間に差し替えられたタグを消さない。(5) `[中]` 抽選は常に Embed なので、実行者と Bot 双方の `embed_links` を事前に確認し（`cogs/ui.embed_usable_problem()`）、誰のどの権限が足りないかを案内する。(6) `[中]` `mark_sent` は `last_sent_slot` を条件にして同じ回を二度計上しない。スキーマ v26（`announcements.revision` / `last_sent_slot`）。回帰テストを追加 |
 | 2026-12-15 | **第 17 弾: Web ダッシュボード拡充（タグ・抽選の Web 化と定期アナウンス `announce`）を実装**。ユーザーの「コマンドでできることはダッシュボードでも」の 3 本目。🏷️ タグ（一覧・作成・本文変更・削除。上書き・削除は Discord の `/tag` と同じく登録者本人か `manage_messages`）、🎁 抽選（開始・編集・締切・再抽選。投稿と結果発表は `bot_bridge` の `giveaway.create` / `edit` / `end` / `reroll` で Cog の処理をそのまま実行し、Bot 未起動なら理由を表示して実行しない。権限は `MANAGE_GUILD`）、📢 定期アナウンス（新規 `cogs/announce.py`・`services/announce.py`。毎日／毎週の決まった時刻に Embed を投稿。既定 OFF・明示 opt-in、時刻は IANA タイムゾーンで解釈して夏時間も自動、送信の前にローカルの予定時刻を冪等キーとして条件付き UPDATE で確保し同じ回を二度投稿しない、`AllowedMentions.none()`、投稿先の権限を送信の直前に再確認、`/announce list\|add\|edit\|toggle\|test\|remove`、削除は確認 Button）を追加。3 画面とも CSRF＋`write_guild_access()`・サーバー側の権限拒否・監査ログ（`tag_admin_action` / `giveaway_admin_action` / `announce_admin_action` / `announce_sent`）を通す。スキーマ v25（`announcements`）。`cogs/README.md`・`services/README.md`・`web/README.md` を同時更新 |
 | 2026-12-14 | **第 16 弾: 自動ボイスチャンネル（Temp Voice）を実装**。ハブ VC（`/tempvoice setup` で指定。省略時は「➕ 部屋を作る」を作成）に入った人へ個人専用の VC を作って移動し、部屋主用のコントロールパネル（ロック・非表示・人数制限・部屋名・譲渡・キック・引き継ぎ）を設定された**テキストチャンネル**へ投稿する（ボイスチャンネルのチャットには Bot から投稿できず、カテゴリの 50 チャンネル上限も圧迫しないため）。ギルドごとの明示 opt-in（既定 OFF）。同時入室は `(ギルド, ユーザー)` 単位のロック＋`(guild_id, owner_id)` の一意索引で二重生成を防ぎ、既存の部屋があれば移動だけ。1 人 1 部屋・ギルド全体の同時部屋数（既定 20・1〜100）・カテゴリ 50 チャンネル・ギルド 500 チャンネルを `creation_problem()` で判定し、上限では作らず DM で案内。空室はチャンネル単位のロックで削除直前に人数を取り直し、Discord の削除が成功（または NotFound）してから行を消す（ハブ VC は消さない）。`on_ready` で起動時の孤児掃除（0 人の部屋・消えたチャンネルの記録・部屋主不在時の譲渡）。ロック・非表示は `@everyone` の上書きと部屋主の個別許可だけで行い危険な権限は渡さず、部屋名・案内のメンションは無効化。`/tempvoice status` `enable` `disable` `delete`（確認 Button）を追加し、`/help` に「🔊 ボイス」ジャンルを追加。Web には「🧩 機能設定」配下の `/guilds/{id}/tempvoice` を追加。`services/tempvoice.py`（Discord 非依存）と `cogs/tempvoice.py` に分離し、スキーマ v24（`tempvoice_settings` / `temp_voice_channels`）。回帰テスト（同時入室の二重生成防止、既存部屋の再利用、ギルド上限・カテゴリ上限・権限不足の拒否、空室の二重削除防止と再確認、ハブ VC を消さないこと、部屋主の自動譲渡、起動時の孤児掃除、パネルの権限検証・ロック・人数制限・部屋名・譲渡・キック・引き継ぎ、設定の削除、監査ログ、Web の保存・CSRF・権限・チャンネル種別・同時編集）を追加 |
 | 2026-12-14 | **第 15 弾: 認証パネル（Verify）を実装**。`/verify setup`（`manage_roles`＋Bot 権限）で「✅ 認証する」ボタン付きの Embed を投稿し、押した人に認証済みロールを付与（任意で未認証ロールを剥奪）。認証方式は `button`（ワンクリック）と `math`（Modal の計算問題・10 分・3 回）で、**`button` は押すだけで通る簡易ゲート**であることを `/verify` の案内・設置時の警告・Web 画面・SPEC 9.19 に明記し、ギルドごとの明示 opt-in（既定 OFF）とした。ボタン（`verify:panel:start`）と Modal（`verify:math:answer`）は固定 `custom_id`＋`timeout=None` の永続 View として `cog_load()` で登録し、再起動後も動作する（計算問題は DB の出題と照合）。認証済み/未認証ロールは、危険な権限・`@everyone`・`managed`・Bot の最上位ロール以上・チャンネル権限の上書き・予約ロールとの重なり・同一指定を **保存時と付与時の両方** で検証し、判断できないときは付与しない（fail-closed）。連打は `(ギルド, ユーザー)` 単位のロックで直列化し、付与後もメンバーに実際に付いたかを確認する（冪等）。Bot アカウントの押下は拒否。認証成功は `verify_success`、拒否は `verify_denied` として詳細監査ログに記録する。`/verify status` `publish` `enable` `disable` `delete` を追加し、`/verify` を `/help` の「ロール・案内」に分類。Web には「🧩 機能設定」配下の `/guilds/{id}/verify` を追加し、設定の保存（`services/role_validation` で再検証・ロール変更は `ADMINISTRATOR`）と `bot_bridge`（`verify.publish` / `verify.delete`）経由の送信・削除を実装。`services/verify.py`（Discord 非依存）と `cogs/verify.py` に分離し、`services/role_conflicts` に `verify_role_ids` を追加（予約ロールとの重なり）。スキーマ v23（`verify_settings` / `verify_challenges`）。回帰テスト（危険権限ロールの保存・付与拒否、Bot 階層、Bot ユーザー、二重付与の防止、ロール削除済み、fail-closed、再起動後の永続 View 登録、計算問題の照合、Web の CSRF・権限・監査ログ）を追加 |

@@ -327,3 +327,159 @@ async def test_web_edit_reports_when_the_message_cannot_be_updated(bot, db):
     assert result["applied"] is False, "Discord の表示を更新できなかったことを伝える"
     stored = await giveaway.get(db, 900)
     assert stored is not None and stored.prize == "新しい景品"
+
+
+# --------------------------------------------------------------------------- #
+# 準備中（開催前）の登録・有効化と、失敗したときの孤児
+# --------------------------------------------------------------------------- #
+async def test_prepared_giveaway_is_not_due_until_activated(db):
+    now = datetime(2026, 12, 6, 12, 0, tzinfo=UTC)
+    prepared = await giveaway.create(
+        db, message_id=950, guild_id=2, channel_id=3, host_id=4, prize="x", seconds=60, now=now, ended=True
+    )
+    assert prepared.ended is True
+    # 描画に失敗したまま終わっても、締切処理の対象（0 人当選の結果）にならない。
+    assert await giveaway.due(db, now=now + timedelta(minutes=5)) == []
+    assert await giveaway.join(db, 950, 10, now=now) == "ended"
+
+    assert await giveaway.activate(db, 950) is True
+    due = await giveaway.due(db, now=now + timedelta(minutes=5))
+    assert [row.message_id for row in due] == [950]
+    # 開催中に戻す処理は 1 回だけ（終了済みの抽選を再び開催中にしない）。
+    assert await giveaway.activate(db, 950) is False
+    assert await giveaway.activate(db, 12345) is False
+
+
+async def test_web_create_leaves_no_active_orphan_when_the_db_removal_fails(bot, db, monkeypatch):
+    """DB の削除に失敗しても、あとから 0 人当選の締切が走る有効な孤児を残さない。"""
+    cog: Giveaway = bot.get_cog("Giveaway")
+    guild = _guild()
+    message = MagicMock()
+    message.id = 900
+    message.edit = AsyncMock(side_effect=discord.HTTPException(MagicMock(status=500), "boom"))
+    message.delete = AsyncMock()
+    channel = _channel(guild, message=message)
+    guild.get_member.return_value = _member()
+    _wire(bot, guild, channel)
+
+    async def broken_remove(_db, _message_id):
+        raise RuntimeError("database is locked")
+
+    monkeypatch.setattr(giveaway, "remove", broken_remove)
+
+    result = await cog.web_create(
+        GUILD, channel_id=CHANNEL_ID, prize="景品", winners=1, seconds=3600, actor_id=1, actor_name="実行者"
+    )
+
+    assert result["ok"] is False
+    assert "投稿に失敗" in result["reason"]
+    stored = await giveaway.get(db, 900)
+    assert stored is None or stored.ended is True, "開催中の孤児を残さない"
+    assert [row.message_id for row in await giveaway.due(db, now=datetime.now(UTC) + timedelta(days=1))] == []
+    message.delete.assert_awaited_once()
+
+
+async def test_web_create_requires_embed_links_from_the_actor(bot, db):
+    cog: Giveaway = bot.get_cog("Giveaway")
+    guild = _guild()
+    channel = _channel(guild)
+    channel.permissions_for.side_effect = lambda member: SimpleNamespace(
+        view_channel=True, send_messages=True, embed_links=member is guild.me
+    )
+    guild.get_member.return_value = _member()
+    _wire(bot, guild, channel)
+
+    result = await cog.web_create(
+        GUILD, channel_id=CHANNEL_ID, prize="景品", winners=1, seconds=3600, actor_id=1, actor_name="実行者"
+    )
+
+    assert result["ok"] is False
+    assert "実行者" in result["reason"] and "埋め込みリンク" in result["reason"]
+    channel.send.assert_not_awaited()
+    assert await giveaway.get(db, 900) is None
+
+
+async def test_web_create_requires_embed_links_from_the_bot(bot, db):
+    cog: Giveaway = bot.get_cog("Giveaway")
+    guild = _guild()
+    channel = _channel(guild)
+    channel.permissions_for.side_effect = lambda member: SimpleNamespace(
+        view_channel=True, send_messages=True, embed_links=member is not guild.me
+    )
+    guild.get_member.return_value = _member()
+    _wire(bot, guild, channel)
+
+    result = await cog.web_create(
+        GUILD, channel_id=CHANNEL_ID, prize="景品", winners=1, seconds=3600, actor_id=1, actor_name="実行者"
+    )
+
+    assert result["ok"] is False
+    assert "Bot" in result["reason"] and "埋め込みリンク" in result["reason"]
+    channel.send.assert_not_awaited()
+
+
+def _start_ctx(guild: MagicMock, channel: MagicMock) -> SimpleNamespace:
+    author = _member()
+    author.display_name = "実行者"
+    return SimpleNamespace(
+        guild=guild,
+        channel=channel,
+        author=author,
+        defer=AsyncMock(),
+        reply=AsyncMock(),
+    )
+
+
+async def test_start_command_reports_embed_permission_shortage(bot, db):
+    cog: Giveaway = bot.get_cog("Giveaway")
+    guild = _guild()
+    channel = _channel(guild)
+    channel.permissions_for.side_effect = lambda member: SimpleNamespace(
+        view_channel=True, send_messages=True, embed_links=member is guild.me
+    )
+    _wire(bot, guild, channel)
+    ctx = _start_ctx(guild, channel)
+
+    await cog.start.callback(cog, ctx, "30m", "景品", 1)
+
+    channel.send.assert_not_awaited()
+    embed = ctx.reply.await_args.kwargs["embed"]
+    assert "あなた" in embed.description and "埋め込みリンク" in embed.description
+
+
+async def test_start_command_activates_the_giveaway_after_the_draw(bot, db):
+    cog: Giveaway = bot.get_cog("Giveaway")
+    guild = _guild()
+    channel = _channel(guild)
+    guild.get_member.return_value = _member()
+    _wire(bot, guild, channel)
+    ctx = _start_ctx(guild, channel)
+
+    await cog.start.callback(cog, ctx, "30m", "景品", 2)
+
+    sent = channel.send.return_value
+    stored = await giveaway.get(db, sent.id)
+    assert stored is not None
+    assert stored.ended is False, "描画に成功した抽選だけを開催中にする"
+    assert stored.winners == 2
+    assert sent.edit.await_args.kwargs["embed"].description.startswith("🟢 参加受付中")
+
+
+async def test_start_command_leaves_no_active_orphan_when_the_draw_fails(bot, db):
+    cog: Giveaway = bot.get_cog("Giveaway")
+    guild = _guild()
+    message = MagicMock()
+    message.id = 901
+    message.edit = AsyncMock(side_effect=discord.HTTPException(MagicMock(status=500), "boom"))
+    message.delete = AsyncMock()
+    channel = _channel(guild, message=message)
+    guild.get_member.return_value = _member()
+    _wire(bot, guild, channel)
+    ctx = _start_ctx(guild, channel)
+
+    await cog.start.callback(cog, ctx, "30m", "景品", 1)
+
+    assert "投稿に失敗" in ctx.reply.await_args.kwargs["embed"].description
+    stored = await giveaway.get(db, 901)
+    assert stored is None, "描画に失敗した登録を取り消す"
+    message.delete.assert_awaited_once()

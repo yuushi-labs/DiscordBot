@@ -1,5 +1,10 @@
 from __future__ import annotations
 
+import sys
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock
+
+import discord
 import pytest
 
 from services import tags
@@ -64,3 +69,75 @@ async def test_delete_tag_only_when_the_author_is_unchanged(db):
     assert await tags.get_tag(db, 1, "rule") is not None
     assert await tags.delete_tag(db, 1, "rule", expected_author_id=7) is True
     assert await tags.get_tag(db, 1, "rule") is None
+
+
+# --------------------------------------------------------------------------- #
+# Cog（`/tag delete` は作者の確認を DELETE の条件にする）
+# --------------------------------------------------------------------------- #
+def _member(member_id: int, *, administrator: bool = False, manage_messages: bool = False):
+    member = MagicMock(spec=discord.Member)
+    member.id = member_id
+    member.guild_permissions = SimpleNamespace(administrator=administrator, manage_messages=manage_messages)
+    return member
+
+
+def _ctx(db, member, *, guild_id: int = 1):
+    ctx = SimpleNamespace(
+        interaction=None,
+        guild=SimpleNamespace(id=guild_id),
+        author=member,
+        reply=AsyncMock(),
+    )
+    ctx.bot = SimpleNamespace(db=db)
+    return ctx
+
+
+def _loaded_tags_cog_module():
+    return sys.modules["cogs.tags"]
+
+
+async def test_tag_delete_by_the_author_does_not_remove_an_overwritten_tag(bot, db, monkeypatch):
+    """確認してから削除するまでの間に、モデレーターがタグを差し替えていたら消さない。"""
+    cog = bot.get_cog("Tags")
+    await tags.set_tag(db, guild_id=1, name="rule", content="元の本文", author_id=1)
+    # 削除の直前にモデレーターが上書きした（作者が 2 に変わった）。
+    await tags.set_tag(db, guild_id=1, name="rule", content="差し替え後", author_id=2)
+    # 作者本人が見ていたのは上書き前の状態（作者 1）のタグ。
+    stale = tags.Tag(guild_id=1, name="rule", content="元の本文", author_id=1)
+    real_get = tags.get_tag
+
+    async def stale_get(_db, _guild_id, _name):
+        return stale
+
+    monkeypatch.setattr(_loaded_tags_cog_module().tag_service, "get_tag", stale_get)
+    ctx = _ctx(db, _member(1))
+
+    await cog.delete_tag.callback(cog, ctx, "rule")
+
+    embed = ctx.reply.await_args.kwargs["embed"]
+    assert "削除できませんでした" in embed.title
+    stored = await real_get(db, 1, "rule")
+    assert stored is not None, "差し替えられた新しいタグを消さない"
+    assert stored.author_id == 2 and stored.content == "差し替え後"
+
+
+async def test_tag_delete_by_the_author_removes_their_own_tag(bot, db):
+    cog = bot.get_cog("Tags")
+    await tags.set_tag(db, guild_id=1, name="mine", content="私のタグ", author_id=5)
+    ctx = _ctx(db, _member(5))
+
+    await cog.delete_tag.callback(cog, ctx, "mine")
+
+    assert "削除しました" in ctx.reply.await_args.kwargs["embed"].title
+    assert await tags.get_tag(db, 1, "mine") is None
+
+
+async def test_tag_delete_by_a_moderator_removes_someone_elses_tag(bot, db):
+    cog = bot.get_cog("Tags")
+    await tags.set_tag(db, guild_id=1, name="other", content="他人のタグ", author_id=9)
+    ctx = _ctx(db, _member(5, manage_messages=True))
+
+    await cog.delete_tag.callback(cog, ctx, "other")
+
+    assert "削除しました" in ctx.reply.await_args.kwargs["embed"].title
+    assert await tags.get_tag(db, 1, "other") is None

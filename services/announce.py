@@ -128,9 +128,11 @@ class Announcement:
     enabled: bool = False
     next_run_at: str | None = None
     last_slot: str | None = None
+    last_sent_slot: str | None = None
     last_sent_at: str | None = None
     sent_count: int = 0
     last_error: str = ""
+    revision: int = 1
     created_by: int | None = None
     created_at: str = ""
     updated_at: str = ""
@@ -162,9 +164,11 @@ def _row(row) -> Announcement:
         enabled=bool(row["enabled"]),
         next_run_at=str(row["next_run_at"]) if row["next_run_at"] else None,
         last_slot=str(row["last_slot"]) if row["last_slot"] else None,
+        last_sent_slot=str(row["last_sent_slot"]) if row["last_sent_slot"] else None,
         last_sent_at=str(row["last_sent_at"]) if row["last_sent_at"] else None,
         sent_count=int(row["sent_count"]),
         last_error=str(row["last_error"] or ""),
+        revision=int(row["revision"]),
         created_by=int(row["created_by"]) if row["created_by"] is not None else None,
         created_at=str(row["created_at"]),
         updated_at=str(row["updated_at"]),
@@ -551,28 +555,30 @@ async def update(
             if before != after:
                 changes[key] = {"old": before, "new": after}
         now = _now()
-        await conn.execute(
-            """
+        sql = """
             UPDATE announcements
             SET name = ?, channel_id = ?, schedule = ?, timezone = ?, title = ?, content = ?,
                 enabled = ?, next_run_at = ?, updated_at = ?, updated_by = ?, last_error = ''
-            WHERE guild_id = ? AND id = ?
-            """,
-            (
-                new_name,
-                new_channel,
-                schedule_text,
-                new_zone,
-                new_title,
-                new_content,
-                1 if new_enabled else 0,
-                new_next,
-                now,
-                updated_by,
-                int(guild_id),
-                int(announcement_id),
-            ),
-        )
+        """
+        params: list[object] = [
+            new_name,
+            new_channel,
+            schedule_text,
+            new_zone,
+            new_title,
+            new_content,
+            1 if new_enabled else 0,
+            new_next,
+            now,
+            updated_by,
+        ]
+        if changes:
+            # 設定の世代を進める。送信待ちの間に見出し・名前・本文だけを変えても、
+            # 古い送信の結果（`mark_sent` / `mark_error`）が新しい内容を上書きしない。
+            sql += ", revision = revision + 1"
+        sql += " WHERE guild_id = ? AND id = ?"
+        params.extend((int(guild_id), int(announcement_id)))
+        await conn.execute(sql, tuple(params))
     stored = await get(db, guild_id, announcement_id)
     if stored is None:
         raise AnnounceError("アナウンスを保存できませんでした。もう一度お試しください。")
@@ -594,6 +600,7 @@ async def claim_slot(
     slot: str,
     next_at: str,
     expected_next_at: str | None = None,
+    expected_revision: int | None = None,
 ) -> bool:
     """その回の送信権を確保する（確保できた 1 回だけが `True`）。
 
@@ -614,32 +621,60 @@ async def claim_slot(
         # 別の処理が先に送った場合に、古い内容・古い投稿先で送らない）。
         sql += " AND next_run_at = ?"
         params.append(expected_next_at)
+    if expected_revision is not None:
+        # 本文・見出し・名前だけの編集も含め、読んだあとに設定が変わっていたら確保しない
+        # （送る内容を読んだときの設定と一致させる）。
+        sql += " AND revision = ?"
+        params.append(int(expected_revision))
     updated = await db.write(sql, tuple(params))
     return bool(updated)
 
 
-async def mark_sent(db: Database, announcement_id: int, *, slot: str, sent_at: str | None = None) -> bool:
+async def mark_sent(
+    db: Database,
+    announcement_id: int,
+    *,
+    slot: str,
+    sent_at: str | None = None,
+    revision: int | None = None,
+) -> bool:
     """送信できた回を記録する（最終送信時刻と送信回数）。
 
-    `slot` を条件にするため、同じ回を二度数えない（確保した回と違えば何もしない）。
+    `slot` を条件にするため、確保した回と違えば何もしない。さらに `last_sent_slot` を
+    条件にするので、**同じ回をもう一度記録しても `sent_count` は増えない**（冪等）。
+    `revision` を渡すと、確保したあとに設定を変えられた場合は記録しない（古い送信の
+    結果を新しい設定の行に残さない）。
     """
     moment = sent_at or _now()
-    updated = await db.write(
-        """
+    sql = """
         UPDATE announcements
-        SET last_sent_at = ?, sent_count = sent_count + 1, last_error = '', updated_at = ?
-        WHERE id = ? AND last_slot = ?
-        """,
-        (moment, moment, int(announcement_id), slot),
-    )
+        SET last_sent_at = ?, last_sent_slot = ?, sent_count = sent_count + 1,
+            last_error = '', updated_at = ?
+        WHERE id = ? AND last_slot = ? AND (last_sent_slot IS NULL OR last_sent_slot != ?)
+    """
+    params: list[object] = [moment, slot, moment, int(announcement_id), slot, slot]
+    if revision is not None:
+        sql += " AND revision = ?"
+        params.append(int(revision))
+    updated = await db.write(sql, tuple(params))
     return bool(updated)
 
 
-async def mark_error(db: Database, announcement_id: int, reason: str, *, next_at: str, slot: str | None = None) -> bool:
+async def mark_error(
+    db: Database,
+    announcement_id: int,
+    reason: str,
+    *,
+    next_at: str,
+    slot: str | None = None,
+    revision: int | None = None,
+) -> bool:
     """送信できなかった理由を残す（Conditional UPDATE）。
 
     `next_at`（確保したときに進めた次回）と `slot` を条件にするため、送信を待っている
     間に管理者が時刻・タイムゾーンを変えていたら、新しい `next_run_at` を古い値へ書き戻さない。
+    `revision` を渡すと、`next_run_at` や `last_slot` を変えない本文・見出し・名前だけの
+    編集の後でも、古い送信の失敗が新しい設定の `last_error` を上書きしない。
     戻り値は記録できたか（設定が変わっていた場合は `False`）。
     """
     text = _CONTROL_RE.sub("", str(reason or "")).replace("\n", " ")[:300]
@@ -648,5 +683,8 @@ async def mark_error(db: Database, announcement_id: int, reason: str, *, next_at
     if slot is not None:
         sql += " AND last_slot = ?"
         params.append(slot)
+    if revision is not None:
+        sql += " AND revision = ?"
+        params.append(int(revision))
     updated = await db.write(sql, tuple(params))
     return bool(updated)

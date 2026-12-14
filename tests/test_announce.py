@@ -253,18 +253,23 @@ async def test_claim_slot_allows_one_send_per_occurrence(db: Database) -> None:
     assert await announce_service.mark_sent(db, item.id, slot="2026-12-15T09:00") is True
     stored = await announce_service.get(db, GUILD, item.id)
     assert stored is not None and stored.sent_count == 1 and stored.last_sent_at is not None
-    # 同じ回をもう一度記録しても二重に数えない（確保した回だけを数える）。
-    assert await announce_service.mark_sent(db, item.id, slot="2026-12-15T09:00") is True
+    # 同じ回をもう一度記録しても二重に数えない（`last_sent_slot` が同じなら冪等）。
+    assert await announce_service.mark_sent(db, item.id, slot="2026-12-15T09:00") is False
     stored = await announce_service.get(db, GUILD, item.id)
-    assert stored is not None and stored.sent_count == 2, "回ごとの記録は 1 回ずつ増える"
+    assert stored is not None and stored.sent_count == 1, "同じ回は 1 回しか数えない"
+    assert stored.last_sent_slot == "2026-12-15T09:00"
     assert await announce_service.mark_sent(db, item.id, slot="2026-12-14T09:00") is False
     stored = await announce_service.get(db, GUILD, item.id)
-    assert stored is not None and stored.sent_count == 2, "確保していない回は数えない"
-    # 次の回は確保できる。
+    assert stored is not None and stored.sent_count == 1, "確保していない回は数えない"
+    # 次の回は確保でき、その回の記録は 1 回だけ増える。
     assert (
         await announce_service.claim_slot(db, item.id, slot="2026-12-16T09:00", next_at="2026-12-17T00:00:00+00:00")
         is True
     )
+    assert await announce_service.mark_sent(db, item.id, slot="2026-12-16T09:00") is True
+    stored = await announce_service.get(db, GUILD, item.id)
+    assert stored is not None and stored.sent_count == 2, "回ごとの記録は 1 回ずつ増える"
+    assert stored.last_sent_slot == "2026-12-16T09:00"
 
 
 async def test_claim_slot_refuses_disabled_or_changed_rows(db: Database) -> None:
@@ -472,3 +477,182 @@ def test_announce_custom_ids_are_documented() -> None:
     catalog = (ROOT / "cogs" / "README.md").read_text(encoding="utf-8")
     for custom_id in set(re.findall(r'custom_id="([^"]+)"', source)):
         assert f"`{custom_id}`" in catalog, custom_id
+
+
+# --------------------------------------------------------------------------- #
+# 設定の世代（revision）と、確認〜送信の間に入った変更
+# --------------------------------------------------------------------------- #
+async def test_update_bumps_the_revision_only_when_a_setting_changes(db: Database) -> None:
+    item = await announce_service.create(
+        db, guild_id=GUILD, name="name", channel_id=CHANNEL, when="毎日 09:00", content="本文", enabled=True
+    )
+    assert item.revision == 1
+    # 何も変わらない保存では世代を進めない（次回も動かさない）。
+    same, changes = await announce_service.update(db, GUILD, item.id, content="本文")
+    assert changes == {}
+    assert same.revision == 1 and same.next_run_at == item.next_run_at
+    # 本文・見出し・名前だけの編集でも世代は進む（next_run_at は変えない）。
+    edited, changes = await announce_service.update(db, GUILD, item.id, title="新しい見出し")
+    assert changes["title"] == {"old": "", "new": "新しい見出し"}
+    assert edited.revision == 2
+    assert edited.next_run_at == item.next_run_at, "見出しだけの編集で次の回をずらさない"
+    toggled, changes = await announce_service.update(db, GUILD, item.id, enabled=True)
+    assert changes == {}, "同じ値への ON は変更ではない"
+    assert toggled.revision == 2
+
+
+async def test_claim_slot_refuses_a_stale_revision(db: Database) -> None:
+    item = await announce_service.create(
+        db, guild_id=GUILD, name="name", channel_id=CHANNEL, when="毎日 09:00", content="本文", enabled=True
+    )
+    await announce_service.update(db, GUILD, item.id, title="新しい見出し")
+    assert (
+        await announce_service.claim_slot(
+            db,
+            item.id,
+            slot="2026-12-15T09:00",
+            next_at="2026-12-16T00:00:00+00:00",
+            expected_next_at=item.next_run_at,
+            expected_revision=item.revision,
+        )
+        is False
+    ), "読んだあとに設定が変わっていたら確保しない"
+    latest = await announce_service.get(db, GUILD, item.id)
+    assert latest is not None
+    assert (
+        await announce_service.claim_slot(
+            db,
+            latest.id,
+            slot="2026-12-15T09:00",
+            next_at="2026-12-16T00:00:00+00:00",
+            expected_next_at=latest.next_run_at,
+            expected_revision=latest.revision,
+        )
+        is True
+    )
+
+
+async def test_mark_error_keeps_the_new_config_after_a_title_only_edit(db: Database) -> None:
+    """`next_run_at` を変えない編集のあとに、古い送信の失敗が新しい状態を上書きしない。"""
+    item = await announce_service.create(
+        db, guild_id=GUILD, name="name", channel_id=CHANNEL, when="毎日 09:00", content="本文", enabled=True
+    )
+    claim = await announce_service.get(db, GUILD, item.id)
+    assert claim is not None and claim.next_run_at is not None
+    assert (
+        await announce_service.claim_slot(
+            db,
+            claim.id,
+            slot="2026-12-15T09:00",
+            next_at=claim.next_run_at,
+            expected_next_at=claim.next_run_at,
+            expected_revision=claim.revision,
+        )
+        is True
+    )
+    # 送信を待っている間に見出しと名前だけを変えた（next_run_at も last_slot も同じ）。
+    await announce_service.update(db, GUILD, item.id, title="新しい見出し", name="新しい名前")
+    latest = await announce_service.get(db, GUILD, item.id)
+    assert latest is not None
+    assert latest.next_run_at == claim.next_run_at and latest.last_slot == "2026-12-15T09:00"
+    assert (
+        await announce_service.mark_error(
+            db,
+            item.id,
+            "古い送信の失敗",
+            next_at=claim.next_run_at,
+            slot="2026-12-15T09:00",
+            revision=claim.revision,
+        )
+        is False
+    ), "同じ next_run_at / last_slot でも、設定の世代が違えば記録しない"
+    stored = await announce_service.get(db, GUILD, item.id)
+    assert stored is not None
+    assert stored.last_error == ""
+    assert stored.title == "新しい見出し"
+    # 世代を揃えれば記録できる（条件そのものは緩めていない）。
+    assert (
+        await announce_service.mark_error(
+            db,
+            item.id,
+            "送信の失敗",
+            next_at=latest.next_run_at,
+            slot="2026-12-15T09:00",
+            revision=latest.revision,
+        )
+        is True
+    )
+
+
+async def test_mark_sent_does_not_count_a_stale_send_after_an_edit(db: Database) -> None:
+    item = await announce_service.create(
+        db, guild_id=GUILD, name="name", channel_id=CHANNEL, when="毎日 09:00", content="本文", enabled=True
+    )
+    claim = await announce_service.get(db, GUILD, item.id)
+    assert claim is not None and claim.next_run_at is not None
+    assert (
+        await announce_service.claim_slot(
+            db,
+            claim.id,
+            slot="2026-12-15T09:00",
+            next_at=claim.next_run_at,
+            expected_next_at=claim.next_run_at,
+            expected_revision=claim.revision,
+        )
+        is True
+    )
+    await announce_service.update(db, GUILD, item.id, content="新しい本文")
+    assert await announce_service.mark_sent(db, item.id, slot="2026-12-15T09:00", revision=claim.revision) is False, (
+        "編集前の世代の送信記録は残さない"
+    )
+    stored = await announce_service.get(db, GUILD, item.id)
+    assert stored is not None and stored.sent_count == 0 and stored.last_sent_slot is None
+
+
+async def test_deliver_sends_the_title_edited_between_the_check_and_the_send(bot, db: Database, monkeypatch) -> None:
+    """権限の確認から送信までの間の見出し・名前の編集も、最新の内容で送る。"""
+    cog: Announce = bot.get_cog("Announce")
+    item = await announce_service.create(
+        db, guild_id=GUILD, name="name", channel_id=CHANNEL, when="毎日 09:00", content="本文", enabled=True
+    )
+    channel = _fake_channel()
+    monkeypatch.setattr(bot, "get_channel", lambda _channel_id: channel)
+    original = cog._resolve_channel
+
+    async def resolve_then_edit(channel_id: int):
+        # 確保・最新行の確認のあと、`channel.send()` の直前に入る編集を再現する。
+        await announce_service.update(db, GUILD, item.id, title="新しい見出し", name="新しい名前")
+        return await original(channel_id)
+
+    monkeypatch.setattr(cog, "_resolve_channel", resolve_then_edit)
+
+    assert await cog.deliver(item) is True
+    channel.send.assert_awaited_once()
+    assert channel.send.await_args.kwargs["embed"].title == "新しい見出し"
+    stored = await announce_service.get(db, GUILD, item.id)
+    assert stored is not None and stored.sent_count == 0, "編集前の世代のため送信回数は増やさない"
+    assert stored.last_slot is not None, "送った回は確保済み"
+
+
+async def test_deliver_skips_when_disabled_right_before_the_send(bot, db: Database, monkeypatch) -> None:
+    """確認と送信の間に OFF にされたら送らない（エラーも新しい設定に書かない）。"""
+    cog: Announce = bot.get_cog("Announce")
+    item = await announce_service.create(
+        db, guild_id=GUILD, name="name", channel_id=CHANNEL, when="毎日 09:00", content="本文", enabled=True
+    )
+    channel = _fake_channel()
+    monkeypatch.setattr(bot, "get_channel", lambda _channel_id: channel)
+    original = cog._resolve_channel
+
+    async def resolve_then_disable(channel_id: int):
+        await announce_service.update(db, GUILD, item.id, enabled=False)
+        return await original(channel_id)
+
+    monkeypatch.setattr(cog, "_resolve_channel", resolve_then_disable)
+
+    assert await cog.deliver(item) is False
+    channel.send.assert_not_awaited()
+    stored = await announce_service.get(db, GUILD, item.id)
+    assert stored is not None
+    assert stored.enabled is False
+    assert stored.last_error == ""

@@ -17,7 +17,7 @@ from typing import Any
 
 import aiosqlite
 
-SCHEMA_VERSION = 25
+SCHEMA_VERSION = 26
 
 SCHEMA_V1 = """
 CREATE TABLE IF NOT EXISTS schema_version (
@@ -886,6 +886,20 @@ CREATE INDEX IF NOT EXISTS idx_announcements_due
 """
 
 
+# v26: 定期アナウンスの設定世代と「送信済みの回」の重複記録を防ぐ。
+#
+# - `revision` は設定の世代（作成時 1、設定を変えるたびに +1）。送信の権利を確保した
+#   とき（`claim_slot`）の世代を、送信の記録（`mark_sent`）と失敗の記録（`mark_error`）の
+#   条件にも使う。`next_run_at` や `last_slot` を変えない本文・見出し・名前だけの編集の後に、
+#   編集前から走っていた送信の結果が新しい設定を上書きしない。
+# - `last_sent_slot` は「最後に送信を記録した回」（ローカルの予定時刻）。`mark_sent` の条件に
+#   入れて同じ回を二度数えないようにする（`sent_count` の二重計上を防ぐ）。
+SCHEMA_V26 = """
+ALTER TABLE announcements ADD COLUMN revision INTEGER NOT NULL DEFAULT 1;
+ALTER TABLE announcements ADD COLUMN last_sent_slot TEXT;
+"""
+
+
 MIGRATIONS: tuple[tuple[int, str], ...] = (
     (1, SCHEMA_V1),
     (2, SCHEMA_V2),
@@ -912,6 +926,7 @@ MIGRATIONS: tuple[tuple[int, str], ...] = (
     (23, SCHEMA_V23),
     (24, SCHEMA_V24),
     (25, SCHEMA_V25),
+    (26, SCHEMA_V26),
 )
 
 
