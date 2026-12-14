@@ -536,20 +536,32 @@ async def set_enabled(
     return settings
 
 
-async def delete_settings(db: Database, guild_id: int, *, audit: dict[str, object] | None = None) -> bool:
+async def delete_settings(
+    db: Database,
+    guild_id: int,
+    *,
+    audit: dict[str, object] | None = None,
+    expected_version: str | None = None,
+) -> bool:
     """設定を削除する（部屋の記録は呼び出し側が先に片付ける）。
 
     行は消さずに `deleted_at` を残す。削除前に開いた画面から古い設定を書き戻せないよう、
     世代（`version`）を削除した日時に進めるため。
+    `expected_version` を渡すと、その世代（`updated_at`）のままのときだけ消す
+    （世代を確かめてから削除するあいだに保存された新しい設定も消さない）。
     """
     guild_id = int(guild_id)
     now = _iso(_now())
+    statement = (
+        "UPDATE tempvoice_settings SET deleted_at = ?, enabled = 0, updated_at = ?"
+        " WHERE guild_id = ? AND deleted_at IS NULL"
+    )
+    values: list[Any] = [now, now, guild_id]
+    if expected_version is not None:
+        statement += " AND updated_at = ?"
+        values.append(expected_version)
     async with db.transaction() as conn:
-        cursor = await conn.execute(
-            "UPDATE tempvoice_settings SET deleted_at = ?, enabled = 0, updated_at = ?"
-            " WHERE guild_id = ? AND deleted_at IS NULL",
-            (now, now, guild_id),
-        )
+        cursor = await conn.execute(statement, tuple(values))
         deleted = bool(cursor.rowcount)
         if deleted and audit is not None:
             await dashboard.record_with_conn(

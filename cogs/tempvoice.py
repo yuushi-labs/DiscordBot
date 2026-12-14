@@ -351,13 +351,16 @@ class TempVoice(commands.Cog):
         次の `on_ready`（再接続）でそのギルドだけをやり直す（DB が一時的に使えないだけで
         掃除を諦めない。終わったギルドをやり直して、あとで空になった部屋を消さない）。
         """
-        targets = None
         if self._startup_started_at is None:
             # 起動後に作られた部屋は、再試行の空室削除の対象にしない（作った時の設定を尊重する）。
             self._startup_started_at = datetime.now(UTC)
         # Bot から外れたギルドは、いつまでも再試行を待たずに諦める（掃除を「終わった」ことにする）。
+        retrying = bool(self._cleanup_retry_guilds)
         self._cleanup_retry_guilds &= {guild.id for guild in self.bot.guilds}
-        if self._cleanup_retry_guilds:
+        targets = None
+        if retrying:
+            # 再試行は、点検できなかったギルドだけ（すべて外れていたら何もせず終える。
+            # 全ギルドの走査に戻すと、終わったギルドの空室まで消してしまう）。
             targets = [guild for guild in self.bot.guilds if guild.id in self._cleanup_retry_guilds]
         try:
             await self.sync_orphans(targets)
@@ -868,6 +871,10 @@ class TempVoice(commands.Cog):
             if existing is not None:
                 state, channel = await self.lookup_voice_channel(guild, existing.channel_id)
                 if state is ChannelLookup.FOUND:
+                    if not existing.has_panel:
+                        # パネルを置けなかった部屋（権限を直したあとの入り直し）は、ここで置き直す
+                        # （パネルの無い部屋のまま移動させると、部屋主が何も操作できなくなる）。
+                        existing = await self.post_panel(guild, existing, settings) or existing
                     await self.move_to_room(member, channel, existing)
                     return
                 if state is ChannelLookup.MISSING:
@@ -1839,15 +1846,8 @@ class TempVoice(commands.Cog):
             return
         # 新しい部屋が作られないよう停止してから、作成と同じギルド単位のロックで片付ける。
         stopped = await tempvoice_service.set_enabled(self.bot.db, guild.id, False, updated_by=actor.id)
+        # 設定が無い（前回の削除で設定だけ消えた・ハブ未設定）再試行では `stopped` が None になる。
         stopped_version = stopped.version if stopped is not None else None
-        # 設定が無い（前回の削除で設定だけ消えた）再試行では `stopped` が None になる。そのときも、
-        # 片付けの間に別の人が保存した設定を消さないよう、いまの世代を控えておく。
-        before_version: str | None = stopped_version
-        if before_version is None:
-            try:
-                before_version = (await tempvoice_service.get_settings(self.bot.db, guild.id)).version
-            except Exception:  # noqa: BLE001 - 比べられないときは、設定を消さない側に倒す
-                logger.exception("削除前の設定の世代を確認できませんでした guild=%s", guild.id)
         failed: list[str] = []
         async with self._guild_lock(guild.id):
             rooms = await tempvoice_service.list_rooms(self.bot.db, guild.id)
@@ -1867,11 +1867,20 @@ class TempVoice(commands.Cog):
                 await self.delete_panel(guild, room)
             # 削除を始めたあとに別の人が保存した設定は消さない（部屋だけ片付けて設定は残す）。
             live = await tempvoice_service.get_settings(self.bot.db, guild.id)
-            settings_changed = before_version is None or live.version != before_version
+            if stopped_version is None:
+                # 開始時に有効な設定が無かった（削除済み・ハブ未設定）。片付けの間に保存された設定は
+                # 消さない。設定の削除も行わない（比較の基準が無いため、消さない側に倒す）。
+                settings_changed = await tempvoice_service.has_settings(self.bot.db, guild.id)
+            else:
+                settings_changed = live.version != stopped_version
+                if not settings_changed:
+                    # 世代を確かめてから削除するあいだに保存されても消さない（世代を条件に消す）。
+                    deleted = await tempvoice_service.delete_settings(
+                        self.bot.db, guild.id, expected_version=stopped_version
+                    )
+                    settings_changed = not deleted
             if settings_changed:
                 logger.warning("削除中に設定が更新されたため、設定は残します guild=%s", guild.id)
-            else:
-                await tempvoice_service.delete_settings(self.bot.db, guild.id)
         cleaned = len(rooms) - len(failed)
         embed = success_embed(
             "自動ボイスチャンネルを削除しました",
@@ -1888,12 +1897,12 @@ class TempVoice(commands.Cog):
                 description += (
                     f"\n\n削除できなかった部屋: {'、'.join(failed[:10])}。権限を確認して Discord から削除してください。"
                 )
-            # 1 室も片付けられていないなら、見出しで「片付けた」と言わない。
-            title = (
-                "部屋は片付けましたが、設定は残しました"
-                if cleaned
-                else "設定は残しましたが、部屋を片付けられませんでした"
-            )
+            # 片付けられなかった部屋があるときに「片付けた」と言わない（部屋が無いだけなら別の見出し）。
+            title = "部屋は片付けましたが、設定は残しました"
+            if failed and not cleaned:
+                title = "設定は残しましたが、部屋を片付けられませんでした"
+            elif not rooms:
+                title = "設定は残しました"
             embed = warning_embed(title, description)
         elif failed:
             embed = warning_embed(
@@ -2273,9 +2282,11 @@ class TempVoice(commands.Cog):
             return False
         try:
             created = datetime.fromisoformat(room.created_at)
+            if created.tzinfo is None:
+                created = created.replace(tzinfo=UTC)  # 古い記録はタイムゾーン無し（UTC として扱う）
+            return created > self._startup_started_at
         except (TypeError, ValueError):
             return False
-        return created > self._startup_started_at
 
     # ------------------------------------------------------------------ 共通処理
     @commands.Cog.listener()

@@ -1241,6 +1241,32 @@ async def test_a_retry_guild_that_left_the_server_does_not_block_the_cleanup(bot
     assert cog._startup_done is True
 
 
+async def test_an_emptied_retry_set_does_not_rescan_every_guild(bot, monkeypatch):
+    """再試行の対象がすべて Bot から外れたら、全ギルドを走査し直さない（終わった掃除をやり直さない）。"""
+    guild = build_guild()
+    await enable(bot, delete_when_empty=False)
+    cog = temp_voice_cog(bot)
+    guild.add_member(FakeMember(guild, member_id=702))
+    guild.add_channel(FakeVoiceChannel(4444, "残す部屋", guild, guild.get_channel(CATEGORY_ID)))
+    await tempvoice_service.add_room(bot.db, GUILD, 4444, 702, now=datetime.now(UTC) - timedelta(hours=1))
+    seen: list = []
+    real_sync = cog.sync_orphans
+
+    async def spy(guilds=None):
+        seen.append(guilds)
+        return await real_sync(guilds)
+
+    cog.sync_orphans = spy  # type: ignore[method-assign]
+    cog._cleanup_retry_guilds = {999}  # Bot から外れたギルドだけが残っている
+    monkeypatch.setattr(type(bot), "guilds", property(lambda _bot: [guild]))
+
+    await cog.run_startup_cleanup()
+
+    assert seen == [[]]  # 走査しない
+    assert await tempvoice_service.get_room(bot.db, 4444) is not None
+    assert cog._startup_done is True
+
+
 async def test_a_room_created_after_startup_is_not_deleted_by_a_retry(bot):
     """起動後に作られた空室は、再試行の掃除で消さない（退出時に残す設定を尊重する）。"""
     guild = build_guild()
@@ -1486,6 +1512,23 @@ async def test_a_room_is_not_left_behind_when_the_panel_cannot_be_registered(bot
     assert await tempvoice_service.get_room(bot.db, channel.id) is None
     assert member.dms and "部屋を作れませんでした" in member.dms[0]["embed"].title
     assert all(message.deleted for message in guild.get_channel(PANEL_ID).messages.values())
+
+
+async def test_entering_a_room_without_a_panel_posts_it_again(bot):
+    """パネルを置けなかった部屋でも、入り直したときに置き直す（操作できない部屋のままにしない）。"""
+    guild = build_guild()
+    await enable(bot)
+    owner = guild.add_member(FakeMember(guild, member_id=OWNER_ID))
+    channel = FakeVoiceChannel(VOICE_ID, "ゆうし の部屋", guild, guild.get_channel(CATEGORY_ID))
+    guild.add_channel(channel)
+    await tempvoice_service.add_room(bot.db, GUILD, channel.id, owner.id)
+    place_in_hub(guild, owner)
+
+    await temp_voice_cog(bot).handle_hub_join(owner)
+
+    room = await tempvoice_service.get_room(bot.db, channel.id)
+    assert room is not None and room.has_panel  # パネルを置き直した
+    assert owner.moved == [channel]
 
 
 async def test_the_panel_moves_to_a_channel_the_owner_can_see(bot):
@@ -2428,6 +2471,53 @@ async def test_the_warning_says_so_when_no_room_could_be_cleaned(bot):
     embed = replies(interaction)[0]["embed"]
     assert "片付けられませんでした" in embed.title
     assert "残る部屋" in embed.description
+
+
+async def test_settings_saved_right_after_the_stop_are_kept(bot, monkeypatch):
+    """停止した直後（世代を確かめる前）に保存された設定も消さない。"""
+    guild = build_guild()
+    settings = await enable(bot)
+    owner = guild.add_member(FakeMember(guild, member_id=OWNER_ID))
+    await make_room(bot, guild, owner)
+    manager = guild.add_member(FakeMember(guild, member_id=703, admin=True))
+    message = await save_confirmation(bot, manager.id, version=settings.version)
+    interaction = make_interaction(bot, guild, manager, message=message)
+    real_set_enabled = tempvoice_service.set_enabled
+
+    async def stop_then_save(*args, **kwargs):
+        stopped = await real_set_enabled(*args, **kwargs)
+        await enable(bot, max_rooms=7)  # 停止した直後に、別の管理者が保存した
+        return stopped
+
+    monkeypatch.setattr(tempvoice_service, "set_enabled", stop_then_save)
+
+    await temp_voice_cog(bot).handle_delete_confirmation(interaction, confirm=True)
+
+    assert await tempvoice_service.has_settings(bot.db, GUILD) is True
+    assert "設定は残しました" in replies(interaction)[0]["embed"].title
+
+
+async def test_settings_saved_after_the_final_check_are_kept(bot, monkeypatch):
+    """世代を確かめたあと、削除する直前に保存された設定も消さない（世代を条件に消す）。"""
+    guild = build_guild()
+    settings = await enable(bot)
+    owner = guild.add_member(FakeMember(guild, member_id=OWNER_ID))
+    await make_room(bot, guild, owner)
+    manager = guild.add_member(FakeMember(guild, member_id=703, admin=True))
+    message = await save_confirmation(bot, manager.id, version=settings.version)
+    interaction = make_interaction(bot, guild, manager, message=message)
+    real_delete = tempvoice_service.delete_settings
+
+    async def save_then_delete(db, guild_id, **kwargs):
+        await enable(bot, max_rooms=9)  # 世代を確かめた直後に、別の管理者が保存した
+        return await real_delete(db, guild_id, **kwargs)
+
+    monkeypatch.setattr(tempvoice_service, "delete_settings", save_then_delete)
+
+    await temp_voice_cog(bot).handle_delete_confirmation(interaction, confirm=True)
+
+    assert await tempvoice_service.has_settings(bot.db, GUILD) is True
+    assert "設定は残しました" in replies(interaction)[0]["embed"].title
 
 
 async def test_delete_is_refused_for_members_without_manage_channels(bot):
