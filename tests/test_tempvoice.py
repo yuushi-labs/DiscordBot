@@ -1195,26 +1195,70 @@ async def test_a_guild_whose_settings_cannot_be_read_is_left_for_the_next_reconn
     assert cog._cleanup_retry_guilds == {GUILD}
 
 
-async def test_a_failed_startup_cleanup_is_retried_after_the_database_recovers(bot):
-    """失敗した起動時掃除は「終わった」ことにせず、次の再接続でやり直す。"""
+async def test_a_failed_startup_cleanup_is_retried_for_the_failed_guild_only(bot, monkeypatch):
+    """失敗した掃除は「終わった」ことにせず、次の再接続では失敗したギルドだけをやり直す。"""
+    guild = build_guild()
+    other = build_guild()
+    other.id = 301
+    await enable(bot)
     cog = temp_voice_cog(bot)
-    calls = {"n": 0}
+    monkeypatch.setattr(type(bot), "guilds", property(lambda _bot: [guild, other]))
+    real_settings = tempvoice_service.get_settings
+    visited: list[int] = []
+    failing = {"on": True}
 
-    async def flaky_sync(guilds=None):
-        calls["n"] += 1
-        if calls["n"] == 1:
-            cog._cleanup_retry_guilds.add(999)
+    async def failing_settings(db, guild_id):
+        visited.append(int(guild_id))
+        if int(guild_id) == GUILD and failing["on"]:
             raise RuntimeError("database is locked")
-        cog._cleanup_retry_guilds.clear()
-        return {"removed": 0, "kept": 0}
+        return await real_settings(db, guild_id)
 
-    cog.sync_orphans = flaky_sync  # type: ignore[method-assign]
+    monkeypatch.setattr(tempvoice_service, "get_settings", failing_settings)
 
     await cog.run_startup_cleanup()
     assert cog._startup_done is False  # 次の on_ready でもう一度試せる
+    assert sorted(visited) == sorted([GUILD, 301])  # 読めないギルドがあっても残りは点検する
+    assert cog._cleanup_retry_guilds == {GUILD}
+
+    visited.clear()
+    failing["on"] = False
+    await cog.run_startup_cleanup()
+
+    assert visited == [GUILD]  # 失敗したギルドだけをやり直す
+    assert cog._cleanup_retry_guilds == set()
+    assert cog._startup_done is True
+
+
+async def test_a_retry_guild_that_left_the_server_does_not_block_the_cleanup(bot, monkeypatch):
+    """再試行を待つギルドが Bot から外れたら、掃除を終わったことにする。"""
+    cog = temp_voice_cog(bot)
+    cog._cleanup_retry_guilds = {999}
+    monkeypatch.setattr(type(bot), "guilds", property(lambda _bot: []))
 
     await cog.run_startup_cleanup()
+
+    assert cog._cleanup_retry_guilds == set()
     assert cog._startup_done is True
+
+
+async def test_a_room_created_after_startup_is_not_deleted_by_a_retry(bot):
+    """起動後に作られた空室は、再試行の掃除で消さない（退出時に残す設定を尊重する）。"""
+    guild = build_guild()
+    await enable(bot, delete_when_empty=False)
+    cog = temp_voice_cog(bot)
+    guild.add_member(FakeMember(guild, member_id=702))
+    guild.add_member(FakeMember(guild, member_id=703))
+    guild.add_channel(FakeVoiceChannel(4444, "前からある部屋", guild, guild.get_channel(CATEGORY_ID)))
+    guild.add_channel(FakeVoiceChannel(5555, "起動後に作った部屋", guild, guild.get_channel(CATEGORY_ID)))
+    await tempvoice_service.add_room(bot.db, GUILD, 4444, 702, now=datetime.now(UTC) - timedelta(hours=1))
+    await tempvoice_service.add_room(bot.db, GUILD, 5555, 703, now=datetime.now(UTC) + timedelta(hours=1))
+    cog._startup_started_at = datetime.now(UTC)
+
+    result = await cog.sync_orphans([guild])
+
+    assert result == {"removed": 1, "kept": 1}
+    assert await tempvoice_service.get_room(bot.db, 4444) is None
+    assert await tempvoice_service.get_room(bot.db, 5555) is not None
 
 
 async def test_startup_cleanup_keeps_the_record_when_the_channel_cannot_be_fetched(bot):
@@ -1421,6 +1465,29 @@ async def test_a_database_error_after_the_row_is_written_does_not_delete_the_roo
     assert room is not None and room.owner_id == OWNER_ID
 
 
+async def test_a_room_is_not_left_behind_when_the_panel_cannot_be_registered(bot, monkeypatch):
+    """パネルの位置を記録できないなら、部屋主を移さず部屋を片付けて DM で案内する。"""
+    guild = build_guild()
+    await enable(bot)
+    member = place_in_hub(guild, guild.add_member(FakeMember(guild, member_id=OWNER_ID)))
+    real_update = tempvoice_service.update_room
+
+    async def failing_panel_update(db, channel_id, **kwargs):
+        if kwargs.get("control_message_id") is not None:
+            raise RuntimeError("database is locked")
+        return await real_update(db, channel_id, **kwargs)
+
+    monkeypatch.setattr(tempvoice_service, "update_room", failing_panel_update)
+    await temp_voice_cog(bot).handle_hub_join(member)
+
+    channel = guild.created[0]["channel"]
+    assert member.moved == []  # 操作できない部屋へは移さない
+    assert guild.get_channel(channel.id) is None  # 部屋は片付ける
+    assert await tempvoice_service.get_room(bot.db, channel.id) is None
+    assert member.dms and "部屋を作れませんでした" in member.dms[0]["embed"].title
+    assert all(message.deleted for message in guild.get_channel(PANEL_ID).messages.values())
+
+
 async def test_the_panel_moves_to_a_channel_the_owner_can_see(bot):
     """投稿先がスタッフ専用でも、部屋主が見られるチャンネルにパネルを置く。"""
     guild = build_guild()
@@ -1477,7 +1544,7 @@ async def test_a_panel_whose_position_cannot_be_saved_is_deleted(bot, monkeypatc
 
     assert len(panel.sent_messages) == 1
     assert panel.messages and all(message.deleted for message in panel.messages.values())
-    assert result.has_panel is False
+    assert result is None  # 位置を記録できていない（呼び出し側は部屋を作らない）
 
 
 async def test_a_panel_is_deleted_when_the_room_record_is_gone(bot):
@@ -1490,7 +1557,7 @@ async def test_a_panel_is_deleted_when_the_room_record_is_gone(bot):
 
     assert len(panel.sent_messages) == 1
     assert all(message.deleted for message in panel.messages.values())
-    assert result.has_panel is False
+    assert result is None
 
 
 async def test_a_panel_is_kept_when_the_save_landed_before_the_error(bot, monkeypatch):
@@ -1529,7 +1596,7 @@ async def test_a_panel_that_cannot_be_deleted_is_logged(bot, monkeypatch, caplog
 
     assert len(panel.sent_messages) == 1
     assert all(message.deleted is False for message in panel.messages.values())
-    assert result.has_panel is False
+    assert result is None  # 消せなくても、位置を記録できていないことを伝える
     assert "手で削除してください" in caplog.text
 
 
@@ -2333,6 +2400,36 @@ async def test_the_settings_warning_still_lists_the_rooms_that_cannot_be_deleted
     assert "残る部屋" in embed.description  # 削除できなかった部屋も同じ応答に出す
 
 
+async def test_the_warning_says_so_when_no_room_could_be_cleaned(bot):
+    """1 室も削除できなかったときは、見出しで「片付けた」と言わない。"""
+    guild = build_guild()
+    settings = await enable(bot)
+    guild.add_member(FakeMember(guild, member_id=OWNER_ID))
+    channel = UndeletableVoiceChannel(VOICE_ID, "残る部屋", guild, guild.get_channel(CATEGORY_ID))
+    guild.add_channel(channel)
+    await tempvoice_service.add_room(bot.db, GUILD, VOICE_ID, OWNER_ID, name="残る部屋")
+    manager = guild.add_member(FakeMember(guild, member_id=703, admin=True))
+    message = await save_confirmation(bot, manager.id, version=settings.version)
+    interaction = make_interaction(bot, guild, manager, message=message)
+    cog = temp_voice_cog(bot)
+    real_lookup = cog.lookup_voice_channel
+    calls = {"n": 0}
+
+    async def changing_lookup(guild_arg, channel_id):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            await enable(bot, max_rooms=5)
+        return await real_lookup(guild_arg, channel_id)
+
+    cog.lookup_voice_channel = changing_lookup  # type: ignore[method-assign]
+
+    await cog.handle_delete_confirmation(interaction, confirm=True)
+
+    embed = replies(interaction)[0]["embed"]
+    assert "片付けられませんでした" in embed.title
+    assert "残る部屋" in embed.description
+
+
 async def test_delete_is_refused_for_members_without_manage_channels(bot):
     guild = build_guild()
     settings = await enable(bot)
@@ -2908,21 +3005,32 @@ def test_tempvoice_save_rechecks_an_unchanged_panel_destination_when_enabling(se
     assert asyncio.run(_settings(seeded)).enabled is False  # 保存しない
 
 
-def test_tempvoice_save_requires_a_panel_destination_the_bot_can_post_to(seeded, snapshot):  # noqa: F811
-    """投稿先が空でも、ハブのカテゴリのテキストチャンネルに Bot が投稿できなければ保存しない。"""
-    # ハブにもカテゴリを与え、エラーが「ハブのカテゴリが無い」ではなく
-    # 「投稿できるテキストチャンネルが無い」ことだけで起きるようにする。
+def _panel_fallback_snapshot(*, can_post: bool):
+    """ハブと同じカテゴリに、投稿できる・できないテキストチャンネル（PANEL_ID）を置いたスナップショット。"""
     channels = [
-        {**channel, "category_id": CATEGORY_ID} if channel["id"] == HUB_ID else channel
+        {**channel, "category_id": CATEGORY_ID} if channel["id"] in (HUB_ID, PANEL_ID) else channel
         for channel in SNAPSHOT["guilds"][0]["channels"]
     ]
-    channels = [{**channel, "bot_can_send": False} if channel["id"] == PANEL_ID else channel for channel in channels]
-    bot_bridge.set_snapshot(
-        {
-            **SNAPSHOT,
-            "guilds": [{**SNAPSHOT["guilds"][0], "channels": channels}],
-        }
-    )
+    channels = [{**channel, "bot_can_send": can_post} if channel["id"] == PANEL_ID else channel for channel in channels]
+    return {**SNAPSHOT, "guilds": [{**SNAPSHOT["guilds"][0], "channels": channels}]}
+
+
+def test_tempvoice_save_allows_a_fallback_panel_destination_the_bot_can_post_to(seeded, snapshot):  # noqa: F811
+    """投稿先が空でも、ハブのカテゴリに Bot が投稿できるテキストチャンネルがあれば保存できる。"""
+    bot_bridge.set_snapshot(_panel_fallback_snapshot(can_post=True))
+    with TestClient(_app(seeded)) as client:
+        me = login(client)
+        response = client.post(
+            f"/guilds/{GUILD}/tempvoice",
+            data=_form(me["csrf"], panel_channel_id=""),
+            follow_redirects=False,
+        )
+        assert "saved=1" in response.headers["location"], _redirect_error(response)
+
+
+def test_tempvoice_save_requires_a_panel_destination_the_bot_can_post_to(seeded, snapshot):  # noqa: F811
+    """投稿先が空で、ハブのカテゴリのテキストチャンネルに Bot が投稿できなければ保存しない。"""
+    bot_bridge.set_snapshot(_panel_fallback_snapshot(can_post=False))
     with TestClient(_app(seeded)) as client:
         me = login(client)
         response = client.post(

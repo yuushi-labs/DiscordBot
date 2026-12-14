@@ -35,6 +35,7 @@ import enum
 import logging
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 
 import discord
@@ -292,6 +293,8 @@ class TempVoice(commands.Cog):
         self._startup_done = False
         # 前回の起動時掃除で設定・部屋一覧を読めず、点検できなかったギルド（再接続でここだけやり直す）。
         self._cleanup_retry_guilds: set[int] = set()
+        # 初回の起動時掃除を始めた時刻（再試行で起動後に作った部屋を消さないための基準）。
+        self._startup_started_at: datetime | None = None
         # 部屋ごとの「実際に入った順」（チャンネル ID → メンバー ID → 入った時刻）。
         # 再起動で消えるため、分からないときはサーバー参加時刻で代用する。
         self._arrivals: dict[int, dict[int, float]] = {}
@@ -349,6 +352,11 @@ class TempVoice(commands.Cog):
         掃除を諦めない。終わったギルドをやり直して、あとで空になった部屋を消さない）。
         """
         targets = None
+        if self._startup_started_at is None:
+            # 起動後に作られた部屋は、再試行の空室削除の対象にしない（作った時の設定を尊重する）。
+            self._startup_started_at = datetime.now(UTC)
+        # Bot から外れたギルドは、いつまでも再試行を待たずに諦める（掃除を「終わった」ことにする）。
+        self._cleanup_retry_guilds &= {guild.id for guild in self.bot.guilds}
         if self._cleanup_retry_guilds:
             targets = [guild for guild in self.bot.guilds if guild.id in self._cleanup_retry_guilds]
         try:
@@ -976,6 +984,18 @@ class TempVoice(commands.Cog):
                         )
                     return
             room = await self.post_panel(guild, room, settings)
+            if room is None:
+                # パネルの位置を記録できなかった部屋は、部屋主が何も操作できないので作らない
+                # （移動してから「操作できない部屋」を残さない）。
+                await self.notify_member(
+                    member,
+                    "部屋を作れませんでした",
+                    "コントロールパネルを登録できませんでした。少し待ってから入り直してください。",
+                )
+                await self.discard_channel(
+                    guild, channel, reason="自動ボイスチャンネル: パネルを登録できなかったため取り消し"
+                )
+                return
             if not await self.move_to_room(member, channel, room):
                 # ハブから別の場所へ移っていた・移動できなかったときは、空の部屋を残さない。
                 # Discord 側の削除が成功した（またはすでに無い）ことを確かめてから記録を消す
@@ -1187,13 +1207,13 @@ class TempVoice(commands.Cog):
         guild: discord.Guild,
         room: tempvoice_service.TempRoom,
         settings: tempvoice_service.TempVoiceSettings,
-    ) -> tempvoice_service.TempRoom:
+    ) -> tempvoice_service.TempRoom | None:
         """部屋主用のコントロールパネルを投稿し、位置を記録する（更新後の部屋を返す）。
 
         呼び出し側が、投稿したパネルの位置を持った部屋で続き（移動・失敗時の取り消し）を
         行えるようにする（投稿だけして位置を渡さないと、取り消しでパネルが残る）。
-        送信したあとの DB 更新に失敗したときは、そのパネルを消してロールバックする
-        （DB に紐づかないパネルが Discord 側に残らないように）。
+        送信したあとの DB 更新に失敗したときは、そのパネルを消してロールバックし、`None` を返す
+        （位置を記録できていないのに、操作できない部屋へ移動させない）。
         """
         channel = guild.get_channel(settings.panel_channel_id) if settings.panel_channel_id else None
         owner = await self.member_or_none(guild, room.owner_id)
@@ -1242,9 +1262,10 @@ class TempVoice(commands.Cog):
             )
             # 書き込みが実は通っていた場合に、記録済みのパネルを消さないよう読み直す。
             updated = await self.recorded_room(room, message)
-            if updated is None:
-                await self.discard_panel_message(channel, message)
-            return updated or room
+            if updated is not None:
+                return updated
+            await self.discard_panel_message(channel, message)
+            return None
         if updated is None:
             # 部屋の行が消えていた（`WHERE` が 1 行も更新しなかった）。送ったパネルは紐づけ先が無い。
             logger.warning(
@@ -1253,7 +1274,7 @@ class TempVoice(commands.Cog):
                 room.channel_id,
             )
             await self.discard_panel_message(channel, message)
-            return room
+            return None
         return updated
 
     async def recorded_room(self, room: tempvoice_service.TempRoom, message: Any) -> tempvoice_service.TempRoom | None:
@@ -1851,9 +1872,10 @@ class TempVoice(commands.Cog):
                 logger.warning("削除中に設定が更新されたため、設定は残します guild=%s", guild.id)
             else:
                 await tempvoice_service.delete_settings(self.bot.db, guild.id)
+        cleaned = len(rooms) - len(failed)
         embed = success_embed(
             "自動ボイスチャンネルを削除しました",
-            f"設定を削除し、部屋 {len(rooms) - len(failed)} 室を片付けました。"
+            f"設定を削除し、部屋 {cleaned} 室を片付けました。"
             f"{self.hub_label(guild, settings)} は残っているので、必要なら Discord から削除してください。",
         )
         if settings_changed:
@@ -1866,7 +1888,13 @@ class TempVoice(commands.Cog):
                 description += (
                     f"\n\n削除できなかった部屋: {'、'.join(failed[:10])}。権限を確認して Discord から削除してください。"
                 )
-            embed = warning_embed("部屋は片付けましたが、設定は残しました", description)
+            # 1 室も片付けられていないなら、見出しで「片付けた」と言わない。
+            title = (
+                "部屋は片付けましたが、設定は残しました"
+                if cleaned
+                else "設定は残しましたが、部屋を片付けられませんでした"
+            )
+            embed = warning_embed(title, description)
         elif failed:
             embed = warning_embed(
                 "設定は削除しましたが、一部の部屋を削除できませんでした",
@@ -2224,6 +2252,10 @@ class TempVoice(commands.Cog):
                         if settings.configured and not settings.cleanup_on_startup:
                             kept += 1
                             continue
+                        if self.created_after_startup(room):
+                            # 起動後に作られた部屋は、退出時に残す設定（`delete_when_empty=False`）を尊重する。
+                            kept += 1
+                            continue
                         if await self.delete_empty_room(guild, room, reason="自動ボイスチャンネル: 起動時の孤児掃除"):
                             removed += 1
                         else:
@@ -2234,6 +2266,16 @@ class TempVoice(commands.Cog):
         if removed:
             logger.info("自動ボイスチャンネルの孤児を掃除しました removed=%s kept=%s", removed, kept)
         return {"removed": removed, "kept": kept}
+
+    def created_after_startup(self, room: tempvoice_service.TempRoom) -> bool:
+        """起動時の掃除を始めたあとに作られた部屋か（再試行の空室削除から外す）。"""
+        if self._startup_started_at is None:
+            return False
+        try:
+            created = datetime.fromisoformat(room.created_at)
+        except (TypeError, ValueError):
+            return False
+        return created > self._startup_started_at
 
     # ------------------------------------------------------------------ 共通処理
     @commands.Cog.listener()
