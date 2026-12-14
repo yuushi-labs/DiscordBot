@@ -525,6 +525,7 @@ class FakeResponse:
         self.sent: list[dict] = []
         self.modals: list = []
         self.done = False
+        self.deferred = False
 
     def is_done(self) -> bool:
         return self.done
@@ -538,6 +539,7 @@ class FakeResponse:
         self.done = True
 
     async def defer(self, **kwargs) -> None:
+        self.deferred = True
         self.done = True
 
 
@@ -1019,6 +1021,42 @@ async def test_registering_a_channel_for_another_owner_is_refused(bot):
     await tempvoice_service.add_room(bot.db, GUILD, VOICE_ID, OWNER_ID)
     with pytest.raises(ValueError):
         await tempvoice_service.add_room(bot.db, GUILD, VOICE_ID, MEMBER_ID)
+
+
+async def test_slow_panel_actions_defer_before_touching_discord(bot):
+    """権限の上書きなど時間のかかる操作は、先に応答を保留する（3 秒ルール対策）。"""
+    guild = build_guild()
+    await enable(bot)
+    owner = guild.add_member(FakeMember(guild, member_id=OWNER_ID))
+    room = await make_room(bot, guild, owner)
+    interaction = panel_interaction(bot, guild, owner, room)
+    await temp_voice_cog(bot).handle_panel_action(interaction, "lock")
+    assert interaction.response.deferred is True
+
+
+async def test_modal_buttons_do_not_defer_the_modal(bot):
+    """Modal を開く操作は `send_modal` が最初の応答なので、保留しない。"""
+    guild = build_guild()
+    await enable(bot)
+    owner = guild.add_member(FakeMember(guild, member_id=OWNER_ID))
+    room = await make_room(bot, guild, owner)
+    interaction = panel_interaction(bot, guild, owner, room)
+    await temp_voice_cog(bot).handle_panel_action(interaction, "limit")
+    assert interaction.response.deferred is False
+    assert interaction.response.modals
+
+
+async def test_leaving_a_room_forgets_the_arrival_order(bot):
+    guild = build_guild()
+    await enable(bot)
+    owner = guild.add_member(FakeMember(guild, member_id=OWNER_ID))
+    member = guild.add_member(FakeMember(guild, member_id=MEMBER_ID))
+    room = await make_room(bot, guild, owner)
+    channel = guild.get_channel(room.channel_id)
+    cog = temp_voice_cog(bot)
+    cog.note_arrival(channel.id, member)
+    await cog.on_voice_state_update(member, SimpleNamespace(channel=channel), SimpleNamespace(channel=None))
+    assert channel.id not in cog._arrivals or member.id not in cog._arrivals[channel.id]
 
 
 def test_the_event_handlers_are_registered_as_cog_listeners(bot):
