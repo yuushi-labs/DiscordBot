@@ -170,7 +170,10 @@ def _decimal_int(value: Any, *, field_name: str, minimum: int, maximum: int) -> 
     if isinstance(value, int):
         number = value
     elif isinstance(value, str) and value.strip().lstrip("+-").isdecimal():
-        number = int(value.strip())
+        try:
+            number = int(value.strip())
+        except ValueError:  # 全角数字など（十進数字だが int() で読めない）
+            raise ValueError(f"{field_name}は半角の整数で指定してください。") from None
     else:
         raise ValueError(f"{field_name}は {minimum}〜{maximum} の整数で指定してください。")
     if not minimum <= number <= maximum:
