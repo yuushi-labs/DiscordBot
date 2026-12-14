@@ -1040,6 +1040,19 @@ async def test_verified_and_failed_attempts_are_written_to_the_audit_log(bot):
     assert "危険な権限" in events[1][1]
 
 
+def test_bare_slash_verify_opens_the_guide(bot):
+    """`/verify`（引数なし）でも案内が出るよう、guide を fallback にしている。"""
+    group = bot.tree.get_command("verify")
+    assert group is not None
+    children = {child.name for child in group.commands}
+    # `fallback="guide"` がスラッシュの subcommand `guide` を作る（＝`/verify` で案内が出る）。
+    assert "guide" in children
+    guide = group.get_command("guide")
+    assert guide is not None
+    cog = _verify_cog(bot)
+    assert cog.verify._fallback_command is guide
+
+
 async def test_setup_rejects_a_dangerous_role(bot):
     cog = _verify_cog(bot)
     guild = build_guild()

@@ -230,9 +230,16 @@ class Verify(commands.Cog):
         name="verify",
         description="認証パネル（ボタン／計算問題でロールを付与）の設置・設定を行います。",
         invoke_without_command=True,
+        # スラッシュの `/verify`（引数なし）は、この fallback のサブコマンドを実行する
+        # （`invoke_without_command` だけではプレフィックス実行でしか案内が出ない）。
+        fallback="guide",
     )
     @commands.guild_only()
     async def verify(self, ctx: commands.Context) -> None:
+        await self.send_guide(ctx)
+
+    async def send_guide(self, ctx: commands.Context) -> None:
+        """使い方の案内（`/verify`・`/verify guide`・`.!verify` で共通）。"""
         await ctx.reply(
             embed=info_embed(
                 "認証パネルの使い方",
