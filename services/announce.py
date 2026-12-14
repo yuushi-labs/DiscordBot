@@ -216,14 +216,13 @@ def parse_schedule(value: str) -> Schedule:
     text = (value or "").strip()
     if not text:
         raise AnnounceError("投稿する時刻を指定してください（例: `毎日 09:00`）。")
+    # `毎日09:00` / `weeklymon09:00` / `毎週 月曜09:00` のように、区切りの有無が混ざっていても
+    # 先に正規形（`daily 09:00` / `weekly mon 09:00`）へそろえる。
+    compact = _COMPACT_RE.fullmatch(text)
+    if compact is not None:
+        head, day, clock = compact.group(1).lower(), compact.group(2) or "", compact.group(3)
+        text = f"{head} {day} {clock}" if day else f"{head} {clock}"
     parts = text.split()
-    if len(parts) == 1 and not _TIME_RE.fullmatch(parts[0]):
-        # `毎日09:00` / `毎週月曜09:00` のように詰めて書かれた形も受ける。
-        compact = _COMPACT_RE.fullmatch(text)
-        if compact is not None:
-            head, day, clock = compact.group(1).lower(), compact.group(2) or "", compact.group(3)
-            text = f"{head} {day} {clock}" if day else f"{head} {clock}"
-            parts = text.split()
     if len(parts) == 1:
         hour, minute = _parse_time(parts[0])
         return Schedule(kind=KIND_DAILY, hour=hour, minute=minute)
@@ -332,9 +331,11 @@ def next_run_at(schedule: Schedule, timezone: str, *, now: datetime | None = Non
 def slot_key(schedule: Schedule, timezone: str, *, now: datetime | None = None) -> tuple[str, str]:
     """送信する回の冪等キーと、その回の次回時刻を返す。
 
-    キーは「ローカルの予定時刻」の ISO 表記（例: `2026-12-15T09:00`）。同じ回を
-    二度確保できないようにすることで、ループの重複・再起動・Web からの同時操作でも
-    二重投稿しない。戻り値は `(slot, next_run_at_after_slot)`。
+    キーは「その回の実際の時刻」の UTC ISO 8601（例: `2026-12-15T00:00:00+00:00`）。
+    ローカル時刻だけをキーにすると、タイムゾーンを変えたときに別の回が同じキーに
+    なって同じ回を送れなくなるため、時刻そのもので識別する。同じ回を二度確保できない
+    ようにすることで、ループの重複・再起動・Web からの同時操作でも二重投稿しない。
+    戻り値は `(slot, next_run_at_after_slot)`。
 
     毎週のアナウンスは、Bot の停止などで数日遅れて処理されることがあるため、
     **8 日前までさかのぼって直近の回**を選ぶ（水曜日に月曜分を処理しても、
@@ -357,7 +358,7 @@ def slot_key(schedule: Schedule, timezone: str, *, now: datetime | None = None) 
     else:  # pragma: no cover - 候補は必ず見つかる
         chosen = local_now
         following = local_now + timedelta(days=7 if schedule.kind == KIND_WEEKLY else 1)
-    return chosen.replace(tzinfo=None).isoformat(timespec="minutes"), _iso(following.astimezone(UTC))
+    return _iso(chosen), _iso(following.astimezone(UTC))
 
 
 async def get(db: Database, guild_id: int, announcement_id: int) -> Announcement | None:
@@ -499,8 +500,13 @@ async def update(
     timezone: str | None = None,
     enabled: bool | None = None,
     updated_by: int | None = None,
+    expected_revision: int | None = None,
 ) -> tuple[Announcement, dict[str, dict[str, object]]]:
-    """アナウンスを更新する（変更点を `{項目: {"old", "new"}}` で返す）。"""
+    """アナウンスを更新する（変更点を `{項目: {"old", "new"}}` で返す）。
+
+    `expected_revision` を渡すと、**読んだときの設定の世代のままのときだけ**保存する
+    （別の管理者が先に保存していたら、古い画面の内容で上書きしない）。
+    """
     async with db.transaction() as conn:
         cursor = await conn.execute(
             "SELECT * FROM announcements WHERE guild_id = ? AND id = ?",
@@ -511,6 +517,10 @@ async def update(
         if row is None:
             raise AnnounceError("アナウンスが見つかりません（削除された可能性があります）。")
         current = _row(row)
+        if expected_revision is not None and current.revision != int(expected_revision):
+            raise AnnounceError(
+                "ほかの操作でこのアナウンスが変更されました。画面を読み込み直してから、もう一度お試しください。"
+            )
         new_name = clean_name(name) if name is not None else current.name
         new_channel = int(channel_id) if channel_id is not None else current.channel_id
         schedule = parse_schedule(when) if when is not None else current.parsed_schedule
@@ -579,10 +589,17 @@ async def update(
         sql += " WHERE guild_id = ? AND id = ?"
         params.extend((int(guild_id), int(announcement_id)))
         await conn.execute(sql, tuple(params))
-    stored = await get(db, guild_id, announcement_id)
-    if stored is None:
+        # この呼び出しが保存した行を、同じトランザクションの中で読む（コミット直後に
+        # 別の操作が保存しても、違う行を返さない）。
+        cursor = await conn.execute(
+            "SELECT * FROM announcements WHERE guild_id = ? AND id = ?",
+            (int(guild_id), int(announcement_id)),
+        )
+        saved = await cursor.fetchone()
+        await cursor.close()
+    if saved is None:
         raise AnnounceError("アナウンスを保存できませんでした。もう一度お試しください。")
-    return stored, changes
+    return _row(saved), changes
 
 
 async def delete(db: Database, guild_id: int, announcement_id: int) -> bool:

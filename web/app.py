@@ -4388,6 +4388,7 @@ def create_app(
                     "title": item.title,
                     "content": item.content,
                     "enabled": item.enabled,
+                    "revision": item.revision,
                     "next_run_at": item.next_run_at,
                     "last_sent_at": item.last_sent_at,
                     "sent_count": item.sent_count,
@@ -4488,6 +4489,8 @@ def create_app(
                 title=str(form.get("title") or ""),
                 timezone=str(form.get("timezone") or announce_service.DEFAULT_TIMEZONE),
                 updated_by=_to_int(session.user_id),
+                # 画面を開いたときの設定の世代。別の管理者が先に保存していたら上書きしない。
+                expected_revision=_to_int(form.get("revision")),
             )
         except ValueError as error:
             return RedirectResponse(f"{back}?error={quote(str(error))}", status_code=302)
@@ -4562,6 +4565,9 @@ def create_app(
                 announcement_id,
                 enabled=target,
                 updated_by=_to_int(session.user_id),
+                # 画面の世代（無ければ、いま読んだ世代）。ON にする投稿先を確かめてから
+                # 保存するまでの間に変更されていたら保存しない。
+                expected_revision=_to_int(form.get("revision")) or current.revision,
             )
         except ValueError as error:
             return RedirectResponse(f"{back}?error={quote(str(error))}", status_code=302)

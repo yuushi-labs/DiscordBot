@@ -854,7 +854,7 @@ CREATE INDEX IF NOT EXISTS idx_temp_voice_channels_guild
 # - `schedule` は正規形の文字列（`daily 09:00` / `weekly mon 09:00`）、`timezone` は
 #   IANA 名（既定 `Asia/Tokyo`）。時刻はこのタイムゾーンで解釈し、次回は `next_run_at`
 #   （UTC の ISO 8601）に持つ。夏時間は `zoneinfo` で毎回計算し直す。
-# - `last_slot` は「送信した回」のローカル表記の ISO（例: `2026-12-15T09:00`）。
+# - `last_slot` は「送信した回」の時刻（UTC の ISO 8601。例: `2026-12-15T00:00:00+00:00`）。
 #   送信の前にこの列を条件付き UPDATE で確保する（冪等キー）ため、ループの重複・
 #   再起動・Web からの同時操作でも同じ回を二度投稿しない。
 # - 既定は停止（`enabled = 0`）。ギルドの管理者が明示的に ON にしたときだけ投稿する。

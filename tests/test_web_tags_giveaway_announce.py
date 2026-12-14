@@ -142,6 +142,16 @@ def _run(coro):
     return asyncio.run(coro)
 
 
+async def _edit_announcement(path: Path, announcement_id: int, **changes):
+    """テストの準備として、Bot 側（サービス）からアナウンスを変更する。"""
+    database = Database(path)
+    await database.connect()
+    try:
+        return await announce_service.update(database, GUILD, announcement_id, **changes)
+    finally:
+        await database.close()
+
+
 async def _tags(path: Path, *, guild_id: int = GUILD):
     database = Database(path)
     await database.connect()
@@ -698,3 +708,73 @@ def test_announce_actions_require_manage_guild(seeded, snapshot, runner):  # noq
         )
         assert response.status_code == 403
     assert _run(_announcements(seeded)) == []
+
+
+def test_announce_save_refuses_a_stale_form(seeded, snapshot):  # noqa: F811
+    """画面を開いたあとに別の管理者が変えていたら、古い内容で上書きしない。"""
+    with TestClient(_app(seeded)) as client:
+        me = login(client)
+        client.post(
+            f"/guilds/{GUILD}/announce",
+            data={
+                "csrf": me["csrf"],
+                "name": "name",
+                "channel_id": str(CHANNEL),
+                "schedule_kind": "daily",
+                "time": "09:00",
+                "content": "元の本文",
+            },
+            follow_redirects=False,
+        )
+        item = _run(_announcements(seeded))[0]
+        stale_revision = item.revision
+        # 画面を開いたあと、Discord 側で時刻が変わった（世代が進む）。
+        _run(_edit_announcement(seeded, item.id, when="毎日 18:00", name="name", content="元の本文"))
+        response = client.post(
+            f"/guilds/{GUILD}/announce/{item.id}",
+            data={
+                "csrf": me["csrf"],
+                "revision": str(stale_revision),
+                "name": "name",
+                "channel_id": str(CHANNEL),
+                "schedule_kind": "daily",
+                "time": "09:00",
+                "timezone": "Asia/Tokyo",
+                "content": "古い画面の本文",
+            },
+            follow_redirects=False,
+        )
+        assert "error=" in response.headers["location"]
+        assert "変更されました" in unquote(response.headers["location"])
+    stored = _run(_announcements(seeded))[0]
+    assert stored.schedule == "daily 18:00", "先に保存された変更を残す"
+    assert stored.content == "元の本文"
+
+
+def test_announce_toggle_uses_the_revision_from_the_form(seeded, snapshot):  # noqa: F811
+    with TestClient(_app(seeded)) as client:
+        me = login(client)
+        client.post(
+            f"/guilds/{GUILD}/announce",
+            data={
+                "csrf": me["csrf"],
+                "name": "name",
+                "channel_id": str(CHANNEL),
+                "schedule_kind": "daily",
+                "time": "09:00",
+                "content": "本文",
+            },
+            follow_redirects=False,
+        )
+        item = _run(_announcements(seeded))[0]
+        stale_revision = item.revision
+        _run(_edit_announcement(seeded, item.id, title="別の管理者の見出し"))
+        response = client.post(
+            f"/guilds/{GUILD}/announce/{item.id}/toggle",
+            data={"csrf": me["csrf"], "state": "on", "revision": str(stale_revision)},
+            follow_redirects=False,
+        )
+        assert "error=" in response.headers["location"]
+    stored = _run(_announcements(seeded))[0]
+    assert stored.enabled is False, "古い画面から ON にしない"
+    assert stored.title == "別の管理者の見出し"

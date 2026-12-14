@@ -167,3 +167,26 @@ async def test_tag_delete_reports_when_the_tag_was_already_removed(bot, db, monk
     assert "削除できませんでした" in embed.title
     assert "削除しました" in embed.description
     assert "上書き" not in embed.description
+
+
+async def test_tag_delete_by_an_author_with_moderation_permission_is_unconditional(bot, db, monkeypatch):
+    """作者でも「メッセージの管理」を持つ人はモデレーターとして消せる（作者条件を付けない）。"""
+    cog = bot.get_cog("Tags")
+    await tags.set_tag(db, guild_id=1, name="mine", content="本文", author_id=5)
+    stale = tags.Tag(guild_id=1, name="mine", content="本文", author_id=5)
+    real_get = tags.get_tag
+    calls = {"n": 0}
+
+    async def stale_get(_db, _guild_id, _name):
+        calls["n"] += 1
+        return stale if calls["n"] == 1 else await real_get(_db, _guild_id, _name)
+
+    monkeypatch.setattr(_loaded_tags_cog_module().tag_service, "get_tag", stale_get)
+    # 読んだあとに別の人が上書きした（作者が変わった）。
+    await tags.set_tag(db, guild_id=1, name="mine", content="差し替え後", author_id=6)
+    ctx = _ctx(db, _member(5, manage_messages=True))
+
+    await cog.delete_tag.callback(cog, ctx, "mine")
+
+    assert "削除しました" in ctx.reply.await_args.kwargs["embed"].title
+    assert await real_get(db, 1, "mine") is None

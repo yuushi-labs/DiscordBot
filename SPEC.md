@@ -1559,7 +1559,9 @@ Bot が投稿できること（`view_channel` / `send_messages` / `embed_links`�
 - タグ名は `^[a-z0-9_-]{1,32}$`・本文 1800 文字（`services/tags.clean_name` / `clean_content` を共有）。
 - 同じ名前を保存すると本文を置き換える（コマンドの `set` と同じ）。削除は**読んだときの作者を条件にした DELETE**
   （`services/tags.delete_tag(expected_author_id=...)`）で、読んでから消すまでに別の管理者が上書きしていたら消さない
-  （Discord の `/tag delete` も同じ。作者本人の削除は作者条件付き、モデレーターは無条件。結果が 0 件なら「上書きされた」と案内する）。
+  （Discord の `/tag delete` も同じ。モデレーターかどうかは実際の権限（`administrator` / `manage_messages`）で決め、
+モデレーターは無条件・権限のない作者だけ作者条件を付ける。結果が 0 件なら、もう一度読んで「上書きされた」か
+「すでに削除されている」かを出し分ける）。
 - 監査は `dashboard_audit_logs` に `tag.update` / `tag.delete`、詳細監査ログが ON なら `tag_admin_action` にも残す。
 
 #### 2. 抽選（`/guilds/{id}/giveaway`）
@@ -1590,12 +1592,15 @@ Bot が投稿できること（`view_channel` / `send_messages` / `embed_links`�
 - **明示 opt-in（既定 OFF）**: 作成しただけでは投稿しない。`/announce toggle` か Web の「ON にする」で
   明示的に有効化したものだけが投稿される。ON にできるのは `manage_guild`（または管理者）だけ。
 - **同じ回を二度投稿しない（冪等キー）**: 送信の前に「ローカルの予定時刻」（例 `2026-12-15T09:00`）を
-  `announcements.last_slot` へ**条件付き UPDATE** で確保し、確保できた 1 回だけが送信する。確保は
+  `announcements.last_slot` へ**条件付き UPDATE** で確保し、確保できた 1 回だけが送信する。
+  **回のキーはその回の実際の時刻（UTC の ISO 8601。例 `2026-12-15T00:00:00+00:00`）**で、タイムゾーンを
+  変えても別の回が同じキーにならない（ローカル時刻だけをキーにすると同じ回を送れなくなる）。確保は
   **`enabled = 1`・「読んだときの `next_run_at`」・「読んだときの設定の世代 `revision`」を条件**にするため、
   一覧を読んだあとに OFF にされた・時刻や文面を変えられた場合は送らない。
   確保したあとも**最新の行を読み直してから**送り（投稿先・見出し・名前・本文は最新のものを使う。
   見出し・名前だけの編集も反映する）、`channel.send()` を呼ぶ**直前にもう一度**最新の行を読んで、
-  **OFF・削除・投稿先の変更**があれば送らない。ただし `channel.send()` を呼んだ後に OFF にされた場合は、
+  **OFF・削除・投稿先の変更**があれば送らない（確保したときと投稿先が違う場合も、その回は見送って次の回から新しい投稿先へ送る）。
+  ただし `channel.send()` を呼んだ後に OFF にされた場合は、
   すでに送信を始めたその 1 件を取り消せない（**確認から送信までの隙間を最小にする仕様で、その 1 件は送られ得る**）。
   同じ UPDATE で `next_run_at` を次の回へ進めるため、送信に失敗しても同じ回を連投しない
   （失敗理由は `last_error`・`/announce list`・監査ログに残す）。再起動・ループの重複・Web からの同時操作でも二度投稿しない
@@ -1610,6 +1615,10 @@ Bot が投稿できること（`view_channel` / `send_messages` / `embed_links`�
   文面に `@everyone` を書いても通知されない。
 - **投稿先の検証**: 作成・変更・ON のたびに、このサーバーのテキストチャンネルで Bot が投稿できるかを確認する。
   送信の直前にも権限を確認し、失われていたら送らずに理由を残す。前回のエラーは画面と `/announce list` に出す。
+- **設定の世代 `revision` を更新の条件にする**: Web の画面は表示したときの `revision` をフォームで送り、
+  `/announce edit`・`/announce toggle`・ON にする操作も読んだときの `revision` を条件にする。別の管理者が先に
+  保存していたら保存せず「ほかの操作で変更されました。画面を読み込み直してください」と案内する（古い画面や
+  確認した投稿先と違う設定で上書きしない）。更新の応答は、そのトランザクションで保存した行から作る。
 - コマンド: `.!announce`（案内。親グループは `fallback` がないためスラッシュには出ない）・`/announce list`・`add`・`edit`・`toggle`・`test`・`remove`（設定系はすべて `manage_guild`）。
   `remove` は確認 Button（`announce:remove:confirm` / `announce:remove:cancel`、状態は `view_states`）。
   `test` は「いますぐ 1 回」で、予定の回は消費しない。
@@ -1619,7 +1628,7 @@ Bot が投稿できること（`view_channel` / `send_messages` / `embed_links`�
 #### 4. データ
 
 `announcements`（ギルド＋名前が一意・投稿先・予定・タイムゾーン・見出し・本文・ON/OFF・`next_run_at`・
-送信済みの回 `last_slot`・送信を記録した回 `last_sent_slot`・最終送信・送信回数・前回のエラー・
+送信済みの回 `last_slot`（回の UTC 時刻）・送信を記録した回 `last_sent_slot`・最終送信・送信回数・前回のエラー・
 設定の世代 `revision`（作成時 1・設定を変えるたびに +1）・作成/更新者）。**スキーマ v26**（v25 の `announcements` に
 `revision` / `last_sent_slot` を追加）。
 タイムゾーンの判定は標準の `zoneinfo` と `tzdata`（`requirements.txt`）を使う。

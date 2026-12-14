@@ -110,11 +110,19 @@ def test_next_run_at_follows_daylight_saving_changes() -> None:
 def test_slot_key_returns_the_current_occurrence_and_the_next_one() -> None:
     schedule = announce_service.parse_schedule("毎日 09:00")
     slot, next_at = announce_service.slot_key(schedule, "Asia/Tokyo", now=datetime(2026, 12, 15, 3, 0, tzinfo=UTC))
-    assert slot == "2026-12-15T09:00"
+    # キーはその回の実際の時刻（UTC）。ローカル時刻だけだと、タイムゾーンを変えたときに
+    # 別の回が同じキーになってしまう。
+    assert slot == "2026-12-15T00:00:00+00:00"
     assert next_at == "2026-12-16T00:00:00+00:00"
     # 予定時刻の直後でも、その回のキーは同じ（二重送信を防ぐ）。
     same_slot, _ = announce_service.slot_key(schedule, "Asia/Tokyo", now=datetime(2026, 12, 15, 3, 5, tzinfo=UTC))
     assert same_slot == slot
+    # タイムゾーンを変えると、同じローカル時刻（09:00）でも別の回として区別される
+    # （日本時間の 09:00 = 00:00 UTC と、UTC の 09:00 は別の回）。
+    other = announce_service.parse_schedule("毎日 09:00")
+    utc_slot, utc_next = announce_service.slot_key(other, "UTC", now=datetime(2026, 12, 15, 3, 0, tzinfo=UTC))
+    assert utc_slot == "2026-12-14T09:00:00+00:00" and utc_slot != slot
+    assert utc_next == "2026-12-15T09:00:00+00:00"
 
 
 # --------------------------------------------------------------------------- #
@@ -313,7 +321,7 @@ async def test_slot_key_looks_back_to_the_last_weekly_slot(db: Database) -> None
     schedule = announce_service.parse_schedule("毎週月曜 09:00")
     # 2026-12-16 は水曜日。直近の月曜は 12-14。
     slot, next_at = announce_service.slot_key(schedule, "Asia/Tokyo", now=datetime(2026, 12, 16, 3, 0, tzinfo=UTC))
-    assert slot == "2026-12-14T09:00"
+    assert slot == "2026-12-14T00:00:00+00:00"
     assert next_at == "2026-12-21T00:00:00+00:00"
 
 
@@ -420,7 +428,7 @@ async def test_deliver_sends_once_and_advances_the_schedule(bot, db: Database, m
     stored = await announce_service.get(db, GUILD, item.id)
     assert stored is not None
     assert stored.sent_count == 1
-    assert stored.last_slot and stored.last_slot.endswith("T09:00")
+    assert stored.last_slot and stored.last_slot.startswith("2026-12-14T00:00:00")
     assert stored.last_sent_at is not None
     assert stored.next_run_at is not None and stored.next_run_at > datetime.now(UTC).isoformat()
 
@@ -659,3 +667,89 @@ async def test_deliver_skips_when_disabled_right_before_the_send(bot, db: Databa
     assert stored is not None
     assert stored.enabled is False
     assert stored.last_error == ""
+
+
+async def test_weekly_schedule_accepts_partially_spaced_forms() -> None:
+    """`weekly mon09:00` / `毎週 月曜09:00` のように区切りが一部だけでも受ける。"""
+    for text in ("weekly mon09:00", "毎週 月曜09:00", "weeklymon09:00", "毎週月曜09:00", "weekly mon 09:00"):
+        assert announce_service.parse_schedule(text).text == "weekly mon 09:00", text
+    for text in ("daily09:00", "毎日 09:00", "毎日09:00", "daily 09:00"):
+        assert announce_service.parse_schedule(text).text == "daily 09:00", text
+
+
+async def test_timezone_change_does_not_block_the_next_occurrence(db: Database) -> None:
+    """日本時間の回を送ったあとに UTC へ変えても、次の回（09:00 UTC）を送れる。"""
+    item = await announce_service.create(
+        db, guild_id=GUILD, name="name", channel_id=CHANNEL, when="毎日 09:00", content="本文", enabled=True
+    )
+    schedule = item.parsed_schedule
+    # 2026-12-15 00:00 UTC（日本時間 09:00）の回を確保して送る。
+    slot, next_at = announce_service.slot_key(schedule, item.timezone, now=datetime(2026, 12, 15, 0, 0, 30, tzinfo=UTC))
+    assert slot == "2026-12-15T00:00:00+00:00"
+    assert await announce_service.claim_slot(db, item.id, slot=slot, next_at=next_at, expected_revision=item.revision)
+    assert await announce_service.mark_sent(db, item.id, slot=slot, revision=item.revision)
+
+    # 同じ日のうちにタイムゾーンを UTC へ変える（次の回は 09:00 UTC）。
+    edited, _ = await announce_service.update(db, GUILD, item.id, timezone="UTC")
+    assert edited.next_run_at == "2026-12-15T09:00:00+00:00"
+    next_slot, next_next = announce_service.slot_key(
+        edited.parsed_schedule, edited.timezone, now=datetime(2026, 12, 15, 9, 0, 30, tzinfo=UTC)
+    )
+    assert next_slot == "2026-12-15T09:00:00+00:00" and next_slot != slot, "別の回として区別する"
+    assert (
+        await announce_service.claim_slot(
+            db,
+            item.id,
+            slot=next_slot,
+            next_at=next_next,
+            expected_next_at=edited.next_run_at,
+            expected_revision=edited.revision,
+        )
+        is True
+    ), "タイムゾーンを変えた後も、次の回を取りこぼさずに送れる"
+    due = await announce_service.due(db, now=datetime(2026, 12, 15, 9, 1, tzinfo=UTC))
+    assert due == [], "確保した回が取得対象に残り続けない"
+
+
+async def test_update_refuses_a_stale_revision(db: Database) -> None:
+    """読んだときの世代と違えば保存しない（古い画面で先の変更を上書きしない）。"""
+    item = await announce_service.create(
+        db, guild_id=GUILD, name="name", channel_id=CHANNEL, when="毎日 09:00", content="本文", enabled=True
+    )
+    await announce_service.update(db, GUILD, item.id, when="毎日 18:00")
+    with pytest.raises(announce_service.AnnounceError, match="変更されました"):
+        await announce_service.update(db, GUILD, item.id, title="古い画面の見出し", expected_revision=item.revision)
+    stored = await announce_service.get(db, GUILD, item.id)
+    assert stored is not None
+    assert stored.schedule == "daily 18:00" and stored.title == "", "先に保存された変更を残す"
+    latest, changes = await announce_service.update(
+        db, GUILD, item.id, title="新しい見出し", expected_revision=stored.revision
+    )
+    assert changes["title"]["new"] == "新しい見出し"
+    assert latest.title == "新しい見出し"
+
+
+async def test_deliver_skips_when_the_channel_changes_before_the_check(bot, db: Database, monkeypatch) -> None:
+    """確保したあとに投稿先が変わっていたら、その回は見送る（送信直前の判定と揃える）。"""
+    cog: Announce = bot.get_cog("Announce")
+    item = await announce_service.create(
+        db, guild_id=GUILD, name="name", channel_id=CHANNEL, when="毎日 09:00", content="本文", enabled=True
+    )
+    channel = _fake_channel()
+    monkeypatch.setattr(bot, "get_channel", lambda _channel_id: channel)
+    original_claim = announce_service.claim_slot
+
+    async def claim_then_move(*args, **kwargs):
+        claimed = await original_claim(*args, **kwargs)
+        if claimed:
+            await announce_service.update(db, GUILD, item.id, channel_id=CHANNEL + 1)
+        return claimed
+
+    monkeypatch.setattr(announce_service, "claim_slot", claim_then_move)
+
+    assert await cog.deliver(item) is False
+    channel.send.assert_not_awaited()
+    stored = await announce_service.get(db, GUILD, item.id)
+    assert stored is not None
+    assert stored.channel_id == CHANNEL + 1
+    assert stored.last_error == "", "投稿先が変わっただけならエラーにしない"

@@ -275,7 +275,7 @@ class Announce(commands.Cog):
             expected_revision=item.revision,
         ):
             return False
-        prepared = await self._prepare(item, next_at=next_at, slot=slot)
+        prepared = await self._prepare(item, next_at=next_at, slot=slot, claimed_channel_id=item.channel_id)
         if prepared is None:
             return False
         channel, item = prepared
@@ -329,15 +329,21 @@ class Announce(commands.Cog):
         *,
         next_at: str,
         slot: str,
+        claimed_channel_id: int,
     ) -> tuple[discord.abc.Messageable, announce_service.Announcement] | None:
         """確保した回について最新の設定を読み、投稿先の解決と権限の確認をする。
 
         使えないときは理由を記録して `None` を返す（送信しない）。理由は読んだ時点の
         設定の世代に記録するので、その後にさらに編集された場合は上書きしない。
+        確保したときと**投稿先が違っていたらその回は見送る**（送信の直前で見送る場合と
+        振る舞いを揃え、次の回から新しい投稿先に送る）。
         """
         latest = await announce_service.get(self.bot.db, item.guild_id, item.id)
         if latest is None or not latest.enabled:
             # 確保と読むの間に停止・削除された。この回は消費済み（次の回から送る）。
+            return None
+        if latest.channel_id != claimed_channel_id:
+            logger.info("定期アナウンスの投稿先が変わったため、この回は見送ります id=%s", item.id)
             return None
         item = latest
         channel = await self._resolve_channel(item.channel_id)
@@ -637,6 +643,8 @@ class Announce(commands.Cog):
                 title=title,
                 timezone=timezone,
                 updated_by=ctx.author.id,
+                # 読み取ってから保存するまでの間に、ほかの操作で変更されていたら保存しない。
+                expected_revision=current.revision,
             )
         except announce_service.AnnounceError as error:
             await ctx.reply(embed=error_embed("変更できません", str(error)), mention_author=False)
@@ -723,7 +731,13 @@ class Announce(commands.Cog):
                 return
         try:
             item, changes = await announce_service.update(
-                self.bot.db, ctx.guild.id, announcement_id, enabled=target, updated_by=ctx.author.id
+                self.bot.db,
+                ctx.guild.id,
+                announcement_id,
+                enabled=target,
+                updated_by=ctx.author.id,
+                # ON にする投稿先を確かめてから保存するまでの間に、投稿先を変えられていたら保存しない。
+                expected_revision=current.revision,
             )
         except announce_service.AnnounceError as error:
             await ctx.reply(embed=error_embed("変更できません", str(error)), mention_author=False)

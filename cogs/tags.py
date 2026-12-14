@@ -229,10 +229,11 @@ class Tags(commands.Cog):
                 ctx, embed=error_embed("タグが見つかりません", f"`{name}` は登録されていません。"), mention_author=False
             )
             return
-        can_delete = tag.author_id == ctx.author.id or (
-            isinstance(ctx.author, discord.Member)
-            and (ctx.author.guild_permissions.administrator or ctx.author.guild_permissions.manage_messages)
+        # モデレーターかどうかは実際の権限で決める（作者でも権限があれば無条件に消せる）。
+        is_moderator = isinstance(ctx.author, discord.Member) and (
+            ctx.author.guild_permissions.administrator or ctx.author.guild_permissions.manage_messages
         )
+        can_delete = is_moderator or tag.author_id == ctx.author.id
         if not can_delete:
             await personal_reply(
                 ctx,
@@ -242,9 +243,8 @@ class Tags(commands.Cog):
                 mention_author=False,
             )
             return
-        # モデレーターは無条件に消せるが、作者本人の削除は「読んだときの作者のまま」だけ消す
+        # モデレーターは無条件に消せるが、作者本人だけの削除は「読んだときの作者のまま」だけ消す
         # （確認してから削除するまでの間に、モデレーターがタグを差し替えていたら消さない）。
-        is_moderator = can_delete and tag.author_id != ctx.author.id
         expected_author = None if is_moderator else tag.author_id
         removed = await tag_service.delete_tag(self.bot.db, ctx.guild.id, tag.name, expected_author_id=expected_author)
         if not removed:

@@ -39,7 +39,7 @@
         {% else %}
         <input type="text" inputmode="numeric" name="channel_id" placeholder="チャンネル ID" required />
         {% if bot_running %}
-        <span class="hint">投稿できるテキストチャンネルがありません（Bot の「メッセージを送信」「埋め込みリンク」権限を確認してください）。ID で指定することもできます。</span>
+        <span class="hint">投稿できるテキストチャンネルがありません（Bot の「メッセージを送信」「埋め込みリンク」権限を確認してください）。権限を直したあと、この画面を読み込み直してください。</span>
         {% else %}
         <span class="hint">Bot が起動していないため、一覧から選べません。</span>
         {% endif %}
@@ -107,6 +107,7 @@
       {% if item.last_error %}<p class="alert alert-warn small">前回のエラー: {{ item.last_error }}</p>{% endif %}
       <form method="post" action="/guilds/{{ guild.id }}/announce/{{ item.id }}" class="stack" data-confirm="この内容で定期アナウンスを保存しますか？" data-dirty-form>
         <input type="hidden" name="csrf" value="{{ csrf }}" />
+        <input type="hidden" name="revision" value="{{ item.revision }}" />
         <div class="form-grid">
           <label class="field">
             <span>名前</span>
@@ -171,6 +172,7 @@
       <div class="actions">
         <form method="post" action="/guilds/{{ guild.id }}/announce/{{ item.id }}/toggle" class="inline-form" data-confirm="{{ 'この定期アナウンスを OFF にしますか？（投稿を止めます）' if item.enabled else 'この定期アナウンスを ON にしますか？（次の予定時刻から投稿します）' }}">
           <input type="hidden" name="csrf" value="{{ csrf }}" />
+          <input type="hidden" name="revision" value="{{ item.revision }}" />
           <input type="hidden" name="state" value="{{ 'off' if item.enabled else 'on' }}" />
           <button class="button button-small" type="submit" {{ 'disabled' if not can_manage }}>{{ 'OFF にする' if item.enabled else 'ON にする' }}</button>
         </form>
