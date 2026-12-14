@@ -313,14 +313,6 @@ ANNOUNCE_LABELS = {
     "content": "本文",
     "enabled": "状態",
 }
-WARN_RULE_LABELS = {
-    "threshold": "しきい値",
-    "window_days": "対象期間",
-    "action": "処置",
-    "duration_seconds": "タイムアウトの長さ",
-    "reason": "理由",
-    "enabled": "状態",
-}
 TEMP_VOICE_LABELS = {
     "enabled": "自動ボイスチャンネル",
     "hub_channel_id": "ハブ VC",

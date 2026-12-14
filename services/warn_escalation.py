@@ -168,7 +168,7 @@ def format_duration(seconds: int) -> str:
         parts.append(f"{hours} 時間")
     if minutes:
         parts.append(f"{minutes} 分")
-    if secs and not parts:
+    if secs:
         parts.append(f"{secs} 秒")
     return " ".join(parts) or "0 秒"
 

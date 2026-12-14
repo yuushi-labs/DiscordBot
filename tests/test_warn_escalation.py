@@ -59,7 +59,7 @@ def test_parse_window_text_rejects_garbage() -> None:
 def test_format_duration_is_human_readable() -> None:
     assert warn_escalation.format_duration(0) == ""
     assert warn_escalation.format_duration(30) == "30 秒"
-    assert warn_escalation.format_duration(90) == "1 分"
+    assert warn_escalation.format_duration(90) == "1 分 30 秒"
     assert warn_escalation.format_duration(5400) == "1 時間 30 分"
     assert warn_escalation.format_duration(90000) == "1 日 1 時間"
 
