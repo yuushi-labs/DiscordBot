@@ -23,6 +23,7 @@ __all__ = [
     "groups_with_conn",
     "conflict_problem",
     "conflict_problem_with_groups",
+    "verify_pair_conflict_problem",
 ]
 
 
@@ -133,6 +134,31 @@ def conflict_problem_with_groups(groups: dict[str, list[int]], group: str, role_
     merged = dict(groups)
     merged[group] = list(role_ids)
     return overlap_problem(merged, changed={group})
+
+
+async def verify_pair_conflict_problem(
+    db: Database, guild_id: int, verified_role_id: int | None, unverified_role_id: int | None
+) -> str | None:
+    """認証パネルの 2 ロールを「保存後の組み合わせ」で判定する。
+
+    片方だけを差し替えて判定すると、入れ替え（認証済み→未認証）を旧い値との重なりとして
+    誤って拒否するため、両方を候補値にしてから重なりを見る。
+    """
+    async with db.read() as conn:
+        groups = await groups_with_conn(conn, guild_id)
+    groups["verify_role_ids"] = [verified_role_id] if verified_role_id is not None else []
+    groups["verify_unverified_role_ids"] = [unverified_role_id] if unverified_role_id is not None else []
+    if verified_role_id is not None and (
+        problem := conflict_problem_with_groups(groups, "verify_role_ids", groups["verify_role_ids"])
+    ):
+        return problem
+    if unverified_role_id is not None and (
+        problem := conflict_problem_with_groups(
+            groups, "verify_unverified_role_ids", groups["verify_unverified_role_ids"]
+        )
+    ):
+        return problem
+    return None
 
 
 async def conflict_problem(db: Database, guild_id: int, group: str, role_ids: list[int]) -> str | None:

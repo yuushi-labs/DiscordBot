@@ -99,14 +99,18 @@
       <label class="field">
         <span>未認証ロール（任意・認証時に外す）</span>
         <select name="unverified_role_id">
-          <option value="">指定なし</option>
+          <option value="" {{ 'selected' if not current_unverified_id }}>変更しない（指定なし）</option>
+          <option value="none" {{ 'selected' if current_unverified_id and not unverified_in_candidates }}>未認証ロールを使わない（解除）</option>
           {% for role in removable_roles %}
           {% if not role.is_default and role.id|string != quarantine_role_id|string %}
-          <option value="{{ role.id }}" {{ 'selected' if settings.unverified_role_id|string == role.id|string }}>@{{ role.name }}</option>
+          <option value="{{ role.id }}" {{ 'selected' if current_unverified_id|string == role.id|string }}>@{{ role.name }}</option>
           {% endif %}
           {% endfor %}
+          {% if current_unverified_id and not unverified_in_candidates %}
+          <option value="{{ current_unverified_id }}" selected>いまの設定: {{ unverified_role_label }}（候補外・要見直し）</option>
+          {% endif %}
         </select>
-        <span class="hint">保存済み: {{ unverified_role_label }}。隔離ロール・管理者/Mod・除外ロールは指定できません（認証で隔離や特権が外れてしまうため）。危険な権限や非公開チャンネルの閲覧を持つロールも指定できません。</span>
+        <span class="hint">保存済み: {{ unverified_role_label }}。隔離ロール・管理者/Mod・除外ロールは指定できません（認証で隔離や特権が外れてしまうため）。危険な権限や非公開チャンネルの閲覧を持つロールも指定できません。欄を空のまま保存しても、いまの設定は変わりません（解除するときは「未認証ロールを使わない」を選んでください）。</span>
       </label>
     </div>
     {% if private_channel_grants %}

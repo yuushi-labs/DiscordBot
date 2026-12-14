@@ -503,14 +503,12 @@ class Verify(commands.Cog):
             verify_service.clean_description(description)
         except ValueError as error:
             problems.append(str(error))
-        if reason := await role_conflicts.conflict_problem(
-            self.bot.db, guild.id, "verify_role_ids", [verified_role.id]
-        ):
-            problems.append(reason)
-        if unverified_role is not None and (
-            reason := await role_conflicts.conflict_problem(
-                self.bot.db, guild.id, "verify_unverified_role_ids", [unverified_role.id]
-            )
+        # 入れ替え（認証済み⇔未認証）を誤って拒否しないよう、保存後の組み合わせで判定する。
+        if reason := await role_conflicts.verify_pair_conflict_problem(
+            self.bot.db,
+            guild.id,
+            verified_role.id,
+            unverified_role.id if unverified_role is not None else None,
         ):
             problems.append(reason)
         return "\n".join(problems) if problems else None
@@ -608,35 +606,14 @@ class Verify(commands.Cog):
             # 未認証の隔離などで認証済みロールが非公開チャンネルを見られる場合、対象を注意表示する。
             # `/verify status` は権限不問のため、チャンネル名は実行者が見られるものだけ出す。
             grants = private_channel_grants(guild, verified)
-            visible: list[str] = []
-            for name in grants:
-                channel = next(
-                    (item for item in guild.channels if getattr(item, "name", None) == name.lstrip("#")),
-                    None,
-                )
-                if (
-                    channel is not None
-                    and isinstance(viewer, discord.Member)
-                    and not channel.permissions_for(viewer).view_channel
-                ):
-                    continue
-                visible.append(name)
-            if visible:
+            if grants:
+                # 実行チャンネルは公開のことがあるため、名前は出さず件数だけを知らせる
+                # （詳細は Web の画面で確認する）。
                 field(
                     embed,
                     "ℹ️ 非公開チャンネル",
-                    _clip(
-                        "認証済みロールは次の非公開チャンネルを閲覧できます（未認証の隔離のための設定か確認してください）: "
-                        + "、".join(visible),
-                        1000,
-                    ),
-                    inline=False,
-                )
-            elif grants:
-                field(
-                    embed,
-                    "ℹ️ 非公開チャンネル",
-                    f"認証済みロールは非公開チャンネル {len(grants)} 件を閲覧できます（あなたには見えないため名前は出しません）。",
+                    f"認証済みロールは、@everyone に非公開のチャンネル {len(grants)} 件を閲覧できます"
+                    "（未認証の隔離のための設定か、Web の認証パネル画面で確認してください）。",
                     inline=False,
                 )
         return embed
@@ -661,6 +638,19 @@ class Verify(commands.Cog):
             return problem
         async with self._lifecycle_lock(guild.id):
             settings = await verify_service.get_settings(self.bot.db, guild.id)
+            if (
+                actor is not None
+                and settings.posted
+                and settings.posted_channel_id is not None
+                and settings.posted_channel_id != channel.id
+            ):
+                # 移動元のパネルを消すことになるため、実行者が移動元を見られるかも確かめる
+                # （見えない非公開チャンネルのパネルを、公開チャンネルへの移動で消させない）。
+                old_channel = guild.get_channel(int(settings.posted_channel_id))
+                if isinstance(old_channel, discord.TextChannel) and (
+                    problem := channel_access_problem(old_channel, actor)
+                ):
+                    return problem
             if not settings.configured:
                 return "認証済みロールが設定されていません。先に設定を保存してください。"
             role = guild.get_role(settings.verified_role_id) if settings.verified_role_id else None
@@ -704,9 +694,18 @@ class Verify(commands.Cog):
             except discord.HTTPException:
                 logger.exception("認証パネルの投稿に失敗しました guild=%s", guild.id)
                 return "パネルを投稿できませんでした（Discord 側のエラー）。時間をおいてもう一度お試しください。"
-            await verify_service.set_panel_message(
-                self.bot.db, guild.id, message_id=message.id, posted_channel_id=channel.id
-            )
+            try:
+                await verify_service.set_panel_message(
+                    self.bot.db, guild.id, message_id=message.id, posted_channel_id=channel.id
+                )
+            except Exception:
+                # 位置を保存できないと誰も辿れないパネルが残るため、作ったメッセージを回収する。
+                logger.exception("認証パネルの位置を保存できませんでした guild=%s", guild.id)
+                try:
+                    await message.delete()
+                except discord.HTTPException:
+                    logger.warning("回収できなかったパネルが残りました guild=%s message=%s", guild.id, message.id)
+                return "パネルの位置を保存できませんでした。時間をおいてもう一度お試しください。"
             if old_message is not None and settings.posted_channel_id != channel.id:
                 # 投稿先を変えたときは、古いパネルを消して 2 枚並ばないようにする。
                 try:
@@ -789,7 +788,6 @@ class Verify(commands.Cog):
                 reason="disabled",
             )
             return
-        verified = guild.get_role(settings.verified_role_id) if settings.verified_role_id else None
         if settings.mode == "math":
             challenge, wait_seconds = await verify_service.start_challenge(
                 self.bot.db, guild.id, member.id, settings_version=settings.version
@@ -806,11 +804,7 @@ class Verify(commands.Cog):
                 return
             await interaction.response.send_modal(MathVerifyModal(challenge.question))
             return
-        if verified is not None and verified in member.roles:
-            await interaction.response.send_message(
-                embed=info_embed("すでに認証済みです", f"{verified.mention} は付いています。"), ephemeral=True
-            )
-            return
+        # 既に認証済みでも grant() を通す（前回未認証ロールを外せなかった場合のやり直しができる）。
         await interaction.response.defer(ephemeral=True, thinking=True)
         result = await self.grant(member)
         await interaction.followup.send(embed=self.grant_embed(result), ephemeral=True)
@@ -862,7 +856,8 @@ class Verify(commands.Cog):
             await self.deny(
                 interaction,
                 guild,
-                "正解でしたが、現在は認証を受け付けていません。",
+                "いまは認証を受け付けていません（停止したか、認証方式が変わりました）。"
+                "答えの判定はしていません。サーバーの管理者に連絡してください。",
                 reason="disabled",
             )
             return
@@ -870,7 +865,7 @@ class Verify(commands.Cog):
             self.bot.db, guild.id, member.id, answer, settings_version=settings.version
         )
         if status == "ok":
-            result = await self.grant(member)
+            result = await self.grant(member, expected_version=settings.version)
             await interaction.followup.send(embed=self.grant_embed(result), ephemeral=True)
             return
         if status == "wrong":
@@ -930,7 +925,7 @@ class Verify(commands.Cog):
             )
         return error_embed("認証できませんでした", result.message or "ロールを付与できませんでした。")
 
-    async def grant(self, member: discord.Member) -> GrantResult:
+    async def grant(self, member: discord.Member, *, expected_version: str | None = None) -> GrantResult:
         """認証済みロールを付け、未認証ロールを外す（fail-closed・冪等）。
 
         ロックの中で設定を読み直し、次の順で確かめてから付与する。
@@ -948,6 +943,13 @@ class Verify(commands.Cog):
         try:
             async with self._user_grant_lock(guild.id, member.id):
                 settings = await verify_service.get_settings(self.bot.db, guild.id)
+                if expected_version is not None and settings.version != expected_version:
+                    # 出題に正解してから付与までの間に設定が変わった（古い問題の正解で配らない）。
+                    await self.record_denied(guild, member, settings, reason="math_stale")
+                    return GrantResult(
+                        GRANT_ERROR,
+                        "正解を確認したあとに認証の設定が変わりました。もう一度「✅ 認証する」を押してください。",
+                    )
                 if not settings.enabled or not settings.configured or not settings.posted:
                     await self.record_denied(guild, member, settings, reason="disabled")
                     return GrantResult(
@@ -1049,6 +1051,9 @@ class Verify(commands.Cog):
         unverified = guild.get_role(settings.unverified_role_id)
         if unverified is None or not any(held.id == unverified.id for held in member.roles):
             return None
+        # 付与の REST を待つ間に管理者が予約ロール（管理者/Mod・除外・隔離）を変えている
+        # 可能性があるため、外す直前に最新の設定で読み直す。
+        settings_row = await guild_settings.get_settings(self.bot.db, guild.id)
         if problem := reserved_role_problem(unverified, settings_row):
             logger.warning(
                 "未認証ロールが予約ロールと重なるため外しませんでした guild=%s user=%s role=%s",
@@ -1207,7 +1212,7 @@ class Verify(commands.Cog):
             }
         if problem := await self.web_actor_channel_problem(guild, channel, actor_id):
             return {"ok": False, "reason": problem}
-        problem = await self.publish_panel(guild, channel)
+        problem = await self.publish_panel(guild, channel, actor=await self.web_actor(guild, actor_id))
         if problem:
             return {"ok": False, "reason": problem}
         refreshed = await verify_service.get_settings(self.bot.db, guild_id)
@@ -1238,7 +1243,7 @@ class Verify(commands.Cog):
                 problem := await self.web_actor_channel_problem(guild, posted_channel, actor_id)
             ):
                 return {"ok": False, "reason": problem}
-        deregistered, problem = await self.remove_panel(guild)
+        deregistered, problem = await self.remove_panel(guild, actor=await self.web_actor(guild, actor_id))
         logger.info(
             "Web から認証パネルを削除しました guild=%s actor=%s deregistered=%s",
             guild_id,
@@ -1249,6 +1254,18 @@ class Verify(commands.Cog):
         if not deregistered:
             result["reason"] = problem or "パネルを削除できませんでした。"
         return result
+
+    async def web_actor(self, guild: discord.Guild, actor_id: int | None) -> discord.Member | None:
+        """Web の実行者をサーバーメンバーとして取り出す（取得できなければ `None`）。"""
+        if actor_id is None:
+            return None
+        member = guild.get_member(int(actor_id))
+        if member is not None:
+            return member
+        try:
+            return await guild.fetch_member(int(actor_id))
+        except discord.HTTPException:
+            return None
 
     async def web_actor_channel_problem(
         self, guild: discord.Guild, channel: discord.abc.GuildChannel, actor_id: int | None

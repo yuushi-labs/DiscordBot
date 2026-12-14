@@ -161,7 +161,6 @@ async def test_pressing_again_keeps_the_attempt_budget(db):
     assert (await verify_service.submit_answer(db, 1, 7, "999999"))[0] == "wrong"
     again, wait_seconds = await verify_service.start_challenge(db, 1, 7)
     assert again is not None
-    assert again.question != first.question or again.answer != first.answer
     assert again.attempts == 1
     assert wait_seconds == 0
     # 同じ 10 分の窓なので、期限は引き継がれる。
@@ -187,11 +186,21 @@ async def test_submit_answer_rejects_an_expired_question(db):
 
 
 async def test_submit_answer_rejects_a_question_from_an_older_configuration(db):
-    """出題したあとに設定が変わっていたら、古い問題の正解で新しい設定のロールを配らない。"""
+    """出題したあとに設定が変わっていたら、古い問題の正解で新しい設定のロールを配らない。
+
+    ただし試行回数と期限は残す（押し直しで上限が戻らないように）。
+    """
     challenge, _ = await verify_service.start_challenge(db, 1, 7, settings_version="v1")
     assert challenge is not None
     assert (await verify_service.submit_answer(db, 1, 7, challenge.answer, settings_version="v2"))[0] == "stale"
-    assert await verify_service.get_challenge(db, 1, 7) is None
+    kept = await verify_service.get_challenge(db, 1, 7)
+    assert kept is not None
+    assert kept.expires_at == challenge.expires_at
+    # 押し直すと現行の世代で出し直し、同じ試行回数・期限を引き継ぐ。
+    again, _ = await verify_service.start_challenge(db, 1, 7, settings_version="v2")
+    assert again is not None
+    assert again.settings_version == "v2"
+    assert again.expires_at == challenge.expires_at
 
 
 async def test_a_timezone_less_expiry_is_treated_as_expired(db):
@@ -698,6 +707,79 @@ async def test_grant_never_removes_an_unverified_role_with_a_channel_overwrite(b
     assert member.removed == []
 
 
+async def test_grant_rejects_an_answer_scored_under_an_older_settings_version(bot):
+    """正解を確認したあとに設定が変わっていたら、その正解では付与しない。"""
+    cog = _verify_cog(bot)
+    guild = build_guild()
+    member = FakeMember(guild)
+    guild._members[member.id] = member
+    await _post_panel(bot, guild)
+    before = (await verify_service.get_settings(bot.db, GUILD)).version
+    await verify_service.save_settings(
+        bot.db, GUILD, mode="button", verified_role_id=MEMBER_ROLE, channel_id=555, enabled=True, title="変更後"
+    )
+    result = await cog.grant(member, expected_version=before)
+    assert result.status == GRANT_ERROR
+    assert "設定が変わりました" in (result.message or "")
+    assert member.added == []
+
+
+async def test_button_press_retries_removing_the_unverified_role_when_already_verified(bot):
+    """既に認証済みでも、前回外せなかった未認証ロールの解除をやり直す。"""
+    cog = _verify_cog(bot)
+    guild = build_guild()
+    verified = guild.get_role(MEMBER_ROLE)
+    unverified = guild.get_role(UNVERIFIED_ROLE)
+    member = FakeMember(guild, roles=[verified, unverified])
+    guild._members[member.id] = member
+    await _post_panel(bot, guild, unverified=UNVERIFIED_ROLE)
+    interaction = _interaction(bot, guild, member, message_id=999)
+    await cog.handle_panel_press(interaction)
+    assert [role.id for role in member.removed] == [UNVERIFIED_ROLE]
+    embed = interaction.followup.send.calls[0]["kwargs"]["embed"]
+    assert "認証済み" in embed.title
+    assert member.added == []
+
+
+async def test_publish_refuses_to_move_a_panel_the_actor_cannot_see(bot):
+    """移動元の非公開チャンネルを見られない実行者は、公開チャンネルへの移動で旧パネルを消せない。"""
+    cog = _verify_cog(bot)
+    guild = build_guild()
+    hidden = HiddenTextChannel(555, "secret")
+    visible = FakeTextChannel(556, "public")
+    guild.channels = [hidden, visible]
+    guild._channels = {hidden.id: hidden, visible.id: visible}
+    await verify_service.save_settings(
+        bot.db, GUILD, mode="button", verified_role_id=MEMBER_ROLE, channel_id=hidden.id, enabled=True
+    )
+    await verify_service.set_panel_message(bot.db, GUILD, message_id=999, posted_channel_id=hidden.id)
+    member = FakeMember(guild, member_id=7)
+    guild._members[member.id] = member
+    problem = await cog.publish_panel(guild, visible, actor=member)
+    assert problem and "見えないチャンネル" in problem
+    assert visible.sent == 0
+
+
+async def test_publish_deletes_a_new_panel_when_the_position_cannot_be_saved(bot, monkeypatch):
+    """投稿位置を保存できなかったら、誰も辿れないパネルを残さない。"""
+    cog = _verify_cog(bot)
+    guild = build_guild()
+    channel = FakeTextChannel()
+    guild.channels = [channel]
+    guild._channels[channel.id] = channel
+    await verify_service.save_settings(
+        bot.db, GUILD, mode="button", verified_role_id=MEMBER_ROLE, channel_id=channel.id, enabled=True
+    )
+
+    async def broken(*_args, **_kwargs):
+        raise RuntimeError("db down")
+
+    monkeypatch.setattr(verify_service, "set_panel_message", broken)
+    problem = await cog.publish_panel(guild, channel)
+    assert problem and "位置を保存できませんでした" in problem
+    assert [message.deleted for message in channel.messages.values()] == [True]
+
+
 async def test_grant_confirms_with_a_fresh_member_not_the_cache(bot):
     """`add_roles()` がキャッシュを更新しなくても、取り直したメンバーで確認して成功にする。"""
     cog = _verify_cog(bot)
@@ -1119,8 +1201,9 @@ async def test_status_shows_private_channels_only_to_viewers_who_can_see_them(bo
     outsider = FakeMember(guild)
     embed = await cog.status_embed(guild, settings, viewer=outsider)
     text = " ".join(f.get("value", "") for f in embed.to_dict().get("fields", []))
-    assert "非公開チャンネル 1 件" in text
-    assert "#staff" not in text
+    assert "非公開のチャンネル 1 件" in text
+    # 実行チャンネルは公開のことがあるため、名前は返信に出さない。
+    assert "staff" not in text
 
 
 async def test_setup_warns_that_button_mode_is_a_simple_gate(bot):
@@ -1154,17 +1237,44 @@ async def test_verified_and_failed_attempts_are_written_to_the_audit_log(bot):
     assert "危険な権限" in events[1][1]
 
 
-def test_bare_slash_verify_opens_the_guide(bot):
-    """`/verify`（引数なし）でも案内が出るよう、guide を fallback にしている。"""
+def test_slash_verify_guide_is_registered_as_the_fallback(bot):
+    """スラッシュでは `/verify guide` で案内が出る（`fallback="guide"`）。プレフィックスは `.!verify` だけでも動く。"""
     group = bot.tree.get_command("verify")
     assert group is not None
     children = {child.name for child in group.commands}
-    # `fallback="guide"` がスラッシュの subcommand `guide` を作る（＝`/verify` で案内が出る）。
+    # `fallback="guide"` がスラッシュの subcommand `guide` を作る（＝`/verify guide` で案内が出る）。
     assert "guide" in children
     guide = group.get_command("guide")
     assert guide is not None
     cog = _verify_cog(bot)
     assert cog.verify._fallback_command is guide
+
+
+async def test_setup_allows_swapping_the_verified_and_unverified_roles(bot):
+    """認証済み→未認証の入れ替えを、旧い未認証ロールとの重なりとして誤って拒否しない。"""
+    cog = _verify_cog(bot)
+    guild = build_guild()
+    channel = _text_channel()
+    await verify_service.save_settings(
+        bot.db,
+        GUILD,
+        mode="button",
+        verified_role_id=MEMBER_ROLE,
+        unverified_role_id=UNVERIFIED_ROLE,
+        channel_id=555,
+        enabled=True,
+    )
+    problem = await cog.setup_problem(
+        guild,
+        verified_role=guild.get_role(UNVERIFIED_ROLE),
+        unverified_role=guild.get_role(MEMBER_ROLE),
+        channel=channel,
+        mode="button",
+        title=None,
+        description=None,
+        actor=None,
+    )
+    assert problem is None
 
 
 async def test_setup_rejects_a_dangerous_role(bot):
@@ -1656,6 +1766,54 @@ async def _challenge_exists(path) -> bool:
         await database.close()
 
 
+def test_verify_keeps_a_stored_unverified_role_that_is_not_a_candidate(seeded, snapshot):  # noqa: F811
+    """保存済みの未認証ロールが候補から外れても、欄を空のまま保存しただけで解除しない。"""
+    with TestClient(_app(seeded)) as client:
+        me = login(client)
+        client.post(
+            f"/guilds/{GUILD}/verify",
+            data=_form(me["csrf"], unverified_role_id=str(UNVERIFIED_ROLE)),
+            follow_redirects=False,
+        )
+        assert asyncio.run(_settings(seeded)).unverified_role_id == UNVERIFIED_ROLE
+        version = asyncio.run(_settings(seeded)).version
+        # 保存済みロールを候補外（危険な権限へ変更）にする。
+        asyncio.run(_make_dangerous(seeded))
+        page = client.get(f"/guilds/{GUILD}/verify").text
+        assert "候補外" in page
+        client.post(
+            f"/guilds/{GUILD}/verify",
+            data=_form(me["csrf"], verified_role_id=str(MEMBER_ROLE), unverified_role_id="", version=version),
+            follow_redirects=False,
+        )
+        # 欄を空のまま保存しても、いまの設定（候補外のロール）は残る。
+        assert asyncio.run(_settings(seeded)).unverified_role_id == DANGEROUS_ROLE
+        # 「未認証ロールを使わない」を選んだときだけ解除する。
+        client.post(
+            f"/guilds/{GUILD}/verify",
+            data=_form(
+                me["csrf"],
+                verified_role_id=str(MEMBER_ROLE),
+                unverified_role_id="none",
+                version=asyncio.run(_settings(seeded)).version,
+            ),
+            follow_redirects=False,
+        )
+        assert asyncio.run(_settings(seeded)).unverified_role_id is None
+
+
+async def _make_dangerous(path):
+    """保存済みの未認証ロールを、候補から外れるロール（危険な権限）へ変える。"""
+    database = Database(path)
+    await database.connect()
+    try:
+        await database.write(
+            "UPDATE verify_settings SET unverified_role_id = ? WHERE guild_id = ?", (DANGEROUS_ROLE, GUILD)
+        )
+    finally:
+        await database.close()
+
+
 def test_verify_requires_csrf(seeded, snapshot):  # noqa: F811
     with TestClient(_app(seeded)) as client:
         login(client)
@@ -1790,6 +1948,43 @@ def test_verify_private_channel_operations_need_an_administrator(seeded, snapsho
 
 async def _never_called(name: str, payload: dict) -> dict:  # pragma: no cover - 呼ばれたら失敗
     raise AssertionError("非公開チャンネルへの操作で Bot を呼んではいけません")
+
+
+def test_verify_refuses_to_move_a_panel_out_of_a_private_channel_as_a_manager(seeded, snapshot):  # noqa: F811
+    """移動すると旧パネルを消すため、移動元（非公開）も確認する。管理者以外は拒否。"""
+    asyncio.run(_seed_manager_settings(seeded))
+    with TestClient(_app(seeded, manager=True)) as client:
+        me = login(client)
+        version = asyncio.run(_settings_for(seeded, MANAGER_GUILD)).version
+        # 投稿先を公開チャンネルへ移す（移動元は非公開の 556）。
+        client.post(
+            f"/guilds/{MANAGER_GUILD}/verify",
+            data=_form(me["csrf"], channel_id="555", verified_role_id=str(MEMBER_ROLE), version=version),
+            follow_redirects=False,
+        )
+        response = client.post(
+            f"/guilds/{MANAGER_GUILD}/verify/panel", data={"csrf": me["csrf"]}, follow_redirects=False
+        )
+        assert "いまのパネル" in _redirect_error(response) or "管理者（Administrator）" in _redirect_error(response)
+
+
+def test_verify_refuses_a_delete_when_the_channel_cannot_be_verified(seeded, snapshot):  # noqa: F811
+    """チャンネルを確認できない（スナップショット外）ときは、非管理者の削除を拒否する。"""
+    asyncio.run(_seed_manager_settings(seeded))
+
+    async def runner(name: str, payload: dict) -> dict:  # pragma: no cover - 呼ばれたら失敗
+        raise AssertionError("確認できないチャンネルの削除で Bot を呼んではいけません")
+
+    with TestClient(_app(seeded, manager=True)) as client:
+        me = login(client)
+        bot_bridge.set_action_runner(runner)
+        bot_bridge.set_snapshot({"ready": True, "guilds": [], "latency_ms": 5})
+        response = client.post(
+            f"/guilds/{MANAGER_GUILD}/verify/delete", data={"csrf": me["csrf"]}, follow_redirects=False
+        )
+        assert "確認できません" in _redirect_error(response)
+        bot_bridge.set_action_runner(None)
+        bot_bridge.set_snapshot(SNAPSHOT)
 
 
 def test_verify_panel_delete_works_without_the_bot(seeded, snapshot):  # noqa: F811

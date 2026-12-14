@@ -3287,7 +3287,14 @@ def create_app(
             return None
         entry = _snapshot_channel(int(guild_id), int(channel_id))
         if entry is None:
-            return None
+            # チャンネルを確認できない（Bot 未接続・一覧に無い）ときは、非公開かを判定できず、
+            # 非管理者に見えないチャンネルのパネルを操作させてしまう可能性がある（fail-closed）。
+            if role_validation.can_assign_role_hierarchy(guild, dev=session.dev):
+                return None
+            return (
+                f"{label}のチャンネルを確認できません（Bot が接続していない可能性があります）。"
+                "この状態で操作するには管理者（Administrator）権限が必要です。"
+            )
         if entry.get("private") is not True:
             return None
         if role_validation.can_assign_role_hierarchy(guild, dev=session.dev):
@@ -3369,6 +3376,10 @@ def create_app(
             message_id=current.message_id,
             verified_role_label=verify_role_label(roles, current.verified_role_id),
             unverified_role_label=verify_role_label(roles, current.unverified_role_id),
+            current_unverified_id=current.unverified_role_id,
+            unverified_in_candidates=any(
+                int(role.get("id") or 0) == int(current.unverified_role_id or 0) for role in removable_roles
+            ),
             quarantine_role_id=settings_row.quarantine_role_id,
             bot_online=snapshot is not None,
             bot_running=bot_bridge.has_action_runner(),
@@ -3398,7 +3409,14 @@ def create_app(
             title = verify_service.clean_title(str(form.get("title") or ""))
             description = verify_service.clean_description(str(form.get("description") or ""))
             verified_role_id = _require_int(form.get("verified_role_id"), field_name="認証済みロール")
-            unverified_role_id = _require_int(form.get("unverified_role_id"), field_name="未認証ロール")
+            raw_unverified = str(form.get("unverified_role_id") or "")
+            if raw_unverified == "none":
+                unverified_role_id = None
+            elif raw_unverified == "":
+                # 欄が空＝「変更しない」（候補から外れた保存済みロールを勝手に消さない）。
+                unverified_role_id = current.unverified_role_id
+            else:
+                unverified_role_id = _require_int(raw_unverified, field_name="未認証ロール")
             channel_id = _require_int(form.get("channel_id"), field_name="投稿チャンネル")
         except ValueError as error:
             return RedirectResponse(f"{back}?error={quote(str(error))}", status_code=302)
@@ -3445,16 +3463,10 @@ def create_app(
                 f"{back}?error={quote('認証ロールの変更は管理者（Administrator）だけが行えます。')}",
                 status_code=302,
             )
-        if await role_conflicts.conflict_problem(database, guild_id, "verify_role_ids", [verified_role_id]):
+        # 認証済み⇔未認証の入れ替えを誤って拒否しないよう、保存後の組み合わせで判定する。
+        if await role_conflicts.verify_pair_conflict_problem(database, guild_id, verified_role_id, unverified_role_id):
             return RedirectResponse(
-                f"{back}?error={quote('認証済みロールが管理者/Mod・除外・隔離ロールと重なっています。設定を見直してください。')}",
-                status_code=302,
-            )
-        if unverified_role_id is not None and await role_conflicts.conflict_problem(
-            database, guild_id, "verify_unverified_role_ids", [unverified_role_id]
-        ):
-            return RedirectResponse(
-                f"{back}?error={quote('未認証ロールが管理者/Mod・除外・隔離ロールと重なっています。設定を見直してください。')}",
+                f"{back}?error={quote('認証パネルのロールが管理者/Mod・除外・隔離ロールと重なっています。設定を見直してください。')}",
                 status_code=302,
             )
         enabled = role_validation.flag_enabled(form.get("enabled"))
@@ -3530,6 +3542,18 @@ def create_app(
                 status_code=302,
             )
         if problem := _verify_channel_access_problem(session, guild, guild_id, current.channel_id, label="投稿先"):
+            return RedirectResponse(f"/guilds/{guild_id}/verify?error={quote(problem)}", status_code=302)
+        # 移動すると旧パネルを削除するため、移動元も見られることを確かめる。
+        if (
+            current.posted
+            and current.posted_channel_id
+            and int(current.posted_channel_id) != int(current.channel_id or 0)
+            and (
+                problem := _verify_channel_access_problem(
+                    session, guild, guild_id, current.posted_channel_id, label="いまのパネル"
+                )
+            )
+        ):
             return RedirectResponse(f"/guilds/{guild_id}/verify?error={quote(problem)}", status_code=302)
         if not bot_bridge.has_action_runner():
             return RedirectResponse(

@@ -297,11 +297,16 @@ async def save_settings(
         # 最新の設定から確かめる（検証してから保存するまでの間に、別の操作で管理者ロールへ
         # 追加されても、特権と配布ロールが重なった状態を保存しない）。
         groups = await role_conflicts.groups_with_conn(conn, guild_id)
-        for group, role_id in (("verify_role_ids", verified), ("verify_unverified_role_ids", unverified)):
-            if role_id is None:
-                continue
-            if problem := role_conflicts.conflict_problem_with_groups(groups, group, [role_id]):
-                raise ValueError(problem)
+        # 保存後の組み合わせで判定する（認証済み→未認証の入れ替えを、旧未認証ロールとの
+        # 重なりとして誤って拒否しないため）。
+        groups["verify_role_ids"] = [verified] if verified is not None else []
+        groups["verify_unverified_role_ids"] = [unverified] if unverified is not None else []
+        if problem := role_conflicts.conflict_problem_with_groups(groups, "verify_role_ids", groups["verify_role_ids"]):
+            raise ValueError(problem)
+        if problem := role_conflicts.conflict_problem_with_groups(
+            groups, "verify_unverified_role_ids", groups["verify_unverified_role_ids"]
+        ):
+            raise ValueError(problem)
         created_at = current.created_at if current is not None and current.created_at else now
         await conn.execute(
             """
@@ -478,8 +483,10 @@ async def start_challenge(
       引き継ぎ、世代は現行のものに更新する（設定変更後に押し直せば、新しい設定で認証できる）。
     """
     guild_id, user_id = int(guild_id), int(user_id)
-    moment = now or _now()
     async with db.transaction() as conn:
+        # 書き込みロックの待ち時間で期限を過ぎても「まだ待ってください」と返さないよう、
+        # 時刻は行を読んでから取る（明示的な `now` はテスト用にそのまま使う）。
+        moment = now or _now()
         # 期限切れの出題は残さない（放置した人の行で DB を膨らませない）。
         await conn.execute("DELETE FROM verify_challenges WHERE expires_at < ?", (_iso(moment),))
         cursor = await conn.execute(
@@ -574,7 +581,7 @@ async def submit_answer(
     - `ok`: 正解（出題は消す）
     - `wrong`: 不正解（残り回数があれば出題を残す）
     - `locked`: 不正解が上限に達した（出題は残し、期限まで次の出題を止める）
-    - `stale`: 出題したあとに設定が変わった（出題は消す＝押し直しが必要）
+    - `stale`: 出題したあとに設定が変わった（押し直すと現行の設定で出し直す。試行回数・期限は残す）
     - `expired`: 期限切れ（出題を消す）
     - `missing`: 出題が無い（押し直しが必要）
 
@@ -601,10 +608,7 @@ async def submit_answer(
             )
             return "expired", challenge
         if settings_version is not None and challenge.settings_version != settings_version:
-            await conn.execute(
-                "DELETE FROM verify_challenges WHERE guild_id = ? AND user_id = ?",
-                (guild_id, user_id),
-            )
+            # 出題後に設定が変わった。ただし試行回数と期限は残す（押し直しで上限が戻らないように）。
             return "stale", challenge
         if challenge.attempts >= MAX_ANSWER_ATTEMPTS:
             # 上限に達している（古い Modal からの提出など）。期限までは受け付けない。
