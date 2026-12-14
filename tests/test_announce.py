@@ -40,6 +40,10 @@ CHANNEL = 555
         ("毎週月 09:00", "weekly mon 09:00"),
         ("毎週月曜日 09:00", "weekly mon 09:00"),
         ("毎週 金曜 18:30", "weekly fri 18:30"),
+        ("毎日09:00", "daily 09:00"),
+        ("毎週月曜09:00", "weekly mon 09:00"),
+        ("daily09:00", "daily 09:00"),
+        ("weeklymon09:00", "weekly mon 09:00"),
     ],
 )
 def test_parse_schedule_accepts_japanese_and_english(text: str, expected: str) -> None:
@@ -246,9 +250,16 @@ async def test_claim_slot_allows_one_send_per_occurrence(db: Database) -> None:
     assert stored.sent_count == 0, "確保しただけでは送信回数に数えない"
     assert stored.last_sent_at is None
     assert stored.next_run_at == "2026-12-16T00:00:00+00:00"
-    await announce_service.mark_sent(db, item.id)
+    assert await announce_service.mark_sent(db, item.id, slot="2026-12-15T09:00") is True
     stored = await announce_service.get(db, GUILD, item.id)
     assert stored is not None and stored.sent_count == 1 and stored.last_sent_at is not None
+    # 同じ回をもう一度記録しても二重に数えない（確保した回だけを数える）。
+    assert await announce_service.mark_sent(db, item.id, slot="2026-12-15T09:00") is True
+    stored = await announce_service.get(db, GUILD, item.id)
+    assert stored is not None and stored.sent_count == 2, "回ごとの記録は 1 回ずつ増える"
+    assert await announce_service.mark_sent(db, item.id, slot="2026-12-14T09:00") is False
+    stored = await announce_service.get(db, GUILD, item.id)
+    assert stored is not None and stored.sent_count == 2, "確保していない回は数えない"
     # 次の回は確保できる。
     assert (
         await announce_service.claim_slot(db, item.id, slot="2026-12-16T09:00", next_at="2026-12-17T00:00:00+00:00")
@@ -256,15 +267,95 @@ async def test_claim_slot_allows_one_send_per_occurrence(db: Database) -> None:
     )
 
 
-async def test_mark_error_records_the_reason_and_moves_the_next_run(db: Database) -> None:
+async def test_claim_slot_refuses_disabled_or_changed_rows(db: Database) -> None:
     item = await announce_service.create(
         db, guild_id=GUILD, name="name", channel_id=CHANNEL, when="毎日 09:00", content="本文", enabled=True
     )
-    await announce_service.mark_error(db, item.id, "権限がありません\n2 行目", next_at="2026-12-16T00:00:00+00:00")
+    # 画面（一覧）を読んだあとに OFF にされた。
+    await announce_service.update(db, GUILD, item.id, enabled=False)
+    assert (
+        await announce_service.claim_slot(db, item.id, slot="2026-12-15T09:00", next_at="2026-12-16T00:00:00+00:00")
+        is False
+    )
+    # ON に戻しても、読んだときの次回時刻と違えば確保しない（時刻を変えた後に古い回を送らない）。
+    await announce_service.update(db, GUILD, item.id, enabled=True)
+    current = await announce_service.get(db, GUILD, item.id)
+    assert current is not None
+    assert (
+        await announce_service.claim_slot(
+            db,
+            item.id,
+            slot="2026-12-15T09:00",
+            next_at="2026-12-16T00:00:00+00:00",
+            expected_next_at="2020-01-01T00:00:00+00:00",
+        )
+        is False
+    )
+    assert (
+        await announce_service.claim_slot(
+            db,
+            item.id,
+            slot="2026-12-15T09:00",
+            next_at="2026-12-16T00:00:00+00:00",
+            expected_next_at=current.next_run_at,
+        )
+        is True
+    )
+
+
+async def test_slot_key_looks_back_to_the_last_weekly_slot(db: Database) -> None:
+    """停止で水曜日に遅れた月曜の回を、翌週の月曜の枠として消費しない。"""
+    schedule = announce_service.parse_schedule("毎週月曜 09:00")
+    # 2026-12-16 は水曜日。直近の月曜は 12-14。
+    slot, next_at = announce_service.slot_key(schedule, "Asia/Tokyo", now=datetime(2026, 12, 16, 3, 0, tzinfo=UTC))
+    assert slot == "2026-12-14T09:00"
+    assert next_at == "2026-12-21T00:00:00+00:00"
+
+
+async def test_mark_error_records_the_reason_without_touching_the_next_run(db: Database) -> None:
+    item = await announce_service.create(
+        db, guild_id=GUILD, name="name", channel_id=CHANNEL, when="毎日 09:00", content="本文", enabled=True
+    )
+    current = await announce_service.get(db, GUILD, item.id)
+    assert current is not None and current.next_run_at is not None
+    assert (
+        await announce_service.mark_error(
+            db, item.id, "権限がありません\n2 行目", next_at=current.next_run_at, slot="slot"
+        )
+        is False
+    ), "確保していない回（slot 違い）は記録しない"
+    assert (
+        await announce_service.mark_error(db, item.id, "権限がありません\n2 行目", next_at=current.next_run_at) is True
+    )
     stored = await announce_service.get(db, GUILD, item.id)
     assert stored is not None
     assert stored.last_error == "権限がありません 2 行目"
-    assert stored.next_run_at == "2026-12-16T00:00:00+00:00"
+    assert stored.next_run_at == current.next_run_at
+
+
+async def test_mark_error_does_not_overwrite_a_newer_schedule(db: Database) -> None:
+    """送信待ちの間に時刻を変えたら、古い送信の失敗で新しい次回を書き戻さない。"""
+    item = await announce_service.create(
+        db, guild_id=GUILD, name="name", channel_id=CHANNEL, when="毎日 09:00", content="本文", enabled=True
+    )
+    claimed = await announce_service.get(db, GUILD, item.id)
+    assert claimed is not None and claimed.next_run_at is not None
+    await announce_service.claim_slot(
+        db, item.id, slot="2026-12-15T09:00", next_at=claimed.next_run_at, expected_next_at=claimed.next_run_at
+    )
+    await announce_service.update(db, GUILD, item.id, when="毎日 18:00")
+    latest = await announce_service.get(db, GUILD, item.id)
+    assert latest is not None and latest.next_run_at != claimed.next_run_at
+    assert (
+        await announce_service.mark_error(
+            db, item.id, "古い送信の失敗", next_at=claimed.next_run_at, slot="2026-12-15T09:00"
+        )
+        is False
+    )
+    stored = await announce_service.get(db, GUILD, item.id)
+    assert stored is not None
+    assert stored.next_run_at == latest.next_run_at, "新しい次回を古い値で上書きしない"
+    assert stored.last_error == ""
 
 
 async def test_due_returns_only_enabled_rows_that_are_past_due(db: Database) -> None:
@@ -349,6 +440,7 @@ async def test_deliver_records_an_error_when_the_channel_is_missing(bot, db: Dat
     assert stored is not None
     assert "見つかりません" in stored.last_error
     assert stored.next_run_at is not None, "失敗しても次の回へ進め、連投しない"
+    assert stored.sent_count == 0 and stored.last_sent_at is None, "送れていない回を送信済みにしない"
 
 
 def test_announce_cog_always_sends_with_allowed_mentions_none() -> None:

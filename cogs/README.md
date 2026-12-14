@@ -43,7 +43,7 @@
 | `cogs/reminders.py` | リマインダー（SQLite 保存＋`tasks.loop` で通知） | `/remind` `/remind set` `/remind list` `/remind cancel` | あり（通知メッセージの +10分 / +1時間 / 完了 Button） | 依存: `services/reminders`・`services/duration`。DM 指定とチャンネルへのフォールバック |
 | `cogs/tags.py` | サーバーごとのカスタムタグ（定型文・FAQ・変数展開） | `/tag` `/tag set` `/tag get` `/tag list` `/tag delete` | あり（一覧から選んで表示する Select） | 依存: `services/tags`。`{user}` `{mention}` `{server}` `{channel}` を展開。Web の機能設定（🏷️ タグ）からも同じ `services/tags` で作成・本文変更・削除ができる（上書き・削除は Bot と同じく登録者本人か `manage_messages`） |
 | `cogs/afk.py` | AFK（離席中）登録・メンション時の自動返信・解除時の離席時間/メンション件数サマリー | `/afk` | なし | 依存: `services/afk` |
-| `cogs/giveaway.py` | 参加ボタン付き抽選（自動締切・当選発表・再抽選・開催中の編集・参加の取り消し） | `/giveaway` `/giveaway start` `/giveaway list` `/giveaway end` `/giveaway edit` `/giveaway reroll` | あり（参加 Button・参加取り消し Button） | 依存: `services/giveaway`・`services/duration`・`services/view_state`。当選確率・必須ロール・既当選者除外の再抽選・DM 通知。Web の機能設定（🎁 抽選）から開始・締切・編集・再抽選ができる（`main.web_action` の `giveaway.create` / `edit` / `end` / `reroll` が同じ処理を呼ぶ） |
+| `cogs/giveaway.py` | 参加ボタン付き抽選（自動締切・当選発表・再抽選・開催中の編集・参加の取り消し） | `/giveaway` `/giveaway start` `/giveaway list` `/giveaway end` `/giveaway edit` `/giveaway reroll` | あり（参加 Button・参加取り消し Button） | 依存: `services/giveaway`・`services/duration`・`services/view_state`。当選確率・必須ロール・既当選者除外の再抽選・DM 通知。Web の機能設定（🎁 抽選）から開始・締切・編集・再抽選ができる（`main.web_action` の `giveaway.create` / `edit` / `end` / `reroll` が同じ処理を呼ぶ。投稿先がこのサーバーのチャンネルか・実行者と Bot が投稿できるかを Cog 側でも確認し、最後の描画に失敗したら登録と準備中の投稿を取り消す。編集の描画は締切と同じ表示ロックで最新の状態を読み直す） |
 | `cogs/announce.py` | 定期アナウンス: 毎日・毎週の決まった時刻に決まった文面を自動投稿する（既定 OFF・明示 opt-in） | `/announce` `/announce list` `/announce add` `/announce edit` `/announce toggle` `/announce test` `/announce remove`（設定はすべて `manage_guild`） | あり（削除の確認 Button） | 依存: `services/announce`・`services/view_state`・`services/logging`（投稿・管理操作の監査記録）。時刻はアナウンスごとの IANA タイムゾーンで解釈し、夏時間も `zoneinfo` で毎回計算する。20 秒ごとの `tasks.loop` が期限到来分を送信し、送信の前に `claim_slot()` の条件付き UPDATE で「その回」を確保する（冪等キー。再起動・重複起動でも二度投稿しない）。送信は `AllowedMentions.none()` を明示し、投稿先の権限を送信の直前に確認する。Web の機能設定（📢 定期アナウンス）と同じ設定を共有 |
 | `cogs/tools.py` | サイコロ・ランダム選択・コイントス・Modal で Embed 作成／編集 | `/dice` `/choose` `/coinflip` `/embed create` `/embed edit` | あり（Embed 作成フォームを開く Button） | 依存: `services/tools` |
 | `cogs/info.py` | 情報・統計（ユーザー・サーバー・アバター・応答速度・Web ダッシュボードの案内） | `/userinfo` `/serverinfo` `/avatar` `/ping` `/dashboard` | なし（`/dashboard` のリンクボタンはその場限りの View） | 依存: `services/info`・`services/moderation`（間接）・`config.settings.derive_dashboard_url` |
@@ -842,7 +842,7 @@
 ## cogs/announce.py — 定期アナウンス
 
 - **機能概要**: 毎日・毎週の決まった時刻に、決まった文面を Embed で自動投稿する。作成しただけでは OFF で、`/announce toggle` か Web ダッシュボードで明示的に ON にしたものだけが投稿される。
-- **ロード方法**: 常時ロード。`cog_load()` で削除の確認 View を `bot.add_view()` に登録し、`on_ready` で `tasks.loop`（20 秒間隔）を開始する。`cog_unload()` で停止する。
+- **ロード方法**: 常時ロード。`cog_load()` で削除の確認 View を `bot.add_view()` に登録し、`on_ready` で `tasks.loop`（20 秒間隔）を開始する（リロード時はすでに ready なら `cog_load()` から開始する）。`cog_unload()` で停止する。
 - **依存**: `services/announce`（設定・予定計算・冪等キー）・`services/view_state`（削除の確認）・`services/logging`（`announce_sent` / `announce_admin_action`）。
 
 ### コマンド
@@ -869,7 +869,7 @@
 
 ### 安全対策
 
-- **同じ回を二度投稿しない**: 送信の前に「ローカルの予定時刻」を冪等キーとして `announcements.last_slot` に条件付き UPDATE で書き、書けた 1 回だけが送信する。`next_run_at` も同じ UPDATE で次の回へ進めるため、送信に失敗しても同じ回を連投しない（失敗理由は `last_error` と監査ログに残す）。送信できた回は `mark_sent()` で最終送信時刻と送信回数に記録する（確保だけの回は数えない）。Bot の停止中に過ぎた回は、起動後に最新の 1 回だけを投稿する。
+- **同じ回を二度投稿しない**: 送信の前に「ローカルの予定時刻」を冪等キーとして `announcements.last_slot` に条件付き UPDATE で書き、書けた 1 回だけが送信する。確保は **`enabled = 1` と「読んだときの `next_run_at`」** も条件にする（読んだあとに OFF・時刻変更されていたら送らない）。確保のあとも最新の行を読み直し、投稿先・本文は最新のものを使う。`next_run_at` も同じ UPDATE で次の回へ進めるため、送信に失敗しても同じ回を連投しない。**送信できた回だけ**を `mark_sent()`（`last_slot` を条件にした UPDATE）で最終送信時刻と送信回数に記録し、失敗した回は `last_error` だけを残す（`mark_error` も `next_run_at` / `last_slot` を条件にし、送信待ちの間に変えた新しい次回を上書きしない）。Bot の停止中に過ぎた回は、起動後に最新の 1 回だけを投稿する（毎週は 8 日前までさかのぼる）。
 - **メンションを飛ばさない**: 送信は Embed＋`AllowedMentions.none()`（`tests/test_announce.py` が AST で強制）。文面に `@everyone` を書いても通知されない。
 - **タイムゾーンと夏時間**: 時刻はアナウンスごとの IANA タイムゾーンで解釈し、`zoneinfo` で毎回計算し直す（アメリカ・ヨーロッパの夏時間の切り替えでも現地の 09:00 に投稿する）。存在しない時刻（春の切り替え）はその地域の解決結果に従う。
 - **投稿先の検証**: 作成・変更・ON のたびに、投稿先がこのサーバーのテキストチャンネルで Bot が投稿できるかを確かめる。送信の直前にも権限を確認し、失われていたら送らずに理由を残す。

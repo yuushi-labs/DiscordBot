@@ -213,8 +213,16 @@ async def web_action(bot: DiscordBot, name: str, payload: dict[str, Any]) -> dic
             member = guild.me
             if member is None:
                 return {"checked": True, "problem": "Bot のメンバー情報を取得できません。"}
-            if not channel.permissions_for(member).send_messages:
+            if not isinstance(channel, discord.TextChannel):
+                return {"checked": True, "problem": "投稿先にはテキストチャンネルを指定してください。"}
+            permissions = channel.permissions_for(member)
+            if not permissions.send_messages:
                 return {"checked": True, "problem": f"{channel.mention} にメッセージを送る権限がありません。"}
+            if not permissions.embed_links:
+                return {
+                    "checked": True,
+                    "problem": f"{channel.mention} に埋め込みリンクを貼る権限がありません（Embed で投稿します）。",
+                }
             return {"checked": True, "problem": None}
 
         if name == "starboard.check_source":

@@ -79,6 +79,8 @@ COMMON_TIMEZONES = (
 )
 
 _TIME_RE = re.compile(r"^(\d{1,2}):(\d{2})$")
+# `毎日09:00` / `毎週月曜09:00` / `weekly mon 09:00` を区切りの有無に関係なく受ける。
+_COMPACT_RE = re.compile(r"^(毎日|daily|毎週|weekly)\s*([^\d\s]*)\s*(\d{1,2}:\d{2})$")
 # 制御文字（C0・DEL・C1）。改行は本文だけ許可する。
 _CONTROL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]")
 
@@ -211,6 +213,13 @@ def parse_schedule(value: str) -> Schedule:
     if not text:
         raise AnnounceError("投稿する時刻を指定してください（例: `毎日 09:00`）。")
     parts = text.split()
+    if len(parts) == 1 and not _TIME_RE.fullmatch(parts[0]):
+        # `毎日09:00` / `毎週月曜09:00` のように詰めて書かれた形も受ける。
+        compact = _COMPACT_RE.fullmatch(text)
+        if compact is not None:
+            head, day, clock = compact.group(1).lower(), compact.group(2) or "", compact.group(3)
+            text = f"{head} {day} {clock}" if day else f"{head} {clock}"
+            parts = text.split()
     if len(parts) == 1:
         hour, minute = _parse_time(parts[0])
         return Schedule(kind=KIND_DAILY, hour=hour, minute=minute)
@@ -322,30 +331,31 @@ def slot_key(schedule: Schedule, timezone: str, *, now: datetime | None = None) 
     キーは「ローカルの予定時刻」の ISO 表記（例: `2026-12-15T09:00`）。同じ回を
     二度確保できないようにすることで、ループの重複・再起動・Web からの同時操作でも
     二重投稿しない。戻り値は `(slot, next_run_at_after_slot)`。
+
+    毎週のアナウンスは、Bot の停止などで数日遅れて処理されることがあるため、
+    **8 日前までさかのぼって直近の回**を選ぶ（水曜日に月曜分を処理しても、
+    次の月曜の回を先に消費しない）。
     """
     moment = (now or datetime.now(UTC)).astimezone(UTC)
     zone = ZoneInfo(validate_timezone(timezone))
     local_now = moment.astimezone(zone)
-    days = 9 if schedule.kind == KIND_WEEKLY else 3
-    candidates = _local_candidates(schedule, zone, start=local_now.date() - timedelta(days=1), days=days)
-    chosen: datetime | None = None
-    following: datetime | None = None
-    for candidate in candidates:
-        instant = candidate.astimezone(UTC)
-        if instant <= moment:
-            chosen = candidate
-            continue
-        if chosen is not None:
-            following = candidate
-            break
-    if chosen is None:
+    lookback = 8 if schedule.kind == KIND_WEEKLY else 1
+    candidates = _local_candidates(
+        schedule, zone, start=local_now.date() - timedelta(days=lookback), days=lookback + 8
+    )
+    past = [candidate for candidate in candidates if candidate.astimezone(UTC) <= moment]
+    future = [candidate for candidate in candidates if candidate.astimezone(UTC) > moment]
+    if past:
+        chosen = past[-1]
+        following = future[0] if future else chosen + timedelta(days=7 if schedule.kind == KIND_WEEKLY else 1)
+    elif future:
         # まだ一度も予定時刻を過ぎていない（ON にした直後など）。
-        chosen = candidates[0]
-        following = candidates[1] if len(candidates) > 1 else None
-    slot = chosen.replace(tzinfo=None).isoformat(timespec="minutes")
-    if following is None:
-        following = chosen + timedelta(days=7 if schedule.kind == KIND_WEEKLY else 1)
-    return slot, _iso(following.astimezone(UTC))
+        chosen = future[0]
+        following = future[1] if len(future) > 1 else chosen + timedelta(days=7 if schedule.kind == KIND_WEEKLY else 1)
+    else:  # pragma: no cover - 候補は必ず見つかる
+        chosen = local_now
+        following = local_now + timedelta(days=7 if schedule.kind == KIND_WEEKLY else 1)
+    return chosen.replace(tzinfo=None).isoformat(timespec="minutes"), _iso(following.astimezone(UTC))
 
 
 async def get(db: Database, guild_id: int, announcement_id: int) -> Announcement | None:
@@ -577,7 +587,14 @@ async def delete(db: Database, guild_id: int, announcement_id: int) -> bool:
     return bool(removed)
 
 
-async def claim_slot(db: Database, announcement_id: int, *, slot: str, next_at: str) -> bool:
+async def claim_slot(
+    db: Database,
+    announcement_id: int,
+    *,
+    slot: str,
+    next_at: str,
+    expected_next_at: str | None = None,
+) -> bool:
     """その回の送信権を確保する（確保できた 1 回だけが `True`）。
 
     `last_slot` が同じ回のままなら `rowcount` が 0 になり、二重送信しない。
@@ -586,34 +603,52 @@ async def claim_slot(db: Database, announcement_id: int, *, slot: str, next_at: 
     （確保しただけで送れなかった回を「最終送信」に出さない）。
     """
     moment = _now()
+    sql = """
+        UPDATE announcements
+        SET last_slot = ?, next_run_at = ?, updated_at = ?, last_error = ''
+        WHERE id = ? AND enabled = 1 AND (last_slot IS NULL OR last_slot != ?)
+    """
+    params: list[object] = [slot, next_at, moment, int(announcement_id), slot]
+    if expected_next_at is not None:
+        # 呼び出し側が読んだ「今回の予定」から変わっていたら確保しない（停止・時刻変更・
+        # 別の処理が先に送った場合に、古い内容・古い投稿先で送らない）。
+        sql += " AND next_run_at = ?"
+        params.append(expected_next_at)
+    updated = await db.write(sql, tuple(params))
+    return bool(updated)
+
+
+async def mark_sent(db: Database, announcement_id: int, *, slot: str, sent_at: str | None = None) -> bool:
+    """送信できた回を記録する（最終送信時刻と送信回数）。
+
+    `slot` を条件にするため、同じ回を二度数えない（確保した回と違えば何もしない）。
+    """
+    moment = sent_at or _now()
     updated = await db.write(
         """
         UPDATE announcements
-        SET last_slot = ?, next_run_at = ?, updated_at = ?, last_error = ''
-        WHERE id = ? AND (last_slot IS NULL OR last_slot != ?)
+        SET last_sent_at = ?, sent_count = sent_count + 1, last_error = '', updated_at = ?
+        WHERE id = ? AND last_slot = ?
         """,
-        (slot, next_at, moment, int(announcement_id), slot),
+        (moment, moment, int(announcement_id), slot),
     )
     return bool(updated)
 
 
-async def mark_sent(db: Database, announcement_id: int, *, sent_at: str | None = None) -> None:
-    """送信できた回を記録する（最終送信時刻と送信回数）。"""
-    moment = sent_at or _now()
-    await db.write(
-        """
-        UPDATE announcements
-        SET last_sent_at = ?, sent_count = sent_count + 1, last_error = '', updated_at = ?
-        WHERE id = ?
-        """,
-        (moment, moment, int(announcement_id)),
-    )
+async def mark_error(
+    db: Database, announcement_id: int, reason: str, *, next_at: str, slot: str | None = None
+) -> bool:
+    """送信できなかった理由を残す（Conditional UPDATE）。
 
-
-async def mark_error(db: Database, announcement_id: int, reason: str, *, next_at: str) -> None:
-    """送信できなかった理由を残す（次の回は `next_at` へ進め、連投しない）。"""
+    `next_at`（確保したときに進めた次回）と `slot` を条件にするため、送信を待っている
+    間に管理者が時刻・タイムゾーンを変えていたら、新しい `next_run_at` を古い値へ書き戻さない。
+    戻り値は記録できたか（設定が変わっていた場合は `False`）。
+    """
     text = _CONTROL_RE.sub("", str(reason or "")).replace("\n", " ")[:300]
-    await db.write(
-        "UPDATE announcements SET last_error = ?, next_run_at = ?, updated_at = ? WHERE id = ?",
-        (text, next_at, _now(), int(announcement_id)),
-    )
+    sql = "UPDATE announcements SET last_error = ?, updated_at = ? WHERE id = ? AND next_run_at = ?"
+    params: list[object] = [text, _now(), int(announcement_id), next_at]
+    if slot is not None:
+        sql += " AND last_slot = ?"
+        params.append(slot)
+    updated = await db.write(sql, tuple(params))
+    return bool(updated)

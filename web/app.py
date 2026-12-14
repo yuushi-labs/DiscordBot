@@ -4104,7 +4104,13 @@ def create_app(
                 f"{back}?error={quote('削除できるのは登録した本人か「メッセージの管理」権限を持つ人だけです。')}",
                 status_code=302,
             )
-        await tag_service.delete_tag(database, guild_id, clean)
+        expected_author = None if can_moderate_tags(guild, session) else tag.author_id
+        removed = await tag_service.delete_tag(database, guild_id, clean, expected_author_id=expected_author)
+        if not removed:
+            return RedirectResponse(
+                f"{back}?error={quote('削除できませんでした（ほかの人がタグを上書きした可能性があります）。画面を再読み込みしてください。')}",
+                status_code=302,
+            )
         await record_module_change(
             database,
             guild_id,
@@ -4211,6 +4217,7 @@ def create_app(
             summary=f"抽選を開始: {prize}",
             target_id=result.get("message_id"),
             changes=[f"抽選を開始: {prize} / 当選 {winners} 人"],
+            audit_event=False,
         )
         return RedirectResponse(f"{back}?saved=1", status_code=302)
 
@@ -4259,6 +4266,7 @@ def create_app(
             summary=f"抽選を変更: {result.get('prize')}",
             target_id=message_id,
             changes=[f"抽選を変更: {result.get('prize')} / 当選 {result.get('winners')} 人"],
+            audit_event=False,
         )
         return RedirectResponse(f"{back}?saved=1", status_code=302)
 
@@ -4292,6 +4300,7 @@ def create_app(
             summary=f"抽選を締め切り: 当選 {result.get('won', 0)} 人",
             target_id=message_id,
             changes=[f"抽選を締め切り: 当選 {result.get('won', 0)} 人"],
+            audit_event=False,
         )
         return RedirectResponse(f"{back}?saved=1", status_code=302)
 
@@ -4327,6 +4336,7 @@ def create_app(
             summary=f"抽選を再抽選: 当選 {result.get('won', 0)} 人",
             target_id=message_id,
             changes=[f"抽選を再抽選: 当選 {result.get('won', 0)} 人"],
+            audit_event=False,
         )
         return RedirectResponse(f"{back}?saved=1", status_code=302)
 
@@ -4512,7 +4522,18 @@ def create_app(
             return RedirectResponse(
                 f"{back}?error={quote('アナウンスが見つかりません（削除された可能性があります）。')}", status_code=302
             )
-        target = not current.enabled
+        requested = str(form.get("state") or "").strip().lower()
+        if requested not in {"on", "off"}:
+            return RedirectResponse(
+                f"{back}?error={quote('画面の状態が古い可能性があります。再読み込みしてから、もう一度お試しください。')}",
+                status_code=302,
+            )
+        target = requested == "on"
+        if target == current.enabled:
+            return RedirectResponse(
+                f"{back}?error={quote('すでに ' + ('ON' if current.enabled else 'OFF') + ' です（ほかの操作で変更された可能性があります）。画面を再読み込みしてください。')}",
+                status_code=302,
+            )
         if target:
             checked, problem = await check_channel_live("channel.check_send", guild_id, current.channel_id)
             if checked:
@@ -4613,6 +4634,7 @@ def create_app(
             summary="定期アナウンスを今すぐ送信",
             target_id=announcement_id,
             changes=["テスト送信"],
+            audit_event=False,
         )
         return RedirectResponse(f"{back}?saved=1", status_code=302)
 

@@ -2,9 +2,13 @@ from __future__ import annotations
 
 import random
 from datetime import UTC, datetime, timedelta
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock
 
+import discord
 import pytest
 
+from cogs.giveaway import Giveaway
 from services import giveaway
 
 
@@ -187,3 +191,124 @@ async def test_update_and_reroll_excludes_previous_winners(db):
     assert second
     assert second[0] not in winners and second[0] not in rerolled
     assert await giveaway.update(db, 6, prize="y") is None
+
+
+# --------------------------------------------------------------------------- #
+# Web からの開始・編集（所属ギルド・権限・失敗時の後始末）
+# --------------------------------------------------------------------------- #
+GUILD = 2
+CHANNEL_ID = 3
+
+
+def _guild(guild_id: int = GUILD) -> MagicMock:
+    guild = MagicMock(spec=discord.Guild)
+    guild.id = guild_id
+    guild.name = "テストサーバー"
+    guild.me = MagicMock(spec=discord.Member)
+    guild.me.id = 500
+    guild.get_role.return_value = None
+    return guild
+
+
+def _channel(
+    guild: MagicMock, *, view: bool = True, send: bool = True, embed: bool = True, message: MagicMock | None = None
+) -> MagicMock:
+    channel = MagicMock(spec=discord.TextChannel)
+    channel.id = CHANNEL_ID
+    channel.name = "chat"
+    channel.mention = f"<#{CHANNEL_ID}>"
+    channel.guild = guild
+    channel.permissions_for.return_value = SimpleNamespace(view_channel=view, send_messages=send, embed_links=embed)
+    sent = message or MagicMock()
+    sent.id = 900
+    if message is None:
+        sent.edit = AsyncMock()
+        sent.delete = AsyncMock()
+    channel.send = AsyncMock(return_value=sent)
+    channel.permissions_for.side_effect = None
+    return channel
+
+
+def _member(member_id: int = 1) -> MagicMock:
+    member = MagicMock(spec=discord.Member)
+    member.id = member_id
+    return member
+
+
+def _wire(bot, guild: MagicMock, channel: MagicMock) -> None:
+    bot.get_guild = lambda _guild_id: guild
+    bot.get_channel = lambda _channel_id: channel
+
+
+async def test_web_create_rejects_a_channel_from_another_guild(bot, db):
+    cog: Giveaway = bot.get_cog("Giveaway")
+    guild = _guild()
+    other_guild = _guild(999)
+    channel = _channel(other_guild)
+    _wire(bot, guild, channel)
+
+    result = await cog.web_create(
+        GUILD, channel_id=CHANNEL_ID, prize="景品", winners=1, seconds=3600, actor_id=1, actor_name="実行者"
+    )
+
+    assert result["ok"] is False
+    assert "このサーバー" in result["reason"]
+    channel.send.assert_not_awaited()
+    assert await giveaway.get(db, 900) is None
+
+
+async def test_web_create_rejects_a_member_who_cannot_see_the_channel(bot, db):
+    cog: Giveaway = bot.get_cog("Giveaway")
+    guild = _guild()
+    channel = _channel(guild)
+    channel.permissions_for.side_effect = lambda member: SimpleNamespace(
+        view_channel=member is guild.me, send_messages=True, embed_links=True
+    )
+    guild.get_member.return_value = _member()
+    _wire(bot, guild, channel)
+
+    result = await cog.web_create(
+        GUILD, channel_id=CHANNEL_ID, prize="景品", winners=1, seconds=3600, actor_id=1, actor_name="実行者"
+    )
+
+    assert result["ok"] is False
+    assert "権限がありません" in result["reason"]
+    channel.send.assert_not_awaited()
+
+
+async def test_web_create_rolls_back_when_the_final_edit_fails(bot, db):
+    """描画に失敗したら登録と準備中の投稿を取り消す（生きている抽選を残さない）。"""
+    cog: Giveaway = bot.get_cog("Giveaway")
+    guild = _guild()
+    message = MagicMock()
+    message.id = 900
+    message.edit = AsyncMock(side_effect=discord.HTTPException(MagicMock(status=500), "boom"))
+    message.delete = AsyncMock()
+    channel = _channel(guild, message=message)
+    guild.get_member.return_value = _member()
+    _wire(bot, guild, channel)
+
+    result = await cog.web_create(
+        GUILD, channel_id=CHANNEL_ID, prize="景品", winners=1, seconds=3600, actor_id=1, actor_name="実行者"
+    )
+
+    assert result["ok"] is False
+    assert "投稿に失敗" in result["reason"]
+    assert await giveaway.get(db, 900) is None, "DB の抽選を残さない"
+    message.delete.assert_awaited_once()
+
+
+async def test_web_create_accepts_a_channel_in_the_guild(bot, db):
+    cog: Giveaway = bot.get_cog("Giveaway")
+    guild = _guild()
+    channel = _channel(guild)
+    guild.get_member.return_value = _member()
+    _wire(bot, guild, channel)
+
+    result = await cog.web_create(
+        GUILD, channel_id=CHANNEL_ID, prize="景品", winners=2, seconds=3600, actor_id=1, actor_name="実行者"
+    )
+
+    assert result["ok"] is True
+    stored = await giveaway.get(db, result["message_id"])
+    assert stored is not None and stored.guild_id == GUILD and stored.winners == 2

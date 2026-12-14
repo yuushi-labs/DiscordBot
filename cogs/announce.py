@@ -166,9 +166,32 @@ class AnnounceRemoveConfirmView(discord.ui.View):
 
     @discord.ui.button(label="やめる", style=discord.ButtonStyle.secondary, custom_id="announce:remove:cancel")
     async def cancel(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
-        state, _ = await self._target(interaction)
-        if state is not None and interaction.message is not None:
-            await view_state.delete(interaction.client.db, interaction.message.id)  # type: ignore[attr-defined]
+        if interaction.guild is None or interaction.message is None:
+            await interaction.response.send_message(
+                embed=error_embed("操作できません", "この操作はサーバー内でのみ行えます。"), ephemeral=True
+            )
+            return
+        member = interaction.user
+        if not isinstance(member, discord.Member) or not (
+            member.guild_permissions.administrator or member.guild_permissions.manage_guild
+        ):
+            await interaction.response.send_message(
+                embed=error_embed("操作できません", "この確認を操作するには「サーバー管理」権限が必要です。"), ephemeral=True
+            )
+            return
+        # 実行（削除）とキャンセルを排他する。すでに削除が始まっていたら取り消さない。
+        claimed = await view_state.claim(
+            interaction.client.db,  # type: ignore[attr-defined]
+            interaction.message.id,
+            REMOVE_KIND,
+            status=view_state.STATUS_CANCELED,
+        )
+        if claimed is None:
+            await interaction.response.send_message(
+                embed=warning_embed("すでに処理されています", "この確認はほかの操作で処理されました。"), ephemeral=True
+            )
+            return
+        await view_state.delete(interaction.client.db, interaction.message.id)  # type: ignore[attr-defined]
         await interaction.response.edit_message(
             embed=warning_embed("削除しませんでした", "設定はそのまま残っています。"), view=None
         )
@@ -183,6 +206,9 @@ class Announce(commands.Cog):
         self._views = [AnnounceRemoveConfirmView(self)]
         for view in self._views:
             self.bot.add_view(view)
+        # Cog をリロードしたとき（`on_ready` はもう来ない）も投稿を再開する。
+        if self.bot.is_ready() and not self.announce_loop.is_running():
+            self.announce_loop.start()
 
     async def cog_unload(self) -> None:
         if self.announce_loop.is_running():
@@ -235,8 +261,18 @@ class Announce(commands.Cog):
         """
         schedule = item.parsed_schedule
         slot, next_at = announce_service.slot_key(schedule, item.timezone)
-        if not await announce_service.claim_slot(self.bot.db, item.id, slot=slot, next_at=next_at):
+        if not await announce_service.claim_slot(
+            self.bot.db, item.id, slot=slot, next_at=next_at, expected_next_at=item.next_run_at
+        ):
             return False
+        # 確保するまでに停止・変更されていないかを、最新の行で確かめてから送る
+        # （読んだときの古い投稿先・古い本文で投稿しない）。
+        latest = await announce_service.get(self.bot.db, item.guild_id, item.id)
+        if latest is None or not latest.enabled:
+            return False
+        if latest.channel_id != item.channel_id or latest.content != item.content:
+            item = latest
+            schedule = item.parsed_schedule
         channel = await self._resolve_channel(item.channel_id)
         if channel is None:
             await announce_service.mark_error(
@@ -244,6 +280,7 @@ class Announce(commands.Cog):
                 item.id,
                 "投稿先のチャンネルが見つかりません（削除された可能性があります）。",
                 next_at=next_at,
+                slot=slot,
             )
             await self.record_event(
                 item.guild_id,
@@ -260,7 +297,7 @@ class Announce(commands.Cog):
             permissions = channel.permissions_for(member)
             if not (permissions.send_messages and permissions.embed_links):
                 reason = "投稿先に「メッセージを送信」「埋め込みリンク」の権限がありません。"
-                await announce_service.mark_error(self.bot.db, item.id, reason, next_at=next_at)
+                await announce_service.mark_error(self.bot.db, item.id, reason, next_at=next_at, slot=slot)
                 await self.record_event(
                     item.guild_id,
                     event_type="announce_admin_action",
@@ -274,9 +311,15 @@ class Announce(commands.Cog):
             await channel.send(embed=deliver_embed(item), allowed_mentions=discord.AllowedMentions.none())
         except discord.HTTPException:
             logger.exception("定期アナウンスの送信に失敗しました id=%s", item.id)
-            await announce_service.mark_error(self.bot.db, item.id, "Discord への送信に失敗しました。", next_at=next_at)
+            await announce_service.mark_error(
+                self.bot.db, item.id, "Discord への送信に失敗しました。", next_at=next_at, slot=slot
+            )
             return False
-        await announce_service.mark_sent(self.bot.db, item.id)
+        try:
+            await announce_service.mark_sent(self.bot.db, item.id, slot=slot)
+        except Exception:
+            # 送信は成功している。記録の失敗で監査イベントまで落とさない。
+            logger.exception("定期アナウンスの送信記録に失敗しました id=%s", item.id)
         await self.record_event(
             item.guild_id,
             event_type="announce_sent",
@@ -400,7 +443,7 @@ class Announce(commands.Cog):
             ctx,
             embed=info_embed(
                 "定期アナウンスの使い方",
-                "`/announce add 名前 #チャンネル 毎日09:00 本文` で作成します（作成しただけでは OFF）。\n"
+                "`/announce add 名前 #チャンネル 毎日 09:00 本文` で作成します（作成しただけでは OFF）。\n"
                 "`/announce toggle 番号 on` で投稿を開始、`/announce list` で一覧、"
                 "`/announce test 番号` で今すぐ試せます。\n"
                 "時刻はアナウンスごとのタイムゾーン（既定 `Asia/Tokyo`）で解釈し、"
@@ -419,12 +462,12 @@ class Announce(commands.Cog):
         if not items:
             embed.add_field(
                 name="まだありません",
-                value="`/announce add 名前 #チャンネル 毎日09:00 本文` で作成できます。",
+                value="`/announce add 名前 #チャンネル 毎日 09:00 本文` で作成できます。",
                 inline=False,
             )
-        for index, item in enumerate(items, start=1):
+        for item in items:
             embed.add_field(
-                name=f"#{index} 📢 {item.name}（{'ON' if item.enabled else 'OFF'}）",
+                name=f"#{item.id} 📢 {item.name}（{'ON' if item.enabled else 'OFF'}）",
                 value=(
                     f"投稿先: <#{item.channel_id}>\n"
                     f"予定: {item.parsed_schedule.label}（{item.timezone}）\n"
@@ -439,7 +482,7 @@ class Announce(commands.Cog):
     @app_commands.describe(
         name="アナウンスの名前（一覧で使う 40 文字以内）",
         channel="投稿先のテキストチャンネル",
-        when="投稿する時刻（例: 毎日09:00 / 毎週月曜09:00 / 09:00）",
+        when="投稿する時刻（例: 毎日 09:00 / 毎週月曜 09:00 / 09:00）",
         content="投稿する本文（1800 文字以内・メンションは飛びません）",
         title="Embed の見出し（省略すると名前を使います）",
         timezone="時刻を解釈するタイムゾーン（既定 Asia/Tokyo）",
@@ -493,7 +536,7 @@ class Announce(commands.Cog):
     @app_commands.describe(
         announcement_id="変更するアナウンスの番号（/announce list の #番号）",
         channel="新しい投稿先（変更しないなら省略）",
-        when="新しい時刻（例: 毎日09:00 / 毎週月曜09:00）",
+        when="新しい時刻（例: 毎日 09:00 / 毎週月曜 09:00）",
         content="新しい本文（1800 文字以内）",
         title="新しい見出し（空にすると名前を使います）",
         timezone="新しいタイムゾーン（例: Asia/Tokyo）",

@@ -155,11 +155,21 @@ async def list_tags(db: Database, guild_id: int, *, limit: int = MAX_TAGS_PER_GU
     return [_row(row) for row in rows]
 
 
-async def delete_tag(db: Database, guild_id: int, name: str) -> bool:
-    deleted = await db.write(
-        "DELETE FROM tags WHERE guild_id = ? AND name = ?",
-        (int(guild_id), clean_name(name)),
-    )
+async def delete_tag(
+    db: Database, guild_id: int, name: str, *, expected_author_id: int | None = None
+) -> bool:
+    """タグを削除する。
+
+    `expected_author_id` を渡すと、**その人が登録したままのときだけ**消す（読んでから
+    削除するまでの間に管理者が上書きしていたら消さない）。管理者が削除するときは
+    省略する（`None`）。
+    """
+    sql = "DELETE FROM tags WHERE guild_id = ? AND name = ?"
+    params: list[object] = [int(guild_id), clean_name(name)]
+    if expected_author_id is not None:
+        sql += " AND author_id = ?"
+        params.append(int(expected_author_id))
+    deleted = await db.write(sql, tuple(params))
     return bool(deleted)
 
 

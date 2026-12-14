@@ -1557,7 +1557,8 @@ Bot が投稿できること（`view_channel` / `send_messages` / `embed_links`�
 - 権限は Discord の `/tag` と同じ。**上書き・削除は登録者本人か「メッセージの管理」（`manage_messages`）** だけ。
   他人のタグを書き換えようとしたら理由を返して保存しない（`role_validation.can_manage_messages()`）。
 - タグ名は `^[a-z0-9_-]{1,32}$`・本文 1800 文字（`services/tags.clean_name` / `clean_content` を共有）。
-- 同じ名前を保存すると本文を置き換える（コマンドの `set` と同じ）。
+- 同じ名前を保存すると本文を置き換える（コマンドの `set` と同じ）。削除は**読んだときの作者を条件にした DELETE**
+  （`services/tags.delete_tag(expected_author_id=...)`）で、読んでから消すまでに別の管理者が上書きしていたら消さない。
 - 監査は `dashboard_audit_logs` に `tag.update` / `tag.delete`、詳細監査ログが ON なら `tag_admin_action` にも残す。
 
 #### 2. 抽選（`/guilds/{id}/giveaway`）
@@ -1568,6 +1569,8 @@ Bot が投稿できること（`view_channel` / `send_messages` / `embed_links`�
   （`bot_bridge` の `giveaway.create` / `edit` / `end` / `reroll` → `cogs/giveaway.py` の `web_*`）。
   対象が同じギルドの抽選かを毎回確かめる。**Bot 未起動なら実行せず理由を表示する。**
 - 権限は Discord のコマンドと同じ `MANAGE_GUILD`（`role_validation.can_manage_guild()`）。CSRF＋`write_guild_access()`。
+- **投稿先の所属と実行者・Bot の権限を Cog 側でも確認**する（`channel.guild.id == guild_id`・実行者が閲覧/投稿できるか・Bot の権限）。
+  描画（最後の `message.edit`）に失敗したら、**DB の登録と準備中の投稿を取り消す**（生きている抽選を残して再試行で二重に作らない）。
 - 監査は `giveaway.create` / `giveaway.edit` / `giveaway.end` / `giveaway.reroll`（詳細は `giveaway_admin_action`）。
 
 #### 3. 定期アナウンス（`/announce`・`/guilds/{id}/announce`）— 新機能
@@ -1581,11 +1584,15 @@ Bot が投稿できること（`view_channel` / `send_messages` / `embed_links`�
 - **明示 opt-in（既定 OFF）**: 作成しただけでは投稿しない。`/announce toggle` か Web の「ON にする」で
   明示的に有効化したものだけが投稿される。ON にできるのは `manage_guild`（または管理者）だけ。
 - **同じ回を二度投稿しない（冪等キー）**: 送信の前に「ローカルの予定時刻」（例 `2026-12-15T09:00`）を
-  `announcements.last_slot` へ**条件付き UPDATE** で確保し、確保できた 1 回だけが送信する。
+  `announcements.last_slot` へ**条件付き UPDATE** で確保し、確保できた 1 回だけが送信する。確保は
+  **`enabled = 1` と「読んだときの `next_run_at`」を条件**にするため、一覧を読んだあとに OFF にされた・時刻を変えられた
+  場合は送らない（確保したあとも最新の行を読み直し、投稿先・本文は最新のものを使う）。
   同じ UPDATE で `next_run_at` を次の回へ進めるため、送信に失敗しても同じ回を連投しない
   （失敗理由は `last_error`・`/announce list`・監査ログに残す）。再起動・ループの重複・Web からの同時操作でも二度投稿しない
-  （at-most-once。確保後にプロセスが落ちた回は送られないことを優先する）。Bot の停止中に過ぎた回は、
-  起動後に**最新の 1 回だけ**を投稿する（何日分もまとめて送らない）。
+  （at-most-once。確保後にプロセスが落ちた回は送られないことを優先する）。**送信できた回だけ**を `mark_sent()`
+  （`last_slot` を条件にした UPDATE）で最終送信・送信回数に記録し、失敗した回は `last_error` だけを残す。
+  失敗の記録も `next_run_at` / `last_slot` を条件にした UPDATE なので、送信待ちの間に時刻を変えても新しい次回を上書きしない。
+  Bot の停止中に過ぎた回は、起動後に**最新の 1 回だけ**を投稿する（何日分もまとめて送らない。毎週は 8 日前までさかのぼって直近の回を選ぶ）。
 - **メンションは飛ばさない**: 送信は `AllowedMentions.none()` を明示（AST テストで強制）。
   文面に `@everyone` を書いても通知されない。
 - **投稿先の検証**: 作成・変更・ON のたびに、このサーバーのテキストチャンネルで Bot が投稿できるかを確認する。
@@ -1600,6 +1607,7 @@ Bot が投稿できること（`view_channel` / `send_messages` / `embed_links`�
 
 `announcements`（ギルド＋名前が一意・投稿先・予定・タイムゾーン・見出し・本文・ON/OFF・`next_run_at`・
 送信済みの回 `last_slot`・最終送信・送信回数・前回のエラー・作成/更新者）。**スキーマ v25**。
+タイムゾーンの判定は標準の `zoneinfo` と `tzdata`（`requirements.txt`）を使う。
 
 #### 5. テスト
 

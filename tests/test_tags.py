@@ -53,3 +53,14 @@ def test_render_variables():
         channel="#general",
     )
     assert text == "<@1> さん、永山 の #general へようこそ（ゆうし / {unknown}）"
+
+
+async def test_delete_tag_only_when_the_author_is_unchanged(db):
+    """読んだときの作者のままのときだけ消す（管理者が上書きした新しいタグを消さない）。"""
+    from services import tags
+
+    await tags.set_tag(db, guild_id=1, name="rule", content="元の本文", author_id=7)
+    assert await tags.delete_tag(db, 1, "rule", expected_author_id=8) is False
+    assert await tags.get_tag(db, 1, "rule") is not None
+    assert await tags.delete_tag(db, 1, "rule", expected_author_id=7) is True
+    assert await tags.get_tag(db, 1, "rule") is None

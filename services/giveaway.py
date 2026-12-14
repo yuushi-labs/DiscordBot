@@ -356,6 +356,16 @@ async def update(
     return await get(db, message_id)
 
 
+async def remove(db: Database, message_id: int) -> bool:
+    """抽選の登録を取り消す（Web からの開始が途中で失敗したときの後始末）。"""
+    async with db.transaction() as conn:
+        await conn.execute("DELETE FROM giveaway_entries WHERE message_id = ?", (int(message_id),))
+        cursor = await conn.execute("DELETE FROM giveaways WHERE message_id = ?", (int(message_id),))
+        removed = cursor.rowcount
+        await cursor.close()
+    return bool(removed)
+
+
 async def save_winners(db: Database, message_id: int, winners: list[int]) -> None:
     """今回の当選者を保存する（再抽選で既当選者を除外するため）。"""
     await db.write(

@@ -167,6 +167,7 @@
       <div class="actions">
         <form method="post" action="/guilds/{{ guild.id }}/announce/{{ item.id }}/toggle" class="inline-form" data-confirm="{{ 'この定期アナウンスを OFF にしますか？（投稿を止めます）' if item.enabled else 'この定期アナウンスを ON にしますか？（次の予定時刻から投稿します）' }}">
           <input type="hidden" name="csrf" value="{{ csrf }}" />
+          <input type="hidden" name="state" value="{{ 'off' if item.enabled else 'on' }}" />
           <button class="button button-small" type="submit" {{ 'disabled' if not can_manage }}>{{ 'OFF にする' if item.enabled else 'ON にする' }}</button>
         </form>
         <form method="post" action="/guilds/{{ guild.id }}/announce/{{ item.id }}/test" class="inline-form" data-confirm="いますぐ 1 回投稿して確認しますか？（予定の回は消費しません）">

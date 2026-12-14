@@ -495,20 +495,62 @@ def test_announce_toggle_sets_the_next_run_and_can_stop(seeded, snapshot):  # no
         )
         item = _run(_announcements(seeded))[0]
         on = client.post(
-            f"/guilds/{GUILD}/announce/{item.id}/toggle", data={"csrf": me["csrf"]}, follow_redirects=False
+            f"/guilds/{GUILD}/announce/{item.id}/toggle",
+            data={"csrf": me["csrf"], "state": "on"},
+            follow_redirects=False,
         )
-        assert "saved=1" in on.headers["location"]
+        assert "saved=1" in on.headers["location"], on.headers["location"]
         stored = _run(_announcements(seeded))[0]
         assert stored.enabled is True
         assert stored.next_run_at is not None
         assert stored.schedule == "weekly mon 18:30"
         off = client.post(
-            f"/guilds/{GUILD}/announce/{item.id}/toggle", data={"csrf": me["csrf"]}, follow_redirects=False
+            f"/guilds/{GUILD}/announce/{item.id}/toggle",
+            data={"csrf": me["csrf"], "state": "off"},
+            follow_redirects=False,
         )
         assert "saved=1" in off.headers["location"]
         stored = _run(_announcements(seeded))[0]
         assert stored.enabled is False
         assert stored.next_run_at is None
+
+
+def test_announce_toggle_applies_the_state_shown_on_the_form(seeded, snapshot):  # noqa: F811
+    """古い画面の「OFF」で、ほかのだれかが ON にした設定を再び ON にしたりしない。"""
+    with TestClient(_app(seeded)) as client:
+        me = login(client)
+        client.post(
+            f"/guilds/{GUILD}/announce",
+            data={
+                "csrf": me["csrf"],
+                "name": "name",
+                "channel_id": str(CHANNEL),
+                "schedule_kind": "daily",
+                "time": "09:00",
+                "content": "本文",
+            },
+            follow_redirects=False,
+        )
+        item = _run(_announcements(seeded))[0]
+        client.post(
+            f"/guilds/{GUILD}/announce/{item.id}/toggle",
+            data={"csrf": me["csrf"], "state": "on"},
+            follow_redirects=False,
+        )
+        # 状態を表示したあと、別の管理者が OFF にした（画面は ON のまま）。
+        client.post(
+            f"/guilds/{GUILD}/announce/{item.id}/toggle",
+            data={"csrf": me["csrf"], "state": "off"},
+            follow_redirects=False,
+        )
+        stale = client.post(
+            f"/guilds/{GUILD}/announce/{item.id}/toggle",
+            data={"csrf": me["csrf"], "state": "off"},
+            follow_redirects=False,
+        )
+        assert "すでに OFF" in _error(stale)
+        stored = _run(_announcements(seeded))[0]
+        assert stored.enabled is False, "古い画面の操作で有効に戻さない"
 
 
 def test_announce_update_saves_and_audits(seeded, snapshot):  # noqa: F811
