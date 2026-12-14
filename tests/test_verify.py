@@ -671,6 +671,7 @@ async def test_grant_never_removes_an_unverified_role_that_became_dangerous(bot)
     member._roles.append(DANGEROUS_ROLE)
     result = await cog.grant(member)
     assert result.status == GRANT_PARTIAL
+    assert "外しませんでした" in (result.message or "")
     assert "危険な権限" in (result.message or "")
     assert DANGEROUS_ROLE not in [role.id for role in member.removed]
     assert [role.id for role in member.added] == [MEMBER_ROLE]
@@ -703,6 +704,7 @@ async def test_grant_never_removes_an_unverified_role_with_a_channel_overwrite(b
     await _post_panel(bot, guild, unverified=33)
     result = await cog.grant(member)
     assert result.status == GRANT_PARTIAL
+    assert "外しませんでした" in (result.message or "")
     assert "チャンネル権限の上書き" in (result.message or "")
     assert member.removed == []
 
@@ -974,7 +976,7 @@ async def test_grant_never_removes_a_reserved_role_as_unverified(bot):
     await _force_settings_row(bot, admin_role_ids=[UNVERIFIED_ROLE])
     result = await cog.grant(member)
     assert result.status == GRANT_PARTIAL
-    assert "外していません" in (result.message or "")
+    assert "外しませんでした" in (result.message or "")
     assert member.removed == []
     assert [role.id for role in member.added] == [MEMBER_ROLE]
 

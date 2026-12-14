@@ -1062,8 +1062,8 @@ class Verify(commands.Cog):
                 unverified.id,
             )
             return (
-                f"未認証ロール `{unverified.name}` は {problem} 外していません。"
-                "サーバーの管理者に、認証の設定を見直してもらってください。"
+                f"未認証ロール `{unverified.name}` を外しませんでした（{problem}）。"
+                "認証済みロールは付いています。サーバーの管理者に、認証の設定を見直してもらってください。"
             )
         # 保存後にロールが危険な権限・チャンネル上書き・階層へ変わっていないかを、外す直前に
         # 最新の状態で確かめる（外す側には非公開チャンネル閲覧の例外を付けない）。
@@ -1075,8 +1075,8 @@ class Verify(commands.Cog):
                 unverified.id,
             )
             return (
-                f"未認証ロール `{unverified.name}` は {problem} 外していません。"
-                "サーバーの管理者に、認証の設定を見直してもらってください。"
+                f"未認証ロール `{unverified.name}` を外しませんでした（{problem}）。"
+                "認証済みロールは付いています。サーバーの管理者に、認証の設定を見直してもらってください。"
             )
         try:
             await member.remove_roles(unverified, reason="認証パネル（未認証ロールの解除）")
@@ -1268,7 +1268,12 @@ class Verify(commands.Cog):
             return None
 
     async def web_actor_channel_problem(
-        self, guild: discord.Guild, channel: discord.abc.GuildChannel, actor_id: int | None
+        self,
+        guild: discord.Guild,
+        channel: discord.abc.GuildChannel,
+        actor_id: int | None,
+        *,
+        label: str = "この",
     ) -> str | None:
         """Web からの操作者のチャンネル可視性を、Bot 側の最新状態で確かめる。
 
@@ -1284,8 +1289,12 @@ class Verify(commands.Cog):
             try:
                 member = await guild.fetch_member(int(actor_id))
             except discord.HTTPException:
-                # 退出済みなどで取得できないときは、Web 側の判定に任せる（ここでは拒否しない）。
-                return None
+                # 退出済み・取得失敗のときは「見えないチャンネルかもしれない」ため、
+                # 管理者以外は拒否する（fail-closed）。
+                return (
+                    f"{label}のチャンネルで操作する実行者を確認できません（退出したか、Discord 側のエラー）。"
+                    "この状態で操作するには管理者（Administrator）権限が必要です。"
+                )
         try:
             is_admin = bool(member.guild_permissions.administrator)
         except Exception:  # noqa: BLE001 - 権限を計算できない偽物・部分的な状態でも止めない
