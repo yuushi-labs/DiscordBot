@@ -50,6 +50,8 @@ EXPECTED_TABLES = {
     "starboard_entries",
     "channel_guards",
     "bot_guard_events",
+    "verify_settings",
+    "verify_challenges",
 }
 
 

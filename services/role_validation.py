@@ -77,6 +77,7 @@ def channel_access_problem(
     *,
     channel_names: dict[int, str] | None = None,
     limit: int = 3,
+    allow_private_channels: bool = False,
 ) -> str | None:
     """チャンネル権限の上書きで「危険な権限」「非公開チャンネルの閲覧」が付いていないか。
 
@@ -84,6 +85,10 @@ def channel_access_problem(
     非公開か)」。ロール全体の権限（`permissions`）では判定できない、チャンネル単位の
     権限昇格（非公開チャンネルの閲覧・チャンネル内のメッセージ管理など）を検出する。
     判定に使う値が欠けている・型が違う場合は、呼び出し側で fail-closed に扱う。
+
+    `allow_private_channels=True` は、**認証済みロール**のように「非公開チャンネルを
+    見せるのが目的」のロールだけが使う（未認証の隔離 → 認証で本参加、の構成）。
+    危険な権限の上書きは、この指定でも拒否する。
     """
     names = channel_names or {}
 
@@ -110,7 +115,7 @@ def channel_access_problem(
             f"`{role_name}` はチャンネル権限の上書きで危険な権限（{_join(dangerous)}）を持つため設定できません。"
             "Discord のチャンネル設定で、このロールの上書きを外してください。"
         )
-    if private:
+    if private and not allow_private_channels:
         return (
             f"`{role_name}` は非公開チャンネル（{_join(private)}）を閲覧できる上書きが付いているため設定できません。"
             "Discord のチャンネル設定で、このロールの上書きを外してください。"
@@ -202,6 +207,7 @@ def _role_problem(
     check_bot_hierarchy: bool,
     bot_top: int | None,
     channel_names: dict[int, str] | None = None,
+    allow_private_channels: bool = False,
 ) -> str | None:
     """1 つのロールを検証する（判定に必要な項目が欠けていれば拒否する）。"""
     name = role.get("name") or role.get("id")
@@ -232,7 +238,9 @@ def _role_problem(
         entries = _channel_entries(role)
         if entries is None:
             return f"`{name}` のチャンネル権限を確認できないため設定できません（Bot を再起動してください）。"
-        if problem := channel_access_problem(str(name), entries, channel_names=channel_names):
+        if problem := channel_access_problem(
+            str(name), entries, channel_names=channel_names, allow_private_channels=allow_private_channels
+        ):
             return problem
     return None
 
@@ -266,15 +274,23 @@ ROLE_GROUP_LABELS: dict[str, str] = {
     "quarantine_role_id": "隔離ロール",
     "auto_role_ids": "自動付与ロール",
     "panel_role_ids": "ロールパネルのロール",
+    "verify_role_ids": "認証パネルのロール",
+    "verify_unverified_role_ids": "認証パネルで外す未認証ロール",
 }
 
 # 保存時に重なりを禁止する組み合わせ。
-# - 予約ロール（管理者/Mod・除外・隔離）と配布ロール（自動付与・パネル）
+# - 予約ロール（管理者/Mod・除外・隔離）と配布ロール（自動付与・パネル・認証）
 # - 隔離ロールと管理者/Mod・除外（隔離された本人が特権・免除を持つ）
-# 管理者/Mod と除外の重なり、自動付与とパネルの重なり（入室時に付与し、
+# 管理者/Mod と除外の重なり、自動付与とパネル（・認証）の重なり（入室時に付与し、
 # パネルで外せる普通のロール）は正当な使い方なので許可する。
-_RESERVED_GROUPS: tuple[str, ...] = ("admin_role_ids", "exempt_role_ids", "quarantine_role_id")
-_DISTRIBUTED_GROUPS: tuple[str, ...] = ("auto_role_ids", "panel_role_ids")
+_RESERVED_GROUPS: tuple[str, ...] = (
+    "admin_role_ids",
+    "exempt_role_ids",
+    "quarantine_role_id",
+    # 認証時に外すロール（隔離ロールと重なると認証で隔離が解除されるため予約扱い）。
+    "verify_unverified_role_ids",
+)
+_DISTRIBUTED_GROUPS: tuple[str, ...] = ("auto_role_ids", "panel_role_ids", "verify_role_ids")
 
 
 def _group_ids(groups: dict[str, list[int]], key: str) -> set[int]:
@@ -294,9 +310,16 @@ def _conflicting_roles(groups: dict[str, list[int]]) -> list[tuple[int, str, str
     for left in _RESERVED_GROUPS:
         for right in _DISTRIBUTED_GROUPS:
             found.extend((role_id, left, right) for role_id in sorted(ids[left] & ids[right]))
-    quarantine = ids["quarantine_role_id"]
-    for right in ("admin_role_ids", "exempt_role_ids"):
-        found.extend((role_id, "quarantine_role_id", right) for role_id in sorted(quarantine & ids[right]))
+    # 予約ロールどうしの危険な重なり（隔離中の人が特権・免除・認証での解除を持たない）。
+    reserved_pairs: tuple[tuple[str, str], ...] = (
+        ("quarantine_role_id", "admin_role_ids"),
+        ("quarantine_role_id", "exempt_role_ids"),
+        ("quarantine_role_id", "verify_unverified_role_ids"),
+        ("verify_unverified_role_ids", "admin_role_ids"),
+        ("verify_unverified_role_ids", "exempt_role_ids"),
+    )
+    for left_key, right_key in reserved_pairs:
+        found.extend((role_id, left_key, right_key) for role_id in sorted(ids[left_key] & ids[right_key]))
     return found
 
 
@@ -597,6 +620,7 @@ def grant_role_problem(
     role_id: Any,
     *,
     label: str = "ロールパネル",
+    allow_private_channels: bool = False,
 ) -> str | None:
     """Web から「利用者に配るロール」に指定してよいかを 1 件ずつ判定する。
 
@@ -624,6 +648,7 @@ def grant_role_problem(
         check_bot_hierarchy=True,
         bot_top=bot_top,
         channel_names=_channel_names(snapshot),
+        allow_private_channels=allow_private_channels,
     )
 
 
@@ -632,13 +657,35 @@ def grant_role_problems(
     role_ids: list[int] | tuple[int, ...],
     *,
     label: str = "ロールパネル",
+    allow_private_channels: bool = False,
 ) -> list[str]:
     """配布ロールの一覧を検証し、問題のある理由を並べて返す（空なら保存してよい）。"""
     problems: list[str] = []
     for role_id in role_ids:
-        if problem := grant_role_problem(snapshot, role_id, label=label):
+        if problem := grant_role_problem(snapshot, role_id, label=label, allow_private_channels=allow_private_channels):
             problems.append(problem)
     return problems
+
+
+def private_channel_grants(snapshot: dict[str, Any] | None, role_id: Any) -> list[str]:
+    """そのロールが上書きで閲覧できる「非公開チャンネル」の名前（認証済みロールの注意表示用）。"""
+    roles, _ = snapshot_roles(snapshot)
+    try:
+        target_id = int(role_id)
+    except (TypeError, ValueError):
+        return []
+    role = (roles or {}).get(target_id)
+    if role is None:
+        return []
+    entries = _channel_entries(role)
+    if not entries:
+        return []
+    names = _channel_names(snapshot)
+    channels: list[str] = []
+    for channel_id, (allow, is_private) in sorted(entries.items()):
+        if is_private and allow & VIEW_CHANNEL:
+            channels.append(f"#{names[channel_id]}" if channel_id in names else f"`{channel_id}`")
+    return channels
 
 
 def private_log_channel_problem(

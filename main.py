@@ -38,6 +38,7 @@ INITIAL_COGS: tuple[str, ...] = (
     "cogs.backup",
     "cogs.antiraid",
     "cogs.rolepanel",
+    "cogs.verify",
     "cogs.welcome",
     "cogs.tickets",
     "cogs.polls",
@@ -236,6 +237,18 @@ async def web_action(bot: DiscordBot, name: str, payload: dict[str, Any]) -> dic
             actor_name=payload.get("actor_name"),
             expected_created_at=payload.get("expected_created_at") or None,
         )
+
+    if name in {"verify.publish", "verify.delete"}:
+        cog = bot.get_cog("Verify")
+        if cog is None:
+            raise RuntimeError("認証パネルの Cog が読み込まれていません。")
+        if name == "verify.publish":
+            return await cog.web_publish(
+                guild_id,
+                actor_id=payload.get("actor_id"),
+                actor_name=payload.get("actor_name"),
+            )
+        return await cog.web_delete(guild_id, actor_id=payload.get("actor_id"))
 
     if name == "config.changed":
         module = str(payload.get("module") or "")

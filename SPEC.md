@@ -3,7 +3,7 @@
 - 名称: **Moriq**（旧名: DiscordBot。リポジトリ名・内部クラス名・DB パスは互換性のため旧名のまま）
 - リポジトリ: `yuushi-labs/DiscordBot`
 - 対象: オールインワン Discord Bot（Python）
-- 最終更新: 2026-12-12
+- 最終更新: 2026-12-14
 - 位置づけ: 決定事項の正本。決定と未決定を区別して管理する。決定事項を変更するときは、この文書と [`cogs/README.md`](cogs/README.md) を同時に更新すること。
 
 ---
@@ -1383,6 +1383,91 @@ Jev AI の設定画面（opt-in・AI 専用ドライラン・除外チャンネ�
 
 ---
 
+### 9.19 第 15 弾（実装済み: 認証パネル `verify`）
+
+サーバーに「✅ 認証する」ボタン付きのパネルを 1 枚投稿し、押した人へ認証済みロールを付ける。
+未認証ロール（`unverified_role_id`）を運用しているサーバーでは、認証と同時にそのロールを外せる
+（「未認証の隔離 → 認証で本参加」の導線）。機能は **ギルドごとの明示 opt-in**（`verify_settings.enabled`
+の既定は OFF。`/verify setup` または Web の保存で ON にする）。
+
+#### 1. 認証方式
+
+| 方式 | 動作 | 位置づけ |
+| --- | --- | --- |
+| `button` | ボタン 1 回で認証（即ロール付与） | **押すだけで通る簡易的なゲート**。荒らし・セルフボット対策としては弱い（`/verify` の案内・`/verify setup` の警告・Web 画面・本節に明記） |
+| `math` | ボタン → Modal で「7 + 5 = ?」のような計算問題 → 正解で認証 | 簡易なインタラクション確認。1 問 10 分・3 回まで。押し直すと新しい問題に切り替わる |
+
+- 出題（問題文・正解・試行回数・期限・出題時の設定の世代）は `verify_challenges`（`(guild_id, user_id)` が
+  主キー）に保存する。**挑戦回数は 10 分間で 3 回**で、押し直すと問題は新しくなるが回数と期限は引き継ぐ。
+  出題後に設定が変わっていたら、正解でも付与しない（`stale`）。
+- **Modal は `add_view` で登録しない**。`discord.py` の Modal 登録は `custom_id` ごとに 1 つだけで、提出に
+  成功すると `stop()` されて外れるため、1 つを共有すると同時に開いているほかの人の提出が無応答になる。
+  固定 `custom_id`（`verify:math:answer` / `verify:math:input`）の Modal の提出は `on_interaction`
+  （Modal 提出の生イベント）で受け、値の入れ子（ActionRow / Label）をたどって取り出す。これで
+  **再起動後も・同時に開いていても、すべての提出を処理できる**。
+- 1 サーバー 1 パネル（`verify_settings` がギルドごとに 1 行）。設定上の投稿先 `channel_id` と、
+  実際にパネルがある場所（`message_id` / `posted_channel_id`）を分けて保存し、`/verify publish`・
+  Web の「パネルを送信 / 更新」は同じメッセージを更新する（投稿先を変えたときは新しい場所へ投稿して
+  古いパネルを消す）。公開・削除はギルド単位のロックで直列化し、並行して初回公開してもパネルは 1 枚になる。
+
+#### 2. ロール付与の安全要件（保存時＋付与時の両方で検証）
+
+認証済みロール・未認証ロールは、次のいずれかに当たる場合は **保存（`/verify setup`・Web）と付与の直前の
+両方** で拒否する。判断できないとき（スナップショットの欠落・応答不能）は付与しない（fail-closed）。
+
+- 危険な権限（`administrator`・`manage_guild`・`manage_roles`・`manage_channels`・`kick_members`・
+  `ban_members`・`moderate_members` ほか `services/tuning.DANGEROUS_ROLE_PERMISSIONS` の全項目）
+- `@everyone`、外部連携（`managed`）のロール
+- **Bot の最上位ロール以上**（Bot が付けられない・階層の逆転）
+- チャンネル権限の上書きで危険な権限（`manage_messages` など）を持つ
+- 予約ロール（管理者/Mod・除外・隔離）との重なり。**未認証ロールには隔離ロールを指定できない**
+  （認証で隔離が解除されてしまうため）
+- 認証済みロールと未認証ロールの同一指定
+
+**未認証の隔離を前提にした例外**: 「`@everyone` は拒否・認証済みロールは許可」という認証パネルの
+典型的な構成のため、認証済みロールの **非公開チャンネルを閲覧できる上書きだけ** は許可する
+（`allow_private_channels=True`。ロールパネル・自動付与では従来どおり拒否）。対象チャンネルは
+設置時・`/verify status`・Web 画面に注意として表示し、上書きの危険な権限は許可しない。
+
+Bot アカウントの押下は受け付けない。**隔離ロールを持っている人は認証させない**（認証ロールの
+チャンネル上書きで隔離の制限が破られるのを防ぐ）。認証済みロールが削除済みの場合は付与せず案内する。
+同じ人の連打は `(ギルド, ユーザー)` 単位のロックで直列化し、ロック内で設定とメンバーを読み直して
+「今も有効か」「すでに持っているか」を確認する（**冪等**。二重付与しない。停止・削除・設定変更後に
+古いリクエストで配らない）。`add_roles()` は REST のあとロールキャッシュを更新しないため、付与後は
+`fetch_member()` で取り直して確認し、付いていなければ失敗として扱う（取得できないときは REST の成功を採用）。
+未認証ロールを外す直前に、そのロールが保存後に危険な権限・階層・チャンネル上書きへ変わっていないかを
+（非公開閲覧の例外なしで）再検証し、変わっていれば剥奪しない。未認証ロールを外せなかった場合は
+**部分成功**として案内し、もう一度押すと外す処理だけをやり直す。
+
+#### 3. 監査ログ
+
+`logging`（詳細監査ログ）が ON のギルドでは、認証成功を `verify_success`、未認証ロールを外せなかった
+部分成功を `verify_partial`、検証失敗・拒否を `verify_denied`（理由: `bot_user` / `disabled` /
+`quarantined` / `role_missing` / `role_not_allowed` / `forbidden` / `http_error` / `role_not_applied` /
+`member_lookup_failed` / `unexpected_error` / `math_wrong` / `math_locked` / `math_stale` /
+`math_expired` / `math_missing`）として残す。記録の失敗で認証の結果は変えない。
+
+#### 4. Web ダッシュボード（機能設定）
+
+`/guilds/{id}/verify` を「🧩 機能設定」配下に追加し、`/verify setup` と同じ項目（ON/OFF・投稿チャンネル・
+認証方式・認証済みロール・未認証ロール・タイトル・説明）を編集できる。保存は画面を開いたときの世代
+（hidden の `version`）と照合して同時編集を検出し、停止（OFF）にしたときは出題中の計算問題も消す。
+送信・削除では Web の認可に加えて Bot 側でも実行者（`actor_id`）のチャンネル可視性を最新状態で確認し、
+Web を開いた後にチャンネルが非公開になった場合の非管理者の操作を拒否する。
+`@everyone` に非公開のチャンネルでの送信・削除は管理者（`ADMINISTRATOR`）だけに許す（Web は実行者ごとの
+チャンネル権限を取得できないため）。Bot 未接続時はロールを検証できず保存を拒否する（fail-closed）。ロールの候補からは危険な権限・
+外部連携・Bot より上のロールを外し、保存時にも `services/role_validation.grant_role_problems()` で
+**サーバー側で拒否**する。ロールの変更は管理者（`ADMINISTRATOR`）のみ（OAuth から実行者の階層を検証できないため）。
+「パネルを送信 / 更新」「パネルを削除」は `bot_bridge` の操作ランナー（`verify.publish` / `verify.delete`）で
+Bot 側の処理を呼ぶ（Bot 未起動時は理由を表示）。すべての書き込みは CSRF と `write_guild_access()` を通し、
+変更は `dashboard_audit_logs`・詳細監査ログ（`verify_settings_update` / `verify_panel_publish` / `verify_panel_delete`）に残す。
+
+#### 5. データ
+
+`verify_settings`（ギルドごと 1 行）・`verify_challenges`（出題）。スキーマ v23。
+
+---
+
 ## 10. ライセンス方針
 
 **All Rights Reserved（無断利用禁止）**
@@ -1421,6 +1506,7 @@ Jev AI の設定画面（opt-in・AI 専用ドライラン・除外チャンネ�
 
 | 日付 | 決定内容 |
 | --- | --- |
+| 2026-12-14 | **第 15 弾: 認証パネル（Verify）を実装**。`/verify setup`（`manage_roles`＋Bot 権限）で「✅ 認証する」ボタン付きの Embed を投稿し、押した人に認証済みロールを付与（任意で未認証ロールを剥奪）。認証方式は `button`（ワンクリック）と `math`（Modal の計算問題・10 分・3 回）で、**`button` は押すだけで通る簡易ゲート**であることを `/verify` の案内・設置時の警告・Web 画面・SPEC 9.19 に明記し、ギルドごとの明示 opt-in（既定 OFF）とした。ボタン（`verify:panel:start`）と Modal（`verify:math:answer`）は固定 `custom_id`＋`timeout=None` の永続 View として `cog_load()` で登録し、再起動後も動作する（計算問題は DB の出題と照合）。認証済み/未認証ロールは、危険な権限・`@everyone`・`managed`・Bot の最上位ロール以上・チャンネル権限の上書き・予約ロールとの重なり・同一指定を **保存時と付与時の両方** で検証し、判断できないときは付与しない（fail-closed）。連打は `(ギルド, ユーザー)` 単位のロックで直列化し、付与後もメンバーに実際に付いたかを確認する（冪等）。Bot アカウントの押下は拒否。認証成功は `verify_success`、拒否は `verify_denied` として詳細監査ログに記録する。`/verify status` `publish` `enable` `disable` `delete` を追加し、`/verify` を `/help` の「ロール・案内」に分類。Web には「🧩 機能設定」配下の `/guilds/{id}/verify` を追加し、設定の保存（`services/role_validation` で再検証・ロール変更は `ADMINISTRATOR`）と `bot_bridge`（`verify.publish` / `verify.delete`）経由の送信・削除を実装。`services/verify.py`（Discord 非依存）と `cogs/verify.py` に分離し、`services/role_conflicts` に `verify_role_ids` を追加（予約ロールとの重なり）。スキーマ v23（`verify_settings` / `verify_challenges`）。回帰テスト（危険権限ロールの保存・付与拒否、Bot 階層、Bot ユーザー、二重付与の防止、ロール削除済み、fail-closed、再起動後の永続 View 登録、計算問題の照合、Web の CSRF・権限・監査ログ）を追加 |
 | 2026-12-13 | **`/help` を DM でもコマンドリファレンスとして全表示にした**。DM ではサーバーの権限を判定できないため、従来は Bot オーナーでも `👤 全員` のコマンドしか出しておらず、「DM でも全部見たい」という要望に応える。`resolve_viewer()` は `guild` が `None` のとき（DM）Bot オーナー判定だけを行い、`is_guild_owner=True` / `is_admin=True` / `in_guild=False` を返す（`👑 オーナー` は `is_bot_owner` に従うので、Bot オーナー本人は文字通り全件、それ以外は Bot オーナー専用以外の全件）。目次の「使い方」に「DM ではコマンドリファレンスとして全コマンドを表示しています。サーバー専用のコマンドはサーバー内で実行してください。」を添え、プレフィックス専用ショートカットは DM でも全部載せたうえで、実行できるもの（`.!remind` など）とサーバー専用（`.!backup` など）を別フィールドに分ける。`user is None`（実行者不明）は従来どおり全員向けだけ。`tests/test_help.py` の DM の期待値を更新し、Bot オーナー／一般ユーザーの DM 表示件数（全件・👑 以外の全件）と目次の案内文を検証するテストを追加 |
 | 2026-12-12 | **Web ダッシュボード第 2 弾（ロールパネル・チケットの Web 化・UI 総点検）を実装**。`/guilds/{id}/rolepanel` で登録済みパネルの専用ID・タイトル・投稿先・ロール数・状態（削除されたロール／`@everyone`／`managed`／危険な権限／チャンネル上書き／Bot より上位／投稿先の消失）を一覧し、タイトル・説明文・モード・配布ロールを編集、登録を削除できる（Discord のメッセージは消さず、「表示を更新」/`repost` で反映する旨を明記）。保存は `services/role_validation.grant_role_problem()` で Bot の `role_assign_problem()` と同じ基準を通し、配布ロールの変更は `ADMINISTRATOR` のみ（OAuth から実行者階層を検証できないため）。`/guilds/{id}/tickets` ではログの保存先（`services/role_validation.private_log_channel_problem()`＝公開・確認不能は拒否）と、パネルのタイトル・説明文・サポートロール（`services/tickets.evaluate_support_roles()` を再利用、`@everyone`/`managed`/`administrator`/存在しないロールは拒否・強い権限は警告）を編集できる。編集の認可は Bot の `_can_manage_tickets()` と同じ（`ADMINISTRATOR` または「チャンネルを管理」）。書き込みルートはすべて CSRF＋`write_guild_access()` の再照会を通し、監査ログは `services/rolepanel.update_panel` / `delete_panel` / `services/tickets.update_panel` / `services/guild_settings.update_settings` の**書き込みと同じトランザクション**で `rolepanel.update` / `rolepanel.delete` / `ticket.update` / `ticket.log_channel` として残す。判定の文面は `services/tickets.describe_support_role()` に 1 本化（Cog と共有）。タブに 🎭 ロールパネル・🎫 チケットを追加し、未定義だった `.alert-info` を CSS に追加 |
 | 2026-12-12 | **全体バグ探索・セキュリティ監査（第 2 回・深部）**。`cogs/antiraid.py`・`cogs/backup.py`・`cogs/tickets.py`・`services/backup.py`・`services/ai_moderation.py`・`services/bot_guard.py`・`services/antispam.py`・`services/heat.py` を全件読み直した。見つかった不具合: 区切りの無い長い本文（空白の無い ASCII・base64 など）は、`normalize_text()` がトークン（メール・URL）の境界を無制限に探していたため先頭も末尾も丸ごと落ちて送信本文が `…` だけになり、AI には何も判定できず予算だけ使っていた（ローカル判定のフェイルオープンなので誤処罰は無いが、AI 補助が黙って効かなくなる）。トークン境界へずらす量を 96 文字までに区切り、足りなければ途中で切って本文を残す。あわせて、上限まで動かしても区切りが見つからない長い URL・メールの**途中から始まる末尾の断片**は、マスクの正規表現に当たらずパス・クエリが残り得るため、その断片ごと落とす（`_drop_leading_token()`）。ほかに、マージ済み PR の説明ファイル `pr-body-followup.md` が残っていたため削除し、`.gitignore` に `pr-body*.md` を追加して再発を防ぐ |
