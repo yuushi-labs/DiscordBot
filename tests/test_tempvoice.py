@@ -259,7 +259,7 @@ class FakeRole:
 class FakeMember(discord.Member):
     """`isinstance(x, discord.Member)` を通しつつ、API を呼ばずに動きを記録する偽メンバー。"""
 
-    __slots__ = ("_perms", "_voice_channel", "moved", "dms")
+    __slots__ = ("_perms", "_voice_channel", "moved", "dms", "move_error")
 
     def __init__(
         self,
@@ -281,6 +281,7 @@ class FakeMember(discord.Member):
         self._voice_channel = None
         self.moved = []
         self.dms = []
+        self.move_error: Exception | None = None
 
     @property
     def display_name(self) -> str:  # type: ignore[override]
@@ -302,6 +303,8 @@ class FakeMember(discord.Member):
         return f"{self.display_name}#{self.id}"
 
     async def move_to(self, channel, *, reason: str | None = None) -> None:
+        if self.move_error is not None:
+            raise self.move_error
         self.moved.append(channel)
         self._voice_channel = channel
 
@@ -445,6 +448,13 @@ class UndeletableVoiceChannel(FakeVoiceChannel):
 
     async def delete(self, reason: str | None = None) -> None:
         self.delete_calls += 1
+        raise discord.Forbidden(SimpleNamespace(status=403, reason="Forbidden"), "no permission")
+
+
+class UnsendableTextChannel(FakeTextChannel):
+    """送信権限が無い（Discord が拒否する）投稿先。"""
+
+    async def send(self, **kwargs):
         raise discord.Forbidden(SimpleNamespace(status=403, reason="Forbidden"), "no permission")
 
 
@@ -907,6 +917,67 @@ async def test_startup_cleanup_can_be_turned_off(bot):
 # --------------------------------------------------------------------------- #
 # コントロールパネル
 # --------------------------------------------------------------------------- #
+async def test_status_hides_room_names_from_members_without_manage_channels(bot):
+    guild = build_guild()
+    await enable(bot)
+    owner = guild.add_member(FakeMember(guild, member_id=OWNER_ID))
+    await make_room(bot, guild, owner)
+    cog = temp_voice_cog(bot)
+    settings = await tempvoice_service.get_settings(bot.db, GUILD)
+    rooms = await tempvoice_service.list_rooms(bot.db, GUILD)
+    member_embed = await cog.status_embed(guild, settings, rooms, show_rooms=False)
+    manager_embed = await cog.status_embed(guild, settings, rooms, show_rooms=True)
+    member_text = "\n".join(field.value for field in member_embed.fields)
+    manager_text = "\n".join(field.value for field in manager_embed.fields)
+    assert "ゆうし の部屋" not in member_text
+    assert "ゆうし の部屋" in manager_text
+
+
+async def test_a_mute_change_in_the_same_channel_does_nothing(bot):
+    guild = build_guild()
+    await enable(bot)
+    member = place_in_hub(guild, guild.add_member(FakeMember(guild, member_id=OWNER_ID)))
+    hub = guild.get_channel(HUB_ID)
+    await temp_voice_cog(bot).on_voice_state_update(member, SimpleNamespace(channel=hub), SimpleNamespace(channel=hub))
+    assert guild.created == []
+    assert member.dms == []
+
+
+async def test_a_failed_move_removes_the_new_room(bot):
+    guild = build_guild()
+    await enable(bot)
+    member = place_in_hub(guild, guild.add_member(FakeMember(guild, member_id=OWNER_ID)))
+
+    member.move_error = discord.HTTPException(SimpleNamespace(status=400, reason="Bad Request"), "bad")
+    await temp_voice_cog(bot).handle_hub_join(member)
+
+    assert len(guild.created) == 1
+    assert guild.created[0]["channel"].delete_calls == 1
+    assert await tempvoice_service.get_room_by_owner(bot.db, GUILD, OWNER_ID) is None
+    assert member.dms and "入り直して" in member.dms[0]["embed"].description
+
+
+async def test_the_panel_falls_back_to_the_category_text_channel_when_posting_fails(bot):
+    guild = build_guild()
+    guild.add_channel(UnsendableTextChannel(PANEL_ID, "sendできない", guild))
+    fallback = FakeTextChannel(556, "fallback", guild)
+    guild.add_channel(fallback)
+    guild.get_channel(CATEGORY_ID)._test_channels.append(fallback)
+    await enable(bot)
+    member = place_in_hub(guild, guild.add_member(FakeMember(guild, member_id=OWNER_ID)))
+
+    await temp_voice_cog(bot).handle_hub_join(member)
+
+    room = await tempvoice_service.get_room_by_owner(bot.db, GUILD, OWNER_ID)
+    assert room is not None and room.control_channel_id == 556
+
+
+async def test_registering_a_channel_for_another_owner_is_refused(bot):
+    await tempvoice_service.add_room(bot.db, GUILD, VOICE_ID, OWNER_ID)
+    with pytest.raises(ValueError):
+        await tempvoice_service.add_room(bot.db, GUILD, VOICE_ID, MEMBER_ID)
+
+
 def test_the_event_handlers_are_registered_as_cog_listeners(bot):
     """`@commands.Cog.listener()` が無いと discord.py がイベントを届けない（実機で全部動かない）。"""
     from cogs.tempvoice import TempVoice

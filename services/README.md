@@ -2,7 +2,7 @@
 
 **Discord 側の Cog と、将来の Web ダッシュボード（`web/`）の両方から使う共通ロジックを置く場所です。**
 
-> 第 1 弾・第 2 弾・第 3 弾（UX 改良と Web ダッシュボード）・第 4 弾（口コミ改善の追加対応）・第 5 弾（自己再起動 / 一般コマンドの ephemeral 設定）・第 6 弾（サーバーサイドセッション / ダッシュボード改善）・第 7 弾（Jev AI モデレーション）・第 8 弾（詳細監査ログ）・第 9 弾（レベル・XP）・第 10 弾（スティッキーメッセージ `sticky`）・第 11 弾の第 1 段階（サーバー構成バックアップ `backup`）・バックアップ第 2 段階（ドライラン差分表示）・バックアップ第 3 段階（安全モード復元）・第 11 弾の第 2 段階（不正 Bot 追加・外部 Bot/Webhook 監視 `bot_guard`）・第 13 弾（スターボード `starboard`）・分散スパム（クロスユーザー連投）とソルト対策・UX 第 4 弾（スティッキーの Embed 化・チケットパネルの本文編集）・第 15 弾（認証パネル `verify`）に合わせて更新済み（**スキーマ v23**・45 テーブル。v20 は `rolepanel_panels.short_id`、v21 は `backup_restore_links`、v22 は `ticket_panels.title` / `description` の追加、v23 は `verify_settings` / `verify_challenges` の追加）。サービスを追加・変更・削除したら、**同一コミット / PR 内で**このファイルを更新してください（[`../AGENTS.md`](../AGENTS.md) 第 1 章・第 2 章）。
+> 第 1 弾・第 2 弾・第 3 弾（UX 改良と Web ダッシュボード）・第 4 弾（口コミ改善の追加対応）・第 5 弾（自己再起動 / 一般コマンドの ephemeral 設定）・第 6 弾（サーバーサイドセッション / ダッシュボード改善）・第 7 弾（Jev AI モデレーション）・第 8 弾（詳細監査ログ）・第 9 弾（レベル・XP）・第 10 弾（スティッキーメッセージ `sticky`）・第 11 弾の第 1 段階（サーバー構成バックアップ `backup`）・バックアップ第 2 段階（ドライラン差分表示）・バックアップ第 3 段階（安全モード復元）・第 11 弾の第 2 段階（不正 Bot 追加・外部 Bot/Webhook 監視 `bot_guard`）・第 13 弾（スターボード `starboard`）・分散スパム（クロスユーザー連投）とソルト対策・UX 第 4 弾（スティッキーの Embed 化・チケットパネルの本文編集）・第 15 弾（認証パネル `verify`）・第 16 弾（自動ボイスチャンネル `tempvoice`）に合わせて更新済み（**スキーマ v24**・47 テーブル。v20 は `rolepanel_panels.short_id`、v21 は `backup_restore_links`、v22 は `ticket_panels.title` / `description` の追加、v23 は `verify_settings` / `verify_challenges`、v24 は `tempvoice_settings` / `temp_voice_channels` の追加）。サービスを追加・変更・削除したら、**同一コミット / PR 内で**このファイルを更新してください（[`../AGENTS.md`](../AGENTS.md) 第 1 章・第 2 章）。
 
 ## この層に置くもの
 
@@ -83,7 +83,7 @@
 | `services/tools.py` | サイコロ・候補選択・コイントス・Embed 内容の検証 — 純粋関数 | なし | `cogs/tools.py` / Web | Discord 非依存 |
 | `services/info.py` | DB 応答時間・処罰件数の集計・稼働時間の表示 | `punishments`（読取） | `cogs/info.py` / Web | `/ping` `/userinfo` 用 |
 
-## テーブル対応（スキーマ v24・45 テーブル）
+## テーブル対応（スキーマ v24・47 テーブル）
 
 | テーブル | 所有サービス | 用途 |
 | --- | --- | --- |
@@ -154,7 +154,7 @@
 | `await close()` | 接続を閉じる |
 | `conn` | `aiosqlite.Connection`（未接続なら例外） |
 | `connected` | 接続済みかどうか |
-| `await schema_version()` | 現在のスキーマバージョン（v22） |
+| `await schema_version()` | 現在のスキーマバージョン（v24。最新は `services/database.py` の `SCHEMA_VERSION`） |
 | `await pragma(name)` | PRAGMA の値を文字列で取得 |
 | `await backup_to(path)` | WAL 中の DB を 1 ファイルへ複製 |
 | `transaction()` | 接続単位で排他した書き込みトランザクション。`async with db.transaction() as conn:` で `BEGIN IMMEDIATE` 〜 `commit()` / `rollback()` を 1 本のロックで直列化する（内部で `commit()` するサービス関数の書き込みは巻き戻せない点に注意） |
@@ -623,12 +623,12 @@
 | `await get_settings(db, guild_id)` / `has_settings` | 設定取得（未保存は `enabled=False` の既定値。書き込まない・`db.read()`） |
 | `await save_settings(db, guild_id, *, hub_channel_id, category_id=None, panel_channel_id=None, name_template=None, default_user_limit=0, max_rooms=20, delete_when_empty=True, cleanup_on_startup=True, enabled=False, updated_by=None, expect_updated_at=None, audit=None)` | 設定を保存（ハブ VC は必須）。テンプレート・人数制限（0〜99）・同時部屋数（1〜100）・チャンネル ID を検証し、`expect_updated_at` で同時編集を `ValueError` にする。`audit` を渡すと同じトランザクションで `dashboard_audit_logs` に記録 |
 | `await set_enabled(db, guild_id, enabled, *, updated_by=None, audit=None)` | ON/OFF だけを切り替え（設定が無ければ `None`） |
-| `await delete_settings(db, guild_id, *, audit=None)` | 設定を削除（部屋の記録は先に `clear_guild_rooms()`） |
+| `await delete_settings(db, guild_id, *, audit=None)` | 設定を削除。Cog は先に Discord で部屋を消し、**消せた部屋の記録だけ**を消してから設定を消す（消せなかった部屋の記録は残して再試行できるようにする） |
 | `await add_room(db, guild_id, channel_id, owner_id, *, hub_channel_id=None, control_channel_id=None, control_message_id=None, name="", user_limit=0)` | 作った部屋を記録。**1 人 1 部屋**（すでに持っていれば `ValueError`。`(guild_id, owner_id)` の一意索引でも守る） |
 | `await get_room` / `get_room_by_owner` / `get_room_by_panel` / `list_rooms` / `list_all_rooms` | 部屋の照会（パネルのメッセージ ID → 部屋は、`custom_id` に動的な値を入れないための入口） |
 | `await count_rooms` / `count_owned` | ギルド全体・本人の部屋数（上限判定用） |
 | `await remove_room(db, channel_id)` | 記録を消す。**消せた 1 回だけ `True`**（チャンネル削除の合図・二重削除の防止） |
-| `await update_room(db, channel_id, *, name=None, user_limit=None, locked=None, hidden=None, control_channel_id=None, control_message_id=None)` | 状態の部分更新（`None` の項目は変えない） |
+| `await update_room(db, channel_id, *, name=None, user_limit=None, locked=None, hidden=None, saved_overwrites=None, control_channel_id=None, control_message_id=None)` | 状態の部分更新（`None` の項目は変えない。`saved_overwrites` はロック前の権限の控え） |
 | `await claim_owner(db, channel_id, new_owner_id, *, expected_owner_id)` | 部屋主を譲る。条件付き UPDATE で、`expected_owner_id` が一致したときだけ成功（同時押しで 1 人だけ勝つ）。相手がすでに別の部屋の部屋主なら `ValueError`（レースに負けた `False` と区別する） |
 | `await clear_guild_rooms(db, guild_id)` | ギルドの部屋の記録をすべて消し、消した部屋を返す（設定の削除に使う） |
 | `render_room_name` / `sanitize_room_name` / `clean_name_template` | 部屋名の生成と検証。`{user}` / `{username}` を差し込み、改行・制御文字・`@everyone` のメンションを落として 100 文字に切る |

@@ -32,6 +32,7 @@ from services.database import Database
 # 部屋名のテンプレートで使える差し込み（`{user}` は表示名、`{username}` はユーザー名）。
 PLACEHOLDER_USER = "{user}"
 PLACEHOLDER_USERNAME = "{username}"
+_PLACEHOLDER_RE = re.compile(r"\{user(?:name)?\}")
 DEFAULT_NAME_TEMPLATE = "{user} の部屋"
 MAX_NAME_TEMPLATE = 100
 # Discord のチャンネル名の上限と、VC の人数制限の上限（0 は無制限）。
@@ -220,13 +221,13 @@ def clean_name_template(value: str | None) -> str:
 
 
 def clean_channel_id(value: Any, *, field_name: str) -> int | None:
-    """チャンネル ID を検証する（未設定は `None`）。"""
-    if value in (None, "", 0):
+    """チャンネル ID を検証する（未設定は `None`。`10.5` や `1_0` は別の数にしない）。"""
+    if value is None or value == "" or (isinstance(value, int) and not isinstance(value, bool) and value == 0):
         return None
-    channel_id = _safe_int(value) if not isinstance(value, str) else _safe_int(value.strip())
-    if channel_id is None or channel_id <= 0:
-        raise ValueError(f"{field_name}のチャンネルを選んでください。")
-    return channel_id
+    try:
+        return _decimal_int(value, field_name=f"{field_name}のチャンネル ID", minimum=1, maximum=(1 << 64) - 1)
+    except ValueError:
+        raise ValueError(f"{field_name}のチャンネルを選んでください。") from None
 
 
 def sanitize_room_name(name: str, *, limit: int = ROOM_NAME_LIMIT) -> str:
@@ -252,11 +253,17 @@ def render_room_name(
     username: str | None = None,
     limit: int = ROOM_NAME_LIMIT,
 ) -> str:
-    """テンプレートから部屋名を作る（`{user}` は表示名、`{username}` はユーザー名）。"""
+    """テンプレートから部屋名を作る（`{user}` は表示名、`{username}` はユーザー名）。
+
+    置換は 1 回の走査で行う（表示名に `{username}` が含まれていても、差し込んだ
+    文字列をもう一度置換しない）。
+    """
     base = template or DEFAULT_NAME_TEMPLATE
-    name = base.replace(PLACEHOLDER_USER, str(user_name or "")).replace(
-        PLACEHOLDER_USERNAME, str(username or user_name or "")
-    )
+    values = {
+        PLACEHOLDER_USER: str(user_name or ""),
+        PLACEHOLDER_USERNAME: str(username or user_name or ""),
+    }
+    name = _PLACEHOLDER_RE.sub(lambda match: values[match.group(0)], base)
     return sanitize_room_name(name, limit=limit)
 
 
@@ -546,6 +553,11 @@ async def add_room(
         await cursor.close()
         if existing is not None:
             raise ValueError("この人はすでに部屋を持っています。")
+        cursor = await conn.execute("SELECT owner_id FROM temp_voice_channels WHERE channel_id = ?", (channel_id,))
+        same_channel = await cursor.fetchone()
+        await cursor.close()
+        if same_channel is not None and int(same_channel["owner_id"]) != owner_id:
+            raise ValueError("このチャンネルはすでに別の人の部屋として登録されています。")
         try:
             await conn.execute(
                 """
@@ -729,27 +741,21 @@ async def update_room(
         return await _read_room_with_conn(conn, channel_id)
 
 
-async def claim_owner(db: Database, channel_id: int, new_owner_id: int, *, expected_owner_id: int | None) -> bool:
+async def claim_owner(db: Database, channel_id: int, new_owner_id: int, *, expected_owner_id: int) -> bool:
     """部屋主を譲る（`expected_owner_id` が一致したときだけ・同時押しで 1 人だけ勝つ）。
 
-    `expected_owner_id=None` は「部屋主が行方不明」の意味で、`owner_id` が
-    そのままのときだけ譲る（誰かが先に譲っていれば何もしない）。
+    呼び出し側は、部屋を読み直したときの部屋主を `expected_owner_id` に渡す
+    （同時に押しても 1 人だけが勝ち、先に譲ったあとの押下は `False` になる）。
+    相手がすでに別の部屋の部屋主なら `ValueError`（レースに負けた `False` と区別する）。
     """
-    channel_id, new_owner_id = int(channel_id), int(new_owner_id)
-    if expected_owner_id is not None and int(expected_owner_id) == new_owner_id:
+    channel_id, new_owner_id, expected_owner_id = int(channel_id), int(new_owner_id), int(expected_owner_id)
+    if expected_owner_id == new_owner_id:
         return False
     now = _iso(_now())
     try:
-        if expected_owner_id is None:
-            # 「いまの部屋主は誰でもよい（行方不明）」— ただし自分自身へは譲らない。
-            rows = await db.write(
-                "UPDATE temp_voice_channels SET owner_id = ?, updated_at = ? WHERE channel_id = ? AND owner_id <> ?",
-                (new_owner_id, now, channel_id, new_owner_id),
-            )
-            return bool(rows)
         rows = await db.write(
             "UPDATE temp_voice_channels SET owner_id = ?, updated_at = ? WHERE channel_id = ? AND owner_id = ?",
-            (new_owner_id, now, channel_id, int(expected_owner_id)),
+            (new_owner_id, now, channel_id, expected_owner_id),
         )
         return bool(rows)
     except sqlite3.IntegrityError:
