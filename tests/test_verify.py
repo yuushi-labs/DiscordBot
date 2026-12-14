@@ -801,6 +801,22 @@ def test_verify_page_renders_and_explains_the_simple_gate(seeded, snapshot):  # 
         assert ">@Botより上<" not in response.text
 
 
+def test_verify_page_renders_without_the_bot(seeded):  # noqa: F811
+    """Bot 未接続でも画面は開ける（候補が無い・保存は fail-closed で拒否される）。"""
+    bot_bridge.set_snapshot({"ready": False, "guilds": [], "latency_ms": None})
+    try:
+        with TestClient(_app(seeded)) as client:
+            me = login(client)
+            response = client.get(f"/guilds/{GUILD}/verify")
+            assert response.status_code == 200
+            assert "Bot がこのサーバーに参加していない" in response.text
+            save = client.post(f"/guilds/{GUILD}/verify", data=_form(me["csrf"]), follow_redirects=False)
+            assert "Bot がこのサーバーに参加していない" in _redirect_error(save)
+            assert asyncio.run(_settings(seeded)).verified_role_id is None
+    finally:
+        bot_bridge.set_snapshot({"ready": False, "guilds": [], "latency_ms": None})
+
+
 def test_verify_page_requires_permission(seeded, snapshot):  # noqa: F811
     with TestClient(_app(seeded)) as client:
         login(client)
