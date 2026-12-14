@@ -58,6 +58,7 @@ from services import tags as tag_service
 from services import tempvoice as tempvoice_service
 from services import tickets as ticket_service
 from services import verify as verify_service
+from services import warn_escalation as warn_service
 from services.database import Database
 from services.moderation import ACTION_LABELS as PUNISHMENT_LABELS
 from web.auth import (
@@ -312,6 +313,14 @@ ANNOUNCE_LABELS = {
     "content": "本文",
     "enabled": "状態",
 }
+WARN_RULE_LABELS = {
+    "threshold": "しきい値",
+    "window_days": "対象期間",
+    "action": "処置",
+    "duration_seconds": "タイムアウトの長さ",
+    "reason": "理由",
+    "enabled": "状態",
+}
 TEMP_VOICE_LABELS = {
     "enabled": "自動ボイスチャンネル",
     "hub_channel_id": "ハブ VC",
@@ -529,6 +538,28 @@ def format_bytes(value: Any) -> str:
             return f"{size:.0f} {unit}" if unit == "B" else f"{size:.1f} {unit}"
         size /= 1024
     return f"{size:.1f} MB"
+
+
+def _duration_split(seconds: Any) -> tuple[int, str]:
+    """タイムアウトの秒数を画面の「数値＋単位」に分ける（割り切れる大きい単位を優先）。"""
+    try:
+        total = int(seconds or 0)
+    except (TypeError, ValueError):
+        total = 0
+    if total <= 0:
+        return 10, "minutes"
+    for unit, factor in (("hours", 3600), ("minutes", 60)):
+        if total % factor == 0:
+            return total // factor, unit
+    return total, "seconds"
+
+
+def _duration_value(seconds: Any) -> int:
+    return _duration_split(seconds)[0]
+
+
+def _duration_unit(seconds: Any) -> str:
+    return _duration_split(seconds)[1]
 
 
 async def _json_body(request: Request) -> dict[str, Any]:
@@ -4652,6 +4683,249 @@ def create_app(
             target_id=announcement_id,
             changes=["テスト送信"],
             audit_event=False,
+        )
+        return RedirectResponse(f"{back}?saved=1", status_code=302)
+
+    # ------------------------------------------------------- 警告ルール（Warn）
+    def warn_rule_form_values(form: Any) -> dict[str, Any]:
+        """画面の入力から処置とタイムアウトの長さを取り出す（`action` が timeout のときだけ使う）。"""
+        action = str(form.get("action") or "").strip().lower()
+        duration = 0
+        if action == warn_service.ACTION_TIMEOUT:
+            duration = warn_service.parse_duration(form.get("duration_value"), form.get("duration_unit"))
+        return {
+            "threshold": form.get("threshold"),
+            "window_days": form.get("window_days"),
+            "action": action,
+            "duration_seconds": duration,
+            "reason": str(form.get("reason") or ""),
+        }
+
+    def warn_rule_error(back: str, error: Exception) -> RedirectResponse:
+        return RedirectResponse(f"{back}?error={quote(str(error))}", status_code=302)
+
+    @app.get("/guilds/{guild_id}/warn", response_class=HTMLResponse)
+    async def warn_rules_page(
+        request: Request, guild_id: int, session: Session = Depends(page_session)
+    ) -> HTMLResponse:
+        """警告の累積オート処置（`/warnrule`）の一覧・追加・編集・ON/OFF・削除。"""
+        guild = await guild_access(session, guild_id)
+        database = db(request)
+        rules = await warn_service.list_rules(database, guild_id)
+        firings = await warn_service.recent_firings(database, guild_id, limit=10)
+        return render(
+            request,
+            "warn.html",
+            session=session,
+            guild=guild,
+            active="warn",
+            can_manage=can_manage_server(guild, session),
+            settings=await guild_settings.get_settings(database, guild_id),
+            rules=[
+                {
+                    "id": rule.id,
+                    "threshold": rule.threshold,
+                    "window_days": rule.window_days,
+                    "window_label": rule.window_label,
+                    "action": rule.action,
+                    "action_label": rule.action_label,
+                    "action_text": rule.action_text,
+                    "duration_seconds": rule.duration_seconds,
+                    "duration_value": _duration_value(rule.duration_seconds),
+                    "duration_unit": _duration_unit(rule.duration_seconds),
+                    "duration_label": rule.duration_label,
+                    "reason": rule.reason,
+                    "enabled": rule.enabled,
+                    "fire_count": rule.fire_count,
+                    "last_fired_at": rule.last_fired_at,
+                    "revision": rule.revision,
+                    "label": rule.label,
+                }
+                for rule in rules
+            ],
+            firings=[
+                {
+                    "id": firing.id,
+                    "rule_id": firing.rule_id,
+                    "user_id": firing.user_id,
+                    "warn_count": firing.warn_count,
+                    "threshold": firing.threshold,
+                    "action_text": firing.action_text,
+                    "status": firing.status,
+                    "status_label": firing.status_label,
+                    "reason": firing.reason,
+                    "created_at": firing.created_at,
+                }
+                for firing in firings
+            ],
+            actions=[{"value": action, "label": warn_service.ACTION_LABELS[action]} for action in warn_service.ACTIONS],
+            duration_units=warn_service.DURATION_UNIT_LABELS,
+            min_threshold=warn_service.MIN_THRESHOLD,
+            max_threshold=warn_service.MAX_THRESHOLD,
+            max_window_days=warn_service.MAX_WINDOW_DAYS,
+            max_rules=warn_service.MAX_RULES_PER_GUILD,
+            min_timeout_seconds=warn_service.MIN_TIMEOUT_SECONDS,
+            saved=request.query_params.get("saved"),
+            error=request.query_params.get("error"),
+        )
+
+    @app.post("/guilds/{guild_id}/warn")
+    async def warn_rule_create(request: Request, guild_id: int, session: Session = Depends(page_session)):
+        """警告ルールを追加する（作成しただけでは OFF。`/warnrule add` と同じ）。"""
+        form = await request.form()
+        check_csrf(request, session, dict(form))
+        guild = await write_guild_access(session, guild_id)
+        back = f"/guilds/{guild_id}/warn"
+        if not can_manage_server(guild, session):
+            return RedirectResponse(f"{back}?error={quote(ADMIN_ONLY_ERROR)}", status_code=302)
+        database = db(request)
+        try:
+            values = warn_rule_form_values(form)
+            rule = await warn_service.create_rule(
+                database,
+                guild_id=guild_id,
+                threshold=values["threshold"],
+                window_days=values["window_days"],
+                action=values["action"],
+                duration_seconds=values["duration_seconds"],
+                reason=values["reason"],
+                enabled=False,
+                created_by=_to_int(session.user_id),
+            )
+        except (ValueError, TypeError) as error:
+            return warn_rule_error(back, error)
+        await record_module_change(
+            database,
+            guild_id,
+            session,
+            action="warn_rule.create",
+            event_type="warn_rule_admin_action",
+            summary=f"警告ルールを追加: {rule.label}",
+            target_id=rule.id,
+            changes=[f"作成: {rule.label}（OFF）"],
+        )
+        return RedirectResponse(f"{back}?saved=1", status_code=302)
+
+    @app.post("/guilds/{guild_id}/warn/{rule_id}")
+    async def warn_rule_save(request: Request, guild_id: int, rule_id: int, session: Session = Depends(page_session)):
+        """警告ルールを保存する（`/warnrule edit` と同じ検証）。"""
+        form = await request.form()
+        check_csrf(request, session, dict(form))
+        guild = await write_guild_access(session, guild_id)
+        back = f"/guilds/{guild_id}/warn"
+        if not can_manage_server(guild, session):
+            return RedirectResponse(f"{back}?error={quote(ADMIN_ONLY_ERROR)}", status_code=302)
+        database = db(request)
+        try:
+            values = warn_rule_form_values(form)
+            rule, changes = await warn_service.update_rule(
+                database,
+                guild_id,
+                rule_id,
+                threshold=values["threshold"],
+                window_days=values["window_days"],
+                action=values["action"],
+                duration_seconds=values["duration_seconds"],
+                reason=values["reason"],
+                updated_by=_to_int(session.user_id),
+                # 画面を開いたときの設定の世代（別の管理者が先に保存していたら上書きしない）。
+                expected_revision=_to_int(form.get("revision")),
+            )
+        except (ValueError, TypeError) as error:
+            return warn_rule_error(back, error)
+        if changes:
+            await record_module_change(
+                database,
+                guild_id,
+                session,
+                action="warn_rule.update",
+                event_type="warn_rule_admin_action",
+                summary=f"警告ルールを変更: #{rule.id}",
+                target_id=rule.id,
+                changes=warn_service.describe_changes(rule, changes),
+            )
+        return RedirectResponse(f"{back}?saved=1", status_code=302)
+
+    @app.post("/guilds/{guild_id}/warn/{rule_id}/toggle")
+    async def warn_rule_toggle(request: Request, guild_id: int, rule_id: int, session: Session = Depends(page_session)):
+        """警告ルールの ON/OFF（`/warnrule toggle` と同じ。画面の状態を送ってもらう）。"""
+        form = await request.form()
+        check_csrf(request, session, dict(form))
+        guild = await write_guild_access(session, guild_id)
+        back = f"/guilds/{guild_id}/warn"
+        if not can_manage_server(guild, session):
+            return RedirectResponse(f"{back}?error={quote(ADMIN_ONLY_ERROR)}", status_code=302)
+        database = db(request)
+        current = await warn_service.get_rule(database, guild_id, rule_id)
+        if current is None:
+            return RedirectResponse(
+                f"{back}?error={quote('ルールが見つかりません（削除された可能性があります）。')}", status_code=302
+            )
+        requested = str(form.get("state") or "").strip().lower()
+        if requested not in {"on", "off"}:
+            return RedirectResponse(
+                f"{back}?error={quote('画面の状態が古い可能性があります。再読み込みしてから、もう一度お試しください。')}",
+                status_code=302,
+            )
+        target = requested == "on"
+        if target == current.enabled:
+            return RedirectResponse(
+                f"{back}?error={quote('すでに ' + ('ON' if current.enabled else 'OFF') + ' です（ほかの操作で変更された可能性があります）。画面を再読み込みしてください。')}",
+                status_code=302,
+            )
+        try:
+            rule, _changes = await warn_service.update_rule(
+                database,
+                guild_id,
+                rule_id,
+                enabled=target,
+                updated_by=_to_int(session.user_id),
+                expected_revision=_to_int(form.get("revision")) or current.revision,
+            )
+        except (ValueError, TypeError) as error:
+            return warn_rule_error(back, error)
+        await record_module_change(
+            database,
+            guild_id,
+            session,
+            action="warn_rule.toggle",
+            event_type="warn_rule_admin_action",
+            summary=f"警告ルールを {'ON' if rule.enabled else 'OFF'}: #{rule.id}",
+            target_id=rule.id,
+            changes=[f"状態: {'ON' if current.enabled else 'OFF'} → {'ON' if rule.enabled else 'OFF'}"],
+        )
+        return RedirectResponse(f"{back}?saved=1", status_code=302)
+
+    @app.post("/guilds/{guild_id}/warn/{rule_id}/delete")
+    async def warn_rule_delete(request: Request, guild_id: int, rule_id: int, session: Session = Depends(page_session)):
+        """警告ルールを削除する（発動の記録は残す）。"""
+        form = await request.form()
+        check_csrf(request, session, dict(form))
+        guild = await write_guild_access(session, guild_id)
+        back = f"/guilds/{guild_id}/warn"
+        if not can_manage_server(guild, session):
+            return RedirectResponse(f"{back}?error={quote(ADMIN_ONLY_ERROR)}", status_code=302)
+        database = db(request)
+        current = await warn_service.get_rule(database, guild_id, rule_id)
+        if current is None:
+            return RedirectResponse(
+                f"{back}?error={quote('ルールが見つかりません（削除された可能性があります）。')}", status_code=302
+            )
+        removed = await warn_service.delete_rule(database, guild_id, rule_id)
+        if not removed:
+            return RedirectResponse(
+                f"{back}?error={quote('削除できませんでした（ほかの操作で削除された可能性があります）。')}",
+                status_code=302,
+            )
+        await record_module_change(
+            database,
+            guild_id,
+            session,
+            action="warn_rule.delete",
+            event_type="warn_rule_admin_action",
+            summary=f"警告ルールを削除: #{current.id}",
+            target_id=rule_id,
+            changes=[f"削除: {current.label}"],
         )
         return RedirectResponse(f"{back}?saved=1", status_code=302)
 

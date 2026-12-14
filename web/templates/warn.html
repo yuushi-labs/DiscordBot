@@ -1,0 +1,174 @@
+{% extends "base.html" %}
+{% block title %}警告ルール{% endblock %}
+{% block content %}
+{% include "_feature_tabs.html" %}
+<section class="hero">
+  <div>
+    <h1>⚠️ 警告ルール（累積オート処置）</h1>
+    <p class="lead">
+      警告がたまったときに、自動でタイムアウト・キック・BAN を行うルールです。しきい値ごとに 1 つの段階を作り、
+      <b>ON</b> にしたものだけが動きます。警告 1 件につき、条件を満たす未発動のルールのうち
+      <b>いちばん高いしきい値</b>を 1 つだけ発動します（同じ段階を同じ人に二度発動しません）。
+    </p>
+  </div>
+  <div class="status-strip">登録 {{ rules|length }} / {{ max_rules }} 件</div>
+</section>
+
+{% if saved == '1' %}<p class="alert alert-ok">警告ルールの設定を保存しました。次の警告から反映されます（Bot の再起動は不要です）。</p>{% endif %}
+{% if error %}<p class="alert alert-error">{{ error }}</p>{% endif %}
+{% if not can_manage %}<p class="alert alert-warn">警告ルールの追加・変更・削除は「サーバー管理」権限（または管理者）だけが行えます（Discord の <code>/warnrule</code> と同じ権限です）。</p>{% endif %}
+{% if settings.dry_run %}<p class="alert alert-warn">このサーバーはお試し監視モード（ドライラン）です。条件を満たしても実際の処置は行わず、記録だけ残します（ドライランを OFF にしたあとの警告から発動します）。</p>{% endif %}
+
+<section class="card">
+  <div class="card-head"><h2>安全のための除外（自動処置を行わない相手）</h2></div>
+  <p class="muted">
+    サーバー所有者・Bot 自身・Bot アカウント・Bot 以上/同位のロールを持つ人・管理者/Mod ロール・
+    除外ロール・「管理者」「サーバー管理」権限を持つ人には、自動処置を行いません。該当した場合は
+    「見送り」として理由を残します。判定できない場合も処置しません（fail-closed）。
+  </p>
+</section>
+
+{% if not rules %}
+<p class="alert alert-info">まだルールがありません。下の「ルールを追加」から、しきい値と処置を登録してください（作成しただけでは OFF です）。</p>
+{% endif %}
+
+{% for rule in rules %}
+<section class="card">
+  <div class="card-head">
+    <h2>#{{ rule.id }} {{ '🟢 ON' if rule.enabled else '⚪ OFF' }} — {{ rule.label }}</h2>
+    <span class="badge">{{ rule.action_label }}</span>
+  </div>
+  <p class="muted">発動 {{ rule.fire_count }} 回{% if rule.last_fired_at %} / 最終 {{ rule.last_fired_at }}{% endif %}</p>
+  <form method="post" action="/guilds/{{ guild.id }}/warn/{{ rule.id }}" class="stack" data-confirm="この内容で警告ルールを保存しますか？" data-dirty-form>
+    <input type="hidden" name="csrf" value="{{ csrf }}" />
+    <input type="hidden" name="revision" value="{{ rule.revision }}" />
+    <div class="form-grid">
+      <label class="field">
+        <span>しきい値（警告回数）</span>
+        <input type="number" name="threshold" min="{{ min_threshold }}" max="{{ max_threshold }}" value="{{ rule.threshold }}" required />
+      </label>
+      <label class="field">
+        <span>対象期間（0 = 全期間）</span>
+        <input type="number" name="window_days" min="0" max="{{ max_window_days }}" value="{{ rule.window_days }}" required />
+        <span class="hint">直近 N 日以内の警告だけを数えます（{{ rule.window_label }}）。</span>
+      </label>
+      <label class="field">
+        <span>処置</span>
+        <select name="action">
+          {% for action in actions %}
+          <option value="{{ action.value }}" {{ 'selected' if rule.action == action.value }}>{{ action.label }}</option>
+          {% endfor %}
+        </select>
+      </label>
+      <label class="field">
+        <span>タイムアウトの長さ（タイムアウトのときだけ）</span>
+        <span class="inline-fields">
+          <input type="number" name="duration_value" min="1" value="{{ rule.duration_value }}" />
+          <select name="duration_unit">
+            {% for unit, label in duration_units.items() %}
+            <option value="{{ unit }}" {{ 'selected' if rule.duration_unit == unit }}>{{ label }}</option>
+            {% endfor %}
+          </select>
+        </span>
+        <span class="hint">19 秒以下は保存できません（最低 1 分）。現在: {{ rule.duration_label or 'なし' }}</span>
+      </label>
+      <label class="field">
+        <span>自動処置の理由（省略すると「警告の累積（N 回）」）</span>
+        <input type="text" name="reason" maxlength="200" value="{{ rule.reason }}" />
+      </label>
+    </div>
+    <div class="actions">
+      <button type="submit" {% if not can_manage %}disabled{% endif %}>保存する</button>
+    </div>
+  </form>
+  <div class="actions">
+    <form method="post" action="/guilds/{{ guild.id }}/warn/{{ rule.id }}/toggle">
+      <input type="hidden" name="csrf" value="{{ csrf }}" />
+      <input type="hidden" name="revision" value="{{ rule.revision }}" />
+      <input type="hidden" name="state" value="{{ 'off' if rule.enabled else 'on' }}" />
+      <button type="submit" class="secondary" {% if not can_manage %}disabled{% endif %}>
+        {{ 'OFF にする' if rule.enabled else 'ON にする' }}
+      </button>
+    </form>
+    <form method="post" action="/guilds/{{ guild.id }}/warn/{{ rule.id }}/delete" data-confirm="#{{ rule.id }} のルールを削除しますか？（発動の記録は残ります。Discord の処置は取り消しません）">
+      <input type="hidden" name="csrf" value="{{ csrf }}" />
+      <button type="submit" class="danger" {% if not can_manage %}disabled{% endif %}>削除する</button>
+    </form>
+  </div>
+</section>
+{% endfor %}
+
+<section class="card">
+  <div class="card-head"><h2>ルールを追加（作成しただけでは OFF）</h2></div>
+  <form method="post" action="/guilds/{{ guild.id }}/warn" class="stack" data-confirm="この内容で警告ルールを追加しますか？（作成しただけでは発動しません）" data-dirty-form>
+    <input type="hidden" name="csrf" value="{{ csrf }}" />
+    <div class="form-grid">
+      <label class="field">
+        <span>しきい値（警告回数）</span>
+        <input type="number" name="threshold" min="{{ min_threshold }}" max="{{ max_threshold }}" value="3" required />
+      </label>
+      <label class="field">
+        <span>対象期間（0 = 全期間）</span>
+        <input type="number" name="window_days" min="0" max="{{ max_window_days }}" value="0" required />
+        <span class="hint">例: 30 にすると直近 30 日以内の警告だけを数えます。</span>
+      </label>
+      <label class="field">
+        <span>処置</span>
+        <select name="action">
+          {% for action in actions %}
+          <option value="{{ action.value }}">{{ action.label }}</option>
+          {% endfor %}
+        </select>
+      </label>
+      <label class="field">
+        <span>タイムアウトの長さ（タイムアウトのときだけ）</span>
+        <span class="inline-fields">
+          <input type="number" name="duration_value" min="1" value="10" />
+          <select name="duration_unit">
+            {% for unit, label in duration_units.items() %}
+            <option value="{{ unit }}" {{ 'selected' if unit == 'minutes' }}>{{ label }}</option>
+            {% endfor %}
+          </select>
+        </span>
+        <span class="hint">最低 1 分・最長 28 日です。</span>
+      </label>
+      <label class="field">
+        <span>自動処置の理由（省略可）</span>
+        <input type="text" name="reason" maxlength="200" />
+      </label>
+    </div>
+    <div class="actions">
+      <button type="submit" {% if not can_manage %}disabled{% endif %}>追加する</button>
+    </div>
+  </form>
+</section>
+
+<section class="card">
+  <div class="card-head"><h2>最近の発動（新しい順）</h2></div>
+  {% if firings %}
+  <table class="table">
+    <thead>
+      <tr><th>日時</th><th>対象</th><th>しきい値</th><th>処置</th><th>結果</th><th>理由</th></tr>
+    </thead>
+    <tbody>
+      {% for firing in firings %}
+      <tr>
+        <td>{{ firing.created_at }}</td>
+        <td><code>{{ firing.user_id }}</code></td>
+        <td>{{ firing.warn_count }} 回（ルール #{{ firing.rule_id }}: {{ firing.threshold }} 回）</td>
+        <td>{{ firing.action_text }}</td>
+        <td>{{ firing.status_label }}</td>
+        <td>{{ firing.reason or '—' }}</td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+  {% else %}
+  <p class="muted">まだ発動していません。</p>
+  {% endif %}
+  <p class="muted">
+    同じルールは同じ人に一度だけ発動します。実行に失敗した段階（失敗）は、次の警告でもう一度だけ試します。
+    見送り（除外・ドライラン）の段階は、そのまま記録として残ります。
+  </p>
+</section>
+{% endblock %}

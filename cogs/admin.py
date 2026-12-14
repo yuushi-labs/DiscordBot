@@ -23,12 +23,14 @@ from cogs.ui import (
     member_has_permission,
     member_outranks,
     moderator_only,
+    personal_reply,
     private_log_channel_problem,
     store_reason,
     success_embed,
     warning_embed,
 )
-from services import ai_moderation, moderation, tuning, view_state
+from services import ai_moderation, guild_settings, moderation, tuning, view_state, warn_escalation
+from services import logging as audit_service
 from services.guild_settings import get_settings, update_settings
 from services.view_state import ViewState
 
@@ -173,6 +175,59 @@ async def _record_punishment(
     except Exception:
         logger.exception("処罰履歴の記録に失敗しました guild=%s action=%s", guild_id, action)
         return False
+
+
+# 警告の累積オート処置（`/warnrule`）で使う、処置ごとの Bot 権限。
+ESCALATION_PERMISSIONS: dict[str, tuple[str, str]] = {
+    moderation.ACTION_TIMEOUT: ("moderate_members", "メンバーをタイムアウト"),
+    moderation.ACTION_KICK: ("kick_members", "メンバーをキック"),
+    moderation.ACTION_BAN: ("ban_members", "メンバーをBAN"),
+}
+
+
+def escalation_target_problem(
+    guild: discord.Guild,
+    member: discord.Member,
+    settings: guild_settings.GuildSettings,
+) -> str | None:
+    """自動処置をしてはいけない相手か（できれば理由を返す。fail-closed）。
+
+    サーバー所有者・Bot 自身・Bot アカウント・Bot 以上/同位のロール・
+    管理者/Mod ロール・除外ロール・管理者権限を持つ人は対象にしない。
+    判断に迷う場合（Bot のメンバー情報が無い等）も処置しない。
+    """
+    me = guild.me
+    if member.id == guild.owner_id:
+        return "サーバー所有者は自動処置の対象外です。"
+    if me is None:
+        return "Bot のメンバー情報を取得できないため、自動処置を行いません。"
+    if member.id == me.id:
+        return "Bot 自身は自動処置の対象外です。"
+    if member.bot:
+        return "Bot アカウントは自動処置の対象外です。"
+    if member.top_role >= me.top_role:
+        return "対象のロールが Bot 以上に高いため、自動処置を行いません。"
+    if member.guild_permissions.administrator:
+        return "管理者権限を持つメンバーは自動処置の対象外です。"
+    if member.guild_permissions.manage_guild:
+        return "「サーバー管理」権限を持つメンバーは自動処置の対象外です。"
+    role_ids = {role.id for role in member.roles}
+    if role_ids & settings.admin_role_set:
+        return "管理者/Mod ロールを持つメンバーは自動処置の対象外です。"
+    if role_ids & settings.exempt_role_set:
+        return "除外ロールを持つメンバーは自動処置の対象外です。"
+    return None
+
+
+def escalation_bot_permission_problem(guild: discord.Guild, action: str) -> str | None:
+    """Bot にその処置を行う権限があるか（できれば理由を返す）。"""
+    permission, label = ESCALATION_PERMISSIONS.get(action, ("", "この処置"))
+    me = guild.me
+    if me is None:
+        return "Bot のメンバー情報を取得できないため、自動処置を行いません。"
+    if not permission or not getattr(me.guild_permissions, permission, False):
+        return f"Bot に「{label}」の権限がないため、自動処置を行いません。"
+    return None
 
 
 class ReasonModal(discord.ui.Modal, title="理由を入力"):
@@ -787,6 +842,180 @@ class Admin(commands.Cog):
     ) -> None:
         await _log_punishment(self.bot, guild, action, user_id, moderator_id, reason)
 
+    # -- 警告の累積オート処置 -------------------------------------------
+    async def _apply_warn_escalation(self, guild: discord.Guild, member: discord.Member) -> str | None:
+        """警告の記録後に累積ルールを **1 つだけ** 発動する。
+
+        警告の記録そのものは壊さない（確認・処置のどこで失敗しても `None` を返し、
+        警告は残る）。戻り値は応答 Embed に添える 1 行。
+        """
+        try:
+            settings = await get_settings(self.bot.db, guild.id)
+            escalation = await warn_escalation.plan(self.bot.db, guild.id, member.id)
+        except Exception:
+            logger.exception("警告の累積ルールを確認できませんでした guild=%s", guild.id)
+            return None
+        if escalation is None:
+            return None
+        rule = escalation.rule
+        if settings.dry_run:
+            # 予行演習: 本物の処置はせず、発動の権利も確保しない（ドライランを外した後の
+            # 次の警告で発動させる）。
+            await self._audit_escalation(
+                guild.id,
+                member,
+                escalation=escalation,
+                status="dry_run",
+                reason="ギルドがドライラン中のため、実際の処置は行いません。",
+            )
+            return f"ドライラン中のため自動処置は行いません（予定: {rule.label}）"
+        try:
+            firing_id = await warn_escalation.claim(self.bot.db, escalation, user_id=member.id)
+        except Exception:
+            logger.exception("警告の自動処置を確保できませんでした guild=%s user=%s", guild.id, member.id)
+            return None
+        if firing_id is None:
+            # 同じ段階はすでに発動済み（同時の警告で先に確保された場合も含む）。
+            return None
+        reason_text = rule.reason or f"警告の累積（{escalation.warn_count} 回）"
+        problem = escalation_target_problem(guild, member, settings)
+        bot_problem = None if problem else escalation_bot_permission_problem(guild, rule.action)
+        skip_reason = problem or bot_problem
+        if skip_reason:
+            # 対象側の理由（所有者・管理者など）は「見送り」として記録し、その段階はやり直さない。
+            # Bot 側の理由（権限不足）は「失敗」として記録し、次の警告でもう一度だけ試す。
+            status = warn_escalation.STATUS_FAILED if bot_problem else warn_escalation.STATUS_SKIPPED
+            await warn_escalation.finish(
+                self.bot.db,
+                firing_id,
+                status=status,
+                reason=skip_reason,
+                rule_id=rule.id,
+            )
+            await self._audit_escalation(guild.id, member, escalation=escalation, status=status, reason=skip_reason)
+            if bot_problem:
+                return f"自動処置に失敗しました: {skip_reason}（予定: {rule.label}）"
+            return f"自動処置は見送りました: {skip_reason}（予定: {rule.label}）"
+        failure = await self._run_escalation_action(guild, member, rule=rule, reason_text=reason_text)
+        if failure:
+            await warn_escalation.finish(
+                self.bot.db,
+                firing_id,
+                status=warn_escalation.STATUS_FAILED,
+                reason=failure,
+                rule_id=rule.id,
+            )
+            await self._audit_escalation(guild.id, member, escalation=escalation, status="failed", reason=failure)
+            return f"自動処置に失敗しました: {failure}（予定: {rule.label}）"
+        await warn_escalation.finish(
+            self.bot.db,
+            firing_id,
+            status=warn_escalation.STATUS_APPLIED,
+            reason=reason_text,
+            rule_id=rule.id,
+        )
+        # 処置を履歴に残す（`/history`・BAN の前提確認にも使う）。実行者はいない（自動）。
+        await _record_punishment(
+            self.bot,
+            guild_id=guild.id,
+            user_id=member.id,
+            moderator_id=None,
+            action=rule.action,
+            reason=reason_text,
+            expires_at=moderation.expiry_after(rule.duration_seconds)
+            if rule.action == moderation.ACTION_TIMEOUT
+            else None,
+        )
+        await self._log_punishment(
+            guild, rule.action, member.id, guild.me.id if guild.me else 0, f"警告の累積による自動処置: {reason_text}"
+        )
+        await self._notify_escalation_target(guild, member, rule=rule, escalation=escalation, reason_text=reason_text)
+        await self._audit_escalation(
+            guild.id,
+            member,
+            escalation=escalation,
+            status="applied",
+            reason=reason_text,
+        )
+        return f"自動処置を実行しました: 警告 {escalation.warn_count} 回 → {rule.action_text}"
+
+    async def _run_escalation_action(
+        self,
+        guild: discord.Guild,
+        member: discord.Member,
+        *,
+        rule: warn_escalation.WarnRule,
+        reason_text: str,
+    ) -> str | None:
+        """実際の処置を 1 つ行う（失敗した理由を返す）。"""
+        try:
+            if rule.action == moderation.ACTION_TIMEOUT:
+                await member.timeout(timedelta(seconds=rule.duration_seconds), reason=reason_text)
+            elif rule.action == moderation.ACTION_KICK:
+                await member.kick(reason=reason_text)
+            else:
+                await guild.ban(member, reason=reason_text, delete_message_days=0)
+        except discord.Forbidden:
+            return "Bot の権限が足りないため、Discord が処置を受け付けませんでした。"
+        except discord.HTTPException:
+            logger.exception("警告の自動処置に失敗しました guild=%s user=%s", guild.id, member.id)
+            return "Discord への処置に失敗しました。"
+        return None
+
+    async def _notify_escalation_target(
+        self,
+        guild: discord.Guild,
+        member: discord.Member,
+        *,
+        rule: warn_escalation.WarnRule,
+        escalation: warn_escalation.Escalation,
+        reason_text: str,
+    ) -> None:
+        """自動処置の内容を本人へ DM で伝える（DM を拒否されても処置はそのまま）。"""
+        with contextlib.suppress(discord.HTTPException):
+            await member.send(
+                embed=warning_embed(
+                    f"{rule.action_label}を受けました",
+                    f"サーバー: {guild.name}\n"
+                    f"理由: 警告が {escalation.warn_count} 回に達したための自動処置です\n"
+                    f"詳細: {display_reason(reason_text)}",
+                )
+            )
+
+    async def _audit_escalation(
+        self,
+        guild_id: int,
+        member: discord.Member,
+        *,
+        escalation: warn_escalation.Escalation,
+        status: str,
+        reason: str,
+    ) -> None:
+        """詳細監査ログが ON のギルドだけ記録する（記録の失敗で処置結果を変えない）。"""
+        try:
+            config = await audit_service.get_config(self.bot.db, guild_id)
+            if not config.enabled:
+                return
+            await audit_service.record_event(
+                self.bot.db,
+                config,
+                audit_service.LogEvent(
+                    event_type="warn_escalation",
+                    actor_id=None,
+                    actor_name="警告の自動処置",
+                    target_id=member.id,
+                    target_name=str(member),
+                    detail={
+                        "summary": f"警告の自動処置（{warn_escalation.STATUS_LABELS.get(status, status)}）: "
+                        f"{escalation.rule.label}",
+                        "notice": f"対象の警告 {escalation.warn_count} 回 / {escalation.rule.window_label}"
+                        + (f" / 理由: {reason}" if reason else ""),
+                    },
+                ),
+            )
+        except Exception:
+            logger.exception("警告の自動処置を監査ログに記録できませんでした guild=%s", guild_id)
+
     # -- AI モデレーション ---------------------------------------------------
     @commands.hybrid_command(
         name="ai",
@@ -908,13 +1137,22 @@ class Admin(commands.Cog):
             )
         except discord.HTTPException:
             notified = False
-        await ctx.send(
-            embed=warning_embed(
-                "警告を記録しました",
-                f"対象: {member.mention}\n理由: {display_reason(reason_text)}\n"
-                f"本人への DM: {'送信済み' if notified else '送信できませんでした'}",
-            )
-        )
+        # 累積ルールに達していれば、この警告のあと 1 つだけ自動処置する。
+        # 処置の失敗・見送りはこの 1 行にまとめ、警告の記録（すでに確定）は変えない。
+        # 想定外の例外でも警告の応答を壊さない（中の処理もそれぞれ失敗を握りつぶす）。
+        try:
+            escalation_line = await self._apply_warn_escalation(ctx.guild, member)
+        except Exception:
+            logger.exception("警告の自動処置を実行できませんでした guild=%s", ctx.guild.id)
+            escalation_line = None
+        lines = [
+            f"対象: {member.mention}",
+            f"理由: {display_reason(reason_text)}",
+            f"本人への DM: {'送信済み' if notified else '送信できませんでした'}",
+        ]
+        if escalation_line:
+            lines.append(escalation_line)
+        await ctx.send(embed=warning_embed("警告を記録しました", "\n".join(lines)))
         await self._log_punishment(ctx.guild, moderation.ACTION_WARN, member.id, ctx.author.id, reason_text)
 
     @commands.hybrid_command(name="timeout", description="メンバーにタイムアウト（ミュート）を付与します。")
@@ -1230,6 +1468,237 @@ class Admin(commands.Cog):
         ]
         embed = info_embed("処罰履歴", f"対象: {member.mention}\n\n" + "\n".join(lines))
         await ctx.reply(embed=embed, mention_author=False)
+
+    # -- 警告の累積ルール（`/warnrule`）---------------------------------
+    @commands.hybrid_group(
+        name="warnrule",
+        description="警告の累積オート処置（何回でタイムアウト・キック・BAN にするか）を管理します。",
+        invoke_without_command=True,
+    )
+    @commands.guild_only()
+    @moderator_only()
+    async def warnrule(self, ctx: commands.Context) -> None:
+        """ルールの概要を表示する（引数なしで実行したとき）。"""
+        await self._show_warn_rules(ctx)
+
+    async def _show_warn_rules(self, ctx: commands.Context) -> None:
+        assert ctx.guild is not None
+        rules = await warn_escalation.list_rules(self.bot.db, ctx.guild.id)
+        settings = await get_settings(self.bot.db, ctx.guild.id)
+        embed = info_embed(
+            "⚠️ 警告の累積オート処置",
+            "警告がたまると、しきい値ごとに 1 回だけ自動でタイムアウト・キック・BAN を行います。\n"
+            "`/warnrule add しきい値 action:timeout duration:10分 window:全期間` で追加し、"
+            "`/warnrule toggle 番号 on` で有効にします（作成しただけでは OFF）。",
+        )
+        if settings.dry_run:
+            field(
+                embed,
+                "お試し監視モード（ドライラン）",
+                "このサーバーはドライランが ON のため、条件を満たしても実際の処置は行いません"
+                "（記録だけ残します）。`/setup` でドライランを OFF にすると発動します。",
+                inline=False,
+            )
+        if not rules:
+            field(
+                embed,
+                "ルール",
+                "まだありません（OFF のままなので、警告を記録しても自動処置は行いません）。",
+                inline=False,
+            )
+        for rule in rules:
+            field(
+                embed,
+                f"#{rule.id} {'ON' if rule.enabled else 'OFF'} — {rule.label}",
+                f"発動: {rule.fire_count} 回"
+                + (
+                    f" / 最終: {discord.utils.format_dt(datetime.fromisoformat(rule.last_fired_at), 'f')}"
+                    if rule.last_fired_at
+                    else ""
+                )
+                + (f" / 理由: {display_reason(rule.reason)}" if rule.reason else ""),
+                inline=False,
+            )
+        recent = await warn_escalation.recent_firings(self.bot.db, ctx.guild.id, limit=5)
+        if recent:
+            field(
+                embed,
+                "最近の発動",
+                "\n".join(
+                    f"• {discord.utils.format_dt(datetime.fromisoformat(item.created_at), 'R')} "
+                    f"<@{item.user_id}> {item.action_text} — {item.status_label}"
+                    for item in recent
+                ),
+                inline=False,
+            )
+        await personal_reply(ctx, embed=embed)
+
+    @warnrule.command(name="list", description="登録済みの警告ルールを一覧表示します。")
+    @commands.guild_only()
+    @moderator_only()
+    async def warnrule_list(self, ctx: commands.Context) -> None:
+        await self._show_warn_rules(ctx)
+
+    @warnrule.command(name="add", description="警告ルールを追加します（作成しただけでは OFF）。")
+    @app_commands.describe(
+        threshold="何回目の警告で発動するか（1〜50）",
+        action="処置（timeout / kick / ban）",
+        duration="タイムアウトの長さ（timeout のとき必須。例: 10分 / 1時間 / 30秒）",
+        window="警告を数える期間（例: 全期間 / 7日 / 30日。省略すると全期間）",
+        reason="自動処置の理由（省略すると「警告の累積（N 回）」）",
+    )
+    @commands.guild_only()
+    @commands.has_guild_permissions(manage_guild=True)
+    async def warnrule_add(
+        self,
+        ctx: commands.Context,
+        threshold: int,
+        action: str,
+        duration: str = "",
+        window: str = "全期間",
+        reason: str = "",
+    ) -> None:
+        assert ctx.guild is not None
+        try:
+            seconds = warn_escalation.parse_duration_text(duration) if str(duration or "").strip() else 0
+            rule = await warn_escalation.create_rule(
+                self.bot.db,
+                guild_id=ctx.guild.id,
+                threshold=threshold,
+                window_days=warn_escalation.parse_window_text(window),
+                action=action,
+                duration_seconds=seconds,
+                reason=reason,
+                enabled=False,
+                created_by=ctx.author.id,
+            )
+        except ValueError as error:
+            await ctx.reply(embed=error_embed("追加できません", str(error)), mention_author=False)
+            return
+        await ctx.reply(
+            embed=success_embed(
+                "警告ルールを追加しました（OFF）",
+                f"#{rule.id} {rule.label}\n`/warnrule toggle 番号:{rule.id} state:on` で有効にすると発動します。",
+            ),
+            mention_author=False,
+        )
+
+    @warnrule.command(name="edit", description="警告ルールを変更します（指定した項目だけ）。")
+    @app_commands.describe(
+        rule_id="変更するルールの番号（`/warnrule list` で確認できます）",
+        threshold="新しいしきい値（省略すると変更しません）",
+        action="新しい処置（timeout / kick / ban）",
+        duration="タイムアウトの長さ（例: 10分 / 1時間）",
+        window="警告を数える期間（例: 全期間 / 7日）",
+        reason="自動処置の理由",
+    )
+    @commands.guild_only()
+    @commands.has_guild_permissions(manage_guild=True)
+    async def warnrule_edit(
+        self,
+        ctx: commands.Context,
+        rule_id: int,
+        threshold: int | None = None,
+        action: str | None = None,
+        duration: str | None = None,
+        window: str | None = None,
+        reason: str | None = None,
+    ) -> None:
+        assert ctx.guild is not None
+        try:
+            rule, changes = await warn_escalation.update_rule(
+                self.bot.db,
+                ctx.guild.id,
+                rule_id,
+                threshold=threshold,
+                action=action,
+                duration_seconds=warn_escalation.parse_duration_text(duration) if duration else None,
+                window_days=warn_escalation.parse_window_text(window) if window is not None else None,
+                reason=reason,
+                updated_by=ctx.author.id,
+            )
+        except ValueError as error:
+            await ctx.reply(embed=error_embed("変更できません", str(error)), mention_author=False)
+            return
+        if not changes:
+            await ctx.reply(
+                embed=info_embed("変更はありません", "指定した内容はすでに同じです。"), mention_author=False
+            )
+            return
+        await ctx.reply(
+            embed=success_embed("警告ルールを変更しました", f"#{rule.id} {rule.label}"), mention_author=False
+        )
+
+    @warnrule.command(name="toggle", description="警告ルールの ON/OFF を切り替えます。")
+    @app_commands.describe(
+        rule_id="対象のルールの番号（`/warnrule list` で確認できます）",
+        state="on / off（省略すると今の逆）",
+    )
+    @commands.guild_only()
+    @commands.has_guild_permissions(manage_guild=True)
+    async def warnrule_toggle(self, ctx: commands.Context, rule_id: int, state: str | None = None) -> None:
+        assert ctx.guild is not None
+        requested = (state or "").strip().lower()
+        if requested not in {"", "on", "off"}:
+            await ctx.reply(
+                embed=error_embed("使い方", "`state` は `on` か `off` で指定してください。"), mention_author=False
+            )
+            return
+        current = await warn_escalation.get_rule(self.bot.db, ctx.guild.id, rule_id)
+        if current is None:
+            await ctx.reply(
+                embed=error_embed(
+                    "ルールがありません", f"#{rule_id} のルールは見つかりません（削除された可能性があります）。"
+                ),
+                mention_author=False,
+            )
+            return
+        target = (not current.enabled) if requested == "" else requested == "on"
+        if target == current.enabled:
+            await ctx.reply(
+                embed=info_embed(
+                    "変更はありません", f"#{current.id} はすでに {'ON' if current.enabled else 'OFF'} です。"
+                ),
+                mention_author=False,
+            )
+            return
+        try:
+            rule, _changes = await warn_escalation.update_rule(
+                self.bot.db, ctx.guild.id, rule_id, enabled=target, updated_by=ctx.author.id
+            )
+        except ValueError as error:
+            await ctx.reply(embed=error_embed("変更できません", str(error)), mention_author=False)
+            return
+        await ctx.reply(
+            embed=success_embed(
+                "警告ルールを変更しました",
+                f"#{rule.id} {rule.label}\n状態: {'ON' if current.enabled else 'OFF'} → {'ON' if rule.enabled else 'OFF'}",
+            ),
+            mention_author=False,
+        )
+
+    @warnrule.command(name="remove", description="警告ルールを削除します（発動の記録は残します）。")
+    @app_commands.describe(rule_id="削除するルールの番号（`/warnrule list` で確認できます）")
+    @commands.guild_only()
+    @commands.has_guild_permissions(manage_guild=True)
+    async def warnrule_remove(self, ctx: commands.Context, rule_id: int) -> None:
+        assert ctx.guild is not None
+        current = await warn_escalation.get_rule(self.bot.db, ctx.guild.id, rule_id)
+        if current is None:
+            await ctx.reply(
+                embed=error_embed("ルールがありません", f"#{rule_id} のルールは見つかりません。"), mention_author=False
+            )
+            return
+        removed = await warn_escalation.delete_rule(self.bot.db, ctx.guild.id, rule_id)
+        if not removed:
+            await ctx.reply(
+                embed=error_embed("削除できませんでした", "ほかの操作で削除された可能性があります。"),
+                mention_author=False,
+            )
+            return
+        await ctx.reply(
+            embed=success_embed("警告ルールを削除しました", f"#{current.id} {current.label}"), mention_author=False
+        )
 
     # -- 監査ログ -----------------------------------------------------------
     @commands.Cog.listener()
