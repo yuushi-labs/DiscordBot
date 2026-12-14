@@ -603,12 +603,11 @@ class Verify(commands.Cog):
         if problems:
             field(embed, "⚠️ 対応が必要", _clip("\n".join(f"• {problem}" for problem in problems), 1000), inline=False)
         if verified is not None:
-            # 未認証の隔離などで認証済みロールが非公開チャンネルを見られる場合、対象を注意表示する。
-            # `/verify status` は権限不問のため、チャンネル名は実行者が見られるものだけ出す。
+            # 未認証の隔離などで認証済みロールが非公開チャンネルを見られる場合に注意表示する。
+            # 実行チャンネルは公開のことがあるため、名前は出さず件数だけを表示する
+            # （詳細は Web の認証パネル画面で確認する）。
             grants = private_channel_grants(guild, verified)
             if grants:
-                # 実行チャンネルは公開のことがあるため、名前は出さず件数だけを知らせる
-                # （詳細は Web の画面で確認する）。
                 field(
                     embed,
                     "ℹ️ 非公開チャンネル",
@@ -631,8 +630,8 @@ class Verify(commands.Cog):
         （`posted_channel_id` / `message_id`）を使って更新・移動する。取得に失敗した
         （権限・一時的なエラー）ときは「消えた」と決めつけず、登録を残して理由を返す。
 
-        `actor` を渡すと、その人がチャンネルを見られるかを確認する（`/verify` の実行）。
-        Web からは `actor=None`（Web 側で管理者だけに許している）。
+        `actor` を渡すと、その人がチャンネルを見られるかを確認する。コマンドは実行した
+        メンバーを、Web は `web_actor()` で取り直した実行者を渡す（Bot 側でも再確認する）。
         """
         if actor is not None and (problem := channel_access_problem(channel, actor)):
             return problem

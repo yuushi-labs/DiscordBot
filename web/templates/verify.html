@@ -100,7 +100,7 @@
         <span>未認証ロール（任意・認証時に外す）</span>
         <select name="unverified_role_id">
           <option value="" {{ 'selected' if not current_unverified_id }}>変更しない（指定なし）</option>
-          <option value="none" {{ 'selected' if current_unverified_id and not unverified_in_candidates }}>未認証ロールを使わない（解除）</option>
+          <option value="none">未認証ロールを使わない（解除）</option>
           {% for role in removable_roles %}
           {% if not role.is_default and role.id|string != quarantine_role_id|string %}
           <option value="{{ role.id }}" {{ 'selected' if current_unverified_id|string == role.id|string }}>@{{ role.name }}</option>
