@@ -756,3 +756,20 @@ async def test_update_normalizes_the_action_before_comparing(db: Database) -> No
         await warn_escalation.update_rule(db, GUILD, rule.id, action="kick", duration_seconds=600)
     switched, changes = await warn_escalation.update_rule(db, GUILD, rule.id, action="kick")
     assert switched.duration_seconds == 0 and "duration_seconds" in changes
+
+
+async def test_a_member_who_left_is_skipped_even_if_cached(bot, db: Database) -> None:
+    """REST が「いない」と答えたら、キャッシュに残っていても処置しない。"""
+    cog = bot.get_cog("Admin")
+    await guild_settings.update_settings(db, GUILD, dry_run=False)
+    guild = _guild()
+    member = _member()
+    guild.get_member = MagicMock(return_value=member)
+    guild.fetch_member = AsyncMock(side_effect=discord.NotFound(MagicMock(status=404), "unknown member"))
+    await warn_escalation.create_rule(db, guild_id=GUILD, threshold=1, action="kick", enabled=True)
+    ctx = _ctx(bot, guild, _member(member_id=9, position=40, permissions=discord.Permissions(manage_guild=True)))
+    await cog.warn.callback(cog, ctx, member, "荒らし")
+    member.kick.assert_not_awaited()
+    firings = await warn_escalation.recent_firings(db, GUILD)
+    assert [firing.status for firing in firings] == ["skipped"]
+    assert "退出" in firings[0].reason

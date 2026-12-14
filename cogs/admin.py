@@ -1020,7 +1020,7 @@ class Admin(commands.Cog):
         *,
         status: str,
         reason: str,
-    ) -> None:
+    ) -> bool:
         """発動の結果を残して監査に書く（何度呼ばれても `claimed` の行だけが変わる）。
 
         戻り値は結果を保存できたか（保存に失敗しても監査と通知は続ける）。
@@ -1047,9 +1047,7 @@ class Admin(commands.Cog):
         try:
             return await guild.fetch_member(user_id), "", False
         except discord.NotFound:
-            member = guild.get_member(user_id)
-            if member is not None:
-                return member, "", False
+            # REST が「いない」と答えたら確定（古いキャッシュに残っていても処置しない）。
             return None, "対象がサーバーから退出しているため、自動処置を行いません。", False
         except discord.HTTPException:
             logger.warning("処置の直前にメンバーを取得できませんでした guild=%s user=%s", guild.id, user_id)
