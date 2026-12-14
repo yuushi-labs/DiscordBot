@@ -439,9 +439,7 @@ class FakeGuild:
             id=999,
             top_role=SimpleNamespace(position=50, name="Moriq"),
             guild_permissions=bot_permissions
-            or discord.Permissions(
-                manage_channels=True, manage_roles=True, move_members=True, send_messages=True
-            ),
+            or discord.Permissions(manage_channels=True, manage_roles=True, move_members=True, send_messages=True),
         )
 
     def add_channel(self, channel) -> None:
