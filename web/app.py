@@ -2393,6 +2393,7 @@ def create_app(
         target_id: int | None = None,
         audit_event: bool = True,
         audit_changes: list[str] | None = None,
+        dashboard_log: bool = True,
     ) -> None:
         """設定変更を Web の監査ログと詳細監査ログ（コマンドと同じ event_type）の両方に残す。
 
@@ -2402,18 +2403,19 @@ def create_app(
         detail: dict[str, Any] = {**audit_context(session), "changes": changes}
         if summary:
             detail["summary"] = summary
-        try:
-            await dashboard.record(
-                database,
-                guild_id=guild_id,
-                actor=session.name,
-                action=action,
-                detail=detail,
-                actor_id=session.user_id,
-                dev=session.dev,
-            )
-        except Exception:  # noqa: BLE001 - 監査記録の失敗で保存を失敗にしない
-            logger.exception("Web の監査ログを記録できませんでした action=%s guild=%s", action, guild_id)
+        if dashboard_log:
+            try:
+                await dashboard.record(
+                    database,
+                    guild_id=guild_id,
+                    actor=session.name,
+                    action=action,
+                    detail=detail,
+                    actor_id=session.user_id,
+                    dev=session.dev,
+                )
+            except Exception:  # noqa: BLE001 - 監査記録の失敗で保存を失敗にしない
+                logger.exception("Web の監査ログを記録できませんでした action=%s guild=%s", action, guild_id)
         if not audit_event or audit_changes == []:
             return
         try:
@@ -3814,22 +3816,34 @@ def create_app(
             return RedirectResponse(f"{back}?error={quote(str(error))}", status_code=302)
         if hub_channel_id is None:
             return RedirectResponse(f"{back}?error={quote('ハブ VC を選んでください。')}", status_code=302)
-        try:
-            hub_entry = require_voice_channel(guild_id, hub_channel_id, label="ハブ VC")
-            if category_id is not None:
-                require_category_channel(guild_id, category_id, label="部屋のカテゴリ")
-            if panel_channel_id is not None:
-                require_text_channel(guild_id, panel_channel_id, label="コントロールパネルの投稿先")
-        except ValueError as error:
-            return RedirectResponse(f"{back}?error={quote(str(error))}", status_code=302)
+        want_enabled = role_validation.flag_enabled(form.get("enabled"))
+        hub_unchanged = current.hub_channel_id is not None and int(current.hub_channel_id) == int(hub_channel_id)
+        hub_entry: dict[str, Any] | None = None
+        if want_enabled or not hub_unchanged:
+            # 新しく指定する・ON にするときは、ハブが実在するかを確かめる。
+            try:
+                hub_entry = require_voice_channel(guild_id, hub_channel_id, label="ハブ VC")
+            except ValueError as error:
+                return RedirectResponse(f"{back}?error={quote(str(error))}", status_code=302)
+        if category_id is not None or panel_channel_id is not None:
+            # 保存済みのハブを消したあとでも「OFF にする」だけで保存できるように、
+            # カテゴリ・投稿先を変えるときだけ実在を確かめる。
+            try:
+                if category_id is not None and str(current.category_id or "") != str(category_id):
+                    require_category_channel(guild_id, category_id, label="部屋のカテゴリ")
+                if panel_channel_id is not None and str(current.panel_channel_id or "") != str(panel_channel_id):
+                    require_text_channel(guild_id, panel_channel_id, label="コントロールパネルの投稿先")
+            except ValueError as error:
+                return RedirectResponse(f"{back}?error={quote(str(error))}", status_code=302)
         # 自動で作った部屋はハブにできない（片付けたときにハブごと消えるため）。
         if await tempvoice_service.get_room(database, hub_channel_id) is not None:
             return RedirectResponse(
                 f"{back}?error={quote('自動で作られた部屋はハブ VC に指定できません。別のボイスチャンネルを選んでください。')}",
                 status_code=302,
             )
-        # 投稿先が空なら、ハブのカテゴリに投稿できるテキストチャンネルがあるか確かめる。
-        if panel_channel_id is None:
+        # 投稿先が空なら、ハブのカテゴリに投稿できるテキストチャンネルがあるか確かめる
+        # （ハブを確認できない＝停止だけの保存のときは、そのまま保存する）。
+        if panel_channel_id is None and hub_entry is not None:
             category_of_hub = hub_entry.get("category_id")
             fallback = any(
                 str(channel.get("category_id")) == str(category_of_hub)
@@ -3844,8 +3858,38 @@ def create_app(
         enabled = role_validation.flag_enabled(form.get("enabled"))
         delete_when_empty = role_validation.flag_enabled(form.get("delete_when_empty"))
         cleanup_on_startup = role_validation.flag_enabled(form.get("cleanup_on_startup"))
+        channel_map = _snapshot_channel_map(bot_bridge.find_guild(guild_id))
+
+        def channel_label(channel_id: Any) -> str:
+            entry = channel_map.get(int(channel_id)) if channel_id else None
+            return f"#{entry.get('name')}" if entry else (f"`{channel_id}`" if channel_id else "未設定")
+
+        # 変更点は保存の前に求める（監査ログを設定と同じトランザクションで書くため）。
+        changes = _change_lines(
+            TEMP_VOICE_LABELS,
+            {
+                key: {"old": before, "new": after}
+                for key, before, after in (
+                    ("enabled", current.enabled, enabled),
+                    ("hub_channel_id", current.hub_channel_id, hub_channel_id),
+                    ("category_id", current.category_id, category_id),
+                    ("panel_channel_id", current.panel_channel_id, panel_channel_id),
+                    ("name_template", current.name_template, name_template),
+                    ("default_user_limit", current.default_user_limit, user_limit),
+                    ("max_rooms", current.max_rooms, max_rooms),
+                    ("delete_when_empty", current.delete_when_empty, delete_when_empty),
+                    ("cleanup_on_startup", current.cleanup_on_startup, cleanup_on_startup),
+                )
+                if before != after
+            },
+            describe=lambda key, before, after: (
+                f"{TEMP_VOICE_LABELS[key]}: {channel_label(before)} → {channel_label(after)}"
+                if key in {"hub_channel_id", "category_id", "panel_channel_id"}
+                else None
+            ),
+        )
         try:
-            settings = await tempvoice_service.save_settings(
+            await tempvoice_service.save_settings(
                 database,
                 guild_id,
                 hub_channel_id=hub_channel_id,
@@ -3859,39 +3903,21 @@ def create_app(
                 enabled=enabled,
                 updated_by=_to_int(session.user_id),
                 expect_updated_at=str(form.get("version") or ""),
+                # Web の監査ログも同じトランザクションで確定する（設定だけ変わって記録が
+                # 残らない状態を作らない）。
+                audit={
+                    "actor": session.name,
+                    "action": "tempvoice.update",
+                    "detail": {**audit_context(session), "changes": changes},
+                    "actor_id": session.user_id,
+                    "dev": session.dev,
+                },
             )
         except ValueError as error:
             return RedirectResponse(f"{back}?error={quote(str(error))}", status_code=302)
-        channel_map = _snapshot_channel_map(bot_bridge.find_guild(guild_id))
-
-        def channel_label(channel_id: Any) -> str:
-            entry = channel_map.get(int(channel_id)) if channel_id else None
-            return f"#{entry.get('name')}" if entry else (f"`{channel_id}`" if channel_id else "未設定")
-
-        changes = _change_lines(
-            TEMP_VOICE_LABELS,
-            {
-                key: {"old": before, "new": after}
-                for key, before, after in (
-                    ("enabled", current.enabled, settings.enabled),
-                    ("hub_channel_id", current.hub_channel_id, settings.hub_channel_id),
-                    ("category_id", current.category_id, settings.category_id),
-                    ("panel_channel_id", current.panel_channel_id, settings.panel_channel_id),
-                    ("name_template", current.name_template, settings.name_template),
-                    ("default_user_limit", current.default_user_limit, settings.default_user_limit),
-                    ("max_rooms", current.max_rooms, settings.max_rooms),
-                    ("delete_when_empty", current.delete_when_empty, settings.delete_when_empty),
-                    ("cleanup_on_startup", current.cleanup_on_startup, settings.cleanup_on_startup),
-                )
-                if before != after
-            },
-            describe=lambda key, before, after: (
-                f"{TEMP_VOICE_LABELS[key]}: {channel_label(before)} → {channel_label(after)}"
-                if key in {"hub_channel_id", "category_id", "panel_channel_id"}
-                else None
-            ),
-        )
         if changes:
+            # Web の監査ログは `save_settings` が同じトランザクションで書くので、
+            # ここでは詳細監査ログ（Discord 側）だけを残す。
             await record_module_change(
                 database,
                 guild_id,
@@ -3899,6 +3925,7 @@ def create_app(
                 action="tempvoice.update",
                 event_type="tempvoice_settings_update",
                 changes=changes,
+                dashboard_log=False,
             )
         return RedirectResponse(f"{back}?saved=1", status_code=302)
 

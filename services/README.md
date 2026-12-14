@@ -621,15 +621,15 @@
 | 関数 | 説明 |
 | --- | --- |
 | `await get_settings(db, guild_id)` / `has_settings` | 設定取得（未保存は `enabled=False` の既定値。書き込まない・`db.read()`） |
-| `await save_settings(db, guild_id, *, hub_channel_id, category_id=None, panel_channel_id=None, name_template=None, default_user_limit=0, max_rooms=20, delete_when_empty=True, cleanup_on_startup=True, enabled=False, updated_by=None, expect_updated_at=None, audit=None)` | 設定を保存（ハブ VC は必須）。テンプレート・人数制限（0〜99）・同時部屋数（1〜100）・チャンネル ID を検証し、`expect_updated_at` で同時編集を `ValueError` にする。`audit` を渡すと同じトランザクションで `dashboard_audit_logs` に記録 |
+| `await save_settings(db, guild_id, *, hub_channel_id, category_id=None, panel_channel_id=None, name_template=None, default_user_limit=0, max_rooms=20, delete_when_empty=True, cleanup_on_startup=True, enabled=False, updated_by=None, expect_updated_at=None, audit=None)` | 設定を保存（ハブ VC は必須。自動で作った部屋はハブにできない）。テンプレート・人数制限（0〜99）・同時部屋数（1〜100）・チャンネル ID を検証し、`expect_updated_at` で同時編集を `ValueError` にする。`audit` を渡すと同じトランザクションで `dashboard_audit_logs` に記録 |
 | `await set_enabled(db, guild_id, enabled, *, updated_by=None, audit=None)` | ON/OFF だけを切り替え（設定が無ければ `None`） |
-| `await delete_settings(db, guild_id, *, audit=None)` | 設定を削除。Cog は先に Discord で部屋を消し、**消せた部屋の記録だけ**を消してから設定を消す（消せなかった部屋の記録は残して再試行できるようにする） |
+| `await delete_settings(db, guild_id, *, audit=None)` | 設定を削除（行は消さず `deleted_at` を残し、世代を削除した日時に進める＝削除前に開いた画面からの書き戻しを防ぐ）。Cog は先に Discord で部屋を消し、**消せた部屋の記録だけ**を消してから設定を消す（消せなかった部屋の記録は残して再試行できるようにする） |
 | `await add_room(db, guild_id, channel_id, owner_id, *, hub_channel_id=None, control_channel_id=None, control_message_id=None, name="", user_limit=0)` | 作った部屋を記録。**1 人 1 部屋**（すでに持っていれば `ValueError`。`(guild_id, owner_id)` の一意索引でも守る） |
 | `await get_room` / `get_room_by_owner` / `get_room_by_panel` / `list_rooms` / `list_all_rooms` | 部屋の照会（パネルのメッセージ ID → 部屋は、`custom_id` に動的な値を入れないための入口） |
 | `await count_rooms` / `count_owned` | ギルド全体・本人の部屋数（上限判定用） |
 | `await remove_room(db, channel_id)` | 記録を消す。**消せた 1 回だけ `True`**（チャンネル削除の合図・二重削除の防止） |
 | `await update_room(db, channel_id, *, name=None, user_limit=None, locked=None, hidden=None, saved_overwrites=None, control_channel_id=None, control_message_id=None)` | 状態の部分更新（`None` の項目は変えない。`saved_overwrites` はロック前の権限の控え） |
-| `await claim_owner(db, channel_id, new_owner_id, *, expected_owner_id)` | 部屋主を譲る。条件付き UPDATE で、`expected_owner_id` が一致したときだけ成功（同時押しで 1 人だけ勝つ）。相手がすでに別の部屋の部屋主なら `ValueError`（レースに負けた `False` と区別する） |
+| `await claim_owner(db, channel_id, new_owner_id, *, expected_owner_id)` | 部屋主を譲る。譲る前に相手が同じギルドで別の部屋を持っていないか確かめ、条件付き UPDATE で `expected_owner_id` が一致したときだけ成功（同時押しで 1 人だけ勝つ）。相手がすでに別の部屋の部屋主なら `ValueError`（レースに負けた `False` と区別。一意索引は最終防御） |
 | `await clear_guild_rooms(db, guild_id)` | ギルドの部屋の記録をすべて消し、消した部屋を返す（設定の削除に使う） |
 | `render_room_name` / `sanitize_room_name` / `clean_name_template` | 部屋名の生成と検証。`{user}` / `{username}` を差し込み、改行・制御文字・`@everyone` のメンションを落として 100 文字に切る |
 | `creation_problem(*, owned_rooms, guild_rooms, max_rooms, category_channels, has_category, guild_channels=None, per_user_limit=1)` | 作れるかを判定する純粋関数（1 人 1 部屋・ギルド上限・カテゴリ 50 チャンネル・ギルド 500 チャンネル） |

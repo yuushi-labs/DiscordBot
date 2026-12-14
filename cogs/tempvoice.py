@@ -1035,6 +1035,15 @@ class TempVoice(commands.Cog):
                 channel, message = fallback, await self.send_panel(fallback, embed, room)
         if message is None:
             logger.warning("コントロールパネルを送信できませんでした guild=%s channel=%s", guild.id, channel.id)
+            # 投稿先が無いと部屋主が操作できないため、作った本人に知らせる。
+            owner = await self.member_or_none(guild, room.owner_id)
+            if owner is not None:
+                await self.notify_member(
+                    owner,
+                    "コントロールパネルを置けませんでした",
+                    "投稿先の権限を確認してください（管理者に「メッセージを送信」「埋め込みリンク」の権限を"
+                    "付けてもらうと、次に部屋を作ったときから操作パネルが出ます）。",
+                )
             return
         await tempvoice_service.update_room(
             self.bot.db,

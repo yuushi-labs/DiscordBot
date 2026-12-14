@@ -72,16 +72,21 @@ class TempVoiceSettings:
     created_at: str = ""
     updated_at: str = ""
     updated_by: int | None = None
+    # 削除した日時（行は残す）。削除前に開いた画面からの保存を弾くために使う。
+    deleted_at: str = ""
 
     @property
     def configured(self) -> bool:
-        """部屋を作るのに必要な設定（ハブ VC）が揃っているか。"""
-        return self.hub_channel_id is not None
+        """部屋を作るのに必要な設定（ハブ VC）が揃っているか（削除済みは False）。"""
+        return self.hub_channel_id is not None and not self.deleted_at
 
     @property
     def version(self) -> str:
-        """設定の世代（同時編集の検出に使う）。未保存は空文字。"""
-        return self.updated_at or ""
+        """設定の世代（同時編集の検出に使う）。未保存は空文字。
+
+        削除したあとは削除した日時を返す（削除前に開いた画面の `""` は一致しなくなる）。
+        """
+        return self.deleted_at or self.updated_at or ""
 
 
 @dataclass(slots=True)
@@ -141,6 +146,7 @@ def _row_to_settings(row: Any) -> TempVoiceSettings:
         created_at=str(row["created_at"] or ""),
         updated_at=str(row["updated_at"] or ""),
         updated_by=_safe_int(row["updated_by"]),
+        deleted_at=str(row["deleted_at"] or ""),
     )
 
 
@@ -362,12 +368,26 @@ async def get_settings(db: Database, guild_id: int) -> TempVoiceSettings:
         cursor = await conn.execute("SELECT * FROM tempvoice_settings WHERE guild_id = ?", (int(guild_id),))
         row = await cursor.fetchone()
         await cursor.close()
-    return _row_to_settings(row) if row is not None else TempVoiceSettings(guild_id=int(guild_id))
+    if row is None:
+        return TempVoiceSettings(guild_id=int(guild_id))
+    settings = _row_to_settings(row)
+    if settings.deleted_at:
+        # 削除済み: 画面には既定値を見せ、世代だけは削除した日時のまま返す。
+        return TempVoiceSettings(
+            guild_id=settings.guild_id,
+            created_at=settings.created_at,
+            updated_at=settings.updated_at,
+            deleted_at=settings.deleted_at,
+        )
+    return settings
 
 
 async def has_settings(db: Database, guild_id: int) -> bool:
     async with db.read() as conn:
-        cursor = await conn.execute("SELECT 1 FROM tempvoice_settings WHERE guild_id = ?", (int(guild_id),))
+        cursor = await conn.execute(
+            "SELECT 1 FROM tempvoice_settings WHERE guild_id = ? AND deleted_at IS NULL AND hub_channel_id IS NOT NULL",
+            (int(guild_id),),
+        )
         row = await cursor.fetchone()
         await cursor.close()
     return row is not None
@@ -411,6 +431,14 @@ async def save_settings(
         await cursor.close()
         current = _row_to_settings(row) if row is not None else None
         current_version = current.version if current is not None else ""
+        # 自動で作った部屋はハブにできない（片付けたときにハブごと消える）。
+        cursor = await conn.execute(
+            "SELECT 1 FROM temp_voice_channels WHERE guild_id = ? AND channel_id = ?", (guild_id, hub)
+        )
+        tracked = await cursor.fetchone()
+        await cursor.close()
+        if tracked is not None:
+            raise ValueError("自動で作られた部屋はハブ VC に指定できません。別のボイスチャンネルを選んでください。")
         if expect_updated_at is not None and expect_updated_at != current_version:
             raise ValueError(
                 "他の操作で自動ボイスチャンネルの設定が変更されました。画面を再読み込みしてから、もう一度保存してください。"
@@ -421,8 +449,8 @@ async def save_settings(
             INSERT INTO tempvoice_settings (
                 guild_id, enabled, hub_channel_id, category_id, panel_channel_id, name_template,
                 default_user_limit, max_rooms, delete_when_empty, cleanup_on_startup,
-                created_at, updated_at, updated_by
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                created_at, updated_at, updated_by, deleted_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)
             ON CONFLICT(guild_id) DO UPDATE SET
                 enabled = excluded.enabled,
                 hub_channel_id = excluded.hub_channel_id,
@@ -434,7 +462,8 @@ async def save_settings(
                 delete_when_empty = excluded.delete_when_empty,
                 cleanup_on_startup = excluded.cleanup_on_startup,
                 updated_at = excluded.updated_at,
-                updated_by = excluded.updated_by
+                updated_by = excluded.updated_by,
+                deleted_at = NULL
             """,
             (
                 guild_id,
@@ -506,10 +535,19 @@ async def set_enabled(
 
 
 async def delete_settings(db: Database, guild_id: int, *, audit: dict[str, object] | None = None) -> bool:
-    """設定を削除する（部屋の記録は呼び出し側が先に片付ける）。"""
+    """設定を削除する（部屋の記録は呼び出し側が先に片付ける）。
+
+    行は消さずに `deleted_at` を残す。削除前に開いた画面から古い設定を書き戻せないよう、
+    世代（`version`）を削除した日時に進めるため。
+    """
     guild_id = int(guild_id)
+    now = _iso(_now())
     async with db.transaction() as conn:
-        cursor = await conn.execute("DELETE FROM tempvoice_settings WHERE guild_id = ?", (guild_id,))
+        cursor = await conn.execute(
+            "UPDATE tempvoice_settings SET deleted_at = ?, enabled = 0, updated_at = ?"
+            " WHERE guild_id = ? AND deleted_at IS NULL",
+            (now, now, guild_id),
+        )
         deleted = bool(cursor.rowcount)
         if deleted and audit is not None:
             await dashboard.record_with_conn(
@@ -751,6 +789,19 @@ async def claim_owner(db: Database, channel_id: int, new_owner_id: int, *, expec
     channel_id, new_owner_id, expected_owner_id = int(channel_id), int(new_owner_id), int(expected_owner_id)
     if expected_owner_id == new_owner_id:
         return False
+    async with db.read() as conn:
+        cursor = await conn.execute("SELECT guild_id FROM temp_voice_channels WHERE channel_id = ?", (channel_id,))
+        row = await cursor.fetchone()
+        await cursor.close()
+        if row is not None:
+            cursor = await conn.execute(
+                "SELECT 1 FROM temp_voice_channels WHERE guild_id = ? AND owner_id = ? AND channel_id <> ?",
+                (int(row["guild_id"]), new_owner_id, channel_id),
+            )
+            other = await cursor.fetchone()
+            await cursor.close()
+            if other is not None:
+                raise ValueError("この人はすでに別の部屋の部屋主です。")
     now = _iso(_now())
     try:
         rows = await db.write(

@@ -777,7 +777,9 @@ CREATE TABLE IF NOT EXISTS verify_settings (
     description        TEXT    NOT NULL DEFAULT '',
     created_at         TEXT    NOT NULL,
     updated_at         TEXT    NOT NULL,
-    updated_by         INTEGER
+    updated_by         INTEGER,
+    -- 削除した日時（行は残す。削除前に開いた画面の世代照合を無効にするため）。
+    deleted_at         TEXT
 );
 
 CREATE TABLE IF NOT EXISTS verify_challenges (
@@ -820,7 +822,9 @@ CREATE TABLE IF NOT EXISTS tempvoice_settings (
     cleanup_on_startup INTEGER NOT NULL DEFAULT 1,
     created_at         TEXT    NOT NULL,
     updated_at         TEXT    NOT NULL,
-    updated_by         INTEGER
+    updated_by         INTEGER,
+    -- 削除した日時（行は残す。削除前に開いた画面の世代照合を無効にするため）。
+    deleted_at         TEXT
 );
 
 CREATE TABLE IF NOT EXISTS temp_voice_channels (

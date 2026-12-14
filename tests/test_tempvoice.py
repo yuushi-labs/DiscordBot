@@ -972,6 +972,49 @@ async def test_the_panel_falls_back_to_the_category_text_channel_when_posting_fa
     assert room is not None and room.control_channel_id == 556
 
 
+async def test_a_tracked_room_cannot_be_saved_as_the_hub(bot):
+    await tempvoice_service.add_room(bot.db, GUILD, VOICE_ID, OWNER_ID)
+    with pytest.raises(ValueError):
+        await tempvoice_service.save_settings(bot.db, GUILD, hub_channel_id=VOICE_ID)
+
+
+async def test_a_form_from_before_the_deletion_cannot_restore_the_settings(bot):
+    settings = await tempvoice_service.save_settings(bot.db, GUILD, hub_channel_id=HUB_ID, enabled=True)
+    await tempvoice_service.delete_settings(bot.db, GUILD)
+    after = await tempvoice_service.get_settings(bot.db, GUILD)
+    assert after.configured is False
+    assert after.version != settings.version  # 世代は削除した日時に進む
+
+    # 削除前に開いた画面（空の版）からの保存は弾く。
+    with pytest.raises(ValueError):
+        await tempvoice_service.save_settings(bot.db, GUILD, hub_channel_id=HUB_ID, enabled=True, expect_updated_at="")
+    # 削除後に開いた画面（削除の世代）からは保存できる。
+    saved = await tempvoice_service.save_settings(
+        bot.db, GUILD, hub_channel_id=HUB_ID, enabled=True, expect_updated_at=after.version
+    )
+    assert saved.configured is True
+
+
+async def test_a_later_arrival_is_not_chosen_before_an_earlier_one(bot):
+    """ギルド参加が古いだけの人より、部屋に先に入った人を部屋主にする。"""
+    guild = build_guild()
+    await enable(bot)
+    owner = guild.add_member(FakeMember(guild, member_id=OWNER_ID))
+    early = guild.add_member(FakeMember(guild, member_id=MEMBER_ID, joined_at=datetime.now(UTC)))
+    late = guild.add_member(FakeMember(guild, member_id=702, joined_at=datetime.now(UTC) - timedelta(days=30)))
+    room = await make_room(bot, guild, owner)
+    channel = guild.get_channel(room.channel_id)
+    cog = temp_voice_cog(bot)
+    channel._test_members[:] = [early, late]
+    # 先に入ったのは MEMBER_ID（ギルド参加は新しい）。
+    cog.note_arrival(channel.id, early)
+    cog.note_arrival(channel.id, late)
+
+    await cog.handle_room_leave(owner, channel)
+
+    assert (await tempvoice_service.get_room(bot.db, room.channel_id)).owner_id == MEMBER_ID
+
+
 async def test_registering_a_channel_for_another_owner_is_refused(bot):
     await tempvoice_service.add_room(bot.db, GUILD, VOICE_ID, OWNER_ID)
     with pytest.raises(ValueError):
@@ -1520,6 +1563,25 @@ def _form(csrf: str, **overrides) -> dict:
     return values
 
 
+async def _seed_settings(path, **overrides) -> tempvoice_service.TempVoiceSettings:
+    database = Database(str(path))
+    await database.connect()
+    try:
+        return await tempvoice_service.save_settings(database, GUILD, **overrides)
+    finally:
+        await database.close()
+
+
+async def _delete_and_version(path) -> str:
+    database = Database(str(path))
+    await database.connect()
+    try:
+        await tempvoice_service.delete_settings(database, GUILD)
+        return (await tempvoice_service.get_settings(database, GUILD)).version
+    finally:
+        await database.close()
+
+
 async def _settings(path) -> tempvoice_service.TempVoiceSettings:
     database = Database(path)
     await database.connect()
@@ -1588,6 +1650,22 @@ def test_tempvoice_save_stores_the_settings_and_records_an_audit_log(seeded, sna
     assert settings.default_user_limit == 4
     assert settings.max_rooms == 8
     assert settings.name_template == "{user}の部屋"
+    # Web の監査ログも設定と同じ保存で残る（誰が何を変えたかを追える）。
+    rows = asyncio.run(_audit_rows(seeded))
+    assert any(row["action"] == "tempvoice.update" for row in rows)
+
+
+async def _audit_rows(path) -> list[dict]:
+    database = Database(str(path))
+    await database.connect()
+    try:
+        async with database.read() as conn:
+            cursor = await conn.execute("SELECT guild_id, actor, action, detail FROM dashboard_audit_logs ORDER BY id")
+            rows = await cursor.fetchall()
+            await cursor.close()
+    finally:
+        await database.close()
+    return [dict(row) for row in rows]
 
 
 def test_tempvoice_save_requires_csrf(seeded, snapshot):  # noqa: F811
@@ -1652,6 +1730,58 @@ def test_tempvoice_save_rejects_a_temporary_room_as_the_hub(seeded, snapshot):  
             follow_redirects=False,
         )
         assert "自動で作られた部屋" in _redirect_error(response)
+
+
+def test_tempvoice_save_can_turn_the_feature_off_after_the_hub_was_deleted(seeded, snapshot):  # noqa: F811
+    """保存済みのハブが消えていても、OFF にする保存はできる（停止だけのために選び直させない）。"""
+    version = asyncio.run(_seed_settings(seeded, hub_channel_id=HUB_ID, enabled=True)).version
+    bot_bridge.set_snapshot(
+        {
+            **SNAPSHOT,
+            "guilds": [
+                {
+                    **SNAPSHOT["guilds"][0],
+                    "channels": [c for c in SNAPSHOT["guilds"][0]["channels"] if c["id"] != HUB_ID],
+                },
+                SNAPSHOT["guilds"][1],
+            ],
+        }
+    )
+    with TestClient(_app(seeded)) as client:
+        me = login(client)
+        response = client.post(
+            f"/guilds/{GUILD}/tempvoice",
+            data=_form(
+                me["csrf"],
+                enabled="",
+                hub_channel_id=str(HUB_ID),
+                panel_channel_id=str(PANEL_ID),
+                version=version,
+            ),
+            follow_redirects=False,
+        )
+        assert response.status_code == 302
+        assert response.headers["location"].endswith("?saved=1")
+    assert asyncio.run(_settings(seeded)).enabled is False
+
+
+def test_tempvoice_save_rejects_a_form_from_before_the_deletion(seeded, snapshot):  # noqa: F811
+    asyncio.run(_seed_settings(seeded, hub_channel_id=HUB_ID, enabled=True))
+    deleted_version = asyncio.run(_delete_and_version(seeded))
+    with TestClient(_app(seeded)) as client:
+        me = login(client)
+        stale = client.post(
+            f"/guilds/{GUILD}/tempvoice",
+            data=_form(me["csrf"], version=""),
+            follow_redirects=False,
+        )
+        assert "再読み込み" in _redirect_error(stale)
+        fresh = client.post(
+            f"/guilds/{GUILD}/tempvoice",
+            data=_form(me["csrf"], version=deleted_version),
+            follow_redirects=False,
+        )
+        assert fresh.headers["location"].endswith("?saved=1")
 
 
 def test_tempvoice_page_does_not_offer_a_temporary_room_as_the_hub(seeded, snapshot):  # noqa: F811
