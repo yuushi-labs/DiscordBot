@@ -52,6 +52,8 @@ EXPECTED_TABLES = {
     "bot_guard_events",
     "verify_settings",
     "verify_challenges",
+    "tempvoice_settings",
+    "temp_voice_channels",
 }
 
 

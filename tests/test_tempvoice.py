@@ -1,0 +1,1292 @@
+"""自動ボイスチャンネル（Temp Voice）のテスト。
+
+- `services/tempvoice`: 設定の保存・同時編集の検出・部屋名のサニタイズ・上限判定・
+  部屋の記録（1 人 1 部屋）・部屋主の譲渡
+- `cogs/tempvoice`: ハブ VC への入室での作成と移動、同時入室の二重生成防止、既存部屋の再利用、
+  作成上限・カテゴリ 50 チャンネル上限・権限不足の拒否、空室の削除（直前に人数を再確認・
+  二重削除しない・ハブは消さない）、部屋主の自動譲渡、再起動後の孤児掃除、
+  コントロールパネル（部屋主以外の拒否・ロック・人数制限・部屋名・譲渡・キック・引き継ぎ）、
+  設定の削除、監査ログ
+- Web: 画面・保存・CSRF・権限・チャンネル種別の検証・同時編集の検出・部屋の一覧
+"""
+
+from __future__ import annotations
+
+import asyncio
+from datetime import UTC, datetime, timedelta
+from types import SimpleNamespace
+from urllib.parse import unquote
+
+import discord
+import pytest
+from fastapi.testclient import TestClient
+
+from services import bot_bridge
+from services import logging as audit_service
+from services import tempvoice as tempvoice_service
+from services.database import Database
+from web.app import create_app
+
+from .test_web import (  # noqa: F401
+    GOOD_GUILD,
+    MANAGE_GUILD_ONLY,
+    NO_PERMISSION_GUILD,
+    FakeOAuth,
+    login,
+    seeded,
+    web_settings,
+)
+
+GUILD = GOOD_GUILD
+HUB_ID = 900
+CATEGORY_ID = 910
+PANEL_ID = 555
+VOICE_ID = 911
+OWNER_ID = 700
+MEMBER_ID = 701
+
+
+# --------------------------------------------------------------------------- #
+# サービス層
+# --------------------------------------------------------------------------- #
+async def test_settings_default_to_off_without_a_row(db):
+    settings = await tempvoice_service.get_settings(db, 1)
+    assert settings.enabled is False
+    assert settings.configured is False
+    assert settings.name_template == tempvoice_service.DEFAULT_NAME_TEMPLATE
+    assert settings.max_rooms == tempvoice_service.DEFAULT_MAX_ROOMS
+    assert await tempvoice_service.has_settings(db, 1) is False
+
+
+async def test_save_settings_stores_validated_values(db):
+    settings = await tempvoice_service.save_settings(
+        db,
+        1,
+        hub_channel_id=10,
+        category_id=20,
+        panel_channel_id=30,
+        name_template="{user}の部屋",
+        default_user_limit=5,
+        max_rooms=7,
+        delete_when_empty=False,
+        cleanup_on_startup=False,
+        enabled=True,
+        updated_by=42,
+    )
+    assert settings.enabled is True
+    assert settings.hub_channel_id == 10
+    assert settings.category_id == 20
+    assert settings.panel_channel_id == 30
+    assert settings.default_user_limit == 5
+    assert settings.max_rooms == 7
+    assert settings.delete_when_empty is False
+    assert settings.cleanup_on_startup is False
+    loaded = await tempvoice_service.get_settings(db, 1)
+    assert loaded.updated_by == 42
+    assert loaded.version
+
+
+@pytest.mark.parametrize(
+    ("field", "value", "message"),
+    [
+        ("hub_channel_id", None, "ハブ VC"),
+        ("name_template", "あ" * 120, "テンプレート"),
+        ("name_template", "改行\nあり", "制御文字"),
+        ("default_user_limit", 100, "人数制限"),
+        ("default_user_limit", "5.5", "人数制限"),
+        ("max_rooms", 0, "同時に作れる"),
+        ("max_rooms", 101, "同時に作れる"),
+    ],
+)
+async def test_save_settings_rejects_invalid_values(db, field, value, message):
+    values = {
+        "hub_channel_id": 10,
+        "category_id": None,
+        "panel_channel_id": None,
+        "name_template": None,
+        "default_user_limit": 0,
+        "max_rooms": 20,
+        "enabled": True,
+    }
+    values[field] = value
+    with pytest.raises(ValueError) as error:
+        await tempvoice_service.save_settings(db, 1, **values)
+    assert message in str(error.value)
+
+
+async def test_save_settings_detects_concurrent_edits(db):
+    first = await tempvoice_service.save_settings(db, 1, hub_channel_id=10, enabled=True)
+    with pytest.raises(ValueError) as error:
+        await tempvoice_service.save_settings(
+            db, 1, hub_channel_id=11, enabled=True, expect_updated_at="2000-01-01T00:00:00+00:00"
+        )
+    assert "他の操作" in str(error.value)
+    updated = await tempvoice_service.save_settings(
+        db, 1, hub_channel_id=11, enabled=False, expect_updated_at=first.updated_at
+    )
+    assert updated.hub_channel_id == 11
+    assert updated.enabled is False
+
+
+async def test_set_enabled_requires_a_row_and_delete_settings(db):
+    assert await tempvoice_service.set_enabled(db, 1, True) is None
+    await tempvoice_service.save_settings(db, 1, hub_channel_id=10, enabled=False)
+    assert (await tempvoice_service.set_enabled(db, 1, True)).enabled is True
+    assert await tempvoice_service.delete_settings(db, 1) is True
+    assert await tempvoice_service.has_settings(db, 1) is False
+
+
+def test_render_room_name_replaces_placeholders_and_drops_mentions():
+    assert tempvoice_service.render_room_name("{user} の部屋", user_name="ゆうし") == "ゆうし の部屋"
+    assert (
+        tempvoice_service.render_room_name("{username}/{user}", user_name="表示名", username="yuushi")
+        == "yuushi/表示名"
+    )
+    name = tempvoice_service.render_room_name("{user}", user_name="@everyone 入室\nどうぞ`code`")
+    assert "@" not in name
+    assert "\n" not in name
+    assert "everyone" in name  # 文字は残すが、メンションとしては飛ばない
+    assert len(tempvoice_service.render_room_name("{user}", user_name="あ" * 300)) == 100
+    assert tempvoice_service.render_room_name("{user}", user_name="   ") == "部屋"
+
+
+def test_clean_name_template_defaults_when_empty():
+    assert tempvoice_service.clean_name_template("") == tempvoice_service.DEFAULT_NAME_TEMPLATE
+    assert tempvoice_service.clean_name_template("  {user}  ") == "{user}"
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "message"),
+    [
+        ({"owned_rooms": 1}, "同時に持てる部屋"),
+        ({"guild_rooms": 20}, "上限（20 室）"),
+        ({"category_channels": 50, "has_category": True}, "カテゴリ"),
+        ({"guild_channels": 500}, "チャンネル数が上限"),
+        ({}, None),
+    ],
+)
+def test_creation_problem_reports_each_limit(kwargs, message):
+    values = {
+        "owned_rooms": 0,
+        "guild_rooms": 0,
+        "max_rooms": 20,
+        "category_channels": 3,
+        "has_category": True,
+        "guild_channels": 10,
+    }
+    values.update(kwargs)
+    problem = tempvoice_service.creation_problem(**values)
+    if message is None:
+        assert problem is None
+    else:
+        assert problem is not None and message in problem
+
+
+def test_owner_after_leave_prefers_the_earliest_member():
+    members = [(MEMBER_ID, 200), (OWNER_ID, 100), (702, 300)]
+    assert tempvoice_service.owner_after_leave(OWNER_ID, members, owner_still_present=False) == MEMBER_ID
+    # 参加時刻が分からない人は後回し（分かる人が優先）。
+    assert tempvoice_service.owner_after_leave(OWNER_ID, [(703, None), (702, 5)], owner_still_present=False) == 702
+    assert tempvoice_service.owner_after_leave(OWNER_ID, members, owner_still_present=True) is None
+    assert tempvoice_service.owner_after_leave(OWNER_ID, [(OWNER_ID, 1)], owner_still_present=False) is None
+
+
+async def test_rooms_are_one_per_owner_and_removal_is_idempotent(db):
+    room = await tempvoice_service.add_room(db, 1, VOICE_ID, OWNER_ID, name="部屋", user_limit=3)
+    assert room.channel_id == VOICE_ID
+    assert (await tempvoice_service.get_room(db, VOICE_ID)).owner_id == OWNER_ID
+    assert (await tempvoice_service.get_room_by_owner(db, 1, OWNER_ID)).channel_id == VOICE_ID
+    assert await tempvoice_service.count_rooms(db, 1) == 1
+    assert await tempvoice_service.count_owned(db, 1, OWNER_ID) == 1
+    with pytest.raises(ValueError):
+        await tempvoice_service.add_room(db, 1, 999, OWNER_ID)
+    assert await tempvoice_service.remove_room(db, VOICE_ID) is True
+    assert await tempvoice_service.remove_room(db, VOICE_ID) is False
+
+
+async def test_panel_lookup_and_updates(db):
+    await tempvoice_service.add_room(db, 1, VOICE_ID, OWNER_ID)
+    updated = await tempvoice_service.update_room(
+        db, VOICE_ID, name="新しい名前", user_limit=4, locked=True, hidden=True, control_message_id=7777
+    )
+    assert updated is not None
+    assert (updated.name, updated.user_limit, updated.locked, updated.hidden) == ("新しい名前", 4, True, True)
+    assert (await tempvoice_service.get_room_by_panel(db, 7777)).channel_id == VOICE_ID
+    assert await tempvoice_service.update_room(db, 12345, locked=True) is None
+
+
+async def test_claim_owner_only_once(db):
+    await tempvoice_service.add_room(db, 1, VOICE_ID, OWNER_ID)
+    assert await tempvoice_service.claim_owner(db, VOICE_ID, MEMBER_ID, expected_owner_id=OWNER_ID) is True
+    # 同時に別の人が譲り受けようとしても、期待した部屋主が違えば失敗する。
+    assert await tempvoice_service.claim_owner(db, VOICE_ID, 703, expected_owner_id=OWNER_ID) is False
+    assert await tempvoice_service.claim_owner(db, VOICE_ID, 703, expected_owner_id=MEMBER_ID) is True
+    # 自分自身へは譲らない。
+    assert await tempvoice_service.claim_owner(db, VOICE_ID, 703, expected_owner_id=703) is False
+
+
+async def test_clear_guild_rooms_returns_the_removed_rooms(db):
+    await tempvoice_service.add_room(db, 1, VOICE_ID, OWNER_ID)
+    await tempvoice_service.add_room(db, 1, 912, MEMBER_ID)
+    await tempvoice_service.add_room(db, 2, 913, MEMBER_ID)
+    removed = await tempvoice_service.clear_guild_rooms(db, 1)
+    assert {room.channel_id for room in removed} == {VOICE_ID, 912}
+    assert await tempvoice_service.list_rooms(db, 1) == []
+    assert len(await tempvoice_service.list_all_rooms(db)) == 1
+
+
+# --------------------------------------------------------------------------- #
+# Cog（Discord オブジェクトは最小限の偽物）
+# --------------------------------------------------------------------------- #
+class FakeRole:
+    def __init__(self, role_id: int, name: str, *, default: bool = False) -> None:
+        self.id = role_id
+        self.name = name
+        self.mention = f"<@&{role_id}>"
+        self._default = default
+
+    def is_default(self) -> bool:
+        return self._default
+
+
+class FakeMember(discord.Member):
+    """`isinstance(x, discord.Member)` を通しつつ、API を呼ばずに動きを記録する偽メンバー。"""
+
+    __slots__ = ("_perms", "_voice_channel", "moved", "dms")
+
+    def __init__(
+        self,
+        guild: FakeGuild,
+        *,
+        member_id: int,
+        name: str = "ゆうし",
+        bot: bool = False,
+        admin: bool = False,
+        joined_at: datetime | None = None,
+    ) -> None:
+        self._user = SimpleNamespace(id=member_id, name=name, global_name=name, bot=bot, discriminator="0001")
+        self._roles = []
+        self.guild = guild
+        self.nick = None
+        self._state = None
+        self.joined_at = joined_at
+        self._perms = discord.Permissions(manage_channels=admin, move_members=admin, administrator=admin)
+        self._voice_channel = None
+        self.moved = []
+        self.dms = []
+
+    @property
+    def display_name(self) -> str:  # type: ignore[override]
+        return str(self._user.global_name or self._user.name)
+
+    @property
+    def name(self) -> str:  # type: ignore[override]
+        return str(self._user.name)
+
+    @property
+    def guild_permissions(self) -> discord.Permissions:  # type: ignore[override]
+        return self._perms
+
+    @property
+    def voice(self) -> SimpleNamespace:  # type: ignore[override]
+        return SimpleNamespace(channel=self._voice_channel)
+
+    def __str__(self) -> str:
+        return f"{self.display_name}#{self.id}"
+
+    async def move_to(self, channel, *, reason: str | None = None) -> None:
+        self.moved.append(channel)
+        self._voice_channel = channel
+
+    async def send(self, **kwargs) -> None:
+        self.dms.append(kwargs)
+
+
+class FakeCategory(discord.CategoryChannel):
+    __slots__ = ("_test_channels",)
+
+    def __init__(self, category_id: int, name: str, guild: FakeGuild) -> None:
+        self.id = category_id
+        self.name = name
+        self.guild = guild
+        self.position = 0
+        self._overwrites = []
+        self._test_channels = []
+
+    @property
+    def channels(self) -> list:
+        return list(self._test_channels)
+
+    @property
+    def text_channels(self) -> list:
+        return [channel for channel in self._test_channels if isinstance(channel, discord.TextChannel)]
+
+    @property
+    def type(self) -> discord.ChannelType:  # type: ignore[override]
+        return discord.ChannelType.category
+
+    def permissions_for(self, _obj) -> discord.Permissions:
+        return discord.Permissions(view_channel=True)
+
+
+class FakeTextChannel(discord.TextChannel):
+    __slots__ = ("sent_messages", "messages")
+
+    def __init__(self, channel_id: int, name: str, guild: FakeGuild) -> None:
+        self.id = channel_id
+        self.name = name
+        self.guild = guild
+        self.category_id = None
+        self.position = 0
+        self.nsfw = False
+        self.slowmode_delay = None
+        self.topic = None
+        self._overwrites = []
+        self.sent_messages = []
+        self.messages = {}
+
+    @property
+    def type(self) -> discord.ChannelType:  # type: ignore[override]
+        return discord.ChannelType.text
+
+    def permissions_for(self, _obj) -> discord.Permissions:
+        return discord.Permissions(view_channel=True, send_messages=True, embed_links=True)
+
+    async def send(self, **kwargs):
+        message = FakeMessage(1000 + len(self.sent_messages))
+        self.sent_messages.append(kwargs)
+        self.messages[message.id] = message
+        return message
+
+    async def fetch_message(self, message_id: int) -> FakeMessage:
+        message = self.messages.get(int(message_id))
+        if message is None:
+            raise discord.NotFound(SimpleNamespace(status=404, reason="Not Found"), "unknown message")
+        return message
+
+
+class FakeMessage:
+    def __init__(self, message_id: int) -> None:
+        self.id = message_id
+        self.edits = []
+        self.deleted = False
+
+    async def edit(self, **kwargs) -> None:
+        self.edits.append(kwargs)
+
+    async def delete(self) -> None:
+        self.deleted = True
+
+
+class FakeVoiceChannel(discord.VoiceChannel):
+    __slots__ = ("_test_members", "_category", "edits", "permission_calls", "delete_calls")
+
+    def __init__(self, channel_id: int, name: str, guild: FakeGuild, category: FakeCategory | None = None) -> None:
+        self.id = channel_id
+        self.name = name
+        self.guild = guild
+        self._category = category
+        self.category_id = category.id if category is not None else None
+        self.position = 0
+        self._overwrites = []
+        self.user_limit = 0
+        self._test_members = []
+        self.edits = []
+        self.permission_calls = []
+        self.delete_calls = 0
+
+    @property
+    def members(self) -> list:
+        return list(self._test_members)
+
+    @property
+    def category(self) -> FakeCategory | None:  # type: ignore[override]
+        return self._category
+
+    @property
+    def type(self) -> discord.ChannelType:  # type: ignore[override]
+        return discord.ChannelType.voice
+
+    def permissions_for(self, _obj) -> discord.Permissions:
+        return discord.Permissions(view_channel=True, connect=True, manage_channels=True, move_members=True)
+
+    async def edit(self, **kwargs) -> None:
+        self.edits.append(kwargs)
+        for key in ("name", "user_limit"):
+            if key in kwargs:
+                setattr(self, key, kwargs[key])
+
+    async def set_permissions(self, target, *, overwrite=None, reason: str | None = None) -> None:
+        self.permission_calls.append({"target": target, "overwrite": overwrite, "reason": reason})
+
+    async def delete(self, reason: str | None = None) -> None:
+        self.delete_calls += 1
+        self.guild.remove_channel(self)
+
+
+class FakeGuild:
+    def __init__(self, *, bot_permissions: discord.Permissions | None = None) -> None:
+        self.id = GUILD
+        self.name = "テストサーバー"
+        self.default_role = FakeRole(GUILD, "@everyone", default=True)
+        self.roles = [self.default_role]
+        self.channels: list = []
+        self._channels: dict[int, object] = {}
+        self._members: dict[int, FakeMember] = {}
+        self.created: list[dict] = []
+        self._next_id = 5000
+        self.me = SimpleNamespace(
+            id=999,
+            top_role=SimpleNamespace(position=50, name="Moriq"),
+            guild_permissions=bot_permissions
+            or discord.Permissions(manage_channels=True, move_members=True, send_messages=True),
+        )
+
+    def add_channel(self, channel) -> None:
+        self.channels.append(channel)
+        self._channels[int(channel.id)] = channel
+        category = channel._category if isinstance(channel, FakeVoiceChannel) else None
+        if isinstance(category, FakeCategory) and channel not in category._test_channels:
+            category._test_channels.append(channel)
+
+    def remove_channel(self, channel) -> None:
+        self.channels = [item for item in self.channels if int(item.id) != int(channel.id)]
+        self._channels.pop(int(channel.id), None)
+        category = channel._category if isinstance(channel, FakeVoiceChannel) else None
+        if isinstance(category, FakeCategory) and channel in category._test_channels:
+            category._test_channels.remove(channel)
+
+    def add_member(self, member: FakeMember) -> FakeMember:
+        self._members[int(member.id)] = member
+        return member
+
+    def get_channel(self, channel_id: int):
+        return self._channels.get(int(channel_id))
+
+    def get_member(self, member_id: int):
+        return self._members.get(int(member_id))
+
+    async def create_voice_channel(self, name, *, category=None, user_limit=0, reason=None):
+        self._next_id += 1
+        channel = FakeVoiceChannel(self._next_id, name, self, category)
+        channel.user_limit = user_limit
+        self.add_channel(channel)
+        self.created.append(
+            {"channel": channel, "name": name, "category": category, "user_limit": user_limit, "reason": reason}
+        )
+        return channel
+
+
+class FakeResponse:
+    def __init__(self) -> None:
+        self.sent: list[dict] = []
+        self.modals: list = []
+        self.done = False
+
+    def is_done(self) -> bool:
+        return self.done
+
+    async def send_message(self, **kwargs):
+        self.sent.append(kwargs)
+        self.done = True
+
+    async def send_modal(self, modal) -> None:
+        self.modals.append(modal)
+        self.done = True
+
+    async def defer(self, **kwargs) -> None:
+        self.done = True
+
+
+class FakeFollowup:
+    def __init__(self) -> None:
+        self.sent: list[dict] = []
+
+    async def send(self, **kwargs) -> None:
+        self.sent.append(kwargs)
+
+
+def make_interaction(
+    bot,
+    guild: FakeGuild,
+    member: FakeMember,
+    *,
+    message: FakeMessage | None = None,
+    data: dict | None = None,
+    kind: discord.InteractionType = discord.InteractionType.component,
+):
+    return SimpleNamespace(
+        client=bot,
+        guild=guild,
+        user=member,
+        message=message,
+        data=data or {},
+        type=kind,
+        response=FakeResponse(),
+        followup=FakeFollowup(),
+    )
+
+
+def build_guild(*, bot_permissions: discord.Permissions | None = None, with_panel: bool = True) -> FakeGuild:
+    guild = FakeGuild(bot_permissions=bot_permissions)
+    category = FakeCategory(CATEGORY_ID, "ボイス", guild)
+    guild.add_channel(category)
+    hub = FakeVoiceChannel(HUB_ID, "➕ 部屋を作る", guild, category)
+    guild.add_channel(hub)
+    if with_panel:
+        guild.add_channel(FakeTextChannel(PANEL_ID, "部屋パネル", guild))
+    return guild
+
+
+async def enable(bot, *, guild: FakeGuild | None = None, **overrides):
+    values = {
+        "hub_channel_id": HUB_ID,
+        "category_id": CATEGORY_ID,
+        "panel_channel_id": PANEL_ID,
+        "name_template": "{user} の部屋",
+        "default_user_limit": 0,
+        "max_rooms": 20,
+        "delete_when_empty": True,
+        "cleanup_on_startup": True,
+        "enabled": True,
+    }
+    values.update(overrides)
+    return await tempvoice_service.save_settings(bot.db, GUILD, **values)
+
+
+def temp_voice_cog(bot):
+    cog = bot.get_cog("TempVoice")
+    assert cog is not None
+    assert type(cog).__name__ == "TempVoice"
+    return cog
+
+
+async def make_room(bot, guild: FakeGuild, member: FakeMember, *, channel_id: int = VOICE_ID, **kwargs):
+    """部屋とパネルを実物と同じ順で用意する（作成の細部は作成のテストで見る）。"""
+    category = guild.get_channel(CATEGORY_ID)
+    channel = FakeVoiceChannel(channel_id, f"{member.display_name} の部屋", guild, category)
+    guild.add_channel(channel)
+    channel._test_members.append(member)
+    await tempvoice_service.add_room(
+        bot.db,
+        GUILD,
+        channel.id,
+        member.id,
+        hub_channel_id=HUB_ID,
+        name=channel.name,
+        user_limit=kwargs.get("user_limit", 0),
+    )
+    panel = guild.get_channel(PANEL_ID)
+    message = await panel.send(embed=SimpleNamespace(), view=None)
+    return await tempvoice_service.update_room(
+        bot.db, channel.id, control_channel_id=PANEL_ID, control_message_id=message.id
+    )
+
+
+def panel_interaction(bot, guild: FakeGuild, member: FakeMember, room, *, data: dict | None = None):
+    panel = guild.get_channel(room.control_channel_id)
+    return make_interaction(bot, guild, member, message=panel.messages[room.control_message_id], data=data)
+
+
+def _overwrite_for(channel: FakeVoiceChannel, target):
+    """その対象（`@everyone` ロール・メンバー）に最後に設定した上書き。"""
+    for call in reversed(channel.permission_calls):
+        if getattr(call["target"], "id", None) == getattr(target, "id", None):
+            return call["overwrite"]
+    return None
+
+
+# --------------------------------------------------------------------------- #
+# 作成
+# --------------------------------------------------------------------------- #
+async def test_hub_join_creates_a_room_posts_a_panel_and_moves_the_owner(bot):
+    guild = build_guild()
+    await enable(bot)
+    member = guild.add_member(FakeMember(guild, member_id=OWNER_ID))
+    await temp_voice_cog(bot).handle_hub_join(member)
+
+    assert len(guild.created) == 1
+    channel = guild.created[0]["channel"]
+    assert channel.name == "ゆうし の部屋"
+    assert guild.created[0]["category"].id == CATEGORY_ID
+    assert member.moved == [channel]
+    room = await tempvoice_service.get_room_by_owner(bot.db, GUILD, OWNER_ID)
+    assert room.channel_id == channel.id
+    assert room.has_panel
+    panel = guild.get_channel(PANEL_ID)
+    assert len(panel.sent_messages) == 1
+    assert panel.sent_messages[0]["view"] is not None
+
+
+async def test_two_simultaneous_joins_create_only_one_room(bot):
+    guild = build_guild()
+    await enable(bot)
+    member = guild.add_member(FakeMember(guild, member_id=OWNER_ID))
+    cog = temp_voice_cog(bot)
+    await asyncio.gather(cog.handle_hub_join(member), cog.handle_hub_join(member))
+    assert len(guild.created) == 1
+    assert await tempvoice_service.count_owned(bot.db, GUILD, OWNER_ID) == 1
+
+
+async def test_two_users_racing_for_the_last_slot_create_only_one_room(bot):
+    """残り 1 室のとき、2 人が同時に入っても上限を超えて作らない（ギルド単位のロック）。"""
+    guild = build_guild()
+    await enable(bot, max_rooms=1)
+    first = guild.add_member(FakeMember(guild, member_id=OWNER_ID))
+    second = guild.add_member(FakeMember(guild, member_id=MEMBER_ID))
+    cog = temp_voice_cog(bot)
+    await asyncio.gather(cog.handle_hub_join(first), cog.handle_hub_join(second))
+    assert len(guild.created) == 1
+    assert await tempvoice_service.count_rooms(bot.db, GUILD) == 1
+
+
+async def test_hub_join_reuses_an_existing_room(bot):
+    guild = build_guild()
+    await enable(bot)
+    member = guild.add_member(FakeMember(guild, member_id=OWNER_ID))
+    room = await make_room(bot, guild, member)
+    existing = guild.get_channel(room.channel_id)
+    member._voice_channel = None
+    await temp_voice_cog(bot).handle_hub_join(member)
+    assert guild.created == []
+    assert member.moved == [existing]
+
+
+async def test_hub_join_replaces_a_stale_record(bot):
+    guild = build_guild()
+    await enable(bot)
+    member = guild.add_member(FakeMember(guild, member_id=OWNER_ID))
+    await tempvoice_service.add_room(bot.db, GUILD, 4444, OWNER_ID)  # チャンネルが無い記録
+    await temp_voice_cog(bot).handle_hub_join(member)
+    assert len(guild.created) == 1
+    assert await tempvoice_service.get_room(bot.db, 4444) is None
+
+
+async def test_hub_join_refuses_when_the_guild_limit_is_reached(bot):
+    guild = build_guild()
+    await enable(bot, max_rooms=1)
+    other = guild.add_member(FakeMember(guild, member_id=702))
+    await make_room(bot, guild, other, channel_id=4444)
+    member = guild.add_member(FakeMember(guild, member_id=OWNER_ID))
+    await temp_voice_cog(bot).handle_hub_join(member)
+    assert guild.created == []
+    assert member.dms and "上限" in member.dms[0]["embed"].description
+    assert await tempvoice_service.get_room_by_owner(bot.db, GUILD, OWNER_ID) is None
+
+
+async def test_hub_join_refuses_at_the_category_channel_limit(bot):
+    guild = build_guild()
+    await enable(bot)
+    category = guild.get_channel(CATEGORY_ID)
+    category._test_channels.extend(SimpleNamespace(id=10_000 + index) for index in range(50))
+    member = guild.add_member(FakeMember(guild, member_id=OWNER_ID))
+    await temp_voice_cog(bot).handle_hub_join(member)
+    assert guild.created == []
+    assert member.dms and "カテゴリ" in member.dms[0]["embed"].description
+
+
+async def test_hub_join_refuses_without_the_move_members_permission(bot):
+    guild = build_guild(bot_permissions=discord.Permissions(manage_channels=True))
+    await enable(bot)
+    member = guild.add_member(FakeMember(guild, member_id=OWNER_ID))
+    await temp_voice_cog(bot).handle_hub_join(member)
+    assert guild.created == []
+    assert member.dms and "メンバーを移動" in member.dms[0]["embed"].description
+
+
+async def test_hub_join_ignores_disabled_guilds_and_bots(bot):
+    guild = build_guild()
+    await enable(bot, enabled=False)
+    member = guild.add_member(FakeMember(guild, member_id=OWNER_ID))
+    await temp_voice_cog(bot).on_voice_state_update(
+        member,
+        SimpleNamespace(channel=None),
+        SimpleNamespace(channel=guild.get_channel(HUB_ID)),
+    )
+    assert guild.created == []
+
+
+# --------------------------------------------------------------------------- #
+# 空室の削除・部屋主の譲渡
+# --------------------------------------------------------------------------- #
+async def test_an_empty_room_is_deleted_only_once(bot):
+    guild = build_guild()
+    await enable(bot)
+    owner = guild.add_member(FakeMember(guild, member_id=OWNER_ID))
+    room = await make_room(bot, guild, owner)
+    channel = guild.get_channel(room.channel_id)
+    channel._test_members.clear()
+    cog = temp_voice_cog(bot)
+    await asyncio.gather(cog.handle_room_leave(owner, channel), cog.handle_room_leave(owner, channel))
+    assert channel.delete_calls == 1
+    assert await tempvoice_service.get_room(bot.db, room.channel_id) is None
+    panel = guild.get_channel(PANEL_ID)
+    assert panel.messages[room.control_message_id].deleted is True
+
+
+async def test_a_room_that_someone_joined_is_not_deleted(bot):
+    guild = build_guild()
+    await enable(bot)
+    owner = guild.add_member(FakeMember(guild, member_id=OWNER_ID))
+    early = guild.add_member(FakeMember(guild, member_id=MEMBER_ID, joined_at=datetime.now(UTC) - timedelta(hours=1)))
+    late = guild.add_member(FakeMember(guild, member_id=702, joined_at=datetime.now(UTC)))
+    room = await make_room(bot, guild, owner)
+    channel = guild.get_channel(room.channel_id)
+    channel._test_members[:] = [early, late]
+    await temp_voice_cog(bot).handle_room_leave(owner, channel)
+    assert channel.delete_calls == 0
+    updated = await tempvoice_service.get_room(bot.db, room.channel_id)
+    assert updated is not None
+    assert updated.owner_id == MEMBER_ID  # いちばん早く入った人へ譲る
+
+
+async def test_the_hub_channel_is_never_deleted(bot):
+    guild = build_guild()
+    await enable(bot)
+    member = guild.add_member(FakeMember(guild, member_id=OWNER_ID))
+    hub = guild.get_channel(HUB_ID)
+    await temp_voice_cog(bot).handle_room_leave(member, hub)
+    assert hub.delete_calls == 0
+    assert await tempvoice_service.list_rooms(bot.db, GUILD) == []
+
+
+async def test_a_room_is_kept_when_auto_delete_is_off(bot):
+    guild = build_guild()
+    await enable(bot, delete_when_empty=False)
+    owner = guild.add_member(FakeMember(guild, member_id=OWNER_ID))
+    room = await make_room(bot, guild, owner)
+    channel = guild.get_channel(room.channel_id)
+    channel._test_members.clear()
+    await temp_voice_cog(bot).handle_room_leave(owner, channel)
+    assert channel.delete_calls == 0
+    assert await tempvoice_service.get_room(bot.db, room.channel_id) is not None
+
+
+# --------------------------------------------------------------------------- #
+# 再起動後の孤児掃除
+# --------------------------------------------------------------------------- #
+async def test_startup_cleanup_removes_missing_and_empty_rooms_and_keeps_used_ones(bot):
+    guild = build_guild()
+    await enable(bot)
+    owner = guild.add_member(FakeMember(guild, member_id=OWNER_ID))
+    used = await make_room(bot, guild, owner, channel_id=4444)
+    await tempvoice_service.add_room(bot.db, GUILD, 5555, 703)  # 存在しないチャンネル
+    idle_owner = guild.add_member(FakeMember(guild, member_id=704))
+    idle = await make_room(bot, guild, idle_owner, channel_id=6666)
+    guild.get_channel(idle.channel_id)._test_members.clear()
+
+    result = await temp_voice_cog(bot).sync_orphans([guild])
+
+    assert result["removed"] == 2
+    assert await tempvoice_service.get_room(bot.db, 5555) is None
+    assert await tempvoice_service.get_room(bot.db, idle.channel_id) is None
+    assert (await tempvoice_service.get_room(bot.db, used.channel_id)).owner_id == owner.id
+
+
+async def test_startup_cleanup_can_be_turned_off(bot):
+    guild = build_guild()
+    await enable(bot, cleanup_on_startup=False)
+    owner = guild.add_member(FakeMember(guild, member_id=OWNER_ID))
+    room = await make_room(bot, guild, owner)
+    guild.get_channel(room.channel_id)._test_members.clear()
+    await tempvoice_service.add_room(bot.db, GUILD, 5555, 703)
+
+    result = await temp_voice_cog(bot).sync_orphans([guild])
+
+    assert result == {"removed": 1, "kept": 1}  # 消えたチャンネルの記録だけ消す
+    assert await tempvoice_service.get_room(bot.db, room.channel_id) is not None
+
+
+# --------------------------------------------------------------------------- #
+# コントロールパネル
+# --------------------------------------------------------------------------- #
+async def test_panel_actions_are_refused_for_other_members(bot):
+    guild = build_guild()
+    await enable(bot)
+    owner = guild.add_member(FakeMember(guild, member_id=OWNER_ID))
+    room = await make_room(bot, guild, owner)
+    stranger = guild.add_member(FakeMember(guild, member_id=MEMBER_ID))
+    interaction = panel_interaction(bot, guild, stranger, room)
+    await temp_voice_cog(bot).handle_panel_action(interaction, "lock")
+    embed = interaction.response.sent[0]["embed"]
+    assert "部屋主" in embed.description
+    assert await tempvoice_service.get_room(bot.db, room.channel_id) is not None
+    assert (await tempvoice_service.get_room(bot.db, room.channel_id)).locked is False
+
+
+async def test_the_owner_can_lock_and_hide_the_room(bot):
+    guild = build_guild()
+    await enable(bot)
+    owner = guild.add_member(FakeMember(guild, member_id=OWNER_ID))
+    room = await make_room(bot, guild, owner)
+    channel = guild.get_channel(room.channel_id)
+    cog = temp_voice_cog(bot)
+
+    await cog.handle_panel_action(panel_interaction(bot, guild, owner, room), "lock")
+    updated = await tempvoice_service.get_room(bot.db, room.channel_id)
+    assert updated.locked is True
+    everyone_overwrite = _overwrite_for(channel, guild.default_role)
+    assert everyone_overwrite.connect is False
+
+    await cog.handle_panel_action(panel_interaction(bot, guild, owner, updated), "hide")
+    updated = await tempvoice_service.get_room(bot.db, room.channel_id)
+    assert updated.hidden is True
+    assert _overwrite_for(channel, guild.default_role).view_channel is False
+    # 部屋主は非表示でも入れるよう、個別の許可が付く（危険な権限は渡さない）。
+    owner_overwrite = _overwrite_for(channel, SimpleNamespace(id=owner.id))
+    assert owner_overwrite.view_channel is True and owner_overwrite.manage_channels is None
+
+    await cog.handle_panel_action(panel_interaction(bot, guild, owner, updated), "lock")
+    await cog.handle_panel_action(panel_interaction(bot, guild, owner, updated), "hide")
+    updated = await tempvoice_service.get_room(bot.db, room.channel_id)
+    assert (updated.locked, updated.hidden) == (False, False)
+    assert _overwrite_for(channel, guild.default_role) is None
+
+
+async def test_a_manager_can_operate_the_panel(bot):
+    guild = build_guild()
+    await enable(bot)
+    owner = guild.add_member(FakeMember(guild, member_id=OWNER_ID))
+    room = await make_room(bot, guild, owner)
+    manager = guild.add_member(FakeMember(guild, member_id=MEMBER_ID, admin=True))
+    await temp_voice_cog(bot).handle_panel_action(panel_interaction(bot, guild, manager, room), "lock")
+    assert (await tempvoice_service.get_room(bot.db, room.channel_id)).locked is True
+
+
+async def test_the_limit_modal_changes_the_channel_user_limit(bot):
+    guild = build_guild()
+    await enable(bot)
+    owner = guild.add_member(FakeMember(guild, member_id=OWNER_ID))
+    room = await make_room(bot, guild, owner)
+    channel = guild.get_channel(room.channel_id)
+    interaction = panel_interaction(bot, guild, owner, room)
+    await temp_voice_cog(bot).handle_panel_action(interaction, "limit")
+    assert interaction.response.modals and interaction.response.modals[0].custom_id == "tempvoice:modal:limit"
+
+    await temp_voice_cog(bot).handle_limit_submit(interaction, "5")
+    assert channel.edits[-1]["user_limit"] == 5
+    assert (await tempvoice_service.get_room(bot.db, room.channel_id)).user_limit == 5
+
+    second = panel_interaction(bot, guild, owner, room)
+    await temp_voice_cog(bot).handle_limit_submit(second, "100")
+    assert "人数制限" in second.response.sent[-1]["embed"].description
+
+
+async def test_the_rename_modal_sanitizes_the_name(bot):
+    guild = build_guild()
+    await enable(bot)
+    owner = guild.add_member(FakeMember(guild, member_id=OWNER_ID))
+    room = await make_room(bot, guild, owner)
+    channel = guild.get_channel(room.channel_id)
+    interaction = panel_interaction(bot, guild, owner, room)
+    await temp_voice_cog(bot).handle_panel_action(interaction, "rename")
+    assert interaction.response.modals[0].custom_id == "tempvoice:modal:rename"
+
+    await temp_voice_cog(bot).handle_rename_submit(interaction, "@everyone ようこそ\n部屋")
+    assert channel.edits[-1]["name"] == "everyone ようこそ 部屋"
+    assert (await tempvoice_service.get_room(bot.db, room.channel_id)).name == "everyone ようこそ 部屋"
+
+
+async def test_the_modal_submit_is_handled_through_on_interaction(bot):
+    guild = build_guild()
+    await enable(bot)
+    owner = guild.add_member(FakeMember(guild, member_id=OWNER_ID))
+    room = await make_room(bot, guild, owner)
+    panel = guild.get_channel(PANEL_ID)
+    interaction = make_interaction(
+        bot,
+        guild,
+        owner,
+        message=panel.messages[room.control_message_id],
+        data={
+            "custom_id": "tempvoice:modal:limit",
+            "components": [
+                {"type": 18, "component": {"type": 4, "custom_id": "tempvoice:modal:limit_value", "value": "3"}}
+            ],
+        },
+        kind=discord.InteractionType.modal_submit,
+    )
+    await temp_voice_cog(bot).on_interaction(interaction)
+    assert (await tempvoice_service.get_room(bot.db, room.channel_id)).user_limit == 3
+
+
+async def test_a_member_can_claim_a_room_whose_owner_left(bot):
+    guild = build_guild()
+    await enable(bot)
+    owner = guild.add_member(FakeMember(guild, member_id=OWNER_ID))
+    member = guild.add_member(FakeMember(guild, member_id=MEMBER_ID))
+    room = await make_room(bot, guild, owner)
+    channel = guild.get_channel(room.channel_id)
+    channel._test_members[:] = [member]
+    interaction = panel_interaction(bot, guild, member, room)
+    await temp_voice_cog(bot).handle_panel_action(interaction, "claim")
+    assert (await tempvoice_service.get_room(bot.db, room.channel_id)).owner_id == MEMBER_ID
+    assert "部屋主になりました" in interaction.response.sent[0]["embed"].title
+
+
+async def test_claim_is_refused_while_the_owner_is_present(bot):
+    guild = build_guild()
+    await enable(bot)
+    owner = guild.add_member(FakeMember(guild, member_id=OWNER_ID))
+    member = guild.add_member(FakeMember(guild, member_id=MEMBER_ID))
+    room = await make_room(bot, guild, owner)
+    guild.get_channel(room.channel_id)._test_members[:] = [owner, member]
+    interaction = panel_interaction(bot, guild, member, room)
+    await temp_voice_cog(bot).handle_panel_action(interaction, "claim")
+    assert (await tempvoice_service.get_room(bot.db, room.channel_id)).owner_id == OWNER_ID
+
+
+async def test_transfer_and_kick_use_the_select_values(bot):
+    guild = build_guild()
+    await enable(bot)
+    owner = guild.add_member(FakeMember(guild, member_id=OWNER_ID))
+    member = guild.add_member(FakeMember(guild, member_id=MEMBER_ID))
+    room = await make_room(bot, guild, owner)
+    channel = guild.get_channel(room.channel_id)
+    channel._test_members[:] = [owner, member]
+    owner._voice_channel = channel
+    member._voice_channel = channel
+
+    # 部屋にいない人へは譲れない。
+    interaction = panel_interaction(bot, guild, owner, room, data={"values": ["999"]})
+    await temp_voice_cog(bot).handle_panel_action(interaction, "transfer")
+    assert "この部屋にいる人" in interaction.response.sent[0]["embed"].description
+
+    interaction = panel_interaction(bot, guild, owner, room, data={"values": [str(MEMBER_ID)]})
+    await temp_voice_cog(bot).handle_panel_action(interaction, "transfer")
+    assert (await tempvoice_service.get_room(bot.db, room.channel_id)).owner_id == MEMBER_ID
+
+    # 部屋主はキックできない。
+    interaction = panel_interaction(bot, guild, member, room, data={"values": [str(MEMBER_ID)]})
+    await temp_voice_cog(bot).handle_panel_action(interaction, "kick")
+    assert "部屋主は部屋から出せません" in interaction.response.sent[0]["embed"].description
+
+    interaction = panel_interaction(bot, guild, member, room, data={"values": [str(OWNER_ID)]})
+    await temp_voice_cog(bot).handle_panel_action(interaction, "kick")
+    assert owner.moved == [None]
+    assert "部屋から出しました" in interaction.response.sent[0]["embed"].title
+
+
+async def test_kicking_someone_outside_the_room_is_refused(bot):
+    guild = build_guild()
+    await enable(bot)
+    owner = guild.add_member(FakeMember(guild, member_id=OWNER_ID))
+    outsider = guild.add_member(FakeMember(guild, member_id=MEMBER_ID))
+    room = await make_room(bot, guild, owner)
+    interaction = panel_interaction(bot, guild, owner, room, data={"values": [str(MEMBER_ID)]})
+    await temp_voice_cog(bot).handle_panel_action(interaction, "kick")
+    assert outsider.moved == []
+    assert "この部屋にいません" in interaction.response.sent[0]["embed"].description
+
+
+async def test_a_stale_panel_is_reported(bot):
+    guild = build_guild()
+    await enable(bot)
+    owner = guild.add_member(FakeMember(guild, member_id=OWNER_ID))
+    room = await make_room(bot, guild, owner)
+    interaction = panel_interaction(bot, guild, owner, room)
+    await tempvoice_service.remove_room(bot.db, room.channel_id)
+    await temp_voice_cog(bot).handle_panel_action(interaction, "lock")
+    assert "この部屋は終了しました" in interaction.response.sent[0]["embed"].title
+
+
+# --------------------------------------------------------------------------- #
+# 設定の削除・監査ログ
+# --------------------------------------------------------------------------- #
+async def test_delete_removes_the_rooms_and_the_settings(bot):
+    guild = build_guild()
+    await enable(bot)
+    owner = guild.add_member(FakeMember(guild, member_id=OWNER_ID))
+    first = await make_room(bot, guild, owner, channel_id=4444)
+    member = guild.add_member(FakeMember(guild, member_id=MEMBER_ID))
+    second = await make_room(bot, guild, member, channel_id=5555)
+    manager = guild.add_member(FakeMember(guild, member_id=703, admin=True))
+    interaction = make_interaction(bot, guild, manager)
+    await temp_voice_cog(bot).handle_delete_confirmation(interaction, confirm=True)
+
+    assert guild.get_channel(first.channel_id) is None
+    assert guild.get_channel(second.channel_id) is None
+    assert await tempvoice_service.list_rooms(bot.db, GUILD) == []
+    assert await tempvoice_service.has_settings(bot.db, GUILD) is False
+    assert "削除しました" in interaction.response.sent[0]["embed"].title
+
+
+async def test_delete_is_refused_for_members_without_manage_channels(bot):
+    guild = build_guild()
+    await enable(bot)
+    owner = guild.add_member(FakeMember(guild, member_id=OWNER_ID))
+    room = await make_room(bot, guild, owner)
+    interaction = make_interaction(bot, guild, owner)
+    await temp_voice_cog(bot).handle_delete_confirmation(interaction, confirm=True)
+    assert "権限" in interaction.response.sent[0]["embed"].description
+    assert await tempvoice_service.get_room(bot.db, room.channel_id) is not None
+
+
+async def test_events_are_written_to_the_audit_log_when_it_is_on(bot):
+    guild = build_guild()
+    await audit_service.save_config(bot.db, GUILD, enabled=True, log_channel_id=556)
+    member = guild.add_member(FakeMember(guild, member_id=OWNER_ID))
+    await temp_voice_cog(bot).record(guild, "tempvoice_create", actor=member, detail={"channel_id": 123})
+    async with bot.db.read() as conn:
+        cursor = await conn.execute("SELECT event_type, target_id FROM audit_log_events WHERE guild_id = ?", (GUILD,))
+        rows = await cursor.fetchall()
+        await cursor.close()
+    assert [(row["event_type"], row["target_id"]) for row in rows] == [("tempvoice_create", 123)]
+
+
+async def test_events_are_not_written_when_the_audit_log_is_off(bot):
+    guild = build_guild()
+    member = guild.add_member(FakeMember(guild, member_id=OWNER_ID))
+    await temp_voice_cog(bot).record(guild, "tempvoice_create", actor=member, detail={"channel_id": 123})
+    async with bot.db.read() as conn:
+        cursor = await conn.execute("SELECT COUNT(*) AS total FROM audit_log_events")
+        row = await cursor.fetchone()
+        await cursor.close()
+    assert int(row["total"]) == 0
+
+
+async def test_the_panel_view_is_persistent_and_named_as_documented(bot):
+    cog = temp_voice_cog(bot)
+    views = [view for view in bot.persistent_views if type(view).__name__ == "TempVoicePanelView"]
+    assert views and views[0].timeout is None
+    ids = {child.custom_id for child in views[0].children if getattr(child, "custom_id", None)}
+    assert ids == {
+        "tempvoice:panel:lock",
+        "tempvoice:panel:hide",
+        "tempvoice:panel:limit",
+        "tempvoice:panel:rename",
+        "tempvoice:panel:claim",
+        "tempvoice:panel:transfer",
+        "tempvoice:panel:kick",
+    }
+    assert cog is not None
+
+
+def test_slash_tempvoice_guide_is_registered_as_the_fallback(bot):
+    group = bot.get_command("tempvoice")
+    assert group is not None
+    assert group.invoke_without_command is True
+    assert group.fallback == "guide"
+
+
+# --------------------------------------------------------------------------- #
+# Web
+# --------------------------------------------------------------------------- #
+def _channel(channel_id: int, name: str, kind: str = "text", **extra):
+    values = {"id": channel_id, "name": name, "type": kind, "private": False, "nsfw": False, "restricted": False}
+    values.update(extra)
+    return values
+
+
+SNAPSHOT = {
+    "ready": True,
+    "guilds": [
+        {
+            "id": GUILD,
+            "name": "管理サーバー",
+            "bot_top_role_position": 50,
+            "bot_permissions": (1 << 4) | (1 << 24) | (1 << 11),
+            "channels": [
+                _channel(PANEL_ID, "general"),
+                _channel(556, "mod-log", private=True),
+                _channel(HUB_ID, "➕ 部屋を作る", "voice"),
+                _channel(CATEGORY_ID, "ボイス", "category"),
+                _channel(
+                    VOICE_ID,
+                    "ゆうし の部屋",
+                    "voice",
+                    voice_members=[{"id": OWNER_ID, "name": "ゆうし"}],
+                ),
+            ],
+            "roles": [
+                {
+                    "id": 77,
+                    "name": "@everyone",
+                    "position": 0,
+                    "permissions": 0,
+                    "managed": False,
+                    "is_default": True,
+                    "channel_overwrites": {},
+                }
+            ],
+        },
+        {
+            "id": MANAGE_GUILD_ONLY,
+            "name": "管理権限",
+            "bot_top_role_position": 50,
+            "bot_permissions": (1 << 4) | (1 << 24),
+            "channels": [_channel(PANEL_ID, "general"), _channel(HUB_ID, "hub", "voice")],
+            "roles": [],
+        },
+    ],
+    "latency_ms": 5,
+}
+
+
+@pytest.fixture
+def snapshot():
+    bot_bridge.set_snapshot(SNAPSHOT)
+    try:
+        yield
+    finally:
+        bot_bridge.set_snapshot({"ready": False, "guilds": [], "latency_ms": None})
+
+
+def _app(path):
+    return create_app(settings=web_settings(path.parent), oauth_client=FakeOAuth())
+
+
+def _redirect_error(response) -> str:
+    assert response.status_code == 302, response.text
+    location = response.headers["location"]
+    assert "error=" in location, location
+    return unquote(location)
+
+
+def _form(csrf: str, **overrides) -> dict:
+    values = {
+        "csrf": csrf,
+        "enabled": "1",
+        "hub_channel_id": str(HUB_ID),
+        "category_id": str(CATEGORY_ID),
+        "panel_channel_id": str(PANEL_ID),
+        "name_template": "{user} の部屋",
+        "default_user_limit": "0",
+        "max_rooms": "20",
+        "delete_when_empty": "1",
+        "cleanup_on_startup": "1",
+        "version": "",
+    }
+    values.update(overrides)
+    return values
+
+
+async def _settings(path) -> tempvoice_service.TempVoiceSettings:
+    database = Database(path)
+    await database.connect()
+    try:
+        return await tempvoice_service.get_settings(database, GUILD)
+    finally:
+        await database.close()
+
+
+async def _seed_room(path) -> None:
+    database = Database(path)
+    await database.connect()
+    try:
+        await tempvoice_service.add_room(database, GUILD, VOICE_ID, OWNER_ID, name="ゆうし の部屋")
+    finally:
+        await database.close()
+
+
+def test_tempvoice_page_renders_settings_and_active_rooms(seeded, snapshot):  # noqa: F811
+    with TestClient(_app(seeded)) as client:
+        login(client)
+        page = client.get(f"/guilds/{GUILD}/tempvoice")
+        assert page.status_code == 200
+        assert "自動ボイスチャンネル" in page.text
+        assert "➕ 部屋を作る" in page.text
+        assert "🧩 機能設定" in page.text
+
+
+def test_tempvoice_page_lists_the_active_room_with_the_owner(seeded, snapshot):  # noqa: F811
+    asyncio.run(_seed_room(seeded))
+    with TestClient(_app(seeded)) as client:
+        login(client)
+        page = client.get(f"/guilds/{GUILD}/tempvoice").text
+        assert "ゆうし の部屋" in page
+        assert "ゆうし" in page
+        assert "🟢 公開" in page
+
+
+def test_tempvoice_page_renders_without_the_bot(seeded):  # noqa: F811
+    with TestClient(_app(seeded)) as client:
+        login(client)
+        page = client.get(f"/guilds/{GUILD}/tempvoice")
+        assert page.status_code == 200
+        assert "Bot がこのサーバーに参加していない" in page.text
+
+
+def test_tempvoice_page_requires_permission(seeded, snapshot):  # noqa: F811
+    with TestClient(_app(seeded)) as client:
+        login(client)
+        assert client.get(f"/guilds/{NO_PERMISSION_GUILD}/tempvoice").status_code == 403
+
+
+def test_tempvoice_save_stores_the_settings_and_records_an_audit_log(seeded, snapshot):  # noqa: F811
+    with TestClient(_app(seeded)) as client:
+        me = login(client)
+        response = client.post(
+            f"/guilds/{GUILD}/tempvoice",
+            data=_form(me["csrf"], name_template="{user}の部屋", default_user_limit="4", max_rooms="8"),
+            follow_redirects=False,
+        )
+        assert response.status_code == 302
+        assert response.headers["location"].endswith("?saved=1")
+    settings = asyncio.run(_settings(seeded))
+    assert settings.enabled is True
+    assert settings.hub_channel_id == HUB_ID
+    assert settings.default_user_limit == 4
+    assert settings.max_rooms == 8
+    assert settings.name_template == "{user}の部屋"
+
+
+def test_tempvoice_save_requires_csrf(seeded, snapshot):  # noqa: F811
+    with TestClient(_app(seeded)) as client:
+        login(client)
+        response = client.post(f"/guilds/{GUILD}/tempvoice", data=_form("wrong"), follow_redirects=False)
+        assert response.status_code == 403
+
+
+def test_tempvoice_save_rejects_a_hub_that_is_not_a_voice_channel(seeded, snapshot):  # noqa: F811
+    with TestClient(_app(seeded)) as client:
+        me = login(client)
+        response = client.post(
+            f"/guilds/{GUILD}/tempvoice",
+            data=_form(me["csrf"], hub_channel_id=str(PANEL_ID)),
+            follow_redirects=False,
+        )
+        assert "ボイスチャンネル" in _redirect_error(response)
+
+
+def test_tempvoice_save_rejects_a_category_that_is_not_a_category(seeded, snapshot):  # noqa: F811
+    with TestClient(_app(seeded)) as client:
+        me = login(client)
+        response = client.post(
+            f"/guilds/{GUILD}/tempvoice",
+            data=_form(me["csrf"], category_id=str(HUB_ID)),
+            follow_redirects=False,
+        )
+        assert "カテゴリ" in _redirect_error(response)
+
+
+def test_tempvoice_save_rejects_a_stale_version(seeded, snapshot):  # noqa: F811
+    with TestClient(_app(seeded)) as client:
+        me = login(client)
+        client.post(f"/guilds/{GUILD}/tempvoice", data=_form(me["csrf"]), follow_redirects=False)
+        response = client.post(
+            f"/guilds/{GUILD}/tempvoice",
+            data=_form(me["csrf"], max_rooms="30", version="2000-01-01T00:00:00+00:00"),
+            follow_redirects=False,
+        )
+        assert "他の操作" in _redirect_error(response)
+
+
+def test_tempvoice_save_requires_manage_channels(seeded, snapshot):  # noqa: F811
+    with TestClient(_app(seeded)) as client:
+        me = login(client)
+        response = client.post(
+            f"/guilds/{MANAGE_GUILD_ONLY}/tempvoice",
+            data=_form(me["csrf"], hub_channel_id=str(HUB_ID)),
+            follow_redirects=False,
+        )
+        assert "チャンネルを管理" in _redirect_error(response)
+
+
+def test_tempvoice_save_rejects_invalid_numbers(seeded, snapshot):  # noqa: F811
+    with TestClient(_app(seeded)) as client:
+        me = login(client)
+        response = client.post(
+            f"/guilds/{GUILD}/tempvoice", data=_form(me["csrf"], max_rooms="0"), follow_redirects=False
+        )
+        assert "同時に作れる" in _redirect_error(response)

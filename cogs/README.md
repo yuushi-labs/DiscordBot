@@ -2,7 +2,7 @@
 
 **このリポジトリの Cogs 構成をひと目で分かるようにするカタログです。**
 
-> 第 1 弾（コア土台・オーナー Cog・`/setup`・管理・荒らし対策）、第 2 弾（ページ制 `/help`・ロールパネル・ウェルカム・チケット・投票・リマインダー・タグ・AFK・抽選・便利ツール・情報統計）、第 3 弾（人気 Bot の口コミを踏まえた UX 改良と Web ダッシュボード）、第 9 弾（レベル・XP `levels`）・第 10 弾（スティッキーメッセージ `sticky`）・第 11 弾の第 1 段階（サーバー構成バックアップ `backup`）・バックアップ第 2 段階（ドライラン差分表示）・バックアップ第 3 段階（安全モード復元）・第 11 弾の第 2 段階（不正 Bot 追加・外部 Bot/Webhook 監視 `bot_guard`）・第 13 弾（スターボード `starboard`）・第 15 弾（認証パネル `verify`）に合わせて更新済み。`cogs/` を変更したら、**同一コミット / PR 内で**このファイルを更新してください（[`../AGENTS.md`](../AGENTS.md) 第 2 章・厳守）。
+> 第 1 弾（コア土台・オーナー Cog・`/setup`・管理・荒らし対策）、第 2 弾（ページ制 `/help`・ロールパネル・ウェルカム・チケット・投票・リマインダー・タグ・AFK・抽選・便利ツール・情報統計）、第 3 弾（人気 Bot の口コミを踏まえた UX 改良と Web ダッシュボード）、第 9 弾（レベル・XP `levels`）・第 10 弾（スティッキーメッセージ `sticky`）・第 11 弾の第 1 段階（サーバー構成バックアップ `backup`）・バックアップ第 2 段階（ドライラン差分表示）・バックアップ第 3 段階（安全モード復元）・第 11 弾の第 2 段階（不正 Bot 追加・外部 Bot/Webhook 監視 `bot_guard`）・第 13 弾（スターボード `starboard`）・第 15 弾（認証パネル `verify`）・第 16 弾（自動ボイスチャンネル `tempvoice`）に合わせて更新済み。`cogs/` を変更したら、**同一コミット / PR 内で**このファイルを更新してください（[`../AGENTS.md`](../AGENTS.md) 第 2 章・厳守）。
 
 ## 目的
 
@@ -36,6 +36,7 @@
 | `cogs/antiraid.py` | 荒らし対策: Heat 式アンチスパム（ソルト対策・分散スパム）・JoinGate・`/panic`・Anti-Nuke・不正な Bot 追加/外部 Bot・Webhook 監視 | `/panic on` `/panic off` `/antiraid status` `/antibot` | あり（検知ログの誤検知解除 Button・緊急ロックダウン確認/解除パネル） | 依存: `services/heat`・`antispam`・`raid`・`antinuke`・`bot_guard`・`detections`・`lockdown`・`slowmode`・`view_state`・`punishment_notice`。処罰時は対象へ理由付き DM。隔離ロールの付与直前にも危険権限・チャンネル上書き・Bot 階層を再検証し、不適合ならタイムアウトで代用。不正な Bot 追加は監査ログの対象 ID 一致（今回の参加時刻以降）で実行者を特定し、オーナー・管理者（`administrator` / `manage_guild`）・管理者/Mod ロール・除外ロールだけを正規として通す。許可外の Bot 本体は実行者を特定できなくても停止し、実行者へのタイムアウト・ロール剥離は特定できたときだけ行う |
 | `cogs/rolepanel.py` | ロールパネル: セレクトでロールを付け外しするパネルと設定管理 | `/rolepanel` `/rolepanel create` `/rolepanel add` `/rolepanel remove` `/rolepanel edit` `/rolepanel delete` `/rolepanel repost` `/rolepanel list` | あり（ロール選択セレクト・表示更新 Button・所持ロール確認 Button） | 依存: `services/rolepanel`。パネルごとの専用ID（Embed 左下）で操作し、`panel_id` はオートコンプリート対応。複数選択は選んだ全ロールを一括処理。階層不足は「Bot のロールを上へ」と具体的に案内。付与の直前に管理者/除外/隔離ロール・危険権限・チャンネル権限の上書き（非公開チャンネル閲覧など）を再検証して配らない。`create` のロール省略時は実行者限定の `RoleSelect`、確定時に全ロールを再検証 |
 | `cogs/verify.py` | 認証パネル（Verify）: 「✅ 認証する」ボタン（または計算問題）で認証済みロールを付与。任意で未認証ロールを剥奪 | `/verify` `/verify guide` `/verify setup` `/verify status` `/verify publish` `/verify enable` `/verify disable` `/verify delete` | あり（✅ 認証する Button・計算問題の Modal） | 依存: `services/verify`・`services/role_conflicts`・`services/guild_settings`・`services/logging`（認証の成功・拒否を記録）。ギルドごとの明示 opt-in（既定 OFF）。`button` 方式は押すだけで通る簡易ゲート（Web 画面と SPEC 9.19 に明記）。保存時・付与時の両方で危険な権限・Bot の階層・チャンネル権限の上書き・予約ロールとの重なりを検証し、判断できないときは付与しない（fail-closed）。同一人物の連打は (ギルド, ユーザー) 単位のロックで直列化し、既に持っている場合は何もしない（冪等）。Web からの送信・削除は `web_publish` / `web_delete`（`bot_bridge` の `verify.publish` / `verify.delete`）。Web の認可後も Bot 側で実行者（`actor_id`）のチャンネル可視性を取り直して確認し、非公開チャンネルは管理者以外に操作させない |
+| `cogs/tempvoice.py` | 自動ボイスチャンネル（Temp Voice）: ハブ VC に入ると個人専用の VC を作り、部屋主用のコントロールパネル（ロック・非表示・人数制限・部屋名・譲渡・キック）を投稿する | `/tempvoice` `/tempvoice guide` `/tempvoice setup` `/tempvoice status` `/tempvoice enable` `/tempvoice disable` `/tempvoice delete` | あり（コントロールパネルの Button 5・UserSelect 2・Modal 2・削除の確認 Button） | 依存: `services/tempvoice`・`services/logging`（作成・削除・譲渡・操作の監査記録）。ギルドごとの明示 opt-in（既定 OFF）。`(ギルド, ユーザー)` 単位のロック＋DB の一意索引で同時入室の二重生成を防ぎ、既存の部屋があれば移動だけ。1 人 1 部屋・ギルド上限・カテゴリ 50 チャンネル上限・ギルド 500 チャンネル上限を判定し、作れないときは DM で案内。空室はチャンネル単位のロックで削除直前に人数を取り直し、DB の行を消せた 1 回だけ削除（ハブ VC は消さない）。`on_ready` で起動時の孤児掃除（設定で OFF 可）。部屋主が退出したら残留メンバーのいちばん早い人へ譲る。ロック・非表示は `@everyone` の上書きだけで行い危険な権限は渡さない。Web の `/guilds/{id}/tempvoice` と同じ設定を共有 |
 | `cogs/welcome.py` | 入室・退室メッセージ（Embed タイトル・カラー）と自動ロール | `/welcome` `/welcome setup` `/welcome status` | あり（プレビュー・テスト送信・ON/OFF Button） | 依存: `services/welcome`。ライブプレビューとロール階層の警告つき。参加時の付与直前に管理者/除外/隔離ロール・危険権限・チャンネル権限の上書きを再検証して配らない |
 | `cogs/tickets.py` | サポートチケット: パネル設置（選択式のサポートロール・タイトル編集）・専用チャンネル作成・担当者・担当解除・終了＋会話ログ | `/ticket` `/ticket panel` `/ticket edit` `/ticket list` `/ticket add` `/ticket remove` `/ticket unclaim` `/ticket close` `/ticket status` | あり（作成 Button・担当 Button・担当解除 Button・閉じる確認 Button） | 依存: `services/tickets`・`services/guild_settings`（ログ）。終了時に Markdown の Transcript を添付。送信の直前にログチャンネルの非公開を再確認し、公開なら添付しない |
 | `cogs/polls.py` | ボタン式の投票・アンケート（リアルタイム集計・手動/自動締切） | `/poll` | あり（選択肢 5 つ＋自分の投票確認・取り消し・締切 Button） | 依存: `services/polls`・`services/duration`。`duration` 指定で `tasks.loop` が自動締切 |
@@ -577,6 +578,51 @@
 - **監査ログ**: 認証成功は `verify_success`、検証失敗・拒否は `verify_denied`（理由: `bot_user` / `disabled` / `role_missing` / `role_not_allowed` / `forbidden` / `http_error` / `role_not_applied` / `member_lookup_failed` / `unexpected_error`）として、`logging` が ON のギルドで詳細監査ログに残る（記録の失敗で認証結果は変えない）。
 - **古いパネル**: `verify_settings.message_id` と押されたメッセージが違う場合は「設定し直されています」と案内する（古いパネルからロールを配らない）。
 - 計算問題は 10 分間で 3 回まで。押し直すと問題は新しくなりますが、**挑戦回数と期限は引き継ぐ**（押し直しで上限がリセットされない）。上限到達後は期限まで新しい問題を出さず、待ち時間を案内する。出題時の設定の世代（`settings_version`）を保存し、出題後に設定が変わっていたら正解でも付与しない（`stale`）。正解・期限切れ・設定変更で出題を消し、不正解・上限・期限切れ・設定変更・出題なしは監査ログ（`verify_denied`）にも残す。
+
+## cogs/tempvoice.py — 自動ボイスチャンネル（Temp Voice）
+
+- **機能概要**: ハブ VC（例: `➕ 部屋を作る`）に入った人へ個人専用の VC を作って移動し、部屋主用の永続コントロールパネルを投稿する。全員が退出したら片付け、部屋主が退出したら残留メンバーへ譲る。
+- **ロード方法**: 常時ロード。`cog_load()` で `TempVoicePanelView`（コントロールパネル）と `TempVoiceDeleteConfirmView`（設定の削除の確認）を `bot.add_view()` に登録する。**Modal（`TempVoiceLimitModal` / `TempVoiceRenameModal`）は登録しない**（認証パネルと同じ理由。`custom_id` ごとに 1 つしか登録できず、提出成功で外れるため）。提出は `on_interaction` で `custom_id`（`tempvoice:modal:limit` / `tempvoice:modal:rename`）を見て処理する。
+- **依存**: `services/tempvoice`（設定・部屋の記録・上限判定・部屋名）・`services/logging`（`tempvoice_create` / `tempvoice_delete` / `tempvoice_transfer` / `tempvoice_update` / `tempvoice_kick` / `tempvoice_denied`）。
+- **opt-in**: ギルドごとに明示的に ON にしたときだけ部屋を作る（`tempvoice_settings.enabled` の既定は OFF）。`/tempvoice setup`・Web の保存で ON になる。停止（`disable`）しても、すでにある部屋は空になった時点で片付ける。
+
+### コマンド
+
+| コマンド | 種別 | 権限 | 説明 | 主な引数 |
+| --- | --- | --- | --- | --- |
+| `/tempvoice` / `/tempvoice guide` | ハイブリッド（グループ・`invoke_without_command` + `fallback="guide"`） | 全員 | 使い方の案内。スラッシュは `/tempvoice guide`（fallback）、プレフィックスは `.!tempvoice`（引数なし）でも出る | なし |
+| `/tempvoice setup` | ハイブリッド | `manage_channels`＋Bot `manage_channels` / `move_members` | ハブ VC・カテゴリ・パネル投稿先・部屋名・人数制限・同時部屋数を保存して ON にする。ハブ VC を省略すると `➕ 部屋を作る` を作成 | `hub_channel` `category` `panel_channel` `name_template` `user_limit` `max_rooms` |
+| `/tempvoice status` | ハイブリッド | 全員 | 設定・いまの部屋・動かない原因（権限不足・ハブ VC の消失）を表示 | なし |
+| `/tempvoice enable` | ハイブリッド | `manage_channels` | ハブ VC への入室で部屋を作る状態に戻す（権限とハブ VC を再確認） | なし |
+| `/tempvoice disable` | ハイブリッド | `manage_channels` | 停止（新しい部屋を作らない。既存の部屋は空になったら片付ける） | なし |
+| `/tempvoice delete` | ハイブリッド | `manage_channels`（確認 Button も同じ） | 確認 Button を挟んで、設定と作成した部屋・パネルを削除する（ハブ VC は残す） | なし |
+
+### 永続 View / Modal
+
+| `custom_id` | 種類 | 対象の持ち方 | 説明 |
+| --- | --- | --- | --- |
+| `tempvoice:panel:lock` | Button | `interaction.message.id` → `temp_voice_channels.control_message_id` | ロック／解除（`@everyone` の `connect` を拒否。部屋主には個別許可） |
+| `tempvoice:panel:hide` | Button | 同上 | 非表示／表示（`@everyone` の `view_channel` を拒否。部屋主だけ許可） |
+| `tempvoice:panel:limit` | Button | 同上 | 人数制限の Modal を開く |
+| `tempvoice:panel:rename` | Button | 同上 | 部屋名の Modal を開く |
+| `tempvoice:panel:claim` | Button | 同上 | 部屋主がいないときに、押した人（その部屋にいる人）へ部屋主を譲る |
+| `tempvoice:panel:transfer` | UserSelect | 同上 | 選んだ人（その部屋にいる人）へ部屋主を譲る |
+| `tempvoice:panel:kick` | UserSelect | 同上 | 選んだ人を部屋から出す（ボイスチャンネルから切断する） |
+| `tempvoice:modal:limit` | Modal | `interaction.message.id` | 人数制限の入力フォーム（`add_view` では登録せず `on_interaction` で受ける） |
+| `tempvoice:modal:limit_value` | TextInput | 同上 | 人数制限の入力欄（0〜99） |
+| `tempvoice:modal:rename` | Modal | 同上 | 部屋名の入力フォーム（`on_interaction` で受ける） |
+| `tempvoice:modal:name_value` | TextInput | 同上 | 部屋名の入力欄（メンション・改行は保存前に落とす） |
+| `tempvoice:delete:confirm` | Button | `interaction.guild.id`（`/tempvoice delete` の確認） | 設定と部屋を削除する（押した人の `manage_channels` を毎回検証） |
+| `tempvoice:delete:cancel` | Button | 同上 | 削除しない |
+
+### 安全対策・競合の防止
+
+- **同時入室・二重生成**: `(ギルド, ユーザー)` 単位のロックの中で、DB に「すでに持っている部屋」を読み直し、あれば移動するだけ。DB も `(guild_id, owner_id)` の一意索引で 1 人 1 部屋を守る（ロックをすり抜けても 2 つ目の部屋は登録できず、作ったばかりのチャンネルは消す）。
+- **上限**: 作成の直前に、1 人 1 部屋・ギルド全体の同時部屋数（既定 20・1〜100）・カテゴリの 50 チャンネル上限・ギルドの 500 チャンネル上限をまとめて判定し、作らずに DM で理由を案内する（監査ログにも `tempvoice_denied`）。
+- **空室の自動削除**: チャンネル単位のロックを取り、削除の直前にチャンネルのメンバー数を取り直して 0 人を確認し、`remove_room()` で行を消せた 1 回だけチャンネルを消す（二重削除しない）。ハブ VC は記録が無いので絶対に消さない。`delete_when_empty` が OFF のギルドでは空でも残す。
+- **再起動後の孤児掃除**: `on_ready`（再接続で複数回呼ばれても 1 回）で DB 上の部屋を点検し、存在しないチャンネルの記録を消し、0 人の部屋を削除する（`cleanup_on_startup` で OFF 可）。部屋主がいない部屋は、残留メンバーがいちばん早く入った人へ譲る。
+- **権限と出力**: Bot の `チャンネルを管理` / `メンバーを移動` を確認し、足りなければ作成せず案内する。部屋名は `sanitize_room_name()` で改行・制御文字・`@everyone` のメンションを落として 100 文字に切る。送信はすべて `AllowedMentions.none()`。パネルの操作は押すたびに「部屋主」か「チャンネルを管理」を持つ人かを検証し、Bot アカウントは拒否する。ロック・非表示は `@everyone` の上書きと部屋主の個別許可だけで行い、危険な権限は渡さない。部屋主の譲渡は条件付き UPDATE で、同時に押しても 1 人だけが勝つ。
+- **監査ログ**: `logging` が ON のギルドでは、作成 `tempvoice_create`・削除 `tempvoice_delete`・譲渡 `tempvoice_transfer`・パネル操作 `tempvoice_update` / `tempvoice_kick`・拒否 `tempvoice_denied` を記録する（記録の失敗で部屋の操作は変えない）。
 
 ## cogs/welcome.py — ウェルカム
 

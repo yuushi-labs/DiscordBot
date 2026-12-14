@@ -38,7 +38,7 @@
 
 | ファイルパス | 機能概要 | 主に扱うテーブル | 利用元（Cog / Web） | 備考 |
 | --- | --- | --- | --- | --- |
-| `services/database.py` | SQLite 接続・PRAGMA・マイグレーション・トランザクション・`VACUUM INTO` バックアップ | 全テーブル / `schema_version` | 全 Cog / Web | 接続の唯一の入口（スキーマ v22）。`backup_to()` は独立した接続で実行し、共有の書き込みロックを長時間占有しない |
+| `services/database.py` | SQLite 接続・PRAGMA・マイグレーション・トランザクション・`VACUUM INTO` バックアップ | 全テーブル / `schema_version` | 全 Cog / Web | 接続の唯一の入口（スキーマ v24）。`backup_to()` は独立した接続で実行し、共有の書き込みロックを長時間占有しない |
 | `services/update.py` | 自己更新（`git pull --ff-only` の実行と結果分類、`requirements*.txt` 変更時の `pip install`、`.env.example` に増えた項目の `.env` への自動追記） | なし | `cogs/owner.py`（`/update`）・`main.py`（起動時の `sync_env_at_startup()`） | Discord 非依存。失敗理由を日本語に分類し、成功時だけ再起動する。`.env` は既存の値を変えず、差分が無ければ書き換えない |
 | `services/bot_bridge.py` | Bot → Web のスナップショット（ギルド名・チャンネル（`type` / `private` / `nsfw` / `restricted`）・ロール・レイテンシ・稼働時間）と、Web → Bot の**操作ランナー**（`backup.create`・`config.changed`）。`discord` 非依存 | なし（メモリ） | `main.py` / `web/` | 同一プロセスで動く Web が Bot のライブ状態を参照し、ライブ状態が要る操作（手動バックアップの作成）と設定キャッシュの破棄を Bot 側で実行するためのブリッジ。Bot 未起動のときは `BotUnavailable` |
 | `services/command_stats.py` | コマンド実行の日別集計（成功 / 失敗） | `command_stats` | `main.py` / `web/` | 統計画面の「よく使うコマンド」の元データ |
@@ -65,13 +65,14 @@
 | `services/slowmode.py` | 分散スパム検知時の一時スローモード（元の秒数の保存・クールダウン・復元予定時刻の判定） | `channel_guards` | `cogs/antiraid.py` | Discord 非依存。`channel.edit` は Cog 側。再起動後も `due()` で復元できる |
 | `services/view_state.py` | 永続 View の状態（`message.id` キー、種別＋JSON）と、実行中の保護（取得トークン付き `mark_active` / `unmark_active`） | `view_states` | `cogs/admin.py` / `cogs/antiraid.py` / `cogs/sticky.py` | 確認 Button・検知ログ・パニックパネル |
 | `services/backup.py` | サーバー構成スナップショットの保存・取得・削除、最大 3 枠のローテーション（手動は自動で押し出さない）、定期自動保存の設定と期限判定、payload のハッシュ・サイズ上限、**復元プレビュー（ドライラン差分）と復元プランの純粋計算**、復元で作った項目の対応（リンク） | `backups` / `backup_config` / `backup_restore_links` | `cogs/backup.py` / `cogs/setup.py` / Web | ペイロードは Cog 側で組み立てる（`cogs/ui.snapshot_payload`）。旧形式の行も読み、ハッシュ・件数・サイズは payload から導出して補う。`create_auto_snapshot()` は 1 トランザクションで設定・重複判定・古い自動の削除・保存まで行う。`build_preview()` は DB も `discord` も使わない同期関数で、`BackupPreview.plan` に実行計画（作成・更新・上書き・位置）を返す。`backup_restore_links` で再実行時の二重作成を防ぐ |
-| `services/role_validation.py` | Bot スナップショット（辞書）からロール・チャンネル設定を検証（実在・`@everyone`・`managed`・危険権限・**チャンネル権限の上書き**・Bot 階層・テキスト/アナウンス）。ロール系設定の認可判定、**Web 用の配布ロール検証 `grant_role_problem` / `grant_role_problems`**（Bot の `role_assign_problem` と同じ基準）、**非公開ログチャンネルの検証 `private_log_channel_problem`**（`@everyone` 閲覧可・確認不能は拒否）、チケットパネル編集の認可 `can_manage_tickets`、ドライラン解除時の隔離ロール再検証（`validate_dry_run_release`）、役割の違うロールの重なり判定、レベル報酬ロールの付与直前検証（`reward_role_problem`）、ID の並びを順序に依存せず比べる `ids_equal`（複数選択の送信順が保存順と違っても「変更なし」と扱う）— 純粋関数 | なし | `web/` / `cogs/setup.py` / `cogs/levels.py` / `services/guild_settings.py`（`services/tuning.py` の危険権限リストを共有） | Discord 非依存。チャンネル上書きは非公開チャンネルの `view_channel` と上書き内の危険権限を検出。判定に必要な項目が欠けたスナップショットは fail-closed（設定・付与を拒否） |
+| `services/role_validation.py` | Bot スナップショット（辞書）からロール・チャンネル設定を検証（実在・`@everyone`・`managed`・危険権限・**チャンネル権限の上書き**・Bot 階層・テキスト/アナウンス）。ロール系設定の認可判定、**Web 用の配布ロール検証 `grant_role_problem` / `grant_role_problems`**（Bot の `role_assign_problem` と同じ基準）、**非公開ログチャンネルの検証 `private_log_channel_problem`**（`@everyone` 閲覧可・確認不能は拒否）、チャンネルを作る機能（チケットパネル・自動ボイスチャンネル）の認可 `can_manage_channels` / `can_manage_tickets`、ドライラン解除時の隔離ロール再検証（`validate_dry_run_release`）、役割の違うロールの重なり判定、レベル報酬ロールの付与直前検証（`reward_role_problem`）、ID の並びを順序に依存せず比べる `ids_equal`（複数選択の送信順が保存順と違っても「変更なし」と扱う）— 純粋関数 | なし | `web/` / `cogs/setup.py` / `cogs/levels.py` / `services/guild_settings.py`（`services/tuning.py` の危険権限リストを共有） | Discord 非依存。チャンネル上書きは非公開チャンネルの `view_channel` と上書き内の危険権限を検出。判定に必要な項目が欠けたスナップショットは fail-closed（設定・付与を拒否） |
 | `services/role_conflicts.py` | 予約ロール（管理者/Mod・除外・隔離・認証で外す未認証ロール）と配布ロール（自動付与・ロールパネル・認証パネル）の重なりを調べる | `guild_settings` / `welcome_settings` / `rolepanel_panels` / `verify_settings`（読取） | `services/guild_settings.py` / `services/welcome.py` / `services/rolepanel.py` | 誰でも取れるロールが Bot 内特権と重なるのを保存時に拒否する（自動付与とパネルの共有・管理者/Mod と除外の重なりは許可） |
 | `services/timeutil.py` | ISO 8601 日時の解釈・UTC 正規化・期限比較・秒数のクランプ — 純粋関数 | なし | `services/polls.py` / `services/giveaway.py` / `services/reminders.py` | Discord 非依存。`+09:00` などの表記揺れでも期限判定を誤らない |
 | `services/search.py` | LIKE 検索のワイルドカード（`%` `_`）を無効化するパターン生成 — 純粋関数 | なし | `services/detections.py` / `services/moderation.py` / `services/dashboard.py` | SQL 側は `LIKE ? ESCAPE '\\'` |
 | `services/duration.py` | 期間文字列（`10m` / `2h` / `1d` / `1h30m`）の解析と日本語表示 — 純粋関数 | なし | `cogs/reminders.py` / `cogs/giveaway.py` / Web | Discord 非依存 |
 | `services/rolepanel.py` | ロールパネルの設定（タイトル・説明・モード・対象ロール・専用ID）と、選択されたロールの付け外し計画、再投稿・編集・削除 | `rolepanel_panels` | `cogs/rolepanel.py` / Web | 専用IDはギルド内で一意（採番はトランザクション内の `MAX+1`）。検索は `(guild_id, short_id)` の複合条件。ロールの付け外し自体は Discord 側。`plan_toggle` で複数選択を一括処理 |
 | `services/verify.py` | 認証パネル（Verify）の設定（opt-in 既定 OFF・認証方式 `button`/`math`・投稿先・認証済みロール・任意の未認証ロール・タイトル/説明）と、計算問題の出題・照合 | `verify_settings` / `verify_challenges` | `cogs/verify.py` / `web/`（機能設定の認証画面） | Discord 非依存。`get_settings` は未保存なら既定値（`enabled=False`）を返し書き込まない。`save_settings` は `expect_updated_at` で同時編集を検出し、認証済み/未認証ロールの同一指定を拒否。`set_enabled` / `set_panel_message` は条件付き UPDATE。計算問題は `make_problem`（純粋関数）で作り、`submit_answer` が正解・不正解（3 回で上限）・期限切れ（10 分）を 1 つのトランザクションで判定して出題を消す。危険な権限・Bot 階層・チャンネル上書き・予約ロールの検証は Cog（`cogs/ui.py`）と Web（`services/role_validation.py`）が行い、この層は Discord の型を持たない |
+| `services/tempvoice.py` | 自動ボイスチャンネル（Temp Voice）の設定（opt-in 既定 OFF・ハブ VC・カテゴリ・パネル投稿先・部屋名テンプレート・人数制限・同時部屋数の上限・空室の自動削除・起動時の孤児掃除）と、いま生きている部屋の記録（部屋主・パネルの位置・ロック/非表示）。部屋名の生成・上限判定・次の部屋主の選び方は純粋関数 | `tempvoice_settings` / `temp_voice_channels` | `cogs/tempvoice.py` / `web/`（機能設定の自動ボイス画面） | Discord 非依存。`temp_voice_channels` は `(guild_id, owner_id)` の一意索引で 1 人 1 部屋を DB でも守る。`remove_room()` は消せた 1 回だけ `True`（チャンネル削除の合図・二重削除の防止）。`claim_owner()` は条件付き UPDATE で同時押しに 1 人だけ勝たせる。`save_settings` は `expect_updated_at` で同時編集を検出 |
 | `services/welcome.py` | 入退室メッセージ・Embed タイトル/カラー・自動ロールの設定とプレースホルダー置換 | `welcome_settings` | `cogs/welcome.py` / Web | `{user}` `{mention}` `{server}` `{count}` |
 | `services/tickets.py` | チケットパネル（タイトル・説明文・サポートロール）・チケット状態・連番・担当者の決定/解除・会話ログ（Transcript）・チャンネル名 | `ticket_panels` / `tickets` | `cogs/tickets.py` / Web | 1 人 1 件の重複制限・担当の付け外し・`force` で管理者解除・パネルの照会（`get_panel` / `get_panel_by_channel` / `list_panels`）は `db.read()` で他のタスクの未コミット行を見ない・タイトル/説明文は `clean_title` / `clean_description` で検証（`clean_title` は空なら既定のタイトルを返し、`clean_description` は空文字を返す＝表示時に `panel_text` が既定の案内文を使う）。送信先の公開チェックは Cog 側（`cogs/ui.py` の `private_log_channel_problem`）で送信の直前に再確認する |
 | `services/polls.py` | 投票の作成・投票（単一/複数）・自分の投票確認・取り消し・集計・自動締切（`ends_at`） | `polls` / `poll_votes` | `cogs/polls.py` / Web | 選択肢は最大 5 個（`a`〜`e`）。`duration` 付きは期限で自動締切 |
@@ -82,7 +83,7 @@
 | `services/tools.py` | サイコロ・候補選択・コイントス・Embed 内容の検証 — 純粋関数 | なし | `cogs/tools.py` / Web | Discord 非依存 |
 | `services/info.py` | DB 応答時間・処罰件数の集計・稼働時間の表示 | `punishments`（読取） | `cogs/info.py` / Web | `/ping` `/userinfo` 用 |
 
-## テーブル対応（スキーマ v22・43 テーブル）
+## テーブル対応（スキーマ v24・45 テーブル）
 
 | テーブル | 所有サービス | 用途 |
 | --- | --- | --- |
@@ -118,6 +119,8 @@
 | `welcome_settings` | `services/welcome.py` | ギルドごとの入退室メッセージ・Embed（タイトル/カラー）・自動ロール・有効フラグ |
 | `verify_settings` | `services/verify.py` | ギルドごとの認証パネル設定（ON/OFF・方式・投稿先 `channel_id`・実際のパネル位置 `message_id` / `posted_channel_id`・認証済みロール・未認証ロール・タイトル/説明・最終変更者。1 サーバー 1 パネル） |
 | `verify_challenges` | `services/verify.py` | 出題中の計算問題（ギルド＋ユーザーが主キー。問題文・正解・試行回数・出題時の設定の世代 `settings_version`・作成/期限時刻） |
+| `tempvoice_settings` | `services/tempvoice.py` | ギルドごとの自動ボイスチャンネルの設定（ON/OFF・ハブ VC・作成先カテゴリ・コントロールパネルの投稿先・部屋名テンプレート・既定の人数制限・同時部屋数の上限・空室の自動削除・起動時の孤児掃除・最終変更者） |
+| `temp_voice_channels` | `services/tempvoice.py` | いま生きている自動ボイスチャンネル（チャンネル ID キー・部屋主・ハブ VC・パネルのチャンネル/メッセージ ID・部屋名・人数制限・ロック/非表示。`(guild_id, owner_id)` に一意索引） |
 | `ticket_panels` | `services/tickets.py` | チケットパネルの設定（タイトル `title`・説明文 `description`・サポートロール・カテゴリ）と連番 |
 | `tickets` | `services/tickets.py` | チケット（チャンネル・作成者・状態・終了情報・担当者 `claimed_by` / `claimed_at`） |
 | `polls` | `services/polls.py` | 投票の設定（メッセージ ID キー・自動締切 `ends_at`） |
@@ -606,6 +609,35 @@
 - 危険な権限（`administrator` / `manage_guild` / `manage_roles` / `manage_channels` / `kick_members` / `ban_members` / `moderate_members` ほか）・Bot の最上位ロール以上・外部連携（`managed`）・`@everyone`・チャンネル権限の上書きの危険な権限・予約ロール（管理者/Mod・除外・隔離）との重なりは、**保存時（コマンド・Web）と付与時の両方**で `services/role_validation.py` / `cogs/ui.py` が検証する（この層は値の保存と計算問題だけ）。
 - **未認証の隔離を前提にした例外**: 認証済みロールに限り、`grant_role_problem(..., allow_private_channels=True)` で「非公開チャンネルの閲覧」の上書きを許可する（危険な権限の上書きは許可しない）。`private_channel_grants()` が対象チャンネル名を返し、Cog・Web の注意表示に使う。
 - 認証の成功・部分成功・拒否は `services/logging.py` の詳細監査ログ（`verify_success` / `verify_partial` / `verify_denied`）に残す（Cog 側）。計算問題の不正解・上限・期限切れ・設定変更も `verify_denied` に残す。
+
+## services/tempvoice.py — 自動ボイスチャンネル（Temp Voice）
+
+- **機能概要**: ハブ VC に入った人へ個人専用の VC を作る機能の設定（ハブ VC・作成先カテゴリ・コントロールパネルの投稿先・部屋名テンプレート・既定の人数制限・同時部屋数の上限・空室の自動削除・起動時の孤児掃除・ON/OFF）と、いま生きている部屋の記録を扱う。チャンネルの作成・移動・権限の上書き・パネルの送信は Cog 側。
+- **利用元**: `cogs/tempvoice.py` / Web（機能設定の「🔊 自動ボイス」）。
+- **扱うテーブル**: `tempvoice_settings` / `temp_voice_channels`（スキーマ v24）。
+
+### 公開関数
+
+| 関数 | 説明 |
+| --- | --- |
+| `await get_settings(db, guild_id)` / `has_settings` | 設定取得（未保存は `enabled=False` の既定値。書き込まない・`db.read()`） |
+| `await save_settings(db, guild_id, *, hub_channel_id, category_id=None, panel_channel_id=None, name_template=None, default_user_limit=0, max_rooms=20, delete_when_empty=True, cleanup_on_startup=True, enabled=False, updated_by=None, expect_updated_at=None, audit=None)` | 設定を保存（ハブ VC は必須）。テンプレート・人数制限（0〜99）・同時部屋数（1〜100）・チャンネル ID を検証し、`expect_updated_at` で同時編集を `ValueError` にする。`audit` を渡すと同じトランザクションで `dashboard_audit_logs` に記録 |
+| `await set_enabled(db, guild_id, enabled, *, updated_by=None, audit=None)` | ON/OFF だけを切り替え（設定が無ければ `None`） |
+| `await delete_settings(db, guild_id, *, audit=None)` | 設定を削除（部屋の記録は先に `clear_guild_rooms()`） |
+| `await add_room(db, guild_id, channel_id, owner_id, *, hub_channel_id=None, control_channel_id=None, control_message_id=None, name="", user_limit=0)` | 作った部屋を記録。**1 人 1 部屋**（すでに持っていれば `ValueError`。`(guild_id, owner_id)` の一意索引でも守る） |
+| `await get_room` / `get_room_by_owner` / `get_room_by_panel` / `list_rooms` / `list_all_rooms` | 部屋の照会（パネルのメッセージ ID → 部屋は、`custom_id` に動的な値を入れないための入口） |
+| `await count_rooms` / `count_owned` | ギルド全体・本人の部屋数（上限判定用） |
+| `await remove_room(db, channel_id)` | 記録を消す。**消せた 1 回だけ `True`**（チャンネル削除の合図・二重削除の防止） |
+| `await update_room(db, channel_id, *, name=None, user_limit=None, locked=None, hidden=None, control_channel_id=None, control_message_id=None)` | 状態の部分更新（`None` の項目は変えない） |
+| `await claim_owner(db, channel_id, new_owner_id, *, expected_owner_id)` | 部屋主を譲る。条件付き UPDATE で、`expected_owner_id` が一致したときだけ成功（同時押しで 1 人だけ勝つ） |
+| `await clear_guild_rooms(db, guild_id)` | ギルドの部屋の記録をすべて消し、消した部屋を返す（設定の削除に使う） |
+| `render_room_name` / `sanitize_room_name` / `clean_name_template` | 部屋名の生成と検証。`{user}` / `{username}` を差し込み、改行・制御文字・`@everyone` のメンションを落として 100 文字に切る |
+| `creation_problem(*, owned_rooms, guild_rooms, max_rooms, category_channels, has_category, guild_channels=None, per_user_limit=1)` | 作れるかを判定する純粋関数（1 人 1 部屋・ギルド上限・カテゴリ 50 チャンネル・ギルド 500 チャンネル） |
+| `owner_after_leave(owner_id, members, *, owner_still_present)` | 部屋主が退出したときの次の部屋主（残留メンバーのうち、いちばん早く入った人）を選ぶ純粋関数 |
+| `validate_user_limit` / `validate_max_rooms` / `clean_channel_id` | 入力検証（`10.5` や `1_0` を別の数として保存しない） |
+
+- 同時入室・二重生成・空室の削除を安全にする仕組みはこの層と Cog の両方に置く。Cog は `(ギルド, ユーザー)` 単位のロックで連続入室を直列化し、DB は一意索引で 1 人 1 部屋を守る。空室の削除は Cog がチャンネル単位のロックで直前に人数を取り直し、`remove_room()` が `True` を返した 1 回だけチャンネルを消す。
+- 部屋の作成・削除・譲渡・パネル操作は `services/logging.py` の詳細監査ログ（`tempvoice_create` / `tempvoice_delete` / `tempvoice_transfer` / `tempvoice_update` / `tempvoice_kick` / `tempvoice_denied`）に残す（Cog 側）。
 
 ## services/welcome.py — ウェルカム設定
 

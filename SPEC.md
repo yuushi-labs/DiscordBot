@@ -1468,6 +1468,65 @@ Bot 側の処理を呼ぶ（Bot 未起動時は理由を表示）。すべての
 
 ---
 
+### 9.20 第 16 弾（実装済み: 自動ボイスチャンネル `tempvoice`）
+
+「➕ 部屋を作る」のような**ハブ VC** に入った人へ、個人専用のボイスチャンネルを作って移動し、
+部屋主が操作できる**永続コントロールパネル**を投稿する。ギルドごとの明示 opt-in
+（`tempvoice_settings.enabled` の既定は OFF。`/tempvoice setup` または Web の保存で ON）で動く。
+
+#### 1. 動作
+
+1. ハブ VC に入室すると、`(ギルド, ユーザー)` 単位のロックの中で既存の部屋を読み直し、
+   なければ部屋名テンプレート（既定 `{user} の部屋`）で VC を作って移動する。
+2. コントロールパネル（Embed ＋ Button 5・UserSelect 2）を設定されたテキストチャンネルへ投稿し、
+   `temp_voice_channels.control_message_id` に位置を記録する。ボタンは固定 `custom_id` の永続 View で、
+   再起動後も押せる（部屋はメッセージ ID から引くため、動的な値を `custom_id` に埋めない）。
+3. 部屋主は、🔒 ロック／🙓 非表示・👥 人数制限（Modal）・✏️ 部屋名（Modal）・👑 譲渡（Select）・
+   👢 キック（Select）・🙋 部屋主になる（引き継ぎ）を操作できる。操作のたびに「部屋主」か
+   「チャンネルを管理」を持つ人かを検証し、Bot アカウントは拒否する。
+4. 全員が退出したら片付ける。部屋主が退出したときは、残留メンバーのうちいちばん早く入った人へ
+   部屋主を譲る（譲る相手がいなければ空室として削除）。
+5. `/tempvoice disable` は新規作成だけを止める（既存の部屋は空になったら片付ける）。
+   `/tempvoice delete` は確認 Button を挟んで、設定・部屋・パネルを削除する（ハブ VC は残す）。
+
+**コントロールパネルの投稿先**: Discord のボイスチャンネルのチャットには Bot から投稿できないため、
+テキストチャンネル（設定 `panel_channel_id`、省略時はハブ VC のカテゴリ内のテキストチャンネル）へ投稿する。
+チャンネルを増やさず、カテゴリの 50 チャンネル上限を圧迫しないための選択（`SPEC.md` 決定履歴 2026-12-14）。
+
+#### 2. 必須の競合対策（シロ・Cue のチェックポイント）
+
+| # | 対策 | 実装 |
+| --- | --- | --- |
+| 1 | **同時入室・二重生成** | `(guild_id, user_id)` 単位の `asyncio.Lock` で直列化し、ロックの中で既存の部屋を読み直して移動だけにする。DB も `temp_voice_channels (guild_id, owner_id)` の一意索引で 1 人 1 部屋を守り、`add_room()` が `ValueError` のときは作ったばかりのチャンネルを消す |
+| 2 | **作成上限・カテゴリ上限** | `creation_problem()`（純粋関数）で 1 人 1 部屋・ギルド全体の同時部屋数（既定 20・1〜100）・カテゴリ 50 チャンネル・ギルド 500 チャンネルをまとめて判定し、作らずに DM で理由を案内、`tempvoice_denied` を監査ログに残す |
+| 3 | **空室削除の競合** | チャンネル ID 単位の `asyncio.Lock` を取り、**削除の直前にチャンネルのメンバー数を取り直して 0 人を確認**し、`remove_room()` が行を消せた 1 回だけ `channel.delete()` する（二重削除しない）。ハブ VC は記録が無いので消さない。直前に別の人が入っていれば削除しない |
+| 4 | **再起動後の孤児掃除** | `on_ready`（再接続で複数回呼ばれても 1 回）で DB 上の部屋を点検し、存在しないチャンネルの記録を消す。0 人の部屋は `cleanup_on_startup`（既定 ON）のときだけ削除し、部屋主がいなければ残留メンバーへ譲る。設定が消えているのに記録だけ残った 0 人の部屋も掃除する |
+| 5 | **権限・セキュリティ** | Bot の `チャンネルを管理` / `メンバーを移動` を作成の前に確認して案内。部屋名・案内は `sanitize_room_name()` で改行・制御文字・`@everyone` / `@here` のメンションを落とし、送信はすべて `AllowedMentions.none()`。ロック・非表示は `@everyone` の上書きと部屋主の個別許可（`view_channel` / `connect` / `speak`）だけで行い、`manage_channels` などの危険な権限は渡さない。部屋主の譲渡は `claim_owner()` の条件付き UPDATE で、同時押しでも 1 人だけが勝つ |
+
+#### 3. 監査ログ
+
+`logging`（詳細監査ログ）が ON のギルドでは、作成 `tempvoice_create`・削除 `tempvoice_delete`・
+譲渡 `tempvoice_transfer`・パネル操作 `tempvoice_update` / `tempvoice_kick`・拒否 `tempvoice_denied`
+（理由: `bot_permissions` / `limit` / `forbidden` / `http_error` / `move_forbidden`）を残す。
+記録の失敗で部屋の操作の結果は変えない。
+
+#### 4. Web ダッシュボード（機能設定）
+
+`/guilds/{id}/tempvoice` を「🧩 機能設定」配下に追加し、`/tempvoice setup` と同じ項目（ON/OFF・ハブ VC・
+作成先カテゴリ・パネル投稿先・部屋名テンプレート・既定の人数制限・同時部屋数の上限・空室の自動削除・
+起動時の孤児掃除）を編集できる。保存は画面を開いたときの世代（hidden の `version`）と照合して
+同時編集を検出し、ハブ VC・カテゴリ・投稿先は保存の直前に Bot のスナップショットで種別を再検証する
+（ボイスチャンネル・カテゴリ・テキストチャンネル以外は拒否）。認可は Bot と同じ「チャンネルを管理」
+（または `ADMINISTRATOR`）。いま生きている部屋（部屋名・部屋主・人数・人数制限・ロック/非表示）を
+一覧し、変更は `dashboard_audit_logs`・詳細監査ログ（`tempvoice_settings_update`）に残す。
+
+#### 5. データ
+
+`tempvoice_settings`（ギルドごと 1 行）・`temp_voice_channels`（部屋 1 つにつき 1 行・
+`(guild_id, owner_id)` に一意索引）。スキーマ v24。
+
+---
+
 ## 10. ライセンス方針
 
 **All Rights Reserved（無断利用禁止）**
@@ -1506,6 +1565,7 @@ Bot 側の処理を呼ぶ（Bot 未起動時は理由を表示）。すべての
 
 | 日付 | 決定内容 |
 | --- | --- |
+| 2026-12-14 | **第 16 弾: 自動ボイスチャンネル（Temp Voice）を実装**。ハブ VC（`/tempvoice setup` で指定。省略時は「➕ 部屋を作る」を作成）に入った人へ個人専用の VC を作って移動し、部屋主用のコントロールパネル（ロック・非表示・人数制限・部屋名・譲渡・キック・引き継ぎ）を設定された**テキストチャンネル**へ投稿する（ボイスチャンネルのチャットには Bot から投稿できず、カテゴリの 50 チャンネル上限も圧迫しないため）。ギルドごとの明示 opt-in（既定 OFF）。同時入室は `(ギルド, ユーザー)` 単位のロック＋`(guild_id, owner_id)` の一意索引で二重生成を防ぎ、既存の部屋があれば移動だけ。1 人 1 部屋・ギルド全体の同時部屋数（既定 20・1〜100）・カテゴリ 50 チャンネル・ギルド 500 チャンネルを `creation_problem()` で判定し、上限では作らず DM で案内。空室はチャンネル単位のロックで削除直前に人数を取り直し、DB の行を消せた 1 回だけ削除する（ハブ VC は消さない）。`on_ready` で起動時の孤児掃除（0 人の部屋・消えたチャンネルの記録・部屋主不在時の譲渡）。ロック・非表示は `@everyone` の上書きと部屋主の個別許可だけで行い危険な権限は渡さず、部屋名・案内のメンションは無効化。`/tempvoice status` `enable` `disable` `delete`（確認 Button）を追加し、`/help` に「🔊 ボイス」ジャンルを追加。Web には「🧩 機能設定」配下の `/guilds/{id}/tempvoice` を追加。`services/tempvoice.py`（Discord 非依存）と `cogs/tempvoice.py` に分離し、スキーマ v24（`tempvoice_settings` / `temp_voice_channels`）。回帰テスト（同時入室の二重生成防止、既存部屋の再利用、ギルド上限・カテゴリ上限・権限不足の拒否、空室の二重削除防止と再確認、ハブ VC を消さないこと、部屋主の自動譲渡、起動時の孤児掃除、パネルの権限検証・ロック・人数制限・部屋名・譲渡・キック・引き継ぎ、設定の削除、監査ログ、Web の保存・CSRF・権限・チャンネル種別・同時編集）を追加 |
 | 2026-12-14 | **第 15 弾: 認証パネル（Verify）を実装**。`/verify setup`（`manage_roles`＋Bot 権限）で「✅ 認証する」ボタン付きの Embed を投稿し、押した人に認証済みロールを付与（任意で未認証ロールを剥奪）。認証方式は `button`（ワンクリック）と `math`（Modal の計算問題・10 分・3 回）で、**`button` は押すだけで通る簡易ゲート**であることを `/verify` の案内・設置時の警告・Web 画面・SPEC 9.19 に明記し、ギルドごとの明示 opt-in（既定 OFF）とした。ボタン（`verify:panel:start`）と Modal（`verify:math:answer`）は固定 `custom_id`＋`timeout=None` の永続 View として `cog_load()` で登録し、再起動後も動作する（計算問題は DB の出題と照合）。認証済み/未認証ロールは、危険な権限・`@everyone`・`managed`・Bot の最上位ロール以上・チャンネル権限の上書き・予約ロールとの重なり・同一指定を **保存時と付与時の両方** で検証し、判断できないときは付与しない（fail-closed）。連打は `(ギルド, ユーザー)` 単位のロックで直列化し、付与後もメンバーに実際に付いたかを確認する（冪等）。Bot アカウントの押下は拒否。認証成功は `verify_success`、拒否は `verify_denied` として詳細監査ログに記録する。`/verify status` `publish` `enable` `disable` `delete` を追加し、`/verify` を `/help` の「ロール・案内」に分類。Web には「🧩 機能設定」配下の `/guilds/{id}/verify` を追加し、設定の保存（`services/role_validation` で再検証・ロール変更は `ADMINISTRATOR`）と `bot_bridge`（`verify.publish` / `verify.delete`）経由の送信・削除を実装。`services/verify.py`（Discord 非依存）と `cogs/verify.py` に分離し、`services/role_conflicts` に `verify_role_ids` を追加（予約ロールとの重なり）。スキーマ v23（`verify_settings` / `verify_challenges`）。回帰テスト（危険権限ロールの保存・付与拒否、Bot 階層、Bot ユーザー、二重付与の防止、ロール削除済み、fail-closed、再起動後の永続 View 登録、計算問題の照合、Web の CSRF・権限・監査ログ）を追加 |
 | 2026-12-13 | **`/help` を DM でもコマンドリファレンスとして全表示にした**。DM ではサーバーの権限を判定できないため、従来は Bot オーナーでも `👤 全員` のコマンドしか出しておらず、「DM でも全部見たい」という要望に応える。`resolve_viewer()` は `guild` が `None` のとき（DM）Bot オーナー判定だけを行い、`is_guild_owner=True` / `is_admin=True` / `in_guild=False` を返す（`👑 オーナー` は `is_bot_owner` に従うので、Bot オーナー本人は文字通り全件、それ以外は Bot オーナー専用以外の全件）。目次の「使い方」に「DM ではコマンドリファレンスとして全コマンドを表示しています。サーバー専用のコマンドはサーバー内で実行してください。」を添え、プレフィックス専用ショートカットは DM でも全部載せたうえで、実行できるもの（`.!remind` など）とサーバー専用（`.!backup` など）を別フィールドに分ける。`user is None`（実行者不明）は従来どおり全員向けだけ。`tests/test_help.py` の DM の期待値を更新し、Bot オーナー／一般ユーザーの DM 表示件数（全件・👑 以外の全件）と目次の案内文を検証するテストを追加 |
 | 2026-12-12 | **Web ダッシュボード第 2 弾（ロールパネル・チケットの Web 化・UI 総点検）を実装**。`/guilds/{id}/rolepanel` で登録済みパネルの専用ID・タイトル・投稿先・ロール数・状態（削除されたロール／`@everyone`／`managed`／危険な権限／チャンネル上書き／Bot より上位／投稿先の消失）を一覧し、タイトル・説明文・モード・配布ロールを編集、登録を削除できる（Discord のメッセージは消さず、「表示を更新」/`repost` で反映する旨を明記）。保存は `services/role_validation.grant_role_problem()` で Bot の `role_assign_problem()` と同じ基準を通し、配布ロールの変更は `ADMINISTRATOR` のみ（OAuth から実行者階層を検証できないため）。`/guilds/{id}/tickets` ではログの保存先（`services/role_validation.private_log_channel_problem()`＝公開・確認不能は拒否）と、パネルのタイトル・説明文・サポートロール（`services/tickets.evaluate_support_roles()` を再利用、`@everyone`/`managed`/`administrator`/存在しないロールは拒否・強い権限は警告）を編集できる。編集の認可は Bot の `_can_manage_tickets()` と同じ（`ADMINISTRATOR` または「チャンネルを管理」）。書き込みルートはすべて CSRF＋`write_guild_access()` の再照会を通し、監査ログは `services/rolepanel.update_panel` / `delete_panel` / `services/tickets.update_panel` / `services/guild_settings.update_settings` の**書き込みと同じトランザクション**で `rolepanel.update` / `rolepanel.delete` / `ticket.update` / `ticket.log_channel` として残す。判定の文面は `services/tickets.describe_support_role()` に 1 本化（Cog と共有）。タブに 🎭 ロールパネル・🎫 チケットを追加し、未定義だった `.alert-info` を CSS に追加 |

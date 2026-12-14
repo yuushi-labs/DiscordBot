@@ -102,6 +102,13 @@ GENRES: tuple[Genre, ...] = (
         cog_names=("RolePanel", "Verify", "Welcome"),
     ),
     Genre(
+        key="voice",
+        label="ボイス",
+        emoji="🔊",
+        summary="ハブの VC に入ると自分の部屋ができる自動ボイスチャンネル（Temp Voice）です。",
+        cog_names=("TempVoice",),
+    ),
+    Genre(
         key="levels",
         label="レベル・ランキング",
         emoji="🏆",

@@ -186,6 +186,11 @@ def guild_validation_snapshot(guild: discord.Guild) -> dict[str, Any]:
                 # スターボードの転載元の検証に使う（NSFW・「見る」を拒否された人がいるか）。
                 "nsfw": bool(getattr(channel, "nsfw", False)),
                 "restricted": channel_has_view_deny(channel),
+                # 自動ボイスチャンネルの画面で、いま部屋にいる人（部屋主の表示名）を出すために使う。
+                # ボイスチャンネル以外は空（テキストには `members` が無い）。
+                "voice_members": [
+                    {"id": member.id, "name": member.display_name} for member in getattr(channel, "members", None) or []
+                ],
             }
             for channel in guild.channels
         ],

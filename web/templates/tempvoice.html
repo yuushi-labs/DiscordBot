@@ -1,0 +1,202 @@
+{% extends "base.html" %}
+{% block title %}自動ボイスチャンネル{% endblock %}
+{% block content %}
+{% include "_feature_tabs.html" %}
+<section class="hero">
+  <div>
+    <h1>🔊 自動ボイスチャンネル（Temp Voice）</h1>
+    <p class="lead">
+      「➕ 部屋を作る」のようなハブ VC に入った人が、その場で自分だけのボイスチャンネルを作れるようにします。
+      部屋主は投稿されたコントロールパネルから、ロック・非表示・人数制限・部屋名の変更・部屋主の譲渡・
+      メンバーのキックができます。
+    </p>
+  </div>
+</section>
+
+{% if saved == '1' %}<p class="alert alert-ok">自動ボイスチャンネルの設定を保存しました。</p>{% endif %}
+{% if error %}<p class="alert alert-error">{{ error }}</p>{% endif %}
+{% if not bot_online %}
+<p class="alert alert-warn">
+  Bot がこのサーバーに参加していない（または状態を取得できない）ため、チャンネルの一覧と権限の検証ができません。
+  Bot を起動してから保存してください。
+</p>
+{% endif %}
+
+<section class="card">
+  <div class="card-head"><h2>この機能の位置づけ</h2></div>
+  <p class="small">
+    ギルドごとの <b>明示的な ON</b>（既定は OFF）で動きます。ハブ VC に入ったときに部屋を作り、
+    全員が退出すると自動で片付けます（設定で OFF にできます）。1 人が同時に持てる部屋は 1 つ、
+    サーバー全体の同時部屋数と、Discord のカテゴリ上限（50 チャンネル）に達したときは作らずに案内します。
+    コントロールパネルは下で選んだテキストチャンネルに投稿され、部屋が消えると一緒に消えます。
+  </p>
+</section>
+
+<form method="post" action="/guilds/{{ guild.id }}/tempvoice" class="stack" data-confirm="この内容で自動ボイスチャンネルの設定を保存しますか？" data-dirty-form>
+  <input type="hidden" name="csrf" value="{{ csrf }}" />
+  <input type="hidden" name="version" value="{{ version }}" />
+
+  <section class="card">
+    <div class="card-head"><h2>状態とハブ VC</h2></div>
+    <label class="check">
+      <input type="checkbox" name="enabled" value="1" {{ 'checked' if settings.enabled }} />
+      <span>自動ボイスチャンネルを有効にする（OFF の間はハブ VC に入っても部屋を作りません）</span>
+    </label>
+    <div class="form-grid">
+      <label class="field">
+        <span>ハブ VC（必須）</span>
+        {% if voice_channels %}
+        <select name="hub_channel_id" required>
+          <option value="">選択してください</option>
+          {% for channel in voice_channels %}
+          <option value="{{ channel.id }}" {{ 'selected' if settings.hub_channel_id|string == channel.id|string }}>🔊 {{ channel.name }}</option>
+          {% endfor %}
+        </select>
+        {% else %}
+        <input type="text" inputmode="numeric" name="hub_channel_id" value="{{ settings.hub_channel_id or '' }}" placeholder="ボイスチャンネル ID" required />
+        <span class="hint">Bot が起動していないため、一覧から選べません。ボイスチャンネルの ID（数字）を入力してください。</span>
+        {% endif %}
+        <span class="hint">
+          いまの設定: {% if settings.hub_channel_id %}{% if hub_name %}<b>🔊 {{ hub_name }}</b>{% else %}ID {{ settings.hub_channel_id }}{% endif %}{% else %}未設定{% endif %}。
+          この VC に入ると部屋が作られます。Bot が自動で作った部屋はハブに指定できません。
+        </span>
+      </label>
+      <label class="field">
+        <span>部屋を作るカテゴリ（任意）</span>
+        {% if categories %}
+        <select name="category_id">
+          <option value="">ハブ VC と同じカテゴリ</option>
+          {% for category in categories %}
+          <option value="{{ category.id }}" {{ 'selected' if settings.category_id|string == category.id|string }}>{{ category.name }}</option>
+          {% endfor %}
+        </select>
+        {% else %}
+        <input type="text" inputmode="numeric" name="category_id" value="{{ settings.category_id or '' }}" placeholder="カテゴリ ID（空ならハブ VC と同じ）" />
+        {% endif %}
+        <span class="hint">いまの設定: {% if settings.category_id %}{{ category_name or ('ID ' ~ settings.category_id) }}{% else %}ハブ VC と同じ{% endif %}。</span>
+      </label>
+      <label class="field">
+        <span>コントロールパネルの投稿先（任意）</span>
+        {% if text_channels %}
+        <select name="panel_channel_id">
+          <option value="">ハブ VC のカテゴリ内のテキストチャンネル</option>
+          {% for channel in text_channels %}
+          <option value="{{ channel.id }}" {{ 'selected' if settings.panel_channel_id|string == channel.id|string }}>#{{ channel.name }}</option>
+          {% endfor %}
+        </select>
+        {% else %}
+        <input type="text" inputmode="numeric" name="panel_channel_id" value="{{ settings.panel_channel_id or '' }}" placeholder="テキストチャンネル ID（空なら自動）" />
+        {% endif %}
+        <span class="hint">
+          部屋主用のボタン（ロック・人数制限など）を投稿する場所です。ボイスチャンネルのチャットには Bot から投稿できないため、
+          テキストチャンネルを指定してください。空のときはハブ VC のカテゴリ内のテキストチャンネルを使います。
+          いまの設定: {% if settings.panel_channel_id %}{{ panel_name or ('ID ' ~ settings.panel_channel_id) }}{% else %}自動{% endif %}。
+        </span>
+      </label>
+    </div>
+  </section>
+
+  <section class="card">
+    <div class="card-head"><h2>部屋のルール</h2></div>
+    <div class="form-grid">
+      <label class="field">
+        <span>部屋名のテンプレート（最大 100 文字）</span>
+        <input type="text" name="name_template" value="{{ settings.name_template }}" maxlength="100" />
+        <span class="hint">
+          <code>{user}</code> は表示名、<code>{username}</code> はユーザー名に置き換わります（例: <code>{user} の部屋</code>）。
+          <code>@everyone</code> などのメンションは自動で外します。
+        </span>
+      </label>
+      <label class="field">
+        <span>既定の人数制限</span>
+        <input type="number" name="default_user_limit" value="{{ settings.default_user_limit }}" min="0" max="99" />
+        <span class="hint">0 は無制限です（部屋主がパネルから変更できます）。</span>
+      </label>
+      <label class="field">
+        <span>同時に作れる部屋の上限</span>
+        <input type="number" name="max_rooms" value="{{ settings.max_rooms }}" min="1" max="100" />
+        <span class="hint">サーバー全体の Temp Voice の数です（1〜100）。上限に達したときは作らずに案内します。</span>
+      </label>
+    </div>
+    <label class="check">
+      <input type="checkbox" name="delete_when_empty" value="1" {{ 'checked' if settings.delete_when_empty }} />
+      <span>全員が退出したら部屋を自動で削除する（OFF にすると空の部屋が残ります）</span>
+    </label>
+    <label class="check">
+      <input type="checkbox" name="cleanup_on_startup" value="1" {{ 'checked' if settings.cleanup_on_startup }} />
+      <span>Bot の起動時に、0 人の部屋を片付ける（孤児チャンネルの掃除）</span>
+    </label>
+    {% if not can_manage %}
+    <p class="alert alert-warn small">
+      この画面から保存するには、管理者、または「チャンネルを管理」の権限が必要です。
+    </p>
+    {% endif %}
+    <p class="alert alert-warn small">
+      Bot に「チャンネルを管理」「メンバーを移動」の権限と、ハブ VC より上のロールが必要です。
+      権限が足りないと部屋を作れず、入室した人へ DM で案内します。
+    </p>
+  </section>
+
+  <div class="actions">
+    <button class="button button-primary" type="submit">この内容で保存する</button>
+  </div>
+</form>
+
+<section class="card">
+  <div class="card-head"><h2>いまの部屋（{{ rooms|length }} 室）</h2></div>
+  {% if rooms %}
+  <div class="table-wrap">
+    <table>
+      <thead>
+        <tr><th>部屋</th><th>部屋主</th><th>人数</th><th>人数制限</th><th>状態</th></tr>
+      </thead>
+      <tbody>
+        {% for room in rooms %}
+        <tr>
+          <td>
+            🔊 {{ room.name }}
+            {% if not room.exists %}<span class="badge badge-warn">チャンネルが見つかりません</span>{% endif %}
+          </td>
+          <td>
+            {% if room.owner_name %}{{ room.owner_name }}{% else %}ID {{ room.owner_id }}{% endif %}
+            {% if room.owner_name is none %}<span class="muted small">（Bot 未接続・退出中は名前を表示できません）</span>{% endif %}
+          </td>
+          <td>{{ room.member_count }} 人</td>
+          <td>{{ '無制限' if not room.user_limit else (room.user_limit ~ ' 人') }}</td>
+          <td>
+            {% if room.locked %}🔒 ロック{% endif %}
+            {% if room.hidden %}🙈 非表示{% endif %}
+            {% if not room.locked and not room.hidden %}🟢 公開{% endif %}
+          </td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  <p class="muted small">部屋の削除・片付けは Discord 側で全員が退出したとき、または `/tempvoice delete` で行えます。</p>
+  {% else %}
+  <p class="muted small">いま生きている部屋はありません。ハブ VC に入ると部屋が作られます。</p>
+  {% endif %}
+</section>
+
+{% if problems %}
+<section class="card">
+  <div class="card-head"><h2>⚠️ 対応が必要な点</h2></div>
+  <ul class="plain-list">
+    {% for problem in problems %}<li>{{ problem }}</li>{% endfor %}
+  </ul>
+</section>
+{% endif %}
+
+<section class="card">
+  <div class="card-head"><h2>動作の確認ポイント</h2></div>
+  <ul class="plain-list small">
+    <li>同じ人が連続・同時に入室しても、部屋は 1 つだけ作られます（すでにあれば移動するだけ）。</li>
+    <li>1 人 1 部屋・サーバー全体の上限・カテゴリの 50 チャンネル上限に達したときは、作らずに DM で理由を案内します。</li>
+    <li>全員が退出した部屋は、削除の直前に人数を確かめてから 1 回だけ削除します（ハブ VC は消しません）。</li>
+    <li>部屋主が退出したときは、残っている人のうち、いちばん早く入った人へ部屋主を譲ります。</li>
+    <li>ボタンは再起動後も動きます（固定 <code>custom_id</code> の永続 View）。ロック・非表示は <code>@everyone</code> の権限の上書きだけで行い、危険な権限は渡しません。</li>
+    <li>部屋の作成・削除・譲渡・操作は、サーバーで「監査ログ」を ON にしているとき詳細監査ログに記録されます。</li>
+  </ul>
+</section>
+{% endblock %}
