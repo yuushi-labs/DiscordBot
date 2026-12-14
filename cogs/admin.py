@@ -866,7 +866,7 @@ class Admin(commands.Cog):
             escalation = await warn_escalation.plan(self.bot.db, guild.id, member.id)
         except Exception:
             logger.exception("警告の累積ルールを確認できませんでした guild=%s", guild.id)
-            return None
+            return "自動処置のルールを確認できませんでした（警告は記録済みです。時間をおいて、もう一度お試しください）"
         if escalation is None:
             return None
         rule = escalation.rule
@@ -890,7 +890,7 @@ class Admin(commands.Cog):
             )
         except Exception:
             logger.exception("警告の自動処置を確保できませんでした guild=%s user=%s", guild.id, member.id)
-            return None
+            return "自動処置を開始できませんでした（警告は記録済みです。時間をおいて、もう一度お試しください）"
         if firing_id is None:
             # 同じ段階はすでに発動済み・やり直しの上限・ルールが変わった（同時の警告で
             # 先に確保された場合も含む）。
@@ -920,11 +920,13 @@ class Admin(commands.Cog):
                 return f"ドライランに切り替わったため、自動処置を見送りました（予定: {rule.label}）"
             # 対象を最新の状態で取り直す（警告の確認から処置までの間にロールが付いた場合に、
             # 古いロール情報で処置しない）。
-            target, missing = await self._fresh_escalation_target(guild, member.id)
+            target, missing, retryable = await self._fresh_escalation_target(guild, member.id)
             if target is None:
-                status = warn_escalation.STATUS_SKIPPED
+                status = warn_escalation.STATUS_FAILED if retryable else warn_escalation.STATUS_SKIPPED
                 finished = True
                 await self._finish_escalation(guild.id, member, escalation, firing_id, status=status, reason=missing)
+                if retryable:
+                    return f"自動処置を見送りました: {missing}（次の警告でやり直します）"
                 return f"自動処置は見送りました: {missing}（予定: {rule.label}）"
             problem = escalation_target_problem(guild, target, settings)
             bot_problem = None if problem else escalation_bot_permission_problem(guild, rule.action)
@@ -966,7 +968,7 @@ class Admin(commands.Cog):
             )
             note = "" if recorded else "（処置の履歴に記録できませんでした）"
             finished = True
-            await self._finish_escalation(
+            saved = await self._finish_escalation(
                 guild.id,
                 member,
                 escalation,
@@ -974,6 +976,8 @@ class Admin(commands.Cog):
                 status=status,
                 reason=reason_text + ("（履歴の記録に失敗）" if not recorded else ""),
             )
+            if not saved:
+                note += "（発動の記録も保存できませんでした）"
             await self._log_punishment(
                 guild,
                 rule.action,
@@ -1017,26 +1021,43 @@ class Admin(commands.Cog):
         status: str,
         reason: str,
     ) -> None:
-        """発動の結果を残して監査に書く（何度呼ばれても `claimed` の行だけが変わる）。"""
+        """発動の結果を残して監査に書く（何度呼ばれても `claimed` の行だけが変わる）。
+
+        戻り値は結果を保存できたか（保存に失敗しても監査と通知は続ける）。
+        """
+        saved = False
         try:
-            await warn_escalation.finish(
+            saved = await warn_escalation.finish(
                 self.bot.db, firing_id, status=status, reason=reason, rule_id=escalation.rule.id
             )
         except Exception:
             logger.exception("警告の自動処置の結果を記録できませんでした firing=%s", firing_id)
         await self._audit_escalation(guild_id, member, escalation=escalation, status=status, reason=reason)
+        return saved
 
-    async def _fresh_escalation_target(self, guild: discord.Guild, user_id: int) -> tuple[discord.Member | None, str]:
-        """処置の直前にメンバーを取り直す（キャッシュ → REST）。見つからなければ理由を返す。"""
-        member = guild.get_member(user_id)
-        if member is None:
-            try:
-                member = await guild.fetch_member(user_id)
-            except discord.NotFound:
-                return None, "対象がサーバーから退出しているため、自動処置を行いません。"
-            except discord.HTTPException:
-                return None, "対象のメンバー情報を取得できないため、自動処置を行いません。"
-        return member, ""
+    async def _fresh_escalation_target(
+        self, guild: discord.Guild, user_id: int
+    ) -> tuple[discord.Member | None, str, bool]:
+        """処置の直前にメンバーを REST で取り直す（失敗時はキャッシュ）。
+
+        戻り値は `(メンバー, 見送りの理由, やり直せるか)`。退出していればやり直さない。
+        一時的な API エラーでメンバーを取得できない場合は「やり直せる失敗」にして、
+        次の警告でやり直す（黙って永久に見送らない）。
+        """
+        try:
+            return await guild.fetch_member(user_id), "", False
+        except discord.NotFound:
+            member = guild.get_member(user_id)
+            if member is not None:
+                return member, "", False
+            return None, "対象がサーバーから退出しているため、自動処置を行いません。", False
+        except discord.HTTPException:
+            logger.warning("処置の直前にメンバーを取得できませんでした guild=%s user=%s", guild.id, user_id)
+            member = guild.get_member(user_id)
+            if member is not None:
+                # REST が一時的に失敗しても、キャッシュにいればその状態で判定を続ける。
+                return member, "", False
+            return None, "対象のメンバー情報を取得できないため、自動処置を行いません。", True
 
     async def _run_escalation_action(
         self,
@@ -1649,7 +1670,11 @@ class Admin(commands.Cog):
             for rule in rules:
                 reason = f" / 理由: {display_reason(rule.reason)}" if rule.reason else ""
                 lines.append(f"• #{rule.id} {'ON' if rule.enabled else 'OFF'} — {rule.label}{reason}")
-            field(embed, f"ルール（{len(rules)} 件）", "\n".join(lines)[:1000], inline=False)
+            text = "\n".join(lines)
+            if len(text) > 1000:
+                # 黙って途中で切らず、省略したことを伝える（残りは Web の画面で確認できる）。
+                text = text[:980] + "\n…（以下省略。残りは Web の「警告ルール」で確認できます）"
+            field(embed, f"ルール（{len(rules)} 件）", text, inline=False)
         recent = await warn_escalation.recent_firings(self.bot.db, ctx.guild.id, limit=5)
         if recent:
             field(
@@ -1763,6 +1788,8 @@ class Admin(commands.Cog):
                 window_days=warn_escalation.parse_window_text(window) if window is not None else None,
                 reason=reason,
                 updated_by=ctx.author.id,
+                # 読んだ状態のままのときだけ保存する（別の管理者の変更を上書きしない）。
+                expected_revision=current_rule.revision,
             )
         except ValueError as error:
             await ctx.reply(embed=error_embed("変更できません", str(error)), mention_author=False)

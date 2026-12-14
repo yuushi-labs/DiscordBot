@@ -259,9 +259,10 @@ def parse_duration_text(text: object) -> int:
     if not raw:
         raise WarnRuleError("タイムアウトの長さを指定してください（例: `10分`・`1時間`）。")
     if raw.isdecimal():
-        return int(raw) * 60
+        # 桁数が大きすぎる数字は `int()` が英語の例外を出すため、日本語のエラーにそろえる。
+        return _to_int(raw, field="タイムアウトの長さ") * 60
     if match := _SHORT_DURATION_RE.fullmatch(raw):
-        number, unit = int(match.group(1)), match.group(2)
+        number, unit = _to_int(match.group(1), field="タイムアウトの長さ"), match.group(2)
         factor = {"秒": 1, "分": 60, "時間": 3600, "s": 1, "m": 60, "h": 3600}[unit]
         return number * factor
     # `1時間30分` のような複合（同じ単位の重複は不可）。
@@ -277,7 +278,7 @@ def parse_duration_text(text: object) -> int:
         if unit in seen:
             raise WarnRuleError("タイムアウトの長さの単位が重複しています（例: `1時間30分`）。")
         seen.add(unit)
-        total += int(match.group(1)) * {"秒": 1, "分": 60, "時間": 3600}[unit]
+        total += _to_int(match.group(1), field="タイムアウトの長さ") * {"秒": 1, "分": 60, "時間": 3600}[unit]
         rest = rest[match.end() :]
     if not total or rest:
         raise WarnRuleError("タイムアウトの長さは `10分`・`1時間`・`1時間30分` のように指定してください。")
@@ -290,10 +291,10 @@ def parse_window_text(text: object) -> int:
     if raw in {"", "all", "全期間", "すべて", "ずっと"}:
         return WINDOW_ALL
     if raw.isdecimal():
-        return int(raw)
+        return _to_int(raw, field="対象期間")
     for suffix in ("日間", "日", "days", "day", "d"):
         if raw.endswith(suffix) and raw[: -len(suffix)].isdecimal():
-            return int(raw[: -len(suffix)])
+            return _to_int(raw[: -len(suffix)], field="対象期間")
     raise WarnRuleError("対象期間は `全期間` または `7日`・`30日` のように指定してください。")
 
 

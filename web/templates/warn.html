@@ -17,7 +17,7 @@
 {% if saved == '1' %}<p class="alert alert-ok">警告ルールの設定を保存しました。次の警告から反映されます（Bot の再起動は不要です）。</p>{% endif %}
 {% if error %}<p class="alert alert-error">{{ error }}</p>{% endif %}
 {% if not can_manage %}<p class="alert alert-warn">警告ルールの追加・変更・削除は「サーバー管理」権限（または管理者）だけが行えます（Discord の <code>/warnrule</code> と同じ権限です）。</p>{% endif %}
-{% if settings.dry_run %}<p class="alert alert-warn">このサーバーはお試し監視モード（ドライラン）です。条件を満たしても実際の処置は行わず、記録だけ残します（ドライランを OFF にしたあとの警告から発動します）。</p>{% endif %}
+{% if settings.dry_run %}<p class="alert alert-warn">このサーバーはお試し監視モード（ドライラン）です。条件を満たしても実際の処置は行いません（発動の予約も作りません。ドライランを OFF にしたあとの警告から発動します）。ドライランの予定は <code>/warn</code> の応答と、詳細監査ログが ON の場合は監査ログ（<code>warn_escalation</code>）に残り、下の「最近の発動」には表示されません。</p>{% endif %}
 
 <section class="card">
   <div class="card-head"><h2>安全のための除外（自動処置を行わない相手）</h2></div>
@@ -172,8 +172,8 @@
   <p class="muted">
     同じルールは同じ人に一度だけ発動します。実行に失敗した段階（失敗）は、次の警告でもう一度だけ試し、
     2 回とも失敗したら（Bot の権限が直るまで）打ち切ります。除外による見送りは記録として残り、やり直しません。
-    ドライラン中は処置も確保もせず、予定だけを `/warn` の応答と詳細監査ログ（`warn_escalation`）に残します
-    （この表には出ません）。
+    ドライラン中は処置も確保もせず、予定だけを `/warn` の応答と、詳細監査ログが ON の場合の監査ログ
+    （`warn_escalation`）に残します（この表には出ません）。
   </p>
 </section>
 {% endblock %}

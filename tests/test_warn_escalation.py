@@ -38,7 +38,7 @@ def test_parse_duration_text(text: str, seconds: int) -> None:
     assert warn_escalation.parse_duration_text(text) == seconds
 
 
-@pytest.mark.parametrize("text", ["", "abc", "10分10分", "1時間x"])
+@pytest.mark.parametrize("text", ["", "abc", "10分10分", "1時間x", "9" * 4301, "9" * 4301 + "分"])
 def test_parse_duration_text_rejects_garbage(text: str) -> None:
     with pytest.raises(warn_escalation.WarnRuleError):
         warn_escalation.parse_duration_text(text)
@@ -54,6 +54,9 @@ def test_parse_window_text(text: str, days: int) -> None:
 def test_parse_window_text_rejects_garbage() -> None:
     with pytest.raises(warn_escalation.WarnRuleError):
         warn_escalation.parse_window_text("先月")
+    # 桁数が大きすぎる数字も日本語のエラーにする（英語の int() 例外を出さない）。
+    with pytest.raises(warn_escalation.WarnRuleError, match="対象期間"):
+        warn_escalation.parse_window_text("9" * 4301)
 
 
 def test_format_duration_is_human_readable() -> None:
@@ -158,11 +161,11 @@ async def _warn(db: Database, *, user_id: int = USER, minutes_ago: int = 0) -> N
     )
     if minutes_ago:
         stamp = (datetime.now(UTC) - timedelta(minutes=minutes_ago)).isoformat()
+        # いま足した 1 行だけを過去にずらす（同じユーザーの他の記録は動かさない）。
         await db.write(
-            "UPDATE punishments SET created_at = ? WHERE guild_id = ? AND user_id = ? ORDER BY id DESC LIMIT 1".replace(
-                " ORDER BY id DESC LIMIT 1", ""
-            ),
-            (stamp, GUILD, user_id),
+            "UPDATE punishments SET created_at = ? WHERE id = ("
+            "SELECT MAX(id) FROM punishments WHERE guild_id = ? AND user_id = ? AND action = ?)",
+            (stamp, GUILD, user_id, moderation.ACTION_WARN),
         )
 
 
