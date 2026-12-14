@@ -1330,7 +1330,16 @@ async def test_saving_settings_rejects_a_reserved_role_overlap(bot):
 # Web
 # --------------------------------------------------------------------------- #
 def _channel(channel_id: int, name: str, *, private: bool = False):
-    return {"id": channel_id, "name": name, "type": "text", "private": private, "nsfw": False, "restricted": False}
+    # Bot が投稿できるか（投稿先の検証は、このキーが True のときだけ通す）。
+    return {
+        "id": channel_id,
+        "name": name,
+        "type": "text",
+        "private": private,
+        "nsfw": False,
+        "restricted": False,
+        "bot_can_send": True,
+    }
 
 
 # 管理者（ADMINISTRATOR）ではないが「サーバー管理」＋「ロールの管理」を持つギルド。

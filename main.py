@@ -16,7 +16,13 @@ import uvicorn
 from discord import app_commands
 from discord.ext import commands, tasks
 
-from cogs.ui import error_embed, guild_validation_snapshot, private_log_channel_problem, snapshot_payload
+from cogs.ui import (
+    error_embed,
+    guild_validation_snapshot,
+    private_log_channel_problem,
+    snapshot_payload,
+    tempvoice_room_ids,
+)
 from config.settings import Settings, load_settings
 from services import backup as backup_service
 from services import bot_bridge, command_stats
@@ -39,6 +45,7 @@ INITIAL_COGS: tuple[str, ...] = (
     "cogs.antiraid",
     "cogs.rolepanel",
     "cogs.verify",
+    "cogs.tempvoice",
     "cogs.welcome",
     "cogs.tickets",
     "cogs.polls",
@@ -275,7 +282,7 @@ async def web_action(bot: DiscordBot, name: str, payload: dict[str, Any]) -> dic
         snapshot = await backup_service.create_snapshot(
             bot.db,
             guild_id=guild_id,
-            payload=snapshot_payload(guild),
+            payload=snapshot_payload(guild, exclude_channel_ids=await tempvoice_room_ids(bot.db, guild_id)),
             kind=backup_service.KIND_MANUAL,
             created_by=payload.get("actor_id"),
         )

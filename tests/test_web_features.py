@@ -56,6 +56,8 @@ def _channel(channel_id: int, name: str, *, private: bool = False, nsfw: bool = 
         "private": private,
         "nsfw": nsfw,
         "restricted": restricted,
+        # Bot が投稿できるか（投稿先の検証は、このキーが True のときだけ通す）。
+        "bot_can_send": True,
     }
 
 
@@ -975,6 +977,34 @@ def test_sticky_pause_works_even_when_the_bot_cannot_post(seeded, snapshot):  # 
         )
         assert "saved=1" in response.headers["location"], response.headers.get("location")
         assert asyncio.run(_stickies(seeded))[0].paused is True
+
+
+def test_sticky_registration_while_off_does_not_need_posting_permission(seeded, snapshot):  # noqa: F811
+    """OFF の間の登録は投稿しないので、投稿できないチャンネルでも登録できる（種類だけ確かめる）。"""
+    bot_bridge.set_snapshot(
+        {
+            **SNAPSHOT,
+            "guilds": [
+                {
+                    **SNAPSHOT["guilds"][0],
+                    "channels": [
+                        {**channel, "bot_can_send": False} if channel["id"] == 561 else channel
+                        for channel in SNAPSHOT["guilds"][0]["channels"]
+                    ],
+                }
+            ],
+        }
+    )
+    with TestClient(_app(seeded)) as client:
+        me = login(client)
+        response = client.post(
+            f"/guilds/{GUILD}/sticky/0",
+            data={"csrf": me["csrf"], "action": "save", "channel_id": "561", "content": "案内"},
+            follow_redirects=False,
+        )
+        assert "saved=1" in response.headers["location"], response.headers.get("location")
+    saved = asyncio.run(_stickies(seeded))
+    assert [(item.channel_id, item.content) for item in saved] == [(561, "案内")]
 
 
 def test_sticky_config_change_without_enabled_does_not_repost(seeded, snapshot):  # noqa: F811

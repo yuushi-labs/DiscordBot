@@ -99,18 +99,19 @@ Cloudflare Tunnel など HTTPS 終端が前段にある構成で「承認後に 
 | `/guilds/{id}/starboard` | スターボード。ON/OFF・転載先・絵文字・しきい値（1〜25）・**転載対象の許可/解除**（公開・非 NSFW・閲覧拒否者がいないことを保存の直前に再検証。転載先自身は許可できない） |
 | `/guilds/{id}/sticky` | 固定メッセージ。ON/OFF・デバウンス（1〜60 秒）・再投稿間隔（10〜3600 秒）、チャンネルごとの**登録・本文の変更・一時停止/再開・解除**（折りたたみで 1 件ずつ編集）。**本文は管理者（`ADMINISTRATOR`）にだけ表示**（非公開チャンネルの内容を含み得るため） |
 | `/guilds/{id}/verify` | 認証パネル（Verify）。ON/OFF（明示 opt-in・既定 OFF）・投稿チャンネル・認証方式（`button`＝ワンクリックの**簡易ゲート**／`math`＝計算問題）・認証済みロール・未認証ロール（任意）・タイトル・説明。ロールの候補からは危険な権限・外部連携（`managed`）・Bot の最上位ロール以上・予約ロールと重なるものを外し、**保存時にもサーバー側で拒否**する。「パネルを送信 / 更新」は同じチャンネルなら同じメッセージを更新、「パネルを削除」は Bot がメッセージも消す（どちらも `bot_bridge` 経由。Bot 未起動時は理由を表示）。`@everyone` に非公開のチャンネルでの送信・削除は管理者（`ADMINISTRATOR`）だけ。保存は画面を開いたときの世代（hidden の `version`）と照合し、別の管理者が先に保存していたら上書きしない。未認証ロールの欄を空のまま保存したときは「変更しない」（保存済みのロールが候補から外れていても勝手に解除しない）。解除は「未認証ロールを使わない」を選ぶ |
+| `/guilds/{id}/tempvoice` | 自動ボイスチャンネル（Temp Voice）。ON/OFF（明示 opt-in・既定 OFF）・**ハブ VC**（入ると部屋ができるボイスチャンネル）・部屋を作るカテゴリ・コントロールパネルの投稿先（テキストチャンネル）・部屋名のテンプレート（`{user}` / `{username}`）・既定の人数制限（0〜99）・同時に作れる部屋の上限（1〜100）・**空室の自動削除**・**起動時の孤児掃除**。保存は画面を開いたときの世代（hidden の `version`）と照合し、ハブ VC・カテゴリ・投稿先は**保存の直前にスナップショットで種別を再検証**する（ボイスチャンネル・カテゴリ・テキストチャンネル以外は拒否）。いま生きている部屋（部屋名・部屋主・人数・人数制限・ロック/非表示）も一覧する。ハブ VC の候補からは自動で作った部屋を外し、保存時にも拒否する（片付けたときにハブごと消えるため）。投稿先を空にするときは、ハブ VC のカテゴリにテキストチャンネルがあるか確かめる（部屋主の名前は Bot のスナップショットの `voice_members` から引く。Bot 未接続時は ID 表示）。Bot の権限（`チャンネルを管理`・`メンバーを移動`・`ロールの管理`）が足りないときは対応が必要な点として表示する。変更は `dashboard_audit_logs` と、詳細監査ログが ON のギルドでは `tempvoice_settings_update` にも記録する |
 | `/guilds/{id}/backup` | バックアップ。保存済みの一覧（ID・種別・日時・ロール/チャンネル数・サイズ）・**今すぐ手動保存**・定期自動保存の ON/OFF と間隔（6〜720 時間）。復元は破壊的・オーナー限定なので置かず、`/backup restore` の案内を出す |
 
 ### 機能設定（コマンドでできる管理を画面でも）
 
-`/logging`・`/levels`・`/starboard`・`/sticky`・`/backup auto`・`/verify setup` でできる設定を、上部タブの **「🧩 機能設定」** 配下の 6 画面から同じ `services/` の関数で変更できます（画面用の二重実装はしません）。
+`/logging`・`/levels`・`/starboard`・`/sticky`・`/backup auto`・`/verify setup`・`/tempvoice setup` でできる設定を、上部タブの **「🧩 機能設定」** 配下の 7 画面から同じ `services/` の関数で変更できます（画面用の二重実装はしません）。
 
 - **Bot 未起動時の保存**: 通常の設定は DB へ直接保存できるが、**認証パネル（Verify）の保存は Bot の接続が必要**（ロールの実在・階層・危険な権限をスナップショットで検証できず、fail-closed で拒否する）。
-- **権限**: Discord のコマンドと同じにする。`/logging` `/levels`（報酬ロールを含む） `/starboard` `/sticky` の変更は **`ADMINISTRATOR` のみ**（監査ログの OFF・報酬ロールの追加・XP 条件の変更が権限昇格・証跡消去につながるため）。バックアップの一覧・手動保存・自動保存設定は `MANAGE_GUILD`。管理者でない `MANAGE_GUILD` 保持者には画面を表示するが、保存ボタンを無効化しサーバー側でも拒否する。 認証パネルは「サーバー管理」＋「ロールの管理」（または管理者）で保存でき、**認証ロールの変更は `ADMINISTRATOR` のみ**（OAuth から実行者のロール階層を検証できないため）。
+- **権限**: Discord のコマンドと同じにする。`/logging` `/levels`（報酬ロールを含む） `/starboard` `/sticky` の変更は **`ADMINISTRATOR` のみ**（監査ログの OFF・報酬ロールの追加・XP 条件の変更が権限昇格・証跡消去につながるため）。バックアップの一覧・手動保存・自動保存設定は `MANAGE_GUILD`。管理者でない `MANAGE_GUILD` 保持者には画面を表示するが、保存ボタンを無効化しサーバー側でも拒否する。 認証パネルは「サーバー管理」＋「ロールの管理」（または管理者）で保存でき、**認証ロールの変更は `ADMINISTRATOR` のみ**（OAuth から実行者のロール階層を検証できないため）。自動ボイスチャンネルは Bot の `/tempvoice setup` と同じく「チャンネルを管理」（または管理者）で保存できる。
 - **書き込みの規約**: すべての POST で CSRF を確認し、`write_guild_access()`（キャッシュを使わず毎回 Discord へ問い合わせ）を通す。チャンネル・ロールは**保存の直前**に `bot_bridge` の最新スナップショットで再検証する（画面を開いてから権限やチャンネルの公開設定が変わっても、古い判定で保存しない）。AST テスト（`tests/test_manus_security.py`）が新規ルートの漏れを検査する。
 - **非公開チャンネルの検証**: 監査ログの送信先は `private` が `True` のときだけ許可し、`None`・項目なし（確認不能）は拒否する（fail-closed）。ON にするときは未変更でも非公開かを確かめる。
 - **スターボードの検証**: 転載元は公開（`private: false`）・非 NSFW（`nsfw: false`）・閲覧拒否者がいない（`restricted: false`）をすべて満たすものだけ。スナップショットが `nsfw` / `restricted` を持たない古い Bot では許可しない。
-- **監査記録**: 変更は `dashboard_audit_logs` に記録し、詳細監査ログが ON のギルドでは**コマンドと同じ event_type**（`settings_update` / `level_admin_action` / `starboard_admin_action` / `sticky_admin_action` / `backup_settings_update` / `verify_settings_update` / `verify_panel_publish` / `verify_panel_delete`）でも `audit_log_events` に残す。
+- **監査記録**: 変更は `dashboard_audit_logs` に記録し、詳細監査ログが ON のギルドでは**コマンドと同じ event_type**（`settings_update` / `level_admin_action` / `starboard_admin_action` / `sticky_admin_action` / `backup_settings_update` / `verify_settings_update` / `verify_panel_publish` / `verify_panel_delete` / `tempvoice_settings_update`）でも `audit_log_events` に残す。
 - **Bot との連携**: ライブ状態が必要な操作は `bot_bridge.run_action(...)` で Bot 側（`main.web_action`）に依頼する。
   - `backup.create`: 手動バックアップ（Bot 未起動時はボタンを無効化して理由を表示）
   - `channel.check_private` / `starboard.check_source` / `sticky.check_channel`: 保存の直前に Discord から取り直してチャンネルの現在の状態を確認（取れないときはスナップショットで代用）
@@ -161,7 +162,7 @@ web/
 ├── auth.py           # Discord OAuth2 クライアント・session_id の署名 / ギルド権限フィルタ
 ├── config.py         # WebSettings（環境変数・Settings からの変換）
 ├── templates/        # base / login / overview / settings / welcome / rolepanel / tickets / analytics / logs
-│                     # logging / levels / starboard / sticky / backup / verify（機能設定の 6 画面）
+│                     # logging / levels / starboard / sticky / backup / verify / tempvoice（機能設定の 7 画面）
 │                     # （_feature_tabs.html = 機能設定のサブタブ、_role_multiselect.html = ロール ID 入力の共通部品）
 ├── static/           # style.css（レスポンシブ・ダーク対応）/ app.js（テーマ・検索・確認・未保存警告・プレビュー）
 └── README.md

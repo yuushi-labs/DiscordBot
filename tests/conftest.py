@@ -19,6 +19,7 @@ COGS = (
     "cogs.antiraid",
     "cogs.rolepanel",
     "cogs.verify",
+    "cogs.tempvoice",
     "cogs.welcome",
     "cogs.tickets",
     "cogs.polls",

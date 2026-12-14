@@ -17,7 +17,7 @@ from typing import Any
 
 import aiosqlite
 
-SCHEMA_VERSION = 23
+SCHEMA_VERSION = 24
 
 SCHEMA_V1 = """
 CREATE TABLE IF NOT EXISTS schema_version (
@@ -796,6 +796,58 @@ CREATE INDEX IF NOT EXISTS idx_verify_challenges_expires
 """
 
 
+# v24: 自動ボイスチャンネル（Temp Voice）。
+#
+# - `tempvoice_settings` はギルドごとに 1 件。ハブ VC（入室すると部屋ができる VC）・作成先の
+#   カテゴリ・コントロールパネルの投稿先・部屋名のテンプレート・既定の人数制限・同時部屋数の
+#   上限・空室の自動削除・起動時の孤児掃除を持つ。既定は OFF（明示 opt-in）。
+# - `temp_voice_channels` は「いま生きている部屋」の記録（ロック・非表示にする前の
+#   `@everyone` と部屋主の権限の値を `saved_overwrites` に残し、解除したら元へ戻す）。パネルのメッセージ ID から部屋を
+#   引けるようにし（`custom_id` に動的な値を埋めない）、再起動後もボタンが動くようにする。
+# - `(guild_id, owner_id)` の一意索引で 1 人 1 部屋を DB でも守る（Cog のロックをすり抜けても
+#   2 つ目の部屋を登録できない）。部屋を消すときは、Discord の削除が成功（または NotFound）を
+#   確かめてから行を消す（消せなかったときは行を残して再試行できる）。
+SCHEMA_V24 = """
+CREATE TABLE IF NOT EXISTS tempvoice_settings (
+    guild_id           INTEGER PRIMARY KEY,
+    enabled            INTEGER NOT NULL DEFAULT 0,
+    hub_channel_id     INTEGER,
+    category_id        INTEGER,
+    panel_channel_id   INTEGER,
+    name_template      TEXT    NOT NULL DEFAULT '{user} の部屋',
+    default_user_limit INTEGER NOT NULL DEFAULT 0,
+    max_rooms          INTEGER NOT NULL DEFAULT 20,
+    delete_when_empty  INTEGER NOT NULL DEFAULT 1,
+    cleanup_on_startup INTEGER NOT NULL DEFAULT 1,
+    created_at         TEXT    NOT NULL,
+    updated_at         TEXT    NOT NULL,
+    updated_by         INTEGER,
+    -- 削除した日時（行は残す。削除前に開いた画面の世代照合を無効にするため）。
+    deleted_at         TEXT
+);
+
+CREATE TABLE IF NOT EXISTS temp_voice_channels (
+    channel_id         INTEGER PRIMARY KEY,
+    guild_id           INTEGER NOT NULL,
+    owner_id           INTEGER NOT NULL,
+    hub_channel_id     INTEGER,
+    control_channel_id INTEGER,
+    control_message_id INTEGER,
+    name               TEXT    NOT NULL DEFAULT '',
+    user_limit         INTEGER NOT NULL DEFAULT 0,
+    locked             INTEGER NOT NULL DEFAULT 0,
+    hidden             INTEGER NOT NULL DEFAULT 0,
+    saved_overwrites   TEXT    NOT NULL DEFAULT '{}',
+    created_at         TEXT    NOT NULL,
+    updated_at         TEXT    NOT NULL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_temp_voice_channels_owner
+    ON temp_voice_channels (guild_id, owner_id);
+CREATE INDEX IF NOT EXISTS idx_temp_voice_channels_guild
+    ON temp_voice_channels (guild_id, created_at);
+"""
+
+
 MIGRATIONS: tuple[tuple[int, str], ...] = (
     (1, SCHEMA_V1),
     (2, SCHEMA_V2),
@@ -820,6 +872,7 @@ MIGRATIONS: tuple[tuple[int, str], ...] = (
     (21, SCHEMA_V21),
     (22, SCHEMA_V22),
     (23, SCHEMA_V23),
+    (24, SCHEMA_V24),
 )
 
 

@@ -148,6 +148,15 @@ def can_manage_tickets(guild: dict[str, Any] | None, *, dev: bool) -> bool:
     Bot 側は `administrator` または `manage_channels` を持つ人にパネルの設置・編集を
     許している（サポートロールは付与ではなくチャンネル権限の参照ロール）。
     """
+    return can_manage_channels(guild, dev=dev)
+
+
+def can_manage_channels(guild: dict[str, Any] | None, *, dev: bool) -> bool:
+    """チャンネルを作る・並べる機能の設定を変えてよいか（ADMINISTRATOR または MANAGE_CHANNELS）。
+
+    自動ボイスチャンネル（`/tempvoice setup` は `manage_channels` を要求する）と
+    チケットパネルで共通の基準。
+    """
     if dev:
         return True
     permissions = guild_permissions(guild)
