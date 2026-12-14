@@ -13,11 +13,17 @@
 from __future__ import annotations
 
 import json
+from typing import Any
 
 from services.database import Database
 from services.role_validation import overlap_problem
 
-__all__ = ["current_role_groups", "conflict_problem"]
+__all__ = [
+    "current_role_groups",
+    "groups_with_conn",
+    "conflict_problem",
+    "conflict_problem_with_groups",
+]
 
 
 def _parse_ids(raw: object) -> list[int]:
@@ -36,8 +42,12 @@ def _parse_ids(raw: object) -> list[int]:
     return result
 
 
-async def current_role_groups(db: Database, guild_id: int) -> dict[str, list[int]]:
-    """保存済みの役割別ロール ID（設定・welcome・ロールパネル）を返す。"""
+async def groups_with_conn(conn: Any, guild_id: int) -> dict[str, list[int]]:
+    """書き込みトランザクション内の `conn` で、役割別ロール ID をまとめて読む。
+
+    `save_settings()` のように検証と保存を同じトランザクションで行いたい呼び出し側が使う
+    （`db.read()` をトランザクション内から呼ぶとロックの再取得で止まるため）。
+    """
     groups: dict[str, list[int]] = {
         "admin_role_ids": [],
         "exempt_role_ids": [],
@@ -47,55 +57,52 @@ async def current_role_groups(db: Database, guild_id: int) -> dict[str, list[int
         "verify_role_ids": [],
         "verify_unverified_role_ids": [],
     }
-    # ロールの重なり判定に使うため、読み取りはすべて同じ読み取りブロックで行う。
-    async with db.read() as conn:
-        cursor = await conn.execute(
-            "SELECT admin_role_ids, exempt_role_ids, quarantine_role_id FROM guild_settings WHERE guild_id = ?",
-            (int(guild_id),),
-        )
-        row = await cursor.fetchone()
-        await cursor.close()
-        if row is not None:
-            groups["admin_role_ids"] = _parse_ids(row["admin_role_ids"])
-            groups["exempt_role_ids"] = _parse_ids(row["exempt_role_ids"])
+    cursor = await conn.execute(
+        "SELECT admin_role_ids, exempt_role_ids, quarantine_role_id FROM guild_settings WHERE guild_id = ?",
+        (int(guild_id),),
+    )
+    row = await cursor.fetchone()
+    await cursor.close()
+    if row is not None:
+        groups["admin_role_ids"] = _parse_ids(row["admin_role_ids"])
+        groups["exempt_role_ids"] = _parse_ids(row["exempt_role_ids"])
+        try:
+            quarantine = row["quarantine_role_id"]
+        except (IndexError, KeyError):
+            quarantine = None
+        if quarantine is not None:
             try:
-                quarantine = row["quarantine_role_id"]
-            except (IndexError, KeyError):
-                quarantine = None
-            if quarantine is not None:
-                try:
-                    groups["quarantine_role_id"] = [int(quarantine)]
-                except (TypeError, ValueError):
-                    groups["quarantine_role_id"] = []
+                groups["quarantine_role_id"] = [int(quarantine)]
+            except (TypeError, ValueError):
+                groups["quarantine_role_id"] = []
 
-        cursor = await conn.execute("SELECT auto_role_ids FROM welcome_settings WHERE guild_id = ?", (int(guild_id),))
-        row = await cursor.fetchone()
-        await cursor.close()
-        if row is not None:
-            groups["auto_role_ids"] = _parse_ids(row["auto_role_ids"])
+    cursor = await conn.execute("SELECT auto_role_ids FROM welcome_settings WHERE guild_id = ?", (int(guild_id),))
+    row = await cursor.fetchone()
+    await cursor.close()
+    if row is not None:
+        groups["auto_role_ids"] = _parse_ids(row["auto_role_ids"])
 
-        cursor = await conn.execute("SELECT role_ids FROM rolepanel_panels WHERE guild_id = ?", (int(guild_id),))
-        rows = await cursor.fetchall()
-        await cursor.close()
-        # 認証パネルで配るロール（認証済みロール）も、予約ロールと重ねられない。
-        cursor = await conn.execute(
-            "SELECT verified_role_id, unverified_role_id FROM verify_settings WHERE guild_id = ?", (int(guild_id),)
-        )
-        verify_row = await cursor.fetchone()
-        await cursor.close()
+    cursor = await conn.execute("SELECT role_ids FROM rolepanel_panels WHERE guild_id = ?", (int(guild_id),))
+    rows = await cursor.fetchall()
+    await cursor.close()
     panel_roles: list[int] = []
     for panel in rows:
         for role_id in _parse_ids(panel["role_ids"]):
             if role_id not in panel_roles:
                 panel_roles.append(role_id)
     groups["panel_role_ids"] = panel_roles
+
+    cursor = await conn.execute(
+        "SELECT verified_role_id, unverified_role_id FROM verify_settings WHERE guild_id = ?", (int(guild_id),)
+    )
+    verify_row = await cursor.fetchone()
+    await cursor.close()
     if verify_row is not None and verify_row["verified_role_id"] is not None:
         try:
             groups["verify_role_ids"] = [int(verify_row["verified_role_id"])]
         except (TypeError, ValueError):
             groups["verify_role_ids"] = []
     if verify_row is not None and verify_row["unverified_role_id"] is not None:
-        # 認証時に外すロール。隔離ロールと重なると認証で隔離が解除されるため、予約扱いにする。
         try:
             groups["verify_unverified_role_ids"] = [int(verify_row["unverified_role_id"])]
         except (TypeError, ValueError):
@@ -103,11 +110,14 @@ async def current_role_groups(db: Database, guild_id: int) -> dict[str, list[int
     return groups
 
 
-async def conflict_problem(db: Database, guild_id: int, group: str, role_ids: list[int]) -> str | None:
-    """`group` に `role_ids` を保存すると重なる場合に理由を返す。
+async def current_role_groups(db: Database, guild_id: int) -> dict[str, list[int]]:
+    """保存済みの役割別ロール ID（設定・welcome・ロールパネル・認証）を返す。"""
+    async with db.read() as conn:
+        return await groups_with_conn(conn, guild_id)
 
-    変更する項目だけを差し替え、他の項目は保存済みの値で判定する。
-    """
+
+def conflict_problem_with_groups(groups: dict[str, list[int]], group: str, role_ids: list[int]) -> str | None:
+    """読み取った役割別ロール ID に `role_ids` を重ねたときの重なり（純粋関数）。"""
     if group not in {
         "admin_role_ids",
         "exempt_role_ids",
@@ -120,6 +130,15 @@ async def conflict_problem(db: Database, guild_id: int, group: str, role_ids: li
         return None
     if not role_ids:
         return None
+    merged = dict(groups)
+    merged[group] = list(role_ids)
+    return overlap_problem(merged, changed={group})
+
+
+async def conflict_problem(db: Database, guild_id: int, group: str, role_ids: list[int]) -> str | None:
+    """`group` に `role_ids` を保存すると重なる場合に理由を返す。
+
+    変更する項目だけを差し替え、他の項目は保存済みの値で判定する。
+    """
     groups = await current_role_groups(db, guild_id)
-    groups[group] = list(role_ids)
-    return overlap_problem(groups, changed={group})
+    return conflict_problem_with_groups(groups, group, role_ids)

@@ -3506,6 +3506,9 @@ def create_app(
                 event_type="verify_settings_update",
                 changes=changes,
             )
+        if not settings.enabled:
+            # 停止したら、停止前に出題した計算問題も無効にする（再開後に古い正解で通さない）。
+            await verify_service.clear_guild_challenges(database, guild_id)
         return RedirectResponse(f"{back}?saved=1", status_code=302)
 
     @app.post("/guilds/{guild_id}/verify/panel")
@@ -3595,13 +3598,19 @@ def create_app(
                 reason = str(result.get("reason") or "パネルを削除できませんでした。")
                 return RedirectResponse(f"/guilds/{guild_id}/verify?error={quote(reason)}", status_code=302)
             warning = str(result.get("warning") or "")
+            bot_deleted = True
         else:
+            bot_deleted = False
             # Bot が動いていなくても登録は解除できる（Discord 上のメッセージは残る）。
             await verify_service.set_panel_message(database, guild_id, message_id=None, posted_channel_id=None)
             await verify_service.set_enabled(database, guild_id, False)
             await verify_service.clear_guild_challenges(database, guild_id)
-        changes = ["認証パネルを削除しました"]
-        if bot_bridge.has_action_runner() and warning:
+        changes = [
+            "認証パネルを削除しました"
+            if bot_deleted
+            else "認証パネルの登録を解除しました（Bot が停止中のため Discord 上のメッセージは残っています）"
+        ]
+        if bot_deleted and warning:
             changes.append(f"Discord 上のメッセージは削除できませんでした: {warning}")
         await record_module_change(
             database,
@@ -3612,8 +3621,10 @@ def create_app(
             changes=changes,
             summary="パネルの削除",
         )
+        if not bot_deleted:
+            return RedirectResponse(f"/guilds/{guild_id}/verify?deleted=offline", status_code=302)
         url = f"/guilds/{guild_id}/verify?deleted=1"
-        if bot_bridge.has_action_runner() and warning:
+        if warning:
             url += f"&warning={quote(warning)}"
         return RedirectResponse(url, status_code=302)
 

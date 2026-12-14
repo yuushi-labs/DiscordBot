@@ -14,7 +14,8 @@
 
 {% if saved == '1' %}<p class="alert alert-ok">認証パネルの設定を保存しました。パネルの見た目は「パネルを送信 / 更新」で反映されます。</p>{% endif %}
 {% if saved == 'panel' %}<p class="alert alert-ok">パネルを送信（または更新）しました。Discord のチャンネルを確認してください。</p>{% endif %}
-{% if deleted %}<p class="alert alert-ok">認証パネルを削除しました（登録を解除し、認証を停止しました）。{% if request.query_params.get('warning') %}Discord 上のメッセージは消せませんでした: {{ request.query_params.get('warning') }}{% else %}パネルのメッセージも Bot が消しています。{% endif %}</p>{% endif %}
+{% if deleted == '1' %}<p class="alert alert-ok">認証パネルを削除しました（登録を解除し、認証を停止しました）。パネルのメッセージも Bot が消しています{% if request.query_params.get('warning') %}（一部は消せませんでした: {{ request.query_params.get('warning') }}）{% endif %}。</p>{% endif %}
+{% if deleted == 'offline' %}<p class="alert alert-warn">認証パネルの登録を解除し、認証を停止しました。<b>Bot が停止中だったため、Discord 上のメッセージは残っています</b>。必要なら Discord で手動で削除してください（残ったボタンは反応しません）。</p>{% endif %}
 {% if error %}<p class="alert alert-error">{{ error }}</p>{% endif %}
 {% if not bot_online %}
 <p class="alert alert-warn">
@@ -34,7 +35,7 @@
   </p>
 </section>
 
-<form method="post" action="/guilds/{{ guild.id }}/verify" class="stack" data-confirm="この内容で認証パネルの設定を保存しますか？">
+<form method="post" action="/guilds/{{ guild.id }}/verify" class="stack" data-confirm="この内容で認証パネルの設定を保存しますか？" data-dirty-form>
   <input type="hidden" name="csrf" value="{{ csrf }}" />
   <input type="hidden" name="version" value="{{ version }}" />
 

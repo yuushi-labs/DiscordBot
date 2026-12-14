@@ -343,7 +343,7 @@ class Verify(commands.Cog):
         guild = ctx.guild
         assert guild is not None
         settings = await verify_service.get_settings(self.bot.db, guild.id)
-        embed = await self.status_embed(guild, settings)
+        embed = await self.status_embed(guild, settings, viewer=ctx.author)
         await ctx.reply(embed=embed, mention_author=False)
 
     @verify.command(name="publish", description="保存済みの設定で認証パネルを投稿し直します。")
@@ -535,7 +535,13 @@ class Verify(commands.Cog):
             )
         return warnings
 
-    async def status_embed(self, guild: discord.Guild, settings: verify_service.VerifySettings) -> discord.Embed:
+    async def status_embed(
+        self,
+        guild: discord.Guild,
+        settings: verify_service.VerifySettings,
+        *,
+        viewer: discord.abc.User | None = None,
+    ) -> discord.Embed:
         """`/verify status` の Embed（設定と、動かない原因）。"""
         title = "認証パネルの状態"
         if not settings.configured:
@@ -591,6 +597,41 @@ class Verify(commands.Cog):
             problems.append(f"Bot が投稿先のチャンネルに投稿できません。\n{problem}")
         if problems:
             field(embed, "⚠️ 対応が必要", _clip("\n".join(f"• {problem}" for problem in problems), 1000), inline=False)
+        if verified is not None:
+            # 未認証の隔離などで認証済みロールが非公開チャンネルを見られる場合、対象を注意表示する。
+            # `/verify status` は権限不問のため、チャンネル名は実行者が見られるものだけ出す。
+            grants = private_channel_grants(guild, verified)
+            visible: list[str] = []
+            for name in grants:
+                channel = next(
+                    (item for item in guild.channels if getattr(item, "name", None) == name.lstrip("#")),
+                    None,
+                )
+                if (
+                    channel is not None
+                    and isinstance(viewer, discord.Member)
+                    and not channel.permissions_for(viewer).view_channel
+                ):
+                    continue
+                visible.append(name)
+            if visible:
+                field(
+                    embed,
+                    "ℹ️ 非公開チャンネル",
+                    _clip(
+                        "認証済みロールは次の非公開チャンネルを閲覧できます（未認証の隔離のための設定か確認してください）: "
+                        + "、".join(visible),
+                        1000,
+                    ),
+                    inline=False,
+                )
+            elif grants:
+                field(
+                    embed,
+                    "ℹ️ 非公開チャンネル",
+                    f"認証済みロールは非公開チャンネル {len(grants)} 件を閲覧できます（あなたには見えないため名前は出しません）。",
+                    inline=False,
+                )
         return embed
 
     async def publish_panel(
@@ -672,8 +713,9 @@ class Verify(commands.Cog):
     ) -> tuple[bool, str | None]:
         """投稿したパネルを消して登録を解除する（戻り値は `(登録を解除したか, 消せなかった理由)`）。
 
-        メッセージを消せなくても登録は解除する（残ったパネルのボタンは「古いパネル」として
-        案内する）。実行者が見られないチャンネルのパネルは操作しない（fail-closed）。
+        メッセージを消せた（または Discord が「もう無い」と答えた）ときだけ登録を解除する。
+        権限や一時的なエラーで消せなかったときは登録を残し、もう一度実行すれば消せるようにする。
+        実行者が見られないチャンネルのパネルは操作しない（fail-closed）。
         """
         async with self._lifecycle_lock(guild.id):
             settings = await verify_service.get_settings(self.bot.db, guild.id)
@@ -689,10 +731,11 @@ class Verify(commands.Cog):
                     except discord.NotFound:
                         problem = None
                     except discord.Forbidden:
-                        problem = "Bot に「メッセージの管理」権限がないため、パネルを削除できませんでした。"
+                        # 登録を残し、権限を直してからもう一度削除できるようにする。
+                        return False, "Bot に「メッセージの管理」権限がないため、パネルを削除できませんでした。"
                     except discord.HTTPException:
                         logger.exception("認証パネルの削除に失敗しました guild=%s", guild.id)
-                        problem = "Discord 側のエラーでパネルを削除できませんでした。"
+                        return False, "Discord 側のエラーでパネルを削除できませんでした。時間をおいてお試しください。"
                 else:
                     problem = "パネルのチャンネルが見つかりません（削除された可能性があります）。"
             await verify_service.set_panel_message(self.bot.db, guild.id, message_id=None, posted_channel_id=None)

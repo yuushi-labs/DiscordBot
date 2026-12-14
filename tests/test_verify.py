@@ -194,6 +194,21 @@ async def test_submit_answer_rejects_a_question_from_an_older_configuration(db):
     assert await verify_service.get_challenge(db, 1, 7) is None
 
 
+async def test_a_timezone_less_expiry_is_treated_as_expired(db):
+    """タイムゾーンの無い期限は比較できないため、期限切れとして扱う（TypeError にしない）。"""
+    challenge, _ = await verify_service.start_challenge(db, 1, 7)
+    assert challenge is not None
+    await db.write(
+        "UPDATE verify_challenges SET expires_at = ? WHERE guild_id = ? AND user_id = ?",
+        ("2026-12-14T12:00:00", 1, 7),
+    )
+    stored = await verify_service.get_challenge(db, 1, 7)
+    assert stored is not None
+    assert verify_service.is_expired(stored) is True
+    assert verify_service.seconds_left(stored) == 0
+    assert (await verify_service.submit_answer(db, 1, 7, stored.answer))[0] == "expired"
+
+
 async def test_challenges_are_separate_per_user_and_guild(db):
     first, _ = await verify_service.start_challenge(db, 1, 7)
     second, _ = await verify_service.start_challenge(db, 2, 7)
@@ -490,11 +505,27 @@ class FakeTextChannel(discord.TextChannel):
         return message
 
 
+class HiddenTextChannel(FakeTextChannel):
+    """実行者から見えない（「チャンネルを見る」が拒否された）チャンネル。"""
+
+    def permissions_for(self, _member) -> discord.Permissions:
+        return discord.Permissions(view_channel=False)
+
+
 class UnreadableTextChannel(FakeTextChannel):
     """履歴を読む権限が無いチャンネル（既存パネルを取得できない）。"""
 
     async def fetch_message(self, message_id: int) -> FakeMessage:
         raise discord.Forbidden(SimpleNamespace(status=403, reason="Forbidden"), "no permission")
+
+
+async def _force_settings_row(bot, **columns) -> None:
+    """検証を迂回して `guild_settings` の列を直接書く（後から設定が変わった状況を模す）。"""
+    import json
+
+    assignments = ", ".join(f"{key} = ?" for key in columns)
+    values = [json.dumps(value) if isinstance(value, list) else value for value in columns.values()]
+    await bot.db.write(f"UPDATE guild_settings SET {assignments} WHERE guild_id = ?", (*values, GUILD))
 
 
 def _verify_cog(bot):
@@ -530,13 +561,14 @@ async def test_grant_refuses_a_role_above_the_bot(bot):
 
 
 async def test_grant_refuses_a_reserved_role(bot):
-    """管理者/Mod ロールに指定されているロールは配らない（予約ロールとの重なり）。"""
-    await guild_settings.update_settings(bot.db, GUILD, admin_role_ids=[MEMBER_ROLE])
+    """保存後に管理者/Mod ロールへ指定されたロールは配らない（予約ロールとの重なり）。"""
     cog = _verify_cog(bot)
     guild = build_guild()
     member = FakeMember(guild)
     guild._members[member.id] = member
     await _post_panel(bot, guild)
+    await guild_settings.update_settings(bot.db, GUILD)
+    await _force_settings_row(bot, admin_role_ids=[MEMBER_ROLE])
     result = await cog.grant(member)
     assert result.status == GRANT_ERROR
     assert "管理者/Mod" in (result.message or "")
@@ -718,13 +750,15 @@ async def test_publish_fails_without_creating_a_second_panel_when_the_old_one_ca
 
 async def test_quarantined_members_cannot_verify(bot):
     """隔離中の人は認証させない（認証ロールの上書きで隔離の制限が破られないように）。"""
-    await guild_settings.update_settings(bot.db, GUILD, quarantine_role_id=UNVERIFIED_ROLE, dry_run=True)
     cog = _verify_cog(bot)
     guild = build_guild()
     unverified = guild.get_role(UNVERIFIED_ROLE)
     member = FakeMember(guild, roles=[unverified])
     guild._members[member.id] = member
     await _post_panel(bot, guild, unverified=UNVERIFIED_ROLE)
+    # 保存後に隔離ロールへ指定される（設定画面では重なりを拒否するが、後から変わり得る）。
+    await guild_settings.update_settings(bot.db, GUILD, dry_run=True)
+    await _force_settings_row(bot, quarantine_role_id=UNVERIFIED_ROLE)
     result = await cog.grant(member)
     assert result.status == GRANT_ERROR
     assert "隔離" in (result.message or "")
@@ -734,13 +768,14 @@ async def test_quarantined_members_cannot_verify(bot):
 
 async def test_grant_never_removes_a_reserved_role_as_unverified(bot):
     """未認証ロールが管理者/Mod ロールと重なる場合は外さず、部分成功として案内する。"""
-    await guild_settings.update_settings(bot.db, GUILD, admin_role_ids=[UNVERIFIED_ROLE])
     cog = _verify_cog(bot)
     guild = build_guild()
     unverified = guild.get_role(UNVERIFIED_ROLE)
     member = FakeMember(guild, roles=[unverified])
     guild._members[member.id] = member
     await _post_panel(bot, guild, unverified=UNVERIFIED_ROLE)
+    await guild_settings.update_settings(bot.db, GUILD)
+    await _force_settings_row(bot, admin_role_ids=[UNVERIFIED_ROLE])
     result = await cog.grant(member)
     assert result.status == GRANT_PARTIAL
     assert "外していません" in (result.message or "")
@@ -942,6 +977,38 @@ def test_panel_embed_states_the_mode_and_the_simple_gate(bot):
     assert "ワンクリック" in embed.to_dict()["fields"][0]["value"]
 
 
+async def test_status_shows_private_channels_only_to_viewers_who_can_see_them(bot):
+    """`/verify status` は非公開チャンネルの閲覧を注意表示するが、見えない人には名前を出さない。"""
+    cog = _verify_cog(bot)
+    guild = build_guild()
+    overwritten = discord.Role(
+        guild=MagicMock(),
+        state=MagicMock(),
+        data={
+            "id": 32,
+            "name": "認証済み（隔離）",
+            "color": 0,
+            "hoist": False,
+            "position": 5,
+            "permissions": "0",
+            "managed": False,
+            "mentionable": False,
+        },
+    )
+    channel = HiddenTextChannel(556, "staff")
+    channel._test_overwrites = {overwritten: discord.PermissionOverwrite(view_channel=True)}
+    guild.channels = [channel]
+    guild._roles[32] = overwritten
+    settings = verify_service.VerifySettings(
+        guild_id=GUILD, verified_role_id=32, channel_id=555, message_id=999, posted_channel_id=555
+    )
+    outsider = FakeMember(guild)
+    embed = await cog.status_embed(guild, settings, viewer=outsider)
+    text = " ".join(f.get("value", "") for f in embed.to_dict().get("fields", []))
+    assert "非公開チャンネル 1 件" in text
+    assert "#staff" not in text
+
+
 async def test_setup_warns_that_button_mode_is_a_simple_gate(bot):
     cog = _verify_cog(bot)
     guild = build_guild()
@@ -989,6 +1056,35 @@ async def test_setup_rejects_a_dangerous_role(bot):
         actor=None,
     )
     assert problem and "危険な権限" in problem
+
+
+async def test_setup_rejects_an_unverified_role_with_dangerous_permissions(bot):
+    """外す側の未認証ロールも、危険な権限・階層・予約ロールで検証する（非公開閲覧の例外は付けない）。"""
+    cog = _verify_cog(bot)
+    guild = build_guild()
+    channel = _text_channel()
+    verified = guild.get_role(MEMBER_ROLE)
+    dangerous = guild.get_role(DANGEROUS_ROLE)
+    problem = await cog.setup_problem(
+        guild,
+        verified_role=verified,
+        unverified_role=dangerous,
+        channel=channel,
+        mode="button",
+        title=None,
+        description=None,
+        actor=None,
+    )
+    assert problem and "未認証ロール" in problem and "危険な権限" in problem
+
+
+async def test_saving_settings_rejects_a_reserved_role_overlap(bot):
+    """保存と同じトランザクションで予約ロールとの重なりを再検証する。"""
+    await guild_settings.update_settings(bot.db, GUILD, administerdummy=0) if False else None
+    await guild_settings.update_settings(bot.db, GUILD, admin_role_ids=[MEMBER_ROLE])
+    with pytest.raises(ValueError) as error:
+        await verify_service.save_settings(bot.db, GUILD, mode="button", verified_role_id=MEMBER_ROLE, enabled=True)
+    assert "管理者/Mod" in str(error.value)
 
 
 # --------------------------------------------------------------------------- #
@@ -1398,6 +1494,41 @@ async def _set_exempt(path):
         await database.close()
 
 
+def test_verify_stopping_from_the_web_clears_open_challenges(seeded, snapshot):  # noqa: F811
+    """Web で停止したら、停止前に出題した計算問題を無効にする。"""
+    with TestClient(_app(seeded)) as client:
+        me = login(client)
+        client.post(f"/guilds/{GUILD}/verify", data=_form(me["csrf"], mode="math"), follow_redirects=False)
+        asyncio.run(_start_challenge(seeded))
+        assert asyncio.run(_challenge_exists(seeded)) is True
+        version = asyncio.run(_settings(seeded)).version
+        stop = client.post(
+            f"/guilds/{GUILD}/verify",
+            data=_form(me["csrf"], mode="math", enabled="", version=version),
+            follow_redirects=False,
+        )
+        assert "saved=1" in stop.headers.get("location", "")
+        assert asyncio.run(_challenge_exists(seeded)) is False
+
+
+async def _start_challenge(path):
+    database = Database(path)
+    await database.connect()
+    try:
+        await verify_service.start_challenge(database, GUILD, 7)
+    finally:
+        await database.close()
+
+
+async def _challenge_exists(path) -> bool:
+    database = Database(path)
+    await database.connect()
+    try:
+        return await verify_service.get_challenge(database, GUILD, 7) is not None
+    finally:
+        await database.close()
+
+
 def test_verify_requires_csrf(seeded, snapshot):  # noqa: F811
     with TestClient(_app(seeded)) as client:
         login(client)
@@ -1535,15 +1666,47 @@ async def _never_called(name: str, payload: dict) -> dict:  # pragma: no cover -
 
 
 def test_verify_panel_delete_works_without_the_bot(seeded, snapshot):  # noqa: F811
+    """Bot が止まっていても登録は解除でき、Discord の投稿が残ることを画面・監査で区別する。"""
     with TestClient(_app(seeded)) as client:
         me = login(client)
         client.post(f"/guilds/{GUILD}/verify", data=_form(me["csrf"]), follow_redirects=False)
+        asyncio.run(_mark_posted(seeded))
         response = client.post(f"/guilds/{GUILD}/verify/delete", data={"csrf": me["csrf"]}, follow_redirects=False)
         assert response.status_code == 302
-        assert "deleted=1" in response.headers["location"]
+        assert "deleted=offline" in response.headers["location"]
+        page = client.get(f"/guilds/{GUILD}/verify?deleted=offline").text
+        assert "登録を解除" in page
+        actions = client.get(f"/api/guilds/{GUILD}/audit-logs").json()
+        assert actions and actions[0]["action"] == "verify.delete"
+        assert "登録を解除" in " ".join(actions[0]["detail"]["changes"])
     settings = asyncio.run(_settings(seeded))
     assert settings.posted is False
     assert settings.enabled is False
+
+
+async def _mark_posted(path):
+    database = Database(path)
+    await database.connect()
+    try:
+        await verify_service.set_panel_message(database, GUILD, message_id=999, posted_channel_id=555)
+    finally:
+        await database.close()
+
+
+def test_verify_panel_delete_keeps_the_registration_when_the_message_cannot_be_deleted(seeded, snapshot):  # noqa: F811
+    """削除の権限が無いときは登録を残し、もう一度実行できるようにする。"""
+
+    async def runner(name: str, payload: dict) -> dict:
+        return {"ok": False, "reason": "Bot に「メッセージの管理」権限がないため、パネルを削除できませんでした。"}
+
+    with TestClient(_app(seeded)) as client:
+        me = login(client)
+        client.post(f"/guilds/{GUILD}/verify", data=_form(me["csrf"]), follow_redirects=False)
+        asyncio.run(_mark_posted(seeded))
+        bot_bridge.set_action_runner(runner)
+        response = client.post(f"/guilds/{GUILD}/verify/delete", data={"csrf": me["csrf"]}, follow_redirects=False)
+        assert "メッセージの管理" in _redirect_error(response)
+    assert asyncio.run(_settings(seeded)).posted is True
 
 
 # --------------------------------------------------------------------------- #

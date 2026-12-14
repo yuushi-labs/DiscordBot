@@ -18,7 +18,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
-from services import dashboard
+from services import dashboard, role_conflicts
 from services.database import Database
 
 # 認証方式。`button` はワンクリック、`math` は簡単な計算問題。
@@ -172,13 +172,22 @@ def clean_description(description: str | None) -> str:
 
 
 def clean_role_id(value: Any, *, field_name: str) -> int:
-    """ロール ID を検証する（正の整数以外は `ValueError`）。"""
-    if isinstance(value, bool):
+    """ロール ID を検証する（整数または十進数字の文字列だけを受け付ける）。
+
+    `int()` は `10.5` を 10、`"1_0"` を 10 と読むため、受け取った値と違う ID を
+    保存しないよう、型と十進数字（`isdecimal()`）を先に確かめる。
+    """
+    if isinstance(value, bool) or value is None:
         raise ValueError(f"{field_name}のロールを指定してください。")
-    try:
-        role_id = int(value)
-    except (TypeError, ValueError):
-        raise ValueError(f"{field_name}のロールを指定してください。") from None
+    if isinstance(value, int):
+        role_id = value
+    elif isinstance(value, str) and value.strip().isdecimal():
+        try:
+            role_id = int(value.strip())
+        except ValueError:  # 十進数字なのに読めない（想定外）
+            raise ValueError(f"{field_name}のロールを指定してください。") from None
+    else:
+        raise ValueError(f"{field_name}のロールを指定してください。")
     if role_id <= 0:
         raise ValueError(f"{field_name}のロールを指定してください。")
     return role_id
@@ -284,6 +293,15 @@ async def save_settings(
             raise ValueError(
                 "他の操作で認証の設定が変更されました。画面を再読み込みしてから、もう一度保存してください。"
             )
+        # 予約ロール（管理者/Mod・除外・隔離）との重なりを、保存と同じトランザクションで
+        # 最新の設定から確かめる（検証してから保存するまでの間に、別の操作で管理者ロールへ
+        # 追加されても、特権と配布ロールが重なった状態を保存しない）。
+        groups = await role_conflicts.groups_with_conn(conn, guild_id)
+        for group, role_id in (("verify_role_ids", verified), ("verify_unverified_role_ids", unverified)):
+            if role_id is None:
+                continue
+            if problem := role_conflicts.conflict_problem_with_groups(groups, group, [role_id]):
+                raise ValueError(problem)
         created_at = current.created_at if current is not None and current.created_at else now
         await conn.execute(
             """
@@ -413,21 +431,30 @@ def make_problem(rng: random.Random | random.SystemRandom | None = None) -> tupl
     return f"{big} − {small} = ?", str(big - small)
 
 
-def is_expired(challenge: Challenge, *, now: datetime | None = None) -> bool:
-    """出題の有効期限が切れているか（壊れた日時は期限切れとして扱う）。"""
+def _parsed_expiry(challenge: Challenge) -> datetime | None:
+    """保存済みの期限を読む（壊れた値・タイムゾーンの無い値は `None`＝判定不能）。"""
     try:
-        expires = datetime.fromisoformat(challenge.expires_at)
+        expires = datetime.fromisoformat(str(challenge.expires_at))
     except (TypeError, ValueError):
+        return None
+    if expires.tzinfo is None:
+        # タイムゾーンの無い値は UTC と比較できず `TypeError` になるため、判定不能として扱う。
+        return None
+    return expires
+
+
+def is_expired(challenge: Challenge, *, now: datetime | None = None) -> bool:
+    """出題の有効期限が切れているか（壊れた・タイムゾーンの無い値は期限切れとして扱う）。"""
+    expires = _parsed_expiry(challenge)
+    if expires is None:
         return True
-    moment = now or _now()
-    return moment >= expires
+    return (now or _now()) >= expires
 
 
 def seconds_left(challenge: Challenge, *, now: datetime | None = None) -> int:
-    """出題の残り時間（秒）。期限切れ・壊れた値は 0。"""
-    try:
-        expires = datetime.fromisoformat(challenge.expires_at)
-    except (TypeError, ValueError):
+    """出題の残り時間（秒）。期限切れ・壊れた・タイムゾーンの無い値は 0。"""
+    expires = _parsed_expiry(challenge)
+    if expires is None:
         return 0
     remaining = (expires - (now or _now())).total_seconds()
     return max(0, int(remaining))
@@ -551,8 +578,9 @@ async def submit_answer(
     あとに、古い問題の正解で新しい設定のロールを配らないため）。
     """
     guild_id, user_id = int(guild_id), int(user_id)
-    moment = now or _now()
     async with db.transaction() as conn:
+        # 書き込みロックの待ち時間で期限を過ぎても受け付けないよう、行を読んだ後に時刻を取る。
+        moment = now or _now()
         cursor = await conn.execute(
             "SELECT * FROM verify_challenges WHERE guild_id = ? AND user_id = ?",
             (guild_id, user_id),
