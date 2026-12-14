@@ -712,7 +712,7 @@ async def count_owned(db: Database, guild_id: int, owner_id: int) -> int:
 
 
 async def remove_room(db: Database, channel_id: int) -> bool:
-    """部屋の記録を消す。消せた 1 回だけ `True`（チャンネル削除の合図に使う）。"""
+    """部屋の記録を消す（Discord の削除が成功または NotFound を確かめてから呼ぶ。消せた 1 回だけ `True`）。"""
     return bool(await db.write("DELETE FROM temp_voice_channels WHERE channel_id = ?", (int(channel_id),)))
 
 

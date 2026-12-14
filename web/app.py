@@ -411,7 +411,7 @@ def starboard_source_channels(guild_id: int) -> list[dict[str, Any]]:
 
 
 def require_text_channel(guild_id: int, channel_id: int, *, label: str) -> dict[str, Any]:
-    """保存の直前に、そのチャンネルがこのサーバーのテキストチャンネルか確かめる。"""
+    """保存の直前に、そのチャンネルがこのサーバーのテキストチャンネルで、Bot が投稿できるか確かめる。"""
     entry = _snapshot_channel(guild_id, channel_id)
     if entry is None:
         raise ValueError(
@@ -419,6 +419,10 @@ def require_text_channel(guild_id: int, channel_id: int, *, label: str) -> dict[
         )
     if not _is_text_entry(entry):
         raise ValueError(f"{label}にはテキストチャンネルを指定してください。")
+    if not entry.get("bot_can_send", True):
+        raise ValueError(
+            f"{label}に Bot が投稿できません（「メッセージを送信」と「埋め込みリンク」の権限が必要です）。"
+        )
     return entry
 
 
