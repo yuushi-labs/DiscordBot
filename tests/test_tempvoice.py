@@ -2910,21 +2910,17 @@ def test_tempvoice_save_rechecks_an_unchanged_panel_destination_when_enabling(se
 
 def test_tempvoice_save_requires_a_panel_destination_the_bot_can_post_to(seeded, snapshot):  # noqa: F811
     """投稿先が空でも、ハブのカテゴリのテキストチャンネルに Bot が投稿できなければ保存しない。"""
+    # ハブにもカテゴリを与え、エラーが「ハブのカテゴリが無い」ではなく
+    # 「投稿できるテキストチャンネルが無い」ことだけで起きるようにする。
+    channels = [
+        {**channel, "category_id": CATEGORY_ID} if channel["id"] == HUB_ID else channel
+        for channel in SNAPSHOT["guilds"][0]["channels"]
+    ]
+    channels = [{**channel, "bot_can_send": False} if channel["id"] == PANEL_ID else channel for channel in channels]
     bot_bridge.set_snapshot(
         {
             **SNAPSHOT,
-            "guilds": [
-                {
-                    **SNAPSHOT["guilds"][0],
-                    "channels": [
-                        {**channel, "bot_can_send": False, "category_id": CATEGORY_ID}
-                        if channel["id"] == PANEL_ID
-                        else channel
-                        for channel in SNAPSHOT["guilds"][0]["channels"]
-                    ],
-                },
-                SNAPSHOT["guilds"][1],
-            ],
+            "guilds": [{**SNAPSHOT["guilds"][0], "channels": channels}],
         }
     )
     with TestClient(_app(seeded)) as client:
