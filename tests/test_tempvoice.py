@@ -694,6 +694,11 @@ def temp_voice_cog(bot):
     return cog
 
 
+def boot_before_rooms(cog) -> None:
+    """「いま起動した」状態にする（この直前に作った部屋を、再起動前から残っていた部屋として点検する）。"""
+    cog._startup_started_at = datetime.now(UTC)
+
+
 async def make_room(bot, guild: FakeGuild, member: FakeMember, *, channel_id: int = VOICE_ID, **kwargs):
     """部屋とパネルを実物と同じ順で用意する（作成の細部は作成のテストで見る）。"""
     category = guild.get_channel(CATEGORY_ID)
@@ -1151,8 +1156,10 @@ async def test_startup_cleanup_removes_missing_and_empty_rooms_and_keeps_used_on
     idle_owner = guild.add_member(FakeMember(guild, member_id=704))
     idle = await make_room(bot, guild, idle_owner, channel_id=6666)
     guild.get_channel(idle.channel_id)._test_members.clear()
+    cog = temp_voice_cog(bot)
+    boot_before_rooms(cog)  # 再起動前から残っていた部屋として点検する
 
-    result = await temp_voice_cog(bot).sync_orphans([guild])
+    result = await cog.sync_orphans([guild])
 
     assert result["removed"] == 2
     assert await tempvoice_service.get_room(bot.db, 5555) is None
@@ -1497,9 +1504,11 @@ async def test_a_room_is_not_left_behind_when_the_panel_cannot_be_registered(bot
     await enable(bot)
     member = place_in_hub(guild, guild.add_member(FakeMember(guild, member_id=OWNER_ID)))
     real_update = tempvoice_service.update_room
+    seen: dict = {}
 
     async def failing_panel_update(db, channel_id, **kwargs):
         if kwargs.get("control_message_id") is not None:
+            seen["message_id"] = kwargs["control_message_id"]
             raise RuntimeError("database is locked")
         return await real_update(db, channel_id, **kwargs)
 
@@ -1511,7 +1520,47 @@ async def test_a_room_is_not_left_behind_when_the_panel_cannot_be_registered(bot
     assert guild.get_channel(channel.id) is None  # 部屋は片付ける
     assert await tempvoice_service.get_room(bot.db, channel.id) is None
     assert member.dms and "部屋を作れませんでした" in member.dms[0]["embed"].title
-    assert all(message.deleted for message in guild.get_channel(PANEL_ID).messages.values())
+    # 記録に失敗したのは、実際に送ったパネル（そのメッセージは消してロールバックする）。
+    panel = guild.get_channel(PANEL_ID)
+    assert seen["message_id"] in panel.messages
+    assert panel.messages[seen["message_id"]].deleted is True
+
+
+async def test_a_room_without_a_panel_is_not_entered_when_the_panel_cannot_be_posted(bot, monkeypatch):
+    """入り直しでパネルを置き直せないときは、移動せず部屋を残して DM で案内する。"""
+    guild = build_guild()
+    await enable(bot)
+    owner = guild.add_member(FakeMember(guild, member_id=OWNER_ID))
+    channel = FakeVoiceChannel(VOICE_ID, "ゆうし の部屋", guild, guild.get_channel(CATEGORY_ID))
+    guild.add_channel(channel)
+    await tempvoice_service.add_room(bot.db, GUILD, channel.id, owner.id)
+    place_in_hub(guild, owner)
+    real_update = tempvoice_service.update_room
+
+    async def failing_panel_update(db, channel_id, **kwargs):
+        if kwargs.get("control_message_id") is not None:
+            raise RuntimeError("database is locked")
+        return await real_update(db, channel_id, **kwargs)
+
+    monkeypatch.setattr(tempvoice_service, "update_room", failing_panel_update)
+    await temp_voice_cog(bot).handle_hub_join(owner)
+
+    assert owner.moved == []
+    assert await tempvoice_service.get_room(bot.db, channel.id) is not None  # 次の入り直しに残す
+    assert owner.dms and "部屋を開けませんでした" in owner.dms[-1]["embed"].title
+
+
+async def test_the_owner_is_told_when_no_panel_destination_is_available(bot):
+    """投稿先がどこにも無いときも、部屋主に DM で知らせる（黙ってパネルの無い部屋にしない）。"""
+    guild = build_guild()
+    await enable(bot, panel_channel_id=None)
+    guild.channels = [item for item in guild.channels if int(item.id) != PANEL_ID]
+    guild._channels.pop(PANEL_ID, None)
+    member = place_in_hub(guild, guild.add_member(FakeMember(guild, member_id=OWNER_ID)))
+
+    await temp_voice_cog(bot).handle_hub_join(member)
+
+    assert member.dms and "コントロールパネルを置けませんでした" in member.dms[0]["embed"].title
 
 
 async def test_entering_a_room_without_a_panel_posts_it_again(bot):
@@ -2473,6 +2522,34 @@ async def test_the_warning_says_so_when_no_room_could_be_cleaned(bot):
     assert "残る部屋" in embed.description
 
 
+async def test_deletion_stops_when_the_settings_change_before_the_stop(bot, monkeypatch):
+    """確認のあと停止する前に別の人が保存したら、新しい設定を止めず部屋も片付けない。"""
+    guild = build_guild()
+    settings = await enable(bot)
+    owner = guild.add_member(FakeMember(guild, member_id=OWNER_ID))
+    room = await make_room(bot, guild, owner)
+    manager = guild.add_member(FakeMember(guild, member_id=703, admin=True))
+    message = await save_confirmation(bot, manager.id, version=settings.version)
+    interaction = make_interaction(bot, guild, manager, message=message)
+    real_set_enabled = tempvoice_service.set_enabled
+    saved = {"done": False}
+
+    async def save_then_stop(*args, **kwargs):
+        if not saved["done"]:
+            saved["done"] = True
+            await enable(bot, max_rooms=8)  # 確認のあと、停止する前に別の管理者が保存した
+        return await real_set_enabled(*args, **kwargs)
+
+    monkeypatch.setattr(tempvoice_service, "set_enabled", save_then_stop)
+
+    await temp_voice_cog(bot).handle_delete_confirmation(interaction, confirm=True)
+
+    latest = await tempvoice_service.get_settings(bot.db, GUILD)
+    assert latest.enabled is True  # 新しい設定は止めない
+    assert await tempvoice_service.get_room(bot.db, room.channel_id) is not None  # 部屋も片付けない
+    assert "設定が変わった" in replies(interaction)[0]["embed"].title
+
+
 async def test_settings_saved_right_after_the_stop_are_kept(bot, monkeypatch):
     """停止した直後（世代を確かめる前）に保存された設定も消さない。"""
     guild = build_guild()
@@ -3116,6 +3193,9 @@ def test_tempvoice_save_allows_a_fallback_panel_destination_the_bot_can_post_to(
             follow_redirects=False,
         )
         assert "saved=1" in response.headers["location"], _redirect_error(response)
+    saved = asyncio.run(_settings(seeded))
+    assert saved.enabled is True and saved.hub_channel_id == HUB_ID
+    assert saved.panel_channel_id is None  # 代替（ハブのカテゴリ）を使う設定として保存する
 
 
 def test_tempvoice_save_requires_a_panel_destination_the_bot_can_post_to(seeded, snapshot):  # noqa: F811

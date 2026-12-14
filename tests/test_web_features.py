@@ -1003,6 +1003,8 @@ def test_sticky_registration_while_off_does_not_need_posting_permission(seeded, 
             follow_redirects=False,
         )
         assert "saved=1" in response.headers["location"], response.headers.get("location")
+    saved = asyncio.run(_stickies(seeded))
+    assert [(item.channel_id, item.content) for item in saved] == [(561, "案内")]
 
 
 def test_sticky_config_change_without_enabled_does_not_repost(seeded, snapshot):  # noqa: F811

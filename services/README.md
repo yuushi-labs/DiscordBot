@@ -622,8 +622,8 @@
 | --- | --- |
 | `await get_settings(db, guild_id)` / `has_settings` | 設定取得（未保存は `enabled=False` の既定値。書き込まない・`db.read()`） |
 | `await save_settings(db, guild_id, *, hub_channel_id, category_id=None, panel_channel_id=None, name_template=None, default_user_limit=0, max_rooms=20, delete_when_empty=True, cleanup_on_startup=True, enabled=False, updated_by=None, expect_updated_at=None, audit=None)` | 設定を保存（ハブ VC は必須。自動で作った部屋はハブにできない）。テンプレート・人数制限（0〜99）・同時部屋数（1〜100）・チャンネル ID を検証し、`expect_updated_at` で同時編集を `ValueError` にする。`audit` を渡すと同じトランザクションで `dashboard_audit_logs` に記録 |
-| `await set_enabled(db, guild_id, enabled, *, updated_by=None, audit=None)` | ON/OFF だけを切り替え（未設定・削除済みの設定は `None`） |
-| `await delete_settings(db, guild_id, *, audit=None)` | 設定を削除（行は消さず `deleted_at` を残し、世代を削除した日時に進める＝削除前に開いた画面からの書き戻しを防ぐ）。Cog は先に Discord で部屋を消し、**消せた部屋の記録だけ**を消してから設定を消す（消せなかった部屋の記録は残して再試行できるようにする） |
+| `await set_enabled(db, guild_id, enabled, *, updated_by=None, audit=None, expected_version=None)` | ON/OFF だけを切り替え（未設定・削除済みの設定は `None`）。`expected_version` を渡すと、その世代（`updated_at`）のままのときだけ切り替える（確かめたあとに保存された新しい設定の ON/OFF を変えない。不一致なら `None`） |
+| `await delete_settings(db, guild_id, *, audit=None, expected_version=None)` | 設定を削除（行は消さず `deleted_at` を残し、世代を削除した日時に進める＝削除前に開いた画面からの書き戻しを防ぐ）。`expected_version` を渡すと、その世代（`updated_at`）のままのときだけ消す（世代を確かめてから削除するあいだに保存された設定を消さない。不一致なら設定も監査ログも変えず `False` を返す）。Cog は先に Discord で部屋を消し、**消せた部屋の記録だけ**を消してから設定を消す（消せなかった部屋の記録は残して再試行できるようにする） |
 | `await add_room(db, guild_id, channel_id, owner_id, *, hub_channel_id=None, control_channel_id=None, control_message_id=None, name="", user_limit=0)` | 作った部屋を記録。**1 人 1 部屋**（すでに持っていれば `ValueError`。`(guild_id, owner_id)` の一意索引でも守る） |
 | `await get_room` / `get_room_by_owner` / `get_room_by_panel` / `list_rooms` / `list_all_rooms` | 部屋の照会（パネルのメッセージ ID → 部屋は、`custom_id` に動的な値を入れないための入口） |
 | `await count_rooms` / `count_owned` | ギルド全体・本人の部屋数（上限判定用） |

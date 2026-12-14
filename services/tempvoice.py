@@ -512,15 +512,24 @@ async def set_enabled(
     *,
     updated_by: int | None = None,
     audit: dict[str, object] | None = None,
+    expected_version: str | None = None,
 ) -> TempVoiceSettings | None:
-    """ON/OFF だけを切り替える（設定が無い・削除済みなら `None`）。"""
+    """ON/OFF だけを切り替える（設定が無い・削除済み・世代が違うなら `None`）。
+
+    `expected_version` を渡すと、その世代（`updated_at`）のままのときだけ切り替える
+    （確かめたあとに別の人が保存した新しい設定の ON/OFF を変えない）。
+    """
     guild_id = int(guild_id)
+    statement = (
+        "UPDATE tempvoice_settings SET enabled = ?, updated_at = ?, updated_by = ? "
+        "WHERE guild_id = ? AND deleted_at IS NULL AND hub_channel_id IS NOT NULL"
+    )
+    values: list[Any] = [1 if enabled else 0, _iso(_now()), _safe_int(updated_by), guild_id]
+    if expected_version is not None:
+        statement += " AND updated_at = ?"
+        values.append(expected_version)
     async with db.transaction() as conn:
-        cursor = await conn.execute(
-            "UPDATE tempvoice_settings SET enabled = ?, updated_at = ?, updated_by = ? "
-            "WHERE guild_id = ? AND deleted_at IS NULL AND hub_channel_id IS NOT NULL",
-            (1 if enabled else 0, _iso(_now()), _safe_int(updated_by), guild_id),
-        )
+        cursor = await conn.execute(statement, tuple(values))
         changed = bool(cursor.rowcount)
         if changed and audit is not None:
             await dashboard.record_with_conn(

@@ -293,8 +293,10 @@ class TempVoice(commands.Cog):
         self._startup_done = False
         # 前回の起動時掃除で設定・部屋一覧を読めず、点検できなかったギルド（再接続でここだけやり直す）。
         self._cleanup_retry_guilds: set[int] = set()
-        # 初回の起動時掃除を始めた時刻（再試行で起動後に作った部屋を消さないための基準）。
-        self._startup_started_at: datetime | None = None
+        # 起動時掃除の基準時刻（これより後に作られた部屋は、起動時の空室削除の対象にしない）。
+        # `on_ready` はギルドの読み込みが終わるまで来ないが、その間にも入室イベントは届くため、
+        # 掃除が始まる時点ではなく Cog を読み込んだ時点を基準にする。
+        self._startup_started_at: datetime | None = datetime.now(UTC)
         # 部屋ごとの「実際に入った順」（チャンネル ID → メンバー ID → 入った時刻）。
         # 再起動で消えるため、分からないときはサーバー参加時刻で代用する。
         self._arrivals: dict[int, dict[int, float]] = {}
@@ -874,7 +876,16 @@ class TempVoice(commands.Cog):
                     if not existing.has_panel:
                         # パネルを置けなかった部屋（権限を直したあとの入り直し）は、ここで置き直す
                         # （パネルの無い部屋のまま移動させると、部屋主が何も操作できなくなる）。
-                        existing = await self.post_panel(guild, existing, settings) or existing
+                        refreshed = await self.post_panel(guild, existing, settings)
+                        if refreshed is None:
+                            # 置き直せなかった。部屋は残し（次の入り直しで再試行）、移動はしない。
+                            await self.notify_member(
+                                member,
+                                "部屋を開けませんでした",
+                                "コントロールパネルを登録できませんでした。少し待ってから入り直してください。",
+                            )
+                            return
+                        existing = refreshed
                     await self.move_to_room(member, channel, existing)
                     return
                 if state is ChannelLookup.MISSING:
@@ -1236,6 +1247,7 @@ class TempVoice(commands.Cog):
             channel = self.fallback_panel_channel(guild, settings, owner=owner)
         if not isinstance(channel, discord.TextChannel):
             logger.warning("コントロールパネルの投稿先が見つかりません guild=%s", guild.id)
+            await self.notify_panel_problem(owner)
             return room
         embed = panel_embed(room, guild=guild)
         message = await self.send_panel(channel, embed, room)
@@ -1246,13 +1258,7 @@ class TempVoice(commands.Cog):
         if message is None:
             logger.warning("コントロールパネルを送信できませんでした guild=%s channel=%s", guild.id, channel.id)
             # 投稿先が無い・部屋主から見えないと操作できないため、作った本人に知らせる。
-            if owner is not None:
-                await self.notify_member(
-                    owner,
-                    "コントロールパネルを置けませんでした",
-                    "投稿先の権限を確認してください（Bot に「メッセージを送信」「埋め込みリンク」の権限と、"
-                    "あなたが読めるチャンネルが必要です。管理者に相談してください）。",
-                )
+            await self.notify_panel_problem(owner)
             return room
         try:
             updated = await tempvoice_service.update_room(
@@ -1311,6 +1317,17 @@ class TempVoice(commands.Cog):
                 getattr(channel, "id", None),
                 getattr(message, "id", None),
             )
+
+    async def notify_panel_problem(self, owner: discord.Member | None) -> None:
+        """コントロールパネルを置けなかったことを部屋主に伝える（DM が閉じていても失敗にしない）。"""
+        if owner is None:
+            return
+        await self.notify_member(
+            owner,
+            "コントロールパネルを置けませんでした",
+            "投稿先の権限を確認してください（Bot に「メッセージを送信」「埋め込みリンク」の権限と、"
+            "あなたが読めるチャンネルが必要です。管理者に相談してください）。",
+        )
 
     async def send_panel(self, channel: Any, embed: discord.Embed, room: tempvoice_service.TempRoom) -> Any:
         """パネルを 1 枚送る（送れなければ `None`。呼び出し側が代替の投稿先を試す）。"""
@@ -1845,7 +1862,25 @@ class TempVoice(commands.Cog):
             )
             return
         # 新しい部屋が作られないよう停止してから、作成と同じギルド単位のロックで片付ける。
-        stopped = await tempvoice_service.set_enabled(self.bot.db, guild.id, False, updated_by=actor.id)
+        # 停止も、確認したときの世代のままのときだけ行う（確かめたあとに保存された設定を止めない）。
+        stopped = await tempvoice_service.set_enabled(
+            self.bot.db, guild.id, False, updated_by=actor.id, expected_version=settings.version
+        )
+        if stopped is None:
+            latest = await tempvoice_service.get_settings(self.bot.db, guild.id)
+            if latest.version != settings.version:
+                # 確認のあとに別の人が設定を保存した。新しい設定は止めず、部屋も片付けない。
+                await view_state.delete(self.bot.db, message.id)
+                await self.respond(
+                    interaction,
+                    warning_embed(
+                        "設定が変わったため削除しませんでした",
+                        "確認したあとに別の人が設定を保存しました。画面を開き直して、"
+                        "もう一度 `/tempvoice delete` を実行してください。",
+                    ),
+                )
+                await self.disable_confirmation(interaction)
+                return
         # 設定が無い（前回の削除で設定だけ消えた・ハブ未設定）再試行では `stopped` が None になる。
         stopped_version = stopped.version if stopped is not None else None
         failed: list[str] = []
