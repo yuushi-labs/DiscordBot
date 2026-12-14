@@ -3278,7 +3278,9 @@ def create_app(
         """画面に出す「このままだと動かない」理由（Bot の判定と同じ基準）。"""
         problems: list[str] = []
         if current.verified_role_id is not None:
-            problem = role_validation.grant_role_problem(snapshot, current.verified_role_id, label="認証済みロール")
+            problem = role_validation.grant_role_problem(
+                snapshot, current.verified_role_id, label="認証済みロール", allow_private_channels=True
+            )
             if problem:
                 problems.append(problem)
         if current.posted and current.channel_id is not None and snapshot is not None:
