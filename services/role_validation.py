@@ -19,6 +19,7 @@ ADMINISTRATOR = 1 << 3
 MANAGE_CHANNELS = 1 << 4
 MANAGE_GUILD = 1 << 5
 MANAGE_ROLES = 1 << 28
+MANAGE_MESSAGES = 1 << 13
 # チャンネル権限の上書きで「非公開チャンネルの閲覧」を判定するためのビット。
 # 危険権限リスト（`tuning.DANGEROUS_ROLE_PERMISSIONS`）とは別扱いにする。
 VIEW_CHANNEL = 1 << 10
@@ -161,6 +162,26 @@ def can_manage_channels(guild: dict[str, Any] | None, *, dev: bool) -> bool:
         return True
     permissions = guild_permissions(guild)
     return bool(permissions & ADMINISTRATOR) or bool(permissions & MANAGE_CHANNELS)
+
+
+def can_manage_guild(guild: dict[str, Any] | None, *, dev: bool) -> bool:
+    """サーバー全体の設定（お知らせ・抽選など）を変えてよいか（ADMINISTRATOR または MANAGE_GUILD）。
+
+    ダッシュボードは元々 `ADMINISTRATOR` / `MANAGE_GUILD` を持つギルドしか開けないが、
+    画面を開いたあとに権限を外された場合も含めて、保存のたびにこの基準で確かめる。
+    """
+    if dev:
+        return True
+    permissions = guild_permissions(guild)
+    return bool(permissions & ADMINISTRATOR) or bool(permissions & MANAGE_GUILD)
+
+
+def can_manage_messages(guild: dict[str, Any] | None, *, dev: bool) -> bool:
+    """タグの上書き・削除を「メッセージの管理」で許してよいか（Bot の `/tag` と同じ基準）。"""
+    if dev:
+        return True
+    permissions = guild_permissions(guild)
+    return bool(permissions & ADMINISTRATOR) or bool(permissions & MANAGE_MESSAGES)
 
 
 def can_assign_role_hierarchy(guild: dict[str, Any] | None, *, dev: bool) -> bool:

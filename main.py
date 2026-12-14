@@ -53,6 +53,7 @@ INITIAL_COGS: tuple[str, ...] = (
     "cogs.tags",
     "cogs.afk",
     "cogs.giveaway",
+    "cogs.announce",
     "cogs.tools",
     "cogs.info",
 )
@@ -256,6 +257,54 @@ async def web_action(bot: DiscordBot, name: str, payload: dict[str, Any]) -> dic
                 actor_name=payload.get("actor_name"),
             )
         return await cog.web_delete(guild_id, actor_id=payload.get("actor_id"))
+
+    if name in {"giveaway.create", "giveaway.edit", "giveaway.end", "giveaway.reroll"}:
+        cog = bot.get_cog("Giveaway")
+        if cog is None:
+            raise RuntimeError("抽選の Cog が読み込まれていません。")
+        actor_id = payload.get("actor_id")
+        actor_name = payload.get("actor_name")
+        if name == "giveaway.create":
+            return await cog.web_create(
+                guild_id,
+                channel_id=int(payload.get("channel_id") or 0),
+                prize=str(payload.get("prize") or ""),
+                winners=int(payload.get("winners") or 1),
+                seconds=int(payload.get("seconds") or 0),
+                required_role_id=int(payload["required_role_id"]) if payload.get("required_role_id") else None,
+                actor_id=actor_id,
+                actor_name=actor_name,
+            )
+        message_id = int(payload.get("message_id") or 0)
+        if not message_id:
+            return {"ok": False, "reason": "抽選のメッセージ ID が正しくありません。"}
+        if name == "giveaway.edit":
+            return await cog.web_edit(
+                guild_id,
+                message_id,
+                prize=payload.get("prize") or None,
+                winners=int(payload["winners"]) if payload.get("winners") not in (None, "") else None,
+                extend_seconds=int(payload["extend_seconds"])
+                if payload.get("extend_seconds") not in (None, "")
+                else None,
+                actor_id=actor_id,
+                actor_name=actor_name,
+            )
+        if name == "giveaway.end":
+            return await cog.web_end(guild_id, message_id, actor_id=actor_id, actor_name=actor_name)
+        return await cog.web_reroll(guild_id, message_id, actor_id=actor_id, actor_name=actor_name)
+
+    if name == "announce.test":
+        cog = bot.get_cog("Announce")
+        if cog is None:
+            raise RuntimeError("定期アナウンスの Cog が読み込まれていません。")
+        return await cog.send_now(
+            guild_id,
+            int(payload.get("announcement_id") or 0),
+            actor_id=payload.get("actor_id"),
+            actor_name=payload.get("actor_name"),
+            source="Web ダッシュボード",
+        )
 
     if name == "config.changed":
         module = str(payload.get("module") or "")

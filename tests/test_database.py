@@ -27,6 +27,7 @@ EXPECTED_TABLES = {
     "reminders",
     "tags",
     "afk_states",
+    "announcements",
     "giveaways",
     "giveaway_entries",
     "dashboard_audit_logs",

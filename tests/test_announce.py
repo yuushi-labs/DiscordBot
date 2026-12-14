@@ -1,0 +1,377 @@
+"""定期アナウンス（`services/announce.py`・`cogs/announce.py`）のテスト。
+
+- 時刻の解釈（日本語・英語）とタイムゾーン（夏時間）の計算
+- 保存・更新・削除・上限・重複した名前
+- 同じ回を二度送らない冪等キー（`claim_slot`）
+- Cog の送信（`AllowedMentions.none()`・送信回数・次回の繰り上げ）
+"""
+
+from __future__ import annotations
+
+import ast
+import re
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from unittest.mock import AsyncMock, MagicMock
+
+import discord
+import pytest
+
+from cogs.announce import Announce
+from services import announce as announce_service
+from services.database import Database
+
+ROOT = Path(__file__).resolve().parents[1]
+GUILD = 111
+CHANNEL = 555
+
+
+# --------------------------------------------------------------------------- #
+# 時刻の解釈
+# --------------------------------------------------------------------------- #
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ("09:00", "daily 09:00"),
+        ("daily 09:00", "daily 09:00"),
+        ("毎日 09:00", "daily 09:00"),
+        ("weekly mon 09:00", "weekly mon 09:00"),
+        ("weekly 月 09:00", "weekly mon 09:00"),
+        ("毎週月 09:00", "weekly mon 09:00"),
+        ("毎週月曜日 09:00", "weekly mon 09:00"),
+        ("毎週 金曜 18:30", "weekly fri 18:30"),
+    ],
+)
+def test_parse_schedule_accepts_japanese_and_english(text: str, expected: str) -> None:
+    assert announce_service.parse_schedule(text).text == expected
+
+
+@pytest.mark.parametrize(
+    "text",
+    ["", "25:00", "9:0", "毎週 09:00", "daily mon 09:00", "毎日 月 09:00", "everyday 09:00", "毎週foo 09:00"],
+)
+def test_parse_schedule_rejects_invalid_values(text: str) -> None:
+    with pytest.raises(ValueError):
+        announce_service.parse_schedule(text)
+
+
+def test_validate_timezone_accepts_iana_names_and_rejects_garbage() -> None:
+    assert announce_service.validate_timezone("Asia/Tokyo") == "Asia/Tokyo"
+    assert announce_service.validate_timezone("") == announce_service.DEFAULT_TIMEZONE
+    with pytest.raises(ValueError, match="タイムゾーン"):
+        announce_service.validate_timezone("Tokyo/Japan")
+
+
+# --------------------------------------------------------------------------- #
+# 次回の計算（タイムゾーン・夏時間）
+# --------------------------------------------------------------------------- #
+def test_next_run_at_daily_uses_the_configured_timezone() -> None:
+    schedule = announce_service.parse_schedule("毎日 09:00")
+    # 2026-12-14 23:00 UTC = 2026-12-15 08:00 JST → 次の 09:00 JST は 15 日 00:00 UTC。
+    before = announce_service.next_run_at(schedule, "Asia/Tokyo", now=datetime(2026, 12, 14, 23, 0, tzinfo=UTC))
+    assert before == "2026-12-15T00:00:00+00:00"
+    # ちょうど 09:00 JST なら「今より後」なので翌日。
+    after = announce_service.next_run_at(schedule, "Asia/Tokyo", now=datetime(2026, 12, 15, 0, 0, tzinfo=UTC))
+    assert after == "2026-12-16T00:00:00+00:00"
+
+
+def test_next_run_at_weekly_picks_the_next_weekday() -> None:
+    schedule = announce_service.parse_schedule("毎週月曜 09:00")
+    # 2026-12-15 は火曜日。次の月曜は 12-21（09:00 JST = 00:00 UTC）。
+    assert (
+        announce_service.next_run_at(schedule, "Asia/Tokyo", now=datetime(2026, 12, 15, 3, 0, tzinfo=UTC))
+        == "2026-12-21T00:00:00+00:00"
+    )
+    # 月曜の 09:00 JST を過ぎていれば翌週。
+    assert (
+        announce_service.next_run_at(schedule, "Asia/Tokyo", now=datetime(2026, 12, 21, 0, 30, tzinfo=UTC))
+        == "2026-12-28T00:00:00+00:00"
+    )
+
+
+def test_next_run_at_follows_daylight_saving_changes() -> None:
+    """夏時間のある地域では、同じ「09:00」でも UTC の時刻が切り替わる。"""
+    schedule = announce_service.parse_schedule("毎日 09:00")
+    # 2027-03-14 がアメリカの夏時間の開始（EST → EDT）。
+    before_switch = announce_service.next_run_at(
+        schedule, "America/New_York", now=datetime(2027, 3, 13, 12, 0, tzinfo=UTC)
+    )
+    assert before_switch == "2027-03-13T14:00:00+00:00"  # 09:00 EST
+    after_switch = announce_service.next_run_at(
+        schedule, "America/New_York", now=datetime(2027, 3, 14, 0, 0, tzinfo=UTC)
+    )
+    assert after_switch == "2027-03-14T13:00:00+00:00"  # 09:00 EDT
+
+
+def test_slot_key_returns_the_current_occurrence_and_the_next_one() -> None:
+    schedule = announce_service.parse_schedule("毎日 09:00")
+    slot, next_at = announce_service.slot_key(schedule, "Asia/Tokyo", now=datetime(2026, 12, 15, 3, 0, tzinfo=UTC))
+    assert slot == "2026-12-15T09:00"
+    assert next_at == "2026-12-16T00:00:00+00:00"
+    # 予定時刻の直後でも、その回のキーは同じ（二重送信を防ぐ）。
+    same_slot, _ = announce_service.slot_key(schedule, "Asia/Tokyo", now=datetime(2026, 12, 15, 3, 5, tzinfo=UTC))
+    assert same_slot == slot
+
+
+# --------------------------------------------------------------------------- #
+# 保存・更新・削除
+# --------------------------------------------------------------------------- #
+async def test_create_defaults_to_disabled(db: Database) -> None:
+    item = await announce_service.create(
+        db,
+        guild_id=GUILD,
+        name="朝のあいさつ",
+        channel_id=CHANNEL,
+        when="毎日 09:00",
+        content="おはようございます！",
+        timezone="Asia/Tokyo",
+    )
+    assert item.enabled is False
+    assert item.next_run_at is None
+    assert item.schedule == "daily 09:00"
+    assert item.timezone == "Asia/Tokyo"
+    assert item.sent_count == 0
+
+
+async def test_create_enabled_sets_the_next_run(db: Database) -> None:
+    item = await announce_service.create(
+        db,
+        guild_id=GUILD,
+        name="週次",
+        channel_id=CHANNEL,
+        when="毎週金曜 18:30",
+        content="今週のお知らせ",
+        enabled=True,
+    )
+    assert item.enabled is True
+    assert item.next_run_at is not None
+    assert item.parsed_schedule.weekday == 4
+
+
+async def test_create_rejects_duplicate_names_and_invalid_input(db: Database) -> None:
+    await announce_service.create(
+        db, guild_id=GUILD, name="same", channel_id=CHANNEL, when="毎日 09:00", content="本文"
+    )
+    with pytest.raises(ValueError, match="すでにあります"):
+        await announce_service.create(
+            db, guild_id=GUILD, name="same", channel_id=CHANNEL, when="毎日 10:00", content="本文"
+        )
+    with pytest.raises(ValueError, match="本文"):
+        await announce_service.create(
+            db, guild_id=GUILD, name="empty", channel_id=CHANNEL, when="毎日 09:00", content=""
+        )
+    with pytest.raises(ValueError, match="タイムゾーン"):
+        await announce_service.create(
+            db,
+            guild_id=GUILD,
+            name="zone",
+            channel_id=CHANNEL,
+            when="毎日 09:00",
+            content="本文",
+            timezone="Nowhere/Land",
+        )
+
+
+async def test_create_is_limited_per_guild(db: Database) -> None:
+    for index in range(announce_service.MAX_ANNOUNCEMENTS_PER_GUILD):
+        await announce_service.create(
+            db, guild_id=GUILD, name=f"n{index}", channel_id=CHANNEL, when="毎日 09:00", content="本文"
+        )
+    with pytest.raises(ValueError, match="までです"):
+        await announce_service.create(
+            db, guild_id=GUILD, name="over", channel_id=CHANNEL, when="毎日 09:00", content="本文"
+        )
+
+
+async def test_update_changes_only_the_given_fields_and_reports_changes(db: Database) -> None:
+    item = await announce_service.create(
+        db, guild_id=GUILD, name="name", channel_id=CHANNEL, when="毎日 09:00", content="本文", enabled=True
+    )
+    updated, changes = await announce_service.update(
+        db, GUILD, item.id, content="新しい本文", title="見出し", enabled=False
+    )
+    assert updated.content == "新しい本文"
+    assert updated.title == "見出し"
+    assert updated.name == "name"  # 名前は変えない
+    assert updated.schedule == "daily 09:00"
+    assert updated.enabled is False and updated.next_run_at is None
+    assert set(changes) == {"content", "title", "enabled"}
+
+
+async def test_update_keeps_the_next_run_when_only_the_content_changes(db: Database) -> None:
+    item = await announce_service.create(
+        db, guild_id=GUILD, name="name", channel_id=CHANNEL, when="毎日 09:00", content="本文", enabled=True
+    )
+    before = item.next_run_at
+    updated, changes = await announce_service.update(db, GUILD, item.id, content="別の本文")
+    assert updated.next_run_at == before, "本文だけの変更で次の回を今からずらさない"
+    assert set(changes) == {"content"}
+
+
+async def test_update_rejects_duplicate_renames(db: Database) -> None:
+    await announce_service.create(db, guild_id=GUILD, name="a", channel_id=CHANNEL, when="毎日 09:00", content="本文")
+    other = await announce_service.create(
+        db, guild_id=GUILD, name="b", channel_id=CHANNEL, when="毎日 09:00", content="本文"
+    )
+    with pytest.raises(ValueError, match="すでにあります"):
+        await announce_service.update(db, GUILD, other.id, name="a")
+
+
+async def test_delete_removes_only_the_target_guild(db: Database) -> None:
+    item = await announce_service.create(
+        db, guild_id=GUILD, name="name", channel_id=CHANNEL, when="毎日 09:00", content="本文"
+    )
+    assert await announce_service.delete(db, GUILD + 1, item.id) is False
+    assert await announce_service.delete(db, GUILD, item.id) is True
+    assert await announce_service.get(db, GUILD, item.id) is None
+
+
+# --------------------------------------------------------------------------- #
+# 冪等キー（同じ回を二度送らない）
+# --------------------------------------------------------------------------- #
+async def test_claim_slot_allows_one_send_per_occurrence(db: Database) -> None:
+    item = await announce_service.create(
+        db, guild_id=GUILD, name="name", channel_id=CHANNEL, when="毎日 09:00", content="本文", enabled=True
+    )
+    assert (
+        await announce_service.claim_slot(db, item.id, slot="2026-12-15T09:00", next_at="2026-12-16T00:00:00+00:00")
+        is True
+    )
+    assert (
+        await announce_service.claim_slot(db, item.id, slot="2026-12-15T09:00", next_at="2026-12-16T00:00:00+00:00")
+        is False
+    ), "同じ回は二度確保できない"
+    stored = await announce_service.get(db, GUILD, item.id)
+    assert stored is not None and stored.sent_count == 1
+    assert stored.next_run_at == "2026-12-16T00:00:00+00:00"
+    # 次の回は確保できる。
+    assert (
+        await announce_service.claim_slot(db, item.id, slot="2026-12-16T09:00", next_at="2026-12-17T00:00:00+00:00")
+        is True
+    )
+
+
+async def test_mark_error_records_the_reason_and_moves_the_next_run(db: Database) -> None:
+    item = await announce_service.create(
+        db, guild_id=GUILD, name="name", channel_id=CHANNEL, when="毎日 09:00", content="本文", enabled=True
+    )
+    await announce_service.mark_error(db, item.id, "権限がありません\n2 行目", next_at="2026-12-16T00:00:00+00:00")
+    stored = await announce_service.get(db, GUILD, item.id)
+    assert stored is not None
+    assert stored.last_error == "権限がありません 2 行目"
+    assert stored.next_run_at == "2026-12-16T00:00:00+00:00"
+
+
+async def test_due_returns_only_enabled_rows_that_are_past_due(db: Database) -> None:
+    item = await announce_service.create(
+        db, guild_id=GUILD, name="due", channel_id=CHANNEL, when="毎日 09:00", content="本文", enabled=True
+    )
+    await db.write(
+        "UPDATE announcements SET next_run_at = ? WHERE id = ?",
+        ((datetime.now(UTC) - timedelta(minutes=1)).isoformat(), item.id),
+    )
+    due = await announce_service.due(db)
+    assert [row.id for row in due] == [item.id]
+    readonly = await announce_service.create(
+        db, guild_id=GUILD, name="off", channel_id=CHANNEL, when="毎日 09:00", content="本文", enabled=False
+    )
+    await db.write(
+        "UPDATE announcements SET next_run_at = ? WHERE id = ?",
+        ((datetime.now(UTC) - timedelta(minutes=1)).isoformat(), readonly.id),
+    )
+    assert [row.id for row in await announce_service.due(db)] == [item.id], "OFF は送らない"
+
+
+# --------------------------------------------------------------------------- #
+# Cog（送信・メンション無効化・二重送信の防止）
+# --------------------------------------------------------------------------- #
+def _fake_channel() -> MagicMock:
+    channel = MagicMock(spec=discord.TextChannel)
+    channel.id = CHANNEL
+    channel.name = "announce"
+    channel.mention = f"<#{CHANNEL}>"
+    channel.guild.id = GUILD
+    channel.guild.me = MagicMock(spec=discord.Member)
+    channel.guild.me.id = 500
+    permissions = MagicMock()
+    permissions.send_messages = True
+    permissions.embed_links = True
+    channel.permissions_for.return_value = permissions
+    channel.send = AsyncMock()
+    return channel
+
+
+async def test_deliver_sends_once_and_advances_the_schedule(bot, db: Database, monkeypatch) -> None:
+    cog: Announce = bot.get_cog("Announce")
+    item = await announce_service.create(
+        db, guild_id=GUILD, name="name", channel_id=CHANNEL, when="毎日 09:00", content="本文", enabled=True
+    )
+    channel = _fake_channel()
+    monkeypatch.setattr(bot, "get_channel", lambda _channel_id: channel)
+
+    assert await cog.deliver(item) is True
+    channel.send.assert_awaited_once()
+    kwargs = channel.send.await_args.kwargs
+    mentions = kwargs["allowed_mentions"]
+    assert not mentions.everyone and not mentions.roles and not mentions.users
+    assert kwargs["embed"].description == "本文"
+
+    stored = await announce_service.get(db, GUILD, item.id)
+    assert stored is not None
+    assert stored.sent_count == 1
+    assert stored.last_slot and stored.last_slot.endswith("T09:00")
+    assert stored.last_sent_at is not None
+    assert stored.next_run_at is not None and stored.next_run_at > datetime.now(UTC).isoformat()
+
+    # 同じ回をもう一度処理しても送らない（再起動・ループの重複でも二重投稿しない）。
+    assert await cog.deliver(stored) is False
+    channel.send.assert_awaited_once()
+
+
+async def test_deliver_records_an_error_when_the_channel_is_missing(bot, db: Database, monkeypatch) -> None:
+    cog: Announce = bot.get_cog("Announce")
+    item = await announce_service.create(
+        db, guild_id=GUILD, name="name", channel_id=CHANNEL, when="毎日 09:00", content="本文", enabled=True
+    )
+    monkeypatch.setattr(bot, "get_channel", lambda _channel_id: None)
+
+    async def missing(_channel_id: int):
+        raise discord.NotFound(MagicMock(status=404), "unknown channel")
+
+    monkeypatch.setattr(bot, "fetch_channel", missing)
+    assert await cog.deliver(item) is False
+    stored = await announce_service.get(db, GUILD, item.id)
+    assert stored is not None
+    assert "見つかりません" in stored.last_error
+    assert stored.next_run_at is not None, "失敗しても次の回へ進め、連投しない"
+
+
+def test_announce_cog_always_sends_with_allowed_mentions_none() -> None:
+    tree = ast.parse((ROOT / "cogs" / "announce.py").read_text(encoding="utf-8"))
+
+    def name_of(node: ast.AST) -> str:
+        if isinstance(node, ast.Name):
+            return node.id
+        if isinstance(node, ast.Attribute):
+            return f"{name_of(node.value)}.{node.attr}"
+        return ""
+
+    sends = [
+        node
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "send"
+    ]
+    assert sends, "cogs/announce.py に送信処理が見つかりません"
+    for call in sends:
+        keywords = {keyword.arg: keyword.value for keyword in call.keywords if keyword.arg}
+        mentions = keywords.get("allowed_mentions")
+        assert mentions is not None, f"allowed_mentions がない送信: 行 {call.lineno}"
+        assert isinstance(mentions, ast.Call)
+        assert name_of(mentions.func) == "discord.AllowedMentions.none", f"行 {call.lineno}"
+
+
+def test_announce_custom_ids_are_documented() -> None:
+    source = (ROOT / "cogs" / "announce.py").read_text(encoding="utf-8")
+    catalog = (ROOT / "cogs" / "README.md").read_text(encoding="utf-8")
+    for custom_id in set(re.findall(r'custom_id="([^"]+)"', source)):
+        assert f"`{custom_id}`" in catalog, custom_id

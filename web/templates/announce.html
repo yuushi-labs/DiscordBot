@@ -1,0 +1,188 @@
+{% extends "base.html" %}
+{% block title %}定期アナウンス{% endblock %}
+{% block content %}
+{% include "_feature_tabs.html" %}
+<section class="hero">
+  <div>
+    <h1>📢 定期アナウンス</h1>
+    <p class="lead">
+      毎日・毎週の決まった時刻に、決まった文面を自動投稿します。時刻はアナウンスごとのタイムゾーンで解釈し、
+      夏時間のある地域ではその地域の時刻に合わせて投稿します。作成しただけでは <b>OFF</b> で、
+      明示的に ON にしたものだけが投稿されます。本文のメンション（@everyone など）は飛びません。
+    </p>
+  </div>
+  <div class="status-strip">登録 {{ announcements|length }} / {{ max_announcements }} 件</div>
+</section>
+
+{% if saved == '1' %}<p class="alert alert-ok">定期アナウンスの設定を保存しました。Bot は 20 秒ごとに予定を確認します（設定の再読み込みは不要です）。</p>{% endif %}
+{% if error %}<p class="alert alert-error">{{ error }}</p>{% endif %}
+{% if not can_manage %}<p class="alert alert-warn">定期アナウンスの作成・変更・削除は「サーバー管理」権限（または管理者）だけが行えます（Discord のコマンドと同じ権限です）。</p>{% endif %}
+{% if not bot_running %}<p class="alert alert-warn">Bot が起動していないため、投稿先のチャンネルを確認できません。新規作成・投稿先の変更・ON にする操作は Bot を起動してから行ってください（テスト送信もできません）。</p>{% endif %}
+
+<section class="card">
+  <div class="card-head"><h2>新しく作る（作成しただけでは OFF）</h2></div>
+  <form method="post" action="/guilds/{{ guild.id }}/announce" class="stack" data-confirm="この内容で定期アナウンスを作成しますか？（作成しただけでは投稿されません）" data-dirty-form>
+    <input type="hidden" name="csrf" value="{{ csrf }}" />
+    <div class="form-grid">
+      <label class="field">
+        <span>名前（{{ max_name }} 文字まで・一覧で使います）</span>
+        <input type="text" name="name" maxlength="{{ max_name }}" required />
+      </label>
+      <label class="field">
+        <span>投稿先チャンネル</span>
+        {% if channels %}
+        <select name="channel_id" required>
+          {% for channel in channels %}
+          <option value="{{ channel.id }}">#{{ channel.name }}</option>
+          {% endfor %}
+        </select>
+        {% else %}
+        <input type="text" inputmode="numeric" name="channel_id" placeholder="チャンネル ID" required />
+        <span class="hint">Bot が起動していないため、一覧から選べません。</span>
+        {% endif %}
+      </label>
+      <label class="field">
+        <span>タイムゾーン</span>
+        <select name="timezone">
+          {% for zone in timezones %}
+          <option value="{{ zone }}">{{ zone }}</option>
+          {% endfor %}
+        </select>
+        <span class="hint">時刻はこの地域の時刻として投稿されます（夏時間も自動で反映されます）。</span>
+      </label>
+      <label class="field">
+        <span>頻度</span>
+        <select name="schedule_kind">
+          <option value="daily">毎日</option>
+          <option value="weekly">毎週</option>
+        </select>
+      </label>
+      <label class="field">
+        <span>曜日（毎週のときだけ使います）</span>
+        <select name="weekday">
+          {% for key, number in weekdays.items() %}
+          <option value="{{ key }}">{{ weekday_labels[key] }}</option>
+          {% endfor %}
+        </select>
+      </label>
+      <label class="field">
+        <span>時刻</span>
+        <input type="time" name="time" value="09:00" required />
+      </label>
+      <label class="field">
+        <span>見出し（任意・空なら名前）</span>
+        <input type="text" name="title" maxlength="{{ max_title }}" />
+      </label>
+    </div>
+    <label class="field">
+      <span>本文（{{ max_content }} 文字まで）</span>
+      <textarea name="content" rows="4" maxlength="{{ max_content }}" required></textarea>
+      <span class="hint">Embed として投稿します。メンションは飛びません。</span>
+    </label>
+    <div class="actions">
+      <button class="button button-primary" type="submit" {{ 'disabled' if not can_manage }}>作成する（OFF）</button>
+    </div>
+  </form>
+</section>
+
+<section class="card">
+  <div class="card-head"><h2>登録中の定期アナウンス</h2></div>
+  {% if announcements %}
+  <div class="stack">
+    {% for item in announcements %}
+    <details class="details-inset">
+      <summary>
+        📢 {{ item.name }}
+        {% if item.enabled %}<span class="badge badge-ok">ON</span>{% else %}<span class="badge badge-muted">OFF</span>{% endif %}
+        <span class="muted small">
+          #{{ item.id }} ・ {{ item.channel_label }} ・ {{ item.schedule_label }}（{{ item.timezone }}）
+          {% if item.enabled and item.next_run_at %} ・ 次回 {{ item.next_run_at[:16] | replace('T', ' ') }}（UTC）{% endif %}
+          ・ 送信 {{ item.sent_count }} 回
+        </span>
+      </summary>
+      {% if item.last_error %}<p class="alert alert-warn small">前回のエラー: {{ item.last_error }}</p>{% endif %}
+      <form method="post" action="/guilds/{{ guild.id }}/announce/{{ item.id }}" class="stack" data-confirm="この内容で定期アナウンスを保存しますか？" data-dirty-form>
+        <input type="hidden" name="csrf" value="{{ csrf }}" />
+        <div class="form-grid">
+          <label class="field">
+            <span>名前</span>
+            <input type="text" name="name" maxlength="{{ max_name }}" value="{{ item.name }}" required />
+          </label>
+          <label class="field">
+            <span>投稿先チャンネル</span>
+            {% if channels %}
+            {% set known_ids = channels|map(attribute='id')|map('string')|list %}
+            <select name="channel_id" required>
+              {% for channel in channels %}
+              <option value="{{ channel.id }}" {{ 'selected' if item.channel_id|string == channel.id|string }}>#{{ channel.name }}</option>
+              {% endfor %}
+              {% if item.channel_id|string not in known_ids %}
+              <option value="{{ item.channel_id }}" selected>ID {{ item.channel_id }}（いまは一覧にないチャンネル）</option>
+              {% endif %}
+            </select>
+            {% else %}
+            <input type="text" inputmode="numeric" name="channel_id" value="{{ item.channel_id }}" required />
+            {% endif %}
+          </label>
+          <label class="field">
+            <span>タイムゾーン</span>
+            <select name="timezone">
+              {% for zone in timezones %}
+              <option value="{{ zone }}" {{ 'selected' if zone == item.timezone }}>{{ zone }}</option>
+              {% endfor %}
+            </select>
+          </label>
+          <label class="field">
+            <span>頻度</span>
+            <select name="schedule_kind">
+              <option value="daily" {{ 'selected' if item.kind == 'daily' }}>毎日</option>
+              <option value="weekly" {{ 'selected' if item.kind == 'weekly' }}>毎週</option>
+            </select>
+          </label>
+          <label class="field">
+            <span>曜日（毎週のときだけ）</span>
+            <select name="weekday">
+              {% for key, number in weekdays.items() %}
+              <option value="{{ key }}" {{ 'selected' if item.weekday|string == number|string }}>{{ weekday_labels[key] }}</option>
+              {% endfor %}
+            </select>
+          </label>
+          <label class="field">
+            <span>時刻</span>
+            <input type="time" name="time" value="{{ item.time }}" required />
+          </label>
+          <label class="field">
+            <span>見出し（任意・空なら名前）</span>
+            <input type="text" name="title" maxlength="{{ max_title }}" value="{{ item.title }}" />
+          </label>
+        </div>
+        <label class="field">
+          <span>本文（{{ max_content }} 文字まで）</span>
+          <textarea name="content" rows="4" maxlength="{{ max_content }}" required>{{ item.content }}</textarea>
+        </label>
+        <div class="actions">
+          <button class="button button-primary button-small" type="submit" {{ 'disabled' if not can_manage }}>変更を保存する</button>
+        </div>
+      </form>
+      <div class="actions">
+        <form method="post" action="/guilds/{{ guild.id }}/announce/{{ item.id }}/toggle" class="inline-form" data-confirm="{{ 'この定期アナウンスを OFF にしますか？（投稿を止めます）' if item.enabled else 'この定期アナウンスを ON にしますか？（次の予定時刻から投稿します）' }}">
+          <input type="hidden" name="csrf" value="{{ csrf }}" />
+          <button class="button button-small" type="submit" {{ 'disabled' if not can_manage }}>{{ 'OFF にする' if item.enabled else 'ON にする' }}</button>
+        </form>
+        <form method="post" action="/guilds/{{ guild.id }}/announce/{{ item.id }}/test" class="inline-form" data-confirm="いますぐ 1 回投稿して確認しますか？（予定の回は消費しません）">
+          <input type="hidden" name="csrf" value="{{ csrf }}" />
+          <button class="button button-small" type="submit" {{ 'disabled' if not can_manage or not bot_running }}>テスト送信</button>
+        </form>
+        <form method="post" action="/guilds/{{ guild.id }}/announce/{{ item.id }}/delete" class="inline-form" data-confirm="この定期アナウンスを削除しますか？（投稿済みのメッセージは残ります）">
+          <input type="hidden" name="csrf" value="{{ csrf }}" />
+          <button class="button button-danger button-small" type="submit" {{ 'disabled' if not can_manage }}>削除する</button>
+        </form>
+      </div>
+    </details>
+    {% endfor %}
+  </div>
+  {% else %}
+  <p class="muted small">まだ登録されていません。上のフォームから作成してください。</p>
+  {% endif %}
+</section>
+{% endblock %}
