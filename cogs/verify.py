@@ -1060,6 +1060,19 @@ class Verify(commands.Cog):
                 f"未認証ロール `{unverified.name}` は {problem} 外していません。"
                 "サーバーの管理者に、認証の設定を見直してもらってください。"
             )
+        # 保存後にロールが危険な権限・チャンネル上書き・階層へ変わっていないかを、外す直前に
+        # 最新の状態で確かめる（外す側には非公開チャンネル閲覧の例外を付けない）。
+        if problem := role_assign_problem(guild, unverified, actor=guild.me, allow_private_channels=False):
+            logger.warning(
+                "未認証ロールが危険な状態になったため外しませんでした guild=%s user=%s role=%s",
+                guild.id,
+                member.id,
+                unverified.id,
+            )
+            return (
+                f"未認証ロール `{unverified.name}` は {problem} 外していません。"
+                "サーバーの管理者に、認証の設定を見直してもらってください。"
+            )
         try:
             await member.remove_roles(unverified, reason="認証パネル（未認証ロールの解除）")
         except discord.Forbidden:
@@ -1192,6 +1205,8 @@ class Verify(commands.Cog):
                 "ok": False,
                 "reason": "投稿先のテキストチャンネルが未設定か、見つかりません。設定を保存し直してください。",
             }
+        if problem := await self.web_actor_channel_problem(guild, channel, actor_id):
+            return {"ok": False, "reason": problem}
         problem = await self.publish_panel(guild, channel)
         if problem:
             return {"ok": False, "reason": problem}
@@ -1217,6 +1232,12 @@ class Verify(commands.Cog):
         settings = await verify_service.get_settings(self.bot.db, guild_id)
         if not settings.posted and not settings.configured:
             return {"ok": False, "reason": "認証パネルが設置されていません。"}
+        if settings.posted and settings.posted_channel_id is not None:
+            posted_channel = guild.get_channel(int(settings.posted_channel_id))
+            if isinstance(posted_channel, discord.TextChannel) and (
+                problem := await self.web_actor_channel_problem(guild, posted_channel, actor_id)
+            ):
+                return {"ok": False, "reason": problem}
         deregistered, problem = await self.remove_panel(guild)
         logger.info(
             "Web から認証パネルを削除しました guild=%s actor=%s deregistered=%s",
@@ -1228,6 +1249,39 @@ class Verify(commands.Cog):
         if not deregistered:
             result["reason"] = problem or "パネルを削除できませんでした。"
         return result
+
+    async def web_actor_channel_problem(
+        self, guild: discord.Guild, channel: discord.abc.GuildChannel, actor_id: int | None
+    ) -> str | None:
+        """Web からの操作者のチャンネル可視性を、Bot 側の最新状態で確かめる。
+
+        Web は画面を開いた時点のスナップショットで認可するため、その後チャンネルが
+        非公開になると、権限を持つように見える人が操作できてしまう。Bot 側でも
+        実行者を取り直して確認し、`@everyone` に非公開のチャンネルは管理者だけに許す。
+        実行者を特定できない（`actor_id` 無し）ときは、Web 側の判定だけを信じる。
+        """
+        if actor_id is None:
+            return None
+        member = guild.get_member(int(actor_id))
+        if member is None:
+            try:
+                member = await guild.fetch_member(int(actor_id))
+            except discord.HTTPException:
+                # 退出済みなどで取得できないときは、Web 側の判定に任せる（ここでは拒否しない）。
+                return None
+        try:
+            is_admin = bool(member.guild_permissions.administrator)
+        except Exception:  # noqa: BLE001 - 権限を計算できない偽物・部分的な状態でも止めない
+            is_admin = False
+        if is_admin or getattr(guild, "owner_id", None) == member.id:
+            return None
+        permissions = channel.permissions_for(member)
+        if permissions.view_channel:
+            return None
+        return (
+            f"<#{channel.id}> はあなたには非公開です（Web を開いた後に権限が変わった可能性があります）。"
+            "このチャンネルでパネルを操作するには管理者（Administrator）権限が必要です。"
+        )
 
     def forget_config(self, guild_id: int) -> None:
         """Web から設定を変えたときのフック（この Cog はキャッシュを持たない）。"""

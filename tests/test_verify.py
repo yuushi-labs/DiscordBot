@@ -209,6 +209,18 @@ async def test_a_timezone_less_expiry_is_treated_as_expired(db):
     assert (await verify_service.submit_answer(db, 1, 7, stored.answer))[0] == "expired"
 
 
+async def test_reissued_challenge_uses_the_current_settings_version(db):
+    """押し直して出し直した問題は、現行の設定の世代で保存する（古い世代を引き継がない）。"""
+    first, _ = await verify_service.start_challenge(db, 1, 7, settings_version="v1")
+    assert first is not None
+    second, _ = await verify_service.start_challenge(db, 1, 7, settings_version="v2")
+    assert second is not None
+    assert second.settings_version == "v2"
+    assert second.attempts == first.attempts
+    assert second.expires_at == first.expires_at
+    assert (await verify_service.submit_answer(db, 1, 7, second.answer, settings_version="v2"))[0] == "ok"
+
+
 async def test_challenges_are_separate_per_user_and_guild(db):
     first, _ = await verify_service.start_challenge(db, 1, 7)
     second, _ = await verify_service.start_challenge(db, 2, 7)
@@ -639,6 +651,53 @@ async def test_grant_adds_the_verified_role_and_removes_the_unverified_role(bot)
     assert [role.id for role in member.removed] == [UNVERIFIED_ROLE]
 
 
+async def test_grant_never_removes_an_unverified_role_that_became_dangerous(bot):
+    """保存後に未認証ロールが危険な権限へ変わっていたら、剥奪せず部分成功として止める。"""
+    cog = _verify_cog(bot)
+    guild = build_guild()
+    member = FakeMember(guild)
+    guild._members[member.id] = member
+    await _post_panel(bot, guild, unverified=DANGEROUS_ROLE)
+    # 保存後に危険な権限へ変わる（設定画面では拒否するが、Discord 側で後から変わり得る）。
+    member._roles.append(DANGEROUS_ROLE)
+    result = await cog.grant(member)
+    assert result.status == GRANT_PARTIAL
+    assert "危険な権限" in (result.message or "")
+    assert DANGEROUS_ROLE not in [role.id for role in member.removed]
+    assert [role.id for role in member.added] == [MEMBER_ROLE]
+
+
+async def test_grant_never_removes_an_unverified_role_with_a_channel_overwrite(bot):
+    """保存後にチャンネル上書きで危険な権限を持つ未認証ロールも剥奪しない。"""
+    cog = _verify_cog(bot)
+    guild = build_guild()
+    overwritten = discord.Role(
+        guild=MagicMock(),
+        state=MagicMock(),
+        data={
+            "id": 33,
+            "name": "上書きで管理",
+            "color": 0,
+            "hoist": False,
+            "position": 5,
+            "permissions": "0",
+            "managed": False,
+            "mentionable": False,
+        },
+    )
+    channel = FakeTextChannel(556, "staff")
+    channel._test_overwrites = {overwritten: discord.PermissionOverwrite(manage_messages=True)}
+    guild.channels = [channel]
+    guild._roles[33] = overwritten
+    member = FakeMember(guild, roles=[overwritten])
+    guild._members[member.id] = member
+    await _post_panel(bot, guild, unverified=33)
+    result = await cog.grant(member)
+    assert result.status == GRANT_PARTIAL
+    assert "チャンネル権限の上書き" in (result.message or "")
+    assert member.removed == []
+
+
 async def test_grant_confirms_with_a_fresh_member_not_the_cache(bot):
     """`add_roles()` がキャッシュを更新しなくても、取り直したメンバーで確認して成功にする。"""
     cog = _verify_cog(bot)
@@ -711,6 +770,61 @@ async def test_grant_refuses_a_role_with_a_dangerous_channel_overwrite(bot):
     assert result.status == GRANT_ERROR
     assert "チャンネル権限の上書き" in (result.message or "")
     assert member.added == []
+
+
+async def test_web_publish_rechecks_the_actor_visibility_on_the_bot_side(bot):
+    """Web の認可後にチャンネルが非公開になっても、管理者以外は投稿できない（Bot 側で再確認）。"""
+    cog = _verify_cog(bot)
+    guild = build_guild()
+    channel = HiddenTextChannel(555, "verify")
+    guild.channels = [channel]
+    guild._channels[channel.id] = channel
+    await verify_service.save_settings(
+        bot.db, GUILD, mode="button", verified_role_id=MEMBER_ROLE, channel_id=channel.id, enabled=True
+    )
+    member = FakeMember(guild, member_id=7)
+    guild._members[member.id] = member
+    bot.get_guild = lambda guild_id: guild  # type: ignore[method-assign]
+    result = await cog.web_publish(GUILD, actor_id=member.id)
+    assert result["ok"] is False
+    assert "非公開" in result["reason"]
+    assert channel.sent == 0
+
+
+async def test_web_delete_rechecks_the_actor_visibility_on_the_bot_side(bot):
+    cog = _verify_cog(bot)
+    guild = build_guild()
+    channel = HiddenTextChannel(555, "verify")
+    guild.channels = [channel]
+    guild._channels[channel.id] = channel
+    await verify_service.save_settings(
+        bot.db, GUILD, mode="button", verified_role_id=MEMBER_ROLE, channel_id=channel.id, enabled=True
+    )
+    await verify_service.set_panel_message(bot.db, GUILD, message_id=999, posted_channel_id=channel.id)
+    member = FakeMember(guild, member_id=7)
+    guild._members[member.id] = member
+    bot.get_guild = lambda guild_id: guild  # type: ignore[method-assign]
+    result = await cog.web_delete(GUILD, actor_id=member.id)
+    assert result["ok"] is False
+    assert "非公開" in result["reason"]
+    assert (await verify_service.get_settings(bot.db, GUILD)).posted is True
+
+
+async def test_web_operations_allow_an_administrator_or_a_visible_channel(bot):
+    """管理者、または見えるチャンネルなら、Bot 側の再確認は通す。"""
+    cog = _verify_cog(bot)
+    guild = build_guild()
+    channel = FakeTextChannel(555, "verify")
+    guild.channels = [channel]
+    guild._channels[channel.id] = channel
+    member = FakeMember(guild, member_id=7)
+    guild._members[member.id] = member
+    assert await cog.web_actor_channel_problem(guild, channel, member.id) is None
+    guild.owner_id = member.id  # type: ignore[attr-defined]
+    hidden = HiddenTextChannel(556, "secret")
+    assert await cog.web_actor_channel_problem(guild, hidden, member.id) is None
+    # 実行者が分からないときは Web 側の判定に任せる。
+    assert await cog.web_actor_channel_problem(guild, hidden, None) is None
 
 
 async def test_parallel_publishes_do_not_create_two_panels(bot):

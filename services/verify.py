@@ -474,6 +474,8 @@ async def start_challenge(
     - 押し直すと問題は新しくなるが、**挑戦回数と期限は引き継ぐ**（同じ 10 分の間に
       3 回まで挑戦できる、という上限を押し直しでリセットさせない）。
     - 上限に達している・期限切れの窓が残っている場合は出題せず、待ち時間を返す。
+    - `settings_version` は出題した時点の設定の世代。押し直しでは挑戦回数と期限だけを
+      引き継ぎ、世代は現行のものに更新する（設定変更後に押し直せば、新しい設定で認証できる）。
     """
     guild_id, user_id = int(guild_id), int(user_id)
     moment = now or _now()
@@ -500,7 +502,9 @@ async def start_challenge(
                 question=question,
                 answer=answer,
                 attempts=existing.attempts,
-                settings_version=existing.settings_version,
+                # 問題は現行の設定で出し直すため、世代も現行のものにする（古い世代を引き継ぐと、
+                # 設定を変えた後の正解が常に `stale` になり、認証できなくなる）。
+                settings_version=settings_version,
                 created_at=existing.created_at,
                 expires_at=existing.expires_at,
             )
