@@ -877,8 +877,9 @@ class TempVoice(commands.Cog):
                         # パネルを置けなかった部屋（権限を直したあとの入り直し）は、ここで置き直す
                         # （パネルの無い部屋のまま移動させると、部屋主が何も操作できなくなる）。
                         refreshed = await self.post_panel(guild, existing, settings)
-                        if refreshed is None:
-                            # 置き直せなかった。部屋は残し（次の入り直しで再試行）、移動はしない。
+                        if refreshed is None or not refreshed.has_panel:
+                            # 置き直せなかった（投稿先が無い・送信に失敗・記録に失敗）。部屋は残し
+                            # （次の入り直しで再試行）、移動はしない。
                             await self.notify_member(
                                 member,
                                 "部屋を開けませんでした",

@@ -1550,6 +1550,26 @@ async def test_a_room_without_a_panel_is_not_entered_when_the_panel_cannot_be_po
     assert owner.dms and "部屋を開けませんでした" in owner.dms[-1]["embed"].title
 
 
+async def test_a_room_without_a_panel_is_not_entered_when_posting_fails(bot):
+    """入り直しでパネルを送れないときも、移動せず部屋を残す（記録失敗の形態だけに頼らない）。"""
+    guild = build_guild()
+    guild.channels = [item for item in guild.channels if int(item.id) != PANEL_ID]
+    guild._channels.pop(PANEL_ID, None)
+    guild.add_channel(UnsendableTextChannel(PANEL_ID, "sendできない", guild))
+    await enable(bot)
+    owner = guild.add_member(FakeMember(guild, member_id=OWNER_ID))
+    channel = FakeVoiceChannel(VOICE_ID, "ゆうし の部屋", guild, guild.get_channel(CATEGORY_ID))
+    guild.add_channel(channel)
+    await tempvoice_service.add_room(bot.db, GUILD, channel.id, owner.id)
+    place_in_hub(guild, owner)
+
+    await temp_voice_cog(bot).handle_hub_join(owner)
+
+    assert owner.moved == []
+    assert await tempvoice_service.get_room(bot.db, channel.id) is not None
+    assert owner.dms and "部屋を開けませんでした" in owner.dms[-1]["embed"].title
+
+
 async def test_the_owner_is_told_when_no_panel_destination_is_available(bot):
     """投稿先がどこにも無いときも、部屋主に DM で知らせる（黙ってパネルの無い部屋にしない）。"""
     guild = build_guild()
