@@ -340,9 +340,7 @@ def slot_key(schedule: Schedule, timezone: str, *, now: datetime | None = None) 
     zone = ZoneInfo(validate_timezone(timezone))
     local_now = moment.astimezone(zone)
     lookback = 8 if schedule.kind == KIND_WEEKLY else 1
-    candidates = _local_candidates(
-        schedule, zone, start=local_now.date() - timedelta(days=lookback), days=lookback + 8
-    )
+    candidates = _local_candidates(schedule, zone, start=local_now.date() - timedelta(days=lookback), days=lookback + 8)
     past = [candidate for candidate in candidates if candidate.astimezone(UTC) <= moment]
     future = [candidate for candidate in candidates if candidate.astimezone(UTC) > moment]
     if past:
@@ -383,16 +381,18 @@ async def list_all(db: Database, guild_id: int) -> list[Announcement]:
 async def due(db: Database, *, now: datetime | None = None, limit: int = 20) -> list[Announcement]:
     """投稿時刻が来た有効なアナウンス（壊れた時刻の行は読める範囲だけ返す）。"""
     moment = (now or datetime.now(UTC)).astimezone(UTC).isoformat()
-    cursor = await db.conn.execute(
-        """
-        SELECT * FROM announcements
-        WHERE enabled = 1 AND next_run_at IS NOT NULL AND next_run_at <= ?
-        ORDER BY next_run_at ASC LIMIT ?
-        """,
-        (moment, clamp_limit(limit, default=20, maximum=200)),
-    )
-    rows = await cursor.fetchall()
-    await cursor.close()
+    # 判断（何を送るか）に使う読み取りなので、未コミットの変更を読まないよう db.read() を通す。
+    async with db.read() as conn:
+        cursor = await conn.execute(
+            """
+            SELECT * FROM announcements
+            WHERE enabled = 1 AND next_run_at IS NOT NULL AND next_run_at <= ?
+            ORDER BY next_run_at ASC LIMIT ?
+            """,
+            (moment, clamp_limit(limit, default=20, maximum=200)),
+        )
+        rows = await cursor.fetchall()
+        await cursor.close()
     items: list[Announcement] = []
     for row in rows:
         try:
@@ -635,9 +635,7 @@ async def mark_sent(db: Database, announcement_id: int, *, slot: str, sent_at: s
     return bool(updated)
 
 
-async def mark_error(
-    db: Database, announcement_id: int, reason: str, *, next_at: str, slot: str | None = None
-) -> bool:
+async def mark_error(db: Database, announcement_id: int, reason: str, *, next_at: str, slot: str | None = None) -> bool:
     """送信できなかった理由を残す（Conditional UPDATE）。
 
     `next_at`（確保したときに進めた次回）と `slot` を条件にするため、送信を待っている

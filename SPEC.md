@@ -1571,6 +1571,7 @@ Bot が投稿できること（`view_channel` / `send_messages` / `embed_links`�
 - 権限は Discord のコマンドと同じ `MANAGE_GUILD`（`role_validation.can_manage_guild()`）。CSRF＋`write_guild_access()`。
 - **投稿先の所属と実行者・Bot の権限を Cog 側でも確認**する（`channel.guild.id == guild_id`・実行者が閲覧/投稿できるか・Bot の権限）。
   描画（最後の `message.edit`）に失敗したら、**DB の登録と準備中の投稿を取り消す**（生きている抽選を残して再試行で二重に作らない）。
+  編集・再抽選では、DB の保存と Discord への反映を分けて返し、反映できなかったときは画面に「一部だけ完了」と出す（反映済みと断定しない）。
 - 監査は `giveaway.create` / `giveaway.edit` / `giveaway.end` / `giveaway.reroll`（詳細は `giveaway_admin_action`）。
 
 #### 3. 定期アナウンス（`/announce`・`/guilds/{id}/announce`）— 新機能
@@ -1597,7 +1598,7 @@ Bot が投稿できること（`view_channel` / `send_messages` / `embed_links`�
   文面に `@everyone` を書いても通知されない。
 - **投稿先の検証**: 作成・変更・ON のたびに、このサーバーのテキストチャンネルで Bot が投稿できるかを確認する。
   送信の直前にも権限を確認し、失われていたら送らずに理由を残す。前回のエラーは画面と `/announce list` に出す。
-- コマンド: `/announce`（案内）・`/announce list`・`add`・`edit`・`toggle`・`test`・`remove`（設定系はすべて `manage_guild`）。
+- コマンド: `.!announce`（案内。親グループは `fallback` がないためスラッシュには出ない）・`/announce list`・`add`・`edit`・`toggle`・`test`・`remove`（設定系はすべて `manage_guild`）。
   `remove` は確認 Button（`announce:remove:confirm` / `announce:remove:cancel`、状態は `view_states`）。
   `test` は「いますぐ 1 回」で、予定の回は消費しない。
 - Web: 作成（既定 OFF）・変更・ON/OFF・テスト送信・削除。`announce.test` は `bot_bridge` 経由で Bot が送る。

@@ -18,6 +18,7 @@
 </section>
 
 {% if saved == '1' %}<p class="alert alert-ok">抽選の操作を実行しました（Discord 側にも反映されています）。</p>{% endif %}
+{% if warning %}<p class="alert alert-warn">一部だけ完了しました: {{ warning }}</p>{% endif %}
 {% if error %}<p class="alert alert-error">{{ error }}</p>{% endif %}
 {% if not can_manage %}<p class="alert alert-warn">抽選の開始・締切・変更・再抽選は「サーバー管理」権限（または管理者）だけが行えます（Discord のコマンドと同じ権限です）。</p>{% endif %}
 {% if not bot_running %}<p class="alert alert-warn">Bot が起動していないため、抽選の投稿・締切・再抽選は実行できません（設定の一覧は表示できます）。</p>{% endif %}

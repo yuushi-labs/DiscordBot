@@ -38,7 +38,11 @@
         </select>
         {% else %}
         <input type="text" inputmode="numeric" name="channel_id" placeholder="チャンネル ID" required />
+        {% if bot_running %}
+        <span class="hint">投稿できるテキストチャンネルがありません（Bot の「メッセージを送信」「埋め込みリンク」権限を確認してください）。ID で指定することもできます。</span>
+        {% else %}
         <span class="hint">Bot が起動していないため、一覧から選べません。</span>
+        {% endif %}
         {% endif %}
       </label>
       <label class="field">

@@ -176,7 +176,8 @@ class AnnounceRemoveConfirmView(discord.ui.View):
             member.guild_permissions.administrator or member.guild_permissions.manage_guild
         ):
             await interaction.response.send_message(
-                embed=error_embed("操作できません", "この確認を操作するには「サーバー管理」権限が必要です。"), ephemeral=True
+                embed=error_embed("操作できません", "この確認を操作するには「サーバー管理」権限が必要です。"),
+                ephemeral=True,
             )
             return
         # 実行（削除）とキャンセルを排他する。すでに削除が始まっていたら取り消さない。
@@ -406,6 +407,11 @@ class Announce(commands.Cog):
             return problem
         if problem := channel_usable_problem(channel, ctx.guild.me):
             return f"Bot がこのチャンネルに投稿できません。\n{problem}"
+        if not channel.permissions_for(ctx.guild.me).embed_links:
+            return (
+                f"Bot に {channel.mention} の「埋め込みリンク」権限がありません"
+                "（定期アナウンスは Embed で投稿します）。"
+            )
         return None
 
     def _describe_changes(self, changes: dict[str, dict[str, Any]]) -> list[str]:
@@ -656,6 +662,15 @@ class Announce(commands.Cog):
             if problem := channel_usable_problem(channel, ctx.guild.me):
                 await ctx.reply(
                     embed=error_embed("ON にできません", f"Bot がこのチャンネルに投稿できません。\n{problem}"),
+                    mention_author=False,
+                )
+                return
+            if not channel.permissions_for(ctx.guild.me).embed_links:
+                await ctx.reply(
+                    embed=error_embed(
+                        "ON にできません",
+                        f"Bot に {channel.mention} の「埋め込みリンク」権限がありません（Embed で投稿します）。",
+                    ),
                     mention_author=False,
                 )
                 return

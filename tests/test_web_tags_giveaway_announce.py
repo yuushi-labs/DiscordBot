@@ -381,6 +381,25 @@ def test_giveaway_edit_end_and_reroll_use_the_bot(seeded, snapshot, runner):  # 
     assert {"giveaway.edit", "giveaway.end", "giveaway.reroll"} <= set(_run(_audit_actions(seeded)))
 
 
+def test_giveaway_edit_reports_when_discord_could_not_be_updated(seeded, snapshot):  # noqa: F811
+    """DB の保存と Discord への反映を分けて伝える（反映できていないのに成功と言わない）。"""
+
+    async def partial(action: str, payload: dict) -> dict:
+        return {"ok": True, "prize": "景品", "winners": 1, "applied": False}
+
+    bot_bridge.set_action_runner(partial)
+    with TestClient(_app(seeded)) as client:
+        me = login(client)
+        response = client.post(
+            f"/guilds/{GUILD}/giveaway/900/edit",
+            data={"csrf": me["csrf"], "prize": "景品"},
+            follow_redirects=False,
+        )
+        location = response.headers["location"]
+        assert "warning=" in location and "Discord" in unquote(location)
+    assert "giveaway.edit" in _run(_audit_actions(seeded))
+
+
 def test_giveaway_edit_without_changes_is_rejected(seeded, snapshot, runner):  # noqa: F811
     with TestClient(_app(seeded)) as client:
         me = login(client)

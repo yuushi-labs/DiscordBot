@@ -4168,6 +4168,7 @@ def create_app(
             roles=roles,
             max_winners=giveaway_service.MAX_WINNERS,
             saved=request.query_params.get("saved"),
+            warning=request.query_params.get("warning"),
             error=request.query_params.get("error"),
         )
 
@@ -4268,6 +4269,11 @@ def create_app(
             changes=[f"抽選を変更: {result.get('prize')} / 当選 {result.get('winners')} 人"],
             audit_event=False,
         )
+        if result.get("applied") is False:
+            return RedirectResponse(
+                f"{back}?warning={quote('設定は保存しましたが、Discord の抽選メッセージを更新できませんでした。Bot の権限とチャンネルを確認してください。')}",
+                status_code=302,
+            )
         return RedirectResponse(f"{back}?saved=1", status_code=302)
 
     @app.post("/guilds/{guild_id}/giveaway/{message_id}/end")
@@ -4338,6 +4344,11 @@ def create_app(
             changes=[f"抽選を再抽選: 当選 {result.get('won', 0)} 人"],
             audit_event=False,
         )
+        if result.get("notified") is False:
+            return RedirectResponse(
+                f"{back}?warning={quote('再抽選は保存しましたが、結果をチャンネルへ投稿できませんでした（当選者への DM は試行済みです）。')}",
+                status_code=302,
+            )
         return RedirectResponse(f"{back}?saved=1", status_code=302)
 
     @app.get("/guilds/{guild_id}/announce", response_class=HTMLResponse)

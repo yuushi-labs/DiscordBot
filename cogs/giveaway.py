@@ -812,6 +812,7 @@ class Giveaway(commands.Cog):
         if updated is None:
             return {"ok": False, "reason": "開催中の抽選が見つかりません（終了済みかもしれません）。"}
         channel = self.bot.get_channel(updated.channel_id)
+        applied = False
         if isinstance(channel, discord.abc.Messageable):
             # 自動締切・手動締切と同じ表示ロックを使い、最新の状態を読み直してから描く
             # （編集の途中で締め切られた結果を、受付中の表示で上書きしない）。
@@ -829,6 +830,7 @@ class Giveaway(commands.Cog):
                         ),
                         view=None if latest.ended else GiveawayView(),
                     )
+                    applied = True
                 except (discord.NotFound, discord.Forbidden, discord.HTTPException):
                     logger.warning("抽選メッセージの更新に失敗しました: %s", message_id)
         await self.record_event(
@@ -838,7 +840,14 @@ class Giveaway(commands.Cog):
             target_id=message_id,
             summary=f"抽選を変更: {updated.prize}",
         )
-        return {"ok": True, "prize": updated.prize, "winners": updated.winners, "ends_at": updated.ends_at}
+        return {
+            "ok": True,
+            "prize": updated.prize,
+            "winners": updated.winners,
+            "ends_at": updated.ends_at,
+            # 保存はできたが Discord の表示を更新できなかった、を画面へ伝える。
+            "applied": applied,
+        }
 
     async def web_end(
         self, guild_id: int, message_id: int, *, actor_id: int | None = None, actor_name: str | None = None
@@ -889,6 +898,7 @@ class Giveaway(commands.Cog):
         if not winners:
             return {"ok": False, "reason": "未当選の参加者がいません（全員がすでに当選済みです）。"}
         channel = self.bot.get_channel(current.channel_id)
+        notified = False
         if isinstance(channel, discord.abc.Messageable):
             try:
                 await channel.send(
@@ -897,6 +907,7 @@ class Giveaway(commands.Cog):
                         users=[discord.Object(id=user_id) for user_id in winners], roles=False, everyone=False
                     ),
                 )
+                notified = True
             except discord.HTTPException:
                 logger.warning("再抽選の結果を送信できませんでした: %s", message_id)
         await self._notify_winners(current, winners)
@@ -907,7 +918,7 @@ class Giveaway(commands.Cog):
             target_id=message_id,
             summary=f"抽選を再抽選: 当選 {len(winners)} 人",
         )
-        return {"ok": True, "winners": winners, "won": len(winners)}
+        return {"ok": True, "winners": winners, "won": len(winners), "notified": notified}
 
 
 async def setup(bot: DiscordBot) -> None:

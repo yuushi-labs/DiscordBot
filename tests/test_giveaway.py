@@ -312,3 +312,18 @@ async def test_web_create_accepts_a_channel_in_the_guild(bot, db):
     assert result["ok"] is True
     stored = await giveaway.get(db, result["message_id"])
     assert stored is not None and stored.guild_id == GUILD and stored.winners == 2
+
+
+async def test_web_edit_reports_when_the_message_cannot_be_updated(bot, db):
+    cog: Giveaway = bot.get_cog("Giveaway")
+    await giveaway.create(
+        db, message_id=900, guild_id=GUILD, channel_id=CHANNEL_ID, host_id=1, prize="景品", seconds=3600
+    )
+    bot.get_channel = lambda _channel_id: None
+
+    result = await cog.web_edit(GUILD, 900, prize="新しい景品")
+
+    assert result["ok"] is True
+    assert result["applied"] is False, "Discord の表示を更新できなかったことを伝える"
+    stored = await giveaway.get(db, 900)
+    assert stored is not None and stored.prize == "新しい景品"

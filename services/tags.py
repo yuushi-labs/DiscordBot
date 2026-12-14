@@ -155,9 +155,7 @@ async def list_tags(db: Database, guild_id: int, *, limit: int = MAX_TAGS_PER_GU
     return [_row(row) for row in rows]
 
 
-async def delete_tag(
-    db: Database, guild_id: int, name: str, *, expected_author_id: int | None = None
-) -> bool:
+async def delete_tag(db: Database, guild_id: int, name: str, *, expected_author_id: int | None = None) -> bool:
     """タグを削除する。
 
     `expected_author_id` を渡すと、**その人が登録したままのときだけ**消す（読んでから
