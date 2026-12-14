@@ -290,6 +290,8 @@ class TempVoice(commands.Cog):
         self._startup_task: asyncio.Task[None] | None = None
         # 起動時の掃除を 1 回終えたか（再接続の `on_ready` で空室を消し直さない）。
         self._startup_done = False
+        # 前回の起動時掃除で設定・部屋一覧を読めず、点検できなかったギルド（再接続でここだけやり直す）。
+        self._cleanup_retry_guilds: set[int] = set()
         # 部屋ごとの「実際に入った順」（チャンネル ID → メンバー ID → 入った時刻）。
         # 再起動で消えるため、分からないときはサーバー参加時刻で代用する。
         self._arrivals: dict[int, dict[int, float]] = {}
@@ -340,13 +342,23 @@ class TempVoice(commands.Cog):
         self._startup_task = asyncio.create_task(self.run_startup_cleanup())
 
     async def run_startup_cleanup(self) -> None:
-        """起動時の掃除を 1 回だけ走らせ、終わったことを覚えておく。"""
+        """起動時の掃除を走らせ、終わったことを覚えておく。
+
+        設定の読み込みなどで点検できなかったギルドが残ったときは「終わった」ことにせず、
+        次の `on_ready`（再接続）でそのギルドだけをやり直す（DB が一時的に使えないだけで
+        掃除を諦めない。終わったギルドをやり直して、あとで空になった部屋を消さない）。
+        """
+        targets = None
+        if self._cleanup_retry_guilds:
+            targets = [guild for guild in self.bot.guilds if guild.id in self._cleanup_retry_guilds]
         try:
-            await self.sync_orphans()
+            await self.sync_orphans(targets)
         except Exception:  # noqa: BLE001 - 掃除の失敗で Bot を止めない
-            logger.exception("起動時の孤児掃除に失敗しました")
-        finally:
-            self._startup_done = True
+            logger.exception("起動時の孤児掃除に失敗しました（次の再接続で再試行します）")
+            return
+        if self._cleanup_retry_guilds:
+            return  # 点検できなかったギルドが残っている（次の再接続でやり直す）
+        self._startup_done = True
 
     # ------------------------------------------------------------------ commands
     @commands.hybrid_group(
@@ -403,6 +415,8 @@ class TempVoice(commands.Cog):
             await ctx.reply(embed=error_embed("設置できません", problem), mention_author=False)
             return
         target_category = category or (hub_channel.category if hub_channel is not None else None)
+        # 設定には「明示されたカテゴリ」だけを保存する（省略時はハブの現在のカテゴリに追従させる）。
+        saved_category = int(category.id) if category is not None else None
         panel = panel_channel or ctx.channel
         if not isinstance(panel, discord.TextChannel):
             await ctx.reply(
@@ -471,7 +485,7 @@ class TempVoice(commands.Cog):
                 self.bot.db,
                 guild.id,
                 hub_channel_id=hub.id,
-                category_id=target_category.id if target_category is not None else None,
+                category_id=saved_category,
                 panel_channel_id=panel.id,
                 name_template=template,
                 default_user_limit=limit,
@@ -993,7 +1007,11 @@ class TempVoice(commands.Cog):
         """
         if hub is None:
             return
-        settings = await tempvoice_service.get_settings(self.bot.db, guild.id)
+        try:
+            settings = await tempvoice_service.get_settings(self.bot.db, guild.id)
+        except Exception:  # noqa: BLE001 - 確かめられないときは、保存済みかもしれないハブを消さない
+            logger.exception("保存できたか確認できないため、ハブ VC を残します guild=%s channel=%s", guild.id, hub.id)
+            return
         if settings.hub_channel_id == int(hub.id):
             return  # 保存されているハブは消さない
         if not await self.delete_channel(hub, reason="自動ボイスチャンネル: 設定を保存できなかったため取り消し"):
@@ -1174,6 +1192,8 @@ class TempVoice(commands.Cog):
 
         呼び出し側が、投稿したパネルの位置を持った部屋で続き（移動・失敗時の取り消し）を
         行えるようにする（投稿だけして位置を渡さないと、取り消しでパネルが残る）。
+        送信したあとの DB 更新に失敗したときは、そのパネルを消してロールバックする
+        （DB に紐づかないパネルが Discord 側に残らないように）。
         """
         channel = guild.get_channel(settings.panel_channel_id) if settings.panel_channel_id else None
         owner = await self.member_or_none(guild, room.owner_id)
@@ -1207,13 +1227,62 @@ class TempVoice(commands.Cog):
                     "あなたが読めるチャンネルが必要です。管理者に相談してください）。",
                 )
             return room
-        updated = await tempvoice_service.update_room(
-            self.bot.db,
-            room.channel_id,
-            control_channel_id=channel.id,
-            control_message_id=message.id,
-        )
-        return updated or room
+        try:
+            updated = await tempvoice_service.update_room(
+                self.bot.db,
+                room.channel_id,
+                control_channel_id=channel.id,
+                control_message_id=message.id,
+            )
+        except Exception:  # noqa: BLE001 - DB の失敗で、DB に紐づかないパネルを残さない
+            logger.exception(
+                "パネルの位置を記録できませんでした（送ったパネルを片付けます） guild=%s channel=%s",
+                guild.id,
+                room.channel_id,
+            )
+            # 書き込みが実は通っていた場合に、記録済みのパネルを消さないよう読み直す。
+            updated = await self.recorded_room(room, message)
+            if updated is None:
+                await self.discard_panel_message(channel, message)
+            return updated or room
+        if updated is None:
+            # 部屋の行が消えていた（`WHERE` が 1 行も更新しなかった）。送ったパネルは紐づけ先が無い。
+            logger.warning(
+                "パネルの位置を記録できませんでした（部屋の行がありません） guild=%s channel=%s",
+                guild.id,
+                room.channel_id,
+            )
+            await self.discard_panel_message(channel, message)
+            return room
+        return updated
+
+    async def recorded_room(self, room: tempvoice_service.TempRoom, message: Any) -> tempvoice_service.TempRoom | None:
+        """書き込みのあとに例外が出たとき、そのパネルが記録として残っているかを確かめる。"""
+        try:
+            recorded = await tempvoice_service.get_room(self.bot.db, room.channel_id)
+        except Exception:  # noqa: BLE001 - 読み直せないときは、孤児を残さない側に倒す
+            logger.warning("パネルの記録を確かめられませんでした guild=%s channel=%s", room.guild_id, room.channel_id)
+            return None
+        if recorded is not None and recorded.has_panel and recorded.control_message_id == int(message.id):
+            return recorded
+        return None
+
+    async def discard_panel_message(self, channel: Any, message: Any) -> None:
+        """DB に紐づけられなかったパネルを消す（孤児を残さない）。
+
+        消せないときは、後から手で片付けられるようにチャンネルとメッセージの ID をログに残す。
+        """
+        try:
+            await message.delete()
+        except discord.NotFound:
+            return  # すでに消えている
+        except (discord.Forbidden, discord.HTTPException):
+            logger.warning(
+                "紐づけられなかったパネルを削除できませんでした（手で削除してください） guild=%s channel=%s message=%s",
+                getattr(getattr(channel, "guild", None), "id", None),
+                getattr(channel, "id", None),
+                getattr(message, "id", None),
+            )
 
     async def send_panel(self, channel: Any, embed: discord.Embed, room: tempvoice_service.TempRoom) -> Any:
         """パネルを 1 枚送る（送れなければ `None`。呼び出し側が代替の投稿先を試す）。"""
@@ -1533,8 +1602,13 @@ class TempVoice(commands.Cog):
                 )
                 return
             updated = await tempvoice_service.update_room(self.bot.db, room.channel_id, user_limit=limit)
-            if updated is not None:
-                await self.refresh_panel(guild, updated, channel=channel)
+            if updated is None:
+                # 編集の直後に一括削除が走った（行がもう無い）。成功を返さず、記録もしない。
+                await self.respond(
+                    interaction, warning_embed("この部屋は終了しました", "パネルの部屋はすでに削除されています。")
+                )
+                return
+            await self.refresh_panel(guild, updated, channel=channel)
             await self.respond(
                 interaction,
                 success_embed("人数制限を変更しました", "無制限" if not limit else f"{limit} 人まで参加できます。"),
@@ -1583,8 +1657,13 @@ class TempVoice(commands.Cog):
                 )
                 return
             updated = await tempvoice_service.update_room(self.bot.db, room.channel_id, name=name)
-            if updated is not None:
-                await self.refresh_panel(guild, updated, channel=channel)
+            if updated is None:
+                # 編集の直後に一括削除が走った（行がもう無い）。成功を返さず、記録もしない。
+                await self.respond(
+                    interaction, warning_embed("この部屋は終了しました", "パネルの部屋はすでに削除されています。")
+                )
+                return
+            await self.refresh_panel(guild, updated, channel=channel)
             await self.respond(interaction, success_embed("部屋名を変更しました", f"新しい名前: **{name}**"))
             await self.record(
                 guild, "tempvoice_update", actor=interaction.user, detail={"channel_id": room.channel_id, "name": name}
@@ -1740,6 +1819,14 @@ class TempVoice(commands.Cog):
         # 新しい部屋が作られないよう停止してから、作成と同じギルド単位のロックで片付ける。
         stopped = await tempvoice_service.set_enabled(self.bot.db, guild.id, False, updated_by=actor.id)
         stopped_version = stopped.version if stopped is not None else None
+        # 設定が無い（前回の削除で設定だけ消えた）再試行では `stopped` が None になる。そのときも、
+        # 片付けの間に別の人が保存した設定を消さないよう、いまの世代を控えておく。
+        before_version: str | None = stopped_version
+        if before_version is None:
+            try:
+                before_version = (await tempvoice_service.get_settings(self.bot.db, guild.id)).version
+            except Exception:  # noqa: BLE001 - 比べられないときは、設定を消さない側に倒す
+                logger.exception("削除前の設定の世代を確認できませんでした guild=%s", guild.id)
         failed: list[str] = []
         async with self._guild_lock(guild.id):
             rooms = await tempvoice_service.list_rooms(self.bot.db, guild.id)
@@ -1759,7 +1846,7 @@ class TempVoice(commands.Cog):
                 await self.delete_panel(guild, room)
             # 削除を始めたあとに別の人が保存した設定は消さない（部屋だけ片付けて設定は残す）。
             live = await tempvoice_service.get_settings(self.bot.db, guild.id)
-            settings_changed = stopped_version is not None and live.version != stopped_version
+            settings_changed = before_version is None or live.version != before_version
             if settings_changed:
                 logger.warning("削除中に設定が更新されたため、設定は残します guild=%s", guild.id)
             else:
@@ -1769,16 +1856,21 @@ class TempVoice(commands.Cog):
             f"設定を削除し、部屋 {len(rooms) - len(failed)} 室を片付けました。"
             f"{self.hub_label(guild, settings)} は残っているので、必要なら Discord から削除してください。",
         )
-        if failed:
+        if settings_changed:
+            # 設定を残したことと、削除できなかった部屋の両方を伝える（片方を隠さない）。
+            description = (
+                "削除の途中で設定が保存されたため、新しい設定は消さずに残しました。"
+                "必要なら、もう一度 `/tempvoice delete` を実行してください。"
+            )
+            if failed:
+                description += (
+                    f"\n\n削除できなかった部屋: {'、'.join(failed[:10])}。権限を確認して Discord から削除してください。"
+                )
+            embed = warning_embed("部屋は片付けましたが、設定は残しました", description)
+        elif failed:
             embed = warning_embed(
                 "設定は削除しましたが、一部の部屋を削除できませんでした",
                 f"削除できなかった部屋: {'、'.join(failed[:10])}。権限を確認して Discord から削除してください。",
-            )
-        if settings_changed:
-            embed = warning_embed(
-                "部屋は片付けましたが、設定は残しました",
-                "削除の途中で設定が保存されたため、新しい設定は消さずに残しました。"
-                "必要なら、もう一度 `/tempvoice delete` を実行してください。",
             )
         await view_state.delete(self.bot.db, message.id)
         await self.respond(interaction, embed)
@@ -1996,12 +2088,32 @@ class TempVoice(commands.Cog):
             return room
         saved = dict(room.saved_overwrites or {})
         restore_failed = False
+        pending_items = [item for item in saved.get("pending_restore") or [] if isinstance(item, dict)]
+        pending_by_user: dict[int, dict[str, Any]] = {}
+        for item in pending_items:
+            if item.get("user_id") is not None:
+                pending_by_user[int(item["user_id"])] = item
+
+        def original_values_for(member_id: int) -> tuple[dict[str, Any], bool]:
+            """その人の「制限される前の値」と、控えが見つかったか。
+
+            過去に部屋主だった人の控え（`pending_restore`）を優先する。ロック中に付けた
+            一時許可（`view_channel` 等）を「元の値」と取り違えて、解除時に付け直さないため。
+            """
+            item = pending_by_user.get(int(member_id))
+            if item is not None:
+                values = item.get("values") if isinstance(item.get("values"), dict) else {}
+                return values, True
+            if saved.get("owner_id") is not None and int(saved["owner_id"]) == int(member_id):
+                base = saved.get("owner")
+                return (base if isinstance(base, dict) else {}), True
+            return {}, False
+
         previous_base: dict[str, Any] = {}
         if previous_owner_id is not None and previous_owner_id != room.owner_id:
             previous = await self.member_or_none(guild, previous_owner_id)
             if previous is not None:
-                base = saved.get("owner") if saved.get("owner_id") == previous_owner_id else {}
-                previous_base = base if isinstance(base, dict) else {}
+                previous_base, _ = original_values_for(previous_owner_id)
                 restore = self._with_values(
                     channel.overwrites_for(previous), {name: previous_base.get(name) for name in self.OWNER_FIELDS}
                 )
@@ -2023,18 +2135,33 @@ class TempVoice(commands.Cog):
             logger.warning("新しい部屋主が見つかりません channel=%s owner=%s", room.channel_id, room.owner_id)
             return None
         # 控えは、付与の成否によらず新しい部屋主のものにしておく（DB の部屋主と控えを食い違わせない）。
-        saved["owner"] = self._managed_values(channel.overwrites_for(owner), self.OWNER_FIELDS)
+        owner_base, owner_had_record = original_values_for(room.owner_id)
+        if owner_had_record:
+            # 過去の部屋主だった人を譲り先にしたときは、控えてある元の値を使う
+            # （いま残っている一時許可を元の値として控えない）。
+            saved["owner"] = {name: owner_base.get(name) for name in self.OWNER_FIELDS}
+        else:
+            saved["owner"] = self._managed_values(channel.overwrites_for(owner), self.OWNER_FIELDS)
         saved["owner_id"] = room.owner_id
         saved.setdefault("everyone", self._managed_values(None, self.EVERYONE_FIELDS))
+        # 新しい部屋主自身の控えは `owner` に移したので、保留の一覧からは外す（二重に適用しない）。
+        pending = [
+            item
+            for item in pending_items
+            if item.get("user_id") is not None and int(item["user_id"]) != int(room.owner_id)
+        ]
         if restore_failed:
-            pending = [item for item in saved.get("pending_restore") or [] if isinstance(item, dict)]
+            pending = [item for item in pending if int(item["user_id"]) != int(previous_owner_id)]
             pending.append(
                 {
                     "user_id": int(previous_owner_id),
                     "values": {name: previous_base.get(name) for name in self.OWNER_FIELDS},
                 }
             )
+        if pending:
             saved["pending_restore"] = pending
+        else:
+            saved.pop("pending_restore", None)
         updated = await tempvoice_service.update_room(self.bot.db, room.channel_id, saved_overwrites=saved)
         granted = self._with_values(
             channel.overwrites_for(owner), {"view_channel": True, "connect": True, "speak": True}
@@ -2056,8 +2183,16 @@ class TempVoice(commands.Cog):
         removed = 0
         kept = 0
         for guild in targets:
-            settings = await tempvoice_service.get_settings(self.bot.db, guild.id)
-            for room in await tempvoice_service.list_rooms(self.bot.db, guild.id):
+            try:
+                settings = await tempvoice_service.get_settings(self.bot.db, guild.id)
+                rooms = await tempvoice_service.list_rooms(self.bot.db, guild.id)
+            except Exception:  # noqa: BLE001 - 1 ギルドの失敗で残りの掃除を止めない
+                # 読めなかったギルドは、次の再接続でこのギルドだけやり直す。
+                logger.exception("孤児掃除の準備に失敗しました guild=%s（次の再接続で再試行します）", guild.id)
+                self._cleanup_retry_guilds.add(guild.id)
+                continue
+            self._cleanup_retry_guilds.discard(guild.id)
+            for room in rooms:
                 try:
                     async with self._room_lock(room.channel_id):
                         state, live = await self.lookup_voice_channel(guild, room.channel_id)
@@ -2221,6 +2356,9 @@ class TempVoice(commands.Cog):
         Discord が 404 を返した（`MISSING`）ときだけ「もう無い」と決めてよい。権限不足（403）や
         一時的な HTTP 障害（`UNKNOWN`）は、実在するかもしれないチャンネルの記録を
         消してしまわないように区別して返す（呼び出し側は記録を残す）。
+        同じ ID で別の種類のチャンネル（テキスト等）が返ったときも `UNKNOWN` にする。
+        チャンネルの種類が変わっただけで実在するのに、記録（部屋主・パネルの位置）を
+        消してしまうと、その部屋を誰も片付けられなくなるため。
         """
         channel = guild.get_channel(int(channel_id))
         if channel is None:
@@ -2236,7 +2374,14 @@ class TempVoice(commands.Cog):
                 )
                 return ChannelLookup.UNKNOWN, None
         if not isinstance(channel, discord.VoiceChannel):
-            return ChannelLookup.MISSING, None
+            # 型違いは「もう無い」と決めつけない（記録を消すと、実在する部屋を誰も片付けられない）。
+            logger.warning(
+                "部屋のチャンネルがボイスチャンネルではありません（記録は残します） guild=%s channel=%s type=%s",
+                getattr(guild, "id", None),
+                channel_id,
+                getattr(channel, "type", None),
+            )
+            return ChannelLookup.UNKNOWN, None
         return ChannelLookup.FOUND, channel
 
     async def delete_channel(self, channel: Any, *, reason: str) -> bool:

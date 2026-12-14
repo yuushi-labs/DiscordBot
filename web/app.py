@@ -410,8 +410,15 @@ def starboard_source_channels(guild_id: int) -> list[dict[str, Any]]:
     ]
 
 
-def require_text_channel(guild_id: int, channel_id: int, *, label: str) -> dict[str, Any]:
-    """保存の直前に、そのチャンネルがこのサーバーのテキストチャンネルで、Bot が投稿できるか確かめる。"""
+def require_text_channel(
+    guild_id: int, channel_id: int, *, label: str, require_bot_post: bool = True
+) -> dict[str, Any]:
+    """保存の直前に、そのチャンネルがこのサーバーのテキストチャンネルで、Bot が投稿できるか確かめる。
+
+    `require_bot_post=False` は、Bot が投稿しない宛先（監視・XP の除外、転載元など）用。
+    そのときは種類だけを確かめる（読取専用のチャンネルでも指定できる）。
+    投稿する宛先では、権限が分からない（`bot_can_send` が無い・`True` でない）ときも拒否する。
+    """
     entry = _snapshot_channel(guild_id, channel_id)
     if entry is None:
         raise ValueError(
@@ -419,7 +426,7 @@ def require_text_channel(guild_id: int, channel_id: int, *, label: str) -> dict[
         )
     if not _is_text_entry(entry):
         raise ValueError(f"{label}にはテキストチャンネルを指定してください。")
-    if not entry.get("bot_can_send", True):
+    if require_bot_post and entry.get("bot_can_send") is not True:
         raise ValueError(
             f"{label}に Bot が投稿できません（「メッセージを送信」と「埋め込みリンク」の権限が必要です）。"
         )
@@ -477,7 +484,7 @@ def require_starboard_source(guild_id: int, channel_id: int) -> dict[str, Any]:
     `/starboard allow` と同じ条件。判定に必要な情報が欠けているときは、公開・
     NSFW・閲覧制限のいずれも「問題なし」と読み替えずに拒否する（fail-closed）。
     """
-    entry = require_text_channel(guild_id, channel_id, label="転載対象")
+    entry = require_text_channel(guild_id, channel_id, label="転載対象", require_bot_post=False)
     label = _channel_label(entry)
     if entry.get("private") is not False:
         raise ValueError(
@@ -2526,7 +2533,9 @@ def create_app(
                 for excluded_id in excluded:
                     if excluded_id in already_saved:
                         continue
-                    require_text_channel(guild_id, excluded_id, label="監視から除外するチャンネル")
+                    require_text_channel(
+                        guild_id, excluded_id, label="監視から除外するチャンネル", require_bot_post=False
+                    )
                 fields["excluded_channel_ids"] = excluded
             config, changes = await audit_service.save_config(
                 database, guild_id, updated_by=_to_int(session.user_id), **fields
@@ -2670,7 +2679,9 @@ def create_app(
                 for excluded_id in excluded:
                     if excluded_id in already_saved:
                         continue
-                    require_text_channel(guild_id, excluded_id, label="XP の対象から外すチャンネル")
+                    require_text_channel(
+                        guild_id, excluded_id, label="XP の対象から外すチャンネル", require_bot_post=False
+                    )
                 fields["excluded_channel_ids"] = excluded
             changes: dict[str, dict[str, Any]] = {}
             if enabled != current.enabled:
@@ -3722,8 +3733,10 @@ def create_app(
         panel = channel_map.get(int(current.panel_channel_id)) if current.panel_channel_id else None
         # 部屋の一覧（部屋名・部屋主・人数・非表示かどうか）は「チャンネルを管理」を持つ人だけに
         # 見せる（Discord の `/tempvoice status` と同じ。非表示の部屋のプライバシーを守る）。
+        # ハブの候補から除く ID は、一覧を隠す場合でも必要なので別に持つ。
+        tracked_rooms = await tempvoice_service.list_rooms(database, guild_id)
         show_rooms = role_validation.can_manage_channels(guild, dev=session.dev)
-        rooms = await tempvoice_service.list_rooms(database, guild_id) if show_rooms else []
+        rooms = tracked_rooms if show_rooms else []
         room_rows: list[dict[str, Any]] = []
         for room in rooms:
             entry = channel_map.get(int(room.channel_id)) or {}
@@ -3780,10 +3793,11 @@ def create_app(
             voice_channels=[
                 channel
                 for channel in voice_channels(guild_id)
-                if str(channel.get("id")) not in {str(room["channel_id"]) for room in room_rows}
+                if str(channel.get("id")) not in {str(room.channel_id) for room in tracked_rooms}
             ],
             categories=category_channels(guild_id),
-            text_channels=text_channels(guild_id),
+            # 投稿先には、Bot が実際に投稿できる（権限を確認できた）テキストチャンネルだけを出す。
+            text_channels=[channel for channel in text_channels(guild_id) if channel.get("bot_can_send") is True],
             hub_name=str(hub.get("name")) if hub else None,
             category_name=str(category.get("name")) if category else None,
             panel_name=str(panel.get("name")) if panel else None,
@@ -3856,7 +3870,7 @@ def create_app(
         if panel_channel_id is None and hub_entry is not None:
             category_of_hub = hub_entry.get("category_id")
             fallback = any(
-                str(channel.get("category_id")) == str(category_of_hub) and channel.get("bot_can_send", True)
+                str(channel.get("category_id")) == str(category_of_hub) and channel.get("bot_can_send") is True
                 for channel in _snapshot_channels(guild_id)
                 if _is_text_entry(channel)
             )

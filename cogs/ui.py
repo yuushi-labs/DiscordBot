@@ -136,7 +136,12 @@ def bot_can_post(channel: Any, me: Any) -> bool:
         permissions = channel.permissions_for(me)
     except Exception:  # noqa: BLE001 - 権限を計算できないチャンネルは使わない
         return False
-    return bool(getattr(permissions, "send_messages", False) and getattr(permissions, "embed_links", False))
+    # 送信・埋め込みのビットが立っていても、`view_channel` を拒否されていれば投稿できない。
+    return bool(
+        getattr(permissions, "view_channel", False)
+        and getattr(permissions, "send_messages", False)
+        and getattr(permissions, "embed_links", False)
+    )
 
 
 def channel_has_view_deny(channel: Any) -> bool:

@@ -614,6 +614,8 @@ async def add_room(
                     control_message_id = excluded.control_message_id,
                     name = excluded.name,
                     user_limit = excluded.user_limit,
+                    locked = 0,
+                    hidden = 0,
                     saved_overwrites = excluded.saved_overwrites,
                     updated_at = excluded.updated_at
                 """,

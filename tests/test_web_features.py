@@ -56,6 +56,8 @@ def _channel(channel_id: int, name: str, *, private: bool = False, nsfw: bool = 
         "private": private,
         "nsfw": nsfw,
         "restricted": restricted,
+        # Bot が投稿できるか（投稿先の検証は、このキーが True のときだけ通す）。
+        "bot_can_send": True,
     }
 
 
