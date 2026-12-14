@@ -899,6 +899,7 @@ class Admin(commands.Cog):
         # `claimed` のまま放置しない）。
         status = warn_escalation.STATUS_FAILED
         reason_text = ""
+        finished = False
         try:
             # 確保の直後にもう一度読む（確保の前にドライランが有効化された場合に備える）。
             settings = await get_settings(self.bot.db, guild.id)
@@ -907,6 +908,7 @@ class Admin(commands.Cog):
                 # 選んだあとにドライランへ切り替わった。処置はせず、次の警告でやり直せる
                 # ように「失敗」（やり直し対象）として残す。
                 status = warn_escalation.STATUS_FAILED
+                finished = True
                 await self._finish_escalation(
                     guild.id,
                     member,
@@ -921,6 +923,7 @@ class Admin(commands.Cog):
             target, missing = await self._fresh_escalation_target(guild, member.id)
             if target is None:
                 status = warn_escalation.STATUS_SKIPPED
+                finished = True
                 await self._finish_escalation(guild.id, member, escalation, firing_id, status=status, reason=missing)
                 return f"自動処置は見送りました: {missing}（予定: {rule.label}）"
             problem = escalation_target_problem(guild, target, settings)
@@ -930,6 +933,7 @@ class Admin(commands.Cog):
                 # （次の警告でもう一度だけ試す）。
                 status = warn_escalation.STATUS_FAILED if bot_problem else warn_escalation.STATUS_SKIPPED
                 skip_reason = problem or bot_problem or ""
+                finished = True
                 await self._finish_escalation(
                     guild.id, member, escalation, firing_id, status=status, reason=skip_reason
                 )
@@ -943,6 +947,7 @@ class Admin(commands.Cog):
             failure = await self._run_escalation_action(guild, target, rule=rule, reason_text=reason_text)
             if failure:
                 status = warn_escalation.STATUS_FAILED
+                finished = True
                 await self._finish_escalation(guild.id, member, escalation, firing_id, status=status, reason=failure)
                 return f"自動処置に失敗しました: {failure}（予定: {rule.label}）"
             status = warn_escalation.STATUS_APPLIED
@@ -960,6 +965,7 @@ class Admin(commands.Cog):
                 else None,
             )
             note = "" if recorded else "（処置の履歴に記録できませんでした）"
+            finished = True
             await self._finish_escalation(
                 guild.id,
                 member,
@@ -978,20 +984,19 @@ class Admin(commands.Cog):
             return f"自動処置を実行しました: 警告 {escalation.warn_count} 回 → {rule.action_text}{note}"
         except Exception:
             logger.exception("警告の自動処置の途中で失敗しました guild=%s user=%s", guild.id, member.id)
-            await self._finish_escalation(
-                guild.id,
-                member,
-                escalation,
-                firing_id,
-                status=warn_escalation.STATUS_FAILED,
-                reason="実行中にエラーが発生しました（結果不明）。",
-            )
+            if not finished:
+                finished = True
+                await self._finish_escalation(
+                    guild.id,
+                    member,
+                    escalation,
+                    firing_id,
+                    status=warn_escalation.STATUS_FAILED,
+                    reason="実行中にエラーが発生しました（結果不明）。",
+                )
             return "自動処置の実行中にエラーが発生しました（結果は `/history` で確認してください）。"
         finally:
-            if status not in {
-                warn_escalation.STATUS_APPLIED,
-                warn_escalation.STATUS_SKIPPED,
-            }:
+            if not finished:
                 # 想定外の経路（キャンセル等）でも `claimed` を残さない。
                 await self._finish_escalation(
                     guild.id,
