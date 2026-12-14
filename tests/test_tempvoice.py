@@ -135,6 +135,17 @@ async def test_set_enabled_requires_a_row_and_delete_settings(db):
     assert (await tempvoice_service.set_enabled(db, 1, True)).enabled is True
     assert await tempvoice_service.delete_settings(db, 1) is True
     assert await tempvoice_service.has_settings(db, 1) is False
+    # 削除済みの設定は、ON に戻せない（未設定として扱う）。
+    assert await tempvoice_service.set_enabled(db, 1, True) is None
+    assert (await tempvoice_service.get_settings(db, 1)).configured is False
+
+
+async def test_channel_ids_outside_the_sqlite_range_are_rejected(db):
+    """SQLite の整数を超える ID は、保存のバインドで落ちる前に拒否する。"""
+    with pytest.raises(ValueError) as error:
+        await tempvoice_service.save_settings(db, 1, hub_channel_id=2**63)
+    assert "ハブ VC" in str(error.value)
+    assert await tempvoice_service.save_settings(db, 1, hub_channel_id=2**63 - 1) is not None
 
 
 def test_render_room_name_replaces_placeholders_and_drops_mentions():
@@ -473,6 +484,15 @@ class DenySetPermissionsVoiceChannel(FakeVoiceChannel):
         await super().set_permissions(target, overwrite=overwrite, reason=reason)
 
 
+class OwnerHiddenTextChannel(FakeTextChannel):
+    """部屋主からは見えない（スタッフ専用の）投稿先。"""
+
+    def permissions_for(self, obj) -> discord.Permissions:  # type: ignore[override]
+        if getattr(obj, "id", None) == OWNER_ID:
+            return discord.Permissions(view_channel=False)
+        return super().permissions_for(obj)
+
+
 class SlowDeleteVoiceChannel(FakeVoiceChannel):
     """削除 API を待っている間に、別のイベントが走る状況を作れる部屋。"""
 
@@ -772,11 +792,16 @@ async def test_hub_join_keeps_the_record_when_the_existing_room_cannot_be_checke
 async def test_hub_join_replaces_a_stale_record(bot):
     guild = build_guild()
     await enable(bot)
-    member = guild.add_member(FakeMember(guild, member_id=OWNER_ID))
+    member = place_in_hub(guild, guild.add_member(FakeMember(guild, member_id=OWNER_ID)))
     await tempvoice_service.add_room(bot.db, GUILD, 4444, OWNER_ID)  # チャンネルが無い記録
     await temp_voice_cog(bot).handle_hub_join(member)
+
     assert len(guild.created) == 1
+    channel = guild.created[0]["channel"]
+    assert member.moved == [channel]  # 新しい部屋へ移動する
     assert await tempvoice_service.get_room(bot.db, 4444) is None
+    room = await tempvoice_service.get_room_by_owner(bot.db, GUILD, OWNER_ID)
+    assert room is not None and room.channel_id == channel.id
 
 
 async def test_hub_join_refuses_when_the_guild_limit_is_reached(bot):
@@ -1188,6 +1213,37 @@ async def test_a_failed_move_removes_the_new_room(bot):
     assert guild.created[0]["channel"].delete_calls == 1
     assert await tempvoice_service.get_room_by_owner(bot.db, GUILD, OWNER_ID) is None
     assert member.dms and "入り直して" in member.dms[0]["embed"].description
+    # 投稿済みのパネルも残さない（残すと、消えた部屋の操作ボタンが浮く）。
+    panel = guild.get_channel(PANEL_ID)
+    assert panel.messages and all(message.deleted for message in panel.messages.values())
+
+
+async def test_the_startup_cleanup_runs_only_once_across_reconnects(bot):
+    """再接続の `on_ready` で、起動後に空になった部屋（delete_when_empty=False）を消さない。"""
+    guild = build_guild()
+    await enable(bot, delete_when_empty=False)
+    cog = temp_voice_cog(bot)
+    calls = {"n": 0}
+    real_sync = cog.sync_orphans
+
+    async def counting_sync(guilds=None):
+        calls["n"] += 1
+        return await real_sync([guild])
+
+    cog.sync_orphans = counting_sync  # type: ignore[method-assign]
+
+    await cog.on_ready()
+    await asyncio.wait_for(cog._startup_task, 5)
+    # 起動後に作られて空になった部屋（`delete_when_empty=False` なので残す）。
+    owner = guild.add_member(FakeMember(guild, member_id=OWNER_ID))
+    room = await make_room(bot, guild, owner)
+    guild.get_channel(room.channel_id)._test_members.clear()
+
+    await cog.on_ready()  # 再接続
+    await asyncio.sleep(0)
+
+    assert calls["n"] == 1
+    assert await tempvoice_service.get_room(bot.db, room.channel_id) is not None
 
 
 async def test_a_failed_move_keeps_the_record_when_the_room_cannot_be_deleted(bot):
@@ -1257,6 +1313,25 @@ async def test_a_database_error_after_the_row_is_written_does_not_delete_the_roo
     assert channel.delete_calls == 0  # 記録があるので部屋は消さない
     room = await tempvoice_service.get_room(bot.db, channel.id)
     assert room is not None and room.owner_id == OWNER_ID
+
+
+async def test_the_panel_moves_to_a_channel_the_owner_can_see(bot):
+    """投稿先がスタッフ専用でも、部屋主が見られるチャンネルにパネルを置く。"""
+    guild = build_guild()
+    guild.channels = [channel for channel in guild.channels if int(channel.id) != PANEL_ID]
+    guild.add_channel(OwnerHiddenTextChannel(PANEL_ID, "スタッフ専用", guild))
+    fallback = FakeTextChannel(556, "みんなの部屋", guild)
+    guild.add_channel(fallback)
+    guild.get_channel(CATEGORY_ID)._test_channels.append(fallback)
+    await enable(bot)
+    member = place_in_hub(guild, guild.add_member(FakeMember(guild, member_id=OWNER_ID)))
+
+    await temp_voice_cog(bot).handle_hub_join(member)
+
+    room = await tempvoice_service.get_room_by_owner(bot.db, GUILD, OWNER_ID)
+    assert room is not None and room.control_channel_id == 556
+    assert fallback.sent_messages  # 部屋主が見られるチャンネルに投稿した
+    assert guild.get_channel(PANEL_ID).sent_messages == []
 
 
 async def test_the_panel_falls_back_to_the_category_text_channel_when_posting_fails(bot):
@@ -1542,6 +1617,62 @@ async def test_a_failed_restore_of_the_previous_owner_is_not_treated_as_success(
     assert (await tempvoice_service.get_room(bot.db, channel.id)).owner_id == MEMBER_ID
 
 
+async def test_a_setup_that_cannot_save_removes_the_hub_it_created(bot):
+    """設定を保存できなかったら、この呼び出しで作ったハブ VC だけを片付ける。"""
+    guild = build_guild()
+    cog = temp_voice_cog(bot)
+    created = await guild.create_voice_channel("➕ 部屋を作る", category=guild.get_channel(CATEGORY_ID))
+
+    await cog.remove_unsaved_hub(guild, created)
+    assert created.delete_calls == 1
+
+    # 保存済みのハブ、もともとあった VC（None）は消さない。
+    saved = await guild.create_voice_channel("➕ 保存済み", category=guild.get_channel(CATEGORY_ID))
+    await tempvoice_service.save_settings(bot.db, GUILD, hub_channel_id=saved.id, enabled=True)
+    await cog.remove_unsaved_hub(guild, saved)
+    assert saved.delete_calls == 0
+    existing = guild.get_channel(HUB_ID)
+    await cog.remove_unsaved_hub(guild, None)
+    assert existing.delete_calls == 0
+
+
+async def test_a_pending_restore_is_retried_when_the_room_is_toggled(bot):
+    """前の部屋主の許可を戻せなかったら控えに残し、次の権限操作で戻す。"""
+    guild = build_guild()
+    await enable(bot)
+    owner = guild.add_member(FakeMember(guild, member_id=OWNER_ID))
+    member = guild.add_member(FakeMember(guild, member_id=MEMBER_ID))
+    channel = DenySetPermissionsVoiceChannel(VOICE_ID, "部屋", guild, guild.get_channel(CATEGORY_ID))
+    guild.add_channel(channel)
+    channel._test_members[:] = [member]
+    await tempvoice_service.add_room(bot.db, GUILD, channel.id, owner.id)
+    panel = guild.get_channel(PANEL_ID)
+    message = await panel.send(embed=SimpleNamespace(), view=None)
+    room = await tempvoice_service.update_room(
+        bot.db,
+        channel.id,
+        locked=True,
+        control_channel_id=PANEL_ID,
+        control_message_id=message.id,
+        saved_overwrites={"everyone": {"connect": True}, "owner": {"view_channel": True}, "owner_id": owner.id},
+    )
+    channel.denied_target_id = owner.id  # 前の部屋主の許可だけ戻せない
+    cog = temp_voice_cog(bot)
+
+    await cog.handle_panel_action(panel_interaction(bot, guild, member, room), "claim")
+
+    updated = await tempvoice_service.get_room(bot.db, channel.id)
+    assert updated.owner_id == MEMBER_ID
+    assert updated.saved_overwrites.get("pending_restore")  # 未処理の控えを残す
+
+    channel.denied_target_id = None  # 今度は戻せる（ロック解除の権限操作で再試行する）
+    await cog.handle_panel_action(panel_interaction(bot, guild, member, updated), "lock")
+
+    cleared = await tempvoice_service.get_room(bot.db, channel.id)
+    assert "pending_restore" not in (cleared.saved_overwrites or {})
+    assert channel.overwrites_for(owner) != discord.PermissionOverwrite()  # 元の値へ戻した
+
+
 async def test_a_manager_can_operate_the_panel(bot):
     guild = build_guild()
     await enable(bot)
@@ -1584,6 +1715,28 @@ async def test_the_rename_modal_sanitizes_the_name(bot):
     await temp_voice_cog(bot).handle_rename_submit(interaction, "@everyone ようこそ\n部屋")
     assert channel.edits[-1]["name"] == "everyone ようこそ 部屋"
     assert (await tempvoice_service.get_room(bot.db, room.channel_id)).name == "everyone ようこそ 部屋"
+
+
+async def test_the_modal_submit_from_the_old_owner_after_a_transfer_is_refused(bot):
+    """提出を待つ間に譲渡が終わっていたら、前の部屋主の変更は通さない（部屋ロックの中で確かめる）。"""
+    guild = build_guild()
+    await enable(bot)
+    owner = guild.add_member(FakeMember(guild, member_id=OWNER_ID))
+    member = guild.add_member(FakeMember(guild, member_id=MEMBER_ID))
+    room = await make_room(bot, guild, owner)
+    channel = guild.get_channel(room.channel_id)
+    channel._test_members[:] = [owner, member]
+    cog = temp_voice_cog(bot)
+    await cog.handle_panel_action(
+        panel_interaction(bot, guild, owner, room, data={"values": [str(MEMBER_ID)]}), "transfer"
+    )
+
+    submit = panel_interaction(bot, guild, owner, room)
+    await cog.handle_rename_submit(submit, "前の部屋主がつけた名前")
+
+    assert channel.edits == []
+    assert "操作できません" in replies(submit)[0]["embed"].title
+    assert (await tempvoice_service.get_room(bot.db, room.channel_id)).name != "前の部屋主がつけた名前"
 
 
 async def test_the_modal_submit_is_handled_through_on_interaction(bot):
@@ -1723,6 +1876,93 @@ async def test_delete_removes_the_rooms_and_the_settings(bot):
     assert await tempvoice_service.has_settings(bot.db, GUILD) is False
     assert "削除しました" in replies(interaction)[0]["embed"].title
     assert await view_state.get(bot.db, message.id) is None  # 1 回だけ
+
+
+async def test_delete_keeps_the_record_when_a_room_cannot_be_deleted(bot):
+    """消せなかった部屋の記録は残す（再試行できるように。キャッシュに無いだけで消さない）。"""
+    guild = build_guild()
+    settings = await enable(bot)
+    owner = guild.add_member(FakeMember(guild, member_id=OWNER_ID))
+    channel = UndeletableVoiceChannel(VOICE_ID, "消せない部屋", guild, guild.get_channel(CATEGORY_ID))
+    guild.add_channel(channel)
+    await tempvoice_service.add_room(bot.db, GUILD, channel.id, owner.id, control_channel_id=PANEL_ID)
+    manager = guild.add_member(FakeMember(guild, member_id=703, admin=True))
+    message = await save_confirmation(bot, manager.id, version=settings.version)
+    interaction = make_interaction(bot, guild, manager, message=message)
+
+    await temp_voice_cog(bot).handle_delete_confirmation(interaction, confirm=True)
+
+    assert channel.delete_calls == 1
+    assert "一部の部屋を削除できませんでした" in replies(interaction)[0]["embed"].title
+    assert await tempvoice_service.get_room(bot.db, channel.id) is not None
+
+
+async def test_delete_keeps_the_record_when_the_channel_cannot_be_fetched(bot):
+    """キャッシュに無くても、取得できないだけなら実在するかもしれないので記録を残す。"""
+    guild = build_guild()
+    settings = await enable(bot)
+    owner = guild.add_member(FakeMember(guild, member_id=OWNER_ID))
+    room = await make_room(bot, guild, owner)
+    guild.forget_channel(guild.get_channel(room.channel_id))
+    guild.fetch_error = discord.Forbidden(SimpleNamespace(status=403, reason="Forbidden"), "no permission")
+    manager = guild.add_member(FakeMember(guild, member_id=703, admin=True))
+    message = await save_confirmation(bot, manager.id, version=settings.version)
+    interaction = make_interaction(bot, guild, manager, message=message)
+
+    await temp_voice_cog(bot).handle_delete_confirmation(interaction, confirm=True)
+
+    assert await tempvoice_service.get_room(bot.db, room.channel_id) is not None
+
+
+async def test_delete_twice_at_once_deletes_only_once(bot):
+    """同じ確認を続けて押されても、削除は 1 回だけ進む（状態の取得で 1 人だけ勝つ）。"""
+    guild = build_guild()
+    settings = await enable(bot)
+    owner = guild.add_member(FakeMember(guild, member_id=OWNER_ID))
+    await make_room(bot, guild, owner)
+    manager = guild.add_member(FakeMember(guild, member_id=703, admin=True))
+    message = await save_confirmation(bot, manager.id, version=settings.version)
+    cog = temp_voice_cog(bot)
+    first = make_interaction(bot, guild, manager, message=message)
+    second = make_interaction(bot, guild, manager, message=message)
+
+    await asyncio.gather(
+        cog.handle_delete_confirmation(first, confirm=True),
+        cog.handle_delete_confirmation(second, confirm=True),
+    )
+
+    titles = [replies(item)[0]["embed"].title for item in (first, second) if replies(item)]
+    assert any("削除しました" in title for title in titles)
+    assert any("使えません" in title for title in titles)
+    assert await tempvoice_service.has_settings(bot.db, GUILD) is False
+
+
+async def test_settings_saved_during_the_deletion_are_kept(bot):
+    """削除の途中で保存された設定は消さない（部屋だけ片付ける）。"""
+    guild = build_guild()
+    settings = await enable(bot)
+    owner = guild.add_member(FakeMember(guild, member_id=OWNER_ID))
+    room = await make_room(bot, guild, owner)
+    manager = guild.add_member(FakeMember(guild, member_id=703, admin=True))
+    message = await save_confirmation(bot, manager.id, version=settings.version)
+    interaction = make_interaction(bot, guild, manager, message=message)
+    cog = temp_voice_cog(bot)
+    real_lookup = cog.lookup_voice_channel
+    calls = {"n": 0}
+
+    async def changing_lookup(guild_arg, channel_id):
+        calls["n"] += 1
+        if calls["n"] == 1:  # 削除の途中で、別の管理者が設定を保存した
+            await enable(bot, max_rooms=5)
+        return await real_lookup(guild_arg, channel_id)
+
+    cog.lookup_voice_channel = changing_lookup  # type: ignore[method-assign]
+
+    await cog.handle_delete_confirmation(interaction, confirm=True)
+
+    assert guild.get_channel(room.channel_id) is None  # 部屋は片付ける
+    assert await tempvoice_service.has_settings(bot.db, GUILD) is True  # 設定は残す
+    assert "設定は残しました" in replies(interaction)[0]["embed"].title
 
 
 async def test_delete_is_refused_for_members_without_manage_channels(bot):
@@ -1973,6 +2213,15 @@ async def _seed_room(path) -> None:
         await database.close()
 
 
+async def _seed_room_for(path, guild_id: int, name: str) -> None:
+    database = Database(path)
+    await database.connect()
+    try:
+        await tempvoice_service.add_room(database, guild_id, VOICE_ID, OWNER_ID, name=name)
+    finally:
+        await database.close()
+
+
 def test_tempvoice_page_renders_settings_and_active_rooms(seeded, snapshot):  # noqa: F811
     with TestClient(_app(seeded)) as client:
         login(client)
@@ -1999,6 +2248,16 @@ def test_tempvoice_page_renders_without_the_bot(seeded):  # noqa: F811
         page = client.get(f"/guilds/{GUILD}/tempvoice")
         assert page.status_code == 200
         assert "Bot がこのサーバーに参加していない" in page.text
+
+
+def test_tempvoice_page_keeps_a_saved_channel_that_is_not_in_the_list(seeded, snapshot):  # noqa: F811
+    """一覧にない保存済みのカテゴリが、別の候補に勝手に切り替わらない（送信で消えない）。"""
+    version = asyncio.run(_seed_settings(seeded, hub_channel_id=HUB_ID, category_id=9999, enabled=True)).version
+    assert version is not None
+    with TestClient(_app(seeded)) as client:
+        login(client)
+        page = client.get(f"/guilds/{GUILD}/tempvoice").text
+        assert 'value="9999" selected' in page
 
 
 def test_tempvoice_page_requires_permission(seeded, snapshot):  # noqa: F811
@@ -2163,6 +2422,43 @@ def test_tempvoice_page_does_not_offer_a_temporary_room_as_the_hub(seeded, snaps
         login(client)
         page = client.get(f"/guilds/{GUILD}/tempvoice").text
         assert f'<option value="{VOICE_ID}"' not in page
+
+
+def test_tempvoice_page_hides_the_room_list_from_managers_without_channel_permission(seeded, snapshot):  # noqa: F811
+    """「サーバーを管理」だけの人は、部屋の一覧（部屋名・部屋主）を見られない。"""
+    asyncio.run(_seed_room_for(seeded, MANAGE_GUILD_ONLY, "秘密の部屋"))
+    with TestClient(_app(seeded)) as client:
+        login(client)
+        page = client.get(f"/guilds/{MANAGE_GUILD_ONLY}/tempvoice").text
+        assert "秘密の部屋" not in page
+
+
+def test_tempvoice_save_rechecks_an_unchanged_panel_destination_when_enabling(seeded, snapshot):  # noqa: F811
+    """ON で保存するときは、未変更の投稿先も実在を確かめる（画面を開いたあとに消えた場合）。"""
+    version = asyncio.run(
+        _seed_settings(seeded, hub_channel_id=HUB_ID, category_id=CATEGORY_ID, panel_channel_id=PANEL_ID)
+    ).version
+    bot_bridge.set_snapshot(
+        {
+            **SNAPSHOT,
+            "guilds": [
+                {
+                    **SNAPSHOT["guilds"][0],
+                    "channels": [c for c in SNAPSHOT["guilds"][0]["channels"] if c["id"] != PANEL_ID],
+                },
+                SNAPSHOT["guilds"][1],
+            ],
+        }
+    )
+    with TestClient(_app(seeded)) as client:
+        me = login(client)
+        response = client.post(
+            f"/guilds/{GUILD}/tempvoice",
+            data=_form(me["csrf"], hub_channel_id=str(HUB_ID), panel_channel_id=str(PANEL_ID), version=version),
+            follow_redirects=False,
+        )
+        assert "投稿先" in _redirect_error(response)
+    assert asyncio.run(_settings(seeded)).enabled is False  # 保存しない
 
 
 def test_tempvoice_save_requires_a_usable_panel_destination(seeded, snapshot):  # noqa: F811

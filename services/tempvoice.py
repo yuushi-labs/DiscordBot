@@ -11,8 +11,9 @@
 
 - `temp_voice_channels` は `(guild_id, owner_id)` に一意索引を持ち、1 人 1 部屋を DB でも守る
   （Cog 側のロックをすり抜けても、2 つ目の部屋は登録できない）。
-- 部屋の削除は `remove_room()` の「消せた／消せない」を合図にする（行を消せた 1 回だけが
-  チャンネルを消す。二重削除しない）。
+- 部屋を消すときは、**Discord での削除が成功した（または NotFound だった）ことを確かめてから**
+  `remove_room()` で行を消す（消せなかったときに記録だけ失うと、起動時の掃除でも見つけられない
+  孤児になるため）。
 - 部屋主の譲渡は `claim_owner()` の条件付き UPDATE で行う（同時に押しても 1 人だけが勝つ）。
 """
 
@@ -26,7 +27,7 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Any
 
-from services import dashboard
+from services import dashboard, tuning
 from services.database import Database
 
 # 部屋名のテンプレートで使える差し込み（`{user}` は表示名、`{username}` はユーザー名）。
@@ -231,7 +232,7 @@ def clean_channel_id(value: Any, *, field_name: str) -> int | None:
     if value is None or value == "" or (isinstance(value, int) and not isinstance(value, bool) and value == 0):
         return None
     try:
-        return _decimal_int(value, field_name=f"{field_name}のチャンネル ID", minimum=1, maximum=(1 << 64) - 1)
+        return _decimal_int(value, field_name=f"{field_name}のチャンネル ID", minimum=1, maximum=tuning.MAX_SNOWFLAKE)
     except ValueError:
         raise ValueError(f"{field_name}のチャンネルを選んでください。") from None
 
@@ -512,11 +513,12 @@ async def set_enabled(
     updated_by: int | None = None,
     audit: dict[str, object] | None = None,
 ) -> TempVoiceSettings | None:
-    """ON/OFF だけを切り替える（設定が無ければ `None`）。"""
+    """ON/OFF だけを切り替える（設定が無い・削除済みなら `None`）。"""
     guild_id = int(guild_id)
     async with db.transaction() as conn:
         cursor = await conn.execute(
-            "UPDATE tempvoice_settings SET enabled = ?, updated_at = ?, updated_by = ? WHERE guild_id = ?",
+            "UPDATE tempvoice_settings SET enabled = ?, updated_at = ?, updated_by = ? "
+            "WHERE guild_id = ? AND deleted_at IS NULL AND hub_channel_id IS NOT NULL",
             (1 if enabled else 0, _iso(_now()), _safe_int(updated_by), guild_id),
         )
         changed = bool(cursor.rowcount)

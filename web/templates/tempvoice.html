@@ -64,8 +64,12 @@
       <label class="field">
         <span>部屋を作るカテゴリ（任意）</span>
         {% if categories %}
+        {% set known_categories = categories|map(attribute='id')|map('string')|list %}
         <select name="category_id">
           <option value="">ハブ VC と同じカテゴリ</option>
+          {% if settings.category_id and settings.category_id|string not in known_categories %}
+          <option value="{{ settings.category_id }}" selected>ID {{ settings.category_id }}（いまは一覧にないカテゴリ）</option>
+          {% endif %}
           {% for category in categories %}
           <option value="{{ category.id }}" {{ 'selected' if settings.category_id|string == category.id|string }}>{{ category.name }}</option>
           {% endfor %}
@@ -78,8 +82,12 @@
       <label class="field">
         <span>コントロールパネルの投稿先（任意）</span>
         {% if text_channels %}
+        {% set known_channels = text_channels|map(attribute='id')|map('string')|list %}
         <select name="panel_channel_id">
           <option value="">ハブ VC のカテゴリ内のテキストチャンネル</option>
+          {% if settings.panel_channel_id and settings.panel_channel_id|string not in known_channels %}
+          <option value="{{ settings.panel_channel_id }}" selected>ID {{ settings.panel_channel_id }}（いまは一覧にないチャンネル）</option>
+          {% endif %}
           {% for channel in text_channels %}
           <option value="{{ channel.id }}" {{ 'selected' if settings.panel_channel_id|string == channel.id|string }}>#{{ channel.name }}</option>
           {% endfor %}
@@ -132,7 +140,8 @@
     </p>
     {% endif %}
     <p class="alert alert-warn small">
-      Bot に「チャンネルを管理」「メンバーを移動」の権限と、ハブ VC より上のロールが必要です。
+      Bot に「チャンネルを管理」（部屋の作成・削除）と「メンバーを移動」（部屋への移動）の権限が必要です。
+      ロック・非表示を使うには、さらに「ロールの管理」が必要です。
       権限が足りないと部屋を作れず、入室した人へ DM で案内します。
     </p>
   </section>

@@ -622,12 +622,12 @@
 | --- | --- |
 | `await get_settings(db, guild_id)` / `has_settings` | 設定取得（未保存は `enabled=False` の既定値。書き込まない・`db.read()`） |
 | `await save_settings(db, guild_id, *, hub_channel_id, category_id=None, panel_channel_id=None, name_template=None, default_user_limit=0, max_rooms=20, delete_when_empty=True, cleanup_on_startup=True, enabled=False, updated_by=None, expect_updated_at=None, audit=None)` | 設定を保存（ハブ VC は必須。自動で作った部屋はハブにできない）。テンプレート・人数制限（0〜99）・同時部屋数（1〜100）・チャンネル ID を検証し、`expect_updated_at` で同時編集を `ValueError` にする。`audit` を渡すと同じトランザクションで `dashboard_audit_logs` に記録 |
-| `await set_enabled(db, guild_id, enabled, *, updated_by=None, audit=None)` | ON/OFF だけを切り替え（設定が無ければ `None`） |
+| `await set_enabled(db, guild_id, enabled, *, updated_by=None, audit=None)` | ON/OFF だけを切り替え（未設定・削除済みの設定は `None`） |
 | `await delete_settings(db, guild_id, *, audit=None)` | 設定を削除（行は消さず `deleted_at` を残し、世代を削除した日時に進める＝削除前に開いた画面からの書き戻しを防ぐ）。Cog は先に Discord で部屋を消し、**消せた部屋の記録だけ**を消してから設定を消す（消せなかった部屋の記録は残して再試行できるようにする） |
 | `await add_room(db, guild_id, channel_id, owner_id, *, hub_channel_id=None, control_channel_id=None, control_message_id=None, name="", user_limit=0)` | 作った部屋を記録。**1 人 1 部屋**（すでに持っていれば `ValueError`。`(guild_id, owner_id)` の一意索引でも守る） |
 | `await get_room` / `get_room_by_owner` / `get_room_by_panel` / `list_rooms` / `list_all_rooms` | 部屋の照会（パネルのメッセージ ID → 部屋は、`custom_id` に動的な値を入れないための入口） |
 | `await count_rooms` / `count_owned` | ギルド全体・本人の部屋数（上限判定用） |
-| `await remove_room(db, channel_id)` | 記録を消す。**消せた 1 回だけ `True`**（チャンネル削除の合図・二重削除の防止） |
+| `await remove_room(db, channel_id)` | 記録を消す（Discord の削除が成功または NotFound を確認したあとに呼ぶ。二重削除の防止のため、消せた 1 回だけ `True`） |
 | `await update_room(db, channel_id, *, name=None, user_limit=None, locked=None, hidden=None, saved_overwrites=None, control_channel_id=None, control_message_id=None)` | 状態の部分更新（`None` の項目は変えない。`saved_overwrites` はロック前の権限の控え） |
 | `await claim_owner(db, channel_id, new_owner_id, *, expected_owner_id)` | 部屋主を譲る。譲る前に相手が同じギルドで別の部屋を持っていないか確かめ、条件付き UPDATE で `expected_owner_id` が一致したときだけ成功（同時押しで 1 人だけ勝つ）。相手がすでに別の部屋の部屋主なら `ValueError`（レースに負けた `False` と区別。一意索引は最終防御） |
 | `await clear_guild_rooms(db, guild_id)` | ギルドの部屋の記録をすべて消し、消した部屋を返す（設定の削除に使う） |
@@ -636,7 +636,7 @@
 | `owner_after_leave` / `owner_candidates(owner_id, members, *, owner_still_present)` | 部屋主が退出したときの次の部屋主を、部屋に早く入った順に返す純粋関数（時刻が分からない人は後ろ。呼び出し側は別の部屋を持つ人を飛ばす） |
 | `validate_user_limit` / `validate_max_rooms` / `clean_channel_id` | 入力検証（`10.5` や `1_0` を別の数として保存しない） |
 
-- 同時入室・二重生成・空室の削除を安全にする仕組みはこの層と Cog の両方に置く。Cog は `(ギルド, ユーザー)` 単位のロックで連続入室を直列化し、DB は一意索引で 1 人 1 部屋を守る。空室の削除は Cog がチャンネル単位のロックで直前に人数を取り直し、`remove_room()` が `True` を返した 1 回だけチャンネルを消す。
+- 同時入室・二重生成・空室の削除を安全にする仕組みはこの層と Cog の両方に置く。Cog は `(ギルド, ユーザー)` 単位のロックで連続入室を直列化し、DB は一意索引で 1 人 1 部屋を守る。空室の削除は Cog がチャンネル単位のロックで直前に人数を取り直し、**Discord の削除が成功（または NotFound）してから** `remove_room()` で行を消す（消せなかったときは行を残して次の掃除で再試行する）。
 - 部屋の作成・削除・譲渡・パネル操作は `services/logging.py` の詳細監査ログ（`tempvoice_create` / `tempvoice_delete` / `tempvoice_transfer` / `tempvoice_update` / `tempvoice_kick` / `tempvoice_denied`）に残す（Cog 側）。
 
 ## services/welcome.py — ウェルカム設定

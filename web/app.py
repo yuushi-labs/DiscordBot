@@ -3716,7 +3716,10 @@ def create_app(
         hub = channel_map.get(int(current.hub_channel_id)) if current.hub_channel_id else None
         category = channel_map.get(int(current.category_id)) if current.category_id else None
         panel = channel_map.get(int(current.panel_channel_id)) if current.panel_channel_id else None
-        rooms = await tempvoice_service.list_rooms(database, guild_id)
+        # 部屋の一覧（部屋名・部屋主・人数・非表示かどうか）は「チャンネルを管理」を持つ人だけに
+        # 見せる（Discord の `/tempvoice status` と同じ。非表示の部屋のプライバシーを守る）。
+        show_rooms = role_validation.can_manage_channels(guild, dev=session.dev)
+        rooms = await tempvoice_service.list_rooms(database, guild_id) if show_rooms else []
         room_rows: list[dict[str, Any]] = []
         for room in rooms:
             entry = channel_map.get(int(room.channel_id)) or {}
@@ -3827,11 +3830,14 @@ def create_app(
                 return RedirectResponse(f"{back}?error={quote(str(error))}", status_code=302)
         if category_id is not None or panel_channel_id is not None:
             # 保存済みのハブを消したあとでも「OFF にする」だけで保存できるように、
-            # カテゴリ・投稿先を変えるときだけ実在を確かめる。
+            # カテゴリ・投稿先を変えるときだけ実在を確かめる。ただし ON にするときは、
+            # 画面を開いたあとに消えた ID でも入室時に失敗しないよう、未変更でも確かめる。
             try:
-                if category_id is not None and str(current.category_id or "") != str(category_id):
+                if category_id is not None and (want_enabled or str(current.category_id or "") != str(category_id)):
                     require_category_channel(guild_id, category_id, label="部屋のカテゴリ")
-                if panel_channel_id is not None and str(current.panel_channel_id or "") != str(panel_channel_id):
+                if panel_channel_id is not None and (
+                    want_enabled or str(current.panel_channel_id or "") != str(panel_channel_id)
+                ):
                     require_text_channel(guild_id, panel_channel_id, label="コントロールパネルの投稿先")
             except ValueError as error:
                 return RedirectResponse(f"{back}?error={quote(str(error))}", status_code=302)

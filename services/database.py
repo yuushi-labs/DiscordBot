@@ -777,9 +777,7 @@ CREATE TABLE IF NOT EXISTS verify_settings (
     description        TEXT    NOT NULL DEFAULT '',
     created_at         TEXT    NOT NULL,
     updated_at         TEXT    NOT NULL,
-    updated_by         INTEGER,
-    -- 削除した日時（行は残す。削除前に開いた画面の世代照合を無効にするため）。
-    deleted_at         TEXT
+    updated_by         INTEGER
 );
 
 CREATE TABLE IF NOT EXISTS verify_challenges (
@@ -807,7 +805,8 @@ CREATE INDEX IF NOT EXISTS idx_verify_challenges_expires
 #   `@everyone` と部屋主の権限の値を `saved_overwrites` に残し、解除したら元へ戻す）。パネルのメッセージ ID から部屋を
 #   引けるようにし（`custom_id` に動的な値を埋めない）、再起動後もボタンが動くようにする。
 # - `(guild_id, owner_id)` の一意索引で 1 人 1 部屋を DB でも守る（Cog のロックをすり抜けても
-#   2 つ目の部屋を登録できない）。部屋の削除は行を消せた 1 回だけがチャンネルを消す。
+#   2 つ目の部屋を登録できない）。部屋を消すときは、Discord の削除が成功（または NotFound）を
+#   確かめてから行を消す（消せなかったときは行を残して再試行できる）。
 SCHEMA_V24 = """
 CREATE TABLE IF NOT EXISTS tempvoice_settings (
     guild_id           INTEGER PRIMARY KEY,
