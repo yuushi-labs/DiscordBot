@@ -669,6 +669,59 @@ async def test_deliver_skips_when_disabled_right_before_the_send(bot, db: Databa
     assert stored.last_error == ""
 
 
+async def test_deliver_completes_a_send_already_started_when_turned_off(bot, db: Database, monkeypatch) -> None:
+    """送信を始めた後に OFF にされても、その 1 件は送り切る（取り消せない。SPEC 9.21）。
+
+    直前のテストは「確認と `channel.send()` の間」に OFF にされた場合（送らない）だが、
+    `channel.send()` に入った後は取り消す手段がない。ここでは送信そのもの
+    （`channel.send` のゲート）の中で OFF にして、**送信開始後**の変更では 1 件が
+    送り切られることを決定的に確かめる。
+    """
+    cog: Announce = bot.get_cog("Announce")
+    item = await announce_service.create(
+        db, guild_id=GUILD, name="name", channel_id=CHANNEL, when="毎日 09:00", content="本文", enabled=True
+    )
+    channel = _fake_channel()
+    monkeypatch.setattr(bot, "get_channel", lambda _channel_id: channel)
+    state: dict[str, object] = {}
+
+    async def send_then_turn_off(*_args, **_kwargs) -> MagicMock:
+        # 最終の `get()` はもう通っている（送信は始まっている）。ここでの OFF は
+        # 送信を取り消せない。
+        after, _changes = await announce_service.update(db, GUILD, item.id, enabled=False)
+        state["enabled"] = after.enabled
+        state["revision"] = after.revision
+        return MagicMock(spec=discord.Message)
+
+    channel.send = AsyncMock(side_effect=send_then_turn_off)
+
+    assert await cog.deliver(item) is True, "送信を始めた後の OFF で、その 1 件を失敗にしない"
+    channel.send.assert_awaited_once()
+    assert state == {"enabled": False, "revision": 2}, "送信中に OFF が入った（前提の確認）"
+    assert channel.send.await_args.kwargs["embed"].description == "本文"
+
+    stored = await announce_service.get(db, GUILD, item.id)
+    assert stored is not None
+    assert stored.enabled is False
+    assert stored.last_slot is not None, "送り切った回は確保済み（二重投稿しない）"
+    # 送信の記録は「実際に送った内容の世代」に付ける。送信中に設定が変わったので、
+    # 新しい設定の行は送信済みにしない（世代が違う古い送信の結果を書き込まない）。
+    assert stored.sent_count == 0 and stored.last_sent_slot is None
+    assert stored.next_run_at is None
+
+    # ON に戻しても、送り切った回を送り直さない（確保した回は消費済み）。
+    await announce_service.update(db, GUILD, item.id, enabled=True)
+    reenabled = await announce_service.get(db, GUILD, item.id)
+    assert reenabled is not None and reenabled.last_slot == stored.last_slot
+    assert (
+        await announce_service.claim_slot(
+            db, item.id, slot=stored.last_slot, next_at=stored.last_slot, expected_revision=reenabled.revision
+        )
+        is False
+    ), "送り切った回は、もう一度確保できない"
+    channel.send.assert_awaited_once()
+
+
 async def test_weekly_schedule_accepts_partially_spaced_forms() -> None:
     """`weekly mon09:00` / `毎週 月曜09:00` のように区切りが一部だけでも受ける。"""
     for text in ("weekly mon09:00", "毎週 月曜09:00", "weeklymon09:00", "毎週月曜09:00", "weekly mon 09:00"):
