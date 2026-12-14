@@ -120,7 +120,7 @@
 | `verify_settings` | `services/verify.py` | ギルドごとの認証パネル設定（ON/OFF・方式・投稿先 `channel_id`・実際のパネル位置 `message_id` / `posted_channel_id`・認証済みロール・未認証ロール・タイトル/説明・最終変更者。1 サーバー 1 パネル） |
 | `verify_challenges` | `services/verify.py` | 出題中の計算問題（ギルド＋ユーザーが主キー。問題文・正解・試行回数・出題時の設定の世代 `settings_version`・作成/期限時刻） |
 | `tempvoice_settings` | `services/tempvoice.py` | ギルドごとの自動ボイスチャンネルの設定（ON/OFF・ハブ VC・作成先カテゴリ・コントロールパネルの投稿先・部屋名テンプレート・既定の人数制限・同時部屋数の上限・空室の自動削除・起動時の孤児掃除・最終変更者） |
-| `temp_voice_channels` | `services/tempvoice.py` | いま生きている自動ボイスチャンネル（チャンネル ID キー・部屋主・ハブ VC・パネルのチャンネル/メッセージ ID・部屋名・人数制限・ロック/非表示。`(guild_id, owner_id)` に一意索引） |
+| `temp_voice_channels` | `services/tempvoice.py` | いま生きている自動ボイスチャンネル（チャンネル ID キー・部屋主・ハブ VC・パネルのチャンネル/メッセージ ID・部屋名・人数制限・ロック/非表示・ロック前に控えた権限 `saved_overwrites`。`(guild_id, owner_id)` に一意索引） |
 | `ticket_panels` | `services/tickets.py` | チケットパネルの設定（タイトル `title`・説明文 `description`・サポートロール・カテゴリ）と連番 |
 | `tickets` | `services/tickets.py` | チケット（チャンネル・作成者・状態・終了情報・担当者 `claimed_by` / `claimed_at`） |
 | `polls` | `services/polls.py` | 投票の設定（メッセージ ID キー・自動締切 `ends_at`） |
@@ -629,11 +629,11 @@
 | `await count_rooms` / `count_owned` | ギルド全体・本人の部屋数（上限判定用） |
 | `await remove_room(db, channel_id)` | 記録を消す。**消せた 1 回だけ `True`**（チャンネル削除の合図・二重削除の防止） |
 | `await update_room(db, channel_id, *, name=None, user_limit=None, locked=None, hidden=None, control_channel_id=None, control_message_id=None)` | 状態の部分更新（`None` の項目は変えない） |
-| `await claim_owner(db, channel_id, new_owner_id, *, expected_owner_id)` | 部屋主を譲る。条件付き UPDATE で、`expected_owner_id` が一致したときだけ成功（同時押しで 1 人だけ勝つ） |
+| `await claim_owner(db, channel_id, new_owner_id, *, expected_owner_id)` | 部屋主を譲る。条件付き UPDATE で、`expected_owner_id` が一致したときだけ成功（同時押しで 1 人だけ勝つ）。相手がすでに別の部屋の部屋主なら `ValueError`（レースに負けた `False` と区別する） |
 | `await clear_guild_rooms(db, guild_id)` | ギルドの部屋の記録をすべて消し、消した部屋を返す（設定の削除に使う） |
 | `render_room_name` / `sanitize_room_name` / `clean_name_template` | 部屋名の生成と検証。`{user}` / `{username}` を差し込み、改行・制御文字・`@everyone` のメンションを落として 100 文字に切る |
 | `creation_problem(*, owned_rooms, guild_rooms, max_rooms, category_channels, has_category, guild_channels=None, per_user_limit=1)` | 作れるかを判定する純粋関数（1 人 1 部屋・ギルド上限・カテゴリ 50 チャンネル・ギルド 500 チャンネル） |
-| `owner_after_leave(owner_id, members, *, owner_still_present)` | 部屋主が退出したときの次の部屋主（残留メンバーのうち、いちばん早く入った人）を選ぶ純粋関数 |
+| `owner_after_leave` / `owner_candidates(owner_id, members, *, owner_still_present)` | 部屋主が退出したときの次の部屋主を、部屋に早く入った順に返す純粋関数（時刻が分からない人は後ろ。呼び出し側は別の部屋を持つ人を飛ばす） |
 | `validate_user_limit` / `validate_max_rooms` / `clean_channel_id` | 入力検証（`10.5` や `1_0` を別の数として保存しない） |
 
 - 同時入室・二重生成・空室の削除を安全にする仕組みはこの層と Cog の両方に置く。Cog は `(ギルド, ユーザー)` 単位のロックで連続入室を直列化し、DB は一意索引で 1 人 1 部屋を守る。空室の削除は Cog がチャンネル単位のロックで直前に人数を取り直し、`remove_room()` が `True` を返した 1 回だけチャンネルを消す。

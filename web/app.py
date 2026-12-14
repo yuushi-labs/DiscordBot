@@ -3768,7 +3768,11 @@ def create_app(
             active="tempvoice",
             settings=current,
             version=current.version,
-            voice_channels=voice_channels(guild_id),
+            voice_channels=[
+                channel
+                for channel in voice_channels(guild_id)
+                if str(channel.get("id")) not in {str(room["channel_id"]) for room in room_rows}
+            ],
             categories=category_channels(guild_id),
             text_channels=text_channels(guild_id),
             hub_name=str(hub.get("name")) if hub else None,
@@ -3811,13 +3815,32 @@ def create_app(
         if hub_channel_id is None:
             return RedirectResponse(f"{back}?error={quote('ハブ VC を選んでください。')}", status_code=302)
         try:
-            require_voice_channel(guild_id, hub_channel_id, label="ハブ VC")
+            hub_entry = require_voice_channel(guild_id, hub_channel_id, label="ハブ VC")
             if category_id is not None:
                 require_category_channel(guild_id, category_id, label="部屋のカテゴリ")
             if panel_channel_id is not None:
                 require_text_channel(guild_id, panel_channel_id, label="コントロールパネルの投稿先")
         except ValueError as error:
             return RedirectResponse(f"{back}?error={quote(str(error))}", status_code=302)
+        # 自動で作った部屋はハブにできない（片付けたときにハブごと消えるため）。
+        if await tempvoice_service.get_room(database, hub_channel_id) is not None:
+            return RedirectResponse(
+                f"{back}?error={quote('自動で作られた部屋はハブ VC に指定できません。別のボイスチャンネルを選んでください。')}",
+                status_code=302,
+            )
+        # 投稿先が空なら、ハブのカテゴリに投稿できるテキストチャンネルがあるか確かめる。
+        if panel_channel_id is None:
+            category_of_hub = hub_entry.get("category_id")
+            fallback = any(
+                str(channel.get("category_id")) == str(category_of_hub)
+                for channel in _snapshot_channels(guild_id)
+                if _is_text_entry(channel)
+            )
+            if category_of_hub is None or not fallback:
+                return RedirectResponse(
+                    f"{back}?error={quote('コントロールパネルの投稿先を選んでください（ハブ VC のカテゴリにテキストチャンネルがありません）。')}",
+                    status_code=302,
+                )
         enabled = role_validation.flag_enabled(form.get("enabled"))
         delete_when_empty = role_validation.flag_enabled(form.get("delete_when_empty"))
         cleanup_on_startup = role_validation.flag_enabled(form.get("cleanup_on_startup"))

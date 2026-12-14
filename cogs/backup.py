@@ -36,6 +36,7 @@ from cogs.ui import (
     personal_reply,
     snapshot_payload,
     success_embed,
+    tempvoice_room_ids,
     toggle_state_choices,
     warning_embed,
 )
@@ -1319,7 +1320,7 @@ class BackupRestoreModal(discord.ui.Modal):
                     return None
                 backup_service.ensure_same_guild(snapshot.payload, live_guild.id)
                 links = await backup_service.get_restore_links(db, live_guild.id, snapshot.id)
-                current = snapshot_payload(live_guild)
+                current = snapshot_payload(live_guild, exclude_channel_ids=await tempvoice_room_ids(db, live_guild.id))
                 preview = build_restore_preview(
                     live_guild,
                     snapshot,
@@ -1632,7 +1633,7 @@ class Backup(commands.Cog):
                 # Bot が抜けたギルドの設定は残る（再参加したら再開できる）。触らない。
                 continue
             try:
-                payload = snapshot_payload(guild)
+                payload = snapshot_payload(guild, exclude_channel_ids=await tempvoice_room_ids(self.bot.db, guild.id))
                 result = await backup_service.create_auto_snapshot(self.bot.db, guild_id=guild.id, payload=payload)
             except Exception:
                 logger.exception("自動保存に失敗しました guild=%s", guild.id)
@@ -1726,7 +1727,7 @@ class Backup(commands.Cog):
             snapshot = await backup_service.create_snapshot(
                 self.bot.db,
                 guild_id=guild.id,
-                payload=snapshot_payload(guild),
+                payload=snapshot_payload(guild, exclude_channel_ids=await tempvoice_room_ids(self.bot.db, guild.id)),
                 kind=backup_service.KIND_MANUAL,
                 created_by=ctx.author.id,
             )
@@ -1973,7 +1974,7 @@ class Backup(commands.Cog):
         try:
             backup_service.ensure_same_guild(snapshot.payload, guild.id)
             links = await backup_service.get_restore_links(self.bot.db, guild.id, snapshot.id)
-            current = snapshot_payload(guild)
+            current = snapshot_payload(guild, exclude_channel_ids=await tempvoice_room_ids(self.bot.db, guild.id))
             preview = build_restore_preview(
                 guild, snapshot, ctx.author, links=links, mask_all_channels=masked, current_payload=current
             )

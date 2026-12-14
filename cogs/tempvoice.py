@@ -36,6 +36,7 @@ from discord.ext import commands
 from cogs.ui import _clip, error_embed, field, info_embed, success_embed, warning_embed
 from services import logging as audit_service
 from services import tempvoice as tempvoice_service
+from services import view_state
 
 if TYPE_CHECKING:
     from main import DiscordBot
@@ -269,6 +270,9 @@ class TempVoice(commands.Cog):
         self._guild_lock_users: dict[int, int] = {}
         # 起動時の孤児掃除を二重に走らせない。
         self._startup_task: asyncio.Task[None] | None = None
+        # 部屋ごとの「実際に入った順」（チャンネル ID → メンバー ID → 入った時刻）。
+        # 再起動で消えるため、分からないときはサーバー参加時刻で代用する。
+        self._arrivals: dict[int, dict[int, float]] = {}
 
     @asynccontextmanager
     async def _lock(self, locks: dict[Any, asyncio.Lock], users: dict[Any, int], key: Any) -> AsyncIterator[None]:
@@ -302,6 +306,7 @@ class TempVoice(commands.Cog):
             self._startup_task.cancel()
         self._startup_task = None
 
+    @commands.Cog.listener()
     async def on_ready(self) -> None:
         """起動時（再接続で複数回呼ばれても 1 回だけ）孤児の部屋を掃除する。"""
         if self._startup_task is not None and not self._startup_task.done():
@@ -459,6 +464,9 @@ class TempVoice(commands.Cog):
             "Web ダッシュボードの「🧩 機能設定 → 🔊 自動ボイス」からも変更できます。",
             inline=False,
         )
+        if problem := self.overwrite_permission_problem(guild):
+            # 部屋の作成自体はできるため、設置は止めずに「ロック・非表示が使えない」ことを伝える。
+            field(embed, "⚠️ 注意", problem, inline=False)
         await ctx.reply(embed=embed, mention_author=False)
 
     @tempvoice.command(name="status", description="自動ボイスチャンネルの設定と、動かない原因を表示します。")
@@ -540,7 +548,15 @@ class TempVoice(commands.Cog):
             f"設定と、いまある部屋 {len(rooms)} 室・コントロールパネルを削除します。"
             "ハブ VC 自体は残るので、必要なら Discord から手動で削除してください。",
         )
-        await ctx.reply(embed=embed, view=TempVoiceDeleteConfirmView(), mention_author=False)
+        message = await ctx.reply(embed=embed, view=TempVoiceDeleteConfirmView(), mention_author=False)
+        # 確認は「実行した本人・そのときの設定」に結び付ける（古い確認で別の部屋を消さない）。
+        await view_state.save(
+            self.bot.db,
+            message_id=message.id,
+            guild_id=guild.id,
+            kind="tempvoice:delete",
+            payload={"actor_id": ctx.author.id, "version": settings.version},
+        )
 
     # ------------------------------------------------------------------ helpers（コマンド・イベント共通）
     def bot_permission_problem(self, guild: discord.Guild) -> str | None:
@@ -643,10 +659,32 @@ class TempVoice(commands.Cog):
         name = getattr(channel, "name", None) or room.name or f"ID {room.channel_id}"
         return f"🔊 {name}"
 
-    def member_join_key(self, member: discord.Member) -> int | None:
-        """残留メンバーから次の部屋主を選ぶときの並び順（早く入った人が優先）。"""
+    def member_join_key(self, channel_id: int, member: discord.Member) -> float | None:
+        """残留メンバーから次の部屋主を選ぶときの並び順（その部屋に早く入った人が優先）。
+
+        Bot は VC の入室順を Discord から取得できないため、入室のイベントで記録した
+        時刻を使う。再起動後など記録が無いときはサーバー参加時刻で代用する。
+        """
+        arrived = self._arrivals.get(int(channel_id), {}).get(int(member.id))
+        if arrived is not None:
+            return arrived
         joined = getattr(member, "joined_at", None)
-        return int(joined.timestamp()) if joined is not None else None
+        return joined.timestamp() if joined is not None else None
+
+    def note_arrival(self, channel_id: int, member: discord.Member) -> None:
+        """部屋に入った時刻を記録する（同じ部屋に居続ける間は最初の時刻を保つ）。"""
+        if member.bot:
+            return
+        arrivals = self._arrivals.setdefault(int(channel_id), {})
+        arrivals.setdefault(int(member.id), asyncio.get_running_loop().time())
+
+    def forget_arrival(self, channel_id: int, member_id: int) -> None:
+        arrivals = self._arrivals.get(int(channel_id))
+        if arrivals is None:
+            return
+        arrivals.pop(int(member_id), None)
+        if not arrivals:
+            self._arrivals.pop(int(channel_id), None)
 
     async def member_or_none(self, guild: discord.Guild, user_id: int | None) -> discord.Member | None:
         """その人のメンバーを返す（キャッシュに無ければ取り直す・見つからなければ `None`）。"""
@@ -666,6 +704,7 @@ class TempVoice(commands.Cog):
         return [member for member in getattr(channel, "members", []) or [] if not member.bot]
 
     # ------------------------------------------------------------------ 入室・退出
+    @commands.Cog.listener()
     async def on_voice_state_update(
         self, member: discord.Member, before: discord.VoiceState, after: discord.VoiceState
     ) -> None:
@@ -677,10 +716,22 @@ class TempVoice(commands.Cog):
         hub_id = settings.hub_channel_id
         after_channel = getattr(after, "channel", None)
         before_channel = getattr(before, "channel", None)
+        # 部屋への入室（入った順の記録）。停止中でも、記録がある部屋だけ扱う。
+        if (
+            after_channel is not None
+            and after_channel.id != hub_id
+            and getattr(before_channel, "id", None) != after_channel.id
+            and await tempvoice_service.get_room(self.bot.db, int(after_channel.id)) is not None
+        ):
+            self.note_arrival(int(after_channel.id), member)
+        # 部屋からの退出（空になったら片付ける・部屋主を譲る）。
+        if before_channel is not None and before_channel.id != hub_id:
+            if getattr(after_channel, "id", None) != before_channel.id:
+                self.forget_arrival(int(before_channel.id), member.id)
+            await self.handle_room_leave(member, before_channel)
+        # ハブ VC への入室（部屋を作る）。
         if settings.enabled and after_channel is not None and hub_id is not None and after_channel.id == hub_id:
             await self.handle_hub_join(member, settings)
-        if before_channel is not None and before_channel.id != hub_id:
-            await self.handle_room_leave(member, before_channel)
 
     async def handle_hub_join(
         self, member: discord.Member, settings: tempvoice_service.TempVoiceSettings | None = None
@@ -716,6 +767,11 @@ class TempVoice(commands.Cog):
                 category = None
             async with self._guild_lock(guild.id):
                 # 上限の判定から記録までをギルド単位で直列化する（残り 1 室の同時入室で超えない）。
+                # 停止・削除と競合したときのために、ロックの中で設定を読み直す。
+                live_settings = await tempvoice_service.get_settings(self.bot.db, guild.id)
+                if not live_settings.enabled or not live_settings.configured:
+                    return
+                settings = live_settings
                 problem = tempvoice_service.creation_problem(
                     owned_rooms=await tempvoice_service.count_owned(self.bot.db, guild.id, member.id),
                     guild_rooms=await tempvoice_service.count_rooms(self.bot.db, guild.id),
@@ -780,12 +836,31 @@ class TempVoice(commands.Cog):
                 detail={"channel_id": channel.id, "name": channel.name},
             )
 
+    def room_category(self, guild: discord.Guild, settings: tempvoice_service.TempVoiceSettings) -> Any:
+        """部屋を作るカテゴリ（設定が無い・消えているときはハブ VC のカテゴリ）。"""
+        configured = guild.get_channel(settings.category_id) if settings.category_id else None
+        if isinstance(configured, discord.CategoryChannel):
+            return configured
+        hub = guild.get_channel(settings.hub_channel_id) if settings.hub_channel_id else None
+        hub_category = getattr(hub, "category", None)
+        return hub_category if isinstance(hub_category, discord.CategoryChannel) else None
+
     async def move_to_room(
         self, member: discord.Member, channel: discord.VoiceChannel, room: tempvoice_service.TempRoom
-    ) -> None:
-        """ハブ VC から自分の部屋へ移動する（すでに部屋にいれば何もしない）。"""
-        if getattr(member.voice, "channel", None) == channel:
-            return
+    ) -> bool:
+        """ハブ VC から自分の部屋へ移動する（移動できたら `True`）。
+
+        作っている間に本人が別の場所へ移っていたら、その場から引き抜かない
+        （古いイベントで新しい行動を邪魔しない）。移動できなかったときは `False` を返し、
+        呼び出し側が空の部屋を片付ける。
+        """
+        current = getattr(member.voice, "channel", None)
+        if current == channel:
+            await self.refresh_panel(member.guild, room)
+            return True
+        settings = await tempvoice_service.get_settings(self.bot.db, member.guild.id)
+        if current is None or current.id != settings.hub_channel_id:
+            return False  # もうハブにいない
         try:
             await member.move_to(channel, reason="自動ボイスチャンネル: 自分の部屋へ移動")
         except discord.Forbidden:
@@ -795,13 +870,15 @@ class TempVoice(commands.Cog):
                 "Bot に「メンバーを移動」の権限がありません。サーバーの管理者に連絡してください。",
             )
             await self.record(member.guild, "tempvoice_denied", actor=member, detail={"reason": "move_forbidden"})
+            return False
         except discord.HTTPException:
             logger.exception("部屋への移動に失敗しました guild=%s user=%s", member.guild.id, member.id)
             await self.notify_member(
                 member, "部屋に入れませんでした", "Discord 側で移動に失敗しました。もう一度入り直してください。"
             )
-        else:
-            await self.refresh_panel(member.guild, room)
+            return False
+        await self.refresh_panel(member.guild, room)
+        return True
 
     async def handle_room_leave(self, member: discord.Member, channel: Any) -> None:
         """自動で作った部屋から退出したときの片付け（空室の削除・部屋主の譲渡）。"""
@@ -810,7 +887,7 @@ class TempVoice(commands.Cog):
             return  # ハブ VC や、自動で作った部屋ではない
         guild = member.guild
         async with self._room_lock(room.channel_id):
-            live = guild.get_channel(room.channel_id)
+            live = await self.fresh_voice_channel(guild, room.channel_id)
             if live is None:
                 await tempvoice_service.remove_room(self.bot.db, room.channel_id)
                 await self.delete_panel(guild, room)
@@ -820,14 +897,43 @@ class TempVoice(commands.Cog):
                 await self.reassign_owner_if_needed(guild, room, members)
                 await self.refresh_panel(guild, room, channel=live)
                 return
+            # 判断に時間のかかる読み取りは、削除の直前の確認より前に済ませる。
             settings = await tempvoice_service.get_settings(self.bot.db, guild.id)
             if settings.configured and not settings.delete_when_empty:
                 return  # 空でも部屋を残す設定（起動時の掃除・上限で管理する）
-            if not await tempvoice_service.remove_room(self.bot.db, room.channel_id):
-                return  # ほかのハンドラが先に消した（二重削除しない）
-            await self.delete_channel(live, reason="自動ボイスチャンネル: 全員が退出したため削除")
+            if not await self.delete_empty_room(
+                guild, room, reason="自動ボイスチャンネル: 全員が退出したため削除", actor=member
+            ):
+                return
+
+    async def delete_empty_room(
+        self,
+        guild: discord.Guild,
+        room: tempvoice_service.TempRoom,
+        *,
+        reason: str,
+        actor: discord.abc.User | None = None,
+    ) -> bool:
+        """0 人になった部屋を消す（削除の直前に人数を取り直す・失敗したら記録を残して再試行）。
+
+        チャンネルを消せてから記録を消す（消せなかったときに、記録だけ失って
+        誰も掃除できない部屋を残さない）。呼び出し側は部屋のロックを持っている前提。
+        """
+        live = await self.fresh_voice_channel(guild, room.channel_id)
+        if live is None:
+            await tempvoice_service.remove_room(self.bot.db, room.channel_id)
             await self.delete_panel(guild, room)
-            await self.record(guild, "tempvoice_delete", actor=member, detail={"channel_id": room.channel_id})
+            return True
+        if self.human_members(live):
+            return False  # 直前に誰かが入った（消さない）
+        if not await self.delete_channel(live, reason=reason):
+            return False  # 権限不足・一時的な失敗。記録は残して次の掃除で再試行する
+        await tempvoice_service.remove_room(self.bot.db, room.channel_id)
+        await self.delete_panel(guild, room)
+        await self.record(
+            guild, "tempvoice_delete", actor=actor, detail={"channel_id": room.channel_id, "reason": reason}
+        )
+        return True
 
     async def reassign_owner_if_needed(
         self, guild: discord.Guild, room: tempvoice_service.TempRoom, members: list[discord.Member]
@@ -836,21 +942,31 @@ class TempVoice(commands.Cog):
         ids = {member.id for member in members}
         if room.owner_id in ids:
             return
-        new_owner = tempvoice_service.owner_after_leave(
+        candidates = tempvoice_service.owner_candidates(
             room.owner_id,
-            [(member.id, self.member_join_key(member)) for member in members],
+            [(member.id, self.member_join_key(room.channel_id, member)) for member in members],
             owner_still_present=False,
         )
+        new_owner: int | None = None
+        for candidate_id in candidates:
+            # すでに別の部屋の部屋主である人は飛ばす（1 人 1 部屋）。
+            if await tempvoice_service.get_room_by_owner(self.bot.db, guild.id, candidate_id) is not None:
+                continue
+            try:
+                claimed = await tempvoice_service.claim_owner(
+                    self.bot.db, room.channel_id, candidate_id, expected_owner_id=room.owner_id
+                )
+            except ValueError:
+                continue
+            if claimed:
+                new_owner = candidate_id
+                break
         if new_owner is None:
-            return
-        if not await tempvoice_service.claim_owner(
-            self.bot.db, room.channel_id, new_owner, expected_owner_id=room.owner_id
-        ):
-            return  # 同時に別の人が譲り受けた
+            return  # 同時に別の人が譲り受けた・譲れる人がいない
         updated = await tempvoice_service.get_room(self.bot.db, room.channel_id)
         if updated is None:
             return
-        await self.sync_owner_overwrites(
+        updated = await self.sync_owner_overwrites(
             guild, updated, previous_owner_id=room.owner_id, channel=guild.get_channel(room.channel_id)
         )
         await self.refresh_panel(guild, updated)
@@ -952,8 +1068,12 @@ class TempVoice(commands.Cog):
         if message is None:
             await self.respond(interaction, error_embed("操作できません", "このパネルは操作できません。"))
             return
-        room = await tempvoice_service.get_room_by_panel(self.bot.db, message.id)
-        if room is None or room.guild_id != guild.id:
+        if action in {"lock", "hide", "claim", "transfer", "kick"}:
+            # 権限の上書き・チャンネル編集は 3 秒を超えることがあるため、先に応答を保留する
+            # （Modal を開く limit / rename は保留できないので、そのまま返す）。
+            await self.defer(interaction)
+        found = await tempvoice_service.get_room_by_panel(self.bot.db, message.id)
+        if found is None or found.guild_id != guild.id:
             # 別のギルドのパネル（メッセージ ID の取り違え）では操作させない。
             await self.respond(
                 interaction,
@@ -962,38 +1082,48 @@ class TempVoice(commands.Cog):
                 ),
             )
             return
-        channel = guild.get_channel(room.channel_id)
-        if not isinstance(channel, discord.VoiceChannel):
-            await self.respond(interaction, warning_embed("部屋が見つかりません", "部屋はすでに削除されています。"))
-            return
-        actor = interaction.user
-        is_owner = actor.id == room.owner_id
-        can_manage = isinstance(actor, discord.Member) and actor.guild_permissions.manage_channels
-        if action == "claim":
-            await self.handle_claim(interaction, guild, room, channel)
-            return
-        if not (is_owner or can_manage):
-            await self.respond(
-                interaction,
-                error_embed(
-                    "操作できません", "この部屋の設定を変えられるのは部屋主と「チャンネルを管理」を持つ人だけです。"
-                ),
-            )
-            return
-        if action == "lock":
-            await self.toggle_flag(interaction, guild, room, channel, "locked")
-        elif action == "hide":
-            await self.toggle_flag(interaction, guild, room, channel, "hidden")
-        elif action == "limit":
-            await self.open_limit_modal(interaction, room)
-        elif action == "rename":
-            await self.open_rename_modal(interaction, room)
-        elif action == "transfer":
-            await self.handle_transfer(interaction, guild, room, channel)
-        elif action == "kick":
-            await self.handle_kick(interaction, guild, room, channel)
-        else:  # pragma: no cover - 未知の操作
-            await self.respond(interaction, error_embed("操作できません", "この操作には対応していません。"))
+        # 同じ部屋の操作（ロックと非表示の同時押し・譲渡など）を直列化し、判断に使う状態を
+        # ロックの中で読み直す（古い状態から両方を上書きして片方が消えるのを防ぐ）。
+        async with self._room_lock(found.channel_id):
+            room = await tempvoice_service.get_room(self.bot.db, found.channel_id)
+            if room is None:
+                await self.respond(
+                    interaction,
+                    warning_embed("この部屋は終了しました", "パネルの部屋はすでに削除されています。"),
+                )
+                return
+            channel = guild.get_channel(room.channel_id)
+            if not isinstance(channel, discord.VoiceChannel):
+                await self.respond(interaction, warning_embed("部屋が見つかりません", "部屋はすでに削除されています。"))
+                return
+            actor = interaction.user
+            is_owner = actor.id == room.owner_id
+            can_manage = isinstance(actor, discord.Member) and actor.guild_permissions.manage_channels
+            if action == "claim":
+                await self.handle_claim(interaction, guild, room, channel)
+                return
+            if not (is_owner or can_manage):
+                await self.respond(
+                    interaction,
+                    error_embed(
+                        "操作できません", "この部屋の設定を変えられるのは部屋主と「チャンネルを管理」を持つ人だけです。"
+                    ),
+                )
+                return
+            if action == "lock":
+                await self.toggle_flag(interaction, guild, room, channel, "locked")
+            elif action == "hide":
+                await self.toggle_flag(interaction, guild, room, channel, "hidden")
+            elif action == "limit":
+                await self.open_limit_modal(interaction, room)
+            elif action == "rename":
+                await self.open_rename_modal(interaction, room)
+            elif action == "transfer":
+                await self.handle_transfer(interaction, guild, room, channel)
+            elif action == "kick":
+                await self.handle_kick(interaction, guild, room, channel)
+            else:  # pragma: no cover - 未知の操作
+                await self.respond(interaction, error_embed("操作できません", "この操作には対応していません。"))
 
     async def handle_claim(
         self,
@@ -1021,16 +1151,21 @@ class TempVoice(commands.Cog):
                 ),
             )
             return
-        if not await tempvoice_service.claim_owner(
-            self.bot.db, room.channel_id, actor.id, expected_owner_id=room.owner_id
-        ):
+        try:
+            claimed = await tempvoice_service.claim_owner(
+                self.bot.db, room.channel_id, actor.id, expected_owner_id=room.owner_id
+            )
+        except ValueError as error:
+            await self.respond(interaction, error_embed("部屋主になれません", str(error)))
+            return
+        if not claimed:
             await self.respond(interaction, warning_embed("譲れませんでした", "ほかの人が先に部屋主になりました。"))
             return
         updated = await tempvoice_service.get_room(self.bot.db, room.channel_id)
         if updated is None:
             await self.respond(interaction, warning_embed("部屋が見つかりません", "部屋はすでに削除されています。"))
             return
-        await self.sync_owner_overwrites(guild, updated, previous_owner_id=room.owner_id, channel=channel)
+        updated = await self.sync_owner_overwrites(guild, updated, previous_owner_id=room.owner_id, channel=channel)
         await self.edit_panel(interaction, guild, updated, channel, member_count=len(members))
         await self.respond(interaction, success_embed("部屋主になりました", "この部屋の設定を変更できます。"))
         await self.record(
@@ -1057,26 +1192,39 @@ class TempVoice(commands.Cog):
         updates[flag] = not current
         locked, hidden = updates["locked"], updates["hidden"]
         try:
-            await self.apply_overwrites(guild, channel, owner_id=room.owner_id, locked=locked, hidden=hidden)
+            saved = await self.apply_overwrites(
+                guild,
+                channel,
+                owner_id=room.owner_id,
+                locked=locked,
+                hidden=hidden,
+                saved=room.saved_overwrites,
+            )
         except (discord.Forbidden, discord.HTTPException):
             logger.exception("部屋の権限を変更できませんでした guild=%s channel=%s", guild.id, room.channel_id)
             await self.respond(
                 interaction,
-                error_embed("変更できません", "Bot に「チャンネルを管理」の権限がないか、Discord 側で失敗しました。"),
+                error_embed("変更できません", "Bot に「ロールの管理」と「チャンネルを管理」の権限が必要です。"),
             )
             return
-        updated = await tempvoice_service.update_room(self.bot.db, room.channel_id, locked=locked, hidden=hidden)
+        updated = await tempvoice_service.update_room(
+            self.bot.db, room.channel_id, locked=locked, hidden=hidden, saved_overwrites=saved
+        )
         if updated is None:
             await self.respond(interaction, warning_embed("部屋が見つかりません", "部屋はすでに削除されています。"))
             return
         await self.edit_panel(interaction, guild, updated, channel)
         if flag == "locked":
             title = "🔒 ロックしました" if locked else "🔓 ロックを解除しました"
-            body = (
-                "部屋主以外は参加できません（部屋主は招待した人を個別に許可できます）。"
-                if locked
-                else "誰でも参加できるようになりました。"
-            )
+            if locked:
+                body = (
+                    "「@everyone」の接続を拒否しました（部屋主には個別に許可しています）。"
+                    "ロールやカテゴリの設定で「接続」を許可されている人は、そのまま参加できます。"
+                )
+            elif hidden:
+                body = "ロックを解除しました。非表示のままなので、まだ一覧に出ず、参加もできません（「表示に戻す」で公開されます）。"
+            else:
+                body = "誰でも参加できるようになりました（元の権限の設定に戻しました）。"
         else:
             title = "🙈 非表示にしました" if hidden else "👁 一覧に表示しました"
             body = (
@@ -1102,6 +1250,7 @@ class TempVoice(commands.Cog):
         if guild is None:
             await self.respond(interaction, error_embed("操作できません", "サーバー内で操作してください。"))
             return
+        await self.defer(interaction)
         room = await self.room_for_modal(interaction)
         if room is None:
             await self.respond(
@@ -1148,6 +1297,7 @@ class TempVoice(commands.Cog):
         if guild is None:
             await self.respond(interaction, error_embed("操作できません", "サーバー内で操作してください。"))
             return
+        await self.defer(interaction)
         room = await self.room_for_modal(interaction)
         if room is None:
             await self.respond(
@@ -1195,16 +1345,21 @@ class TempVoice(commands.Cog):
         if target_id == room.owner_id:
             await self.respond(interaction, info_embed("そのままです", "選んだ人はすでに部屋主です。"))
             return
-        if not await tempvoice_service.claim_owner(
-            self.bot.db, room.channel_id, target_id, expected_owner_id=room.owner_id
-        ):
+        try:
+            claimed = await tempvoice_service.claim_owner(
+                self.bot.db, room.channel_id, target_id, expected_owner_id=room.owner_id
+            )
+        except ValueError as error:
+            await self.respond(interaction, error_embed("譲れません", str(error)))
+            return
+        if not claimed:
             await self.respond(interaction, warning_embed("譲れませんでした", "ほかの人が先に部屋主を変えました。"))
             return
         updated = await tempvoice_service.get_room(self.bot.db, room.channel_id)
         if updated is None:
             await self.respond(interaction, warning_embed("部屋が見つかりません", "部屋はすでに削除されています。"))
             return
-        await self.sync_owner_overwrites(guild, updated, previous_owner_id=room.owner_id, channel=channel)
+        updated = await self.sync_owner_overwrites(guild, updated, previous_owner_id=room.owner_id, channel=channel)
         await self.edit_panel(interaction, guild, updated, channel)
         await self.respond(
             interaction,
@@ -1259,9 +1414,10 @@ class TempVoice(commands.Cog):
         )
 
     async def handle_delete_confirmation(self, interaction: discord.Interaction, *, confirm: bool) -> None:
-        """`/tempvoice delete` の確認ボタン。"""
+        """`/tempvoice delete` の確認ボタン（実行者・設定の世代・1 回だけを検証する）。"""
         guild = interaction.guild
-        if guild is None:
+        message = interaction.message
+        if guild is None or message is None:
             await self.respond(interaction, error_embed("操作できません", "サーバー内で操作してください。"))
             return
         actor = interaction.user
@@ -1270,23 +1426,48 @@ class TempVoice(commands.Cog):
                 interaction, error_embed("削除できません", "この操作には「チャンネルを管理」の権限が必要です。")
             )
             return
-        if not confirm:
-            await self.respond(interaction, info_embed("削除をやめました", "設定はそのまま残っています。"))
-            return
+        await self.defer(interaction)
         settings = await tempvoice_service.get_settings(self.bot.db, guild.id)
-        rooms = await tempvoice_service.list_rooms(self.bot.db, guild.id)
+        state = await view_state.get(self.bot.db, message.id)
+        valid = (
+            state is not None
+            and state.kind == "tempvoice:delete"
+            and int(state.payload.get("actor_id") or 0) == actor.id
+            and str(state.payload.get("version") or "") == settings.version
+        )
+        if not valid:
+            await self.respond(
+                interaction,
+                warning_embed(
+                    "この確認は使えません",
+                    "確認を作った本人・そのときの設定のときだけ削除できます。"
+                    "もう一度 `/tempvoice delete` を実行してください。",
+                ),
+            )
+            return
+        if not confirm:
+            await view_state.delete(self.bot.db, message.id)
+            await self.respond(interaction, info_embed("削除をやめました", "設定はそのまま残っています。"))
+            await self.disable_confirmation(interaction)
+            return
+        # 1 回だけ（使い終わった確認は消す）。
+        await view_state.delete(self.bot.db, message.id)
+        # 新しい部屋が作られないよう停止してから、作成と同じギルド単位のロックで片付ける。
+        await tempvoice_service.set_enabled(self.bot.db, guild.id, False, updated_by=actor.id)
         failed: list[str] = []
-        for room in rooms:
-            channel = guild.get_channel(room.channel_id)
-            if channel is not None:
-                try:
-                    await channel.delete(reason=f"自動ボイスチャンネルの削除（{actor}）")
-                except (discord.Forbidden, discord.HTTPException):
-                    failed.append(room.name or str(room.channel_id))
-                    continue
-            await tempvoice_service.remove_room(self.bot.db, room.channel_id)
-            await self.delete_panel(guild, room)
-        await tempvoice_service.delete_settings(self.bot.db, guild.id)
+        async with self._guild_lock(guild.id):
+            rooms = await tempvoice_service.list_rooms(self.bot.db, guild.id)
+            for room in rooms:
+                channel = guild.get_channel(room.channel_id)
+                if channel is not None:
+                    try:
+                        await channel.delete(reason=f"自動ボイスチャンネルの削除（{actor}）")
+                    except (discord.Forbidden, discord.HTTPException):
+                        failed.append(room.name or str(room.channel_id))
+                        continue
+                await tempvoice_service.remove_room(self.bot.db, room.channel_id)
+                await self.delete_panel(guild, room)
+            await tempvoice_service.delete_settings(self.bot.db, guild.id)
         embed = success_embed(
             "自動ボイスチャンネルを削除しました",
             f"設定を削除し、部屋 {len(rooms) - len(failed)} 室を片付けました。"
@@ -1298,9 +1479,121 @@ class TempVoice(commands.Cog):
                 f"削除できなかった部屋: {'、'.join(failed[:10])}。権限を確認して Discord から削除してください。",
             )
         await self.respond(interaction, embed)
+        await self.disable_confirmation(interaction)
         await self.record(guild, "tempvoice_delete", actor=actor, detail={"rooms": len(rooms), "failed": len(failed)})
 
+    async def disable_confirmation(self, interaction: discord.Interaction) -> None:
+        """使い終わった確認メッセージのボタンを外す（押し直しても何も起きないように）。"""
+        message = interaction.message
+        if message is None:
+            return
+        try:
+            await message.edit(view=None)
+        except (discord.NotFound, discord.Forbidden, discord.HTTPException):
+            logger.info("確認メッセージのボタンを外せませんでした")
+
     # ------------------------------------------------------------------ 権限の上書き
+    # ロック・非表示で Bot が管理する権限（これ以外の項目は触らない）。
+    EVERYONE_FIELDS: tuple[str, ...] = ("view_channel", "connect")
+    OWNER_FIELDS: tuple[str, ...] = ("view_channel", "connect", "speak")
+
+    def _managed_values(
+        self, overwrite: discord.PermissionOverwrite | None, fields: tuple[str, ...]
+    ) -> dict[str, bool | None]:
+        """上書きから、Bot が管理する項目の値だけを取り出す（未設定は `None`）。"""
+        if overwrite is None:
+            return dict.fromkeys(fields)
+        return {name: getattr(overwrite, name) for name in fields}
+
+    @staticmethod
+    def _with_values(
+        overwrite: discord.PermissionOverwrite | None, values: dict[str, bool | None]
+    ) -> discord.PermissionOverwrite:
+        """いまの上書きを複製し、指定した項目だけ差し替える（他の権限は保つ）。"""
+        merged = (
+            discord.PermissionOverwrite(**dict(overwrite)) if overwrite is not None else discord.PermissionOverwrite()
+        )
+        for name, value in values.items():
+            setattr(merged, name, value)
+        return merged
+
+    @staticmethod
+    def _overwrite_is_empty(overwrite: discord.PermissionOverwrite) -> bool:
+        """許可も拒否も無い上書きか（空なら削除してカテゴリの設定に戻す）。"""
+        allow, deny = overwrite.pair()
+        return allow.value == 0 and deny.value == 0
+
+    def capture_overwrites(
+        self, guild: discord.Guild, channel: discord.VoiceChannel, owner_id: int | None
+    ) -> dict[str, Any]:
+        """ロック・非表示にする前の `@everyone` と部屋主の値を控える（解除で元に戻すため）。"""
+        owner = guild.get_member(int(owner_id)) if owner_id is not None else None
+        return {
+            "everyone": self._managed_values(channel.overwrites_for(guild.default_role), self.EVERYONE_FIELDS),
+            "owner": self._managed_values(
+                channel.overwrites_for(owner) if owner is not None else None, self.OWNER_FIELDS
+            ),
+            "owner_id": owner_id,
+        }
+
+    def planned_overwrites(
+        self,
+        guild: discord.Guild,
+        channel: discord.VoiceChannel,
+        *,
+        owner_id: int | None,
+        locked: bool,
+        hidden: bool,
+        saved: dict[str, Any],
+    ) -> list[tuple[Any, discord.PermissionOverwrite | None, str]]:
+        """`(対象, 設定する上書き or None, 理由)` の一覧を作る（他サービスに依存しない純粋な組み立て）。
+
+        - ロック = `@everyone` の「接続」を拒否、非表示 = 「チャンネルを見る」も拒否。
+        - 解除したら、控えておいた元の値へ戻す（`None` は「未設定」＝カテゴリに従う）。
+        - 部屋主には、ロック中・非表示中でも入れるよう個別の許可を付ける（危険な権限は付けない）。
+        """
+        restricted = locked or hidden
+        base_everyone = saved.get("everyone") if isinstance(saved.get("everyone"), dict) else {}
+        base_owner = saved.get("owner") if isinstance(saved.get("owner"), dict) else {}
+        plan: list[tuple[Any, discord.PermissionOverwrite | None, str]] = []
+
+        everyone_values = {
+            "view_channel": (False if hidden else base_everyone.get("view_channel"))
+            if restricted
+            else base_everyone.get("view_channel"),
+            "connect": (False if (locked or hidden) else base_everyone.get("connect"))
+            if restricted
+            else base_everyone.get("connect"),
+        }
+        everyone = self._with_values(channel.overwrites_for(guild.default_role), everyone_values)
+        plan.append(
+            (
+                guild.default_role,
+                None if self._overwrite_is_empty(everyone) else everyone,
+                "部屋のロック・非表示" if restricted else "部屋の公開設定を戻す",
+            )
+        )
+
+        owner = None
+        if owner_id is not None:
+            owner = guild.get_member(int(owner_id))
+        if owner is None:
+            return plan
+        owner_values = (
+            {"view_channel": True, "connect": True, "speak": True}
+            if restricted
+            else {name: base_owner.get(name) for name in self.OWNER_FIELDS}
+        )
+        merged_owner = self._with_values(channel.overwrites_for(owner), owner_values)
+        plan.append(
+            (
+                owner,
+                None if self._overwrite_is_empty(merged_owner) else merged_owner,
+                "部屋主だけは入れるようにする" if restricted else "部屋主の個別許可を外す",
+            )
+        )
+        return plan
+
     async def apply_overwrites(
         self,
         guild: discord.Guild,
@@ -1309,34 +1602,22 @@ class TempVoice(commands.Cog):
         owner_id: int | None,
         locked: bool,
         hidden: bool,
-    ) -> None:
-        """`@everyone` の上書きと、部屋主だけの許可を付け直す（危険な権限は渡さない）。
+        saved: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """ロック・非表示の権限を付け直し、次に保存する「元の値」を返す。
 
-        メンバー個別の上書きは `discord.Member` を渡す必要がある（`discord.Object` では
-        `set_permissions` が `ValueError` になる）ため、いまのメンバーを引き直して使う。
+        `@everyone` と部屋主の、Bot が管理する項目だけを変える（メッセージの送信など
+        ほかの権限はそのまま）。メンバー個別の上書きには `discord.Member` が必要なので、
+        いまのメンバーを引き直して使う。
         """
-        owner = await self.member_or_none(guild, owner_id)
-        if not locked and not hidden:
-            await channel.set_permissions(guild.default_role, overwrite=None, reason="部屋の公開設定を戻す")
-            if owner is not None:
-                await channel.set_permissions(owner, overwrite=None, reason="部屋主の個別許可を外す")
-            return
-        await channel.set_permissions(
-            guild.default_role,
-            overwrite=discord.PermissionOverwrite(
-                view_channel=False if hidden else None,
-                connect=False,
-            ),
-            reason="部屋のロック・非表示",
-        )
-        if owner is None:
-            logger.warning("部屋主が見つからないため個別許可を付けられません guild=%s owner=%s", guild.id, owner_id)
-            return
-        await channel.set_permissions(
-            owner,
-            overwrite=discord.PermissionOverwrite(view_channel=True, connect=True, speak=True),
-            reason="部屋主だけは入れるようにする",
-        )
+        restricted = locked or hidden
+        originals = dict(saved or {})
+        if restricted and not originals:
+            originals = self.capture_overwrites(guild, channel, owner_id)
+        plan = self.planned_overwrites(guild, channel, owner_id=owner_id, locked=locked, hidden=hidden, saved=originals)
+        for target, overwrite, reason in plan:
+            await channel.set_permissions(target, overwrite=overwrite, reason=reason)
+        return originals if restricted else {}
 
     async def sync_owner_overwrites(
         self,
@@ -1345,31 +1626,50 @@ class TempVoice(commands.Cog):
         *,
         previous_owner_id: int | None,
         channel: Any,
-    ) -> None:
-        """部屋主が変わったとき、前の部屋主の許可を外して新しい部屋主を許可する。"""
+    ) -> tempvoice_service.TempRoom:
+        """部屋主が変わったとき、前の部屋主を元に戻し、新しい部屋主を許可する。
+
+        ロック・非表示中は「元の値」の控え（`saved_overwrites`）も部屋主に合わせて
+        入れ替え、解除したときに新しい部屋主の元の状態へ戻るようにする。
+        """
         if not isinstance(channel, discord.VoiceChannel):
-            return
+            return room
         if not room.locked and not room.hidden:
-            return
+            return room
+        saved = dict(room.saved_overwrites or {})
         if previous_owner_id is not None and previous_owner_id != room.owner_id:
             previous = await self.member_or_none(guild, previous_owner_id)
             if previous is not None:
+                base = saved.get("owner") if saved.get("owner_id") == previous_owner_id else {}
+                base = base if isinstance(base, dict) else {}
+                restore = self._with_values(
+                    channel.overwrites_for(previous), {name: base.get(name) for name in self.OWNER_FIELDS}
+                )
                 try:
-                    await channel.set_permissions(previous, overwrite=None, reason="部屋主が変わったため許可を外す")
+                    await channel.set_permissions(
+                        previous,
+                        overwrite=None if self._overwrite_is_empty(restore) else restore,
+                        reason="部屋主が変わったため許可を元に戻す",
+                    )
                 except (discord.Forbidden, discord.HTTPException):
-                    logger.info("前の部屋主の許可を外せませんでした channel=%s", room.channel_id)
+                    logger.info("前の部屋主の許可を戻せませんでした channel=%s", room.channel_id)
         owner = await self.member_or_none(guild, room.owner_id)
         if owner is None:
             logger.warning("新しい部屋主が見つかりません channel=%s owner=%s", room.channel_id, room.owner_id)
-            return
+            return room
+        saved["owner"] = self._managed_values(channel.overwrites_for(owner), self.OWNER_FIELDS)
+        saved["owner_id"] = room.owner_id
+        saved.setdefault("everyone", self._managed_values(None, self.EVERYONE_FIELDS))
+        granted = self._with_values(
+            channel.overwrites_for(owner), {"view_channel": True, "connect": True, "speak": True}
+        )
         try:
-            await channel.set_permissions(
-                owner,
-                overwrite=discord.PermissionOverwrite(view_channel=True, connect=True, speak=True),
-                reason="新しい部屋主を許可する",
-            )
+            await channel.set_permissions(owner, overwrite=granted, reason="新しい部屋主を許可する")
         except (discord.Forbidden, discord.HTTPException):
             logger.info("新しい部屋主の許可を付けられませんでした channel=%s", room.channel_id)
+            return room
+        updated = await tempvoice_service.update_room(self.bot.db, room.channel_id, saved_overwrites=saved)
+        return updated or room
 
     # ------------------------------------------------------------------ 起動時の掃除
     async def sync_orphans(self, guilds: list[discord.Guild] | None = None) -> dict[str, int]:
@@ -1380,39 +1680,37 @@ class TempVoice(commands.Cog):
         for guild in targets:
             settings = await tempvoice_service.get_settings(self.bot.db, guild.id)
             for room in await tempvoice_service.list_rooms(self.bot.db, guild.id):
-                channel = guild.get_channel(room.channel_id)
-                if channel is None:
-                    await tempvoice_service.remove_room(self.bot.db, room.channel_id)
-                    await self.delete_panel(guild, room)
-                    removed += 1
-                    continue
-                async with self._room_lock(room.channel_id):
-                    live = guild.get_channel(room.channel_id)
-                    if live is None:
-                        await tempvoice_service.remove_room(self.bot.db, room.channel_id)
-                        await self.delete_panel(guild, room)
-                        removed += 1
-                        continue
-                    members = self.human_members(live)
-                    if members:
-                        if room.owner_id not in {member.id for member in members}:
-                            await self.reassign_owner_if_needed(guild, room, members)
-                        kept += 1
-                        continue
-                    # 設定が無い（削除済み）なら、記録だけ残った 0 人の部屋は junk として消す。
-                    if settings.configured and not settings.cleanup_on_startup:
-                        kept += 1
-                        continue
-                    if not await tempvoice_service.remove_room(self.bot.db, room.channel_id):
-                        continue
-                    await self.delete_channel(live, reason="自動ボイスチャンネル: 起動時の孤児掃除")
-                    await self.delete_panel(guild, room)
-                    removed += 1
+                try:
+                    async with self._room_lock(room.channel_id):
+                        live = await self.fresh_voice_channel(guild, room.channel_id)
+                        if live is None:
+                            await tempvoice_service.remove_room(self.bot.db, room.channel_id)
+                            await self.delete_panel(guild, room)
+                            removed += 1
+                            continue
+                        members = self.human_members(live)
+                        if members:
+                            if room.owner_id not in {member.id for member in members}:
+                                await self.reassign_owner_if_needed(guild, room, members)
+                            kept += 1
+                            continue
+                        # 設定が無い（削除済み）なら、記録だけ残った 0 人の部屋は junk として消す。
+                        if settings.configured and not settings.cleanup_on_startup:
+                            kept += 1
+                            continue
+                        if await self.delete_empty_room(guild, room, reason="自動ボイスチャンネル: 起動時の孤児掃除"):
+                            removed += 1
+                        else:
+                            kept += 1
+                except Exception:  # noqa: BLE001 - 1 室の失敗で残りの掃除を止めない
+                    logger.exception("孤児掃除に失敗しました guild=%s channel=%s", guild.id, room.channel_id)
+                    kept += 1
         if removed:
             logger.info("自動ボイスチャンネルの孤児を掃除しました removed=%s kept=%s", removed, kept)
         return {"removed": removed, "kept": kept}
 
     # ------------------------------------------------------------------ 共通処理
+    @commands.Cog.listener()
     async def on_interaction(self, interaction: discord.Interaction) -> None:
         """Modal の提出を、登録の寿命に依存せず受け付ける（検証と同じ方針）。"""
         if interaction.type is not discord.InteractionType.modal_submit:
@@ -1491,6 +1789,14 @@ class TempVoice(commands.Cog):
                 logger.info("パネルを直接更新できなかったため、取り直して更新します channel=%s", room.channel_id)
         await self.refresh_panel(guild, room, channel=channel)
 
+    async def defer(self, interaction: discord.Interaction) -> None:
+        """応答を保留する（3 秒ルール対策。失敗しても処理は続ける）。"""
+        try:
+            if not interaction.response.is_done():
+                await interaction.response.defer(ephemeral=True)
+        except Exception:  # noqa: BLE001 - 応答済み・期限切れでも処理を止めない
+            logger.debug("interaction の応答を保留できませんでした")
+
     async def respond(self, interaction: discord.Interaction, embed: discord.Embed, *, force: bool = False) -> None:
         """1 回目は `response`、2 回目以降は `followup` で返す（ephemeral）。"""
         if not force:
@@ -1513,14 +1819,26 @@ class TempVoice(commands.Cog):
         except (discord.Forbidden, discord.HTTPException):
             logger.info("部屋を作れなかった理由を DM で送れませんでした user=%s", getattr(member, "id", None))
 
-    async def delete_channel(self, channel: Any, *, reason: str) -> None:
-        """チャンネルを消す（すでに無い・権限が無いときは記録だけ）。"""
+    async def fresh_voice_channel(self, guild: discord.Guild, channel_id: int) -> Any:
+        """いまのボイスチャンネルを取り直す（消えていれば `None`）。"""
+        channel = guild.get_channel(int(channel_id))
+        if channel is None:
+            try:
+                channel = await guild.fetch_channel(int(channel_id))
+            except (discord.NotFound, discord.Forbidden, discord.HTTPException):
+                return None
+        return channel if isinstance(channel, discord.VoiceChannel) else None
+
+    async def delete_channel(self, channel: Any, *, reason: str) -> bool:
+        """チャンネルを消す（消せた・すでに無いなら `True`、権限不足などは `False`）。"""
         try:
             await channel.delete(reason=reason)
         except discord.NotFound:
-            return
+            return True
         except (discord.Forbidden, discord.HTTPException):
             logger.warning("部屋を削除できませんでした channel=%s", getattr(channel, "id", None))
+            return False
+        return True
 
     async def record(
         self,

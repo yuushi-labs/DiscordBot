@@ -18,9 +18,11 @@
 
 from __future__ import annotations
 
+import json
 import re
+import sqlite3
 import unicodedata
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Any
 
@@ -95,6 +97,8 @@ class TempRoom:
     user_limit: int = 0
     locked: bool = False
     hidden: bool = False
+    # ロック・非表示にする前の `@everyone` / 部屋主の権限の値（解除したら元に戻す）。
+    saved_overwrites: dict[str, Any] = field(default_factory=dict)
     created_at: str = ""
     updated_at: str = ""
 
@@ -139,6 +143,17 @@ def _row_to_settings(row: Any) -> TempVoiceSettings:
     )
 
 
+def _json_object(value: Any) -> dict[str, Any]:
+    """DB の JSON 列を辞書にする（壊れた値・配列は空）。"""
+    if isinstance(value, dict):
+        return value
+    try:
+        loaded = json.loads(value or "{}")
+    except (TypeError, ValueError):
+        return {}
+    return loaded if isinstance(loaded, dict) else {}
+
+
 def _row_to_room(row: Any) -> TempRoom:
     return TempRoom(
         channel_id=int(row["channel_id"]),
@@ -151,6 +166,7 @@ def _row_to_room(row: Any) -> TempRoom:
         user_limit=_safe_int(row["user_limit"]) or 0,
         locked=bool(row["locked"]),
         hidden=bool(row["hidden"]),
+        saved_overwrites=_json_object(row["saved_overwrites"]),
         created_at=str(row["created_at"] or ""),
         updated_at=str(row["updated_at"] or ""),
     )
@@ -300,11 +316,34 @@ def owner_after_leave(
     if not candidates:
         return None
 
-    def _sort_key(item: tuple[int, int | None]) -> tuple[int, int]:
+    def _sort_key(item: tuple[int, int | None]) -> tuple[int, float, int]:
         user_id, key = item
-        return (key if key is not None else 1 << 62, user_id)
+        return (0, float(key), user_id) if key is not None else (1, 0.0, user_id)
 
-    return min(candidates, key=_sort_key)[0]
+    return sorted(candidates, key=_sort_key)[0][0]
+
+
+def owner_candidates(
+    owner_id: int,
+    members: list[tuple[int, int | None]],
+    *,
+    owner_still_present: bool,
+) -> list[int]:
+    """部屋主が退出したときに、次の部屋主になれる人を順番に返す（純粋関数）。
+
+    `members` は `(ユーザー ID, 部屋に入った時刻の並び替えキー)`（Bot は呼び出し側で除外する）。
+    早く入った人を先にし、時刻が分からない人は後ろ（ID の小さい順）にする。
+    呼び出し側は、すでに別の部屋の部屋主である人を飛ばして次の人へ進める。
+    """
+    if owner_still_present:
+        return []
+    candidates = [(user_id, key) for user_id, key in members if user_id != owner_id]
+
+    def _sort_key(item: tuple[int, int | None]) -> tuple[int, float, int]:
+        user_id, key = item
+        return (0, float(key), user_id) if key is not None else (1, 0.0, user_id)
+
+    return [user_id for user_id, _ in sorted(candidates, key=_sort_key)]
 
 
 # --------------------------------------------------------------------------- #
@@ -492,6 +531,7 @@ async def add_room(
     control_message_id: int | None = None,
     name: str = "",
     user_limit: int = 0,
+    saved_overwrites: dict[str, Any] | None = None,
     now: datetime | None = None,
 ) -> TempRoom:
     """作った部屋を記録する（1 人 1 部屋。すでに持っていれば `ValueError`）。"""
@@ -511,8 +551,9 @@ async def add_room(
                 """
                 INSERT INTO temp_voice_channels (
                     channel_id, guild_id, owner_id, hub_channel_id, control_channel_id,
-                    control_message_id, name, user_limit, locked, hidden, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, 0, ?, ?)
+                    control_message_id, name, user_limit, locked, hidden, saved_overwrites,
+                    created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, 0, ?, ?, ?)
                 ON CONFLICT(channel_id) DO UPDATE SET
                     guild_id = excluded.guild_id,
                     owner_id = excluded.owner_id,
@@ -521,6 +562,7 @@ async def add_room(
                     control_message_id = excluded.control_message_id,
                     name = excluded.name,
                     user_limit = excluded.user_limit,
+                    saved_overwrites = excluded.saved_overwrites,
                     updated_at = excluded.updated_at
                 """,
                 (
@@ -532,6 +574,7 @@ async def add_room(
                     _safe_int(control_message_id),
                     str(name or "")[:ROOM_NAME_LIMIT],
                     int(user_limit),
+                    json.dumps(saved_overwrites or {}, ensure_ascii=False),
                     moment,
                     moment,
                 ),
@@ -643,6 +686,7 @@ async def update_room(
     user_limit: int | None = None,
     locked: bool | None = None,
     hidden: bool | None = None,
+    saved_overwrites: dict[str, Any] | None = None,
     control_channel_id: int | None = None,
     control_message_id: int | None = None,
 ) -> TempRoom | None:
@@ -662,6 +706,9 @@ async def update_room(
     if hidden is not None:
         assignments.append("hidden = ?")
         values.append(1 if hidden else 0)
+    if saved_overwrites is not None:
+        assignments.append("saved_overwrites = ?")
+        values.append(json.dumps(saved_overwrites, ensure_ascii=False))
     if control_channel_id is not None:
         assignments.append("control_channel_id = ?")
         values.append(int(control_channel_id))
@@ -692,18 +739,22 @@ async def claim_owner(db: Database, channel_id: int, new_owner_id: int, *, expec
     if expected_owner_id is not None and int(expected_owner_id) == new_owner_id:
         return False
     now = _iso(_now())
-    if expected_owner_id is None:
-        # 「いまの部屋主は誰でもよい（行方不明）」— ただし自分自身へは譲らない。
+    try:
+        if expected_owner_id is None:
+            # 「いまの部屋主は誰でもよい（行方不明）」— ただし自分自身へは譲らない。
+            rows = await db.write(
+                "UPDATE temp_voice_channels SET owner_id = ?, updated_at = ? WHERE channel_id = ? AND owner_id <> ?",
+                (new_owner_id, now, channel_id, new_owner_id),
+            )
+            return bool(rows)
         rows = await db.write(
-            "UPDATE temp_voice_channels SET owner_id = ?, updated_at = ? WHERE channel_id = ? AND owner_id <> ?",
-            (new_owner_id, now, channel_id, new_owner_id),
+            "UPDATE temp_voice_channels SET owner_id = ?, updated_at = ? WHERE channel_id = ? AND owner_id = ?",
+            (new_owner_id, now, channel_id, int(expected_owner_id)),
         )
         return bool(rows)
-    rows = await db.write(
-        "UPDATE temp_voice_channels SET owner_id = ?, updated_at = ? WHERE channel_id = ? AND owner_id = ?",
-        (new_owner_id, now, channel_id, int(expected_owner_id)),
-    )
-    return bool(rows)
+    except sqlite3.IntegrityError:
+        # その人がすでに別の部屋の部屋主（1 人 1 部屋の一意索引）。レースに負けたのとは区別する。
+        raise ValueError("この人はすでに別の部屋の部屋主です。") from None
 
 
 async def _read_room_with_conn(conn: Any, channel_id: int) -> TempRoom | None:

@@ -181,16 +181,16 @@ def guild_validation_snapshot(guild: discord.Guild) -> dict[str, Any]:
                 "id": channel.id,
                 "name": channel.name,
                 "type": str(channel.type),
+                # 所属するカテゴリ（自動ボイスチャンネルの投稿先の代替を探すのに使う）。
+                "category_id": getattr(channel, "category_id", None),
                 # `@everyone` が閲覧できない（非公開）か。ログ送信先の検証に使う（None は確認不能）。
                 "private": channel_is_private_for_everyone(channel, guild),
                 # スターボードの転載元の検証に使う（NSFW・「見る」を拒否された人がいるか）。
                 "nsfw": bool(getattr(channel, "nsfw", False)),
                 "restricted": channel_has_view_deny(channel),
                 # 自動ボイスチャンネルの画面で、いま部屋にいる人（部屋主の表示名）を出すために使う。
-                # ボイスチャンネル以外は空（テキストには `members` が無い）。
-                "voice_members": [
-                    {"id": member.id, "name": member.display_name} for member in getattr(channel, "members", None) or []
-                ],
+                # テキストチャンネルの `members` は「見られる人全員」を返して重いので、声のチャンネルだけ。
+                "voice_members": voice_members_payload(channel),
             }
             for channel in guild.channels
         ],
@@ -215,10 +215,31 @@ def guild_validation_snapshot(guild: discord.Guild) -> dict[str, Any]:
     }
 
 
-def snapshot_payload(guild: discord.Guild) -> dict[str, Any]:
-    """構成バックアップ用にチャンネル・ロール・権限を JSON 化する（保存は services/backup）。"""
+def voice_members_payload(channel: Any) -> list[dict[str, Any]]:
+    """ボイスチャンネルにいる人（ID と表示名）。声のチャンネル以外は空。"""
+    if str(getattr(channel, "type", "")) != "voice":
+        return []
+    return [{"id": member.id, "name": member.display_name} for member in getattr(channel, "members", None) or []]
+
+
+async def tempvoice_room_ids(db: Any, guild_id: int) -> set[int]:
+    """構成スナップショットから外す、自動ボイスチャンネルの部屋 ID。"""
+    from services import tempvoice as tempvoice_service
+
+    return {room.channel_id for room in await tempvoice_service.list_rooms(db, guild_id)}
+
+
+def snapshot_payload(guild: discord.Guild, *, exclude_channel_ids: set[int] | None = None) -> dict[str, Any]:
+    """構成バックアップ用にチャンネル・ロール・権限を JSON 化する（保存は services/backup）。
+
+    `exclude_channel_ids` は構成として保存しないチャンネル（自動ボイスチャンネルの部屋は
+    一時的なので、復元で空の部屋を作り直さないように外す）。
+    """
+    excluded = {int(channel_id) for channel_id in exclude_channel_ids or set()}
     channels = []
     for channel in guild.channels:
+        if int(channel.id) in excluded:
+            continue
         overwrites = []
         for target, overwrite in getattr(channel, "overwrites", {}).items():
             allow, deny = overwrite.pair()

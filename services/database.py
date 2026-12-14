@@ -801,7 +801,8 @@ CREATE INDEX IF NOT EXISTS idx_verify_challenges_expires
 # - `tempvoice_settings` はギルドごとに 1 件。ハブ VC（入室すると部屋ができる VC）・作成先の
 #   カテゴリ・コントロールパネルの投稿先・部屋名のテンプレート・既定の人数制限・同時部屋数の
 #   上限・空室の自動削除・起動時の孤児掃除を持つ。既定は OFF（明示 opt-in）。
-# - `temp_voice_channels` は「いま生きている部屋」の記録。パネルのメッセージ ID から部屋を
+# - `temp_voice_channels` は「いま生きている部屋」の記録（ロック・非表示にする前の
+#   `@everyone` と部屋主の権限の値を `saved_overwrites` に残し、解除したら元へ戻す）。パネルのメッセージ ID から部屋を
 #   引けるようにし（`custom_id` に動的な値を埋めない）、再起動後もボタンが動くようにする。
 # - `(guild_id, owner_id)` の一意索引で 1 人 1 部屋を DB でも守る（Cog のロックをすり抜けても
 #   2 つ目の部屋を登録できない）。部屋の削除は行を消せた 1 回だけがチャンネルを消す。
@@ -833,6 +834,7 @@ CREATE TABLE IF NOT EXISTS temp_voice_channels (
     user_limit         INTEGER NOT NULL DEFAULT 0,
     locked             INTEGER NOT NULL DEFAULT 0,
     hidden             INTEGER NOT NULL DEFAULT 0,
+    saved_overwrites   TEXT    NOT NULL DEFAULT '{}',
     created_at         TEXT    NOT NULL,
     updated_at         TEXT    NOT NULL
 );

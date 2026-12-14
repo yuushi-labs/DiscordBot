@@ -25,6 +25,7 @@ from cogs.ui import (
     role_assign_problem,
     snapshot_payload,
     success_embed,
+    tempvoice_room_ids,
     warning_embed,
     welcome_resume_problem,
 )
@@ -1452,7 +1453,10 @@ class DashboardView(discord.ui.View):
             snapshot = await create_snapshot(
                 self.bot.db,
                 guild_id=interaction.guild.id,
-                payload=snapshot_payload(interaction.guild),
+                payload=snapshot_payload(
+                    interaction.guild,
+                    exclude_channel_ids=await tempvoice_room_ids(self.bot.db, interaction.guild.id),
+                ),
                 created_by=interaction.user.id,
             )
         except BackupLimitReached as exc:
