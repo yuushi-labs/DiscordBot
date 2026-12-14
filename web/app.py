@@ -3080,7 +3080,8 @@ def create_app(
                 else:
                     require_text_channel(guild_id, channel_id, label="固定メッセージのチャンネル")
             else:
-                require_text_channel(guild_id, channel_id, label="固定メッセージのチャンネル")
+                # 一時停止・OFF 中の登録は投稿しないので、種類だけを確かめる。
+                require_text_channel(guild_id, channel_id, label="固定メッセージのチャンネル", require_bot_post=False)
             if action == "pause":
                 changed = await sticky_service.set_paused(
                     database, guild_id, channel_id, paused=True, actor_id=_to_int(session.user_id)
