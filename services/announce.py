@@ -577,31 +577,37 @@ async def delete(db: Database, guild_id: int, announcement_id: int) -> bool:
     return bool(removed)
 
 
-async def claim_slot(
-    db: Database,
-    announcement_id: int,
-    *,
-    slot: str,
-    next_at: str,
-    sent_at: str | None = None,
-) -> bool:
+async def claim_slot(db: Database, announcement_id: int, *, slot: str, next_at: str) -> bool:
     """その回の送信権を確保する（確保できた 1 回だけが `True`）。
 
     `last_slot` が同じ回のままなら `rowcount` が 0 になり、二重送信しない。
     確保と同時に次の回へ `next_run_at` を進める（送信に失敗しても、同じ回を
-    何度も試して連投しない）。
+    何度も試して連投しない）。送信できたかは `mark_sent()` で別に記録する
+    （確保しただけで送れなかった回を「最終送信」に出さない）。
     """
-    moment = sent_at or _now()
+    moment = _now()
     updated = await db.write(
         """
         UPDATE announcements
-        SET last_slot = ?, last_sent_at = ?, sent_count = sent_count + 1,
-            next_run_at = ?, updated_at = ?, last_error = ''
+        SET last_slot = ?, next_run_at = ?, updated_at = ?, last_error = ''
         WHERE id = ? AND (last_slot IS NULL OR last_slot != ?)
         """,
-        (slot, moment, next_at, moment, int(announcement_id), slot),
+        (slot, next_at, moment, int(announcement_id), slot),
     )
     return bool(updated)
+
+
+async def mark_sent(db: Database, announcement_id: int, *, sent_at: str | None = None) -> None:
+    """送信できた回を記録する（最終送信時刻と送信回数）。"""
+    moment = sent_at or _now()
+    await db.write(
+        """
+        UPDATE announcements
+        SET last_sent_at = ?, sent_count = sent_count + 1, last_error = '', updated_at = ?
+        WHERE id = ?
+        """,
+        (moment, moment, int(announcement_id)),
+    )
 
 
 async def mark_error(db: Database, announcement_id: int, reason: str, *, next_at: str) -> None:

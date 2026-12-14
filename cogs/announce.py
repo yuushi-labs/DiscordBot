@@ -276,6 +276,7 @@ class Announce(commands.Cog):
             logger.exception("定期アナウンスの送信に失敗しました id=%s", item.id)
             await announce_service.mark_error(self.bot.db, item.id, "Discord への送信に失敗しました。", next_at=next_at)
             return False
+        await announce_service.mark_sent(self.bot.db, item.id)
         await self.record_event(
             item.guild_id,
             event_type="announce_sent",

@@ -242,8 +242,13 @@ async def test_claim_slot_allows_one_send_per_occurrence(db: Database) -> None:
         is False
     ), "同じ回は二度確保できない"
     stored = await announce_service.get(db, GUILD, item.id)
-    assert stored is not None and stored.sent_count == 1
+    assert stored is not None
+    assert stored.sent_count == 0, "確保しただけでは送信回数に数えない"
+    assert stored.last_sent_at is None
     assert stored.next_run_at == "2026-12-16T00:00:00+00:00"
+    await announce_service.mark_sent(db, item.id)
+    stored = await announce_service.get(db, GUILD, item.id)
+    assert stored is not None and stored.sent_count == 1 and stored.last_sent_at is not None
     # 次の回は確保できる。
     assert (
         await announce_service.claim_slot(db, item.id, slot="2026-12-16T09:00", next_at="2026-12-17T00:00:00+00:00")
