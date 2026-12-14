@@ -248,13 +248,18 @@ class Tags(commands.Cog):
         expected_author = None if is_moderator else tag.author_id
         removed = await tag_service.delete_tag(self.bot.db, ctx.guild.id, tag.name, expected_author_id=expected_author)
         if not removed:
+            # 上書きされたのか、すでに削除されていたのかを取り違えないよう、もう一度読む。
+            current = await tag_service.get_tag(self.bot.db, ctx.guild.id, tag.name)
+            if current is None:
+                reason = "確認してから削除するまでの間に、ほかの人がこのタグを削除しました。"
+            else:
+                reason = (
+                    "確認してから削除するまでの間に、ほかの人がこのタグを上書きしました。"
+                    "`/tag get 名前` で内容を見てから、もう一度お試しください。"
+                )
             await personal_reply(
                 ctx,
-                embed=error_embed(
-                    "削除できませんでした",
-                    "確認してから削除するまでの間に、ほかの人がこのタグを上書きしました。"
-                    "`/tag get 名前` で内容を見てから、もう一度お試しください。",
-                ),
+                embed=error_embed("削除できませんでした", reason),
                 mention_author=False,
             )
             return

@@ -265,19 +265,17 @@ class Announce(commands.Cog):
         """
         schedule = item.parsed_schedule
         slot, next_at = announce_service.slot_key(schedule, item.timezone)
-        # 確保した設定の世代。この世代が変わるまでに行われた送信の結果だけを記録する
-        # （見出し・名前だけの編集でも、古い送信の結果を新しい設定に書かない）。
-        claimed = item.revision
         if not await announce_service.claim_slot(
             self.bot.db,
             item.id,
             slot=slot,
             next_at=next_at,
             expected_next_at=item.next_run_at,
-            expected_revision=claimed,
+            # 読んだときの設定の世代と違えば確保しない（見出し・名前だけの編集も含む）。
+            expected_revision=item.revision,
         ):
             return False
-        prepared = await self._prepare(item, next_at=next_at, slot=slot, revision=claimed)
+        prepared = await self._prepare(item, next_at=next_at, slot=slot)
         if prepared is None:
             return False
         channel, item = prepared
@@ -290,6 +288,9 @@ class Announce(commands.Cog):
             return False
         item = final
         schedule = item.parsed_schedule
+        # 実際に送る内容の世代。送信の記録もこの世代に対して行う（送った内容と記録を一致させ、
+        # 送信を待つ間にさらに関係ない編集があった場合だけ記録をあきらめる）。
+        sent_revision = item.revision
         try:
             await channel.send(embed=deliver_embed(item), allowed_mentions=discord.AllowedMentions.none())
         except discord.HTTPException:
@@ -300,11 +301,11 @@ class Announce(commands.Cog):
                 "Discord への送信に失敗しました。",
                 next_at=next_at,
                 slot=slot,
-                revision=claimed,
+                revision=sent_revision,
             )
             return False
         try:
-            await announce_service.mark_sent(self.bot.db, item.id, slot=slot, revision=claimed)
+            await announce_service.mark_sent(self.bot.db, item.id, slot=slot, revision=sent_revision)
         except Exception:
             # 送信は成功している。記録の失敗で監査イベントまで落とさない。
             logger.exception("定期アナウンスの送信記録に失敗しました id=%s", item.id)
@@ -328,11 +329,11 @@ class Announce(commands.Cog):
         *,
         next_at: str,
         slot: str,
-        revision: int,
     ) -> tuple[discord.abc.Messageable, announce_service.Announcement] | None:
         """確保した回について最新の設定を読み、投稿先の解決と権限の確認をする。
 
-        使えないときは理由を記録して `None` を返す（送信しない）。
+        使えないときは理由を記録して `None` を返す（送信しない）。理由は読んだ時点の
+        設定の世代に記録するので、その後にさらに編集された場合は上書きしない。
         """
         latest = await announce_service.get(self.bot.db, item.guild_id, item.id)
         if latest is None or not latest.enabled:
@@ -346,7 +347,6 @@ class Announce(commands.Cog):
                 "投稿先のチャンネルが見つかりません（削除された可能性があります）。",
                 next_at=next_at,
                 slot=slot,
-                revision=revision,
                 summary="投稿先が見つからず送信できませんでした",
             )
             return None
@@ -356,7 +356,7 @@ class Announce(commands.Cog):
             permissions = channel.permissions_for(member)
             if not (permissions.send_messages and permissions.embed_links):
                 reason = "投稿先に「メッセージを送信」「埋め込みリンク」の権限がありません。"
-                await self._report_failure(item, reason, next_at=next_at, slot=slot, revision=revision, summary=reason)
+                await self._report_failure(item, reason, next_at=next_at, slot=slot, summary=reason)
                 return None
         return channel, item
 
@@ -367,11 +367,12 @@ class Announce(commands.Cog):
         *,
         next_at: str,
         slot: str,
-        revision: int,
         summary: str,
     ) -> None:
-        """送れなかった理由を残す（設定が変わっていた場合は何も書かない）。"""
-        await announce_service.mark_error(self.bot.db, item.id, reason, next_at=next_at, slot=slot, revision=revision)
+        """送れなかった理由を残す（その後に設定が変わっていた場合は何も書かない）。"""
+        await announce_service.mark_error(
+            self.bot.db, item.id, reason, next_at=next_at, slot=slot, revision=item.revision
+        )
         await self.record_event(
             item.guild_id,
             event_type="announce_admin_action",

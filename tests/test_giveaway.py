@@ -483,3 +483,25 @@ async def test_start_command_leaves_no_active_orphan_when_the_draw_fails(bot, db
     stored = await giveaway.get(db, 901)
     assert stored is None, "描画に失敗した登録を取り消す"
     message.delete.assert_awaited_once()
+
+
+async def test_web_create_discards_when_the_activation_fails(bot, db, monkeypatch):
+    """描画後の有効化が失敗しても、開催中表示のまま使えない抽選を残さない。"""
+    cog: Giveaway = bot.get_cog("Giveaway")
+    guild = _guild()
+    channel = _channel(guild)
+    guild.get_member.return_value = _member()
+    _wire(bot, guild, channel)
+
+    async def broken_activate(_db, _message_id):
+        raise RuntimeError("database is locked")
+
+    monkeypatch.setattr(giveaway, "activate", broken_activate)
+
+    result = await cog.web_create(
+        GUILD, channel_id=CHANNEL_ID, prize="景品", winners=1, seconds=3600, actor_id=1, actor_name="実行者"
+    )
+
+    assert result["ok"] is False
+    assert await giveaway.get(db, 900) is None, "有効化できなかった登録を取り消す"
+    channel.send.return_value.delete.assert_awaited_once()

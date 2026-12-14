@@ -630,8 +630,11 @@ async def test_deliver_sends_the_title_edited_between_the_check_and_the_send(bot
     channel.send.assert_awaited_once()
     assert channel.send.await_args.kwargs["embed"].title == "新しい見出し"
     stored = await announce_service.get(db, GUILD, item.id)
-    assert stored is not None and stored.sent_count == 0, "編集前の世代のため送信回数は増やさない"
+    assert stored is not None
     assert stored.last_slot is not None, "送った回は確保済み"
+    # 送ったのは編集後の内容なので、送信の記録も編集後の世代に対して行う。
+    assert stored.sent_count == 1
+    assert stored.last_sent_slot == stored.last_slot
 
 
 async def test_deliver_skips_when_disabled_right_before_the_send(bot, db: Database, monkeypatch) -> None:

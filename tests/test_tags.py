@@ -141,3 +141,29 @@ async def test_tag_delete_by_a_moderator_removes_someone_elses_tag(bot, db):
 
     assert "削除しました" in ctx.reply.await_args.kwargs["embed"].title
     assert await tags.get_tag(db, 1, "other") is None
+
+
+async def test_tag_delete_reports_when_the_tag_was_already_removed(bot, db, monkeypatch):
+    """削除しようとしたら既に消えていた（上書きではない）場合も、理由を取り違えない。"""
+    cog = bot.get_cog("Tags")
+    await tags.set_tag(db, guild_id=1, name="gone", content="本文", author_id=5)
+    stale = tags.Tag(guild_id=1, name="gone", content="本文", author_id=5)
+    real_get = tags.get_tag
+    calls = {"n": 0}
+
+    async def stale_get(_db, _guild_id, _name):
+        # 最初の読み取りだけ「削除前」のタグを返し、そのあとは実際の DB を読む。
+        calls["n"] += 1
+        return stale if calls["n"] == 1 else await real_get(_db, _guild_id, _name)
+
+    monkeypatch.setattr(_loaded_tags_cog_module().tag_service, "get_tag", stale_get)
+    # 確認したあとに、ほかの人がタグを削除した。
+    await tags.delete_tag(db, 1, "gone")
+    ctx = _ctx(db, _member(5))
+
+    await cog.delete_tag.callback(cog, ctx, "gone")
+
+    embed = ctx.reply.await_args.kwargs["embed"]
+    assert "削除できませんでした" in embed.title
+    assert "削除しました" in embed.description
+    assert "上書き" not in embed.description

@@ -433,8 +433,15 @@ class Giveaway(commands.Cog):
             logger.exception("抽選メッセージを更新できませんでした: %s", message.id)
             await self._discard(message)
             return None
-        if not await giveaway_service.activate(self.bot.db, message.id):
-            # 登録が行方不明（別の処理が取り消した）。準備中の投稿を残さない。
+        try:
+            activated = await giveaway_service.activate(self.bot.db, message.id)
+        except Exception:
+            # 開催中にできなかった（DB エラーなど）。開催中表示のまま使えない抽選を
+            # 残さず、投稿と登録を取り消してやり直せる状態に戻す。
+            logger.exception("準備中の抽選を開催中にできませんでした: %s", message.id)
+            activated = False
+        if not activated:
+            # 登録が行方不明（別の処理が取り消した）か、開催中にできなかった。
             logger.warning("準備中の抽選を開催中にできませんでした: %s", message.id)
             await self._discard(message)
             return None
