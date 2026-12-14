@@ -1174,8 +1174,10 @@ async def test_startup_cleanup_can_be_turned_off(bot):
     room = await make_room(bot, guild, owner)
     guild.get_channel(room.channel_id)._test_members.clear()
     await tempvoice_service.add_room(bot.db, GUILD, 5555, 703)
+    cog = temp_voice_cog(bot)
+    boot_before_rooms(cog)  # 起動前から残っていた空室として点検する（掃除 OFF だけで残ること）
 
-    result = await temp_voice_cog(bot).sync_orphans([guild])
+    result = await cog.sync_orphans([guild])
 
     assert result == {"removed": 1, "kept": 1}  # 消えたチャンネルの記録だけ消す
     assert await tempvoice_service.get_room(bot.db, room.channel_id) is not None
