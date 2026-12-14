@@ -17,7 +17,7 @@ from typing import Any
 
 import aiosqlite
 
-SCHEMA_VERSION = 24
+SCHEMA_VERSION = 26
 
 SCHEMA_V1 = """
 CREATE TABLE IF NOT EXISTS schema_version (
@@ -848,6 +848,58 @@ CREATE INDEX IF NOT EXISTS idx_temp_voice_channels_guild
 """
 
 
+# v25: 定期アナウンス（毎日・毎週の決まった時刻に自動投稿する）。
+#
+# - 1 行 = 1 つのアナウンス。`guild_id` + `name` で一意（同じ名前を二重に作らない）。
+# - `schedule` は正規形の文字列（`daily 09:00` / `weekly mon 09:00`）、`timezone` は
+#   IANA 名（既定 `Asia/Tokyo`）。時刻はこのタイムゾーンで解釈し、次回は `next_run_at`
+#   （UTC の ISO 8601）に持つ。夏時間は `zoneinfo` で毎回計算し直す。
+# - `last_slot` は「送信した回」の時刻（UTC の ISO 8601。例: `2026-12-15T00:00:00+00:00`）。
+#   送信の前にこの列を条件付き UPDATE で確保する（冪等キー）ため、ループの重複・
+#   再起動・Web からの同時操作でも同じ回を二度投稿しない。
+# - 既定は停止（`enabled = 0`）。ギルドの管理者が明示的に ON にしたときだけ投稿する。
+SCHEMA_V25 = """
+CREATE TABLE IF NOT EXISTS announcements (
+    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+    guild_id     INTEGER NOT NULL,
+    name         TEXT    NOT NULL,
+    channel_id   INTEGER NOT NULL,
+    schedule     TEXT    NOT NULL,
+    timezone     TEXT    NOT NULL DEFAULT 'Asia/Tokyo',
+    title        TEXT    NOT NULL DEFAULT '',
+    content      TEXT    NOT NULL,
+    enabled      INTEGER NOT NULL DEFAULT 0,
+    next_run_at  TEXT,
+    last_slot    TEXT,
+    last_sent_at TEXT,
+    sent_count   INTEGER NOT NULL DEFAULT 0,
+    last_error   TEXT    NOT NULL DEFAULT '',
+    created_by   INTEGER,
+    created_at   TEXT    NOT NULL,
+    updated_at   TEXT    NOT NULL,
+    updated_by   INTEGER
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_announcements_guild_name
+    ON announcements (guild_id, name);
+CREATE INDEX IF NOT EXISTS idx_announcements_due
+    ON announcements (enabled, next_run_at);
+"""
+
+
+# v26: 定期アナウンスの設定世代と「送信済みの回」の重複記録を防ぐ。
+#
+# - `revision` は設定の世代（作成時 1、設定を変えるたびに +1）。送信の権利を確保した
+#   とき（`claim_slot`）の世代を、送信の記録（`mark_sent`）と失敗の記録（`mark_error`）の
+#   条件にも使う。`next_run_at` や `last_slot` を変えない本文・見出し・名前だけの編集の後に、
+#   編集前から走っていた送信の結果が新しい設定を上書きしない。
+# - `last_sent_slot` は「最後に送信を記録した回」（ローカルの予定時刻）。`mark_sent` の条件に
+#   入れて同じ回を二度数えないようにする（`sent_count` の二重計上を防ぐ）。
+SCHEMA_V26 = """
+ALTER TABLE announcements ADD COLUMN revision INTEGER NOT NULL DEFAULT 1;
+ALTER TABLE announcements ADD COLUMN last_sent_slot TEXT;
+"""
+
+
 MIGRATIONS: tuple[tuple[int, str], ...] = (
     (1, SCHEMA_V1),
     (2, SCHEMA_V2),
@@ -873,6 +925,8 @@ MIGRATIONS: tuple[tuple[int, str], ...] = (
     (22, SCHEMA_V22),
     (23, SCHEMA_V23),
     (24, SCHEMA_V24),
+    (25, SCHEMA_V25),
+    (26, SCHEMA_V26),
 )
 
 

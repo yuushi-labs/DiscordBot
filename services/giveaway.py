@@ -109,7 +109,13 @@ async def create(
     winners: int = 1,
     now: datetime | None = None,
     required_role_id: int | None = None,
+    ended: bool = False,
 ) -> Giveaway:
+    """抽選を登録する。
+
+    `ended=True` は「まだ開催中ではない」準備中の行（描画に成功するまで自動締切の
+    対象にしない）。投稿を描画したら `activate()` で開催中にする。
+    """
     if seconds <= 0:
         raise ValueError("締切は 1 秒以上後にしてください。")
     ends_at = timeutil.iso_after(timeutil.clamp_seconds(seconds), now=now)
@@ -123,12 +129,13 @@ async def create(
         ends_at=ends_at,
         created_at=_now(),
         required_role_id=int(required_role_id) if required_role_id is not None else None,
+        ended=bool(ended),
     )
     await db.write(
         """
         INSERT INTO giveaways
             (message_id, guild_id, channel_id, host_id, prize, winners, ends_at, ended, created_at, required_role_id)
-        VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, ?)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(message_id) DO NOTHING
         """,
         (
@@ -139,6 +146,7 @@ async def create(
             giveaway.prize,
             giveaway.winners,
             giveaway.ends_at,
+            1 if giveaway.ended else 0,
             giveaway.created_at,
             giveaway.required_role_id,
         ),
@@ -354,6 +362,29 @@ async def update(
             (new_prize, new_winners, ends_at, int(message_id)),
         )
     return await get(db, message_id)
+
+
+async def activate(db: Database, message_id: int) -> bool:
+    """準備中（`ended = 1`）で登録した抽選を開催中にする。
+
+    投稿の描画に成功したときだけ呼ぶ。準備中の行は `due()` の対象にならないため、
+    描画に失敗したまま終了しても「当選者 0 人の結果」が流れることはない。
+    """
+    updated = await db.write(
+        "UPDATE giveaways SET ended = 0 WHERE message_id = ? AND ended = 1",
+        (int(message_id),),
+    )
+    return bool(updated)
+
+
+async def remove(db: Database, message_id: int) -> bool:
+    """抽選の登録を取り消す（Web からの開始が途中で失敗したときの後始末）。"""
+    async with db.transaction() as conn:
+        await conn.execute("DELETE FROM giveaway_entries WHERE message_id = ?", (int(message_id),))
+        cursor = await conn.execute("DELETE FROM giveaways WHERE message_id = ?", (int(message_id),))
+        removed = cursor.rowcount
+        await cursor.close()
+    return bool(removed)
 
 
 async def save_winners(db: Database, message_id: int, winners: list[int]) -> None:

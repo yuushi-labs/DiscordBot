@@ -229,10 +229,11 @@ class Tags(commands.Cog):
                 ctx, embed=error_embed("タグが見つかりません", f"`{name}` は登録されていません。"), mention_author=False
             )
             return
-        can_delete = tag.author_id == ctx.author.id or (
-            isinstance(ctx.author, discord.Member)
-            and (ctx.author.guild_permissions.administrator or ctx.author.guild_permissions.manage_messages)
+        # モデレーターかどうかは実際の権限で決める（作者でも権限があれば無条件に消せる）。
+        is_moderator = isinstance(ctx.author, discord.Member) and (
+            ctx.author.guild_permissions.administrator or ctx.author.guild_permissions.manage_messages
         )
+        can_delete = is_moderator or tag.author_id == ctx.author.id
         if not can_delete:
             await personal_reply(
                 ctx,
@@ -242,7 +243,26 @@ class Tags(commands.Cog):
                 mention_author=False,
             )
             return
-        await tag_service.delete_tag(self.bot.db, ctx.guild.id, tag.name)
+        # モデレーターは無条件に消せるが、作者本人だけの削除は「読んだときの作者のまま」だけ消す
+        # （確認してから削除するまでの間に、モデレーターがタグを差し替えていたら消さない）。
+        expected_author = None if is_moderator else tag.author_id
+        removed = await tag_service.delete_tag(self.bot.db, ctx.guild.id, tag.name, expected_author_id=expected_author)
+        if not removed:
+            # 上書きされたのか、すでに削除されていたのかを取り違えないよう、もう一度読む。
+            current = await tag_service.get_tag(self.bot.db, ctx.guild.id, tag.name)
+            if current is None:
+                reason = "確認してから削除するまでの間に、ほかの人がこのタグを削除しました。"
+            else:
+                reason = (
+                    "確認してから削除するまでの間に、ほかの人がこのタグを上書きしました。"
+                    "`/tag get 名前` で内容を見てから、もう一度お試しください。"
+                )
+            await personal_reply(
+                ctx,
+                embed=error_embed("削除できませんでした", reason),
+                mention_author=False,
+            )
+            return
         await personal_reply(
             ctx, embed=success_embed("タグを削除しました", f"`{tag.name}` を削除しました。"), mention_author=False
         )

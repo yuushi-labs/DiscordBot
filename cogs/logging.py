@@ -68,6 +68,10 @@ EVENT_TITLES: dict[str, str] = {
     "level_admin_action": "🏆 レベル管理操作",
     "sticky_admin_action": "📌 スティッキー管理操作",
     "starboard_admin_action": "⭐ スターボード管理操作",
+    "tag_admin_action": "🏷️ タグ管理操作",
+    "giveaway_admin_action": "🎁 抽選管理操作",
+    "announce_admin_action": "📢 定期アナウンス管理操作",
+    "announce_sent": "📢 定期アナウンスの投稿",
 }
 
 EVENT_COLORS: dict[str, discord.Color] = {
@@ -93,6 +97,10 @@ EVENT_COLORS: dict[str, discord.Color] = {
     "level_admin_action": discord.Color.blurple(),
     "sticky_admin_action": discord.Color.blurple(),
     "starboard_admin_action": discord.Color.gold(),
+    "tag_admin_action": discord.Color.blurple(),
+    "giveaway_admin_action": discord.Color.gold(),
+    "announce_admin_action": discord.Color.blurple(),
+    "announce_sent": discord.Color.green(),
 }
 
 DETAIL_LABELS: dict[str, str] = {

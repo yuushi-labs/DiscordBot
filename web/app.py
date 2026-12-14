@@ -35,6 +35,7 @@ from services import (
     analytics,
     bot_bridge,
     dashboard,
+    duration,
     guild_settings,
     heat,
     moderation,
@@ -44,13 +45,16 @@ from services import (
     tuning,
     welcome,
 )
+from services import announce as announce_service
 from services import backup as backup_service
 from services import detections as detection_service
+from services import giveaway as giveaway_service
 from services import levels as levels_service
 from services import logging as audit_service
 from services import rolepanel as rolepanel_service
 from services import starboard as starboard_service
 from services import sticky as sticky_service
+from services import tags as tag_service
 from services import tempvoice as tempvoice_service
 from services import tickets as ticket_service
 from services import verify as verify_service
@@ -299,6 +303,15 @@ STICKY_LABELS = {
     "min_interval_seconds": "再投稿の最短間隔",
 }
 BACKUP_LABELS = {"auto_enabled": "定期自動保存", "interval_hours": "自動保存の間隔"}
+ANNOUNCE_LABELS = {
+    "name": "名前",
+    "channel_id": "投稿先",
+    "schedule": "予定",
+    "timezone": "タイムゾーン",
+    "title": "見出し",
+    "content": "本文",
+    "enabled": "状態",
+}
 TEMP_VOICE_LABELS = {
     "enabled": "自動ボイスチャンネル",
     "hub_channel_id": "ハブ VC",
@@ -2348,6 +2361,41 @@ def create_app(
     def admin_only_redirect(guild_id: int, page: str) -> RedirectResponse:
         return RedirectResponse(f"/guilds/{guild_id}/{page}?error={quote(ADMIN_ONLY_ERROR)}", status_code=302)
 
+    def can_manage_server(guild: dict[str, Any], session: Session) -> bool:
+        """サーバー全体の設定（抽選・定期アナウンス）を変えてよいか（`manage_guild` か管理者）。"""
+        return role_validation.can_manage_guild(guild, dev=session.dev)
+
+    def can_moderate_tags(guild: dict[str, Any], session: Session) -> bool:
+        """他人のタグの上書き・削除をしてよいか（Bot の `/tag` と同じ「メッセージの管理」）。"""
+        return role_validation.can_manage_messages(guild, dev=session.dev)
+
+    async def run_bot_action(action: str, payload: dict[str, Any]) -> dict[str, Any]:
+        """Bot 側の操作を呼ぶ（Bot 未起動・想定外の失敗も画面用の理由にする）。"""
+        try:
+            return await bot_bridge.run_action(action, payload)
+        except bot_bridge.BotUnavailable:
+            return {
+                "ok": False,
+                "reason": "Bot が起動していないため実行できません（`python main.py` で起動してください）。",
+            }
+        except Exception:  # noqa: BLE001 - 予期しない失敗は画面に定型文で返す
+            logger.exception("Web から Bot の操作を実行できませんでした action=%s", action)
+            return {"ok": False, "reason": "実行できませんでした。時間をおいて、もう一度やり直してください。"}
+
+    def announce_when_from_form(form: Any) -> str:
+        """画面の「毎日／毎週・曜日・時刻」から `when` 文字列を組み立てる。
+
+        `when` を直接入力できる欄（テスト・上級者向け）があればそれを優先する。
+        """
+        raw = str(form.get("when") or "").strip()
+        if raw:
+            return raw
+        kind = str(form.get("schedule_kind") or "daily").strip()
+        clock = str(form.get("time") or "").strip()
+        if kind == "weekly":
+            return f"weekly {str(form.get('weekday') or 'mon').strip()} {clock}"
+        return f"daily {clock}"
+
     async def check_channel_live(action: str, guild_id: int, channel_id: int) -> tuple[bool, str | None]:
         """Bot が動いていれば Discord から取り直してチャンネルを検証する。
 
@@ -3952,6 +4000,659 @@ def create_app(
                 changes=changes,
                 dashboard_log=False,
             )
+        return RedirectResponse(f"{back}?saved=1", status_code=302)
+
+    # ------------------------------------------------- 機能設定（タグ・抽選・定期アナウンス）
+    @app.get("/guilds/{guild_id}/tags", response_class=HTMLResponse)
+    async def tags_page(request: Request, guild_id: int, session: Session = Depends(page_session)) -> HTMLResponse:
+        """カスタムタグ（`/tag`）の一覧と管理。"""
+        guild = await guild_access(session, guild_id)
+        database = db(request)
+        tags = await tag_service.list_tags(database, guild_id)
+        can_moderate = can_moderate_tags(guild, session)
+        viewer_id = _to_int(session.user_id)
+        return render(
+            request,
+            "tags.html",
+            session=session,
+            guild=guild,
+            active="tags",
+            tags=[
+                {
+                    "name": tag.name,
+                    "content": tag.content,
+                    "author_id": tag.author_id,
+                    "uses": tag.uses,
+                    "updated_at": tag.updated_at,
+                    "created_at": tag.created_at,
+                    "editable": can_moderate or tag.author_id == viewer_id,
+                }
+                for tag in tags
+            ],
+            can_moderate=can_moderate,
+            max_tags=tag_service.MAX_TAGS_PER_GUILD,
+            max_name=tag_service.MAX_NAME,
+            max_content=tag_service.MAX_CONTENT,
+            saved=request.query_params.get("saved"),
+            error=request.query_params.get("error"),
+        )
+
+    @app.post("/guilds/{guild_id}/tags")
+    async def tags_save(request: Request, guild_id: int, session: Session = Depends(page_session)):
+        """タグの作成・上書き（Bot の `/tag set` と同じ規則）。"""
+        form = await request.form()
+        check_csrf(request, session, dict(form))
+        guild = await write_guild_access(session, guild_id)
+        database = db(request)
+        back = f"/guilds/{guild_id}/tags"
+        try:
+            name = tag_service.clean_name(str(form.get("name") or ""))
+            content = tag_service.clean_content(str(form.get("content") or ""))
+        except ValueError as error:
+            return RedirectResponse(f"{back}?error={quote(str(error))}", status_code=302)
+        author_id = _to_int(session.user_id) or 0
+        existing = await tag_service.get_tag(database, guild_id, name)
+        if existing is not None and existing.author_id != author_id and not can_moderate_tags(guild, session):
+            return RedirectResponse(
+                f"{back}?error={quote('`' + name + '` は別の人が登録したタグです。上書きできるのは登録者本人か「メッセージの管理」権限を持つ人だけです。')}",
+                status_code=302,
+            )
+        try:
+            await tag_service.set_tag(
+                database,
+                guild_id=guild_id,
+                name=name,
+                content=content,
+                author_id=author_id,
+                # 事前の確認をすり抜けた同時作成も、サービス側のトランザクション内で断る。
+                overwrite_allowed=can_moderate_tags(guild, session),
+            )
+        except ValueError as error:
+            return RedirectResponse(f"{back}?error={quote(str(error))}", status_code=302)
+        summary = "タグの本文を変更" if existing is not None else "タグを作成"
+        await record_module_change(
+            database,
+            guild_id,
+            session,
+            action="tag.update",
+            event_type="tag_admin_action",
+            summary=f"{summary}: {name}",
+            changes=[f"{summary}: {name}"],
+        )
+        return RedirectResponse(f"{back}?saved=1", status_code=302)
+
+    @app.post("/guilds/{guild_id}/tags/{name}/delete")
+    async def tags_delete(request: Request, guild_id: int, name: str, session: Session = Depends(page_session)):
+        """タグの削除（登録者本人か「メッセージの管理」だけ）。"""
+        form = await request.form()
+        check_csrf(request, session, dict(form))
+        guild = await write_guild_access(session, guild_id)
+        database = db(request)
+        back = f"/guilds/{guild_id}/tags"
+        try:
+            clean = tag_service.clean_name(name)
+        except ValueError as error:
+            return RedirectResponse(f"{back}?error={quote(str(error))}", status_code=302)
+        tag = await tag_service.get_tag(database, guild_id, clean)
+        if tag is None:
+            return RedirectResponse(
+                f"{back}?error={quote('そのタグは登録されていません（削除された可能性があります）。')}",
+                status_code=302,
+            )
+        if tag.author_id != (_to_int(session.user_id) or 0) and not can_moderate_tags(guild, session):
+            return RedirectResponse(
+                f"{back}?error={quote('削除できるのは登録した本人か「メッセージの管理」権限を持つ人だけです。')}",
+                status_code=302,
+            )
+        expected_author = None if can_moderate_tags(guild, session) else tag.author_id
+        removed = await tag_service.delete_tag(database, guild_id, clean, expected_author_id=expected_author)
+        if not removed:
+            return RedirectResponse(
+                f"{back}?error={quote('削除できませんでした（ほかの人がタグを上書きした可能性があります）。画面を再読み込みしてください。')}",
+                status_code=302,
+            )
+        await record_module_change(
+            database,
+            guild_id,
+            session,
+            action="tag.delete",
+            event_type="tag_admin_action",
+            summary=f"タグを削除: {clean}",
+            changes=[f"タグを削除: {clean}"],
+        )
+        return RedirectResponse(f"{back}?saved=1", status_code=302)
+
+    @app.get("/guilds/{guild_id}/giveaway", response_class=HTMLResponse)
+    async def giveaway_page(request: Request, guild_id: int, session: Session = Depends(page_session)) -> HTMLResponse:
+        """抽選（`/giveaway`）の一覧・開始・締切・再抽選。"""
+        guild = await guild_access(session, guild_id)
+        database = db(request)
+        snapshot = bot_bridge.find_guild(guild_id)
+        channel_map = _snapshot_channel_map(snapshot)
+        rows = await giveaway_service.list_recent(database, guild_id, limit=25)
+        items: list[dict[str, Any]] = []
+        role_map = _snapshot_role_map(snapshot)
+        for giveaway in rows:
+            entry = channel_map.get(int(giveaway.channel_id)) or {}
+            role = role_map.get(giveaway.required_role_id or 0)
+            items.append(
+                {
+                    "message_id": giveaway.message_id,
+                    "channel_id": giveaway.channel_id,
+                    "channel_label": _channel_label(entry) if entry else f"`{giveaway.channel_id}`",
+                    "prize": giveaway.prize,
+                    "winners": giveaway.winners,
+                    "entries": await giveaway_service.entry_count(database, giveaway.message_id),
+                    "ended": giveaway.ended,
+                    "ends_at": giveaway.ends_at,
+                    "winner_ids": giveaway.winner_ids,
+                    "required_role_id": giveaway.required_role_id,
+                    "required_role_name": str(role.get("name")) if role else None,
+                }
+            )
+        roles = [
+            role
+            for role in (snapshot or {}).get("roles") or []
+            if not role.get("is_default") and not role.get("managed")
+        ]
+        return render(
+            request,
+            "giveaway.html",
+            session=session,
+            guild=guild,
+            active="giveaway",
+            can_manage=can_manage_server(guild, session),
+            bot_running=bot_bridge.has_action_runner(),
+            giveaways=items,
+            channels=[channel for channel in text_channels(guild_id) if channel.get("bot_can_send") is True],
+            roles=roles,
+            max_winners=giveaway_service.MAX_WINNERS,
+            saved=request.query_params.get("saved"),
+            warning=request.query_params.get("warning"),
+            error=request.query_params.get("error"),
+        )
+
+    @app.post("/guilds/{guild_id}/giveaway")
+    async def giveaway_create(request: Request, guild_id: int, session: Session = Depends(page_session)):
+        """抽選を開始する（`/giveaway start` と同じ検証・投稿を Bot 側で行う）。"""
+        form = await request.form()
+        check_csrf(request, session, dict(form))
+        guild = await write_guild_access(session, guild_id)
+        back = f"/guilds/{guild_id}/giveaway"
+        if not can_manage_server(guild, session):
+            return RedirectResponse(f"{back}?error={quote(ADMIN_ONLY_ERROR)}", status_code=302)
+        try:
+            prize = giveaway_service.clean_prize(str(form.get("prize") or ""))
+            winner_input = _require_int(form.get("winners"), field_name="当選人数")
+            winners = giveaway_service.clean_winners(winner_input if winner_input is not None else 1)
+            seconds = duration.parse_duration(str(form.get("when") or ""))
+            channel_id = _require_int(form.get("channel_id"), field_name="投稿先")
+            required_role_id = _require_int(form.get("required_role_id"), field_name="参加条件のロール")
+        except ValueError as error:
+            return RedirectResponse(f"{back}?error={quote(str(error))}", status_code=302)
+        if channel_id is None:
+            return RedirectResponse(f"{back}?error={quote('投稿先のチャンネルを選んでください。')}", status_code=302)
+        result = await run_bot_action(
+            "giveaway.create",
+            {
+                "guild_id": guild_id,
+                "channel_id": channel_id,
+                "prize": prize,
+                "winners": winners,
+                "seconds": seconds,
+                "required_role_id": required_role_id,
+                "actor_id": _to_int(session.user_id),
+                "actor_name": session.name,
+            },
+        )
+        if not result.get("ok"):
+            return RedirectResponse(
+                f"{back}?error={quote(str(result.get('reason') or '抽選を開始できませんでした。'))}", status_code=302
+            )
+        await record_module_change(
+            db(request),
+            guild_id,
+            session,
+            action="giveaway.create",
+            event_type="giveaway_admin_action",
+            summary=f"抽選を開始: {prize}",
+            target_id=result.get("message_id"),
+            changes=[f"抽選を開始: {prize} / 当選 {winners} 人"],
+            audit_event=False,
+        )
+        return RedirectResponse(f"{back}?saved=1", status_code=302)
+
+    @app.post("/guilds/{guild_id}/giveaway/{message_id}/edit")
+    async def giveaway_edit(request: Request, guild_id: int, message_id: int, session: Session = Depends(page_session)):
+        form = await request.form()
+        check_csrf(request, session, dict(form))
+        guild = await write_guild_access(session, guild_id)
+        back = f"/guilds/{guild_id}/giveaway"
+        if not can_manage_server(guild, session):
+            return RedirectResponse(f"{back}?error={quote(ADMIN_ONLY_ERROR)}", status_code=302)
+        try:
+            prize = str(form.get("prize") or "").strip() or None
+            winner_value = str(form.get("winners") or "").strip()
+            winners = _require_int(winner_value, field_name="当選人数") if winner_value else None
+            extend_value = str(form.get("extend") or "").strip()
+            extend_minutes = _require_int(extend_value, field_name="延長する分数") if extend_value else None
+        except ValueError as error:
+            return RedirectResponse(f"{back}?error={quote(str(error))}", status_code=302)
+        if prize is None and winners is None and extend_minutes is None:
+            return RedirectResponse(
+                f"{back}?error={quote('景品・当選人数・延長分数のどれかを指定してください。')}", status_code=302
+            )
+        result = await run_bot_action(
+            "giveaway.edit",
+            {
+                "guild_id": guild_id,
+                "message_id": message_id,
+                "prize": prize,
+                "winners": winners,
+                "extend_seconds": extend_minutes * 60 if extend_minutes is not None else None,
+                "actor_id": _to_int(session.user_id),
+                "actor_name": session.name,
+            },
+        )
+        if not result.get("ok"):
+            return RedirectResponse(
+                f"{back}?error={quote(str(result.get('reason') or '抽選を変更できませんでした。'))}", status_code=302
+            )
+        await record_module_change(
+            db(request),
+            guild_id,
+            session,
+            action="giveaway.edit",
+            event_type="giveaway_admin_action",
+            summary=f"抽選を変更: {result.get('prize')}",
+            target_id=message_id,
+            changes=[f"抽選を変更: {result.get('prize')} / 当選 {result.get('winners')} 人"],
+            audit_event=False,
+        )
+        if result.get("applied") is False:
+            return RedirectResponse(
+                f"{back}?warning={quote('設定は保存しましたが、Discord の抽選メッセージを更新できませんでした。Bot の権限とチャンネルを確認してください。')}",
+                status_code=302,
+            )
+        return RedirectResponse(f"{back}?saved=1", status_code=302)
+
+    @app.post("/guilds/{guild_id}/giveaway/{message_id}/end")
+    async def giveaway_end(request: Request, guild_id: int, message_id: int, session: Session = Depends(page_session)):
+        form = await request.form()
+        check_csrf(request, session, dict(form))
+        guild = await write_guild_access(session, guild_id)
+        back = f"/guilds/{guild_id}/giveaway"
+        if not can_manage_server(guild, session):
+            return RedirectResponse(f"{back}?error={quote(ADMIN_ONLY_ERROR)}", status_code=302)
+        result = await run_bot_action(
+            "giveaway.end",
+            {
+                "guild_id": guild_id,
+                "message_id": message_id,
+                "actor_id": _to_int(session.user_id),
+                "actor_name": session.name,
+            },
+        )
+        if not result.get("ok"):
+            return RedirectResponse(
+                f"{back}?error={quote(str(result.get('reason') or '抽選を締め切れませんでした。'))}", status_code=302
+            )
+        await record_module_change(
+            db(request),
+            guild_id,
+            session,
+            action="giveaway.end",
+            event_type="giveaway_admin_action",
+            summary=f"抽選を締め切り: 当選 {result.get('won', 0)} 人",
+            target_id=message_id,
+            changes=[f"抽選を締め切り: 当選 {result.get('won', 0)} 人"],
+            audit_event=False,
+        )
+        return RedirectResponse(f"{back}?saved=1", status_code=302)
+
+    @app.post("/guilds/{guild_id}/giveaway/{message_id}/reroll")
+    async def giveaway_reroll(
+        request: Request, guild_id: int, message_id: int, session: Session = Depends(page_session)
+    ):
+        form = await request.form()
+        check_csrf(request, session, dict(form))
+        guild = await write_guild_access(session, guild_id)
+        back = f"/guilds/{guild_id}/giveaway"
+        if not can_manage_server(guild, session):
+            return RedirectResponse(f"{back}?error={quote(ADMIN_ONLY_ERROR)}", status_code=302)
+        result = await run_bot_action(
+            "giveaway.reroll",
+            {
+                "guild_id": guild_id,
+                "message_id": message_id,
+                "actor_id": _to_int(session.user_id),
+                "actor_name": session.name,
+            },
+        )
+        if not result.get("ok"):
+            return RedirectResponse(
+                f"{back}?error={quote(str(result.get('reason') or '再抽選できませんでした。'))}", status_code=302
+            )
+        await record_module_change(
+            db(request),
+            guild_id,
+            session,
+            action="giveaway.reroll",
+            event_type="giveaway_admin_action",
+            summary=f"抽選を再抽選: 当選 {result.get('won', 0)} 人",
+            target_id=message_id,
+            changes=[f"抽選を再抽選: 当選 {result.get('won', 0)} 人"],
+            audit_event=False,
+        )
+        if result.get("notified") is False:
+            return RedirectResponse(
+                f"{back}?warning={quote('再抽選は保存しましたが、結果をチャンネルへ投稿できませんでした（当選者への DM は試行済みです）。')}",
+                status_code=302,
+            )
+        return RedirectResponse(f"{back}?saved=1", status_code=302)
+
+    @app.get("/guilds/{guild_id}/announce", response_class=HTMLResponse)
+    async def announce_page(request: Request, guild_id: int, session: Session = Depends(page_session)) -> HTMLResponse:
+        """定期アナウンス（`/announce`）の一覧・作成・編集・ON/OFF・削除・テスト送信。"""
+        guild = await guild_access(session, guild_id)
+        database = db(request)
+        snapshot = bot_bridge.find_guild(guild_id)
+        channel_map = _snapshot_channel_map(snapshot)
+        items = await announce_service.list_all(database, guild_id)
+        zones = list(announce_service.COMMON_TIMEZONES)
+        for item in items:
+            if item.timezone not in zones:
+                zones.append(item.timezone)
+        return render(
+            request,
+            "announce.html",
+            session=session,
+            guild=guild,
+            active="announce",
+            can_manage=can_manage_server(guild, session),
+            bot_running=bot_bridge.has_action_runner(),
+            announcements=[
+                {
+                    "id": item.id,
+                    "name": item.name,
+                    "channel_id": item.channel_id,
+                    "channel_label": _channel_label(channel_map[item.channel_id])
+                    if item.channel_id in channel_map
+                    else f"`{item.channel_id}`",
+                    "schedule": item.schedule,
+                    "schedule_label": item.parsed_schedule.label,
+                    "kind": item.parsed_schedule.kind,
+                    "weekday": item.parsed_schedule.weekday if item.parsed_schedule.weekday is not None else "",
+                    "time": f"{item.parsed_schedule.hour:02d}:{item.parsed_schedule.minute:02d}",
+                    "timezone": item.timezone,
+                    "title": item.title,
+                    "content": item.content,
+                    "enabled": item.enabled,
+                    "revision": item.revision,
+                    "next_run_at": item.next_run_at,
+                    "last_sent_at": item.last_sent_at,
+                    "sent_count": item.sent_count,
+                    "last_error": item.last_error,
+                }
+                for item in items
+            ],
+            channels=[channel for channel in text_channels(guild_id) if channel.get("bot_can_send") is True],
+            timezones=zones,
+            weekdays=announce_service.WEEKDAYS,
+            weekday_labels=announce_service.WEEKDAY_LABELS,
+            max_name=announce_service.MAX_NAME,
+            max_title=announce_service.MAX_TITLE,
+            max_content=announce_service.MAX_CONTENT,
+            max_announcements=announce_service.MAX_ANNOUNCEMENTS_PER_GUILD,
+            saved=request.query_params.get("saved"),
+            error=request.query_params.get("error"),
+        )
+
+    @app.post("/guilds/{guild_id}/announce")
+    async def announce_create(request: Request, guild_id: int, session: Session = Depends(page_session)):
+        """定期アナウンスを作成する（作成しただけでは OFF。`/announce add` と同じ）。"""
+        form = await request.form()
+        check_csrf(request, session, dict(form))
+        guild = await write_guild_access(session, guild_id)
+        back = f"/guilds/{guild_id}/announce"
+        if not can_manage_server(guild, session):
+            return RedirectResponse(f"{back}?error={quote(ADMIN_ONLY_ERROR)}", status_code=302)
+        database = db(request)
+        try:
+            channel_id = _require_int(form.get("channel_id"), field_name="投稿先")
+            if channel_id is None:
+                raise ValueError("投稿先のチャンネルを選んでください。")
+            require_text_channel(guild_id, channel_id, label="投稿先")
+            item = await announce_service.create(
+                database,
+                guild_id=guild_id,
+                name=str(form.get("name") or ""),
+                channel_id=channel_id,
+                when=announce_when_from_form(form),
+                content=str(form.get("content") or ""),
+                title=str(form.get("title") or ""),
+                timezone=str(form.get("timezone") or announce_service.DEFAULT_TIMEZONE),
+                enabled=False,
+                created_by=_to_int(session.user_id),
+            )
+        except ValueError as error:
+            return RedirectResponse(f"{back}?error={quote(str(error))}", status_code=302)
+        await record_module_change(
+            database,
+            guild_id,
+            session,
+            action="announce.create",
+            event_type="announce_admin_action",
+            summary=f"定期アナウンスを作成: {item.name}",
+            target_id=item.id,
+            changes=[f"作成: {item.name} / {item.parsed_schedule.label}（{item.timezone}）"],
+        )
+        return RedirectResponse(f"{back}?saved=1", status_code=302)
+
+    @app.post("/guilds/{guild_id}/announce/{announcement_id}")
+    async def announce_save(
+        request: Request, guild_id: int, announcement_id: int, session: Session = Depends(page_session)
+    ):
+        """定期アナウンスの内容を保存する（`/announce edit` と同じ検証）。"""
+        form = await request.form()
+        check_csrf(request, session, dict(form))
+        guild = await write_guild_access(session, guild_id)
+        back = f"/guilds/{guild_id}/announce"
+        if not can_manage_server(guild, session):
+            return RedirectResponse(f"{back}?error={quote(ADMIN_ONLY_ERROR)}", status_code=302)
+        database = db(request)
+        current = await announce_service.get(database, guild_id, announcement_id)
+        if current is None:
+            return RedirectResponse(
+                f"{back}?error={quote('アナウンスが見つかりません（削除された可能性があります）。')}", status_code=302
+            )
+        try:
+            channel_id = _require_int(form.get("channel_id"), field_name="投稿先")
+            if channel_id is None:
+                raise ValueError("投稿先のチャンネルを選んでください。")
+            if channel_id != current.channel_id or current.enabled:
+                # ON のまま投稿先を消さないよう、保存の直前に現在の状態でも確かめる。
+                checked, problem = await check_channel_live("channel.check_send", guild_id, channel_id)
+                if checked:
+                    if problem is not None:
+                        raise ValueError(problem)
+                else:
+                    require_text_channel(guild_id, channel_id, label="投稿先")
+            item, changes = await announce_service.update(
+                database,
+                guild_id,
+                announcement_id,
+                name=str(form.get("name") or ""),
+                channel_id=channel_id,
+                when=announce_when_from_form(form),
+                content=str(form.get("content") or ""),
+                title=str(form.get("title") or ""),
+                timezone=str(form.get("timezone") or announce_service.DEFAULT_TIMEZONE),
+                updated_by=_to_int(session.user_id),
+                # 画面を開いたときの設定の世代。別の管理者が先に保存していたら上書きしない。
+                expected_revision=_to_int(form.get("revision")),
+            )
+        except ValueError as error:
+            return RedirectResponse(f"{back}?error={quote(str(error))}", status_code=302)
+        if changes:
+            await record_module_change(
+                database,
+                guild_id,
+                session,
+                action="announce.update",
+                event_type="announce_admin_action",
+                summary=f"定期アナウンスを変更: {item.name}",
+                target_id=item.id,
+                changes=_change_lines(
+                    ANNOUNCE_LABELS,
+                    changes,
+                    describe=lambda key, before, after: (
+                        f"投稿先: <#{before}> → <#{after}>"
+                        if key == "channel_id"
+                        else (
+                            f"本文を変更（{len(str(before or ''))} → {len(str(after or ''))} 文字）"
+                            if key == "content"
+                            else None
+                        )
+                    ),
+                ),
+            )
+        return RedirectResponse(f"{back}?saved=1", status_code=302)
+
+    @app.post("/guilds/{guild_id}/announce/{announcement_id}/toggle")
+    async def announce_toggle(
+        request: Request, guild_id: int, announcement_id: int, session: Session = Depends(page_session)
+    ):
+        """定期アナウンスの ON/OFF（`/announce toggle` と同じ。ON の前に投稿先を再確認）。"""
+        form = await request.form()
+        check_csrf(request, session, dict(form))
+        guild = await write_guild_access(session, guild_id)
+        back = f"/guilds/{guild_id}/announce"
+        if not can_manage_server(guild, session):
+            return RedirectResponse(f"{back}?error={quote(ADMIN_ONLY_ERROR)}", status_code=302)
+        database = db(request)
+        current = await announce_service.get(database, guild_id, announcement_id)
+        if current is None:
+            return RedirectResponse(
+                f"{back}?error={quote('アナウンスが見つかりません（削除された可能性があります）。')}", status_code=302
+            )
+        requested = str(form.get("state") or "").strip().lower()
+        if requested not in {"on", "off"}:
+            return RedirectResponse(
+                f"{back}?error={quote('画面の状態が古い可能性があります。再読み込みしてから、もう一度お試しください。')}",
+                status_code=302,
+            )
+        target = requested == "on"
+        if target == current.enabled:
+            return RedirectResponse(
+                f"{back}?error={quote('すでに ' + ('ON' if current.enabled else 'OFF') + ' です（ほかの操作で変更された可能性があります）。画面を再読み込みしてください。')}",
+                status_code=302,
+            )
+        if target:
+            checked, problem = await check_channel_live("channel.check_send", guild_id, current.channel_id)
+            if checked:
+                if problem is not None:
+                    return RedirectResponse(f"{back}?error={quote(problem)}", status_code=302)
+            else:
+                try:
+                    require_text_channel(guild_id, current.channel_id, label="投稿先")
+                except ValueError as error:
+                    return RedirectResponse(f"{back}?error={quote(str(error))}", status_code=302)
+        try:
+            item, _changes = await announce_service.update(
+                database,
+                guild_id,
+                announcement_id,
+                enabled=target,
+                updated_by=_to_int(session.user_id),
+                # 画面の世代（無ければ、いま読んだ世代）。ON にする投稿先を確かめてから
+                # 保存するまでの間に変更されていたら保存しない。
+                expected_revision=_to_int(form.get("revision")) or current.revision,
+            )
+        except ValueError as error:
+            return RedirectResponse(f"{back}?error={quote(str(error))}", status_code=302)
+        await record_module_change(
+            database,
+            guild_id,
+            session,
+            action="announce.toggle",
+            event_type="announce_admin_action",
+            summary=f"定期アナウンスを {'ON' if item.enabled else 'OFF'}: {item.name}",
+            target_id=item.id,
+            changes=[f"状態: {'ON' if current.enabled else 'OFF'} → {'ON' if item.enabled else 'OFF'}"],
+        )
+        return RedirectResponse(f"{back}?saved=1", status_code=302)
+
+    @app.post("/guilds/{guild_id}/announce/{announcement_id}/delete")
+    async def announce_delete(
+        request: Request, guild_id: int, announcement_id: int, session: Session = Depends(page_session)
+    ):
+        """定期アナウンスを削除する（投稿済みのメッセージは残す）。"""
+        form = await request.form()
+        check_csrf(request, session, dict(form))
+        guild = await write_guild_access(session, guild_id)
+        back = f"/guilds/{guild_id}/announce"
+        if not can_manage_server(guild, session):
+            return RedirectResponse(f"{back}?error={quote(ADMIN_ONLY_ERROR)}", status_code=302)
+        database = db(request)
+        current = await announce_service.get(database, guild_id, announcement_id)
+        if current is None:
+            return RedirectResponse(
+                f"{back}?error={quote('アナウンスが見つかりません（削除された可能性があります）。')}", status_code=302
+            )
+        removed = await announce_service.delete(database, guild_id, announcement_id)
+        if not removed:
+            return RedirectResponse(
+                f"{back}?error={quote('削除できませんでした（ほかの操作で削除された可能性があります）。')}",
+                status_code=302,
+            )
+        await record_module_change(
+            database,
+            guild_id,
+            session,
+            action="announce.delete",
+            event_type="announce_admin_action",
+            summary=f"定期アナウンスを削除: {current.name}",
+            target_id=announcement_id,
+            changes=[f"削除: {current.name}"],
+        )
+        return RedirectResponse(f"{back}?saved=1", status_code=302)
+
+    @app.post("/guilds/{guild_id}/announce/{announcement_id}/test")
+    async def announce_test(
+        request: Request, guild_id: int, announcement_id: int, session: Session = Depends(page_session)
+    ):
+        """定期アナウンスを今すぐ 1 回投稿する（予定の回は消費しない）。"""
+        form = await request.form()
+        check_csrf(request, session, dict(form))
+        guild = await write_guild_access(session, guild_id)
+        back = f"/guilds/{guild_id}/announce"
+        if not can_manage_server(guild, session):
+            return RedirectResponse(f"{back}?error={quote(ADMIN_ONLY_ERROR)}", status_code=302)
+        result = await run_bot_action(
+            "announce.test",
+            {
+                "guild_id": guild_id,
+                "announcement_id": announcement_id,
+                "actor_id": _to_int(session.user_id),
+                "actor_name": session.name,
+            },
+        )
+        if not result.get("ok"):
+            return RedirectResponse(
+                f"{back}?error={quote(str(result.get('reason') or '送信できませんでした。'))}", status_code=302
+            )
+        await record_module_change(
+            db(request),
+            guild_id,
+            session,
+            action="announce.test",
+            event_type="announce_admin_action",
+            summary="定期アナウンスを今すぐ送信",
+            target_id=announcement_id,
+            changes=["テスト送信"],
+            audit_event=False,
+        )
         return RedirectResponse(f"{back}?saved=1", status_code=302)
 
     # ---------------------------------------------------------------------- api

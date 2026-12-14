@@ -27,6 +27,7 @@ COGS = (
     "cogs.tags",
     "cogs.afk",
     "cogs.giveaway",
+    "cogs.announce",
     "cogs.tools",
     "cogs.info",
 )

@@ -2,7 +2,7 @@
 
 **このリポジトリの Cogs 構成をひと目で分かるようにするカタログです。**
 
-> 第 1 弾（コア土台・オーナー Cog・`/setup`・管理・荒らし対策）、第 2 弾（ページ制 `/help`・ロールパネル・ウェルカム・チケット・投票・リマインダー・タグ・AFK・抽選・便利ツール・情報統計）、第 3 弾（人気 Bot の口コミを踏まえた UX 改良と Web ダッシュボード）、第 9 弾（レベル・XP `levels`）・第 10 弾（スティッキーメッセージ `sticky`）・第 11 弾の第 1 段階（サーバー構成バックアップ `backup`）・バックアップ第 2 段階（ドライラン差分表示）・バックアップ第 3 段階（安全モード復元）・第 11 弾の第 2 段階（不正 Bot 追加・外部 Bot/Webhook 監視 `bot_guard`）・第 13 弾（スターボード `starboard`）・第 15 弾（認証パネル `verify`）・第 16 弾（自動ボイスチャンネル `tempvoice`）に合わせて更新済み。`cogs/` を変更したら、**同一コミット / PR 内で**このファイルを更新してください（[`../AGENTS.md`](../AGENTS.md) 第 2 章・厳守）。
+> 第 1 弾（コア土台・オーナー Cog・`/setup`・管理・荒らし対策）、第 2 弾（ページ制 `/help`・ロールパネル・ウェルカム・チケット・投票・リマインダー・タグ・AFK・抽選・便利ツール・情報統計）、第 3 弾（人気 Bot の口コミを踏まえた UX 改良と Web ダッシュボード）、第 9 弾（レベル・XP `levels`）・第 10 弾（スティッキーメッセージ `sticky`）・第 11 弾の第 1 段階（サーバー構成バックアップ `backup`）・バックアップ第 2 段階（ドライラン差分表示）・バックアップ第 3 段階（安全モード復元）・第 11 弾の第 2 段階（不正 Bot 追加・外部 Bot/Webhook 監視 `bot_guard`）・第 13 弾（スターボード `starboard`）・第 15 弾（認証パネル `verify`）・第 16 弾（自動ボイスチャンネル `tempvoice`）・第 17 弾（タグ・抽選の Web 化と定期アナウンス `announce`）に合わせて更新済み。`cogs/` を変更したら、**同一コミット / PR 内で**このファイルを更新してください（[`../AGENTS.md`](../AGENTS.md) 第 2 章・厳守）。
 
 ## 目的
 
@@ -41,9 +41,10 @@
 | `cogs/tickets.py` | サポートチケット: パネル設置（選択式のサポートロール・タイトル編集）・専用チャンネル作成・担当者・担当解除・終了＋会話ログ | `/ticket` `/ticket panel` `/ticket edit` `/ticket list` `/ticket add` `/ticket remove` `/ticket unclaim` `/ticket close` `/ticket status` | あり（作成 Button・担当 Button・担当解除 Button・閉じる確認 Button） | 依存: `services/tickets`・`services/guild_settings`（ログ）。終了時に Markdown の Transcript を添付。送信の直前にログチャンネルの非公開を再確認し、公開なら添付しない |
 | `cogs/polls.py` | ボタン式の投票・アンケート（リアルタイム集計・手動/自動締切） | `/poll` | あり（選択肢 5 つ＋自分の投票確認・取り消し・締切 Button） | 依存: `services/polls`・`services/duration`。`duration` 指定で `tasks.loop` が自動締切 |
 | `cogs/reminders.py` | リマインダー（SQLite 保存＋`tasks.loop` で通知） | `/remind` `/remind set` `/remind list` `/remind cancel` | あり（通知メッセージの +10分 / +1時間 / 完了 Button） | 依存: `services/reminders`・`services/duration`。DM 指定とチャンネルへのフォールバック |
-| `cogs/tags.py` | サーバーごとのカスタムタグ（定型文・FAQ・変数展開） | `/tag` `/tag set` `/tag get` `/tag list` `/tag delete` | あり（一覧から選んで表示する Select） | 依存: `services/tags`。`{user}` `{mention}` `{server}` `{channel}` を展開 |
+| `cogs/tags.py` | サーバーごとのカスタムタグ（定型文・FAQ・変数展開） | `/tag` `/tag set` `/tag get` `/tag list` `/tag delete` | あり（一覧から選んで表示する Select） | 依存: `services/tags`。`{user}` `{mention}` `{server}` `{channel}` を展開。Web の機能設定（🏷️ タグ）からも同じ `services/tags` で作成・本文変更・削除ができる（上書き・削除は Bot と同じく登録者本人か `manage_messages`）。`/tag delete` も、モデレーター（`administrator` / `manage_messages`）は無条件・権限のない作者は `expected_author_id` 付き DELETE と結果確認にし、読んだあとに差し替えられていたら消さない |
 | `cogs/afk.py` | AFK（離席中）登録・メンション時の自動返信・解除時の離席時間/メンション件数サマリー | `/afk` | なし | 依存: `services/afk` |
-| `cogs/giveaway.py` | 参加ボタン付き抽選（自動締切・当選発表・再抽選・開催中の編集・参加の取り消し） | `/giveaway` `/giveaway start` `/giveaway list` `/giveaway end` `/giveaway edit` `/giveaway reroll` | あり（参加 Button・参加取り消し Button） | 依存: `services/giveaway`・`services/duration`・`services/view_state`。当選確率・必須ロール・既当選者除外の再抽選・DM 通知 |
+| `cogs/giveaway.py` | 参加ボタン付き抽選（自動締切・当選発表・再抽選・開催中の編集・参加の取り消し） | `/giveaway` `/giveaway start` `/giveaway list` `/giveaway end` `/giveaway edit` `/giveaway reroll` | あり（参加 Button・参加取り消し Button） | 依存: `services/giveaway`・`services/duration`・`services/view_state`。当選確率・必須ロール・既当選者除外の再抽選・DM 通知。Web の機能設定（🎁 抽選）から開始・締切・編集・再抽選ができる（`main.web_action` の `giveaway.create` / `edit` / `end` / `reroll` が同じ処理を呼ぶ。投稿先がこのサーバーのチャンネルか・実行者と Bot が投稿/`embed_links` できるかを Cog 側でも確認し、登録は準備中（`ended = 1`）で行って描画に成功したときだけ `activate()` で開催中にする。描画に失敗したら登録と準備中の投稿を取り消し、削除にも失敗しても締切処理の対象にしない。編集の描画は締切と同じ表示ロックで最新の状態を読み直す） |
+| `cogs/announce.py` | 定期アナウンス: 毎日・毎週の決まった時刻に決まった文面を自動投稿する（既定 OFF・明示 opt-in） | `.!announce` `/announce list` `/announce add` `/announce edit` `/announce toggle` `/announce test` `/announce remove`（設定はすべて `manage_guild`） | あり（削除の確認 Button） | 依存: `services/announce`・`services/view_state`・`services/logging`（投稿・管理操作の監査記録）。時刻はアナウンスごとの IANA タイムゾーンで解釈し、夏時間も `zoneinfo` で毎回計算する。20 秒ごとの `tasks.loop` が期限到来分を送信し、送信の前に `claim_slot()` の条件付き UPDATE で「その回」を確保する（冪等キー。再起動・重複起動でも二度投稿しない）。送信は `AllowedMentions.none()` を明示し、投稿先の権限を送信の直前に確認する。確保の条件と `mark_sent()` / `mark_error()` には設定の世代 `revision` も含め、見出し・名前だけの編集も確保後の読み直しと `channel.send()` 直前の読み直しで反映する（OFF・削除・投稿先の変更なら送らない）。Web の機能設定（📢 定期アナウンス）と同じ設定を共有 |
 | `cogs/tools.py` | サイコロ・ランダム選択・コイントス・Modal で Embed 作成／編集 | `/dice` `/choose` `/coinflip` `/embed create` `/embed edit` | あり（Embed 作成フォームを開く Button） | 依存: `services/tools` |
 | `cogs/info.py` | 情報・統計（ユーザー・サーバー・アバター・応答速度・Web ダッシュボードの案内） | `/userinfo` `/serverinfo` `/avatar` `/ping` `/dashboard` | なし（`/dashboard` のリンクボタンはその場限りの View） | 依存: `services/info`・`services/moderation`（間接）・`config.settings.derive_dashboard_url` |
 
@@ -787,6 +788,8 @@
 - タグ名は英小文字・数字・`-`・`_` の 32 文字以内。内容は 1800 文字以内。メンションは `allowed_mentions=none` で飛ばさない。
 - 本文の `{user}` `{mention}` `{server}` `{channel}` は呼び出した人・チャンネルで展開される（未知の `{}` はそのまま）。
 - 一覧の Select は最大 25 件。それ以上は `/tag get 名前` を使う。
+- `/tag delete` は、モデレーター（`administrator` / `manage_messages`）は無条件、権限のない作者だけ**読んだときの作者を条件にした DELETE**（`expected_author_id`）にし、
+  確認してから削除するまでの間に上書き・削除されていたら消さずに理由（上書き／削除済み）を返す（Web の 🏷️ タグと同じ扱い）。
 
 ## cogs/afk.py — AFK（離席中）
 
@@ -837,6 +840,43 @@
 - 再抽選は既当選者を DB（`giveaways.winner_ids`）から除外する（GiveawayBot の「同じ人がまた当たる」不満を潰す）。
 - 当選時はチャンネルでのメンションに加え、当選者へ DM で通知する（送れない人は黙ってスキップ）。
 - 必須ロールは参加ボタンを押した時点で検証する。
+
+## cogs/announce.py — 定期アナウンス
+
+- **機能概要**: 毎日・毎週の決まった時刻に、決まった文面を Embed で自動投稿する。作成しただけでは OFF で、`/announce toggle` か Web ダッシュボードで明示的に ON にしたものだけが投稿される。
+- **ロード方法**: 常時ロード。`cog_load()` で削除の確認 View を `bot.add_view()` に登録し、`on_ready` で `tasks.loop`（20 秒間隔）を開始する（リロード時はすでに ready なら `cog_load()` から開始する）。`cog_unload()` で停止する。
+- **依存**: `services/announce`（設定・予定計算・冪等キー）・`services/view_state`（削除の確認）・`services/logging`（`announce_sent` / `announce_admin_action`）。
+
+### コマンド
+
+| コマンド | 種別 | 権限 | 説明 | 主な引数 |
+| --- | --- | --- | --- | --- |
+| `.!announce` | ハイブリッド（グループ・`invoke_without_command`。`fallback` がないためスラッシュには出ません） | 全員 | 使い方の案内 | なし |
+| `/announce list` | ハイブリッド | `manage_guild` | 登録済みの一覧（番号・状態・投稿先・予定・次回・送信回数・前回のエラー） | なし |
+| `/announce add` | ハイブリッド | `manage_guild` | 作成（既定 OFF） | `name` `channel` `when` `content` `title` `timezone` |
+| `/announce edit` | ハイブリッド | `manage_guild` | 投稿先・時刻・本文・見出し・タイムゾーンの変更 | `announcement_id` ほか任意 |
+| `/announce toggle` | ハイブリッド | `manage_guild` | ON / OFF（応答に「変更前 → 変更後」）。ON の前に投稿先と Bot の権限を再確認 | `announcement_id` `state` |
+| `/announce test` | ハイブリッド | `manage_guild` | いますぐ 1 回投稿（予定の回は消費しない） | `announcement_id` |
+| `/announce remove` | ハイブリッド | `manage_guild` | 確認 Button 付きで削除 | `announcement_id` |
+
+- 番号（`announcement_id`）は `services/announce.list_all()` の並び（新しい順）の `#1`〜 に合わせた **DB の `id`**（`/announce list` に `#<id>` を表示する）。
+- 時刻は `毎日 09:00` / `毎週月曜 09:00` / `09:00`（＝毎日）の形で受け付ける（英語の `daily` / `weekly mon` も可）。タイムゾーンは IANA 名（既定 `Asia/Tokyo`）。
+
+### 永続 View
+
+| `custom_id` | 種類 | 対象メッセージの持ち方 | 説明 |
+| --- | --- | --- | --- |
+| `announce:remove:confirm` | Button | `message.id` → `view_states`（kind `announce_remove`） | 定期アナウンスを削除する（押した人の `manage_guild` を毎回検証） |
+| `announce:remove:cancel` | Button | 同上 | 削除しない |
+
+### 安全対策
+
+- **同じ回を二度投稿しない**: 送信の前に「その回の実際の時刻（UTC）」を冪等キーとして `announcements.last_slot` に条件付き UPDATE で書き、書けた 1 回だけが送信する。確保は **`enabled = 1`・「読んだときの `next_run_at`」・「読んだときの設定の世代 `revision`」** も条件にする（読んだあとに OFF・時刻/文面の変更があったら送らない）。確保のあとも最新の行を読み直し、投稿先・見出し・名前・本文は最新のものを使う（見出し・名前だけの編集も反映する）。`next_run_at` も同じ UPDATE で次の回へ進めるため、送信に失敗しても同じ回を連投しない。**送信できた回だけ**を `mark_sent()`（`last_slot` / `last_sent_slot` と、実際に送った内容の行の `revision` を条件にした UPDATE。同じ回は二度計上しない）で最終送信時刻と送信回数に記録し、失敗した回は `last_error` だけを残す（`mark_error` も `next_run_at` / `last_slot` と実際に送った内容の行の `revision` を条件にし、記録するまでの間にさらに設定が変わっていたら、古い結果で新しい設定を上書きしない）。Bot の停止中に過ぎた回は、起動後に最新の 1 回だけを投稿する（毎週は 8 日前までさかのぼる）。
+- **確認と送信の間の変更**: 確保したあとの読み直しと、`channel.send()` を呼ぶ**直前の読み直し**の両方で、OFF・削除・投稿先の変更を見る（投稿先が変わった回は見送り、次の回から新しい投稿先へ送る）。ただし `channel.send()` を呼んだ後に OFF にされた場合は、すでに送信を始めたその 1 件を取り消せない（隙間を最小にする仕様。SPEC 9.21）。
+- **メンションを飛ばさない**: 送信は Embed＋`AllowedMentions.none()`（`tests/test_announce.py` が AST で強制）。文面に `@everyone` を書いても通知されない。
+- **タイムゾーンと夏時間**: 時刻はアナウンスごとの IANA タイムゾーンで解釈し、`zoneinfo` で毎回計算し直す（アメリカ・ヨーロッパの夏時間の切り替えでも現地の 09:00 に投稿する）。存在しない時刻（春の切り替え）はその地域の解決結果に従う。
+- **投稿先の検証**: 作成・変更・ON のたびに、投稿先がこのサーバーのテキストチャンネルで Bot が投稿できるかを確かめる。送信の直前にも権限を確認し、失われていたら送らずに理由を残す。
+- **既定 OFF・明示 opt-in**: 作成時は `enabled = 0`。ON にできるのは `manage_guild`（または管理者）だけ。
 
 ## cogs/tools.py — 便利ツール
 

@@ -542,6 +542,33 @@ def channel_usable_problem(
     return None
 
 
+def embed_usable_problem(
+    channel: discord.abc.GuildChannel,
+    member: discord.abc.User | discord.Member,
+    *,
+    who: str = "実行者",
+) -> str | None:
+    """Embed を必ず送る操作で、閲覧・投稿・埋め込みリンクの権限を確認する。
+
+    `channel_usable_problem` と違い、Embed（埋め込みリンク）の権限も確かめ、
+    **誰の・どの権限**が足りないかを文面に入れる（実行者と Bot の両方を確かめるときに使う）。
+    戻り値は使えない理由。使えるときは `None`。
+    """
+    if not isinstance(member, discord.Member) or not isinstance(channel, discord.TextChannel):
+        return f"{who}の権限を確認できませんでした。サーバー内のテキストチャンネルで実行してください。"
+    permissions = channel.permissions_for(member)
+    if not permissions.view_channel:
+        return f"{who}は {channel.mention} を見る権限がありません。"
+    if not permissions.send_messages:
+        return f"{who}は {channel.mention} に投稿する権限がありません。"
+    if not permissions.embed_links:
+        return (
+            f"{who}に {channel.mention} の「埋め込みリンク」権限がありません。"
+            "この機能は Embed で投稿するため、権限を付けてから、もう一度お試しください。"
+        )
+    return None
+
+
 def private_log_channel_problem(
     channel: Any,
     guild: discord.Guild,

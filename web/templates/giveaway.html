@@ -1,0 +1,135 @@
+{% extends "base.html" %}
+{% block title %}抽選{% endblock %}
+{% block content %}
+{% include "_feature_tabs.html" %}
+<section class="hero">
+  <div>
+    <h1>🎁 抽選（Giveaway）</h1>
+    <p class="lead">
+      参加ボタン付きの抽選を投稿し、締切時刻に自動で抽選・結果発表します。
+      ここから開始・締切・再抽選・開催中の編集ができます（Discord の <code>/giveaway</code> と同じ処理を Bot 側で実行します）。
+      時刻は UTC 表記です。
+    </p>
+  </div>
+  <div class="status-strip">
+    <span class="dot {{ 'dot-on' if bot_running else 'dot-off' }}"></span>
+    {{ 'Bot 稼働中' if bot_running else 'Bot 未起動' }}
+  </div>
+</section>
+
+{% if saved == '1' %}<p class="alert alert-ok">抽選の操作を実行しました（Discord 側にも反映されています）。</p>{% endif %}
+{% if warning %}<p class="alert alert-warn">一部だけ完了しました: {{ warning }}</p>{% endif %}
+{% if error %}<p class="alert alert-error">{{ error }}</p>{% endif %}
+{% if not can_manage %}<p class="alert alert-warn">抽選の開始・締切・変更・再抽選は「サーバー管理」権限（または管理者）だけが行えます（Discord のコマンドと同じ権限です）。</p>{% endif %}
+{% if not bot_running %}<p class="alert alert-warn">Bot が起動していないため、抽選の投稿・締切・再抽選は実行できません（設定の一覧は表示できます）。</p>{% endif %}
+
+<section class="card">
+  <div class="card-head"><h2>新しく抽選を開始する</h2></div>
+  <form method="post" action="/guilds/{{ guild.id }}/giveaway" class="stack" data-confirm="この内容で抽選を開始しますか？（Discord に参加ボタン付きのメッセージを投稿します）" data-dirty-form>
+    <input type="hidden" name="csrf" value="{{ csrf }}" />
+    <div class="form-grid">
+      <label class="field">
+        <span>景品</span>
+        <input type="text" name="prize" maxlength="200" required />
+      </label>
+      <label class="field">
+        <span>締切までの時間</span>
+        <input type="text" name="when" placeholder="30m / 1h / 2d" required />
+        <span class="hint"><code>30m</code>・<code>1h</code>・<code>1d</code> のような形式です（例: <code>1h30m</code>）。</span>
+      </label>
+      <label class="field">
+        <span>当選人数（1〜{{ max_winners }}）</span>
+        <input type="number" name="winners" min="1" max="{{ max_winners }}" value="1" required />
+      </label>
+      <label class="field">
+        <span>投稿先チャンネル</span>
+        {% if channels %}
+        <select name="channel_id" required>
+          {% for channel in channels %}
+          <option value="{{ channel.id }}">#{{ channel.name }}</option>
+          {% endfor %}
+        </select>
+        {% else %}
+        <input type="text" inputmode="numeric" name="channel_id" placeholder="チャンネル ID" required />
+        <span class="hint">Bot が起動していないため、一覧から選べません。</span>
+        {% endif %}
+      </label>
+      <label class="field">
+        <span>参加条件のロール（任意）</span>
+        {% if roles %}
+        <select name="required_role_id">
+          <option value="">条件なし</option>
+          {% for role in roles %}
+          <option value="{{ role.id }}">{{ role.name }}</option>
+          {% endfor %}
+        </select>
+        {% else %}
+        <input type="text" inputmode="numeric" name="required_role_id" placeholder="ロール ID（空なら条件なし）" />
+        {% endif %}
+      </label>
+    </div>
+    <div class="actions">
+      <button class="button button-primary" type="submit" {{ 'disabled' if not can_manage or not bot_running }}>抽選を開始する</button>
+    </div>
+  </form>
+</section>
+
+<section class="card">
+  <div class="card-head"><h2>抽選の一覧</h2><span class="muted small">新しい順 25 件</span></div>
+  {% if giveaways %}
+  <div class="stack">
+    {% for giveaway in giveaways %}
+    <details class="details-inset">
+      <summary>
+        🎁 {{ giveaway.prize }}
+        {% if giveaway.ended %}<span class="badge badge-muted">終了</span>{% else %}<span class="badge badge-ok">開催中</span>{% endif %}
+        <span class="muted small">{{ giveaway.channel_label }} ・ 参加 {{ giveaway.entries }} 人 ・ 当選 {{ giveaway.winners }} 人</span>
+      </summary>
+      <p class="small muted">
+        メッセージ ID: <code>{{ giveaway.message_id }}</code> ・ 締切: {{ giveaway.ends_at[:16] | replace('T', ' ') }}（UTC）
+        {% if giveaway.required_role_name %} ・ 参加条件: {{ giveaway.required_role_name }}{% elif giveaway.required_role_id %} ・ 参加条件: ロール {{ giveaway.required_role_id }}{% endif %}
+        {% if giveaway.winner_ids %} ・ 当選者: {% for user_id in giveaway.winner_ids %}<code>{{ user_id }}</code>{% if not loop.last %}, {% endif %}{% endfor %}{% endif %}
+      </p>
+      {% if not giveaway.ended %}
+      <form method="post" action="/guilds/{{ guild.id }}/giveaway/{{ giveaway.message_id }}/edit" class="stack" data-confirm="この抽選を変更しますか？" data-dirty-form>
+        <input type="hidden" name="csrf" value="{{ csrf }}" />
+        <div class="form-grid">
+          <label class="field">
+            <span>景品（変更しないなら空欄）</span>
+            <input type="text" name="prize" maxlength="200" placeholder="{{ giveaway.prize }}" />
+          </label>
+          <label class="field">
+            <span>当選人数（変更しないなら空欄）</span>
+            <input type="number" name="winners" min="1" max="{{ max_winners }}" placeholder="{{ giveaway.winners }}" />
+          </label>
+          <label class="field">
+            <span>締切の延長（分・変更しないなら空欄）</span>
+            <input type="number" name="extend" min="1" placeholder="例: 30" />
+          </label>
+        </div>
+        <div class="actions">
+          <button class="button button-small" type="submit" {{ 'disabled' if not can_manage or not bot_running }}>変更を保存する</button>
+        </div>
+      </form>
+      {% endif %}
+      <div class="actions">
+        {% if not giveaway.ended %}
+        <form method="post" action="/guilds/{{ guild.id }}/giveaway/{{ giveaway.message_id }}/end" class="inline-form" data-confirm="すぐに締め切って抽選しますか？（結果はチャンネルと当選者の DM に届きます）">
+          <input type="hidden" name="csrf" value="{{ csrf }}" />
+          <button class="button button-primary button-small" type="submit" {{ 'disabled' if not can_manage or not bot_running }}>すぐに締め切る</button>
+        </form>
+        {% else %}
+        <form method="post" action="/guilds/{{ guild.id }}/giveaway/{{ giveaway.message_id }}/reroll" class="inline-form" data-confirm="既当選者を除いて再抽選しますか？">
+          <input type="hidden" name="csrf" value="{{ csrf }}" />
+          <button class="button button-small" type="submit" {{ 'disabled' if not can_manage or not bot_running }}>再抽選する</button>
+        </form>
+        {% endif %}
+      </div>
+    </details>
+    {% endfor %}
+  </div>
+  {% else %}
+  <p class="muted small">まだ抽選がありません。上のフォームから開始できます。</p>
+  {% endif %}
+</section>
+{% endblock %}

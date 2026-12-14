@@ -2,9 +2,13 @@ from __future__ import annotations
 
 import random
 from datetime import UTC, datetime, timedelta
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock
 
+import discord
 import pytest
 
+from cogs.giveaway import Giveaway
 from services import giveaway
 
 
@@ -187,3 +191,317 @@ async def test_update_and_reroll_excludes_previous_winners(db):
     assert second
     assert second[0] not in winners and second[0] not in rerolled
     assert await giveaway.update(db, 6, prize="y") is None
+
+
+# --------------------------------------------------------------------------- #
+# Web からの開始・編集（所属ギルド・権限・失敗時の後始末）
+# --------------------------------------------------------------------------- #
+GUILD = 2
+CHANNEL_ID = 3
+
+
+def _guild(guild_id: int = GUILD) -> MagicMock:
+    guild = MagicMock(spec=discord.Guild)
+    guild.id = guild_id
+    guild.name = "テストサーバー"
+    guild.me = MagicMock(spec=discord.Member)
+    guild.me.id = 500
+    guild.get_role.return_value = None
+    return guild
+
+
+def _channel(
+    guild: MagicMock, *, view: bool = True, send: bool = True, embed: bool = True, message: MagicMock | None = None
+) -> MagicMock:
+    channel = MagicMock(spec=discord.TextChannel)
+    channel.id = CHANNEL_ID
+    channel.name = "chat"
+    channel.mention = f"<#{CHANNEL_ID}>"
+    channel.guild = guild
+    channel.permissions_for.return_value = SimpleNamespace(view_channel=view, send_messages=send, embed_links=embed)
+    sent = message or MagicMock()
+    sent.id = 900
+    if message is None:
+        sent.edit = AsyncMock()
+        sent.delete = AsyncMock()
+    channel.send = AsyncMock(return_value=sent)
+    channel.permissions_for.side_effect = None
+    return channel
+
+
+def _member(member_id: int = 1) -> MagicMock:
+    member = MagicMock(spec=discord.Member)
+    member.id = member_id
+    return member
+
+
+def _wire(bot, guild: MagicMock, channel: MagicMock) -> None:
+    bot.get_guild = lambda _guild_id: guild
+    bot.get_channel = lambda _channel_id: channel
+
+
+async def test_web_create_rejects_a_channel_from_another_guild(bot, db):
+    cog: Giveaway = bot.get_cog("Giveaway")
+    guild = _guild()
+    other_guild = _guild(999)
+    channel = _channel(other_guild)
+    _wire(bot, guild, channel)
+
+    result = await cog.web_create(
+        GUILD, channel_id=CHANNEL_ID, prize="景品", winners=1, seconds=3600, actor_id=1, actor_name="実行者"
+    )
+
+    assert result["ok"] is False
+    assert "このサーバー" in result["reason"]
+    channel.send.assert_not_awaited()
+    assert await giveaway.get(db, 900) is None
+
+
+async def test_web_create_rejects_a_member_who_cannot_see_the_channel(bot, db):
+    cog: Giveaway = bot.get_cog("Giveaway")
+    guild = _guild()
+    channel = _channel(guild)
+    channel.permissions_for.side_effect = lambda member: SimpleNamespace(
+        view_channel=member is guild.me, send_messages=True, embed_links=True
+    )
+    guild.get_member.return_value = _member()
+    _wire(bot, guild, channel)
+
+    result = await cog.web_create(
+        GUILD, channel_id=CHANNEL_ID, prize="景品", winners=1, seconds=3600, actor_id=1, actor_name="実行者"
+    )
+
+    assert result["ok"] is False
+    assert "権限がありません" in result["reason"]
+    channel.send.assert_not_awaited()
+
+
+async def test_web_create_rolls_back_when_the_final_edit_fails(bot, db):
+    """描画に失敗したら登録と準備中の投稿を取り消す（生きている抽選を残さない）。"""
+    cog: Giveaway = bot.get_cog("Giveaway")
+    guild = _guild()
+    message = MagicMock()
+    message.id = 900
+    message.edit = AsyncMock(side_effect=discord.HTTPException(MagicMock(status=500), "boom"))
+    message.delete = AsyncMock()
+    channel = _channel(guild, message=message)
+    guild.get_member.return_value = _member()
+    _wire(bot, guild, channel)
+
+    result = await cog.web_create(
+        GUILD, channel_id=CHANNEL_ID, prize="景品", winners=1, seconds=3600, actor_id=1, actor_name="実行者"
+    )
+
+    assert result["ok"] is False
+    assert "投稿に失敗" in result["reason"]
+    assert await giveaway.get(db, 900) is None, "DB の抽選を残さない"
+    message.delete.assert_awaited_once()
+
+
+async def test_web_create_accepts_a_channel_in_the_guild(bot, db):
+    cog: Giveaway = bot.get_cog("Giveaway")
+    guild = _guild()
+    channel = _channel(guild)
+    guild.get_member.return_value = _member()
+    _wire(bot, guild, channel)
+
+    result = await cog.web_create(
+        GUILD, channel_id=CHANNEL_ID, prize="景品", winners=2, seconds=3600, actor_id=1, actor_name="実行者"
+    )
+
+    assert result["ok"] is True
+    stored = await giveaway.get(db, result["message_id"])
+    assert stored is not None and stored.guild_id == GUILD and stored.winners == 2
+
+
+async def test_web_edit_reports_when_the_message_cannot_be_updated(bot, db):
+    cog: Giveaway = bot.get_cog("Giveaway")
+    await giveaway.create(
+        db, message_id=900, guild_id=GUILD, channel_id=CHANNEL_ID, host_id=1, prize="景品", seconds=3600
+    )
+    bot.get_channel = lambda _channel_id: None
+
+    result = await cog.web_edit(GUILD, 900, prize="新しい景品")
+
+    assert result["ok"] is True
+    assert result["applied"] is False, "Discord の表示を更新できなかったことを伝える"
+    stored = await giveaway.get(db, 900)
+    assert stored is not None and stored.prize == "新しい景品"
+
+
+# --------------------------------------------------------------------------- #
+# 準備中（開催前）の登録・有効化と、失敗したときの孤児
+# --------------------------------------------------------------------------- #
+async def test_prepared_giveaway_is_not_due_until_activated(db):
+    now = datetime(2026, 12, 6, 12, 0, tzinfo=UTC)
+    prepared = await giveaway.create(
+        db, message_id=950, guild_id=2, channel_id=3, host_id=4, prize="x", seconds=60, now=now, ended=True
+    )
+    assert prepared.ended is True
+    # 描画に失敗したまま終わっても、締切処理の対象（0 人当選の結果）にならない。
+    assert await giveaway.due(db, now=now + timedelta(minutes=5)) == []
+    assert await giveaway.join(db, 950, 10, now=now) == "ended"
+
+    assert await giveaway.activate(db, 950) is True
+    due = await giveaway.due(db, now=now + timedelta(minutes=5))
+    assert [row.message_id for row in due] == [950]
+    # 開催中に戻す処理は 1 回だけ（終了済みの抽選を再び開催中にしない）。
+    assert await giveaway.activate(db, 950) is False
+    assert await giveaway.activate(db, 12345) is False
+
+
+async def test_web_create_leaves_no_active_orphan_when_the_db_removal_fails(bot, db, monkeypatch):
+    """DB の削除に失敗しても、あとから 0 人当選の締切が走る有効な孤児を残さない。"""
+    cog: Giveaway = bot.get_cog("Giveaway")
+    guild = _guild()
+    message = MagicMock()
+    message.id = 900
+    message.edit = AsyncMock(side_effect=discord.HTTPException(MagicMock(status=500), "boom"))
+    message.delete = AsyncMock()
+    channel = _channel(guild, message=message)
+    guild.get_member.return_value = _member()
+    _wire(bot, guild, channel)
+
+    async def broken_remove(_db, _message_id):
+        raise RuntimeError("database is locked")
+
+    monkeypatch.setattr(giveaway, "remove", broken_remove)
+
+    result = await cog.web_create(
+        GUILD, channel_id=CHANNEL_ID, prize="景品", winners=1, seconds=3600, actor_id=1, actor_name="実行者"
+    )
+
+    assert result["ok"] is False
+    assert "投稿に失敗" in result["reason"]
+    stored = await giveaway.get(db, 900)
+    assert stored is None or stored.ended is True, "開催中の孤児を残さない"
+    assert [row.message_id for row in await giveaway.due(db, now=datetime.now(UTC) + timedelta(days=1))] == []
+    message.delete.assert_awaited_once()
+
+
+async def test_web_create_requires_embed_links_from_the_actor(bot, db):
+    cog: Giveaway = bot.get_cog("Giveaway")
+    guild = _guild()
+    channel = _channel(guild)
+    channel.permissions_for.side_effect = lambda member: SimpleNamespace(
+        view_channel=True, send_messages=True, embed_links=member is guild.me
+    )
+    guild.get_member.return_value = _member()
+    _wire(bot, guild, channel)
+
+    result = await cog.web_create(
+        GUILD, channel_id=CHANNEL_ID, prize="景品", winners=1, seconds=3600, actor_id=1, actor_name="実行者"
+    )
+
+    assert result["ok"] is False
+    assert "実行者" in result["reason"] and "埋め込みリンク" in result["reason"]
+    channel.send.assert_not_awaited()
+    assert await giveaway.get(db, 900) is None
+
+
+async def test_web_create_requires_embed_links_from_the_bot(bot, db):
+    cog: Giveaway = bot.get_cog("Giveaway")
+    guild = _guild()
+    channel = _channel(guild)
+    channel.permissions_for.side_effect = lambda member: SimpleNamespace(
+        view_channel=True, send_messages=True, embed_links=member is not guild.me
+    )
+    guild.get_member.return_value = _member()
+    _wire(bot, guild, channel)
+
+    result = await cog.web_create(
+        GUILD, channel_id=CHANNEL_ID, prize="景品", winners=1, seconds=3600, actor_id=1, actor_name="実行者"
+    )
+
+    assert result["ok"] is False
+    assert "Bot" in result["reason"] and "埋め込みリンク" in result["reason"]
+    channel.send.assert_not_awaited()
+
+
+def _start_ctx(guild: MagicMock, channel: MagicMock) -> SimpleNamespace:
+    author = _member()
+    author.display_name = "実行者"
+    return SimpleNamespace(
+        guild=guild,
+        channel=channel,
+        author=author,
+        defer=AsyncMock(),
+        reply=AsyncMock(),
+    )
+
+
+async def test_start_command_reports_embed_permission_shortage(bot, db):
+    cog: Giveaway = bot.get_cog("Giveaway")
+    guild = _guild()
+    channel = _channel(guild)
+    channel.permissions_for.side_effect = lambda member: SimpleNamespace(
+        view_channel=True, send_messages=True, embed_links=member is guild.me
+    )
+    _wire(bot, guild, channel)
+    ctx = _start_ctx(guild, channel)
+
+    await cog.start.callback(cog, ctx, "30m", "景品", 1)
+
+    channel.send.assert_not_awaited()
+    embed = ctx.reply.await_args.kwargs["embed"]
+    assert "あなた" in embed.description and "埋め込みリンク" in embed.description
+
+
+async def test_start_command_activates_the_giveaway_after_the_draw(bot, db):
+    cog: Giveaway = bot.get_cog("Giveaway")
+    guild = _guild()
+    channel = _channel(guild)
+    guild.get_member.return_value = _member()
+    _wire(bot, guild, channel)
+    ctx = _start_ctx(guild, channel)
+
+    await cog.start.callback(cog, ctx, "30m", "景品", 2)
+
+    sent = channel.send.return_value
+    stored = await giveaway.get(db, sent.id)
+    assert stored is not None
+    assert stored.ended is False, "描画に成功した抽選だけを開催中にする"
+    assert stored.winners == 2
+    assert sent.edit.await_args.kwargs["embed"].description.startswith("🟢 参加受付中")
+
+
+async def test_start_command_leaves_no_active_orphan_when_the_draw_fails(bot, db):
+    cog: Giveaway = bot.get_cog("Giveaway")
+    guild = _guild()
+    message = MagicMock()
+    message.id = 901
+    message.edit = AsyncMock(side_effect=discord.HTTPException(MagicMock(status=500), "boom"))
+    message.delete = AsyncMock()
+    channel = _channel(guild, message=message)
+    guild.get_member.return_value = _member()
+    _wire(bot, guild, channel)
+    ctx = _start_ctx(guild, channel)
+
+    await cog.start.callback(cog, ctx, "30m", "景品", 1)
+
+    assert "投稿に失敗" in ctx.reply.await_args.kwargs["embed"].description
+    stored = await giveaway.get(db, 901)
+    assert stored is None, "描画に失敗した登録を取り消す"
+    message.delete.assert_awaited_once()
+
+
+async def test_web_create_discards_when_the_activation_fails(bot, db, monkeypatch):
+    """描画後の有効化が失敗しても、開催中表示のまま使えない抽選を残さない。"""
+    cog: Giveaway = bot.get_cog("Giveaway")
+    guild = _guild()
+    channel = _channel(guild)
+    guild.get_member.return_value = _member()
+    _wire(bot, guild, channel)
+
+    async def broken_activate(_db, _message_id):
+        raise RuntimeError("database is locked")
+
+    monkeypatch.setattr(giveaway, "activate", broken_activate)
+
+    result = await cog.web_create(
+        GUILD, channel_id=CHANNEL_ID, prize="景品", winners=1, seconds=3600, actor_id=1, actor_name="実行者"
+    )
+
+    assert result["ok"] is False
+    assert await giveaway.get(db, 900) is None, "有効化できなかった登録を取り消す"
+    channel.send.return_value.delete.assert_awaited_once()

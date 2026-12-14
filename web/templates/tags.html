@@ -1,0 +1,79 @@
+{% extends "base.html" %}
+{% block title %}タグ{% endblock %}
+{% block content %}
+{% include "_feature_tabs.html" %}
+<section class="hero">
+  <div>
+    <h1>🏷️ カスタムタグ</h1>
+    <p class="lead">
+      サーバー共通の定型文・FAQ を登録しておき、`/tag get 名前` や一覧のメニューから呼び出せます。
+      ここでは作成・本文の変更・削除ができます（Discord のコマンドと同じ規則）。
+      本文の <code>{user}</code> <code>{mention}</code> <code>{server}</code> <code>{channel}</code> は呼び出した人・チャンネルで展開されます。
+    </p>
+  </div>
+  <div class="status-strip">登録 {{ tags|length }} / {{ max_tags }} 件</div>
+</section>
+
+{% if saved == '1' %}<p class="alert alert-ok">タグを保存しました。Discord 側は次に呼び出したときから新しい内容になります。</p>{% endif %}
+{% if error %}<p class="alert alert-error">{{ error }}</p>{% endif %}
+{% if not can_moderate %}<p class="alert alert-info">他の人が登録したタグの上書き・削除は「メッセージの管理」権限（または管理者）だけが行えます（Discord のコマンドと同じ基準）。</p>{% endif %}
+
+<section class="card">
+  <div class="card-head"><h2>新しく登録する / 同じ名前を上書きする</h2></div>
+  <form method="post" action="/guilds/{{ guild.id }}/tags" class="stack" data-confirm="この内容でタグを保存しますか？" data-dirty-form>
+    <input type="hidden" name="csrf" value="{{ csrf }}" />
+    <div class="form-grid">
+      <label class="field">
+        <span>タグ名（{{ max_name }} 文字まで）</span>
+        <input type="text" name="name" maxlength="{{ max_name }}" pattern="[a-z0-9_-]+" placeholder="例: rules" required />
+        <span class="hint">英小文字・数字・<code>-</code>・<code>_</code> だけ使えます。同じ名前を保存すると本文を置き換えます。</span>
+      </label>
+    </div>
+    <label class="field">
+      <span>本文（{{ max_content }} 文字まで）</span>
+      <textarea name="content" rows="5" maxlength="{{ max_content }}" required></textarea>
+      <span class="hint">メンション（@everyone など）は飛びません。</span>
+    </label>
+    <div class="actions">
+      <button class="button button-primary" type="submit">保存する</button>
+    </div>
+  </form>
+</section>
+
+<section class="card">
+  <div class="card-head"><h2>登録中のタグ</h2></div>
+  {% if tags %}
+  <div class="stack">
+    {% for tag in tags %}
+    <details class="details-inset">
+      <summary>
+        <code>{{ tag.name }}</code>
+        <span class="badge badge-muted">利用 {{ tag.uses }} 回</span>
+        {% if tag.updated_at %}<span class="muted small">{{ tag.updated_at[:16] | replace('T', ' ') }} 更新</span>{% endif %}
+      </summary>
+      <form method="post" action="/guilds/{{ guild.id }}/tags" class="stack" data-confirm="このタグの本文を保存しますか？" data-dirty-form>
+        <input type="hidden" name="csrf" value="{{ csrf }}" />
+        <input type="hidden" name="name" value="{{ tag.name }}" />
+        <label class="field">
+          <span>本文（{{ max_content }} 文字まで）</span>
+          <textarea name="content" rows="5" maxlength="{{ max_content }}" required {{ 'disabled' if not tag.editable }}>{{ tag.content }}</textarea>
+        </label>
+        {% if not tag.editable %}
+        <p class="muted small">このタグは別の人が登録しました。上書きには「メッセージの管理」権限が必要です。</p>
+        {% endif %}
+        <div class="actions">
+          <button class="button button-primary" type="submit" {{ 'disabled' if not tag.editable }}>本文を保存する</button>
+        </div>
+      </form>
+      <form method="post" action="/guilds/{{ guild.id }}/tags/{{ tag.name }}/delete" data-confirm="このタグを削除しますか？" class="inline-form">
+        <input type="hidden" name="csrf" value="{{ csrf }}" />
+        <button class="button button-danger button-small" type="submit" {{ 'disabled' if not tag.editable }}>削除する</button>
+      </form>
+    </details>
+    {% endfor %}
+  </div>
+  {% else %}
+  <p class="muted small">まだタグがありません。上のフォームから登録してください。</p>
+  {% endif %}
+</section>
+{% endblock %}
