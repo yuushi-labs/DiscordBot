@@ -4,6 +4,10 @@
 どの方式（ワンクリック／計算問題）でパネルを出すか」「認証成功時に付ける／外すロール」
 「計算問題の正解」を SQLite に保存する。ロールを実際に付けるかどうかの判定も
 `cogs/ui.py` の共通ヘルパーで行い、この層は Discord に依存しない。
+
+設定の投稿先（`channel_id`）と、実際にパネルがある場所（`message_id` /
+`posted_channel_id`）は分けて持つ。投稿先を変えただけでは登録を動かさず、投稿し直した
+時点で新しい場所へ付け替える（古いパネルの削除・移動を確実に行うため）。
 """
 
 from __future__ import annotations
@@ -28,7 +32,7 @@ DEFAULT_DESCRIPTION_BUTTON = "下の「✅ 認証する」を押すと認証が�
 DEFAULT_DESCRIPTION_MATH = "下の「✅ 認証する」を押すと計算問題が出ます。答えを入力すると認証が完了します。"
 MAX_TITLE = 256
 MAX_DESCRIPTION = 2000
-# 計算問題の有効時間と、1 問あたりの挑戦回数。
+# 計算問題の有効時間（この間の挑戦回数の合計で制限する）と、挑戦回数の上限。
 CHALLENGE_TTL_SECONDS = 600
 MAX_ANSWER_ATTEMPTS = 3
 # 計算問題の答えに許す桁数（入力欄の上限と揃える）。
@@ -44,8 +48,11 @@ class VerifySettings:
     guild_id: int
     enabled: bool = False
     mode: str = "button"
+    # 設定上の投稿先（次に投稿するチャンネル）。
     channel_id: int | None = None
+    # 実際にパネルがある場所（投稿し直した時点で更新する）。
     message_id: int | None = None
+    posted_channel_id: int | None = None
     verified_role_id: int | None = None
     unverified_role_id: int | None = None
     title: str = ""
@@ -56,13 +63,18 @@ class VerifySettings:
 
     @property
     def posted(self) -> bool:
-        """パネルを投稿済みか（メッセージ ID とチャンネルが揃っているか）。"""
-        return self.message_id is not None and self.channel_id is not None
+        """パネルを投稿済みか（メッセージ ID と実際の投稿先が揃っているか）。"""
+        return self.message_id is not None and self.posted_channel_id is not None
 
     @property
     def configured(self) -> bool:
         """認証に必要な設定（付与するロール）が揃っているか。"""
         return self.verified_role_id is not None
+
+    @property
+    def version(self) -> str:
+        """設定の世代（同時編集・古い出題の検知に使う）。未保存は空文字。"""
+        return self.updated_at or ""
 
 
 @dataclass(slots=True)
@@ -74,6 +86,7 @@ class Challenge:
     question: str
     answer: str
     attempts: int = 0
+    settings_version: str = ""
     created_at: str = ""
     expires_at: str = ""
 
@@ -107,6 +120,7 @@ def _row_to_settings(row: Any) -> VerifySettings:
         mode=str(row["mode"]),
         channel_id=_safe_int(row["channel_id"]),
         message_id=_safe_int(row["message_id"]),
+        posted_channel_id=_safe_int(row["posted_channel_id"]),
         verified_role_id=_safe_int(row["verified_role_id"]),
         unverified_role_id=_safe_int(row["unverified_role_id"]),
         title=str(row["title"] or ""),
@@ -124,6 +138,7 @@ def _row_to_challenge(row: Any) -> Challenge:
         question=str(row["question"]),
         answer=str(row["answer"]),
         attempts=int(row["attempts"]),
+        settings_version=str(row["settings_version"] or ""),
         created_at=str(row["created_at"]),
         expires_at=str(row["expires_at"]),
     )
@@ -244,10 +259,14 @@ async def save_settings(
     expect_updated_at: str | None = None,
     audit: dict[str, object] | None = None,
 ) -> VerifySettings:
-    """認証パネルの設定を保存する（パネルの投稿位置は変えない）。
+    """認証パネルの設定を保存する（投稿済みパネルの位置は動かさない）。
 
-    `expect_updated_at` を渡すと、読み取ってから保存するまでの間に別の操作で設定が
-    変わっていた場合（`updated_at` が違う）は上書きせず `ValueError` にする。
+    `channel_id` は「次に投稿するチャンネル」で、いまパネルがある場所
+    （`message_id` / `posted_channel_id`）とは別に持つ。投稿先を変えても登録は動かさず、
+    投稿し直した時点で新しい場所へ付け替える（古いパネルの掃除を確実にする）。
+
+    `expect_updated_at` を渡すと、画面を開いたときの世代と保存時の世代を比べ、違えば
+    上書きせず `ValueError` にする（空文字は「まだ保存されていない」の意味）。
     """
     guild_id = int(guild_id)
     clean_mode = validate_mode(mode)
@@ -260,7 +279,8 @@ async def save_settings(
         row = await cursor.fetchone()
         await cursor.close()
         current = _row_to_settings(row) if row is not None else None
-        if expect_updated_at is not None and current is not None and current.updated_at != expect_updated_at:
+        current_version = current.version if current is not None else ""
+        if expect_updated_at is not None and expect_updated_at != current_version:
             raise ValueError(
                 "他の操作で認証の設定が変更されました。画面を再読み込みしてから、もう一度保存してください。"
             )
@@ -268,9 +288,9 @@ async def save_settings(
         await conn.execute(
             """
             INSERT INTO verify_settings (
-                guild_id, enabled, mode, channel_id, message_id, verified_role_id,
+                guild_id, enabled, mode, channel_id, message_id, posted_channel_id, verified_role_id,
                 unverified_role_id, title, description, created_at, updated_at, updated_by
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(guild_id) DO UPDATE SET
                 enabled = excluded.enabled,
                 mode = excluded.mode,
@@ -286,9 +306,9 @@ async def save_settings(
                 guild_id,
                 1 if enabled else 0,
                 clean_mode,
-                # 指定が無ければ保存済みの投稿先を保つ（投稿し直すと実際の位置で上書きする）。
                 _safe_int(channel_id) if channel_id is not None else (current.channel_id if current else None),
                 current.message_id if current is not None else None,
+                current.posted_channel_id if current is not None else None,
                 verified,
                 unverified,
                 clean_title_value,
@@ -356,19 +376,14 @@ async def set_panel_message(
     guild_id: int,
     *,
     message_id: int | None,
-    channel_id: int | None,
+    posted_channel_id: int | None,
 ) -> VerifySettings | None:
-    """投稿したパネルの位置を記録する（`None` を渡すと登録を消す）。"""
+    """投稿したパネルの実際の位置を記録する（`None` を渡すと登録を消す）。"""
     guild_id = int(guild_id)
     async with db.transaction() as conn:
         cursor = await conn.execute(
-            "UPDATE verify_settings SET message_id = ?, channel_id = ?, updated_at = ? WHERE guild_id = ?",
-            (
-                _safe_int(message_id),
-                _safe_int(channel_id),
-                _iso(_now()),
-                guild_id,
-            ),
+            "UPDATE verify_settings SET message_id = ?, posted_channel_id = ?, updated_at = ? WHERE guild_id = ?",
+            (_safe_int(message_id), _safe_int(posted_channel_id), _iso(_now()), guild_id),
         )
         if not cursor.rowcount:
             return None
@@ -408,38 +423,81 @@ def is_expired(challenge: Challenge, *, now: datetime | None = None) -> bool:
     return moment >= expires
 
 
-async def create_challenge(
+def seconds_left(challenge: Challenge, *, now: datetime | None = None) -> int:
+    """出題の残り時間（秒）。期限切れ・壊れた値は 0。"""
+    try:
+        expires = datetime.fromisoformat(challenge.expires_at)
+    except (TypeError, ValueError):
+        return 0
+    remaining = (expires - (now or _now())).total_seconds()
+    return max(0, int(remaining))
+
+
+async def start_challenge(
     db: Database,
     guild_id: int,
     user_id: int,
     *,
+    settings_version: str = "",
     rng: random.Random | random.SystemRandom | None = None,
     now: datetime | None = None,
-) -> Challenge:
-    """計算問題を出題する（同じ人が押し直したら新しい問題で上書きする）。"""
+) -> tuple[Challenge | None, int]:
+    """計算問題を出題する。戻り値は `(出題, 待ち時間の秒数)`。
+
+    - 押し直すと問題は新しくなるが、**挑戦回数と期限は引き継ぐ**（同じ 10 分の間に
+      3 回まで挑戦できる、という上限を押し直しでリセットさせない）。
+    - 上限に達している・期限切れの窓が残っている場合は出題せず、待ち時間を返す。
+    """
     guild_id, user_id = int(guild_id), int(user_id)
-    question, answer = make_problem(rng)
     moment = now or _now()
-    challenge = Challenge(
-        guild_id=guild_id,
-        user_id=user_id,
-        question=question,
-        answer=answer,
-        attempts=0,
-        created_at=_iso(moment),
-        expires_at=_iso(moment + timedelta(seconds=CHALLENGE_TTL_SECONDS)),
-    )
     async with db.transaction() as conn:
         # 期限切れの出題は残さない（放置した人の行で DB を膨らませない）。
         await conn.execute("DELETE FROM verify_challenges WHERE expires_at < ?", (_iso(moment),))
+        cursor = await conn.execute(
+            "SELECT * FROM verify_challenges WHERE guild_id = ? AND user_id = ?",
+            (guild_id, user_id),
+        )
+        row = await cursor.fetchone()
+        await cursor.close()
+        existing = _row_to_challenge(row) if row is not None else None
+        if existing is not None and is_expired(existing, now=moment):
+            await conn.execute("DELETE FROM verify_challenges WHERE guild_id = ? AND user_id = ?", (guild_id, user_id))
+            existing = None
+        if existing is not None and existing.attempts >= MAX_ANSWER_ATTEMPTS:
+            return None, seconds_left(existing, now=moment)
+        question, answer = make_problem(rng)
+        if existing is not None:
+            challenge = Challenge(
+                guild_id=guild_id,
+                user_id=user_id,
+                question=question,
+                answer=answer,
+                attempts=existing.attempts,
+                settings_version=existing.settings_version,
+                created_at=existing.created_at,
+                expires_at=existing.expires_at,
+            )
+        else:
+            challenge = Challenge(
+                guild_id=guild_id,
+                user_id=user_id,
+                question=question,
+                answer=answer,
+                attempts=0,
+                settings_version=settings_version,
+                created_at=_iso(moment),
+                expires_at=_iso(moment + timedelta(seconds=CHALLENGE_TTL_SECONDS)),
+            )
         await conn.execute(
             """
-            INSERT INTO verify_challenges (guild_id, user_id, question, answer, attempts, created_at, expires_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?)
+            INSERT INTO verify_challenges
+                (guild_id, user_id, question, answer, attempts, settings_version, created_at, expires_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(guild_id, user_id) DO UPDATE SET
                 question = excluded.question,
                 answer = excluded.answer,
                 attempts = excluded.attempts,
+                settings_version = excluded.settings_version,
                 created_at = excluded.created_at,
                 expires_at = excluded.expires_at
             """,
@@ -449,11 +507,12 @@ async def create_challenge(
                 challenge.question,
                 challenge.answer,
                 challenge.attempts,
+                challenge.settings_version,
                 challenge.created_at,
                 challenge.expires_at,
             ),
         )
-    return challenge
+    return challenge, 0
 
 
 async def get_challenge(db: Database, guild_id: int, user_id: int) -> Challenge | None:
@@ -474,6 +533,7 @@ async def submit_answer(
     user_id: int,
     answer: Any,
     *,
+    settings_version: str | None = None,
     now: datetime | None = None,
 ) -> tuple[str, Challenge | None]:
     """計算問題の答えを照合する。
@@ -482,9 +542,13 @@ async def submit_answer(
 
     - `ok`: 正解（出題は消す）
     - `wrong`: 不正解（残り回数があれば出題を残す）
-    - `locked`: 不正解が上限に達した（出題を消す＝押し直しが必要）
+    - `locked`: 不正解が上限に達した（出題は残し、期限まで次の出題を止める）
+    - `stale`: 出題したあとに設定が変わった（出題は消す＝押し直しが必要）
     - `expired`: 期限切れ（出題を消す）
     - `missing`: 出題が無い（押し直しが必要）
+
+    `settings_version` を渡すと、出題時と設定の世代を比べる（認証方式やロールを変えた
+    あとに、古い問題の正解で新しい設定のロールを配らないため）。
     """
     guild_id, user_id = int(guild_id), int(user_id)
     moment = now or _now()
@@ -504,6 +568,15 @@ async def submit_answer(
                 (guild_id, user_id),
             )
             return "expired", challenge
+        if settings_version is not None and challenge.settings_version != settings_version:
+            await conn.execute(
+                "DELETE FROM verify_challenges WHERE guild_id = ? AND user_id = ?",
+                (guild_id, user_id),
+            )
+            return "stale", challenge
+        if challenge.attempts >= MAX_ANSWER_ATTEMPTS:
+            # 上限に達している（古い Modal からの提出など）。期限までは受け付けない。
+            return "locked", challenge
         if normalize_answer(answer) == normalize_answer(challenge.answer):
             await conn.execute(
                 "DELETE FROM verify_challenges WHERE guild_id = ? AND user_id = ?",
@@ -513,8 +586,8 @@ async def submit_answer(
         challenge.attempts += 1
         if challenge.attempts >= MAX_ANSWER_ATTEMPTS:
             await conn.execute(
-                "DELETE FROM verify_challenges WHERE guild_id = ? AND user_id = ?",
-                (guild_id, user_id),
+                "UPDATE verify_challenges SET attempts = ? WHERE guild_id = ? AND user_id = ?",
+                (challenge.attempts, guild_id, user_id),
             )
             return "locked", challenge
         await conn.execute(

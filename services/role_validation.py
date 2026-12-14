@@ -275,6 +275,7 @@ ROLE_GROUP_LABELS: dict[str, str] = {
     "auto_role_ids": "自動付与ロール",
     "panel_role_ids": "ロールパネルのロール",
     "verify_role_ids": "認証パネルのロール",
+    "verify_unverified_role_ids": "認証パネルで外す未認証ロール",
 }
 
 # 保存時に重なりを禁止する組み合わせ。
@@ -282,7 +283,13 @@ ROLE_GROUP_LABELS: dict[str, str] = {
 # - 隔離ロールと管理者/Mod・除外（隔離された本人が特権・免除を持つ）
 # 管理者/Mod と除外の重なり、自動付与とパネル（・認証）の重なり（入室時に付与し、
 # パネルで外せる普通のロール）は正当な使い方なので許可する。
-_RESERVED_GROUPS: tuple[str, ...] = ("admin_role_ids", "exempt_role_ids", "quarantine_role_id")
+_RESERVED_GROUPS: tuple[str, ...] = (
+    "admin_role_ids",
+    "exempt_role_ids",
+    "quarantine_role_id",
+    # 認証時に外すロール（隔離ロールと重なると認証で隔離が解除されるため予約扱い）。
+    "verify_unverified_role_ids",
+)
 _DISTRIBUTED_GROUPS: tuple[str, ...] = ("auto_role_ids", "panel_role_ids", "verify_role_ids")
 
 
@@ -303,9 +310,16 @@ def _conflicting_roles(groups: dict[str, list[int]]) -> list[tuple[int, str, str
     for left in _RESERVED_GROUPS:
         for right in _DISTRIBUTED_GROUPS:
             found.extend((role_id, left, right) for role_id in sorted(ids[left] & ids[right]))
-    quarantine = ids["quarantine_role_id"]
-    for right in ("admin_role_ids", "exempt_role_ids"):
-        found.extend((role_id, "quarantine_role_id", right) for role_id in sorted(quarantine & ids[right]))
+    # 予約ロールどうしの危険な重なり（隔離中の人が特権・免除・認証での解除を持たない）。
+    reserved_pairs: tuple[tuple[str, str], ...] = (
+        ("quarantine_role_id", "admin_role_ids"),
+        ("quarantine_role_id", "exempt_role_ids"),
+        ("quarantine_role_id", "verify_unverified_role_ids"),
+        ("verify_unverified_role_ids", "admin_role_ids"),
+        ("verify_unverified_role_ids", "exempt_role_ids"),
+    )
+    for left_key, right_key in reserved_pairs:
+        found.extend((role_id, left_key, right_key) for role_id in sorted(ids[left_key] & ids[right_key]))
     return found
 
 

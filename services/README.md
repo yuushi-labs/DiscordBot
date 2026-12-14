@@ -66,7 +66,7 @@
 | `services/view_state.py` | 永続 View の状態（`message.id` キー、種別＋JSON）と、実行中の保護（取得トークン付き `mark_active` / `unmark_active`） | `view_states` | `cogs/admin.py` / `cogs/antiraid.py` / `cogs/sticky.py` | 確認 Button・検知ログ・パニックパネル |
 | `services/backup.py` | サーバー構成スナップショットの保存・取得・削除、最大 3 枠のローテーション（手動は自動で押し出さない）、定期自動保存の設定と期限判定、payload のハッシュ・サイズ上限、**復元プレビュー（ドライラン差分）と復元プランの純粋計算**、復元で作った項目の対応（リンク） | `backups` / `backup_config` / `backup_restore_links` | `cogs/backup.py` / `cogs/setup.py` / Web | ペイロードは Cog 側で組み立てる（`cogs/ui.snapshot_payload`）。旧形式の行も読み、ハッシュ・件数・サイズは payload から導出して補う。`create_auto_snapshot()` は 1 トランザクションで設定・重複判定・古い自動の削除・保存まで行う。`build_preview()` は DB も `discord` も使わない同期関数で、`BackupPreview.plan` に実行計画（作成・更新・上書き・位置）を返す。`backup_restore_links` で再実行時の二重作成を防ぐ |
 | `services/role_validation.py` | Bot スナップショット（辞書）からロール・チャンネル設定を検証（実在・`@everyone`・`managed`・危険権限・**チャンネル権限の上書き**・Bot 階層・テキスト/アナウンス）。ロール系設定の認可判定、**Web 用の配布ロール検証 `grant_role_problem` / `grant_role_problems`**（Bot の `role_assign_problem` と同じ基準）、**非公開ログチャンネルの検証 `private_log_channel_problem`**（`@everyone` 閲覧可・確認不能は拒否）、チケットパネル編集の認可 `can_manage_tickets`、ドライラン解除時の隔離ロール再検証（`validate_dry_run_release`）、役割の違うロールの重なり判定、レベル報酬ロールの付与直前検証（`reward_role_problem`）、ID の並びを順序に依存せず比べる `ids_equal`（複数選択の送信順が保存順と違っても「変更なし」と扱う）— 純粋関数 | なし | `web/` / `cogs/setup.py` / `cogs/levels.py` / `services/guild_settings.py`（`services/tuning.py` の危険権限リストを共有） | Discord 非依存。チャンネル上書きは非公開チャンネルの `view_channel` と上書き内の危険権限を検出。判定に必要な項目が欠けたスナップショットは fail-closed（設定・付与を拒否） |
-| `services/role_conflicts.py` | 予約ロール（管理者/Mod・除外・隔離）と配布ロール（自動付与・ロールパネル・認証パネル）の重なりを調べる | `guild_settings` / `welcome_settings` / `rolepanel_panels` / `verify_settings`（読取） | `services/guild_settings.py` / `services/welcome.py` / `services/rolepanel.py` | 誰でも取れるロールが Bot 内特権と重なるのを保存時に拒否する（自動付与とパネルの共有・管理者/Mod と除外の重なりは許可） |
+| `services/role_conflicts.py` | 予約ロール（管理者/Mod・除外・隔離・認証で外す未認証ロール）と配布ロール（自動付与・ロールパネル・認証パネル）の重なりを調べる | `guild_settings` / `welcome_settings` / `rolepanel_panels` / `verify_settings`（読取） | `services/guild_settings.py` / `services/welcome.py` / `services/rolepanel.py` | 誰でも取れるロールが Bot 内特権と重なるのを保存時に拒否する（自動付与とパネルの共有・管理者/Mod と除外の重なりは許可） |
 | `services/timeutil.py` | ISO 8601 日時の解釈・UTC 正規化・期限比較・秒数のクランプ — 純粋関数 | なし | `services/polls.py` / `services/giveaway.py` / `services/reminders.py` | Discord 非依存。`+09:00` などの表記揺れでも期限判定を誤らない |
 | `services/search.py` | LIKE 検索のワイルドカード（`%` `_`）を無効化するパターン生成 — 純粋関数 | なし | `services/detections.py` / `services/moderation.py` / `services/dashboard.py` | SQL 側は `LIKE ? ESCAPE '\\'` |
 | `services/duration.py` | 期間文字列（`10m` / `2h` / `1d` / `1h30m`）の解析と日本語表示 — 純粋関数 | なし | `cogs/reminders.py` / `cogs/giveaway.py` / Web | Discord 非依存 |
@@ -116,8 +116,8 @@
 | `channel_guards` | `services/slowmode.py` | 分散スパム検知時の一時スローモード（元の秒数・設定した秒数・発動中フラグ・復元予定時刻・最終発動時刻） |
 | `rolepanel_panels` | `services/rolepanel.py` | ロールパネルの設定（メッセージ ID キー・専用ID `short_id` はギルド内で一意） |
 | `welcome_settings` | `services/welcome.py` | ギルドごとの入退室メッセージ・Embed（タイトル/カラー）・自動ロール・有効フラグ |
-| `verify_settings` | `services/verify.py` | ギルドごとの認証パネル設定（ON/OFF・方式・投稿先チャンネル・投稿したメッセージ ID・認証済みロール・未認証ロール・タイトル/説明・最終変更者。1 サーバー 1 パネル） |
-| `verify_challenges` | `services/verify.py` | 出題中の計算問題（ギルド＋ユーザーが主キー。問題文・正解・試行回数・作成/期限時刻。正解・上限・期限切れで削除） |
+| `verify_settings` | `services/verify.py` | ギルドごとの認証パネル設定（ON/OFF・方式・投稿先 `channel_id`・実際のパネル位置 `message_id` / `posted_channel_id`・認証済みロール・未認証ロール・タイトル/説明・最終変更者。1 サーバー 1 パネル） |
+| `verify_challenges` | `services/verify.py` | 出題中の計算問題（ギルド＋ユーザーが主キー。問題文・正解・試行回数・出題時の設定の世代 `settings_version`・作成/期限時刻） |
 | `ticket_panels` | `services/tickets.py` | チケットパネルの設定（タイトル `title`・説明文 `description`・サポートロール・カテゴリ）と連番 |
 | `tickets` | `services/tickets.py` | チケット（チャンネル・作成者・状態・終了情報・担当者 `claimed_by` / `claimed_at`） |
 | `polls` | `services/polls.py` | 投票の設定（メッセージ ID キー・自動締切 `ends_at`） |
@@ -593,19 +593,19 @@
 | `await has_settings(db, guild_id)` | 保存済みか（`db.read()`） |
 | `await save_settings(db, guild_id, *, mode, verified_role_id, unverified_role_id, channel_id, title, description, enabled, updated_by, expect_updated_at=None, audit=None)` | 設定を保存（`enabled` は必須＝明示 opt-in）。方式・文面・ロール ID を検証し、認証済みと未認証に同じロールを指定したら `ValueError`。`expect_updated_at` を渡すと、読み取ってから保存するまでの同時編集を `ValueError` にする。`audit` を渡すと同じトランザクションで `dashboard_audit_logs` に記録 |
 | `await set_enabled(db, guild_id, enabled, *, updated_by, audit=None)` | ON/OFF だけを切り替え（設定が無ければ `None`） |
-| `await set_panel_message(db, guild_id, *, message_id, channel_id)` | 投稿したパネルの位置を記録（`None` で登録解除） |
+| `await set_panel_message(db, guild_id, *, message_id, posted_channel_id)` | 投稿したパネルの実際の位置を記録（`None` で登録解除）。設定上の投稿先 `channel_id` とは別に持つ |
 | `make_problem(rng=None)` | 足し算・引き算の計算問題を 1 問作る（`(問題文, 正解)`・純粋関数。引き算の答えは負にしない） |
 | `normalize_answer(value)` | 答えの正規化（NFKC・空白除去。全角数字も受ける） |
-| `await create_challenge(db, guild_id, user_id, *, rng=None, now=None)` | 出題を保存（同じ人の再押下は上書き。期限切れの行も同じトランザクションで掃除） |
+| `await start_challenge(db, guild_id, user_id, *, settings_version, rng=None, now=None)` | 出題を保存し `(出題, 待ち時間の秒数)` を返す。押し直すと問題は変わるが**挑戦回数と期限は引き継ぐ**（上限到達中は `None` と残り秒数を返し、新しい問題を出さない）。期限切れの行も同じトランザクションで掃除 |
 | `await get_challenge(db, guild_id, user_id)` | 出題中の問題を取得（`db.read()`） |
-| `await submit_answer(db, guild_id, user_id, answer, *, now=None)` | 答えを照合して `(結果, 出題)` を返す。結果は `ok` / `wrong` / `locked`（3 回で上限）/ `expired`（10 分）/ `missing`。正解・上限・期限切れで出題を消す |
+| `await submit_answer(db, guild_id, user_id, answer, *, settings_version=None, now=None)` | 答えを照合して `(結果, 出題)` を返す。結果は `ok` / `wrong` / `locked`（3 回で上限。期限までは正解も受け付けない）/ `stale`（出題後に設定が変わった）/ `expired`（10 分）/ `missing`。正解・期限切れ・設定変更で出題を消し、上限では期限まで残す |
 | `clear_challenge` / `clear_guild_challenges` | 出題の取り消し（認証成功・停止・削除時） |
 | `panel_text(settings)` / `default_description(mode)` / `panel_payload(settings)` | パネルの文面（未設定なら既定）と、Bot/Web で受け渡す dict |
 | `validate_mode` / `clean_title` / `clean_description` / `validate_roles` | 入力検証（ロールは正の整数・2 つの同一指定を拒否） |
 
 - 危険な権限（`administrator` / `manage_guild` / `manage_roles` / `manage_channels` / `kick_members` / `ban_members` / `moderate_members` ほか）・Bot の最上位ロール以上・外部連携（`managed`）・`@everyone`・チャンネル権限の上書きの危険な権限・予約ロール（管理者/Mod・除外・隔離）との重なりは、**保存時（コマンド・Web）と付与時の両方**で `services/role_validation.py` / `cogs/ui.py` が検証する（この層は値の保存と計算問題だけ）。
 - **未認証の隔離を前提にした例外**: 認証済みロールに限り、`grant_role_problem(..., allow_private_channels=True)` で「非公開チャンネルの閲覧」の上書きを許可する（危険な権限の上書きは許可しない）。`private_channel_grants()` が対象チャンネル名を返し、Cog・Web の注意表示に使う。
-- 認証の成功・拒否は `services/logging.py` の詳細監査ログ（`verify_success` / `verify_denied`）に残す（Cog 側）。
+- 認証の成功・部分成功・拒否は `services/logging.py` の詳細監査ログ（`verify_success` / `verify_partial` / `verify_denied`）に残す（Cog 側）。計算問題の不正解・上限・期限切れ・設定変更も `verify_denied` に残す。
 
 ## services/welcome.py — ウェルカム設定
 

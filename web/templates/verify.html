@@ -14,7 +14,7 @@
 
 {% if saved == '1' %}<p class="alert alert-ok">認証パネルの設定を保存しました。パネルの見た目は「パネルを送信 / 更新」で反映されます。</p>{% endif %}
 {% if saved == 'panel' %}<p class="alert alert-ok">パネルを送信（または更新）しました。Discord のチャンネルを確認してください。</p>{% endif %}
-{% if deleted %}<p class="alert alert-ok">認証パネルを削除しました。パネルのメッセージも Bot が消しています（権限不足で消せなかった場合は、Discord 上に残ります）。</p>{% endif %}
+{% if deleted %}<p class="alert alert-ok">認証パネルを削除しました（登録を解除し、認証を停止しました）。{% if request.query_params.get('warning') %}Discord 上のメッセージは消せませんでした: {{ request.query_params.get('warning') }}{% else %}パネルのメッセージも Bot が消しています。{% endif %}</p>{% endif %}
 {% if error %}<p class="alert alert-error">{{ error }}</p>{% endif %}
 {% if not bot_online %}
 <p class="alert alert-warn">
@@ -36,6 +36,7 @@
 
 <form method="post" action="/guilds/{{ guild.id }}/verify" class="stack" data-confirm="この内容で認証パネルの設定を保存しますか？">
   <input type="hidden" name="csrf" value="{{ csrf }}" />
+  <input type="hidden" name="version" value="{{ version }}" />
 
   <section class="card">
     <div class="card-head"><h2>状態と投稿先</h2></div>
@@ -68,10 +69,11 @@
         <span class="hint">計算問題は「7 + 5 = ?」のような式に正解すると認証します（1 問 3 回まで）。</span>
       </label>
     </div>
-    {% if settings.posted %}
+    {% if posted %}
     <p class="muted small">
-      いまのパネル: {% if channel_name %}<b>#{{ channel_name }}</b>{% else %}チャンネル ID {{ settings.channel_id }}{% endif %}
-      ・ メッセージ ID {{ settings.message_id }}
+      いまのパネル: {% if posted_channel_name %}<b>#{{ posted_channel_name }}</b>{% else %}チャンネル ID {{ posted_channel_id }}{% endif %}
+      ・ メッセージ ID {{ message_id }}
+      {% if settings.channel_id|string != posted_channel_id|string %}（次の送信で <b>#{{ channel_name }}</b> へ移動します）{% endif %}
     </p>
     {% else %}
     <p class="muted small">パネルはまだ投稿されていません（設定を保存してから「パネルを送信 / 更新」を押してください）。</p>
@@ -97,13 +99,13 @@
         <span>未認証ロール（任意・認証時に外す）</span>
         <select name="unverified_role_id">
           <option value="">指定なし</option>
-          {% for role in assignable_roles %}
+          {% for role in removable_roles %}
           {% if not role.is_default and role.id|string != quarantine_role_id|string %}
           <option value="{{ role.id }}" {{ 'selected' if settings.unverified_role_id|string == role.id|string }}>@{{ role.name }}</option>
           {% endif %}
           {% endfor %}
         </select>
-        <span class="hint">保存済み: {{ unverified_role_label }}。隔離ロールは指定できません（認証で隔離が解除されてしまうため）。</span>
+        <span class="hint">保存済み: {{ unverified_role_label }}。隔離ロール・管理者/Mod・除外ロールは指定できません（認証で隔離や特権が外れてしまうため）。危険な権限や非公開チャンネルの閲覧を持つロールも指定できません。</span>
       </label>
     </div>
     {% if private_channel_grants %}
@@ -178,7 +180,9 @@
     <li>ボタンは再起動後も反応します（固定 <code>custom_id</code> の永続 View）。</li>
     <li>すでに認証済みの人が押しても、ロールは二重に付きません。</li>
     <li>認証済みロールを削除した場合や、Bot の権限・階層が足りない場合は、ロールを付けずに案内を返します（fail-closed）。</li>
-    <li>認証の成功・拒否は、サーバーで「監査ログ」を ON にしているとき詳細監査ログに記録されます。</li>
+    <li>認証の成功・拒否・未認証ロールを外せなかったこと（部分成功）は、サーバーで「監査ログ」を ON にしているとき詳細監査ログに記録されます。</li>
+    <li>隔離中の人は認証できません（隔離が解除されないようにしています）。</li>
+    <li>計算問題は 10 分間で 3 回まで（押し直しても回数は増えません）。</li>
   </ul>
 </section>
 {% endblock %}

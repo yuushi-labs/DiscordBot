@@ -45,6 +45,7 @@ async def current_role_groups(db: Database, guild_id: int) -> dict[str, list[int
         "auto_role_ids": [],
         "panel_role_ids": [],
         "verify_role_ids": [],
+        "verify_unverified_role_ids": [],
     }
     # ロールの重なり判定に使うため、読み取りはすべて同じ読み取りブロックで行う。
     async with db.read() as conn:
@@ -77,7 +78,9 @@ async def current_role_groups(db: Database, guild_id: int) -> dict[str, list[int
         rows = await cursor.fetchall()
         await cursor.close()
         # 認証パネルで配るロール（認証済みロール）も、予約ロールと重ねられない。
-        cursor = await conn.execute("SELECT verified_role_id FROM verify_settings WHERE guild_id = ?", (int(guild_id),))
+        cursor = await conn.execute(
+            "SELECT verified_role_id, unverified_role_id FROM verify_settings WHERE guild_id = ?", (int(guild_id),)
+        )
         verify_row = await cursor.fetchone()
         await cursor.close()
     panel_roles: list[int] = []
@@ -91,6 +94,12 @@ async def current_role_groups(db: Database, guild_id: int) -> dict[str, list[int
             groups["verify_role_ids"] = [int(verify_row["verified_role_id"])]
         except (TypeError, ValueError):
             groups["verify_role_ids"] = []
+    if verify_row is not None and verify_row["unverified_role_id"] is not None:
+        # 認証時に外すロール。隔離ロールと重なると認証で隔離が解除されるため、予約扱いにする。
+        try:
+            groups["verify_unverified_role_ids"] = [int(verify_row["unverified_role_id"])]
+        except (TypeError, ValueError):
+            groups["verify_unverified_role_ids"] = []
     return groups
 
 
@@ -106,6 +115,7 @@ async def conflict_problem(db: Database, guild_id: int, group: str, role_ids: li
         "auto_role_ids",
         "panel_role_ids",
         "verify_role_ids",
+        "verify_unverified_role_ids",
     }:
         return None
     if not role_ids:

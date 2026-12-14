@@ -1397,11 +1397,18 @@ Jev AI の設定画面（opt-in・AI 専用ドライラン・除外チャンネ�
 | `button` | ボタン 1 回で認証（即ロール付与） | **押すだけで通る簡易的なゲート**。荒らし・セルフボット対策としては弱い（`/verify` の案内・`/verify setup` の警告・Web 画面・本節に明記） |
 | `math` | ボタン → Modal で「7 + 5 = ?」のような計算問題 → 正解で認証 | 簡易なインタラクション確認。1 問 10 分・3 回まで。押し直すと新しい問題に切り替わる |
 
-- 出題（問題文・正解・試行回数・期限）は `verify_challenges`（`(guild_id, user_id)` が主キー）に保存する。
-  Modal は固定 `custom_id`（`verify:math:answer` / `verify:math:input`）で `add_view` 登録するため、
-  **再起動後も提出を受け付け、DB の最新の出題と照合できる**。
-- 1 サーバー 1 パネル（`verify_settings` がギルドごとに 1 行）。投稿したメッセージ ID・チャンネルも同じ行に
-  保存し、`/verify publish`・Web の「パネルを送信 / 更新」は同じメッセージを更新する（増やさない）。
+- 出題（問題文・正解・試行回数・期限・出題時の設定の世代）は `verify_challenges`（`(guild_id, user_id)` が
+  主キー）に保存する。**挑戦回数は 10 分間で 3 回**で、押し直すと問題は新しくなるが回数と期限は引き継ぐ。
+  出題後に設定が変わっていたら、正解でも付与しない（`stale`）。
+- **Modal は `add_view` で登録しない**。`discord.py` の Modal 登録は `custom_id` ごとに 1 つだけで、提出に
+  成功すると `stop()` されて外れるため、1 つを共有すると同時に開いているほかの人の提出が無応答になる。
+  固定 `custom_id`（`verify:math:answer` / `verify:math:input`）の Modal の提出は `on_interaction`
+  （Modal 提出の生イベント）で受け、値の入れ子（ActionRow / Label）をたどって取り出す。これで
+  **再起動後も・同時に開いていても、すべての提出を処理できる**。
+- 1 サーバー 1 パネル（`verify_settings` がギルドごとに 1 行）。設定上の投稿先 `channel_id` と、
+  実際にパネルがある場所（`message_id` / `posted_channel_id`）を分けて保存し、`/verify publish`・
+  Web の「パネルを送信 / 更新」は同じメッセージを更新する（投稿先を変えたときは新しい場所へ投稿して
+  古いパネルを消す）。公開・削除はギルド単位のロックで直列化し、並行して初回公開してもパネルは 1 枚になる。
 
 #### 2. ロール付与の安全要件（保存時＋付与時の両方で検証）
 
@@ -1422,16 +1429,21 @@ Jev AI の設定画面（opt-in・AI 専用ドライラン・除外チャンネ�
 （`allow_private_channels=True`。ロールパネル・自動付与では従来どおり拒否）。対象チャンネルは
 設置時・`/verify status`・Web 画面に注意として表示し、上書きの危険な権限は許可しない。
 
-Bot アカウントの押下は受け付けない。認証済みロールが削除済みの場合は付与せず案内する。
-同じ人の連打は `(ギルド, ユーザー)` 単位のロックで直列化し、ロック内でメンバーを取り直して
-「すでに持っているか」を確認する（**冪等**。二重付与しない）。
+Bot アカウントの押下は受け付けない。**隔離ロールを持っている人は認証させない**（認証ロールの
+チャンネル上書きで隔離の制限が破られるのを防ぐ）。認証済みロールが削除済みの場合は付与せず案内する。
+同じ人の連打は `(ギルド, ユーザー)` 単位のロックで直列化し、ロック内で設定とメンバーを読み直して
+「今も有効か」「すでに持っているか」を確認する（**冪等**。二重付与しない。停止・削除・設定変更後に
+古いリクエストで配らない）。`add_roles()` は REST のあとロールキャッシュを更新しないため、付与後は
+`fetch_member()` で取り直して確認し、付いていなければ失敗として扱う（取得できないときは REST の成功を採用）。
+未認証ロールを外せなかった場合は**部分成功**として案内し、もう一度押すと外す処理だけをやり直す。
 
 #### 3. 監査ログ
 
-`logging`（詳細監査ログ）が ON のギルドでは、認証成功を `verify_success`、検証失敗・拒否を
-`verify_denied`（理由: `bot_user` / `disabled` / `role_missing` / `role_not_allowed` / `forbidden` /
-`http_error` / `role_not_applied` / `member_lookup_failed` / `unexpected_error`）として残す。
-記録の失敗で認証の結果は変えない。
+`logging`（詳細監査ログ）が ON のギルドでは、認証成功を `verify_success`、未認証ロールを外せなかった
+部分成功を `verify_partial`、検証失敗・拒否を `verify_denied`（理由: `bot_user` / `disabled` /
+`quarantined` / `role_missing` / `role_not_allowed` / `forbidden` / `http_error` / `role_not_applied` /
+`member_lookup_failed` / `unexpected_error` / `math_wrong` / `math_locked` / `math_stale` /
+`math_expired` / `math_missing`）として残す。記録の失敗で認証の結果は変えない。
 
 #### 4. Web ダッシュボード（機能設定）
 
