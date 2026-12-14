@@ -2,7 +2,7 @@
 
 **このリポジトリの Cogs 構成をひと目で分かるようにするカタログです。**
 
-> 第 1 弾（コア土台・オーナー Cog・`/setup`・管理・荒らし対策）、第 2 弾（ページ制 `/help`・ロールパネル・ウェルカム・チケット・投票・リマインダー・タグ・AFK・抽選・便利ツール・情報統計）、第 3 弾（人気 Bot の口コミを踏まえた UX 改良と Web ダッシュボード）、第 9 弾（レベル・XP `levels`）・第 10 弾（スティッキーメッセージ `sticky`）・第 11 弾の第 1 段階（サーバー構成バックアップ `backup`）・バックアップ第 2 段階（ドライラン差分表示）・バックアップ第 3 段階（安全モード復元）・第 11 弾の第 2 段階（不正 Bot 追加・外部 Bot/Webhook 監視 `bot_guard`）・第 13 弾（スターボード `starboard`）・第 15 弾（認証パネル `verify`）・第 16 弾（自動ボイスチャンネル `tempvoice`）・第 17 弾（タグ・抽選の Web 化と定期アナウンス `announce`）に合わせて更新済み。`cogs/` を変更したら、**同一コミット / PR 内で**このファイルを更新してください（[`../AGENTS.md`](../AGENTS.md) 第 2 章・厳守）。
+> 第 1 弾（コア土台・オーナー Cog・`/setup`・管理・荒らし対策）、第 2 弾（ページ制 `/help`・ロールパネル・ウェルカム・チケット・投票・リマインダー・タグ・AFK・抽選・便利ツール・情報統計）、第 3 弾（人気 Bot の口コミを踏まえた UX 改良と Web ダッシュボード）、第 9 弾（レベル・XP `levels`）・第 10 弾（スティッキーメッセージ `sticky`）・第 11 弾の第 1 段階（サーバー構成バックアップ `backup`）・バックアップ第 2 段階（ドライラン差分表示）・バックアップ第 3 段階（安全モード復元）・第 11 弾の第 2 段階（不正 Bot 追加・外部 Bot/Webhook 監視 `bot_guard`）・第 13 弾（スターボード `starboard`）・第 15 弾（認証パネル `verify`）・第 16 弾（自動ボイスチャンネル `tempvoice`）・第 17 弾（タグ・抽選の Web 化と定期アナウンス `announce`）・第 18 弾（警告の累積オート処置 `/warnrule`）に合わせて更新済み。`cogs/` を変更したら、**同一コミット / PR 内で**このファイルを更新してください（[`../AGENTS.md`](../AGENTS.md) 第 2 章・厳守）。
 
 ## 目的
 
@@ -27,7 +27,7 @@
 | `cogs/owner.py` | オーナー専用: Cog のロード / アンロード / リロード・同期・再起動・自己更新 | `/cog list` `/cog load` `/cog unload` `/cog reload` `/sync` `/restart` `/update`（`@commands.is_owner()`） | なし | 依存: discord.py の extension API・`services/update`。`/restart` `/update` は Web（8080）を閉じてから `main.restart_process()` で再起動。`/update` は `git pull` 後に `.env.example` に増えた項目だけを `.env` へ追記（既存値は不変・画面とログにはキー名だけ） |
 | `cogs/help.py` | ジャンル別ページ制ヘルプ（Button＋Select で切り替え、ジャンル内もページ分割）＋キーワード検索＋権限バッジ＋見る人の権限による絞り込み | `/help [genre] [query]` | あり（前へ / 目次 / 次へ Button・ジャンル Select） | 既定 `help` は `help_command=None` で無効化済み。表示はロード中のコマンドから自動生成。各コマンドに `👑 オーナー` / `🛡️ 管理者` / `👤 全員` のバッジを付ける |
 | `cogs/setup.py` | `/setup` 日本語ウィザード（Step 1〜5・Step 5 は AI モデレーション）と完了ダッシュボード（一般コマンドの表示切替・レベル機能の ON/OFF・ウェルカム設定を含む） | `/setup` | あり（ウィザード各ステップ・ダッシュボード・ウェルカム設定・数値詳細 Modal） | 依存: `services/guild_settings`・`services/setup_sessions`・`services/backup`・`services/levels`・`services/welcome`・`services/logging`（変更の監査記録）・`services/heat`（数値詳細 Modal の入力上限を保存層と共有）。ダッシュボードの「一般コマンドの表示を切り替え」で `ephemeral_public_commands` を ON/OFF、「レベル ON/OFF」でレベル機能を切替（`/levels toggle` と同じく管理者限定・レベル Cog と同じロックで保存）、「ウェルカム設定」で ON/OFF・通知先・文面を編集（`/welcome` と同じ設定・`manage_guild`）。隔離ロールを残したままドライランを OFF にする保存は管理者（Administrator）限定で、保存時に隔離ロールを再検証（`_dry_run_disable_problem`・`_apply_draft` の `actor_is_admin`） |
-| `cogs/admin.py` | 管理: モデレーション・履歴・監査ログ・AI モデレーションの状態/切替 | `/warn` `/timeout` `/kick` `/ban` `/unban` `/purge` `/slowmode` `/lock` `/unlock` `/history` `/ai` | あり（BAN / Kick / purge / lock の確認 Button・理由 Modal） | 依存: `services/moderation`・`services/view_state`・`services/ai_moderation`。`/ai` は状態と当サイクルの使用額を表示し、`on` / `off` / `dryrun_on` / `dryrun_off` は管理者（Administrator）のみ |
+| `cogs/admin.py` | 管理: モデレーション・履歴・監査ログ・AI モデレーションの状態/切替・警告の累積オート処置（Warn Escalation） | `/warn` `/warnrule` `/timeout` `/kick` `/ban` `/unban` `/purge` `/slowmode` `/lock` `/unlock` `/history` `/ai` | あり（BAN / Kick / purge / lock の確認 Button・理由 Modal） | 依存: `services/moderation`・`services/view_state`・`services/ai_moderation`・`services/warn_escalation`。`/ai` は状態と当サイクルの使用額を表示し、`on` / `off` / `dryrun_on` / `dryrun_off` は管理者（Administrator）のみ。`/warnrule` は警告の累積ルール（しきい値・対象期間・処置・ON/OFF）を管理し、`/warn` の記録後に条件を満たす 1 ルールを自動で処置する |
 | `cogs/backup.py` | サーバー構成バックアップ: スナップショットの作成・一覧・詳細・削除・復元プレビュー（ドライラン差分）と定期自動保存（最大3枠・既定OFF） | `.!backup`（引数なし＝create）`/backup create` `list` `show` `preview` `diff` `delete` `auto status` `auto toggle` `auto interval` | あり（削除の確認 Button） | 依存: `services/backup`・`services/view_state`・`services/logging`（作成・削除・設定変更・自動保存の監査記録）。作成・一覧・詳細・プレビュー・定期設定は `manage_guild`、削除は**サーバーオーナー限定**（実行直前の再確認＋確認 Button）。1 時間ごとの `tasks.loop` で期限到来ギルドだけ自動保存。手動は自動で消さず、3 枠が手動で埋まれば見送り（理由を設定状態・監査記録に残す）。`preview`/`diff` は `services/backup.build_preview()` の純粋計算だけで、サーバーにも DB にも書き込まない |
 | `cogs/logging.py` | 詳細監査ログ: ギルドごとの明示 opt-in（既定 OFF）で、削除・編集・参加/退出・処罰・構成変更・Bot 設定変更を非公開ログチャンネルへ記録 | `.!logging`（引数なし）`/logging status` `toggle` `channel` `content` `retention` `exclude` `include` `test`（すべて `administrator`） | なし | 依存: `services/logging`。ログ送信先は `@everyone` が閲覧できるチャンネルを拒否し、送信直前にも再確認（公開なら送らず警告）。本文は既定 OFF。1 時間ごとに保持期限のクリーンアップ |
 | `cogs/levels.py` | レベル・XP: メッセージで XP を貯めてレベルアップ。ランキング（`/rank` `/leaderboard`）とレベルに応じた報酬ロール | `.!levels`（引数なし）`/levels status` `toggle` `cooldown` `xprange` `channel` `notify` `reward`（`type:list|add|remove`）`addxp` `setxp` `reset`（すべて `administrator`）／`/rank [member]` `/leaderboard [page]`（全員） | あり（XP リセットの確認 Button） | 依存: `services/levels`・`services/role_validation`・`services/view_state`・`services/logging`（報酬スキップの監査記録）。ギルドごとの opt-in（既定 OFF）。メッセージごとに DB へ書かず、20 秒ごとと `cog_unload()` でまとめて書き込む。報酬ロールは付与のたびに危険権限・Bot 階層・`managed`/`@everyone`・予約ロールを再検証 |
@@ -190,9 +190,9 @@
 
 ## cogs/admin.py — 管理
 
-- **機能概要**: モデレーション（警告・タイムアウト・キック・BAN・BAN 解除・一括削除・低速モード・ロック）、履歴照会、監査ログ（メッセージ削除/編集・参加/退出・チャンネル/ロール変更）、AI モデレーション（Jev AI）の状態表示と切替。構成バックアップは `cogs/backup.py` へ分離した。
+- **機能概要**: モデレーション（警告・タイムアウト・キック・BAN・BAN 解除・一括削除・低速モード・ロック）、履歴照会、監査ログ（メッセージ削除/編集・参加/退出・チャンネル/ロール変更）、AI モデレーション（Jev AI）の状態表示と切替、警告の累積オート処置（`/warnrule`。`/warn` の記録後にルールを 1 つ発動する）。構成バックアップは `cogs/backup.py` へ分離した。
 - **ロード方法**: 常時ロード。`cog_load()` で確認 View を `bot.add_view()` に登録する。
-- **依存**: `services/moderation`・`services/view_state`・`services/guild_settings`・`services/tuning`・`services/ai_moderation`。
+- **依存**: `services/moderation`・`services/view_state`・`services/guild_settings`・`services/tuning`・`services/ai_moderation`・`services/warn_escalation`・`services/logging`（`warn_escalation` の監査記録）。
 
 ### コマンド
 
@@ -209,6 +209,12 @@
 | `/lock` | ハイブリッド | `manage_channels`＋Bot 権限 | 確認 Button 付きロック | `channel`（任意） |
 | `/unlock` | ハイブリッド | `manage_channels`＋Bot 権限 | ロック解除 | `channel`（任意） |
 | `/history` | ハイブリッド | 管理者/Mod ロール or `manage_guild`/`administrator` | メンバーの処罰履歴を表示 | `member`（必須） |
+| `/warnrule` | ハイブリッド（グループ・`invoke_without_command`。`fallback` がないためスラッシュには出ません） | 管理者/Mod ロール | ルールの一覧と最近の発動（ドライラン中はその旨も表示） | なし |
+| `/warnrule list` | ハイブリッド | 管理者/Mod ロール | 登録済みルールの一覧（番号・ON/OFF・しきい値・処置・発動回数・最終発動） | なし |
+| `/warnrule add` | ハイブリッド | `manage_guild` | ルールの追加（既定 OFF） | `threshold` `action` `duration` `window` `reason` |
+| `/warnrule edit` | ハイブリッド | `manage_guild` | 指定した項目だけ変更（同時編集は `revision` で検知） | `rule_id` ほか任意 |
+| `/warnrule toggle` | ハイブリッド | `manage_guild` | ON / OFF（応答に「変更前 → 変更後」） | `rule_id` `state`（省略で反転） |
+| `/warnrule remove` | ハイブリッド | `manage_guild` | ルールの削除（発動の記録は残す） | `rule_id` |
 
 - 破壊的操作は確認 Button を出し、理由は Modal でも入力できる。実行時はコマンドと同じ操作別の Discord 権限（BAN = `ban_members` / Kick = `kick_members` / 一括削除 = `manage_messages` / ロック = `manage_channels`）を `ensure_action` で再検証する。
 - 確認状態は `view_states` の `payload.status` を `pending` → `executing` / `canceled` へ原子的に遷移させ、実行とキャンセルを排他する。失敗時は `pending` に戻して再試行できる。実行中のまま残った確認（プロセス停止など）は起動時に `interrupted`（結果不明）へ移し、二重処置せず「結果を確認してください」と案内する。状態の確保より先に `defer()` する（`defer` の失敗で `executing` を残さない）。
@@ -217,6 +223,7 @@
 - `/lock`・`/unlock`・`/panic` は `@everyone` の既存上書きを保ち、`send_messages` だけを変更／復元する。
 - BAN・Kick の成功時もログチャンネルへ理由付きの処罰ログを送る。処罰は頻度が低いので、送信の直前に `fetch_private_log_channel()` で宛先を Discord から取り直し、`@everyone` から閲覧できないことを確認する（公開・削除済み・判定不能なら送らずに警告ログだけ残す）。削除・編集などメッセージごとの監査ログは API 呼び出しを増やさないよう、キャッシュの権限で同じ判定をする（`cogs/logging.py` の送信直前チェックと同じ）。`cog_unload()` では確認 View を `stop()` する。
 - `/warn` は履歴の保存自体が主処理なので、保存に失敗したときは DM も成功表示もせず、保存失敗と再試行を案内する。
+- **警告の累積オート処置（Warn Escalation）**: `/warn` で警告を記録したあと（本人への DM のあと）、`services/warn_escalation.plan()` で条件を満たす**未発動**のルールのうち、いちばん高いしきい値（同点は重い処置）を 1 つだけ選び、`claim()` で確保できた 1 件だけがタイムアウト・キック・BAN を行う（同時の警告でも二重処置しない）。対象側の安全保護は `escalation_target_problem()`（サーバー所有者・Bot 自身・Bot アカウント・Bot 以上/同位のロール・管理者/Mod ロール・除外ロール・`administrator` / `manage_guild` 権限 → **処置しない**）と `escalation_bot_permission_problem()`（Bot の権限不足 → 実行しない）で行い、見送り・失敗の理由は `finish()` で記録する（fail-closed）。ギルドがドライラン中は確保もせず、予定だけを応答と監査に出す。処置は `punishments` にも残し（`moderator_id` は NULL＝自動）、処罰ログと本人への DM、詳細監査ログ（`warn_escalation`）にも記録する。処置のどこで失敗しても **警告の記録そのものは壊さない**（応答に 1 行添えるだけ）。
 
 ### 永続 View
 

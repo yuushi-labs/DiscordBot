@@ -103,18 +103,19 @@ Cloudflare Tunnel など HTTPS 終端が前段にある構成で「承認後に 
 | `/guilds/{id}/tags` | カスタムタグ。登録済みの一覧（名前・本文・利用回数・更新日時）と、作成・本文の変更・削除。上書き・削除は Discord の `/tag` と同じく **登録者本人か「メッセージの管理」** だけ（管理者は可）。同じ名前を保存すると本文を置き換える。監査は `tag.update` / `tag.delete`（詳細監査ログが ON なら `tag_admin_action`） |
 | `/guilds/{id}/giveaway` | 抽選。新しい順 25 件の一覧（景品・投稿先・参加者数・当選人数・締切・当選者・参加条件）と、**開始・開催中の編集（景品 / 当選人数 / 締切の延長）・すぐに締め切る・再抽選**。投稿・締切・結果発表・当選者 DM は `bot_bridge` の `giveaway.create` / `edit` / `end` / `reroll` で Bot 側の Cog が実行する（Bot 未起動なら理由を表示して実行しない）。権限は Discord のコマンドと同じ `MANAGE_GUILD` |
 | `/guilds/{id}/announce` | 定期アナウンス。**毎日／毎週・曜日・時刻・タイムゾーン**で作る（作成しただけでは OFF）。一覧には状態・投稿先・予定・次回・送信回数・前回のエラーを出し、本文・見出し・投稿先・時刻の変更、ON/OFF、テスト送信、削除ができる。時刻はアナウンスごとの IANA タイムゾーンで解釈し、夏時間も自動で反映する。送信は Embed＋メンション無効（`AllowedMentions.none()`）で、同じ回は二度投稿しない（冪等キー）。権限は `MANAGE_GUILD`。テスト送信は `bot_bridge` の `announce.test` |
+| `/guilds/{id}/warn` | 警告ルール（警告の累積オート処置）。しきい値（1〜50 回）・対象期間（全期間 / 直近 N 日）・処置（タイムアウト / キック / BAN。タイムアウトは秒・分・時間で長さを指定）・理由を登録し、1 件ずつ変更・ON/OFF・削除できる（作成しただけでは OFF）。一覧には発動回数・最終発動・直近 10 件の発動（対象・しきい値・処置・結果・理由）を表示し、ドライラン中のときは実際の処置をしない旨を出す。権限は Discord の `/warnrule` と同じ **`MANAGE_GUILD`**。発動の記録は削除後も残る |
 | `/guilds/{id}/backup` | バックアップ。保存済みの一覧（ID・種別・日時・ロール/チャンネル数・サイズ）・**今すぐ手動保存**・定期自動保存の ON/OFF と間隔（6〜720 時間）。復元は破壊的・オーナー限定なので置かず、`/backup restore` の案内を出す |
 
 ### 機能設定（コマンドでできる管理を画面でも）
 
-`/logging`・`/levels`・`/starboard`・`/sticky`・`/backup auto`・`/verify setup`・`/tempvoice setup`・`/tag`・`/giveaway`・`/announce` でできる設定・管理を、上部タブの **「🧩 機能設定」** 配下の 10 画面から同じ `services/` の関数で変更できます（画面用の二重実装はしません）。
+`/logging`・`/levels`・`/starboard`・`/sticky`・`/backup auto`・`/verify setup`・`/tempvoice setup`・`/tag`・`/giveaway`・`/announce`・`/warnrule` でできる設定・管理を、上部タブの **「🧩 機能設定」** 配下の 11 画面から同じ `services/` の関数で変更できます（画面用の二重実装はしません）。
 
 - **Bot 未起動時の保存**: 通常の設定は DB へ直接保存できるが、**認証パネル（Verify）の保存は Bot の接続が必要**（ロールの実在・階層・危険な権限をスナップショットで検証できず、fail-closed で拒否する）。
-- **権限**: Discord のコマンドと同じにする。`/logging` `/levels`（報酬ロールを含む） `/starboard` `/sticky` の変更は **`ADMINISTRATOR` のみ**（監査ログの OFF・報酬ロールの追加・XP 条件の変更が権限昇格・証跡消去につながるため）。バックアップの一覧・手動保存・自動保存設定は `MANAGE_GUILD`。管理者でない `MANAGE_GUILD` 保持者には画面を表示するが、保存ボタンを無効化しサーバー側でも拒否する。 認証パネルは「サーバー管理」＋「ロールの管理」（または管理者）で保存でき、**認証ロールの変更は `ADMINISTRATOR` のみ**（OAuth から実行者のロール階層を検証できないため）。自動ボイスチャンネルは Bot の `/tempvoice setup` と同じく「チャンネルを管理」（または管理者）で保存できる。タグは **登録者本人か「メッセージの管理」**（管理者は可）だけが上書き・削除でき、抽選・定期アナウンスは Discord のコマンドと同じ **`MANAGE_GUILD`**（または管理者）で操作できる。
+- **権限**: Discord のコマンドと同じにする。`/logging` `/levels`（報酬ロールを含む） `/starboard` `/sticky` の変更は **`ADMINISTRATOR` のみ**（監査ログの OFF・報酬ロールの追加・XP 条件の変更が権限昇格・証跡消去につながるため）。バックアップの一覧・手動保存・自動保存設定は `MANAGE_GUILD`。管理者でない `MANAGE_GUILD` 保持者には画面を表示するが、保存ボタンを無効化しサーバー側でも拒否する。 認証パネルは「サーバー管理」＋「ロールの管理」（または管理者）で保存でき、**認証ロールの変更は `ADMINISTRATOR` のみ**（OAuth から実行者のロール階層を検証できないため）。自動ボイスチャンネルは Bot の `/tempvoice setup` と同じく「チャンネルを管理」（または管理者）で保存できる。タグは **登録者本人か「メッセージの管理」**（管理者は可）だけが上書き・削除でき、抽選・定期アナウンス・警告ルールは Discord のコマンドと同じ **`MANAGE_GUILD`**（または管理者）で操作できる。
 - **書き込みの規約**: すべての POST で CSRF を確認し、`write_guild_access()`（キャッシュを使わず毎回 Discord へ問い合わせ）を通す。チャンネル・ロールは**保存の直前**に `bot_bridge` の最新スナップショットで再検証する（画面を開いてから権限やチャンネルの公開設定が変わっても、古い判定で保存しない）。AST テスト（`tests/test_manus_security.py`）が新規ルートの漏れを検査する。
 - **非公開チャンネルの検証**: 監査ログの送信先は `private` が `True` のときだけ許可し、`None`・項目なし（確認不能）は拒否する（fail-closed）。ON にするときは未変更でも非公開かを確かめる。
 - **スターボードの検証**: 転載元は公開（`private: false`）・非 NSFW（`nsfw: false`）・閲覧拒否者がいない（`restricted: false`）をすべて満たすものだけ。スナップショットが `nsfw` / `restricted` を持たない古い Bot では許可しない。
-- **監査記録**: 変更は `dashboard_audit_logs` に記録し、詳細監査ログが ON のギルドでは**コマンドと同じ event_type**（`settings_update` / `level_admin_action` / `starboard_admin_action` / `sticky_admin_action` / `backup_settings_update` / `verify_settings_update` / `verify_panel_publish` / `verify_panel_delete` / `tempvoice_settings_update` / `tag_admin_action` / `giveaway_admin_action` / `announce_admin_action`）でも `audit_log_events` に残す。
+- **監査記録**: 変更は `dashboard_audit_logs` に記録し、詳細監査ログが ON のギルドでは**コマンドと同じ event_type**（`settings_update` / `level_admin_action` / `starboard_admin_action` / `sticky_admin_action` / `backup_settings_update` / `verify_settings_update` / `verify_panel_publish` / `verify_panel_delete` / `tempvoice_settings_update` / `tag_admin_action` / `giveaway_admin_action` / `announce_admin_action` / `warn_rule_admin_action`）でも `audit_log_events` に残す。
 - **Bot との連携**: ライブ状態が必要な操作は `bot_bridge.run_action(...)` で Bot 側（`main.web_action`）に依頼する。
   - `backup.create`: 手動バックアップ（Bot 未起動時はボタンを無効化して理由を表示）
   - `channel.check_private` / `starboard.check_source` / `sticky.check_channel`: 保存の直前に Discord から取り直してチャンネルの現在の状態を確認（取れないときはスナップショットで代用）
@@ -167,7 +168,7 @@ web/
 ├── auth.py           # Discord OAuth2 クライアント・session_id の署名 / ギルド権限フィルタ
 ├── config.py         # WebSettings（環境変数・Settings からの変換）
 ├── templates/        # base / login / overview / settings / welcome / rolepanel / tickets / analytics / logs
-│                     # logging / levels / starboard / sticky / backup / verify / tempvoice / tags / giveaway / announce（機能設定の 10 画面）
+│                     # logging / levels / starboard / sticky / backup / verify / tempvoice / tags / giveaway / announce / warn（機能設定の 11 画面）
 │                     # （_feature_tabs.html = 機能設定のサブタブ、_role_multiselect.html = ロール ID 入力の共通部品）
 ├── static/           # style.css（レスポンシブ・ダーク対応）/ app.js（テーマ・検索・確認・未保存警告・プレビュー）
 └── README.md
@@ -214,10 +215,11 @@ OAuth2 のクライアントは `create_app(oauth_client=...)` で差し替え�
 - ダークモードの初期適用スクリプト・3 択テーマ・`theme-color` の出力、CSS / JS の `?v=`（内容ハッシュ）
 - 開発用ログインが既定で無効 / 明示時だけ有効
 - `WEB_ENABLED` の既定 true、`main.py` の同時起動設定
-- 機能設定の各画面（logging / levels / starboard / sticky / backup / verify / tempvoice / tags / giveaway / announce）が開けること・タブが出ること・権限のないギルドは 403
+- 機能設定の各画面（logging / levels / starboard / sticky / backup / verify / tempvoice / tags / giveaway / announce / warn）が開けること・タブが出ること・権限のないギルドは 403
 - タグの作成・本文変更・削除と、他人のタグを `manage_messages` なしで上書き・削除できないこと
 - 抽選の開始・編集・締切・再抽選（`bot_bridge` の操作呼び出しと監査記録）と、Bot 未起動時に実行しないこと
 - 定期アナウンスの作成（既定 OFF）・ON/OFF・更新・削除・テスト送信と、タイムゾーン・投稿先の検証
+- 警告ルールの作成（既定 OFF）・変更（`revision` の照合）・ON/OFF・削除と、しきい値・処置・タイムアウトの長さの検証・CSRF なし 403・`MANAGE_GUILD` だけでも操作できること
 - `logging` / `levels` / `starboard` / `sticky` の変更が管理者（`ADMINISTRATOR`）限定で、`MANAGE_GUILD` だけでは拒否されること（書き込みルート全部の CSRF なし 403 も含む）
 - 監査ログの送信先が非公開のみ（公開・一覧にない ID は拒否）・CSRF なしは 403
 - 報酬ロールが危険権限・`managed`・`@everyone`・Bot 階層・予約ロールを拒否すること
