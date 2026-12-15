@@ -7,7 +7,7 @@ import contextlib
 import functools
 import logging
 from datetime import UTC, datetime, timedelta
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, TypeVar
 
 import aiohttp
 import discord
@@ -40,6 +40,8 @@ if TYPE_CHECKING:
     from main import DiscordBot
 
 logger = logging.getLogger(__name__)
+
+_T = TypeVar("_T")
 
 COLOR_DELETE = discord.Color.dark_red()
 
@@ -177,6 +179,29 @@ async def _record_punishment(
     except Exception:
         logger.exception("処罰履歴の記録に失敗しました guild=%s action=%s", guild_id, action)
         return False
+
+
+async def _complete_mandatory(task: asyncio.Task[_T]) -> _T:
+    """必須の記録のタスクを、中断されても**完了させてから**キャンセルを伝える。
+
+    処置をしたあとの必須の記録（発動 `applied` の確定・処罰ログ）は、`await` の途中で
+    `asyncio.CancelledError` が届いても失ってはいけない。`asyncio.shield()` だけだと、
+    呼び出し元の `await` はその場で `CancelledError` になり、内側のタスクは走り続けるものの
+    呼び出し側は完了を知らない（補完処理で同じタスクを待ち直す必要がある）。ここでは内側の
+    タスクが終わるのを待ってから `CancelledError` を伝えるので、呼び出し側は「必須の記録が
+    済んだか」を気にせず補完処理を書ける（済んでいれば `finish()` は `claimed` の行を
+    更新しないので二重にもならない）。
+    """
+    try:
+        return await asyncio.shield(task)
+    except asyncio.CancelledError:
+        if task.done():
+            # 内側の処理そのものが中断された（送信の途中でキャンセルされた等）。
+            raise
+        # 内側はまだ走っている。完了を待ってから中断を伝える（必須の記録を失わない）。
+        with contextlib.suppress(BaseException):
+            await asyncio.shield(task)
+        raise
 
 
 # 警告の累積オート処置（`/warnrule`）で使う、処置ごとの Bot 権限。
@@ -907,6 +932,9 @@ class Admin(commands.Cog):
         # Discord の処置 API を呼んだか。呼んだあとの応答喪失・例外・キャンセルは、処置が
         # 実際に適用されたか分からないので `failed`（自動再試行）ではなく `uncertain` にする。
         action_started = False
+        # 処置後の必須の記録（発動 `applied` の確定 → 処罰ログ）のタスク。キャンセルされた
+        # ときはこのタスクの完了を待つ（未完了分をここで確実に済ませる）。
+        finalize: asyncio.Task[str] | None = None
         try:
             # 確保の直後にもう一度読む（確保の前にドライランが有効化された場合に備える）。
             settings = await get_settings(self.bot.db, guild.id)
@@ -990,30 +1018,29 @@ class Admin(commands.Cog):
                 else None,
             )
             note = "" if recorded else "（処置の履歴に記録できませんでした）"
-            # 発動の結果（`applied`）だけを先に確定する。確定したら `finished` にして、以降の
-            # キャンセル処理で結果を上書きしない（`finish()` は `claimed` の行だけを更新するので、
-            # 二重の補完も起きない）。詳細監査ログは任意の後続処理としてあとに回す。
+            # 発動の結果（`applied`）の確定と必須の処罰ログは、1 つのタスクで**確定 → 処罰ログ**
+            # の順に 1 回だけ行う（`_finalize_applied()`）。この 2 つは「処置をした」ことの必須の
+            # 記録なので、`finished` は両方が済んでから立てる。`await` の途中でキャンセルされても
+            # `_complete_mandatory()` が処理を最後まで走らせてから中断を伝えるので、確定だけ済んで
+            # `claimed` のまま残る・`applied` なのに処罰ログが欠ける、のどちらも起きない
+            # （二重の確定は `finish()` が `claimed` の行だけを更新することで、二重のログは
+            # この処理を 1 回しか呼ばないことで防ぐ）。詳細監査ログは任意の後続処理としてあとに回す。
+            finalize = asyncio.ensure_future(
+                self._finalize_applied(
+                    guild,
+                    escalation,
+                    firing_id,
+                    target_id=target.id,
+                    action=rule.action,
+                    moderator_id=guild.me.id if guild.me else 0,
+                    reason=reason_text + ("（履歴の記録に失敗）" if not recorded else ""),
+                    reason_text=reason_text,
+                )
+            )
+            note += await _complete_mandatory(finalize)
+            # ここまでで発動 `applied` と処罰ログは残り終えている。以後のキャンセル（詳細監査ログ・
+            # 処置後 DM）は必須の記録を巻き込まない。
             finished = True
-            saved = await self._commit_escalation(
-                escalation,
-                firing_id,
-                status=status,
-                reason=reason_text + ("（履歴の記録に失敗）" if not recorded else ""),
-                reason_text=reason_text,
-            )
-            if not saved:
-                note += "（発動の記録も保存できませんでした）"
-            # 処罰ログは確定済みの処置の必須の記録なので、任意の後続処理（詳細監査ログ・処置後 DM）
-            # より**先**に残す。後続の `await`（`_audit_escalation()` の監査・DM）の途中で
-            # `asyncio.CancelledError` が起きても、処罰ログと発動記録（`applied`）は失われない
-            # （監査と DM は best-effort。キック・BAN の予告 DM は処置の前に送る別経路）。
-            await self._log_punishment(
-                guild,
-                rule.action,
-                target.id,
-                guild.me.id if guild.me else 0,
-                f"警告の累積による自動処置: {reason_text}",
-            )
             # 詳細監査ログ（と結果不明の通知。`applied` なので通知は出ない）は、必須の処罰ログの
             # あとに回す（ここでのキャンセルは処罰ログを巻き込まない）。
             await self._announce_escalation(
@@ -1041,18 +1068,26 @@ class Admin(commands.Cog):
             # 処置を呼ぶ前に止まったなら飛んでいないので「失敗」（やり直し対象）にする。
             if not finished:
                 finished = True
-                with contextlib.suppress(BaseException):
-                    await self._finish_escalation(
-                        guild,
-                        member,
-                        escalation,
-                        firing_id,
-                        status=warn_escalation.STATUS_UNCERTAIN if action_started else warn_escalation.STATUS_FAILED,
-                        reason="処置の実行中に処理が中断されました（結果不明）。Discord で確認してください。"
-                        if action_started
-                        else "処置を行う前に処理が中断されました。",
-                        reason_text=reason_text,
-                    )
+                if finalize is not None:
+                    # 必須の記録（確定・処罰ログ）の処理中だった。そのタスクの完了を待つ
+                    # （`_complete_mandatory()` が中断を後回しにしているので、二重には走らない）。
+                    with contextlib.suppress(BaseException):
+                        await asyncio.shield(finalize)
+                else:
+                    with contextlib.suppress(BaseException):
+                        await self._finish_escalation(
+                            guild,
+                            member,
+                            escalation,
+                            firing_id,
+                            status=warn_escalation.STATUS_UNCERTAIN
+                            if action_started
+                            else warn_escalation.STATUS_FAILED,
+                            reason="処置の実行中に処理が中断されました（結果不明）。Discord で確認してください。"
+                            if action_started
+                            else "処置を行う前に処理が中断されました。",
+                            reason_text=reason_text,
+                        )
             raise
         except Exception:
             logger.exception("警告の自動処置の途中で失敗しました guild=%s user=%s", guild.id, member.id)
@@ -1092,6 +1127,44 @@ class Admin(commands.Cog):
                         else "結果不明（処理が中断されました）。Discord で確認してください。",
                         reason_text=reason_text,
                     )
+
+    async def _finalize_applied(
+        self,
+        guild: discord.Guild,
+        escalation: warn_escalation.Escalation,
+        firing_id: int,
+        *,
+        target_id: int,
+        action: str,
+        moderator_id: int,
+        reason: str,
+        reason_text: str = "",
+    ) -> str:
+        """処置をしたあとの必須の記録（発動 `applied` の確定 → 処罰ログ）を 1 回だけ済ませる。
+
+        戻り値は応答に添える一言（保存できなかったときだけ中身が入る）。
+        呼び出し側はこのメソッドをタスクに載せ、`_complete_mandatory()` でキャンセルから守る
+        （外部からのキャンセルでは途中で止まらない）。確定は `finish()` が `claimed` の行だけを
+        更新するので何度呼ばれても二重にならず、処罰ログはこの処理を 1 回しか呼ばないことで
+        二重送信を防ぐ（キャンセル時の補完でもここを呼び直さない）。
+        """
+        saved = await self._commit_escalation(
+            escalation,
+            firing_id,
+            status=warn_escalation.STATUS_APPLIED,
+            reason=reason,
+            reason_text=reason_text,
+        )
+        # 処罰ログは「処置をした」ことの必須の記録。任意の後続処理（詳細監査ログ・処置後 DM）
+        # より**先**に、確定の直後に残す。
+        await self._log_punishment(
+            guild,
+            action,
+            target_id,
+            moderator_id,
+            f"警告の累積による自動処置: {reason_text}",
+        )
+        return "" if saved else "（発動の記録も保存できませんでした）"
 
     async def _commit_escalation(
         self,

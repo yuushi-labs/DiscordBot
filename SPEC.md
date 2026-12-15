@@ -1772,8 +1772,18 @@ Bot が投稿できること（`view_channel` / `send_messages` / `embed_links`�
   別の `await` に分け、必須の処罰ログは**確定のすぐ後・監査ログより先**にログチャンネルへ残す
   （処罰ログは確定済みの処置の必須の記録、監査ログと DM は任意という線引き）。監査ログの `await` 中
   や処置後 DM の待ち中に `asyncio.CancelledError` が起きても、`applied` と処罰ログは残り、キャンセル
-  だけが再送出される（失われるのは `/warn` の応答だけ）。この順序は `tests/test_warn_escalation.py` の
-  境界テスト（①詳細監査ログの最中のキャンセル、②処置後 DM の最中のキャンセル）で固定する。
+  だけが再送出される（失われるのは `/warn` の応答だけ）。
+  **確定と処罰ログそのものも中断で失わない**（2026-12-16・Cue の最終レビュー `[高]` 対応）:
+  この 2 つは `_finalize_applied()` にまとめて**確定 → 処罰ログ**の順に 1 回だけ行い、タスクに載せて
+  `_complete_mandatory()` で実行する。`_complete_mandatory()` は `asyncio.shield()` したうえで
+  `asyncio.CancelledError` を**後回しにし**（内側の処理を最後まで走らせてから再送出する）、`finished`
+  を立てるのは両方が済んだあと。したがって確定の `await` 中に中断されても `claimed` のまま放置されず
+  （`applied` と処罰ログが残る）、処罰ログの送信の `await` 中に中断されても `applied` なのにログが
+  欠けることがない。二重処置・二重ログは、確定が `finish()` で `claimed` の行だけを更新することと、
+  この処理をキャンセル時の補完でも呼び直さないこと（同じタスクの完了を待つだけ）で防ぐ。
+  この順序と境界は `tests/test_warn_escalation.py` の境界テスト（①発動の確定の最中のキャンセル、
+  ②処罰ログの送信の最中のキャンセル、③詳細監査ログの最中のキャンセル、④処置後 DM の最中の
+  キャンセル。①②はそれぞれの処理をゲートで止めて外から `task.cancel()` する決定的な故障注入）で固定する。
   キック・BAN はサーバーから外れると DM を送れないため予告 DM だけを処置の**前**に送り、処置後の DM は持たない
   （処置後の順序はタイムアウトと同じ）。処置を実行したあと `punishments` に記録できなかった
   場合は、応答と記録にその旨を残す（処置は取り消せない）。
@@ -1914,6 +1924,7 @@ ON/OFF・削除（世代と処置の権限）・結果不明の表示・監査�
 
 | 日付 | 決定内容 |
 | --- | --- |
+| 2026-12-16 | **Cue（Slack）の最終レビュー 1 点（高）を反映（PR #45）**。自動処置の `applied` 経路では `finished=True` を立ててから必須の `_commit_escalation()`（発動 `applied` の確定）と `_log_punishment()`（処罰ログ）を `await` していたため、その `await` 中にキャンセルされると補完処理が飛び、確定の境界では `claimed` が残り（次の警告で 二重に処置し得る）、処罰ログの境界では `applied` なのに必須のログが欠けていた（回帰テストは詳細監査ログの `await` 中だけを 見ており、この 2 つの境界は未検証だった）。確定と処罰ログを `_finalize_applied()` にまとめ、タスクに載せて `_complete_mandatory()`（`asyncio.shield()` のうえで `CancelledError` を後回しにし、内側を完了させてから再送出）で実行、`finished` は両方が済んでから立てるようにした。キャンセル時は補完処理が同じタスクの完了を待つだけで、確定は `finish()` が `claimed` の行のみを更新すること・処罰ログはこの処理を 1 回しか呼ばないことから、二重処置も二重ログも起きない。`tests/test_warn_escalation.py` に境界テストを追加（`test_a_cancel_during_the_commit_keeps_the_applied_status_and_the_log` / `test_a_cancel_during_the_punishment_log_completes_the_log_and_the_status`。どちらも確定・送信をゲートで止めて外から `task.cancel()` する決定的な故障注入で、`applied`・処罰ログ 1 回・履歴・`ctx.send` 0 回・再送出・次の警告で再処置しないことを 固定）。修正を外す変異（旧実装に戻す）で両テストが落ちる（`claimed` のまま／処罰ログ 0 回）ことを確認。SPEC 9.22・`cogs/README.md` の順序記載も更新 |
 | 2026-12-15 | **CodeRabbit の再レビュー 1 点（高）を反映（PR #45）**。DM の best-effort の捕捉対象に `aiohttp.ClientError` を加えた。`member.send()` は `aiohttp.ServerDisconnectedError` をそのまま送出し得るが、この例外は `OSError` でも `discord.HTTPException` でもないため、前までは初回の警告 DM で起きると警告だけが保存されて自動処置・応答に到達せず、予告 DM で起きると処置前に `failed` を記録して試行枠を消費し、処置後 DM で起きると成功ではなく実行エラーを応答していた（discord.py の HTTP 層は `OSError` しか握らないため、`aiohttp.ClientError` はそのまま抜ける）。`/warn` の初回 DM・`_notify_escalation_target()` の捕捉と、処置 API（`_run_escalation_action()`）の応答喪失判定の 3 か所に `aiohttp.ClientError` を追加（`CancelledError` は従来どおり再送出）。回帰テストの DM 失敗の parametrize に実際の `aiohttp.ServerDisconnectedError()` を追加し、これが無いと 2 件落ちることを確認。Kilo の指摘により `aiohttp>=3.9,<4` を `requirements.txt` に直接宣言（discord.py の要求範囲 `aiohttp<4,>=3.7.4` と両立）し、処置 API 側の `aiohttp.ClientError` も `test_a_lost_response_after_the_action_is_uncertain_and_not_retried` の parametrize で固定（外すと落ちることを確認）。SPEC 9.22・`cogs/README.md` を更新 |
 | 2026-12-15 | **Cue（Slack）の再レビューの追加 1 点（中）を反映（PR #45）**。自動処置の確定後、必須の処罰ログ（`_log_punishment()`）は任意の処置後 DM より先にしたが、詳細監査ログ（`_audit_escalation()`）は確定と同じ `_finish_escalation()` の中で `finish()` の直後に `await` していた。そのため監査の `await` 中に `asyncio.CancelledError` が起きると、外側は確定済み（`finished=True`）で状態を補完せず再送出し、必須の処罰ログに到達しなかった（Cue の故障注入で、`applied` のまま処罰ログチャンネルへの `send` が 0 回）。確定を `_commit_escalation()`、詳細監査ログと結果不明の通知を `_announce_escalation()` に分け、確定後の順序を「発動 `applied` → 処罰ログ → 詳細監査ログ → 任意の処置後 DM」に固定した（`_finish_escalation()` は両者を順に呼ぶ薄い入口として残し、見送り・失敗・結果不明の経路は今までどおり）。`asyncio.CancelledError` は握りつぶさず再送出し、処罰ログの二重記録も起きない（確定は `claimed` の行だけを更新し、監査の中断は処罰ログの後）。`tests/test_warn_escalation.py` に境界テスト `test_a_cancel_during_the_audit_log_keeps_the_punishment_log` を追加（監査の最中に `CancelledError` → 処罰ログ 1 回・`applied`・履歴・`member.timeout` 1 回・`ctx.send` 0 回・再送出）。監査を処罰ログより先に戻す変異でこのテストが落ちることを確認。SPEC 9.22・`cogs/README.md` の順序記載も更新。あわせて、PR #45 とは別件のテスト安定化として `tests/test_announce.py::test_timezone_change_does_not_block_the_next_occurrence` の壁時計依存を直した（`update()` は次回を実時刻で計算するため、実時刻がその日の 09:00 UTC を過ぎると期待値 `2026-12-15T09:00:00+00:00` が翌日になり落ちていた。`next_run_at()` の既定の時刻だけを「日本時間 09:00 の回を送った直後（2026-12-15 00:00:30 UTC）」に固定） |
 | 2026-12-15 | **Cue（Slack）の再レビューの最後の 1 点（中）を反映（PR #45）**。自動処置の確定後、必須の処罰ログ（`_log_punishment()`）を任意の処置後 DM（`_notify_escalation_target()`）より**先**に実行する順序に変えた。前まではタイムアウトの処置後に「処置後 DM → 処罰ログ」の順で、DM の `await` 中に `asyncio.CancelledError` が起きると、発動は `applied` のままキャンセルだけが再送出され、必須の処罰ログと `/warn` の応答が飛んでいた。確定後の順序を「処置 → 処罰履歴（`punishments`）→ 発動 `applied`（`finish()`）→ 処罰ログ → 任意の処置後 DM」に固定し、キャンセルで失われるのは応答だけにした（DM は best-effort、処罰ログは確定済みの処置の必須の記録という線引き）。キック・BAN はサーバーから外れると DM を送れないため予告 DM だけを処置の前に送り、処置後の DM は持たない（処置後の順序はタイムアウトと同じ）。`tests/test_warn_escalation.py` に境界テストを追加（警告 DM は成功・処置と `applied` の確定後の処置後 DM で `CancelledError` → 再送出される／`member.timeout` は 1 回・警告と timeout の履歴と `applied` が残る／処罰ログは記録される／`ctx.send` は 0 回）。古い順序に戻すとこのテストが落ちることを確認。キック・BAN のエスカレーションが予告 DM（処置の前）だけを送って処置後の DM を持たず、処罰ログを 1 回ずつ残すこともテストで固定した。SPEC 9.22・`cogs/README.md` に確定後の順序とキャンセル境界を明記 |
