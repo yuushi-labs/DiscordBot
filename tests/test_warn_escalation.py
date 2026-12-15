@@ -1234,14 +1234,24 @@ async def test_warnrule_remove_refuses_a_stale_revision(bot, db: Database) -> No
     assert await warn_escalation.get_rule(db, GUILD, rule.id) is None
 
 
-async def test_a_lost_response_after_the_action_is_uncertain_and_not_retried(bot, db: Database) -> None:
-    """処置が成功したあとの応答喪失（5xx）は「結果不明」にし、次の警告で二重に処置しない。"""
+@pytest.mark.parametrize(
+    "error",
+    [
+        discord.HTTPException(MagicMock(status=503), "Service Unavailable"),
+        # `aiohttp` の通信エラーは `OSError` でも `HTTPException` でもない（応答が届いたか不明）。
+        aiohttp.ServerDisconnectedError(),
+    ],
+)
+async def test_a_lost_response_after_the_action_is_uncertain_and_not_retried(
+    bot, db: Database, error: Exception
+) -> None:
+    """処置が成功したあとの応答喪失（5xx・接続断）は「結果不明」にし、次の警告で二重に処置しない。"""
     cog = bot.get_cog("Admin")
     await guild_settings.update_settings(db, GUILD, dry_run=False)
     guild = _guild()
     member = _member()
     _attach(guild, member)
-    member.timeout = AsyncMock(side_effect=discord.HTTPException(MagicMock(status=503), "Service Unavailable"))
+    member.timeout = AsyncMock(side_effect=error)
     actor = _member(member_id=9, position=40, permissions=discord.Permissions(manage_guild=True))
     await warn_escalation.create_rule(
         db, guild_id=GUILD, threshold=1, action="timeout", duration_seconds=600, enabled=True
