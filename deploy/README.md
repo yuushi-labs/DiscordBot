@@ -1,0 +1,324 @@
+# deploy/ — Raspberry Pi での運用資産
+
+Moriq（DiscordBot）を Raspberry Pi で常時稼働させるための起動・ログ・バックアップ・監視の例です。
+どれも「たたき台」ではなく、そのまま置けば動く設定にしてあります。パスを変えたときは、
+各ファイルの先頭コメントにある箇所をそろえて直してください。
+
+| ファイル | 内容 |
+| --- | --- |
+| [`discordbot.service`](discordbot.service) | systemd のサービスユニット例（`.env` 読み込み・`Restart=on-failure`・セキュリティ強化） |
+| [`logrotate-discordbot`](logrotate-discordbot) | `/var/log/discordbot/*.log`（本体・cron のログ）の週次ローテーション例 |
+| [`backup.sh`](backup.sh) | `VACUUM INTO` による SQLite の一貫バックアップ（Bot を止めない・`quick_check` 付き・世代管理・0600） |
+| [`backup-cron.example`](backup-cron.example) | 上のバックアップを毎日 1 回動かす cron 例 |
+| [`healthcheck.sh`](healthcheck.sh) | systemd の状態・Web の応答・（任意で）`/api/status` の `ready` を見る死活監視 |
+| [`healthcheck-cron.example`](healthcheck-cron.example) | 上の監視を 10 分おきに動かす cron 例 |
+
+---
+
+## 1. 前提と配置
+
+想定する構成です。`/opt/discordbot` 以外に置く場合は、`discordbot.service` の
+`WorkingDirectory` / `ExecStart` / `ReadWritePaths` と README の各コマンドを読み替えてください。
+
+| 項目 | 値 |
+| --- | --- |
+| リポジトリ | `/opt/discordbot`（`git clone`） |
+| Python | 3.11 以上（Raspberry Pi OS Bookworm の 3.11 を想定） |
+| 仮想環境 | `/opt/discordbot/.venv` |
+| 実行ユーザー | `discordbot`（ログイン不可のシステムユーザー） |
+| 設定 | `/opt/discordbot/.env`（0600。コミットしない） |
+| データ | `/opt/discordbot/data/discordbot.db`（SQLite・WAL） |
+| バックアップ | `/opt/discordbot/data/backups/discordbot-YYYYmmdd-HHMMSS.db`（0700 のディレクトリに 0600 で保存） |
+| ログ | `/var/log/discordbot/discordbot.log` |
+
+```bash
+# 1) 実行ユーザー（初回だけ）
+sudo useradd --system --create-home --shell /usr/sbin/nologin discordbot
+
+# 2) リポジトリを置く（公開リポジトリなので認証は不要。`/update` の git pull もこのままで動く）
+sudo git clone https://github.com/yuushi-labs/DiscordBot.git /opt/discordbot
+sudo chown -R discordbot:discordbot /opt/discordbot
+
+# 3) 仮想環境と依存（discordbot ユーザーで作る。root で作ると .venv が書き込めず `/update` が失敗する）
+sudo -u discordbot python3 -m venv /opt/discordbot/.venv
+sudo -u discordbot /opt/discordbot/.venv/bin/pip install -r /opt/discordbot/requirements.txt
+
+# 4) 設定ファイル（DISCORD_TOKEN と、Web を使うなら OAuth2 の 4 項目を入れる）
+sudo -u discordbot cp /opt/discordbot/.env.example /opt/discordbot/.env
+sudo -u discordbot chmod 600 /opt/discordbot/.env
+sudo -u discordbot nano /opt/discordbot/.env
+
+# 5) 手で 1 回動かして、起動することを確かめる（Ctrl+C で止める）
+sudo -u discordbot bash -lc 'cd /opt/discordbot && .venv/bin/python main.py'
+```
+
+`WEB_HOST` は既定の `127.0.0.1` のままにしてください。外に出すときは、リバースプロキシ
+（Cloudflare Tunnel など）の後ろに置きます。詳しくは [`web/README.md`](../web/README.md)。
+
+### 権限の前提（読んでおくこと）
+
+`/update` が `git pull` と `pip install` を行うため、**リポジトリは実行ユーザー `discordbot` が
+書き込める**状態にしています。つまり、Bot のプロセスが乗っ取られると `/opt/discordbot/deploy/`
+の中身も書き換えられ得ます。systemd・logrotate・cron は root 権限で動くものなので、次の節の
+とおり **`sudo install`（root 所有・0644）でコピーし、コピーの前に中身を確認**してください。
+気になる場合は、更新を手元（別マシン）で行い、ユニットの `ReadWritePaths` からリポジトリを外します
+（「更新する」の B と最後の注記）。
+
+---
+
+## 2. systemd へ登録する
+
+```bash
+# ログの置き場所を先に作る（`StandardOutput=append:` は起動時にファイルを開くため、
+# 初回起動の前にディレクトリとファイルを実行ユーザー所有で用意しておく）
+sudo install -d -o discordbot -g discordbot -m 750 /var/log/discordbot
+sudo install -o discordbot -g discordbot -m 640 /dev/null /var/log/discordbot/discordbot.log
+
+# root 所有のユニットとして置く（コピー元がサービスアカウントから書き換えられていないか、先に確認する）
+sudo install -o root -g root -m 644 /opt/discordbot/deploy/discordbot.service /etc/systemd/system/discordbot.service
+sudo systemctl daemon-reload
+sudo systemctl enable --now discordbot
+
+# 状態と起動ログ
+systemctl status discordbot
+journalctl -u discordbot -n 50 --no-pager
+tail -f /var/log/discordbot/discordbot.log
+```
+
+- ユニットは `Restart=on-failure` です。`main.py` の `/restart` `/update` は
+  **終了コード 42（異常終了扱い）でプロセスを終えて systemd に再起動させる**設計なので、
+  この組み合わせで自己再起動が動きます（`Restart=always` に変えても動きますが、
+  正常終了で止められなくなります）。
+- `StartLimitIntervalSec=300` / `StartLimitBurst=5` により、5 分間に 5 回落ちると
+  それ以上は再起動しません（壊れた `.env` などで無限に再起動しないため）。
+  `systemctl status` に `start-limit-hit` が出ていたら、原因を直してから
+  `sudo systemctl reset-failed discordbot && sudo systemctl start discordbot`。
+- 設定を変えたときは `sudo systemctl daemon-reload` を忘れずに。
+- `.env` はユニットの `EnvironmentFile` ではなく、アプリ自身（`config/settings.py` の `load_dotenv()`）が
+  読みます。`EnvironmentFile` は行末コメントを値に含めてしまい、手動起動（`python main.py`）と
+  `DB_PATH` などが食い違うためです。`WorkingDirectory=/opt/discordbot` があるので、
+  どちらの起動方法でも同じ `.env` を同じ規則で読みます。
+- 止めるときは `sudo systemctl stop discordbot`（`Restart=on-failure` なので、
+  正常終了した停止は再起動されません）。
+
+### ログのローテーション
+
+ユニットは `/var/log/discordbot/discordbot.log` へ追記します（`LogsDirectory=` が
+ディレクトリを作り、所有権を実行ユーザーに合わせます）。週次でローテーションする例:
+
+```bash
+sudo install -o root -g root -m 644 /opt/discordbot/deploy/logrotate-discordbot /etc/logrotate.d/discordbot
+sudo logrotate --debug /etc/logrotate.d/discordbot   # 構文と対象ファイルの確認
+```
+
+systemd の `append:` はファイルを開いたまま書き続けるため、設定は `copytruncate` です
+（名前を変える方式だと新しいファイルに切り替わりません）。コピーと切り詰めの間の数行は
+失われ得ます。ログを 1 行も落としたくない場合は、ユニットの `LogsDirectory` と
+`StandardOutput` / `StandardError` の 3 行を消して journald に集約してください
+（`journalctl` が自前でローテーションします）。
+
+---
+
+## 3. 更新する
+
+本番の更新は 2 通りです。
+
+**A. Bot から（推奨・ふだんの運用）** — Discord で Bot オーナーが実行します。
+
+- `/update`（`.!update`）: `git pull --ff-only` → `requirements*.txt` が変わっていれば
+  `pip install` → `.env.example` に増えたキーだけを `.env` へ追記 → 自動で再起動。
+- `/restart`（`.!restart`）: Web ダッシュボードも閉じてから再起動。
+
+`/update` はリポジトリ配下に書き込むため、ユニットでは `ReadWritePaths=/opt/discordbot` と
+しています。コードの更新を手元（別マシン）で行いたい場合は、次のように絞ってください。
+
+```ini
+ReadWritePaths=/opt/discordbot/data /opt/discordbot/.venv
+```
+
+**B. 手で（`/update` が失敗したとき・大きい変更のとき）**
+
+```bash
+sudo systemctl stop discordbot
+sudo -u discordbot git -C /opt/discordbot pull --ff-only
+sudo -u discordbot /opt/discordbot/.venv/bin/pip install -r /opt/discordbot/requirements.txt
+sudo systemctl start discordbot
+journalctl -u discordbot -n 50 --no-pager
+```
+
+- ローカルに未コミットの変更があると `git pull --ff-only` は失敗します。
+  `/update` のエラー Embed にも案内が出ます（`git stash` か `git commit`）。
+- 依存を入れる前に再起動すると `ModuleNotFoundError` で落ち、`start-limit-hit` になります。
+  その場合は上の手順で依存を入れてから `sudo systemctl reset-failed discordbot`。
+
+---
+
+## 4. バックアップと復元
+
+`deploy/backup.sh` は `sqlite3` の `VACUUM INTO` で、**Bot を止めずに**一貫した複製を作ります。
+WAL（`-wal` / `-shm`）を手でコピーする方式と違い、書き込み中でも壊れません。
+
+```bash
+# 手で 1 回（引数に DB を渡すと .env や DB_PATH より優先される）
+sudo -u discordbot /opt/discordbot/deploy/backup.sh
+sudo -u discordbot /opt/discordbot/deploy/backup.sh /opt/discordbot/data/discordbot.db
+
+# 毎日 4:17 に自動で（cron）
+sudo install -o root -g root -m 644 /opt/discordbot/deploy/backup-cron.example /etc/cron.d/discordbot-backup
+```
+
+- 保存先の既定は `data/backups/`（0700）、残す世代は 14 件（`KEEP=30 deploy/backup.sh` で変更）。
+  ファイルは 0600 で作り、DB 本体と同じ「実行ユーザーだけが読める」状態にします。
+  `data/` は Git 管理外なので、履歴に混ざりません。
+- 同じ保存先で cron と手動が重なっても、一時ファイル名は一意で、保存先ごとのロック
+  （`flock`、無い環境では `mkdir`）で直列化します。世代の並べ替えは日時と連番を数値で見ます。
+- SD カード故障に備えるなら、`BACKUP_DIR` を USB メモリや NAS に向けてください
+  （`BACKUP_DIR=/mnt/usb/moriq` を cron の行頭に書くか、環境変数で渡す）。外付け先も
+  他のユーザーから読めない場所にし、持ち出し得る媒体なら暗号化（LUKS など）も検討してください。
+- 失敗したときは理由を 1 行 stderr に出して終了コード 1 で終わります（「cron の MAILTO」参照）。
+
+**復元（Bot を止めてから、途中で失敗したら止まる形で行います）**
+
+```bash
+set -e   # どこかで失敗したら、以降の削除・起動を行わない
+
+BACKUP=/opt/discordbot/data/backups/discordbot-20261215-041700.db
+LIVE=/opt/discordbot/data/discordbot.db
+
+sudo test -f "${BACKUP}"                       # 控えがあるか
+sudo -u discordbot python3 - "${BACKUP}" <<'PY'  # 控えが壊れていないか（0600 なので同じユーザーで。ok 以外なら停止）
+import pathlib, sqlite3, sys
+con = sqlite3.connect(pathlib.Path(sys.argv[1]).resolve().as_uri() + "?mode=ro", uri=True)
+try:
+    ok = con.execute("PRAGMA quick_check").fetchone()
+finally:
+    con.close()
+sys.exit(0 if ok and ok[0] == "ok" else 1)
+PY
+
+sudo systemctl stop discordbot
+# いまの DB を退避（戻せるようにする。WAL も一緒に退避する）。
+# DB ごと消えている場合は退避するものが無いので、そのときだけ飛ばす。
+if sudo test -e "${LIVE}"; then
+    sudo -u discordbot mv "${LIVE}" "${LIVE}.before-restore"
+fi
+sudo -u discordbot sh -c "test -f '${LIVE}-wal' && mv '${LIVE}-wal' '${LIVE}.before-restore-wal' || true"
+sudo -u discordbot sh -c "test -f '${LIVE}-shm' && mv '${LIVE}-shm' '${LIVE}.before-restore-shm' || true"
+
+# 同じファイルシステム上で組み立ててから置き換える（書きかけの DB で起動しない）
+sudo -u discordbot cp "${BACKUP}" "${LIVE}.restoring"
+sudo -u discordbot chmod 600 "${LIVE}.restoring"
+sudo -u discordbot mv "${LIVE}.restoring" "${LIVE}"
+
+sudo systemctl start discordbot
+journalctl -u discordbot -n 30 --no-pager
+```
+
+古い WAL（`-wal` / `-shm`）を残したまま起動すると、復元した DB に古い差分が混ざります。
+上の手順は退避してから起動するので、必要なら `.before-restore*` を消してください。
+
+Discord のサーバー構成（ロール・チャンネル等）のバックアップ／復元は、DB とは別に
+Bot の `/backup`（`/backup create` `preview` `restore`）で行います。こちらは
+「Bot の DB が壊れた／消えた」とき用の控えです。
+
+---
+
+## 5. 死活監視
+
+`deploy/healthcheck.sh` は次の 3 つを見ます。
+
+1. `systemctl is-active discordbot`（ユニットが動いているか）
+2. `GET /login` が 200（Web ダッシュボードが応答するか）
+3. `HEALTHCHECK_COOKIE` があるときは `GET /api/status` の `ready` が `true`（Bot が Discord に接続済みか）
+
+`WEB_ENABLED=false`（Web を起動しない設定）のときは、1) の systemd だけを見ます
+（Web の接続拒否で毎回 NG にしないため。`config/settings.py` と同じ真偽の解釈）。
+
+`/api/status` はログイン必須（未ログインは 401）です。ログインの Cookie 名は
+**`pickle_dashboard`** で、値は `s2.<セッション ID>.<署名>` の形です（ブラウザの開発者ツール →
+Application → Cookies で名前と値をそのままコピー）。Cookie 無しでは `/login` の 200 だけを見ます。
+
+```bash
+# 手で 1 回（正常なら 1 行、異常なら理由を出して終了コード 1）
+sudo -u discordbot /opt/discordbot/deploy/healthcheck.sh
+sudo -u discordbot /opt/discordbot/deploy/healthcheck.sh --quiet   # 正常時は無言
+```
+
+**Cookie は秘密なので、`/etc/cron.d` に直接書かないでください**（そのファイルは誰でも読めます）。
+スクリプトは `--env-file`（既定 `/etc/discordbot/healthcheck.env`）を読みます。ただし
+**cron が読む既定の env ファイルには Cookie を置かず**、診断用は別ファイルに分けます
+（cron が Cookie を読むと、12 時間後に正常な Bot でも 401 で NG になり続けるため）。
+
+```bash
+sudo install -d -o root -g root -m 755 /etc/discordbot
+
+# 1) cron が読む設定（秘密なし。UNIT / WEB_HOST / WEB_PORT などを変えたいときだけ）
+sudo install -o discordbot -g discordbot -m 600 /dev/null /etc/discordbot/healthcheck.env
+
+# 2) 手元の診断用（Cookie 入り。cron からは参照しない）
+sudo install -o discordbot -g discordbot -m 600 /dev/null /etc/discordbot/healthcheck-cookie.env
+sudo -u discordbot nano /etc/discordbot/healthcheck-cookie.env   # HEALTHCHECK_COOKIE="pickle_dashboard=s2.…"
+
+# 診断（Cookie あり）は明示的に 2) を渡す
+sudo -u discordbot /opt/discordbot/deploy/healthcheck.sh --env-file /etc/discordbot/healthcheck-cookie.env
+
+# 10 分おきに（cron）。cron.d 側にも env ファイルにも秘密を置かない
+sudo install -o root -g root -m 644 /opt/discordbot/deploy/healthcheck-cron.example /etc/cron.d/discordbot-healthcheck
+```
+
+- Cookie を使う確認は **12 時間で切れます**（Web のセッションの既定の有効期限）。切れると
+  401 になり「セッションが切れています」と出るので、Cookie の入れ替えが必要です。
+  そのため、Cookie 付きの確認は「いま手元で Bot の接続まで見たいとき」向けとし、
+  cron の常時監視は 1) と 2)（systemd と `/login`）で回すのがおすすめです
+  （`healthcheck-cron.example` は Cookie 無し・既定の env ファイルだけを読む設定で配っています）。
+- `ready` は discord.py のキャッシュ準備完了の印で、**切断直後〜再接続中も `true` のまま**の
+  ことがあります。最終的な判断は `systemctl status` とログ（`/var/log/discordbot/discordbot.log`
+  と `journalctl -u discordbot`）も見てください。アプリの標準出力・標準エラーはファイルへ
+  出しているため、Python のトレースバックは `journalctl` ではなく **ファイル側**にあります。
+- Cookie はループバック（`127.0.0.1` / `::1`）宛てにだけ送ります。ループバック以外へ送るには
+  `HEALTHCHECK_ALLOW_REMOTE=1` を明示し、HTTPS の前段（リバースプロキシ）越しにしてください。
+  Cookie はプロセスの引数に置かず（`curl --config -` の標準入力・環境変数）、他のユーザーから
+  見えないようにしています。
+- 外部の外形監視（UptimeRobot など）を使う場合は、`WEB_PUBLIC_URL` の `/login` を
+  監視対象にするのがいちばん軽い方法です（ログイン不要で 200 を返す唯一の画面）。
+
+### 失敗に気づくには（cron のメール）
+
+`backup.sh` / `healthcheck.sh` は、失敗したときだけ stderr に理由を 1 行出します。cron の例の
+既定は **標準出力も標準エラーもログファイルへ**（`backup.log` / `healthcheck.log`、logrotate の
+対象）です。メールで受け取りたいときは `MAILTO` に宛先を書いたうえで、cron 行の `2>&1` を外すと
+標準エラーだけが cron に残り、失敗時だけメールが届きます（`MAILTO=""` のままでは送られません）。
+Raspberry Pi にメールの仕組み（MTA）が無い場合は、次のどれかで気づけるようにしてください。
+
+- `/var/log/discordbot/backup.log`・`healthcheck.log` をたまに見る（既定の運用）。
+- 外部の外形監視サービスで `/login` を監視する。
+- `systemd` の `OnFailure=` で別ユニット（通知スクリプト）を起動する。
+
+---
+
+## 6. 困ったとき
+
+| 症状 | 見るところ |
+| --- | --- |
+| 起動直後に落ちる | `tail -n 100 /var/log/discordbot/discordbot.log`、`systemctl status discordbot`、`journalctl -u discordbot -n 50`（起動・停止の記録）。`.env` の `DISCORD_TOKEN` 漏れ・`ROLE` の誤りが多い |
+| `start-limit-hit` | 5 分間に 5 回落ちた。原因を直して `sudo systemctl reset-failed discordbot` |
+| `/update` が「失敗」と言う | リポジトリの書き込み権限（`sudo chown -R discordbot:discordbot /opt/discordbot`）、未コミットの変更、`git status` |
+| Web にログインできない | `DISCORD_CLIENT_ID` / `DISCORD_CLIENT_SECRET` / `DISCORD_REDIRECT_URI` の 3 つが Developer Portal の Redirects と一致しているか。`WEB_PUBLIC_URL` と Cookie 属性 |
+| 時刻がずれる（`/announce` の送信時刻・ログ） | `timedatectl`。Raspberry Pi は起動直後に時計が狂いやすい。`sudo timedatectl set-ntp true` |
+| データが見えない・書き込めない | `ls -l /opt/discordbot/data`、`ProtectSystem` / `ReadWritePaths` の設定 |
+| ログが増えない（ファイル出力） | `LogsDirectory` の行を消していないか、`/var/log/discordbot` の所有権 |
+| バックアップが「失敗」と言う | `df -h`（空き容量）、`ls -l /opt/discordbot/data/backups`、`sqlite3 … "PRAGMA quick_check;"` |
+| 死活監視が 401 を返す | `HEALTHCHECK_COOKIE` の期限切れ（12 時間）か Cookie 名の誤り（`pickle_dashboard`） |
+
+---
+
+## 7. 位置づけと、まだ足りないもの
+
+- このディレクトリは**起動・運用のたたき台**で、アプリの仕様（[`SPEC.md`](../SPEC.md)）には
+  影響しません。設定の正本は `.env` と `config/settings.py` です。
+- Dockerfile / docker-compose は用意していません。想定は Raspberry Pi 上の venv + systemd で、
+  Bot と Web は 1 プロセス（`python main.py`）で動くため、コンテナ化しても得るものが少ないためです。
+- デプロイの自動化（GitHub Actions から Raspberry Pi へ）は未対応です。今は `/update` か
+  上の「更新する」の手順で行います。
+- 依存の lock ファイル（`pip freeze` や `uv.lock`）は未導入です。再現性を上げたいときは
+  `pip freeze > requirements.lock.txt` を Raspberry Pi 上で作って管理してください。

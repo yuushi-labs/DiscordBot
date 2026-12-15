@@ -1,0 +1,28 @@
+# Moriq の定期バックアップ（cron 例）。
+#
+# 入れ方（どちらか）:
+#   A) /etc/cron.d に置く（このファイルの書式のまま。ユーザー欄 `discordbot` が要る）
+#        sudo install -o root -g root -m 644 deploy/backup-cron.example /etc/cron.d/discordbot-backup
+#   B) 実行ユーザーの crontab に貼る（`sudo crontab -u discordbot -e`）
+#        書式は「分 時 日 月 曜 コマンド」の 5 列。このファイルの `discordbot` 列は消す
+#
+# 確認:
+#   sudo -u discordbot /opt/discordbot/deploy/backup.sh   # 手で 1 回動かす
+#   ls -l /opt/discordbot/data/backups/
+#
+# 保存先・世代数・対象 DB は環境変数で変えられる（deploy/backup.sh の先頭を参照）。
+# 世代数を変えるときは 3 列目（コマンド）の前に `KEEP=30 ` のように書く。
+#
+# 失敗に気づく仕組み:
+#   既定は「標準出力も標準エラーも backup.log へ」（メールの仕組みが無い Raspberry Pi でも、
+#   ログをたどれば原因が分かる）。メールで受け取りたいときは MAILTO に宛先を書き、
+#   行末の `2>&1` を外す（標準エラーだけ cron に残り、失敗時だけメールが届く）。
+
+SHELL=/bin/bash
+PATH=/usr/local/bin:/usr/bin:/bin
+MAILTO=""
+
+# 毎日 4:17（サーバーの静かな時間帯）に 1 回。Bot は止めなくてよい。
+17 4 * * * discordbot /opt/discordbot/deploy/backup.sh >> /var/log/discordbot/backup.log 2>&1
+# メールで気づきたい場合（MAILTO に宛先を書いたうえで）:
+# 17 4 * * * discordbot /opt/discordbot/deploy/backup.sh >> /var/log/discordbot/backup.log
