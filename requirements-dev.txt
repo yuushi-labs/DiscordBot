@@ -1,3 +1,11 @@
 pytest>=8
 pytest-asyncio>=0.23
+# 並列実行（CI とローカルの `-n auto`）
+pytest-xdist>=3.6
+# カバレッジ計測（CI でレポートを artifact に保存）
+pytest-cov>=5
 ruff>=0.6
+# 型チェック（CI の typecheck ジョブ。対象は pyproject.toml の [tool.mypy]）
+mypy>=1.11
+# 依存の脆弱性チェック（CI の audit ジョブ）
+pip-audit>=2.7

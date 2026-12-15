@@ -28,6 +28,13 @@ data/
 .vscode/
 *.swp
 .pytest-tmp/
+.mypy_cache/
+
+# === テスト・カバレッジの生成物 ===
+.coverage
+.coverage.*
+coverage.xml
+htmlcov/
 
 # === PR 本文などの一時ファイル ===
 pr-body*.md
