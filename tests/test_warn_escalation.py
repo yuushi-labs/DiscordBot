@@ -1226,6 +1226,118 @@ async def test_a_not_found_from_the_action_is_skipped_and_not_retried(bot, db: D
     assert member.kick.await_count == 1, "見送った段階はやり直さない"
 
 
+async def test_a_dry_run_switched_on_during_a_failed_fetch_abandons_the_claim(bot, db: Database) -> None:
+    """メンバー取得の待機中にドライランへ切り替わり、その取得も失敗したら、失敗ではなく取り消す。
+
+    処置は飛んでいないので、失敗（試行枠の消費）ではなく `abandon()` にして、ドライランを
+    OFF に戻したあとの次の警告で同じ段階をやり直せるようにする。
+    """
+    cog = bot.get_cog("Admin")
+    await guild_settings.update_settings(db, GUILD, dry_run=False)
+    guild = _guild()
+    member = _member()
+    _attach(guild, member)
+
+    async def fetch_member(_user_id: int) -> MagicMock:
+        # 取得を待つ間に、Web からドライランが ON にされた。そのうえ取得は一時エラーで終わる。
+        await guild_settings.update_settings(db, GUILD, dry_run=True)
+        raise discord.HTTPException(MagicMock(status=503), "Service Unavailable")
+
+    guild.fetch_member = AsyncMock(side_effect=fetch_member)
+    actor = _member(member_id=9, position=40, permissions=discord.Permissions(manage_guild=True))
+    await warn_escalation.create_rule(db, guild_id=GUILD, threshold=1, action="kick", enabled=True)
+
+    ctx = _ctx(bot, guild, actor)
+    await cog.warn.callback(cog, ctx, member, "荒らし")
+    member.kick.assert_not_awaited()
+    description = ctx.send.await_args.kwargs["embed"].description
+    assert "ドライランに切り替わった" in description
+    assert "発動の記録を取り消せませんでした" not in description
+    assert await warn_escalation.recent_firings(db, GUILD) == [], "取り消したので試行枠を消費しない"
+
+    # ドライランを OFF に戻せば、次の警告で同じ段階を（試行枠を使わずに）やり直せる。
+    await guild_settings.update_settings(db, GUILD, dry_run=False)
+    guild.fetch_member = AsyncMock(return_value=member)
+    await cog.warn.callback(cog, _ctx(bot, guild, actor), member, "荒らし")
+    member.kick.assert_awaited_once()
+
+
+async def test_a_protection_role_added_after_the_checked_read_stops_the_action(bot, db: Database, monkeypatch) -> None:
+    """保護設定を読んだあと・最終確認までの間に除外ロールが追加されたら見送る（fail-closed）。
+
+    最終確認（`recheck()`）は、ドライラン・ルールと同じ読み取りで管理者/除外ロールも読み、
+    取得済みのメンバーと突き合わせ直す。
+    """
+    admin_module = sys.modules["cogs.admin"]
+    cog = bot.get_cog("Admin")
+    await guild_settings.update_settings(db, GUILD, dry_run=False)
+    guild = _guild()
+    member = _member(role_ids=(12,))
+    _attach(guild, member)
+    actor = _member(member_id=9, position=40, permissions=discord.Permissions(manage_guild=True))
+    await warn_escalation.create_rule(
+        db, guild_id=GUILD, threshold=1, action="timeout", duration_seconds=600, enabled=True
+    )
+
+    original = admin_module.get_settings
+    calls = 0
+
+    async def get_settings_then_add_exempt(database: Database, guild_id: int):
+        nonlocal calls
+        settings = await original(database, guild_id)
+        calls += 1
+        if calls == 3:
+            # 保護判定に使った読み取り（3 回目）のあと、最終確認の前に Web で除外ロールが追加された。
+            await guild_settings.update_settings(db, guild_id, exempt_role_ids=[12])
+        return settings
+
+    monkeypatch.setattr(admin_module, "get_settings", get_settings_then_add_exempt)
+
+    ctx = _ctx(bot, guild, actor)
+    await cog.warn.callback(cog, ctx, member, "荒らし")
+    assert calls >= 3, "保護判定の読み取りは行っている"
+    member.timeout.assert_not_awaited()
+    description = ctx.send.await_args.kwargs["embed"].description
+    assert "自動処置は見送りました" in description
+    assert "除外ロール" in description
+    firings = await warn_escalation.recent_firings(db, GUILD)
+    assert [firing.status for firing in firings] == ["skipped"], "保護対象はやり直さない"
+
+
+async def test_the_reply_does_not_promise_a_retry_after_the_last_attempt(bot, db: Database) -> None:
+    """メンバー取得の失敗が続き試行の上限に達したら、「次の警告でやり直します」と言わない。"""
+    cog = bot.get_cog("Admin")
+    await guild_settings.update_settings(db, GUILD, dry_run=False)
+    guild = _guild()
+    member = _member()
+    _attach(guild, member)
+    guild.fetch_member = AsyncMock(side_effect=discord.HTTPException(MagicMock(status=503), "Service Unavailable"))
+    actor = _member(member_id=9, position=40, permissions=discord.Permissions(manage_guild=True))
+    await warn_escalation.create_rule(db, guild_id=GUILD, threshold=1, action="kick", enabled=True)
+
+    replies: list[str] = []
+    for _ in range(warn_escalation.MAX_ATTEMPTS):
+        ctx = _ctx(bot, guild, actor)
+        await cog.warn.callback(cog, ctx, member, "荒らし")
+        replies.append(ctx.send.await_args.kwargs["embed"].description)
+    assert "次の警告でやり直します" in replies[0]
+    assert "次の警告でやり直します" not in replies[1]
+    assert "試行の上限に達したため、自動ではやり直しません" in replies[1]
+    firings = await warn_escalation.recent_firings(db, GUILD)
+    assert [firing.status for firing in firings] == ["failed", "failed"]
+
+
+async def test_warnrule_list_is_ephemeral_on_slash(bot, db: Database) -> None:
+    """`/warnrule list` は対象のメンションと結果不明の理由を含むので、スラッシュでは実行者だけに出す。"""
+    cog = bot.get_cog("Admin")
+    guild = _guild()
+    actor = _member(member_id=9, position=40, permissions=discord.Permissions(manage_guild=True))
+    ctx = _ctx(bot, guild, actor)
+    ctx.interaction = object()  # スラッシュ実行
+    await cog.warnrule_list.callback(cog, ctx)
+    assert ctx.reply.await_args.kwargs["ephemeral"] is True
+
+
 def _log_channel(guild: MagicMock) -> MagicMock:
     """非公開のログチャンネル（`_log` の送信先）を差し替える。"""
     channel = MagicMock(spec=discord.TextChannel)

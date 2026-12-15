@@ -1157,12 +1157,22 @@ class Admin(commands.Cog):
         """
         target, missing, retryable = await self._fresh_escalation_target(guild, member.id)
         if target is None:
+            # 取得を待つ間にドライラン・ルールが変わっていたら、処置していないので失敗として
+            # 試行枠を消費せず、確保を取り消す（次の警告で同じ段階をやり直せる）。
+            stopped, stop_reason, _settings = await self._escalation_stop(guild, rule)
+            if stopped is not None:
+                return (
+                    await self._abandon_escalation_line(
+                        guild, member, escalation, firing_id, rule, stopped=stopped, stop_reason=stop_reason
+                    ),
+                    None,
+                )
             status = warn_escalation.STATUS_FAILED if retryable else warn_escalation.STATUS_SKIPPED
             saved = await self._finish_escalation(guild, member, escalation, firing_id, status=status, reason=missing)
             # 保存できなかったことを応答に残す（`claimed` のまま残るので、運用側が気付ける）。
             note = "" if saved else "（発動の記録を保存できませんでした）"
             if retryable:
-                return f"自動処置を見送りました: {missing}（次の警告でやり直します）{note}", None
+                return f"自動処置を見送りました: {missing}{await self._retry_note(guild, rule, member.id)}{note}", None
             return f"自動処置は見送りました: {missing}（予定: {rule.label}）{note}", None
         # 対象の保護も、いまの設定（管理者/除外ロールなど）で判定し直す。
         settings = await get_settings(self.bot.db, guild.id)
@@ -1181,26 +1191,24 @@ class Admin(commands.Cog):
                 return f"自動処置に失敗しました: {skip_reason}（予定: {rule.label}）{note}", None
             return f"自動処置は見送りました: {skip_reason}（予定: {rule.label}）{note}", None
         # 最後に設定とルールを確かめる（メンバー・設定を読んだあとの変更を見落とさない）。
-        if (line := await self._stop_escalation_if_changed(guild, member, escalation, firing_id, rule)) is not None:
+        if (
+            line := await self._stop_escalation_if_changed(guild, member, target, escalation, firing_id, rule)
+        ) is not None:
             return line, None
         return None, target
 
-    async def _stop_escalation_if_changed(
+    async def _abandon_escalation_line(
         self,
         guild: discord.Guild,
         member: discord.Member,
         escalation: warn_escalation.Escalation,
         firing_id: int,
         rule: warn_escalation.WarnRule,
-    ) -> str | None:
-        """処置の直前に設定・ルールが変わっていたら確保を取り消し、応答の 1 行を返す。
-
-        何も変わっていなければ `None`（続行）。中止するときは `abandon()` で確保を取り消す
-        ので、Discord には何も要求しておらず、次の警告で同じ段階をやり直せる。
-        """
-        stopped, stop_reason = await self._escalation_stop(guild, rule)
-        if stopped is None:
-            return None
+        *,
+        stopped: str,
+        stop_reason: str,
+    ) -> str:
+        """ドライラン・ルール変更で中止した確保を取り消し、応答の 1 行を作る。"""
         kept = await self._abandon_escalation(
             guild,
             member,
@@ -1215,11 +1223,63 @@ class Admin(commands.Cog):
             return f"ドライランに切り替わったため、自動処置を見送りました（予定: {rule.label}）{note}"
         return f"ルールが変更されたため、自動処置を見送りました（予定: {rule.label}）{note}"
 
-    async def _escalation_stop(self, guild: discord.Guild, rule: warn_escalation.WarnRule) -> tuple[str | None, str]:
+    async def _retry_note(self, guild: discord.Guild, rule: warn_escalation.WarnRule, user_id: int) -> str:
+        """「次の警告でやり直せる」と断定してよいかを確かめ、応答に添える一言を返す。
+
+        試行が `MAX_ATTEMPTS` に達した段階は次の警告では選ばれないので、やり直すと言わない。
+        回数を読めないときも、やり直すとも上限に達したとも断定しない。
+        """
+        try:
+            attempts = await warn_escalation.attempts_used(self.bot.db, guild.id, rule.id, user_id)
+        except Exception:
+            logger.exception("警告の自動処置の試行回数を確認できませんでした rule=%s", rule.id)
+            return "（処置は行っていません）"
+        if attempts < warn_escalation.MAX_ATTEMPTS:
+            return "（次の警告でやり直します）"
+        return "（試行の上限に達したため、自動ではやり直しません）"
+
+    async def _stop_escalation_if_changed(
+        self,
+        guild: discord.Guild,
+        member: discord.Member,
+        target: discord.Member,
+        escalation: warn_escalation.Escalation,
+        firing_id: int,
+        rule: warn_escalation.WarnRule,
+    ) -> str | None:
+        """処置の直前に設定・ルールが変わっていたら確保を取り消し、応答の 1 行を返す。
+
+        何も変わっていなければ `None`（続行）。中止するときは `abandon()` で確保を取り消す
+        ので、Discord には何も要求しておらず、次の警告で同じ段階をやり直せる。
+        ドライラン・ルールが変わっていなくても、**同じ読み取りで読んだ管理者/除外ロール**を
+        取得済みのメンバーと突き合わせ直し、保護対象になっていれば見送る（fail-closed）。
+        """
+        stopped, stop_reason, settings = await self._escalation_stop(guild, rule)
+        if stopped is None:
+            # ドライラン・ルールは変わっていないが、同じ読み取りで読んだ保護設定では見送る相手に
+            # なっているかもしれない（設定を読んでから処置するまでの間に Web で
+            # 除外/管理者ロールが追加された）。対象側の理由なので「見送り」（やり直さない）。
+            problem = escalation_target_problem(guild, target, settings)
+            if problem is None:
+                return None
+            saved = await self._finish_escalation(
+                guild, member, escalation, firing_id, status=warn_escalation.STATUS_SKIPPED, reason=problem
+            )
+            note = "" if saved else "（発動の記録を保存できませんでした）"
+            return f"自動処置は見送りました: {problem}（予定: {rule.label}）{note}"
+        return await self._abandon_escalation_line(
+            guild, member, escalation, firing_id, rule, stopped=stopped, stop_reason=stop_reason
+        )
+
+    async def _escalation_stop(
+        self, guild: discord.Guild, rule: warn_escalation.WarnRule
+    ) -> tuple[str | None, str, guild_settings.GuildSettings]:
         """処置 API を呼ぶ直前に、最新の設定とルールを同じ読み取りで確かめる。
 
-        戻り値は `(中止の種類, 理由)`。種類は `None`（そのまま実行）/ `"dry_run"`
-        （ドライランに切り替わった）/ `"rule"`（ルールが OFF・削除・変更された）。
+        戻り値は `(中止の種類, 理由, 設定のスナップショット)`。種類は `None`（そのまま実行）/
+        `"dry_run"`（ドライランに切り替わった）/ `"rule"`（ルールが OFF・削除・変更された）。
+        設定のスナップショットには管理者/除外ロールも含まれる（取得済みのメンバーと
+        突き合わせ直すため）。
         """
         return await warn_escalation.recheck(self.bot.db, guild.id, rule)
 
@@ -1951,7 +2011,9 @@ class Admin(commands.Cog):
                 )[:1000],
                 inline=False,
             )
-        await personal_reply(ctx, embed=embed)
+        # 対象者のメンションと結果不明の理由を含むので、スラッシュ実行では実行者だけに出す
+        # （プレフィックス実行は `/warn` などと同じく通常返信になる）。
+        await personal_reply(ctx, embed=embed, force_ephemeral=True)
 
     @warnrule.command(name="list", description="登録済みの警告ルールを一覧表示します。")
     @commands.guild_only()
