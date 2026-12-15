@@ -93,6 +93,11 @@ class _FakeAntiRaidCog:
         {"detection_id": "abc", "user_id": 7},  # 数値でない
         {"detection_id": 5},  # user_id が無い
         {"detection_id": None, "user_id": None},
+        # `int()` が黙って変換してしまう値（別の対象を解除してしまうため読めない扱い）
+        {"detection_id": True, "user_id": 7},
+        {"detection_id": 5.9, "user_id": 7},
+        {"detection_id": 0, "user_id": 7},
+        {"detection_id": float("inf"), "user_id": 7},
     ],
 )
 async def test_antiraid_release_with_broken_payload_answers_in_japanese(bot, db, payload):
@@ -154,6 +159,20 @@ async def test_embed_editability_rejects_broken_payload(db):
     assert "編集できません" in reason
 
 
+@pytest.mark.parametrize("stored", [True, 555.9, float("inf"), [555], {"id": 555}])
+async def test_embed_editability_rejects_non_integral_channel_records(db, stored):
+    """`True`・小数・`Infinity` を黙って整数にしない（編集を許可しない）。"""
+    await view_state.save(
+        db,
+        message_id=MESSAGE,
+        guild_id=GUILD,
+        kind="tools_embed_post",
+        payload={"channel_id": stored},
+    )
+    allowed, _reason = await tools_cog._editable_message(db, 555, MESSAGE)
+    assert allowed is False
+
+
 async def test_embed_editability_accepts_same_channel(bot, db):
     await view_state.save(
         db,
@@ -190,13 +209,14 @@ async def test_embed_edit_open_with_broken_payload_answers_in_japanese(bot, db, 
 # --------------------------------------------------------------------------- #
 # バックアップ: 削除の確認ボタン
 # --------------------------------------------------------------------------- #
-async def test_backup_delete_confirm_with_broken_guild_id_refuses(bot, db):
+@pytest.mark.parametrize("stored", ["not-a-number", True, float("inf"), 12.9])
+async def test_backup_delete_confirm_with_broken_guild_id_refuses(bot, db, stored):
     await view_state.save(
         db,
         message_id=MESSAGE,
         guild_id=GUILD,
         kind="backup_delete",
-        payload={"guild_id": "not-a-number", "backup_id": 3},
+        payload={"guild_id": stored, "backup_id": 3},
     )
     interaction = _interaction(
         bot,
@@ -219,7 +239,8 @@ async def test_backup_delete_confirm_with_broken_guild_id_refuses(bot, db):
 # --------------------------------------------------------------------------- #
 # レベル: XP リセットの確認ボタン
 # --------------------------------------------------------------------------- #
-async def test_levels_reset_with_broken_member_id_does_not_reset_everyone(bot, db):
+@pytest.mark.parametrize("stored", ["everyone?", True, 12.9, float("inf"), 0, -3, [1]])
+async def test_levels_reset_with_broken_member_id_does_not_reset_everyone(bot, db, stored):
     await levels_service.add_xp(db, GUILD, 7, 100)
     await levels_service.add_xp(db, GUILD, 8, 100)
     await view_state.save(
@@ -227,7 +248,7 @@ async def test_levels_reset_with_broken_member_id_does_not_reset_everyone(bot, d
         message_id=MESSAGE,
         guild_id=GUILD,
         kind=levels_cog.RESET_KIND,
-        payload={"member_id": "everyone?"},
+        payload={"member_id": stored},
     )
     interaction = _interaction(
         bot,
@@ -248,3 +269,30 @@ async def test_levels_reset_with_broken_member_id_does_not_reset_everyone(bot, d
     # 確認は取り下げられ、やり直せる（確保が残ったままにならない）
     state = await view_state.get(db, MESSAGE)
     assert state is None or view_state.status_of(state) == view_state.STATUS_PENDING
+
+
+async def test_levels_reset_with_a_valid_member_id_resets_only_that_member(bot, db):
+    """正常な payload では、指定した 1 人だけをリセットする（回帰）。"""
+    await levels_service.add_xp(db, GUILD, 7, 100)
+    await levels_service.add_xp(db, GUILD, 8, 100)
+    await view_state.save(
+        db,
+        message_id=MESSAGE,
+        guild_id=GUILD,
+        kind=levels_cog.RESET_KIND,
+        payload={"member_id": "7"},
+    )
+    interaction = _interaction(
+        bot,
+        user=_member(permissions=discord.Permissions(administrator=True)),
+        message=SimpleNamespace(id=MESSAGE),
+    )
+    cog = levels_cog.Levels(bot)
+    view = levels_cog.LevelsResetView(cog)
+
+    await view.confirm.callback(interaction)
+
+    embed = interaction.edit_original_response.await_args.kwargs["embed"]
+    assert embed.color == discord.Color.green()
+    assert (await levels_service.get_user(db, GUILD, 7)).xp == 0
+    assert (await levels_service.get_user(db, GUILD, 8)).xp == 100

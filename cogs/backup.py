@@ -550,13 +550,20 @@ def _restore_lock(client: Any, guild_id: int) -> asyncio.Lock:
 
 
 def _payload_int(value: Any) -> int:
-    """`view_states` の payload から整数を読む（壊れた値は 0 として扱う＝一致しない）。"""
-    if isinstance(value, bool):
+    """`view_states` の payload から整数を読む（壊れた値は 0 として扱う＝一致しない）。
+
+    `int()` は `True` を 1・`12.9` を 12 にし、`Infinity`（JSON に書ける）では
+    `OverflowError` を投げるため、bool・小数・読めない値はすべて 0 として扱う。
+    """
+    if isinstance(value, (bool, float)):
         return 0
-    try:
-        return int(value or 0)
-    except (TypeError, ValueError):
-        return 0
+    if isinstance(value, int):
+        return int(value)
+    if isinstance(value, str):
+        text = value.strip()
+        if text.lstrip("-").isdigit():
+            return int(text)
+    return 0
 
 
 def _state_problem(state: view_state.ViewState | None, guild_id: int, backup_id: int) -> str | None:

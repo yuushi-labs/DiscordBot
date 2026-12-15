@@ -57,6 +57,31 @@ CONFIG_TTL_SECONDS = 30
 COOLDOWN_RETENTION_SECONDS = 3600
 RESET_KIND = "levels_reset"
 
+# `member_id` が「読めない値」だったことを表す番兵（`None` は「全員」の意味）。
+_UNREADABLE = object()
+
+
+def _payload_member_id(value: object) -> int | None | object:
+    """確認画面の payload から対象メンバーを読む。
+
+    `int()` は `True` を 1・`12.9` を 12 にしてしまうため、壊れた行・手で書き換えられた行で
+    **別のメンバー**の XP を消してしまう。bool・小数・`Infinity`（JSON に書ける）・正でない値・
+    数字でない文字列は「読めない」（`_UNREADABLE`）として区別し、呼び出し側で中止する。
+    記録なし（`None`）だけは「全員」として扱う。
+    """
+    if value is None:
+        return None
+    if isinstance(value, (bool, float)):
+        return _UNREADABLE
+    if isinstance(value, int):
+        return value if value > 0 else _UNREADABLE
+    if isinstance(value, str):
+        text = value.strip()
+        if text.isdigit():
+            number = int(text)
+            return number if number > 0 else _UNREADABLE
+    return _UNREADABLE
+
 
 def progress_bar(ratio: float, *, width: int = 10) -> str:
     """進捗を `█████░░░░░` 形式にする（0〜1 に丸める）。"""
@@ -117,9 +142,8 @@ class LevelsResetView(discord.ui.View):
             )
             return
         raw_member_id = state.payload.get("member_id")
-        try:
-            member_id = int(raw_member_id) if raw_member_id is not None else None
-        except (TypeError, ValueError):
+        member_id = _payload_member_id(raw_member_id)
+        if member_id is _UNREADABLE:
             # 読めない ID を「全員」と解釈すると対象外まで消してしまうため、何もせず止める（fail-closed）。
             await view_state.release_claim(db, interaction.message.id, token=state.payload.get("claim_token"))
             await interaction.followup.send(

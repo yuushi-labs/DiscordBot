@@ -267,6 +267,25 @@ async def _release_lockdown(bot: DiscordBot, guild: discord.Guild) -> tuple[int,
         return restored, remaining, finished, active.panel_message_id
 
 
+def _payload_id(value: object) -> int | None:
+    """`view_states` の payload から ID を厳密に読む（読めなければ `None`）。
+
+    `int()` は `True` を 1・`12.9` を 12 にしてしまうため、壊れた行・手で書き換えられた行で
+    **別の検知や別のメンバー**を操作してしまう。bool・小数・`Infinity`（JSON に書ける）・
+    正でない値・数字でない文字列はすべて「読めない」として扱う。
+    """
+    if isinstance(value, (bool, float)):
+        return None
+    if isinstance(value, int):
+        return value if value > 0 else None
+    if isinstance(value, str):
+        text = value.strip()
+        if text.isdigit():
+            number = int(text)
+            return number if number > 0 else None
+    return None
+
+
 class DetectionReleaseView(discord.ui.View):
     def __init__(self, cog: AntiRaid) -> None:
         super().__init__(timeout=None)
@@ -287,10 +306,9 @@ class DetectionReleaseView(discord.ui.View):
             return
         # payload は DB の JSON。値が欠けている・数値でない状態（古い形式・手で書き換えられた
         # 行など）でもボタンを落とさず、日本語でやり直しを案内する。
-        try:
-            detection_id = int(state.payload["detection_id"])
-            user_id = int(state.payload["user_id"])
-        except (KeyError, TypeError, ValueError):
+        detection_id = _payload_id(state.payload.get("detection_id"))
+        user_id = _payload_id(state.payload.get("user_id"))
+        if detection_id is None or user_id is None:
             logger.warning("検知ログの状態を読み取れませんでした guild=%s", interaction.guild_id)
             await interaction.response.send_message(
                 embed=error_embed(

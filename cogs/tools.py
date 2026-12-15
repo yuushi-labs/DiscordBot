@@ -40,17 +40,20 @@ def _payload_int(value: object) -> int:
     """`view_states` の payload から整数を読む（壊れた値は 0 として扱う）。
 
     payload は DB の JSON なので、古い形式や手で書き換えられた行では数値でない値が
-    入り得る。ここで例外を投げるとボタンの押下が「失敗しました」のまま何も返せなく
-    なるため、読めない値は 0 として扱う。0 を「該当なし」として安全側で扱う場所で使い、
-    0 が有効な意味を持つ判定（編集を許可する投稿元の照合など）では `_payload_channel_id()`
-    を使う。
+    入り得る。`int()` は `True` を 1・`12.9` を 12 にし、`Infinity`（JSON に書ける）では
+    `OverflowError` を投げるため、bool・小数・読めない値はすべて 0（= 該当なし）として
+    扱う。0 が有効な意味を持つ判定（編集を許可する投稿元の照合など）では
+    `_payload_channel_id()` を使う。
     """
-    if isinstance(value, bool):
+    if isinstance(value, (bool, float)):
         return 0
-    try:
-        return int(value or 0)  # type: ignore[arg-type]
-    except (TypeError, ValueError):
-        return 0
+    if isinstance(value, int):
+        return int(value)
+    if isinstance(value, str):
+        text = value.strip()
+        if text.lstrip("-").isdigit():
+            return int(text)
+    return 0
 
 
 def _payload_channel_id(value: object) -> int | None:
@@ -61,12 +64,15 @@ def _payload_channel_id(value: object) -> int | None:
     """
     if value is None:
         return 0
-    if isinstance(value, bool):
+    if isinstance(value, (bool, float)):
         return None
-    try:
-        return int(value)  # type: ignore[arg-type]
-    except (TypeError, ValueError):
-        return None
+    if isinstance(value, int):
+        return int(value)
+    if isinstance(value, str):
+        text = value.strip()
+        if text.lstrip("-").isdigit():
+            return int(text)
+    return None
 
 
 async def _editable_message(db: Database, channel_id: int, message_id: int) -> tuple[bool, str]:
