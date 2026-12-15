@@ -1,0 +1,81 @@
+# Moriq（DiscordBot）を Raspberry Pi で常時稼働させる systemd サービスの例。
+#
+# 導入手順は deploy/README.md（要約は README.md の「Raspberry Pi での運用」）を参照。
+#   1) リポジトリを /opt/discordbot に置き、/opt/discordbot/.venv に requirements.txt を入れる
+#   2) 実行ユーザー discordbot を作る（sudo useradd --system --create-home --shell /usr/sbin/nologin discordbot）
+#   3) sudo cp deploy/discordbot.service /etc/systemd/system/discordbot.service
+#   4) sudo systemctl daemon-reload && sudo systemctl enable --now discordbot
+#
+# パスを変えたときは WorkingDirectory / ExecStart / ReadWritePaths の 3 か所をそろえて直す。
+[Unit]
+Description=Moriq Discord Bot + Web Dashboard
+Documentation=https://github.com/yuushi-labs/DiscordBot/blob/main/deploy/README.md
+# Discord と OAuth2 には外向きのネットワークが要る。network-online を待ってから起動する。
+After=network-online.target
+Wants=network-online.target
+# 落ち続けるときに無限ループさせない（5 分間に 5 回で停止。壊れた .env の検知にもなる）。
+StartLimitIntervalSec=300
+StartLimitBurst=5
+
+[Service]
+Type=simple
+User=discordbot
+Group=discordbot
+WorkingDirectory=/opt/discordbot
+# `.env` を読む（`KEY=VALUE` 形式。先頭の `-` はファイルが無くても起動を止めない、の意味）。
+# 既存の環境変数より .env が優先される（コマンドラインからの上書きを避けるため）。
+EnvironmentFile=-/opt/discordbot/.env
+# ログをバッファさせない（journald・ファイルのどちらでも末尾がすぐ見える）。
+Environment=PYTHONUNBUFFERED=1
+# ログの時刻と、`/announce` などの日時表示を日本時間にそろえる。
+Environment=TZ=Asia/Tokyo
+# `/update` の pip install がホーム（ProtectHome で読み取り専用）へキャッシュを書かないようにする。
+Environment=PIP_NO_CACHE_DIR=1
+ExecStart=/opt/discordbot/.venv/bin/python /opt/discordbot/main.py
+
+# `/restart` `/update` は「異常終了コード 42」で終わって systemd に再起動させる設計なので、
+# Restart=on-failure と組にする（Restart=always でも動くが、正常終了時の停止が効かなくなる）。
+Restart=on-failure
+RestartSec=10
+TimeoutStopSec=30
+# discord.py は SIGINT で Bot と Web を閉じる（main.py の終了処理）。SIGTERM でも動くが、
+# 明示しておくと `systemctl stop` の待ち時間が短く済む。
+KillSignal=SIGINT
+
+# ログの保存先。/var/log/discordbot を作り、所有権を実行ユーザーに合わせてくれる。
+# journald にまとめたいときは、この LogsDirectory と下の StandardOutput / StandardError の
+# 3 行を消す（ログは `journalctl -u discordbot -f` で見る）。
+LogsDirectory=discordbot
+LogsDirectoryMode=0750
+StandardOutput=append:/var/log/discordbot/discordbot.log
+StandardError=append:/var/log/discordbot/discordbot.log
+
+# === セキュリティ強化（例）===
+# 動かない設定があれば、その行だけ消して `sudo systemctl daemon-reload` する。
+NoNewPrivileges=true
+PrivateTmp=true
+PrivateDevices=true
+# /usr・/boot・/etc に加えて、ファイルシステム全体を読み取り専用にする。
+# 書き込めるのは下の ReadWritePaths と、LogsDirectory が作る /var/log/discordbot だけ。
+ProtectSystem=strict
+# ホームは読めるが書けない（git が ~/.gitconfig を読むため、完全に隠さない）。
+ProtectHome=read-only
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+RestrictNamespaces=true
+LockPersonality=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+SystemCallArchitectures=native
+# 特権ポートを待ち受けたり、ケーパビリティを使ったりしない。
+CapabilityBoundingSet=
+AmbientCapabilities=
+# `/update` は `git pull` と `pip install` でリポジトリ配下（.venv を含む）に書き込むため、
+# リポジトリ全体を書き込み許可にする。データとログの置き場所を分けたいときは
+# ReadWritePaths を `/opt/discordbot/data /opt/discordbot/.venv` などに絞り、
+# コードの更新は手元で行う（README「更新」参照）。
+ReadWritePaths=/opt/discordbot
+
+[Install]
+WantedBy=multi-user.target

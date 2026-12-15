@@ -3,6 +3,60 @@ asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"
 testpaths = ["tests"]
 
+# === カバレッジ（CI で計測し、レポートを artifact に残す）===
+# `pytest --cov` だけで下の source を対象にする。CI は `--cov-fail-under=60` を渡し、
+# 大きく下がったときだけ止める（現状は約 70%）。
+[tool.coverage.run]
+source = ["cogs", "services", "web", "config"]
+branch = true
+omit = ["tests/*", ".venv/*"]
+
+[tool.coverage.report]
+show_missing = true
+skip_empty = true
+exclude_lines = [
+    "pragma: no cover",
+    "if TYPE_CHECKING:",
+    "raise NotImplementedError",
+    "if __name__ == .__main__.:",
+]
+
+# === 型チェック（段階導入）===
+# まずは `services/`（Discord 非依存のロジック層）だけを対象にする。
+# 型エラーが残っているファイルは [[tool.mypy.overrides]] で除外し、直したものから順に外す。
+# `services/` が 0 件になったら `web/` → `cogs/` の順に対象を広げる。
+[tool.mypy]
+python_version = "3.11"
+files = ["services"]
+exclude = ["^\\.venv/"]
+# discord.py など型スタブを持たない外部ライブラリは any として扱う
+ignore_missing_imports = true
+show_error_codes = true
+pretty = true
+warn_redundant_casts = true
+warn_unused_ignores = true
+check_untyped_defs = true
+
+[[tool.mypy.overrides]]
+module = [
+    "services.ai_moderation",
+    "services.analytics",
+    "services.backup",
+    "services.database",
+    "services.giveaway",
+    "services.guild_settings",
+    "services.polls",
+    "services.reminders",
+    "services.role_validation",
+    "services.rolepanel",
+    "services.sessions",
+    "services.tempvoice",
+    "services.tickets",
+    "services.verify",
+    "services.welcome",
+]
+ignore_errors = true
+
 [tool.ruff]
 line-length = 120
 target-version = "py311"

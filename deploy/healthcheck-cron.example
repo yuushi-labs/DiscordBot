@@ -1,0 +1,23 @@
+# Moriq の死活監視（cron 例）。
+#
+# `deploy/healthcheck.sh --quiet` は正常時には何も出力しないので、cron のメールは
+# 異常時（終了コード 1・標準エラーあり）だけになる。
+#
+# 入れ方:
+#   A) /etc/cron.d: sudo cp deploy/healthcheck-cron.example /etc/cron.d/discordbot-healthcheck
+#   B) crontab: `sudo crontab -u discordbot -e` に「*/10 * * * * /opt/discordbot/deploy/healthcheck.sh --quiet ...」を貼る
+#
+# Bot の接続状態（/api/status の ready）まで見たいときは、Web にログインしたブラウザの
+# Cookie から `session_id` の値を控え、下の HEALTHCHECK_COOKIE に設定する（値は秘密）。
+# 未設定なら「Web が応答するか」と「systemd のユニットが動いているか」だけを見る。
+#
+# 通知の宛先は MAILTO（郵便受けが無い Raspberry Pi では、Discord のログチャンネルへの
+# 転送や、外部の外形監視サービスを併用する）。
+
+SHELL=/bin/bash
+PATH=/usr/local/bin:/usr/bin:/bin
+MAILTO=""
+HEALTHCHECK_COOKIE=""
+
+# 10 分おき。異常なら cron がメールする（ラズパイの時計が合っている前提）。
+*/10 * * * * discordbot /opt/discordbot/deploy/healthcheck.sh --quiet >> /var/log/discordbot/healthcheck.log 2>&1

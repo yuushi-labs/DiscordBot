@@ -42,6 +42,7 @@
 | [`cogs/README.md`](cogs/README.md) | Cogs 機能・コマンド一覧カタログ（ファイル別の機能とコマンド所属） |
 | [`services/README.md`](services/README.md) | ビジネスロジック・DB 操作層の一覧（Discord / Web 共通） |
 | [`web/README.md`](web/README.md) | Web ダッシュボードの起動方法・OAuth2・画面・API・セキュリティ |
+| [`deploy/README.md`](deploy/README.md) | Raspberry Pi での運用（systemd・ログのローテーション・バックアップ・死活監視・更新手順） |
 | [`.agents/skills/discord-bot-dev/SKILL.md`](.agents/skills/discord-bot-dev/SKILL.md) | 実装スキル（規約・実装パターン・テスト） |
 | [`LICENSE`](LICENSE) | ライセンス（All Rights Reserved） |
 
@@ -76,6 +77,71 @@ python main.py         # Bot と Web ダッシュボード（http://127.0.0.1:80
 4. 管理者（`ADMINISTRATOR`）またはサーバー管理（`MANAGE_GUILD`）権限を持つサーバーだけが表示・操作できます。
 
 ローカルで Client ID を用意する前の画面確認は、`DASHBOARD_DEV_TOKEN` を明示的に設定したときだけ使える開発用ログインで行えます（既定は無効）。詳細は [`web/README.md`](web/README.md)。
+
+## Raspberry Pi での運用（systemd・更新・バックアップ・監視）
+
+常時稼働のための資産は [`deploy/`](deploy/README.md) にあります（`/opt/discordbot` に置く前提）。
+詳しい手順・トラブルシュートは [`deploy/README.md`](deploy/README.md) を見てください。
+
+| 目的 | ファイル | ひとこと |
+| --- | --- | --- |
+| 自動起動・自動再起動 | [`deploy/discordbot.service`](deploy/discordbot.service) | `.env` を読み、落ちたら 10 秒後に再起動。セキュリティ強化付き |
+| ログのローテーション | [`deploy/logrotate-discordbot`](deploy/logrotate-discordbot) | `/var/log/discordbot/discordbot.log` を週次で（`copytruncate`） |
+| DB のバックアップ | [`deploy/backup.sh`](deploy/backup.sh) | `VACUUM INTO` で Bot を止めずに一貫した複製（`quick_check` 付き・世代管理） |
+| バックアップの自動実行 | [`deploy/backup-cron.example`](deploy/backup-cron.example) | 毎日 4:17 に 1 回 |
+| 死活監視 | [`deploy/healthcheck.sh`](deploy/healthcheck.sh) | systemd の状態・`/login` の 200・`/api/status` の `ready` を確認 |
+| 監視の自動実行 | [`deploy/healthcheck-cron.example`](deploy/healthcheck-cron.example) | 10 分おき。正常時は無言（`--quiet`） |
+
+```bash
+# 初回だけ（実行ユーザー・配置・venv・.env は deploy/README.md の手順どおりに）
+sudo cp /opt/discordbot/deploy/discordbot.service /etc/systemd/system/discordbot.service
+sudo systemctl daemon-reload && sudo systemctl enable --now discordbot
+sudo cp /opt/discordbot/deploy/logrotate-discordbot /etc/logrotate.d/discordbot
+sudo cp /opt/discordbot/deploy/backup-cron.example /etc/cron.d/discordbot-backup
+sudo cp /opt/discordbot/deploy/healthcheck-cron.example /etc/cron.d/discordbot-healthcheck
+
+# ふだんの確認
+systemctl status discordbot
+journalctl -u discordbot -n 50 --no-pager
+tail -f /var/log/discordbot/discordbot.log
+```
+
+- **更新**は Discord の `/update`（`git pull --ff-only` → 必要なら `pip install` → 自動再起動）か `/restart`。
+  `main.py` は systemd 配下で**終了コード 42**（異常終了扱い）で終わって再起動させる設計なので、
+  ユニットの `Restart=on-failure` と組で動きます。`/update` はリポジトリに書き込むため、
+  ユニットは `ReadWritePaths=/opt/discordbot` を許可しています。
+- **バックアップ**は `data/backups/` に 14 世代。SD カード故障に備えるなら `BACKUP_DIR` を
+  USB メモリや NAS に向けてください。復元は Bot を止めて DB を差し替え、`-wal` / `-shm` を消してから起動します。
+- **死活監視**の `/api/status` はログイン必須（未ログインは 401）です。Cookie 無しでは
+  「Web が応答するか」、`HEALTHCHECK_COOKIE` を渡すと「Bot が Discord につながっているか（`ready`）」まで見ます。
+
+## 開発・CI
+
+GitHub Actions（[`.github/workflows/ci.yml`](.github/workflows/ci.yml)）で、push と Pull Request ごとに次を確かめます。
+
+| ジョブ | 内容 | マージを止めるか |
+| --- | --- | --- |
+| `test (3.11 / 3.12)` | `ruff check`・`ruff format --check`・`pytest -n auto --cov`（カバレッジは下限 60%。サマリと artifact にも保存） | 止める |
+| `typecheck` | `mypy`（対象は `pyproject.toml` の `[tool.mypy]`。現在は `services/`） | 止める |
+| `audit` | `pip-audit` で依存の既知の脆弱性を確認 | 止めない（`continue-on-error`。結果はログで見る） |
+
+ローカルでは同じコマンドで確かめられます。
+
+```bash
+pip install -r requirements.txt -r requirements-dev.txt
+ruff check . && ruff format --check .
+python -m mypy                       # 型チェック（services/）
+python -m pytest -q -n auto          # 並列でテスト
+python -m pytest -q --cov            # カバレッジ（term-missing）
+pip-audit                            # 入れた環境の依存を監査
+```
+
+- **型チェックは段階導入**です。まだ型エラーが残るファイルは `pyproject.toml` の
+  `[[tool.mypy.overrides]]` で除外してあり、直したものから順に外します（`services/` が 0 件に
+  なったら `web/` → `cogs/` へ広げる）。新しいファイルは自動で検査対象になります。
+- **カバレッジ**は `--cov` で計測し、CI では**下限 60%** を下回ったときだけ失敗します
+  （現在は約 70%）。どこが未テストかは `term-missing` の列と `coverage.xml`（artifact）で見られます。
+- SQLite の WAL・非同期テストの設定は `pyproject.toml`（`[tool.pytest.ini_options]`）にあります。
 
 ## ステータス
 
