@@ -645,10 +645,30 @@ def _eval_tickets(snapshot: Mapping[str, Any]) -> FeatureState:
     )
 
 
+def _channel_row(snapshot: Mapping[str, Any], channel_id: int | None) -> Mapping[str, Any] | None:
+    """スナップショットのチャンネル行（見つからなければ `None`）。"""
+    if channel_id is None:
+        return None
+    return _rows_by_id(snapshot.get("channels")).get(channel_id)
+
+
 def _eval_tempvoice(snapshot: Mapping[str, Any]) -> FeatureState:
     config = _feature(snapshot, "tempvoice")
     hub = _int(config.get("hub_channel_id"))
     if config.get("enabled") and hub is not None:
+        row = _channel_row(snapshot, hub)
+        if row is None:
+            return FeatureState(
+                FeatureStatus.MANUAL,
+                f"ON・ハブ VC: {_channel_label(snapshot, hub)}",
+                "ハブ VC が見つかりません（削除された可能性があります）。`/tempvoice setup` で選び直してください。",
+            )
+        if str(row.get("type") or "") not in {"voice", "stage"}:
+            return FeatureState(
+                FeatureStatus.MANUAL,
+                f"ON・ハブ VC: {_channel_label(snapshot, hub)}",
+                "ハブにはボイスチャンネルを指定してください（部屋を作れません）。`/tempvoice setup` で選び直してください。",
+            )
         return FeatureState(FeatureStatus.COMPLETE, f"ON・ハブ VC: {_channel_label(snapshot, hub)}")
     if config.get("enabled"):
         return FeatureState(
@@ -686,8 +706,17 @@ def _eval_announce(snapshot: Mapping[str, Any]) -> FeatureState:
 def _eval_starboard(snapshot: Mapping[str, Any]) -> FeatureState:
     config = _feature(snapshot, "starboard")
     board = _int(config.get("board_channel_id"))
+    allowed = _int(config.get("allowed_channels")) or 0
     if config.get("enabled") and board is not None:
-        return FeatureState(FeatureStatus.COMPLETE, f"ON・転載先: {_channel_label(snapshot, board)}")
+        detail = f"ON・転載先: {_channel_label(snapshot, board)}・転載元 {allowed} 件"
+        if not allowed:
+            return FeatureState(
+                FeatureStatus.MANUAL,
+                detail,
+                "転載元が 1 つも許可されていないため、リアクションを集めても転載されません。"
+                "`/starboard allow` で対象チャンネルを許可してください。",
+            )
+        return FeatureState(FeatureStatus.COMPLETE, detail)
     if config.get("enabled"):
         return FeatureState(
             FeatureStatus.MANUAL,
@@ -706,20 +735,24 @@ def _eval_starboard(snapshot: Mapping[str, Any]) -> FeatureState:
 def _eval_sticky(snapshot: Mapping[str, Any]) -> FeatureState:
     config = _feature(snapshot, "sticky")
     count = _int(config.get("count")) or 0
-    if count:
-        return FeatureState(FeatureStatus.COMPLETE, f"登録 {count} 件（機能: {_on_off(config.get('enabled'))}）")
-    if config.get("enabled"):
+    detail = f"登録 {count} 件"
+    if not config.get("enabled"):
+        if config.get("configured") or count:
+            return FeatureState(
+                FeatureStatus.OFF,
+                f"OFF（{detail}は残っていますが、貼り直していません）。",
+            )
         return FeatureState(
-            FeatureStatus.MANUAL,
-            "ON ですが固定するメッセージが未登録です。",
-            "`/sticky set` でチャンネルと本文を登録してください。",
+            FeatureStatus.UNSET,
+            "未設定です（既定 OFF）。",
+            "`/sticky set` で登録し、`/sticky toggle on` で有効にします。",
         )
-    if config.get("configured"):
-        return FeatureState(FeatureStatus.OFF, "設定は保存されていますが OFF です。")
+    if count:
+        return FeatureState(FeatureStatus.COMPLETE, f"ON・{detail}")
     return FeatureState(
-        FeatureStatus.UNSET,
-        "未設定です（既定 OFF）。",
-        "`/sticky set` で登録し、`/sticky toggle on` で有効にします。",
+        FeatureStatus.MANUAL,
+        "ON ですが固定するメッセージが未登録です。",
+        "`/sticky set` でチャンネルと本文を登録してください。",
     )
 
 
@@ -787,6 +820,18 @@ def _feature_role_ids(snapshot: Mapping[str, Any]) -> dict[str, list[int]]:
     }
 
 
+def blocking_permissions(spec: FeatureSpec, *, role_ids: Iterable[int] = ()) -> tuple[str, ...]:
+    """その機能で**いま塞がっている**権限（部分適用・チェックリストの判定に使う）。
+
+    `manage_roles` は「実際にロールを配る設定になっている」ときだけ必須にする。
+    ウェルカムのメッセージだけ・XP の記録だけで使っているギルドに、ロールの管理を
+    要求しない（不要な権限を増やさせない）。
+    """
+    if spec.permissions and "manage_roles" in spec.permissions and not list(role_ids):
+        return tuple(name for name in spec.permissions if name != "manage_roles")
+    return spec.permissions
+
+
 def _apply_preflight(
     spec: FeatureSpec,
     state: FeatureState,
@@ -802,7 +847,10 @@ def _apply_preflight(
     未設定・意図的OFF のままなら、状態は変えずに理由だけを添える（ON にするまで
     権限は要らないため、「権限不足」と表示すると、必須の不足と混ざって見える）。
     """
-    missing = [name for name in spec.permissions if name in preflight.missing_permissions]
+    feature_roles = role_ids.get(spec.key) or []
+    missing = [
+        name for name in blocking_permissions(spec, role_ids=feature_roles) if name in preflight.missing_permissions
+    ]
     if missing:
         shown = "・".join(f"「{setup_preflight.permission_label(name)}」" for name in missing)
         reason = f"Bot に {shown} の権限がありません。サーバー設定 → ロール で付けてください。"
@@ -814,7 +862,7 @@ def _apply_preflight(
     if channel_id is not None and channel_id in preflight.channel_problems:
         return FeatureState(FeatureStatus.MANUAL, state.detail, preflight.channel_problems[channel_id])
 
-    for role_id in role_ids.get(spec.key) or []:
+    for role_id in feature_roles:
         if role_id in preflight.role_problems:
             return FeatureState(FeatureStatus.MANUAL, state.detail, preflight.role_problems[role_id])
     return state

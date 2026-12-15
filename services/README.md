@@ -68,7 +68,7 @@
 | `services/slowmode.py` | 分散スパム検知時の一時スローモード（元の秒数の保存・クールダウン・復元予定時刻の判定） | `channel_guards` | `cogs/antiraid.py` | Discord 非依存。`channel.edit` は Cog 側。再起動後も `due()` で復元できる |
 | `services/view_state.py` | 永続 View の状態（`message.id` キー、種別＋JSON）と、実行中の保護（取得トークン付き `mark_active` / `unmark_active`） | `view_states` | `cogs/admin.py` / `cogs/antiraid.py` / `cogs/sticky.py` | 確認 Button・検知ログ・パニックパネル |
 | `services/backup.py` | サーバー構成スナップショットの保存・取得・削除、最大 3 枠のローテーション（手動は自動で押し出さない）、定期自動保存の設定と期限判定、payload のハッシュ・サイズ上限、**復元プレビュー（ドライラン差分）と復元プランの純粋計算**、復元で作った項目の対応（リンク） | `backups` / `backup_config` / `backup_restore_links` | `cogs/backup.py` / `cogs/setup.py` / Web | ペイロードは Cog 側で組み立てる（`cogs/ui.snapshot_payload`）。旧形式の行も読み、ハッシュ・件数・サイズは payload から導出して補う。`create_auto_snapshot()` は 1 トランザクションで設定・重複判定・古い自動の削除・保存まで行う。`build_preview()` は DB も `discord` も使わない同期関数で、`BackupPreview.plan` に実行計画（作成・更新・上書き・位置）を返す。`backup_restore_links` で再実行時の二重作成を防ぐ |
-| `services/role_validation.py` | Bot スナップショット（辞書）からロール・チャンネル設定を検証（実在・`@everyone`・`managed`・危険権限・**チャンネル権限の上書き**・Bot 階層・テキスト/アナウンス）。ロール系設定の認可判定、**Web 用の配布ロール検証 `grant_role_problem` / `grant_role_problems`**（Bot の `role_assign_problem` と同じ基準）、**非公開ログチャンネルの検証 `private_log_channel_problem`**（`@everyone` 閲覧可・確認不能は拒否）、チャンネルを作る機能（チケットパネル・自動ボイスチャンネル）の認可 `can_manage_channels` / `can_manage_tickets`、サーバー全体の設定（抽選・定期アナウンス）の認可 `can_manage_guild`、タグの上書き・削除の認可 `can_manage_messages`、ドライラン解除時の隔離ロール再検証（`validate_dry_run_release`）、役割の違うロールの重なり判定、レベル報酬ロールの付与直前検証（`reward_role_problem`）、ID の並びを順序に依存せず比べる `ids_equal`（複数選択の送信順が保存順と違っても「変更なし」と扱う）— 純粋関数 | なし | `web/` / `cogs/setup.py` / `cogs/levels.py` / `services/guild_settings.py`（`services/tuning.py` の危険権限リストを共有） | Discord 非依存。チャンネル上書きは非公開チャンネルの `view_channel` と上書き内の危険権限を検出。判定に必要な項目が欠けたスナップショットは fail-closed（設定・付与を拒否） |
+| `services/role_validation.py` | Bot スナップショット（辞書）からロール・チャンネル設定を検証（実在・`@everyone`・`managed`・危険権限・**チャンネル権限の上書き**・Bot 階層・テキスト/アナウンス）。ロール系設定の認可判定、**Web 用の配布ロール検証 `grant_role_problem` / `grant_role_problems`**（Bot の `role_assign_problem` と同じ基準）、**非公開ログチャンネルの検証 `private_log_channel_problem`**（`@everyone` 閲覧可・確認不能は拒否）、チャンネルを作る機能（チケットパネル・自動ボイスチャンネル）の認可 `can_manage_channels` / `can_manage_tickets`、サーバー全体の設定（抽選・定期アナウンス）の認可 `can_manage_guild`、タグの上書き・削除の認可 `can_manage_messages`、ドライラン解除時の隔離ロール再検証（`validate_dry_run_release`）、役割の違うロールの重なり判定（`overlap_problem`。部分適用では `overlap_problems` で**項目ごと**の理由を返し、隔離ロール側へ寄せる）、レベル報酬ロールの付与直前検証（`reward_role_problem`）、ID の並びを順序に依存せず比べる `ids_equal`（複数選択の送信順が保存順と違っても「変更なし」と扱う）— 純粋関数 | なし | `web/` / `cogs/setup.py` / `cogs/levels.py` / `services/guild_settings.py`（`services/tuning.py` の危険権限リストを共有） | Discord 非依存。チャンネル上書きは非公開チャンネルの `view_channel` と上書き内の危険権限を検出。判定に必要な項目が欠けたスナップショットは fail-closed（設定・付与を拒否） |
 | `services/role_conflicts.py` | 予約ロール（管理者/Mod・除外・隔離・認証で外す未認証ロール）と配布ロール（自動付与・ロールパネル・認証パネル）の重なりを調べる | `guild_settings` / `welcome_settings` / `rolepanel_panels` / `verify_settings`（読取） | `services/guild_settings.py` / `services/welcome.py` / `services/rolepanel.py` | 誰でも取れるロールが Bot 内特権と重なるのを保存時に拒否する（自動付与とパネルの共有・管理者/Mod と除外の重なりは許可） |
 | `services/timeutil.py` | ISO 8601 日時の解釈・UTC 正規化・期限比較・秒数のクランプ — 純粋関数 | なし | `services/polls.py` / `services/giveaway.py` / `services/reminders.py` | Discord 非依存。`+09:00` などの表記揺れでも期限判定を誤らない |
 | `services/search.py` | LIKE 検索のワイルドカード（`%` `_`）を無効化するパターン生成 — 純粋関数 | なし | `services/detections.py` / `services/moderation.py` / `services/dashboard.py` | SQL 側は `LIKE ? ESCAPE '\\'` |
@@ -513,6 +513,7 @@
 | `build_snapshot(*, guild_id, settings, features, roles, channels, bot_permissions, bot_top_role_position, assets, blocked)` | カタログ・プリフライトに渡すスナップショットの形を 1 か所に固定する（ID は文字列でも整数にそろえる） |
 | `build_checklist(snapshot)` | 機能ごとの状態と集計（`Checklist`）を返す。プリフライトの指摘と、`setup_blocked` の理由を機能へ結び付ける。読み取りのみ |
 | `tracked_permissions()` | カタログの全機能が要求する権限（プリフライトで不足を調べる対象） |
+| `blocking_permissions(spec, *, role_ids)` | その機能で**いま塞がっている**権限（`manage_roles` は実際にロールを配る設定のときだけ必須） |
 | `DRAFT_ITEM_FEATURES` | 下書きの項目 → 機能キーの対応（保存できなかった理由をどの機能に出すか） |
 
 ## services/setup_preflight.py — `/setup` の一括プリフライト
@@ -549,6 +550,7 @@
 | `await list_assets(db, guild_id)` / `assets_payload(assets)` | 記録の一覧と、カタログ・プリフライトへ渡す形 |
 | `await forget_asset(db, guild_id, *, kind, asset_id)` | 記録を消す（設定から外したとき） |
 | `await set_blocked(db, guild_id, reasons)` / `list_blocked` / `clear_blocked` | 保存できなかった項目と理由（**毎回すべて置き換え**、古い理由を残さない） |
+| `await merge_blocked(db, guild_id, *, attempted, reasons)` | 今回の保存で扱った項目（`attempted`）だけを置き換え、**触っていない項目の理由は残す** |
 
 - `kind` は `log_channel` / `quarantine_role` だけ。ID は正の整数だけを受け付け、名前・理由は上限の長さで切る。
 

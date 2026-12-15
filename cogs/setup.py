@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import logging
 import math
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from typing import TYPE_CHECKING, Any
 
 import discord
@@ -688,16 +688,22 @@ def _item_problems(
     current: GuildSettings,
     *,
     keys: Iterable[str],
+    skipped: Mapping[str, str] | None = None,
 ) -> dict[str, str]:
-    """項目ごとの「保存できない理由」（部分適用で、他の項目を止めない）。"""
+    """項目ごとの「保存できない理由」（部分適用で、他の項目を止めない）。
+
+    `skipped` には、この保存で**すでに保存できなかった項目**を渡す（前のまとまりで
+    隔離ロールを保存できていなければ、ドライランの解除も止める）。
+    """
     problems: dict[str, str] = {}
     wanted = list(keys)
+    already = skipped or {}
     if any(key in _ROLE_KEYS for key in wanted):
         problems.update(_role_item_problems(guild, draft, actor, keys=wanted))
     if "log_channel_id" in wanted and (problem := _log_draft_problem(guild, draft, current)):
         problems["log_channel_id"] = problem
     if "dry_run" in wanted:
-        if "quarantine_role_id" in problems:
+        if "quarantine_role_id" in problems or "quarantine_role_id" in already:
             # 隔離ロールを保存できないままドライランだけ解除すると、隔離を実発動できない。
             problems["dry_run"] = "隔離ロールの設定を保存できないため、お試し監視（ドライラン）は OFF にしていません。"
         elif problem := _dry_run_disable_problem(guild, draft, actor, current):
@@ -709,12 +715,32 @@ def _item_problems(
     return problems
 
 
+def _value_saved(settings: GuildSettings, key: str, value: Any) -> bool:
+    """保存後の設定が、指定した値になっているか（同時更新で書き込みを見送られた場合と区別する）。"""
+    actual = getattr(settings, key, None)
+    if isinstance(actual, list):
+        return set(actual) == set(value or [])
+    if key in {"dry_run", "ai_moderation_enabled", "ai_dry_run"}:
+        return bool(actual) == bool(value)
+    try:
+        if key in {"quarantine_role_id", "log_channel_id"}:
+            return (int(actual) if actual is not None else None) == (int(value) if value not in (None, "") else None)
+        if key in {"ai_gray_heat", "ai_out_heat", "ai_min_confidence"}:
+            return abs(float(actual) - float(value)) < 1e-9
+        if key in {"ai_gray_threshold", "ai_out_threshold"}:
+            return int(actual) == int(value)
+    except (TypeError, ValueError):
+        return False
+    return actual == value
+
+
 async def _save_draft_partially(
     bot: DiscordBot,
     guild: discord.Guild,
     draft: dict[str, Any],
     *,
     actor: discord.abc.User | discord.Member,
+    baseline: GuildSettings | None = None,
 ) -> tuple[list[str], dict[str, str]]:
     """下書きを「適用できる分だけ」保存し、`(保存した項目, できなかった項目と理由)` を返す。
 
@@ -722,30 +748,44 @@ async def _save_draft_partially(
     1 つのまとまりが失敗しても他は保存し、理由は呼び出し側が項目ごとに残す。
     既存の `_apply_draft`（変わった項目だけを保存する冪等性・同時更新を上書きしない）を
     そのまま使い、保存できない項目は下書きから除いて渡す。
+
+    **書き込みの対象は開始時に 1 回だけ決める**（`baseline`＝画面を開いた時点の設定）。
+    まとまりごとの読み直しは検証と同時更新の検出にだけ使い、読み直しで増えた差分を
+    「触った項目」として書き戻さない（開いている間の別の管理者の変更を巻き戻さない）。
     """
     applied: list[str] = []
     skipped: dict[str, str] = {}
     actor_is_admin = member_has_permission(actor, "administrator")
+    if baseline is None:
+        baseline = await get_settings(bot.db, guild.id)
+    dirty = _changed_item_keys(draft, baseline)
     for keys in _SAVE_GROUP_KEYS:
-        # まとまりごとに読み直す（前のまとまりで保存した値を基準にする）。
-        current = await get_settings(bot.db, guild.id)
-        changed = _changed_item_keys(draft, current)
-        present = [key for key in keys if key in changed]
+        present = [key for key in keys if key in dirty]
         if not present:
             continue
-        problems = _item_problems(guild, draft, actor, current, keys=present)
+        # 検証と、保存の直前に別の保存が入っていないかの確認のため読み直す。
+        current = await get_settings(bot.db, guild.id)
+        problems = _item_problems(guild, draft, actor, current, keys=present, skipped=skipped)
         skipped.update({key: problems[key] for key in present if key in problems})
         subset = {key: draft[key] for key in present if key not in problems}
         if not subset:
             continue
         try:
-            await _apply_draft(bot, guild.id, subset, actor_is_admin=actor_is_admin, current=current)
+            saved = await _apply_draft(bot, guild.id, subset, actor_is_admin=actor_is_admin, current=current)
         except ValueError as error:
             # サービス層の検査（重なり・しきい値・同時更新）に合わせて、このまとまりだけ諦める。
             for key in subset:
                 skipped[key] = str(error)
             continue
-        applied.extend(subset)
+        for key in subset:
+            # 同時更新の検出などでサービスが書き込みを見送った場合（例外は出ない）も、
+            # 「保存した」と偽らない。
+            if _value_saved(saved, key, draft[key]):
+                applied.append(key)
+            else:
+                skipped[key] = (
+                    "ほかの操作で設定が変わったため保存しませんでした。画面を読み直して、もう一度お試しください。"
+                )
     return applied, skipped
 
 
@@ -773,13 +813,25 @@ async def _finish_setup(interaction: discord.Interaction, bot: DiscordBot, sessi
     draft = dict(session.draft)
     draft.pop("edit_mode", None)
     await interaction.response.defer()
-    applied, skipped = await _save_draft_partially(bot, guild, draft, actor=interaction.user)
-    # できなかった理由をギルドに残す（再起動後もチェックリストに出る。次に全部保存できたら消える）。
+    # 画面を開いた時点の設定を基準にする（開いている間の別の変更を「触った項目」と取り違えない）。
+    baseline = await get_settings(bot.db, guild.id)
+    attempted = sorted(_changed_item_keys(draft, baseline))
+    applied, skipped = await _save_draft_partially(bot, guild, draft, actor=interaction.user, baseline=baseline)
+    # できなかった理由をギルドに残す（今回の保存で扱った項目だけ置き換え、他の項目の理由は残す）。
     try:
-        await setup_state.set_blocked(bot.db, guild.id, skipped)
+        await setup_state.merge_blocked(bot.db, guild.id, attempted=attempted, reasons=skipped)
     except Exception:
         logger.exception("保存できなかった理由を残せませんでした guild=%s", guild.id)
-    await setup_sessions.delete(bot.db, session.message_id)
+    if applied or not skipped:
+        await setup_sessions.delete(bot.db, session.message_id)
+    else:
+        # 何も保存できなかったときは、直してやり直せるよう下書き（失敗した項目の値）を残す。
+        await setup_sessions.update(
+            bot.db,
+            session.message_id,
+            step="dashboard",
+            draft={key: draft[key] for key in skipped if key in draft},
+        )
     embed, view = await _dashboard_message(bot, guild)
     await interaction.edit_original_response(embed=embed, view=view)
     await interaction.followup.send(embed=partial_result_embed(applied, skipped), ephemeral=True)
@@ -1546,11 +1598,13 @@ class NumbersModal(discord.ui.Modal, title="数値詳細（暫定値の上書き
             "weights": dict(zip(_WEIGHT_KEYS, weights, strict=True)),
             "thresholds": dict(zip(_THRESHOLD_KEYS, thresholds, strict=True)),
         }
+        # 保存と集計の前に応答を確定させる（3 秒の期限切れで「保存できたのに失敗に見える」のを避ける）。
+        await interaction.response.defer()
         try:
             await update_settings(self.bot.db, interaction.guild.id, overrides=overrides)
         except ValueError:
             # 不正値（しきい値の順序など）は保存せず、既存設定を維持する。
-            await interaction.response.send_message(
+            await interaction.followup.send(
                 embed=error_embed(
                     "数値を保存できませんでした",
                     "しきい値は 削除 → 警告 → タイムアウト → 隔離 → Kick → BAN の順に、同じか大きい数値にしてください。\n"
@@ -1560,7 +1614,7 @@ class NumbersModal(discord.ui.Modal, title="数値詳細（暫定値の上書き
             )
             return
         embed, view = await _dashboard_message(self.bot, interaction.guild)
-        await interaction.response.edit_message(embed=embed, view=view)
+        await interaction.edit_original_response(embed=embed, view=view)
 
 
 # --------------------------------------------------------------------------- #
@@ -1657,7 +1711,10 @@ async def _catalog_snapshot(bot: DiscordBot, guild: discord.Guild) -> dict[str, 
     )
     if tempvoice_config is not None:
         features["tempvoice"] = {
-            "configured": bool(tempvoice_config.updated_at or tempvoice_config.hub_channel_id),
+            # 削除した設定は「意図的OFF」ではなく「未設定」として扱う（行は残るが使っていない）。
+            "configured": bool(
+                (tempvoice_config.updated_at or tempvoice_config.hub_channel_id) and not tempvoice_config.deleted_at
+            ),
             "enabled": bool(tempvoice_config.enabled),
             "hub_channel_id": tempvoice_config.hub_channel_id,
             "panel_channel_id": tempvoice_config.panel_channel_id,
@@ -1667,10 +1724,14 @@ async def _catalog_snapshot(bot: DiscordBot, guild: discord.Guild) -> dict[str, 
         starboard_service.get_config(bot.db, guild_id), label="スターボードの設定", guild_id=guild_id
     )
     if starboard_config is not None:
+        allowed = await _safe_call(
+            starboard_service.list_allowed(bot.db, guild_id), label="スターボードの転載元", guild_id=guild_id
+        )
         features["starboard"] = {
             "configured": starboard_config.updated_at is not None,
             "enabled": bool(starboard_config.enabled),
             "board_channel_id": starboard_config.board_channel_id,
+            "allowed_channels": len(allowed or []),
         }
 
     sticky_config = await _safe_call(
@@ -1752,6 +1813,18 @@ async def _build_checklist(bot: DiscordBot, guild: discord.Guild) -> setup_catal
     return setup_catalog.build_checklist(await _catalog_snapshot(bot, guild))
 
 
+FEATURE_LINE_LIMIT = 300
+"""チェックリスト 1 項目の上限（長いロール名で後ろの項目を押し出さない）。"""
+
+CHECKLIST_FIELD_LIMIT = 950
+"""1 フィールドに入れる上限（Discord の 1,024 文字より少し小さく取り、超える分は分割する）。"""
+
+
+def _clip_text(text: str, limit: int) -> str:
+    text = "" if text is None else str(text)
+    return text if len(text) <= limit else text[: limit - 1] + "…"
+
+
 def _feature_line(item: setup_catalog.FeatureItem) -> str:
     """チェックリストの 1 行（Embed のフィールドに収まる長さにまとめる）。"""
     parts = [f"{item.status_label} **{item.label}**（{item.requirement_label}）"]
@@ -1761,11 +1834,36 @@ def _feature_line(item: setup_catalog.FeatureItem) -> str:
         parts.append(f"↳ {item.reason}")
     if item.status is not setup_catalog.FeatureStatus.COMPLETE:
         parts.append(f"始め方: {item.spec.setup_hint}")
-    return "\n".join(parts)
+    return _clip_text("\n".join(parts), FEATURE_LINE_LIMIT)
+
+
+def _add_feature_fields(embed: discord.Embed, title: str, items: Iterable[setup_catalog.FeatureItem]) -> None:
+    """分類の項目を、フィールドの文字数上限を超えないよう分割して入れる。
+
+    長いロール名や理由で 1 フィールドが切り詰められ、後ろの項目（と「できなかった理由」）が
+    見えなくなるのを避ける。分割したときは見出しに `(1/2)` を付ける。
+    """
+    chunks: list[list[str]] = [[]]
+    size = 0
+    for item in items:
+        line = _feature_line(item)
+        if chunks[-1] and size + len(line) + 1 > CHECKLIST_FIELD_LIMIT:
+            chunks.append([])
+            size = 0
+        chunks[-1].append(line)
+        size += len(line) + 1
+    total = len(chunks)
+    for index, lines in enumerate(chunks, start=1):
+        name = title if total == 1 else f"{title} ({index}/{total})"
+        field(embed, name, "\n".join(lines), inline=False)
 
 
 def checklist_embed(checklist: setup_catalog.Checklist) -> discord.Embed:
-    """機能チェックリストの Embed（完了・未設定・意図的OFF・権限不足・要手動対応を分けて出す）。"""
+    """機能チェックリストの Embed（完了・未設定・意図的OFF・権限不足・要手動対応を分けて出す）。
+
+    ロックチャンネル名・ロール名（非公開の送信先を含む）が入るため、**この画面は
+    実行した人だけに見える形（ephemeral）で開く**前提で作る（共有メッセージに診断結果を出さない）。
+    """
     embed = info_embed(
         "📋 機能チェックリスト",
         "このサーバーで使える機能と、いまの状態です。**完了 / 未設定 / 意図的OFF / 権限不足 / 要手動対応** を"
@@ -1775,12 +1873,7 @@ def checklist_embed(checklist: setup_catalog.Checklist) -> discord.Embed:
     )
     field(embed, "集計", checklist.summary(), inline=False)
     for category, items in checklist.by_category().items():
-        field(
-            embed,
-            setup_catalog.CATEGORY_LABELS.get(category, category),
-            "\n".join(_feature_line(item) for item in items),
-            inline=False,
-        )
+        _add_feature_fields(embed, setup_catalog.CATEGORY_LABELS.get(category, category), items)
     if checklist.required_remaining:
         names = "・".join(f"`{item.label}`" for item in checklist.required_remaining)
         field(
@@ -1816,7 +1909,11 @@ def preflight_embed(result: setup_preflight.PreflightResult) -> discord.Embed:
 
 
 class ChecklistView(discord.ui.View):
-    """`/setup` ダッシュボードから開く機能チェックリスト（永続 View）。"""
+    """`/setup` ダッシュボードから開く機能チェックリスト（永続 View・実行者だけに見える画面）。
+
+    ロール名や非公開チャンネル名を出すため、この画面は ephemeral（実行者だけ）で開く。
+    共有メッセージ（ダッシュボード）には集計の件数だけを出す。
+    """
 
     def __init__(self, bot: DiscordBot) -> None:
         super().__init__(timeout=None)
@@ -1872,18 +1969,6 @@ class ChecklistView(discord.ui.View):
             )
             return
         await interaction.edit_original_response(embed=checklist_embed(checklist), view=ChecklistView(self.bot))
-
-    @discord.ui.button(
-        label="◀ ダッシュボードへ戻る",
-        style=discord.ButtonStyle.secondary,
-        custom_id="setup:checklist:dashboard",
-        row=1,
-    )
-    async def back(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
-        if not await ensure_setup_operator(interaction):
-            return
-        embed, view = await _dashboard_message(self.bot, interaction.guild)
-        await interaction.response.edit_message(embed=embed, view=view)
 
 
 # --------------------------------------------------------------------------- #
@@ -2004,6 +2089,8 @@ class DashboardView(discord.ui.View):
         """
         if not await ensure_setup_operator(interaction):
             return
+        # 設定の保存と集計の前に応答を確定させる（3 秒の期限切れで「押し直し」を誘発しない）。
+        await interaction.response.defer()
         settings = await get_settings(self.bot.db, interaction.guild.id)
         await update_settings(
             self.bot.db,
@@ -2011,7 +2098,7 @@ class DashboardView(discord.ui.View):
             ephemeral_public_commands=not settings.ephemeral_public_commands,
         )
         embed, view = await _dashboard_message(self.bot, interaction.guild)
-        await interaction.response.edit_message(embed=embed, view=view)
+        await interaction.edit_original_response(embed=embed, view=view)
 
     @discord.ui.button(
         label="🏆 レベル ON/OFF",
@@ -2084,10 +2171,14 @@ class DashboardView(discord.ui.View):
         row=4,
     )
     async def open_checklist(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
-        """機能ごとの状態（完了・未設定・意図的OFF・権限不足・要手動対応）とプリフライトを開く。"""
+        """機能ごとの状態（完了・未設定・意図的OFF・権限不足・要手動対応）とプリフライトを開く。
+
+        ロール名・チャンネル名（非公開の送信先を含む）を含むため、**実行した人だけに見える**
+        （ephemeral）画面で開く。ダッシュボードの共有メッセージは件数の集計だけを出す。
+        """
         if not await ensure_setup_operator(interaction):
             return
-        await interaction.response.defer()
+        await interaction.response.defer(ephemeral=True)
         try:
             checklist = await _build_checklist(self.bot, interaction.guild)
         except Exception:
@@ -2097,7 +2188,7 @@ class DashboardView(discord.ui.View):
                     "チェックリストを作れませんでした",
                     "設定の一部を読めませんでした。時間をおいて、もう一度お試しください。",
                 ),
-                view=DashboardView(self.bot),
+                view=ChecklistView(self.bot),
             )
             return
         await interaction.edit_original_response(embed=checklist_embed(checklist), view=ChecklistView(self.bot))
@@ -2320,8 +2411,10 @@ class WelcomeSetupView(discord.ui.View):
     async def back(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
         if not await ensure_setup_operator(interaction):
             return
+        # ダッシュボードの集計を読む前に応答を確定させる（3 秒の期限切れ対策）。
+        await interaction.response.defer()
         embed, view = await _dashboard_message(self.bot, interaction.guild)
-        await interaction.response.edit_message(embed=embed, view=view)
+        await interaction.edit_original_response(embed=embed, view=view)
 
     async def _on_channel(self, interaction: discord.Interaction) -> None:
         if not await ensure_setup_operator(interaction):

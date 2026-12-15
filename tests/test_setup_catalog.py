@@ -142,7 +142,8 @@ def test_missing_permission_does_not_turn_off_feature_into_permission_error():
     """意図的に OFF の機能は、ON にするまで権限を要求しない（状態は OFF のまま）。"""
     snapshot = _snapshot(
         bot_permissions=ALL_BITS & ~BITS["manage_roles"],
-        features={"levels": {"configured": True, "enabled": False, "reward_role_ids": []}},
+        features={"levels": {"configured": True, "enabled": False, "reward_role_ids": [6]}},
+        roles=[{"id": 6, "name": "報酬", "position": 4, "managed": False, "permissions": 0, "is_default": False}],
     )
     item = _status(snapshot, "levels")
     assert item.status is setup_catalog.FeatureStatus.OFF
@@ -152,12 +153,33 @@ def test_missing_permission_does_not_turn_off_feature_into_permission_error():
 def test_missing_permission_keeps_unset_optional_feature_unset():
     """未設定の任意機能は「権限不足」にしない（必須の不足と混ざって見えるため）。理由だけ添える。"""
     snapshot = _snapshot(
-        bot_permissions=ALL_BITS & ~BITS["manage_roles"],
-        features={"verify": {"configured": False, "enabled": False}},
+        bot_permissions=ALL_BITS & ~BITS["manage_channels"],
+        features={"tempvoice": {"configured": False, "enabled": False}},
     )
-    item = _status(snapshot, "verify")
+    item = _status(snapshot, "tempvoice")
     assert item.status is setup_catalog.FeatureStatus.UNSET
-    assert "ロールの管理" in item.reason
+    assert "チャンネルの管理" in item.reason
+
+
+def test_role_management_is_not_required_without_role_assignment():
+    """ウェルカムのメッセージだけ・XP の記録だけのギルドに「ロールの管理」を要求しない。"""
+    snapshot = _snapshot(
+        bot_permissions=ALL_BITS & ~BITS["manage_roles"],
+        features={
+            "welcome": {"configured": True, "enabled": True, "channel_id": 11, "auto_role_ids": []},
+            "levels": {"configured": True, "enabled": True, "reward_role_ids": []},
+        },
+        channels=[
+            {"id": LOG_CHANNEL, "name": "mod-log", "type": "text", "private": True, "bot_can_send": True},
+            {"id": 11, "name": "welcome", "type": "text", "private": False, "bot_can_send": True},
+        ],
+    )
+    checklist = setup_catalog.build_checklist(snapshot)
+    by_key = {item.key: item for item in checklist.items}
+    assert by_key["welcome"].status is setup_catalog.FeatureStatus.COMPLETE
+    assert by_key["levels"].status is setup_catalog.FeatureStatus.COMPLETE
+    assert "ロールの管理" not in by_key["welcome"].reason
+    assert "ロールの管理" not in by_key["levels"].reason
 
 
 def test_enabled_feature_with_missing_permission_is_a_permission_gap():
@@ -272,7 +294,7 @@ def test_enabled_features_are_complete():
                 "verified_role_id": 8,
             },
             "tempvoice": {"configured": True, "enabled": True, "hub_channel_id": 12},
-            "starboard": {"configured": True, "enabled": True, "board_channel_id": 13},
+            "starboard": {"configured": True, "enabled": True, "board_channel_id": 13, "allowed_channels": 1},
             "sticky": {"configured": True, "enabled": True, "count": 2},
             "backup": {"configured": True, "auto_enabled": True, "count": 3},
             "tickets": {"panels": 1},
@@ -306,7 +328,7 @@ def test_enabled_but_unfinished_features_are_manual_actions():
             "welcome": {"configured": True, "enabled": True, "channel_id": None, "auto_role_ids": []},
             "verify": {"configured": True, "enabled": True, "posted": False, "verified_role_id": 8},
             "tempvoice": {"configured": True, "enabled": True, "hub_channel_id": None},
-            "starboard": {"configured": True, "enabled": True, "board_channel_id": None},
+            "starboard": {"configured": True, "enabled": True, "board_channel_id": None, "allowed_channels": 1},
             "sticky": {"configured": True, "enabled": True, "count": 0},
         },
         roles=[{"id": 8, "name": "認証済み", "position": 2, "managed": False, "permissions": 0, "is_default": False}],
@@ -316,6 +338,50 @@ def test_enabled_but_unfinished_features_are_manual_actions():
     for key in ("welcome", "verify", "tempvoice", "starboard", "sticky"):
         assert by_key[key].status is setup_catalog.FeatureStatus.MANUAL, key
         assert by_key[key].reason
+
+
+def test_sticky_off_with_registrations_is_intentionally_off():
+    """OFF にした固定メッセージは、登録が残っていても「完了」にしない。"""
+    snapshot = _snapshot(features={"sticky": {"configured": True, "enabled": False, "count": 3}})
+    item = _status(snapshot, "sticky")
+    assert item.status is setup_catalog.FeatureStatus.OFF
+    assert "登録 3 件" in item.detail
+
+
+def test_sticky_on_without_registrations_is_a_manual_action():
+    snapshot = _snapshot(features={"sticky": {"configured": True, "enabled": True, "count": 0}})
+    assert _status(snapshot, "sticky").status is setup_catalog.FeatureStatus.MANUAL
+
+
+def test_starboard_on_without_sources_is_a_manual_action():
+    """転載元が 1 つも許可されていないと、リアクションを集めても転載されない。"""
+    snapshot = _snapshot(
+        features={"starboard": {"configured": True, "enabled": True, "board_channel_id": 13, "allowed_channels": 0}},
+        channels=[{"id": 13, "name": "starboard", "type": "text", "private": False, "bot_can_send": True}],
+    )
+    item = _status(snapshot, "starboard")
+    assert item.status is setup_catalog.FeatureStatus.MANUAL
+    assert "転載元" in item.reason
+
+
+def test_tempvoice_hub_must_still_exist_as_a_voice_channel():
+    snapshot = _snapshot(
+        features={"tempvoice": {"configured": True, "enabled": True, "hub_channel_id": 55}},
+        channels=[{"id": 55, "name": "消えたハブ", "type": "text", "private": False, "bot_can_send": True}],
+    )
+    item = _status(snapshot, "tempvoice")
+    assert item.status is setup_catalog.FeatureStatus.MANUAL
+    assert "ボイスチャンネル" in item.reason
+
+    missing = _snapshot(features={"tempvoice": {"configured": True, "enabled": True, "hub_channel_id": 56}})
+    assert _status(missing, "tempvoice").status is setup_catalog.FeatureStatus.MANUAL
+    assert "見つかりません" in _status(missing, "tempvoice").reason
+
+
+def test_tempvoice_deleted_configuration_is_unset():
+    """`/tempvoice delete` で消した設定は「意図的OFF」ではなく「未設定」。"""
+    snapshot = _snapshot(features={"tempvoice": {"configured": False, "enabled": False}})
+    assert _status(snapshot, "tempvoice").status is setup_catalog.FeatureStatus.UNSET
 
 
 def test_announcements_all_off_is_intentionally_off():

@@ -235,11 +235,34 @@ def test_recorded_assets_that_still_exist_are_ok():
 
 
 def test_deleted_recorded_asset_is_a_warning_with_reason():
-    result = setup_preflight.run(_snapshot(assets=[{"kind": "log_channel", "asset_id": 777, "name": "mod-log"}]))
+    """いまの設定が指している作成物が消えていれば、選び直しを促す。"""
+    result = setup_preflight.run(
+        _snapshot(
+            settings={"exists": True, "preset": "standard", "log_channel_id": 777},
+            assets=[{"kind": "log_channel", "asset_id": 777, "name": "mod-log"}],
+            channels=[],
+        )
+    )
     check = _check(result, "assets")
+    # 作成物の消失は「注意」（設定の選び直しで直せる）。ログチャンネル自体の検査は別項目で出る。
     assert check.status == setup_preflight.WARN
     assert "削除されています" in check.detail
-    assert result.ok  # 注意だけなら「要対応」ではない
+
+
+def test_replaced_recorded_asset_is_only_history():
+    """置き換え済みの作成物（設定は別のチャンネルを指す）は、直すよう促さない。"""
+    result = setup_preflight.run(
+        _snapshot(
+            settings={"exists": True, "preset": "standard", "log_channel_id": LOG_CHANNEL},
+            assets=[
+                {"kind": "log_channel", "asset_id": 777, "name": "mod-log"},
+                {"kind": "quarantine_role", "asset_id": 888, "name": "隔離"},
+            ],
+        )
+    )
+    check = _check(result, "assets")
+    assert check.status == setup_preflight.OK
+    assert "削除されています" not in check.detail
 
 
 def test_no_assets_is_ok():

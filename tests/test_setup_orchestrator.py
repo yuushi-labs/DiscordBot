@@ -176,6 +176,30 @@ def test_changed_item_keys_compares_role_lists_not_order_only():
 # --------------------------------------------------------------------------- #
 # 理由残留（ギルドに残してチェックリストに出す）
 # --------------------------------------------------------------------------- #
+def test_value_saved_detects_a_write_the_service_skipped():
+    """同時更新で書き込みを見送られた場合を「保存した」と数えない。"""
+    assert setup_cog._value_saved(GuildSettings(guild_id=GUILD, log_channel_id=None), "log_channel_id", 10) is False
+    assert setup_cog._value_saved(GuildSettings(guild_id=GUILD, log_channel_id=10), "log_channel_id", 10) is True
+    assert (
+        setup_cog._value_saved(GuildSettings(guild_id=GUILD, admin_role_ids=[3, 2]), "admin_role_ids", [2, 3]) is True
+    )
+    assert setup_cog._value_saved(GuildSettings(guild_id=GUILD, dry_run=True), "dry_run", False) is False
+
+
+async def test_saved_log_channel_is_reported_as_applied(bot, db: Database, monkeypatch):
+    await guild_settings.update_settings(db, GUILD, preset="standard")
+    guild = _guild()
+    guild.get_channel = lambda channel_id: SimpleNamespace(id=channel_id, mention=f"<#{channel_id}>")
+    # 非公開判定は別のテストで確認済みのため、ここでは保存と報告だけを見る。
+    monkeypatch.setattr(setup_cog, "private_log_channel_problem", lambda *args, **kwargs: None)
+
+    applied, skipped = await setup_cog._save_draft_partially(bot, guild, {"log_channel_id": 10}, actor=_member())
+
+    assert skipped == {}
+    assert applied == ["log_channel_id"]
+    assert (await guild_settings.get_settings(db, GUILD)).log_channel_id == 10
+
+
 async def test_blocked_reasons_are_replaced_each_save(db: Database):
     await setup_state.set_blocked(db, GUILD, {"log_channel_id": "公開のため使えません。"})
     assert await setup_state.list_blocked(db, GUILD) == {"log_channel_id": "公開のため使えません。"}
@@ -263,15 +287,39 @@ def _checklist():
 def test_checklist_embed_shows_counts_and_every_item():
     checklist = _checklist()
     embed = setup_cog.checklist_embed(checklist)
-    names = {field.name for field in embed.fields}
+    names = [field.name for field in embed.fields]
     assert "集計" in names
     for category in checklist.by_category():
-        assert setup_catalog.CATEGORY_LABELS[category] in names
+        label = setup_catalog.CATEGORY_LABELS[category]
+        # 長い分類は `(1/2)` のように分割される（どの項目も切り捨てない）。
+        assert any(name == label or name.startswith(f"{label} (") for name in names), label
     body = "\n".join(field.value for field in embed.fields)
     assert "意図的OFF" in body
     assert "未設定" in body
     assert all(item.label in body for item in checklist.items)
     assert "既定 OFF" in (embed.description or "")
+
+
+def test_category_field_is_split_before_discords_limit():
+    """1 項目が長くても、フィールドの上限で後ろの項目が消えないよう分割する。"""
+    spec = setup_catalog.CATALOG[0]
+    items = [
+        setup_catalog.FeatureItem(
+            spec=spec,
+            status=setup_catalog.FeatureStatus.UNSET,
+            detail="あ" * 250,
+            reason="い" * 200,
+        )
+        for _ in range(6)
+    ]
+    embed = discord.Embed()
+    setup_cog._add_feature_fields(embed, "テスト", items)
+
+    assert len(embed.fields) >= 2
+    assert embed.fields[0].name.startswith("テスト (1/")
+    assert all(len(field.value) <= 1024 for field in embed.fields)
+    # 行は上限で切るが、分割しても 6 項目すべてが載る。
+    assert sum(field.value.count("⬜ 未設定") for field in embed.fields) == 6
 
 
 def test_checklist_embed_guides_required_items_that_are_missing():

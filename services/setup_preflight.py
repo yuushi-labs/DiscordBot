@@ -346,11 +346,21 @@ def _check_role_hierarchy(snapshot: Mapping[str, Any]) -> tuple[Check, dict[int,
 
 
 def _check_assets(snapshot: Mapping[str, Any]) -> tuple[Check, list[str]]:
+    """`/setup` が作成したロール・チャンネルが残っているかを確認する。
+
+    **いまの設定が指しているもの**だけを問題にする。過去に作って置き換えたもの
+    （設定は別のロール・チャンネルを指している）は履歴なので、直すよう促さない。
+    """
     assets = snapshot.get("assets")
     if not isinstance(assets, Iterable) or isinstance(assets, Mapping):
         return Check("assets", "作成したロール・チャンネル", OK, "記録はありません。"), []
+    settings = _settings(snapshot)
     channels = _by_id(snapshot.get("channels"))
     roles = _by_id(snapshot.get("roles"))
+    active = {
+        "log_channel": _int(settings.get("log_channel_id")),
+        "quarantine_role": _int(settings.get("quarantine_role_id")),
+    }
     missing: list[str] = []
     known = 0
     for asset in assets:
@@ -361,10 +371,12 @@ def _check_assets(snapshot: Mapping[str, Any]) -> tuple[Check, list[str]]:
             continue
         known += 1
         kind = str(asset.get("kind") or "")
+        if kind not in active or active[kind] != asset_id:
+            # 設定から外された（置き換えられた）作成物は履歴として扱う。
+            continue
         name = str(asset.get("name") or asset_id)
-        if kind == "log_channel":
-            if asset_id not in channels:
-                missing.append(f"`#{name}`（チャンネル ID `{asset_id}`）")
+        if kind == "log_channel" and asset_id not in channels:
+            missing.append(f"`#{name}`（チャンネル ID `{asset_id}`）")
         elif kind == "quarantine_role" and asset_id not in roles:
             missing.append(f"`{name}`（ロール ID `{asset_id}`）")
     if not known:
@@ -376,7 +388,7 @@ def _check_assets(snapshot: Mapping[str, Any]) -> tuple[Check, list[str]]:
                 "assets",
                 "作成したロール・チャンネル",
                 WARN,
-                f"`/setup` で作成した {shown} が削除されています。設定を選び直してください。",
+                f"`/setup` で作成した {shown} が削除されています（いまの設定が指しています）。設定を選び直してください。",
             ),
             [f"{shown} が削除されています。"],
         )

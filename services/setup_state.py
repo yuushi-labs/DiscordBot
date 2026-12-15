@@ -74,6 +74,21 @@ def _clean_id(value: object) -> int:
     return number
 
 
+def _clean_reasons(reasons: Mapping[str, str]) -> dict[str, str]:
+    """理由の辞書を正規化する（空・長すぎる値・項目数の上限）。"""
+    cleaned: dict[str, str] = {}
+    if not isinstance(reasons, Mapping):
+        return cleaned
+    for key, reason in reasons.items():
+        text = _clip(str(reason or ""), MAX_REASON_LENGTH)
+        if not text:
+            continue
+        cleaned[_clip(str(key), 60)] = text
+        if len(cleaned) >= MAX_BLOCKED_ITEMS:
+            break
+    return cleaned
+
+
 async def record_asset(
     db: Database,
     guild_id: int,
@@ -149,17 +164,10 @@ async def set_blocked(db: Database, guild_id: int, reasons: Mapping[str, str]) -
     """保存できなかった項目と理由を置き換える（空ならすべて消す）。
 
     理由が無くなった項目を残さないよう、**毎回すべて置き換える**（古い理由で
-    「要手動対応」が出続けないようにする）。
+    「要手動対応」が出続けないようにする）。一部の項目だけを保存したときは、
+    `merge_blocked()` を使う（他の項目の理由を消さない）。
     """
-    cleaned: dict[str, str] = {}
-    if isinstance(reasons, Mapping):
-        for key, reason in reasons.items():
-            text = _clip(str(reason or ""), MAX_REASON_LENGTH)
-            if not text:
-                continue
-            cleaned[_clip(str(key), 60)] = text
-            if len(cleaned) >= MAX_BLOCKED_ITEMS:
-                break
+    cleaned = _clean_reasons(reasons)
     async with db.transaction() as conn:
         await conn.execute("DELETE FROM setup_blocked WHERE guild_id = ?", (int(guild_id),))
         if not cleaned:
@@ -169,6 +177,46 @@ async def set_blocked(db: Database, guild_id: int, reasons: Mapping[str, str]) -
             "INSERT INTO setup_blocked (guild_id, item_key, reason, updated_at) VALUES (?, ?, ?, ?)",
             [(int(guild_id), key, reason, now) for key, reason in sorted(cleaned.items())],
         )
+
+
+async def merge_blocked(
+    db: Database,
+    guild_id: int,
+    *,
+    attempted: Iterable[str],
+    reasons: Mapping[str, str],
+) -> dict[str, str]:
+    """**今回の保存で扱った項目だけ**を置き換え、他の項目の理由は残す。
+
+    `attempted` は今回の保存で適用を試した項目（保存できた項目とできなかった項目）。
+    試していない項目の理由（前回保存できなかったまま、今回は触っていないもの）を
+    消さないようにするため、読み直してからまとめて書き直す。
+    """
+    cleaned = _clean_reasons(reasons)
+    keys = {_clip(str(key), 60) for key in attempted}
+    async with db.transaction() as conn:
+        cursor = await conn.execute(
+            "SELECT item_key, reason FROM setup_blocked WHERE guild_id = ?",
+            (int(guild_id),),
+        )
+        rows = await cursor.fetchall()
+        await cursor.close()
+        merged = {
+            str(row["item_key"]): str(row["reason"] or "")
+            for row in rows
+            if str(row["item_key"]) not in keys and str(row["reason"] or "")
+        }
+        merged.update(cleaned)
+        merged = dict(sorted(merged.items())[:MAX_BLOCKED_ITEMS])
+        await conn.execute("DELETE FROM setup_blocked WHERE guild_id = ?", (int(guild_id),))
+        if not merged:
+            return {}
+        now = _now()
+        await conn.executemany(
+            "INSERT INTO setup_blocked (guild_id, item_key, reason, updated_at) VALUES (?, ?, ?, ?)",
+            [(int(guild_id), key, reason, now) for key, reason in merged.items()],
+        )
+    return merged
 
 
 async def list_blocked(db: Database, guild_id: int) -> dict[str, str]:
