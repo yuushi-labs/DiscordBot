@@ -39,7 +39,7 @@ jobs:
       - name: テスト（pytest）
         run: python -m pytest -q -n auto --cov --cov-report=term-missing --cov-report=xml:coverage.xml --cov-fail-under=60
       - name: カバレッジをジョブのサマリへ
-        if: matrix.python-version == '3.12'
+        if: ${{ !cancelled() && matrix.python-version == '3.12' }}
         run: |
           {
             echo '### カバレッジ（`--cov`）'
@@ -49,7 +49,7 @@ jobs:
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
       - name: カバレッジレポートを保存
-        if: matrix.python-version == '3.12'
+        if: ${{ !cancelled() && matrix.python-version == '3.12' }}
         uses: actions/upload-artifact@v4
         with:
           name: coverage-xml
