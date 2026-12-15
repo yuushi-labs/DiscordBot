@@ -173,7 +173,7 @@ async def due(db: Database, *, now: datetime | None = None, limit: int = 20) -> 
                 """,
                 (MAX_SEND_RETRIES, moment.isoformat(), last_id),
             )
-            rows = await cursor.fetchall()
+            rows = list(await cursor.fetchall())
             await cursor.close()
             if not rows:
                 break
