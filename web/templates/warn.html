@@ -43,35 +43,36 @@
     <span class="badge">{{ rule.action_label }}</span>
   </div>
   <p class="muted">発動 {{ rule.fire_count }} 回{% if rule.last_fired_at %} / 最終 {{ rule.last_fired_at }}{% endif %}</p>
-  {% if not rule.allowed %}<p class="alert alert-warn">このルールの処置（{{ rule.action_label }}）を変更するには <b>「{{ rule.permission_label }}」</b>（<code>{{ rule.permission }}</code>）の権限が必要なため、この画面からは変更・ON/OFF・削除できません（自動処置は Bot の権限で実行されます）。</p>{% endif %}
+  {% if not rule.allowed %}<p class="alert alert-warn">このルールの現在の処置（{{ rule.action_label }}）を実行するには <b>「{{ rule.permission_label }}」</b>（<code>{{ rule.permission }}</code>）の権限が必要です。権限のある処置に変更して保存すれば、そのあと ON/OFF・削除もできます（このままでは保存・ON/OFF・削除はできません。自動処置は Bot の権限で実行されます）。</p>{% endif %}
   <form method="post" action="/guilds/{{ guild.id }}/warn/{{ rule.id }}" class="stack" data-confirm="この内容で警告ルールを保存しますか？" data-dirty-form data-warn-action-form data-warn-verb="保存">
     <input type="hidden" name="csrf" value="{{ csrf }}" />
     <input type="hidden" name="revision" value="{{ rule.revision }}" />
     <div class="form-grid">
       <label class="field">
         <span>しきい値（警告回数）</span>
-        <input type="number" name="threshold" min="{{ min_threshold }}" max="{{ max_threshold }}" value="{{ rule.threshold }}" required {% if not rule.allowed %}disabled{% endif %} />
+        <input type="number" name="threshold" min="{{ min_threshold }}" max="{{ max_threshold }}" value="{{ rule.threshold }}" required {% if not can_edit_rules %}disabled{% endif %} />
       </label>
       <label class="field">
         <span>対象期間（0 = 全期間）</span>
-        <input type="number" name="window_days" min="0" max="{{ max_window_days }}" value="{{ rule.window_days }}" required {% if not rule.allowed %}disabled{% endif %} />
+        <input type="number" name="window_days" min="0" max="{{ max_window_days }}" value="{{ rule.window_days }}" required {% if not can_edit_rules %}disabled{% endif %} />
         <span class="hint">直近 N 日以内の警告だけを数えます（{{ rule.window_label }}）。</span>
       </label>
       <label class="field">
         <span>処置</span>
-        <select name="action" data-warn-action {% if not rule.allowed %}disabled{% endif %}>
+        <select name="action" data-warn-action {% if not can_edit_rules %}disabled{% endif %}>
           {% for action in actions %}
           {% set action_permission = action_permissions[action.value] %}
           <option value="{{ action.value }}" data-allowed="{{ '1' if action_permission.allowed else '0' }}" {% if not action_permission.allowed %}disabled title="「{{ action_permission.label }}」の権限が必要です"{% endif %} {{ 'selected' if rule.action == action.value }}>{{ action.label }}{% if not action_permission.allowed %}（権限なし）{% endif %}</option>
           {% endfor %}
         </select>
         {% if some_actions_missing %}<span class="hint">権限がない処置は「（権限なし）」と表示され、選べません。</span>{% endif %}
+        {% if can_edit_rules and not rule.allowed %}<span class="hint">今の処置（{{ rule.action_label }}）は権限がないため、このままでは保存できません。権限のある処置を選んでください。</span>{% endif %}
       </label>
       <label class="field">
         <span>タイムアウトの長さ（タイムアウトのときだけ）</span>
         <span class="inline-fields">
-          <input type="number" name="duration_value" min="1" value="{{ rule.duration_value }}" {% if not rule.allowed %}disabled{% endif %} />
-          <select name="duration_unit" {% if not rule.allowed %}disabled{% endif %}>
+          <input type="number" name="duration_value" min="1" value="{{ rule.duration_value }}" {% if not can_edit_rules %}disabled{% endif %} />
+          <select name="duration_unit" {% if not can_edit_rules %}disabled{% endif %}>
             {% for unit, label in duration_units.items() %}
             <option value="{{ unit }}" {{ 'selected' if rule.duration_unit == unit }}>{{ label }}</option>
             {% endfor %}
@@ -81,11 +82,11 @@
       </label>
       <label class="field">
         <span>自動処置の理由（省略すると「警告の累積（N 回）」）</span>
-        <input type="text" name="reason" maxlength="200" value="{{ rule.reason }}" {% if not rule.allowed %}disabled{% endif %} />
+        <input type="text" name="reason" maxlength="200" value="{{ rule.reason }}" {% if not can_edit_rules %}disabled{% endif %} />
       </label>
     </div>
     <div class="actions">
-      <button type="submit" data-warn-submit {% if not rule.allowed %}disabled{% endif %}>保存する</button>
+      <button type="submit" data-warn-submit {% if not can_edit_rules or not rule.allowed %}disabled{% endif %}>保存する</button>
     </div>
   </form>
   <div class="actions">
@@ -125,7 +126,7 @@
       </label>
       <label class="field">
         <span>処置</span>
-        <select name="action" data-warn-action>
+        <select name="action" data-warn-action {% if not add_allowed %}disabled title="この処置に必要な権限がないため、選べません。"{% endif %}>
           {% for action in actions %}
           {% set action_permission = action_permissions[action.value] %}
           <option value="{{ action.value }}" data-allowed="{{ '1' if action_permission.allowed else '0' }}" data-permission="{{ action_permission.permission }}" title="{{ '' if action_permission.allowed else '「' ~ action_permission.label ~ '」の権限が必要です' }}" {% if not action_permission.allowed %}data-permission-missing="1" disabled{% endif %} {% if action.value == add_action %}selected{% endif %}>{{ action.label }}{% if not action_permission.allowed %}（権限なし）{% endif %}</option>
@@ -199,6 +200,9 @@
     // 処置を選ぶフォーム（追加・1 件ごとの編集）では、選んだ処置に必要な権限がないときは
     // 送信ボタンを押せないようにする（サーバー側でも同じ権限を確かめる。ここは押したあとに
     // 拒否されるのを避けるための表示）。初期表示の `disabled` はサーバー側で正しく出している。
+    // 編集フォームは今の処置が未許可でも入力欄とセレクトを有効にして、権限のある処置へ
+    // 変更（ダウングレード等）できるようにする。未許可の処置は `<option>` で無効にしているため、
+    // 初期状態（今の処置＝未許可）ではセレクトが有効でも送信ボタンは無効になる。
     document.querySelectorAll("form[data-warn-action-form]").forEach(function (form) {
       var select = form.querySelector("select[data-warn-action]");
       var button = form.querySelector("button[data-warn-submit]");

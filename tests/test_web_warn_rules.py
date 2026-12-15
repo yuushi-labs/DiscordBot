@@ -77,11 +77,11 @@ async def _rules(path: Path, *, guild_id: int = GUILD):
         await database.close()
 
 
-async def _audit_actions(path: Path) -> list[str]:
+async def _audit_actions(path: Path, *, guild_id: int = GUILD) -> list[str]:
     database = Database(path)
     await database.connect()
     try:
-        rows = await dashboard_service.list_logs(database, GUILD, limit=20)
+        rows = await dashboard_service.list_logs(database, guild_id, limit=20)
         return [row.action for row in rows]
     finally:
         await database.close()
@@ -280,11 +280,14 @@ def test_rule_buttons_are_disabled_when_the_action_permission_is_missing(seeded,
         assert disabled_fields >= RULE_FIELDS, (rule.action, disabled_fields)
         # 編集フォームの処置の選択肢も、選ぶと拒否される処置を選べないようにする。
         assert all(option["allowed"] == "0" and option["disabled"] for option in _action_options(forms_of_rule["save"]))
-    # 追加フォームも、どの処置も権限が無いので押せない（選択肢も無効）。
+    # 追加フォームも、どの処置も権限が無いので押せない（セレクト本体も選択肢も無効）。
     add = forms[f"/guilds/{MANAGE_GUILD_ONLY}/warn"]
     options = _action_options(add)
     assert [option["value"] for option in options] == ["timeout", "kick", "ban"]
     assert all(option["allowed"] == "0" and option["disabled"] for option in options)
+    assert {field["name"]: field["disabled"] for field in add["fields"]}["action"] is True, (
+        "全処置の権限が無いときは、追加フォームの処置のセレクト本体も無効"
+    )
     assert add["buttons"][0]["disabled"] is True
     for label in ("メンバーをタイムアウト", "メンバーをキック", "メンバーをBAN"):
         assert label in page.text, label
@@ -312,12 +315,17 @@ def test_rule_buttons_are_enabled_for_an_administrator(seeded, snapshot):  # noq
     options = _action_options(add)
     assert all(option["allowed"] == "1" and option["disabled"] is False for option in options)
     assert options[0]["selected"] is True, "追加の初期選択はタイムアウト（最初の処置）"
+    assert {field["name"]: field["disabled"] for field in add["fields"]}["action"] is False
     assert add["buttons"][0]["disabled"] is False
     assert all("権限なし" not in option["text"] for option in options)
 
 
 def test_rule_buttons_follow_the_permission_of_each_action(seeded, snapshot):  # noqa: F811
-    """処置ごとの権限で切り替わる（「サーバー管理」＋タイムアウトだけなら、キック・BAN のルールだけ無効）。"""
+    """処置ごとの権限で切り替わる（「サーバー管理」＋タイムアウトだけなら、キック・BAN のルールの保存・ON/OFF・削除だけ無効）。
+
+    入力欄と処置のセレクトは、今の処置が未許可でも権限のある処置へ変更できるよう有効のまま
+    （BAN・キックの権限を失った管理者が、既存のルールをタイムアウトへ下げられなくなる行き止まりを作らない）。
+    """
     rules = _seed_every_action(seeded, MODERATOR_GUILD)
     with TestClient(create_app(settings=web_settings(seeded.parent), oauth_client=ModeratorOAuth())) as client:
         login(client)
@@ -327,11 +335,15 @@ def test_rule_buttons_follow_the_permission_of_each_action(seeded, snapshot):  #
     allowed = {"timeout": True, "kick": False, "ban": False}
     for rule in rules:
         forms_of_rule = _rule_forms(forms, MODERATOR_GUILD, rule.id)
-        for name, form in forms_of_rule.items():
-            assert form["buttons"][0]["disabled"] is (not allowed[rule.action]), (rule.action, name)
+        # 入力欄とセレクト自体は有効（未許可の処置は `<option>` 側で無効）。
         fields = {field["name"]: field["disabled"] for field in forms_of_rule["save"]["fields"]}
-        assert {name for name in RULE_FIELDS if fields[name]} == (set() if allowed[rule.action] else RULE_FIELDS)
-        # 権限のある処置の行では許可された処置だけを選べ、権限の無い行では何も選べない。
+        assert {name for name in RULE_FIELDS if fields[name]} == set(), (rule.action, fields)
+        # 保存ボタンの初期状態は「今の処置」の権限で決まる（未許可のままでは押せない）。
+        assert forms_of_rule["save"]["buttons"][0]["disabled"] is (not allowed[rule.action]), rule.action
+        # ON/OFF・削除は今の処置に権限があるときだけ有効（許可された処置へ保存し直せば有効になる）。
+        assert forms_of_rule["toggle"]["buttons"][0]["disabled"] is (not allowed[rule.action]), rule.action
+        assert forms_of_rule["delete"]["buttons"][0]["disabled"] is (not allowed[rule.action]), rule.action
+        # 権限のある処置だけを選べ、今の処置は（未許可でも）選択状態として残る。
         options = _action_options(forms_of_rule["save"])
         assert {option["value"]: option["disabled"] for option in options} == {
             "timeout": False,
@@ -343,10 +355,116 @@ def test_rule_buttons_follow_the_permission_of_each_action(seeded, snapshot):  #
     options = _action_options(add)
     assert {option["value"]: option["allowed"] for option in options} == {"timeout": "1", "kick": "0", "ban": "0"}
     assert options[0]["selected"] is True, "作れる処置（タイムアウト）が最初から選ばれている"
+    assert {field["name"]: field["disabled"] for field in add["fields"]}["action"] is False, (
+        "1 つでも扱える処置があれば、追加フォームのセレクトは操作できる"
+    )
     assert add["buttons"][0]["disabled"] is False
     # 押せないルールには、必要な権限を注記する（押せるタイムアウトのルールには出さない）。
     assert "「メンバーをキック」" in page.text and "「メンバーをBAN」" in page.text
     assert "「メンバーをタイムアウト」の権限" not in page.text
+
+
+def test_a_rule_without_the_action_permission_can_be_changed_to_an_allowed_action(seeded, snapshot):  # noqa: F811
+    """処置の権限を失った既存ルールを、権限のある処置へ変更（ダウングレード）できる。
+
+    `manage_guild`＋`moderate_members` の管理者は、既存の BAN / キックのルールをタイムアウトへ変更できる
+    （サーバー側の POST は**変更後の**処置の権限を見るため、今の処置に権限が無くても通る）。画面が
+    「今の処置に権限が無い」だけでフォーム全体を無効にすると、この変更ができず行き止まりになる。
+    """
+    rules = _seed_every_action(seeded, MODERATOR_GUILD)
+    ban_rule = next(rule for rule in rules if rule.action == "ban")
+    with TestClient(create_app(settings=web_settings(seeded.parent), oauth_client=ModeratorOAuth())) as client:
+        me = login(client)
+        page = client.get(f"/guilds/{MODERATOR_GUILD}/warn")
+        assert page.status_code == 200, page.text
+        forms_of_rule = _rule_forms(_forms(page.text), MODERATOR_GUILD, ban_rule.id)
+        save = forms_of_rule["save"]
+        # (1) 初期描画: 入力欄とセレクトは有効、未許可の `<option>`（キック・BAN）だけ無効。
+        assert {field["name"]: field["disabled"] for field in save["fields"]}["action"] is False
+        assert {name for name in RULE_FIELDS if {f["name"]: f["disabled"] for f in save["fields"]}[name]} == set()
+        options = _action_options(save)
+        assert {option["value"]: option["disabled"] for option in options} == {
+            "timeout": False,
+            "kick": True,
+            "ban": True,
+        }
+        assert [option["value"] for option in options if option["selected"]] == ["ban"]
+        # 保存（今の処置＝BAN のまま）・ON/OFF・削除は押せない。
+        assert save["buttons"][0]["disabled"] is True
+        assert forms_of_rule["toggle"]["buttons"][0]["disabled"] is True
+        assert forms_of_rule["delete"]["buttons"][0]["disabled"] is True
+        # (2) 未変更のまま BAN で保存すると拒否される（サーバー側の認可はそのまま）。
+        unchanged = client.post(
+            f"/guilds/{MODERATOR_GUILD}/warn/{ban_rule.id}",
+            data={
+                "csrf": me["csrf"],
+                "revision": str(ban_rule.revision),
+                "threshold": str(ban_rule.threshold),
+                "window_days": str(ban_rule.window_days),
+                "action": "ban",
+                "duration_value": "10",
+                "duration_unit": "minutes",
+            },
+            follow_redirects=False,
+        )
+        assert "「メンバーをBAN」の権限がない" in _error(unchanged)
+        # 未許可の `<option>` が選択されたまま送信すると、ブラウザは `action` を送らない（マークアップでも
+        # それで拒否されることを確かめる）。
+        missing_action = client.post(
+            f"/guilds/{MODERATOR_GUILD}/warn/{ban_rule.id}",
+            data={
+                "csrf": me["csrf"],
+                "revision": str(ban_rule.revision),
+                "threshold": str(ban_rule.threshold),
+                "window_days": str(ban_rule.window_days),
+                "duration_value": "10",
+                "duration_unit": "minutes",
+            },
+            follow_redirects=False,
+        )
+        assert "処置" in _error(missing_action)
+        stored = _run(_rules(seeded, guild_id=MODERATOR_GUILD))
+        assert [(rule.action, rule.threshold, rule.revision) for rule in stored if rule.id == ban_rule.id] == [
+            ("ban", ban_rule.threshold, ban_rule.revision)
+        ], "拒否された保存でルールは変わらない"
+        # (3) タイムアウトへ変更して保存すると成功し、再描画後は ON/OFF・削除も押せる。
+        changed = client.post(
+            f"/guilds/{MODERATOR_GUILD}/warn/{ban_rule.id}",
+            data={
+                "csrf": me["csrf"],
+                "revision": str(ban_rule.revision),
+                "threshold": str(ban_rule.threshold),
+                "window_days": str(ban_rule.window_days),
+                "action": "timeout",
+                "duration_value": "60",
+                "duration_unit": "minutes",
+                "reason": "段階を下げる",
+            },
+            follow_redirects=False,
+        )
+        assert "saved=1" in changed.headers["location"], _error(changed)
+        page = client.get(f"/guilds/{MODERATOR_GUILD}/warn")
+        assert page.status_code == 200, page.text
+        after = _rule_forms(_forms(page.text), MODERATOR_GUILD, ban_rule.id)
+        assert after["save"]["buttons"][0]["disabled"] is False
+        assert after["toggle"]["buttons"][0]["disabled"] is False
+        assert after["delete"]["buttons"][0]["disabled"] is False
+        assert {
+            name for name in RULE_FIELDS if {f["name"]: f["disabled"] for f in after["save"]["fields"]}[name]
+        } == set()
+        after_options = _action_options(after["save"])
+        assert [option["value"] for option in after_options if option["selected"]] == ["timeout"]
+        assert {option["value"]: option["disabled"] for option in after_options} == {
+            "timeout": False,
+            "kick": True,
+            "ban": True,
+        }
+    stored = {rule.id: rule for rule in _run(_rules(seeded, guild_id=MODERATOR_GUILD))}
+    assert stored[ban_rule.id].action == "timeout"
+    assert stored[ban_rule.id].duration_seconds == 3600
+    assert stored[ban_rule.id].reason == "段階を下げる"
+    assert stored[ban_rule.id].revision == ban_rule.revision + 1
+    assert "warn_rule.update" in _run(_audit_actions(seeded, guild_id=MODERATOR_GUILD))
 
 
 # --------------------------------------------------------------------------- #

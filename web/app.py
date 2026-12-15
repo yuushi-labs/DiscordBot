@@ -4745,8 +4745,12 @@ def create_app(
         rules = await warn_service.list_rules(database, guild_id)
         firings = await warn_service.recent_firings(database, guild_id, limit=10)
         can_manage = can_manage_server(guild, session)
-        # 処置ごとの権限。押すとサーバーに拒否されるボタン・入力欄は `disabled` にする（表示と認可を揃える）。
+        # 処置ごとの権限。押すとサーバーに拒否されるボタンは `disabled` にする（表示と認可を揃える）。
         action_permissions = warn_action_permissions(guild, session, can_manage=can_manage)
+        # 1 つでも扱える処置があれば、編集フォームの入力欄と処置のセレクトは有効にする。今の処置が未許可でも
+        # 「権限のある処置へ変更（例: BAN → タイムアウト）」はサーバー側で許されるため、選べないと行き止まりになる。
+        # どの処置も扱えない（`manage_guild` だけ等）ときは、選び直しても全て拒否されるので編集不可のままにする。
+        can_edit_rules = any(entry["allowed"] for entry in action_permissions.values())
         # 追加フォームの初期選択は、その処置を作れるもののうち最初の処置（すべて不可なら先頭のまま）。
         add_action = next(
             (action for action in warn_service.ACTIONS if action_permissions[action]["allowed"]),
@@ -4763,6 +4767,8 @@ def create_app(
                 "permission": "",
                 "label": warn_service.ACTION_LABELS.get(rule.action, rule.action),
             }
+            # `allowed` は「**今の**処置の権限があるか」。ON/OFF・削除と、編集フォームの保存ボタンの初期状態
+            # （未許可の処置のままでは保存できない）に使う。入力欄・セレクト自体は `can_edit_rules` で出す。
             return {
                 "id": rule.id,
                 "threshold": rule.threshold,
@@ -4793,6 +4799,7 @@ def create_app(
             guild=guild,
             active="warn",
             can_manage=can_manage,
+            can_edit_rules=can_edit_rules,
             action_permissions=action_permissions,
             add_action=add_action,
             add_allowed=action_permissions[add_action]["allowed"],

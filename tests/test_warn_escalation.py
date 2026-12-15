@@ -596,6 +596,76 @@ async def test_warn_kicks_and_bans_with_the_rule_action(bot, db: Database) -> No
     assert guild.ban.await_args.args[0] is ban_target
 
 
+@pytest.mark.parametrize(
+    "error",
+    [
+        TimeoutError("DM の応答がありません"),
+        ConnectionResetError("接続を切断されました"),
+        OSError("通信できません"),
+    ],
+)
+async def test_a_failed_warning_dm_does_not_stop_the_warning_and_the_escalation(
+    bot, db: Database, error: Exception
+) -> None:
+    """初回の警告 DM の通信失敗（タイムアウト・切断）でも、警告の記録と自動処置を止めない。
+
+    前までは `discord.HTTPException` しか捕まえていなかったため、`TimeoutError` などが
+    警告の保存後に起きると、自動処置・成功応答・監査ログまで到達しなかった。
+    """
+    cog = bot.get_cog("Admin")
+    await guild_settings.update_settings(db, GUILD, dry_run=False)
+    guild = _guild()
+    member = _member()
+    _attach(guild, member)
+    actor = _member(member_id=9, position=40, permissions=discord.Permissions(manage_guild=True))
+    await warn_escalation.create_rule(
+        db, guild_id=GUILD, threshold=1, action="timeout", duration_seconds=600, enabled=True
+    )
+    member.send = AsyncMock(side_effect=error)
+
+    ctx = _ctx(bot, guild, actor)
+    await cog.warn.callback(cog, ctx, member, "荒らし")
+
+    assert member.timeout.await_count == 1, "初回 DM の失敗で自動処置を飛ばさない"
+    embed = ctx.send.await_args.kwargs["embed"]
+    assert "警告を記録しました" in embed.title
+    assert "本人への DM: 送信できませんでした" in embed.description
+    assert "自動処置を実行しました" in embed.description
+    records = await moderation.history_for_user(db, GUILD, USER)
+    assert [record.action for record in records] == ["timeout", "warn"], "警告と処置の両方が履歴に残る"
+    firings = await warn_escalation.recent_firings(db, GUILD)
+    assert [firing.status for firing in firings] == [warn_escalation.STATUS_APPLIED]
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        TimeoutError("予告 DM の応答がありません"),
+        ConnectionResetError("接続を切断されました"),
+        OSError("通信できません"),
+    ],
+)
+async def test_a_failed_pre_notice_dm_still_applies_the_kick_or_ban(bot, db: Database, error: Exception) -> None:
+    """キック・BAN の予告 DM の通信失敗でも、処置は 1 回だけ実行して `applied` にする。"""
+    cog = bot.get_cog("Admin")
+    await guild_settings.update_settings(db, GUILD, dry_run=False)
+    guild = _guild()
+    member = _member()
+    _attach(guild, member)
+    actor = _member(member_id=9, position=40, permissions=discord.Permissions(manage_guild=True))
+    await warn_escalation.create_rule(db, guild_id=GUILD, threshold=1, action="kick", enabled=True)
+    member.send = AsyncMock(side_effect=error)
+
+    ctx = _ctx(bot, guild, actor)
+    await cog.warn.callback(cog, ctx, member, "スパム")
+
+    assert member.kick.await_count == 1, "予告 DM の失敗で処置を飛ばさない"
+    assert ctx.send.await_args.kwargs["embed"].description.count("自動処置を実行しました") == 1
+    assert "予告 DM を送れませんでした" in ctx.send.await_args.kwargs["embed"].description
+    firings = await warn_escalation.recent_firings(db, GUILD)
+    assert [firing.status for firing in firings] == [warn_escalation.STATUS_APPLIED]
+
+
 async def test_escalation_never_touches_the_owner_or_staff(bot, db: Database) -> None:
     cog = bot.get_cog("Admin")
     await guild_settings.update_settings(db, GUILD, dry_run=False)

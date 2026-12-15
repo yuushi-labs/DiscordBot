@@ -933,16 +933,19 @@ class Admin(commands.Cog):
             # キック・BAN はサーバーから外れると DM を送れなくなるため、処置の**前**に知らせる。
             # タイムアウトは（すでに長いタイムアウト中なら処置しないので）成功したあとに知らせる。
             pre_notice = rule.action in (moderation.ACTION_KICK, moderation.ACTION_BAN)
+            # 予告 DM は best-effort。送れなくても処置は続け、送れなかったことを応答に添える。
+            notice_note = ""
             if pre_notice:
-                await self._notify_escalation_target(
+                if not await self._notify_escalation_target(
                     guild, target, rule=rule, escalation=escalation, reason_text=reason_text, upcoming=True
-                )
+                ):
+                    notice_note = "（本人への予告 DM を送れませんでした）"
                 # 予告 DM を待つ間に、ドライラン・ルール・対象の保護（除外ロール等）が変わり得る。
                 # 処置 API の直前にもう一度、最新の状態で確かめ直す。
                 line, target = await self._checked_escalation_target(guild, member, escalation, firing_id, rule)
                 if line is not None:
                     finished = True
-                    return line
+                    return line + notice_note
             action_started = True
             action_status, failure = await self._run_escalation_action(
                 guild, target, rule=rule, reason_text=reason_text
@@ -966,11 +969,11 @@ class Admin(commands.Cog):
                     return (
                         f"自動処置の結果が不明です: {failure}"
                         f"（予定: {rule.label}。理由: {reason_text}。"
-                        f"Discord で実際に行われたか確認してください）{note}"
+                        f"Discord で実際に行われたか確認してください）{note}{notice_note}"
                     )
                 if status == warn_escalation.STATUS_SKIPPED:
-                    return f"自動処置は見送りました: {failure}（予定: {rule.label}）{note}"
-                return f"自動処置に失敗しました: {failure}（予定: {rule.label}）{note}"
+                    return f"自動処置は見送りました: {failure}（予定: {rule.label}）{note}{notice_note}"
+                return f"自動処置に失敗しました: {failure}（予定: {rule.label}）{note}{notice_note}"
             status = warn_escalation.STATUS_APPLIED
             # 処置を履歴に残す（`/history`・BAN の前提確認にも使う）。実行者はいない（自動）。
             # 履歴の記録に失敗しても処置は取り消せないので、記録できなかったことを応答に残す。
@@ -1002,9 +1005,12 @@ class Admin(commands.Cog):
                 # タイムアウトは処置できたあとに本人へ知らせる（より長いタイムアウト中で処置を
                 # しなかったときに、予告だけが本人に残らないように）。処置と記録が済んでから
                 # 送るので、DM の失敗で記録が消えない。
-                await self._notify_escalation_target(
+                if not await self._notify_escalation_target(
                     guild, target, rule=rule, escalation=escalation, reason_text=reason_text
-                )
+                ):
+                    note += "（本人への DM を送れませんでした）"
+            else:
+                note += notice_note
             await self._log_punishment(
                 guild,
                 rule.action,
@@ -1408,11 +1414,16 @@ class Admin(commands.Cog):
         escalation: warn_escalation.Escalation,
         reason_text: str,
         upcoming: bool = False,
-    ) -> None:
-        """自動処置の内容を本人へ DM で伝える（DM を拒否されても処置はそのまま）。
+    ) -> bool:
+        """自動処置の内容を本人へ DM で伝える（best-effort。送れなくても処置はそのまま）。
 
         キック・BAN はサーバーから外れると DM を送れなくなるため、処置の**前**に
         `upcoming=True` で送る（処置に失敗した場合は監査ログと応答に残す）。
+
+        戻り値は送れたかどうか（呼び出し側が応答に「送れなかった」と添える）。DM は処置そのものでは
+        ないので、通信の失敗（`discord.HTTPException` に加えて、`TimeoutError`・`OSError`
+        （`ConnectionError` を含む））で処置・記録・応答を止めない。中断（`asyncio.CancelledError`）
+        だけは失敗として握りつぶさず、そのまま上位へ渡して現行のキャンセル処理に任せる。
         """
         title = f"{rule.action_label}のお知らせ" if upcoming else f"{rule.action_label}を受けました"
         body = (
@@ -1423,8 +1434,21 @@ class Admin(commands.Cog):
         if upcoming:
             # 予告のあとに設定が変わると処置されないことがある（未確定であることを伝える）。
             body += "\n\n※ これは予告です。このあとサーバーの設定が変わると、処置は行われないことがあります。"
-        with contextlib.suppress(discord.HTTPException):
+        try:
             await member.send(embed=warning_embed(title, body))
+        except asyncio.CancelledError:
+            raise
+        except (discord.HTTPException, TimeoutError, OSError) as error:
+            # DM を拒否されたり、通信がタイムアウト・切断しても、処置と後続の記録は続ける。
+            logger.warning(
+                "自動処置の DM を送れませんでした guild=%s user=%s upcoming=%s: %s",
+                guild.id,
+                member.id,
+                upcoming,
+                error,
+            )
+            return False
+        return True
 
     async def _audit_rule_change(
         self,
@@ -1614,7 +1638,14 @@ class Admin(commands.Cog):
                     f"サーバー: {ctx.guild.name}\n理由: {display_reason(reason_text)}",
                 )
             )
-        except discord.HTTPException:
+        except asyncio.CancelledError:
+            # 中断は通知失敗と区別する（そのまま上位へ渡す。警告の記録は済んでいる）。
+            raise
+        except (discord.HTTPException, TimeoutError, OSError) as error:
+            # 本人への DM は best-effort。通信のタイムアウト・切断（`OSError` は `ConnectionError`
+            # を含む）でも、しきい値に達したときの自動処置・応答・監査ログを止めない。
+            # 送れなかったことは応答の「本人への DM」行に出す。
+            logger.warning("警告の DM を送れませんでした guild=%s user=%s: %s", ctx.guild.id, member.id, error)
             notified = False
         # 累積ルールに達していれば、この警告のあと 1 つだけ自動処置する。
         # 処置の失敗・見送りはこの 1 行にまとめ、警告の記録（すでに確定）は変えない。
