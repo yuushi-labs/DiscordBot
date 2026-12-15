@@ -143,8 +143,13 @@ class Announcement:
         return parse_schedule(self.schedule)
 
 
+def now_utc() -> datetime:
+    """現在時刻（UTC）。予定の計算をテストで固定できるよう、1 か所にまとめる。"""
+    return datetime.now(UTC)
+
+
 def _now() -> str:
-    return datetime.now(UTC).isoformat()
+    return now_utc().isoformat()
 
 
 def _iso(moment: datetime) -> str:
@@ -310,11 +315,11 @@ def _local_candidates(schedule: Schedule, zone: ZoneInfo, *, start: date, days: 
 def next_run_at(schedule: Schedule, timezone: str, *, now: datetime | None = None) -> str:
     """次に投稿する時刻（UTC の ISO 8601）を返す。
 
-    `now` は UTC（無ければ現在時刻）。ローカル時刻に直してから、**今より後**で
+    `now` は UTC（無ければ `now_utc()`）。ローカル時刻に直してから、**今より後**で
     いちばん近い候補を選ぶ。夏時間で存在しない時刻は、その地域の解決結果
     （切り替え直後の実時刻）に従う。
     """
-    moment = (now or datetime.now(UTC)).astimezone(UTC)
+    moment = (now or now_utc()).astimezone(UTC)
     zone = ZoneInfo(validate_timezone(timezone))
     local_now = moment.astimezone(zone)
     days = 8 if schedule.kind == KIND_WEEKLY else 2
@@ -341,7 +346,7 @@ def slot_key(schedule: Schedule, timezone: str, *, now: datetime | None = None) 
     **8 日前までさかのぼって直近の回**を選ぶ（水曜日に月曜分を処理しても、
     次の月曜の回を先に消費しない）。
     """
-    moment = (now or datetime.now(UTC)).astimezone(UTC)
+    moment = (now or now_utc()).astimezone(UTC)
     zone = ZoneInfo(validate_timezone(timezone))
     local_now = moment.astimezone(zone)
     lookback = 8 if schedule.kind == KIND_WEEKLY else 1
@@ -385,7 +390,7 @@ async def list_all(db: Database, guild_id: int) -> list[Announcement]:
 
 async def due(db: Database, *, now: datetime | None = None, limit: int = 20) -> list[Announcement]:
     """投稿時刻が来た有効なアナウンス（壊れた時刻の行は読める範囲だけ返す）。"""
-    moment = (now or datetime.now(UTC)).astimezone(UTC).isoformat()
+    moment = (now or now_utc()).astimezone(UTC).isoformat()
     # 判断（何を送るか）に使う読み取りなので、未コミットの変更を読まないよう db.read() を通す。
     async with db.read() as conn:
         cursor = await conn.execute(

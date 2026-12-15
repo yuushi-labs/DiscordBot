@@ -417,6 +417,9 @@ async def test_deliver_sends_once_and_advances_the_schedule(bot, db: Database, m
     )
     channel = _fake_channel()
     monkeypatch.setattr(bot, "get_channel", lambda _channel_id: channel)
+    # 「今回の回」を決める計算を固定する（実時刻に依存させない。日をまたぐと落ちるため）。
+    fixed_now = datetime(2026, 12, 14, 0, 0, 30, tzinfo=UTC)
+    monkeypatch.setattr(announce_service, "now_utc", lambda: fixed_now)
 
     assert await cog.deliver(item) is True
     channel.send.assert_awaited_once()
@@ -430,7 +433,7 @@ async def test_deliver_sends_once_and_advances_the_schedule(bot, db: Database, m
     assert stored.sent_count == 1
     assert stored.last_slot and stored.last_slot.startswith("2026-12-14T00:00:00")
     assert stored.last_sent_at is not None
-    assert stored.next_run_at is not None and stored.next_run_at > datetime.now(UTC).isoformat()
+    assert stored.next_run_at is not None and stored.next_run_at > fixed_now.isoformat()
 
     # 同じ回をもう一度処理しても送らない（再起動・ループの重複でも二重投稿しない）。
     assert await cog.deliver(stored) is False
@@ -730,8 +733,10 @@ async def test_weekly_schedule_accepts_partially_spaced_forms() -> None:
         assert announce_service.parse_schedule(text).text == "daily 09:00", text
 
 
-async def test_timezone_change_does_not_block_the_next_occurrence(db: Database) -> None:
+async def test_timezone_change_does_not_block_the_next_occurrence(db: Database, monkeypatch) -> None:
     """日本時間の回を送ったあとに UTC へ変えても、次の回（09:00 UTC）を送れる。"""
+    # 設定変更時の「次回」を実時刻で計算しないよう固定的に差し替える（日をまたぐと落ちるため）。
+    monkeypatch.setattr(announce_service, "now_utc", lambda: datetime(2026, 12, 15, 0, 30, tzinfo=UTC))
     item = await announce_service.create(
         db, guild_id=GUILD, name="name", channel_id=CHANNEL, when="毎日 09:00", content="本文", enabled=True
     )
