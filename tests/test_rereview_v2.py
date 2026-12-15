@@ -439,21 +439,23 @@ async def test_unrelated_setting_save_is_not_blocked_by_legacy_overlap(db: Datab
 
 def test_setup_draft_rejects_overlapping_roles():
     """隔離ロールを管理者/Mod ロールと重ねられない（変えた項目が関わる重なり）。"""
-    from cogs.setup import _role_draft_problem
+    from cogs.setup import _item_problems
 
     draft = {"admin_role_ids": [50], "exempt_role_ids": [], "quarantine_role_id": 50}
     current = GuildSettings(guild_id=1, admin_role_ids=[50])
-    problem = _role_draft_problem(_guild(role=_discord_role(id=50)), draft, _member(50), current=current)
-    assert problem is not None and "両方に指定" in problem
+    problems = _item_problems(
+        _guild(role=_discord_role(id=50)), draft, _member(50), current, keys=["quarantine_role_id"]
+    )
+    assert "両方に指定" in problems["quarantine_role_id"]
 
 
 def test_setup_draft_allows_unchanged_legacy_overlap():
     """保存済みの重なりを直さずにプリセットだけ変える操作は止めない。"""
-    from cogs.setup import _role_draft_problem
+    from cogs.setup import _item_problems
 
     draft = {"admin_role_ids": [50], "exempt_role_ids": [], "quarantine_role_id": 50}
     current = GuildSettings(guild_id=1, admin_role_ids=[50], quarantine_role_id=50)
-    assert _role_draft_problem(_guild(role=_discord_role(id=50)), draft, _member(50), current=current) is None
+    assert _item_problems(_guild(role=_discord_role(id=50)), draft, _member(50), current, keys=["preset"]) == {}
 
 
 # --------------------------------------------------------------------------- #

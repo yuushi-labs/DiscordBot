@@ -410,21 +410,31 @@ def _draft(**overrides) -> dict:
     return draft
 
 
-def test_setup_dry_run_disable_requires_administrator():
-    from cogs.setup import _role_draft_problem
+def _problems(guild, draft, actor, current, *, keys) -> str:
+    """部分適用の項目別判定（`/setup` の保存経路）の理由を 1 本の文にする。"""
+    from cogs.setup import _item_problems
 
+    return "\n".join(_item_problems(guild, draft, actor, current, keys=keys).values())
+
+
+def test_setup_dry_run_disable_requires_administrator():
     current = GuildSettings(guild_id=1, dry_run=True, quarantine_role_id=5)
     roles = (_discord_role(5, position=10), _discord_role(9, name="管理者", position=20))
-    problem = _role_draft_problem(_setup_guild(*roles), _draft(), _member(administrator=False), current=current)
-    assert problem is not None and "Administrator" in problem
+    problem = _problems(
+        _setup_guild(*roles),
+        _draft(),
+        _member(administrator=False),
+        current,
+        keys=["dry_run", "admin_role_ids"],
+    )
+    assert "Administrator" in problem
 
 
 def test_setup_dry_run_disable_accepts_administrator_with_safe_role():
-    from cogs.setup import _role_draft_problem
-
     current = GuildSettings(guild_id=1, dry_run=True, quarantine_role_id=5)
     roles = (_discord_role(5, position=10), _discord_role(9, name="管理者", position=20))
-    assert _role_draft_problem(_setup_guild(*roles), _draft(), _member(), current=current) is None
+    problem = _problems(_setup_guild(*roles), _draft(), _member(), current, keys=["dry_run", "admin_role_ids"])
+    assert problem == ""
 
 
 def test_setup_dry_run_disable_rejects_dangerous_quarantine_role(monkeypatch):
@@ -433,17 +443,15 @@ def test_setup_dry_run_disable_rejects_dangerous_quarantine_role(monkeypatch):
     current = GuildSettings(guild_id=1, dry_run=True, quarantine_role_id=5)
     roles = (_discord_role(5, position=10), _discord_role(9, name="管理者", position=20))
     monkeypatch.setattr(setup, "role_assign_problem", lambda *a, **k: "危険な権限を持つため付与できません。")
-    problem = setup._role_draft_problem(_setup_guild(*roles), _draft(), _member(), current=current)
-    assert problem is not None and "危険な権限" in problem
+    problem = _problems(_setup_guild(*roles), _draft(), _member(), current, keys=["dry_run"])
+    assert "危険な権限" in problem
 
 
 def test_setup_dry_run_disable_rejects_quarantine_overlap():
-    from cogs.setup import _role_draft_problem
-
     current = GuildSettings(guild_id=1, dry_run=True, quarantine_role_id=5)
     roles = (_discord_role(5, position=10), _discord_role(9, name="管理者", position=20))
-    problem = _role_draft_problem(_setup_guild(*roles), _draft(admin_role_ids=[5]), _member(), current=current)
-    assert problem is not None and "両方に指定" in problem
+    problem = _problems(_setup_guild(*roles), _draft(admin_role_ids=[5]), _member(), current, keys=["admin_role_ids"])
+    assert "両方に指定" in problem
 
 
 # --------------------------------------------------------------------------- #

@@ -1,0 +1,308 @@
+from __future__ import annotations
+
+from services import setup_catalog, setup_preflight
+
+BITS = setup_preflight.PERMISSION_BITS
+ADMIN = BITS["administrator"]
+LOG_CHANNEL = 10
+BOT_TOP = 10
+
+
+def _bits(*names: str) -> int:
+    total = 0
+    for name in names:
+        total |= BITS[name]
+    return total
+
+
+CORE_BITS = _bits(*setup_preflight.CORE_BOT_PERMISSIONS)
+ALL_BITS = CORE_BITS | _bits(*setup_catalog.tracked_permissions())
+
+
+def _snapshot(**overrides):
+    base: dict = {
+        "guild_id": 1,
+        "settings": {
+            "exists": True,
+            "preset": "standard",
+            "dry_run": True,
+            "log_channel_id": LOG_CHANNEL,
+            "admin_role_ids": [2],
+            "exempt_role_ids": [],
+            "quarantine_role_id": None,
+        },
+        "features": {},
+        "roles": [
+            {"id": 2, "name": "管理者", "position": 20, "managed": False, "permissions": 0, "is_default": False},
+        ],
+        "channels": [
+            {"id": LOG_CHANNEL, "name": "mod-log", "type": "text", "private": True, "bot_can_send": True},
+        ],
+        "bot_permissions": ALL_BITS,
+        "bot_top_role_position": BOT_TOP,
+    }
+    base.update(overrides)
+    return setup_catalog.build_snapshot(**base)
+
+
+def _status(snapshot, key: str):
+    checklist = setup_catalog.build_checklist(snapshot)
+    return next(item for item in checklist.items if item.key == key)
+
+
+# --------------------------------------------------------------------------- #
+# 完了の定義（未設定と意図的OFF を混ぜない）
+# --------------------------------------------------------------------------- #
+def test_never_configured_optional_feature_is_unset():
+    snapshot = _snapshot(features={"logging": {"configured": False, "enabled": False, "log_channel_id": None}})
+    item = _status(snapshot, "audit_log")
+    assert item.status is setup_catalog.FeatureStatus.UNSET
+    assert item.status is not setup_catalog.FeatureStatus.OFF
+
+
+def test_configured_but_disabled_feature_is_intentionally_off():
+    snapshot = _snapshot(features={"logging": {"configured": True, "enabled": False, "log_channel_id": LOG_CHANNEL}})
+    item = _status(snapshot, "audit_log")
+    assert item.status is setup_catalog.FeatureStatus.OFF
+    assert "OFF" in item.detail
+
+
+def test_unset_and_off_are_counted_separately():
+    snapshot = _snapshot(
+        features={
+            "logging": {"configured": False, "enabled": False},
+            "levels": {"configured": True, "enabled": False},
+        }
+    )
+    checklist = setup_catalog.build_checklist(snapshot)
+    counts = checklist.counts()
+    assert counts[setup_catalog.FeatureStatus.UNSET] >= 5
+    # 隔離ロール（Step 4 でスキップ）とレベル（設定済みで OFF）の 2 件。
+    assert counts[setup_catalog.FeatureStatus.OFF] == 2
+    # 「未設定」と「意図的OFF」は別の数として出る（混ざらない）。
+    assert counts[setup_catalog.FeatureStatus.UNSET] != counts[setup_catalog.FeatureStatus.OFF]
+
+
+def test_guild_flag_without_history_is_not_called_intentionally_off():
+    """AI 監視はギルド設定のフラグだけを持ち、機能自身の保存履歴が無い。
+
+    履歴が無いことを「OFF にした」と読み替えず、未設定のままにする（完了の定義）。
+    """
+    snapshot = _snapshot(settings={"exists": True, "preset": "standard", "ai_moderation_enabled": False})
+    item = _status(snapshot, "ai_moderation")
+    assert item.status is setup_catalog.FeatureStatus.UNSET
+
+
+def test_quarantine_skipped_in_wizard_is_intentionally_off():
+    skipped = _snapshot(settings={"exists": True, "preset": "standard", "quarantine_role_id": None})
+    assert _status(skipped, "quarantine").status is setup_catalog.FeatureStatus.OFF
+    never_ran = _snapshot(settings=None)
+    assert _status(never_ran, "quarantine").status is setup_catalog.FeatureStatus.UNSET
+
+
+# --------------------------------------------------------------------------- #
+# 必須の完了
+# --------------------------------------------------------------------------- #
+def test_required_features_are_marked_and_summarised():
+    snapshot = _snapshot()
+    checklist = setup_catalog.build_checklist(snapshot)
+    required = {item.key for item in checklist.required_items}
+    assert required == {"antispam", "log_channel", "mod_roles"}
+    assert all(item.required for item in checklist.required_items)
+    assert checklist.required_remaining == ()
+    assert checklist.summary().startswith("必須 3/3 完了")
+
+
+def test_missing_required_features_are_reported_as_remaining():
+    snapshot = _snapshot(settings={"exists": True, "preset": "standard", "log_channel_id": None, "admin_role_ids": []})
+    checklist = setup_catalog.build_checklist(snapshot)
+    remaining = {item.key for item in checklist.required_remaining}
+    assert remaining == {"log_channel", "mod_roles"}
+    assert "必須 1/3 完了" in checklist.summary()
+
+
+def test_setup_not_run_yet_marks_required_items_unset():
+    snapshot = _snapshot(settings=None, bot_permissions=ALL_BITS)
+    checklist = setup_catalog.build_checklist(snapshot)
+    assert {item.key for item in checklist.required_remaining} == {"antispam", "log_channel", "mod_roles"}
+    assert all(item.status is setup_catalog.FeatureStatus.UNSET for item in checklist.required_remaining)
+
+
+# --------------------------------------------------------------------------- #
+# 権限不足と要手動対応（プリフライトとの突き合わせ）
+# --------------------------------------------------------------------------- #
+def test_missing_bot_permission_marks_the_feature():
+    snapshot = _snapshot(bot_permissions=ALL_BITS & ~BITS["send_messages"])
+    item = _status(snapshot, "log_channel")
+    assert item.status is setup_catalog.FeatureStatus.MISSING_PERMISSION
+    assert "「メッセージを送信」" in item.reason
+
+
+def test_missing_permission_does_not_turn_off_feature_into_permission_error():
+    """意図的に OFF の機能は、ON にするまで権限を要求しない（状態は OFF のまま）。"""
+    snapshot = _snapshot(
+        bot_permissions=ALL_BITS & ~BITS["manage_roles"],
+        features={"levels": {"configured": True, "enabled": False, "reward_role_ids": []}},
+    )
+    item = _status(snapshot, "levels")
+    assert item.status is setup_catalog.FeatureStatus.OFF
+    assert "ロールの管理" in item.reason
+
+
+def test_public_log_channel_is_a_manual_action():
+    snapshot = _snapshot(
+        channels=[{"id": LOG_CHANNEL, "name": "mod-log", "type": "text", "private": False, "bot_can_send": True}]
+    )
+    item = _status(snapshot, "log_channel")
+    assert item.status is setup_catalog.FeatureStatus.MANUAL
+    assert "公開チャンネル" in item.reason
+
+
+def test_quarantine_role_above_bot_is_a_manual_action():
+    snapshot = _snapshot(
+        settings={"exists": True, "preset": "standard", "quarantine_role_id": 5},
+        roles=[
+            {"id": 5, "name": "隔離", "position": BOT_TOP + 1, "managed": False, "permissions": 0, "is_default": False},
+        ],
+    )
+    item = _status(snapshot, "quarantine")
+    assert item.status is setup_catalog.FeatureStatus.MANUAL
+    assert "Bot の最上位ロール以上" in item.reason
+
+
+def test_preflight_warnings_are_kept_on_the_checklist():
+    snapshot = _snapshot(
+        settings={"exists": True, "preset": "standard", "admin_role_ids": [2]},
+        roles=[
+            {
+                "id": 2,
+                "name": "管理者",
+                "position": BOT_TOP + 1,
+                "managed": False,
+                "permissions": 0,
+                "is_default": False,
+            },
+        ],
+    )
+    checklist = setup_catalog.build_checklist(snapshot)
+    assert checklist.preflight.warnings
+    assert "実行できません" in checklist.preflight.warnings[0]
+
+
+# --------------------------------------------------------------------------- #
+# 保存できなかった理由（部分適用の理由残留）
+# --------------------------------------------------------------------------- #
+def test_blocked_reason_is_shown_as_manual_action():
+    snapshot = _snapshot(blocked={"log_channel_id": "このチャンネルは公開のため使えません。"})
+    item = _status(snapshot, "log_channel")
+    assert item.status is setup_catalog.FeatureStatus.MANUAL
+    assert "前回の保存で適用できませんでした" in item.reason
+    assert "公開のため使えません" in item.reason
+
+
+def test_blocked_reason_is_mapped_to_the_feature_of_each_item():
+    snapshot = _snapshot(
+        settings={"exists": True, "preset": "standard", "admin_role_ids": [2]},
+        blocked={
+            "admin_role_ids": "ロールが見つかりません。",
+            "ai_out_threshold": "しきい値が不正です。",
+        },
+    )
+    checklist = setup_catalog.build_checklist(snapshot)
+    by_key = {item.key: item for item in checklist.items}
+    assert "ロールが見つかりません" in by_key["mod_roles"].reason
+    assert "しきい値が不正です" in by_key["ai_moderation"].reason
+
+
+# --------------------------------------------------------------------------- #
+# 各機能の完了判定
+# --------------------------------------------------------------------------- #
+def test_enabled_features_are_complete():
+    snapshot = _snapshot(
+        settings={
+            "exists": True,
+            "preset": "strict",
+            "dry_run": False,
+            "log_channel_id": LOG_CHANNEL,
+            "admin_role_ids": [2],
+            "quarantine_role_id": 5,
+            "ai_moderation_enabled": True,
+            "ai_dry_run": False,
+            "anti_bot_add_enabled": True,
+        },
+        features={
+            "logging": {"configured": True, "enabled": True, "log_channel_id": LOG_CHANNEL, "retention_days": 7},
+            "levels": {"configured": True, "enabled": True, "reward_role_ids": [6]},
+            "welcome": {"configured": True, "enabled": True, "channel_id": 11, "auto_role_ids": [7]},
+            "verify": {
+                "configured": True,
+                "enabled": True,
+                "posted": True,
+                "mode": "math",
+                "verified_role_id": 8,
+            },
+            "tempvoice": {"configured": True, "enabled": True, "hub_channel_id": 12},
+            "starboard": {"configured": True, "enabled": True, "board_channel_id": 13},
+            "sticky": {"configured": True, "enabled": True, "count": 2},
+            "backup": {"configured": True, "auto_enabled": True, "count": 3},
+            "tickets": {"panels": 1},
+            "announce": {"total": 2, "enabled": 1},
+        },
+        roles=[
+            {"id": 2, "name": "管理者", "position": 20, "managed": False, "permissions": 0, "is_default": False},
+            {"id": 5, "name": "隔離", "position": 5, "managed": False, "permissions": 0, "is_default": False},
+            {"id": 6, "name": "報酬", "position": 4, "managed": False, "permissions": 0, "is_default": False},
+            {"id": 7, "name": "自動", "position": 3, "managed": False, "permissions": 0, "is_default": False},
+            {"id": 8, "name": "認証済み", "position": 2, "managed": False, "permissions": 0, "is_default": False},
+        ],
+        channels=[
+            {"id": LOG_CHANNEL, "name": "mod-log", "type": "text", "private": True, "bot_can_send": True},
+            {"id": 11, "name": "welcome", "type": "text", "private": False, "bot_can_send": True},
+            {"id": 12, "name": "hub", "type": "voice", "private": False, "bot_can_send": False},
+            {"id": 13, "name": "starboard", "type": "text", "private": False, "bot_can_send": True},
+        ],
+    )
+    checklist = setup_catalog.build_checklist(snapshot)
+    not_complete = {
+        item.key: item for item in checklist.items if item.status is not setup_catalog.FeatureStatus.COMPLETE
+    }
+    assert not_complete == {}
+    assert "本番" in next(item for item in checklist.items if item.key == "antispam").detail
+
+
+def test_enabled_but_unfinished_features_are_manual_actions():
+    snapshot = _snapshot(
+        features={
+            "welcome": {"configured": True, "enabled": True, "channel_id": None, "auto_role_ids": []},
+            "verify": {"configured": True, "enabled": True, "posted": False, "verified_role_id": 8},
+            "tempvoice": {"configured": True, "enabled": True, "hub_channel_id": None},
+            "starboard": {"configured": True, "enabled": True, "board_channel_id": None},
+            "sticky": {"configured": True, "enabled": True, "count": 0},
+        },
+        roles=[{"id": 8, "name": "認証済み", "position": 2, "managed": False, "permissions": 0, "is_default": False}],
+    )
+    checklist = setup_catalog.build_checklist(snapshot)
+    by_key = {item.key: item for item in checklist.items}
+    for key in ("welcome", "verify", "tempvoice", "starboard", "sticky"):
+        assert by_key[key].status is setup_catalog.FeatureStatus.MANUAL, key
+        assert by_key[key].reason
+
+
+def test_announcements_all_off_is_intentionally_off():
+    snapshot = _snapshot(features={"announce": {"total": 2, "enabled": 0}})
+    assert _status(snapshot, "announce").status is setup_catalog.FeatureStatus.OFF
+
+
+def test_by_category_covers_every_item_exactly_once():
+    checklist = setup_catalog.build_checklist(_snapshot())
+    grouped = [item.key for items in checklist.by_category().values() for item in items]
+    assert sorted(grouped) == sorted(item.key for item in setup_catalog.CATALOG)
+    assert set(checklist.by_category()) <= set(setup_catalog.CATEGORY_ORDER)
+
+
+def test_status_and_requirement_labels_are_japanese():
+    checklist = setup_catalog.build_checklist(_snapshot())
+    for item in checklist.items:
+        assert item.status_label
+        assert item.requirement_label in {"必須", "任意"}
+        assert item.spec.setup_hint
