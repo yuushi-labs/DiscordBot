@@ -734,17 +734,33 @@ async def test_weekly_schedule_accepts_partially_spaced_forms() -> None:
         assert announce_service.parse_schedule(text).text == "daily 09:00", text
 
 
-async def test_timezone_change_does_not_block_the_next_occurrence(db: Database) -> None:
-    """日本時間の回を送ったあとに UTC へ変えても、次の回（09:00 UTC）を送れる。"""
+async def test_timezone_change_does_not_block_the_next_occurrence(db: Database, monkeypatch) -> None:
+    """日本時間の回を送ったあとに UTC へ変えても、次の回（09:00 UTC）を送れる。
+
+    `update()` は時刻・タイムゾーンの変更で次回をそのときの実時刻から計算し直す（本番の
+    挙動）ので、実時刻がその日の 09:00 UTC を過ぎると期待値が翌日になる。テストが壁時計に
+    依存して落ちないよう、`next_run_at()` の既定の時刻だけを「日本時間 09:00 の回（00:00 UTC）を
+    送った直後」に固定する（明示の `now` を渡す呼び出しは今までどおり）。
+    """
     item = await announce_service.create(
         db, guild_id=GUILD, name="name", channel_id=CHANNEL, when="毎日 09:00", content="本文", enabled=True
     )
     schedule = item.parsed_schedule
+    after_slot = datetime(2026, 12, 15, 0, 0, 30, tzinfo=UTC)
     # 2026-12-15 00:00 UTC（日本時間 09:00）の回を確保して送る。
-    slot, next_at = announce_service.slot_key(schedule, item.timezone, now=datetime(2026, 12, 15, 0, 0, 30, tzinfo=UTC))
+    slot, next_at = announce_service.slot_key(schedule, item.timezone, now=after_slot)
     assert slot == "2026-12-15T00:00:00+00:00"
     assert await announce_service.claim_slot(db, item.id, slot=slot, next_at=next_at, expected_revision=item.revision)
     assert await announce_service.mark_sent(db, item.id, slot=slot, revision=item.revision)
+
+    original_next_run_at = announce_service.next_run_at
+
+    def _next_run_at_right_after_the_slot(
+        schedule: announce_service.Schedule, timezone: str, *, now: datetime | None = None
+    ) -> str:
+        return original_next_run_at(schedule, timezone, now=now or after_slot)
+
+    monkeypatch.setattr(announce_service, "next_run_at", _next_run_at_right_after_the_slot)
 
     # 同じ日のうちにタイムゾーンを UTC へ変える（次の回は 09:00 UTC）。
     edited, _ = await announce_service.update(db, GUILD, item.id, timezone="UTC")

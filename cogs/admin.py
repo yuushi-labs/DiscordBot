@@ -990,10 +990,11 @@ class Admin(commands.Cog):
                 else None,
             )
             note = "" if recorded else "（処置の履歴に記録できませんでした）"
+            # 発動の結果（`applied`）だけを先に確定する。確定したら `finished` にして、以降の
+            # キャンセル処理で結果を上書きしない（`finish()` は `claimed` の行だけを更新するので、
+            # 二重の補完も起きない）。詳細監査ログは任意の後続処理としてあとに回す。
             finished = True
-            saved = await self._finish_escalation(
-                guild,
-                member,
+            saved = await self._commit_escalation(
                 escalation,
                 firing_id,
                 status=status,
@@ -1002,15 +1003,26 @@ class Admin(commands.Cog):
             )
             if not saved:
                 note += "（発動の記録も保存できませんでした）"
-            # 処罰ログは確定済みの処置の必須の記録なので、任意の処置後 DM より**先**に残す。
-            # DM の `await` 中にキャンセルされても、処罰ログと発動記録（`applied`）は失われない
-            # （DM は best-effort。キック・BAN の予告 DM は処置の前に送る別経路）。
+            # 処罰ログは確定済みの処置の必須の記録なので、任意の後続処理（詳細監査ログ・処置後 DM）
+            # より**先**に残す。後続の `await`（`_audit_escalation()` の監査・DM）の途中で
+            # `asyncio.CancelledError` が起きても、処罰ログと発動記録（`applied`）は失われない
+            # （監査と DM は best-effort。キック・BAN の予告 DM は処置の前に送る別経路）。
             await self._log_punishment(
                 guild,
                 rule.action,
                 target.id,
                 guild.me.id if guild.me else 0,
                 f"警告の累積による自動処置: {reason_text}",
+            )
+            # 詳細監査ログ（と結果不明の通知。`applied` なので通知は出ない）は、必須の処罰ログの
+            # あとに回す（ここでのキャンセルは処罰ログを巻き込まない）。
+            await self._announce_escalation(
+                guild,
+                member,
+                escalation=escalation,
+                status=status,
+                reason=reason_text + ("（履歴の記録に失敗）" if not recorded else ""),
+                reason_text=reason_text,
             )
             if not pre_notice:
                 # タイムアウトは処置できたあとに本人へ知らせる（より長いタイムアウト中で処置を
@@ -1081,6 +1093,60 @@ class Admin(commands.Cog):
                         reason_text=reason_text,
                     )
 
+    async def _commit_escalation(
+        self,
+        escalation: warn_escalation.Escalation,
+        firing_id: int,
+        *,
+        status: str,
+        reason: str,
+        reason_text: str = "",
+    ) -> bool:
+        """確保した発動の結果**だけ**を確定する（何度呼ばれても `claimed` の行だけが変わる）。
+
+        `reason_text` は処置に使った理由（ルールの理由、空ならフォールバック）。
+        発動記録・詳細監査ログ・ログチャンネルの Embed で同じ理由を出すために渡す。
+        戻り値は結果を保存できたか（保存に失敗しても呼び出し側は続ける）。
+
+        状態の確定（`applied` を二重に数えない・やり直さない）は処置の記録の要なので、
+        監査ログや通知のような任意の後続処理（`_announce_escalation()`）とは分けて、
+        キャンセルされ得る `await` を挟まずに先へ済ませられるようにする。
+        """
+        try:
+            # 結果不明は、処置に使った理由と「何が分からないか」を両方残す（照合できるように）。
+            record_reason = (
+                f"{reason_text} / {reason}" if status == warn_escalation.STATUS_UNCERTAIN and reason_text else reason
+            )
+            return await warn_escalation.finish(
+                self.bot.db, firing_id, status=status, reason=record_reason, rule_id=escalation.rule.id
+            )
+        except Exception:
+            logger.exception("警告の自動処置の結果を記録できませんでした firing=%s", firing_id)
+            return False
+
+    async def _announce_escalation(
+        self,
+        guild: discord.Guild,
+        member: discord.Member,
+        *,
+        escalation: warn_escalation.Escalation,
+        status: str,
+        reason: str,
+        reason_text: str = "",
+    ) -> None:
+        """発動の結果を詳細監査ログに書き、結果不明（`uncertain`）ならログチャンネルにも出す。
+
+        どちらも任意の後続処理（失敗しても処置の結果は変えない）。キャンセルされ得る `await`
+        なので、必須の記録（発動の確定・処罰ログ）が済んでから呼ぶ。
+        """
+        await self._audit_escalation(
+            guild.id, member, escalation=escalation, status=status, reason=reason, reason_text=reason_text
+        )
+        if status == warn_escalation.STATUS_UNCERTAIN:
+            await self._notify_uncertain_escalation(
+                guild, member, escalation=escalation, reason=reason, reason_text=reason_text
+            )
+
     async def _finish_escalation(
         self,
         guild: discord.Guild,
@@ -1092,31 +1158,18 @@ class Admin(commands.Cog):
         reason: str,
         reason_text: str = "",
     ) -> bool:
-        """発動の結果を残して監査に書く（何度呼ばれても `claimed` の行だけが変わる）。
+        """発動の結果を残して監査に書く（結果の確定 → 詳細監査ログ → 結果不明の通知）。
 
-        `reason_text` は処置に使った理由（ルールの理由、空ならフォールバック）。
-        発動記録・詳細監査ログ・ログチャンネルの Embed で同じ理由を出すために渡す。
-        戻り値は結果を保存できたか（保存に失敗しても監査と通知は続ける）。
-        結果不明（`uncertain`）のときは、運用側が確認できるようログチャンネルにも出す。
+        必須の記録が確定だけの経路（処置を実行した `applied` の経路＝`_apply_warn_escalation()`）は、
+        間に必須の処罰ログを挟むため `_commit_escalation()` と `_announce_escalation()` を直接使う。
+        ここは見送り・失敗・結果不明のように、ほかに必須の記録が無い経路の入口。
         """
-        saved = False
-        try:
-            # 結果不明は、処置に使った理由と「何が分からないか」を両方残す（照合できるように）。
-            record_reason = (
-                f"{reason_text} / {reason}" if status == warn_escalation.STATUS_UNCERTAIN and reason_text else reason
-            )
-            saved = await warn_escalation.finish(
-                self.bot.db, firing_id, status=status, reason=record_reason, rule_id=escalation.rule.id
-            )
-        except Exception:
-            logger.exception("警告の自動処置の結果を記録できませんでした firing=%s", firing_id)
-        await self._audit_escalation(
-            guild.id, member, escalation=escalation, status=status, reason=reason, reason_text=reason_text
+        saved = await self._commit_escalation(
+            escalation, firing_id, status=status, reason=reason, reason_text=reason_text
         )
-        if status == warn_escalation.STATUS_UNCERTAIN:
-            await self._notify_uncertain_escalation(
-                guild, member, escalation=escalation, reason=reason, reason_text=reason_text
-            )
+        await self._announce_escalation(
+            guild, member, escalation=escalation, status=status, reason=reason, reason_text=reason_text
+        )
         return saved
 
     async def _abandon_escalation(

@@ -1367,6 +1367,61 @@ async def test_a_cancel_during_the_post_action_dm_keeps_the_punishment_log(bot, 
     ctx.send.assert_not_awaited()
 
 
+async def test_a_cancel_during_the_audit_log_keeps_the_punishment_log(bot, db: Database, monkeypatch) -> None:
+    """監査ログの最中のキャンセルでも、必須の処罰ログは先に残っている。
+
+    発動 `applied` を確定したあとの後続処理には、必須の処罰ログ（`_log_punishment()`）と
+    任意の詳細監査ログ（`_audit_escalation()`）がある。監査ログの `await` 中に中断されても
+    処罰ログは失わないよう、順序は「確定 → 処罰ログ → 監査」で固定する（監査の中断が
+    必須の記録を巻き込まない）。キャンセルは握りつぶさず再送出し、失われるのは応答だけ。
+    """
+    cog = bot.get_cog("Admin")
+    await guild_settings.update_settings(db, GUILD, dry_run=False, log_channel_id=LOG_CHANNEL)
+    guild = _guild()
+    member = _member()
+    _attach(guild, member)
+    channel = _log_channel(guild)
+    events: list[str] = []
+    channel.send = AsyncMock(side_effect=lambda **_: events.append("log"))
+
+    async def _dm(*_args, **_kwargs) -> None:
+        # 警告の DM（成功）。処置後の DM には到達しない（監査の中断で止まる）。
+        events.append("dm:warn")
+
+    member.send = AsyncMock(side_effect=_dm)
+
+    async def _cancel_audit(*_args, **_kwargs) -> None:
+        # 故障注入: 詳細監査ログの記録中にキャンセルが届いた場合（Cue の再現手順）。
+        events.append("audit")
+        raise asyncio.CancelledError()
+
+    monkeypatch.setattr(cog, "_audit_escalation", _cancel_audit)
+    actor = _member(member_id=9, position=40, permissions=discord.Permissions(manage_guild=True))
+    await warn_escalation.create_rule(
+        db, guild_id=GUILD, threshold=1, action="timeout", duration_seconds=600, enabled=True
+    )
+
+    ctx = _ctx(bot, guild, actor)
+    with pytest.raises(asyncio.CancelledError):
+        await cog.warn.callback(cog, ctx, member, "荒らし")
+
+    # 1. 処罰ログは監査ログの `await` より先に残り、キャンセルは再送出される。
+    assert events == ["dm:warn", "log", "audit"], "処罰ログは監査ログより先に記録される"
+    # 2. 処置は 1 回だけ実行され、警告・timeout の履歴と発動 `applied` が残る。
+    assert member.timeout.await_count == 1
+    records = await moderation.history_for_user(db, GUILD, USER)
+    assert [record.action for record in records] == ["timeout", "warn"]
+    firings = await warn_escalation.recent_firings(db, GUILD)
+    assert [firing.status for firing in firings] == [warn_escalation.STATUS_APPLIED]
+    # 3. 処罰ログは 1 回だけ（監査の中断で二重ログにもならない）。
+    channel.send.assert_awaited_once()
+    embed = channel.send.await_args.kwargs["embed"]
+    assert embed.title == "処罰: タイムアウト"
+    assert f"<@{USER}>" in embed.description
+    # 4. キャンセルのため `/warn` の応答は送られない（境界）。
+    ctx.send.assert_not_awaited()
+
+
 async def test_a_kick_escalation_logs_once_and_has_no_post_action_dm(bot, db: Database) -> None:
     """キック・BAN のエスカレーションは予告 DM だけを処置の前に送り、処置後の DM は持たない。
 
