@@ -36,6 +36,39 @@ def _can_manage(channel: discord.TextChannel, member: discord.abc.User | discord
     return permissions.view_channel and permissions.manage_messages
 
 
+def _payload_int(value: object) -> int:
+    """`view_states` の payload から整数を読む（壊れた値は 0 として扱う）。
+
+    payload は DB の JSON なので、古い形式や手で書き換えられた行では数値でない値が
+    入り得る。ここで例外を投げるとボタンの押下が「失敗しました」のまま何も返せなく
+    なるため、読めない値は 0 として扱う。0 を「該当なし」として安全側で扱う場所で使い、
+    0 が有効な意味を持つ判定（編集を許可する投稿元の照合など）では `_payload_channel_id()`
+    を使う。
+    """
+    if isinstance(value, bool):
+        return 0
+    try:
+        return int(value or 0)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return 0
+
+
+def _payload_channel_id(value: object) -> int | None:
+    """投稿元チャンネルの記録を読む（未記録は 0、読み取れない値は `None`）。
+
+    `/embed` の編集可否は「記録なし（0）は許す・別チャンネルは許さない」なので、
+    読み取れない値を 0 に丸めると、壊れた行で編集を許可してしまう。ここでは区別する。
+    """
+    if value is None:
+        return 0
+    if isinstance(value, bool):
+        return None
+    try:
+        return int(value)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return None
+
+
 async def _editable_message(db: Database, channel_id: int, message_id: int) -> tuple[bool, str]:
     """`/embed edit` で編集してよいメッセージかを判定する。
 
@@ -44,12 +77,16 @@ async def _editable_message(db: Database, channel_id: int, message_id: int) -> t
     許可しない（確認ボタンやパネルの表示を書き換えて対象をすり替えられてしまう）。
     """
     state = await view_state.get(db, message_id)
-    if (
-        state is not None
-        and state.kind == "tools_embed_post"
-        and int(state.payload.get("channel_id") or 0) in (0, int(channel_id))
-    ):
-        return True, ""
+    if state is not None and state.kind == "tools_embed_post":
+        stored_channel = _payload_channel_id(state.payload.get("channel_id"))
+        if stored_channel is None:
+            # 壊れた記録を「記録なし」と混同して許可しない（fail-closed）。
+            return (
+                False,
+                "このメッセージの投稿元を読み取れないため編集できません。`/embed` から投稿し直してください。",
+            )
+        if stored_channel in (0, int(channel_id)):
+            return True, ""
     return (
         False,
         "このメッセージは `/embed` で投稿されたものではないため編集できません"
@@ -279,7 +316,7 @@ class EmbedOpenView(discord.ui.View):
             state = await view_state.get(interaction.client.db, interaction.message.id)  # type: ignore[attr-defined]
             saved = state.payload.get("channel_id") if state is not None else None
             if saved is not None and interaction.guild is not None:
-                channel = interaction.guild.get_channel(int(saved))  # type: ignore[assignment]
+                channel = interaction.guild.get_channel(_payload_int(saved))  # type: ignore[assignment]
                 if channel is None:
                     await interaction.response.send_message(
                         embed=error_embed(
@@ -324,8 +361,8 @@ class EmbedEditOpenView(discord.ui.View):
             return
         state = await view_state.get(interaction.client.db, interaction.message.id)  # type: ignore[attr-defined]
         payload = state.payload if state is not None else {}
-        channel = interaction.guild.get_channel(int(payload.get("channel_id") or 0))
-        target_id = int(payload.get("message_id") or 0)
+        channel = interaction.guild.get_channel(_payload_int(payload.get("channel_id")))
+        target_id = _payload_int(payload.get("message_id"))
         if not isinstance(channel, discord.TextChannel) or not target_id:
             await interaction.response.send_message(
                 embed=error_embed("編集できません", "`/embed edit <メッセージID>` からやり直してください。"),

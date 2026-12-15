@@ -363,7 +363,7 @@ class BackupDeleteView(discord.ui.View):
             )
             return
         payload = state.payload or {}
-        if int(payload.get("guild_id") or 0) != interaction.guild.id:
+        if _payload_int(payload.get("guild_id")) != interaction.guild.id:
             await interaction.response.send_message(
                 embed=error_embed("削除できません", "この確認は別のサーバーのものです。"),
                 ephemeral=True,

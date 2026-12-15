@@ -117,7 +117,19 @@ class LevelsResetView(discord.ui.View):
             )
             return
         raw_member_id = state.payload.get("member_id")
-        member_id = int(raw_member_id) if raw_member_id is not None else None
+        try:
+            member_id = int(raw_member_id) if raw_member_id is not None else None
+        except (TypeError, ValueError):
+            # 読めない ID を「全員」と解釈すると対象外まで消してしまうため、何もせず止める（fail-closed）。
+            await view_state.release_claim(db, interaction.message.id, token=state.payload.get("claim_token"))
+            await interaction.followup.send(
+                embed=error_embed(
+                    "リセットできませんでした",
+                    "確認の対象を読み取れませんでした。もう一度 `/levels reset` から実行してください。",
+                ),
+                ephemeral=True,
+            )
+            return
         try:
             deleted, detail = await self.cog.reset_levels(interaction.guild.id, member_id)
         except Exception:

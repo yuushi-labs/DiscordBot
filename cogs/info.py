@@ -25,6 +25,17 @@ def _date(moment: datetime | discord.utils.Snowflake | None) -> str:
     return f"<t:{int(moment.timestamp())}:F> (<t:{int(moment.timestamp())}:R>)"
 
 
+def _safe_text(value: object) -> str:
+    """利用者・サーバー由来の文字列を Embed に入れる前に無害化する（メンション・マークダウン）。
+
+    表示名やサーバー名は本人以外も自由に付けられるため、`**` や `<@123>` をそのまま
+    出すと、Bot の案内を装った見た目や壊れたメンション表示になる。`levels`・`logging`・
+    `starboard` と同じく `escape_mentions` / `escape_markdown` を通す（表示上の違いはない）。
+    """
+    text = discord.utils.escape_mentions(str(value))
+    return discord.utils.escape_markdown(text)
+
+
 def dashboard_public_url(settings: object | None) -> tuple[str, bool]:
     """公開ダッシュボードの URL と「公開 URL かどうか」を返す。
 
@@ -104,10 +115,10 @@ class Info(commands.Cog):
         assert guild is not None
         summary = await info_service.punishment_summary(self.bot.db, guild.id, target.id)
 
-        embed = info_embed(f"{target.display_name} の情報", f"{target.mention}")
+        embed = info_embed(f"{_safe_text(target.display_name)} の情報", f"{target.mention}")
         embed.set_thumbnail(url=target.display_avatar.url)
-        field(embed, "ユーザー名", f"{target.name}", inline=True)
-        field(embed, "表示名", f"{target.display_name}", inline=True)
+        field(embed, "ユーザー名", _safe_text(target.name), inline=True)
+        field(embed, "表示名", _safe_text(target.display_name), inline=True)
         field(embed, "Bot", "はい" if target.bot else "いいえ", inline=True)
         field(embed, "アカウント作成", _date(target.created_at), inline=False)
         field(embed, "サーバー参加", _date(target.joined_at), inline=False)
@@ -130,7 +141,7 @@ class Info(commands.Cog):
         voice_channels = len(guild.voice_channels)
         categories = len(guild.categories)
 
-        embed = info_embed(guild.name, guild.description or "説明は設定されていません。")
+        embed = info_embed(_safe_text(guild.name), _safe_text(guild.description or "説明は設定されていません。"))
         if guild.icon:
             embed.set_thumbnail(url=guild.icon.url)
         field(embed, "オーナー", f"<@{guild.owner_id}>", inline=True)
@@ -157,7 +168,7 @@ class Info(commands.Cog):
     @app_commands.describe(member="表示するメンバー（省略すると自分）")
     async def avatar(self, ctx: commands.Context, member: discord.Member | None = None) -> None:
         target = member or ctx.author
-        embed = info_embed(f"{target.display_name} のアバター")
+        embed = info_embed(f"{_safe_text(target.display_name)} のアバター")
         embed.set_image(url=target.display_avatar.url)
         embed.add_field(name="画像リンク", value=f"[元の画像を開く]({target.display_avatar.url})", inline=False)
         await personal_reply(ctx, embed=embed, mention_author=False)
