@@ -76,10 +76,13 @@ def _payload_member_id(value: object) -> int | None | object:
     if isinstance(value, int):
         return value if value > 0 else _UNREADABLE
     if isinstance(value, str):
-        text = value.strip()
-        if text.isdigit():
-            number = int(text)
-            return number if number > 0 else _UNREADABLE
+        # `str.isdigit()` は上付き数字（`²`）も真になり `int()` が失敗する。長すぎる数字列も
+        # `ValueError` になるため、事前判定ではなく変換自体を捕まえる。
+        try:
+            number = int(value.strip())
+        except (TypeError, ValueError, OverflowError):
+            return _UNREADABLE
+        return number if number > 0 else _UNREADABLE
     return _UNREADABLE
 
 

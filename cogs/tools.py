@@ -50,9 +50,11 @@ def _payload_int(value: object) -> int:
     if isinstance(value, int):
         return int(value)
     if isinstance(value, str):
-        text = value.strip()
-        if text.lstrip("-").isdigit():
-            return int(text)
+        # `isdigit()` は上付き数字（`²`）も真になり `--5` も通るため、変換自体を捕まえる。
+        try:
+            return int(value.strip())
+        except (TypeError, ValueError, OverflowError):
+            return 0
     return 0
 
 
@@ -69,9 +71,10 @@ def _payload_channel_id(value: object) -> int | None:
     if isinstance(value, int):
         return int(value)
     if isinstance(value, str):
-        text = value.strip()
-        if text.lstrip("-").isdigit():
-            return int(text)
+        try:
+            return int(value.strip())
+        except (TypeError, ValueError, OverflowError):
+            return None
     return None
 
 

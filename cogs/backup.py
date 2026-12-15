@@ -560,9 +560,11 @@ def _payload_int(value: Any) -> int:
     if isinstance(value, int):
         return int(value)
     if isinstance(value, str):
-        text = value.strip()
-        if text.lstrip("-").isdigit():
-            return int(text)
+        # `isdigit()` は上付き数字（`²`）も真になり `--5` も通るため、変換自体を捕まえる。
+        try:
+            return int(value.strip())
+        except (TypeError, ValueError, OverflowError):
+            return 0
     return 0
 
 

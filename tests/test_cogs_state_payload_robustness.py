@@ -98,6 +98,9 @@ class _FakeAntiRaidCog:
         {"detection_id": 5.9, "user_id": 7},
         {"detection_id": 0, "user_id": 7},
         {"detection_id": float("inf"), "user_id": 7},
+        {"detection_id": "\u00b2", "user_id": 7},  # isdigit() は真だが int() が失敗する
+        {"detection_id": "--5", "user_id": 7},
+        {"detection_id": "9" * 5000, "user_id": 7},  # 変換上限を超える数字列
     ],
 )
 async def test_antiraid_release_with_broken_payload_answers_in_japanese(bot, db, payload):
@@ -159,7 +162,7 @@ async def test_embed_editability_rejects_broken_payload(db):
     assert "編集できません" in reason
 
 
-@pytest.mark.parametrize("stored", [True, 555.9, float("inf"), [555], {"id": 555}])
+@pytest.mark.parametrize("stored", [True, 555.9, float("inf"), [555], {"id": 555}, "\u00b2", "--555", "9" * 5000])
 async def test_embed_editability_rejects_non_integral_channel_records(db, stored):
     """`True`・小数・`Infinity` を黙って整数にしない（編集を許可しない）。"""
     await view_state.save(
@@ -209,7 +212,7 @@ async def test_embed_edit_open_with_broken_payload_answers_in_japanese(bot, db, 
 # --------------------------------------------------------------------------- #
 # バックアップ: 削除の確認ボタン
 # --------------------------------------------------------------------------- #
-@pytest.mark.parametrize("stored", ["not-a-number", True, float("inf"), 12.9])
+@pytest.mark.parametrize("stored", ["not-a-number", True, float("inf"), 12.9, "\u00b2", "--700", "9" * 5000])
 async def test_backup_delete_confirm_with_broken_guild_id_refuses(bot, db, stored):
     await view_state.save(
         db,
@@ -239,7 +242,10 @@ async def test_backup_delete_confirm_with_broken_guild_id_refuses(bot, db, store
 # --------------------------------------------------------------------------- #
 # レベル: XP リセットの確認ボタン
 # --------------------------------------------------------------------------- #
-@pytest.mark.parametrize("stored", ["everyone?", True, 12.9, float("inf"), 0, -3, [1], "MISSING"])
+@pytest.mark.parametrize(
+    "stored",
+    ["everyone?", True, 12.9, float("inf"), 0, -3, [1], "MISSING", "\u00b2", "--7", "9" * 5000],
+)
 async def test_levels_reset_with_broken_member_id_does_not_reset_everyone(bot, db, stored):
     await levels_service.add_xp(db, GUILD, 7, 100)
     await levels_service.add_xp(db, GUILD, 8, 100)
