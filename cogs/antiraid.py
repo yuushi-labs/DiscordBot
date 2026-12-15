@@ -267,6 +267,28 @@ async def _release_lockdown(bot: DiscordBot, guild: discord.Guild) -> tuple[int,
         return restored, remaining, finished, active.panel_message_id
 
 
+def _payload_id(value: object) -> int | None:
+    """`view_states` の payload から ID を厳密に読む（読めなければ `None`）。
+
+    `int()` は `True` を 1・`12.9` を 12 にしてしまうため、壊れた行・手で書き換えられた行で
+    **別の検知や別のメンバー**を操作してしまう。bool・小数・`Infinity`（JSON に書ける）・
+    正でない値・数字でない文字列はすべて「読めない」として扱う。
+    """
+    if isinstance(value, (bool, float)):
+        return None
+    if isinstance(value, int):
+        return value if value > 0 else None
+    if isinstance(value, str):
+        # `str.isdigit()` は上付き数字（`²`）も真になり、`int()` が失敗する。長すぎる数字列も
+        # `ValueError` になるため、事前判定ではなく変換自体を捕まえる。
+        try:
+            number = int(value.strip())
+        except (TypeError, ValueError, OverflowError):
+            return None
+        return number if number > 0 else None
+    return None
+
+
 class DetectionReleaseView(discord.ui.View):
     def __init__(self, cog: AntiRaid) -> None:
         super().__init__(timeout=None)
@@ -285,8 +307,20 @@ class DetectionReleaseView(discord.ui.View):
                 embed=error_embed("解除できません", "この検知ログの情報が見つかりません。"), ephemeral=True
             )
             return
-        detection_id = int(state.payload["detection_id"])
-        user_id = int(state.payload["user_id"])
+        # payload は DB の JSON。値が欠けている・数値でない状態（古い形式・手で書き換えられた
+        # 行など）でもボタンを落とさず、日本語でやり直しを案内する。
+        detection_id = _payload_id(state.payload.get("detection_id"))
+        user_id = _payload_id(state.payload.get("user_id"))
+        if detection_id is None or user_id is None:
+            logger.warning("検知ログの状態を読み取れませんでした guild=%s", interaction.guild_id)
+            await interaction.response.send_message(
+                embed=error_embed(
+                    "解除できません",
+                    "この検知ログの情報を読み取れませんでした。`/antiraid status` で状態を確認してください。",
+                ),
+                ephemeral=True,
+            )
+            return
         await interaction.response.defer()
 
         # 検知の解除（一度きり・guild/user 一致）は最初の 1 回だけ確定する。
@@ -662,6 +696,14 @@ class _PayloadMessage:
 
     async def delete(self) -> None:
         await self.channel.get_partial_message(self.id).delete()
+
+
+def _format_detected_at(value: Any) -> str:
+    """検知時刻を相対時刻にする（壊れた値でも `/antiraid status` を落とさない）。"""
+    moment = timeutil.parse_datetime(value)
+    if moment is None:
+        return "時刻不明"
+    return discord.utils.format_dt(moment, "R")
 
 
 def _parse_snowflake(value: str | None) -> int | None:
@@ -2793,8 +2835,7 @@ class AntiRaid(commands.Cog):
             field(embed, "一時スローモード", "なし", inline=False)
         if recent:
             lines = [
-                f"• {discord.utils.format_dt(datetime.fromisoformat(item.created_at), 'R')} "
-                f"<@{item.user_id}> `{item.rule}` → `{item.action}`"
+                f"• {_format_detected_at(item.created_at)} <@{item.user_id}> `{item.rule}` → `{item.action}`"
                 for item in recent
             ]
             field(embed, "最近の検知", "\n".join(lines), inline=False)
