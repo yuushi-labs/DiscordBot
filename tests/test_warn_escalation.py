@@ -1296,22 +1296,34 @@ async def test_a_cancel_during_the_action_is_uncertain_and_not_retried(bot, db: 
 LOG_CHANNEL = 9090
 
 
-def _log_channel(guild: MagicMock) -> MagicMock:
-    """処罰ログの送信先（`@everyone` が閲覧できない非公開のテキストチャンネル）。"""
+def _log_channel(guild: MagicMock, channel_id: int = LOG_CHANNEL) -> MagicMock:
+    """非公開のログチャンネル（処罰ログ・監査の送信先）を差し替える。
+
+    `guild.get_channel()` / `guild.fetch_channel()` は、**設定した ID で照会されたときだけ**
+    そのチャンネルを返す（実装が別の ID を照会しても、送信のアサーションが通らないように）。
+    """
     channel = MagicMock(spec=discord.TextChannel)
-    channel.id = LOG_CHANNEL
-    channel.mention = f"<#{LOG_CHANNEL}>"
-    channel.guild = SimpleNamespace(id=GUILD)
+    channel.id = channel_id
+    channel.mention = f"<#{channel_id}>"
+    channel.guild = guild
+
+    def permissions_for(target: object) -> discord.Permissions:
+        if target is guild.me:
+            # Bot 自身には送信と埋め込みの権限がある（公開判定には使わない）。
+            return discord.Permissions(view_channel=False, send_messages=True, embed_links=True)
+        return discord.Permissions(view_channel=False)
+
+    channel.permissions_for = MagicMock(side_effect=permissions_for)
     channel.send = AsyncMock()
-    channel.permissions_for = MagicMock(
-        side_effect=lambda target: (
-            discord.Permissions(view_channel=False, send_messages=True, embed_links=True)
-            if target is guild.me
-            else discord.Permissions.none()
-        )
-    )
-    guild.get_channel = MagicMock(return_value=channel)
-    guild.fetch_channel = AsyncMock(return_value=channel)
+
+    def get_channel(query: int) -> MagicMock | None:
+        return channel if query == channel_id else None
+
+    async def fetch_channel(query: int) -> MagicMock | None:
+        return channel if query == channel_id else None
+
+    guild.get_channel = MagicMock(side_effect=get_channel)
+    guild.fetch_channel = AsyncMock(side_effect=fetch_channel)
     return channel
 
 
@@ -1326,7 +1338,7 @@ async def test_a_cancel_during_the_post_action_dm_keeps_the_punishment_log(bot, 
     guild = _guild()
     member = _member()
     _attach(guild, member)
-    channel = _log_channel(guild)
+    channel = _log_channel(guild, LOG_CHANNEL)
     events: list[str] = []
     dm_count = 0
     channel.send = AsyncMock(side_effect=lambda **_: events.append("log"))
@@ -1380,7 +1392,7 @@ async def test_a_cancel_during_the_audit_log_keeps_the_punishment_log(bot, db: D
     guild = _guild()
     member = _member()
     _attach(guild, member)
-    channel = _log_channel(guild)
+    channel = _log_channel(guild, LOG_CHANNEL)
     events: list[str] = []
     channel.send = AsyncMock(side_effect=lambda **_: events.append("log"))
 
@@ -1441,7 +1453,7 @@ async def test_a_cancel_during_the_commit_keeps_the_applied_status_and_the_log(b
     guild = _guild()
     member = _member()
     _attach(guild, member)
-    channel = _log_channel(guild)
+    channel = _log_channel(guild, LOG_CHANNEL)
     events: list[str] = []
     channel.send = AsyncMock(side_effect=lambda **_: events.append("log"))
     member.send = AsyncMock(side_effect=lambda *_args, **_kwargs: events.append("dm:warn"))
@@ -1517,7 +1529,7 @@ async def test_a_cancel_during_the_punishment_log_completes_the_log_and_the_stat
     guild = _guild()
     member = _member()
     _attach(guild, member)
-    channel = _log_channel(guild)
+    channel = _log_channel(guild, LOG_CHANNEL)
     events: list[str] = []
     member.send = AsyncMock(side_effect=lambda *_args, **_kwargs: events.append("dm:warn"))
     actor = _member(member_id=9, position=40, permissions=discord.Permissions(manage_guild=True))
@@ -1570,6 +1582,90 @@ async def test_a_cancel_during_the_punishment_log_completes_the_log_and_the_stat
     assert member.timeout.await_count == 1
 
 
+async def test_repeated_cancellations_still_wait_for_the_mandatory_records(bot, db: Database, monkeypatch) -> None:
+    """キャンセルが繰り返し届いても、必須の記録（確定・処罰ログ）が済むまで待つ。
+
+    2 回目・3 回目のキャンセルで待機を打ち切ると、内側の確定タスクが未完了のまま
+    `/warn` だけが終わってしまう（`/restart` などで送信中の処罰ログが欠ける原因）。
+    内側がキャンセルされたときだけ、完了としては扱わずに待機を終える。
+    """
+    cog = bot.get_cog("Admin")
+    await guild_settings.update_settings(db, GUILD, dry_run=False, log_channel_id=LOG_CHANNEL)
+    guild = _guild()
+    member = _member()
+    _attach(guild, member)
+    channel = _log_channel(guild, LOG_CHANNEL)
+    events: list[str] = []
+    channel.send = AsyncMock(side_effect=lambda **_: events.append("log"))
+    member.send = AsyncMock(side_effect=lambda *_args, **_kwargs: events.append("dm:warn"))
+    actor = _member(member_id=9, position=40, permissions=discord.Permissions(manage_guild=True))
+    await warn_escalation.create_rule(
+        db, guild_id=GUILD, threshold=1, action="timeout", duration_seconds=600, enabled=True
+    )
+
+    entered = asyncio.Event()
+    release = asyncio.Event()
+    real_finish = warn_escalation.finish
+
+    async def _gated_finish(*args, **kwargs):
+        entered.set()
+        await release.wait()
+        saved = await real_finish(*args, **kwargs)
+        events.append("commit")
+        return saved
+
+    monkeypatch.setattr(warn_escalation, "finish", _gated_finish)
+
+    ctx = _ctx(bot, guild, actor)
+    task = asyncio.ensure_future(cog.warn.callback(cog, ctx, member, "荒らし"))
+    await asyncio.wait_for(entered.wait(), timeout=10)
+    for _ in range(3):
+        task.cancel()
+        await _deliver_cancellation()
+        assert not task.done(), "キャンセルが繰り返されても、必須の記録の完了を待ち続ける"
+    release.set()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    assert events == ["dm:warn", "commit", "log"]
+    firings = await warn_escalation.recent_firings(db, GUILD)
+    assert [firing.status for firing in firings] == [warn_escalation.STATUS_APPLIED]
+    channel.send.assert_awaited_once()
+    assert member.timeout.await_count == 1
+    ctx.send.assert_not_awaited()
+
+
+async def test_cog_unload_waits_for_a_pending_mandatory_log(bot, db: Database, monkeypatch) -> None:
+    """終了処理（`cog_unload()`）は、送信中の必須の記録の完了を待ってから DB を閉じる。
+
+    `/restart` などでプロセスが終わると `asyncio.run()` が残りのタスクをキャンセルするため、
+    何も待たなければ送信中の処罰ログが欠ける。上限（`FINALIZE_DRAIN_TIMEOUT`）を超えたら
+    諦めてログに残す。
+    """
+    admin_module = sys.modules["cogs.admin"]
+    monkeypatch.setattr(admin_module, "FINALIZE_DRAIN_TIMEOUT", 10.0)
+    cog = bot.get_cog("Admin")
+    release = asyncio.Event()
+    finished: list[str] = []
+
+    async def _pending_log() -> str:
+        await release.wait()
+        finished.append("log")
+        return ""
+
+    task = asyncio.create_task(_pending_log())
+    cog._finalize_tasks.add(task)
+    task.add_done_callback(cog._finalize_tasks.discard)
+
+    unload = asyncio.ensure_future(cog.cog_unload())
+    await _deliver_cancellation()
+    assert not unload.done(), "送信中の必須の記録があるうちは終了しない"
+    release.set()
+    await unload
+    assert finished == ["log"], "送信を終えてから終了する"
+    assert cog._finalize_tasks == set(), "終わったタスクは保持しない"
+
+
 async def test_a_kick_escalation_logs_once_and_has_no_post_action_dm(bot, db: Database) -> None:
     """キック・BAN のエスカレーションは予告 DM だけを処置の前に送り、処置後の DM は持たない。
 
@@ -1581,7 +1677,7 @@ async def test_a_kick_escalation_logs_once_and_has_no_post_action_dm(bot, db: Da
     guild = _guild()
     member = _member()
     _attach(guild, member)
-    channel = _log_channel(guild)
+    channel = _log_channel(guild, LOG_CHANNEL)
     dm_titles: list[str] = []
     log_titles: list[str] = []
 
@@ -1792,24 +1888,7 @@ async def test_warnrule_list_is_ephemeral_on_slash(bot, db: Database) -> None:
     assert ctx.reply.await_args.kwargs["ephemeral"] is True
 
 
-def _log_channel(guild: MagicMock) -> MagicMock:
-    """非公開のログチャンネル（`_log` の送信先）を差し替える。"""
-    channel = MagicMock(spec=discord.TextChannel)
-    channel.id = 555
-    channel.guild = guild
-
-    def permissions_for(target: object) -> discord.Permissions:
-        if target is guild.me:
-            # Bot 自身には送信と埋め込みの権限がある（公開判定には使わない）。
-            return discord.Permissions(send_messages=True, embed_links=True, view_channel=True)
-        return discord.Permissions(view_channel=False)
-
-    channel.permissions_for = MagicMock(side_effect=permissions_for)
-    channel.send = AsyncMock()
-    guild.get_channel = MagicMock(return_value=channel)
-    # 結果不明の通知は、送る直前に REST で宛先を取り直して非公開を確かめる。
-    guild.fetch_channel = AsyncMock(return_value=channel)
-    return channel
+# 結果不明の通知は、送る直前に REST で宛先を取り直して非公開を確かめる（`_log_channel()`）。
 
 
 def _uncertain_embed(channel: MagicMock) -> discord.Embed:
@@ -1831,7 +1910,7 @@ async def test_an_uncertain_firing_is_reported_for_manual_check(bot, db: Databas
     cog = bot.get_cog("Admin")
     await guild_settings.update_settings(db, GUILD, dry_run=False, log_channel_id=555)
     guild = _guild()
-    channel = _log_channel(guild)
+    channel = _log_channel(guild, 555)
     member = _member()
     _attach(guild, member)
     member.kick = AsyncMock(side_effect=discord.HTTPException(MagicMock(status=502), "Bad Gateway"))
@@ -1876,7 +1955,7 @@ async def test_an_uncertain_firing_shows_the_fallback_reason_everywhere(bot, db:
     cog = bot.get_cog("Admin")
     await guild_settings.update_settings(db, GUILD, dry_run=False, log_channel_id=555)
     guild = _guild()
-    channel = _log_channel(guild)
+    channel = _log_channel(guild, 555)
     member = _member()
     _attach(guild, member)
     member.timeout = AsyncMock(side_effect=discord.HTTPException(MagicMock(status=502), "Bad Gateway"))

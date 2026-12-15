@@ -44,6 +44,9 @@ logger = logging.getLogger(__name__)
 
 _T = TypeVar("_T")
 
+# 終了処理で、処置後の必須の記録（発動の確定・処罰ログ）の完了を待つ上限（秒）。
+FINALIZE_DRAIN_TIMEOUT = 5.0
+
 COLOR_DELETE = discord.Color.dark_red()
 
 # 確認の種類 → (見出し, 必要な Discord 権限)
@@ -192,20 +195,29 @@ async def _complete_mandatory(task: asyncio.Task[_T]) -> _T:
     タスクが終わるのを待ってから `CancelledError` を伝えるので、呼び出し側は「必須の記録が
     済んだか」を気にせず補完処理を書ける（済んでいれば `finish()` は `claimed` の行を
     更新しないので二重にもならない）。
+
+    キャンセルが**繰り返し**届いても、内側のタスクが終わるまでは待機を続ける（2 回目以降で
+    待機を打ち切ると、内側が未完了のまま呼び出し元だけが終わってしまう）。内側のタスク
+    そのものがキャンセルされたら（送信の途中で打ち切られた等）、完了としては扱わずに待機を
+    終える。内側がキャンセル以外の例外で終わっていた場合は、握りつぶさずログに残す。
     """
-    try:
-        return await asyncio.shield(task)
-    except asyncio.CancelledError:
-        # 内側の処理は止めない。完了を待ってから中断を伝える（必須の記録を失わない）。
-        # 待つ間に再びキャンセルされたら、内側の完了は待ち続けずに中断を伝える（内側の
-        # タスクはそのまま走り続ける）。内側がキャンセル以外の例外で終わっていた場合は、
-        # 握りつぶさずログに残す（補完処理は失敗しているので、運用で気付けるようにする）。
-        with contextlib.suppress(asyncio.CancelledError):
-            try:
-                await asyncio.shield(task)
-            except Exception:
-                logger.exception("必須の記録の処理が例外で終わりました")
-        raise
+    cancelled = False
+    while True:
+        try:
+            result = await asyncio.shield(task)
+        except asyncio.CancelledError:
+            if task.done():
+                # 内側のタスクそのものが中断された。これ以上待っても完了しない。
+                if not task.cancelled() and task.exception() is not None:
+                    logger.error("必須の記録の処理が例外で終わりました", exc_info=task.exception())
+                raise
+            # 内側はまだ走っている。キャンセルを記録して、完了するまで待機を続ける。
+            cancelled = True
+            continue
+        if cancelled:
+            # 必須の記録は済んだ。中断はここで伝える（呼び出し側は同じタスクの完了を待てばよい）。
+            raise asyncio.CancelledError
+        return result
 
 
 async def _settle_quietly(awaitable: Awaitable[object], *, action: str) -> None:
@@ -856,6 +868,10 @@ class Admin(commands.Cog):
     def __init__(self, bot: DiscordBot) -> None:
         self.bot = bot
         self._views: list[discord.ui.View] = []
+        # 処置後の必須の記録（発動の確定 → 処罰ログ）を書いているタスク。終了処理で
+        # 完了を待つために保持する（`/restart` などでプロセスが終わると、`asyncio.run()` が
+        # 残りのタスクをキャンセルし、送信中の処罰ログが欠けるため）。
+        self._finalize_tasks: set[asyncio.Task[str]] = set()
 
     async def cog_load(self) -> None:
         # 再起動前に実行中のまま残った確認を `interrupted` へ移し、二重処置を防ぐ。
@@ -876,6 +892,17 @@ class Admin(commands.Cog):
         for view in self._views:
             view.stop()
         self._views.clear()
+        # 処罰ログ（と発動の確定）を書いている最中なら、DB が閉じる前に片付ける。待ち続けると
+        # 終了が遅れるので上限を設け、超えたら記録を諦めたことをログに残す（`applied` は
+        # 確定済みなので、次の警告で再処置・再送はしない）。
+        pending = {task for task in self._finalize_tasks if not task.done()}
+        if pending:
+            _done, still_pending = await asyncio.wait(pending, timeout=FINALIZE_DRAIN_TIMEOUT)
+            if still_pending:
+                logger.warning(
+                    "処罰ログの送信を待てませんでした（未完了 %s 件）。サーバーを確認してください。",
+                    len(still_pending),
+                )
 
     # -- ログ ---------------------------------------------------------------
     async def _log(self, guild: discord.Guild, embed: discord.Embed) -> None:
@@ -1055,6 +1082,9 @@ class Admin(commands.Cog):
                     reason_text=reason_text,
                 )
             )
+            # 終了処理で完了を待てるよう保持する（終わったら外す）。
+            self._finalize_tasks.add(finalize)
+            finalize.add_done_callback(self._finalize_tasks.discard)
             note += await _complete_mandatory(finalize)
             # ここまでで発動 `applied` と処罰ログは残り終えている。以後のキャンセル（詳細監査ログ・
             # 処置後 DM）は必須の記録を巻き込まない。
@@ -1088,8 +1118,10 @@ class Admin(commands.Cog):
                 finished = True
                 if finalize is not None:
                     # 必須の記録（確定・処罰ログ）の処理中だった。そのタスクの完了を待つ
-                    # （`_complete_mandatory()` が中断を後回しにしているので、二重には走らない）。
-                    await _settle_quietly(asyncio.shield(finalize), action="必須の記録の完了待ち")
+                    # （`_complete_mandatory()` が中断を後回しにしているので二重には走らず、
+                    # キャンセルが繰り返し届いても内側が終わるまで待機を続ける）。
+                    with contextlib.suppress(asyncio.CancelledError):
+                        await _complete_mandatory(finalize)
                 else:
                     await _settle_quietly(
                         self._finish_escalation(
