@@ -142,9 +142,10 @@ class LevelsResetView(discord.ui.View):
             )
             return
         raw_member_id = state.payload.get("member_id")
-        member_id = _payload_member_id(raw_member_id)
+        member_id = _payload_member_id(raw_member_id) if "member_id" in state.payload else _UNREADABLE
         if member_id is _UNREADABLE:
-            # 読めない ID を「全員」と解釈すると対象外まで消してしまうため、何もせず止める（fail-closed）。
+            # 対象が「読めない」だけでなく「項目ごと欠けている」場合も、全員リセットとは解釈しない。
+            # 1 人だけの確認が壊れていただけで全員の XP を消してしまうため（fail-closed）。
             await view_state.release_claim(db, interaction.message.id, token=state.payload.get("claim_token"))
             await interaction.followup.send(
                 embed=error_embed(

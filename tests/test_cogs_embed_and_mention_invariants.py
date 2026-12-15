@@ -65,6 +65,9 @@ def assert_embed_within_limits(embed: discord.Embed, *, label: str) -> None:
     assert len(embed.description or "") <= LIMITS["description"], f"{label}: description"
     assert len(embed.fields) <= LIMITS["fields"], f"{label}: fields"
     total = len(embed.title or "") + len(embed.description or "")
+    if embed.author and embed.author.name:
+        assert len(embed.author.name) <= LIMITS["title"], f"{label}: author name"
+        total += len(embed.author.name)
     if embed.footer and embed.footer.text:
         assert len(embed.footer.text) <= LIMITS["footer"], f"{label}: footer"
         total += len(embed.footer.text)
@@ -280,6 +283,16 @@ def test_safe_text_neutralises_mentions_and_markdown(sanitize):
     assert "<@&123456789012345678>" not in text
     assert "**太字**" not in text
     assert "`code`" not in text
+
+
+def test_info_safe_text_also_breaks_channel_links():
+    """`/serverinfo` の説明などは本文ではないので、チャンネルリンクも有効にしない。
+
+    （`starboard` などの転載本文は意図したチャンネルリンクを残すため、ここだけ別扱い。）
+    """
+    text = info_cog._safe_text("<#123456789012345678> を見てください")
+    assert "<#123456789012345678>" not in text
+    assert "を見てください" in text
 
 
 def test_info_embeds_escape_other_peoples_names():

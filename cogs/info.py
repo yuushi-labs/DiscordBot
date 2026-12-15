@@ -31,9 +31,11 @@ def _safe_text(value: object) -> str:
     表示名やサーバー名は本人以外も自由に付けられるため、`**` や `<@123>` をそのまま
     出すと、Bot の案内を装った見た目や壊れたメンション表示になる。`levels`・`logging`・
     `starboard` と同じく `escape_mentions` / `escape_markdown` を通す（表示上の違いはない）。
+    `escape_mentions` は `@` 始まりしか崩さないため、チャンネルリンク `<#123>` は
+    ここだけ別に崩す（サーバーの説明に埋め込まれたチャンネル参照を有効にしない）。
     """
     text = discord.utils.escape_mentions(str(value))
-    return discord.utils.escape_markdown(text)
+    return discord.utils.escape_markdown(text).replace("<#", "<\u200b#")
 
 
 def dashboard_public_url(settings: object | None) -> tuple[str, bool]:

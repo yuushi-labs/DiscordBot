@@ -239,16 +239,17 @@ async def test_backup_delete_confirm_with_broken_guild_id_refuses(bot, db, store
 # --------------------------------------------------------------------------- #
 # レベル: XP リセットの確認ボタン
 # --------------------------------------------------------------------------- #
-@pytest.mark.parametrize("stored", ["everyone?", True, 12.9, float("inf"), 0, -3, [1]])
+@pytest.mark.parametrize("stored", ["everyone?", True, 12.9, float("inf"), 0, -3, [1], "MISSING"])
 async def test_levels_reset_with_broken_member_id_does_not_reset_everyone(bot, db, stored):
     await levels_service.add_xp(db, GUILD, 7, 100)
     await levels_service.add_xp(db, GUILD, 8, 100)
+    payload: dict = {} if stored == "MISSING" else {"member_id": stored}
     await view_state.save(
         db,
         message_id=MESSAGE,
         guild_id=GUILD,
         kind=levels_cog.RESET_KIND,
-        payload={"member_id": stored},
+        payload=payload,
     )
     interaction = _interaction(
         bot,
