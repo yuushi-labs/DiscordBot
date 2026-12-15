@@ -363,7 +363,7 @@ class BackupDeleteView(discord.ui.View):
             )
             return
         payload = state.payload or {}
-        if int(payload.get("guild_id") or 0) != interaction.guild.id:
+        if _payload_int(payload.get("guild_id")) != interaction.guild.id:
             await interaction.response.send_message(
                 embed=error_embed("削除できません", "この確認は別のサーバーのものです。"),
                 ephemeral=True,
@@ -550,13 +550,22 @@ def _restore_lock(client: Any, guild_id: int) -> asyncio.Lock:
 
 
 def _payload_int(value: Any) -> int:
-    """`view_states` の payload から整数を読む（壊れた値は 0 として扱う＝一致しない）。"""
-    if isinstance(value, bool):
+    """`view_states` の payload から整数を読む（壊れた値は 0 として扱う＝一致しない）。
+
+    `int()` は `True` を 1・`12.9` を 12 にし、`Infinity`（JSON に書ける）では
+    `OverflowError` を投げるため、bool・小数・読めない値はすべて 0 として扱う。
+    """
+    if isinstance(value, (bool, float)):
         return 0
-    try:
-        return int(value or 0)
-    except (TypeError, ValueError):
-        return 0
+    if isinstance(value, int):
+        return int(value)
+    if isinstance(value, str):
+        # `isdigit()` は上付き数字（`²`）も真になり `--5` も通るため、変換自体を捕まえる。
+        try:
+            return int(value.strip())
+        except (TypeError, ValueError, OverflowError):
+            return 0
+    return 0
 
 
 def _state_problem(state: view_state.ViewState | None, guild_id: int, backup_id: int) -> str | None:

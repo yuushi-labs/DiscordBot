@@ -56,6 +56,9 @@ def _parse_ids(raw: str | None) -> list[int]:
         return []
     result: list[int] = []
     for value in values if isinstance(values, list) else []:
+        # `bool` は ID ではない（JSON の `true` がユーザー ID 1 にならないようにする）。
+        if isinstance(value, bool):
+            continue
         try:
             result.append(int(value))
         except (TypeError, ValueError):
@@ -241,7 +244,7 @@ async def due(db: Database, *, now: datetime | None = None, limit: int = 10) -> 
             "SELECT * FROM giveaways WHERE ended = 0 AND message_id > ? ORDER BY message_id ASC LIMIT 200",
             (last_id,),
         )
-        rows = await cursor.fetchall()
+        rows = list(await cursor.fetchall())
         await cursor.close()
         if not rows:
             break

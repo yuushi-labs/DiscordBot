@@ -506,12 +506,12 @@ async def update_settings(
         # 管理者/Mod・除外・隔離が、自動付与やロールパネル（誰でも取れる）と重ならないこと。
         # 実際に値が変わった項目だけを検査し、保存済みの旧データで無関係な保存を止めない。
         changed_roles: set[str] = set()
-        for key, values, current_values in (
+        for key, role_ids, current_values in (
             ("admin_role_ids", admin_ids, current.admin_role_ids),
             ("exempt_role_ids", exempt_ids, current.exempt_role_ids),
             ("quarantine_role_id", [quarantine_id], [current.quarantine_role_id]),
         ):
-            if key in fields and set(values) != set(current_values):
+            if key in fields and set(role_ids) != set(current_values):
                 changed_roles.add(key)
         if changed_roles:
             groups = await role_conflicts.current_role_groups(db, guild_id)
