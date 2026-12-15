@@ -836,6 +836,10 @@ async def recheck(db: Database, guild_id: int, rule: WarnRule) -> tuple[str | No
     設定とルールを別々に読むと、その間の変更（OFF を読んだ直後にドライランが ON に
     なった等）を見落とすので、`db.read()` 1 回の中で両方を読む（書き込みの commit と
     排他されるため、2 つの問い合わせが同じ状態を見る）。
+
+    成功（`(None, "")`）は**その 1 件の処置開始を確定する**確定点（境界仕様）。確定のあとに
+    設定が変わっても開始済みの 1 件は実行され得るが、次の `/warn` からは新しい設定が適用される。
+    ここは読み取りだけで Discord API の I/O を伴わないため、ロックを保持したまま待つことはない。
     """
     async with db.read() as conn:
         cursor = await conn.execute("SELECT dry_run FROM guild_settings WHERE guild_id = ?", (int(guild_id),))

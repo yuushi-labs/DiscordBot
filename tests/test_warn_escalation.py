@@ -691,6 +691,57 @@ async def test_a_dry_run_switched_on_while_fetching_the_member_stops_the_action(
     member.kick.assert_awaited_once()
 
 
+async def test_a_dry_run_switched_on_after_the_recheck_does_not_stop_the_started_firing(
+    bot, db: Database, monkeypatch
+) -> None:
+    """`recheck()` の成功が処置開始の確定点（TOCTOU の境界）。
+
+    処置 API（キック）を呼んだ時点＝`recheck()` が成功して開始を確定した直後に、Web からドライランが
+    ON になっても、**開始済みのその 1 件は実行され**、続く `/warn`（別のルール）は新しい設定どおり
+    止まる（確保もしない）。
+    """
+    cog = bot.get_cog("Admin")
+    await guild_settings.update_settings(db, GUILD, dry_run=False)
+    guild = _guild()
+    member = _member()
+    _attach(guild, member)
+
+    async def kick(*_args: object, **_kwargs: object) -> None:
+        # 処置 API を呼んだ時点で、Web からドライランが ON になった（確定後の設定変更）。
+        await guild_settings.update_settings(db, GUILD, dry_run=True)
+
+    member.kick = AsyncMock(side_effect=kick)
+    # `recheck()` の成功時点では、まだドライランではなかったことを記録する。
+    rechecked: list[bool] = []
+    original_recheck = warn_escalation.recheck
+
+    async def recheck(database: Database, guild_id: int, rule: warn_escalation.WarnRule):
+        rechecked.append((await guild_settings.get_settings(database, guild_id)).dry_run)
+        return await original_recheck(database, guild_id, rule)
+
+    monkeypatch.setattr(warn_escalation, "recheck", recheck)
+    actor = _member(member_id=9, position=40, permissions=discord.Permissions(manage_guild=True))
+    await warn_escalation.create_rule(db, guild_id=GUILD, threshold=1, action="kick", enabled=True)
+    await warn_escalation.create_rule(db, guild_id=GUILD, threshold=2, action="ban", enabled=True)
+
+    ctx = _ctx(bot, guild, actor)
+    await cog.warn.callback(cog, ctx, member, "荒らし")
+    assert rechecked and rechecked[-1] is False, "処置開始の確定点（recheck）ではまだドライランではない"
+    assert member.kick.await_count == 1, "開始済みのその 1 件は実行される"
+    assert "自動処置を実行しました" in ctx.send.await_args.kwargs["embed"].description
+    firings = await warn_escalation.recent_firings(db, GUILD)
+    assert [(firing.status, firing.action) for firing in firings] == [("applied", "kick")]
+
+    # 続く `/warn` は新しい設定（ドライラン）どおり止まり、確保もしない。
+    ctx = _ctx(bot, guild, actor)
+    await cog.warn.callback(cog, ctx, member, "荒らし")
+    guild.ban.assert_not_awaited()
+    description = ctx.send.await_args.kwargs["embed"].description
+    assert "ドライラン中のため自動処置は行いません" in description
+    assert "警告 2 回" in description, "次の段階（BAN）の予定は出る"
+    assert len(await warn_escalation.recent_firings(db, GUILD)) == 1, "新しい設定のあとは確保もしない"
+
+
 async def test_a_timeout_rechecks_the_settings_right_before_the_action(bot, db: Database) -> None:
     """タイムアウト（予告 DM をしない経路）でも、処置 API の直前に設定を確かめ直す。"""
     cog = bot.get_cog("Admin")
@@ -1250,8 +1301,9 @@ async def test_an_uncertain_firing_is_reported_for_manual_check(bot, db: Databas
 
 
 async def test_an_uncertain_firing_shows_the_fallback_reason_everywhere(bot, db: Database) -> None:
-    """ルールの理由が空のときは、処置 API に渡したフォールバックの理由を発動記録・監査・
-    ログチャンネルの Embed のすべてで同じように出す（実際の処置と違う「理由なし」にしない）。"""
+    """ルールの理由が空のときは、処置 API に渡したフォールバックの理由を発動記録・監査ログ・
+    ログチャンネルの Embed・`/warn` の応答の **4 出力すべてで同じように**出す
+    （実際の処置と違う「理由なし」にしない）。"""
     from services import logging as audit_service
 
     await audit_service.save_config(db, GUILD, enabled=True, log_channel_id=555)
@@ -1272,6 +1324,12 @@ async def test_an_uncertain_firing_shows_the_fallback_reason_everywhere(bot, db:
     await cog.warn.callback(cog, ctx, member, "荒らし")
     fallback = "警告の累積（1 回）"
     assert member.timeout.await_args.kwargs["reason"] == fallback, "処置 API にはフォールバックの理由"
+
+    # `/warn` の応答（4 出力目): 結果不明でも、処置に使った理由を同じように出す。
+    reply = ctx.send.await_args.kwargs["embed"].description
+    assert "結果が不明" in reply
+    assert f"理由: {fallback}" in reply
+    assert "理由なし" not in reply
 
     # 発動記録: 結果不明で、処置に使った理由も残る。
     firings = await warn_escalation.recent_firings(db, GUILD)

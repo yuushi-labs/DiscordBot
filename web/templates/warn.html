@@ -16,7 +16,7 @@
 
 {% if saved == '1' %}<p class="alert alert-ok">警告ルールの設定を保存しました。次の警告から反映されます（Bot の再起動は不要です）。</p>{% endif %}
 {% if error %}<p class="alert alert-error">{{ error }}</p>{% endif %}
-{% if not can_manage %}<p class="alert alert-warn">警告ルールの追加・変更・削除は「サーバー管理」権限（または管理者）だけが行えます（Discord の <code>/warnrule</code> と同じ権限です）。</p>{% endif %}
+{% if not can_manage %}<p class="alert alert-warn">警告ルールの追加・変更・ON/OFF・削除には、<b>「サーバー管理」（<code>MANAGE_GUILD</code>・管理者）</b>に加えて、<b>その処置と同じ Discord 権限</b>が必要です（タイムアウトは「メンバーをタイムアウト」（<code>MODERATE_MEMBERS</code>）・キックは「メンバーをキック」（<code>KICK_MEMBERS</code>）・BAN は「メンバーをBAN」（<code>BAN_MEMBERS</code>）。Discord の <code>/warnrule</code> と同じで、自動処置は Bot の権限で実行されます）。</p>{% endif %}
 {% if settings.dry_run %}<p class="alert alert-warn">このサーバーはお試し監視モード（ドライラン）です。条件を満たしても実際の処置は行いません（発動の予約も作りません。ドライランを OFF にしたあとの警告から発動します）。ドライランの予定は <code>/warn</code> の応答と、詳細監査ログが ON の場合は監査ログ（<code>warn_escalation</code>）に残り、下の「最近の発動」には表示されません。</p>{% endif %}
 
 <section class="card">
@@ -25,8 +25,10 @@
     サーバー所有者・Bot 自身・Bot アカウント・Bot 以上/同位のロールを持つ人・管理者/Mod ロール・
     除外ロール・「管理者」「サーバー管理」権限を持つ人には、自動処置を行いません。該当した場合は
     「見送り」として理由を残します。判定できない場合も処置しません（fail-closed）。
-    また、ルールを変える人には、その処置と同じ Discord の権限（タイムアウトは「メンバーをタイムアウト」・
-    キック・BAN はそれぞれの権限）を求めます（自動処置は Bot の権限で実行されるため）。
+    また、ルールの作成・変更・ON/OFF・削除には、「サーバー管理」（<code>MANAGE_GUILD</code>・管理者）に加えて、
+    <b>その処置と同じ Discord の権限</b>を求めます（タイムアウトは「メンバーをタイムアウト」（<code>MODERATE_MEMBERS</code>）・
+    キックは「メンバーをキック」（<code>KICK_MEMBERS</code>）・BAN は「メンバーをBAN」（<code>BAN_MEMBERS</code>）。
+    自動処置は Bot の権限で実行されるため、自分では実行できない処置のルールは作れません）。
   </p>
 </section>
 
@@ -175,7 +177,9 @@
     除外による見送りは記録として残り、やり直しません。
     <strong>結果不明（要確認）</strong>は、処置の途中で応答が途切れた・処理が中断された回です。Discord 側で実際に
     処置されたか分からないため、タイムアウト・退出・BAN の有無をサーバーで確認してください（同じ段階は自動では
-    やり直しません）。確認が済んだら、そのままで問題ありません（再度処置したいときはルールを見直してください）。
+    やり直しません）。結果不明をこの画面から別の状態に書き換える機能はありません（履歴は結果不明のまま残します）。
+    確認のうえ必要なら手動で処置・解除してください（処罰履歴は <code>/history</code> でも照合できます）。確認が済んでも自動では何も変えず、同じ段階をあらためて自動で
+    動かしたいときはルールを見直してください（同じ人には一度発動済みなので、しきい値の変更や別の段階の追加で対応します）。
     ドライラン中は処置も確保もせず、予定だけを `/warn` の応答と、詳細監査ログが ON の場合の監査ログ
     （`warn_escalation`）に残します（この表には出ません）。
   </p>

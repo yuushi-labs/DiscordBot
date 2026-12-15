@@ -125,6 +125,23 @@ def test_warn_page_is_403_without_permission(seeded, snapshot):  # noqa: F811
         assert client.get(f"/guilds/{NO_PERMISSION_GUILD}/warn").status_code == 403
 
 
+def test_warn_page_shows_the_per_action_permissions(seeded, snapshot):  # noqa: F811
+    """ルールの変更に必要な権限を、「サーバー管理」だけでなく処置ごとの権限も分かる形で出す。"""
+    with TestClient(_app(seeded)) as client:
+        login(client)
+        page = client.get(f"/guilds/{MANAGE_GUILD_ONLY}/warn").text
+    assert "MANAGE_GUILD" in page and "サーバー管理" in page
+    # タイムアウト・キック・BAN のそれぞれの Discord 権限も示す（ルールの変更に必要）。
+    for label in ("メンバーをタイムアウト", "メンバーをキック", "メンバーをBAN"):
+        assert label in page, label
+    for permission in ("MODERATE_MEMBERS", "KICK_MEMBERS", "BAN_MEMBERS"):
+        assert permission in page, permission
+    assert "ON/OFF" in page, "ON/OFF の切り替えにも同じ権限が要ることを伝える"
+    # 結果不明は画面から状態を書き換えず、Discord と `/history` で確かめる運用を案内する。
+    assert "別の状態に書き換える機能はありません" in page
+    assert "/history" in page
+
+
 # --------------------------------------------------------------------------- #
 # 追加
 # --------------------------------------------------------------------------- #

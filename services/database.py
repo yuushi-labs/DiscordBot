@@ -911,9 +911,12 @@ ALTER TABLE announcements ADD COLUMN last_sent_slot TEXT;
 # - `warn_rule_firings` は発動の記録。`UNIQUE (guild_id, rule_id, user_id)`（`status != 'failed'`
 #   の部分索引）で **同じルールを同じ人に二度発動しない**（同時に警告が来ても 1 件だけが確保できる）。
 #   確保（`claimed`）→ 実行結果（`applied` / `skipped` / `failed` / `uncertain`）を同じ行に残す。
-#   `failed`（Bot の権限不足など、処置が Discord に飛んでいないことが確実な失敗。`uncertain` も含む）
-#   だけを索引の対象外にし、次の警告でもう一度だけ試せるようにする。`uncertain`（結果不明。処置 API 後の
-#   応答喪失・キャンセル・`claimed` の 15 分超過）は部分索引に入れて自動再試行しない（二重処置を避ける）。
+#   部分索引の条件 `WHERE status != 'failed'` には `claimed` / `applied` / `skipped` とともに
+#   **`uncertain`（結果不明）も含まれる**。これは、Discord の処置が成立している可能性がある結果不明の
+#   段階を二度確保させず、自動再試行しないようにする意図（警告のたびにやり直して二重処置・DM の重複を
+#   起こさない）。自動でやり直してよいのは「Discord に飛んでいないことが確実な失敗」だけなので、
+#   `failed`（Bot の権限不足・より長いタイムアウト中・REST の一時的な失敗など）だけを索引の対象外にし、
+#   次の警告でもう一度だけ試せるようにする。
 SCHEMA_V27 = """
 CREATE TABLE IF NOT EXISTS warn_rules (
     id               INTEGER PRIMARY KEY AUTOINCREMENT,

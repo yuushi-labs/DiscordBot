@@ -961,9 +961,12 @@ class Admin(commands.Cog):
                 )
                 note = "" if saved else "（発動の記録を保存できませんでした）"
                 if status == warn_escalation.STATUS_UNCERTAIN:
+                    # 処置に使った理由（ルールの理由、空ならフォールバック）も応答に出す
+                    # （発動記録・監査ログ・ログチャンネルの Embed と同じ理由で照合できるように）。
                     return (
                         f"自動処置の結果が不明です: {failure}"
-                        f"（予定: {rule.label}。Discord で実際に行われたか確認してください）{note}"
+                        f"（予定: {rule.label}。理由: {reason_text}。"
+                        f"Discord で実際に行われたか確認してください）{note}"
                     )
                 if status == warn_escalation.STATUS_SKIPPED:
                     return f"自動処置は見送りました: {failure}（予定: {rule.label}）{note}"
@@ -1046,7 +1049,11 @@ class Admin(commands.Cog):
                     reason_text=reason_text,
                 )
                 note = "" if saved else "（発動の記録を保存できませんでした）"
-            return f"自動処置の実行中にエラーが発生しました（結果は `/history` で確認してください）。{note}"
+            # 結果が不明なとき（処置 API を呼んだあと）は、処置に使った理由も応答に添える。
+            reason_note = f"理由: {reason_text}。" if action_started and reason_text else ""
+            return (
+                f"自動処置の実行中にエラーが発生しました（{reason_note}結果は `/history` で確認してください）。{note}"
+            )
         finally:
             if not finished:
                 # 想定外の経路（キャンセル等）でも `claimed` を残さない。

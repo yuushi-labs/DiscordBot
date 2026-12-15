@@ -451,8 +451,9 @@
 - **利用元**: `cogs/admin.py`（`/warn` のあと、`/warnrule`）、Web（機能設定の警告ルール画面）。
 - **扱うテーブル**: `warn_rules` / `warn_rule_firings`。
 - **発動の考え方**: 警告 1 件につき最大 1 ルール。条件（しきい値・対象期間）を満たす**未発動**のルールから、いちばん高いしきい値（同点は重い処置）を選ぶ。同じルールは同じユーザーに 1 回だけ（`claim()` の一意索引）。`failed` の行は索引の対象外なので、次の警告でもう一度だけ試す。実際の処置（Discord API）は Cog 側。
-- **結果の状態**: `applied`（実行済み）/ `skipped`（見送り・恒久）/ `failed`（処置が Discord に飛んでいないことが確実な失敗。次の警告で 1 回だけやり直す）/ `uncertain`（結果不明。処置 API を呼んだあとの応答喪失・例外・キャンセルや `claimed` の 15 分超過。**自動ではやり直さない**ので、スタッフが Discord 側で実際に処置されたか確認し、必要なら手で対応する）。
+- **結果の状態**: `applied`（実行済み）/ `skipped`（見送り・恒久）/ `failed`（処置が Discord に飛んでいないことが確実な失敗。次の警告で 1 回だけやり直す）/ `uncertain`（結果不明。処置 API を呼んだあとの応答喪失・例外・キャンセルや `claimed` の 15 分超過。**自動ではやり直さない**ので、スタッフが Discord 側で実際に処置されたか確認し、必要なら手で対応する）。**`uncertain` を UI（コマンド・Web）から別のステータスへ書き換える機能は持たない**（履歴を書き換えると二重処置の判断材料が失われるため）。`uncertain` のまま履歴に残し、運用者が Discord 側の処置状態（タイムアウト・退出・BAN）と `/history` の処罰履歴を確認して手動で対応する（確認しても自動では何も変えない）。
 - **確保の取り消し**: Discord に何も要求せずに中止した回（処置の直前にドライランへ切り替わった・ルールが OFF/変更/削除された）は `abandon()` で `claimed` 行を消す。記録も試行枠も残さないので、次の警告で同じ段階をやり直せる。
+- **処置開始の確定点**: `recheck()` の成功が「その 1 件の処置開始」の確定点。その直後に Web 等で `dry_run=True` へ切り替わっても開始済みの 1 件は実行され得るが、次の `/warn` からは新しい設定が適用される（このモジュールは Discord API を呼ばず、`recheck()` も読み取りだけなのでロックを保持しない）。
 
 ### 公開関数
 
@@ -466,7 +467,7 @@
 | `await plan(db, guild_id, user_id)` | 次に発動するルール（`Escalation(rule, warn_count)`）を選ぶ |
 | `await claim(db, escalation, user_id=)` / `await finish(db, firing_id, status=, reason=, rule_id=)` / `await abandon(db, firing_id)` | 発動の確保（同一トランザクションでルールと対象期間内の警告数を読み直し、食い違えば確保しない。二重処置を防ぐ）/ 結果の記録（`applied` は**発動行の**ルールの発動回数も加算。`rule_id` を明示して発動行と食い違えば `WarnRuleError` で拒否し、どちらも更新しない）/ 処置せずに中止した確保の取り消し（`claimed` の行だけを消す） |
 | `await recent_firings(...)` / `await firings_for_user(...)` | 発動履歴（画面・一覧用） |
-| `await recheck(db, guild_id, rule)` | 処置の直前の最終確認（ドライランとルールを同じ読み取りで確かめ、`("dry_run" | "rule" | None, 理由)` を返す） |
+| `await recheck(db, guild_id, rule)` | 処置の直前の最終確認（ドライランとルールを同じ読み取りで確かめ、`("dry_run" | "rule" | None, 理由)` を返す）。成功したらその 1 件の処置開始を確定し、以後の設定変更は次の `/warn` から適用する（読み取りのみでロックを保持しない） |
 | `parse_duration(value, unit)` / `parse_duration_text(text)` / `parse_window_text(text)` | `10分`・`1時間30分`・`7日`・`全期間` の解釈 |
 
 ## services/punishment_notice.py — 処罰 DM の文面
