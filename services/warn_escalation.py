@@ -27,7 +27,7 @@ import sqlite3
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 
-from services import moderation
+from services import moderation, tuning
 from services.database import Database, clamp_limit
 
 ACTION_TIMEOUT = moderation.ACTION_TIMEOUT
@@ -825,6 +825,42 @@ async def abandon(db: Database, firing_id: int) -> bool:
         removed = bool(cursor.rowcount)
         await cursor.close()
     return removed
+
+
+async def recheck(db: Database, guild_id: int, rule: WarnRule) -> tuple[str | None, str]:
+    """処置 API を呼ぶ直前に、ドライランとルールを**同じ読み取り**で確かめる。
+
+    戻り値は `(中止の種類, 理由)`。種類は `None`（続行）/ `"dry_run"`（ドライランへ切替）/
+    `"rule"`（ルールが OFF・削除・変更された）。
+
+    設定とルールを別々に読むと、その間の変更（OFF を読んだ直後にドライランが ON に
+    なった等）を見落とすので、`db.read()` 1 回の中で両方を読む（書き込みの commit と
+    排他されるため、2 つの問い合わせが同じ状態を見る）。
+    """
+    async with db.read() as conn:
+        cursor = await conn.execute("SELECT dry_run FROM guild_settings WHERE guild_id = ?", (int(guild_id),))
+        settings_row = await cursor.fetchone()
+        await cursor.close()
+        cursor = await conn.execute(
+            "SELECT * FROM warn_rules WHERE guild_id = ? AND id = ?", (int(guild_id), int(rule.id))
+        )
+        rule_row = await cursor.fetchone()
+        await cursor.close()
+    dry_run = bool(settings_row["dry_run"]) if settings_row is not None else tuning.DEFAULT_DRY_RUN
+    if dry_run:
+        return "dry_run", "処置の直前にドライランへ切り替わったため、処置を行いませんでした。"
+    if rule_row is None:
+        return "rule", "処置の直前にルールが削除されたため、処置を行いませんでした。"
+    latest = _row(rule_row)
+    if not latest.enabled:
+        return "rule", "処置の直前にルールが OFF になったため、処置を行いませんでした。"
+    if latest.revision != rule.revision or (latest.threshold, latest.action, latest.duration_seconds) != (
+        rule.threshold,
+        rule.action,
+        rule.duration_seconds,
+    ):
+        return "rule", "処置の直前にルールが変更されたため、処置を行いませんでした。"
+    return None, ""
 
 
 async def recent_firings(db: Database, guild_id: int, *, limit: int = 10) -> list[Firing]:

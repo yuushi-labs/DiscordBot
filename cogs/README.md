@@ -214,7 +214,7 @@
 | `/warnrule add` | ハイブリッド | `manage_guild`＋その処置の権限（timeout = `moderate_members` / kick = `kick_members` / ban = `ban_members`） | ルールの追加（既定 OFF） | `threshold` `action` `duration` `window` `reason` |
 | `/warnrule edit` | ハイブリッド | `manage_guild`＋変更後の処置の権限（同上） | 指定した項目だけ変更（同時編集は `revision` で検知） | `rule_id` ほか任意 |
 | `/warnrule toggle` | ハイブリッド | `manage_guild`＋現在の処置の権限（同上） | ON / OFF（応答に「変更前 → 変更後」） | `rule_id` `state`（省略で反転） |
-| `/warnrule remove` | ハイブリッド | `manage_guild`＋削除するルールの処置の権限（同上） | ルールの削除（発動の記録は残す） | `rule_id` |
+| `/warnrule remove` | ハイブリッド | `manage_guild`＋削除するルールの処置の権限（同上） | ルールの削除（発動の記録は残す。明示した `revision` がその世代と一致するときだけ、省略時はコマンドが読み取った世代から変わっていないときだけ削除） | `rule_id` `revision`（任意） |
 
 - 破壊的操作は確認 Button を出し、理由は Modal でも入力できる。実行時はコマンドと同じ操作別の Discord 権限（BAN = `ban_members` / Kick = `kick_members` / 一括削除 = `manage_messages` / ロック = `manage_channels`）を `ensure_action` で再検証する。
 - 確認状態は `view_states` の `payload.status` を `pending` → `executing` / `canceled` へ原子的に遷移させ、実行とキャンセルを排他する。失敗時は `pending` に戻して再試行できる。実行中のまま残った確認（プロセス停止など）は起動時に `interrupted`（結果不明）へ移し、二重処置せず「結果を確認してください」と案内する。状態の確保より先に `defer()` する（`defer` の失敗で `executing` を残さない）。
@@ -223,7 +223,7 @@
 - `/lock`・`/unlock`・`/panic` は `@everyone` の既存上書きを保ち、`send_messages` だけを変更／復元する。
 - BAN・Kick の成功時もログチャンネルへ理由付きの処罰ログを送る。処罰は頻度が低いので、送信の直前に `fetch_private_log_channel()` で宛先を Discord から取り直し、`@everyone` から閲覧できないことを確認する（公開・削除済み・判定不能なら送らずに警告ログだけ残す）。削除・編集などメッセージごとの監査ログは API 呼び出しを増やさないよう、キャッシュの権限で同じ判定をする（`cogs/logging.py` の送信直前チェックと同じ）。`cog_unload()` では確認 View を `stop()` する。
 - `/warn` は履歴の保存自体が主処理なので、保存に失敗したときは DM も成功表示もせず、保存失敗と再試行を案内する。
-- **警告の累積オート処置（Warn Escalation）**: `/warn` で警告を記録したあと（本人への DM のあと）、`services/warn_escalation.plan()` で条件を満たす**未発動**のルールのうち、いちばん高いしきい値（同点は重い処置）を 1 つだけ選び、`claim()` で確保できた 1 件だけがタイムアウト・キック・BAN を行う（同時の警告でも二重処置しない。`claim()` はルールを読み直し、選んだあとの OFF・変更・削除では発動しない）。対象側の安全保護は `escalation_target_problem()`（サーバー所有者・Bot 自身・Bot アカウント・Bot 以上/同位のロール・管理者/Mod ロール・除外ロール・`administrator` / `manage_guild` 権限 → **処置しない**）と `escalation_bot_permission_problem()`（Bot の権限不足 → 実行しない）で行い、処置の直前にメンバーを取り直して判定する（fail-closed）。見送り・失敗の理由は `finish()` で記録し、失敗は `MAX_ATTEMPTS`（2 回）で打ち切り、中断した `claimed` は 15 分後にやり直せる。タイムアウトは既存の長いものを短くしない。ルールの変更（`/warnrule`・Web）には処置ごとの Discord 権限（`moderate_members` / `kick_members` / `ban_members`）も要求し、変更は `warn_rule_admin_action` として監査する。ギルドがドライラン中は確保もせず、予定だけを応答と監査に出す。処置は `punishments` にも残し（`moderator_id` は NULL＝自動）、処罰ログと本人への DM（キック・BAN は処置の前）にも記録する。処置のどこで失敗しても **警告の記録そのものは壊さない**（応答に 1 行添えるだけ）。
+- **警告の累積オート処置（Warn Escalation）**: `/warn` で警告を記録したあと（本人への DM のあと）、`services/warn_escalation.plan()` で条件を満たす**未発動**のルールのうち、いちばん高いしきい値（同点は重い処置）を 1 つだけ選び、`claim()` で確保できた 1 件だけがタイムアウト・キック・BAN を行う（同時の警告でも二重処置しない。`claim()` はルールを読み直し、選んだあとの OFF・変更・削除では発動しない）。対象側の安全保護は `escalation_target_problem()`（サーバー所有者・Bot 自身・Bot アカウント・Bot 以上/同位のロール・管理者/Mod ロール・除外ロール・`administrator` / `manage_guild` 権限 → **処置しない**）と `escalation_bot_permission_problem()`（Bot の権限不足 → 実行しない）で行い、処置の直前にメンバーを取り直して判定する（fail-closed）。見送り・失敗の理由は `finish()` で記録し、失敗は `MAX_ATTEMPTS`（2 回）で打ち切り、中断した `claimed` は 15 分後に**結果不明**（自動ではやり直さない）として確定する。処置の直前にメンバーと保護設定を取り直し、予告 DM のあとにも設定・ルール・対象を確かめ直す。ドライランへの切替・ルールの OFF/変更で中止した段階は確保を取り消して次の警告でやり直せる（試行枠も消費しない）。タイムアウトは既存の長いものを短くしない。ルールの変更（`/warnrule`・Web）には処置ごとの Discord 権限（`moderate_members` / `kick_members` / `ban_members`）も要求し、変更は `warn_rule_admin_action` として監査する。ギルドがドライラン中は確保もせず、予定だけを応答と監査に出す。処置は `punishments` にも残し（`moderator_id` は NULL＝自動）、処罰ログと本人への DM（キック・BAN は処置の前）にも記録する。処置のどこで失敗しても **警告の記録そのものは壊さない**（応答に 1 行添えるだけ）。
 
 ### 永続 View
 

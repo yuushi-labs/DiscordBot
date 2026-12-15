@@ -466,6 +466,7 @@
 | `await plan(db, guild_id, user_id)` | 次に発動するルール（`Escalation(rule, warn_count)`）を選ぶ |
 | `await claim(db, escalation, user_id=)` / `await finish(db, firing_id, status=, reason=, rule_id=)` / `await abandon(db, firing_id)` | 発動の確保（同一トランザクションでルールと対象期間内の警告数を読み直し、食い違えば確保しない。二重処置を防ぐ）/ 結果の記録（`applied` は**発動行の**ルールの発動回数も加算。`rule_id` を明示して発動行と食い違えば `WarnRuleError` で拒否し、どちらも更新しない）/ 処置せずに中止した確保の取り消し（`claimed` の行だけを消す） |
 | `await recent_firings(...)` / `await firings_for_user(...)` | 発動履歴（画面・一覧用） |
+| `await recheck(db, guild_id, rule)` | 処置の直前の最終確認（ドライランとルールを同じ読み取りで確かめ、`("dry_run" | "rule" | None, 理由)` を返す） |
 | `parse_duration(value, unit)` / `parse_duration_text(text)` / `parse_window_text(text)` | `10分`・`1時間30分`・`7日`・`全期間` の解釈 |
 
 ## services/punishment_notice.py — 処罰 DM の文面

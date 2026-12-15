@@ -55,10 +55,14 @@ def test_huge_digits_are_rejected_with_a_japanese_error() -> None:
     """
     script = (
         "from services import warn_escalation\n"
-        "for parse in (warn_escalation.parse_duration_text, warn_escalation.parse_window_text):\n"
+        "cases = ((warn_escalation.parse_duration_text, 'タイムアウトの長さ'), "
+        "(warn_escalation.parse_window_text, '対象期間'))\n"
+        "for parse, field in cases:\n"
         "    try:\n"
         "        parse('9' * 4301)\n"
-        "    except warn_escalation.WarnRuleError:\n"
+        "    except warn_escalation.WarnRuleError as error:\n"
+        "        assert field in str(error), (parse.__name__, str(error))\n"
+        "        assert 'int' not in str(error), (parse.__name__, str(error))\n"
         "        continue\n"
         "    raise SystemExit(f'WarnRuleError ではありません: {parse.__name__}')\n"
     )
@@ -1156,7 +1160,20 @@ def _log_channel(guild: MagicMock) -> MagicMock:
     channel.permissions_for = MagicMock(side_effect=permissions_for)
     channel.send = AsyncMock()
     guild.get_channel = MagicMock(return_value=channel)
+    # 結果不明の通知は、送る直前に REST で宛先を取り直して非公開を確かめる。
+    guild.fetch_channel = AsyncMock(return_value=channel)
     return channel
+
+
+def _uncertain_embed(channel: MagicMock) -> discord.Embed:
+    """ログチャンネルに送ったうちの「結果不明（要確認）」の Embed（ほかの通知と混ざらない）。"""
+    embeds = [
+        call.kwargs["embed"]
+        for call in channel.send.await_args_list
+        if call.kwargs.get("embed") is not None and "結果不明（要確認）" in (call.kwargs["embed"].title or "")
+    ]
+    assert len(embeds) == 1, "結果不明の通知は 1 通だけ送る"
+    return embeds[0]
 
 
 async def test_an_uncertain_firing_is_reported_for_manual_check(bot, db: Database) -> None:
@@ -1179,9 +1196,7 @@ async def test_an_uncertain_firing_is_reported_for_manual_check(bot, db: Databas
     assert "結果が不明" in ctx.send.await_args.kwargs["embed"].description
 
     # ログチャンネル: 結果不明・対象・処置・理由・確認のお願いが読める。
-    channel.send.assert_awaited_once()
-    embed = channel.send.await_args.kwargs["embed"]
-    assert "結果不明（要確認）" in embed.title
+    embed = _uncertain_embed(channel)
     assert str(USER) in embed.description and "キック" in embed.description
     assert "荒らし行為" in embed.description
     assert "確認してください" in embed.description
@@ -1245,8 +1260,7 @@ async def test_an_uncertain_firing_shows_the_fallback_reason_everywhere(bot, db:
     assert "理由なし" not in row["detail"]
 
     # ログチャンネルの Embed: 同じフォールバックの理由を出す。
-    channel.send.assert_awaited_once()
-    embed = channel.send.await_args.kwargs["embed"]
+    embed = _uncertain_embed(channel)
     assert fallback in embed.description
     assert "理由なし" not in embed.description
 
