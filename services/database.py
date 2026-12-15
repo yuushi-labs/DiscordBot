@@ -17,7 +17,7 @@ from typing import Any
 
 import aiosqlite
 
-SCHEMA_VERSION = 26
+SCHEMA_VERSION = 27
 
 SCHEMA_V1 = """
 CREATE TABLE IF NOT EXISTS schema_version (
@@ -899,6 +899,29 @@ ALTER TABLE announcements ADD COLUMN revision INTEGER NOT NULL DEFAULT 1;
 ALTER TABLE announcements ADD COLUMN last_sent_slot TEXT;
 """
 
+# v27: `/setup` 司令塔（作成したロール・チャンネルの ID 記録と、部分適用で残った理由）。
+# `setup_assets` は名前ではなく ID で「`/setup` が作ったもの」を持ち、プリフライトで
+# 残っているかを確認する。`setup_blocked` は保存できなかった項目と理由をギルド単位で残し、
+# チェックリストに「要手動対応」として出す（保存のたびにすべて置き換える）。
+SCHEMA_V27 = """
+CREATE TABLE IF NOT EXISTS setup_assets (
+    guild_id   INTEGER NOT NULL,
+    kind       TEXT    NOT NULL,
+    asset_id   INTEGER NOT NULL,
+    name       TEXT    NOT NULL DEFAULT '',
+    created_at TEXT    NOT NULL,
+    created_by INTEGER,
+    PRIMARY KEY (guild_id, kind, asset_id)
+);
+CREATE TABLE IF NOT EXISTS setup_blocked (
+    guild_id   INTEGER NOT NULL,
+    item_key   TEXT    NOT NULL,
+    reason     TEXT    NOT NULL,
+    updated_at TEXT    NOT NULL,
+    PRIMARY KEY (guild_id, item_key)
+);
+"""
+
 
 MIGRATIONS: tuple[tuple[int, str], ...] = (
     (1, SCHEMA_V1),
@@ -927,6 +950,7 @@ MIGRATIONS: tuple[tuple[int, str], ...] = (
     (24, SCHEMA_V24),
     (25, SCHEMA_V25),
     (26, SCHEMA_V26),
+    (27, SCHEMA_V27),
 )
 
 

@@ -55,6 +55,8 @@ EXPECTED_TABLES = {
     "verify_challenges",
     "tempvoice_settings",
     "temp_voice_channels",
+    "setup_assets",
+    "setup_blocked",
 }
 
 
