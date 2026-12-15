@@ -13,6 +13,10 @@
   処置を行う（二重処置しない）。
 - 処置の可否（サーバー所有者・Bot・管理者/除外ロール・階層・Bot の権限）は
   呼び出し側が確かめ、実行しなかった理由も `finish()` で残す（fail-closed）。
+- 結果は `applied`（実行済み）/ `skipped`（見送り・恒久）/ `failed`（処置が飛んでいない
+  ことが確実な失敗。次の警告でやり直せる）/ `uncertain`（結果不明。自動ではやり直さない）
+  として残す。Discord の処置が成功したあとの応答喪失・キャンセル・`claimed` の
+  15 分超過は `uncertain` にし、二重処置を避けるために自動再試行しない（手動で確認する）。
 - ルールの変更は `revision` で世代を持つ（画面の同時編集を検知する）。
 """
 
@@ -70,12 +74,20 @@ STATUS_CLAIMED = "claimed"
 STATUS_APPLIED = "applied"
 STATUS_SKIPPED = "skipped"
 STATUS_FAILED = "failed"
+# 結果不明（Discord の処置が実行された可能性がある）。自動ではやり直さない
+# （`status != 'failed'` の部分索引に入るので、同じ段階は二度確保できない）。
+STATUS_UNCERTAIN = "uncertain"
 STATUS_LABELS = {
     STATUS_CLAIMED: "実行中",
     STATUS_APPLIED: "実行済み",
     STATUS_SKIPPED: "見送り",
     STATUS_FAILED: "失敗",
+    STATUS_UNCERTAIN: "結果不明（要確認）",
 }
+# 発動の結果として記録できる状態（`claimed` から遷移する先）。
+FINAL_STATUSES: frozenset[str] = frozenset({STATUS_APPLIED, STATUS_SKIPPED, STATUS_FAILED, STATUS_UNCERTAIN})
+# `claimed` のまま残った発動（プロセス停止・強制終了）に付ける理由。
+STALE_CLAIM_REASON = "結果不明（処理が中断されました）。処置が実行されたかどうか Discord で確認してください。"
 
 # 制御文字（C0・DEL・C1）。理由は 1 行にまとめる。
 _CONTROL_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]")
@@ -581,14 +593,15 @@ async def count_warnings(
 async def attempted_rule_ids(db: Database, guild_id: int, user_id: int) -> set[int]:
     """これ以上発動しないルールの ID（同じ段階を繰り返さない）。
 
-    - 発動済み（`applied` / `skipped`）のルールはもう選ばない。
-    - `failed`（実行できなかった段階）は **`MAX_ATTEMPTS` 回まで**やり直す。
+    - 発動済み・見送り・結果不明（`applied` / `skipped` / `uncertain`）のルールはもう選ばない。
+    - `claimed` のまま残った回（処理の中断）も、処置が実行された可能性があるので選ばない
+      （`settle_stale_claims()` が `uncertain` に確定させる）。
+    - `failed`（処置が飛んでいないことが確実な失敗）だけを **`MAX_ATTEMPTS` 回まで**やり直す。
       上限に達したら、権限が直るまで試し続けないよう選ばない。
     """
-    cutoff = _stale_claim_cutoff()
     async with db.read() as conn:
         cursor = await conn.execute(
-            "SELECT rule_id, status, created_at FROM warn_rule_firings WHERE guild_id = ? AND user_id = ?",
+            "SELECT rule_id, status FROM warn_rule_firings WHERE guild_id = ? AND user_id = ?",
             (int(guild_id), int(user_id)),
         )
         rows = await cursor.fetchall()
@@ -598,11 +611,7 @@ async def attempted_rule_ids(db: Database, guild_id: int, user_id: int) -> set[i
     for row in rows:
         rule_id = int(row["rule_id"])
         attempts[rule_id] = attempts.get(rule_id, 0) + 1
-        status = str(row["status"])
-        # 古い `claimed`（処理が中断された回）は結果不明として、やり直しの対象にする。
-        if status == STATUS_CLAIMED and str(row["created_at"]) < cutoff:
-            continue
-        if status != STATUS_FAILED:
+        if str(row["status"]) != STATUS_FAILED:
             blocked.add(rule_id)
     for rule_id, count in attempts.items():
         if count >= MAX_ATTEMPTS:
@@ -610,8 +619,27 @@ async def attempted_rule_ids(db: Database, guild_id: int, user_id: int) -> set[i
     return blocked
 
 
+async def settle_stale_claims(db: Database, guild_id: int, user_id: int, *, now: datetime | None = None) -> int:
+    """`claimed` のまま残った発動（処理の中断）を「結果不明」に確定させる。
+
+    処置が Discord 側で成功したあとにプロセスが落ちた可能性があるため、`failed`（やり直し対象）
+    ではなく `uncertain` にする（同じ段階を自動で二度処置しない）。戻り値は確定した件数。
+    """
+    cutoff = _stale_claim_cutoff(now=now)
+    return await db.write(
+        "UPDATE warn_rule_firings SET status = ?, reason = ?, updated_at = ? "
+        "WHERE guild_id = ? AND user_id = ? AND status = ? AND created_at < ?",
+        (STATUS_UNCERTAIN, STALE_CLAIM_REASON, _now(), int(guild_id), int(user_id), STATUS_CLAIMED, cutoff),
+    )
+
+
 async def plan(db: Database, guild_id: int, user_id: int, *, now: datetime | None = None) -> Escalation | None:
-    """次に発動するルールを選ぶ（発動はしない。確保は `claim()`）。"""
+    """次に発動するルールを選ぶ（発動はしない。確保は `claim()`）。
+
+    選ぶ前に、中断したまま `STALE_CLAIM_SECONDS` を過ぎた `claimed` を「結果不明」に確定させる
+    （結果が分からない段階は自動でやり直さない）。
+    """
+    await settle_stale_claims(db, guild_id, user_id, now=now)
     rules = [rule for rule in await list_rules(db, guild_id) if rule.enabled]
     if not rules:
         return None
@@ -649,7 +677,7 @@ async def claim(
     同じルールを同じユーザーに二度確保できない（一意索引）。同時に警告が来ても
     処置が二重に走らない。`failed` は `MAX_ATTEMPTS` 回までやり直せる。
     処理中のプロセス停止などで `claimed` のまま残った行は、`STALE_CLAIM_SECONDS` を
-    過ぎたら「結果不明」の `failed` にしてやり直せるようにする。
+    過ぎたら「結果不明」（`uncertain`）にし、自動ではやり直さない（二重処置を避ける）。
     """
     rule = escalation.rule
     now = _now()
@@ -674,13 +702,13 @@ async def claim(
                 rule.duration_seconds,
             ):
                 return None
-            # 古い `claimed`（処理が中断された回）は結果不明としてやり直せるようにする。
+            # 古い `claimed`（処理が中断された回）は結果不明として確定させる（やり直さない）。
             await conn.execute(
                 "UPDATE warn_rule_firings SET status = ?, reason = ?, updated_at = ? "
                 "WHERE guild_id = ? AND rule_id = ? AND user_id = ? AND status = ? AND created_at < ?",
                 (
-                    STATUS_FAILED,
-                    "結果不明（処理が中断されました）。",
+                    STATUS_UNCERTAIN,
+                    STALE_CLAIM_REASON,
                     now,
                     rule.guild_id,
                     rule.id,
@@ -733,8 +761,8 @@ async def finish(db: Database, firing_id: int, *, status: str, reason: str = "",
     実行できたときはルールの発動回数と最終発動を進める。実行しなかった理由も残す
     （fail-closed の記録。次に同じ段階をやり直さない）。
     """
-    if status not in {STATUS_APPLIED, STATUS_SKIPPED, STATUS_FAILED}:
-        raise WarnRuleError("発動の結果は applied / skipped / failed のいずれかです。")
+    if status not in FINAL_STATUSES:
+        raise WarnRuleError("発動の結果は applied / skipped / failed / uncertain のいずれかです。")
     now = _now()
     async with db.transaction() as conn:
         cursor = await conn.execute(

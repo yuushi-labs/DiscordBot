@@ -147,6 +147,17 @@ async def test_delete_rule_keeps_the_guild_boundary(db: Database) -> None:
     assert await warn_escalation.get_rule(db, GUILD, rule.id) is None
 
 
+async def test_delete_rule_only_deletes_a_matching_revision(db: Database) -> None:
+    """読んだ世代のままのときだけ消す（別の管理者の変更を古い削除で消さない）。"""
+    rule = await warn_escalation.create_rule(db, guild_id=GUILD, threshold=3, action="kick")
+    await warn_escalation.update_rule(db, GUILD, rule.id, reason="別の管理者の変更")
+    assert await warn_escalation.delete_rule(db, GUILD, rule.id, expected_revision=1) is False
+    stored = await warn_escalation.get_rule(db, GUILD, rule.id)
+    assert stored is not None and stored.revision == 2 and stored.reason == "別の管理者の変更"
+    assert await warn_escalation.delete_rule(db, GUILD, rule.id, expected_revision=2) is True
+    assert await warn_escalation.get_rule(db, GUILD, rule.id) is None
+
+
 # --------------------------------------------------------------------------- #
 # 警告回数の集計と発動ルールの選択
 # --------------------------------------------------------------------------- #
@@ -641,6 +652,15 @@ async def test_warnrule_requires_the_permission_of_its_own_action(bot, db: Datab
     toggled = await warn_escalation.get_rule(db, GUILD, rule.id)
     assert toggled is not None and toggled.enabled is True
 
+    # 削除も同じ（BAN のルールは BAN の権限がないと消せない）。
+    manager.guild_permissions = discord.Permissions(manage_guild=True)
+    await cog.warnrule_remove.callback(cog, ctx, rule.id)
+    assert "「メンバーをBAN」の権限がない" in ctx.reply.await_args.kwargs["embed"].description
+    assert len(await warn_escalation.list_rules(db, GUILD)) == 1, "権限がないと削除できない"
+    manager.guild_permissions = discord.Permissions(manage_guild=True, ban_members=True)
+    await cog.warnrule_remove.callback(cog, ctx, rule.id)
+    assert await warn_escalation.list_rules(db, GUILD) == []
+
 
 async def test_a_stage_stops_after_two_failed_attempts(db: Database) -> None:
     """失敗のやり直しは 1 回まで（権限が直らないまま警告のたびに試し続けない）。"""
@@ -685,8 +705,11 @@ async def test_claim_revalidates_the_rule(db: Database) -> None:
     assert await warn_escalation.claim(db, newest, user_id=USER) is None
 
 
-async def test_a_stale_claim_is_treated_as_unknown_and_retried(db: Database) -> None:
-    """処理が中断して `claimed` のまま残った回は、時間が経てばやり直せる。"""
+async def test_a_stale_claim_is_uncertain_and_not_retried(db: Database) -> None:
+    """処理が中断して `claimed` のまま残った回は、結果不明として自動でやり直さない。
+
+    処置が Discord に届いていた可能性があるので、同じ段階を二度処置しない。
+    """
     rule = await warn_escalation.create_rule(db, guild_id=GUILD, threshold=1, action="kick", enabled=True)
     await _warn(db)
     old = (datetime.now(UTC) - timedelta(seconds=warn_escalation.STALE_CLAIM_SECONDS + 60)).isoformat()
@@ -695,13 +718,15 @@ async def test_a_stale_claim_is_treated_as_unknown_and_retried(db: Database) -> 
         " duration_seconds, status, reason, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, '', ?, ?)",
         (GUILD, rule.id, USER, 1, 1, "kick", 0, "claimed", old, old),
     )
-    picked = await warn_escalation.plan(db, GUILD, USER)
-    assert picked is not None, "中断した回は発動済みにしない"
-    firing_id = await warn_escalation.claim(db, picked, user_id=USER)
-    assert firing_id is not None
+    assert await warn_escalation.plan(db, GUILD, USER) is None, "中断した回は自動でやり直さない"
     firings = await warn_escalation.firings_for_user(db, GUILD, USER)
-    assert {item.status for item in firings} == {"failed", "claimed"}
-    assert any("結果不明" in item.reason for item in firings)
+    assert [item.status for item in firings] == ["uncertain"]
+    assert "結果不明" in firings[0].reason
+    # 確保を直接試しても、結果不明の段階は二度確保できない（二重処置しない）。
+    stored = await warn_escalation.get_rule(db, GUILD, rule.id)
+    assert stored is not None
+    escalation = warn_escalation.Escalation(rule=stored, warn_count=1)
+    assert await warn_escalation.claim(db, escalation, user_id=USER) is None
 
 
 async def test_escalation_does_not_shorten_a_longer_timeout(bot, db: Database) -> None:
@@ -773,3 +798,201 @@ async def test_a_member_who_left_is_skipped_even_if_cached(bot, db: Database) ->
     firings = await warn_escalation.recent_firings(db, GUILD)
     assert [firing.status for firing in firings] == ["skipped"]
     assert "退出" in firings[0].reason
+
+
+async def test_warnrule_remove_refuses_a_stale_revision(bot, db: Database) -> None:
+    """読んだ世代と違う（別の管理者が先に変更した）削除は拒否する。"""
+    cog = bot.get_cog("Admin")
+    guild = _guild()
+    actor = _member(
+        member_id=9,
+        position=40,
+        permissions=discord.Permissions(manage_guild=True, kick_members=True),
+    )
+    ctx = _ctx(bot, guild, actor)
+    rule = await warn_escalation.create_rule(db, guild_id=GUILD, threshold=3, action="kick")
+    await warn_escalation.update_rule(db, GUILD, rule.id, reason="別の管理者の変更")
+
+    await cog.warnrule_remove.callback(cog, ctx, rule.id, revision=1)
+    assert "変更されました" in ctx.reply.await_args.kwargs["embed"].description
+    stored = await warn_escalation.get_rule(db, GUILD, rule.id)
+    assert stored is not None and stored.revision == 2, "古い世代の削除では消さない"
+
+    await cog.warnrule_remove.callback(cog, ctx, rule.id, revision=2)
+    assert await warn_escalation.get_rule(db, GUILD, rule.id) is None
+
+
+async def test_a_lost_response_after_the_action_is_uncertain_and_not_retried(bot, db: Database) -> None:
+    """処置が成功したあとの応答喪失（5xx）は「結果不明」にし、次の警告で二重に処置しない。"""
+    cog = bot.get_cog("Admin")
+    await guild_settings.update_settings(db, GUILD, dry_run=False)
+    guild = _guild()
+    member = _member()
+    _attach(guild, member)
+    member.timeout = AsyncMock(side_effect=discord.HTTPException(MagicMock(status=503), "Service Unavailable"))
+    actor = _member(member_id=9, position=40, permissions=discord.Permissions(manage_guild=True))
+    await warn_escalation.create_rule(
+        db, guild_id=GUILD, threshold=1, action="timeout", duration_seconds=600, enabled=True
+    )
+
+    ctx = _ctx(bot, guild, actor)
+    await cog.warn.callback(cog, ctx, member, "荒らし")
+    assert "結果が不明" in ctx.send.await_args.kwargs["embed"].description
+    firings = await warn_escalation.recent_firings(db, GUILD)
+    assert [firing.status for firing in firings] == ["uncertain"]
+
+    # 次の警告でも自動では再実行しない（タイムアウトの延長・DM の重複を起こさない）。
+    ctx = _ctx(bot, guild, actor)
+    await cog.warn.callback(cog, ctx, member, "荒らし")
+    assert member.timeout.await_count == 1
+    assert "自動処置" not in ctx.send.await_args.kwargs["embed"].description
+    assert len(await warn_escalation.recent_firings(db, GUILD)) == 1
+
+
+async def test_a_cancel_during_the_action_is_uncertain_and_not_retried(bot, db: Database) -> None:
+    """処置 API の実行中のキャンセルも「結果不明」（自動でやり直さない）。"""
+    cog = bot.get_cog("Admin")
+    await guild_settings.update_settings(db, GUILD, dry_run=False)
+    guild = _guild()
+    member = _member()
+    _attach(guild, member)
+    member.kick = AsyncMock(side_effect=asyncio.CancelledError())
+    actor = _member(member_id=9, position=40, permissions=discord.Permissions(manage_guild=True))
+    await warn_escalation.create_rule(db, guild_id=GUILD, threshold=1, action="kick", enabled=True)
+
+    with pytest.raises(asyncio.CancelledError):
+        await cog.warn.callback(cog, _ctx(bot, guild, actor), member, "荒らし")
+    firings = await warn_escalation.recent_firings(db, GUILD)
+    assert [firing.status for firing in firings] == ["uncertain"]
+    assert "結果不明" in firings[0].reason
+
+    ctx = _ctx(bot, guild, actor)
+    await cog.warn.callback(cog, ctx, member, "荒らし")
+    assert member.kick.await_count == 1, "結果不明の段階は自動でやり直さない"
+
+
+async def test_a_rest_failure_does_not_use_the_cached_member(bot, db: Database) -> None:
+    """REST が一時失敗（5xx）したら、キャッシュの Member で処置を続けず fail-closed で見送る。"""
+    cog = bot.get_cog("Admin")
+    await guild_settings.update_settings(db, GUILD, dry_run=False)
+    guild = _guild()
+    member = _member()
+    _attach(guild, member)
+    # キャッシュにはいるが、REST は失敗する（直前の保護ロール変更を見落とし得る）。
+    guild.get_member = MagicMock(return_value=member)
+    guild.fetch_member = AsyncMock(side_effect=discord.HTTPException(MagicMock(status=503), "Service Unavailable"))
+    actor = _member(member_id=9, position=40, permissions=discord.Permissions(manage_guild=True))
+    await warn_escalation.create_rule(db, guild_id=GUILD, threshold=1, action="kick", enabled=True)
+
+    ctx = _ctx(bot, guild, actor)
+    await cog.warn.callback(cog, ctx, member, "荒らし")
+    member.kick.assert_not_awaited()
+    firings = await warn_escalation.recent_firings(db, GUILD)
+    assert [firing.status for firing in firings] == ["failed"], "処置は飛んでいないのでやり直せる失敗"
+    assert "メンバー情報を取得できない" in firings[0].reason
+
+    # REST が戻れば、次の警告で確かめ直して処置する。
+    guild.fetch_member = AsyncMock(return_value=member)
+    ctx = _ctx(bot, guild, actor)
+    await cog.warn.callback(cog, ctx, member, "荒らし")
+    member.kick.assert_awaited_once()
+
+
+async def test_a_not_found_from_the_action_is_skipped_and_not_retried(bot, db: Database) -> None:
+    """REST 確認後に退出して処置 API が NotFound を返したら、恒久的に見送る（再試行しない）。"""
+    cog = bot.get_cog("Admin")
+    await guild_settings.update_settings(db, GUILD, dry_run=False)
+    guild = _guild()
+    member = _member()
+    _attach(guild, member)
+    member.kick = AsyncMock(side_effect=discord.NotFound(MagicMock(status=404), "Unknown Member"))
+    actor = _member(member_id=9, position=40, permissions=discord.Permissions(manage_guild=True))
+    await warn_escalation.create_rule(db, guild_id=GUILD, threshold=1, action="kick", enabled=True)
+
+    ctx = _ctx(bot, guild, actor)
+    await cog.warn.callback(cog, ctx, member, "荒らし")
+    assert "見送りました" in ctx.send.await_args.kwargs["embed"].description
+    firings = await warn_escalation.recent_firings(db, GUILD)
+    assert [firing.status for firing in firings] == ["skipped"]
+    assert "退出" in firings[0].reason
+
+    ctx = _ctx(bot, guild, actor)
+    await cog.warn.callback(cog, ctx, member, "荒らし")
+    assert member.kick.await_count == 1, "見送った段階はやり直さない"
+
+
+def _log_channel(guild: MagicMock) -> MagicMock:
+    """非公開のログチャンネル（`_log` の送信先）を差し替える。"""
+    channel = MagicMock(spec=discord.TextChannel)
+    channel.id = 555
+    channel.guild = guild
+
+    def permissions_for(target: object) -> discord.Permissions:
+        if target is guild.me:
+            # Bot 自身には送信と埋め込みの権限がある（公開判定には使わない）。
+            return discord.Permissions(send_messages=True, embed_links=True, view_channel=True)
+        return discord.Permissions(view_channel=False)
+
+    channel.permissions_for = MagicMock(side_effect=permissions_for)
+    channel.send = AsyncMock()
+    guild.get_channel = MagicMock(return_value=channel)
+    return channel
+
+
+async def test_an_uncertain_firing_is_reported_for_manual_check(bot, db: Database) -> None:
+    """結果不明は、ログチャンネルと詳細監査ログに「対象・処置・理由・確認」を残す。"""
+    from services import logging as audit_service
+
+    await audit_service.save_config(db, GUILD, enabled=True, log_channel_id=555)
+    cog = bot.get_cog("Admin")
+    await guild_settings.update_settings(db, GUILD, dry_run=False, log_channel_id=555)
+    guild = _guild()
+    channel = _log_channel(guild)
+    member = _member()
+    _attach(guild, member)
+    member.kick = AsyncMock(side_effect=discord.HTTPException(MagicMock(status=502), "Bad Gateway"))
+    actor = _member(member_id=9, position=40, permissions=discord.Permissions(manage_guild=True))
+    await warn_escalation.create_rule(db, guild_id=GUILD, threshold=1, action="kick", reason="荒らし行為", enabled=True)
+
+    ctx = _ctx(bot, guild, actor)
+    await cog.warn.callback(cog, ctx, member, "荒らし")
+    assert "結果が不明" in ctx.send.await_args.kwargs["embed"].description
+
+    # ログチャンネル: 結果不明・対象・処置・理由・確認のお願いが読める。
+    channel.send.assert_awaited_once()
+    embed = channel.send.await_args.kwargs["embed"]
+    assert "結果不明（要確認）" in embed.title
+    assert str(USER) in embed.description and "キック" in embed.description
+    assert "荒らし行為" in embed.description
+    assert "確認してください" in embed.description
+    assert "自動ではやり直しません" in embed.description
+
+    # 詳細監査ログ: 状態（結果不明・要確認）と確認の案内が残る。
+    cursor = await db.conn.execute(
+        "SELECT detail FROM audit_log_events WHERE guild_id = ? AND event_type = ? ORDER BY id DESC LIMIT 1",
+        (GUILD, "warn_escalation"),
+    )
+    row = await cursor.fetchone()
+    await cursor.close()
+    assert row is not None
+    assert "結果不明（要確認）" in row["detail"]
+    assert "確認してください" in row["detail"]
+
+    # Web の直近発動にも、状態と理由が出る（運用側が追える）。
+    firings = await warn_escalation.recent_firings(db, GUILD)
+    assert firings[0].status_label == "結果不明（要確認）"
+    assert "確認してください" in firings[0].reason
+
+
+async def test_an_action_before_the_call_fails_retryably_without_alarming(bot, db: Database) -> None:
+    """処置 API を呼ぶ前の失敗（Bot 権限不足）は従来どおり「失敗」（自動でやり直す）。"""
+    cog = bot.get_cog("Admin")
+    await guild_settings.update_settings(db, GUILD, dry_run=False)
+    guild = _guild(me_permissions=discord.Permissions.none())
+    member = _member()
+    _attach(guild, member)
+    actor = _member(member_id=9, position=40, permissions=discord.Permissions(manage_guild=True))
+    await warn_escalation.create_rule(db, guild_id=GUILD, threshold=1, action="kick", enabled=True)
+    await cog.warn.callback(cog, _ctx(bot, guild, actor), member, "荒らし")
+    firings = await warn_escalation.recent_firings(db, GUILD)
+    assert [firing.status for firing in firings] == ["failed"], "権限不足は処置が飛んでいないのでやり直せる"

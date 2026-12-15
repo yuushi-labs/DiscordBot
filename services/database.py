@@ -910,9 +910,10 @@ ALTER TABLE announcements ADD COLUMN last_sent_slot TEXT;
 # - `revision` は設定の世代（作成時 1、設定を変えるたびに +1）。Web の同時編集を検知する。
 # - `warn_rule_firings` は発動の記録。`UNIQUE (guild_id, rule_id, user_id)`（`status != 'failed'`
 #   の部分索引）で **同じルールを同じ人に二度発動しない**（同時に警告が来ても 1 件だけが確保できる）。
-#   確保（`claimed`）→ 実行結果（`applied` / `skipped` / `failed`）を同じ行に残す。
-#   `failed`（Bot の権限不足などで実行できなかった段階）だけは索引の対象外にし、次の警告で
-#   もう一度だけ試せるようにする。
+#   確保（`claimed`）→ 実行結果（`applied` / `skipped` / `failed` / `uncertain`）を同じ行に残す。
+#   `failed`（Bot の権限不足など、処置が Discord に飛んでいないことが確実な失敗。`uncertain` も含む）
+#   だけを索引の対象外にし、次の警告でもう一度だけ試せるようにする。`uncertain`（結果不明。処置 API 後の
+#   応答喪失・キャンセル・`claimed` の 15 分超過）は部分索引に入れて自動再試行しない（二重処置を避ける）。
 SCHEMA_V27 = """
 CREATE TABLE IF NOT EXISTS warn_rules (
     id               INTEGER PRIMARY KEY AUTOINCREMENT,

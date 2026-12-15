@@ -360,3 +360,52 @@ def test_toggle_requires_the_permission_of_the_rule_action(seeded, snapshot):  #
         assert "「メンバーをBAN」の権限がない" in _error(response)
     stored = _run(_rules(seeded, guild_id=MANAGE_GUILD_ONLY))[0]
     assert stored.enabled is False
+
+
+async def _seed_firing(path: Path, *, status: str, reason: str, user_id: int = 777) -> None:
+    database = Database(path)
+    await database.connect()
+    try:
+        now = "2026-12-15T00:00:00+00:00"
+        await database.write(
+            "INSERT INTO warn_rule_firings (guild_id, rule_id, user_id, threshold, warn_count, action,"
+            " duration_seconds, status, reason, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (GUILD, 1, user_id, 3, 3, "kick", 0, status, reason, now, now),
+        )
+    finally:
+        await database.close()
+
+
+def test_delete_requires_the_permission_of_the_rule_action(seeded, snapshot):  # noqa: F811
+    """BAN の権限が無い `MANAGE_GUILD` 保持者は、BAN のルールを削除できない。"""
+    _run(_create_rule_for(seeded, MANAGE_GUILD_ONLY, action="ban"))
+    rules = _run(_rules(seeded, guild_id=MANAGE_GUILD_ONLY))
+    rule_id = rules[0].id
+    with TestClient(_app(seeded)) as client:
+        me = login(client)
+        response = client.post(
+            f"/guilds/{MANAGE_GUILD_ONLY}/warn/{rule_id}/delete",
+            data={"csrf": me["csrf"], "revision": rules[0].revision},
+            follow_redirects=False,
+        )
+        assert "「メンバーをBAN」の権限がない" in _error(response)
+    assert len(_run(_rules(seeded, guild_id=MANAGE_GUILD_ONLY))) == 1, "権限が無いと削除できない"
+
+
+def test_recent_firings_show_the_uncertain_result_and_how_to_check(seeded, snapshot):  # noqa: F811
+    """結果不明（要確認）の発動は、状態・対象・処置・理由・確認方法が画面で読める。"""
+    _run(
+        _seed_firing(
+            seeded,
+            status="uncertain",
+            reason="Discord への処置の応答を確認できませんでした（実行された可能性があります）。",
+        )
+    )
+    with TestClient(_app(seeded)) as client:
+        login(client)
+        page = client.get(f"/guilds/{GUILD}/warn")
+    assert page.status_code == 200, page.text
+    assert "結果不明（要確認）" in page.text
+    assert "777" in page.text and "キック" in page.text
+    assert "応答を確認できませんでした" in page.text
+    assert "タイムアウト・退出・BAN の有無をサーバーで確認してください" in page.text

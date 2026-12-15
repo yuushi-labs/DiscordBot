@@ -428,7 +428,11 @@ async def test_deliver_sends_once_and_advances_the_schedule(bot, db: Database, m
     stored = await announce_service.get(db, GUILD, item.id)
     assert stored is not None
     assert stored.sent_count == 1
-    assert stored.last_slot and stored.last_slot.startswith("2026-12-14T00:00:00")
+    assert stored.last_slot
+    # 毎日 09:00（Asia/Tokyo）の回を記録する（日付は実行日で変わるので時刻だけを確かめる）。
+    slot = datetime.fromisoformat(stored.last_slot)
+    assert (slot.hour, slot.minute, slot.second) == (0, 0, 0), "JST 09:00 = UTC 00:00 の回"
+    assert abs((datetime.now(UTC) - slot).total_seconds()) < 2 * 86400
     assert stored.last_sent_at is not None
     assert stored.next_run_at is not None and stored.next_run_at > datetime.now(UTC).isoformat()
 

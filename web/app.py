@@ -4933,6 +4933,10 @@ def create_app(
             return RedirectResponse(
                 f"{back}?error={quote('ルールが見つかりません（削除された可能性があります）。')}", status_code=302
             )
+        # 削除も、追加・編集・ON/OFF と同じくその処置の Discord 権限を求める
+        # （`manage_guild` だけの人が、自分では実行できない処置のルールを消せないように）。
+        if problem := warn_action_problem(guild, session, current.action):
+            return warn_rule_error(back, ValueError(problem))
         try:
             revision = warn_form_revision(form)
         except ValueError as error:
