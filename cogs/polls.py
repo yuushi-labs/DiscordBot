@@ -262,7 +262,14 @@ class PollView(discord.ui.View):
             return
         # 表示ロックを待つ前に応答を保留する（3 秒の応答期限を超えないように）。
         await interaction.response.defer()
-        removed = await poll_service.clear_votes(db, interaction.message.id, interaction.user.id)
+        try:
+            removed = await poll_service.clear_votes(db, interaction.message.id, interaction.user.id)
+        except Exception:
+            logger.exception("投票の取り消しに失敗しました: %s", interaction.message.id)
+            await interaction.followup.send(
+                embed=error_embed("取り消せません", "時間をおいて、もう一度お試しください。"), ephemeral=True
+            )
+            return
         if not removed:
             if poll.ended or poll_service.poll_expired(poll):
                 message = "このアンケートは締め切られています。"
@@ -270,13 +277,17 @@ class PollView(discord.ui.View):
                 message = "あなたはまだ投票していません。"
             await interaction.followup.send(embed=warning_embed("取り消せません", message), ephemeral=True)
             return
-        async with _display_lock(interaction.message.id):
-            counts, voters, total = await poll_service.snapshot(db, interaction.message.id)
-            latest = await poll_service.get(db, interaction.message.id) or poll
-            await interaction.edit_original_response(
-                embed=poll_embed(latest, counts, voters=voters, total=total, ended=latest.ended),
-                view=PollView(latest),
-            )
+        try:
+            async with _display_lock(interaction.message.id):
+                counts, voters, total = await poll_service.snapshot(db, interaction.message.id)
+                latest = await poll_service.get(db, interaction.message.id) or poll
+                await interaction.edit_original_response(
+                    embed=poll_embed(latest, counts, voters=voters, total=total, ended=latest.ended),
+                    view=PollView(latest),
+                )
+        except Exception:
+            # 取り消しは記録済み。表示の更新だけ失敗しても、無応答にしない。
+            logger.exception("投票の集計表示を更新できませんでした: %s", interaction.message.id)
         await interaction.followup.send(
             embed=success_embed("投票を取り消しました", f"{removed} 票を取り消しました。"), ephemeral=True
         )
@@ -296,7 +307,15 @@ class PollView(discord.ui.View):
             return
         # 表示ロックを待つ前に応答を保留する（3 秒の応答期限を超えないように）。
         await interaction.response.defer()
-        result = await poll_service.toggle_vote(db, interaction.message.id, interaction.user.id, option_id)
+        try:
+            result = await poll_service.toggle_vote(db, interaction.message.id, interaction.user.id, option_id)
+        except Exception:
+            # DB の失敗などで無応答のままにしない（defer 済みなので followup で返す）。
+            logger.exception("投票の記録に失敗しました: %s", interaction.message.id)
+            await interaction.followup.send(
+                embed=error_embed("投票できません", "時間をおいて、もう一度お試しください。"), ephemeral=True
+            )
+            return
         if result == "invalid":
             await interaction.followup.send(
                 embed=error_embed("投票できません", "その選択肢は存在しません。"), ephemeral=True
@@ -307,13 +326,18 @@ class PollView(discord.ui.View):
                 embed=warning_embed("締め切られています", "このアンケートはすでに終了しています。"), ephemeral=True
             )
             return
-        async with _display_lock(interaction.message.id):
-            counts, voters, total = await poll_service.snapshot(db, interaction.message.id)
-            latest = await poll_service.get(db, interaction.message.id) or poll
-            await interaction.edit_original_response(
-                embed=poll_embed(latest, counts, voters=voters, total=total, ended=latest.ended),
-                view=PollView(latest),
-            )
+        try:
+            async with _display_lock(interaction.message.id):
+                counts, voters, total = await poll_service.snapshot(db, interaction.message.id)
+                latest = await poll_service.get(db, interaction.message.id) or poll
+                await interaction.edit_original_response(
+                    embed=poll_embed(latest, counts, voters=voters, total=total, ended=latest.ended),
+                    view=PollView(latest),
+                )
+        except Exception:
+            # 票は記録済み。集計表示の更新だけ失敗した場合は、次に誰かが押したときに直るので
+            # 投票自体は成功として伝える（メッセージが削除されていても無応答にしない）。
+            logger.exception("投票の集計表示を更新できませんでした: %s", interaction.message.id)
         option = next((item for item in poll.options if item.id == option_id), None)
         label = f"「{option.label}」" if option else ""
         message = f"{label}への投票を受け付けました。" if result == "added" else f"{label}への投票を取り消しました。"

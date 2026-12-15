@@ -27,7 +27,7 @@ from collections import defaultdict, deque
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
-from typing import Any, Final
+from typing import Any, Final, TypeGuard
 
 import httpx
 
@@ -443,7 +443,12 @@ def build_payload(text: str, config: AiConfig) -> dict[str, Any]:
     }
 
 
-def _probability_check(value: Any) -> bool:
+def _probability_check(value: Any) -> TypeGuard[int | float]:
+    """0〜1 などの確率・スコア値として扱える数値か（`bool` は数値として扱わない）。
+
+    `TypeGuard` にしてあるので、呼び出し側では `float(value)` の型エラーにならず、
+    実際に検証した値だけを変換できる。
+    """
     return isinstance(value, int | float) and not isinstance(value, bool) and math.isfinite(float(value))
 
 
@@ -677,11 +682,11 @@ async def reserve(
             "SELECT input_tokens, estimated_usd, stopped_at FROM ai_usage_cycles WHERE cycle_key = ?",
             (cycle,),
         )
-        row = await cursor.fetchone()
+        cycle_row = await cursor.fetchone()
         await cursor.close()
-        if row is not None and row["stopped_at"]:
+        if cycle_row is not None and cycle_row["stopped_at"]:
             return None
-        spent = float(row["estimated_usd"]) if row is not None else 0.0
+        spent = float(cycle_row["estimated_usd"]) if cycle_row is not None else 0.0
         cursor = await conn.execute(
             "SELECT COALESCE(SUM(reserved_usd), 0) AS total FROM ai_reservations WHERE cycle_key = ? AND status = 'reserved'",
             (cycle,),

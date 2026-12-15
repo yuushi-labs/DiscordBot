@@ -1,0 +1,31 @@
+# Moriq の死活監視（cron 例）。
+#
+# `deploy/healthcheck.sh --quiet` は正常時には何も出力しないので、cron のメールは
+# 異常時（終了コード 1・標準エラーあり）だけになる。
+#
+# 入れ方:
+#   A) /etc/cron.d: sudo install -o root -g root -m 644 deploy/healthcheck-cron.example /etc/cron.d/discordbot-healthcheck
+#   B) crontab: `sudo crontab -u discordbot -e` に
+#      「*/10 * * * * /opt/discordbot/deploy/healthcheck.sh --quiet >> /var/log/discordbot/healthcheck.log」を貼る
+#
+# Bot の接続状態（/api/status の ready）まで見たいときは、Cookie（`pickle_dashboard=s2.…`）を
+# **このファイルに書かない**。スクリプトは既定で /etc/discordbot/healthcheck.env を読むので、
+# そこへ 0600 で置く（deploy/README.md「死活監視」）。`/etc/cron.d` は誰でも読めるため。
+#   sudo install -d -o root -g root -m 755 /etc/discordbot
+#   sudo install -o discordbot -g discordbot -m 600 /dev/null /etc/discordbot/healthcheck.env
+#
+# 注意:
+#   - Web のセッションは 12 時間で切れる。Cookie を使う確認は手元での診断向けで、
+#     既定の env ファイル（/etc/discordbot/healthcheck.env）には Cookie を置かない
+#     （置くと cron も読み、12 時間後に正常な Bot でも NG になり続ける）。
+#     診断用は --env-file /etc/discordbot/healthcheck-cookie.env を明示する。
+#   - 常時監視は「systemd の状態」と「/login の 200」で足りる（このサンプルは Cookie 無し）。
+
+SHELL=/bin/bash
+PATH=/usr/local/bin:/usr/bin:/bin
+MAILTO=""
+
+# 10 分おき。既定は標準出力も標準エラーも healthcheck.log へ（失敗理由がログに残る）。
+*/10 * * * * discordbot /opt/discordbot/deploy/healthcheck.sh --quiet >> /var/log/discordbot/healthcheck.log 2>&1
+# メールで気づきたい場合（MAILTO に宛先を書いたうえで `2>&1` を外す）:
+# */10 * * * * discordbot /opt/discordbot/deploy/healthcheck.sh --quiet >> /var/log/discordbot/healthcheck.log

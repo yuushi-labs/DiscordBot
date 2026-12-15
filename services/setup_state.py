@@ -66,7 +66,7 @@ def _clean_id(value: object) -> int:
     if isinstance(value, bool):
         raise ValueError("ID が正しくありません。")
     try:
-        number = int(value)  # type: ignore[arg-type]
+        number = int(value)  # type: ignore[call-overload]
     except (TypeError, ValueError) as error:
         raise ValueError("ID が正しくありません。") from error
     if number <= 0:

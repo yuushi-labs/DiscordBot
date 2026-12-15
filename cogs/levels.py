@@ -57,6 +57,34 @@ CONFIG_TTL_SECONDS = 30
 COOLDOWN_RETENTION_SECONDS = 3600
 RESET_KIND = "levels_reset"
 
+# `member_id` が「読めない値」だったことを表す番兵（`None` は「全員」の意味）。
+_UNREADABLE = object()
+
+
+def _payload_member_id(value: object) -> int | None | object:
+    """確認画面の payload から対象メンバーを読む。
+
+    `int()` は `True` を 1・`12.9` を 12 にしてしまうため、壊れた行・手で書き換えられた行で
+    **別のメンバー**の XP を消してしまう。bool・小数・`Infinity`（JSON に書ける）・正でない値・
+    数字でない文字列は「読めない」（`_UNREADABLE`）として区別し、呼び出し側で中止する。
+    記録なし（`None`）だけは「全員」として扱う。
+    """
+    if value is None:
+        return None
+    if isinstance(value, (bool, float)):
+        return _UNREADABLE
+    if isinstance(value, int):
+        return value if value > 0 else _UNREADABLE
+    if isinstance(value, str):
+        # `str.isdigit()` は上付き数字（`²`）も真になり `int()` が失敗する。長すぎる数字列も
+        # `ValueError` になるため、事前判定ではなく変換自体を捕まえる。
+        try:
+            number = int(value.strip())
+        except (TypeError, ValueError, OverflowError):
+            return _UNREADABLE
+        return number if number > 0 else _UNREADABLE
+    return _UNREADABLE
+
 
 def progress_bar(ratio: float, *, width: int = 10) -> str:
     """進捗を `█████░░░░░` 形式にする（0〜1 に丸める）。"""
@@ -117,7 +145,19 @@ class LevelsResetView(discord.ui.View):
             )
             return
         raw_member_id = state.payload.get("member_id")
-        member_id = int(raw_member_id) if raw_member_id is not None else None
+        member_id = _payload_member_id(raw_member_id) if "member_id" in state.payload else _UNREADABLE
+        if member_id is _UNREADABLE:
+            # 対象が「読めない」だけでなく「項目ごと欠けている」場合も、全員リセットとは解釈しない。
+            # 1 人だけの確認が壊れていただけで全員の XP を消してしまうため（fail-closed）。
+            await view_state.release_claim(db, interaction.message.id, token=state.payload.get("claim_token"))
+            await interaction.followup.send(
+                embed=error_embed(
+                    "リセットできませんでした",
+                    "確認の対象を読み取れませんでした。もう一度 `/levels reset` から実行してください。",
+                ),
+                ephemeral=True,
+            )
+            return
         try:
             deleted, detail = await self.cog.reset_levels(interaction.guild.id, member_id)
         except Exception:

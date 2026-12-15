@@ -585,7 +585,33 @@ class Giveaway(commands.Cog):
         # 締切・メッセージ更新・当選者 DM で 3 秒を超えるため、先に応答を保留する。
         await ctx.defer()
         result = await self._finish(target_id, announce=True)
-        winners = result[0] if result else []
+        if result is None:
+            # 締切権を取れなかった場合。自動締切や Web から先に終わっていることがあるので、
+            # 「終了しました（当選者 0 人）」と偽らず、いまの状態を確かめて伝える。
+            current = await giveaway_service.get(self.bot.db, target_id)
+            if current is None:
+                await ctx.reply(
+                    embed=error_embed("終了できません", "抽選が見つかりません（削除された可能性があります）。"),
+                    mention_author=False,
+                )
+            elif current.ended:
+                await ctx.reply(
+                    embed=warning_embed(
+                        "すでに終了しています",
+                        f"当選者は {len(current.winner_ids)} 人です。選び直すときは `/giveaway reroll {target_id}` を使います。",
+                    ),
+                    mention_author=False,
+                )
+            else:
+                await ctx.reply(
+                    embed=error_embed(
+                        "終了できませんでした",
+                        "時間をおいて、もう一度お試しください（延長された直後などは締切が変わって見送られます）。",
+                    ),
+                    mention_author=False,
+                )
+            return
+        winners = result[0]
         await ctx.reply(
             embed=success_embed("抽選を終了しました", f"当選者: {len(winners)} 人"),
             mention_author=False,
