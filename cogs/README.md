@@ -26,7 +26,7 @@
 | `cogs/ui.py` | 共通 UI ヘルパー（Embed ビルダー・権限チェック・理由の保存/表示・返信の共通化） | なし | なし | Cog ではない共通モジュール。Embed の色分け・切り詰め・`moderator_only` / `ensure_moderator` / `ensure_action`（操作別権限）/ `ensure_setup_operator` / `store_reason` / `display_reason` / `personal_reply`（ギルド設定 `ephemeral_public_commands` が ON ならスラッシュ実行の返信を実行者だけに表示）/ `ephemeral_public_enabled` / `private_log_channel_problem`（`@everyone` が閲覧できる公開チャンネルをログ送信先として拒否する共通判定）/ `fetch_private_log_channel`（送信直前に宛先を取り直して同じ判定をする）を提供。付与可否の `role_assign_problem` は、ロール全体の危険権限に加えて **チャンネル権限の上書き**（`channel_overwrite_entries` / `role_channel_overwrite_problem`。非公開チャンネルの `view_channel`・チャンネル内の危険権限）も検出する。`guild_validation_snapshot` にはチャンネルごとの `private`（`@everyone` が閲覧できないか）・`nsfw`・`restricted`（ロール/メンバー単位で「チャンネルを見る」を拒否している人がいるか。`channel_has_view_deny`）を含め、Web のログチャンネル・スターボードの転載元の検証に使う |
 | `cogs/owner.py` | オーナー専用: Cog のロード / アンロード / リロード・同期・再起動・自己更新 | `/cog list` `/cog load` `/cog unload` `/cog reload` `/sync` `/restart` `/update`（`@commands.is_owner()`） | なし | 依存: discord.py の extension API・`services/update`。`/restart` `/update` は Web（8080）を閉じてから `main.restart_process()` で再起動。`/update` は `git pull` 後に `.env.example` に増えた項目だけを `.env` へ追記（既存値は不変・画面とログにはキー名だけ） |
 | `cogs/help.py` | ジャンル別ページ制ヘルプ（Button＋Select で切り替え、ジャンル内もページ分割）＋キーワード検索＋権限バッジ＋見る人の権限による絞り込み | `/help [genre] [query]` | あり（前へ / 目次 / 次へ Button・ジャンル Select） | 既定 `help` は `help_command=None` で無効化済み。表示はロード中のコマンドから自動生成。各コマンドに `👑 オーナー` / `🛡️ 管理者` / `👤 全員` のバッジを付ける |
-| `cogs/setup.py` | `/setup` 日本語ウィザード（Step 1〜5・Step 5 は AI モデレーション）と完了ダッシュボード（一般コマンドの表示切替・レベル機能の ON/OFF・ウェルカム設定を含む） | `/setup` | あり（ウィザード各ステップ・ダッシュボード・ウェルカム設定・数値詳細 Modal） | 依存: `services/guild_settings`・`services/setup_sessions`・`services/backup`・`services/levels`・`services/welcome`・`services/logging`（変更の監査記録）・`services/heat`（数値詳細 Modal の入力上限を保存層と共有）。ダッシュボードの「一般コマンドの表示を切り替え」で `ephemeral_public_commands` を ON/OFF、「レベル ON/OFF」でレベル機能を切替（`/levels toggle` と同じく管理者限定・レベル Cog と同じロックで保存）、「ウェルカム設定」で ON/OFF・通知先・文面を編集（`/welcome` と同じ設定・`manage_guild`）。隔離ロールを残したままドライランを OFF にする保存は管理者（Administrator）限定で、保存時に隔離ロールを再検証（`_dry_run_disable_problem`・`_apply_draft` の `actor_is_admin`） |
+| `cogs/setup.py` | `/setup` 日本語ウィザード（Step 1〜5・Step 5 は AI モデレーション）と完了ダッシュボード、機能チェックリスト＋一括プリフライト（司令塔 第 1 弾） | `/setup` | あり（ウィザード各ステップ・ダッシュボード・チェックリスト・ウェルカム設定・数値詳細 Modal） | 依存: `services/guild_settings`・`services/setup_sessions`・`services/setup_catalog`（機能カタログ＝完了の定義）・`services/setup_preflight`（一括診断）・`services/setup_state`（作成した ID と保存できなかった理由）・`services/backup`・`services/levels`・`services/welcome`・`services/logging`（変更の監査記録）・`services/heat`（数値詳細 Modal の入力上限を保存層と共有）。ダッシュボードの「📋 機能チェックリスト」で 16 機能の状態（完了 / 未設定 / 意図的OFF / 権限不足 / 要手動対応）と「🩺 一括プリフライト」（Bot の権限・ロール階層・ログチャンネルの非公開性・作成したものの有無）を確認できる。保存は**部分適用**で、適用できない項目があっても他は保存し、できなかった項目と理由を `setup_blocked` に残す |
 | `cogs/admin.py` | 管理: モデレーション・履歴・監査ログ・AI モデレーションの状態/切替 | `/warn` `/timeout` `/kick` `/ban` `/unban` `/purge` `/slowmode` `/lock` `/unlock` `/history` `/ai` | あり（BAN / Kick / purge / lock の確認 Button・理由 Modal） | 依存: `services/moderation`・`services/view_state`・`services/ai_moderation`。`/ai` は状態と当サイクルの使用額を表示し、`on` / `off` / `dryrun_on` / `dryrun_off` は管理者（Administrator）のみ |
 | `cogs/backup.py` | サーバー構成バックアップ: スナップショットの作成・一覧・詳細・削除・復元プレビュー（ドライラン差分）と定期自動保存（最大3枠・既定OFF） | `.!backup`（引数なし＝create）`/backup create` `list` `show` `preview` `diff` `delete` `auto status` `auto toggle` `auto interval` | あり（削除の確認 Button） | 依存: `services/backup`・`services/view_state`・`services/logging`（作成・削除・設定変更・自動保存の監査記録）。作成・一覧・詳細・プレビュー・定期設定は `manage_guild`、削除は**サーバーオーナー限定**（実行直前の再確認＋確認 Button）。1 時間ごとの `tasks.loop` で期限到来ギルドだけ自動保存。手動は自動で消さず、3 枠が手動で埋まれば見送り（理由を設定状態・監査記録に残す）。`preview`/`diff` は `services/backup.build_preview()` の純粋計算だけで、サーバーにも DB にも書き込まない |
 | `cogs/logging.py` | 詳細監査ログ: ギルドごとの明示 opt-in（既定 OFF）で、削除・編集・参加/退出・処罰・構成変更・Bot 設定変更を非公開ログチャンネルへ記録 | `.!logging`（引数なし）`/logging status` `toggle` `channel` `content` `retention` `exclude` `include` `test`（すべて `administrator`） | なし | 依存: `services/logging`。ログ送信先は `@everyone` が閲覧できるチャンネルを拒否し、送信直前にも再確認（公開なら送らず警告）。本文は既定 OFF。1 時間ごとに保持期限のクリーンアップ |
@@ -121,9 +121,9 @@
 
 ## cogs/setup.py — `/setup` ウィザード
 
-- **機能概要**: 1 つの Embed を編集して Step 1〜5（Step 5 は任意の AI モデレーション）→ 完了ダッシュボードへ進む日本語ウィザード。進行状態は `message.id` をキーに `setup_sessions` へ保存し、再起動後も続きから再開できる。2 回目以降はダッシュボードを直接表示する。
+- **機能概要**: 1 つの Embed を編集して Step 1〜5（Step 5 は任意の AI モデレーション）→ 完了ダッシュボードへ進む日本語ウィザード。進行状態は `message.id` をキーに `setup_sessions` へ保存し、再起動後も続きから再開できる。2 回目以降はダッシュボードを直接表示する。ダッシュボードから**機能チェックリスト**（16 機能の状態）と**一括プリフライト**（読み取りのみの診断）を開ける（司令塔 第 1 弾）。
 - **ロード方法**: 常時ロード。`cog_load()` で全 View を `bot.add_view()` に登録する。
-- **依存**: `services/guild_settings`・`services/setup_sessions`・`services/backup`・`services/tuning`・`services/heat`（数値詳細 Modal の入力上限）。
+- **依存**: `services/guild_settings`・`services/setup_sessions`・`services/setup_catalog`・`services/setup_preflight`・`services/setup_state`・`services/backup`・`services/levels`・`services/welcome`・`services/logging`・`services/verify`・`services/tempvoice`・`services/starboard`・`services/sticky`・`services/tickets`・`services/announce`（チェックリストの状態読み取り）・`services/tuning`・`services/heat`（数値詳細 Modal の入力上限）。
 
 ### コマンド
 
@@ -171,6 +171,10 @@
 | `setup:dashboard:ephemeral` | Button | なし（都度 `guild_settings` を読む） | 一般コマンドの返信を実行した人だけに表示する設定を ON/OFF |
 | `setup:dashboard:levels` | Button | なし（都度 `level_config` を読む） | レベル機能の ON/OFF（`/levels toggle` と同じく**管理者限定**。レベル Cog のロック・キャッシュ・OFF 時のバッファ破棄を通し、変更前後を返す） |
 | `setup:dashboard:welcome` | Button | なし（都度 `welcome_settings` を読む） | ウェルカム設定画面（`WelcomeSetupView`）を開く |
+| `setup:dashboard:checklist` | Button | なし（都度、各機能の設定とギルドのライブ状態を読む） | 機能チェックリスト（`ChecklistView`）を開く。16 機能の状態を「完了 / 未設定 / 意図的OFF / 権限不足 / 要手動対応」に分けて表示 |
+| `setup:checklist:preflight` | Button | なし（読み取りのみ） | 一括プリフライトを実行（Bot の権限・ロール階層・ログチャンネルの非公開性・作成したロール/チャンネルの有無）。何も変更しない |
+| `setup:checklist:refresh` | Button | なし（読み取りのみ） | 設定を読み直してチェックリストを更新 |
+| `setup:checklist:dashboard` | Button | なし | ダッシュボードへ戻る |
 | `setup:welcome:toggle` | Button | なし（都度 `welcome_settings` を読む） | ウェルカムの ON/OFF（応答に「OFF → ON」の形で変更前後）。自動付与ロールがある状態で再開するには `manage_roles` と対象ロールより上の階層が必要 |
 | `setup:welcome:channel` | ChannelSelect | なし | ウェルカムの通知チャンネルを設定（テキスト限定・Bot の閲覧/送信/埋め込みリンク権限を確認） |
 | `setup:welcome:message` | Button | なし | 文面編集 Modal（`setup:welcome:modal`）を開く |
@@ -185,6 +189,9 @@
 - ロール選択は、参照用（管理者/Mod・除外）は `@everyone`・`managed`・実行者より上のロールを拒否し（危険権限は許可）、隔離ロール（実際に付与する）は Bot の階層・`managed`・危険権限も検証する。予約ロール（管理者/Mod・除外・隔離）と自動付与・パネルロールの重なり、および隔離ロールと管理者/Mod・除外の兼用は保存時に拒否する。未変更の項目は保存を止めない。
 - **ログチャンネルは非公開限定**: Step 2 の選択・`#mod-log` 自動再利用・保存（Bot と Web）のすべてで、`@everyone` が閲覧できる（または権限を確認できない）チャンネルを拒否する。判定は `cogs/ui.py` の `private_log_channel_problem()`（監査ログ・チケットと共通）。保存時は検証した基準を `log_channel_checked_against` として渡し、書き込みトランザクション内の最新値と違えば書かない（並行して直された値を古い値で戻さない）。チケットの会話ログや処罰の記録が公開されないようにするためで、公開のままの `#mod-log` は再利用しない（2026-12-12・Manus レビュー `[高]` 対応）。
 - ダッシュボードから項目を開いた場合は「編集モード」になり、「次へ」でその項目だけを保存してダッシュボードへ戻る（下書きの未変更値で他の項目を上書きしない）。
+- **機能チェックリストと一括プリフライト（司令塔 第 1 弾）**: カタログは `services/setup_catalog.py`（Discord 非依存）にあり、必須 / 任意・状態・必要権限・始め方を返す。状態は **5 種類**で、「未設定」（まだ一度も設定していない）と「意図的OFF」（設定したうえで OFF）を別に数える（区別は各機能の設定行の有無＝`updated_at` などの証拠で行い、フラグだけの項目を「OFF にした」と推測しない）。プリフライトの結果（権限不足・要手動対応）は該当する機能へ結び付けて出し、`setup_blocked` の理由は「要手動対応」として残る。どちらも**読み取りのみ**で、Discord にも DB にも書き込まない。
+- **部分適用**: 保存は `_save_draft_partially()` で「ロール群 → ログチャンネル → 基本設定（プリセット・ドライラン）→ AI」の順にまとまり単位で保存する。1 つのまとまりが権限不足・ロールの消失・重なり・同時更新で失敗しても他は保存し、できなかった項目と理由を `setup_state.set_blocked()` にギルド単位で残す（Embed のお知らせと、次回以降のチェックリストに出す）。保存した項目は既存の `_apply_draft()`（変わった項目だけを保存する冪等性・同時更新を上書きしない）をそのまま通す。ドライラン解除の管理者限定・隔離ロールの再検証はそのまま維持する。
+- **作成したものは ID で記録**: `#mod-log` と隔離ロールを `/setup` が作成したときは `setup_assets` に ID で記録し（名前の変更で見失わない）、プリフライトで残っているかを確認する。同名の既存ロールを再利用するときも、危険な権限・チャンネル上書き・Bot の階層・重なりを検証し、不適合なら設定しない。
 - 数値詳細 Modal は個数・有限性・非負・しきい値の昇順を検証し、不正値なら保存せず既存設定を維持する。
 - `/setup` の初回は View なしで送信し、セッション保存後に View を付ける（操作と状態のずれを防ぐ）。チャンネル／ロール作成の前には `defer` する。
 

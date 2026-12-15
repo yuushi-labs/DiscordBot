@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import logging
 import math
+from collections.abc import Iterable
 from typing import TYPE_CHECKING, Any
 
 import discord
@@ -19,6 +20,7 @@ from cogs.ui import (
     ensure_setup_operator,
     error_embed,
     field,
+    guild_validation_snapshot,
     info_embed,
     member_has_permission,
     private_log_channel_problem,
@@ -29,10 +31,17 @@ from cogs.ui import (
     warning_embed,
     welcome_resume_problem,
 )
+from services import announce as announce_service
+from services import backup as backup_service
 from services import heat as heat_service
 from services import levels as levels_service
 from services import logging as audit_service
-from services import setup_sessions, tuning
+from services import setup_catalog, setup_preflight, setup_sessions, setup_state, tuning
+from services import starboard as starboard_service
+from services import sticky as sticky_service
+from services import tempvoice as tempvoice_service
+from services import tickets as tickets_service
+from services import verify as verify_service
 from services import welcome as welcome_service
 from services.backup import BackupLimitReached, PayloadTooLarge, create_snapshot, record_created
 from services.guild_settings import (
@@ -202,6 +211,7 @@ def dashboard_embed(
     *,
     levels: levels_service.LevelConfig | None = None,
     welcome: welcome_service.WelcomeSettings | None = None,
+    checklist_summary: str | None = None,
 ) -> discord.Embed:
     embed = info_embed("⚙️ Moriq セットアップ（完了ダッシュボード）", "設定を確認・変更できます。")
     field(embed, "プリセット", PRESET_LABELS.get(settings.preset, settings.preset), inline=True)
@@ -264,6 +274,15 @@ def dashboard_embed(
             "👋 ウェルカム",
             f"{'ON' if welcome.enabled else 'OFF（既定）'}・通知先: {channel}",
             inline=True,
+        )
+    if checklist_summary:
+        field(
+            embed,
+            "📋 機能チェックリスト",
+            f"{checklist_summary}\n"
+            "下の「📋 機能チェックリスト」で、機能ごとの状態（未設定と意図的OFF は別）と"
+            "「🩺 一括プリフライト」を確認できます。",
+            inline=False,
         )
     return embed
 
@@ -341,8 +360,9 @@ async def _record_setup_change(
         logger.exception("セットアップ画面の設定変更を監査記録に残せませんでした guild=%s", guild.id)
 
 
-async def _dashboard_message(bot: DiscordBot, guild_id: int) -> tuple[discord.Embed, DashboardView]:
-    """ダッシュボードの Embed と View を作る（レベル・ウェルカムの現在値も読む）。"""
+async def _dashboard_message(bot: DiscordBot, guild: discord.Guild) -> tuple[discord.Embed, DashboardView]:
+    """ダッシュボードの Embed と View を作る（レベル・ウェルカムとチェックリストの集計も読む）。"""
+    guild_id = guild.id
     settings = await get_settings(bot.db, guild_id)
     try:
         levels = await levels_service.get_config(bot.db, guild_id)
@@ -354,7 +374,16 @@ async def _dashboard_message(bot: DiscordBot, guild_id: int) -> tuple[discord.Em
     except Exception:
         logger.exception("ウェルカム設定を読めませんでした guild=%s", guild_id)
         welcome = None
-    return dashboard_embed(settings, levels=levels, welcome=welcome), DashboardView(bot)
+    try:
+        summary: str | None = (await _build_checklist(bot, guild)).summary()
+    except Exception:
+        # 集計に失敗してもダッシュボードは出す（チェックリストはボタンから開き直せる）。
+        logger.exception("機能チェックリストを作れませんでした guild=%s", guild_id)
+        summary = None
+    return (
+        dashboard_embed(settings, levels=levels, welcome=welcome, checklist_summary=summary),
+        DashboardView(bot),
+    )
 
 
 # --------------------------------------------------------------------------- #
@@ -461,73 +490,6 @@ def _reference_role_problem(
     ):
         return f"`{role.name}` はあなたの最上位ロール（`{actor.top_role.name}`）以上にあるため指定できません。"
     return None
-
-
-def _role_draft_problem(
-    guild: discord.Guild,
-    draft: dict[str, Any],
-    actor: discord.abc.User | discord.Member,
-    *,
-    current: GuildSettings | None = None,
-) -> str | None:
-    """下書きのロール設定を保存前に検証する（変更された項目だけ）。
-
-    参照用ロールは @everyone と実行者より上のロールを拒否し、隔離ロール（実際に付与する）
-    は Bot の階層・`managed`・危険権限も検証する。未変更の値は、旧データが無効でも
-    他の項目の保存を止めない。
-    """
-    problems: list[str] = []
-    # 管理者/Mod・除外・隔離が同じロールを指さないこと（重なると隔離された本人が
-    # モデレーター／免除者になる）。実際に変える項目が関わる重なりだけを問題にし、
-    # 保存済みの旧データでプリセットなどの保存を止めない。
-    groups = {
-        "admin_role_ids": list(draft.get("admin_role_ids") or []),
-        "exempt_role_ids": list(draft.get("exempt_role_ids") or []),
-        "quarantine_role_id": [draft["quarantine_role_id"]] if draft.get("quarantine_role_id") else [],
-    }
-    if current is None:
-        changed_roles = set(groups)
-    else:
-        changed_roles = {
-            key
-            for key, values, current_values in (
-                ("admin_role_ids", groups["admin_role_ids"], current.admin_role_ids),
-                ("exempt_role_ids", groups["exempt_role_ids"], current.exempt_role_ids),
-                ("quarantine_role_id", groups["quarantine_role_id"], [current.quarantine_role_id]),
-            )
-            if set(values) != set(current_values)
-        }
-    if changed_roles and (problem := overlap_problem(groups, changed=changed_roles)):
-        problems.append(problem)
-    for key, allow_dangerous in (
-        ("admin_role_ids", True),
-        ("exempt_role_ids", True),
-        ("quarantine_role_id", False),
-    ):
-        raw = draft.get(key)
-        if current is not None and getattr(current, key) == raw:
-            continue
-        role_ids = [raw] if key == "quarantine_role_id" and raw else (raw or [])
-        for role_id in role_ids:
-            role = guild.get_role(int(role_id))
-            if role is None:
-                problems.append(f"`{role_id}`: ロールが見つかりません。")
-                continue
-            if key == "quarantine_role_id":
-                if reason := role_assign_problem(guild, role, actor=actor, allow_dangerous=allow_dangerous):
-                    problems.append(f"{role.mention}: {reason}")
-            elif reason := _reference_role_problem(guild, role, actor):
-                problems.append(f"{role.mention}: {reason}")
-    # ドライランを OFF にする（隔離の実発動）経路は、隔離ロールが未変更でも再検証する。
-    # 未変更の値は上の判定を素通りするため、ここで管理者限定＋危険ロール・重なりの確認を行う。
-    if (
-        current is not None
-        and current.dry_run
-        and not draft.get("dry_run", True)
-        and (problem := _dry_run_disable_problem(guild, draft, actor, current))
-    ):
-        problems.append(problem)
-    return "\n".join(problems) if problems else None
 
 
 def _log_draft_problem(
@@ -641,33 +603,191 @@ async def _apply_draft(
     )
 
 
-async def _show_dashboard(interaction: discord.Interaction, bot: DiscordBot, session) -> None:
-    """ダッシュボードからの項目編集を保存し、ダッシュボードへ戻る。"""
+# --------------------------------------------------------------------------- #
+# 部分適用（適用できる分だけ保存し、できなかった項目と理由を残す）
+# --------------------------------------------------------------------------- #
+# 下書きを保存するまとまり。ロールは重なり判定のため 3 項目を一緒に扱い、
+# ドライランは隔離ロールが入ったあとの状態で判定する（先にロール → 次に基本設定）。
+_ROLE_KEYS: tuple[str, ...] = ("admin_role_ids", "exempt_role_ids", "quarantine_role_id")
+_SAVE_GROUP_KEYS: tuple[tuple[str, ...], ...] = (
+    _ROLE_KEYS,
+    ("log_channel_id",),
+    ("preset", "dry_run"),
+    _AI_KEYS,
+)
+
+
+def _changed_item_keys(draft: dict[str, Any], current: GuildSettings) -> set[str]:
+    """下書きのうち、いまの設定から実際に変わっている項目（部分適用の対象）。
+
+    ダッシュボードから 1 項目だけ変えたとき、触っていない項目を「できなかった項目」
+    として出さないため、変わった項目だけを保存・検証の対象にする。
+    """
+    changed: set[str] = set()
+    if "preset" in draft and draft["preset"] and draft["preset"] != current.preset:
+        changed.add("preset")
+    if "dry_run" in draft and bool(draft["dry_run"]) != current.dry_run:
+        changed.add("dry_run")
+    if "log_channel_id" in draft and draft["log_channel_id"] != current.log_channel_id:
+        changed.add("log_channel_id")
+    if "admin_role_ids" in draft and set(draft["admin_role_ids"] or []) != set(current.admin_role_ids):
+        changed.add("admin_role_ids")
+    if "exempt_role_ids" in draft and set(draft["exempt_role_ids"] or []) != set(current.exempt_role_ids):
+        changed.add("exempt_role_ids")
+    if "quarantine_role_id" in draft and draft["quarantine_role_id"] != current.quarantine_role_id:
+        changed.add("quarantine_role_id")
+    changed |= set(_ai_changes(draft, current))
+    return changed
+
+
+def _role_item_problems(
+    guild: discord.Guild,
+    draft: dict[str, Any],
+    actor: discord.abc.User | discord.Member,
+    *,
+    keys: Iterable[str],
+) -> dict[str, str]:
+    """ロール項目ごとの「保存できない理由」。
+
+    重なり（同じロールを隔離と管理者/除外の両方に指定）は組み合わせの問題なので、
+    任意の隔離ロールを外す（キーを「隔離ロール」に寄せる）。先に変わった値だけを検証し、
+    保存済みの旧データで無関係な項目の保存を止めない。
+    """
+    groups = {
+        "admin_role_ids": list(draft.get("admin_role_ids") or []),
+        "exempt_role_ids": list(draft.get("exempt_role_ids") or []),
+        "quarantine_role_id": [draft["quarantine_role_id"]] if draft.get("quarantine_role_id") else [],
+    }
+    problems: dict[str, str] = {}
+    wanted = [key for key in _ROLE_KEYS if key in keys]
+    if not wanted:
+        return problems
+    if problem := overlap_problem(groups, changed=set(wanted)):
+        # 重なりは組み合わせの問題なので、任意の隔離ロールへ寄せる（残りの変更は保存する）。
+        problems["quarantine_role_id" if "quarantine_role_id" in wanted else wanted[0]] = problem
+    for key in wanted:
+        role_ids = groups["quarantine_role_id"] if key == "quarantine_role_id" else groups[key]
+        for raw_id in role_ids:
+            role = guild.get_role(int(raw_id))
+            if role is None:
+                problems.setdefault(key, f"`{raw_id}`: ロールが見つかりません。")
+                continue
+            if key == "quarantine_role_id":
+                reason = role_assign_problem(guild, role, actor=actor, allow_dangerous=False)
+            else:
+                reason = _reference_role_problem(guild, role, actor)
+            if reason:
+                problems.setdefault(key, f"{role.mention}: {reason}")
+    return problems
+
+
+def _item_problems(
+    guild: discord.Guild,
+    draft: dict[str, Any],
+    actor: discord.abc.User | discord.Member,
+    current: GuildSettings,
+    *,
+    keys: Iterable[str],
+) -> dict[str, str]:
+    """項目ごとの「保存できない理由」（部分適用で、他の項目を止めない）。"""
+    problems: dict[str, str] = {}
+    wanted = list(keys)
+    if any(key in _ROLE_KEYS for key in wanted):
+        problems.update(_role_item_problems(guild, draft, actor, keys=wanted))
+    if "log_channel_id" in wanted and (problem := _log_draft_problem(guild, draft, current)):
+        problems["log_channel_id"] = problem
+    if "dry_run" in wanted:
+        if "quarantine_role_id" in problems:
+            # 隔離ロールを保存できないままドライランだけ解除すると、隔離を実発動できない。
+            problems["dry_run"] = "隔離ロールの設定を保存できないため、お試し監視（ドライラン）は OFF にしていません。"
+        elif problem := _dry_run_disable_problem(guild, draft, actor, current):
+            problems["dry_run"] = problem
+    if any(key in _AI_KEYS for key in wanted) and not member_has_permission(actor, "administrator"):
+        for key in wanted:
+            if key in _AI_KEYS:
+                problems[key] = "AI モデレーションの設定変更は管理者（Administrator）だけが行えます。"
+    return problems
+
+
+async def _save_draft_partially(
+    bot: DiscordBot,
+    guild: discord.Guild,
+    draft: dict[str, Any],
+    *,
+    actor: discord.abc.User | discord.Member,
+) -> tuple[list[str], dict[str, str]]:
+    """下書きを「適用できる分だけ」保存し、`(保存した項目, できなかった項目と理由)` を返す。
+
+    項目のまとまりごとに 1 トランザクションで保存する（ロール群 → ログ → 基本設定 → AI）。
+    1 つのまとまりが失敗しても他は保存し、理由は呼び出し側が項目ごとに残す。
+    既存の `_apply_draft`（変わった項目だけを保存する冪等性・同時更新を上書きしない）を
+    そのまま使い、保存できない項目は下書きから除いて渡す。
+    """
+    applied: list[str] = []
+    skipped: dict[str, str] = {}
+    actor_is_admin = member_has_permission(actor, "administrator")
+    for keys in _SAVE_GROUP_KEYS:
+        # まとまりごとに読み直す（前のまとまりで保存した値を基準にする）。
+        current = await get_settings(bot.db, guild.id)
+        changed = _changed_item_keys(draft, current)
+        present = [key for key in keys if key in changed]
+        if not present:
+            continue
+        problems = _item_problems(guild, draft, actor, current, keys=present)
+        skipped.update({key: problems[key] for key in present if key in problems})
+        subset = {key: draft[key] for key in present if key not in problems}
+        if not subset:
+            continue
+        try:
+            await _apply_draft(bot, guild.id, subset, actor_is_admin=actor_is_admin, current=current)
+        except ValueError as error:
+            # サービス層の検査（重なり・しきい値・同時更新）に合わせて、このまとまりだけ諦める。
+            for key in subset:
+                skipped[key] = str(error)
+            continue
+        applied.extend(subset)
+    return applied, skipped
+
+
+def partial_result_embed(applied: list[str], skipped: dict[str, str]) -> discord.Embed:
+    """部分適用の結果（保存した項目と、できなかった項目・理由）。"""
+    lines: list[str] = []
+    if applied:
+        names = "・".join(_ITEM_LABELS.get(key, key) for key in dict.fromkeys(applied))
+        lines.append(f"保存した項目: {names}")
+    for key, reason in skipped.items():
+        lines.append(f"❌ {_ITEM_LABELS.get(key, key)} — {reason}")
+    if not skipped:
+        return success_embed("設定を保存しました", "\n".join(lines) or "変更はありません。")
+    if not applied:
+        return error_embed("保存できませんでした", "\n".join(lines))
+    return warning_embed(
+        "一部だけ保存しました",
+        "\n".join(lines) + "\n\nできなかった項目は「📋 機能チェックリスト」に「要手動対応」として残ります。",
+    )
+
+
+async def _finish_setup(interaction: discord.Interaction, bot: DiscordBot, session) -> None:
+    """下書きを部分適用で保存し、ダッシュボードへ戻る（ウィザード完了・ダッシュボード編集の共通経路）。"""
+    guild = interaction.guild
     draft = dict(session.draft)
     draft.pop("edit_mode", None)
-    current = await get_settings(bot.db, interaction.guild.id)
-    if problem := _role_draft_problem(interaction.guild, draft, interaction.user, current=current):
-        await interaction.response.send_message(embed=error_embed("保存できません", problem), ephemeral=True)
-        return
-    if problem := _log_draft_problem(interaction.guild, draft, current):
-        await interaction.response.send_message(embed=error_embed("保存できません", problem), ephemeral=True)
-        return
+    await interaction.response.defer()
+    applied, skipped = await _save_draft_partially(bot, guild, draft, actor=interaction.user)
+    # できなかった理由をギルドに残す（再起動後もチェックリストに出る。次に全部保存できたら消える）。
     try:
-        # ロールパネル・自動付与との重なり（サービス層の検査）でも保存を止め、
-        # 下書きを残したまま理由を返す（修正してやり直せる）。
-        await _apply_draft(
-            bot,
-            interaction.guild.id,
-            draft,
-            actor_is_admin=member_has_permission(interaction.user, "administrator"),
-            current=current,
-        )
-    except ValueError as error:
-        await interaction.response.send_message(embed=error_embed("保存できません", str(error)), ephemeral=True)
-        return
+        await setup_state.set_blocked(bot.db, guild.id, skipped)
+    except Exception:
+        logger.exception("保存できなかった理由を残せませんでした guild=%s", guild.id)
     await setup_sessions.delete(bot.db, session.message_id)
-    embed, view = await _dashboard_message(bot, interaction.guild.id)
-    await interaction.response.edit_message(embed=embed, view=view)
+    embed, view = await _dashboard_message(bot, guild)
+    await interaction.edit_original_response(embed=embed, view=view)
+    await interaction.followup.send(embed=partial_result_embed(applied, skipped), ephemeral=True)
+
+
+async def _show_dashboard(interaction: discord.Interaction, bot: DiscordBot, session) -> None:
+    """ダッシュボードからの項目編集を保存し、ダッシュボードへ戻る（部分適用）。"""
+    await _finish_setup(interaction, bot, session)
 
 
 # --------------------------------------------------------------------------- #
@@ -854,6 +974,18 @@ class Step2View(discord.ui.View):
                     embed=error_embed("ログチャンネルを作成できません", "時間をおいて、もう一度お試しください。")
                 )
                 return
+            # 作ったものは名前ではなく ID で記録する（後から名前を変えても同じものとして扱う）。
+            try:
+                await setup_state.record_asset(
+                    self.bot.db,
+                    guild.id,
+                    kind=setup_state.KIND_LOG_CHANNEL,
+                    asset_id=channel.id,
+                    name=channel.name,
+                    created_by=interaction.user.id,
+                )
+            except Exception:
+                logger.exception("作成したログチャンネルを記録できませんでした guild=%s", guild.id)
         session = await setup_sessions.update(self.bot.db, session.message_id, draft={"log_channel_id": channel.id})
         draft = session.draft if session else {}
         await interaction.edit_original_response(embed=step2_embed(draft), view=Step2View(self.bot))
@@ -1059,7 +1191,33 @@ class Step4View(discord.ui.View):
         await interaction.response.defer()
         guild = interaction.guild
         existing = discord.utils.get(guild.roles, name=tuning.QUARANTINE_ROLE_NAME)
+        created = False
         if existing is not None:
+            # 同名のロールは中身を確かめてから再利用する（危険な権限・非公開チャンネルの閲覧・
+            # Bot の階層・実行者より上のロール・管理者/除外ロールとの重なり）。
+            problems = [
+                f"{existing.mention}: {reason}"
+                for reason in (
+                    role_assign_problem(guild, existing, actor=interaction.user, allow_dangerous=False),
+                    overlap_problem(
+                        {
+                            "admin_role_ids": list(session.draft.get("admin_role_ids") or []),
+                            "exempt_role_ids": list(session.draft.get("exempt_role_ids") or []),
+                            "quarantine_role_id": [existing.id],
+                        }
+                    ),
+                )
+                if reason
+            ]
+            if problems:
+                await interaction.edit_original_response(
+                    embed=error_embed(
+                        "既存の同名ロールは隔離ロールに使えません",
+                        "\n".join(problems)
+                        + "\n\n権限を直すか、上のセレクトから別のロールを選ぶか、スキップしてください。",
+                    )
+                )
+                return
             role = existing
         else:
             try:
@@ -1082,6 +1240,20 @@ class Step4View(discord.ui.View):
                     embed=error_embed("隔離ロールを作成できません", "時間をおいて、もう一度お試しください。")
                 )
                 return
+            created = True
+        if created:
+            # 作ったものは名前ではなく ID で記録する（後から名前を変えても同じものとして扱う）。
+            try:
+                await setup_state.record_asset(
+                    self.bot.db,
+                    guild.id,
+                    kind=setup_state.KIND_QUARANTINE_ROLE,
+                    asset_id=role.id,
+                    name=role.name,
+                    created_by=interaction.user.id,
+                )
+            except Exception:
+                logger.exception("作成した隔離ロールを記録できませんでした guild=%s", guild.id)
         session = await setup_sessions.update(self.bot.db, session.message_id, draft={"quarantine_role_id": role.id})
         draft = session.draft if session else {}
         await interaction.edit_original_response(embed=step4_embed(draft), view=Step4View(self.bot))
@@ -1298,43 +1470,13 @@ class Step5View(discord.ui.View):
 
     @discord.ui.button(label="完了する ✅", style=discord.ButtonStyle.success, custom_id="setup:ai:finish", row=1)
     async def finish(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        """下書きを部分適用で保存してダッシュボードへ戻る（できなかった項目は理由を残す）。"""
         if not await ensure_setup_operator(interaction):
             return
         session = await self._draft(interaction)
         if session is None:
             return
-        draft = dict(session.draft)
-        draft.pop("edit_mode", None)
-        current = await get_settings(self.bot.db, interaction.guild.id)
-        if _ai_changes(draft, current) and not member_has_permission(interaction.user, "administrator"):
-            await interaction.response.send_message(
-                embed=error_embed(
-                    "保存できません",
-                    "AI モデレーションの設定変更は管理者（Administrator）だけが行えます。",
-                ),
-                ephemeral=True,
-            )
-            return
-        if problem := _role_draft_problem(interaction.guild, draft, interaction.user, current=current):
-            await interaction.response.send_message(embed=error_embed("保存できません", problem), ephemeral=True)
-            return
-        if problem := _log_draft_problem(interaction.guild, draft, current):
-            await interaction.response.send_message(embed=error_embed("保存できません", problem), ephemeral=True)
-            return
-        try:
-            await _apply_draft(
-                self.bot,
-                interaction.guild.id,
-                draft,
-                actor_is_admin=member_has_permission(interaction.user, "administrator"),
-                current=current,
-            )
-        except ValueError as error:
-            await interaction.response.send_message(embed=error_embed("保存できません", str(error)), ephemeral=True)
-            return
-        await setup_sessions.delete(self.bot.db, session.message_id)
-        embed, view = await _dashboard_message(self.bot, interaction.guild.id)
-        await interaction.response.edit_message(embed=embed, view=view)
+        await _finish_setup(interaction, self.bot, session)
 
 
 # --------------------------------------------------------------------------- #
@@ -1417,7 +1559,330 @@ class NumbersModal(discord.ui.Modal, title="数値詳細（暫定値の上書き
                 ephemeral=True,
             )
             return
-        embed, view = await _dashboard_message(self.bot, interaction.guild.id)
+        embed, view = await _dashboard_message(self.bot, interaction.guild)
+        await interaction.response.edit_message(embed=embed, view=view)
+
+
+# --------------------------------------------------------------------------- #
+# 司令塔（第 1 弾）: 機能チェックリスト・一括プリフライト・部分適用
+# --------------------------------------------------------------------------- #
+# 下書きの項目名（部分適用で「できなかった項目」を日本語で出す）。
+_ITEM_LABELS: dict[str, str] = {
+    "preset": "プリセット",
+    "dry_run": "お試し監視（ドライラン）",
+    "log_channel_id": "ログチャンネル",
+    "admin_role_ids": "管理者/Mod ロール",
+    "exempt_role_ids": "除外ロール",
+    "quarantine_role_id": "隔離ロール",
+    "ai_moderation_enabled": "AI 監視の ON/OFF",
+    "ai_dry_run": "AI ドライラン",
+    "ai_excluded_channel_ids": "AI の除外チャンネル",
+    "ai_gray_threshold": "AI グレー帯しきい値",
+    "ai_out_threshold": "AI アウト帯しきい値",
+    "ai_gray_heat": "AI グレー帯 Heat",
+    "ai_out_heat": "AI アウト帯 Heat",
+    "ai_out_action": "AI アウト帯の処置",
+    "ai_min_confidence": "AI 確信度の下限",
+}
+
+
+async def _safe_call(coro: Any, *, label: str, guild_id: int) -> Any:
+    """読み取り 1 件の失敗で全体を止めない（できなかったことをログに残して `None`）。"""
+    try:
+        return await coro
+    except Exception:
+        logger.exception("%sを読めませんでした guild=%s", label, guild_id)
+        return None
+
+
+async def _catalog_snapshot(bot: DiscordBot, guild: discord.Guild) -> dict[str, Any]:
+    """機能チェックリスト・プリフライト用のスナップショットを作る。
+
+    `services/` は `discord` を import しないため、ギルドのライブ状態（ロール・チャンネル・
+    Bot の権限）と、各サービスの設定を `dict` にそろえて渡す（`cogs/ui.py` の
+    `guild_validation_snapshot()` を Web と同じ形で使う）。
+    """
+    guild_id = guild.id
+    settings = await get_settings(bot.db, guild_id)
+    features: dict[str, dict[str, Any]] = {}
+
+    logging_config = await _safe_call(
+        audit_service.get_config(bot.db, guild_id), label="監査ログの設定", guild_id=guild_id
+    )
+    if logging_config is not None:
+        features["logging"] = {
+            "configured": logging_config.updated_at is not None,
+            "enabled": bool(logging_config.enabled),
+            "log_channel_id": logging_config.log_channel_id,
+            "retention_days": logging_config.retention_days,
+        }
+
+    level_config = await _safe_call(levels_service.get_config(bot.db, guild_id), label="レベル設定", guild_id=guild_id)
+    if level_config is not None:
+        rewards = await _safe_call(
+            levels_service.rewards(bot.db, guild_id), label="レベル報酬ロール", guild_id=guild_id
+        )
+        features["levels"] = {
+            "configured": level_config.updated_at is not None,
+            "enabled": bool(level_config.enabled),
+            "reward_role_ids": [reward.role_id for reward in rewards or []],
+        }
+
+    welcome_config = await _safe_call(
+        welcome_service.get_settings(bot.db, guild_id), label="ウェルカム設定", guild_id=guild_id
+    )
+    if welcome_config is not None:
+        features["welcome"] = {
+            "configured": welcome_config.updated_at is not None,
+            "enabled": bool(welcome_config.enabled),
+            "channel_id": welcome_config.channel_id,
+            "auto_role_ids": list(welcome_config.auto_role_ids),
+        }
+
+    verify_config = await _safe_call(
+        verify_service.get_settings(bot.db, guild_id), label="認証パネルの設定", guild_id=guild_id
+    )
+    if verify_config is not None:
+        features["verify"] = {
+            "configured": bool(verify_config.created_at or verify_config.updated_at or verify_config.verified_role_id),
+            "enabled": bool(verify_config.enabled),
+            "posted": verify_config.posted,
+            "mode": verify_config.mode,
+            "verified_role_id": verify_config.verified_role_id,
+            "unverified_role_id": verify_config.unverified_role_id,
+        }
+
+    tempvoice_config = await _safe_call(
+        tempvoice_service.get_settings(bot.db, guild_id), label="自動ボイスチャンネルの設定", guild_id=guild_id
+    )
+    if tempvoice_config is not None:
+        features["tempvoice"] = {
+            "configured": bool(tempvoice_config.updated_at or tempvoice_config.hub_channel_id),
+            "enabled": bool(tempvoice_config.enabled),
+            "hub_channel_id": tempvoice_config.hub_channel_id,
+            "panel_channel_id": tempvoice_config.panel_channel_id,
+        }
+
+    starboard_config = await _safe_call(
+        starboard_service.get_config(bot.db, guild_id), label="スターボードの設定", guild_id=guild_id
+    )
+    if starboard_config is not None:
+        features["starboard"] = {
+            "configured": starboard_config.updated_at is not None,
+            "enabled": bool(starboard_config.enabled),
+            "board_channel_id": starboard_config.board_channel_id,
+        }
+
+    sticky_config = await _safe_call(
+        sticky_service.get_config(bot.db, guild_id), label="固定メッセージの設定", guild_id=guild_id
+    )
+    if sticky_config is not None:
+        stickies = await _safe_call(
+            sticky_service.list_stickies(bot.db, guild_id), label="固定メッセージ", guild_id=guild_id
+        )
+        features["sticky"] = {
+            "configured": sticky_config.updated_at is not None,
+            "enabled": bool(sticky_config.enabled),
+            "count": len(stickies or []),
+        }
+
+    backup_config = await _safe_call(
+        backup_service.get_config(bot.db, guild_id), label="バックアップの設定", guild_id=guild_id
+    )
+    if backup_config is not None:
+        snapshots = await _safe_call(
+            backup_service.list_snapshots(bot.db, guild_id), label="バックアップ", guild_id=guild_id
+        )
+        features["backup"] = {
+            "configured": backup_config.updated_at is not None,
+            "auto_enabled": bool(backup_config.auto_enabled),
+            "count": len(snapshots or []),
+        }
+
+    panels = await _safe_call(tickets_service.list_panels(bot.db, guild_id), label="チケットパネル", guild_id=guild_id)
+    if panels is not None:
+        features["tickets"] = {"panels": len(panels)}
+
+    announcements = await _safe_call(
+        announce_service.list_all(bot.db, guild_id), label="定期アナウンス", guild_id=guild_id
+    )
+    if announcements is not None:
+        features["announce"] = {
+            "total": len(announcements),
+            "enabled": sum(1 for announcement in announcements if announcement.enabled),
+        }
+
+    exists = await _safe_call(has_settings(bot.db, guild_id), label="ギルド設定の有無", guild_id=guild_id)
+    blocked = await _safe_call(
+        setup_state.list_blocked(bot.db, guild_id), label="保存できなかった理由", guild_id=guild_id
+    )
+    assets = await _safe_call(
+        setup_state.list_assets(bot.db, guild_id), label="作成したロール・チャンネル", guild_id=guild_id
+    )
+    live = guild_validation_snapshot(guild)
+    return setup_catalog.build_snapshot(
+        guild_id=guild_id,
+        settings={
+            "exists": bool(exists),
+            "preset": settings.preset,
+            "dry_run": bool(settings.dry_run),
+            "log_channel_id": settings.log_channel_id,
+            "admin_role_ids": list(settings.admin_role_ids),
+            "exempt_role_ids": list(settings.exempt_role_ids),
+            "quarantine_role_id": settings.quarantine_role_id,
+            "ai_moderation_enabled": bool(settings.ai_moderation_enabled),
+            "ai_dry_run": bool(settings.ai_dry_run),
+            "ai_gray_threshold": settings.ai_gray_threshold,
+            "ai_out_threshold": settings.ai_out_threshold,
+            "anti_bot_add_enabled": bool(settings.anti_bot_add_enabled),
+            "bot_webhook_guard_enabled": bool(settings.bot_webhook_guard_enabled),
+        },
+        features=features,
+        roles=live.get("roles") or [],
+        channels=live.get("channels") or [],
+        bot_permissions=int(live.get("bot_permissions") or 0),
+        bot_top_role_position=live.get("bot_top_role_position"),
+        assets=setup_state.assets_payload(assets or []),
+        blocked=blocked or {},
+    )
+
+
+async def _build_checklist(bot: DiscordBot, guild: discord.Guild) -> setup_catalog.Checklist:
+    """機能チェックリストを作る（読み取りのみ・何度実行しても同じ）。"""
+    return setup_catalog.build_checklist(await _catalog_snapshot(bot, guild))
+
+
+def _feature_line(item: setup_catalog.FeatureItem) -> str:
+    """チェックリストの 1 行（Embed のフィールドに収まる長さにまとめる）。"""
+    parts = [f"{item.status_label} **{item.label}**（{item.requirement_label}）"]
+    if item.detail:
+        parts.append(item.detail)
+    if item.reason:
+        parts.append(f"↳ {item.reason}")
+    if item.status is not setup_catalog.FeatureStatus.COMPLETE:
+        parts.append(f"始め方: {item.spec.setup_hint}")
+    return "\n".join(parts)
+
+
+def checklist_embed(checklist: setup_catalog.Checklist) -> discord.Embed:
+    """機能チェックリストの Embed（完了・未設定・意図的OFF・権限不足・要手動対応を分けて出す）。"""
+    embed = info_embed(
+        "📋 機能チェックリスト",
+        "このサーバーで使える機能と、いまの状態です。**完了 / 未設定 / 意図的OFF / 権限不足 / 要手動対応** を"
+        "別々に数えています（意図的に OFF にしたものは「未設定」と混ぜません）。\n"
+        "危険な自動処置（AI モデレーション・不正 Bot 監視・ロックダウンなど）は**既定 OFF** で、"
+        "ON にしない限り動きません。AI モデレーションは**ドライラン既定 ON** です。",
+    )
+    field(embed, "集計", checklist.summary(), inline=False)
+    for category, items in checklist.by_category().items():
+        field(
+            embed,
+            setup_catalog.CATEGORY_LABELS.get(category, category),
+            "\n".join(_feature_line(item) for item in items),
+            inline=False,
+        )
+    if checklist.required_remaining:
+        names = "・".join(f"`{item.label}`" for item in checklist.required_remaining)
+        field(
+            embed,
+            "次にやること",
+            f"必須の {names} がまだ完了していません。"
+            "ダッシュボードの「🔁 最初からやり直す」からウィザードを開き直すか、"
+            "各機能のコマンドで設定できます。",
+            inline=False,
+        )
+    return embed
+
+
+def preflight_embed(result: setup_preflight.PreflightResult) -> discord.Embed:
+    """一括プリフライトの結果 Embed（読み取りだけで、設定は変えない）。"""
+    embed = info_embed(
+        "🩺 一括プリフライト",
+        "Bot の権限・ロール階層・ログチャンネルの非公開性・`/setup` が作成したものの有無を"
+        "まとめて確認しました。**この操作は何も変更していません**（読み取りのみ）。",
+    )
+    field(embed, "結果", result.summary(), inline=False)
+    for check in result.checks:
+        label = setup_preflight.STATUS_LABELS.get(check.status, check.status)
+        field(embed, f"{label} {check.label}", check.detail, inline=False)
+    if result.warnings:
+        field(
+            embed,
+            "⚠️ 注意",
+            "\n".join(f"・{text}" for text in result.warnings[:4]),
+            inline=False,
+        )
+    return embed
+
+
+class ChecklistView(discord.ui.View):
+    """`/setup` ダッシュボードから開く機能チェックリスト（永続 View）。"""
+
+    def __init__(self, bot: DiscordBot) -> None:
+        super().__init__(timeout=None)
+        self.bot = bot
+
+    @discord.ui.button(
+        label="🩺 一括プリフライトを実行",
+        style=discord.ButtonStyle.primary,
+        custom_id="setup:checklist:preflight",
+        row=0,
+    )
+    async def preflight(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        if not await ensure_setup_operator(interaction):
+            return
+        # 既存の設定をまとめて読むため、先に応答を確定させる（3 秒の期限切れ対策）。
+        await interaction.response.defer()
+        try:
+            checklist = await _build_checklist(self.bot, interaction.guild)
+        except Exception:
+            logger.exception("一括プリフライトに失敗しました guild=%s", interaction.guild.id)
+            await interaction.edit_original_response(
+                embed=error_embed(
+                    "プリフライトを実行できませんでした",
+                    "設定の一部を読めませんでした。時間をおいて、もう一度お試しください。",
+                ),
+                view=ChecklistView(self.bot),
+            )
+            return
+        await interaction.edit_original_response(
+            embed=preflight_embed(checklist.preflight), view=ChecklistView(self.bot)
+        )
+
+    @discord.ui.button(
+        label="📋 チェックリストを読み直す",
+        style=discord.ButtonStyle.secondary,
+        custom_id="setup:checklist:refresh",
+        row=0,
+    )
+    async def refresh(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        if not await ensure_setup_operator(interaction):
+            return
+        await interaction.response.defer()
+        try:
+            checklist = await _build_checklist(self.bot, interaction.guild)
+        except Exception:
+            logger.exception("機能チェックリストを作れませんでした guild=%s", interaction.guild.id)
+            await interaction.edit_original_response(
+                embed=error_embed(
+                    "チェックリストを作れませんでした",
+                    "設定の一部を読めませんでした。時間をおいて、もう一度お試しください。",
+                ),
+                view=ChecklistView(self.bot),
+            )
+            return
+        await interaction.edit_original_response(embed=checklist_embed(checklist), view=ChecklistView(self.bot))
+
+    @discord.ui.button(
+        label="◀ ダッシュボードへ戻る",
+        style=discord.ButtonStyle.secondary,
+        custom_id="setup:checklist:dashboard",
+        row=1,
+    )
+    async def back(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        if not await ensure_setup_operator(interaction):
+            return
+        embed, view = await _dashboard_message(self.bot, interaction.guild)
         await interaction.response.edit_message(embed=embed, view=view)
 
 
@@ -1545,7 +2010,7 @@ class DashboardView(discord.ui.View):
             interaction.guild.id,
             ephemeral_public_commands=not settings.ephemeral_public_commands,
         )
-        embed, view = await _dashboard_message(self.bot, interaction.guild.id)
+        embed, view = await _dashboard_message(self.bot, interaction.guild)
         await interaction.response.edit_message(embed=embed, view=view)
 
     @discord.ui.button(
@@ -1586,7 +2051,7 @@ class DashboardView(discord.ui.View):
             actor_id=interaction.user.id,
             actor_name=str(interaction.user),
         )
-        embed, view = await _dashboard_message(self.bot, interaction.guild.id)
+        embed, view = await _dashboard_message(self.bot, interaction.guild)
         await interaction.edit_original_response(embed=embed, view=view)
         note = f"レベル機能: {'ON' if before else 'OFF'} → {'ON' if after else 'OFF'}"
         await interaction.followup.send(
@@ -1611,6 +2076,31 @@ class DashboardView(discord.ui.View):
         await interaction.response.edit_message(
             embed=welcome_panel_embed(settings, interaction.guild), view=WelcomeSetupView(self.bot)
         )
+
+    @discord.ui.button(
+        label="📋 機能チェックリスト",
+        style=discord.ButtonStyle.primary,
+        custom_id="setup:dashboard:checklist",
+        row=4,
+    )
+    async def open_checklist(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        """機能ごとの状態（完了・未設定・意図的OFF・権限不足・要手動対応）とプリフライトを開く。"""
+        if not await ensure_setup_operator(interaction):
+            return
+        await interaction.response.defer()
+        try:
+            checklist = await _build_checklist(self.bot, interaction.guild)
+        except Exception:
+            logger.exception("機能チェックリストを作れませんでした guild=%s", interaction.guild.id)
+            await interaction.edit_original_response(
+                embed=error_embed(
+                    "チェックリストを作れませんでした",
+                    "設定の一部を読めませんでした。時間をおいて、もう一度お試しください。",
+                ),
+                view=DashboardView(self.bot),
+            )
+            return
+        await interaction.edit_original_response(embed=checklist_embed(checklist), view=ChecklistView(self.bot))
 
     @discord.ui.button(
         label="🔁 最初からやり直す", style=discord.ButtonStyle.danger, custom_id="setup:dashboard:restart", row=4
@@ -1830,7 +2320,7 @@ class WelcomeSetupView(discord.ui.View):
     async def back(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
         if not await ensure_setup_operator(interaction):
             return
-        embed, view = await _dashboard_message(self.bot, interaction.guild.id)
+        embed, view = await _dashboard_message(self.bot, interaction.guild)
         await interaction.response.edit_message(embed=embed, view=view)
 
     async def _on_channel(self, interaction: discord.Interaction) -> None:
@@ -1908,6 +2398,7 @@ class Setup(commands.Cog):
             Step4View(self.bot),
             Step5View(self.bot),
             DashboardView(self.bot),
+            ChecklistView(self.bot),
             WelcomeSetupView(self.bot),
         ]
         for view in self._views:
@@ -1932,7 +2423,7 @@ class Setup(commands.Cog):
         await ctx.defer()
         configured = await has_settings(self.bot.db, ctx.guild.id)
         if configured:
-            embed, view = await _dashboard_message(self.bot, ctx.guild.id)
+            embed, view = await _dashboard_message(self.bot, ctx.guild)
             await ctx.send(embed=embed, view=view)
             return
 
