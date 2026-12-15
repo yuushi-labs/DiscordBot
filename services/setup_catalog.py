@@ -791,26 +791,30 @@ def _apply_preflight(
     spec: FeatureSpec,
     state: FeatureState,
     preflight: setup_preflight.PreflightResult,
-    snapshot: Mapping[str, Any],
+    *,
+    channel_ids: Mapping[str, int | None],
+    role_ids: Mapping[str, list[int]],
 ) -> FeatureState:
-    """前提（権限・ロール階層・ログチャンネル）の問題を、機能の状態へ反映する。"""
+    """前提（権限・ロール階層・ログチャンネル）の問題を、機能の状態へ反映する。
+
+    権限が足りないことを「その機能の状態」にするのは、**必須の機能**か、
+    **すでに ON で動いている機能**（＝いま動かない）のときだけにする。任意の機能が
+    未設定・意図的OFF のままなら、状態は変えずに理由だけを添える（ON にするまで
+    権限は要らないため、「権限不足」と表示すると、必須の不足と混ざって見える）。
+    """
     missing = [name for name in spec.permissions if name in preflight.missing_permissions]
     if missing:
         shown = "・".join(f"「{setup_preflight.permission_label(name)}」" for name in missing)
         reason = f"Bot に {shown} の権限がありません。サーバー設定 → ロール で付けてください。"
-        status = FeatureStatus.MISSING_PERMISSION
-        if state.status is FeatureStatus.OFF and spec.requirement == OPTIONAL:
-            # 意図的に OFF の機能は、ON にするまで権限は要らない（状態は OFF のまま理由だけ添える）。
-            return FeatureState(state.status, state.detail, reason)
-        return FeatureState(status, state.detail, reason)
+        if spec.requirement == REQUIRED or state.status is FeatureStatus.COMPLETE:
+            return FeatureState(FeatureStatus.MISSING_PERMISSION, state.detail, reason)
+        return FeatureState(state.status, state.detail, reason)
 
-    if spec.key in _feature_channel_ids(snapshot):
-        channel_id = _feature_channel_ids(snapshot)[spec.key]
-        if channel_id is not None and channel_id in preflight.channel_problems:
-            return FeatureState(FeatureStatus.MANUAL, state.detail, preflight.channel_problems[channel_id])
+    channel_id = channel_ids.get(spec.key)
+    if channel_id is not None and channel_id in preflight.channel_problems:
+        return FeatureState(FeatureStatus.MANUAL, state.detail, preflight.channel_problems[channel_id])
 
-    role_ids = _feature_role_ids(snapshot).get(spec.key) or []
-    for role_id in role_ids:
+    for role_id in role_ids.get(spec.key) or []:
         if role_id in preflight.role_problems:
             return FeatureState(FeatureStatus.MANUAL, state.detail, preflight.role_problems[role_id])
     return state
@@ -855,9 +859,12 @@ def build_checklist(snapshot: Mapping[str, Any]) -> Checklist:
     """スナップショットから機能チェックリストを作る（読み取りのみ）。"""
     preflight = setup_preflight.run(snapshot, permissions=tracked_permissions())
     blocked = _blocked_features(snapshot)
+    channel_ids = _feature_channel_ids(snapshot)
+    role_ids = _feature_role_ids(snapshot)
     items: list[FeatureItem] = []
     for spec in CATALOG:
-        state = _apply_preflight(spec, _EVALUATORS[spec.key](snapshot), preflight, snapshot)
+        state = _EVALUATORS[spec.key](snapshot)
+        state = _apply_preflight(spec, state, preflight, channel_ids=channel_ids, role_ids=role_ids)
         item = FeatureItem(spec=spec, status=state.status, detail=state.detail, reason=state.reason)
         if spec.key in blocked:
             item = _apply_blocked(item, blocked[spec.key])

@@ -149,6 +149,36 @@ def test_missing_permission_does_not_turn_off_feature_into_permission_error():
     assert "ロールの管理" in item.reason
 
 
+def test_missing_permission_keeps_unset_optional_feature_unset():
+    """未設定の任意機能は「権限不足」にしない（必須の不足と混ざって見えるため）。理由だけ添える。"""
+    snapshot = _snapshot(
+        bot_permissions=ALL_BITS & ~BITS["manage_roles"],
+        features={"verify": {"configured": False, "enabled": False}},
+    )
+    item = _status(snapshot, "verify")
+    assert item.status is setup_catalog.FeatureStatus.UNSET
+    assert "ロールの管理" in item.reason
+
+
+def test_enabled_feature_with_missing_permission_is_a_permission_gap():
+    """ON なのに権限が無い（＝いま動かない）機能は「権限不足」として出す。"""
+    snapshot = _snapshot(
+        bot_permissions=ALL_BITS & ~BITS["manage_roles"],
+        features={
+            "verify": {
+                "configured": True,
+                "enabled": True,
+                "posted": True,
+                "verified_role_id": 8,
+            }
+        },
+        roles=[{"id": 8, "name": "認証済み", "position": 2, "managed": False, "permissions": 0, "is_default": False}],
+    )
+    item = _status(snapshot, "verify")
+    assert item.status is setup_catalog.FeatureStatus.MISSING_PERMISSION
+    assert "ロールの管理" in item.reason
+
+
 def test_public_log_channel_is_a_manual_action():
     snapshot = _snapshot(
         channels=[{"id": LOG_CHANNEL, "name": "mod-log", "type": "text", "private": False, "bot_can_send": True}]
