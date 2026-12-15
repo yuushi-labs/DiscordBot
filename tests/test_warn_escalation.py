@@ -188,6 +188,9 @@ async def test_describe_changes_reads_numeric_values_of_any_shape() -> None:
     # 読めない値は 0 として扱う（`なし`・`全期間`）。
     broken = warn_escalation.describe_changes(rule, {"duration_seconds": {"old": "abc", "new": None}})
     assert "タイムアウトの長さ: なし → なし" in broken
+    # 無限大（`inf` / `1e400`）でも例外にしない。
+    endless = warn_escalation.describe_changes(rule, {"duration_seconds": {"old": "inf", "new": "1e400"}})
+    assert "タイムアウトの長さ: なし → なし" in endless
 
 
 async def test_update_refuses_a_stale_revision_and_duplicate_threshold(db: Database) -> None:

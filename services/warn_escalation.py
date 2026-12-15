@@ -929,7 +929,8 @@ def _change_int(value: object) -> int:
         pass
     try:
         return int(float(text))
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
+        # `"inf"` / `"1e400"` は `float` になっても `int` にできない（`OverflowError`）。
         return 0
 
 
