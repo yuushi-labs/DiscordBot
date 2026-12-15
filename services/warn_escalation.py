@@ -909,6 +909,14 @@ async def firings_for_user(db: Database, guild_id: int, user_id: int, *, limit: 
     return [_firing_row(row) for row in rows]
 
 
+def _change_int(value: object) -> int:
+    """変更前後の値を、表示用に整数として読む（読めない値は 0）。"""
+    try:
+        return int(str(value).strip() or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
 def describe_changes(rule: WarnRule, changes: dict[str, dict[str, object]]) -> list[str]:
     """画面・監査ログ用の変更点（日本語）。"""
     labels = {
@@ -930,12 +938,13 @@ def describe_changes(rule: WarnRule, changes: dict[str, dict[str, object]]) -> l
             )
         elif key == "duration_seconds":
             lines.append(
-                f"{labels[key]}: {format_duration(int(before or 0)) or 'なし'} → {format_duration(int(after or 0)) or 'なし'}"
+                f"{labels[key]}: {format_duration(_change_int(before)) or 'なし'}"
+                f" → {format_duration(_change_int(after)) or 'なし'}"
             )
         elif key == "window_days":
             lines.append(
-                f"{labels[key]}: {'全期間' if int(before or 0) == 0 else f'直近 {before} 日'}"
-                f" → {'全期間' if int(after or 0) == 0 else f'直近 {after} 日'}"
+                f"{labels[key]}: {'全期間' if _change_int(before) == 0 else f'直近 {before} 日'}"
+                f" → {'全期間' if _change_int(after) == 0 else f'直近 {after} 日'}"
             )
         elif key == "threshold":
             lines.append(f"{labels[key]}: {before} 回 → {after} 回")
