@@ -702,6 +702,21 @@ async def claim(
                 rule.duration_seconds,
             ):
                 return None
+            # 期間付きのルールでは、`plan()` から確保までの間に警告が期間外になり得る。同じ
+            # トランザクションの中で同じ期間の警告数を SQL で数え直し、しきい値に届いて
+            # いなければ確保しない（届いていれば数え直した件数を発動記録に残す）。
+            count_sql = "SELECT COUNT(*) AS total FROM punishments WHERE guild_id = ? AND user_id = ? AND action = ?"
+            count_params: list[object] = [rule.guild_id, int(user_id), moderation.ACTION_WARN]
+            window = int(latest.window_days or 0)
+            if window > 0:
+                count_sql += " AND created_at >= ?"
+                count_params.append(((datetime.now(UTC) - timedelta(days=window)).astimezone(UTC)).isoformat())
+            cursor = await conn.execute(count_sql, tuple(count_params))
+            counted = await cursor.fetchone()
+            await cursor.close()
+            warn_count = int(counted["total"]) if counted is not None else 0
+            if warn_count < latest.threshold:
+                return None
             # 古い `claimed`（処理が中断された回）は結果不明として確定させる（やり直さない）。
             await conn.execute(
                 "UPDATE warn_rule_firings SET status = ?, reason = ?, updated_at = ? "
@@ -739,7 +754,7 @@ async def claim(
                     rule.id,
                     int(user_id),
                     rule.threshold,
-                    int(escalation.warn_count),
+                    warn_count,
                     rule.action,
                     rule.duration_seconds,
                     STATUS_CLAIMED,
@@ -758,25 +773,58 @@ async def claim(
 async def finish(db: Database, firing_id: int, *, status: str, reason: str = "", rule_id: int | None = None) -> bool:
     """確保した発動の結果を残す（`claimed` のままの行だけを更新する）。
 
-    実行できたときはルールの発動回数と最終発動を進める。実行しなかった理由も残す
-    （fail-closed の記録。次に同じ段階をやり直さない）。
+    実行できたときは**その発動行の `rule_id`** のルールの発動回数と最終発動を進める
+    （集計の対象は引数ではなく、確保した発動行から導出する）。`rule_id` を明示した場合は
+    発動行の `rule_id` と一致するときだけ記録し、食い違えば `WarnRuleError` にして
+    発動行の更新も集計の更新も行わない（別のルールへ誤って加算しない）。
+    実行しなかった理由も残す（fail-closed の記録。次に同じ段階をやり直さない）。
     """
     if status not in FINAL_STATUSES:
         raise WarnRuleError("発動の結果は applied / skipped / failed / uncertain のいずれかです。")
     now = _now()
     async with db.transaction() as conn:
         cursor = await conn.execute(
+            "SELECT rule_id FROM warn_rule_firings WHERE id = ? AND status = ?",
+            (int(firing_id), STATUS_CLAIMED),
+        )
+        row = await cursor.fetchone()
+        await cursor.close()
+        if row is None:
+            # すでに結果が入っている・取消済み・存在しない（何度呼ばれても二重に数えない）。
+            return False
+        firing_rule_id = int(row["rule_id"])
+        if rule_id is not None and int(rule_id) != firing_rule_id:
+            # 確保した発動と別のルールを集計しようとしている。どちらも変えない。
+            raise WarnRuleError("発動の記録とルールが一致しないため、結果を保存できません。")
+        cursor = await conn.execute(
             "UPDATE warn_rule_firings SET status = ?, reason = ?, updated_at = ? WHERE id = ? AND status = ?",
             (status, clean_reason(reason), now, int(firing_id), STATUS_CLAIMED),
         )
         updated = bool(cursor.rowcount)
         await cursor.close()
-        if updated and status == STATUS_APPLIED and rule_id is not None:
+        if updated and status == STATUS_APPLIED:
             await conn.execute(
                 "UPDATE warn_rules SET fire_count = fire_count + 1, last_fired_at = ?, updated_at = ? WHERE id = ?",
-                (now, now, int(rule_id)),
+                (now, now, firing_rule_id),
             )
     return updated
+
+
+async def abandon(db: Database, firing_id: int) -> bool:
+    """処置を行わないと決めた確保を取り消す（`claimed` の行だけを消す）。
+
+    ドライランへの切替・ルールの OFF/変更のように、Discord に何も要求していない中断に使う。
+    発動の記録を残さないので、次の警告で同じ段階をやり直せる（試行枠も消費しない）。
+
+    すでに結果が入っている行・存在しない行は消さない（戻り値 `False`。記録を壊さない）。
+    """
+    async with db.transaction() as conn:
+        cursor = await conn.execute(
+            "DELETE FROM warn_rule_firings WHERE id = ? AND status = ?", (int(firing_id), STATUS_CLAIMED)
+        )
+        removed = bool(cursor.rowcount)
+        await cursor.close()
+    return removed
 
 
 async def recent_firings(db: Database, guild_id: int, *, limit: int = 10) -> list[Firing]:

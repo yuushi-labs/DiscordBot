@@ -4888,21 +4888,31 @@ def create_app(
             )
         if problem := warn_action_problem(guild, session, current.action):
             return RedirectResponse(f"{back}?error={quote(problem)}", status_code=302)
+        try:
+            # 認可に使った `current` の世代と、送信された世代を一致させる（読み取ったあとに
+            # 別の管理者が処置を変えていたら、認可した処置と実際に ON になる処置が食い違う）。
+            revision = warn_form_revision(form)
+        except ValueError as error:
+            return warn_rule_error(back, error)
         target = requested == "on"
         if target == current.enabled:
             return RedirectResponse(
                 f"{back}?error={quote('すでに ' + ('ON' if current.enabled else 'OFF') + ' です（ほかの操作で変更された可能性があります）。画面を再読み込みしてください。')}",
                 status_code=302,
             )
+        if revision != current.revision:
+            return RedirectResponse(
+                f"{back}?error={quote('ほかの操作でこのルールが変更されました。画面を読み込み直してから、もう一度お試しください。')}",
+                status_code=302,
+            )
         try:
-            revision = warn_form_revision(form)
             rule, _changes = await warn_service.update_rule(
                 database,
                 guild_id,
                 rule_id,
                 enabled=target,
                 updated_by=_to_int(session.user_id),
-                expected_revision=revision,
+                expected_revision=current.revision,
             )
         except (ValueError, TypeError) as error:
             return warn_rule_error(back, error)
@@ -4941,7 +4951,14 @@ def create_app(
             revision = warn_form_revision(form)
         except ValueError as error:
             return warn_rule_error(back, error)
-        removed = await warn_service.delete_rule(database, guild_id, rule_id, expected_revision=revision)
+        if revision != current.revision:
+            # 削除も、認可に使った `current` の世代と送信された世代を一致させる（読み取った
+            # あとに処置が変わっていたら、認可していない処置のルールを消さない）。
+            return RedirectResponse(
+                f"{back}?error={quote('ほかの操作でこのルールが変更されました。画面を読み込み直してから、もう一度お試しください。')}",
+                status_code=302,
+            )
+        removed = await warn_service.delete_rule(database, guild_id, rule_id, expected_revision=current.revision)
         if not removed:
             latest = await warn_service.get_rule(database, guild_id, rule_id)
             if latest is not None:

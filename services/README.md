@@ -110,7 +110,7 @@
 | `starboard_entries` | `services/starboard.py` | 1 メッセージの転載記録（ギルド＋メッセージが主キー。転載先と転載メッセージ ID・スター数・所有トークン `claim_token`・試行時刻 `attempt_at` と試行時の転載先 `pending_channel_id`。`board_message_id` が NULL の間は送信中） |
 | `punishments` | `services/moderation.py` | 警告・処罰履歴（`message_id` で確認メッセージと紐づけ） |
 | `warn_rules` | `services/warn_escalation.py` | 警告の累積ルール（ギルド＋しきい値が一意。対象期間 `window_days`（0 は全期間）・処置 `action`・タイムアウトの長さ・理由・ON/OFF・発動回数・最終発動・設定の世代 `revision`・作成/更新者） |
-| `warn_rule_firings` | `services/warn_escalation.py` | 発動の記録（ギルド＋ルール＋ユーザーが一意＝同じ段階を二度発動しない。`claimed` → `applied` / `skipped` / `failed` と理由。`failed` は部分索引の対象外で次の警告で 1 回だけやり直す） |
+| `warn_rule_firings` | `services/warn_escalation.py` | 発動の記録（ギルド＋ルール＋ユーザーが一意＝同じ段階を二度発動しない。`claimed` → `applied`（実行済み）/ `skipped`（見送り・恒久）/ `failed`（処置が飛んでいないことが確実な失敗）/ `uncertain`（結果不明・自動再試行禁止・手動確認）と理由。`failed` は部分索引の対象外で次の警告で 1 回だけやり直す。`uncertain` は同じ段階を二度確保できず、スタッフが Discord 側（タイムアウト・退出・BAN の有無）や `/history` で確認してから手で対応する） |
 | `detections` | `services/detections.py` | 荒らし検知ログ・誤検知解除（`released_at` / `released_by`） |
 | `setup_sessions` | `services/setup_sessions.py` | `/setup` ウィザードの進行状態 |
 | `view_states` | `services/view_state.py` | 永続 View の状態（`message.id` キー） |
@@ -451,6 +451,8 @@
 - **利用元**: `cogs/admin.py`（`/warn` のあと、`/warnrule`）、Web（機能設定の警告ルール画面）。
 - **扱うテーブル**: `warn_rules` / `warn_rule_firings`。
 - **発動の考え方**: 警告 1 件につき最大 1 ルール。条件（しきい値・対象期間）を満たす**未発動**のルールから、いちばん高いしきい値（同点は重い処置）を選ぶ。同じルールは同じユーザーに 1 回だけ（`claim()` の一意索引）。`failed` の行は索引の対象外なので、次の警告でもう一度だけ試す。実際の処置（Discord API）は Cog 側。
+- **結果の状態**: `applied`（実行済み）/ `skipped`（見送り・恒久）/ `failed`（処置が Discord に飛んでいないことが確実な失敗。次の警告で 1 回だけやり直す）/ `uncertain`（結果不明。処置 API を呼んだあとの応答喪失・例外・キャンセルや `claimed` の 15 分超過。**自動ではやり直さない**ので、スタッフが Discord 側で実際に処置されたか確認し、必要なら手で対応する）。
+- **確保の取り消し**: Discord に何も要求せずに中止した回（処置の直前にドライランへ切り替わった・ルールが OFF/変更/削除された）は `abandon()` で `claimed` 行を消す。記録も試行枠も残さないので、次の警告で同じ段階をやり直せる。
 
 ### 公開関数
 
@@ -462,7 +464,7 @@
 | `await delete_rule(db, guild_id, rule_id)` | 削除（発動の記録は残す） |
 | `await count_warnings(db, guild_id, user_id, *, window_days)` | 対象期間内の警告回数（0 は全期間） |
 | `await plan(db, guild_id, user_id)` | 次に発動するルール（`Escalation(rule, warn_count)`）を選ぶ |
-| `await claim(db, escalation, user_id=)` / `await finish(db, firing_id, status=, reason=, rule_id=)` | 発動の確保（二重処置を防ぐ）/ 結果の記録（`applied` は発動回数も加算） |
+| `await claim(db, escalation, user_id=)` / `await finish(db, firing_id, status=, reason=, rule_id=)` / `await abandon(db, firing_id)` | 発動の確保（同一トランザクションでルールと対象期間内の警告数を読み直し、食い違えば確保しない。二重処置を防ぐ）/ 結果の記録（`applied` は**発動行の**ルールの発動回数も加算。`rule_id` を明示して発動行と食い違えば `WarnRuleError` で拒否し、どちらも更新しない）/ 処置せずに中止した確保の取り消し（`claimed` の行だけを消す） |
 | `await recent_firings(...)` / `await firings_for_user(...)` | 発動履歴（画面・一覧用） |
 | `parse_duration(value, unit)` / `parse_duration_text(text)` / `parse_window_text(text)` | `10分`・`1時間30分`・`7日`・`全期間` の解釈 |
 

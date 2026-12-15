@@ -10,8 +10,11 @@
 from __future__ import annotations
 
 import asyncio
+import os
+import subprocess
 import sys
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
@@ -38,10 +41,36 @@ def test_parse_duration_text(text: str, seconds: int) -> None:
     assert warn_escalation.parse_duration_text(text) == seconds
 
 
-@pytest.mark.parametrize("text", ["", "abc", "10分10分", "1時間x", "9" * 4301, "9" * 4301 + "分"])
+@pytest.mark.parametrize("text", ["", "abc", "10分10分", "1時間x"])
 def test_parse_duration_text_rejects_garbage(text: str) -> None:
     with pytest.raises(warn_escalation.WarnRuleError):
         warn_escalation.parse_duration_text(text)
+
+
+def test_huge_digits_are_rejected_with_a_japanese_error() -> None:
+    """4301 桁の入力でも英語の `int()` 例外を出さない（整数変換の上限を固定した子プロセスで確認）。
+
+    親プロセスの `PYTHONINTMAXSTRDIGITS=0`（上限なし）に左右されないよう、上限を明示した
+    子プロセスで確かめる（テストの結果が実行環境の設定で変わらない）。
+    """
+    script = (
+        "from services import warn_escalation\n"
+        "for parse in (warn_escalation.parse_duration_text, warn_escalation.parse_window_text):\n"
+        "    try:\n"
+        "        parse('9' * 4301)\n"
+        "    except warn_escalation.WarnRuleError:\n"
+        "        continue\n"
+        "    raise SystemExit(f'WarnRuleError ではありません: {parse.__name__}')\n"
+    )
+    result = subprocess.run(
+        [sys.executable, "-c", script],
+        cwd=Path(__file__).resolve().parent.parent,
+        env={**os.environ, "PYTHONINTMAXSTRDIGITS": "4300"},
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    assert result.returncode == 0, result.stderr
 
 
 @pytest.mark.parametrize(
@@ -54,9 +83,6 @@ def test_parse_window_text(text: str, days: int) -> None:
 def test_parse_window_text_rejects_garbage() -> None:
     with pytest.raises(warn_escalation.WarnRuleError):
         warn_escalation.parse_window_text("先月")
-    # 桁数が大きすぎる数字も日本語のエラーにする（英語の int() 例外を出さない）。
-    with pytest.raises(warn_escalation.WarnRuleError, match="対象期間"):
-        warn_escalation.parse_window_text("9" * 4301)
 
 
 def test_format_duration_is_human_readable() -> None:
@@ -269,6 +295,41 @@ async def test_concurrent_claims_fire_only_once(db: Database) -> None:
     assert len([item for item in results if item is not None]) == 1, "同時でも確保できるのは 1 件だけ"
 
 
+async def test_claim_recounts_the_warnings_in_the_window(db: Database) -> None:
+    """`plan()` と確保の間に警告が期間外になっていたら、しきい値に届かないので確保しない。"""
+    rule = await warn_escalation.create_rule(
+        db, guild_id=GUILD, threshold=2, window_days=7, action="kick", enabled=True
+    )
+    await _warn(db)
+    await _warn(db)
+    picked = await warn_escalation.plan(db, GUILD, USER)
+    assert picked is not None and picked.warn_count == 2
+    # 確保の前に 2 件とも対象期間外へ移す（`plan()` の件数は古い）。
+    await db.write(
+        "UPDATE punishments SET created_at = ? WHERE guild_id = ? AND user_id = ? AND action = ?",
+        ((datetime.now(UTC) - timedelta(days=30)).isoformat(), GUILD, USER, moderation.ACTION_WARN),
+    )
+    assert await warn_escalation.claim(db, picked, user_id=USER, expected_revision=rule.revision) is None
+    assert await warn_escalation.firings_for_user(db, GUILD, USER) == []
+
+
+async def test_claim_records_the_recounted_warning_count(db: Database) -> None:
+    """確保の時点で数え直した警告回数を発動記録に残す（`plan()` の古い件数ではない）。"""
+    rule = await warn_escalation.create_rule(
+        db, guild_id=GUILD, threshold=2, window_days=7, action="kick", enabled=True
+    )
+    await _warn(db)
+    await _warn(db)
+    picked = await warn_escalation.plan(db, GUILD, USER)
+    assert picked is not None and picked.warn_count == 2
+    # 確保までの間に、もう 1 件警告が増えた。
+    await _warn(db)
+    firing_id = await warn_escalation.claim(db, picked, user_id=USER, expected_revision=rule.revision)
+    assert firing_id is not None
+    firings = await warn_escalation.firings_for_user(db, GUILD, USER)
+    assert [firing.warn_count for firing in firings] == [3]
+
+
 async def test_a_failed_stage_can_be_retried_once(db: Database) -> None:
     rule = await warn_escalation.create_rule(
         db, guild_id=GUILD, threshold=1, action="timeout", duration_seconds=600, enabled=True
@@ -286,6 +347,69 @@ async def test_a_failed_stage_can_be_retried_once(db: Database) -> None:
     assert second is not None and second != first
     assert await warn_escalation.finish(db, second, status="applied", rule_id=rule.id) is True
     assert await warn_escalation.plan(db, GUILD, USER) is None
+
+
+async def test_finish_counts_the_rule_of_the_firing_even_without_a_rule_id(db: Database) -> None:
+    """`rule_id` を省略しても、確保した発動行のルールの `fire_count` / `last_fired_at` を進める。"""
+    rule = await warn_escalation.create_rule(db, guild_id=GUILD, threshold=1, action="kick", enabled=True)
+    await _warn(db)
+    picked = await warn_escalation.plan(db, GUILD, USER)
+    assert picked is not None
+    firing_id = await warn_escalation.claim(db, picked, user_id=USER, expected_revision=rule.revision)
+    assert firing_id is not None
+    assert await warn_escalation.finish(db, firing_id, status="applied", reason="実行しました") is True
+
+    latest = await warn_escalation.get_rule(db, GUILD, rule.id)
+    assert latest is not None
+    assert latest.fire_count == 1, "発動行のルールに加算する"
+    assert latest.last_fired_at is not None
+    firings = await warn_escalation.firings_for_user(db, GUILD, USER)
+    assert [firing.status for firing in firings] == ["applied"]
+
+
+async def test_finish_refuses_a_rule_id_that_does_not_match_the_firing(db: Database) -> None:
+    """別のルールの `rule_id` を渡したら拒否し、どちらの集計も発動の状態も変えない。"""
+    first = await warn_escalation.create_rule(db, guild_id=GUILD, threshold=1, action="kick", enabled=True)
+    second = await warn_escalation.create_rule(db, guild_id=GUILD, threshold=2, action="ban", enabled=True)
+    await _warn(db)
+    picked = await warn_escalation.plan(db, GUILD, USER)
+    assert picked is not None and picked.rule.id == first.id
+    firing_id = await warn_escalation.claim(db, picked, user_id=USER, expected_revision=first.revision)
+    assert firing_id is not None
+
+    with pytest.raises(warn_escalation.WarnRuleError):
+        await warn_escalation.finish(db, firing_id, status="applied", reason="実行しました", rule_id=second.id)
+
+    unchanged_first = await warn_escalation.get_rule(db, GUILD, first.id)
+    unchanged_second = await warn_escalation.get_rule(db, GUILD, second.id)
+    assert unchanged_first is not None and unchanged_second is not None
+    assert (unchanged_first.fire_count, unchanged_second.fire_count) == (0, 0), "どちらの集計も変えない"
+    assert unchanged_first.last_fired_at is None
+    firings = await warn_escalation.firings_for_user(db, GUILD, USER)
+    assert [firing.status for firing in firings] == ["claimed"], "発動の状態も変えない"
+
+    # 正しいルールを渡せば、そのまま結果を記録できる。
+    assert await warn_escalation.finish(db, firing_id, status="applied", rule_id=first.id) is True
+    assert (await warn_escalation.get_rule(db, GUILD, first.id)).fire_count == 1
+
+
+async def test_abandon_removes_only_a_claimed_firing(db: Database) -> None:
+    """中止した確保は消して、次の警告で同じ段階をやり直せる（結果の入った行は消さない）。"""
+    await warn_escalation.create_rule(db, guild_id=GUILD, threshold=1, action="kick", enabled=True)
+    await _warn(db)
+    picked = await warn_escalation.plan(db, GUILD, USER)
+    assert picked is not None
+    firing_id = await warn_escalation.claim(db, picked, user_id=USER)
+    assert firing_id is not None
+    assert await warn_escalation.abandon(db, firing_id) is True
+    assert await warn_escalation.firings_for_user(db, GUILD, USER) == []
+    # 記録が残らないので、次の警告で同じ段階を確保できる（試行枠も消費しない）。
+    again = await warn_escalation.plan(db, GUILD, USER)
+    assert again is not None
+    settled = await warn_escalation.claim(db, again, user_id=USER)
+    assert settled is not None
+    assert await warn_escalation.finish(db, settled, status="applied") is True
+    assert await warn_escalation.abandon(db, settled) is False, "結果の入った行は消さない"
 
 
 async def test_skipped_stage_is_not_retried(db: Database) -> None:
@@ -520,6 +644,102 @@ async def test_escalation_respects_the_dry_run_and_retries_after_it_is_off(bot, 
     ctx = _ctx(bot, guild, actor)
     await cog.warn.callback(cog, ctx, member, "荒らし")
     member.timeout.assert_awaited_once()
+
+
+async def test_a_dry_run_switched_on_while_fetching_the_member_stops_the_action(bot, db: Database) -> None:
+    """処置の直前のメンバー取得（`fetch_member()`）の間にドライランへ切り替えても、処置しない。
+
+    処置 API（`timeout` / `kick` / `ban`）を呼ぶ直前に最新の設定を読み直すので、古い
+    `dry_run=False` のまま処置を始めない。Discord には何も要求していないので、確保は
+    取り消して発動の記録も残さない（ドライランを外したあとの次の警告でやり直せる）。
+    """
+    cog = bot.get_cog("Admin")
+    await guild_settings.update_settings(db, GUILD, dry_run=False)
+    guild = _guild()
+    member = _member()
+    _attach(guild, member)
+    switched = False
+
+    async def fetch_member(_user_id: int) -> MagicMock:
+        nonlocal switched
+        if not switched:
+            switched = True
+            # 取得を待つ間に、Web からドライランが ON にされた。
+            await guild_settings.update_settings(db, GUILD, dry_run=True)
+        return member
+
+    guild.fetch_member = AsyncMock(side_effect=fetch_member)
+    actor = _member(member_id=9, position=40, permissions=discord.Permissions(manage_guild=True))
+    await warn_escalation.create_rule(db, guild_id=GUILD, threshold=1, action="kick", enabled=True)
+
+    ctx = _ctx(bot, guild, actor)
+    await cog.warn.callback(cog, ctx, member, "荒らし")
+    member.kick.assert_not_awaited()
+    member.timeout.assert_not_awaited()
+    assert "ドライランに切り替わった" in ctx.send.await_args.kwargs["embed"].description
+    assert await warn_escalation.recent_firings(db, GUILD) == [], "中止した確保は記録に残さない"
+
+    # ドライランを外したあとの次の警告では、同じ段階をあらためて発動できる。
+    await guild_settings.update_settings(db, GUILD, dry_run=False)
+    guild.fetch_member = AsyncMock(return_value=member)
+    ctx = _ctx(bot, guild, actor)
+    await cog.warn.callback(cog, ctx, member, "荒らし")
+    member.kick.assert_awaited_once()
+
+
+async def test_a_dry_run_switched_on_while_notifying_the_target_stops_the_action(bot, db: Database) -> None:
+    """本人への予告 DM を待つ間にドライランへ切り替えても、処置 API を呼ばない。"""
+    cog = bot.get_cog("Admin")
+    await guild_settings.update_settings(db, GUILD, dry_run=False)
+    guild = _guild()
+    member = _member()
+    _attach(guild, member)
+    sends = 0
+
+    async def send(*_args: object, **_kwargs: object) -> None:
+        nonlocal sends
+        sends += 1
+        if sends == 2:
+            # 1 通目は警告の DM、2 通目がキックの予告。その間にドライランが ON になった。
+            await guild_settings.update_settings(db, GUILD, dry_run=True)
+
+    member.send = AsyncMock(side_effect=send)
+    actor = _member(member_id=9, position=40, permissions=discord.Permissions(manage_guild=True))
+    await warn_escalation.create_rule(db, guild_id=GUILD, threshold=1, action="kick", enabled=True)
+
+    ctx = _ctx(bot, guild, actor)
+    await cog.warn.callback(cog, ctx, member, "荒らし")
+    member.kick.assert_not_awaited()
+    assert "ドライランに切り替わった" in ctx.send.await_args.kwargs["embed"].description
+    assert await warn_escalation.recent_firings(db, GUILD) == []
+
+
+async def test_a_rule_switched_off_just_before_the_action_stops_it(bot, db: Database) -> None:
+    """処置の直前にルールが OFF・変更・削除されていたら、古い判定で処置しない。"""
+    cog = bot.get_cog("Admin")
+    await guild_settings.update_settings(db, GUILD, dry_run=False)
+    guild = _guild()
+    member = _member()
+    _attach(guild, member)
+    rule = await warn_escalation.create_rule(db, guild_id=GUILD, threshold=1, action="kick", enabled=True)
+    switched = False
+
+    async def fetch_member(_user_id: int) -> MagicMock:
+        nonlocal switched
+        if not switched:
+            switched = True
+            # 取得を待つ間に、別の管理者がルールを OFF にした。
+            await warn_escalation.update_rule(db, GUILD, rule.id, enabled=False, expected_revision=rule.revision)
+        return member
+
+    guild.fetch_member = AsyncMock(side_effect=fetch_member)
+    actor = _member(member_id=9, position=40, permissions=discord.Permissions(manage_guild=True))
+
+    ctx = _ctx(bot, guild, actor)
+    await cog.warn.callback(cog, ctx, member, "荒らし")
+    member.kick.assert_not_awaited()
+    assert "ルールが変更された" in ctx.send.await_args.kwargs["embed"].description
+    assert await warn_escalation.recent_firings(db, GUILD) == [], "処置していない確保は記録に残さない"
 
 
 async def test_escalation_reports_a_missing_bot_permission_and_retries(bot, db: Database) -> None:
@@ -982,6 +1202,53 @@ async def test_an_uncertain_firing_is_reported_for_manual_check(bot, db: Databas
     firings = await warn_escalation.recent_firings(db, GUILD)
     assert firings[0].status_label == "結果不明（要確認）"
     assert "確認してください" in firings[0].reason
+
+
+async def test_an_uncertain_firing_shows_the_fallback_reason_everywhere(bot, db: Database) -> None:
+    """ルールの理由が空のときは、処置 API に渡したフォールバックの理由を発動記録・監査・
+    ログチャンネルの Embed のすべてで同じように出す（実際の処置と違う「理由なし」にしない）。"""
+    from services import logging as audit_service
+
+    await audit_service.save_config(db, GUILD, enabled=True, log_channel_id=555)
+    cog = bot.get_cog("Admin")
+    await guild_settings.update_settings(db, GUILD, dry_run=False, log_channel_id=555)
+    guild = _guild()
+    channel = _log_channel(guild)
+    member = _member()
+    _attach(guild, member)
+    member.timeout = AsyncMock(side_effect=discord.HTTPException(MagicMock(status=502), "Bad Gateway"))
+    actor = _member(member_id=9, position=40, permissions=discord.Permissions(manage_guild=True))
+    # ルールの理由は空。処置 API にはフォールバックの理由を渡す。
+    await warn_escalation.create_rule(
+        db, guild_id=GUILD, threshold=1, action="timeout", duration_seconds=600, enabled=True
+    )
+
+    ctx = _ctx(bot, guild, actor)
+    await cog.warn.callback(cog, ctx, member, "荒らし")
+    fallback = "警告の累積（1 回）"
+    assert member.timeout.await_args.kwargs["reason"] == fallback, "処置 API にはフォールバックの理由"
+
+    # 発動記録: 結果不明で、処置に使った理由も残る。
+    firings = await warn_escalation.recent_firings(db, GUILD)
+    assert [firing.status for firing in firings] == ["uncertain"]
+    assert fallback in firings[0].reason
+
+    # 詳細監査ログ: 同じフォールバックの理由が残る。
+    cursor = await db.conn.execute(
+        "SELECT detail FROM audit_log_events WHERE guild_id = ? AND event_type = ? ORDER BY id DESC LIMIT 1",
+        (GUILD, "warn_escalation"),
+    )
+    row = await cursor.fetchone()
+    await cursor.close()
+    assert row is not None
+    assert fallback in row["detail"]
+    assert "理由なし" not in row["detail"]
+
+    # ログチャンネルの Embed: 同じフォールバックの理由を出す。
+    channel.send.assert_awaited_once()
+    embed = channel.send.await_args.kwargs["embed"]
+    assert fallback in embed.description
+    assert "理由なし" not in embed.description
 
 
 async def test_an_action_before_the_call_fails_retryably_without_alarming(bot, db: Database) -> None:

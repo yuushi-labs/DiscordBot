@@ -210,11 +210,11 @@
 | `/unlock` | ハイブリッド | `manage_channels`＋Bot 権限 | ロック解除 | `channel`（任意） |
 | `/history` | ハイブリッド | 管理者/Mod ロール or `manage_guild`/`administrator` | メンバーの処罰履歴を表示 | `member`（必須） |
 | `/warnrule` | ハイブリッド（グループ・`invoke_without_command`。`fallback` がないためスラッシュには出ません） | 管理者/Mod ロール | ルールの一覧と最近の発動（ドライラン中はその旨も表示） | なし |
-| `/warnrule list` | ハイブリッド | 管理者/Mod ロール | 登録済みルールの一覧（番号・ON/OFF・しきい値・処置・発動回数・最終発動） | なし |
-| `/warnrule add` | ハイブリッド | `manage_guild` | ルールの追加（既定 OFF） | `threshold` `action` `duration` `window` `reason` |
-| `/warnrule edit` | ハイブリッド | `manage_guild` | 指定した項目だけ変更（同時編集は `revision` で検知） | `rule_id` ほか任意 |
-| `/warnrule toggle` | ハイブリッド | `manage_guild` | ON / OFF（応答に「変更前 → 変更後」） | `rule_id` `state`（省略で反転） |
-| `/warnrule remove` | ハイブリッド | `manage_guild` | ルールの削除（発動の記録は残す） | `rule_id` |
+| `/warnrule list` | ハイブリッド | 管理者/Mod ロール | 登録済みルールの一覧（番号・ON/OFF・しきい値・処置・理由）と、別欄に直近の発動を最大 5 件 | なし |
+| `/warnrule add` | ハイブリッド | `manage_guild`＋その処置の権限（timeout = `moderate_members` / kick = `kick_members` / ban = `ban_members`） | ルールの追加（既定 OFF） | `threshold` `action` `duration` `window` `reason` |
+| `/warnrule edit` | ハイブリッド | `manage_guild`＋変更後の処置の権限（同上） | 指定した項目だけ変更（同時編集は `revision` で検知） | `rule_id` ほか任意 |
+| `/warnrule toggle` | ハイブリッド | `manage_guild`＋現在の処置の権限（同上） | ON / OFF（応答に「変更前 → 変更後」） | `rule_id` `state`（省略で反転） |
+| `/warnrule remove` | ハイブリッド | `manage_guild`＋削除するルールの処置の権限（同上） | ルールの削除（発動の記録は残す） | `rule_id` |
 
 - 破壊的操作は確認 Button を出し、理由は Modal でも入力できる。実行時はコマンドと同じ操作別の Discord 権限（BAN = `ban_members` / Kick = `kick_members` / 一括削除 = `manage_messages` / ロック = `manage_channels`）を `ensure_action` で再検証する。
 - 確認状態は `view_states` の `payload.status` を `pending` → `executing` / `canceled` へ原子的に遷移させ、実行とキャンセルを排他する。失敗時は `pending` に戻して再試行できる。実行中のまま残った確認（プロセス停止など）は起動時に `interrupted`（結果不明）へ移し、二重処置せず「結果を確認してください」と案内する。状態の確保より先に `defer()` する（`defer` の失敗で `executing` を残さない）。

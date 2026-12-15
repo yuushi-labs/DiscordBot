@@ -329,6 +329,12 @@ def test_missing_or_stale_revision_is_rejected(seeded, snapshot):  # noqa: F811
             f"/guilds/{GUILD}/warn/{rule_id}/toggle", data={"csrf": me["csrf"], "state": "on"}, follow_redirects=False
         )
         assert "読み込み直して" in _error(no_revision_toggle)
+        stale_toggle = client.post(
+            f"/guilds/{GUILD}/warn/{rule_id}/toggle",
+            data={"csrf": me["csrf"], "state": "on", "revision": "9"},
+            follow_redirects=False,
+        )
+        assert "変更されました" in _error(stale_toggle)
 
         no_revision_delete = client.post(
             f"/guilds/{GUILD}/warn/{rule_id}/delete", data={"csrf": me["csrf"]}, follow_redirects=False
