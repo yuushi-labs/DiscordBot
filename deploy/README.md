@@ -8,9 +8,9 @@ Moriq（DiscordBot）を Raspberry Pi で常時稼働させるための起動・
 | --- | --- |
 | [`discordbot.service`](discordbot.service) | systemd のサービスユニット例（`.env` 読み込み・`Restart=on-failure`・セキュリティ強化） |
 | [`logrotate-discordbot`](logrotate-discordbot) | `/var/log/discordbot/discordbot.log` の週次ローテーション例 |
-| [`backup.sh`](backup.sh) | `VACUUM INTO` による SQLite の一貫バックアップ（Bot を止めない・`quick_check` 付き・世代管理） |
+| [`backup.sh`](backup.sh) | `VACUUM INTO` による SQLite の一貫バックアップ（Bot を止めない・`quick_check` 付き・世代管理・0600） |
 | [`backup-cron.example`](backup-cron.example) | 上のバックアップを毎日 1 回動かす cron 例 |
-| [`healthcheck.sh`](healthcheck.sh) | systemd の状態・Web の応答・`/api/status` の `ready` を見る死活監視 |
+| [`healthcheck.sh`](healthcheck.sh) | systemd の状態・Web の応答・（任意で）`/api/status` の `ready` を見る死活監視 |
 | [`healthcheck-cron.example`](healthcheck-cron.example) | 上の監視を 10 分おきに動かす cron 例 |
 
 ---
@@ -28,7 +28,7 @@ Moriq（DiscordBot）を Raspberry Pi で常時稼働させるための起動・
 | 実行ユーザー | `discordbot`（ログイン不可のシステムユーザー） |
 | 設定 | `/opt/discordbot/.env`（0600。コミットしない） |
 | データ | `/opt/discordbot/data/discordbot.db`（SQLite・WAL） |
-| バックアップ | `/opt/discordbot/data/backups/discordbot-YYYYmmdd-HHMMSS.db` |
+| バックアップ | `/opt/discordbot/data/backups/discordbot-YYYYmmdd-HHMMSS.db`（0700 のディレクトリに 0600 で保存） |
 | ログ | `/var/log/discordbot/discordbot.log` |
 
 ```bash
@@ -55,12 +55,22 @@ sudo -u discordbot bash -lc 'cd /opt/discordbot && .venv/bin/python main.py'
 `WEB_HOST` は既定の `127.0.0.1` のままにしてください。外に出すときは、リバースプロキシ
 （Cloudflare Tunnel など）の後ろに置きます。詳しくは [`web/README.md`](../web/README.md)。
 
+### 権限の前提（読んでおくこと）
+
+`/update` が `git pull` と `pip install` を行うため、**リポジトリは実行ユーザー `discordbot` が
+書き込める**状態にしています。つまり、Bot のプロセスが乗っ取られると `/opt/discordbot/deploy/`
+の中身も書き換えられ得ます。systemd・logrotate・cron は root 権限で動くものなので、次の節の
+とおり **`sudo install`（root 所有・0644）でコピーし、コピーの前に中身を確認**してください。
+気になる場合は、更新を手元（別マシン）で行い、ユニットの `ReadWritePaths` からリポジトリを外します
+（「更新する」の B と最後の注記）。
+
 ---
 
 ## 2. systemd へ登録する
 
 ```bash
-sudo cp /opt/discordbot/deploy/discordbot.service /etc/systemd/system/discordbot.service
+# root 所有のユニットとして置く（コピー元がサービスアカウントから書き換えられていないか、先に確認する）
+sudo install -o root -g root -m 644 /opt/discordbot/deploy/discordbot.service /etc/systemd/system/discordbot.service
 sudo systemctl daemon-reload
 sudo systemctl enable --now discordbot
 
@@ -88,7 +98,7 @@ tail -f /var/log/discordbot/discordbot.log
 ディレクトリを作り、所有権を実行ユーザーに合わせます）。週次でローテーションする例:
 
 ```bash
-sudo cp /opt/discordbot/deploy/logrotate-discordbot /etc/logrotate.d/discordbot
+sudo install -o root -g root -m 644 /opt/discordbot/deploy/logrotate-discordbot /etc/logrotate.d/discordbot
 sudo logrotate --debug /etc/logrotate.d/discordbot   # 構文と対象ファイルの確認
 ```
 
@@ -140,31 +150,60 @@ journalctl -u discordbot -n 50 --no-pager
 WAL（`-wal` / `-shm`）を手でコピーする方式と違い、書き込み中でも壊れません。
 
 ```bash
-# 手で 1 回
+# 手で 1 回（引数に DB を渡すと .env や DB_PATH より優先される）
 sudo -u discordbot /opt/discordbot/deploy/backup.sh
+sudo -u discordbot /opt/discordbot/deploy/backup.sh /opt/discordbot/data/discordbot.db
 
 # 毎日 4:17 に自動で（cron）
-sudo cp /opt/discordbot/deploy/backup-cron.example /etc/cron.d/discordbot-backup
-sudo chmod 644 /etc/cron.d/discordbot-backup
+sudo install -o root -g root -m 644 /opt/discordbot/deploy/backup-cron.example /etc/cron.d/discordbot-backup
 ```
 
-- 保存先の既定は `data/backups/`、残す世代は 14 件（`KEEP=30 deploy/backup.sh` で変更）。
+- 保存先の既定は `data/backups/`（0700）、残す世代は 14 件（`KEEP=30 deploy/backup.sh` で変更）。
+  ファイルは 0600 で作り、DB 本体と同じ「実行ユーザーだけが読める」状態にします。
   `data/` は Git 管理外なので、履歴に混ざりません。
+- 同じ保存先で cron と手動が重なっても、一時ファイル名は一意で、保存先ごとのロック
+  （`flock`、無い環境では `mkdir`）で直列化します。世代の並べ替えは日時と連番を数値で見ます。
 - SD カード故障に備えるなら、`BACKUP_DIR` を USB メモリや NAS に向けてください
-  （`BACKUP_DIR=/mnt/usb/moriq sudo -u discordbot -E ...` のように環境変数で渡すか、
-  cron の行頭に `BACKUP_DIR=/mnt/usb/moriq` を書く）。
-- 失敗時は終了コード 1 で終わり、cron の `MAILTO` にメールします。
+  （`BACKUP_DIR=/mnt/usb/moriq` を cron の行頭に書くか、環境変数で渡す）。外付け先も
+  他のユーザーから読めない場所にし、持ち出し得る媒体なら暗号化（LUKS など）も検討してください。
+- 失敗したときは理由を 1 行 stderr に出して終了コード 1 で終わります（「cron の MAILTO」参照）。
 
-**復元（Bot を止めてから行います）**
+**復元（Bot を止めてから、途中で失敗したら止まる形で行います）**
 
 ```bash
+set -e   # どこかで失敗したら、以降の削除・起動を行わない
+
+BACKUP=/opt/discordbot/data/backups/discordbot-20261215-041700.db
+LIVE=/opt/discordbot/data/discordbot.db
+
+sudo test -f "${BACKUP}"                       # 控えがあるか
+python3 - "${BACKUP}" <<'PY'                   # 控えが壊れていないか（ok 以外ならここで停止）
+import pathlib, sqlite3, sys
+con = sqlite3.connect(pathlib.Path(sys.argv[1]).resolve().as_uri() + "?mode=ro", uri=True)
+try:
+    ok = con.execute("PRAGMA quick_check").fetchone()
+finally:
+    con.close()
+sys.exit(0 if ok and ok[0] == "ok" else 1)
+PY
+
 sudo systemctl stop discordbot
-sudo -u discordbot cp -a /opt/discordbot/data/discordbot.db /opt/discordbot/data/discordbot.db.before-restore
-sudo -u discordbot cp /opt/discordbot/data/backups/discordbot-20261215-041700.db /opt/discordbot/data/discordbot.db
-# WAL の残骸を消す（消さないと古い WAL が新しい DB に混ざる）
-sudo rm -f /opt/discordbot/data/discordbot.db-wal /opt/discordbot/data/discordbot.db-shm
+# いまの DB を退避（戻せるようにする。WAL も一緒に退避する）
+sudo -u discordbot mv "${LIVE}" "${LIVE}.before-restore"
+sudo -u discordbot sh -c "test -f '${LIVE}-wal' && mv '${LIVE}-wal' '${LIVE}.before-restore-wal' || true"
+sudo -u discordbot sh -c "test -f '${LIVE}-shm' && mv '${LIVE}-shm' '${LIVE}.before-restore-shm' || true"
+
+# 同じファイルシステム上で組み立ててから置き換える（書きかけの DB で起動しない）
+sudo -u discordbot cp "${BACKUP}" "${LIVE}.restoring"
+sudo -u discordbot chmod 600 "${LIVE}.restoring"
+sudo -u discordbot mv "${LIVE}.restoring" "${LIVE}"
+
 sudo systemctl start discordbot
+journalctl -u discordbot -n 30 --no-pager
 ```
+
+古い WAL（`-wal` / `-shm`）を残したまま起動すると、復元した DB に古い差分が混ざります。
+上の手順は退避してから起動するので、必要なら `.before-restore*` を消してください。
 
 Discord のサーバー構成（ロール・チャンネル等）のバックアップ／復元は、DB とは別に
 Bot の `/backup`（`/backup create` `preview` `restore`）で行います。こちらは
@@ -178,27 +217,54 @@ Bot の `/backup`（`/backup create` `preview` `restore`）で行います。こ
 
 1. `systemctl is-active discordbot`（ユニットが動いているか）
 2. `GET /login` が 200（Web ダッシュボードが応答するか）
-3. `HEALTHCHECK_COOKIE` を設定したときは `GET /api/status` の `ready` が `true`
-   （Bot が Discord に接続済みか）
+3. `HEALTHCHECK_COOKIE` があるときは `GET /api/status` の `ready` が `true`（Bot が Discord に接続済みか）
 
-`/api/status` はログイン必須（未ログインは 401）なので、Cookie 無しでは 401 を
-「Web は生きている（認証が要るだけ）」と解釈します。Bot の接続状態まで見たいときは、
-Web にログインしたブラウザの Cookie から `session_id` の値を控えて
-`HEALTHCHECK_COOKIE="session_id=..."` を渡してください（値は秘密。cron の環境変数や
-0600 の env ファイルで渡し、リポジトリには書かない）。
+`/api/status` はログイン必須（未ログインは 401）です。ログインの Cookie 名は
+**`pickle_dashboard`** で、値は `s2.<セッション ID>.<署名>` の形です（ブラウザの開発者ツール →
+Application → Cookies で名前と値をそのままコピー）。Cookie 無しでは `/login` の 200 だけを見ます。
 
 ```bash
 # 手で 1 回（正常なら 1 行、異常なら理由を出して終了コード 1）
 sudo -u discordbot /opt/discordbot/deploy/healthcheck.sh
 sudo -u discordbot /opt/discordbot/deploy/healthcheck.sh --quiet   # 正常時は無言
-
-# 10 分おきに（cron）
-sudo cp /opt/discordbot/deploy/healthcheck-cron.example /etc/cron.d/discordbot-healthcheck
-sudo chmod 644 /etc/cron.d/discordbot-healthcheck
 ```
 
-外部の外形監視（UptimeRobot など）を使う場合は、`WEB_PUBLIC_URL` の `/login` を
-監視対象にするのがいちばん軽い方法です（ログイン不要で 200 を返す唯一の画面）。
+**Cookie は秘密なので、`/etc/cron.d` に直接書かないでください**（そのファイルは誰でも読めます）。
+スクリプトは `--env-file`（既定 `/etc/discordbot/healthcheck.env`）を読むので、そこに 0600 で置きます。
+
+```bash
+sudo install -d -o root -g root -m 755 /etc/discordbot
+sudo install -o discordbot -g discordbot -m 600 /dev/null /etc/discordbot/healthcheck.env
+sudo -u discordbot nano /etc/discordbot/healthcheck.env   # HEALTHCHECK_COOKIE="pickle_dashboard=s2.…"
+
+# 10 分おきに（cron）。cron.d 側には秘密を書かない
+sudo install -o root -g root -m 644 /opt/discordbot/deploy/healthcheck-cron.example /etc/cron.d/discordbot-healthcheck
+```
+
+- Cookie を使う確認は **12 時間で切れます**（Web のセッションの既定の有効期限）。切れると
+  401 になり「セッションが切れています」と出るので、Cookie の入れ替えが必要です。
+  そのため、Cookie 付きの確認は「いま手元で Bot の接続まで見たいとき」向けとし、
+  cron の常時監視は 1) と 2)（systemd と `/login`）で回すのがおすすめです
+  （`healthcheck-cron.example` は Cookie 無しの設定で配っています）。
+- `ready` は discord.py のキャッシュ準備完了の印で、**切断直後〜再接続中も `true` のまま**の
+  ことがあります。最終的な判断は `systemctl status` と `journalctl -u discordbot` も見てください。
+- Cookie はループバック（`127.0.0.1` / `::1`）宛てにだけ送ります。ループバック以外へ送るには
+  `HEALTHCHECK_ALLOW_REMOTE=1` を明示し、HTTPS の前段（リバースプロキシ）越しにしてください。
+  Cookie はプロセスの引数に置かず（`curl --config -` の標準入力・環境変数）、他のユーザーから
+  見えないようにしています。
+- 外部の外形監視（UptimeRobot など）を使う場合は、`WEB_PUBLIC_URL` の `/login` を
+  監視対象にするのがいちばん軽い方法です（ログイン不要で 200 を返す唯一の画面）。
+
+### 失敗に気づくには（cron のメール）
+
+`backup.sh` / `healthcheck.sh` は、失敗したときだけ stderr に 1 行出します。cron の例は
+**標準出力をログへ、標準エラーを cron に残す**ようにしてあり、`MAILTO` を設定すると
+失敗時だけメールが届きます（`MAILTO=""` のままならメールは送られません）。Raspberry Pi に
+メールの仕組み（MTA）が無い場合は、次のどれかで気づけるようにしてください。
+
+- `/var/log/discordbot/backup.log`・`healthcheck.log` をたまに見る。
+- 外部の外形監視サービスで `/login` を監視する。
+- `systemd` の `OnFailure=` で別ユニット（通知スクリプト）を起動する。
 
 ---
 
@@ -213,6 +279,8 @@ sudo chmod 644 /etc/cron.d/discordbot-healthcheck
 | 時刻がずれる（`/announce` の送信時刻・ログ） | `timedatectl`。Raspberry Pi は起動直後に時計が狂いやすい。`sudo timedatectl set-ntp true` |
 | データが見えない・書き込めない | `ls -l /opt/discordbot/data`、`ProtectSystem` / `ReadWritePaths` の設定 |
 | ログが増えない（ファイル出力） | `LogsDirectory` の行を消していないか、`/var/log/discordbot` の所有権 |
+| バックアップが「失敗」と言う | `df -h`（空き容量）、`ls -l /opt/discordbot/data/backups`、`sqlite3 … "PRAGMA quick_check;"` |
+| 死活監視が 401 を返す | `HEALTHCHECK_COOKIE` の期限切れ（12 時間）か Cookie 名の誤り（`pickle_dashboard`） |
 
 ---
 

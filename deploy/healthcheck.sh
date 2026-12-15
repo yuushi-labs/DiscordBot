@@ -2,46 +2,67 @@
 # Moriq の死活監視（cron から定期実行する想定）。
 #
 # 使い方:
-#   deploy/healthcheck.sh          # 結果を 1 行出す（正常なら ok、異常なら理由）
-#   deploy/healthcheck.sh --quiet  # 正常時は何も出さない（cron のメールを異常時だけにする）
+#   deploy/healthcheck.sh              # 結果を 1 行出す（正常なら ok、異常なら理由）
+#   deploy/healthcheck.sh --quiet      # 正常時は何も出さない（cron のメールを異常時だけにする）
+#   deploy/healthcheck.sh --env-file /etc/discordbot/healthcheck.env
 #
-# 環境変数:
-#   UNIT               systemd のユニット名（既定 discordbot。CHECK_UNIT=no で確認しない）
+# 環境変数（--env-file で読むファイルに書いてもよい）:
+#   UNIT                 systemd のユニット名（既定 discordbot。CHECK_UNIT=no で確認しない）
 #   WEB_HOST / WEB_PORT  待ち受け（未指定なら .env の値、次に 127.0.0.1:8080）
-#   HEALTHCHECK_COOKIE Web のログイン Cookie（`session_id=...`）。設定すると /api/status の
-#                      `ready`（Bot が Discord に接続済みか）まで確認する
+#   HEALTHCHECK_COOKIE   Web のログイン Cookie（`pickle_dashboard=s2.…` の全体）
+#   HEALTHCHECK_ALLOW_REMOTE  1 のとき、ループバック以外の宛先にも Cookie を送る
 #   HEALTHCHECK_TIMEOUT 1 回の HTTP 待ち秒数（既定 5）
 #
 # 見ているもの:
 #   1) systemd のユニットが動いているか（`systemctl is-active`）
 #   2) Web ダッシュボードが応答するか（`/login` が 200）
-#   3) Cookie があるときは `/api/status` の `ready` が true か
+#   3) HEALTHCHECK_COOKIE があるときは `/api/status` の `ready` が true か
 #
-# `/api/status` はログイン必須（未ログインは 401）なので、Cookie 無しでは 401 を
-# 「Web は生きている（認証が要るだけ）」と解釈する。Bot の接続状態まで見たいときは、
-# ブラウザの Cookie から `session_id` を控えて HEALTHCHECK_COOKIE に入れる
-# （値は秘密。cron の環境変数や 0600 の env ファイルで渡す）。
+# 注意:
+#   - `/api/status` はログイン必須（未ログインは 401）。ログインの Cookie 名は
+#     `pickle_dashboard` で、値は `s2.<セッション ID>.<署名>`（ブラウザの開発者ツールで
+#     名前と値をそのままコピーする）。Web のセッションは 12 時間で切れるので、
+#     Cookie を使う確認は「いま手元で見たいとき」向け。cron の常時監視は 1) と 2) で足りる。
+#   - Cookie は秘密。`/etc/cron.d` のような誰でも読める場所に書かず、0600 の env ファイルか
+#     実行ユーザーの crontab に入れる（README「死活監視」）。
+#   - `ready` は discord.py のキャッシュ準備完了の印で、切断直後〜再接続中も true のままの
+#     ことがある。最終的な判断は systemd の状態とログ（`journalctl -u discordbot`）も見る。
 #
-# 終了コード: 0 = 正常 / 1 = 異常（cron の MAILTO で通知する）。
+# 終了コード: 0 = 正常 / 1 = 異常（cron の MAILTO で通知する）
 set -euo pipefail
 
 SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 REPO_DIR=$(cd "${SCRIPT_DIR}/.." && pwd)
 
 QUIET=0
-for arg in "$@"; do
-    case "${arg}" in
+ENV_FILE=${HEALTHCHECK_ENV_FILE:-/etc/discordbot/healthcheck.env}
+while [ "$#" -gt 0 ]; do
+    case "$1" in
         -q | --quiet) QUIET=1 ;;
+        --env-file)
+            [ "$#" -ge 2 ] || { printf -- '--env-file にはパスが必要です\n' >&2; exit 2; }
+            ENV_FILE=$2
+            shift
+            ;;
         -h | --help)
-            sed -n '2,25p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
+            sed -n '2,28p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
             exit 0
             ;;
         *)
-            printf '不明な引数: %s（--quiet だけ使えます）\n' "${arg}" >&2
+            printf '不明な引数: %s（--quiet / --env-file だけ使えます）\n' "$1" >&2
             exit 2
             ;;
     esac
+    shift
 done
+
+# 秘密（Cookie など）は 0600 の env ファイルから読む。無ければ環境変数のまま。
+if [ -n "${ENV_FILE}" ] && [ -r "${ENV_FILE}" ]; then
+    set -a
+    # shellcheck disable=SC1090
+    . "${ENV_FILE}"
+    set +a
+fi
 
 read_env_key() {
     local key="$1" file="${REPO_DIR}/.env" line value
@@ -62,12 +83,25 @@ WEB_PORT=${WEB_PORT:-$(read_env_key WEB_PORT)}
 WEB_PORT=${WEB_PORT:-8080}
 TIMEOUT=${HEALTHCHECK_TIMEOUT:-5}
 COOKIE=${HEALTHCHECK_COOKIE:-}
-BASE_URL="http://${WEB_HOST}:${WEB_PORT}"
+ALLOW_REMOTE=${HEALTHCHECK_ALLOW_REMOTE:-0}
 
-# 0.0.0.0 で待ち受けているときは、そのままでは接続できないので 127.0.0.1 で見る。
+# 待ち受けアドレスから接続先の URL を作る。ワイルドカードは 127.0.0.1 で見て、
+# IPv6 のリテラル（::1 など）は URL の作法どおり [ ] で囲む。
+HOST_FOR_URL=${WEB_HOST}
+IS_LOOPBACK=0
 case "${WEB_HOST}" in
-    0.0.0.0 | :: | "[::]") BASE_URL="http://127.0.0.1:${WEB_PORT}" ;;
+    0.0.0.0) HOST_FOR_URL="127.0.0.1"; IS_LOOPBACK=1 ;;
+    "::" | "[::]") HOST_FOR_URL="[::1]"; IS_LOOPBACK=1 ;;
+    127.*) IS_LOOPBACK=1 ;;
+    "::1" | "[::1]") HOST_FOR_URL="[::1]"; IS_LOOPBACK=1 ;;
+    *:*)
+        bare=${WEB_HOST#\[}
+        bare=${bare%\]}
+        HOST_FOR_URL="[${bare}]"
+        ;;
+
 esac
+BASE_URL="http://${HOST_FOR_URL}:${WEB_PORT}"
 
 fail() {
     if [ "${QUIET}" -eq 0 ]; then
@@ -86,23 +120,27 @@ if [ "${CHECK_UNIT:-yes}" != "no" ]; then
 fi
 
 # --- 2) Web ダッシュボードの応答 -----------------------------------------
-# curl が無い環境（最小構成の Raspberry Pi OS Lite など）でも動くよう urllib で代用する。
+# Cookie はプロセスの引数（他のユーザーから見える）に置かない。
+# curl は標準入力の設定（--config -）で、urllib のフォールバックは環境変数で渡す。
 http_status() {
     local url="$1" cookie="${2:-}"
     if command -v curl >/dev/null 2>&1; then
         if [ -n "${cookie}" ]; then
-            curl -s -o /dev/null -m "${TIMEOUT}" -w '%{http_code}' -H "Cookie: ${cookie}" "${url}" || true
+            printf 'header = "Cookie: %s"\n' "${cookie}" |
+                curl -s -o /dev/null -m "${TIMEOUT}" --proto '=http,https' -w '%{http_code}' --config - "${url}" || true
         else
-            curl -s -o /dev/null -m "${TIMEOUT}" -w '%{http_code}' "${url}" || true
+            curl -s -o /dev/null -m "${TIMEOUT}" --proto '=http,https' -w '%{http_code}' "${url}" || true
         fi
         return 0
     fi
-    python3 - "${url}" "${cookie}" "${TIMEOUT}" <<'PY' || true
+    HEALTHCHECK_REQUEST_COOKIE="${cookie}" python3 - "${url}" "${TIMEOUT}" <<'PY' || true
+import os
 import sys
 import urllib.error
 import urllib.request
 
-url, cookie, timeout = sys.argv[1], sys.argv[2], float(sys.argv[3])
+url, timeout = sys.argv[1], float(sys.argv[2])
+cookie = os.environ.get("HEALTHCHECK_REQUEST_COOKIE", "")
 request = urllib.request.Request(url, headers={"Cookie": cookie} if cookie else {})
 try:
     with urllib.request.urlopen(request, timeout=timeout) as response:
@@ -114,6 +152,27 @@ except Exception:
 PY
 }
 
+# 本文が要る確認（/api/status）は同じ方針で Cookie を引数に置かない。
+http_body() {
+    local url="$1" cookie="$2"
+    if command -v curl >/dev/null 2>&1; then
+        printf 'header = "Cookie: %s"\n' "${cookie}" |
+            curl -s -m "${TIMEOUT}" --proto '=http,https' --config - "${url}" || true
+        return 0
+    fi
+    HEALTHCHECK_REQUEST_COOKIE="${cookie}" python3 - "${url}" "${TIMEOUT}" <<'PY' || true
+import os
+import sys
+import urllib.request
+
+url, timeout = sys.argv[1], float(sys.argv[2])
+cookie = os.environ.get("HEALTHCHECK_REQUEST_COOKIE", "")
+request = urllib.request.Request(url, headers={"Cookie": cookie})
+with urllib.request.urlopen(request, timeout=timeout) as response:
+    sys.stdout.write(response.read().decode("utf-8", "replace"))
+PY
+}
+
 code=$(http_status "${BASE_URL}/login")
 case "${code}" in
     200) ;;
@@ -122,30 +181,21 @@ case "${code}" in
 esac
 
 # --- 3) Bot の接続状態（Cookie があるときだけ）----------------------------
+ready_note="未確認"
 if [ -n "${COOKIE}" ]; then
-    code=$(http_status "${BASE_URL}/api/status" "${COOKIE}")
-    case "${code}" in
-        200) ;;
-        401) fail "/api/status が 401 を返しました（HEALTHCHECK_COOKIE の Session が期限切れです。ログインし直して Cookie を入れ替えてください）" ;;
-        000 | "") fail "/api/status が応答しません（${BASE_URL}/api/status）" ;;
-        *) fail "/api/status が想定外の応答です（HTTP ${code}）" ;;
-    esac
-    status_json=$(
-        if command -v curl >/dev/null 2>&1; then
-            curl -s -m "${TIMEOUT}" -H "Cookie: ${COOKIE}" "${BASE_URL}/api/status" || true
-        else
-            python3 - "${BASE_URL}/api/status" "${COOKIE}" "${TIMEOUT}" <<'PY' || true
-import sys
-import urllib.request
-
-url, cookie, timeout = sys.argv[1], sys.argv[2], float(sys.argv[3])
-request = urllib.request.Request(url, headers={"Cookie": cookie})
-with urllib.request.urlopen(request, timeout=timeout) as response:
-    sys.stdout.write(response.read().decode("utf-8", "replace"))
-PY
-        fi
-    )
-    ready=$(python3 - "${status_json}" <<'PY' || printf 'unknown'
+    if [ "${IS_LOOPBACK}" -eq 0 ] && [ "${ALLOW_REMOTE}" != "1" ]; then
+        # ループバック以外へ Cookie を平文で送らない（必要なら HTTPS の前段か ALLOW_REMOTE=1）。
+        ready_note="未確認（ループバック以外の宛先には Cookie を送らない）"
+    else
+        code=$(http_status "${BASE_URL}/api/status" "${COOKIE}")
+        case "${code}" in
+            200) ;;
+            401) fail "/api/status が 401 を返しました（HEALTHCHECK_COOKIE のセッションが切れています。Web にログインし直し、Cookie \`pickle_dashboard\` の値を入れ替えてください。既定の有効期限は 12 時間）" ;;
+            000 | "") fail "/api/status が応答しません（${BASE_URL}/api/status）" ;;
+            *) fail "/api/status が想定外の応答です（HTTP ${code}）" ;;
+        esac
+        status_json=$(http_body "${BASE_URL}/api/status" "${COOKIE}")
+        ready=$(python3 - "${status_json}" <<'PY' || printf 'unknown'
 import json
 import sys
 
@@ -157,11 +207,12 @@ else:
     print("true" if payload.get("ready") is True else "false")
 PY
 )
-    [ "${ready}" = "true" ] || fail "Bot が Discord に接続していません（/api/status の ready=${ready}）。journalctl -u ${UNIT} -n 50 を確認してください"
+        [ "${ready}" = "true" ] || fail "Bot が Discord に接続していません（/api/status の ready=${ready}）。journalctl -u ${UNIT} -n 50 を確認してください"
+        ready_note="確認済み"
+    fi
 fi
 
 if [ "${QUIET}" -eq 0 ]; then
-    printf 'ok: %s %s（unit=%s, ready=%s）\n' "${BASE_URL}" "$(date '+%Y-%m-%d %H:%M:%S')" "${UNIT}" \
-        "$([ -n "${COOKIE}" ] && printf '確認済み' || printf '未確認')"
+    printf 'ok: %s %s（unit=%s, ready=%s）\n' "${BASE_URL}" "$(date '+%Y-%m-%d %H:%M:%S')" "${UNIT}" "${ready_note}"
 fi
 exit 0

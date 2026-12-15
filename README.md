@@ -94,11 +94,12 @@ python main.py         # Bot と Web ダッシュボード（http://127.0.0.1:80
 
 ```bash
 # 初回だけ（実行ユーザー・配置・venv・.env は deploy/README.md の手順どおりに）
-sudo cp /opt/discordbot/deploy/discordbot.service /etc/systemd/system/discordbot.service
+# systemd・logrotate・cron は root で動くので、root 所有でコピーする（コピー前に中身を確認）。
+sudo install -o root -g root -m 644 /opt/discordbot/deploy/discordbot.service /etc/systemd/system/discordbot.service
 sudo systemctl daemon-reload && sudo systemctl enable --now discordbot
-sudo cp /opt/discordbot/deploy/logrotate-discordbot /etc/logrotate.d/discordbot
-sudo cp /opt/discordbot/deploy/backup-cron.example /etc/cron.d/discordbot-backup
-sudo cp /opt/discordbot/deploy/healthcheck-cron.example /etc/cron.d/discordbot-healthcheck
+sudo install -o root -g root -m 644 /opt/discordbot/deploy/logrotate-discordbot /etc/logrotate.d/discordbot
+sudo install -o root -g root -m 644 /opt/discordbot/deploy/backup-cron.example /etc/cron.d/discordbot-backup
+sudo install -o root -g root -m 644 /opt/discordbot/deploy/healthcheck-cron.example /etc/cron.d/discordbot-healthcheck
 
 # ふだんの確認
 systemctl status discordbot
@@ -109,21 +110,25 @@ tail -f /var/log/discordbot/discordbot.log
 - **更新**は Discord の `/update`（`git pull --ff-only` → 必要なら `pip install` → 自動再起動）か `/restart`。
   `main.py` は systemd 配下で**終了コード 42**（異常終了扱い）で終わって再起動させる設計なので、
   ユニットの `Restart=on-failure` と組で動きます。`/update` はリポジトリに書き込むため、
-  ユニットは `ReadWritePaths=/opt/discordbot` を許可しています。
-- **バックアップ**は `data/backups/` に 14 世代。SD カード故障に備えるなら `BACKUP_DIR` を
-  USB メモリや NAS に向けてください。復元は Bot を止めて DB を差し替え、`-wal` / `-shm` を消してから起動します。
+  ユニットは `ReadWritePaths=/opt/discordbot` を許可しています（リポジトリをサービスアカウントから
+  書き込めない形にすれば、そのぶん攻撃面も狭くなります。更新は手で行う形になります）。
+- **バックアップ**は `data/backups/`（0700・0600）に 14 世代。SD カード故障に備えるなら `BACKUP_DIR` を
+  USB メモリや NAS に向けてください。復元は Bot を止め、控えを検証してから退避→差し替え→起動
+  （手順は [`deploy/README.md`](deploy/README.md)）。
 - **死活監視**の `/api/status` はログイン必須（未ログインは 401）です。Cookie 無しでは
-  「Web が応答するか」、`HEALTHCHECK_COOKIE` を渡すと「Bot が Discord につながっているか（`ready`）」まで見ます。
+  「Web が応答するか」、`HEALTHCHECK_COOKIE`（Cookie 名は `pickle_dashboard`）を渡すと
+  「Bot が Discord につながっているか（`ready`）」まで見ます。Cookie は 12 時間で切れるので、
+  常時監視は systemd と `/login` で回し、Cookie は手元での診断向けです（0600 の env ファイルに置く）。
 
 ## 開発・CI
 
-GitHub Actions（[`.github/workflows/ci.yml`](.github/workflows/ci.yml)）で、push と Pull Request ごとに次を確かめます。
+GitHub Actions（[`.github/workflows/ci.yml`](.github/workflows/ci.yml)）で、push（`main`・`fix/**`・`feature/**`）と Pull Request ごとに次を確かめます。
 
-| ジョブ | 内容 | マージを止めるか |
+| ジョブ | 内容 | 失敗したとき |
 | --- | --- | --- |
-| `test (3.11 / 3.12)` | `ruff check`・`ruff format --check`・`pytest -n auto --cov`（カバレッジは下限 60%。サマリと artifact にも保存） | 止める |
-| `typecheck` | `mypy`（対象は `pyproject.toml` の `[tool.mypy]`。現在は `services/`） | 止める |
-| `audit` | `pip-audit` で依存の既知の脆弱性を確認 | 止めない（`continue-on-error`。結果はログで見る） |
+| `test (Python 3.11 / 3.12)` | `ruff check`・`ruff format --check`・`pytest -n auto --cov`（カバレッジは下限 60%。サマリと artifact にも保存） | CI が赤になる（ブランチ保護で必須にすればマージを止められる） |
+| `typecheck (mypy)` | `mypy`（対象は `pyproject.toml` の `[tool.mypy]`。現在は `services/`） | CI が赤になる（同上） |
+| `依存の脆弱性（pip-audit・参考）` | `pip-audit` で、入れた環境の依存を監査 | 赤にならない（`continue-on-error`。結果はログで見る） |
 
 ローカルでは同じコマンドで確かめられます。
 

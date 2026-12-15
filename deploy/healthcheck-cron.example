@@ -4,20 +4,23 @@
 # 異常時（終了コード 1・標準エラーあり）だけになる。
 #
 # 入れ方:
-#   A) /etc/cron.d: sudo cp deploy/healthcheck-cron.example /etc/cron.d/discordbot-healthcheck
-#   B) crontab: `sudo crontab -u discordbot -e` に「*/10 * * * * /opt/discordbot/deploy/healthcheck.sh --quiet ...」を貼る
+#   A) /etc/cron.d: sudo install -o root -g root -m 644 deploy/healthcheck-cron.example /etc/cron.d/discordbot-healthcheck
+#   B) crontab: `sudo crontab -u discordbot -e` に
+#      「*/10 * * * * /opt/discordbot/deploy/healthcheck.sh --quiet >> /var/log/discordbot/healthcheck.log」を貼る
 #
-# Bot の接続状態（/api/status の ready）まで見たいときは、Web にログインしたブラウザの
-# Cookie から `session_id` の値を控え、下の HEALTHCHECK_COOKIE に設定する（値は秘密）。
-# 未設定なら「Web が応答するか」と「systemd のユニットが動いているか」だけを見る。
+# Bot の接続状態（/api/status の ready）まで見たいときは、Cookie（`pickle_dashboard=s2.…`）を
+# **このファイルに書かない**。スクリプトは既定で /etc/discordbot/healthcheck.env を読むので、
+# そこへ 0600 で置く（deploy/README.md「死活監視」）。`/etc/cron.d` は誰でも読めるため。
+#   sudo install -d -o root -g root -m 755 /etc/discordbot
+#   sudo install -o discordbot -g discordbot -m 600 /dev/null /etc/discordbot/healthcheck.env
 #
-# 通知の宛先は MAILTO（郵便受けが無い Raspberry Pi では、Discord のログチャンネルへの
-# 転送や、外部の外形監視サービスを併用する）。
+# 注意:
+#   - Web のセッションは 12 時間で切れる。Cookie を使う確認は手元での診断向け。
+#   - 常時監視は「systemd の状態」と「/login の 200」で足りる（このサンプルは Cookie 無し）。
 
 SHELL=/bin/bash
 PATH=/usr/local/bin:/usr/bin:/bin
 MAILTO=""
-HEALTHCHECK_COOKIE=""
 
-# 10 分おき。異常なら cron がメールする（ラズパイの時計が合っている前提）。
-*/10 * * * * discordbot /opt/discordbot/deploy/healthcheck.sh --quiet >> /var/log/discordbot/healthcheck.log 2>&1
+# 10 分おき。異常なら標準エラーに理由が出て、cron がログへ残す（MAILTO を設定すればメール）。
+*/10 * * * * discordbot /opt/discordbot/deploy/healthcheck.sh --quiet >> /var/log/discordbot/healthcheck.log
