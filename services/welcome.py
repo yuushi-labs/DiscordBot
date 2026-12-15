@@ -309,10 +309,11 @@ async def update_settings(
             if key in {"join_message", "leave_message"}:
                 values[key] = validate_message(value, field_name="メッセージ")  # type: ignore[arg-type]
             elif key == "auto_role_ids":
-                values[key] = normalize_auto_roles(value)  # type: ignore[arg-type]
+                role_ids = normalize_auto_roles(value)  # type: ignore[arg-type]
+                values[key] = role_ids
                 # 管理者/Mod・除外・隔離ロールを参加者全員に配らない（誰でも特権を取れる経路を塞ぐ）。
-                if values[key] and (
-                    problem := await role_conflicts.conflict_problem(db, guild_id, "auto_role_ids", values[key])
+                if role_ids and (
+                    problem := await role_conflicts.conflict_problem(db, guild_id, "auto_role_ids", role_ids)
                 ):
                     raise ValueError(problem)
             elif key == "channel_id":
@@ -365,8 +366,8 @@ async def update_settings(
                 guild_id=guild_id,
                 actor=str(audit.get("actor") or "unknown"),
                 action=str(audit.get("action") or "welcome.update"),
-                detail=dict(audit.get("detail") or {}),
-                actor_id=audit.get("actor_id"),
+                detail=dashboard.audit_detail(audit),
+                actor_id=dashboard.audit_actor_id(audit),
                 dev=bool(audit.get("dev")),
             )
     return await get_settings(db, guild_id)

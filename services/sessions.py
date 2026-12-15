@@ -19,6 +19,7 @@ import json
 import logging
 import os
 import secrets
+import sys
 import time
 from contextlib import suppress
 from dataclasses import dataclass, field
@@ -313,19 +314,19 @@ def _acquire_secret_lock(lock_path: os.PathLike[str]) -> int | None:
     except OSError:
         return None
     try:
-        try:
-            import fcntl
-
-            fcntl.flock(fd, fcntl.LOCK_EX)
-        except ImportError:
+        if sys.platform == "win32":
             # Windows。`msvcrt.locking` は 1 バイト以上の領域を要求するため先に 1 バイト書く。
             import msvcrt
 
-            os.lseek(fd, 0, os.SEEK_END)
-            if os.tell(fd) == 0:
+            end = os.lseek(fd, 0, os.SEEK_END)
+            if end == 0:
                 os.write(fd, b"0")
             os.lseek(fd, 0, os.SEEK_SET)
             msvcrt.locking(fd, msvcrt.LK_LOCK, 1)
+        else:
+            import fcntl
+
+            fcntl.flock(fd, fcntl.LOCK_EX)
     except (AttributeError, ImportError, OSError):
         with suppress(OSError):
             os.close(fd)
@@ -335,15 +336,15 @@ def _acquire_secret_lock(lock_path: os.PathLike[str]) -> int | None:
 
 def _release_secret_lock(fd: int) -> None:
     try:
-        try:
-            import fcntl
-
-            fcntl.flock(fd, fcntl.LOCK_UN)
-        except ImportError:
+        if sys.platform == "win32":
             import msvcrt
 
             os.lseek(fd, 0, os.SEEK_SET)
             msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+        else:
+            import fcntl
+
+            fcntl.flock(fd, fcntl.LOCK_UN)
     except (AttributeError, ImportError, OSError):
         pass
     finally:

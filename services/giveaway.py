@@ -241,7 +241,7 @@ async def due(db: Database, *, now: datetime | None = None, limit: int = 10) -> 
             "SELECT * FROM giveaways WHERE ended = 0 AND message_id > ? ORDER BY message_id ASC LIMIT 200",
             (last_id,),
         )
-        rows = await cursor.fetchall()
+        rows = list(await cursor.fetchall())
         await cursor.close()
         if not rows:
             break

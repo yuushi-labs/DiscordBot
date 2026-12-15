@@ -249,7 +249,9 @@ def describe_support_role(code: str, data: Mapping[str, object]) -> str:
             "管理者はもともと全チャンネルを閲覧できるので、スタッフ用のロールを指定してください。"
         )
     if code == "dangerous":
-        names = ", ".join(f"`{name}`" for name in data.get("permissions") or [])
+        raw_permissions = data.get("permissions")
+        permissions = [str(name) for name in raw_permissions] if isinstance(raw_permissions, list | tuple) else []
+        names = ", ".join(f"`{name}`" for name in permissions)
         return f"{mention} は強い権限（{names}）を持っています。チケットの閲覧はこのロールを持つ人だけに限られます。"
     if code == "above_bot":
         return (
@@ -273,10 +275,13 @@ def support_role_states_from_snapshot(
     """
     from services import role_validation  # 循環 import を避けるため関数内で読む
 
-    if snapshot is None or not isinstance(snapshot.get("roles"), list):
+    if snapshot is None:
+        return None
+    snapshot_roles = snapshot.get("roles")
+    if not isinstance(snapshot_roles, list):
         return None
     roles: dict[int, Mapping[str, object]] = {}
-    for role in snapshot.get("roles") or []:  # type: ignore[union-attr]
+    for role in snapshot_roles:
         if not isinstance(role, Mapping):
             continue
         try:
@@ -474,8 +479,8 @@ async def update_panel(
                 guild_id=int(guild_id),
                 actor=str(audit.get("actor") or "unknown"),
                 action=str(audit.get("action") or "ticket.update"),
-                detail=dict(audit.get("detail") or {}),  # type: ignore[arg-type]
-                actor_id=audit.get("actor_id"),  # type: ignore[arg-type]
+                detail=dashboard.audit_detail(audit),
+                actor_id=dashboard.audit_actor_id(audit),
                 dev=bool(audit.get("dev")),
             )
     return panel
@@ -705,7 +710,8 @@ def build_transcript(
         lines.append(header)
         lines.append("")
         lines.extend(f"> {line}" if line else ">" for line in content.splitlines())
-        attachments = message.get("attachments") or []
+        raw_attachments = message.get("attachments")
+        attachments = [str(url) for url in raw_attachments] if isinstance(raw_attachments, list | tuple) else []
         if attachments:
             lines.append("")
             lines.append("添付ファイル:")

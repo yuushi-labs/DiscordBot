@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any
@@ -23,6 +24,37 @@ class AuditLog:
     created_at: str
     actor_id: str | None = None
     dev: bool = False
+
+
+def audit_detail(audit: Mapping[str, object] | None) -> dict[str, Any]:
+    """呼び出し側が渡す監査ペイロードから `detail` を取り出す（辞書以外は空にする）。
+
+    Web / Cog からは `dict[str, object]` で渡ってくるため、`record_with_conn` の
+    `detail: dict[str, Any]` にそのまま渡すと型が合わない。変換をここに 1 か所だけ置く。
+    """
+    detail = (audit or {}).get("detail")
+    if isinstance(detail, Mapping):
+        return {str(key): value for key, value in detail.items()}
+    return {}
+
+
+def audit_actor_id(audit: Mapping[str, object] | None) -> str | None:
+    """監査ペイロードから `actor_id` を取り出す（数値なども文字列にする）。"""
+    value = (audit or {}).get("actor_id")
+    return None if value is None else str(value)
+
+
+def audit_guild_id(audit: Mapping[str, object] | None, default: int | None = None) -> int | None:
+    """監査ペイロードから `guild_id` を取り出す（無い・数値でないときは `default`）。"""
+    value = (audit or {}).get("guild_id")
+    if isinstance(value, int) and not isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        try:
+            return int(value)
+        except ValueError:
+            return default
+    return default
 
 
 def _row(row) -> AuditLog:

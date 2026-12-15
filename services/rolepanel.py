@@ -257,11 +257,11 @@ async def delete_panel(
         if deleted and audit is not None:
             await dashboard.record_with_conn(
                 conn,
-                guild_id=int(audit.get("guild_id") or guild_id or 0),
+                guild_id=dashboard.audit_guild_id(audit, guild_id) or 0,
                 actor=str(audit.get("actor") or "unknown"),
                 action=str(audit.get("action") or "rolepanel.delete"),
-                detail=dict(audit.get("detail") or {}),  # type: ignore[arg-type]
-                actor_id=audit.get("actor_id"),  # type: ignore[arg-type]
+                detail=dashboard.audit_detail(audit),
+                actor_id=dashboard.audit_actor_id(audit),
                 dev=bool(audit.get("dev")),
             )
     return deleted
@@ -480,8 +480,8 @@ async def update_panel(
                 guild_id=int(guild_id),
                 actor=str(audit.get("actor") or "unknown"),
                 action=str(audit.get("action") or "rolepanel.update"),
-                detail=dict(audit.get("detail") or {}),  # type: ignore[arg-type]
-                actor_id=audit.get("actor_id"),  # type: ignore[arg-type]
+                detail=dashboard.audit_detail(audit),
+                actor_id=dashboard.audit_actor_id(audit),
                 dev=bool(audit.get("dev")),
             )
     return panel

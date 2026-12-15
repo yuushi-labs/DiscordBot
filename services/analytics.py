@@ -106,7 +106,7 @@ async def ticket_summary(db: Database, guild_id: int, *, include_staff: bool = T
             """,
             (int(guild_id),),
         )
-        staff_rows = await cursor.fetchall()
+        staff_rows = list(await cursor.fetchall())
         await cursor.close()
     cursor = await db.conn.execute(
         "SELECT COUNT(*) AS total FROM tickets WHERE guild_id = ? AND status = 'open' AND claimed_by IS NULL",
