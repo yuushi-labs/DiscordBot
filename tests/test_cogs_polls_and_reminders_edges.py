@@ -325,13 +325,14 @@ async def test_deliver_schedules_a_retry_when_the_channel_is_forbidden(db):
     cog = reminders_cog.Reminders(_bot_for_delivery(db, channel=channel))
 
     await cog._deliver(reminder)
-    stored = await reminder_service.get_by_message(db, reminder.id)
-    assert stored is None
-    # 送信済みにはせず、再試行待ちの時刻が入る
-    due = await reminder_service.due(db, now=datetime.now(UTC))
-    assert due == []
-    retried = await reminder_service.list_active(db, 1)
-    assert [item.id for item in retried] == [reminder.id]
+    # 送信済みにはせず、再試行待ちの時刻と回数が入る（次の周期で拾い直せる）
+    active = await reminder_service.list_active(db, 1)
+    assert [item.id for item in active] == [reminder.id]
+    assert active[0].retry_count == 1
+    assert active[0].next_attempt_at is not None
+    assert active[0].sent_at is None
+    # すぐには再送しない（待ち時間の間は due に出ない）
+    assert await reminder_service.due(db, now=datetime.now(UTC)) == []
 
 
 async def test_snooze_and_complete_are_owner_only(bot, db):

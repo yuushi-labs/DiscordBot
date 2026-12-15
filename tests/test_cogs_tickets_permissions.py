@@ -202,6 +202,9 @@ async def test_non_staff_cannot_unclaim_someone_else(bot, db):
 
     await view.confirm_unclaim(interaction)
 
+    embed = _sent_embed(interaction)
+    assert "権限がありません" in _text(embed)
+    assert interaction.response.send_message.await_args.kwargs["ephemeral"] is True
     stored = await ticket_service.get_by_channel(db, CHANNEL_ID)
     assert stored is not None and stored.claimed_by == STAFF
 

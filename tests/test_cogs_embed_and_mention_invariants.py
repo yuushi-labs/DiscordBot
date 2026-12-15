@@ -285,6 +285,26 @@ def test_safe_text_neutralises_mentions_and_markdown(sanitize):
     assert "`code`" not in text
 
 
+@pytest.mark.parametrize(
+    "raw",
+    [
+        "[x](x) **a** [y](y)",  # 複数のリンク様の並び（escape_markdown が取りこぼす形）
+        "**a**",
+        "*i* _u_ ~s~ `c` |t| >q",
+        "[click](https://example.com)",
+    ],
+)
+def test_info_safe_text_escapes_every_markdown_character(raw):
+    text = info_cog._safe_text(raw)
+    # 未エスケープのマークダウン記号が 1 つも残らない
+    for index, char in enumerate(text):
+        if char in "*_~`|>[]":
+            assert index > 0 and text[index - 1] == "\\", f"{raw!r} -> {text!r} ({char})"
+    # 文字そのものは消えない（エスケープのみ）
+    for char in set(raw) - {"*", "_", "~", "`", "|", ">", "[", "]"}:
+        assert char in text
+
+
 def test_info_safe_text_also_breaks_channel_links():
     """`/serverinfo` の説明などは本文ではないので、チャンネルリンクも有効にしない。
 

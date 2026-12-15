@@ -18,6 +18,10 @@ from services import info as info_service
 if TYPE_CHECKING:
     from main import DiscordBot
 
+# Embed に出す利用者・サーバー由来のテキストで崩すマークダウン記号。
+# `[` `]` はリンク構文（`[文字](URL)`）を作らせないために含める。
+_MARKDOWN_CHARS = frozenset("\\*_~`|>[]")
+
 
 def _date(moment: datetime | discord.utils.Snowflake | None) -> str:
     if moment is None:
@@ -30,12 +34,16 @@ def _safe_text(value: object) -> str:
 
     表示名やサーバー名は本人以外も自由に付けられるため、`**` や `<@123>` をそのまま
     出すと、Bot の案内を装った見た目や壊れたメンション表示になる。`levels`・`logging`・
-    `starboard` と同じく `escape_mentions` / `escape_markdown` を通す（表示上の違いはない）。
-    `escape_mentions` は `@` 始まりしか崩さないため、チャンネルリンク `<#123>` は
-    ここだけ別に崩す（サーバーの説明に埋め込まれたチャンネル参照を有効にしない）。
+    `starboard` と同じくメンションとマークダウンを崩す（表示上の違いはない）。
+
+    `escape_mentions` は `@` 始まりしか崩さないので、チャンネルリンク `<#123>` は別に崩す。
+    マークダウンは `discord.utils.escape_markdown` ではなく 1 文字ずつ崩す：同関数は
+    `[x](x) **a** [y](y)` のような「リンク様の並び」を行全体のリンクとして扱い、先頭の
+    `[` しか崩さないため `**a**` が太字のまま残る（discord.py 2.7.1 で確認）。
+    リンクを無効化するには `[` `]` も崩す必要がある。
     """
-    text = discord.utils.escape_mentions(str(value))
-    return discord.utils.escape_markdown(text).replace("<#", "<\u200b#")
+    text = discord.utils.escape_mentions(str(value)).replace("<#", "<\u200b#")
+    return "".join(f"\\{char}" if char in _MARKDOWN_CHARS else char for char in text)
 
 
 def dashboard_public_url(settings: object | None) -> tuple[str, bool]:
