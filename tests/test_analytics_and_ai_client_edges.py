@@ -26,7 +26,7 @@ async def _insert_detection(conn, *, guild_id: int, rule: str, created_at: str, 
 
 
 async def test_detection_daily_zero_fills_every_day_in_the_window(db):
-    now = datetime.now(UTC)
+    now = datetime(2026, 12, 15, 12, 0, tzinfo=UTC)
     today = now.date()
     async with db.transaction() as conn:
         await _insert_detection(conn, guild_id=1, rule="spam", created_at=f"{today.isoformat()}T00:00:01+00:00")
@@ -39,7 +39,7 @@ async def test_detection_daily_zero_fills_every_day_in_the_window(db):
         # 別ギルドの行も数えない。
         await _insert_detection(conn, guild_id=2, rule="spam", created_at=f"{today.isoformat()}T01:00:00+00:00")
 
-    series = await analytics.detection_daily(db, 1, days=3)
+    series = await analytics.detection_daily(db, 1, days=3, now=now)
     assert [point["day"] for point in series] == [
         (today - timedelta(days=2)).isoformat(),
         (today - timedelta(days=1)).isoformat(),
@@ -74,12 +74,7 @@ async def test_punishment_breakdown_and_rules_sort_by_count(db):
 async def test_ticket_summary_counts_unclaimed_and_staff(db):
     now = datetime.now(UTC).isoformat()
     async with db.transaction() as conn:
-        # claimed_by 列はマイグレーションで追加される（無ければ足してから入れる）。
-        cursor = await conn.execute("PRAGMA table_info(tickets)")
-        columns = {str(row["name"]) for row in await cursor.fetchall()}
-        await cursor.close()
-        if "claimed_by" not in columns:
-            await conn.execute("ALTER TABLE tickets ADD COLUMN claimed_by INTEGER")
+        # `claimed_by` はマイグレーションで追加される列。無ければこのテストが落ちる（スキーマの退行を隠さない）。
         for index, (status, claimed_by) in enumerate([("open", None), ("open", 77), ("closed", 77), ("closed", 88)]):
             await conn.execute(
                 """

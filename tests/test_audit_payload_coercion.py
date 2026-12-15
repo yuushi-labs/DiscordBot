@@ -25,6 +25,26 @@ def test_audit_detail_keeps_a_flat_mapping_and_drops_other_shapes():
     assert dashboard.audit_detail(None) == {}
 
 
+def test_audit_detail_makes_values_json_safe():
+    """JSON にできない値（set・独自オブジェクト）で監査ログの JSON 化を失敗させない。"""
+    detail = dashboard.audit_detail({"detail": {"roles": {1, 2}, "obj": object(), "nested": {"x": {3}}}})
+    assert sorted(detail["roles"]) == [1, 2]
+    assert isinstance(detail["obj"], str)
+    assert detail["nested"] == {"x": [3]}
+
+
+async def test_welcome_update_survives_a_non_serializable_detail(db):
+    await welcome.update_settings(
+        db,
+        6,
+        join_message="ようこそ",
+        audit={"guild_id": 6, "actor": "web", "detail": {"roles": {10, 11}}},
+    )
+    logs = await dashboard.list_logs(db, 6)
+    assert len(logs) == 1
+    assert sorted(logs[0].detail["roles"]) == [10, 11]
+
+
 def test_audit_detail_does_not_share_the_caller_mapping():
     source = {"detail": {"before": 1}}
     extracted = dashboard.audit_detail(source)
@@ -52,6 +72,8 @@ def test_audit_guild_id_uses_payload_then_default():
     assert dashboard.audit_guild_id({"guild_id": True}, 9) == 9
     # 数値にできない文字列・その他の型は既定値。
     assert dashboard.audit_guild_id({"guild_id": "abc"}, 9) == 9
+    # `int("1_0")` は 10 になるので、十進数字以外は ID として受け付けない。
+    assert dashboard.audit_guild_id({"guild_id": "1_0"}, 9) == 9
     assert dashboard.audit_guild_id({"guild_id": [1]}, 9) == 9
     assert dashboard.audit_guild_id({"guild_id": None}, 9) == 9
 

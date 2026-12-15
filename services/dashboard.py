@@ -26,6 +26,21 @@ class AuditLog:
     dev: bool = False
 
 
+def _json_safe(value: Any) -> Any:
+    """`json.dumps` できる形にする（できない値は文字列にする）。
+
+    監査ログは設定の保存に同伴するだけなので、直せない値を理由に保存そのものを
+    ロールバックさせない（`record_with_conn` の中の `json.dumps` で `TypeError` にしない）。
+    """
+    if value is None or isinstance(value, str | int | float | bool):
+        return value
+    if isinstance(value, Mapping):
+        return {str(key): _json_safe(item) for key, item in value.items()}
+    if isinstance(value, list | tuple | set | frozenset):
+        return [_json_safe(item) for item in value]
+    return str(value)
+
+
 def audit_detail(audit: Mapping[str, object] | None) -> dict[str, Any]:
     """呼び出し側が渡す監査ペイロードから `detail` を取り出す（辞書以外は空にする）。
 
@@ -34,7 +49,7 @@ def audit_detail(audit: Mapping[str, object] | None) -> dict[str, Any]:
     """
     detail = (audit or {}).get("detail")
     if isinstance(detail, Mapping):
-        return {str(key): value for key, value in detail.items()}
+        return {str(key): _json_safe(value) for key, value in detail.items()}
     return {}
 
 
@@ -56,9 +71,14 @@ def audit_guild_id(audit: Mapping[str, object] | None, default: int | None = Non
     if isinstance(value, int) and not isinstance(value, bool):
         return value
     if isinstance(value, str):
+        # `int()` は `"1_0"` を 10 と読むため、十進数字だけを受け付ける
+        # （`services/verify.clean_role_id` / `guild_settings._coerce_id` と同じ扱い）。
+        text = value.strip()
+        if not text.isdecimal():
+            return default
         try:
-            return int(value)
-        except ValueError:
+            return int(text)
+        except ValueError:  # 4300 桁を超える数字など
             return default
     return default
 

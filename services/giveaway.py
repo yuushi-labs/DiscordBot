@@ -56,6 +56,9 @@ def _parse_ids(raw: str | None) -> list[int]:
         return []
     result: list[int] = []
     for value in values if isinstance(values, list) else []:
+        # `bool` は ID ではない（JSON の `true` がユーザー ID 1 にならないようにする）。
+        if isinstance(value, bool):
+            continue
         try:
             result.append(int(value))
         except (TypeError, ValueError):

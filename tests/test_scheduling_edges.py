@@ -117,7 +117,8 @@ def test_pure_helpers_boundaries():
     assert giveaway.probability(-1, 3) == 0.0
     assert giveaway.probability(4, 1) == 25.0
     assert giveaway.probability(4, 9) == 100.0  # 当選人数 > 参加者でも 100% までに丸める
-    assert giveaway._parse_ids('[1, "2", true, "x", null]') == [1, 2, 1]  # noqa: SLF001
+    # JSON の `true` はユーザー ID 1 にしない（`bool` は ID ではない）。
+    assert giveaway._parse_ids('[1, "2", true, "x", null]') == [1, 2]  # noqa: SLF001
     assert giveaway._parse_ids("壊れた") == []  # noqa: SLF001
     assert giveaway._parse_ids(None) == []  # noqa: SLF001
 
