@@ -696,41 +696,42 @@ async def test_a_dry_run_switched_on_after_the_recheck_does_not_stop_the_started
 ) -> None:
     """`recheck()` の成功が処置開始の確定点（TOCTOU の境界）。
 
-    処置 API（キック）を呼んだ時点＝`recheck()` が成功して開始を確定した直後に、Web からドライランが
-    ON になっても、**開始済みのその 1 件は実行され**、続く `/warn`（別のルール）は新しい設定どおり
-    止まる（確保もしない）。
+    **`recheck()` が成功を返した直後**（その戻り値を返す前）に Web からドライランが ON になっても、
+    開始済みのその 1 件は実行され、続く `/warn`（別のルール）は新しい設定どおり止まる。
+    設定の切替は `recheck()` の戻り値の直後に行うので、`recheck()` のあとに新たなドライラン判定を
+    足すとこのテストは落ちる（境界が本当に `recheck()` にあることを固定する）。
     """
     cog = bot.get_cog("Admin")
     await guild_settings.update_settings(db, GUILD, dry_run=False)
     guild = _guild()
     member = _member()
     _attach(guild, member)
-
-    async def kick(*_args: object, **_kwargs: object) -> None:
-        # 処置 API を呼んだ時点で、Web からドライランが ON になった（確定後の設定変更）。
-        await guild_settings.update_settings(db, GUILD, dry_run=True)
-
-    member.kick = AsyncMock(side_effect=kick)
-    # `recheck()` の成功時点では、まだドライランではなかったことを記録する。
-    rechecked: list[bool] = []
     original_recheck = warn_escalation.recheck
+    rechecked: list[bool] = []
 
-    async def recheck(database: Database, guild_id: int, rule: warn_escalation.WarnRule):
-        rechecked.append((await guild_settings.get_settings(database, guild_id)).dry_run)
-        return await original_recheck(database, guild_id, rule)
+    async def recheck_then_switch_on(database: Database, guild_id: int, rule: warn_escalation.WarnRule):
+        stopped, reason, settings = await original_recheck(database, guild_id, rule)
+        rechecked.append(stopped is None)
+        if stopped is None:
+            # `recheck()` の成功（処置開始の確定点）の直後に、Web からドライランが ON になった。
+            await guild_settings.update_settings(db, guild_id, dry_run=True)
+        return stopped, reason, settings
 
-    monkeypatch.setattr(warn_escalation, "recheck", recheck)
+    monkeypatch.setattr(warn_escalation, "recheck", recheck_then_switch_on)
     actor = _member(member_id=9, position=40, permissions=discord.Permissions(manage_guild=True))
-    await warn_escalation.create_rule(db, guild_id=GUILD, threshold=1, action="kick", enabled=True)
+    # タイムアウトは処置の直前に 1 回だけ最終確認する（予告 DM をしない）。
+    await warn_escalation.create_rule(
+        db, guild_id=GUILD, threshold=1, action="timeout", duration_seconds=600, enabled=True
+    )
     await warn_escalation.create_rule(db, guild_id=GUILD, threshold=2, action="ban", enabled=True)
 
     ctx = _ctx(bot, guild, actor)
     await cog.warn.callback(cog, ctx, member, "荒らし")
-    assert rechecked and rechecked[-1] is False, "処置開始の確定点（recheck）ではまだドライランではない"
-    assert member.kick.await_count == 1, "開始済みのその 1 件は実行される"
+    assert rechecked == [True], "最終確認は 1 回だけ成功している（その後でドライランに切り替わった）"
+    assert member.timeout.await_count == 1, "開始済みのその 1 件は実行される"
     assert "自動処置を実行しました" in ctx.send.await_args.kwargs["embed"].description
     firings = await warn_escalation.recent_firings(db, GUILD)
-    assert [(firing.status, firing.action) for firing in firings] == [("applied", "kick")]
+    assert [(firing.status, firing.action) for firing in firings] == [("applied", "timeout")]
 
     # 続く `/warn` は新しい設定（ドライラン）どおり止まり、確保もしない。
     ctx = _ctx(bot, guild, actor)
@@ -739,6 +740,7 @@ async def test_a_dry_run_switched_on_after_the_recheck_does_not_stop_the_started
     description = ctx.send.await_args.kwargs["embed"].description
     assert "ドライラン中のため自動処置は行いません" in description
     assert "警告 2 回" in description, "次の段階（BAN）の予定は出る"
+    assert rechecked == [True], "次の `/warn` は最終確認まで進まない（新しい設定で止まる）"
     assert len(await warn_escalation.recent_firings(db, GUILD)) == 1, "新しい設定のあとは確保もしない"
 
 
@@ -1325,6 +1327,29 @@ async def test_the_reply_does_not_promise_a_retry_after_the_last_attempt(bot, db
     assert "試行の上限に達したため、自動ではやり直しません" in replies[1]
     firings = await warn_escalation.recent_firings(db, GUILD)
     assert [firing.status for firing in firings] == ["failed", "failed"]
+
+
+async def test_a_failed_fetch_without_a_saved_record_does_not_promise_a_retry(bot, db: Database, monkeypatch) -> None:
+    """取得失敗の発動記録も保存できなかったら（`claimed` が残る）、次の警告でやり直すと言わない。"""
+    cog = bot.get_cog("Admin")
+    await guild_settings.update_settings(db, GUILD, dry_run=False)
+    guild = _guild()
+    member = _member()
+    _attach(guild, member)
+    guild.fetch_member = AsyncMock(side_effect=discord.HTTPException(MagicMock(status=503), "Service Unavailable"))
+    actor = _member(member_id=9, position=40, permissions=discord.Permissions(manage_guild=True))
+    await warn_escalation.create_rule(db, guild_id=GUILD, threshold=1, action="kick", enabled=True)
+
+    async def boom(*_args: object, **_kwargs: object) -> bool:
+        raise RuntimeError("DB が壊れた")
+
+    monkeypatch.setattr(warn_escalation, "finish", boom)
+    ctx = _ctx(bot, guild, actor)
+    await cog.warn.callback(cog, ctx, member, "荒らし")
+    description = ctx.send.await_args.kwargs["embed"].description
+    assert "発動の記録を保存できませんでした" in description
+    assert "次の警告でやり直します" not in description, "`claimed` のまま残るので再試行は選ばれない"
+    assert "次の警告で自動ではやり直しません" in description
 
 
 async def test_warnrule_list_is_ephemeral_on_slash(bot, db: Database) -> None:

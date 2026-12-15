@@ -1172,7 +1172,8 @@ class Admin(commands.Cog):
             # 保存できなかったことを応答に残す（`claimed` のまま残るので、運用側が気付ける）。
             note = "" if saved else "（発動の記録を保存できませんでした）"
             if retryable:
-                return f"自動処置を見送りました: {missing}{await self._retry_note(guild, rule, member.id)}{note}", None
+                retry_note = await self._retry_note(guild, rule, member.id, saved=saved)
+                return f"自動処置を見送りました: {missing}{retry_note}{note}", None
             return f"自動処置は見送りました: {missing}（予定: {rule.label}）{note}", None
         # 対象の保護も、いまの設定（管理者/除外ロールなど）で判定し直す。
         settings = await get_settings(self.bot.db, guild.id)
@@ -1223,12 +1224,18 @@ class Admin(commands.Cog):
             return f"ドライランに切り替わったため、自動処置を見送りました（予定: {rule.label}）{note}"
         return f"ルールが変更されたため、自動処置を見送りました（予定: {rule.label}）{note}"
 
-    async def _retry_note(self, guild: discord.Guild, rule: warn_escalation.WarnRule, user_id: int) -> str:
+    async def _retry_note(
+        self, guild: discord.Guild, rule: warn_escalation.WarnRule, user_id: int, *, saved: bool = True
+    ) -> str:
         """「次の警告でやり直せる」と断定してよいかを確かめ、応答に添える一言を返す。
 
         試行が `MAX_ATTEMPTS` に達した段階は次の警告では選ばれないので、やり直すと言わない。
+        発動の記録を保存できなかった（`claimed` のまま残った）ときも、その行は再試行の対象外
+        （`failed` 以外は `plan()` が選ばず、15 分後に結果不明として確定する）なのでやり直すと言わない。
         回数を読めないときも、やり直すとも上限に達したとも断定しない。
         """
+        if not saved:
+            return "（発動の記録を保存できていないため、次の警告で自動ではやり直しません）"
         try:
             attempts = await warn_escalation.attempts_used(self.bot.db, guild.id, rule.id, user_id)
         except Exception:
