@@ -1001,16 +1001,9 @@ class Admin(commands.Cog):
             )
             if not saved:
                 note += "（発動の記録も保存できませんでした）"
-            if not pre_notice:
-                # タイムアウトは処置できたあとに本人へ知らせる（より長いタイムアウト中で処置を
-                # しなかったときに、予告だけが本人に残らないように）。処置と記録が済んでから
-                # 送るので、DM の失敗で記録が消えない。
-                if not await self._notify_escalation_target(
-                    guild, target, rule=rule, escalation=escalation, reason_text=reason_text
-                ):
-                    note += "（本人への DM を送れませんでした）"
-            else:
-                note += notice_note
+            # 処罰ログは確定済みの処置の必須の記録なので、任意の処置後 DM より**先**に残す。
+            # DM の `await` 中にキャンセルされても、処罰ログと発動記録（`applied`）は失われない
+            # （DM は best-effort。キック・BAN の予告 DM は処置の前に送る別経路）。
             await self._log_punishment(
                 guild,
                 rule.action,
@@ -1018,6 +1011,16 @@ class Admin(commands.Cog):
                 guild.me.id if guild.me else 0,
                 f"警告の累積による自動処置: {reason_text}",
             )
+            if not pre_notice:
+                # タイムアウトは処置できたあとに本人へ知らせる（より長いタイムアウト中で処置を
+                # しなかったときに、予告だけが本人に残らないように）。処置と記録と処罰ログが
+                # 済んでから送るので、DM の失敗・キャンセルで記録が消えない。
+                if not await self._notify_escalation_target(
+                    guild, target, rule=rule, escalation=escalation, reason_text=reason_text
+                ):
+                    note += "（本人への DM を送れませんでした）"
+            else:
+                note += notice_note
             return f"自動処置を実行しました: 警告 {escalation.warn_count} 回 → {rule.action_text}{note}"
         except asyncio.CancelledError:
             # 処置の途中で中断された（タスクのキャンセル・シャットダウン）。Discord に処置が

@@ -1279,6 +1279,117 @@ async def test_a_cancel_during_the_action_is_uncertain_and_not_retried(bot, db: 
     assert member.kick.await_count == 1, "結果不明の段階は自動でやり直さない"
 
 
+LOG_CHANNEL = 9090
+
+
+def _log_channel(guild: MagicMock) -> MagicMock:
+    """処罰ログの送信先（`@everyone` が閲覧できない非公開のテキストチャンネル）。"""
+    channel = MagicMock(spec=discord.TextChannel)
+    channel.id = LOG_CHANNEL
+    channel.mention = f"<#{LOG_CHANNEL}>"
+    channel.guild = SimpleNamespace(id=GUILD)
+    channel.send = AsyncMock()
+    channel.permissions_for = MagicMock(
+        side_effect=lambda target: (
+            discord.Permissions(view_channel=False, send_messages=True, embed_links=True)
+            if target is guild.me
+            else discord.Permissions.none()
+        )
+    )
+    guild.get_channel = MagicMock(return_value=channel)
+    guild.fetch_channel = AsyncMock(return_value=channel)
+    return channel
+
+
+async def test_a_cancel_during_the_post_action_dm_keeps_the_punishment_log(bot, db: Database) -> None:
+    """処置後 DM の最中のキャンセルでも、必須の処罰ログは先に残っている。
+
+    処置・履歴・発動 `applied` を確定したあと、任意の処置後 DM（`member.send`）を
+    `await` している最中に中断されても、処罰ログは失われない（応答だけが飛ぶ）。
+    """
+    cog = bot.get_cog("Admin")
+    await guild_settings.update_settings(db, GUILD, dry_run=False, log_channel_id=LOG_CHANNEL)
+    guild = _guild()
+    member = _member()
+    _attach(guild, member)
+    channel = _log_channel(guild)
+    events: list[str] = []
+    dm_count = 0
+    channel.send = AsyncMock(side_effect=lambda **_: events.append("log"))
+
+    async def _dm(*_args, **_kwargs) -> None:
+        # 1 通目は警告の DM（成功）、2 通目は処置後の DM（ここで中断される）。
+        nonlocal dm_count
+        dm_count += 1
+        if dm_count > 1:
+            events.append("dm:post")
+            raise asyncio.CancelledError()
+        events.append("dm:warn")
+
+    member.send = AsyncMock(side_effect=_dm)
+    actor = _member(member_id=9, position=40, permissions=discord.Permissions(manage_guild=True))
+    await warn_escalation.create_rule(
+        db, guild_id=GUILD, threshold=1, action="timeout", duration_seconds=600, enabled=True
+    )
+
+    ctx = _ctx(bot, guild, actor)
+    with pytest.raises(asyncio.CancelledError):
+        await cog.warn.callback(cog, ctx, member, "荒らし")
+
+    # 1. 中断は握りつぶさず、そのまま上位へ渡す。
+    assert events == ["dm:warn", "log", "dm:post"], "処罰ログは処置後 DM より先に記録される"
+    # 2. 処置は 1 回だけ実行され、警告・timeout の履歴と発動 `applied` が残る。
+    assert member.timeout.await_count == 1
+    records = await moderation.history_for_user(db, GUILD, USER)
+    assert [record.action for record in records] == ["timeout", "warn"]
+    firings = await warn_escalation.recent_firings(db, GUILD)
+    assert [firing.status for firing in firings] == [warn_escalation.STATUS_APPLIED]
+    # 3. 処罰ログ（処罰ログチャンネルへの記録）は失われていない。
+    channel.send.assert_awaited_once()
+    embed = channel.send.await_args.kwargs["embed"]
+    assert embed.title == "処罰: タイムアウト"
+    assert f"<@{USER}>" in embed.description
+    # 4. キャンセルのため `/warn` の応答は送られない（境界）。
+    ctx.send.assert_not_awaited()
+
+
+async def test_a_kick_escalation_logs_once_and_has_no_post_action_dm(bot, db: Database) -> None:
+    """キック・BAN のエスカレーションは予告 DM だけを処置の前に送り、処置後の DM は持たない。
+
+    処置後の DM が無いので、確定後の順序（処罰ログ → 任意の DM）にズレる余地がないことを
+    件数で固定する（将来処置後の DM を足すときも、処罰ログより後になる）。
+    """
+    cog = bot.get_cog("Admin")
+    await guild_settings.update_settings(db, GUILD, dry_run=False, log_channel_id=LOG_CHANNEL)
+    guild = _guild()
+    member = _member()
+    _attach(guild, member)
+    channel = _log_channel(guild)
+    dm_titles: list[str] = []
+    log_titles: list[str] = []
+
+    async def _dm(*_args, **kwargs) -> None:
+        dm_titles.append(kwargs["embed"].title)
+
+    def _log(**kwargs) -> None:
+        log_titles.append(kwargs["embed"].title)
+
+    member.send = AsyncMock(side_effect=_dm)
+    channel.send = AsyncMock(side_effect=_log)
+    actor = _member(member_id=9, position=40, permissions=discord.Permissions(manage_guild=True))
+    await warn_escalation.create_rule(db, guild_id=GUILD, threshold=1, action="kick", enabled=True)
+
+    ctx = _ctx(bot, guild, actor)
+    await cog.warn.callback(cog, ctx, member, "スパム")
+
+    assert member.kick.await_count == 1
+    # 警告の DM とキックの予告 DM だけ（処置後の「キックを受けました」は送らない）。
+    assert dm_titles == ["警告を受けました", "キックのお知らせ"]
+    # キックの処罰ログは、警告の処罰ログ（`/warn` の最後）より先に、1 回だけ出る。
+    assert log_titles == ["処罰: キック", "処罰: 警告"]
+    assert "自動処置を実行しました" in ctx.send.await_args.kwargs["embed"].description
+
+
 async def test_a_rest_failure_does_not_use_the_cached_member(bot, db: Database) -> None:
     """REST が一時失敗（5xx）したら、キャッシュの Member で処置を続けず fail-closed で見送る。"""
     cog = bot.get_cog("Admin")
