@@ -219,6 +219,9 @@ Bot の `/backup`（`/backup create` `preview` `restore`）で行います。こ
 2. `GET /login` が 200（Web ダッシュボードが応答するか）
 3. `HEALTHCHECK_COOKIE` があるときは `GET /api/status` の `ready` が `true`（Bot が Discord に接続済みか）
 
+`WEB_ENABLED=false`（Web を起動しない設定）のときは、1) の systemd だけを見ます
+（Web の接続拒否で毎回 NG にしないため。`config/settings.py` と同じ真偽の解釈）。
+
 `/api/status` はログイン必須（未ログインは 401）です。ログインの Cookie 名は
 **`pickle_dashboard`** で、値は `s2.<セッション ID>.<署名>` の形です（ブラウザの開発者ツール →
 Application → Cookies で名前と値をそのままコピー）。Cookie 無しでは `/login` の 200 だけを見ます。
@@ -247,7 +250,9 @@ sudo install -o root -g root -m 644 /opt/discordbot/deploy/healthcheck-cron.exam
   cron の常時監視は 1) と 2)（systemd と `/login`）で回すのがおすすめです
   （`healthcheck-cron.example` は Cookie 無しの設定で配っています）。
 - `ready` は discord.py のキャッシュ準備完了の印で、**切断直後〜再接続中も `true` のまま**の
-  ことがあります。最終的な判断は `systemctl status` と `journalctl -u discordbot` も見てください。
+  ことがあります。最終的な判断は `systemctl status` とログ（`/var/log/discordbot/discordbot.log`
+  と `journalctl -u discordbot`）も見てください。アプリの標準出力・標準エラーはファイルへ
+  出しているため、Python のトレースバックは `journalctl` ではなく **ファイル側**にあります。
 - Cookie はループバック（`127.0.0.1` / `::1`）宛てにだけ送ります。ループバック以外へ送るには
   `HEALTHCHECK_ALLOW_REMOTE=1` を明示し、HTTPS の前段（リバースプロキシ）越しにしてください。
   Cookie はプロセスの引数に置かず（`curl --config -` の標準入力・環境変数）、他のユーザーから
@@ -272,7 +277,7 @@ sudo install -o root -g root -m 644 /opt/discordbot/deploy/healthcheck-cron.exam
 
 | 症状 | 見るところ |
 | --- | --- |
-| 起動直後に落ちる | `journalctl -u discordbot -n 100 --no-pager`、`systemctl status discordbot`。`.env` の `DISCORD_TOKEN` 漏れ・`ROLE` の誤りが多い |
+| 起動直後に落ちる | `tail -n 100 /var/log/discordbot/discordbot.log`、`systemctl status discordbot`、`journalctl -u discordbot -n 50`（起動・停止の記録）。`.env` の `DISCORD_TOKEN` 漏れ・`ROLE` の誤りが多い |
 | `start-limit-hit` | 5 分間に 5 回落ちた。原因を直して `sudo systemctl reset-failed discordbot` |
 | `/update` が「失敗」と言う | リポジトリの書き込み権限（`sudo chown -R discordbot:discordbot /opt/discordbot`）、未コミットの変更、`git status` |
 | Web にログインできない | `DISCORD_CLIENT_ID` / `DISCORD_CLIENT_SECRET` / `DISCORD_REDIRECT_URI` の 3 つが Developer Portal の Redirects と一致しているか。`WEB_PUBLIC_URL` と Cookie 属性 |

@@ -1,15 +1,17 @@
-# Moriq のログ（deploy/discordbot.service が /var/log/discordbot/discordbot.log へ書く）を
-# 週 1 回ローテーションする例。
+# Moriq のログ（/var/log/discordbot/ 配下）を週 1 回ローテーションする例。
 #
-#   sudo cp deploy/logrotate-discordbot /etc/logrotate.d/discordbot
+#   sudo install -o root -g root -m 644 deploy/logrotate-discordbot /etc/logrotate.d/discordbot
 #   sudo logrotate --debug /etc/logrotate.d/discordbot   # 構文と対象の確認
+#
+# 対象は Bot 本体（discordbot.log）と、cron の backup.log / healthcheck.log です。
+# 死活監視が失敗し続けると 10 分おきに 1 行増えるため、まとめて回します。
 #
 # systemd の `StandardOutput=append:` はファイルを開いたまま書き続けるため、
 # 名前を変える方式（rename）だと新しいファイルに切り替わらず、古いファイルへ書き続ける。
 # そのため copytruncate（中身を複製して元ファイルを切り詰める）を使う。
-# コピーと切り詰めの間に書かれた数行が失われ得るが、この Bot のログは監査用の控えでは
+# コピーと切り詰めの間に書かれた数行は失われ得るが、この Bot のログは監査用の控えでは
 # なく動作確認用なので許容する。失いたくない場合は journald へ切り替える（deploy/README.md）。
-/var/log/discordbot/discordbot.log {
+/var/log/discordbot/*.log {
     weekly
     rotate 8
     maxsize 20M

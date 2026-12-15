@@ -9,7 +9,7 @@
 # 環境変数:
 #   DB_PATH     対象の DB（引数が無いとき。未指定なら .env の DB_PATH、次に data/discordbot.db）
 #   BACKUP_DIR  保存先（未指定なら .env の BACKUP_DIR、次に <リポジトリ>/data/backups）
-#   KEEP        残す世代数（既定 14。0 以下なら削除しない）
+#   KEEP        残す世代数（既定 14。0 を指定すると世代を削除しない）
 #
 # 仕組み:
 #   `sqlite3` の `VACUUM INTO` を使う。WAL 運用中でも Bot／Web を止めずに、書き込み中の
@@ -69,6 +69,15 @@ DB_PATH=${DB_PATH:-data/discordbot.db}
 BACKUP_DIR=${BACKUP_DIR:-$(read_env_key BACKUP_DIR)}
 BACKUP_DIR=${BACKUP_DIR:-${REPO_DIR}/data/backups}
 KEEP=${KEEP:-14}
+# KEEP は 0 以上の整数だけを受ける（`abc` や `1.5` を後工程で失敗させると、控えは作れたのに
+# cron には失敗と見える。作る前に弾く）。0 は「世代を消さない」。
+case "${KEEP}" in
+    "" | *[!0-9]*)
+        printf 'KEEP は 0 以上の整数で指定してください: %s\n' "${KEEP}" >&2
+        exit 2
+        ;;
+esac
+KEEP=$((10#${KEEP}))
 
 case "${DB_PATH}" in
     /*) ;;
@@ -106,13 +115,20 @@ else
         [ "${tries}" -lt 600 ] || fail "別のバックアップが実行中で、ロックを取れませんでした（${lockdir}）"
         sleep 1
     done
-    trap 'rmdir "${lockdir}" 2>/dev/null || true' EXIT
 fi
 
 stamp=$(date '+%Y%m%d-%H%M%S')
 # 一時ファイルは一意な名前で作る（同じ秒に 2 本走っても互いを消さない）。
 tmp=$(mktemp "${BACKUP_DIR}/.discordbot-${stamp}-XXXXXX.tmp") || fail "一時ファイルを作れません: ${BACKUP_DIR}"
-trap 'rm -f "${tmp}"' EXIT
+# EXIT トラップは 1 つだけ（bash は後から設定したものが前のものを置き換える）。
+# 一時ファイルと、flock の無い環境のロックディレクトリをまとめて片付ける。
+cleanup() {
+    rm -f "${tmp}"
+    if [ -n "${lockdir:-}" ]; then
+        rmdir "${lockdir}" 2>/dev/null || true
+    fi
+}
+trap cleanup EXIT
 
 # 公開名は日時。同じ秒に複数作られたときは -1, -2 ... を付ける（世代整理で数値として扱う）。
 dest="${BACKUP_DIR}/discordbot-${stamp}.db"
@@ -158,7 +174,11 @@ chmod 600 "${tmp}" || fail "複製の権限を絞れません: ${tmp}"
 size=$(wc -c < "${tmp}")
 [ "${size}" -gt 0 ] || fail "複製した DB が空です"
 mv -f "${tmp}" "${dest}"
+tmp=""
 trap - EXIT
+if [ -n "${lockdir:-}" ]; then
+    rmdir "${lockdir}" 2>/dev/null || true
+fi
 
 # 古い世代を消す。名前の日時と連番を数値として並べ替える（文字列の降順では
 # `discordbot-20261215-1.db` が `discordbot-20261215.db` より前に来て、新しい方を消し得る）。

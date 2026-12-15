@@ -77,6 +77,16 @@ read_env_key() {
 }
 
 UNIT=${UNIT:-discordbot}
+LOG_FILE=${HEALTHCHECK_LOG_FILE:-/var/log/discordbot/discordbot.log}
+# Web を起動しない設定（WEB_ENABLED=false など、config/settings.py の _env_bool と同じ解釈）なら、
+# Web の確認はしない（接続拒否で毎回 NG にしない）。
+WEB_ENABLED=${WEB_ENABLED:-$(read_env_key WEB_ENABLED)}
+WEB_ENABLED=${WEB_ENABLED:-true}
+case "$(printf '%s' "${WEB_ENABLED}" | tr '[:upper:]' '[:lower:]')" in
+    1 | true | yes | on) WEB_ENABLED=1 ;;
+    "") WEB_ENABLED=1 ;;
+    *) WEB_ENABLED=0 ;;
+esac
 WEB_HOST=${WEB_HOST:-$(read_env_key WEB_HOST)}
 WEB_HOST=${WEB_HOST:-127.0.0.1}
 WEB_PORT=${WEB_PORT:-$(read_env_key WEB_PORT)}
@@ -92,7 +102,14 @@ IS_LOOPBACK=0
 case "${WEB_HOST}" in
     0.0.0.0) HOST_FOR_URL="127.0.0.1"; IS_LOOPBACK=1 ;;
     "::" | "[::]") HOST_FOR_URL="[::1]"; IS_LOOPBACK=1 ;;
-    127.*) IS_LOOPBACK=1 ;;
+    127.*)
+        # 127.0.0.0/8 のリテラルだけをループバック扱いにする（`127.evil.example.com` のような
+        # 名前は、解決先が外でもここを通ってしまうため除く）。
+        case "${WEB_HOST}" in
+            *[!0-9.]*) ;;
+            *) IS_LOOPBACK=1 ;;
+        esac
+        ;;
     "::1" | "[::1]") HOST_FOR_URL="[::1]"; IS_LOOPBACK=1 ;;
     *:*)
         bare=${WEB_HOST#\[}
@@ -115,7 +132,7 @@ fail() {
 if [ "${CHECK_UNIT:-yes}" != "no" ]; then
     if command -v systemctl >/dev/null 2>&1; then
         state=$(systemctl is-active "${UNIT}" 2>/dev/null || true)
-        [ "${state}" = "active" ] || fail "systemd の ${UNIT} が active ではありません（${state:-unknown}）。journalctl -u ${UNIT} -n 50 を確認してください"
+        [ "${state}" = "active" ] || fail "systemd の ${UNIT} が active ではありません（${state:-unknown}）。ログ（${LOG_FILE} と journalctl -u ${UNIT}）を確認してください"
     fi
 fi
 
@@ -173,16 +190,22 @@ with urllib.request.urlopen(request, timeout=timeout) as response:
 PY
 }
 
-code=$(http_status "${BASE_URL}/login")
-case "${code}" in
-    200) ;;
-    000 | "") fail "Web ダッシュボードが応答しません（${BASE_URL}/login）。systemctl status ${UNIT} と WEB_HOST / WEB_PORT を確認してください" ;;
-    *) fail "Web ダッシュボードが想定外の応答です（${BASE_URL}/login → HTTP ${code}）" ;;
-esac
+if [ "${WEB_ENABLED}" -eq 1 ]; then
+    code=$(http_status "${BASE_URL}/login")
+    case "${code}" in
+        200) ;;
+        000 | "") fail "Web ダッシュボードが応答しません（${BASE_URL}/login）。systemctl status ${UNIT} と WEB_HOST / WEB_PORT を確認してください" ;;
+        *) fail "Web ダッシュボードが想定外の応答です（${BASE_URL}/login → HTTP ${code}）" ;;
+    esac
+else
+    web_note="Web 無効（WEB_ENABLED=false）"
+fi
 
 # --- 3) Bot の接続状態（Cookie があるときだけ）----------------------------
 ready_note="未確認"
-if [ -n "${COOKIE}" ]; then
+if [ "${WEB_ENABLED}" -eq 0 ]; then
+    ready_note="未確認"
+elif [ -n "${COOKIE}" ]; then
     if [ "${IS_LOOPBACK}" -eq 0 ] && [ "${ALLOW_REMOTE}" != "1" ]; then
         # ループバック以外へ Cookie を平文で送らない（必要なら HTTPS の前段か ALLOW_REMOTE=1）。
         ready_note="未確認（ループバック以外の宛先には Cookie を送らない）"
@@ -207,12 +230,16 @@ else:
     print("true" if payload.get("ready") is True else "false")
 PY
 )
-        [ "${ready}" = "true" ] || fail "Bot が Discord に接続していません（/api/status の ready=${ready}）。journalctl -u ${UNIT} -n 50 を確認してください"
+        [ "${ready}" = "true" ] || fail "Bot が Discord に接続していません（/api/status の ready=${ready}）。ログ（${LOG_FILE} と journalctl -u ${UNIT}）を確認してください"
         ready_note="確認済み"
     fi
 fi
 
 if [ "${QUIET}" -eq 0 ]; then
-    printf 'ok: %s %s（unit=%s, ready=%s）\n' "${BASE_URL}" "$(date '+%Y-%m-%d %H:%M:%S')" "${UNIT}" "${ready_note}"
+    extra=""
+    if [ -n "${web_note:-}" ]; then
+        extra=", ${web_note}"
+    fi
+    printf 'ok: %s %s（unit=%s, ready=%s%s）\n' "${BASE_URL}" "$(date '+%Y-%m-%d %H:%M:%S')" "${UNIT}" "${ready_note}" "${extra}"
 fi
 exit 0
