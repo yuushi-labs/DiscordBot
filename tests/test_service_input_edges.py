@@ -6,6 +6,7 @@ Web ダッシュボードと Cog の両方から同じサービスを呼ぶた�
 
 from __future__ import annotations
 
+import json as json_module
 import math
 from datetime import UTC, datetime, timedelta
 
@@ -181,6 +182,89 @@ def test_guild_settings_stored_values_fall_back_instead_of_crashing():
     assert guild_settings.safe_confidence(0.25, default=0.5) == 0.25
     assert guild_settings._safe_int_list("壊れた") == []  # noqa: SLF001
     assert guild_settings._safe_int_list('["1", 1, "x"]') == [1]  # noqa: SLF001
+
+
+def test_guild_settings_safe_getters_survive_broken_stored_values():
+    assert guild_settings._loads("", {}) == {}  # noqa: SLF001
+    assert guild_settings._loads("{broken", []) == []  # noqa: SLF001
+    assert guild_settings._safe_int_list("壊れた") == []  # noqa: SLF001
+    assert guild_settings._safe_int_list('"文字列"') == []  # noqa: SLF001
+    assert guild_settings.safe_heat(None, default=2.0) == 2.0
+    assert guild_settings.safe_heat("abc", default=2.0) == 2.0
+    assert guild_settings.safe_confidence(None, default=0.5) == 0.5
+    assert guild_settings.safe_confidence("abc", default=0.5) == 0.5
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        "not-a-dict",
+        ["decay_per_minute"],
+        {"unknown_key": 1},
+        {"decay_per_minute": [1]},
+        {"decay_per_minute": "abc"},
+        {"decay_per_minute": -1},
+        {"decay_per_minute": float("inf")},
+        {"weights": ["spam"]},
+        {"weights": {"unknown_rule": 1}},
+        {"weights": {"spam": True}},
+        {"weights": {"spam": "abc"}},
+        {"weights": {"spam": -1}},
+        {"thresholds": ["a"]},
+        {"x": "y" * 5000},
+    ],
+)
+def test_guild_settings_rejects_bad_overrides(overrides):
+    with pytest.raises(ValueError):
+        guild_settings.validate_overrides(overrides)
+
+
+def test_guild_settings_accepts_documented_overrides():
+    assert guild_settings.validate_overrides({"decay_per_minute": 1}) == {"decay_per_minute": 1}
+    assert guild_settings.validate_overrides({}) == {}
+
+
+def test_guild_settings_merge_overrides_removes_and_adds_entries():
+    current = {"decay_per_minute": 1, "weights": {"spam": 2, "invite": 3}, "thresholds": {"gray": 30}}
+    merged = guild_settings.merge_overrides(
+        current, {"decay_per_minute": None, "weights": {"spam": None, "link": 1}, "thresholds": None}
+    )
+    assert "decay_per_minute" not in merged
+    assert merged["weights"] == {"invite": 3, "link": 1}
+    assert "thresholds" not in merged
+    # 元の辞書は書き換えない。
+    assert current["weights"] == {"spam": 2, "invite": 3}
+
+
+async def test_guild_settings_update_id_list_add_remove_and_limits(db):
+    settings, changed = await guild_settings.update_id_list(db, 1, field="allowed_bot_ids", target_id=123, add=True)
+    assert changed is True and settings.allowed_bot_ids == [123]
+    # 2 回目は「変更なし」。
+    settings, changed = await guild_settings.update_id_list(db, 1, field="allowed_bot_ids", target_id=123, add=True)
+    assert changed is False and settings.allowed_bot_ids == [123]
+    settings, changed = await guild_settings.update_id_list(db, 1, field="allowed_bot_ids", target_id=123, add=False)
+    assert changed is True and settings.allowed_bot_ids == []
+    # 存在しない ID の削除は「変更なし」。
+    assert (await guild_settings.update_id_list(db, 1, field="allowed_bot_ids", target_id=999, add=False))[1] is False
+
+
+async def test_guild_settings_update_id_list_rejects_unknown_fields(db):
+    with pytest.raises(ValueError):
+        await guild_settings.update_id_list(db, 1, field="admin_role_ids", target_id=1, add=True)
+    with pytest.raises(ValueError):
+        await guild_settings.update_id_list(db, 1, field="allowed_bot_ids", target_id=True, add=True)
+
+
+async def test_guild_settings_update_id_list_rolls_back_when_the_list_is_full(db):
+    async with db.transaction() as conn:
+        await conn.execute(
+            "INSERT INTO guild_settings (guild_id, allowed_bot_ids, updated_at) VALUES (1, ?, '2026-01-01T00:00:00+00:00')",
+            (json_module.dumps(list(range(1, guild_settings.ID_LIST_MAX + 1))),),
+        )
+    with pytest.raises(ValueError):
+        await guild_settings.update_id_list(db, 1, field="allowed_bot_ids", target_id=999, add=True)
+    settings = await guild_settings.get_settings(db, 1)
+    assert len(settings.allowed_bot_ids) == guild_settings.ID_LIST_MAX
 
 
 # --- verify --------------------------------------------------------------
@@ -461,3 +545,48 @@ def test_backup_to_int_rejects_bools_and_truncation():
     assert backup._to_int(True) is None  # noqa: SLF001
     assert backup._to_int("x") is None  # noqa: SLF001
     assert backup._to_int(None) is None  # noqa: SLF001
+
+
+# --- backup: snowflake とギルド照合 ---------------------------------------
+
+
+def test_backup_snowflake_id_accepts_only_positive_64bit_decimals():
+    assert backup._snowflake_id(1) == 1  # noqa: SLF001
+    assert backup._snowflake_id(" 123 ") == 123  # noqa: SLF001
+    for value in (True, False, 0, -1, 1.5, "1_0", "1.5", "", "abc", None, [1], "9" * 21):
+        assert backup._snowflake_id(value) is None  # noqa: SLF001
+    assert backup._snowflake_id(backup.tuning.MAX_SNOWFLAKE) == backup.tuning.MAX_SNOWFLAKE  # noqa: SLF001
+    assert backup._snowflake_id(backup.tuning.MAX_SNOWFLAKE + 1) is None  # noqa: SLF001
+
+
+def test_backup_ensure_same_guild_is_fail_closed():
+    # `guild` が無い旧形式は、DB の行で絞り込まれている前提で通す。
+    backup.ensure_same_guild({}, 1)
+    backup.ensure_same_guild({"guild": None}, 1)
+    backup.ensure_same_guild({"guild": {"name": "A"}}, 1)
+    backup.ensure_same_guild({"guild": {"id": 1}}, 1)
+    backup.ensure_same_guild({"guild": {"id": "1"}}, 1)
+    # 別ギルド・読めない ID・範囲外は拒否する（確認できないものは通さない）。
+    with pytest.raises(backup.PreviewGuildMismatch):
+        backup.ensure_same_guild({"guild": {"id": 2}}, 1)
+    with pytest.raises(backup.PreviewGuildMismatch):
+        backup.ensure_same_guild({"guild": {"id": "abc"}}, 1)
+    with pytest.raises(backup.PreviewGuildMismatch):
+        backup.ensure_same_guild({"guild": {"id": 0}}, 1)
+
+
+def test_backup_category_label_and_bool_helpers():
+    assert backup._category_label(None, {}) == "なし"  # noqa: SLF001
+    assert backup._category_label("壊れた", {}) == "なし"  # noqa: SLF001
+    assert backup._category_label(5, {5: "雑談"}) == "#雑談"  # noqa: SLF001
+    assert backup._category_label(6, {}) == "ID 6"  # noqa: SLF001
+    assert backup._to_bool(True) is True  # noqa: SLF001
+    assert backup._to_bool(0) is False  # noqa: SLF001
+    assert backup._to_bool("true") is None  # noqa: SLF001
+    assert backup._to_text(None) is None  # noqa: SLF001
+    assert backup._to_text(5) == "5"  # noqa: SLF001
+
+
+async def test_backup_clear_restore_links_ignores_a_non_snowflake_id(db):
+    assert await backup.clear_restore_links(db, 1, 0) == 0
+    assert await backup.clear_restore_links(db, 1, 123) == 0
