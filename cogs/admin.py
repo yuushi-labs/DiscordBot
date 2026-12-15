@@ -6,6 +6,7 @@ import asyncio
 import contextlib
 import functools
 import logging
+from collections.abc import Awaitable
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, TypeVar
 
@@ -195,13 +196,30 @@ async def _complete_mandatory(task: asyncio.Task[_T]) -> _T:
     try:
         return await asyncio.shield(task)
     except asyncio.CancelledError:
-        if task.done():
-            # 内側の処理そのものが中断された（送信の途中でキャンセルされた等）。
-            raise
-        # 内側はまだ走っている。完了を待ってから中断を伝える（必須の記録を失わない）。
-        with contextlib.suppress(BaseException):
-            await asyncio.shield(task)
+        # 内側の処理は止めない。完了を待ってから中断を伝える（必須の記録を失わない）。
+        # 待つ間に再びキャンセルされたら、内側の完了は待ち続けずに中断を伝える（内側の
+        # タスクはそのまま走り続ける）。内側がキャンセル以外の例外で終わっていた場合は、
+        # 握りつぶさずログに残す（補完処理は失敗しているので、運用で気付けるようにする）。
+        with contextlib.suppress(asyncio.CancelledError):
+            try:
+                await asyncio.shield(task)
+            except Exception:
+                logger.exception("必須の記録の処理が例外で終わりました")
         raise
+
+
+async def _settle_quietly(awaitable: Awaitable[object], *, action: str) -> None:
+    """中断の最中に行う補完処理を実行する（キャンセルは飲み込み、ほかの例外はログに残す）。
+
+    補完処理は「応答を返さない経路」で走るので、ここでの失敗は応答で伝えられない。それでも
+    握りつぶさずログに残す（`KeyboardInterrupt` / `SystemExit` は飲み込まない: 補完のために
+    プロセスの停止要求を妨げない）。中断中の `asyncio.CancelledError` は呼び出し側が伝える。
+    """
+    with contextlib.suppress(asyncio.CancelledError):
+        try:
+            await awaitable
+        except Exception:
+            logger.exception("%sに失敗しました", action)
 
 
 # 警告の累積オート処置（`/warnrule`）で使う、処置ごとの Bot 権限。
@@ -1025,7 +1043,7 @@ class Admin(commands.Cog):
             # `claimed` のまま残る・`applied` なのに処罰ログが欠ける、のどちらも起きない
             # （二重の確定は `finish()` が `claimed` の行だけを更新することで、二重のログは
             # この処理を 1 回しか呼ばないことで防ぐ）。詳細監査ログは任意の後続処理としてあとに回す。
-            finalize = asyncio.ensure_future(
+            finalize = asyncio.create_task(
                 self._finalize_applied(
                     guild,
                     escalation,
@@ -1071,11 +1089,10 @@ class Admin(commands.Cog):
                 if finalize is not None:
                     # 必須の記録（確定・処罰ログ）の処理中だった。そのタスクの完了を待つ
                     # （`_complete_mandatory()` が中断を後回しにしているので、二重には走らない）。
-                    with contextlib.suppress(BaseException):
-                        await asyncio.shield(finalize)
+                    await _settle_quietly(asyncio.shield(finalize), action="必須の記録の完了待ち")
                 else:
-                    with contextlib.suppress(BaseException):
-                        await self._finish_escalation(
+                    await _settle_quietly(
+                        self._finish_escalation(
                             guild,
                             member,
                             escalation,
@@ -1087,7 +1104,9 @@ class Admin(commands.Cog):
                             if action_started
                             else "処置を行う前に処理が中断されました。",
                             reason_text=reason_text,
-                        )
+                        ),
+                        action="発動の記録の補完",
+                    )
             raise
         except Exception:
             logger.exception("警告の自動処置の途中で失敗しました guild=%s user=%s", guild.id, member.id)
@@ -1115,8 +1134,8 @@ class Admin(commands.Cog):
             if not finished:
                 # 想定外の経路（キャンセル等）でも `claimed` を残さない。
                 finished = True
-                with contextlib.suppress(BaseException):
-                    await self._finish_escalation(
+                await _settle_quietly(
+                    self._finish_escalation(
                         guild,
                         member,
                         escalation,
@@ -1126,7 +1145,9 @@ class Admin(commands.Cog):
                         if not action_started
                         else "結果不明（処理が中断されました）。Discord で確認してください。",
                         reason_text=reason_text,
-                    )
+                    ),
+                    action="発動の記録の補完",
+                )
 
     async def _finalize_applied(
         self,
@@ -1268,10 +1289,14 @@ class Admin(commands.Cog):
             logger.exception("警告の自動処置の確保を取り消せませんでした firing=%s", firing_id)
         if not removed:
             # 取り消せなかった（DB の失敗など）。`claimed` を残さないよう、失敗として記録する。
-            with contextlib.suppress(BaseException):
+            # ここで失敗したら記録できなかったことをログに残す（`claimed` は呼び出し側の応答と
+            # 15 分後の結果不明の確定で扱う）。キャンセルは握りつぶさずそのまま伝える。
+            try:
                 removed = await warn_escalation.finish(
                     self.bot.db, firing_id, status=warn_escalation.STATUS_FAILED, reason=reason
                 )
+            except Exception:
+                logger.exception("警告の自動処置の確保を失敗として記録できませんでした firing=%s", firing_id)
         await self._audit_escalation(guild.id, member, escalation=escalation, status=status, reason=reason)
         return removed
 
