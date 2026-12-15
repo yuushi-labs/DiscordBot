@@ -9,6 +9,7 @@ import logging
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING
 
+import aiohttp
 import discord
 from discord import app_commands
 from discord.ext import commands
@@ -1399,7 +1400,7 @@ class Admin(commands.Cog):
         except discord.NotFound:
             # REST で確認したあとに退出した。Discord は処置を適用していない（恒久的に見送る）。
             return warn_escalation.STATUS_SKIPPED, "対象がサーバーから退出しているため、自動処置を行いません。"
-        except (discord.HTTPException, TimeoutError, ConnectionError, OSError):
+        except (discord.HTTPException, TimeoutError, OSError, aiohttp.ClientError):
             logger.exception("警告の自動処置の結果が不明です guild=%s user=%s", guild.id, member.id)
             return (
                 warn_escalation.STATUS_UNCERTAIN,
@@ -1425,7 +1426,8 @@ class Admin(commands.Cog):
 
         戻り値は送れたかどうか（呼び出し側が応答に「送れなかった」と添える）。DM は処置そのものでは
         ないので、通信の失敗（`discord.HTTPException` に加えて、`TimeoutError`・`OSError`
-        （`ConnectionError` を含む））で処置・記録・応答を止めない。中断（`asyncio.CancelledError`）
+        （`ConnectionError` を含む）・`aiohttp.ClientError`（`ServerDisconnectedError` など））
+        で処置・記録・応答を止めない。中断（`asyncio.CancelledError`）
         だけは失敗として握りつぶさず、そのまま上位へ渡して現行のキャンセル処理に任せる。
         """
         title = f"{rule.action_label}のお知らせ" if upcoming else f"{rule.action_label}を受けました"
@@ -1441,7 +1443,7 @@ class Admin(commands.Cog):
             await member.send(embed=warning_embed(title, body))
         except asyncio.CancelledError:
             raise
-        except (discord.HTTPException, TimeoutError, OSError) as error:
+        except (discord.HTTPException, TimeoutError, OSError, aiohttp.ClientError) as error:
             # DM を拒否されたり、通信がタイムアウト・切断しても、処置と後続の記録は続ける。
             logger.warning(
                 "自動処置の DM を送れませんでした guild=%s user=%s upcoming=%s: %s",
@@ -1644,7 +1646,7 @@ class Admin(commands.Cog):
         except asyncio.CancelledError:
             # 中断は通知失敗と区別する（そのまま上位へ渡す。警告の記録は済んでいる）。
             raise
-        except (discord.HTTPException, TimeoutError, OSError) as error:
+        except (discord.HTTPException, TimeoutError, OSError, aiohttp.ClientError) as error:
             # 本人への DM は best-effort。通信のタイムアウト・切断（`OSError` は `ConnectionError`
             # を含む）でも、しきい値に達したときの自動処置・応答・監査ログを止めない。
             # 送れなかったことは応答の「本人への DM」行に出す。

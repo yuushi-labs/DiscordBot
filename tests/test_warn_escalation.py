@@ -18,6 +18,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
+import aiohttp
 import discord
 import pytest
 
@@ -602,6 +603,8 @@ async def test_warn_kicks_and_bans_with_the_rule_action(bot, db: Database) -> No
         TimeoutError("DM の応答がありません"),
         ConnectionResetError("接続を切断されました"),
         OSError("通信できません"),
+        # aiohttp の通信エラーは `OSError` でも `discord.HTTPException` でもない（CodeRabbit）。
+        aiohttp.ServerDisconnectedError(),
     ],
 )
 async def test_a_failed_warning_dm_does_not_stop_the_warning_and_the_escalation(
@@ -643,6 +646,7 @@ async def test_a_failed_warning_dm_does_not_stop_the_warning_and_the_escalation(
         TimeoutError("予告 DM の応答がありません"),
         ConnectionResetError("接続を切断されました"),
         OSError("通信できません"),
+        aiohttp.ServerDisconnectedError(),
     ],
 )
 async def test_a_failed_pre_notice_dm_still_applies_the_kick_or_ban(bot, db: Database, error: Exception) -> None:
