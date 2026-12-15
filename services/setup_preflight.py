@@ -105,9 +105,18 @@ PERMISSION_BITS: dict[str, int] = {
 
 
 def _int(value: Any) -> int | None:
-    """ID を安全に整数にする（数値以外・極端な桁数は `None`）。"""
+    """ID を安全に整数にする（数値以外・極端な桁数は `None`）。
+
+    文字列は十進数字だけを受け付ける（`int("1_2")` は `12` を返すため、桁区切りや
+    符号を含む文字列を ID として解釈しない）。
+    """
     if value is None or isinstance(value, bool):
         return None
+    if isinstance(value, str):
+        text = value.strip()
+        if not text.isdecimal():
+            return None
+        value = text
     try:
         number = int(value)
     except (TypeError, ValueError):
@@ -278,7 +287,14 @@ def _check_log_channels(snapshot: Mapping[str, Any]) -> tuple[Check, dict[int, s
                 "`@everyone` が閲覧できない非公開チャンネルにしてください（確認できるまでは送信しません）。"
             )
             continue
-        if channel.get("bot_can_send") is False:
+        if channel.get("bot_can_send") is not True:
+            # 確認できなかった（`None`）を「投稿できる」と読み替えない（fail-closed）。
+            if channel.get("bot_can_send") is None:
+                problems[channel_id] = (
+                    f"Bot が {label} に投稿できるか確認できませんでした"
+                    "（閲覧・送信・埋め込みリンクの権限を確認してください）。"
+                )
+                continue
             problems[channel_id] = (
                 f"Bot が {label} に投稿できません（閲覧・送信・埋め込みリンクの権限を確認してください）。"
             )
@@ -303,6 +319,10 @@ def _check_role_hierarchy(snapshot: Mapping[str, Any]) -> tuple[Check, dict[int,
             problems[role_id] = f"ロール `{role_id}` が見つかりません（削除された可能性があります）。"
             continue
         name = role.get("name") or role_id
+        if role.get("is_default") is True:
+            # `@everyone` は実際の操作で拒否される（既定ロールは付与・剥奪できない）。
+            problems[role_id] = f"`{name}` は既定ロール（`@everyone`）のため、Bot から付与できません。"
+            continue
         if role.get("managed") is True:
             problems[role_id] = f"`{name}` は外部連携（Bot・連携ロール）で管理されているため、Bot から付与できません。"
             continue
@@ -310,7 +330,11 @@ def _check_role_hierarchy(snapshot: Mapping[str, Any]) -> tuple[Check, dict[int,
         if bot_top is None:
             problems[role_id] = f"`{name}` を扱えるか判定できません（Bot のロール位置を取得できませんでした）。"
             continue
-        if position is not None and position >= bot_top:
+        if position is None:
+            # 位置が分からない対象は階層比較を飛ばして「操作できます」と判定しない（fail-closed）。
+            problems[role_id] = f"`{name}` の位置を確認できないため、Bot が付与できるか判定できません。"
+            continue
+        if position >= bot_top:
             problems[role_id] = (
                 f"`{name}` が Bot の最上位ロール以上にあるため、Bot から付与できません。"
                 "サーバー設定 → ロール で Bot のロールを上へ移動してください。"
@@ -351,6 +375,17 @@ def _check_assets(snapshot: Mapping[str, Any]) -> tuple[Check, list[str]]:
     **いまの設定が指しているもの**だけを問題にする。過去に作って置き換えたもの
     （設定は別のロール・チャンネルを指している）は履歴なので、直すよう促さない。
     """
+    if snapshot.get("assets_unknown"):
+        # 記録を読めなかったことを「記録はありません」と読み替えない。
+        return (
+            Check(
+                "assets",
+                "作成したロール・チャンネル",
+                WARN,
+                "`/setup` が作成したものの記録を読めませんでした。時間をおいて、もう一度お試しください。",
+            ),
+            [],
+        )
     assets = snapshot.get("assets")
     if not isinstance(assets, Iterable) or isinstance(assets, Mapping):
         return Check("assets", "作成したロール・チャンネル", OK, "記録はありません。"), []
@@ -363,6 +398,7 @@ def _check_assets(snapshot: Mapping[str, Any]) -> tuple[Check, list[str]]:
     }
     missing: list[str] = []
     known = 0
+    current_assets = 0
     for asset in assets:
         if not isinstance(asset, Mapping):
             continue
@@ -374,6 +410,7 @@ def _check_assets(snapshot: Mapping[str, Any]) -> tuple[Check, list[str]]:
         if kind not in active or active[kind] != asset_id:
             # 設定から外された（置き換えられた）作成物は履歴として扱う。
             continue
+        current_assets += 1
         name = str(asset.get("name") or asset_id)
         if kind == "log_channel" and asset_id not in channels:
             missing.append(f"`#{name}`（チャンネル ID `{asset_id}`）")
@@ -392,6 +429,17 @@ def _check_assets(snapshot: Mapping[str, Any]) -> tuple[Check, list[str]]:
             ),
             [f"{shown} が削除されています。"],
         )
+    if not current_assets:
+        # 記録はあるが、いまの設定はそれらを指していない（置き換え済み）。「残っています」とは言えない。
+        return (
+            Check(
+                "assets",
+                "作成したロール・チャンネル",
+                OK,
+                "いまの設定が参照する作成物の記録はありません（以前に作成したものは置き換え済みです）。",
+            ),
+            [],
+        )
     return Check("assets", "作成したロール・チャンネル", OK, "`/setup` で作成したものは残っています。"), []
 
 
@@ -405,6 +453,8 @@ def run(
     `permissions` には、カタログの機能が必要とする権限を渡す（機能ごとの不足判定に使う）。
     ここで渡された権限は `CORE_BOT_PERMISSIONS` と合わせて不足を調べる。
     """
+    # イテレータを渡されても 2 回の走査（本文と戻り値）で同じ結果になるよう、先に実体化する。
+    permissions = tuple(permissions)
     permission_check = _check_permissions(snapshot, permissions)
     log_check, channel_problems = _check_log_channels(snapshot)
     role_check, role_problems, role_warnings = _check_role_hierarchy(snapshot)

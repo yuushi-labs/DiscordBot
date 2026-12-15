@@ -501,3 +501,204 @@ def test_status_and_requirement_labels_are_japanese():
         assert item.status_label
         assert item.requirement_label in {"必須", "任意"}
         assert item.spec.setup_hint
+
+
+# --------------------------------------------------------------------------- #
+# レビュー指摘（CodeRabbit 28 件）の回帰: ON の機能は「いま動くか」まで見る
+# --------------------------------------------------------------------------- #
+def test_ai_enabled_without_a_key_is_a_manual_action():
+    """ギルド設定が ON でも、実行環境に AI の鍵が無ければ完了にしない。"""
+    snapshot = _snapshot(
+        settings={"exists": True, "preset": "standard", "ai_moderation_enabled": True},
+        features={"ai": {"available": False}},
+    )
+    item = _status(snapshot, "ai_moderation")
+    assert item.status is setup_catalog.FeatureStatus.MANUAL
+    assert "API キー" in item.reason
+
+
+def test_ai_enabled_with_a_key_is_complete():
+    snapshot = _snapshot(
+        settings={"exists": True, "preset": "standard", "ai_moderation_enabled": True},
+        features={"ai": {"available": True}},
+    )
+    assert _status(snapshot, "ai_moderation").status is setup_catalog.FeatureStatus.COMPLETE
+
+
+def test_verify_panel_in_a_deleted_channel_is_a_manual_action():
+    snapshot = _snapshot(
+        features={
+            "verify": {
+                "configured": True,
+                "enabled": True,
+                "posted": True,
+                "posted_channel_id": 99,
+                "verified_role_id": 8,
+            }
+        },
+        roles=[{"id": 8, "name": "認証済み", "position": 2, "managed": False, "permissions": 0, "is_default": False}],
+    )
+    item = _status(snapshot, "verify")
+    assert item.status is setup_catalog.FeatureStatus.MANUAL
+    assert "/verify publish" in item.reason
+
+
+def test_verify_panel_whose_message_is_gone_is_a_manual_action():
+    snapshot = _snapshot(
+        features={
+            "verify": {
+                "configured": True,
+                "enabled": True,
+                "posted": True,
+                "posted_channel_id": LOG_CHANNEL,
+                "posted_present": False,
+                "verified_role_id": 8,
+            }
+        },
+        roles=[{"id": 8, "name": "認証済み", "position": 2, "managed": False, "permissions": 0, "is_default": False}],
+    )
+    item = _status(snapshot, "verify")
+    assert item.status is setup_catalog.FeatureStatus.MANUAL
+    assert "投稿が見つかりません" in item.reason
+
+
+def test_verify_panel_presence_is_unknown_when_it_cannot_be_checked():
+    """確認できなかった（`None`）場合は削除と決めつけない。"""
+    snapshot = _snapshot(
+        features={
+            "verify": {
+                "configured": True,
+                "enabled": True,
+                "posted": True,
+                "posted_channel_id": LOG_CHANNEL,
+                "posted_present": None,
+                "verified_role_id": 8,
+            }
+        },
+        roles=[{"id": 8, "name": "認証済み", "position": 2, "managed": False, "permissions": 0, "is_default": False}],
+    )
+    assert _status(snapshot, "verify").status is setup_catalog.FeatureStatus.COMPLETE
+
+
+def test_ticket_panels_in_a_deleted_channel_are_a_manual_action():
+    snapshot = _snapshot(features={"tickets": {"panels": 1, "panel_channel_ids": [99]}})
+    item = _status(snapshot, "tickets")
+    assert item.status is setup_catalog.FeatureStatus.MANUAL
+    assert "/ticket panel" in item.reason
+
+
+def test_ticket_panel_with_a_live_channel_is_complete():
+    snapshot = _snapshot(features={"tickets": {"panels": 1, "panel_channel_ids": [LOG_CHANNEL]}})
+    assert _status(snapshot, "tickets").status is setup_catalog.FeatureStatus.COMPLETE
+
+
+def test_announce_without_a_usable_channel_is_a_manual_action():
+    snapshot = _snapshot(features={"announce": {"total": 1, "enabled": 1, "enabled_channel_ids": [99]}})
+    item = _status(snapshot, "announce")
+    assert item.status is setup_catalog.FeatureStatus.MANUAL
+    assert "/announce edit" in item.reason
+
+
+def test_announce_with_one_usable_channel_stays_complete_with_a_reason():
+    snapshot = _snapshot(features={"announce": {"total": 2, "enabled": 2, "enabled_channel_ids": [99, LOG_CHANNEL]}})
+    item = _status(snapshot, "announce")
+    assert item.status is setup_catalog.FeatureStatus.COMPLETE
+    assert "1 件の投稿先が使えない" in item.reason
+
+
+def test_starboard_with_no_usable_source_is_a_manual_action():
+    """許可した転載元が削除・非公開なら、許可行が残っていても完了にしない。"""
+    snapshot = _snapshot(
+        features={
+            "starboard": {
+                "configured": True,
+                "enabled": True,
+                "board_channel_id": 13,
+                "allowed_channels": 1,
+                "allowed_channel_ids": [99],
+            }
+        },
+        channels=[
+            {"id": LOG_CHANNEL, "name": "mod-log", "type": "text", "private": True, "bot_can_send": True},
+            {"id": 13, "name": "starboard", "type": "text", "private": False, "bot_can_send": True},
+        ],
+    )
+    item = _status(snapshot, "starboard")
+    assert item.status is setup_catalog.FeatureStatus.MANUAL
+    assert "転載元" in item.reason
+
+
+def test_starboard_private_source_is_not_usable():
+    snapshot = _snapshot(
+        features={
+            "starboard": {
+                "configured": True,
+                "enabled": True,
+                "board_channel_id": 13,
+                "allowed_channels": 1,
+                "allowed_channel_ids": [LOG_CHANNEL],
+            }
+        },
+        channels=[
+            {"id": LOG_CHANNEL, "name": "mod-log", "type": "text", "private": True, "bot_can_send": True},
+            {"id": 13, "name": "starboard", "type": "text", "private": False, "bot_can_send": True},
+        ],
+    )
+    assert _status(snapshot, "starboard").status is setup_catalog.FeatureStatus.MANUAL
+
+
+def test_sticky_with_every_entry_paused_is_a_manual_action():
+    snapshot = _snapshot(
+        features={"sticky": {"configured": True, "enabled": True, "count": 1, "active": 0, "paused": 1}}
+    )
+    item = _status(snapshot, "sticky")
+    assert item.status is setup_catalog.FeatureStatus.MANUAL
+    assert "/sticky resume" in item.reason
+
+
+def test_sticky_with_an_active_entry_is_complete():
+    snapshot = _snapshot(
+        features={"sticky": {"configured": True, "enabled": True, "count": 2, "active": 1, "paused": 1}}
+    )
+    assert _status(snapshot, "sticky").status is setup_catalog.FeatureStatus.COMPLETE
+
+
+def test_welcome_reports_both_missing_channel_and_missing_role():
+    """権限不足で戻る前に、設定側の理由をすべて集める。"""
+    snapshot = _snapshot(
+        bot_permissions=ALL_BITS & ~BITS["manage_roles"],
+        features={
+            "welcome": {
+                "configured": True,
+                "enabled": True,
+                "channel_id": 11,
+                "auto_role_ids": [77],
+            }
+        },
+        channels=[{"id": 11, "name": "welcome", "type": "text", "private": False, "bot_can_send": True}],
+    )
+    item = _status(snapshot, "welcome")
+    assert item.status is setup_catalog.FeatureStatus.MANUAL
+    assert "自動付与ロールのうち 1 件" in item.reason
+    assert "ロールの管理" in item.reason
+
+
+def test_unreadable_settings_are_not_shown_as_unset():
+    snapshot = _snapshot(settings_unknown=True)
+    checklist = setup_catalog.build_checklist(snapshot)
+    by_key = {item.key: item for item in checklist.items}
+    assert by_key["antispam"].status is setup_catalog.FeatureStatus.MANUAL
+    assert "ギルド設定を読めませんでした" in by_key["antispam"].detail
+    assert any("ギルド設定" in problem for problem in checklist.read_problems)
+
+
+def test_unreadable_blocked_reasons_are_reported():
+    checklist = setup_catalog.build_checklist(_snapshot(blocked_unknown=True, assets_unknown=True))
+    text = "／".join(checklist.read_problems)
+    assert "保存できなかった理由" in text
+    assert "作成したロール・チャンネル" in text
+
+
+def test_non_decimal_string_ids_are_not_read_as_numbers():
+    assert setup_catalog._int("1_2") is None
+    assert setup_catalog._int("12") == 12

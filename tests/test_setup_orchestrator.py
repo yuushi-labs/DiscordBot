@@ -434,3 +434,209 @@ def test_dashboard_embed_shows_the_checklist_summary():
     embed = dashboard_embed(GuildSettings(guild_id=GUILD), checklist_summary="必須 3/3 完了・✅ 完了 3")
     summary = next(field for field in embed.fields if field.name == "📋 機能チェックリスト")
     assert "必須 3/3 完了" in summary.value
+
+
+# --------------------------------------------------------------------------- #
+# レビュー指摘（CodeRabbit 28 件）の回帰
+# --------------------------------------------------------------------------- #
+async def test_merge_blocked_replaces_only_the_items_it_touched(db: Database):
+    """本番の `merge_blocked()` で、扱った項目の理由だけが消え、他の理由は残る。"""
+    await setup_state.set_blocked(
+        db,
+        GUILD,
+        {"log_channel_id": "公開チャンネルは使えません。", "quarantine_role_id": "ロールがありません。"},
+    )
+
+    # ログチャンネルだけを成功としてマージする（理由なし）。
+    merged = await setup_state.merge_blocked(db, GUILD, attempted=["log_channel_id"], reasons={})
+
+    assert "log_channel_id" not in merged
+    assert merged["quarantine_role_id"] == "ロールがありません。"
+    assert await setup_state.list_blocked(db, GUILD) == {"quarantine_role_id": "ロールがありません。"}
+
+
+async def test_merge_blocked_keeps_reasons_for_untouched_items(db: Database):
+    await setup_state.set_blocked(db, GUILD, {"quarantine_role_id": "ロールがありません。"})
+
+    merged = await setup_state.merge_blocked(
+        db, GUILD, attempted=["log_channel_id"], reasons={"log_channel_id": "公開です。"}
+    )
+
+    assert merged == {"log_channel_id": "公開です。", "quarantine_role_id": "ロールがありません。"}
+
+
+async def test_partial_apply_keeps_the_earlier_group_when_a_later_read_fails(bot, db: Database, monkeypatch):
+    """後続グループの読み直しが例外になっても、先に確定した保存結果を返す。"""
+    await guild_settings.update_settings(db, GUILD, preset="standard")
+    guild = _guild(_role(5, name="隔離", position=5))
+    guild.get_channel = lambda channel_id: SimpleNamespace(id=channel_id, mention=f"<#{channel_id}>")
+    monkeypatch.setattr(setup_cog, "private_log_channel_problem", lambda *args, **kwargs: None)
+
+    real_get_settings = setup_cog.get_settings
+    calls = {"count": 0}
+
+    async def flaky_get_settings(*args, **kwargs):
+        calls["count"] += 1
+        # 1 回目はベースライン、2 回目はロール群。3 回目（ログ CH のまとまり）で失敗させる。
+        if calls["count"] >= 3:
+            raise RuntimeError("db down")
+        return await real_get_settings(*args, **kwargs)
+
+    monkeypatch.setattr(setup_cog, "get_settings", flaky_get_settings)
+
+    applied, skipped = await setup_cog._save_draft_partially(
+        bot, guild, {"quarantine_role_id": 5, "log_channel_id": 10}, actor=_member()
+    )
+
+    assert applied == ["quarantine_role_id"]
+    assert "log_channel_id" in skipped
+    assert "読み直せなかった" in skipped["log_channel_id"]
+    assert (await guild_settings.get_settings(db, GUILD)).quarantine_role_id == 5
+
+
+def test_dry_run_release_checks_the_setting_that_will_be_saved():
+    """画面の下書きではなく、ロール群を適用した後の設定で解除を検証する。"""
+    from cogs.setup import _item_problems
+
+    # 保存済みの隔離ロールは 6（削除済み）。下書きには古い 5（実在）が残っている。
+    current = GuildSettings(guild_id=GUILD, dry_run=True, quarantine_role_id=6)
+    guild = _guild(_role(5, name="古い隔離", position=5))
+
+    problems = _item_problems(
+        guild, {"dry_run": False, "quarantine_role_id": 5}, _member(administrator=True), current, keys=["dry_run"]
+    )
+
+    assert "dry_run" in problems
+    assert "隔離ロール" in problems["dry_run"]
+
+
+def test_dry_run_release_allows_the_unchanged_live_role():
+    from cogs.setup import _item_problems
+
+    current = GuildSettings(guild_id=GUILD, dry_run=True, quarantine_role_id=5)
+    guild = _guild(_role(5, name="隔離", position=5))
+    # 下書きには削除済みの別ロールが残っていても、保存されるのは設定済みの 5。
+    problems = _item_problems(
+        guild, {"dry_run": False, "quarantine_role_id": 6}, _member(administrator=True), current, keys=["dry_run"]
+    )
+
+    assert problems == {}
+
+
+async def test_record_asset_returns_the_stored_row(db: Database):
+    """再記録では、DB に残っている作成時刻・作成者を返す（戻り値と一覧を一致させる）。"""
+    first = await setup_state.record_asset(
+        db, GUILD, kind=setup_state.KIND_LOG_CHANNEL, asset_id=123, name="mod-log", created_by=7
+    )
+    second = await setup_state.record_asset(
+        db, GUILD, kind=setup_state.KIND_LOG_CHANNEL, asset_id=123, name="mod-log-2"
+    )
+
+    stored = (await setup_state.list_assets(db, GUILD))[0]
+    assert second == stored
+    assert second.created_at == first.created_at
+    assert second.created_by == 7
+    assert second.name == "mod-log-2"
+
+
+async def test_asset_id_strings_must_be_decimal(db: Database):
+    """`int("1_2")` を `12` として記録しない。"""
+    with pytest.raises(ValueError):
+        await setup_state.record_asset(db, GUILD, kind=setup_state.KIND_LOG_CHANNEL, asset_id="1_2")
+    assert await setup_state.list_assets(db, GUILD) == []
+    stored = await setup_state.record_asset(db, GUILD, kind=setup_state.KIND_LOG_CHANNEL, asset_id="12")
+    assert stored.asset_id == 12
+
+
+async def test_session_draft_can_be_replaced(bot, db: Database):
+    from services import setup_sessions
+
+    await setup_sessions.create(db, message_id=42, guild_id=GUILD, step="preset", draft={"preset": "standard"})
+    session = await setup_sessions.replace_draft(db, 42, step="dashboard", draft={"quarantine_role_id": 5})
+    assert session is not None
+    assert session.draft == {"quarantine_role_id": 5}
+    assert (await setup_sessions.get(db, 42)).step == "dashboard"
+
+
+def test_checklist_view_has_a_dashboard_button():
+    """SPEC の `setup:checklist:dashboard` を実装にも用意する。"""
+    custom_ids = {
+        child.custom_id for child in setup_cog.ChecklistView(bot=None).children if getattr(child, "custom_id", None)
+    }
+    assert "setup:checklist:dashboard" in custom_ids
+
+
+def test_feature_line_reserves_space_for_the_reason_and_hint():
+    """長い詳細（ロール名など）でも、できなかった理由と始め方が残る。"""
+    spec = setup_catalog.CATALOG[0]
+    item = setup_catalog.FeatureItem(
+        spec=spec,
+        status=setup_catalog.FeatureStatus.MANUAL,
+        detail="・".join(["長いロール名" * 8] * 5),
+        reason="隔離ロールが見つかりません。",
+    )
+    line = setup_cog._feature_line(item)
+    assert len(line) <= setup_cog.FEATURE_LINE_LIMIT
+    assert "隔離ロールが見つかりません。" in line
+    assert "始め方:" in line
+
+
+async def test_finish_setup_keeps_only_the_failed_items_with_fresh_bases(bot, db: Database):
+    """一部だけ保存できなかったときは、下書きを置き換えて失敗した項目だけを残す。"""
+    from services import setup_sessions
+
+    await guild_settings.update_settings(db, GUILD, preset="standard", dry_run=True)
+    guild = _guild()  # 999 は存在しないロール
+    guild.name = "テスト"
+    guild.member_count = 3
+    interaction = SimpleNamespace(
+        guild=guild,
+        user=_member(),
+        response=SimpleNamespace(defer=AsyncMock()),
+        followup=SimpleNamespace(send=AsyncMock()),
+        edit_original_response=AsyncMock(),
+    )
+    await setup_sessions.create(
+        db,
+        message_id=42,
+        guild_id=GUILD,
+        step="dashboard",
+        draft={
+            "preset": "strict",
+            "quarantine_role_id": 999,
+            # 画面を開いた時点の古い基準（別の管理者が strict を保存した後でも残る）。
+            "_settings_base": {
+                "preset": "standard",
+                "dry_run": True,
+                "log_channel_id": None,
+                "admin_role_ids": [],
+                "exempt_role_ids": [],
+                "quarantine_role_id": None,
+            },
+        },
+    )
+
+    await setup_cog._finish_setup(interaction, bot, await setup_sessions.get(db, 42))
+
+    kept = await setup_sessions.get(db, 42)
+    assert kept is not None
+    # 保存できた項目は下書きに残さない（次の保存で古い値を書き戻さない）。
+    assert "preset" not in kept.draft
+    assert kept.draft["quarantine_role_id"] == 999
+    # 基準は保存後の値で置き直す（タッチしていない項目を「変更」と読み違えない）。
+    assert kept.draft["_settings_base"]["preset"] == "strict"
+    assert (await guild_settings.get_settings(db, GUILD)).preset == "strict"
+
+
+def test_stale_failure_reason_is_dropped_when_the_value_is_already_saved():
+    """あとから成功した別の保存を、古い失敗理由で「要手動対応」に戻さない。"""
+    saved = GuildSettings(guild_id=GUILD, ai_moderation_enabled=True, log_channel_id=None)
+    skipped = {
+        "ai_moderation_enabled": "AI モデルーションの設定変更は管理者だけが行えます。",
+        "log_channel_id": "公開チャンネルは使えません。",
+    }
+
+    remaining = setup_cog._reasons_still_valid({"ai_moderation_enabled": True, "log_channel_id": 10}, saved, skipped)
+
+    # AI は別の管理者が ON にできている（理由は古い）。ログ CH はまだ入っていない。
+    assert remaining == {"log_channel_id": "公開チャンネルは使えません。"}

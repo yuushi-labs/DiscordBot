@@ -420,6 +420,8 @@ async def update_settings(
     audit: dict[str, Any] | None = None,
     dry_run_disable_authorized: bool = False,
     dry_run_disable_role_validated: bool = False,
+    dry_run_disable_validated_roles: tuple[int | None, list[int] | tuple[int, ...], list[int] | tuple[int, ...]]
+    | None = None,
     ai_fields_authorized: set[str] | None = None,
     log_channel_checked_against: int | None = None,
     **fields: Any,
@@ -434,6 +436,9 @@ async def update_settings(
     認可判定と保存の間に他の更新が挟まっても抜けないよう、**保存トランザクション内の
     最新状態**で判定する。`dry_run_disable_role_validated` は、呼び出し側が隔離ロールを
     Bot のライブ状態で検証済みであることを表す（スナップショットの再検証を省く）。
+    `dry_run_disable_validated_roles` を渡した場合は、**検証した隔離ロールと管理者/除外
+    ロールの構成**（`(quarantine_role_id, admin_role_ids, exempt_role_ids)`）を保存対象と
+    比較し、同じときだけ再検証を省く（検証後に構成が変わっていたら解除しない）。
     """
     if ai_fields_authorized is not None:
         # 呼び出し側が「書き込み時点で管理者の承認を得た」AI 項目だけを保存する。
@@ -496,7 +501,18 @@ async def update_settings(
                     "隔離ロールを設定したままお試し監視（ドライラン）を OFF にするには"
                     "管理者（Administrator）権限が必要です。"
                 )
-            if not dry_run_disable_role_validated:
+            # 検証済みの構成（隔離ロール・管理者/除外ロール）が保存対象と一致するときだけ、
+            # 呼び出し側の検証を信じる。構成が変わっていたら保存トランザクション内で再検証し、
+            # 適さなければ解除を見送る（例外は呼び出し側が「できなかった項目」として残す）。
+            validated = dry_run_disable_role_validated
+            if dry_run_disable_validated_roles is not None:
+                checked_quarantine, checked_admin, checked_exempt = dry_run_disable_validated_roles
+                validated = (
+                    checked_quarantine == quarantine_id
+                    and set(checked_admin) == set(admin_ids)
+                    and set(checked_exempt) == set(exempt_ids)
+                )
+            if not validated:
                 role_validation.validate_dry_run_release(
                     bot_bridge.find_guild(guild_id),
                     quarantine_id,

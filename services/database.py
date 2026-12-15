@@ -902,7 +902,9 @@ ALTER TABLE announcements ADD COLUMN last_sent_slot TEXT;
 # v27: `/setup` 司令塔（作成したロール・チャンネルの ID 記録と、部分適用で残った理由）。
 # `setup_assets` は名前ではなく ID で「`/setup` が作ったもの」を持ち、プリフライトで
 # 残っているかを確認する。`setup_blocked` は保存できなかった項目と理由をギルド単位で残し、
-# チェックリストに「要手動対応」として出す（保存のたびにすべて置き換える）。
+# チェックリストに「要手動対応」として出す。更新は 2 通りで、`merge_blocked()` は**今回の保存で
+# 扱った項目だけ**を置き換え（触っていない項目の理由は残し、保存できた項目の理由は消す）、
+# `set_blocked()` だけがすべて置き換える。
 SCHEMA_V27 = """
 CREATE TABLE IF NOT EXISTS setup_assets (
     guild_id   INTEGER NOT NULL,

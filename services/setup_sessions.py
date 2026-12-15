@@ -88,6 +88,34 @@ async def update(
     return SetupSession(message_id, session.guild_id, new_step, new_draft, updated_at)
 
 
+async def replace_draft(
+    db: Database,
+    message_id: int,
+    *,
+    step: str | None = None,
+    draft: dict[str, Any] | None = None,
+) -> SetupSession | None:
+    """下書きを **置き換える**（`update()` のマージと違い、古い項目を残さない）。
+
+    一部だけ保存できなかったときに「失敗した項目だけ」を残す用途と、「最初からやり直す」で
+    古い基準（`_settings_base` / `_ai_base`）を引き継がない用途に使う。
+    """
+    if draft is not None and not isinstance(draft, dict):
+        raise ValueError("下書きはオブジェクトで指定してください。")
+    async with db.transaction() as conn:
+        session = await get(db, message_id)
+        if session is None:
+            return None
+        new_step = step if step is not None else session.step
+        new_draft = dict(draft) if draft is not None else {}
+        updated_at = _now()
+        await conn.execute(
+            "UPDATE setup_sessions SET step = ?, draft = ?, updated_at = ? WHERE message_id = ?",
+            (new_step, json.dumps(new_draft, ensure_ascii=False), updated_at, message_id),
+        )
+    return SetupSession(message_id, session.guild_id, new_step, new_draft, updated_at)
+
+
 async def delete(db: Database, message_id: int) -> None:
     async with db.transaction() as conn:
         await conn.execute("DELETE FROM setup_sessions WHERE message_id = ?", (message_id,))

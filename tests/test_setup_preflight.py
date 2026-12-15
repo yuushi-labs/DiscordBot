@@ -281,3 +281,96 @@ def test_snapshot_is_normalized_from_strings():
     )
     assert _check(result, "log_channel").status == setup_preflight.OK
     assert result.missing_permissions == frozenset()
+
+
+# --------------------------------------------------------------------------- #
+# レビュー指摘（CodeRabbit 28 件）の回帰
+# --------------------------------------------------------------------------- #
+def test_unconfirmed_post_permission_is_not_reported_as_ok():
+    """`bot_can_send` が確認できていない（`None`）なら「投稿できます」と言わない。"""
+    result = setup_preflight.run(
+        _snapshot(
+            channels=[{"id": LOG_CHANNEL, "name": "mod-log", "type": "text", "private": True, "bot_can_send": None}]
+        )
+    )
+    assert _check(result, "log_channel").status == setup_preflight.FAIL
+    assert "確認できませんでした" in result.channel_problems[LOG_CHANNEL]
+
+
+def test_permissions_iterator_gives_the_same_result_in_body_and_return_value():
+    """公開シグネチャはイテレータも受け付ける（2 回の走査で同じ結果にする）。"""
+    result = setup_preflight.run(
+        _snapshot(bot_permissions=ALL_BITS & ~BITS["manage_roles"]),
+        permissions=iter(("manage_roles",)),
+    )
+    assert "manage_roles" in result.missing_permissions
+    assert "ロールの管理" in _check(result, "permissions").detail
+
+
+def test_role_without_a_known_position_is_a_failure():
+    """位置が分からないロールを、階層比較を飛ばして「操作できます」と判定しない。"""
+    result = setup_preflight.run(
+        _snapshot(
+            settings={"exists": True, "preset": "standard", "quarantine_role_id": 5},
+            roles=[{"id": 5, "name": "隔離", "managed": False, "permissions": 0, "is_default": False}],
+        )
+    )
+    assert _check(result, "role_hierarchy").status == setup_preflight.FAIL
+    assert "位置を確認できない" in result.role_problems[5]
+
+
+def test_default_role_is_not_reported_as_assignable():
+    """`@everyone` は実際の操作で拒否されるため、診断でも成功にしない。"""
+    result = setup_preflight.run(
+        _snapshot(
+            settings={"exists": True, "preset": "standard", "quarantine_role_id": 1},
+            roles=[
+                {
+                    "id": 1,
+                    "name": "@everyone",
+                    "position": 0,
+                    "managed": False,
+                    "permissions": 0,
+                    "is_default": True,
+                }
+            ],
+        )
+    )
+    assert _check(result, "role_hierarchy").status == setup_preflight.FAIL
+    assert "既定ロール" in result.role_problems[1]
+
+
+def test_unreadable_asset_records_are_not_reported_as_missing():
+    """記録を読めなかったときに「記録はありません」と読み替えない。"""
+    result = setup_preflight.run(_snapshot(assets=[], assets_unknown=True))
+    check = _check(result, "assets")
+    assert check.status == setup_preflight.WARN
+    assert "読めませんでした" in check.detail
+
+
+def test_replaced_only_assets_do_not_claim_they_remain():
+    """記録はあるが、いまの設定がそれを指していない場合は「残っています」と言わない。"""
+    result = setup_preflight.run(
+        _snapshot(
+            settings={"exists": True, "preset": "standard", "log_channel_id": LOG_CHANNEL},
+            assets=[{"kind": "log_channel", "asset_id": 777, "name": "mod-log"}],
+        )
+    )
+    check = _check(result, "assets")
+    assert check.status == setup_preflight.OK
+    assert "残っています" not in check.detail
+
+
+def test_non_decimal_string_ids_are_rejected():
+    """`int("1_2")` を `12` と読み違えない。"""
+    assert setup_preflight._int("1_2") is None
+    snapshot = _snapshot(settings={"exists": True, "preset": "standard", "log_channel_id": "1_0"})
+    result = setup_preflight.run(snapshot)
+    # 文字列 `"1_0"` は ID ではないので「未設定」として扱う（チャンネル 10 と取り違えない）。
+    assert result.channel_problems == {}
+    assert _check(result, "log_channel").status == setup_preflight.OK
+
+
+def test_string_ids_of_digits_are_still_accepted():
+    assert setup_preflight._int("12") == 12
+    assert setup_preflight._int(12) == 12

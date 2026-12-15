@@ -125,6 +125,8 @@ class Checklist:
 
     items: tuple[FeatureItem, ...]
     preflight: setup_preflight.PreflightResult
+    # 読み取れなかったもの（「未設定」「記録なし」と混同しないために画面へ出す）。
+    read_problems: tuple[str, ...] = ()
 
     def counts(self) -> dict[FeatureStatus, int]:
         counts = dict.fromkeys(FeatureStatus, 0)
@@ -347,8 +349,17 @@ DRAFT_ITEM_FEATURES: dict[str, str] = {
 # スナップショットの組み立て（Bot 側で設定を読み終えたあとに呼ぶ）
 # --------------------------------------------------------------------------- #
 def _int(value: Any) -> int | None:
+    """ID・数値を安全に整数にする（文字列は十進数字だけ）。
+
+    `int("1_2")` は `12` を返すため、桁区切りや符号を含む文字列を ID として解釈しない。
+    """
     if value is None or isinstance(value, bool):
         return None
+    if isinstance(value, str):
+        text = value.strip()
+        if not text.isdecimal():
+            return None
+        value = text
     try:
         return int(value)
     except (TypeError, ValueError):
@@ -377,22 +388,29 @@ def build_snapshot(
     bot_top_role_position: int | None = None,
     assets: Iterable[Mapping[str, Any]] = (),
     blocked: Mapping[str, str] | None = None,
+    settings_unknown: bool = False,
+    assets_unknown: bool = False,
+    blocked_unknown: bool = False,
 ) -> dict[str, Any]:
     """カタログ・プリフライトへ渡すスナップショットを作る（形を 1 か所に固定する）。
 
     `features` は機能ごとの設定を、評価に要る項目だけに絞った辞書で渡す
     （例: `{"logging": {"enabled": True, "log_channel_id": 11, "configured": True}}`）。
+    `*_unknown` は「読み取れなかった」印で、空の設定・記録なしと区別する。
     """
     return {
         "guild_id": guild_id,
         "settings": dict(settings) if settings is not None else None,
+        "settings_unknown": bool(settings_unknown),
         "features": {key: dict(value) for key, value in (features or {}).items()},
         "roles": [dict(role) for role in roles],
         "channels": [dict(channel) for channel in channels],
         "bot_permissions": int(bot_permissions or 0),
         "bot_top_role_position": _int(bot_top_role_position),
         "assets": [dict(asset) for asset in assets],
+        "assets_unknown": bool(assets_unknown),
         "blocked": dict(blocked or {}),
+        "blocked_unknown": bool(blocked_unknown),
     }
 
 
@@ -449,6 +467,21 @@ def _missing_channel(snapshot: Mapping[str, Any], channel_id: int | None) -> boo
     if not channels:
         return False
     return channel_id is not None and channel_id not in channels
+
+
+def _channel_usable(snapshot: Mapping[str, Any], channel_id: int | None, *, public: bool = False) -> bool:
+    """その ID のチャンネルが実在し、Bot が投稿できる見通しがあるか。
+
+    `public=True` のときは `@everyone` が見られる（非公開でない）ことも要求する
+    （スターボードの転載元など、公開が前提の用途）。確認できない値は安全側（使えない）に倒す。
+    """
+    channel = _channel_row(snapshot, channel_id)
+    if channel is None:
+        return False
+    if channel.get("bot_can_send") is False:
+        return False
+    # `public=True` は `@everyone` が見られること（`private` が明示的に False）を要求する。
+    return not (public and channel.get("private") is not False)
 
 
 def _missing_roles(snapshot: Mapping[str, Any], role_ids: Iterable[int]) -> list[int]:
@@ -578,7 +611,15 @@ def _eval_ai_moderation(snapshot: Mapping[str, Any]) -> FeatureState:
     if settings.get("ai_moderation_enabled"):
         mode = "ドライラン（判定ログのみ）" if settings.get("ai_dry_run", True) else "本番（アウト帯で削除＋処置）"
         thresholds = f"グレー {settings.get('ai_gray_threshold', 40)} / アウト {settings.get('ai_out_threshold', 70)}"
-        return FeatureState(FeatureStatus.COMPLETE, f"ON（{mode}・{thresholds}）")
+        detail = f"ON（{mode}・{thresholds}）"
+        if _feature(snapshot, "ai").get("available") is False:
+            # ON でも実行環境に AI の鍵が無ければ判定は動かない（設定だけでは完了にしない）。
+            return FeatureState(
+                FeatureStatus.MANUAL,
+                detail,
+                "AI の API キーが設定されていないため、判定は動きません（サーバーの `.env` に鍵を設定してください）。",
+            )
+        return FeatureState(FeatureStatus.COMPLETE, detail)
     return FeatureState(
         FeatureStatus.UNSET,
         "未設定です（既定 OFF）。",
@@ -603,6 +644,11 @@ def _eval_bot_guard(snapshot: Mapping[str, Any]) -> FeatureState:
 
 
 def _eval_welcome(snapshot: Mapping[str, Any]) -> FeatureState:
+    """ウェルカムの状態。通知先と自動付与ロールの**両方**を確かめて理由を集める。
+
+    権限不足などで戻る前に、設定側で見つからないもの（通知先・自動付与ロール）を
+    すべて理由に含める（一つずつ直しては再診断を繰り返さない）。
+    """
     config = _feature(snapshot, "welcome")
     channel = _int(config.get("channel_id"))
     auto_roles = _int_list(config.get("auto_role_ids"))
@@ -610,19 +656,23 @@ def _eval_welcome(snapshot: Mapping[str, Any]) -> FeatureState:
         detail = f"ON・通知先: {_channel_label(snapshot, channel)}"
         if auto_roles:
             detail += f"・自動付与: {_role_labels(snapshot, auto_roles)}"
+        problems: list[str] = []
         if channel is None:
-            return FeatureState(
-                FeatureStatus.MANUAL,
-                detail,
-                "通知先が未設定のため、メッセージは送られません。ダッシュボードの「ウェルカム設定」で選んでください。",
+            problems.append(
+                "通知先が未設定のため、メッセージは送られません。ダッシュボードの「ウェルカム設定」で選んでください。"
             )
-        if _missing_channel(snapshot, channel):
-            return FeatureState(
-                FeatureStatus.MANUAL,
-                detail,
-                "通知先のチャンネルが見つかりません（削除された可能性があります）。"
-                "ダッシュボードの「ウェルカム設定」で選び直してください。",
+        elif _missing_channel(snapshot, channel):
+            problems.append(
+                "通知先のチャンネルが見つかりません（削除された可能性があります）。ダッシュボードの「ウェルカム設定」で選び直してください。"
             )
+        missing_roles = _missing_roles(snapshot, auto_roles)
+        if missing_roles:
+            problems.append(
+                f"自動付与ロールのうち {len(missing_roles)} 件（{_role_labels(snapshot, missing_roles)}）が"
+                "見つかりません（削除された可能性があります）。「ウェルカム設定」で選び直してください。"
+            )
+        if problems:
+            return FeatureState(FeatureStatus.MANUAL, detail, "／".join(problems))
         return FeatureState(FeatureStatus.COMPLETE, detail)
     if config.get("configured"):
         return FeatureState(FeatureStatus.OFF, "設定は保存されていますが OFF です。")
@@ -648,6 +698,22 @@ def _eval_verify(snapshot: Mapping[str, Any]) -> FeatureState:
                 FeatureStatus.MANUAL,
                 detail,
                 "認証パネルが未投稿です。`/verify publish` で投稿してください。",
+            )
+        # 投稿済みでも、実際の投稿先・メッセージが消えていればメンバーは押せない。
+        # 投稿先が分からない（スナップショットに無い）ときは削除と決めつけない。
+        posted_channel = _int(config.get("posted_channel_id"))
+        if posted_channel is not None and _missing_channel(snapshot, posted_channel):
+            return FeatureState(
+                FeatureStatus.MANUAL,
+                detail,
+                "認証パネルを投稿したチャンネルが見つかりません（削除された可能性があります）。"
+                "`/verify publish` で投稿し直してください。",
+            )
+        if config.get("posted_present") is False:
+            return FeatureState(
+                FeatureStatus.MANUAL,
+                detail,
+                "認証パネルの投稿が見つかりません（削除された可能性があります）。`/verify publish` で投稿し直してください。",
             )
         return FeatureState(FeatureStatus.COMPLETE, detail)
     if config.get("configured"):
@@ -680,7 +746,17 @@ def _eval_tickets(snapshot: Mapping[str, Any]) -> FeatureState:
     config = _feature(snapshot, "tickets")
     panels = _int(config.get("panels")) or 0
     if panels:
-        return FeatureState(FeatureStatus.COMPLETE, f"パネル {panels} 件を設置済み")
+        detail = f"パネル {panels} 件を設置済み"
+        channel_ids = _int_list(config.get("panel_channel_ids"))
+        # 投稿先が分かれば、実際にメンバーが押せるパネルが残っているかまで確かめる。
+        if channel_ids and not any(_channel_usable(snapshot, channel_id) for channel_id in channel_ids):
+            return FeatureState(
+                FeatureStatus.MANUAL,
+                detail,
+                "パネルを設置したチャンネルが見つかりません（削除された可能性があります）。"
+                "`/ticket panel` で設置し直してください。",
+            )
+        return FeatureState(FeatureStatus.COMPLETE, detail)
     return FeatureState(
         FeatureStatus.UNSET,
         "パネルが未設置です。",
@@ -733,7 +809,26 @@ def _eval_announce(snapshot: Mapping[str, Any]) -> FeatureState:
     total = _int(config.get("total")) or 0
     enabled = _int(config.get("enabled")) or 0
     if total and enabled:
-        return FeatureState(FeatureStatus.COMPLETE, f"ON {enabled} 件（登録 {total} 件）")
+        detail = f"ON {enabled} 件（登録 {total} 件）"
+        # 有効な登録の投稿先が実際に使えるかまで見る（削除・権限喪失なら送信は見送られる）。
+        channel_ids = _int_list(config.get("enabled_channel_ids"))
+        if channel_ids:
+            usable = [channel_id for channel_id in channel_ids if _channel_usable(snapshot, channel_id)]
+            if not usable:
+                return FeatureState(
+                    FeatureStatus.MANUAL,
+                    detail,
+                    "有効なアナウンスの投稿先がすべて使えません（削除されたか、Bot が投稿できません）。"
+                    "`/announce edit` で投稿先を選び直してください。",
+                )
+            if len(usable) < len(channel_ids):
+                return FeatureState(
+                    FeatureStatus.COMPLETE,
+                    detail,
+                    f"{len(channel_ids) - len(usable)} 件の投稿先が使えないため、そのアナウンスは投稿されません。"
+                    "`/announce edit` で投稿先を選び直してください。",
+                )
+        return FeatureState(FeatureStatus.COMPLETE, detail)
     if total:
         return FeatureState(
             FeatureStatus.OFF,
@@ -765,6 +860,24 @@ def _eval_starboard(snapshot: Mapping[str, Any]) -> FeatureState:
                 "転載元が 1 つも許可されていないため、リアクションを集めても転載されません。"
                 "`/starboard allow` で対象チャンネルを許可してください。",
             )
+        # 許可行が残っていても、転載元が削除・非公開になっていれば転載できない。
+        channel_ids = _int_list(config.get("allowed_channel_ids"))
+        if channel_ids:
+            usable = [channel_id for channel_id in channel_ids if _channel_usable(snapshot, channel_id, public=True)]
+            if not usable:
+                return FeatureState(
+                    FeatureStatus.MANUAL,
+                    detail,
+                    "許可した転載元がすべて使えません（削除されたか、公開チャンネルではなくなりました）。"
+                    "`/starboard allow` で対象を選び直してください。",
+                )
+            if len(usable) < len(channel_ids):
+                return FeatureState(
+                    FeatureStatus.COMPLETE,
+                    detail,
+                    f"許可した転載元のうち {len(channel_ids) - len(usable)} 件が使えないため、そこからの転載は行われません。"
+                    "`/starboard disallow` で外すか、`/starboard allow` で選び直してください。",
+                )
         return FeatureState(FeatureStatus.COMPLETE, detail)
     if config.get("enabled"):
         return FeatureState(
@@ -784,6 +897,8 @@ def _eval_starboard(snapshot: Mapping[str, Any]) -> FeatureState:
 def _eval_sticky(snapshot: Mapping[str, Any]) -> FeatureState:
     config = _feature(snapshot, "sticky")
     count = _int(config.get("count")) or 0
+    active = _int(config.get("active"))
+    paused = _int(config.get("paused"))
     detail = f"登録 {count} 件"
     if not config.get("enabled"):
         if config.get("configured") or count:
@@ -797,6 +912,13 @@ def _eval_sticky(snapshot: Mapping[str, Any]) -> FeatureState:
             "`/sticky set` で登録し、`/sticky toggle on` で有効にします。",
         )
     if count:
+        if active == 0 and paused:
+            # 登録はあるが全部一時停止中（実行側は停止中の項目を処理しない）。
+            return FeatureState(
+                FeatureStatus.MANUAL,
+                f"ON・{detail}（すべて一時停止中）",
+                "登録した固定メッセージがすべて一時停止中です。`/sticky resume` で再開してください。",
+            )
         return FeatureState(FeatureStatus.COMPLETE, f"ON・{detail}")
     return FeatureState(
         FeatureStatus.MANUAL,
@@ -990,6 +1112,12 @@ SNAPSHOT_FEATURE_KEYS: dict[str, str] = {
     "backup": "backup",
 }
 
+# ギルド設定（`snapshot["settings"]`）だけを見て状態を決める機能。設定を読めなかった
+# ときは「未設定」ではなく「要手動対応（読めませんでした）」として出す。
+_SETTINGS_FEATURE_KEYS: frozenset[str] = frozenset(
+    {"antispam", "log_channel", "mod_roles", "quarantine", "ai_moderation", "bot_guard"}
+)
+
 
 def _unreadable(snapshot: Mapping[str, Any], key: str) -> bool:
     """その機能の設定を読めなかったか（`_safe_call` が失敗した印）。"""
@@ -1005,12 +1133,22 @@ def build_checklist(snapshot: Mapping[str, Any]) -> Checklist:
     blocked = _blocked_features(snapshot)
     channel_ids = _feature_channel_ids(snapshot)
     role_ids = _feature_role_ids(snapshot)
+    settings_unknown = bool(snapshot.get("settings_unknown"))
+    # 読めなかったものを「未設定」「記録なし」と混同しない（学習事項: 取得失敗は否定値と区別する）。
+    read_problems: list[str] = []
+    if settings_unknown:
+        read_problems.append("ギルド設定を読めませんでした（未設定とは限りません）。")
+    if snapshot.get("assets_unknown"):
+        read_problems.append("`/setup` が作成したロール・チャンネルの記録を読めませんでした。")
+    if snapshot.get("blocked_unknown"):
+        read_problems.append("前回保存できなかった理由を読めませんでした（表示できていない理由があります）。")
     items: list[FeatureItem] = []
     for spec in CATALOG:
-        if _unreadable(snapshot, spec.key):
+        if _unreadable(snapshot, spec.key) or (settings_unknown and spec.key in _SETTINGS_FEATURE_KEYS):
+            reason = "ギルド設定を読めませんでした。" if settings_unknown else "設定を読み取れませんでした。"
             state = FeatureState(
                 FeatureStatus.MANUAL,
-                "設定を読み取れませんでした。",
+                reason,
                 "一時的な読み取りエラーの可能性があります。「📋 チェックリストを読み直す」で再確認してください。",
             )
             items.append(FeatureItem(spec=spec, status=state.status, detail=state.detail, reason=state.reason))
@@ -1021,4 +1159,8 @@ def build_checklist(snapshot: Mapping[str, Any]) -> Checklist:
         if spec.key in blocked:
             item = _apply_blocked(item, blocked[spec.key])
         items.append(item)
-    return Checklist(items=tuple(items), preflight=preflight)
+    return Checklist(
+        items=tuple(items),
+        preflight=preflight,
+        read_problems=tuple(read_problems),
+    )

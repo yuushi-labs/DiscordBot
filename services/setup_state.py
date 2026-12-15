@@ -7,7 +7,8 @@
    を ID で確認する。同名の既存ロールを再利用した場合は、作ったものではないので記録しない。
 2. **保存できなかった項目と理由を残す**（部分適用の理由残留）。権限不足などで一部だけ保存した
    とき、その理由をここへ残し、`/setup` の機能チェックリストに「要手動対応」として出す。
-   次の保存で理由が解消した項目は消える（`set_blocked()` は毎回すべて置き換える）。
+   次の保存で理由が解消した項目は消える（`merge_blocked()` は**今回扱った項目だけ**を置き換え、
+   触っていない項目の理由は残す。すべて置き換えるのは `set_blocked()`）。
 
 どちらもギルド単位・読み書きは `Database` のトランザクション経由。`discord` を import しない。
 """
@@ -63,8 +64,19 @@ def _clean_kind(kind: str) -> str:
 
 
 def _clean_id(value: object) -> int:
+    """ID を正の整数にする（文字列は十進数字だけを受け付ける）。
+
+    `int("1_2")` は `12` を返すため、桁区切りの下線や符号・空白を含む文字列を
+    そのまま通すと、意図しない ID を記録してしまう。文字列は `isdecimal()` で
+    十進数字だけに限定してから変換する（変換時の例外処理は残す）。
+    """
     if isinstance(value, bool):
         raise ValueError("ID が正しくありません。")
+    if isinstance(value, str):
+        text = value.strip()
+        if not text.isdecimal():
+            raise ValueError("ID が正しくありません。")
+        value = text
     try:
         number = int(value)  # type: ignore[call-overload]
     except (TypeError, ValueError) as error:
@@ -124,7 +136,24 @@ async def record_asset(
                 asset.created_by,
             ),
         )
-    return asset
+        # 実際に保存された行を返す（再記録では作成時刻と作成者は既存の値が残るため、
+        # 組み立てた値ではなく DB の行を返し、直後の `list_assets()` と一致させる）。
+        cursor = await conn.execute(
+            "SELECT * FROM setup_assets WHERE guild_id = ? AND kind = ? AND asset_id = ?",
+            (asset.guild_id, asset.kind, asset.asset_id),
+        )
+        row = await cursor.fetchone()
+        await cursor.close()
+    if row is None:
+        return asset
+    return SetupAsset(
+        guild_id=int(row["guild_id"]),
+        kind=str(row["kind"]),
+        asset_id=int(row["asset_id"]),
+        name=str(row["name"] or ""),
+        created_at=str(row["created_at"] or ""),
+        created_by=int(row["created_by"]) if row["created_by"] is not None else None,
+    )
 
 
 async def list_assets(db: Database, guild_id: int) -> list[SetupAsset]:
