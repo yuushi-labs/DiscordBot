@@ -347,8 +347,8 @@ async def save_settings(
                 guild_id=guild_id,
                 actor=str(audit.get("actor") or "unknown"),
                 action=str(audit.get("action") or "verify.update"),
-                detail=dict(audit.get("detail") or {}),  # type: ignore[arg-type]
-                actor_id=audit.get("actor_id"),  # type: ignore[arg-type]
+                detail=dashboard.audit_detail(audit),
+                actor_id=dashboard.audit_actor_id(audit),
                 dev=bool(audit.get("dev")),
             )
         settings = await _read_settings_with_conn(conn, guild_id)
@@ -386,8 +386,8 @@ async def set_enabled(
                 guild_id=guild_id,
                 actor=str(audit.get("actor") or "unknown"),
                 action=str(audit.get("action") or "verify.toggle"),
-                detail=dict(audit.get("detail") or {}),  # type: ignore[arg-type]
-                actor_id=audit.get("actor_id"),  # type: ignore[arg-type]
+                detail=dashboard.audit_detail(audit),
+                actor_id=dashboard.audit_actor_id(audit),
                 dev=bool(audit.get("dev")),
             )
         settings = await _read_settings_with_conn(conn, guild_id) if changed else None

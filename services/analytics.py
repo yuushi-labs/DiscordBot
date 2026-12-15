@@ -20,25 +20,33 @@ def day_range(days: int, *, now: datetime | None = None) -> list[str]:
     return [(today - timedelta(days=offset)).isoformat() for offset in range(max(1, days) - 1, -1, -1)]
 
 
-async def detection_daily(db: Database, guild_id: int, *, days: int = 30) -> list[dict[str, Any]]:
-    """日別の検知件数と、そのうち誤検知解除された件数。"""
+async def detection_daily(
+    db: Database, guild_id: int, *, days: int = 30, now: datetime | None = None
+) -> list[dict[str, Any]]:
+    """日別の検知件数と、そのうち誤検知解除された件数。
+
+    `now` を渡すと、日付の範囲（SQL の下限と `day_range`）をその日付で揃える。
+    省略したときは今日（UTC）。日付をまたぐ瞬間に SQL と Python で別の日を見ないよう、
+    どちらの境界も同じ基準日から作る。
+    """
+    dates = day_range(days, now=now)
     cursor = await db.conn.execute(
         """
         SELECT substr(created_at, 1, 10) AS day,
                COUNT(*) AS total,
                SUM(CASE WHEN released_at IS NOT NULL THEN 1 ELSE 0 END) AS released
         FROM detections
-        WHERE guild_id = ? AND substr(created_at, 1, 10) >= date('now', ?)
+        WHERE guild_id = ? AND substr(created_at, 1, 10) >= ? AND substr(created_at, 1, 10) <= ?
         GROUP BY day
         ORDER BY day ASC
         """,
-        (int(guild_id), _window(days)),
+        (int(guild_id), dates[0], dates[-1]),
     )
     rows = await cursor.fetchall()
     await cursor.close()
     found = {str(row["day"]): (int(row["total"]), int(row["released"] or 0)) for row in rows}
     series: list[dict[str, Any]] = []
-    for day in day_range(days):
+    for day in dates:
         total, released = found.get(day, (0, 0))
         series.append({"day": day, "total": total, "released": released})
     return series
@@ -106,7 +114,7 @@ async def ticket_summary(db: Database, guild_id: int, *, include_staff: bool = T
             """,
             (int(guild_id),),
         )
-        staff_rows = await cursor.fetchall()
+        staff_rows = list(await cursor.fetchall())
         await cursor.close()
     cursor = await db.conn.execute(
         "SELECT COUNT(*) AS total FROM tickets WHERE guild_id = ? AND status = 'open' AND claimed_by IS NULL",

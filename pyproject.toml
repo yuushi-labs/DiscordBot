@@ -39,21 +39,9 @@ check_untyped_defs = true
 
 [[tool.mypy.overrides]]
 module = [
-    "services.ai_moderation",
-    "services.analytics",
-    "services.backup",
+    # database と role_validation は #45 / #47 が触るため、直るまで除外を残す。
     "services.database",
-    "services.giveaway",
-    "services.guild_settings",
-    "services.polls",
-    "services.reminders",
     "services.role_validation",
-    "services.rolepanel",
-    "services.sessions",
-    "services.tempvoice",
-    "services.tickets",
-    "services.verify",
-    "services.welcome",
 ]
 ignore_errors = true
 

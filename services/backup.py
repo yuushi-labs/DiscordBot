@@ -1534,22 +1534,22 @@ def _channel_changes(
         else:
             changes.append("トピック: 変更")
     if "slowmode_delay" in snapshot and "slowmode_delay" in current:
-        before = _to_int(current.get("slowmode_delay")) or 0
-        after = _to_int(snapshot.get("slowmode_delay")) or 0
-        if before != after:
-            changes.append(f"低速モード: {before} 秒 → {after} 秒")
+        before_slowmode = _to_int(current.get("slowmode_delay")) or 0
+        after_slowmode = _to_int(snapshot.get("slowmode_delay")) or 0
+        if before_slowmode != after_slowmode:
+            changes.append(f"低速モード: {before_slowmode} 秒 → {after_slowmode} 秒")
     if "nsfw" in snapshot and "nsfw" in current and snapshot["nsfw"] != current["nsfw"]:
         changes.append(f"NSFW: {_on_off(current['nsfw'])} → {_on_off(snapshot['nsfw'])}")
     if "bitrate" in snapshot and "bitrate" in current:
-        before = _to_int(current.get("bitrate")) or 0
-        after = _to_int(snapshot.get("bitrate")) or 0
-        if before != after:
-            changes.append(f"ビットレート: {before} → {after} bps")
+        before_bitrate = _to_int(current.get("bitrate")) or 0
+        after_bitrate = _to_int(snapshot.get("bitrate")) or 0
+        if before_bitrate != after_bitrate:
+            changes.append(f"ビットレート: {before_bitrate} → {after_bitrate} bps")
     if "user_limit" in snapshot and "user_limit" in current:
-        before = _to_int(current.get("user_limit")) or 0
-        after = _to_int(snapshot.get("user_limit")) or 0
-        if before != after:
-            changes.append(f"人数上限: {before} → {after}")
+        before_limit = _to_int(current.get("user_limit")) or 0
+        after_limit = _to_int(snapshot.get("user_limit")) or 0
+        if before_limit != after_limit:
+            changes.append(f"人数上限: {before_limit} → {after_limit}")
     changes.extend(overwrite_changes)
     return changes
 

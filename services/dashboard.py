@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any
@@ -23,6 +24,63 @@ class AuditLog:
     created_at: str
     actor_id: str | None = None
     dev: bool = False
+
+
+def _json_safe(value: Any) -> Any:
+    """`json.dumps` できる形にする（できない値は文字列にする）。
+
+    監査ログは設定の保存に同伴するだけなので、直せない値を理由に保存そのものを
+    ロールバックさせない（`record_with_conn` の中の `json.dumps` で `TypeError` にしない）。
+    """
+    if value is None or isinstance(value, str | int | float | bool):
+        return value
+    if isinstance(value, Mapping):
+        return {str(key): _json_safe(item) for key, item in value.items()}
+    if isinstance(value, list | tuple | set | frozenset):
+        return [_json_safe(item) for item in value]
+    return str(value)
+
+
+def audit_detail(audit: Mapping[str, object] | None) -> dict[str, Any]:
+    """呼び出し側が渡す監査ペイロードから `detail` を取り出す（辞書以外は空にする）。
+
+    Web / Cog からは `dict[str, object]` で渡ってくるため、`record_with_conn` の
+    `detail: dict[str, Any]` にそのまま渡すと型が合わない。変換をここに 1 か所だけ置く。
+    """
+    detail = (audit or {}).get("detail")
+    if isinstance(detail, Mapping):
+        return {str(key): _json_safe(value) for key, value in detail.items()}
+    return {}
+
+
+def audit_actor_id(audit: Mapping[str, object] | None) -> str | None:
+    """監査ペイロードから `actor_id` を取り出す（数値なども文字列にする）。
+
+    `bool` は ID ではないので `"True"` のような文字列を作らず `None` にする
+    （`audit_guild_id` が `bool` を ID として扱わないのと揃える）。
+    """
+    value = (audit or {}).get("actor_id")
+    if value is None or isinstance(value, bool):
+        return None
+    return str(value)
+
+
+def audit_guild_id(audit: Mapping[str, object] | None, default: int | None = None) -> int | None:
+    """監査ペイロードから `guild_id` を取り出す（無い・数値でないときは `default`）。"""
+    value = (audit or {}).get("guild_id")
+    if isinstance(value, int) and not isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        # `int()` は `"1_0"` を 10 と読むため、十進数字だけを受け付ける
+        # （`services/verify.clean_role_id` / `guild_settings._coerce_id` と同じ扱い）。
+        text = value.strip()
+        if not text.isdecimal():
+            return default
+        try:
+            return int(text)
+        except ValueError:  # 4300 桁を超える数字など
+            return default
+    return default
 
 
 def _row(row) -> AuditLog:
