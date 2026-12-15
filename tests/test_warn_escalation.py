@@ -159,6 +159,37 @@ async def test_update_changes_only_the_given_fields_and_bumps_the_revision(db: D
     assert changes == {} and same.revision == 2
 
 
+async def test_describe_changes_reads_numeric_values_of_any_shape() -> None:
+    """変更点の表示は、整数・小数・数字の文字列が混ざっても壊れない（型チェックの副産物）。"""
+    rule = warn_escalation.WarnRule(
+        id=1,
+        guild_id=GUILD,
+        threshold=3,
+        window_days=7,
+        action="timeout",
+        duration_seconds=600,
+        reason="",
+        enabled=True,
+        revision=1,
+        fire_count=0,
+        last_fired_at=None,
+        created_at="",
+        updated_at="",
+    )
+    changes: dict[str, dict[str, object]] = {
+        "duration_seconds": {"old": 3600.0, "new": "600"},
+        "window_days": {"old": 0, "new": 7.0},
+        "threshold": {"old": "3", "new": 5},
+    }
+    lines = warn_escalation.describe_changes(rule, changes)
+    assert "タイムアウトの長さ: 1 時間 → 10 分" in lines
+    assert "対象期間: 全期間 → 直近 7.0 日" in lines
+    assert "しきい値: 3 回 → 5 回" in lines
+    # 読めない値は 0 として扱う（`なし`・`全期間`）。
+    broken = warn_escalation.describe_changes(rule, {"duration_seconds": {"old": "abc", "new": None}})
+    assert "タイムアウトの長さ: なし → なし" in broken
+
+
 async def test_update_refuses_a_stale_revision_and_duplicate_threshold(db: Database) -> None:
     first = await warn_escalation.create_rule(db, guild_id=GUILD, threshold=3, action="kick")
     second = await warn_escalation.create_rule(db, guild_id=GUILD, threshold=5, action="ban")

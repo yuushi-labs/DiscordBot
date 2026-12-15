@@ -910,9 +910,25 @@ async def firings_for_user(db: Database, guild_id: int, user_id: int, *, limit: 
 
 
 def _change_int(value: object) -> int:
-    """変更前後の値を、表示用に整数として読む（読めない値は 0）。"""
+    """変更前後の値を、表示用に整数として読む（読めない値・真偽値は 0）。
+
+    DB や Web から来た値は整数だが、`3600.0` のような小数や数字の文字列が混ざっても
+    表示・監査の文面を壊さないようにする（`int("3600.0")` は失敗するので、整数として
+    読めないときは `float` を経由する）。
+    """
+    if isinstance(value, bool):
+        return 0
+    if isinstance(value, int):
+        return value
+    text = str(value).strip()
+    if not text:
+        return 0
     try:
-        return int(str(value).strip() or 0)
+        return int(text)
+    except ValueError:
+        pass
+    try:
+        return int(float(text))
     except (TypeError, ValueError):
         return 0
 
