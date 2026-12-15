@@ -914,7 +914,7 @@ class Admin(commands.Cog):
                 # 選んだあとにドライランへ切り替わった。処置はせず、確保を取り消しておく
                 # （次の警告でやり直せる）。
                 finished = True
-                await self._abandon_escalation(
+                kept = await self._abandon_escalation(
                     guild,
                     member,
                     escalation,
@@ -922,7 +922,8 @@ class Admin(commands.Cog):
                     status="dry_run",
                     reason="確認中にドライランへ切り替わったため、処置を行いませんでした。",
                 )
-                return f"ドライランに切り替わったため、自動処置を見送りました（予定: {rule.label}）"
+                note = "" if kept else "（発動の記録を取り消せませんでした）"
+                return f"ドライランに切り替わったため、自動処置を見送りました（予定: {rule.label}）{note}"
             # 対象を最新の状態で取り直し、設定・ルール・保護も確かめる（警告の確認から処置までの
             # 間にロールが付いた・設定が変わった場合に、古い判定で処置しない）。
             line, target = await self._checked_escalation_target(guild, member, escalation, firing_id, rule)
@@ -1030,9 +1031,10 @@ class Admin(commands.Cog):
             raise
         except Exception:
             logger.exception("警告の自動処置の途中で失敗しました guild=%s user=%s", guild.id, member.id)
+            note = ""
             if not finished:
                 finished = True
-                await self._finish_escalation(
+                saved = await self._finish_escalation(
                     guild,
                     member,
                     escalation,
@@ -1043,7 +1045,8 @@ class Admin(commands.Cog):
                     else "処置を行う前にエラーが発生しました（処置は行っていません）。",
                     reason_text=reason_text,
                 )
-            return "自動処置の実行中にエラーが発生しました（結果は `/history` で確認してください）。"
+                note = "" if saved else "（発動の記録を保存できませんでした）"
+            return f"自動処置の実行中にエラーが発生しました（結果は `/history` で確認してください）。{note}"
         finally:
             if not finished:
                 # 想定外の経路（キャンセル等）でも `claimed` を残さない。
@@ -1108,11 +1111,12 @@ class Admin(commands.Cog):
         *,
         status: str,
         reason: str,
-    ) -> None:
+    ) -> bool:
         """Discord に何も要求せずに中止した確保を取り消す（発動の記録を残さない）。
 
         ドライランへの切替・ルールの OFF/変更だけで中止したときに使う。記録を残さないので
         次の警告で同じ段階をやり直せる（試行枠も消費しない）。理由は詳細監査ログに残す。
+        戻り値は「`claimed` を残さずに済んだか」（取消または代わりの記録ができたか）。
         """
         removed = False
         try:
@@ -1122,10 +1126,11 @@ class Admin(commands.Cog):
         if not removed:
             # 取り消せなかった（DB の失敗など）。`claimed` を残さないよう、失敗として記録する。
             with contextlib.suppress(BaseException):
-                await warn_escalation.finish(
+                removed = await warn_escalation.finish(
                     self.bot.db, firing_id, status=warn_escalation.STATUS_FAILED, reason=reason
                 )
         await self._audit_escalation(guild.id, member, escalation=escalation, status=status, reason=reason)
+        return removed
 
     async def _checked_escalation_target(
         self,
@@ -1139,11 +1144,10 @@ class Admin(commands.Cog):
 
         戻り値は `(中止するときの応答の 1 行, 処置するメンバー)`。中止したときは発動の記録を
         残し（`abandon()` または `skipped` / `failed`）、Discord には何も要求しない。
-        予告 DM の前と処置 API の直前の 2 回呼び、DM を待つ間に付いた除外ロール・
-        ルールの OFF・ドライランを見落とさない。
+        メンバーと保護設定を取り直した**あと**に設定・ルールを確かめるので、呼び出し側が
+        そのまま処置 API を呼んでも、取得・読取の間の変更を見落とさない（予告 DM をする
+        キック・BAN では、DM のあとにもう一度呼ぶ）。
         """
-        if (line := await self._stop_escalation_if_changed(guild, member, escalation, firing_id, rule)) is not None:
-            return line, None
         target, missing, retryable = await self._fresh_escalation_target(guild, member.id)
         if target is None:
             status = warn_escalation.STATUS_FAILED if retryable else warn_escalation.STATUS_SKIPPED
@@ -1169,6 +1173,9 @@ class Admin(commands.Cog):
             if bot_problem:
                 return f"自動処置に失敗しました: {skip_reason}（予定: {rule.label}）{note}", None
             return f"自動処置は見送りました: {skip_reason}（予定: {rule.label}）{note}", None
+        # 最後に設定とルールを確かめる（メンバー・設定を読んだあとの変更を見落とさない）。
+        if (line := await self._stop_escalation_if_changed(guild, member, escalation, firing_id, rule)) is not None:
+            return line, None
         return None, target
 
     async def _stop_escalation_if_changed(
@@ -1187,7 +1194,7 @@ class Admin(commands.Cog):
         stopped, stop_reason = await self._escalation_stop(guild, rule)
         if stopped is None:
             return None
-        await self._abandon_escalation(
+        kept = await self._abandon_escalation(
             guild,
             member,
             escalation,
@@ -1195,9 +1202,11 @@ class Admin(commands.Cog):
             status="dry_run" if stopped == "dry_run" else warn_escalation.STATUS_SKIPPED,
             reason=stop_reason,
         )
+        # 取消（または代わりの記録）に失敗したら、`claimed` が残ったことを応答にも残す。
+        note = "" if kept else "（発動の記録を取り消せませんでした）"
         if stopped == "dry_run":
-            return f"ドライランに切り替わったため、自動処置を見送りました（予定: {rule.label}）"
-        return f"ルールが変更されたため、自動処置を見送りました（予定: {rule.label}）"
+            return f"ドライランに切り替わったため、自動処置を見送りました（予定: {rule.label}）{note}"
+        return f"ルールが変更されたため、自動処置を見送りました（予定: {rule.label}）{note}"
 
     async def _escalation_stop(self, guild: discord.Guild, rule: warn_escalation.WarnRule) -> tuple[str | None, str]:
         """処置 API を呼ぶ直前に、最新の設定とルールを同じ読み取りで確かめる。

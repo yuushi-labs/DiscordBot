@@ -691,6 +691,36 @@ async def test_a_dry_run_switched_on_while_fetching_the_member_stops_the_action(
     member.kick.assert_awaited_once()
 
 
+async def test_a_timeout_rechecks_the_settings_right_before_the_action(bot, db: Database) -> None:
+    """タイムアウト（予告 DM をしない経路）でも、処置 API の直前に設定を確かめ直す。"""
+    cog = bot.get_cog("Admin")
+    await guild_settings.update_settings(db, GUILD, dry_run=False)
+    guild = _guild()
+    member = _member()
+    _attach(guild, member)
+    switched = False
+
+    async def fetch_member(_user_id: int) -> MagicMock:
+        nonlocal switched
+        if not switched:
+            switched = True
+            # メンバーを取得する間に、Web からドライランが ON にされた。
+            await guild_settings.update_settings(db, GUILD, dry_run=True)
+        return member
+
+    guild.fetch_member = AsyncMock(side_effect=fetch_member)
+    actor = _member(member_id=9, position=40, permissions=discord.Permissions(manage_guild=True))
+    await warn_escalation.create_rule(
+        db, guild_id=GUILD, threshold=1, action="timeout", duration_seconds=600, enabled=True
+    )
+
+    ctx = _ctx(bot, guild, actor)
+    await cog.warn.callback(cog, ctx, member, "荒らし")
+    member.timeout.assert_not_awaited()
+    assert "ドライランに切り替わった" in ctx.send.await_args.kwargs["embed"].description
+    assert await warn_escalation.recent_firings(db, GUILD) == []
+
+
 async def test_a_dry_run_switched_on_while_notifying_the_target_stops_the_action(bot, db: Database) -> None:
     """本人への予告 DM を待つ間にドライランへ切り替えても、処置 API を呼ばない。"""
     cog = bot.get_cog("Admin")
