@@ -851,11 +851,13 @@ async def _finish_setup(interaction: discord.Interaction, bot: DiscordBot, sessi
     base = draft.get("_settings_base")
     if not isinstance(base, Mapping):
         base = None
-    settings_now = await get_settings(bot.db, guild.id)
-    attempted = sorted(_changed_item_keys(draft, settings_now, base=base))
+    attempted: list[str] = []
     applied: list[str] = []
     skipped: dict[str, str] = {}
     try:
+        # 設定の読み直し自体も失敗し得る（defer 済みなので、外に出すと無反応になる）。
+        settings_now = await get_settings(bot.db, guild.id)
+        attempted = sorted(_changed_item_keys(draft, settings_now, base=base))
         applied, skipped = await _save_draft_partially(
             bot, guild, draft, actor=interaction.user, baseline=settings_now, base=base
         )
