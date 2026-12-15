@@ -374,3 +374,30 @@ def test_non_decimal_string_ids_are_rejected():
 def test_string_ids_of_digits_are_still_accepted():
     assert setup_preflight._int("12") == 12
     assert setup_preflight._int(12) == 12
+
+
+def test_quarantine_role_of_the_current_settings_is_checked_for_existence():
+    """いまの設定が参照する隔離ロールは、作成物の記録として実在を確認する。"""
+    assets = [{"kind": "quarantine_role", "asset_id": 5, "name": "隔離"}]
+    alive = setup_preflight.run(
+        _snapshot(
+            settings={"exists": True, "preset": "standard", "quarantine_role_id": 5},
+            roles=[{"id": 5, "name": "隔離", "position": 3, "managed": False, "permissions": 0, "is_default": False}],
+            assets=assets,
+        )
+    )
+    assert _check(alive, "assets").status == setup_preflight.OK
+
+    deleted = setup_preflight.run(
+        _snapshot(
+            settings={"exists": True, "preset": "standard", "quarantine_role_id": 5},
+            roles=[
+                {"id": 2, "name": "管理者", "position": 20, "managed": False, "permissions": 0, "is_default": False}
+            ],
+            assets=assets,
+        )
+    )
+    check = _check(deleted, "assets")
+    assert check.status == setup_preflight.WARN
+    assert "削除されています" in check.detail
+    assert deleted.role_problems[5]
