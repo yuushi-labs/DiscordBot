@@ -1263,3 +1263,25 @@ async def test_an_action_before_the_call_fails_retryably_without_alarming(bot, d
     await cog.warn.callback(cog, _ctx(bot, guild, actor), member, "荒らし")
     firings = await warn_escalation.recent_firings(db, GUILD)
     assert [firing.status for firing in firings] == ["failed"], "権限不足は処置が飛んでいないのでやり直せる"
+
+
+async def test_a_save_failure_is_reported_in_the_reply(bot, db: Database, monkeypatch) -> None:
+    """発動の結果を保存できなくても、警告の成功表示は保ったまま応答に追記する。"""
+    cog = bot.get_cog("Admin")
+    await guild_settings.update_settings(db, GUILD, dry_run=False)
+    guild = _guild(me_permissions=discord.Permissions.none())
+    member = _member()
+    _attach(guild, member)
+    actor = _member(member_id=9, position=40, permissions=discord.Permissions(manage_guild=True))
+    await warn_escalation.create_rule(db, guild_id=GUILD, threshold=1, action="kick", enabled=True)
+
+    async def boom(*_args: object, **_kwargs: object) -> bool:
+        raise RuntimeError("DB が壊れた")
+
+    monkeypatch.setattr(warn_escalation, "finish", boom)
+    ctx = _ctx(bot, guild, actor)
+    await cog.warn.callback(cog, ctx, member, "荒らし")
+    description = ctx.send.await_args.kwargs["embed"].description
+    assert ctx.send.await_args.kwargs["embed"].title == "警告を記録しました", "警告の記録そのものは壊さない"
+    assert "自動処置に失敗しました" in description
+    assert "発動の記録を保存できませんでした" in description, "保存できなかったことを応答に残す"

@@ -929,10 +929,14 @@ class Admin(commands.Cog):
             if target is None:
                 status = warn_escalation.STATUS_FAILED if retryable else warn_escalation.STATUS_SKIPPED
                 finished = True
-                await self._finish_escalation(guild, member, escalation, firing_id, status=status, reason=missing)
+                saved = await self._finish_escalation(
+                    guild, member, escalation, firing_id, status=status, reason=missing
+                )
+                # 保存できなかったことを応答に残す（`claimed` のまま残るので、運用側が気付ける）。
+                note = "" if saved else "（発動の記録を保存できませんでした）"
                 if retryable:
-                    return f"自動処置を見送りました: {missing}（次の警告でやり直します）"
-                return f"自動処置は見送りました: {missing}（予定: {rule.label}）"
+                    return f"自動処置を見送りました: {missing}（次の警告でやり直します）{note}"
+                return f"自動処置は見送りました: {missing}（予定: {rule.label}）{note}"
             problem = escalation_target_problem(guild, target, settings)
             bot_problem = None if problem else escalation_bot_permission_problem(guild, rule.action)
             if problem or bot_problem:
@@ -941,10 +945,13 @@ class Admin(commands.Cog):
                 status = warn_escalation.STATUS_FAILED if bot_problem else warn_escalation.STATUS_SKIPPED
                 skip_reason = problem or bot_problem or ""
                 finished = True
-                await self._finish_escalation(guild, member, escalation, firing_id, status=status, reason=skip_reason)
+                saved = await self._finish_escalation(
+                    guild, member, escalation, firing_id, status=status, reason=skip_reason
+                )
+                note = "" if saved else "（発動の記録を保存できませんでした）"
                 if bot_problem:
-                    return f"自動処置に失敗しました: {skip_reason}（予定: {rule.label}）"
-                return f"自動処置は見送りました: {skip_reason}（予定: {rule.label}）"
+                    return f"自動処置に失敗しました: {skip_reason}（予定: {rule.label}）{note}"
+                return f"自動処置は見送りました: {skip_reason}（予定: {rule.label}）{note}"
             # キック・BAN はサーバーから外れると DM を送れなくなるため、処置の**前**に知らせる。
             # タイムアウトは（すでに長いタイムアウト中なら処置しないので）成功したあとに知らせる。
             pre_notice = rule.action in (moderation.ACTION_KICK, moderation.ACTION_BAN)
@@ -967,7 +974,7 @@ class Admin(commands.Cog):
             if action_status is not None:
                 status = action_status
                 finished = True
-                await self._finish_escalation(
+                saved = await self._finish_escalation(
                     guild,
                     member,
                     escalation,
@@ -976,14 +983,15 @@ class Admin(commands.Cog):
                     reason=failure,
                     reason_text=reason_text,
                 )
+                note = "" if saved else "（発動の記録を保存できませんでした）"
                 if status == warn_escalation.STATUS_UNCERTAIN:
                     return (
                         f"自動処置の結果が不明です: {failure}"
-                        f"（予定: {rule.label}。Discord で実際に行われたか確認してください）"
+                        f"（予定: {rule.label}。Discord で実際に行われたか確認してください）{note}"
                     )
                 if status == warn_escalation.STATUS_SKIPPED:
-                    return f"自動処置は見送りました: {failure}（予定: {rule.label}）"
-                return f"自動処置に失敗しました: {failure}（予定: {rule.label}）"
+                    return f"自動処置は見送りました: {failure}（予定: {rule.label}）{note}"
+                return f"自動処置に失敗しました: {failure}（予定: {rule.label}）{note}"
             status = warn_escalation.STATUS_APPLIED
             if not pre_notice:
                 # タイムアウトは処置できたあとに本人へ知らせる（より長いタイムアウト中で処置を
