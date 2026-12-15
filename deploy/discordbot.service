@@ -22,9 +22,10 @@ Type=simple
 User=discordbot
 Group=discordbot
 WorkingDirectory=/opt/discordbot
-# `.env` を読む（`KEY=VALUE` 形式。先頭の `-` はファイルが無くても起動を止めない、の意味）。
-# 既存の環境変数より .env が優先される（コマンドラインからの上書きを避けるため）。
-EnvironmentFile=-/opt/discordbot/.env
+# `.env` は EnvironmentFile で読まず、アプリ自身（config/settings.py の load_dotenv()）に読ませる。
+# EnvironmentFile は行末コメント（`DB_PATH=... # メモ`）を値の一部として扱うため、
+# `python main.py` で手動起動したときと DB_PATH などが食い違う。WorkingDirectory が
+# リポジトリのルートなので、どちらの起動方法でも同じ .env を同じ規則で読む。
 # ログをバッファさせない（journald・ファイルのどちらでも末尾がすぐ見える）。
 Environment=PYTHONUNBUFFERED=1
 # ログの時刻と、`/announce` などの日時表示を日本時間にそろえる。

@@ -15,12 +15,17 @@
 #   sudo install -o discordbot -g discordbot -m 600 /dev/null /etc/discordbot/healthcheck.env
 #
 # 注意:
-#   - Web のセッションは 12 時間で切れる。Cookie を使う確認は手元での診断向け。
+#   - Web のセッションは 12 時間で切れる。Cookie を使う確認は手元での診断向けで、
+#     既定の env ファイル（/etc/discordbot/healthcheck.env）には Cookie を置かない
+#     （置くと cron も読み、12 時間後に正常な Bot でも NG になり続ける）。
+#     診断用は --env-file /etc/discordbot/healthcheck-cookie.env を明示する。
 #   - 常時監視は「systemd の状態」と「/login の 200」で足りる（このサンプルは Cookie 無し）。
 
 SHELL=/bin/bash
 PATH=/usr/local/bin:/usr/bin:/bin
 MAILTO=""
 
-# 10 分おき。異常なら標準エラーに理由が出て、cron がログへ残す（MAILTO を設定すればメール）。
-*/10 * * * * discordbot /opt/discordbot/deploy/healthcheck.sh --quiet >> /var/log/discordbot/healthcheck.log
+# 10 分おき。既定は標準出力も標準エラーも healthcheck.log へ（失敗理由がログに残る）。
+*/10 * * * * discordbot /opt/discordbot/deploy/healthcheck.sh --quiet >> /var/log/discordbot/healthcheck.log 2>&1
+# メールで気づきたい場合（MAILTO に宛先を書いたうえで `2>&1` を外す）:
+# */10 * * * * discordbot /opt/discordbot/deploy/healthcheck.sh --quiet >> /var/log/discordbot/healthcheck.log

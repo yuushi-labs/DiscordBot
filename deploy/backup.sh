@@ -39,6 +39,15 @@ read_env_key() {
     [ -n "${line}" ] || return 0
     value=${line#*=}
     value=$(printf '%s' "${value}" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')
+    # 引用符の外にある「空白 + #」以降はコメント（python-dotenv と同じ）。
+    # 全体が引用符で囲まれているときは、引用符の中の # を値として残す。
+    case "${value}" in
+        \"*\" | \'*\') ;;
+        *)
+            value=${value%%[[:space:]]#*}
+            value=$(printf '%s' "${value}" | sed -e 's/[[:space:]]*$//')
+            ;;
+    esac
     value=${value#\"}; value=${value%\"}
     value=${value#\'}; value=${value%\'}
     printf '%s' "${value}"
@@ -204,15 +213,28 @@ for path in backup_dir.iterdir():
     entries.append((match.group(1), int(match.group(2) or 0), path))
 entries.sort(key=lambda item: (item[0], item[1]), reverse=True)
 removed = 0
+errors = []
 for _stamp, _seq, path in entries[keep:]:
     try:
         path.unlink()
-    except OSError:
-        continue
-    removed += 1
+    except FileNotFoundError:
+        # 同時に走った別の実行が先に消した分は、整理できたものとして扱う。
+        removed += 1
+    except OSError as error:
+        # 権限や読み取り専用などで消せない。控えは作れているので消さずに残し、呼び出し元へ失敗を返す。
+        errors.append(f"{path.name}: {error.strerror or error}")
+    else:
+        removed += 1
 print(removed)
+if errors:
+    print("古い世代を削除できませんでした: " + "; ".join(errors), file=sys.stderr)
+    raise SystemExit(1)
 PY
-) || fail "古い世代の削除に失敗しました（${BACKUP_DIR}）"
+) || {
+    printf '[%s] バックアップは作成しましたが、古い世代を削除できませんでした（保存先の権限と空き容量を確認してください）: %s\n' \
+        "$(date '+%Y-%m-%d %H:%M:%S')" "${BACKUP_DIR}" >&2
+    exit 1
+}
 
 printf '[%s] バックアップ完了: %s (%s バイト, 古い %s 件を削除)\n' \
     "$(date '+%Y-%m-%d %H:%M:%S')" "${dest}" "${size}" "${removed}"

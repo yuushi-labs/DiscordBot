@@ -24,7 +24,8 @@
 #     名前と値をそのままコピーする）。Web のセッションは 12 時間で切れるので、
 #     Cookie を使う確認は「いま手元で見たいとき」向け。cron の常時監視は 1) と 2) で足りる。
 #   - Cookie は秘密。`/etc/cron.d` のような誰でも読める場所に書かず、0600 の env ファイルか
-#     実行ユーザーの crontab に入れる（README「死活監視」）。
+#     実行ユーザーの crontab に入れる（README「死活監視」）。cron が読む既定の env ファイルには
+#     置かず、診断用は `--env-file /etc/discordbot/healthcheck-cookie.env` のように分ける。
 #   - `ready` は discord.py のキャッシュ準備完了の印で、切断直後〜再接続中も true のままの
 #     ことがある。最終的な判断は systemd の状態とログ（`journalctl -u discordbot`）も見る。
 #
@@ -71,6 +72,15 @@ read_env_key() {
     [ -n "${line}" ] || return 0
     value=${line#*=}
     value=$(printf '%s' "${value}" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')
+    # 引用符の外にある「空白 + #」以降はコメント（python-dotenv と同じ）。
+    # 全体が引用符で囲まれているときは、引用符の中の # を値として残す。
+    case "${value}" in
+        \"*\" | \'*\') ;;
+        *)
+            value=${value%%[[:space:]]#*}
+            value=$(printf '%s' "${value}" | sed -e 's/[[:space:]]*$//')
+            ;;
+    esac
     value=${value#\"}; value=${value%\"}
     value=${value#\'}; value=${value%\'}
     printf '%s' "${value}"
@@ -82,15 +92,22 @@ LOG_FILE=${HEALTHCHECK_LOG_FILE:-/var/log/discordbot/discordbot.log}
 # Web の確認はしない（接続拒否で毎回 NG にしない）。
 WEB_ENABLED=${WEB_ENABLED:-$(read_env_key WEB_ENABLED)}
 WEB_ENABLED=${WEB_ENABLED:-true}
-case "$(printf '%s' "${WEB_ENABLED}" | tr '[:upper:]' '[:lower:]')" in
+# `_env_bool()` と同じく、前後の空白を除いてから小文字にする（`" true "` も有効）。
+WEB_ENABLED=$(printf '%s' "${WEB_ENABLED}" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' | tr '[:upper:]' '[:lower:]')
+case "${WEB_ENABLED}" in
     1 | true | yes | on) WEB_ENABLED=1 ;;
     "") WEB_ENABLED=1 ;;
     *) WEB_ENABLED=0 ;;
 esac
 WEB_HOST=${WEB_HOST:-$(read_env_key WEB_HOST)}
+WEB_HOST=$(printf '%s' "${WEB_HOST}" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')
 WEB_HOST=${WEB_HOST:-127.0.0.1}
 WEB_PORT=${WEB_PORT:-$(read_env_key WEB_PORT)}
-WEB_PORT=${WEB_PORT:-8080}
+WEB_PORT=$(printf '%s' "${WEB_PORT}" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')
+# `config/settings.py` と同じく、数字でない値は 8080 に読み替える（`int(port) if port.isdigit() else 8080`）。
+case "${WEB_PORT}" in
+    "" | *[!0-9]*) WEB_PORT=8080 ;;
+esac
 TIMEOUT=${HEALTHCHECK_TIMEOUT:-5}
 COOKIE=${HEALTHCHECK_COOKIE:-}
 ALLOW_REMOTE=${HEALTHCHECK_ALLOW_REMOTE:-0}

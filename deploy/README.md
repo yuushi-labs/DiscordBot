@@ -7,7 +7,7 @@ Moriq（DiscordBot）を Raspberry Pi で常時稼働させるための起動・
 | ファイル | 内容 |
 | --- | --- |
 | [`discordbot.service`](discordbot.service) | systemd のサービスユニット例（`.env` 読み込み・`Restart=on-failure`・セキュリティ強化） |
-| [`logrotate-discordbot`](logrotate-discordbot) | `/var/log/discordbot/discordbot.log` の週次ローテーション例 |
+| [`logrotate-discordbot`](logrotate-discordbot) | `/var/log/discordbot/*.log`（本体・cron のログ）の週次ローテーション例 |
 | [`backup.sh`](backup.sh) | `VACUUM INTO` による SQLite の一貫バックアップ（Bot を止めない・`quick_check` 付き・世代管理・0600） |
 | [`backup-cron.example`](backup-cron.example) | 上のバックアップを毎日 1 回動かす cron 例 |
 | [`healthcheck.sh`](healthcheck.sh) | systemd の状態・Web の応答・（任意で）`/api/status` の `ready` を見る死活監視 |
@@ -69,6 +69,11 @@ sudo -u discordbot bash -lc 'cd /opt/discordbot && .venv/bin/python main.py'
 ## 2. systemd へ登録する
 
 ```bash
+# ログの置き場所を先に作る（`StandardOutput=append:` は起動時にファイルを開くため、
+# 初回起動の前にディレクトリとファイルを実行ユーザー所有で用意しておく）
+sudo install -d -o discordbot -g discordbot -m 750 /var/log/discordbot
+sudo install -o discordbot -g discordbot -m 640 /dev/null /var/log/discordbot/discordbot.log
+
 # root 所有のユニットとして置く（コピー元がサービスアカウントから書き換えられていないか、先に確認する）
 sudo install -o root -g root -m 644 /opt/discordbot/deploy/discordbot.service /etc/systemd/system/discordbot.service
 sudo systemctl daemon-reload
@@ -89,6 +94,10 @@ tail -f /var/log/discordbot/discordbot.log
   `systemctl status` に `start-limit-hit` が出ていたら、原因を直してから
   `sudo systemctl reset-failed discordbot && sudo systemctl start discordbot`。
 - 設定を変えたときは `sudo systemctl daemon-reload` を忘れずに。
+- `.env` はユニットの `EnvironmentFile` ではなく、アプリ自身（`config/settings.py` の `load_dotenv()`）が
+  読みます。`EnvironmentFile` は行末コメントを値に含めてしまい、手動起動（`python main.py`）と
+  `DB_PATH` などが食い違うためです。`WorkingDirectory=/opt/discordbot` があるので、
+  どちらの起動方法でも同じ `.env` を同じ規則で読みます。
 - 止めるときは `sudo systemctl stop discordbot`（`Restart=on-failure` なので、
   正常終了した停止は再起動されません）。
 
@@ -177,7 +186,7 @@ BACKUP=/opt/discordbot/data/backups/discordbot-20261215-041700.db
 LIVE=/opt/discordbot/data/discordbot.db
 
 sudo test -f "${BACKUP}"                       # 控えがあるか
-python3 - "${BACKUP}" <<'PY'                   # 控えが壊れていないか（ok 以外ならここで停止）
+sudo -u discordbot python3 - "${BACKUP}" <<'PY'  # 控えが壊れていないか（0600 なので同じユーザーで。ok 以外なら停止）
 import pathlib, sqlite3, sys
 con = sqlite3.connect(pathlib.Path(sys.argv[1]).resolve().as_uri() + "?mode=ro", uri=True)
 try:
@@ -188,8 +197,11 @@ sys.exit(0 if ok and ok[0] == "ok" else 1)
 PY
 
 sudo systemctl stop discordbot
-# いまの DB を退避（戻せるようにする。WAL も一緒に退避する）
-sudo -u discordbot mv "${LIVE}" "${LIVE}.before-restore"
+# いまの DB を退避（戻せるようにする。WAL も一緒に退避する）。
+# DB ごと消えている場合は退避するものが無いので、そのときだけ飛ばす。
+if sudo test -e "${LIVE}"; then
+    sudo -u discordbot mv "${LIVE}" "${LIVE}.before-restore"
+fi
 sudo -u discordbot sh -c "test -f '${LIVE}-wal' && mv '${LIVE}-wal' '${LIVE}.before-restore-wal' || true"
 sudo -u discordbot sh -c "test -f '${LIVE}-shm' && mv '${LIVE}-shm' '${LIVE}.before-restore-shm' || true"
 
@@ -233,14 +245,24 @@ sudo -u discordbot /opt/discordbot/deploy/healthcheck.sh --quiet   # 正常時�
 ```
 
 **Cookie は秘密なので、`/etc/cron.d` に直接書かないでください**（そのファイルは誰でも読めます）。
-スクリプトは `--env-file`（既定 `/etc/discordbot/healthcheck.env`）を読むので、そこに 0600 で置きます。
+スクリプトは `--env-file`（既定 `/etc/discordbot/healthcheck.env`）を読みます。ただし
+**cron が読む既定の env ファイルには Cookie を置かず**、診断用は別ファイルに分けます
+（cron が Cookie を読むと、12 時間後に正常な Bot でも 401 で NG になり続けるため）。
 
 ```bash
 sudo install -d -o root -g root -m 755 /etc/discordbot
-sudo install -o discordbot -g discordbot -m 600 /dev/null /etc/discordbot/healthcheck.env
-sudo -u discordbot nano /etc/discordbot/healthcheck.env   # HEALTHCHECK_COOKIE="pickle_dashboard=s2.…"
 
-# 10 分おきに（cron）。cron.d 側には秘密を書かない
+# 1) cron が読む設定（秘密なし。UNIT / WEB_HOST / WEB_PORT などを変えたいときだけ）
+sudo install -o discordbot -g discordbot -m 600 /dev/null /etc/discordbot/healthcheck.env
+
+# 2) 手元の診断用（Cookie 入り。cron からは参照しない）
+sudo install -o discordbot -g discordbot -m 600 /dev/null /etc/discordbot/healthcheck-cookie.env
+sudo -u discordbot nano /etc/discordbot/healthcheck-cookie.env   # HEALTHCHECK_COOKIE="pickle_dashboard=s2.…"
+
+# 診断（Cookie あり）は明示的に 2) を渡す
+sudo -u discordbot /opt/discordbot/deploy/healthcheck.sh --env-file /etc/discordbot/healthcheck-cookie.env
+
+# 10 分おきに（cron）。cron.d 側にも env ファイルにも秘密を置かない
 sudo install -o root -g root -m 644 /opt/discordbot/deploy/healthcheck-cron.example /etc/cron.d/discordbot-healthcheck
 ```
 
@@ -248,7 +270,7 @@ sudo install -o root -g root -m 644 /opt/discordbot/deploy/healthcheck-cron.exam
   401 になり「セッションが切れています」と出るので、Cookie の入れ替えが必要です。
   そのため、Cookie 付きの確認は「いま手元で Bot の接続まで見たいとき」向けとし、
   cron の常時監視は 1) と 2)（systemd と `/login`）で回すのがおすすめです
-  （`healthcheck-cron.example` は Cookie 無しの設定で配っています）。
+  （`healthcheck-cron.example` は Cookie 無し・既定の env ファイルだけを読む設定で配っています）。
 - `ready` は discord.py のキャッシュ準備完了の印で、**切断直後〜再接続中も `true` のまま**の
   ことがあります。最終的な判断は `systemctl status` とログ（`/var/log/discordbot/discordbot.log`
   と `journalctl -u discordbot`）も見てください。アプリの標準出力・標準エラーはファイルへ
@@ -262,12 +284,13 @@ sudo install -o root -g root -m 644 /opt/discordbot/deploy/healthcheck-cron.exam
 
 ### 失敗に気づくには（cron のメール）
 
-`backup.sh` / `healthcheck.sh` は、失敗したときだけ stderr に 1 行出します。cron の例は
-**標準出力をログへ、標準エラーを cron に残す**ようにしてあり、`MAILTO` を設定すると
-失敗時だけメールが届きます（`MAILTO=""` のままならメールは送られません）。Raspberry Pi に
-メールの仕組み（MTA）が無い場合は、次のどれかで気づけるようにしてください。
+`backup.sh` / `healthcheck.sh` は、失敗したときだけ stderr に理由を 1 行出します。cron の例の
+既定は **標準出力も標準エラーもログファイルへ**（`backup.log` / `healthcheck.log`、logrotate の
+対象）です。メールで受け取りたいときは `MAILTO` に宛先を書いたうえで、cron 行の `2>&1` を外すと
+標準エラーだけが cron に残り、失敗時だけメールが届きます（`MAILTO=""` のままでは送られません）。
+Raspberry Pi にメールの仕組み（MTA）が無い場合は、次のどれかで気づけるようにしてください。
 
-- `/var/log/discordbot/backup.log`・`healthcheck.log` をたまに見る。
+- `/var/log/discordbot/backup.log`・`healthcheck.log` をたまに見る（既定の運用）。
 - 外部の外形監視サービスで `/login` を監視する。
 - `systemd` の `OnFailure=` で別ユニット（通知スクリプト）を起動する。
 
