@@ -8,6 +8,8 @@
 
 from __future__ import annotations
 
+import pytest
+
 from services import dashboard, rolepanel, verify, welcome
 
 
@@ -36,6 +38,9 @@ def test_audit_actor_id_stringifies_numbers_and_keeps_none():
     assert dashboard.audit_actor_id({"actor_id": None}) is None
     assert dashboard.audit_actor_id({}) is None
     assert dashboard.audit_actor_id(None) is None
+    # bool は ID ではない（`"True"` を保存しない）。`audit_guild_id` と揃える。
+    assert dashboard.audit_actor_id({"actor_id": True}) is None
+    assert dashboard.audit_actor_id({"actor_id": False}) is None
 
 
 def test_audit_guild_id_uses_payload_then_default():
@@ -88,6 +93,19 @@ async def test_rolepanel_delete_without_any_guild_id_falls_back_to_zero(db):
     assert await rolepanel.delete_panel(db, 301, audit={"actor": "web"}) is True
     logs = await dashboard.list_logs(db)
     assert [log.guild_id for log in logs] == [0]
+
+
+@pytest.mark.parametrize("payload_guild_id", [0, "", None, False])
+async def test_rolepanel_delete_with_a_placeholder_guild_id_still_logs_to_the_operation_guild(db, payload_guild_id):
+    """ペイロードの `guild_id` が 0・空でも、ギルド指定つきの削除は対象ギルドの監査に残す。
+
+    （`int(audit.get("guild_id") or guild_id or 0)` の `or` の意味を保つ）
+    """
+    await rolepanel.create_panel(db, message_id=302, guild_id=9, channel_id=2, title="色", role_ids=[10])
+    deleted = await rolepanel.delete_panel(db, 302, guild_id=9, audit={"guild_id": payload_guild_id, "actor": "web"})
+    assert deleted is True
+    assert [log.guild_id for log in await dashboard.list_logs(db, 9)] == [9]
+    assert await dashboard.list_logs(db, 0) == []
 
 
 async def test_verify_save_settings_records_audit_actor_id(db):

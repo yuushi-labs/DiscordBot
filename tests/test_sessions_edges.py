@@ -17,11 +17,16 @@ from services import sessions
 
 
 def _encrypted_with_plaintext(plain: bytes, *, secret: str, salt: str) -> str:
-    """任意のバイト列を、正しい鍵とタグで `ENCRYPTED_PREFIX` 形式に包む（復号の境界用）。"""
+    """`plain` に復号される暗号文を、正しい鍵とタグで組み立てる（復号の境界用）。
+
+    復号は「暗号文 XOR 鍵ストリーム」なので、復号結果を狙ったバイト列にするには
+    先に鍵ストリームと XOR した値を暗号文として入れる（そのまま入れると別のバイト列になる）。
+    """
     key = sessions._token_key(secret, salt)  # noqa: SLF001 - 復号の境界を作るため内部関数を使う
     nonce = b"\x00" * 16
-    tag = hmac.new(key, b"tag" + nonce + plain, hashlib.sha256).digest()[:16]
-    return sessions.ENCRYPTED_PREFIX + base64.urlsafe_b64encode(nonce + plain + tag).decode("ascii")
+    cipher = bytes(a ^ b for a, b in zip(plain, sessions._keystream(key, nonce, len(plain)), strict=False))
+    tag = hmac.new(key, b"tag" + nonce + cipher, hashlib.sha256).digest()[:16]
+    return sessions.ENCRYPTED_PREFIX + base64.urlsafe_b64encode(nonce + cipher + tag).decode("ascii")
 
 
 def test_encrypt_and_decrypt_round_trip():
@@ -177,6 +182,29 @@ async def test_resolve_secret_migrates_legacy_app_meta_key_and_removes_the_row(d
     row = await cursor.fetchone()
     await cursor.close()
     assert int(row["total"]) == 0
+
+
+async def test_resolve_secret_adopts_a_key_published_while_the_lock_fails(db, tmp_path, monkeypatch):
+    """ロックを取れなかったときも、別プロセスが公開済みの鍵を読み直して採用する。
+
+    ロック無しで DB の鍵を保存すると、鍵ファイルを使うプロセスと署名鍵が食い違う。
+    """
+    winner = "winner-secret-value-0123456789abcdef"
+    secret_path = tmp_path / sessions.SECRET_FILE_NAME
+
+    def _no_lock(lock_path):
+        # ロック中に別プロセスが鍵を公開した状況を作る。
+        secret_path.write_text(winner, encoding="utf-8")
+        return None
+
+    monkeypatch.setattr(sessions, "_acquire_secret_lock", _no_lock)
+    assert await sessions.resolve_secret(db, "") == winner
+    cursor = await db.conn.execute(
+        "SELECT COUNT(*) AS total FROM app_meta WHERE key = ?", (sessions.META_SESSION_SECRET,)
+    )
+    row = await cursor.fetchone()
+    await cursor.close()
+    assert int(row["total"]) == 0  # DB には鍵を書かない
 
 
 @pytest.mark.parametrize("value", ["", "short", "x" * 31])

@@ -39,9 +39,15 @@ def audit_detail(audit: Mapping[str, object] | None) -> dict[str, Any]:
 
 
 def audit_actor_id(audit: Mapping[str, object] | None) -> str | None:
-    """監査ペイロードから `actor_id` を取り出す（数値なども文字列にする）。"""
+    """監査ペイロードから `actor_id` を取り出す（数値なども文字列にする）。
+
+    `bool` は ID ではないので `"True"` のような文字列を作らず `None` にする
+    （`audit_guild_id` が `bool` を ID として扱わないのと揃える）。
+    """
     value = (audit or {}).get("actor_id")
-    return None if value is None else str(value)
+    if value is None or isinstance(value, bool):
+        return None
+    return str(value)
 
 
 def audit_guild_id(audit: Mapping[str, object] | None, default: int | None = None) -> int | None:

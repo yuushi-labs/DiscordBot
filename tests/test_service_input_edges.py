@@ -228,8 +228,9 @@ def test_verify_panel_payload_uses_defaults_when_unset():
 
 
 def test_verify_challenge_expiry_boundaries():
-    naive = verify.Challenge(guild_id=1, user_id=2, question="1 + 1 = ?", answer="2", expires_at="2026-12-15T12:00:00")
-    assert verify.is_expired(naive) is True  # タイムゾーン無しは判定不能＝期限切れ扱い
+    # 未来日時でもタイムゾーンが無ければ「判定不能」＝期限切れ扱い（UTC と読み替えない）。
+    naive = verify.Challenge(guild_id=1, user_id=2, question="1 + 1 = ?", answer="2", expires_at="2999-01-01T00:00:00")
+    assert verify.is_expired(naive) is True
     assert verify.seconds_left(naive) == 0
     broken = verify.Challenge(guild_id=1, user_id=2, question="q", answer="a", expires_at="壊れた")
     assert verify.is_expired(broken) is True
@@ -373,10 +374,12 @@ def test_tickets_support_role_states_marks_missing_and_broken_roles():
 
 
 def test_tickets_dangerous_permission_message_ignores_non_list_values():
-    text = tickets.describe_support_role("dangerous", {"permissions": "manage_guild"})
-    assert "強い権限" in text
-    text = tickets.describe_support_role("dangerous", {"permissions": ["administrator"]})
-    assert "`administrator`" in text
+    # 文字列を 1 文字ずつ並べない（空の一覧と同じ文面になる）。
+    broken = tickets.describe_support_role("dangerous", {"permissions": "manage_guild"})
+    empty = tickets.describe_support_role("dangerous", {"permissions": []})
+    assert broken == empty
+    assert "manage_guild" not in broken and "`m`" not in broken
+    assert "`administrator`" in tickets.describe_support_role("dangerous", {"permissions": ["administrator"]})
 
 
 def test_tickets_transcript_handles_attachments_and_missing_content():
@@ -390,6 +393,8 @@ def test_tickets_transcript_handles_attachments_and_missing_content():
     )
     assert "https://example.com/a.png" in text
     assert "（本文なし）" in text
+    # 壊れた添付（文字列）は 1 文字ずつ URL として並べない。
+    assert "- 壊" not in text and "壊れた値" not in text
 
 
 def test_tickets_transcript_stops_after_the_message_limit():

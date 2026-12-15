@@ -315,12 +315,11 @@ def _acquire_secret_lock(lock_path: os.PathLike[str]) -> int | None:
         return None
     try:
         if sys.platform == "win32":
-            # Windows。`msvcrt.locking` は 1 バイト以上の領域を要求するため先に 1 バイト書く。
+            # Windows は `msvcrt.locking` で 1 バイトの範囲をロックする（範囲が EOF を超えてもよい）。
+            # 先にバイトを書かないのは、空のロックファイルで他のプロセスのロック範囲と
+            # 取り合わないようにするため（書き込みはロックの取得と無関係）。
             import msvcrt
 
-            end = os.lseek(fd, 0, os.SEEK_END)
-            if end == 0:
-                os.write(fd, b"0")
             os.lseek(fd, 0, os.SEEK_SET)
             msvcrt.locking(fd, msvcrt.LK_LOCK, 1)
         else:
@@ -388,6 +387,13 @@ async def resolve_secret(db: Database, configured: str) -> str:
         # 他プロセスが採用済みの鍵を上書きしない。ロックを取れない場合は DB 保存へ落とす。
         lock_fd = _acquire_secret_lock(path.parent / SECRET_LOCK_FILE_NAME)
         if lock_fd is None:
+            # ロックを取れないとき（Windows で待ち時間を超えた等）は、別プロセスが先に公開した
+            # 鍵を読み直して採用する。ロック無しで DB の鍵を保存すると、鍵ファイルを使う
+            # プロセスと署名鍵が食い違うため。
+            with suppress(OSError):
+                raced = path.read_text(encoding="utf-8").strip()
+                if len(raced) >= 32:
+                    return raced
             raise OSError("セッション鍵ファイルのロックを作成できません")
         try:
             existing = ""

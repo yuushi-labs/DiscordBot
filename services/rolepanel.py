@@ -255,9 +255,11 @@ async def delete_panel(
             )
         deleted = bool(cursor.rowcount)
         if deleted and audit is not None:
+            # ペイロードの `guild_id` が 0・空なら、操作対象のギルド（無ければ 0）で記録する。
+            audit_guild_id = dashboard.audit_guild_id(audit) or guild_id or 0
             await dashboard.record_with_conn(
                 conn,
-                guild_id=dashboard.audit_guild_id(audit, guild_id) or 0,
+                guild_id=int(audit_guild_id),
                 actor=str(audit.get("actor") or "unknown"),
                 action=str(audit.get("action") or "rolepanel.delete"),
                 detail=dashboard.audit_detail(audit),

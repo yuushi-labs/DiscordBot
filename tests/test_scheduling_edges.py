@@ -77,16 +77,27 @@ async def test_finish_and_pick_persists_winners_once(db):
 
 
 async def test_finish_and_pick_respects_a_deadline_change(db):
-    ends_at = (NOW - timedelta(seconds=1)).isoformat()
+    original = (NOW - timedelta(seconds=1)).isoformat()
     async with db.transaction() as conn:
-        await _insert_giveaway(conn, 11, ends_at)
+        await _insert_giveaway(conn, 11, original)
     await giveaway.join(db, 11, 100, now=NOW - timedelta(minutes=5))
+    scanned = await giveaway.due(db, now=NOW)
+    assert [item.message_id for item in scanned] == [11]
 
-    # 取得後に延長された場合は、延長前の期限で締め切らない。
+    # 締切の走査（`due()`）のあとに主催者が延長した状況。走査時の期限（古い方）では締め切らない。
     extended = (NOW + timedelta(minutes=30)).isoformat()
-    assert await giveaway.finish_and_pick(db, 11, expected_ends_at=extended) == (False, [], 1)
+    async with db.transaction() as conn:
+        await conn.execute("UPDATE giveaways SET ends_at = ? WHERE message_id = 11", (extended,))
+
+    assert await giveaway.finish_and_pick(db, 11, expected_ends_at=scanned[0].ends_at) == (False, [], 1)
     stored = await giveaway.get(db, 11)
-    assert stored is not None and stored.ended is False
+    assert stored is not None and stored.ended is False and stored.ends_at == extended
+
+    # 延長後の期限で走査し直したときは、その期限を渡せば締め切れる（走査結果を使い回さない）。
+    rescanned = await giveaway.due(db, now=NOW + timedelta(minutes=31))
+    assert [item.message_id for item in rescanned] == [11]
+    finished, winners, count = await giveaway.finish_and_pick(db, 11, expected_ends_at=rescanned[0].ends_at)
+    assert finished is True and count == 1 and winners == [100]
 
 
 async def test_finish_and_pick_without_entries_closes_without_winners(db):
@@ -199,6 +210,11 @@ def test_poll_expired_handles_missing_and_naive_values():
     assert polls.poll_expired(poll, now=NOW) is False
     poll.ends_at = (NOW - timedelta(seconds=1)).isoformat()
     assert polls.poll_expired(poll, now=NOW) is True
+    # タイムゾーンの無い値は UTC として読む（読めないなら「締切なし」ではなく期限切れ側に倒す）。
+    poll.ends_at = (NOW - timedelta(seconds=1)).replace(tzinfo=None).isoformat()
+    assert polls.poll_expired(poll, now=NOW) is True
+    poll.ends_at = (NOW + timedelta(seconds=1)).replace(tzinfo=None).isoformat()
+    assert polls.poll_expired(poll, now=NOW) is False
 
 
 # --- reminders -----------------------------------------------------------
@@ -230,9 +246,11 @@ async def test_reminder_due_takes_a_lease_so_the_same_row_is_not_claimed_twice(d
 
 
 async def test_reminder_due_pages_past_rows_with_unparsable_deadlines(db):
+    """壊れた期限が候補の枠（1 ページ 200 行）を埋めても、後の期限到来分を拾う。"""
     future = (NOW + timedelta(hours=1)).isoformat()
     async with db.transaction() as conn:
-        for _ in range(200):
+        await _insert_reminder(conn, "壊れた期限")
+        for _ in range(199):
             await _insert_reminder(conn, future)
         reminder_id = await _insert_reminder(conn, (NOW - timedelta(minutes=1)).isoformat())
     assert [item.id for item in await reminders.due(db, now=NOW)] == [reminder_id]
