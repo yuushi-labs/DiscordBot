@@ -44,7 +44,7 @@
   </div>
   <p class="muted">発動 {{ rule.fire_count }} 回{% if rule.last_fired_at %} / 最終 {{ rule.last_fired_at }}{% endif %}</p>
   {% if not rule.allowed %}<p class="alert alert-warn">このルールの処置（{{ rule.action_label }}）を変更するには <b>「{{ rule.permission_label }}」</b>（<code>{{ rule.permission }}</code>）の権限が必要なため、この画面からは変更・ON/OFF・削除できません（自動処置は Bot の権限で実行されます）。</p>{% endif %}
-  <form method="post" action="/guilds/{{ guild.id }}/warn/{{ rule.id }}" class="stack" data-confirm="この内容で警告ルールを保存しますか？" data-dirty-form>
+  <form method="post" action="/guilds/{{ guild.id }}/warn/{{ rule.id }}" class="stack" data-confirm="この内容で警告ルールを保存しますか？" data-dirty-form data-warn-action-form data-warn-verb="保存">
     <input type="hidden" name="csrf" value="{{ csrf }}" />
     <input type="hidden" name="revision" value="{{ rule.revision }}" />
     <div class="form-grid">
@@ -59,11 +59,13 @@
       </label>
       <label class="field">
         <span>処置</span>
-        <select name="action" {% if not rule.allowed %}disabled{% endif %}>
+        <select name="action" data-warn-action {% if not rule.allowed %}disabled{% endif %}>
           {% for action in actions %}
-          <option value="{{ action.value }}" {{ 'selected' if rule.action == action.value }}>{{ action.label }}</option>
+          {% set action_permission = action_permissions[action.value] %}
+          <option value="{{ action.value }}" data-allowed="{{ '1' if action_permission.allowed else '0' }}" {% if not action_permission.allowed %}disabled title="「{{ action_permission.label }}」の権限が必要です"{% endif %} {{ 'selected' if rule.action == action.value }}>{{ action.label }}{% if not action_permission.allowed %}（権限なし）{% endif %}</option>
           {% endfor %}
         </select>
+        {% if some_actions_missing %}<span class="hint">権限がない処置は「（権限なし）」と表示され、選べません。</span>{% endif %}
       </label>
       <label class="field">
         <span>タイムアウトの長さ（タイムアウトのときだけ）</span>
@@ -83,7 +85,7 @@
       </label>
     </div>
     <div class="actions">
-      <button type="submit" {% if not rule.allowed %}disabled{% endif %}>保存する</button>
+      <button type="submit" data-warn-submit {% if not rule.allowed %}disabled{% endif %}>保存する</button>
     </div>
   </form>
   <div class="actions">
@@ -109,7 +111,7 @@
   {% if some_actions_missing %}<p class="muted small">
     処置ごとに必要な Discord 権限が違います。権限がない処置は選べません（追加ボタンも押せません）。
   </p>{% endif %}
-  <form method="post" action="/guilds/{{ guild.id }}/warn" class="stack" data-confirm="この内容で警告ルールを追加しますか？（作成しただけでは発動しません）" data-dirty-form data-warn-add-form>
+  <form method="post" action="/guilds/{{ guild.id }}/warn" class="stack" data-confirm="この内容で警告ルールを追加しますか？（作成しただけでは発動しません）" data-dirty-form data-warn-add-form data-warn-action-form data-warn-verb="追加">
     <input type="hidden" name="csrf" value="{{ csrf }}" />
     <div class="form-grid">
       <label class="field">
@@ -149,7 +151,7 @@
       </label>
     </div>
     <div class="actions">
-      <button type="submit" data-warn-add-button {% if not add_allowed %}disabled title="この処置に必要な権限がないため、追加できません。"{% endif %}>追加する</button>
+      <button type="submit" data-warn-add-button data-warn-submit {% if not add_allowed %}disabled title="この処置に必要な権限がないため、追加できません。"{% endif %}>追加する</button>
     </div>
   </form>
 </section>
@@ -194,22 +196,23 @@
 <script>
   (function () {
     "use strict";
-    // 追加フォーム: 選んだ処置に必要な権限がないときは「追加する」を押せないようにする
-    // （サーバー側でも同じ権限を確かめる。ここは押したあとに拒否されるのを避けるための表示）。
-    // 初期表示の `disabled` はサーバー側で正しく出しているので、ここは処置を変えたときの追従。
-    var form = document.querySelector("form[data-warn-add-form]");
-    if (!form) return;
-    var select = form.querySelector("select[data-warn-action]");
-    var button = form.querySelector("button[data-warn-add-button]");
-    if (!select || !button) return;
-    function sync() {
-      var option = select.options[select.selectedIndex];
-      var allowed = !!option && option.getAttribute("data-allowed") === "1";
-      button.disabled = !allowed;
-      button.setAttribute("title", allowed ? "" : "この処置に必要な権限がないため、追加できません。");
-    }
-    select.addEventListener("change", sync);
-    sync();
+    // 処置を選ぶフォーム（追加・1 件ごとの編集）では、選んだ処置に必要な権限がないときは
+    // 送信ボタンを押せないようにする（サーバー側でも同じ権限を確かめる。ここは押したあとに
+    // 拒否されるのを避けるための表示）。初期表示の `disabled` はサーバー側で正しく出している。
+    document.querySelectorAll("form[data-warn-action-form]").forEach(function (form) {
+      var select = form.querySelector("select[data-warn-action]");
+      var button = form.querySelector("button[data-warn-submit]");
+      if (!select || !button) return;
+      var verb = form.getAttribute("data-warn-verb") || "保存";
+      function sync() {
+        var option = select.options[select.selectedIndex];
+        var allowed = !select.disabled && !!option && option.getAttribute("data-allowed") === "1";
+        button.disabled = !allowed;
+        button.setAttribute("title", allowed ? "" : "この処置に必要な権限がないため、" + verb + "できません。");
+      }
+      select.addEventListener("change", sync);
+      sync();
+    });
   })();
 </script>
 {% endblock %}

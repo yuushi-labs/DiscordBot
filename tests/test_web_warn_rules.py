@@ -278,6 +278,8 @@ def test_rule_buttons_are_disabled_when_the_action_permission_is_missing(seeded,
             assert form["buttons"][0]["disabled"] is True, (rule.action, name, form["buttons"])
         disabled_fields = {field["name"] for field in forms_of_rule["save"]["fields"] if field["disabled"]}
         assert disabled_fields >= RULE_FIELDS, (rule.action, disabled_fields)
+        # 編集フォームの処置の選択肢も、選ぶと拒否される処置を選べないようにする。
+        assert all(option["allowed"] == "0" and option["disabled"] for option in _action_options(forms_of_rule["save"]))
     # 追加フォームも、どの処置も権限が無いので押せない（選択肢も無効）。
     add = forms[f"/guilds/{MANAGE_GUILD_ONLY}/warn"]
     options = _action_options(add)
@@ -303,6 +305,9 @@ def test_rule_buttons_are_enabled_for_an_administrator(seeded, snapshot):  # noq
             assert form["buttons"][0]["disabled"] is False, (rule.action, name)
         disabled_fields = {field["name"] for field in forms_of_rule["save"]["fields"] if field["disabled"]}
         assert disabled_fields == set(), (rule.action, disabled_fields)
+        options = _action_options(forms_of_rule["save"])
+        assert all(option["allowed"] == "1" and option["disabled"] is False for option in options)
+        assert [option["value"] for option in options if option["selected"]] == [rule.action]
     add = forms[f"/guilds/{GUILD}/warn"]
     options = _action_options(add)
     assert all(option["allowed"] == "1" and option["disabled"] is False for option in options)
@@ -326,6 +331,14 @@ def test_rule_buttons_follow_the_permission_of_each_action(seeded, snapshot):  #
             assert form["buttons"][0]["disabled"] is (not allowed[rule.action]), (rule.action, name)
         fields = {field["name"]: field["disabled"] for field in forms_of_rule["save"]["fields"]}
         assert {name for name in RULE_FIELDS if fields[name]} == (set() if allowed[rule.action] else RULE_FIELDS)
+        # 権限のある処置の行では許可された処置だけを選べ、権限の無い行では何も選べない。
+        options = _action_options(forms_of_rule["save"])
+        assert {option["value"]: option["disabled"] for option in options} == {
+            "timeout": False,
+            "kick": True,
+            "ban": True,
+        }
+        assert [option["value"] for option in options if option["selected"]] == [rule.action]
     add = forms[f"/guilds/{MODERATOR_GUILD}/warn"]
     options = _action_options(add)
     assert {option["value"]: option["allowed"] for option in options} == {"timeout": "1", "kick": "0", "ban": "0"}
