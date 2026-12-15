@@ -5,9 +5,17 @@ on:
     branches: ["main", "fix/**", "feature/**"]
   pull_request:
 
+# 同じブランチに続けて push したときは古い実行を打ち切る（レビュー待ちを詰まらせない）。
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   test:
+    name: test (Python ${{ matrix.python-version }})
     runs-on: ubuntu-latest
+    # 並列実行でも終わらないときは止める（既定は 6 時間で、気づくのが遅れる）。
+    timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
@@ -26,5 +34,67 @@ jobs:
         run: ruff check .
       - name: 整形チェック（ruff format --check）
         run: ruff format --check .
+      # 並列実行（xdist）とカバレッジ計測を付ける。下限は余裕を持たせた 60% で、
+      # これを下回ったときだけ CI を止める（現状は約 70%）。
       - name: テスト（pytest）
-        run: python -m pytest -q
+        run: python -m pytest -q -n auto --cov --cov-report=term-missing --cov-report=xml:coverage.xml --cov-fail-under=60
+      - name: カバレッジをジョブのサマリへ
+        if: matrix.python-version == '3.12'
+        run: |
+          {
+            echo '### カバレッジ（`--cov`）'
+            echo ''
+            echo '```'
+            python -m coverage report
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: カバレッジレポートを保存
+        if: matrix.python-version == '3.12'
+        uses: actions/upload-artifact@v4
+        with:
+          name: coverage-xml
+          path: coverage.xml
+          if-no-files-found: warn
+          retention-days: 14
+
+  typecheck:
+    name: typecheck (mypy)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - name: 依存をインストール
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt -r requirements-dev.txt
+      # 対象は pyproject.toml の [tool.mypy] files（現在は services/ のみ）。
+      # 型エラーが残っているファイルは同ファイルの [[tool.mypy.overrides]] で除外してある。
+      - name: 型チェック（mypy）
+        run: python -m mypy
+
+  audit:
+    # 依存の既知の脆弱性を確認する。PyPI 側の新規公開や誤検知で PR を止めないよう、
+    # このジョブは失敗しても全体を失敗にしない（結果はログで見る）。
+    # 本気で止めたくなったら continue-on-error を外し、branch protection の必須に加える。
+    name: 依存の脆弱性（pip-audit・参考）
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      # requirements.txt をそのまま監査すると pip-audit が一時 venv を作って解決する。
+      # 実行時と同じ組み合わせを入れてから、その環境をそのまま監査する（速く、壊れにくい）。
+      - name: 依存をインストール
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt -r requirements-dev.txt
+      - name: 依存を監査（pip-audit）
+        run: pip-audit --progress-spinner off --desc
