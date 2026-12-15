@@ -94,6 +94,9 @@ python main.py         # Bot と Web ダッシュボード（http://127.0.0.1:80
 
 ```bash
 # 初回だけ（実行ユーザー・配置・venv・.env は deploy/README.md の手順どおりに）
+# ログの置き場所を先に作る（StandardOutput=append: は起動時にファイルを開くため）
+sudo install -d -o discordbot -g discordbot -m 750 /var/log/discordbot
+sudo install -o discordbot -g discordbot -m 640 /dev/null /var/log/discordbot/discordbot.log
 # systemd・logrotate・cron は root で動くので、root 所有でコピーする（コピー前に中身を確認）。
 sudo install -o root -g root -m 644 /opt/discordbot/deploy/discordbot.service /etc/systemd/system/discordbot.service
 sudo systemctl daemon-reload && sudo systemctl enable --now discordbot
