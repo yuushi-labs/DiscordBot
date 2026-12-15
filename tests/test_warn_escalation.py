@@ -691,44 +691,75 @@ async def test_a_dry_run_switched_on_while_fetching_the_member_stops_the_action(
     member.kick.assert_awaited_once()
 
 
-async def test_a_dry_run_switched_on_after_the_recheck_does_not_stop_the_started_firing(
+async def test_a_dry_run_switched_on_after_the_recheck_returns_does_not_stop_the_started_firing(
     bot, db: Database, monkeypatch
 ) -> None:
-    """`recheck()` の成功が処置開始の確定点（TOCTOU の境界）。
+    """`recheck()` が**呼出元に返った後**〜処置 API の開始前の競合（TOCTOU の境界）。
 
-    **`recheck()` が成功を返した直後**（その戻り値を返す前）に Web からドライランが ON になっても、
-    開始済みのその 1 件は実行され、続く `/warn`（別のルール）は新しい設定どおり止まる。
-    設定の切替は `recheck()` の戻り値の直後に行うので、`recheck()` のあとに新たなドライラン判定を
-    足すとこのテストは落ちる（境界が本当に `recheck()` にあることを固定する）。
+    確定点（`recheck()` の成功）を**またぐ**形で競合を作る。`recheck()` の戻り値を待つ別タスクが、
+    Web からの保存と同じように `dry_run=True` へ切り替え、処置 API はそのタスクの完了を待ってから
+    呼ばれる（＝切り替えは `recheck()` の返却後、Discord に処置を要求する直前）。開始済みのその 1 件は
+    実行され、続く `/warn` は新しい設定どおり止まる・確保もしないことを確かめる。
+    `recheck()` のあとに新しい設定の読み直しを足すと、このテストは「開始済みの 1 件が実行されない」で落ちる。
     """
     cog = bot.get_cog("Admin")
     await guild_settings.update_settings(db, GUILD, dry_run=False)
     guild = _guild()
     member = _member()
     _attach(guild, member)
+    recheck_returned = asyncio.Event()
+    switched = asyncio.Event()
+    order: list[str] = []
+    dry_run_at_action: list[bool] = []
     original_recheck = warn_escalation.recheck
-    rechecked: list[bool] = []
 
-    async def recheck_then_switch_on(database: Database, guild_id: int, rule: warn_escalation.WarnRule):
+    async def recheck_then_signal(database: Database, guild_id: int, rule: warn_escalation.WarnRule):
         stopped, reason, settings = await original_recheck(database, guild_id, rule)
-        rechecked.append(stopped is None)
         if stopped is None:
-            # `recheck()` の成功（処置開始の確定点）の直後に、Web からドライランが ON になった。
-            await guild_settings.update_settings(db, guild_id, dry_run=True)
+            # 確定点の通過（この戻り値が呼出元に返ったあとが競合の窓）。
+            order.append("recheck")
+            recheck_returned.set()
         return stopped, reason, settings
 
-    monkeypatch.setattr(warn_escalation, "recheck", recheck_then_switch_on)
+    async def switch_dry_run_on() -> None:
+        # `recheck()` が呼出元へ返ったのを待ってから、Web からの保存と同じように設定を変える。
+        await recheck_returned.wait()
+        order.append("dry_run")
+        await guild_settings.update_settings(db, GUILD, dry_run=True)
+        switched.set()
+
+    # `recheck()` の返却直後（確定点の通過後、処置 API の開始前）に、別タスクへ制御を渡す。
+    # 実際の環境では Web の保存がこのタイミングに入り得る（＝ここが競合の窓）。
+    original_stop = type(cog)._stop_escalation_if_changed
+
+    async def stop_then_let_the_switch_run(self_cog, *args: object, **kwargs: object):
+        line = await original_stop(self_cog, *args, **kwargs)
+        if line is None:
+            await asyncio.wait_for(switched.wait(), 5)
+        return line
+
+    async def timeout_right_before_the_request(*_args: object, **_kwargs: object) -> None:
+        # 処置 API の開始地点。切り替えは済んでいる（`recheck()` 返却後〜ここまで）。
+        settings = await guild_settings.get_settings(db, GUILD)
+        dry_run_at_action.append(settings.dry_run)
+        order.append("timeout")
+
+    monkeypatch.setattr(warn_escalation, "recheck", recheck_then_signal)
+    monkeypatch.setattr(type(cog), "_stop_escalation_if_changed", stop_then_let_the_switch_run)
+    member.timeout = AsyncMock(side_effect=timeout_right_before_the_request)
     actor = _member(member_id=9, position=40, permissions=discord.Permissions(manage_guild=True))
-    # タイムアウトは処置の直前に 1 回だけ最終確認する（予告 DM をしない）。
     await warn_escalation.create_rule(
         db, guild_id=GUILD, threshold=1, action="timeout", duration_seconds=600, enabled=True
     )
     await warn_escalation.create_rule(db, guild_id=GUILD, threshold=2, action="ban", enabled=True)
 
+    switch_task = asyncio.create_task(switch_dry_run_on())
     ctx = _ctx(bot, guild, actor)
     await cog.warn.callback(cog, ctx, member, "荒らし")
-    assert rechecked == [True], "最終確認は 1 回だけ成功している（その後でドライランに切り替わった）"
-    assert member.timeout.await_count == 1, "開始済みのその 1 件は実行される"
+    await switch_task
+    assert order == ["recheck", "dry_run", "timeout"], order
+    assert dry_run_at_action == [True], "処置 API の開始時にはドライランへ切り替わっている（確定点の後に切替）"
+    assert member.timeout.await_count == 1, "確定点を通過したその 1 件は実行される"
     assert "自動処置を実行しました" in ctx.send.await_args.kwargs["embed"].description
     firings = await warn_escalation.recent_firings(db, GUILD)
     assert [(firing.status, firing.action) for firing in firings] == [("applied", "timeout")]
@@ -740,7 +771,7 @@ async def test_a_dry_run_switched_on_after_the_recheck_does_not_stop_the_started
     description = ctx.send.await_args.kwargs["embed"].description
     assert "ドライラン中のため自動処置は行いません" in description
     assert "警告 2 回" in description, "次の段階（BAN）の予定は出る"
-    assert rechecked == [True], "次の `/warn` は最終確認まで進まない（新しい設定で止まる）"
+    assert order == ["recheck", "dry_run", "timeout"], "次の `/warn` は最終確認まで進まない（新しい設定で止まる）"
     assert len(await warn_escalation.recent_firings(db, GUILD)) == 1, "新しい設定のあとは確保もしない"
 
 

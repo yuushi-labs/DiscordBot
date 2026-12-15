@@ -9,9 +9,12 @@
 from __future__ import annotations
 
 import asyncio
+from html.parser import HTMLParser
 from pathlib import Path
+from typing import Any
 from urllib.parse import unquote
 
+import discord
 import pytest
 from fastapi.testclient import TestClient
 
@@ -105,6 +108,110 @@ async def _seed_rule(path: Path, *, threshold: int = 3, **kwargs) -> int:
         await database.close()
 
 
+class _WarnFormParser(HTMLParser):
+    """画面のフォームごとに、送信ボタン・入力欄・選択肢の `disabled` を集める。
+
+    サーバーが描画した HTML をそのまま見る（押すとサーバーに拒否されるボタンが有効になっていないかを確かめる）。
+    """
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self.forms: list[dict[str, Any]] = []
+        self._form: dict[str, Any] | None = None
+        self._item: dict[str, Any] | None = None
+        self._select: str | None = None
+        self._text: list[str] = []
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        values = dict(attrs)
+        if tag == "form":
+            self._form = {"action": values.get("action", ""), "buttons": [], "fields": [], "options": []}
+            return
+        if self._form is None:
+            return
+        if tag == "button":
+            if self._item is not None:
+                self._flush("button")
+            self._item = {"disabled": "disabled" in values, "text": ""}
+        elif tag == "option":
+            if self._item is not None:
+                self._flush("option")
+            self._item = {
+                "value": values.get("value", ""),
+                "select": self._select,
+                "allowed": values.get("data-allowed"),
+                "disabled": "disabled" in values,
+                "selected": "selected" in values,
+                "text": "",
+            }
+        elif tag in {"input", "select"} and values.get("name"):
+            self._form["fields"].append({"name": values["name"], "disabled": "disabled" in values})
+            self._select = values["name"] if tag == "select" else self._select
+
+    def handle_data(self, data: str) -> None:
+        if self._item is not None:
+            self._text.append(data)
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag == "form" and self._form is not None:
+            self.forms.append(self._form)
+            self._form = None
+            self._select = None
+        elif tag == "select":
+            self._select = None
+        elif tag in {"button", "option"} and self._item is not None:
+            self._flush(tag)
+
+    def _flush(self, tag: str) -> None:
+        assert self._item is not None and self._form is not None
+        self._item["text"] = " ".join("".join(self._text).split())
+        self._form["buttons" if tag == "button" else "options"].append(self._item)
+        self._item = None
+        self._text = []
+
+
+def _forms(page: str) -> dict[str, dict[str, Any]]:
+    parser = _WarnFormParser()
+    parser.feed(page)
+    return {form["action"]: form for form in parser.forms}
+
+
+def _action_options(form: dict[str, Any]) -> list[dict[str, Any]]:
+    """フォームの「処置」セレクトの選択肢（タイムアウトの長さの選択肢を除く）。"""
+    return [option for option in form["options"] if option["select"] == "action"]
+
+
+def _seed_every_action(path: Path, guild_id: int) -> list[warn_escalation.WarnRule]:
+    """タイムアウト・キック・BAN のルールを 1 件ずつ作る（しきい値は重ならないように）。"""
+    rules = []
+    for threshold, action in ((3, "timeout"), (4, "kick"), (5, "ban")):
+        extra = {"duration_seconds": 600} if action == "timeout" else {}
+        rules.append(_run(_create_rule_for(path, guild_id, threshold=threshold, action=action, **extra)))
+    return rules
+
+
+# 追加のサーバー: 「サーバー管理」と「メンバーをタイムアウト」だけを持つ（処置ごとの権限の違いを見る）。
+MODERATOR_GUILD = 500
+MODERATOR_PERMISSIONS = discord.Permissions(manage_guild=True, moderate_members=True).value
+
+
+class ModeratorOAuth(FakeOAuth):
+    """「サーバー管理」と「メンバーをタイムアウト」だけを持つサーバーを足す。"""
+
+    async def fetch_guilds(self, token: str) -> list[dict]:
+        guilds = await super().fetch_guilds(token)
+        return [
+            *guilds,
+            {
+                "id": str(MODERATOR_GUILD),
+                "name": "モデレート",
+                "permissions": str(MODERATOR_PERMISSIONS),
+                "icon": None,
+                "owner": False,
+            },
+        ]
+
+
 # --------------------------------------------------------------------------- #
 # 画面
 # --------------------------------------------------------------------------- #
@@ -140,6 +247,93 @@ def test_warn_page_shows_the_per_action_permissions(seeded, snapshot):  # noqa: 
     # 結果不明は画面から状態を書き換えず、Discord と `/history` で確かめる運用を案内する。
     assert "別の状態に書き換える機能はありません" in page
     assert "/history" in page
+
+
+def _rule_forms(forms: dict[str, dict[str, Any]], guild_id: int, rule_id: int) -> dict[str, dict[str, Any]]:
+    base = f"/guilds/{guild_id}/warn/{rule_id}"
+    return {
+        "save": forms[base],
+        "toggle": forms[f"{base}/toggle"],
+        "delete": forms[f"{base}/delete"],
+    }
+
+
+RULE_FIELDS = {"threshold", "window_days", "action", "duration_value", "duration_unit", "reason"}
+
+
+def test_rule_buttons_are_disabled_when_the_action_permission_is_missing(seeded, snapshot):  # noqa: F811
+    """`MANAGE_GUILD` だけの利用者には、処置の権限が無いルールの変更・ON/OFF・削除を押させない。
+
+    今までは `MANAGE_GUILD` だけでボタンが有効になり、押すとサーバーに拒否されていた（表示と認可の不整合）。
+    """
+    rules = _seed_every_action(seeded, MANAGE_GUILD_ONLY)
+    with TestClient(_app(seeded)) as client:
+        login(client)
+        page = client.get(f"/guilds/{MANAGE_GUILD_ONLY}/warn")
+    assert page.status_code == 200, page.text
+    forms = _forms(page.text)
+    for rule in rules:
+        forms_of_rule = _rule_forms(forms, MANAGE_GUILD_ONLY, rule.id)
+        for name, form in forms_of_rule.items():
+            assert form["buttons"][0]["disabled"] is True, (rule.action, name, form["buttons"])
+        disabled_fields = {field["name"] for field in forms_of_rule["save"]["fields"] if field["disabled"]}
+        assert disabled_fields >= RULE_FIELDS, (rule.action, disabled_fields)
+    # 追加フォームも、どの処置も権限が無いので押せない（選択肢も無効）。
+    add = forms[f"/guilds/{MANAGE_GUILD_ONLY}/warn"]
+    options = _action_options(add)
+    assert [option["value"] for option in options] == ["timeout", "kick", "ban"]
+    assert all(option["allowed"] == "0" and option["disabled"] for option in options)
+    assert add["buttons"][0]["disabled"] is True
+    for label in ("メンバーをタイムアウト", "メンバーをキック", "メンバーをBAN"):
+        assert label in page.text, label
+    assert "権限なし" in page.text
+
+
+def test_rule_buttons_are_enabled_for_an_administrator(seeded, snapshot):  # noqa: F811
+    """管理者（全権限）には、どの処置のルールも変更・ON/OFF・削除を許し、追加も選べる。"""
+    rules = _seed_every_action(seeded, GUILD)
+    with TestClient(_app(seeded)) as client:
+        login(client)
+        page = client.get(f"/guilds/{GUILD}/warn")
+    assert page.status_code == 200, page.text
+    forms = _forms(page.text)
+    for rule in rules:
+        forms_of_rule = _rule_forms(forms, GUILD, rule.id)
+        for name, form in forms_of_rule.items():
+            assert form["buttons"][0]["disabled"] is False, (rule.action, name)
+        disabled_fields = {field["name"] for field in forms_of_rule["save"]["fields"] if field["disabled"]}
+        assert disabled_fields == set(), (rule.action, disabled_fields)
+    add = forms[f"/guilds/{GUILD}/warn"]
+    options = _action_options(add)
+    assert all(option["allowed"] == "1" and option["disabled"] is False for option in options)
+    assert options[0]["selected"] is True, "追加の初期選択はタイムアウト（最初の処置）"
+    assert add["buttons"][0]["disabled"] is False
+    assert all("権限なし" not in option["text"] for option in options)
+
+
+def test_rule_buttons_follow_the_permission_of_each_action(seeded, snapshot):  # noqa: F811
+    """処置ごとの権限で切り替わる（「サーバー管理」＋タイムアウトだけなら、キック・BAN のルールだけ無効）。"""
+    rules = _seed_every_action(seeded, MODERATOR_GUILD)
+    with TestClient(create_app(settings=web_settings(seeded.parent), oauth_client=ModeratorOAuth())) as client:
+        login(client)
+        page = client.get(f"/guilds/{MODERATOR_GUILD}/warn")
+    assert page.status_code == 200, page.text
+    forms = _forms(page.text)
+    allowed = {"timeout": True, "kick": False, "ban": False}
+    for rule in rules:
+        forms_of_rule = _rule_forms(forms, MODERATOR_GUILD, rule.id)
+        for name, form in forms_of_rule.items():
+            assert form["buttons"][0]["disabled"] is (not allowed[rule.action]), (rule.action, name)
+        fields = {field["name"]: field["disabled"] for field in forms_of_rule["save"]["fields"]}
+        assert {name for name in RULE_FIELDS if fields[name]} == (set() if allowed[rule.action] else RULE_FIELDS)
+    add = forms[f"/guilds/{MODERATOR_GUILD}/warn"]
+    options = _action_options(add)
+    assert {option["value"]: option["allowed"] for option in options} == {"timeout": "1", "kick": "0", "ban": "0"}
+    assert options[0]["selected"] is True, "作れる処置（タイムアウト）が最初から選ばれている"
+    assert add["buttons"][0]["disabled"] is False
+    # 押せないルールには、必要な権限を注記する（押せるタイムアウトのルールには出さない）。
+    assert "「メンバーをキック」" in page.text and "「メンバーをBAN」" in page.text
+    assert "「メンバーをタイムアウト」の権限" not in page.text
 
 
 # --------------------------------------------------------------------------- #

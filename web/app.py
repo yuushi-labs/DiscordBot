@@ -4718,6 +4718,23 @@ def create_app(
         label = warn_service.ACTION_PERMISSION_LABELS.get(action, action)
         return f"「{label}」の権限がないため、この処置のルールは変更できません（自動処置は Bot の権限で実行されます）。"
 
+    def warn_action_permissions(
+        guild: dict[str, Any], session: Session, *, can_manage: bool
+    ) -> dict[str, dict[str, Any]]:
+        """処置ごとに「この利用者がそのルールを変更できるか」を返す（画面の `disabled` 判定用）。
+
+        サーバー側の判定（`can_manage_server()` と `warn_action_problem()`）と**同じ基準**を使い、
+        押すとサーバーに拒否されるボタンを有効にしない。「サーバー管理」は処置によらず共通に必要。
+        """
+        allowed = {}
+        for action, permission in warn_service.ACTION_PERMISSIONS.items():
+            allowed[action] = {
+                "permission": permission,
+                "label": warn_service.ACTION_PERMISSION_LABELS.get(action, permission),
+                "allowed": bool(can_manage) and role_validation.can_use_permission(guild, permission, dev=session.dev),
+            }
+        return allowed
+
     @app.get("/guilds/{guild_id}/warn", response_class=HTMLResponse)
     async def warn_rules_page(
         request: Request, guild_id: int, session: Session = Depends(page_session)
@@ -4727,36 +4744,61 @@ def create_app(
         database = db(request)
         rules = await warn_service.list_rules(database, guild_id)
         firings = await warn_service.recent_firings(database, guild_id, limit=10)
+        can_manage = can_manage_server(guild, session)
+        # 処置ごとの権限。押すとサーバーに拒否されるボタン・入力欄は `disabled` にする（表示と認可を揃える）。
+        action_permissions = warn_action_permissions(guild, session, can_manage=can_manage)
+        # 追加フォームの初期選択は、その処置を作れるもののうち最初の処置（すべて不可なら先頭のまま）。
+        add_action = next(
+            (action for action in warn_service.ACTIONS if action_permissions[action]["allowed"]),
+            warn_service.ACTIONS[0],
+        )
+
+        def rule_view(rule: warn_service.WarnRule) -> dict[str, Any]:
+            """テンプレートに渡す 1 ルール分の値（処置ごとの権限も添える）。
+
+            知らない処置（手で DB を書き換えた等）は「変更できない」として扱い、画面を壊さない。
+            """
+            permission = action_permissions.get(rule.action) or {
+                "allowed": False,
+                "permission": "",
+                "label": warn_service.ACTION_LABELS.get(rule.action, rule.action),
+            }
+            return {
+                "id": rule.id,
+                "threshold": rule.threshold,
+                "window_days": rule.window_days,
+                "window_label": rule.window_label,
+                "action": rule.action,
+                "action_label": rule.action_label,
+                "action_text": rule.action_text,
+                "duration_seconds": rule.duration_seconds,
+                "duration_value": _duration_value(rule.duration_seconds),
+                "duration_unit": _duration_unit(rule.duration_seconds),
+                "duration_label": rule.duration_label,
+                "reason": rule.reason,
+                "enabled": rule.enabled,
+                "fire_count": rule.fire_count,
+                "last_fired_at": rule.last_fired_at,
+                "revision": rule.revision,
+                "label": rule.label,
+                "allowed": permission["allowed"],
+                "permission": permission["permission"],
+                "permission_label": permission["label"],
+            }
+
         return render(
             request,
             "warn.html",
             session=session,
             guild=guild,
             active="warn",
-            can_manage=can_manage_server(guild, session),
+            can_manage=can_manage,
+            action_permissions=action_permissions,
+            add_action=add_action,
+            add_allowed=action_permissions[add_action]["allowed"],
+            some_actions_missing=any(not entry["allowed"] for entry in action_permissions.values()),
             settings=await guild_settings.get_settings(database, guild_id),
-            rules=[
-                {
-                    "id": rule.id,
-                    "threshold": rule.threshold,
-                    "window_days": rule.window_days,
-                    "window_label": rule.window_label,
-                    "action": rule.action,
-                    "action_label": rule.action_label,
-                    "action_text": rule.action_text,
-                    "duration_seconds": rule.duration_seconds,
-                    "duration_value": _duration_value(rule.duration_seconds),
-                    "duration_unit": _duration_unit(rule.duration_seconds),
-                    "duration_label": rule.duration_label,
-                    "reason": rule.reason,
-                    "enabled": rule.enabled,
-                    "fire_count": rule.fire_count,
-                    "last_fired_at": rule.last_fired_at,
-                    "revision": rule.revision,
-                    "label": rule.label,
-                }
-                for rule in rules
-            ],
+            rules=[rule_view(rule) for rule in rules],
             firings=[
                 {
                     "id": firing.id,
