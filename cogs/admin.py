@@ -1909,7 +1909,9 @@ class Admin(commands.Cog):
             lines: list[str] = []
             for rule in rules:
                 reason = f" / 理由: {display_reason(rule.reason)}" if rule.reason else ""
-                lines.append(f"• #{rule.id} {'ON' if rule.enabled else 'OFF'} — {rule.label}{reason}")
+                lines.append(
+                    f"• #{rule.id} {'ON' if rule.enabled else 'OFF'} — {rule.label}{reason}（世代 {rule.revision}）"
+                )
             text = "\n".join(lines)
             if len(text) > 1000:
                 # 黙って途中で切らず、省略したことを伝える（残りは Web の画面で確認できる）。
