@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from types import SimpleNamespace
-from unittest.mock import MagicMock
+from unittest.mock import AsyncMock, MagicMock
 
 import discord
 import pytest
@@ -204,6 +204,30 @@ def test_changed_item_keys_uses_the_base_captured_when_the_screen_opened():
 # --------------------------------------------------------------------------- #
 # 理由残留（ギルドに残してチェックリストに出す）
 # --------------------------------------------------------------------------- #
+async def test_finish_setup_reports_an_error_when_the_settings_read_fails(bot, db: Database, monkeypatch):
+    """defer 直後の設定読み直しが失敗しても、押した人にエラーを返す（無反応にしない）。"""
+
+    async def boom(*args, **kwargs):
+        raise RuntimeError("db down")
+
+    monkeypatch.setattr(setup_cog, "get_settings", boom)
+    session = SimpleNamespace(message_id=42, draft={"preset": "strict"})
+    interaction = SimpleNamespace(
+        guild=_guild(),
+        user=_member(),
+        response=SimpleNamespace(defer=AsyncMock()),
+        followup=SimpleNamespace(send=AsyncMock()),
+        edit_original_response=AsyncMock(),
+    )
+
+    await setup_cog._finish_setup(interaction, bot, session)
+
+    interaction.response.defer.assert_awaited_once()
+    embed = interaction.followup.send.await_args.kwargs["embed"]
+    assert "保存できませんでした" in embed.title
+    interaction.edit_original_response.assert_not_awaited()
+
+
 def test_value_saved_detects_a_write_the_service_skipped():
     """同時更新で書き込みを見送られた場合を「保存した」と数えない。"""
     assert setup_cog._value_saved(GuildSettings(guild_id=GUILD, log_channel_id=None), "log_channel_id", 10) is False
