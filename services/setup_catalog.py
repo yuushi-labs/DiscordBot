@@ -443,6 +443,22 @@ def _role_label(snapshot: Mapping[str, Any], role_id: int) -> str:
     return f"@{name}" if name else f"`{role_id}`"
 
 
+def _missing_channel(snapshot: Mapping[str, Any], channel_id: int | None) -> bool:
+    """そのチャンネルがスナップショットに無いか（スナップショット自体が空なら判定しない）。"""
+    channels = _rows_by_id(snapshot.get("channels"))
+    if not channels:
+        return False
+    return channel_id is not None and channel_id not in channels
+
+
+def _missing_roles(snapshot: Mapping[str, Any], role_ids: Iterable[int]) -> list[int]:
+    """スナップショットに無いロールの ID（スナップショット自体が空なら判定しない）。"""
+    roles = _rows_by_id(snapshot.get("roles"))
+    if not roles:
+        return []
+    return [role_id for role_id in role_ids if role_id not in roles]
+
+
 def _role_labels(snapshot: Mapping[str, Any], role_ids: Iterable[int], *, empty: str = "なし") -> str:
     values = list(dict.fromkeys(role_ids))
     if not values:
@@ -500,6 +516,14 @@ def _eval_mod_roles(snapshot: Mapping[str, Any]) -> FeatureState:
     guild_id = _int(snapshot.get("guild_id"))
     if guild_id is not None and guild_id in admin:
         detail += "\n`@everyone` はモデレーターとして扱いません（保存時に除外されます）。"
+    missing = _missing_roles(snapshot, admin)
+    if missing:
+        return FeatureState(
+            FeatureStatus.MANUAL,
+            detail,
+            f"管理者/Mod ロールのうち {len(missing)} 件が見つかりません（削除された可能性があります）。"
+            "`/setup` の Step 3（ダッシュボードの「ロール変更」）で選び直してください。",
+        )
     return FeatureState(FeatureStatus.COMPLETE, detail)
 
 
@@ -524,10 +548,14 @@ def _eval_audit_log(snapshot: Mapping[str, Any]) -> FeatureState:
     config = _feature(snapshot, "logging")
     channel = _int(config.get("log_channel_id"))
     if config.get("enabled"):
-        return FeatureState(
-            FeatureStatus.COMPLETE,
-            f"ON・送信先: {_channel_label(snapshot, channel)}・保持 {config.get('retention_days', 14)} 日",
-        )
+        detail = f"ON・送信先: {_channel_label(snapshot, channel)}・保持 {config.get('retention_days', 14)} 日"
+        if channel is None:
+            return FeatureState(
+                FeatureStatus.MANUAL,
+                detail,
+                "送信先が未設定のため、監査ログは記録されません。`/logging channel` で非公開チャンネルを指定してください。",
+            )
+        return FeatureState(FeatureStatus.COMPLETE, detail)
     if config.get("configured"):
         return FeatureState(FeatureStatus.OFF, "設定は保存されていますが OFF です（記録していません）。")
     return FeatureState(
@@ -579,6 +607,13 @@ def _eval_welcome(snapshot: Mapping[str, Any]) -> FeatureState:
                 FeatureStatus.MANUAL,
                 detail,
                 "通知先が未設定のため、メッセージは送られません。ダッシュボードの「ウェルカム設定」で選んでください。",
+            )
+        if _missing_channel(snapshot, channel):
+            return FeatureState(
+                FeatureStatus.MANUAL,
+                detail,
+                "通知先のチャンネルが見つかりません（削除された可能性があります）。"
+                "ダッシュボードの「ウェルカム設定」で選び直してください。",
             )
         return FeatureState(FeatureStatus.COMPLETE, detail)
     if config.get("configured"):
@@ -709,6 +744,12 @@ def _eval_starboard(snapshot: Mapping[str, Any]) -> FeatureState:
     allowed = _int(config.get("allowed_channels")) or 0
     if config.get("enabled") and board is not None:
         detail = f"ON・転載先: {_channel_label(snapshot, board)}・転載元 {allowed} 件"
+        if _missing_channel(snapshot, board):
+            return FeatureState(
+                FeatureStatus.MANUAL,
+                detail,
+                "転載先のチャンネルが見つかりません（削除された可能性があります）。`/starboard channel` で選び直してください。",
+            )
         if not allowed:
             return FeatureState(
                 FeatureStatus.MANUAL,
@@ -762,9 +803,13 @@ def _eval_backup(snapshot: Mapping[str, Any]) -> FeatureState:
     auto = _on_off(config.get("auto_enabled"))
     if count:
         return FeatureState(FeatureStatus.COMPLETE, f"バックアップ {count} 件・定期自動保存: {auto}")
+    detail = f"バックアップがまだありません（定期自動保存: {auto}"
+    if config.get("auto_enabled"):
+        detail += "。最初の自動保存を待っています"
+    detail += "）。"
     return FeatureState(
         FeatureStatus.UNSET,
-        f"バックアップがまだありません（定期自動保存: {auto}）。",
+        detail,
         "`/backup create` で今すぐ 1 件作れます（最大 3 枠）。",
     )
 
@@ -848,23 +893,38 @@ def _apply_preflight(
     権限は要らないため、「権限不足」と表示すると、必須の不足と混ざって見える）。
     """
     feature_roles = role_ids.get(spec.key) or []
+
+    def _merge(reason: str) -> str:
+        """評価器が出した理由（例: 通知先が未設定）を消さずに、前提の問題を足す。"""
+        return f"{state.reason}／{reason}" if state.reason else reason
+
+    def _blocking() -> bool:
+        """その問題で「いま動かない」と言えるか（必須か、すでに ON で動いている機能）。"""
+        return spec.requirement == REQUIRED or state.status is FeatureStatus.COMPLETE
+
     missing = [
         name for name in blocking_permissions(spec, role_ids=feature_roles) if name in preflight.missing_permissions
     ]
     if missing:
         shown = "・".join(f"「{setup_preflight.permission_label(name)}」" for name in missing)
-        reason = f"Bot に {shown} の権限がありません。サーバー設定 → ロール で付けてください。"
-        if spec.requirement == REQUIRED or state.status is FeatureStatus.COMPLETE:
+        reason = _merge(f"Bot に {shown} の権限がありません。サーバー設定 → ロール で付けてください。")
+        if _blocking():
             return FeatureState(FeatureStatus.MISSING_PERMISSION, state.detail, reason)
         return FeatureState(state.status, state.detail, reason)
 
     channel_id = channel_ids.get(spec.key)
     if channel_id is not None and channel_id in preflight.channel_problems:
-        return FeatureState(FeatureStatus.MANUAL, state.detail, preflight.channel_problems[channel_id])
+        reason = _merge(preflight.channel_problems[channel_id])
+        if _blocking():
+            return FeatureState(FeatureStatus.MANUAL, state.detail, reason)
+        return FeatureState(state.status, state.detail, reason)
 
     for role_id in feature_roles:
         if role_id in preflight.role_problems:
-            return FeatureState(FeatureStatus.MANUAL, state.detail, preflight.role_problems[role_id])
+            reason = _merge(preflight.role_problems[role_id])
+            if _blocking():
+                return FeatureState(FeatureStatus.MANUAL, state.detail, reason)
+            return FeatureState(state.status, state.detail, reason)
     return state
 
 
@@ -903,6 +963,37 @@ def spec_of(key: str) -> FeatureSpec | None:
     return _SPECS.get(key)
 
 
+# カタログの機能キー → スナップショットの設定キー（読み取りに失敗した機能を「未設定」と
+# 混ぜないために使う。読めなかったことを「一度も設定していない」と読み替えない）。
+SNAPSHOT_FEATURE_KEYS: dict[str, str] = {
+    "audit_log": "logging",
+    "ai_moderation": "settings",
+    "bot_guard": "settings",
+    "welcome": "welcome",
+    "verify": "verify",
+    "levels": "levels",
+    "tickets": "tickets",
+    "tempvoice": "tempvoice",
+    "announce": "announce",
+    "starboard": "starboard",
+    "sticky": "sticky",
+    "backup": "backup",
+}
+
+
+def _unreadable(snapshot: Mapping[str, Any], key: str) -> bool:
+    """その機能の設定を読めなかったか（`_safe_call` が失敗した印）。"""
+    snapshot_key = SNAPSHOT_FEATURE_KEYS.get(key)
+    if snapshot_key is None:
+        return False
+    return bool(_feature(snapshot, snapshot_key).get("unknown"))
+
+
+@dataclass(frozen=True, slots=True)
+class _Unknown:
+    """読み取りに失敗した設定（評価器はこれを見て「確認できません」を返す）。"""
+
+
 def build_checklist(snapshot: Mapping[str, Any]) -> Checklist:
     """スナップショットから機能チェックリストを作る（読み取りのみ）。"""
     preflight = setup_preflight.run(snapshot, permissions=tracked_permissions())
@@ -911,6 +1002,14 @@ def build_checklist(snapshot: Mapping[str, Any]) -> Checklist:
     role_ids = _feature_role_ids(snapshot)
     items: list[FeatureItem] = []
     for spec in CATALOG:
+        if _unreadable(snapshot, spec.key):
+            state = FeatureState(
+                FeatureStatus.MANUAL,
+                "設定を読み取れませんでした。",
+                "一時的な読み取りエラーの可能性があります。「📋 チェックリストを読み直す」で再確認してください。",
+            )
+            items.append(FeatureItem(spec=spec, status=state.status, detail=state.detail, reason=state.reason))
+            continue
         state = _EVALUATORS[spec.key](snapshot)
         state = _apply_preflight(spec, state, preflight, channel_ids=channel_ids, role_ids=role_ids)
         item = FeatureItem(spec=spec, status=state.status, detail=state.detail, reason=state.reason)

@@ -241,6 +241,73 @@ def test_preflight_warnings_are_kept_on_the_checklist():
     assert "実行できません" in checklist.preflight.warnings[0]
 
 
+def test_enabled_audit_log_without_channel_is_a_manual_action():
+    snapshot = _snapshot(
+        features={"logging": {"configured": True, "enabled": True, "log_channel_id": None, "retention_days": 14}}
+    )
+    item = _status(snapshot, "audit_log")
+    assert item.status is setup_catalog.FeatureStatus.MANUAL
+    assert "送信先が未設定" in item.reason
+
+
+def test_deleted_moderator_roles_are_a_manual_action():
+    """実在しないロールだけを管理者/Mod に指定していても「完了」にしない。"""
+    snapshot = _snapshot(
+        settings={"exists": True, "preset": "standard", "admin_role_ids": [999]},
+    )
+    item = _status(snapshot, "mod_roles")
+    assert item.status is setup_catalog.FeatureStatus.MANUAL
+    assert "見つかりません" in item.reason
+
+
+def test_deleted_welcome_channel_is_a_manual_action():
+    snapshot = _snapshot(
+        features={"welcome": {"configured": True, "enabled": True, "channel_id": 555, "auto_role_ids": []}},
+        channels=[{"id": LOG_CHANNEL, "name": "mod-log", "type": "text", "private": True, "bot_can_send": True}],
+    )
+    item = _status(snapshot, "welcome")
+    assert item.status is setup_catalog.FeatureStatus.MANUAL
+    assert "見つかりません" in item.reason
+
+
+def test_channel_problem_does_not_relabel_a_feature_that_is_off():
+    """意図的に OFF の機能は、ログチャンネルの問題で「要手動対応」に変えない（理由だけ添える）。"""
+    snapshot = _snapshot(
+        features={"logging": {"configured": True, "enabled": False, "log_channel_id": LOG_CHANNEL}},
+        channels=[{"id": LOG_CHANNEL, "name": "mod-log", "type": "text", "private": False, "bot_can_send": True}],
+    )
+    item = _status(snapshot, "audit_log")
+    assert item.status is setup_catalog.FeatureStatus.OFF
+    assert "公開チャンネル" in item.reason
+
+
+def test_reason_of_the_evaluator_is_kept_when_a_permission_is_missing():
+    """権限不足の文面で、評価器が出した理由（通知先が未設定）を消さない。"""
+    snapshot = _snapshot(
+        bot_permissions=ALL_BITS & ~BITS["send_messages"],
+        features={"welcome": {"configured": True, "enabled": True, "channel_id": None, "auto_role_ids": []}},
+    )
+    item = _status(snapshot, "welcome")
+    assert item.status is setup_catalog.FeatureStatus.MANUAL
+    assert "通知先が未設定" in item.reason
+    assert "メッセージを送信" in item.reason
+
+
+def test_unreadable_config_is_not_shown_as_unset():
+    """設定を読めなかった機能を「一度も設定していない」と混ぜない。"""
+    snapshot = _snapshot(features={"backup": {"unknown": True}})
+    item = _status(snapshot, "backup")
+    assert item.status is setup_catalog.FeatureStatus.MANUAL
+    assert "読み取れませんでした" in item.detail
+
+
+def test_backup_auto_enabled_without_a_snapshot_explains_the_wait():
+    snapshot = _snapshot(features={"backup": {"configured": True, "auto_enabled": True, "count": 0}})
+    item = _status(snapshot, "backup")
+    assert item.status is setup_catalog.FeatureStatus.UNSET
+    assert "最初の自動保存を待っています" in item.detail
+
+
 # --------------------------------------------------------------------------- #
 # 保存できなかった理由（部分適用の理由残留）
 # --------------------------------------------------------------------------- #

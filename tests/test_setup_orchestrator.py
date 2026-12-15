@@ -156,6 +156,21 @@ async def test_partial_apply_blocks_dry_run_release_for_non_admin(bot, db: Datab
     assert (await guild_settings.get_settings(db, GUILD)).dry_run is True
 
 
+async def test_dry_run_can_be_turned_on_by_a_non_admin(bot, db: Database):
+    """ドライランを ON に戻すのは安全側なので、管理者限定の検証で止めない。"""
+    await guild_settings.update_settings(db, GUILD, preset="standard", quarantine_role_id=5)
+    await guild_settings.update_settings(
+        db, GUILD, dry_run=False, dry_run_disable_authorized=True, dry_run_disable_role_validated=True
+    )
+    guild = _guild(_role(5, name="隔離", position=5))
+
+    applied, skipped = await setup_cog._save_draft_partially(bot, guild, {"dry_run": True}, actor=_member())
+
+    assert skipped == {}
+    assert applied == ["dry_run"]
+    assert (await guild_settings.get_settings(db, GUILD)).dry_run is True
+
+
 async def test_partial_apply_with_no_changes_saves_nothing(bot, db: Database):
     await guild_settings.update_settings(db, GUILD, preset="standard")
     guild = _guild()

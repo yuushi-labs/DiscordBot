@@ -702,7 +702,9 @@ def _item_problems(
         problems.update(_role_item_problems(guild, draft, actor, keys=wanted))
     if "log_channel_id" in wanted and (problem := _log_draft_problem(guild, draft, current)):
         problems["log_channel_id"] = problem
-    if "dry_run" in wanted:
+    if "dry_run" in wanted and current.dry_run and not draft.get("dry_run", True):
+        # 解除（オン → オフ）のときだけ、管理者限定と隔離ロールの再検証を行う。
+        # ON に戻すのは安全側なので、同じ検証で止めない。
         if "quarantine_role_id" in problems or "quarantine_role_id" in already:
             # 隔離ロールを保存できないままドライランだけ解除すると、隔離を実発動できない。
             problems["dry_run"] = "隔離ロールの設定を保存できないため、お試し監視（ドライラン）は OFF にしていません。"
@@ -1663,6 +1665,8 @@ async def _catalog_snapshot(bot: DiscordBot, guild: discord.Guild) -> dict[str, 
     logging_config = await _safe_call(
         audit_service.get_config(bot.db, guild_id), label="監査ログの設定", guild_id=guild_id
     )
+    if logging_config is None:
+        features["logging"] = {"unknown": True}
     if logging_config is not None:
         features["logging"] = {
             "configured": logging_config.updated_at is not None,
@@ -1672,6 +1676,8 @@ async def _catalog_snapshot(bot: DiscordBot, guild: discord.Guild) -> dict[str, 
         }
 
     level_config = await _safe_call(levels_service.get_config(bot.db, guild_id), label="レベル設定", guild_id=guild_id)
+    if level_config is None:
+        features["levels"] = {"unknown": True}
     if level_config is not None:
         rewards = await _safe_call(
             levels_service.rewards(bot.db, guild_id), label="レベル報酬ロール", guild_id=guild_id
@@ -1685,6 +1691,8 @@ async def _catalog_snapshot(bot: DiscordBot, guild: discord.Guild) -> dict[str, 
     welcome_config = await _safe_call(
         welcome_service.get_settings(bot.db, guild_id), label="ウェルカム設定", guild_id=guild_id
     )
+    if welcome_config is None:
+        features["welcome"] = {"unknown": True}
     if welcome_config is not None:
         features["welcome"] = {
             "configured": welcome_config.updated_at is not None,
@@ -1696,6 +1704,8 @@ async def _catalog_snapshot(bot: DiscordBot, guild: discord.Guild) -> dict[str, 
     verify_config = await _safe_call(
         verify_service.get_settings(bot.db, guild_id), label="認証パネルの設定", guild_id=guild_id
     )
+    if verify_config is None:
+        features["verify"] = {"unknown": True}
     if verify_config is not None:
         features["verify"] = {
             "configured": bool(verify_config.created_at or verify_config.updated_at or verify_config.verified_role_id),
@@ -1709,6 +1719,8 @@ async def _catalog_snapshot(bot: DiscordBot, guild: discord.Guild) -> dict[str, 
     tempvoice_config = await _safe_call(
         tempvoice_service.get_settings(bot.db, guild_id), label="自動ボイスチャンネルの設定", guild_id=guild_id
     )
+    if tempvoice_config is None:
+        features["tempvoice"] = {"unknown": True}
     if tempvoice_config is not None:
         features["tempvoice"] = {
             # 削除した設定は「意図的OFF」ではなく「未設定」として扱う（行は残るが使っていない）。
@@ -1723,6 +1735,8 @@ async def _catalog_snapshot(bot: DiscordBot, guild: discord.Guild) -> dict[str, 
     starboard_config = await _safe_call(
         starboard_service.get_config(bot.db, guild_id), label="スターボードの設定", guild_id=guild_id
     )
+    if starboard_config is None:
+        features["starboard"] = {"unknown": True}
     if starboard_config is not None:
         allowed = await _safe_call(
             starboard_service.list_allowed(bot.db, guild_id), label="スターボードの転載元", guild_id=guild_id
@@ -1737,6 +1751,8 @@ async def _catalog_snapshot(bot: DiscordBot, guild: discord.Guild) -> dict[str, 
     sticky_config = await _safe_call(
         sticky_service.get_config(bot.db, guild_id), label="固定メッセージの設定", guild_id=guild_id
     )
+    if sticky_config is None:
+        features["sticky"] = {"unknown": True}
     if sticky_config is not None:
         stickies = await _safe_call(
             sticky_service.list_stickies(bot.db, guild_id), label="固定メッセージ", guild_id=guild_id
@@ -1750,6 +1766,8 @@ async def _catalog_snapshot(bot: DiscordBot, guild: discord.Guild) -> dict[str, 
     backup_config = await _safe_call(
         backup_service.get_config(bot.db, guild_id), label="バックアップの設定", guild_id=guild_id
     )
+    if backup_config is None:
+        features["backup"] = {"unknown": True}
     if backup_config is not None:
         snapshots = await _safe_call(
             backup_service.list_snapshots(bot.db, guild_id), label="バックアップ", guild_id=guild_id
