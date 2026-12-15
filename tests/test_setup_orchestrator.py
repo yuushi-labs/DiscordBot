@@ -188,6 +188,19 @@ def test_changed_item_keys_compares_role_lists_not_order_only():
     assert setup_cog._changed_item_keys({"admin_role_ids": [2]}, current) == {"admin_role_ids"}
 
 
+def test_changed_item_keys_uses_the_base_captured_when_the_screen_opened():
+    """画面を開いた時点の値を基準にすれば、開いている間の別の変更を「触った項目」と取り違えない。"""
+    current = GuildSettings(guild_id=GUILD, preset="strict", log_channel_id=99)
+    draft = {"preset": "standard", "log_channel_id": 10}
+    base = {"preset": "standard", "log_channel_id": 10}
+    # 基準がない（＝保存直前の設定と比べる）と、両方とも「触った項目」になる。
+    assert setup_cog._changed_item_keys(draft, current) == {"preset", "log_channel_id"}
+    # 開いた時点の基準と同じなら、触っていないので保存対象にしない（別の人の変更を巻き戻さない）。
+    assert setup_cog._changed_item_keys(draft, current, base=base) == set()
+    draft = {**draft, "log_channel_id": 20}
+    assert setup_cog._changed_item_keys(draft, current, base=base) == {"log_channel_id"}
+
+
 # --------------------------------------------------------------------------- #
 # 理由残留（ギルドに残してチェックリストに出す）
 # --------------------------------------------------------------------------- #

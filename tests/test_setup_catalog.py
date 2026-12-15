@@ -260,6 +260,38 @@ def test_deleted_moderator_roles_are_a_manual_action():
     assert "見つかりません" in item.reason
 
 
+def test_deleted_exempt_roles_are_a_manual_action():
+    """除外ロールに削除済みのロールが残っていても「完了」にしない（詳細と状態を食い違わせない）。"""
+    snapshot = _snapshot(
+        settings={"exists": True, "preset": "standard", "admin_role_ids": [2], "exempt_role_ids": [777]},
+    )
+    item = _status(snapshot, "mod_roles")
+    assert item.status is setup_catalog.FeatureStatus.MANUAL
+    assert "除外ロールのうち 1 件" in item.reason
+
+
+def test_unreadable_tickets_and_announce_are_not_shown_as_unset():
+    """チケット・定期アナウンスを読めなかったときは「未設定」ではなく「読み取れませんでした」にする。"""
+    snapshot = _snapshot(features={"tickets": {"unknown": True}, "announce": {"unknown": True}})
+    for key in ("tickets", "announce"):
+        item = _status(snapshot, key)
+        assert item.status is setup_catalog.FeatureStatus.MANUAL, key
+        assert "読み取れませんでした" in item.detail, key
+
+
+def test_blocked_reason_keeps_the_evaluator_reason():
+    """残留理由（保存できなかった）を、評価器の理由を消さずに併記する。"""
+    snapshot = _snapshot(
+        settings={"exists": True, "preset": "standard", "admin_role_ids": []},
+        blocked={"admin_role_ids": "権限が足りません。"},
+    )
+    item = _status(snapshot, "mod_roles")
+    assert item.status is setup_catalog.FeatureStatus.MANUAL
+    assert "Step 3" in item.reason
+    assert "前回の保存で適用できませんでした" in item.reason
+    assert "権限が足りません" in item.reason
+
+
 def test_deleted_welcome_channel_is_a_manual_action():
     snapshot = _snapshot(
         features={"welcome": {"configured": True, "enabled": True, "channel_id": 555, "auto_role_ids": []}},

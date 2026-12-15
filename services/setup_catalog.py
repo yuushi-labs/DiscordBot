@@ -517,11 +517,19 @@ def _eval_mod_roles(snapshot: Mapping[str, Any]) -> FeatureState:
     if guild_id is not None and guild_id in admin:
         detail += "\n`@everyone` はモデレーターとして扱いません（保存時に除外されます）。"
     missing = _missing_roles(snapshot, admin)
-    if missing:
+    missing_exempt = _missing_roles(snapshot, exempt)
+    if missing or missing_exempt:
+        # 除外ロールも「役割の一覧」として保存済みの値なので、削除されていれば同じく要手動対応にする
+        # （管理者/Mod だけを見ると、詳細では「見つかりません」と出るのに完了、という食い違いになる）。
+        parts = []
+        if missing:
+            parts.append(f"管理者/Mod ロールのうち {len(missing)} 件")
+        if missing_exempt:
+            parts.append(f"除外ロールのうち {len(missing_exempt)} 件")
         return FeatureState(
             FeatureStatus.MANUAL,
             detail,
-            f"管理者/Mod ロールのうち {len(missing)} 件が見つかりません（削除された可能性があります）。"
+            f"{'・'.join(parts)}が見つかりません（削除された可能性があります）。"
             "`/setup` の Step 3（ダッシュボードの「ロール変更」）で選び直してください。",
         )
     return FeatureState(FeatureStatus.COMPLETE, detail)
@@ -951,7 +959,9 @@ def _blocked_features(snapshot: Mapping[str, Any]) -> dict[str, str]:
 def _apply_blocked(item: FeatureItem, reason: str) -> FeatureItem:
     """前回の保存で適用できなかった項目を「要手動対応」として残す（理由残留）。"""
     note = f"前回の保存で適用できませんでした: {reason}"
-    return FeatureItem(spec=item.spec, status=FeatureStatus.MANUAL, detail=item.detail, reason=note)
+    # 評価器・プリフライトが出した理由（例: 通知先が未設定／権限不足）を消さずに併記する。
+    merged = f"{item.reason}／{note}" if item.reason else note
+    return FeatureItem(spec=item.spec, status=FeatureStatus.MANUAL, detail=item.detail, reason=merged)
 
 
 def tracked_permissions() -> tuple[str, ...]:
