@@ -965,10 +965,10 @@ def spec_of(key: str) -> FeatureSpec | None:
 
 # カタログの機能キー → スナップショットの設定キー（読み取りに失敗した機能を「未設定」と
 # 混ぜないために使う。読めなかったことを「一度も設定していない」と読み替えない）。
+# ギルド設定（AI 監視・不正 Bot 監視）はスナップショット全体の読み取りに含まれるため、
+# ここには個別の設定を持つ機能だけを並べる。
 SNAPSHOT_FEATURE_KEYS: dict[str, str] = {
     "audit_log": "logging",
-    "ai_moderation": "settings",
-    "bot_guard": "settings",
     "welcome": "welcome",
     "verify": "verify",
     "levels": "levels",
@@ -987,11 +987,6 @@ def _unreadable(snapshot: Mapping[str, Any], key: str) -> bool:
     if snapshot_key is None:
         return False
     return bool(_feature(snapshot, snapshot_key).get("unknown"))
-
-
-@dataclass(frozen=True, slots=True)
-class _Unknown:
-    """読み取りに失敗した設定（評価器はこれを見て「確認できません」を返す）。"""
 
 
 def build_checklist(snapshot: Mapping[str, Any]) -> Checklist:
