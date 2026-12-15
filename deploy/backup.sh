@@ -117,18 +117,22 @@ else
     done
 fi
 
-stamp=$(date '+%Y%m%d-%H%M%S')
-# 一時ファイルは一意な名前で作る（同じ秒に 2 本走っても互いを消さない）。
-tmp=$(mktemp "${BACKUP_DIR}/.discordbot-${stamp}-XXXXXX.tmp") || fail "一時ファイルを作れません: ${BACKUP_DIR}"
 # EXIT トラップは 1 つだけ（bash は後から設定したものが前のものを置き換える）。
-# 一時ファイルと、flock の無い環境のロックディレクトリをまとめて片付ける。
+# ロックを取った直後に設定し、一時ファイルの作成に失敗してもロックを残さない。
+tmp=""
 cleanup() {
-    rm -f "${tmp}"
+    if [ -n "${tmp}" ]; then
+        rm -f "${tmp}"
+    fi
     if [ -n "${lockdir:-}" ]; then
         rmdir "${lockdir}" 2>/dev/null || true
     fi
 }
 trap cleanup EXIT
+
+stamp=$(date '+%Y%m%d-%H%M%S')
+# 一時ファイルは一意な名前で作る（同じ秒に 2 本走っても互いを消さない）。
+tmp=$(mktemp "${BACKUP_DIR}/.discordbot-${stamp}-XXXXXX.tmp") || fail "一時ファイルを作れません: ${BACKUP_DIR}"
 
 # 公開名は日時。同じ秒に複数作られたときは -1, -2 ... を付ける（世代整理で数値として扱う）。
 dest="${BACKUP_DIR}/discordbot-${stamp}.db"
