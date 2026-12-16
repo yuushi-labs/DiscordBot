@@ -825,23 +825,6 @@ def partial_result_embed(
     return warning_embed("一部だけ保存しました", "\n".join(lines) + reminder + tail)
 
 
-def _reasons_still_valid(
-    draft: Mapping[str, Any],
-    settings: GuildSettings,
-    skipped: Mapping[str, str],
-) -> dict[str, str]:
-    """保存後の設定で値が入っている項目の失敗理由は残さない。
-
-    理由を残すまでの間に、別の管理者の保存で同じ値が入っていることがある。古い失敗理由で
-    「要手動対応」に戻さないよう、理由を確定する直前に最新の設定と比べる。
-    """
-    return {
-        key: reason
-        for key, reason in skipped.items()
-        if key not in draft or not _value_saved(settings, key, draft[key])
-    }
-
-
 async def _finish_setup(interaction: discord.Interaction, bot: DiscordBot, session) -> None:
     """下書きを部分適用で保存し、ダッシュボードへ戻る（ウィザード完了・ダッシュボード編集の共通経路）。"""
     await interaction.response.defer()
