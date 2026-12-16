@@ -238,6 +238,19 @@ def _granted_permissions(snapshot: Mapping[str, Any]) -> int:
     return _int(snapshot.get("bot_permissions")) or 0
 
 
+def bot_missing_permissions(snapshot: Mapping[str, Any], permissions: Iterable[str]) -> list[str]:
+    """渡した権限のうち Bot に無いもの（`administrator` は全権限を持つものとして扱う）。
+
+    カタログが「その設定のときにだけ要る権限」を判定するために使う（コアの権限は含めない）。
+    実行側が同じ権限で拒否する動作（例: Webhook の自動削除は `manage_webhooks` が要る）を、
+    チェックリストでも「権限不足」として見せるための入口。
+    """
+    granted = _granted_permissions(snapshot)
+    if granted & PERMISSION_BITS["administrator"]:
+        return []
+    return [name for name in dict.fromkeys(permissions) if not granted & PERMISSION_BITS.get(name, 0)]
+
+
 def _missing_permissions(snapshot: Mapping[str, Any], permissions: Iterable[str]) -> list[str]:
     """足りない権限の並び（管理者 `administrator` は全権限を持つものとして扱う）。"""
     granted = _granted_permissions(snapshot)

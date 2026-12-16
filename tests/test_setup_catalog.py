@@ -773,3 +773,120 @@ def test_welcome_channel_without_send_permission_is_a_manual_action():
     item = _status(snapshot, "welcome")
     assert item.status is setup_catalog.FeatureStatus.MANUAL
     assert "Bot が通知先に投稿できません" in item.reason
+
+
+# --------------------------------------------------------------------------- #
+# 3 回目のレビュー（CodeRabbit 21 件）の回帰: 実行側が拒否する条件を診断に含める
+# --------------------------------------------------------------------------- #
+def test_webhook_auto_delete_without_the_permission_is_manual():
+    """Webhook の自動削除が ON で「Webhook の管理」が無ければ、実行側は削除できない。"""
+    snapshot = _snapshot(
+        features={"bot_guard": {}},
+        settings={
+            "exists": True,
+            "preset": "standard",
+            "dry_run": True,
+            "log_channel_id": LOG_CHANNEL,
+            "bot_webhook_guard_enabled": True,
+            "webhook_auto_delete_enabled": True,
+        },
+        bot_permissions=(ALL_BITS & ~BITS["manage_webhooks"]),
+    )
+    item = _status(snapshot, "bot_guard")
+    assert item.status is setup_catalog.FeatureStatus.MANUAL
+    assert "Webhook の管理" in item.reason
+
+
+def test_webhook_auto_delete_permission_is_not_required_when_auto_delete_is_off():
+    snapshot = _snapshot(
+        features={"bot_guard": {}},
+        settings={
+            "exists": True,
+            "preset": "standard",
+            "dry_run": True,
+            "log_channel_id": LOG_CHANNEL,
+            "bot_webhook_guard_enabled": True,
+            "webhook_auto_delete_enabled": False,
+        },
+        bot_permissions=(ALL_BITS & ~BITS["manage_webhooks"]),
+    )
+    assert _status(snapshot, "bot_guard").status is setup_catalog.FeatureStatus.COMPLETE
+
+
+def test_removed_tempvoice_category_is_manual_but_unset_category_follows_the_hub():
+    feature = {"configured": True, "enabled": True, "hub_channel_id": 50, "panel_channel_id": 51}
+    channels = [
+        {"id": 50, "name": "ハブ", "type": "voice", "private": True, "bot_can_send": True},
+        {"id": 51, "name": "panel", "type": "text", "private": True, "bot_can_send": True},
+    ]
+    removed = _snapshot(features={"tempvoice": {**feature, "category_id": 77}}, channels=channels)
+    item = _status(removed, "tempvoice")
+    assert item.status is setup_catalog.FeatureStatus.MANUAL
+    assert "カテゴリ" in item.reason
+
+    follows_hub = _snapshot(features={"tempvoice": {**feature, "category_id": None}}, channels=channels)
+    assert _status(follows_hub, "tempvoice").status is setup_catalog.FeatureStatus.COMPLETE
+
+    wrong_type = _snapshot(
+        features={"tempvoice": {**feature, "category_id": 51}},
+        channels=[*channels, {"id": 51, "name": "panel", "type": "text", "private": True, "bot_can_send": True}],
+    )
+    assert _status(wrong_type, "tempvoice").status is setup_catalog.FeatureStatus.MANUAL
+
+
+def test_starboard_destination_without_send_permission_is_manual():
+    snapshot = _snapshot(
+        features={
+            "starboard": {
+                "configured": True,
+                "enabled": True,
+                "board_channel_id": 60,
+                "allowed_channels": 1,
+                "allowed_channel_ids": [61],
+            }
+        },
+        channels=[
+            {"id": 60, "name": "starboard", "type": "text", "private": False, "bot_can_send": False},
+            {"id": 61, "name": "general", "type": "text", "private": False, "bot_can_send": True},
+        ],
+    )
+    item = _status(snapshot, "starboard")
+    assert item.status is setup_catalog.FeatureStatus.MANUAL
+    assert "投稿できません" in item.reason
+
+
+def test_ticket_panels_are_judged_per_panel_not_by_mixing_channels_and_posts():
+    """投稿先が使えるパネルと、投稿が残っているパネルが別々なら「完了」にしない。"""
+    snapshot = _snapshot(
+        features={
+            "tickets": {
+                "panels": 2,
+                "panels_detail": [
+                    {"channel_id": 70, "present": False},  # 使えるが投稿が消えている
+                    {"channel_id": 71, "present": True},  # 投稿は残っているがチャンネルが無い
+                ],
+            }
+        },
+        channels=[{"id": 70, "name": "tickets", "type": "text", "private": False, "bot_can_send": True}],
+    )
+    item = _status(snapshot, "tickets")
+    assert item.status is setup_catalog.FeatureStatus.MANUAL
+    assert "投稿が見つかりません" in item.reason
+
+
+def test_ticket_panel_with_a_usable_channel_and_a_live_post_is_complete():
+    snapshot = _snapshot(
+        features={"tickets": {"panels": 2, "panels_detail": [{"channel_id": 70, "present": True}]}},
+        channels=[{"id": 70, "name": "tickets", "type": "text", "private": False, "bot_can_send": True}],
+    )
+    assert _status(snapshot, "tickets").status is setup_catalog.FeatureStatus.COMPLETE
+
+
+def test_ticket_panel_that_could_not_be_checked_is_not_treated_as_deleted():
+    snapshot = _snapshot(
+        features={"tickets": {"panels": 1, "panels_detail": [{"channel_id": 70, "present": None}]}},
+        channels=[{"id": 70, "name": "tickets", "type": "text", "private": False, "bot_can_send": True}],
+    )
+    item = _status(snapshot, "tickets")
+    assert item.status is setup_catalog.FeatureStatus.COMPLETE
+    assert "確認できませんでした" in item.reason

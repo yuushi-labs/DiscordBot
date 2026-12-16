@@ -415,6 +415,23 @@ async def get_panel_by_channel(db: Database, guild_id: int, channel_id: int) -> 
     return _panel_row(row) if row else None
 
 
+async def list_all_panels(db: Database, guild_id: int) -> list[TicketPanel]:
+    """ギルドのパネルを**すべて**返す（診断用。一覧・オートコンプリートの上限を掛けない）。
+
+    `list_panels()` は表示用に新しい順の最大 `MAX_LISTED_PANELS` 件だけを返すため、それを
+    診断に使うと 51 件目以降のパネルを見落とす（投稿が残っているのに「投稿がありません」と
+    表示し得る）。チェックリストのような「設定の実在を確かめる」用途だけがこれを使う。
+    """
+    async with db.read() as conn:
+        cursor = await conn.execute(
+            "SELECT * FROM ticket_panels WHERE guild_id = ? ORDER BY created_at DESC, rowid DESC",
+            (int(guild_id),),
+        )
+        rows = await cursor.fetchall()
+        await cursor.close()
+    return [_panel_row(row) for row in rows]
+
+
 async def list_panels(db: Database, guild_id: int, *, limit: int = MAX_LISTED_PANELS) -> list[TicketPanel]:
     """ギルドのパネルを新しい順に返す（オートコンプリート・一覧用）。"""
     safe_limit = max(1, min(int(limit), MAX_LISTED_PANELS))

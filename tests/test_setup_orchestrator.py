@@ -9,7 +9,7 @@ import discord
 import pytest
 
 from cogs import setup as setup_cog
-from services import guild_settings, setup_catalog, setup_state, tuning
+from services import guild_settings, setup_apply, setup_catalog, setup_state, tuning
 from services.database import Database
 from services.guild_settings import GuildSettings
 
@@ -661,7 +661,11 @@ async def test_settings_update_returns_committed_values_without_a_later_read(db:
     updated = await guild_settings.update_settings(db, GUILD, preset="strict")
 
     assert updated.preset == "strict"
-    # 保存の判断に使う 1 回だけ読み、commit 後に読み直していない。
+    # 戻り値はトランザクション内で確定した値で、DB にも同じ値が入っている。
+    stored = await real_get_settings(db, GUILD)
+    assert stored.preset == "strict"
+    # 読み取りの「回数」ではなく、**commit 後に読み直していない**ことを見る
+    # （2 回目以降の読み取りは失敗するので、読み直す実装なら例外で落ちる）。
     assert calls["count"] == 1
 
 
@@ -830,3 +834,292 @@ def test_feature_line_keeps_the_hint_even_with_a_300_character_reason():
     line = setup_cog._feature_line(item)
     assert len(line) <= setup_cog.FEATURE_LINE_LIMIT
     assert "始め方:" in line
+
+
+# --------------------------------------------------------------------------- #
+# 3 回目のレビュー（CodeRabbit 21 件）の回帰
+# --------------------------------------------------------------------------- #
+def _embed_body(embed: discord.Embed) -> str:
+    if embed.fields:
+        return "\n".join(field.value for field in embed.fields)
+    return embed.description or ""
+
+
+def test_result_embed_reports_a_reason_update_failure_even_when_everything_saved():
+    """全項目を保存できても、チェックリストの理由を更新できなければ知らせる。"""
+    embed = setup_cog.partial_result_embed(["preset"], {}, reasons_saved=False)
+
+    body = _embed_body(embed)
+    assert "要手動対応" in body and "更新できませんでした" in body
+    # 保存そのものは成功しているので、失敗の見出しにはしない。
+    assert "保存しました" in embed.title
+
+
+def test_result_embed_only_points_at_reasons_that_were_actually_recorded():
+    """理由が残らなかった項目を「チェックリストに残ります」と案内しない。"""
+    embed = setup_cog.partial_result_embed(
+        ["preset"], {"ai_moderation_enabled": "管理者だけが変更できます。"}, blocked_keys=set()
+    )
+
+    assert "チェックリストに「要手動対応」として残ります" not in _embed_body(embed)
+
+
+def test_result_embed_warns_when_the_retry_draft_could_not_be_kept():
+    embed = setup_cog.partial_result_embed(["preset"], {"log_channel_id": "公開です。"}, retry_draft_lost=True)
+
+    body = _embed_body(embed)
+    assert "再試行用の入力内容を残せませんでした" in body
+    assert "次に設定を保存するときに、自動で記録し直します" not in body
+
+
+async def test_retry_pending_assets_does_not_return_recorded_assets_when_the_session_update_fails(
+    bot, db: Database, monkeypatch
+):
+    """記録に成功した作成物を、セッションの更新失敗で「未記録」に戻さない。"""
+    from services import setup_sessions
+
+    await setup_sessions.create(db, message_id=42, guild_id=GUILD, step="dashboard", draft={})
+    session = await setup_sessions.get(db, 42)
+    await setup_cog._remember_pending_asset(
+        bot, session, kind=setup_state.KIND_LOG_CHANNEL, asset_id=321, name="mod-log", created_by=7
+    )
+    session = await setup_sessions.get(db, 42)
+
+    async def boom(*args, **kwargs):
+        raise RuntimeError("db down")
+
+    monkeypatch.setattr(setup_sessions, "update", boom)
+
+    remaining = await setup_cog._retry_pending_assets(bot, _guild(), session)
+
+    assert remaining == []
+    assert [asset.asset_id for asset in await setup_state.list_assets(db, GUILD)] == [321]
+
+
+async def test_a_failed_retry_draft_drops_the_stale_session(bot, db: Database, monkeypatch):
+    """再試行用の下書きを残せなかったら、古い下書きからの再開を残さない（別の管理者の変更を巻き戻さない）。"""
+    from services import setup_sessions
+
+    await guild_settings.update_settings(db, GUILD, preset="standard")
+    await setup_sessions.create(
+        db,
+        message_id=77,
+        guild_id=GUILD,
+        step="dashboard",
+        draft={
+            "log_channel_id": 999,  # 公開チャンネル（保存できない）
+            "_settings_base": {"preset": "standard", "log_channel_id": None},
+            "_ai_base": {},
+        },
+    )
+    interaction = SimpleNamespace(
+        guild=_guild(),
+        user=_member(),
+        response=SimpleNamespace(defer=AsyncMock()),
+        followup=SimpleNamespace(send=AsyncMock()),
+        edit_original_response=AsyncMock(),
+    )
+
+    async def boom(*args, **kwargs):
+        raise RuntimeError("db down")
+
+    monkeypatch.setattr(setup_sessions, "replace_draft", boom)
+
+    await setup_cog._finish_setup(interaction, bot, await setup_sessions.get(db, 77))
+
+    # 古い下書きは残さない（残すと、次の保存で保存済みの値を古い値へ戻し得る）。
+    assert await setup_sessions.get(db, 77) is None
+    embed = interaction.followup.send.await_args.kwargs["embed"]
+    assert "再試行用の入力内容を残せませんでした" in _embed_body(embed)
+
+
+async def test_restart_keeps_the_assets_that_still_need_recording(bot, db: Database):
+    """「最初からやり直す」で、記録できていない作成物の ID を失わない。"""
+    from services import setup_sessions
+
+    await guild_settings.update_settings(db, GUILD, preset="standard")
+    settings = await guild_settings.get_settings(db, GUILD)
+    draft = setup_cog._draft_from_settings(settings)
+    draft[setup_cog.PENDING_ASSET_KEY] = [
+        {"kind": setup_state.KIND_LOG_CHANNEL, "asset_id": 55, "name": "mod-log", "created_by": 7}
+    ]
+    await setup_sessions.create(db, message_id=99, guild_id=GUILD, step="dashboard", draft=draft)
+    guild = _guild()
+    guild.name = "テスト"
+    guild.member_count = 3
+    interaction = SimpleNamespace(
+        guild=guild,
+        user=_member(),
+        response=SimpleNamespace(defer=AsyncMock(), edit_message=AsyncMock(), send_message=AsyncMock()),
+    )
+    monkeypatch = pytest.MonkeyPatch()
+    monkeypatch.setattr(setup_cog, "ensure_setup_operator", AsyncMock(return_value=True))
+    monkeypatch.setattr(setup_cog, "_get_or_create_session", AsyncMock(return_value=await setup_sessions.get(db, 99)))
+    try:
+        view = setup_cog.DashboardView(bot)
+        button = next(child for child in view.children if getattr(child, "custom_id", "") == "setup:dashboard:restart")
+        await button.callback(interaction)
+    finally:
+        monkeypatch.undo()
+
+    kept = await setup_sessions.get(db, 99)
+    assert kept is not None
+    assert kept.draft[setup_cog.PENDING_ASSET_KEY] == [
+        {"kind": setup_state.KIND_LOG_CHANNEL, "asset_id": 55, "name": "mod-log", "created_by": 7}
+    ]
+
+
+async def test_panel_states_skips_live_checks_for_the_dashboard_summary(monkeypatch):
+    """ダッシュボードの集計では投稿の実在を確かめず、チェックリストを開いたときだけ確かめる。"""
+    calls: list[tuple[int, int]] = []
+
+    async def fake_present(guild, channel_id, message_id):
+        calls.append((channel_id, message_id))
+        return True
+
+    monkeypatch.setattr(setup_cog, "_message_present", fake_present)
+    panels = [SimpleNamespace(channel_id=70, message_id=901), SimpleNamespace(channel_id=71, message_id=902)]
+
+    shallow = await setup_cog._panel_states(_guild(), panels, deep=False)
+
+    assert calls == []
+    assert [entry["present"] for entry in shallow] == [None, None]
+
+    deep = await setup_cog._panel_states(_guild(), panels, deep=True)
+
+    # メンバーが押せる投稿が 1 件見つかれば、残りは確かめない（直列の通信を増やさない）。
+    assert calls == [(70, 901)]
+    assert [entry["present"] for entry in deep] == [True, None]
+
+
+def test_save_groups_commits_the_dry_run_before_the_roles_when_turning_it_on():
+    """ドライランを ON にする保存は、ロール群より先に `dry_run` を確定させる。"""
+    dirty = {"quarantine_role_id", "log_channel_id", "dry_run"}
+    ordered = setup_apply.save_groups(dirty, dry_run_first=True)
+
+    assert ordered[0] == ["dry_run"]
+    assert ordered[1] == ["quarantine_role_id"]
+
+
+async def test_turning_the_dry_run_on_saves_it_before_the_quarantine_role(bot, db: Database, monkeypatch):
+    """ドライラン ON の保存に失敗したら、隔離ロールは変えない（実処置が動く状態を残さない）。"""
+    await guild_settings.update_settings(db, GUILD, preset="standard", dry_run=False)
+    calls: list[list[str]] = []
+    real_apply = setup_cog._apply_draft
+
+    async def flaky_apply(bot_, guild_id, subset, **kwargs):
+        calls.append(sorted(subset))
+        if "dry_run" in subset:
+            raise ValueError("ドライランを保存できませんでした")
+        return await real_apply(bot_, guild_id, subset, **kwargs)
+
+    monkeypatch.setattr(setup_cog, "_apply_draft", flaky_apply)
+    guild = _guild(_role(999, name="隔離"))
+    draft = {"preset": "standard", "dry_run": True, "quarantine_role_id": 999}
+
+    applied, skipped = await setup_cog._save_draft_partially(bot, guild, draft, actor=_member(administrator=True))
+
+    assert calls[0] == ["dry_run"]
+    assert "quarantine_role_id" not in applied
+    assert "ドライラン" in skipped["quarantine_role_id"]
+    settings = await guild_settings.get_settings(db, GUILD)
+    assert settings.quarantine_role_id is None
+    assert settings.dry_run is False
+
+
+async def test_a_non_admin_ai_change_is_not_kept_for_another_admin_to_apply(bot, db: Database):
+    """権限のない人の AI の入力を再試行用に残さない（別の管理者の保存で有効にならない）。"""
+    from services import setup_sessions
+
+    await guild_settings.update_settings(db, GUILD, preset="standard")
+    await setup_sessions.create(
+        db,
+        message_id=55,
+        guild_id=GUILD,
+        step="dashboard",
+        draft={
+            "ai_moderation_enabled": True,
+            "_settings_base": {"preset": "standard"},
+            "_ai_base": {"ai_moderation_enabled": False},
+        },
+    )
+    interaction = SimpleNamespace(
+        guild=_guild(),
+        user=_member(administrator=False),
+        response=SimpleNamespace(defer=AsyncMock()),
+        followup=SimpleNamespace(send=AsyncMock()),
+        edit_original_response=AsyncMock(),
+    )
+
+    await setup_cog._finish_setup(interaction, bot, await setup_sessions.get(db, 55))
+
+    kept = await setup_sessions.get(db, 55)
+    assert kept is not None
+    assert "ai_moderation_enabled" not in kept.draft
+    # 理由（管理者だけが変更できる）は結果に残す。
+    embed = interaction.followup.send.await_args.kwargs["embed"]
+    assert "管理者" in _embed_body(embed)
+    # 保存そのものも行われていない。
+    assert (await guild_settings.get_settings(db, GUILD)).ai_moderation_enabled is False
+
+
+async def test_the_save_result_is_sent_before_the_dashboard_is_redrawn(bot, db: Database):
+    """保存の結果を、ダッシュボードの集計（遅くなり得る）の完了待ちにしない。"""
+    from services import setup_sessions
+
+    await guild_settings.update_settings(db, GUILD, preset="standard")
+    await setup_sessions.create(
+        db,
+        message_id=56,
+        guild_id=GUILD,
+        step="dashboard",
+        draft={"preset": "strict", "_settings_base": {"preset": "standard"}},
+    )
+    events: list[str] = []
+
+    async def send(**kwargs):
+        events.append("result")
+
+    async def redraw(**kwargs):
+        events.append("dashboard")
+
+    guild = _guild()
+    guild.name = "テスト"
+    guild.member_count = 3
+    interaction = SimpleNamespace(
+        guild=guild,
+        user=_member(administrator=True),
+        response=SimpleNamespace(defer=AsyncMock()),
+        followup=SimpleNamespace(send=send),
+        edit_original_response=redraw,
+    )
+
+    await setup_cog._finish_setup(interaction, bot, await setup_sessions.get(db, 56))
+
+    assert events[:2] == ["result", "dashboard"]
+
+
+async def test_a_held_quarantine_role_does_not_block_the_other_roles(bot, db: Database):
+    """個別に保留にした隔離ロールの重なりで、保存できる他のロールまで止めない。"""
+    await guild_settings.update_settings(db, GUILD, preset="standard", quarantine_role_id=100)
+    above = _role(200, name="Bot以上", position=55)
+    current_quarantine = _role(100, name="隔離")
+    admin_role = _role(300, name="管理者")
+    guild = _guild(above, current_quarantine, admin_role)
+    base = {"quarantine_role_id": 100, "admin_role_ids": [], "exempt_role_ids": []}
+    draft = {
+        "quarantine_role_id": 200,  # Bot より上なので単独で保留になる
+        "admin_role_ids": [300],
+        "exempt_role_ids": [100],  # 現在のまま残る隔離ロールと重なる
+        "_settings_base": base,
+    }
+
+    applied, skipped = await setup_cog._save_draft_partially(
+        bot, guild, draft, actor=_member(administrator=True), base=base
+    )
+
+    # 隔離と除外は保留、管理者ロールだけは保存できる。
+    assert "quarantine_role_id" in skipped
+    assert "exempt_role_ids" in skipped
+    assert applied == ["admin_role_ids"]
+    assert (await guild_settings.get_settings(db, GUILD)).admin_role_ids == [300]

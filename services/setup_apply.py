@@ -117,13 +117,23 @@ def changed_item_keys(
     return changed
 
 
-def save_groups(dirty: set[str]) -> list[list[str]]:
-    """保存するまとまり（`dirty` に含まれる項目だけ）を、保存する順に返す。"""
+def save_groups(dirty: set[str], *, dry_run_first: bool = False) -> list[list[str]]:
+    """保存するまとまり（`dirty` に含まれる項目だけ）を、保存する順に返す。
+
+    `dry_run_first=True`（**ドライランを OFF → ON にする保存**）のときは `dry_run` だけを
+    先頭のまとまりにする。ロール群を先に確定させると、基本設定の保存に失敗したときに
+    「新しい隔離ロール＋ドライラン OFF」＝実際に処置が動く状態が残り得るため、試験運用への
+    切り替えを先に確定させる（ON に戻すのは安全側なので、他の項目の順は変えない）。
+    """
     groups: list[list[str]] = []
     for keys in SAVE_GROUP_KEYS:
         present = [key for key in keys if key in dirty]
+        if dry_run_first and "dry_run" in present:
+            present = [key for key in present if key != "dry_run"]
         if present:
             groups.append(present)
+    if dry_run_first and "dry_run" in dirty:
+        groups.insert(0, ["dry_run"])
     return groups
 
 

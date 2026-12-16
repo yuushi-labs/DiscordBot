@@ -658,10 +658,22 @@ def _eval_bot_guard(snapshot: Mapping[str, Any]) -> FeatureState:
     settings = _settings(snapshot) or {}
     bot_add = bool(settings.get("anti_bot_add_enabled"))
     webhook = bool(settings.get("bot_webhook_guard_enabled"))
+    auto_delete = bool(settings.get("webhook_auto_delete_enabled"))
     if bot_add or webhook:
+        detail = f"不正な Bot 追加の監視: {_on_off(bot_add)}／外部 Bot・Webhook の監視: {_on_off(webhook)}"
+        # Webhook の自動削除は `manage_webhooks` が無いと実行できない（実行側は権限を見て
+        # 削除をあきらめる）。ON のときだけ必要権限として数え、OFF のときに要求しない。
+        if webhook and auto_delete and setup_preflight.bot_missing_permissions(snapshot, ("manage_webhooks",)):
+            return FeatureState(
+                FeatureStatus.MANUAL,
+                detail + "（Webhook の自動削除: ON）",
+                "Webhook の自動削除が ON ですが、Bot に「Webhook の管理」の権限がないため、"
+                "許可していない Webhook を削除できません。Discord のサーバー設定 → ロール で権限を付けるか、"
+                "`/antibot` で自動削除を OFF にしてください。",
+            )
         return FeatureState(
             FeatureStatus.COMPLETE,
-            f"不正な Bot 追加の監視: {_on_off(bot_add)}／外部 Bot・Webhook の監視: {_on_off(webhook)}",
+            detail,
         )
     return FeatureState(
         FeatureStatus.UNSET,
@@ -787,6 +799,48 @@ def _eval_tickets(snapshot: Mapping[str, Any]) -> FeatureState:
     panels = _int(config.get("panels")) or 0
     if panels:
         detail = f"パネル {panels} 件を設置済み"
+        # パネルごとに「投稿先が使えるか」と「投稿が実在するか」を組にして判定する
+        # （別々のパネルの条件を組み合わせて「完了」にしない）。
+        entries = config.get("panels_detail")
+        if isinstance(entries, list) and entries:
+            missing_channel = False
+            missing_post = False
+            unconfirmed = False
+            for entry in entries:
+                if not isinstance(entry, Mapping):
+                    continue
+                if not _channel_usable(snapshot, _int(entry.get("channel_id"))):
+                    missing_channel = True
+                    continue
+                presence = entry.get("present")
+                if presence is True:
+                    return FeatureState(FeatureStatus.COMPLETE, detail)
+                if presence is None:
+                    unconfirmed = True
+                else:
+                    missing_post = True
+            if unconfirmed:
+                # 確認できなかったことと、確認できて存在することを混同しない（削除とは決めつけない）。
+                return FeatureState(
+                    FeatureStatus.COMPLETE,
+                    detail,
+                    "パネルの投稿を確認できませんでした（一時的なエラーの可能性があります）。"
+                    "「📋 チェックリストを読み直す」で再確認してください。",
+                )
+            if missing_post:
+                # チャンネルが残っていても、パネルの投稿（押せるボタン）が消えていれば開けない。
+                return FeatureState(
+                    FeatureStatus.MANUAL,
+                    detail,
+                    "パネルの投稿が見つかりません（削除された可能性があります）。`/ticket panel` で設置し直してください。",
+                )
+            if missing_channel:
+                return FeatureState(
+                    FeatureStatus.MANUAL,
+                    detail,
+                    "パネルを設置したチャンネルが見つかりません（削除された可能性があります）。"
+                    "`/ticket panel` で設置し直してください。",
+                )
         channel_ids = _int_list(config.get("panel_channel_ids"))
         # 投稿先が分かれば、実際にメンバーが押せるパネルが残っているかまで確かめる。
         if channel_ids and not any(_channel_usable(snapshot, channel_id) for channel_id in channel_ids):
@@ -843,6 +897,24 @@ def _eval_tempvoice(snapshot: Mapping[str, Any]) -> FeatureState:
                 f"ON・ハブ VC: {_channel_label(snapshot, hub)}",
                 "ハブにはボイスチャンネルを指定してください（部屋を作れません）。`/tempvoice setup` で選び直してください。",
             )
+        # 部屋を作るカテゴリを明示している場合は、そのカテゴリが実在し種別も正しいかを見る
+        # （消えていると実行側は部屋の作成を中止する）。未指定ならハブのカテゴリに従う。
+        category = _int(config.get("category_id"))
+        if category is not None:
+            category_row = _channel_row(snapshot, category)
+            if category_row is None:
+                return FeatureState(
+                    FeatureStatus.MANUAL,
+                    f"ON・ハブ VC: {_channel_label(snapshot, hub)}",
+                    "部屋を作るカテゴリが見つかりません（削除された可能性があります）。"
+                    "`/tempvoice setup` でカテゴリを選び直すか、未指定（ハブと同じカテゴリ）にしてください。",
+                )
+            if str(category_row.get("type") or "") != "category":
+                return FeatureState(
+                    FeatureStatus.MANUAL,
+                    f"ON・ハブ VC: {_channel_label(snapshot, hub)}",
+                    "部屋を作る場所にはカテゴリを指定してください（部屋を作れません）。`/tempvoice setup` で選び直してください。",
+                )
         return FeatureState(FeatureStatus.COMPLETE, f"ON・ハブ VC: {_channel_label(snapshot, hub)}")
     if config.get("enabled"):
         return FeatureState(
@@ -907,6 +979,16 @@ def _eval_starboard(snapshot: Mapping[str, Any]) -> FeatureState:
                 FeatureStatus.MANUAL,
                 detail,
                 "転載先のチャンネルが見つかりません（削除された可能性があります）。`/starboard channel` で選び直してください。",
+            )
+        board_row = _channel_row(snapshot, board)
+        if board_row is not None and board_row.get("bot_can_send") is False:
+            # ギルド全体の権限が足りていても、転載先のチャンネル権限で送信を拒否されていれば
+            # 転載できない（実行側は投稿をあきらめる。プリフライトのギルド権限では見えない）。
+            return FeatureState(
+                FeatureStatus.MANUAL,
+                detail,
+                "転載先のチャンネルに投稿できません（Bot の「メッセージを送信」権限がありません）。"
+                "Discord のチャンネル設定で権限を付けるか、`/starboard channel` で別のチャンネルを選んでください。",
             )
         if not allowed:
             return FeatureState(
