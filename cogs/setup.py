@@ -602,6 +602,10 @@ async def _apply_draft(
         ),
         # 検証した基準のログチャンネル（検証後に別の保存が直していれば上書きしない）。
         log_channel_checked_against=current.log_channel_id,
+        # ドライラン ON のまま隔離ロールを設定する保存は、トランザクション内でドライランが
+        # OFF に変わっていたら隔離ロールを書かない（別の保存が実処置を有効にしたあとに、
+        # 解除の認可・再検証を経ていない値を有効にしない）。
+        quarantine_requires_dry_run=("quarantine_role_id" in changes and current.dry_run and "dry_run" not in changes),
         **changes,
     )
 
@@ -2128,11 +2132,14 @@ async def _catalog_snapshot(bot: DiscordBot, guild: discord.Guild, *, deep: bool
         features["verify"] = {"unknown": True}
     if verify_config is not None:
         if (
-            verify_config.posted
+            deep
+            and verify_config.posted
             and verify_config.posted_channel_id is not None
             and verify_config.message_id is not None
         ):
             # 投稿済みでも、パネル（メッセージ）が削除されていればメンバーは押せない。
+            # 実在確認はチェックリストを開いたとき（`deep=True`）だけ行う（ダッシュボードの
+            # 集計・保存後の描き直しを Discord API の応答待ちに巻き込まない）。
             posted_present = await _message_present(guild, verify_config.posted_channel_id, verify_config.message_id)
         else:
             posted_present = None
@@ -2466,7 +2473,10 @@ class ChecklistView(discord.ui.View):
         # 既存の設定をまとめて読むため、先に応答を確定させる（3 秒の期限切れ対策）。
         await interaction.response.defer()
         try:
-            checklist = await _build_checklist(self.bot, interaction.guild)
+            # プリフライトは権限・ロール階層・ログチャンネル・作成物の診断だけで、投稿の
+            # 実在（`fetch_message()`）を使わない。パネルが多いギルドでも Discord API の
+            # 応答待ちにしないよう、浅い集計で作る（実在確認は「読み直す」で行う）。
+            checklist = await _build_checklist(self.bot, interaction.guild, deep=False)
         except Exception:
             logger.exception("一括プリフライトに失敗しました guild=%s", interaction.guild.id)
             await interaction.edit_original_response(

@@ -727,6 +727,69 @@ async def test_pending_asset_is_kept_when_the_record_still_fails(bot, db: Databa
     assert "記録が 1 件残っています" in body
 
 
+async def test_preflight_does_not_wait_for_the_panel_posts(bot, monkeypatch):
+    """一括プリフライトは投稿の実在を使わないので、浅い集計で作る（パネルが多いギルドを待たせない）。"""
+    guild = _guild()
+    guild.name = "テスト"
+    guild.member_count = 3
+    interaction = SimpleNamespace(
+        guild=guild,
+        user=_member(),
+        response=SimpleNamespace(defer=AsyncMock()),
+        edit_original_response=AsyncMock(),
+    )
+    monkeypatch.setattr(setup_cog, "ensure_setup_operator", AsyncMock(return_value=True))
+    build = AsyncMock(return_value=_checklist())
+    monkeypatch.setattr(setup_cog, "_build_checklist", build)
+    view = setup_cog.ChecklistView(bot)
+    button = next(child for child in view.children if getattr(child, "custom_id", "") == "setup:checklist:preflight")
+
+    await button.callback(interaction)
+
+    assert build.await_args.kwargs.get("deep") is False
+
+
+async def test_dashboard_snapshot_does_not_fetch_the_verify_panel_post(bot, monkeypatch):
+    """淺い集計では認証パネルの投稿も取りに行かない（表示のたびに Discord API を待たない）。"""
+    calls: list[tuple[int, int]] = []
+
+    async def fake_present(guild, channel_id, message_id):
+        calls.append((channel_id, message_id))
+        return True
+
+    monkeypatch.setattr(setup_cog, "_message_present", fake_present)
+    monkeypatch.setattr(
+        setup_cog.verify_service,
+        "get_settings",
+        AsyncMock(
+            return_value=SimpleNamespace(
+                created_at="2026-12-01",
+                updated_at=None,
+                enabled=True,
+                posted=True,
+                posted_channel_id=70,
+                message_id=901,
+                mode="button",
+                verified_role_id=5,
+                unverified_role_id=None,
+            )
+        ),
+    )
+    guild = _guild()
+    guild.name = "テスト"
+    guild.member_count = 3
+
+    shallow = await setup_cog._catalog_snapshot(bot, guild, deep=False)
+
+    assert calls == []
+    assert shallow["features"]["verify"]["posted_present"] is None
+
+    deep = await setup_cog._catalog_snapshot(bot, guild, deep=True)
+
+    assert calls == [(70, 901)]
+    assert deep["features"]["verify"]["posted_present"] is True
+
+
 async def test_open_checklist_opens_a_private_message(bot, monkeypatch):
     """共有ダッシュボードを診断結果で置き換えない（新しい非公開の応答として開く）。"""
     assert bot is not None
@@ -1158,7 +1221,7 @@ async def test_a_non_admin_ai_change_is_not_kept_for_another_admin_to_apply(bot,
     assert (await guild_settings.get_settings(db, GUILD)).ai_moderation_enabled is False
 
 
-async def test_the_save_result_is_sent_before_the_dashboard_is_redrawn(bot, db: Database):
+async def test_the_save_result_is_sent_before_the_dashboard_is_redrawn(bot, db: Database, monkeypatch):
     """保存の結果を、ダッシュボードの集計（遅くなり得る）の完了待ちにしない。"""
     from services import setup_sessions
 
@@ -1178,6 +1241,15 @@ async def test_the_save_result_is_sent_before_the_dashboard_is_redrawn(bot, db: 
     async def redraw(**kwargs):
         events.append("dashboard")
 
+    # 集計の**開始時点**で記録する（メッセージの編集順だけを見ると、先に集計を待ってから
+    # 結果を送る実装でも通ってしまう）。
+    real_dashboard = setup_cog._dashboard_message
+
+    async def dashboard_start(bot_, guild_):
+        events.append("dashboard-start")
+        return await real_dashboard(bot_, guild_)
+
+    monkeypatch.setattr(setup_cog, "_dashboard_message", dashboard_start)
     guild = _guild()
     guild.name = "テスト"
     guild.member_count = 3
@@ -1191,7 +1263,9 @@ async def test_the_save_result_is_sent_before_the_dashboard_is_redrawn(bot, db: 
 
     await setup_cog._finish_setup(interaction, bot, await setup_sessions.get(db, 56))
 
-    assert events[:2] == ["result", "dashboard"]
+    assert events[0] == "result"
+    assert events.index("dashboard-start") > events.index("result")
+    assert events[:2] == ["result", "dashboard-start"]
 
 
 async def test_a_held_quarantine_role_does_not_block_the_other_roles(bot, db: Database):

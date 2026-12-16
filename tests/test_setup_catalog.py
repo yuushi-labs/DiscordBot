@@ -1001,6 +1001,30 @@ def test_a_missing_channel_ticket_panel_followed_by_a_live_one_is_a_manual_actio
     assert "チャンネルが見つかりません" in item.reason
 
 
+def test_a_ticket_panel_whose_channel_lost_send_permission_is_not_missing():
+    """送信権限を外しただけのチャンネルを「見つかりません」と報せない（パネルは押せる）。"""
+    snapshot = _snapshot(
+        features={"tickets": {"panels": 1, "panels_detail": [{"channel_id": 70, "present": True}]}},
+        channels=[{"id": 70, "name": "tickets", "type": "text", "private": False, "bot_can_send": False}],
+    )
+    item = _status(snapshot, "tickets")
+
+    # チケット作成の案内は新しく作ったチャンネルへ送るため、残っているパネルは使える。
+    assert item.status is setup_catalog.FeatureStatus.COMPLETE
+    assert "チャンネルが見つかりません" not in item.reason
+
+
+def test_a_ticket_panel_whose_channel_is_gone_is_a_manual_action():
+    snapshot = _snapshot(
+        features={"tickets": {"panels": 1, "panels_detail": [{"channel_id": 71, "present": True}]}},
+        channels=[{"id": 70, "name": "tickets", "type": "text", "private": False, "bot_can_send": True}],
+    )
+    item = _status(snapshot, "tickets")
+
+    assert item.status is setup_catalog.FeatureStatus.MANUAL
+    assert "チャンネルが見つかりません" in item.reason
+
+
 def test_all_ticket_panels_live_is_complete():
     """すべてのパネルが生きていれば（最後の 1 件まで確かめて）完了。"""
     snapshot = _snapshot(

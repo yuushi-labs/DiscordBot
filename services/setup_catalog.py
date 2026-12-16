@@ -511,6 +511,16 @@ def _channel_usable(snapshot: Mapping[str, Any], channel_id: int | None, *, publ
     return not (public and channel.get("private") is not False)
 
 
+def _channel_exists(snapshot: Mapping[str, Any], channel_id: int | None) -> bool:
+    """その ID のチャンネルが実在するか（Bot が投稿できるかは問わない）。
+
+    既に投稿し終えたパネル（チケットパネル）の判定に使う。投稿先で Bot の送信権限だけを
+    外しても、**残っているパネルのボタンは押せる**（チケット作成の案内は新しく作った
+    チャンネルへ送る）。送信権限の不足を「チャンネルが無い」と表示して再設置を案内しない。
+    """
+    return _channel_row(snapshot, channel_id) is not None
+
+
 def _missing_roles(snapshot: Mapping[str, Any], role_ids: Iterable[int]) -> list[int]:
     """スナップショットに無いロールの ID（スナップショット自体が空なら判定しない）。"""
     roles = _rows_by_id(snapshot.get("roles"))
@@ -799,8 +809,9 @@ def _eval_tickets(snapshot: Mapping[str, Any]) -> FeatureState:
     panels = _int(config.get("panels")) or 0
     if panels:
         detail = f"パネル {panels} 件を設置済み"
-        # パネルごとに「投稿先が使えるか」と「投稿が実在するか」を組にして判定する
-        # （別々のパネルの条件を組み合わせて「完了」にしない）。
+        # パネルごとに「投稿先のチャンネルが実在するか」と「投稿が実在するか」を組にして判定する
+        # （別々のパネルの条件を組み合わせて「完了」にしない）。投稿先に送れるかは問わない
+        # （残っているパネルは押せて、チケットの案内は新しいチャンネルへ送るため）。
         entries = config.get("panels_detail")
         if isinstance(entries, list) and entries:
             missing_channel = False
@@ -815,7 +826,7 @@ def _eval_tickets(snapshot: Mapping[str, Any]) -> FeatureState:
                 if not isinstance(entry, Mapping):
                     continue
                 judged = True
-                if not _channel_usable(snapshot, _int(entry.get("channel_id"))):
+                if not _channel_exists(snapshot, _int(entry.get("channel_id"))):
                     missing_channel = True
                     continue
                 presence = entry.get("present")
@@ -857,8 +868,8 @@ def _eval_tickets(snapshot: Mapping[str, Any]) -> FeatureState:
             if judged and any_present:
                 return FeatureState(FeatureStatus.COMPLETE, detail)
         channel_ids = _int_list(config.get("panel_channel_ids"))
-        # 投稿先が分かれば、実際にメンバーが押せるパネルが残っているかまで確かめる。
-        if channel_ids and not any(_channel_usable(snapshot, channel_id) for channel_id in channel_ids):
+        # 投稿先が分かれば、チャンネルがまだあるかまで確かめる（送信権限は問わない）。
+        if channel_ids and not any(_channel_exists(snapshot, channel_id) for channel_id in channel_ids):
             return FeatureState(
                 FeatureStatus.MANUAL,
                 detail,
