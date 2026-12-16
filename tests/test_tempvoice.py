@@ -2766,6 +2766,41 @@ def test_the_snapshot_reports_a_channel_the_bot_cannot_view():
     assert entry["bot_can_send"] is False
 
 
+def test_the_snapshot_reports_a_channel_where_webhooks_cannot_be_managed():
+    """チャンネルの上書きで `manage_webhooks` を拒否されていれば、そのチャンネルを報せる。
+
+    Webhook の自動削除はチャンネルごとの実効権限で決まる（ギルドの権限だけでは足りない）。
+    """
+    guild = build_guild()
+
+    class NoWebhookChannel(FakeTextChannel):
+        def permissions_for(self, _obj) -> discord.Permissions:  # type: ignore[override]
+            return discord.Permissions(view_channel=True, send_messages=True, embed_links=True, manage_webhooks=False)
+
+    guild.channels = [item for item in guild.channels if int(item.id) != PANEL_ID]
+    guild._channels.pop(PANEL_ID, None)
+    guild.add_channel(NoWebhookChannel(PANEL_ID, "webhook 不可", guild))
+    entry = next(item for item in guild_validation_snapshot(guild)["channels"] if item["id"] == PANEL_ID)
+
+    assert entry["bot_can_send"] is True
+    assert entry["bot_can_manage_webhooks"] is False
+
+
+def test_the_snapshot_carries_a_threads_parent_channel():
+    """スレッドの親チャンネルを渡す（監視除外を親で照合できるように）。"""
+
+    class ParentThread(FakeTextChannel):
+        parent_id = 4242
+
+    guild = build_guild()
+    guild.channels = [item for item in guild.channels if int(item.id) != PANEL_ID]
+    guild._channels.pop(PANEL_ID, None)
+    guild.add_channel(ParentThread(PANEL_ID, "thread", guild))
+    entry = next(item for item in guild_validation_snapshot(guild)["channels"] if item["id"] == PANEL_ID)
+
+    assert entry["parent_id"] == 4242
+
+
 async def test_tempvoice_room_ids_returns_the_tracked_rooms(bot):
     await tempvoice_service.add_room(bot.db, GUILD, VOICE_ID, OWNER_ID)
     assert await tempvoice_room_ids(bot.db, GUILD) == {VOICE_ID}

@@ -120,3 +120,48 @@ async def test_ephemeral_public_commands_round_trip(db):
 
     off = await update_settings(db, 100, ephemeral_public_commands=False)
     assert off.ephemeral_public_commands is False
+
+
+async def test_a_quarantine_role_validated_under_dry_run_is_not_saved_after_it_turned_off(db):
+    """ドライラン ON を前提に検証した隔離ロールを、OFF に変わったあとの保存で有効にしない。
+
+    別の保存がドライランを OFF にした（実処置が動く）あとでは、解除の認可・隔離ロールの
+    再検証を経ていない値を保存しない。他の項目は保存し、「保存した」と偽らない
+    （呼び出し側は保存結果の照合で「できなかった項目」として残す）。
+    """
+    # 1 回目の保存（別の管理者）がドライランを OFF にする。
+    await update_settings(db, 100, dry_run=False)
+
+    # 2 回目の保存は「ドライラン ON のまま隔離ロールだけ設定する」前提で検証済み。
+    saved = await update_settings(db, 100, preset="strict", quarantine_role_id=9, quarantine_requires_dry_run=True)
+
+    settings = await get_settings(db, 100)
+    assert saved.quarantine_role_id is None
+    assert settings.quarantine_role_id is None  # 隔離ロールは書かない
+    assert settings.preset == "strict"  # 他の項目は保存する
+    assert settings.dry_run is False  # 別の保存が決めた OFF を書き戻さない
+
+
+async def test_a_quarantine_role_still_saves_while_dry_run_is_on(db):
+    """ドライラン ON のままなら、前提どおり隔離ロールを保存する。"""
+    saved = await update_settings(db, 100, quarantine_role_id=9, quarantine_requires_dry_run=True)
+
+    assert saved.quarantine_role_id == 9
+    assert (await get_settings(db, 100)).quarantine_role_id == 9
+
+
+async def test_the_dry_run_guard_does_not_block_an_authorized_same_call_release(db):
+    """同じ保存でドライランを OFF にする（認可済み）経路では、隔離ロールの保存を止めない。"""
+    saved = await update_settings(
+        db,
+        100,
+        dry_run=False,
+        quarantine_role_id=9,
+        # 呼び出し側は解除の認可と隔離ロールの検証を済ませている。
+        dry_run_disable_authorized=True,
+        dry_run_disable_role_validated=True,
+        quarantine_requires_dry_run=True,
+    )
+
+    assert saved.dry_run is False
+    assert saved.quarantine_role_id == 9

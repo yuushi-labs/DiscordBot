@@ -386,6 +386,27 @@ def overlap_problem(groups: dict[str, list[int]], *, changed: set[str] | None = 
     return None
 
 
+def overlap_problems(groups: dict[str, list[int]], *, changed: set[str] | None = None) -> dict[str, str]:
+    """重なりの理由を**項目ごと**に返す（部分適用で、直すべき項目に理由を寄せる）。
+
+    `overlap_problem()` と同じ判定を、重なりに関わっている項目のキーへ配る。同じロールを
+    隔離と管理者/除外の両方に指定したときは、**任意の隔離ロール側**に寄せる（管理者/除外の
+    変更は保存できる）。隔離が変わっていなければ、変わっている側（管理者/除外）へ寄せる。
+    """
+    problems: dict[str, str] = {}
+    for role_id, left, right in _conflicting_roles(groups):
+        keys = [key for key in (left, right) if changed is None or key in changed]
+        if not keys:
+            continue
+        target = "quarantine_role_id" if "quarantine_role_id" in keys else keys[0]
+        problems.setdefault(
+            target,
+            f"同じロール（ID `{role_id}`）を「{ROLE_GROUP_LABELS[left]}」と「{ROLE_GROUP_LABELS[right]}」の"
+            "両方に指定できません。片方の設定から外してください。",
+        )
+    return problems
+
+
 def ids_equal(left: Any, right: Any) -> bool:
     """ID の並びを順序に依存せず比較する。
 

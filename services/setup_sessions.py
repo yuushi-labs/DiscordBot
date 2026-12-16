@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -88,9 +89,63 @@ async def update(
     return SetupSession(message_id, session.guild_id, new_step, new_draft, updated_at)
 
 
-async def delete(db: Database, message_id: int) -> None:
+async def replace_draft(
+    db: Database,
+    message_id: int,
+    *,
+    step: str | None = None,
+    draft: dict[str, Any] | None = None,
+    expected_draft: Mapping[str, Any] | None = None,
+) -> SetupSession | None:
+    """下書きを **置き換える**（`update()` のマージと違い、古い項目を残さない）。
+
+    一部だけ保存できなかったときに「失敗した項目だけ」を残す用途と、「最初からやり直す」で
+    古い基準（`_settings_base` / `_ai_base`）を引き継がない用途に使う。
+    `expected_draft` を渡したときは、保存されている下書きがそれと**同じときだけ**置き換える
+    （同じトランザクションで比べる。ロック待ちの間に別の管理者が書き込んだ入力を消さない）。
+    条件が崩れた・セッションが無いときは `None` を返す（呼び出し側は「置き換えられなかった」と扱う）。
+    """
+    if draft is not None and not isinstance(draft, dict):
+        raise ValueError("下書きはオブジェクトで指定してください。")
     async with db.transaction() as conn:
-        await conn.execute("DELETE FROM setup_sessions WHERE message_id = ?", (message_id,))
+        session = await get(db, message_id)
+        if session is None:
+            return None
+        if expected_draft is not None and not _draft_matches(session.draft, expected_draft):
+            return None
+        new_step = step if step is not None else session.step
+        new_draft = dict(draft) if draft is not None else {}
+        updated_at = _now()
+        await conn.execute(
+            "UPDATE setup_sessions SET step = ?, draft = ?, updated_at = ? WHERE message_id = ?",
+            (new_step, json.dumps(new_draft, ensure_ascii=False), updated_at, message_id),
+        )
+    return SetupSession(message_id, session.guild_id, new_step, new_draft, updated_at)
+
+
+def _draft_matches(stored: Mapping[str, Any], expected: Mapping[str, Any]) -> bool:
+    """保存されている下書きが期待どおりか（JSON にしたときに同じ内容か）。"""
+    try:
+        return json.dumps(dict(stored), ensure_ascii=False, sort_keys=True) == json.dumps(
+            dict(expected), ensure_ascii=False, sort_keys=True
+        )
+    except (TypeError, ValueError):
+        return False
+
+
+async def delete(db: Database, message_id: int, *, expected_draft: Mapping[str, Any] | None = None) -> bool:
+    """セッションを削除する（戻り値は削除したか）。
+
+    `expected_draft` を渡したときは、保存されている下書きがそれと同じときだけ削除する
+    （同じトランザクションで比べる。ロック待ちの間に別の管理者が書き込んだ入力を消さない）。
+    """
+    async with db.transaction() as conn:
+        if expected_draft is not None:
+            session = await get(db, message_id)
+            if session is None or not _draft_matches(session.draft, expected_draft):
+                return False
+        cursor = await conn.execute("DELETE FROM setup_sessions WHERE message_id = ?", (message_id,))
+    return cursor.rowcount > 0
 
 
 async def cleanup_old(db: Database, *, hours: int | None = None, now: datetime | None = None) -> int:

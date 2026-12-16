@@ -144,6 +144,22 @@ def bot_can_post(channel: Any, me: Any) -> bool:
     )
 
 
+def bot_can_manage_webhooks(channel: Any, me: Any) -> bool:
+    """Bot がそのチャンネルの Webhook を管理できるか（実効権限。不明なら False）。
+
+    Webhook の自動削除は、ギルドの権限に `manage_webhooks` があっても、監視対象の
+    チャンネルの上書きで拒否されていれば実行できない（実行側は削除を見送る）。
+    チャンネルごとの実効権限を渡し、チェックリストが誤って「完了」と言わないようにする。
+    """
+    if me is None:
+        return False
+    try:
+        permissions = channel.permissions_for(me)
+    except Exception:  # noqa: BLE001 - 権限を計算できないチャンネルは削除できない扱い
+        return False
+    return bool(getattr(permissions, "view_channel", False) and getattr(permissions, "manage_webhooks", False))
+
+
 def channel_has_view_deny(channel: Any) -> bool:
     """ロール・メンバー単位の上書きで「チャンネルを見る」を拒否している人がいるか。
 
@@ -199,6 +215,8 @@ def guild_validation_snapshot(guild: discord.Guild) -> dict[str, Any]:
                 "type": str(channel.type),
                 # 所属するカテゴリ（自動ボイスチャンネルの投稿先の代替を探すのに使う）。
                 "category_id": getattr(channel, "category_id", None),
+                # スレッドの親チャンネル（監視除外は親も照合する。実行側と同じ判定にする）。
+                "parent_id": getattr(channel, "parent_id", None),
                 # `@everyone` が閲覧できない（非公開）か。ログ送信先の検証に使う（None は確認不能）。
                 "private": channel_is_private_for_everyone(channel, guild),
                 # スターボードの転載元の検証に使う（NSFW・「見る」を拒否された人がいるか）。
@@ -207,6 +225,8 @@ def guild_validation_snapshot(guild: discord.Guild) -> dict[str, Any]:
                 # 自動ボイスチャンネルの投稿先（代替）が使えるか。Bot がメッセージと埋め込みを
                 # 送れるかを Web 側でも確かめるため（実行時の判定と同じ基準）。
                 "bot_can_send": bot_can_post(channel, me),
+                # Webhook の自動削除はチャンネルごとの実効権限で決まる（上書きで拒否され得る）。
+                "bot_can_manage_webhooks": bot_can_manage_webhooks(channel, me),
                 # 自動ボイスチャンネルの画面で、いま部屋にいる人（部屋主の表示名）を出すために使う。
                 # テキストチャンネルの `members` は「見られる人全員」を返して重いので、声のチャンネルだけ。
                 "voice_members": voice_members_payload(channel),

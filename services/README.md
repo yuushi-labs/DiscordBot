@@ -2,7 +2,7 @@
 
 **Discord 側の Cog と、将来の Web ダッシュボード（`web/`）の両方から使う共通ロジックを置く場所です。**
 
-> 第 1 弾・第 2 弾・第 3 弾（UX 改良と Web ダッシュボード）・第 4 弾（口コミ改善の追加対応）・第 5 弾（自己再起動 / 一般コマンドの ephemeral 設定）・第 6 弾（サーバーサイドセッション / ダッシュボード改善）・第 7 弾（Jev AI モデレーション）・第 8 弾（詳細監査ログ）・第 9 弾（レベル・XP）・第 10 弾（スティッキーメッセージ `sticky`）・第 11 弾の第 1 段階（サーバー構成バックアップ `backup`）・バックアップ第 2 段階（ドライラン差分表示）・バックアップ第 3 段階（安全モード復元）・第 11 弾の第 2 段階（不正 Bot 追加・外部 Bot/Webhook 監視 `bot_guard`）・第 13 弾（スターボード `starboard`）・分散スパム（クロスユーザー連投）とソルト対策・UX 第 4 弾（スティッキーの Embed 化・チケットパネルの本文編集）・第 15 弾（認証パネル `verify`）・第 16 弾（自動ボイスチャンネル `tempvoice`）・第 17 弾（タグ・抽選の Web 化と定期アナウンス `announce`）・第 18 弾（警告の累積オート処置 `warn_escalation`）に合わせて更新済み（**スキーマ v27**・50 テーブル。v20 は `rolepanel_panels.short_id`、v21 は `backup_restore_links`、v22 は `ticket_panels.title` / `description` の追加、v23 は `verify_settings` / `verify_challenges`、v24 は `tempvoice_settings` / `temp_voice_channels`、v25 は `announcements` の追加、v26 は `announcements.revision` / `last_sent_slot` の追加、v27 は `warn_rules` / `warn_rule_firings` の追加）。サービスを追加・変更・削除したら、**同一コミット / PR 内で**このファイルを更新してください（[`../AGENTS.md`](../AGENTS.md) 第 1 章・第 2 章）。
+> 第 1 弾・第 2 弾・第 3 弾（UX 改良と Web ダッシュボード）・第 4 弾（口コミ改善の追加対応）・第 5 弾（自己再起動 / 一般コマンドの ephemeral 設定）・第 6 弾（サーバーサイドセッション / ダッシュボード改善）・第 7 弾（Jev AI モデレーション）・第 8 弾（詳細監査ログ）・第 9 弾（レベル・XP）・第 10 弾（スティッキーメッセージ `sticky`）・第 11 弾の第 1 段階（サーバー構成バックアップ `backup`）・バックアップ第 2 段階（ドライラン差分表示）・バックアップ第 3 段階（安全モード復元）・第 11 弾の第 2 段階（不正 Bot 追加・外部 Bot/Webhook 監視 `bot_guard`）・第 13 弾（スターボード `starboard`）・分散スパム（クロスユーザー連投）とソルト対策・UX 第 4 弾（スティッキーの Embed 化・チケットパネルの本文編集）・第 15 弾（認証パネル `verify`）・第 16 弾（自動ボイスチャンネル `tempvoice`）・第 17 弾（タグ・抽選の Web 化と定期アナウンス `announce`）・第 18 弾（警告の累積オート処置 `warn_escalation`）・第 19 弾（`/setup` 司令塔 第 1 弾＝機能カタログ `setup_catalog`・一括プリフライト `setup_preflight`・ID 記録と理由残留 `setup_state`）に合わせて更新済み（**スキーマ v28**・52 テーブル。v20 は `rolepanel_panels.short_id`、v21 は `backup_restore_links`、v22 は `ticket_panels.title` / `description` の追加、v23 は `verify_settings` / `verify_challenges`、v24 は `tempvoice_settings` / `temp_voice_channels`、v25 は `announcements` の追加、v26 は `announcements.revision` / `last_sent_slot` の追加、v27 は `warn_rules` / `warn_rule_firings` の追加、v28 は `setup_assets` / `setup_blocked` の追加）。サービスを追加・変更・削除したら、**同一コミット / PR 内で**このファイルを更新してください（[`../AGENTS.md`](../AGENTS.md) 第 1 章・第 2 章）。
 
 ## この層に置くもの
 
@@ -46,7 +46,11 @@
 | `services/dashboard.py` | Web からの設定変更監査ログの記録・一覧と、各サービスが受け取る監査ペイロード（`dict[str, object]`）を `record_with_conn` の型へ変換する `audit_detail` / `audit_actor_id` / `audit_guild_id`（`detail` は JSON にできる形へ、`actor_id` / `guild_id` は数値でない値を捨てる） | `dashboard_audit_logs` | `web/`・`services/rolepanel.py` / `services/tickets.py` / `services/tempvoice.py` / `services/verify.py` / `services/welcome.py` | 誰がいつ何を変えたかを残す。監査ログの記録で設定の保存を失敗させない（変換は記録側で行う） |
 | `services/sessions.py` | Web ダッシュボードのサーバーサイドセッション（保存・取得・削除・期限切れ掃除・署名鍵の解決） | `web_sessions` / `app_meta` | `web/` | Cookie には短い `session_id` だけ。`SESSION_SECRET` 未設定時は DB に保存した鍵で再起動後も維持。旧版が残した**平文**のアクセストークンは読み出し時に暗号化へ移行する（平文のままの値だけを条件付き UPDATE） |
 | `services/tuning.py` | 第 1 弾の暫定数値（Heat 配点・しきい値・プリセット倍率・レイド/Anti-Nuke 閾値など）を 1 か所に集約 | なし | 全サービス | **暫定値**。SPEC 第 11 章 #1 の決定後にここだけ直す |
-| `services/guild_settings.py` | ギルド設定（プリセット・ドライラン・ログ CH・管理者/Mod ロール・除外ロール・隔離ロール・数値上書き・一般コマンドの ephemeral 表示・不正 Bot/Webhook 監視） | `guild_settings` | `cogs/setup.py` / `cogs/admin.py` / `cogs/antiraid.py` / `cogs/ui.py` / Web | `get_settings` は未保存なら既定値を返す（書き込まない）。`ephemeral_public_commands`（既定 `False`）。隔離ロールを残したままドライランを OFF にする保存は、`dry_run_disable_authorized`（実行者の管理者確認）が無いと拒否し、書き込みトランザクション内の最新状態で隔離ロールを再検証する。ログチャンネルは、検証した基準（`log_channel_checked_against`）と書き込みトランザクション内の最新値が違えば保存しない（後から直された値を古い値で戻さない） |
+| `services/guild_settings.py` | ギルド設定（プリセット・ドライラン・ログ CH・管理者/Mod ロール・除外ロール・隔離ロール・数値上書き・一般コマンドの ephemeral 表示・不正 Bot/Webhook 監視） | `guild_settings` | `cogs/setup.py` / `cogs/admin.py` / `cogs/antiraid.py` / `cogs/ui.py` / Web | `get_settings` は未保存なら既定値を返す（書き込まない）。`update_settings` は**トランザクション内で読んだ確定値を返す**（commit 後の読み直しが失敗しても、保存済みの値を「保存していません」と報告しない）。`ephemeral_public_commands`（既定 `False`）。隔離ロールを残したままドライランを OFF にする保存は、`dry_run_disable_authorized`（実行者の管理者確認）が無いと拒否し、書き込みトランザクション内の最新状態で隔離ロールを再検証する（`dry_run_disable_validated_roles` で「検証した隔離 ID と管理者/除外ロールの構成」を渡したときは、保存対象と一致したときだけ再検証を省く）。ログチャンネルは、検証した基準（`log_channel_checked_against`）と書き込みトランザクション内の最新値が違えば保存しない（後から直された値を古い値で戻さない） |
+| `services/setup_catalog.py` | `/setup` 司令塔の**共通機能カタログ**（Discord 非依存）。16 機能の「必須 / 任意」「現在の状態（完了 / 未設定 / 意図的OFF / 権限不足 / 要手動対応）」「必要権限」「始め方」を構造化して返す。**完了の定義**: 未設定（まだ触っていない）と意図的OFF（設定したうえで OFF）を混ぜない | なし | `cogs/setup.py`（機能チェックリスト・ダッシュボードの集計）/ Web（将来） | 状態は各サービスの設定とギルドのライブ状態を `dict` にそろえて評価する。ON の機能は**いま動くか**まで見る（AI は実行環境の鍵の有無、認証パネル・チケットは投稿先と投稿メッセージの実在、ウェルカムは通知先で Bot が投稿できるか、アナウンスは投稿先が使えるか、スターボードの転載元は実行側と同じ `starboard_service.channel_problem()` で判定（送信権限は不要）、スティッキーは有効件数）。確認できなかったものは削除と区別して理由に添える。読めなかったもの（`settings_unknown` / `assets_unknown` / `blocked_unknown`）は「未設定」「記録なし」と混ぜず、`Checklist.read_problems` として返す。`build_checklist()` は `setup_preflight.run()` の診断結果を機能へ結び付け、`setup_blocked` の理由（部分適用の残り）を「要手動対応」として上書きする。読み取りのみ |
+| `services/setup_preflight.py` | `/setup` の**一括プリフライト**（Discord 非依存）。Bot のギルド権限・ロール階層（Bot より上/外部連携/削除済み）・ログチャンネルの非公開性（公開・確認不能・投稿不可）・`/setup` が作成したロール/チャンネルの有無をまとめて診断 | なし | `cogs/setup.py` / `services/setup_catalog.py` / Web（将来） | 読み取りのみで、Discord にも DB にも書き込まない。権限は `administrator` を全権限として扱う。**確認できなかった値は fail-closed**（`bot_can_send` が `True` でなければ問題、位置の不明なロール・既定ロール（`@everyone`）は付与できない、作成物の記録を読めなければ「残っています」と言わない）。渡された権限の並びは先頭で実体化し、イテレータを渡されても本文と戻り値が同じ結果になる。足りない権限・問題のあるチャンネル/ロールを返し、カタログが「権限不足（Bot に無い）」と「要手動対応（Bot からは直せない）」を分けて表示する。ID の文字列は十進数字だけを受け付ける  カタログが「その設定のときだけ要る権限」を判定できるよう、`bot_missing_permissions()` も公開する（`administrator` は全権限として扱う）。 |
+| `services/setup_apply.py` | `/setup` の**部分適用の規則**（Discord 非依存）。変わった項目の判定（画面を開いた時点の値を基準にできる）・保存するまとまりの順（ロール群 → ログ → 基本設定 → AI）・保存結果の照合（同時更新で見送られた場合との区別）・残すべき保留理由（すでに値が入った項目の古い理由は残さない） | なし | `cogs/setup.py` / Web（将来） | Cog から保存規則を切り離し、Web など別の入口でも同じ規則を使えるようにする。ライブの権限・ロール検証と画面の描画は Cog に残す  ドライランを OFF → ON にする保存では `save_groups(dry_run_first=True)` で `dry_run` を先頭のまとまりにする（ロール群を先に確定させて「実処置が動く状態」を残さない）。 |
+| `services/setup_state.py` | `/setup` の**作成物の ID 記録**（`setup_assets`）と、**部分適用で保存できなかった項目と理由**（`setup_blocked`） | `setup_assets` / `setup_blocked` | `cogs/setup.py` / `services/setup_catalog.py`（理由の表示） | 作ったロール・チャンネルは名前ではなく ID で残し、**書き込み後に実際に保存された行を返す**（再記録では作成時刻・作成者が変わるため）。同名の既存ロールを再利用した場合は作っていないので記録しない。ID の文字列は十進数字だけを受け付ける（`int("1_2")` を `12` と読み違えない）。理由は `merge_blocked()` が**今回扱った項目だけ**を置き換え（触っていない項目の理由を残し、保存できた項目の理由は消す）、`set_blocked()` だけがすべて置き換える |
 | `services/ai_moderation.py` | Jev AI（TypeSafe System One）による悪質度の補助判定。本文の正規化・マスク・圧縮、応答の厳格検証、サイクル（毎月 17 日 00:00 UTC）ごとの予算を仮予約→実精算、ギルド別レート制限・同時実行上限・サーキットブレーカー・短期キャッシュ、既定 OFF のデバッグ出力（点数／本文の 2 段階） | `ai_usage_cycles` / `ai_reservations` / `ai_detections` | `cogs/antiraid.py`（`on_message`）/ `cogs/admin.py`（`/ai`）/ `web/` | API キー未設定・ギルド未 opt-in なら何もしない。仮予約は条件付き UPDATE で二重精算を防ぎ、起動時に未精算を回収。処罰の実行可否は Cog 側の独立ルール（AI 単独の Kick/BAN なし）。デバッグ出力はローカルの標準出力だけに出し、Discord・Web には流さない |
 | `services/logging.py` | 詳細監査ログの設定（ギルド単位の opt-in 既定 OFF・送信先・除外チャンネル・本文記録・保持日数）と、イベントの保存・保持期限のクリーンアップ。監査ログの実行者特定は厳密一致のみ | `audit_log_config` / `audit_log_events` | `cogs/logging.py` / `cogs/levels.py`（報酬スキップの記録） / `web/`（機能設定の監査ログ画面） | 保存可否・本文の扱い・保持日数は書き込みトランザクション内の最新設定で判断。本文は `record_content` が ON のときだけ保存。記録時に同じトランザクションで期限切れを削除 |
 | `services/levels.py` | レベル・XP の設定（opt-in 既定 OFF・クールダウン・除外 CH・通知・XP 範囲）、XP とレベルの計算、加算バッファと一括フラッシュ、ランキング、報酬ロール（XP リセット時は付与待ち報酬も捨てる） | `level_config` / `level_users` / `level_rewards` | `cogs/levels.py` / `web/`（機能設定のレベル画面・報酬ロール） | Discord 非依存。メッセージごとにコミットせず `XPBuffer` に溜め、フラッシュ時はトランザクション内の最新設定で OFF のギルドを除外。失敗時はバッファへ戻す |
@@ -66,7 +70,7 @@
 | `services/slowmode.py` | 分散スパム検知時の一時スローモード（元の秒数の保存・クールダウン・復元予定時刻の判定） | `channel_guards` | `cogs/antiraid.py` | Discord 非依存。`channel.edit` は Cog 側。再起動後も `due()` で復元できる |
 | `services/view_state.py` | 永続 View の状態（`message.id` キー、種別＋JSON）と、実行中の保護（取得トークン付き `mark_active` / `unmark_active`） | `view_states` | `cogs/admin.py` / `cogs/antiraid.py` / `cogs/sticky.py` | 確認 Button・検知ログ・パニックパネル |
 | `services/backup.py` | サーバー構成スナップショットの保存・取得・削除、最大 3 枠のローテーション（手動は自動で押し出さない）、定期自動保存の設定と期限判定、payload のハッシュ・サイズ上限、**復元プレビュー（ドライラン差分）と復元プランの純粋計算**、復元で作った項目の対応（リンク） | `backups` / `backup_config` / `backup_restore_links` | `cogs/backup.py` / `cogs/setup.py` / Web | ペイロードは Cog 側で組み立てる（`cogs/ui.snapshot_payload`）。旧形式の行も読み、ハッシュ・件数・サイズは payload から導出して補う。`create_auto_snapshot()` は 1 トランザクションで設定・重複判定・古い自動の削除・保存まで行う。`build_preview()` は DB も `discord` も使わない同期関数で、`BackupPreview.plan` に実行計画（作成・更新・上書き・位置）を返す。`backup_restore_links` で再実行時の二重作成を防ぐ |
-| `services/role_validation.py` | Bot スナップショット（辞書）からロール・チャンネル設定を検証（実在・`@everyone`・`managed`・危険権限・**チャンネル権限の上書き**・Bot 階層・テキスト/アナウンス）。ロール系設定の認可判定、**Web 用の配布ロール検証 `grant_role_problem` / `grant_role_problems`**（Bot の `role_assign_problem` と同じ基準）、**非公開ログチャンネルの検証 `private_log_channel_problem`**（`@everyone` 閲覧可・確認不能は拒否）、チャンネルを作る機能（チケットパネル・自動ボイスチャンネル）の認可 `can_manage_channels` / `can_manage_tickets`、サーバー全体の設定（抽選・定期アナウンス）の認可 `can_manage_guild`、タグの上書き・削除の認可 `can_manage_messages`、ドライラン解除時の隔離ロール再検証（`validate_dry_run_release`）、役割の違うロールの重なり判定、レベル報酬ロールの付与直前検証（`reward_role_problem`）、ID の並びを順序に依存せず比べる `ids_equal`（複数選択の送信順が保存順と違っても「変更なし」と扱う）— 純粋関数 | なし | `web/` / `cogs/setup.py` / `cogs/levels.py` / `services/guild_settings.py`（`services/tuning.py` の危険権限リストを共有） | Discord 非依存。チャンネル上書きは非公開チャンネルの `view_channel` と上書き内の危険権限を検出。判定に必要な項目が欠けたスナップショットは fail-closed（設定・付与を拒否） |
+| `services/role_validation.py` | Bot スナップショット（辞書）からロール・チャンネル設定を検証（実在・`@everyone`・`managed`・危険権限・**チャンネル権限の上書き**・Bot 階層・テキスト/アナウンス）。ロール系設定の認可判定、**Web 用の配布ロール検証 `grant_role_problem` / `grant_role_problems`**（Bot の `role_assign_problem` と同じ基準）、**非公開ログチャンネルの検証 `private_log_channel_problem`**（`@everyone` 閲覧可・確認不能は拒否）、チャンネルを作る機能（チケットパネル・自動ボイスチャンネル）の認可 `can_manage_channels` / `can_manage_tickets`、サーバー全体の設定（抽選・定期アナウンス）の認可 `can_manage_guild`、タグの上書き・削除の認可 `can_manage_messages`、ドライラン解除時の隔離ロール再検証（`validate_dry_run_release`）、役割の違うロールの重なり判定（`overlap_problem`。部分適用では `overlap_problems` で**項目ごと**の理由を返し、隔離ロール側へ寄せる）、レベル報酬ロールの付与直前検証（`reward_role_problem`）、ID の並びを順序に依存せず比べる `ids_equal`（複数選択の送信順が保存順と違っても「変更なし」と扱う）— 純粋関数 | なし | `web/` / `cogs/setup.py` / `cogs/levels.py` / `services/guild_settings.py`（`services/tuning.py` の危険権限リストを共有） | Discord 非依存。チャンネル上書きは非公開チャンネルの `view_channel` と上書き内の危険権限を検出。判定に必要な項目が欠けたスナップショットは fail-closed（設定・付与を拒否） |
 | `services/role_conflicts.py` | 予約ロール（管理者/Mod・除外・隔離・認証で外す未認証ロール）と配布ロール（自動付与・ロールパネル・認証パネル）の重なりを調べる | `guild_settings` / `welcome_settings` / `rolepanel_panels` / `verify_settings`（読取） | `services/guild_settings.py` / `services/welcome.py` / `services/rolepanel.py` | 誰でも取れるロールが Bot 内特権と重なるのを保存時に拒否する（自動付与とパネルの共有・管理者/Mod と除外の重なりは許可） |
 | `services/timeutil.py` | ISO 8601 日時の解釈・UTC 正規化・期限比較・秒数のクランプ — 純粋関数 | なし | `services/polls.py` / `services/giveaway.py` / `services/reminders.py` | Discord 非依存。`+09:00` などの表記揺れでも期限判定を誤らない |
 | `services/search.py` | LIKE 検索のワイルドカード（`%` `_`）を無効化するパターン生成 — 純粋関数 | なし | `services/detections.py` / `services/moderation.py` / `services/dashboard.py` | SQL 側は `LIKE ? ESCAPE '\\'` |
@@ -75,7 +79,7 @@
 | `services/verify.py` | 認証パネル（Verify）の設定（opt-in 既定 OFF・認証方式 `button`/`math`・投稿先・認証済みロール・任意の未認証ロール・タイトル/説明）と、計算問題の出題・照合 | `verify_settings` / `verify_challenges` | `cogs/verify.py` / `web/`（機能設定の認証画面） | Discord 非依存。`get_settings` は未保存なら既定値（`enabled=False`）を返し書き込まない。`save_settings` は `expect_updated_at` で同時編集を検出し、認証済み/未認証ロールの同一指定を拒否。`set_enabled` / `set_panel_message` は条件付き UPDATE。計算問題は `make_problem`（純粋関数）で作り、`submit_answer` が正解・不正解（3 回で上限）・期限切れ（10 分）を 1 つのトランザクションで判定して出題を消す。危険な権限・Bot 階層・チャンネル上書き・予約ロールの検証は Cog（`cogs/ui.py`）と Web（`services/role_validation.py`）が行い、この層は Discord の型を持たない |
 | `services/tempvoice.py` | 自動ボイスチャンネル（Temp Voice）の設定（opt-in 既定 OFF・ハブ VC・カテゴリ・パネル投稿先・部屋名テンプレート・人数制限・同時部屋数の上限・空室の自動削除・起動時の孤児掃除）と、いま生きている部屋の記録（部屋主・パネルの位置・ロック/非表示）。部屋名の生成・上限判定・次の部屋主の選び方は純粋関数 | `tempvoice_settings` / `temp_voice_channels` | `cogs/tempvoice.py` / `web/`（機能設定の自動ボイス画面） | Discord 非依存。`temp_voice_channels` は `(guild_id, owner_id)` の一意索引で 1 人 1 部屋を DB でも守る。`remove_room()` は行を消せた 1 回だけ `True` を返すが、**呼ぶのは Discord の削除が成功（または NotFound）したことを確かめてから**（消せない部屋の記録を先に消さない）。`claim_owner()` は条件付き UPDATE で同時押しに 1 人だけ勝たせる。`save_settings` は `expect_updated_at` で同時編集を検出 |
 | `services/welcome.py` | 入退室メッセージ・Embed タイトル/カラー・自動ロールの設定とプレースホルダー置換 | `welcome_settings` | `cogs/welcome.py` / Web | `{user}` `{mention}` `{server}` `{count}` |
-| `services/tickets.py` | チケットパネル（タイトル・説明文・サポートロール）・チケット状態・連番・担当者の決定/解除・会話ログ（Transcript）・チャンネル名 | `ticket_panels` / `tickets` | `cogs/tickets.py` / Web | 1 人 1 件の重複制限・担当の付け外し・`force` で管理者解除・パネルの照会（`get_panel` / `get_panel_by_channel` / `list_panels`）は `db.read()` で他のタスクの未コミット行を見ない・タイトル/説明文は `clean_title` / `clean_description` で検証（`clean_title` は空なら既定のタイトルを返し、`clean_description` は空文字を返す＝表示時に `panel_text` が既定の案内文を使う）。送信先の公開チェックは Cog 側（`cogs/ui.py` の `private_log_channel_problem`）で送信の直前に再確認する |
+| `services/tickets.py` | チケットパネル（タイトル・説明文・サポートロール）・チケット状態・連番・担当者の決定/解除・会話ログ（Transcript）・チャンネル名 | `ticket_panels` / `tickets` | `cogs/tickets.py` / Web | 1 人 1 件の重複制限・担当の付け外し・`force` で管理者解除・パネルの照会（`get_panel` / `get_panel_by_channel` / `list_panels`）は `db.read()` で他のタスクの未コミット行を見ない・タイトル/説明文は `clean_title` / `clean_description` で検証（`clean_title` は空なら既定のタイトルを返し、`clean_description` は空文字を返す＝表示時に `panel_text` が既定の案内文を使う）。送信先の公開チェックは Cog 側（`cogs/ui.py` の `private_log_channel_problem`）で送信の直前に再確認する  診断用に `list_all_panels()`（一覧の上限を掛けずにすべて返す）も持つ（51 件以上のパネルを「投稿なし」と誤判定しない）。 |
 | `services/polls.py` | 投票の作成・投票（単一/複数）・自分の投票確認・取り消し・集計・自動締切（`ends_at`） | `polls` / `poll_votes` | `cogs/polls.py` / Web | 選択肢は最大 5 個（`a`〜`e`）。`duration` 付きは期限で自動締切 |
 | `services/reminders.py` | リマインダーの登録・一覧・取消・期限判定・送信済み記録・DM 指定・スヌーズ・完了 | `reminders` | `cogs/reminders.py` / Web | スヌーズは既存の完了と新規作成を 1 トランザクションで行う |
 | `services/announce.py` | 定期アナウンス（毎日・毎週の決まった時刻に自動投稿）の設定・予定計算・冪等キー — 時刻は IANA タイムゾーンで解釈し UTC で保存（夏時間も毎回計算し直す）。作成・変更・削除・ON/OFF・期限到来の取得・「その回」の送信権の確保（`claim_slot`）・送信/失敗の記録 | `announcements` | `cogs/announce.py` / `web/`（機能設定の定期アナウンス画面） | Discord 非依存。作成しただけでは OFF（明示 opt-in）。`last_slot`（回の UTC 時刻）を条件付き UPDATE で確保するため、再起動・ループの重複・Web からの同時操作でも同じ回を二度投稿しない。`due()` は表示・送信対象の列挙で `db.conn` を使い、実際の送信権は `claim_slot()`（`enabled = 1`・期待した `next_run_at`・設定の世代 `revision` を条件にする）の条件付き UPDATE で確定する。設定を変えるたびに `revision` を +1 し、送信できた回は `mark_sent()`（`last_slot` / `last_sent_slot` / `revision` 条件。同じ回は二度数えない）、失敗は `mark_error()`（`next_run_at` / `last_slot` / `revision` 条件）で記録するので、本文・見出し・名前だけの編集の後でも古い送信の結果が新しい設定を上書きしない |
@@ -85,7 +89,7 @@
 | `services/tools.py` | サイコロ・候補選択・コイントス・Embed 内容の検証 — 純粋関数 | なし | `cogs/tools.py` / Web | Discord 非依存 |
 | `services/info.py` | DB 応答時間・処罰件数の集計・稼働時間の表示 | `punishments`（読取） | `cogs/info.py` / Web | `/ping` `/userinfo` 用 |
 
-## テーブル対応（スキーマ v27・50 テーブル）
+## テーブル対応（スキーマ v28・52 テーブル）
 
 | テーブル | 所有サービス | 用途 |
 | --- | --- | --- |
@@ -113,6 +117,8 @@
 | `warn_rule_firings` | `services/warn_escalation.py` | 発動の記録（ギルド＋ルール＋ユーザーが一意＝同じ段階を二度発動しない。`claimed` → `applied`（実行済み）/ `skipped`（見送り・恒久）/ `failed`（処置が飛んでいないことが確実な失敗）/ `uncertain`（結果不明・自動再試行禁止・手動確認）と理由。`failed` は部分索引の対象外で次の警告で 1 回だけやり直す。`uncertain` は同じ段階を二度確保できず、スタッフが Discord 側（タイムアウト・退出・BAN の有無）や `/history` で確認してから手で対応する） |
 | `detections` | `services/detections.py` | 荒らし検知ログ・誤検知解除（`released_at` / `released_by`） |
 | `setup_sessions` | `services/setup_sessions.py` | `/setup` ウィザードの進行状態 |
+| `setup_assets` | `services/setup_state.py` | `/setup` が作成したロール・チャンネルの記録（ギルド＋種別＋ID が主キー。名前ではなく **ID** で持ち、プリフライトで残っているかを確認する） |
+| `setup_blocked` | `services/setup_state.py` | 部分適用で**保存できなかった項目と理由**（ギルド＋項目キーが主キー。`merge_blocked()` は今回扱った項目だけ置き換え、触っていない項目の理由は残す。`set_blocked()` だけがすべて置き換える。チェックリストに「要手動対応」として出す） |
 | `view_states` | `services/view_state.py` | 永続 View の状態（`message.id` キー） |
 | `backups` | `services/backup.py` | サーバー構成スナップショット（種別 `kind`・作成者・SHA-256 ハッシュ・payload 形式・ロール/チャンネル数・サイズ） |
 | `backup_config` | `services/backup.py` | ギルドごとの定期自動保存の設定（ON/OFF・間隔・前回の自動保存/ハッシュ・前回の見送り理由・最終変更者） |
@@ -514,6 +520,70 @@
 | `await update(db, message_id, *, step, draft)` | ステップ更新・ドラフトのマージ（`message.id` 単位で直列化） |
 | `await delete(db, message_id)` | セッション削除 |
 | `await cleanup_old(db, *, hours, now)` | 古いセッションの削除（削除件数を返す） |
+
+## services/setup_catalog.py — `/setup` の機能カタログ（司令塔 第 1 弾）
+
+- **機能概要**: 既存の 16 機能を 1 つのカタログに並べ、「必須 / 任意」「現在の状態」「必要権限」「始め方」を返す。**完了の定義** として、未設定（まだ一度も設定していない）と意図的OFF（設定したうえで OFF）を別の状態として数える。
+- **利用元**: `cogs/setup.py`（機能チェックリスト・ダッシュボードの集計）。
+- **扱うテーブル**: なし（設定の読み取りは呼び出し側が行い、`dict` で受け取る）。
+
+### 状態（`FeatureStatus`）
+
+| 値 | 表示 | 意味 |
+| --- | --- | --- |
+| `complete` | ✅ 完了 | 必須の設定が揃っている（ON で動く） |
+| `unset` | ⬜ 未設定 | まだ一度も設定していない（既定 OFF を含む） |
+| `off` | ⏸️ 意図的OFF | 設定したうえで OFF にしている（設定行の `updated_at` など、その機能自身の証拠がある） |
+| `missing_permission` | 🔒 権限不足 | Bot に必要な Discord 権限が無い（付ければ直る） |
+| `manual` | 📝 要手動対応 | Bot からは直せない（公開になったログ CH・削除されたロール・Bot より上のロール・前回保存できなかった項目） |
+
+### 公開関数
+
+| 関数 | 説明 |
+| --- | --- |
+| `build_snapshot(*, guild_id, settings, features, roles, channels, bot_permissions, bot_top_role_position, assets, blocked)` | カタログ・プリフライトに渡すスナップショットの形を 1 か所に固定する（ID は文字列でも整数にそろえる） |
+| `build_checklist(snapshot)` | 機能ごとの状態と集計（`Checklist`）を返す。プリフライトの指摘と、`setup_blocked` の理由を機能へ結び付ける。読み取りのみ |
+| `tracked_permissions()` | カタログの全機能が要求する権限（プリフライトで不足を調べる対象） |
+| `blocking_permissions(spec, *, role_ids)` | その機能で**いま塞がっている**権限（`manage_roles` は実際にロールを配る設定のときだけ必須） |
+| `DRAFT_ITEM_FEATURES` | 下書きの項目 → 機能キーの対応（保存できなかった理由をどの機能に出すか） |
+
+## services/setup_preflight.py — `/setup` の一括プリフライト
+
+- **機能概要**: ギルドのライブ状態（辞書）から、Bot の権限・ロール階層・ログチャンネルの非公開性・`/setup` が作成したものの有無をまとめて診断する。**読み取りのみ**（何度実行しても同じ）。
+- **利用元**: `cogs/setup.py`（「🩺 一括プリフライトを実行」）・`services/setup_catalog.py`。
+- **扱うテーブル**: なし。
+
+### 公開関数
+
+| 関数 | 説明 |
+| --- | --- |
+| `run(snapshot, *, permissions)` | `PreflightResult`（検査結果・足りない権限・チャンネル/ロールごとの理由・注意）を返す |
+| `permission_label(name)` | 権限名の日本語表示 |
+| `CORE_BOT_PERMISSIONS` | 荒らし対策の土台に必ず要る権限（これが欠けると「要対応」） |
+
+### 判定の考え方
+
+- 権限は `administrator` を持つ場合に全権限として扱う。必須（`CORE_BOT_PERMISSIONS`）が欠ければ「要対応」、機能を ON にしたときだけ要る権限（`manage_roles` など）なら「注意」。
+- ログチャンネルは `@everyone` から見えないこと・Bot が投稿できることを確認し、**確認できない場合も拒否**（fail-closed）。
+- ロールは Bot が付与するもの（隔離・認証・報酬・自動付与）だけを階層検査し、管理者/除外ロールが Bot より上にあることは「注意」（Discord の仕様でそのロールのメンバーは処罰できない旨を伝える）。
+
+## services/setup_state.py — `/setup` の作成物と保存できなかった理由
+
+- **機能概要**: `/setup` が作ったロール・チャンネルを**名前ではなく ID** で記録し、部分適用で保存できなかった項目と理由を残す。
+- **利用元**: `cogs/setup.py`（作成時の記録・保存後の理由の記録・ダッシュボードの表示）・`services/setup_catalog.py`（理由の表示）。
+- **扱うテーブル**: `setup_assets` / `setup_blocked`。
+
+### 公開関数
+
+| 関数 | 説明 |
+| --- | --- |
+| `await record_asset(db, guild_id, *, kind, asset_id, name, created_by)` | 作成したロール・チャンネルを ID で記録（同じ ID は名前・作成者を更新） |
+| `await list_assets(db, guild_id)` / `assets_payload(assets)` | 記録の一覧と、カタログ・プリフライトへ渡す形 |
+| `await forget_asset(db, guild_id, *, kind, asset_id)` | 記録を消す（設定から外したとき） |
+| `await set_blocked(db, guild_id, reasons)` / `list_blocked` / `clear_blocked` | 保存できなかった項目と理由（**毎回すべて置き換え**、古い理由を残さない） |
+| `await merge_blocked(db, guild_id, *, attempted, reasons)` | 今回の保存で扱った項目（`attempted`）だけを置き換え、**触っていない項目の理由は残す** |
+
+- `kind` は `log_channel` / `quarantine_role` だけ。ID は正の整数だけを受け付け、名前・理由は上限の長さで切る。
 
 ## services/view_state.py — 永続 View の状態
 

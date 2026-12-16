@@ -17,7 +17,7 @@ from typing import Any
 
 import aiosqlite
 
-SCHEMA_VERSION = 27
+SCHEMA_VERSION = 28
 
 SCHEMA_V1 = """
 CREATE TABLE IF NOT EXISTS schema_version (
@@ -899,7 +899,6 @@ ALTER TABLE announcements ADD COLUMN revision INTEGER NOT NULL DEFAULT 1;
 ALTER TABLE announcements ADD COLUMN last_sent_slot TEXT;
 """
 
-
 # v27: 警告の累積オート処置（Warn Escalation）。
 #
 # - `warn_rules` は 1 行 = 1 つの段階（しきい値）。`guild_id` + `threshold` で一意
@@ -962,6 +961,36 @@ CREATE INDEX IF NOT EXISTS idx_warn_rule_firings_user
 """
 
 
+# v28: `/setup` 司令塔（作成したロール・チャンネルの ID 記録と、部分適用で残った理由）。
+#
+# v27 は警告の累積オート処置（`warn_rules` / `warn_rule_firings`）が先に使い、main に取り込まれている。
+# スキーマの版は「最後に適用した DDL」の番号なので、後から入る `/setup` の分は v28 にする
+# （同じ 27 を 2 つ持つと、勝った側だけが適用されて片方のテーブルが作られない）。
+# `setup_assets` は名前ではなく ID で「`/setup` が作ったもの」を持ち、プリフライトで
+# 残っているかを確認する。`setup_blocked` は保存できなかった項目と理由をギルド単位で残し、
+# チェックリストに「要手動対応」として出す。更新は 2 通りで、`merge_blocked()` は**今回の保存で
+# 扱った項目だけ**を置き換え（触っていない項目の理由は残し、保存できた項目の理由は消す）、
+# `set_blocked()` だけがすべて置き換える。
+SCHEMA_V28 = """
+CREATE TABLE IF NOT EXISTS setup_assets (
+    guild_id   INTEGER NOT NULL,
+    kind       TEXT    NOT NULL,
+    asset_id   INTEGER NOT NULL,
+    name       TEXT    NOT NULL DEFAULT '',
+    created_at TEXT    NOT NULL,
+    created_by INTEGER,
+    PRIMARY KEY (guild_id, kind, asset_id)
+);
+CREATE TABLE IF NOT EXISTS setup_blocked (
+    guild_id   INTEGER NOT NULL,
+    item_key   TEXT    NOT NULL,
+    reason     TEXT    NOT NULL,
+    updated_at TEXT    NOT NULL,
+    PRIMARY KEY (guild_id, item_key)
+);
+"""
+
+
 MIGRATIONS: tuple[tuple[int, str], ...] = (
     (1, SCHEMA_V1),
     (2, SCHEMA_V2),
@@ -990,6 +1019,7 @@ MIGRATIONS: tuple[tuple[int, str], ...] = (
     (25, SCHEMA_V25),
     (26, SCHEMA_V26),
     (27, SCHEMA_V27),
+    (28, SCHEMA_V28),
 )
 
 

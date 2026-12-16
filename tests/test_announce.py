@@ -417,6 +417,9 @@ async def test_deliver_sends_once_and_advances_the_schedule(bot, db: Database, m
     )
     channel = _fake_channel()
     monkeypatch.setattr(bot, "get_channel", lambda _channel_id: channel)
+    # 「今回の回」を決める計算を固定する（実時刻に依存させない。日をまたぐと落ちるため）。
+    fixed_now = datetime(2026, 12, 14, 0, 0, 30, tzinfo=UTC)
+    monkeypatch.setattr(announce_service, "now_utc", lambda: fixed_now)
 
     assert await cog.deliver(item) is True
     channel.send.assert_awaited_once()
@@ -429,12 +432,13 @@ async def test_deliver_sends_once_and_advances_the_schedule(bot, db: Database, m
     assert stored is not None
     assert stored.sent_count == 1
     assert stored.last_slot
-    # 毎日 09:00（Asia/Tokyo）の回を記録する（日付は実行日で変わるので時刻だけを確かめる）。
+    # 毎日 09:00（Asia/Tokyo）の回を記録する（日付は固定した時刻で決まるので時刻だけを確かめる）。
     slot = datetime.fromisoformat(stored.last_slot)
     assert (slot.hour, slot.minute, slot.second) == (0, 0, 0), "JST 09:00 = UTC 00:00 の回"
-    assert abs((datetime.now(UTC) - slot).total_seconds()) < 2 * 86400
+    # 実時計と比べると、固定した回から 2 日経ったところで落ちる。基準も固定した時刻にする。
+    assert abs((fixed_now - slot).total_seconds()) < 2 * 86400
     assert stored.last_sent_at is not None
-    assert stored.next_run_at is not None and stored.next_run_at > datetime.now(UTC).isoformat()
+    assert stored.next_run_at is not None and stored.next_run_at > fixed_now.isoformat()
 
     # 同じ回をもう一度処理しても送らない（再起動・ループの重複でも二重投稿しない）。
     assert await cog.deliver(stored) is False

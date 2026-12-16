@@ -410,21 +410,31 @@ def _draft(**overrides) -> dict:
     return draft
 
 
-def test_setup_dry_run_disable_requires_administrator():
-    from cogs.setup import _role_draft_problem
+def _problems(guild, draft, actor, current, *, keys) -> str:
+    """部分適用の項目別判定（`/setup` の保存経路）の理由を 1 本の文にする。"""
+    from cogs.setup import _item_problems
 
+    return "\n".join(_item_problems(guild, draft, actor, current, keys=keys).values())
+
+
+def test_setup_dry_run_disable_requires_administrator():
     current = GuildSettings(guild_id=1, dry_run=True, quarantine_role_id=5)
     roles = (_discord_role(5, position=10), _discord_role(9, name="管理者", position=20))
-    problem = _role_draft_problem(_setup_guild(*roles), _draft(), _member(administrator=False), current=current)
-    assert problem is not None and "Administrator" in problem
+    problem = _problems(
+        _setup_guild(*roles),
+        _draft(),
+        _member(administrator=False),
+        current,
+        keys=["dry_run", "admin_role_ids"],
+    )
+    assert "Administrator" in problem
 
 
 def test_setup_dry_run_disable_accepts_administrator_with_safe_role():
-    from cogs.setup import _role_draft_problem
-
     current = GuildSettings(guild_id=1, dry_run=True, quarantine_role_id=5)
     roles = (_discord_role(5, position=10), _discord_role(9, name="管理者", position=20))
-    assert _role_draft_problem(_setup_guild(*roles), _draft(), _member(), current=current) is None
+    problem = _problems(_setup_guild(*roles), _draft(), _member(), current, keys=["dry_run", "admin_role_ids"])
+    assert problem == ""
 
 
 def test_setup_dry_run_disable_rejects_dangerous_quarantine_role(monkeypatch):
@@ -433,17 +443,15 @@ def test_setup_dry_run_disable_rejects_dangerous_quarantine_role(monkeypatch):
     current = GuildSettings(guild_id=1, dry_run=True, quarantine_role_id=5)
     roles = (_discord_role(5, position=10), _discord_role(9, name="管理者", position=20))
     monkeypatch.setattr(setup, "role_assign_problem", lambda *a, **k: "危険な権限を持つため付与できません。")
-    problem = setup._role_draft_problem(_setup_guild(*roles), _draft(), _member(), current=current)
-    assert problem is not None and "危険な権限" in problem
+    problem = _problems(_setup_guild(*roles), _draft(), _member(), current, keys=["dry_run"])
+    assert "危険な権限" in problem
 
 
 def test_setup_dry_run_disable_rejects_quarantine_overlap():
-    from cogs.setup import _role_draft_problem
-
     current = GuildSettings(guild_id=1, dry_run=True, quarantine_role_id=5)
     roles = (_discord_role(5, position=10), _discord_role(9, name="管理者", position=20))
-    problem = _role_draft_problem(_setup_guild(*roles), _draft(admin_role_ids=[5]), _member(), current=current)
-    assert problem is not None and "両方に指定" in problem
+    problem = _problems(_setup_guild(*roles), _draft(admin_role_ids=[5]), _member(), current, keys=["admin_role_ids"])
+    assert "両方に指定" in problem
 
 
 # --------------------------------------------------------------------------- #
@@ -637,3 +645,82 @@ def test_html_dry_run_disable_rejects_dangerous_quarantine_role(tmp_path):
             follow_redirects=False,
         )
         assert denied.status_code == 302 and "error=" in denied.headers["location"]
+
+
+# --------------------------------------------------------------------------- #
+# レビュー指摘（CodeRabbit 28 件）の回帰
+# --------------------------------------------------------------------------- #
+def test_setup_dry_run_disable_rejects_an_existing_overlap_even_when_roles_are_untouched():
+    """ドライラン解除だけでも、保存済みの重なりを拒否する（ロール変更が無くても）。"""
+    current = GuildSettings(guild_id=1, dry_run=True, quarantine_role_id=5, admin_role_ids=[5])
+    roles = (_discord_role(5, position=10),)
+
+    problem = _problems(
+        _setup_guild(*roles), {"dry_run": False}, _member(administrator=True), current, keys=["dry_run"]
+    )
+
+    assert "両方に指定" in problem
+
+
+def test_setup_dry_run_disable_ignores_the_role_comparison_in_the_draft():
+    """検証するのは保存後に有効になる設定（現在値）で、画面の下書きではない。"""
+    current = GuildSettings(guild_id=1, dry_run=True, quarantine_role_id=5, admin_role_ids=[])
+    roles = (_discord_role(5, position=10),)
+
+    # 下書きの管理者ロール（隔離ロール 5 と重なる）で検証してしまうと、解除が通らなくなる。
+    problem = _problems(
+        _setup_guild(*roles),
+        {"dry_run": False, "admin_role_ids": [5]},
+        _member(administrator=True),
+        current,
+        keys=["dry_run"],
+    )
+
+    assert problem == ""
+
+
+async def test_update_settings_revalidates_when_the_validated_composition_changed(db: Database):
+    """検証した隔離 ID と管理者/除外ロールの構成が保存対象と違えば、トランザクション内で再検証する。"""
+    from services import bot_bridge
+
+    await guild_settings.update_settings(db, 1, quarantine_role_id=5)
+    bot_bridge.set_snapshot(
+        {
+            "guilds": [
+                {
+                    "id": 1,
+                    "bot_top_role_position": 50,
+                    "channels": [{"id": 555, "name": "mod-log", "type": "text"}],
+                    "roles": [
+                        _role(5),
+                        _role(6, overwrites={777: {"allow": VIEW_CHANNEL, "private": True}}),
+                    ],
+                }
+            ]
+        }
+    )
+    try:
+        # 検証した構成は「隔離 5」。保存対象は隔離 6 に変わるので、そのままは信じない。
+        with pytest.raises(RoleValidationError, match="非公開チャンネル"):
+            await guild_settings.update_settings(
+                db,
+                1,
+                dry_run=False,
+                quarantine_role_id=6,
+                dry_run_disable_authorized=True,
+                dry_run_disable_validated_roles=(5, [], []),
+            )
+        assert (await guild_settings.get_settings(db, 1)).dry_run is True
+
+        # 構成が一致していれば、検証済みとして再検証を省く（Bot 未接続でも通る）。
+        bot_bridge.set_snapshot({"guilds": []})
+        updated = await guild_settings.update_settings(
+            db,
+            1,
+            dry_run=False,
+            dry_run_disable_authorized=True,
+            dry_run_disable_validated_roles=(5, [], []),
+        )
+        assert updated.dry_run is False
+    finally:
+        bot_bridge.set_snapshot({"guilds": []})

@@ -57,6 +57,8 @@ EXPECTED_TABLES = {
     "temp_voice_channels",
     "warn_rules",
     "warn_rule_firings",
+    "setup_assets",
+    "setup_blocked",
 }
 
 
