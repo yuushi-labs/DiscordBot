@@ -931,7 +931,15 @@ async def _finish_setup_locked(interaction: discord.Interaction, bot: DiscordBot
         remaining_assets = await _retry_pending_assets(bot, guild, session)
         # 設定の読み直し自体も失敗し得る（defer 済みなので、外に出すと無反応になる）。
         settings_now = await get_settings(bot.db, guild.id)
-        attempted = sorted(_changed_item_keys(draft, settings_now, base=base))
+        # 前回の保存で保留になった項目を、利用者が選び直して**現在の値に戻した**場合は、
+        # その項目の古い理由を消す（値を書き直す必要はない）。控えた値をそのまま送っただけの
+        # ときは値が現在と違うので、ここには入らない（触っていない項目の理由は残る）。
+        reverted = [
+            key
+            for key in (draft.get(RETRY_KEYS_KEY) or [])
+            if key in draft and _value_saved(settings_now, key, draft[key])
+        ]
+        attempted = sorted(set(_changed_item_keys(draft, settings_now, base=base)) | set(reverted))
         applied, skipped = await _save_draft_partially(
             bot, guild, draft, actor=interaction.user, baseline=settings_now, base=base
         )
@@ -973,6 +981,9 @@ async def _finish_setup_locked(interaction: discord.Interaction, bot: DiscordBot
                 # 権限のある人が AI の画面から入れ直す（結果の理由にもそう出る）。
                 keep = [key for key in keep if key not in _AI_KEYS]
             retry_draft = {key: draft[key] for key in keep}
+            # どの項目が「前回の保存で保留になった項目」かを控える（利用者が選び直して現在の値に
+            # 戻したとき、その項目の古い理由だけを消せるようにする）。
+            retry_draft[RETRY_KEYS_KEY] = sorted(skipped)
             retry_draft["_settings_base"] = {key: getattr(latest, key) for key in _BASE_KEYS}
             retry_draft["_ai_base"] = {key: getattr(latest, key) for key in _AI_KEYS}
             # 再試行で記録できた分は残さない（古い `draft` の控えを書き戻さない）。
@@ -1889,6 +1900,8 @@ _SETUP_LOCKS: dict[int, asyncio.Lock] = {}
 
 # 記録に失敗した作成物をセッションに控える下書きのキー（設定項目ではない）。
 PENDING_ASSET_KEY = "_pending_assets"
+RETRY_KEYS_KEY = "_retry_keys"
+"""前回の保存で保留になった項目（選び直して現在の値に戻したら、その理由だけを消す）。"""
 
 
 def _setup_lock(guild_id: int) -> asyncio.Lock:

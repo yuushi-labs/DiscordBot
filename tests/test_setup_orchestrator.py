@@ -1123,3 +1123,36 @@ async def test_a_held_quarantine_role_does_not_block_the_other_roles(bot, db: Da
     assert "exempt_role_ids" in skipped
     assert applied == ["admin_role_ids"]
     assert (await guild_settings.get_settings(db, GUILD)).admin_role_ids == [300]
+
+
+async def test_reverting_a_held_item_to_the_current_value_clears_its_reason(bot, db: Database):
+    """保留になった項目を選び直して現在の値に戻したら、その古い理由だけを消す。"""
+    from services import setup_sessions
+
+    await guild_settings.update_settings(db, GUILD, preset="standard", log_channel_id=10)
+    await setup_state.set_blocked(db, GUILD, {"log_channel_id": "公開チャンネルは使えません。"})
+    await setup_sessions.create(
+        db,
+        message_id=58,
+        guild_id=GUILD,
+        step="dashboard",
+        draft={
+            "log_channel_id": 10,  # 現在の値に選び直した
+            "_settings_base": {"preset": "standard", "log_channel_id": 10},
+            setup_cog.RETRY_KEYS_KEY: ["log_channel_id"],
+        },
+    )
+    guild = _guild()
+    guild.name = "テスト"
+    guild.member_count = 3
+    interaction = SimpleNamespace(
+        guild=guild,
+        user=_member(administrator=True),
+        response=SimpleNamespace(defer=AsyncMock()),
+        followup=SimpleNamespace(send=AsyncMock()),
+        edit_original_response=AsyncMock(),
+    )
+
+    await setup_cog._finish_setup(interaction, bot, await setup_sessions.get(db, 58))
+
+    assert await setup_state.list_blocked(db, GUILD) == {}
