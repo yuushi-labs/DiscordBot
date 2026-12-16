@@ -221,6 +221,18 @@ def _strict_int(value: Any) -> int | None:
     return value
 
 
+def _lenient_int(value: Any) -> int | None:
+    """スナップショットの ID を整数で読む（`int()` が通る値だけ、それ以外は `None`）。
+
+    権限や位置の検証に使う `_strict_int()` と違い、ID は突き合わせと表示にしか使わないため、
+    JSON 由来の数値文字列も受け付ける（数値にならない `None`・空文字・その他の不正値は `None`）。
+    """
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return None
+
+
 def _channel_entries(role: dict[str, Any]) -> dict[int, tuple[int, bool]] | None:
     """スナップショットの `channel_overwrites` を検証して `channel_access_problem` 用に直す。
 
@@ -296,14 +308,11 @@ def snapshot_roles(snapshot: dict[str, Any] | None) -> tuple[dict[int, dict[str,
         return None, None
     roles: dict[int, dict[str, Any]] = {}
     for role in snapshot.get("roles") or []:
-        try:
-            roles[int(role.get("id"))] = role
-        except (TypeError, ValueError):
+        role_id = _lenient_int(role.get("id"))
+        if role_id is None:
             continue
-    try:
-        top = int(snapshot.get("bot_top_role_position"))
-    except (TypeError, ValueError):
-        top = None
+        roles[role_id] = role
+    top = _lenient_int(snapshot.get("bot_top_role_position"))
     return roles, top
 
 
@@ -478,10 +487,10 @@ def _channel_names(snapshot: dict[str, Any] | None) -> dict[int, str]:
     for item in (snapshot or {}).get("channels") or []:
         if not isinstance(item, dict):
             continue
-        try:
-            names[int(item.get("id"))] = str(item.get("name") or item.get("id"))
-        except (TypeError, ValueError):
+        channel_id = _lenient_int(item.get("id"))
+        if channel_id is None:
             continue
+        names[channel_id] = str(item.get("name") or item.get("id"))
     return names
 
 
@@ -784,10 +793,7 @@ def private_log_channel_problem(
     def _matches(item: Any) -> bool:
         if not isinstance(item, dict):
             return False
-        try:
-            return int(item.get("id")) == target_id
-        except (TypeError, ValueError):
-            return False
+        return _lenient_int(item.get("id")) == target_id
 
     entry = next((item for item in snapshot.get("channels") or [] if _matches(item)), None)
     if entry is None:

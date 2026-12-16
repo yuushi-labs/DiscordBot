@@ -1025,8 +1025,11 @@ MIGRATIONS: tuple[tuple[int, str], ...] = (
 
 def clamp_limit(value: object, *, default: int = 50, maximum: int = 200) -> int:
     """一覧取得の `limit` を実用範囲に丸める（SQLite の `LIMIT -1`＝無制限を避ける）。"""
+    # `int()` に渡せる型だけを通す（`None` など変換できない値は既定値に戻す）。
+    if not isinstance(value, (int, float, str)):
+        return default
     try:
-        number = int(value)  # type: ignore[arg-type]
+        number = int(value)
     except (TypeError, ValueError):
         return default
     return max(1, min(number, maximum))
