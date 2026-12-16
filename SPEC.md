@@ -184,7 +184,8 @@ Cogs の管理を Bot オーナー専用コマンドとして用意する。
 
 | コマンド | 内容 |
 | --- | --- |
-| `/warn` | 警告を記録し、対象に Embed で通知（履歴は SQLite に保存） |
+| `/warn` | 警告を記録し、対象に Embed で通知（履歴は SQLite に保存。累積ルールに達していれば 1 つだけ自動処置） |
+| `/warnrule` | 警告の累積オート処置のルール（しきい値・対象期間・処置・ON/OFF）を管理（9.22） |
 | `/timeout` | タイムアウト（ミュート）を付与。期間を指定 |
 | `/kick` | キック |
 | `/ban` / `/unban` | BAN / BAN 解除（理由は Modal で受け取る） |
@@ -1644,6 +1645,247 @@ Bot が投稿できること（`view_channel` / `send_messages` / `embed_links`�
 
 ---
 
+## 9.22 第 18 弾（実装済み: 警告の累積オート処置 — Warn Escalation）
+
+ユーザーの依頼「警告（Warn）の累積オート処置を実装して」に対する実装。**警告がたまったら自動で
+タイムアウト・キック・BAN を行う**ルールを、サーバーごとにコマンドと Web ダッシュボードの両方から設定できる。
+
+#### 1. ルール
+
+- ルールは「しきい値（警告回数 1〜50）」「対象期間（全期間 / 直近 N 日 1〜365）」「処置（`timeout` / `kick` / `ban`）」
+  「タイムアウトの長さ（秒・分・時間。最低 60 秒・最長 28 日）」「自動処置の理由（任意・200 文字）」「ON/OFF」を持つ。
+- **しきい値はギルド内で一意**（同じ段階を 2 つ作らない）。1 ギルド **最大 20 件**。
+- **作成しただけでは OFF**（既定 OFF・明示 opt-in）。ON にしたルールだけが発動する。
+- 設定の世代 `revision`（作成時 1、設定を変えるたびに +1）を持ち、`/warnrule edit`・Web の保存・ON/OFF は
+  読んだときの世代を条件にする（別の管理者が先に保存していたら保存せず、読み直しを案内する）。
+
+#### 2. 発動（二重発動しない安全な仕様）
+
+- `/warn` で警告を記録したあと（本人への DM のあと）に判定する。**警告 1 件につき、発動するのは最大 1 ルール**。
+- 条件は「しきい値 ≤ 対象期間内の警告回数」かつ「そのルールがそのユーザーにまだ発動していない」。
+  該当が複数あるときは **いちばん高いしきい値**を選び、しきい値が同じなら**重い処置**（`timeout` < `kick` < `ban`）を選ぶ。
+  しきい値が一意なので、運用上は「3 回でタイムアウト → 5 回でキック → 7 回で BAN」と階段どおりに発動する。
+- **同じルールは同じユーザーに 1 回だけ**。発動の権利は `warn_rule_firings` の
+  `UNIQUE (guild_id, rule_id, user_id)`（`status != 'failed'` の部分索引）を条件付きで確保し（`claim()`）、
+  確保できた 1 件だけが実際の処置を行う。**同じユーザーに同時に警告が来ても二重に処置しない**。
+- `claim()` は**同じトランザクションの中でルールを読み直し**、存在・ON・しきい値・処置・タイムアウトの長さ・
+  （渡されていれば）設定の世代が「選んだとき」と一致するときだけ確保する。`plan()` と確保の間に
+  OFF・変更・削除されたルールでは処置しない。同じトランザクションで**対象期間内の警告数も SQL で
+  数え直し**、しきい値に届いていなければ確保しない（発動記録の `warn_count` は数え直した値）。
+- 処置の結果は `applied`（実行済み）/ `skipped`（見送り）/ `failed`（失敗）/ `uncertain`（結果不明）
+  として残す。
+  **対象側の理由で見送った段階はやり直さない**（除外が後で外れても、その段階は発動済みとして扱う）。
+  **処置が Discord に飛んでいないことが確実な失敗だけを、次の警告でもう一度だけ試す**
+  （Bot の権限不足・より長いタイムアウト中・REST の一時的な失敗など。部分索引で `failed` を除き、
+  `MAX_ATTEMPTS = 2` に達したら打ち切る。権限が直らないまま警告のたびに処置を試し続けない）。
+- **`uncertain`（結果不明）は自動でやり直さない**。処置 API（`timeout` / `kick` / `ban`）を呼んだ
+  あとに応答喪失（5xx・ネットワーク断・タイムアウト）・例外・キャンセルが起きた場合と、
+  `claimed` が `STALE_CLAIM_SECONDS`（15 分）を過ぎたまま残った場合（プロセス停止・強制終了）は、
+  Discord 側で処置が成立している可能性があるため `failed` ではなく `uncertain` にする。
+  `status != 'failed'` の部分索引に入るので、同じ段階は二度確保できず**二重処置にならない**
+  （タイムアウトの延長・キック/BAN の二重実行・DM の重複を防ぐ）。結果はスタッフが Discord で
+  確認する（タイムアウト・退出・BAN の有無）か、`/history` の処罰履歴で照合する。
+- **`uncertain` は記録として残し、UI から書き換えない**（運用手順）。`uncertain` を手動で別の
+  ステータス（`applied` / `failed` など）へ書き換える機能は、コマンドにも Web にも持たない
+  （履歴を書き換えると「その段階をもう一度発動してよいか」の判断材料が失われ、二重処置の原因になる）。
+  `uncertain` のまま履歴に残し、運用者が Discord 側のタイムアウト・退出・BAN の状態と `/history` の
+  処罰履歴を確認して、必要に応じて手動で処置（または解除）する。確認が済んでも自動では何も変えず、
+  同じユーザーをあらためて自動処置の対象にしたいときは**別のルールを作って ON にする**（別 ID の段階なら
+  未発動として選ばれる）。同じルールのしきい値を変えても**再発動しない**（`attempted_rule_ids()` は
+  しきい値や `revision` ではなく `rule_id` で除外するため）。
+- 結果不明は**運用側が確認・記録できる形で残す**: `/warn` の応答に「結果が不明」と**処置の理由**を出し、
+  一覧（`/warnrule list`・Web の「最近の発動」）では状態を**「結果不明（要確認）」**と表示して対象・
+  しきい値・処置・理由を並べ、詳細監査ログ `warn_escalation` にも同じ内容と確認の案内を残す。
+  ログチャンネル（`/logging`）には「⚠️ 自動処置の結果不明（要確認）」の Embed を送り、対象・予定していた
+  処置・処置の理由・状態・「Discord で実際に処置されたか確認してください（自動ではやり直しません）」を出す。
+  確保したあとの処理は例外・キャンセルでも結果を必ず `finish()` で残す（`claimed` のまま放置しない）。
+- ギルドが**ドライラン（お試し監視モード）中は処置しない**。発動の確保もしないので、ドライランを OFF にしたあとの
+  次の警告で発動する。予定は `/warn` の応答と詳細監査ログ（`warn_escalation`）に出す
+  （ドライラン中は発動の記録に行を作らないため、一覧の「最近の発動」には出ない）。確保の直後と、
+  **処置 API（`timeout` / `kick` / `ban`）を呼ぶ直前**（本人への予告 DM・`fetch_member()` の後）には、
+  最新の設定とルールを**同じ読み取りで**確かめ（`recheck()`）、対象のメンバーも取り直して保護設定を
+  判定し直す。その間にドライランが ON・ルールが OFF/変更/削除されていたら処置しない。
+  このときは Discord に何も要求していないので、確保を `abandon()` で取り消して発動の記録も試行枠も残さず、
+  次の警告で同じ段階をやり直せるようにする（理由は詳細監査ログに残す）。
+- **`recheck()` の成功が「処置開始」の確定点**（TOCTOU の境界）。`recheck()` が成功して中止条件が無ければ、
+  **その 1 件の処置開始を確定する**。`recheck()` の成功から処置 API（`timeout` / `kick` / `ban`）を呼ぶ
+  までの間（わずかな時間）に Web 等で `dry_run=True` へ切り替わっても、**開始済みのその 1 件は実行され得る**。
+  境界は「その 1 件だけ」で、次の `/warn` からは新しい設定（ドライラン）が適用され、処置も確保もしない。
+  `recheck()` を処置 API の直前に置いても完全な排他にはならないが、この境界を決めておくことで、
+  同時の設定変更で「処置したのか分からない」状態を作らず、次の警告からは必ず新しい設定に従う。
+- **`recheck()` から処置 API の応答までの間、DB のロック（トランザクション）を保持しない**。Discord API の
+  I/O は数秒待つことがあり、ロック内で待つと Web の保存（同じ DB への書き込み）やほかの `/warn` が
+  詰まる。DB の一貫性は「設定とルールを同じ読み取りで確かめる（`recheck()`）」「確保（`claim()`）で 1 件に
+  絞る」「結果を `finish()` で必ず残す」で守り、I/O の間の設定変更は上記の境界として扱う。
+- **最終確認では保護設定も読み直す**: `recheck()` はドライラン・ルールに加えて**管理者/Mod ロール・
+  除外ロールも同じ読み取りで読み**、Cog は取得済みのメンバーをその設定と突き合わせ直す。保護判定に使った
+  設定を読んだあと、処置の直前の最終確認までに Web で除外ロールが追加された場合は `skipped` で見送る
+  （対象側の理由なのでやり直さない）。
+- メンバー取得の一時失敗で見送ったときの応答は「次の警告でやり直します」と断定しない。試行が
+  `MAX_ATTEMPTS` に達した段階は次の警告でも選ばれないため、`attempts_used()` で残りを確かめ、
+  上限なら「試行の上限に達したため、自動ではやり直しません」と出す（回数を読めないときはどちらも断定しない）。
+
+**残余の競合（既知の制約）**: 次の 2 つは、この PR では直さず制約として残す（どちらも二重処置にはならない）。
+
+- 同じ対象に**別々の段階**がほぼ同時に処理された場合（ほぼ同時刻の別々の `/warn`）、両方が同じ
+  `timed_out_until` を見て、短いタイムアウトが先に適用された長いタイムアウトを置き換え得る（順次処理なら
+  2 件目が長い期限を読んで見送る）。完全に防ぐには対象単位の直列化が必要だが、Discord API の I/O を
+  ロックで保持すると Web の設定保存やほかの `/warn` を待たせるため、`recheck()` の直前に REST で取り直した
+  期限との比較だけを置いている。必要なら管理者が手動で延長する。
+- discord.py の HTTP クライアントは特定の 5xx を内部で再送する。処置が適用されたあとの再送が `NotFound` を
+  返すと、`skipped`（退出）として記録され得る（再送を止めるには下位の HTTP 経路が必要）。`skipped` は
+  自動再試行しないので二重処置にはならない。ただしこの場合は**処置が実際に適用されている可能性がある**一方、
+  発動一覧・詳細監査ログ・`/history` はいずれも「見送り（退出）」を示すため、**この 3 つの出力だけでは
+  「未処置」と区別できない**。気になる回は Discord の「監査ログ」（`メンバーをタイムアウト` /
+  `メンバーをキック` / `メンバーをBAN` の実行者が Bot）と、**対象の状態**（タイムアウト中か・退出しているか・
+  BAN 一覧にいるか）を直接見て確かめる（必要なら手動で解除・再処置する。同じ段階は自動では再発動しない）。
+- **処置の理由はどこでも同じにする**: 処置 API に渡す理由はルールの理由、空なら `警告の累積（N 回）`。
+  この確定した理由を発動記録・詳細監査ログ・ログチャンネルの Embed（結果不明の「処置の理由」）・
+  `/warn` の応答（結果不明の「理由」）でもそのまま使う（ルールの理由を直接読んで「理由なし」と表示しない）。
+- `finish()` は**同じトランザクション内で確保した発動行から `rule_id` を読**み、`applied` の集計
+  （`fire_count` / `last_fired_at`）はその行のルールだけに加算する。`rule_id` を明示して発動行と
+  食い違う場合は `WarnRuleError` で拒否し、発動行の更新も両方のルールの集計も行わない。
+- 処置の**直前にメンバーを REST で取り直し**、その最新の状態で安全保護を判定する
+  （警告の確認から処置までの間にロールが付いた人を、古いロール情報で処置しない）。REST が `NotFound` を
+  返した（退出した）ときは恒久的に見送る（`skipped`）。`NotFound` 以外の `HTTPException`（5xx など）で
+  メンバーを取得できないときは**キャッシュの Member にフォールバックせず、処置を見送る**（`failed`。
+  古いロール情報で保護ロール・除外ロールの変更を見落とさない。次の警告で確かめ直す）。
+  処置 API 自体が `discord.NotFound` を返した（確認の直後に退出した）場合も、処置は適用されていないので
+  `skipped`（恒久見送り）として記録し、後続の `/warn` でも再試行しない。
+- **タイムアウトは短くしない**: すでに設定より長いタイムアウトがかかっている場合は処置しない（`failed`）。
+- **対象者と処置理由を含む「結果不明」の通知**は、送信先を送る直前に Discord から取り直して非公開かを
+  確かめ（`fetch_private_log_channel()`）、確かめられなければ送らない（キャッシュの古い権限で公開
+  チャンネルへ出さない）。
+- キック・BAN はサーバーから外れると DM を送れなくなるため、**処置の前に本人へ DM** で知らせる。
+  予告の DM には「予告であり、このあと設定が変わると処置されないことがある」と明記する。
+- **本人への DM はすべて best-effort**（`/warn` の初回 DM・自動処置の予告 DM・処置後の DM）。
+  `discord.HTTPException` に加えて `TimeoutError`（タイムアウト）・`OSError`（`ConnectionError` を含む
+  切断）・`aiohttp.ClientError`（`ServerDisconnectedError` など。`OSError` でも `HTTPException` でもない
+  aiohttp の通信エラー）も捕まえてログに残し、送れなかったことを `/warn` の応答（「本人への DM: 送信できませんでした」・
+  「（本人への予告 DM を送れませんでした）」）に出す。DM の失敗で警告の記録・自動処置・発動履歴・監査ログ・
+  応答を止めない（DM は処置そのものではない）。`asyncio.CancelledError` だけは失敗として握りつぶさず、
+  そのまま再送出して現行のキャンセル処理（`claimed` を残さない確定）に渡す。
+  タイムアウトは**処置と記録が済んでから**知らせる（すでに長いタイムアウト中で処置しなかったときに
+  予告だけが残らず、DM の失敗で履歴が消えない）。**確定後の順序は「処置 → 処罰履歴 → 発動 `applied` →
+  処罰ログ → 詳細監査ログ → 任意の処置後 DM」で固定する**（2026-12-15・Cue の再レビュー対応）。
+  発動の確定（`_commit_escalation()`）と詳細監査ログ・結果不明の通知（`_announce_escalation()`）は
+  別の `await` に分け、必須の処罰ログは**確定のすぐ後・監査ログより先**にログチャンネルへ残す
+  （処罰ログは確定済みの処置の必須の記録、監査ログと DM は任意という線引き）。監査ログの `await` 中
+  や処置後 DM の待ち中に `asyncio.CancelledError` が起きても、`applied` と（自動処置の）処罰ログは残り、
+  キャンセルだけが再送出される。失われるのは `/warn` の応答と、そこから先の任意の後続処理
+  （詳細監査ログの待ち中に中断したときの処置後 DM、および監査ログ・処置後 DM のどちらで中断しても
+  そのあとに続く `/warn` 本来の**警告の処罰ログ**。自動処置のぶんは先に残っている）。
+  **確定と処罰ログそのものも中断で失わない**（2026-12-16・Cue の最終レビュー `[高]` 対応）:
+  この 2 つは `_finalize_applied()` にまとめて**確定 → 処罰ログ**の順に 1 回だけ行い、タスクに載せて
+  `_complete_mandatory()` で実行する。`_complete_mandatory()` は `asyncio.shield()` したうえで
+  `asyncio.CancelledError` を**後回しにし**（内側の処理を最後まで走らせてから再送出する）、`finished`
+  を立てるのは両方が済んだあと。したがって確定の `await` 中に中断されても `claimed` のまま放置されず
+  （`applied` と処罰ログが残る）、処罰ログの送信の `await` 中に中断されても `applied` なのにログが
+  欠けることがない。二重処置・二重ログは、確定が `finish()` で `claimed` の行だけを更新することと、
+  この処理をキャンセル時の補完でも呼び直さないこと（同じタスクの完了を待つだけ）で防ぐ。
+  この順序と境界は `tests/test_warn_escalation.py` の境界テスト（①発動の確定の最中のキャンセル、
+  ②処罰ログの送信の最中のキャンセル、③詳細監査ログの最中のキャンセル、④処置後 DM の最中の
+  キャンセル。①②はそれぞれの処理をゲートで止めて外から `task.cancel()` する決定的な故障注入）で固定する。
+  キック・BAN はサーバーから外れると DM を送れないため予告 DM だけを処置の**前**に送り、処置後の DM は持たない
+  （処置後の順序はタイムアウトと同じ）。処置を実行したあと `punishments` に記録できなかった
+  場合は、応答と記録にその旨を残す（処置は取り消せない）。
+
+#### 3. 安全保護（fail-closed）
+
+処置の直前に次のいずれかに当てはまれば処置せず、理由を `skipped` として記録して応答・監査に出す。
+判定できない場合（Bot のメンバー情報が無い等）も処置しない。
+
+- サーバー所有者・Bot 自身・Bot アカウント
+- 対象のロールが **Bot 以上（同位を含む）**
+- `administrator` / `manage_guild` 権限を持つ人・**管理者/Mod ロール**・**除外ロール**（`guild_settings` の設定）
+- Bot にその処置の権限が無い（`moderate_members` / `kick_members` / `ban_members`）→ これは `failed`（次の警告で再試行）
+- 処置 API を呼ぶ前のエラー（REST の一時的な失敗など）も `failed`（処置は飛んでいないのでやり直せる）。
+  **処置 API を呼んだ後**の例外・応答喪失・キャンセルは、処置が適用された可能性があるので `uncertain`
+  （自動ではやり直さない。スタッフが確認する）。
+
+**例外時も警告の記録そのものは壊さない**: 判定・確保・処置のどこで失敗しても `/warn` の記録・本人への DM・
+成功表示はそのまま行い、自動処置の結果だけを応答に 1 行添える（`_apply_warn_escalation()` が例外を飲み込む）。
+
+#### 4. コマンドと Web
+
+- コマンド: `.!warnrule`（案内。親グループは `fallback` がないためスラッシュには出ない）・`/warnrule list`（管理者/Mod ロール）・
+  `/warnrule add`・`edit`・`toggle`・`remove`（変更系は `manage_guild`）。`toggle` の応答は「変更前 → 変更後」。
+  一覧には対象のメンションと処置の結果（結果不明は理由）を含むため、**スラッシュ実行では実行者だけに表示**する
+  （`personal_reply(force_ephemeral=True)`。プレフィックス実行は `/warn` などと同じ通常返信）。
+  `duration` は `10分`・`1時間`・`1時間30分`・`30秒`（数字だけなら分）、`window` は `全期間`・`7日`・`30日`。
+  処置をタイムアウト以外にするときに長さを明示した場合は取り違えとして断る。
+  **既存の `/warn`（単発の警告）はそのまま**（グループ化せず、別名のグループを足した）。
+- **ルールを変える人には、その処置と同じ Discord 権限を求める**（`manage_guild` に加えて、タイムアウトは
+  `moderate_members`・キックは `kick_members`・BAN は `ban_members`）。自動処置は Bot の権限で動くため、
+  その処置を自分では実行できない人がルールを作れると権限の範囲を超えた処置を指示できてしまう。
+  `edit`・`toggle` は変更後の処置（toggle は現在の処置）、`remove` は削除するルールの処置で判定する。
+  （削除も、自分では実行できない処置のルールを消せない。）
+- `/warnrule remove` も他の変更系と同じく `revision` を条件にする。読み取った設定の世代を
+  `delete_rule(..., expected_revision=...)` に渡して**原子的な条件付き DELETE** で消し、
+  オプション引数 `revision` を明示したときはその世代と一致するときだけ削除する（削除の途中に別の
+  管理者が編集したルールを、古い削除で消さない。不一致は競合エラーで拒否し、読み直しを案内する）。
+- コマンドの変更も詳細監査ログに `warn_rule_admin_action` として残す（`toggle` は `revision` を条件にする）。
+- Web: `/guilds/{id}/warn`（「🧩 機能設定」配下。**11 画面目**）。一覧・追加・1 件ごとの変更・ON/OFF・削除と、
+  直近 10 件の発動（対象・しきい値・処置・結果・理由）。CSRF＋`write_guild_access()`、権限は Discord の
+  `/warnrule` と同じ `MANAGE_GUILD`＋その処置の権限（**削除も同じ**）。
+  **画面の `disabled` も処置ごとの権限に合わせる**（押すとサーバーに拒否されるボタンを有効にしない）:
+  利用者の処置別権限（`timeout` / `kick` / `ban` それぞれ `moderate_members` / `kick_members` / `ban_members`）を
+  サーバー側で判定し、**今の処置の権限が無いルールは、保存・ON/OFF・削除のボタンを `disabled`** にして
+  必要な権限を注記する（ON/OFF・削除は今の処置の権限が要る。許可された処置へ保存し直せば有効になる）。
+  一方、**入力欄と処置のセレクト自体は「1 つでも扱える処置がある」限り `disabled` にしない**
+  （サーバー側の認可は**変更後の**処置の権限で判定するため、`manage_guild`＋`moderate_members` の管理者が
+  既存のキック／BAN のルールをタイムアウトへ下げる変更は通る。フォーム全体を閉じるとこのダウングレードが
+  できず行き止まりになる）。処置の `<option>` は権限の無いものだけ `disabled`（`data-allowed`／
+  「（権限なし）」表記）にし、今の処置（未許可の旧処置）は選択状態のまま表示する。編集フォームの保存ボタンは、
+  サーバー描画の時点で今の処置が未許可なら `disabled`、許可された処置へ変えた瞬間に JS（初期化と `change`）で
+  有効にする（`<option>` を `disabled` にしているため、未変更のまま送信すると `action` が送られず、
+  サーバー側でも処置の検証で拒否される）。追加フォームは権限のある処置を初期選択にし、選択中の処置に
+  応じて送信ボタンの `disabled` を切り替える（サーバー描画の初期状態＋JS）。どの処置も扱えない利用者
+  （`manage_guild` だけ等）は選び直しても全て拒否されるため、入力欄・セレクトも含めて `disabled` のままにし、
+  追加フォームはセレクト本体（`<select name="action">`）と追加ボタンも `disabled` にする（選択肢だけを
+  無効にすると、選び直せないのに押せるセレクトが残る）。
+  サーバー側の権限チェックはそのまま残す＝表示は押す前の案内で、認可は POST で必ずやり直す。結果が `uncertain` の発動は
+  「結果不明（要確認）」と表示し、理由の欄に確認方法（Discord で実際に処置されたか）を出し、表の下の
+  説明で「自動ではやり直さない」ことを案内する。**変更・ON/OFF・削除のフォームは設定の世代 `revision` を
+  必ず送り、欠落・不正な値は「読み込み直してください」として受け付けない**（世代の無いリクエストで
+  同時編集の検知をすり抜けさせない）。監査は `warn_rule.create` / `update` / `toggle` / `delete`、
+  詳細監査ログが ON のギルドでは `warn_rule_admin_action` にも残す。
+
+#### 5. データ
+
+- `warn_rules`（ギルド＋しきい値が一意。`window_days`（0 は全期間）・`action`・`duration_seconds`・`reason`・`enabled`・
+  `fire_count`・`last_fired_at`・`revision`・作成/更新者）。
+- `warn_rule_firings`（ギルド＋ルール＋ユーザーが一意（`failed` を除く部分索引）。`threshold`・`warn_count`・`action`・
+  `duration_seconds`・`status`（`claimed` / `applied` / `skipped` / `failed` / `uncertain`）・`reason`）。
+  ルールを削除しても発動の記録は残す（履歴）。
+- **スキーマ v27**。
+
+#### 6. テスト
+
+`tests/test_warn_escalation.py`（入力の解釈・ルールの検証/上限/しきい値の一意性・`revision` の同時編集検出・
+削除の世代条件（`expected_revision` 不一致で消さない）・警告回数の期間集計・発動ルールの選択（高いしきい値・OFF を選ばない・未発動のみ）・同じ段階の一度だけ発動・
+同時確保で 1 件だけ・`failed` の再試行（`MAX_ATTEMPTS` で打ち切り）・`skipped` の再試行なし・
+`uncertain` の自動再試行なし（処置後の 5xx・キャンセル・中断した `claimed` の確定）と確認手段（ログチャンネル・監査ログ・Web の表示）・
+結果不明の理由（ルールの理由が空のときのフォールバック `警告の累積（N 回）`）が発動記録・監査ログ・ログチャンネルの Embed・
+`/warn` の応答の **4 出力で同じ**であること・`recheck()` が返った**後**（呼出元に戻ったあと）から処置 API の
+開始前の間に別タスクで `dry_run=True` へ切り替わる境界（開始済みのその 1 件は実行され、続く `/warn` は
+新設定どおり止まる）・保護設定を読んだあと・最終確認までの間に除外ロールが追加されたら見送ること・
+取得の一時失敗で試行の上限に達したときにやり直すと断定しないこと・`/warnrule list` がスラッシュで ephemeral になること、
+REST の一時失敗でキャッシュに頼らず見送る fail-closed・処置 API の `NotFound` は `skipped`・
+確保時のルール再検証（OFF・変更・削除・世代違い）・`/warn` からの
+タイムアウト/キック/BAN・より長いタイムアウトを短くしないこと・所有者/Bot/管理者/除外ロール/権限不足の見送り・
+ドライラン・ルール判定が失敗しても警告は記録・本人への DM の通信失敗（`TimeoutError`・`ConnectionResetError`・`OSError`）でも初回の警告 DM・キック／BAN の予告 DM が警告の記録・自動処置（`applied`）・応答を止めないこと・監査ログ・`/warnrule` の各サブコマンド（削除の世代・処置ごとの権限を含む））と、
+`tests/test_web_warn_rules.py`（画面・403・CSRF・作成は既定 OFF・入力検証・`revision` の欠落/不一致の拒否・
+ON/OFF・削除（世代と処置の権限）・結果不明の表示・監査ログ・処置の権限が無い `MANAGE_GUILD` 保持者の拒否・
+画面の `disabled` が処置ごとの権限と一致すること（`MANAGE_GUILD` のみ＝全処置のボタンと入力欄が無効、
+管理者＝すべて有効、`manage_guild`＋`moderate_members`＝タイムアウトの行だけ有効で追加も可能）・
+処置の権限を失った既存ルール（`manage_guild`＋`moderate_members` の管理者のキック／BAN の行）で入力欄と
+セレクトが有効・未許可の `<option>` だけ無効・保存／ON/OFF／削除は `disabled` で、BAN のまま保存すると
+拒否され（`action` を送らない送信も拒否）、タイムアウトへ変更して保存すると成功して再描画後の行は
+タイムアウトになり ON/OFF・削除も有効になること）を追加。
+
+---
+
 ---
 
 ## 10. ライセンス方針
@@ -1684,6 +1926,20 @@ Bot が投稿できること（`view_channel` / `send_messages` / `embed_links`�
 
 | 日付 | 決定内容 |
 | --- | --- |
+| 2026-12-16 | **Kilo Code Review（6 点）・CodeRabbit（4 点）の指摘を反映（PR #45）**。(1) 中断時の補完処理は `_settle_quietly()` に集約し、`asyncio.CancelledError` だけを飲み込んで `Exception` はログに残す（`KeyboardInterrupt` / `SystemExit` は飲み込まない）。`_abandon_escalation()` の失敗記録も同様に、キャンセルは伝え・例外はログに残す。(2) `_complete_mandatory()` はキャンセルが繰り返し届いても内側のタスクが終わるまで待機を続ける（2 回目以降で待機を打ち切ると、確定タスクが未完了のまま `/warn` だけが終わる）。内側がキャンセルされたときだけ待機を終える。(3) 処置後の必須の記録のタスクを `Admin._finalize_tasks` に保持し、`cog_unload()`（`bot.close()` が`db.close()` の前に呼ぶ）で上限 `FINALIZE_DRAIN_TIMEOUT`（5 秒）まで完了を待つ。`/restart` などで `asyncio.run()` が残りのタスクをキャンセルしても、送信中の処罰ログを欠かさない（上限を超えたらログに残す）。`asyncio.ensure_future()` は `asyncio.create_task()` に。(4) テストの `_log_channel()` を ID を受け取る 1 つのヘルパーに統一し、設定した ID で照会されたときだけチャンネルを返す（誤った ID の照会で送信のアサーションが通らない）。(5) キャンセルで失われ得る出力を SPEC・`cogs/README.md` で区別（詳細監査ログの待ち中に中断すると処置後 DM に到達せず、監査ログ・処置後 DM のどちらで中断しても `/warn` 本来の警告の処罰ログは呼ばれない。自動処置の `applied` と処罰ログは先に残る）。境界テストを 2 本追加（`test_repeated_cancellations_still_wait_for_the_mandatory_records` / `test_cog_unload_waits_for_a_pending_mandatory_log`）。前者は旧実装（待機を打ち切る版）で落ちることを確認 |
+| 2026-12-16 | **Cue（Slack）の最終レビュー 1 点（高）を反映（PR #45）**。自動処置の `applied` 経路では `finished=True` を立ててから必須の `_commit_escalation()`（発動 `applied` の確定）と `_log_punishment()`（処罰ログ）を `await` していたため、その `await` 中にキャンセルされると補完処理が飛び、確定の境界では `claimed` が残り（次の警告で 二重に処置し得る）、処罰ログの境界では `applied` なのに必須のログが欠けていた（回帰テストは詳細監査ログの `await` 中だけを 見ており、この 2 つの境界は未検証だった）。確定と処罰ログを `_finalize_applied()` にまとめ、タスクに載せて `_complete_mandatory()`（`asyncio.shield()` のうえで `CancelledError` を後回しにし、内側を完了させてから再送出）で実行、`finished` は両方が済んでから立てるようにした。キャンセル時は補完処理が同じタスクの完了を待つだけで、確定は `finish()` が `claimed` の行のみを更新すること・処罰ログはこの処理を 1 回しか呼ばないことから、二重処置も二重ログも起きない。`tests/test_warn_escalation.py` に境界テストを追加（`test_a_cancel_during_the_commit_keeps_the_applied_status_and_the_log` / `test_a_cancel_during_the_punishment_log_completes_the_log_and_the_status`。どちらも確定・送信をゲートで止めて外から `task.cancel()` する決定的な故障注入で、`applied`・処罰ログ 1 回・履歴・`ctx.send` 0 回・再送出・次の警告で再処置しないことを 固定）。修正を外す変異（旧実装に戻す）で両テストが落ちる（`claimed` のまま／処罰ログ 0 回）ことを確認。SPEC 9.22・`cogs/README.md` の順序記載も更新 |
+| 2026-12-15 | **CodeRabbit の再レビュー 1 点（高）を反映（PR #45）**。DM の best-effort の捕捉対象に `aiohttp.ClientError` を加えた。`member.send()` は `aiohttp.ServerDisconnectedError` をそのまま送出し得るが、この例外は `OSError` でも `discord.HTTPException` でもないため、前までは初回の警告 DM で起きると警告だけが保存されて自動処置・応答に到達せず、予告 DM で起きると処置前に `failed` を記録して試行枠を消費し、処置後 DM で起きると成功ではなく実行エラーを応答していた（discord.py の HTTP 層は `OSError` しか握らないため、`aiohttp.ClientError` はそのまま抜ける）。`/warn` の初回 DM・`_notify_escalation_target()` の捕捉と、処置 API（`_run_escalation_action()`）の応答喪失判定の 3 か所に `aiohttp.ClientError` を追加（`CancelledError` は従来どおり再送出）。回帰テストの DM 失敗の parametrize に実際の `aiohttp.ServerDisconnectedError()` を追加し、これが無いと 2 件落ちることを確認。Kilo の指摘により `aiohttp>=3.9,<4` を `requirements.txt` に直接宣言（discord.py の要求範囲 `aiohttp<4,>=3.7.4` と両立）し、処置 API 側の `aiohttp.ClientError` も `test_a_lost_response_after_the_action_is_uncertain_and_not_retried` の parametrize で固定（外すと落ちることを確認）。SPEC 9.22・`cogs/README.md` を更新 |
+| 2026-12-15 | **Cue（Slack）の再レビューの追加 1 点（中）を反映（PR #45）**。自動処置の確定後、必須の処罰ログ（`_log_punishment()`）は任意の処置後 DM より先にしたが、詳細監査ログ（`_audit_escalation()`）は確定と同じ `_finish_escalation()` の中で `finish()` の直後に `await` していた。そのため監査の `await` 中に `asyncio.CancelledError` が起きると、外側は確定済み（`finished=True`）で状態を補完せず再送出し、必須の処罰ログに到達しなかった（Cue の故障注入で、`applied` のまま処罰ログチャンネルへの `send` が 0 回）。確定を `_commit_escalation()`、詳細監査ログと結果不明の通知を `_announce_escalation()` に分け、確定後の順序を「発動 `applied` → 処罰ログ → 詳細監査ログ → 任意の処置後 DM」に固定した（`_finish_escalation()` は両者を順に呼ぶ薄い入口として残し、見送り・失敗・結果不明の経路は今までどおり）。`asyncio.CancelledError` は握りつぶさず再送出し、処罰ログの二重記録も起きない（確定は `claimed` の行だけを更新し、監査の中断は処罰ログの後）。`tests/test_warn_escalation.py` に境界テスト `test_a_cancel_during_the_audit_log_keeps_the_punishment_log` を追加（監査の最中に `CancelledError` → 処罰ログ 1 回・`applied`・履歴・`member.timeout` 1 回・`ctx.send` 0 回・再送出）。監査を処罰ログより先に戻す変異でこのテストが落ちることを確認。SPEC 9.22・`cogs/README.md` の順序記載も更新。あわせて、PR #45 とは別件のテスト安定化として `tests/test_announce.py::test_timezone_change_does_not_block_the_next_occurrence` の壁時計依存を直した（`update()` は次回を実時刻で計算するため、実時刻がその日の 09:00 UTC を過ぎると期待値 `2026-12-15T09:00:00+00:00` が翌日になり落ちていた。`next_run_at()` の既定の時刻だけを「日本時間 09:00 の回を送った直後（2026-12-15 00:00:30 UTC）」に固定） |
+| 2026-12-15 | **Cue（Slack）の再レビューの最後の 1 点（中）を反映（PR #45）**。自動処置の確定後、必須の処罰ログ（`_log_punishment()`）を任意の処置後 DM（`_notify_escalation_target()`）より**先**に実行する順序に変えた。前まではタイムアウトの処置後に「処置後 DM → 処罰ログ」の順で、DM の `await` 中に `asyncio.CancelledError` が起きると、発動は `applied` のままキャンセルだけが再送出され、必須の処罰ログと `/warn` の応答が飛んでいた。確定後の順序を「処置 → 処罰履歴（`punishments`）→ 発動 `applied`（`finish()`）→ 処罰ログ → 任意の処置後 DM」に固定し、キャンセルで失われるのは応答だけにした（DM は best-effort、処罰ログは確定済みの処置の必須の記録という線引き）。キック・BAN はサーバーから外れると DM を送れないため予告 DM だけを処置の前に送り、処置後の DM は持たない（処置後の順序はタイムアウトと同じ）。`tests/test_warn_escalation.py` に境界テストを追加（警告 DM は成功・処置と `applied` の確定後の処置後 DM で `CancelledError` → 再送出される／`member.timeout` は 1 回・警告と timeout の履歴と `applied` が残る／処罰ログは記録される／`ctx.send` は 0 回）。古い順序に戻すとこのテストが落ちることを確認。キック・BAN のエスカレーションが予告 DM（処置の前）だけを送って処置後の DM を持たず、処罰ログを 1 回ずつ残すこともテストで固定した。SPEC 9.22・`cogs/README.md` に確定後の順序とキャンセル境界を明記 |
+| 2026-12-15 | **Cue（Slack）の再レビュー 1 点（高）+ 1 点（低）を反映（PR #45）**。(1) `[高]` 処置の権限を失った既存ルールを、権限のある処置へ変更（ダウングレード等）できるよう Web の編集フォームを直した。前までは今の処置に権限が無い（`rule.allowed == False`）とフォーム全体（入力欄・処置のセレクト・保存ボタン）を `disabled` にしていたため、`manage_guild`＋`moderate_members` の管理者が既存の BAN／キックのルールをタイムアウトへ変えようとしても画面から進めなかった（サーバー側の POST は変更後の処置の権限を見るので本来変更できる）。`web/app.py` で「1 つでも扱える処置があるか」（`can_edit_rules`。`manage_guild` と処置別の権限から算出）を作り、あれば入力欄とセレクト自体は `disabled` にしない。未許可の `<option>` だけを `disabled` にし、今の処置（未許可の旧処置）は選択状態のまま出す。保存ボタンは初期描画で今の処置が未許可なら `disabled`、許可された処置へ変えた瞬間に既存の JS（初期化と `change`）で有効にする（`<option>` を `disabled` にしているので、未変更のまま送信すると `action` が送られずサーバー側でも拒否される）。ON/OFF・削除は今の処置の権限が無い限り `disabled` のまま（許可された処置へ保存し直せば有効になる）。サーバー側の `warn_action_problem()` による新 `action` の認可はそのまま。`tests/test_web_warn_rules.py` に、初期描画・旧処置（`ban`）での保存拒否・`timeout` へ変えた保存の成功と再描画後のボタン有効化を確かめるテストを追加・更新。(2) `[低]` `SPEC.md` の誤記「適用されている可能がある」を「可能性がある」に直した。SPEC 9.22・`web/README.md` の画面記述も新しい `disabled` の基準に合わせて更新 |
+| 2026-12-15 | **Cue（Slack）の追加指摘 1 点（高）+ 1 点（低）を反映（PR #45）**。(1) `[高]` `/warn` の初回 DM とキック／BAN の予告 DM で、`discord.HTTPException` 以外の通信例外を捕まえていなかったため、`TimeoutError`・`ConnectionError`・`OSError` で警告の自動処置・応答・監査ログに到達しなかった（予告 DM は `action_started` の前に抜けて発動が `failed` になり、処置自体が実行されなかった）。DM をすべて best-effort にし、`(discord.HTTPException, TimeoutError, OSError)` を捕まえてログ出力・通知失敗フラグを立てて処理を続ける（`_notify_escalation_target()` は送れたかを `bool` で返し、予告/DM の失敗を応答に「（本人への予告 DM を送れませんでした）」「（本人への DM を送れませんでした）」と添える）。`asyncio.CancelledError` は通常失敗と混同せず再送出する。回帰テストに、初回 DM と予告 DM のそれぞれで `TimeoutError`・`ConnectionResetError`・`OSError` を投げても処置が 1 回だけ実行され発動が `applied` になることを追加。(2) `[低]` 全処置の権限が無いとき、追加フォームの `<select name="action">` 本体にも `disabled` を付けた（選択肢と追加ボタンだけを無効にすると、選び直せないのに押せるセレクトが残る）。回帰テストで、`MANAGE_GUILD` のみなら `True`、管理者や処置権限ありなら `False` を確認 |
+| 2026-12-15 | **CodeRabbit の再レビュー（承認済み・Minor 2 点）を反映（PR #45）**。(1) 編集フォームでも処置の各 `<option>` に権限の有無（`data-allowed`・「（権限なし）」・`disabled`）を出し、権限のない処置を選べないようにした（`MANAGE_GUILD`＋`moderate_members` の利用者が、タイムアウトの行でキック／BAN を選んで保存ボタンが有効なままサーバーに拒否される問題）。送信ボタンは選んだ処置の権限で JS（初期化・`change`）でも切り替える（サーバー側の認可はそのまま）。テストに、処置別の選択肢の `disabled` の検証を追加。(2) 残余の制約（discord.py の再送で処置適用後の `NotFound` が `skipped`（退出）になる）について、発動一覧・詳細監査ログ・`/history` だけでは未処置と区別できないことを明記し、Discord の監査ログと対象の状態（タイムアウト・退出・BAN 一覧）で確かめる手順を SPEC 9.22 に追記した。 |
+| 2026-12-15 | **Cue（Slack）の再レビュー 1 点（中）+ 1 点（低）を反映（PR #45）**。(1) `[中]` Web の警告ルール画面の `disabled` を**処置ごとの権限**に揃えた（前までは `MANAGE_GUILD` だけの利用者にも BAN/KICK/TIMEOUT の追加・編集・ON/OFF・削除のボタンが有効で、押すとサーバーに拒否される不整合があった）。`web/app.py` で処置別の権限マップ（`timeout` / `kick` / `ban` と `moderate_members` / `kick_members` / `ban_members`、`manage_guild` の有無）を作り、`warn.html` のルール行の保存・ON/OFF・削除と入力欄を権限が無いとき `disabled` にして必要権限を注記。追加フォームは `<option>` ごとに `data-allowed` と「（権限なし）」を出し、権限のある処置を初期選択にし、選択中の処置に応じて追加ボタンの `disabled` を JS（初期描画＋`change`）で切り替える（サーバー側の認可はそのまま維持。表示は押す前の案内）。`tests/test_web_warn_rules.py` に、`MANAGE_GUILD` のみ（全処置が無効）・管理者（すべて有効）・`manage_guild`＋`moderate_members`（タイムアウトの行と追加だけ有効）で、add / edit / toggle / delete の `disabled` が処置別権限と一致することを確かめるテストを追加。(2) `[低]` `recheck()` 境界のテストを「`recheck()` の返却後〜処置 API 開始前」をまたぐ形に直した（別タスクと `asyncio.Event` で `recheck()` の返却を待って `dry_run=True` へ切り替え、確定点通過後の 1 件は実行され、続く `/warn` からは停止することを確定的に固定。`recheck()` のあとに新しい設定読み直しを足すと落ちることを変異で確認）。SPEC 9.22・`web/README.md` を更新 |
+| 2026-12-15 | **Cue（Slack）の最終再レビュー 2 点（中）+ 3 点（低）と、CodeRabbit の再レビュー（`uncertain` 周辺の安全性）を反映（PR #45）**。(1) `[中]` `recheck()` の成功を**処置開始の確定点**とする境界（確定後に `dry_run=True` へ切り替わっても開始済みのその 1 件は実行され得るが、次の `/warn` からは新設定）を SPEC・`cogs/README.md`・`services/README.md` に明記し、Discord API の I/O の間は DB のロックを保持しない理由も添えた。境界を決定的に固定するテストを追加。(2) `[中]` `uncertain` の `/warn` 応答に確定した処置の理由（ルールの理由、空ならフォールバック）を出し、発動記録・監査ログ・ログチャンネル・`/warn` 応答の 4 出力が同じ理由になることをテストで assert。(3) `[低]` `uncertain` を UI から別ステータスへ書き換えない運用手順を SPEC・`services/README.md`・`web/README.md`・`warn.html` に明記し、`warn.html` の権限表示を処置ごとの Discord 権限（モデレート／キック／BAN）まで分かる形に直し、部分索引のコメントに `uncertain` を含む意図を明記。(4) CodeRabbit の指摘から、最終確認（`recheck()`）で管理者/除外ロールも同じ読み取りで読み、取得済みのメンバーと突き合わせ直す（保護設定が後から変わったら見送る）、取得の待機中にドライランへ切り替わって取得も失敗したら失敗（試行枠の消費）ではなく確保を取り消す、試行の上限に達した段階では「次の警告でやり直します」と言わない（`attempts_used()`）、`/warnrule list` をスラッシュ実行では実行者だけに表示する、を実装した。|
+| 2026-12-15 | **Cue（Slack）の再レビュー 4 点を反映（PR #45）**。(1) `[中]` 処置 API を呼ぶ**直前**（本人への予告 DM・`fetch_member()` の後）に最新の設定とルールを読み直し、`dry_run=True` やルールの OFF/変更/削除に変わっていたら処置しない（`_escalation_stop()`）。このときは Discord に何も要求していないので `abandon()` で確保を取り消し、発動の記録も試行枠も残さず次の警告でやり直せる（確保直後のドライラン切替も同じ扱いに揃えた）。(2) `[中]` 確定した処置の理由（ルールの理由、空なら `警告の累積（N 回）`）を `_notify_uncertain_escalation()` に渡し、発動記録・詳細監査ログ・ログチャンネルの Embed の理由を一致させた。(3) `[中]` `finish()` は同じトランザクションで発動行から `rule_id` を読み、`applied` の集計はその行のルールだけに加算。明示された `rule_id` が発動行と食い違えば `WarnRuleError` で拒否し、発動行の更新も集計も行わない。(4) `[低]` `services/README.md` の `warn_rule_firings` に `uncertain`（結果不明・自動再試行禁止・手動確認）を明記。あわせて `recheck()` でドライランとルールを**同じ読み取り**で確かめ、予告 DM のあとには対象のメンバーと保護設定も取り直し、タイムアウトの本人 DM は処置と記録のあとに回して DM の失敗で履歴が消えないようにした（キック・BAN の予告 DM には未確定であることを明記）。結果不明の通知は `fetch_private_log_channel()` で宛先を送る直前に非公開かを確かめ、発動一覧はしきい値（結果不明は理由も）を表示する。`cogs/README.md`・`web/README.md`・`web/templates/warn.html` の権限・一覧・再試行の説明も実装に合わせた。SPEC 9.22 を更新し、回帰テストを追加 |
+| 2026-12-15 | **Cue（Slack）の独立レビュー 5 点を反映（PR #45）**。Warn Escalation の二重処置を防ぐ仕上げ。(1) `[高]` 処置 API（`timeout` / `kick` / `ban`）を呼んだ後の応答喪失（5xx・ネットワーク断・タイムアウト）・例外・キャンセル、および `claimed` の 15 分超過は新しい状態 **`uncertain`（結果不明）** として記録し、`status != 'failed'` の部分索引で自動再試行の対象外にした（`failed` は「処置が Discord に飛んでいないことが確実な失敗」＝ Bot の権限不足・REST の一時失敗・明確な 4xx 拒否だけ）。結果不明は `/warn` の応答、一覧・Web の「最近の発動」（**結果不明（要確認）**）、詳細監査ログ `warn_escalation`、ログチャンネルの Embed（対象・予定していた処置・処置の理由・状態・確認の案内）に残し、スタッフが Discord や `/history` で確認できるようにした。(2) `[高]` REST の `fetch_member()` が `NotFound` 以外で失敗したらキャッシュの Member にフォールバックせず fail-closed で見送り（`failed`、次の警告で確かめ直す）。(3) `[中]` REST 確認後の処置 API の `NotFound` は `skipped`（恒久見送り）。(4) `[中]` `/warnrule remove` に `revision` の CAS（省略時は読み取った世代、明示時はその世代と一致するときだけ条件付き DELETE）。(5) `[中]` `/warnrule remove` と Web のルール削除でも、その処置の Discord 権限を検証。SPEC 9.22 を更新し、回帰テストを追加 |
+| 2026-12-15 | **第 18 弾: 警告の累積オート処置（Warn Escalation）を実装**。サーバーごとのルール（しきい値 1〜50・しきい値は一意／対象期間 全期間 or 直近 N 日／処置 タイムアウト・キック・BAN／タイムアウトの長さ／理由／ON/OFF、既定 OFF・1 ギルド 20 件）を `/warnrule add\|list\|edit\|toggle\|remove` と Web の「🧩 機能設定」配下 `/guilds/{id}/warn`（11 画面目）の両方で管理。`/warn` の記録後に**警告 1 件につき 1 ルールだけ**発動し、条件を満たす未発動のルールのうち**いちばん高いしきい値**（同点は重い処置）を選ぶ。発動の権利は `warn_rule_firings` の `UNIQUE (guild_id, rule_id, user_id)`（`status != 'failed'` の部分索引）で確保し、同時の警告でも二重処置しない。対象側の理由（サーバー所有者・Bot 自身/アカウント・Bot 以上/同位のロール・管理者/Mod ロール・除外ロール・`administrator`/`manage_guild`）は**見送り**として記録してやり直さず、Bot の権限不足は**失敗**として次の警告で 1 回だけやり直す（fail-closed、判定不能も処置しない）。ドライラン中は確保もせず予定だけを残す。処置は `punishments`（実行者なし）・処罰ログ・本人 DM・詳細監査ログ `warn_escalation` に残し、どこで失敗しても警告の記録は壊さない。ルールの同時編集は `revision` で検知。確保時にルールを読み直して OFF・変更・削除を検知し、失敗は 2 回で打ち切り（中断した `claimed` は 15 分後に**結果不明**として確定し、自動ではやり直さない）、ルールの変更には処置ごとの Discord 権限（`moderate_members` / `kick_members` / `ban_members`）も要求、Web の変更系は `revision` 必須、処置の前にメンバーを取り直し・DM を送り・長いタイムアウトは短くしない。スキーマ v27（`warn_rules` / `warn_rule_firings`）。回帰テスト（`tests/test_warn_escalation.py` / `tests/test_web_warn_rules.py`）を追加 |
+| 2026-12-15 | **Cue（Slack）の低優先度指摘 1 点を反映（PR #44）**。`tests/test_announce.py` に、`channel.send()` のゲートの中で OFF にする（＝送信を始めた後に設定が変わる）境界テストを追加し、**送信を始めた 1 件は送り切る**こと（SPEC 9.21。送信記録は世代が変わるため新しい設定の行には数えず、ON に戻しても確保済みの回は二度送らない）を決定的に固定した |
 | 2026-12-15 | **運用品質・CI 品質ゲート・導入手順を整備（機能追加なし）**。(1) `deploy/` に Raspberry Pi 本番向けの資産を追加: `discordbot.service`（`.env` はアプリの `load_dotenv()` に読ませる（ユニットの `EnvironmentFile` は行末コメントを値に含めるため使わない）・`Restart=on-failure`＋`RestartSec=10`・`StartLimitBurst=5`・`LogsDirectory` でファイルログ・`ProtectSystem=strict`・`ProtectHome=read-only`・`PIP_NO_CACHE_DIR=1` などの強化・`/update` が `git pull`／`pip install` できるよう `ReadWritePaths=/opt/discordbot`）・`logrotate-discordbot`（`append:` に合わせて `copytruncate`）・`backup.sh`（`VACUUM INTO` で Bot を止めない一貫バックアップ、`PRAGMA quick_check` と一時ファイル→rename、世代管理）・`healthcheck.sh`（`systemctl is-active`・`/login` の 200・`HEALTHCHECK_COOKIE` 指定時は `/api/status` の `ready`）・cron 例。`/restart` `/update` の自己再起動は **終了コード 42（異常終了扱い）で `Restart=on-failure` に任せる**既存設計をそのまま使う。(2) CI に `mypy` ジョブを追加。**段階導入**として対象は `services/` のみ、型エラーが残る 15 ファイルは `[[tool.mypy.overrides]]` で除外し、直したものから外す（新規ファイルは自動で対象）。`ignore_missing_imports = true`・`check_untyped_defs = true`・`warn_unused_ignores = true`。(3) `pytest-cov` でカバレッジを計測（`[tool.coverage.run]` の `source` は `cogs`/`services`/`web`/`config`・`branch = true`）。CI は `--cov-fail-under=60`（実測約 70%）で、大きく下がったときだけ止める。(4) `pip-audit` を別ジョブで実行（入れた環境を監査）。PyPI 側の新規公開や誤検知で PR を止めないよう `continue-on-error: true`。本気で止めるときは外して必須チェックにする。(5) `pytest-xdist` による並列実行と `timeout-minutes`、`concurrency`（同じブランチの古い実行を打ち切る）、`requirements-dev.txt` に `pytest-cov`/`pytest-xdist`/`mypy`/`pip-audit` を追加。(6) `README.md` に「Raspberry Pi での運用」「開発・CI」、`deploy/README.md` に導入手順・復元・監視・トラブルシュートを追加。あわせて壁時計に依存して夜間に落ちていた `tests/test_announce.py` の 2 件を、`next_run_at` の既定時刻を差し替える形で日付非依存にした（PR #45 と同じ修正）。アプリの仕様（第 1〜11 章）は変更しない |
 | 2026-12-15 | **Cue（Slack）の再レビュー 6 点を反映（PR #44）**。(1) `[高]` 抽選の開始は**最初から「準備中」（`ended = 1`）で登録し、描画に成功したときだけ `activate()` で開催中にする**ようにし、描画失敗時は登録と投稿を取り消し（削除にも失敗したら準備中のまま）ため、**あとから「0 人当選の締切」が走る有効な孤児を残さない**（`/giveaway start` も同じ）。(2) `[高〜中]` 定期アナウンスの送信は、確保の条件に `revision` を加え、確保後と `channel.send()` 直前に最新の行を読み直して見出し・名前だけの編集も最新内容で送り、OFF・削除・投稿先の変更なら見送る（`channel.send()` 後に OFF にされた 1 件は取り消せないことを SPEC 9.21 に明記）。(3) `[中]` `announcements.revision`（作成時 1・設定編集で +1）を追加し、`claim_slot` / `mark_sent` / `mark_error` のすべてで CAS 条件に含めて、本文・見出し・名前だけの編集後に古い送信結果が新しい設定を上書きしないようにした。(4) `[中]` `/tag delete` も作者本人の削除は `expected_author_id` 付き DELETE と結果確認にし、確認から削除までの間に差し替えられたタグを消さない。(5) `[中]` 抽選は常に Embed なので、実行者と Bot 双方の `embed_links` を事前に確認し（`cogs/ui.embed_usable_problem()`）、誰のどの権限が足りないかを案内する。(6) `[中]` `mark_sent` は `last_sent_slot` を条件にして同じ回を二度計上しない。スキーマ v26（`announcements.revision` / `last_sent_slot`）。回帰テストを追加 |
 | 2026-12-15 | **第 17 弾: Web ダッシュボード拡充（タグ・抽選の Web 化と定期アナウンス `announce`）を実装**。ユーザーの「コマンドでできることはダッシュボードでも」の 3 本目。🏷️ タグ（一覧・作成・本文変更・削除。上書き・削除は Discord の `/tag` と同じく登録者本人か `manage_messages`）、🎁 抽選（開始・編集・締切・再抽選。投稿と結果発表は `bot_bridge` の `giveaway.create` / `edit` / `end` / `reroll` で Cog の処理をそのまま実行し、Bot 未起動なら理由を表示して実行しない。権限は `MANAGE_GUILD`）、📢 定期アナウンス（新規 `cogs/announce.py`・`services/announce.py`。毎日／毎週の決まった時刻に Embed を投稿。既定 OFF・明示 opt-in、時刻は IANA タイムゾーンで解釈して夏時間も自動、送信の前にローカルの予定時刻を冪等キーとして条件付き UPDATE で確保し同じ回を二度投稿しない、`AllowedMentions.none()`、投稿先の権限を送信の直前に再確認、`/announce list\|add\|edit\|toggle\|test\|remove`、削除は確認 Button）を追加。3 画面とも CSRF＋`write_guild_access()`・サーバー側の権限拒否・監査ログ（`tag_admin_action` / `giveaway_admin_action` / `announce_admin_action` / `announce_sent`）を通す。スキーマ v25（`announcements`）。`cogs/README.md`・`services/README.md`・`web/README.md` を同時更新 |

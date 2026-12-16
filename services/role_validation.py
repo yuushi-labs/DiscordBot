@@ -176,6 +176,21 @@ def can_manage_guild(guild: dict[str, Any] | None, *, dev: bool) -> bool:
     return bool(permissions & ADMINISTRATOR) or bool(permissions & MANAGE_GUILD)
 
 
+def can_use_permission(guild: dict[str, Any] | None, permission: str, *, dev: bool) -> bool:
+    """その操作に必要な Discord 権限を持っているか（管理者は全権限を持つものとして扱う）。
+
+    自動処置のように Bot の権限で実行される操作を設定させるとき、実行者にも同じ権限を
+    求めるために使う（`MANAGE_GUILD` だけの人が BAN の設定を作れないようにする）。
+    """
+    if dev:
+        return True
+    bit = PERMISSION_BITS.get(permission)
+    if bit is None:
+        return False
+    permissions = guild_permissions(guild)
+    return bool(permissions & ADMINISTRATOR) or bool(permissions & bit)
+
+
 def can_manage_messages(guild: dict[str, Any] | None, *, dev: bool) -> bool:
     """タグの上書き・削除を「メッセージの管理」で許してよいか（Bot の `/tag` と同じ基準）。"""
     if dev:

@@ -694,6 +694,7 @@ async def personal_reply(
     content: str | None = None,
     *,
     mention_author: bool = False,
+    force_ephemeral: bool = False,
     **kwargs: Any,
 ) -> discord.Message:
     """一般向けコマンドの返信（共通ヘルパー）。
@@ -702,8 +703,14 @@ async def personal_reply(
     ON にしたギルドでは、スラッシュ実行の返信を `ephemeral=True`（実行者にだけ表示）
     にする。`.!` プレフィックス実行では `Context.send` が `ephemeral` を無視するため、
     従来どおりチャンネルへの通常返信になる。
+    `force_ephemeral=True` は、ギルドの設定に関係なく**スラッシュ実行だけ**実行者に
+    見せる（対象者のメンションや処置の理由を含む管理者向けの一覧に使う）。
     """
     ephemeral = await ephemeral_public_enabled(ctx)
+    if not ephemeral and force_ephemeral:
+        # スラッシュ実行（`interaction` あり）だけ実行者に出す。プレフィックス実行では
+        # `ephemeral` を使えない（Discord の仕様）ので、通常返信のままにする。
+        ephemeral = ctx.interaction is not None
     return await ctx.reply(content, mention_author=mention_author, ephemeral=ephemeral, **kwargs)
 
 

@@ -17,7 +17,7 @@ from typing import Any
 
 import aiosqlite
 
-SCHEMA_VERSION = 26
+SCHEMA_VERSION = 27
 
 SCHEMA_V1 = """
 CREATE TABLE IF NOT EXISTS schema_version (
@@ -900,6 +900,68 @@ ALTER TABLE announcements ADD COLUMN last_sent_slot TEXT;
 """
 
 
+# v27: 警告の累積オート処置（Warn Escalation）。
+#
+# - `warn_rules` は 1 行 = 1 つの段階（しきい値）。`guild_id` + `threshold` で一意
+#   （同じ段階を 2 つ作らず、発動するルールを 1 つに決められる）。
+# - `window_days` は警告を数える期間（0 は全期間、1〜365 は直近 N 日）。
+# - `action` は `timeout` / `kick` / `ban`、`duration_seconds` はタイムアウトの長さ
+#   （キック・BAN では 0）。`enabled` の既定は 0（明示的に ON にしたものだけ発動する）。
+# - `revision` は設定の世代（作成時 1、設定を変えるたびに +1）。Web の同時編集を検知する。
+# - `warn_rule_firings` は発動の記録。`UNIQUE (guild_id, rule_id, user_id)`（`status != 'failed'`
+#   の部分索引）で **同じルールを同じ人に二度発動しない**（同時に警告が来ても 1 件だけが確保できる）。
+#   確保（`claimed`）→ 実行結果（`applied` / `skipped` / `failed` / `uncertain`）を同じ行に残す。
+#   部分索引の条件 `WHERE status != 'failed'` には `claimed` / `applied` / `skipped` とともに
+#   **`uncertain`（結果不明）も含まれる**。これは、Discord の処置が成立している可能性がある結果不明の
+#   段階を二度確保させず、自動再試行しないようにする意図（警告のたびにやり直して二重処置・DM の重複を
+#   起こさない）。自動でやり直してよいのは「Discord に飛んでいないことが確実な失敗」だけなので、
+#   `failed`（Bot の権限不足・より長いタイムアウト中・REST の一時的な失敗など）だけを索引の対象外にし、
+#   次の警告でもう一度だけ試せるようにする。
+SCHEMA_V27 = """
+CREATE TABLE IF NOT EXISTS warn_rules (
+    id               INTEGER PRIMARY KEY AUTOINCREMENT,
+    guild_id         INTEGER NOT NULL,
+    threshold        INTEGER NOT NULL,
+    window_days      INTEGER NOT NULL DEFAULT 0,
+    action           TEXT    NOT NULL,
+    duration_seconds INTEGER NOT NULL DEFAULT 0,
+    reason           TEXT    NOT NULL DEFAULT '',
+    enabled          INTEGER NOT NULL DEFAULT 0,
+    fire_count       INTEGER NOT NULL DEFAULT 0,
+    last_fired_at    TEXT,
+    revision         INTEGER NOT NULL DEFAULT 1,
+    created_by       INTEGER,
+    created_at       TEXT    NOT NULL,
+    updated_at       TEXT    NOT NULL,
+    updated_by       INTEGER
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_warn_rules_threshold
+    ON warn_rules (guild_id, threshold);
+CREATE TABLE IF NOT EXISTS warn_rule_firings (
+    id               INTEGER PRIMARY KEY AUTOINCREMENT,
+    guild_id         INTEGER NOT NULL,
+    rule_id          INTEGER NOT NULL,
+    user_id          INTEGER NOT NULL,
+    threshold        INTEGER NOT NULL,
+    warn_count       INTEGER NOT NULL,
+    action           TEXT    NOT NULL,
+    duration_seconds INTEGER NOT NULL DEFAULT 0,
+    status           TEXT    NOT NULL,
+    reason           TEXT    NOT NULL DEFAULT '',
+    created_at       TEXT    NOT NULL,
+    updated_at       TEXT    NOT NULL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_warn_rule_firings_once
+    ON warn_rule_firings (guild_id, rule_id, user_id)
+    WHERE status != 'failed';
+CREATE INDEX IF NOT EXISTS idx_warn_rule_firings_recent
+    ON warn_rule_firings (guild_id, created_at);
+-- 警告のたびに引く「そのユーザーの発動」（`fired` の判定・履歴）を索引で絞る。
+CREATE INDEX IF NOT EXISTS idx_warn_rule_firings_user
+    ON warn_rule_firings (guild_id, user_id, rule_id);
+"""
+
+
 MIGRATIONS: tuple[tuple[int, str], ...] = (
     (1, SCHEMA_V1),
     (2, SCHEMA_V2),
@@ -927,6 +989,7 @@ MIGRATIONS: tuple[tuple[int, str], ...] = (
     (24, SCHEMA_V24),
     (25, SCHEMA_V25),
     (26, SCHEMA_V26),
+    (27, SCHEMA_V27),
 )
 
 

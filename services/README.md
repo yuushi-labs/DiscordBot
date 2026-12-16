@@ -2,7 +2,7 @@
 
 **Discord 側の Cog と、将来の Web ダッシュボード（`web/`）の両方から使う共通ロジックを置く場所です。**
 
-> 第 1 弾・第 2 弾・第 3 弾（UX 改良と Web ダッシュボード）・第 4 弾（口コミ改善の追加対応）・第 5 弾（自己再起動 / 一般コマンドの ephemeral 設定）・第 6 弾（サーバーサイドセッション / ダッシュボード改善）・第 7 弾（Jev AI モデレーション）・第 8 弾（詳細監査ログ）・第 9 弾（レベル・XP）・第 10 弾（スティッキーメッセージ `sticky`）・第 11 弾の第 1 段階（サーバー構成バックアップ `backup`）・バックアップ第 2 段階（ドライラン差分表示）・バックアップ第 3 段階（安全モード復元）・第 11 弾の第 2 段階（不正 Bot 追加・外部 Bot/Webhook 監視 `bot_guard`）・第 13 弾（スターボード `starboard`）・分散スパム（クロスユーザー連投）とソルト対策・UX 第 4 弾（スティッキーの Embed 化・チケットパネルの本文編集）・第 15 弾（認証パネル `verify`）・第 16 弾（自動ボイスチャンネル `tempvoice`）・第 17 弾（タグ・抽選の Web 化と定期アナウンス `announce`）に合わせて更新済み（**スキーマ v26**・48 テーブル。v20 は `rolepanel_panels.short_id`、v21 は `backup_restore_links`、v22 は `ticket_panels.title` / `description` の追加、v23 は `verify_settings` / `verify_challenges`、v24 は `tempvoice_settings` / `temp_voice_channels`、v25 は `announcements` の追加、v26 は `announcements.revision` / `last_sent_slot` の追加）。サービスを追加・変更・削除したら、**同一コミット / PR 内で**このファイルを更新してください（[`../AGENTS.md`](../AGENTS.md) 第 1 章・第 2 章）。
+> 第 1 弾・第 2 弾・第 3 弾（UX 改良と Web ダッシュボード）・第 4 弾（口コミ改善の追加対応）・第 5 弾（自己再起動 / 一般コマンドの ephemeral 設定）・第 6 弾（サーバーサイドセッション / ダッシュボード改善）・第 7 弾（Jev AI モデレーション）・第 8 弾（詳細監査ログ）・第 9 弾（レベル・XP）・第 10 弾（スティッキーメッセージ `sticky`）・第 11 弾の第 1 段階（サーバー構成バックアップ `backup`）・バックアップ第 2 段階（ドライラン差分表示）・バックアップ第 3 段階（安全モード復元）・第 11 弾の第 2 段階（不正 Bot 追加・外部 Bot/Webhook 監視 `bot_guard`）・第 13 弾（スターボード `starboard`）・分散スパム（クロスユーザー連投）とソルト対策・UX 第 4 弾（スティッキーの Embed 化・チケットパネルの本文編集）・第 15 弾（認証パネル `verify`）・第 16 弾（自動ボイスチャンネル `tempvoice`）・第 17 弾（タグ・抽選の Web 化と定期アナウンス `announce`）・第 18 弾（警告の累積オート処置 `warn_escalation`）に合わせて更新済み（**スキーマ v27**・50 テーブル。v20 は `rolepanel_panels.short_id`、v21 は `backup_restore_links`、v22 は `ticket_panels.title` / `description` の追加、v23 は `verify_settings` / `verify_challenges`、v24 は `tempvoice_settings` / `temp_voice_channels`、v25 は `announcements` の追加、v26 は `announcements.revision` / `last_sent_slot` の追加、v27 は `warn_rules` / `warn_rule_firings` の追加）。サービスを追加・変更・削除したら、**同一コミット / PR 内で**このファイルを更新してください（[`../AGENTS.md`](../AGENTS.md) 第 1 章・第 2 章）。
 
 ## この層に置くもの
 
@@ -58,6 +58,7 @@
 | `services/raid.py` | 参加急増（レイド）判定・JoinGate 条件判定 — 純粋関数 | なし | `cogs/antiraid.py` / Web | Discord 非依存 |
 | `services/antinuke.py` | 監査ログの危険操作判定（大量削除・大量 BAN/Kick・管理者付与）— 純粋関数 | なし | `cogs/antiraid.py` / Web | Discord 非依存 |
 | `services/moderation.py` | 警告・処罰履歴の記録 / 照会、タイムアウト上限クランプ | `punishments` | `cogs/admin.py` / `cogs/antiraid.py` / Web | 履歴は新しい順 |
+| `services/warn_escalation.py` | 警告の累積オート処置（ルールのしきい値・対象期間・処置・ON/OFF の CRUD、警告回数の集計、発動する**1 ルール**の選択、同じルールを同じ人に一度だけ発動する確保 `claim()` と結果の記録 `finish()`） | `warn_rules` / `warn_rule_firings` | `cogs/admin.py`（`/warn` のあと・`/warnrule`）/ Web（機能設定の警告ルール画面） | Discord 非依存。作成しただけでは OFF（明示 opt-in）。しきい値はギルド内で一意。条件を満たす未発動のルールのうち**いちばん高いしきい値**（同点は重い処置）を 1 つだけ選び、`UNIQUE (guild_id, rule_id, user_id)`（`status != 'failed'` の部分索引）で**二重処置しない**（同時の警告でも確保できた 1 件だけが実行）。処置の可否（サーバー所有者・Bot・管理者/除外ロール・階層・Bot の権限・ドライラン）は Cog 側が確かめ、見送り・失敗の理由も `finish()` で残す（fail-closed）。ルールの変更は `revision` で世代を持つ |
 | `services/punishment_notice.py` | 処罰内容を対象メンバーへ伝える DM の文面（サーバー名・処置・検知項目・スタッフ連絡先）を組み立てる — 純粋関数 | なし | `cogs/antiraid.py` | Discord 非依存・マークダウン無効化と長さ制限込み |
 | `services/detections.py` | 荒らし検知ログの記録と誤検知解除（`released_at` は一度きり）、解除済みの古いアラートで処置を誤解除しないための `has_newer()`（同じ人により新しい、実際にタイムアウト・隔離をかけた検知があるか。お試し監視・解除済み・警告だけの検知は数えない） | `detections` | `cogs/antiraid.py` / Web | 解除 Button の状態 |
 | `services/setup_sessions.py` | `/setup` ウィザードの進行状態（`message.id` キー、JSON ドラフト） | `setup_sessions` | `cogs/setup.py` | `cog_unload()` 時に最終更新から 24 時間を超えた行を掃除 |
@@ -84,7 +85,7 @@
 | `services/tools.py` | サイコロ・候補選択・コイントス・Embed 内容の検証 — 純粋関数 | なし | `cogs/tools.py` / Web | Discord 非依存 |
 | `services/info.py` | DB 応答時間・処罰件数の集計・稼働時間の表示 | `punishments`（読取） | `cogs/info.py` / Web | `/ping` `/userinfo` 用 |
 
-## テーブル対応（スキーマ v26・48 テーブル）
+## テーブル対応（スキーマ v27・50 テーブル）
 
 | テーブル | 所有サービス | 用途 |
 | --- | --- | --- |
@@ -108,6 +109,8 @@
 | `starboard_stars` | `services/starboard.py` | 誰がどのメッセージに付けたスターか（ギルド＋メッセージ＋ユーザー＋絵文字＋リアクションの種類が主キー。集計は人を重複なく数える） |
 | `starboard_entries` | `services/starboard.py` | 1 メッセージの転載記録（ギルド＋メッセージが主キー。転載先と転載メッセージ ID・スター数・所有トークン `claim_token`・試行時刻 `attempt_at` と試行時の転載先 `pending_channel_id`。`board_message_id` が NULL の間は送信中） |
 | `punishments` | `services/moderation.py` | 警告・処罰履歴（`message_id` で確認メッセージと紐づけ） |
+| `warn_rules` | `services/warn_escalation.py` | 警告の累積ルール（ギルド＋しきい値が一意。対象期間 `window_days`（0 は全期間）・処置 `action`・タイムアウトの長さ・理由・ON/OFF・発動回数・最終発動・設定の世代 `revision`・作成/更新者） |
+| `warn_rule_firings` | `services/warn_escalation.py` | 発動の記録（ギルド＋ルール＋ユーザーが一意＝同じ段階を二度発動しない。`claimed` → `applied`（実行済み）/ `skipped`（見送り・恒久）/ `failed`（処置が飛んでいないことが確実な失敗）/ `uncertain`（結果不明・自動再試行禁止・手動確認）と理由。`failed` は部分索引の対象外で次の警告で 1 回だけやり直す。`uncertain` は同じ段階を二度確保できず、スタッフが Discord 側（タイムアウト・退出・BAN の有無）や `/history` で確認してから手で対応する） |
 | `detections` | `services/detections.py` | 荒らし検知ログ・誤検知解除（`released_at` / `released_by`） |
 | `setup_sessions` | `services/setup_sessions.py` | `/setup` ウィザードの進行状態 |
 | `view_states` | `services/view_state.py` | 永続 View の状態（`message.id` キー） |
@@ -441,6 +444,33 @@
 | `await enforced_actions(db, guild_id, user_id, *, limit)` | 過去に実行した処置の種類（初回 BAN の抑止に使用） |
 | `clamp_timeout_seconds(seconds)` / `clamp_timeout_minutes(minutes)` | 28 日上限にクランプ |
 | `expiry_after(seconds, *, now)` | 有効期限の ISO 文字列 |
+
+## services/warn_escalation.py — 警告の累積オート処置（Warn Escalation）
+
+- **機能概要**: サーバーごとの「警告 N 回でタイムアウト / キック / BAN」ルールの管理と、警告の記録後に発動する 1 ルールの選択・確保・記録。
+- **利用元**: `cogs/admin.py`（`/warn` のあと、`/warnrule`）、Web（機能設定の警告ルール画面）。
+- **扱うテーブル**: `warn_rules` / `warn_rule_firings`。
+- **発動の考え方**: 警告 1 件につき最大 1 ルール。条件（しきい値・対象期間）を満たす**未発動**のルールから、いちばん高いしきい値（同点は重い処置）を選ぶ。同じルールは同じユーザーに 1 回だけ（`claim()` の一意索引）。`failed` の行は索引の対象外なので、次の警告でもう一度だけ試す。実際の処置（Discord API）は Cog 側。
+- **結果の状態**: `applied`（実行済み）/ `skipped`（見送り・恒久）/ `failed`（処置が Discord に飛んでいないことが確実な失敗。次の警告で 1 回だけやり直す）/ `uncertain`（結果不明。処置 API を呼んだあとの応答喪失・例外・キャンセルや `claimed` の 15 分超過。**自動ではやり直さない**ので、スタッフが Discord 側で実際に処置されたか確認し、必要なら手で対応する）。**`uncertain` を UI（コマンド・Web）から別のステータスへ書き換える機能は持たない**（履歴を書き換えると二重処置の判断材料が失われるため）。`uncertain` のまま履歴に残し、運用者が Discord 側の処置状態（タイムアウト・退出・BAN）と `/history` の処罰履歴を確認して手動で対応する（確認しても自動では何も変えない）。
+- **確保の取り消し**: Discord に何も要求せずに中止した回（処置の直前にドライランへ切り替わった・ルールが OFF/変更/削除された）は `abandon()` で `claimed` 行を消す。記録も試行枠も残さないので、次の警告で同じ段階をやり直せる。
+- **処置開始の確定点**: `recheck()` の成功が「その 1 件の処置開始」の確定点。その直後に Web 等で `dry_run=True` へ切り替わっても開始済みの 1 件は実行され得るが、次の `/warn` からは新しい設定が適用される（このモジュールは Discord API を呼ばず、`recheck()` も読み取りだけなのでロックを保持しない）。
+- **保護設定の読み直し**: `recheck()` はドライラン・ルールと同じ読み取りで**管理者/Mod ロール・除外ロール**も返すので、呼び出し側（Cog）は取得済みのメンバーをその設定と突き合わせ直せる（設定を読んでから処置するまでの間に Web で除外ロールが追加された場合も見送る）。
+
+### 公開関数
+
+| 関数 | 説明 |
+| --- | --- |
+| `await list_rules(db, guild_id)` / `await get_rule(db, guild_id, rule_id)` | しきい値の低い順の一覧 / 1 件の取得（`db.read()`） |
+| `await create_rule(db, *, guild_id, threshold, window_days, action, duration_seconds, reason, enabled, created_by)` | ルールの追加（既定 OFF・しきい値はギルド内で一意・最大 20 件） |
+| `await update_rule(db, guild_id, rule_id, ..., expected_revision=)` | 指定した項目だけ変更（変更点を返す。世代が違えば `WarnRuleError`） |
+| `await delete_rule(db, guild_id, rule_id)` | 削除（発動の記録は残す） |
+| `await count_warnings(db, guild_id, user_id, *, window_days)` | 対象期間内の警告回数（0 は全期間） |
+| `await plan(db, guild_id, user_id)` | 次に発動するルール（`Escalation(rule, warn_count)`）を選ぶ |
+| `await claim(db, escalation, user_id=)` / `await finish(db, firing_id, status=, reason=, rule_id=)` / `await abandon(db, firing_id)` | 発動の確保（同一トランザクションでルールと対象期間内の警告数を読み直し、食い違えば確保しない。二重処置を防ぐ）/ 結果の記録（`applied` は**発動行の**ルールの発動回数も加算。`rule_id` を明示して発動行と食い違えば `WarnRuleError` で拒否し、どちらも更新しない）/ 処置せずに中止した確保の取り消し（`claimed` の行だけを消す） |
+| `await recent_firings(...)` / `await firings_for_user(...)` | 発動履歴（画面・一覧用） |
+| `await attempts_used(db, guild_id, rule_id, user_id)` | その段階を試した回数（`failed` を含む行数）。「次の警告でやり直せる」と言ってよいかの判定に使う（`MAX_ATTEMPTS` に達したら選ばない） |
+| `await recheck(db, guild_id, rule)` | 処置の直前の最終確認（ドライラン・ルール・管理者/除外ロールを同じ読み取りで確かめ、`(中止の種類, 理由, 設定)` を返す。中止の種類は `"dry_run"` / `"rule"` / `None`）。成功したらその 1 件の処置開始を確定し、以後の設定変更は次の `/warn` から適用する（読み取りのみでロックを保持しない） |
+| `parse_duration(value, unit)` / `parse_duration_text(text)` / `parse_window_text(text)` | `10分`・`1時間30分`・`7日`・`全期間` の解釈 |
 
 ## services/punishment_notice.py — 処罰 DM の文面
 
