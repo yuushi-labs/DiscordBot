@@ -1662,3 +1662,47 @@ async def test_a_finish_that_cannot_reread_the_session_reports_it(bot, db: Datab
     embed = interaction.followup.send.await_args.kwargs["embed"]
     assert "保存できませんでした" in embed.title
     interaction.edit_original_response.assert_not_awaited()
+
+
+async def test_a_draft_changed_during_the_save_is_kept_not_deleted(bot, db: Database, monkeypatch):
+    """保存の途中でほかの操作が下書きを書き換えたら、その入力を消さない（Kilo の指摘）。"""
+    from services import setup_sessions
+
+    await guild_settings.update_settings(db, GUILD, preset="standard")
+    await setup_sessions.create(
+        db,
+        message_id=66,
+        guild_id=GUILD,
+        step="dashboard",
+        draft={"preset": "strict", "_settings_base": {"preset": "standard"}},
+    )
+    session = await setup_sessions.get(db, 66)
+    real_apply = setup_cog._apply_draft
+
+    async def apply_then_other_admin_writes(bot_, guild_id, subset, **kwargs):
+        # 保存の途中（await の間）に、別の管理者が同じ画面の下書きを書き換える。
+        await setup_sessions.update(db, 66, draft={"preset": "relaxed"})
+        return await real_apply(bot_, guild_id, subset, **kwargs)
+
+    monkeypatch.setattr(setup_cog, "_apply_draft", apply_then_other_admin_writes)
+    guild = _guild()
+    guild.name = "テスト"
+    guild.member_count = 3
+    interaction = SimpleNamespace(
+        guild=guild,
+        user=_member(administrator=True),
+        response=SimpleNamespace(defer=AsyncMock()),
+        followup=SimpleNamespace(send=AsyncMock()),
+        edit_original_response=AsyncMock(),
+    )
+
+    await setup_cog._finish_setup(interaction, bot, session)
+
+    # 保存自体は済んでいる。
+    assert (await guild_settings.get_settings(db, GUILD)).preset == "strict"
+    # 書き換えた人の下書きは残す（消さない）。
+    kept = await setup_sessions.get(db, 66)
+    assert kept is not None and kept.draft["preset"] == "relaxed"
+    embed = interaction.followup.send.await_args.kwargs["embed"]
+    body = "\n".join(field.value for field in embed.fields) if embed.fields else (embed.description or "")
+    assert "その入力は消さずに残しています" in body

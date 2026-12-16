@@ -835,6 +835,7 @@ def partial_result_embed(
     pending_assets: list[dict[str, Any]] | None = None,
     blocked_keys: Iterable[str] | None = None,
     retry_draft_lost: bool = False,
+    draft_kept: bool = False,
 ) -> discord.Embed:
     """部分適用の結果（保存した項目と、できなかった項目・理由）。
 
@@ -846,7 +847,8 @@ def partial_result_embed(
     理由を残すまでの間にほかの経路で同じ値が保存されていれば残らないため、案内
     （「チェックリストに『要手動対応』として残ります」）は `blocked_keys` だけで判断する
     （`None` は従来どおり `skipped` のすべて）。`retry_draft_lost` は「再試行用の下書きを
-    残せなかった」ことを表し、次に保存すれば直るという案内をしない。
+    残せなかった」ことを表し、次に保存すれば直るという案内をしない。`draft_kept` は
+    「保存の途中でほかの操作が下書きを書き換えたため、その入力に触らなかった」ことを表す。
     """
     lines: list[str] = []
     if applied:
@@ -867,6 +869,11 @@ def partial_result_embed(
     if retry_draft_lost:
         notes.append(
             "※ 再試行用の入力内容を残せませんでした。もう一度 `/setup` を開いて、必要な項目を選び直してください。"
+        )
+    if draft_kept:
+        notes.append(
+            "※ 保存の途中で、ほかの操作がこの画面の入力内容を更新しました。"
+            "その入力は消さずに残しています（この画面の古い内容は保存していません）。"
         )
     if pending_assets:
         if retry_draft_lost:
@@ -897,6 +904,13 @@ def partial_result_embed(
         else ""
     )
     return warning_embed("一部だけ保存しました", "\n".join(lines) + reminder + tail)
+
+
+def _drafts_apart(left: Mapping[str, Any], right: Mapping[str, Any]) -> bool:
+    """下書きが別の操作で書き換わっているか（記録待ちの作成物の控えは比べない）。"""
+    left_rest = {key: value for key, value in left.items() if key != PENDING_ASSET_KEY}
+    right_rest = {key: value for key, value in right.items() if key != PENDING_ASSET_KEY}
+    return left_rest != right_rest
 
 
 def _same_draft(left: Any, right: Any) -> bool:
@@ -1033,7 +1047,23 @@ async def _finish_setup_locked(interaction: discord.Interaction, bot: DiscordBot
         reasons_saved = False
         logger.exception("保存できなかった理由を残せませんでした guild=%s", guild.id)
     retry_draft_lost = False
-    if skipped or remaining_assets:
+    draft_kept = False
+    # 保存の途中（ロール・チャンネル作成などの `await` の間）に、ほかの管理者が同じ画面の
+    # 下書きを書き換えていることがある。こちらが削除・置き換えるとその入力を黙って消すため、
+    # 書き換わっていたら**下書きには触らない**（下の削除・置き換えは下書きが同じときだけ行う）。
+    expected_draft: dict[str, Any] | None = None
+    try:
+        stored = await setup_sessions.get(bot.db, session.message_id)
+    except Exception:
+        stored = None
+        logger.exception("下書きの状態を確かめられませんでした guild=%s", guild.id)
+    if stored is not None and _drafts_apart(stored.draft, draft):
+        draft_kept = True
+    elif stored is not None:
+        expected_draft = dict(stored.draft)
+    if draft_kept:
+        logger.info("下書きが別の操作で書き換わったため、完了時の下書きの更新を行いません guild=%s", guild.id)
+    elif skipped or remaining_assets:
         # 一部だけ保存できたときも、できなかった項目の入力値（選んだロールや数値）をセッションに残す
         # （理由だけ残して選び直しからにしない。次の保存で直せる）。
         # **下書きはマージではなく置き換える**: 失敗した項目以外の古い値を残すと、画面を開いて
@@ -1056,12 +1086,23 @@ async def _finish_setup_locked(interaction: discord.Interaction, bot: DiscordBot
             retry_draft["_ai_base"] = {key: getattr(latest, key) for key in _AI_KEYS}
             # 再試行で記録できた分は残さない（古い `draft` の控えを書き戻さない）。
             retry_draft[PENDING_ASSET_KEY] = remaining_assets
-            saved = await setup_sessions.replace_draft(bot.db, session.message_id, step="dashboard", draft=retry_draft)
+            saved = await setup_sessions.replace_draft(
+                bot.db, session.message_id, step="dashboard", draft=retry_draft, expected_draft=expected_draft
+            )
             if saved is None:
-                # セッションが消えている（完了ボタンの連打など）。古い下書きは無いが、
-                # 再試行の入力も残せていないので、そのまま「次に保存すれば直る」とは案内しない。
-                logger.info("セッションが無いため再試行用の下書きを残せませんでした guild=%s", guild.id)
-                retry_draft_lost = True
+                try:
+                    still = await setup_sessions.get(bot.db, session.message_id)
+                except Exception:
+                    still = None
+                if still is not None:
+                    # 置き換える直前に別の操作が書き換えた（その入力を消さない）。
+                    logger.info("下書きが書き換わったため再試行用の下書きを置き換えませんでした guild=%s", guild.id)
+                    draft_kept = True
+                else:
+                    # セッションが消えている（完了ボタンの連打など）。古い下書きは無いが、
+                    # 再試行の入力も残せていないので、そのまま「次に保存すれば直る」とは案内しない。
+                    logger.info("セッションが無いため再試行用の下書きを残せませんでした guild=%s", guild.id)
+                    retry_draft_lost = True
         except Exception:
             logger.exception("セッションを残せませんでした guild=%s", guild.id)
             retry_draft_lost = True
@@ -1069,12 +1110,14 @@ async def _finish_setup_locked(interaction: discord.Interaction, bot: DiscordBot
             # 現在の設定を混ぜた状態で残り、あとで別の管理者の変更を巻き戻し得る。
             # 再試行の入力は失うが、古い値からの再開より安全側に倒す。
             try:
-                await setup_sessions.delete(bot.db, session.message_id)
+                if not await setup_sessions.delete(bot.db, session.message_id, expected_draft=draft):
+                    draft_kept = True
             except Exception:
                 logger.exception("古い下書きを破棄できませんでした guild=%s", guild.id)
     else:
         try:
-            await setup_sessions.delete(bot.db, session.message_id)
+            if not await setup_sessions.delete(bot.db, session.message_id, expected_draft=expected_draft):
+                draft_kept = True
         except Exception:
             logger.exception("セッションを削除できませんでした guild=%s", guild.id)
     return {
@@ -1084,6 +1127,7 @@ async def _finish_setup_locked(interaction: discord.Interaction, bot: DiscordBot
         "pending_assets": remaining_assets,
         "blocked_keys": blocked_keys,
         "retry_draft_lost": retry_draft_lost,
+        "draft_kept": draft_kept,
     }
 
 

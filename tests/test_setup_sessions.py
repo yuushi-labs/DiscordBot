@@ -48,3 +48,38 @@ async def test_parallel_updates_merge(db):
     assert session is not None
     assert session.draft == {"a": 1, "b": 2}
     assert session.step == "log"
+
+
+async def test_delete_only_removes_the_draft_it_expected(db):
+    """下書きが期待どおりのときだけ削除する（別の操作が書き換えた入力を消さない）。"""
+    from services import setup_sessions
+
+    await setup_sessions.create(db, message_id=1, guild_id=7, step="dashboard", draft={"preset": "strict"})
+    session = await setup_sessions.get(db, 1)
+
+    # 別の操作が書き換えている。
+    await setup_sessions.update(db, 1, draft={"preset": "relaxed"})
+
+    assert await setup_sessions.delete(db, 1, expected_draft=session.draft) is False
+    assert await setup_sessions.get(db, 1) is not None
+
+    current = await setup_sessions.get(db, 1)
+    assert await setup_sessions.delete(db, 1, expected_draft=current.draft) is True
+    assert await setup_sessions.get(db, 1) is None
+
+
+async def test_replace_draft_only_writes_when_the_draft_is_unchanged(db):
+    """同じトランザクションで比べ、書き換わっていたら置き換えない。"""
+    from services import setup_sessions
+
+    await setup_sessions.create(db, message_id=2, guild_id=7, step="dashboard", draft={"preset": "strict"})
+    session = await setup_sessions.get(db, 2)
+    await setup_sessions.update(db, 2, draft={"preset": "relaxed"})
+
+    saved = await setup_sessions.replace_draft(
+        db, 2, step="dashboard", draft={"preset": "standard"}, expected_draft=session.draft
+    )
+
+    assert saved is None
+    current = await setup_sessions.get(db, 2)
+    assert current is not None and current.draft["preset"] == "relaxed"
