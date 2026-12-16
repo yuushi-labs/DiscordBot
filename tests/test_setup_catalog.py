@@ -1164,3 +1164,90 @@ def test_a_panel_channel_that_could_not_be_checked_is_not_deleted():
     assert item.status is setup_catalog.FeatureStatus.COMPLETE
     assert "確認できませんでした" in item.reason
     assert "チャンネルが見つかりません" not in item.reason
+
+
+def test_webhook_auto_delete_exempts_a_thread_whose_parent_is_exempt():
+    """スレッドは親チャンネルで監視除外されていれば、削除できなくても要対応にしない（実行側と同じ）。"""
+    snapshot = _snapshot(
+        features={},
+        bot_permissions=ALL_BITS | BITS["manage_webhooks"],
+        channels=[
+            {
+                "id": 30,
+                "name": "exempt-parent",
+                "type": "text",
+                "private": False,
+                "bot_can_send": True,
+                "bot_can_manage_webhooks": False,
+            },
+            {
+                "id": 31,
+                "name": "thread",
+                "type": "public_thread",
+                "parent_id": 30,
+                "private": False,
+                "bot_can_send": True,
+                "bot_can_manage_webhooks": False,
+            },
+            {
+                "id": 12,
+                "name": "chat",
+                "type": "text",
+                "private": False,
+                "bot_can_send": True,
+                "bot_can_manage_webhooks": True,
+            },
+        ],
+    )
+    snapshot["settings"] = {
+        **snapshot["settings"],
+        "bot_webhook_guard_enabled": True,
+        "webhook_auto_delete_enabled": True,
+        "bot_guard_exempt_channel_ids": [30],
+    }
+    assert _status(snapshot, "bot_guard").status is setup_catalog.FeatureStatus.COMPLETE
+
+
+def test_webhook_auto_delete_reports_a_thread_that_is_not_exempt():
+    """親もスレッド自身も監視除外でなければ、削除できないスレッドを理由に出す。"""
+    snapshot = _snapshot(
+        features={},
+        bot_permissions=ALL_BITS | BITS["manage_webhooks"],
+        channels=[
+            {
+                "id": 30,
+                "name": "parent",
+                "type": "text",
+                "private": False,
+                "bot_can_send": True,
+                "bot_can_manage_webhooks": True,
+            },
+            {
+                "id": 31,
+                "name": "thread",
+                "type": "public_thread",
+                "parent_id": 30,
+                "private": False,
+                "bot_can_send": True,
+                "bot_can_manage_webhooks": False,
+            },
+            {
+                "id": 12,
+                "name": "chat",
+                "type": "text",
+                "private": False,
+                "bot_can_send": True,
+                "bot_can_manage_webhooks": True,
+            },
+        ],
+    )
+    snapshot["settings"] = {
+        **snapshot["settings"],
+        "bot_webhook_guard_enabled": True,
+        "webhook_auto_delete_enabled": True,
+        "bot_guard_exempt_channel_ids": [12],
+    }
+    item = _status(snapshot, "bot_guard")
+    assert item.status is setup_catalog.FeatureStatus.MANUAL
+    assert "<#31>" in item.reason
+    assert "<#30>" not in item.reason

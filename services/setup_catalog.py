@@ -671,8 +671,9 @@ def _webhook_undeletable_channels(snapshot: Mapping[str, Any]) -> list[int]:
     """監視対象のうち、Bot が Webhook を削除できない（実効権限で拒否される）チャンネル。
 
     Webhook はテキスト系のチャンネルにしか作れないため、そこだけを見る。監視除外の
-    チャンネルは実行側も削除しないので数えない。`bot_can_manage_webhooks` が無い
-    （古い形の）スナップショットでは判定しない（未確認で誤って要対応にしない）。
+    チャンネル（スレッドは**親チャンネル**も含む。実行側 `_guard_channel_exempt()` と同じ）は
+    実行側も削除しないので数えない。`bot_can_manage_webhooks` が無い（古い形の）
+    スナップショットでは判定しない（未確認で誤って要対応にしない）。
     """
     settings = _settings(snapshot) or {}
     exempt = set(_int_list(settings.get("bot_guard_exempt_channel_ids")))
@@ -684,7 +685,11 @@ def _webhook_undeletable_channels(snapshot: Mapping[str, Any]) -> list[int]:
         if not isinstance(row, Mapping):
             continue
         channel_id = _int(row.get("id"))
-        if channel_id is None or channel_id in exempt:
+        if channel_id is None:
+            continue
+        # スレッドは親チャンネルで監視除外されていれば、実行側も削除しない（親の ID も照合する）。
+        parent_id = _int(row.get("parent_id"))
+        if channel_id in exempt or (parent_id is not None and parent_id in exempt):
             continue
         if str(row.get("type") or "") not in _WEBHOOK_CHANNEL_TYPES:
             continue
