@@ -22,9 +22,8 @@ exclude_lines = [
 ]
 
 # === 型チェック（段階導入）===
-# まずは `services/`（Discord 非依存のロジック層）だけを対象にする。
-# 型エラーが残っているファイルは [[tool.mypy.overrides]] で除外し、直したものから順に外す。
-# `services/` が 0 件になったら `web/` → `cogs/` の順に対象を広げる。
+# まずは `services/`（Discord 非依存のロジック層・全ファイル）だけを対象にする。
+# `services/` は除外なしで型エラー 0 件になったので、次は `web/` → `cogs/` の順に対象を広げる。
 [tool.mypy]
 python_version = "3.11"
 files = ["services"]
@@ -36,14 +35,6 @@ pretty = true
 warn_redundant_casts = true
 warn_unused_ignores = true
 check_untyped_defs = true
-
-[[tool.mypy.overrides]]
-module = [
-    # database と role_validation は #45 / #47 が触るため、直るまで除外を残す。
-    "services.database",
-    "services.role_validation",
-]
-ignore_errors = true
 
 [tool.ruff]
 line-length = 120

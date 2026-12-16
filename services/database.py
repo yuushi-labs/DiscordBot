@@ -1023,10 +1023,16 @@ MIGRATIONS: tuple[tuple[int, str], ...] = (
 )
 
 
-def clamp_limit(value: object, *, default: int = 50, maximum: int = 200) -> int:
-    """一覧取得の `limit` を実用範囲に丸める（SQLite の `LIMIT -1`＝無制限を避ける）。"""
+def clamp_limit(value: int | float | str | None, *, default: int = 50, maximum: int = 200) -> int:
+    """一覧取得の `limit` を実用範囲に丸める（SQLite の `LIMIT -1`＝無制限を避ける）。
+
+    Bot・Web からは整数（フォーム由来なら数値文字列）で渡される。数値にならない値（`None` など）は
+    `default` に戻す。
+    """
+    if value is None:
+        return default
     try:
-        number = int(value)  # type: ignore[arg-type]
+        number = int(value)
     except (TypeError, ValueError):
         return default
     return max(1, min(number, maximum))
