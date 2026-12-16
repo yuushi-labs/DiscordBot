@@ -1706,3 +1706,45 @@ async def test_a_draft_changed_during_the_save_is_kept_not_deleted(bot, db: Data
     embed = interaction.followup.send.await_args.kwargs["embed"]
     body = "\n".join(field.value for field in embed.fields) if embed.fields else (embed.description or "")
     assert "その入力は消さずに残しています" in body
+
+
+async def test_a_failed_retry_draft_keeps_another_admins_newer_draft(bot, db: Database, monkeypatch):
+    """再試行用の下書きの置き換えが失敗しても、その間に別の管理者が書いた下書きは消さない。
+
+    （例外経路で消すのは、こちらが読み込んだままの下書きだけ。比較は同じトランザクションで行う。）
+    """
+    from services import setup_sessions
+
+    await guild_settings.update_settings(db, GUILD, preset="standard", quarantine_role_id=100)
+    guild = _guild(_role(200, name="Bot以上", position=55), _role(100, name="隔離"))
+    await setup_sessions.create(
+        db,
+        message_id=67,
+        guild_id=GUILD,
+        step="dashboard",
+        draft={
+            "quarantine_role_id": 200,  # Bot より上なので保留になる
+            "_settings_base": {"preset": "standard", "quarantine_role_id": 100},
+        },
+    )
+    session = await setup_sessions.get(db, 67)
+    real_replace = setup_sessions.replace_draft
+
+    async def replace_after_other_admin_writes(db_, message_id, **kwargs):
+        # 置き換えの直前に別の管理者が下書きを書き換える。
+        await setup_sessions.update(db_, message_id, draft={"preset": "relaxed"})
+        return await real_replace(db_, message_id, **kwargs)
+
+    monkeypatch.setattr(setup_sessions, "replace_draft", replace_after_other_admin_writes)
+    interaction = SimpleNamespace(
+        guild=guild,
+        user=_member(administrator=True),
+        response=SimpleNamespace(defer=AsyncMock()),
+        followup=SimpleNamespace(send=AsyncMock()),
+        edit_original_response=AsyncMock(),
+    )
+
+    await setup_cog._finish_setup(interaction, bot, session)
+
+    kept = await setup_sessions.get(db, 67)
+    assert kept is not None and kept.draft.get("preset") == "relaxed"

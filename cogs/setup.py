@@ -1110,7 +1110,7 @@ async def _finish_setup_locked(interaction: discord.Interaction, bot: DiscordBot
             # 現在の設定を混ぜた状態で残り、あとで別の管理者の変更を巻き戻し得る。
             # 再試行の入力は失うが、古い値からの再開より安全側に倒す。
             try:
-                if not await setup_sessions.delete(bot.db, session.message_id, expected_draft=draft):
+                if not await setup_sessions.delete(bot.db, session.message_id, expected_draft=expected_draft):
                     draft_kept = True
             except Exception:
                 logger.exception("古い下書きを破棄できませんでした guild=%s", guild.id)
