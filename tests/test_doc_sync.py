@@ -74,6 +74,23 @@ def test_all_schema_table_count_mentions_are_current():
         )
 
 
+def test_spec_md_current_schema_claims_match_database():
+    version, count = _expected_counts()
+    spec = (ROOT / "SPEC.md").read_text(encoding="utf-8")
+    # 決定履歴は当時の記録なので対象外とし、現在の仕様を書く本文（第 12 章より前）だけを照合する。
+    current = spec.split("## 12. 決定履歴", 1)[0]
+    schema_constants = re.findall(r"`SCHEMA_VERSION = (\d+)`・(\d+) テーブル", current)
+    assert schema_constants, "SPEC.md に SCHEMA_VERSION とテーブル数の現在値の記載がありません"
+    assert all(pair == (version, count) for pair in schema_constants), (
+        f"SPEC.md の SCHEMA_VERSION・テーブル数が services/database.py と一致しません: {schema_constants}"
+    )
+    all_tables = re.findall(r"全 (\d+) テーブル（`SCHEMA_VERSION = (\d+)`）", current)
+    assert all_tables, "SPEC.md に全テーブル数と SCHEMA_VERSION の現在値の記載がありません"
+    assert all((table_count, schema_version) == (count, version) for table_count, schema_version in all_tables), (
+        f"SPEC.md の全テーブル数・SCHEMA_VERSION が services/database.py と一致しません: {all_tables}"
+    )
+
+
 def test_services_readme_table_list_matches_database_definitions():
     text = (ROOT / "services" / "README.md").read_text(encoding="utf-8")
     marker = "## テーブル対応"
