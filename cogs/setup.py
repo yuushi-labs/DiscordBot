@@ -683,15 +683,22 @@ def _role_item_problems(
 
 async def _draft_role_groups(
     bot: DiscordBot, guild_id: int, draft: Mapping[str, Any], *, quarantine: int | None
-) -> dict[str, list[int]]:
+) -> dict[str, list[int]] | None:
     """重なり判定に使うロール構成（**触っていない項目は現在値**、隔離は指定の ID）。
 
     画面を開いた時点の下書きをそのまま使うと、開いた後に別の管理者が管理者/除外ロールを
     変えた場合に、古い値との見かけ上の重なりで選べなくなる（保存時は未変更の項目に現在値を
     使うため、実際には重ならない）。保存時と同じ基準（`_settings_base`）で「触った項目」を
     決め、触っていない項目は現在の設定を使う。
+
+    設定を読めなかったときは `None` を返す（ここで例外を外へ出すと、defer していない操作では
+    interaction の失敗になるだけで、何も表示されない）。
     """
-    current = await get_settings(bot.db, guild_id)
+    try:
+        current = await get_settings(bot.db, guild_id)
+    except Exception:
+        logger.exception("ロールの重なり判定に使う設定を読めませんでした guild=%s", guild_id)
+        return None
     base = draft.get("_settings_base")
     changed = setup_apply.changed_item_keys(draft, current, base=base if isinstance(base, Mapping) else None)
     groups: dict[str, list[int]] = {"quarantine_role_id": [quarantine] if quarantine else []}
@@ -858,10 +865,17 @@ def partial_result_embed(
             "※ 再試行用の入力内容を残せませんでした。もう一度 `/setup` を開いて、必要な項目を選び直してください。"
         )
     if pending_assets:
-        notes.append(
-            f"※ `/setup` が作成したものの記録が {len(pending_assets)} 件残っています。"
-            "次に設定を保存するときに、自動で記録し直します。"
-        )
+        if retry_draft_lost:
+            # 再試行用の下書きごと失っているので、「次に保存すれば自動で直る」とは言えない。
+            notes.append(
+                f"※ `/setup` が作成したものの記録待ちが {len(pending_assets)} 件あり、"
+                "その控えも残せませんでした。お手数ですが、作成したロール・チャンネルを確認してください。"
+            )
+        else:
+            notes.append(
+                f"※ `/setup` が作成したものの記録が {len(pending_assets)} 件残っています。"
+                "次に設定を保存するときに、自動で記録し直します。"
+            )
     tail = ("\n\n" + "\n".join(notes)) if notes else ""
     if not skipped:
         body = "\n".join(lines) or "変更はありません。"
@@ -1432,9 +1446,17 @@ class Step4View(discord.ui.View):
         ):
             await interaction.response.send_message(embed=error_embed("隔離ロールに使えません", reason), ephemeral=True)
             return
-        if role is not None and (
-            overlap_problem(await _draft_role_groups(self.bot, interaction.guild.id, session.draft, quarantine=role_id))
-        ):
+        groups = await _draft_role_groups(self.bot, interaction.guild.id, session.draft, quarantine=role_id)
+        if groups is None:
+            await interaction.response.send_message(
+                embed=error_embed(
+                    "隔離ロールを選べませんでした",
+                    "設定を読み込めませんでした。時間をおいて、もう一度選んでください。",
+                ),
+                ephemeral=True,
+            )
+            return
+        if role is not None and (overlap_problem(groups)):
             await interaction.response.send_message(
                 embed=error_embed(
                     "隔離ロールに使えません",
@@ -1469,13 +1491,20 @@ class Step4View(discord.ui.View):
         if existing is not None:
             # 同名のロールは中身を確かめてから再利用する（危険な権限・非公開チャンネルの閲覧・
             # Bot の階層・実行者より上のロール・管理者/除外ロールとの重なり）。
+            groups = await _draft_role_groups(self.bot, interaction.guild.id, session.draft, quarantine=existing.id)
+            if groups is None:
+                await interaction.edit_original_response(
+                    embed=error_embed(
+                        "隔離ロールを作成できませんでした",
+                        "設定を読み込めませんでした。時間をおいて、もう一度お試しください。",
+                    )
+                )
+                return
             problems = [
                 f"{existing.mention}: {reason}"
                 for reason in (
                     role_assign_problem(guild, existing, actor=interaction.user, allow_dangerous=False),
-                    overlap_problem(
-                        await _draft_role_groups(self.bot, interaction.guild.id, session.draft, quarantine=existing.id)
-                    ),
+                    overlap_problem(groups),
                 )
                 if reason
             ]
@@ -2002,21 +2031,6 @@ async def _message_present(guild: discord.Guild, channel_id: int, message_id: in
     return True
 
 
-async def _panels_present(guild: discord.Guild, panels: Iterable[Any]) -> bool | None:
-    """チケットパネルのうち、少なくとも 1 件の投稿が実在するか。
-
-    `True`＝どれかが残っている / `False`＝すべて削除済み / `None`＝確認できず（削除と区別する）。
-    """
-    unknown = False
-    for panel in panels:
-        result = await _message_present(guild, panel.channel_id, panel.message_id)
-        if result is True:
-            return True
-        if result is None:
-            unknown = True
-    return None if unknown else False
-
-
 async def _panel_states(guild: discord.Guild, panels: Iterable[Any], *, deep: bool) -> list[dict[str, Any]]:
     """パネルごとの `(投稿先, 投稿の実在)` を返す（`deep=False` は実在を確かめない）。
 
@@ -2027,7 +2041,8 @@ async def _panel_states(guild: discord.Guild, panels: Iterable[Any], *, deep: bo
     見つかった時点で打ち切る**（残りを確認しない）。
     """
     states: list[dict[str, Any]] = []
-    for panel in panels:
+    ordered = list(panels)
+    for panel in ordered:
         entry: dict[str, Any] = {"channel_id": panel.channel_id, "present": None}
         states.append(entry)
         if not deep:
@@ -2036,7 +2051,7 @@ async def _panel_states(guild: discord.Guild, panels: Iterable[Any], *, deep: bo
         entry["present"] = result
         if result is True:
             # メンバーが押せるパネルが 1 件見つかれば、残りを確かめる必要はない。
-            states.extend({"channel_id": other.channel_id, "present": None} for other in panels[len(states) :])
+            states.extend({"channel_id": other.channel_id, "present": None} for other in ordered[len(states) :])
             break
     return states
 
@@ -2210,13 +2225,21 @@ async def _catalog_snapshot(bot: DiscordBot, guild: discord.Guild, *, deep: bool
         # パネルを読めなかったときに「パネル 0 件（未設定）」と出さない（未読として扱う）。
         features["tickets"] = {"unknown": True}
     else:
+        panel_states = await _panel_states(guild, panels, deep=deep)
         features["tickets"] = {
             "panels": len(panels),
             # 投稿先と投稿そのものが残っているか（メンバーが押せるか）まで確かめる。
             # **パネルごとに組で渡す**（別のパネルの投稿先と存在を組み合わせない）。
             "panel_channel_ids": list(dict.fromkeys(panel.channel_id for panel in panels)),
-            "panels_detail": await _panel_states(guild, panels, deep=deep),
-            "panel_present": (await _panels_present(guild, panels)) if panels and deep else None,
+            "panels_detail": panel_states,
+            # 旧来の単一フラグは `panels_detail` から導く（実在確認を二度行わない）。
+            "panel_present": (
+                True
+                if any(entry.get("present") is True for entry in panel_states)
+                else (None if any(entry.get("present") is None for entry in panel_states) else False)
+            )
+            if panels
+            else None,
         }
 
     announcements = await _safe_call(

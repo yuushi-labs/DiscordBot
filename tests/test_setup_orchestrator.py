@@ -1156,3 +1156,45 @@ async def test_reverting_a_held_item_to_the_current_value_clears_its_reason(bot,
     await setup_cog._finish_setup(interaction, bot, await setup_sessions.get(db, 58))
 
     assert await setup_state.list_blocked(db, GUILD) == {}
+
+
+async def test_quarantine_select_explains_when_the_settings_cannot_be_read(monkeypatch):
+    """設定を読めないときに、隔離ロールの選択が無言の失敗にならない。"""
+    view = setup_cog.Step4View(bot=MagicMock())
+    view.quarantine_select._values = [SimpleNamespace(id=100)]
+    guild = _guild(_role(100, name="隔離"))
+    interaction = SimpleNamespace(
+        guild=guild,
+        user=_member(administrator=True),
+        response=SimpleNamespace(send_message=AsyncMock(), edit_message=AsyncMock()),
+    )
+    monkeypatch.setattr(setup_cog, "ensure_setup_operator", AsyncMock(return_value=True))
+    monkeypatch.setattr(
+        setup_cog,
+        "_load_session",
+        AsyncMock(return_value=SimpleNamespace(message_id=1, draft={})),
+    )
+
+    async def boom(*args, **kwargs):
+        raise RuntimeError("db down")
+
+    monkeypatch.setattr(setup_cog, "get_settings", boom)
+
+    await view._on_select(interaction)
+
+    interaction.response.send_message.assert_awaited_once()
+    assert "読み込めませんでした" in interaction.response.send_message.await_args.kwargs["embed"].description
+
+
+def test_result_embed_does_not_promise_a_retry_that_cannot_happen():
+    """再試行用の下書きを失ったら「次に保存すれば自動で直る」と言わない。"""
+    embed = setup_cog.partial_result_embed(
+        ["preset"],
+        {"quarantine_role_id": "ロールがありません。"},
+        pending_assets=[{"kind": setup_state.KIND_LOG_CHANNEL, "asset_id": 1}],
+        retry_draft_lost=True,
+    )
+
+    body = _embed_body(embed)
+    assert "次に設定を保存するときに、自動で記録し直します" not in body
+    assert "記録待ちが 1 件あり" in body

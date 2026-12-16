@@ -821,6 +821,20 @@ def _eval_tickets(snapshot: Mapping[str, Any]) -> FeatureState:
                     missing_post = True
             if unconfirmed:
                 # 確認できなかったことと、確認できて存在することを混同しない（削除とは決めつけない）。
+                # ただし、別のパネルで**判明している問題**があるなら「完了」にしない
+                # （未確認が、わかっている削除を上書きしない）。
+                known: list[str] = []
+                if missing_post:
+                    known.append("パネルの投稿が見つかりません（削除された可能性があります）。")
+                if missing_channel:
+                    known.append("パネルを設置したチャンネルが見つかりません（削除された可能性があります）。")
+                if known:
+                    return FeatureState(
+                        FeatureStatus.MANUAL,
+                        detail,
+                        "".join(known) + "ほかのパネルは投稿を確認できませんでした。"
+                        "`/ticket panel` で設置し直し、「📋 チェックリストを読み直す」で再確認してください。",
+                    )
                 return FeatureState(
                     FeatureStatus.COMPLETE,
                     detail,

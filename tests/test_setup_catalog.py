@@ -890,3 +890,26 @@ def test_ticket_panel_that_could_not_be_checked_is_not_treated_as_deleted():
     item = _status(snapshot, "tickets")
     assert item.status is setup_catalog.FeatureStatus.COMPLETE
     assert "確認できませんでした" in item.reason
+
+
+def test_a_known_ticket_problem_is_not_hidden_by_an_unconfirmed_panel():
+    snapshot = _snapshot(
+        features={
+            "tickets": {
+                "panels": 2,
+                "panels_detail": [
+                    {"channel_id": 70, "present": False},  # 投稿が削除済み（判明している問題）
+                    {"channel_id": 71, "present": None},  # 確認できず
+                ],
+            }
+        },
+        channels=[
+            {"id": 70, "name": "tickets", "type": "text", "private": False, "bot_can_send": True},
+            {"id": 71, "name": "support", "type": "text", "private": False, "bot_can_send": True},
+        ],
+    )
+    item = _status(snapshot, "tickets")
+
+    assert item.status is setup_catalog.FeatureStatus.MANUAL
+    assert "投稿が見つかりません" in item.reason
+    assert "確認できませんでした" in item.reason
