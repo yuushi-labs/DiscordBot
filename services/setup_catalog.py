@@ -806,29 +806,36 @@ def _eval_tickets(snapshot: Mapping[str, Any]) -> FeatureState:
             missing_channel = False
             missing_post = False
             unconfirmed = False
+            any_present = False
+            judged = False
+            # **最後の 1 件まで見る**。正常なパネルが 1 件見つかった時点で「完了」にすると、
+            # その後に控えている削除・破損したパネルを見落とす（壊れているものが 1 つでも
+            # あれば、メンバーがそのパネルを開けないので要対応）。
             for entry in entries:
                 if not isinstance(entry, Mapping):
                     continue
+                judged = True
                 if not _channel_usable(snapshot, _int(entry.get("channel_id"))):
                     missing_channel = True
                     continue
                 presence = entry.get("present")
                 if presence is True:
-                    return FeatureState(FeatureStatus.COMPLETE, detail)
-                if presence is None:
+                    any_present = True
+                elif presence is None:
                     unconfirmed = True
                 else:
                     missing_post = True
-            if unconfirmed:
-                # 確認できなかったことと、確認できて存在することを混同しない（削除とは決めつけない）。
-                # ただし、別のパネルで**判明している問題**があるなら「完了」にしない
-                # （未確認が、わかっている削除を上書きしない）。
-                known: list[str] = []
-                if missing_post:
-                    known.append("パネルの投稿が見つかりません（削除された可能性があります）。")
-                if missing_channel:
-                    known.append("パネルを設置したチャンネルが見つかりません（削除された可能性があります）。")
-                if known:
+            known: list[str] = []
+            if missing_post:
+                known.append("パネルの投稿が見つかりません（削除された可能性があります）。")
+            if missing_channel:
+                known.append("パネルを設置したチャンネルが見つかりません（削除された可能性があります）。")
+            if known:
+                # 正常なパネルが残っていても「完了」にしない（1 件でも壊れていれば要対応）。
+                if unconfirmed:
+                    # 確認できなかったことと、確認できて存在することを混同しない（削除とは決めつけない）。
+                    # ただし、別のパネルで**判明している問題**があるなら「完了」にしない
+                    # （未確認が、わかっている削除を上書きしない）。
                     return FeatureState(
                         FeatureStatus.MANUAL,
                         detail,
@@ -836,25 +843,19 @@ def _eval_tickets(snapshot: Mapping[str, Any]) -> FeatureState:
                         "`/ticket panel` で設置し直し、「📋 チェックリストを読み直す」で再確認してください。",
                     )
                 return FeatureState(
+                    FeatureStatus.MANUAL,
+                    detail,
+                    "".join(known) + "`/ticket panel` で設置し直してください。",
+                )
+            if unconfirmed:
+                return FeatureState(
                     FeatureStatus.COMPLETE,
                     detail,
                     "パネルの投稿を確認できませんでした（一時的なエラーの可能性があります）。"
                     "「📋 チェックリストを読み直す」で再確認してください。",
                 )
-            if missing_post:
-                # チャンネルが残っていても、パネルの投稿（押せるボタン）が消えていれば開けない。
-                return FeatureState(
-                    FeatureStatus.MANUAL,
-                    detail,
-                    "パネルの投稿が見つかりません（削除された可能性があります）。`/ticket panel` で設置し直してください。",
-                )
-            if missing_channel:
-                return FeatureState(
-                    FeatureStatus.MANUAL,
-                    detail,
-                    "パネルを設置したチャンネルが見つかりません（削除された可能性があります）。"
-                    "`/ticket panel` で設置し直してください。",
-                )
+            if judged and any_present:
+                return FeatureState(FeatureStatus.COMPLETE, detail)
         channel_ids = _int_list(config.get("panel_channel_ids"))
         # 投稿先が分かれば、実際にメンバーが押せるパネルが残っているかまで確かめる。
         if channel_ids and not any(_channel_usable(snapshot, channel_id) for channel_id in channel_ids):

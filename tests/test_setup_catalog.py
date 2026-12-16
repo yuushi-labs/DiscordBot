@@ -913,3 +913,109 @@ def test_a_known_ticket_problem_is_not_hidden_by_an_unconfirmed_panel():
     assert item.status is setup_catalog.FeatureStatus.MANUAL
     assert "投稿が見つかりません" in item.reason
     assert "確認できませんでした" in item.reason
+
+
+def test_a_broken_ticket_panel_followed_by_a_live_one_is_a_manual_action():
+    """壊れたパネルの**後ろ**に正常なパネルがあっても、壊れた 1 件を見落とさない。"""
+    snapshot = _snapshot(
+        features={
+            "tickets": {
+                "panels": 2,
+                "panels_detail": [
+                    {"channel_id": 70, "present": False},  # 投稿が削除済み
+                    {"channel_id": 71, "present": True},  # こちらは残っている
+                ],
+            }
+        },
+        channels=[
+            {"id": 70, "name": "tickets", "type": "text", "private": False, "bot_can_send": True},
+            {"id": 71, "name": "support", "type": "text", "private": False, "bot_can_send": True},
+        ],
+    )
+    item = _status(snapshot, "tickets")
+
+    assert item.status is setup_catalog.FeatureStatus.MANUAL
+    assert "投稿が見つかりません" in item.reason
+
+
+def test_a_live_ticket_panel_followed_by_a_broken_one_is_a_manual_action():
+    """正常なパネルの**後ろ**に壊れたパネルがあっても、「完了」にしない（早期 return の回帰）。"""
+    snapshot = _snapshot(
+        features={
+            "tickets": {
+                "panels": 2,
+                "panels_detail": [
+                    {"channel_id": 70, "present": True},  # 先頭は正常
+                    {"channel_id": 71, "present": False},  # 後ろの投稿が削除済み
+                ],
+            }
+        },
+        channels=[
+            {"id": 70, "name": "tickets", "type": "text", "private": False, "bot_can_send": True},
+            {"id": 71, "name": "support", "type": "text", "private": False, "bot_can_send": True},
+        ],
+    )
+    item = _status(snapshot, "tickets")
+
+    assert item.status is setup_catalog.FeatureStatus.MANUAL
+    assert "投稿が見つかりません" in item.reason
+
+
+def test_a_live_ticket_panel_followed_by_a_missing_channel_is_a_manual_action():
+    """正常なパネルの後ろにチャンネルごと消えたパネルがあっても、「完了」にしない。"""
+    snapshot = _snapshot(
+        features={
+            "tickets": {
+                "panels": 2,
+                "panels_detail": [
+                    {"channel_id": 70, "present": True},
+                    {"channel_id": 71, "present": True},  # 投稿は残っていてもチャンネルが無い
+                ],
+            }
+        },
+        channels=[{"id": 70, "name": "tickets", "type": "text", "private": False, "bot_can_send": True}],
+    )
+    item = _status(snapshot, "tickets")
+
+    assert item.status is setup_catalog.FeatureStatus.MANUAL
+    assert "チャンネルが見つかりません" in item.reason
+
+
+def test_a_missing_channel_ticket_panel_followed_by_a_live_one_is_a_manual_action():
+    """チャンネルが消えたパネルが先頭でも、後ろの正常なパネルで上書きしない。"""
+    snapshot = _snapshot(
+        features={
+            "tickets": {
+                "panels": 2,
+                "panels_detail": [
+                    {"channel_id": 71, "present": True},  # チャンネルが無い
+                    {"channel_id": 70, "present": True},
+                ],
+            }
+        },
+        channels=[{"id": 70, "name": "tickets", "type": "text", "private": False, "bot_can_send": True}],
+    )
+    item = _status(snapshot, "tickets")
+
+    assert item.status is setup_catalog.FeatureStatus.MANUAL
+    assert "チャンネルが見つかりません" in item.reason
+
+
+def test_all_ticket_panels_live_is_complete():
+    """すべてのパネルが生きていれば（最後の 1 件まで確かめて）完了。"""
+    snapshot = _snapshot(
+        features={
+            "tickets": {
+                "panels": 2,
+                "panels_detail": [
+                    {"channel_id": 70, "present": True},
+                    {"channel_id": 71, "present": True},
+                ],
+            }
+        },
+        channels=[
+            {"id": 70, "name": "tickets", "type": "text", "private": False, "bot_can_send": True},
+            {"id": 71, "name": "support", "type": "text", "private": False, "bot_can_send": True},
+        ],
+    )
+    assert _status(snapshot, "tickets").status is setup_catalog.FeatureStatus.COMPLETE

@@ -969,6 +969,81 @@ async def test_restart_keeps_the_assets_that_still_need_recording(bot, db: Datab
     ]
 
 
+async def test_message_present_does_not_treat_a_cache_miss_as_a_deleted_channel():
+    """キャッシュに無いだけのチャンネルを「削除済み」と決めつけない（REST で確かめる）。"""
+    channel = SimpleNamespace(fetch_message=AsyncMock(return_value=object()))
+    fetched: list[int] = []
+
+    async def fetch_channel(channel_id):
+        fetched.append(channel_id)
+        return channel
+
+    guild = SimpleNamespace(id=GUILD, get_channel=lambda channel_id: None, fetch_channel=fetch_channel)
+
+    assert await setup_cog._message_present(guild, 70, 901) is True
+    assert fetched == [70]
+
+
+async def test_message_present_reports_a_channel_missing_on_discord_as_deleted():
+    """REST で取りに行って `NotFound` のときだけ、チャンネル欠損として扱う。"""
+
+    async def fetch_channel(channel_id):
+        raise discord.NotFound(SimpleNamespace(status=404, reason="Not Found"), "Unknown Channel")
+
+    guild = SimpleNamespace(id=GUILD, get_channel=lambda channel_id: None, fetch_channel=fetch_channel)
+
+    assert await setup_cog._message_present(guild, 70, 901) is False
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        discord.Forbidden(SimpleNamespace(status=403, reason="Forbidden"), "Missing Access"),
+        discord.HTTPException(SimpleNamespace(status=500, reason="Server Error"), "boom"),
+        RuntimeError("network down"),
+    ],
+)
+async def test_message_present_keeps_a_channel_it_could_not_fetch_unconfirmed(error):
+    """取得できなかった（権限不足・一時エラー）ときは「確認できず」（状態を変えない）。"""
+
+    async def fetch_channel(channel_id):
+        raise error
+
+    guild = SimpleNamespace(id=GUILD, get_channel=lambda channel_id: None, fetch_channel=fetch_channel)
+
+    assert await setup_cog._message_present(guild, 70, 901) is None
+
+
+async def test_message_present_checks_a_cached_channel_without_fetching_it():
+    """キャッシュにあるチャンネルは取り直さず、投稿の実在だけを確かめる。"""
+    missing = discord.NotFound(SimpleNamespace(status=404, reason="Not Found"), "Unknown Message")
+    channel = SimpleNamespace(fetch_message=AsyncMock(side_effect=missing))
+    calls: list[int] = []
+
+    async def fetch_channel(channel_id):
+        calls.append(channel_id)
+        return channel
+
+    guild = SimpleNamespace(id=GUILD, get_channel=lambda channel_id: channel, fetch_channel=fetch_channel)
+
+    assert await setup_cog._message_present(guild, 70, 901) is False
+    assert calls == []
+
+
+async def test_message_present_checks_the_message_of_a_cached_thread():
+    """スレッドは `get_channel_or_thread()` で引き、投稿の実在を確かめる。"""
+    channel = SimpleNamespace(fetch_message=AsyncMock(return_value=object()))
+    guild = SimpleNamespace(
+        id=GUILD,
+        get_channel=lambda channel_id: None,
+        get_channel_or_thread=lambda channel_id: channel,
+        fetch_channel=AsyncMock(return_value=None),
+    )
+
+    assert await setup_cog._message_present(guild, 70, 901) is True
+    guild.fetch_channel.assert_not_awaited()
+
+
 async def test_panel_states_skips_live_checks_for_the_dashboard_summary(monkeypatch):
     """ダッシュボードの集計では投稿の実在を確かめず、チェックリストを開いたときだけ確かめる。"""
     calls: list[tuple[int, int]] = []
@@ -987,9 +1062,29 @@ async def test_panel_states_skips_live_checks_for_the_dashboard_summary(monkeypa
 
     deep = await setup_cog._panel_states(_guild(), panels, deep=True)
 
-    # メンバーが押せる投稿が 1 件見つかれば、残りは確かめない（直列の通信を増やさない）。
-    assert calls == [(70, 901)]
-    assert [entry["present"] for entry in deep] == [True, None]
+    # 正常なパネルが先に見つかっても打ち切らず、最後の 1 件まで確かめる
+    # （後に控えている削除・破損を見落とさない）。
+    assert calls == [(70, 901), (71, 902)]
+    assert [entry["present"] for entry in deep] == [True, True]
+
+
+async def test_panel_states_checks_every_panel_so_a_broken_one_is_not_missed(monkeypatch):
+    """正常なパネルの後に壊れたパネルがあっても、その壊れたパネルを見落とさない。"""
+    presence = {70: True, 71: False}
+
+    async def fake_present(guild, channel_id, message_id):
+        return presence.get(channel_id)
+
+    monkeypatch.setattr(setup_cog, "_message_present", fake_present)
+    panels = [
+        SimpleNamespace(channel_id=70, message_id=901),
+        SimpleNamespace(channel_id=71, message_id=902),
+        SimpleNamespace(channel_id=72, message_id=903),
+    ]
+
+    deep = await setup_cog._panel_states(_guild(), panels, deep=True)
+
+    assert [entry["present"] for entry in deep] == [True, False, None]
 
 
 def test_save_groups_commits_the_dry_run_before_the_roles_when_turning_it_on():

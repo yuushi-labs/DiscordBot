@@ -2017,10 +2017,25 @@ async def _message_present(guild: discord.Guild, channel_id: int, message_id: in
     保存済みの ID があるだけでは、「投稿を削除しても完了に見える」ため、読み取りで確かめる。
     確認できなかった（通信エラーなど）場合は `None` にして、削除と区別する（状態を変えない）。
     """
-    getter = getattr(guild, "get_channel_or_thread", guild.get_channel)
-    channel = getter(channel_id)
+    channel: Any = getattr(guild, "get_channel_or_thread", guild.get_channel)(channel_id)
     if channel is None:
-        return False
+        # キャッシュに無いだけのことがある（再起動直後・未購読のチャンネルなど）。キャッシュ
+        # に無いことを「削除済み」と決めつけず、REST で取りに行く。取得できなければ
+        # 「確認できず」（`None`）にして、**存在する投稿を削除済み（要対応）と誤判定しない**。
+        try:
+            channel = await guild.fetch_channel(channel_id)
+        except discord.NotFound:
+            return False
+        except discord.Forbidden:
+            logger.warning(
+                "投稿を確認できませんでした（チャンネルを取得する権限がありません）guild=%s channel=%s",
+                guild.id,
+                channel_id,
+            )
+            return None
+        except Exception:
+            logger.warning("チャンネルを取得できませんでした guild=%s channel=%s", guild.id, channel_id, exc_info=True)
+            return None
     try:
         await channel.fetch_message(message_id)
     except discord.NotFound:
@@ -2037,22 +2052,18 @@ async def _panel_states(guild: discord.Guild, panels: Iterable[Any], *, deep: bo
     `deep=False` はダッシュボードの集計用で、投稿の実在確認（`fetch_message()`）をしない。
     1 件ずつ直列に通信するため、画面を開くたびに最大 50 回待つことになり、保存の直後の
     描き直しまで遅くなる（`None` は「確認できず」で、削除とは区別する）。
-    `deep=True`（チェックリストを明示的に開いたとき）は、**使える投稿先に実在する投稿が
-    見つかった時点で打ち切る**（残りを確認しない）。
+    `deep=True`（チェックリストを明示的に開いたとき）は、**最後の 1 件まで確認する**。
+    1 件でも残っていれば打ち切ると、その後に控えている削除・破損したパネルを見落とし、
+    「壊れているものが 1 つでもあれば要対応」という判定に反する（1 件でも投稿が消えて
+    いれば開けないため、正常なパネルがあっても「完了」にはできない）。
     """
     states: list[dict[str, Any]] = []
-    ordered = list(panels)
-    for panel in ordered:
+    for panel in panels:
         entry: dict[str, Any] = {"channel_id": panel.channel_id, "present": None}
         states.append(entry)
         if not deep:
             continue
-        result = await _message_present(guild, panel.channel_id, panel.message_id)
-        entry["present"] = result
-        if result is True:
-            # メンバーが押せるパネルが 1 件見つかれば、残りを確かめる必要はない。
-            states.extend({"channel_id": other.channel_id, "present": None} for other in ordered[len(states) :])
-            break
+        entry["present"] = await _message_present(guild, panel.channel_id, panel.message_id)
     return states
 
 
