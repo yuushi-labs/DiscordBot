@@ -667,10 +667,10 @@ def test_setup_dry_run_disable_ignores_the_role_comparison_in_the_draft():
     current = GuildSettings(guild_id=1, dry_run=True, quarantine_role_id=5, admin_role_ids=[])
     roles = (_discord_role(5, position=10),)
 
-    # 下書きの管理者ロール（削除済みの 99）で検証してしまうと、解除が通らなくなる。
+    # 下書きの管理者ロール（隔離ロール 5 と重なる）で検証してしまうと、解除が通らなくなる。
     problem = _problems(
         _setup_guild(*roles),
-        {"dry_run": False, "admin_role_ids": [99]},
+        {"dry_run": False, "admin_role_ids": [5]},
         _member(administrator=True),
         current,
         keys=["dry_run"],

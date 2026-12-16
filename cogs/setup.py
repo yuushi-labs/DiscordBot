@@ -37,7 +37,7 @@ from services import backup as backup_service
 from services import heat as heat_service
 from services import levels as levels_service
 from services import logging as audit_service
-from services import setup_catalog, setup_preflight, setup_sessions, setup_state, tuning
+from services import setup_apply, setup_catalog, setup_preflight, setup_sessions, setup_state, tuning
 from services import starboard as starboard_service
 from services import sticky as sticky_service
 from services import tempvoice as tempvoice_service
@@ -77,18 +77,8 @@ PRESET_SUMMARIES: dict[str, str] = {
 
 STEP_ORDER = ("preset", "log", "roles", "quarantine", "ai")
 
-# AI 設定として下書き・保存の対象になるキー（編集開始時の値との比較に使う）。
-_AI_KEYS = (
-    "ai_moderation_enabled",
-    "ai_dry_run",
-    "ai_excluded_channel_ids",
-    "ai_gray_threshold",
-    "ai_out_threshold",
-    "ai_gray_heat",
-    "ai_out_heat",
-    "ai_out_action",
-    "ai_min_confidence",
-)
+# AI 設定として下書き・保存の対象になるキー（部分適用の規則は `services/setup_apply.py`）。
+_AI_KEYS = setup_apply.AI_KEYS
 
 _AI_OUT_ACTION_LABELS = {
     "delete": "削除のみ",
@@ -619,102 +609,61 @@ async def _apply_draft(
 # --------------------------------------------------------------------------- #
 # 部分適用（適用できる分だけ保存し、できなかった項目と理由を残す）
 # --------------------------------------------------------------------------- #
-# 下書きを保存するまとまり。ロールは重なり判定のため 3 項目を一緒に扱い、
-# ドライランは隔離ロールが入ったあとの状態で判定する（先にロール → 次に基本設定）。
-_ROLE_KEYS: tuple[str, ...] = ("admin_role_ids", "exempt_role_ids", "quarantine_role_id")
-# 画面を開いた時点の値を控えておく項目（触っていない項目を古い下書き値で上書きしないため）。
-_BASE_KEYS: tuple[str, ...] = (
-    "preset",
-    "dry_run",
-    "log_channel_id",
-    "admin_role_ids",
-    "exempt_role_ids",
-    "quarantine_role_id",
-)
-_SAVE_GROUP_KEYS: tuple[tuple[str, ...], ...] = (
-    _ROLE_KEYS,
-    ("log_channel_id",),
-    ("preset", "dry_run"),
-    _AI_KEYS,
-)
+# 部分適用の規則（保存するまとまり・保存結果の照合・保留理由の確定）は
+# `services/setup_apply.py` に置く。ここでは名前をそのまま使う。
+_ROLE_KEYS = setup_apply.ROLE_KEYS
+_BASE_KEYS = setup_apply.BASE_KEYS
+_SAVE_GROUP_KEYS = setup_apply.SAVE_GROUP_KEYS
+_changed_item_keys = setup_apply.changed_item_keys
+_value_saved = setup_apply.value_saved
+_reasons_still_valid = setup_apply.reasons_still_valid
 
 
-def _changed_item_keys(
-    draft: dict[str, Any],
-    current: GuildSettings,
-    *,
-    base: Mapping[str, Any] | None = None,
-) -> set[str]:
-    """下書きのうち、いまの設定から実際に変わっている項目（部分適用の対象）。
-
-    ダッシュボードから 1 項目だけ変えたとき、触っていない項目を「できなかった項目」
-    として出さないため、変わった項目だけを保存・検証の対象にする。
-
-    `base`（`_settings_base`＝画面を開いた時点の値）があればそれを基準にする。画面を開いて
-    いる間に別の管理者が変更しても、触っていない項目を古い下書き値で上書きしない。
-    """
-
-    def was(key: str, current_value: Any) -> Any:
-        """比較の基準値（画面を開いた時点の値があればそれ、無ければいまの設定）。"""
-        if isinstance(base, Mapping) and key in base:
-            return base[key]
-        return current_value
-
-    changed: set[str] = set()
-    if "preset" in draft and draft["preset"] and draft["preset"] != was("preset", current.preset):
-        changed.add("preset")
-    if "dry_run" in draft and bool(draft["dry_run"]) != bool(was("dry_run", current.dry_run)):
-        changed.add("dry_run")
-    if "log_channel_id" in draft and draft["log_channel_id"] != was("log_channel_id", current.log_channel_id):
-        changed.add("log_channel_id")
-    if "admin_role_ids" in draft and set(draft["admin_role_ids"] or []) != set(
-        was("admin_role_ids", current.admin_role_ids) or []
-    ):
-        changed.add("admin_role_ids")
-    if "exempt_role_ids" in draft and set(draft["exempt_role_ids"] or []) != set(
-        was("exempt_role_ids", current.exempt_role_ids) or []
-    ):
-        changed.add("exempt_role_ids")
-    if "quarantine_role_id" in draft and draft["quarantine_role_id"] != was(
-        "quarantine_role_id", current.quarantine_role_id
-    ):
-        changed.add("quarantine_role_id")
-    changed |= set(_ai_changes(draft, current))
-    return changed
+def _current_role_ids(current: GuildSettings, key: str) -> list[int]:
+    """現在値の ID の並び（`quarantine_role_id` は 0/1 件）。"""
+    value = getattr(current, key)
+    if key == "quarantine_role_id":
+        return [int(value)] if value else []
+    return [int(item) for item in (value or [])]
 
 
 def _role_item_problems(
     guild: discord.Guild,
     draft: dict[str, Any],
     actor: discord.abc.User | discord.Member,
+    current: GuildSettings,
     *,
     keys: Iterable[str],
 ) -> dict[str, str]:
     """ロール項目ごとの「保存できない理由」。
 
-    重なり（同じロールを隔離と管理者/除外の両方に指定）は組み合わせの問題なので、
-    任意の隔離ロールを外す（キーを「隔離ロール」に寄せる）。先に変わった値だけを検証し、
-    保存済みの旧データで無関係な項目の保存を止めない。
+    判定するのは**実際に保存する構成**（変更対象は下書き、それ以外は現在値）で、下書き全体では
+    ない。画面を開いた後に別の管理者が隔離ロールを変えた場合に、下書きに残る古い隔離ロールとの
+    見かけ上の重なりで保存を止めない。個別の検証で保留にした項目の値は現在値に戻してから
+    重なりを判定し、実際に保存する構成に重なりがある場合だけ拒否する。
+
+    重なりは組み合わせの問題なので、重なっている項目のうち変更されたものへ理由を寄せる
+    （割り当ては `services/role_validation.py` の `overlap_problems()` に任せる）。
     """
-    groups = {
-        "admin_role_ids": list(draft.get("admin_role_ids") or []),
-        "exempt_role_ids": list(draft.get("exempt_role_ids") or []),
-        "quarantine_role_id": [draft["quarantine_role_id"]] if draft.get("quarantine_role_id") else [],
-    }
-    problems: dict[str, str] = {}
     wanted = [key for key in _ROLE_KEYS if key in keys]
     if not wanted:
-        return problems
-    # 重なりは組み合わせの問題なので、重なっている項目のうち変更されたものへ理由を寄せる
-    # （隔離が変更対象なら隔離、そうでなければ変わった側）。割り当ては `services/role_validation.py`
-    # の `overlap_problems()` に任せ、cog 側で対象を選び直さない。
-    problems.update(overlap_problems(groups, changed=set(wanted)))
+        return {}
+
+    def candidate(key: str) -> list[int]:
+        """保存する値（変更対象なら下書き、それ以外は現在値）。"""
+        if key not in keys:
+            return _current_role_ids(current, key)
+        value = draft.get(key)
+        if key == "quarantine_role_id":
+            return [int(value)] if value else []
+        return [int(item) for item in (value or [])]
+
+    problems: dict[str, str] = {}
     for key in wanted:
-        role_ids = groups["quarantine_role_id"] if key == "quarantine_role_id" else groups[key]
-        for raw_id in role_ids:
-            role = guild.get_role(int(raw_id))
+        for role_id in candidate(key):
+            role = guild.get_role(role_id)
             if role is None:
-                problems.setdefault(key, f"`{raw_id}`: ロールが見つかりません。")
+                problems.setdefault(key, f"`{role_id}`: ロールが見つかりません。")
                 continue
             if key == "quarantine_role_id":
                 reason = role_assign_problem(guild, role, actor=actor, allow_dangerous=False)
@@ -722,6 +671,10 @@ def _role_item_problems(
                 reason = _reference_role_problem(guild, role, actor)
             if reason:
                 problems.setdefault(key, f"{role.mention}: {reason}")
+    # 個別に保留にした項目は「保存しない」ので、その値は現在値に戻してから重なりを見る。
+    groups = {key: (_current_role_ids(current, key) if key in problems else candidate(key)) for key in _ROLE_KEYS}
+    for key, reason in overlap_problems(groups, changed=set(wanted)).items():
+        problems.setdefault(key, reason)
     return problems
 
 
@@ -743,7 +696,7 @@ def _item_problems(
     wanted = list(keys)
     already = skipped or {}
     if any(key in _ROLE_KEYS for key in wanted):
-        problems.update(_role_item_problems(guild, draft, actor, keys=wanted))
+        problems.update(_role_item_problems(guild, draft, actor, current, keys=wanted))
     if "log_channel_id" in wanted and (problem := _log_draft_problem(guild, draft, current)):
         problems["log_channel_id"] = problem
     if "dry_run" in wanted and current.dry_run and not draft.get("dry_run", True):
@@ -759,25 +712,6 @@ def _item_problems(
             if key in _AI_KEYS:
                 problems[key] = "AI モデレーションの設定変更は管理者（Administrator）だけが行えます。"
     return problems
-
-
-def _value_saved(settings: GuildSettings, key: str, value: Any) -> bool:
-    """保存後の設定が、指定した値になっているか（同時更新で書き込みを見送られた場合と区別する）。"""
-    actual = getattr(settings, key, None)
-    if isinstance(actual, list):
-        return set(actual) == set(value or [])
-    if key in {"dry_run", "ai_moderation_enabled", "ai_dry_run"}:
-        return bool(actual) == bool(value)
-    try:
-        if key in {"quarantine_role_id", "log_channel_id"}:
-            return (int(actual) if actual is not None else None) == (int(value) if value not in (None, "") else None)
-        if key in {"ai_gray_heat", "ai_out_heat", "ai_min_confidence"}:
-            return abs(float(actual) - float(value)) < 1e-9
-        if key in {"ai_gray_threshold", "ai_out_threshold"}:
-            return int(actual) == int(value)
-    except (TypeError, ValueError):
-        return False
-    return actual == value
 
 
 async def _save_draft_partially(
@@ -809,10 +743,7 @@ async def _save_draft_partially(
     if baseline is None:
         baseline = await get_settings(bot.db, guild.id)
     dirty = _changed_item_keys(draft, baseline, base=base)
-    for keys in _SAVE_GROUP_KEYS:
-        present = [key for key in keys if key in dirty]
-        if not present:
-            continue
+    for present in setup_apply.save_groups(dirty):
         try:
             # 検証と、保存の直前に別の保存が入っていないかの確認のため読み直す。
             current = await get_settings(bot.db, guild.id)
@@ -849,22 +780,49 @@ async def _save_draft_partially(
     return applied, skipped
 
 
-def partial_result_embed(applied: list[str], skipped: dict[str, str]) -> discord.Embed:
-    """部分適用の結果（保存した項目と、できなかった項目・理由）。"""
+def partial_result_embed(
+    applied: list[str],
+    skipped: dict[str, str],
+    *,
+    reasons_saved: bool = True,
+    pending_assets: list[dict[str, Any]] | None = None,
+) -> discord.Embed:
+    """部分適用の結果（保存した項目と、できなかった項目・理由）。
+
+    `reasons_saved=False` は「理由をギルドに残せなかった」ことを表し、チェックリストに残ると
+    案内しない（記録の失敗を利用者に隠さない）。`pending_assets` は記録をやり直す作成物で、
+    残っているときは次回の保存で再試行することを伝える。
+    """
     lines: list[str] = []
     if applied:
         names = "・".join(_ITEM_LABELS.get(key, key) for key in dict.fromkeys(applied))
         lines.append(f"保存した項目: {names}")
     for key, reason in skipped.items():
         lines.append(f"❌ {_ITEM_LABELS.get(key, key)} — {reason}")
+    notes: list[str] = []
+    if skipped and not reasons_saved:
+        notes.append(
+            "※ できなかった理由を記録できませんでした。この画面の内容をお控えのうえ、時間をおいてもう一度お試しください。"
+        )
+    if pending_assets:
+        notes.append(
+            f"※ `/setup` が作成したものの記録が {len(pending_assets)} 件残っています。"
+            "次に設定を保存するときに、自動で記録し直します。"
+        )
+    tail = ("\n\n" + "\n".join(notes)) if notes else ""
     if not skipped:
-        return success_embed("設定を保存しました", "\n".join(lines) or "変更はありません。")
+        body = "\n".join(lines) or "変更はありません。"
+        return (
+            success_embed("設定を保存しました", body + tail)
+            if not notes
+            else info_embed("設定を保存しました", body + tail)
+        )
     if not applied:
-        return error_embed("保存できませんでした", "\n".join(lines))
-    return warning_embed(
-        "一部だけ保存しました",
-        "\n".join(lines) + "\n\nできなかった項目は「📋 機能チェックリスト」に「要手動対応」として残ります。",
+        return error_embed("保存できませんでした", "\n".join(lines) + tail)
+    reminder = (
+        "\n\nできなかった項目は「📋 機能チェックリスト」に「要手動対応」として残ります。" if reasons_saved else ""
     )
+    return warning_embed("一部だけ保存しました", "\n".join(lines) + reminder + tail)
 
 
 def _reasons_still_valid(
@@ -905,9 +863,12 @@ async def _finish_setup_locked(interaction: discord.Interaction, bot: DiscordBot
     attempted: list[str] = []
     applied: list[str] = []
     skipped: dict[str, str] = {}
+    # 記録できていない作成物（再試行しても残った件数）。設定の保留と合わせて、両方空のときだけ
+    # セッションを消す（作成物の記録待ちを残したまま消さない）。
+    remaining_assets: list[dict[str, Any]] = _pending_assets(draft)
     try:
         # 作成済みなのに記録できなかった資産があれば、ここで記録をやり直す。
-        await _retry_pending_assets(bot, guild, session)
+        remaining_assets = await _retry_pending_assets(bot, guild, session)
         # 設定の読み直し自体も失敗し得る（defer 済みなので、外に出すと無反応になる）。
         settings_now = await get_settings(bot.db, guild.id)
         attempted = sorted(_changed_item_keys(draft, settings_now, base=base))
@@ -921,6 +882,7 @@ async def _finish_setup_locked(interaction: discord.Interaction, bot: DiscordBot
         await _setup_error_notice(interaction, "設定を保存できませんでした")
         return
     # できなかった理由をギルドに残す（今回の保存で扱った項目だけ置き換え、他の項目の理由は残す）。
+    reasons_saved = True
     try:
         # この判定の間に、別の管理者の保存で同じ値が入っていれば、古い失敗理由を残さない
         # （先に保存できた値を、あとから来た失敗理由で「要手動対応」に戻さない）。
@@ -928,8 +890,10 @@ async def _finish_setup_locked(interaction: discord.Interaction, bot: DiscordBot
         still_blocked = _reasons_still_valid(draft, latest, skipped)
         await setup_state.merge_blocked(bot.db, guild.id, attempted=attempted, reasons=still_blocked)
     except Exception:
+        # 理由を残せなかったことを結果に明記する（チェックリストに出る、と案内しない）。
+        reasons_saved = False
         logger.exception("保存できなかった理由を残せませんでした guild=%s", guild.id)
-    if skipped:
+    if skipped or remaining_assets:
         # 一部だけ保存できたときも、できなかった項目の入力値（選んだロールや数値）をセッションに残す
         # （理由だけ残して選び直しからにしない。次の保存で直せる）。
         # **下書きはマージではなく置き換える**: 失敗した項目以外の古い値を残すと、画面を開いて
@@ -940,7 +904,8 @@ async def _finish_setup_locked(interaction: discord.Interaction, bot: DiscordBot
             retry_draft = {key: draft[key] for key in skipped if key in draft}
             retry_draft["_settings_base"] = {key: getattr(latest, key) for key in _BASE_KEYS}
             retry_draft["_ai_base"] = {key: getattr(latest, key) for key in _AI_KEYS}
-            retry_draft["_pending_assets"] = _pending_assets(draft)
+            # 再試行で記録できた分は残さない（古い `draft` の控えを書き戻さない）。
+            retry_draft[PENDING_ASSET_KEY] = remaining_assets
             await setup_sessions.replace_draft(bot.db, session.message_id, step="dashboard", draft=retry_draft)
         except Exception:
             logger.exception("セッションを残せませんでした guild=%s", guild.id)
@@ -957,7 +922,10 @@ async def _finish_setup_locked(interaction: discord.Interaction, bot: DiscordBot
         logger.exception("ダッシュボードを表示できませんでした guild=%s", guild.id)
         await _setup_error_notice(interaction, "ダッシュボードを表示できませんでした")
     try:
-        await interaction.followup.send(embed=partial_result_embed(applied, skipped), ephemeral=True)
+        await interaction.followup.send(
+            embed=partial_result_embed(applied, skipped, reasons_saved=reasons_saved, pending_assets=remaining_assets),
+            ephemeral=True,
+        )
     except Exception:
         logger.exception("保存結果を送れませんでした guild=%s", guild.id)
 
@@ -1128,7 +1096,8 @@ class Step2View(discord.ui.View):
         # Discord API の作成処理の前に応答を defer する（3 秒タイムアウト対策）。
         await interaction.response.defer()
         guild = interaction.guild
-        record_failed = False
+        record_retry = False
+        record_retry_failed = False
         existing = discord.utils.get(guild.text_channels, name=tuning.MOD_LOG_CHANNEL_NAME)
         if existing is not None:
             # 既存の `#mod-log` が公開のままなら再利用しない（会話ログが全員に見えるため）。
@@ -1179,7 +1148,8 @@ class Step2View(discord.ui.View):
             except Exception:
                 logger.exception("作成したログチャンネルを記録できませんでした guild=%s", guild.id)
                 # 記録だけ失敗したときは、次に保存するときに記録し直せるよう控えておく。
-                await _remember_pending_asset(
+                # 控えられたかを確かめ、控えられていないのに「自動で直る」と案内しない。
+                record_retry = await _remember_pending_asset(
                     self.bot,
                     session,
                     kind=setup_state.KIND_LOG_CHANNEL,
@@ -1187,11 +1157,19 @@ class Step2View(discord.ui.View):
                     name=channel.name,
                     created_by=interaction.user.id,
                 )
-                record_failed = True
+                record_retry_failed = not record_retry
         session = await setup_sessions.update(self.bot.db, session.message_id, draft={"log_channel_id": channel.id})
         draft = session.draft if session else {}
         embed = step2_embed(draft)
-        if record_failed:
+        if record_retry_failed:
+            field(
+                embed,
+                "⚠️ 作成物の記録に失敗しました",
+                "チャンネルは作成できましたが、「`/setup` が作ったもの」として記録できませんでした。"
+                "自動での記録し直しもできませんでした（記録が無くても、この設定はそのまま使えます）。",
+                inline=False,
+            )
+        elif record_retry:
             field(
                 embed,
                 "⚠️ 作成物の記録に失敗しました",
@@ -1401,7 +1379,8 @@ class Step4View(discord.ui.View):
         # Discord API の作成処理の前に応答を defer する。
         await interaction.response.defer()
         guild = interaction.guild
-        record_failed = False
+        record_retry = False
+        record_retry_failed = False
         existing = discord.utils.get(guild.roles, name=tuning.QUARANTINE_ROLE_NAME)
         created = False
         if existing is not None:
@@ -1467,7 +1446,8 @@ class Step4View(discord.ui.View):
             except Exception:
                 logger.exception("作成した隔離ロールを記録できませんでした guild=%s", guild.id)
                 # 記録だけ失敗したときは、次に保存するときに記録し直せるよう控えておく。
-                await _remember_pending_asset(
+                # 控えられたかを確かめ、控えられていないのに「自動で直る」と案内しない。
+                record_retry = await _remember_pending_asset(
                     self.bot,
                     session,
                     kind=setup_state.KIND_QUARANTINE_ROLE,
@@ -1475,11 +1455,19 @@ class Step4View(discord.ui.View):
                     name=role.name,
                     created_by=interaction.user.id,
                 )
-                record_failed = True
+                record_retry_failed = not record_retry
         session = await setup_sessions.update(self.bot.db, session.message_id, draft={"quarantine_role_id": role.id})
         draft = session.draft if session else {}
         embed = step4_embed(draft)
-        if record_failed:
+        if record_retry_failed:
+            field(
+                embed,
+                "⚠️ 作成物の記録に失敗しました",
+                "隔離ロールは作成できましたが、「`/setup` が作ったもの」として記録できませんでした。"
+                "自動での記録し直しもできませんでした（記録が無くても、この設定はそのまま使えます）。",
+                inline=False,
+            )
+        elif record_retry:
             field(
                 embed,
                 "⚠️ 作成物の記録に失敗しました",
@@ -1864,28 +1852,31 @@ async def _remember_pending_asset(
     asset_id: int,
     name: str,
     created_by: int | None,
-) -> None:
-    """記録に失敗した作成物をセッションに控える（次の保存で記録し直す）。
+) -> bool:
+    """記録に失敗した作成物をセッションに控える（次の保存で記録し直す）。戻り値は控えられたか。
 
     作成済みの ID を控えるだけで、同名の既存資産を勝手に「Bot が作成した」と記録することはしない。
     """
     if session is None:
-        return
+        return False
     pending = _pending_assets(session.draft)
     entry = {"kind": kind, "asset_id": int(asset_id), "name": str(name or ""), "created_by": created_by}
     if not any(item.get("kind") == kind and item.get("asset_id") == entry["asset_id"] for item in pending):
         pending.append(entry)
     try:
-        await setup_sessions.update(bot.db, session.message_id, draft={PENDING_ASSET_KEY: pending})
+        # 戻り値を確かめ、**セッションに実際に控えられたときだけ**自動の再試行を案内する。
+        updated = await setup_sessions.update(bot.db, session.message_id, draft={PENDING_ASSET_KEY: pending})
     except Exception:
         logger.exception("記録待ちの作成物を控えられませんでした kind=%s", kind)
+        return False
+    return updated is not None
 
 
-async def _retry_pending_assets(bot: DiscordBot, guild: discord.Guild, session: Any) -> int:
-    """控えておいた作成物の ID 記録をやり直し、まだ残った件数を返す。"""
+async def _retry_pending_assets(bot: DiscordBot, guild: discord.Guild, session: Any) -> list[dict[str, Any]]:
+    """控えておいた作成物の ID 記録をやり直し、**まだ残った作成物**を返す。"""
     pending = _pending_assets(session.draft)
     if not pending:
-        return 0
+        return []
     remaining: list[dict[str, Any]] = []
     for entry in pending:
         try:
@@ -1904,11 +1895,13 @@ async def _retry_pending_assets(bot: DiscordBot, guild: discord.Guild, session: 
         await setup_sessions.update(bot.db, session.message_id, draft={PENDING_ASSET_KEY: remaining})
     except Exception:
         logger.exception("記録待ちの作成物を更新できませんでした guild=%s", guild.id)
-    return len(remaining)
+        # 更新できなかった場合は、次回に備えて控えを残したままにする。
+        return remaining or pending
+    return remaining
 
 
-async def _verify_message_present(guild: discord.Guild, channel_id: int, message_id: int) -> bool | None:
-    """認証パネルの投稿が実在するか（`True` / `False`＝削除済み / `None`＝確認できず）。
+async def _message_present(guild: discord.Guild, channel_id: int, message_id: int) -> bool | None:
+    """投稿（認証パネル・チケットパネルなど）が実在するか（`True` / `False`＝削除済み / `None`＝確認できず）。
 
     保存済みの ID があるだけでは、「投稿を削除しても完了に見える」ため、読み取りで確かめる。
     確認できなかった（通信エラーなど）場合は `None` にして、削除と区別する（状態を変えない）。
@@ -1922,9 +1915,24 @@ async def _verify_message_present(guild: discord.Guild, channel_id: int, message
     except discord.NotFound:
         return False
     except Exception:
-        logger.warning("認証パネルの投稿を確認できませんでした guild=%s", guild.id, exc_info=True)
+        logger.warning("投稿を確認できませんでした guild=%s channel=%s", guild.id, channel_id, exc_info=True)
         return None
     return True
+
+
+async def _panels_present(guild: discord.Guild, panels: Iterable[Any]) -> bool | None:
+    """チケットパネルのうち、少なくとも 1 件の投稿が実在するか。
+
+    `True`＝どれかが残っている / `False`＝すべて削除済み / `None`＝確認できず（削除と区別する）。
+    """
+    unknown = False
+    for panel in panels:
+        result = await _message_present(guild, panel.channel_id, panel.message_id)
+        if result is True:
+            return True
+        if result is None:
+            unknown = True
+    return None if unknown else False
 
 
 async def _catalog_snapshot(bot: DiscordBot, guild: discord.Guild) -> dict[str, Any]:
@@ -1993,9 +2001,7 @@ async def _catalog_snapshot(bot: DiscordBot, guild: discord.Guild) -> dict[str, 
             and verify_config.message_id is not None
         ):
             # 投稿済みでも、パネル（メッセージ）が削除されていればメンバーは押せない。
-            posted_present = await _verify_message_present(
-                guild, verify_config.posted_channel_id, verify_config.message_id
-            )
+            posted_present = await _message_present(guild, verify_config.posted_channel_id, verify_config.message_id)
         else:
             posted_present = None
         features["verify"] = {
@@ -2096,8 +2102,9 @@ async def _catalog_snapshot(bot: DiscordBot, guild: discord.Guild) -> dict[str, 
     else:
         features["tickets"] = {
             "panels": len(panels),
-            # 投稿先が分かれば、メンバーが押せるパネルが残っているかまでチェックリストで確かめる。
+            # 投稿先と投稿そのものが残っているか（メンバーが押せるか）までチェックリストで確かめる。
             "panel_channel_ids": list(dict.fromkeys(panel.channel_id for panel in panels)),
+            "panel_present": (await _panels_present(guild, panels)) if panels else None,
         }
 
     announcements = await _safe_call(
@@ -2179,25 +2186,28 @@ def _feature_line(item: setup_catalog.FeatureItem) -> str:
     """チェックリストの 1 行（Embed のフィールドに収まる長さにまとめる）。
 
     左から順に切ると、長いロール名を含む詳細が上限を使い切って「できなかった理由」と
-    「始め方」が消える。それら（人の手が要る情報）の長さを先に確保し、残りに詳細を収める。
+    「始め方」が消える。人の手が要る情報（始め方 → 理由）の枠を先に確保し、残りに詳細を収める。
+    保留理由は最大 300 文字になり得るため、理由の枠も確保したうえで切り詰める。
     """
     head = f"{item.status_label} **{item.label}**（{item.requirement_label}）"
-    tail_parts: list[str] = []
-    if item.reason:
-        tail_parts.append(f"↳ {item.reason}")
-    if item.status is not setup_catalog.FeatureStatus.COMPLETE:
-        tail_parts.append(f"始め方: {item.spec.setup_hint}")
-    tail = "\n".join(tail_parts)
-    # 見出しと理由・始め方が上限を超える場合は、詳細を落としても後ろは残す。
-    if tail and len(head) + 1 + len(tail) > FEATURE_LINE_LIMIT:
-        tail = _clip_text(tail, max(0, FEATURE_LINE_LIMIT - len(head) - 1))
-    tail_len = (1 + len(tail)) if tail else 0
-    detail_budget = FEATURE_LINE_LIMIT - len(head) - tail_len - 1
+    hint = f"始め方: {item.spec.setup_hint}" if item.status is not setup_catalog.FeatureStatus.COMPLETE else ""
+    reason = f"↳ {item.reason}" if item.reason else ""
+    # 見出しだけで上限に達する場合は、後ろを載せる余白が無い（見出しは機能名なので優先する）。
+    if hint and len(head) + 1 + len(hint) > FEATURE_LINE_LIMIT:
+        hint = _clip_text(hint, max(0, FEATURE_LINE_LIMIT - len(head) - 1))
+    reason_budget = FEATURE_LINE_LIMIT - len(head) - (1 + len(hint) if hint else 0) - 1
+    if reason and len(reason) > reason_budget:
+        reason = _clip_text(reason, max(0, reason_budget))
+    detail_budget = (
+        FEATURE_LINE_LIMIT - len(head) - (1 + len(hint) if hint else 0) - (1 + len(reason) if reason else 0) - 1
+    )
     parts = [head]
     if item.detail and detail_budget > 0:
         parts.append(_clip_text(item.detail, detail_budget))
-    if tail:
-        parts.append(tail)
+    if reason:
+        parts.append(reason)
+    if hint:
+        parts.append(hint)
     return "\n".join(parts)
 
 
@@ -2566,7 +2576,10 @@ class DashboardView(discord.ui.View):
         """
         if not await ensure_setup_operator(interaction):
             return
-        await interaction.response.defer(ephemeral=True)
+        # `thinking=True` を付けて**新しい非公開の応答**を作る。付けないと discord.py は既存メッセージの
+        # 更新として扱い、共有ダッシュボードの Embed を診断結果（ロール名・非公開チャンネル名）で
+        # 置き換えてしまう（`ephemeral` が効かない）。
+        await interaction.response.defer(ephemeral=True, thinking=True)
         try:
             checklist = await _build_checklist(self.bot, interaction.guild)
         except Exception:

@@ -563,7 +563,7 @@ def test_verify_panel_whose_message_is_gone_is_a_manual_action():
 
 
 def test_verify_panel_presence_is_unknown_when_it_cannot_be_checked():
-    """確認できなかった（`None`）場合は削除と決めつけない。"""
+    """確認できなかった（`None`）場合は削除と決めつけず、確認できなかったことを伝える。"""
     snapshot = _snapshot(
         features={
             "verify": {
@@ -577,7 +577,9 @@ def test_verify_panel_presence_is_unknown_when_it_cannot_be_checked():
         },
         roles=[{"id": 8, "name": "認証済み", "position": 2, "managed": False, "permissions": 0, "is_default": False}],
     )
-    assert _status(snapshot, "verify").status is setup_catalog.FeatureStatus.COMPLETE
+    item = _status(snapshot, "verify")
+    assert item.status is setup_catalog.FeatureStatus.COMPLETE
+    assert "確認できませんでした" in item.reason
 
 
 def test_ticket_panels_in_a_deleted_channel_are_a_manual_action():
@@ -702,3 +704,72 @@ def test_unreadable_blocked_reasons_are_reported():
 def test_non_decimal_string_ids_are_not_read_as_numbers():
     assert setup_catalog._int("1_2") is None
     assert setup_catalog._int("12") == 12
+
+
+def test_ticket_panel_whose_message_is_gone_is_a_manual_action():
+    snapshot = _snapshot(
+        features={"tickets": {"panels": 1, "panel_channel_ids": [LOG_CHANNEL], "panel_present": False}}
+    )
+    item = _status(snapshot, "tickets")
+    assert item.status is setup_catalog.FeatureStatus.MANUAL
+    assert "投稿が見つかりません" in item.reason
+
+
+def test_ticket_panel_presence_unknown_keeps_complete_with_a_reason():
+    snapshot = _snapshot(features={"tickets": {"panels": 1, "panel_channel_ids": [LOG_CHANNEL], "panel_present": None}})
+    item = _status(snapshot, "tickets")
+    assert item.status is setup_catalog.FeatureStatus.COMPLETE
+    assert "確認できませんでした" in item.reason
+
+
+def test_starboard_nsfw_source_is_not_usable():
+    snapshot = _snapshot(
+        features={
+            "starboard": {
+                "configured": True,
+                "enabled": True,
+                "board_channel_id": 13,
+                "allowed_channels": 1,
+                "allowed_channel_ids": [11],
+            }
+        },
+        channels=[
+            {"id": LOG_CHANNEL, "name": "mod-log", "type": "text", "private": True, "bot_can_send": True},
+            {"id": 11, "name": "nsfw", "type": "text", "private": False, "nsfw": True, "bot_can_send": True},
+            {"id": 13, "name": "starboard", "type": "text", "private": False, "bot_can_send": True},
+        ],
+    )
+    item = _status(snapshot, "starboard")
+    assert item.status is setup_catalog.FeatureStatus.MANUAL
+    assert "転載元" in item.reason
+
+
+def test_starboard_source_does_not_need_send_permission():
+    """転載元は読めればよい（投稿は転載先へ行う）。送信不可で「要手動対応」にしない。"""
+    snapshot = _snapshot(
+        features={
+            "starboard": {
+                "configured": True,
+                "enabled": True,
+                "board_channel_id": 13,
+                "allowed_channels": 1,
+                "allowed_channel_ids": [11],
+            }
+        },
+        channels=[
+            {"id": LOG_CHANNEL, "name": "mod-log", "type": "text", "private": True, "bot_can_send": True},
+            {"id": 11, "name": "general", "type": "text", "private": False, "bot_can_send": False},
+            {"id": 13, "name": "starboard", "type": "text", "private": False, "bot_can_send": True},
+        ],
+    )
+    assert _status(snapshot, "starboard").status is setup_catalog.FeatureStatus.COMPLETE
+
+
+def test_welcome_channel_without_send_permission_is_a_manual_action():
+    snapshot = _snapshot(
+        features={"welcome": {"configured": True, "enabled": True, "channel_id": 11, "auto_role_ids": []}},
+        channels=[{"id": 11, "name": "welcome", "type": "text", "private": False, "bot_can_send": False}],
+    )
+    item = _status(snapshot, "welcome")
+    assert item.status is setup_catalog.FeatureStatus.MANUAL
+    assert "Bot が通知先に投稿できません" in item.reason

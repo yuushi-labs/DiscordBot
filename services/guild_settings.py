@@ -679,7 +679,13 @@ async def update_settings(
                 actor_id=audit.get("actor_id"),
                 dev=bool(audit.get("dev")),
             )
-    return await get_settings(db, guild_id)
+        # 確定した設定は**トランザクション内で読んで**返す（commit 後の読み直しだけが失敗しても、
+        # 保存済みの値を「保存していません」と報告しない）。commit 前の失敗は未保存のまま。
+        cursor = await conn.execute("SELECT * FROM guild_settings WHERE guild_id = ?", (guild_id,))
+        row = await cursor.fetchone()
+        await cursor.close()
+        committed = _row_to_settings(row) if row is not None else GuildSettings(guild_id=guild_id)
+    return committed
 
 
 async def delete_settings(db: Database, guild_id: int) -> None:

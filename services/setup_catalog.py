@@ -26,6 +26,7 @@ from enum import StrEnum
 from typing import Any
 
 from services import setup_preflight
+from services import starboard as starboard_service
 
 REQUIRED = "required"
 OPTIONAL = "optional"
@@ -469,6 +470,32 @@ def _missing_channel(snapshot: Mapping[str, Any], channel_id: int | None) -> boo
     return channel_id is not None and channel_id not in channels
 
 
+def _channel_cannot_send(snapshot: Mapping[str, Any], channel_id: int | None) -> bool:
+    """そのチャンネルが実在し、Bot が投稿できないと分かっているか。"""
+    row = _channel_row(snapshot, channel_id)
+    return row is not None and row.get("bot_can_send") is False
+
+
+def _starboard_source_usable(snapshot: Mapping[str, Any], channel_id: int) -> bool:
+    """転載元として使えるか（実行側と同じ基準で判定する）。
+
+    `starboard_service.channel_problem()` は公開・NSFW・閲覧制限を見る（送信権限は見ない）。
+    スナップショットに情報が無い場合は安全側（使えない）に倒す。
+    """
+    channel = _channel_row(snapshot, channel_id)
+    if channel is None:
+        return False
+    return (
+        starboard_service.channel_problem(
+            is_text=str(channel.get("type") or "") in {"text", "news"},
+            nsfw=bool(channel.get("nsfw")),
+            everyone_can_view=channel.get("private") is False,
+            restricted=bool(channel.get("restricted")),
+        )
+        is None
+    )
+
+
 def _channel_usable(snapshot: Mapping[str, Any], channel_id: int | None, *, public: bool = False) -> bool:
     """その ID のチャンネルが実在し、Bot が投稿できる見通しがあるか。
 
@@ -665,6 +692,11 @@ def _eval_welcome(snapshot: Mapping[str, Any]) -> FeatureState:
             problems.append(
                 "通知先のチャンネルが見つかりません（削除された可能性があります）。ダッシュボードの「ウェルカム設定」で選び直してください。"
             )
+        elif _channel_cannot_send(snapshot, channel):
+            # チャンネルは実在しても、Bot の送信権限が無ければメッセージは送られない。
+            problems.append(
+                "Bot が通知先に投稿できません（閲覧・送信・埋め込みリンクの権限を確認するか、別のチャンネルを選んでください）。"
+            )
         missing_roles = _missing_roles(snapshot, auto_roles)
         if missing_roles:
             problems.append(
@@ -715,6 +747,14 @@ def _eval_verify(snapshot: Mapping[str, Any]) -> FeatureState:
                 detail,
                 "認証パネルの投稿が見つかりません（削除された可能性があります）。`/verify publish` で投稿し直してください。",
             )
+        if "posted_present" in config and config.get("posted_present") is None:
+            # 確認できなかったことと、確認できて存在することを混同しない（削除とは決めつけない）。
+            return FeatureState(
+                FeatureStatus.COMPLETE,
+                detail,
+                "認証パネルの投稿を確認できませんでした（一時的なエラーの可能性があります）。"
+                "「📋 チェックリストを読み直す」で再確認してください。",
+            )
         return FeatureState(FeatureStatus.COMPLETE, detail)
     if config.get("configured"):
         return FeatureState(FeatureStatus.OFF, "設定は保存されていますが OFF です（パネルは反応しません）。")
@@ -755,6 +795,21 @@ def _eval_tickets(snapshot: Mapping[str, Any]) -> FeatureState:
                 detail,
                 "パネルを設置したチャンネルが見つかりません（削除された可能性があります）。"
                 "`/ticket panel` で設置し直してください。",
+            )
+        if config.get("panel_present") is False:
+            # チャンネルが残っていても、パネルの投稿（押せるボタン）が消えていれば開けない。
+            return FeatureState(
+                FeatureStatus.MANUAL,
+                detail,
+                "パネルの投稿が見つかりません（削除された可能性があります）。`/ticket panel` で設置し直してください。",
+            )
+        if "panel_present" in config and config.get("panel_present") is None:
+            # 確認できなかったことと、確認できて存在することを混同しない（削除とは決めつけない）。
+            return FeatureState(
+                FeatureStatus.COMPLETE,
+                detail,
+                "パネルの投稿を確認できませんでした（一時的なエラーの可能性があります）。"
+                "「📋 チェックリストを読み直す」で再確認してください。",
             )
         return FeatureState(FeatureStatus.COMPLETE, detail)
     return FeatureState(
@@ -860,10 +915,12 @@ def _eval_starboard(snapshot: Mapping[str, Any]) -> FeatureState:
                 "転載元が 1 つも許可されていないため、リアクションを集めても転載されません。"
                 "`/starboard allow` で対象チャンネルを許可してください。",
             )
-        # 許可行が残っていても、転載元が削除・非公開になっていれば転載できない。
+        # 許可行が残っていても、転載元が削除・非公開・NSFW・制限付きなら転載できない。
+        # 判定は実行側（`cogs/starboard.py`）と同じ `starboard_service.channel_problem()` を使い、
+        # 転載元には送信権限を要求しない（投稿先は転載先で別に確認する）。
         channel_ids = _int_list(config.get("allowed_channel_ids"))
         if channel_ids:
-            usable = [channel_id for channel_id in channel_ids if _channel_usable(snapshot, channel_id, public=True)]
+            usable = [channel_id for channel_id in channel_ids if _starboard_source_usable(snapshot, channel_id)]
             if not usable:
                 return FeatureState(
                     FeatureStatus.MANUAL,

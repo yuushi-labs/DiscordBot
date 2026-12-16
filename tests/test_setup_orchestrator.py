@@ -640,3 +640,137 @@ def test_stale_failure_reason_is_dropped_when_the_value_is_already_saved():
 
     # AI は別の管理者が ON にできている（理由は古い）。ログ CH はまだ入っていない。
     assert remaining == {"log_channel_id": "公開チャンネルは使えません。"}
+
+
+# --------------------------------------------------------------------------- #
+# 2 回目のレビュー（CodeRabbit / Kilo）の回帰
+# --------------------------------------------------------------------------- #
+async def test_settings_update_returns_committed_values_without_a_later_read(db: Database, monkeypatch):
+    """commit 後の読み直しに頼らず、トランザクション内で確定した値を返す。"""
+    real_get_settings = guild_settings.get_settings
+    calls = {"count": 0}
+
+    async def flaky_get_settings(*args, **kwargs):
+        calls["count"] += 1
+        if calls["count"] > 1:
+            raise RuntimeError("db down")
+        return await real_get_settings(*args, **kwargs)
+
+    monkeypatch.setattr(guild_settings, "get_settings", flaky_get_settings)
+
+    updated = await guild_settings.update_settings(db, GUILD, preset="strict")
+
+    assert updated.preset == "strict"
+    # 保存の判断に使う 1 回だけ読み、commit 後に読み直していない。
+    assert calls["count"] == 1
+
+
+async def test_retry_pending_assets_returns_the_remaining_entries(bot, db: Database):
+    from services import setup_sessions
+
+    await setup_sessions.create(db, message_id=42, guild_id=GUILD, step="dashboard", draft={})
+    session = await setup_sessions.get(db, 42)
+    await setup_cog._remember_pending_asset(
+        bot, session, kind=setup_state.KIND_LOG_CHANNEL, asset_id=123, name="mod-log", created_by=7
+    )
+    session = await setup_sessions.get(db, 42)
+
+    remaining = await setup_cog._retry_pending_assets(bot, _guild(), session)
+
+    # 記録に成功した分は残らない（セッションの控えも空になる）。
+    assert remaining == []
+    assert (await setup_sessions.get(db, 42)).draft[setup_cog.PENDING_ASSET_KEY] == []
+    assert [asset.asset_id for asset in await setup_state.list_assets(db, GUILD)] == [123]
+
+
+async def test_pending_asset_is_kept_when_the_record_still_fails(bot, db: Database, monkeypatch):
+    """設定は保存できても、作成物の記録待ちが残っていればセッションを消さない。"""
+    from services import setup_sessions
+
+    async def boom(*args, **kwargs):
+        raise RuntimeError("db down")
+
+    monkeypatch.setattr(setup_state, "record_asset", boom)
+
+    guild = _guild()
+    guild.name = "テスト"
+    guild.member_count = 3
+    interaction = SimpleNamespace(
+        guild=guild,
+        user=_member(),
+        response=SimpleNamespace(defer=AsyncMock()),
+        followup=SimpleNamespace(send=AsyncMock()),
+        edit_original_response=AsyncMock(),
+    )
+    await setup_sessions.create(
+        db,
+        message_id=42,
+        guild_id=GUILD,
+        step="dashboard",
+        draft={"_pending_assets": [{"kind": setup_state.KIND_LOG_CHANNEL, "asset_id": 123, "name": "mod-log"}]},
+    )
+
+    await setup_cog._finish_setup(interaction, bot, await setup_sessions.get(db, 42))
+
+    kept = await setup_sessions.get(db, 42)
+    assert kept is not None
+    # 記録できなかった作成物は控えたまま（次の保存でやり直す）。
+    assert kept.draft[setup_cog.PENDING_ASSET_KEY] == [
+        {"kind": setup_state.KIND_LOG_CHANNEL, "asset_id": 123, "name": "mod-log"}
+    ]
+    embed = interaction.followup.send.await_args.kwargs["embed"]
+    body = "\n".join(field.value for field in embed.fields) if embed.fields else (embed.description or "")
+    assert "記録が 1 件残っています" in body
+
+
+async def test_open_checklist_opens_a_private_message(bot, monkeypatch):
+    """共有ダッシュボードを診断結果で置き換えない（新しい非公開の応答として開く）。"""
+    assert bot is not None
+    guild = _guild()
+    guild.name = "テスト"
+    guild.member_count = 3
+    interaction = SimpleNamespace(
+        guild=guild,
+        user=_member(),
+        response=SimpleNamespace(defer=AsyncMock()),
+        edit_original_response=AsyncMock(),
+    )
+    monkeypatch.setattr(setup_cog, "ensure_setup_operator", AsyncMock(return_value=True))
+    monkeypatch.setattr(setup_cog, "_build_checklist", AsyncMock(return_value=_checklist()))
+    view = setup_cog.DashboardView(bot)
+    button = next(child for child in view.children if getattr(child, "custom_id", "") == "setup:dashboard:checklist")
+
+    await button.callback(interaction)
+
+    interaction.response.defer.assert_awaited_once_with(ephemeral=True, thinking=True)
+    interaction.edit_original_response.assert_awaited_once()
+
+
+def test_result_embed_does_not_promise_a_checklist_entry_when_reasons_could_not_be_saved():
+    embed = setup_cog.partial_result_embed(
+        ["preset"], {"log_channel_id": "公開のため使えません。"}, reasons_saved=False
+    )
+    body = "\n".join(field.value for field in embed.fields) if embed.fields else (embed.description or "")
+    assert "チェックリストに「要手動対応」として残ります" not in body
+    assert "理由を記録できませんでした" in body
+
+
+def test_result_embed_mentions_remaining_asset_records():
+    embed = setup_cog.partial_result_embed(
+        ["preset"], {}, pending_assets=[{"kind": setup_state.KIND_LOG_CHANNEL, "asset_id": 1}]
+    )
+    body = "\n".join(field.value for field in embed.fields) if embed.fields else (embed.description or "")
+    assert "記録が 1 件残っています" in body
+
+
+def test_feature_line_keeps_the_hint_even_with_a_300_character_reason():
+    spec = setup_catalog.CATALOG[0]
+    item = setup_catalog.FeatureItem(
+        spec=spec,
+        status=setup_catalog.FeatureStatus.MANUAL,
+        detail="・".join(["長いロール名" * 8] * 5),
+        reason="あ" * 300,
+    )
+    line = setup_cog._feature_line(item)
+    assert len(line) <= setup_cog.FEATURE_LINE_LIMIT
+    assert "始め方:" in line
