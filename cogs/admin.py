@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import functools
 import logging
-from datetime import datetime, timedelta
-from typing import TYPE_CHECKING
+from collections.abc import Awaitable
+from datetime import UTC, datetime, timedelta
+from typing import TYPE_CHECKING, TypeVar
 
+import aiohttp
 import discord
 from discord import app_commands
 from discord.ext import commands
@@ -23,12 +26,14 @@ from cogs.ui import (
     member_has_permission,
     member_outranks,
     moderator_only,
+    personal_reply,
     private_log_channel_problem,
     store_reason,
     success_embed,
     warning_embed,
 )
-from services import ai_moderation, moderation, tuning, view_state
+from services import ai_moderation, guild_settings, moderation, tuning, view_state, warn_escalation
+from services import logging as audit_service
 from services.guild_settings import get_settings, update_settings
 from services.view_state import ViewState
 
@@ -36,6 +41,11 @@ if TYPE_CHECKING:
     from main import DiscordBot
 
 logger = logging.getLogger(__name__)
+
+_T = TypeVar("_T")
+
+# 終了処理で、処置後の必須の記録（発動の確定・処罰ログ）の完了を待つ上限（秒）。
+FINALIZE_DRAIN_TIMEOUT = 5.0
 
 COLOR_DELETE = discord.Color.dark_red()
 
@@ -173,6 +183,120 @@ async def _record_punishment(
     except Exception:
         logger.exception("処罰履歴の記録に失敗しました guild=%s action=%s", guild_id, action)
         return False
+
+
+async def _complete_mandatory(task: asyncio.Task[_T]) -> _T:
+    """必須の記録のタスクを、中断されても**完了させてから**キャンセルを伝える。
+
+    処置をしたあとの必須の記録（発動 `applied` の確定・処罰ログ）は、`await` の途中で
+    `asyncio.CancelledError` が届いても失ってはいけない。`asyncio.shield()` だけだと、
+    呼び出し元の `await` はその場で `CancelledError` になり、内側のタスクは走り続けるものの
+    呼び出し側は完了を知らない（補完処理で同じタスクを待ち直す必要がある）。ここでは内側の
+    タスクが終わるのを待ってから `CancelledError` を伝えるので、呼び出し側は「必須の記録が
+    済んだか」を気にせず補完処理を書ける（済んでいれば `finish()` は `claimed` の行を
+    更新しないので二重にもならない）。
+
+    キャンセルが**繰り返し**届いても、内側のタスクが終わるまでは待機を続ける（2 回目以降で
+    待機を打ち切ると、内側が未完了のまま呼び出し元だけが終わってしまう）。内側のタスク
+    そのものがキャンセルされたら（送信の途中で打ち切られた等）、完了としては扱わずに待機を
+    終える。内側がキャンセル以外の例外で終わっていた場合は、握りつぶさずログに残す。
+    """
+    cancelled = False
+    while True:
+        try:
+            result = await asyncio.shield(task)
+        except asyncio.CancelledError:
+            if task.done():
+                # 内側のタスクそのものが中断された。これ以上待っても完了しない。
+                if not task.cancelled() and task.exception() is not None:
+                    logger.error("必須の記録の処理が例外で終わりました", exc_info=task.exception())
+                raise
+            # 内側はまだ走っている。キャンセルを記録して、完了するまで待機を続ける。
+            cancelled = True
+            continue
+        if cancelled:
+            # 必須の記録は済んだ。中断はここで伝える（呼び出し側は同じタスクの完了を待てばよい）。
+            raise asyncio.CancelledError
+        return result
+
+
+async def _settle_quietly(awaitable: Awaitable[object], *, action: str) -> None:
+    """中断の最中に行う補完処理を実行する（キャンセルは飲み込み、ほかの例外はログに残す）。
+
+    補完処理は「応答を返さない経路」で走るので、ここでの失敗は応答で伝えられない。それでも
+    握りつぶさずログに残す（`KeyboardInterrupt` / `SystemExit` は飲み込まない: 補完のために
+    プロセスの停止要求を妨げない）。中断中の `asyncio.CancelledError` は呼び出し側が伝える。
+    """
+    with contextlib.suppress(asyncio.CancelledError):
+        try:
+            await awaitable
+        except Exception:
+            logger.exception("%sに失敗しました", action)
+
+
+# 警告の累積オート処置（`/warnrule`）で使う、処置ごとの Bot 権限。
+ESCALATION_PERMISSIONS: dict[str, tuple[str, str]] = {
+    action: (permission, warn_escalation.ACTION_PERMISSION_LABELS[action])
+    for action, permission in warn_escalation.ACTION_PERMISSIONS.items()
+}
+
+
+def escalation_target_problem(
+    guild: discord.Guild,
+    member: discord.Member,
+    settings: guild_settings.GuildSettings,
+) -> str | None:
+    """自動処置をしてはいけない相手か（できれば理由を返す。fail-closed）。
+
+    サーバー所有者・Bot 自身・Bot アカウント・Bot 以上/同位のロール・
+    管理者/Mod ロール・除外ロール・管理者権限を持つ人は対象にしない。
+    判断に迷う場合（Bot のメンバー情報が無い等）も処置しない。
+    """
+    me = guild.me
+    if member.id == guild.owner_id:
+        return "サーバー所有者は自動処置の対象外です。"
+    if me is None:
+        return "Bot のメンバー情報を取得できないため、自動処置を行いません。"
+    if member.id == me.id:
+        return "Bot 自身は自動処置の対象外です。"
+    if member.bot:
+        return "Bot アカウントは自動処置の対象外です。"
+    if member.top_role >= me.top_role:
+        return "対象のロールが Bot 以上に高いため、自動処置を行いません。"
+    if member.guild_permissions.administrator:
+        return "管理者権限を持つメンバーは自動処置の対象外です。"
+    if member.guild_permissions.manage_guild:
+        return "「サーバー管理」権限を持つメンバーは自動処置の対象外です。"
+    role_ids = {role.id for role in member.roles}
+    if role_ids & settings.admin_role_set:
+        return "管理者/Mod ロールを持つメンバーは自動処置の対象外です。"
+    if role_ids & settings.exempt_role_set:
+        return "除外ロールを持つメンバーは自動処置の対象外です。"
+    return None
+
+
+def warn_rule_permission_problem(member: discord.abc.User | discord.Member, action: str) -> str | None:
+    """ルールの変更に、その処置と同じ Discord 権限を求める（できなければ理由）。
+
+    自動処置は Bot の権限で動くため、その処置を自分では実行できない人（例: `BAN` の
+    権限が無いのに「サーバー管理」だけを持つ人）が BAN のルールを作れてしまうと、
+    権限の範囲を超えた処置を Bot に指示できてしまう。
+    """
+    permission, label = ESCALATION_PERMISSIONS.get(action, ("", "この処置"))
+    if not permission or member_has_permission(member, permission):
+        return None
+    return f"「{label}」の権限がないため、この処置のルールは変更できません（自動処置は Bot の権限で実行されます）。"
+
+
+def escalation_bot_permission_problem(guild: discord.Guild, action: str) -> str | None:
+    """Bot にその処置を行う権限があるか（できれば理由を返す）。"""
+    permission, label = ESCALATION_PERMISSIONS.get(action, ("", "この処置"))
+    me = guild.me
+    if me is None:
+        return "Bot のメンバー情報を取得できないため、自動処置を行いません。"
+    if not permission or not getattr(me.guild_permissions, permission, False):
+        return f"Bot に「{label}」の権限がないため、自動処置を行いません。"
+    return None
 
 
 class ReasonModal(discord.ui.Modal, title="理由を入力"):
@@ -744,6 +868,10 @@ class Admin(commands.Cog):
     def __init__(self, bot: DiscordBot) -> None:
         self.bot = bot
         self._views: list[discord.ui.View] = []
+        # 処置後の必須の記録（発動の確定 → 処罰ログ）を書いているタスク。終了処理で
+        # 完了を待つために保持する（`/restart` などでプロセスが終わると、`asyncio.run()` が
+        # 残りのタスクをキャンセルし、送信中の処罰ログが欠けるため）。
+        self._finalize_tasks: set[asyncio.Task[str]] = set()
 
     async def cog_load(self) -> None:
         # 再起動前に実行中のまま残った確認を `interrupted` へ移し、二重処置を防ぐ。
@@ -764,6 +892,17 @@ class Admin(commands.Cog):
         for view in self._views:
             view.stop()
         self._views.clear()
+        # 処罰ログ（と発動の確定）を書いている最中なら、DB が閉じる前に片付ける。待ち続けると
+        # 終了が遅れるので上限を設け、超えたら記録を諦めたことをログに残す（`applied` は
+        # 確定済みなので、次の警告で再処置・再送はしない）。
+        pending = {task for task in self._finalize_tasks if not task.done()}
+        if pending:
+            _done, still_pending = await asyncio.wait(pending, timeout=FINALIZE_DRAIN_TIMEOUT)
+            if still_pending:
+                logger.warning(
+                    "処罰ログの送信を待てませんでした（未完了 %s 件）。サーバーを確認してください。",
+                    len(still_pending),
+                )
 
     # -- ログ ---------------------------------------------------------------
     async def _log(self, guild: discord.Guild, embed: discord.Embed) -> None:
@@ -786,6 +925,787 @@ class Admin(commands.Cog):
         self, guild: discord.Guild, action: str, user_id: int, moderator_id: int, reason: str
     ) -> None:
         await _log_punishment(self.bot, guild, action, user_id, moderator_id, reason)
+
+    # -- 警告の累積オート処置 -------------------------------------------
+    async def _apply_warn_escalation(self, guild: discord.Guild, member: discord.Member) -> str | None:
+        """警告の記録後に累積ルールを **1 つだけ** 発動する。
+
+        警告の記録そのものは壊さない（確認・処置のどこで失敗しても `None` を返し、
+        警告は残る）。戻り値は応答 Embed に添える 1 行。
+        """
+        try:
+            settings = await get_settings(self.bot.db, guild.id)
+            escalation = await warn_escalation.plan(self.bot.db, guild.id, member.id)
+        except Exception:
+            logger.exception("警告の累積ルールを確認できませんでした guild=%s", guild.id)
+            return "自動処置のルールを確認できませんでした（警告は記録済みです。時間をおいて、もう一度お試しください）"
+        if escalation is None:
+            return None
+        rule = escalation.rule
+        if settings.dry_run:
+            # 予行演習: 本物の処置はせず、発動の権利も確保しない（ドライランを外したあとの
+            # 次の警告で発動させる）。予定は応答と監査ログに残す。
+            await self._audit_escalation(
+                guild.id,
+                member,
+                escalation=escalation,
+                status="dry_run",
+                reason="ギルドがドライラン中のため、実際の処置は行いません。",
+            )
+            return f"ドライラン中のため自動処置は行いません（予定: {rule.label}）"
+        # ルールを選んでから処置するまでの間に、ルールの OFF・変更・削除やドライランの
+        # 有効化が入り得る。確保（`claim()`）はルールを読み直して一致するときだけ通り、
+        # 処置の直前にもドライランと対象の状態を読み直す（古い判定で処置しない）。
+        try:
+            firing_id = await warn_escalation.claim(
+                self.bot.db, escalation, user_id=member.id, expected_revision=rule.revision
+            )
+        except Exception:
+            logger.exception("警告の自動処置を確保できませんでした guild=%s user=%s", guild.id, member.id)
+            return "自動処置を開始できませんでした（警告は記録済みです。時間をおいて、もう一度お試しください）"
+        if firing_id is None:
+            # 同じ段階はすでに発動済み・やり直しの上限・ルールが変わった（同時の警告で
+            # 先に確保された場合も含む）。
+            return None
+        # ここから先は確保済み。結果を必ず `finish()` で残す（例外・キャンセルでも
+        # `claimed` のまま放置しない）。ドライランへの切替・ルールの OFF/変更だけで中止した
+        # ときは Discord に何も要求していないので、`abandon()` で確保を取り消す（発動の記録も
+        # 試行枠も残さず、次の警告でやり直せる）。
+        status = warn_escalation.STATUS_FAILED
+        reason_text = ""
+        finished = False
+        # Discord の処置 API を呼んだか。呼んだあとの応答喪失・例外・キャンセルは、処置が
+        # 実際に適用されたか分からないので `failed`（自動再試行）ではなく `uncertain` にする。
+        action_started = False
+        # 処置後の必須の記録（発動 `applied` の確定 → 処罰ログ）のタスク。キャンセルされた
+        # ときはこのタスクの完了を待つ（未完了分をここで確実に済ませる）。
+        finalize: asyncio.Task[str] | None = None
+        try:
+            # 確保の直後にもう一度読む（確保の前にドライランが有効化された場合に備える）。
+            settings = await get_settings(self.bot.db, guild.id)
+            reason_text = rule.reason or f"警告の累積（{escalation.warn_count} 回）"
+            if settings.dry_run:
+                # 選んだあとにドライランへ切り替わった。処置はせず、確保を取り消しておく
+                # （次の警告でやり直せる）。
+                finished = True
+                kept = await self._abandon_escalation(
+                    guild,
+                    member,
+                    escalation,
+                    firing_id,
+                    status="dry_run",
+                    reason="確認中にドライランへ切り替わったため、処置を行いませんでした。",
+                )
+                note = "" if kept else "（発動の記録を取り消せませんでした）"
+                return f"ドライランに切り替わったため、自動処置を見送りました（予定: {rule.label}）{note}"
+            # 対象を最新の状態で取り直し、設定・ルール・保護も確かめる（警告の確認から処置までの
+            # 間にロールが付いた・設定が変わった場合に、古い判定で処置しない）。
+            line, target = await self._checked_escalation_target(guild, member, escalation, firing_id, rule)
+            if line is not None:
+                finished = True
+                return line
+            # キック・BAN はサーバーから外れると DM を送れなくなるため、処置の**前**に知らせる。
+            # タイムアウトは（すでに長いタイムアウト中なら処置しないので）成功したあとに知らせる。
+            pre_notice = rule.action in (moderation.ACTION_KICK, moderation.ACTION_BAN)
+            # 予告 DM は best-effort。送れなくても処置は続け、送れなかったことを応答に添える。
+            notice_note = ""
+            if pre_notice:
+                if not await self._notify_escalation_target(
+                    guild, target, rule=rule, escalation=escalation, reason_text=reason_text, upcoming=True
+                ):
+                    notice_note = "（本人への予告 DM を送れませんでした）"
+                # 予告 DM を待つ間に、ドライラン・ルール・対象の保護（除外ロール等）が変わり得る。
+                # 処置 API の直前にもう一度、最新の状態で確かめ直す。
+                line, target = await self._checked_escalation_target(guild, member, escalation, firing_id, rule)
+                if line is not None:
+                    finished = True
+                    return line + notice_note
+            action_started = True
+            action_status, failure = await self._run_escalation_action(
+                guild, target, rule=rule, reason_text=reason_text
+            )
+            if action_status is not None:
+                status = action_status
+                finished = True
+                saved = await self._finish_escalation(
+                    guild,
+                    member,
+                    escalation,
+                    firing_id,
+                    status=status,
+                    reason=failure,
+                    reason_text=reason_text,
+                )
+                note = "" if saved else "（発動の記録を保存できませんでした）"
+                if status == warn_escalation.STATUS_UNCERTAIN:
+                    # 処置に使った理由（ルールの理由、空ならフォールバック）も応答に出す
+                    # （発動記録・監査ログ・ログチャンネルの Embed と同じ理由で照合できるように）。
+                    return (
+                        f"自動処置の結果が不明です: {failure}"
+                        f"（予定: {rule.label}。理由: {reason_text}。"
+                        f"Discord で実際に行われたか確認してください）{note}{notice_note}"
+                    )
+                if status == warn_escalation.STATUS_SKIPPED:
+                    return f"自動処置は見送りました: {failure}（予定: {rule.label}）{note}{notice_note}"
+                return f"自動処置に失敗しました: {failure}（予定: {rule.label}）{note}{notice_note}"
+            status = warn_escalation.STATUS_APPLIED
+            # 処置を履歴に残す（`/history`・BAN の前提確認にも使う）。実行者はいない（自動）。
+            # 履歴の記録に失敗しても処置は取り消せないので、記録できなかったことを応答に残す。
+            recorded = await _record_punishment(
+                self.bot,
+                guild_id=guild.id,
+                user_id=target.id,
+                moderator_id=None,
+                action=rule.action,
+                reason=reason_text,
+                expires_at=moderation.expiry_after(rule.duration_seconds)
+                if rule.action == moderation.ACTION_TIMEOUT
+                else None,
+            )
+            note = "" if recorded else "（処置の履歴に記録できませんでした）"
+            # 発動の結果（`applied`）の確定と必須の処罰ログは、1 つのタスクで**確定 → 処罰ログ**
+            # の順に 1 回だけ行う（`_finalize_applied()`）。この 2 つは「処置をした」ことの必須の
+            # 記録なので、`finished` は両方が済んでから立てる。`await` の途中でキャンセルされても
+            # `_complete_mandatory()` が処理を最後まで走らせてから中断を伝えるので、確定だけ済んで
+            # `claimed` のまま残る・`applied` なのに処罰ログが欠ける、のどちらも起きない
+            # （二重の確定は `finish()` が `claimed` の行だけを更新することで、二重のログは
+            # この処理を 1 回しか呼ばないことで防ぐ）。詳細監査ログは任意の後続処理としてあとに回す。
+            finalize = asyncio.create_task(
+                self._finalize_applied(
+                    guild,
+                    escalation,
+                    firing_id,
+                    target_id=target.id,
+                    action=rule.action,
+                    moderator_id=guild.me.id if guild.me else 0,
+                    reason=reason_text + ("（履歴の記録に失敗）" if not recorded else ""),
+                    reason_text=reason_text,
+                )
+            )
+            # 終了処理で完了を待てるよう保持する（終わったら外す）。
+            self._finalize_tasks.add(finalize)
+            finalize.add_done_callback(self._finalize_tasks.discard)
+            note += await _complete_mandatory(finalize)
+            # ここまでで発動 `applied` と処罰ログは残り終えている。以後のキャンセル（詳細監査ログ・
+            # 処置後 DM）は必須の記録を巻き込まない。
+            finished = True
+            # 詳細監査ログ（と結果不明の通知。`applied` なので通知は出ない）は、必須の処罰ログの
+            # あとに回す（ここでのキャンセルは処罰ログを巻き込まない）。
+            await self._announce_escalation(
+                guild,
+                member,
+                escalation=escalation,
+                status=status,
+                reason=reason_text + ("（履歴の記録に失敗）" if not recorded else ""),
+                reason_text=reason_text,
+            )
+            if not pre_notice:
+                # タイムアウトは処置できたあとに本人へ知らせる（より長いタイムアウト中で処置を
+                # しなかったときに、予告だけが本人に残らないように）。処置と記録と処罰ログが
+                # 済んでから送るので、DM の失敗・キャンセルで記録が消えない。
+                if not await self._notify_escalation_target(
+                    guild, target, rule=rule, escalation=escalation, reason_text=reason_text
+                ):
+                    note += "（本人への DM を送れませんでした）"
+            else:
+                note += notice_note
+            return f"自動処置を実行しました: 警告 {escalation.warn_count} 回 → {rule.action_text}{note}"
+        except asyncio.CancelledError:
+            # 処置の途中で中断された（タスクのキャンセル・シャットダウン）。Discord に処置が
+            # 届いている可能性があるなら「結果不明」として残し、次の警告で二重に処置しない。
+            # 処置を呼ぶ前に止まったなら飛んでいないので「失敗」（やり直し対象）にする。
+            if not finished:
+                finished = True
+                if finalize is not None:
+                    # 必須の記録（確定・処罰ログ）の処理中だった。そのタスクの完了を待つ
+                    # （`_complete_mandatory()` が中断を後回しにしているので二重には走らず、
+                    # キャンセルが繰り返し届いても内側が終わるまで待機を続ける）。
+                    with contextlib.suppress(asyncio.CancelledError):
+                        await _complete_mandatory(finalize)
+                else:
+                    await _settle_quietly(
+                        self._finish_escalation(
+                            guild,
+                            member,
+                            escalation,
+                            firing_id,
+                            status=warn_escalation.STATUS_UNCERTAIN
+                            if action_started
+                            else warn_escalation.STATUS_FAILED,
+                            reason="処置の実行中に処理が中断されました（結果不明）。Discord で確認してください。"
+                            if action_started
+                            else "処置を行う前に処理が中断されました。",
+                            reason_text=reason_text,
+                        ),
+                        action="発動の記録の補完",
+                    )
+            raise
+        except Exception:
+            logger.exception("警告の自動処置の途中で失敗しました guild=%s user=%s", guild.id, member.id)
+            note = ""
+            if not finished:
+                finished = True
+                saved = await self._finish_escalation(
+                    guild,
+                    member,
+                    escalation,
+                    firing_id,
+                    status=warn_escalation.STATUS_UNCERTAIN if action_started else warn_escalation.STATUS_FAILED,
+                    reason="処置の実行中にエラーが発生しました（結果不明）。Discord で確認してください。"
+                    if action_started
+                    else "処置を行う前にエラーが発生しました（処置は行っていません）。",
+                    reason_text=reason_text,
+                )
+                note = "" if saved else "（発動の記録を保存できませんでした）"
+            # 結果が不明なとき（処置 API を呼んだあと）は、処置に使った理由も応答に添える。
+            reason_note = f"理由: {reason_text}。" if action_started and reason_text else ""
+            return (
+                f"自動処置の実行中にエラーが発生しました（{reason_note}結果は `/history` で確認してください）。{note}"
+            )
+        finally:
+            if not finished:
+                # 想定外の経路（キャンセル等）でも `claimed` を残さない。
+                finished = True
+                await _settle_quietly(
+                    self._finish_escalation(
+                        guild,
+                        member,
+                        escalation,
+                        firing_id,
+                        status=warn_escalation.STATUS_UNCERTAIN if action_started else warn_escalation.STATUS_FAILED,
+                        reason=reason_text
+                        if not action_started
+                        else "結果不明（処理が中断されました）。Discord で確認してください。",
+                        reason_text=reason_text,
+                    ),
+                    action="発動の記録の補完",
+                )
+
+    async def _finalize_applied(
+        self,
+        guild: discord.Guild,
+        escalation: warn_escalation.Escalation,
+        firing_id: int,
+        *,
+        target_id: int,
+        action: str,
+        moderator_id: int,
+        reason: str,
+        reason_text: str = "",
+    ) -> str:
+        """処置をしたあとの必須の記録（発動 `applied` の確定 → 処罰ログ）を 1 回だけ済ませる。
+
+        戻り値は応答に添える一言（保存できなかったときだけ中身が入る）。
+        呼び出し側はこのメソッドをタスクに載せ、`_complete_mandatory()` でキャンセルから守る
+        （外部からのキャンセルでは途中で止まらない）。確定は `finish()` が `claimed` の行だけを
+        更新するので何度呼ばれても二重にならず、処罰ログはこの処理を 1 回しか呼ばないことで
+        二重送信を防ぐ（キャンセル時の補完でもここを呼び直さない）。
+        """
+        saved = await self._commit_escalation(
+            escalation,
+            firing_id,
+            status=warn_escalation.STATUS_APPLIED,
+            reason=reason,
+            reason_text=reason_text,
+        )
+        # 処罰ログは「処置をした」ことの必須の記録。任意の後続処理（詳細監査ログ・処置後 DM）
+        # より**先**に、確定の直後に残す。
+        await self._log_punishment(
+            guild,
+            action,
+            target_id,
+            moderator_id,
+            f"警告の累積による自動処置: {reason_text}",
+        )
+        return "" if saved else "（発動の記録も保存できませんでした）"
+
+    async def _commit_escalation(
+        self,
+        escalation: warn_escalation.Escalation,
+        firing_id: int,
+        *,
+        status: str,
+        reason: str,
+        reason_text: str = "",
+    ) -> bool:
+        """確保した発動の結果**だけ**を確定する（何度呼ばれても `claimed` の行だけが変わる）。
+
+        `reason_text` は処置に使った理由（ルールの理由、空ならフォールバック）。
+        発動記録・詳細監査ログ・ログチャンネルの Embed で同じ理由を出すために渡す。
+        戻り値は結果を保存できたか（保存に失敗しても呼び出し側は続ける）。
+
+        状態の確定（`applied` を二重に数えない・やり直さない）は処置の記録の要なので、
+        監査ログや通知のような任意の後続処理（`_announce_escalation()`）とは分けて、
+        キャンセルされ得る `await` を挟まずに先へ済ませられるようにする。
+        """
+        try:
+            # 結果不明は、処置に使った理由と「何が分からないか」を両方残す（照合できるように）。
+            record_reason = (
+                f"{reason_text} / {reason}" if status == warn_escalation.STATUS_UNCERTAIN and reason_text else reason
+            )
+            return await warn_escalation.finish(
+                self.bot.db, firing_id, status=status, reason=record_reason, rule_id=escalation.rule.id
+            )
+        except Exception:
+            logger.exception("警告の自動処置の結果を記録できませんでした firing=%s", firing_id)
+            return False
+
+    async def _announce_escalation(
+        self,
+        guild: discord.Guild,
+        member: discord.Member,
+        *,
+        escalation: warn_escalation.Escalation,
+        status: str,
+        reason: str,
+        reason_text: str = "",
+    ) -> None:
+        """発動の結果を詳細監査ログに書き、結果不明（`uncertain`）ならログチャンネルにも出す。
+
+        どちらも任意の後続処理（失敗しても処置の結果は変えない）。キャンセルされ得る `await`
+        なので、必須の記録（発動の確定・処罰ログ）が済んでから呼ぶ。
+        """
+        await self._audit_escalation(
+            guild.id, member, escalation=escalation, status=status, reason=reason, reason_text=reason_text
+        )
+        if status == warn_escalation.STATUS_UNCERTAIN:
+            await self._notify_uncertain_escalation(
+                guild, member, escalation=escalation, reason=reason, reason_text=reason_text
+            )
+
+    async def _finish_escalation(
+        self,
+        guild: discord.Guild,
+        member: discord.Member,
+        escalation: warn_escalation.Escalation,
+        firing_id: int,
+        *,
+        status: str,
+        reason: str,
+        reason_text: str = "",
+    ) -> bool:
+        """発動の結果を残して監査に書く（結果の確定 → 詳細監査ログ → 結果不明の通知）。
+
+        必須の記録が確定だけの経路（処置を実行した `applied` の経路＝`_apply_warn_escalation()`）は、
+        間に必須の処罰ログを挟むため `_commit_escalation()` と `_announce_escalation()` を直接使う。
+        ここは見送り・失敗・結果不明のように、ほかに必須の記録が無い経路の入口。
+        """
+        saved = await self._commit_escalation(
+            escalation, firing_id, status=status, reason=reason, reason_text=reason_text
+        )
+        await self._announce_escalation(
+            guild, member, escalation=escalation, status=status, reason=reason, reason_text=reason_text
+        )
+        return saved
+
+    async def _abandon_escalation(
+        self,
+        guild: discord.Guild,
+        member: discord.Member,
+        escalation: warn_escalation.Escalation,
+        firing_id: int,
+        *,
+        status: str,
+        reason: str,
+    ) -> bool:
+        """Discord に何も要求せずに中止した確保を取り消す（発動の記録を残さない）。
+
+        ドライランへの切替・ルールの OFF/変更だけで中止したときに使う。記録を残さないので
+        次の警告で同じ段階をやり直せる（試行枠も消費しない）。理由は詳細監査ログに残す。
+        戻り値は「`claimed` を残さずに済んだか」（取消または代わりの記録ができたか）。
+        """
+        removed = False
+        try:
+            removed = await warn_escalation.abandon(self.bot.db, firing_id)
+        except Exception:
+            logger.exception("警告の自動処置の確保を取り消せませんでした firing=%s", firing_id)
+        if not removed:
+            # 取り消せなかった（DB の失敗など）。`claimed` を残さないよう、失敗として記録する。
+            # ここで失敗したら記録できなかったことをログに残す（`claimed` は呼び出し側の応答と
+            # 15 分後の結果不明の確定で扱う）。キャンセルは握りつぶさずそのまま伝える。
+            try:
+                removed = await warn_escalation.finish(
+                    self.bot.db, firing_id, status=warn_escalation.STATUS_FAILED, reason=reason
+                )
+            except Exception:
+                logger.exception("警告の自動処置の確保を失敗として記録できませんでした firing=%s", firing_id)
+        await self._audit_escalation(guild.id, member, escalation=escalation, status=status, reason=reason)
+        return removed
+
+    async def _checked_escalation_target(
+        self,
+        guild: discord.Guild,
+        member: discord.Member,
+        escalation: warn_escalation.Escalation,
+        firing_id: int,
+        rule: warn_escalation.WarnRule,
+    ) -> tuple[str | None, discord.Member | None]:
+        """処置してよい相手かを、最新の設定・ルール・メンバーで確かめる。
+
+        戻り値は `(中止するときの応答の 1 行, 処置するメンバー)`。中止したときは発動の記録を
+        残し（`abandon()` または `skipped` / `failed`）、Discord には何も要求しない。
+        メンバーと保護設定を取り直した**あと**に設定・ルールを確かめるので、呼び出し側が
+        そのまま処置 API を呼んでも、取得・読取の間の変更を見落とさない（予告 DM をする
+        キック・BAN では、DM のあとにもう一度呼ぶ）。
+        """
+        target, missing, retryable = await self._fresh_escalation_target(guild, member.id)
+        if target is None:
+            # 取得を待つ間にドライラン・ルールが変わっていたら、処置していないので失敗として
+            # 試行枠を消費せず、確保を取り消す（次の警告で同じ段階をやり直せる）。
+            stopped, stop_reason, _settings = await self._escalation_stop(guild, rule)
+            if stopped is not None:
+                return (
+                    await self._abandon_escalation_line(
+                        guild, member, escalation, firing_id, rule, stopped=stopped, stop_reason=stop_reason
+                    ),
+                    None,
+                )
+            status = warn_escalation.STATUS_FAILED if retryable else warn_escalation.STATUS_SKIPPED
+            saved = await self._finish_escalation(guild, member, escalation, firing_id, status=status, reason=missing)
+            # 保存できなかったことを応答に残す（`claimed` のまま残るので、運用側が気付ける）。
+            note = "" if saved else "（発動の記録を保存できませんでした）"
+            if retryable:
+                retry_note = await self._retry_note(guild, rule, member.id, saved=saved)
+                return f"自動処置を見送りました: {missing}{retry_note}{note}", None
+            return f"自動処置は見送りました: {missing}（予定: {rule.label}）{note}", None
+        # 対象の保護も、いまの設定（管理者/除外ロールなど）で判定し直す。
+        settings = await get_settings(self.bot.db, guild.id)
+        problem = escalation_target_problem(guild, target, settings)
+        bot_problem = None if problem else escalation_bot_permission_problem(guild, rule.action)
+        if problem or bot_problem:
+            # 対象側の理由は「見送り」（やり直さない）。Bot の権限不足は「失敗」
+            # （次の警告でもう一度だけ試す）。
+            status = warn_escalation.STATUS_FAILED if bot_problem else warn_escalation.STATUS_SKIPPED
+            skip_reason = problem or bot_problem or ""
+            saved = await self._finish_escalation(
+                guild, member, escalation, firing_id, status=status, reason=skip_reason
+            )
+            note = "" if saved else "（発動の記録を保存できませんでした）"
+            if bot_problem:
+                return f"自動処置に失敗しました: {skip_reason}（予定: {rule.label}）{note}", None
+            return f"自動処置は見送りました: {skip_reason}（予定: {rule.label}）{note}", None
+        # 最後に設定とルールを確かめる（メンバー・設定を読んだあとの変更を見落とさない）。
+        if (
+            line := await self._stop_escalation_if_changed(guild, member, target, escalation, firing_id, rule)
+        ) is not None:
+            return line, None
+        return None, target
+
+    async def _abandon_escalation_line(
+        self,
+        guild: discord.Guild,
+        member: discord.Member,
+        escalation: warn_escalation.Escalation,
+        firing_id: int,
+        rule: warn_escalation.WarnRule,
+        *,
+        stopped: str,
+        stop_reason: str,
+    ) -> str:
+        """ドライラン・ルール変更で中止した確保を取り消し、応答の 1 行を作る。"""
+        kept = await self._abandon_escalation(
+            guild,
+            member,
+            escalation,
+            firing_id,
+            status="dry_run" if stopped == "dry_run" else warn_escalation.STATUS_SKIPPED,
+            reason=stop_reason,
+        )
+        # 取消（または代わりの記録）に失敗したら、`claimed` が残ったことを応答にも残す。
+        note = "" if kept else "（発動の記録を取り消せませんでした）"
+        if stopped == "dry_run":
+            return f"ドライランに切り替わったため、自動処置を見送りました（予定: {rule.label}）{note}"
+        return f"ルールが変更されたため、自動処置を見送りました（予定: {rule.label}）{note}"
+
+    async def _retry_note(
+        self, guild: discord.Guild, rule: warn_escalation.WarnRule, user_id: int, *, saved: bool = True
+    ) -> str:
+        """「次の警告でやり直せる」と断定してよいかを確かめ、応答に添える一言を返す。
+
+        試行が `MAX_ATTEMPTS` に達した段階は次の警告では選ばれないので、やり直すと言わない。
+        発動の記録を保存できなかった（`claimed` のまま残った）ときも、その行は再試行の対象外
+        （`failed` 以外は `plan()` が選ばず、15 分後に結果不明として確定する）なのでやり直すと言わない。
+        回数を読めないときも、やり直すとも上限に達したとも断定しない。
+        """
+        if not saved:
+            return "（発動の記録を保存できていないため、次の警告で自動ではやり直しません）"
+        try:
+            attempts = await warn_escalation.attempts_used(self.bot.db, guild.id, rule.id, user_id)
+        except Exception:
+            logger.exception("警告の自動処置の試行回数を確認できませんでした rule=%s", rule.id)
+            return "（処置は行っていません）"
+        if attempts < warn_escalation.MAX_ATTEMPTS:
+            return "（次の警告でやり直します）"
+        return "（試行の上限に達したため、自動ではやり直しません）"
+
+    async def _stop_escalation_if_changed(
+        self,
+        guild: discord.Guild,
+        member: discord.Member,
+        target: discord.Member,
+        escalation: warn_escalation.Escalation,
+        firing_id: int,
+        rule: warn_escalation.WarnRule,
+    ) -> str | None:
+        """処置の直前に設定・ルールが変わっていたら確保を取り消し、応答の 1 行を返す。
+
+        何も変わっていなければ `None`（続行）。中止するときは `abandon()` で確保を取り消す
+        ので、Discord には何も要求しておらず、次の警告で同じ段階をやり直せる。
+        ドライラン・ルールが変わっていなくても、**同じ読み取りで読んだ管理者/除外ロール**を
+        取得済みのメンバーと突き合わせ直し、保護対象になっていれば見送る（fail-closed）。
+        """
+        stopped, stop_reason, settings = await self._escalation_stop(guild, rule)
+        if stopped is None:
+            # ドライラン・ルールは変わっていないが、同じ読み取りで読んだ保護設定では見送る相手に
+            # なっているかもしれない（設定を読んでから処置するまでの間に Web で
+            # 除外/管理者ロールが追加された）。対象側の理由なので「見送り」（やり直さない）。
+            problem = escalation_target_problem(guild, target, settings)
+            if problem is None:
+                return None
+            saved = await self._finish_escalation(
+                guild, member, escalation, firing_id, status=warn_escalation.STATUS_SKIPPED, reason=problem
+            )
+            note = "" if saved else "（発動の記録を保存できませんでした）"
+            return f"自動処置は見送りました: {problem}（予定: {rule.label}）{note}"
+        return await self._abandon_escalation_line(
+            guild, member, escalation, firing_id, rule, stopped=stopped, stop_reason=stop_reason
+        )
+
+    async def _escalation_stop(
+        self, guild: discord.Guild, rule: warn_escalation.WarnRule
+    ) -> tuple[str | None, str, guild_settings.GuildSettings]:
+        """処置 API を呼ぶ直前に、最新の設定とルールを同じ読み取りで確かめる。
+
+        戻り値は `(中止の種類, 理由, 設定のスナップショット)`。種類は `None`（そのまま実行）/
+        `"dry_run"`（ドライランに切り替わった）/ `"rule"`（ルールが OFF・削除・変更された）。
+        設定のスナップショットには管理者/除外ロールも含まれる（取得済みのメンバーと
+        突き合わせ直すため）。
+        """
+        return await warn_escalation.recheck(self.bot.db, guild.id, rule)
+
+    async def _notify_uncertain_escalation(
+        self,
+        guild: discord.Guild,
+        member: discord.Member,
+        *,
+        escalation: warn_escalation.Escalation,
+        reason: str,
+        reason_text: str = "",
+    ) -> None:
+        """結果不明の自動処置をログチャンネルに出す（対象・処置・理由・確認のお願い）。
+
+        自動ではやり直さないので、スタッフが Discord 側の状態を見て確認できるようにする
+        （失敗しても処置結果は変えない）。処置の理由は、処置 API に渡した `reason_text`
+        （ルールの理由、空ならフォールバック）を出す（発動記録・監査ログと同じ理由）。
+        """
+        embed = warning_embed(
+            "⚠️ 自動処置の結果不明（要確認）",
+            f"対象: {member.mention}（{member.id}）\n"
+            f"予定していた処置: {escalation.rule.action_text}\n"
+            f"処置の理由: {display_reason(reason_text) or '—'}\n"
+            f"警告: {escalation.warn_count} 回（{escalation.rule.window_label}）\n"
+            f"状態: {display_reason(reason)}\n\n"
+            "Discord 側で実際に処置されたか（タイムアウト・退出・BAN の有無）を確認してください。"
+            "結果が分からないため、同じ段階は自動ではやり直しません。",
+        )
+        # 対象者と処置の理由（非公開の情報）が入るので、送信先は送る直前に Discord から取り直して
+        # 非公開かを確かめる（キャッシュの古い権限で公開チャンネルへ送らない。確かめられなければ送らない）。
+        try:
+            settings = await get_settings(self.bot.db, guild.id)
+            if settings.log_channel_id is None:
+                return
+            channel, problem = await fetch_private_log_channel(
+                guild,
+                settings.log_channel_id,
+                leak_note="結果不明の通知には、対象者と処置の理由が含まれるため、",
+            )
+            if channel is None:
+                logger.warning("結果不明の通知を中止しました guild=%s: %s", guild.id, problem)
+                return
+            await channel.send(embed=embed)
+        except Exception:
+            logger.exception("結果不明の通知を送れませんでした guild=%s", guild.id)
+
+    async def _fresh_escalation_target(
+        self, guild: discord.Guild, user_id: int
+    ) -> tuple[discord.Member | None, str, bool]:
+        """処置の直前にメンバーを REST で取り直す（キャッシュには頼らない）。
+
+        戻り値は `(メンバー, 見送りの理由, やり直せるか)`。退出していれば恒久的に見送る。
+        REST が一時的な失敗（5xx・ネットワーク断など）を返したら、**キャッシュの Member で
+        処置を続けない**（直前の保護ロール・除外ロールの変更を見落とすため）。処置は行わず、
+        「やり直せる失敗」として次の警告で確かめ直す（fail-closed）。
+        """
+        try:
+            return await guild.fetch_member(user_id), "", False
+        except discord.NotFound:
+            # REST が「いない」と答えたら確定（古いキャッシュに残っていても処置しない）。
+            return None, "対象がサーバーから退出しているため、自動処置を行いません。", False
+        except discord.HTTPException:
+            logger.warning("処置の直前にメンバーを取得できませんでした guild=%s user=%s", guild.id, user_id)
+            return None, "対象のメンバー情報を取得できないため、自動処置を見送りました。", True
+        except Exception:
+            logger.exception("処置の直前にメンバーを取得できませんでした guild=%s user=%s", guild.id, user_id)
+            return None, "対象のメンバー情報を取得できないため、自動処置を見送りました。", True
+
+    async def _run_escalation_action(
+        self,
+        guild: discord.Guild,
+        member: discord.Member,
+        *,
+        rule: warn_escalation.WarnRule,
+        reason_text: str,
+    ) -> tuple[str | None, str]:
+        """実際の処置を 1 つ行う。戻り値は `(結果の状態, 理由)`（`None` なら実行できた）。
+
+        Discord が「適用していない」と確かに言える（`Forbidden`・`NotFound`）ときだけ
+        `failed` / `skipped` にし、それ以外の `HTTPException`（5xx・ネットワーク断など）は
+        処置が成功したあとの応答喪失かもしれないので **`uncertain`（結果不明）** にする
+        （自動でやり直して二重に処置しない）。
+        """
+        try:
+            if rule.action == moderation.ACTION_TIMEOUT:
+                # すでに長いタイムアウトがかかっている場合は、解除を早めない。
+                remaining = getattr(member, "timed_out_until", None)
+                new_until = datetime.now(UTC) + timedelta(seconds=rule.duration_seconds)
+                if isinstance(remaining, datetime) and remaining > new_until:
+                    return warn_escalation.STATUS_FAILED, "すでに、より長いタイムアウトがかかっています。"
+                await member.timeout(timedelta(seconds=rule.duration_seconds), reason=reason_text)
+            elif rule.action == moderation.ACTION_KICK:
+                await member.kick(reason=reason_text)
+            else:
+                await guild.ban(member, reason=reason_text, delete_message_days=0)
+        except discord.Forbidden:
+            return (
+                warn_escalation.STATUS_FAILED,
+                "Bot の権限が足りないため、Discord が処置を受け付けませんでした。",
+            )
+        except discord.NotFound:
+            # REST で確認したあとに退出した。Discord は処置を適用していない（恒久的に見送る）。
+            return warn_escalation.STATUS_SKIPPED, "対象がサーバーから退出しているため、自動処置を行いません。"
+        except (discord.HTTPException, TimeoutError, OSError, aiohttp.ClientError):
+            logger.exception("警告の自動処置の結果が不明です guild=%s user=%s", guild.id, member.id)
+            return (
+                warn_escalation.STATUS_UNCERTAIN,
+                "Discord への処置の応答を確認できませんでした（実行された可能性があります）。"
+                "Discord で実際に処置されたか確認してください（自動ではやり直しません）。",
+            )
+        return None, ""
+
+    async def _notify_escalation_target(
+        self,
+        guild: discord.Guild,
+        member: discord.Member,
+        *,
+        rule: warn_escalation.WarnRule,
+        escalation: warn_escalation.Escalation,
+        reason_text: str,
+        upcoming: bool = False,
+    ) -> bool:
+        """自動処置の内容を本人へ DM で伝える（best-effort。送れなくても処置はそのまま）。
+
+        キック・BAN はサーバーから外れると DM を送れなくなるため、処置の**前**に
+        `upcoming=True` で送る（処置に失敗した場合は監査ログと応答に残す）。
+
+        戻り値は送れたかどうか（呼び出し側が応答に「送れなかった」と添える）。DM は処置そのものでは
+        ないので、通信の失敗（`discord.HTTPException` に加えて、`TimeoutError`・`OSError`
+        （`ConnectionError` を含む）・`aiohttp.ClientError`（`ServerDisconnectedError` など））
+        で処置・記録・応答を止めない。中断（`asyncio.CancelledError`）
+        だけは失敗として握りつぶさず、そのまま上位へ渡して現行のキャンセル処理に任せる。
+        """
+        title = f"{rule.action_label}のお知らせ" if upcoming else f"{rule.action_label}を受けました"
+        body = (
+            f"サーバー: {guild.name}\n"
+            f"理由: 警告が {escalation.warn_count} 回に達したための自動処置です\n"
+            f"詳細: {display_reason(reason_text)}"
+        )
+        if upcoming:
+            # 予告のあとに設定が変わると処置されないことがある（未確定であることを伝える）。
+            body += "\n\n※ これは予告です。このあとサーバーの設定が変わると、処置は行われないことがあります。"
+        try:
+            await member.send(embed=warning_embed(title, body))
+        except asyncio.CancelledError:
+            raise
+        except (discord.HTTPException, TimeoutError, OSError, aiohttp.ClientError) as error:
+            # DM を拒否されたり、通信がタイムアウト・切断しても、処置と後続の記録は続ける。
+            logger.warning(
+                "自動処置の DM を送れませんでした guild=%s user=%s upcoming=%s: %s",
+                guild.id,
+                member.id,
+                upcoming,
+                error,
+            )
+            return False
+        return True
+
+    async def _audit_rule_change(
+        self,
+        guild_id: int,
+        actor: discord.abc.User,
+        *,
+        summary: str,
+        changes: list[str],
+    ) -> None:
+        """`/warnrule` の変更を詳細監査ログに残す（失敗しても応答は変えない）。"""
+        try:
+            config = await audit_service.get_config(self.bot.db, guild_id)
+            if not config.enabled:
+                return
+            await audit_service.record_event(
+                self.bot.db,
+                config,
+                audit_service.LogEvent(
+                    event_type="warn_rule_admin_action",
+                    actor_id=getattr(actor, "id", None),
+                    actor_name=str(actor),
+                    detail={"summary": summary, "changes": changes},
+                ),
+            )
+        except Exception:
+            logger.exception("警告ルールの変更を監査ログに記録できませんでした guild=%s", guild_id)
+
+    async def _audit_escalation(
+        self,
+        guild_id: int,
+        member: discord.Member,
+        *,
+        escalation: warn_escalation.Escalation,
+        status: str,
+        reason: str,
+        reason_text: str = "",
+    ) -> None:
+        """詳細監査ログが ON のギルドだけ記録する（記録の失敗で処置結果を変えない）。"""
+        try:
+            config = await audit_service.get_config(self.bot.db, guild_id)
+            if not config.enabled:
+                return
+            notice = f"対象の警告 {escalation.warn_count} 回 / {escalation.rule.window_label}" + (
+                f" / 理由: {reason}" if reason else ""
+            )
+            if reason_text:
+                # 処置に使った理由（ルールの理由、空ならフォールバック）も残す。
+                notice += f" / 処置の理由: {reason_text}"
+            if status == warn_escalation.STATUS_UNCERTAIN:
+                # 結果不明は運用側の確認が必要（自動ではやり直さない）。
+                notice += " / 確認: Discord で実際に処置されたか確認してください（自動ではやり直しません）"
+            await audit_service.record_event(
+                self.bot.db,
+                config,
+                audit_service.LogEvent(
+                    event_type="warn_escalation",
+                    actor_id=None,
+                    actor_name="警告の自動処置",
+                    target_id=member.id,
+                    target_name=str(member),
+                    detail={
+                        "summary": f"警告の自動処置（{warn_escalation.STATUS_LABELS.get(status, status)}）: "
+                        f"{escalation.rule.label}",
+                        "notice": notice,
+                    },
+                ),
+            )
+        except Exception:
+            logger.exception("警告の自動処置を監査ログに記録できませんでした guild=%s", guild_id)
 
     # -- AI モデレーション ---------------------------------------------------
     @commands.hybrid_command(
@@ -906,15 +1826,31 @@ class Admin(commands.Cog):
                     f"サーバー: {ctx.guild.name}\n理由: {display_reason(reason_text)}",
                 )
             )
-        except discord.HTTPException:
+        except asyncio.CancelledError:
+            # 中断は通知失敗と区別する（そのまま上位へ渡す。警告の記録は済んでいる）。
+            raise
+        except (discord.HTTPException, TimeoutError, OSError, aiohttp.ClientError) as error:
+            # 本人への DM は best-effort。通信のタイムアウト・切断（`OSError` は `ConnectionError`
+            # を含む）でも、しきい値に達したときの自動処置・応答・監査ログを止めない。
+            # 送れなかったことは応答の「本人への DM」行に出す。
+            logger.warning("警告の DM を送れませんでした guild=%s user=%s: %s", ctx.guild.id, member.id, error)
             notified = False
-        await ctx.send(
-            embed=warning_embed(
-                "警告を記録しました",
-                f"対象: {member.mention}\n理由: {display_reason(reason_text)}\n"
-                f"本人への DM: {'送信済み' if notified else '送信できませんでした'}",
-            )
-        )
+        # 累積ルールに達していれば、この警告のあと 1 つだけ自動処置する。
+        # 処置の失敗・見送りはこの 1 行にまとめ、警告の記録（すでに確定）は変えない。
+        # 想定外の例外でも警告の応答を壊さない（中の処理もそれぞれ失敗を握りつぶす）。
+        try:
+            escalation_line = await self._apply_warn_escalation(ctx.guild, member)
+        except Exception:
+            logger.exception("警告の自動処置を実行できませんでした guild=%s", ctx.guild.id)
+            escalation_line = None
+        lines = [
+            f"対象: {member.mention}",
+            f"理由: {display_reason(reason_text)}",
+            f"本人への DM: {'送信済み' if notified else '送信できませんでした'}",
+        ]
+        if escalation_line:
+            lines.append(escalation_line)
+        await ctx.send(embed=warning_embed("警告を記録しました", "\n".join(lines)))
         await self._log_punishment(ctx.guild, moderation.ACTION_WARN, member.id, ctx.author.id, reason_text)
 
     @commands.hybrid_command(name="timeout", description="メンバーにタイムアウト（ミュート）を付与します。")
@@ -1230,6 +2166,319 @@ class Admin(commands.Cog):
         ]
         embed = info_embed("処罰履歴", f"対象: {member.mention}\n\n" + "\n".join(lines))
         await ctx.reply(embed=embed, mention_author=False)
+
+    # -- 警告の累積ルール（`/warnrule`）---------------------------------
+    @commands.hybrid_group(
+        name="warnrule",
+        description="警告の累積オート処置（何回でタイムアウト・キック・BAN にするか）を管理します。",
+        invoke_without_command=True,
+    )
+    @commands.guild_only()
+    @moderator_only()
+    async def warnrule(self, ctx: commands.Context) -> None:
+        """ルールの概要を表示する（引数なしで実行したとき）。"""
+        await self._show_warn_rules(ctx)
+
+    async def _show_warn_rules(self, ctx: commands.Context) -> None:
+        assert ctx.guild is not None
+        rules = await warn_escalation.list_rules(self.bot.db, ctx.guild.id)
+        settings = await get_settings(self.bot.db, ctx.guild.id)
+        embed = info_embed(
+            "⚠️ 警告の累積オート処置",
+            "警告がたまると、しきい値ごとに 1 回だけ自動でタイムアウト・キック・BAN を行います。\n"
+            "`/warnrule add しきい値 action:timeout duration:10分 window:全期間` で追加し、"
+            "`/warnrule toggle 番号 on` で有効にします（作成しただけでは OFF）。",
+        )
+        if settings.dry_run:
+            field(
+                embed,
+                "お試し監視モード（ドライラン）",
+                "このサーバーはドライランが ON のため、条件を満たしても実際の処置は行いません"
+                "（予定は `/warn` の応答と、詳細監査ログが ON のときの監査ログに残します）。"
+                "`/setup` でドライランを OFF にすると発動します。",
+                inline=False,
+            )
+        if not rules:
+            field(
+                embed,
+                "ルール",
+                "まだありません（OFF のままなので、警告を記録しても自動処置は行いません）。",
+                inline=False,
+            )
+        else:
+            # Embed の 1 フィールドは 1,024 文字まで。ルール数と理由の長さで超えないよう、
+            # 1 つのフィールドにまとめて切り詰める（一覧が丸ごと表示されなくなるのを防ぐ）。
+            lines: list[str] = []
+            for rule in rules:
+                reason = f" / 理由: {display_reason(rule.reason)}" if rule.reason else ""
+                lines.append(
+                    f"• #{rule.id} {'ON' if rule.enabled else 'OFF'} — {rule.label}{reason}（世代 {rule.revision}）"
+                )
+            text = "\n".join(lines)
+            if len(text) > 1000:
+                # 黙って途中で切らず、省略したことを伝える（残りは Web の画面で確認できる）。
+                text = text[:980] + "\n…（以下省略。残りは Web の「警告ルール」で確認できます）"
+            field(embed, f"ルール（{len(rules)} 件）", text, inline=False)
+        recent = await warn_escalation.recent_firings(self.bot.db, ctx.guild.id, limit=5)
+        if recent:
+            field(
+                embed,
+                "最近の発動",
+                "\n".join(
+                    f"• {discord.utils.format_dt(datetime.fromisoformat(item.created_at), 'R')} "
+                    f"<@{item.user_id}> {item.action_text} — {item.status_label}（しきい値 {item.threshold} 回）"
+                    + (
+                        # 結果不明は、どの段階を何のために確認するのかが分かるように理由も添える。
+                        f"\n　理由: {display_reason(item.reason)[:120]}"
+                        if item.status == warn_escalation.STATUS_UNCERTAIN
+                        else ""
+                    )
+                    for item in recent
+                )[:1000],
+                inline=False,
+            )
+        # 対象者のメンションと結果不明の理由を含むので、スラッシュ実行では実行者だけに出す
+        # （プレフィックス実行は `/warn` などと同じく通常返信になる）。
+        await personal_reply(ctx, embed=embed, force_ephemeral=True)
+
+    @warnrule.command(name="list", description="登録済みの警告ルールを一覧表示します。")
+    @commands.guild_only()
+    @moderator_only()
+    async def warnrule_list(self, ctx: commands.Context) -> None:
+        await self._show_warn_rules(ctx)
+
+    @warnrule.command(name="add", description="警告ルールを追加します（作成しただけでは OFF）。")
+    @app_commands.describe(
+        threshold="何回目の警告で発動するか（1〜50）",
+        action="処置（timeout / kick / ban）",
+        duration="タイムアウトの長さ（timeout のとき必須。例: 10分 / 1時間 / 30秒）",
+        window="警告を数える期間（例: 全期間 / 7日 / 30日。省略すると全期間）",
+        reason="自動処置の理由（省略すると「警告の累積（N 回）」）",
+    )
+    @commands.guild_only()
+    @commands.has_guild_permissions(manage_guild=True)
+    async def warnrule_add(
+        self,
+        ctx: commands.Context,
+        threshold: int,
+        action: str,
+        duration: str = "",
+        window: str = "全期間",
+        reason: str = "",
+    ) -> None:
+        assert ctx.guild is not None
+        if problem := warn_rule_permission_problem(ctx.author, str(action).strip().lower()):
+            await ctx.reply(embed=error_embed("追加できません", problem), mention_author=False)
+            return
+        try:
+            seconds = warn_escalation.parse_duration_text(duration) if str(duration or "").strip() else 0
+            rule = await warn_escalation.create_rule(
+                self.bot.db,
+                guild_id=ctx.guild.id,
+                threshold=threshold,
+                window_days=warn_escalation.parse_window_text(window),
+                action=action,
+                duration_seconds=seconds,
+                reason=reason,
+                enabled=False,
+                created_by=ctx.author.id,
+            )
+        except ValueError as error:
+            await ctx.reply(embed=error_embed("追加できません", str(error)), mention_author=False)
+            return
+        await self._audit_rule_change(
+            ctx.guild.id, ctx.author, summary=f"警告ルールを追加: {rule.label}", changes=[f"作成: {rule.label}（OFF）"]
+        )
+        await ctx.reply(
+            embed=success_embed(
+                "警告ルールを追加しました（OFF）",
+                f"#{rule.id} {rule.label}\n`/warnrule toggle 番号:{rule.id} state:on` で有効にすると発動します。",
+            ),
+            mention_author=False,
+        )
+
+    @warnrule.command(name="edit", description="警告ルールを変更します（指定した項目だけ）。")
+    @app_commands.describe(
+        rule_id="変更するルールの番号（`/warnrule list` で確認できます）",
+        threshold="新しいしきい値（省略すると変更しません）",
+        action="新しい処置（timeout / kick / ban）",
+        duration="タイムアウトの長さ（例: 10分 / 1時間）",
+        window="警告を数える期間（例: 全期間 / 7日）",
+        reason="自動処置の理由",
+    )
+    @commands.guild_only()
+    @commands.has_guild_permissions(manage_guild=True)
+    async def warnrule_edit(
+        self,
+        ctx: commands.Context,
+        rule_id: int,
+        threshold: int | None = None,
+        action: str | None = None,
+        duration: str | None = None,
+        window: str | None = None,
+        reason: str | None = None,
+    ) -> None:
+        assert ctx.guild is not None
+        current_rule = await warn_escalation.get_rule(self.bot.db, ctx.guild.id, rule_id)
+        if current_rule is None:
+            await ctx.reply(
+                embed=error_embed("ルールがありません", f"#{rule_id} のルールは見つかりません。"), mention_author=False
+            )
+            return
+        next_action = str(action).strip().lower() if action else current_rule.action
+        if problem := warn_rule_permission_problem(ctx.author, next_action):
+            await ctx.reply(embed=error_embed("変更できません", problem), mention_author=False)
+            return
+        try:
+            rule, changes = await warn_escalation.update_rule(
+                self.bot.db,
+                ctx.guild.id,
+                rule_id,
+                threshold=threshold,
+                action=action,
+                duration_seconds=warn_escalation.parse_duration_text(duration) if duration else None,
+                window_days=warn_escalation.parse_window_text(window) if window is not None else None,
+                reason=reason,
+                updated_by=ctx.author.id,
+                # 読んだ状態のままのときだけ保存する（別の管理者の変更を上書きしない）。
+                expected_revision=current_rule.revision,
+            )
+        except ValueError as error:
+            await ctx.reply(embed=error_embed("変更できません", str(error)), mention_author=False)
+            return
+        if not changes:
+            await ctx.reply(
+                embed=info_embed("変更はありません", "指定した内容はすでに同じです。"), mention_author=False
+            )
+            return
+        await self._audit_rule_change(
+            ctx.guild.id,
+            ctx.author,
+            summary=f"警告ルールを変更: #{rule.id}",
+            changes=warn_escalation.describe_changes(rule, changes),
+        )
+        await ctx.reply(
+            embed=success_embed("警告ルールを変更しました", f"#{rule.id} {rule.label}"), mention_author=False
+        )
+
+    @warnrule.command(name="toggle", description="警告ルールの ON/OFF を切り替えます。")
+    @app_commands.describe(
+        rule_id="対象のルールの番号（`/warnrule list` で確認できます）",
+        state="on / off（省略すると今の逆）",
+    )
+    @commands.guild_only()
+    @commands.has_guild_permissions(manage_guild=True)
+    async def warnrule_toggle(self, ctx: commands.Context, rule_id: int, state: str | None = None) -> None:
+        assert ctx.guild is not None
+        requested = (state or "").strip().lower()
+        if requested not in {"", "on", "off"}:
+            await ctx.reply(
+                embed=error_embed("使い方", "`state` は `on` か `off` で指定してください。"), mention_author=False
+            )
+            return
+        current = await warn_escalation.get_rule(self.bot.db, ctx.guild.id, rule_id)
+        if current is None:
+            await ctx.reply(
+                embed=error_embed(
+                    "ルールがありません", f"#{rule_id} のルールは見つかりません（削除された可能性があります）。"
+                ),
+                mention_author=False,
+            )
+            return
+        if problem := warn_rule_permission_problem(ctx.author, current.action):
+            await ctx.reply(embed=error_embed("変更できません", problem), mention_author=False)
+            return
+        target = (not current.enabled) if requested == "" else requested == "on"
+        if target == current.enabled:
+            await ctx.reply(
+                embed=info_embed(
+                    "変更はありません", f"#{current.id} はすでに {'ON' if current.enabled else 'OFF'} です。"
+                ),
+                mention_author=False,
+            )
+            return
+        try:
+            rule, _changes = await warn_escalation.update_rule(
+                self.bot.db,
+                ctx.guild.id,
+                rule_id,
+                enabled=target,
+                updated_by=ctx.author.id,
+                # 読んだ状態のままのときだけ切り替える（同時の変更を打ち消さない）。
+                expected_revision=current.revision,
+            )
+        except ValueError as error:
+            await ctx.reply(embed=error_embed("変更できません", str(error)), mention_author=False)
+            return
+        await self._audit_rule_change(
+            ctx.guild.id,
+            ctx.author,
+            summary=f"警告ルールを {'ON' if rule.enabled else 'OFF'}: #{rule.id}",
+            changes=[f"状態: {'ON' if current.enabled else 'OFF'} → {'ON' if rule.enabled else 'OFF'}"],
+        )
+        await ctx.reply(
+            embed=success_embed(
+                "警告ルールを変更しました",
+                f"#{rule.id} {rule.label}\n状態: {'ON' if current.enabled else 'OFF'} → {'ON' if rule.enabled else 'OFF'}",
+            ),
+            mention_author=False,
+        )
+
+    @warnrule.command(name="remove", description="警告ルールを削除します（発動の記録は残します）。")
+    @app_commands.describe(
+        rule_id="削除するルールの番号（`/warnrule list` で確認できます）",
+        revision="削除してよい設定の世代（一覧の表示との同時編集を検知。省略すると読み取った世代で消す）",
+    )
+    @commands.guild_only()
+    @commands.has_guild_permissions(manage_guild=True)
+    async def warnrule_remove(self, ctx: commands.Context, rule_id: int, revision: int | None = None) -> None:
+        assert ctx.guild is not None
+        current = await warn_escalation.get_rule(self.bot.db, ctx.guild.id, rule_id)
+        if current is None:
+            await ctx.reply(
+                embed=error_embed("ルールがありません", f"#{rule_id} のルールは見つかりません。"), mention_author=False
+            )
+            return
+        # 削除も、その処置を実行できる権限を求める（追加・編集・ON/OFF と同じ。
+        # 権限のない人が Bot の権限で動く処置のルールを消せてしまうのを防ぐ）。
+        if problem := warn_rule_permission_problem(ctx.author, current.action):
+            await ctx.reply(embed=error_embed("削除できません", problem), mention_author=False)
+            return
+        # 読んだ世代のままのときだけ消す（削除の途中に別の管理者が編集したルールを、
+        # 古い削除で消さない）。
+        expected_revision = current.revision if revision is None else int(revision)
+        if expected_revision != current.revision:
+            await ctx.reply(
+                embed=error_embed(
+                    "削除できません",
+                    "ほかの操作でこのルールが変更されました（設定の世代が違います）。"
+                    "`/warnrule list` で読み直してから、もう一度お試しください。",
+                ),
+                mention_author=False,
+            )
+            return
+        removed = await warn_escalation.delete_rule(
+            self.bot.db, ctx.guild.id, rule_id, expected_revision=expected_revision
+        )
+        if not removed:
+            await ctx.reply(
+                embed=error_embed(
+                    "削除できませんでした",
+                    "ほかの操作でこのルールが変更・削除された可能性があります。"
+                    "`/warnrule list` で読み直してから、もう一度お試しください。",
+                ),
+                mention_author=False,
+            )
+            return
+        await self._audit_rule_change(
+            ctx.guild.id,
+            ctx.author,
+            summary=f"警告ルールを削除: #{current.id}",
+            changes=[f"削除: {current.label}"],
+        )
+        await ctx.reply(
+            embed=success_embed("警告ルールを削除しました", f"#{current.id} {current.label}"), mention_author=False
+        )
 
     # -- 監査ログ -----------------------------------------------------------
     @commands.Cog.listener()

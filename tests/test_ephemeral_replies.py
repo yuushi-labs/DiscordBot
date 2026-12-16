@@ -50,6 +50,17 @@ async def test_prefix_command_cannot_be_ephemeral(db: Database):
     assert ctx.reply.await_args.kwargs["ephemeral"] is False
 
 
+async def test_force_ephemeral_shows_the_reply_only_to_the_runner(db: Database):
+    """`force_ephemeral=True` はギルドの設定に関係なく、スラッシュ実行を実行者だけに出す。"""
+    ctx = _ctx(db)
+    await personal_reply(ctx, "こんにちは", force_ephemeral=True)
+    assert ctx.reply.await_args.kwargs["ephemeral"] is True
+    # プレフィックス実行では ephemeral を使えないので、従来どおり通常返信になる。
+    prefix = _ctx(db, interaction=False)
+    await personal_reply(prefix, "こんにちは", force_ephemeral=True)
+    assert prefix.reply.await_args.kwargs["ephemeral"] is False
+
+
 async def test_dm_context_is_not_ephemeral(db: Database):
     """ギルド外（DM）では設定を読まずに通常返信する。"""
     await guild_settings.update_settings(db, 100, ephemeral_public_commands=True)

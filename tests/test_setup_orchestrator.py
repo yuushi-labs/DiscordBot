@@ -746,6 +746,62 @@ async def test_open_checklist_opens_a_private_message(bot, monkeypatch):
     interaction.edit_original_response.assert_awaited_once()
 
 
+async def test_back_to_dashboard_offers_a_retry_when_the_read_fails(bot, monkeypatch):
+    """戻り先の読み取りが失敗しても、interaction の失敗にせず再試行の導線を返す（Cue の指摘）。"""
+    guild = _guild()
+    interaction = SimpleNamespace(
+        guild=guild,
+        user=_member(),
+        response=SimpleNamespace(defer=AsyncMock()),
+        edit_original_response=AsyncMock(),
+    )
+
+    async def boom(*args, **kwargs):
+        raise RuntimeError("db down")
+
+    monkeypatch.setattr(setup_cog, "ensure_setup_operator", AsyncMock(return_value=True))
+    monkeypatch.setattr(setup_cog, "_dashboard_message", boom)
+    view = setup_cog.ChecklistView(bot)
+    button = next(child for child in view.children if getattr(child, "custom_id", "") == "setup:checklist:dashboard")
+
+    await button.callback(interaction)  # 例外を外に出さない
+
+    interaction.response.defer.assert_awaited_once_with()
+    interaction.edit_original_response.assert_awaited_once()
+    kwargs = interaction.edit_original_response.await_args.kwargs
+    embed = kwargs["embed"]
+    body = "\n".join(field.value for field in embed.fields) if embed.fields else (embed.description or "")
+    assert "ダッシュボードを表示できませんでした" in embed.title
+    # 何が起きたかと、もう一度押せばよいことを、この人だけに見える形で伝える。
+    assert "もう一度" in body and "ダッシュボードへ戻る" in body
+    # やり直せるように、戻るボタンを持つ View を残す（ephemeral のまま）。
+    retry_ids = {getattr(child, "custom_id", "") for child in kwargs["view"].children}
+    assert "setup:checklist:dashboard" in retry_ids
+
+
+async def test_back_to_dashboard_keeps_the_checklist_when_the_error_notice_fails(bot, monkeypatch):
+    """案内の更新そのものが失敗しても例外にしない（interaction の失敗を重ねない）。"""
+    guild = _guild()
+    interaction = SimpleNamespace(
+        guild=guild,
+        user=_member(),
+        response=SimpleNamespace(defer=AsyncMock()),
+        edit_original_response=AsyncMock(side_effect=RuntimeError("interaction expired")),
+    )
+
+    async def boom(*args, **kwargs):
+        raise RuntimeError("db down")
+
+    monkeypatch.setattr(setup_cog, "ensure_setup_operator", AsyncMock(return_value=True))
+    monkeypatch.setattr(setup_cog, "_dashboard_message", boom)
+    view = setup_cog.ChecklistView(bot)
+    button = next(child for child in view.children if getattr(child, "custom_id", "") == "setup:checklist:dashboard")
+
+    await button.callback(interaction)
+
+    interaction.edit_original_response.assert_awaited_once()
+
+
 def test_result_embed_does_not_promise_a_checklist_entry_when_reasons_could_not_be_saved():
     embed = setup_cog.partial_result_embed(
         ["preset"], {"log_channel_id": "公開のため使えません。"}, reasons_saved=False

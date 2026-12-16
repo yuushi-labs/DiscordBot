@@ -2365,8 +2365,34 @@ class ChecklistView(discord.ui.View):
         await interaction.response.defer()
         # 戻り先は**この操作を行った人だけに見える**メッセージ（ephemeral）のままにし、
         # ロール名・非公開チャンネル名を含む診断結果を公開チャンネルへ出さない。
-        embed, view = await _dashboard_message(self.bot, interaction.guild)
+        # defer() の後は応答が「保留」で確定しているため、ここで例外を外へ出すと
+        # interaction の失敗になるだけで、画面は診断結果を出したまま何も起きない。
+        # 読めなかったときは、この操作をした人だけに見える形で理由と再試行の導線を返す。
+        try:
+            embed, view = await _dashboard_message(self.bot, interaction.guild)
+        except Exception:
+            logger.exception("ダッシュボードを表示できませんでした guild=%s", interaction.guild.id)
+            await self._show_back_failure(interaction)
+            return
         await interaction.edit_original_response(embed=embed, view=view)
+
+    async def _show_back_failure(self, interaction: discord.Interaction) -> None:
+        """ダッシュボードへ戻れなかったことを、押した人にだけ見える形で知らせる。
+
+        この View の `◀ ダッシュボードへ戻る` をそのまま残すので、もう一度押せばやり直せる
+        ことを本文で案内する（ephemeral のままなので、診断結果は公開チャンネルに出ない）。
+        案内自体を送れなかった場合も例外にしない（interaction の失敗を重ねない）。
+        """
+        try:
+            await interaction.edit_original_response(
+                embed=error_embed(
+                    "ダッシュボードを表示できませんでした",
+                    "設定の一部を読めませんでした。時間をおいて、もう一度「◀ ダッシュボードへ戻る」を押してください。",
+                ),
+                view=ChecklistView(self.bot),
+            )
+        except Exception:
+            logger.exception("ダッシュボードのエラー表示を更新できませんでした guild=%s", interaction.guild.id)
 
 
 # --------------------------------------------------------------------------- #
