@@ -35,6 +35,9 @@ REQUIREMENT_LABELS: dict[str, str] = {REQUIRED: "必須", OPTIONAL: "任意"}
 
 PRESET_LABELS: dict[str, str] = {"relaxed": "ゆるめ", "standard": "標準", "strict": "厳格"}
 
+_WEBHOOK_CHANNEL_TYPES = frozenset({"text", "news", "forum", "public_thread", "private_thread"})
+"""Webhook を作れるチャンネルの種別（Webhook の自動削除の診断に使う）。"""
+
 
 class FeatureStatus(StrEnum):
     """機能の状態（完了の定義）。「未設定」と「意図的OFF」は必ず別に数える。"""
@@ -664,6 +667,32 @@ def _eval_ai_moderation(snapshot: Mapping[str, Any]) -> FeatureState:
     )
 
 
+def _webhook_undeletable_channels(snapshot: Mapping[str, Any]) -> list[int]:
+    """監視対象のうち、Bot が Webhook を削除できない（実効権限で拒否される）チャンネル。
+
+    Webhook はテキスト系のチャンネルにしか作れないため、そこだけを見る。監視除外の
+    チャンネルは実行側も削除しないので数えない。`bot_can_manage_webhooks` が無い
+    （古い形の）スナップショットでは判定しない（未確認で誤って要対応にしない）。
+    """
+    settings = _settings(snapshot) or {}
+    exempt = set(_int_list(settings.get("bot_guard_exempt_channel_ids")))
+    rows = snapshot.get("channels")
+    if not isinstance(rows, list):
+        return []
+    blocked: list[int] = []
+    for row in rows:
+        if not isinstance(row, Mapping):
+            continue
+        channel_id = _int(row.get("id"))
+        if channel_id is None or channel_id in exempt:
+            continue
+        if str(row.get("type") or "") not in _WEBHOOK_CHANNEL_TYPES:
+            continue
+        if row.get("bot_can_manage_webhooks") is False:
+            blocked.append(channel_id)
+    return blocked
+
+
 def _eval_bot_guard(snapshot: Mapping[str, Any]) -> FeatureState:
     settings = _settings(snapshot) or {}
     bot_add = bool(settings.get("anti_bot_add_enabled"))
@@ -681,6 +710,20 @@ def _eval_bot_guard(snapshot: Mapping[str, Any]) -> FeatureState:
                 "許可していない Webhook を削除できません。Discord のサーバー設定 → ロール で権限を付けるか、"
                 "`/antibot` で自動削除を OFF にしてください。",
             )
+        if webhook and auto_delete:
+            blocked_channels = _webhook_undeletable_channels(snapshot)
+            if blocked_channels:
+                # ギルドの権限があっても、チャンネルの上書きで拒否されていれば実行側は
+                # 削除を見送る（「完了」と言いながら動かない状態を作らない）。
+                shown = "・".join(f"<#{channel_id}>" for channel_id in blocked_channels[:5])
+                more = f" ほか {len(blocked_channels) - 5} 件" if len(blocked_channels) > 5 else ""
+                return FeatureState(
+                    FeatureStatus.MANUAL,
+                    detail + "（Webhook の自動削除: ON）",
+                    f"Webhook の自動削除が ON ですが、次のチャンネルでは「Webhook の管理」が拒否されているため、"
+                    f"許可していない Webhook を削除できません: {shown}{more}。"
+                    "チャンネルの権限（上書き）を直すか、`/antibot` で自動削除を OFF にしてください。",
+                )
         return FeatureState(
             FeatureStatus.COMPLETE,
             detail,
@@ -804,6 +847,21 @@ def _eval_levels(snapshot: Mapping[str, Any]) -> FeatureState:
     )
 
 
+def _panel_channel_present(snapshot: Mapping[str, Any], entry: Mapping[str, Any]) -> bool | None:
+    """パネルの投稿先チャンネルが実在するか（`True` / `False`＝無い / `None`＝確認できず）。
+
+    `_panel_states()` が返す `channel_present` を優先する（REST で確認できたチャンネルを、
+    ギルドのチャンネル一覧に無いだけで「削除済み」と読み違えない）。古い形（`channel_present`
+    なし）だけ、スナップショットのチャンネル一覧で判定する。
+    """
+    if "channel_present" in entry:
+        state = entry.get("channel_present")
+        if state is True:
+            return True
+        return False if state is False else None
+    return _channel_exists(snapshot, _int(entry.get("channel_id")))
+
+
 def _eval_tickets(snapshot: Mapping[str, Any]) -> FeatureState:
     config = _feature(snapshot, "tickets")
     panels = _int(config.get("panels")) or 0
@@ -826,8 +884,14 @@ def _eval_tickets(snapshot: Mapping[str, Any]) -> FeatureState:
                 if not isinstance(entry, Mapping):
                     continue
                 judged = True
-                if not _channel_exists(snapshot, _int(entry.get("channel_id"))):
+                channel_state = _panel_channel_present(snapshot, entry)
+                if channel_state is False:
                     missing_channel = True
+                    continue
+                if channel_state is None:
+                    # チャンネルの実在を確認できなかった（淺い集計でキャッシュに無い・一時エラー等）。
+                    # 削除と決めつけず、「未確認」として扱う（状態を変えない）。
+                    unconfirmed = True
                     continue
                 presence = entry.get("present")
                 if presence is True:

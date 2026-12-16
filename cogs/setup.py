@@ -950,12 +950,15 @@ async def _finish_setup_locked(interaction: discord.Interaction, bot: DiscordBot
         # 設定の読み直し自体も失敗し得る（defer 済みなので、外に出すと無反応になる）。
         settings_now = await get_settings(bot.db, guild.id)
         # 前回の保存で保留になった項目を、利用者が選び直して**現在の値に戻した**場合は、
-        # その項目の古い理由を消す（値を書き直す必要はない）。控えた値をそのまま送っただけの
-        # ときは値が現在と違うので、ここには入らない（触っていない項目の理由は残る）。
+        # その項目の古い理由を消す（値を書き直す必要はない。控えた値をそのまま送っただけの
+        # ときは値が現在と違うので、ここには入らない）。
+        # **この画面で選んだ（`EDITED_KEYS_KEY`）項目だけ**を「戻した」とみなす
+        # （`_goto()` が補った現在値だけで、触っていない項目の保留理由を消さない）。
+        edited = set(draft.get(EDITED_KEYS_KEY) or [])
         reverted = [
             key
             for key in (draft.get(RETRY_KEYS_KEY) or [])
-            if key in draft and _value_saved(settings_now, key, draft[key])
+            if key in draft and key in edited and _value_saved(settings_now, key, draft[key])
         ]
         attempted = sorted(set(_changed_item_keys(draft, settings_now, base=base)) | set(reverted))
         applied, skipped = await _save_draft_partially(
@@ -1081,7 +1084,9 @@ class Step1View(discord.ui.View):
         session = await _load_session(interaction, self.bot)
         if session is None:
             return
-        session = await setup_sessions.update(self.bot.db, session.message_id, draft={"preset": preset})
+        session = await setup_sessions.update(
+            self.bot.db, session.message_id, draft={"preset": preset, **_edited_marks(session.draft, "preset")}
+        )
         draft = session.draft if session else {"preset": preset}
         await interaction.response.edit_message(embed=step1_embed(draft), view=Step1View(self.bot, preset=preset))
 
@@ -1113,7 +1118,9 @@ class Step1View(discord.ui.View):
         # トグル時の早すぎる拒否はしない（同じ操作で隔離ロールを外す場合もあるため）。
         # 管理者限定と隔離ロールの再検証は、保存時の `_dry_run_disable_problem` と
         # `update_settings` のトランザクション内で行う。
-        session = await setup_sessions.update(self.bot.db, session.message_id, draft={"dry_run": new_value})
+        session = await setup_sessions.update(
+            self.bot.db, session.message_id, draft={"dry_run": new_value, **_edited_marks(session.draft, "dry_run")}
+        )
         draft = session.draft if session else {}
         await interaction.response.edit_message(
             embed=step1_embed(draft), view=Step1View(self.bot, preset=draft.get("preset"))
@@ -1180,7 +1187,11 @@ class Step2View(discord.ui.View):
                 embed=error_embed("このチャンネルはログ送信先に使えません", problem), ephemeral=True
             )
             return
-        session = await setup_sessions.update(self.bot.db, session.message_id, draft={"log_channel_id": channel_id})
+        session = await setup_sessions.update(
+            self.bot.db,
+            session.message_id,
+            draft={"log_channel_id": channel_id, **_edited_marks(session.draft, "log_channel_id")},
+        )
         draft = session.draft if session else {}
         embed = step2_embed(draft)
         field(
@@ -1265,7 +1276,11 @@ class Step2View(discord.ui.View):
                     created_by=interaction.user.id,
                 )
                 record_retry_failed = not record_retry
-        session = await setup_sessions.update(self.bot.db, session.message_id, draft={"log_channel_id": channel.id})
+        session = await setup_sessions.update(
+            self.bot.db,
+            session.message_id,
+            draft={"log_channel_id": channel.id, **_edited_marks(session.draft, "log_channel_id")},
+        )
         draft = session.draft if session else {}
         embed = step2_embed(draft)
         if record_retry_failed:
@@ -1363,7 +1378,11 @@ class Step3View(discord.ui.View):
                 embed=error_embed("ロールを設定できません", "\n".join(problem)), ephemeral=True
             )
             return
-        session = await setup_sessions.update(self.bot.db, session.message_id, draft={"admin_role_ids": role_ids})
+        session = await setup_sessions.update(
+            self.bot.db,
+            session.message_id,
+            draft={"admin_role_ids": role_ids, **_edited_marks(session.draft, "admin_role_ids")},
+        )
         draft = session.draft if session else {}
         await interaction.response.edit_message(embed=step3_embed(draft), view=Step3View(self.bot))
 
@@ -1384,7 +1403,11 @@ class Step3View(discord.ui.View):
                 embed=error_embed("ロールを設定できません", "\n".join(problem)), ephemeral=True
             )
             return
-        session = await setup_sessions.update(self.bot.db, session.message_id, draft={"exempt_role_ids": role_ids})
+        session = await setup_sessions.update(
+            self.bot.db,
+            session.message_id,
+            draft={"exempt_role_ids": role_ids, **_edited_marks(session.draft, "exempt_role_ids")},
+        )
         draft = session.draft if session else {}
         await interaction.response.edit_message(embed=step3_embed(draft), view=Step3View(self.bot))
 
@@ -1469,7 +1492,11 @@ class Step4View(discord.ui.View):
                 ephemeral=True,
             )
             return
-        session = await setup_sessions.update(self.bot.db, session.message_id, draft={"quarantine_role_id": role_id})
+        session = await setup_sessions.update(
+            self.bot.db,
+            session.message_id,
+            draft={"quarantine_role_id": role_id, **_edited_marks(session.draft, "quarantine_role_id")},
+        )
         draft = session.draft if session else {}
         await interaction.response.edit_message(embed=step4_embed(draft), view=Step4View(self.bot))
 
@@ -1568,7 +1595,11 @@ class Step4View(discord.ui.View):
                     created_by=interaction.user.id,
                 )
                 record_retry_failed = not record_retry
-        session = await setup_sessions.update(self.bot.db, session.message_id, draft={"quarantine_role_id": role.id})
+        session = await setup_sessions.update(
+            self.bot.db,
+            session.message_id,
+            draft={"quarantine_role_id": role.id, **_edited_marks(session.draft, "quarantine_role_id")},
+        )
         draft = session.draft if session else {}
         embed = step4_embed(draft)
         if record_retry_failed:
@@ -1619,7 +1650,15 @@ class Step4View(discord.ui.View):
         if clear_quarantine:
             draft["quarantine_role_id"] = None
         session = await setup_sessions.update(
-            self.bot.db, session.message_id, step="ai", draft={"quarantine_role_id": draft.get("quarantine_role_id")}
+            self.bot.db,
+            session.message_id,
+            step="ai",
+            draft={
+                "quarantine_role_id": draft.get("quarantine_role_id"),
+                # 隔離ロールを「外す」を選んだときだけ、この画面での選択として控える
+                # （「次へ」だけ進んだときに、触っていない項目の保留理由を消さない）。
+                **(_edited_marks(session.draft, "quarantine_role_id") if clear_quarantine else {}),
+            },
         )
         if session is None:
             return
@@ -1674,6 +1713,14 @@ class AiThresholdsModal(discord.ui.Modal, title="AI モデレーションのし�
                 "ai_gray_heat": gray_heat,
                 "ai_out_heat": out_heat,
                 "ai_min_confidence": min_confidence,
+                **_edited_marks(
+                    session.draft,
+                    "ai_gray_threshold",
+                    "ai_out_threshold",
+                    "ai_gray_heat",
+                    "ai_out_heat",
+                    "ai_min_confidence",
+                ),
             },
         )
         draft = session.draft if session else {}
@@ -1726,7 +1773,11 @@ class Step5View(discord.ui.View):
         if session is None:
             return
         enabled = not bool(session.draft.get("ai_moderation_enabled", False))
-        session = await setup_sessions.update(self.bot.db, session.message_id, draft={"ai_moderation_enabled": enabled})
+        session = await setup_sessions.update(
+            self.bot.db,
+            session.message_id,
+            draft={"ai_moderation_enabled": enabled, **_edited_marks(session.draft, "ai_moderation_enabled")},
+        )
         await interaction.response.edit_message(embed=step5_embed(session.draft), view=Step5View(self.bot))
 
     @discord.ui.button(
@@ -1742,7 +1793,9 @@ class Step5View(discord.ui.View):
         if session is None:
             return
         dry_run = not bool(session.draft.get("ai_dry_run", True))
-        session = await setup_sessions.update(self.bot.db, session.message_id, draft={"ai_dry_run": dry_run})
+        session = await setup_sessions.update(
+            self.bot.db, session.message_id, draft={"ai_dry_run": dry_run, **_edited_marks(session.draft, "ai_dry_run")}
+        )
         await interaction.response.edit_message(embed=step5_embed(session.draft), view=Step5View(self.bot))
 
     @discord.ui.button(
@@ -1773,7 +1826,11 @@ class Step5View(discord.ui.View):
         if session is None:
             return
         value = self.action_select.values[0]
-        session = await setup_sessions.update(self.bot.db, session.message_id, draft={"ai_out_action": value})
+        session = await setup_sessions.update(
+            self.bot.db,
+            session.message_id,
+            draft={"ai_out_action": value, **_edited_marks(session.draft, "ai_out_action")},
+        )
         await interaction.response.edit_message(embed=step5_embed(session.draft), view=Step5View(self.bot))
 
     async def _on_channels(self, interaction: discord.Interaction) -> None:
@@ -1785,7 +1842,10 @@ class Step5View(discord.ui.View):
         session = await setup_sessions.update(
             self.bot.db,
             session.message_id,
-            draft={"ai_excluded_channel_ids": [channel.id for channel in self.channel_select.values]},
+            draft={
+                "ai_excluded_channel_ids": [channel.id for channel in self.channel_select.values],
+                **_edited_marks(session.draft, "ai_excluded_channel_ids"),
+            },
         )
         await interaction.response.edit_message(embed=step5_embed(session.draft), view=Step5View(self.bot))
 
@@ -1935,6 +1995,19 @@ _SETUP_LOCKS: dict[int, asyncio.Lock] = {}
 PENDING_ASSET_KEY = "_pending_assets"
 RETRY_KEYS_KEY = "_retry_keys"
 """前回の保存で保留になった項目（選び直して現在の値に戻したら、その理由だけを消す）。"""
+EDITED_KEYS_KEY = "_edited_keys"
+"""利用者がその画面で**実際に選んだ・変えた**項目。
+
+`_goto()` は下書きに現在値を補うため、「下書きの値が現在と同じ」だけでは「選び直して
+戻した」と言えない（触っていない項目まで保留理由が消える）。選択・変更のハンドラだけが
+この印を付け、`_finish_setup_locked()` は印のある項目だけを「戻した」と判定する。
+保存のたびに次の試行用の下書きを作るときは引き継がない（選択の記録は 1 回の試行のもの）。
+"""
+
+
+def _edited_marks(draft: Mapping[str, Any], *keys: str) -> dict[str, Any]:
+    """利用者が選んだ項目を下書きに控えるための差分（`setup_sessions.update()` に渡す）。"""
+    return {EDITED_KEYS_KEY: sorted(set(draft.get(EDITED_KEYS_KEY) or []) | set(keys))}
 
 
 def _setup_lock(guild_id: int) -> asyncio.Lock:
@@ -2015,59 +2088,86 @@ async def _retry_pending_assets(bot: DiscordBot, guild: discord.Guild, session: 
     return remaining
 
 
-async def _message_present(guild: discord.Guild, channel_id: int, message_id: int) -> bool | None:
-    """投稿（認証パネル・チケットパネルなど）が実在するか（`True` / `False`＝削除済み / `None`＝確認できず）。
+def _channel_lookup(guild: discord.Guild) -> Any:
+    """キャッシュからチャンネル（スレッドを含む）を引く関数（無ければ `None`）。"""
+    getter = getattr(guild, "get_channel_or_thread", None)
+    if getter is not None:
+        return getter
+    return getattr(guild, "get_channel", None)
+
+
+async def _channel_and_post_present(
+    guild: discord.Guild, channel_id: int, message_id: int
+) -> tuple[bool | None, bool | None]:
+    """`(チャンネルの実在, 投稿の実在)` を返す（`True` / `False`＝無い / `None`＝確認できず）。
 
     保存済みの ID があるだけでは、「投稿を削除しても完了に見える」ため、読み取りで確かめる。
-    確認できなかった（通信エラーなど）場合は `None` にして、削除と区別する（状態を変えない）。
+    **キャッシュに無いことを「削除済み」と決めつけない**: REST で取りに行き、`NotFound` のとき
+    だけ「無い」、権限不足（`Forbidden`）・一時エラーは「確認できず」（状態を変えない）にする。
     """
-    channel: Any = getattr(guild, "get_channel_or_thread", guild.get_channel)(channel_id)
+    lookup = _channel_lookup(guild)
+    channel: Any = lookup(channel_id) if lookup is not None else None
     if channel is None:
-        # キャッシュに無いだけのことがある（再起動直後・未購読のチャンネルなど）。キャッシュ
-        # に無いことを「削除済み」と決めつけず、REST で取りに行く。取得できなければ
-        # 「確認できず」（`None`）にして、**存在する投稿を削除済み（要対応）と誤判定しない**。
+        # キャッシュに無いだけのことがある（再起動直後・未購読のチャンネルなど）。
         try:
             channel = await guild.fetch_channel(channel_id)
         except discord.NotFound:
-            return False
+            # チャンネルが無ければ、そこに投稿もしようがない。
+            return False, False
         except discord.Forbidden:
             logger.warning(
                 "投稿を確認できませんでした（チャンネルを取得する権限がありません）guild=%s channel=%s",
                 guild.id,
                 channel_id,
             )
-            return None
+            return None, None
         except Exception:
             logger.warning("チャンネルを取得できませんでした guild=%s channel=%s", guild.id, channel_id, exc_info=True)
-            return None
+            return None, None
     try:
         await channel.fetch_message(message_id)
     except discord.NotFound:
-        return False
+        return True, False
     except Exception:
         logger.warning("投稿を確認できませんでした guild=%s channel=%s", guild.id, channel_id, exc_info=True)
-        return None
-    return True
+        return True, None
+    return True, True
+
+
+async def _message_present(guild: discord.Guild, channel_id: int, message_id: int) -> bool | None:
+    """投稿（認証パネル・チケットパネルなど）が実在するか（`True` / `False`＝削除済み / `None`＝確認できず）。"""
+    _, present = await _channel_and_post_present(guild, channel_id, message_id)
+    return present
 
 
 async def _panel_states(guild: discord.Guild, panels: Iterable[Any], *, deep: bool) -> list[dict[str, Any]]:
-    """パネルごとの `(投稿先, 投稿の実在)` を返す（`deep=False` は実在を確かめない）。
+    """パネルごとの `(投稿先, チャンネルの実在, 投稿の実在)` を返す（`deep=False` は実在を確かめない）。
 
-    `deep=False` はダッシュボードの集計用で、投稿の実在確認（`fetch_message()`）をしない。
+    `deep=False` はダッシュボードの集計用で、投稿の実在確認（`fetch_message()`）をしない
+    （キャッシュにあるチャンネルだけ `True`、それ以外は「確認できず」の `None`）。
     1 件ずつ直列に通信するため、画面を開くたびに最大 50 回待つことになり、保存の直後の
     描き直しまで遅くなる（`None` は「確認できず」で、削除とは区別する）。
     `deep=True`（チェックリストを明示的に開いたとき）は、**最後の 1 件まで確認する**。
     1 件でも残っていれば打ち切ると、その後に控えている削除・破損したパネルを見落とし、
     「壊れているものが 1 つでもあれば要対応」という判定に反する（1 件でも投稿が消えて
     いれば開けないため、正常なパネルがあっても「完了」にはできない）。
+
+    **チャンネルの実在もパネルごとに返す**（`channel_present`）: 投稿の実在確認は REST で
+    キャッシュ外のチャンネルも見るため、ギルドのチャンネル一覧（スナップショット）に無い
+    だけのチャンネルを、判定側が「削除済み」と読み違えないようにする。
     """
     states: list[dict[str, Any]] = []
+    lookup = _channel_lookup(guild)
     for panel in panels:
-        entry: dict[str, Any] = {"channel_id": panel.channel_id, "present": None}
+        entry: dict[str, Any] = {"channel_id": panel.channel_id, "present": None, "channel_present": None}
         states.append(entry)
         if not deep:
+            # 通信はしない。キャッシュにあることだけを「実在」の根拠にする（無い＝未確認）。
+            entry["channel_present"] = True if lookup is not None and lookup(panel.channel_id) is not None else None
             continue
-        entry["present"] = await _message_present(guild, panel.channel_id, panel.message_id)
+        channel_present, present = await _channel_and_post_present(guild, panel.channel_id, panel.message_id)
+        entry["channel_present"] = channel_present
+        entry["present"] = present
     return states
 
 
@@ -2305,6 +2405,8 @@ async def _catalog_snapshot(bot: DiscordBot, guild: discord.Guild, *, deep: bool
             "bot_webhook_guard_enabled": bool(settings.bot_webhook_guard_enabled),
             # Webhook の自動削除は `manage_webhooks` が要る（ON のときだけ権限を数える）。
             "webhook_auto_delete_enabled": bool(settings.webhook_auto_delete_enabled),
+            # 監視除外のチャンネルは Webhook の自動削除もしない（診断で数えない）。
+            "bot_guard_exempt_channel_ids": list(settings.bot_guard_exempt_channel_ids),
         },
         features=features,
         roles=live.get("roles") or [],

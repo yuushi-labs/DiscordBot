@@ -144,6 +144,22 @@ def bot_can_post(channel: Any, me: Any) -> bool:
     )
 
 
+def bot_can_manage_webhooks(channel: Any, me: Any) -> bool:
+    """Bot がそのチャンネルの Webhook を管理できるか（実効権限。不明なら False）。
+
+    Webhook の自動削除は、ギルドの権限に `manage_webhooks` があっても、監視対象の
+    チャンネルの上書きで拒否されていれば実行できない（実行側は削除を見送る）。
+    チャンネルごとの実効権限を渡し、チェックリストが誤って「完了」と言わないようにする。
+    """
+    if me is None:
+        return False
+    try:
+        permissions = channel.permissions_for(me)
+    except Exception:  # noqa: BLE001 - 権限を計算できないチャンネルは削除できない扱い
+        return False
+    return bool(getattr(permissions, "view_channel", False) and getattr(permissions, "manage_webhooks", False))
+
+
 def channel_has_view_deny(channel: Any) -> bool:
     """ロール・メンバー単位の上書きで「チャンネルを見る」を拒否している人がいるか。
 
@@ -207,6 +223,8 @@ def guild_validation_snapshot(guild: discord.Guild) -> dict[str, Any]:
                 # 自動ボイスチャンネルの投稿先（代替）が使えるか。Bot がメッセージと埋め込みを
                 # 送れるかを Web 側でも確かめるため（実行時の判定と同じ基準）。
                 "bot_can_send": bot_can_post(channel, me),
+                # Webhook の自動削除はチャンネルごとの実効権限で決まる（上書きで拒否され得る）。
+                "bot_can_manage_webhooks": bot_can_manage_webhooks(channel, me),
                 # 自動ボイスチャンネルの画面で、いま部屋にいる人（部屋主の表示名）を出すために使う。
                 # テキストチャンネルの `members` は「見られる人全員」を返して重いので、声のチャンネルだけ。
                 "voice_members": voice_members_payload(channel),

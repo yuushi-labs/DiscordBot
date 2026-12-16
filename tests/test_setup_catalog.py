@@ -1043,3 +1043,124 @@ def test_all_ticket_panels_live_is_complete():
         ],
     )
     assert _status(snapshot, "tickets").status is setup_catalog.FeatureStatus.COMPLETE
+
+
+def test_webhook_auto_delete_checks_each_watched_channels_effective_permission():
+    """ギルドの権限があっても、監視対象の上書きで拒否されていれば「完了」にしない。"""
+    snapshot = _snapshot(
+        features={},
+        bot_permissions=ALL_BITS | BITS["manage_webhooks"],
+        channels=[
+            {
+                "id": 11,
+                "name": "general",
+                "type": "text",
+                "private": False,
+                "bot_can_send": True,
+                "bot_can_manage_webhooks": False,
+            },
+            {
+                "id": 12,
+                "name": "chat",
+                "type": "text",
+                "private": False,
+                "bot_can_send": True,
+                "bot_can_manage_webhooks": True,
+            },
+        ],
+    )
+    snapshot["settings"] = {
+        **snapshot["settings"],
+        "bot_webhook_guard_enabled": True,
+        "webhook_auto_delete_enabled": True,
+        "bot_guard_exempt_channel_ids": [],
+    }
+    item = _status(snapshot, "bot_guard")
+    assert item.status is setup_catalog.FeatureStatus.MANUAL
+    assert "<#11>" in item.reason
+    assert "<#12>" not in item.reason
+    assert "Webhook の管理" in item.reason
+
+
+def test_webhook_auto_delete_ignores_channels_the_bot_cannot_watch_or_exempt_ones():
+    """監視除外のチャンネル・Webhook を作れない種別は、削除できなくても要対応にしない。"""
+    snapshot = _snapshot(
+        features={},
+        bot_permissions=ALL_BITS | BITS["manage_webhooks"],
+        channels=[
+            {
+                "id": 11,
+                "name": "exempt",
+                "type": "text",
+                "private": False,
+                "bot_can_send": True,
+                "bot_can_manage_webhooks": False,
+            },
+            {
+                "id": 13,
+                "name": "voice",
+                "type": "voice",
+                "private": False,
+                "bot_can_send": True,
+                "bot_can_manage_webhooks": False,
+            },
+            {
+                "id": 12,
+                "name": "chat",
+                "type": "text",
+                "private": False,
+                "bot_can_send": True,
+                "bot_can_manage_webhooks": True,
+            },
+        ],
+    )
+    snapshot["settings"] = {
+        **snapshot["settings"],
+        "bot_webhook_guard_enabled": True,
+        "webhook_auto_delete_enabled": True,
+        "bot_guard_exempt_channel_ids": [11],
+    }
+    assert _status(snapshot, "bot_guard").status is setup_catalog.FeatureStatus.COMPLETE
+
+
+def test_webhook_auto_delete_without_channel_data_is_not_reported_as_broken():
+    """`bot_can_manage_webhooks` が無い（古い形の）スナップショットでは判定しない。"""
+    snapshot = _snapshot(
+        features={},
+        bot_permissions=ALL_BITS | BITS["manage_webhooks"],
+        channels=[{"id": 11, "name": "general", "type": "text", "private": False, "bot_can_send": True}],
+    )
+    snapshot["settings"] = {
+        **snapshot["settings"],
+        "bot_webhook_guard_enabled": True,
+        "webhook_auto_delete_enabled": True,
+        "bot_guard_exempt_channel_ids": [],
+    }
+    assert _status(snapshot, "bot_guard").status is setup_catalog.FeatureStatus.COMPLETE
+
+
+def test_a_panel_whose_channel_is_confirmed_gone_is_a_manual_action():
+    """`_panel_states()` がチャンネル欠損を明示したときだけ、削除として要対応にする。"""
+    snapshot = _snapshot(
+        features={
+            "tickets": {"panels": 1, "panels_detail": [{"channel_id": 71, "present": False, "channel_present": False}]}
+        },
+        channels=[{"id": 70, "name": "tickets", "type": "text", "private": False, "bot_can_send": True}],
+    )
+    item = _status(snapshot, "tickets")
+    assert item.status is setup_catalog.FeatureStatus.MANUAL
+    assert "チャンネルが見つかりません" in item.reason
+
+
+def test_a_panel_channel_that_could_not_be_checked_is_not_deleted():
+    """未確認（`channel_present=None`）のチャンネルを、確認できた削除と同じにしない。"""
+    snapshot = _snapshot(
+        features={
+            "tickets": {"panels": 1, "panels_detail": [{"channel_id": 71, "present": None, "channel_present": None}]}
+        },
+        channels=[],
+    )
+    item = _status(snapshot, "tickets")
+    assert item.status is setup_catalog.FeatureStatus.COMPLETE
+    assert "確認できませんでした" in item.reason
+    assert "チャンネルが見つかりません" not in item.reason

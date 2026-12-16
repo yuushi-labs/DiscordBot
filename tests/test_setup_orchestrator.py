@@ -1111,34 +1111,35 @@ async def test_panel_states_skips_live_checks_for_the_dashboard_summary(monkeypa
     """ダッシュボードの集計では投稿の実在を確かめず、チェックリストを開いたときだけ確かめる。"""
     calls: list[tuple[int, int]] = []
 
-    async def fake_present(guild, channel_id, message_id):
+    async def fake_state(guild, channel_id, message_id):
         calls.append((channel_id, message_id))
-        return True
+        return True, True
 
-    monkeypatch.setattr(setup_cog, "_message_present", fake_present)
+    monkeypatch.setattr(setup_cog, "_channel_and_post_present", fake_state)
     panels = [SimpleNamespace(channel_id=70, message_id=901), SimpleNamespace(channel_id=71, message_id=902)]
 
     shallow = await setup_cog._panel_states(_guild(), panels, deep=False)
 
     assert calls == []
-    assert [entry["present"] for entry in shallow] == [None, None]
+    # 浅い集計では通信せず、キャッシュにも無いので「未確認」（削除とは区別する）。
+    assert [(entry["present"], entry["channel_present"]) for entry in shallow] == [(None, None), (None, None)]
 
     deep = await setup_cog._panel_states(_guild(), panels, deep=True)
 
     # 正常なパネルが先に見つかっても打ち切らず、最後の 1 件まで確かめる
     # （後に控えている削除・破損を見落とさない）。
     assert calls == [(70, 901), (71, 902)]
-    assert [entry["present"] for entry in deep] == [True, True]
+    assert [(entry["present"], entry["channel_present"]) for entry in deep] == [(True, True), (True, True)]
 
 
 async def test_panel_states_checks_every_panel_so_a_broken_one_is_not_missed(monkeypatch):
     """正常なパネルの後に壊れたパネルがあっても、その壊れたパネルを見落とさない。"""
-    presence = {70: True, 71: False}
+    presence = {70: (True, True), 71: (True, False)}
 
-    async def fake_present(guild, channel_id, message_id):
-        return presence.get(channel_id)
+    async def fake_state(guild, channel_id, message_id):
+        return presence.get(channel_id, (None, None))
 
-    monkeypatch.setattr(setup_cog, "_message_present", fake_present)
+    monkeypatch.setattr(setup_cog, "_channel_and_post_present", fake_state)
     panels = [
         SimpleNamespace(channel_id=70, message_id=901),
         SimpleNamespace(channel_id=71, message_id=902),
@@ -1147,7 +1148,75 @@ async def test_panel_states_checks_every_panel_so_a_broken_one_is_not_missed(mon
 
     deep = await setup_cog._panel_states(_guild(), panels, deep=True)
 
-    assert [entry["present"] for entry in deep] == [True, False, None]
+    assert [(entry["present"], entry["channel_present"]) for entry in deep] == [
+        (True, True),
+        (False, True),
+        (None, None),
+    ]
+
+
+async def test_a_panel_channel_fetched_outside_the_cache_is_not_reported_as_deleted():
+    """REST でチャンネルと投稿を確認できたパネルを、ギルドの一覧に無いだけで要対応にしない（Cue の指摘）。"""
+    channel = SimpleNamespace(fetch_message=AsyncMock(return_value=object()))
+    guild = SimpleNamespace(
+        id=GUILD, get_channel=lambda channel_id: None, fetch_channel=AsyncMock(return_value=channel)
+    )
+    states = await setup_cog._panel_states(guild, [SimpleNamespace(channel_id=70, message_id=901)], deep=True)
+
+    assert states == [{"channel_id": 70, "present": True, "channel_present": True}]
+
+    snapshot = setup_catalog.build_snapshot(
+        guild_id=GUILD,
+        settings={
+            "exists": True,
+            "preset": "standard",
+            "dry_run": True,
+            "log_channel_id": 10,
+            "admin_role_ids": [],
+            "exempt_role_ids": [],
+            "quarantine_role_id": None,
+        },
+        features={"tickets": {"panels": 1, "panels_detail": states}},
+        channels=[],  # ギルドのチャンネル一覧（キャッシュ）には無い
+        bot_permissions=(1 << 64) - 1,
+        bot_top_role_position=50,
+    )
+    item = next(item for item in setup_catalog.build_checklist(snapshot).items if item.key == "tickets")
+
+    assert item.status is setup_catalog.FeatureStatus.COMPLETE
+
+
+async def test_a_dashboard_summary_does_not_call_an_uncached_panel_channel_deleted():
+    """浅い集計でキャッシュに無いだけのチャンネルを「削除済み」にしない（未確認として扱う）。"""
+
+    async def refuse(channel_id):
+        raise AssertionError("浅い集計で REST を呼んではいけません")
+
+    guild = SimpleNamespace(id=GUILD, get_channel=lambda channel_id: None, fetch_channel=refuse)
+    states = await setup_cog._panel_states(guild, [SimpleNamespace(channel_id=70, message_id=901)], deep=False)
+
+    assert states == [{"channel_id": 70, "present": None, "channel_present": None}]
+
+    snapshot = setup_catalog.build_snapshot(
+        guild_id=GUILD,
+        settings={
+            "exists": True,
+            "preset": "standard",
+            "dry_run": True,
+            "log_channel_id": 10,
+            "admin_role_ids": [],
+            "exempt_role_ids": [],
+            "quarantine_role_id": None,
+        },
+        features={"tickets": {"panels": 1, "panels_detail": states}},
+        channels=[],
+        bot_permissions=(1 << 64) - 1,
+        bot_top_role_position=50,
+    )
+    item = next(item for item in setup_catalog.build_checklist(snapshot).items if item.key == "tickets")
+
+    assert item.status is setup_catalog.FeatureStatus.COMPLETE
+    assert "確認できませんでした" in item.reason
 
 
 def test_save_groups_commits_the_dry_run_before_the_roles_when_turning_it_on():
@@ -1309,6 +1378,8 @@ async def test_reverting_a_held_item_to_the_current_value_clears_its_reason(bot,
             "log_channel_id": 10,  # 現在の値に選び直した
             "_settings_base": {"preset": "standard", "log_channel_id": 10},
             setup_cog.RETRY_KEYS_KEY: ["log_channel_id"],
+            # 「選び直した」印（画面のセレクトが入れる）。
+            setup_cog.EDITED_KEYS_KEY: ["log_channel_id"],
         },
     )
     guild = _guild()
@@ -1325,6 +1396,119 @@ async def test_reverting_a_held_item_to_the_current_value_clears_its_reason(bot,
     await setup_cog._finish_setup(interaction, bot, await setup_sessions.get(db, 58))
 
     assert await setup_state.list_blocked(db, GUILD) == {}
+
+
+async def test_a_held_ai_reason_is_not_cleared_by_an_untouched_dashboard_save(bot, db: Database):
+    """触っていない AI の保留理由を、プリセット編集を開いて保存しただけで消さない（Cue/CodeRabbit の指摘）。
+
+    非管理者の AI 変更は入力値を捨てるが、保留の印は残る。`_goto()` は下書きに現在値を
+    補うため、「現在と同じ」だけを根拠にすると、AI に触れていない保存で理由が消えてしまう。
+    """
+    from services import setup_sessions
+
+    await guild_settings.update_settings(db, GUILD, preset="standard", log_channel_id=10)
+    await setup_state.set_blocked(
+        db, GUILD, {"ai_moderation_enabled": "AI モデレーションの設定変更は管理者（Administrator）だけが行えます。"}
+    )
+    settings = await guild_settings.get_settings(db, GUILD)
+    base = {key: getattr(settings, key) for key in setup_cog._BASE_KEYS}
+    await setup_sessions.create(
+        db,
+        message_id=61,
+        guild_id=GUILD,
+        step="dashboard",
+        draft={
+            # `_goto()` が補った状態（現在値のまま）で、AI の項目は触っていない。
+            "preset": "standard",
+            "log_channel_id": 10,
+            "ai_moderation_enabled": False,
+            "_settings_base": base,
+            setup_cog.RETRY_KEYS_KEY: ["ai_moderation_enabled"],
+        },
+    )
+    guild = _guild()
+    guild.name = "テスト"
+    guild.member_count = 3
+    interaction = SimpleNamespace(
+        guild=guild,
+        user=_member(administrator=True),
+        response=SimpleNamespace(defer=AsyncMock()),
+        followup=SimpleNamespace(send=AsyncMock()),
+        edit_original_response=AsyncMock(),
+    )
+
+    await setup_cog._finish_setup(interaction, bot, await setup_sessions.get(db, 61))
+
+    # 押していない AI の保留理由は残る。
+    assert "ai_moderation_enabled" in await setup_state.list_blocked(db, GUILD)
+
+
+async def test_reselecting_an_ai_item_on_its_screen_clears_the_reason(bot, db: Database):
+    """AI の画面で明示的に選んだ項目は、現在の値に戻せばその保留理由を消す。"""
+    from services import setup_sessions
+
+    await guild_settings.update_settings(db, GUILD, preset="standard")
+    await setup_state.set_blocked(
+        db, GUILD, {"ai_dry_run": "AI モデレーションの設定変更は管理者（Administrator）だけが行えます。"}
+    )
+    settings = await guild_settings.get_settings(db, GUILD)
+    base = {key: getattr(settings, key) for key in setup_cog._BASE_KEYS}
+    await setup_sessions.create(
+        db,
+        message_id=62,
+        guild_id=GUILD,
+        step="dashboard",
+        draft={
+            "preset": "standard",
+            "ai_dry_run": settings.ai_dry_run,  # 現在の値に選び直した
+            "_settings_base": base,
+            setup_cog.RETRY_KEYS_KEY: ["ai_dry_run"],
+            setup_cog.EDITED_KEYS_KEY: ["ai_dry_run"],
+        },
+    )
+    guild = _guild()
+    guild.name = "テスト"
+    guild.member_count = 3
+    interaction = SimpleNamespace(
+        guild=guild,
+        user=_member(administrator=True),
+        response=SimpleNamespace(defer=AsyncMock()),
+        followup=SimpleNamespace(send=AsyncMock()),
+        edit_original_response=AsyncMock(),
+    )
+
+    await setup_cog._finish_setup(interaction, bot, await setup_sessions.get(db, 62))
+
+    assert "ai_dry_run" not in await setup_state.list_blocked(db, GUILD)
+
+
+async def test_the_wizard_records_the_items_the_operator_selected(monkeypatch):
+    """画面のセレクトは、選んだ項目を「選び直した」として下書きに控える。"""
+    captured: dict[str, object] = {}
+
+    async def fake_update(db, message_id, *, step=None, draft=None):
+        captured["draft"] = draft
+        return SimpleNamespace(message_id=message_id, draft={**(draft or {})}, step=step)
+
+    monkeypatch.setattr(setup_cog, "ensure_setup_operator", AsyncMock(return_value=True))
+    monkeypatch.setattr(setup_cog.setup_sessions, "update", fake_update)
+    monkeypatch.setattr(
+        setup_cog,
+        "_load_session",
+        AsyncMock(return_value=SimpleNamespace(message_id=1, draft={"preset": "standard"})),
+    )
+    view = setup_cog.Step1View(bot=MagicMock(), preset="standard")
+    interaction = SimpleNamespace(
+        guild=_guild(),
+        user=_member(administrator=True),
+        response=SimpleNamespace(edit_message=AsyncMock()),
+    )
+
+    await view._apply_preset(interaction, "strict")
+
+    draft = captured["draft"]
+    assert draft["preset"] == "strict"
+    assert draft[setup_cog.EDITED_KEYS_KEY] == ["preset"]
 
 
 async def test_quarantine_select_explains_when_the_settings_cannot_be_read(monkeypatch):
