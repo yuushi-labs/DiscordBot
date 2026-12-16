@@ -1599,3 +1599,66 @@ async def test_a_second_finish_does_not_save_the_stale_draft_over_a_newer_change
     embed = second.followup.send.await_args.kwargs["embed"]
     assert "すでに保存が終わっています" in embed.title
     second.edit_original_response.assert_not_awaited()
+
+
+async def test_a_finish_with_a_draft_someone_else_changed_is_not_saved(bot, db: Database):
+    """ロック待ちの間に別の操作が下書きを書き換えていたら、押したときの内容は保存しない。"""
+    from services import setup_sessions
+
+    await guild_settings.update_settings(db, GUILD, preset="standard")
+    await setup_sessions.create(
+        db,
+        message_id=64,
+        guild_id=GUILD,
+        step="dashboard",
+        draft={"preset": "strict", "_settings_base": {"preset": "standard"}},
+    )
+    stale = await setup_sessions.get(db, 64)
+    # 別の操作（別の管理者の編集中）が下書きだけ書き換える（まだ完了は押していない）。
+    await setup_sessions.update(db, 64, draft={"preset": "relaxed"})
+    guild = _guild()
+    guild.name = "テスト"
+    guild.member_count = 3
+    interaction = SimpleNamespace(
+        guild=guild,
+        user=_member(administrator=True),
+        response=SimpleNamespace(defer=AsyncMock()),
+        followup=SimpleNamespace(send=AsyncMock()),
+        edit_original_response=AsyncMock(),
+    )
+
+    await setup_cog._finish_setup(interaction, bot, stale)
+
+    # 押したときに見えていた内容でも、書き換わった下書きでも保存しない。
+    assert (await guild_settings.get_settings(db, GUILD)).preset == "standard"
+    embed = interaction.followup.send.await_args.kwargs["embed"]
+    assert "ほかの操作でこの画面の設定が変わりました" in embed.title
+    interaction.edit_original_response.assert_not_awaited()
+
+
+async def test_a_finish_that_cannot_reread_the_session_reports_it(bot, db: Database, monkeypatch):
+    """セッションの読み直しが失敗しても、defer 済みの無反応にしない。"""
+    from services import setup_sessions
+
+    async def boom(*args, **kwargs):
+        raise RuntimeError("db down")
+
+    await setup_sessions.create(db, message_id=65, guild_id=GUILD, step="dashboard", draft={"preset": "strict"})
+    session = await setup_sessions.get(db, 65)
+    monkeypatch.setattr(setup_sessions, "get", boom)
+    guild = _guild()
+    guild.name = "テスト"
+    guild.member_count = 3
+    interaction = SimpleNamespace(
+        guild=guild,
+        user=_member(administrator=True),
+        response=SimpleNamespace(defer=AsyncMock()),
+        followup=SimpleNamespace(send=AsyncMock()),
+        edit_original_response=AsyncMock(),
+    )
+
+    await setup_cog._finish_setup(interaction, bot, session)
+
+    embed = interaction.followup.send.await_args.kwargs["embed"]
+    assert "保存できませんでした" in embed.title
+    interaction.edit_original_response.assert_not_awaited()

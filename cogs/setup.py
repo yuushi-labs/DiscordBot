@@ -899,6 +899,15 @@ def partial_result_embed(
     return warning_embed("一部だけ保存しました", "\n".join(lines) + reminder + tail)
 
 
+def _same_draft(left: Any, right: Any) -> bool:
+    """保存に使う下書きが同じか（ロック待ちの間に別の操作が書き換えていないか）。"""
+    left_draft = getattr(left, "draft", None)
+    right_draft = getattr(right, "draft", None)
+    if not isinstance(left_draft, Mapping) or not isinstance(right_draft, Mapping):
+        return False
+    return dict(left_draft) == dict(right_draft)
+
+
 async def _finish_setup(interaction: discord.Interaction, bot: DiscordBot, session) -> None:
     """下書きを部分適用で保存し、ダッシュボードへ戻る（ウィザード完了・ダッシュボード編集の共通経路）。"""
     await interaction.response.defer()
@@ -906,27 +915,46 @@ async def _finish_setup(interaction: discord.Interaction, bot: DiscordBot, sessi
     # 古い失敗理由が新しい成功を「要手動対応」に戻さないようにする）。
     # **画面の描き直しと結果の表示はロックの外で行う**（チェックリストの集計はギルドの
     # ライブ状態を読むため、待たせると他の保存が詰まる）。
+    notice: tuple[str, str] | None = None
+    result: dict[str, Any] | None = None
     async with _setup_lock(interaction.guild.id):
         # ロック待ちの間に、完了操作の連打や別の保存がセッションを消している・書き換えている
         # ことがある。押下時に読んだ古い下書きで保存すると、その間に別の管理者が変えた値を
         # 古い値へ戻してしまう（結果は「保存しました」と出てしまう）。ロックを取った後に
-        # 読み直し、消えていれば保存しない。
-        latest = await setup_sessions.get(bot.db, session.message_id)
-        if latest is None:
-            # 古い入力内容は保存しない（別の操作の結果を巻き戻さない）。
-            try:
-                await interaction.followup.send(
-                    embed=info_embed(
-                        "この画面の設定はすでに保存が終わっています",
-                        "押したときの古い入力内容は保存していません。"
-                        "続けるときはダッシュボードからもう一度開いてください。",
-                    ),
-                    ephemeral=True,
-                )
-            except Exception:
-                logger.exception("完了済みのお知らせを送れませんでした guild=%s", interaction.guild.id)
-            return
-        result = await _finish_setup_locked(interaction, bot, latest)
+        # 読み直し、消えている・書き換わっていれば**押したときの下書きは保存しない**。
+        try:
+            latest = await setup_sessions.get(bot.db, session.message_id)
+        except Exception:
+            # defer 済みなので、外に出すと無反応になる（読めなかったことを必ず返す）。
+            logger.exception("セッションを読み直せませんでした guild=%s", interaction.guild.id)
+            latest = None
+            notice = (
+                "設定を保存できませんでした",
+                "この画面の状態を読み直せませんでした。時間をおいて、`/setup` からもう一度お試しください。",
+            )
+        if notice is None and latest is None:
+            # すでに完了している（先の完了操作が保存済み）。古い入力内容は保存しない。
+            notice = (
+                "この画面の設定はすでに保存が終わっています",
+                "押したときの古い入力内容は保存していません。続けるときはダッシュボードからもう一度開いてください。",
+            )
+        if notice is None and latest is not None and not _same_draft(latest, session):
+            # 別の操作が下書きを書き換えている（まだ完了していない入力）。押したときに
+            # 見えていた内容ではないので、その人の未確定の入力を代わりに保存しない。
+            notice = (
+                "ほかの操作でこの画面の設定が変わりました",
+                "押したときの古い入力内容は保存していません。ダッシュボードから開き直して、"
+                "いまの内容を確認してください。",
+            )
+        if notice is None and latest is not None:
+            result = await _finish_setup_locked(interaction, bot, latest)
+    if notice is not None:
+        # お知らせはロックの外で送る（送信待ちの間に同じギルドの他の保存を止めない）。
+        try:
+            await interaction.followup.send(embed=info_embed(*notice), ephemeral=True)
+        except Exception:
+            logger.exception("保存しなかった理由を送れませんでした guild=%s", interaction.guild.id)
+        return
     if result is None:
         # 保存そのものに失敗した（理由は `_finish_setup_locked` が知らせている）。
         return
