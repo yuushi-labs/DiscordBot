@@ -211,6 +211,10 @@ async def test_finish_setup_reports_an_error_when_the_settings_read_fails(bot, d
         raise RuntimeError("db down")
 
     monkeypatch.setattr(setup_cog, "get_settings", boom)
+    # セッションはロック取得後に読み直されるため、DB にも置いておく。
+    from services import setup_sessions
+
+    await setup_sessions.create(db, message_id=42, guild_id=GUILD, step="dashboard", draft={"preset": "strict"})
     session = SimpleNamespace(message_id=42, draft={"preset": "strict"})
     interaction = SimpleNamespace(
         guild=_guild(),
@@ -1551,3 +1555,47 @@ def test_result_embed_does_not_promise_a_retry_that_cannot_happen():
     body = _embed_body(embed)
     assert "次に設定を保存するときに、自動で記録し直します" not in body
     assert "記録待ちが 1 件あり" in body
+
+
+async def test_a_second_finish_does_not_save_the_stale_draft_over_a_newer_change(bot, db: Database):
+    """完了操作の二重押下で、古い下書きがその間の別の管理者の変更を巻き戻さない。"""
+    from services import setup_sessions
+
+    await guild_settings.update_settings(db, GUILD, preset="standard")
+    await setup_sessions.create(
+        db,
+        message_id=63,
+        guild_id=GUILD,
+        step="dashboard",
+        draft={"preset": "strict", "_settings_base": {"preset": "standard"}},
+    )
+    stale = await setup_sessions.get(db, 63)
+    guild = _guild()
+    guild.name = "テスト"
+    guild.member_count = 3
+
+    def _interaction() -> SimpleNamespace:
+        return SimpleNamespace(
+            guild=guild,
+            user=_member(administrator=True),
+            response=SimpleNamespace(defer=AsyncMock()),
+            followup=SimpleNamespace(send=AsyncMock()),
+            edit_original_response=AsyncMock(),
+        )
+
+    first = _interaction()
+    await setup_cog._finish_setup(first, bot, stale)
+    assert (await guild_settings.get_settings(db, GUILD)).preset == "strict"
+    assert await setup_sessions.get(db, 63) is None  # 1 回目で完了している
+
+    # その間に、別の管理者が別の値へ変える。
+    await guild_settings.update_settings(db, GUILD, preset="relaxed")
+
+    second = _interaction()
+    await setup_cog._finish_setup(second, bot, stale)  # 押し直し（古い下書き）
+
+    # 古い下書き（strict）で巻き戻さない。押した人には保存していないことを伝える。
+    assert (await guild_settings.get_settings(db, GUILD)).preset == "relaxed"
+    embed = second.followup.send.await_args.kwargs["embed"]
+    assert "すでに保存が終わっています" in embed.title
+    second.edit_original_response.assert_not_awaited()

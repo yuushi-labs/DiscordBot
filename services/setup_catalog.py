@@ -1258,10 +1258,6 @@ def _apply_preflight(
     """
     feature_roles = role_ids.get(spec.key) or []
 
-    def _merge(reason: str) -> str:
-        """評価器が出した理由（例: 通知先が未設定）を消さずに、前提の問題を足す。"""
-        return f"{state.reason}／{reason}" if state.reason else reason
-
     def _blocking() -> bool:
         """その問題で「いま動かない」と言えるか（必須か、すでに ON で動いている機能）。"""
         return spec.requirement == REQUIRED or state.status is FeatureStatus.COMPLETE
@@ -1269,26 +1265,27 @@ def _apply_preflight(
     missing = [
         name for name in blocking_permissions(spec, role_ids=feature_roles) if name in preflight.missing_permissions
     ]
+    # 権限不足で戻らず、**チャンネル・ロールの問題も同時に集める**（一つ直すたびに
+    # チェックリストを開き直さずに済むように）。
+    problems: list[str] = []
     if missing:
         shown = "・".join(f"「{setup_preflight.permission_label(name)}」" for name in missing)
-        reason = _merge(f"Bot に {shown} の権限がありません。サーバー設定 → ロール で付けてください。")
-        if _blocking():
-            return FeatureState(FeatureStatus.MISSING_PERMISSION, state.detail, reason)
-        return FeatureState(state.status, state.detail, reason)
-
+        problems.append(f"Bot に {shown} の権限がありません。サーバー設定 → ロール で付けてください。")
     channel_id = channel_ids.get(spec.key)
     if channel_id is not None and channel_id in preflight.channel_problems:
-        reason = _merge(preflight.channel_problems[channel_id])
-        if _blocking():
-            return FeatureState(FeatureStatus.MANUAL, state.detail, reason)
-        return FeatureState(state.status, state.detail, reason)
-
+        problems.append(preflight.channel_problems[channel_id])
     for role_id in feature_roles:
         if role_id in preflight.role_problems:
-            reason = _merge(preflight.role_problems[role_id])
-            if _blocking():
-                return FeatureState(FeatureStatus.MANUAL, state.detail, reason)
+            problems.append(preflight.role_problems[role_id])
+    if problems:
+        reason = state.reason
+        for problem in dict.fromkeys(problems):
+            reason = f"{reason}／{problem}" if reason else problem
+        if not _blocking():
             return FeatureState(state.status, state.detail, reason)
+        # 状態は優先順（権限不足を優先し、それ以外は要手動対応）。
+        status = FeatureStatus.MISSING_PERMISSION if missing else FeatureStatus.MANUAL
+        return FeatureState(status, state.detail, reason)
     return state
 
 

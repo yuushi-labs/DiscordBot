@@ -907,7 +907,26 @@ async def _finish_setup(interaction: discord.Interaction, bot: DiscordBot, sessi
     # **画面の描き直しと結果の表示はロックの外で行う**（チェックリストの集計はギルドの
     # ライブ状態を読むため、待たせると他の保存が詰まる）。
     async with _setup_lock(interaction.guild.id):
-        result = await _finish_setup_locked(interaction, bot, session)
+        # ロック待ちの間に、完了操作の連打や別の保存がセッションを消している・書き換えている
+        # ことがある。押下時に読んだ古い下書きで保存すると、その間に別の管理者が変えた値を
+        # 古い値へ戻してしまう（結果は「保存しました」と出てしまう）。ロックを取った後に
+        # 読み直し、消えていれば保存しない。
+        latest = await setup_sessions.get(bot.db, session.message_id)
+        if latest is None:
+            # 古い入力内容は保存しない（別の操作の結果を巻き戻さない）。
+            try:
+                await interaction.followup.send(
+                    embed=info_embed(
+                        "この画面の設定はすでに保存が終わっています",
+                        "押したときの古い入力内容は保存していません。"
+                        "続けるときはダッシュボードからもう一度開いてください。",
+                    ),
+                    ephemeral=True,
+                )
+            except Exception:
+                logger.exception("完了済みのお知らせを送れませんでした guild=%s", interaction.guild.id)
+            return
+        result = await _finish_setup_locked(interaction, bot, latest)
     if result is None:
         # 保存そのものに失敗した（理由は `_finish_setup_locked` が知らせている）。
         return

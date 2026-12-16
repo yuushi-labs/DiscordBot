@@ -1251,3 +1251,42 @@ def test_webhook_auto_delete_reports_a_thread_that_is_not_exempt():
     assert item.status is setup_catalog.FeatureStatus.MANUAL
     assert "<#31>" in item.reason
     assert "<#30>" not in item.reason
+
+
+def test_a_missing_permission_reason_also_carries_the_channel_problem():
+    """権限不足で戻らず、同じ機能のチャンネルの問題も理由に集める（一度に直せるように）。"""
+    snapshot = _snapshot(
+        bot_permissions=ALL_BITS & ~BITS["send_messages"],
+        features={"logging": {"configured": True, "enabled": True, "log_channel_id": LOG_CHANNEL}},
+        channels=[{"id": LOG_CHANNEL, "name": "mod-log", "type": "text", "private": False, "bot_can_send": True}],
+    )
+    item = _status(snapshot, "audit_log")
+
+    assert item.status is setup_catalog.FeatureStatus.MISSING_PERMISSION
+    assert "権限がありません" in item.reason
+    assert "非公開" in item.reason  # チャンネルの問題（公開チャンネル）も入る
+
+
+def test_a_role_problem_is_not_hidden_by_a_missing_permission():
+    """ロールの問題も、権限不足と同時に理由へ入る（状態は権限不足を優先）。"""
+    snapshot = _snapshot(
+        bot_permissions=ALL_BITS & ~BITS["send_messages"],
+        features={
+            "verify": {
+                "configured": True,
+                "enabled": True,
+                "posted": True,
+                "posted_channel_id": LOG_CHANNEL,
+                "message_id": 5,
+                "mode": "button",
+                "verified_role_id": 77,
+                "unverified_role_id": None,
+                "posted_present": True,
+            }
+        },
+    )
+    item = _status(snapshot, "verify")
+
+    assert item.status is setup_catalog.FeatureStatus.MISSING_PERMISSION
+    assert "権限がありません" in item.reason
+    assert "ロール `77` が見つかりません" in item.reason
