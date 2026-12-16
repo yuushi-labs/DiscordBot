@@ -442,8 +442,10 @@ async def update_settings(
     比較し、同じときだけ再検証を省く（検証後に構成が変わっていたら解除しない）。
     `quarantine_requires_dry_run` は、呼び出し側が「ドライラン ON（お試し監視）のまま
     隔離ロールを設定する」前提で検証したことを表す。保存トランザクション内でドライランが
-    OFF に変わっていたら隔離ロールだけを壊さない（認可・隔離の再検証を経ていない値を
-    実際の処置が動く状態にしない。他の項目は保存する）。
+    OFF に変わっていたら隔離ロールだけを書かない（認可・隔離の再検証を経ていない値を
+    実際の処置が動く状態にしない。他の項目は保存する）。同じ保存で `dry_run` を OFF にする
+    経路は、この引数ではなく解除の認可（`dry_run_disable_authorized`）と再検証で扱う
+    （このガードは**同時の別の保存**がドライランを OFF にした場合のためのもの）。
     """
     if ai_fields_authorized is not None:
         # 呼び出し側が「書き込み時点で管理者の承認を得た」AI 項目だけを保存する。
@@ -497,11 +499,18 @@ async def update_settings(
             else current.quarantine_role_id
         )
         new_dry_run = bool(fields.get("dry_run", current.dry_run))
-        if quarantine_requires_dry_run and "quarantine_role_id" in fields and quarantine_id and not new_dry_run:
-            # 呼び出し側は「ドライラン ON のまま隔離ロールを設定する」前提で検証している。
-            # 検証の後・ここまでの間に別の保存がドライランを OFF にしていたら、その前提は
-            # 崩れている（この値は解除の認可・隔離ロールの再検証を経ていない）。隔離ロールは
-            # 書かず、他の項目だけを保存する（呼び出し側は保存結果の照合で「できなかった」と知る）。
+        if (
+            quarantine_requires_dry_run
+            and "quarantine_role_id" in fields
+            and "dry_run" not in fields
+            and quarantine_id
+            and not new_dry_run
+        ):
+            # 呼び出し側は「ドライラン ON のまま隔離ロールを設定する」前提で検証している
+            # （この保存では `dry_run` を変えない）。保存トランザクション内で別の保存が
+            # ドライランを OFF にしていたら、その前提は崩れているので隔離ロールは書かず、
+            # 他の項目だけを保存する（同じ保存で `dry_run` を OFF にする認可済みの経路は、
+            # 下の解除の検証に任せる）。
             fields.pop("quarantine_role_id")
             quarantine_id = current.quarantine_role_id
         if current.dry_run and not new_dry_run and quarantine_id:

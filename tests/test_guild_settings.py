@@ -148,3 +148,20 @@ async def test_a_quarantine_role_still_saves_while_dry_run_is_on(db):
 
     assert saved.quarantine_role_id == 9
     assert (await get_settings(db, 100)).quarantine_role_id == 9
+
+
+async def test_the_dry_run_guard_does_not_block_an_authorized_same_call_release(db):
+    """同じ保存でドライランを OFF にする（認可済み）経路では、隔離ロールの保存を止めない。"""
+    saved = await update_settings(
+        db,
+        100,
+        dry_run=False,
+        quarantine_role_id=9,
+        # 呼び出し側は解除の認可と隔離ロールの検証を済ませている。
+        dry_run_disable_authorized=True,
+        dry_run_disable_role_validated=True,
+        quarantine_requires_dry_run=True,
+    )
+
+    assert saved.dry_run is False
+    assert saved.quarantine_role_id == 9
