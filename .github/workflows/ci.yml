@@ -34,10 +34,10 @@ jobs:
         run: ruff check .
       - name: 整形チェック（ruff format --check）
         run: ruff format --check .
-      # 並列実行（xdist）とカバレッジ計測を付ける。下限は余裕を持たせた 60% で、
-      # これを下回ったときだけ CI を止める（現状は約 70%）。
+      # 並列実行（xdist）とカバレッジ計測を付ける。下限（ratchet）は pyproject.toml の
+      # `[tool.coverage.report] fail_under` を唯一の情報源にして両バージョンで強制する。
       - name: テスト（pytest）
-        run: python -m pytest -q -n auto --cov --cov-report=term-missing --cov-report=xml:coverage.xml --cov-fail-under=60
+        run: python -m pytest -q -n auto --cov --cov-report=term-missing --cov-report=xml:coverage.xml
       - name: カバレッジをジョブのサマリへ
         if: ${{ !cancelled() && matrix.python-version == '3.12' }}
         run: |
@@ -71,19 +71,19 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           pip install -r requirements.txt -r requirements-dev.txt
-      # 対象は pyproject.toml の [tool.mypy] files（現在は services/ のみ）。
-      # 型エラーが残っているファイルは同ファイルの [[tool.mypy.overrides]] で除外してある。
+      # 対象は pyproject.toml の [tool.mypy] files（現在は services/ と web/）。
+      # 除外ファイルは無く、型エラー 0 件を保つ（残るは段階導入の最後の cogs/）。
       - name: 型チェック（mypy）
         run: python -m mypy
 
   audit:
-    # 依存の既知の脆弱性を確認する。PyPI 側の新規公開や誤検知で PR を止めないよう、
-    # このジョブは失敗しても全体を失敗にしない（結果はログで見る）。
-    # 本気で止めたくなったら continue-on-error を外し、branch protection の必須に加える。
-    name: 依存の脆弱性（pip-audit・参考）
+    # 依存の既知の脆弱性を確認する。例外が必要な場合は期限・理由を明記し、
+    # `--ignore-vuln` で一時除外する。
+    # 既知の脆弱性があれば CI を止める。
+    name: 依存の脆弱性（pip-audit）
     runs-on: ubuntu-latest
     timeout-minutes: 10
-    continue-on-error: true
+    # continue-on-error: false（CI ゲート有効化）
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5

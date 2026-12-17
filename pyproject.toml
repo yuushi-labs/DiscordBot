@@ -5,13 +5,9 @@ testpaths = ["tests"]
 
 # === カバレッジ（CI で計測し、レポートを artifact に残す）===
 # `pytest --cov` だけで下の source を対象にする。
-# 下限（ratchet）は `[tool.coverage.report] fail_under` を唯一の情報源にし、下がり続けないように
-# 引き上げていく（実測は 2026-12 時点で 76.55%・Python 3.12 / branch 込み）。
-# 注: `.github/workflows/ci.yml` はまだ pytest に `--cov-fail-under=60` を直接渡していて、
-# CLI の指定が pyproject より優先される（pytest ステップの判定は 60% のまま）。
-# 数値を 1 か所に寄せる 1 行の変更は workflows 権限が必要なため、ゆうし対応枠に残している。
-# TODO(ゆうし): `.github/workflows/ci.yml` の pytest から `--cov-fail-under=60` を外し、
-# この `fail_under` を唯一の判定にしてから、次の引き上げ（77 以上）を検討する。
+# 下限（ratchet）は `[tool.coverage.report] fail_under` を唯一の情報源にし、CI（Python 3.11 / 3.12 の両方）が
+# この値で判定する。下がり続けないように引き上げていく（実測は 2026-12 時点で 76.55%・Python 3.12 / branch 込み）。
+# 次の引き上げ（77 以上）を検討するときも、テストを足して実測を確認してからこの値も上げる（下げるのは緊急時だけ）。
 [tool.coverage.run]
 source = ["cogs", "services", "web", "config"]
 branch = true

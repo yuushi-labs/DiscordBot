@@ -129,9 +129,9 @@ GitHub Actions（[`.github/workflows/ci.yml`](.github/workflows/ci.yml)）で、
 
 | ジョブ | 内容 | 失敗したとき |
 | --- | --- | --- |
-| `test (Python 3.11 / 3.12)` | `ruff check`・`ruff format --check`・`pytest -n auto --cov`（カバレッジは下限 60%。サマリと artifact にも保存） | CI が赤になる（ブランチ保護で必須にすればマージを止められる） |
+| `test (Python 3.11 / 3.12)` | `ruff check`・`ruff format --check`・`pytest -n auto --cov`（カバレッジの下限は `pyproject.toml` の `[tool.coverage.report] fail_under` で強制し、Python 3.11 / 3.12 の両方で判定。サマリと artifact にも保存） | CI が赤になる（ブランチ保護で必須にすればマージを止められる） |
 | `typecheck (mypy)` | `mypy`（対象は `pyproject.toml` の `[tool.mypy]`。現在は `services/` と `web/`） | CI が赤になる（同上） |
-| `依存の脆弱性（pip-audit・参考）` | `pip-audit` で、入れた環境の依存を監査 | 赤にならない（`continue-on-error`。結果はログで見る） |
+| `依存の脆弱性（pip-audit）` | `pip-audit` で、入れた環境の依存を監査 | CI が赤になる（既知の脆弱性があれば止める） |
 
 ローカルでは同じコマンドで確かめられます。
 
@@ -147,8 +147,9 @@ pip-audit                            # 入れた環境の依存を監査
 - **型チェックは段階導入**です。対象は `pyproject.toml` の `[tool.mypy] files` で決めており、
   現在は `services/` と `web/`（どちらも除外なしで型エラー 0 件）です。段階導入の最後として、
   次は `cogs/` へ広げます。新しいファイルは自動で検査対象になります。
-- **カバレッジ**は `--cov` で計測し、CI では**下限 60%** を下回ったときだけ失敗します
-  （現在は約 70%）。どこが未テストかは `term-missing` の列と `coverage.xml`（artifact）で見られます。
+- **カバレッジ**は `--cov` で計測し、CI では `pyproject.toml` の `[tool.coverage.report] fail_under`
+  （現在は **76%**・小数点以下も判定）を下回ったときに失敗します（実測は約 76.6%）。
+  どこが未テストかは `term-missing` の列と `coverage.xml`（artifact）で見られます。
 - SQLite の WAL・非同期テストの設定は `pyproject.toml`（`[tool.pytest.ini_options]`）にあります。
 
 ## ステータス
