@@ -1244,15 +1244,42 @@ async def test_create_ticket_releases_a_slot_when_the_closed_channel_is_not_cach
     guild = FakeGuild()  # チャンネルはキャッシュにも REST にも無い
     guild.channels.pop(CHANNEL_ID, None)
     guild.fetched.pop(CHANNEL_ID, None)
-    reopened = FakeMember(guild, member_id=OTHER_USER)
-    guild.members.append(reopened)
-    interaction = _interaction(FakeClient(db), guild, reopened)
+    creator = FakeMember(guild, member_id=CREATOR)
+    guild.members.append(creator)
+    client = FakeClient(db, guild=guild)
+    client.fetch_channel = AsyncMock(side_effect=client.fetch_channel)
+    interaction = _interaction(client, guild, creator)
 
     await _press_create(interaction)
 
+    assert client.fetch_channel.await_args.args == (CHANNEL_ID,), "終了済みチャンネルは取り直して確認する"
     assert guild.created, "終了済みチケットの枠が空いたので、新しいチケットを作れる"
+    reopened = await ticket_service.get_open_by_user(db, GUILD, CREATOR)
+    assert reopened is not None and reopened.channel_id != closed.channel_id
     stored = await ticket_service.get_by_channel(db, closed.channel_id)
     assert stored is not None and stored.status == "closed"
+
+
+async def test_create_ticket_refuses_while_the_closed_channel_still_exists(db):
+    """終了済みチケットのチャンネルが残っている間は、同じ人が二重に作れない。"""
+    await _make_panel(db, support_role_ids=[])
+    await _open_ticket(db)
+    await ticket_service.close_ticket(db, CHANNEL_ID, CREATOR)
+    guild = FakeGuild()
+    still_there = FakeChannel(CHANNEL_ID, guild=guild)
+    guild.channels[CHANNEL_ID] = still_there
+    creator = FakeMember(guild, member_id=CREATOR)
+    guild.members.append(creator)
+    client = FakeClient(db, guild=guild)
+    client.fetch_channel = AsyncMock(side_effect=client.fetch_channel)
+    interaction = _interaction(client, guild, creator)
+
+    await _press_create(interaction)
+
+    assert guild.created == []
+    assert "すでにチケットがあります" in _embed_text(_sent_embed(interaction))
+    # 終了処理が済んでいないチャンネルが残っているので、枠は解放しない。
+    assert client.fetch_channel.await_args.args == (CHANNEL_ID,)
 
 
 async def test_create_ticket_keeps_the_slot_when_the_channel_cannot_be_checked(db):

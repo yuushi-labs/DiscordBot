@@ -1611,6 +1611,9 @@ async def test_edit_warns_when_the_panel_message_cannot_be_edited(bot):
 
     embed = interaction.edit_original_response.await_args.kwargs["embed"]
     assert "⚠️ パネルを更新できませんでした" in [field.name for field in embed.fields]
+    # メッセージを更新できなくても、保存した内容（ロール解除）は DB に残る。
+    stored = await ticket_service.get_panel(bot.db, panel.message_id)
+    assert stored is not None and stored.support_role_ids == []
 
 
 async def test_edit_refuses_a_panel_channel_that_is_not_text(bot):
@@ -1744,14 +1747,17 @@ async def test_menu_refuses_buttons_while_the_install_is_in_progress(bot):
     sent.id = 987654321098765433
     channel.send = AsyncMock(side_effect=slow_send)
     task = asyncio.create_task(_button(view, "設置する").callback(_interaction(user=member, guild=guild, db=bot.db)))
-    await started.wait()
-    other = _interaction(user=member, guild=guild, db=bot.db)
-    await _button(view, "閉じる").callback(other)
+    try:
+        # 停止したまま CI を止めないよう、待機と後片付けには上限を置く。
+        await asyncio.wait_for(started.wait(), timeout=5)
+        other = _interaction(user=member, guild=guild, db=bot.db)
+        await _button(view, "閉じる").callback(other)
 
-    embed = other.response.send_message.await_args.kwargs["embed"]
-    assert "設置しています" in embed.title
-    release.set()
-    await task
+        embed = other.response.send_message.await_args.kwargs["embed"]
+        assert "設置しています" in embed.title
+    finally:
+        release.set()
+        await asyncio.wait_for(task, timeout=5)
     channel.send.assert_awaited_once()
 
 
@@ -1852,9 +1858,11 @@ async def test_save_refuses_when_the_channel_view_was_revoked_while_waiting(bot,
 async def test_edit_save_warns_about_roles_above_the_bot(bot):
     """Bot より上のロールは警告を添えて保存する（通知が届かない設定を黙って残さない）。"""
     cog = bot.get_cog("Tickets")
-    low = _role(50, position=70)
+    # 既存の保存値（50）とは別の、Bot より上位のロール（60）を選び直す。
+    saved = _role(50)
+    high = _role(60, position=70)
     channel = _channel()
-    guild = _guild([low], channels=[channel])
+    guild = _guild([saved, high], channels=[channel])
     member = _member()
     panel = await _make_panel(bot)
     view = cog._build_panel_view(
@@ -1867,13 +1875,13 @@ async def test_edit_save_warns_about_roles_above_the_bot(bot):
         panel=panel,
     )
 
-    interaction = _interaction(user=member, guild=guild, db=bot.db, data={"values": ["50"]})
+    interaction = _interaction(user=member, guild=guild, db=bot.db, data={"values": ["60"]})
     await _role_select(view).callback(interaction)
 
     embed = interaction.edit_original_response.await_args.kwargs["embed"]
     assert "⚠️ 注意" in [field.name for field in embed.fields]
     stored = await ticket_service.get_panel(bot.db, panel.message_id)
-    assert stored is not None and stored.support_role_ids == [50]
+    assert stored is not None and stored.support_role_ids == [60]
 
 
 async def test_create_menu_reports_the_draft_when_the_channel_cannot_be_checked(bot):
