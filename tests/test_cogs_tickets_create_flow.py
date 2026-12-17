@@ -1175,8 +1175,15 @@ async def test_close_confirm_marks_a_truncated_conversation(db):
     fields = " ".join(f"{field.name}: {field.value}" for field in log.sent[0]["embed"].fields)
     assert "会話ログの上限" in fields
     assert str(ticket_service.MAX_TRANSCRIPT_MESSAGES) in fields
-    transcript = log.sent[0]["file"]
-    assert transcript.filename.endswith(".md")
+    transcript_file = log.sent[0]["file"]
+    assert transcript_file.filename.endswith(".md")
+    # 警告だけでなく、本文が実際に保存されていること（本文の受け渡しが欠けないように）。
+    body = transcript_file.fp.getvalue().decode("utf-8")
+    lines = body.splitlines()
+    assert "> 発言 0" in lines
+    assert "> 発言 499" in lines
+    assert "> 発言 500" not in lines
+    assert body.count("**作成者**") == ticket_service.MAX_TRANSCRIPT_MESSAGES
 
 
 async def test_close_confirm_does_not_trust_a_cached_private_log_channel(db):

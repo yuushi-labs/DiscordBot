@@ -1377,7 +1377,8 @@ async def _enable_audit(bot) -> None:
 def _panel_button() -> discord.ui.Button:
     """認証パネルの「✅ 認証する」ボタン（`custom_id` で探す）。"""
     view = VerifyPanelView()
-    (button,) = [child for child in view.children if child.custom_id == "verify:panel:start"]
+    button = next((child for child in view.children if child.custom_id == "verify:panel:start"), None)
+    assert button is not None, "認証パネルに `verify:panel:start` のボタンがありません"
     return button
 
 
