@@ -696,18 +696,6 @@ def _form_id_list(form: Any, name: str, *, field_name: str) -> list[int]:
     return _require_int_list(values, field_name=field_name)
 
 
-def _to_int_list(value: Any) -> list[int]:
-    if value is None:
-        return []
-    items = value if isinstance(value, list) else str(value).replace("、", ",").replace(" ", ",").split(",")
-    result: list[int] = []
-    for item in items:
-        number = _to_int(item)
-        if number is not None and number not in result:
-            result.append(number)
-    return result
-
-
 def _clean_overrides(payload: dict[str, Any]) -> dict[str, Any]:
     overrides: dict[str, Any] = {}
     decay = payload.get("decay_per_minute")
