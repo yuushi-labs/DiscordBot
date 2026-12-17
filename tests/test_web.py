@@ -1457,7 +1457,8 @@ def test_login_is_refused_before_touching_sessions_when_the_session_secret_is_un
     """セッション秘密が空のままなら、code を使い捨てず・既存セッションも消さずに戻す。"""
     from services import sessions as session_store
 
-    app = create_app(settings=web_settings(seeded.parent), oauth_client=FakeOAuth())
+    oauth = FakeOAuth()
+    app = create_app(settings=web_settings(seeded.parent), oauth_client=oauth)
 
     async def seed_session() -> None:
         database = Database(seeded)
@@ -1488,22 +1489,44 @@ def test_login_is_refused_before_touching_sessions_when_the_session_secret_is_un
         assert callback.status_code == 302
         assert callback.headers["location"] == "/login?error=session_secret"
         # code を使い捨てず、既存セッションも削除せず、新しいセッションも作らない。
+        assert oauth.exchanged == []
         assert session_rows() == 1
         assert "セッション鍵の解決" in client.get("/login?error=session_secret").text
 
 
 def test_dev_login_is_refused_before_touching_sessions_when_the_session_secret_is_unresolved(seeded):
     """開発用ログインも、秘密が未解決なら既存セッションを消さずに戻す。"""
+    from services import sessions as session_store
+
     app = create_app(
         settings=web_settings(seeded.parent, dev_token="d" * 20, dev_token_allow_remote=True),
         oauth_client=FakeOAuth(),
     )
+
+    async def seed_session() -> None:
+        database = Database(seeded)
+        await database.connect()
+        try:
+            # `/auth/dev` はログイン時に同じ利用者のセッションを消すため、消されたかを見る。
+            await session_store.create(
+                database,
+                "existing-dev-session",
+                user_id="dev",
+                name="開発モード",
+                csrf="csrf",
+                dev=True,
+            )
+        finally:
+            await database.close()
+
+    asyncio.run(seed_session())
     with TestClient(app) as client:
         app.state.session_secret = ""
         response = client.post("/auth/dev", data={"token": "d" * 20}, follow_redirects=False)
         assert response.status_code == 302
         assert response.headers["location"] == "/login?error=session_secret"
-        assert _session_count(seeded) == 0
+        # 既存セッションを消さず、新しいセッションも作らない。
+        assert _session_count(seeded) == 1
 
 
 async def test_expired_sessions_are_ignored_and_cleaned(tmp_path):

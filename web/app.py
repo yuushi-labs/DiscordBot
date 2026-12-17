@@ -727,9 +727,14 @@ def _clean_overrides(payload: dict[str, Any]) -> dict[str, Any]:
     thresholds = payload.get("thresholds") or {}
     if not isinstance(thresholds, dict):
         raise ValueError("しきい値はオブジェクトで指定してください。")
-    cleaned_thresholds: dict[str, float] = {}
+    cleaned_thresholds: dict[str, float | None] = {}
     for key in STAGE_LABELS:
         value = thresholds.get(key)
+        if value is None and key in thresholds:
+            # 明示的な `None` は「この段階のしきい値の上書きを外す」（プリセットの値に戻す）。
+            # `guild_settings.merge_overrides()` の `None`（解除）と同じ意味にそろえる。
+            cleaned_thresholds[key] = None
+            continue
         if value in (None, ""):
             continue
         try:
@@ -739,6 +744,95 @@ def _clean_overrides(payload: dict[str, Any]) -> dict[str, Any]:
     if cleaned_thresholds:
         overrides["thresholds"] = cleaned_thresholds
     return overrides
+
+
+def _as_rendered(number: float) -> str:
+    """画面（`web/templates/settings.html`）が `'%g' | format(...)` で出すのと同じ文字列にする。
+
+    しきい値の入力欄は `%g`（有効数字 6 桁）で丸めた値を出すため、保存済みの上書きが
+    小数以下を持つと画面の値も丸められる（例: `40.123456789` → `40.1235`）。
+    画面をそのまま送り返しただけの値を「未編集」と判定するには、保存値ではなく
+    画面に出ていた値で比べる必要がある。
+    """
+    return f"{number:g}"
+
+
+def normalize_preset_thresholds(current: guild_settings.GuildSettings, payload: dict[str, Any]) -> list[str]:
+    """厳しさ設定を変える送信で、未編集のしきい値をサーバー側でも新しい設定にそろえる。
+
+    設定画面の JS（`web/static/app.js`）は厳しさ設定を変えたとき、利用者が手を入れて
+    いないしきい値を新しいプリセットの値に書き換える。しかし JS が配信されない・無効・
+    実行前の送信や、画面を通さないリクエストでは、画面に出ていた旧プリセットの値が
+    そのまま `threshold_*` として届く。それを上書きとして保存すると、**全段階が旧設定の
+    値で固定されて選んだ厳しさ設定が効かなくなる**。
+
+    そこでプリセットが変わる送信では、しきい値が次のどちらかに一致する段階を「未編集」と
+    みなし、`None`（上書きの解除）に置き換えて新しいプリセットの値を効かせる。比較は
+    画面と同じ `%g` で丸めた値で行う（画面に出ていた値をそのまま送り返しただけの値を
+    未編集と判定するため。`_as_rendered()`）。
+
+    - 旧プリセットで実際に使われていた値（`thresholds_for(current.preset, current.overrides)`
+      ＝画面に出ていた値。既存の上書きを含む）
+    - 新しいプリセットの既定値（JS が書き換えたはずの値）
+
+    どちらの場合も「利用者がその段階を編集していない」と読める値なので、上書きを外して
+    新しいプリセットの値を適用する（＝その段階の判定値は新しいプリセットの値に変わる。
+    画面の「手を入れていないしきい値はその設定の値に切り替わります」と同じ振る舞い）。
+    別の値に入力し直した段階だけは上書きとして残す（段階順の検証は呼び出し側の保存で行う）。
+
+    `payload["thresholds"]` は**その場で書き換える**（該当段階を `None` にする。呼び出し側は
+    そのまま `apply_guild_settings()` に渡し、`_clean_overrides()` → `merge_overrides()` が
+    上書きの解除として扱う）。戻り値は未編集として外した段階の一覧（画面の保存・API の
+    保存の両方から呼ぶ）。
+    """
+    preset = payload.get("preset")
+    thresholds = payload.get("thresholds")
+    if preset is None or not isinstance(thresholds, dict) or not thresholds:
+        return []
+    preset = str(preset)
+    if preset == current.preset:
+        return []
+    if preset not in tuning.PRESET_MULTIPLIERS:
+        # 知らないプリセットは保存時に拒否する（ここで基準値を作らない）。
+        return []
+    old_effective = heat.thresholds_for(current.preset, current.overrides)
+    new_default = heat.thresholds_for(preset, None)
+    dropped: list[str] = []
+    for stage in list(thresholds):
+        try:
+            stage_key = heat.Stage(str(stage))
+        except ValueError:
+            continue
+        if stage_key not in old_effective:
+            # `Stage` には `none`（段階なし）もあるが、しきい値を持つ段階ではない。
+            # 実効しきい値に無い段階は触らず（保存側の `_clean_overrides()` が無視する）。
+            continue
+        raw = thresholds[stage]
+        if raw is None or (isinstance(raw, str) and not raw.strip()):
+            continue
+        try:
+            value = float(raw)
+        except (TypeError, ValueError):
+            # 数値でない値は保存時の検証で拒否する（ここでは触らない）。
+            continue
+        if not math.isfinite(value):
+            continue
+        rendered = _as_rendered(value)
+        unchanged = rendered == _as_rendered(old_effective[stage_key]) or rendered == _as_rendered(
+            new_default[stage_key]
+        )
+        if not unchanged:
+            continue
+        thresholds[stage] = None
+        dropped.append(str(stage_key))
+    if dropped:
+        logger.info(
+            "厳しさ設定を %s → %s に変えたため、未編集のしきい値をプリセットの値に切り替えます: %s",
+            current.preset,
+            preset,
+            ", ".join(dropped),
+        )
+    return dropped
 
 
 async def apply_guild_settings(
@@ -1179,6 +1273,10 @@ def create_app(
                 "csrf": session.csrf,
                 "presets": PRESETS,
                 "stage_labels": STAGE_LABELS,
+                # 厳しさ設定の倍率と標準のしきい値（設定画面のしきい値自動計算と、
+                # サーバー側の正規化が同じ定義を使う。数値を JS 側にも二重に持たない）。
+                "preset_multipliers": tuning.PRESET_MULTIPLIERS,
+                "standard_thresholds": tuning.STANDARD_THRESHOLDS,
                 "bot_status": bot_bridge.get_snapshot(),
                 "uptime": bot_bridge.uptime_seconds(),
                 "invite_url": build_invite_url(web_settings.client_id),
@@ -1661,6 +1759,9 @@ def create_app(
         guild = await write_guild_access(session, guild_id)
         database = db(request)
         current = await guild_settings.get_settings(database, guild_id)
+        # 厳しさ設定を変える送信では、クライアント JS が書き換えるはずのしきい値を
+        # サーバー側でもそろえる（JS が届かない送信で選んだプリセットが効かなくなるのを防ぐ）。
+        normalize_preset_thresholds(current, payload)
         # 並び順だけが違うロール送信は「変更なし」として捨てる（書き込みもしない）。
         # 権限のない利用者が、同時に入った管理者の変更を古い並びで上書きしないようにする。
         # ID の解釈は既存の保存経路と同じエラー扱いにする（不正な ID で 500 にしない）。
@@ -5168,6 +5269,10 @@ def create_app(
                 raise HTTPException(status_code=400, detail=f"{key} は配列で指定してください。")
         database = db(request)
         current = await guild_settings.get_settings(database, guild_id)
+        # 厳しさ設定を変える送信では、画面の保存と同じく、旧プリセットの値のままで届いた
+        # しきい値を上書きとして固定しない（設定を GET して PUT し直す使い方でプリセットが
+        # 効かなくなるのを防ぐ）。入力し直した値だけを上書きとして残す。
+        normalize_preset_thresholds(current, payload)
         # 並び順だけが違うロール指定は「変更なし」として捨てる（HTML の保存と同じ扱い）。
         # 認可（role_settings_changed）は数値に直した ID で比べるので、ここでも先に数値へ直す。
         # 直さずに比べると `["01"]` のような表記の違いで「変更」と読まれ、

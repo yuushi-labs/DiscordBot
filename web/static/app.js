@@ -298,7 +298,10 @@
 })();
 
 // 設定ページ：厳しさ設定を変えたら、しきい値を設定の倍率に合わせて切り替える
-// （標準の値を基準に、ゆるめ=1.5倍・厳格=0.65倍）。
+// （標準の値を基準に、ゆるめ=1.5倍・厳格=0.65倍。基準の値と倍率はテンプレートが
+// `data-base` / `data-multiplier` で渡す。数値を JS 側にも書くとサーバーの定義とずれる）。
+// サーバー側（`web/app.py` の `normalize_preset_thresholds`）も、この JS が届かない
+// 送信では同じ規則でしきい値をそろえる（二重に持たないための表示だけの処理）。
 // 対象の入力がないページでは何もしない。
 (function () {
   "use strict";
@@ -308,8 +311,6 @@
   if (!inputs.length || !radios.length) {
     return;
   }
-  var base = { delete: 4.0, warn: 7.0, timeout: 12.0, quarantine: 18.0, kick: 26.0, ban: 34.0 };
-  var multipliers = { relaxed: 1.5, standard: 1.0, strict: 0.65 };
   // 利用者が編集した入力は、厳しさ設定を変えても上書きしない。
   var edited = {};
   inputs.forEach(function (input) {
@@ -326,11 +327,15 @@
       if (!radio.checked) {
         return;
       }
-      var factor = multipliers[radio.value] || 1.0;
+      var factor = Number(radio.getAttribute("data-multiplier"));
+      if (!Number.isFinite(factor) || factor <= 0) {
+        return;
+      }
       inputs.forEach(function (input) {
         var key = input.getAttribute("data-stage");
-        if (key && base[key] !== undefined && !edited[key]) {
-          input.value = String(Math.round(base[key] * factor * 100) / 100);
+        var base = Number(input.getAttribute("data-base"));
+        if (key && Number.isFinite(base) && base >= 0 && !edited[key]) {
+          input.value = String(Math.round(base * factor * 100) / 100);
         }
       });
     });
