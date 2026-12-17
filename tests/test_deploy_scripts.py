@@ -343,18 +343,19 @@ def test_auto_update_rolls_back_with_pip_freeze_snapshot(deploy_env: DeployEnv):
 
 def test_auto_update_aborts_rollback_when_head_changed_by_another_update(deploy_env: DeployEnv):
     prev_sha = deploy_env.head(deploy_env.work)
-    deploy_env.commit_upstream({"main.py": "print('concurrent')\n"})
+    new_sha = deploy_env.commit_upstream({"main.py": "print('concurrent')\n"})
     concurrent_healthcheck = deploy_env.tmp_path / "concurrent-healthcheck.sh"
     _write_executable(
         concurrent_healthcheck,
         "#!/usr/bin/env bash\n"
         'printf \'healthcheck %s\\n\' "$*" >> "${MOCK_LOG}"\n'
-        'git -C "${MOCK_REPO}" reset --hard "${MOCK_FORCE_HEAD}" >/dev/null 2>&1\n'
+        'git -C "${MOCK_REPO}" -c user.name=test -c user.email=test@example.com commit --allow-empty -m concurrent >/dev/null 2>&1\n'
         "exit 1\n",
     )
-    result = deploy_env.run(HEALTHCHECK_SCRIPT=str(concurrent_healthcheck), MOCK_FORCE_HEAD=prev_sha)
+    result = deploy_env.run(HEALTHCHECK_SCRIPT=str(concurrent_healthcheck))
     assert result.returncode == 1
-    assert deploy_env.head(deploy_env.work) == prev_sha
+    head = deploy_env.head(deploy_env.work)
+    assert head not in (prev_sha, new_sha)
     assert "ロールバックを中止" in result.stderr
 
 

@@ -55,7 +55,11 @@ while [ "$#" -gt 0 ]; do
             shift
             ;;
         -h | --help)
-            sed -n '2,/^# （説明はここまで）/p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
+            if grep -q '^# （説明はここまで）$' "${BASH_SOURCE[0]}"; then
+                sed -n '2,/^# （説明はここまで）$/p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
+            else
+                printf 'deploy/healthcheck.sh（--quiet / --env-file / --unit が使えます）\n'
+            fi
             exit 0
             ;;
         *)

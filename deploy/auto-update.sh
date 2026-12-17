@@ -22,7 +22,7 @@
 #   PYTHON               依存更新・構文チェックに使う Python（既定 <repo>/.venv/bin/python）
 #   SYSTEMCTL            systemctl コマンド（既定 systemctl）
 #   USE_SUDO             1 なら再起動に sudo を使う（既定 1。root 実行時は使わない）
-#   SUDO                 再起動に使う sudo のコマンド列（空白区切り。既定 `sudo -n`。doas なら SUDO=doas）
+#   SUDO                 再起動に使う sudo のコマンド列（空白区切り。未指定・空なら `sudo -n`。doas なら SUDO=doas）
 #   HEALTHCHECK_SCRIPT   再起動後の確認スクリプト（既定 deploy/healthcheck.sh。無ければ is-active）
 #                        `--quiet --unit <UNIT>` 付きで呼ぶ
 #   HEALTHCHECK_TIMEOUT  再起動後に正常化を待つ秒数（既定 60）
@@ -101,17 +101,11 @@ case "${HEALTHCHECK_TIMEOUT}" in
         exit 2
         ;;
 esac
-case "${HEALTHCHECK_INTERVAL}" in
-    "" | *[!0-9]*)
-        printf 'HEALTHCHECK_INTERVAL は 1 以上の整数で指定してください: %s\n' "${HEALTHCHECK_INTERVAL}" >&2
-        exit 2
-        ;;
-esac
-# 確認の間隔は 0 だと busy loop になるため 1 以上を必須にする（タイムアウトの 0 = 制限なしとは別）。
-[ "${HEALTHCHECK_INTERVAL}" -ge 1 ] || {
-    printf 'HEALTHCHECK_INTERVAL は 1 以上で指定してください: %s\n' "${HEALTHCHECK_INTERVAL}" >&2
+# 確認の間隔は 0 だと busy loop になるため 1 以上の整数を必須にする（タイムアウトの 0 = 制限なしとは別）。
+if ! [[ "${HEALTHCHECK_INTERVAL}" =~ ^[0-9]+$ ]] || [ "$((10#${HEALTHCHECK_INTERVAL}))" -lt 1 ]; then
+    printf 'HEALTHCHECK_INTERVAL は 1 以上の整数で指定してください: %s\n' "${HEALTHCHECK_INTERVAL}" >&2
     exit 2
-}
+fi
 for timeout_name in GIT_TIMEOUT BACKUP_TIMEOUT PIP_TIMEOUT CHECK_TIMEOUT; do
     timeout_value=${!timeout_name}
     case "${timeout_value}" in
@@ -130,7 +124,7 @@ if [ "${USE_SUDO}" != "0" ] && [ "$(id -u)" -ne 0 ]; then
 else
     USE_SUDO=0
 fi
-SUDO=${SUDO-sudo -n}
+SUDO=${SUDO:-sudo -n}
 SUDO_ARGS=()
 if [ "${USE_SUDO}" = "1" ] && [ -n "${SUDO}" ]; then
     read -r -a SUDO_ARGS <<< "${SUDO}" || true
@@ -191,19 +185,21 @@ capture_ready_log_offset() {
 # 再起動後に Bot が Discord へ接続したか（ログに READY_PATTERN が現れたか）を確かめる。
 # ログファイルが読めない環境では確認をスキップする（Cookie の期限に依存せず接続まで見るため）。
 ready_log_ready() {
-    if [ -z "${READY_LOG_OFFSET}" ]; then
+    # 起動時点で読めなかった場合と同じく、途中で読めなくなった場合もログ確認はしない（healthcheck に任せる）。
+    if [ -z "${READY_LOG_OFFSET}" ] || [ ! -r "${READY_LOG_FILE}" ]; then
         return 0
     fi
     local size
     size=$(wc -c < "${READY_LOG_FILE}" 2>/dev/null || printf '')
     size=${size//[[:space:]]/}
     case "${size}" in
-        "" | *[!0-9]*) return 1 ;;
+        "" | *[!0-9]*) return 0 ;;
     esac
     size=$((10#${size}))
     local offset=${READY_LOG_OFFSET}
     if [ "${size}" -lt "${offset}" ]; then
-        # ログがローテーションされた（切り詰め・入れ替え）ので先頭から探す。
+        # ログがローテーションされた（copytruncate の切り詰め、または新しいファイルへの入れ替え）。
+        # 新しいファイルの中身は切り詰め・入れ替え以降の書き込みだけなので、先頭から探してよい。
         offset=0
     fi
     tail -c +"$((offset + 1))" "${READY_LOG_FILE}" 2>/dev/null | grep -qF -- "${READY_PATTERN}"
@@ -255,7 +251,7 @@ rollback_and_exit() {
     # 別の更新（Discord の /update など）で HEAD が進んでいたら、その更新を消さないよう何もしない。
     local current_sha
     current_sha=$(run_git rev-parse HEAD 2>/dev/null || true)
-    if [ "${current_sha}" != "${NEW_SHA}" ]; then
+    if [ "${current_sha}" != "${NEW_SHA}" ] && [ "${current_sha}" != "${PREV_SHA}" ]; then
         fail "ロールバックを中止しました: HEAD が別の更新で ${current_sha:0:7} に変わっています（${NEW_SHA:0:7} と ${PREV_SHA:0:7} を手で確認してください）: ${reason}"
     fi
     local rollback_dirty
@@ -400,7 +396,8 @@ main() {
         # pull が途中で失敗して作業ツリーだけ変わっている場合に備え、確認した時点のコミットへ戻す。
         local after_failed_pull
         after_failed_pull=$(run_git rev-parse HEAD 2>/dev/null || true)
-        if [ "${after_failed_pull}" = "${prev_sha}" ]; then
+        if [ "${after_failed_pull}" = "${prev_sha}" ] || [ "${after_failed_pull}" = "${remote_sha}" ]; then
+            # この pull が動かし得るのは prev_sha / remote_sha だけ。別のコミットなら触らない。
             run_git reset --hard "${prev_sha}" >/dev/null 2>&1 || true
         fi
         fail "git pull --ff-only に失敗しました: ${pull_out}"
