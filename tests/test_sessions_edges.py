@@ -1,76 +1,124 @@
 """`services/sessions.py` の壊れた値・境界の扱い（復号失敗・空 ID・鍵の移行）。
 
 セッションは Web の認証そのものなので、壊れた保存値で例外にせず「認証しない」側へ
-倒れること（fail-closed）と、旧形式（平文トークン・`app_meta` の鍵）の移行が
-途中で失敗してもログインを止めないことを固定する。
+倒れること（fail-closed）と、旧形式（`enc:v1:` の独自暗号・平文トークン）を
+読まない・書き換えないことを固定する。
 """
 
 from __future__ import annotations
 
 import base64
-import hashlib
-import hmac
 
 import pytest
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
 from services import sessions
 
 
-def _encrypted_with_plaintext(plain: bytes, *, secret: str, salt: str) -> str:
-    """`plain` に復号される暗号文を、正しい鍵とタグで組み立てる（復号の境界用）。
+def _sealed(
+    plain: bytes,
+    *,
+    secret: str = "secret",
+    salt: str = "salt",
+    nonce: bytes = b"\x00" * sessions.NONCE_BYTES,
+) -> str:
+    """`plain` に復号される `enc:v2:` の暗号文を組み立てる（復号の境界用）。"""
+    key = sessions._derive_key(secret, salt)  # noqa: SLF001 - 復号の境界を作るため内部関数を使う
+    sealed = AESGCM(key).encrypt(nonce, plain, sessions._aad(salt))  # noqa: SLF001
+    return sessions.ENCRYPTED_PREFIX + base64.urlsafe_b64encode(nonce + sealed).decode("ascii")
 
-    復号は「暗号文 XOR 鍵ストリーム」なので、復号結果を狙ったバイト列にするには
-    先に鍵ストリームと XOR した値を暗号文として入れる（そのまま入れると別のバイト列になる）。
-    """
-    key = sessions._token_key(secret, salt)  # noqa: SLF001 - 復号の境界を作るため内部関数を使う
-    nonce = b"\x00" * 16
-    cipher = bytes(a ^ b for a, b in zip(plain, sessions._keystream(key, nonce, len(plain)), strict=False))
-    tag = hmac.new(key, b"tag" + nonce + cipher, hashlib.sha256).digest()[:16]
-    return sessions.ENCRYPTED_PREFIX + base64.urlsafe_b64encode(nonce + cipher + tag).decode("ascii")
+
+def _flipped(value: str, index: int) -> str:
+    """`enc:v2:` の暗号文の `index` バイト目を反転させる（改ざんの再現）。"""
+    body = value[len(sessions.ENCRYPTED_PREFIX) :]
+    raw = bytearray(base64.urlsafe_b64decode(body.encode("ascii")))
+    raw[index] ^= 0x01
+    return sessions.ENCRYPTED_PREFIX + base64.urlsafe_b64encode(bytes(raw)).decode("ascii")
 
 
 def test_encrypt_and_decrypt_round_trip():
     encrypted = sessions.encrypt_token("discord-access-token", "secret", "salt")
-    assert encrypted.startswith(sessions.ENCRYPTED_PREFIX)
+    assert encrypted.startswith("enc:v2:")
     assert encrypted != "discord-access-token"
     assert sessions.decrypt_token(encrypted, "secret", "salt") == "discord-access-token"
 
 
-def test_encrypt_token_passes_through_when_key_or_value_is_missing():
-    # 鍵が無い・トークンが空のときは暗号化しない（従来の平文のまま）。
+def test_encrypt_token_uses_a_fresh_nonce_every_time():
+    # 同じ平文・同じ鍵・同じ salt でも、毎回新しい nonce で出力が変わる。
+    first = sessions.encrypt_token("discord-access-token", "secret", "salt")
+    second = sessions.encrypt_token("discord-access-token", "secret", "salt")
+    assert first != second
+    assert sessions.decrypt_token(first, "secret", "salt") == "discord-access-token"
+    assert sessions.decrypt_token(second, "secret", "salt") == "discord-access-token"
+
+
+def test_encrypt_token_returns_an_empty_string_for_an_empty_token():
+    # dev セッションはトークンを持たない（空のまま保存する）。
     assert sessions.encrypt_token("", "secret", "salt") == ""
-    assert sessions.encrypt_token("token", "", "salt") == "token"
+    assert sessions.encrypt_token("", "", "salt") == ""
+
+
+def test_encrypt_token_refuses_to_return_plaintext_without_a_secret():
+    # 平文を返すフォールバックは無い（非空のトークンには鍵が必須）。
+    with pytest.raises(ValueError):
+        sessions.encrypt_token("token", "", "salt")
 
 
 def test_decrypt_token_treats_broken_values_as_missing():
     assert sessions.decrypt_token(None, "secret", "salt") is None
     assert sessions.decrypt_token("", "secret", "salt") is None
-    # 平文（旧形式）はそのまま返す（呼び出し側が暗号化へ移行する）。
-    assert sessions.decrypt_token("plain-token", "secret", "salt") == "plain-token"
+    # 平文（移行前の行）はもう読まない。
+    assert sessions.decrypt_token("plain-token", "secret", "salt") is None
+    # 旧形式（HMAC-XOR の `enc:v1:`）も読まない。
+    legacy = "enc:v1:" + base64.urlsafe_b64encode(b"\x00" * 32 + b"legacy").decode("ascii")
+    assert sessions.decrypt_token(legacy, "secret", "salt") is None
     # 暗号文なのに鍵が無い。
-    assert sessions.decrypt_token(sessions.ENCRYPTED_PREFIX + "AAAA", "", "salt") is None
+    encrypted = sessions.encrypt_token("token", "secret", "salt")
+    assert sessions.decrypt_token(encrypted, "", "salt") is None
     # base64 として壊れている。
     assert sessions.decrypt_token(sessions.ENCRYPTED_PREFIX + "!!!not-base64!!!", "secret", "salt") is None
-    # 短すぎる（nonce + tag に満たない）。
+    # 短すぎる（nonce + 認証タグに満たない）。
     short = base64.urlsafe_b64encode(b"0123456789").decode("ascii")
     assert sessions.decrypt_token(sessions.ENCRYPTED_PREFIX + short, "secret", "salt") is None
+    # 文字列でない値（TEXT 以外が入った行）。
+    assert sessions.decrypt_token(b"enc:v2:AAAA", "secret", "salt") is None  # type: ignore[arg-type]
 
 
-def test_decrypt_token_rejects_tampered_ciphertext():
+def test_decrypt_token_rejects_tampering():
+    encrypted = sessions.encrypt_token("discord-access-token", "secret", "salt")
+    # nonce の改ざん。
+    assert sessions.decrypt_token(_flipped(encrypted, 0), "secret", "salt") is None
+    # 暗号文の改ざん。
+    assert sessions.decrypt_token(_flipped(encrypted, sessions.NONCE_BYTES), "secret", "salt") is None
+    # 認証タグの改ざん。
+    assert sessions.decrypt_token(_flipped(encrypted, -1), "secret", "salt") is None
+
+
+def test_decrypt_token_rejects_another_salt_or_secret():
+    encrypted = sessions.encrypt_token("discord-access-token", "secret", "salt")
+    # 別セッション行（別 salt）への暗号文の移植は、AAD が合わずに復号できない。
+    assert sessions.decrypt_token(encrypted, "secret", "another-salt") is None
+    # 別のセッション秘密（鍵の入れ替え・鍵ファイルの消失）。
+    assert sessions.decrypt_token(encrypted, "another-secret", "salt") is None
+
+
+def test_decrypt_token_truncated_tail_is_rejected():
     encrypted = sessions.encrypt_token("discord-access-token", "secret", "salt")
     body = encrypted[len(sessions.ENCRYPTED_PREFIX) :]
-    tampered = ("A" if body[0] != "A" else "B") + body[1:]
-    assert sessions.decrypt_token(sessions.ENCRYPTED_PREFIX + tampered, "secret", "salt") is None
+    raw = base64.urlsafe_b64decode(body.encode("ascii"))
+    for cut in (1, sessions.TAG_BYTES, len(raw) - sessions.NONCE_BYTES):
+        truncated = sessions.ENCRYPTED_PREFIX + base64.urlsafe_b64encode(raw[:cut]).decode("ascii")
+        assert sessions.decrypt_token(truncated, "secret", "salt") is None
 
 
 def test_decrypt_token_returns_none_for_invalid_utf8():
-    value = _encrypted_with_plaintext(b"\xff\xfe", secret="secret", salt="salt")
+    value = _sealed(b"\xff\xfe")
     assert sessions.decrypt_token(value, "secret", "salt") is None
 
 
 def test_decrypt_token_returns_an_empty_string_for_an_empty_plaintext():
     # 空文字も「復号できた」結果として返す（None と区別しないと呼び出し側が壊れる）。
-    value = _encrypted_with_plaintext(b"", secret="secret", salt="salt")
+    value = _sealed(b"")
     assert sessions.decrypt_token(value, "secret", "salt") == ""
 
 
@@ -98,13 +146,70 @@ async def test_create_then_get_round_trips_guilds_and_token(db):
     row = await cursor.fetchone()
     await cursor.close()
     assert row["session_id"] == sessions.session_key("session-1")
-    assert not str(row["access_token"]).startswith("discord-token")
+    assert str(row["access_token"]).startswith(sessions.ENCRYPTED_PREFIX)
+    assert "discord-token" not in str(row["access_token"])
 
     loaded = await sessions.get(db, "session-1", token_key="secret")
     assert loaded is not None
     assert loaded.session_id == "session-1"
     assert loaded.access_token == "discord-token"
     assert loaded.guilds == [{"id": "1", "name": "A", "manage": True}]
+
+
+async def test_create_refuses_to_store_a_token_without_a_secret(db):
+    with pytest.raises(ValueError):
+        await sessions.create(
+            db,
+            "session-plain",
+            user_id="1",
+            name="n",
+            csrf="c",
+            access_token="plain-token",
+            token_key="",
+        )
+    # 例外にした行は残さず、DB に平文も書かない。
+    cursor = await db.conn.execute("SELECT COUNT(*) AS total FROM web_sessions")
+    row = await cursor.fetchone()
+    await cursor.close()
+    assert int(row["total"]) == 0
+
+
+async def test_create_stores_none_for_an_empty_token(db):
+    await sessions.create(db, "session-empty", user_id="1", name="n", csrf="c", access_token=None, token_key="secret")
+    cursor = await db.conn.execute(
+        "SELECT access_token FROM web_sessions WHERE session_id = ?", (sessions.session_key("session-empty"),)
+    )
+    row = await cursor.fetchone()
+    await cursor.close()
+    assert row["access_token"] is None
+    loaded = await sessions.get(db, "session-empty", token_key="secret")
+    assert loaded is not None and loaded.access_token is None
+
+
+@pytest.mark.parametrize(
+    "legacy",
+    [
+        "plain-token",
+        "enc:v1:" + base64.urlsafe_b64encode(b"\x00" * 32 + b"legacy").decode("ascii"),
+    ],
+)
+async def test_get_treats_legacy_values_as_missing_without_rewriting_the_row(db, legacy):
+    """旧形式（平文・`enc:v1:`）の行は読まず、DB の行も書き換えない（クリーン切替）。"""
+    await sessions.create(db, "session-legacy", user_id="1", name="n", csrf="c", token_key="secret")
+    await db.write(
+        "UPDATE web_sessions SET access_token = ? WHERE session_id = ?",
+        (legacy, sessions.session_key("session-legacy")),
+    )
+    loaded = await sessions.get(db, "session-legacy", token_key="secret")
+    assert loaded is not None
+    assert loaded.access_token is None
+    cursor = await db.conn.execute(
+        "SELECT access_token FROM web_sessions WHERE session_id = ?", (sessions.session_key("session-legacy"),)
+    )
+    row = await cursor.fetchone()
+    await cursor.close()
+    # 平文・v1 の行を v2 で上書きしない（誤認して再暗号化しない）。
+    assert row["access_token"] == legacy
 
 
 async def test_get_returns_none_for_empty_or_expired_sessions(db):
@@ -121,39 +226,6 @@ async def test_delete_and_update_guilds_reject_empty_session_ids(db):
 
 async def test_update_guilds_returns_false_when_the_session_is_gone(db):
     assert await sessions.update_guilds(db, "missing", [{"id": "1"}]) is False
-
-
-async def test_get_migrates_a_plaintext_token_to_encrypted_form(db):
-    await sessions.create(db, "session-3", user_id="1", name="n", csrf="c", access_token="plain-token")
-    loaded = await sessions.get(db, "session-3", token_key="secret")
-    assert loaded is not None and loaded.access_token == "plain-token"
-    cursor = await db.conn.execute(
-        "SELECT access_token FROM web_sessions WHERE session_id = ?", (sessions.session_key("session-3"),)
-    )
-    row = await cursor.fetchone()
-    await cursor.close()
-    assert str(row["access_token"]).startswith(sessions.ENCRYPTED_PREFIX)
-    # 2 回目は暗号文を復号して読む。
-    again = await sessions.get(db, "session-3", token_key="secret")
-    assert again is not None and again.access_token == "plain-token"
-
-
-async def test_get_keeps_working_when_the_migration_fails(db, monkeypatch):
-    await sessions.create(db, "session-4", user_id="1", name="n", csrf="c", access_token="plain-token")
-
-    async def _broken(*args, **kwargs):
-        raise RuntimeError("移行できません")
-
-    monkeypatch.setattr(sessions, "_migrate_plaintext_token", _broken)
-    loaded = await sessions.get(db, "session-4", token_key="secret")
-    # 移行に失敗してもログインは続き、平文のまま読める（例外にしない）。
-    assert loaded is not None and loaded.access_token == "plain-token"
-
-
-async def test_migrate_plaintext_token_skips_when_there_is_nothing_to_do(db):
-    assert await sessions._migrate_plaintext_token(db, "key", "plain", "") is False  # noqa: SLF001
-    encrypted = sessions.encrypt_token("plain", "secret", "key")
-    assert await sessions._migrate_plaintext_token(db, "key", encrypted, "secret") is False  # noqa: SLF001
 
 
 async def test_resolve_secret_prefers_the_configured_value(db):

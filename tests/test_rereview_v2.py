@@ -680,6 +680,84 @@ def test_session_without_access_token_is_rejected(tmp_path):
         assert blocked.status_code == 302 and blocked.headers["location"] == "/login"
 
 
+def _store_legacy_v1_session(path: Path, *, dev: bool) -> str:
+    """旧 `enc:v1:` 形式のトークンを持つ行を作る（クリーン切替で無効になることを見る）。"""
+    import base64
+
+    from services.sessions import session_key
+
+    session_id = new_session_id()
+
+    async def store() -> None:
+        database = Database(path)
+        await database.connect()
+        await create_session(
+            database,
+            session_id,
+            user_id="1",
+            name="テスト",
+            csrf="csrf-token",
+            guilds=[{"id": str(GOOD_GUILD), "name": "管理サーバー", "permissions": "8"}],
+            access_token="old-token",
+            dev=dev,
+            token_key="test-session-secret",
+        )
+        legacy = "enc:v1:" + base64.urlsafe_b64encode(b"\x00" * 48).decode("ascii")
+        await database.write(
+            "UPDATE web_sessions SET access_token = ? WHERE session_id = ?", (legacy, session_key(session_id))
+        )
+        await database.close()
+
+    asyncio.run(store())
+    return session_id
+
+
+def _session_row_count(path: Path) -> int:
+    async def count() -> int:
+        database = Database(path)
+        await database.connect()
+        try:
+            cursor = await database.conn.execute("SELECT COUNT(*) AS total FROM web_sessions")
+            row = await cursor.fetchone()
+            await cursor.close()
+            return int(row["total"])
+        finally:
+            await database.close()
+
+    return asyncio.run(count())
+
+
+def test_legacy_v1_session_is_deleted_and_requires_relogin(tmp_path):
+    """`enc:v1:` のセッションは読めない→非 dev は行ごと削除して再ログインになる。"""
+    from services import bot_bridge
+
+    _seeded_db(tmp_path / "web.db")
+    session_id = _store_legacy_v1_session(tmp_path / "web.db", dev=False)
+    bot_bridge.set_snapshot(_snapshot())
+    app = create_app(settings=web_settings(tmp_path), oauth_client=FakeOAuth())
+    with TestClient(app) as client:
+        client.cookies.set(COOKIE_NAME, sign_session_id(session_id, "test-session-secret"))
+        assert client.get("/api/me").status_code == 401
+        page = client.get("/", follow_redirects=False)
+        assert page.status_code == 302 and page.headers["location"] == "/login"
+    # 平文・v1 形式の行を上書きして残さない（無効なセッションは削除する）。
+    assert _session_row_count(tmp_path / "web.db") == 0
+
+
+def test_dev_session_with_a_legacy_v1_token_is_kept(tmp_path):
+    """dev セッションはトークンを持たなくてよいので、復号できなくても維持される。"""
+    from services import bot_bridge
+
+    _seeded_db(tmp_path / "web.db")
+    session_id = _store_legacy_v1_session(tmp_path / "web.db", dev=True)
+    bot_bridge.set_snapshot(_snapshot())
+    app = create_app(settings=web_settings(tmp_path), oauth_client=FakeOAuth())
+    with TestClient(app) as client:
+        client.cookies.set(COOKIE_NAME, sign_session_id(session_id, "test-session-secret"))
+        assert client.get("/api/me").status_code == 200
+    assert _session_row_count(tmp_path / "web.db") == 1
+
+
 def test_dev_session_without_token_still_works(tmp_path):
     from services import bot_bridge
 

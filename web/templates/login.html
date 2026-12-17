@@ -24,6 +24,7 @@
         {% elif error == 'discord_profile' %}Discord からユーザー情報・サーバー一覧を取得できませんでした。時間をおいて再試行してください。
         {% elif error == 'auth_failed' %}Discord との通信に失敗しました。時間をおいて再試行してください。
         {% elif error == 'dev_token' %}開発用トークンが違います。
+        {% elif error == 'session_secret' %}サーバーの準備（セッション鍵の解決）が完了していません。少し待ってからもう一度お試しください。
         {% else %}ログインできませんでした（{{ error }}）。{% endif %}
       </p>
       {% endif %}
