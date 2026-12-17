@@ -106,6 +106,23 @@ def login(client: TestClient) -> dict:
     return client.get("/api/me").json()
 
 
+def _session_count(path: Path) -> int:
+    """`web_sessions` の行数（セッションが作られた／残っているかを見る）。"""
+
+    async def count() -> int:
+        database = Database(path)
+        await database.connect()
+        try:
+            cursor = await database.conn.execute("SELECT COUNT(*) FROM web_sessions")
+            row = await cursor.fetchone()
+            await cursor.close()
+            return int(row[0])
+        finally:
+            await database.close()
+
+    return asyncio.run(count())
+
+
 def test_session_cookie_carries_only_a_signed_short_id():
     """Cookie にはセッション本体ではなく、署名付きの短い session_id だけを入れる。"""
     session_id = new_session_id()
@@ -1436,30 +1453,57 @@ def test_session_survives_restart_when_secret_is_not_configured(seeded):
         assert response.json()["user_id"] == "1"
 
 
-def test_login_is_refused_when_the_session_secret_is_unresolved(seeded):
-    """`lifespan` 未実行などでセッション秘密が空のままなら、503 で止める（平文保存をしない）。"""
+def test_login_is_refused_before_touching_sessions_when_the_session_secret_is_unresolved(seeded):
+    """セッション秘密が空のままなら、code を使い捨てず・既存セッションも消さずに戻す。"""
+    from services import sessions as session_store
+
     app = create_app(settings=web_settings(seeded.parent), oauth_client=FakeOAuth())
+
+    async def seed_session() -> None:
+        database = Database(seeded)
+        await database.connect()
+        try:
+            await session_store.create(
+                database,
+                "existing-session",
+                user_id="1",
+                name="テスト",
+                csrf="csrf",
+                access_token="token",
+                token_key="test-session-secret",
+            )
+        finally:
+            await database.close()
+
+    def session_rows() -> int:
+        return _session_count(seeded)
+
+    asyncio.run(seed_session())
     with TestClient(app) as client:
         # 解決前（`resolve_secret` 実行前）の状態を再現する。
         app.state.session_secret = ""
         response = client.get("/auth/login", follow_redirects=False)
         state = parse_qs(urlparse(response.headers["location"]).query)["state"][0]
         callback = client.get(f"/auth/callback?code=abc&state={state}", follow_redirects=False)
-        assert callback.status_code == 503
-        assert client.get("/api/me").status_code == 401
+        assert callback.status_code == 302
+        assert callback.headers["location"] == "/login?error=session_secret"
+        # code を使い捨てず、既存セッションも削除せず、新しいセッションも作らない。
+        assert session_rows() == 1
+        assert "セッション鍵の解決" in client.get("/login?error=session_secret").text
 
-    async def rows() -> int:
-        db = Database(seeded)
-        await db.connect()
-        try:
-            cursor = await db.conn.execute("SELECT COUNT(*) FROM web_sessions")
-            row = await cursor.fetchone()
-            await cursor.close()
-            return int(row[0])
-        finally:
-            await db.close()
 
-    assert asyncio.run(rows()) == 0
+def test_dev_login_is_refused_before_touching_sessions_when_the_session_secret_is_unresolved(seeded):
+    """開発用ログインも、秘密が未解決なら既存セッションを消さずに戻す。"""
+    app = create_app(
+        settings=web_settings(seeded.parent, dev_token="d" * 20, dev_token_allow_remote=True),
+        oauth_client=FakeOAuth(),
+    )
+    with TestClient(app) as client:
+        app.state.session_secret = ""
+        response = client.post("/auth/dev", data={"token": "d" * 20}, follow_redirects=False)
+        assert response.status_code == 302
+        assert response.headers["location"] == "/login?error=session_secret"
+        assert _session_count(seeded) == 0
 
 
 async def test_expired_sessions_are_ignored_and_cleaned(tmp_path):

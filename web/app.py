@@ -1227,6 +1227,12 @@ def create_app(
     async def auth_callback(request: Request, code: str | None = None, state: str | None = None) -> RedirectResponse:
         """Discord から戻る入口。失敗した理由が分かるよう、段階ごとに別のエラーコードで返す。"""
         context = auth_log_context(request)
+        if not app.state.session_secret:
+            # `lifespan` 未実行などで鍵が未解決のうちに code を使い捨てると、
+            # 既存セッションの削除だけが確定して再ログインもできなくなる。
+            # code の交換・セッションの削除より先に、何も変えずに戻す。
+            logger.error("セッション秘密が未解決のため、ログインを受け付けません（lifespan 未実行）")
+            return redirect_login_error(request, "session_secret")
         if not code:
             logger.warning("OAuth2 コールバックに code がありません（%s）", context)
             return redirect_login_error(request, "missing_code")
@@ -1296,6 +1302,10 @@ def create_app(
                     "DASHBOARD_DEV_TOKEN_ALLOW_REMOTE 未設定）。"
                 )
             raise HTTPException(status_code=403, detail="開発用ログインは無効です。")
+        if not app.state.session_secret:
+            # 既存セッションを削除した後に保存で失敗するより先に、何も変えずに戻す。
+            logger.error("セッション秘密が未解決のため、開発用ログインを受け付けません（lifespan 未実行）")
+            return redirect_login_error(request, "session_secret")
         ip = client_ip(request)
         if rate_limited("dev-login", ip, limit=5, window=60):
             logger.warning("開発用ログインの試行が多すぎます ip=%s", ip)
