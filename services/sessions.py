@@ -14,7 +14,6 @@ from __future__ import annotations
 
 import base64
 import hashlib
-import hmac
 import json
 import logging
 import os
@@ -27,6 +26,10 @@ from datetime import UTC, datetime
 from typing import Any
 
 import aiosqlite
+from cryptography.exceptions import InvalidTag
+from cryptography.hazmat.primitives import hashes
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 
 from services.database import Database
 
@@ -41,7 +44,14 @@ SECRET_FILE_NAME = ".session_secret"
 # 鍵ファイルの公開・修復をプロセス間で直列化するロックファイル。
 SECRET_LOCK_FILE_NAME = ".session_secret.lock"
 # DB に保存するアクセストークンの暗号文の先頭。
-ENCRYPTED_PREFIX = "enc:v1:"
+# `enc:v1:` は旧独自実装（HMAC-SHA256 の鍵ストリームを XOR するだけの方式）の接頭辞で、
+# 標準 AEAD へ切り替えたため復号しない（該当セッションは無効として再ログインしてもらう）。
+ENCRYPTED_PREFIX = "enc:v2:"
+# HKDF-SHA256 の info。用途（Discord のアクセストークン暗号化）以外の鍵導出と混ざらないようにする。
+TOKEN_KDF_INFO = b"moriq:discord-token:enc:v2"
+# AES-GCM の nonce 長（96 ビット）と認証タグ長（128 ビット）。
+NONCE_BYTES = 12
+TAG_BYTES = 16
 
 
 @dataclass(slots=True)
@@ -77,53 +87,62 @@ def session_key(session_id: str) -> str:
     return hashlib.sha256(str(session_id).encode("utf-8")).hexdigest()
 
 
-def _token_key(secret: str, salt: str) -> bytes:
-    """セッション秘密から、そのセッション専用のトークン暗号鍵を作る。"""
-    return hmac.new(secret.encode("utf-8"), f"discord-token:{salt}".encode(), hashlib.sha256).digest()
+def _derive_key(secret: str, salt: str) -> bytes:
+    """セッション秘密とセッション行の salt から、そのセッション専用の AES-256 鍵を導出する。
+
+    HKDF-SHA256 を使う（`secret` をそのまま鍵にせず、`salt` でセッションごとに分ける）。
+    """
+    if not secret:
+        raise ValueError("セッション秘密が空のため、トークン暗号鍵を導出できません")
+    return HKDF(
+        algorithm=hashes.SHA256(),
+        length=32,
+        salt=salt.encode("utf-8"),
+        info=TOKEN_KDF_INFO,
+    ).derive(secret.encode("utf-8"))
 
 
-def _keystream(key: bytes, nonce: bytes, length: int) -> bytes:
-    blocks: list[bytes] = []
-    counter = 0
-    while sum(len(block) for block in blocks) < length:
-        blocks.append(hmac.new(key, nonce + counter.to_bytes(8, "big"), hashlib.sha256).digest())
-        counter += 1
-    return b"".join(blocks)[:length]
+def _aad(salt: str) -> bytes:
+    """AEAD の追加認証データ（接頭辞と salt）。別セッション行への暗号文の移植を検出させる。"""
+    return ENCRYPTED_PREFIX.encode("ascii") + salt.encode("utf-8")
 
 
 def encrypt_token(token: str, secret: str, salt: str) -> str:
-    """アクセストークンを、セッション秘密から導いた鍵で暗号化する（標準ライブラリのみ）。"""
-    if not token or not secret:
-        return token
-    key = _token_key(secret, salt)
-    nonce = os.urandom(16)
-    raw = token.encode("utf-8")
-    cipher = bytes(a ^ b for a, b in zip(raw, _keystream(key, nonce, len(raw)), strict=False))
-    tag = hmac.new(key, b"tag" + nonce + cipher, hashlib.sha256).digest()[:16]
-    body = base64.urlsafe_b64encode(nonce + cipher + tag).decode("ascii")
-    return f"{ENCRYPTED_PREFIX}{body}"
+    """アクセストークンを AES-256-GCM で暗号化する（鍵は HKDF-SHA256 で導出・毎回新しい nonce）。
+
+    空のトークンは空文字のまま返す（dev セッションはトークンを持たない）。空でない
+    トークンに `secret` が無い場合は、平文を返さず `ValueError` にする（fail-closed）。
+    """
+    if not token:
+        return ""
+    if not secret:
+        raise ValueError("セッション秘密が無いため、アクセストークンを暗号化できません")
+    nonce = os.urandom(NONCE_BYTES)
+    sealed = AESGCM(_derive_key(secret, salt)).encrypt(nonce, token.encode("utf-8"), _aad(salt))
+    return ENCRYPTED_PREFIX + base64.urlsafe_b64encode(nonce + sealed).decode("ascii")
 
 
 def decrypt_token(value: str | None, secret: str, salt: str) -> str | None:
-    """`encrypt_token` の逆。復号できない（鍵違い・改ざん）場合は `None`。"""
-    if not value:
+    """`encrypt_token` の逆。復号できない値はすべて `None`（平文フォールバックはしない）。
+
+    空・`enc:v2:` 以外の接頭辞（旧 `enc:v1:` や平文を含む）・秘密が空・base64 不正・
+    長さ不足・認証タグ不一致（別鍵・別 salt・改ざん）・UTF-8 不正は、いずれも `None`。
+    """
+    if not value or not secret:
         return None
-    if not value.startswith(ENCRYPTED_PREFIX):
-        return value
-    if not secret:
+    if not isinstance(value, str) or not value.startswith(ENCRYPTED_PREFIX):
         return None
     try:
         raw = base64.urlsafe_b64decode(value[len(ENCRYPTED_PREFIX) :].encode("ascii"))
     except (ValueError, UnicodeEncodeError):
         return None
-    if len(raw) < 32:
+    if len(raw) < NONCE_BYTES + TAG_BYTES:
         return None
-    nonce, cipher, tag = raw[:16], raw[16:-16], raw[-16:]
-    key = _token_key(secret, salt)
-    expected = hmac.new(key, b"tag" + nonce + cipher, hashlib.sha256).digest()[:16]
-    if not hmac.compare_digest(expected, tag):
+    nonce, sealed = raw[:NONCE_BYTES], raw[NONCE_BYTES:]
+    try:
+        plain = AESGCM(_derive_key(secret, salt)).decrypt(nonce, sealed, _aad(salt))
+    except (InvalidTag, ValueError):
         return None
-    plain = bytes(a ^ b for a, b in zip(cipher, _keystream(key, nonce, len(cipher)), strict=False))
     try:
         return plain.decode("utf-8")
     except UnicodeDecodeError:
@@ -146,29 +165,6 @@ def _row(row: aiosqlite.Row, *, token_key: str = "") -> StoredSession:
     )
 
 
-async def _migrate_plaintext_token(db: Database, stored_key: str, token: str, token_key: str) -> bool:
-    """旧版が保存した平文のアクセストークンを、読み出し時に暗号文へ置き換える。
-
-    暗号化が入る前に作られたセッションは `access_token` が平文のまま残る。有効期限が来るまで
-    そのまま使うと、DB やバックアップが漏れたときに Discord のトークンが読めてしまう。
-    平文のままの値（`AND access_token = ?`）だけを条件付きで置き換え、別のコルーチンが
-    同時に暗号化を済ませていた場合は何もしない。
-    """
-    if not token_key:
-        return False
-    encrypted = encrypt_token(token, token_key, stored_key)
-    if not encrypted.startswith(ENCRYPTED_PREFIX):
-        return False
-    async with db.transaction() as conn:
-        cursor = await conn.execute(
-            "UPDATE web_sessions SET access_token = ? WHERE session_id = ? AND access_token = ?",
-            (encrypted, stored_key, token),
-        )
-        migrated = cursor.rowcount == 1
-        await cursor.close()
-    return migrated
-
-
 async def create(
     db: Database,
     session_id: str,
@@ -187,8 +183,9 @@ async def create(
     """セッションを 1 件保存する（同じ `session_id` は置き換える）。
 
     `session_id` は SHA-256 ハッシュにして保存し、アクセストークンは `token_key`
-    （セッション秘密）から導いた鍵で暗号化する。どちらも DB ファイルが漏れた場合の
-    セッション偽造・Discord API の悪用を防ぐため。
+    （セッション秘密）から導いた鍵で `enc:v2:`（AES-256-GCM）にして保存する。どちらも
+    DB ファイルが漏れた場合のセッション偽造・Discord API の悪用を防ぐため。空でない
+    `access_token` に `token_key` が無い場合は、平文を保存せず `ValueError` にする。
     """
     created = int(now if now is not None else time.time())
     stored_key = session_key(session_id)
@@ -254,14 +251,6 @@ async def get(db: Database, session_id: str, *, now: int | None = None, token_ke
     stored = _row(row, token_key=token_key)
     if stored.expired(now):
         return None
-    raw_token = row["access_token"]
-    if token_key and raw_token and not str(raw_token).startswith(ENCRYPTED_PREFIX):
-        # 暗号化前の平文トークン（旧版のセッション）。読み出し時に暗号化へ移行し、
-        # DB ・バックアップに平文が残る時間を最短にする。移行に失敗してもログインは続ける。
-        try:
-            await _migrate_plaintext_token(db, str(row["session_id"]), str(raw_token), token_key)
-        except Exception:  # noqa: BLE001 - 移行の失敗でログインを止めない
-            logger.warning("旧形式（平文）のアクセストークンを暗号化へ移行できませんでした", exc_info=True)
     # 呼び出し側（Web）は生の `session_id` で delete / update_guilds を呼ぶ。
     stored.session_id = session_id
     return stored

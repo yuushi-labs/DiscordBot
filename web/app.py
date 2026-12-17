@@ -928,8 +928,18 @@ def create_app(
         )
 
     async def store_session(request: Request, session: Session, *, ttl_seconds: int = SESSION_TTL_SECONDS) -> str:
-        """セッションを DB に保存し、Cookie に入れる短い `session_id` を返す。"""
+        """セッションを DB に保存し、Cookie に入れる短い `session_id` を返す。
+
+        アクセストークンの暗号化にはセッション秘密が必要。`lifespan` が走っていない
+        （`resolve_secret` 未実行で `app.state.session_secret` が空）ままここへ来ると
+        平文保存か 500 の繰り返しになるため、明示的に失敗させて再試行を促す。
+        """
         database = db(request)
+        if not app.state.session_secret:
+            logger.error("セッション秘密が未解決のため、セッションを保存できません（lifespan 未実行）")
+            raise HTTPException(
+                status_code=503, detail="サーバーの準備ができていません。少し待って再試行してください。"
+            )
         session_id = new_session_id()
         await sessions.create(
             database,

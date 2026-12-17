@@ -1436,6 +1436,32 @@ def test_session_survives_restart_when_secret_is_not_configured(seeded):
         assert response.json()["user_id"] == "1"
 
 
+def test_login_is_refused_when_the_session_secret_is_unresolved(seeded):
+    """`lifespan` 未実行などでセッション秘密が空のままなら、503 で止める（平文保存をしない）。"""
+    app = create_app(settings=web_settings(seeded.parent), oauth_client=FakeOAuth())
+    with TestClient(app) as client:
+        # 解決前（`resolve_secret` 実行前）の状態を再現する。
+        app.state.session_secret = ""
+        response = client.get("/auth/login", follow_redirects=False)
+        state = parse_qs(urlparse(response.headers["location"]).query)["state"][0]
+        callback = client.get(f"/auth/callback?code=abc&state={state}", follow_redirects=False)
+        assert callback.status_code == 503
+        assert client.get("/api/me").status_code == 401
+
+    async def rows() -> int:
+        db = Database(seeded)
+        await db.connect()
+        try:
+            cursor = await db.conn.execute("SELECT COUNT(*) FROM web_sessions")
+            row = await cursor.fetchone()
+            await cursor.close()
+            return int(row[0])
+        finally:
+            await db.close()
+
+    assert asyncio.run(rows()) == 0
+
+
 async def test_expired_sessions_are_ignored_and_cleaned(tmp_path):
     from services import sessions as session_store
 
@@ -1474,8 +1500,9 @@ async def test_session_store_keeps_guilds_and_token_out_of_cookie(tmp_path):
             guilds=[{"id": "1", "name": "サーバー", "icon": "i"}],
             access_token="secret-token",
             csrf="csrf-value",
+            token_key="session-secret",
         )
-        stored = await session_store.get(database, "sid-1")
+        stored = await session_store.get(database, "sid-1", token_key="session-secret")
         assert stored is not None
         assert stored.guilds == [{"id": "1", "name": "サーバー", "icon": "i"}]
         assert stored.access_token == "secret-token"
@@ -1488,7 +1515,7 @@ async def test_session_store_keeps_guilds_and_token_out_of_cookie(tmp_path):
             name="更新後",
             csrf="csrf-value",
         )
-        again = await session_store.get(database, "sid-1")
+        again = await session_store.get(database, "sid-1", token_key="session-secret")
         assert again is not None and again.name == "更新後"
     finally:
         await database.close()
@@ -1610,6 +1637,7 @@ def test_stale_guild_in_session_is_rejected_by_live_permissions(seeded):
                 csrf="csrf",
                 guilds=[{"id": "999", "name": "権限を失ったサーバー"}],
                 access_token="access-token",
+                token_key=settings.session_secret,
             )
         finally:
             await database.close()
