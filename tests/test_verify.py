@@ -1374,10 +1374,21 @@ async def _enable_audit(bot) -> None:
     await audit_service.save_config(bot.db, GUILD, enabled=True, log_channel_id=555)
 
 
-def _panel_button():
+def _panel_button() -> discord.ui.Button:
+    """認証パネルの「✅ 認証する」ボタン（`custom_id` で探す）。"""
     view = VerifyPanelView()
-    (button,) = view.children
+    (button,) = [child for child in view.children if child.custom_id == "verify:panel:start"]
     return button
+
+
+def _view_verify_cog(bot) -> Verify:
+    """パネルのボタンから呼ばれる Cog を、本番と同じクラスで用意する。
+
+    実行時に読み込まれる Cog はテストの import とは別のモジュール実体（discord.py は
+    `load_extension` のたびにモジュールを作り直す）になるため、`isinstance` を通すには
+    ここで直接作る。`cog_load` は View の常駐登録だけで、押下の処理には要らない。
+    """
+    return Verify(bot)
 
 
 async def test_panel_button_without_the_cog_explains_the_problem(bot):
@@ -1400,9 +1411,7 @@ async def test_panel_button_delegates_to_the_cog(bot):
     member = FakeMember(guild)
     guild._members[member.id] = member
     await _post_panel(bot, guild)
-    # 実行時に読み込まれる Cog はテストの import とは別のモジュール実体になるため、
-    # `isinstance` を通すために同じクラスの Cog を直接渡す（認証処理そのものは同じコード）。
-    cog = Verify(bot)
+    cog = _view_verify_cog(bot)
     interaction = _interaction(SimpleNamespace(get_cog=lambda _name: cog), guild, member, message_id=999)
     button = _panel_button()
 

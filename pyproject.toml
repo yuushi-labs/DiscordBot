@@ -10,6 +10,8 @@ testpaths = ["tests"]
 # 注: `.github/workflows/ci.yml` はまだ pytest に `--cov-fail-under=60` を直接渡していて、
 # CLI の指定が pyproject より優先される（pytest ステップの判定は 60% のまま）。
 # 数値を 1 か所に寄せる 1 行の変更は workflows 権限が必要なため、ゆうし対応枠に残している。
+# TODO(ゆうし): `.github/workflows/ci.yml` の pytest から `--cov-fail-under=60` を外し、
+# この `fail_under` を唯一の判定にしてから、次の引き上げ（76 以上）を検討する。
 [tool.coverage.run]
 source = ["cogs", "services", "web", "config"]
 branch = true

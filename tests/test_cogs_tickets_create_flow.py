@@ -713,7 +713,7 @@ async def test_create_ticket_deletes_a_duplicate_registration(db, monkeypatch):
     assert "すでに開いているチケットがあります" in _embed_text(_sent_embed(interaction))
 
 
-async def test_create_ticket_keeps_the_ticket_when_the_status_message_fails(db):
+async def test_create_ticket_keeps_the_ticket_when_the_status_message_fails(db, monkeypatch):
     """案内メッセージを送れなくてもチケットは有効（担当・閉じるはコマンドからも使える）。"""
     await _make_panel(db, support_role_ids=[])
     guild = FakeGuild()
@@ -728,7 +728,7 @@ async def test_create_ticket_keeps_the_ticket_when_the_status_message_fails(db):
         channel.send_error = discord.HTTPException(SimpleNamespace(status=500, reason="Server Error"), "no")
         return channel
 
-    guild.create_text_channel = create_then_break  # type: ignore[method-assign]
+    monkeypatch.setattr(guild, "create_text_channel", create_then_break)
     await _press_create(interaction)
 
     assert await ticket_service.get_open_by_user(db, GUILD, CREATOR) is not None
@@ -745,6 +745,19 @@ async def _with_log_channel(db, guild: FakeGuild, *, public: bool) -> FakeChanne
     guild.channels[LOG_CHANNEL] = channel
     guild.fetched[LOG_CHANNEL] = channel
     return channel
+
+
+def _stale_log_channel(guild: FakeGuild, *, cached_public: bool, fresh_public: bool) -> tuple[FakeChannel, FakeChannel]:
+    """キャッシュ（`get_channel`）と REST（`fetch_channel`）で権限が違うログチャンネルを作る。
+
+    公開に変えた直後は、キャッシュがまだ「非公開」のまま残る。送信の直前に取り直した
+    側だけを見ることを確かめるため、同じ ID の別オブジェクトを 2 つ置く。
+    """
+    cached = FakeChannel(LOG_CHANNEL, "ticket-logs", guild, public=cached_public)
+    fresh = FakeChannel(LOG_CHANNEL, "ticket-logs", guild, public=fresh_public)
+    guild.channels[LOG_CHANNEL] = cached
+    guild.fetched[LOG_CHANNEL] = fresh
+    return cached, fresh
 
 
 async def test_create_ticket_logs_to_a_private_channel(db):
@@ -790,6 +803,23 @@ async def test_create_ticket_skips_the_log_when_the_log_channel_is_unknown(db):
 
     await _press_create(interaction)
 
+    assert await ticket_service.get_open_by_user(db, GUILD, CREATOR) is not None
+
+
+async def test_create_ticket_does_not_trust_a_cached_private_log_channel(db):
+    """キャッシュが「非公開」のままでも、取り直した先が公開なら送らない（漏えい防止）。"""
+    await guild_settings.update_settings(db, GUILD, log_channel_id=LOG_CHANNEL)
+    await _make_panel(db, support_role_ids=[])
+    guild = FakeGuild()
+    cached, fresh = _stale_log_channel(guild, cached_public=False, fresh_public=True)
+    creator = FakeMember(guild)
+    guild.members.append(creator)
+    interaction = _interaction(FakeClient(db), guild, creator)
+
+    await _press_create(interaction)
+
+    assert cached.sent == []
+    assert fresh.sent == []
     assert await ticket_service.get_open_by_user(db, GUILD, CREATOR) is not None
 
 
@@ -1147,6 +1177,27 @@ async def test_close_confirm_marks_a_truncated_conversation(db):
     assert str(ticket_service.MAX_TRANSCRIPT_MESSAGES) in fields
     transcript = log.sent[0]["file"]
     assert transcript.filename.endswith(".md")
+
+
+async def test_close_confirm_does_not_trust_a_cached_private_log_channel(db):
+    """閉じる直前に公開へ変わっていたら、キャッシュの「非公開」を信じず DM に切り替える。"""
+    await _open_ticket(db)
+    await guild_settings.update_settings(db, GUILD, log_channel_id=LOG_CHANNEL)
+    guild = FakeGuild()
+    cached, fresh = _stale_log_channel(guild, cached_public=False, fresh_public=True)
+    creator = FakeMember(guild)
+    guild.members.append(creator)
+    channel = FakeChannel(CHANNEL_ID, guild=guild)
+    channel.messages.append(_history_message("相談内容"))
+    interaction = _interaction(FakeClient(db), guild, creator, channel=channel)
+
+    await TicketCloseView().confirm_close(interaction)
+
+    assert cached.sent == []
+    assert fresh.sent == []
+    assert len(creator.dms) == 1, "公開に変わっていても作成者へは DM で送る"
+    assert channel.deleted
+    assert "ログ送信先を確認してください" in (_sent_embed(interaction).title or "")
 
 
 # --------------------------------------------------------------------------- #
