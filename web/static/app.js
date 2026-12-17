@@ -296,3 +296,112 @@
     );
   });
 })();
+
+// 設定ページ：厳しさ設定を変えたら、しきい値を設定の倍率に合わせて切り替える
+// （標準の値を基準に、ゆるめ=1.5倍・厳格=0.65倍）。
+// 対象の入力がないページでは何もしない。
+(function () {
+  "use strict";
+
+  var inputs = Array.prototype.slice.call(document.querySelectorAll("input[data-preset-threshold]"));
+  var radios = Array.prototype.slice.call(document.querySelectorAll("input[data-preset-radio]"));
+  if (!inputs.length || !radios.length) {
+    return;
+  }
+  var base = { delete: 4.0, warn: 7.0, timeout: 12.0, quarantine: 18.0, kick: 26.0, ban: 34.0 };
+  var multipliers = { relaxed: 1.5, standard: 1.0, strict: 0.65 };
+  // 利用者が編集した入力は、厳しさ設定を変えても上書きしない。
+  var edited = {};
+  inputs.forEach(function (input) {
+    var key = input.getAttribute("data-stage");
+    if (!key) {
+      return;
+    }
+    input.addEventListener("input", function () {
+      edited[key] = true;
+    });
+  });
+  radios.forEach(function (radio) {
+    radio.addEventListener("change", function () {
+      if (!radio.checked) {
+        return;
+      }
+      var factor = multipliers[radio.value] || 1.0;
+      inputs.forEach(function (input) {
+        var key = input.getAttribute("data-stage");
+        if (key && base[key] !== undefined && !edited[key]) {
+          input.value = String(Math.round(base[key] * factor * 100) / 100);
+        }
+      });
+    });
+  });
+})();
+
+// 警告ページ：処置を選ぶフォーム（追加・1 件ごとの編集）では、選んだ処置に必要な権限がないときは
+// 送信ボタンを押せないようにする（サーバー側でも同じ権限を確かめる。ここは押したあとに
+// 拒否されるのを避けるための表示）。初期表示の `disabled` はサーバー側で正しく出している。
+// 編集フォームは今の処置が未許可でも入力欄とセレクトを有効にして、権限のある処置へ
+// 変更（ダウングレード等）できるようにする。未許可の処置は `<option>` で無効にしているため、
+// 初期状態（今の処置＝未許可）ではセレクトが有効でも送信ボタンは無効になる。
+(function () {
+  "use strict";
+
+  document.querySelectorAll("form[data-warn-action-form]").forEach(function (form) {
+    var select = form.querySelector("select[data-warn-action]");
+    var button = form.querySelector("button[data-warn-submit]");
+    if (!select || !button) {
+      return;
+    }
+    var verb = form.getAttribute("data-warn-verb") || "保存";
+    function sync() {
+      var option = select.options[select.selectedIndex];
+      var allowed = !select.disabled && !!option && option.getAttribute("data-allowed") === "1";
+      button.disabled = !allowed;
+      button.setAttribute("title", allowed ? "" : "この処置に必要な権限がないため、" + verb + "できません。");
+    }
+    select.addEventListener("change", sync);
+    sync();
+  });
+})();
+
+// 統計ページ：テンプレートの data-bar-* を検証・範囲クランプしてから CSSOM で反映する
+// （CSP でインライン style 属性を使わないため）。対象が無いページでは何もしない。
+(function () {
+  "use strict";
+
+  function finiteNumber(raw) {
+    if (raw === null || raw === undefined || raw === "") {
+      return null;
+    }
+    var parsed = Number(raw);
+    return Number.isFinite(parsed) ? parsed : null;
+  }
+
+  function percent(raw) {
+    var value = finiteNumber(raw);
+    if (value === null) {
+      return null;
+    }
+    return Math.min(100, Math.max(0, value));
+  }
+
+  function applyPercent(attribute, prop) {
+    document.querySelectorAll("[" + attribute + "]").forEach(function (element) {
+      var value = percent(element.getAttribute(attribute));
+      if (value !== null) {
+        element.style[prop] = value + "%";
+      }
+    });
+  }
+
+  applyPercent("data-bar-width", "width");
+  applyPercent("data-bar-height", "height");
+  applyPercent("data-bar-left", "left");
+
+  document.querySelectorAll("[data-chart-min-width]").forEach(function (element) {
+    var value = finiteNumber(element.getAttribute("data-chart-min-width"));
+    if (value !== null && value >= 0) {
+      element.style.minWidth = value + "px";
+    }
+  });
+})();

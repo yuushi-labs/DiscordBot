@@ -7,28 +7,7 @@
     <meta name="color-scheme" content="light dark" />
     <meta name="theme-color" content="#f5f2ec" data-theme-color />
     <title>ログイン · Moriq ダッシュボード</title>
-    <script>
-      // 保存済みのテーマを描画前に適用する（読み込み時の白いフラッシュを防ぐ）。
-      (function () {
-        var root = document.documentElement;
-        var saved = null;
-        try {
-          saved = localStorage.getItem("pickle-theme");
-        } catch (error) {
-          saved = null;
-        }
-        if (saved === "dark" || saved === "light") {
-          root.setAttribute("data-theme", saved);
-        }
-        var meta = document.querySelector('meta[data-theme-color]');
-        var dark =
-          saved === "dark" ||
-          (saved !== "light" && window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches);
-        if (meta) {
-          meta.setAttribute("content", dark ? "#17140f" : "#f5f2ec");
-        }
-      })();
-    </script>
+    <script src="/static/theme-init.js?v={{ asset_version }}"></script>
     <link rel="stylesheet" href="/static/style.css?v={{ asset_version }}" />
   </head>
   <body class="login-body">

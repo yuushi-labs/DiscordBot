@@ -194,29 +194,4 @@
     （`warn_escalation`）に残します（この表には出ません）。
   </p>
 </section>
-<script>
-  (function () {
-    "use strict";
-    // 処置を選ぶフォーム（追加・1 件ごとの編集）では、選んだ処置に必要な権限がないときは
-    // 送信ボタンを押せないようにする（サーバー側でも同じ権限を確かめる。ここは押したあとに
-    // 拒否されるのを避けるための表示）。初期表示の `disabled` はサーバー側で正しく出している。
-    // 編集フォームは今の処置が未許可でも入力欄とセレクトを有効にして、権限のある処置へ
-    // 変更（ダウングレード等）できるようにする。未許可の処置は `<option>` で無効にしているため、
-    // 初期状態（今の処置＝未許可）ではセレクトが有効でも送信ボタンは無効になる。
-    document.querySelectorAll("form[data-warn-action-form]").forEach(function (form) {
-      var select = form.querySelector("select[data-warn-action]");
-      var button = form.querySelector("button[data-warn-submit]");
-      if (!select || !button) return;
-      var verb = form.getAttribute("data-warn-verb") || "保存";
-      function sync() {
-        var option = select.options[select.selectedIndex];
-        var allowed = !select.disabled && !!option && option.getAttribute("data-allowed") === "1";
-        button.disabled = !allowed;
-        button.setAttribute("title", allowed ? "" : "この処置に必要な権限がないため、" + verb + "できません。");
-      }
-      select.addEventListener("change", sync);
-      sync();
-    });
-  })();
-</script>
 {% endblock %}
