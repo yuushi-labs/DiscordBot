@@ -359,7 +359,9 @@ async def test_warn_sends_owner_dm_from_cache_or_fetch(bot, db, monkeypatch):
     await cog._warn(_guild(owner=owner), config, "理由")
     assert owner.send.await_count == 1
     embed = owner.send.await_args.kwargs["embed"]
-    assert "警告" not in "" or embed.title  # Embed が送られる
+    assert "詳細監査ログの送信を停止しました" in embed.title
+    assert "理由" in embed.description
+    assert "テストサーバー" in embed.description
 
     # キャッシュにオーナーが無ければ fetch_user で取得する。
     fetched = SimpleNamespace(send=AsyncMock())

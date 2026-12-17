@@ -230,9 +230,13 @@ def test_joined_names_and_limited_lines_escape_and_truncate():
 
 def test_embed_writer_respects_field_limit_budget_and_truncates():
     embed = discord.Embed(title="T", description="D")
-    writer = backup_cog._EmbedWriter(embed, budget=200)
-    assert writer.add("field", "short") is True
-    assert writer.add("long", "あ" * 500) is False or writer.dropped is True
+    writer = backup_cog._EmbedWriter(embed, budget=100)
+    assert writer.add("name", "あ" * 500) is True
+    assert writer.dropped is True
+    rendered = embed.fields[-1].value
+    assert rendered.endswith("…")
+    assert len(rendered) == 92
+    assert writer.used <= writer.budget
     # 予算切れ
     assert writer.add("after", "x") is False
     # 25 フィールド上限
@@ -1387,15 +1391,13 @@ async def test_show_auto_and_toggle_commands(bot, db, monkeypatch):
     assert "変更はありません" in _text(ctx_same.replies[-1])
 
     # 互換コマンド on / off と interval
-    monkeypatch.setattr(
-        backup_service,
-        "save_config",
-        AsyncMock(return_value=(saved_config, {"auto_enabled": {"old": False, "new": True}})),
-    )
+    save_on = AsyncMock(return_value=(saved_config, {"auto_enabled": {"old": False, "new": True}}))
+    monkeypatch.setattr(backup_service, "save_config", save_on)
     ctx_on = _Ctx(guild)
     ctx_on.defer = AsyncMock()
     await cog.auto_on.callback(cog, ctx_on)
-    assert ctx_on.replies
+    assert "設定を変更しました" in _text(ctx_on.replies[-1])
+    assert save_on.await_args.kwargs["auto_enabled"] is True
 
     monkeypatch.setattr(backup_service, "save_config", AsyncMock(side_effect=RuntimeError("db")))
     ctx_off = _Ctx(guild)

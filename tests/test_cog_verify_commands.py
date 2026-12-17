@@ -1273,10 +1273,12 @@ async def test_web_actor_and_channel_problem_variants(bot):
     guild._members[8] = cached
     assert await cog.web_actor(guild, 8) is cached
 
-    fetched = FakeMember(guild, member_id=8)
-    guild.remote_roles = {}  # fetch_member は _members から返すので入れておく
-    guild._members[8] = fetched
-    assert await cog.web_actor(guild, 8) is fetched
+    # キャッシュに無いメンバーは fetch_member で取得する
+    fetched = FakeMember(guild, member_id=9)
+    guild.fetch_member = AsyncMock(return_value=fetched)
+    assert await cog.web_actor(guild, 9) is fetched
+    guild.fetch_member.assert_awaited_once_with(9)
+    guild.fetch_member = AsyncMock(side_effect=discord.NotFound(SimpleNamespace(status=404, reason="Not Found"), "x"))
     assert await cog.web_actor(guild, 999) is None
 
     # actor_id 無しは判定しない
