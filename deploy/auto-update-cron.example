@@ -1,0 +1,32 @@
+# Moriq の自動デプロイ（CD: 毎日 3 回リモートを確認し、更新があれば自動適用）cron 例。
+#
+# 入れ方（どちらか）:
+#   A) /etc/cron.d に置く（このファイルの書式のまま。ユーザー欄 `discordbot` が要る）
+#        sudo install -o root -g root -m 644 deploy/auto-update-cron.example /etc/cron.d/discordbot-autoupdate
+#   B) 実行ユーザーの crontab に貼る（`sudo crontab -u discordbot -e`）
+#        書式は「分 時 日 月 曜 コマンド」の 5 列。このファイルの `discordbot` 列は消す
+#
+# 前提（deploy/README.md「自動デプロイ（CD）」）:
+#   - 再起動に `sudo -n systemctl restart discordbot` を使うので、discordbot ユーザーに
+#     restart / reset-failed だけを許す sudoers の設定が要る（パスワードを聞かれると cron は失敗する）。
+#   - 更新が無ければ何もせず 1 行だけログに残す。更新があればバックアップ → pull → 依存更新 →
+#     構文チェック → 再起動 → ヘルスチェックを行い、失敗したら元コミットへ自動でロールバックする。
+#   - 日次バックアップ（deploy/backup-cron.example、毎日 1 回・14 世代）は別途入れておく。
+#
+# 確認:
+#   sudo -u discordbot /opt/discordbot/deploy/auto-update.sh   # 手で 1 回動かす
+#   tail -n 20 /var/log/discordbot/auto-update.log
+#
+# 失敗に気づく仕組み:
+#   既定は「標準出力も標準エラーも auto-update.log へ」（メールの仕組みが無い Raspberry Pi でも、
+#   ログをたどれば原因が分かる）。メールで受け取りたいときは MAILTO に宛先を書き、
+#   行末の `2>&1` を外す（標準エラーだけ cron に残り、失敗時だけメールが届く）。
+
+SHELL=/bin/bash
+PATH=/usr/local/bin:/usr/bin:/bin
+MAILTO=""
+
+# 毎日 4:00 / 12:00 / 20:00 に確認する（夜間と昼の静かな時間帯。更新が無ければ再起動しない）。
+0 4,12,20 * * * discordbot /opt/discordbot/deploy/auto-update.sh >> /var/log/discordbot/auto-update.log 2>&1
+# メールで気づきたい場合（MAILTO に宛先を書いたうえで）:
+# 0 4,12,20 * * * discordbot /opt/discordbot/deploy/auto-update.sh >> /var/log/discordbot/auto-update.log
