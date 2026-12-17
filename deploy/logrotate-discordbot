@@ -3,7 +3,7 @@
 #   sudo install -o root -g root -m 644 deploy/logrotate-discordbot /etc/logrotate.d/discordbot
 #   sudo logrotate --debug /etc/logrotate.d/discordbot   # 構文と対象の確認
 #
-# 対象は Bot 本体（discordbot.log）と、cron の backup.log / healthcheck.log です。
+# 対象は Bot 本体（discordbot.log）と、cron の backup.log / healthcheck.log / auto-update.log です。
 # 死活監視が失敗し続けると 10 分おきに 1 行増えるため、まとめて回します。
 #
 # systemd の `StandardOutput=append:` はファイルを開いたまま書き続けるため、

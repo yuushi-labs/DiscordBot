@@ -12,6 +12,8 @@ Moriq（DiscordBot）を Raspberry Pi で常時稼働させるための起動・
 | [`backup-cron.example`](backup-cron.example) | 上のバックアップを毎日 1 回動かす cron 例 |
 | [`healthcheck.sh`](healthcheck.sh) | systemd の状態・Web の応答・（任意で）`/api/status` の `ready` を見る死活監視 |
 | [`healthcheck-cron.example`](healthcheck-cron.example) | 上の監視を 10 分おきに動かす cron 例 |
+| [`auto-update.sh`](auto-update.sh) | `origin/main` の更新を確認し、あればバックアップ→取得→依存更新→構文チェック→再起動→ヘルスチェックまで自動で行う自動デプロイ（CD。失敗時は元コミットへ自動ロールバック） |
+| [`auto-update-cron.example`](auto-update-cron.example) | 上の自動デプロイを毎日 3 回（4:00 / 12:00 / 20:00）動かす cron 例 |
 
 ---
 
@@ -121,7 +123,7 @@ systemd の `append:` はファイルを開いたまま書き続けるため、�
 
 ## 3. 更新する
 
-本番の更新は 2 通りです。
+本番の更新は 3 通りです。
 
 **A. Bot から（推奨・ふだんの運用）** — Discord で Bot オーナーが実行します。
 
@@ -151,12 +153,74 @@ journalctl -u discordbot -n 50 --no-pager
 - 依存を入れる前に再起動すると `ModuleNotFoundError` で落ち、`start-limit-hit` になります。
   その場合は上の手順で依存を入れてから `sudo systemctl reset-failed discordbot`。
 
+**C. Raspberry Pi 内の cron による自動デプロイ（CD）** — 毎日 3 回、更新を確認して自動で適用します。
+
+`deploy/auto-update.sh` を cron から 1 日 3 回（4:00 / 12:00 / 20:00）動かします。流れは次のとおりです。
+
+1. 排他ロック（`flock`、無い環境では `mkdir`）を取り、別の実行中なら何もせず終了します。
+2. `git fetch origin main` で更新を確認し、`HEAD` と同じなら 1 行だけログに出して終了します（再起動しません）。
+3. 更新があれば `deploy/backup.sh` で更新前の DB バックアップを取ります（失敗したら更新を中止）。
+4. `git pull --ff-only origin main` → `requirements.txt` が変わっていれば変更前のバージョンを `pip freeze` で控えてから
+   `.venv` の pip で更新 → `compileall` で構文チェック → `systemd` の `discordbot` を再起動 →
+   `deploy/healthcheck.sh --unit <UNIT>` と Bot のログ（既定 `/var/log/discordbot/discordbot.log`）に
+   再起動後の「ログインしました」が現れることで Discord 接続まで確認します（正常になるまで最大 60 秒待つ）。
+   ログファイルが読めない環境では `healthcheck.sh` の確認だけにします（Cookie の期限には依存しません）。
+5. どの段階でも失敗したら、元のコミットへ `git reset --hard` で戻し（依存は変更前の `pip freeze` の控えで戻し）、
+   再起動済みなら戻した版で再起動して再度確認します。`git pull` が途中で失敗したときも作業ツリーを元の
+   コミットに戻します。別の更新（Discord の `/update` など）で HEAD が変わっていたらロールバックはせず、
+   その旨をログに出して止まります。結果（更新 / ロールバック / 失敗理由）は `/var/log/discordbot/auto-update.log` に残ります。
+
+再起動に `sudo -n systemctl restart discordbot` を使うため、`discordbot` ユーザーに restart と
+reset-failed だけを許す sudoers の設定が要ります（パスワードを聞かれると cron では止まるので、
+`-n` で即失敗させています）。
+
+```bash
+# 1) 再起動の許可（systemctl のパスは `command -v systemctl` で確認。通常 /usr/bin/systemctl）
+sudo install -o root -g root -m 440 /dev/null /etc/sudoers.d/discordbot-autoupdate
+sudo visudo -f /etc/sudoers.d/discordbot-autoupdate
+#   次の 1 行を書く:
+#   discordbot ALL=(root) NOPASSWD: /usr/bin/systemctl restart discordbot, /usr/bin/systemctl reset-failed discordbot
+sudo -l -U discordbot            # 許可されたコマンドを確認
+
+# 2) 手で 1 回動かす（更新が無ければ「更新なし」の 1 行で終わる）
+sudo -u discordbot /opt/discordbot/deploy/auto-update.sh
+
+# 3) 毎日 4:00 / 12:00 / 20:00 に登録
+sudo install -o root -g root -m 644 /opt/discordbot/deploy/auto-update-cron.example /etc/cron.d/discordbot-autoupdate
+
+# 4) ログを見る
+tail -n 20 /var/log/discordbot/auto-update.log
+```
+
+- 更新前に取るバックアップも `deploy/backup.sh` の保存先・世代管理（`KEEP=14`）に入ります。
+  日次のバックアップ（4:17）とは別に最大 3 回/日 増えるので、同じ 14 世代の中に含まれます。
+- ローカルに未コミットの変更があると、自動デプロイは何もせず失敗します（変更を消さないため）。
+  先に `git status` を確認して `git stash` か `git commit` してください。
+- 自動デプロイをやめるときは `sudo rm /etc/cron.d/discordbot-autoupdate`（`/update` はそのまま使えます）。
+
+**手動ロールバック**（自動ロールバックもできなかったとき・手で戻したいとき）:
+
+```bash
+sudo systemctl stop discordbot
+sudo -u discordbot git -C /opt/discordbot log --oneline -5          # 戻したいコミット（SHA）を確認
+sudo -u discordbot git -C /opt/discordbot reset --hard <戻したいSHA>
+sudo -u discordbot /opt/discordbot/.venv/bin/pip install -r /opt/discordbot/requirements.txt
+sudo systemctl reset-failed discordbot
+sudo systemctl start discordbot
+sudo -u discordbot /opt/discordbot/deploy/healthcheck.sh
+```
+
 ---
 
 ## 4. バックアップと復元
 
 `deploy/backup.sh` は `sqlite3` の `VACUUM INTO` で、**Bot を止めずに**一貫した複製を作ります。
 WAL（`-wal` / `-shm`）を手でコピーする方式と違い、書き込み中でも壊れません。
+
+**運用基準**: DB の日次バックアップは **毎日 1 回（`backup-cron.example` の 4:17）・14 世代**（既定 `KEEP=14`）を
+正式な基準とします。`auto-update.sh` が更新前に取るバックアップも同じ保存先・同じ 14 世代に含まれます
+（日次 1 回に加えて更新時にも取るので、更新が多い日は 14 世代が直近分に置き換わります）。
+日次バックアップの cron は自動デプロイとは別に必ず入れてください。
 
 ```bash
 # 手で 1 回（引数に DB を渡すと .env や DB_PATH より優先される）
@@ -290,7 +354,7 @@ sudo install -o root -g root -m 644 /opt/discordbot/deploy/healthcheck-cron.exam
 標準エラーだけが cron に残り、失敗時だけメールが届きます（`MAILTO=""` のままでは送られません）。
 Raspberry Pi にメールの仕組み（MTA）が無い場合は、次のどれかで気づけるようにしてください。
 
-- `/var/log/discordbot/backup.log`・`healthcheck.log` をたまに見る（既定の運用）。
+- `/var/log/discordbot/backup.log`・`healthcheck.log`・`auto-update.log` をたまに見る（既定の運用）。
 - 外部の外形監視サービスで `/login` を監視する。
 - `systemd` の `OnFailure=` で別ユニット（通知スクリプト）を起動する。
 
@@ -309,6 +373,7 @@ Raspberry Pi にメールの仕組み（MTA）が無い場合は、次のどれ�
 | ログが増えない（ファイル出力） | `LogsDirectory` の行を消していないか、`/var/log/discordbot` の所有権 |
 | バックアップが「失敗」と言う | `df -h`（空き容量）、`ls -l /opt/discordbot/data/backups`、`sqlite3 … "PRAGMA quick_check;"` |
 | 死活監視が 401 を返す | `HEALTHCHECK_COOKIE` の期限切れ（12 時間）か Cookie 名の誤り（`pickle_dashboard`） |
+| 自動デプロイが動かない・ロールバックした | `/var/log/discordbot/auto-update.log`、`sudo -l -U discordbot`（sudoers）、`/etc/cron.d/discordbot-autoupdate`、`git -C /opt/discordbot status` |
 
 ---
 
@@ -318,7 +383,7 @@ Raspberry Pi にメールの仕組み（MTA）が無い場合は、次のどれ�
   影響しません。設定の正本は `.env` と `config/settings.py` です。
 - Dockerfile / docker-compose は用意していません。想定は Raspberry Pi 上の venv + systemd で、
   Bot と Web は 1 プロセス（`python main.py`）で動くため、コンテナ化しても得るものが少ないためです。
-- デプロイの自動化（GitHub Actions から Raspberry Pi へ）は未対応です。今は `/update` か
-  上の「更新する」の手順で行います。
+- Raspberry Pi 内の cron からの自動デプロイ（`deploy/auto-update.sh`、毎日 3 回）は対応しています。
+  GitHub Actions からの push 型デプロイは未対応です。手動の `/update` と上の「更新する」の手順もそのまま使えます。
 - 依存の lock ファイル（`pip freeze` や `uv.lock`）は未導入です。再現性を上げたいときは
   `pip freeze > requirements.lock.txt` を Raspberry Pi 上で作って管理してください。

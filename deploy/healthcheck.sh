@@ -5,9 +5,11 @@
 #   deploy/healthcheck.sh              # 結果を 1 行出す（正常なら ok、異常なら理由）
 #   deploy/healthcheck.sh --quiet      # 正常時は何も出さない（cron のメールを異常時だけにする）
 #   deploy/healthcheck.sh --env-file /etc/discordbot/healthcheck.env
+#   deploy/healthcheck.sh --unit discordbot   # ユニット名を明示（env ファイルの UNIT より優先）
 #
 # 環境変数（--env-file で読むファイルに書いてもよい）:
 #   UNIT                 systemd のユニット名（既定 discordbot。CHECK_UNIT=no で確認しない）
+#                        --unit が指定されたらそちらが優先（環境ファイルの値で上書きさせない）
 #   WEB_HOST / WEB_PORT  待ち受け（未指定なら .env の値、次に 127.0.0.1:8080）
 #   HEALTHCHECK_COOKIE   Web のログイン Cookie（`pickle_dashboard=s2.…` の全体）
 #   HEALTHCHECK_ALLOW_REMOTE  1 のとき、ループバック以外の宛先にも Cookie を送る
@@ -30,12 +32,14 @@
 #     ことがある。最終的な判断は systemd の状態とログ（`journalctl -u discordbot`）も見る。
 #
 # 終了コード: 0 = 正常 / 1 = 異常（cron の MAILTO で通知する）
+# （説明はここまで）
 set -euo pipefail
 
 SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 REPO_DIR=$(cd "${SCRIPT_DIR}/.." && pwd)
 
 QUIET=0
+UNIT_OVERRIDE=""
 ENV_FILE=${HEALTHCHECK_ENV_FILE:-/etc/discordbot/healthcheck.env}
 while [ "$#" -gt 0 ]; do
     case "$1" in
@@ -45,12 +49,21 @@ while [ "$#" -gt 0 ]; do
             ENV_FILE=$2
             shift
             ;;
+        --unit)
+            [ "$#" -ge 2 ] || { printf -- '--unit にはユニット名が必要です\n' >&2; exit 2; }
+            UNIT_OVERRIDE=$2
+            shift
+            ;;
         -h | --help)
-            sed -n '2,28p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
+            if grep -q '^# （説明はここまで）$' "${BASH_SOURCE[0]}"; then
+                sed -n '2,/^# （説明はここまで）$/p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
+            else
+                printf 'deploy/healthcheck.sh（--quiet / --env-file / --unit が使えます）\n'
+            fi
             exit 0
             ;;
         *)
-            printf '不明な引数: %s（--quiet / --env-file だけ使えます）\n' "$1" >&2
+            printf '不明な引数: %s（--quiet / --env-file / --unit だけ使えます）\n' "$1" >&2
             exit 2
             ;;
     esac
@@ -86,7 +99,7 @@ read_env_key() {
     printf '%s' "${value}"
 }
 
-UNIT=${UNIT:-discordbot}
+UNIT=${UNIT_OVERRIDE:-${UNIT:-discordbot}}
 LOG_FILE=${HEALTHCHECK_LOG_FILE:-/var/log/discordbot/discordbot.log}
 # Web を起動しない設定（WEB_ENABLED=false など、config/settings.py の _env_bool と同じ解釈）なら、
 # Web の確認はしない（接続拒否で毎回 NG にしない）。
