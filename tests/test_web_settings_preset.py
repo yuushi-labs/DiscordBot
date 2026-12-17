@@ -139,6 +139,23 @@ def test_preset_change_replaces_an_old_override_that_was_left_alone(seeded):  # 
     assert _effective(fetched)["ban"] == pytest.approx(_defaults("strict")["ban"])
 
 
+def test_preset_change_handles_an_override_rounded_by_the_settings_page(seeded):  # noqa: F811
+    """画面が `%g` で丸めて出した値を送り返しても、未編集として扱う（Qodo 指摘）。"""
+    _seed_override(seeded, {"thresholds": {"ban": 40.123456789}})
+    with TestClient(_app(seeded)) as client:
+        login(client)
+        page = client.get(f"/guilds/{GOOD_GUILD}/settings")
+        # 画面の入力欄は有効数字 6 桁で丸めた値を出す（40.123456789 → 40.1235）。
+        assert 'value="40.1235"' in page.text
+        response = _post_settings(client, preset="strict", **_threshold_fields("standard", ban=40.1235))
+        assert response.status_code == 302
+        assert "saved=1" in response.headers["location"]
+        fetched = client.get(f"/api/guilds/{GOOD_GUILD}/settings").json()
+    assert fetched["preset"] == "strict"
+    assert not fetched["overrides"].get("thresholds")
+    assert _effective(fetched)["ban"] == pytest.approx(_defaults("strict")["ban"])
+
+
 def test_settings_reject_an_unknown_preset(seeded):  # noqa: F811
     """画面を通さない送信でも、知らない厳しさ設定は保存しない。"""
     with TestClient(_app(seeded)) as client:

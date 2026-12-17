@@ -746,6 +746,17 @@ def _clean_overrides(payload: dict[str, Any]) -> dict[str, Any]:
     return overrides
 
 
+def _as_rendered(number: float) -> str:
+    """画面（`web/templates/settings.html`）が `'%g' | format(...)` で出すのと同じ文字列にする。
+
+    しきい値の入力欄は `%g`（有効数字 6 桁）で丸めた値を出すため、保存済みの上書きが
+    小数以下を持つと画面の値も丸められる（例: `40.123456789` → `40.1235`）。
+    画面をそのまま送り返しただけの値を「未編集」と判定するには、保存値ではなく
+    画面に出ていた値で比べる必要がある。
+    """
+    return f"{number:g}"
+
+
 def normalize_preset_thresholds(current: guild_settings.GuildSettings, payload: dict[str, Any]) -> list[str]:
     """厳しさ設定を変える送信で、未編集のしきい値をサーバー側でも新しい設定にそろえる。
 
@@ -756,15 +767,21 @@ def normalize_preset_thresholds(current: guild_settings.GuildSettings, payload: 
     値で固定されて選んだ厳しさ設定が効かなくなる**。
 
     そこでプリセットが変わる送信では、しきい値が次のどちらかに一致する段階を「未編集」と
-    みなし、`None`（上書きの解除）に置き換えて新しいプリセットの値を効かせる。
+    みなし、`None`（上書きの解除）に置き換えて新しいプリセットの値を効かせる。比較は
+    画面と同じ `%g` で丸めた値で行う（画面に出ていた値をそのまま送り返しただけの値を
+    未編集と判定するため。`_as_rendered()`）。
 
     - 旧プリセットで実際に使われていた値（`thresholds_for(current.preset, current.overrides)`
       ＝画面に出ていた値。既存の上書きを含む）
     - 新しいプリセットの既定値（JS が書き換えたはずの値）
 
-    どちらも置き換えても実際の判定値は変わらないので、安全側でプリセットの選択が通る。
+    どちらも置き換えても実際の判定値は概ね変わらないので、安全側でプリセットの選択が通る。
     別の値に入力し直した段階だけは上書きとして残す（段階順の検証は呼び出し側の保存で行う）。
-    戻り値は未編集として外した段階の一覧（画面の保存・API の保存の両方から呼ぶ）。
+
+    `payload["thresholds"]` は**その場で書き換える**（該当段階を `None` にする。呼び出し側は
+    そのまま `apply_guild_settings()` に渡し、`_clean_overrides()` → `merge_overrides()` が
+    上書きの解除として扱う）。戻り値は未編集として外した段階の一覧（画面の保存・API の
+    保存の両方から呼ぶ）。
     """
     preset = payload.get("preset")
     thresholds = payload.get("thresholds")
@@ -794,8 +811,9 @@ def normalize_preset_thresholds(current: guild_settings.GuildSettings, payload: 
             continue
         if not math.isfinite(value):
             continue
-        unchanged = math.isclose(value, old_effective[stage_key], rel_tol=1e-9, abs_tol=1e-9) or math.isclose(
-            value, new_default[stage_key], rel_tol=1e-9, abs_tol=1e-9
+        rendered = _as_rendered(value)
+        unchanged = rendered == _as_rendered(old_effective[stage_key]) or rendered == _as_rendered(
+            new_default[stage_key]
         )
         if not unchanged:
             continue
