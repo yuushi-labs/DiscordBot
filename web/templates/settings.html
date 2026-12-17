@@ -39,7 +39,7 @@
     <div class="radio-cards">
       {% for key, label in presets.items() %}
       <label class="radio-card">
-        <input type="radio" name="preset" value="{{ key }}" {{ 'checked' if settings.preset == key }} data-preset-radio />
+        <input type="radio" name="preset" value="{{ key }}" {{ 'checked' if settings.preset == key }} data-preset-radio data-multiplier="{{ preset_multipliers[key] }}" />
         <span class="radio-title">{{ label }}</span>
         <span class="muted small">
           {% if key == 'relaxed' %}誤検知を最優先で避けます。警告・削除が中心。
@@ -203,13 +203,13 @@
   <details class="card">
     <summary>詳細設定：危険度のしきい値と配点</summary>
     <p class="muted small">
-      しきい値は「この値以上でその段階に進む」という境目です。段階の順番（削除 → 警告 → タイムアウト → 隔離 → Kick → BAN）は崩せません。厳しさ設定を変えると、手を入れていないしきい値はその設定の値に切り替わります。
+      しきい値は「この値以上でその段階に進む」という境目です。段階の順番（削除 → 警告 → タイムアウト → 隔離 → Kick → BAN）は崩せません。厳しさ設定を変えると、手を入れていないしきい値はその設定の値に切り替わります（画面の JavaScript が届かないときも、サーバー側で同じように切り替えます）。
     </p>
     <div class="form-grid">
       {% for key, label in stage_labels.items() %}
       <label class="field">
         <span>{{ label }}（現在 {{ '%.1f' | format(thresholds[key]) }}）</span>
-        <input type="number" step="any" min="0" name="threshold_{{ key }}" value="{{ '%g' | format(thresholds[key]) }}" data-preset-threshold data-stage="{{ key }}" />
+        <input type="number" step="any" min="0" name="threshold_{{ key }}" value="{{ '%g' | format(thresholds[key]) }}" data-preset-threshold data-stage="{{ key }}" data-base="{{ '%g' | format(standard_thresholds[key]) }}" />
       </label>
       {% endfor %}
     </div>
