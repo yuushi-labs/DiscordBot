@@ -1230,3 +1230,467 @@ async def test_log_warnings_are_sent_once_per_problem(db):
     assert len(admins.dms) == 2
     text = _embed_text(admins.dms[-1]["kwargs"]["embed"])
     assert "DM でも送れませんでした" in text
+
+
+# --------------------------------------------------------------------------- #
+# チケットチャンネルがキャッシュに無いときの扱い（枠の解放と保持）
+# --------------------------------------------------------------------------- #
+async def test_create_ticket_releases_a_slot_when_the_closed_channel_is_not_cached(db):
+    """キャッシュに無いだけの終了済みチャンネルは、取り直して無いと分かったら枠を空ける。"""
+    await _make_panel(db, support_role_ids=[])
+    closed = await ticket_service.open_ticket(db, guild_id=GUILD, channel_id=CHANNEL_ID, user_id=CREATOR)
+    assert closed is not None
+    await ticket_service.close_ticket(db, CHANNEL_ID, CREATOR)
+    guild = FakeGuild()  # チャンネルはキャッシュにも REST にも無い
+    guild.channels.pop(CHANNEL_ID, None)
+    guild.fetched.pop(CHANNEL_ID, None)
+    reopened = FakeMember(guild, member_id=OTHER_USER)
+    guild.members.append(reopened)
+    interaction = _interaction(FakeClient(db), guild, reopened)
+
+    await _press_create(interaction)
+
+    assert guild.created, "終了済みチケットの枠が空いたので、新しいチケットを作れる"
+    stored = await ticket_service.get_by_channel(db, closed.channel_id)
+    assert stored is not None and stored.status == "closed"
+
+
+async def test_create_ticket_keeps_the_slot_when_the_channel_cannot_be_checked(db):
+    """権限不足などでチャンネルの有無を確認できないときは、閉じたことにせず枠を残す。"""
+    await _make_panel(db, support_role_ids=[])
+    opened = await _open_ticket(db)
+    guild = FakeGuild()
+    guild.channels.pop(CHANNEL_ID, None)
+    guild.fetched.pop(CHANNEL_ID, None)
+    creator = FakeMember(guild)
+    guild.members.append(creator)
+    client = FakeClient(db, guild=guild)
+    client.fetch_channel = AsyncMock(
+        side_effect=discord.Forbidden(SimpleNamespace(status=403, reason="Forbidden"), "no")
+    )
+    interaction = _interaction(client, guild, creator)
+
+    await _press_create(interaction)
+
+    assert guild.created == []
+    assert "すでにチケットがあります" in _embed_text(_sent_embed(interaction))
+    stored = await ticket_service.get_by_channel(db, opened.channel_id)
+    assert stored is not None and stored.status == "open"
+
+
+# --------------------------------------------------------------------------- #
+# 担当: 入口の拒否と、読み直しでの競合
+# --------------------------------------------------------------------------- #
+async def test_claim_outside_a_guild_or_without_a_member_is_refused(db):
+    """DM や、メンバーとして取得できないユーザーの押下では、DB も見ずに断る。"""
+    await _open_ticket(db)
+    guild = FakeGuild()
+    viewer = SimpleNamespace(id=STAFF, mention="<@7>", guild_permissions=discord.Permissions.none())
+    interaction = _interaction(FakeClient(db), guild, viewer, channel=FakeChannel(CHANNEL_ID, guild=guild))
+
+    await TicketControlView().claim_ticket(interaction)
+    assert "操作できません" in _embed_text(_sent_embed(interaction))
+
+    interaction.guild = None
+    await TicketControlView().claim_ticket(interaction)
+    assert interaction.response.send_message.await_count == 2
+    stored = await ticket_service.get_by_channel(db, CHANNEL_ID)
+    assert stored is not None and stored.claimed_by is None
+
+
+async def test_claim_reports_a_ticket_closed_meanwhile(db, monkeypatch):
+    """確認した直後に閉じられたチケットは、成功と偽らず「すでに終了」と返す。"""
+    await _open_ticket(db)
+    guild = FakeGuild()
+    staff = FakeMember(guild, member_id=STAFF, manage_channels=True)
+    guild.members.append(staff)
+    interaction = _interaction(FakeClient(db), guild, staff, channel=FakeChannel(CHANNEL_ID, guild=guild))
+    original = ticket_service.get_by_channel
+    calls = 0
+
+    async def racing_get_by_channel(database, channel_id):
+        nonlocal calls
+        ticket = await original(database, channel_id)
+        calls += 1
+        if calls == 1:
+            await ticket_service.close_ticket(database, channel_id, STAFF)
+        return ticket
+
+    monkeypatch.setattr(tickets_module.ticket_service, "get_by_channel", racing_get_by_channel)
+
+    await TicketControlView().claim_ticket(interaction)
+
+    assert "担当できません" in _embed_text(_sent_embed(interaction))
+    assert calls >= 2, "担当の直前に DB から読み直している"
+    stored = await original(db, CHANNEL_ID)
+    assert stored is not None and stored.claimed_by is None
+
+
+# --------------------------------------------------------------------------- #
+# 終了確認・担当解除の入口
+# --------------------------------------------------------------------------- #
+async def test_request_close_outside_a_guild_or_channel_is_refused(db):
+    guild = FakeGuild()
+    creator = FakeMember(guild)
+    guild.members.append(creator)
+    interaction = _interaction(FakeClient(db), guild, creator, channel=FakeChannel(CHANNEL_ID, guild=guild))
+    interaction.channel = None
+
+    await TicketControlView().request_close(interaction)
+
+    assert "操作できません" in _embed_text(_sent_embed(interaction))
+
+
+async def test_request_close_outside_a_ticket_is_refused(db):
+    guild = FakeGuild()
+    creator = FakeMember(guild)
+    guild.members.append(creator)
+    interaction = _interaction(FakeClient(db), guild, creator, channel=FakeChannel(CHANNEL_ID, guild=guild))
+
+    await TicketControlView().request_close(interaction)
+
+    assert "チケットが見つかりません" in _embed_text(_sent_embed(interaction))
+
+
+async def test_unclaim_confirm_outside_a_text_channel_or_member_is_refused(db):
+    await _open_ticket(db)
+    guild = FakeGuild()
+    staff = FakeMember(guild, member_id=STAFF, manage_channels=True)
+    guild.members.append(staff)
+    interaction = _interaction(FakeClient(db), guild, staff, channel=SimpleNamespace(id=CHANNEL_ID))
+
+    await TicketUnclaimView().confirm_unclaim(interaction)
+    assert "操作できません" in _embed_text(_sent_embed(interaction))
+
+    interaction.channel = FakeChannel(CHANNEL_ID, guild=guild)
+    interaction.user = SimpleNamespace(id=STAFF, mention="<@7>", guild_permissions=discord.Permissions.none())
+    await TicketUnclaimView().confirm_unclaim(interaction)
+    assert interaction.response.send_message.await_count == 2
+    stored = await ticket_service.get_by_channel(db, CHANNEL_ID)
+    assert stored is not None and stored.claimed_by is None
+
+
+async def test_unclaim_reports_a_ticket_closed_meanwhile(db, monkeypatch):
+    await _open_ticket(db)
+    await ticket_service.claim(db, CHANNEL_ID, STAFF)
+    guild = FakeGuild()
+    staff = FakeMember(guild, member_id=STAFF, manage_channels=True)
+    guild.members.append(staff)
+    interaction = _interaction(FakeClient(db), guild, staff, channel=FakeChannel(CHANNEL_ID, guild=guild))
+    original = ticket_service.get_by_channel
+    calls = 0
+
+    async def racing_get_by_channel(database, channel_id):
+        nonlocal calls
+        ticket = await original(database, channel_id)
+        calls += 1
+        if calls == 1:
+            await ticket_service.close_ticket(database, channel_id, STAFF)
+        return ticket
+
+    monkeypatch.setattr(tickets_module.ticket_service, "get_by_channel", racing_get_by_channel)
+
+    await TicketUnclaimView().confirm_unclaim(interaction)
+
+    assert "担当を外せません" in _embed_text(_sent_embed(interaction))
+    assert calls >= 2
+
+
+async def test_close_confirm_outside_a_guild_is_refused(db):
+    guild = FakeGuild()
+    creator = FakeMember(guild)
+    guild.members.append(creator)
+    interaction = _interaction(FakeClient(db), guild, creator, channel=FakeChannel(CHANNEL_ID, guild=guild))
+    interaction.guild = None
+
+    await TicketCloseView().confirm_close(interaction)
+
+    assert "操作できません" in _embed_text(_sent_embed(interaction))
+
+
+# --------------------------------------------------------------------------- #
+# 会話ログ: 設定・送信の失敗時も、非公開の内容は残す
+# --------------------------------------------------------------------------- #
+async def test_close_uses_the_creator_dm_when_the_log_send_fails(db):
+    """ログチャンネルへの送信が Discord 側で失敗したら、作成者への DM に切り替える。"""
+    opened = await _open_ticket(db)
+    guild = FakeGuild()
+    log = await _with_log_channel(db, guild, public=False)
+    log.send_error = discord.HTTPException(SimpleNamespace(status=500, reason="Server Error"), "boom")
+    creator = FakeMember(guild)
+    guild.members.append(creator)
+    channel = FakeChannel(CHANNEL_ID, guild=guild)
+    interaction = _interaction(FakeClient(db), guild, creator, channel=channel)
+
+    await TicketCloseView().confirm_close(interaction)
+
+    assert len(creator.dms) == 1, "作成者へ DM で会話ログを送る"
+    assert channel.deleted, "保存できたのでチャンネルは削除する"
+    stored = await ticket_service.get_by_channel(db, opened.channel_id)
+    assert stored is not None and stored.status == "closed"
+
+
+async def test_close_saves_the_transcript_when_the_settings_cannot_be_read(db, monkeypatch):
+    """設定を読めなくても、会話ログは作成者へ DM で送る（空のまま削除しない）。"""
+    opened = await _open_ticket(db)
+    guild = FakeGuild()
+    creator = FakeMember(guild)
+    guild.members.append(creator)
+    channel = FakeChannel(CHANNEL_ID, guild=guild)
+    channel.messages.append(_history_message("相談内容"))
+    interaction = _interaction(FakeClient(db), guild, creator, channel=channel)
+
+    async def broken(*_args, **_kwargs):
+        raise RuntimeError("db is gone")
+
+    monkeypatch.setattr(tickets_module.guild_settings, "get_settings", broken)
+
+    await TicketCloseView().confirm_close(interaction)
+
+    assert len(creator.dms) == 1
+    assert channel.deleted
+    stored = await ticket_service.get_by_channel(db, opened.channel_id)
+    assert stored is not None and stored.status == "closed"
+
+
+async def test_claim_still_works_when_the_settings_cannot_be_read(db, monkeypatch):
+    opened = await _open_ticket(db)
+    guild = FakeGuild()
+    staff = FakeMember(guild, member_id=STAFF, manage_channels=True)
+    guild.members.append(staff)
+    interaction = _interaction(FakeClient(db), guild, staff, channel=FakeChannel(CHANNEL_ID, guild=guild))
+
+    async def broken(*_args, **_kwargs):
+        raise RuntimeError("db is gone")
+
+    # スタッフ判定（権限で決まる）と担当の記録は設定に依存しないので、そのまま進める。
+    monkeypatch.setattr(tickets_module.guild_settings, "get_settings", broken)
+
+    await TicketControlView().claim_ticket(interaction)
+
+    assert "担当者になりました" in _embed_text(_sent_embed(interaction))
+    stored = await ticket_service.get_by_channel(db, opened.channel_id)
+    assert stored is not None and stored.claimed_by == STAFF
+
+
+async def test_claim_log_failure_does_not_block_the_claim(db):
+    """担当ログの送信が失敗しても、担当の記録と案内は返す。"""
+    await _open_ticket(db)
+    guild = FakeGuild()
+    log = await _with_log_channel(db, guild, public=False)
+    log.send_error = discord.HTTPException(SimpleNamespace(status=500, reason="Server Error"), "boom")
+    staff = FakeMember(guild, member_id=STAFF, manage_channels=True)
+    guild.members.append(staff)
+    interaction = _interaction(FakeClient(db), guild, staff, channel=FakeChannel(CHANNEL_ID, guild=guild))
+
+    await TicketControlView().claim_ticket(interaction)
+
+    assert "担当者になりました" in _embed_text(_sent_embed(interaction))
+    stored = await ticket_service.get_by_channel(db, CHANNEL_ID)
+    assert stored is not None and stored.claimed_by == STAFF
+
+
+async def test_admin_warning_dm_failure_does_not_block_the_close(db):
+    """管理者への警告 DM が失敗しても、終了処理は止めない（チャンネルは削除できる）。"""
+    opened = await _open_ticket(db)
+    guild = FakeGuild()
+    await _with_log_channel(db, guild, public=True)
+    admin = FakeMember(guild, member_id=8, administrator=True)
+    admin.send = AsyncMock(side_effect=discord.Forbidden(SimpleNamespace(status=403, reason="Forbidden"), "no"))
+    creator = FakeMember(guild)
+    guild.members.extend([admin, creator])
+    channel = FakeChannel(CHANNEL_ID, guild=guild)
+    interaction = _interaction(FakeClient(db), guild, creator, channel=channel)
+
+    await TicketCloseView().confirm_close(interaction)
+
+    assert len(creator.dms) == 1, "公開ログの代わりに作成者へ DM で送る"
+    assert channel.deleted
+    stored = await ticket_service.get_by_channel(db, opened.channel_id)
+    assert stored is not None and stored.status == "closed"
+
+
+# --------------------------------------------------------------------------- #
+# 案内メッセージの検索・更新
+# --------------------------------------------------------------------------- #
+async def test_find_status_message_ignores_history_without_a_bot_user(db):
+    """Bot のユーザーが分からない（未接続）ときは、他人の投稿を案内と誤認しない。"""
+    guild = FakeGuild()
+    channel = FakeChannel(CHANNEL_ID, guild=guild)
+    channel.messages.append(_history_message("関係ない投稿"))
+    client = FakeClient(db, guild=guild)
+    client.user = None
+
+    assert await tickets_module.find_status_message(client, channel) is None
+
+
+async def test_find_status_message_reports_a_history_it_cannot_read(db):
+    """履歴を読めないときは、案内メッセージ無しとして扱う（例外にしない）。"""
+    guild = FakeGuild()
+    channel = FakeChannel(CHANNEL_ID, guild=guild)
+    channel.history_error = discord.Forbidden(SimpleNamespace(status=403, reason="Forbidden"), "no")
+    client = FakeClient(db, guild=guild)
+
+    assert await tickets_module.find_status_message(client, channel) is None
+
+
+async def test_refresh_status_message_reports_a_failed_edit(db):
+    guild = FakeGuild()
+    channel = FakeChannel(CHANNEL_ID, guild=guild)
+    status = SimpleNamespace(
+        author=SimpleNamespace(id=BOT_ID),
+        embeds=[discord.Embed().set_footer(text="チケット ID: 1")],
+        edit=AsyncMock(side_effect=discord.HTTPException(SimpleNamespace(status=500, reason="Server Error"), "boom")),
+    )
+    channel.messages.append(status)
+    opened = await _open_ticket(db)
+
+    assert await tickets_module.refresh_status_message(FakeClient(db, guild=guild), channel, opened) is False
+
+
+async def test_can_close_refuses_outside_a_guild(db):
+    """サーバー外（DM など）からの終了は、DB を見ずに断る。"""
+    opened = await _open_ticket(db)
+    guild = FakeGuild()
+    viewer = FakeMember(guild, member_id=CREATOR)
+    guild.members.append(viewer)
+    interaction = _interaction(FakeClient(db), guild, viewer, channel=FakeChannel(CHANNEL_ID, guild=guild))
+    interaction.guild = None
+
+    assert await tickets_module._can_close(interaction, opened) is False
+    assert "操作できません" in _embed_text(_sent_embed(interaction))
+
+
+# --------------------------------------------------------------------------- #
+# 開いているチケットのチャンネルがキャッシュに無いとき
+# --------------------------------------------------------------------------- #
+async def test_create_ticket_releases_an_open_ticket_whose_channel_is_gone(db):
+    """開いているチケットのチャンネルが本当に無い（NotFound）なら、枠を解放して作り直せる。"""
+    await _make_panel(db, support_role_ids=[])
+    opened = await _open_ticket(db)
+    guild = FakeGuild()
+    guild.channels.pop(opened.channel_id, None)
+    guild.fetched.pop(opened.channel_id, None)
+    creator = FakeMember(guild)
+    guild.members.append(creator)
+    interaction = _interaction(FakeClient(db, guild=guild), guild, creator)
+
+    await _press_create(interaction)
+
+    assert guild.created, "消えたチャンネルのチケットは閉じて、新しいチケットを作る"
+    stored = await ticket_service.get_by_channel(db, opened.channel_id)
+    assert stored is not None and stored.status == "closed"
+    assert await ticket_service.get_open_by_user(db, GUILD, CREATOR) is not None
+
+
+async def test_create_ticket_keeps_an_open_ticket_whose_channel_is_found_again(db):
+    """キャッシュに無いだけなら、取り直して「生きている」と分かったら二重作成させない。"""
+    await _make_panel(db, support_role_ids=[])
+    opened = await _open_ticket(db)
+    guild = FakeGuild()
+    guild.channels.pop(opened.channel_id, None)
+    creator = FakeMember(guild)
+    guild.members.append(creator)
+    client = FakeClient(db, guild=guild)
+    client.fetch_channel = AsyncMock(return_value=FakeChannel(opened.channel_id, guild=guild))
+    interaction = _interaction(client, guild, creator)
+
+    await _press_create(interaction)
+
+    assert guild.created == []
+    assert "すでにチケットがあります" in _embed_text(_sent_embed(interaction))
+
+
+# --------------------------------------------------------------------------- #
+# 作成ログの失敗（チケット自体は作る）
+# --------------------------------------------------------------------------- #
+async def test_create_ticket_skips_the_log_when_the_settings_cannot_be_read(db, monkeypatch):
+    await _make_panel(db, support_role_ids=[])
+    guild = FakeGuild()
+    creator = FakeMember(guild)
+    guild.members.append(creator)
+    interaction = _interaction(FakeClient(db), guild, creator)
+
+    async def broken(*_args, **_kwargs):
+        raise RuntimeError("db is gone")
+
+    monkeypatch.setattr(tickets_module.guild_settings, "get_settings", broken)
+
+    await _press_create(interaction)
+
+    assert await ticket_service.get_open_by_user(db, GUILD, CREATOR) is not None
+
+
+async def test_create_ticket_survives_a_failed_log_send(db):
+    await _make_panel(db, support_role_ids=[])
+    guild = FakeGuild()
+    log = await _with_log_channel(db, guild, public=False)
+    log.send_error = discord.HTTPException(SimpleNamespace(status=500, reason="Server Error"), "boom")
+    creator = FakeMember(guild)
+    guild.members.append(creator)
+    interaction = _interaction(FakeClient(db), guild, creator)
+
+    await _press_create(interaction)
+
+    assert await ticket_service.get_open_by_user(db, GUILD, CREATOR) is not None
+    assert "チケットを作成しました" in _embed_text(_sent_embed(interaction))
+
+
+# --------------------------------------------------------------------------- #
+# 会話ログの保存先が無いとき（作成者にも届かない）
+# --------------------------------------------------------------------------- #
+async def test_close_keeps_the_channel_when_the_creator_cannot_be_reached(db):
+    """ログ先も作成者の DM も使えないときは、空のまま削除せずチャンネルを残す。"""
+    opened = await _open_ticket(db)
+    guild = FakeGuild()  # 作成者はサーバーに居ない
+    staff = FakeMember(guild, member_id=STAFF, manage_channels=True)
+    guild.members.append(staff)
+    channel = FakeChannel(CHANNEL_ID, guild=guild)
+    channel.messages.append(_history_message("相談内容"))
+    client = FakeClient(db, guild=guild)
+    client.fetch_user = AsyncMock(side_effect=discord.NotFound(SimpleNamespace(status=404, reason="Not Found"), "no"))
+    interaction = _interaction(client, guild, staff, channel=channel)
+
+    await TicketCloseView().confirm_close(interaction)
+
+    assert channel.deleted == []
+    embed = interaction.followup.send.await_args.kwargs["embed"]
+    assert embed.title == "チャンネルは残しました"
+    assert "会話ログ（Transcript）を保存できませんでした" in embed.description
+    stored = await ticket_service.get_by_channel(db, opened.channel_id)
+    assert stored is not None and stored.status == "closed"
+
+
+async def test_close_with_a_public_log_and_no_dm_asks_to_recheck_the_settings(db):
+    """公開ログしか無く、作成者にも送れないときは、設定の見直しまで案内する。"""
+    await _open_ticket(db)
+    guild = FakeGuild()
+    await _with_log_channel(db, guild, public=True)
+    creator = FakeMember(guild)
+    creator.send = AsyncMock(side_effect=discord.Forbidden(SimpleNamespace(status=403, reason="Forbidden"), "no"))
+    guild.members.append(creator)
+    channel = FakeChannel(CHANNEL_ID, guild=guild)
+    channel.messages.append(_history_message("相談内容"))
+    interaction = _interaction(FakeClient(db), guild, creator, channel=channel)
+
+    await TicketCloseView().confirm_close(interaction)
+
+    assert channel.deleted == []
+    details = interaction.followup.send.await_args.kwargs["embed"].description or ""
+    assert "ログCHと作成者の DM 設定を確認" in details
+
+
+async def test_find_status_message_skips_messages_it_cannot_use(db):
+    """Bot 以外の投稿や Embed の無い投稿は飛ばして、案内 Embed だけを返す。"""
+    guild = FakeGuild()
+    channel = FakeChannel(CHANNEL_ID, guild=guild)
+    other = SimpleNamespace(author=SimpleNamespace(id=CREATOR, display_name="作成者"), embeds=[discord.Embed()])
+    plain = SimpleNamespace(author=SimpleNamespace(id=BOT_ID, display_name="Bot"), embeds=[])
+    status = SimpleNamespace(
+        author=SimpleNamespace(id=BOT_ID, display_name="Bot"),
+        embeds=[discord.Embed().set_footer(text="チケット ID: 1")],
+        edit=AsyncMock(),
+    )
+    channel.messages.extend([other, plain, status])
+
+    assert await tickets_module.find_status_message(FakeClient(db, guild=guild), channel) is status
