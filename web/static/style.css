@@ -343,9 +343,10 @@ input:focus, select:focus, textarea:focus { outline: 2px solid var(--accent-soft
 .chart-axis span { white-space: nowrap; }
 .chart-axis span[style] { position: absolute; top: 0; transform: translateX(-50%); }
 /* data-bar-* を app.js が CSSOM で反映する前・JS 無効時のフォールバック。
-   空の .bar-fill が幅いっぱい（100%）に見えるのを防ぐ。 */
-.bar-fill[data-bar-width] { width: 0; min-width: 2px; }
-.bar[data-bar-height], .bar-released[data-bar-height] { height: 0; min-height: 2px; }
+   空の .bar-fill が幅いっぱい（100%）に見えるのを防ぐ。style 属性が付いた後は
+   app.js が入れた値（0% を含む）をそのまま使う。 */
+.bar-fill[data-bar-width]:not([style]) { width: 0; min-width: 2px; }
+.bar[data-bar-height]:not([style]), .bar-released[data-bar-height]:not([style]) { height: 0; }
 .legend { display: inline-block; width: 10px; height: 10px; border-radius: 2px; margin-right: 0.25rem; }
 .legend-total { background: var(--accent); }
 .legend-released { background: var(--warm); }
