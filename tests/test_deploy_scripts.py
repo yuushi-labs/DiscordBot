@@ -88,6 +88,39 @@ def _write_executable(path: Path, content: str) -> None:
     path.chmod(0o755)
 
 
+def _path_without_flock(target_dir: Path) -> Path:
+    """flock を含まない PATH 用のディレクトリ（必要なコマンドだけシンボリックリンクする）。"""
+    target_dir.mkdir(parents=True, exist_ok=True)
+    names = (
+        "bash",
+        "cat",
+        "chmod",
+        "date",
+        "dirname",
+        "env",
+        "find",
+        "git",
+        "grep",
+        "id",
+        "mkdir",
+        "mktemp",
+        "mv",
+        "python3",
+        "rm",
+        "sed",
+        "sleep",
+        "tail",
+        "timeout",
+        "tr",
+        "wc",
+    )
+    for name in names:
+        resolved = shutil.which(name)
+        if resolved:
+            (target_dir / name).symlink_to(resolved)
+    return target_dir
+
+
 @dataclass
 class DeployEnv:
     """一時リポジトリとモック一式。`run()` で `deploy/auto-update.sh` を実行する。"""
@@ -323,6 +356,29 @@ def test_auto_update_skips_when_already_running(deploy_env: DeployEnv):
     assert "スキップ" in result.stdout
     assert deploy_env.head(deploy_env.work) == prev_sha
     assert deploy_env.mock_calls() == []
+
+
+def test_auto_update_fallback_lock_skips_when_active_and_cleans_stale_lock(deploy_env: DeployEnv):
+    noflock = _path_without_flock(deploy_env.tmp_path / "noflock")
+    path = f"{deploy_env.mockbin}:{noflock}"
+    lockdir = deploy_env.work / "data" / ".auto-update.lock.d"
+    lockdir.mkdir(parents=True, exist_ok=True)
+    (lockdir / "pid").write_text(f"{os.getpid()}\n", encoding="utf-8")
+
+    # 生きている PID のロックがあればスキップし、そのロックには触らない。
+    result = deploy_env.run(PATH=path)
+    assert result.returncode == 0, result.stderr
+    assert "スキップ" in result.stdout
+    assert lockdir.exists()
+
+    # 終了済みプロセスの残した古いロックは片付けて通常どおり動く（終了時にも片付く）。
+    finished = subprocess.Popen(["bash", "-c", "exit 0"])
+    finished.wait(timeout=10)
+    (lockdir / "pid").write_text(f"{finished.pid}\n", encoding="utf-8")
+    result = deploy_env.run(PATH=path)
+    assert result.returncode == 0, result.stderr
+    assert "更新なし" in result.stdout
+    assert not lockdir.exists()
 
 
 def test_auto_update_shows_help():

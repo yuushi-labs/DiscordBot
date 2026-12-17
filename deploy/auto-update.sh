@@ -19,13 +19,18 @@
 #   REMOTE / BRANCH      fetch 先（既定 origin / main）
 #   PYTHON               依存更新・構文チェックに使う Python（既定 <repo>/.venv/bin/python）
 #   SYSTEMCTL            systemctl コマンド（既定 systemctl）
-#   USE_SUDO             1 なら再起動に SUDO（既定 `sudo -n`）を使う（既定 1。root 実行時は使わない）
+#   USE_SUDO             1 なら再起動に sudo を使う（既定 1。root 実行時は使わない）
+#   SUDO                 再起動に使う sudo のコマンド（既定 sudo。常に -n 付きで呼ぶ。1 語のコマンド名だけ）
 #   HEALTHCHECK_SCRIPT   再起動後の確認スクリプト（既定 deploy/healthcheck.sh。無ければ is-active）
 #   HEALTHCHECK_TIMEOUT  再起動後に正常化を待つ秒数（既定 60）
 #   HEALTHCHECK_INTERVAL 確認の間隔秒（既定 3）
 #   AUTO_UPDATE_BACKUP   0 なら更新前のバックアップを省略（既定 1。deploy/backup.sh があれば実行）
 #   AUTO_UPDATE_LOCK     排他ロックのファイル（既定 <repo>/data/.auto-update.lock）
-#   GIT_TIMEOUT          git コマンド 1 回の上限秒（既定 120。timeout コマンドがある環境だけ）
+#   GIT_TIMEOUT          git コマンド 1 回の上限秒（既定 120。0 は制限なし）
+#   BACKUP_TIMEOUT       backup.sh 1 回の上限秒（既定 630）
+#   PIP_TIMEOUT          pip install 1 回の上限秒（既定 600）
+#   CHECK_TIMEOUT        compileall 構文チェック 1 回の上限秒（既定 120）
+#   （タイムアウトは timeout コマンドがある環境でだけ効く）
 #
 # 終了コード: 0 = 更新なし・更新成功（別の実行中でスキップした場合を含む） / 1 = 失敗（ロールバックを含む）
 # （説明はここまで）
@@ -46,6 +51,9 @@ HEALTHCHECK_INTERVAL=${HEALTHCHECK_INTERVAL:-3}
 AUTO_UPDATE_BACKUP=${AUTO_UPDATE_BACKUP:-1}
 AUTO_UPDATE_LOCK=${AUTO_UPDATE_LOCK:-${REPO_DIR}/data/.auto-update.lock}
 GIT_TIMEOUT=${GIT_TIMEOUT:-120}
+BACKUP_TIMEOUT=${BACKUP_TIMEOUT:-630}
+PIP_TIMEOUT=${PIP_TIMEOUT:-600}
+CHECK_TIMEOUT=${CHECK_TIMEOUT:-120}
 
 # 状態（ロールバック用）。main() で設定する。
 PREV_SHA=""
@@ -97,31 +105,46 @@ case "${GIT_TIMEOUT}" in
         exit 2
         ;;
 esac
+for timeout_name in BACKUP_TIMEOUT PIP_TIMEOUT CHECK_TIMEOUT; do
+    timeout_value=${!timeout_name}
+    case "${timeout_value}" in
+        "" | *[!0-9]*)
+            printf '%s は 0 以上の整数で指定してください: %s\n' "${timeout_name}" "${timeout_value}" >&2
+            exit 2
+            ;;
+    esac
+done
 
 # 再起動に使う sudo。既定は `sudo -n`（パスワードを聞かれたら失敗させる。cron で止まらないように）。
 # root で動かすときと USE_SUDO=0（テストなど）のときは付けない。
-SUDO_ARGS=()
 if [ "${USE_SUDO}" != "0" ] && [ "$(id -u)" -ne 0 ]; then
-    sudo_setting=${SUDO-sudo -n}
-    if [ -n "${sudo_setting}" ]; then
-        read -r -a SUDO_ARGS <<< "${sudo_setting}" || true
-    fi
+    USE_SUDO=1
+else
+    USE_SUDO=0
 fi
+SUDO=${SUDO:-sudo}
+
+# timeout コマンドがあれば 1 回の上限秒数を付けて実行する（0 は GNU timeout の「制限なし」）。
+run_with_timeout() {
+    local seconds="$1"
+    shift
+    if command -v timeout >/dev/null 2>&1; then
+        timeout "${seconds}" "$@"
+    else
+        "$@"
+    fi
+}
 
 # git はロケールに依存させない（`git pull` の判定やエラーメッセージを安定させる）し、
-# 認証を聞かれて cron が止まらないよう GIT_TERMINAL_PROMPT=0 にする。timeout があれば 1 回の上限を付ける。
+# 認証を聞かれて cron が止まらないよう GIT_TERMINAL_PROMPT=0 にする。
 run_git() {
-    if command -v timeout >/dev/null 2>&1; then
-        env LC_ALL=C LANG=C GIT_TERMINAL_PROMPT=0 timeout "${GIT_TIMEOUT}" git -C "${REPO_DIR}" "$@"
-    else
-        env LC_ALL=C LANG=C GIT_TERMINAL_PROMPT=0 git -C "${REPO_DIR}" "$@"
-    fi
+    run_with_timeout "${GIT_TIMEOUT}" env LC_ALL=C LANG=C GIT_TERMINAL_PROMPT=0 git -C "${REPO_DIR}" "$@"
 }
 
 # 再起動など root 権限が要る systemctl 呼び出し。
 systemctl_root() {
-    if [ "${#SUDO_ARGS[@]}" -gt 0 ]; then
-        "${SUDO_ARGS[@]}" "${SYSTEMCTL}" "$@"
+    if [ "${USE_SUDO}" = "1" ]; then
+        "${SUDO}" -n "${SYSTEMCTL}" "$@"
     else
         "${SYSTEMCTL}" "$@"
     fi
@@ -164,8 +187,11 @@ rollback_and_exit() {
         fail "ロールバック（git reset --hard ${PREV_SHA}）にも失敗しました。手で確認してください: ${reason}"
     fi
     if [ "${REQUIREMENTS_CHANGED}" -eq 1 ] && [ -f "${REPO_DIR}/requirements.txt" ]; then
-        if ! "${PYTHON}" -m pip install --disable-pip-version-check -r "${REPO_DIR}/requirements.txt" >/dev/null 2>&1; then
-            log "注意: ロールバック後の依存パッケージを元に戻せませんでした（venv を確認してください）"
+        if ! run_with_timeout "${PIP_TIMEOUT}" "${PYTHON}" -m pip install --disable-pip-version-check -r "${REPO_DIR}/requirements.txt" >/dev/null 2>&1; then
+            if [ "${RESTARTED}" -eq 1 ]; then
+                fail "ロールバック後の依存パッケージを元に戻せませんでした（venv と ${PREV_SHA:0:7} を手で確認してください）: ${reason}"
+            fi
+            log "注意: ロールバック後の依存パッケージを元に戻せませんでした（再起動前なので Bot はそのまま動いています）"
         fi
     fi
     if [ "${RESTARTED}" -eq 0 ]; then
@@ -207,14 +233,27 @@ main() {
             exit 0
         fi
     else
-        # flock が無い環境向けの簡易ロック（mkdir は原子的）。
-        LOCKDIR_CREATED="${AUTO_UPDATE_LOCK}.d"
-        if ! mkdir "${LOCKDIR_CREATED}" 2>/dev/null; then
-            LOCKDIR_CREATED=""
-            log "別の自動更新が実行中のためスキップしました"
-            exit 0
+        # flock が無い環境向けの簡易ロック（mkdir は原子的）。SIGKILL などで残った古いロックは、
+        # 書き残した PID が生きているか（無ければ作成から 1 分以上経ったか）で判定して片付ける。
+        lockdir="${AUTO_UPDATE_LOCK}.d"
+        if ! mkdir "${lockdir}" 2>/dev/null; then
+            stale=0
+            owner_pid=$(cat "${lockdir}/pid" 2>/dev/null || true)
+            if [ -n "${owner_pid}" ]; then
+                kill -0 "${owner_pid}" 2>/dev/null || stale=1
+            elif [ -n "$(find "${lockdir}" -maxdepth 0 -mmin +1 2>/dev/null || true)" ]; then
+                stale=1
+            fi
+            if [ "${stale}" -eq 1 ] && rm -rf "${lockdir}" 2>/dev/null && mkdir "${lockdir}" 2>/dev/null; then
+                :
+            else
+                log "別の自動更新が実行中のためスキップしました"
+                exit 0
+            fi
         fi
-        trap '[ -n "${LOCKDIR_CREATED}" ] && rmdir "${LOCKDIR_CREATED}" 2>/dev/null || true' EXIT
+        printf '%s\n' "$$" > "${lockdir}/pid" 2>/dev/null || true
+        LOCKDIR_CREATED="${lockdir}"
+        trap '[ -n "${LOCKDIR_CREATED}" ] && rm -rf "${LOCKDIR_CREATED}" 2>/dev/null || true' EXIT
     fi
 
     # ローカルに未コミットの変更があると pull が失敗するので、先に気づいて止める（自動では消さない）。
@@ -247,8 +286,8 @@ main() {
     # 更新前の DB バックアップ（deploy/backup.sh があれば）。失敗したら更新しない（安全側）。
     if [ "${AUTO_UPDATE_BACKUP}" = "1" ] && [ -f "${SCRIPT_DIR}/backup.sh" ]; then
         local backup_out
-        if ! backup_out=$(bash "${SCRIPT_DIR}/backup.sh" 2>&1); then
-            fail "更新前のバックアップに失敗したため更新を中止しました: ${backup_out}"
+        if ! backup_out=$(run_with_timeout "${BACKUP_TIMEOUT}" bash "${SCRIPT_DIR}/backup.sh" 2>&1); then
+            fail "更新前のバックアップに失敗したため更新を中止しました（${BACKUP_TIMEOUT} 秒でタイムアウトの可能性）: ${backup_out}"
         fi
         log "更新前のバックアップを取得しました"
     fi
@@ -282,8 +321,8 @@ main() {
             log "requirements.txt が無いため依存パッケージの更新をスキップしました"
         else
             local pip_out
-            if ! pip_out=$("${PYTHON}" -m pip install --disable-pip-version-check -r "${REPO_DIR}/requirements.txt" 2>&1); then
-                rollback_and_exit "依存パッケージの更新（pip install）に失敗しました: ${pip_out}"
+            if ! pip_out=$(run_with_timeout "${PIP_TIMEOUT}" "${PYTHON}" -m pip install --disable-pip-version-check -r "${REPO_DIR}/requirements.txt" 2>&1); then
+                rollback_and_exit "依存パッケージの更新（pip install）に失敗しました（${PIP_TIMEOUT} 秒でタイムアウトの可能性）: ${pip_out}"
             fi
             log "依存パッケージを更新しました"
         fi
@@ -298,8 +337,8 @@ main() {
     done
     if [ "${#targets[@]}" -gt 0 ]; then
         local check_out
-        if ! check_out=$("${PYTHON}" -m compileall -q "${targets[@]}" 2>&1); then
-            rollback_and_exit "構文チェック（compileall）に失敗しました: ${check_out}"
+        if ! check_out=$(run_with_timeout "${CHECK_TIMEOUT}" "${PYTHON}" -m compileall -q "${targets[@]}" 2>&1); then
+            rollback_and_exit "構文チェック（compileall）に失敗しました（${CHECK_TIMEOUT} 秒でタイムアウトの可能性）: ${check_out}"
         fi
         log "構文チェック OK"
     fi
