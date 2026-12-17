@@ -25,7 +25,7 @@ from urllib.parse import quote, urlencode
 from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.encoders import jsonable_encoder
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
+from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 from starlette.exceptions import HTTPException as StarletteHTTPException
@@ -249,16 +249,30 @@ def _extra_role_options(ids: list[int], roles: list[dict[str, Any]]) -> list[dic
     return [{"id": role_id, "name": names.get(str(role_id))} for role_id in ids if str(role_id) not in selectable]
 
 
+def _int_id(value: object) -> int | None:
+    """JSON 由来の値を int にする（数値・数字文字列として読めない値は `None`）。
+
+    `dict.get()` の戻りは `Any | None` で、`int()` が受け付ける型（`str` / `SupportsInt` など）として
+    は型付けられないため、変換の入口だけ `# type: ignore[call-overload]` で受ける。実行時は従来どおり
+    `int()` をそのまま呼び、読めない値は呼び出し側の `try` と同じくここで握る（`bytes` など
+    `int()` が受け付ける別の型の扱いも変えない）。
+    """
+    try:
+        return int(value)  # type: ignore[call-overload]  # JSON の値。int() で読めない値は下で None にする
+    except (TypeError, ValueError):
+        return None
+
+
 def _snapshot_role_map(snapshot: dict[str, Any] | None) -> dict[int, dict[str, Any]]:
     """スナップショットのロール一覧を ID で引ける表にする（壊れた項目は無視する）。"""
     roles: dict[int, dict[str, Any]] = {}
     for role in (snapshot or {}).get("roles") or []:
         if not isinstance(role, dict):
             continue
-        try:
-            roles[int(role.get("id"))] = role
-        except (TypeError, ValueError):
+        role_id = _int_id(role.get("id"))
+        if role_id is None:
             continue
+        roles[role_id] = role
     return roles
 
 
@@ -268,10 +282,10 @@ def _snapshot_channel_map(snapshot: dict[str, Any] | None) -> dict[int, dict[str
     for channel in (snapshot or {}).get("channels") or []:
         if not isinstance(channel, dict):
             continue
-        try:
-            channels[int(channel.get("id"))] = channel
-        except (TypeError, ValueError):
+        channel_id = _int_id(channel.get("id"))
+        if channel_id is None:
             continue
+        channels[channel_id] = channel
     return channels
 
 
@@ -362,11 +376,8 @@ def _snapshot_channels(guild_id: int) -> list[dict[str, Any]]:
 
 def _snapshot_channel(guild_id: int, channel_id: int) -> dict[str, Any] | None:
     for item in _snapshot_channels(guild_id):
-        try:
-            if int(item.get("id")) == int(channel_id):
-                return item
-        except (TypeError, ValueError):
-            continue
+        if _int_id(item.get("id")) == channel_id:
+            return item
     return None
 
 
@@ -381,10 +392,7 @@ def _is_text_entry(entry: Mapping[str, Any]) -> bool:
 
 def channel_id_of(entry: Mapping[str, Any]) -> int | None:
     """スナップショットのチャンネル ID を安全に読む（壊れた項目は `None`）。"""
-    try:
-        return int(entry.get("id"))
-    except (TypeError, ValueError):
-        return None
+    return _int_id(entry.get("id"))
 
 
 def text_channels(guild_id: int) -> list[dict[str, Any]]:
@@ -1294,8 +1302,10 @@ def create_app(
         response.delete_cookie(STATE_COOKIE_NAME, path="/", secure=cookie_secure(request))
         return response
 
+    # ログイン済みなら 302 の `RedirectResponse` も返す。FastAPI は `Response` の派生を戻り値の型に
+    # すると応答モデルを作らないため、`HTMLResponse | RedirectResponse` ではなく `Response` にする。
     @app.get("/login", response_class=HTMLResponse)
-    async def login_page(request: Request, error: str | None = None) -> HTMLResponse:
+    async def login_page(request: Request, error: str | None = None) -> Response:
         session = await current_session(request)
         if session is not None:
             return RedirectResponse("/", status_code=302)
@@ -1624,7 +1634,8 @@ def create_app(
                     changed.add(key)
             else:
                 try:
-                    if float(incoming) != float(base):
+                    # フォームの値は `Any | None`。数値にできない値は下の `except` で「変更あり」にする。
+                    if float(incoming) != float(base):  # type: ignore[arg-type]
                         changed.add(key)
                 except (TypeError, ValueError, OverflowError):
                     changed.add(key)
@@ -1725,7 +1736,8 @@ def create_app(
     @app.post("/guilds/{guild_id}/settings")
     async def settings_save(request: Request, guild_id: int, session: Session = Depends(page_session)):
         form = await request.form()
-        payload = dict(form)
+        # しきい値・重みは辞書、ロール・チャンネルは配列として入れ直すため、値は何でも入る型にする。
+        payload: dict[str, Any] = dict(form)
         # チェックボックスは未チェックだと送信されないため、明示的に真偽を入れる。
         payload["dry_run"] = "1" if form.get("dry_run") else "0"
         payload["ephemeral_public_commands"] = "1" if form.get("ephemeral_public_commands") else "0"
@@ -1869,7 +1881,8 @@ def create_app(
     @app.post("/guilds/{guild_id}/welcome")
     async def welcome_save(request: Request, guild_id: int, session: Session = Depends(page_session)):
         form = await request.form()
-        payload = dict(form)
+        # 自動付与ロールは配列として入れ直すため、値は何でも入る型にする。
+        payload: dict[str, Any] = dict(form)
         # 自動付与ロールは複数選択（select multiple）とカンマ区切りテキストの両方を受ける。
         raw_auto_role_ids = form.getlist("auto_role_ids")
         if raw_auto_role_ids:
@@ -5464,11 +5477,11 @@ def create_app(
             "user": str(payload.get("user") or "サンプルユーザー"),
             "mention": "@サンプルユーザー",
             "server": str(guild.get("name") or "サンプルサーバー"),
-            "count": "128",
         }
+        # 参加人数は `render()` の型（`int`）に合わせる。画面には `str(count)` で出る。
         return {
-            "title": welcome.render(title, **values),
-            "description": welcome.render(message, **values),
+            "title": welcome.render(title, count=128, **values),
+            "description": welcome.render(message, count=128, **values),
             "color": f"#{color:06X}" if color is not None else None,
         }
 

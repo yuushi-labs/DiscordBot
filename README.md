@@ -130,7 +130,7 @@ GitHub Actions（[`.github/workflows/ci.yml`](.github/workflows/ci.yml)）で、
 | ジョブ | 内容 | 失敗したとき |
 | --- | --- | --- |
 | `test (Python 3.11 / 3.12)` | `ruff check`・`ruff format --check`・`pytest -n auto --cov`（カバレッジは下限 60%。サマリと artifact にも保存） | CI が赤になる（ブランチ保護で必須にすればマージを止められる） |
-| `typecheck (mypy)` | `mypy`（対象は `pyproject.toml` の `[tool.mypy]`。現在は `services/`） | CI が赤になる（同上） |
+| `typecheck (mypy)` | `mypy`（対象は `pyproject.toml` の `[tool.mypy]`。現在は `services/` と `web/`） | CI が赤になる（同上） |
 | `依存の脆弱性（pip-audit・参考）` | `pip-audit` で、入れた環境の依存を監査 | 赤にならない（`continue-on-error`。結果はログで見る） |
 
 ローカルでは同じコマンドで確かめられます。
@@ -138,15 +138,15 @@ GitHub Actions（[`.github/workflows/ci.yml`](.github/workflows/ci.yml)）で、
 ```bash
 pip install -r requirements.txt -r requirements-dev.txt
 ruff check . && ruff format --check .
-python -m mypy                       # 型チェック（services/）
+python -m mypy                       # 型チェック（services/ と web/）
 python -m pytest -q -n auto          # 並列でテスト
 python -m pytest -q --cov            # カバレッジ（term-missing）
 pip-audit                            # 入れた環境の依存を監査
 ```
 
-- **型チェックは段階導入**です。まだ型エラーが残るファイルは `pyproject.toml` の
-  `[[tool.mypy.overrides]]` で除外してあり、直したものから順に外します（`services/` が 0 件に
-  なったら `web/` → `cogs/` へ広げる）。新しいファイルは自動で検査対象になります。
+- **型チェックは段階導入**です。対象は `pyproject.toml` の `[tool.mypy] files` で決めており、
+  現在は `services/` と `web/`（どちらも除外なしで型エラー 0 件）です。段階導入の最後として、
+  次は `cogs/` へ広げます。新しいファイルは自動で検査対象になります。
 - **カバレッジ**は `--cov` で計測し、CI では**下限 60%** を下回ったときだけ失敗します
   （現在は約 70%）。どこが未テストかは `term-missing` の列と `coverage.xml`（artifact）で見られます。
 - SQLite の WAL・非同期テストの設定は `pyproject.toml`（`[tool.pytest.ini_options]`）にあります。
