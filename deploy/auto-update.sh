@@ -10,9 +10,11 @@
 #   - 排他ロック（flock、無い環境では mkdir）で多重実行を防ぐ（別の実行中なら何もせず終了コード 0）。
 #   - `git fetch <REMOTE> <BRANCH>` で更新を確認し、HEAD と同じなら 1 行だけ出して終了（再起動しない）。
 #   - 更新があれば deploy/backup.sh があれば実行 → `git pull --ff-only` → requirements.txt が
-#     変わっていれば venv の pip で更新 → compileall で構文チェック → systemd を再起動 →
-#     deploy/healthcheck.sh で正常化を待つ。
-#   - どの段階でも失敗したら元のコミットへ `git reset --hard` で戻し、必要な再起動と再確認を行う。
+#     変わっていれば変更前のバージョンを控えてから venv の pip で更新 → compileall で構文チェック →
+#     systemd を再起動 → deploy/healthcheck.sh（--unit 付き）と Bot ログの「ログインしました」で
+#     Discord 接続まで確認する。
+#   - どの段階でも失敗したら元のコミットへ `git reset --hard` で戻し（依存は変更前のスナップショットで
+#     戻す）、必要な再起動と再確認を行う。別の更新で HEAD が変わっていたらロールバックしない。
 #
 # 環境変数:
 #   UNIT                 systemd ユニット名（既定 discordbot）
@@ -20,17 +22,22 @@
 #   PYTHON               依存更新・構文チェックに使う Python（既定 <repo>/.venv/bin/python）
 #   SYSTEMCTL            systemctl コマンド（既定 systemctl）
 #   USE_SUDO             1 なら再起動に sudo を使う（既定 1。root 実行時は使わない）
-#   SUDO                 再起動に使う sudo のコマンド（既定 sudo。常に -n 付きで呼ぶ。1 語のコマンド名だけ）
+#   SUDO                 再起動に使う sudo のコマンド列（空白区切り。既定 `sudo -n`。doas なら SUDO=doas）
 #   HEALTHCHECK_SCRIPT   再起動後の確認スクリプト（既定 deploy/healthcheck.sh。無ければ is-active）
+#                        `--quiet --unit <UNIT>` 付きで呼ぶ
 #   HEALTHCHECK_TIMEOUT  再起動後に正常化を待つ秒数（既定 60）
-#   HEALTHCHECK_INTERVAL 確認の間隔秒（既定 3）
+#   HEALTHCHECK_INTERVAL 確認の間隔秒（既定 3。1 以上）
+#   READY_LOG_FILE       Discord 接続確認に使う Bot のログ（既定 /var/log/discordbot/discordbot.log。
+#                        読めない環境ではログでの確認をしない）
+#   READY_PATTERN        再起動後にログへ現れることを待つ文字列（既定 ログインしました）
 #   AUTO_UPDATE_BACKUP   0 なら更新前のバックアップを省略（既定 1。deploy/backup.sh があれば実行）
 #   AUTO_UPDATE_LOCK     排他ロックのファイル（既定 <repo>/data/.auto-update.lock）
+#   PIP_SNAPSHOT_FILE    変更前の pip freeze の控え（既定 <repo>/data/.auto-update-pip-freeze.txt）
 #   GIT_TIMEOUT          git コマンド 1 回の上限秒（既定 120。0 は制限なし）
 #   BACKUP_TIMEOUT       backup.sh 1 回の上限秒（既定 630）
 #   PIP_TIMEOUT          pip install 1 回の上限秒（既定 600）
 #   CHECK_TIMEOUT        compileall 構文チェック 1 回の上限秒（既定 120）
-#   （タイムアウトは timeout コマンドがある環境でだけ効く）
+#   （タイムアウトは timeout コマンドがある環境でだけ効く。0 は制限なし）
 #
 # 終了コード: 0 = 更新なし・更新成功（別の実行中でスキップした場合を含む） / 1 = 失敗（ロールバックを含む）
 # （説明はここまで）
@@ -48,8 +55,11 @@ USE_SUDO=${USE_SUDO:-1}
 HEALTHCHECK_SCRIPT=${HEALTHCHECK_SCRIPT:-${SCRIPT_DIR}/healthcheck.sh}
 HEALTHCHECK_TIMEOUT=${HEALTHCHECK_TIMEOUT:-60}
 HEALTHCHECK_INTERVAL=${HEALTHCHECK_INTERVAL:-3}
+READY_LOG_FILE=${READY_LOG_FILE:-/var/log/discordbot/discordbot.log}
+READY_PATTERN=${READY_PATTERN:-ログインしました}
 AUTO_UPDATE_BACKUP=${AUTO_UPDATE_BACKUP:-1}
 AUTO_UPDATE_LOCK=${AUTO_UPDATE_LOCK:-${REPO_DIR}/data/.auto-update.lock}
+PIP_SNAPSHOT_FILE=${PIP_SNAPSHOT_FILE:-${REPO_DIR}/data/.auto-update-pip-freeze.txt}
 GIT_TIMEOUT=${GIT_TIMEOUT:-120}
 BACKUP_TIMEOUT=${BACKUP_TIMEOUT:-630}
 PIP_TIMEOUT=${PIP_TIMEOUT:-600}
@@ -60,7 +70,9 @@ PREV_SHA=""
 NEW_SHA=""
 REQUIREMENTS_CHANGED=0
 RESTARTED=0
+PIP_SNAPSHOT_READY=0
 HEALTHCHECK_ERROR=""
+READY_LOG_OFFSET=""
 LOCKDIR_CREATED=""
 
 now() { date '+%Y-%m-%d %H:%M:%S'; }
@@ -95,17 +107,12 @@ case "${HEALTHCHECK_INTERVAL}" in
         exit 2
         ;;
 esac
+# 確認の間隔は 0 だと busy loop になるため 1 以上を必須にする（タイムアウトの 0 = 制限なしとは別）。
 [ "${HEALTHCHECK_INTERVAL}" -ge 1 ] || {
     printf 'HEALTHCHECK_INTERVAL は 1 以上で指定してください: %s\n' "${HEALTHCHECK_INTERVAL}" >&2
     exit 2
 }
-case "${GIT_TIMEOUT}" in
-    "" | *[!0-9]*)
-        printf 'GIT_TIMEOUT は 0 以上の整数で指定してください: %s\n' "${GIT_TIMEOUT}" >&2
-        exit 2
-        ;;
-esac
-for timeout_name in BACKUP_TIMEOUT PIP_TIMEOUT CHECK_TIMEOUT; do
+for timeout_name in GIT_TIMEOUT BACKUP_TIMEOUT PIP_TIMEOUT CHECK_TIMEOUT; do
     timeout_value=${!timeout_name}
     case "${timeout_value}" in
         "" | *[!0-9]*)
@@ -115,24 +122,37 @@ for timeout_name in BACKUP_TIMEOUT PIP_TIMEOUT CHECK_TIMEOUT; do
     esac
 done
 
-# 再起動に使う sudo。既定は `sudo -n`（パスワードを聞かれたら失敗させる。cron で止まらないように）。
+# 再起動に使う sudo コマンド列。既定は `sudo -n`（パスワードを聞かれたら失敗させる。cron で止まらないように）。
+# doas など別のコマンドにしたいときは `SUDO=doas` のように空白区切りで指定する（パスに空白を含む場合は不可）。
 # root で動かすときと USE_SUDO=0（テストなど）のときは付けない。
 if [ "${USE_SUDO}" != "0" ] && [ "$(id -u)" -ne 0 ]; then
     USE_SUDO=1
 else
     USE_SUDO=0
 fi
-SUDO=${SUDO:-sudo}
+SUDO=${SUDO-sudo -n}
+SUDO_ARGS=()
+if [ "${USE_SUDO}" = "1" ] && [ -n "${SUDO}" ]; then
+    read -r -a SUDO_ARGS <<< "${SUDO}" || true
+fi
 
 # timeout コマンドがあれば 1 回の上限秒数を付けて実行する（0 は GNU timeout の「制限なし」）。
+# タイムアウトやシグナル終了のときは、理由が分かるよう stderr に 1 行足す。
 run_with_timeout() {
     local seconds="$1"
     shift
-    if command -v timeout >/dev/null 2>&1; then
-        timeout "${seconds}" "$@"
-    else
+    if ! command -v timeout >/dev/null 2>&1; then
         "$@"
+        return $?
     fi
+    local status=0
+    timeout "${seconds}" "$@" || status=$?
+    if [ "${status}" -eq 124 ]; then
+        printf '（%s 秒でタイムアウトしました）\n' "${seconds}" >&2
+    elif [ "${status}" -gt 128 ]; then
+        printf '（シグナル %s で終了しました）\n' "$((status - 128))" >&2
+    fi
+    return "${status}"
 }
 
 # git はロケールに依存させない（`git pull` の判定やエラーメッセージを安定させる）し、
@@ -143,8 +163,8 @@ run_git() {
 
 # 再起動など root 権限が要る systemctl 呼び出し。
 systemctl_root() {
-    if [ "${USE_SUDO}" = "1" ]; then
-        "${SUDO}" -n "${SYSTEMCTL}" "$@"
+    if [ "${#SUDO_ARGS[@]}" -gt 0 ]; then
+        "${SUDO_ARGS[@]}" "${SYSTEMCTL}" "$@"
     else
         "${SYSTEMCTL}" "$@"
     fi
@@ -154,24 +174,73 @@ restart_service() {
     systemctl_root restart "${UNIT}"
 }
 
-# 再起動後、ヘルスチェックが通るまで最大 HEALTHCHECK_TIMEOUT 秒待つ。
-# deploy/healthcheck.sh があればそれを使い（systemd・Web・任意で /api/status）、無ければ is-active だけを見る。
+# 再起動の直前にログの末尾位置を控える（この後に足された「ログインしました」だけを接続済みの印にする）。
+capture_ready_log_offset() {
+    READY_LOG_OFFSET=""
+    if [ -n "${READY_LOG_FILE}" ] && [ -r "${READY_LOG_FILE}" ]; then
+        local size
+        size=$(wc -c < "${READY_LOG_FILE}" 2>/dev/null || printf '0')
+        size=${size//[[:space:]]/}
+        case "${size}" in
+            "" | *[!0-9]*) size=0 ;;
+        esac
+        READY_LOG_OFFSET=$((10#${size}))
+    fi
+}
+
+# 再起動後に Bot が Discord へ接続したか（ログに READY_PATTERN が現れたか）を確かめる。
+# ログファイルが読めない環境では確認をスキップする（Cookie の期限に依存せず接続まで見るため）。
+ready_log_ready() {
+    if [ -z "${READY_LOG_OFFSET}" ]; then
+        return 0
+    fi
+    local size
+    size=$(wc -c < "${READY_LOG_FILE}" 2>/dev/null || printf '')
+    size=${size//[[:space:]]/}
+    case "${size}" in
+        "" | *[!0-9]*) return 1 ;;
+    esac
+    size=$((10#${size}))
+    local offset=${READY_LOG_OFFSET}
+    if [ "${size}" -lt "${offset}" ]; then
+        # ログがローテーションされた（切り詰め・入れ替え）ので先頭から探す。
+        offset=0
+    fi
+    tail -c +"$((offset + 1))" "${READY_LOG_FILE}" 2>/dev/null | grep -qF -- "${READY_PATTERN}"
+}
+
+# 再起動後、ヘルスチェックと接続確認が通るまで最大 HEALTHCHECK_TIMEOUT 秒待つ。
+# deploy/healthcheck.sh があれば `--quiet --unit <UNIT>` で使い（systemd・Web・任意で /api/status）、
+# 無ければ is-active だけを見る。どちらの場合も Bot ログの接続確認（ready_log_ready）を併せて見る。
 wait_healthy() {
     local deadline=$((SECONDS + HEALTHCHECK_TIMEOUT))
     local output=""
+    local healthy=0
+    local log_error=""
     while :; do
+        healthy=0
         if [ -n "${HEALTHCHECK_SCRIPT}" ] && [ -f "${HEALTHCHECK_SCRIPT}" ]; then
-            if output=$(UNIT="${UNIT}" bash "${HEALTHCHECK_SCRIPT}" --quiet 2>&1); then
-                return 0
+            if output=$(bash "${HEALTHCHECK_SCRIPT}" --quiet --unit "${UNIT}" 2>&1); then
+                healthy=1
             fi
         else
             output=$("${SYSTEMCTL}" is-active "${UNIT}" 2>&1 || true)
             if [ "${output}" = "active" ]; then
-                return 0
+                healthy=1
             fi
         fi
+        if [ "${healthy}" -eq 1 ]; then
+            if ready_log_ready; then
+                return 0
+            fi
+            log_error="Bot のログ（${READY_LOG_FILE}）に再起動後の「${READY_PATTERN}」が現れません"
+        fi
         if [ "${SECONDS}" -ge "${deadline}" ]; then
-            HEALTHCHECK_ERROR=${output}
+            if [ "${healthy}" -eq 1 ]; then
+                HEALTHCHECK_ERROR=${log_error}
+            else
+                HEALTHCHECK_ERROR=${output}
+            fi
             return 1
         fi
         sleep "${HEALTHCHECK_INTERVAL}"
@@ -183,16 +252,39 @@ rollback_and_exit() {
     local reason="$1"
     log "失敗: ${reason}"
     log "ロールバックします: ${NEW_SHA:0:7} -> ${PREV_SHA:0:7}"
+    # 別の更新（Discord の /update など）で HEAD が進んでいたら、その更新を消さないよう何もしない。
+    local current_sha
+    current_sha=$(run_git rev-parse HEAD 2>/dev/null || true)
+    if [ "${current_sha}" != "${NEW_SHA}" ]; then
+        fail "ロールバックを中止しました: HEAD が別の更新で ${current_sha:0:7} に変わっています（${NEW_SHA:0:7} と ${PREV_SHA:0:7} を手で確認してください）: ${reason}"
+    fi
+    local rollback_dirty
+    if ! rollback_dirty=$(run_git status --porcelain --untracked-files=no 2>&1); then
+        fail "ロールバック前の git status に失敗しました: ${rollback_dirty} / ${reason}"
+    fi
+    if [ -n "${rollback_dirty}" ]; then
+        fail "ロールバックを中止しました: 作業ツリーに別の変更があります（手で確認してください）: ${reason}"
+    fi
     if ! run_git reset --hard "${PREV_SHA}" >/dev/null 2>&1; then
         fail "ロールバック（git reset --hard ${PREV_SHA}）にも失敗しました。手で確認してください: ${reason}"
     fi
-    if [ "${REQUIREMENTS_CHANGED}" -eq 1 ] && [ -f "${REPO_DIR}/requirements.txt" ]; then
-        if ! run_with_timeout "${PIP_TIMEOUT}" "${PYTHON}" -m pip install --disable-pip-version-check -r "${REPO_DIR}/requirements.txt" >/dev/null 2>&1; then
-            if [ "${RESTARTED}" -eq 1 ]; then
-                fail "ロールバック後の依存パッケージを元に戻せませんでした（venv と ${PREV_SHA:0:7} を手で確認してください）: ${reason}"
-            fi
-            log "注意: ロールバック後の依存パッケージを元に戻せませんでした（再起動前なので Bot はそのまま動いています）"
+    if [ "${REQUIREMENTS_CHANGED}" -eq 1 ]; then
+        # 変更前の正確なバージョン（pip freeze）があればそれを、無ければ元の requirements.txt を使う。
+        local restore_file=""
+        if [ "${PIP_SNAPSHOT_READY}" -eq 1 ] && [ -s "${PIP_SNAPSHOT_FILE}" ]; then
+            restore_file="${PIP_SNAPSHOT_FILE}"
+        elif [ -f "${REPO_DIR}/requirements.txt" ]; then
+            restore_file="${REPO_DIR}/requirements.txt"
         fi
+        if [ -n "${restore_file}" ]; then
+            if ! run_with_timeout "${PIP_TIMEOUT}" "${PYTHON}" -m pip install --disable-pip-version-check -r "${restore_file}" >/dev/null 2>&1; then
+                if [ "${RESTARTED}" -eq 0 ]; then
+                    fail "ロールバック後の依存パッケージを元に戻せませんでした（再起動前なので Bot は動いています。控え: ${PIP_SNAPSHOT_FILE}）: ${reason}"
+                fi
+                fail "ロールバック後の依存パッケージを元に戻せませんでした（venv と ${PREV_SHA:0:7} を手で確認してください。控え: ${PIP_SNAPSHOT_FILE}）: ${reason}"
+            fi
+        fi
+        rm -f "${PIP_SNAPSHOT_FILE}" 2>/dev/null || true
     fi
     if [ "${RESTARTED}" -eq 0 ]; then
         log "ロールバック完了: ${PREV_SHA:0:7}（再起動前だったため Bot はそのまま動いています）"
@@ -200,6 +292,7 @@ rollback_and_exit() {
     fi
     # 新バージョンが連続で落ちて start-limit-hit になっていても、戻した版を起動できるようにする。
     systemctl_root reset-failed "${UNIT}" >/dev/null 2>&1 || true
+    capture_ready_log_offset
     if ! restart_service; then
         fail "ロールバック後の再起動にも失敗しました（${PREV_SHA:0:7}）。手で確認してください: ${reason}"
     fi
@@ -251,10 +344,20 @@ main() {
                 exit 0
             fi
         fi
-        printf '%s\n' "$$" > "${lockdir}/pid" 2>/dev/null || true
+        # PID は一時ファイルに書いてから rename する（途中で切れたファイルを残さない）。
+        if printf '%s\n' "$$" > "${lockdir}/pid.tmp" 2>/dev/null; then
+            mv -f "${lockdir}/pid.tmp" "${lockdir}/pid" 2>/dev/null || true
+        fi
         LOCKDIR_CREATED="${lockdir}"
         trap '[ -n "${LOCKDIR_CREATED}" ] && rm -rf "${LOCKDIR_CREATED}" 2>/dev/null || true' EXIT
+        # 捕まえられる終了シグナルでも EXIT トラップでロックを片付ける（SIGKILL は次回の古いロック判定）。
+        trap 'exit 129' HUP
+        trap 'exit 130' INT
+        trap 'exit 143' TERM
     fi
+
+    # 前回異常終了で残った変更前スナップショットは使わない（ロックを持っているので消してよい）。
+    rm -f "${PIP_SNAPSHOT_FILE}" 2>/dev/null || true
 
     # ローカルに未コミットの変更があると pull が失敗するので、先に気づいて止める（自動では消さない）。
     local dirty
@@ -287,13 +390,19 @@ main() {
     if [ "${AUTO_UPDATE_BACKUP}" = "1" ] && [ -f "${SCRIPT_DIR}/backup.sh" ]; then
         local backup_out
         if ! backup_out=$(run_with_timeout "${BACKUP_TIMEOUT}" bash "${SCRIPT_DIR}/backup.sh" 2>&1); then
-            fail "更新前のバックアップに失敗したため更新を中止しました（${BACKUP_TIMEOUT} 秒でタイムアウトの可能性）: ${backup_out}"
+            fail "更新前のバックアップに失敗したため更新を中止しました: ${backup_out}"
         fi
         log "更新前のバックアップを取得しました"
     fi
 
     local pull_out
     if ! pull_out=$(run_git pull --ff-only "${REMOTE}" "${BRANCH}" 2>&1); then
+        # pull が途中で失敗して作業ツリーだけ変わっている場合に備え、確認した時点のコミットへ戻す。
+        local after_failed_pull
+        after_failed_pull=$(run_git rev-parse HEAD 2>/dev/null || true)
+        if [ "${after_failed_pull}" = "${prev_sha}" ]; then
+            run_git reset --hard "${prev_sha}" >/dev/null 2>&1 || true
+        fi
         fail "git pull --ff-only に失敗しました: ${pull_out}"
     fi
     PREV_SHA=${prev_sha}
@@ -320,9 +429,17 @@ main() {
         if [ ! -f "${REPO_DIR}/requirements.txt" ]; then
             log "requirements.txt が無いため依存パッケージの更新をスキップしました"
         else
+            # ロールバックで正確に元へ戻せるよう、変更前のインストール済みバージョンを控える。
+            if run_with_timeout "${PIP_TIMEOUT}" "${PYTHON}" -m pip freeze --disable-pip-version-check > "${PIP_SNAPSHOT_FILE}" 2>/dev/null && [ -s "${PIP_SNAPSHOT_FILE}" ]; then
+                chmod 600 "${PIP_SNAPSHOT_FILE}" 2>/dev/null || true
+                PIP_SNAPSHOT_READY=1
+            else
+                rm -f "${PIP_SNAPSHOT_FILE}" 2>/dev/null || true
+                log "注意: 変更前の依存バージョンを控えられませんでした（ロールバック時は requirements.txt で戻します）"
+            fi
             local pip_out
             if ! pip_out=$(run_with_timeout "${PIP_TIMEOUT}" "${PYTHON}" -m pip install --disable-pip-version-check -r "${REPO_DIR}/requirements.txt" 2>&1); then
-                rollback_and_exit "依存パッケージの更新（pip install）に失敗しました（${PIP_TIMEOUT} 秒でタイムアウトの可能性）: ${pip_out}"
+                rollback_and_exit "依存パッケージの更新（pip install）に失敗しました: ${pip_out}"
             fi
             log "依存パッケージを更新しました"
         fi
@@ -338,11 +455,12 @@ main() {
     if [ "${#targets[@]}" -gt 0 ]; then
         local check_out
         if ! check_out=$(run_with_timeout "${CHECK_TIMEOUT}" "${PYTHON}" -m compileall -q "${targets[@]}" 2>&1); then
-            rollback_and_exit "構文チェック（compileall）に失敗しました（${CHECK_TIMEOUT} 秒でタイムアウトの可能性）: ${check_out}"
+            rollback_and_exit "構文チェック（compileall）に失敗しました: ${check_out}"
         fi
         log "構文チェック OK"
     fi
 
+    capture_ready_log_offset
     RESTARTED=1
     if ! restart_service; then
         rollback_and_exit "systemd の再起動（${SYSTEMCTL} restart ${UNIT}）に失敗しました"
@@ -352,6 +470,7 @@ main() {
     if ! wait_healthy; then
         rollback_and_exit "再起動後のヘルスチェックに失敗しました: ${HEALTHCHECK_ERROR:-}"
     fi
+    rm -f "${PIP_SNAPSHOT_FILE}" 2>/dev/null || true
     log "更新完了: ${BRANCH} ${PREV_SHA:0:7} -> ${NEW_SHA:0:7}（ヘルスチェック OK）"
     exit 0
 }

@@ -160,12 +160,15 @@ journalctl -u discordbot -n 50 --no-pager
 1. 排他ロック（`flock`、無い環境では `mkdir`）を取り、別の実行中なら何もせず終了します。
 2. `git fetch origin main` で更新を確認し、`HEAD` と同じなら 1 行だけログに出して終了します（再起動しません）。
 3. 更新があれば `deploy/backup.sh` で更新前の DB バックアップを取ります（失敗したら更新を中止）。
-4. `git pull --ff-only origin main` → `requirements.txt` が変わっていれば `.venv` の pip で更新 →
-   `compileall` で構文チェック → `systemd` の `discordbot` を再起動 → `deploy/healthcheck.sh` で
-   正常になるまで待ちます（既定 60 秒）。
-5. どの段階でも失敗したら、元のコミットへ `git reset --hard` で戻し（依存も戻し）、再起動済みなら
-   戻した版で再起動して再度ヘルスチェックします。結果（更新 / ロールバック / 失敗理由）は
-   `/var/log/discordbot/auto-update.log` に残ります。
+4. `git pull --ff-only origin main` → `requirements.txt` が変わっていれば変更前のバージョンを `pip freeze` で控えてから
+   `.venv` の pip で更新 → `compileall` で構文チェック → `systemd` の `discordbot` を再起動 →
+   `deploy/healthcheck.sh --unit <UNIT>` と Bot のログ（既定 `/var/log/discordbot/discordbot.log`）に
+   再起動後の「ログインしました」が現れることで Discord 接続まで確認します（正常になるまで最大 60 秒待つ）。
+   ログファイルが読めない環境では `healthcheck.sh` の確認だけにします（Cookie の期限には依存しません）。
+5. どの段階でも失敗したら、元のコミットへ `git reset --hard` で戻し（依存は変更前の `pip freeze` の控えで戻し）、
+   再起動済みなら戻した版で再起動して再度確認します。`git pull` が途中で失敗したときも作業ツリーを元の
+   コミットに戻します。別の更新（Discord の `/update` など）で HEAD が変わっていたらロールバックはせず、
+   その旨をログに出して止まります。結果（更新 / ロールバック / 失敗理由）は `/var/log/discordbot/auto-update.log` に残ります。
 
 再起動に `sudo -n systemctl restart discordbot` を使うため、`discordbot` ユーザーに restart と
 reset-failed だけを許す sudoers の設定が要ります（パスワードを聞かれると cron では止まるので、

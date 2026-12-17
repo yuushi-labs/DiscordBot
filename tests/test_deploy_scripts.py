@@ -30,6 +30,10 @@ GIT_IDENTITY = {
 
 MOCK_PYTHON = """#!/usr/bin/env bash
 printf 'python %s\\n' "$*" >> "${MOCK_LOG}"
+if [[ "$*" == *"pip freeze"* ]]; then
+    printf 'discord.py==2.0.0\\n'
+    exit "${MOCK_FREEZE_EXIT:-0}"
+fi
 if [[ "$*" == *compileall* ]]; then
     exit "${MOCK_COMPILEALL_EXIT:-0}"
 fi
@@ -46,7 +50,12 @@ case "${1:-}" in
         printf '%s\\n' "${MOCK_ACTIVE_STATE:-active}"
         exit 0
         ;;
-    restart) exit "${MOCK_RESTART_EXIT:-0}" ;;
+    restart)
+        if [ -n "${MOCK_RESTART_APPEND_LOG:-}" ]; then
+            printf '%s\\n' "${MOCK_RESTART_APPEND_LINE:-ログインしました: test (id=1)}" >> "${MOCK_RESTART_APPEND_LOG}"
+        fi
+        exit "${MOCK_RESTART_EXIT:-0}"
+        ;;
     reset-failed) exit 0 ;;
 esac
 exit 0
@@ -56,6 +65,9 @@ exit 0
 # （更新後は失敗し、ロールバックで元のコミットに戻ると成功する、という挙動を再現できる）。
 MOCK_HEALTHCHECK = """#!/usr/bin/env bash
 printf 'healthcheck %s\\n' "$*" >> "${MOCK_LOG}"
+if [ "${MOCK_HEALTHCHECK_ALWAYS:-0}" = "1" ]; then
+    exit 0
+fi
 head=$(git -C "${MOCK_REPO}" rev-parse HEAD 2>/dev/null || true)
 if [ -n "${MOCK_GOOD_SHA:-}" ] && [ "${head}" = "${MOCK_GOOD_SHA}" ]; then
     exit 0
@@ -158,6 +170,7 @@ class DeployEnv:
             "HEALTHCHECK_ENV_FILE": str(self.tmp_path / "no-healthcheck.env"),
             "HEALTHCHECK_TIMEOUT": "0",
             "HEALTHCHECK_INTERVAL": "1",
+            "READY_LOG_FILE": str(self.tmp_path / "no-bot.log"),
             "MOCK_LOG": str(self.mock_log),
             "MOCK_REPO": str(self.work),
         }
@@ -283,6 +296,95 @@ def test_auto_update_passes_with_real_healthcheck_script(deploy_env: DeployEnv):
     assert result.returncode == 0, result.stderr
     assert deploy_env.head(deploy_env.work) == new_sha
     assert "systemctl is-active discordbot" in deploy_env.mock_calls()
+
+
+def test_auto_update_requires_ready_log_line_after_restart(deploy_env: DeployEnv):
+    log_file = deploy_env.tmp_path / "bot.log"
+    log_file.write_text("ログインしました: old (id=1)\n", encoding="utf-8")
+    new_sha = deploy_env.commit_upstream({"main.py": "print('ready-log')\n"})
+    result = deploy_env.run(
+        MOCK_GOOD_SHA=new_sha,
+        READY_LOG_FILE=str(log_file),
+        MOCK_RESTART_APPEND_LOG=str(log_file),
+        MOCK_RESTART_APPEND_LINE="ログインしました: new (id=1)",
+    )
+    assert result.returncode == 0, result.stderr
+    assert deploy_env.head(deploy_env.work) == new_sha
+    assert "更新完了" in result.stdout
+
+
+def test_auto_update_rolls_back_when_ready_log_line_never_appears(deploy_env: DeployEnv):
+    log_file = deploy_env.tmp_path / "bot.log"
+    log_file.write_text("ログインしました: old (id=1)\n", encoding="utf-8")
+    prev_sha = deploy_env.head(deploy_env.work)
+    deploy_env.commit_upstream({"main.py": "print('no-ready-log')\n"})
+    result = deploy_env.run(
+        READY_LOG_FILE=str(log_file),
+        MOCK_HEALTHCHECK_ALWAYS="1",
+    )
+    assert result.returncode == 1
+    assert deploy_env.head(deploy_env.work) == prev_sha
+    assert "ログインしました" in result.stderr
+
+
+def test_auto_update_rolls_back_with_pip_freeze_snapshot(deploy_env: DeployEnv):
+    prev_sha = deploy_env.head(deploy_env.work)
+    deploy_env.commit_upstream({"requirements.txt": "discord.py>=2.4\n", "main.py": "print('snapshot')\n"})
+    result = deploy_env.run(MOCK_GOOD_SHA=prev_sha)
+    assert result.returncode == 1
+    assert deploy_env.head(deploy_env.work) == prev_sha
+    calls = deploy_env.mock_calls()
+    assert any("pip freeze" in call for call in calls)
+    snapshot = deploy_env.work / "data" / ".auto-update-pip-freeze.txt"
+    assert any("pip install" in call and str(snapshot) in call for call in calls)
+    assert not snapshot.exists()
+    assert "ロールバック成功" in result.stdout
+
+
+def test_auto_update_aborts_rollback_when_head_changed_by_another_update(deploy_env: DeployEnv):
+    prev_sha = deploy_env.head(deploy_env.work)
+    deploy_env.commit_upstream({"main.py": "print('concurrent')\n"})
+    concurrent_healthcheck = deploy_env.tmp_path / "concurrent-healthcheck.sh"
+    _write_executable(
+        concurrent_healthcheck,
+        "#!/usr/bin/env bash\n"
+        'printf \'healthcheck %s\\n\' "$*" >> "${MOCK_LOG}"\n'
+        'git -C "${MOCK_REPO}" reset --hard "${MOCK_FORCE_HEAD}" >/dev/null 2>&1\n'
+        "exit 1\n",
+    )
+    result = deploy_env.run(HEALTHCHECK_SCRIPT=str(concurrent_healthcheck), MOCK_FORCE_HEAD=prev_sha)
+    assert result.returncode == 1
+    assert deploy_env.head(deploy_env.work) == prev_sha
+    assert "ロールバックを中止" in result.stderr
+
+
+def test_healthcheck_unit_option_overrides_env_file(deploy_env: DeployEnv):
+    env_file = deploy_env.tmp_path / "healthcheck.env"
+    env_file.write_text("UNIT=other-unit\nWEB_ENABLED=false\n", encoding="utf-8")
+    result = subprocess.run(
+        [
+            "bash",
+            str(DEPLOY / "healthcheck.sh"),
+            "--quiet",
+            "--unit",
+            "discordbot",
+            "--env-file",
+            str(env_file),
+        ],
+        env={
+            **deploy_env.base_env,
+            "PATH": f"{deploy_env.mockbin}:{os.environ['PATH']}",
+            "MOCK_LOG": str(deploy_env.mock_log),
+            "MOCK_ACTIVE_STATE": "active",
+        },
+        text=True,
+        capture_output=True,
+        timeout=30,
+    )
+    assert result.returncode == 0, result.stderr
+    calls = deploy_env.mock_calls()
+    assert "systemctl is-active discordbot" in calls
+    assert not any("other-unit" in call for call in calls)
 
 
 def test_auto_update_rolls_back_when_healthcheck_fails(deploy_env: DeployEnv):
