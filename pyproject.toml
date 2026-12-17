@@ -22,11 +22,11 @@ exclude_lines = [
 ]
 
 # === 型チェック（段階導入）===
-# まずは `services/`（Discord 非依存のロジック層・全ファイル）だけを対象にする。
-# `services/` は除外なしで型エラー 0 件になったので、次は `web/` → `cogs/` の順に対象を広げる。
+# 対象は `services/`（Discord 非依存のロジック層・全ファイル）と `web/`（FastAPI のダッシュボード）。
+# どちらも除外なしで型エラー 0 件。段階導入の最後として、次は `cogs/`（discord.py の View / Cog）を対象にする。
 [tool.mypy]
 python_version = "3.11"
-files = ["services"]
+files = ["services", "web"]
 exclude = ["^\\.venv/"]
 # discord.py など型スタブを持たない外部ライブラリは any として扱う
 ignore_missing_imports = true
