@@ -67,18 +67,6 @@ class Session:
     # DB の `web_sessions.session_id`（ギルド一覧の更新に使う。Cookie には出さない）。
     session_id: str = ""
 
-    def guild(self, guild_id: int) -> dict[str, Any] | None:
-        for guild in self.guilds:
-            try:
-                if int(guild["id"]) == int(guild_id):
-                    return guild
-            except (KeyError, TypeError, ValueError):
-                continue
-        return None
-
-    def can_manage(self, guild_id: int) -> bool:
-        return self.guild(guild_id) is not None
-
 
 def _b64encode(raw: bytes) -> str:
     return base64.urlsafe_b64encode(raw).rstrip(b"=").decode("ascii")

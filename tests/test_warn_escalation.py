@@ -90,6 +90,45 @@ def test_parse_window_text_rejects_garbage() -> None:
         warn_escalation.parse_window_text("先月")
 
 
+def test_threshold_and_window_reject_booleans_and_non_numbers() -> None:
+    """`True` は `int` の派生なので、素通しすると「警告 1 回」として保存されてしまう。
+
+    数字として読めない値も（`None` を含め）英語の `int()` 例外ではなく日本語の案内で断る。
+    """
+    for value in (True, False):
+        with pytest.raises(warn_escalation.WarnRuleError, match="しきい値は数字で指定してください"):
+            warn_escalation.validate_threshold(value)
+    for value in (None, "3.5", "三回"):
+        with pytest.raises(warn_escalation.WarnRuleError, match="しきい値は数字で指定してください"):
+            warn_escalation.validate_threshold(value)
+    with pytest.raises(warn_escalation.WarnRuleError, match="対象期間は数字で指定してください"):
+        warn_escalation.validate_window_days(True)
+    with pytest.raises(warn_escalation.WarnRuleError, match="対象期間は数字で指定してください"):
+        warn_escalation.validate_window_days("7日")
+    # 前後の空白は許す（チャットで「3 」のように送られても取り違えない）。
+    assert warn_escalation.validate_threshold(" 3 ") == 3
+    assert warn_escalation.validate_window_days(" 7 ") == 7
+
+
+def test_validate_duration_falls_back_to_zero_for_non_timeout_actions() -> None:
+    """タイムアウト以外の処置は長さを持たない（数字でない値が残っていても 0 として扱う）。"""
+    assert warn_escalation.validate_duration("abc", "kick", given=True) == 0
+    assert warn_escalation.validate_duration("", "ban") == 0
+    assert warn_escalation.validate_duration(None, "ban") == 0
+    # Discord の上限（28 日）を超えるタイムアウトは日数で案内して断る。
+    with pytest.raises(warn_escalation.WarnRuleError, match="28 日以内"):
+        warn_escalation.validate_duration(warn_escalation.MAX_TIMEOUT_SECONDS + 1, "timeout")
+
+
+def test_parse_duration_rejects_an_unknown_unit() -> None:
+    with pytest.raises(warn_escalation.WarnRuleError, match="単位は 秒・分・時間"):
+        warn_escalation.parse_duration(10, "weeks")
+    # 既定は分、前後の空白・大文字も受ける。
+    assert warn_escalation.parse_duration("10", None) == 600
+    assert warn_escalation.parse_duration(2, " HOURS ") == 7200
+    assert warn_escalation.parse_duration(30, "seconds") == 30
+
+
 def test_format_duration_is_human_readable() -> None:
     assert warn_escalation.format_duration(0) == ""
     assert warn_escalation.format_duration(30) == "30 秒"
@@ -145,6 +184,51 @@ async def test_rules_are_unique_per_threshold_and_limited(db: Database) -> None:
         await warn_escalation.create_rule(db, guild_id=GUILD, threshold=threshold, action="kick")
     with pytest.raises(warn_escalation.WarnRuleError, match="までです"):
         await warn_escalation.create_rule(db, guild_id=GUILD, threshold=50, action="kick")
+
+
+async def test_concurrent_create_rule_keeps_one_rule_per_threshold(db: Database) -> None:
+    """同じしきい値を同時に作ろうとしても、残るのは 1 件だけで、もう一方は日本語のエラーになる。
+
+    事前の重複確認と INSERT は同じ書き込みトランザクションの中で行うため、同時の作成でも
+    一意索引に触れずに 1 件へ収束する（500 で落ちない）。
+    """
+
+    async def create(action: str) -> object:
+        return await warn_escalation.create_rule(db, guild_id=GUILD, threshold=3, action=action)
+
+    results = await asyncio.gather(create("kick"), create("ban"), return_exceptions=True)
+    created = [item for item in results if isinstance(item, warn_escalation.WarnRule)]
+    rejected = [item for item in results if isinstance(item, Exception)]
+    assert len(created) == 1, "同時でも同じしきい値のルールは 1 件だけ"
+    assert len(rejected) == 1
+    assert isinstance(rejected[0], warn_escalation.WarnRuleError)
+    assert "すでにあります" in str(rejected[0])
+    assert [rule.threshold for rule in await warn_escalation.list_rules(db, GUILD)] == [3]
+
+
+async def test_create_rule_reports_a_unique_index_conflict_in_japanese(db: Database) -> None:
+    """一意索引で止められた INSERT も、500 や生の `IntegrityError` ではなく `WarnRuleError` にする。
+
+    事前の重複確認をすり抜けた競合（別プロセスが同時に作った等）に備えた防御。ここでは
+    索引を (guild_id, action) まで縛った配備を再現し、しきい値が違っても索引に触れる状況を作る。
+    """
+    await db.write("CREATE UNIQUE INDEX warn_rules_guild_action ON warn_rules (guild_id, action)")
+    await warn_escalation.create_rule(db, guild_id=GUILD, threshold=3, action="kick")
+    with pytest.raises(warn_escalation.WarnRuleError, match="すでにあります"):
+        await warn_escalation.create_rule(db, guild_id=GUILD, threshold=5, action="kick")
+    # 失敗した INSERT は残さない（ロールバックされる）。
+    assert [rule.threshold for rule in await warn_escalation.list_rules(db, GUILD)] == [3]
+
+
+async def test_update_rule_reports_a_missing_rule(db: Database) -> None:
+    """削除済み・別ギルドのルールを更新しようとしたら、黙って作らずエラーで返す。"""
+    with pytest.raises(warn_escalation.WarnRuleError, match="見つかりません"):
+        await warn_escalation.update_rule(db, GUILD, 999_999, threshold=3)
+    rule = await warn_escalation.create_rule(db, guild_id=GUILD, threshold=3, action="kick")
+    with pytest.raises(warn_escalation.WarnRuleError, match="見つかりません"):
+        await warn_escalation.update_rule(db, GUILD + 1, rule.id, threshold=4)
+    stored = await warn_escalation.get_rule(db, GUILD, rule.id)
+    assert stored is not None and stored.threshold == 3 and stored.revision == 1
 
 
 async def test_update_changes_only_the_given_fields_and_bumps_the_revision(db: Database) -> None:
@@ -286,6 +370,19 @@ async def test_plan_picks_the_highest_satisfied_rule_that_has_not_fired(db: Data
     await _warn(db)
     stored = await warn_escalation.get_rule(db, GUILD, low.id)
     assert stored is not None and stored.fire_count == 1 and stored.last_fired_at is not None
+
+
+async def test_plan_without_enabled_rules_returns_nothing(db: Database) -> None:
+    """ルールが 0 件・すべて OFF のときは何も選ばない（作成しただけでは発動しない）。"""
+    assert await warn_escalation.plan(db, GUILD, USER) is None
+    await warn_escalation.create_rule(db, guild_id=GUILD, threshold=1, action="ban", enabled=False)
+    await _warn(db)
+    assert await warn_escalation.plan(db, GUILD, USER) is None, "OFF のルールはしきい値に達しても選ばない"
+    # 同じしきい値のルールを ON にすると選ばれる（OFF だったことだけが理由で外れていない）。
+    rule = (await warn_escalation.list_rules(db, GUILD))[0]
+    await warn_escalation.update_rule(db, GUILD, rule.id, enabled=True)
+    picked = await warn_escalation.plan(db, GUILD, USER)
+    assert picked is not None and picked.rule.id == rule.id and picked.warn_count == 1
 
 
 async def test_plan_honours_the_window_per_rule(db: Database) -> None:
