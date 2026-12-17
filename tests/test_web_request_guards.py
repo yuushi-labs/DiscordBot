@@ -11,6 +11,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from pathlib import Path
 from urllib.parse import parse_qs, unquote, urlparse
 
@@ -19,7 +20,7 @@ from fastapi.testclient import TestClient
 
 from services import guild_settings
 from services.database import Database
-from web.app import MAX_BODY_BYTES, create_app
+from web.app import MAX_BODY_BYTES, BodyLimitMiddleware, create_app
 from web.config import WebSettings
 
 GOOD_GUILD = 100
@@ -135,11 +136,12 @@ def test_a_declared_body_over_the_limit_is_rejected_early(tmp_path: Path) -> Non
         assert response.json()["detail"] == "リクエストが大きすぎます。"
 
 
-def test_a_streamed_body_over_the_limit_is_rejected_while_reading(tmp_path: Path) -> None:
-    """`Content-Length` の無い（チャンク転送の）本文でも、読みながら累積で止める。
+def test_a_streamed_body_over_the_limit_is_rejected(tmp_path: Path) -> None:
+    """`Content-Length` の無い（チャンク転送の）本文でも、上限を超えたら 413 になる。
 
     `/auth/dev` は本文（フォーム）を読む入口なので、上限を超えた時点で `_BodyTooLarge`
-    → 413 になる。上限内の本文は今まで通り処理される（すべて拒否しているわけではない）。
+    → 413 になる。上限内のフォーム本文は今まで通り処理される（すべて拒否しているわけではない）。
+    累積の数え方（1 通ごとではなく合計）は下の ASGI 単位のテストで確かめる。
     """
     app = create_app(
         settings=_settings(tmp_path, redirect_uri="http://127.0.0.1/auth/callback", dev_token="dev-token-0123456789"),
@@ -158,10 +160,78 @@ def test_a_streamed_body_over_the_limit_is_rejected_while_reading(tmp_path: Path
         )
         assert response.status_code == 413
         assert response.json()["detail"] == "リクエストが大きすぎます。"
-        # 上限内の本文は受け付ける（トークン違いなのでログイン画面へ戻るだけ）。
-        small = client.post("/auth/dev", content=b"token=wrong", follow_redirects=False)
+        # 上限内のフォーム本文は読まれて処理される（正しいトークンなら開発ログインが完了する）。
+        # `content=` だけだと Content-Type が無く、フォームの解釈が本文を読まない経路になる。
+        small = client.post("/auth/dev", data={"token": "dev-token-0123456789"}, follow_redirects=False)
         assert small.status_code == 302
-        assert "error=dev_token" in small.headers["location"]
+        assert small.headers["location"] == "/"
+
+
+async def test_body_limit_counts_the_whole_stream_not_one_message() -> None:
+    """ASGI のメッセージを直接渡し、**合計**で数えていることを確かめる。
+
+    `TestClient` は generator の本文を 1 通の `http.request` にまとめてしまうため、
+    それでは `total += …` を `total = …` に壊しても 413 になる。ここでは各 400,000 バイト
+    （単体では上限 1,000,000 未満）の 3 通を送り、3 通目で 413 になることを固定する。
+    """
+    seen: list[int] = []
+    sent: list[dict[str, object]] = []
+
+    async def downstream(scope, receive, send) -> None:
+        while True:
+            message = await receive()
+            seen.append(len(message.get("body", b"")))
+            if not message.get("more_body"):
+                return
+
+    messages = [
+        {"type": "http.request", "body": b"x" * 400_000, "more_body": True},
+        {"type": "http.request", "body": b"x" * 400_000, "more_body": True},
+        {"type": "http.request", "body": b"x" * 400_000, "more_body": False},
+    ]
+
+    async def receive() -> dict[str, object]:
+        return messages.pop(0)
+
+    async def send(message: dict[str, object]) -> None:
+        sent.append(message)
+
+    middleware = BodyLimitMiddleware(downstream, max_bytes=1_000_000)
+    await middleware({"type": "http", "method": "POST", "path": "/", "headers": []}, receive, send)
+
+    # 3 通目は上流へ渡さず（累積で 1,200,000）、413 を返す。
+    assert seen == [400_000, 400_000]
+    assert sent[0]["type"] == "http.response.start"
+    assert sent[0]["status"] == 413
+    body = b"".join(message["body"] for message in sent if message["type"] == "http.response.body")
+    assert json.loads(body) == {"detail": "リクエストが大きすぎます。"}
+
+
+async def test_body_limit_passes_a_stream_under_the_limit() -> None:
+    """上限内の複数通の本文はそのまま流す（制限が厳しすぎない）。"""
+    seen: list[int] = []
+
+    async def downstream(scope, receive, send) -> None:
+        while True:
+            message = await receive()
+            seen.append(len(message.get("body", b"")))
+            if not message.get("more_body"):
+                return
+
+    messages = [
+        {"type": "http.request", "body": b"x" * 300_000, "more_body": True},
+        {"type": "http.request", "body": b"x" * 300_000, "more_body": False},
+    ]
+
+    async def receive() -> dict[str, object]:
+        return messages.pop(0)
+
+    async def send(message: dict[str, object]) -> None:  # pragma: no cover - 413 を返さないことの確認
+        raise AssertionError("上限内の本文で応答を送ってはいけない")
+
+    middleware = BodyLimitMiddleware(downstream, max_bytes=1_000_000)
+    await middleware({"type": "http", "method": "POST", "path": "/", "headers": []}, receive, send)
+    assert seen == [300_000, 300_000]
 
 
 # --------------------------------------------------------------------------- #

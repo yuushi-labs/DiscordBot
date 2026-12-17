@@ -40,40 +40,50 @@ class _FakeResponse:
         return self._payload
 
 
-class _FakeClient:
-    """`httpx.AsyncClient` の差し替え（送ったリクエストを記録し、用意した応答を返す）。"""
+class _FakeHttp:
+    """テストごとに作る `httpx.AsyncClient` の代わり（送ったリクエストを記録する）。
 
-    # `httpx.AsyncClient(...)` に渡された引数（timeout が伝わるか）。
-    init_kwargs: dict[str, Any] = {}
-    calls: list[dict[str, Any]] = []
-    response: _FakeResponse = _FakeResponse({})
+    記録先をクラスではなくインスタンスに持つので、実行が重なっても互いに影響しない。
+    """
 
-    def __init__(self, **kwargs: Any) -> None:
-        _FakeClient.init_kwargs = kwargs
+    def __init__(self) -> None:
+        # `httpx.AsyncClient(...)` に渡された引数（timeout が伝わるか）。
+        self.init_kwargs: dict[str, Any] = {}
+        self.calls: list[dict[str, Any]] = []
+        self.response: _FakeResponse = _FakeResponse({})
 
-    async def __aenter__(self) -> _FakeClient:
+    def __call__(self, **kwargs: Any) -> _FakeSession:
+        self.init_kwargs = kwargs
+        return _FakeSession(self)
+
+
+class _FakeSession:
+    """`async with httpx.AsyncClient(...) as client:` の client 部分。"""
+
+    def __init__(self, http: _FakeHttp) -> None:
+        self.http = http
+
+    async def __aenter__(self) -> _FakeSession:
         return self
 
     async def __aexit__(self, *exc_info: object) -> bool:
         return False
 
     async def post(self, url: str, *, data: Any = None, headers: Any = None) -> _FakeResponse:
-        _FakeClient.calls.append({"method": "POST", "url": url, "data": data, "headers": headers})
-        return _FakeClient.response
+        self.http.calls.append({"method": "POST", "url": url, "data": data, "headers": headers})
+        return self.http.response
 
     async def get(self, url: str, *, headers: Any = None) -> _FakeResponse:
-        _FakeClient.calls.append({"method": "GET", "url": url, "headers": headers})
-        return _FakeClient.response
+        self.http.calls.append({"method": "GET", "url": url, "headers": headers})
+        return self.http.response
 
 
 @pytest.fixture
-def fake_http(monkeypatch: pytest.MonkeyPatch):
+def fake_http(monkeypatch: pytest.MonkeyPatch) -> _FakeHttp:
     """`web/auth` が見ている `httpx.AsyncClient` を差し替える（実ネットワークを使わない）。"""
-    _FakeClient.init_kwargs = {}
-    _FakeClient.calls = []
-    _FakeClient.response = _FakeResponse({})
-    monkeypatch.setattr(web_auth.httpx, "AsyncClient", _FakeClient)
-    return _FakeClient
+    http = _FakeHttp()
+    monkeypatch.setattr(web_auth.httpx, "AsyncClient", http)
+    return http
 
 
 def _client(**overrides: Any) -> web_auth.DiscordOAuthClient:
@@ -109,7 +119,7 @@ def test_authorize_url_carries_the_oauth_parameters() -> None:
 # --------------------------------------------------------------------------- #
 # exchange_code
 # --------------------------------------------------------------------------- #
-async def test_exchange_code_posts_the_form_and_returns_the_token(fake_http: type[_FakeClient]) -> None:
+async def test_exchange_code_posts_the_form_and_returns_the_token(fake_http: _FakeHttp) -> None:
     fake_http.response = _FakeResponse({"access_token": "token-abc", "token_type": "Bearer"})
     token = await _client().exchange_code("code-xyz")
     assert token == "token-abc"
@@ -127,14 +137,14 @@ async def test_exchange_code_posts_the_form_and_returns_the_token(fake_http: typ
 
 
 @pytest.mark.parametrize("payload", [{}, {"access_token": ""}, {"access_token": None}])
-async def test_exchange_code_without_a_token_raises(fake_http: type[_FakeClient], payload: dict[str, Any]) -> None:
+async def test_exchange_code_without_a_token_raises(fake_http: _FakeHttp, payload: dict[str, Any]) -> None:
     """`access_token` が無い／空なら、そのままログインを続けない（呼び出し側が再ログインへ返す）。"""
     fake_http.response = _FakeResponse(payload)
     with pytest.raises(RuntimeError, match="アクセストークンを取得できませんでした"):
         await _client().exchange_code("code-xyz")
 
 
-async def test_exchange_code_propagates_an_http_error(fake_http: type[_FakeClient]) -> None:
+async def test_exchange_code_propagates_an_http_error(fake_http: _FakeHttp) -> None:
     """`redirect_uri` の不一致などで Discord が 400 を返したら、握りつぶさず例外で伝える。"""
     fake_http.response = _FakeResponse({"error": "invalid_grant"}, status_code=400)
     with pytest.raises(httpx.HTTPStatusError) as excinfo:
@@ -142,7 +152,7 @@ async def test_exchange_code_propagates_an_http_error(fake_http: type[_FakeClien
     assert excinfo.value.response.status_code == 400
 
 
-async def test_a_custom_api_base_is_used_without_a_double_slash(fake_http: type[_FakeClient]) -> None:
+async def test_a_custom_api_base_is_used_without_a_double_slash(fake_http: _FakeHttp) -> None:
     fake_http.response = _FakeResponse(
         {"access_token": "token-abc"},
     )
@@ -153,7 +163,7 @@ async def test_a_custom_api_base_is_used_without_a_double_slash(fake_http: type[
 # --------------------------------------------------------------------------- #
 # fetch_user / fetch_guilds
 # --------------------------------------------------------------------------- #
-async def test_fetch_user_sends_the_bearer_token(fake_http: type[_FakeClient]) -> None:
+async def test_fetch_user_sends_the_bearer_token(fake_http: _FakeHttp) -> None:
     fake_http.response = _FakeResponse({"id": "1", "username": "tester"})
     user = await _client().fetch_user("token-abc")
     assert user == {"id": "1", "username": "tester"}
@@ -162,7 +172,7 @@ async def test_fetch_user_sends_the_bearer_token(fake_http: type[_FakeClient]) -
     assert call["headers"] == {"Authorization": "Bearer token-abc"}
 
 
-async def test_fetch_guilds_returns_the_list(fake_http: type[_FakeClient]) -> None:
+async def test_fetch_guilds_returns_the_list(fake_http: _FakeHttp) -> None:
     fake_http.response = _FakeResponse([{"id": "1", "permissions": "8"}])
     guilds = await _client().fetch_guilds("token-abc")
     assert guilds == [{"id": "1", "permissions": "8"}]
@@ -170,9 +180,7 @@ async def test_fetch_guilds_returns_the_list(fake_http: type[_FakeClient]) -> No
 
 
 @pytest.mark.parametrize(("payload", "expected"), [("oops", {}), (None, {}), ([1, 2], {})])
-async def test_fetch_user_guards_the_payload_type(
-    fake_http: type[_FakeClient], payload: Any, expected: dict[str, Any]
-) -> None:
+async def test_fetch_user_guards_the_payload_type(fake_http: _FakeHttp, payload: Any, expected: dict[str, Any]) -> None:
     """期待しない形（文字列・null・配列）が返っても、セッションに変な値を入れない。"""
     fake_http.response = _FakeResponse(payload)
     assert await _client().fetch_user("token-abc") == expected
@@ -180,14 +188,14 @@ async def test_fetch_user_guards_the_payload_type(
 
 @pytest.mark.parametrize(("payload", "expected"), [({"error": "x"}, []), (None, []), ("oops", [])])
 async def test_fetch_guilds_guards_the_payload_type(
-    fake_http: type[_FakeClient], payload: Any, expected: list[dict[str, Any]]
+    fake_http: _FakeHttp, payload: Any, expected: list[dict[str, Any]]
 ) -> None:
     fake_http.response = _FakeResponse(payload)
     assert await _client().fetch_guilds("token-abc") == expected
 
 
 @pytest.mark.parametrize("path", ["users", "guilds"])
-async def test_an_expired_token_raises_an_http_error(fake_http: type[_FakeClient], path: str) -> None:
+async def test_an_expired_token_raises_an_http_error(fake_http: _FakeHttp, path: str) -> None:
     """期限切れ・失効したトークン（401）は、空の一覧ではなく例外で伝える（権限なしと同じにしない）。"""
     fake_http.response = _FakeResponse({"message": "401: Unauthorized"}, status_code=401)
     client = _client()

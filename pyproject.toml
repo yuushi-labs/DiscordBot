@@ -21,6 +21,8 @@ skip_empty = true
 # 実測（3.12・branch 込み）は 74.7%。余裕を見て 74 未満で止める。
 # 引き上げるときは、テストを足して実測を確認してからこの値も上げる（下げるのは緊急時だけ）。
 fail_under = 74
+# `precision` の既定値 0 では 73.6% が 74% に丸められて通ってしまう。小数点以下も見て判定する。
+precision = 2
 exclude_lines = [
     "pragma: no cover",
     "if TYPE_CHECKING:",
