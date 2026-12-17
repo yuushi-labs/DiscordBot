@@ -775,7 +775,9 @@ def normalize_preset_thresholds(current: guild_settings.GuildSettings, payload: 
       ＝画面に出ていた値。既存の上書きを含む）
     - 新しいプリセットの既定値（JS が書き換えたはずの値）
 
-    どちらも置き換えても実際の判定値は概ね変わらないので、安全側でプリセットの選択が通る。
+    どちらの場合も「利用者がその段階を編集していない」と読める値なので、上書きを外して
+    新しいプリセットの値を適用する（＝その段階の判定値は新しいプリセットの値に変わる。
+    画面の「手を入れていないしきい値はその設定の値に切り替わります」と同じ振る舞い）。
     別の値に入力し直した段階だけは上書きとして残す（段階順の検証は呼び出し側の保存で行う）。
 
     `payload["thresholds"]` は**その場で書き換える**（該当段階を `None` にする。呼び出し側は
@@ -800,6 +802,10 @@ def normalize_preset_thresholds(current: guild_settings.GuildSettings, payload: 
         try:
             stage_key = heat.Stage(str(stage))
         except ValueError:
+            continue
+        if stage_key not in old_effective:
+            # `Stage` には `none`（段階なし）もあるが、しきい値を持つ段階ではない。
+            # 実効しきい値に無い段階は触らず（保存側の `_clean_overrides()` が無視する）。
             continue
         raw = thresholds[stage]
         if raw is None or (isinstance(raw, str) and not raw.strip()):

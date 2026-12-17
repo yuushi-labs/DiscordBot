@@ -202,6 +202,21 @@ def test_api_preset_change_with_the_old_thresholds_still_applies_the_preset(seed
     assert _effective(data) == pytest.approx(_defaults("strict"))
 
 
+def test_api_ignores_a_threshold_for_a_stage_without_a_threshold(seeded):  # noqa: F811
+    """`none`（段階なし）のようなしきい値を持たない段階で 500 にしない（CodeRabbit 指摘）。"""
+    with TestClient(_app(seeded)) as client:
+        me = login(client)
+        response = client.put(
+            f"/api/guilds/{GOOD_GUILD}/settings",
+            json={"preset": "strict", "thresholds": {"none": 1}, "csrf": me["csrf"]},
+        )
+    assert response.status_code == 200, response.text
+    data = response.json()
+    assert data["preset"] == "strict"
+    # しきい値を持たない段階は上書きに入らない（変更前の `_clean_overrides()` と同じ振る舞い）。
+    assert not (data["overrides"].get("thresholds") or {}).get("none")
+
+
 def test_api_null_threshold_clears_the_override(seeded):  # noqa: F811
     """API の `thresholds` に `null` を渡すと、その段階の上書きを外してプリセットの値に戻す。"""
     _seed_override(seeded, {"thresholds": {"ban": 40.0}})
