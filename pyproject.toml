@@ -6,7 +6,7 @@ testpaths = ["tests"]
 # === カバレッジ（CI で計測し、レポートを artifact に残す）===
 # `pytest --cov` だけで下の source を対象にする。
 # 下限（ratchet）は `[tool.coverage.report] fail_under` を唯一の情報源にし、下がり続けないように
-# 引き上げていく（実測は 2026-12 時点で 74.7%・Python 3.12 / branch 込み）。
+# 引き上げていく（実測は 2026-12 時点で 75.6%・Python 3.12 / branch 込み）。
 # 注: `.github/workflows/ci.yml` はまだ pytest に `--cov-fail-under=60` を直接渡していて、
 # CLI の指定が pyproject より優先される（pytest ステップの判定は 60% のまま）。
 # 数値を 1 か所に寄せる 1 行の変更は workflows 権限が必要なため、ゆうし対応枠に残している。
@@ -18,9 +18,10 @@ omit = ["tests/*", ".venv/*"]
 [tool.coverage.report]
 show_missing = true
 skip_empty = true
-# 実測（3.12・branch 込み）は 74.7%。余裕を見て 74 未満で止める。
+# 実測（3.12・branch 込み）は 75.6%（`cogs/verify.py` と `cogs/tickets.py` の重要分岐テストを
+# 足したあと）。判定の丸めで通らないよう、余裕を見て 75 未満で止める。
 # 引き上げるときは、テストを足して実測を確認してからこの値も上げる（下げるのは緊急時だけ）。
-fail_under = 74
+fail_under = 75
 # `precision` の既定値 0 では 73.6% が 74% に丸められて通ってしまう。小数点以下も見て判定する。
 precision = 2
 exclude_lines = [

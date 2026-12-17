@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 from urllib.parse import unquote
@@ -18,7 +19,16 @@ import discord
 import pytest
 from fastapi.testclient import TestClient
 
-from cogs.verify import GRANT_ALREADY, GRANT_ERROR, GRANT_OK, GRANT_PARTIAL, panel_embed
+from cogs.verify import (
+    GRANT_ALREADY,
+    GRANT_ERROR,
+    GRANT_OK,
+    GRANT_PARTIAL,
+    GrantResult,
+    Verify,
+    VerifyPanelView,
+    panel_embed,
+)
 from services import bot_bridge, guild_settings, role_conflicts, role_validation
 from services import logging as audit_service
 from services import verify as verify_service
@@ -1324,6 +1334,441 @@ async def test_saving_settings_rejects_a_reserved_role_overlap(bot):
     with pytest.raises(ValueError) as error:
         await verify_service.save_settings(bot.db, GUILD, mode="button", verified_role_id=MEMBER_ROLE, enabled=True)
     assert "管理者/Mod" in str(error.value)
+
+
+# --------------------------------------------------------------------------- #
+# Cog: パネルの押下・計算問題の拒否系・付与の失敗経路
+# --------------------------------------------------------------------------- #
+class ForbiddenAddMember(FakeMember):
+    """`add_roles()` が権限不足で拒否されるメンバー（Bot のロール階層・権限の不足）。"""
+
+    async def add_roles(self, *roles: FakeRole, reason: str | None = None) -> None:
+        raise discord.Forbidden(SimpleNamespace(status=403, reason="Forbidden"), "missing permissions")
+
+
+class BrokenAddMember(FakeMember):
+    """`add_roles()` が Discord 側のエラーで失敗するメンバー。"""
+
+    async def add_roles(self, *roles: FakeRole, reason: str | None = None) -> None:
+        raise discord.HTTPException(SimpleNamespace(status=500, reason="Server Error"), "boom")
+
+
+class ForbiddenRemoveMember(FakeMember):
+    """認証済みロールは付いたが、未認証ロールを外せないメンバー。"""
+
+    async def remove_roles(self, *roles: FakeRole, reason: str | None = None) -> None:
+        raise discord.Forbidden(SimpleNamespace(status=403, reason="Forbidden"), "missing permissions")
+
+
+async def _audit_denied_reasons(bot) -> list[str]:
+    """詳細監査ログに残った拒否理由（`verify_denied`）を古い順に返す。"""
+    cursor = await bot.db.conn.execute(
+        "SELECT detail FROM audit_log_events WHERE event_type = 'verify_denied' ORDER BY id"
+    )
+    rows = await cursor.fetchall()
+    await cursor.close()
+    return [json.loads(row["detail"])["reason"] for row in rows]
+
+
+async def _enable_audit(bot) -> None:
+    await audit_service.save_config(bot.db, GUILD, enabled=True, log_channel_id=555)
+
+
+def _panel_button():
+    view = VerifyPanelView()
+    (button,) = view.children
+    return button
+
+
+async def test_panel_button_without_the_cog_explains_the_problem(bot):
+    """Cog が読み込まれていない（再読み込み中など）ときは、押しても何も起きないことを伝える。"""
+    guild = build_guild()
+    interaction = _interaction(SimpleNamespace(get_cog=lambda _name: None), guild, FakeMember(guild))
+    button = _panel_button()
+
+    await button.callback(interaction)
+
+    embed = interaction.response.send_message.calls[0]["kwargs"]["embed"]
+    assert "認証できません" in embed.title
+    assert "認証の機能が読み込まれていません" in (embed.description or "")
+    assert interaction.response.send_message.calls[0]["kwargs"]["ephemeral"] is True
+
+
+async def test_panel_button_delegates_to_the_cog(bot):
+    """パネルのボタンは Cog の `handle_panel_press` に渡す（方式ごとの分岐はそちら）。"""
+    guild = build_guild()
+    member = FakeMember(guild)
+    guild._members[member.id] = member
+    await _post_panel(bot, guild)
+    # 実行時に読み込まれる Cog はテストの import とは別のモジュール実体になるため、
+    # `isinstance` を通すために同じクラスの Cog を直接渡す（認証処理そのものは同じコード）。
+    cog = Verify(bot)
+    interaction = _interaction(SimpleNamespace(get_cog=lambda _name: cog), guild, member, message_id=999)
+    button = _panel_button()
+
+    await button.callback(interaction)
+
+    assert [role.id for role in member.added] == [MEMBER_ROLE]
+    assert "認証が完了しました" in interaction.followup.send.calls[0]["kwargs"]["embed"].title
+
+
+async def test_math_submit_outside_a_guild_is_refused(bot):
+    """DM などサーバー外から届いた提出は、DB も見ずに断る。"""
+    cog = _verify_cog(bot)
+    guild = build_guild()
+    member = FakeMember(guild)
+    interaction = _interaction(bot, guild, member)
+    interaction.guild = None
+
+    await cog.handle_math_submit(interaction, "12")
+
+    embed = interaction.response.send_message.calls[0]["kwargs"]["embed"]
+    assert "サーバー内でのみ" in (embed.description or "")
+
+
+async def test_math_submit_does_not_defer_an_already_acknowledged_interaction(bot):
+    """3 秒の応答を過ぎている（`is_done`）提出では、defer をやり直さない。"""
+    cog = _verify_cog(bot)
+    guild = build_guild()
+    member = FakeMember(guild)
+    guild._members[member.id] = member
+    await _post_panel(bot, guild, mode="math")
+    interaction = _interaction(bot, guild, member)
+    interaction.response.is_done = lambda: True
+
+    await cog.handle_math_submit(interaction, "12")
+
+    assert interaction.response.defer.calls == []
+    embed = interaction.followup.send.calls[0]["kwargs"]["embed"]
+    assert "問題が見つかりません" in embed.title
+
+
+async def test_math_submit_refuses_a_bot_account_without_judging_the_answer(bot):
+    """Bot アカウントの提出は、答えを照合する前に拒否する（正解でも配らない）。"""
+    await _enable_audit(bot)
+    cog = _verify_cog(bot)
+    guild = build_guild()
+    member = FakeMember(guild, member_id=8, bot=True)
+    guild._members[member.id] = member
+    await _post_panel(bot, guild, mode="math")
+    challenge, _ = await verify_service.start_challenge(bot.db, GUILD, member.id, settings_version="x")
+    assert challenge is not None
+
+    interaction = _interaction(bot, guild, member)
+    await cog._handle_math_submit(interaction, guild, member, challenge.answer)
+
+    embed = interaction.response.send_message.calls[0]["kwargs"]["embed"]
+    assert "受け付けられません" in embed.title
+    assert "Bot" in (embed.description or "")
+    assert member.added == []
+    # 照合していないので出題は残したまま（次の人・次の押下に影響させない）。
+    assert await verify_service.get_challenge(bot.db, GUILD, member.id) is not None
+    assert await _audit_denied_reasons(bot) == ["bot_user"]
+
+
+@pytest.mark.parametrize("state", ["disabled", "button", "unposted"])
+async def test_math_submit_refuses_when_the_panel_changed_under_the_open_form(bot, state):
+    """フォームを開いたまま停止・方式変更・パネル削除された提出は、答えを判定せず断る。"""
+    await _enable_audit(bot)
+    cog = _verify_cog(bot)
+    guild = build_guild()
+    member = FakeMember(guild)
+    guild._members[member.id] = member
+    await _post_panel(bot, guild, mode="math")
+    challenge, _ = await verify_service.start_challenge(bot.db, GUILD, member.id, settings_version="x")
+    assert challenge is not None
+    if state == "disabled":
+        await verify_service.set_enabled(bot.db, GUILD, False)
+    elif state == "button":
+        await verify_service.save_settings(
+            bot.db, GUILD, mode="button", verified_role_id=MEMBER_ROLE, channel_id=555, enabled=True
+        )
+    else:
+        await verify_service.set_panel_message(bot.db, GUILD, message_id=None, posted_channel_id=None)
+
+    interaction = _interaction(bot, guild, member)
+    await cog._handle_math_submit(interaction, guild, member, challenge.answer)
+
+    embed = interaction.response.send_message.calls[0]["kwargs"]["embed"]
+    assert "受け付けられません" in embed.title
+    assert "認証方式が変わりました" in (embed.description or "")
+    assert member.added == []
+    assert await _audit_denied_reasons(bot) == ["disabled"]
+    # 正解を持っていても照合していない（出題はそのまま）。
+    assert await verify_service.get_challenge(bot.db, GUILD, member.id) is not None
+
+
+async def test_math_submit_reports_an_expired_question(bot):
+    await _enable_audit(bot)
+    cog = _verify_cog(bot)
+    guild = build_guild()
+    member = FakeMember(guild)
+    guild._members[member.id] = member
+    await _post_panel(bot, guild, mode="math")
+    from datetime import UTC, datetime, timedelta
+
+    past = datetime.now(UTC) - timedelta(seconds=verify_service.CHALLENGE_TTL_SECONDS + 60)
+    challenge, _ = await verify_service.start_challenge(bot.db, GUILD, member.id, settings_version="old", now=past)
+    assert challenge is not None
+
+    interaction = _interaction(bot, guild, member)
+    await cog._handle_math_submit(interaction, guild, member, challenge.answer)
+
+    embed = interaction.followup.send.calls[0]["kwargs"]["embed"]
+    assert "有効期限" in embed.title
+    assert member.added == []
+    assert await _audit_denied_reasons(bot) == ["math_expired"]
+    assert await verify_service.get_challenge(bot.db, GUILD, member.id) is None
+
+
+async def test_math_submit_reports_a_missing_question(bot):
+    """出題が無い（再起動・押し直し）提出は、やり直しを案内するだけで付与しない。"""
+    await _enable_audit(bot)
+    cog = _verify_cog(bot)
+    guild = build_guild()
+    member = FakeMember(guild)
+    guild._members[member.id] = member
+    await _post_panel(bot, guild, mode="math")
+    assert await verify_service.get_challenge(bot.db, GUILD, member.id) is None
+
+    interaction = _interaction(bot, guild, member)
+    await cog._handle_math_submit(interaction, guild, member, "12")
+
+    embed = interaction.followup.send.calls[0]["kwargs"]["embed"]
+    assert "問題が見つかりません" in embed.title
+    assert member.added == []
+    assert await _audit_denied_reasons(bot) == ["math_missing"]
+
+
+async def test_grant_refuses_while_the_panel_is_disabled(bot):
+    """停止中に届いた古い押下では、ロールを配らず拒否を残す。"""
+    await _enable_audit(bot)
+    cog = _verify_cog(bot)
+    guild = build_guild()
+    member = FakeMember(guild)
+    guild._members[member.id] = member
+    await _post_panel(bot, guild, enabled=False)
+
+    result = await cog.grant(member)
+
+    assert result.status == GRANT_ERROR
+    assert "受け付けていません" in (result.message or "")
+    assert result.granted is False
+    assert member.added == []
+    assert await _audit_denied_reasons(bot) == ["disabled"]
+
+
+async def test_grant_denies_and_audits_a_role_add_rejected_by_discord(bot):
+    """Bot のロールが下にある・権限が無いときは、成功として扱わず理由ごと残す。"""
+    await _enable_audit(bot)
+    cog = _verify_cog(bot)
+    guild = build_guild()
+    member = ForbiddenAddMember(guild)
+    guild._members[member.id] = member
+    await _post_panel(bot, guild)
+
+    result = await cog.grant(member)
+
+    assert result.status == GRANT_ERROR
+    assert "「ロールの管理」権限" in (result.message or "")
+    assert await _audit_denied_reasons(bot) == ["forbidden"]
+
+
+async def test_grant_denies_and_audits_a_role_add_that_fails_on_the_discord_side(bot):
+    await _enable_audit(bot)
+    cog = _verify_cog(bot)
+    guild = build_guild()
+    member = BrokenAddMember(guild)
+    guild._members[member.id] = member
+    await _post_panel(bot, guild)
+
+    result = await cog.grant(member)
+
+    assert result.status == GRANT_ERROR
+    assert "Discord 側のエラー" in (result.message or "")
+    assert await _audit_denied_reasons(bot) == ["http_error"]
+
+
+async def test_grant_fails_closed_when_the_settings_cannot_be_read(bot, monkeypatch):
+    """想定外の例外でも付与せず、エラーを返して「想定外」として残す（fail-closed）。"""
+
+    async def broken(*_args, **_kwargs):
+        raise RuntimeError("db is gone")
+
+    cog = _verify_cog(bot)
+    guild = build_guild()
+    member = FakeMember(guild)
+    guild._members[member.id] = member
+    await _post_panel(bot, guild)
+    await _enable_audit(bot)
+    monkeypatch.setattr(verify_service, "get_settings", broken)
+
+    result = await cog.grant(member)
+
+    assert result.status == GRANT_ERROR
+    assert "問題が発生しました" in (result.message or "")
+    assert member.added == []
+    assert await _audit_denied_reasons(bot) == ["unexpected_error"]
+
+
+async def test_grant_reports_a_partial_when_the_unverified_role_cannot_be_removed(bot):
+    """認証済みロールは付いたが未認証ロールを外せないときは、部分成功として監査に残す。"""
+    await _enable_audit(bot)
+    cog = _verify_cog(bot)
+    guild = build_guild()
+    member = ForbiddenRemoveMember(guild, roles=[guild.get_role(UNVERIFIED_ROLE)])
+    guild._members[member.id] = member
+    await _post_panel(bot, guild, unverified=UNVERIFIED_ROLE)
+
+    result = await cog.grant(member)
+
+    assert result.status == GRANT_PARTIAL
+    assert result.granted is True
+    assert "外せませんでした" in (result.message or "")
+    assert "もう一度押すと" in (result.message or "")
+    assert [role.id for role in member.added] == [MEMBER_ROLE]
+    cursor = await bot.db.conn.execute("SELECT event_type FROM audit_log_events ORDER BY id")
+    rows = await cursor.fetchall()
+    await cursor.close()
+    assert [row["event_type"] for row in rows] == ["verify_partial"]
+
+
+def test_grant_embed_explains_a_partial_and_a_generic_error(bot):
+    """部分成功は警告、理由の無い失敗は既定の文面で返す（成功と同じ見た目にしない）。"""
+    cog = _verify_cog(bot)
+    partial = cog.grant_embed(GrantResult(GRANT_PARTIAL, "未認証ロール `未認証` を外せませんでした（Bot の権限）。"))
+    assert "未認証ロールを外せませんでした" in (partial.title or "")
+    assert partial.description == "未認証ロール `未認証` を外せませんでした（Bot の権限）。"
+    assert partial.color == discord.Color.orange()
+
+    minimal = cog.grant_embed(GrantResult(GRANT_PARTIAL))
+    assert minimal.description == "サーバーの管理者に連絡してください。"
+
+    error = cog.grant_embed(GrantResult(GRANT_ERROR))
+    assert error.title == "認証できませんでした"
+    assert error.description == "ロールを付与できませんでした。"
+    assert error.color == discord.Color.red()
+
+
+class BrokenTextChannel(FakeTextChannel):
+    """既存パネルの取得で Discord 側のエラーになるチャンネル（一時的な 5xx）。"""
+
+    async def fetch_message(self, message_id: int) -> FakeMessage:
+        raise discord.HTTPException(SimpleNamespace(status=500, reason="Server Error"), "boom")
+
+
+async def test_panel_press_outside_a_guild_is_refused(bot):
+    """DM などサーバー外から押されたパネルは、設定を読む前に断る。"""
+    cog = _verify_cog(bot)
+    guild = build_guild()
+    member = FakeMember(guild)
+    interaction = _interaction(bot, guild, member)
+    interaction.guild = None
+
+    await cog.handle_panel_press(interaction)
+
+    embed = interaction.response.send_message.calls[0]["kwargs"]["embed"]
+    assert "サーバー内でのみ" in (embed.description or "")
+
+
+async def test_on_interaction_ignores_events_other_than_the_math_modal(bot):
+    """担当リスナーは計算問題の Modal 提出だけを扱う（ほかの操作に反応しない）。"""
+    cog = _verify_cog(bot)
+    guild = build_guild()
+    member = FakeMember(guild)
+
+    component = _interaction(bot, guild, member)
+    component.type = discord.InteractionType.component
+    component.data = {"custom_id": "verify:math:answer", "components": []}
+    await cog.on_interaction(component)
+
+    other_modal = _modal_interaction(bot, guild, member, "12")
+    other_modal.data["custom_id"] = "tickets:panel:text"
+    await cog.on_interaction(other_modal)
+
+    missing_input = _modal_interaction(bot, guild, member, "12")
+    missing_input.data["components"] = [{"type": 1, "components": []}]
+    await cog.on_interaction(missing_input)
+
+    for interaction in (component, other_modal, missing_input):
+        assert interaction.response.defer.calls == []
+        assert interaction.followup.send.calls == []
+
+
+async def test_remove_panel_clears_the_registration_when_the_message_is_gone(bot):
+    """Discord 側で既に消えているパネルは「消せた」として登録を解除する。"""
+    cog = _verify_cog(bot)
+    guild = build_guild()
+    await _post_panel(bot, guild)
+    guild._channels[555] = FakeTextChannel(555)  # メッセージ 999 は無い（NotFound）
+
+    deregistered, problem = await cog.remove_panel(guild)
+
+    assert (deregistered, problem) == (True, None)
+    settings = await verify_service.get_settings(bot.db, GUILD)
+    assert settings.posted is False
+    assert settings.enabled is False
+
+
+async def test_remove_panel_keeps_the_registration_when_deletion_is_forbidden(bot):
+    """消せなかった（権限）ときは登録を残し、権限を直して再実行できるようにする（fail-closed）。"""
+    cog = _verify_cog(bot)
+    guild = build_guild()
+    await _post_panel(bot, guild)
+    guild._channels[555] = UnreadableTextChannel(555)
+
+    deregistered, problem = await cog.remove_panel(guild)
+
+    assert deregistered is False
+    assert "「メッセージの管理」権限" in (problem or "")
+    settings = await verify_service.get_settings(bot.db, GUILD)
+    assert settings.posted is True
+    assert settings.enabled is True
+
+
+async def test_remove_panel_keeps_the_registration_on_a_discord_error(bot):
+    cog = _verify_cog(bot)
+    guild = build_guild()
+    await _post_panel(bot, guild)
+    guild._channels[555] = BrokenTextChannel(555)
+
+    deregistered, problem = await cog.remove_panel(guild)
+
+    assert deregistered is False
+    assert "Discord 側のエラー" in (problem or "")
+    settings = await verify_service.get_settings(bot.db, GUILD)
+    assert settings.posted is True
+
+
+async def test_remove_panel_clears_the_registration_when_the_channel_is_gone(bot):
+    """チャンネルごと消えたパネルも、登録は解除して設定し直せるようにする。"""
+    cog = _verify_cog(bot)
+    guild = build_guild()
+    await _post_panel(bot, guild)  # 555 は guild に入れない
+
+    deregistered, problem = await cog.remove_panel(guild)
+
+    assert deregistered is True
+    assert "チャンネルが見つかりません" in (problem or "")
+    settings = await verify_service.get_settings(bot.db, GUILD)
+    assert settings.posted is False
+
+
+async def test_remove_panel_refuses_a_channel_the_actor_cannot_see(bot):
+    """実行者が見えないチャンネルのパネルは消さない（非公開チャンネルの操作を許さない）。"""
+    cog = _verify_cog(bot)
+    guild = build_guild()
+    actor = FakeMember(guild)
+    guild._members[actor.id] = actor
+    await _post_panel(bot, guild)
+    guild._channels[555] = HiddenTextChannel(555)
+
+    deregistered, problem = await cog.remove_panel(guild, actor=actor)
+
+    assert deregistered is False
+    assert "見えないチャンネル" in (problem or "")
+    settings = await verify_service.get_settings(bot.db, GUILD)
+    assert settings.posted is True
 
 
 # --------------------------------------------------------------------------- #
