@@ -773,6 +773,9 @@ def normalize_preset_thresholds(current: guild_settings.GuildSettings, payload: 
     preset = str(preset)
     if preset == current.preset:
         return []
+    if preset not in tuning.PRESET_MULTIPLIERS:
+        # 知らないプリセットは保存時に拒否する（ここで基準値を作らない）。
+        return []
     old_effective = heat.thresholds_for(current.preset, current.overrides)
     new_default = heat.thresholds_for(preset, None)
     dropped: list[str] = []
