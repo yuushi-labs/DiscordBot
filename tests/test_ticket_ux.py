@@ -6,6 +6,7 @@ Discord へは接続せず、サービスの DB 操作と Cog の UI ハンド�
 
 from __future__ import annotations
 
+import asyncio
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
@@ -1132,3 +1133,975 @@ async def test_panel_view_problem_is_fail_closed_when_the_channel_cannot_be_chec
 
     problem = await tickets_module._panel_view_problem(guild, panel, member)
     assert problem is not None and "確認できません" in problem
+
+
+# --------------------------------------------------------------------------- #
+# パネルメニューの失敗経路（チャンネルの変化・権限・登録/更新の失敗）
+# --------------------------------------------------------------------------- #
+async def _delete_panel(bot, message_id: int) -> None:
+    """パネルの登録を消す（メニューを開いたまま、別の管理者が削除した状況）。"""
+    await bot.db.conn.execute("DELETE FROM ticket_panels WHERE message_id = ?", (message_id,))
+    await bot.db.conn.commit()
+
+
+async def test_create_menu_refuses_when_the_channel_cannot_be_checked(bot):
+    """設置先を確認できない（権限不足・一時的な失敗）ときは、下書きも保存しない。"""
+    cog = bot.get_cog("Tickets")
+    channel = _channel()
+    guild = _guild([_role(50)], channels=[])
+    guild.get_channel = lambda channel_id: None
+    guild.fetch_channel = AsyncMock(side_effect=discord.Forbidden(MagicMock(status=403), "Missing Access"))
+    member = _member()
+    view = cog._build_panel_view(guild=guild, owner_id=member.id, channel=channel, category_id=None)
+
+    interaction = _interaction(user=member, guild=guild, db=bot.db, data={"values": ["50"]})
+    await _role_select(view).callback(interaction)
+
+    embed = interaction.response.send_message.await_args.kwargs["embed"]
+    assert "確認できませんでした" in embed.description
+    channel.send.assert_not_awaited()
+
+
+async def test_create_menu_refuses_when_the_channel_was_deleted(bot):
+    cog = bot.get_cog("Tickets")
+    channel = _channel()
+    guild = _guild([_role(50)], channels=[])
+    guild.get_channel = lambda channel_id: None
+    member = _member()
+    view = cog._build_panel_view(guild=guild, owner_id=member.id, channel=channel, category_id=None)
+
+    interaction = _interaction(user=member, guild=guild, db=bot.db, data={"values": ["50"]})
+    await _role_select(view).callback(interaction)
+
+    embed = interaction.response.send_message.await_args.kwargs["embed"]
+    assert "設置先のチャンネルが見つかりません" in embed.description
+
+
+async def test_create_menu_refuses_an_empty_role_selection(bot):
+    """空の値・数値でない値は「ロールを選んでください」で返す（0 件のまま設置させない）。"""
+    cog = bot.get_cog("Tickets")
+    channel = _channel()
+    guild = _guild([_role(50)], channels=[channel])
+    member = _member()
+    view = cog._build_panel_view(guild=guild, owner_id=member.id, channel=channel, category_id=None)
+
+    interaction = _interaction(user=member, guild=guild, db=bot.db, data={"values": ["not-a-role"]})
+    await _role_select(view).callback(interaction)
+
+    embed = interaction.response.send_message.await_args.kwargs["embed"]
+    assert "ロールを選んでください" in embed.title
+    assert interaction.response.edit_message.await_count == 0
+
+
+async def test_create_menu_reports_warnings_when_the_bot_role_is_low(bot):
+    """Bot より上のロールは警告を添えて設置する（通知が届かない設定に気づかせる）。"""
+    cog = bot.get_cog("Tickets")
+    role = _role(50, position=80)
+    channel = _channel()
+    guild = _guild([role], channels=[channel])
+    member = _member()
+    view = cog._build_panel_view(guild=guild, owner_id=member.id, channel=channel, category_id=None)
+    await _role_select(view).callback(_interaction(user=member, guild=guild, db=bot.db, data={"values": ["50"]}))
+
+    interaction = _interaction(user=member, guild=guild, db=bot.db)
+    await _button(view, "設置する").callback(interaction)
+
+    channel.send.assert_awaited_once()
+    embed = interaction.edit_original_response.await_args.kwargs["embed"]
+    assert "⚠️ 注意" in [field.name for field in embed.fields]
+
+
+async def test_publish_refuses_without_a_channel(bot):
+    """メニューを開いた時点でチャンネルが決まっていなければ設置しない。"""
+    cog = bot.get_cog("Tickets")
+    guild = _guild([_role(50)])
+    member = _member()
+    view = cog._build_panel_view(guild=guild, owner_id=member.id, channel=None, category_id=None)
+
+    interaction = _interaction(user=member, guild=guild, db=bot.db)
+    await _button(view, "設置する").callback(interaction)
+
+    embed = interaction.edit_original_response.await_args.kwargs["embed"]
+    assert "設置先のチャンネルが見つかりません" in embed.description
+
+
+async def test_publish_refuses_when_the_channel_went_away(bot):
+    cog = bot.get_cog("Tickets")
+    channel = _channel()
+    guild = _guild([_role(50)], channels=[channel])
+    member = _member()
+    view = cog._build_panel_view(guild=guild, owner_id=member.id, channel=channel, category_id=None)
+    # メニューを開いた後に、別の管理者がチャンネルを削除した。
+    guild.channels = []
+    guild.get_channel = lambda channel_id: None
+
+    interaction = _interaction(user=member, guild=guild, db=bot.db)
+    await _button(view, "設置する").callback(interaction)
+
+    embed = interaction.edit_original_response.await_args.kwargs["embed"]
+    assert "設置先のチャンネルが見つかりません" in embed.description
+    channel.send.assert_not_awaited()
+
+
+async def test_publish_refuses_when_the_runner_lost_send_permission(bot):
+    cog = bot.get_cog("Tickets")
+    channel = _channel()
+    guild = _guild([_role(50)], channels=[channel])
+    member = _member()
+    view = cog._build_panel_view(guild=guild, owner_id=member.id, channel=channel, category_id=None)
+    channel.permissions_for = lambda target: SimpleNamespace(
+        view_channel=True, send_messages=False, embed_links=True, read_message_history=True
+    )
+
+    interaction = _interaction(user=member, guild=guild, db=bot.db)
+    await _button(view, "設置する").callback(interaction)
+
+    assert "投稿する権限がありません" in interaction.edit_original_response.await_args.kwargs["embed"].description
+    channel.send.assert_not_awaited()
+
+
+async def test_publish_reports_a_missing_category(bot):
+    cog = bot.get_cog("Tickets")
+    channel = _channel()
+    guild = _guild([_role(50)], channels=[channel])
+    member = _member()
+    view = cog._build_panel_view(guild=guild, owner_id=member.id, channel=channel, category_id=555)
+    guild.fetch_channel = AsyncMock(side_effect=discord.NotFound(MagicMock(status=404), "unknown channel"))
+
+    interaction = _interaction(user=member, guild=guild, db=bot.db)
+    await _button(view, "設置する").callback(interaction)
+
+    assert "カテゴリが見つかりません" in interaction.edit_original_response.await_args.kwargs["embed"].description
+    channel.send.assert_not_awaited()
+
+
+async def test_publish_fetches_a_category_that_is_not_in_the_cache(bot):
+    """カテゴリがキャッシュに無いだけなら取り直して設置する（「削除済み」と決めつけない）。"""
+    cog = bot.get_cog("Tickets")
+    channel = _channel()
+    category = MagicMock(spec=discord.CategoryChannel)
+    category.id = 555
+    category.name = "サポート"
+    guild = _guild([_role(50)], channels=[channel])
+    guild.get_channel = lambda channel_id: channel if channel_id == channel.id else None
+    guild.fetch_channel = AsyncMock(return_value=category)
+    member = _member()
+    view = cog._build_panel_view(guild=guild, owner_id=member.id, channel=channel, category_id=555)
+    await _role_select(view).callback(_interaction(user=member, guild=guild, db=bot.db, data={"values": ["50"]}))
+
+    interaction = _interaction(user=member, guild=guild, db=bot.db)
+    await _button(view, "設置する").callback(interaction)
+
+    stored = await ticket_service.get_panel(bot.db, channel.send.return_value.id)
+    assert stored is not None and stored.category_id == 555
+
+
+@pytest.mark.parametrize(
+    ("error", "expected"),
+    [
+        (discord.Forbidden(MagicMock(status=403), "Missing Permissions"), "投稿する権限がありません"),
+        (discord.HTTPException(MagicMock(status=500), "boom"), "時間をおいて再試行してください"),
+    ],
+)
+async def test_publish_reports_a_failed_post(bot, error, expected):
+    cog = bot.get_cog("Tickets")
+    channel = _channel()
+    channel.send = AsyncMock(side_effect=error)
+    guild = _guild([_role(50)], channels=[channel])
+    member = _member()
+    view = cog._build_panel_view(guild=guild, owner_id=member.id, channel=channel, category_id=None)
+    await _role_select(view).callback(_interaction(user=member, guild=guild, db=bot.db, data={"values": ["50"]}))
+
+    interaction = _interaction(user=member, guild=guild, db=bot.db)
+    await _button(view, "設置する").callback(interaction)
+
+    assert expected in interaction.edit_original_response.await_args.kwargs["embed"].description
+
+
+@pytest.mark.parametrize(
+    ("error", "expected"),
+    [
+        (ValueError("別の人が先に設置しました。"), "別の人が先に設置しました。"),
+        (RuntimeError("db is gone"), "パネルの登録に失敗しました"),
+    ],
+)
+async def test_publish_deletes_the_message_when_registration_fails(bot, monkeypatch, error, expected):
+    """登録できなかったパネルは投稿を取り消す（押しても作成できない案内を残さない）。"""
+    cog = bot.get_cog("Tickets")
+    channel = _channel()
+    guild = _guild([_role(50)], channels=[channel])
+    member = _member()
+    view = cog._build_panel_view(guild=guild, owner_id=member.id, channel=channel, category_id=None)
+    await _role_select(view).callback(_interaction(user=member, guild=guild, db=bot.db, data={"values": ["50"]}))
+
+    async def broken(*_args, **_kwargs):
+        raise error
+
+    monkeypatch.setattr(tickets_module.ticket_service, "create_panel", broken)
+    interaction = _interaction(user=member, guild=guild, db=bot.db)
+    await _button(view, "設置する").callback(interaction)
+
+    channel.send.return_value.delete.assert_awaited_once()
+    assert expected in interaction.edit_original_response.await_args.kwargs["embed"].description
+
+
+async def test_menu_close_button_keeps_the_panel(bot):
+    cog = bot.get_cog("Tickets")
+    channel = _channel()
+    guild = _guild([_role(50)], channels=[channel])
+    member = _member()
+    view = cog._build_panel_view(guild=guild, owner_id=member.id, channel=channel, category_id=None)
+
+    interaction = _interaction(user=member, guild=guild, db=bot.db)
+    await _button(view, "閉じる").callback(interaction)
+
+    embed = interaction.response.edit_message.await_args.kwargs["embed"]
+    assert "設定メニューを閉じました" in embed.title
+    assert "パネルはそのまま使えます" in embed.description
+
+
+async def test_menu_refuses_a_member_who_left_the_guild(bot):
+    """押した人がサーバーから抜けていて取得できないときは、fail-closed で操作させない。"""
+    cog = bot.get_cog("Tickets")
+    channel = _channel()
+    guild = _guild([_role(50)], channels=[channel])
+    member = _member()
+    view = cog._build_panel_view(guild=guild, owner_id=member.id, channel=channel, category_id=None)
+    interaction = _interaction(user=member, guild=guild, db=bot.db)
+    # 押した人はサーバーを抜けていて、キャッシュからも REST からも取得できない。
+    guild.members = []
+    guild.fetch_member = AsyncMock(side_effect=discord.HTTPException(MagicMock(status=500), "boom"))
+
+    await _button(view, "閉じる").callback(interaction)
+
+    embed = interaction.response.send_message.await_args.kwargs["embed"]
+    assert "権限がなくなった" in embed.description
+
+
+def test_preview_shows_a_role_that_is_no_longer_available_by_id(bot):
+    """消えたロールは ID で示す（メニューの表示が欠けない）。"""
+    cog = bot.get_cog("Tickets")
+    guild = _guild([_role(50)])
+
+    embed = cog._preview_embed(
+        guild=guild,
+        channel=None,
+        category_id=None,
+        title_text="",
+        description_text="",
+        role_ids=[999],
+        panel=None,
+    )
+
+    values = {field.name: field.value for field in embed.fields}
+    assert values["設置先"] == "—"
+    assert values["サポートロール"] == "`999`"
+
+
+async def test_edit_reports_a_panel_removed_while_the_menu_was_open(bot):
+    cog = bot.get_cog("Tickets")
+    channel = _channel()
+    guild = _guild([_role(50)], channels=[channel])
+    member = _member()
+    panel = await _make_panel(bot)
+    view = cog._build_panel_view(
+        guild=guild,
+        owner_id=member.id,
+        channel=channel,
+        category_id=None,
+        title_text=panel.title,
+        description_text=panel.description,
+        panel=panel,
+    )
+    await _delete_panel(bot, panel.message_id)
+
+    interaction = _interaction(user=member, guild=guild, db=bot.db)
+    await _button(view, "サポートロールを外す").callback(interaction)
+
+    embed = interaction.edit_original_response.await_args.kwargs["embed"]
+    assert embed.title == "パネルが見つかりません"
+    assert "/ticket panel" in embed.description
+
+
+async def test_edit_reports_a_panel_removed_while_waiting_for_the_lock(bot, monkeypatch):
+    """保存の直前（ロック取得後）にもう一度読み、消えていたら上書きしない。"""
+    cog = bot.get_cog("Tickets")
+    channel = _channel()
+    guild = _guild([_role(50)], channels=[channel])
+    member = _member()
+    panel = await _make_panel(bot)
+    view = cog._build_panel_view(
+        guild=guild,
+        owner_id=member.id,
+        channel=channel,
+        category_id=None,
+        title_text=panel.title,
+        description_text=panel.description,
+        panel=panel,
+    )
+    original = ticket_service.get_panel
+    calls = {"count": 0}
+
+    async def vanishing_get_panel(database, message_id):
+        calls["count"] += 1
+        if calls["count"] >= 2:
+            return None
+        return await original(database, message_id)
+
+    monkeypatch.setattr(tickets_module.ticket_service, "get_panel", vanishing_get_panel)
+    interaction = _interaction(user=member, guild=guild, db=bot.db)
+    await _button(view, "サポートロールを外す").callback(interaction)
+
+    embed = interaction.edit_original_response.await_args.kwargs["embed"]
+    assert embed.title == "パネルが見つかりません"
+    stored = await original(bot.db, panel.message_id)
+    assert stored is not None and stored.support_role_ids == [50]
+
+
+async def test_edit_refuses_roles_that_became_administrator_before_saving(bot):
+    """メニューを開いた後にロールが administrator になっていたら、保存しない。"""
+    cog = bot.get_cog("Tickets")
+    role = _role(50)
+    channel = _channel()
+    guild = _guild([role], channels=[channel])
+    member = _member()
+    panel = await _make_panel(bot)
+    view = cog._build_panel_view(
+        guild=guild,
+        owner_id=member.id,
+        channel=channel,
+        category_id=None,
+        title_text=panel.title,
+        description_text=panel.description,
+        panel=panel,
+    )
+    role.permissions = discord.Permissions(administrator=True)
+
+    text = _button(view, "タイトル・説明を編集")
+    modal_interaction = _interaction(user=member, guild=guild, db=bot.db)
+    await text.callback(modal_interaction)
+    modal = modal_interaction.response.send_modal.await_args.args[0]
+    modal.title_input._value = "新しいタイトル"
+    submit = _interaction(user=member, guild=guild, db=bot.db)
+    await modal.on_submit(submit)
+
+    embed = submit.edit_original_response.await_args.kwargs["embed"]
+    assert embed.title == "保存できません"
+    assert "administrator" in embed.description
+    stored = await ticket_service.get_panel(bot.db, panel.message_id)
+    assert stored is not None and stored.title == panel.title
+
+
+async def test_edit_reports_a_rejected_update(bot, monkeypatch):
+    cog = bot.get_cog("Tickets")
+    channel = _channel()
+    guild = _guild([_role(50)], channels=[channel])
+    member = _member()
+    panel = await _make_panel(bot)
+    view = cog._build_panel_view(
+        guild=guild,
+        owner_id=member.id,
+        channel=channel,
+        category_id=None,
+        title_text=panel.title,
+        description_text=panel.description,
+        panel=panel,
+    )
+
+    async def rejected(*_args, **_kwargs):
+        raise ValueError("他の操作でパネルが変更されています。")
+
+    monkeypatch.setattr(tickets_module.ticket_service, "update_panel", rejected)
+    interaction = _interaction(user=member, guild=guild, db=bot.db)
+    await _button(view, "サポートロールを外す").callback(interaction)
+
+    embed = interaction.edit_original_response.await_args.kwargs["embed"]
+    assert "他の操作でパネルが変更されています。" in embed.description
+
+
+async def test_edit_reports_a_panel_that_disappeared_after_the_update(bot, monkeypatch):
+    cog = bot.get_cog("Tickets")
+    channel = _channel()
+    guild = _guild([_role(50)], channels=[channel])
+    member = _member()
+    panel = await _make_panel(bot)
+    view = cog._build_panel_view(
+        guild=guild,
+        owner_id=member.id,
+        channel=channel,
+        category_id=None,
+        title_text=panel.title,
+        description_text=panel.description,
+        panel=panel,
+    )
+
+    async def gone(*_args, **_kwargs):
+        return None
+
+    monkeypatch.setattr(tickets_module.ticket_service, "update_panel", gone)
+    interaction = _interaction(user=member, guild=guild, db=bot.db)
+    await _button(view, "サポートロールを外す").callback(interaction)
+
+    assert interaction.edit_original_response.await_args.kwargs["embed"].title == "パネルが見つかりません"
+
+
+async def test_edit_warns_when_the_panel_message_cannot_be_refreshed(bot):
+    """DB は更新できても、元のメッセージを更新できなければ、その旨を添えて知らせる。"""
+    cog = bot.get_cog("Tickets")
+    channel = _channel()
+    guild = _guild([_role(50)], channels=[channel])
+    member = _member()
+    panel = await _make_panel(bot)
+    view = cog._build_panel_view(
+        guild=guild,
+        owner_id=member.id,
+        channel=channel,
+        category_id=None,
+        title_text=panel.title,
+        description_text=panel.description,
+        panel=panel,
+    )
+    # 保存の直前にパネルのチャンネルが削除された。
+    guild.channels = []
+    guild.get_channel = lambda channel_id: channel if channel_id == member.id else None
+    guild.fetch_channel = AsyncMock(side_effect=discord.NotFound(MagicMock(status=404), "unknown channel"))
+
+    interaction = _interaction(user=member, guild=guild, db=bot.db)
+    await _button(view, "サポートロールを外す").callback(interaction)
+
+    embed = interaction.edit_original_response.await_args.kwargs["embed"]
+    assert "⚠️ パネルを更新できませんでした" in [field.name for field in embed.fields]
+    stored = await ticket_service.get_panel(bot.db, panel.message_id)
+    assert stored is not None and stored.support_role_ids == []
+
+
+async def test_refresh_reports_a_channel_that_cannot_be_checked(bot):
+    """パネルのチャンネルを確認できないときは、更新できたと偽らず `False` を返す（fail-closed）。"""
+    cog = bot.get_cog("Tickets")
+    guild = _guild([_role(50)], channels=[])
+    guild.get_channel = lambda channel_id: None
+    guild.fetch_channel = AsyncMock(side_effect=discord.Forbidden(MagicMock(status=403), "Missing Access"))
+    panel = ticket_service.TicketPanel(message_id=1, guild_id=1, channel_id=2)
+
+    assert await cog._refresh_panel_message(guild, panel) is False
+
+
+async def test_edit_warns_when_the_panel_message_cannot_be_edited(bot):
+    cog = bot.get_cog("Tickets")
+    channel = _channel()
+    guild = _guild([_role(50)], channels=[channel])
+    member = _member()
+    panel = await _make_panel(bot)
+    view = cog._build_panel_view(
+        guild=guild,
+        owner_id=member.id,
+        channel=channel,
+        category_id=None,
+        title_text=panel.title,
+        description_text=panel.description,
+        panel=panel,
+    )
+    channel.partials[panel.message_id] = MagicMock(spec=discord.Message)
+    channel.partials[panel.message_id].edit = AsyncMock(
+        side_effect=discord.Forbidden(MagicMock(status=403), "Missing Permissions")
+    )
+
+    interaction = _interaction(user=member, guild=guild, db=bot.db)
+    await _button(view, "サポートロールを外す").callback(interaction)
+
+    embed = interaction.edit_original_response.await_args.kwargs["embed"]
+    assert "⚠️ パネルを更新できませんでした" in [field.name for field in embed.fields]
+    # メッセージを更新できなくても、保存した内容（ロール解除）は DB に残る。
+    stored = await ticket_service.get_panel(bot.db, panel.message_id)
+    assert stored is not None and stored.support_role_ids == []
+
+
+async def test_edit_refuses_a_panel_channel_that_is_not_text(bot):
+    cog = bot.get_cog("Tickets")
+    voice = MagicMock(spec=discord.VoiceChannel)
+    voice.id = 2
+    voice.mention = "<#2>"
+    guild = _guild([_role(50)], channels=[voice])
+    member = _member()
+    await _make_panel(bot)
+    interaction = _interaction(user=member, guild=guild, db=bot.db)
+    ctx = _ctx(guild=guild, channel=_channel(), author=member, interaction=interaction)
+
+    await cog.edit.callback(cog, ctx, None)
+
+    embed = interaction.edit_original_response.await_args.kwargs["embed"]
+    assert embed.title == "操作できません"
+    assert "テキストチャンネルではありません" in embed.description
+
+
+async def test_autocomplete_returns_nothing_outside_a_guild(bot):
+    assert (
+        await tickets_module.panel_autocomplete(
+            SimpleNamespace(guild=None, user=_member(), client=SimpleNamespace(db=bot.db)), ""
+        )
+        == []
+    )
+
+
+async def test_autocomplete_returns_nothing_when_the_panels_cannot_be_listed(bot, monkeypatch):
+    """候補が作れないだけで、コマンド自体は使える（例外にしない）。"""
+    guild = _guild([_role(50)])
+    member = _member()
+    _remember(guild, member)
+
+    async def broken(*_args, **_kwargs):
+        raise RuntimeError("db is gone")
+
+    monkeypatch.setattr(tickets_module.ticket_service, "list_panels", broken)
+    interaction = SimpleNamespace(guild=guild, user=member, client=SimpleNamespace(db=bot.db))
+
+    assert await tickets_module.panel_autocomplete(interaction, "") == []
+
+
+async def test_autocomplete_resolves_a_message_id_beyond_the_list(bot):
+    """一覧に出ない（チャンネルが消えた）パネルも、ID を入れれば候補に出す。"""
+    guild = _guild([_role(50)], channels=[])
+    member = _member()
+    _remember(guild, member)
+    panel = await ticket_service.create_panel(
+        bot.db, message_id=110000000000000009, guild_id=1, channel_id=2, title="削除済み"
+    )
+    interaction = SimpleNamespace(guild=guild, user=member, client=SimpleNamespace(db=bot.db))
+
+    choices = await tickets_module.panel_autocomplete(interaction, str(panel.message_id))
+
+    assert [choice.value for choice in choices] == [str(panel.message_id)]
+    assert choices[0].name.startswith("チャンネル削除済み: 削除済み")
+
+
+async def test_autocomplete_stops_at_the_choice_limit(bot):
+    """候補は 25 件で打ち切る（上限を超えると Discord 側で失敗する）。"""
+    guild = _guild([_role(50)], channels=[_channel()])
+    member = _member()
+    _remember(guild, member)
+    for index in range(26):
+        await ticket_service.create_panel(
+            bot.db, message_id=110000000000000100 + index, guild_id=1, channel_id=2, title=f"パネル{index}"
+        )
+    interaction = SimpleNamespace(guild=guild, user=member, client=SimpleNamespace(db=bot.db))
+
+    assert len(await tickets_module.panel_autocomplete(interaction, "")) == 25
+
+
+# --------------------------------------------------------------------------- #
+# メニューの状態整合（連打・同時操作・離脱）
+# --------------------------------------------------------------------------- #
+async def test_create_menu_refuses_the_draft_when_there_is_no_channel(bot):
+    """設置先が決まっていないメニューでは、下書きの更新もしない。"""
+    cog = bot.get_cog("Tickets")
+    guild = _guild([_role(50)])
+    member = _member()
+    view = cog._build_panel_view(guild=guild, owner_id=member.id, channel=None, category_id=None)
+    interaction = _interaction(user=member, guild=guild, db=bot.db)
+    await _button(view, "タイトル・説明を編集").callback(interaction)
+    modal = interaction.response.send_modal.await_args.args[0]
+    modal.title_input._value = "タイトル"
+
+    submit = _interaction(user=member, guild=guild, db=bot.db, type_=discord.InteractionType.modal_submit)
+    await modal.on_submit(submit)
+
+    # 設置先の確認は保留（defer）より前に済ませるので、その場でメニューを書き換えて返す。
+    embed = submit.response.edit_message.await_args.kwargs["embed"]
+    assert "設置先のチャンネルが見つかりません" in embed.description
+
+
+async def test_installed_menu_refuses_further_buttons(bot):
+    """設置が終わったメニューの他のボタンは「設置済み」で返す（二重操作をさせない）。"""
+    cog = bot.get_cog("Tickets")
+    channel = _channel()
+    guild = _guild([_role(50)], channels=[channel])
+    member = _member()
+    view = cog._build_panel_view(guild=guild, owner_id=member.id, channel=channel, category_id=None)
+    await _button(view, "設置する").callback(_interaction(user=member, guild=guild, db=bot.db))
+
+    interaction = _interaction(user=member, guild=guild, db=bot.db)
+    await _button(view, "閉じる").callback(interaction)
+
+    embed = interaction.response.send_message.await_args.kwargs["embed"]
+    assert "設置済みです" in embed.title
+
+
+async def test_menu_refuses_buttons_while_the_install_is_in_progress(bot):
+    """設置の送信中に押された他のボタンは「設置しています」で返す（状態を壊さない）。"""
+    cog = bot.get_cog("Tickets")
+    channel = _channel()
+    guild = _guild([_role(50)], channels=[channel])
+    member = _member()
+    view = cog._build_panel_view(guild=guild, owner_id=member.id, channel=channel, category_id=None)
+    await _role_select(view).callback(_interaction(user=member, guild=guild, db=bot.db, data={"values": ["50"]}))
+
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    async def slow_send(**_kwargs):
+        started.set()
+        await release.wait()
+        return sent
+
+    sent = MagicMock(spec=discord.Message)
+    sent.id = 987654321098765433
+    channel.send = AsyncMock(side_effect=slow_send)
+    task = asyncio.create_task(_button(view, "設置する").callback(_interaction(user=member, guild=guild, db=bot.db)))
+    try:
+        # 停止したまま CI を止めないよう、待機と後片付けには上限を置く。
+        await asyncio.wait_for(started.wait(), timeout=5)
+        other = _interaction(user=member, guild=guild, db=bot.db)
+        await _button(view, "閉じる").callback(other)
+
+        embed = other.response.send_message.await_args.kwargs["embed"]
+        assert "設置しています" in embed.title
+    finally:
+        release.set()
+        await asyncio.wait_for(task, timeout=5)
+    channel.send.assert_awaited_once()
+
+
+async def test_edit_menu_refuses_a_member_who_left_the_guild(bot):
+    cog = bot.get_cog("Tickets")
+    channel = _channel()
+    guild = _guild([_role(50)], channels=[channel])
+    member = _member()
+    panel = await _make_panel(bot)
+    view = cog._build_panel_view(
+        guild=guild,
+        owner_id=member.id,
+        channel=channel,
+        category_id=None,
+        title_text=panel.title,
+        description_text=panel.description,
+        panel=panel,
+    )
+    interaction = _interaction(user=member, guild=guild, db=bot.db)
+    guild.members = []
+    guild.fetch_member = AsyncMock(side_effect=discord.HTTPException(MagicMock(status=500), "boom"))
+
+    await _button(view, "サポートロールを外す").callback(interaction)
+
+    assert "権限がなくなった" in interaction.response.send_message.await_args.kwargs["embed"].description
+    stored = await ticket_service.get_panel(bot.db, panel.message_id)
+    assert stored is not None and stored.support_role_ids == [50]
+
+
+async def test_create_menu_refuses_the_modal_for_a_member_who_left_the_guild(bot):
+    cog = bot.get_cog("Tickets")
+    channel = _channel()
+    guild = _guild([_role(50)], channels=[channel])
+    member = _member()
+    view = cog._build_panel_view(guild=guild, owner_id=member.id, channel=channel, category_id=None)
+    interaction = _interaction(user=member, guild=guild, db=bot.db)
+    guild.members = []
+    guild.fetch_member = AsyncMock(side_effect=discord.HTTPException(MagicMock(status=500), "boom"))
+
+    await _button(view, "タイトル・説明を編集").callback(interaction)
+
+    assert interaction.response.send_modal.await_count == 0
+    assert "権限がなくなった" in interaction.response.send_message.await_args.kwargs["embed"].description
+
+
+async def test_create_menu_refuses_the_select_for_a_member_who_left_the_guild(bot):
+    cog = bot.get_cog("Tickets")
+    channel = _channel()
+    guild = _guild([_role(50)], channels=[channel])
+    member = _member()
+    view = cog._build_panel_view(guild=guild, owner_id=member.id, channel=channel, category_id=None)
+    interaction = _interaction(user=member, guild=guild, db=bot.db, data={"values": ["50"]})
+    guild.members = []
+    guild.fetch_member = AsyncMock(side_effect=discord.HTTPException(MagicMock(status=500), "boom"))
+
+    await _role_select(view).callback(interaction)
+
+    assert interaction.response.send_message.await_args.kwargs["embed"].title == "操作できません"
+
+
+async def test_save_refuses_when_the_channel_view_was_revoked_while_waiting(bot, monkeypatch):
+    """ロック待ちの間にチャンネルの閲覧権限まで外れていたら、保存しない。"""
+    from contextlib import asynccontextmanager
+
+    cog = bot.get_cog("Tickets")
+    channel = _channel()
+    guild = _guild([_role(50)], channels=[channel])
+    member = _member()
+    panel = await _make_panel(bot)
+    view = cog._build_panel_view(
+        guild=guild,
+        owner_id=member.id,
+        channel=channel,
+        category_id=None,
+        title_text=panel.title,
+        description_text=panel.description,
+        panel=panel,
+    )
+
+    @asynccontextmanager
+    async def revoked_lock(_message_id):
+        channel.permissions_for = lambda target: SimpleNamespace(
+            view_channel=False, send_messages=True, read_message_history=True
+        )
+        yield
+
+    monkeypatch.setattr(cog, "_panel_lock", revoked_lock)
+    interaction = _interaction(user=member, guild=guild, db=bot.db)
+    await _button(view, "サポートロールを外す").callback(interaction)
+
+    embed = interaction.edit_original_response.await_args.kwargs["embed"]
+    assert embed.title == "保存できません"
+    assert "見る権限" in embed.description
+    stored = await ticket_service.get_panel(bot.db, panel.message_id)
+    assert stored is not None and stored.support_role_ids == [50]
+
+
+async def test_edit_save_warns_about_roles_above_the_bot(bot):
+    """Bot より上のロールは警告を添えて保存する（通知が届かない設定を黙って残さない）。"""
+    cog = bot.get_cog("Tickets")
+    # 既存の保存値（50）とは別の、Bot より上位のロール（60）を選び直す。
+    saved = _role(50)
+    high = _role(60, position=70)
+    channel = _channel()
+    guild = _guild([saved, high], channels=[channel])
+    member = _member()
+    panel = await _make_panel(bot)
+    view = cog._build_panel_view(
+        guild=guild,
+        owner_id=member.id,
+        channel=channel,
+        category_id=None,
+        title_text=panel.title,
+        description_text=panel.description,
+        panel=panel,
+    )
+
+    interaction = _interaction(user=member, guild=guild, db=bot.db, data={"values": ["60"]})
+    await _role_select(view).callback(interaction)
+
+    embed = interaction.edit_original_response.await_args.kwargs["embed"]
+    assert "⚠️ 注意" in [field.name for field in embed.fields]
+    stored = await ticket_service.get_panel(bot.db, panel.message_id)
+    assert stored is not None and stored.support_role_ids == [60]
+
+
+async def test_create_menu_reports_the_draft_when_the_channel_cannot_be_checked(bot):
+    """下書きを保存する時点で設置先を確認できなければ、内容を更新しない。"""
+    cog = bot.get_cog("Tickets")
+    channel = _channel()
+    guild = _guild([_role(50)], channels=[])
+    guild.get_channel = lambda channel_id: None
+    guild.fetch_channel = AsyncMock(side_effect=discord.Forbidden(MagicMock(status=403), "Missing Access"))
+    member = _member()
+    view = cog._build_panel_view(guild=guild, owner_id=member.id, channel=channel, category_id=None)
+    interaction = _interaction(user=member, guild=guild, db=bot.db)
+    await _button(view, "タイトル・説明を編集").callback(interaction)
+    modal = interaction.response.send_modal.await_args.args[0]
+    modal.title_input._value = "タイトル"
+
+    submit = _interaction(user=member, guild=guild, db=bot.db, type_=discord.InteractionType.modal_submit)
+    await modal.on_submit(submit)
+
+    embed = submit.response.edit_message.await_args.kwargs["embed"]
+    assert "確認できませんでした" in embed.description
+
+
+async def test_publish_reports_a_member_that_cannot_be_fetched_again(bot):
+    """設置の直前にメンバーを取得できなくなったら、投稿しない（fail-closed）。"""
+    cog = bot.get_cog("Tickets")
+    channel = _channel()
+    guild = _guild([_role(50)], channels=[channel])
+    member = _member()
+    view = cog._build_panel_view(guild=guild, owner_id=member.id, channel=channel, category_id=None)
+    await _role_select(view).callback(_interaction(user=member, guild=guild, db=bot.db, data={"values": ["50"]}))
+    calls = {"count": 0}
+
+    def get_member(member_id):
+        calls["count"] += 1
+        return member if calls["count"] == 1 else None
+
+    guild.get_member = get_member
+    guild.fetch_member = AsyncMock(side_effect=discord.HTTPException(MagicMock(status=500), "boom"))
+
+    interaction = _interaction(user=member, guild=guild, db=bot.db)
+    guild.get_member = get_member
+    await _button(view, "設置する").callback(interaction)
+
+    channel.send.assert_not_awaited()
+    assert (
+        "メンバー情報を取得できませんでした"
+        in interaction.edit_original_response.await_args.kwargs["embed"].description
+    )
+
+
+async def test_publish_reports_a_channel_it_cannot_check(bot):
+    cog = bot.get_cog("Tickets")
+    channel = _channel()
+    guild = _guild([_role(50)], channels=[channel])
+    member = _member()
+    view = cog._build_panel_view(guild=guild, owner_id=member.id, channel=channel, category_id=None)
+    await _role_select(view).callback(_interaction(user=member, guild=guild, db=bot.db, data={"values": ["50"]}))
+    guild.get_channel = lambda channel_id: channel if channel_id == member.id else None
+    guild.fetch_channel = AsyncMock(side_effect=discord.Forbidden(MagicMock(status=403), "Missing Access"))
+
+    interaction = _interaction(user=member, guild=guild, db=bot.db)
+    await _button(view, "設置する").callback(interaction)
+
+    channel.send.assert_not_awaited()
+    assert (
+        "設置先のチャンネルが見つかりません"
+        in interaction.edit_original_response.await_args.kwargs["embed"].description
+    )
+
+
+async def test_edit_refuses_a_channel_the_runner_cannot_view(bot):
+    cog = bot.get_cog("Tickets")
+    channel = _channel(permissions={"view_channel": False})
+    guild = _guild([_role(50)], channels=[channel])
+    member = _member()
+    await _make_panel(bot)
+    interaction = _interaction(user=member, guild=guild, db=bot.db)
+    ctx = _ctx(guild=guild, channel=channel, author=member, interaction=interaction)
+
+    await cog.edit.callback(cog, ctx, None)
+
+    embed = interaction.edit_original_response.await_args.kwargs["embed"]
+    assert embed.title == "操作できません"
+    assert "見る権限" in embed.description
+
+
+async def test_list_explains_when_there_is_no_panel(bot):
+    cog = bot.get_cog("Tickets")
+    guild = _guild([_role(50)], channels=[_channel()])
+    ctx = _ctx(guild=guild, channel=_channel(), author=_member())
+
+    await cog.list_panels.callback(cog, ctx)
+
+    embed = ctx.reply.await_args.kwargs["embed"]
+    assert embed.title == "チケットパネルはありません"
+    assert "/ticket panel" in embed.description
+
+
+async def test_list_stops_at_the_field_limit(bot):
+    """パネルが多くても Embed の上限で失敗しない（残りは「ほか」で示す）。"""
+    cog = bot.get_cog("Tickets")
+    channel = _channel()
+    guild = _guild([_role(50)], channels=[channel])
+    member = _member()
+    for index in range(26):
+        await ticket_service.create_panel(
+            bot.db, message_id=110000000000000200 + index, guild_id=1, channel_id=2, title=f"パネル{index}"
+        )
+    interaction = _interaction(user=member, guild=guild, db=bot.db)
+    ctx = _ctx(guild=guild, channel=channel, author=member, interaction=interaction)
+
+    await cog.list_panels.callback(cog, ctx)
+
+    embed = interaction.edit_original_response.await_args.kwargs["embed"]
+    assert len(embed.fields) == 25
+    assert embed.fields[-1].name == "ほか"
+
+
+# --------------------------------------------------------------------------- #
+# 残りの失敗経路（カテゴリの種別・オートコンプリート・メニューの再送）
+# --------------------------------------------------------------------------- #
+async def test_publish_reports_a_category_that_is_not_a_category_channel(bot):
+    """カテゴリとして渡された ID がテキストチャンネルなら、設置しない。"""
+    cog = bot.get_cog("Tickets")
+    channel = _channel()
+    guild = _guild([_role(50)], channels=[channel])
+    guild.get_channel = lambda channel_id: None
+    guild.fetch_channel = AsyncMock(return_value=_channel(555))
+    member = _member()
+    view = cog._build_panel_view(guild=guild, owner_id=member.id, channel=channel, category_id=555)
+    await _role_select(view).callback(_interaction(user=member, guild=guild, db=bot.db, data={"values": ["50"]}))
+
+    interaction = _interaction(user=member, guild=guild, db=bot.db)
+    await _button(view, "設置する").callback(interaction)
+
+    channel.send.assert_not_awaited()
+    assert "カテゴリが見つかりません" in interaction.edit_original_response.await_args.kwargs["embed"].description
+
+
+async def test_autocomplete_skips_a_panel_whose_channel_is_not_cached(bot):
+    """オートコンプリートは REST を呼ばない（キャッシュに無いパネルは候補に出さない）。"""
+    guild = _guild([_role(50)], channels=[])
+    member = _member()
+    _remember(guild, member)
+    await ticket_service.create_panel(bot.db, message_id=110000000000000007, guild_id=1, channel_id=2, title="消えた")
+    interaction = SimpleNamespace(guild=guild, user=member, client=SimpleNamespace(db=bot.db))
+
+    assert await tickets_module.panel_autocomplete(interaction, "") == []
+
+
+async def test_autocomplete_ignores_a_number_outside_the_snowflake_range(bot):
+    """SQLite の範囲を超える数字でも例外にせず、一覧の絞り込みとして扱う。"""
+    guild = _guild([_role(50)], channels=[])
+    member = _member()
+    _remember(guild, member)
+    interaction = SimpleNamespace(guild=guild, user=member, client=SimpleNamespace(db=bot.db))
+
+    assert await tickets_module.panel_autocomplete(interaction, "9223372036854775808") == []
+
+
+async def test_menu_falls_back_to_a_new_message_when_the_edit_fails(bot):
+    """メニューの更新（`edit_original_response`）が失敗しても、内容は新しい返信で届ける。"""
+    cog = bot.get_cog("Tickets")
+    channel = _channel()
+    guild = _guild([_role(50)], channels=[channel])
+    member = _member()
+    panel = await _make_panel(bot)
+    view = cog._build_panel_view(
+        guild=guild,
+        owner_id=member.id,
+        channel=channel,
+        category_id=None,
+        title_text=panel.title,
+        description_text=panel.description,
+        panel=panel,
+    )
+    interaction = _interaction(user=member, guild=guild, db=bot.db)
+    interaction.response.is_done = lambda: True
+    interaction.edit_original_response = AsyncMock(
+        side_effect=discord.HTTPException(MagicMock(status=500), "unknown interaction")
+    )
+
+    await _button(view, "サポートロールを外す").callback(interaction)
+
+    kwargs = interaction.followup.send.await_args.kwargs
+    assert kwargs["ephemeral"] is True
+    assert "サポートロール" in [field.name for field in kwargs["embed"].fields]
+
+
+async def test_draft_updates_only_the_description(bot):
+    """説明文だけを変えたときは、タイトルを送らない（他の人の同時編集を巻き戻さない）。"""
+    cog = bot.get_cog("Tickets")
+    channel = _channel()
+    guild = _guild([_role(50)], channels=[channel])
+    member = _member()
+    view = cog._build_panel_view(guild=guild, owner_id=member.id, channel=channel, category_id=None)
+    interaction = _interaction(user=member, guild=guild, db=bot.db)
+    await _button(view, "タイトル・説明を編集").callback(interaction)
+    modal = interaction.response.send_modal.await_args.args[0]
+    modal.description_input._value = "説明だけ変更"
+
+    submit = _interaction(user=member, guild=guild, db=bot.db, type_=discord.InteractionType.modal_submit)
+    await modal.on_submit(submit)
+
+    embed = submit.edit_original_response.await_args.kwargs["embed"]
+    assert embed.title == ticket_service.DEFAULT_PANEL_TITLE
+    assert embed.description == "説明だけ変更"
+
+
+async def test_edit_without_a_message_id_refuses_a_non_text_channel(bot):
+    cog = bot.get_cog("Tickets")
+    guild = _guild([_role(50)])
+    member = _member()
+    voice = MagicMock(spec=discord.VoiceChannel)
+    voice.id = 2
+    ctx = _ctx(guild=guild, channel=voice, author=member)
+
+    await cog.edit.callback(cog, ctx, None)
+
+    embed = ctx.reply.await_args.kwargs["embed"]
+    assert embed.title == "操作できません"
+    assert "メッセージIDを指定してください" in embed.description
