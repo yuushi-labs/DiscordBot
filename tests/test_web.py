@@ -1328,11 +1328,16 @@ def test_pages_include_theme_bootstrap_and_three_way_theme_picker(seeded):
         settings_page = client.get(f"/guilds/{GOOD_GUILD}/settings")
     for page in (login_page, overview, settings_page):
         assert page.status_code == 200
-        assert "pickle-theme" in page.text  # 描画前にテーマを適用するスクリプト
+        assert "/static/theme-init.js?v=" in page.text  # 描画前にテーマを適用するスクリプト（外部ファイル）
         assert "data-theme-select" in page.text  # 3 択の切り替え
         assert "端末に合わせる" in page.text
         assert "data-theme-color" in page.text  # theme-color を動的に更新
+        assert "<script>" not in page.text  # インラインスクリプトは CSP で禁止
     assert "prefers-color-scheme: dark" in client.get("/static/style.css").text
+    theme_init = client.get("/static/theme-init.js")
+    assert theme_init.status_code == 200
+    assert "pickle-theme" in theme_init.text
+    assert "prefers-color-scheme: dark" in theme_init.text
     # 古い CSS がキャッシュに残らないよう、内容ハッシュ付きで読み込む。
     assert "/static/style.css?v=" in overview.text
     assert "/static/app.js?v=" in overview.text
@@ -1345,10 +1350,15 @@ def test_static_asset_version_changes_with_content(tmp_path):
     static.mkdir()
     (static / "style.css").write_text("body{}", encoding="utf-8")
     (static / "app.js").write_text("//v1", encoding="utf-8")
+    (static / "theme-init.js").write_text("//t1", encoding="utf-8")
     first = asset_version(static)
     assert len(first) == 12
     (static / "style.css").write_text("body{color:red}", encoding="utf-8")
     assert asset_version(static) != first
+    second = asset_version(static)
+    # テーマ初期化スクリプトもハッシュ対象（変更すると版が変わる）。
+    (static / "theme-init.js").write_text("//t2", encoding="utf-8")
+    assert asset_version(static) != second
 
 
 def test_web_server_trusts_proxy_headers(tmp_path):
@@ -1736,8 +1746,60 @@ def test_security_headers_are_present():
         response = client.get("/login")
     assert response.headers["X-Frame-Options"] == "DENY"
     assert response.headers["X-Content-Type-Options"] == "nosniff"
-    assert "frame-ancestors 'none'" in response.headers["Content-Security-Policy"]
+    csp = response.headers["Content-Security-Policy"]
+    assert "frame-ancestors 'none'" in csp
+    assert "style-src 'self';" in csp
+    assert "script-src 'self';" in csp
+    assert "'unsafe-inline'" not in csp
     assert response.headers["Cache-Control"] == "no-store"
+
+
+TEMPLATES_DIR = Path(__file__).resolve().parents[1] / "web" / "templates"
+INLINE_STYLE_RE = re.compile(r"\sstyle\s*=", re.IGNORECASE)
+INLINE_HANDLER_RE = re.compile(r"\son[a-z]+\s*=", re.IGNORECASE)
+INLINE_SCRIPT_RE = re.compile(r"<script\b(?![^>]*\bsrc\s*=)[^>]*>", re.IGNORECASE)
+
+
+def test_templates_have_no_inline_scripts_styles_or_handlers():
+    """CSP で 'unsafe-inline' を外したので、テンプレートにインラインのコードや style を残さない。"""
+    templates = sorted(TEMPLATES_DIR.glob("**/*.html"))
+    assert templates, "テンプレートが見つかりません"
+    for path in templates:
+        text = path.read_text(encoding="utf-8")
+        assert not INLINE_SCRIPT_RE.search(text), f"src のない <script> があります: {path.name}"
+        assert "<style" not in text.lower(), f"<style> タグがあります: {path.name}"
+        assert not INLINE_STYLE_RE.search(text), f"style= 属性があります: {path.name}"
+        assert not INLINE_HANDLER_RE.search(text), f"インラインのイベントハンドラがあります: {path.name}"
+        assert "javascript:" not in text.lower(), f"javascript: URL があります: {path.name}"
+
+
+def test_pages_csp_has_no_unsafe_inline_and_pages_render_without_inline_code(seeded):
+    app = create_app(settings=web_settings(seeded.parent), oauth_client=FakeOAuth())
+    with TestClient(app) as client:
+        login_page = client.get("/login")
+        login(client)
+        pages = {
+            "/": "おかえりなさい",
+            f"/guilds/{GOOD_GUILD}/settings": "管理・荒らし対策の設定",
+            f"/guilds/{GOOD_GUILD}/warn": "警告",
+            f"/guilds/{GOOD_GUILD}/analytics": "日別の検知件数",
+            f"/guilds/{GOOD_GUILD}/welcome": "プレビュー",
+            f"/guilds/{GOOD_GUILD}/logs": "検知ログ",
+        }
+        responses = [login_page] + [client.get(path) for path in pages]
+        for path, response in zip(["/login", *pages], responses, strict=True):
+            assert response.status_code == 200, path
+            csp = response.headers["Content-Security-Policy"]
+            assert "'unsafe-inline'" not in csp, path
+            assert "style-src 'self';" in csp, path
+            assert "script-src 'self';" in csp, path
+            assert " style=" not in response.text, path
+            assert "<script>" not in response.text, path
+        analytics_html = client.get(f"/guilds/{GOOD_GUILD}/analytics").text
+        assert "data-bar-width=" in analytics_html
+        assert "data-bar-height=" in analytics_html
+        assert "data-bar-left=" in analytics_html
+        assert "data-chart-min-width=" in analytics_html
 
 
 def test_short_dev_token_is_disabled(seeded):
@@ -2089,13 +2151,13 @@ def test_analytics_chart_scrolls_with_its_axis_on_narrow_screens(seeded):
         assert '<div class="chart-scroll">' in page.text
         # 柱と軸が同じ .chart-inner の中にある（軸だけ画面に残らない）。
         inner = re.search(
-            r'<div class="chart-inner" style="min-width: (\d+)px">(.*?)<div class="chart-axis"[^>]*>', page.text, re.S
+            r'<div class="chart-inner" data-chart-min-width="(\d+)">(.*?)<div class="chart-axis"[^>]*>', page.text, re.S
         )
         assert inner is not None
         assert int(inner.group(1)) == 90 * 6
         assert 'class="chart"' in inner.group(2)
         # ラベルは柱の中心の下に置く（7 日ごと。左端 0% や均等割りにしない）。
-        labels = re.findall(r'<span style="left: ([0-9.]+)%">', page.text)
+        labels = re.findall(r'<span data-bar-left="([0-9.]+)">', page.text)
         assert len(labels) == len([i for i in range(90) if i % 7 == 0 or i == 89])
         assert labels[0] == f"{(0.5 / 90 * 100):.3f}".rstrip("0").rstrip(".")
         assert labels[-1] == f"{(89.5 / 90 * 100):.3f}".rstrip("0").rstrip(".")

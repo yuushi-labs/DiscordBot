@@ -37,17 +37,17 @@
   <ul class="bar-list">
     <li>
       <span class="bar-label">誤検知解除率</span>
-      <span class="bar-track"><span class="bar-fill alt" style="width: {{ released_ratio | round(1) }}%"></span></span>
+      <span class="bar-track"><span class="bar-fill alt" data-bar-width="{{ released_ratio | round(1) }}"></span></span>
       <span class="bar-value">{{ released_ratio | round(0) | int }}%</span>
     </li>
     <li>
       <span class="bar-label">コマンド成功率</span>
-      <span class="bar-track"><span class="bar-fill" style="width: {{ command_ratio | round(1) }}%"></span></span>
+      <span class="bar-track"><span class="bar-fill" data-bar-width="{{ command_ratio | round(1) }}"></span></span>
       <span class="bar-value">{{ command_ratio | round(0) | int }}%</span>
     </li>
     <li>
       <span class="bar-label">チケット終了率</span>
-      <span class="bar-track"><span class="bar-fill" style="width: {{ ticket_ratio | round(1) }}%"></span></span>
+      <span class="bar-track"><span class="bar-fill" data-bar-width="{{ ticket_ratio | round(1) }}"></span></span>
       <span class="bar-value">{{ ticket_ratio | round(0) | int }}%</span>
     </li>
   </ul>
@@ -58,12 +58,12 @@
   <h2>日別の検知件数</h2>
   {# 狭い画面では柱と日付軸を同じ幅の箱に入れて一緒に横スクロールさせる（軸だけ動かないと対応が分からなくなる）。 #}
   <div class="chart-scroll">
-    <div class="chart-inner" style="min-width: {{ data.detections | length * 6 }}px">
+    <div class="chart-inner" data-chart-min-width="{{ data.detections | length * 6 }}">
       <div class="chart" role="img" aria-label="日別の検知件数グラフ">
         {% for item in data.detections %}
         <div class="chart-col" title="{{ item.day }}: 検知 {{ item.total }} 件 / 解除 {{ item.released }} 件">
-          <div class="bar" style="height: {{ (item.total / peak * 100) | round(1) }}%">
-            {% if item.total and item.released %}<div class="bar-released" style="height: {{ (item.released / item.total * 100) | round(1) }}%"></div>{% endif %}
+          <div class="bar" data-bar-height="{{ (item.total / peak * 100) | round(1) }}">
+            {% if item.total and item.released %}<div class="bar-released" data-bar-height="{{ (item.released / item.total * 100) | round(1) }}"></div>{% endif %}
           </div>
         </div>
         {% endfor %}
@@ -73,7 +73,7 @@
         {% for item in data.detections %}
           {# 7 日ごとのラベルを、対応する柱の中心（(i + 0.5) / 本数）の下に置く。 #}
           {% if loop.index0 % 7 == 0 or loop.last %}
-          <span style="left: {{ ((loop.index0 + 0.5) * 100 / column_count) | round(3) }}%">{{ item.day[5:] }}</span>
+          <span data-bar-left="{{ ((loop.index0 + 0.5) * 100 / column_count) | round(3) }}">{{ item.day[5:] }}</span>
           {% endif %}
         {% endfor %}
       </div>
@@ -90,7 +90,7 @@
       {% for item in data.punishments %}
       <li>
         <span class="bar-label">{{ item.action }}</span>
-        <span class="bar-track"><span class="bar-fill" style="width: {{ (item.total / punishment_total * 100) | round(1) }}%"></span></span>
+        <span class="bar-track"><span class="bar-fill" data-bar-width="{{ (item.total / punishment_total * 100) | round(1) }}"></span></span>
         <span class="bar-value">{{ item.total }}</span>
       </li>
       {% endfor %}
@@ -108,7 +108,7 @@
       {% for item in data.rules %}
       <li>
         <span class="bar-label">{{ item.rule }}</span>
-        <span class="bar-track"><span class="bar-fill alt" style="width: {{ (item.total / rule_peak * 100) | round(1) }}%"></span></span>
+        <span class="bar-track"><span class="bar-fill alt" data-bar-width="{{ (item.total / rule_peak * 100) | round(1) }}"></span></span>
         <span class="bar-value">{{ item.total }}</span>
       </li>
       {% endfor %}

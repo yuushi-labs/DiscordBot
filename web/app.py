@@ -182,7 +182,7 @@ def asset_version(static_dir: Path | None = None) -> str:
     """
     directory = static_dir or (BASE_DIR / "static")
     digest = hashlib.sha256()
-    for name in ("style.css", "app.js"):
+    for name in ("style.css", "app.js", "theme-init.js"):
         try:
             digest.update((directory / name).read_bytes())
         except OSError:
@@ -1141,7 +1141,7 @@ def create_app(
         response.headers.setdefault(
             "Content-Security-Policy",
             "default-src 'self'; img-src 'self' https://cdn.discordapp.com data:; "
-            "style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline'; "
+            "style-src 'self'; script-src 'self'; "
             "frame-ancestors 'none'; base-uri 'none'; form-action 'self'",
         )
         if request.url.path.startswith(("/login", "/auth")):
