@@ -641,6 +641,8 @@ def test_api_accepts_category_caps(seeded):  # noqa: F811
 
 def test_enable_is_refused_when_the_bot_is_offline(seeded):  # noqa: F811
     """Bot が動いていないと処置を実行できるか確かめられないので、有効化の保存はしない（fail-closed）。"""
+    # 他のテストが残したスナップショットに依存しない（並列実行の順序で落ちないように）。
+    bot_bridge.set_snapshot({"ready": False, "guilds": [], "latency_ms": None})
     with TestClient(_app(seeded)) as client:
         me = login(client)
         response = client.post(
