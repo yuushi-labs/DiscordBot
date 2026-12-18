@@ -35,7 +35,7 @@ Raspberry Pi 4B 上で常時稼働でき、次の 5 つが動く状態にする�
 | `services/backup.py` | チャンネル・ロール・権限のスナップショット保存 | 9.2 |
 | `cogs/ui.py` | Embed ビルダー（色・切り詰め）、権限ヘルパー（`moderator_only` / `ensure_moderator`） | 第 5 章 |
 | `cogs/owner.py` | オーナー専用コマンド | 第 7 章 |
-| `cogs/setup.py` | `/setup` ウィザードとダッシュボード（永続 View） | 9.5 |
+| `cogs/setup/` | `/setup` ウィザードとダッシュボード（永続 View） | 9.5 |
 | `cogs/help.py`（推奨） | `/help`（ハイブリッド）。既定 `help` はハイブリッドでないため `help_command=None` にし、一覧を Embed で返す | 第 4・5 章 |
 | `cogs/admin.py` | モデレーションコマンド、確認 Button、履歴、監査ログ、バックアップ | 9.2 |
 | `cogs/antiraid.py` | アンチスパムのイベント処理、検知ログ＋解除 Button、`/panic`、JoinGate、Anti-Nuke | 9.3 |
@@ -61,7 +61,7 @@ Raspberry Pi 4B 上で常時稼働でき、次の 5 つが動く状態にする�
 ### フェーズ B: オーナー Cog と `/setup`
 
 1. `cogs/owner.py`（`/cog list|load|unload|reload`、`/sync`）
-2. `services/setup_sessions.py`、`cogs/setup.py`、`cogs/help.py`（任意）
+2. `services/setup_sessions.py`、`cogs/setup/`、`cogs/help.py`（任意）
 3. Step 1（プリセット・ドライラン）→ Step 2（`ChannelSelect`・`#mod-log` 自動作成）→ Step 3（`RoleSelect` × 2）→ Step 4（隔離ロール・スキップ）→ 完了ダッシュボード
 4. 2 回目以降の `/setup` はダッシュボードを直接表示
 
