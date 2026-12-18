@@ -131,7 +131,6 @@ class SlowmodeMixin(AntiRaidBase):
             self._channel_recent.pop(key, None)
         # 後回し中の加算（`_deferred_cross`）は判定中のハンドラが持つので、時刻で消さない。
         for mapping in (self._cross_alert, self._cross_heat):
-            for key, value in list(mapping.items()):
-                stamp = value[0] if isinstance(value, tuple) else value
+            for key, stamp in list(mapping.items()):
                 if now - stamp > _CHANNEL_HISTORY_IDLE_SECONDS:
                     mapping.pop(key, None)

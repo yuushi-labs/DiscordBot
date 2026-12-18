@@ -128,6 +128,8 @@ class WebhookGuardMixin(BotGuardMixin):
         if not signals:
             return
         # 招待一覧の取得中に設定が変わっていたら、最新の設定で判断し直す（古い判定で削除しない）。
+        # 招待コードは 5 分キャッシュ（`_own_invite_codes`）を使い回し、ここでは取り直さない
+        # （削除してよいかの判断に使うのは設定の有効/除外/許可リストなので、最新設定の再確認で足りる）。
         settings = await get_settings(self.bot.db, guild.id)
         if not settings.bot_webhook_guard_enabled or self._guard_channel_exempt(message, settings):
             return
