@@ -204,11 +204,14 @@ tail -n 20 /var/log/discordbot/auto-update.log
 sudo systemctl stop discordbot
 sudo -u discordbot git -C /opt/discordbot log --oneline -5          # 戻したいコミット（SHA）を確認
 sudo -u discordbot git -C /opt/discordbot reset --hard <戻したいSHA>
-sudo -u discordbot /opt/discordbot/.venv/bin/pip install -r /opt/discordbot/requirements.txt -c /opt/discordbot/constraints.txt
+# constraints.txt が無い（制約導入前の）コミットへ戻す場合にも対応する
+sudo -u discordbot bash -c 'cd /opt/discordbot && if [ -f constraints.txt ]; then .venv/bin/pip install -r requirements.txt -c constraints.txt; else .venv/bin/pip install -r requirements.txt; fi'
 sudo systemctl reset-failed discordbot
 sudo systemctl start discordbot
 sudo -u discordbot /opt/discordbot/deploy/healthcheck.sh
 ```
+
+- `constraints.txt` を導入したコミットを、制約をまだ知らない旧版の `/update` や `deploy/auto-update.sh` で初めて取り込むと、依存の宣言ファイルが変わらないため旧処理は `pip install` を実行しません。Raspberry Pi では一度だけ `sudo -u discordbot /opt/discordbot/.venv/bin/pip install -r /opt/discordbot/requirements.txt -c /opt/discordbot/constraints.txt` を手動で実行して固定バージョンを入れてから Bot を起動してください（以降は新しい更新処理が自動で `-c constraints.txt` を付けます）。
 
 ---
 
