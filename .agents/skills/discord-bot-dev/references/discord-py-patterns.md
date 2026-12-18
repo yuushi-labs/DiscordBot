@@ -596,7 +596,7 @@ class Setup(commands.Cog):
 - `discord.ui.ChannelSelect` / `RoleSelect` も `custom_id` を付ければ永続化できる。`channel_types=[discord.ChannelType.text]`、`min_values` / `max_values` を明示する。
 - メッセージを 1 枚だけ編集して進める（`interaction.response.edit_message`）。ステップごとに新しいメッセージを増やさない。
 
-## 8. 破壊的操作の確認（`cogs/admin.py`）
+## 8. 破壊的操作の確認（`cogs/admin/`）
 
 ```python
 class BanConfirmView(discord.ui.View):

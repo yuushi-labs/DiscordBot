@@ -200,3 +200,22 @@ def test_antiraid_package_keeps_service_module_reexports():
     assert antiraid.lockdown is lockdown
     assert antiraid.raid is raid
     assert antiraid.slowmode is slowmode
+
+
+def test_admin_package_keeps_service_module_reexports():
+    """`cogs/admin/` の分割後も、パッケージ属性が同じ名前の Cog サブモジュールで上書きされない。
+
+    分割前の `cogs/admin.py` から参照できたサービスモジュール（`cogs.admin.moderation` など）を
+    そのまま使えることを固定する（同名のサブモジュールを置くと import 時に差し替わる）。
+    """
+    import cogs.admin as admin
+    from services import ai_moderation, guild_settings, moderation, tuning, view_state, warn_escalation
+    from services import logging as audit_service
+
+    assert admin.moderation is moderation
+    assert admin.ai_moderation is ai_moderation
+    assert admin.guild_settings is guild_settings
+    assert admin.tuning is tuning
+    assert admin.view_state is view_state
+    assert admin.warn_escalation is warn_escalation
+    assert admin.audit_service is audit_service
