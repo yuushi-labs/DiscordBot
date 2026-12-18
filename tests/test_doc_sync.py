@@ -102,3 +102,37 @@ def test_services_readme_table_list_matches_database_definitions():
         "services/README.md のテーブル一覧が services/database.py と一致しません: "
         f"不足={sorted(tables - documented)} / 余分={sorted(documented - tables)}"
     )
+
+
+def test_security_operations_and_rehearsal_log_are_present_and_linked():
+    """第 11 章の棚卸しで追加したセキュリティ運用基準と実機リハーサル記録の入口が消えていないか。"""
+    security = ROOT / "docs" / "SECURITY_OPERATIONS.md"
+    rehearsal = ROOT / "deploy" / "REHEARSAL_LOG.md"
+    assert security.exists(), "docs/SECURITY_OPERATIONS.md がありません"
+    assert rehearsal.exists(), "deploy/REHEARSAL_LOG.md がありません"
+
+    readme = (ROOT / "README.md").read_text(encoding="utf-8")
+    spec = (ROOT / "SPEC.md").read_text(encoding="utf-8")
+    deploy_readme = (ROOT / "deploy" / "README.md").read_text(encoding="utf-8")
+    for text, name in ((readme, "README.md"), (spec, "SPEC.md")):
+        assert "docs/SECURITY_OPERATIONS.md" in text, f"{name} から docs/SECURITY_OPERATIONS.md への参照がありません"
+        assert "deploy/REHEARSAL_LOG.md" in text, f"{name} から deploy/REHEARSAL_LOG.md への参照がありません"
+    assert "REHEARSAL_LOG.md" in deploy_readme
+    assert "docs/SECURITY_OPERATIONS.md" in deploy_readme
+
+    security_text = security.read_text(encoding="utf-8")
+    for secret_name in ("DISCORD_TOKEN", "DISCORD_CLIENT_SECRET", "SESSION_SECRET", "JEV_API_KEY"):
+        assert secret_name in security_text, f"SECURITY_OPERATIONS.md に {secret_name} の記載がありません"
+    for heading in (
+        "## 2. 脅威モデル",
+        "## 3. 秘密情報の一覧と管理",
+        "### 3.3 ローテーション手順",
+        "## 4. インシデント対応",
+    ):
+        assert heading in security_text, f"SECURITY_OPERATIONS.md に {heading!r} がありません"
+
+    rehearsal_text = rehearsal.read_text(encoding="utf-8")
+    # 自動テストの成功を実機の実績として書かないルールと、未実施であることの明記が消えないようにする。
+    assert "自動テスト" in rehearsal_text
+    assert "未実施" in rehearsal_text
+    assert "復旧所要時間" in rehearsal_text
