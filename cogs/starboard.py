@@ -564,14 +564,16 @@ class Starboard(commands.Cog):
             history_state, existing = await self._find_existing_post(
                 destination, message, attempt_at=previous.attempt_at
             )
-            if history_state == HISTORY_FOUND and existing is not None and isinstance(destination, discord.TextChannel):
+            if history_state == HISTORY_FOUND and existing is not None:
+                raw_board_id = getattr(destination, "id", None)
+                board_channel_id = int(raw_board_id) if raw_board_id is not None else int(previous.pending_channel_id or 0)
                 await starboard_service.complete_post(
                     self.bot.db,
                     guild.id,
                     message.id,
                     token=token,
                     board_message_id=existing.id,
-                    board_channel_id=destination.id,
+                    board_channel_id=board_channel_id,
                     star_count=star_count,
                 )
                 logger.info(

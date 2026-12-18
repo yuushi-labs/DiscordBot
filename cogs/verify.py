@@ -637,12 +637,14 @@ class Verify(commands.Cog):
         `actor` を渡すと、その人がチャンネルを見られるかを確認する。コマンドは実行した
         メンバーを、Web は `web_actor()` で取り直した実行者を渡す（Bot 側でも再確認する）。
         """
-        if isinstance(actor, discord.Member) and (problem := channel_access_problem(channel, actor)):
+        if actor is not None and not isinstance(actor, discord.Member):
+            return "この操作はサーバーのメンバーだけが実行できます。"
+        if actor is not None and (problem := channel_access_problem(channel, actor)):
             return problem
         async with self._lifecycle_lock(guild.id):
             settings = await verify_service.get_settings(self.bot.db, guild.id)
             if (
-                isinstance(actor, discord.Member)
+                actor is not None
                 and settings.posted
                 and settings.posted_channel_id is not None
                 and settings.posted_channel_id != channel.id
@@ -732,7 +734,9 @@ class Verify(commands.Cog):
             if settings.posted and settings.posted_channel_id is not None:
                 channel = guild.get_channel(settings.posted_channel_id)
                 if isinstance(channel, discord.TextChannel):
-                    if isinstance(actor, discord.Member) and (access := channel_access_problem(channel, actor)):
+                    if actor is not None and not isinstance(actor, discord.Member):
+                        return False, "この操作はサーバーのメンバーだけが実行できます。"
+                    if actor is not None and (access := channel_access_problem(channel, actor)):
                         return False, access
                     try:
                         message = await channel.fetch_message(int(settings.message_id))  # type: ignore[arg-type]

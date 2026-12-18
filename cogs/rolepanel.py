@@ -346,11 +346,6 @@ class RolePanelView(discord.ui.View):
         if not selected:
             await interaction.response.send_message(embed=error_embed("ロールを特定できません"), ephemeral=True)
             return
-        if interaction.message is None:
-            await interaction.response.send_message(
-                embed=error_embed("操作できません", "パネルのメッセージを特定できませんでした。"), ephemeral=True
-            )
-            return
         panel = await rolepanel_service.get_panel(bot_db(interaction), interaction.message.id)
         if panel is None:
             await interaction.response.send_message(
@@ -485,11 +480,6 @@ class RolePanelView(discord.ui.View):
             return
         if interaction.message is None:
             await interaction.response.send_message(embed=error_embed("操作できません"), ephemeral=True)
-            return
-        if interaction.message is None:
-            await interaction.response.send_message(
-                embed=error_embed("操作できません", "パネルのメッセージを特定できませんでした。"), ephemeral=True
-            )
             return
         panel = await rolepanel_service.get_panel(bot_db(interaction), interaction.message.id)
         if panel is None:
