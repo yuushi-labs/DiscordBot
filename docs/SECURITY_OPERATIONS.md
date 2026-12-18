@@ -174,13 +174,15 @@ con = sqlite3.connect("/opt/discordbot/data/discordbot.db")
 with con:
     before = con.execute("SELECT COUNT(*) FROM web_sessions WHERE dev = 1").fetchone()[0]
     cur = con.execute("DELETE FROM web_sessions WHERE dev = 1")
+if cur.rowcount != before:
+    raise SystemExit(f"deleted {cur.rowcount} of {before} dev sessions; aborting")
 print(f"deleted dev sessions: {cur.rowcount} (before={before})")
 con.close()
 PY
 sudo systemctl start discordbot
 ```
 
-`DB_PATH` を変えている場合はそのパスに読み替える。`set -e` により削除に失敗したときは起動しない。出力の `deleted dev sessions:` が削除前の件数と一致することを確認する。全員をログアウトさせてよい場合は、下の (6) で `web_sessions` をすべて消す（通常の Web 利用者も再ログインになる）。
+`DB_PATH` を変えている場合はそのパスに読み替える。`set -e` により削除に失敗したとき・削除件数が削除前の件数と一致しないときは `raise SystemExit` で終了コードが非 0 になり、サービスを起動しない。全員をログアウトさせてよい場合は、下の (6) で `web_sessions` をすべて消す（通常の Web 利用者も再ログインになる）。
 - 使う場合は 16 文字以上の値を設定し、ローカル（ループバック待ち受け・公開 URL なし）に限る。公開 URL 配下・非ループバックで有効にする `DASHBOARD_DEV_TOKEN_ALLOW_REMOTE` は緊急時以外は設定しない。
 - 有効なまま残っていないか `.env` を定例確認する。
 
@@ -198,13 +200,15 @@ con = sqlite3.connect("/opt/discordbot/data/discordbot.db")
 with con:
     before = con.execute("SELECT COUNT(*) FROM web_sessions").fetchone()[0]
     cur = con.execute("DELETE FROM web_sessions")
+if cur.rowcount != before:
+    raise SystemExit(f"deleted {cur.rowcount} of {before}; aborting")
 print(f"deleted web_sessions: {cur.rowcount} (before={before})")
 con.close()
 PY
 sudo systemctl start discordbot
 ```
 
-- `set -e` により削除に失敗したときはサービスを起動しない（停止したまま原因を確認する）。出力の `deleted web_sessions:` が削除前の件数と一致する（全削除できた）ことを確認してから起動する。`DB_PATH` を変えている場合はそのパスに読み替える。
+- `set -e` により削除に失敗したとき・削除件数が削除前の件数と一致しないときは `raise SystemExit` で終了コードが非 0 になり、サービスを起動しない（停止したまま原因を確認する）。`DB_PATH` を変えている場合はそのパスに読み替える。
 - これは有効な `web_sessions` を消すだけで、設定・履歴・監査ログ・バックアップは消えない。
 - `SESSION_SECRET` をローテーションした場合も同じ効果になる（既存セッションは復号できない）。
 
