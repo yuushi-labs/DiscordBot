@@ -55,7 +55,6 @@ class WelcomeMessagesModal(discord.ui.Modal, title="ウェルカムメッセー�
     async def on_submit(self, interaction: discord.Interaction) -> None:
         if not await ensure_setup_operator(interaction):
             return
-        assert interaction.guild is not None
         if interaction.guild is None:
             return
         join_message = str(self.join_message.value)
@@ -139,7 +138,6 @@ class WelcomeSetupView(discord.ui.View):
     async def toggle(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
         if not await ensure_setup_operator(interaction):
             return
-        assert interaction.guild is not None
         if interaction.guild is None:
             return
         current = await welcome_service.get_settings(self.bot.db, interaction.guild.id)
@@ -215,7 +213,6 @@ class WelcomeSetupView(discord.ui.View):
     async def _on_channel(self, interaction: discord.Interaction) -> None:
         if not await ensure_setup_operator(interaction):
             return
-        assert interaction.guild is not None
         if interaction.guild is None:
             return
         target = interaction.guild.get_channel(self.channel_select.values[0].id)

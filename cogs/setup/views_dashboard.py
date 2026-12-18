@@ -255,7 +255,6 @@ class ChecklistView(discord.ui.View):
         ことを本文で案内する（ephemeral のままなので、診断結果は公開チャンネルに出ない）。
         案内自体を送れなかった場合も例外にしない（interaction の失敗を重ねない）。
         """
-        assert interaction.guild is not None
         try:
             await interaction.edit_original_response(
                 embed=error_embed(
@@ -265,7 +264,7 @@ class ChecklistView(discord.ui.View):
                 view=ChecklistView(self.bot),
             )
         except Exception:
-            logger.exception("ダッシュボードのエラー表示を更新できませんでした guild=%s", interaction.guild.id)
+            logger.exception("ダッシュボードのエラー表示を更新できませんでした guild=%s", getattr(interaction.guild, "id", None))
 
 
 # --------------------------------------------------------------------------- #
