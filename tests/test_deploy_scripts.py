@@ -274,6 +274,32 @@ def test_auto_update_applies_update_with_backup_dependencies_and_healthcheck(dep
     assert "更新完了" in result.stdout
 
 
+def test_auto_update_passes_constraints_when_updating_dependencies(deploy_env: DeployEnv):
+    new_sha = deploy_env.commit_upstream(
+        {
+            "main.py": "print('v2c')\n",
+            "requirements.txt": "discord.py>=2.4\n",
+            "constraints.txt": "discord.py==2.7.1\n",
+        }
+    )
+    result = deploy_env.run(MOCK_GOOD_SHA=new_sha)
+    assert result.returncode == 0, result.stderr
+    calls = deploy_env.mock_calls()
+    pip_call = next(call for call in calls if "pip install" in call)
+    assert "requirements.txt" in pip_call
+    assert "-c" in pip_call and "constraints.txt" in pip_call
+
+
+def test_auto_update_runs_pip_when_only_constraints_changed(deploy_env: DeployEnv):
+    new_sha = deploy_env.commit_upstream({"constraints.txt": "discord.py==2.7.1\n"})
+    result = deploy_env.run(MOCK_GOOD_SHA=new_sha)
+    assert result.returncode == 0, result.stderr
+    calls = deploy_env.mock_calls()
+    pip_call = next(call for call in calls if "pip install" in call)
+    assert "-c" in pip_call and "constraints.txt" in pip_call
+    assert "systemctl restart discordbot" in calls
+
+
 def test_auto_update_skips_pip_when_requirements_unchanged(deploy_env: DeployEnv):
     new_sha = deploy_env.commit_upstream({"main.py": "print('v3')\n"})
     result = deploy_env.run(MOCK_GOOD_SHA=new_sha)

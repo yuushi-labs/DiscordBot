@@ -2,7 +2,8 @@
 
 - `git pull --ff-only` だけを使う（マージコミットや巻き戻しはしない）。
 - 実行結果は「すでに最新 / 更新された / 失敗」の 3 つに分類し、失敗理由は日本語で案内する。
-- `requirements*.txt` が変わっていたら依存も入れ直す（足りないまま再起動して落ちるのを防ぐ）。
+- `requirements*.txt` / `constraints.txt` が変わっていたら依存も入れ直す（足りないまま再起動して落ちるのを防ぐ）。
+  `constraints.txt` があれば `pip install` に `-c constraints.txt` を付けてバージョンを固定する。
 - `.env.example` に増えた項目だけを `.env` へ追記する（既存の値は変更・削除しない）。
 """
 
@@ -37,6 +38,8 @@ _ENV_EXPORT_RE = re.compile(r"^export\s+")
 _UPDATE_LOCK = asyncio.Lock()
 
 REQUIREMENTS_FILES = ("requirements.txt", "requirements-dev.txt")
+# バージョン固定の constraints ファイル（任意。あれば pip install に `-c` で渡す）。
+CONSTRAINTS_FILE = "constraints.txt"
 
 # `git` の出力をロケールに依存させない（日本語環境でも「already up to date」を判定できる）。
 _GIT_ENV = {"LC_ALL": "C", "LANG": "C"}
@@ -67,7 +70,7 @@ class PullResult:
 
     @property
     def requirements_changed(self) -> bool:
-        return any(Path(name).name in REQUIREMENTS_FILES for name in self.changed_files)
+        return any(Path(name).name in (*REQUIREMENTS_FILES, CONSTRAINTS_FILE) for name in self.changed_files)
 
     @property
     def commit_range(self) -> str:
@@ -230,7 +233,10 @@ async def install_requirements(
     files: tuple[str, ...] = REQUIREMENTS_FILES,
     timeout: float = PIP_TIMEOUT_SECONDS,
 ) -> InstallResult:
-    """`site-packages` へ依存を入れ直す（`requirements*.txt` があるものだけ）。"""
+    """`site-packages` へ依存を入れ直す（`requirements*.txt` があるものだけ）。
+
+    `constraints.txt` があれば `-c constraints.txt` を付けてバージョンを固定する。
+    """
     async with _UPDATE_LOCK:
         return await _install_requirements(repo, files=files, timeout=timeout)
 
@@ -248,6 +254,8 @@ async def _install_requirements(
     arguments = [sys.executable, "-m", "pip", "install", "--disable-pip-version-check"]
     for name in targets:
         arguments += ["-r", name]
+    if (directory / CONSTRAINTS_FILE).exists():
+        arguments += ["-c", CONSTRAINTS_FILE]
     try:
         process = await asyncio.create_subprocess_exec(
             *arguments,

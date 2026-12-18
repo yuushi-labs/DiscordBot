@@ -58,12 +58,12 @@ Copyright (c) 2026 yuushi-labs. All rights reserved.
 
 ```bash
 python -m venv .venv && source .venv/bin/activate
-pip install -r requirements.txt
+pip install -r requirements.txt -c constraints.txt
 cp .env.example .env   # DISCORD_TOKEN、必要なら DEV_GUILD_ID と OAuth2 の 4 項目を設定
 python main.py         # Bot と Web ダッシュボード（http://127.0.0.1:8080）が同時に起動
 ```
 
-- 開発用のテスト: `pip install -r requirements-dev.txt && python -m pytest -q`
+- 開発用のテスト: `pip install -r requirements.txt -r requirements-dev.txt -c constraints.txt && python -m pytest -q`
 - `.env.example` に新しい項目が増えたときは、`python main.py` での起動時と `/update` のあとに**不足しているキーだけ**を `.env` へ自動追記します（既存の値は変更しません。追加されたのはキー名だけログ・Embed に表示）。Web ダッシュボードだけを単体起動する場合はこの処理は行わず、プロセスの環境変数を使います。
 - Lint / 整形: `python -m ruff check . && python -m ruff format --check .`
 - Web ダッシュボードだけを起動: `uvicorn web.app:create_app --factory --host 127.0.0.1 --port 8080`
@@ -136,7 +136,7 @@ GitHub Actions（[`.github/workflows/ci.yml`](.github/workflows/ci.yml)）で、
 ローカルでは同じコマンドで確かめられます。
 
 ```bash
-pip install -r requirements.txt -r requirements-dev.txt
+pip install -r requirements.txt -r requirements-dev.txt -c constraints.txt
 ruff check . && ruff format --check .
 python -m mypy                       # 型チェック（services/ と web/）
 python -m pytest -q -n auto          # 並列でテスト
@@ -144,6 +144,7 @@ python -m pytest -q --cov            # カバレッジ（term-missing）
 pip-audit                            # 入れた環境の依存を監査
 ```
 
+- **依存バージョンの固定**: 直接依存は [`requirements.txt`](requirements.txt) / [`requirements-dev.txt`](requirements-dev.txt) に範囲付きで書き、推移的依存まで含めた解決済みのバージョンを [`constraints.txt`](constraints.txt) に固定します。`pip install` には必ず `-c constraints.txt` を付け、CI と Raspberry Pi 本番（`/update`・`deploy/auto-update.sh`）も同じ制約を使います。`constraints.txt` は `uv pip compile --universal` で生成し、更新時は requirements*.txt と一緒にコミットします（手で書き換えない）。
 - **型チェックは段階導入**です。対象は `pyproject.toml` の `[tool.mypy] files` で決めており、
   現在は `services/` と `web/`（どちらも除外なしで型エラー 0 件）です。段階導入の最後として、
   次は `cogs/` へ広げます。新しいファイルは自動で検査対象になります。
