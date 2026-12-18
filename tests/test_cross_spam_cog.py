@@ -9,7 +9,7 @@
 from __future__ import annotations
 
 import contextlib
-import sys
+import importlib
 import types
 from datetime import UTC, datetime, timedelta
 from unittest.mock import AsyncMock, MagicMock
@@ -113,9 +113,9 @@ def _cog(bot):
     return cog
 
 
-def _cog_module(cog):
-    """Cog が実際に使っているモジュール（テストからの import と別物になることがある）。"""
-    return sys.modules[type(cog).__module__]
+def _antispam_module():
+    """アンチスパム処理が `_monotonic` を参照するモジュール（`cogs/antiraid/spam.py`）。"""
+    return importlib.import_module("cogs.antiraid.spam")
 
 
 async def _enable(db, *, dry_run: bool = False):
@@ -538,7 +538,7 @@ async def test_queued_members_respect_cooldown(bot, db, monkeypatch):
     channel = _channel()
     settings = await guild_settings.get_settings(db, GUILD)
     # クールダウンは「処理した時刻」で測るので、時計を固定して検証する。
-    monkeypatch.setattr(_cog_module(cog), "_monotonic", lambda: 101.0)
+    monkeypatch.setattr(_antispam_module(), "_monotonic", lambda: 101.0)
     cog._cross_heat[(GUILD, 9830)] = 100.9  # 直前に加算済み（クールダウン中）
     history = (
         antispam.ChannelPost(author_id=9830, content="参加しませんか a8F3kL9z", timestamp=100.0),
@@ -638,7 +638,7 @@ async def test_cluster_cooldown_uses_processing_time(bot, db, monkeypatch):
     cog = _cog(bot)
     channel = _channel()
     settings = await guild_settings.get_settings(db, GUILD)
-    monkeypatch.setattr(_cog_module(cog), "_monotonic", lambda: 170.0)
+    monkeypatch.setattr(_antispam_module(), "_monotonic", lambda: 170.0)
     history = (
         antispam.ChannelPost(author_id=9700, content="参加しませんか a8F3kL9z", timestamp=99.0),
         antispam.ChannelPost(author_id=9701, content="参加しませんか x7K2pQ9", timestamp=99.4),
