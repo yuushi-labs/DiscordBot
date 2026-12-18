@@ -12,7 +12,12 @@ TOKEN_RE = re.compile(r"[A-Za-z0-9_-]{24,}\.[A-Za-z0-9_-]{6}\.[A-Za-z0-9_-]{25,}
 
 
 def _cog_trees() -> dict[str, ast.Module]:
-    return {path.name: ast.parse(path.read_text(encoding="utf-8")) for path in sorted((ROOT / "cogs").glob("*.py"))}
+    """`cogs/` 配下の全 Python ファイル（分割したパッケージのサブモジュールを含む）を読む。"""
+    return {
+        path.relative_to(ROOT).as_posix(): ast.parse(path.read_text(encoding="utf-8"))
+        for path in sorted((ROOT / "cogs").rglob("*.py"))
+        if "__pycache__" not in path.parts
+    }
 
 
 def _custom_id_keywords(tree: ast.Module) -> list[tuple[str, ast.AST, str]]:
@@ -171,4 +176,10 @@ def test_every_cog_file_is_loaded_in_main():
     source = (ROOT / "main.py").read_text(encoding="utf-8")
     loaded = set(re.findall(r'"(cogs\.[a-z_]+)"', source))
     cog_files = {f"cogs.{path.stem}" for path in (ROOT / "cogs").glob("*.py") if path.stem not in {"__init__", "ui"}}
+    # パッケージに分割した Cog（`cogs/setup/` など）も、拡張名はトップレベルのパッケージ名で登録する。
+    cog_files |= {
+        f"cogs.{path.name}"
+        for path in (ROOT / "cogs").iterdir()
+        if path.is_dir() and path.name != "__pycache__" and (path / "__init__.py").exists()
+    }
     assert cog_files <= loaded, f"main.py に未登録の Cog: {sorted(cog_files - loaded)}"

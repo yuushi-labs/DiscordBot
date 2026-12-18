@@ -637,7 +637,9 @@ async def test_dashboard_creation_uses_the_shared_audit_helper(db):
     snapshot = await backup.create_snapshot(db, guild_id=GUILD, payload={"roles": [], "channels": []})
     await backup.record_created(db, GUILD, snapshot, actor_id=7, actor_name="管理者")
     assert await audit_service.count_events(db, GUILD) == 1
-    setup_source = (ROOT / "cogs" / "setup.py").read_text(encoding="utf-8")
+    setup_source = "\n".join(
+        path.read_text(encoding="utf-8") for path in sorted((ROOT / "cogs" / "setup").glob("*.py"))
+    )
     assert "record_created(" in setup_source
     assert "from cogs.backup import" not in setup_source
 

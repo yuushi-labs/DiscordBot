@@ -19,6 +19,7 @@ import discord
 import pytest
 
 from cogs import setup as setup_cog
+from cogs.setup import views_welcome
 from cogs.ui import parse_toggle_state
 from services import levels as levels_service
 from services import logging as audit_service
@@ -455,12 +456,12 @@ async def test_setup_welcome_modal_rejects_blank_messages(bot, db):
     modal.leave_message._value = "またね"
     interaction = _interaction(guild)
     # `ensure_setup_operator` を権限ありとして通す（モーダル側の検証だけを見る）。
-    original = setup_cog.ensure_setup_operator
-    setup_cog.ensure_setup_operator = AsyncMock(return_value=True)
+    original = views_welcome.ensure_setup_operator
+    views_welcome.ensure_setup_operator = AsyncMock(return_value=True)
     try:
         await modal.on_submit(interaction)
     finally:
-        setup_cog.ensure_setup_operator = original
+        views_welcome.ensure_setup_operator = original
     assert interaction.followup.send.await_count == 1
     embed = interaction.followup.send.await_args.kwargs["embed"]
     assert "保存できません" in (embed.title or "")
@@ -476,12 +477,12 @@ async def test_setup_welcome_modal_saves_only_changed_fields(bot, db):
     modal.leave_message._value = "退室（元）"
 
     interaction = _interaction(_guild())
-    original = setup_cog.ensure_setup_operator
-    setup_cog.ensure_setup_operator = AsyncMock(return_value=True)
+    original = views_welcome.ensure_setup_operator
+    views_welcome.ensure_setup_operator = AsyncMock(return_value=True)
     try:
         await modal.on_submit(interaction)
     finally:
-        setup_cog.ensure_setup_operator = original
+        views_welcome.ensure_setup_operator = original
 
     saved = await welcome_service.get_settings(db, GUILD)
     assert saved.join_message == "入室（新しい）"
@@ -494,12 +495,12 @@ async def test_setup_welcome_modal_skips_audit_and_write_when_unchanged(bot, db)
     settings = await welcome_service.get_settings(db, GUILD)
     modal = setup_cog.WelcomeMessagesModal(bot, settings)
     interaction = _interaction(_guild())
-    original = setup_cog.ensure_setup_operator
-    setup_cog.ensure_setup_operator = AsyncMock(return_value=True)
+    original = views_welcome.ensure_setup_operator
+    views_welcome.ensure_setup_operator = AsyncMock(return_value=True)
     try:
         await modal.on_submit(interaction)
     finally:
-        setup_cog.ensure_setup_operator = original
+        views_welcome.ensure_setup_operator = original
 
     assert "変更はありません" in (interaction.followup.send.await_args.kwargs["embed"].title or "")
     assert await _audit_details(db, GUILD) == ""
@@ -630,12 +631,12 @@ async def test_welcome_setup_button_itself_blocks_resume_without_manage_roles(bo
     await welcome_service.update_settings(db, GUILD, auto_role_ids=[9001], enabled=False)
     interaction = _interaction(_guild())
     view = setup_cog.WelcomeSetupView(bot)
-    original = setup_cog.ensure_setup_operator
-    setup_cog.ensure_setup_operator = AsyncMock(return_value=True)
+    original = views_welcome.ensure_setup_operator
+    views_welcome.ensure_setup_operator = AsyncMock(return_value=True)
     try:
         await view.toggle.callback(interaction)
     finally:
-        setup_cog.ensure_setup_operator = original
+        views_welcome.ensure_setup_operator = original
     assert interaction.response.send_message.await_count == 1
     embed = interaction.response.send_message.await_args.kwargs["embed"]
     assert "ロールの管理" in (embed.description or "")

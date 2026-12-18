@@ -1,0 +1,83 @@
+"""`/setup` 拡張の Cog 本体（`/setup` コマンドと永続 View の登録・解除）。"""
+
+from __future__ import annotations
+
+import logging
+from typing import TYPE_CHECKING, Any
+
+import discord
+from discord.ext import commands
+
+from services import setup_sessions, tuning
+from services.guild_settings import get_settings, has_settings
+
+from .constants import _AI_KEYS, _BASE_KEYS
+from .embeds import step1_embed
+from .views_ai import Step5View
+from .views_dashboard import ChecklistView, DashboardView, _dashboard_message
+from .views_welcome import WelcomeSetupView
+from .views_wizard import Step1View, Step2View, Step3View, Step4View
+
+if TYPE_CHECKING:
+    from main import DiscordBot
+
+logger = logging.getLogger(__name__)
+
+
+# --------------------------------------------------------------------------- #
+# Cog
+# --------------------------------------------------------------------------- #
+class Setup(commands.Cog):
+    def __init__(self, bot: DiscordBot) -> None:
+        self.bot = bot
+        self._views: list[discord.ui.View] = []
+
+    async def cog_load(self) -> None:
+        self._views = [
+            Step1View(self.bot),
+            Step2View(self.bot),
+            Step3View(self.bot),
+            Step4View(self.bot),
+            Step5View(self.bot),
+            DashboardView(self.bot),
+            ChecklistView(self.bot),
+            WelcomeSetupView(self.bot),
+        ]
+        for view in self._views:
+            self.bot.add_view(view)
+
+    async def cog_unload(self) -> None:
+        # DB の接続状態にかかわらず、既存ボタンから操作できないよう View を止める。
+        for view in self._views:
+            view.stop()
+        self._views.clear()
+        if not self.bot.db.connected:
+            return
+        try:
+            await setup_sessions.cleanup_old(self.bot.db)
+        except Exception:  # noqa: BLE001 - 終了処理を止めない
+            logger.exception("古いセットアップセッションの掃除に失敗しました")
+
+    @commands.hybrid_command(name="setup", description="日本語ウィザードで Bot を初期設定します。")
+    @commands.guild_only()
+    @commands.has_guild_permissions(manage_guild=True)
+    async def setup_command(self, ctx: commands.Context) -> None:
+        await ctx.defer()
+        configured = await has_settings(self.bot.db, ctx.guild.id)
+        if configured:
+            embed, view = await _dashboard_message(self.bot, ctx.guild)
+            await ctx.send(embed=embed, view=view)
+            return
+
+        draft: dict[str, Any] = {"dry_run": tuning.DEFAULT_DRY_RUN, "preset": None}
+        # 新規ウィザードでも、古い基準（以前のセッションの `_settings_base` / `_ai_base`）を
+        # 引き継がず、開始時点の値を基準にする（触っていない項目を「変更」と読み違えない）。
+        settings = await get_settings(self.bot.db, ctx.guild.id)
+        draft["_settings_base"] = {key: getattr(settings, key) for key in _BASE_KEYS}
+        draft["_ai_base"] = {key: getattr(settings, key) for key in _AI_KEYS}
+        # 先に View なしで送信し、セッションを保存してから操作を有効にする。
+        message = await ctx.send(embed=step1_embed(draft))
+        await setup_sessions.create(
+            self.bot.db, message_id=message.id, guild_id=ctx.guild.id, step="preset", draft=draft
+        )
+        await message.edit(view=Step1View(self.bot, preset=None))

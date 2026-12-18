@@ -1,4 +1,4 @@
-"""`cogs/setup.py` のウィザード・ダッシュボードの権限ガードと行き来。
+"""`cogs/setup/` のウィザード・ダッシュボードの権限ガードと行き来。
 
 `/setup` のパネルは永続 View で、サーバーを見られる人なら誰でもボタンを押せる。
 そのため各ハンドラは冒頭で `ensure_setup_operator()`（サーバー管理権限）を確認する。
@@ -20,6 +20,7 @@ import discord
 import pytest
 
 from cogs import setup as setup_cog_module
+from cogs.setup import views_dashboard
 from services import setup_sessions
 
 # 拡張の読み込みはモジュールを再実行するため、View のクラスは Cog から取り出す。
@@ -427,12 +428,12 @@ async def test_dashboard_restart_resets_the_draft_to_step1(bot, db):
 async def test_dashboard_backup_reports_a_limit(bot, db):
     view = SETUP.DashboardView(bot)
     interaction = _interaction(db=db)
-    original = SETUP.create_snapshot
-    SETUP.create_snapshot = AsyncMock(side_effect=SETUP.BackupLimitReached("上限です"))
+    original = views_dashboard.create_snapshot
+    views_dashboard.create_snapshot = AsyncMock(side_effect=SETUP.BackupLimitReached("上限です"))
     try:
         await _press(view, "setup:dashboard:backup", interaction)
     finally:
-        SETUP.create_snapshot = original
+        views_dashboard.create_snapshot = original
     embed = interaction.followup.send.await_args.kwargs["embed"]
     assert embed.title == "バックアップを作成できません"
 
@@ -440,12 +441,12 @@ async def test_dashboard_backup_reports_a_limit(bot, db):
 async def test_dashboard_backup_reports_a_too_large_payload(bot, db):
     view = SETUP.DashboardView(bot)
     interaction = _interaction(db=db)
-    original = SETUP.create_snapshot
-    SETUP.create_snapshot = AsyncMock(side_effect=SETUP.PayloadTooLarge("大きすぎます"))
+    original = views_dashboard.create_snapshot
+    views_dashboard.create_snapshot = AsyncMock(side_effect=SETUP.PayloadTooLarge("大きすぎます"))
     try:
         await _press(view, "setup:dashboard:backup", interaction)
     finally:
-        SETUP.create_snapshot = original
+        views_dashboard.create_snapshot = original
     embed = interaction.followup.send.await_args.kwargs["embed"]
     assert embed.title == "バックアップを作成できません"
 
@@ -453,11 +454,11 @@ async def test_dashboard_backup_reports_a_too_large_payload(bot, db):
 async def test_dashboard_backup_reports_an_unexpected_error(bot, db):
     view = SETUP.DashboardView(bot)
     interaction = _interaction(db=db)
-    original = SETUP.create_snapshot
-    SETUP.create_snapshot = AsyncMock(side_effect=RuntimeError("boom"))
+    original = views_dashboard.create_snapshot
+    views_dashboard.create_snapshot = AsyncMock(side_effect=RuntimeError("boom"))
     try:
         await _press(view, "setup:dashboard:backup", interaction)
     finally:
-        SETUP.create_snapshot = original
+        views_dashboard.create_snapshot = original
     embed = interaction.followup.send.await_args.kwargs["embed"]
     assert embed.title == "バックアップを作成できませんでした"

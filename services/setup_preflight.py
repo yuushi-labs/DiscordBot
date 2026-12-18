@@ -9,7 +9,7 @@
 4. `setup_state` に記録した「`/setup` が作成したロール・チャンネル」が残っているか
 
 `services/` は `discord` を import しないため、`discord.Guild` ではなく
-`cogs/setup.py` が作る辞書を受け取る。スナップショットの形は次のとおり。
+`cogs/setup/` が作る辞書を受け取る。スナップショットの形は次のとおり。
 
 ```
 {

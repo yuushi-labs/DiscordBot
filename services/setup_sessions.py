@@ -151,7 +151,7 @@ async def delete(db: Database, message_id: int, *, expected_draft: Mapping[str, 
 async def cleanup_old(db: Database, *, hours: int | None = None, now: datetime | None = None) -> int:
     """最終更新が指定時間より古いセッションを削除し、削除件数を返す。
 
-    定期削除の仕組みではなく、`cogs/setup.py` の `cog_unload()` から呼ばれる。
+    定期削除の仕組みではなく、`cogs/setup/` の `cog_unload()` から呼ばれる。
     """
     hours = tuning.SETUP_SESSION_TTL_HOURS if hours is None else hours
     cutoff = ((now or datetime.now(UTC)) - timedelta(hours=hours)).isoformat()

@@ -438,11 +438,11 @@ def test_setup_dry_run_disable_accepts_administrator_with_safe_role():
 
 
 def test_setup_dry_run_disable_rejects_dangerous_quarantine_role(monkeypatch):
-    import cogs.setup as setup
+    from cogs.setup import validation as setup_validation
 
     current = GuildSettings(guild_id=1, dry_run=True, quarantine_role_id=5)
     roles = (_discord_role(5, position=10), _discord_role(9, name="管理者", position=20))
-    monkeypatch.setattr(setup, "role_assign_problem", lambda *a, **k: "危険な権限を持つため付与できません。")
+    monkeypatch.setattr(setup_validation, "role_assign_problem", lambda *a, **k: "危険な権限を持つため付与できません。")
     problem = _problems(_setup_guild(*roles), _draft(), _member(), current, keys=["dry_run"])
     assert "危険な権限" in problem
 

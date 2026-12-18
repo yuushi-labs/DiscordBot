@@ -9,6 +9,11 @@ import discord
 import pytest
 
 from cogs import setup as setup_cog
+from cogs.setup import apply as setup_apply_adapter
+from cogs.setup import catalog as setup_catalog_adapter
+from cogs.setup import orchestrator as setup_orchestrator
+from cogs.setup import validation as setup_validation
+from cogs.setup import views_dashboard, views_wizard
 from services import guild_settings, setup_apply, setup_catalog, setup_state, tuning
 from services.database import Database
 from services.guild_settings import GuildSettings
@@ -210,7 +215,7 @@ async def test_finish_setup_reports_an_error_when_the_settings_read_fails(bot, d
     async def boom(*args, **kwargs):
         raise RuntimeError("db down")
 
-    monkeypatch.setattr(setup_cog, "get_settings", boom)
+    monkeypatch.setattr(setup_orchestrator, "get_settings", boom)
     # セッションはロック取得後に読み直されるため、DB にも置いておく。
     from services import setup_sessions
 
@@ -247,7 +252,7 @@ async def test_saved_log_channel_is_reported_as_applied(bot, db: Database, monke
     guild = _guild()
     guild.get_channel = lambda channel_id: SimpleNamespace(id=channel_id, mention=f"<#{channel_id}>")
     # 非公開判定は別のテストで確認済みのため、ここでは保存と報告だけを見る。
-    monkeypatch.setattr(setup_cog, "private_log_channel_problem", lambda *args, **kwargs: None)
+    monkeypatch.setattr(setup_validation, "private_log_channel_problem", lambda *args, **kwargs: None)
 
     applied, skipped = await setup_cog._save_draft_partially(bot, guild, {"log_channel_id": 10}, actor=_member())
 
@@ -474,7 +479,7 @@ async def test_partial_apply_keeps_the_earlier_group_when_a_later_read_fails(bot
     await guild_settings.update_settings(db, GUILD, preset="standard")
     guild = _guild(_role(5, name="隔離", position=5))
     guild.get_channel = lambda channel_id: SimpleNamespace(id=channel_id, mention=f"<#{channel_id}>")
-    monkeypatch.setattr(setup_cog, "private_log_channel_problem", lambda *args, **kwargs: None)
+    monkeypatch.setattr(setup_validation, "private_log_channel_problem", lambda *args, **kwargs: None)
 
     real_get_settings = setup_cog.get_settings
     calls = {"count": 0}
@@ -486,7 +491,7 @@ async def test_partial_apply_keeps_the_earlier_group_when_a_later_read_fails(bot
             raise RuntimeError("db down")
         return await real_get_settings(*args, **kwargs)
 
-    monkeypatch.setattr(setup_cog, "get_settings", flaky_get_settings)
+    monkeypatch.setattr(setup_apply_adapter, "get_settings", flaky_get_settings)
 
     applied, skipped = await setup_cog._save_draft_partially(
         bot, guild, {"quarantine_role_id": 5, "log_channel_id": 10}, actor=_member()
@@ -742,9 +747,9 @@ async def test_preflight_does_not_wait_for_the_panel_posts(bot, monkeypatch):
         response=SimpleNamespace(defer=AsyncMock()),
         edit_original_response=AsyncMock(),
     )
-    monkeypatch.setattr(setup_cog, "ensure_setup_operator", AsyncMock(return_value=True))
+    monkeypatch.setattr(views_dashboard, "ensure_setup_operator", AsyncMock(return_value=True))
     build = AsyncMock(return_value=_checklist())
-    monkeypatch.setattr(setup_cog, "_build_checklist", build)
+    monkeypatch.setattr(views_dashboard, "_build_checklist", build)
     view = setup_cog.ChecklistView(bot)
     button = next(child for child in view.children if getattr(child, "custom_id", "") == "setup:checklist:preflight")
 
@@ -761,7 +766,7 @@ async def test_dashboard_snapshot_does_not_fetch_the_verify_panel_post(bot, monk
         calls.append((channel_id, message_id))
         return True
 
-    monkeypatch.setattr(setup_cog, "_message_present", fake_present)
+    monkeypatch.setattr(setup_catalog_adapter, "_message_present", fake_present)
     monkeypatch.setattr(
         setup_cog.verify_service,
         "get_settings",
@@ -806,8 +811,8 @@ async def test_open_checklist_opens_a_private_message(bot, monkeypatch):
         response=SimpleNamespace(defer=AsyncMock()),
         edit_original_response=AsyncMock(),
     )
-    monkeypatch.setattr(setup_cog, "ensure_setup_operator", AsyncMock(return_value=True))
-    monkeypatch.setattr(setup_cog, "_build_checklist", AsyncMock(return_value=_checklist()))
+    monkeypatch.setattr(views_dashboard, "ensure_setup_operator", AsyncMock(return_value=True))
+    monkeypatch.setattr(views_dashboard, "_build_checklist", AsyncMock(return_value=_checklist()))
     view = setup_cog.DashboardView(bot)
     button = next(child for child in view.children if getattr(child, "custom_id", "") == "setup:dashboard:checklist")
 
@@ -830,8 +835,8 @@ async def test_back_to_dashboard_offers_a_retry_when_the_read_fails(bot, monkeyp
     async def boom(*args, **kwargs):
         raise RuntimeError("db down")
 
-    monkeypatch.setattr(setup_cog, "ensure_setup_operator", AsyncMock(return_value=True))
-    monkeypatch.setattr(setup_cog, "_dashboard_message", boom)
+    monkeypatch.setattr(views_dashboard, "ensure_setup_operator", AsyncMock(return_value=True))
+    monkeypatch.setattr(views_dashboard, "_dashboard_message", boom)
     view = setup_cog.ChecklistView(bot)
     button = next(child for child in view.children if getattr(child, "custom_id", "") == "setup:checklist:dashboard")
 
@@ -863,8 +868,8 @@ async def test_back_to_dashboard_keeps_the_checklist_when_the_error_notice_fails
     async def boom(*args, **kwargs):
         raise RuntimeError("db down")
 
-    monkeypatch.setattr(setup_cog, "ensure_setup_operator", AsyncMock(return_value=True))
-    monkeypatch.setattr(setup_cog, "_dashboard_message", boom)
+    monkeypatch.setattr(views_dashboard, "ensure_setup_operator", AsyncMock(return_value=True))
+    monkeypatch.setattr(views_dashboard, "_dashboard_message", boom)
     view = setup_cog.ChecklistView(bot)
     button = next(child for child in view.children if getattr(child, "custom_id", "") == "setup:checklist:dashboard")
 
@@ -1020,8 +1025,10 @@ async def test_restart_keeps_the_assets_that_still_need_recording(bot, db: Datab
         response=SimpleNamespace(defer=AsyncMock(), edit_message=AsyncMock(), send_message=AsyncMock()),
     )
     monkeypatch = pytest.MonkeyPatch()
-    monkeypatch.setattr(setup_cog, "ensure_setup_operator", AsyncMock(return_value=True))
-    monkeypatch.setattr(setup_cog, "_get_or_create_session", AsyncMock(return_value=await setup_sessions.get(db, 99)))
+    monkeypatch.setattr(views_dashboard, "ensure_setup_operator", AsyncMock(return_value=True))
+    monkeypatch.setattr(
+        views_dashboard, "_get_or_create_session", AsyncMock(return_value=await setup_sessions.get(db, 99))
+    )
     try:
         view = setup_cog.DashboardView(bot)
         button = next(child for child in view.children if getattr(child, "custom_id", "") == "setup:dashboard:restart")
@@ -1119,7 +1126,7 @@ async def test_panel_states_skips_live_checks_for_the_dashboard_summary(monkeypa
         calls.append((channel_id, message_id))
         return True, True
 
-    monkeypatch.setattr(setup_cog, "_channel_and_post_present", fake_state)
+    monkeypatch.setattr(setup_catalog_adapter, "_channel_and_post_present", fake_state)
     panels = [SimpleNamespace(channel_id=70, message_id=901), SimpleNamespace(channel_id=71, message_id=902)]
 
     shallow = await setup_cog._panel_states(_guild(), panels, deep=False)
@@ -1143,7 +1150,7 @@ async def test_panel_states_checks_every_panel_so_a_broken_one_is_not_missed(mon
     async def fake_state(guild, channel_id, message_id):
         return presence.get(channel_id, (None, None))
 
-    monkeypatch.setattr(setup_cog, "_channel_and_post_present", fake_state)
+    monkeypatch.setattr(setup_catalog_adapter, "_channel_and_post_present", fake_state)
     panels = [
         SimpleNamespace(channel_id=70, message_id=901),
         SimpleNamespace(channel_id=71, message_id=902),
@@ -1244,7 +1251,7 @@ async def test_turning_the_dry_run_on_saves_it_before_the_quarantine_role(bot, d
             raise ValueError("ドライランを保存できませんでした")
         return await real_apply(bot_, guild_id, subset, **kwargs)
 
-    monkeypatch.setattr(setup_cog, "_apply_draft", flaky_apply)
+    monkeypatch.setattr(setup_apply_adapter, "_apply_draft", flaky_apply)
     guild = _guild(_role(999, name="隔離"))
     draft = {"preset": "standard", "dry_run": True, "quarantine_role_id": 999}
 
@@ -1322,7 +1329,11 @@ async def test_the_save_result_is_sent_before_the_dashboard_is_redrawn(bot, db: 
         events.append("dashboard-start")
         return await real_dashboard(bot_, guild_)
 
-    monkeypatch.setattr(setup_cog, "_dashboard_message", dashboard_start)
+    # 完了処理は循環 import を避けて実行時に views_dashboard を取り込む。bot フィクスチャは
+    # 拡張を読み直すため、いまの sys.modules にあるモジュールへ差し替える。
+    import importlib
+
+    monkeypatch.setattr(importlib.import_module("cogs.setup.views_dashboard"), "_dashboard_message", dashboard_start)
     guild = _guild()
     guild.name = "テスト"
     guild.member_count = 3
@@ -1494,10 +1505,10 @@ async def test_the_wizard_records_the_items_the_operator_selected(monkeypatch):
         captured["draft"] = draft
         return SimpleNamespace(message_id=message_id, draft={**(draft or {})}, step=step)
 
-    monkeypatch.setattr(setup_cog, "ensure_setup_operator", AsyncMock(return_value=True))
+    monkeypatch.setattr(views_wizard, "ensure_setup_operator", AsyncMock(return_value=True))
     monkeypatch.setattr(setup_cog.setup_sessions, "update", fake_update)
     monkeypatch.setattr(
-        setup_cog,
+        views_wizard,
         "_load_session",
         AsyncMock(return_value=SimpleNamespace(message_id=1, draft={"preset": "standard"})),
     )
@@ -1525,9 +1536,9 @@ async def test_quarantine_select_explains_when_the_settings_cannot_be_read(monke
         user=_member(administrator=True),
         response=SimpleNamespace(send_message=AsyncMock(), edit_message=AsyncMock()),
     )
-    monkeypatch.setattr(setup_cog, "ensure_setup_operator", AsyncMock(return_value=True))
+    monkeypatch.setattr(views_wizard, "ensure_setup_operator", AsyncMock(return_value=True))
     monkeypatch.setattr(
-        setup_cog,
+        views_wizard,
         "_load_session",
         AsyncMock(return_value=SimpleNamespace(message_id=1, draft={})),
     )
@@ -1535,7 +1546,7 @@ async def test_quarantine_select_explains_when_the_settings_cannot_be_read(monke
     async def boom(*args, **kwargs):
         raise RuntimeError("db down")
 
-    monkeypatch.setattr(setup_cog, "get_settings", boom)
+    monkeypatch.setattr(setup_validation, "get_settings", boom)
 
     await view._on_select(interaction)
 
@@ -1684,7 +1695,7 @@ async def test_a_draft_changed_during_the_save_is_kept_not_deleted(bot, db: Data
         await setup_sessions.update(db, 66, draft={"preset": "relaxed"})
         return await real_apply(bot_, guild_id, subset, **kwargs)
 
-    monkeypatch.setattr(setup_cog, "_apply_draft", apply_then_other_admin_writes)
+    monkeypatch.setattr(setup_apply_adapter, "_apply_draft", apply_then_other_admin_writes)
     guild = _guild()
     guild.name = "テスト"
     guild.member_count = 3

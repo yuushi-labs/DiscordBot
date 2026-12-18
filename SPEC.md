@@ -482,7 +482,7 @@ Ticket Tool / Carl-bot / MEE6 / ProBot / GiveawayBot / Wick などのレビュ�
 
 「ローカル判定を主、AI は補助」を原則とし、TypeSafe Console 公式の Jev AI（`POST https://api.typesafe.ai/v1/systemone`）で文章の悪質度を補助判定する。API キー未設定・ギルド未 opt-in なら従来どおりローカル判定だけで動く。
 
-**実装場所**: `services/ai_moderation.py`（判定・予算・検証）、`cogs/antiraid.py`（`on_message` からの呼び出しと処置）、`cogs/admin.py`（`/ai`）、`cogs/setup.py` Step 5、`web/`（設定画面・API）。スキーマ v11（`ai_usage_cycles` / `ai_reservations` / `ai_detections` と `guild_settings` の AI 列）。
+**実装場所**: `services/ai_moderation.py`（判定・予算・検証）、`cogs/antiraid.py`（`on_message` からの呼び出しと処置）、`cogs/admin.py`（`/ai`）、`cogs/setup/` Step 5、`web/`（設定画面・API）。スキーマ v11（`ai_usage_cycles` / `ai_reservations` / `ai_detections` と `guild_settings` の AI 列）。
 
 #### 1. API・明示 opt-in・安全デフォルト
 
@@ -1954,7 +1954,7 @@ ON/OFF・削除（世代と処置の権限）・結果不明の表示・監査�
 - 認可の線は動かさない: ドライラン解除（隔離の実発動）は管理者限定＋隔離ロールの再検証、AI 設定の変更は管理者限定、
   ログチャンネルは非公開限定。非管理者の AI 設定変更は「その項目だけ」を保留し、他の項目は保存する。
 
-#### 6. UI（`cogs/setup.py`）
+#### 6. UI（`cogs/setup/`）
 
 - 完了ダッシュボードに **📋 機能チェックリスト** Button（`setup:dashboard:checklist`）を追加し、1 枚の Embed に
   集計（必須 n/n 完了・状態ごとの件数）と 4 分類（基本・安全・案内・運用）の全機能を出す。Embed の上限（25 フィールド）に収めるため、
