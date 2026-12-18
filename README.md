@@ -43,6 +43,8 @@
 | [`services/README.md`](services/README.md) | ビジネスロジック・DB 操作層の一覧（Discord / Web 共通） |
 | [`web/README.md`](web/README.md) | Web ダッシュボードの起動方法・OAuth2・画面・API・セキュリティ |
 | [`deploy/README.md`](deploy/README.md) | Raspberry Pi での運用（systemd・ログのローテーション・バックアップ・死活監視・更新手順） |
+| [`docs/SECURITY_OPERATIONS.md`](docs/SECURITY_OPERATIONS.md) | セキュリティ運用基準（脅威モデル・秘密情報の管理とローテーション・インシデントの初動／復旧／通知基準） |
+| [`deploy/REHEARSAL_LOG.md`](deploy/REHEARSAL_LOG.md) | 実機リハーサル（初期導入・更新・バックアップ復元）の記録テンプレート（自動テストの成功は実機実績として書かない） |
 | [`.agents/skills/discord-bot-dev/SKILL.md`](.agents/skills/discord-bot-dev/SKILL.md) | 実装スキル（規約・実装パターン・テスト） |
 | [`LICENSE`](LICENSE) | ライセンス（All Rights Reserved） |
 
@@ -122,6 +124,7 @@ tail -f /var/log/discordbot/discordbot.log
   「Web が応答するか」、`HEALTHCHECK_COOKIE`（Cookie 名は `pickle_dashboard`）を渡すと
   「Bot が Discord につながっているか（`ready`）」まで見ます。`ready` は 20 秒ごとの状態更新の**鮮度**（90 秒を超えて途絶えたら `stale: true`・`ready: false`）とゲートウェイ接続を反映した実効値です。Cookie は 12 時間で切れるので、
   常時監視は systemd と `/login` で回し、Cookie は手元での診断向けです（0600 の env ファイルに置く）。
+- **セキュリティの運用基準**（脅威モデル・秘密情報のローテーション・インシデントの初動／復旧／通知）は [`docs/SECURITY_OPERATIONS.md`](docs/SECURITY_OPERATIONS.md) にあります。実機での導入・更新・バックアップ復元の演習はまだ実施しておらず、記録先の [`deploy/REHEARSAL_LOG.md`](deploy/REHEARSAL_LOG.md) を用意しています（自動テストの成功は実機の実績とはみなしません）。
 
 ## 開発・CI
 
@@ -195,4 +198,4 @@ pip-audit                            # 入れた環境の依存を監査
 | 情報・統計 | `/userinfo` `/serverinfo` `/avatar` `/ping` | — |
 | Web ダッシュボードの案内 | `/dashboard` | 公開 URL を開くリンク Button |
 
-すべて `/` と `.!` の両方で動き、状態は SQLite（スキーマ v29・59 テーブル）に保存するため再起動後もボタン・リマインダー・抽選がそのまま動きます。実装の詳細とコマンド一覧は [`cogs/README.md`](cogs/README.md)、サービスとテーブルの対応は [`services/README.md`](services/README.md) を参照してください。数値の暫定値は [`services/tuning.py`](services/tuning.py) に集約しており、SPEC 第 11 章の決定後に更新します。
+すべて `/` と `.!` の両方で動き、状態は SQLite（スキーマ v29・59 テーブル）に保存するため再起動後もボタン・リマインダー・抽選がそのまま動きます。実装の詳細とコマンド一覧は [`cogs/README.md`](cogs/README.md)、サービスとテーブルの対応は [`services/README.md`](services/README.md) を参照してください。既定値（プリセットの数値・しきい値など）は [`services/tuning.py`](services/tuning.py) に集約しており、SPEC 9.4 で確定しています（ギルド単位の上書きは `⚙️ 数値詳細(Modal)` や Web の設定画面から）。

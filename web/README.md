@@ -40,7 +40,7 @@ DB のパスは `DB_PATH`（既定 `data/discordbot.db`）。`create_app` は環
 | `DISCORD_REDIRECT_URI` | 空 | 例: `http://127.0.0.1:8080/auth/callback`（Discord Developer Portal の Redirects に同じ値を登録） |
 | `WEB_PUBLIC_URL` | 空 | リバースプロキシ配下の公開 URL（例: `https://bot.tkit.fyi`）。Cookie の `Secure` 判定と `/dashboard` の案内に使う。未設定なら `DISCORD_REDIRECT_URI` のオリジンを使う |
 | `WEB_FORWARDED_ALLOW_IPS` | `127.0.0.1,::1` | `X-Forwarded-*` を信頼する接続元（uvicorn の `forwarded_allow_ips`）。Cloudflare Tunnel は `::1` から来ることがある |
-| `SESSION_SECRET` | 空 | セッション Cookie（`session_id`）の署名鍵。未設定でも、一度だけ生成した鍵を DB（`app_meta`）に保存して再起動後もログインを維持する（明示設定を推奨） |
+| `SESSION_SECRET` | 空 | セッション Cookie（`session_id`）の署名鍵と、保存するアクセストークンの暗号鍵の導出元。未設定でも、一度だけ生成した鍵を DB の外の `data/.session_secret`（`0600`。旧 `app_meta` の鍵は移行）に保存して再起動後もログインを維持する（明示設定を推奨。変更すると全セッションが無効になり再ログインが必要） |
 | `DASHBOARD_DEV_TOKEN` | 空 | 開発用ログインのトークン。**空なら開発ログインは無効** |
 
 ### 表示テーマ（ダークモード）
@@ -240,7 +240,7 @@ OAuth2 のクライアントは `create_app(oauth_client=...)` で差し替え�
 ## 本番運用の注意
 
 - `127.0.0.1` のまま、SSH トンネルかリバースプロキシ（HTTPS）経由で開く。直接インターネットへ公開しない。
-- `SESSION_SECRET` を設定する（未設定でも DB に保存した鍵で再起動後も維持するが、明示すると鍵の管理がしやすい）。
+- `SESSION_SECRET` を設定する（未設定でも `data/.session_secret` に保存した鍵で再起動後も維持するが、明示すると鍵の管理がしやすい。ローテーションとキー漏えい時の手順は [`docs/SECURITY_OPERATIONS.md`](../docs/SECURITY_OPERATIONS.md) 3 章）。
 - セッションは `web_sessions` テーブルに保存される。`data/` の DB をバックアップすればログイン状態も復元できるが、漏えい時は `DELETE FROM web_sessions` で全セッションを無効化できる。
 - `WEB_PUBLIC_URL`（例: `https://bot.tkit.fyi`）を設定する。未設定でも `DISCORD_REDIRECT_URI` のオリジンから導出するが、明示すると Cookie の `Secure` 判定と `/dashboard` の案内が確実になる。
 - Discord Developer Portal の OAuth2 → Redirects に `DISCORD_REDIRECT_URI` と完全一致する URL を登録する。

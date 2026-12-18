@@ -14,6 +14,7 @@ Moriq（DiscordBot）を Raspberry Pi で常時稼働させるための起動・
 | [`healthcheck-cron.example`](healthcheck-cron.example) | 上の監視を 10 分おきに動かす cron 例 |
 | [`auto-update.sh`](auto-update.sh) | `origin/main` の更新を確認し、あればバックアップ→取得→依存更新→構文チェック→再起動→ヘルスチェックまで自動で行う自動デプロイ（CD。失敗時は元コミットへ自動ロールバック） |
 | [`auto-update-cron.example`](auto-update-cron.example) | 上の自動デプロイを毎日 3 回（4:00 / 12:00 / 20:00）動かす cron 例 |
+| [`REHEARSAL_LOG.md`](REHEARSAL_LOG.md) | 実機（または同等のステージング）で初期導入・systemd 再起動・更新・バックアップ復元・死活監視を演習した結果と**復旧所要時間**を記録するテンプレート（自動テストの成功は実機実績として書かない） |
 
 ---
 
@@ -385,8 +386,14 @@ Raspberry Pi にメールの仕組み（MTA）が無い場合は、次のどれ�
 
 ## 7. 位置づけと、まだ足りないもの
 
-- このディレクトリは**起動・運用のたたき台**で、アプリの仕様（[`SPEC.md`](../SPEC.md)）には
+- このディレクトリは**起動・運用の資産**で、アプリの仕様（[`SPEC.md`](../SPEC.md)）には
   影響しません。設定の正本は `.env` と `config/settings.py` です。
+- **実機でのリハーサル（初期導入・systemd 再起動・手動／自動更新・バックアップと復元・死活監視）はまだ実施していません。**
+  手順はこの README、記録先は [`REHEARSAL_LOG.md`](REHEARSAL_LOG.md) です。自動テスト
+  （`tests/test_deploy_scripts.py` 等）はシェルスクリプトを一時リポジトリとモックで検証するもので、
+  実機の systemd・Discord 接続・SD カードの挙動を保証するものではありません。演習したら、結果と
+  復旧所要時間（停止〜`ready` 復帰）を記録してください。秘密情報の管理・ローテーション・
+  インシデント対応は [`docs/SECURITY_OPERATIONS.md`](../docs/SECURITY_OPERATIONS.md) を参照してください。
 - Dockerfile / docker-compose は用意していません。想定は Raspberry Pi 上の venv + systemd で、
   Bot と Web は 1 プロセス（`python main.py`）で動くため、コンテナ化しても得るものが少ないためです。
 - Raspberry Pi 内の cron からの自動デプロイ（`deploy/auto-update.sh`、毎日 3 回）は対応しています。
