@@ -32,9 +32,30 @@ OWNER = 1
 CHANNEL_ID = 555
 
 
-def _loaded_module():
-    """Bot が読み込んだ `cogs.backup`（load_extension が作り直したもの）。"""
+def _cog_module():
+    """いまロードされている `cogs.backup`。
+
+    `load_extension()` はモジュールを作り直し、`bot.close()` で `sys.modules` から消える。
+    収集時に import した `backup_cog` は古いモジュールを指すため、View / Modal のように
+    `_patch_cog_module()` で差し替えた名前を使うものは、こちらから取り直す。
+    """
     return sys.modules["cogs.backup"]
+
+
+def _patch_cog_module(monkeypatch, name: str, value) -> None:
+    """`cogs.backup` パッケージ内で `name` を持つモジュールすべてを差し替える。
+
+    パッケージ分割後は関数が自分のモジュールのグローバルを見るため、呼び出し元の
+    モジュールだけを差し替えると Cog まで届かない。
+    """
+    targets = [
+        module
+        for key, module in list(sys.modules.items())
+        if (key == "cogs.backup" or key.startswith("cogs.backup.")) and hasattr(module, name)
+    ]
+    assert targets, name
+    for module in targets:
+        monkeypatch.setattr(module, name, value)
 
 
 # --------------------------------------------------------------------------- #
@@ -1033,16 +1054,17 @@ def test_build_restore_preview_masks_channels_hidden_from_actor_or_all():
     author = SimpleNamespace(
         id=5, guild_permissions=discord.Permissions(administrator=False), top_role=SimpleNamespace(position=2)
     )
-    module = backup_cog
 
     # 実行者のみに見えないチャンネルは伏せられる
-    preview = module.build_restore_preview(guild, snapshot, author, current_payload=current, mask_all_channels=False)
+    preview = backup_cog.build_restore_preview(
+        guild, snapshot, author, current_payload=current, mask_all_channels=False
+    )
     names = {item.id: item.name for item in preview.creates if item.kind == backup_service.PREVIEW_KIND_CHANNEL}
     assert names[600] == "secret-room"
     assert names[601] == "非公開チャンネル"
 
     # 公開の返信（mask_all_channels=True）では見えるチャンネル名もすべて伏せる
-    masked = module.build_restore_preview(guild, snapshot, author, current_payload=current, mask_all_channels=True)
+    masked = backup_cog.build_restore_preview(guild, snapshot, author, current_payload=current, mask_all_channels=True)
     masked_names = {item.id: item.name for item in masked.creates if item.kind == backup_service.PREVIEW_KIND_CHANNEL}
     assert masked_names == {600: "非公開チャンネル", 601: "非公開チャンネル"}
     assert "secret-room" not in "\n".join(item.name for item in masked.creates)
@@ -1071,9 +1093,8 @@ async def test_backup_group_and_auto_group_reject_unknown_subcommand(bot):
 
 async def test_create_command_handles_every_failure_and_success(bot, monkeypatch):
     cog = bot.get_cog("Backup")
-    module = _loaded_module()
-    monkeypatch.setattr(module, "snapshot_payload", lambda *_a, **_kw: {"roles": [], "channels": []})
-    monkeypatch.setattr(module, "tempvoice_room_ids", AsyncMock(return_value=set()))
+    _patch_cog_module(monkeypatch, "snapshot_payload", lambda *_a, **_kw: {"roles": [], "channels": []})
+    _patch_cog_module(monkeypatch, "tempvoice_room_ids", AsyncMock(return_value=set()))
     record_created = AsyncMock()
     monkeypatch.setattr(backup_service, "record_created", record_created)
 
@@ -1159,7 +1180,7 @@ async def test_list_command_empty_pages_and_overflow_note(bot, monkeypatch):
     monkeypatch.setattr(backup_service, "count_snapshots", AsyncMock(return_value=10))
     monkeypatch.setattr(backup_service, "list_snapshots", AsyncMock(return_value=[HugeSnapshot() for _ in range(10)]))
     # 予算を小さくして途中切れの分岐を確実に通す
-    monkeypatch.setattr(_loaded_module(), "LIST_EMBED_BUDGET", 10)
+    _patch_cog_module(monkeypatch, "LIST_EMBED_BUDGET", 10)
     ctx4 = _Ctx(guild)
     await cog.list_command.callback(cog, ctx4, 1)
     assert "表示できません" in _text(ctx4.replies[-1])
@@ -1270,8 +1291,8 @@ async def test_show_preview_handles_missing_mismatch_and_exceptions(bot, monkeyp
     assert "時間をおいて" in _text(ctx.replies[-1])
 
     monkeypatch.setattr(backup_service, "get_restore_links", AsyncMock(return_value={}))
-    monkeypatch.setattr(
-        _loaded_module(),
+    _patch_cog_module(
+        monkeypatch,
         "build_restore_preview",
         MagicMock(return_value=_preview(unchanged=[_item("role", 1, "x")])),
     )
@@ -1296,8 +1317,8 @@ async def test_restore_command_guards_and_preview_failures(bot, monkeypatch):
 
     snapshot = _backup()
     monkeypatch.setattr(backup_service, "get_snapshot", AsyncMock(return_value=snapshot))
-    monkeypatch.setattr(_loaded_module(), "snapshot_payload", lambda *_a, **_kw: {"roles": [], "channels": []})
-    monkeypatch.setattr(_loaded_module(), "tempvoice_room_ids", AsyncMock(return_value=set()))
+    _patch_cog_module(monkeypatch, "snapshot_payload", lambda *_a, **_kw: {"roles": [], "channels": []})
+    _patch_cog_module(monkeypatch, "tempvoice_room_ids", AsyncMock(return_value=set()))
     monkeypatch.setattr(backup_service, "get_restore_links", AsyncMock(return_value={}))
 
     monkeypatch.setattr(backup_service, "ensure_same_guild", MagicMock(side_effect=backup_service.BackupError("だめ")))
@@ -1305,7 +1326,7 @@ async def test_restore_command_guards_and_preview_failures(bot, monkeypatch):
     assert "だめ" in _text(owner_ctx.replies[-1])
 
     monkeypatch.setattr(backup_service, "ensure_same_guild", MagicMock())
-    monkeypatch.setattr(_loaded_module(), "build_restore_preview", MagicMock(side_effect=RuntimeError("boom")))
+    _patch_cog_module(monkeypatch, "build_restore_preview", MagicMock(side_effect=RuntimeError("boom")))
     await cog.restore_command.callback(cog, owner_ctx, 10)
     assert "時間をおいて" in _text(owner_ctx.replies[-1])
 
@@ -1325,8 +1346,8 @@ async def test_restore_command_success_prefix_and_slash_and_save_failure(bot, mo
     monkeypatch.setattr(backup_service, "get_snapshot", AsyncMock(return_value=snapshot))
     monkeypatch.setattr(backup_service, "ensure_same_guild", MagicMock())
     monkeypatch.setattr(backup_service, "get_restore_links", AsyncMock(return_value={}))
-    monkeypatch.setattr(_loaded_module(), "snapshot_payload", lambda *_a, **_kw: current_payload)
-    monkeypatch.setattr(_loaded_module(), "tempvoice_room_ids", AsyncMock(return_value=set()))
+    _patch_cog_module(monkeypatch, "snapshot_payload", lambda *_a, **_kw: current_payload)
+    _patch_cog_module(monkeypatch, "tempvoice_room_ids", AsyncMock(return_value=set()))
     monkeypatch.setattr(backup_service, "plan_digest", MagicMock(return_value="digest"))
 
     saved: list[dict] = []
@@ -1409,7 +1430,7 @@ async def test_delete_command_guards_and_state_save(bot, monkeypatch):
 async def test_show_auto_and_toggle_commands(bot, db, monkeypatch):
     cog = bot.get_cog("Backup")
     guild = _guild()
-    monkeypatch.setattr(_loaded_module(), "ephemeral_public_enabled", AsyncMock(return_value=False))
+    _patch_cog_module(monkeypatch, "ephemeral_public_enabled", AsyncMock(return_value=False))
 
     config = backup_service.BackupConfig(
         guild_id=GUILD,
@@ -1460,7 +1481,7 @@ async def test_show_auto_and_toggle_commands(bot, db, monkeypatch):
     await cog.auto_toggle.callback(cog, ctx_slash, None)
     assert "設定を変更できませんでした" in _text(ctx_slash.replies[-1])
 
-    monkeypatch.setattr(_loaded_module(), "audit_event", AsyncMock())
+    _patch_cog_module(monkeypatch, "audit_event", AsyncMock())
     saved_config = backup_service.BackupConfig(guild_id=GUILD, auto_enabled=True, interval_hours=24)
     monkeypatch.setattr(
         backup_service,
@@ -1520,7 +1541,7 @@ async def test_show_auto_and_toggle_commands(bot, db, monkeypatch):
 
 async def test_defer_only_for_pending_slash_interaction(bot, monkeypatch):
     cog = bot.get_cog("Backup")
-    monkeypatch.setattr(_loaded_module(), "ephemeral_public_enabled", AsyncMock(return_value=True))
+    _patch_cog_module(monkeypatch, "ephemeral_public_enabled", AsyncMock(return_value=True))
 
     done = SimpleNamespace(response=SimpleNamespace(is_done=lambda: True))
     ctx_done = _Ctx(_guild(), interaction=done, bot=bot)
@@ -1542,7 +1563,8 @@ async def test_defer_only_for_pending_slash_interaction(bot, monkeypatch):
 
 async def test_write_auto_returns_errors_when_save_fails(bot, db, monkeypatch):
     cog = bot.get_cog("Backup")
-    monkeypatch.setattr(_loaded_module(), "audit_event", AsyncMock())
+    audit_mock = AsyncMock()
+    _patch_cog_module(monkeypatch, "audit_event", audit_mock)
     ctx = _Ctx(_guild())
     assert await cog._write_auto(_Ctx(None), auto_enabled=True) == "この操作はサーバー内でだけ実行できます。"
 
@@ -1555,7 +1577,7 @@ async def test_write_auto_returns_errors_when_save_fails(bot, db, monkeypatch):
     config = backup_service.BackupConfig(guild_id=GUILD)
     monkeypatch.setattr(backup_service, "save_config", AsyncMock(return_value=(config, {})))
     assert await cog._write_auto(ctx, auto_enabled=True) == (config, {})
-    _loaded_module().audit_event.assert_not_awaited()
+    audit_mock.assert_not_awaited()
 
 
 # --------------------------------------------------------------------------- #
@@ -1587,8 +1609,9 @@ def _view_interaction(bot, *, guild=None, user_id: int = OWNER, message_id: int 
 
 
 async def test_delete_view_confirm_and_cancel_guards(bot, db, monkeypatch):
-    view = backup_cog.BackupDeleteView()
-    monkeypatch.setattr(backup_cog, "record_backup_deleted", AsyncMock())
+    view = _cog_module().BackupDeleteView()
+    record_deleted = AsyncMock()
+    _patch_cog_module(monkeypatch, "record_backup_deleted", record_deleted)
 
     # guild 無し・非オーナー
     inter_dm = _view_interaction(bot, guild=SimpleNamespace(id=GUILD, owner_id=OWNER))
@@ -1683,7 +1706,7 @@ async def test_delete_view_confirm_and_cancel_guards(bot, db, monkeypatch):
     inter_ok = _view_interaction(bot, message_id=304)
     await view.confirm.callback(inter_ok)
     assert "削除しました" in _text(inter_ok.edit_original_response.await_args.kwargs["embed"])
-    backup_cog.record_backup_deleted.assert_awaited_once()
+    record_deleted.assert_awaited_once()
 
     # cancel: 非オーナー・状態なし・成功（削除失敗も許容）
     inter_cancel_not_owner = _view_interaction(bot, user_id=99)
@@ -1720,7 +1743,7 @@ async def test_delete_view_confirm_and_cancel_guards(bot, db, monkeypatch):
 
 
 async def test_restore_view_confirm_and_cancel_paths(bot, db):
-    view = backup_cog.BackupRestoreView()
+    view = _cog_module().BackupRestoreView()
     future = (datetime.now(UTC) + timedelta(minutes=5)).isoformat()
 
     # 権限・メッセージ無し
@@ -1775,7 +1798,7 @@ async def test_restore_view_confirm_and_cancel_paths(bot, db):
     inter_ok = _view_interaction(bot, message_id=402)
     await view.confirm.callback(inter_ok)
     modal = inter_ok.response.send_modal.await_args.args[0]
-    assert isinstance(modal, backup_cog.BackupRestoreModal)
+    assert isinstance(modal, _cog_module().BackupRestoreModal)
     assert modal.backup_id == 10 and modal.message_id == 402
 
     # cancel の各分岐
@@ -1895,7 +1918,7 @@ async def test_record_auto_result_and_audit_wrappers(bot, monkeypatch):
     async def fake_audit(*args, **kwargs):
         events.append((args, kwargs))
 
-    monkeypatch.setattr(_loaded_module(), "audit_event", fake_audit)
+    _patch_cog_module(monkeypatch, "audit_event", fake_audit)
 
     backup = _backup()
     await cog._record_auto_result(guild, backup_service.AutoSaveResult(backup_service.AUTO_CREATED, backup=backup))
@@ -1911,7 +1934,7 @@ async def test_record_auto_result_and_audit_wrappers(bot, monkeypatch):
     await cog._record_auto_result(guild, backup_service.AutoSaveResult(backup_service.AUTO_TOO_LARGE, reason="大きい"))
     assert events[-1][1]["actor_id"] is None
 
-    await _loaded_module().record_backup_deleted(bot, guild, backup, SimpleNamespace(id=5, __str__=lambda _s: "削除者"))
+    await _cog_module().record_backup_deleted(bot, guild, backup, SimpleNamespace(id=5, __str__=lambda _s: "削除者"))
     assert events[-1][1]["detail"]["backup_id"] == 10
 
 
@@ -1919,8 +1942,8 @@ async def test_auto_save_loop_handles_due_guilds_failures_and_results(bot, db, m
     cog = bot.get_cog("Backup")
     guild = _guild()
     guild2 = _guild(guild_id=2)
-    monkeypatch.setattr(_loaded_module(), "snapshot_payload", lambda *_a, **_kw: {"roles": [], "channels": []})
-    monkeypatch.setattr(_loaded_module(), "tempvoice_room_ids", AsyncMock(return_value=set()))
+    _patch_cog_module(monkeypatch, "snapshot_payload", lambda *_a, **_kw: {"roles": [], "channels": []})
+    _patch_cog_module(monkeypatch, "tempvoice_room_ids", AsyncMock(return_value=set()))
     record = AsyncMock()
     monkeypatch.setattr(cog, "_record_auto_result", record)
 
@@ -2033,7 +2056,7 @@ async def test_restore_modal_on_submit_validates_and_reports(db, bot, monkeypatc
             "ephemeral": True,
         },
     )
-    modal = backup_cog.BackupRestoreModal(guild_id=GUILD, backup_id=10, message_id=message_id)
+    modal = _cog_module().BackupRestoreModal(guild_id=GUILD, backup_id=10, message_id=message_id)
     modal.confirm_id._value = "10"
 
     def interaction(guild=None, *, user_id=OWNER, msg_id=message_id):
@@ -2096,7 +2119,7 @@ async def test_restore_modal_runs_and_reports_outcome_and_failures(db, bot, monk
             "ephemeral": False,
         },
     )
-    modal = backup_cog.BackupRestoreModal(guild_id=GUILD, backup_id=10, message_id=message_id)
+    modal = _cog_module().BackupRestoreModal(guild_id=GUILD, backup_id=10, message_id=message_id)
     modal.confirm_id._value = "10"
     inter = SimpleNamespace(
         client=bot,
@@ -2141,7 +2164,7 @@ async def test_restore_modal_runs_and_reports_outcome_and_failures(db, bot, monk
     outcome = backup_cog.RestoreOutcome(created=1)
     monkeypatch.setattr(modal, "_run", AsyncMock(return_value=(snapshot, preview, outcome)))
     recorded = AsyncMock()
-    monkeypatch.setattr(backup_cog, "_record_restore", recorded)
+    _patch_cog_module(monkeypatch, "_record_restore", recorded)
     inter.followup.send = AsyncMock(side_effect=_http_error())
     await modal.on_submit(inter)
     recorded.assert_awaited_once()
@@ -2175,7 +2198,7 @@ async def test_restore_modal_runs_and_reports_outcome_and_failures(db, bot, monk
 
 
 async def test_restore_modal_run_guards_and_errors(db, bot, monkeypatch):
-    modal = backup_cog.BackupRestoreModal(guild_id=GUILD, backup_id=10, message_id=802)
+    modal = _cog_module().BackupRestoreModal(guild_id=GUILD, backup_id=10, message_id=802)
     guild = _guild()
     inter = SimpleNamespace(
         client=bot,
@@ -2255,9 +2278,9 @@ async def test_restore_modal_run_guards_and_errors(db, bot, monkeypatch):
 
     # 指紋が無い・変わった
     monkeypatch.setattr(backup_service, "get_restore_links", AsyncMock(return_value={}))
-    monkeypatch.setattr(backup_cog, "snapshot_payload", lambda *_a, **_kw: {"roles": [], "channels": []})
-    monkeypatch.setattr(backup_cog, "tempvoice_room_ids", AsyncMock(return_value=set()))
-    monkeypatch.setattr(backup_cog, "build_restore_preview", MagicMock(return_value=_preview()))
+    _patch_cog_module(monkeypatch, "snapshot_payload", lambda *_a, **_kw: {"roles": [], "channels": []})
+    _patch_cog_module(monkeypatch, "tempvoice_room_ids", AsyncMock(return_value=set()))
+    _patch_cog_module(monkeypatch, "build_restore_preview", MagicMock(return_value=_preview()))
     monkeypatch.setattr(backup_service, "plan_digest", MagicMock(return_value="new"))
     token = await fresh_token()
     assert await modal._run(inter, db, guild, token=token, masked=False, digest="old") is None
@@ -2266,7 +2289,7 @@ async def test_restore_modal_run_guards_and_errors(db, bot, monkeypatch):
     # 指紋一致 -> 実行（apply_restore_plan を差し替え）
     monkeypatch.setattr(backup_service, "plan_digest", MagicMock(return_value="same"))
     outcome = backup_cog.RestoreOutcome()
-    monkeypatch.setattr(backup_cog, "apply_restore_plan", AsyncMock(return_value=outcome))
+    _patch_cog_module(monkeypatch, "apply_restore_plan", AsyncMock(return_value=outcome))
     token = await fresh_token()
     result = await modal._run(inter, db, guild, token=token, masked=True, digest="same")
     assert result is not None and result[2] is outcome
@@ -2294,12 +2317,12 @@ async def test_restore_modal_run_guards_and_errors(db, bot, monkeypatch):
     async def fake_audit_event(*args, **kwargs):
         recorded.append((args, kwargs))
 
-    monkeypatch.setattr(backup_cog, "audit_event", fake_audit_event)
+    _patch_cog_module(monkeypatch, "audit_event", fake_audit_event)
     preview = _preview(
         skips=[backup_service.PreviewSkip(_item("role", 1, "x"), reason=backup_service.SKIP_MANAGED)],
         stripped=[backup_service.StrippedPermission("role", 1, "R", ("administrator",))],
     )
-    await backup_cog._record_restore(
+    await _cog_module()._record_restore(
         bot,
         guild,
         snapshot,

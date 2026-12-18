@@ -1009,8 +1009,19 @@ async def test_link_write_failure_removes_the_created_item(db, backup_id, monkey
 # --------------------------------------------------------------------------- #
 # 権限（コマンド・Button・Modal）
 # --------------------------------------------------------------------------- #
-def _command_source() -> ast.Module:
-    return ast.parse((ROOT / "cogs" / "backup.py").read_text(encoding="utf-8"))
+def _command_source_text() -> str:
+    """`cogs/backup/` パッケージの全モジュールを連結したソース。"""
+    return "\n".join(path.read_text(encoding="utf-8") for path in sorted((ROOT / "cogs" / "backup").glob("*.py")))
+
+
+def _command_functions() -> dict[str, ast.FunctionDef | ast.AsyncFunctionDef]:
+    functions: dict[str, ast.FunctionDef | ast.AsyncFunctionDef] = {}
+    for path in sorted((ROOT / "cogs" / "backup").glob("*.py")):
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        for node in ast.walk(tree):
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                functions.setdefault(node.name, node)
+    return functions
 
 
 def _decorator_names(node: ast.AST) -> set[str]:
@@ -1025,10 +1036,7 @@ def _decorator_names(node: ast.AST) -> set[str]:
 
 
 def test_restore_command_is_guild_owner_only_and_hybrid(bot):
-    tree = _command_source()
-    functions = {
-        node.name: node for node in ast.walk(tree) if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
-    }
+    functions = _command_functions()
     names = _decorator_names(functions["restore_command"])
     assert "guild_owner_only" in names
     assert "has_guild_permissions" not in names  # manage_guild では実行できない
@@ -1038,7 +1046,7 @@ def test_restore_command_is_guild_owner_only_and_hybrid(bot):
 
 
 def test_restore_view_is_persistent_and_checks_the_owner_on_every_press():
-    source = (ROOT / "cogs" / "backup.py").read_text(encoding="utf-8")
+    source = _command_source_text()
     assert "backup:restore:confirm" in source and "backup:restore:cancel" in source
     assert "backup:restore:id" in source
     # 押されたときに、その場の guild.owner_id で再確認する。
