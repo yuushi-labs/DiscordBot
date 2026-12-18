@@ -689,6 +689,23 @@ async def apply_guild_settings(
     )
 
 
+def _internal_redirect_path(target: str) -> str | None:
+    """同一サイト内の相対パスなら `path`/`query` から組み直した値を返し、そうでなければ `None`。"""
+    if not target or not target.startswith("/") or target.startswith("//"):
+        return None
+    if "\\" in target:
+        return None
+    if any(ord(char) < 0x20 or ord(char) == 0x7F for char in target):
+        return None
+    parts = urlsplit(target)
+    if parts.scheme or parts.netloc or parts.path.startswith("//"):
+        return None
+    rebuilt = "/" + parts.path.lstrip("/")
+    if parts.query:
+        rebuilt = rebuilt + "?" + parts.query
+    return rebuilt
+
+
 def _safe_redirect_url(target: str, *, default: str = "/") -> str:
     """`RedirectResponse` に渡すリダイレクト先を同一サイト内の相対パスに限定する。
 
@@ -700,22 +717,18 @@ def _safe_redirect_url(target: str, *, default: str = "/") -> str:
     - 改行・タブを含む制御文字（0x00–0x1F, 0x7F）を含まない（ヘッダーへの注入も防ぐ）
     - `urlsplit` の結果に scheme や netloc を持たない
 
-    不正な値は `default`（既定 `/`）を返す。許可した値も `urlsplit` の `path` と `query` から
-    常に `/` 始まりで組み直す（フラグメントなどは落とす）。
+    不正な値は `default`（既定 `/`）を返す。`default` 自体も同じ基準で検証し、それも不正なら
+    最後は定数の `/` に戻す。拒否したときは警告ログを残す（値を 200 文字までに切って `%r` で出す）。
     """
-    if not target or not target.startswith("/") or target.startswith("//"):
-        return default
-    if "\\" in target:
-        return default
-    if any(ord(char) < 0x20 or ord(char) == 0x7F for char in target):
-        return default
-    parts = urlsplit(target)
-    if parts.scheme or parts.netloc or parts.path.startswith("//"):
-        return default
-    rebuilt = "/" + parts.path.lstrip("/")
-    if parts.query:
-        rebuilt = rebuilt + "?" + parts.query
-    return rebuilt
+    path = _internal_redirect_path(target)
+    if path is not None:
+        return path
+    logger.warning("安全でないリダイレクト先を拒否しました: target=%r", target[:200])
+    fallback = _internal_redirect_path(default)
+    if fallback is not None:
+        return fallback
+    logger.warning("リダイレクトの既定先も安全でないため / へ戻します: default=%r", default[:200])
+    return "/"
 
 
 def _redirect(target: str, *, default: str = "/") -> RedirectResponse:

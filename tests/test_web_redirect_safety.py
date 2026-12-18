@@ -123,6 +123,25 @@ def test_safe_redirect_url_uses_given_default():
     assert _safe_redirect_url("/\\evil.example", default="/login") == "/login"
 
 
+def test_safe_redirect_url_rejects_unsafe_default_too(caplog):
+    """`default` に外部 URL を渡しても、フォールバックは必ず内部の `/` になる。"""
+    with caplog.at_level("WARNING", logger="web.app"):
+        assert _safe_redirect_url("https://evil.example", default="https://evil.example/away") == "/"
+        assert _safe_redirect_url("https://evil.example", default="//evil.example") == "/"
+    messages = [record.getMessage() for record in caplog.records]
+    assert any("安全でないリダイレクト先を拒否しました" in message for message in messages)
+    assert any("既定先も安全でない" in message for message in messages)
+
+
+def test_safe_redirect_url_logs_rejection_with_truncated_target(caplog):
+    long_target = "https://evil.example/" + "a" * 500
+    with caplog.at_level("WARNING", logger="web.app"):
+        assert _safe_redirect_url(long_target) == "/"
+    message = caplog.records[-1].getMessage()
+    assert "安全でないリダイレクト先を拒否しました" in message
+    assert len(message) < 400
+
+
 @pytest.mark.parametrize(
     ("target", "expected"),
     [
