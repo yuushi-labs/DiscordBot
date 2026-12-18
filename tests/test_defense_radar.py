@@ -568,3 +568,321 @@ def test_describe_changes_covers_every_field():
     assert "猶予時間: 10 分 → 0 秒" in joined
     assert "低バンドのしきい値: 30 → 40" in joined
     assert "アカウント年齢: 25 点（ON）" in joined
+
+
+# --------------------------------------------------------------------------- #
+# レビュー対応（カテゴリ上限・厳密な真偽値・ログチャンネルの解除・重複参加・
+# 証拠の追記・判断の確保・時間付き隔離）
+# --------------------------------------------------------------------------- #
+async def test_category_caps_are_configurable_and_used(db: Database):
+    saved, changes = await radar.update_settings(db, 1, category_caps={"velocity": 5})
+    assert saved.category_caps["velocity"] == 5
+    assert saved.category_caps["account"] == radar.CATEGORY_CAPS["account"]
+    assert "category_caps" in changes
+    facts = radar.SignalFacts(account_age_hours=1, has_avatar=False, joins_10m=9)
+    breakdown = radar.score_facts(facts, saved)
+    by_key = {item.key: item.points for item in breakdown.items}
+    assert by_key["join_burst"] == 5, "設定したカテゴリ上限で打ち切る"
+    with pytest.raises(radar.RadarError):
+        await radar.update_settings(db, 1, category_caps={"unknown": 5})
+    with pytest.raises(radar.RadarError):
+        await radar.update_settings(db, 1, category_caps={"account": 101})
+    assert "カテゴリ上限" in "\n".join(radar.describe_changes(changes))
+
+
+async def test_strict_booleans_do_not_treat_false_strings_as_true(db: Database):
+    # `"false"` は False（`bool("false")` の True にしない）。読めない値は拒否する。
+    saved, _ = await radar.update_settings(db, 1, enabled="false")
+    assert saved.enabled is False
+    saved, _ = await radar.update_settings(
+        db,
+        1,
+        bands={"low": {"enabled": "false", "auto_release": "no"}},
+        signal_weights={"new_account": {"enabled": "off"}},
+    )
+    assert saved.bands[radar.BAND_LOW].enabled is False
+    assert saved.bands[radar.BAND_LOW].auto_release is False
+    assert saved.signal_enabled("new_account") is False
+    with pytest.raises(radar.RadarError):
+        await radar.update_settings(db, 1, enabled="maybe")
+    with pytest.raises(radar.RadarError):
+        await radar.update_settings(db, 1, bands={"low": {"enabled": "maybe"}})
+    with pytest.raises(radar.RadarError):
+        await radar.update_settings(db, 1, signal_weights={"new_account": {"enabled": 2}})
+
+
+async def test_log_channel_can_be_cleared(db: Database):
+    saved, _ = await radar.update_settings(db, 1, log_channel_id=555)
+    assert saved.log_channel_id == 555
+    # 引数を渡さないときは変えない。
+    kept, _ = await radar.update_settings(db, 1, enabled=True)
+    assert kept.log_channel_id == 555
+    cleared, _ = await radar.update_settings(db, 1, log_channel_id=None)
+    assert cleared.log_channel_id is None
+
+
+async def test_record_join_does_not_inflate_the_burst_count(db: Database):
+    now = datetime.now(UTC)
+    joined = now - timedelta(seconds=10)
+    first = await radar.record_join(db, 1, 100, joined_at=joined, now=now)
+    again = await radar.record_join(db, 1, 100, joined_at=joined, now=now)
+    assert first.joins_10m == 1
+    assert again.joins_10m == 1, "同じ参加を数え直して急増を水増ししない"
+
+
+async def test_live_join_burst_scores_with_recorded_joins(db: Database):
+    now = datetime.now(UTC)
+    for other in range(200, 205):
+        await radar.record_join(db, 1, other, joined_at=now, now=now)
+    decision = await radar.evaluate_join(
+        db, 1, 300, facts=radar.SignalFacts(account_age_hours=500, has_avatar=True), joined_at=now, now=now
+    )
+    assert decision.breakdown.total >= 25, "直近 10 分の参加数が採点に使われる"
+    assert any(item.key == "join_burst" for item in decision.breakdown.items)
+
+
+async def test_evidence_respects_category_caps_and_keeps_settled_incidents(db: Database):
+    await radar.update_settings(db, 1, enabled=True, preset=radar.PRESET_STRICT)
+    now = datetime.now(UTC)
+    decision = await radar.evaluate_join(
+        db, 1, 100, facts=radar.SignalFacts(account_age_hours=2, has_avatar=False), joined_at=now, now=now
+    )
+    assert decision.incident is not None
+    # 同じカテゴリのシグナルを後から足しても、上限を超えない。
+    updated = await radar.evaluate_join(
+        db,
+        1,
+        100,
+        facts=radar.SignalFacts(account_age_hours=2, has_avatar=False, verify_failures=3),
+        joined_at=now,
+        now=now,
+    )
+    assert updated.incident is not None
+    account = [item for item in updated.incident.signals if item.get("category") == "account"]
+    assert sum(int(item["points"]) for item in account) <= radar.CATEGORY_CAPS["account"]
+    assert updated.incident.id == decision.incident.id
+    # 判断済みのインシデントは、あとから参加し直しても内容を書き換えない。
+    settled = await radar.settle(db, 1, decision.incident.id, status=radar.STATUS_DISMISSED, actor_id=1, note="誤検知")
+    assert settled is not None
+    again = await radar.evaluate_join(
+        db,
+        1,
+        100,
+        facts=radar.SignalFacts(account_age_hours=1, has_avatar=False, joins_10m=9, verify_failures=5),
+        joined_at=now,
+        now=now,
+    )
+    assert again.incident is not None
+    assert again.incident.status == radar.STATUS_DISMISSED
+    assert again.incident.score == settled.score
+    assert again.plan.evidence_only is True, "判断済みは処置・キュー投稿をしない"
+
+
+async def test_new_evidence_updates_the_open_incident_action(db: Database):
+    await radar.update_settings(
+        db,
+        1,
+        enabled=True,
+        shadow_mode=False,
+        grace_seconds=0,
+        preset=radar.PRESET_STRICT,
+        bands={"high": {"require_mod_approval": False, "action": radar.ACTION_QUARANTINE}},
+    )
+    now = datetime.now(UTC)
+    first = await radar.evaluate_join(db, 1, 100, facts=radar.SignalFacts(account_age_hours=2), joined_at=now, now=now)
+    assert first.incident is not None
+    assert first.incident.action == radar.ACTION_QUEUE
+    escalated = await radar.evaluate_join(
+        db,
+        1,
+        100,
+        facts=radar.SignalFacts(
+            account_age_hours=1, has_avatar=False, joins_10m=9, verify_failures=5, prior_actions_30d=1
+        ),
+        joined_at=now,
+        now=now,
+    )
+    assert escalated.incident is not None
+    assert escalated.incident.band == radar.BAND_HIGH
+    assert escalated.incident.action == radar.ACTION_QUARANTINE, "上がったバンドの動作へ更新する"
+
+
+def test_extra_verify_is_queued_not_executed():
+    settings = _settings(shadow_mode=False, grace_seconds=0)
+    settings.bands[radar.BAND_MID].action = radar.ACTION_EXTRA_VERIFY
+    settings.bands[radar.BAND_MID].require_mod_approval = False
+    plan = radar.action_plan(settings, radar.BAND_MID)
+    assert plan.execute is False and plan.queued is True and plan.needs_verify is True
+
+
+async def test_claim_allows_only_one_moderator(db: Database):
+    await radar.update_settings(db, 1, enabled=True, preset=radar.PRESET_STRICT)
+    decision = await radar.evaluate_join(
+        db, 1, 100, facts=radar.SignalFacts(account_age_hours=2, joins_10m=6), joined_at=datetime.now(UTC)
+    )
+    assert decision.incident is not None
+    first = await radar.claim(db, 1, decision.incident.id, actor_id=1)
+    assert first is not None and first.status == radar.STATUS_APPROVING
+    assert await radar.claim(db, 1, decision.incident.id, actor_id=2) is None
+    # 処置できなければ未対応へ戻し、もう一度確保できる。
+    assert await radar.release_claim(db, 1, decision.incident.id) is True
+    assert await radar.claim(db, 1, decision.incident.id, actor_id=2) is not None
+
+
+async def test_stale_approving_can_be_reclaimed(db: Database):
+    await radar.update_settings(db, 1, enabled=True, preset=radar.PRESET_STRICT)
+    decision = await radar.evaluate_join(
+        db, 1, 100, facts=radar.SignalFacts(account_age_hours=2, joins_10m=6), joined_at=datetime.now(UTC)
+    )
+    assert decision.incident is not None
+    old = datetime.now(UTC) - timedelta(seconds=radar.STALE_APPROVING_SECONDS + 60)
+    assert await radar.claim(db, 1, decision.incident.id, actor_id=1, now=old) is not None
+    later = datetime.now(UTC)
+    assert await radar.claim(db, 1, decision.incident.id, actor_id=2, now=later) is not None
+
+
+async def test_releases_are_scheduled_and_finished(db: Database):
+    await radar.update_settings(db, 1, enabled=True, preset=radar.PRESET_STRICT)
+    now = datetime.now(UTC)
+    decision = await radar.evaluate_join(
+        db, 1, 100, facts=radar.SignalFacts(account_age_hours=2, joins_10m=6), joined_at=now, now=now
+    )
+    assert decision.incident is not None
+    release_id = await radar.schedule_release(
+        db,
+        guild_id=1,
+        incident_id=decision.incident.id,
+        user_id=100,
+        action=radar.ACTION_QUARANTINE,
+        role_id=44,
+        release_at=now + timedelta(minutes=10),
+    )
+    assert await radar.due_releases(db, now=now) == [], "まだ期限前"
+    due = await radar.due_releases(db, now=now + timedelta(minutes=11))
+    assert [item.id for item in due] == [release_id]
+    assert await radar.finish_release(db, release_id, status="done") is True
+    assert await radar.due_releases(db, now=now + timedelta(minutes=12)) == []
+    with pytest.raises(radar.RadarError):
+        await radar.finish_release(db, release_id, status="unknown")
+
+
+async def test_scheduling_a_new_release_supersedes_the_old_one(db: Database):
+    now = datetime.now(UTC)
+    first = await radar.schedule_release(
+        db,
+        guild_id=1,
+        incident_id=1,
+        user_id=100,
+        action=radar.ACTION_QUARANTINE,
+        role_id=44,
+        release_at=now + timedelta(minutes=10),
+    )
+    assert first
+    await radar.schedule_release(
+        db,
+        guild_id=1,
+        incident_id=1,
+        user_id=100,
+        action=radar.ACTION_QUARANTINE,
+        role_id=44,
+        release_at=now + timedelta(minutes=20),
+    )
+    due = await radar.due_releases(db, now=now + timedelta(minutes=15))
+    assert due == [], "古い予定は解除し、新しい予定だけを残す"
+
+
+def test_action_config_problem_checks_permissions_and_role_hierarchy():
+    settings = _settings()
+    assert (
+        radar.action_config_problem(
+            settings,
+            bot_permissions=radar.PERMISSION_ADMINISTRATOR,
+            bot_top_role_position=50,
+            quarantine_role_id=44,
+            quarantine_role_position=10,
+        )
+        is None
+    )
+    assert "ロールの管理" in (
+        radar.action_config_problem(
+            settings,
+            bot_permissions=0,
+            bot_top_role_position=50,
+            quarantine_role_id=44,
+            quarantine_role_position=10,
+        )
+        or ""
+    )
+    assert "隔離ロールが未設定" in (
+        radar.action_config_problem(
+            settings,
+            bot_permissions=radar.PERMISSION_ADMINISTRATOR,
+            bot_top_role_position=50,
+            quarantine_role_id=None,
+            quarantine_role_position=None,
+        )
+        or ""
+    )
+    assert "Bot の最上位ロール以上" in (
+        radar.action_config_problem(
+            settings,
+            bot_permissions=radar.PERMISSION_ADMINISTRATOR,
+            bot_top_role_position=5,
+            quarantine_role_id=44,
+            quarantine_role_position=10,
+        )
+        or ""
+    )
+    # 無効なら検証しない（有効化のときに確かめる）。
+    assert (
+        radar.action_config_problem(
+            _settings(enabled=False),
+            bot_permissions=0,
+            bot_top_role_position=None,
+            quarantine_role_id=None,
+            quarantine_role_position=None,
+        )
+        is None
+    )
+    # タイムアウトだけの構成は「メンバーをタイムアウト」を求める。
+    timeout_only = _settings()
+    for band in timeout_only.band_list:
+        band.action = radar.ACTION_TIMEOUT
+        band.duration_seconds = 600
+        band.require_mod_approval = False
+    assert "タイムアウト" in (
+        radar.action_config_problem(
+            timeout_only,
+            bot_permissions=radar.PERMISSION_MANAGE_ROLES,
+            bot_top_role_position=50,
+            quarantine_role_id=None,
+            quarantine_role_position=None,
+        )
+        or ""
+    )
+
+
+async def test_update_settings_rejects_an_unusable_action_configuration(db: Database):
+    with pytest.raises(radar.RadarError):
+        await radar.update_settings(
+            db,
+            1,
+            enabled=True,
+            validate_actions=True,
+            bot_permissions=0,
+            bot_top_role_position=50,
+            quarantine_role_id=44,
+            quarantine_role_position=10,
+        )
+    assert await radar.has_settings(db, 1) is False
+    saved, _ = await radar.update_settings(
+        db,
+        1,
+        enabled=True,
+        validate_actions=True,
+        bot_permissions=radar.PERMISSION_ADMINISTRATOR,
+        bot_top_role_position=50,
+        quarantine_role_id=44,
+        quarantine_role_position=10,
+    )
+    assert saved.enabled is True

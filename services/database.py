@@ -1012,6 +1012,8 @@ CREATE TABLE IF NOT EXISTS setup_blocked (
 #   シミュレーションプレビューが新しい重みを当て直せるようにする（`UNIQUE (guild_id,
 #   user_id, joined_at)` で同じ参加を二度数えない）。
 # - `radar_audit_logs` はパネル / Web からの設定変更とキューの判断の監査ログ。
+# - `radar_releases` は時間付きの隔離（`auto_release`）の解除予定。再起動しても
+#   `due_releases()` で期限到来分を拾えるよう DB に残し、解除できたものだけ `done` にする。
 SCHEMA_V29 = """
 CREATE TABLE IF NOT EXISTS radar_settings (
     guild_id         INTEGER PRIMARY KEY,
@@ -1023,6 +1025,7 @@ CREATE TABLE IF NOT EXISTS radar_settings (
     notify_role_ids  TEXT    NOT NULL DEFAULT '[]',
     grace_seconds    INTEGER NOT NULL DEFAULT 600,
     signal_weights   TEXT    NOT NULL DEFAULT '{}',
+    category_caps    TEXT    NOT NULL DEFAULT '{}',
     revision         INTEGER NOT NULL DEFAULT 1,
     created_at       TEXT    NOT NULL,
     updated_at       TEXT    NOT NULL,
@@ -1095,6 +1098,22 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_radar_join_events_once
     ON radar_join_events (guild_id, user_id, joined_at);
 CREATE INDEX IF NOT EXISTS idx_radar_join_events_recent
     ON radar_join_events (guild_id, created_at);
+CREATE TABLE IF NOT EXISTS radar_releases (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    guild_id    INTEGER NOT NULL,
+    incident_id INTEGER NOT NULL,
+    user_id     INTEGER NOT NULL,
+    action      TEXT    NOT NULL,
+    role_id     INTEGER,
+    release_at  TEXT    NOT NULL,
+    status      TEXT    NOT NULL DEFAULT 'pending',
+    created_at  TEXT    NOT NULL,
+    updated_at  TEXT    NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_radar_releases_due
+    ON radar_releases (status, release_at);
+CREATE INDEX IF NOT EXISTS idx_radar_releases_incident
+    ON radar_releases (incident_id);
 CREATE TABLE IF NOT EXISTS radar_audit_logs (
     id         INTEGER PRIMARY KEY AUTOINCREMENT,
     guild_id   INTEGER NOT NULL,

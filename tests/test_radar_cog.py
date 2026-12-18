@@ -950,3 +950,239 @@ async def test_member_join_executes_or_queues_when_shadow_is_off(bot, db, monkey
     assert added and added[0][0] is role
     incidents = await radar.recent_incidents(db, 1)
     assert incidents and incidents[0].status == radar.STATUS_APPROVED
+
+
+# --------------------------------------------------------------------------- #
+# レビュー対応（パネルの ON/OFF・除外ロール・ログチャンネル、根拠の権限、
+# 現在の設定での承認、判断の確保、通知先、キューに載せる条件、自動解除）
+# --------------------------------------------------------------------------- #
+async def test_panel_handlers_toggle_enabled_exempt_roles_and_log_channel(bot, db, manager):
+    cog = bot.get_cog("Radar")
+    assert cog is not None
+    await guild_settings.update_settings(db, 1, quarantine_role_id=44)
+    role = SimpleNamespace(id=44, position=1, name="隔離", mention="<@&44>")
+    guild = _guild(roles=[role])
+    guild.me = SimpleNamespace(top_role=SimpleNamespace(position=50), guild_permissions=SimpleNamespace(value=8))
+    interaction = _interaction(bot, guild)
+    await cog.handle_panel_enabled(interaction)
+    assert (await radar.get_settings(db, 1)).enabled is True
+    assert interaction.response.edits
+    interaction = _interaction(bot, guild)
+    await cog.handle_panel_exempt(interaction, [11, 12])
+    assert (await radar.get_settings(db, 1)).exempt_role_ids == [11, 12]
+    interaction = _interaction(bot, guild)
+    await cog.handle_panel_exempt(interaction, [])
+    assert (await radar.get_settings(db, 1)).exempt_role_ids == []
+    interaction = _interaction(bot, guild)
+    await cog.handle_panel_log(interaction, 55)
+    assert (await radar.get_settings(db, 1)).log_channel_id == 55
+    interaction = _interaction(bot, guild)
+    await cog.handle_panel_log(interaction, None)
+    assert (await radar.get_settings(db, 1)).log_channel_id is None
+    actions = {entry.action for entry in await radar.list_audit(db, 1)}
+    assert {"radar.settings.enabled", "radar.settings.exempt_roles", "radar.settings.log_channel"} <= actions
+
+
+async def test_panel_handlers_save_with_the_current_revision(bot, db, manager):
+    cog = bot.get_cog("Radar")
+    assert cog is not None
+    await radar.update_settings(db, 1, enabled=True)
+    before = await radar.get_settings(db, 1)
+    interaction = _interaction(bot, _guild())
+    await cog.handle_panel_log(interaction, 55)
+    after = await radar.get_settings(db, 1)
+    assert after.log_channel_id == 55
+    assert after.revision == before.revision + 1
+    assert interaction.response.edits
+
+
+async def test_queue_evidence_requires_a_moderator(bot, db):
+    cog = bot.get_cog("Radar")
+    assert cog is not None
+    _, incident = await _queued_incident(bot, db)
+    interaction = _interaction(bot, _guild())
+    await cog.handle_queue_evidence(interaction, incident)
+    assert "権限がありません" in str(interaction.response.messages[0]["embed"].title)
+
+
+async def test_queue_approve_rechecks_the_current_settings(bot, db, manager):
+    cog, incident = await _queued_incident(bot, db, shadow_mode=False)
+    # キューを作ったあとにシャドウ運用へ切り替える（古いキューから処置できないこと）。
+    await radar.update_settings(db, 1, shadow_mode=True)
+    member = _member(id=100)
+    interaction = _interaction(bot, _guild(members={100: member}), message=_FakeMessage(77))
+    await cog.handle_queue_action(interaction, incident, action="approve")
+    assert "自動処置は行っていません" in str(interaction.response.messages[0]["embed"].description)
+    stored = await radar.get_incident(db, 1, incident.id)
+    assert stored is not None and stored.status == radar.STATUS_APPROVED
+
+
+async def test_second_approval_is_refused_while_the_first_is_in_progress(bot, db, manager):
+    cog = bot.get_cog("Radar")
+    assert cog is not None
+    _, incident = await _queued_incident(bot, db, shadow_mode=False)
+    claimed = await radar.claim(db, 1, incident.id, actor_id=1)
+    assert claimed is not None
+    interaction = _interaction(bot, _guild(members={100: _member(id=100)}), message=_FakeMessage(77))
+    await cog.handle_queue_action(interaction, claimed, action="approve")
+    assert "すでに処理中" in str(interaction.response.messages[0]["embed"].title)
+
+
+async def test_announce_queue_uses_the_band_channel_and_does_not_duplicate(bot, db, monkeypatch):
+    cog = bot.get_cog("Radar")
+    assert cog is not None
+    monkeypatch.setitem(cog.announce_queue.__globals__, "_is_text_channel", lambda channel: True)
+    await radar.update_settings(db, 1, enabled=True, preset=radar.PRESET_STRICT, log_channel_id=55)
+    await radar.update_settings(db, 1, bands={"mid": {"notify_channel_id": 66}})
+    decision = await radar.evaluate_join(
+        db, 1, 100, facts=radar.SignalFacts(account_age_hours=2, joins_10m=6), joined_at=datetime.now(UTC)
+    )
+    assert decision.incident is not None and decision.incident.band == radar.BAND_MID
+    channels = {55: _channel(55), 66: _channel(66)}
+    guild = SimpleNamespace(
+        id=1,
+        name="テストサーバー",
+        get_channel=lambda channel_id: channels.get(channel_id),
+        get_role=lambda role_id: None,
+    )
+    await cog.announce_queue(guild, decision.incident)
+    assert channels[66].sent, "バンド別の通知先へ投稿する"
+    assert not channels[55].sent
+    refreshed = await radar.get_incident(db, 1, decision.incident.id)
+    assert refreshed is not None and refreshed.message_id
+    await cog.announce_queue(guild, refreshed)
+    assert len(channels[66].sent) == 1, "同じインシデントを二重に投稿しない"
+
+
+async def test_below_threshold_joins_do_not_post_to_the_queue(bot, db, monkeypatch):
+    cog = bot.get_cog("Radar")
+    assert cog is not None
+    monkeypatch.setitem(cog.announce_queue.__globals__, "_is_text_channel", lambda channel: True)
+    await radar.update_settings(db, 1, enabled=True, preset=radar.PRESET_STRICT, log_channel_id=55)
+    channel = _channel(55)
+    now = datetime.now(UTC)
+    member = SimpleNamespace(
+        id=200,
+        bot=False,
+        guild=SimpleNamespace(
+            id=1,
+            name="テストサーバー",
+            owner_id=999,
+            me=SimpleNamespace(top_role=SimpleNamespace(position=50)),
+            get_channel=lambda channel_id: channel if channel_id == 55 else None,
+            get_role=lambda role_id: None,
+        ),
+        guild_permissions=SimpleNamespace(administrator=False, manage_guild=False),
+        top_role=SimpleNamespace(position=1, name="メンバー"),
+        roles=[],
+        created_at=now - timedelta(days=400),
+        joined_at=now,
+        avatar="avatar",
+        guild_avatar=None,
+        timed_out_until=None,
+    )
+    await cog.on_member_join(member)
+    assert await radar.recent_incidents(db, 1) != [], "記録はする"
+    assert channel.sent == [], "しきい値に届いていない参加はキューに投稿しない"
+
+
+async def test_failed_automatic_action_is_queued(bot, db, monkeypatch):
+    cog = bot.get_cog("Radar")
+    assert cog is not None
+    monkeypatch.setitem(cog.announce_queue.__globals__, "_is_text_channel", lambda channel: True)
+    await radar.update_settings(
+        db, 1, enabled=True, shadow_mode=False, grace_seconds=0, preset=radar.PRESET_STRICT, log_channel_id=55
+    )
+    await radar.update_settings(
+        db, 1, bands={"high": {"require_mod_approval": False, "action": radar.ACTION_QUARANTINE}}
+    )
+    # 隔離ロールが未設定 → 自動処置は失敗し、要確認キューに載る。
+    await guild_settings.update_settings(db, 1, quarantine_role_id=None)
+    channel = _channel(55)
+    now = datetime.now(UTC)
+    member = SimpleNamespace(
+        id=100,
+        bot=False,
+        guild=SimpleNamespace(
+            id=1,
+            name="テストサーバー",
+            owner_id=999,
+            me=SimpleNamespace(top_role=SimpleNamespace(position=50)),
+            get_channel=lambda channel_id: channel if channel_id == 55 else None,
+            get_role=lambda role_id: None,
+        ),
+        guild_permissions=SimpleNamespace(administrator=False, manage_guild=False),
+        top_role=SimpleNamespace(position=1, name="メンバー"),
+        roles=[],
+        created_at=now - timedelta(hours=1),
+        joined_at=now,
+        avatar=None,
+        guild_avatar=None,
+        timed_out_until=None,
+    )
+    for other in range(200, 205):
+        await radar.record_join(db, 1, other, joined_at=now, now=now)
+    await db.write(
+        "INSERT INTO punishments (guild_id, user_id, moderator_id, action, reason, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+        (1, 100, 2, "warn", "テスト", now.isoformat()),
+    )
+    await db.write(
+        "INSERT INTO verify_challenges (guild_id, user_id, question, answer, attempts, created_at, expires_at) "
+        "VALUES (?, ?, '1+1', '2', 5, ?, ?)",
+        (1, 100, now.isoformat(), now.isoformat()),
+    )
+    await cog.on_member_join(member)
+    incidents = await radar.recent_incidents(db, 1)
+    assert incidents and incidents[0].queued == 1
+    assert channel.sent, "処置できなかったことをキューで知らせる"
+    actions = {entry.action for entry in await radar.list_audit(db, 1)}
+    assert "radar.action.failed" in actions
+
+
+async def test_release_due_removes_the_quarantine_role(bot, db, monkeypatch):
+    cog = bot.get_cog("Radar")
+    assert cog is not None
+    _, incident = await _queued_incident(bot, db)
+    now = datetime.now(UTC)
+    release_id = await radar.schedule_release(
+        db,
+        guild_id=1,
+        incident_id=incident.id,
+        user_id=100,
+        action=radar.ACTION_QUARANTINE,
+        role_id=44,
+        release_at=now - timedelta(seconds=1),
+    )
+    role = SimpleNamespace(id=44, position=1, name="隔離", mention="<@&44>", permissions=SimpleNamespace(value=0))
+    removed: list[Any] = []
+
+    class _Target:
+        id = 100
+        roles = [role]
+
+        async def remove_roles(self, target_role, reason=""):
+            removed.append((target_role, reason))
+
+    target = _Target()
+    guild = SimpleNamespace(id=1, get_member=lambda user_id: target, get_role=lambda role_id: role)
+    monkeypatch.setattr(bot, "get_guild", lambda guild_id: guild if guild_id == 1 else None)
+    processed = await cog.release_due()
+    assert processed == 1
+    assert removed and removed[0][0] is role
+    assert await radar.due_releases(db, now=now) == []
+    assert release_id
+    actions = {entry.action for entry in await radar.list_audit(db, 1)}
+    assert "radar.release" in actions
+
+
+async def test_enabling_is_refused_when_the_bot_cannot_apply_the_actions(bot, db, manager):
+    cog = bot.get_cog("Radar")
+    assert cog is not None
+    # Bot に「ロールの管理」が無く、隔離ロールも未設定 → 有効化（＝実処置の構成）を保存しない。
+    guild = _guild()
+    guild.me = SimpleNamespace(top_role=SimpleNamespace(position=50), guild_permissions=SimpleNamespace(value=0))
+    interaction = _interaction(bot, guild)
+    await cog.handle_panel_enabled(interaction)
+    assert (await radar.get_settings(db, 1)).enabled is False
+    message = interaction.response.messages[0]["embed"].description
+    assert "ロールの管理" in message

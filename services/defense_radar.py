@@ -72,6 +72,10 @@ ACTION_PERMISSIONS: dict[str, str] = {
     ACTION_QUARANTINE: "manage_roles",
     ACTION_TIMEOUT: "moderate_members",
 }
+# Discord の権限ビット（`discord.Permissions` を使わず、Web 側の数値スナップショットと共有する）。
+PERMISSION_ADMINISTRATOR = 1 << 3
+PERMISSION_MANAGE_ROLES = 1 << 28
+PERMISSION_MODERATE_MEMBERS = 1 << 40
 ACTION_PERMISSION_LABELS: dict[str, str] = {
     ACTION_LOG_ONLY: "",
     ACTION_QUEUE: "",
@@ -93,13 +97,19 @@ PRESET_LABELS: dict[str, str] = {
 }
 
 STATUS_OPEN = "open"
+STATUS_APPROVING = "approving"
 STATUS_APPROVED = "approved"
 STATUS_DISMISSED = "dismissed"
 STATUS_LABELS: dict[str, str] = {
     STATUS_OPEN: "要確認",
+    STATUS_APPROVING: "対応中",
     STATUS_APPROVED: "対応済み（正しかった）",
     STATUS_DISMISSED: "問題なし",
 }
+# 判断を確定できる状態（`approving` は確保した人が確定する）。
+SETTLEABLE_STATUSES: tuple[str, ...] = (STATUS_OPEN, STATUS_APPROVING)
+# `approving` のまま残った判断（処理の中断）を、やり直せるように戻すまでの時間。
+STALE_APPROVING_SECONDS = 5 * 60
 FEEDBACK_CORRECT = "correct"
 FEEDBACK_FALSE_POSITIVE = "false_positive"
 FEEDBACK_LABELS: dict[str, str] = {
@@ -143,6 +153,8 @@ RECENT_JOIN_SECONDS = 10 * 60
 
 _SIGNAL_JSON_DEFAULT = "[]"
 _FACTS_JSON_DEFAULT = "{}"
+# 「引数を渡していない」と「明示的な None（消す）」を区別するための印。
+_UNSET: object = object()
 
 
 @dataclass(frozen=True, slots=True)
@@ -258,6 +270,7 @@ class RadarSettings:
     notify_role_ids: list[int] = field(default_factory=list)
     grace_seconds: int = DEFAULT_GRACE_SECONDS
     signal_weights: dict[str, dict[str, Any]] = field(default_factory=dict)
+    category_caps: dict[str, int] = field(default_factory=dict)
     revision: int = 0
     created_at: str = ""
     updated_at: str = ""
@@ -282,6 +295,16 @@ class RadarSettings:
     def signal_enabled(self, key: str) -> bool:
         entry = self.signal_weights.get(key) or {}
         return bool(entry.get("enabled", True))
+
+    def cap(self, category: str) -> int:
+        """カテゴリ上限（未設定なら既定値）。"""
+        value = self.category_caps.get(category)
+        if value is None:
+            return CATEGORY_CAPS.get(category, MAX_SCORE)
+        try:
+            return max(0, min(MAX_SCORE, int(value)))
+        except (TypeError, ValueError):
+            return CATEGORY_CAPS.get(category, MAX_SCORE)
 
     @property
     def band_list(self) -> list[BandSettings]:
@@ -678,9 +701,54 @@ def default_settings(guild_id: int) -> RadarSettings:
         notify_role_ids=[],
         grace_seconds=DEFAULT_GRACE_SECONDS,
         signal_weights=default_signal_weights(),
+        category_caps=dict(CATEGORY_CAPS),
         revision=0,
         bands=default_bands(PRESET_STANDARD),
     )
+
+
+_TRUE_WORDS = {"1", "true", "yes", "on", "はい"}
+_FALSE_WORDS = {"0", "false", "no", "off", "いいえ"}
+
+
+def coerce_bool(value: object, *, field_name: str) -> bool:
+    """真偽値を厳密に読む（`"false"` を True にしない）。
+
+    JSON の `true` / `false`、フォームの `1` / `0`、`yes` / `no` / `on` / `off` だけを受け付け、
+    それ以外（`"false"` 以外の文字列・数値の 2 以上・None）は `RadarError` にする。
+    """
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, int):
+        if value in (0, 1):
+            return bool(value)
+        raise RadarError(f"{field_name}は true / false で指定してください。")
+    text = str(value or "").strip().lower()
+    if text in _TRUE_WORDS:
+        return True
+    if text in _FALSE_WORDS:
+        return False
+    raise RadarError(f"{field_name}は true / false で指定してください。")
+
+
+def validate_category_caps(value: object) -> dict[str, int]:
+    """カテゴリ上限を検証する（0〜100・知らないカテゴリは拒否・未指定は既定値）。"""
+    caps = dict(CATEGORY_CAPS)
+    if value is None:
+        return caps
+    if not isinstance(value, Mapping):
+        raise RadarError("カテゴリ上限の指定が正しくありません。")
+    for raw_key, raw_value in value.items():
+        key = str(raw_key).strip()
+        if key not in CATEGORY_CAPS:
+            raise RadarError(f"知らないカテゴリです: {key}")
+        if isinstance(raw_value, bool) or raw_value is None:
+            raise RadarError(f"{_category_label(key)}の上限は 0〜{MAX_SCORE} の整数で指定してください。")
+        number = _int_or_zero(raw_value)
+        if str(raw_value).strip() == "" or not (0 <= number <= MAX_SCORE):
+            raise RadarError(f"{_category_label(key)}の上限は 0〜{MAX_SCORE} の整数で指定してください。")
+        caps[key] = number
+    return caps
 
 
 def validate_preset(value: object) -> str:
@@ -793,7 +861,11 @@ def validate_signal_weights(value: object) -> dict[str, dict[str, Any]]:
             raise RadarError(f"知らないシグナルです: {name}")
         if isinstance(raw, Mapping):
             weight_raw = raw.get("weight", SIGNAL_BY_KEY[name].default_weight)
-            enabled = bool(raw.get("enabled", True))
+            enabled = (
+                True
+                if "enabled" not in raw
+                else coerce_bool(raw.get("enabled"), field_name=f"「{SIGNAL_BY_KEY[name].label}」を使うか")
+            )
         else:
             weight_raw, enabled = raw, True
         number = _int_or_zero(weight_raw)
@@ -828,15 +900,23 @@ def validate_bands(value: object, *, base: Mapping[str, BandSettings]) -> dict[s
         )
         result[band] = BandSettings(
             band=band,
-            enabled=current.enabled if "enabled" not in fields else bool(fields.get("enabled")),
+            enabled=(
+                current.enabled
+                if "enabled" not in fields
+                else coerce_bool(fields.get("enabled"), field_name=f"{BAND_LABELS[band]}バンドの有効")
+            ),
             threshold=threshold,
             action=action,
             duration_seconds=duration,
-            auto_release=current.auto_release if "auto_release" not in fields else bool(fields.get("auto_release")),
+            auto_release=(
+                current.auto_release
+                if "auto_release" not in fields
+                else coerce_bool(fields.get("auto_release"), field_name="自動解除")
+            ),
             require_mod_approval=(
                 current.require_mod_approval
                 if "require_mod_approval" not in fields
-                else bool(fields.get("require_mod_approval"))
+                else coerce_bool(fields.get("require_mod_approval"), field_name="Mod 承認")
             ),
             notify_channel_id=(
                 current.notify_channel_id
@@ -924,6 +1004,7 @@ async def _read_settings(conn: Any, guild_id: int) -> RadarSettings:
         notify_role_ids=[int(item) for item in _json_list(row["notify_role_ids"]) if _int_or_zero(item) > 0],
         grace_seconds=int(row["grace_seconds"]),
         signal_weights=weights,
+        category_caps=validate_category_caps(_json_dict(row["category_caps"])),
         revision=int(row["revision"]),
         created_at=str(row["created_at"]),
         updated_at=str(row["updated_at"]),
@@ -957,6 +1038,7 @@ def settings_snapshot(settings: RadarSettings) -> dict[str, Any]:
         "notify_role_ids": list(settings.notify_role_ids),
         "grace_seconds": settings.grace_seconds,
         "signal_weights": {key: dict(value) for key, value in settings.signal_weights.items()},
+        "category_caps": dict(settings.category_caps),
         "bands": {
             band: {
                 "enabled": value.enabled,
@@ -983,13 +1065,19 @@ async def update_settings(
     shadow_mode: object | None = None,
     preset: object | None = None,
     exempt_role_ids: object | None = None,
-    log_channel_id: object | None = None,
+    log_channel_id: object = _UNSET,
     notify_role_ids: object | None = None,
     grace_seconds: object | None = None,
     signal_weights: object | None = None,
+    category_caps: object | None = None,
     bands: object | None = None,
     updated_by: int | None = None,
     expected_revision: int | None = None,
+    validate_actions: bool = False,
+    bot_permissions: int | None = None,
+    bot_top_role_position: int | None = None,
+    quarantine_role_id: int | None = None,
+    quarantine_role_position: int | None = None,
 ) -> tuple[RadarSettings, dict[str, dict[str, Any]]]:
     """サーバー防衛レーダーの設定を保存する（変更点を `{項目: {"old", "new"}}` で返す）。
 
@@ -1004,8 +1092,8 @@ async def update_settings(
             raise RadarError(
                 "ほかの操作でこのサーバーのレーダー設定が変更されました。画面を読み込み直してから、もう一度お試しください。"
             )
-        new_enabled = current.enabled if enabled is None else bool(enabled)
-        new_shadow = current.shadow_mode if shadow_mode is None else bool(shadow_mode)
+        new_enabled = current.enabled if enabled is None else coerce_bool(enabled, field_name="レーダーの有効")
+        new_shadow = current.shadow_mode if shadow_mode is None else coerce_bool(shadow_mode, field_name="シャドウ運用")
         new_exempt = (
             current.exempt_role_ids
             if exempt_role_ids is None
@@ -1018,13 +1106,14 @@ async def update_settings(
         )
         new_log = (
             current.log_channel_id
-            if log_channel_id is None
+            if log_channel_id is _UNSET
             else validate_channel_id(log_channel_id, field_name="ログチャンネル")
         )
         new_grace = current.grace_seconds if grace_seconds is None else validate_grace_seconds(grace_seconds)
         new_preset = current.preset
         new_bands = {band: current.bands[band] for band in BANDS}
         new_weights = {key: dict(value) for key, value in current.signal_weights.items()}
+        new_caps = dict(current.category_caps)
         if preset is not None:
             chosen = validate_preset(preset)
             if chosen in {PRESET_LOOSE, PRESET_STANDARD, PRESET_STRICT}:
@@ -1039,6 +1128,8 @@ async def update_settings(
             new_weights = validate_signal_weights(signal_weights)
             if new_preset != PRESET_CUSTOM:
                 new_preset = PRESET_CUSTOM
+        if category_caps is not None:
+            new_caps = validate_category_caps(category_caps)
         # 個別変更を渡されても、値がそのプリセットの初期値と同じなら、プリセットを保つ
         # （画面をそのまま保存し直しただけで「カスタム」に変わらないように）。
         if new_preset == PRESET_CUSTOM and weights_equal(new_weights, default_signal_weights()):
@@ -1054,6 +1145,26 @@ async def update_settings(
                 if bands_equal(new_bands, default_bands(candidate)):
                     new_preset = candidate
                     break
+        if validate_actions:
+            # 有効なバンドの処置を Bot が実行できる構成か、保存の前に確かめる（fail-closed）。
+            prospective = RadarSettings(
+                guild_id=int(guild_id),
+                enabled=new_enabled,
+                shadow_mode=new_shadow,
+                preset=new_preset,
+                bands=new_bands,
+                signal_weights=new_weights,
+                category_caps=new_caps,
+            )
+            problem = action_config_problem(
+                prospective,
+                bot_permissions=bot_permissions,
+                bot_top_role_position=bot_top_role_position,
+                quarantine_role_id=quarantine_role_id,
+                quarantine_role_position=quarantine_role_position,
+            )
+            if problem:
+                raise RadarError(problem)
         changes: dict[str, dict[str, Any]] = {}
         for key, before, after in (
             ("enabled", current.enabled, new_enabled),
@@ -1063,6 +1174,7 @@ async def update_settings(
             ("log_channel_id", current.log_channel_id, new_log),
             ("notify_role_ids", current.notify_role_ids, new_notify),
             ("grace_seconds", current.grace_seconds, new_grace),
+            ("category_caps", current.category_caps, new_caps),
         ):
             if before != after:
                 changes[key] = {"old": before, "new": after}
@@ -1090,8 +1202,9 @@ async def update_settings(
             """
             INSERT INTO radar_settings
                 (guild_id, enabled, shadow_mode, preset, exempt_role_ids, log_channel_id,
-                 notify_role_ids, grace_seconds, signal_weights, revision, created_at, updated_at, updated_by)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?)
+                 notify_role_ids, grace_seconds, signal_weights, category_caps, revision, created_at,
+                 updated_at, updated_by)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?)
             ON CONFLICT(guild_id) DO UPDATE SET
                 enabled = excluded.enabled,
                 shadow_mode = excluded.shadow_mode,
@@ -1101,6 +1214,7 @@ async def update_settings(
                 notify_role_ids = excluded.notify_role_ids,
                 grace_seconds = excluded.grace_seconds,
                 signal_weights = excluded.signal_weights,
+                category_caps = excluded.category_caps,
                 revision = radar_settings.revision + 1,
                 updated_at = excluded.updated_at,
                 updated_by = excluded.updated_by
@@ -1115,6 +1229,7 @@ async def update_settings(
                 _dump(new_notify),
                 new_grace,
                 _dump(new_weights),
+                _dump(new_caps),
                 now,
                 now,
                 updated_by,
@@ -1195,6 +1310,18 @@ def describe_changes(changes: Mapping[str, Mapping[str, Any]]) -> list[str]:
             )
         elif key == "grace_seconds":
             lines.append(f"猶予時間: {format_duration(before) or '0 秒'} → {format_duration(after) or '0 秒'}")
+        elif key == "category_caps":
+            before_caps = _json_dict(_dump(before))
+            after_caps = _json_dict(_dump(after))
+            parts = [
+                f"{_category_label(category)} {before_caps.get(category, CATEGORY_CAPS[category])}"
+                f"→{after_caps.get(category, CATEGORY_CAPS[category])}"
+                for category in CATEGORY_CAPS
+                if before_caps.get(category, CATEGORY_CAPS[category])
+                != after_caps.get(category, CATEGORY_CAPS[category])
+            ]
+            if parts:
+                lines.append("カテゴリ上限: " + " / ".join(parts))
         elif key == "log_channel_id":
             lines.append(f"ログチャンネル: {before or '未設定'} → {after or '未設定'}")
         elif key in {"exempt_role_ids", "notify_role_ids"}:
@@ -1371,7 +1498,7 @@ def score_facts(
         points, detail = signal_points(spec, facts, weight=settings.weight(spec.key), now=moment)
         if points <= 0:
             continue
-        limit = CATEGORY_CAPS.get(spec.category, MAX_SCORE)
+        limit = settings.cap(spec.category)
         used = category_points.get(spec.category, 0)
         remaining = max(0, limit - used)
         applied = min(points, remaining)
@@ -1441,6 +1568,41 @@ def radar_defers(state: PriorityState) -> tuple[bool, str]:
     return True, f"{PRIORITY_LABELS.get(holder, holder)}が動いているため、レーダーは記録だけ行います。"
 
 
+def action_config_problem(
+    settings: RadarSettings,
+    *,
+    bot_permissions: int | None,
+    bot_top_role_position: int | None,
+    quarantine_role_id: int | None,
+    quarantine_role_position: int | None,
+) -> str | None:
+    """有効なバンドの処置を実行できる構成か（保存時の fail-closed 検証）。
+
+    `bot_permissions` は Discord の権限ビット（`administrator` は全権限として扱う）。`None` は
+    「確認できない」で、そのときは保存しない（`validate_actions=True` の呼び出しだけ）。
+    """
+    if not settings.enabled:
+        return None
+    if bot_permissions is None:
+        return "Bot の権限を確認できないため、この設定は保存できません（Bot を起動してから保存してください）。"
+    administrator = bool(bot_permissions & PERMISSION_ADMINISTRATOR)
+    bands = settings.band_list
+    if any(band.enabled and band.action == ACTION_QUARANTINE for band in bands):
+        if not (administrator or bot_permissions & PERMISSION_MANAGE_ROLES):
+            return "「隔離」を使うバンドが有効ですが、Bot に「ロールの管理」権限がありません。"
+        if quarantine_role_id is None:
+            return "「隔離」を使うバンドが有効ですが、隔離ロールが未設定です（管理設定で隔離ロールを選んでください）。"
+        if quarantine_role_position is None or bot_top_role_position is None:
+            return "隔離ロールの位置を確認できないため、この設定は保存できません。"
+        if quarantine_role_position >= bot_top_role_position:
+            return "隔離ロールが Bot の最上位ロール以上にあります。Bot のロールを上へ移動してください。"
+    if any(band.enabled and band.action == ACTION_TIMEOUT for band in bands) and not (
+        administrator or bot_permissions & PERMISSION_MODERATE_MEMBERS
+    ):
+        return "「タイムアウト」を使うバンドが有効ですが、Bot に「メンバーをタイムアウト」権限がありません。"
+    return None
+
+
 def action_plan(
     settings: RadarSettings,
     band: str,
@@ -1496,6 +1658,13 @@ def action_plan(
             duration_seconds=band_settings.duration_seconds,
             evidence_only=True,
             reason="すでにタイムアウト中のため、時間を積み増さず証拠だけ追記します。",
+        )
+    if action == ACTION_EXTRA_VERIFY:
+        return ActionPlan(
+            action=action,
+            queued=True,
+            needs_verify=True,
+            reason="追加の認証はキューから案内します（認証パネルで本人に認証を求めます）。",
         )
     if within_grace and action != ACTION_LOG_ONLY:
         return ActionPlan(
@@ -1568,7 +1737,14 @@ async def record_join(
     moment = now or datetime.now(UTC)
     values = facts or SignalFacts()
     async with db.transaction() as conn:
-        joins = await _count_joins(conn, guild_id, now=moment) + 1
+        cursor = await conn.execute(
+            "SELECT 1 FROM radar_join_events WHERE guild_id = ? AND user_id = ? AND joined_at = ?",
+            (int(guild_id), int(user_id), _iso(joined_at)),
+        )
+        existing = await cursor.fetchone()
+        await cursor.close()
+        # 同じ参加（イベントの再送）は数え直さない（急増シグナルを水増ししない）。
+        joins = await _count_joins(conn, guild_id, now=moment) + (0 if existing is not None else 1)
         values.joins_10m = max(values.joins_10m, joins)
         await conn.execute(
             """
@@ -1646,7 +1822,13 @@ async def attach_message(db: Database, incident_id: int, *, channel_id: int, mes
 
 
 async def add_evidence(db: Database, incident_id: int, items: Iterable[ScoreItem]) -> Incident | None:
-    """インシデントに証拠を追記し、減衰を反映したスコアとバンドを更新する。"""
+    """インシデントに証拠を追記する（未対応のインシデントだけスコアとバンドを更新する）。
+
+    - 同じシグナルの証拠は二度追記しない。
+    - 時間減衰を反映した点数を **カテゴリ上限つきで** 合計し直す（初回の採点と同じ規則）。
+    - すでに「問題なし」「対応済み」になったインシデントは、判断を後から書き換えない
+      （証拠の行だけ残し、スコア・バンド・状態は変えない）。
+    """
     new_items = [item for item in items if item.points > 0]
     if not new_items:
         return None
@@ -1680,21 +1862,33 @@ async def add_evidence(db: Database, incident_id: int, items: Iterable[ScoreItem
                     _iso(now),
                 ),
             )
+        if str(row["status"]) != STATUS_OPEN:
+            # 判断済みのインシデントは、監査のために証拠だけ残して内容を変えない。
+            return _row_incident(row)
         cursor = await conn.execute("SELECT * FROM radar_evidence WHERE incident_id = ?", (int(incident_id),))
         evidence_rows = await cursor.fetchall()
         await cursor.close()
         signals: list[dict[str, Any]] = []
+        category_points: dict[str, int] = {}
         for evidence_row in evidence_rows:
+            spec = SIGNAL_BY_KEY.get(str(evidence_row["signal"]))
+            if spec is None:
+                continue
             points = decayed_points(int(evidence_row["points"]), str(evidence_row["created_at"]), now=now)
             if points <= 0:
                 continue
-            spec = SIGNAL_BY_KEY.get(str(evidence_row["signal"]))
+            limit = settings.cap(spec.category)
+            used = category_points.get(spec.category, 0)
+            applied = max(0, min(points, limit - used))
+            if applied <= 0:
+                continue
+            category_points[spec.category] = used + applied
             signals.append(
                 {
-                    "key": str(evidence_row["signal"]),
-                    "label": spec.label if spec else str(evidence_row["signal"]),
-                    "category": spec.category if spec else "",
-                    "points": points,
+                    "key": spec.key,
+                    "label": spec.label,
+                    "category": spec.category,
+                    "points": applied,
                     "detail": str(evidence_row["detail"] or ""),
                     "source": str(evidence_row["source"] or ""),
                     "expires_at": str(evidence_row["expires_at"]) if evidence_row["expires_at"] else None,
@@ -1710,6 +1904,41 @@ async def add_evidence(db: Database, incident_id: int, items: Iterable[ScoreItem
         saved = await cursor.fetchone()
         await cursor.close()
     return _row_incident(saved) if saved else None
+
+
+async def mark_queued(db: Database, incident_id: int) -> bool:
+    """未対応のインシデントを要確認キューに載せる（自動処置に失敗したときなど）。"""
+    return bool(
+        await db.write(
+            "UPDATE radar_incidents SET queued = 1, updated_at = ? WHERE id = ? AND status = ?",
+            (_now(), int(incident_id), STATUS_OPEN),
+        )
+    )
+
+
+async def _sync_open_incident(db: Database, incident: Incident, plan: ActionPlan, settings: RadarSettings) -> Incident:
+    """未対応インシデントの動作・キュー状態を、最新の判断に合わせる（判断済みは触らない）。"""
+    async with db.transaction() as conn:
+        await conn.execute(
+            """
+            UPDATE radar_incidents
+            SET action = ?, duration_seconds = ?, queued = ?, shadow = ?, updated_at = ?
+            WHERE id = ? AND status = ?
+            """,
+            (
+                plan.action,
+                plan.duration_seconds,
+                1 if plan.queued else 0,
+                1 if settings.shadow_mode else 0,
+                _now(),
+                incident.id,
+                STATUS_OPEN,
+            ),
+        )
+        cursor = await conn.execute("SELECT * FROM radar_incidents WHERE id = ?", (incident.id,))
+        row = await cursor.fetchone()
+        await cursor.close()
+    return _row_incident(row) if row else incident
 
 
 async def evaluate_join(
@@ -1829,9 +2058,20 @@ async def evaluate_join(
                 incident = _row_incident(saved)
                 created = True
     if not created:
+        settled_plan = ActionPlan(
+            action=ACTION_LOG_ONLY,
+            evidence_only=True,
+            reason="すでに判断済みのインシデントのため、証拠だけを追記します（処置・キューの投稿はしません）。",
+        )
+        if incident.status != STATUS_OPEN:
+            plan = settled_plan
         updated = await add_evidence(db, incident.id, breakdown.items)
         if updated is not None:
             incident = updated
+        if incident.status == STATUS_OPEN:
+            incident = await _sync_open_incident(db, incident, plan, settings)
+        elif not plan.evidence_only:
+            plan = settled_plan
     return RadarDecision(
         incident=incident, breakdown=breakdown, band=incident.band, plan=plan, created=created, settings=settings
     )
@@ -1875,6 +2115,64 @@ async def recent_incidents(db: Database, guild_id: int, *, limit: int = 10) -> l
     return [_row_incident(row) for row in rows]
 
 
+async def claim(
+    db: Database,
+    guild_id: int,
+    incident_id: int,
+    *,
+    actor_id: int | None = None,
+    now: datetime | None = None,
+) -> Incident | None:
+    """要確認インシデントの判断を確保する（確保できた 1 人だけが Discord の処置を行う）。
+
+    `open`（未対応）または `STALE_APPROVING_SECONDS` を過ぎた `approving`（処理が中断された回）
+    だけを確保できる。同時に 2 人が承認しても、処置が二重に走らない。
+    """
+    moment = now or datetime.now(UTC)
+    cutoff = _iso(moment - timedelta(seconds=STALE_APPROVING_SECONDS))
+    text = _iso(moment)
+    async with db.transaction() as conn:
+        cursor = await conn.execute(
+            """
+            UPDATE radar_incidents
+            SET status = ?, decided_by = ?, decided_at = ?, updated_at = ?
+            WHERE guild_id = ? AND id = ?
+              AND (status = ? OR (status = ? AND (decided_at IS NULL OR decided_at < ?)))
+            """,
+            (
+                STATUS_APPROVING,
+                actor_id,
+                text,
+                text,
+                int(guild_id),
+                int(incident_id),
+                STATUS_OPEN,
+                STATUS_APPROVING,
+                cutoff,
+            ),
+        )
+        claimed = bool(cursor.rowcount)
+        await cursor.close()
+        if not claimed:
+            return None
+        cursor = await conn.execute(
+            "SELECT * FROM radar_incidents WHERE guild_id = ? AND id = ?", (int(guild_id), int(incident_id))
+        )
+        row = await cursor.fetchone()
+        await cursor.close()
+    return _row_incident(row) if row else None
+
+
+async def release_claim(db: Database, guild_id: int, incident_id: int) -> bool:
+    """確保したが処置できなかったとき、インシデントを未対応へ戻す（やり直せるようにする）。"""
+    return bool(
+        await db.write(
+            "UPDATE radar_incidents SET status = ?, updated_at = ? WHERE guild_id = ? AND id = ? AND status = ?",
+            (STATUS_OPEN, _now(), int(guild_id), int(incident_id), STATUS_APPROVING),
+        )
+    )
+
+
 async def settle(
     db: Database,
     guild_id: int,
@@ -1885,7 +2183,7 @@ async def settle(
     feedback: str | None = None,
     note: str = "",
 ) -> Incident | None:
-    """要確認のインシデントを「対応済み」「問題なし」にする（未対応の 1 回だけ）。
+    """要確認のインシデントを「対応済み」「問題なし」にする（未対応・対応中の 1 回だけ）。
 
     同じインシデントを二度処理しない（条件付き UPDATE）。間違って押した場合も、
     記録は書き換えず、スタッフが Discord 側で手動対応する運用にする。
@@ -1896,20 +2194,21 @@ async def settle(
     if chosen_feedback not in FEEDBACK_LABELS:
         raise RadarError("フィードバックは correct / false_positive から選んでください。")
     now = _now()
+    placeholders = ", ".join("?" for _ in SETTLEABLE_STATUSES)
     async with db.transaction() as conn:
         cursor = await conn.execute(
-            "SELECT * FROM radar_incidents WHERE guild_id = ? AND id = ? AND status = ?",
-            (int(guild_id), int(incident_id), STATUS_OPEN),
+            f"SELECT * FROM radar_incidents WHERE guild_id = ? AND id = ? AND status IN ({placeholders})",
+            (int(guild_id), int(incident_id), *SETTLEABLE_STATUSES),
         )
         row = await cursor.fetchone()
         await cursor.close()
         if row is None:
             return None
         await conn.execute(
-            """
+            f"""
             UPDATE radar_incidents
             SET status = ?, feedback = ?, feedback_by = ?, decided_by = ?, decided_at = ?, updated_at = ?
-            WHERE guild_id = ? AND id = ? AND status = ?
+            WHERE guild_id = ? AND id = ? AND status IN ({placeholders})
             """,
             (
                 status,
@@ -1920,7 +2219,7 @@ async def settle(
                 now,
                 int(guild_id),
                 int(incident_id),
-                STATUS_OPEN,
+                *SETTLEABLE_STATUSES,
             ),
         )
         cursor = await conn.execute(
@@ -1939,6 +2238,95 @@ async def settle(
         changes=[f"状態: {STATUS_LABELS[status]}", f"フィードバック: {FEEDBACK_LABELS[chosen_feedback]}"],
     )
     return _row_incident(saved)
+
+
+# --------------------------------------------------------------------------- #
+# 時間付きの隔離（auto_release）
+# --------------------------------------------------------------------------- #
+@dataclass(slots=True)
+class Release:
+    id: int
+    guild_id: int
+    incident_id: int
+    user_id: int
+    action: str
+    role_id: int | None
+    release_at: str
+    status: str
+    created_at: str
+    updated_at: str
+
+
+def _release_row(row: Any) -> Release:
+    return Release(
+        id=int(row["id"]),
+        guild_id=int(row["guild_id"]),
+        incident_id=int(row["incident_id"]),
+        user_id=int(row["user_id"]),
+        action=str(row["action"]),
+        role_id=int(row["role_id"]) if row["role_id"] is not None else None,
+        release_at=str(row["release_at"]),
+        status=str(row["status"]),
+        created_at=str(row["created_at"]),
+        updated_at=str(row["updated_at"]),
+    )
+
+
+async def schedule_release(
+    db: Database,
+    *,
+    guild_id: int,
+    incident_id: int,
+    user_id: int,
+    action: str,
+    role_id: int | None,
+    release_at: datetime,
+) -> int:
+    """隔離の解除予定を残す（再起動しても `due_releases()` で拾える）。"""
+    now = _now()
+    async with db.transaction() as conn:
+        await conn.execute(
+            "UPDATE radar_releases SET status = 'superseded', updated_at = ? "
+            "WHERE incident_id = ? AND status = 'pending'",
+            (now, int(incident_id)),
+        )
+        cursor = await conn.execute(
+            """
+            INSERT INTO radar_releases
+                (guild_id, incident_id, user_id, action, role_id, release_at, status, created_at, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, 'pending', ?, ?)
+            """,
+            (int(guild_id), int(incident_id), int(user_id), action, role_id, _iso(release_at), now, now),
+        )
+        release_id = int(cursor.lastrowid or 0)
+        await cursor.close()
+    return release_id
+
+
+async def due_releases(db: Database, *, now: datetime | None = None, limit: int = 20) -> list[Release]:
+    """解除予定の時刻を過ぎた `pending` の一覧（全ギルド）。"""
+    moment = now or datetime.now(UTC)
+    async with db.read() as conn:
+        cursor = await conn.execute(
+            "SELECT * FROM radar_releases WHERE status = 'pending' AND release_at <= ? "
+            "ORDER BY release_at ASC, id ASC LIMIT ?",
+            (_iso(moment), clamp_limit(limit, default=20, maximum=100)),
+        )
+        rows = await cursor.fetchall()
+        await cursor.close()
+    return [_release_row(row) for row in rows]
+
+
+async def finish_release(db: Database, release_id: int, *, status: str = "done") -> bool:
+    """解除予定の結果を残す（`pending` の行だけを更新する）。"""
+    if status not in {"done", "skipped", "failed"}:
+        raise RadarError("解除の結果は done / skipped / failed から選んでください。")
+    return bool(
+        await db.write(
+            "UPDATE radar_releases SET status = ?, updated_at = ? WHERE id = ? AND status = 'pending'",
+            (status, _now(), int(release_id)),
+        )
+    )
 
 
 # ---------------------------------------------------------------------------

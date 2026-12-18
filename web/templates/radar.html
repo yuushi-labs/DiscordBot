@@ -49,7 +49,7 @@
       <label class="field">
         <span>プリセット</span>
         <select name="preset" {% if not can_manage %}disabled{% endif %}>
-          {% for preset in presets %}
+          {% for preset in radar_presets %}
           <option value="{{ preset }}" {{ 'selected' if settings.preset == preset }}>{{ preset_labels[preset] }}</option>
           {% endfor %}
         </select>
@@ -98,8 +98,16 @@
         {% endfor %}
       </tbody>
     </table>
+    <div class="form-grid">
+      {% for category, label in cap_labels.items() %}
+      <label class="field">
+        <span>{{ label }}のカテゴリ上限（0〜100 点）</span>
+        <input type="number" name="cap_{{ category }}" min="0" max="100" value="{{ category_caps[category] }}" {% if not can_manage %}disabled{% endif %} />
+      </label>
+      {% endfor %}
+    </div>
     <p class="muted small">
-      カテゴリごとの上限（アカウント {{ category_caps.account }} 点・参加速度 {{ category_caps.velocity }} 点・認証 {{ category_caps.verification }} 点・履歴 {{ category_caps.history }} 点）を超えた分は加算しません。
+      カテゴリごとの上限（アカウント・参加速度・認証・履歴）を超えた分は加算しません。
       加算した点数は 24 時間で 0 点になるよう減衰します（根拠と有効期限はキューに表示します）。
     </p>
 
@@ -123,7 +131,7 @@
         <label class="field">
           <span>動作</span>
           <select name="band_{{ band.band }}_action" {% if not can_manage %}disabled{% endif %}>
-            {% for action in actions %}
+            {% for action in radar_actions %}
             <option value="{{ action.value }}" {{ 'selected' if band.action == action.value }}>{{ action.label }}</option>
             {% endfor %}
           </select>

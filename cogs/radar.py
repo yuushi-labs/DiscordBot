@@ -24,7 +24,7 @@ from typing import TYPE_CHECKING, Any
 
 import discord
 from discord import app_commands
-from discord.ext import commands
+from discord.ext import commands, tasks
 
 from cogs.ui import (
     error_embed,
@@ -277,11 +277,7 @@ class RadarQueueView(discord.ui.View):
                 allowed_mentions=discord.AllowedMentions.none(),
             )
             return
-        await interaction.response.send_message(
-            embed=incident_evidence_embed(incident),
-            ephemeral=True,
-            allowed_mentions=discord.AllowedMentions.none(),
-        )
+        await cog.handle_queue_evidence(interaction, incident)
 
 
 class RadarPresetSelect(discord.ui.Select):
@@ -291,6 +287,7 @@ class RadarPresetSelect(discord.ui.Select):
         super().__init__(
             custom_id="radar:panel:preset",
             placeholder="プリセットを選ぶ（標準 / ゆるめ / きびしめ）",
+            row=2,
             min_values=1,
             max_values=1,
             options=[
@@ -361,6 +358,40 @@ class RadarPanelView(discord.ui.View):
         cog = await self._panel(interaction)
         if cog is not None:
             await cog.handle_panel_queue(interaction)
+
+    @discord.ui.button(label="レーダー ON/OFF", style=discord.ButtonStyle.success, custom_id="radar:panel:enabled")
+    async def enabled(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        cog = await self._panel(interaction)
+        if cog is not None:
+            await cog.handle_panel_enabled(interaction)
+
+    @discord.ui.select(
+        cls=discord.ui.RoleSelect,
+        placeholder="除外ロール（選ばなければそのまま・0 件にすると解除）",
+        min_values=0,
+        max_values=25,
+        custom_id="radar:panel:exempt",
+        row=3,
+    )
+    async def exempt(self, interaction: discord.Interaction, select: discord.ui.RoleSelect) -> None:
+        cog = await self._panel(interaction)
+        if cog is not None:
+            await cog.handle_panel_exempt(interaction, [role.id for role in select.values])
+
+    @discord.ui.select(
+        cls=discord.ui.ChannelSelect,
+        placeholder="ログ / 要確認キューのチャンネルを選ぶ",
+        channel_types=[discord.ChannelType.text],
+        min_values=0,
+        max_values=1,
+        custom_id="radar:panel:log",
+        row=4,
+    )
+    async def log_channel(self, interaction: discord.Interaction, select: discord.ui.ChannelSelect) -> None:
+        cog = await self._panel(interaction)
+        if cog is not None:
+            channel_id = select.values[0].id if select.values else None
+            await cog.handle_panel_log(interaction, channel_id)
 
     @discord.ui.button(label="表示を更新", style=discord.ButtonStyle.secondary, custom_id="radar:panel:refresh")
     async def refresh(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
@@ -491,13 +522,73 @@ class Radar(commands.Cog):
         self.bot.add_view(RadarQueueView())
 
     async def cog_unload(self) -> None:
-        # 定期タスクは持たない（`on_member_join` と View のハンドラだけ）。
-        return None
+        self.release_loop.cancel()
+
+    @commands.Cog.listener()
+    async def on_ready(self) -> None:
+        """接続後に隔離の自動解除（60 秒ごと）を始める（テストでは on_ready が来ないので動かない）。"""
+        if not self.release_loop.is_running():
+            self.release_loop.start()
+
+    @tasks.loop(seconds=60)
+    async def release_loop(self) -> None:
+        """時間付きの隔離（`auto_release`）を解除する（再起動後も DB の予定から再開する）。"""
+        try:
+            await self.release_due()
+        except Exception:  # noqa: BLE001 - 解除の失敗でループを止めない
+            logger.exception("防衛レーダーの隔離解除に失敗しました")
+
+    @release_loop.before_loop
+    async def before_release_loop(self) -> None:
+        await self.bot.wait_until_ready()
+
+    async def release_due(self) -> int:
+        """期限到来した隔離を解除する（戻り値は処理した件数）。"""
+        released = 0
+        for release in await radar.due_releases(self.db, limit=20):
+            guild = self.bot.get_guild(release.guild_id)
+            if guild is None:
+                await radar.finish_release(self.db, release.id, status="skipped")
+                continue
+            member = guild.get_member(release.user_id)
+            role = guild.get_role(release.role_id) if release.role_id else None
+            if member is None or role is None or all(item.id != role.id for item in member.roles):
+                # 退出した・ロールが消えた・すでに外れている（解除する必要がない）。
+                await radar.finish_release(self.db, release.id, status="skipped")
+                continue
+            try:
+                await member.remove_roles(role, reason=f"防衛レーダー #{release.incident_id} の自動解除")
+            except discord.HTTPException:
+                logger.exception("防衛レーダーの隔離を解除できませんでした guild=%s user=%s", guild.id, member.id)
+                await radar.finish_release(self.db, release.id, status="failed")
+                continue
+            await radar.finish_release(self.db, release.id, status="done")
+            await radar.record_audit(
+                self.db,
+                guild.id,
+                action="radar.release",
+                summary=f"インシデント #{release.incident_id} の隔離を自動解除しました",
+                changes=[f"対象: {release.user_id}", f"ロール: {role.id}"],
+            )
+            released += 1
+        return released
 
     # ------------------------------------------------------------------ ユーティリティ
     @property
     def db(self) -> Database:
         return self.bot.db
+
+    def action_context(self, guild: discord.Guild, base: guild_settings.GuildSettings) -> dict[str, Any]:
+        """設定保存時の fail-closed 検証（Bot の権限・隔離ロールの階層）に使う事実。"""
+        me = getattr(guild, "me", None)
+        role = guild.get_role(base.quarantine_role_id) if base.quarantine_role_id else None
+        return {
+            "validate_actions": True,
+            "bot_permissions": getattr(getattr(me, "guild_permissions", None), "value", None),
+            "bot_top_role_position": getattr(getattr(me, "top_role", None), "position", None),
+            "quarantine_role_id": base.quarantine_role_id,
+            "quarantine_role_position": getattr(role, "position", None),
+        }
 
     async def build_panel(self, guild_id: int) -> tuple[discord.Embed, RadarPanelView]:
         settings = await radar.get_settings(self.db, guild_id)
@@ -545,13 +636,24 @@ class Radar(commands.Cog):
         )
 
     async def announce_queue(self, guild: discord.Guild, incident: radar.Incident) -> None:
-        """要確認キューをログチャンネルへ投稿し、メッセージ ID をインシデントに紐づける。"""
-        settings = await radar.get_settings(self.db, guild.id)
-        if not settings.log_channel_id:
+        """要確認キューを（バンド別の通知先またはログチャンネルへ）投稿する。
+
+        - すでに判断済み・キューに載っていないインシデントは投稿しない。
+        - 同じインシデントにすでにメッセージがあるときは、二重に投稿しない。
+        - バンドに通知先（`notify_channel_id`）があればそこへ、無ければ全体のログチャンネルへ。
+        """
+        if incident.status != radar.STATUS_OPEN or not incident.queued:
             return
-        channel = guild.get_channel(settings.log_channel_id)
+        if incident.message_id:
+            return
+        settings = await radar.get_settings(self.db, guild.id)
+        band = settings.bands.get(incident.band)
+        channel_id = (band.notify_channel_id if band and band.notify_channel_id else None) or settings.log_channel_id
+        if not channel_id:
+            return
+        channel = guild.get_channel(channel_id)
         if not _is_text_channel(channel):
-            logger.warning("防衛レーダーのログチャンネルが見つかりません guild=%s", guild.id)
+            logger.warning("防衛レーダーの通知チャンネルが見つかりません guild=%s channel=%s", guild.id, channel_id)
             return
         roles = [role for role in (guild.get_role(role_id) for role_id in settings.notify_role_ids) if role]
         content = " ".join(role.mention for role in roles) or None
@@ -593,6 +695,20 @@ class Radar(commands.Cog):
             except discord.HTTPException:
                 logger.exception("防衛レーダーの隔離に失敗しました guild=%s user=%s", guild.id, member.id)
                 return False, "隔離ロールを付与できませんでした（Bot の権限とロールの位置を確認してください）。"
+            band = settings.bands.get(incident.band)
+            duration = incident.duration_seconds or 0
+            if band is not None and band.auto_release and duration > 0:
+                # 時間付きの隔離は解除予定を DB に残す（再起動後も解除できる）。
+                await radar.schedule_release(
+                    self.db,
+                    guild_id=guild.id,
+                    incident_id=incident.id,
+                    user_id=member.id,
+                    action=incident.action,
+                    role_id=role.id,
+                    release_at=datetime.now(UTC) + timedelta(seconds=duration),
+                )
+                return True, f"隔離しました（{role.mention}）。{radar.format_duration(duration)}後に自動解除します。"
             return True, f"隔離しました（{role.mention}）。"
         if incident.action == radar.ACTION_TIMEOUT:
             duration = incident.duration_seconds or 0
@@ -654,8 +770,21 @@ class Radar(commands.Cog):
                 )
                 await radar.settle(self.db, guild.id, incident.id, status=radar.STATUS_APPROVED)
                 return
+            # 処置できなかったときは、Mod が拾えるよう要確認キューに載せ直す（理由も残す）。
             logger.warning("防衛レーダー: 処置を見送りました（%s） guild=%s user=%s", message, guild.id, member.id)
-        if plan.queued or plan.needs_verify or not plan.execute:
+            await radar.record_audit(
+                self.db,
+                guild.id,
+                action="radar.action.failed",
+                summary=f"インシデント #{incident.id} の自動処置を見送りました: {message}",
+                changes=[f"対象: {member.id}", f"動作: {incident.action_label}", message],
+            )
+            await radar.mark_queued(self.db, incident.id)
+            refreshed = await radar.get_incident(self.db, guild.id, incident.id)
+            if refreshed is not None:
+                await self.announce_queue(guild, refreshed)
+            return
+        if plan.queued or plan.needs_verify:
             await self.announce_queue(guild, incident)
 
     # ------------------------------------------------------------------ パネルの操作
@@ -670,10 +799,15 @@ class Radar(commands.Cog):
             return
         guild = interaction.guild
         assert guild is not None
+        base = await guild_settings.get_settings(self.db, guild.id)
         try:
             current = await radar.get_settings(self.db, guild.id)
             saved, changes = await radar.update_settings(
-                self.db, guild.id, shadow_mode=not current.shadow_mode, updated_by=interaction.user.id
+                self.db,
+                guild.id,
+                shadow_mode=not current.shadow_mode,
+                updated_by=interaction.user.id,
+                **self.action_context(guild, base),
             )
         except radar.RadarError as error:
             await interaction.response.send_message(
@@ -694,6 +828,153 @@ class Radar(commands.Cog):
         embed, view = await self.build_panel(guild.id)
         await interaction.response.edit_message(embed=embed, view=view)
 
+    async def handle_panel_enabled(self, interaction: discord.Interaction) -> None:
+        """パネルの「レーダー ON/OFF」。"""
+        problem = _manager_problem(interaction)
+        if problem:
+            await interaction.response.send_message(
+                embed=error_embed("権限がありません", problem),
+                ephemeral=True,
+                allowed_mentions=discord.AllowedMentions.none(),
+            )
+            return
+        guild = interaction.guild
+        assert guild is not None
+        current = await radar.get_settings(self.db, guild.id)
+        base = await guild_settings.get_settings(self.db, guild.id)
+        try:
+            saved, changes = await radar.update_settings(
+                self.db,
+                guild.id,
+                enabled=not current.enabled,
+                updated_by=interaction.user.id,
+                expected_revision=current.revision,
+                **self.action_context(guild, base),
+            )
+        except radar.RadarError as error:
+            await interaction.response.send_message(
+                embed=error_embed("変更できません", str(error)),
+                ephemeral=True,
+                allowed_mentions=discord.AllowedMentions.none(),
+            )
+            return
+        await radar.record_audit(
+            self.db,
+            guild.id,
+            action="radar.settings.enabled",
+            summary=f"レーダーを {'ON' if saved.enabled else 'OFF'} にしました",
+            actor_id=interaction.user.id,
+            actor_name=str(interaction.user),
+            changes=radar.describe_changes(changes),
+        )
+        embed, view = await self.build_panel(guild.id)
+        await interaction.response.edit_message(embed=embed, view=view)
+
+    async def handle_panel_exempt(self, interaction: discord.Interaction, role_ids: list[int]) -> None:
+        """パネルの除外ロール（0 件で解除）。"""
+        problem = _manager_problem(interaction)
+        if problem:
+            await interaction.response.send_message(
+                embed=error_embed("権限がありません", problem),
+                ephemeral=True,
+                allowed_mentions=discord.AllowedMentions.none(),
+            )
+            return
+        guild = interaction.guild
+        assert guild is not None
+        current = await radar.get_settings(self.db, guild.id)
+        try:
+            saved, changes = await radar.update_settings(
+                self.db,
+                guild.id,
+                exempt_role_ids=role_ids,
+                updated_by=interaction.user.id,
+                expected_revision=current.revision,
+            )
+        except radar.RadarError as error:
+            await interaction.response.send_message(
+                embed=error_embed("変更できません", str(error)),
+                ephemeral=True,
+                allowed_mentions=discord.AllowedMentions.none(),
+            )
+            return
+        await radar.record_audit(
+            self.db,
+            guild.id,
+            action="radar.settings.exempt_roles",
+            summary=f"除外ロールを {len(saved.exempt_role_ids)} 件にしました",
+            actor_id=interaction.user.id,
+            actor_name=str(interaction.user),
+            changes=radar.describe_changes(changes),
+        )
+        embed, view = await self.build_panel(guild.id)
+        await interaction.response.edit_message(embed=embed, view=view)
+
+    async def handle_panel_log(self, interaction: discord.Interaction, channel_id: int | None) -> None:
+        """パネルのログ / 要確認キューのチャンネル（選ばなければ解除）。"""
+        problem = _manager_problem(interaction)
+        if problem:
+            await interaction.response.send_message(
+                embed=error_embed("権限がありません", problem),
+                ephemeral=True,
+                allowed_mentions=discord.AllowedMentions.none(),
+            )
+            return
+        guild = interaction.guild
+        assert guild is not None
+        current = await radar.get_settings(self.db, guild.id)
+        try:
+            saved, changes = await radar.update_settings(
+                self.db,
+                guild.id,
+                log_channel_id=channel_id,
+                updated_by=interaction.user.id,
+                expected_revision=current.revision,
+            )
+        except radar.RadarError as error:
+            await interaction.response.send_message(
+                embed=error_embed("変更できません", str(error)),
+                ephemeral=True,
+                allowed_mentions=discord.AllowedMentions.none(),
+            )
+            return
+        await radar.record_audit(
+            self.db,
+            guild.id,
+            action="radar.settings.log_channel",
+            summary=f"ログチャンネルを {saved.log_channel_id or '未設定'} にしました",
+            actor_id=interaction.user.id,
+            actor_name=str(interaction.user),
+            changes=radar.describe_changes(changes),
+        )
+        embed, view = await self.build_panel(guild.id)
+        await interaction.response.edit_message(embed=embed, view=view)
+
+    async def handle_queue_evidence(self, interaction: discord.Interaction, incident: radar.Incident) -> None:
+        """詳細根拠（管理者 / Mod だけに返す。ログチャンネルが見える人全員には出さない）。"""
+        guild = interaction.guild
+        if guild is None:
+            await interaction.response.send_message(
+                embed=error_embed("操作できません", "この操作はサーバー内でのみ実行できます。"),
+                ephemeral=True,
+                allowed_mentions=discord.AllowedMentions.none(),
+            )
+            return
+        base = await guild_settings.get_settings(self.db, guild.id)
+        if not member_is_moderator(interaction.user, base):
+            await interaction.response.send_message(
+                embed=error_embed("権限がありません", "詳細な根拠は管理者 / Mod ロールを持つ人だけが見られます。"),
+                ephemeral=True,
+                allowed_mentions=discord.AllowedMentions.none(),
+            )
+            return
+        fresh = await radar.get_incident(self.db, guild.id, incident.id)
+        await interaction.response.send_message(
+            embed=incident_evidence_embed(fresh or incident),
+            ephemeral=True,
+            allowed_mentions=discord.AllowedMentions.none(),
+        )
+
     async def handle_panel_preset(self, interaction: discord.Interaction, preset: str) -> None:
         problem = _manager_problem(interaction)
         if problem:
@@ -705,9 +986,14 @@ class Radar(commands.Cog):
             return
         guild = interaction.guild
         assert guild is not None
+        base = await guild_settings.get_settings(self.db, guild.id)
         try:
             saved, changes = await radar.update_settings(
-                self.db, guild.id, preset=preset, updated_by=interaction.user.id
+                self.db,
+                guild.id,
+                preset=preset,
+                updated_by=interaction.user.id,
+                **self.action_context(guild, base),
             )
         except radar.RadarError as error:
             await interaction.response.send_message(
@@ -849,7 +1135,7 @@ class Radar(commands.Cog):
                 allowed_mentions=discord.AllowedMentions.none(),
             )
             return
-        if incident.status != radar.STATUS_OPEN:
+        if incident.status not in {radar.STATUS_OPEN, radar.STATUS_APPROVING}:
             await interaction.response.send_message(
                 embed=warning_embed(
                     "すでに処理済みです",
@@ -881,7 +1167,9 @@ class Radar(commands.Cog):
             await self.refresh_queue_message(interaction, incident.id)
             return
         settings = await radar.get_settings(self.db, guild.id)
-        if incident.shadow:
+        # 処置の直前に **今の** 設定を確かめる（キューを作ったあとにシャドウ運用へ切り替えた
+        # 場合、古いキューから処置できてしまわないように）。
+        if not settings.enabled or settings.shadow_mode:
             settled = await radar.settle(
                 self.db,
                 guild.id,
@@ -893,7 +1181,7 @@ class Radar(commands.Cog):
             await interaction.response.send_message(
                 embed=info_embed(
                     "「正しかった」として記録しました",
-                    "このインシデントはシャドウ運用中のため、自動処置は行っていません。"
+                    "このインシデントはシャドウ運用中（またはレーダーが無効）のため、自動処置は行っていません。"
                     "必要なら Discord の画面から手動で対応してください。"
                     "シャドウ運用を OFF にすると、次の検知から設定した動作を行います。",
                 )
@@ -904,6 +1192,18 @@ class Radar(commands.Cog):
             )
             await self.refresh_queue_message(interaction, incident.id)
             return
+        # 同時に 2 人が承認しても処置が二重に走らないよう、先に判断を確保する。
+        claimed = await radar.claim(self.db, guild.id, incident.id, actor_id=interaction.user.id)
+        if claimed is None:
+            await interaction.response.send_message(
+                embed=warning_embed(
+                    "すでに処理中です",
+                    "ほかの人が先に承認しました（処置は 1 回だけ行われます）。",
+                ),
+                ephemeral=True,
+                allowed_mentions=discord.AllowedMentions.none(),
+            )
+            return
         member = guild.get_member(incident.user_id)
         if member is None:
             try:
@@ -911,14 +1211,17 @@ class Radar(commands.Cog):
             except discord.HTTPException:
                 member = None
         if member is None:
+            await radar.release_claim(self.db, guild.id, incident.id)
             await interaction.response.send_message(
                 embed=error_embed("対象が見つかりません", "対象のメンバーがすでに退出しています（記録は残します）。"),
                 ephemeral=True,
                 allowed_mentions=discord.AllowedMentions.none(),
             )
             return
-        ok, message = await self.apply_action(member, incident, settings, base)
+        ok, message = await self.apply_action(member, claimed, settings, base)
         if not ok:
+            # 処置できなかったので確保を戻す（Mod がもう一度押せる）。
+            await radar.release_claim(self.db, guild.id, incident.id)
             await interaction.response.send_message(
                 embed=error_embed("処置できません", message),
                 ephemeral=True,
@@ -1046,9 +1349,14 @@ class Radar(commands.Cog):
     async def preset(self, ctx: commands.Context, preset: str) -> None:
         guild = ctx.guild
         assert guild is not None
+        base = await guild_settings.get_settings(self.db, guild.id)
         try:
             saved, changes = await radar.update_settings(
-                self.db, guild.id, preset=radar.validate_preset(preset), updated_by=ctx.author.id
+                self.db,
+                guild.id,
+                preset=radar.validate_preset(preset),
+                updated_by=ctx.author.id,
+                **self.action_context(guild, base),
             )
         except radar.RadarError as error:
             await personal_reply(ctx, embed=error_embed("変更できません", str(error)), force_ephemeral=True)
@@ -1083,7 +1391,10 @@ class Radar(commands.Cog):
                 force_ephemeral=True,
             )
             return
-        saved, changes = await radar.update_settings(self.db, guild.id, shadow_mode=value, updated_by=ctx.author.id)
+        base = await guild_settings.get_settings(self.db, guild.id)
+        saved, changes = await radar.update_settings(
+            self.db, guild.id, shadow_mode=value, updated_by=ctx.author.id, **self.action_context(guild, base)
+        )
         await radar.record_audit(
             self.db,
             guild.id,
@@ -1159,8 +1470,15 @@ class Radar(commands.Cog):
                 force_ephemeral=True,
             )
             return
+        base = await guild_settings.get_settings(self.db, guild.id)
         try:
-            saved, changes = await radar.update_band(self.db, guild.id, band_key, updated_by=ctx.author.id, **fields)
+            saved, changes = await radar.update_settings(
+                self.db,
+                guild.id,
+                bands={band_key: fields},
+                updated_by=ctx.author.id,
+                **self.action_context(guild, base),
+            )
         except radar.RadarError as error:
             await personal_reply(ctx, embed=error_embed("変更できません", str(error)), force_ephemeral=True)
             return

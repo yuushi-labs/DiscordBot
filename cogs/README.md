@@ -528,6 +528,9 @@
 | `custom_id` | 種類 | 対象メッセージの持ち方 | 説明 |
 | --- | --- | --- | --- |
 | `radar:panel:preset` | Select | パネルのメッセージ（その場） | プリセット（標準 / ゆるめ / きびしめ / カスタム）を適用 |
+| `radar:panel:enabled` | Button | パネルのメッセージ（その場） | レーダー全体の ON / OFF（明示 opt-in。監査ログに記録） |
+| `radar:panel:exempt` | RoleSelect | パネルのメッセージ（その場） | 除外ロール（レーダーの対象外）。選ばなければ変更なし・0 件にすると解除 |
+| `radar:panel:log` | ChannelSelect | パネルのメッセージ（その場） | ログ / 要確認キューのチャンネル。選ばなければ解除 |
 | `radar:panel:shadow` | Button | パネルのメッセージ（その場） | シャドウ運用を ON / OFF（監査ログに記録） |
 | `radar:panel:low` | Button | パネルのメッセージ（その場） | 低バンドの編集 Modal（`radar:band:low`）を開く |
 | `radar:panel:mid` | Button | パネルのメッセージ（その場） | 中バンドの編集 Modal（`radar:band:mid`）を開く |
@@ -536,14 +539,17 @@
 | `radar:panel:refresh` | Button | パネルのメッセージ（その場） | パネルを描き直す |
 | `radar:queue:approve` | Button | `message.id` → `radar_incidents.message_id` | 「承認して処置」。押した人の管理者/Mod ロールを毎回検証し、シャドウ運用中はフィードバックのみ（処置しない）。それ以外は隔離（隔離ロール）・タイムアウトを実行する。キック / BAN は行わない |
 | `radar:queue:dismiss` | Button | `message.id` → `radar_incidents.message_id` | 「問題なし」（`false_positive`）として記録（同じインシデントは二度キューに出ない） |
-| `radar:queue:evidence` | Button | `message.id` → `radar_incidents.message_id` | 詳細根拠（シグナル別の点数・出典・有効期限・採点に使った事実）を実行者だけに表示 |
+| `radar:queue:evidence` | Button | `message.id` → `radar_incidents.message_id` | 詳細根拠（シグナル別の点数・出典・有効期限・採点に使った事実）を**管理者 / Mod ロールを持つ人だけ**に表示（ログチャンネルが見える人全員には出さない） |
 
 - バンド編集の Modal（`custom_id` は `radar:band:low` / `radar:band:mid` / `radar:band:high`）は、しきい値・動作・時間（分）・自動解除・Mod 承認を編集する。保存の検証は `services/defense_radar.py`（`low < mid < high`・動作の列挙・時間の上限）と同じものを使う。
 
 ### 備考
 
 - `grace_seconds`（猶予時間）は「入室からの観察時間」で、その時間内は自動処置をせず要確認キューに入れる（既定 600 秒。0 で即時に処置）。
-- キューへの投稿先は `radar_settings.log_channel_id`（未設定なら投稿しない）。通知先メンター（`notify_role_ids`）は `AllowedMentions(roles=...)` を明示してメンションする。
+- 承認・問題なし・詳細根拠は、押した人の管理者/Mod ロールを毎回検証する（詳細根拠はログチャンネルが見える人全員には出さない）。承認は `radar.claim()` で判断を確保してから処置する（同時押しでも処置は 1 回）。処置の直前に現在の `enabled` / `shadow_mode` を読み直す（古いキューから処置しない）。
+- 時間付きの隔離（`auto_release`）は `radar_releases` に解除予定を残し、`on_ready` 後に 60 秒ごとに期限到来分のロールを外す（再起動しても続きから解除）。
+- 設定の保存（有効化・プリセット・バンド・シャドウ切替）は、有効なバンドの処置を Bot が実行できるか（「ロールの管理」/「メンバーをタイムアウト」・隔離ロールの階層）を保存の直前に確かめ、実行できない構成は保存しない（fail-closed）。
+- キューへの投稿先はバンドの `notify_channel_id`（未設定なら `radar_settings.log_channel_id`）。どちらも未設定なら投稿しない。同じインシデントにすでにメッセージがあるときは二重投稿しない。通知先メンター（`notify_role_ids`）は `AllowedMentions(roles=...)` を明示してメンションする。
 - インシデントのスコアは、証拠ごとの点数を**時間減衰**（24 時間で 0 点）して合計する。隔離・タイムアウトなどの処置は、`_target_problem()` でサーバー所有者・Bot・管理者・Bot 以上のロール・管理者/Mod ロール・除外ロールを対象外にし、判断できないときは処置しない（fail-closed）。
 - 設定変更とキューの判断は `radar_audit_logs` に残す（Web の監査ログ画面にも同じ内容が出る）。
 - Web ダッシュボードの `/guilds/{id}/radar` は、パネルの全項目に加えてシグナル別の重み / ON-OFF・猶予時間・バンド別の通知先・**シミュレーションプレビュー**・監査ログを扱う。同じサービス・同じ DB を共有する。

@@ -5192,7 +5192,13 @@ def create_app(
             "max_grace_seconds": radar_service.MAX_GRACE_SECONDS,
             "max_signal_weight": radar_service.MAX_SIGNAL_WEIGHT,
             "max_duration_seconds": radar_service.MAX_DURATION_SECONDS,
-            "category_caps": radar_service.CATEGORY_CAPS,
+            "category_caps": current.category_caps,
+            "cap_labels": {
+                "account": "アカウント",
+                "velocity": "参加速度",
+                "verification": "認証",
+                "history": "履歴",
+            },
         }
 
     def radar_band_payload(form: Any) -> dict[str, dict[str, Any]]:
@@ -5270,6 +5276,25 @@ def create_app(
                 "updated_by": _to_int(session.user_id),
                 "expected_revision": revision,
             }
+            snapshot = bot_bridge.find_guild(guild_id)
+            settings_row = await guild_settings.get_settings(database, guild_id)
+            if snapshot is not None:
+                # 有効なバンドの処置を Bot が実行できる構成か、保存の前に確かめる（fail-closed）。
+                roles = snapshot.get("roles") or []
+                quarantine_role = next(
+                    (role for role in roles if _int_id(role.get("id")) == settings_row.quarantine_role_id), None
+                )
+                fields.update(
+                    {
+                        "validate_actions": True,
+                        "bot_permissions": snapshot.get("bot_permissions"),
+                        "bot_top_role_position": snapshot.get("bot_top_role_position"),
+                        "quarantine_role_id": settings_row.quarantine_role_id,
+                        "quarantine_role_position": (
+                            _int_id(quarantine_role.get("position")) if quarantine_role else None
+                        ),
+                    }
+                )
             if changing_preset:
                 # プリセットを変えるときは、そのプリセットのバンド・重みに戻す（画面の古い値を混ぜない）。
                 fields["preset"] = preset_value
@@ -5279,6 +5304,12 @@ def create_app(
                 )
                 fields["bands"] = radar_band_payload(form)
                 fields["signal_weights"] = radar_weight_payload(form)
+                # 送られてきた上限だけを変える（欄が無い・空欄のカテゴリは今の値を保つ）。
+                fields["category_caps"] = {
+                    category: form.get(f"cap_{category}")
+                    for category in radar_service.CATEGORY_CAPS
+                    if str(form.get(f"cap_{category}") or "").strip()
+                }
             saved, changes = await radar_service.update_settings(database, guild_id, **fields)
         except (ValueError, TypeError) as error:
             return RedirectResponse(f"{back}?error={quote(str(error))}", status_code=302)
@@ -5310,6 +5341,10 @@ def create_app(
         check_csrf(request, session, dict(form))
         # 状態は変えないが、POST は権限を問い合わせ直す（古い一覧で実行させない）。
         guild = await write_guild_access(session, guild_id)
+        back = f"/guilds/{guild_id}/radar"
+        if not can_manage_server(guild, session):
+            # 直近の参加記録とスコアは管理者 / Mod 向けの情報なので、設定と同じ権限を求める。
+            return RedirectResponse(f"{back}?error={quote(ADMIN_ONLY_ERROR)}", status_code=302)
         database = db(request)
         current = await radar_service.get_settings(database, guild_id)
         simulation = await radar_service.simulate(database, guild_id, current)
@@ -5381,7 +5416,8 @@ def create_app(
         try:
             for key in ("enabled", "shadow_mode"):
                 if key in payload:
-                    fields[key] = bool(payload[key])
+                    # 真偽値の解釈はサービス層（`coerce_bool`）に任せる（`"false"` を True にしない）。
+                    fields[key] = payload[key]
             if "preset" in payload:
                 fields["preset"] = radar_service.validate_preset(payload.get("preset"))
             for key in ("exempt_role_ids", "notify_role_ids"):
@@ -5399,6 +5435,10 @@ def create_app(
                 if not isinstance(payload["bands"], dict):
                     raise ValueError("bands はオブジェクトで指定してください。")
                 fields["bands"] = payload["bands"]
+            if "category_caps" in payload:
+                if not isinstance(payload["category_caps"], dict):
+                    raise ValueError("category_caps はオブジェクトで指定してください。")
+                fields["category_caps"] = payload["category_caps"]
         except ValueError as error:
             raise HTTPException(status_code=400, detail=str(error)) from error
         revision = payload.get("revision")

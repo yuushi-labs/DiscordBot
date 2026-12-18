@@ -65,6 +65,7 @@ EXPECTED_TABLES = {
     "radar_evidence",
     "radar_join_events",
     "radar_audit_logs",
+    "radar_releases",
 }
 
 

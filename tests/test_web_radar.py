@@ -481,3 +481,104 @@ def test_api_read_is_403_without_permission(seeded):  # noqa: F811
     with TestClient(_app(seeded)) as client:
         login(client)
         assert client.get(f"/api/guilds/{NO_PERMISSION_GUILD}/radar").status_code == 403
+
+
+# --------------------------------------------------------------------------- #
+# レビュー対応（フォームの選択肢・カテゴリ上限・シミュレーションの権限・真偽値）
+# --------------------------------------------------------------------------- #
+def test_page_options_use_the_radar_presets_and_actions(seeded):  # noqa: F811
+    with TestClient(_app(seeded)) as client:
+        login(client)
+        page = client.get(f"/guilds/{GUILD}/radar").text
+    assert '<option value="loose"' in page
+    assert '<option value="custom"' in page
+    assert '<option value="quarantine"' in page
+    assert '<option value="extra_verify"' in page
+    assert 'value="relaxed"' not in page
+
+
+def test_save_category_caps_changes_scoring(seeded):  # noqa: F811
+    with TestClient(_app(seeded)) as client:
+        me = login(client)
+        response = client.post(
+            f"/guilds/{GUILD}/radar",
+            data={"csrf": me["csrf"], **_payload(cap_account="5", cap_velocity="7")},
+            follow_redirects=False,
+        )
+        assert "saved=1" in response.headers["location"], response.headers
+    settings = _run(_settings(seeded))
+    assert settings.category_caps["account"] == 5
+    assert settings.category_caps["velocity"] == 7
+    assert settings.category_caps["verification"] == radar.CATEGORY_CAPS["verification"]
+    # 実際の採点にも反映される。
+    facts = radar.SignalFacts(account_age_hours=1, has_avatar=False, joins_10m=9)
+    breakdown = radar.score_facts(facts, settings)
+    by_key = {item.key: item.points for item in breakdown.items}
+    assert by_key["new_account"] == 5
+
+
+def test_save_clears_the_log_channel(seeded):  # noqa: F811
+    with TestClient(_app(seeded)) as client:
+        me = login(client)
+        client.post(
+            f"/guilds/{GUILD}/radar",
+            data={"csrf": me["csrf"], **_payload(log_channel_id="555")},
+            follow_redirects=False,
+        )
+        assert _run(_settings(seeded)).log_channel_id == 555
+        revision = _run(_settings(seeded)).revision
+        cleared = client.post(
+            f"/guilds/{GUILD}/radar",
+            data={"csrf": me["csrf"], **_payload(revision=str(revision), log_channel_id="")},
+            follow_redirects=False,
+        )
+        assert "saved=1" in cleared.headers["location"], cleared.headers
+    assert _run(_settings(seeded)).log_channel_id is None
+
+
+def test_simulate_requires_manage_guild(seeded):  # noqa: F811
+    with TestClient(_app(seeded)) as client:
+        me = login(client)
+        response = client.post(
+            f"/guilds/{NO_PERMISSION_GUILD}/radar/simulate",
+            data={"csrf": me["csrf"]},
+            follow_redirects=False,
+        )
+        assert response.status_code == 403
+        allowed = client.post(f"/guilds/{MANAGE_GUILD_ONLY}/radar/simulate", data={"csrf": me["csrf"]})
+        assert allowed.status_code == 200
+
+
+def test_api_treats_false_strings_as_false(seeded):  # noqa: F811
+    with TestClient(_app(seeded)) as client:
+        me = login(client)
+        client.put(f"/api/guilds/{GUILD}/radar", json={"csrf": me["csrf"], "enabled": True})
+        revision = _run(_settings(seeded)).revision
+        response = client.put(
+            f"/api/guilds/{GUILD}/radar",
+            json={"csrf": me["csrf"], "revision": revision, "enabled": "false", "shadow_mode": "false"},
+        )
+        assert response.status_code == 200, response.text
+        assert response.json()["enabled"] is False
+        assert response.json()["shadow_mode"] is False
+        bad = client.put(
+            f"/api/guilds/{GUILD}/radar",
+            json={"csrf": me["csrf"], "revision": response.json()["revision"], "enabled": "maybe"},
+        )
+        assert bad.status_code == 400
+
+
+def test_api_accepts_category_caps(seeded):  # noqa: F811
+    with TestClient(_app(seeded)) as client:
+        me = login(client)
+        response = client.put(
+            f"/api/guilds/{GUILD}/radar",
+            json={"csrf": me["csrf"], "category_caps": {"history": 3}},
+        )
+        assert response.status_code == 200, response.text
+        assert response.json()["category_caps"]["history"] == 3
+        bad = client.put(
+            f"/api/guilds/{GUILD}/radar",
+            json={"csrf": me["csrf"], "category_caps": {"unknown": 3}},
+        )
+        assert bad.status_code == 400
