@@ -2,7 +2,7 @@
 
 Wick や Auttaja の口コミにある「理由も分からず黙って処罰されて不信感」を解消するため、
 サーバー名・処置内容・検知項目・スタッフへの連絡先を 1 通にまとめる。
-送信そのもの（Discord API・DM 拒否の握りつぶし）は `cogs/antiraid.py` の責務。
+送信そのもの（Discord API・DM 拒否の握りつぶし）は `cogs/antiraid/` の責務。
 """
 
 from __future__ import annotations

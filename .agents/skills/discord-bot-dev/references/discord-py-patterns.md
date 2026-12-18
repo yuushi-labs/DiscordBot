@@ -643,7 +643,7 @@ class BanConfirmView(discord.ui.View):
 
 コマンド側は、実行前に `member.top_role >= ctx.guild.me.top_role` を確認し、`view_state.save(...)` に `{"user_id": ..., "reason": ...}` を保存してから確認 Embed を送る。
 
-## 9. 検知ログと誤検知解除（`cogs/antiraid.py`）
+## 9. 検知ログと誤検知解除（`cogs/antiraid/`）
 
 以下は抜粋（`channel` の取得・ログ用 Embed の組み立ては省略）。
 

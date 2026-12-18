@@ -183,3 +183,20 @@ def test_every_cog_file_is_loaded_in_main():
         if path.is_dir() and path.name != "__pycache__" and (path / "__init__.py").exists()
     }
     assert cog_files <= loaded, f"main.py に未登録の Cog: {sorted(cog_files - loaded)}"
+
+
+def test_antiraid_package_keeps_service_module_reexports():
+    """`cogs/antiraid/` の分割後も、パッケージ属性が同じ名前の Cog サブモジュールで上書きされない。
+
+    分割前の `cogs/antiraid.py` から参照できたサービスモジュール（`cogs.antiraid.antispam` など）を
+    そのまま使えることを固定する（同名のサブモジュールを置くと import 時に差し替わる）。
+    """
+    import cogs.antiraid as antiraid
+    from services import antinuke, antispam, bot_guard, lockdown, raid, slowmode
+
+    assert antiraid.antispam is antispam
+    assert antiraid.antinuke is antinuke
+    assert antiraid.bot_guard is bot_guard
+    assert antiraid.lockdown is lockdown
+    assert antiraid.raid is raid
+    assert antiraid.slowmode is slowmode

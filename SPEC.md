@@ -505,7 +505,7 @@ Ticket Tool / Carl-bot / MEE6 / ProBot / GiveawayBot / Wick などのレビュ�
 
 「ローカル判定を主、AI は補助」を原則とし、TypeSafe Console 公式の Jev AI（`POST https://api.typesafe.ai/v1/systemone`）で文章の悪質度を補助判定する。API キー未設定・ギルド未 opt-in なら従来どおりローカル判定だけで動く。
 
-**実装場所**: `services/ai_moderation.py`（判定・予算・検証）、`cogs/antiraid.py`（`on_message` からの呼び出しと処置）、`cogs/admin.py`（`/ai`）、`cogs/setup/` Step 5、`web/`（設定画面・API）。スキーマ v11（`ai_usage_cycles` / `ai_reservations` / `ai_detections` と `guild_settings` の AI 列）。
+**実装場所**: `services/ai_moderation.py`（判定・予算・検証）、`cogs/antiraid/`（`on_message` からの呼び出しと処置）、`cogs/admin.py`（`/ai`）、`cogs/setup/` Step 5、`web/`（設定画面・API）。スキーマ v11（`ai_usage_cycles` / `ai_reservations` / `ai_detections` と `guild_settings` の AI 列）。
 
 #### 1. API・明示 opt-in・安全デフォルト
 
@@ -520,7 +520,7 @@ Ticket Tool / Carl-bot / MEE6 / ProBot / GiveawayBot / Wick などのレビュ�
 
 #### 2. 判定前ローカル足切り・入力の最小化
 
-AI に送るのは「ローカル判定で何も検知しなかった投稿」だけ（`cogs/antiraid.py` の `on_message`）。
+AI に送るのは「ローカル判定で何も検知しなかった投稿」だけ（`cogs/antiraid/` の `on_message`）。
 
 1. Bot メッセージ、DM（ギルド外）
 2. 管理者権限・管理者/Mod ロール・除外ロール保持者
@@ -537,7 +537,7 @@ AI に送るのは「ローカル判定で何も検知しなかった投稿」�
 - 正規化: ユーザーメンション → `@user`、ロールメンション → `@role`、カスタム絵文字 → `:emoji:`、URL → `[url:ドメイン]`、メール → `[email]`、電話番号相当 → `[phone]`。`@everyone` / `@here` はそのまま保持。
 - 文字数上限 600 文字（先頭 2/3＋末尾 1/3 に切る）。
 - 記録はスコア・カテゴリ・確信度・トークン数・応答時間・帯・処置のみ。本文は DB に残さない。
-- **デバッグ出力（既定 OFF・ローカル標準出力限定）**: 判定の調整用に 2 段階のフラグを持つ（`cogs/antiraid.py` などからは呼ばず、`AiModerator` が判定のたびに 1 行だけ出す）。
+- **デバッグ出力（既定 OFF・ローカル標準出力限定）**: 判定の調整用に 2 段階のフラグを持つ（`cogs/antiraid/` などからは呼ばず、`AiModerator` が判定のたびに 1 行だけ出す）。
   1. `JEV_DEBUG_LOG=true`（既定 `false`）: `Jev debug: status=… score=… category=… confidence=… chars=… model=… band=… reason=…` の 1 行を出す。**本文は出さない**。
   2. `JEV_DEBUG_LOG_CONTENT=true`（既定 `false`）: `JEV_DEBUG_LOG` と**両方 ON のときだけ**、マスク済みの本文を `text="…"` として付け足す。
   - 出し先は Bot の標準出力（logger）だけ。**Discord のチャンネル・Web 画面・`ai_detections` には、どちらのフラグでも何も流さない**。
@@ -551,7 +551,7 @@ AI に送るのは「ローカル判定で何も検知しなかった投稿」�
 - **仮予約**: 短い `Database.transaction()` 内で「同サイクルの確定消費＋未精算 `reserved` の合計＋今回の最大想定コスト ≦ 上限」を原子的に検証し、`ai_reservations` に `reserved` で登録して即ロックを解放。**HTTP 通信中は DB ロックを持たない**。
 - **実精算**: 通信後に `WHERE reservation_id = ? AND status = 'reserved'` の条件付き `UPDATE` で精算し、影響 1 件のときだけ `ai_usage_cycles` へ加算する（タイムアウト処理とレスポンス到着が競合しても二重計上しない）。加算先は常に **`reservation.cycle_key`** のサイクル（17 日の切り替えを跨いでも新サイクルを消費しない）。
 - **`usage` 欠落・タイムアウト・不正応答**: API 側で課金済みの可能性を見込み、仮予約額（安全側の見積もり）で確定計上する。
-- **再起動時の回収**: `setup_hook`／`cogs/antiraid.py` の `cog_load()` で `status = 'reserved'` の残骸を回収し、`reservation.cycle_key` へ確定計上（`recovered`）。期限切れの仮予約も次の予約時に回収する。
+- **再起動時の回収**: `setup_hook`／`cogs/antiraid/` の `cog_load()` で `status = 'reserved'` の残骸を回収し、`reservation.cycle_key` へ確定計上（`recovered`）。期限切れの仮予約も次の予約時に回収する。
 - **レート制限・同時実行**: ギルドごとの回数制限（既定 12 回 / 60 秒）と `asyncio.Semaphore` による同時実行上限（既定 2）。同時実行枠は予算の仮予約より先に取得し、待ち時間にも上限（5 秒）を設ける。連続エラー時はサーキットブレーカー（既定 3 回で 120 秒停止。冷却後は 1 件だけ試験し、停止前の呼び出しの成功では解除しない）で AI 呼び出しを止める。
 
 #### 5. API 障害・プロンプトインジェクション対策
@@ -1150,7 +1150,7 @@ Embed の説明文に収める（UX 改善④）。実装は `services/sticky.py
 #### 4. アーキテクチャ・コマンド・履歴
 
 - `services/bot_guard.py`（Discord 非依存。許可判定・強いシグナル・削除条件・ロール剥離の
-  対象・履歴）と `cogs/antiraid.py`（イベント受信・処置・Embed・コマンド）に分離する。
+  対象・履歴）と `cogs/antiraid/`（イベント受信・処置・Embed・コマンド）に分離する。
 - 履歴は `bot_guard_events`（種別・実行者・対象 ID・チャンネル・メッセージ・ドライラン・
   作成時刻）に残し、検知は既存の `detections` にも記録する（`/antiraid status` と Web の
   検知一覧で確認できる）。
@@ -2122,7 +2122,7 @@ Web ダッシュボードからの同じチェックリスト表示、機能ご�
 | 8 | セキュリティ設計 | **確定（[`docs/SECURITY_OPERATIONS.md`](docs/SECURITY_OPERATIONS.md) が正本）**。脅威モデル（T1〜T14）、秘密情報（`DISCORD_TOKEN`・`DISCORD_CLIENT_SECRET`・`SESSION_SECRET`・`JEV_API_KEY`・`DASHBOARD_DEV_TOKEN`・`HEALTHCHECK_COOKIE`・`.session_secret`（既定 `data/.session_secret`。書けない環境は `app_meta` にフォールバック）・`web_sessions`）の管理とローテーション・失効手順、インシデントの初動・復旧・通知基準、定例チェックを定義した。トークン類は `.env`（`0600`・Git 管理外）だけに置き、セッションのアクセストークンは AES-256-GCM（`enc:v2:`）＋HKDF-SHA256 で暗号化、Cookie は約 90 バイトの署名付き `session_id`（12 時間）。危険操作は確認 Button＋理由 Modal、`/backup restore` はサーバーオーナー限定＋確認 Button＋バックアップ ID の手入力 Modal、`/backup delete` はサーバーオーナー限定＋確認 Button。誤検知解除は検知ログの Button（1 回限り・Heat リセット・新しい検知があれば Discord 処置は自動解除しない）と Web の検知解除（検知解除と Heat リセットのみ）。レート制限は Web の IP 単位（全体 600 回/分・認証パス 20 回/分）・本文 1MB 上限・AI のギルド別 12 回/60 秒と月次 $4.70 予算。送信は `AllowedMentions.none()`。詳細は同文書と 9.8・9.10 | [`docs/SECURITY_OPERATIONS.md`](docs/SECURITY_OPERATIONS.md)・9.8・9.10・`services/sessions.py`・`web/README.md`・`.env.example` |
 | 10 | コマンド同期方式 | **確定**。通常は**グローバル同期**（Bot オーナーの `/sync` が `DEV_GUILD_ID` 設定時は開発ギルドへ先に同期し、続けてグローバル同期する）。`DEV_GUILD_ID` を設定した開発環境では起動時（`setup_hook()`）に `copy_global_to` で開発ギルドへ即時同期する。`DEV_GUILD_ID` なしの新規環境では、初回に Bot オーナーが `.!sync` / `/sync` で登録する | 第 4 章・第 7 章・`main.py`・`cogs/owner.py`・`README.md` |
 | 12 | 多言語対応 | **確定（日本語のみ）**。コマンド description・引数説明・応答・ヘルプ・ログ・Web 画面は日本語で提供し、i18n の仕組みは持たない。新しいコマンドも日本語の description と引数説明を付ける（`tests/test_structure.py` が検査）。英語併記・i18n は将来の拡張とする | 第 4 章・`tests/test_structure.py` |
-| 13 | 隔離ロールの仕様 | **確定**。自動作成は名前 `隔離`（`tuning.QUARANTINE_ROLE_NAME`）、ロール全体の権限は `send_messages`・`send_messages_in_threads` を拒否（色は Discord 既定、他の権限は付けない）。付与時に全テキストチャンネルへ `send_messages`・`send_messages_in_threads`・`add_reactions`・`speak`・`create_public_threads`・`create_private_threads` の拒否上書きを入れ、閲覧（`view_channel`）は残す。同名の `隔離` ロールが既にある場合は権限・チャンネル上書き・Bot 階層・管理者/除外ロールとの重なりを検証して適合するときだけ再利用する。設定後も不適合になった場合は隔離を使わずタイムアウト（10 分）で代用。手動で用意したロールとの併用は同じ検証で可能。ロール名・色のカスタマイズは未対応 | 9.5 Step 4・`services/tuning.py`・`cogs/antiraid.py`・`cogs/setup/` |
+| 13 | 隔離ロールの仕様 | **確定**。自動作成は名前 `隔離`（`tuning.QUARANTINE_ROLE_NAME`）、ロール全体の権限は `send_messages`・`send_messages_in_threads` を拒否（色は Discord 既定、他の権限は付けない）。付与時に全テキストチャンネルへ `send_messages`・`send_messages_in_threads`・`add_reactions`・`speak`・`create_public_threads`・`create_private_threads` の拒否上書きを入れ、閲覧（`view_channel`）は残す。同名の `隔離` ロールが既にある場合は権限・チャンネル上書き・Bot 階層・管理者/除外ロールとの重なりを検証して適合するときだけ再利用する。設定後も不適合になった場合は隔離を使わずタイムアウト（10 分）で代用。手動で用意したロールとの併用は同じ検証で可能。ロール名・色のカスタマイズは未対応 | 9.5 Step 4・`services/tuning.py`・`cogs/antiraid/`・`cogs/setup/` |
 | 14 | ウィザードの中断・タイムアウト | **確定**。進行状態は `message.id` ごとに `setup_sessions`（`step`・`draft`・`updated_at`）へ保存し、再起動後も同じメッセージから続きを再開できる。確定値は保存操作のときだけギルド設定に入る。最終更新から 24 時間（`tuning.SETUP_SESSION_TTL_HOURS`）を過ぎたセッションは `cogs/setup/` の `cog_unload()`（終了・再読み込み時）で掃除する（定期タスクではない）。「🔁 最初からやり直す」は基準を置き直して Step 1 からやり直す。同じギルドで別の管理者が同時に操作した場合は、メッセージごとの下書きと差分の部分適用（ギルド単位ロック・保存直前の再読込）で巻き戻しを防ぐ | 9.5・`services/setup_sessions.py`・`services/setup_apply.py`・`cogs/setup/` |
 | 5 | SQLite テーブル設計・バックアップ / マイグレーション方針 | 全 59 テーブル（`SCHEMA_VERSION = 29`）のスキーマを `services/database.py` に定義し、`aiosqlite` で非同期にアクセスする。接続時に `PRAGMA journal_mode=WAL`・`busy_timeout=5000`・`foreign_keys=ON` を設定し、`MIGRATIONS` の版付きマイグレーションで既存 DB を移行する。書き込みは `Database.transaction()`（`BEGIN IMMEDIATE` 〜 `commit()` / `rollback()`）で接続単位に排他し、バックアップは `backup_to()`（独立した接続の `VACUUM INTO`、Bot を止めない）で取得する。**バックアップの正式な運用基準は、`deploy/backup.sh` による毎日 1 回（4:17・サーバーの静かな時間帯）の自動実行と 14 世代保持（既定 `KEEP=14`）**とし、cron は `deploy/backup-cron.example` をそのまま使う（日次バックアップの cron は自動デプロイとは別に必ず入れる）。保存先・世代数・対象 DB は環境変数で変えられるが、既定値を正式基準とする。`-wal` / `-shm` は `VACUUM INTO` が一貫したスナップショットを取るため個別にコピーせず、復旧は `deploy/README.md` の手順（戻してから `PRAGMA quick_check`）に従う。SD カード故障に備えた外付け保存先の推奨も同 README に置く | 第 2 章・`deploy/backup.sh`・`deploy/backup-cron.example`・`deploy/README.md`・`services/README.md` |
 | 9 | CI / CD | **CI（決定・実装済み）**: GitHub Actions（`.github/workflows/ci.yml`）で `pytest`（Python 3.11 / 3.12・カバレッジ下限は `pyproject.toml` の `[tool.coverage.report] fail_under = 80` を唯一の情報源として両バージョンで強制）、`ruff check`、`ruff format --check`、`mypy`（`services/` と `web/`・段階導入で残るは `cogs/`）、`pip-audit`（既知の脆弱性があれば失敗させて CI を止める）を実行する。**依存バージョンの固定**: 直接依存は `requirements.txt` / `requirements-dev.txt` の範囲指定のままにし、推移的依存まで含めた解決済みバージョンを `constraints.txt` に固定する（`uv pip compile --universal --python-version 3.11 requirements.txt requirements-dev.txt --no-emit-package pip -o constraints.txt` で生成）。インストールは `pip install -r requirements.txt -r requirements-dev.txt -c constraints.txt` とし、CI・`/update`・`deploy/auto-update.sh`・手順書も `-c constraints.txt` を使う。**CD（決定・実装済み）**: Raspberry Pi 上で `deploy/auto-update.sh` を毎日 3 回（4:00 / 12:00 / 20:00・`deploy/auto-update-cron.example`）動かし、`origin/main` を自動で確認して、更新があればバックアップ → `git pull`（`--ff-only`）→ 依存更新 → 構文チェック → 再起動 → ヘルスチェックを行い、失敗したら元コミットへ自動でロールバックする。更新が無ければ何もせず 1 行だけログに残す（再起動しない）。ローカルに未コミットの変更があれば何もせず失敗する（変更を消さないため）。**ロールバックは無条件には行わない**: HEAD が更新後の `NEW_SHA`・更新前の `PREV_SHA` のどちらとも一致しない（別の更新で HEAD が変わった、HEAD を取得できない）場合と、追跡済みファイルに別の変更がある場合は `git reset --hard` を実行せず、理由をログに残して終了コード 1 で停止する（手動での復旧手順は `deploy/README.md`）。ロールバック後の依存の復元や再起動・ヘルスチェックにも失敗した場合は、その旨と控え（`pip freeze`）をログに残して停止する。再起動は `sudo -n systemctl restart discordbot` を使うため、`discordbot` ユーザーに restart / reset-failed だけを許す sudoers 設定を前提とする。手動デプロイ（`deploy/README.md` の手順）と `/update`（自己更新）も従来どおり使える | 第 9 章・`deploy/auto-update.sh`・`deploy/auto-update-cron.example`・`deploy/README.md`・`.github/workflows/ci.yml` |
@@ -2135,7 +2135,7 @@ Web ダッシュボードからの同じチェックリスト表示、機能ご�
 
 | # | 項目 | 現行の実装範囲と暫定動作（安全側の既定） | 拡張するときの条件・触る場所 |
 | --- | --- | --- | --- |
-| 1（残） | プリセット別のレイド・Anti-Nuke しきい値の差別化 | 現行のプリセット（ゆるめ / 標準 / 厳格）は **Heat しきい値の倍率（1.5 / 1.0 / 0.65）だけ**を切り替える。スパム判定しきい値・レイド（10 秒に 8 人・アカウント 3 日未満・アバター必須）・Anti-Nuke（10 秒窓で チャンネル/ロール 3・BAN/Kick 5・`administrator` 付与 1）は全プリセット共通の既定値で動く。防衛レーダーは独自のプリセット（`services/defense_radar.py` の `default_bands()`）を持ち、既定は無効・シャドウ運用（自動処置なし）。 | 変更する場合は `services/tuning.py` のしきい値をプリセット別の値にし、`services/raid.py`・`cogs/antiraid.py`・テストと 9.4 の表を更新する。現行のままでも誤検知はドライラン既定 ON（11.2 #3）で確認できる。 |
+| 1（残） | プリセット別のレイド・Anti-Nuke しきい値の差別化 | 現行のプリセット（ゆるめ / 標準 / 厳格）は **Heat しきい値の倍率（1.5 / 1.0 / 0.65）だけ**を切り替える。スパム判定しきい値・レイド（10 秒に 8 人・アカウント 3 日未満・アバター必須）・Anti-Nuke（10 秒窓で チャンネル/ロール 3・BAN/Kick 5・`administrator` 付与 1）は全プリセット共通の既定値で動く。防衛レーダーは独自のプリセット（`services/defense_radar.py` の `default_bands()`）を持ち、既定は無効・シャドウ運用（自動処置なし）。 | 変更する場合は `services/tuning.py` のしきい値をプリセット別の値にし、`services/raid.py`・`cogs/antiraid/`・テストと 9.4 の表を更新する。現行のままでも誤検知はドライラン既定 ON（11.2 #3）で確認できる。 |
 | 4（残） | 個人・チャンネル・他 Bot 単位の横断ホワイトリストと、検知ログ Embed からの「ホワイトリスト追加」Button | 現行は **ロール単位の除外（`exempt_role_ids`）**と機能別の除外設定で運用する: AI の除外チャンネル（`ai_excluded_channel_ids`。`/setup` Step 5・`/ai`・Web）、詳細監査ログの除外チャンネル（`/logging exclude`）、レベルの対象外チャンネル（`/levels channel`）、`bot_guard` の許可 Bot（`allowed_bot_ids`）・許可 Webhook（`allowed_webhook_ids`）・監視除外チャンネル（`bot_guard_exempt_channel_ids`。`/antibot allowbot|allowwebhook|exempt`）、スターボードの許可チャンネル（`/starboard allow`）。**ユーザー単位の除外・全機能に共通するチャンネル/ユーザー/他 Bot のホワイトリスト・検知ログ Embed の「ホワイトリスト追加」Button は未実装**。未設定時は除外なし（ただし Bot 自身・外部 Bot/Webhook・管理者/Mod ロール（アンチスパム）・除外ロールはもともと対象外）。誤検知は検知ログの「誤検知として解除」Button と Web の検知解除で取り消す。 | 共通の除外テーブルと UI を追加する場合はスキーマ変更（`services/database.py` の `MIGRATIONS`）と `cogs/README.md`・`services/README.md` の同時更新、権限検証（`@everyone`・上位ロール拒否）と回帰テストが必要。今の範囲でも誤検知は解除 Button で取り消せる。 |
 
 ---

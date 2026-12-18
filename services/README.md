@@ -47,30 +47,30 @@
 | `services/sessions.py` | Web ダッシュボードのサーバーサイドセッション（保存・取得・削除・期限切れ掃除・署名鍵の解決） | `web_sessions` / `app_meta` | `web/` | Cookie には短い `session_id` だけ。`SESSION_SECRET` 未設定時は DB と同じディレクトリの `.session_secret`（既定 `data/.session_secret`・`0600`。旧 `app_meta` の鍵は移行して削除）に一度だけ生成した鍵を保存し、再起動後も維持する。ファイルを書き込めない環境では `app_meta` に保存するフォールバックがある（その場合だけ鍵が DB に含まれる）。アクセストークンは **`enc:v2:`**（AES-256-GCM。鍵は HKDF-SHA256 でセッション秘密 + salt から導出、AAD に接頭辞と salt）で保存し、nonce は毎回 `os.urandom(12)`。旧 `enc:v1:`（HMAC-XOR）と平文は**復号しない・書き換えない**（案A クリーン切替。該当セッションは再ログイン）。空でないトークンに鍵が無いときは平文を返さず `ValueError`。**旧版（`enc:v1:`）へ切り戻す前に `web_sessions` を空にする**（旧版は `enc:v2:` の値を平文と誤認して `enc:v1:` で包み直すため。全セッション失効→再ログインで復旧する） |
 | `services/tuning.py` | 既定値（Heat 配点・しきい値・プリセット倍率・レイド/Anti-Nuke 閾値など）を 1 か所に集約 | なし | 全サービス | SPEC 9.4・第 11 章 #1/#3/#13 で確定（2026-12-18）。変更はここ・テスト・SPEC 9.4 を同時に更新する。ギルド単位の上書きは `overrides` で行う |
 | `services/settings_validation.py` | ギルド設定の入力検証・正規化を 1 か所に集約（ID・数値・上書き・プリセット切替時のしきい値正規化・AI 設定の範囲検証・設定ペイロードの純粋検証・`/setup` 数値 Modal の入力）。既存の入口ごとのエラーメッセージを維持 | なし | `web/`・`services/guild_settings.py`・`services/logging.py`・`services/levels.py`・`cogs/setup/` | Discord 非依存。Web と Cog で同じ基準を使う。`guild_settings` は `check_ai_*` / `validate_overrides` / `_coerce_id` などの既存名を互換のため再輸出する |
-| `services/guild_settings.py` | ギルド設定（プリセット・ドライラン・ログ CH・管理者/Mod ロール・除外ロール・隔離ロール・数値上書き・一般コマンドの ephemeral 表示・不正 Bot/Webhook 監視） | `guild_settings` | `cogs/setup/` / `cogs/admin.py` / `cogs/antiraid.py` / `cogs/ui.py` / Web | `get_settings` は未保存なら既定値を返す（書き込まない）。`update_settings` は**トランザクション内で読んだ確定値を返す**（commit 後の読み直しが失敗しても、保存済みの値を「保存していません」と報告しない）。`ephemeral_public_commands`（既定 `False`）。隔離ロールを残したままドライランを OFF にする保存は、`dry_run_disable_authorized`（実行者の管理者確認）が無いと拒否し、書き込みトランザクション内の最新状態で隔離ロールを再検証する（`dry_run_disable_validated_roles` で「検証した隔離 ID と管理者/除外ロールの構成」を渡したときは、保存対象と一致したときだけ再検証を省く）。ログチャンネルは、検証した基準（`log_channel_checked_against`）と書き込みトランザクション内の最新値が違えば保存しない（後から直された値を古い値で戻さない） |
+| `services/guild_settings.py` | ギルド設定（プリセット・ドライラン・ログ CH・管理者/Mod ロール・除外ロール・隔離ロール・数値上書き・一般コマンドの ephemeral 表示・不正 Bot/Webhook 監視） | `guild_settings` | `cogs/setup/` / `cogs/admin.py` / `cogs/antiraid/` / `cogs/ui.py` / Web | `get_settings` は未保存なら既定値を返す（書き込まない）。`update_settings` は**トランザクション内で読んだ確定値を返す**（commit 後の読み直しが失敗しても、保存済みの値を「保存していません」と報告しない）。`ephemeral_public_commands`（既定 `False`）。隔離ロールを残したままドライランを OFF にする保存は、`dry_run_disable_authorized`（実行者の管理者確認）が無いと拒否し、書き込みトランザクション内の最新状態で隔離ロールを再検証する（`dry_run_disable_validated_roles` で「検証した隔離 ID と管理者/除外ロールの構成」を渡したときは、保存対象と一致したときだけ再検証を省く）。ログチャンネルは、検証した基準（`log_channel_checked_against`）と書き込みトランザクション内の最新値が違えば保存しない（後から直された値を古い値で戻さない） |
 | `services/setup_catalog.py` | `/setup` 司令塔の**共通機能カタログ**（Discord 非依存）。16 機能の「必須 / 任意」「現在の状態（完了 / 未設定 / 意図的OFF / 権限不足 / 要手動対応）」「必要権限」「始め方」を構造化して返す。**完了の定義**: 未設定（まだ触っていない）と意図的OFF（設定したうえで OFF）を混ぜない | なし | `cogs/setup/`（機能チェックリスト・ダッシュボードの集計）/ Web（将来） | 状態は各サービスの設定とギルドのライブ状態を `dict` にそろえて評価する。ON の機能は**いま動くか**まで見る（AI は実行環境の鍵の有無、認証パネル・チケットは投稿先と投稿メッセージの実在、ウェルカムは通知先で Bot が投稿できるか、アナウンスは投稿先が使えるか、スターボードの転載元は実行側と同じ `starboard_service.channel_problem()` で判定（送信権限は不要）、スティッキーは有効件数）。確認できなかったものは削除と区別して理由に添える。読めなかったもの（`settings_unknown` / `assets_unknown` / `blocked_unknown`）は「未設定」「記録なし」と混ぜず、`Checklist.read_problems` として返す。`build_checklist()` は `setup_preflight.run()` の診断結果を機能へ結び付け、`setup_blocked` の理由（部分適用の残り）を「要手動対応」として上書きする。読み取りのみ |
 | `services/setup_preflight.py` | `/setup` の**一括プリフライト**（Discord 非依存）。Bot のギルド権限・ロール階層（Bot より上/外部連携/削除済み）・ログチャンネルの非公開性（公開・確認不能・投稿不可）・`/setup` が作成したロール/チャンネルの有無をまとめて診断 | なし | `cogs/setup/` / `services/setup_catalog.py` / Web（将来） | 読み取りのみで、Discord にも DB にも書き込まない。権限は `administrator` を全権限として扱う。**確認できなかった値は fail-closed**（`bot_can_send` が `True` でなければ問題、位置の不明なロール・既定ロール（`@everyone`）は付与できない、作成物の記録を読めなければ「残っています」と言わない）。渡された権限の並びは先頭で実体化し、イテレータを渡されても本文と戻り値が同じ結果になる。足りない権限・問題のあるチャンネル/ロールを返し、カタログが「権限不足（Bot に無い）」と「要手動対応（Bot からは直せない）」を分けて表示する。ID の文字列は十進数字だけを受け付ける  カタログが「その設定のときだけ要る権限」を判定できるよう、`bot_missing_permissions()` も公開する（`administrator` は全権限として扱う）。 |
 | `services/setup_apply.py` | `/setup` の**部分適用の規則**（Discord 非依存）。変わった項目の判定（画面を開いた時点の値を基準にできる）・保存するまとまりの順（ロール群 → ログ → 基本設定 → AI）・保存結果の照合（同時更新で見送られた場合との区別）・残すべき保留理由（すでに値が入った項目の古い理由は残さない） | なし | `cogs/setup/` / Web（将来） | Cog から保存規則を切り離し、Web など別の入口でも同じ規則を使えるようにする。ライブの権限・ロール検証と画面の描画は Cog に残す  ドライランを OFF → ON にする保存では `save_groups(dry_run_first=True)` で `dry_run` を先頭のまとまりにする（ロール群を先に確定させて「実処置が動く状態」を残さない）。 |
 | `services/setup_state.py` | `/setup` の**作成物の ID 記録**（`setup_assets`）と、**部分適用で保存できなかった項目と理由**（`setup_blocked`） | `setup_assets` / `setup_blocked` | `cogs/setup/` / `services/setup_catalog.py`（理由の表示） | 作ったロール・チャンネルは名前ではなく ID で残し、**書き込み後に実際に保存された行を返す**（再記録では作成時刻・作成者が変わるため）。同名の既存ロールを再利用した場合は作っていないので記録しない。ID の文字列は十進数字だけを受け付ける（`int("1_2")` を `12` と読み違えない）。理由は `merge_blocked()` が**今回扱った項目だけ**を置き換え（触っていない項目の理由を残し、保存できた項目の理由は消す）、`set_blocked()` だけがすべて置き換える |
-| `services/ai_moderation.py` | Jev AI（TypeSafe System One）による悪質度の補助判定。本文の正規化・マスク・圧縮、応答の厳格検証、サイクル（毎月 17 日 00:00 UTC）ごとの予算を仮予約→実精算、ギルド別レート制限・同時実行上限・サーキットブレーカー・短期キャッシュ、既定 OFF のデバッグ出力（点数／本文の 2 段階） | `ai_usage_cycles` / `ai_reservations` / `ai_detections` | `cogs/antiraid.py`（`on_message`）/ `cogs/admin.py`（`/ai`）/ `web/` | API キー未設定・ギルド未 opt-in なら何もしない。仮予約は条件付き UPDATE で二重精算を防ぎ、起動時に未精算を回収。処罰の実行可否は Cog 側の独立ルール（AI 単独の Kick/BAN なし）。デバッグ出力はローカルの標準出力だけに出し、Discord・Web には流さない |
+| `services/ai_moderation.py` | Jev AI（TypeSafe System One）による悪質度の補助判定。本文の正規化・マスク・圧縮、応答の厳格検証、サイクル（毎月 17 日 00:00 UTC）ごとの予算を仮予約→実精算、ギルド別レート制限・同時実行上限・サーキットブレーカー・短期キャッシュ、既定 OFF のデバッグ出力（点数／本文の 2 段階） | `ai_usage_cycles` / `ai_reservations` / `ai_detections` | `cogs/antiraid/`（`on_message`）/ `cogs/admin.py`（`/ai`）/ `web/` | API キー未設定・ギルド未 opt-in なら何もしない。仮予約は条件付き UPDATE で二重精算を防ぎ、起動時に未精算を回収。処罰の実行可否は Cog 側の独立ルール（AI 単独の Kick/BAN なし）。デバッグ出力はローカルの標準出力だけに出し、Discord・Web には流さない |
 | `services/logging.py` | 詳細監査ログの設定（ギルド単位の opt-in 既定 OFF・送信先・除外チャンネル・本文記録・保持日数）と、イベントの保存・保持期限のクリーンアップ。監査ログの実行者特定は厳密一致のみ | `audit_log_config` / `audit_log_events` | `cogs/logging.py` / `cogs/levels.py`（報酬スキップの記録） / `web/`（機能設定の監査ログ画面） | 保存可否・本文の扱い・保持日数は書き込みトランザクション内の最新設定で判断。本文は `record_content` が ON のときだけ保存。記録時に同じトランザクションで期限切れを削除 |
 | `services/levels.py` | レベル・XP の設定（opt-in 既定 OFF・クールダウン・除外 CH・通知・XP 範囲）、XP とレベルの計算、加算バッファと一括フラッシュ、ランキング、報酬ロール（XP リセット時は付与待ち報酬も捨てる） | `level_config` / `level_users` / `level_rewards` | `cogs/levels.py` / `web/`（機能設定のレベル画面・報酬ロール） | Discord 非依存。メッセージごとにコミットせず `XPBuffer` に溜め、フラッシュ時はトランザクション内の最新設定で OFF のギルドを除外。失敗時はバッファへ戻す |
-| `services/bot_guard.py` | 不正な Bot 追加の許可判定（オーナー・管理者・管理者/Mod ロール・除外ロール）と、外部 Bot・Webhook 投稿の強いシグナル（招待・`@everyone`・大量メンション）抽出、Webhook 自動削除の条件、剥離してよい危険権限ロールの判定（純粋関数）、Bot 追加・Webhook 違反の履歴 | `bot_guard_events` | `cogs/antiraid.py` / Web（予定） | Discord 非依存。実行者が特定できない場合は許可しない（fail-closed）。**Bot 本体は実行者を特定できなくても止め、実行者への処罰だけを特定できたときに限定する**。履歴で再追加・繰り返し違反を数える |
+| `services/bot_guard.py` | 不正な Bot 追加の許可判定（オーナー・管理者・管理者/Mod ロール・除外ロール）と、外部 Bot・Webhook 投稿の強いシグナル（招待・`@everyone`・大量メンション）抽出、Webhook 自動削除の条件、剥離してよい危険権限ロールの判定（純粋関数）、Bot 追加・Webhook 違反の履歴 | `bot_guard_events` | `cogs/antiraid/` / Web（予定） | Discord 非依存。実行者が特定できない場合は許可しない（fail-closed）。**Bot 本体は実行者を特定できなくても止め、実行者への処罰だけを特定できたときに限定する**。履歴で再追加・繰り返し違反を数える |
 | `services/sticky.py` | スティッキーメッセージ（チャンネル下部に残る固定メッセージ）の設定（opt-in 既定 OFF・デバウンス・再投稿間隔の下限）、チャンネルごとの登録・削除・一時停止、再投稿の判定（最新メッセージが自分か・間隔の残り）、投稿 ID の compare-and-set | `sticky_config` / `sticky_messages` | `cogs/sticky.py` / `web/`（機能設定の固定メッセージ画面） | Discord 非依存。送信・削除は Cog 側。`record_post()` は読んだ時点の `last_message_id` が一致したときだけ記録する（`expected_created_at` を渡したときは登録の世代 `created_at` も照合。Cog は毎回渡す）。世代が違う場合は作り直された登録なので記録せず、呼び出し側が自分が貼った 1 件を取り消す。`remove_sticky()` も `expected_created_at` を渡したときだけ世代を照合する（Cog は確認画面の世代を渡す）。`set_paused()` は自動停止の理由（`paused_reason`）を残し、再開で消す |
 | `services/starboard.py` | スターボード（リアクションを集めたメッセージの転載）の設定（opt-in 既定 OFF・転載先・絵文字・しきい値）、転載対象の明示許可、スターの記録（1 人 1 票・自己スターと Bot の除外）、転載の確保 → 記録（二重投稿の防止） | `starboard_config` / `starboard_channels` / `starboard_stars` / `starboard_entries` | `cogs/starboard.py` / `web/`（機能設定のスターボード画面） | Discord 非依存。公開・非 NSFW の判定は Cog が `channel_problem()` に真偽値を渡して行う。`claim_post()` は未登録なら「送信中」の行を作り、`CLAIM_STALE_SECONDS` を過ぎた送信中は取り直す。`complete_post()` は `board_message_id IS NULL` のときだけ記録する（二重転載を防ぐ） |
-| `services/heat.py` | Heat の加算・減衰・段階決定・プリセットしきい値。数値上書きの上限（`MAX_DECAY_PER_MINUTE` / `MAX_WEIGHT` / `MAX_THRESHOLD`）を保存層・`/setup` Modal・Web で共有 | `heat_state` | `cogs/antiraid.py` / `cogs/setup/` / Web | `Stage`（`none`〜`ban`） |
-| `services/antispam.py` | メッセージ 1 件のスパムシグナル（招待・リンク・メンション・絵文字・連投・類似文）と、末尾ソルト（ランダム文字列）を除いた核の類似判定、チャンネル単位の複数人分散スパム（クロスユーザー連投）— 純粋関数 | なし | `cogs/antiraid.py` / Web | Discord 非依存。短文は厳しい閾値（0.9）のまま、核が長いときだけ緩い閾値（0.8）を使う |
-| `services/raid.py` | 参加急増（レイド）判定・JoinGate 条件判定 — 純粋関数 | なし | `cogs/antiraid.py` / Web | Discord 非依存 |
-| `services/antinuke.py` | 監査ログの危険操作判定（大量削除・大量 BAN/Kick・管理者付与）— 純粋関数 | なし | `cogs/antiraid.py` / Web | Discord 非依存 |
-| `services/moderation.py` | 警告・処罰履歴の記録 / 照会、タイムアウト上限クランプ | `punishments` | `cogs/admin.py` / `cogs/antiraid.py` / Web | 履歴は新しい順 |
+| `services/heat.py` | Heat の加算・減衰・段階決定・プリセットしきい値。数値上書きの上限（`MAX_DECAY_PER_MINUTE` / `MAX_WEIGHT` / `MAX_THRESHOLD`）を保存層・`/setup` Modal・Web で共有 | `heat_state` | `cogs/antiraid/` / `cogs/setup/` / Web | `Stage`（`none`〜`ban`） |
+| `services/antispam.py` | メッセージ 1 件のスパムシグナル（招待・リンク・メンション・絵文字・連投・類似文）と、末尾ソルト（ランダム文字列）を除いた核の類似判定、チャンネル単位の複数人分散スパム（クロスユーザー連投）— 純粋関数 | なし | `cogs/antiraid/` / Web | Discord 非依存。短文は厳しい閾値（0.9）のまま、核が長いときだけ緩い閾値（0.8）を使う |
+| `services/raid.py` | 参加急増（レイド）判定・JoinGate 条件判定 — 純粋関数 | なし | `cogs/antiraid/` / Web | Discord 非依存 |
+| `services/antinuke.py` | 監査ログの危険操作判定（大量削除・大量 BAN/Kick・管理者付与）— 純粋関数 | なし | `cogs/antiraid/` / Web | Discord 非依存 |
+| `services/moderation.py` | 警告・処罰履歴の記録 / 照会、タイムアウト上限クランプ | `punishments` | `cogs/admin.py` / `cogs/antiraid/` / Web | 履歴は新しい順 |
 | `services/warn_escalation.py` | 警告の累積オート処置（ルールのしきい値・対象期間・処置・ON/OFF の CRUD、警告回数の集計、発動する**1 ルール**の選択、同じルールを同じ人に一度だけ発動する確保 `claim()` と結果の記録 `finish()`） | `warn_rules` / `warn_rule_firings` | `cogs/admin.py`（`/warn` のあと・`/warnrule`）/ Web（機能設定の警告ルール画面） | Discord 非依存。作成しただけでは OFF（明示 opt-in）。しきい値はギルド内で一意。条件を満たす未発動のルールのうち**いちばん高いしきい値**（同点は重い処置）を 1 つだけ選び、`UNIQUE (guild_id, rule_id, user_id)`（`status != 'failed'` の部分索引）で**二重処置しない**（同時の警告でも確保できた 1 件だけが実行）。処置の可否（サーバー所有者・Bot・管理者/除外ロール・階層・Bot の権限・ドライラン）は Cog 側が確かめ、見送り・失敗の理由も `finish()` で残す（fail-closed）。ルールの変更は `revision` で世代を持つ |
 | `services/defense_radar.py` | サーバー防衛レーダー（第 1 弾）。ギルドごとの設定（opt-in 既定 OFF・シャドウ運用 既定 ON・プリセット・除外ロール・ログ/通知先・猶予時間・シグナル別の重み・カテゴリ上限）とバンド（低 / 中 / 高 のしきい値・動作・継続時間・自動解除・Mod 承認・通知先）、参加記録からの採点（0〜100・カテゴリ上限・24 時間の時間減衰・根拠の内訳）、インシデントの集約と要確認キュー、判断の確保（`claim`）とフィードバック、時間付き隔離の解除予定、シミュレーションプレビュー、監査ログ | `radar_settings` / `radar_bands` / `radar_incidents` / `radar_evidence` / `radar_join_events` / `radar_audit_logs` | `cogs/radar.py` / Web（機能設定の防衛レーダー画面） | Discord 非依存。`enabled` と `shadow_mode` の既定（OFF / ON）を守り、シャドウ運用・バンド OFF・猶予時間内・`antiraid` ロックダウン中・`verify` 待ち・隔離/タイムアウト中は**処置しない**（`action_plan()`。キック / BAN は動作に無い）。同一ユーザー・同一時間窓は `UNIQUE (guild_id, user_id, window_key)` で 1 件に集約し、証拠は `radar_evidence` に追記するだけ（冪等）。しきい値は保存時に `低 < 中 < 高` を検証し、真偽値は `coerce_bool` で厳密に読む（`"false"` を True にしない）。設定の変更は `revision` で世代を持ち、`expected_revision` で同時編集を検出する。`claim()` は同時押しに 1 人だけ勝たせ、`radar_releases` の期限到来分を Cog が解除する。`action_config_problem()` は有効なバンドの処置を Bot が実行できる構成か（権限・隔離ロールの階層）を確かめ、Cog / Web は保存の前に `validate_actions=True` で検証する（Web は Bot のスナップショットで検証し、スナップショットが無いときの有効化は拒否。fail-closed） |
-| `services/punishment_notice.py` | 処罰内容を対象メンバーへ伝える DM の文面（サーバー名・処置・検知項目・スタッフ連絡先）を組み立てる — 純粋関数 | なし | `cogs/antiraid.py` | Discord 非依存・マークダウン無効化と長さ制限込み |
-| `services/detections.py` | 荒らし検知ログの記録と誤検知解除（`released_at` は一度きり）、解除済みの古いアラートで処置を誤解除しないための `has_newer()`（同じ人により新しい、実際にタイムアウト・隔離をかけた検知があるか。お試し監視・解除済み・警告だけの検知は数えない） | `detections` | `cogs/antiraid.py` / Web | 解除 Button の状態 |
+| `services/punishment_notice.py` | 処罰内容を対象メンバーへ伝える DM の文面（サーバー名・処置・検知項目・スタッフ連絡先）を組み立てる — 純粋関数 | なし | `cogs/antiraid/` | Discord 非依存・マークダウン無効化と長さ制限込み |
+| `services/detections.py` | 荒らし検知ログの記録と誤検知解除（`released_at` は一度きり）、解除済みの古いアラートで処置を誤解除しないための `has_newer()`（同じ人により新しい、実際にタイムアウト・隔離をかけた検知があるか。お試し監視・解除済み・警告だけの検知は数えない） | `detections` | `cogs/antiraid/` / Web | 解除 Button の状態 |
 | `services/setup_sessions.py` | `/setup` ウィザードの進行状態（`message.id` キー、JSON ドラフト） | `setup_sessions` | `cogs/setup/` | `cog_unload()` 時に最終更新から 24 時間を超えた行を掃除 |
-| `services/lockdown.py` | 緊急ロックダウンの復旧情報（ギルド単位で 1 件、変更前の `@everyone` 送信権限） | `lockdowns` | `cogs/antiraid.py` / Web | パネル送信の成否に依存せず先に永続化 |
-| `services/slowmode.py` | 分散スパム検知時の一時スローモード（元の秒数の保存・クールダウン・復元予定時刻の判定） | `channel_guards` | `cogs/antiraid.py` | Discord 非依存。`channel.edit` は Cog 側。再起動後も `due()` で復元できる |
-| `services/view_state.py` | 永続 View の状態（`message.id` キー、種別＋JSON）と、実行中の保護（取得トークン付き `mark_active` / `unmark_active`） | `view_states` | `cogs/admin.py` / `cogs/antiraid.py` / `cogs/sticky.py` | 確認 Button・検知ログ・パニックパネル |
+| `services/lockdown.py` | 緊急ロックダウンの復旧情報（ギルド単位で 1 件、変更前の `@everyone` 送信権限） | `lockdowns` | `cogs/antiraid/` / Web | パネル送信の成否に依存せず先に永続化 |
+| `services/slowmode.py` | 分散スパム検知時の一時スローモード（元の秒数の保存・クールダウン・復元予定時刻の判定） | `channel_guards` | `cogs/antiraid/` | Discord 非依存。`channel.edit` は Cog 側。再起動後も `due()` で復元できる |
+| `services/view_state.py` | 永続 View の状態（`message.id` キー、種別＋JSON）と、実行中の保護（取得トークン付き `mark_active` / `unmark_active`） | `view_states` | `cogs/admin.py` / `cogs/antiraid/` / `cogs/sticky.py` | 確認 Button・検知ログ・パニックパネル |
 | `services/backup.py` | サーバー構成スナップショットの保存・取得・削除、最大 3 枠のローテーション（手動は自動で押し出さない）、定期自動保存の設定と期限判定、payload のハッシュ・サイズ上限、**復元プレビュー（ドライラン差分）と復元プランの純粋計算**、復元で作った項目の対応（リンク） | `backups` / `backup_config` / `backup_restore_links` | `cogs/backup/` / `cogs/setup/` / Web | ペイロードは Cog 側で組み立てる（`cogs/ui.snapshot_payload`）。旧形式の行も読み、ハッシュ・件数・サイズは payload から導出して補う。`create_auto_snapshot()` は 1 トランザクションで設定・重複判定・古い自動の削除・保存まで行う。`build_preview()` は DB も `discord` も使わない同期関数で、`BackupPreview.plan` に実行計画（作成・更新・上書き・位置）を返す。`backup_restore_links` で再実行時の二重作成を防ぐ |
 | `services/role_validation.py` | Bot スナップショット（辞書）からロール・チャンネル設定を検証（実在・`@everyone`・`managed`・危険権限・**チャンネル権限の上書き**・Bot 階層・テキスト/アナウンス）。ロール系設定の認可判定、**Web 用の配布ロール検証 `grant_role_problem` / `grant_role_problems`**（Bot の `role_assign_problem` と同じ基準）、**非公開ログチャンネルの検証 `private_log_channel_problem`**（`@everyone` 閲覧可・確認不能は拒否）、チャンネルを作る機能（チケットパネル・自動ボイスチャンネル）の認可 `can_manage_channels` / `can_manage_tickets`、サーバー全体の設定（抽選・定期アナウンス）の認可 `can_manage_guild`、タグの上書き・削除の認可 `can_manage_messages`、ドライラン解除時の隔離ロール再検証（`validate_dry_run_release`）、役割の違うロールの重なり判定（`overlap_problem`。部分適用では `overlap_problems` で**項目ごと**の理由を返し、隔離ロール側へ寄せる）、レベル報酬ロールの付与直前検証（`reward_role_problem`）、ID の並びを順序に依存せず比べる `ids_equal`（複数選択の送信順が保存順と違っても「変更なし」と扱う）— 純粋関数 | なし | `web/` / `cogs/setup/` / `cogs/levels.py` / `services/guild_settings.py`（`services/tuning.py` の危険権限リストを共有） | Discord 非依存。チャンネル上書きは非公開チャンネルの `view_channel` と上書き内の危険権限を検出。判定に必要な項目が欠けたスナップショットは fail-closed（設定・付与を拒否） |
 | `services/role_conflicts.py` | 予約ロール（管理者/Mod・除外・隔離・認証で外す未認証ロール）と配布ロール（自動付与・ロールパネル・認証パネル）の重なりを調べる | `guild_settings` / `welcome_settings` / `rolepanel_panels` / `verify_settings`（読取） | `services/guild_settings.py` / `services/welcome.py` / `services/rolepanel.py` | 誰でも取れるロールが Bot 内特権と重なるのを保存時に拒否する（自動付与とパネルの共有・管理者/Mod と除外の重なりは許可） |
@@ -195,7 +195,7 @@
 ## services/guild_settings.py — ギルド設定
 
 - **機能概要**: ギルド設定の取得・部分更新（upsert）・存在確認・削除。
-- **利用元**: `cogs/setup/` / `cogs/admin.py` / `cogs/antiraid.py` / Web。
+- **利用元**: `cogs/setup/` / `cogs/admin.py` / `cogs/antiraid/` / Web。
 - **扱うテーブル**: `guild_settings`。
 - `GuildSettings.admin_role_set` / `exempt_role_set` は `@everyone`（= ギルド ID）を除いたロール集合。モデレーター判定はこちらを使う。
 
@@ -268,7 +268,7 @@
 ## services/bot_guard.py — 不正 Bot 追加・外部 Bot/Webhook 監視
 
 - **機能概要**: 不正な Bot 追加の許可判定、外部 Bot・Webhook 投稿から削除対象の強いシグナルを抽出、Webhook 本体の自動削除条件、実行者から剥離してよい危険権限ロールの判定（純粋関数）と、Bot 追加・Webhook 違反の履歴。
-- **利用元**: `cogs/antiraid.py` / Web（予定）。
+- **利用元**: `cogs/antiraid/` / Web（予定）。
 - **扱うテーブル**: `bot_guard_events`。
 - **既定**: ギルド設定はすべて OFF・許可リストは空（`guild_settings`。`services/guild_settings.py`）。
 ## services/starboard.py — スターボード
@@ -296,7 +296,7 @@
 | `set_event_detail(db, event_id, detail)` | 記録した違反の実際の処置（結果）を後から書く | → `None` |
 
 - 公開定数: `STRONG_SIGNAL_KINDS` / `WEBHOOK_REPEAT_THRESHOLD=2` / `KIND_BOT_ADD` / `KIND_WEBHOOK` / `KIND_BOT_MESSAGE`。
-- `discord` を import しない。キック・BAN・タイムアウト・ロール剥離・投稿/Webhook の削除は `cogs/antiraid.py` の責務。
+- `discord` を import しない。キック・BAN・タイムアウト・ロール剥離・投稿/Webhook の削除は `cogs/antiraid/` の責務。
 | `validate_threshold(value)` / `validate_channel_id(value)` | しきい値（1〜25 の整数）・チャンネル ID の検証 — 純粋関数 | → `int`（不正は `ValueError`） |
 | `normalize_emoji(value)` / `emoji_key(value)` / `matches_emoji(configured, reaction)` | 絵文字の正規化（`<:name:id>` → `name:id`。空白・改行・長すぎる値は拒否）とリアクションとの比較 — 純粋関数 | → `str` / `bool` |
 | `channel_problem(*, is_text, nsfw, everyone_can_view)` / `is_safe_target(...)` | 転載元にしてよいチャンネルかの判定（テキスト・非 NSFW・`@everyone` が閲覧可能）— 純粋関数 | → `str \| None` / `bool` |
@@ -323,7 +323,7 @@
 ## services/heat.py — Heat 計算
 
 - **機能概要**: 検知シグナルの重み付け、時間減衰、合計 Heat から段階（`delete`〜`ban`）を決定する。プリセット倍率とギルド単位の上書きに対応。しきい値の昇順検証と、初回 BAN の抑止も行う。
-- **利用元**: `cogs/antiraid.py` / Web。
+- **利用元**: `cogs/antiraid/` / Web。
 - **扱うテーブル**: `heat_state`。
 
 ### 公開関数
@@ -346,7 +346,7 @@
 
 - **機能概要**: Jev AI（TypeSafe System One）の判定、応答の厳格検証、本文のマスク・圧縮、予算（仮予約→実精算）、レート制限・サーキットブレーカー・短期キャッシュ、任意のデバッグ出力。
 - **本文の圧縮（`normalize_text()`）**: ID・メール・電話・URL を伏せて `max_chars`（既定 600）に収める。長文は先頭＋末尾を残し、メール・URL の途中では切らない（境界へずらすのは 96 文字（`_TOKEN_SNAP_MAX`）まで。区切りの無い長い本文では本文が消えないよう途中で切り、そのとき**途中から始まる末尾の URL・メール断片は捨てる**）。
-- **利用元**: `cogs/antiraid.py`（`on_message`）/ `cogs/admin.py`（`/ai`）/ `web/`。
+- **利用元**: `cogs/antiraid/`（`on_message`）/ `cogs/admin.py`（`/ai`）/ `web/`。
 - **扱うテーブル**: `ai_usage_cycles` / `ai_reservations` / `ai_detections`（本文は保存しない）。
 
 ### デバッグ出力（既定 OFF）
@@ -363,7 +363,7 @@
 ## services/antispam.py — スパムシグナル
 
 - **機能概要**: 1 メッセージから招待リンク・通常リンク・`@everyone`・大量メンション・絵文字過多を抽出し、履歴から連投・類似文を判定する純粋関数群。末尾に付いたランダム文字列（ソルト）を除いた「核」で類似を見るため、`本文 + a8F3kL9z` のような類似文の貫通も検知できる。チャンネル直近の投稿から複数人の分散スパム（クロスユーザー連投）も判定する。
-- **利用元**: `cogs/antiraid.py` / Web。
+- **利用元**: `cogs/antiraid/` / Web。
 - **扱うテーブル**: なし。
 
 ### 公開関数
@@ -396,7 +396,7 @@
 ## services/slowmode.py — 一時スローモード
 
 - **機能概要**: 分散スパムを検知したチャンネルのスローモードを一時的に強め、元の秒数を保存して一定時間後に戻すための記録。発動中・クールダウン中は `begin()` が `None` を返し、二重発動しない。
-- **利用元**: `cogs/antiraid.py`（`on_message` の検知時と、30 秒ごとの復元タスク）。
+- **利用元**: `cogs/antiraid/`（`on_message` の検知時と、30 秒ごとの復元タスク）。
 - **扱うテーブル**: `channel_guards`。
 - **Discord 非依存**: `channel.edit()` は Cog 側で行う。ここは「いつ・何秒に戻すか」だけを扱う。
 
@@ -413,7 +413,7 @@
 ## services/raid.py — アンチレイド
 
 - **機能概要**: 時間窓の参加数からレイドを判定し、JoinGate の条件（新規アカウント・アイコン未設定・不審名）を判定する純粋関数。
-- **利用元**: `cogs/antiraid.py` / Web。
+- **利用元**: `cogs/antiraid/` / Web。
 - **扱うテーブル**: なし。
 
 ### 公開関数
@@ -427,7 +427,7 @@
 ## services/antinuke.py — Anti-Nuke
 
 - **機能概要**: 監査ログの操作種別を危険操作として分類し、時間窓の回数が閾値を超えたかを判定する純粋関数。
-- **利用元**: `cogs/antiraid.py` / Web。
+- **利用元**: `cogs/antiraid/` / Web。
 - **扱うテーブル**: なし。
 
 ### 公開関数
@@ -446,7 +446,7 @@
 ## services/moderation.py — 処罰履歴
 
 - **機能概要**: 警告・処罰履歴の記録と照会、タイムアウト上限（28 日）のクランプ、有効期限の生成。
-- **利用元**: `cogs/admin.py` / `cogs/antiraid.py` / Web。
+- **利用元**: `cogs/admin.py` / `cogs/antiraid/` / Web。
 - **扱うテーブル**: `punishments`。
 
 ### 公開関数
@@ -489,8 +489,8 @@
 
 ## services/punishment_notice.py — 処罰 DM の文面
 
-- **機能概要**: 荒らし対策で処罰したことを対象メンバーへ伝える DM のタイトルと本文を組み立てる純粋関数。サーバー名・処置内容（タイムアウト / 隔離 / キック / BAN）・検知項目・理由・「誤検知ならスタッフへ連絡してください」を 1 通にまとめる。改行と連続空白はつぶし、マークダウン文字はエスケープし、長さを制限する。DM の送信と `discord.Forbidden` の握りつぶしは `cogs/antiraid.py` の責務。
-- **利用元**: `cogs/antiraid.py`。
+- **機能概要**: 荒らし対策で処罰したことを対象メンバーへ伝える DM のタイトルと本文を組み立てる純粋関数。サーバー名・処置内容（タイムアウト / 隔離 / キック / BAN）・検知項目・理由・「誤検知ならスタッフへ連絡してください」を 1 通にまとめる。改行と連続空白はつぶし、マークダウン文字はエスケープし、長さを制限する。DM の送信と `discord.Forbidden` の握りつぶしは `cogs/antiraid/` の責務。
+- **利用元**: `cogs/antiraid/`。
 - **扱うテーブル**: なし。
 
 ### 公開関数
@@ -501,7 +501,7 @@
 
 ## services/detections.py — 検知ログ
 - **機能概要**: 荒らし検知ログの記録・取得・誤検知解除。`mark_released` は未解除のものだけを更新し、2 回目以降は `False` を返す。
-- **利用元**: `cogs/antiraid.py` / Web。
+- **利用元**: `cogs/antiraid/` / Web。
 - **扱うテーブル**: `detections`。
 
 ### 公開関数
@@ -597,7 +597,7 @@
 ## services/view_state.py — 永続 View の状態
 
 - **機能概要**: 確認 Button・検知ログ・パニックパネルの状態を `message.id` キーで保存する。
-- **利用元**: `cogs/admin.py` / `cogs/antiraid.py`。
+- **利用元**: `cogs/admin.py` / `cogs/antiraid/`。
 - **扱うテーブル**: `view_states`。
 
 ### 公開関数
@@ -982,7 +982,7 @@
 ## services/lockdown.py — 緊急ロックダウン
 
 - **機能概要**: 緊急ロックダウンの復旧情報をギルド単位で保存する。チャンネル権限を変える前に「変更前の `@everyone` の `send_messages`」を保存し、解除時はその値だけを戻す。有効なロックダウンはギルドごとに 1 件。
-- **利用元**: `cogs/antiraid.py` / Web。
+- **利用元**: `cogs/antiraid/` / Web。
 - **扱うテーブル**: `lockdowns`。
 
 ### 公開関数
