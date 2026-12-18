@@ -11,7 +11,7 @@ import discord
 from discord import app_commands
 from discord.ext import commands
 
-from cogs.ui import field, info_embed, personal_reply
+from cogs.ui import field, hybrid_command, info_embed, personal_reply
 from config.settings import derive_dashboard_url
 from services import info as info_service
 
@@ -23,7 +23,7 @@ if TYPE_CHECKING:
 _MARKDOWN_CHARS = frozenset("\\*_~`|>[]")
 
 
-def _date(moment: datetime | discord.utils.Snowflake | None) -> str:
+def _date(moment: datetime | None) -> str:
     if moment is None:
         return "不明"
     return f"<t:{int(moment.timestamp())}:F> (<t:{int(moment.timestamp())}:R>)"
@@ -115,7 +115,7 @@ class Info(commands.Cog):
         self.bot = bot
         self.started_at = time.monotonic()
 
-    @commands.hybrid_command(name="userinfo", description="ユーザーの情報を表示します。")
+    @hybrid_command(name="userinfo", description="ユーザーの情報を表示します。")
     @app_commands.describe(member="調べるメンバー（省略すると自分）")
     @commands.guild_only()
     async def userinfo(self, ctx: commands.Context, member: discord.Member | None = None) -> None:
@@ -139,7 +139,7 @@ class Info(commands.Cog):
         embed.set_footer(text=f"ユーザー ID: {target.id}")
         await personal_reply(ctx, embed=embed, mention_author=False)
 
-    @commands.hybrid_command(name="serverinfo", description="サーバーの統計情報を表示します。")
+    @hybrid_command(name="serverinfo", description="サーバーの統計情報を表示します。")
     @commands.guild_only()
     async def serverinfo(self, ctx: commands.Context) -> None:
         guild = ctx.guild
@@ -174,7 +174,7 @@ class Info(commands.Cog):
         embed.set_footer(text=f"サーバー ID: {guild.id}")
         await personal_reply(ctx, embed=embed, mention_author=False)
 
-    @commands.hybrid_command(name="avatar", description="ユーザーのアバター画像を大きく表示します。")
+    @hybrid_command(name="avatar", description="ユーザーのアバター画像を大きく表示します。")
     @app_commands.describe(member="表示するメンバー（省略すると自分）")
     async def avatar(self, ctx: commands.Context, member: discord.Member | None = None) -> None:
         target = member or ctx.author
@@ -183,7 +183,7 @@ class Info(commands.Cog):
         embed.add_field(name="画像リンク", value=f"[元の画像を開く]({target.display_avatar.url})", inline=False)
         await personal_reply(ctx, embed=embed, mention_author=False)
 
-    @commands.hybrid_command(name="ping", description="Bot の応答速度・DB 応答・稼働時間を表示します。")
+    @hybrid_command(name="ping", description="Bot の応答速度・DB 応答・稼働時間を表示します。")
     async def ping(self, ctx: commands.Context) -> None:
         latency = self.bot.latency
         gateway_text = f"{round(latency * 1000)} ms" if latency == latency else "計測中"
@@ -201,7 +201,7 @@ class Info(commands.Cog):
         field(embed, "discord.py", discord.__version__, inline=True)
         await personal_reply(ctx, embed=embed, mention_author=False)
 
-    @commands.hybrid_command(name="dashboard", description="Web ダッシュボードの URL と使い方を表示します。")
+    @hybrid_command(name="dashboard", description="Web ダッシュボードの URL と使い方を表示します。")
     async def dashboard(self, ctx: commands.Context) -> None:
         url, public = dashboard_public_url(getattr(self.bot, "settings", None))
         await personal_reply(ctx, embed=dashboard_embed(url, public=public), view=dashboard_view(url))

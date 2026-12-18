@@ -6,13 +6,13 @@ import asyncio
 import contextlib
 import logging
 from datetime import datetime
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any, TypeGuard
 
 import discord
 from discord import app_commands
 from discord.ext import commands, tasks
 
-from cogs.ui import error_embed, field, info_embed, success_embed, warning_embed
+from cogs.ui import bot_db, error_embed, field, hybrid_command, info_embed, success_embed, warning_embed
 from services import duration as duration_service
 from services import polls as poll_service
 
@@ -37,9 +37,14 @@ def _display_lock(message_id: int) -> asyncio.Lock:
 _PENDING_DISPLAY: set[int] = set()
 
 
-async def _refresh_ended(client: discord.Client, message_id: int) -> bool:
+def _can_fetch_message(channel: object) -> TypeGuard[discord.abc.Messageable]:
+    """メッセージを取得できるチャンネルか（テストの差し替えでも動くよう `hasattr` で見る）。"""
+    return hasattr(channel, "fetch_message")
+
+
+async def _refresh_ended(client: DiscordBot, message_id: int) -> bool:
     """締切済みの投票の表示を更新する（失敗したら次の周期で再試行）。"""
-    db = client.db  # type: ignore[attr-defined]
+    db = client.db
     poll = await poll_service.get(db, message_id)
     if poll is None:
         _PENDING_DISPLAY.discard(message_id)
@@ -55,11 +60,11 @@ async def _refresh_ended(client: discord.Client, message_id: int) -> bool:
                 logger.warning("投票チャンネルを取得できませんでした: %s", latest.channel_id)
                 _PENDING_DISPLAY.add(message_id)
                 return False
-        if channel is None or not hasattr(channel, "fetch_message"):
+        if channel is None or not _can_fetch_message(channel):
             _PENDING_DISPLAY.discard(message_id)
             return True
         try:
-            message = await channel.fetch_message(message_id)  # type: ignore[attr-defined]
+            message = await channel.fetch_message(message_id)
             await message.edit(
                 embed=poll_embed(latest, counts, voters=voters, total=total, ended=True),
                 view=PollView(latest),
@@ -146,7 +151,7 @@ class PollView(discord.ui.View):
                 return f"{OPTION_LABELS[index]}. {options[index].label}"[:80]
             return f"選択肢 {OPTION_LABELS[index]}"
 
-        button_a = discord.ui.Button(
+        button_a: discord.ui.Button[discord.ui.View] = discord.ui.Button(
             label=label_for(0),
             style=discord.ButtonStyle.primary,
             custom_id="poll:vote:a",
@@ -156,7 +161,7 @@ class PollView(discord.ui.View):
         button_a.callback = self.vote  # type: ignore[method-assign]
         self.add_item(button_a)
 
-        button_b = discord.ui.Button(
+        button_b: discord.ui.Button[discord.ui.View] = discord.ui.Button(
             label=label_for(1),
             style=discord.ButtonStyle.primary,
             custom_id="poll:vote:b",
@@ -166,7 +171,7 @@ class PollView(discord.ui.View):
         button_b.callback = self.vote  # type: ignore[method-assign]
         self.add_item(button_b)
 
-        button_c = discord.ui.Button(
+        button_c: discord.ui.Button[discord.ui.View] = discord.ui.Button(
             label=label_for(2),
             style=discord.ButtonStyle.primary,
             custom_id="poll:vote:c",
@@ -176,7 +181,7 @@ class PollView(discord.ui.View):
         button_c.callback = self.vote  # type: ignore[method-assign]
         self.add_item(button_c)
 
-        button_d = discord.ui.Button(
+        button_d: discord.ui.Button[discord.ui.View] = discord.ui.Button(
             label=label_for(3),
             style=discord.ButtonStyle.primary,
             custom_id="poll:vote:d",
@@ -186,7 +191,7 @@ class PollView(discord.ui.View):
         button_d.callback = self.vote  # type: ignore[method-assign]
         self.add_item(button_d)
 
-        button_e = discord.ui.Button(
+        button_e: discord.ui.Button[discord.ui.View] = discord.ui.Button(
             label=label_for(4),
             style=discord.ButtonStyle.primary,
             custom_id="poll:vote:e",
@@ -196,7 +201,7 @@ class PollView(discord.ui.View):
         button_e.callback = self.vote  # type: ignore[method-assign]
         self.add_item(button_e)
 
-        mine = discord.ui.Button(
+        mine: discord.ui.Button[discord.ui.View] = discord.ui.Button(
             label="自分の投票を確認",
             style=discord.ButtonStyle.secondary,
             emoji="📊",
@@ -206,7 +211,7 @@ class PollView(discord.ui.View):
         mine.callback = self.show_my_votes  # type: ignore[method-assign]
         self.add_item(mine)
 
-        reset = discord.ui.Button(
+        reset: discord.ui.Button[discord.ui.View] = discord.ui.Button(
             label="投票を取り消す",
             style=discord.ButtonStyle.secondary,
             emoji="↩️",
@@ -217,7 +222,7 @@ class PollView(discord.ui.View):
         reset.callback = self.reset_votes  # type: ignore[method-assign]
         self.add_item(reset)
 
-        end = discord.ui.Button(
+        end: discord.ui.Button[discord.ui.View] = discord.ui.Button(
             label="締め切る",
             style=discord.ButtonStyle.danger,
             emoji="🔒",
@@ -231,7 +236,7 @@ class PollView(discord.ui.View):
     async def show_my_votes(self, interaction: discord.Interaction) -> None:
         if interaction.message is None:
             return
-        db = interaction.client.db  # type: ignore[attr-defined]
+        db = bot_db(interaction)
         poll = await poll_service.get(db, interaction.message.id)
         if poll is None:
             await interaction.response.send_message(
@@ -253,7 +258,7 @@ class PollView(discord.ui.View):
     async def reset_votes(self, interaction: discord.Interaction) -> None:
         if interaction.message is None:
             return
-        db = interaction.client.db  # type: ignore[attr-defined]
+        db = bot_db(interaction)
         poll = await poll_service.get(db, interaction.message.id)
         if poll is None:
             await interaction.response.send_message(
@@ -293,12 +298,14 @@ class PollView(discord.ui.View):
         )
 
     async def vote(self, interaction: discord.Interaction) -> None:
-        custom_id = (interaction.data or {}).get("custom_id", "")
+        raw_data = interaction.data
+        data: dict[str, Any] = dict(raw_data) if isinstance(raw_data, dict) else {}
+        custom_id = str(data.get("custom_id", ""))
         option_id = custom_id.rsplit(":", 1)[-1]
         if interaction.message is None:
             await interaction.response.send_message(embed=error_embed("投票できません"), ephemeral=True)
             return
-        db = interaction.client.db  # type: ignore[attr-defined]
+        db = bot_db(interaction)
         poll = await poll_service.get(db, interaction.message.id)
         if poll is None:
             await interaction.response.send_message(
@@ -346,7 +353,7 @@ class PollView(discord.ui.View):
     async def end_poll(self, interaction: discord.Interaction) -> None:
         if interaction.message is None:
             return
-        db = interaction.client.db  # type: ignore[attr-defined]
+        db = bot_db(interaction)
         poll = await poll_service.get(db, interaction.message.id)
         if poll is None or poll.ended:
             await interaction.response.send_message(
@@ -445,7 +452,7 @@ class Polls(commands.Cog):
         _PENDING_DISPLAY.add(message_id)
         await _refresh_ended(self.bot, message_id)
 
-    @commands.hybrid_command(name="poll", description="ボタン式の投票・アンケートを作成します。")
+    @hybrid_command(name="poll", description="ボタン式の投票・アンケートを作成します。")
     @app_commands.describe(
         title="アンケートのタイトル",
         options="選択肢（`|` または改行で区切って 2〜5 個）",

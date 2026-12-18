@@ -11,7 +11,17 @@ import discord
 from discord import app_commands
 from discord.ext import commands
 
-from cogs.ui import _clip, error_embed, field, info_embed, personal_reply, success_embed
+from cogs.ui import (
+    _clip,
+    error_embed,
+    field,
+    group_command,
+    hybrid_command,
+    hybrid_group,
+    info_embed,
+    personal_reply,
+    success_embed,
+)
 from services import update as update_service
 
 if TYPE_CHECKING:
@@ -75,7 +85,7 @@ class Owner(commands.Cog):
     def __init__(self, bot: DiscordBot) -> None:
         self.bot = bot
 
-    @commands.hybrid_group(name="cog", description="Cog の管理（Bot オーナー専用）", invoke_without_command=True)
+    @hybrid_group(name="cog", description="Cog の管理（Bot オーナー専用）", invoke_without_command=True)
     @commands.is_owner()
     async def manage(self, ctx: commands.Context) -> None:
         if ctx.invoked_subcommand is None:
@@ -84,14 +94,14 @@ class Owner(commands.Cog):
                 mention_author=False,
             )
 
-    @manage.command(name="list", description="現在ロード中の Cog 一覧を表示します。")
+    @group_command(manage, name="list", description="現在ロード中の Cog 一覧を表示します。")
     @commands.is_owner()
     async def list_cogs(self, ctx: commands.Context) -> None:
         names = sorted(self.bot.extensions)
         body = "\n".join(f"• `{name}`" for name in names) or "なし"
         await ctx.reply(embed=info_embed("ロード中の Cog", body), mention_author=False)
 
-    @manage.command(name="load", description="指定した Cog をロードします。")
+    @group_command(manage, name="load", description="指定した Cog をロードします。")
     @app_commands.describe(name="Cog 名（例: admin → cogs/admin.py）")
     @commands.is_owner()
     async def load_cog(self, ctx: commands.Context, name: str) -> None:
@@ -110,7 +120,7 @@ class Owner(commands.Cog):
             return
         await ctx.send(embed=success_embed("ロード完了", f"`cogs.{name}` を読み込みました。"))
 
-    @manage.command(name="unload", description="指定した Cog をアンロードします。")
+    @group_command(manage, name="unload", description="指定した Cog をアンロードします。")
     @app_commands.describe(name="Cog 名（例: admin → cogs/admin.py）")
     @commands.is_owner()
     async def unload_cog(self, ctx: commands.Context, name: str) -> None:
@@ -129,7 +139,7 @@ class Owner(commands.Cog):
             return
         await ctx.send(embed=success_embed("アンロード完了", f"`cogs.{name}` を停止しました。"))
 
-    @manage.command(name="reload", description="指定した Cog をリロードします。")
+    @group_command(manage, name="reload", description="指定した Cog をリロードします。")
     @app_commands.describe(name="Cog 名（例: admin → cogs/admin.py）")
     @commands.is_owner()
     async def reload_cog(self, ctx: commands.Context, name: str) -> None:
@@ -148,7 +158,7 @@ class Owner(commands.Cog):
             return
         await ctx.send(embed=success_embed("リロード完了", f"`cogs.{name}` を再読み込みしました。"))
 
-    @commands.hybrid_command(name="sync", description="スラッシュコマンドを同期します（Bot オーナー専用）。")
+    @hybrid_command(name="sync", description="スラッシュコマンドを同期します（Bot オーナー専用）。")
     @commands.is_owner()
     async def sync(self, ctx: commands.Context) -> None:
         await ctx.defer()
@@ -163,9 +173,7 @@ class Owner(commands.Cog):
         lines.append(f"グローバル: {len(global_synced)} 件")
         await ctx.send(embed=success_embed("同期完了", "\n".join(lines)))
 
-    @commands.hybrid_command(
-        name="restart", description="Bot と Web サーバーをきれいに再起動します（Bot オーナー専用）。"
-    )
+    @hybrid_command(name="restart", description="Bot と Web サーバーをきれいに再起動します（Bot オーナー専用）。")
     @commands.is_owner()
     async def restart_command(self, ctx: commands.Context) -> None:
         """接続を切ってプロセスを入れ替える（systemd / 直実行の両方に対応）。"""
@@ -180,7 +188,7 @@ class Owner(commands.Cog):
         logger.warning("オーナーからの要求で Bot を再起動します（user=%s）", ctx.author.id)
         await self.bot.restart(delay=1.0)
 
-    @commands.hybrid_command(
+    @hybrid_command(
         name="update", description="最新コードを取得し、更新があれば自動で再起動します（Bot オーナー専用）。"
     )
     @commands.is_owner()

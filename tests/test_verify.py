@@ -295,6 +295,10 @@ class FakeRole:
     def __lt__(self, other: FakeRole) -> bool:
         return self.position < other.position
 
+    def __gt__(self, other: FakeRole) -> bool:
+        """本物の `discord.Role` と混ざっても並べ替えられるようにする（`Member.roles` が sort する）。"""
+        return self.position > other.position
+
 
 class FakeMember(discord.Member):
     """`isinstance(user, discord.Member)` を通しつつ、API を呼ばずに付け外しを記録する偽メンバー。"""

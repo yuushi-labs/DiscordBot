@@ -20,15 +20,18 @@ from __future__ import annotations
 
 import logging
 from datetime import UTC, datetime, timedelta
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, TypeGuard
 
 import discord
 from discord import app_commands
 from discord.ext import commands, tasks
 
 from cogs.ui import (
+    bot_client,
     error_embed,
     field,
+    group_command,
+    hybrid_group,
     info_embed,
     member_is_moderator,
     parse_toggle_state,
@@ -68,7 +71,7 @@ def _manager_problem(interaction: discord.Interaction) -> str | None:
     return "この操作には「サーバー管理」（`MANAGE_GUILD`）または管理者が必要です。"
 
 
-def _is_text_channel(channel: Any) -> bool:
+def _is_text_channel(channel: object) -> TypeGuard[discord.TextChannel]:
     """キューを投稿できるテキストチャンネルか（テストで差し替えられるよう関数にする）。"""
     return isinstance(channel, discord.TextChannel)
 
@@ -218,7 +221,7 @@ class RadarQueueView(discord.ui.View):
         super().__init__(timeout=None)
 
     async def _cog(self, interaction: discord.Interaction) -> Radar | None:
-        cog = interaction.client.get_cog("Radar")
+        cog = bot_client(interaction).get_cog("Radar")
         if not isinstance(cog, Radar):
             await interaction.response.send_message(
                 embed=error_embed("操作できません", "防衛レーダーの機能が読み込まれていません。"),
@@ -299,7 +302,7 @@ class RadarPresetSelect(discord.ui.Select):
         )
 
     async def callback(self, interaction: discord.Interaction) -> None:
-        cog = interaction.client.get_cog("Radar")
+        cog = bot_client(interaction).get_cog("Radar")
         if not isinstance(cog, Radar):
             await interaction.response.send_message(
                 embed=error_embed("操作できません", "防衛レーダーの機能が読み込まれていません。"),
@@ -318,7 +321,7 @@ class RadarPanelView(discord.ui.View):
         self.add_item(RadarPresetSelect())
 
     async def _panel(self, interaction: discord.Interaction) -> Radar | None:
-        cog = interaction.client.get_cog("Radar")
+        cog = bot_client(interaction).get_cog("Radar")
         if not isinstance(cog, Radar):
             await interaction.response.send_message(
                 embed=error_embed("操作できません", "防衛レーダーの機能が読み込まれていません。"),
@@ -423,31 +426,31 @@ class _RadarBandModal(discord.ui.Modal):
         self.custom_id = self.MODAL_ID
         self.bot = bot
         self.guild_id = guild_id
-        self.threshold = discord.ui.TextInput(
+        self.threshold: discord.ui.TextInput[discord.ui.View] = discord.ui.TextInput(
             label="しきい値（1〜100 点）",
             default=str(current.threshold),
             max_length=3,
             required=True,
         )
-        self.action = discord.ui.TextInput(
+        self.action: discord.ui.TextInput[discord.ui.View] = discord.ui.TextInput(
             label="動作（log_only / queue / extra_verify / quarantine / timeout）",
             default=current.action,
             max_length=20,
             required=True,
         )
-        self.duration = discord.ui.TextInput(
+        self.duration: discord.ui.TextInput[discord.ui.View] = discord.ui.TextInput(
             label="隔離・タイムアウトの時間（分・空欄可）",
             default=str((current.duration_seconds or 0) // 60) if current.duration_seconds else "",
             max_length=5,
             required=False,
         )
-        self.auto_release = discord.ui.TextInput(
+        self.auto_release: discord.ui.TextInput[discord.ui.View] = discord.ui.TextInput(
             label="時間経過で自動解除（yes / no）",
             default="yes" if current.auto_release else "no",
             max_length=3,
             required=True,
         )
-        self.approval = discord.ui.TextInput(
+        self.approval: discord.ui.TextInput[discord.ui.View] = discord.ui.TextInput(
             label="Mod の承認を待つ（yes / no）",
             default="yes" if current.require_mod_approval else "no",
             max_length=3,
@@ -457,7 +460,7 @@ class _RadarBandModal(discord.ui.Modal):
             self.add_item(item)
 
     async def on_submit(self, interaction: discord.Interaction) -> None:
-        cog = interaction.client.get_cog("Radar")
+        cog = bot_client(interaction).get_cog("Radar")
         if not isinstance(cog, Radar):
             await interaction.response.send_message(
                 embed=error_embed("操作できません", "防衛レーダーの機能が読み込まれていません。"),
@@ -1253,7 +1256,7 @@ class Radar(commands.Cog):
             logger.exception("防衛レーダーのキューを更新できませんでした guild=%s incident=%s", guild.id, incident_id)
 
     # ------------------------------------------------------------------ コマンド
-    @commands.hybrid_group(
+    @hybrid_group(
         name="radar",
         description="サーバー防衛レーダー（新規参加者のリスク集約と確信度バンド）を設定します。",
         invoke_without_command=True,
@@ -1266,7 +1269,7 @@ class Radar(commands.Cog):
         embed, view = await self.build_panel(guild.id)
         await personal_reply(ctx, embed=embed, view=view, force_ephemeral=True)
 
-    @radar_group.command(name="panel", description="防衛レーダーの設定パネルを表示します。")
+    @group_command(radar_group, name="panel", description="防衛レーダーの設定パネルを表示します。")
     @commands.guild_only()
     @commands.has_guild_permissions(manage_guild=True)
     async def panel(self, ctx: commands.Context) -> None:
@@ -1275,7 +1278,7 @@ class Radar(commands.Cog):
         embed, view = await self.build_panel(guild.id)
         await personal_reply(ctx, embed=embed, view=view, force_ephemeral=True)
 
-    @radar_group.command(name="status", description="防衛レーダーの状態と最近のインシデントを表示します。")
+    @group_command(radar_group, name="status", description="防衛レーダーの状態と最近のインシデントを表示します。")
     @commands.guild_only()
     @commands.has_guild_permissions(manage_guild=True)
     async def status(self, ctx: commands.Context) -> None:
@@ -1303,7 +1306,7 @@ class Radar(commands.Cog):
             )
         await personal_reply(ctx, embed=embed, force_ephemeral=True)
 
-    @radar_group.command(name="queue", description="要確認キュー（未対応のインシデント）を表示します。")
+    @group_command(radar_group, name="queue", description="要確認キュー（未対応のインシデント）を表示します。")
     @commands.guild_only()
     @commands.has_guild_permissions(manage_guild=True)
     async def queue(self, ctx: commands.Context) -> None:
@@ -1335,7 +1338,7 @@ class Radar(commands.Cog):
         )
         await personal_reply(ctx, embed=embed, force_ephemeral=True)
 
-    @radar_group.command(name="preset", description="プリセット（ゆるめ / 標準 / きびしめ）を切り替えます。")
+    @group_command(radar_group, name="preset", description="プリセット（ゆるめ / 標準 / きびしめ）を切り替えます。")
     @commands.guild_only()
     @commands.has_guild_permissions(manage_guild=True)
     @app_commands.describe(preset="適用するプリセット（loose / standard / strict）")
@@ -1376,7 +1379,7 @@ class Radar(commands.Cog):
         )
         await personal_reply(ctx, embed=embed, force_ephemeral=True)
 
-    @radar_group.command(name="shadow", description="シャドウ運用（自動処置なし）を ON / OFF します。")
+    @group_command(radar_group, name="shadow", description="シャドウ運用（自動処置なし）を ON / OFF します。")
     @commands.guild_only()
     @commands.has_guild_permissions(manage_guild=True)
     @app_commands.describe(state="「on」または「off」（日本語の「はい」「いいえ」も可）")
@@ -1411,7 +1414,7 @@ class Radar(commands.Cog):
         )
         await personal_reply(ctx, embed=success_embed("設定を変更しました", message), force_ephemeral=True)
 
-    @radar_group.command(name="band", description="バンド（低 / 中 / 高）のしきい値と動作を変更します。")
+    @group_command(radar_group, name="band", description="バンド（低 / 中 / 高）のしきい値と動作を変更します。")
     @commands.guild_only()
     @commands.has_guild_permissions(manage_guild=True)
     @app_commands.describe(

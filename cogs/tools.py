@@ -9,7 +9,18 @@ import discord
 from discord import app_commands
 from discord.ext import commands
 
-from cogs.ui import ensure_action, error_embed, info_embed, parse_message_id, personal_reply, success_embed
+from cogs.ui import (
+    bot_db,
+    ensure_action,
+    error_embed,
+    group_command,
+    hybrid_command,
+    hybrid_group,
+    info_embed,
+    parse_message_id,
+    personal_reply,
+    success_embed,
+)
 from services import tools as tools_service
 from services import view_state
 from services.database import Database
@@ -172,7 +183,7 @@ class EmbedModal(discord.ui.Modal, title="Embed を作成"):
             return
         # `/embed edit` で編集できるのは、ここで投稿したメッセージだけ（保護された表示を書き換えさせない）。
         await view_state.save(
-            interaction.client.db,  # type: ignore[attr-defined]
+            bot_db(interaction),
             message_id=sent.id,
             guild_id=interaction.guild_id or 0,
             kind="tools_embed_post",
@@ -183,7 +194,11 @@ class EmbedModal(discord.ui.Modal, title="Embed を作成"):
             ephemeral=True,
         )
 
-    async def on_error(self, interaction: discord.Interaction, error: Exception) -> None:
+    # discord.py 2.7.1 では `Modal.on_error` が 2 引数で呼ばれる一方、基底の
+    # `BaseView.on_error` は 3 引数のため、mypy が override 非互換と判定する（実行時は 2 引数で正しい）。
+    async def on_error(  # type: ignore[override]
+        self, interaction: discord.Interaction[discord.Client], error: Exception
+    ) -> None:
         logger.exception("Embed Modal でエラーが発生しました", exc_info=error)
         if not interaction.response.is_done():
             await interaction.response.send_message(
@@ -266,9 +281,9 @@ class EmbedEditModal(discord.ui.Modal, title="Embed を編集"):
             )
             return
         allowed, reason = await _editable_message(
-            interaction.client.db,
+            bot_db(interaction),
             self.target_channel.id,
-            self.message_id,  # type: ignore[attr-defined]
+            self.message_id,
         )
         if not allowed:
             await interaction.response.send_message(embed=error_embed("編集できません", reason), ephemeral=True)
@@ -292,7 +307,11 @@ class EmbedEditModal(discord.ui.Modal, title="Embed を編集"):
             embed=success_embed("Embed を更新しました", f"メッセージ ID: `{self.message_id}`"), ephemeral=True
         )
 
-    async def on_error(self, interaction: discord.Interaction, error: Exception) -> None:
+    # discord.py 2.7.1 では `Modal.on_error` が 2 引数で呼ばれる一方、基底の
+    # `BaseView.on_error` は 3 引数のため、mypy が override 非互換と判定する（実行時は 2 引数で正しい）。
+    async def on_error(  # type: ignore[override]
+        self, interaction: discord.Interaction[discord.Client], error: Exception
+    ) -> None:
         logger.exception("Embed 編集 Modal でエラーが発生しました", exc_info=error)
         if not interaction.response.is_done():
             await interaction.response.send_message(
@@ -307,26 +326,26 @@ class EmbedOpenView(discord.ui.View):
     def __init__(self, channel: discord.TextChannel | None = None) -> None:
         super().__init__(timeout=None)
         self.target_channel = channel
-        open_modal = discord.ui.Button(
+        open_modal: discord.ui.Button[discord.ui.View] = discord.ui.Button(
             label="Embed を作成",
             style=discord.ButtonStyle.primary,
             emoji="🖼️",
             custom_id="tools:embed:open",
         )
-        open_modal.callback = self.open_modal  # type: ignore[method-assign]
+        open_modal.callback = self.open_modal  # type: ignore[method-assign, assignment]
         self.add_item(open_modal)
 
-    async def open_modal(self, interaction: discord.Interaction) -> None:
+    async def open_modal(self, interaction: discord.Interaction[DiscordBot]) -> None:
         if not await ensure_action(interaction, "manage_messages", action_label="Embed の投稿"):
             return
-        channel = self.target_channel
-        if channel is None and interaction.message is not None:
+        selected: discord.abc.GuildChannel | None = self.target_channel
+        if selected is None and interaction.message is not None:
             # 再起動後も、ボタンを出したときに指定された投稿先を復元する。
-            state = await view_state.get(interaction.client.db, interaction.message.id)  # type: ignore[attr-defined]
+            state = await view_state.get(interaction.client.db, interaction.message.id)
             saved = state.payload.get("channel_id") if state is not None else None
             if saved is not None and interaction.guild is not None:
-                channel = interaction.guild.get_channel(_payload_int(saved))  # type: ignore[assignment]
-                if channel is None:
+                selected = interaction.guild.get_channel(_payload_int(saved))
+                if selected is None:
                     await interaction.response.send_message(
                         embed=error_embed(
                             "投稿先が見つかりません",
@@ -335,7 +354,7 @@ class EmbedOpenView(discord.ui.View):
                         ephemeral=True,
                     )
                     return
-        channel = channel or interaction.channel
+        channel = selected or interaction.channel
         if not isinstance(channel, discord.TextChannel):
             await interaction.response.send_message(
                 embed=error_embed("作成できません", "テキストチャンネルで実行してください。"), ephemeral=True
@@ -354,21 +373,21 @@ class EmbedEditOpenView(discord.ui.View):
 
     def __init__(self) -> None:
         super().__init__(timeout=None)
-        button = discord.ui.Button(
+        button: discord.ui.Button[discord.ui.View] = discord.ui.Button(
             label="編集フォームを開く",
             style=discord.ButtonStyle.primary,
             emoji="✏️",
             custom_id="tools:embed:edit",
         )
-        button.callback = self.open_modal  # type: ignore[method-assign]
+        button.callback = self.open_modal  # type: ignore[method-assign, assignment]
         self.add_item(button)
 
-    async def open_modal(self, interaction: discord.Interaction) -> None:
+    async def open_modal(self, interaction: discord.Interaction[DiscordBot]) -> None:
         if not await ensure_action(interaction, "manage_messages", action_label="Embed の編集"):
             return
         if interaction.message is None or interaction.guild is None:
             return
-        state = await view_state.get(interaction.client.db, interaction.message.id)  # type: ignore[attr-defined]
+        state = await view_state.get(interaction.client.db, interaction.message.id)
         payload = state.payload if state is not None else {}
         channel = interaction.guild.get_channel(_payload_int(payload.get("channel_id")))
         target_id = _payload_int(payload.get("message_id"))
@@ -397,7 +416,7 @@ class EmbedEditOpenView(discord.ui.View):
                 embed=error_embed("編集できません", "Bot が投稿した Embed だけ編集できます。"), ephemeral=True
             )
             return
-        allowed, reason = await _editable_message(interaction.client.db, channel.id, target_id)  # type: ignore[attr-defined]
+        allowed, reason = await _editable_message(interaction.client.db, channel.id, target_id)
         if not allowed:
             await interaction.response.send_message(embed=error_embed("編集できません", reason), ephemeral=True)
             return
@@ -421,7 +440,7 @@ class Tools(commands.Cog):
             view.stop()
         self._views.clear()
 
-    @commands.hybrid_command(name="dice", description="サイコロを振ります（例: 2d6、1d20+3）。")
+    @hybrid_command(name="dice", description="サイコロを振ります（例: 2d6、1d20+3）。")
     @app_commands.describe(notation="サイコロの指定（省略すると 1d6）")
     async def dice(self, ctx: commands.Context, notation: str = "1d6") -> None:
         try:
@@ -433,7 +452,7 @@ class Tools(commands.Cog):
         embed.set_footer(text=f"{ctx.author.display_name} のダイス")
         await personal_reply(ctx, embed=embed)
 
-    @commands.hybrid_command(name="choose", description="候補から 1 つをランダムに選びます。")
+    @hybrid_command(name="choose", description="候補から 1 つをランダムに選びます。")
     @app_commands.describe(options="候補（`|` または改行で区切り、2〜10 個）")
     async def choose(self, ctx: commands.Context, *, options: str) -> None:
         try:
@@ -443,12 +462,12 @@ class Tools(commands.Cog):
             return
         await personal_reply(ctx, embed=info_embed("🎯 選んだ結果", f"**{discord.utils.escape_markdown(picked)}**"))
 
-    @commands.hybrid_command(name="coinflip", description="コインを投げて表か裏を返します。")
+    @hybrid_command(name="coinflip", description="コインを投げて表か裏を返します。")
     async def coinflip(self, ctx: commands.Context) -> None:
         result = tools_service.flip_coin()
         await personal_reply(ctx, embed=info_embed("🪙 コイントス", f"結果は **{result}** です。"))
 
-    @commands.hybrid_group(
+    @hybrid_group(
         name="embed",
         description="Embed（お知らせ用の装飾メッセージ）を作成・編集します。",
         invoke_without_command=True,
@@ -490,7 +509,7 @@ class Tools(commands.Cog):
             payload={"channel_id": target.id},
         )
 
-    @embed.command(name="edit", description="Bot が投稿した Embed を後から編集します。")
+    @group_command(embed, name="edit", description="Bot が投稿した Embed を後から編集します。")
     @app_commands.describe(
         message_id="編集する Embed のメッセージ ID",
         channel="Embed があるチャンネル（省略すると実行したチャンネル）",

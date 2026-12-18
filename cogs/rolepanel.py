@@ -13,7 +13,7 @@ import logging
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from dataclasses import field as dc_field
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import discord
 from discord import app_commands
@@ -21,9 +21,12 @@ from discord.ext import commands
 
 from cogs.ui import (
     _clip,
+    bot_db,
     channel_usable_problem,
     error_embed,
     field,
+    group_command,
+    hybrid_group,
     info_embed,
     parse_role_ids,
     reserved_role_problem,
@@ -155,6 +158,14 @@ def role_picker_problems(
     return problems
 
 
+def _selected_values(interaction: discord.Interaction) -> list[str]:
+    """セレクトで選ばれた値を取り出す（`interaction.data` は型が広いので辞書にしてから読む）。"""
+    raw = interaction.data
+    data: dict[str, Any] = dict(raw) if isinstance(raw, dict) else {}
+    values = data.get("values")
+    return [str(value) for value in values] if isinstance(values, list) else []
+
+
 async def _respond_ephemeral(
     interaction: discord.Interaction,
     embed: discord.Embed,
@@ -168,11 +179,12 @@ async def _respond_ephemeral(
             return
         except discord.HTTPException:
             logger.warning("実行した人だけのメッセージを更新できませんでした", exc_info=True)
+        extra: dict[str, Any] = {"view": view} if view is not None else {}
         await interaction.followup.send(
             embed=embed,
-            view=view,
             ephemeral=True,
             allowed_mentions=discord.AllowedMentions.none(),
+            **extra,
         )
         return
     await interaction.response.edit_message(embed=embed, view=view)
@@ -283,7 +295,7 @@ class RolePanelView(discord.ui.View):
         if not options:
             options = [discord.SelectOption(label="パネル未設定", value="none")]
 
-        select = discord.ui.Select(
+        select: discord.ui.Select[discord.ui.View] = discord.ui.Select(
             placeholder="ロールを選択",
             custom_id="rolepanel:select",
             min_values=1,
@@ -300,10 +312,10 @@ class RolePanelView(discord.ui.View):
             custom_id="rolepanel:refresh",
             row=1,
         )
-        refresh.callback = self.refresh_panel  # type: ignore[method-assign]
+        refresh.callback = self.refresh_panel
         self.add_item(refresh)
 
-        check = discord.ui.Button(
+        check: discord.ui.Button[discord.ui.View] = discord.ui.Button(
             label="所持ロール確認",
             style=discord.ButtonStyle.primary,
             emoji="📋",
@@ -323,9 +335,8 @@ class RolePanelView(discord.ui.View):
         if interaction.message is None:
             await interaction.response.send_message(embed=error_embed("操作できません"), ephemeral=True)
             return
-        values = interaction.data.get("values") if interaction.data else None
         selected: list[int] = []
-        for raw in values or []:
+        for raw in _selected_values(interaction):
             try:
                 value = int(raw)
             except (TypeError, ValueError):
@@ -335,7 +346,12 @@ class RolePanelView(discord.ui.View):
         if not selected:
             await interaction.response.send_message(embed=error_embed("ロールを特定できません"), ephemeral=True)
             return
-        panel = await rolepanel_service.get_panel(interaction.client.db, interaction.message.id)  # type: ignore[attr-defined]
+        if interaction.message is None:
+            await interaction.response.send_message(
+                embed=error_embed("操作できません", "パネルのメッセージを特定できませんでした。"), ephemeral=True
+            )
+            return
+        panel = await rolepanel_service.get_panel(bot_db(interaction), interaction.message.id)
         if panel is None:
             await interaction.response.send_message(
                 embed=error_embed("パネルが見つかりません", "`/rolepanel create` で作り直してください。"),
@@ -470,7 +486,12 @@ class RolePanelView(discord.ui.View):
         if interaction.message is None:
             await interaction.response.send_message(embed=error_embed("操作できません"), ephemeral=True)
             return
-        panel = await rolepanel_service.get_panel(interaction.client.db, interaction.message.id)  # type: ignore[attr-defined]
+        if interaction.message is None:
+            await interaction.response.send_message(
+                embed=error_embed("操作できません", "パネルのメッセージを特定できませんでした。"), ephemeral=True
+            )
+            return
+        panel = await rolepanel_service.get_panel(bot_db(interaction), interaction.message.id)
         if panel is None:
             await interaction.response.send_message(
                 embed=error_embed("パネルが見つかりません", "`/rolepanel create` で作り直してください。"),
@@ -511,7 +532,12 @@ class RolePanelView(discord.ui.View):
                 embed=error_embed("操作できません", "このパネルはサーバー内でのみ使えます。"), ephemeral=True
             )
             return
-        panel = await rolepanel_service.get_panel(interaction.client.db, interaction.message.id)  # type: ignore[attr-defined]
+        if interaction.message is None:
+            await interaction.response.send_message(
+                embed=error_embed("操作できません", "パネルのメッセージを特定できませんでした。"), ephemeral=True
+            )
+            return
+        panel = await rolepanel_service.get_panel(bot_db(interaction), interaction.message.id)
         if panel is None:
             await interaction.response.send_message(
                 embed=error_embed("パネルが見つかりません", "`/rolepanel create` で作り直してください。"),
@@ -549,13 +575,13 @@ class PanelTextModal(discord.ui.Modal):
         # 開いた時点の値。変わっていない項目は送らない（他の人の同時編集を上書きしない）。
         self.original_title = panel.title
         self.original_description = panel.description
-        self.title_input = discord.ui.TextInput(
+        self.title_input: discord.ui.TextInput[discord.ui.View] = discord.ui.TextInput(
             label="タイトル",
             default=panel.title,
             max_length=rolepanel_service.MAX_TITLE,
             required=True,
         )
-        self.description_input = discord.ui.TextInput(
+        self.description_input: discord.ui.TextInput[discord.ui.View] = discord.ui.TextInput(
             label="説明文（空にすると既定の案内文になります）",
             default=panel.description,
             style=discord.TextStyle.paragraph,
@@ -647,7 +673,7 @@ class RolePanel(commands.Cog):
         # 登録済みの永続 View は discord.py 側で再利用される。追加の後始末は不要。
         return None
 
-    @commands.hybrid_group(
+    @hybrid_group(
         name="rolepanel",
         description="ボタン／セレクトでロールを付け外しできるパネルを管理します。",
         invoke_without_command=True,
@@ -667,7 +693,7 @@ class RolePanel(commands.Cog):
     # ------------------------------------------------------------------ #
     # 作成
     # ------------------------------------------------------------------ #
-    @rolepanel.command(name="create", description="ロールパネルを投稿します。")
+    @group_command(rolepanel, name="create", description="ロールパネルを投稿します。")
     @app_commands.describe(
         title="パネルのタイトル",
         roles="付与するロール（メンション・ID・ロール名をカンマかスペース区切り）。省略すると選択メニューを表示します",
@@ -796,6 +822,8 @@ class RolePanel(commands.Cog):
                 mention_author=False,
             )
             return
+        if ctx.guild is None:
+            return
         view = self._build_create_view(
             guild=ctx.guild,
             channel=channel,
@@ -826,7 +854,7 @@ class RolePanel(commands.Cog):
         state: dict[str, object] = {"role_ids": [], "submitted": False, "published": False}
         view = discord.ui.View(timeout=EPHEMERAL_UI_TIMEOUT)
 
-        select = discord.ui.RoleSelect(
+        select: discord.ui.RoleSelect[discord.ui.View] = discord.ui.RoleSelect(
             placeholder="パネルに出すロールを選択（最大 25 個）",
             min_values=1,
             max_values=rolepanel_service.MAX_ROLES,
@@ -836,15 +864,16 @@ class RolePanel(commands.Cog):
         async def on_select(interaction: discord.Interaction) -> None:
             if not await ensure_panel_manager(interaction, owner_id):
                 return
-            values = interaction.data.get("values") if interaction.data else None
-            state["role_ids"] = [int(value) for value in values or [] if str(value).isdecimal()]
+            state["role_ids"] = [int(value) for value in _selected_values(interaction) if value.isdecimal()]
             # 選んだだけでは何も作らない（「このロールで作成」で確定する）。
             await interaction.response.defer()
 
-        select.callback = on_select
+        select.callback = on_select  # type: ignore[method-assign]
         view.add_item(select)
 
-        confirm = discord.ui.Button(label="このロールで作成", style=discord.ButtonStyle.primary, emoji="✅", row=1)
+        confirm: discord.ui.Button[discord.ui.View] = discord.ui.Button(
+            label="このロールで作成", style=discord.ButtonStyle.primary, emoji="✅", row=1
+        )
 
         async def on_confirm(interaction: discord.Interaction) -> None:
             # 連打で 2 つ投稿しないよう、await の前に確保する（失敗時に戻す）。
@@ -894,7 +923,8 @@ class RolePanel(commands.Cog):
                     ephemeral=True,
                 )
                 return
-            role_ids = [int(role_id) for role_id in state["role_ids"]]  # type: ignore[union-attr]
+            raw_role_ids = state["role_ids"]
+            role_ids = [int(role_id) for role_id in raw_role_ids] if isinstance(raw_role_ids, list) else []
             if not role_ids:
                 state["submitted"] = False
                 await interaction.response.send_message(
@@ -967,7 +997,7 @@ class RolePanel(commands.Cog):
                 ),
             )
 
-        confirm.callback = on_confirm
+        confirm.callback = on_confirm  # type: ignore[method-assign]
         view.add_item(confirm)
         return view
 
@@ -1033,7 +1063,7 @@ class RolePanel(commands.Cog):
     # ------------------------------------------------------------------ #
     # ロールの追加・削除
     # ------------------------------------------------------------------ #
-    @rolepanel.command(name="add", description="既存のロールパネルに対象ロールを追加します。")
+    @group_command(rolepanel, name="add", description="既存のロールパネルに対象ロールを追加します。")
     @app_commands.describe(
         panel_id="パネルID（Embed 左下の専用ID。候補から選べます）",
         roles="追加するロール（メンション・ID・名前をカンマかスペース区切り）",
@@ -1051,7 +1081,7 @@ class RolePanel(commands.Cog):
     ) -> None:
         await self._combine_roles(ctx, panel_id, roles=roles, role=role, adding=True)
 
-    @rolepanel.command(name="remove", description="ロールパネルから対象ロールを外します。")
+    @group_command(rolepanel, name="remove", description="ロールパネルから対象ロールを外します。")
     @app_commands.describe(
         panel_id="パネルID（Embed 左下の専用ID。候補から選べます）",
         roles="外すロール（メンション・ID・名前をカンマかスペース区切り）",
@@ -1195,7 +1225,7 @@ class RolePanel(commands.Cog):
             description += "\n⚠️ 元のメッセージを更新できませんでした。`/rolepanel repost` で投稿し直してください。"
         await ctx.reply(embed=success_embed("ロールパネルを更新しました", description), mention_author=False)
 
-    @rolepanel.command(name="list", description="このサーバーのロールパネル一覧を表示します。")
+    @group_command(rolepanel, name="list", description="このサーバーのロールパネル一覧を表示します。")
     @commands.has_guild_permissions(manage_roles=True)
     async def list_panels(self, ctx: commands.Context) -> None:
         guild = ctx.guild
@@ -1248,7 +1278,7 @@ class RolePanel(commands.Cog):
     # ------------------------------------------------------------------ #
     # 再生成・削除・編集
     # ------------------------------------------------------------------ #
-    @rolepanel.command(name="repost", description="ロールパネルを同じ設定・同じ専用IDのまま投稿し直します。")
+    @group_command(rolepanel, name="repost", description="ロールパネルを同じ設定・同じ専用IDのまま投稿し直します。")
     @app_commands.describe(
         panel_id="パネルID（Embed 左下の専用ID。候補から選べます）",
         channel="投稿先のチャンネル（省略すると元のチャンネル）",
@@ -1466,7 +1496,7 @@ class RolePanel(commands.Cog):
             mention_author=False,
         )
 
-    @rolepanel.command(name="delete", description="ロールパネルを削除します（確認ボタン付き）。")
+    @group_command(rolepanel, name="delete", description="ロールパネルを削除します（確認ボタン付き）。")
     @app_commands.describe(panel_id="パネルID（Embed 左下の専用ID。候補から選べます）")
     @app_commands.autocomplete(panel_id=panel_autocomplete)
     @commands.has_guild_permissions(manage_roles=True)
@@ -1526,7 +1556,9 @@ class RolePanel(commands.Cog):
         state: dict[str, bool] = {"submitted": False, "deleted": False}
         view = discord.ui.View(timeout=EPHEMERAL_UI_TIMEOUT)
 
-        confirm = discord.ui.Button(label="削除する", style=discord.ButtonStyle.danger, emoji="🗑️", row=0)
+        confirm: discord.ui.Button[discord.ui.View] = discord.ui.Button(
+            label="削除する", style=discord.ButtonStyle.danger, emoji="🗑️", row=0
+        )
 
         async def on_confirm(interaction: discord.Interaction) -> None:
             if not await ensure_panel_manager(interaction, owner_id):
@@ -1597,10 +1629,12 @@ class RolePanel(commands.Cog):
                 description += "\n⚠️ 元のメッセージは削除できませんでした（権限を確認してください）。"
             await _respond_ephemeral(interaction, success_embed("ロールパネルを削除しました", description))
 
-        confirm.callback = on_confirm
+        confirm.callback = on_confirm  # type: ignore[method-assign]
         view.add_item(confirm)
 
-        cancel = discord.ui.Button(label="キャンセル", style=discord.ButtonStyle.secondary, row=0)
+        cancel: discord.ui.Button[discord.ui.View] = discord.ui.Button(
+            label="キャンセル", style=discord.ButtonStyle.secondary, row=0
+        )
 
         async def on_cancel(interaction: discord.Interaction) -> None:
             if not await ensure_panel_manager(interaction, owner_id):
@@ -1618,11 +1652,11 @@ class RolePanel(commands.Cog):
                 return
             await _respond_ephemeral(interaction, info_embed("キャンセルしました", "パネルは削除していません。"))
 
-        cancel.callback = on_cancel
+        cancel.callback = on_cancel  # type: ignore[method-assign]
         view.add_item(cancel)
         return view
 
-    @rolepanel.command(name="edit", description="パネルのタイトル・説明文・選択モード・対象ロールを編集します。")
+    @group_command(rolepanel, name="edit", description="パネルのタイトル・説明文・選択モード・対象ロールを編集します。")
     @app_commands.describe(panel_id="パネルID（Embed 左下の専用ID。候補から選べます）")
     @app_commands.autocomplete(panel_id=panel_autocomplete)
     @commands.has_guild_permissions(manage_roles=True)
@@ -1778,7 +1812,7 @@ class RolePanel(commands.Cog):
         def build_view(current: rolepanel_service.RolePanel) -> discord.ui.View:
             view = discord.ui.View(timeout=EPHEMERAL_UI_TIMEOUT)
 
-            select = discord.ui.RoleSelect(
+            select: discord.ui.RoleSelect[discord.ui.View] = discord.ui.RoleSelect(
                 placeholder="対象ロールを入れ替え（選んだロールに置き換えます）",
                 min_values=1,
                 max_values=rolepanel_service.MAX_ROLES,
@@ -1788,8 +1822,7 @@ class RolePanel(commands.Cog):
             async def on_select(interaction: discord.Interaction) -> None:
                 if not await ensure_panel_manager(interaction, owner_id):
                     return
-                values = interaction.data.get("values") if interaction.data else None
-                role_ids = [int(value) for value in values or [] if str(value).isdecimal()]
+                role_ids = [int(value) for value in _selected_values(interaction) if value.isdecimal()]
                 if not role_ids:
                     await interaction.response.send_message(
                         embed=error_embed("ロールを選んでください", "入れ替えるロールを 1 つ以上選んでください。"),
@@ -1798,10 +1831,12 @@ class RolePanel(commands.Cog):
                     return
                 await save(interaction, role_ids=role_ids)
 
-            select.callback = on_select
+            select.callback = on_select  # type: ignore[method-assign]
             view.add_item(select)
 
-            text = discord.ui.Button(label="タイトル・説明を編集", style=discord.ButtonStyle.primary, emoji="📝", row=1)
+            text: discord.ui.Button[discord.ui.View] = discord.ui.Button(
+                label="タイトル・説明を編集", style=discord.ButtonStyle.primary, emoji="📝", row=1
+            )
 
             async def on_text(interaction: discord.Interaction) -> None:
                 if not await ensure_panel_manager(interaction, owner_id):
@@ -1820,10 +1855,10 @@ class RolePanel(commands.Cog):
                 state["panel"] = latest
                 await interaction.response.send_modal(PanelTextModal(guild, latest, save=save))
 
-            text.callback = on_text
+            text.callback = on_text  # type: ignore[method-assign]
             view.add_item(text)
 
-            single = discord.ui.Button(
+            single: discord.ui.Button[discord.ui.View] = discord.ui.Button(
                 label="1 つだけ選べる",
                 style=discord.ButtonStyle.success if current.mode == "single" else discord.ButtonStyle.secondary,
                 row=1,
@@ -1835,10 +1870,10 @@ class RolePanel(commands.Cog):
                 # 「すでに同じモードか」は古い表示ではなく、保存時に最新の行で判定する（save）。
                 await save(interaction, mode="single")
 
-            single.callback = on_single
+            single.callback = on_single  # type: ignore[method-assign]
             view.add_item(single)
 
-            multi = discord.ui.Button(
+            multi: discord.ui.Button[discord.ui.View] = discord.ui.Button(
                 label="複数選べる",
                 style=discord.ButtonStyle.success if current.mode == "multi" else discord.ButtonStyle.secondary,
                 row=1,
@@ -1849,10 +1884,12 @@ class RolePanel(commands.Cog):
                     return
                 await save(interaction, mode="multi")
 
-            multi.callback = on_multi
+            multi.callback = on_multi  # type: ignore[method-assign]
             view.add_item(multi)
 
-            close = discord.ui.Button(label="閉じる", style=discord.ButtonStyle.secondary, row=2)
+            close: discord.ui.Button[discord.ui.View] = discord.ui.Button(
+                label="閉じる", style=discord.ButtonStyle.secondary, row=2
+            )
 
             async def on_close(interaction: discord.Interaction) -> None:
                 if not await ensure_panel_manager(interaction, owner_id):
@@ -1861,7 +1898,7 @@ class RolePanel(commands.Cog):
                     interaction, info_embed("編集メニューを閉じました", "パネルはそのまま使えます。")
                 )
 
-            close.callback = on_close
+            close.callback = on_close  # type: ignore[method-assign]
             view.add_item(close)
             return view
 

@@ -21,7 +21,7 @@ from __future__ import annotations
 import asyncio
 import logging
 from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager
+from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
@@ -35,6 +35,8 @@ from cogs.ui import (
     channel_usable_problem,
     error_embed,
     field,
+    group_command,
+    hybrid_group,
     info_embed,
     reserved_role_problem,
     role_assign_problem,
@@ -153,7 +155,7 @@ class VerifyPanelView(discord.ui.View):
         super().__init__(timeout=None)
 
     @discord.ui.button(label="✅ 認証する", style=discord.ButtonStyle.success, custom_id="verify:panel:start")
-    async def start(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+    async def start(self, interaction: discord.Interaction[DiscordBot], button: discord.ui.Button) -> None:
         cog = interaction.client.get_cog("Verify")
         if not isinstance(cog, Verify):
             await interaction.response.send_message(
@@ -179,7 +181,7 @@ class MathVerifyModal(discord.ui.Modal):
 
     def __init__(self, question: str) -> None:
         super().__init__(title=MODAL_TITLE, timeout=None, custom_id="verify:math:answer")
-        self.answer_input = discord.ui.TextInput(
+        self.answer_input: discord.ui.TextInput[discord.ui.View] = discord.ui.TextInput(
             label=_clip(question, 45),
             placeholder="答えを半角数字で入力してください",
             max_length=verify_service.MAX_ANSWER_LENGTH,
@@ -215,10 +217,10 @@ class Verify(commands.Cog):
                 users.pop(key, None)
                 locks.pop(key, None)
 
-    def _lifecycle_lock(self, guild_id: int) -> AsyncIterator[None]:
+    def _lifecycle_lock(self, guild_id: int) -> AbstractAsyncContextManager[None]:
         return self._guild_lock(self._lifecycle_locks, self._lifecycle_users, int(guild_id))
 
-    def _user_grant_lock(self, guild_id: int, user_id: int) -> AsyncIterator[None]:
+    def _user_grant_lock(self, guild_id: int, user_id: int) -> AbstractAsyncContextManager[None]:
         return self._guild_lock(self._grant_locks, self._grant_lock_users, (int(guild_id), int(user_id)))
 
     async def cog_load(self) -> None:
@@ -226,7 +228,7 @@ class Verify(commands.Cog):
         # 計算問題の Modal は登録しない（提出は on_interaction で受ける。`MathVerifyModal` 参照）。
 
     # ------------------------------------------------------------------ commands
-    @commands.hybrid_group(
+    @hybrid_group(
         name="verify",
         description="認証パネル（ボタン／計算問題でロールを付与）の設置・設定を行います。",
         invoke_without_command=True,
@@ -252,7 +254,7 @@ class Verify(commands.Cog):
             mention_author=False,
         )
 
-    @verify.command(name="setup", description="認証パネルを設置（すでにあれば同じメッセージを更新）します。")
+    @group_command(verify, name="setup", description="認証パネルを設置（すでにあれば同じメッセージを更新）します。")
     @app_commands.describe(
         verified_role="認証に成功した人へ付けるロール（必須・危険な権限を持つロールは不可）",
         unverified_role="認証に成功した人から外すロール（任意。未認証ロールを運用している場合）",
@@ -345,7 +347,7 @@ class Verify(commands.Cog):
             field(embed, "⚠️ 注意", _clip("\n".join(warnings), 1000), inline=False)
         await ctx.reply(embed=embed, mention_author=False)
 
-    @verify.command(name="status", description="認証パネルの現在の設定と、動かない原因を表示します。")
+    @group_command(verify, name="status", description="認証パネルの現在の設定と、動かない原因を表示します。")
     async def status(self, ctx: commands.Context) -> None:
         guild = ctx.guild
         assert guild is not None
@@ -353,7 +355,7 @@ class Verify(commands.Cog):
         embed = await self.status_embed(guild, settings, viewer=ctx.author)
         await ctx.reply(embed=embed, mention_author=False)
 
-    @verify.command(name="publish", description="保存済みの設定で認証パネルを投稿し直します。")
+    @group_command(verify, name="publish", description="保存済みの設定で認証パネルを投稿し直します。")
     @app_commands.describe(channel="パネルを投稿するテキストチャンネル（省略すると保存済みのチャンネル）")
     @commands.has_guild_permissions(manage_roles=True)
     @commands.bot_has_guild_permissions(manage_roles=True)
@@ -383,7 +385,7 @@ class Verify(commands.Cog):
             field(embed, "メッセージ ID", f"`{refreshed.message_id}`", inline=True)
         await ctx.reply(embed=embed, mention_author=False)
 
-    @verify.command(name="enable", description="認証パネルを有効にします（ボタンが反応する状態に戻します）。")
+    @group_command(verify, name="enable", description="認証パネルを有効にします（ボタンが反応する状態に戻します）。")
     @commands.has_guild_permissions(manage_roles=True)
     async def enable(self, ctx: commands.Context) -> None:
         guild = ctx.guild
@@ -402,7 +404,9 @@ class Verify(commands.Cog):
             )
         await ctx.reply(embed=embed, mention_author=False)
 
-    @verify.command(name="disable", description="認証パネルを一時停止します（パネルは残し、押しても反応しません）。")
+    @group_command(
+        verify, name="disable", description="認証パネルを一時停止します（パネルは残し、押しても反応しません）。"
+    )
     @commands.has_guild_permissions(manage_roles=True)
     async def disable(self, ctx: commands.Context) -> None:
         guild = ctx.guild
@@ -423,7 +427,7 @@ class Verify(commands.Cog):
             mention_author=False,
         )
 
-    @verify.command(name="delete", description="認証パネルを削除します（投稿したメッセージも消します）。")
+    @group_command(verify, name="delete", description="認証パネルを削除します（投稿したメッセージも消します）。")
     @commands.has_guild_permissions(manage_roles=True)
     async def delete(self, ctx: commands.Context) -> None:
         guild = ctx.guild
@@ -622,7 +626,7 @@ class Verify(commands.Cog):
         guild: discord.Guild,
         channel: discord.TextChannel,
         *,
-        actor: discord.Member | None = None,
+        actor: discord.abc.User | discord.Member | None = None,
     ) -> str | None:
         """パネルを投稿（同じチャンネルなら同じメッセージを更新）する。失敗理由を返す。
 
@@ -633,12 +637,12 @@ class Verify(commands.Cog):
         `actor` を渡すと、その人がチャンネルを見られるかを確認する。コマンドは実行した
         メンバーを、Web は `web_actor()` で取り直した実行者を渡す（Bot 側でも再確認する）。
         """
-        if actor is not None and (problem := channel_access_problem(channel, actor)):
+        if isinstance(actor, discord.Member) and (problem := channel_access_problem(channel, actor)):
             return problem
         async with self._lifecycle_lock(guild.id):
             settings = await verify_service.get_settings(self.bot.db, guild.id)
             if (
-                actor is not None
+                isinstance(actor, discord.Member)
                 and settings.posted
                 and settings.posted_channel_id is not None
                 and settings.posted_channel_id != channel.id
@@ -714,7 +718,7 @@ class Verify(commands.Cog):
             return None
 
     async def remove_panel(
-        self, guild: discord.Guild, *, actor: discord.Member | None = None
+        self, guild: discord.Guild, *, actor: discord.abc.User | discord.Member | None = None
     ) -> tuple[bool, str | None]:
         """投稿したパネルを消して登録を解除する（戻り値は `(登録を解除したか, 消せなかった理由)`）。
 
@@ -728,7 +732,7 @@ class Verify(commands.Cog):
             if settings.posted and settings.posted_channel_id is not None:
                 channel = guild.get_channel(settings.posted_channel_id)
                 if isinstance(channel, discord.TextChannel):
-                    if actor is not None and (access := channel_access_problem(channel, actor)):
+                    if isinstance(actor, discord.Member) and (access := channel_access_problem(channel, actor)):
                         return False, access
                     try:
                         message = await channel.fetch_message(int(settings.message_id))  # type: ignore[arg-type]
@@ -832,7 +836,8 @@ class Verify(commands.Cog):
         """
         if interaction.type is not discord.InteractionType.modal_submit:
             return
-        data = interaction.data if isinstance(interaction.data, dict) else {}
+        raw_data = interaction.data
+        data: dict[str, Any] = dict(raw_data) if isinstance(raw_data, dict) else {}
         if data.get("custom_id") != "verify:math:answer":
             return
         answer = extract_modal_value(data.get("components"), "verify:math:input")

@@ -1,10 +1,11 @@
-"""Cog 共通の Embed ビルダーと権限ヘルパー（Cog ではない）。"""
+"""Cog 共通の Embed ビルダー・権限ヘルパー・ハイブリッドコマンドのデコレータ（Cog ではない）。"""
 
 from __future__ import annotations
 
 import logging
 import re
-from typing import Any
+from collections.abc import Callable, Coroutine
+from typing import TYPE_CHECKING, Any, ParamSpec
 
 import discord
 from discord import app_commands
@@ -13,6 +14,9 @@ from discord.ext import commands
 from services import role_validation, tuning
 from services.database import Database
 from services.guild_settings import GuildSettings, get_settings
+
+if TYPE_CHECKING:
+    from main import DiscordBot
 
 logger = logging.getLogger(__name__)
 
@@ -27,6 +31,53 @@ _ID_RE = re.compile(r"\d{5,25}")
 # `toggle` の `state` 引数の選択肢（スラッシュ）。プレフィックスは on/off を手入力できる。
 _ON_WORDS = frozenset({"on", "true", "1", "yes", "enable", "enabled", "オン", "有効"})
 _OFF_WORDS = frozenset({"off", "false", "0", "no", "disable", "disabled", "オフ", "無効"})
+
+# === ハイブリッドコマンドのデコレータ ===
+# discord.py 2.7.1 の `commands.hybrid_command` / `HybridGroup.command` は
+# `Callable[Concatenate[CogT, ContextT, P], Coro[T]]` の Union をコールバックに取る。
+# mypy 2.5 は Cog のメソッドを渡すとこの型引数を `Never` に推論して `arg-type` にするため、
+# コールバックの型（引数と戻り値が `None` のコルーチン）だけを正確に書いた薄いラッパーを挟む。
+# 実行時は discord.py のデコレータへそのまま委譲する（登録・同期の挙動は変わらない）。
+P = ParamSpec("P")
+_Callback = Callable[P, Coroutine[Any, Any, None]]
+
+
+def hybrid_command(
+    name: str, *, description: str, **attrs: Any
+) -> Callable[[_Callback[P]], commands.HybridCommand[Any, P, None]]:
+    """`commands.hybrid_command` の型付け用ラッパー（`/` と `.!` の両方で動くコマンド）。"""
+    # discord.py 側の型引数が解けない（上のコメント参照）ため、戻り値の型だけを明示する。
+    return commands.hybrid_command(name=name, description=description, **attrs)  # type: ignore[return-value]
+
+
+def hybrid_group(
+    name: str, *, description: str, **attrs: Any
+) -> Callable[[_Callback[P]], commands.HybridGroup[Any, P, None]]:
+    """`commands.hybrid_group` の型付け用ラッパー（サブコマンドを持つハイブリッドグループ）。"""
+    return commands.hybrid_group(name=name, description=description, **attrs)  # type: ignore[return-value]
+
+
+def group_command(
+    group: commands.HybridGroup[Any, ..., Any], name: str, *, description: str, **attrs: Any
+) -> Callable[[_Callback[P]], commands.HybridCommand[Any, P, None]]:
+    """`HybridGroup.command` の型付け用ラッパー（グループにサブコマンドを追加する）。"""
+    return group.command(name=name, description=description, **attrs)  # type: ignore[return-value]
+
+
+def bot_client(interaction: discord.Interaction) -> DiscordBot:
+    """`interaction.client` を Bot 本体として返す（実行時は同じオブジェクト）。
+
+    `Interaction.client` は `Client` 型なので、Bot 本体の属性（`db` / `get_cog`）が見えない。
+    `on_submit` / `on_error` / `callback` のように discord.py のフックを上書きするメソッドは
+    引数の型を狭められないため、そうした箇所だけこの関数を使う。
+    """
+    client: Any = interaction.client
+    return client
+
+
+def bot_db(interaction: discord.Interaction) -> Database:
+    """`interaction.client`（Bot 本体）が持つ DB を返す（`bot_client` の DB 版）。"""
+    return bot_client(interaction).db
 
 
 def toggle_state_choices() -> list[app_commands.Choice[str]]:
@@ -62,7 +113,7 @@ def parse_role_ids(text: str, guild: discord.Guild) -> tuple[list[discord.Role],
         if match:
             role = guild.get_role(int(match.group(0)))
         else:
-            role = discord.utils.find(lambda item, name=token: item.name == name, guild.roles)
+            role = next((item for item in guild.roles if item.name == token), None)
         if role is None:
             missing.append(token)
         elif all(role.id != existing.id for existing in roles):
@@ -740,7 +791,7 @@ def moderator_only():
     async def predicate(ctx: commands.Context) -> bool:
         if ctx.guild is None or not isinstance(ctx.author, discord.Member):
             return False
-        db: Database = ctx.bot.db  # type: ignore[attr-defined]
+        db: Database = ctx.bot.db
         settings = await get_settings(db, ctx.guild.id)
         return member_is_moderator(ctx.author, settings)
 

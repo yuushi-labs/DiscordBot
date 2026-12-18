@@ -7,7 +7,7 @@ import contextlib
 import logging
 from dataclasses import replace
 from datetime import datetime
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, TypeGuard
 
 import discord
 from discord import app_commands
@@ -17,6 +17,8 @@ from cogs.ui import (
     embed_usable_problem,
     error_embed,
     field,
+    group_command,
+    hybrid_group,
     info_embed,
     parse_message_id,
     personal_reply,
@@ -34,6 +36,11 @@ logger = logging.getLogger(__name__)
 
 # 同じ抽選メッセージの表示更新（参加受付中の再描画と終了表示）を直列化する。
 _DISPLAY_LOCKS: dict[int, asyncio.Lock] = {}
+
+
+def _can_fetch_message(channel: object) -> TypeGuard[discord.abc.Messageable]:
+    """メッセージを取得できるチャンネルか（テストの差し替えでも動くよう `hasattr` で見る）。"""
+    return hasattr(channel, "fetch_message")
 
 
 def _display_lock(message_id: int) -> asyncio.Lock:
@@ -107,10 +114,10 @@ async def refresh_giveaway_message(
             except (discord.NotFound, discord.Forbidden, discord.HTTPException):
                 logger.warning("抽選チャンネルを取得できませんでした: %s", giveaway.channel_id)
                 return False
-        if channel is None or not hasattr(channel, "fetch_message"):
+        if channel is None or not _can_fetch_message(channel):
             return False
         try:
-            message = await channel.fetch_message(giveaway.message_id)  # type: ignore[attr-defined]
+            message = await channel.fetch_message(giveaway.message_id)
             await message.edit(
                 embed=giveaway_embed(
                     giveaway,
@@ -131,7 +138,7 @@ class GiveawayView(discord.ui.View):
 
     def __init__(self) -> None:
         super().__init__(timeout=None)
-        join = discord.ui.Button(
+        join: discord.ui.Button[discord.ui.View] = discord.ui.Button(
             label="参加する",
             style=discord.ButtonStyle.success,
             emoji="🎉",
@@ -209,7 +216,7 @@ class GiveawayLeaveView(discord.ui.View):
 
     def __init__(self) -> None:
         super().__init__(timeout=None)
-        leave = discord.ui.Button(
+        leave: discord.ui.Button[discord.ui.View] = discord.ui.Button(
             label="参加を取り消す",
             style=discord.ButtonStyle.secondary,
             emoji="🚪",
@@ -349,7 +356,7 @@ class Giveaway(commands.Cog):
             if not isinstance(channel, discord.abc.Messageable):
                 return winners, entries_count
             try:
-                message = await channel.fetch_message(message_id)  # type: ignore[attr-defined]
+                message = await channel.fetch_message(message_id)
                 await message.edit(
                     embed=giveaway_embed(giveaway, entries=entries_count, winners=winners or None, guild=message.guild),
                     view=None,
@@ -457,7 +464,7 @@ class Giveaway(commands.Cog):
         with contextlib.suppress(discord.HTTPException):
             await message.delete()
 
-    @commands.hybrid_group(
+    @hybrid_group(
         name="giveaway",
         description="参加ボタン付きの抽選（プレゼント企画）を行います。",
         invoke_without_command=True,
@@ -473,7 +480,7 @@ class Giveaway(commands.Cog):
             mention_author=False,
         )
 
-    @giveaway.command(name="start", description="抽選を開始します。")
+    @group_command(giveaway, name="start", description="抽選を開始します。")
     @app_commands.describe(
         when="締切までの時間（例: 30m、1h、2d）",
         prize="景品の名前",
@@ -539,7 +546,7 @@ class Giveaway(commands.Cog):
             mention_author=False,
         )
 
-    @giveaway.command(name="list", description="開催中・終了済みの抽選一覧を表示します。")
+    @group_command(giveaway, name="list", description="開催中・終了済みの抽選一覧を表示します。")
     @commands.guild_only()
     async def list_giveaways(self, ctx: commands.Context) -> None:
         assert ctx.guild is not None
@@ -559,7 +566,7 @@ class Giveaway(commands.Cog):
             )
         await personal_reply(ctx, embed=embed)
 
-    @giveaway.command(name="end", description="開催中の抽選をすぐに締め切って抽選します。")
+    @group_command(giveaway, name="end", description="開催中の抽選をすぐに締め切って抽選します。")
     @app_commands.describe(message_id="抽選メッセージの ID")
     @commands.has_guild_permissions(manage_guild=True)
     async def end(self, ctx: commands.Context, message_id: str) -> None:
@@ -617,7 +624,7 @@ class Giveaway(commands.Cog):
             mention_author=False,
         )
 
-    @giveaway.command(name="edit", description="開催中の抽選の景品・当選人数・締切を変更します。")
+    @group_command(giveaway, name="edit", description="開催中の抽選の景品・当選人数・締切を変更します。")
     @app_commands.describe(
         message_id="抽選メッセージの ID",
         prize="新しい景品名（変更しないなら省略）",
@@ -674,7 +681,7 @@ class Giveaway(commands.Cog):
         channel = self.bot.get_channel(updated.channel_id)
         if isinstance(channel, discord.abc.Messageable):
             try:
-                message = await channel.fetch_message(target_id)  # type: ignore[attr-defined]
+                message = await channel.fetch_message(target_id)
                 await message.edit(
                     embed=giveaway_embed(updated, entries=entries, guild=message.guild),
                     view=GiveawayView(),
@@ -689,7 +696,7 @@ class Giveaway(commands.Cog):
             mention_author=False,
         )
 
-    @giveaway.command(name="reroll", description="終了した抽選の当選者を選び直します（既当選者は除外）。")
+    @group_command(giveaway, name="reroll", description="終了した抽選の当選者を選び直します（既当選者は除外）。")
     @app_commands.describe(message_id="抽選メッセージの ID")
     @commands.has_guild_permissions(manage_guild=True)
     async def reroll(self, ctx: commands.Context, message_id: str) -> None:
@@ -888,7 +895,7 @@ class Giveaway(commands.Cog):
                 latest = await giveaway_service.get(self.bot.db, message_id) or updated
                 entries = await giveaway_service.entry_count(self.bot.db, message_id)
                 try:
-                    message = await channel.fetch_message(message_id)  # type: ignore[attr-defined]
+                    message = await channel.fetch_message(message_id)
                     await message.edit(
                         embed=giveaway_embed(
                             latest,

@@ -16,13 +16,13 @@ import asyncio
 import logging
 import re
 from dataclasses import dataclass
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import discord
 from discord import app_commands
 from discord.ext import commands
 
-from cogs.ui import _clip, ephemeral_public_enabled, error_embed, info_embed, personal_reply
+from cogs.ui import _clip, ephemeral_public_enabled, error_embed, hybrid_command, info_embed, personal_reply
 from services.guild_settings import get_settings
 
 if TYPE_CHECKING:
@@ -471,7 +471,7 @@ def _enforce_embed_limits(embed: discord.Embed, *, max_total: int = MAX_EMBED_TO
     for index, embed_field in enumerate(list(embed.fields)):
         embed.set_field_at(
             index,
-            name=_clip(embed_field.name, MAX_FIELD_NAME),
+            name=_clip(embed_field.name or "", MAX_FIELD_NAME),
             value=_clip(embed_field.value or "—", MAX_FIELD_VALUE) or "—",
             inline=embed_field.inline,
         )
@@ -479,9 +479,11 @@ def _enforce_embed_limits(embed: discord.Embed, *, max_total: int = MAX_EMBED_TO
     while len(embed) > max_total and embed.fields:
         last_index = len(embed.fields) - 1
         last = embed.fields[last_index]
-        keep = len(last.value) - (len(embed) - max_total)
+        keep = len(last.value or "") - (len(embed) - max_total)
         if keep > 1:
-            embed.set_field_at(last_index, name=last.name, value=_clip(last.value, keep), inline=last.inline)
+            embed.set_field_at(
+                last_index, name=last.name or "", value=_clip(last.value or "", keep), inline=last.inline
+            )
         else:
             embed.remove_field(last_index)
     if len(embed) > max_total:
@@ -623,7 +625,7 @@ def build_genre_embed(
         in_dm = viewer is not None and not viewer.in_guild
         if viewer is not None and not viewer.sees_admin_commands:
             usage += "\n管理者・オーナー向けのコマンドは、権限のある人にだけ表示しています。"
-        if in_dm and viewer.sees_admin_commands:
+        if viewer is not None and in_dm and viewer.sees_admin_commands:
             # 実際に見える範囲に合わせる（実行者が分からないときは管理者向けを出さないので案内しない）。
             scope = "全コマンド" if viewer.is_bot_owner else "Bot オーナー専用を除く全コマンド"
             usage += (
@@ -767,7 +769,7 @@ class HelpView(discord.ui.View):
         return self.pages[self.page] if self.pages else HelpPage("overview")
 
     def _build_items(self) -> None:
-        previous = discord.ui.Button(
+        previous: discord.ui.Button[discord.ui.View] = discord.ui.Button(
             label="前へ",
             style=discord.ButtonStyle.secondary,
             custom_id="help:page:prev",
@@ -777,7 +779,7 @@ class HelpView(discord.ui.View):
         previous.disabled = self.page <= 0
         self.add_item(previous)
 
-        home = discord.ui.Button(
+        home: discord.ui.Button[discord.ui.View] = discord.ui.Button(
             label="目次",
             style=discord.ButtonStyle.primary,
             emoji="📖",
@@ -787,7 +789,7 @@ class HelpView(discord.ui.View):
         home.callback = self.home_page  # type: ignore[method-assign]
         self.add_item(home)
 
-        following = discord.ui.Button(
+        following: discord.ui.Button[discord.ui.View] = discord.ui.Button(
             label="次へ",
             style=discord.ButtonStyle.secondary,
             custom_id="help:page:next",
@@ -810,7 +812,7 @@ class HelpView(discord.ui.View):
             for genre in GENRES
             if genre.key in visible_keys
         ]
-        select = discord.ui.Select(
+        select: discord.ui.Select[discord.ui.View] = discord.ui.Select(
             placeholder="ジャンルを選択して移動",
             custom_id="help:genre:select",
             min_values=1,
@@ -976,7 +978,7 @@ class Help(commands.Cog):
         # 先に closed にして、権限を読んでいる途中の押下が新しい View を作らないようにする。
         self._views.close()
 
-    @commands.hybrid_command(name="help", description="ジャンル別のコマンド一覧とキーワード検索を表示します。")
+    @hybrid_command(name="help", description="ジャンル別のコマンド一覧とキーワード検索を表示します。")
     @app_commands.describe(
         genre="最初に表示するジャンル（省略すると目次）",
         query="コマンド名や説明のキーワードで検索",
@@ -1044,7 +1046,8 @@ class Help(commands.Cog):
     ) -> None:
         """スラッシュ（defer 済み）はフォローアップ、プレフィックスは通常の返信で送る。"""
         if deferred:
-            await ctx.send(embed=embed, view=view, allowed_mentions=discord.AllowedMentions.none())
+            extra: dict[str, Any] = {"view": view} if view is not None else {}
+            await ctx.send(embed=embed, allowed_mentions=discord.AllowedMentions.none(), **extra)
             return
         await personal_reply(ctx, embed=embed, view=view, mention_author=False)
 

@@ -33,6 +33,8 @@ from cogs.ui import (
     channel_has_view_deny,
     error_embed,
     field,
+    group_command,
+    hybrid_group,
     info_embed,
     parse_toggle_state,
     success_embed,
@@ -324,12 +326,12 @@ class Starboard(commands.Cog):
                 return
             # 送信中の行（別の処理が送信中・落ちた送信）はここでは諦めず、しきい値に届いていれば
             # `_publish()` の確保に任せる（猶予を過ぎた送信中の行は `claim_post()` が取り直す）。
-            count = await self._qualified_count(
+            qualified = await self._qualified_count(
                 guild, message, config, author_id=author.id, emoji=emoji, channel_id=channel.id
             )
-            if count is None or count < config.threshold:
+            if qualified is None or qualified < config.threshold:
                 return
-            await self._publish(guild, channel, message, config, count)
+            await self._publish(guild, channel, message, config, qualified)
 
     async def _handle_remove(self, payload: Any) -> None:
         target = await self._event_target(payload)
@@ -551,15 +553,18 @@ class Starboard(commands.Cog):
 
         # 確保のあと（DB の書き込みを待つ間）に状態が変わっていないか、1 回の読み取りで確かめる。
         reason, _ = await self._state_problem(guild, channel, config, getattr(board, "id", None))
-        if reason is not None:
-            await abort(reason, keep=recovering)
+        if reason is not None or not isinstance(board, discord.TextChannel):
+            await abort(reason or "転載先のチャンネルが見つかりません", keep=recovering)
             return
         if recovering:
+            assert previous is not None  # recovering は previous があるときだけ True
             # 前回の送信が「送ったが記録できなかった」可能性がある。**そのときの転載先**に
             # 同じ元メッセージの投稿が既にあれば、それを引き継ぐ（再起動で二重に転載しない）。
             destination = guild.get_channel(previous.pending_channel_id) if previous.pending_channel_id else None
-            state, existing = await self._find_existing_post(destination, message, attempt_at=previous.attempt_at)
-            if state == HISTORY_FOUND and existing is not None:
+            history_state, existing = await self._find_existing_post(
+                destination, message, attempt_at=previous.attempt_at
+            )
+            if history_state == HISTORY_FOUND and existing is not None and isinstance(destination, discord.TextChannel):
                 await starboard_service.complete_post(
                     self.bot.db,
                     guild.id,
@@ -576,7 +581,7 @@ class Starboard(commands.Cog):
                     existing.id,
                 )
                 return
-            if state == HISTORY_UNKNOWN:
+            if history_state == HISTORY_UNKNOWN:
                 # 履歴を確かめられないまま送ると二重になりうる。送らずに確保を残す。
                 logger.warning(
                     "スターボードの転載先の履歴を確かめられないため、転載しませんでした guild=%s message=%s",
@@ -740,7 +745,8 @@ class Starboard(commands.Cog):
         problem = self._target_problem(channel, guild)
         if problem is not None:
             return problem, state
-        return self._board_problem(guild.get_channel(state.board_channel_id), guild), state
+        board = guild.get_channel(state.board_channel_id) if state.board_channel_id is not None else None
+        return self._board_problem(board, guild), state
 
     async def _find_existing_post(self, board: Any, message: Any, *, attempt_at: str | None) -> tuple[str, Any | None]:
         """転載先に、同じ元メッセージの転載が既にないか探す（再起動時の重複防止）。
@@ -757,7 +763,7 @@ class Starboard(commands.Cog):
         if me is None:
             # Bot のメンバー情報が分からない（権限を確かめられない）。履歴を読めば分かるので進む。
             me = getattr(self.bot, "user", None)
-        if not getattr(board.permissions_for(me), "read_message_history", False):
+        if me is not None and not getattr(board.permissions_for(me), "read_message_history", False):
             # 権限が無いと Discord は例外ではなく空の履歴を返すため、権限で先に判断する。
             logger.warning(
                 "スターボードの転載先で「メッセージ履歴を読む」権限がないため、重複を確認できません board=%s",
@@ -1034,7 +1040,7 @@ class Starboard(commands.Cog):
         )
 
     # -- 管理者向けコマンド ---------------------------------------------------
-    @commands.hybrid_group(
+    @hybrid_group(
         name="starboard",
         description="リアクションを集めたメッセージを別チャンネルへ紹介するスターボードを管理します。",
         invoke_without_command=True,
@@ -1045,7 +1051,7 @@ class Starboard(commands.Cog):
         await self._defer(ctx)
         await self._show_status(ctx)
 
-    @starboard_group.command(name="status", description="スターボードの現在の設定を表示します。")
+    @group_command(starboard_group, name="status", description="スターボードの現在の設定を表示します。")
     @commands.guild_only()
     @commands.has_guild_permissions(administrator=True)
     async def status_command(self, ctx: commands.Context) -> None:
@@ -1113,7 +1119,8 @@ class Starboard(commands.Cog):
         )
         await self._reply(ctx, embed)
 
-    @starboard_group.command(
+    @group_command(
+        starboard_group,
         name="toggle",
         description="スターボードの ON/OFF を切り替えます（state を省略すると現在の逆へ切り替えます）。",
     )
@@ -1132,7 +1139,8 @@ class Starboard(commands.Cog):
             return
         await self._apply_enabled(ctx, enabled=target)
 
-    @starboard_group.command(
+    @group_command(
+        starboard_group,
         name="enable",
         description="スターボードを ON にします（互換用。スラッシュは /starboard toggle state:on）。",
         with_app_command=False,
@@ -1143,7 +1151,8 @@ class Starboard(commands.Cog):
         await self._defer(ctx)
         await self._apply_enabled(ctx, enabled=True)
 
-    @starboard_group.command(
+    @group_command(
+        starboard_group,
         name="disable",
         description="スターボードを OFF にします（互換用。スラッシュは /starboard toggle state:off）。",
         with_app_command=False,
@@ -1154,8 +1163,10 @@ class Starboard(commands.Cog):
         await self._defer(ctx)
         await self._apply_enabled(ctx, enabled=False)
 
-    @starboard_group.command(
-        name="channel", description="スターボードの転載先チャンネルを設定します（転載対象からは自動で外します）。"
+    @group_command(
+        starboard_group,
+        name="channel",
+        description="スターボードの転載先チャンネルを設定します（転載対象からは自動で外します）。",
     )
     @app_commands.describe(channel="転載先のテキストチャンネル（省略すると実行したチャンネル）")
     @commands.guild_only()
@@ -1166,8 +1177,10 @@ class Starboard(commands.Cog):
             return
         target = channel or ctx.channel
         problem = self._board_problem(target, ctx.guild)
-        if problem is not None:
-            await self._reply(ctx, error_embed("転載先を設定できません", problem))
+        if problem is not None or not isinstance(target, discord.TextChannel):
+            await self._reply(
+                ctx, error_embed("転載先を設定できません", problem or "テキストチャンネルを指定してください。")
+            )
             return
         was_allowed = await starboard_service.is_allowed(self.bot.db, ctx.guild.id, target.id)
         saved = await self._save(ctx, board_channel_id=target.id)
@@ -1183,7 +1196,7 @@ class Starboard(commands.Cog):
             body += "\n機能は OFF のままです。転載を始めるには `/starboard toggle state:on` を実行してください。"
         await self._reply(ctx, success_embed("⭐ 転載先を設定しました", body))
 
-    @starboard_group.command(name="threshold", description="転載に必要なスターの数を設定します。")
+    @group_command(starboard_group, name="threshold", description="転載に必要なスターの数を設定します。")
     @app_commands.describe(
         count=f"必要なスター数（{starboard_service.MIN_THRESHOLD}〜{starboard_service.MAX_THRESHOLD}）"
     )
@@ -1206,7 +1219,7 @@ class Starboard(commands.Cog):
             ),
         )
 
-    @starboard_group.command(name="emoji", description="リアクションに使う絵文字を設定します（既定 ⭐）。")
+    @group_command(starboard_group, name="emoji", description="リアクションに使う絵文字を設定します（既定 ⭐）。")
     @app_commands.describe(emoji="数えるリアクションの絵文字（例: ⭐ / 🔥 / カスタム絵文字）")
     @commands.guild_only()
     @commands.has_guild_permissions(administrator=True)
@@ -1227,7 +1240,9 @@ class Starboard(commands.Cog):
             ),
         )
 
-    @starboard_group.command(name="allow", description="転載対象にするチャンネルを許可します（公開・非 NSFW のみ）。")
+    @group_command(
+        starboard_group, name="allow", description="転載対象にするチャンネルを許可します（公開・非 NSFW のみ）。"
+    )
     @app_commands.describe(channel="転載対象にするテキストチャンネル（省略すると実行したチャンネル）")
     @commands.guild_only()
     @commands.has_guild_permissions(administrator=True)
@@ -1237,8 +1252,10 @@ class Starboard(commands.Cog):
             return
         target = channel or ctx.channel
         problem = self._target_problem(target, ctx.guild)
-        if problem is not None:
-            await self._reply(ctx, error_embed("転載対象にできません", problem))
+        if problem is not None or not isinstance(target, discord.TextChannel):
+            await self._reply(
+                ctx, error_embed("転載対象にできません", problem or "テキストチャンネルを指定してください。")
+            )
             return
         config = await starboard_service.get_config(self.bot.db, ctx.guild.id)
         if config.board_channel_id == target.id:
@@ -1268,7 +1285,7 @@ class Starboard(commands.Cog):
             body += "\n機能が OFF のままなので、転載するには `/starboard toggle state:on` を実行してください。"
         await self._reply(ctx, success_embed("⭐ 転載対象を許可しました", body))
 
-    @starboard_group.command(name="disallow", description="転載対象からチャンネルを外します。")
+    @group_command(starboard_group, name="disallow", description="転載対象からチャンネルを外します。")
     @app_commands.describe(channel="転載対象から外すテキストチャンネル（省略すると実行したチャンネル）")
     @commands.guild_only()
     @commands.has_guild_permissions(administrator=True)
@@ -1299,7 +1316,7 @@ class Starboard(commands.Cog):
             ),
         )
 
-    @starboard_group.command(name="list", description="転載対象のチャンネルと最近の転載を表示します。")
+    @group_command(starboard_group, name="list", description="転載対象のチャンネルと最近の転載を表示します。")
     @commands.guild_only()
     @commands.has_guild_permissions(administrator=True)
     async def list_command(self, ctx: commands.Context) -> None:

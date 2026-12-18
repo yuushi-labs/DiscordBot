@@ -2,13 +2,22 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import discord
 from discord import app_commands
 from discord.ext import commands
 
-from cogs.ui import _clip, error_embed, info_embed, personal_reply, success_embed, warning_embed
+from cogs.ui import (
+    _clip,
+    error_embed,
+    group_command,
+    hybrid_group,
+    info_embed,
+    personal_reply,
+    success_embed,
+    warning_embed,
+)
 from services import tags as tag_service
 
 if TYPE_CHECKING:
@@ -41,7 +50,7 @@ class TagSelectView(discord.ui.View):
         ]
         if not options:
             options = [discord.SelectOption(label="タグがありません", value=_EMPTY_VALUE)]
-        select = discord.ui.Select(
+        select: discord.ui.Select[discord.ui.View] = discord.ui.Select(
             placeholder="タグを選んで表示",
             custom_id="tag:select",
             min_values=1,
@@ -57,8 +66,10 @@ class TagSelectView(discord.ui.View):
                 embed=error_embed("操作できません", "この操作はサーバー内でのみ行えます。"), ephemeral=True
             )
             return
-        values = (interaction.data or {}).get("values") or []
-        name = str(values[0]) if values else ""
+        raw_data = interaction.data
+        data: dict[str, Any] = dict(raw_data) if isinstance(raw_data, dict) else {}
+        values = data.get("values")
+        name = str(values[0]) if isinstance(values, list) and values else ""
         if not name or name == _EMPTY_VALUE:
             await interaction.response.send_message(
                 embed=warning_embed("タグがありません", "`/tag set 名前 内容` で登録できます。"), ephemeral=True
@@ -97,7 +108,7 @@ class Tags(commands.Cog):
     async def cog_load(self) -> None:
         self.bot.add_view(TagSelectView())
 
-    @commands.hybrid_group(
+    @hybrid_group(
         name="tag",
         description="サーバー共通の定型文（タグ）を登録・呼び出しします。",
         invoke_without_command=True,
@@ -114,7 +125,7 @@ class Tags(commands.Cog):
             mention_author=False,
         )
 
-    @tag.command(name="set", description="タグを登録・更新します。")
+    @group_command(tag, name="set", description="タグを登録・更新します。")
     @app_commands.describe(name="タグ名（英小文字・数字・-・_ の 32 文字以内）", content="表示する内容")
     @commands.guild_only()
     async def set_tag(self, ctx: commands.Context, name: str, *, content: str) -> None:
@@ -144,7 +155,7 @@ class Tags(commands.Cog):
             mention_author=False,
         )
 
-    @tag.command(name="get", description="登録したタグを表示します。")
+    @group_command(tag, name="get", description="登録したタグを表示します。")
     @app_commands.describe(name="タグ名")
     @commands.guild_only()
     async def get_tag(self, ctx: commands.Context, name: str) -> None:
@@ -180,7 +191,7 @@ class Tags(commands.Cog):
             allowed_mentions=discord.AllowedMentions.none(),
         )
 
-    @tag.command(name="list", description="このサーバーのタグ一覧を表示します。")
+    @group_command(tag, name="list", description="このサーバーのタグ一覧を表示します。")
     @commands.guild_only()
     async def list_tags(self, ctx: commands.Context) -> None:
         assert ctx.guild is not None
@@ -214,7 +225,7 @@ class Tags(commands.Cog):
             )
         await personal_reply(ctx, embed=embed, view=view, mention_author=False)
 
-    @tag.command(name="delete", description="タグを削除します（作者またはモデレーターのみ）。")
+    @group_command(tag, name="delete", description="タグを削除します（作者またはモデレーターのみ）。")
     @app_commands.describe(name="削除するタグ名")
     @commands.guild_only()
     async def delete_tag(self, ctx: commands.Context, name: str) -> None:

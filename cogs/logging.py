@@ -27,6 +27,8 @@ from discord.ext import commands, tasks
 from cogs.ui import (
     error_embed,
     field,
+    group_command,
+    hybrid_group,
     info_embed,
     parse_toggle_state,
     private_log_channel_problem,
@@ -333,8 +335,8 @@ class AuditLogging(commands.Cog):
             # 注意: ここでの公開判定は Bot が保持している権限情報で行う。Discord 側で
             # 公開に変更してから Gateway が権限変更を届けるまでの短い間は、古い状態を見る。
             problem = log_channel_problem(channel, guild, guild.me)
-            if problem is not None:
-                await self._warn(guild, live, problem)
+            if problem is not None or not isinstance(channel, discord.TextChannel):
+                await self._warn(guild, live, problem or "ログ送信先がテキストチャンネルではありません。")
                 return
             safe_event = audit_service.redact_event(event, record_content=live.record_content)
             try:
@@ -360,8 +362,10 @@ class AuditLogging(commands.Cog):
             return
         if not notify:
             return
-        owner: discord.User | None = guild.owner
+        owner: discord.User | discord.Member | None = guild.owner
         if owner is None:
+            if guild.owner_id is None:
+                return
             try:
                 owner = await self.bot.fetch_user(guild.owner_id)
             except (discord.HTTPException, discord.NotFound):
@@ -399,7 +403,10 @@ class AuditLogging(commands.Cog):
         seen = 0
         complete = True
         try:
-            async for entry in guild.audit_logs(limit=limit, action=action):
+            params: dict[str, Any] = {"limit": limit}
+            if action is not None:
+                params["action"] = action
+            async for entry in guild.audit_logs(**params):
                 seen += 1
                 if entry.created_at < cutoff:
                     # これより古い項目は照合の窓外。窓内はここまでで読み切れている。
@@ -1077,7 +1084,7 @@ class AuditLogging(commands.Cog):
             )
         return log_channel_problem(channel, guild, guild.me)
 
-    @commands.hybrid_group(
+    @hybrid_group(
         name="logging",
         description="詳細監査ログ（削除・編集・参加・処罰・設定変更）の設定を管理者向けに管理します。",
         invoke_without_command=True,
@@ -1088,7 +1095,7 @@ class AuditLogging(commands.Cog):
         await self._defer(ctx)
         await self._show_status(ctx)
 
-    @logging_group.command(name="status", description="詳細監査ログの現在の設定と保存件数を表示します。")
+    @group_command(logging_group, name="status", description="詳細監査ログの現在の設定と保存件数を表示します。")
     @commands.guild_only()
     @commands.has_guild_permissions(administrator=True)
     async def status_command(self, ctx: commands.Context) -> None:
@@ -1131,7 +1138,8 @@ class AuditLogging(commands.Cog):
         note = _describe_change("enabled", changes["enabled"]) if "enabled" in changes else None
         await self._finish_save(ctx, old, new, changes, change_note=note)
 
-    @logging_group.command(
+    @group_command(
+        logging_group,
         name="toggle",
         description="詳細監査ログの ON/OFF を切り替えます（state を省略すると現在の逆へ切り替えます）。",
     )
@@ -1150,7 +1158,8 @@ class AuditLogging(commands.Cog):
             return
         await self._apply_enabled(ctx, enabled=target)
 
-    @logging_group.command(
+    @group_command(
+        logging_group,
         name="enable",
         description="詳細監査ログを ON にします（互換用。スラッシュは /logging toggle state:on）。",
         with_app_command=False,
@@ -1161,7 +1170,8 @@ class AuditLogging(commands.Cog):
         await self._defer(ctx)
         await self._apply_enabled(ctx, enabled=True)
 
-    @logging_group.command(
+    @group_command(
+        logging_group,
         name="disable",
         description="詳細監査ログを OFF にします（互換用。スラッシュは /logging toggle state:off）。",
         with_app_command=False,
@@ -1172,7 +1182,7 @@ class AuditLogging(commands.Cog):
         await self._defer(ctx)
         await self._apply_enabled(ctx, enabled=False)
 
-    @logging_group.command(name="channel", description="ログの送信先チャンネルを設定します（非公開のみ）。")
+    @group_command(logging_group, name="channel", description="ログの送信先チャンネルを設定します（非公開のみ）。")
     @app_commands.describe(channel="ログの送信先にする非公開のテキストチャンネル")
     @commands.guild_only()
     @commands.has_guild_permissions(administrator=True)
@@ -1186,7 +1196,9 @@ class AuditLogging(commands.Cog):
             return
         await self._save(ctx, log_channel_id=channel.id)
 
-    @logging_group.command(name="content", description="削除・編集されたメッセージ本文を記録するかを切り替えます。")
+    @group_command(
+        logging_group, name="content", description="削除・編集されたメッセージ本文を記録するかを切り替えます。"
+    )
     @app_commands.describe(enabled="本文も記録するなら True、メタ情報だけなら False（以後のイベントに適用）")
     @commands.guild_only()
     @commands.has_guild_permissions(administrator=True)
@@ -1194,7 +1206,7 @@ class AuditLogging(commands.Cog):
         await self._defer(ctx)
         await self._save(ctx, record_content=enabled)
 
-    @logging_group.command(name="retention", description="監査ログの保持日数を変更します（1〜30 日）。")
+    @group_command(logging_group, name="retention", description="監査ログの保持日数を変更します（1〜30 日）。")
     @app_commands.describe(days="保持する日数（1〜30）")
     @commands.guild_only()
     @commands.has_guild_permissions(administrator=True)
@@ -1207,7 +1219,7 @@ class AuditLogging(commands.Cog):
             return
         await self._save(ctx, retention_days=days)
 
-    @logging_group.command(name="exclude", description="監視から除外するチャンネルを追加します。")
+    @group_command(logging_group, name="exclude", description="監視から除外するチャンネルを追加します。")
     @app_commands.describe(channel="監査ログの監視対象から外すチャンネル")
     @commands.guild_only()
     @commands.has_guild_permissions(administrator=True)
@@ -1229,7 +1241,7 @@ class AuditLogging(commands.Cog):
             return
         await self._save(ctx, exclude_add=channel.id)
 
-    @logging_group.command(name="include", description="監視から除外しているチャンネルを戻します。")
+    @group_command(logging_group, name="include", description="監視から除外しているチャンネルを戻します。")
     @app_commands.describe(channel="監査ログの監視対象に戻すチャンネル")
     @commands.guild_only()
     @commands.has_guild_permissions(administrator=True)
@@ -1243,7 +1255,7 @@ class AuditLogging(commands.Cog):
             return
         await self._save(ctx, exclude_remove=channel.id)
 
-    @logging_group.command(name="test", description="ログ送信先へテスト用の記録を 1 件送ります。")
+    @group_command(logging_group, name="test", description="ログ送信先へテスト用の記録を 1 件送ります。")
     @commands.guild_only()
     @commands.has_guild_permissions(administrator=True)
     async def test_command(self, ctx: commands.Context) -> None:
@@ -1265,8 +1277,10 @@ class AuditLogging(commands.Cog):
             if channel is None
             else log_channel_problem(channel, ctx.guild, ctx.guild.me)
         )
-        if problem is not None:
-            await ctx.send(embed=error_embed("テスト送信を中止しました", problem))
+        if problem is not None or not isinstance(channel, discord.TextChannel):
+            await ctx.send(
+                embed=error_embed("テスト送信を中止しました", problem or "テキストチャンネルを指定してください。")
+            )
             return
         try:
             await channel.send(
