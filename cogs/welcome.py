@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import logging
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import discord
 from discord import app_commands
@@ -14,6 +14,8 @@ from cogs.ui import (
     ensure_action,
     error_embed,
     field,
+    group_command,
+    hybrid_group,
     info_embed,
     member_has_permission,
     parse_role_ids,
@@ -114,7 +116,7 @@ class WelcomeView(discord.ui.View):
     def __init__(self) -> None:
         super().__init__(timeout=None)
 
-        live = discord.ui.Button(
+        live: discord.ui.Button[discord.ui.View] = discord.ui.Button(
             label="プレビュー",
             style=discord.ButtonStyle.primary,
             emoji="👁️",
@@ -124,7 +126,7 @@ class WelcomeView(discord.ui.View):
         live.callback = self.show_preview  # type: ignore[method-assign]
         self.add_item(live)
 
-        preview = discord.ui.Button(
+        preview: discord.ui.Button[discord.ui.View] = discord.ui.Button(
             label="テスト送信",
             style=discord.ButtonStyle.secondary,
             emoji="📨",
@@ -134,7 +136,7 @@ class WelcomeView(discord.ui.View):
         preview.callback = self.send_preview  # type: ignore[method-assign]
         self.add_item(preview)
 
-        toggle = discord.ui.Button(
+        toggle: discord.ui.Button[discord.ui.View] = discord.ui.Button(
             label="ON / OFF",
             style=discord.ButtonStyle.secondary,
             emoji="🔁",
@@ -272,7 +274,7 @@ class Welcome(commands.Cog):
     async def cog_load(self) -> None:
         self.bot.add_view(WelcomeView())
 
-    @commands.hybrid_group(
+    @hybrid_group(
         name="welcome",
         description="入室・退室メッセージと自動ロールを設定します。",
         invoke_without_command=True,
@@ -288,7 +290,7 @@ class Welcome(commands.Cog):
             mention_author=False,
         )
 
-    @welcome.command(name="setup", description="ウェルカムの通知先・メッセージ・自動ロールを設定します。")
+    @group_command(welcome, name="setup", description="ウェルカムの通知先・メッセージ・自動ロールを設定します。")
     @app_commands.describe(
         channel="入退室メッセージを送るチャンネル",
         join_message="入室メッセージ（{user} {mention} {server} {count} が使えます）",
@@ -327,7 +329,7 @@ class Welcome(commands.Cog):
                     mention_author=False,
                 )
                 return
-        fields: dict[str, object] = {"channel_id": channel.id, "enabled": enabled}
+        fields: dict[str, Any] = {"channel_id": channel.id, "enabled": enabled}
         if embed_title:
             fields["embed_title"] = embed_title
         if embed_color:
@@ -416,7 +418,7 @@ class Welcome(commands.Cog):
             mention_author=False,
         )
 
-    @welcome.command(name="status", description="現在のウェルカム設定を表示します。")
+    @group_command(welcome, name="status", description="現在のウェルカム設定を表示します。")
     @commands.guild_only()
     @commands.has_guild_permissions(manage_guild=True)
     async def status(self, ctx: commands.Context) -> None:

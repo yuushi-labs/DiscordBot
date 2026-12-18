@@ -8,7 +8,7 @@ import logging
 import re
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import discord
 from discord import app_commands
@@ -16,11 +16,15 @@ from discord.ext import commands
 
 from cogs.ui import (
     _clip,
+    bot_client,
+    bot_db,
     channel_usable_problem,
     dangerous_role_permissions,
     error_embed,
     fetch_private_log_channel,
     field,
+    group_command,
+    hybrid_group,
     info_embed,
     parse_message_id,
     parse_role_ids,
@@ -143,7 +147,7 @@ def _publicly_viewable(channel: discord.TextChannel) -> bool:
     確認する。拒否された人がいるチャンネルのパネル名を公開返信に出すと、その人に
     見えてはいけない情報が渡るため。
     """
-    sources = [channel]
+    sources: list[discord.TextChannel | discord.CategoryChannel] = [channel]
     if channel.category is not None:
         sources.append(channel.category)
     for source in sources:
@@ -156,7 +160,7 @@ def _publicly_viewable(channel: discord.TextChannel) -> bool:
 
 async def _fetch_category(guild: discord.Guild, category_id: int) -> discord.CategoryChannel | None:
     """カテゴリをキャッシュから、無ければ REST で取得する（他の種別は `None`）。"""
-    channel = guild.get_channel(int(category_id))
+    channel: discord.abc.GuildChannel | discord.Thread | None = guild.get_channel(int(category_id))
     if channel is None:
         try:
             channel = await guild.fetch_channel(int(category_id))
@@ -177,7 +181,7 @@ async def _text_channel(guild: discord.Guild, channel_id: int | None) -> discord
     """
     if channel_id is None:
         return None
-    channel = guild.get_channel(int(channel_id))
+    channel: discord.abc.GuildChannel | discord.Thread | None = guild.get_channel(int(channel_id))
     if channel is None:
         try:
             channel = await guild.fetch_channel(int(channel_id))
@@ -233,8 +237,9 @@ async def _respond_panel(
             return
         except discord.HTTPException:
             logger.warning("チケットパネルのメニューを更新できませんでした", exc_info=True)
+        extra: dict[str, Any] = {"view": view} if view is not None else {}
         await interaction.followup.send(
-            embed=embed, view=view, ephemeral=True, allowed_mentions=discord.AllowedMentions.none()
+            embed=embed, ephemeral=True, allowed_mentions=discord.AllowedMentions.none(), **extra
         )
         return
     await interaction.response.edit_message(embed=embed, view=view)
@@ -244,6 +249,9 @@ async def _reply_command(ctx: commands.Context, embed: discord.Embed, *, view: d
     """コマンドの結果を返す（スラッシュは defer 済みの実行者だけの応答、`.!` は通常返信）。"""
     if ctx.interaction is not None:
         await ctx.interaction.edit_original_response(embed=embed, view=view)
+        return
+    if view is None:
+        await ctx.reply(embed=embed, mention_author=False)
         return
     await ctx.reply(embed=embed, view=view, mention_author=False)
 
@@ -257,13 +265,13 @@ class TicketPanelTextModal(discord.ui.Modal):
         # 開いた時点の値。変わっていない項目は送らない（他の人の同時編集を上書きしない）。
         self.original_title = title_text or ""
         self.original_description = description_text or ""
-        self.title_input = discord.ui.TextInput(
+        self.title_input: discord.ui.TextInput[discord.ui.View] = discord.ui.TextInput(
             label="タイトル（空にすると既定のタイトル）",
             default=self.original_title,
             max_length=ticket_service.MAX_TITLE,
             required=False,
         )
-        self.description_input = discord.ui.TextInput(
+        self.description_input: discord.ui.TextInput[discord.ui.View] = discord.ui.TextInput(
             label="説明文（空にすると既定の案内文）",
             default=self.original_description,
             style=discord.TextStyle.paragraph,
@@ -328,7 +336,7 @@ class TicketPanelView(discord.ui.View):
 
     def __init__(self) -> None:
         super().__init__(timeout=None)
-        create = discord.ui.Button(
+        create: discord.ui.Button[discord.ui.View] = discord.ui.Button(
             label="チケットを作成",
             style=discord.ButtonStyle.primary,
             emoji="🎫",
@@ -343,26 +351,29 @@ class TicketPanelView(discord.ui.View):
                 embed=error_embed("作成できません", "この操作はサーバー内でのみ行えます。"), ephemeral=True
             )
             return
-        panel = await ticket_service.get_panel(interaction.client.db, interaction.message.id)  # type: ignore[attr-defined]
+        if interaction.message is None:
+            await interaction.response.send_message(
+                embed=error_embed("作成できません", "パネルのメッセージを特定できませんでした。"), ephemeral=True
+            )
+            return
+        panel = await ticket_service.get_panel(bot_db(interaction), interaction.message.id)
         if panel is None:
             await interaction.response.send_message(
                 embed=error_embed("パネルが見つかりません", "`/ticket panel` で作り直してください。"), ephemeral=True
             )
             return
-        existing = await ticket_service.get_open_by_user(
-            interaction.client.db, interaction.guild.id, interaction.user.id
-        )  # type: ignore[attr-defined]
+        existing = await ticket_service.get_open_by_user(bot_db(interaction), interaction.guild.id, interaction.user.id)
         if existing is None:
             latest = await ticket_service.get_latest_by_user(
-                interaction.client.db,
+                bot_db(interaction),
                 interaction.guild.id,
-                interaction.user.id,  # type: ignore[attr-defined]
+                interaction.user.id,
             )
             if latest is not None and latest.status == "closed":
                 # 会話ログの保存に失敗してチャンネルを残している間は、二重作成を許さない。
                 # 削除済み（NotFound）のときだけ枠を解放し、確認できない場合も安全側で止める。
                 try:
-                    await interaction.client.fetch_channel(latest.channel_id)  # type: ignore[attr-defined]
+                    await bot_client(interaction).fetch_channel(latest.channel_id)
                 except discord.NotFound:
                     pass
                 except (discord.Forbidden, discord.HTTPException):
@@ -385,13 +396,13 @@ class TicketPanelView(discord.ui.View):
             if not alive:
                 # キャッシュにないだけの可能性があるため、取得して NotFound のときだけ閉じる。
                 try:
-                    await interaction.client.fetch_channel(existing.channel_id)  # type: ignore[attr-defined]
+                    await bot_client(interaction).fetch_channel(existing.channel_id)
                     alive = True
                 except discord.NotFound:
                     alive = False
                     await ticket_service.close_missing_channel(
-                        interaction.client.db,
-                        existing.channel_id,  # type: ignore[attr-defined]
+                        bot_db(interaction),
+                        existing.channel_id,
                     )
                 except (discord.Forbidden, discord.HTTPException):
                     alive = True
@@ -411,7 +422,7 @@ class TicketPanelView(discord.ui.View):
 
         await interaction.response.defer(ephemeral=True, thinking=True)
         guild = interaction.guild
-        number = await ticket_service.next_number(interaction.client.db, panel.message_id)  # type: ignore[attr-defined]
+        number = await ticket_service.next_number(bot_db(interaction), panel.message_id)
         if not number:
             await interaction.followup.send(
                 embed=error_embed("作成できません", "パネルの設定が見つかりません。"), ephemeral=True
@@ -423,7 +434,7 @@ class TicketPanelView(discord.ui.View):
             )
             return
         category = guild.get_channel(panel.category_id) if panel.category_id else None
-        overwrites: dict[discord.abc.Snowflake, discord.PermissionOverwrite] = {
+        overwrites: dict[discord.Role | discord.Member | discord.Object, discord.PermissionOverwrite] = {
             guild.default_role: discord.PermissionOverwrite(view_channel=False),
             interaction.user: discord.PermissionOverwrite(
                 view_channel=True,
@@ -471,7 +482,7 @@ class TicketPanelView(discord.ui.View):
 
         try:
             ticket = await ticket_service.open_ticket(
-                interaction.client.db,  # type: ignore[attr-defined]
+                bot_db(interaction),
                 guild_id=guild.id,
                 channel_id=channel.id,
                 user_id=interaction.user.id,
@@ -520,7 +531,7 @@ class TicketPanelView(discord.ui.View):
         if interaction.guild is None:
             return
         try:
-            settings = await guild_settings.get_settings(interaction.client.db, interaction.guild.id)  # type: ignore[attr-defined]
+            settings = await guild_settings.get_settings(bot_db(interaction), interaction.guild.id)
         except Exception:
             logger.exception("ログチャンネル設定の取得に失敗しました")
             return
@@ -549,7 +560,7 @@ class TicketControlView(discord.ui.View):
 
     def __init__(self) -> None:
         super().__init__(timeout=None)
-        claim = discord.ui.Button(
+        claim: discord.ui.Button[discord.ui.View] = discord.ui.Button(
             label="担当する",
             style=discord.ButtonStyle.success,
             emoji="🙋",
@@ -558,7 +569,7 @@ class TicketControlView(discord.ui.View):
         claim.callback = self.claim_ticket  # type: ignore[method-assign]
         self.add_item(claim)
 
-        close = discord.ui.Button(
+        close: discord.ui.Button[discord.ui.View] = discord.ui.Button(
             label="チケットを閉じる",
             style=discord.ButtonStyle.danger,
             emoji="🔒",
@@ -569,13 +580,15 @@ class TicketControlView(discord.ui.View):
 
     async def claim_ticket(self, interaction: discord.Interaction) -> None:
         """スタッフが「担当する」を押したとき、Embed の担当者欄を即時更新する。"""
-        if interaction.guild is None or interaction.channel is None:
+        if interaction.guild is None or not isinstance(
+            interaction.channel, (discord.abc.GuildChannel, discord.Thread, discord.PartialMessageable)
+        ):
             await interaction.response.send_message(embed=error_embed("操作できません"), ephemeral=True)
             return
         if not isinstance(interaction.user, discord.Member):
             await interaction.response.send_message(embed=error_embed("操作できません"), ephemeral=True)
             return
-        ticket = await ticket_service.get_by_channel(interaction.client.db, interaction.channel.id)  # type: ignore[attr-defined]
+        ticket = await ticket_service.get_by_channel(bot_db(interaction), interaction.channel.id)
         if ticket is None or ticket.status != "open":
             await interaction.response.send_message(
                 embed=error_embed("担当できません", "このチャンネルは対応中のチケットではありません。"), ephemeral=True
@@ -589,7 +602,7 @@ class TicketControlView(discord.ui.View):
             return
         if not await _is_staff(interaction, ticket):
             return
-        result, updated = await ticket_service.claim(interaction.client.db, interaction.channel.id, interaction.user.id)  # type: ignore[attr-defined]
+        result, updated = await ticket_service.claim(bot_db(interaction), interaction.channel.id, interaction.user.id)
         if result == "already":
             who = (
                 f"<@{updated.claimed_by}> が担当しています。"
@@ -617,17 +630,17 @@ class TicketControlView(discord.ui.View):
             )
             return
         if interaction.message is not None:
+            ch_name = getattr(interaction.channel, "name", str(interaction.channel.id))
+            ch_mention = getattr(interaction.channel, "mention", f"<#{interaction.channel.id}>")
             try:
-                number = _number_from_name(interaction.channel.name)
-                await interaction.message.edit(
-                    embed=ticket_status_embed(updated, number=number, channel_name=interaction.channel.name)
-                )
+                number = _number_from_name(ch_name)
+                await interaction.message.edit(embed=ticket_status_embed(updated, number=number, channel_name=ch_name))
             except discord.HTTPException:
                 logger.warning("チケット案内メッセージの更新に失敗しました: %s", interaction.channel.id)
             await interaction.response.send_message(
                 embed=success_embed(
                     "担当者になりました",
-                    f"{interaction.channel.mention} の担当者として表示されます。\n"
+                    f"{ch_mention} の担当者として表示されます。\n"
                     "このチケットの対応が終わったら「チケットを閉じる」を押してください。",
                 ),
                 ephemeral=True,
@@ -639,10 +652,12 @@ class TicketControlView(discord.ui.View):
         await _log_claim(interaction, updated, interaction.channel)
 
     async def request_close(self, interaction: discord.Interaction) -> None:
-        if interaction.guild is None or interaction.channel is None:
+        if interaction.guild is None or not isinstance(
+            interaction.channel, (discord.abc.GuildChannel, discord.Thread, discord.PartialMessageable)
+        ):
             await interaction.response.send_message(embed=error_embed("操作できません"), ephemeral=True)
             return
-        ticket = await ticket_service.get_by_channel(interaction.client.db, interaction.channel.id)  # type: ignore[attr-defined]
+        ticket = await ticket_service.get_by_channel(bot_db(interaction), interaction.channel.id)
         if ticket is None or ticket.status != "open":
             await interaction.response.send_message(
                 embed=error_embed("チケットが見つかりません", "このチャンネルはチケットではありません。"),
@@ -651,10 +666,11 @@ class TicketControlView(discord.ui.View):
             return
         if not await _can_close(interaction, ticket):
             return
+        ch_name = getattr(interaction.channel, "name", str(interaction.channel.id))
         await interaction.response.send_message(
             embed=info_embed(
                 "チケットを閉じますか？",
-                f"このチャンネル（`{interaction.channel.name}`）は削除されます。元に戻せません。\n"
+                f"このチャンネル（`{ch_name}`）は削除されます。元に戻せません。\n"
                 "会話ログ（Transcript）はログチャンネルへ保存するので、あとから確認できます。",
             ),
             view=TicketCloseView(),
@@ -667,7 +683,7 @@ class TicketUnclaimView(discord.ui.View):
 
     def __init__(self) -> None:
         super().__init__(timeout=None)
-        unclaim = discord.ui.Button(
+        unclaim: discord.ui.Button[discord.ui.View] = discord.ui.Button(
             label="担当を外す",
             style=discord.ButtonStyle.secondary,
             emoji="🙋",
@@ -684,14 +700,14 @@ class TicketUnclaimView(discord.ui.View):
             await interaction.response.send_message(embed=error_embed("操作できません"), ephemeral=True)
             return
         channel = interaction.channel
-        ticket = await ticket_service.get_by_channel(interaction.client.db, channel.id)  # type: ignore[attr-defined]
+        ticket = await ticket_service.get_by_channel(bot_db(interaction), channel.id)
         if ticket is None or ticket.status != "open":
             await interaction.response.send_message(
                 embed=error_embed("担当を外せません", "このチャンネルは対応中のチケットではありません。"),
                 ephemeral=True,
             )
             return
-        staff = await _member_is_staff(interaction.user, interaction.guild, interaction.client.db)  # type: ignore[attr-defined]
+        staff = await _member_is_staff(interaction.user, interaction.guild, bot_db(interaction))
         if ticket.claimed_by != interaction.user.id and not staff:
             await interaction.response.send_message(
                 embed=error_embed(
@@ -703,8 +719,8 @@ class TicketUnclaimView(discord.ui.View):
                 ephemeral=True,
             )
             return
-        result, updated = await ticket_service.unclaim(  # type: ignore[attr-defined]
-            interaction.client.db, channel.id, interaction.user.id, force=staff
+        result, updated = await ticket_service.unclaim(
+            bot_db(interaction), channel.id, interaction.user.id, force=staff
         )
         if result == "not_claimed" or updated is None:
             await interaction.response.send_message(
@@ -716,7 +732,7 @@ class TicketUnclaimView(discord.ui.View):
                 embed=error_embed("担当を外せません", "チケットはすでに終了しています。"), ephemeral=True
             )
             return
-        await refresh_status_message(interaction.client, channel, updated)  # type: ignore[attr-defined]
+        await refresh_status_message(bot_client(interaction), channel, updated)
         who = f"<@{interaction.user.id}> さんが" if staff and ticket.claimed_by != interaction.user.id else ""
         await interaction.response.send_message(
             embed=success_embed(
@@ -733,7 +749,7 @@ class TicketCloseView(discord.ui.View):
 
     def __init__(self) -> None:
         super().__init__(timeout=None)
-        confirm = discord.ui.Button(
+        confirm: discord.ui.Button[discord.ui.View] = discord.ui.Button(
             label="閉じる",
             style=discord.ButtonStyle.danger,
             custom_id="tickets:close:confirm",
@@ -741,7 +757,7 @@ class TicketCloseView(discord.ui.View):
         confirm.callback = self.confirm_close  # type: ignore[method-assign]
         self.add_item(confirm)
 
-        cancel = discord.ui.Button(
+        cancel: discord.ui.Button[discord.ui.View] = discord.ui.Button(
             label="キャンセル",
             style=discord.ButtonStyle.secondary,
             custom_id="tickets:close:cancel",
@@ -750,11 +766,13 @@ class TicketCloseView(discord.ui.View):
         self.add_item(cancel)
 
     async def confirm_close(self, interaction: discord.Interaction) -> None:
-        if interaction.guild is None or interaction.channel is None:
+        if interaction.guild is None or not isinstance(
+            interaction.channel, (discord.abc.GuildChannel, discord.Thread, discord.PartialMessageable)
+        ):
             await interaction.response.send_message(embed=error_embed("操作できません"), ephemeral=True)
             return
         channel = interaction.channel
-        ticket = await ticket_service.get_by_channel(interaction.client.db, channel.id)  # type: ignore[attr-defined]
+        ticket = await ticket_service.get_by_channel(bot_db(interaction), channel.id)
         if ticket is None:
             await interaction.response.send_message(
                 embed=error_embed("チケットではありません", "このチャンネルはチケットとして登録されていません。"),
@@ -767,10 +785,10 @@ class TicketCloseView(discord.ui.View):
             return
 
         await interaction.response.defer(ephemeral=True)
-        closed = await ticket_service.close_ticket(interaction.client.db, channel.id, interaction.user.id)  # type: ignore[attr-defined]
+        closed = await ticket_service.close_ticket(bot_db(interaction), channel.id, interaction.user.id)
         if closed is None:
             # すでに閉じている場合は、会話ログ・削除の再試行として続行する。
-            latest = await ticket_service.get_by_channel(interaction.client.db, channel.id)  # type: ignore[attr-defined]
+            latest = await ticket_service.get_by_channel(bot_db(interaction), channel.id)
             if latest is None or latest.status != "closed":
                 await interaction.followup.send(
                     embed=error_embed("閉じられませんでした", "もう一度「チケットを閉じる」を押してください。"),
@@ -797,7 +815,8 @@ class TicketCloseView(discord.ui.View):
             )
             return
         try:
-            await channel.delete(reason=f"チケット終了（{interaction.user}）")
+            if isinstance(channel, (discord.abc.GuildChannel, discord.Thread)):
+                await channel.delete(reason=f"チケット終了（{interaction.user}）")
         except discord.HTTPException:
             logger.warning("チケットチャンネルを削除できませんでした: %s", channel.id)
             await interaction.followup.send(
@@ -847,7 +866,7 @@ async def _is_staff(interaction: discord.Interaction, ticket: ticket_service.Tic
     if interaction.guild is None or not isinstance(interaction.user, discord.Member):
         await interaction.response.send_message(embed=error_embed("操作できません"), ephemeral=True)
         return False
-    if await _member_is_staff(interaction.user, interaction.guild, interaction.client.db):  # type: ignore[attr-defined]
+    if await _member_is_staff(interaction.user, interaction.guild, bot_db(interaction)):
         return True
     await interaction.response.send_message(
         embed=error_embed(
@@ -1040,7 +1059,7 @@ async def _notify_admins(
         f"{delivery}\n"
         "`/setup` の「ログCH変更」で `@everyone` が閲覧できない非公開チャンネルを設定し直してください。",
     )
-    recipients: dict[int, discord.abc.User] = {}
+    recipients: dict[int, discord.User | discord.Member] = {}
     owner = guild.owner
     if owner is not None:
         recipients[owner.id] = owner
@@ -1067,13 +1086,13 @@ async def _fetch_user(client: discord.Client, user_id: int) -> discord.User | No
 async def _log_claim(
     interaction: discord.Interaction,
     ticket: ticket_service.Ticket,
-    channel: discord.abc.GuildChannel,
+    channel: discord.abc.GuildChannel | discord.Thread | discord.PartialMessageable | Any,
 ) -> None:
     """担当者決定をログチャンネルへ残す（未設定なら何もしない）。"""
     if interaction.guild is None:
         return
     try:
-        settings = await guild_settings.get_settings(interaction.client.db, interaction.guild.id)  # type: ignore[attr-defined]
+        settings = await guild_settings.get_settings(bot_db(interaction), interaction.guild.id)
     except Exception:
         logger.exception("ログチャンネル設定の取得に失敗しました")
         return
@@ -1088,7 +1107,7 @@ async def _log_claim(
     embed = info_embed(
         "🙋 チケット担当者決定",
         f"担当者: {interaction.user.mention}\n作成者: <@{ticket.user_id}>\n"
-        f"チャンネル: `{channel.name}` (`{channel.id}`)\nチケット ID: `{ticket.id}`",
+        f"チャンネル: `{getattr(channel, 'name', str(channel.id))}` (`{channel.id}`)\nチケット ID: `{ticket.id}`",
     )
     try:
         await fresh.send(embed=embed, allowed_mentions=discord.AllowedMentions.none())
@@ -1099,14 +1118,15 @@ async def _log_claim(
 async def _log_close(
     interaction: discord.Interaction,
     ticket: ticket_service.Ticket,
-    channel: discord.abc.GuildChannel,
+    channel: discord.abc.GuildChannel | discord.Thread | discord.PartialMessageable | Any,
 ) -> tuple[bool, str | None]:
     """終了ログと会話ログ（Markdown）を送る。送れたら `(True, 警告)`。"""
     if interaction.guild is None:
         return False, None
+    ch_name = getattr(channel, "name", str(channel.id))
     embed = info_embed(
         "🔒 チケット終了",
-        f"作成者: <@{ticket.user_id}>\nチャンネル: `{channel.name}` (`{channel.id}`)\n"
+        f"作成者: <@{ticket.user_id}>\nチャンネル: `{ch_name}` (`{channel.id}`)\n"
         f"閉じた人: {interaction.user.mention}\nチケット ID: `{ticket.id}`\n"
         + (f"担当者: <@{ticket.claimed_by}>" if ticket.claimed_by else "担当者: 未担当"),
     )
@@ -1124,14 +1144,14 @@ async def _log_close(
             )
     else:
         messages = []
-    text = ticket_service.build_transcript(ticket, messages, channel_name=channel.name, closed_by=interaction.user.id)
+    text = ticket_service.build_transcript(ticket, messages, channel_name=ch_name, closed_by=interaction.user.id)
     return await _send_transcript(
-        interaction.client.db,  # type: ignore[attr-defined]
+        bot_db(interaction),
         interaction.client,
         interaction.guild,
         ticket,
         text,
-        ticket_service.transcript_filename(ticket, channel.name),
+        ticket_service.transcript_filename(ticket, ch_name),
         embed,
     )
 
@@ -1178,9 +1198,9 @@ async def panel_autocomplete(interaction: discord.Interaction, current: str) -> 
         # 見られない（チャンネルが無い・テキストではない・閲覧権限が無い）パネルは候補に出さない。
         if await _panel_view_problem(guild, panel, interaction.user, fetch=False) is not None:
             continue
-        channel = guild.get_channel(panel.channel_id)
+        cached = guild.get_channel(panel.channel_id)
         # チャンネルが消えたパネルも整理できるよう候補には出すが、そうと分かる表示にする。
-        where = f"#{channel.name}" if isinstance(channel, discord.TextChannel) else "チャンネル削除済み"
+        where = f"#{cached.name}" if isinstance(cached, discord.TextChannel) else "チャンネル削除済み"
         title, _ = ticket_service.panel_text(panel)
         label = f"{where}: {title}"
         if current and current.lower() not in label.lower() and current not in str(panel.message_id):
@@ -1224,7 +1244,7 @@ class Tickets(commands.Cog):
         self.bot.add_view(TicketUnclaimView())
         self.bot.add_view(TicketCloseView())
 
-    @commands.hybrid_group(
+    @hybrid_group(
         name="ticket",
         description="サポートチケットのパネル設置・対応を行います。",
         invoke_without_command=True,
@@ -1240,7 +1260,9 @@ class Tickets(commands.Cog):
             mention_author=False,
         )
 
-    @ticket.command(name="panel", description="チケット作成ボタン付きのパネルを設置します（スラッシュは選択式）。")
+    @group_command(
+        ticket, name="panel", description="チケット作成ボタン付きのパネルを設置します（スラッシュは選択式）。"
+    )
     @app_commands.describe(
         channel="パネルを投稿するチャンネル（省略すると実行したチャンネル）",
         category="作成するチケットのカテゴリ（任意）",
@@ -1417,7 +1439,7 @@ class Tickets(commands.Cog):
     ) -> discord.ui.View:
         """パネルの設定メニュー（実行した人だけ・永続化しない）。作成前と編集で共用する。"""
         editing = panel is not None
-        state: dict[str, object] = {
+        state: dict[str, Any] = {
             "panel": panel,
             "title": title_text,
             "description": description_text,
@@ -1437,8 +1459,8 @@ class Tickets(commands.Cog):
                 category_id=category_id,
                 title_text=str(state["title"]),
                 description_text=str(state["description"]),
-                role_ids=list(state["role_ids"]),  # type: ignore[arg-type]
-                panel=state["panel"],  # type: ignore[arg-type]
+                role_ids=list(state["role_ids"]),
+                panel=state["panel"],
             )
 
         async def channel_problem() -> str | None:
@@ -1652,7 +1674,7 @@ class Tickets(commands.Cog):
                     view=view,
                 )
                 return
-            role_ids = list(state["role_ids"])  # type: ignore[arg-type]
+            role_ids = list(state["role_ids"])
             problems, warnings = support_role_problems(guild, role_ids, actor=member)
             if problems:
                 await _respond_panel(
@@ -1746,8 +1768,10 @@ class Tickets(commands.Cog):
         async def on_roles_selected(interaction: discord.Interaction) -> None:
             if not await ensure(interaction):
                 return
-            values = interaction.data.get("values") if interaction.data else None
-            role_ids = [int(value) for value in values or [] if str(value).isdecimal()]
+            raw_data = interaction.data
+            data: dict[str, Any] = dict(raw_data) if isinstance(raw_data, dict) else {}
+            values = data.get("values")
+            role_ids = [int(value) for value in values if value.isdecimal()] if isinstance(values, list) else []
             if not role_ids:
                 await interaction.response.send_message(
                     embed=error_embed("ロールを選んでください", "サポートロールを 1 つ以上選んでください。"),
@@ -1773,7 +1797,7 @@ class Tickets(commands.Cog):
                 field(embed, "⚠️ 注意", _clip("\n".join(warnings), 1000), inline=False)
             await interaction.response.edit_message(embed=embed, view=view)
 
-        select = discord.ui.RoleSelect(
+        select: discord.ui.RoleSelect[discord.ui.View] = discord.ui.RoleSelect(
             placeholder="サポートロールを選ぶ（複数可・選んだロールに置き換えます）",
             min_values=1,
             max_values=ticket_service.MAX_SUPPORT_ROLES,
@@ -1783,7 +1807,7 @@ class Tickets(commands.Cog):
         view = discord.ui.View(timeout=EPHEMERAL_UI_TIMEOUT)
         view.add_item(select)
 
-        text_button = discord.ui.Button(
+        text_button: discord.ui.Button[discord.ui.View] = discord.ui.Button(
             label="タイトル・説明を編集", style=discord.ButtonStyle.primary, emoji="📝", row=1
         )
 
@@ -1802,7 +1826,7 @@ class Tickets(commands.Cog):
         view.add_item(text_button)
 
         if editing:
-            clear = discord.ui.Button(
+            clear: discord.ui.Button[discord.ui.View] = discord.ui.Button(
                 label="サポートロールを外す", style=discord.ButtonStyle.secondary, emoji="🧹", row=1
             )
 
@@ -1814,11 +1838,15 @@ class Tickets(commands.Cog):
             clear.callback = on_clear  # type: ignore[method-assign]
             view.add_item(clear)
         else:
-            install = discord.ui.Button(label="設置する", style=discord.ButtonStyle.success, emoji="🎫", row=1)
+            install: discord.ui.Button[discord.ui.View] = discord.ui.Button(
+                label="設置する", style=discord.ButtonStyle.success, emoji="🎫", row=1
+            )
             install.callback = publish  # type: ignore[method-assign]
             view.add_item(install)
 
-        close = discord.ui.Button(label="閉じる", style=discord.ButtonStyle.secondary, row=2)
+        close: discord.ui.Button[discord.ui.View] = discord.ui.Button(
+            label="閉じる", style=discord.ButtonStyle.secondary, row=2
+        )
 
         async def on_close(interaction: discord.Interaction) -> None:
             if not await ensure(interaction):
@@ -1847,7 +1875,7 @@ class Tickets(commands.Cog):
             return False
         return True
 
-    @ticket.command(name="edit", description="チケットパネルのタイトル・説明文・サポートロールを編集します。")
+    @group_command(ticket, name="edit", description="チケットパネルのタイトル・説明文・サポートロールを編集します。")
     @app_commands.describe(
         message_id="編集するパネルのメッセージID（省略するとこのチャンネルのパネル。候補から選べます）",
     )
@@ -1928,7 +1956,7 @@ class Tickets(commands.Cog):
         )
         await _reply_command(ctx, embed, view=view)
 
-    @ticket.command(name="list", description="このサーバーのチケットパネル一覧を表示します。")
+    @group_command(ticket, name="list", description="このサーバーのチケットパネル一覧を表示します。")
     @commands.has_guild_permissions(manage_channels=True)
     async def list_panels(self, ctx: commands.Context) -> None:
         guild = ctx.guild
@@ -1985,7 +2013,7 @@ class Tickets(commands.Cog):
         # 非公開チャンネルのパネル名・ID をチャンネル全体に流さない（スラッシュは実行者だけに返す）。
         await _reply_command(ctx, embed)
 
-    @ticket.command(name="add", description="このチケットにメンバーを追加します。")
+    @group_command(ticket, name="add", description="このチケットにメンバーを追加します。")
     @app_commands.describe(member="追加するメンバー")
     @commands.has_guild_permissions(manage_channels=True)
     @commands.bot_has_guild_permissions(manage_channels=True)
@@ -2023,7 +2051,7 @@ class Tickets(commands.Cog):
             mention_author=False,
         )
 
-    @ticket.command(name="unclaim", description="このチケットの担当を外します。")
+    @group_command(ticket, name="unclaim", description="このチケットの担当を外します。")
     async def unclaim(self, ctx: commands.Context) -> None:
         if not isinstance(ctx.channel, discord.TextChannel) or not isinstance(ctx.author, discord.Member):
             return
@@ -2068,7 +2096,7 @@ class Tickets(commands.Cog):
             mention_author=False,
         )
 
-    @ticket.command(name="remove", description="このチケットからメンバーを外します。")
+    @group_command(ticket, name="remove", description="このチケットからメンバーを外します。")
     @app_commands.describe(member="このチケットから外すメンバー")
     @commands.has_guild_permissions(manage_channels=True)
     @commands.bot_has_guild_permissions(manage_channels=True)
@@ -2121,10 +2149,12 @@ class Tickets(commands.Cog):
             mention_author=False,
         )
 
-    @ticket.command(name="close", description="このチャンネルのチケットを閉じます（確認あり）。")
+    @group_command(ticket, name="close", description="このチャンネルのチケットを閉じます（確認あり）。")
     @commands.guild_only()
     async def close(self, ctx: commands.Context) -> None:
-        if ctx.channel is None:
+        if ctx.guild is None or not isinstance(
+            ctx.channel, (discord.abc.GuildChannel, discord.Thread, discord.PartialMessageable)
+        ):
             return
         ticket = await ticket_service.get_by_channel(self.bot.db, ctx.channel.id)
         if ticket is None:
@@ -2142,16 +2172,17 @@ class Tickets(commands.Cog):
                 mention_author=False,
             )
             return
+        ch_name = getattr(ctx.channel, "name", str(ctx.channel.id))
         await ctx.reply(
             embed=info_embed(
                 "チケットを閉じますか？",
-                f"このチャンネル（`{ctx.channel.name}`）は削除されます。元に戻せません。",
+                f"このチャンネル（`{ch_name}`）は削除されます。元に戻せません。",
             ),
             view=TicketCloseView(),
             mention_author=False,
         )
 
-    @ticket.command(name="status", description="このサーバーのチケット状況を表示します。")
+    @group_command(ticket, name="status", description="このサーバーのチケット状況を表示します。")
     @commands.has_guild_permissions(manage_channels=True)
     async def status(self, ctx: commands.Context) -> None:
         guild = ctx.guild

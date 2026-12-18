@@ -9,7 +9,7 @@ import os
 import sys
 from collections.abc import Mapping, Sequence
 from contextlib import suppress
-from typing import Any, cast
+from typing import TYPE_CHECKING, Any, cast
 
 import discord
 import uvicorn
@@ -29,6 +29,14 @@ from services import bot_bridge, command_stats
 from services import update as update_service
 from services.database import Database
 from web.config import WebSettings
+
+if TYPE_CHECKING:
+    from cogs.announce import Announce
+    from cogs.giveaway import Giveaway
+    from cogs.levels import Levels
+    from cogs.starboard import Starboard
+    from cogs.sticky import Sticky
+    from cogs.verify import Verify
 
 logger = logging.getLogger(__name__)
 
@@ -189,11 +197,12 @@ async def web_action(bot: DiscordBot, name: str, payload: dict[str, Any]) -> dic
     """
     guild_id = int(payload.get("guild_id") or 0)
     if name == "levels.set_enabled":
-        cog = _get_cog(bot, "Levels")
-        if cog is None:
+        loaded = bot.get_cog("Levels")
+        if loaded is None:
             raise RuntimeError("レベル機能の Cog が読み込まれていません。")
+        levels = cast("Levels", loaded)
         # コマンドと同じロック・キャッシュ・OFF 時のバッファ破棄を通す（未確定 XP を捨てる）。
-        before, after = await cog.apply_enabled_change(
+        before, after = await levels.apply_enabled_change(
             guild_id,
             enabled=None if payload.get("enabled") is None else bool(payload.get("enabled")),
             actor_id=payload.get("actor_id"),
@@ -235,27 +244,27 @@ async def web_action(bot: DiscordBot, name: str, payload: dict[str, Any]) -> dic
             return {"checked": True, "problem": None}
 
         if name == "starboard.check_source":
-            cog = _get_cog(bot, "Starboard")
-            if cog is None:
+            starboard = cast("Starboard", bot.get_cog("Starboard"))
+            if starboard is None:
                 return {"checked": False, "problem": "スターボードの Cog が読み込まれていません。"}
-            return {"checked": True, "problem": cog._target_problem(channel, guild)}
-        cog = _get_cog(bot, "Sticky")
-        if cog is None:
+            return {"checked": True, "problem": starboard._target_problem(channel, guild)}
+        sticky = cast("Sticky", bot.get_cog("Sticky"))
+        if sticky is None:
             return {"checked": False, "problem": "固定メッセージの Cog が読み込まれていません。"}
-        return {"checked": True, "problem": cog.web_channel_problem(guild_id, channel_id)}
+        return {"checked": True, "problem": sticky.web_channel_problem(guild_id, channel_id)}
 
     if name == "sticky.sync":
-        cog = _get_cog(bot, "Sticky")
-        if cog is None:
+        sticky = cast("Sticky", bot.get_cog("Sticky"))
+        if sticky is None:
             return {"ok": False, "reason": "固定メッセージの Cog が読み込まれていません。"}
-        sync_channel_id = payload.get("channel_id")
-        return await cog.web_sync(guild_id, channel_id=int(sync_channel_id) if sync_channel_id else None)
+        raw_channel_id = payload.get("channel_id")
+        return await sticky.web_sync(guild_id, channel_id=int(raw_channel_id) if raw_channel_id else None)
 
     if name == "sticky.delete":
-        cog = _get_cog(bot, "Sticky")
-        if cog is None:
+        sticky = cast("Sticky", bot.get_cog("Sticky"))
+        if sticky is None:
             return {"ok": False, "reason": "固定メッセージの Cog が読み込まれていません。"}
-        return await cog.web_delete(
+        return await sticky.web_delete(
             guild_id,
             int(payload.get("channel_id") or 0),
             actor_id=payload.get("actor_id"),
@@ -264,25 +273,25 @@ async def web_action(bot: DiscordBot, name: str, payload: dict[str, Any]) -> dic
         )
 
     if name in {"verify.publish", "verify.delete"}:
-        cog = _get_cog(bot, "Verify")
-        if cog is None:
+        verify = cast("Verify", bot.get_cog("Verify"))
+        if verify is None:
             raise RuntimeError("認証パネルの Cog が読み込まれていません。")
         if name == "verify.publish":
-            return await cog.web_publish(
+            return await verify.web_publish(
                 guild_id,
                 actor_id=payload.get("actor_id"),
                 actor_name=payload.get("actor_name"),
             )
-        return await cog.web_delete(guild_id, actor_id=payload.get("actor_id"))
+        return await verify.web_delete(guild_id, actor_id=payload.get("actor_id"))
 
     if name in {"giveaway.create", "giveaway.edit", "giveaway.end", "giveaway.reroll"}:
-        cog = _get_cog(bot, "Giveaway")
-        if cog is None:
+        giveaway = cast("Giveaway", bot.get_cog("Giveaway"))
+        if giveaway is None:
             raise RuntimeError("抽選の Cog が読み込まれていません。")
         actor_id = payload.get("actor_id")
         actor_name = payload.get("actor_name")
         if name == "giveaway.create":
-            return await cog.web_create(
+            return await giveaway.web_create(
                 guild_id,
                 channel_id=int(payload.get("channel_id") or 0),
                 prize=str(payload.get("prize") or ""),
@@ -296,7 +305,7 @@ async def web_action(bot: DiscordBot, name: str, payload: dict[str, Any]) -> dic
         if not message_id:
             return {"ok": False, "reason": "抽選のメッセージ ID が正しくありません。"}
         if name == "giveaway.edit":
-            return await cog.web_edit(
+            return await giveaway.web_edit(
                 guild_id,
                 message_id,
                 prize=payload.get("prize") or None,
@@ -308,14 +317,14 @@ async def web_action(bot: DiscordBot, name: str, payload: dict[str, Any]) -> dic
                 actor_name=actor_name,
             )
         if name == "giveaway.end":
-            return await cog.web_end(guild_id, message_id, actor_id=actor_id, actor_name=actor_name)
-        return await cog.web_reroll(guild_id, message_id, actor_id=actor_id, actor_name=actor_name)
+            return await giveaway.web_end(guild_id, message_id, actor_id=actor_id, actor_name=actor_name)
+        return await giveaway.web_reroll(guild_id, message_id, actor_id=actor_id, actor_name=actor_name)
 
     if name == "announce.test":
-        cog = _get_cog(bot, "Announce")
-        if cog is None:
+        announce = cast("Announce", bot.get_cog("Announce"))
+        if announce is None:
             raise RuntimeError("定期アナウンスの Cog が読み込まれていません。")
-        return await cog.send_now(
+        return await announce.send_now(
             guild_id,
             int(payload.get("announcement_id") or 0),
             actor_id=payload.get("actor_id"),
@@ -393,8 +402,7 @@ class DiscordBot(commands.Bot):
         self.restart_requested: bool = False
 
     async def setup_hook(self) -> None:
-        # discord.py の型では `on_error` はメソッドなので、フック差し替えは Any 経由で行う。
-        cast(Any, self.tree).on_error = self.on_tree_error
+        self.tree.on_error = self.on_tree_error  # type: ignore[method-assign]
         await self.db.connect()
         self.db_ready.set()
         for extension in INITIAL_COGS:
@@ -609,8 +617,10 @@ async def main() -> None:
     # 新しいバージョンで増えた設定項目を、起動前に `.env` へ補っておく（既存の値は変えない）。
     sync_env_at_startup()
     settings = load_settings()
-    # `setup_logging` の型は int だが、`logging.setLevel` は "INFO" のような名前も受け付ける。
-    discord.utils.setup_logging(level=cast(int, settings.log_level))
+    level = logging.getLevelName(settings.log_level.upper())
+    if not isinstance(level, int):
+        raise ValueError(f"LOG_LEVEL が不正です: {settings.log_level}")
+    discord.utils.setup_logging(level=level)
     bot = DiscordBot(settings=settings, db=Database(settings.db_path))
     async with bot:
         await run_bot_and_web(bot, settings)

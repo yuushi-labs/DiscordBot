@@ -296,6 +296,7 @@ class FakeRole:
         return self.position < other.position
 
     def __gt__(self, other: FakeRole) -> bool:
+        """本物の `discord.Role` と混ざっても並べ替えられるようにする（`Member.roles` が sort する）。"""
         return self.position > other.position
 
 

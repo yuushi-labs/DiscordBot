@@ -25,6 +25,8 @@ from cogs.ui import (
     channel_usable_problem,
     error_embed,
     field,
+    group_command,
+    hybrid_group,
     info_embed,
     personal_reply,
     success_embed,
@@ -100,20 +102,22 @@ class AnnounceRemoveConfirmView(discord.ui.View):
         super().__init__(timeout=None)
         self.cog = cog
 
-    async def _target(self, interaction: discord.Interaction) -> tuple[ViewState | None, int]:
-        if interaction.message is None:
-            return None, 0
-        state = await view_state.get(interaction.client.db, interaction.message.id)  # type: ignore[attr-defined]
+    async def _target(self, interaction: discord.Interaction[DiscordBot]) -> tuple[ViewState | None, int, int]:
+        """確認対象の状態・アナウンス ID・確認メッセージ ID を返す。"""
+        message = interaction.message
+        if message is None:
+            return None, 0, 0
+        state = await view_state.get(interaction.client.db, message.id)
         if state is None:
-            return None, 0
+            return None, 0, message.id
         try:
-            return state, int(state.payload.get("announcement_id") or 0)
+            return state, int(state.payload.get("announcement_id") or 0), message.id
         except (TypeError, ValueError):
-            return state, 0
+            return state, 0, message.id
 
     @discord.ui.button(label="削除する", style=discord.ButtonStyle.danger, custom_id="announce:remove:confirm")
-    async def confirm(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
-        state, target_id = await self._target(interaction)
+    async def confirm(self, interaction: discord.Interaction[DiscordBot], button: discord.ui.Button) -> None:
+        state, target_id, message_id = await self._target(interaction)
         if state is None or not target_id:
             await interaction.response.send_message(
                 embed=error_embed("削除できません", "この確認は期限切れか、すでに処理済みです。"), ephemeral=True
@@ -132,16 +136,16 @@ class AnnounceRemoveConfirmView(discord.ui.View):
                 embed=error_embed("削除できません", "削除には「サーバー管理」権限が必要です。"), ephemeral=True
             )
             return
-        claimed = await view_state.claim(interaction.client.db, interaction.message.id, REMOVE_KIND)  # type: ignore[attr-defined]
+        claimed = await view_state.claim(interaction.client.db, message_id, REMOVE_KIND)
         if claimed is None:
             await interaction.response.send_message(
                 embed=warning_embed("すでに処理中です", "この確認はほかの操作で処理されました。"), ephemeral=True
             )
             return
         try:
-            removed = await announce_service.delete(interaction.client.db, interaction.guild.id, target_id)  # type: ignore[attr-defined]
+            removed = await announce_service.delete(interaction.client.db, interaction.guild.id, target_id)
         except Exception:
-            await view_state.release_claim(interaction.client.db, interaction.message.id)  # type: ignore[attr-defined]
+            await view_state.release_claim(interaction.client.db, message_id)
             logger.exception("定期アナウンスを削除できませんでした guild=%s id=%s", interaction.guild.id, target_id)
             await interaction.response.send_message(
                 embed=error_embed("削除できません", "時間をおいて、もう一度やり直してください。"), ephemeral=True
@@ -165,7 +169,7 @@ class AnnounceRemoveConfirmView(discord.ui.View):
             await interaction.response.edit_message(embed=embed, view=None)
 
     @discord.ui.button(label="やめる", style=discord.ButtonStyle.secondary, custom_id="announce:remove:cancel")
-    async def cancel(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+    async def cancel(self, interaction: discord.Interaction[DiscordBot], button: discord.ui.Button) -> None:
         if interaction.guild is None or interaction.message is None:
             await interaction.response.send_message(
                 embed=error_embed("操作できません", "この操作はサーバー内でのみ行えます。"), ephemeral=True
@@ -182,7 +186,7 @@ class AnnounceRemoveConfirmView(discord.ui.View):
             return
         # 実行（削除）とキャンセルを排他する。すでに削除が始まっていたら取り消さない。
         claimed = await view_state.claim(
-            interaction.client.db,  # type: ignore[attr-defined]
+            interaction.client.db,
             interaction.message.id,
             REMOVE_KIND,
             status=view_state.STATUS_CANCELED,
@@ -192,7 +196,7 @@ class AnnounceRemoveConfirmView(discord.ui.View):
                 embed=warning_embed("すでに処理されています", "この確認はほかの操作で処理されました。"), ephemeral=True
             )
             return
-        await view_state.delete(interaction.client.db, interaction.message.id)  # type: ignore[attr-defined]
+        await view_state.delete(interaction.client.db, interaction.message.id)
         await interaction.response.edit_message(
             embed=warning_embed("削除しませんでした", "設定はそのまま残っています。"), view=None
         )
@@ -491,7 +495,7 @@ class Announce(commands.Cog):
         return lines
 
     # ---------------------------------------------------------------- コマンド
-    @commands.hybrid_group(
+    @hybrid_group(
         name="announce",
         description="毎日・毎週の決まった時刻に自動投稿する定期アナウンスを管理します。",
         invoke_without_command=True,
@@ -512,7 +516,7 @@ class Announce(commands.Cog):
             mention_author=False,
         )
 
-    @announce.command(name="list", description="このサーバーの定期アナウンス一覧を表示します。")
+    @group_command(announce, name="list", description="このサーバーの定期アナウンス一覧を表示します。")
     @commands.has_guild_permissions(manage_guild=True)
     async def list_announcements(self, ctx: commands.Context) -> None:
         assert ctx.guild is not None
@@ -537,7 +541,7 @@ class Announce(commands.Cog):
             )
         await personal_reply(ctx, embed=embed, mention_author=False)
 
-    @announce.command(name="add", description="定期アナウンスを作成します（作成しただけでは OFF）。")
+    @group_command(announce, name="add", description="定期アナウンスを作成します（作成しただけでは OFF）。")
     @app_commands.describe(
         name="アナウンスの名前（一覧で使う 40 文字以内）",
         channel="投稿先のテキストチャンネル",
@@ -591,7 +595,7 @@ class Announce(commands.Cog):
         )
         await ctx.reply(embed=embed, mention_author=False)
 
-    @announce.command(name="edit", description="定期アナウンスの投稿先・時刻・本文などを変更します。")
+    @group_command(announce, name="edit", description="定期アナウンスの投稿先・時刻・本文などを変更します。")
     @app_commands.describe(
         announcement_id="変更するアナウンスの番号（/announce list の #番号）",
         channel="新しい投稿先（変更しないなら省略）",
@@ -666,7 +670,7 @@ class Announce(commands.Cog):
             mention_author=False,
         )
 
-    @announce.command(name="toggle", description="定期アナウンスの投稿を ON / OFF します。")
+    @group_command(announce, name="toggle", description="定期アナウンスの投稿を ON / OFF します。")
     @app_commands.describe(
         announcement_id="対象のアナウンスの番号（/announce list の #番号）",
         state="on / off（省略すると今の逆）",
@@ -764,7 +768,7 @@ class Announce(commands.Cog):
             mention_author=False,
         )
 
-    @announce.command(name="test", description="定期アナウンスをいますぐ 1 回投稿して確認します。")
+    @group_command(announce, name="test", description="定期アナウンスをいますぐ 1 回投稿して確認します。")
     @app_commands.describe(announcement_id="試すアナウンスの番号（/announce list の #番号）")
     @commands.has_guild_permissions(manage_guild=True)
     async def test(self, ctx: commands.Context, announcement_id: int) -> None:
@@ -801,7 +805,7 @@ class Announce(commands.Cog):
             mention_author=False,
         )
 
-    @announce.command(name="remove", description="定期アナウンスを削除します（確認ボタン付き）。")
+    @group_command(announce, name="remove", description="定期アナウンスを削除します（確認ボタン付き）。")
     @app_commands.describe(announcement_id="削除するアナウンスの番号（/announce list の #番号）")
     @commands.has_guild_permissions(manage_guild=True)
     async def remove(self, ctx: commands.Context, announcement_id: int) -> None:

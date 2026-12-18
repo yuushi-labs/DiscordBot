@@ -34,7 +34,10 @@ from cogs.ui import (
     ephemeral_public_enabled,
     error_embed,
     field,
+    group_command,
     guild_validation_snapshot,
+    hybrid_command,
+    hybrid_group,
     info_embed,
     parse_toggle_state,
     personal_reply,
@@ -146,7 +149,7 @@ class LevelsResetView(discord.ui.View):
             return
         raw_member_id = state.payload.get("member_id")
         member_id = _payload_member_id(raw_member_id) if "member_id" in state.payload else _UNREADABLE
-        if member_id is _UNREADABLE:
+        if member_id is not None and not isinstance(member_id, int):
             # 対象が「読めない」だけでなく「項目ごと欠けている」場合も、全員リセットとは解釈しない。
             # 1 人だけの確認が壊れていただけで全員の XP を消してしまうため（fail-closed）。
             await view_state.release_claim(db, interaction.message.id, token=state.payload.get("claim_token"))
@@ -428,6 +431,7 @@ class Levels(commands.Cog):
                 problems.append(f"Lv{row.level}: {problem}")
                 await self._record_reward_skipped(guild, row.user_id, reward, problem)
                 continue
+            assert role is not None  # problem が None ならロールは存在する
             member = await self._resolve_member(guild, row.user_id, need=True)
             if member is None:
                 reason = "対象メンバーがサーバーにいないため付与できませんでした。"
@@ -597,12 +601,15 @@ class Levels(commands.Cog):
         if ctx.guild is None:
             return
         config = await self._config_for(ctx.guild.id, fresh=True)
+        participants: int | None
+        rewards: int | None
         try:
             participants = await levels_service.count_users(self.bot.db, ctx.guild.id)
             rewards = await levels_service.count_rewards(self.bot.db, ctx.guild.id)
         except Exception:
             logger.exception("レベル機能の件数を取得できませんでした guild=%s", ctx.guild.id)
-            participants = rewards = None
+            participants = None
+            rewards = None
         await ctx.send(
             embed=self._status_embed(
                 ctx.guild, config, participants=participants, rewards=rewards, change_note=change_note
@@ -799,7 +806,7 @@ class Levels(commands.Cog):
         return (count, f"サーバー全員の XP を削除しました（{count} 人）。")
 
     # -- 管理者向けコマンド ---------------------------------------------------
-    @commands.hybrid_group(
+    @hybrid_group(
         name="levels",
         description="レベル・XP・ランキング・報酬ロールの設定を管理者向けに管理します。",
         invoke_without_command=True,
@@ -810,7 +817,7 @@ class Levels(commands.Cog):
         await self._defer(ctx)
         await self._show_status(ctx)
 
-    @levels_group.command(name="status", description="レベル機能の現在の設定を表示します。")
+    @group_command(levels_group, name="status", description="レベル機能の現在の設定を表示します。")
     @commands.guild_only()
     @commands.has_guild_permissions(administrator=True)
     async def status_command(self, ctx: commands.Context) -> None:
@@ -843,7 +850,8 @@ class Levels(commands.Cog):
             )
         )
 
-    @levels_group.command(
+    @group_command(
+        levels_group,
         name="toggle",
         description="レベル機能の ON/OFF を切り替えます（state を省略すると現在の逆へ切り替えます）。",
     )
@@ -862,7 +870,8 @@ class Levels(commands.Cog):
             return
         await self._apply_enabled(ctx, enabled=target)
 
-    @levels_group.command(
+    @group_command(
+        levels_group,
         name="enable",
         description="レベル機能を ON にします（互換用。スラッシュは /levels toggle state:on）。",
         with_app_command=False,
@@ -873,7 +882,8 @@ class Levels(commands.Cog):
         await self._defer(ctx)
         await self._apply_enabled(ctx, enabled=True)
 
-    @levels_group.command(
+    @group_command(
+        levels_group,
         name="disable",
         description="レベル機能を OFF にします（互換用。スラッシュは /levels toggle state:off）。",
         with_app_command=False,
@@ -884,7 +894,7 @@ class Levels(commands.Cog):
         await self._defer(ctx)
         await self._apply_enabled(ctx, enabled=False)
 
-    @levels_group.command(name="cooldown", description="XP を加算する間隔（クールダウン）を秒で設定します。")
+    @group_command(levels_group, name="cooldown", description="XP を加算する間隔（クールダウン）を秒で設定します。")
     @app_commands.describe(
         seconds=f"クールダウン（{levels_service.MIN_COOLDOWN_SECONDS}〜{levels_service.MAX_COOLDOWN_SECONDS} 秒）"
     )
@@ -894,7 +904,7 @@ class Levels(commands.Cog):
         await self._defer(ctx)
         await self._save(ctx, cooldown_seconds=seconds)
 
-    @levels_group.command(name="xprange", description="1 メッセージで加算する XP の範囲を設定します。")
+    @group_command(levels_group, name="xprange", description="1 メッセージで加算する XP の範囲を設定します。")
     @app_commands.describe(
         minimum=f"1 メッセージあたりの最小 XP（{levels_service.MIN_XP_PER_MESSAGE}〜{levels_service.MAX_XP_PER_MESSAGE}）",
         maximum=f"1 メッセージあたりの最大 XP（{levels_service.MIN_XP_PER_MESSAGE}〜{levels_service.MAX_XP_PER_MESSAGE}）",
@@ -905,7 +915,8 @@ class Levels(commands.Cog):
         await self._defer(ctx)
         await self._save(ctx, xp_min=minimum, xp_max=maximum)
 
-    @levels_group.command(
+    @group_command(
+        levels_group,
         name="channel",
         description="XP の対象外チャンネルを切り替えます（未除外なら除外に追加、除外中なら対象に戻します）。",
     )
@@ -932,7 +943,8 @@ class Levels(commands.Cog):
         )
         await self._show_status(ctx, change_note=note)
 
-    @levels_group.command(
+    @group_command(
+        levels_group,
         name="exclude",
         description="XP を加算しないチャンネルを追加します（互換用。スラッシュは /levels channel）。",
         with_app_command=False,
@@ -953,7 +965,8 @@ class Levels(commands.Cog):
             change_note=f"{channel.mention} の XP: 対象 → 除外（XP を加算しません）",
         )
 
-    @levels_group.command(
+    @group_command(
+        levels_group,
         name="include",
         description="XP の対象外にしているチャンネルを戻します（互換用。スラッシュは /levels channel）。",
         with_app_command=False,
@@ -974,7 +987,9 @@ class Levels(commands.Cog):
             change_note=f"{channel.mention} の XP: 除外中 → 対象（XP を加算します）",
         )
 
-    @levels_group.command(name="notify", description="レベルアップの通知先を設定します（省略すると通知を止めます）。")
+    @group_command(
+        levels_group, name="notify", description="レベルアップの通知先を設定します（省略すると通知を止めます）。"
+    )
     @app_commands.describe(channel="レベルアップを通知するチャンネル（省略すると通知 OFF）")
     @commands.guild_only()
     @commands.has_guild_permissions(administrator=True)
@@ -1078,8 +1093,10 @@ class Levels(commands.Cog):
         )
         await ctx.send(embed=success_embed("報酬ロールを削除しました", f"Lv{level} の設定を削除しました。"))
 
-    @levels_group.command(
-        name="reward", description="レベルに到達したときに付与する報酬ロールを、一覧表示・追加・削除します。"
+    @group_command(
+        levels_group,
+        name="reward",
+        description="レベルに到達したときに付与する報酬ロールを、一覧表示・追加・削除します。",
     )
     @app_commands.describe(
         type="list（一覧）/ add（追加）/ remove（削除）",
@@ -1138,7 +1155,8 @@ class Levels(commands.Cog):
             )
         )
 
-    @levels_group.command(
+    @group_command(
+        levels_group,
         name="reward_add",
         description="レベルに到達したときに付与するロールを設定します（互換用。スラッシュは /levels reward type:add）。",
         with_app_command=False,
@@ -1149,7 +1167,8 @@ class Levels(commands.Cog):
         await self._defer(ctx)
         await self._reward_add(ctx, level, role)
 
-    @levels_group.command(
+    @group_command(
+        levels_group,
         name="reward_remove",
         description="レベルに設定した報酬ロールを削除します（互換用。スラッシュは /levels reward type:remove）。",
         with_app_command=False,
@@ -1160,7 +1179,9 @@ class Levels(commands.Cog):
         await self._defer(ctx)
         await self._reward_remove(ctx, level)
 
-    @levels_group.command(name="addxp", description="メンバーの XP を加算・減算します（報酬ロールも付与します）。")
+    @group_command(
+        levels_group, name="addxp", description="メンバーの XP を加算・減算します（報酬ロールも付与します）。"
+    )
     @app_commands.describe(member="対象のメンバー", amount="増減する XP（負の値で減算）")
     @commands.guild_only()
     @commands.has_guild_permissions(administrator=True)
@@ -1192,8 +1213,8 @@ class Levels(commands.Cog):
         )
         await ctx.send(embed=embed, allowed_mentions=discord.AllowedMentions(users=True, everyone=False, roles=False))
 
-    @levels_group.command(
-        name="setxp", description="メンバーの XP を指定した値に置き換えます（報酬ロールも付与します）。"
+    @group_command(
+        levels_group, name="setxp", description="メンバーの XP を指定した値に置き換えます（報酬ロールも付与します）。"
     )
     @app_commands.describe(member="対象のメンバー", amount="設定する累計 XP（0 以上）")
     @commands.guild_only()
@@ -1257,7 +1278,7 @@ class Levels(commands.Cog):
         """
         return await self._process_pending_rewards(guild, user_id=member.id)
 
-    @levels_group.command(name="reset", description="XP をリセットします（確認ボタンが必要です）。")
+    @group_command(levels_group, name="reset", description="XP をリセットします（確認ボタンが必要です）。")
     @app_commands.describe(member="このメンバーだけリセットする（省略するとサーバー全員）")
     @commands.guild_only()
     @commands.has_guild_permissions(administrator=True)
@@ -1282,9 +1303,7 @@ class Levels(commands.Cog):
         )
 
     # -- ユーザー向けコマンド -------------------------------------------------
-    @commands.hybrid_command(
-        name="rank", description="自分の（または指定したメンバーの）レベル・XP・順位を表示します。"
-    )
+    @hybrid_command(name="rank", description="自分の（または指定したメンバーの）レベル・XP・順位を表示します。")
     @app_commands.describe(member="表示するメンバー（省略すると自分）")
     @commands.guild_only()
     async def rank(self, ctx: commands.Context, member: discord.Member | None = None) -> None:
@@ -1329,7 +1348,7 @@ class Levels(commands.Cog):
             )
         await personal_reply(ctx, embed=embed)
 
-    @commands.hybrid_command(name="leaderboard", description="サーバーのレベルランキング（上位 10 人）を表示します。")
+    @hybrid_command(name="leaderboard", description="サーバーのレベルランキング（上位 10 人）を表示します。")
     @app_commands.describe(page="表示するページ（1 始まり）")
     @commands.guild_only()
     async def leaderboard(self, ctx: commands.Context, page: int = 1) -> None:

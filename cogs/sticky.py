@@ -24,6 +24,7 @@ import contextlib
 import logging
 import time
 from datetime import timedelta
+from functools import partial
 from typing import TYPE_CHECKING, Any
 
 import discord
@@ -35,6 +36,8 @@ from cogs.ui import (
     ensure_action,
     error_embed,
     field,
+    group_command,
+    hybrid_group,
     info_embed,
     parse_toggle_state,
     success_embed,
@@ -145,7 +148,7 @@ class StickyRemoveView(discord.ui.View):
         self.cog = cog
 
     @discord.ui.button(label="削除する", style=discord.ButtonStyle.danger, custom_id="sticky:remove:confirm")
-    async def confirm(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+    async def confirm(self, interaction: discord.Interaction[DiscordBot], button: discord.ui.Button) -> None:
         if not await ensure_action(interaction, "administrator", action_label="スティッキーの削除"):
             return
         if interaction.guild is None or interaction.message is None:
@@ -157,7 +160,7 @@ class StickyRemoveView(discord.ui.View):
             return
         # 権限検証の後、状態の確保（DB）より先に応答を保留する（3 秒ルール）。
         await interaction.response.defer()
-        db = interaction.client.db  # type: ignore[attr-defined]
+        db = interaction.client.db
         state = await view_state.claim(db, interaction.message.id, REMOVE_KIND)
         if state is None:
             await interaction.followup.send(
@@ -179,7 +182,7 @@ class StickyRemoveView(discord.ui.View):
         finally:
             view_state.unmark_active(db, interaction.message.id, token=owner_token)
 
-    async def _delete(self, interaction: discord.Interaction, db: Any, state: Any) -> None:
+    async def _delete(self, interaction: discord.Interaction[DiscordBot], db: Any, state: Any) -> None:
         """確認済みの削除を実行し、結果を返す（状態の後始末もここで行う）。"""
         if interaction.guild is None or interaction.message is None:
             return
@@ -199,7 +202,8 @@ class StickyRemoveView(discord.ui.View):
         # 拡張の再読み込みでは Cog のクラス自体が作り直されるため、この View が持つ
         # 古いクラスでの isinstance は当てにならない（`None` と、削除の入口があるかで判断する）。
         cog = interaction.client.get_cog("Sticky")
-        if cog is None or not callable(getattr(cog, "delete_sticky", None)):
+        delete_sticky = getattr(cog, "delete_sticky", None)
+        if cog is None or not callable(delete_sticky):
             released = await view_state.release_claim(
                 db, interaction.message.id, token=state.payload.get("claim_token")
             )
@@ -211,7 +215,7 @@ class StickyRemoveView(discord.ui.View):
             )
             return
         try:
-            removed = await cog.delete_sticky(
+            removed = await delete_sticky(
                 interaction.guild.id,
                 channel_id,
                 actor_id=interaction.user.id,
@@ -368,7 +372,7 @@ class Sticky(commands.Cog):
         # チャンネルごとのロック（二重投稿・競合を防ぐ）。
         self._locks: dict[int, asyncio.Lock] = {}
         # 送信中の貼り直し（予約が置き換えられて `_tasks` から外れた分も、終わるまで追跡する）。
-        self._inflight: dict[asyncio.Task[None], int] = {}
+        self._inflight: dict[asyncio.Task[discord.Message | None], int] = {}
         # 本文の更新などで「最新メッセージが自分でも貼り直す」予約が残っているチャンネル
         # （予約が新しい新着で置き換えられても、意図を失わないように別に持つ）。
         self._force_channels: set[int] = set()
@@ -489,7 +493,7 @@ class Sticky(commands.Cog):
             )
             self._reconcile_notes[channel_id] = "サーバーが見つかりません"
             return False
-        channel = guild.get_channel(channel_id)
+        channel: Any = guild.get_channel(channel_id)
         if channel is None:
             # キャッシュに無いだけかもしれないので、取り直してから判断する。
             try:
@@ -657,7 +661,7 @@ class Sticky(commands.Cog):
     def _schedule(
         self,
         guild: discord.Guild,
-        channel: discord.abc.GuildChannel,
+        channel: Any,
         *,
         debounce: bool = True,
         force: bool = False,
@@ -675,7 +679,7 @@ class Sticky(commands.Cog):
         task = asyncio.create_task(self._debounce_and_post(guild, channel, debounce=debounce))
         self._tasks[channel_id] = task
         self._task_guilds[channel_id] = guild.id
-        task.add_done_callback(lambda finished, cid=channel_id: self._forget_task(cid, finished))
+        task.add_done_callback(partial(self._forget_task, channel_id))
 
     async def _wait_guild_posts(self, guild_id: int) -> None:
         """そのギルドで送信中の貼り直しが終わるまで待つ（OFF の確定を送信と直列化する）。"""
@@ -728,7 +732,7 @@ class Sticky(commands.Cog):
     async def _debounce_and_post(
         self,
         guild: discord.Guild,
-        channel: discord.abc.GuildChannel,
+        channel: Any,
         *,
         debounce: bool = True,
     ) -> None:
@@ -866,7 +870,7 @@ class Sticky(commands.Cog):
         )
 
     async def _post(
-        self, guild: discord.Guild, channel: discord.abc.GuildChannel, *, force: bool = False
+        self, guild: discord.Guild, channel: discord.TextChannel, *, force: bool = False
     ) -> discord.Message | None:
         """現在のスティッキーを貼り直す（古い 1 件を消してから送る）。
 
@@ -1274,7 +1278,7 @@ class Sticky(commands.Cog):
                 task.cancel()
             if sticky.last_message_id is not None:
                 guild = self.bot.get_guild(guild_id)
-                channel = guild.get_channel(channel_id) if guild is not None else None
+                channel: Any = guild.get_channel(channel_id) if guild is not None else None
                 if channel is None and guild is not None:
                     # キャッシュに無いだけかもしれない。REST で取り直す。
                     try:
@@ -1325,7 +1329,7 @@ class Sticky(commands.Cog):
         if guild is None:
             return {"ok": False, "reason": "Bot がこのサーバーに参加していません。"}
         if channel_id is not None:
-            channel = guild.get_channel(channel_id)
+            channel: discord.abc.GuildChannel | discord.Thread | None = guild.get_channel(channel_id)
             if not isinstance(channel, discord.TextChannel):
                 try:
                     channel = await guild.fetch_channel(channel_id)
@@ -1440,7 +1444,7 @@ class Sticky(commands.Cog):
         return scheduled
 
     # -- 管理者向けコマンド ---------------------------------------------------
-    @commands.hybrid_group(
+    @hybrid_group(
         name="sticky",
         description="チャンネルの下部に残る固定メッセージ（スティッキー）を管理します。",
         invoke_without_command=True,
@@ -1451,7 +1455,7 @@ class Sticky(commands.Cog):
         await self._defer(ctx)
         await self._show_status(ctx)
 
-    @sticky_group.command(name="status", description="スティッキー機能の現在の設定を表示します。")
+    @group_command(sticky_group, name="status", description="スティッキー機能の現在の設定を表示します。")
     @commands.guild_only()
     @commands.has_guild_permissions(administrator=True)
     async def status_command(self, ctx: commands.Context) -> None:
@@ -1532,7 +1536,8 @@ class Sticky(commands.Cog):
                 ),
             )
 
-    @sticky_group.command(
+    @group_command(
+        sticky_group,
         name="toggle",
         description="スティッキー機能の ON/OFF を切り替えます（state を省略すると現在の逆へ切り替えます）。",
     )
@@ -1551,7 +1556,8 @@ class Sticky(commands.Cog):
             return
         await self._apply_enabled(ctx, enabled=target)
 
-    @sticky_group.command(
+    @group_command(
+        sticky_group,
         name="enable",
         description="スティッキー機能を ON にします（互換用。スラッシュは /sticky toggle state:on）。",
         with_app_command=False,
@@ -1562,7 +1568,8 @@ class Sticky(commands.Cog):
         await self._defer(ctx)
         await self._apply_enabled(ctx, enabled=True)
 
-    @sticky_group.command(
+    @group_command(
+        sticky_group,
         name="disable",
         description="スティッキー機能を OFF にします（互換用。スラッシュは /sticky toggle state:off）。",
         with_app_command=False,
@@ -1573,7 +1580,7 @@ class Sticky(commands.Cog):
         await self._defer(ctx)
         await self._apply_enabled(ctx, enabled=False)
 
-    @sticky_group.command(name="set", description="チャンネルに固定メッセージを登録・更新します。")
+    @group_command(sticky_group, name="set", description="チャンネルに固定メッセージを登録・更新します。")
     @app_commands.describe(
         text=f"固定する本文（最大 {sticky_service.MAX_CONTENT_LENGTH} 文字・改行可）",
         channel="対象のテキストチャンネル（省略すると実行したチャンネル）",
@@ -1641,7 +1648,9 @@ class Sticky(commands.Cog):
             title = "📌 同じ本文です（貼り直します）" if enabled else "📌 本文に変更はありません"
         await self._reply(ctx, success_embed(title, body))
 
-    @sticky_group.command(name="remove", description="チャンネルの固定メッセージを削除します（確認ボタン付き）。")
+    @group_command(
+        sticky_group, name="remove", description="チャンネルの固定メッセージを削除します（確認ボタン付き）。"
+    )
     @app_commands.describe(
         channel="対象のテキストチャンネル（省略すると実行したチャンネル）",
         force="前回の送信結果を確認できないときも、登録と印を消します（残った投稿は手動で削除）",
@@ -1716,7 +1725,7 @@ class Sticky(commands.Cog):
                     )
                 )
 
-    @sticky_group.command(name="list", description="登録されている固定メッセージの一覧を表示します。")
+    @group_command(sticky_group, name="list", description="登録されている固定メッセージの一覧を表示します。")
     @commands.guild_only()
     @commands.has_guild_permissions(administrator=True)
     async def list_command(self, ctx: commands.Context) -> None:
@@ -1757,7 +1766,7 @@ class Sticky(commands.Cog):
             field(embed, name, detail, inline=False)
         await self._reply(ctx, embed)
 
-    @sticky_group.command(name="interval", description="デバウンスと再投稿間隔の下限（秒）を設定します。")
+    @group_command(sticky_group, name="interval", description="デバウンスと再投稿間隔の下限（秒）を設定します。")
     @app_commands.describe(
         debounce=f"最後の新着から貼り直すまでの待ち時間（{sticky_service.MIN_DEBOUNCE_SECONDS}〜"
         f"{sticky_service.MAX_DEBOUNCE_SECONDS} 秒）",
@@ -1809,7 +1818,7 @@ class Sticky(commands.Cog):
             success_embed("⏱️ 間隔を変更しました", "\n".join(self._describe_changes(changes))),
         )
 
-    @sticky_group.command(name="pause", description="固定メッセージの貼り直しを一時停止します。")
+    @group_command(sticky_group, name="pause", description="固定メッセージの貼り直しを一時停止します。")
     @app_commands.describe(channel="対象のテキストチャンネル（省略すると全チャンネル）")
     @commands.guild_only()
     @commands.has_guild_permissions(administrator=True)
@@ -1817,7 +1826,7 @@ class Sticky(commands.Cog):
         await self._defer(ctx)
         await self._set_paused(ctx, channel, paused=True)
 
-    @sticky_group.command(name="resume", description="一時停止した固定メッセージの貼り直しを再開します。")
+    @group_command(sticky_group, name="resume", description="一時停止した固定メッセージの貼り直しを再開します。")
     @app_commands.describe(channel="対象のテキストチャンネル（省略すると全チャンネル）")
     @commands.guild_only()
     @commands.has_guild_permissions(administrator=True)

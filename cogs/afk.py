@@ -9,7 +9,7 @@ import discord
 from discord import app_commands
 from discord.ext import commands
 
-from cogs.ui import error_embed, info_embed, personal_reply, success_embed
+from cogs.ui import error_embed, hybrid_command, info_embed, personal_reply, success_embed
 from services import afk as afk_service
 
 if TYPE_CHECKING:
@@ -38,7 +38,7 @@ class Afk(commands.Cog):
     def __init__(self, bot: DiscordBot) -> None:
         self.bot = bot
 
-    @commands.hybrid_command(name="afk", description="離席中を登録します（メンションされたら自動で返事をします）。")
+    @hybrid_command(name="afk", description="離席中を登録します（メンションされたら自動で返事をします）。")
     @app_commands.describe(reason="離席の理由（任意）")
     @commands.guild_only()
     async def afk(self, ctx: commands.Context, *, reason: str | None = None) -> None:
