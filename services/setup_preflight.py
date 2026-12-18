@@ -45,7 +45,7 @@ FAIL = "fail"
 
 STATUS_LABELS: dict[str, str] = {OK: "✅ 問題なし", WARN: "⚠️ 注意", FAIL: "❌ 要対応"}
 
-# 荒らし対策の土台（`cogs/antiraid.py`）が動くために必ず要る権限。
+# 荒らし対策の土台（`cogs/antiraid/`）が動くために必ず要る権限。
 # ロールの付与（隔離・認証・報酬）に要る `manage_roles` などは、その機能を ON にした
 # ときだけ必要なので、カタログ側の「必要権限」と合わせて不足を判定する。
 CORE_BOT_PERMISSIONS: tuple[str, ...] = (

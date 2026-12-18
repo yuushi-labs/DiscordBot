@@ -1,4 +1,4 @@
-"""`cogs/antiraid.py` の緊急ロックダウン・`/antibot`・`/antiraid status` の権限と境界。
+"""`cogs/antiraid/` の緊急ロックダウン・`/antibot`・`/antiraid status` の権限と境界。
 
 アンチレイドの検知・処置そのものは `tests/test_detections.py` などで見ているが、
 「サーバー管理を持たない人は確認ボタンを押せない」「すでにロックダウン中なら二重に
