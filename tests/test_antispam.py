@@ -1,7 +1,15 @@
 from __future__ import annotations
 
+from urllib.parse import urlsplit
+
 from services import antispam, tuning
 from services.antispam import ChannelPost, Signal
+
+
+def _link_origins(links: set[str]) -> set[tuple[str, str | None]]:
+    """リンク集の `(scheme, hostname)` を返す（ドメイン検証を URL のホスト厳密比較で行う）。"""
+    return {(parts.scheme, parts.hostname) for parts in map(urlsplit, links)}
+
 
 # シロの要求による「誤検知防止コーパス」。短い挨拶・自然な会話は類似扱いにしない。
 CONVERSATION_CORPUS = (
@@ -442,7 +450,7 @@ def test_malformed_urls_are_not_link_keys():
 def test_url_containing_invite_text_is_not_an_invite():
     # 7: 別サイトのパス・クエリに招待の文字列があっても、その URL は通常リンクとして扱う。
     links = antispam.extract_links("https://example.com/?u=https://discord.gg/abc123")
-    assert any(link.startswith("https://example.com") for link in links)
+    assert ("https", "example.com") in _link_origins(links)
     assert antispam._is_invite_url("https://discord.gg/abc123") is True
     assert antispam._is_invite_url("https://example.com/?u=https://discord.gg/abc123") is False
 
@@ -489,7 +497,7 @@ def test_nested_invite_inside_another_url_is_not_an_invite():
     # 9: 別サイトの URL の中に招待の文字列があっても、招待キーは作らない（通常リンクだけ）。
     links = antispam.extract_links("https://example.com/?u=https://discord.gg/abc123")
     assert not any(link.startswith("invite:") for link in links)
-    assert any(link.startswith("https://example.com") for link in links)
+    assert ("https", "example.com") in _link_origins(links)
     # 招待ルートだけを招待として扱う（`/invite` で始まる別ページは通常リンク）。
     assert antispam._invite_code_of("https://discord.com/invite/abc123") == "abc123"
     assert antispam._invite_code_of("https://discord.com/invite-guide") is None

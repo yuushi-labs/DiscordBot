@@ -82,6 +82,7 @@ Cloudflare Tunnel など HTTPS 終端が前段にある構成で「承認後に 
 - 変更系（POST / PUT）はセッションごとの `csrf` トークンをフォーム（`csrf`）またはヘッダ（`X-CSRF-Token`）で要求する。API 利用時は `GET /api/me` の `csrf` を使う。
 - 秘密情報（`DISCORD_TOKEN` / `DISCORD_CLIENT_SECRET` / `SESSION_SECRET`）は画面・API・テンプレートのどこにも出さない。
 - Discord のアクセストークンはセッション本体として `web_sessions` に保存する（ブラウザの Cookie には出さない）。DB ファイル（`data/`）は Git 管理外にし、OS のファイル権限で保護する。
+- 画面内の 302 リダイレクトは `web.app._redirect()`（内部で `_safe_redirect_url()` が検証）を通し、同一サイト内の相対パス（`/` 始まり・`//` やバックスラッシュ・制御文字を含まない・`urlsplit` で scheme/netloc を持たない）だけを `Location` に載せる。不正な値は警告ログを残して既定の `/`（未ログインの案内は `/login`。`default` 自体も同じ基準で検証し、不正なら `/`）へフォールバックする（オープンリダイレクト対策）。外部の Discord 認可画面へ向ける `/auth/login` の 1 か所だけは対象外。
 
 ## 画面
 
