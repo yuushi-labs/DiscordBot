@@ -566,7 +566,9 @@ class Starboard(commands.Cog):
             )
             if history_state == HISTORY_FOUND and existing is not None:
                 raw_board_id = getattr(destination, "id", None)
-                board_channel_id = int(raw_board_id) if raw_board_id is not None else int(previous.pending_channel_id or 0)
+                board_channel_id = (
+                    int(raw_board_id) if raw_board_id is not None else int(previous.pending_channel_id or 0)
+                )
                 await starboard_service.complete_post(
                     self.bot.db,
                     guild.id,

@@ -634,9 +634,7 @@ class TicketControlView(discord.ui.View):
             ch_mention = getattr(interaction.channel, "mention", f"<#{interaction.channel.id}>")
             try:
                 number = _number_from_name(ch_name)
-                await interaction.message.edit(
-                    embed=ticket_status_embed(updated, number=number, channel_name=ch_name)
-                )
+                await interaction.message.edit(embed=ticket_status_embed(updated, number=number, channel_name=ch_name))
             except discord.HTTPException:
                 logger.warning("チケット案内メッセージの更新に失敗しました: %s", interaction.channel.id)
             await interaction.response.send_message(
