@@ -91,8 +91,11 @@ GENRES: tuple[Genre, ...] = (
         key="antiraid",
         label="荒らし対策",
         emoji="🚨",
-        summary="連投・レイド・内部破壊（Anti-Nuke）の検知と、緊急ロックダウンです。",
-        cog_names=("AntiRaid",),
+        summary=(
+            "連投・レイド・内部破壊（Anti-Nuke）の検知と緊急ロックダウン、"
+            "新規参加者のリスクを根拠付きで集約するサーバー防衛レーダーです。"
+        ),
+        cog_names=("AntiRaid", "Radar"),
     ),
     Genre(
         key="roles",

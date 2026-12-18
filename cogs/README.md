@@ -34,6 +34,7 @@
 | `cogs/sticky.py` | スティッキーメッセージ: チャンネルの下部に残る固定メッセージ。新着のたびにデバウンスと再投稿間隔の下限を守って貼り直す | `.!sticky`（引数なし）`/sticky status` `toggle` `set` `remove` `list` `interval` `pause` `resume`（すべて `administrator`） | あり（削除の確認 Button） | 依存: `services/sticky`・`services/view_state`・`services/logging`（管理操作の監査記録）。ギルドごとの opt-in（既定 OFF）。チャンネルごとのロックとタスクで二重投稿を防ぎ、貼り直した ID を DB に永続化。チャンネル削除・権限喪失時は自動で停止（理由を記録）。Embed 投稿のため `リンクの埋め込み` 権限も投稿前に確認する。送信はすべて `AllowedMentions.none()`。Web ダッシュボードからの登録・本文変更・再開・解除は `web_sync` / `web_delete`（`/sticky` と同じ貼り直しの予約・投稿削除）を通す |
 | `cogs/starboard.py` | スターボード: リアクション（既定 ⭐）を集めたメッセージを、指定した転載先チャンネルへ Embed で紹介する | `.!starboard`（引数なし）`/starboard status` `toggle` `channel` `threshold` `emoji` `allow` `disallow` `list`（すべて `administrator`） | なし（確認ボタンを使わない） | 依存: `services/starboard`・`services/logging`（設定・管理操作の監査記録）。ギルドごとの opt-in（既定 OFF）。転載対象は明示許可制で、許可の設定時・リアクション受信時・転載の実行直前に公開（`@everyone` が閲覧可能）かつ非 NSFW かを検証。自己スターと Bot は数えず、転載は 1 メッセージ 1 件（メッセージ単位ロック＋DB の確保 → 記録）。送信はすべて `AllowedMentions.none()` |
 | `cogs/antiraid.py` | 荒らし対策: Heat 式アンチスパム（ソルト対策・分散スパム）・JoinGate・`/panic`・Anti-Nuke・不正な Bot 追加/外部 Bot・Webhook 監視 | `/panic on` `/panic off` `/antiraid status` `/antibot` | あり（検知ログの誤検知解除 Button・緊急ロックダウン確認/解除パネル） | 依存: `services/heat`・`antispam`・`raid`・`antinuke`・`bot_guard`・`detections`・`lockdown`・`slowmode`・`view_state`・`punishment_notice`。処罰時は対象へ理由付き DM。隔離ロールの付与直前にも危険権限・チャンネル上書き・Bot 階層を再検証し、不適合ならタイムアウトで代用。不正な Bot 追加は監査ログの対象 ID 一致（今回の参加時刻以降）で実行者を特定し、オーナー・管理者（`administrator` / `manage_guild`）・管理者/Mod ロール・除外ロールだけを正規として通す。許可外の Bot 本体は実行者を特定できなくても停止し、実行者へのタイムアウト・ロール剥離は特定できたときだけ行う |
+| `cogs/radar.py` | サーバー防衛レーダー（第 1 弾）: 新規参加者のシグナルを根拠付きで集約・スコア化し、確信度バンド（低 / 中 / 高）ごとの動作（記録のみ / 要確認キュー / 追加の認証 / 隔離 / タイムアウト）を設定する | `/radar`（パネル）`/radar panel` `/radar status` `/radar queue` `/radar preset` `/radar shadow` `/radar band`（すべて `manage_guild`） | あり（設定パネル・プリセット Select・要確認キューの承認 / 問題なし / 詳細根拠 Button・バンド編集 Modal） | 依存: `services/defense_radar`・`services/guild_settings`・`services/lockdown`（優先順位）・`services/verify`（優先順位）・`services/logging` は使わず `radar_audit_logs`。**既定は無効（明示 opt-in）＋シャドウ運用**で、シャドウ中は記録・キュー・フィードバックのみ（自動処置なし）。**自動キック / 自動 BAN は無い**。優先順位は `antiraid` ロックダウン ＞ `verify` ＞ 防衛レーダー ＞ 警告エスカレーションで、上の機能が動いている間は証拠の追記だけ。同じユーザー・同じ時間窓は 1 件のインシデントに集約し（一意索引）、隔離 / タイムアウト中は時間を積み増さない。パネル・キューのボタンは `message_id` からインシデントを引く（`custom_id` に動的な値を埋めない）。設定は Web の `/guilds/{id}/radar` と同じ |
 | `cogs/rolepanel.py` | ロールパネル: セレクトでロールを付け外しするパネルと設定管理 | `/rolepanel` `/rolepanel create` `/rolepanel add` `/rolepanel remove` `/rolepanel edit` `/rolepanel delete` `/rolepanel repost` `/rolepanel list` | あり（ロール選択セレクト・表示更新 Button・所持ロール確認 Button） | 依存: `services/rolepanel`。パネルごとの専用ID（Embed 左下）で操作し、`panel_id` はオートコンプリート対応。複数選択は選んだ全ロールを一括処理。階層不足は「Bot のロールを上へ」と具体的に案内。付与の直前に管理者/除外/隔離ロール・危険権限・チャンネル権限の上書き（非公開チャンネル閲覧など）を再検証して配らない。`create` のロール省略時は実行者限定の `RoleSelect`、確定時に全ロールを再検証 |
 | `cogs/verify.py` | 認証パネル（Verify）: 「✅ 認証する」ボタン（または計算問題）で認証済みロールを付与。任意で未認証ロールを剥奪 | `/verify` `/verify guide` `/verify setup` `/verify status` `/verify publish` `/verify enable` `/verify disable` `/verify delete` | あり（✅ 認証する Button・計算問題の Modal） | 依存: `services/verify`・`services/role_conflicts`・`services/guild_settings`・`services/logging`（認証の成功・拒否を記録）。ギルドごとの明示 opt-in（既定 OFF）。`button` 方式は押すだけで通る簡易ゲート（Web 画面と SPEC 9.19 に明記）。保存時・付与時の両方で危険な権限・Bot の階層・チャンネル権限の上書き・予約ロールとの重なりを検証し、判断できないときは付与しない（fail-closed）。同一人物の連打は (ギルド, ユーザー) 単位のロックで直列化し、既に持っている場合は何もしない（冪等）。Web からの送信・削除は `web_publish` / `web_delete`（`bot_bridge` の `verify.publish` / `verify.delete`）。Web の認可後も Bot 側で実行者（`actor_id`）のチャンネル可視性を取り直して確認し、非公開チャンネルは管理者以外に操作させない |
 | `cogs/tempvoice.py` | 自動ボイスチャンネル（Temp Voice）: ハブ VC に入ると個人専用の VC を作り、部屋主用のコントロールパネル（ロック・非表示・人数制限・部屋名・譲渡・キック）を投稿する | `/tempvoice` `/tempvoice guide` `/tempvoice setup` `/tempvoice status` `/tempvoice enable` `/tempvoice disable` `/tempvoice delete` | あり（コントロールパネルの Button 5・UserSelect 2・Modal 2・削除の確認 Button） | 依存: `services/tempvoice`・`services/logging`（作成・削除・譲渡・操作の監査記録）。ギルドごとの明示 opt-in（既定 OFF）。`(ギルド, ユーザー)` 単位のロック＋DB の一意索引で同時入室の二重生成を防ぎ、既存の部屋があれば移動だけ。1 人 1 部屋・ギルド上限・カテゴリ 50 チャンネル上限・ギルド 500 チャンネル上限を判定し、作れないときは DM で案内。空室はチャンネル単位のロックで削除直前に人数を取り直し、Discord の削除が成功（または NotFound）してから行を消す（ハブ VC は消さない）。`on_ready` で起動時の孤児掃除（1 回だけ・設定で OFF 可。設定や部屋一覧を読めなかったギルドは、次の再接続でそのギルドだけ再試行する）。パネルの投稿先は Bot の投稿権限と部屋主が読めるかを確かめ、投稿先が見られないときは部屋主が見られるチャンネルへ移す。部屋主が退出したら残留メンバーのいちばん早い人へ譲る。ロック・非表示は `@everyone` と部屋主の、Bot が管理する項目（「チャンネルを見る」「接続」「発言」）だけを変え（他の権限は保ち、解除でロック前の値に戻す）、危険な権限は渡さない。`/tempvoice status` の部屋一覧は「チャンネルを管理」を持つ人だけに見せる。Web の `/guilds/{id}/tempvoice` と同じ設定を共有 |
@@ -501,6 +502,51 @@
 - 外部 Bot・Webhook の監視でも、招待一覧を取得できなかった間は招待を理由に削除せず、警告ログで「招待検知が一時的に無効」であることを知らせる（黙って監視が弱くならないように）。
 - **一時スローモード**: 検知したチャンネルの元の秒数と実際に設定した秒数を `channel_guards` に保存し、既定 10 秒へ変更、5 分後に元の秒数へ自動復元する（30 秒周期のタスク。`cog_load()` でも開始するので reload 後も止まらない。再起動後も復元できる）。同じチャンネルでは 10 分間再発動しない。ドライラン中は変更せずログのみ、`channel.permissions_for(me).manage_channels` がない・テキストチャンネル以外・設定に失敗した場合は通知のみにフォールバックする。すでに 10 秒以上に設定されているチャンネルは触らない。復元の判断は `fetch_channel` で取得した最新値で行い（キャッシュは編集直後・再接続で古いことがある）、モデレーターが後から変えた値は上書きしない。取得・編集に失敗したときは記録を残して再試行し、24 時間たっても戻せない場合だけ諦める。チャンネル履歴は待ち合わせの前に記録し、その時点の写しを分散スパム判定に渡す（後から届いた投稿を先に処理しても時間窓がずれず、履歴が押し出されても取りこぼさない）。復元の取得・編集は通信エラー（`OSError`）もガード単位で扱い、他のチャンネルの復元を止めない。
 - 分散スパムの通知は View なし（解除ボタンなし）で送る。Heat は投稿者ごとに加算しているため、誤検知の解除は Web ダッシュボードの検知履歴から 1 件ずつ行う。
+
+## cogs/radar.py — サーバー防衛レーダー
+
+- **機能概要**: 新規参加者のリスクシグナル（アカウント年齢・プロフィール未設定・同時参加/参加急増・認証の失敗・このサーバーでの過去の処分）を根拠付きで集約し、0〜100 のスコアと確信度バンド（低 / 中 / 高）ごとの動作を決める。第 1 弾は自サーバー内のシグナルだけで、サーバー間の共有ネットワークは第 2 弾（別 Issue）。
+- **ロード方法**: 常時ロード。`cog_load()` で `RadarPanelView` / `RadarQueueView` を `bot.add_view()` に登録する（`timeout=None` ＋固定 `custom_id`）。定期タスクは持たない。
+- **依存**: `services/defense_radar`（設定・採点・インシデント・シミュレーション・監査）・`services/guild_settings`（隔離ロール・管理者/Mod ロール・dry-run の保護判定）・`services/lockdown`（ロックダウン中の優先順位）・`services/verify`（認証待ちの優先順位・認証の失敗回数）。
+- **安全側の原則**: 既定は `enabled = false`（明示 opt-in）・`shadow_mode = true`。シャドウ運用では記録・要確認キューの表示・フィードバック（「問題なし」/「正しかった」）だけを行い、自動処置をしない。第 1 弾は**自動キック / 自動 BAN を提供しない**（必要なら Mod が Discord から手動で行う）。
+- **優先順位と二重処罰防止**: `antiraid` ロックダウン ＞ `verify` ＞ 防衛レーダー ＞ 警告エスカレーション。上の 2 つが動いている間は証拠の追記だけ。同一ユーザー・同一時間窓は `UNIQUE (guild_id, user_id, window_key)` で 1 件のインシデントに集約し、隔離 / タイムアウト中は時間を積み増さず証拠だけ追記する。キック / BAN は実行しない（`action_plan()` が動作を決め、Cog は隔離ロール付与とタイムアウトだけを行う）。
+
+### コマンド
+
+| コマンド | 種別 | 権限 | 説明 | 主な引数 |
+| --- | --- | --- | --- | --- |
+| `/radar`（引数なし） | ハイブリッド | `manage_guild` or 管理者 | 設定パネル（状態・プリセット・バンド・キュー件数・優先順位）を表示 | なし |
+| `/radar panel` | ハイブリッド | `manage_guild` or 管理者 | 設定パネルを表示（`/radar` と同じ） | なし |
+| `/radar status` | ハイブリッド | `manage_guild` or 管理者 | 設定と最近のインシデント 5 件を表示 | なし |
+| `/radar queue` | ハイブリッド | `manage_guild` or 管理者 | 要確認キュー（未対応・最大 10 件）と根拠を表示 | なし |
+| `/radar preset` | ハイブリッド | `manage_guild` or 管理者 | プリセットを切り替える（`loose` / `standard` / `strict`） | `preset` |
+| `/radar shadow` | ハイブリッド | `manage_guild` or 管理者 | シャドウ運用（自動処置なし）を ON / OFF | `state`（`on` / `off`） |
+| `/radar band` | ハイブリッド | `manage_guild` or 管理者 | バンド（低 / 中 / 高）のしきい値・動作・時間・自動解除・Mod 承認・有効/無効を変更（`preset` は `custom` になる） | `band` `threshold` `action` `duration_minutes` `auto_release` `require_mod_approval` `enabled` |
+
+### 永続 View / Modal
+
+| `custom_id` | 種類 | 対象メッセージの持ち方 | 説明 |
+| --- | --- | --- | --- |
+| `radar:panel:preset` | Select | パネルのメッセージ（その場） | プリセット（標準 / ゆるめ / きびしめ / カスタム）を適用 |
+| `radar:panel:shadow` | Button | パネルのメッセージ（その場） | シャドウ運用を ON / OFF（監査ログに記録） |
+| `radar:panel:low` | Button | パネルのメッセージ（その場） | 低バンドの編集 Modal（`radar:band:low`）を開く |
+| `radar:panel:mid` | Button | パネルのメッセージ（その場） | 中バンドの編集 Modal（`radar:band:mid`）を開く |
+| `radar:panel:high` | Button | パネルのメッセージ（その場） | 高バンドの編集 Modal（`radar:band:high`）を開く |
+| `radar:panel:queue` | Button | パネルのメッセージ（その場） | 要確認キュー（最大 5 件）を表示 |
+| `radar:panel:refresh` | Button | パネルのメッセージ（その場） | パネルを描き直す |
+| `radar:queue:approve` | Button | `message.id` → `radar_incidents.message_id` | 「承認して処置」。押した人の管理者/Mod ロールを毎回検証し、シャドウ運用中はフィードバックのみ（処置しない）。それ以外は隔離（隔離ロール）・タイムアウトを実行する。キック / BAN は行わない |
+| `radar:queue:dismiss` | Button | `message.id` → `radar_incidents.message_id` | 「問題なし」（`false_positive`）として記録（同じインシデントは二度キューに出ない） |
+| `radar:queue:evidence` | Button | `message.id` → `radar_incidents.message_id` | 詳細根拠（シグナル別の点数・出典・有効期限・採点に使った事実）を実行者だけに表示 |
+
+- バンド編集の Modal（`custom_id` は `radar:band:low` / `radar:band:mid` / `radar:band:high`）は、しきい値・動作・時間（分）・自動解除・Mod 承認を編集する。保存の検証は `services/defense_radar.py`（`low < mid < high`・動作の列挙・時間の上限）と同じものを使う。
+
+### 備考
+
+- `grace_seconds`（猶予時間）は「入室からの観察時間」で、その時間内は自動処置をせず要確認キューに入れる（既定 600 秒。0 で即時に処置）。
+- キューへの投稿先は `radar_settings.log_channel_id`（未設定なら投稿しない）。通知先メンター（`notify_role_ids`）は `AllowedMentions(roles=...)` を明示してメンションする。
+- インシデントのスコアは、証拠ごとの点数を**時間減衰**（24 時間で 0 点）して合計する。隔離・タイムアウトなどの処置は、`_target_problem()` でサーバー所有者・Bot・管理者・Bot 以上のロール・管理者/Mod ロール・除外ロールを対象外にし、判断できないときは処置しない（fail-closed）。
+- 設定変更とキューの判断は `radar_audit_logs` に残す（Web の監査ログ画面にも同じ内容が出る）。
+- Web ダッシュボードの `/guilds/{id}/radar` は、パネルの全項目に加えてシグナル別の重み / ON-OFF・猶予時間・バンド別の通知先・**シミュレーションプレビュー**・監査ログを扱う。同じサービス・同じ DB を共有する。
 
 ## cogs/rolepanel.py — ロールパネル
 

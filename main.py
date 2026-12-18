@@ -56,6 +56,7 @@ INITIAL_COGS: tuple[str, ...] = (
     "cogs.announce",
     "cogs.tools",
     "cogs.info",
+    "cogs.radar",
 )
 
 # systemd（`Restart=on-failure`）に「異常終了 → 再起動」と伝えるための終了コード。

@@ -30,6 +30,7 @@ COGS = (
     "cogs.announce",
     "cogs.tools",
     "cogs.info",
+    "cogs.radar",
 )
 
 
