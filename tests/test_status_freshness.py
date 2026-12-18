@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
+from types import SimpleNamespace
 
 import pytest
 from fastapi.testclient import TestClient
@@ -22,8 +23,10 @@ from .test_web import GOOD_GUILD, FakeOAuth, login, seeded, web_settings  # noqa
 
 @pytest.fixture(autouse=True)
 def _restore_snapshot(monkeypatch):
-    """スナップショットはモジュール共有なので、各テストのあとに元へ戻す。"""
+    """スナップショットとライブ状態はモジュール共有なので、各テストのあとに元へ戻す。"""
     monkeypatch.setattr(bot_bridge, "_snapshot", dict(bot_bridge._snapshot))
+    monkeypatch.setattr(bot_bridge, "_gateway_connected", bot_bridge._gateway_connected)
+    monkeypatch.setattr(bot_bridge, "_updated_monotonic", bot_bridge._updated_monotonic)
 
 
 NOW = datetime(2026, 12, 18, 3, 0, 0, tzinfo=UTC)
@@ -111,6 +114,56 @@ def test_snapshot_ready_false_stays_not_ready():
     assert status["ready"] is False
     assert status["snapshot_ready"] is False
     assert status["stale"] is False
+
+
+def test_bridge_snapshot_reports_gateway_state_from_lifecycle():
+    """ゲートウェイ接続は on_ready / on_resumed / on_disconnect が更新するライブ状態を載せる。"""
+    from main import bridge_snapshot
+
+    bot = SimpleNamespace(latency=0.02, guilds=[], is_ready=lambda: True, user=None)
+    bot_bridge.set_gateway_connected(True)
+    assert bridge_snapshot(bot)["gateway_connected"] is True
+    bot_bridge.set_gateway_connected(False)
+    assert bridge_snapshot(bot)["gateway_connected"] is False
+    bot_bridge.set_gateway_connected(None)
+    assert bridge_snapshot(bot)["gateway_connected"] is None
+
+
+async def test_disconnect_and_resume_events_update_gateway_state_immediately():
+    """切断は次の 20 秒スナップショットを待たずに false、RESUME 完了（on_resumed）で true に戻す。"""
+    from main import DiscordBot
+
+    _set_ready_snapshot(age_seconds=0, now=datetime.now(UTC))
+    bot_bridge.set_gateway_connected(True)
+    assert bot_bridge.snapshot_status()["ready"] is True
+
+    await DiscordBot.on_disconnect(SimpleNamespace())
+    disconnected = bot_bridge.snapshot_status()
+    assert disconnected["gateway_connected"] is False
+    assert disconnected["ready"] is False
+    assert disconnected["stale"] is False
+
+    # 再接続中に WebSocket が開いても、RESUME 完了（on_resumed）までは ready にしない。
+    assert bot_bridge.snapshot_status()["ready"] is False
+    await DiscordBot.on_resumed(SimpleNamespace())
+    resumed = bot_bridge.snapshot_status()
+    assert resumed["gateway_connected"] is True
+    assert resumed["ready"] is True
+
+
+def test_backward_wall_clock_step_does_not_hide_a_stale_snapshot(monkeypatch):
+    """経過時間は単調時計で判定する（ウォールクロックが巻き戻っても stale を遅らせない）。"""
+    # 壁時計が 1 時間巻き戻った後に記録されたように updated_at を未来にする。
+    future = datetime.now(UTC) + timedelta(hours=1)
+    bot_bridge.set_snapshot({"ready": True, "guilds": []}, now=future)
+    base = bot_bridge._updated_monotonic  # noqa: SLF001
+    assert base is not None
+    monkeypatch.setattr(bot_bridge.time, "monotonic", lambda: base + 120)
+    status = bot_bridge.snapshot_status()
+    assert status["stale"] is True
+    assert status["ready"] is False
+    assert status["snapshot_ready"] is True
+    assert status["age_seconds"] >= 119
 
 
 def test_api_status_returns_stale_fields_and_effective_ready(seeded):  # noqa: F811

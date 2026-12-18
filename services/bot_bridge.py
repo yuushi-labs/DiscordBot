@@ -13,6 +13,7 @@ Discord のライブ状態を必要とするため、Bot 側が登録した**操
 from __future__ import annotations
 
 import logging
+import time
 from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime
 from typing import Any
@@ -30,8 +31,15 @@ _snapshot: dict[str, Any] = {
 
 # Bot の `bridge_loop` は 20 秒ごとにスナップショットを更新する（main.py）。
 # 4 回以上更新が途絶えたらプロセス停止・ハングとみなし、古い ready を信じない。
+# 経過時間の判定は壁時計の巻き戻りに影響されないよう単調時計（`time.monotonic()`）を使う。
 SNAPSHOT_REFRESH_SECONDS: int = 20
 SNAPSHOT_TTL_SECONDS: float = 90.0
+
+# ゲートウェイ接続のライブ状態（`main.DiscordBot` の on_ready / on_resumed / on_disconnect が更新）。
+# 20 秒ごとのスナップショットを待たずに切断・再接続完了を即座に反映する。
+# `None` は未観測（古いテストのスナップショットだけが持つ値で判断する）。
+_gateway_connected: bool | None = None
+_updated_monotonic: float | None = None
 
 ActionRunner = Callable[[str, dict[str, Any]], Awaitable[dict[str, Any]]]
 _action_runner: ActionRunner | None = None
@@ -43,9 +51,25 @@ class BotUnavailable(RuntimeError):
 
 def set_snapshot(snapshot: dict[str, Any], *, now: datetime | None = None) -> None:
     """Bot が組み立てた最新のスナップショットを差し替える。"""
-    global _snapshot
+    global _snapshot, _updated_monotonic
+    moment = now or datetime.now(UTC)
     _snapshot = dict(snapshot)
-    _snapshot["updated_at"] = (now or datetime.now(UTC)).isoformat()
+    _snapshot["updated_at"] = moment.isoformat()
+    # 本番（`now` なし）は今の単調時計。テストで過去の `now` を渡した場合はその分だけ
+    # 単調時計も遡らせ、経過時間の判定が壁時計とそろうようにする。
+    backdated = max(0.0, (datetime.now(UTC) - moment).total_seconds())
+    _updated_monotonic = time.monotonic() - backdated
+
+
+def set_gateway_connected(connected: bool | None) -> None:
+    """ゲートウェイ接続のライブ状態を更新する（Bot のイベントハンドラから呼ぶ）。"""
+    global _gateway_connected
+    _gateway_connected = connected
+
+
+def gateway_connected() -> bool | None:
+    """ゲートウェイ接続のライブ状態（未観測なら `None`）。"""
+    return _gateway_connected
 
 
 def get_snapshot() -> dict[str, Any]:
@@ -67,7 +91,14 @@ def _snapshot_updated_at() -> datetime | None:
 
 
 def snapshot_age_seconds(*, now: datetime | None = None) -> float | None:
-    """スナップショットの最終更新からの経過秒数（一度も更新されていなければ `None`）。"""
+    """スナップショットの最終更新からの経過秒数（一度も更新されていなければ `None`）。
+
+    `now` を渡さない本番の判定は、壁時計の巻き戻りで古いスナップショットを新鮮と
+    誤認しないよう単調時計（`time.monotonic()`）の差分を使う。`now` を渡したときは
+    `updated_at` との差分を使う（テストの時刻固定用）。
+    """
+    if now is None and _updated_monotonic is not None:
+        return max(0.0, time.monotonic() - _updated_monotonic)
     updated_at = _snapshot_updated_at()
     if updated_at is None:
         return None
@@ -99,15 +130,16 @@ def snapshot_status(*, now: datetime | None = None, ttl_seconds: float | None = 
     ttl = SNAPSHOT_TTL_SECONDS if ttl_seconds is None else ttl_seconds
     stale = age is None or age > ttl
     snapshot_ready = bool(snapshot.get("ready"))
-    gateway_connected = snapshot.get("gateway_connected")
+    # ライブ状態（イベントで即時更新）を優先し、未観測ならスナップショットの値を使う。
+    gateway_state = _gateway_connected if _gateway_connected is not None else snapshot.get("gateway_connected")
     return {
-        "ready": snapshot_ready and not stale and gateway_connected is not False,
+        "ready": snapshot_ready and not stale and gateway_state is not False,
         "snapshot_ready": snapshot_ready,
         "stale": stale,
         "age_seconds": None if age is None else int(age),
         "updated_at": snapshot.get("updated_at"),
         "latency_ms": snapshot.get("latency_ms"),
-        "gateway_connected": gateway_connected,
+        "gateway_connected": gateway_state,
     }
 
 

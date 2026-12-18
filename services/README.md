@@ -896,7 +896,8 @@
 ## services/bot_bridge.py — Bot 状態のブリッジ
 
 - **機能概要**: 同一プロセスで動く Bot と Web の間で、スナップショット（`ready`・`gateway_connected`・`user`・ギルド一覧・チャンネル（`type` / `private` / `nsfw` / `restricted`）・ロール・`latency_ms`・更新時刻）を共有する。`services/` の `discord` 非依存ルールを守るため、Bot 側が dict を組み立てて渡し、ここは保持と取り出しだけを行う。
-- **鮮度（stale）**: `set_snapshot()` は `updated_at` を記録し、`snapshot_status()` は **20 秒ごとの更新が `SNAPSHOT_TTL_SECONDS`（90 秒）を超えて途絶えたら `stale: True`・実効 `ready: False`** を返す（生の値は `snapshot_ready`）。`gateway_connected: False`（WebSocket が閉じている）も実効 `ready: False`。`/api/status`・ダッシュボード・`deploy/healthcheck.sh` はこの実効値を使う。
+- **鮮度（stale）**: `set_snapshot()` は `updated_at`（表示用の ISO 時刻）と単調時計の記録を更新し、`snapshot_status()` は **20 秒ごとの更新が `SNAPSHOT_TTL_SECONDS`（90 秒）を超えて途絶えたら `stale: True`・実効 `ready: False`** を返す（生の値は `snapshot_ready`）。経過時間は壁時計の巻き戻りに影響されないよう `time.monotonic()` で判定する。
+- **ゲートウェイ接続**: `main.DiscordBot` の `on_ready` / `on_resumed` / `on_disconnect`（と `close`）が `set_gateway_connected()` でライブ状態を即時更新し、20 秒の更新を待たずに切断（`False`）・RESUME 完了（`True`）を反映する。`gateway_connected: False` は実効 `ready: False`。`/api/status`・ダッシュボード・`deploy/healthcheck.sh` はこの実効値を使う。
 - **操作ランナー**: Web から Bot 側の処理を呼ぶための `ActionRunner`（`async (name, payload) -> dict`）を登録できる。`main.run_bot_and_web()` が `main.web_action()` を登録し、**`backup.create`（ライブ状態から `snapshot_payload()` を作って保存）** と **`config.changed`（Web から保存した設定の Cog キャッシュを捨てる）** を実行する。Bot 未起動（Web 単体起動・テスト）では `run_action()` が `BotUnavailable` を送出し、呼び出し側は画面に理由を出す（設定の保存自体は DB に直接行うので成功する）。
 - **利用元**: `main.py`（20 秒ごとに更新・操作ランナーを登録） / `web/app.py`。
 - **扱うテーブル**: なし（メモリ）。
@@ -908,7 +909,8 @@
 | `set_snapshot(dict, now=None)` | 最新スナップショットを差し替える（`updated_at` を記録） |
 | `get_snapshot()` | 最新スナップショット（未接続なら `ready: False`） |
 | `snapshot_status(now=None, ttl_seconds=None)` | 鮮度とゲートウェイ接続を反映した実効 `ready`・`stale`・`age_seconds`・`snapshot_ready`・`gateway_connected`・`updated_at`・`latency_ms` を返す |
-| `snapshot_age_seconds()` / `snapshot_is_stale()` | 最終更新からの経過秒数（未更新・読めないなら `None`）と TTL 超過の判定 |
+| `snapshot_age_seconds()` / `snapshot_is_stale()` | 最終更新からの経過秒数（未更新・読めないなら `None`。本番は単調時計）と TTL 超過の判定 |
+| `set_gateway_connected(bool\|None)` / `gateway_connected()` | ゲートウェイ接続のライブ状態（on_ready / on_resumed で `True`、on_disconnect / close で `False`）の更新・取得 |
 | `set_action_runner(runner)` / `has_action_runner()` | Bot 側の操作ランナーの登録・解除・有無 |
 | `run_action(name, payload)` | Bot 側の操作を実行（未登録なら `BotUnavailable`） |
 | `notify_config_changed(module, guild_id)` | Bot の設定キャッシュを破棄（未起動でも例外にしない） |
