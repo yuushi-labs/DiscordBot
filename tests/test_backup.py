@@ -377,8 +377,20 @@ def test_out_of_scope_is_documented():
 # --------------------------------------------------------------------------- #
 # Cog・コマンドの権限
 # --------------------------------------------------------------------------- #
-def _command_source() -> ast.Module:
-    return ast.parse((ROOT / "cogs" / "backup.py").read_text(encoding="utf-8"))
+def _command_source_text() -> str:
+    """`cogs/backup/` パッケージの全モジュールを連結したソース。"""
+    return "\n".join(path.read_text(encoding="utf-8") for path in sorted((ROOT / "cogs" / "backup").glob("*.py")))
+
+
+def _command_functions() -> dict[str, ast.FunctionDef | ast.AsyncFunctionDef]:
+    """パッケージ内の全関数（権限デコレータの確認用）。"""
+    functions: dict[str, ast.FunctionDef | ast.AsyncFunctionDef] = {}
+    for path in sorted((ROOT / "cogs" / "backup").glob("*.py")):
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        for node in ast.walk(tree):
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                functions.setdefault(node.name, node)
+    return functions
 
 
 def _decorator_names(node: ast.FunctionDef) -> set[str]:
@@ -393,10 +405,7 @@ def _decorator_names(node: ast.FunctionDef) -> set[str]:
 
 
 def test_delete_command_is_guild_owner_only_and_others_need_manage_guild():
-    tree = _command_source()
-    functions = {
-        node.name: node for node in ast.walk(tree) if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
-    }
+    functions = _command_functions()
     delete = functions["delete_command"]
     names = _decorator_names(delete)
     assert "guild_owner_only" in names
@@ -414,7 +423,7 @@ def test_delete_command_is_guild_owner_only_and_others_need_manage_guild():
 
 
 def test_delete_view_is_persistent_and_checks_owner_every_press():
-    source = (ROOT / "cogs" / "backup.py").read_text(encoding="utf-8")
+    source = _command_source_text()
     assert "timeout=None" in source
     assert "backup:delete:confirm" in source and "backup:delete:cancel" in source
     # 押されたときに、その場の guild.owner_id で再確認する。
@@ -540,14 +549,20 @@ def test_hash_ignores_channel_and_overwrite_order():
     assert backup.payload_hash(one) != backup.payload_hash(changed)
 
 
-def _loaded_cog_module():
-    """Bot が実際にロードした `cogs.backup` モジュール。
+def _patch_cog_module(monkeypatch, name: str, value) -> None:
+    """`cogs.backup` パッケージ内で `name` を持つモジュールすべてを差し替える。
 
-    discord.py の `load_extension()` はモジュールを再実行して `sys.modules` を
-    置き換えるため、テストの先頭で import したものとは別の関数オブジェクトになる。
-    Cog が使っているモジュールを直接差し替える。
+    パッケージ分割後は関数が自分のモジュールのグローバルを見るため、呼び出し元の
+    モジュールだけを差し替えると Cog まで届かない。
     """
-    return sys.modules["cogs.backup"]
+    targets = [
+        module
+        for key, module in list(sys.modules.items())
+        if (key == "cogs.backup" or key.startswith("cogs.backup.")) and hasattr(module, name)
+    ]
+    assert targets, name
+    for module in targets:
+        monkeypatch.setattr(module, name, value)
 
 
 async def test_prefix_typo_does_not_create_a_backup(bot, db, monkeypatch):
@@ -562,7 +577,7 @@ async def test_prefix_typo_does_not_create_a_backup(bot, db, monkeypatch):
         calls.append("reply")
 
     monkeypatch.setattr(cog, "_create", fake_create)
-    monkeypatch.setattr(_loaded_cog_module(), "personal_reply", fake_reply)
+    _patch_cog_module(monkeypatch, "personal_reply", fake_reply)
 
     ctx = SimpleNamespace(guild=SimpleNamespace(id=GUILD), subcommand_passed="ls", interaction=None)
     await cog.backup_group.callback(cog, ctx)
@@ -587,7 +602,7 @@ async def test_list_pages_reach_every_backup(bot, db, monkeypatch):
     async def capture(ctx, *_args, **kwargs):
         embeds.append(kwargs["embed"])
 
-    monkeypatch.setattr(_loaded_cog_module(), "personal_reply", capture)
+    _patch_cog_module(monkeypatch, "personal_reply", capture)
     ctx = SimpleNamespace(guild=SimpleNamespace(id=GUILD), interaction=None)
 
     await cog.list_command.callback(cog, ctx, 1)
@@ -616,7 +631,7 @@ async def test_create_records_audit_even_if_the_reply_fails(bot, db, monkeypatch
     async def boom(*_args, **_kwargs):
         raise RuntimeError("reply failed")
 
-    monkeypatch.setattr(_loaded_cog_module(), "personal_reply", boom)
+    _patch_cog_module(monkeypatch, "personal_reply", boom)
     ctx = SimpleNamespace(
         guild=guild,
         author=SimpleNamespace(id=7, __str__=lambda self: "管理者"),
@@ -650,7 +665,7 @@ async def test_record_audit_returns_none_when_logging_is_off(db):
     assert await backup.record_created(db, GUILD, snapshot, actor_id=1, actor_name="管理者") is None
     assert await backup.record_audit(db, GUILD, "backup_delete", detail={}) is None
     # 記録の直前に設定を読み直してから通知する（古い宛先に送らない）。
-    source = (ROOT / "cogs" / "backup.py").read_text(encoding="utf-8")
+    source = _command_source_text()
     assert "live = await audit_service.get_config" in source
 
 
@@ -662,10 +677,10 @@ def test_generic_check_failure_stays_japanese_and_custom_message_is_used():
 
 
 def _function_node(name: str) -> ast.FunctionDef | ast.AsyncFunctionDef:
-    for node in ast.walk(_command_source()):
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name == name:
-            return node
-    raise AssertionError(f"{name} が見つかりません")
+    try:
+        return _command_functions()[name]
+    except KeyError as exc:
+        raise AssertionError(f"{name} が見つかりません") from exc
 
 
 def _defer_is_ephemeral(node: ast.FunctionDef | ast.AsyncFunctionDef) -> bool:
@@ -698,7 +713,7 @@ async def test_show_keeps_the_highest_roles_when_names_are_long(bot, db, monkeyp
     async def capture(ctx, *_args, **kwargs):
         embeds.append(kwargs["embed"])
 
-    monkeypatch.setattr(_loaded_cog_module(), "personal_reply", capture)
+    _patch_cog_module(monkeypatch, "personal_reply", capture)
     ctx = SimpleNamespace(guild=SimpleNamespace(id=GUILD), interaction=None)
     await cog.show_command.callback(cog, ctx, snapshot.id)
     embed = embeds[-1]
@@ -715,6 +730,6 @@ async def test_show_keeps_the_highest_roles_when_names_are_long(bot, db, monkeyp
 
 
 def test_owner_is_rechecked_after_claiming_the_confirmation():
-    source = (ROOT / "cogs" / "backup.py").read_text(encoding="utf-8")
+    source = _command_source_text()
     # 押されたとき（`_ensure_guild_owner`）と、取得したあとの削除直前の 2 回確認する。
     assert source.count("interaction.user.id != interaction.guild.owner_id") >= 2

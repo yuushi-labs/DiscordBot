@@ -954,7 +954,7 @@ Embed の説明文に収める（UX 改善④）。実装は `services/sticky.py
 #### 5. アーキテクチャ・スキーマ
 
 - `services/backup.py`（`discord` 非依存）に保存・取得・枠の管理・設定・期限判定を置き、
-  `cogs/backup.py` はスナップショットの組み立て（`cogs/ui.snapshot_payload`）・Embed・
+  `cogs/backup/` はスナップショットの組み立て（`cogs/ui.snapshot_payload`）・Embed・
   コマンド・確認 View だけを持つ。`/setup` ダッシュボードの「今すぐ構成バックアップ」も
   同じ `create_snapshot()` を通す（3 枠・サイズ上限を守る）。
 - スキーマ **v16**。`backups` に `kind`（既定 `manual`）・`created_by`・`payload_hash`（SHA-256）・

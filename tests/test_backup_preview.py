@@ -25,6 +25,33 @@ GUILD = 100
 OTHER_GUILD = 200
 
 
+def _patch_personal_reply(monkeypatch, capture) -> None:
+    """`cogs.backup` パッケージ内で `personal_reply` を持つモジュールをすべて差し替える。"""
+    targets = [
+        module
+        for key, module in list(sys.modules.items())
+        if (key == "cogs.backup" or key.startswith("cogs.backup.")) and hasattr(module, "personal_reply")
+    ]
+    assert targets
+    for module in targets:
+        monkeypatch.setattr(module, "personal_reply", capture)
+
+
+def _cog_sources() -> list[Path]:
+    """`cogs/backup/` パッケージの各モジュール。"""
+    return sorted((ROOT / "cogs" / "backup").glob("*.py"))
+
+
+def _cog_functions() -> dict[str, ast.FunctionDef | ast.AsyncFunctionDef]:
+    functions: dict[str, ast.FunctionDef | ast.AsyncFunctionDef] = {}
+    for path in _cog_sources():
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        for node in ast.walk(tree):
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                functions.setdefault(node.name, node)
+    return functions
+
+
 # --------------------------------------------------------------------------- #
 # テスト用の payload
 # --------------------------------------------------------------------------- #
@@ -457,7 +484,7 @@ async def test_preview_command_writes_nothing_to_the_database_or_discord(bot, db
     async def capture(ctx, *_args, **kwargs):
         embeds.append(kwargs["embed"])
 
-    monkeypatch.setattr(sys.modules["cogs.backup"], "personal_reply", capture)
+    _patch_personal_reply(monkeypatch, capture)
     guild = _fake_guild()
     author = SimpleNamespace(
         id=2,
@@ -481,11 +508,7 @@ async def test_preview_command_writes_nothing_to_the_database_or_discord(bot, db
 
 def test_preview_path_calls_no_write_or_mutation_function():
     """プレビュー経路のコードに、DB・Discord の書き込み呼び出しが無いことを構文で確かめる。"""
-    source = (ROOT / "cogs" / "backup.py").read_text(encoding="utf-8")
-    tree = ast.parse(source)
-    functions = {
-        node.name: node for node in ast.walk(tree) if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
-    }
+    functions = _cog_functions()
     forbidden = {
         "create_snapshot",
         "create_auto_snapshot",
@@ -539,10 +562,7 @@ def test_preview_and_diff_are_manage_guild_hybrid_commands(bot):
     names = {command.qualified_name for command in cog.walk_commands()}
     assert {"backup preview", "backup diff"} <= names
 
-    tree = ast.parse((ROOT / "cogs" / "backup.py").read_text(encoding="utf-8"))
-    functions = {
-        node.name: node for node in ast.walk(tree) if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
-    }
+    functions = _cog_functions()
     for name in ("preview_command", "diff_command"):
         decorators: set[str] = set()
         for decorator in functions[name].decorator_list:
@@ -560,7 +580,7 @@ async def test_unknown_backup_id_is_reported_without_writing(bot, db, monkeypatc
     async def capture(ctx, *_args, **kwargs):
         embeds.append(kwargs["embed"])
 
-    monkeypatch.setattr(sys.modules["cogs.backup"], "personal_reply", capture)
+    _patch_personal_reply(monkeypatch, capture)
     ctx = SimpleNamespace(
         guild=_fake_guild(),
         author=SimpleNamespace(id=2, top_role=SimpleNamespace(position=5), guild_permissions=None),
