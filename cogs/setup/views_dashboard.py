@@ -264,7 +264,9 @@ class ChecklistView(discord.ui.View):
                 view=ChecklistView(self.bot),
             )
         except Exception:
-            logger.exception("ダッシュボードのエラー表示を更新できませんでした guild=%s", getattr(interaction.guild, "id", None))
+            logger.exception(
+                "ダッシュボードのエラー表示を更新できませんでした guild=%s", getattr(interaction.guild, "id", None)
+            )
 
 
 # --------------------------------------------------------------------------- #
