@@ -37,19 +37,14 @@ def _patch_personal_reply(monkeypatch, capture) -> None:
         monkeypatch.setattr(module, "personal_reply", capture)
 
 
-def _cog_sources() -> list[Path]:
-    """`cogs/backup/` パッケージの各モジュール。"""
-    return sorted((ROOT / "cogs" / "backup").glob("*.py"))
-
-
 def _cog_functions() -> dict[str, ast.FunctionDef | ast.AsyncFunctionDef]:
-    functions: dict[str, ast.FunctionDef | ast.AsyncFunctionDef] = {}
-    for path in _cog_sources():
-        tree = ast.parse(path.read_text(encoding="utf-8"))
-        for node in ast.walk(tree):
-            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                functions.setdefault(node.name, node)
-    return functions
+    """`commands_restore.py` の `RestoreCommandsMixin` が定義するメソッド。"""
+    path = ROOT / "cogs" / "backup" / "commands_restore.py"
+    tree = ast.parse(path.read_text(encoding="utf-8"))
+    mixin = next(
+        node for node in ast.walk(tree) if isinstance(node, ast.ClassDef) and node.name == "RestoreCommandsMixin"
+    )
+    return {node.name: node for node in mixin.body if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))}
 
 
 # --------------------------------------------------------------------------- #

@@ -25,9 +25,9 @@ async def audit_event(
 ) -> None:
     """詳細監査ログが ON のギルドだけ記録し、必要なら管理ログチャンネルへも送る。
 
-    保存・設定変更・削除のあとは、Discord への返信より先にこれを呼ぶ（返信が失敗しても
-    記録が残るように）。バックアップの作成は `/backup create` と `/setup` の
-    ダッシュボードの両方から来るため、記録もここに 1 つだけ置く。
+    保存・設定変更・削除・復元のあとは、Discord への返信より先にこれを呼ぶ（返信が失敗しても
+    記録が残るように）。手動バックアップの作成の監査記録は `/backup create` と `/setup` の
+    ダッシュボードの共通経路である `services/backup.py` の `record_created()` が扱う。
     """
     config = await backup_service.record_audit(
         bot.db,
