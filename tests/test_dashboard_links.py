@@ -77,7 +77,7 @@ def test_dashboard_public_url_uses_settings_values(tmp_path: Path):
 def test_dashboard_embed_explains_admin_and_member_use():
     embed = dashboard_embed("https://bot.tkit.fyi", public=True)
     text = "\n".join(f"{(field.name or '')} {(field.value or '')}" for field in embed.fields)
-    assert "https://bot.tkit.fyi" in (embed.description or "")
+    assert embed.description == "ブラウザから開く管理画面です: https://bot.tkit.fyi"
     assert "サーバー管理者" in text
     assert "一般メンバー" in text
     assert "/setup" in text

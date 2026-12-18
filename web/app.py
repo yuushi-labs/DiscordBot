@@ -19,7 +19,7 @@ from collections.abc import Callable, Mapping
 from contextlib import asynccontextmanager, suppress
 from pathlib import Path
 from typing import Any
-from urllib.parse import quote, urlencode
+from urllib.parse import quote, urlencode, urlsplit
 
 from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.encoders import jsonable_encoder
@@ -689,6 +689,40 @@ async def apply_guild_settings(
     )
 
 
+def _safe_redirect_url(target: str, *, default: str = "/") -> str:
+    """`RedirectResponse` に渡すリダイレクト先を同一サイト内の相対パスに限定する。
+
+    外部サイトへのオープンリダイレクト（CWE-601）を防ぐため、次をすべて満たす値だけを通す。
+
+    - `/` で始まる（`https://...` や `javascript:...` などの絶対 URL を拒否する）
+    - `//` で始まらない（`//evil.example` のようなプロトコル相対 URL を拒否する）
+    - バックスラッシュ `\\` を含まない（ブラウザは `\\` を `/` として扱うことがあり、`/\\evil.example` が外部へ抜ける）
+    - 改行・タブを含む制御文字（0x00–0x1F, 0x7F）を含まない（ヘッダーへの注入も防ぐ）
+    - `urlsplit` の結果に scheme や netloc を持たない
+
+    不正な値は `default`（既定 `/`）を返す。許可した値も `urlsplit` の `path` と `query` から
+    常に `/` 始まりで組み直す（フラグメントなどは落とす）。
+    """
+    if not target or not target.startswith("/") or target.startswith("//"):
+        return default
+    if "\\" in target:
+        return default
+    if any(ord(char) < 0x20 or ord(char) == 0x7F for char in target):
+        return default
+    parts = urlsplit(target)
+    if parts.scheme or parts.netloc or parts.path.startswith("//"):
+        return default
+    rebuilt = "/" + parts.path.lstrip("/")
+    if parts.query:
+        rebuilt = rebuilt + "?" + parts.query
+    return rebuilt
+
+
+def _redirect(target: str, *, default: str = "/") -> RedirectResponse:
+    """同一サイト内への 302 リダイレクトを返す。URL は `_safe_redirect_url` で検証する。"""
+    return RedirectResponse(_safe_redirect_url(target, default=default), status_code=302)
+
+
 def create_app(
     *,
     settings: WebSettings | None = None,
@@ -1063,7 +1097,7 @@ def create_app(
     # -------------------------------------------------------------------- auth
     def redirect_login_error(request: Request, code: str) -> RedirectResponse:
         """ログイン失敗の戻り先。`state` Cookie は成否にかかわらず消す（再利用させない）。"""
-        response = RedirectResponse(f"/login?error={code}", status_code=302)
+        response = _redirect(f"/login?error={code}")
         response.delete_cookie(STATE_COOKIE_NAME, path="/", secure=cookie_secure(request))
         return response
 
@@ -1073,7 +1107,7 @@ def create_app(
     async def login_page(request: Request, error: str | None = None) -> Response:
         session = await current_session(request)
         if session is not None:
-            return RedirectResponse("/", status_code=302)
+            return _redirect("/")
         return templates.TemplateResponse(
             request=request,
             name="login.html",
@@ -1089,7 +1123,7 @@ def create_app(
     @app.get("/auth/login")
     async def auth_login(request: Request) -> RedirectResponse:
         if not web_settings.oauth_configured:
-            return RedirectResponse("/login?error=not_configured", status_code=302)
+            return _redirect("/login?error=not_configured")
         state = new_state()
         response = RedirectResponse(oauth.authorize_url(state), status_code=302)
         response.set_cookie(STATE_COOKIE_NAME, state, **state_cookie_kwargs(request))
@@ -1142,7 +1176,7 @@ def create_app(
         await sessions.delete_user_sessions(db(request), session.user_id)
         session_id = await store_session(request, session)
         cookie_value = sign_session_id(session_id, app.state.session_secret)
-        response = RedirectResponse("/", status_code=302)
+        response = _redirect("/")
         response.delete_cookie(STATE_COOKIE_NAME, path="/", secure=cookie_secure(request))
         response.set_cookie(COOKIE_NAME, cookie_value, **session_cookie_kwargs(request))
         logger.info(
@@ -1187,7 +1221,7 @@ def create_app(
         token = str(form.get("token", ""))
         if not hmac.compare_digest(token.encode("utf-8"), web_settings.dev_token.encode("utf-8")):
             logger.warning("開発用ログインに失敗しました ip=%s", ip)
-            return RedirectResponse("/login?error=dev_token", status_code=302)
+            return _redirect("/login?error=dev_token")
         known = {int(guild_id) for guild_id in bot_bridge.guild_ids()}
         guilds = [
             {"id": str(guild["id"]), "name": str(guild.get("name", "")), "icon": None}
@@ -1215,7 +1249,7 @@ def create_app(
                     actor_id="dev",
                     dev=True,
                 )
-        response = RedirectResponse("/", status_code=302)
+        response = _redirect("/")
         response.set_cookie(
             COOKIE_NAME,
             sign_session_id(session_id, app.state.session_secret),
@@ -1256,7 +1290,7 @@ def create_app(
         session_id = load_session_id(request.cookies.get(COOKIE_NAME), app.state.session_secret)
         if session_id and request.app.state.db is not None:
             await sessions.delete(request.app.state.db, session_id)
-        response = RedirectResponse("/login", status_code=302)
+        response = _redirect("/login")
         response.delete_cookie(COOKIE_NAME, path="/", secure=cookie_secure(request))
         return response
 
@@ -1522,7 +1556,7 @@ def create_app(
         try:
             ai_changed_fields = ai_changes_from_base(form, payload)
         except ValueError as error:
-            return RedirectResponse(f"/guilds/{guild_id}/settings?error={quote(str(error))}", status_code=302)
+            return _redirect(f"/guilds/{guild_id}/settings?error={quote(str(error))}")
         payload = {key: value for key, value in payload.items() if key not in AI_FORM_KEYS or key in ai_changed_fields}
         payload["thresholds"] = {
             key: form.get(f"threshold_{key}") for key in STAGE_LABELS if form.get(f"threshold_{key}") not in (None, "")
@@ -1549,39 +1583,35 @@ def create_app(
                 ):
                     payload.pop(key)
         except ValueError as error:
-            return RedirectResponse(f"/guilds/{guild_id}/settings?error={quote(str(error))}", status_code=302)
+            return _redirect(f"/guilds/{guild_id}/settings?error={quote(str(error))}")
         # ドライラン OFF（隔離の実発動）を含め、付与系の設定はここで認可する。
         # 保存トランザクション内でも同じ状態で再確認する（下の dry_run_disable_authorized）。
         can_assign = role_validation.can_assign_role_hierarchy(guild, dev=session.dev)
         if role_settings_changed(current, payload) and not role_validation.can_change_role_settings(
             guild, dev=session.dev
         ):
-            return RedirectResponse(
-                f"/guilds/{guild_id}/settings?error={quote('ロールの設定変更には管理者、または「サーバー管理」と「ロールの管理」の両方の権限が必要です。')}",
-                status_code=302,
+            return _redirect(
+                f"/guilds/{guild_id}/settings?error={quote('ロールの設定変更には管理者、または「サーバー管理」と「ロールの管理」の両方の権限が必要です。')}"
             )
         if quarantine_changed(current, payload) and not can_assign:
             # 隔離ロールは実際に対象者へ付与する。低位の権限保持者が指定すると
             # 自分より上のロール・非公開チャンネル閲覧ロールを隔離という形で配れてしまう。
-            return RedirectResponse(
-                f"/guilds/{guild_id}/settings?error={quote('隔離ロールの変更は管理者（Administrator）だけが行えます。')}",
-                status_code=302,
+            return _redirect(
+                f"/guilds/{guild_id}/settings?error={quote('隔離ロールの変更は管理者（Administrator）だけが行えます。')}"
             )
         if role_validation.dry_run_disable_needs_admin(current, payload) and not can_assign:
             # 隔離ロールは未変更でも、お試し監視を OFF にすると隔離が実際に動き出す。
-            return RedirectResponse(
-                f"/guilds/{guild_id}/settings?error={quote('お試し監視を OFF にするには管理者（Administrator）だけが行えます。')}",
-                status_code=302,
+            return _redirect(
+                f"/guilds/{guild_id}/settings?error={quote('お試し監視を OFF にするには管理者（Administrator）だけが行えます。')}"
             )
         try:
             ai_changed = ai_settings_changed(current, payload)
         except ValueError as error:
-            return RedirectResponse(f"/guilds/{guild_id}/settings?error={quote(str(error))}", status_code=302)
+            return _redirect(f"/guilds/{guild_id}/settings?error={quote(str(error))}")
         if ai_changed and not can_assign:
             # AI 監視は外部への本文送信と自動処置を伴うため、管理者だけが切り替えられる。
-            return RedirectResponse(
-                f"/guilds/{guild_id}/settings?error={quote('AI モデレーションの設定変更は管理者（Administrator）だけが行えます。')}",
-                status_code=302,
+            return _redirect(
+                f"/guilds/{guild_id}/settings?error={quote('AI モデレーションの設定変更は管理者（Administrator）だけが行えます。')}"
             )
         try:
             await apply_guild_settings(
@@ -1615,8 +1645,8 @@ def create_app(
                 },
             )
         except ValueError as error:
-            return RedirectResponse(f"/guilds/{guild_id}/settings?error={quote(str(error))}", status_code=302)
-        return RedirectResponse(f"/guilds/{guild_id}/settings?saved=1", status_code=302)
+            return _redirect(f"/guilds/{guild_id}/settings?error={quote(str(error))}")
+        return _redirect(f"/guilds/{guild_id}/settings?saved=1")
 
     @app.get("/guilds/{guild_id}/welcome", response_class=HTMLResponse)
     async def welcome_page(request: Request, guild_id: int, session: Session = Depends(page_session)) -> HTMLResponse:
@@ -1718,8 +1748,8 @@ def create_app(
                 **fields,
             )
         except ValueError as error:
-            return RedirectResponse(f"/guilds/{guild_id}/welcome?error={quote(str(error))}", status_code=302)
-        return RedirectResponse(f"/guilds/{guild_id}/welcome?saved=1", status_code=302)
+            return _redirect(f"/guilds/{guild_id}/welcome?error={quote(str(error))}")
+        return _redirect(f"/guilds/{guild_id}/welcome?saved=1")
 
     # --------------------------------------------------------- ロールパネル（Web）
     ROLE_PANEL_MODE_LABELS = {"single": "1 つだけ選べる", "multi": "複数選べる"}
@@ -1810,7 +1840,7 @@ def create_app(
         not_found = f"{back}?error={quote('パネルが見つかりません（削除された可能性があります）。')}"
         panel = await rolepanel_service.get_panel_by_short_id(database, guild_id, panel_id)
         if panel is None:
-            return RedirectResponse(not_found, status_code=302)
+            return _redirect(not_found)
         try:
             title = rolepanel_service.clean_title(str(form.get("title") or ""))
             description = rolepanel_service.clean_description(str(form.get("description") or ""))
@@ -1818,32 +1848,27 @@ def create_app(
             roles_submitted = form.get("roles_present") not in (None, "")
             new_role_ids = _form_id_list(form, "role_ids", field_name="ロール")
         except ValueError as error:
-            return RedirectResponse(f"{back}?error={quote(str(error))}", status_code=302)
+            return _redirect(f"{back}?error={quote(str(error))}")
         if roles_submitted and not new_role_ids:
-            return RedirectResponse(
-                f"{back}?error={quote('ロールを 1 つ以上選んでください。パネル自体を消すには「パネルを削除」を使ってください。')}",
-                status_code=302,
+            return _redirect(
+                f"{back}?error={quote('ロールを 1 つ以上選んでください。パネル自体を消すには「パネルを削除」を使ってください。')}"
             )
         roles_changed = roles_submitted and not role_validation.ids_equal(new_role_ids, panel.role_ids)
         text_changed = (title, description, mode) != (panel.title, panel.description, panel.mode)
         if not roles_changed and not text_changed:
-            return RedirectResponse(f"{back}?saved=unchanged", status_code=302)
+            return _redirect(f"{back}?saved=unchanged")
         if text_changed and not role_validation.can_change_role_settings(guild, dev=session.dev):
-            return RedirectResponse(
-                f"{back}?error={quote('パネルの編集には管理者、または「サーバー管理」と「ロールの管理」の両方の権限が必要です。')}",
-                status_code=302,
+            return _redirect(
+                f"{back}?error={quote('パネルの編集には管理者、または「サーバー管理」と「ロールの管理」の両方の権限が必要です。')}"
             )
         if roles_changed:
             if not role_validation.can_assign_role_hierarchy(guild, dev=session.dev):
-                return RedirectResponse(
-                    f"{back}?error={quote('配布するロールの変更は管理者（Administrator）だけが行えます。')}",
-                    status_code=302,
+                return _redirect(
+                    f"{back}?error={quote('配布するロールの変更は管理者（Administrator）だけが行えます。')}"
                 )
             problems = role_validation.grant_role_problems(bot_bridge.find_guild(guild_id), new_role_ids)
             if problems:
-                return RedirectResponse(
-                    f"{back}?error={quote('ロールを変更できません: ' + ' / '.join(problems))}", status_code=302
-                )
+                return _redirect(f"{back}?error={quote('ロールを変更できません: ' + ' / '.join(problems))}")
         try:
             updated = await rolepanel_service.update_panel(
                 database,
@@ -1881,10 +1906,10 @@ def create_app(
                 },
             )
         except ValueError as error:
-            return RedirectResponse(f"{back}?error={quote(str(error))}", status_code=302)
+            return _redirect(f"{back}?error={quote(str(error))}")
         if updated is None:
-            return RedirectResponse(not_found, status_code=302)
-        return RedirectResponse(f"{back}?saved=1", status_code=302)
+            return _redirect(not_found)
+        return _redirect(f"{back}?saved=1")
 
     @app.post("/guilds/{guild_id}/rolepanel/{panel_id}/delete")
     async def rolepanel_delete(
@@ -1899,17 +1924,13 @@ def create_app(
         guild = await write_guild_access(session, guild_id)
         back = f"/guilds/{guild_id}/rolepanel"
         if not role_validation.can_change_role_settings(guild, dev=session.dev):
-            return RedirectResponse(
-                f"{back}?error={quote('パネルの削除には管理者、または「サーバー管理」と「ロールの管理」の両方の権限が必要です。')}",
-                status_code=302,
+            return _redirect(
+                f"{back}?error={quote('パネルの削除には管理者、または「サーバー管理」と「ロールの管理」の両方の権限が必要です。')}"
             )
         database = db(request)
         panel = await rolepanel_service.get_panel_by_short_id(database, guild_id, panel_id)
         if panel is None:
-            return RedirectResponse(
-                f"{back}?error={quote('すでに削除されています（別の操作で消えた可能性があります）。')}",
-                status_code=302,
-            )
+            return _redirect(f"{back}?error={quote('すでに削除されています（別の操作で消えた可能性があります）。')}")
         deleted = await rolepanel_service.delete_panel(
             database,
             panel.message_id,
@@ -1931,11 +1952,8 @@ def create_app(
             },
         )
         if not deleted:
-            return RedirectResponse(
-                f"{back}?error={quote('すでに削除されています（別の操作で消えた可能性があります）。')}",
-                status_code=302,
-            )
-        return RedirectResponse(f"{back}?deleted=1", status_code=302)
+            return _redirect(f"{back}?error={quote('すでに削除されています（別の操作で消えた可能性があります）。')}")
+        return _redirect(f"{back}?deleted=1")
 
     # ------------------------------------------------------------ チケット（Web）
     def ticket_rows(snapshot: dict[str, Any] | None, panels: list[ticket_service.TicketPanel]) -> list[dict[str, Any]]:
@@ -2034,13 +2052,13 @@ def create_app(
         try:
             log_channel_id = _require_int(form.get("log_channel_id"), field_name="ログチャンネル")
         except ValueError as error:
-            return RedirectResponse(f"{back}?error={quote(str(error))}", status_code=302)
+            return _redirect(f"{back}?error={quote(str(error))}")
         current = await guild_settings.get_settings(database, guild_id)
         if log_channel_id is not None:
             # Bot の `private_log_channel_problem()` と同じ規則（公開・確認不能は拒否）。
             problem = role_validation.private_log_channel_problem(bot_bridge.find_guild(guild_id), log_channel_id)
             if problem:
-                return RedirectResponse(f"{back}?error={quote(problem)}", status_code=302)
+                return _redirect(f"{back}?error={quote(problem)}")
         try:
             await guild_settings.update_settings(
                 database,
@@ -2061,8 +2079,8 @@ def create_app(
                 },
             )
         except ValueError as error:
-            return RedirectResponse(f"{back}?error={quote(str(error))}", status_code=302)
-        return RedirectResponse(f"{back}?saved=log_channel", status_code=302)
+            return _redirect(f"{back}?error={quote(str(error))}")
+        return _redirect(f"{back}?saved=log_channel")
 
     @app.post("/guilds/{guild_id}/tickets/{message_id}")
     async def tickets_panel_save(
@@ -2079,16 +2097,12 @@ def create_app(
         database = db(request)
         back = f"/guilds/{guild_id}/tickets"
         if not role_validation.can_manage_tickets(guild, dev=session.dev):
-            return RedirectResponse(
-                f"{back}?error={quote('チケットパネルの編集には管理者（Administrator）または「チャンネルを管理」権限が必要です。')}",
-                status_code=302,
+            return _redirect(
+                f"{back}?error={quote('チケットパネルの編集には管理者（Administrator）または「チャンネルを管理」権限が必要です。')}"
             )
         panel = await ticket_service.get_panel(database, message_id)
         if panel is None or panel.guild_id != int(guild_id):
-            return RedirectResponse(
-                f"{back}?error={quote('チケットパネルが見つかりません（削除された可能性があります）。')}",
-                status_code=302,
-            )
+            return _redirect(f"{back}?error={quote('チケットパネルが見つかりません（削除された可能性があります）。')}")
         try:
             original_title = ticket_service.clean_title(panel.title)
             original_description = ticket_service.clean_description(panel.description)
@@ -2097,20 +2111,18 @@ def create_app(
             roles_submitted = form.get("roles_present") not in (None, "")
             new_role_ids = _form_id_list(form, "support_role_ids", field_name="サポートロール")
         except ValueError as error:
-            return RedirectResponse(f"{back}?error={quote(str(error))}", status_code=302)
+            return _redirect(f"{back}?error={quote(str(error))}")
         support_changed = roles_submitted and not role_validation.ids_equal(new_role_ids, panel.support_role_ids)
         if support_changed:
             problems, _warnings = ticket_service.support_role_problems_from_snapshot(
                 bot_bridge.find_guild(guild_id), new_role_ids
             )
             if problems:
-                return RedirectResponse(
-                    f"{back}?error={quote('サポートロールを変更できません: ' + ' / '.join(problems))}", status_code=302
-                )
+                return _redirect(f"{back}?error={quote('サポートロールを変更できません: ' + ' / '.join(problems))}")
         title_value = None if title == original_title else title
         description_value = None if description == original_description else description
         if title_value is None and description_value is None and not support_changed:
-            return RedirectResponse(f"{back}?saved=unchanged", status_code=302)
+            return _redirect(f"{back}?saved=unchanged")
         try:
             updated = await ticket_service.update_panel(
                 database,
@@ -2148,13 +2160,10 @@ def create_app(
                 },
             )
         except ValueError as error:
-            return RedirectResponse(f"{back}?error={quote(str(error))}", status_code=302)
+            return _redirect(f"{back}?error={quote(str(error))}")
         if updated is None:
-            return RedirectResponse(
-                f"{back}?error={quote('チケットパネルが見つかりません（削除された可能性があります）。')}",
-                status_code=302,
-            )
-        return RedirectResponse(f"{back}?saved=panel", status_code=302)
+            return _redirect(f"{back}?error={quote('チケットパネルが見つかりません（削除された可能性があります）。')}")
+        return _redirect(f"{back}?saved=panel")
 
     @app.get("/guilds/{guild_id}/analytics", response_class=HTMLResponse)
     async def analytics_page(
@@ -2252,7 +2261,7 @@ def create_app(
         await write_guild_access(session, guild_id)
         detection = await detection_service.get(db(request), detection_id)
         if detection is None or detection.guild_id != guild_id:
-            return RedirectResponse(f"/guilds/{guild_id}/logs?error=not_found", status_code=302)
+            return _redirect(f"/guilds/{guild_id}/logs?error=not_found")
         # 検知の解除・危険度のリセット・監査ログを 1 つのトランザクションで行う。
         released_by = _to_int(session.user_id) or 0
         released = await detection_service.release_and_reset_heat(
@@ -2270,9 +2279,9 @@ def create_app(
             },
         )
         if not released:
-            return RedirectResponse(f"/guilds/{guild_id}/logs?error=already_released", status_code=302)
+            return _redirect(f"/guilds/{guild_id}/logs?error=already_released")
         # Web からは Discord 側のタイムアウト・隔離ロールを解除できないため、その旨を明示する。
-        return RedirectResponse(f"/guilds/{guild_id}/logs?released=web", status_code=302)
+        return _redirect(f"/guilds/{guild_id}/logs?released=web")
 
     # 機能設定の変更は、Discord 側のコマンドと同じ権限に合わせる（`/logging` `/levels`
     # `/starboard` `/sticky` はすべて `administrator=True`）。MANAGE_GUILD だけの保持者に
@@ -2284,7 +2293,7 @@ def create_app(
         return role_validation.can_assign_role_hierarchy(guild, dev=session.dev)
 
     def admin_only_redirect(guild_id: int, page: str) -> RedirectResponse:
-        return RedirectResponse(f"/guilds/{guild_id}/{page}?error={quote(ADMIN_ONLY_ERROR)}", status_code=302)
+        return _redirect(f"/guilds/{guild_id}/{page}?error={quote(ADMIN_ONLY_ERROR)}")
 
     def can_manage_server(guild: dict[str, Any], session: Session) -> bool:
         """サーバー全体の設定（抽選・定期アナウンス）を変えてよいか（`manage_guild` か管理者）。"""
@@ -2514,7 +2523,7 @@ def create_app(
                 database, guild_id, updated_by=_to_int(session.user_id), **fields
             )
         except ValueError as error:
-            return RedirectResponse(f"/guilds/{guild_id}/logging?error={quote(str(error))}", status_code=302)
+            return _redirect(f"/guilds/{guild_id}/logging?error={quote(str(error))}")
         if changes:
             change_lines = _change_lines(
                 LOGGING_LABELS,
@@ -2543,7 +2552,7 @@ def create_app(
                     )
                 except Exception:  # noqa: BLE001 - 記録の失敗で保存結果を変えない
                     logger.exception("監査ログを OFF にした操作を記録できませんでした guild=%s", guild_id)
-        return RedirectResponse(f"/guilds/{guild_id}/logging?saved=1", status_code=302)
+        return _redirect(f"/guilds/{guild_id}/logging?saved=1")
 
     @app.get("/guilds/{guild_id}/levels", response_class=HTMLResponse)
     async def levels_page(request: Request, guild_id: int, session: Session = Depends(page_session)):
@@ -2685,7 +2694,7 @@ def create_app(
             )
             changes.update(field_changes)
         except ValueError as error:
-            return RedirectResponse(f"/guilds/{guild_id}/levels?error={quote(str(error))}", status_code=302)
+            return _redirect(f"/guilds/{guild_id}/levels?error={quote(str(error))}")
         if changes:
             change_lines = _change_lines(LEVELS_LABELS, changes)
             # ON/OFF を Cog に委譲できたときは、Cog も同じ設定変更を監査記録するためイベントでは
@@ -2706,7 +2715,7 @@ def create_app(
             )
         # Bot 側の設定キャッシュ（30 秒）を捨てて、保存した値をすぐ使わせる。
         await bot_bridge.notify_config_changed("levels", guild_id)
-        return RedirectResponse(f"/guilds/{guild_id}/levels?saved=1", status_code=302)
+        return _redirect(f"/guilds/{guild_id}/levels?saved=1")
 
     @app.post("/guilds/{guild_id}/levels/rewards")
     async def levels_reward_add(request: Request, guild_id: int, session: Session = Depends(page_session)):
@@ -2740,7 +2749,7 @@ def create_app(
                 database, guild_id, level, role_id, created_by=_to_int(session.user_id)
             )
         except ValueError as error:
-            return RedirectResponse(f"/guilds/{guild_id}/levels?error={quote(str(error))}", status_code=302)
+            return _redirect(f"/guilds/{guild_id}/levels?error={quote(str(error))}")
         await touch_config(database, "levels", guild_id, session)
         summary = f"Lv{reward.level} の報酬ロールを設定: <@&{reward.role_id}>"
         await record_module_change(
@@ -2753,7 +2762,7 @@ def create_app(
             target_id=role_id,
             changes=[f"{'置き換え' if previous else '追加'}: Lv{reward.level} → ロール {reward.role_id}"],
         )
-        return RedirectResponse(f"/guilds/{guild_id}/levels?saved=1", status_code=302)
+        return _redirect(f"/guilds/{guild_id}/levels?saved=1")
 
     @app.post("/guilds/{guild_id}/levels/rewards/{level}/delete")
     async def levels_reward_delete(
@@ -2768,12 +2777,9 @@ def create_app(
         try:
             removed = await levels_service.remove_reward(database, guild_id, level)
         except ValueError as error:
-            return RedirectResponse(f"/guilds/{guild_id}/levels?error={quote(str(error))}", status_code=302)
+            return _redirect(f"/guilds/{guild_id}/levels?error={quote(str(error))}")
         if not removed:
-            return RedirectResponse(
-                f"/guilds/{guild_id}/levels?error={quote('そのレベルの報酬ロールは設定されていません。')}",
-                status_code=302,
-            )
+            return _redirect(f"/guilds/{guild_id}/levels?error={quote('そのレベルの報酬ロールは設定されていません。')}")
         await touch_config(database, "levels", guild_id, session)
         await record_module_change(
             database,
@@ -2784,7 +2790,7 @@ def create_app(
             summary=f"Lv{level} の報酬ロールを解除",
             changes=[f"解除: Lv{level}"],
         )
-        return RedirectResponse(f"/guilds/{guild_id}/levels?saved=1", status_code=302)
+        return _redirect(f"/guilds/{guild_id}/levels?saved=1")
 
     @app.get("/guilds/{guild_id}/starboard", response_class=HTMLResponse)
     async def starboard_page(request: Request, guild_id: int, session: Session = Depends(page_session)):
@@ -2850,7 +2856,7 @@ def create_app(
                 database, guild_id, updated_by=_to_int(session.user_id), **fields
             )
         except ValueError as error:
-            return RedirectResponse(f"/guilds/{guild_id}/starboard?error={quote(str(error))}", status_code=302)
+            return _redirect(f"/guilds/{guild_id}/starboard?error={quote(str(error))}")
         if changes:
             await record_module_change(
                 database,
@@ -2859,7 +2865,7 @@ def create_app(
                 action="starboard.update",
                 changes=_change_lines(STARBOARD_LABELS, changes),
             )
-        return RedirectResponse(f"/guilds/{guild_id}/starboard?saved=1", status_code=302)
+        return _redirect(f"/guilds/{guild_id}/starboard?saved=1")
 
     @app.post("/guilds/{guild_id}/starboard/channels")
     async def starboard_allow(request: Request, guild_id: int, session: Session = Depends(page_session)):
@@ -2887,11 +2893,10 @@ def create_app(
                 database, guild_id, channel_id, actor_id=_to_int(session.user_id)
             )
         except ValueError as error:
-            return RedirectResponse(f"/guilds/{guild_id}/starboard?error={quote(str(error))}", status_code=302)
+            return _redirect(f"/guilds/{guild_id}/starboard?error={quote(str(error))}")
         if not created:
-            return RedirectResponse(
-                f"/guilds/{guild_id}/starboard?error={quote('そのチャンネルはすでに転載対象に許可されています。')}",
-                status_code=302,
+            return _redirect(
+                f"/guilds/{guild_id}/starboard?error={quote('そのチャンネルはすでに転載対象に許可されています。')}"
             )
         if created:
             await touch_config(database, "starboard", guild_id, session)
@@ -2905,7 +2910,7 @@ def create_app(
                 target_id=channel_id,
                 changes=[f"転載対象に追加: {channel_id}"],
             )
-        return RedirectResponse(f"/guilds/{guild_id}/starboard?saved=1", status_code=302)
+        return _redirect(f"/guilds/{guild_id}/starboard?saved=1")
 
     @app.post("/guilds/{guild_id}/starboard/channels/{channel_id}/delete")
     async def starboard_disallow(
@@ -2918,15 +2923,11 @@ def create_app(
             return admin_only_redirect(guild_id, "starboard")
         database = db(request)
         if not 1 <= channel_id <= tuning.MAX_SNOWFLAKE:
-            return RedirectResponse(
-                f"/guilds/{guild_id}/starboard?error={quote('チャンネルの ID が正しくありません。')}",
-                status_code=302,
-            )
+            return _redirect(f"/guilds/{guild_id}/starboard?error={quote('チャンネルの ID が正しくありません。')}")
         removed = await starboard_service.disallow_channel(database, guild_id, channel_id)
         if not removed:
-            return RedirectResponse(
-                f"/guilds/{guild_id}/starboard?error={quote('そのチャンネルは転載対象に許可されていません。')}",
-                status_code=302,
+            return _redirect(
+                f"/guilds/{guild_id}/starboard?error={quote('そのチャンネルは転載対象に許可されていません。')}"
             )
         await touch_config(database, "starboard", guild_id, session)
         await record_module_change(
@@ -2939,7 +2940,7 @@ def create_app(
             target_id=channel_id,
             changes=[f"転載対象から削除: {channel_id}"],
         )
-        return RedirectResponse(f"/guilds/{guild_id}/starboard?saved=1", status_code=302)
+        return _redirect(f"/guilds/{guild_id}/starboard?saved=1")
 
     @app.get("/guilds/{guild_id}/sticky", response_class=HTMLResponse)
     async def sticky_page(request: Request, guild_id: int, session: Session = Depends(page_session)):
@@ -3005,7 +3006,7 @@ def create_app(
                 database, guild_id, updated_by=_to_int(session.user_id), **fields
             )
         except ValueError as error:
-            return RedirectResponse(f"/guilds/{guild_id}/sticky?error={quote(str(error))}", status_code=302)
+            return _redirect(f"/guilds/{guild_id}/sticky?error={quote(str(error))}")
         if changes:
             await record_module_change(
                 database, guild_id, session, action="sticky.update", changes=_change_lines(STICKY_LABELS, changes)
@@ -3016,8 +3017,8 @@ def create_app(
         await bot_bridge.notify_config_changed("sticky", guild_id)
         if problem is not None:
             # 設定は保存済み。貼り直しだけができなかったことを警告として伝える。
-            return RedirectResponse(f"/guilds/{guild_id}/sticky?saved=1&warning={quote(problem)}", status_code=302)
-        return RedirectResponse(f"/guilds/{guild_id}/sticky?saved=1", status_code=302)
+            return _redirect(f"/guilds/{guild_id}/sticky?saved=1&warning={quote(problem)}")
+        return _redirect(f"/guilds/{guild_id}/sticky?saved=1")
 
     @app.post("/guilds/{guild_id}/sticky/{channel_id}")
     async def sticky_save_one(
@@ -3032,9 +3033,8 @@ def create_app(
         database = db(request)
         action = str(form.get("action") or "save")
         if action not in {"save", "pause", "resume"}:
-            return RedirectResponse(
-                f"/guilds/{guild_id}/sticky?error={quote('操作が正しくありません。画面を再読み込みしてください。')}",
-                status_code=302,
+            return _redirect(
+                f"/guilds/{guild_id}/sticky?error={quote('操作が正しくありません。画面を再読み込みしてください。')}"
             )
         try:
             # 新規登録はフォームのチャンネル選択を使う（`/sticky/0` で送られてくる）。
@@ -3075,12 +3075,11 @@ def create_app(
                 )
                 summary = "固定メッセージを登録" if created else ("固定メッセージの本文を変更" if _changes else None)
         except ValueError as error:
-            return RedirectResponse(f"/guilds/{guild_id}/sticky?error={quote(str(error))}", status_code=302)
+            return _redirect(f"/guilds/{guild_id}/sticky?error={quote(str(error))}")
         if action in {"pause", "resume"} and summary is None:
             # すでにその状態、または他の管理者が先に削除した（何も変えていないのに成功にしない）。
-            return RedirectResponse(
-                f"/guilds/{guild_id}/sticky?error={quote('このチャンネルの固定メッセージは見つからないか、すでに同じ状態です。')}",
-                status_code=302,
+            return _redirect(
+                f"/guilds/{guild_id}/sticky?error={quote('このチャンネルの固定メッセージは見つからないか、すでに同じ状態です。')}"
             )
         if summary is not None:
             await touch_config(database, "sticky", guild_id, session)
@@ -3100,8 +3099,8 @@ def create_app(
             problem = await sync_sticky(guild_id, channel_id=channel_id)
         await bot_bridge.notify_config_changed("sticky", guild_id)
         if problem is not None:
-            return RedirectResponse(f"/guilds/{guild_id}/sticky?saved=1&warning={quote(problem)}", status_code=302)
-        return RedirectResponse(f"/guilds/{guild_id}/sticky?saved=1", status_code=302)
+            return _redirect(f"/guilds/{guild_id}/sticky?saved=1&warning={quote(problem)}")
+        return _redirect(f"/guilds/{guild_id}/sticky?saved=1")
 
     @app.post("/guilds/{guild_id}/sticky/{channel_id}/delete")
     async def sticky_delete(request: Request, guild_id: int, channel_id: int, session: Session = Depends(page_session)):
@@ -3129,7 +3128,7 @@ def create_app(
                 result = {"ok": False, "reason": "解除できませんでした。時間をおいて、もう一度やり直してください。"}
             if not result.get("ok"):
                 reason = str(result.get("reason") or "解除できませんでした。")
-                return RedirectResponse(f"/guilds/{guild_id}/sticky?error={quote(reason)}", status_code=302)
+                return _redirect(f"/guilds/{guild_id}/sticky?error={quote(reason)}")
             # Bot 側が登録削除と監査記録まで済ませている。Web の監査行だけ残す。
             await record_module_change(
                 database,
@@ -3142,7 +3141,7 @@ def create_app(
                 changes=[f"固定メッセージを解除: {channel_id}"],
                 audit_event=False,
             )
-            return RedirectResponse(f"/guilds/{guild_id}/sticky?saved=1", status_code=302)
+            return _redirect(f"/guilds/{guild_id}/sticky?saved=1")
         try:
             removed = await sticky_service.remove_sticky(
                 database,
@@ -3151,11 +3150,10 @@ def create_app(
                 expected_created_at=str(form.get("expected_created_at") or "") or None,
             )
         except ValueError as error:
-            return RedirectResponse(f"/guilds/{guild_id}/sticky?error={quote(str(error))}", status_code=302)
+            return _redirect(f"/guilds/{guild_id}/sticky?error={quote(str(error))}")
         if removed is None:
-            return RedirectResponse(
-                f"/guilds/{guild_id}/sticky?error={quote('そのチャンネルの固定メッセージは登録されていません（作り直された可能性があります）。')}",
-                status_code=302,
+            return _redirect(
+                f"/guilds/{guild_id}/sticky?error={quote('そのチャンネルの固定メッセージは登録されていません（作り直された可能性があります）。')}"
             )
         await touch_config(database, "sticky", guild_id, session)
         await record_module_change(
@@ -3169,7 +3167,7 @@ def create_app(
             changes=[f"固定メッセージを解除: {channel_id}"],
         )
         await bot_bridge.notify_config_changed("sticky", guild_id)
-        return RedirectResponse(f"/guilds/{guild_id}/sticky?saved=1", status_code=302)
+        return _redirect(f"/guilds/{guild_id}/sticky?saved=1")
 
     @app.get("/guilds/{guild_id}/backup", response_class=HTMLResponse)
     async def backup_page(request: Request, guild_id: int, session: Session = Depends(page_session)):
@@ -3229,16 +3227,15 @@ def create_app(
                 },
             )
         except bot_bridge.BotUnavailable as error:
-            return RedirectResponse(f"/guilds/{guild_id}/backup?error={quote(str(error))}", status_code=302)
+            return _redirect(f"/guilds/{guild_id}/backup?error={quote(str(error))}")
         except backup_service.BackupLimitReached as error:
-            return RedirectResponse(f"/guilds/{guild_id}/backup?error={quote(str(error))}", status_code=302)
+            return _redirect(f"/guilds/{guild_id}/backup?error={quote(str(error))}")
         except backup_service.PayloadTooLarge as error:
-            return RedirectResponse(f"/guilds/{guild_id}/backup?error={quote(str(error))}", status_code=302)
+            return _redirect(f"/guilds/{guild_id}/backup?error={quote(str(error))}")
         except Exception:  # noqa: BLE001 - 予期しない失敗は画面に定型文で返す
             logger.exception("Web からバックアップを作成できませんでした guild=%s", guild_id)
-            return RedirectResponse(
-                f"/guilds/{guild_id}/backup?error={quote('バックアップを作成できませんでした。時間をおいて、もう一度やり直してください。')}",
-                status_code=302,
+            return _redirect(
+                f"/guilds/{guild_id}/backup?error={quote('バックアップを作成できませんでした。時間をおいて、もう一度やり直してください。')}"
             )
         try:
             await dashboard.record(
@@ -3252,7 +3249,7 @@ def create_app(
             )
         except Exception:  # noqa: BLE001 - 監査記録の失敗で作成結果を変えない
             logger.exception("Web からのバックアップ作成を監査記録に残せませんでした guild=%s", guild_id)
-        return RedirectResponse(f"/guilds/{guild_id}/backup?saved=1", status_code=302)
+        return _redirect(f"/guilds/{guild_id}/backup?saved=1")
 
     @app.post("/guilds/{guild_id}/backup/config")
     async def backup_config_save(request: Request, guild_id: int, session: Session = Depends(page_session)):
@@ -3275,7 +3272,7 @@ def create_app(
                 updated_by=_to_int(session.user_id),
             )
         except ValueError as error:
-            return RedirectResponse(f"/guilds/{guild_id}/backup?error={quote(str(error))}", status_code=302)
+            return _redirect(f"/guilds/{guild_id}/backup?error={quote(str(error))}")
         if changes:
             await record_module_change(
                 database,
@@ -3293,7 +3290,7 @@ def create_app(
                     ),
                 ),
             )
-        return RedirectResponse(f"/guilds/{guild_id}/backup?saved=1", status_code=302)
+        return _redirect(f"/guilds/{guild_id}/backup?saved=1")
 
     # ---------------------------------------------------------- 認証パネル（Web）
     VERIFY_LABELS = {
@@ -3460,17 +3457,14 @@ def create_app(
                 unverified_role_id = _require_int(raw_unverified, field_name="未認証ロール")
             channel_id = _require_int(form.get("channel_id"), field_name="投稿チャンネル")
         except ValueError as error:
-            return RedirectResponse(f"{back}?error={quote(str(error))}", status_code=302)
+            return _redirect(f"{back}?error={quote(str(error))}")
         if verified_role_id is None:
-            return RedirectResponse(f"{back}?error={quote('認証済みロールを選んでください。')}", status_code=302)
+            return _redirect(f"{back}?error={quote('認証済みロールを選んでください。')}")
         if channel_id is None:
-            return RedirectResponse(
-                f"{back}?error={quote('パネルを投稿するテキストチャンネルを選んでください。')}", status_code=302
-            )
+            return _redirect(f"{back}?error={quote('パネルを投稿するテキストチャンネルを選んでください。')}")
         if not role_validation.can_change_role_settings(guild, dev=session.dev):
-            return RedirectResponse(
-                f"{back}?error={quote('認証パネルの設定には管理者、または「サーバー管理」と「ロールの管理」の両方の権限が必要です。')}",
-                status_code=302,
+            return _redirect(
+                f"{back}?error={quote('認証パネルの設定には管理者、または「サーバー管理」と「ロールの管理」の両方の権限が必要です。')}"
             )
         # 危険な権限・Bot の階層・予約ロールとの重なりは、保存時にも必ず検証する（保存が漏れても付与時に再検証）。
         problems = role_validation.grant_role_problems(
@@ -3480,35 +3474,28 @@ def create_app(
             # 外す側は「危険な権限を持つロール」「非公開チャンネル閲覧の上書き」も拒否する（厳格側）。
             problems += role_validation.grant_role_problems(snapshot, [unverified_role_id], label="未認証ロール")
         if problems:
-            return RedirectResponse(f"{back}?error={quote(' / '.join(problems))}", status_code=302)
+            return _redirect(f"{back}?error={quote(' / '.join(problems))}")
         if unverified_role_id is not None and unverified_role_id == verified_role_id:
-            return RedirectResponse(
-                f"{back}?error={quote('認証済みロールと未認証ロールに同じロールは指定できません。')}", status_code=302
-            )
+            return _redirect(f"{back}?error={quote('認証済みロールと未認証ロールに同じロールは指定できません。')}")
         settings_row = await guild_settings.get_settings(database, guild_id)
         if unverified_role_id is not None and unverified_role_id == settings_row.quarantine_role_id:
-            return RedirectResponse(
-                f"{back}?error={quote('未認証ロールに隔離ロールは指定できません（認証で隔離が解除されてしまうため）。')}",
-                status_code=302,
+            return _redirect(
+                f"{back}?error={quote('未認証ロールに隔離ロールは指定できません（認証で隔離が解除されてしまうため）。')}"
             )
         try:
             require_text_channel(guild_id, channel_id, label="投稿チャンネル")
         except ValueError as error:
-            return RedirectResponse(f"{back}?error={quote(str(error))}", status_code=302)
+            return _redirect(f"{back}?error={quote(str(error))}")
         if (verified_role_id, unverified_role_id) != (
             current.verified_role_id,
             current.unverified_role_id,
         ) and not role_validation.can_assign_role_hierarchy(guild, dev=session.dev):
             # 実行者が対象ロールより上位かを Web からは確認できないため、ロールの変更は管理者（Administrator）だけ。
-            return RedirectResponse(
-                f"{back}?error={quote('認証ロールの変更は管理者（Administrator）だけが行えます。')}",
-                status_code=302,
-            )
+            return _redirect(f"{back}?error={quote('認証ロールの変更は管理者（Administrator）だけが行えます。')}")
         # 認証済み⇔未認証の入れ替えを誤って拒否しないよう、保存後の組み合わせで判定する。
         if await role_conflicts.verify_pair_conflict_problem(database, guild_id, verified_role_id, unverified_role_id):
-            return RedirectResponse(
-                f"{back}?error={quote('認証パネルのロールが管理者/Mod・除外・隔離ロールと重なっています。設定を見直してください。')}",
-                status_code=302,
+            return _redirect(
+                f"{back}?error={quote('認証パネルのロールが管理者/Mod・除外・隔離ロールと重なっています。設定を見直してください。')}"
             )
         enabled = role_validation.flag_enabled(form.get("enabled"))
         try:
@@ -3528,7 +3515,7 @@ def create_app(
                 expect_updated_at=str(form.get("version") or ""),
             )
         except ValueError as error:
-            return RedirectResponse(f"{back}?error={quote(str(error))}", status_code=302)
+            return _redirect(f"{back}?error={quote(str(error))}")
         changes = _change_lines(
             VERIFY_LABELS,
             {
@@ -3562,7 +3549,7 @@ def create_app(
         if not settings.enabled:
             # 停止したら、停止前に出題した計算問題も無効にする（再開後に古い正解で通さない）。
             await verify_service.clear_guild_challenges(database, guild_id)
-        return RedirectResponse(f"{back}?saved=1", status_code=302)
+        return _redirect(f"{back}?saved=1")
 
     @app.post("/guilds/{guild_id}/verify/panel")
     async def verify_panel_publish(request: Request, guild_id: int, session: Session = Depends(page_session)):
@@ -3571,19 +3558,15 @@ def create_app(
         check_csrf(request, session, dict(form))
         guild = await write_guild_access(session, guild_id)
         if not role_validation.can_change_role_settings(guild, dev=session.dev):
-            return RedirectResponse(
-                f"/guilds/{guild_id}/verify?error={quote('パネルの送信には管理者、または「サーバー管理」と「ロールの管理」の両方の権限が必要です。')}",
-                status_code=302,
+            return _redirect(
+                f"/guilds/{guild_id}/verify?error={quote('パネルの送信には管理者、または「サーバー管理」と「ロールの管理」の両方の権限が必要です。')}"
             )
         database = db(request)
         current = await verify_service.get_settings(database, guild_id)
         if not current.configured:
-            return RedirectResponse(
-                f"/guilds/{guild_id}/verify?error={quote('先に認証済みロールを選んで保存してください。')}",
-                status_code=302,
-            )
+            return _redirect(f"/guilds/{guild_id}/verify?error={quote('先に認証済みロールを選んで保存してください。')}")
         if problem := _verify_channel_access_problem(session, guild, guild_id, current.channel_id, label="投稿先"):
-            return RedirectResponse(f"/guilds/{guild_id}/verify?error={quote(problem)}", status_code=302)
+            return _redirect(f"/guilds/{guild_id}/verify?error={quote(problem)}")
         # 移動すると旧パネルを削除するため、移動元も見られることを確かめる。
         if (
             current.posted
@@ -3595,11 +3578,10 @@ def create_app(
                 )
             )
         ):
-            return RedirectResponse(f"/guilds/{guild_id}/verify?error={quote(problem)}", status_code=302)
+            return _redirect(f"/guilds/{guild_id}/verify?error={quote(problem)}")
         if not bot_bridge.has_action_runner():
-            return RedirectResponse(
-                f"/guilds/{guild_id}/verify?error={quote('Bot が起動していないため、パネルを送信できません。Bot を起動してからもう一度お試しください。')}",
-                status_code=302,
+            return _redirect(
+                f"/guilds/{guild_id}/verify?error={quote('Bot が起動していないため、パネルを送信できません。Bot を起動してからもう一度お試しください。')}"
             )
         try:
             result = await bot_bridge.run_action(
@@ -3608,13 +3590,10 @@ def create_app(
             )
         except Exception as error:  # noqa: BLE001 - Bot 側の失敗は画面に理由を出す
             logger.exception("Web から認証パネルを送信できませんでした guild=%s", guild_id)
-            return RedirectResponse(
-                f"/guilds/{guild_id}/verify?error={quote(f'パネルを送信できませんでした: {error}')}",
-                status_code=302,
-            )
+            return _redirect(f"/guilds/{guild_id}/verify?error={quote(f'パネルを送信できませんでした: {error}')}")
         if not result.get("ok"):
             reason = str(result.get("reason") or "パネルを送信できませんでした。")
-            return RedirectResponse(f"/guilds/{guild_id}/verify?error={quote(reason)}", status_code=302)
+            return _redirect(f"/guilds/{guild_id}/verify?error={quote(reason)}")
         await record_module_change(
             database,
             guild_id,
@@ -3625,7 +3604,7 @@ def create_app(
             target_id=_to_int(result.get("message_id")),
             summary="パネルを送信 / 更新",
         )
-        return RedirectResponse(f"/guilds/{guild_id}/verify?saved=panel", status_code=302)
+        return _redirect(f"/guilds/{guild_id}/verify?saved=panel")
 
     @app.post("/guilds/{guild_id}/verify/delete")
     async def verify_panel_delete(request: Request, guild_id: int, session: Session = Depends(page_session)):
@@ -3634,20 +3613,17 @@ def create_app(
         check_csrf(request, session, dict(form))
         guild = await write_guild_access(session, guild_id)
         if not role_validation.can_change_role_settings(guild, dev=session.dev):
-            return RedirectResponse(
-                f"/guilds/{guild_id}/verify?error={quote('パネルの削除には管理者、または「サーバー管理」と「ロールの管理」の両方の権限が必要です。')}",
-                status_code=302,
+            return _redirect(
+                f"/guilds/{guild_id}/verify?error={quote('パネルの削除には管理者、または「サーバー管理」と「ロールの管理」の両方の権限が必要です。')}"
             )
         database = db(request)
         current = await verify_service.get_settings(database, guild_id)
         if not current.posted and not current.configured:
-            return RedirectResponse(
-                f"/guilds/{guild_id}/verify?error={quote('認証パネルが設置されていません。')}", status_code=302
-            )
+            return _redirect(f"/guilds/{guild_id}/verify?error={quote('認証パネルが設置されていません。')}")
         if problem := _verify_channel_access_problem(
             session, guild, guild_id, current.posted_channel_id, label="いまのパネル"
         ):
-            return RedirectResponse(f"/guilds/{guild_id}/verify?error={quote(problem)}", status_code=302)
+            return _redirect(f"/guilds/{guild_id}/verify?error={quote(problem)}")
         if bot_bridge.has_action_runner():
             try:
                 result = await bot_bridge.run_action(
@@ -3655,13 +3631,10 @@ def create_app(
                 )
             except Exception as error:  # noqa: BLE001 - Bot 側の失敗は画面に理由を出す
                 logger.exception("Web から認証パネルを削除できませんでした guild=%s", guild_id)
-                return RedirectResponse(
-                    f"/guilds/{guild_id}/verify?error={quote(f'パネルを削除できませんでした: {error}')}",
-                    status_code=302,
-                )
+                return _redirect(f"/guilds/{guild_id}/verify?error={quote(f'パネルを削除できませんでした: {error}')}")
             if not result.get("ok"):
                 reason = str(result.get("reason") or "パネルを削除できませんでした。")
-                return RedirectResponse(f"/guilds/{guild_id}/verify?error={quote(reason)}", status_code=302)
+                return _redirect(f"/guilds/{guild_id}/verify?error={quote(reason)}")
             warning = str(result.get("warning") or "")
             bot_deleted = True
         else:
@@ -3687,11 +3660,11 @@ def create_app(
             summary="パネルの削除",
         )
         if not bot_deleted:
-            return RedirectResponse(f"/guilds/{guild_id}/verify?deleted=offline", status_code=302)
+            return _redirect(f"/guilds/{guild_id}/verify?deleted=offline")
         url = f"/guilds/{guild_id}/verify?deleted=1"
         if warning:
             url += f"&warning={quote(warning)}"
-        return RedirectResponse(url, status_code=302)
+        return _redirect(url)
 
     # ---------------------------------------------------------- 自動ボイスチャンネル（Web）
     @app.get("/guilds/{guild_id}/tempvoice", response_class=HTMLResponse)
@@ -3791,9 +3764,8 @@ def create_app(
         check_csrf(request, session, payload)
         guild = await write_guild_access(session, guild_id)
         if not role_validation.can_manage_channels(guild, dev=session.dev):
-            return RedirectResponse(
-                f"/guilds/{guild_id}/tempvoice?error={quote('この設定の変更には管理者、または「チャンネルを管理」の権限が必要です。')}",
-                status_code=302,
+            return _redirect(
+                f"/guilds/{guild_id}/tempvoice?error={quote('この設定の変更には管理者、または「チャンネルを管理」の権限が必要です。')}"
             )
         database = db(request)
         back = f"/guilds/{guild_id}/tempvoice"
@@ -3808,9 +3780,9 @@ def create_app(
             max_rooms = tempvoice_service.validate_max_rooms(str(form.get("max_rooms") or ""))
             name_template = tempvoice_service.clean_name_template(str(form.get("name_template") or ""))
         except ValueError as error:
-            return RedirectResponse(f"{back}?error={quote(str(error))}", status_code=302)
+            return _redirect(f"{back}?error={quote(str(error))}")
         if hub_channel_id is None:
-            return RedirectResponse(f"{back}?error={quote('ハブ VC を選んでください。')}", status_code=302)
+            return _redirect(f"{back}?error={quote('ハブ VC を選んでください。')}")
         want_enabled = role_validation.flag_enabled(form.get("enabled"))
         hub_unchanged = current.hub_channel_id is not None and int(current.hub_channel_id) == int(hub_channel_id)
         hub_entry: dict[str, Any] | None = None
@@ -3819,7 +3791,7 @@ def create_app(
             try:
                 hub_entry = require_voice_channel(guild_id, hub_channel_id, label="ハブ VC")
             except ValueError as error:
-                return RedirectResponse(f"{back}?error={quote(str(error))}", status_code=302)
+                return _redirect(f"{back}?error={quote(str(error))}")
         if category_id is not None or panel_channel_id is not None:
             # 保存済みのハブを消したあとでも「OFF にする」だけで保存できるように、
             # カテゴリ・投稿先を変えるときだけ実在を確かめる。ただし ON にするときは、
@@ -3832,12 +3804,11 @@ def create_app(
                 ):
                     require_text_channel(guild_id, panel_channel_id, label="コントロールパネルの投稿先")
             except ValueError as error:
-                return RedirectResponse(f"{back}?error={quote(str(error))}", status_code=302)
+                return _redirect(f"{back}?error={quote(str(error))}")
         # 自動で作った部屋はハブにできない（片付けたときにハブごと消えるため）。
         if await tempvoice_service.get_room(database, hub_channel_id) is not None:
-            return RedirectResponse(
-                f"{back}?error={quote('自動で作られた部屋はハブ VC に指定できません。別のボイスチャンネルを選んでください。')}",
-                status_code=302,
+            return _redirect(
+                f"{back}?error={quote('自動で作られた部屋はハブ VC に指定できません。別のボイスチャンネルを選んでください。')}"
             )
         # 投稿先が空なら、ハブのカテゴリに投稿できるテキストチャンネルがあるか確かめる
         # （ハブを確認できない＝停止だけの保存のときは、そのまま保存する）。
@@ -3849,9 +3820,8 @@ def create_app(
                 if _is_text_entry(channel)
             )
             if category_of_hub is None or not fallback:
-                return RedirectResponse(
-                    f"{back}?error={quote('コントロールパネルの投稿先を選んでください（ハブ VC のカテゴリにテキストチャンネルがありません）。')}",
-                    status_code=302,
+                return _redirect(
+                    f"{back}?error={quote('コントロールパネルの投稿先を選んでください（ハブ VC のカテゴリにテキストチャンネルがありません）。')}"
                 )
         enabled = role_validation.flag_enabled(form.get("enabled"))
         delete_when_empty = role_validation.flag_enabled(form.get("delete_when_empty"))
@@ -3912,7 +3882,7 @@ def create_app(
                 },
             )
         except ValueError as error:
-            return RedirectResponse(f"{back}?error={quote(str(error))}", status_code=302)
+            return _redirect(f"{back}?error={quote(str(error))}")
         if changes:
             # Web の監査ログは `save_settings` が同じトランザクションで書くので、
             # ここでは詳細監査ログ（Discord 側）だけを残す。
@@ -3925,7 +3895,7 @@ def create_app(
                 changes=changes,
                 dashboard_log=False,
             )
-        return RedirectResponse(f"{back}?saved=1", status_code=302)
+        return _redirect(f"{back}?saved=1")
 
     # ------------------------------------------------- 機能設定（タグ・抽選・定期アナウンス）
     @app.get("/guilds/{guild_id}/tags", response_class=HTMLResponse)
@@ -3974,13 +3944,12 @@ def create_app(
             name = tag_service.clean_name(str(form.get("name") or ""))
             content = tag_service.clean_content(str(form.get("content") or ""))
         except ValueError as error:
-            return RedirectResponse(f"{back}?error={quote(str(error))}", status_code=302)
+            return _redirect(f"{back}?error={quote(str(error))}")
         author_id = _to_int(session.user_id) or 0
         existing = await tag_service.get_tag(database, guild_id, name)
         if existing is not None and existing.author_id != author_id and not can_moderate_tags(guild, session):
-            return RedirectResponse(
-                f"{back}?error={quote('`' + name + '` は別の人が登録したタグです。上書きできるのは登録者本人か「メッセージの管理」権限を持つ人だけです。')}",
-                status_code=302,
+            return _redirect(
+                f"{back}?error={quote('`' + name + '` は別の人が登録したタグです。上書きできるのは登録者本人か「メッセージの管理」権限を持つ人だけです。')}"
             )
         try:
             await tag_service.set_tag(
@@ -3993,7 +3962,7 @@ def create_app(
                 overwrite_allowed=can_moderate_tags(guild, session),
             )
         except ValueError as error:
-            return RedirectResponse(f"{back}?error={quote(str(error))}", status_code=302)
+            return _redirect(f"{back}?error={quote(str(error))}")
         summary = "タグの本文を変更" if existing is not None else "タグを作成"
         await record_module_change(
             database,
@@ -4004,7 +3973,7 @@ def create_app(
             summary=f"{summary}: {name}",
             changes=[f"{summary}: {name}"],
         )
-        return RedirectResponse(f"{back}?saved=1", status_code=302)
+        return _redirect(f"{back}?saved=1")
 
     @app.post("/guilds/{guild_id}/tags/{name}/delete")
     async def tags_delete(request: Request, guild_id: int, name: str, session: Session = Depends(page_session)):
@@ -4017,24 +3986,19 @@ def create_app(
         try:
             clean = tag_service.clean_name(name)
         except ValueError as error:
-            return RedirectResponse(f"{back}?error={quote(str(error))}", status_code=302)
+            return _redirect(f"{back}?error={quote(str(error))}")
         tag = await tag_service.get_tag(database, guild_id, clean)
         if tag is None:
-            return RedirectResponse(
-                f"{back}?error={quote('そのタグは登録されていません（削除された可能性があります）。')}",
-                status_code=302,
-            )
+            return _redirect(f"{back}?error={quote('そのタグは登録されていません（削除された可能性があります）。')}")
         if tag.author_id != (_to_int(session.user_id) or 0) and not can_moderate_tags(guild, session):
-            return RedirectResponse(
-                f"{back}?error={quote('削除できるのは登録した本人か「メッセージの管理」権限を持つ人だけです。')}",
-                status_code=302,
+            return _redirect(
+                f"{back}?error={quote('削除できるのは登録した本人か「メッセージの管理」権限を持つ人だけです。')}"
             )
         expected_author = None if can_moderate_tags(guild, session) else tag.author_id
         removed = await tag_service.delete_tag(database, guild_id, clean, expected_author_id=expected_author)
         if not removed:
-            return RedirectResponse(
-                f"{back}?error={quote('削除できませんでした（ほかの人がタグを上書きした可能性があります）。画面を再読み込みしてください。')}",
-                status_code=302,
+            return _redirect(
+                f"{back}?error={quote('削除できませんでした（ほかの人がタグを上書きした可能性があります）。画面を再読み込みしてください。')}"
             )
         await record_module_change(
             database,
@@ -4045,7 +4009,7 @@ def create_app(
             summary=f"タグを削除: {clean}",
             changes=[f"タグを削除: {clean}"],
         )
-        return RedirectResponse(f"{back}?saved=1", status_code=302)
+        return _redirect(f"{back}?saved=1")
 
     @app.get("/guilds/{guild_id}/giveaway", response_class=HTMLResponse)
     async def giveaway_page(request: Request, guild_id: int, session: Session = Depends(page_session)) -> HTMLResponse:
@@ -4105,7 +4069,7 @@ def create_app(
         guild = await write_guild_access(session, guild_id)
         back = f"/guilds/{guild_id}/giveaway"
         if not can_manage_server(guild, session):
-            return RedirectResponse(f"{back}?error={quote(ADMIN_ONLY_ERROR)}", status_code=302)
+            return _redirect(f"{back}?error={quote(ADMIN_ONLY_ERROR)}")
         try:
             prize = giveaway_service.clean_prize(str(form.get("prize") or ""))
             winner_input = _require_int(form.get("winners"), field_name="当選人数")
@@ -4114,9 +4078,9 @@ def create_app(
             channel_id = _require_int(form.get("channel_id"), field_name="投稿先")
             required_role_id = _require_int(form.get("required_role_id"), field_name="参加条件のロール")
         except ValueError as error:
-            return RedirectResponse(f"{back}?error={quote(str(error))}", status_code=302)
+            return _redirect(f"{back}?error={quote(str(error))}")
         if channel_id is None:
-            return RedirectResponse(f"{back}?error={quote('投稿先のチャンネルを選んでください。')}", status_code=302)
+            return _redirect(f"{back}?error={quote('投稿先のチャンネルを選んでください。')}")
         result = await run_bot_action(
             "giveaway.create",
             {
@@ -4131,9 +4095,7 @@ def create_app(
             },
         )
         if not result.get("ok"):
-            return RedirectResponse(
-                f"{back}?error={quote(str(result.get('reason') or '抽選を開始できませんでした。'))}", status_code=302
-            )
+            return _redirect(f"{back}?error={quote(str(result.get('reason') or '抽選を開始できませんでした。'))}")
         await record_module_change(
             db(request),
             guild_id,
@@ -4145,7 +4107,7 @@ def create_app(
             changes=[f"抽選を開始: {prize} / 当選 {winners} 人"],
             audit_event=False,
         )
-        return RedirectResponse(f"{back}?saved=1", status_code=302)
+        return _redirect(f"{back}?saved=1")
 
     @app.post("/guilds/{guild_id}/giveaway/{message_id}/edit")
     async def giveaway_edit(request: Request, guild_id: int, message_id: int, session: Session = Depends(page_session)):
@@ -4154,7 +4116,7 @@ def create_app(
         guild = await write_guild_access(session, guild_id)
         back = f"/guilds/{guild_id}/giveaway"
         if not can_manage_server(guild, session):
-            return RedirectResponse(f"{back}?error={quote(ADMIN_ONLY_ERROR)}", status_code=302)
+            return _redirect(f"{back}?error={quote(ADMIN_ONLY_ERROR)}")
         try:
             prize = str(form.get("prize") or "").strip() or None
             winner_value = str(form.get("winners") or "").strip()
@@ -4162,11 +4124,9 @@ def create_app(
             extend_value = str(form.get("extend") or "").strip()
             extend_minutes = _require_int(extend_value, field_name="延長する分数") if extend_value else None
         except ValueError as error:
-            return RedirectResponse(f"{back}?error={quote(str(error))}", status_code=302)
+            return _redirect(f"{back}?error={quote(str(error))}")
         if prize is None and winners is None and extend_minutes is None:
-            return RedirectResponse(
-                f"{back}?error={quote('景品・当選人数・延長分数のどれかを指定してください。')}", status_code=302
-            )
+            return _redirect(f"{back}?error={quote('景品・当選人数・延長分数のどれかを指定してください。')}")
         result = await run_bot_action(
             "giveaway.edit",
             {
@@ -4180,9 +4140,7 @@ def create_app(
             },
         )
         if not result.get("ok"):
-            return RedirectResponse(
-                f"{back}?error={quote(str(result.get('reason') or '抽選を変更できませんでした。'))}", status_code=302
-            )
+            return _redirect(f"{back}?error={quote(str(result.get('reason') or '抽選を変更できませんでした。'))}")
         await record_module_change(
             db(request),
             guild_id,
@@ -4195,11 +4153,10 @@ def create_app(
             audit_event=False,
         )
         if result.get("applied") is False:
-            return RedirectResponse(
-                f"{back}?warning={quote('設定は保存しましたが、Discord の抽選メッセージを更新できませんでした。Bot の権限とチャンネルを確認してください。')}",
-                status_code=302,
+            return _redirect(
+                f"{back}?warning={quote('設定は保存しましたが、Discord の抽選メッセージを更新できませんでした。Bot の権限とチャンネルを確認してください。')}"
             )
-        return RedirectResponse(f"{back}?saved=1", status_code=302)
+        return _redirect(f"{back}?saved=1")
 
     @app.post("/guilds/{guild_id}/giveaway/{message_id}/end")
     async def giveaway_end(request: Request, guild_id: int, message_id: int, session: Session = Depends(page_session)):
@@ -4208,7 +4165,7 @@ def create_app(
         guild = await write_guild_access(session, guild_id)
         back = f"/guilds/{guild_id}/giveaway"
         if not can_manage_server(guild, session):
-            return RedirectResponse(f"{back}?error={quote(ADMIN_ONLY_ERROR)}", status_code=302)
+            return _redirect(f"{back}?error={quote(ADMIN_ONLY_ERROR)}")
         result = await run_bot_action(
             "giveaway.end",
             {
@@ -4219,9 +4176,7 @@ def create_app(
             },
         )
         if not result.get("ok"):
-            return RedirectResponse(
-                f"{back}?error={quote(str(result.get('reason') or '抽選を締め切れませんでした。'))}", status_code=302
-            )
+            return _redirect(f"{back}?error={quote(str(result.get('reason') or '抽選を締め切れませんでした。'))}")
         await record_module_change(
             db(request),
             guild_id,
@@ -4233,7 +4188,7 @@ def create_app(
             changes=[f"抽選を締め切り: 当選 {result.get('won', 0)} 人"],
             audit_event=False,
         )
-        return RedirectResponse(f"{back}?saved=1", status_code=302)
+        return _redirect(f"{back}?saved=1")
 
     @app.post("/guilds/{guild_id}/giveaway/{message_id}/reroll")
     async def giveaway_reroll(
@@ -4244,7 +4199,7 @@ def create_app(
         guild = await write_guild_access(session, guild_id)
         back = f"/guilds/{guild_id}/giveaway"
         if not can_manage_server(guild, session):
-            return RedirectResponse(f"{back}?error={quote(ADMIN_ONLY_ERROR)}", status_code=302)
+            return _redirect(f"{back}?error={quote(ADMIN_ONLY_ERROR)}")
         result = await run_bot_action(
             "giveaway.reroll",
             {
@@ -4255,9 +4210,7 @@ def create_app(
             },
         )
         if not result.get("ok"):
-            return RedirectResponse(
-                f"{back}?error={quote(str(result.get('reason') or '再抽選できませんでした。'))}", status_code=302
-            )
+            return _redirect(f"{back}?error={quote(str(result.get('reason') or '再抽選できませんでした。'))}")
         await record_module_change(
             db(request),
             guild_id,
@@ -4270,11 +4223,10 @@ def create_app(
             audit_event=False,
         )
         if result.get("notified") is False:
-            return RedirectResponse(
-                f"{back}?warning={quote('再抽選は保存しましたが、結果をチャンネルへ投稿できませんでした（当選者への DM は試行済みです）。')}",
-                status_code=302,
+            return _redirect(
+                f"{back}?warning={quote('再抽選は保存しましたが、結果をチャンネルへ投稿できませんでした（当選者への DM は試行済みです）。')}"
             )
-        return RedirectResponse(f"{back}?saved=1", status_code=302)
+        return _redirect(f"{back}?saved=1")
 
     @app.get("/guilds/{guild_id}/announce", response_class=HTMLResponse)
     async def announce_page(request: Request, guild_id: int, session: Session = Depends(page_session)) -> HTMLResponse:
@@ -4341,7 +4293,7 @@ def create_app(
         guild = await write_guild_access(session, guild_id)
         back = f"/guilds/{guild_id}/announce"
         if not can_manage_server(guild, session):
-            return RedirectResponse(f"{back}?error={quote(ADMIN_ONLY_ERROR)}", status_code=302)
+            return _redirect(f"{back}?error={quote(ADMIN_ONLY_ERROR)}")
         database = db(request)
         try:
             channel_id = _require_int(form.get("channel_id"), field_name="投稿先")
@@ -4361,7 +4313,7 @@ def create_app(
                 created_by=_to_int(session.user_id),
             )
         except ValueError as error:
-            return RedirectResponse(f"{back}?error={quote(str(error))}", status_code=302)
+            return _redirect(f"{back}?error={quote(str(error))}")
         await record_module_change(
             database,
             guild_id,
@@ -4372,7 +4324,7 @@ def create_app(
             target_id=item.id,
             changes=[f"作成: {item.name} / {item.parsed_schedule.label}（{item.timezone}）"],
         )
-        return RedirectResponse(f"{back}?saved=1", status_code=302)
+        return _redirect(f"{back}?saved=1")
 
     @app.post("/guilds/{guild_id}/announce/{announcement_id}")
     async def announce_save(
@@ -4384,13 +4336,11 @@ def create_app(
         guild = await write_guild_access(session, guild_id)
         back = f"/guilds/{guild_id}/announce"
         if not can_manage_server(guild, session):
-            return RedirectResponse(f"{back}?error={quote(ADMIN_ONLY_ERROR)}", status_code=302)
+            return _redirect(f"{back}?error={quote(ADMIN_ONLY_ERROR)}")
         database = db(request)
         current = await announce_service.get(database, guild_id, announcement_id)
         if current is None:
-            return RedirectResponse(
-                f"{back}?error={quote('アナウンスが見つかりません（削除された可能性があります）。')}", status_code=302
-            )
+            return _redirect(f"{back}?error={quote('アナウンスが見つかりません（削除された可能性があります）。')}")
         try:
             channel_id = _require_int(form.get("channel_id"), field_name="投稿先")
             if channel_id is None:
@@ -4418,7 +4368,7 @@ def create_app(
                 expected_revision=_to_int(form.get("revision")),
             )
         except ValueError as error:
-            return RedirectResponse(f"{back}?error={quote(str(error))}", status_code=302)
+            return _redirect(f"{back}?error={quote(str(error))}")
         if changes:
             await record_module_change(
                 database,
@@ -4442,7 +4392,7 @@ def create_app(
                     ),
                 ),
             )
-        return RedirectResponse(f"{back}?saved=1", status_code=302)
+        return _redirect(f"{back}?saved=1")
 
     @app.post("/guilds/{guild_id}/announce/{announcement_id}/toggle")
     async def announce_toggle(
@@ -4454,35 +4404,31 @@ def create_app(
         guild = await write_guild_access(session, guild_id)
         back = f"/guilds/{guild_id}/announce"
         if not can_manage_server(guild, session):
-            return RedirectResponse(f"{back}?error={quote(ADMIN_ONLY_ERROR)}", status_code=302)
+            return _redirect(f"{back}?error={quote(ADMIN_ONLY_ERROR)}")
         database = db(request)
         current = await announce_service.get(database, guild_id, announcement_id)
         if current is None:
-            return RedirectResponse(
-                f"{back}?error={quote('アナウンスが見つかりません（削除された可能性があります）。')}", status_code=302
-            )
+            return _redirect(f"{back}?error={quote('アナウンスが見つかりません（削除された可能性があります）。')}")
         requested = str(form.get("state") or "").strip().lower()
         if requested not in {"on", "off"}:
-            return RedirectResponse(
-                f"{back}?error={quote('画面の状態が古い可能性があります。再読み込みしてから、もう一度お試しください。')}",
-                status_code=302,
+            return _redirect(
+                f"{back}?error={quote('画面の状態が古い可能性があります。再読み込みしてから、もう一度お試しください。')}"
             )
         target = requested == "on"
         if target == current.enabled:
-            return RedirectResponse(
-                f"{back}?error={quote('すでに ' + ('ON' if current.enabled else 'OFF') + ' です（ほかの操作で変更された可能性があります）。画面を再読み込みしてください。')}",
-                status_code=302,
+            return _redirect(
+                f"{back}?error={quote('すでに ' + ('ON' if current.enabled else 'OFF') + ' です（ほかの操作で変更された可能性があります）。画面を再読み込みしてください。')}"
             )
         if target:
             checked, problem = await check_channel_live("channel.check_send", guild_id, current.channel_id)
             if checked:
                 if problem is not None:
-                    return RedirectResponse(f"{back}?error={quote(problem)}", status_code=302)
+                    return _redirect(f"{back}?error={quote(problem)}")
             else:
                 try:
                     require_text_channel(guild_id, current.channel_id, label="投稿先")
                 except ValueError as error:
-                    return RedirectResponse(f"{back}?error={quote(str(error))}", status_code=302)
+                    return _redirect(f"{back}?error={quote(str(error))}")
         try:
             item, _changes = await announce_service.update(
                 database,
@@ -4495,7 +4441,7 @@ def create_app(
                 expected_revision=_to_int(form.get("revision")) or current.revision,
             )
         except ValueError as error:
-            return RedirectResponse(f"{back}?error={quote(str(error))}", status_code=302)
+            return _redirect(f"{back}?error={quote(str(error))}")
         await record_module_change(
             database,
             guild_id,
@@ -4506,7 +4452,7 @@ def create_app(
             target_id=item.id,
             changes=[f"状態: {'ON' if current.enabled else 'OFF'} → {'ON' if item.enabled else 'OFF'}"],
         )
-        return RedirectResponse(f"{back}?saved=1", status_code=302)
+        return _redirect(f"{back}?saved=1")
 
     @app.post("/guilds/{guild_id}/announce/{announcement_id}/delete")
     async def announce_delete(
@@ -4518,18 +4464,15 @@ def create_app(
         guild = await write_guild_access(session, guild_id)
         back = f"/guilds/{guild_id}/announce"
         if not can_manage_server(guild, session):
-            return RedirectResponse(f"{back}?error={quote(ADMIN_ONLY_ERROR)}", status_code=302)
+            return _redirect(f"{back}?error={quote(ADMIN_ONLY_ERROR)}")
         database = db(request)
         current = await announce_service.get(database, guild_id, announcement_id)
         if current is None:
-            return RedirectResponse(
-                f"{back}?error={quote('アナウンスが見つかりません（削除された可能性があります）。')}", status_code=302
-            )
+            return _redirect(f"{back}?error={quote('アナウンスが見つかりません（削除された可能性があります）。')}")
         removed = await announce_service.delete(database, guild_id, announcement_id)
         if not removed:
-            return RedirectResponse(
-                f"{back}?error={quote('削除できませんでした（ほかの操作で削除された可能性があります）。')}",
-                status_code=302,
+            return _redirect(
+                f"{back}?error={quote('削除できませんでした（ほかの操作で削除された可能性があります）。')}"
             )
         await record_module_change(
             database,
@@ -4541,7 +4484,7 @@ def create_app(
             target_id=announcement_id,
             changes=[f"削除: {current.name}"],
         )
-        return RedirectResponse(f"{back}?saved=1", status_code=302)
+        return _redirect(f"{back}?saved=1")
 
     @app.post("/guilds/{guild_id}/announce/{announcement_id}/test")
     async def announce_test(
@@ -4553,7 +4496,7 @@ def create_app(
         guild = await write_guild_access(session, guild_id)
         back = f"/guilds/{guild_id}/announce"
         if not can_manage_server(guild, session):
-            return RedirectResponse(f"{back}?error={quote(ADMIN_ONLY_ERROR)}", status_code=302)
+            return _redirect(f"{back}?error={quote(ADMIN_ONLY_ERROR)}")
         result = await run_bot_action(
             "announce.test",
             {
@@ -4564,9 +4507,7 @@ def create_app(
             },
         )
         if not result.get("ok"):
-            return RedirectResponse(
-                f"{back}?error={quote(str(result.get('reason') or '送信できませんでした。'))}", status_code=302
-            )
+            return _redirect(f"{back}?error={quote(str(result.get('reason') or '送信できませんでした。'))}")
         await record_module_change(
             db(request),
             guild_id,
@@ -4578,7 +4519,7 @@ def create_app(
             changes=["テスト送信"],
             audit_event=False,
         )
-        return RedirectResponse(f"{back}?saved=1", status_code=302)
+        return _redirect(f"{back}?saved=1")
 
     # ------------------------------------------------------- 警告ルール（Warn）
     def warn_rule_form_values(form: Any) -> dict[str, Any]:
@@ -4596,7 +4537,7 @@ def create_app(
         }
 
     def warn_rule_error(back: str, error: Exception) -> RedirectResponse:
-        return RedirectResponse(f"{back}?error={quote(str(error))}", status_code=302)
+        return _redirect(f"{back}?error={quote(str(error))}")
 
     WARN_REVISION_ERROR = "画面の状態を確認できませんでした。画面を読み込み直してから、もう一度お試しください。"
 
@@ -4742,7 +4683,7 @@ def create_app(
         guild = await write_guild_access(session, guild_id)
         back = f"/guilds/{guild_id}/warn"
         if not can_manage_server(guild, session):
-            return RedirectResponse(f"{back}?error={quote(ADMIN_ONLY_ERROR)}", status_code=302)
+            return _redirect(f"{back}?error={quote(ADMIN_ONLY_ERROR)}")
         database = db(request)
         try:
             values = warn_rule_form_values(form)
@@ -4771,7 +4712,7 @@ def create_app(
             target_id=rule.id,
             changes=[f"作成: {rule.label}（OFF）"],
         )
-        return RedirectResponse(f"{back}?saved=1", status_code=302)
+        return _redirect(f"{back}?saved=1")
 
     @app.post("/guilds/{guild_id}/warn/{rule_id}")
     async def warn_rule_save(request: Request, guild_id: int, rule_id: int, session: Session = Depends(page_session)):
@@ -4781,7 +4722,7 @@ def create_app(
         guild = await write_guild_access(session, guild_id)
         back = f"/guilds/{guild_id}/warn"
         if not can_manage_server(guild, session):
-            return RedirectResponse(f"{back}?error={quote(ADMIN_ONLY_ERROR)}", status_code=302)
+            return _redirect(f"{back}?error={quote(ADMIN_ONLY_ERROR)}")
         database = db(request)
         try:
             revision = warn_form_revision(form)
@@ -4814,7 +4755,7 @@ def create_app(
                 target_id=rule.id,
                 changes=warn_service.describe_changes(rule, changes),
             )
-        return RedirectResponse(f"{back}?saved=1", status_code=302)
+        return _redirect(f"{back}?saved=1")
 
     @app.post("/guilds/{guild_id}/warn/{rule_id}/toggle")
     async def warn_rule_toggle(request: Request, guild_id: int, rule_id: int, session: Session = Depends(page_session)):
@@ -4824,21 +4765,18 @@ def create_app(
         guild = await write_guild_access(session, guild_id)
         back = f"/guilds/{guild_id}/warn"
         if not can_manage_server(guild, session):
-            return RedirectResponse(f"{back}?error={quote(ADMIN_ONLY_ERROR)}", status_code=302)
+            return _redirect(f"{back}?error={quote(ADMIN_ONLY_ERROR)}")
         database = db(request)
         current = await warn_service.get_rule(database, guild_id, rule_id)
         if current is None:
-            return RedirectResponse(
-                f"{back}?error={quote('ルールが見つかりません（削除された可能性があります）。')}", status_code=302
-            )
+            return _redirect(f"{back}?error={quote('ルールが見つかりません（削除された可能性があります）。')}")
         requested = str(form.get("state") or "").strip().lower()
         if requested not in {"on", "off"}:
-            return RedirectResponse(
-                f"{back}?error={quote('画面の状態が古い可能性があります。再読み込みしてから、もう一度お試しください。')}",
-                status_code=302,
+            return _redirect(
+                f"{back}?error={quote('画面の状態が古い可能性があります。再読み込みしてから、もう一度お試しください。')}"
             )
         if problem := warn_action_problem(guild, session, current.action):
-            return RedirectResponse(f"{back}?error={quote(problem)}", status_code=302)
+            return _redirect(f"{back}?error={quote(problem)}")
         try:
             # 認可に使った `current` の世代と、送信された世代を一致させる（読み取ったあとに
             # 別の管理者が処置を変えていたら、認可した処置と実際に ON になる処置が食い違う）。
@@ -4847,14 +4785,12 @@ def create_app(
             return warn_rule_error(back, error)
         target = requested == "on"
         if target == current.enabled:
-            return RedirectResponse(
-                f"{back}?error={quote('すでに ' + ('ON' if current.enabled else 'OFF') + ' です（ほかの操作で変更された可能性があります）。画面を再読み込みしてください。')}",
-                status_code=302,
+            return _redirect(
+                f"{back}?error={quote('すでに ' + ('ON' if current.enabled else 'OFF') + ' です（ほかの操作で変更された可能性があります）。画面を再読み込みしてください。')}"
             )
         if revision != current.revision:
-            return RedirectResponse(
-                f"{back}?error={quote('ほかの操作でこのルールが変更されました。画面を読み込み直してから、もう一度お試しください。')}",
-                status_code=302,
+            return _redirect(
+                f"{back}?error={quote('ほかの操作でこのルールが変更されました。画面を読み込み直してから、もう一度お試しください。')}"
             )
         try:
             rule, _changes = await warn_service.update_rule(
@@ -4877,7 +4813,7 @@ def create_app(
             target_id=rule.id,
             changes=[f"状態: {'ON' if current.enabled else 'OFF'} → {'ON' if rule.enabled else 'OFF'}"],
         )
-        return RedirectResponse(f"{back}?saved=1", status_code=302)
+        return _redirect(f"{back}?saved=1")
 
     @app.post("/guilds/{guild_id}/warn/{rule_id}/delete")
     async def warn_rule_delete(request: Request, guild_id: int, rule_id: int, session: Session = Depends(page_session)):
@@ -4887,13 +4823,11 @@ def create_app(
         guild = await write_guild_access(session, guild_id)
         back = f"/guilds/{guild_id}/warn"
         if not can_manage_server(guild, session):
-            return RedirectResponse(f"{back}?error={quote(ADMIN_ONLY_ERROR)}", status_code=302)
+            return _redirect(f"{back}?error={quote(ADMIN_ONLY_ERROR)}")
         database = db(request)
         current = await warn_service.get_rule(database, guild_id, rule_id)
         if current is None:
-            return RedirectResponse(
-                f"{back}?error={quote('ルールが見つかりません（削除された可能性があります）。')}", status_code=302
-            )
+            return _redirect(f"{back}?error={quote('ルールが見つかりません（削除された可能性があります）。')}")
         # 削除も、追加・編集・ON/OFF と同じくその処置の Discord 権限を求める
         # （`manage_guild` だけの人が、自分では実行できない処置のルールを消せないように）。
         if problem := warn_action_problem(guild, session, current.action):
@@ -4905,21 +4839,18 @@ def create_app(
         if revision != current.revision:
             # 削除も、認可に使った `current` の世代と送信された世代を一致させる（読み取った
             # あとに処置が変わっていたら、認可していない処置のルールを消さない）。
-            return RedirectResponse(
-                f"{back}?error={quote('ほかの操作でこのルールが変更されました。画面を読み込み直してから、もう一度お試しください。')}",
-                status_code=302,
+            return _redirect(
+                f"{back}?error={quote('ほかの操作でこのルールが変更されました。画面を読み込み直してから、もう一度お試しください。')}"
             )
         removed = await warn_service.delete_rule(database, guild_id, rule_id, expected_revision=current.revision)
         if not removed:
             latest = await warn_service.get_rule(database, guild_id, rule_id)
             if latest is not None:
-                return RedirectResponse(
-                    f"{back}?error={quote('ほかの操作でこのルールが変更されました。画面を読み込み直してから、もう一度お試しください。')}",
-                    status_code=302,
+                return _redirect(
+                    f"{back}?error={quote('ほかの操作でこのルールが変更されました。画面を読み込み直してから、もう一度お試しください。')}"
                 )
-            return RedirectResponse(
-                f"{back}?error={quote('削除できませんでした（ほかの操作で削除された可能性があります）。')}",
-                status_code=302,
+            return _redirect(
+                f"{back}?error={quote('削除できませんでした（ほかの操作で削除された可能性があります）。')}"
             )
         await record_module_change(
             database,
@@ -4931,7 +4862,7 @@ def create_app(
             target_id=rule_id,
             changes=[f"削除: {current.label}"],
         )
-        return RedirectResponse(f"{back}?saved=1", status_code=302)
+        return _redirect(f"{back}?saved=1")
 
     # ------------------------------------------------------- サーバー防衛レーダー（Radar）
     def radar_signal_rows(current: radar_service.RadarSettings) -> list[dict[str, Any]]:
@@ -5030,7 +4961,7 @@ def create_app(
         guild = await write_guild_access(session, guild_id)
         back = f"/guilds/{guild_id}/radar"
         if not can_manage_server(guild, session):
-            return RedirectResponse(f"{back}?error={quote(ADMIN_ONLY_ERROR)}", status_code=302)
+            return _redirect(f"{back}?error={quote(ADMIN_ONLY_ERROR)}")
         database = db(request)
         current = await radar_service.get_settings(database, guild_id)
         try:
@@ -5097,7 +5028,7 @@ def create_app(
                 }
             saved, changes = await radar_service.update_settings(database, guild_id, **fields)
         except (ValueError, TypeError) as error:
-            return RedirectResponse(f"{back}?error={quote(str(error))}", status_code=302)
+            return _redirect(f"{back}?error={quote(str(error))}")
         if changes:
             await radar_service.record_audit(
                 database,
@@ -5117,7 +5048,7 @@ def create_app(
                 summary="防衛レーダーの設定を変更",
                 changes=radar_service.describe_changes(changes),
             )
-        return RedirectResponse(f"{back}?saved=1", status_code=302)
+        return _redirect(f"{back}?saved=1")
 
     @app.post("/guilds/{guild_id}/radar/simulate")
     async def radar_simulate(request: Request, guild_id: int, session: Session = Depends(page_session)):
@@ -5129,7 +5060,7 @@ def create_app(
         back = f"/guilds/{guild_id}/radar"
         if not can_manage_server(guild, session):
             # 直近の参加記録とスコアは管理者 / Mod 向けの情報なので、設定と同じ権限を求める。
-            return RedirectResponse(f"{back}?error={quote(ADMIN_ONLY_ERROR)}", status_code=302)
+            return _redirect(f"{back}?error={quote(ADMIN_ONLY_ERROR)}")
         database = db(request)
         current = await radar_service.get_settings(database, guild_id)
         simulation = await radar_service.simulate(database, guild_id, current)
@@ -5733,7 +5664,7 @@ def create_app(
     async def http_error(request: Request, exc: StarletteHTTPException):
         if exc.status_code == 302:
             location = (exc.headers or {}).get("Location", "/login")
-            return RedirectResponse(location, status_code=302)
+            return _redirect(location, default="/login")
         if exc.status_code >= 400 and accepts_html(request):
             return await error_page(
                 request, status_code=exc.status_code, detail=str(exc.detail or "このページは表示できません。")
