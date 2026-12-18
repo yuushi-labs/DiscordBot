@@ -6,7 +6,7 @@ testpaths = ["tests"]
 # === カバレッジ（CI で計測し、レポートを artifact に残す）===
 # `pytest --cov` だけで下の source を対象にする。
 # 下限（ratchet）は `[tool.coverage.report] fail_under` を唯一の情報源にし、CI（Python 3.11 / 3.12 の両方）が
-# この値で判定する。下がり続けないように引き上げていく（実測は 2026-12 時点で 82.79%・Python 3.12 / branch 込み）。
+# この値で判定する。下がり続けないように引き上げていく（実測は 2026-12 時点で 82.82%・Python 3.12 / branch 込み）。
 # 次の引き上げ（81 以上）を検討するときも、テストを足して実測を確認してからこの値も上げる（下げるのは緊急時だけ）。
 [tool.coverage.run]
 source = ["cogs", "services", "web", "config"]
@@ -16,9 +16,9 @@ omit = ["tests/*", ".venv/*"]
 [tool.coverage.report]
 show_missing = true
 skip_empty = true
-# 実測（3.12・branch 込み）は 82.79%（`cogs/tools.py`・`cogs/reminders.py`・`cogs/tags.py`・`cogs/owner.py`・
+# 実測（3.12・branch 込み）は 82.82%（`cogs/tools.py`・`cogs/reminders.py`・`cogs/tags.py`・`cogs/owner.py`・
 # `cogs/antiraid.py`（ロックダウン・`/antibot`）・`cogs/setup.py`（ウィザードの権限ガード）の
-# 重要分岐テストを足したあと。CI は 3.11 でも 82.78%）。判定の丸めで通らないよう、1pt 以上の余裕を見て 80 で止める。
+# 重要分岐テストを足したあと。CI は 3.11 でも 82.81%）。判定の丸めで通らないよう、1pt 以上の余裕を見て 80 で止める。
 # 引き上げるときは、テストを足して実測を確認してからこの値も上げる（下げるのは緊急時だけ）。
 fail_under = 80
 # `precision` の既定値 0 では 73.6% が 74% に丸められて通ってしまう。小数点以下も見て判定する。
