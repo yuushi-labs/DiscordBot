@@ -23,7 +23,7 @@ def _purge_channel_problem(
     """
     if problem := channel_usable_problem(channel, member, permission="manage_messages"):
         return problem
-    if bot_member is not None and isinstance(channel, discord.TextChannel):
+    if isinstance(bot_member, discord.Member) and isinstance(channel, discord.TextChannel):
         permissions = channel.permissions_for(bot_member)
         missing = [
             label

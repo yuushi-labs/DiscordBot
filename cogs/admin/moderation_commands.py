@@ -14,6 +14,7 @@ from discord.ext import commands
 from cogs.ui import (
     display_reason,
     error_embed,
+    hybrid_command,
     info_embed,
     member_has_permission,
     member_outranks,
@@ -36,11 +37,11 @@ class ModerationMixin(AdminBase):
     """警告・タイムアウト・キック・BAN・履歴のコマンドと処罰ログ。"""
 
     async def _log_punishment(
-        self, guild: discord.Guild, action: str, user_id: int, moderator_id: int, reason: str
+        self, guild: discord.Guild, action: str, user_id: int, moderator_id: int, reason: str | None
     ) -> None:
         await _log_punishment(self.bot, guild, action, user_id, moderator_id, reason)
 
-    @commands.hybrid_command(name="warn", description="メンバーに警告を記録し、本人へ通知します。")
+    @hybrid_command(name="warn", description="メンバーに警告を記録し、本人へ通知します。")
     @app_commands.describe(member="対象メンバー", reason="警告の理由")
     @commands.guild_only()
     @moderator_only()
@@ -51,6 +52,7 @@ class ModerationMixin(AdminBase):
         reason: str | None = None,
     ) -> None:
         await ctx.defer()
+        assert ctx.guild is not None
         # 警告は履歴に残り、AntiRaid の BAN 前提（enforced_actions）の材料にもなる。
         # 自分より上位の管理者・オーナー・自分自身に記録できないよう、他の処置と同じ階層を要求する。
         me = ctx.guild.me
@@ -112,7 +114,7 @@ class ModerationMixin(AdminBase):
         await ctx.send(embed=warning_embed("警告を記録しました", "\n".join(lines)))
         await self._log_punishment(ctx.guild, moderation.ACTION_WARN, member.id, ctx.author.id, reason_text)
 
-    @commands.hybrid_command(name="timeout", description="メンバーにタイムアウト（ミュート）を付与します。")
+    @hybrid_command(name="timeout", description="メンバーにタイムアウト（ミュート）を付与します。")
     @app_commands.describe(member="対象メンバー", minutes="タイムアウトの長さ（分）", reason="理由")
     @commands.guild_only()
     @moderator_only()
@@ -124,6 +126,8 @@ class ModerationMixin(AdminBase):
         minutes: int,
         reason: str | None = None,
     ) -> None:
+        assert ctx.guild is not None
+        assert ctx.guild.me is not None
         if member.top_role >= ctx.guild.me.top_role:
             await ctx.reply(
                 embed=error_embed("処置できません", "対象のロールが Bot 以上に高いため操作できません。"),
@@ -171,7 +175,7 @@ class ModerationMixin(AdminBase):
         )
         await self._log_punishment(ctx.guild, moderation.ACTION_TIMEOUT, member.id, ctx.author.id, reason_text)
 
-    @commands.hybrid_command(name="kick", description="メンバーをキックします（確認 Button 付き）。")
+    @hybrid_command(name="kick", description="メンバーをキックします（確認 Button 付き）。")
     @app_commands.describe(member="対象メンバー", reason="理由（あとから Modal でも入力できます）")
     @commands.guild_only()
     @commands.has_guild_permissions(kick_members=True)
@@ -182,6 +186,8 @@ class ModerationMixin(AdminBase):
         member: discord.Member,
         reason: str | None = None,
     ) -> None:
+        assert ctx.guild is not None
+        assert ctx.guild.me is not None
         if member.top_role >= ctx.guild.me.top_role:
             await ctx.reply(
                 embed=error_embed("キックできません", "対象のロールが Bot 以上に高いため操作できません。"),
@@ -203,7 +209,7 @@ class ModerationMixin(AdminBase):
             payload=payload,
         )
 
-    @commands.hybrid_command(name="ban", description="メンバーを BAN します（確認 Button 付き）。")
+    @hybrid_command(name="ban", description="メンバーを BAN します（確認 Button 付き）。")
     @app_commands.describe(member="対象メンバー", reason="理由（あとから Modal でも入力できます）")
     @commands.guild_only()
     @commands.has_guild_permissions(ban_members=True)
@@ -214,6 +220,8 @@ class ModerationMixin(AdminBase):
         member: discord.Member,
         reason: str | None = None,
     ) -> None:
+        assert ctx.guild is not None
+        assert ctx.guild.me is not None
         if member.top_role >= ctx.guild.me.top_role:
             await ctx.reply(
                 embed=error_embed("BAN できません", "対象のロールが Bot 以上に高いため操作できません。"),
@@ -235,7 +243,7 @@ class ModerationMixin(AdminBase):
             payload=payload,
         )
 
-    @commands.hybrid_command(name="unban", description="BAN を解除します。")
+    @hybrid_command(name="unban", description="BAN を解除します。")
     @app_commands.describe(user="BAN 解除するユーザー", reason="理由")
     @commands.guild_only()
     @commands.has_guild_permissions(ban_members=True)
@@ -247,6 +255,7 @@ class ModerationMixin(AdminBase):
         reason: str | None = None,
     ) -> None:
         await ctx.defer()
+        assert ctx.guild is not None
         reason_text = store_reason(reason)
         try:
             await ctx.guild.unban(user, reason=reason_text)
@@ -269,7 +278,7 @@ class ModerationMixin(AdminBase):
         )
         await self._log_punishment(ctx.guild, moderation.ACTION_UNBAN, user.id, ctx.author.id, reason_text)
 
-    @commands.hybrid_command(name="purge", description="メッセージを一括削除します（確認 Button 付き）。")
+    @hybrid_command(name="purge", description="メッセージを一括削除します（確認 Button 付き）。")
     @app_commands.describe(count="削除する件数（最大 100）", member="このユーザーの発言だけを削除")
     @commands.guild_only()
     @commands.has_guild_permissions(manage_messages=True)
@@ -280,6 +289,7 @@ class ModerationMixin(AdminBase):
         count: int,
         member: discord.Member | None = None,
     ) -> None:
+        assert ctx.guild is not None
         count = max(1, min(count, tuning.PURGE_MAX))
         await ctx.defer()
         payload = {
@@ -296,11 +306,12 @@ class ModerationMixin(AdminBase):
             payload=payload,
         )
 
-    @commands.hybrid_command(name="history", description="メンバーの警告・処罰履歴を表示します。")
+    @hybrid_command(name="history", description="メンバーの警告・処罰履歴を表示します。")
     @app_commands.describe(member="履歴を表示するメンバー")
     @commands.guild_only()
     @moderator_only()
     async def history(self, ctx: commands.Context, member: discord.Member) -> None:
+        assert ctx.guild is not None
         records = await moderation.history_for_user(self.bot.db, ctx.guild.id, member.id, limit=10)
         if not records:
             await ctx.reply(

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+from typing import Any
 
 from discord import app_commands
 from discord.ext import commands
@@ -10,6 +11,8 @@ from discord.ext import commands
 from cogs.ui import (
     error_embed,
     field,
+    hybrid_command,
+    hybrid_group,
     info_embed,
     member_has_permission,
     moderator_only,
@@ -31,7 +34,7 @@ class CommandsMixin(AntiRaidBase):
     """`/antibot` と `/antiraid` のハイブリッドコマンド。"""
 
     # -- /antibot -----------------------------------------------------------
-    @commands.hybrid_command(
+    @hybrid_command(
         name="antibot",
         description="不正な Bot 追加・外部 Bot/Webhook の監視設定を表示し、切り替えます。",
     )
@@ -43,6 +46,7 @@ class CommandsMixin(AntiRaidBase):
     @moderator_only()
     async def antibot(self, ctx: commands.Context, action: str | None = None, value: str | None = None) -> None:
         """許可外の Bot 追加と外部 Bot・Webhook の投稿監視を設定する（変更は管理者だけ）。"""
+        assert ctx.guild is not None
         settings = await get_settings(self.bot.db, ctx.guild.id)
         mode = (action or "status").strip().lower()
         # 状態表示はモデレーター以上（`@moderator_only()`）。プライバシー設定を守るため
@@ -75,8 +79,9 @@ class CommandsMixin(AntiRaidBase):
         }
         if mode in toggles:
             key, enabled = toggles[mode]
+            updates: dict[str, Any] = {key: enabled}
             try:
-                await update_settings(self.bot.db, ctx.guild.id, **{key: enabled})
+                await update_settings(self.bot.db, ctx.guild.id, **updates)
             except ValueError as exc:
                 await ctx.send(embed=error_embed("設定を保存できません", str(exc)))
                 return
@@ -124,10 +129,11 @@ class CommandsMixin(AntiRaidBase):
         await ctx.send(embed=error_embed("使い方", _ANTIBOT_USAGE))
 
     # -- /antiraid status ---------------------------------------------------
-    @commands.hybrid_group(name="antiraid", description="荒らし対策の状態を確認します。", invoke_without_command=True)
+    @hybrid_group(name="antiraid", description="荒らし対策の状態を確認します。", invoke_without_command=True)
     @commands.guild_only()
     @moderator_only()
     async def antiraid(self, ctx: commands.Context) -> None:
+        assert ctx.guild is not None
         if ctx.invoked_subcommand is None:
             await personal_reply(
                 ctx, embed=info_embed("荒らし対策", "`.!antiraid status` で設定と最近の検知を表示します。")
@@ -137,6 +143,7 @@ class CommandsMixin(AntiRaidBase):
     @commands.guild_only()
     @moderator_only()
     async def status(self, ctx: commands.Context) -> None:
+        assert ctx.guild is not None
         settings = await get_settings(self.bot.db, ctx.guild.id)
         recent = await detections.recent(self.bot.db, ctx.guild.id, limit=5)
         embed = info_embed("荒らし対策の状態", f"プリセット: `{settings.preset}`")

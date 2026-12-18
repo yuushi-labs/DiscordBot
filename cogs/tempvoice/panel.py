@@ -172,13 +172,17 @@ class PanelMixin(TempVoiceBase):
         """パネルの表示を最新にする（失敗しても部屋の操作は成功のまま）。"""
         if guild is None or not room.has_panel:
             return
-        panel_channel = guild.get_channel(room.control_channel_id)
-        if panel_channel is None:
+        control_channel_id = room.control_channel_id
+        control_message_id = room.control_message_id
+        if control_channel_id is None or control_message_id is None:
+            return
+        panel_channel = guild.get_channel(control_channel_id)
+        if not isinstance(panel_channel, discord.abc.Messageable):
             return
         live = channel if channel is not None else guild.get_channel(room.channel_id)
         count = len(self.human_members(live)) if live is not None else None
         try:
-            message = await panel_channel.fetch_message(room.control_message_id)
+            message = await panel_channel.fetch_message(control_message_id)
             await message.edit(embed=panel_embed(room, guild=guild, member_count=count), view=TempVoicePanelView(room))
         except (discord.NotFound, discord.Forbidden, discord.HTTPException):
             logger.warning("コントロールパネルを更新できませんでした guild=%s channel=%s", guild.id, room.channel_id)
@@ -187,11 +191,15 @@ class PanelMixin(TempVoiceBase):
         """部屋と一緒にコントロールパネルを消す（best effort）。"""
         if not room.has_panel:
             return
-        channel = guild.get_channel(room.control_channel_id)
-        if channel is None:
+        control_channel_id = room.control_channel_id
+        control_message_id = room.control_message_id
+        if control_channel_id is None or control_message_id is None:
+            return
+        channel = guild.get_channel(control_channel_id)
+        if not isinstance(channel, discord.abc.Messageable):
             return
         try:
-            message = await channel.fetch_message(room.control_message_id)
+            message = await channel.fetch_message(control_message_id)
             await message.delete()
         except (discord.NotFound, discord.Forbidden, discord.HTTPException):
             logger.info(

@@ -104,7 +104,11 @@ class AntispamMixin(AntiRaidBase):
         同じ時間帯に普通に会話していた人には付けない。
         戻り値は「分散スパムとして扱った（AI 判定へ回さない）」かどうか。
         """
-        channel_key = (message.guild.id, message.channel.id)
+        assert message.guild is not None
+        channel = message.channel
+        if not isinstance(channel, (discord.abc.GuildChannel, discord.Thread)):
+            return False
+        channel_key = (message.guild.id, channel.id)
         cluster = antispam.detect_cross_spam(
             list(history),
             author_id=message.author.id,
@@ -162,10 +166,14 @@ class AntispamMixin(AntiRaidBase):
             if total_heat is not None:
                 added[user_id] = total_heat
 
-        slowmode_result = await self._guard_channel(message.channel, settings)
+        slowmode_result = (
+            await self._guard_channel(channel, settings)
+            if isinstance(channel, discord.abc.GuildChannel)
+            else "テキストチャンネル以外なのでスローモードは変更せず通知のみ"
+        )
         embed = _cross_spam_alert_embed(
             cluster=cluster,
-            channel=message.channel,
+            channel=channel,
             added_heat=added,
             queued=tuple(queued),
             dry_run=settings.dry_run,
@@ -245,6 +253,7 @@ class AntispamMixin(AntiRaidBase):
         """
         # チャンネル履歴は待ち合わせの前に記録する（後から届いた投稿を先に処理したときに、
         # 時刻の順序と時間窓がずれないように）。自分の投稿は判定で同じ投稿者として除外される。
+        assert message.guild is not None
         channel_posts = self._channel_recent[(message.guild.id, message.channel.id)]
         channel_posts.append(antispam.ChannelPost(author_id=message.author.id, content=message.content, timestamp=now))
         # 待ち合わせの間に履歴が押し出されても取りこぼさないよう、その時点の写しを渡す。
@@ -300,6 +309,7 @@ class AntispamMixin(AntiRaidBase):
         `now` は加算を実際に処理した時刻（`time.monotonic()`）を渡す。投稿の到着時刻を
         渡すと、処理が遅れたときに実際の加算間隔より短い間隔で再加算してしまう。
         """
+        assert message.guild is not None
         heat_key = (message.guild.id, user_id)
         last_heat = self._cross_heat.get(heat_key)
         if last_heat is not None and now - last_heat < tuning.CROSS_SPAM_CLUSTER_COOLDOWN_SECONDS:
@@ -372,6 +382,8 @@ class AntispamMixin(AntiRaidBase):
         key: tuple[int, int],
         signals: list[antispam.Signal],
     ) -> None:
+        assert message.guild is not None
+        assert isinstance(message.author, discord.Member)
         weights = heat.weights_for(settings.overrides)
         total_heat, stage = await heat.register_violation(
             self.bot.db,

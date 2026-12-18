@@ -40,6 +40,7 @@ logger = logging.getLogger(__name__)
 
 async def _finish_setup(interaction: discord.Interaction, bot: DiscordBot, session) -> None:
     """下書きを部分適用で保存し、ダッシュボードへ戻る（ウィザード完了・ダッシュボード編集の共通経路）。"""
+    assert interaction.guild is not None
     await interaction.response.defer()
     # 設定の適用から理由の確定まではギルド単位で直列化する（同じギルドの別の保存が間に挟まって、
     # 古い失敗理由が新しい成功を「要手動対応」に戻さないようにする）。
@@ -112,6 +113,7 @@ async def _finish_setup_locked(interaction: discord.Interaction, bot: DiscordBot
     保存の結果を `partial_result_embed()` の引数として返す（画面の描き直しと結果の表示は
     ロックの外で行う）。保存そのものに失敗したときは `None`（理由はここで知らせる）。
     """
+    assert interaction.guild is not None
     guild = interaction.guild
     draft = dict(session.draft)
     draft.pop("edit_mode", None)

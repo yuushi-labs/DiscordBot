@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import logging
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any, cast
 
 import discord
 
@@ -48,7 +48,7 @@ class ReasonModal(discord.ui.Modal, title="理由を入力"):
         self.message_id = message_id
         self.label = label
         self.kind = kind
-        self.reason_input = discord.ui.TextInput(
+        self.reason_input: discord.ui.TextInput[Any] = discord.ui.TextInput(
             label=f"{label} の理由", style=discord.TextStyle.paragraph, required=False, max_length=400
         )
         self.add_item(self.reason_input)
@@ -116,7 +116,7 @@ class ReasonModal(discord.ui.Modal, title="理由を入力"):
             if message is None or message.id != self.message_id:
                 if interaction.channel is None:
                     return "failed"
-                message = await interaction.channel.fetch_message(self.message_id)
+                message = await cast(Any, interaction.channel).fetch_message(self.message_id)
             # 取得の間に確定操作（キャンセル/実行）が入っていたら上書きしない。
             current = await view_state.get(self.bot.db, self.message_id)
             if current is None or view_state.status_of(current) != view_state.STATUS_PENDING:

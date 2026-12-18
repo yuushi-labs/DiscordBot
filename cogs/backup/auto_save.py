@@ -45,7 +45,7 @@ class AutoSaveMixin(BackupMixinBase):
             except Exception:
                 logger.exception("自動保存に失敗しました guild=%s", guild.id)
                 continue
-            if result.status == backup_service.AUTO_CREATED:
+            if result.status == backup_service.AUTO_CREATED and result.backup is not None:
                 logger.info("構成バックアップを自動保存しました guild=%s id=%s", guild.id, result.backup.id)
             elif result.status in (backup_service.AUTO_BLOCKED, backup_service.AUTO_TOO_LARGE):
                 logger.warning("自動保存を見送りました guild=%s status=%s", guild.id, result.status)

@@ -11,9 +11,9 @@ from __future__ import annotations
 import asyncio
 import logging
 from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager
+from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from datetime import UTC, datetime
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
 import discord
 from discord.ext import commands
@@ -77,13 +77,13 @@ class TempVoiceBase(commands.Cog):
                 users.pop(key, None)
                 locks.pop(key, None)
 
-    def _user_lock(self, guild_id: int, user_id: int) -> AsyncIterator[None]:
+    def _user_lock(self, guild_id: int, user_id: int) -> AbstractAsyncContextManager[None]:
         return self._lock(self._user_locks, self._user_lock_users, (int(guild_id), int(user_id)))
 
-    def _room_lock(self, channel_id: int) -> AsyncIterator[None]:
+    def _room_lock(self, channel_id: int) -> AbstractAsyncContextManager[None]:
         return self._lock(self._room_locks, self._room_lock_users, int(channel_id))
 
-    def _guild_lock(self, guild_id: int) -> AsyncIterator[None]:
+    def _guild_lock(self, guild_id: int) -> AbstractAsyncContextManager[None]:
         return self._lock(self._guild_locks, self._guild_lock_users, int(guild_id))
 
     def bot_permission_problem(self, guild: discord.Guild) -> str | None:
@@ -281,8 +281,8 @@ class TempVoiceBase(commands.Cog):
 
     def selected_user_id(self, interaction: discord.Interaction) -> int | None:
         """セレクトで選ばれたユーザー ID を読む。"""
-        data = interaction.data if isinstance(interaction.data, dict) else {}
-        values = data.get("values") or []
+        data = cast(dict[str, Any], interaction.data) if isinstance(interaction.data, dict) else {}
+        values: list[Any] = data.get("values") or []
         if not values:
             return None
         try:
@@ -351,7 +351,7 @@ class TempVoiceBase(commands.Cog):
         チャンネルの種類が変わっただけで実在するのに、記録（部屋主・パネルの位置）を
         消してしまうと、その部屋を誰も片付けられなくなるため。
         """
-        channel = guild.get_channel(int(channel_id))
+        channel: discord.abc.GuildChannel | discord.Thread | None = guild.get_channel(int(channel_id))
         if channel is None:
             try:
                 channel = await guild.fetch_channel(int(channel_id))
@@ -452,7 +452,7 @@ class TempVoiceBase(commands.Cog):
                     event_type=event_type,
                     actor_id=getattr(actor, "id", None),
                     actor_name=str(actor) if actor is not None else None,
-                    target_id=detail.get("channel_id"),  # type: ignore[arg-type]
+                    target_id=detail.get("channel_id"),
                     detail=detail,
                 ),
             )

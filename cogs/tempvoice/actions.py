@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+from typing import Any, cast
 
 import discord
 from discord.ext import commands
@@ -436,7 +437,7 @@ class PanelActionsMixin(TempVoiceBase):
         """Modal の提出を、登録の寿命に依存せず受け付ける（検証と同じ方針）。"""
         if interaction.type is not discord.InteractionType.modal_submit:
             return
-        data = interaction.data if isinstance(interaction.data, dict) else {}
+        data = cast(dict[str, Any], interaction.data) if isinstance(interaction.data, dict) else {}
         custom_id = data.get("custom_id")
         if custom_id == MODAL_LIMIT:
             value = extract_modal_value(data.get("components"), MODAL_LIMIT_INPUT)

@@ -175,6 +175,11 @@ def build_web_server(
     return uvicorn.Server(config)
 
 
+def _get_cog(bot: commands.Bot, name: str) -> Any:
+    """Web 連携用に Cog を Any として返す（Cog ごとの独自メソッドを呼ぶため）。"""
+    return bot.get_cog(name)
+
+
 def _cog_for_web_action(bot: commands.Bot, module: str) -> Any:
     """Web から設定を変えたあとに、その機能の Bot 側キャッシュを捨てる Cog を返す。"""
     names = {"levels": "Levels", "sticky": "Sticky"}

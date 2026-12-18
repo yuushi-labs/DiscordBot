@@ -122,6 +122,7 @@ async def _get_or_create_session(interaction: discord.Interaction, bot: DiscordB
     session = await setup_sessions.get(bot.db, interaction.message.id)
     if session is not None:
         return session
+    assert interaction.guild is not None
     settings = await get_settings(bot.db, interaction.guild.id)
     return await setup_sessions.create(
         bot.db,

@@ -3,12 +3,12 @@
 from __future__ import annotations
 
 import logging
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
 import discord
 from discord.ext import commands
 
-from cogs.ui import ensure_action, error_embed, info_embed, success_embed
+from cogs.ui import ensure_action, error_embed, hybrid_group, info_embed, success_embed
 from services import lockdown, moderation, view_state
 
 from .base import AntiRaidBase
@@ -41,7 +41,7 @@ async def _restore_channels(guild: discord.Guild, previous: dict[str, Any]) -> t
         try:
             # 既存の上書きを残し、send_messages だけを変更前の値へ戻す。
             overwrite = channel.overwrites_for(guild.default_role)
-            overwrite.send_messages = value
+            cast(Any, overwrite).send_messages = value
             await channel.set_permissions(guild.default_role, overwrite=overwrite, reason="緊急ロックダウン解除")
             restored += 1
         except discord.NotFound:
@@ -80,6 +80,8 @@ class PanicPanelView(discord.ui.View):
     async def release(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
         if not await ensure_action(interaction, "manage_guild", action_label="緊急ロックダウン解除"):
             return
+        assert interaction.guild is not None
+        assert interaction.message is not None
         await interaction.response.defer()
         restored, remaining, finished, _panel_message_id = await _release_lockdown(self.bot, interaction.guild)
         if finished is False:
@@ -116,6 +118,8 @@ class PanicConfirmView(discord.ui.View):
     async def confirm(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
         if not await ensure_action(interaction, "manage_guild", action_label="緊急ロックダウン"):
             return
+        assert interaction.guild is not None
+        assert interaction.message is not None
         # 状態を確保する前に defer する（defer の失敗で `executing` が残らないように）。
         try:
             await interaction.response.defer()
@@ -157,7 +161,7 @@ class PanicConfirmView(discord.ui.View):
                 for channel in channels:
                     try:
                         overwrite = channel.overwrites_for(guild.default_role)
-                        overwrite.send_messages = False
+                        cast(Any, overwrite).send_messages = False
                         await channel.set_permissions(
                             guild.default_role, overwrite=overwrite, reason="緊急ロックダウン"
                         )
@@ -172,7 +176,9 @@ class PanicConfirmView(discord.ui.View):
             f"{locked} / {len(previous)} 件のテキストチャンネルで `@everyone` の送信を停止しました。\n"
             "解除するには下のボタンか `/panic off` を使います。",
         )
-        message = await interaction.followup.send(embed=embed, view=PanicPanelView(self.bot))
+        message = cast(
+            discord.WebhookMessage, await interaction.followup.send(embed=embed, view=PanicPanelView(self.bot))
+        )
         await view_state.save(
             self.bot.db,
             message_id=message.id,
@@ -215,7 +221,7 @@ class PanicCommandsMixin(AntiRaidBase):
     """`/panic`（on / off）のハイブリッドコマンド。"""
 
     # -- /panic -------------------------------------------------------------
-    @commands.hybrid_group(
+    @hybrid_group(
         name="panic", description="緊急ロックダウン（新規投稿の遮断）を操作します。", invoke_without_command=True
     )
     @commands.guild_only()
@@ -233,6 +239,7 @@ class PanicCommandsMixin(AntiRaidBase):
     @commands.bot_has_guild_permissions(manage_channels=True)
     async def panic_on(self, ctx: commands.Context) -> None:
         await ctx.defer()
+        assert ctx.guild is not None
         active = await lockdown.get_active(self.bot.db, ctx.guild.id)
         if active is not None:
             await ctx.send(embed=info_embed("すでにロックダウン中です", "解除してからやり直してください。"))
@@ -257,6 +264,7 @@ class PanicCommandsMixin(AntiRaidBase):
     @commands.bot_has_guild_permissions(manage_channels=True)
     async def panic_off(self, ctx: commands.Context) -> None:
         await ctx.defer()
+        assert ctx.guild is not None
         restored, remaining, finished, panel_message_id = await _release_lockdown(self.bot, ctx.guild)
         if finished is False:
             await ctx.send(

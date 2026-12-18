@@ -36,6 +36,7 @@ def welcome_enable_problem(interaction: discord.Interaction, settings: welcome_s
     """
     if settings.enabled or not settings.auto_role_ids:
         return None
+    assert interaction.guild is not None
     return welcome_resume_problem(interaction.guild, settings.auto_role_ids, interaction.user)
 
 

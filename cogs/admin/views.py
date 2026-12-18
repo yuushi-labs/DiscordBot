@@ -5,7 +5,7 @@ from __future__ import annotations
 import contextlib
 import functools
 import logging
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any, cast
 
 import discord
 
@@ -145,9 +145,11 @@ class BanConfirmView(discord.ui.View):
     async def execute(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
         if not await ensure_action(interaction, "ban_members", action_label="BAN"):
             return
+        assert interaction.guild is not None
         state = await _claim(self.bot, interaction, "ban_confirm")
         if state is None:
             return
+        assert interaction.message is not None
         user_id = int(state.payload["user_id"])
         reason = state.payload.get("reason")
         if problem := _hierarchy_problem(interaction, state, target_id=user_id):
@@ -191,6 +193,7 @@ class BanConfirmView(discord.ui.View):
     async def reason(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
         if not await ensure_action(interaction, "ban_members", action_label="BAN"):
             return
+        assert interaction.message is not None
         await interaction.response.send_modal(
             ReasonModal(self.bot, message_id=interaction.message.id, label="BAN", kind="ban_confirm")
         )
@@ -223,9 +226,11 @@ class KickConfirmView(discord.ui.View):
     async def execute(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
         if not await ensure_action(interaction, "kick_members", action_label="キック"):
             return
+        assert interaction.guild is not None
         state = await _claim(self.bot, interaction, "kick_confirm")
         if state is None:
             return
+        assert interaction.message is not None
         user_id = int(state.payload["user_id"])
         reason = state.payload.get("reason")
         if problem := _hierarchy_problem(interaction, state, target_id=user_id):
@@ -270,6 +275,7 @@ class KickConfirmView(discord.ui.View):
     async def reason(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
         if not await ensure_action(interaction, "kick_members", action_label="キック"):
             return
+        assert interaction.message is not None
         await interaction.response.send_modal(
             ReasonModal(self.bot, message_id=interaction.message.id, label="キック", kind="kick_confirm")
         )
@@ -302,9 +308,11 @@ class PurgeConfirmView(discord.ui.View):
     async def execute(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
         if not await ensure_action(interaction, "manage_messages", action_label="一括削除"):
             return
+        assert interaction.guild is not None
         state = await _claim(self.bot, interaction, "purge_confirm")
         if state is None:
             return
+        assert interaction.message is not None
         channel = interaction.guild.get_channel(int(state.payload["channel_id"]))
         if not isinstance(channel, discord.TextChannel):
             await _finish(
@@ -425,9 +433,11 @@ class LockConfirmView(discord.ui.View):
     async def execute(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
         if not await ensure_action(interaction, "manage_channels", action_label="ロック"):
             return
+        assert interaction.guild is not None
         state = await _claim(self.bot, interaction, "lock_confirm")
         if state is None:
             return
+        assert interaction.message is not None
         channel = interaction.guild.get_channel(int(state.payload["channel_id"]))
         if not isinstance(channel, discord.TextChannel):
             await _finish(
@@ -442,7 +452,7 @@ class LockConfirmView(discord.ui.View):
         try:
             # @everyone の既存上書きを残し、send_messages だけを変更する。
             overwrite = channel.overwrites_for(interaction.guild.default_role)
-            overwrite.send_messages = False
+            cast(Any, overwrite).send_messages = False
             await channel.set_permissions(
                 interaction.guild.default_role, overwrite=overwrite, reason="チャンネルロック"
             )

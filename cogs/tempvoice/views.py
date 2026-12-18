@@ -8,6 +8,7 @@ from __future__ import annotations
 from typing import Any
 
 import discord
+from discord.ext import commands
 
 from cogs.ui import error_embed
 from services import tempvoice as tempvoice_service
@@ -28,7 +29,8 @@ class TempVoicePanelView(discord.ui.View):
         # TempVoice（cog.py）と循環 import にならないよう、実行時に取り込む。
         from .cog import TempVoice
 
-        cog = interaction.client.get_cog("TempVoice")
+        client = interaction.client
+        cog = client.get_cog("TempVoice") if isinstance(client, commands.Bot) else None
         if not isinstance(cog, TempVoice):
             await interaction.response.send_message(
                 embed=error_embed(
@@ -95,7 +97,8 @@ class TempVoiceDeleteConfirmView(discord.ui.View):
         # TempVoice（cog.py）と循環 import にならないよう、実行時に取り込む。
         from .cog import TempVoice
 
-        cog = interaction.client.get_cog("TempVoice")
+        client = interaction.client
+        cog = client.get_cog("TempVoice") if isinstance(client, commands.Bot) else None
         if not isinstance(cog, TempVoice):
             await interaction.response.send_message(
                 embed=error_embed("操作できません", "自動ボイスチャンネルの機能が読み込まれていません。"),
@@ -118,7 +121,7 @@ class TempVoiceLimitModal(discord.ui.Modal):
 
     def __init__(self, current: int = 0) -> None:
         super().__init__(title=LIMIT_MODAL_TITLE, timeout=None, custom_id="tempvoice:modal:limit")
-        self.value_input = discord.ui.TextInput(
+        self.value_input: discord.ui.TextInput[Any] = discord.ui.TextInput(
             label="人数制限（0 = 無制限・最大 99）",
             placeholder="例: 5",
             default=str(int(current)),
@@ -134,7 +137,7 @@ class TempVoiceRenameModal(discord.ui.Modal):
 
     def __init__(self, current: str = "") -> None:
         super().__init__(title=RENAME_MODAL_TITLE, timeout=None, custom_id="tempvoice:modal:rename")
-        self.value_input = discord.ui.TextInput(
+        self.value_input: discord.ui.TextInput[Any] = discord.ui.TextInput(
             label="部屋名",
             default=current[:100],
             max_length=tempvoice_service.ROOM_NAME_LIMIT,

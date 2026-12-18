@@ -135,7 +135,7 @@ class _PayloadMessage:
         self.role_mentions = [{"id": role_id} for role_id in data.get("mention_roles") or []]
         self.mention_everyone = bool(data.get("mention_everyone"))
         if webhook_id is not None:
-            self.webhook_id = int(webhook_id)
+            self.webhook_id: int | None = int(webhook_id)
         else:
             raw_webhook_id = data.get("webhook_id")
             self.webhook_id = int(raw_webhook_id) if raw_webhook_id is not None else None

@@ -5,7 +5,7 @@ from __future__ import annotations
 import logging
 import re
 from collections.abc import Callable, Coroutine
-from typing import TYPE_CHECKING, Any, ParamSpec
+from typing import TYPE_CHECKING, Any, ParamSpec, TypeVar, cast
 
 import discord
 from discord import app_commands
@@ -40,21 +40,22 @@ _OFF_WORDS = frozenset({"off", "false", "0", "no", "disable", "disabled", "オ�
 # 実行時は discord.py のデコレータへそのまま委譲する（登録・同期の挙動は変わらない）。
 P = ParamSpec("P")
 _Callback = Callable[P, Coroutine[Any, Any, None]]
+_CommandCallback = TypeVar("_CommandCallback", bound=Callable[..., Coroutine[Any, Any, Any]])
 
 
-def hybrid_command(
-    name: str, *, description: str, **attrs: Any
-) -> Callable[[_Callback[P]], commands.HybridCommand[Any, P, None]]:
-    """`commands.hybrid_command` の型付け用ラッパー（`/` と `.!` の両方で動くコマンド）。"""
-    # discord.py 側の型引数が解けない（上のコメント参照）ため、戻り値の型だけを明示する。
-    return commands.hybrid_command(name=name, description=description, **attrs)  # type: ignore[return-value]
+def hybrid_command(**attrs: Any) -> Callable[[_CommandCallback], Any]:
+    """`commands.hybrid_command` の型付け用ラッパー（実行時の挙動は同じ）。
+
+    discord.py 2.7 の `hybrid_command` は `**kwargs: Unpack[...]` を使うため、
+    mypy 2.x がコールバックの ParamSpec を解決できずにデコレータ適用を誤検知する。
+    ここで戻り値を `Any` にして、その誤検知だけを避ける。
+    """
+    return cast(Callable[[_CommandCallback], Any], commands.hybrid_command(**attrs))
 
 
-def hybrid_group(
-    name: str, *, description: str, **attrs: Any
-) -> Callable[[_Callback[P]], commands.HybridGroup[Any, P, None]]:
-    """`commands.hybrid_group` の型付け用ラッパー（サブコマンドを持つハイブリッドグループ）。"""
-    return commands.hybrid_group(name=name, description=description, **attrs)  # type: ignore[return-value]
+def hybrid_group(**attrs: Any) -> Callable[[_CommandCallback], Any]:
+    """`commands.hybrid_group` の型付け用ラッパー（実行時の挙動は同じ）。"""
+    return cast(Callable[[_CommandCallback], Any], commands.hybrid_group(**attrs))
 
 
 def group_command(

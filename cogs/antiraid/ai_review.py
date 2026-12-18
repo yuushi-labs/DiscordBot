@@ -27,6 +27,8 @@ class AiReviewMixin(AntiRaidBase):
         - AI ドライラン（既定 ON）と全体ドライラン中は Heat も加算せずログだけ残す。
         - 判断不能・低確信度は何もしない（ローカル判定に委ねる）。
         """
+        assert message.guild is not None
+        assert isinstance(message.author, discord.Member)
         if not self.ai.available(settings):
             return
         if message.channel.id in settings.ai_excluded_channel_set:

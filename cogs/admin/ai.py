@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+from typing import Any
+
 from discord import app_commands
 from discord.ext import commands
 
-from cogs.ui import error_embed, field, info_embed, member_has_permission
+from cogs.ui import error_embed, field, hybrid_command, info_embed, member_has_permission
 from services import ai_moderation
 from services.guild_settings import get_settings, update_settings
 
@@ -15,7 +17,7 @@ from .base import AdminBase
 class AiModerationMixin(AdminBase):
     """`/ai`（状態・使用額の表示と ON/OFF・ドライランの切替）。"""
 
-    @commands.hybrid_command(
+    @hybrid_command(
         name="ai",
         description="AI モデレーション（Jev AI）の状態を表示し、ON/OFF を切り替えます。",
     )
@@ -24,9 +26,10 @@ class AiModerationMixin(AdminBase):
     async def ai_status(self, ctx: commands.Context, action: str | None = None) -> None:
         """AI 監視の状態と当サイクルの使用額を表示する（切り替えは管理者だけ）。"""
         await ctx.defer()
+        assert ctx.guild is not None
         settings = await get_settings(self.bot.db, ctx.guild.id)
         mode = (action or "status").strip().lower()
-        changes = {
+        changes: dict[str, dict[str, Any]] = {
             "on": {"ai_moderation_enabled": True},
             "off": {"ai_moderation_enabled": False},
             "dryrun_on": {"ai_dry_run": True},

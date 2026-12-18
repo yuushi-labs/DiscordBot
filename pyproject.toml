@@ -31,36 +31,14 @@ exclude_lines = [
 ]
 
 # === 型チェック（段階導入）===
-# 対象は `services/`（Discord 非依存のロジック層・全ファイル）と `web/`（FastAPI のダッシュボード）、
-# および `cogs/` 直下の単体 .py ファイル（`cogs/*.py`）。すべて除外なしで型エラー 0 件。
-# `cogs/` の分割済みパッケージ（setup / antiraid / admin / tempvoice / backup）は別ブランチで対応するため、
-# ここには含めない。パッケージ側の対応が入ったら `files` に `cogs` を追加する。
+# 対象は `services/`（Discord 非依存のロジック層・全ファイル）、`web/`（FastAPI のダッシュボード）、
+# および `cogs/`（全ファイル・全パッケージ）。すべて除外なしで型エラー 0 件。
 [tool.mypy]
 python_version = "3.11"
 files = [
     "services",
     "web",
-    "cogs/__init__.py",
-    "cogs/afk.py",
-    "cogs/announce.py",
-    "cogs/giveaway.py",
-    "cogs/help.py",
-    "cogs/info.py",
-    "cogs/levels.py",
-    "cogs/logging.py",
-    "cogs/owner.py",
-    "cogs/polls.py",
-    "cogs/radar.py",
-    "cogs/reminders.py",
-    "cogs/rolepanel.py",
-    "cogs/starboard.py",
-    "cogs/sticky.py",
-    "cogs/tags.py",
-    "cogs/tickets.py",
-    "cogs/tools.py",
-    "cogs/ui.py",
-    "cogs/verify.py",
-    "cogs/welcome.py",
+    "cogs",
 ]
 exclude = ["^\\.venv/"]
 # discord.py など型スタブを持たない外部ライブラリは any として扱う
