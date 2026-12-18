@@ -9,6 +9,7 @@
 
 from __future__ import annotations
 
+import logging
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
@@ -99,6 +100,19 @@ async def _create_due_reminder(db, content: str = "牛乳を買う") -> reminder
     )
 
 
+async def _due_ids(db) -> list[int]:
+    """いま配信対象になっているリマインダーの ID（`retry_later()` が入っていれば空になる）。"""
+    return [item.id for item in await reminder_service.due(db)]
+
+
+async def _stored(db, reminder_id: int) -> reminder_service.Reminder | None:
+    async with db.read() as conn:
+        cursor = await conn.execute("SELECT * FROM reminders WHERE id = ?", (reminder_id,))
+        row = await cursor.fetchone()
+        await cursor.close()
+    return reminder_service._row(row) if row else None
+
+
 async def _store_sent_reminder(db, *, message_id: int = 900, user_id: int = USER_ID) -> None:
     """通知済みのリマインダーを 1 件作る（ボタン操作の対象）。"""
     created = await reminder_service.create(
@@ -185,17 +199,19 @@ async def test_snooze_reports_a_rejected_duration(bot, db):
 
 
 async def test_snooze_reports_when_the_reminder_was_taken_meanwhile(bot, db):
+    # 通知は未完了のまま置き、`_reminder_for()` の事前チェックを通したうえで
+    # `snooze()` が None（読んでから再登録するまでに完了された）を返す状況を作る。
     await _store_sent_reminder(db)
-    await reminder_service.complete(db, 900, USER_ID)
     view = reminders_module.ReminderActionsView()
     interaction = _interaction(db=db)
-    # 取得後〜再登録の間に完了された場合を再現する（`snooze()` が None を返す）。
     original = reminders_module.reminder_service.snooze
-    reminders_module.reminder_service.snooze = AsyncMock(return_value=None)
+    fake = AsyncMock(return_value=None)
+    reminders_module.reminder_service.snooze = fake
     try:
         await view.snooze_short(interaction)
     finally:
         reminders_module.reminder_service.snooze = original
+    fake.assert_awaited_once_with(db, 900, USER_ID, 600)
     embed = interaction.response.send_message.await_args.kwargs["embed"]
     assert embed.title == "すでに操作済みです"
 
@@ -253,10 +269,15 @@ async def test_deliver_sends_a_dm_when_requested(bot, db):
     cog = _cog(bot)
     user = _user()
     bot.get_user = MagicMock(return_value=user)
-    reminder = _reminder(dm=True)
-    await cog._deliver(reminder)
+    created = await reminder_service.create(
+        db, guild_id=GUILD, channel_id=CHANNEL_ID, user_id=USER_ID, content="牛乳を買う", seconds=60, dm=True
+    )
+    await cog._deliver(_reminder(id=created.id, dm=True))
     assert user.send.await_count == 1
+    # 実 DB の行が「送信済み＋メッセージ ID」になり、二重送信の対象から外れる。
     assert (await reminder_service.list_active(db, USER_ID)) == []
+    stored = await reminder_service.get_by_message(db, 900)
+    assert stored is not None and stored.id == created.id
 
 
 async def test_deliver_falls_back_to_the_channel_when_the_dm_is_blocked(bot, db):
@@ -320,8 +341,10 @@ async def test_deliver_retries_when_the_channel_lookup_fails(bot, db):
         db, guild_id=GUILD, channel_id=CHANNEL_ID, user_id=USER_ID, content="牛乳を買う", seconds=1
     )
     await cog._deliver(_reminder(id=created.id))
-    active = await reminder_service.list_active(db, USER_ID)
-    assert [item.id for item in active] == [created.id]
+    # 一覧に残るだけでは「再試行が予約された」ことを示さないため、配信対象から外れたことまで見る。
+    stored = await _stored(db, created.id)
+    assert stored is not None and stored.next_attempt_at is not None
+    assert await _due_ids(db) == []
 
 
 async def test_deliver_marks_a_reminder_when_the_channel_is_forbidden(bot, db):
@@ -356,7 +379,9 @@ async def test_deliver_retries_when_the_bot_lacks_permission(bot, db):
         db, guild_id=GUILD, channel_id=CHANNEL_ID, user_id=USER_ID, content="牛乳を買う", seconds=1
     )
     await cog._deliver(_reminder(id=created.id))
-    assert [item.id for item in await reminder_service.list_active(db, USER_ID)] == [created.id]
+    stored = await _stored(db, created.id)
+    assert stored is not None and stored.next_attempt_at is not None
+    assert await _due_ids(db) == []
 
 
 async def test_deliver_retries_after_an_http_error(bot, db):
@@ -368,7 +393,9 @@ async def test_deliver_retries_after_an_http_error(bot, db):
         db, guild_id=GUILD, channel_id=CHANNEL_ID, user_id=USER_ID, content="牛乳を買う", seconds=1
     )
     await cog._deliver(_reminder(id=created.id))
-    assert [item.id for item in await reminder_service.list_active(db, USER_ID)] == [created.id]
+    stored = await _stored(db, created.id)
+    assert stored is not None and stored.next_attempt_at is not None
+    assert await _due_ids(db) == []
 
 
 async def test_deliver_records_the_message_id(bot, db):
@@ -423,20 +450,26 @@ async def test_reminder_loop_retries_a_failed_delivery(bot, db):
     created = await _create_due_reminder(db)
     cog._deliver = AsyncMock(side_effect=RuntimeError("boom"))
     await cog.reminder_loop()
-    # 再試行時刻が入り、次の周回の対象から外れる。
-    assert [item.id for item in await reminder_service.list_active(db, USER_ID)] == [created.id]
+    # `due()` のリースだけでも一覧には残るため、再試行の予約（`next_attempt_at`）が入り
+    # 次の周回の対象から外れたことまで確かめる。
+    stored = await _stored(db, created.id)
+    assert stored is not None and stored.next_attempt_at is not None
+    assert await _due_ids(db) == []
 
 
-async def test_reminder_loop_logs_a_failed_retry_bookkeeping(bot, db):
+async def test_reminder_loop_logs_a_failed_retry_bookkeeping(bot, db, caplog):
     cog = _cog(bot)
     await _create_due_reminder(db)
     cog._deliver = AsyncMock(side_effect=RuntimeError("boom"))
     original = reminders_module.reminder_service.retry_later
     reminders_module.reminder_service.retry_later = AsyncMock(side_effect=RuntimeError("boom"))
     try:
-        await cog.reminder_loop()
+        with caplog.at_level(logging.ERROR, logger="cogs.reminders"):
+            await cog.reminder_loop()
     finally:
         reminders_module.reminder_service.retry_later = original
+    # 記録に失敗したことがログに残る（黙って握りつぶさない）。
+    assert any("再試行時刻の保存に失敗しました" in record.getMessage() for record in caplog.records)
 
 
 async def test_before_reminder_loop_waits_until_ready(bot, db):
@@ -498,6 +531,9 @@ async def test_set_reminder_registers_a_dm_reminder(bot, db):
     embed = ctx.reply.await_args.kwargs["embed"]
     values = {field.name: field.value for field in embed.fields}
     assert values["通知先"] == "DM（届かない場合はこのチャンネル）"
+    # 応答の文言だけでなく、保存された行が DM になっていることまで確かめる。
+    active = await reminder_service.list_active(db, USER_ID)
+    assert len(active) == 1 and active[0].dm is True
 
 
 async def test_list_reminders_explains_an_empty_list(bot, db):

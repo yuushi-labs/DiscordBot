@@ -89,6 +89,7 @@ def _views(bot) -> dict[str, object]:
         "Step4View": SETUP.Step4View(bot),
         "Step5View": SETUP.Step5View(bot),
         "DashboardView": SETUP.DashboardView(bot),
+        "ChecklistView": SETUP.ChecklistView(bot),
         "WelcomeSetupView": SETUP.WelcomeSetupView(bot),
     }
 
@@ -125,6 +126,9 @@ BUTTON_CALLS = [
     ("DashboardView", "setup:dashboard:welcome"),
     ("DashboardView", "setup:dashboard:checklist"),
     ("DashboardView", "setup:dashboard:restart"),
+    ("ChecklistView", "setup:checklist:preflight"),
+    ("ChecklistView", "setup:checklist:refresh"),
+    ("ChecklistView", "setup:checklist:dashboard"),
     ("WelcomeSetupView", "setup:welcome:toggle"),
     ("WelcomeSetupView", "setup:welcome:message"),
     ("WelcomeSetupView", "setup:welcome:back"),

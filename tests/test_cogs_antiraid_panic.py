@@ -34,11 +34,12 @@ def _member(member_id: int = 1, *, manage_guild: bool = True, administrator: boo
     return member
 
 
-def _channel(channel_id: int, *, fail: Exception | None = None) -> MagicMock:
+def _channel(channel_id: int, *, fail: Exception | None = None, send_messages: bool = False) -> MagicMock:
+    """ロックダウン中のチャンネル（`@everyone` の送信は既定で止まっている）。"""
     channel = MagicMock(spec=discord.TextChannel)
     channel.id = channel_id
     channel.mention = f"<#{channel_id}>"
-    overwrite = SimpleNamespace(send_messages=True)
+    overwrite = SimpleNamespace(send_messages=send_messages)
     channel.overwrites_for = MagicMock(return_value=overwrite)
     channel.set_permissions = AsyncMock(side_effect=fail)
     return channel
@@ -112,11 +113,13 @@ async def _press(view, index: int, interaction) -> None:
 
 
 async def test_restore_channels_returns_only_the_send_permission():
-    guild = _guild([_channel(11)])
+    # ロックダウン中（送信 False）から、保存しておいた値（True）へ戻す。
+    channel = _channel(11, send_messages=False)
+    guild = _guild([channel])
     restored, remaining = await antiraid_module._restore_channels(guild, {"11": True})
     assert restored == 1
     assert remaining == {}
-    kwargs = guild.text_channels[0].set_permissions.await_args.kwargs
+    kwargs = channel.set_permissions.await_args.kwargs
     assert kwargs["overwrite"].send_messages is True
 
 
@@ -304,7 +307,7 @@ async def test_panic_confirm_refuses_when_the_state_races(bot, db):
 
 async def test_panic_confirm_locks_every_channel_and_records_it(bot, db):
     await _claim_confirmation(db)
-    guild = _guild([_channel(11), _channel(12)])
+    guild = _guild([_channel(11, send_messages=True), _channel(12, send_messages=True)])
     view = antiraid_module.PanicConfirmView(bot)
     interaction = _interaction(db=db, guild=guild)
     await _press(view, 0, interaction)
@@ -358,6 +361,8 @@ async def test_panic_abort_refuses_a_finished_confirmation(bot, db):
 
 
 async def test_panic_abort_keeps_the_channels_unlocked(bot, db):
+    from services import view_state
+
     await _claim_confirmation(db)
     guild = _guild([_channel(11)])
     view = antiraid_module.PanicConfirmView(bot)
@@ -365,6 +370,9 @@ async def test_panic_abort_keeps_the_channels_unlocked(bot, db):
     await _press(view, 1, interaction)
     embed = interaction.response.edit_message.await_args.kwargs["embed"]
     assert embed.title == "中止しました"
+    # 中止は `response.edit_message` でこの場で閉じ、確認の状態も消す（押し直せない）。
+    assert interaction.response.edit_message.await_args.kwargs["view"] is None
+    assert await view_state.get(db, CONFIRM_ID) is None
     assert guild.text_channels[0].set_permissions.await_count == 0
     assert await lockdown.get_active(db, GUILD) is None
 

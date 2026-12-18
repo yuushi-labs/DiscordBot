@@ -235,15 +235,18 @@ async def test_list_tags_shows_the_names_and_a_select(bot, db):
 
 
 async def test_list_tags_splits_a_long_list_into_fields(bot, db):
-    for index in range(120):
-        await tag_service.set_tag(db, guild_id=GUILD, name=f"tag{index:03d}", content="本文", author_id=1)
+    # 1 項目は `` `名前` `` で 4 文字以上。32 文字（上限いっぱい）の名前を 40 件入れれば
+    # 1,000 文字の分割しきい値を確実に超え、フィールドが複数に分かれる。
+    for index in range(40):
+        await tag_service.set_tag(db, guild_id=GUILD, name=f"t{index:02d}" + "x" * 29, content="本文", author_id=1)
     cog = _cog(bot)
     ctx = _ctx()
     await cog.list_tags.callback(cog, ctx)
     embed = ctx.reply.await_args.kwargs["embed"]
-    # 1 フィールド 1024 文字に収めるため複数のフィールドに分かれる（または名前だけの簡易一覧になる）。
-    assert any("タグ" in name for name in _embed_fields(embed))
-    assert sum(len(field.value) for field in embed.fields) <= 6000
+    tag_fields = [field for field in embed.fields if field.name == "タグ"]
+    assert len(tag_fields) >= 2, "1 フィールド 1,000 文字の上限で複数に分かれるはず"
+    assert all(len(field.value) <= 1024 for field in tag_fields)
+    assert sum(field.value.count("`") for field in tag_fields) >= 80  # 40 件 × 前後 2 個
 
 
 # --- /tag delete ----------------------------------------------------------
@@ -295,20 +298,28 @@ async def test_delete_tag_explains_an_overwrite_between_read_and_delete(bot, db)
     cog = _cog(bot)
     ctx = _ctx(author=_member(member_id=1))
     original = tags_module.tag_service.delete_tag
+    seen: dict[str, object] = {}
 
     async def fake_delete(*args, **kwargs):
-        # 確認してから削除するまでの間に、ほかの人が上書きした状況を作る。
+        # コマンドが渡した条件（作者 ID）を控え、その直前にほかの人が上書きした状況を作ってから
+        # 本物の `delete_tag()` に委譲する（条件付き DELETE が効いているかまで通る）。
+        seen.update(kwargs)
         await tag_service.set_tag(db, guild_id=GUILD, name="faq", content="差し替え", author_id=99)
-        return False
+        return await original(*args, **kwargs)
 
     tags_module.tag_service.delete_tag = fake_delete
     try:
         await cog.delete_tag.callback(cog, ctx, "faq")
     finally:
         tags_module.tag_service.delete_tag = original
+    # 作者本人の削除は「読んだときの作者」を条件に渡す。
+    assert seen.get("expected_author_id") == 1
     embed = ctx.reply.await_args.kwargs["embed"]
     assert embed.title == "削除できませんでした"
     assert "上書きしました" in (embed.description or "")
+    # 差し替えられたタグは消えていない。
+    current = await tag_service.get_tag(db, GUILD, "faq")
+    assert current is not None and current.author_id == 99
 
 
 async def test_delete_tag_explains_a_removal_between_read_and_delete(bot, db):
@@ -342,13 +353,13 @@ def test_tag_embed_adds_the_use_count_footer_only_when_known():
     assert "利用回数: 3" in (with_uses.footer.text or "")
 
 
-def test_tag_select_marks_an_empty_list():
+async def test_tag_select_marks_an_empty_list():
     view = tags_module.TagSelectView()
     select = view.children[0]
     assert select.options[0].value == tags_module._EMPTY_VALUE
 
 
-def test_tag_select_limits_the_options_to_25():
+async def test_tag_select_limits_the_options_to_25():
     tags = [tag_service.Tag(guild_id=GUILD, name=f"tag{index}", content="本文", author_id=1) for index in range(30)]
     view = tags_module.TagSelectView(tags)
     select = view.children[0]
@@ -356,7 +367,11 @@ def test_tag_select_limits_the_options_to_25():
 
 
 def test_tag_commands_are_hybrid_and_guild_only(bot):
-    cog = _ctx()
-    assert commands is not None
-    assert tags_module.Tags.tag is not None
-    assert cog is not None
+    """`/tag` はハイブリッド（`/` と `.!` の両方）で、サブコマンドはすべてギルド限定。"""
+    group = tags_module.Tags.tag
+    assert isinstance(group, commands.HybridGroup)
+    for name in ("set", "get", "list", "delete"):
+        command = group.get_command(name)
+        assert isinstance(command, commands.HybridCommand), name
+        # `@commands.guild_only()` は `__commands_checks__` にチェックを積む（DM で実行させない）。
+        assert command.checks, f"{name} にギルド限定のチェックがありません"

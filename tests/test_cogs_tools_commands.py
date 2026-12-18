@@ -215,6 +215,8 @@ async def test_embed_edit_reports_a_missing_message(bot):
 
 
 async def test_embed_edit_refuses_messages_the_bot_did_not_post(bot):
+    # Bot のユーザーを置いたうえで作者を比べる（未ログインの `bot.user is None` 側で拒否させない）。
+    _bot_with_user(bot)
     cog = bot.get_cog("Tools")
     channel = _channel()
     channel.fetch_message = AsyncMock(return_value=SimpleNamespace(id=MESSAGE_ID, author=SimpleNamespace(id=1234)))
