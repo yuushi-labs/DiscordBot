@@ -6,7 +6,7 @@ testpaths = ["tests"]
 # === カバレッジ（CI で計測し、レポートを artifact に残す）===
 # `pytest --cov` だけで下の source を対象にする。
 # 下限（ratchet）は `[tool.coverage.report] fail_under` を唯一の情報源にし、CI（Python 3.11 / 3.12 の両方）が
-# この値で判定する。下がり続けないように引き上げていく（実測は 2026-12 時点で 79.70%・Python 3.12 / branch 込み）。
+# この値で判定する。下がり続けないように引き上げていく（実測は 2026-12 時点で 79.72%・Python 3.12 / branch 込み）。
 # 次の引き上げ（80 以上）を検討するときも、テストを足して実測を確認してからこの値も上げる（下げるのは緊急時だけ）。
 [tool.coverage.run]
 source = ["cogs", "services", "web", "config"]
@@ -16,7 +16,7 @@ omit = ["tests/*", ".venv/*"]
 [tool.coverage.report]
 show_missing = true
 skip_empty = true
-# 実測（3.12・branch 込み）は 79.70%（`cogs/logging.py`・`cogs/verify.py`・`cogs/backup.py` の
+# 実測（3.12・branch 込み）は 79.72%（`cogs/logging.py`・`cogs/verify.py`・`cogs/backup.py` の
 # 重要分岐テストを足したあと）。判定の丸めで通らないよう、0.5pt 以上の余裕を見て 79 で止める。
 # 引き上げるときは、テストを足して実測を確認してからこの値も上げる（下げるのは緊急時だけ）。
 fail_under = 79

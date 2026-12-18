@@ -171,6 +171,7 @@ class FakeMessage:
         self.id = message_id
         self.edits = 0
         self.deleted = False
+        self.delete_calls = 0
         self.edit_error: Exception | None = None
         self.delete_error: Exception | None = None
 
@@ -180,6 +181,7 @@ class FakeMessage:
         self.edits += 1
 
     async def delete(self) -> None:
+        self.delete_calls += 1
         if self.delete_error is not None:
             raise self.delete_error
         self.deleted = True
@@ -439,6 +441,19 @@ async def test_setup_command_publishes_and_reports_warnings(bot, monkeypatch):
         }
         guild.add_channel(private_channel)
     guild._roles[MEMBER_ROLE] = private_role
+
+    # 設置成功時の返信にも警告（ボタン方式の簡易ゲート・非公開チャンネルの閲覧）が載る
+    ctx_warn = _Ctx(guild, author, channel=channel)
+    await cog.setup.callback(cog, ctx_warn, verified_role=private_role, channel=channel, mode="button")
+    warn_text = _text(ctx_warn.replies[-1])
+    assert "認証パネルを設置しました" in warn_text
+    assert "⚠️ 注意" in warn_text
+    assert "簡易的なゲート" in warn_text
+    assert "非公開チャンネル" in warn_text and "他1件" in warn_text
+    assert channel.sent == 1
+    assert next(iter(channel.messages.values())).edits == 1
+
+    # Bot のロールが下にある注意は setup_warnings で確認する
     guild.me.top_role = SimpleNamespace(position=10, name="Moriq")
     warnings = await cog.setup_warnings(
         guild, verify_service.VerifySettings(guild_id=GUILD, verified_role_id=MEMBER_ROLE, mode="button")
@@ -809,31 +824,44 @@ async def test_publish_command_reports_unconfigured_and_bad_channel(bot):
 async def test_publish_command_uses_saved_channel_and_reports_problem(bot, monkeypatch):
     cog = _verify_cog(bot)
     guild = build_guild()
-    channel = FakeTextChannel()
-    guild.add_channel(channel)
+    saved_channel = FakeTextChannel(CHANNEL_ID, "saved")
+    exec_channel = FakeTextChannel(OTHER_CHANNEL_ID, "exec")
+    guild.add_channel(saved_channel)
+    guild.add_channel(exec_channel)
     author = FakeMember(guild, member_id=7)
     await _save_settings(bot, guild, channel_id=CHANNEL_ID)
 
-    # publish_panel が失敗
-    monkeypatch.setattr(cog, "publish_panel", AsyncMock(return_value="投稿できません"))
-    ctx = _Ctx(guild, author, channel=channel)
+    # publish_panel が失敗: 実行チャンネルではなく保存先チャンネルが渡る
+    publish_mock = AsyncMock(return_value="投稿できません")
+    monkeypatch.setattr(cog, "publish_panel", publish_mock)
+    ctx = _Ctx(guild, author, channel=exec_channel)
     await cog.publish.callback(cog, ctx)
     assert "投稿できません" in _text(ctx.replies[-1])
+    assert publish_mock.await_args.args == (guild, saved_channel)
+    assert publish_mock.await_args.kwargs == {"actor": author}
 
-    # 成功時はメッセージ ID を表示
+    # 成功時は保存先だけに投稿し、メッセージ ID を表示する
     monkeypatch.setattr(cog, "publish_panel", Verify.publish_panel.__get__(cog))
-    ctx_ok = _Ctx(guild, author, channel=channel)
+    ctx_ok = _Ctx(guild, author, channel=exec_channel)
     await cog.publish.callback(cog, ctx_ok)
     text = _text(ctx_ok.replies[-1])
     assert "認証パネルを投稿しました" in text
     assert "メッセージ ID" in text
+    assert saved_channel.sent == 1 and exec_channel.sent == 0
+    posted = await verify_service.get_settings(bot.db, GUILD)
+    assert posted.posted_channel_id == CHANNEL_ID
 
-    # 保存先チャンネルが無い場合は実行チャンネルを使う
+    # 保存先チャンネルが無い場合は実行チャンネルに投稿し、その ID を保存する
     guild._channels.pop(CHANNEL_ID)
-    guild.add_channel(FakeTextChannel(OTHER_CHANNEL_ID, "general"))
-    ctx_fallback = _Ctx(guild, author, channel=guild.get_channel(OTHER_CHANNEL_ID))
+    posted_id = saved_channel.messages.copy()
+    posted_id.clear()
+    ctx_fallback = _Ctx(guild, author, channel=exec_channel)
     await cog.publish.callback(cog, ctx_fallback)
     assert "認証パネルを投稿しました" in _text(ctx_fallback.replies[-1])
+    assert exec_channel.sent == 1 and saved_channel.sent == 1
+    fallback = await verify_service.get_settings(bot.db, GUILD)
+    assert fallback.posted_channel_id == OTHER_CHANNEL_ID
+    assert fallback.message_id == next(iter(exec_channel.messages))
 
 
 # --------------------------------------------------------------------------- #
@@ -890,10 +918,15 @@ async def test_publish_panel_fetch_errors_and_send_errors(bot):
     assert "確認する権限が Bot にありません" in (await cog.publish_panel(guild, channel) or "")
     channel.fetch_error = _http_error()
     assert "一時的なエラー" in (await cog.publish_panel(guild, channel) or "")
-    # NotFound は「無くなった」とみなして新規投稿する
+    # NotFound は「無くなった」とみなして新規投稿し、位置を更新する
     channel.fetch_error = discord.NotFound(SimpleNamespace(status=404, reason="Not Found"), "gone")
     assert await cog.publish_panel(guild, channel) is None
     channel.fetch_error = None
+    assert channel.sent == 1
+    new_message_id = next(iter(channel.messages))
+    updated = await verify_service.get_settings(bot.db, GUILD)
+    assert updated.message_id == new_message_id
+    assert updated.posted_channel_id == CHANNEL_ID
 
     channel.send_error = _forbidden()
     channel.messages.clear()
@@ -934,19 +967,20 @@ async def test_publish_panel_rolls_back_when_saving_position_fails(bot, monkeypa
     assert message.deleted is True
 
     # 回収の削除すら失敗しても例外にしない
-    message2_deleted: list[FakeMessage] = []
+    message2: list[FakeMessage] = []
 
     class FailingDeleteChannel(FakeTextChannel):
         async def send(self, **_kwargs) -> FakeMessage:
-            message = await super().send(**_kwargs)
-            message.delete_error = _http_error()
-            message2_deleted.append(message)
-            return message
+            sent_message = await super().send(**_kwargs)
+            sent_message.delete_error = _http_error()
+            message2.append(sent_message)
+            return sent_message
 
     failing_channel = FailingDeleteChannel()
     guild.add_channel(failing_channel)
     assert "位置を保存できませんでした" in (await cog.publish_panel(guild, failing_channel) or "")
-    assert message2_deleted[0].deleted is False
+    assert message2[0].delete_calls == 1
+    assert message2[0].deleted is False
 
 
 async def test_publish_panel_moves_panel_and_deletes_old_message(bot):
@@ -965,13 +999,22 @@ async def test_publish_panel_moves_panel_and_deletes_old_message(bot):
     assert old_message.deleted is True
     saved = await verify_service.get_settings(bot.db, GUILD)
     assert saved.posted_channel_id == CHANNEL_ID
+    assert new_channel.sent == 1
+    new_id = next(iter(new_channel.messages))
+    assert saved.message_id == new_id
 
-    # 移動前の削除が失敗しても新しいパネルは成功として扱う
+    # 移動前の削除が失敗しても新しいパネルは成功として扱い、新しい位置を残す
     await verify_service.set_panel_message(bot.db, GUILD, message_id=903, posted_channel_id=OTHER_CHANNEL_ID)
     old_message2 = FakeMessage(903)
     old_message2.delete_error = _http_error()
     old_channel.messages[903] = old_message2
     assert await cog.publish_panel(guild, new_channel) is None
+    assert old_message2.delete_calls == 1
+    assert old_message2.deleted is False
+    saved2 = await verify_service.get_settings(bot.db, GUILD)
+    assert saved2.posted_channel_id == CHANNEL_ID
+    assert saved2.message_id != 903
+    assert saved2.message_id in new_channel.messages
 
 
 # --------------------------------------------------------------------------- #
@@ -992,24 +1035,33 @@ async def test_remove_panel_handles_missing_channel_and_discord_errors(bot):
     guild._channels[CHANNEL_ID] = failing
     ok, problem = await cog.remove_panel(guild)
     assert ok is False and "メッセージの管理" in (problem or "")
-    assert (await verify_service.get_settings(bot.db, GUILD)).posted is True
+    kept = await verify_service.get_settings(bot.db, GUILD)
+    assert kept.posted is True and kept.message_id == 910 and kept.posted_channel_id == CHANNEL_ID
+    assert kept.enabled is True
 
     # HTTPException: 登録を残す
     failing.fetch_error = _http_error()
     ok, problem = await cog.remove_panel(guild)
     assert ok is False and "Discord 側のエラー" in (problem or "")
+    kept = await verify_service.get_settings(bot.db, GUILD)
+    assert kept.posted is True and kept.message_id == 910 and kept.posted_channel_id == CHANNEL_ID
+    assert kept.enabled is True
 
     # チャンネルが見つからない: 登録は解除し理由を返す
     guild._channels.pop(CHANNEL_ID)
     ok, problem = await cog.remove_panel(guild)
     assert ok is True and "チャンネルが見つかりません" in (problem or "")
-    assert (await verify_service.get_settings(bot.db, GUILD)).posted is False
+    cleared = await verify_service.get_settings(bot.db, GUILD)
+    assert cleared.posted is False and cleared.message_id is None and cleared.posted_channel_id is None
+    assert cleared.enabled is False
 
     # NotFound は削除できたものとして扱う
     guild._channels[CHANNEL_ID] = FakeTextChannel()
     await verify_service.set_panel_message(bot.db, GUILD, message_id=911, posted_channel_id=CHANNEL_ID)
     ok, problem = await cog.remove_panel(guild)
     assert (ok, problem) == (True, None)
+    cleared = await verify_service.get_settings(bot.db, GUILD)
+    assert cleared.posted is False and cleared.enabled is False
 
     # 正常削除
     await verify_service.set_panel_message(bot.db, GUILD, message_id=912, posted_channel_id=CHANNEL_ID)
@@ -1017,6 +1069,9 @@ async def test_remove_panel_handles_missing_channel_and_discord_errors(bot):
     guild._channels[CHANNEL_ID].messages[912] = message
     ok, problem = await cog.remove_panel(guild)
     assert ok is True and problem is None and message.deleted is True
+    cleared = await verify_service.get_settings(bot.db, GUILD)
+    assert cleared.posted is False and cleared.message_id is None and cleared.posted_channel_id is None
+    assert cleared.enabled is False
 
 
 async def test_delete_command_reports_unset_and_failures(bot):
@@ -1035,19 +1090,22 @@ async def test_delete_command_reports_unset_and_failures(bot):
     message.delete_error = _forbidden()
     channel.messages[913] = message
 
-    # remove_panel が失敗（登録は残る）
-    failing_channel = FakeTextChannel()
-    failing_channel.fetch_error = _forbidden()
-    guild._channels[CHANNEL_ID] = failing_channel
+    # 取得したメッセージの削除が Forbidden → 登録は残る
     ctx_fail = _Ctx(guild, author, channel=channel)
     await cog.delete.callback(cog, ctx_fail)
     assert "削除できません" in _text(ctx_fail.replies[-1])
+    assert message.delete_calls == 1
+    kept = await verify_service.get_settings(bot.db, GUILD)
+    assert kept.posted is True and kept.message_id == 913 and kept.posted_channel_id == CHANNEL_ID
 
     # 登録は解除できたがメッセージを消せなかった → 警告
+    message.delete_error = None  # チャンネルを消した後にメッセージが消えている状況を作る
     guild._channels.pop(CHANNEL_ID)
     ctx_warn = _Ctx(guild, author, channel=channel)
     await cog.delete.callback(cog, ctx_warn)
     assert "登録は削除しましたが" in _text(ctx_warn.replies[-1])
+    cleared = await verify_service.get_settings(bot.db, GUILD)
+    assert cleared.posted is False and cleared.enabled is False
 
     # 正常削除
     guild._channels[CHANNEL_ID] = channel
@@ -1058,6 +1116,8 @@ async def test_delete_command_reports_unset_and_failures(bot):
     await cog.delete.callback(cog, ctx_ok)
     assert "認証パネルを削除しました" in _text(ctx_ok.replies[-1])
     assert good.deleted is True
+    cleared = await verify_service.get_settings(bot.db, GUILD)
+    assert cleared.posted is False and cleared.enabled is False
 
 
 # --------------------------------------------------------------------------- #
@@ -1076,10 +1136,15 @@ async def test_handle_panel_press_reports_unconfigured_panel(bot):
     await cog.handle_panel_press(interaction)
     assert "現在使われていません" in _text(response.send_message.await_args.kwargs["embed"])
 
-    # 設定はあるが未投稿
+    # 設定はあるが未投稿（別の応答モックで独立に確認）
     await _save_settings(bot, guild)
-    await cog.handle_panel_press(interaction)
-    assert "現在使われていません" in _text(response.send_message.await_args.kwargs["embed"])
+    response2 = SimpleNamespace(send_message=AsyncMock(), send_modal=AsyncMock(), defer=AsyncMock())
+    interaction2 = SimpleNamespace(
+        guild=guild, user=member, message=None, response=response2, followup=SimpleNamespace(send=AsyncMock())
+    )
+    await cog.handle_panel_press(interaction2)
+    assert response2.send_message.await_count == 1
+    assert "現在使われていません" in _text(response2.send_message.await_args.kwargs["embed"])
 
 
 async def test_handle_panel_press_math_limit_and_button_flow(bot):
@@ -1221,12 +1286,22 @@ async def test_web_publish_reports_each_failure(bot, monkeypatch):
     result = await cog.web_publish(GUILD, actor_id=actor.id)
     assert result == {"ok": False, "reason": "投稿失敗"}
 
-    # 成功時: created の判定
+    # 成功時: 初回は新規作成、再投稿は既存パネルの更新で created=False・ID 同じ・送信増えず
     monkeypatch.setattr(cog, "publish_panel", Verify.publish_panel.__get__(cog))
     result = await cog.web_publish(GUILD, actor_id=actor.id, actor_name="管理者")
     assert result["ok"] is True and result["created"] is True
+    assert channel.sent == 1
+    first_message_id = next(iter(channel.messages))
+    assert result["message_id"] == first_message_id
+    assert result["channel_id"] == CHANNEL_ID
+    first_message = channel.messages[first_message_id]
+    assert first_message.edits == 0
+
     result2 = await cog.web_publish(GUILD, actor_id=None)
-    assert result2["ok"] is True
+    assert result2["ok"] is True and result2["created"] is False
+    assert result2["message_id"] == first_message_id
+    assert channel.sent == 1
+    assert first_message.edits == 1
 
 
 async def test_web_delete_reports_each_failure_and_success(bot, monkeypatch):
@@ -1265,7 +1340,7 @@ async def test_web_actor_and_channel_problem_variants(bot):
     cog = _verify_cog(bot)
     guild = build_guild()
     hidden = PermTextChannel()
-    hidden.hidden_for.update({8, 60})
+    hidden.hidden_for.update({8, 50, 51, 60})
     guild.add_channel(hidden)
 
     assert await cog.web_actor(guild, None) is None
@@ -1287,7 +1362,7 @@ async def test_web_actor_and_channel_problem_variants(bot):
     # fetch に失敗（退出済み）は管理者以外を拒否
     assert "確認できません" in (await cog.web_actor_channel_problem(guild, hidden, 999) or "")
 
-    # 管理者は通す・所有者も通す
+    # 管理者は非表示チャンネルでも通す・所有者も通す
     admin = FakeMember(guild, member_id=50)
     admin.guild_permissions_override = discord.Permissions(administrator=True)
     guild._members[50] = admin
@@ -1297,6 +1372,9 @@ async def test_web_actor_and_channel_problem_variants(bot):
     guild._members[51] = owner
     assert await cog.web_actor_channel_problem(guild, hidden, 51) is None
     guild.owner_id = 7
+
+    # 通常メンバーは非表示チャンネルを拒否される
+    assert "非公開です" in (await cog.web_actor_channel_problem(guild, hidden, 8) or "")
 
     # 見えるチャンネルは通す
     visible = FakeTextChannel()

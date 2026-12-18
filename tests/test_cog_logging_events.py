@@ -244,11 +244,17 @@ async def test_emit_records_and_skips_delivery_when_deliver_is_false(bot, db, mo
     channel = _PrivateChannel()
     guild = _guild(channel)
 
-    async def broken_record(*_args, **_kwargs):
-        raise RuntimeError("db down")
+    # 正常路: 実 SQLite に 1 件保存され、deliver=False で送信されない
+    await cog._emit(guild, config, _event(event_type="member_join"), deliver=False)
+    rows = await _stored_events(db)
+    assert len(rows) == 1 and rows[0]["event_type"] == "member_join"
+    assert channel.sent_messages == []
 
+    # 保存に失敗しても配送を続けず、例外も伝播させない
+    broken_record = AsyncMock(side_effect=RuntimeError("db down"))
     monkeypatch.setattr(audit_service, "record_event", broken_record)
     await cog._emit(guild, config, _event(event_type="member_join"), deliver=False)
+    broken_record.assert_awaited_once()
     assert channel.sent_messages == []
 
 
@@ -637,7 +643,10 @@ async def test_member_ban_and_unban_record_with_actor(bot, db, monkeypatch):
     guild = _guild()
     user = SimpleNamespace(id=44, __str__=lambda _self: "対象ユーザー")
 
+    calls: list[tuple[str, int]] = []
+
     async def fake_actor(_guild, action, target_id, **_kwargs):
+        calls.append((action.name, target_id))
         return 88, f"実行者-{action.name}"
 
     monkeypatch.setattr(cog, "_audit_actor", fake_actor)
@@ -645,11 +654,13 @@ async def test_member_ban_and_unban_record_with_actor(bot, db, monkeypatch):
     await cog.on_member_unban(guild, user)
     assert [e.event_type for e in events] == ["member_ban", "member_unban"]
     assert events[0].actor_id == 88 and events[0].target_id == 44
+    assert calls == [("ban", 44), ("unban", 44)]
 
-    # 監査ログが無効なら記録しない。
+    # 監査ログが無効なら記録しない（照合も呼ばない）。
     await audit_service.save_config(db, GUILD, updated_by=7, enabled=False)
     await cog.on_member_ban(guild, user)
     assert len(events) == 2
+    assert len(calls) == 2
 
 
 async def test_member_update_records_timeout_release_and_role_changes(bot, db, monkeypatch):
@@ -677,10 +688,10 @@ async def test_member_update_records_timeout_release_and_role_changes(bot, db, m
         roles=[role_b],
         __str__=lambda _self: "メンバー",
     )
-    calls: list[tuple[str, str | None]] = []
+    calls: list[tuple[str, int, str | None]] = []
 
     async def fake_actor(_guild, action, target_id, **kwargs):
-        calls.append((action.name, kwargs.get("require_change")))
+        calls.append((action.name, target_id, kwargs.get("require_change")))
         return 55, "モデレーター"
 
     monkeypatch.setattr(cog, "_audit_actor", fake_actor)
@@ -689,8 +700,9 @@ async def test_member_update_records_timeout_release_and_role_changes(bot, db, m
     assert "duration" in events[0].detail
     assert events[1].detail["roles_added"] == ["RoleB"]
     assert events[1].detail["roles_removed"] == ["RoleA"]
-    assert ("member_update", "timed_out_until") in calls
-    assert ("member_role_update", "roles") in calls
+    assert ("member_update", 30, "timed_out_until") in calls
+    assert ("member_role_update", 30, "roles") in calls
+    assert all(target_id == 30 for _, target_id, _ in calls)
 
     # タイムアウト解除
     before2 = SimpleNamespace(
@@ -731,16 +743,21 @@ async def test_channel_create_delete_update_record_changes_and_actors(bot, db, m
         base.update(extra)
         return SimpleNamespace(**base)
 
+    actor_calls: list[tuple[str, int]] = []
+
     async def fake_actor(_guild, action, target_id, **_kwargs):
+        actor_calls.append((action.name, target_id))
         return 66, f"実行者-{action.name}"
 
     monkeypatch.setattr(cog, "_audit_actor", fake_actor)
     await cog.on_guild_channel_create(channel("new"))
     assert [e.event_type for e in events] == ["channel_create"]
     assert events[0].target_name == "new"
+    assert ("channel_create", CHANNEL) in actor_calls
 
     await cog.on_guild_channel_delete(channel("old"))
     assert events[-1].event_type == "channel_delete"
+    assert ("channel_delete", CHANNEL) in actor_calls
 
     # 除外チャンネルは記録しない
     await audit_service.save_config(db, GUILD, updated_by=7, exclude_add=CHANNEL)
@@ -757,6 +774,7 @@ async def test_channel_create_delete_update_record_changes_and_actors(bot, db, m
     changed = channel("after", topic="トピック", nsfw=True, slowmode_delay=5, bitrate=128000, user_limit=3)
     await cog.on_guild_channel_update(before, changed)
     assert events[-1].event_type == "channel_update"
+    assert ("channel_update", CHANNEL) in actor_calls
     detail = "\n".join(events[-1].detail["changes"])
     assert "名前" in detail and "トピック" in detail and "NSFW" in detail
     assert "低速モード" in detail and "ビットレート" in detail and "人数上限" in detail
@@ -774,6 +792,7 @@ async def test_channel_create_delete_update_record_changes_and_actors(bot, db, m
     await cog.on_guild_channel_update(before_overwrite, after_overwrite)
     assert events[-1].actor_id == 77
     assert "権限の上書きを変更" in events[-1].detail["changes"]
+    assert overwrite_calls == [CHANNEL]
 
     # 基本変更と上書き変更が同時で実行者が一致するときは残す
     async def fake_same_actor(_guild, _action, _target_id, **_kwargs):
@@ -782,6 +801,7 @@ async def test_channel_create_delete_update_record_changes_and_actors(bot, db, m
     monkeypatch.setattr(cog, "_audit_actor", fake_same_actor)
 
     async def fake_same_overwrite(_guild, _channel_id, _moment):
+        overwrite_calls.append(_channel_id)
         return 66, "実行者"
 
     monkeypatch.setattr(cog, "_overwrite_actor", fake_same_overwrite)
@@ -790,11 +810,13 @@ async def test_channel_create_delete_update_record_changes_and_actors(bot, db, m
 
     # 実行者が食い違うときは未特定にする
     async def fake_other_overwrite(_guild, _channel_id, _moment):
+        overwrite_calls.append(_channel_id)
         return 77, "別の人"
 
     monkeypatch.setattr(cog, "_overwrite_actor", fake_other_overwrite)
     await cog.on_guild_channel_update(before, channel("after", overwrites={"a": 3}))
     assert events[-1].actor_id is None
+    assert overwrite_calls == [CHANNEL, CHANNEL, CHANNEL]
 
 
 async def test_role_create_delete_update_record_changes(bot, db, monkeypatch):
@@ -812,21 +834,27 @@ async def test_role_create_delete_update_record_changes(bot, db, monkeypatch):
             mentionable=mentionable,
         )
 
+    role_calls: list[tuple[str, int]] = []
+
     async def fake_actor(_guild, action, target_id, **_kwargs):
+        role_calls.append((action.name, target_id))
         return 70, f"実行者-{action.name}"
 
     monkeypatch.setattr(cog, "_audit_actor", fake_actor)
     await cog.on_guild_role_create(role("new"))
     await cog.on_guild_role_delete(role("old"))
     assert [e.event_type for e in events] == ["role_create", "role_delete"]
+    assert role_calls == [("role_create", 50), ("role_delete", 50)]
 
     same = role("same")
     await cog.on_guild_role_update(same, role("same"))
     assert len(events) == 2, "変化が無ければ記録しない"
+    assert len(role_calls) == 2
 
     changed = role("renamed", colour=123, permissions=8, hoist=True, mentionable=True)
     await cog.on_guild_role_update(same, changed)
     assert events[-1].event_type == "role_update"
+    assert role_calls[-1] == ("role_update", 50)
     detail = "\n".join(events[-1].detail["changes"])
     assert "名前" in detail and "色" in detail and "権限" in detail
     assert "メンバー一覧での表示" in detail and "メンション可否" in detail
@@ -841,6 +869,12 @@ async def test_events_do_nothing_when_logging_is_disabled(bot, db, monkeypatch):
 
     monkeypatch.setattr(cog, "_emit", fake_emit)
     guild = _guild()
+    monkeypatch.setattr(bot, "get_guild", lambda guild_id: guild if guild_id == GUILD else None)
+    # 送信先は設定済みで、明示的に OFF の状態を作る（ギルド不明・送信先未設定で終了しないように）
+    await audit_service.save_config(db, GUILD, updated_by=7, log_channel_id=LOG_CHANNEL, enabled=True)
+    await audit_service.save_config(db, GUILD, updated_by=7, enabled=False)
+    config = await audit_service.get_config(db, GUILD)
+    assert config.enabled is False and config.log_channel_id == LOG_CHANNEL
     await cog.on_member_ban(guild, SimpleNamespace(id=1, __str__=lambda _self: "x"))
     await cog.on_member_unban(guild, SimpleNamespace(id=1, __str__=lambda _self: "x"))
     await cog.on_guild_role_create(SimpleNamespace(guild=guild, id=1, name="r"))

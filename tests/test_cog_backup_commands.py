@@ -596,6 +596,7 @@ class _PlanRole:
         self.edit_error: Exception | None = None
         self.delete_error: Exception | None = None
         self.deleted = False
+        self.delete_calls = 0
 
     async def edit(self, **kwargs) -> None:
         if self.edit_error is not None:
@@ -605,6 +606,7 @@ class _PlanRole:
         self.edits.append(kwargs)
 
     async def delete(self, reason: str | None = None) -> None:
+        self.delete_calls += 1
         if self.delete_error is not None:
             raise self.delete_error
         self.deleted = True
@@ -636,6 +638,7 @@ class _PlanChannel:
         self.permission_error: Exception | None = None
         self.deleted = False
         self.delete_error: Exception | None = None
+        self.delete_calls = 0
 
     def permissions_for(self, _me) -> SimpleNamespace:
         if isinstance(self.manage_channels, Exception):
@@ -655,6 +658,7 @@ class _PlanChannel:
         self.permission_calls.append((role, overwrite, reason))
 
     async def delete(self, reason: str | None = None) -> None:
+        self.delete_calls += 1
         if self.delete_error is not None:
             raise self.delete_error
         self.deleted = True
@@ -804,7 +808,12 @@ async def test_apply_restore_plan_rolls_back_when_link_cannot_be_saved(db, monke
     )
     assert outcome.link_failures == 2
     assert outcome.created == 0
-    assert all(role.deleted for role in guild.roles if getattr(role, "create_kwargs", None) is not None)
+    created_roles = [role for role in guild.roles if getattr(role, "create_kwargs", None) is not None]
+    created_channels = [ch for ch in guild.channels if getattr(ch, "create_kwargs", None) is not None]
+    assert len(created_roles) == 1 and created_roles[0].deleted is True
+    assert created_roles[0].delete_calls == 1
+    assert len(created_channels) == 1 and created_channels[0].deleted is True
+    assert created_channels[0].delete_calls == 1
 
     # チャンネル側の取り消し失敗も例外にしない
     class DeleteFailsGuild(_PlanGuild):
@@ -813,14 +822,18 @@ async def test_apply_restore_plan_rolls_back_when_link_cannot_be_saved(db, monke
             channel.delete_error = _http_error()
             return channel
 
+    failing_guild = DeleteFailsGuild()
     outcome2 = await backup_cog.apply_restore_plan(
         db,
-        DeleteFailsGuild(),
+        failing_guild,
         _plan(channels=[backup_service.RestoreChannel(backup_id=41, current_id=None, kind="text", name="ch2")]),
         backup_id=1,
     )
     assert outcome2.link_failures == 1
     assert "再実行で重複する可能性" in outcome2.failures[0]
+    assert len(failing_guild.channels) == 1
+    assert failing_guild.channels[0].delete_calls == 1
+    assert failing_guild.channels[0].deleted is False
 
 
 async def test_apply_restore_plan_channel_create_update_and_overwrites(db, monkeypatch):
@@ -925,7 +938,7 @@ async def test_apply_restore_plan_position_adjustments_and_notes(db, monkeypatch
             backup_service.RestoreRole(backup_id=1, current_id=1, position=2),
             backup_service.RestoreRole(backup_id=2, current_id=2, position=3),
             backup_service.RestoreRole(backup_id=3, current_id=3, position=4),
-            backup_service.RestoreRole(backup_id=4, current_id=4, position=1),
+            backup_service.RestoreRole(backup_id=4, current_id=4, position=2),
             backup_service.RestoreRole(backup_id=5, current_id=5, position=99),
         ],
         channels=[
@@ -941,6 +954,7 @@ async def test_apply_restore_plan_position_adjustments_and_notes(db, monkeypatch
     assert outcome.positions >= 2
     assert any("位置" in note and "置けません" in note for note in outcome.notes)
     assert any("非公開チャンネル" in failure or "位置" in failure for failure in outcome.failures)
+    assert any("ロール fail の位置" in failure for failure in outcome.failures)
     assert role_ok.position == 2
 
     # 位置調整の対象が無い（同じ位置）場合は何もしない
@@ -964,36 +978,77 @@ async def test_apply_restore_plan_position_adjustments_and_notes(db, monkeypatch
 # --------------------------------------------------------------------------- #
 # 変換・プレビュー
 # --------------------------------------------------------------------------- #
-def test_build_restore_preview_uses_current_payload_and_masks_channels():
+def _minimal_payload(guild_id: int = GUILD, channels: list[dict] | None = None) -> dict:
+    return {
+        "guild": {"id": str(guild_id), "name": "テスト"},
+        "roles": [
+            {
+                "id": guild_id,
+                "name": "@everyone",
+                "position": 0,
+                "permissions": 0,
+                "color": 0,
+                "hoist": False,
+                "mentionable": False,
+                "managed": False,
+            }
+        ],
+        "channels": list(channels or []),
+    }
+
+
+def _channel_payload(channel_id: int, name: str) -> dict:
+    return {
+        "id": channel_id,
+        "name": name,
+        "type": "text",
+        "position": 0,
+        "category_id": None,
+        "overwrites": [],
+        "topic": None,
+        "slowmode_delay": 0,
+        "nsfw": False,
+        "bitrate": None,
+        "user_limit": None,
+    }
+
+
+def test_build_restore_preview_masks_channels_hidden_from_actor_or_all():
+    visible_channel = SimpleNamespace(
+        id=600, name="secret-room", permissions_for=lambda _a: SimpleNamespace(view_channel=True)
+    )
+    hidden_channel = SimpleNamespace(
+        id=601, name="other-private", permissions_for=lambda _a: SimpleNamespace(view_channel=False)
+    )
     guild = _guild(
         id=GUILD,
         me=SimpleNamespace(top_role=SimpleNamespace(position=10)),
         roles=[],
-        channels=[SimpleNamespace(id=CHANNEL_ID, permissions_for=lambda _a: SimpleNamespace(view_channel=False))],
+        channels=[visible_channel, hidden_channel],
     )
-    snapshot = _backup(payload={"guild": {"id": str(GUILD)}})
-    calls = []
+    snapshot = _backup(
+        payload=_minimal_payload(GUILD, [_channel_payload(600, "secret-room"), _channel_payload(601, "other-private")])
+    )
+    current = _minimal_payload(GUILD, [])
+    author = SimpleNamespace(
+        id=5, guild_permissions=discord.Permissions(administrator=False), top_role=SimpleNamespace(position=2)
+    )
+    module = backup_cog
 
-    def fake_build(backup_payload, current_payload, **kwargs):
-        calls.append((backup_payload, current_payload, kwargs))
-        return _preview()
+    # 実行者のみに見えないチャンネルは伏せられる
+    preview = module.build_restore_preview(guild, snapshot, author, current_payload=current, mask_all_channels=False)
+    names = {item.id: item.name for item in preview.creates if item.kind == backup_service.PREVIEW_KIND_CHANNEL}
+    assert names[600] == "secret-room"
+    assert names[601] == "非公開チャンネル"
 
-    import cogs.backup as module
-
-    original = module.backup_service.build_preview
-    module.backup_service.build_preview = fake_build
-    try:
-        author = SimpleNamespace(
-            id=5, guild_permissions=discord.Permissions(administrator=False), top_role=SimpleNamespace(position=2)
-        )
-        module.build_restore_preview(guild, snapshot, author, current_payload={"x": 1}, mask_all_channels=True)
-    finally:
-        module.backup_service.build_preview = original
-    assert calls and calls[0][1] == {"x": 1}
-    assert calls[0][2]["hidden_channel_ids"] == {CHANNEL_ID}
-    assert calls[0][2]["actor_top_position"] == 2
-    assert calls[0][2]["bot_top_position"] == 10
-    assert calls[0][2]["default_role_id"] == GUILD
+    # 公開の返信（mask_all_channels=True）では見えるチャンネル名もすべて伏せる
+    masked = module.build_restore_preview(guild, snapshot, author, current_payload=current, mask_all_channels=True)
+    masked_names = {item.id: item.name for item in masked.creates if item.kind == backup_service.PREVIEW_KIND_CHANNEL}
+    assert masked_names == {600: "非公開チャンネル", 601: "非公開チャンネル"}
+    assert "secret-room" not in "\n".join(item.name for item in masked.creates)
+    assert any("非公開" in note for note in masked.notes)
+    # 通常の呼び出しは actor の最上位・Bot の最上位をプランに渡す
+    assert masked.guild_id == GUILD
 
 
 # --------------------------------------------------------------------------- #
@@ -1110,6 +1165,39 @@ async def test_list_command_empty_pages_and_overflow_note(bot, monkeypatch):
     assert "表示できません" in _text(ctx4.replies[-1])
 
 
+async def test_list_command_uses_offset_for_later_pages_with_real_db(bot, db):
+    cog = bot.get_cog("Backup")
+    guild = _guild()
+    payload = _minimal_payload(GUILD, [])
+    created = []
+    for _ in range(3):
+        created.append(await backup_service.create_snapshot(db, guild_id=GUILD, payload=payload, created_by=OWNER))
+    # 旧バージョンで 3 件を超えて保存された状況（同じ内容の行を 10 件追加して 13 件にする）
+    for _ in range(10):
+        await db.write(
+            """
+            INSERT INTO backups (
+                guild_id, created_at, payload, kind, created_by, payload_hash, schema_version,
+                role_count, channel_count, size_bytes
+            )
+            SELECT guild_id, created_at, payload, kind, created_by, payload_hash, schema_version,
+                   role_count, channel_count, size_bytes
+            FROM backups WHERE id = ?
+            """,
+            (created[-1].id,),
+        )
+    assert await backup_service.count_snapshots(db, GUILD) == 13
+
+    ctx = _Ctx(guild)
+    await cog.list_command.callback(cog, ctx, 99)
+    text = _text(ctx.replies[-1])
+    assert "2/2 ページ" in text
+    assert "旧バージョンで保存した分" in text
+    # offset=10 の末尾 3 件（ID 1..3）が表示され、1 ページ目の ID 13 は出ない
+    assert "`#3`" in text and "`#2`" in text and "`#1`" in text
+    assert "`#13`" not in text
+
+
 async def test_show_command_not_found_and_role_name_truncation(bot, monkeypatch):
     cog = bot.get_cog("Backup")
     guild = _guild()
@@ -1224,15 +1312,21 @@ async def test_restore_command_guards_and_preview_failures(bot, monkeypatch):
 
 async def test_restore_command_success_prefix_and_slash_and_save_failure(bot, monkeypatch):
     cog = bot.get_cog("Backup")
-    guild = _guild()
-    snapshot = _backup()
+    visible_channel = SimpleNamespace(
+        id=600, name="secret-room", permissions_for=lambda _a: SimpleNamespace(view_channel=True)
+    )
+    guild = _guild(
+        channels=[visible_channel],
+        roles=[],
+        me=SimpleNamespace(top_role=SimpleNamespace(position=10)),
+    )
+    snapshot = _backup(payload=_minimal_payload(GUILD, [_channel_payload(600, "secret-room")]))
+    current_payload = _minimal_payload(GUILD, [])
     monkeypatch.setattr(backup_service, "get_snapshot", AsyncMock(return_value=snapshot))
     monkeypatch.setattr(backup_service, "ensure_same_guild", MagicMock())
     monkeypatch.setattr(backup_service, "get_restore_links", AsyncMock(return_value={}))
-    monkeypatch.setattr(_loaded_module(), "snapshot_payload", lambda *_a, **_kw: {"roles": [], "channels": []})
+    monkeypatch.setattr(_loaded_module(), "snapshot_payload", lambda *_a, **_kw: current_payload)
     monkeypatch.setattr(_loaded_module(), "tempvoice_room_ids", AsyncMock(return_value=set()))
-    preview = _preview()
-    monkeypatch.setattr(_loaded_module(), "build_restore_preview", MagicMock(return_value=preview))
     monkeypatch.setattr(backup_service, "plan_digest", MagicMock(return_value="digest"))
 
     saved: list[dict] = []
@@ -1243,21 +1337,26 @@ async def test_restore_command_success_prefix_and_slash_and_save_failure(bot, mo
 
     monkeypatch.setattr(backup_cog.view_state, "save", fake_save)
 
-    # プレフィックス実行: 公開チャンネルなのでチャンネル名を伏せる
+    # プレフィックス実行: 公開チャンネルなので実行者に見えてもチャンネル名を隠す
     ctx = _Ctx(guild)
     await cog.restore_command.callback(cog, ctx, 10)
     assert ctx.deferred == [False]
     assert len(ctx.sent) == 1
-    assert "チャンネル名は伏せて表示" in _text(ctx.sent[-1])
+    prefix_text = _text(ctx.sent[-1])
+    assert "チャンネル名は伏せて表示" in prefix_text
+    assert "非公開チャンネル" in prefix_text
+    assert "secret-room" not in prefix_text
     assert saved[-1]["kind"] == backup_cog.RESTORE_KIND
     assert saved[-1]["payload"]["ephemeral"] is False
     assert saved[-1]["payload"]["plan_digest"] == "digest"
 
-    # スラッシュ実行: 実行者だけに表示
+    # スラッシュ実行: 実行者だけに表示するのでチャンネル名を出す
     interaction = SimpleNamespace(response=SimpleNamespace(is_done=lambda: True))
     ctx_slash = _Ctx(guild, interaction=interaction, bot=bot)
     await cog.restore_command.callback(cog, ctx_slash, 10)
-    assert "チャンネル名は伏せて表示" not in _text(ctx_slash.sent[-1])
+    slash_text = _text(ctx_slash.sent[-1])
+    assert "チャンネル名は伏せて表示" not in slash_text
+    assert "secret-room" in slash_text
     assert saved[-1]["payload"]["ephemeral"] is True
 
     # 確認メッセージを送れない
@@ -1819,78 +1918,100 @@ async def test_record_auto_result_and_audit_wrappers(bot, monkeypatch):
 async def test_auto_save_loop_handles_due_guilds_failures_and_results(bot, db, monkeypatch):
     cog = bot.get_cog("Backup")
     guild = _guild()
+    guild2 = _guild(guild_id=2)
     monkeypatch.setattr(_loaded_module(), "snapshot_payload", lambda *_a, **_kw: {"roles": [], "channels": []})
     monkeypatch.setattr(_loaded_module(), "tempvoice_room_ids", AsyncMock(return_value=set()))
-    monkeypatch.setattr(cog, "_record_auto_result", AsyncMock())
+    record = AsyncMock()
+    monkeypatch.setattr(cog, "_record_auto_result", record)
 
     monkeypatch.setattr(backup_service, "due_guilds", AsyncMock(side_effect=RuntimeError("db")))
     await cog.auto_save_loop.coro(cog)  # 例外を外に出さない
 
-    monkeypatch.setattr(backup_service, "due_guilds", AsyncMock(return_value=[GUILD, 2, 3, 4]))
-    bot.get_guild = lambda gid: guild if gid == GUILD else None
+    # 期限確認の失敗: 有効ギルド 2 件のうち先頭だけ保存に失敗しても、後続ギルドは保存される
+    monkeypatch.setattr(backup_service, "due_guilds", AsyncMock(return_value=[GUILD, 2, 3]))
+    bot.get_guild = {GUILD: guild, 2: guild2}.get
     guild.unavailable = False
+    guild2.unavailable = False
+    attempted: list[int] = []
 
-    async def create_auto(db_, guild_id, payload):
-        if payload == "fail":
+    async def create_auto(_db, *, guild_id, payload):
+        attempted.append(guild_id)
+        if guild_id == GUILD:
             raise RuntimeError("boom")
         return backup_service.AutoSaveResult(backup_service.AUTO_CREATED, backup=_backup())
 
     monkeypatch.setattr(backup_service, "create_auto_snapshot", create_auto)
     await cog.auto_save_loop.coro(cog)
-    cog._record_auto_result.assert_awaited_once()
+    assert attempted == [GUILD, 2]  # 3 はギルド不明でスキップ
+    record.assert_awaited_once()
+    assert record.await_args.args[0] is guild2
 
     # 変更なしの結果は記録関数を呼ぶが中で通知はしない
-    cog._record_auto_result.reset_mock()
+    record.reset_mock()
     monkeypatch.setattr(
         backup_service,
         "create_auto_snapshot",
         AsyncMock(return_value=backup_service.AutoSaveResult(backup_service.AUTO_UNCHANGED)),
     )
     await cog.auto_save_loop.coro(cog)
-    cog._record_auto_result.assert_awaited_once()
+    assert record.await_count == 2
 
-    # 保存時の例外は記録せず次へ
-    cog._record_auto_result.reset_mock()
+    # 全ギルドで保存時の例外なら記録しない
+    record.reset_mock()
     monkeypatch.setattr(backup_service, "create_auto_snapshot", AsyncMock(side_effect=RuntimeError("boom")))
     await cog.auto_save_loop.coro(cog)
-    cog._record_auto_result.assert_not_awaited()
+    record.assert_not_awaited()
 
 
-async def test_backup_cog_lifecycle_starts_loop_only_when_ready(bot, monkeypatch):
+async def test_backup_cog_lifecycle_starts_and_stops_loop(bot, monkeypatch):
     cog = bot.get_cog("Backup")
-    started: list[bool] = []
+    events: list[str] = []
 
     class _FakeLoop:
+        def __init__(self, running: bool = False) -> None:
+            self.running = running
+
         def is_running(self) -> bool:
-            return False
+            return self.running
 
         def start(self) -> None:
-            started.append(True)
+            events.append("start")
+            self.running = True
 
         def cancel(self) -> None:
-            return None
+            events.append("cancel")
+            self.running = False
 
-    monkeypatch.setattr(cog, "auto_save_loop", _FakeLoop())
+    loop = _FakeLoop()
+    monkeypatch.setattr(cog, "auto_save_loop", loop)
     monkeypatch.setattr(cog.bot, "is_ready", lambda: True)
     monkeypatch.setattr(cog.bot, "add_view", lambda _v: None)
     await cog.cog_load()
-    assert started == [True]
+    assert events == ["start"]
+    # すでに起動済みなので on_ready では重ねて開始しない
     await cog.on_ready()
-    assert started == [True, True]
+    assert events == ["start"]
     await cog.cog_unload()
+    assert events == ["start", "cancel"]
+    assert loop.running is False
 
-    class _RunningLoop(_FakeLoop):
-        def is_running(self) -> bool:
-            return True
-
-    monkeypatch.setattr(cog, "auto_save_loop", _RunningLoop())
+    # 起動済みのループでは cog_load でも再起動しない
+    running_loop = _FakeLoop(running=True)
+    monkeypatch.setattr(cog, "auto_save_loop", running_loop)
     await cog.cog_load()
     await cog.on_ready()
-    assert started == [True, True]
+    assert events == ["start", "cancel"]
+
+    # 未接続のときは cog_load で開始しない。未起動なら on_ready で開始する
+    ready_loop = _FakeLoop()
+    monkeypatch.setattr(cog, "auto_save_loop", ready_loop)
     monkeypatch.setattr(cog.bot, "is_ready", lambda: False)
-    monkeypatch.setattr(cog, "auto_save_loop", _FakeLoop())
     await cog.cog_load()
-    assert started == [True, True]
+    assert events == ["start", "cancel"]
+    await cog.on_ready()
+    assert events == ["start", "cancel", "start"]
+    await cog.cog_unload()
+    assert events == ["start", "cancel", "start", "cancel"]
     assert cog._auto_lock(GUILD) is cog._auto_lock(GUILD)
 
 
@@ -1986,10 +2107,19 @@ async def test_restore_modal_runs_and_reports_outcome_and_failures(db, bot, monk
         followup=SimpleNamespace(send=AsyncMock()),
     )
 
-    # _run が None を返す（二重実行ロック中）
-    monkeypatch.setattr(modal, "_run", AsyncMock(return_value=None))
-    await modal.on_submit(inter)
-    assert await view_state.get(db, message_id) is not None
+    # 実際の on_submit をロック保持中に呼ぶ: 二重実行を拒否し、状態を pending に戻す
+    lock = backup_cog._restore_lock(bot, GUILD)
+    await lock.acquire()
+    try:
+        await modal.on_submit(inter)
+    finally:
+        lock.release()
+    assert "ほかの復元が実行中です" in _text(inter.response.send_message.await_args.kwargs["embed"])
+    state = await view_state.get(db, message_id)
+    assert state is not None and view_state.status_of(state) == view_state.STATUS_PENDING
+    # ロック解放後は同じ確認を再取得して再試行できる
+    reclaimed = await view_state.claim(db, message_id, backup_cog.RESTORE_KIND)
+    assert reclaimed is not None
     await view_state.delete(db, message_id)
 
     # 正常実行（結果送信の失敗も許容）
@@ -2057,25 +2187,54 @@ async def test_restore_modal_run_guards_and_errors(db, bot, monkeypatch):
     )
     inter.response._done = True
     bot.get_guild = lambda gid: guild if gid == GUILD else None
+    message_id = 802
+    future = (datetime.now(UTC) + timedelta(minutes=5)).isoformat()
 
-    # ロック中
+    async def fresh_token() -> str:
+        await view_state.delete(db, message_id)
+        await view_state.save(
+            db,
+            message_id=message_id,
+            guild_id=GUILD,
+            kind=backup_cog.RESTORE_KIND,
+            payload={
+                "guild_id": GUILD,
+                "backup_id": 10,
+                "expires_at": future,
+                "plan_digest": "d",
+                "ephemeral": True,
+            },
+        )
+        claimed = await view_state.claim(db, message_id, backup_cog.RESTORE_KIND)
+        assert claimed is not None
+        token = claimed.payload.get("claim_token")
+        assert token
+        return str(token)
+
+    # ロック中: 有効な claim のトークンを渡し、pending に戻って再取得できることを確認
     lock = backup_cog._restore_lock(bot, GUILD)
+    token = await fresh_token()
     await lock.acquire()
     try:
-        assert await modal._run(inter, db, guild, token="t", masked=False, digest="d") is None
+        assert await modal._run(inter, db, guild, token=token, masked=False, digest="d") is None
     finally:
         lock.release()
     assert "ほかの復元が実行中です" in _text(inter.followup.send.await_args.kwargs["embed"])
+    state = await view_state.get(db, message_id)
+    assert state is not None and view_state.status_of(state) == view_state.STATUS_PENDING
+    assert await view_state.claim(db, message_id, backup_cog.RESTORE_KIND) is not None
 
     # オーナー移譲
+    token = await fresh_token()
     guild.owner_id = 2
-    assert await modal._run(inter, db, guild, token="t", masked=False, digest="d") is None
+    assert await modal._run(inter, db, guild, token=token, masked=False, digest="d") is None
     guild.owner_id = OWNER
     assert "オーナーが変わった" in _text(inter.followup.send.await_args.kwargs["embed"])
 
     # バックアップ削除済み
+    token = await fresh_token()
     monkeypatch.setattr(backup_service, "get_snapshot", AsyncMock(return_value=None))
-    assert await modal._run(inter, db, guild, token="t", masked=False, digest="d") is None
+    assert await modal._run(inter, db, guild, token=token, masked=False, digest="d") is None
     assert "見つかりません" in _text(inter.followup.send.await_args.kwargs["embed"])
 
     # 事前確認の BackupError / 想定外例外
@@ -2084,12 +2243,14 @@ async def test_restore_modal_run_guards_and_errors(db, bot, monkeypatch):
     monkeypatch.setattr(
         backup_service, "ensure_same_guild", MagicMock(side_effect=backup_service.PreviewGuildMismatch("別サーバー"))
     )
-    assert await modal._run(inter, db, guild, token="t", masked=False, digest="d") is None
+    token = await fresh_token()
+    assert await modal._run(inter, db, guild, token=token, masked=False, digest="d") is None
     assert "別サーバー" in _text(inter.followup.send.await_args.kwargs["embed"])
 
     monkeypatch.setattr(backup_service, "ensure_same_guild", MagicMock())
     monkeypatch.setattr(backup_service, "get_restore_links", AsyncMock(side_effect=RuntimeError("boom")))
-    assert await modal._run(inter, db, guild, token="t", masked=False, digest="d") is None
+    token = await fresh_token()
+    assert await modal._run(inter, db, guild, token=token, masked=False, digest="d") is None
     assert "状態を確認できませんでした" in _text(inter.followup.send.await_args.kwargs["embed"])
 
     # 指紋が無い・変わった
@@ -2098,14 +2259,16 @@ async def test_restore_modal_run_guards_and_errors(db, bot, monkeypatch):
     monkeypatch.setattr(backup_cog, "tempvoice_room_ids", AsyncMock(return_value=set()))
     monkeypatch.setattr(backup_cog, "build_restore_preview", MagicMock(return_value=_preview()))
     monkeypatch.setattr(backup_service, "plan_digest", MagicMock(return_value="new"))
-    assert await modal._run(inter, db, guild, token="t", masked=False, digest="old") is None
+    token = await fresh_token()
+    assert await modal._run(inter, db, guild, token=token, masked=False, digest="old") is None
     assert "構成が変わりました" in _text(inter.followup.send.await_args.kwargs["embed"])
 
     # 指紋一致 -> 実行（apply_restore_plan を差し替え）
     monkeypatch.setattr(backup_service, "plan_digest", MagicMock(return_value="same"))
     outcome = backup_cog.RestoreOutcome()
     monkeypatch.setattr(backup_cog, "apply_restore_plan", AsyncMock(return_value=outcome))
-    result = await modal._run(inter, db, guild, token="t", masked=True, digest="same")
+    token = await fresh_token()
+    result = await modal._run(inter, db, guild, token=token, masked=True, digest="same")
     assert result is not None and result[2] is outcome
 
     # response 未完了なら send_message で返す
