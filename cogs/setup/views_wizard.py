@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import logging
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any, cast
 
 import discord
 
@@ -50,6 +50,7 @@ class Step1View(discord.ui.View):
     async def _apply_preset(self, interaction: discord.Interaction, preset: str) -> None:
         if not await ensure_setup_operator(interaction):
             return
+        assert interaction.guild is not None
         session = await _load_session(interaction, self.bot)
         if session is None:
             return
@@ -80,6 +81,7 @@ class Step1View(discord.ui.View):
     async def toggle_dry_run(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
         if not await ensure_setup_operator(interaction):
             return
+        assert interaction.guild is not None
         session = await _load_session(interaction, self.bot)
         if session is None:
             return
@@ -99,6 +101,7 @@ class Step1View(discord.ui.View):
     async def next_step(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
         if not await ensure_setup_operator(interaction):
             return
+        assert interaction.guild is not None
         session = await _load_session(interaction, self.bot)
         if session is None:
             return
@@ -123,7 +126,7 @@ class Step2View(discord.ui.View):
     def __init__(self, bot: DiscordBot) -> None:
         super().__init__(timeout=None)
         self.bot = bot
-        self.log_select = discord.ui.ChannelSelect(
+        self.log_select: discord.ui.ChannelSelect[Any] = discord.ui.ChannelSelect(
             channel_types=[discord.ChannelType.text],
             custom_id="setup:log:select",
             placeholder="ログチャンネルを選択",
@@ -131,12 +134,13 @@ class Step2View(discord.ui.View):
             max_values=1,
             row=0,
         )
-        self.log_select.callback = self._on_select
+        cast(Any, self.log_select).callback = self._on_select
         self.add_item(self.log_select)
 
     async def _on_select(self, interaction: discord.Interaction) -> None:
         if not await ensure_setup_operator(interaction):
             return
+        assert interaction.guild is not None
         session = await _load_session(interaction, self.bot)
         if session is None:
             return
@@ -177,6 +181,7 @@ class Step2View(discord.ui.View):
     async def create_log(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
         if not await ensure_setup_operator(interaction):
             return
+        assert interaction.guild is not None
         session = await _load_session(interaction, self.bot)
         if session is None:
             return
@@ -199,7 +204,7 @@ class Step2View(discord.ui.View):
                 return
             channel = existing
         else:
-            overwrites = {
+            overwrites: dict[discord.Role | discord.Member | discord.Object, discord.PermissionOverwrite] = {
                 guild.default_role: discord.PermissionOverwrite(view_channel=False),
             }
             if guild.me is not None:
@@ -274,6 +279,7 @@ class Step2View(discord.ui.View):
     async def back(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
         if not await ensure_setup_operator(interaction):
             return
+        assert interaction.guild is not None
         session = await _load_session(interaction, self.bot)
         if session is None:
             return
@@ -287,6 +293,7 @@ class Step2View(discord.ui.View):
     async def next_step(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
         if not await ensure_setup_operator(interaction):
             return
+        assert interaction.guild is not None
         session = await _load_session(interaction, self.bot)
         if session is None:
             return
@@ -311,28 +318,29 @@ class Step3View(discord.ui.View):
     def __init__(self, bot: DiscordBot) -> None:
         super().__init__(timeout=None)
         self.bot = bot
-        self.admin_select = discord.ui.RoleSelect(
+        self.admin_select: discord.ui.RoleSelect[Any] = discord.ui.RoleSelect(
             custom_id="setup:role:admin",
             placeholder="管理者/Mod ロールを選択（複数可）",
             min_values=1,
             max_values=5,
             row=0,
         )
-        self.admin_select.callback = self._on_admin
+        cast(Any, self.admin_select).callback = self._on_admin
         self.add_item(self.admin_select)
-        self.exempt_select = discord.ui.RoleSelect(
+        self.exempt_select: discord.ui.RoleSelect[Any] = discord.ui.RoleSelect(
             custom_id="setup:role:exempt",
             placeholder="除外ロールを選択（空でも可）",
             min_values=0,
             max_values=10,
             row=1,
         )
-        self.exempt_select.callback = self._on_exempt
+        cast(Any, self.exempt_select).callback = self._on_exempt
         self.add_item(self.exempt_select)
 
     async def _on_admin(self, interaction: discord.Interaction) -> None:
         if not await ensure_setup_operator(interaction):
             return
+        assert interaction.guild is not None
         session = await _load_session(interaction, self.bot)
         if session is None:
             return
@@ -358,6 +366,7 @@ class Step3View(discord.ui.View):
     async def _on_exempt(self, interaction: discord.Interaction) -> None:
         if not await ensure_setup_operator(interaction):
             return
+        assert interaction.guild is not None
         session = await _load_session(interaction, self.bot)
         if session is None:
             return
@@ -384,6 +393,7 @@ class Step3View(discord.ui.View):
     async def back(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
         if not await ensure_setup_operator(interaction):
             return
+        assert interaction.guild is not None
         session = await _load_session(interaction, self.bot)
         if session is None:
             return
@@ -395,6 +405,7 @@ class Step3View(discord.ui.View):
     async def next_step(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
         if not await ensure_setup_operator(interaction):
             return
+        assert interaction.guild is not None
         session = await _load_session(interaction, self.bot)
         if session is None:
             return
@@ -419,19 +430,20 @@ class Step4View(discord.ui.View):
     def __init__(self, bot: DiscordBot) -> None:
         super().__init__(timeout=None)
         self.bot = bot
-        self.quarantine_select = discord.ui.RoleSelect(
+        self.quarantine_select: discord.ui.RoleSelect[Any] = discord.ui.RoleSelect(
             custom_id="setup:role:quarantine",
             placeholder="隔離ロールを選択（任意）",
             min_values=1,
             max_values=1,
             row=0,
         )
-        self.quarantine_select.callback = self._on_select
+        cast(Any, self.quarantine_select).callback = self._on_select
         self.add_item(self.quarantine_select)
 
     async def _on_select(self, interaction: discord.Interaction) -> None:
         if not await ensure_setup_operator(interaction):
             return
+        assert interaction.guild is not None
         session = await _load_session(interaction, self.bot)
         if session is None:
             return
@@ -478,6 +490,7 @@ class Step4View(discord.ui.View):
     async def create_role(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
         if not await ensure_setup_operator(interaction):
             return
+        assert interaction.guild is not None
         session = await _load_session(interaction, self.bot)
         if session is None:
             return
@@ -593,6 +606,7 @@ class Step4View(discord.ui.View):
     async def back(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
         if not await ensure_setup_operator(interaction):
             return
+        assert interaction.guild is not None
         session = await _load_session(interaction, self.bot)
         if session is None:
             return
@@ -612,6 +626,7 @@ class Step4View(discord.ui.View):
         """隔離ロールの選択を下書きに残したまま、Step 5（AI モデレーション）へ進む。"""
         if not await ensure_setup_operator(interaction):
             return
+        assert interaction.guild is not None
         session = await _load_session(interaction, self.bot)
         if session is None:
             return

@@ -9,7 +9,16 @@ import discord
 from discord import app_commands
 from discord.ext import commands
 
-from cogs.ui import display_reason, error_embed, field, info_embed, moderator_only, personal_reply, success_embed
+from cogs.ui import (
+    display_reason,
+    error_embed,
+    field,
+    hybrid_group,
+    info_embed,
+    moderator_only,
+    personal_reply,
+    success_embed,
+)
 from services import logging as audit_service
 from services import warn_escalation
 from services.guild_settings import get_settings
@@ -49,7 +58,7 @@ class WarnRulesMixin(AdminBase):
         except Exception:
             logger.exception("警告ルールの変更を監査ログに記録できませんでした guild=%s", guild_id)
 
-    @commands.hybrid_group(
+    @hybrid_group(
         name="warnrule",
         description="警告の累積オート処置（何回でタイムアウト・キック・BAN にするか）を管理します。",
         invoke_without_command=True,

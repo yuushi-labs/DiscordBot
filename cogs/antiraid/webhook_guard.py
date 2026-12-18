@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import logging
-from typing import Any
+from typing import Any, cast
 
 import discord
 from discord.ext import commands
@@ -250,7 +250,7 @@ class WebhookGuardMixin(BotGuardMixin):
         guild = self.bot.get_guild(payload.guild_id)
         if guild is None:
             return
-        data = payload.data or {}
+        data = cast(dict[str, Any], payload.data or {})
         author_data = data.get("author") or {}
         cached = getattr(payload, "cached_message", None)
         known_bot = bool(author_data.get("bot") or data.get("webhook_id"))

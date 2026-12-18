@@ -224,8 +224,8 @@ class RoomsMixin(TempVoiceBase):
                             guild, channel, reason="自動ボイスチャンネル: 記録できなかったため取り消し"
                         )
                     return
-            room = await self.post_panel(guild, room, settings)
-            if room is None or not room.has_panel:
+            posted_room = await self.post_panel(guild, room, settings)
+            if posted_room is None or not posted_room.has_panel:
                 # パネルを置けなかった部屋は、部屋主が何も操作できないので作らない
                 # （移動してから「操作できない部屋」を残さない）。`post_panel` は投稿先が無い・
                 # 送信に失敗したときも、記録の無い部屋を返す（`None` だけを見ると見落とす）。
@@ -238,6 +238,7 @@ class RoomsMixin(TempVoiceBase):
                     guild, channel, reason="自動ボイスチャンネル: パネルを登録できなかったため取り消し"
                 )
                 return
+            room = posted_room
             if not await self.move_to_room(member, channel, room):
                 # ハブから別の場所へ移っていた・移動できなかったときは、空の部屋を残さない。
                 # Discord 側の削除が成功した（またはすでに無い）ことを確かめてから記録を消す

@@ -16,7 +16,7 @@ from .constants import _ANTIBOT_USAGE, _CROSS_ALERT_USER_LIMIT
 def _cross_spam_alert_embed(
     *,
     cluster: antispam.CrossSpamCluster,
-    channel: discord.abc.GuildChannel | None,
+    channel: discord.abc.GuildChannel | discord.Thread | None,
     added_heat: dict[int, float],
     queued: tuple[int, ...],
     dry_run: bool,
@@ -39,11 +39,11 @@ def _cross_spam_alert_embed(
         lines = [f"• <@{user_id}> 合計 {total:.1f}" for user_id, total in list(added_heat.items())[:10]]
         field(embed, "Heat（加算後）", "\n".join(lines), inline=False)
     if queued:
-        users = " ".join(f"<@{user_id}>" for user_id in queued[:10])
+        queued_users = " ".join(f"<@{user_id}>" for user_id in queued[:10])
         field(
             embed,
             "加算待ち",
-            f"{users}\n個人単位の判定が終わってから加算します（この通知の時点では未加算）。",
+            f"{queued_users}\n個人単位の判定が終わってから加算します（この通知の時点では未加算）。",
             inline=False,
         )
     field(embed, "動作", slowmode_result, inline=False)

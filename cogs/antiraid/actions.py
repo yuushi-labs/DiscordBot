@@ -77,6 +77,7 @@ class ActionMixin(AntiRaidBase):
         隔離ロールが使えずタイムアウトで代用した場合は `timeout` を返す
         （検知記録・通知も実際の処置にそろえる）。成功した処置は履歴にも残す。
         """
+        assert message.guild is not None
         deleted = True
         try:
             await message.delete()
@@ -102,6 +103,7 @@ class ActionMixin(AntiRaidBase):
             duration_text = None
         # Kick / BAN は追放後には DM を送れないため、実行前に伝える。
         if stage in _DM_STAGES and stage in (heat.Stage.KICK, heat.Stage.BAN):
+            assert action_key is not None
             # 実行前の通知なので「受けました」と断定しない（失敗する可能性がある）。
             await self._notify_punishment(
                 member,
@@ -140,6 +142,7 @@ class ActionMixin(AntiRaidBase):
             return None
 
         if stage in _DM_STAGES and stage not in (heat.Stage.KICK, heat.Stage.BAN):
+            assert action_key is not None
             # タイムアウト・隔離は処置できたことを確かめてから伝える。
             await self._notify_punishment(
                 member, action=action_key, rule=rule, detail=detail, duration_text=duration_text

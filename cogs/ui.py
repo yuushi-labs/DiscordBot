@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import logging
 import re
-from typing import Any
+from collections.abc import Callable, Coroutine
+from typing import Any, TypeVar, cast
 
 import discord
 from discord import app_commands
@@ -27,6 +28,24 @@ _ID_RE = re.compile(r"\d{5,25}")
 # `toggle` の `state` 引数の選択肢（スラッシュ）。プレフィックスは on/off を手入力できる。
 _ON_WORDS = frozenset({"on", "true", "1", "yes", "enable", "enabled", "オン", "有効"})
 _OFF_WORDS = frozenset({"off", "false", "0", "no", "disable", "disabled", "オフ", "無効"})
+
+
+_CommandCallback = TypeVar("_CommandCallback", bound=Callable[..., Coroutine[Any, Any, Any]])
+
+
+def hybrid_command(**attrs: Any) -> Callable[[_CommandCallback], Any]:
+    """`commands.hybrid_command` の型付け用ラッパー（実行時の挙動は同じ）。
+
+    discord.py 2.7 の `hybrid_command` は `**kwargs: Unpack[...]` を使うため、
+    mypy 2.x がコールバックの ParamSpec を解決できずにデコレータ適用を誤検知する。
+    ここで戻り値を `Any` にして、その誤検知だけを避ける。
+    """
+    return cast(Callable[[_CommandCallback], Any], commands.hybrid_command(**attrs))
+
+
+def hybrid_group(**attrs: Any) -> Callable[[_CommandCallback], Any]:
+    """`commands.hybrid_group` の型付け用ラッパー（実行時の挙動は同じ）。"""
+    return cast(Callable[[_CommandCallback], Any], commands.hybrid_group(**attrs))
 
 
 def toggle_state_choices() -> list[app_commands.Choice[str]]:
@@ -62,7 +81,7 @@ def parse_role_ids(text: str, guild: discord.Guild) -> tuple[list[discord.Role],
         if match:
             role = guild.get_role(int(match.group(0)))
         else:
-            role = discord.utils.find(lambda item, name=token: item.name == name, guild.roles)
+            role = next((item for item in guild.roles if item.name == token), None)
         if role is None:
             missing.append(token)
         elif all(role.id != existing.id for existing in roles):
@@ -740,7 +759,7 @@ def moderator_only():
     async def predicate(ctx: commands.Context) -> bool:
         if ctx.guild is None or not isinstance(ctx.author, discord.Member):
             return False
-        db: Database = ctx.bot.db  # type: ignore[attr-defined]
+        db: Database = ctx.bot.db
         settings = await get_settings(db, ctx.guild.id)
         return member_is_moderator(ctx.author, settings)
 

@@ -314,7 +314,7 @@ def creation_problem(
 
 def owner_after_leave(
     owner_id: int,
-    members: list[tuple[int, int | None]],
+    members: list[tuple[int, float | None]],
     *,
     owner_still_present: bool,
 ) -> int | None:
@@ -330,7 +330,7 @@ def owner_after_leave(
     if not candidates:
         return None
 
-    def _sort_key(item: tuple[int, int | None]) -> tuple[int, float, int]:
+    def _sort_key(item: tuple[int, float | None]) -> tuple[int, float, int]:
         user_id, key = item
         return (0, float(key), user_id) if key is not None else (1, 0.0, user_id)
 
@@ -339,7 +339,7 @@ def owner_after_leave(
 
 def owner_candidates(
     owner_id: int,
-    members: list[tuple[int, int | None]],
+    members: list[tuple[int, float | None]],
     *,
     owner_still_present: bool,
 ) -> list[int]:
@@ -353,7 +353,7 @@ def owner_candidates(
         return []
     candidates = [(user_id, key) for user_id, key in members if user_id != owner_id]
 
-    def _sort_key(item: tuple[int, int | None]) -> tuple[int, float, int]:
+    def _sort_key(item: tuple[int, float | None]) -> tuple[int, float, int]:
         user_id, key = item
         return (0, float(key), user_id) if key is not None else (1, 0.0, user_id)
 

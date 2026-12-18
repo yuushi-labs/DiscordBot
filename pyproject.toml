@@ -31,13 +31,22 @@ exclude_lines = [
 ]
 
 # === 型チェック（段階導入）===
-# 対象は `services/`（Discord 非依存のロジック層・全ファイル）と `web/`（FastAPI のダッシュボード）。
-# どちらも除外なしで型エラー 0 件。段階導入の最後として、次は `cogs/`（discord.py の View / Cog）を対象にする。
+# 対象は `services/`（Discord 非依存のロジック層・全ファイル）と `web/`（FastAPI のダッシュボード）に加え、
+# 分割済み Cog パッケージ（`cogs/setup`・`cogs/antiraid`・`cogs/admin`・`cogs/tempvoice`・`cogs/backup`）。
+# いずれも除外なしで型エラー 0 件。残る単一ファイルの Cog は段階的に対象へ広げる。
 # 2026-12 の第 5 弾では `cogs/tools.py`・`cogs/reminders.py`・`cogs/tags.py`・`cogs/owner.py`・`cogs/antiraid.py`・
 # `cogs/setup.py` のテストを足した（型チェックの対象は変えない）。
 [tool.mypy]
 python_version = "3.11"
-files = ["services", "web"]
+files = [
+    "services",
+    "web",
+    "cogs/setup",
+    "cogs/antiraid",
+    "cogs/admin",
+    "cogs/tempvoice",
+    "cogs/backup",
+]
 exclude = ["^\\.venv/"]
 # discord.py など型スタブを持たない外部ライブラリは any として扱う
 ignore_missing_imports = true
