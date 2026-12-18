@@ -2083,7 +2083,7 @@ Web ダッシュボードからの同じチェックリスト表示、機能ご�
   - **実装済み**: 全 52 テーブル（`SCHEMA_VERSION = 28`）のスキーマを `services/database.py` に定義し、`aiosqlite` で非同期にアクセスする。接続時に `PRAGMA journal_mode=WAL`・`busy_timeout=5000`・`foreign_keys=ON` を設定し、`MIGRATIONS` の版付きマイグレーションで既存 DB を移行する。書き込みは `Database.transaction()`（`BEGIN IMMEDIATE` 〜 `commit()` / `rollback()`）で接続単位に排他し、バックアップは `backup_to()`（独立した接続の `VACUUM INTO`、Bot を止めない）で取得する（第 2 章・第 9 章・`services/README.md`）。
   - **ゆうしの判断待ち（残る運用課題）**: バックアップの自動実行頻度・世代数・保存先（Raspberry Pi の SD カード故障時の運用基準を含む）、WAL 運用下での `-wal` / `-shm` の扱いと復旧手順の運用基準。`deploy/backup.sh` と毎日 1 回・14 世代の cron 例（`deploy/backup-cron.example`）、外付け保存先の推奨は置いてあるが、本番の頻度・保存先はまだ確定していない。
 - **#9 CI / CD**
-  - **決定・実装済み（CI）**: GitHub Actions（`.github/workflows/ci.yml`）で `pytest`（Python 3.11 / 3.12・カバレッジ下限は `pyproject.toml` の `[tool.coverage.report] fail_under = 76` を唯一の情報源として両バージョンで強制）、`ruff check`、`ruff format --check`、`mypy`（`services/` と `web/`・段階導入で残るは `cogs/`）、`pip-audit`（既知の脆弱性があれば失敗させて CI を止める）を実行する。
+  - **決定・実装済み（CI）**: GitHub Actions（`.github/workflows/ci.yml`）で `pytest`（Python 3.11 / 3.12・カバレッジ下限は `pyproject.toml` の `[tool.coverage.report] fail_under = 79` を唯一の情報源として両バージョンで強制）、`ruff check`、`ruff format --check`、`mypy`（`services/` と `web/`・段階導入で残るは `cogs/`）、`pip-audit`（既知の脆弱性があれば失敗させて CI を止める）を実行する。
   - **ゆうしの判断待ち（残る CD）**: Raspberry Pi への自動デプロイ方針（自動デプロイの有無・方法・タイミング）。現状は `deploy/README.md` の手順による手動デプロイと `/update`（自己更新）で、自動デプロイは未実装・未決定。
 
 ### 11.2 決定済み（この章から外した項目）
