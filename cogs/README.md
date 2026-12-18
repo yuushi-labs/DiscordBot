@@ -235,7 +235,7 @@
 | `cogs/admin/validation.py` | purge のチャンネル・権限の再検証と、警告ルールの処置別権限（`escalation_target_problem` / `escalation_bot_permission_problem` / `warn_rule_permission_problem`） |
 | `cogs/admin/confirm.py` | 確認 Embed（`confirm_embed`）と理由入力 Modal（`ReasonModal`） |
 | `cogs/admin/views.py` | BAN / Kick / 一括削除 / ロックの永続 View と、実行時の状態遷移（`_claim` / `_finish` / `_fail`） |
-| `cogs/admin/moderation.py` | `ModerationMixin`（警告・タイムアウト・キック・BAN・BAN 解除・一括削除・履歴・処罰ログ） |
+| `cogs/admin/moderation_commands.py` | `ModerationMixin`（警告・タイムアウト・キック・BAN・BAN 解除・一括削除・履歴・処罰ログ） |
 | `cogs/admin/channels.py` | `ChannelsMixin`（低速モード・ロック・ロック解除） |
 | `cogs/admin/ai.py` | `AiModerationMixin`（`/ai`） |
 | `cogs/admin/warn_rules.py` | `WarnRulesMixin`（`/warnrule` の一覧・追加・変更・ON/OFF・削除と監査記録） |
@@ -244,6 +244,8 @@
 
 - 依存は上から下へ一方向（`constants` / `base` → `records` / `validation` → `confirm` → `views` → 各 Mixin → `cog.py` → `__init__.py`）。Mixin 同士は import せず、`self` 経由で呼び合う（相互の型は `base.py` の `if TYPE_CHECKING:` で宣言する）。
 - `custom_id`・公開シンボル・コマンド名・動作は分割前と変えていない。既存の `from cogs.admin import ...` は `cogs/admin/__init__.py` の再輸出でそのまま動く。
+- `cogs/admin/__init__.py` の再輸出は読み取り専用の別名で、本体は各サブモジュールのグローバルを見る。テストで `monkeypatch` するときは実体を定義しているサブモジュール（`cogs.admin.records` / `cogs.admin.validation` / `cogs.admin.views` / `cogs.admin.warn_rules` / `cogs.admin.escalation` / `cogs.admin.cog` など）を差し替える（`cogs.admin.<名前>` を差し替えても動作は変わらない）。
+- サービスモジュール `services.moderation` の再輸出を同名サブモジュールで上書きしないよう、モデレーションコマンドのモジュールは `moderation_commands.py` にしている。
 
 ### コマンド
 

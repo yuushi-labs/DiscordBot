@@ -16,7 +16,7 @@ from .audit_log import AuditLogMixin
 from .channels import ChannelsMixin
 from .constants import FINALIZE_DRAIN_TIMEOUT
 from .escalation import WarnEscalationMixin
-from .moderation import ModerationMixin
+from .moderation_commands import ModerationMixin
 from .views import BanConfirmView, KickConfirmView, LockConfirmView, PurgeConfirmView
 from .warn_rules import WarnRulesMixin
 

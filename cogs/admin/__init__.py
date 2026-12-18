@@ -9,7 +9,7 @@
 - `validation.py` — purge の対象確認と警告ルールの権限検証
 - `confirm.py` — 確認 Embed と理由入力 Modal
 - `views.py` — BAN / Kick / 一括削除 / ロックの永続 View と実行時の状態遷移
-- `moderation.py` — 警告・タイムアウト・キック・BAN・履歴のコマンド
+- `moderation_commands.py` — 警告・タイムアウト・キック・BAN・履歴のコマンド
 - `channels.py` — 低速モード・ロック・ロック解除のコマンド
 - `ai.py` — `/ai`（AI モデレーションの状態表示と切替）
 - `warn_rules.py` — `/warnrule`（警告の累積ルールの管理）
@@ -18,6 +18,14 @@
 
 この `__init__.py` は拡張のエントリポイントと、従来 `cogs.admin` から参照していた名前の
 再輸出（既存の import・テストとの互換）を担う。
+
+再輸出は読み取り専用の別名（同じオブジェクトを指すだけ）で、移動先のコードは各サブモジュールの
+グローバル（`records` / `validation` / `views` / `warn_rules` / `escalation` など）を見る。
+テストで `monkeypatch` するときは、実体を定義しているサブモジュール側を差し替えること
+（`cogs.admin.<名前>` を差し替えても動作は変わらない）。
+
+サービスモジュール `services.moderation` の再輸出を守るため、モデレーションコマンドの
+サブモジュールは衝突しない名前として `moderation_commands.py` にしている。
 """
 
 from __future__ import annotations
