@@ -505,7 +505,7 @@ Ticket Tool / Carl-bot / MEE6 / ProBot / GiveawayBot / Wick などのレビュ�
 
 「ローカル判定を主、AI は補助」を原則とし、TypeSafe Console 公式の Jev AI（`POST https://api.typesafe.ai/v1/systemone`）で文章の悪質度を補助判定する。API キー未設定・ギルド未 opt-in なら従来どおりローカル判定だけで動く。
 
-**実装場所**: `services/ai_moderation.py`（判定・予算・検証）、`cogs/antiraid/`（`on_message` からの呼び出しと処置）、`cogs/admin.py`（`/ai`）、`cogs/setup/` Step 5、`web/`（設定画面・API）。スキーマ v11（`ai_usage_cycles` / `ai_reservations` / `ai_detections` と `guild_settings` の AI 列）。
+**実装場所**: `services/ai_moderation.py`（判定・予算・検証）、`cogs/antiraid/`（`on_message` からの呼び出しと処置）、`cogs/admin/`（`/ai`）、`cogs/setup/` Step 5、`web/`（設定画面・API）。スキーマ v11（`ai_usage_cycles` / `ai_reservations` / `ai_detections` と `guild_settings` の AI 列）。
 
 #### 1. API・明示 opt-in・安全デフォルト
 
@@ -574,7 +574,7 @@ AI に送るのは「ローカル判定で何も検知しなかった投稿」�
 サーバー内の出来事を、管理者が指定した**非公開**のログチャンネルへ時系列で残す。
 実装場所は `services/logging.py`（設定・記録・保持期限のクリーンアップ・実行者の厳密一致判定）と
 `cogs/logging.py`（イベント受信・Embed・`/logging` コマンド）。スキーマ **v12**
-（`audit_log_config` / `audit_log_events`）。`cogs/admin.py` が送る管理ログ（`guild_settings.log_channel_id`）
+（`audit_log_config` / `audit_log_events`）。`cogs/admin/` が送る管理ログ（`guild_settings.log_channel_id`）
 とは別系統で、監査ログ専用の送信先を持てる（同じチャンネルを指定してもよい）。
 
 #### 1. ギルドごとの明示 opt-in（既定 OFF）

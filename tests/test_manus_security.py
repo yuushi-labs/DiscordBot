@@ -586,7 +586,9 @@ async def test_moderation_log_is_not_sent_to_a_public_channel():
     bot.db = None
     # 設定は「ログチャンネルあり」として返す（DB を使わない差し替え）。
     with pytest.MonkeyPatch.context() as mp:
-        mp.setattr("cogs.admin.get_settings", AsyncMock(return_value=SimpleNamespace(log_channel_id=LOG_CHANNEL)))
+        mp.setattr(
+            "cogs.admin.records.get_settings", AsyncMock(return_value=SimpleNamespace(log_channel_id=LOG_CHANNEL))
+        )
         await _log_punishment(bot, guild, "ban", 7, 3, "理由")
 
     assert channel.send.await_count == 0
@@ -601,7 +603,9 @@ async def test_moderation_log_is_sent_to_a_private_channel():
     bot = MagicMock()
     bot.db = None
     with pytest.MonkeyPatch.context() as mp:
-        mp.setattr("cogs.admin.get_settings", AsyncMock(return_value=SimpleNamespace(log_channel_id=LOG_CHANNEL)))
+        mp.setattr(
+            "cogs.admin.records.get_settings", AsyncMock(return_value=SimpleNamespace(log_channel_id=LOG_CHANNEL))
+        )
         await _log_punishment(bot, guild, "ban", 7, 3, "理由")
 
     assert channel.send.await_count == 1

@@ -37,7 +37,7 @@ Raspberry Pi 4B 上で常時稼働でき、次の 5 つが動く状態にする�
 | `cogs/owner.py` | オーナー専用コマンド | 第 7 章 |
 | `cogs/setup/` | `/setup` ウィザードとダッシュボード（永続 View） | 9.5 |
 | `cogs/help.py`（推奨） | `/help`（ハイブリッド）。既定 `help` はハイブリッドでないため `help_command=None` にし、一覧を Embed で返す | 第 4・5 章 |
-| `cogs/admin.py` | モデレーションコマンド、確認 Button、履歴、監査ログ、バックアップ | 9.2 |
+| `cogs/admin/` | モデレーションコマンド、確認 Button、履歴、監査ログ、バックアップ | 9.2 |
 | `cogs/antiraid/` | アンチスパムのイベント処理、検知ログ＋解除 Button、`/panic`、JoinGate、Anti-Nuke | 9.3 |
 | `tests/` | `services/` 単体テスト、`tests/test_structure.py`（規約ガード） | 第 11 章 #9 |
 | `cogs/README.md` / `services/README.md` | 一覧表・詳細・`custom_id`・テーブル対応を実装に合わせて更新 | 第 8 章 |

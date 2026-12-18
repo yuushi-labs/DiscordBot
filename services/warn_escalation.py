@@ -2,7 +2,7 @@
 
 `/warn` で警告を記録したあと、サーバーごとに決めた**しきい値**に達したら
 タイムアウト・キック・BAN を自動で行う。Discord のオブジェクトは扱わない
-（実際の処置は `cogs/admin.py` が行う）。
+（実際の処置は `cogs/admin/` が行う）。
 
 - ルールは「しきい値（警告回数）」「対象期間（全期間 / 直近 N 日）」「処置」
   「ON/OFF」を持つ。しきい値はサーバー内で一意（同じ段階を 2 つ作らない）。
@@ -38,7 +38,7 @@ ACTION_LABELS: dict[str, str] = {action: moderation.ACTION_LABELS[action] for ac
 # 同じしきい値のルールが複数ある場合の優先順位（重い処置を先に選ぶ）。
 ACTION_WEIGHTS: dict[str, int] = {ACTION_TIMEOUT: 1, ACTION_KICK: 2, ACTION_BAN: 3}
 # その処置を Discord で実行するのに必要な権限（Bot の権限で自動実行するため、ルールを
-# 変える人にも同じ権限を求める。`cogs/admin.py` と `web/` で共有する）。
+# 変える人にも同じ権限を求める。`cogs/admin/` と `web/` で共有する）。
 ACTION_PERMISSIONS: dict[str, str] = {
     ACTION_TIMEOUT: "moderate_members",
     ACTION_KICK: "kick_members",
