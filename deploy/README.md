@@ -285,6 +285,8 @@ journalctl -u discordbot -n 30 --no-pager
 古い WAL（`-wal` / `-shm`）を残したまま起動すると、復元した DB に古い差分が混ざります。
 上の手順は退避してから起動するので、必要なら `.before-restore*` を消してください。
 
+- **Web のログイン状態と鍵**: DB の控えには `web_sessions` は含まれますが、そのアクセストークンの暗号鍵（`.env` の `SESSION_SECRET` または `data/.session_secret`）は含まれません。SD カード故障などで鍵も失うと新しい鍵が生成され、復元したセッションではトークンを復号できないため、**Web は全員再ログイン**になります（設定・履歴・監査ログは戻ります）。ログイン状態も戻したい場合は、DB の控えと組で鍵を安全に保全し、復元後に同じ鍵を置いてください。鍵と DB を同じ媒体に置くと、その媒体の漏えい時にアクセストークンまで復号され得る点に注意してください（詳細は [`docs/SECURITY_OPERATIONS.md`](../docs/SECURITY_OPERATIONS.md) 4.3）。
+
 Discord のサーバー構成（ロール・チャンネル等）のバックアップ／復元は、DB とは別に
 Bot の `/backup`（`/backup create` `preview` `restore`）で行います。こちらは
 「Bot の DB が壊れた／消えた」とき用の控えです。
@@ -392,7 +394,7 @@ Raspberry Pi にメールの仕組み（MTA）が無い場合は、次のどれ�
   手順はこの README、記録先は [`REHEARSAL_LOG.md`](REHEARSAL_LOG.md) です。自動テスト
   （`tests/test_deploy_scripts.py` 等）はシェルスクリプトを一時リポジトリとモックで検証するもので、
   実機の systemd・Discord 接続・SD カードの挙動を保証するものではありません。演習したら、結果と
-  復旧所要時間（停止〜`ready` 復帰）を記録してください。秘密情報の管理・ローテーション・
+  復旧所要時間（停止〜`ready` 復帰）・ログイン状態の復元可否を記録してください。秘密情報の管理・ローテーション・
   インシデント対応は [`docs/SECURITY_OPERATIONS.md`](../docs/SECURITY_OPERATIONS.md) を参照してください。
 - Dockerfile / docker-compose は用意していません。想定は Raspberry Pi 上の venv + systemd で、
   Bot と Web は 1 プロセス（`python main.py`）で動くため、コンテナ化しても得るものが少ないためです。

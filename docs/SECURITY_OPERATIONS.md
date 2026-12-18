@@ -55,7 +55,7 @@ Moriq（`yuushi-labs/DiscordBot`）の Bot 本体・Web ダッシュボード・
 | ブラウザのセッション Cookie | `pickle_dashboard` は `s2.<session_id>.<HMAC-SHA256>` の約 90 バイト。HttpOnly・SameSite=Lax（HTTPS 公開時は Secure）・有効期限 12 時間。DB には `session_id` の SHA-256 ハッシュだけを保存する。改ざん・期限切れ・旧形式は無効。ログアウトで DB 行も削除 |
 | CSRF トークン | セッションごとに `secrets.token_urlsafe(24)`。フォームの `csrf` またはヘッダ `X-CSRF-Token` で要求 |
 | ギルド設定・検知・処罰・監査ログ | `data/discordbot.db`（ファイル権限と OS で保護）。詳細監査ログの**本文の保存は `record_content` が既定 OFF**（OFF ではメタ情報だけ）。保持日数 1〜30 日（既定 14 日）で自動削除 |
-| バックアップ | DB の一貫スナップショット（`VACUUM INTO`）。`0700` のディレクトリに `0600`。DB と同じ機微情報を含むので、外付け保存先は他ユーザーから読めない場所にし、持ち出し得る媒体なら暗号化（LUKS など）を検討する（[`deploy/README.md`](../deploy/README.md) 4 章）。**`data/.session_secret` は DB に含まれない**ため、DB だけが漏えいしてもアクセストークンを復号できない |
+| バックアップ | DB の一貫スナップショット（`VACUUM INTO`）。`0700` のディレクトリに `0600`。DB と同じ機微情報を含むので、外付け保存先は他ユーザーから読めない場所にし、持ち出し得る媒体なら暗号化（LUKS など）を検討する（[`deploy/README.md`](../deploy/README.md) 4 章）。**`data/.session_secret` は DB に含まれない**ため、DB だけが漏えいしてもアクセストークンを復号できない。逆に DB から復元しても鍵ファイル（または `SESSION_SECRET`）が無ければ復元したセッションのトークンは復号できず、Web は全員再ログインになる（4.3） |
 | ログ | アプリログは秘密値を出さない。Jev AI のデバッグ出力は `JEV_DEBUG_LOG`（と本文は `JEV_DEBUG_LOG_CONTENT`）を両方明示 ON にしたときだけローカルの標準出力（標準エラー経由でファイル）に出し、制御文字を除去して 1 行・240 文字に切る。Discord・Web・`ai_detections` には出さない |
 
 ---
@@ -74,7 +74,7 @@ Moriq（`yuushi-labs/DiscordBot`）の Bot 本体・Web ダッシュボード・
 | T5 | **権限昇格・危険ロールの付与** | ロールパネル・ウェルカム自動付与・隔離ロール・認証パネル・Web の設定からの `administrator` 付与や非公開チャンネル閲覧 | 危険権限（`administrator`・`manage_*`・処罰系など）とチャンネル権限の上書き（カテゴリ合成後）を保存時と付与直前に再検証し、危険なロールは配らない（`managed`・`@everyone`・Bot より上・実行者より上も拒否）。予約ロール（管理者/Mod・除外・隔離）と配布ロール（自動付与・パネル）の重なりを保存時に拒否。壊れたスナップショットは fail-closed | 新しい Discord 権限を追加するときは `services/tuning.py` の `DANGEROUS_ROLE_PERMISSIONS` を更新する運用ルール（コメントに明記） |
 | T6 | **誤検知による誤処置** | スパム判定・AI 判定・レーダーの誤爆 | 導入直後の既定は**ドライラン ON**（`DEFAULT_DRY_RUN = True`）と AI 専用ドライラン既定 ON、防衛レーダーは**既定無効＋シャドウ運用**で自動キック/BAN なし。段階的処置（いきなり BAN しない）。処置の直前に設定・対象・権限を再確認。検知ログの「誤検知として解除」Button（1 回限り・危険度リセット・新しい検知があれば Discord 側の処置は自動解除しない）と Web からの検知解除 | ドライランを OFF にすると自動削除・タイムアウト等が動く。解除 Button を押せるのはモデレーターに限る |
 | T7 | **内部破壊（Anti-Nuke）・不正な Bot 追加・Webhook 乱用** | 乗っ取られた管理者・侵害された Bot・許可外の追加 | Anti-Nuke は監査ログから検知して実行者を即時隔離・権限剥離し、Bot オーナーへ DM（＋設定があれば非公開ログチャンネル）。`bot_guard` は許可外 Bot の追加・外部 Bot/Webhook の投稿を検知し、実行者を特定できたときだけ処置（推測で処罰しない）。`administrator` の新規付与は 1 回で検知 | 正規の管理者の乗っ取りは、その管理者の権限の範囲では Discord 側の権限設定に従う。Bot オーナー・サーバー所有者への通知を見落とさない運用が必要 |
-| T8 | **機密の漏えい（ログチャンネル・チケット Transcript）** | 公開チャンネルをログ送信先にしてしまう、設定後に公開へ変更される | ログチャンネルは `@everyone` が閲覧できない非公開テキストチャンネルだけを許可（設定時と送信直前に `fetch_channel()` で取り直して再確認）。公開・削除・確認不能なら送信を止め、詳細監査ログはサーバー所有者へ警告 DM（6 時間に 1 回まで）。チケット Transcript も同じ判定で、送れないときは作成者 DM へ | Discord 側で公開へ変更してから Gateway が権限変更を届けるまでの短い時間差は残る |
+| T8 | **機密の漏えい（ログチャンネル・チケット Transcript）** | 公開チャンネルをログ送信先にしてしまう、設定後に公開へ変更される | ログチャンネルは `@everyone` が閲覧できない非公開テキストチャンネルだけを許可（設定時・`/setup` 選択時はチャンネルを取得して確認）。送信直前の確認は経路で異なり、**頻度の高い詳細監査ログ・検知ログは Bot の Gateway キャッシュにある権限で判定**し（`guild.get_channel()`＋`private_log_channel_problem()`。イベントごとの API 呼び出しを増やさないため）、**処罰ログ・チケット Transcript など頻度の低い送信は `fetch_channel()` で Discord から取り直して再確認**する（`fetch_private_log_channel()`）。公開・削除・確認不能なら送信を止め、詳細監査ログはサーバー所有者へ警告 DM（6 時間に 1 回まで）。チケット Transcript も同じ判定で、送れないときは作成者 DM へ | キャッシュ判定の経路（詳細監査ログ・検知ログ）は、Discord 側で公開に変更してから Gateway が権限変更を届けるまでの短い時間差の間は古い状態で判定し得る（REST 取り直しの経路はこの差が無い）。すでに送信済みの Embed は公開に変えても残る |
 | T9 | **Jev AI API キーの悪用・コスト超過・本文の外部送信** | キー漏えい、ループによる多量呼び出し | ギルドごとの opt-in（既定 OFF）と AI ドライラン（既定 ON）。入力は ID を伏せて 600 字に圧縮（マスク・制限）、ローカル判定で何も検知しなかった投稿だけを送る。月次予算（既定 $4.70・毎月 17 日 00:00 UTC リセット）で仮予約→実精算し上限で自動停止、ギルド別レート制限（12 回/60 秒）、同時実行 2、タイムアウト 2.5 秒、連続エラー 3 回/120 秒でサーキットブレーカー。AI 単独の Kick/BAN なし | キーが漏れると第三者に利用され得るため、ローテーションを 3 章の手順で行う。予算の上限はアプリ側の防御で、TypeSafe 側の設定とは独立 |
 | T10 | **Web の悪用・DoS** | 大量リクエスト、巨大な本文、認証の総当たり | IP 単位のレート制限（全体 600 回/分、`/login`・`/auth/*` は 20 回/分。`X-Forwarded-For` は信用せず uvicorn の proxy headers で解決した接続元を使用）、本文 1MB 上限（`MAX_BODY_BYTES`）、未ログインは `/login` と API 401。`DASHBOARD_DEV_TOKEN` は既定無効・16 文字未満は無効・非ループバック公開時は `DASHBOARD_DEV_TOKEN_ALLOW_REMOTE` が必要 | インターネットに直接公開すると層 3/4 の攻撃は受け得る。公開はリバースプロキシ（HTTPS）越しに限る。レート制限はプロセス内メモリなので再起動でリセットされる |
 | T11 | **依存パッケージ・サプライチェーン** | 既知の脆弱性を含む依存の混入、更新の取り込み | `constraints.txt` で推移的依存まで固定（`pip install ... -c constraints.txt`）、CI の `pip-audit` を失敗条件で実行、CodeQL 解析、ruff・mypy・テスト。自動更新は `origin/main` の `--ff-only`、依存更新も `-c constraints.txt`、失敗時は元コミットへロールバック（無条件ロールバックはしない） | 依存の新規脆弱性は検出時点で対応が必要。自動更新を有効にしている場合、`origin/main` の内容は信頼の起点になる（リポジトリの書き込み権限を持つ人・トークンの保護が重要） |
@@ -94,7 +94,7 @@ Moriq（`yuushi-labs/DiscordBot`）の Bot 本体・Web ダッシュボード・
 | `DISCORD_CLIENT_SECRET` | Web の Discord OAuth2 コード交換 | `.env`（`0600`） | 悪意あるアプリがログインコールバックを悪用し得る | 再生成で旧シークレットは無効。既存セッションは 12 時間まで残る |
 | `SESSION_SECRET` | セッション Cookie の HMAC 署名鍵＋`web_sessions.access_token` の暗号鍵の導出元 | `.env`（`0600`）。未設定時は `data/.session_secret`（`0600`・自動生成） | Cookie の偽造・DB のアクセストークン復号 | 変更すると既存の全 Web セッションが無効になり、再ログインが必要（データは失われない） |
 | `JEV_API_KEY` | TypeSafe の Jev AI モデレーション API（任意） | `.env`（`0600`） | 第三者による API 利用・課金 | 発行元で再発行・失効し `.env` を更新して再起動 |
-| `DASHBOARD_DEV_TOKEN` | ローカル確認用の開発ログイン（既定は空＝無効） | `.env`（`0600`） | 16 文字以上かつ対象環境で有効なときだけログインを素通りできる | 空にするか別値へ変更して再起動（16 文字未満は自動で無効） |
+| `DASHBOARD_DEV_TOKEN` | ローカル確認用の開発ログイン（既定は空＝無効） | `.env`（`0600`） | 16 文字以上かつ対象環境で有効なときだけログインを素通りできる | 空にするか別値へ変更して再起動（16 文字未満は自動で無効）。**発行済みの開発用セッション（`web_sessions.dev = 1`）は最大 12 時間残る**ため、必要なら (5) の手順で削除する |
 | `DASHBOARD_DEV_TOKEN_ALLOW_REMOTE` | 公開 URL 配下・非ループバックでの開発ログインを明示許可するフラグ | `.env` | 有効時は開発トークンで公開側からログインできる | 削除して再起動（既定は無効） |
 | `HEALTHCHECK_COOKIE` | `deploy/healthcheck.sh` が `/api/status` の `ready` を確認するための診断用 Cookie | `/etc/discordbot/healthcheck-cookie.env`（`0600`・cron からは参照しない） | そのセッションの範囲でダッシュボードを閲覧できる（12 時間で失効） | 再ログインして新しい Cookie に差し替える |
 | Discord OAuth アクセストークン | Web セッションが Discord API を呼ぶためのトークン | `web_sessions.access_token`（`enc:v2:` で暗号化） | セッションの範囲で Discord の情報を読める | `DELETE FROM web_sessions` で全セッションを失効させる（下記） |
@@ -114,8 +114,11 @@ Moriq（`yuushi-labs/DiscordBot`）の Bot 本体・Web ダッシュボード・
 ### 3.3 ローテーション手順
 
 作業前に、必要ならサービスを止めて落ち着いて行います。どの作業でも、終わったら
-`sudo systemctl status discordbot`・`sudo -u discordbot /opt/discordbot/deploy/healthcheck.sh`・
-`tail -n 50 /var/log/discordbot/discordbot.log` で「ログインしました」と `ready` を確認します。
+`sudo systemctl status discordbot`・`tail -n 50 /var/log/discordbot/discordbot.log` で「ログインしました」を確認し、
+`sudo -u discordbot /opt/discordbot/deploy/healthcheck.sh` を実行します。
+**既定の実行（Cookie なし）が見るのは systemd の状態と `/login` の 200 で、Discord への接続（`/api/status` の `ready`）までは見ません**（[`deploy/README.md`](../deploy/README.md) 5 章）。`ready` まで確認するには、有効期限（12 時間）内の診断用 Cookie を別ファイルに用意して
+`sudo -u discordbot /opt/discordbot/deploy/healthcheck.sh --env-file /etc/discordbot/healthcheck-cookie.env` を渡すか、
+ダッシュボードへログインして `/api/status` の `ready: true` を見ます（Cookie が無い・切れているときは「ログインしました」と `/login` までが確認範囲です）。
 
 #### (1) `DISCORD_TOKEN` をローテーションする（漏えい・定期）
 
@@ -127,7 +130,7 @@ Moriq（`yuushi-labs/DiscordBot`）の Bot 本体・Web ダッシュボード・
    sudo chmod 600 /opt/discordbot/.env
    sudo systemctl restart discordbot
    ```
-4. 確認: `systemctl status discordbot` が active、ログに「ログインしました」、`deploy/healthcheck.sh` が成功（Cookie があれば `ready: true`）。
+4. 確認: `systemctl status discordbot` が active、ログに「ログインしました」、`deploy/healthcheck.sh`（既定は systemd と `/login` まで）が成功。`ready` まで見るには、診断用 Cookie を `--env-file` で渡した healthcheck か、ログイン後の `/api/status` を確認する（Cookie は 12 時間で切れる）。
 5. 漏えいが疑われる場合は、待機中・自動更新中でも Discord の監査ログ（誰が何をしたか）、変更されたロール・チャンネル、`/var/log/discordbot/` を確認し、必要なら 4 章の初動を行う。
    OAuth クライアントシークレットが同じ場所で管理されている場合は、念のため (2) も実施する。
 
@@ -160,19 +163,48 @@ Moriq（`yuushi-labs/DiscordBot`）の Bot 本体・Web ダッシュボード・
 #### (5) `DASHBOARD_DEV_TOKEN` を無効化・ローテーションする
 
 - 使い終わったら `.env` の `DASHBOARD_DEV_TOKEN=` を空にして再起動（既定で無効）。
+- **トークンを空にしても、すでに発行済みの開発用セッション（`web_sessions.dev = 1`）は有効期限（最大 12 時間）まで残る**。漏えいを受けて無効化するときは、下の手順で開発用セッションも削除し、サービスを起動して失効を確認する（通常の Discord OAuth のセッションは残る）:
+
+```bash
+set -e
+sudo systemctl stop discordbot
+sudo -u discordbot python3 - <<'PY'
+import sqlite3
+con = sqlite3.connect("/opt/discordbot/data/discordbot.db")
+with con:
+    before = con.execute("SELECT COUNT(*) FROM web_sessions WHERE dev = 1").fetchone()[0]
+    cur = con.execute("DELETE FROM web_sessions WHERE dev = 1")
+print(f"deleted dev sessions: {cur.rowcount} (before={before})")
+con.close()
+PY
+sudo systemctl start discordbot
+```
+
+`DB_PATH` を変えている場合はそのパスに読み替える。`set -e` により削除に失敗したときは起動しない。出力の `deleted dev sessions:` が削除前の件数と一致することを確認する。全員をログアウトさせてよい場合は、下の (6) で `web_sessions` をすべて消す（通常の Web 利用者も再ログインになる）。
 - 使う場合は 16 文字以上の値を設定し、ローカル（ループバック待ち受け・公開 URL なし）に限る。公開 URL 配下・非ループバックで有効にする `DASHBOARD_DEV_TOKEN_ALLOW_REMOTE` は緊急時以外は設定しない。
 - 有効なまま残っていないか `.env` を定例確認する。
 
 #### (6) Web セッションをすべて失効させる（アクセストークン・Cookie の一括無効化）
 
-`SESSION_SECRET` を変えずに全員をログアウトさせたいとき（侵害されたセッションの一掃・OAuth シークレット漏えい時）:
+`SESSION_SECRET` を変えずに全員をログアウトさせたいとき（侵害されたセッションの一掃・OAuth シークレット漏えい時）。
+Raspberry Pi に `sqlite3` コマンドが入っていなくても動くよう、標準の Python（`sqlite3` モジュール）で削除する:
 
 ```bash
+set -e
 sudo systemctl stop discordbot
-sudo -u discordbot sqlite3 /opt/discordbot/data/discordbot.db "DELETE FROM web_sessions;"
+sudo -u discordbot python3 - <<'PY'
+import sqlite3
+con = sqlite3.connect("/opt/discordbot/data/discordbot.db")
+with con:
+    before = con.execute("SELECT COUNT(*) FROM web_sessions").fetchone()[0]
+    cur = con.execute("DELETE FROM web_sessions")
+print(f"deleted web_sessions: {cur.rowcount} (before={before})")
+con.close()
+PY
 sudo systemctl start discordbot
 ```
 
+- `set -e` により削除に失敗したときはサービスを起動しない（停止したまま原因を確認する）。出力の `deleted web_sessions:` が削除前の件数と一致する（全削除できた）ことを確認してから起動する。`DB_PATH` を変えている場合はそのパスに読み替える。
 - これは有効な `web_sessions` を消すだけで、設定・履歴・監査ログ・バックアップは消えない。
 - `SESSION_SECRET` をローテーションした場合も同じ効果になる（既存セッションは復号できない）。
 
@@ -214,10 +246,11 @@ sudo systemctl start discordbot
 ### 4.3 復旧と確認
 
 - **Bot の復旧**: `sudo systemctl reset-failed discordbot`（`start-limit-hit` のとき）→ `sudo systemctl start discordbot`。
-  `systemctl status discordbot` が active、ログに「ログインしました」、`deploy/healthcheck.sh` が成功することを確認する。
+  `systemctl status discordbot` が active、ログに「ログインしました」、`deploy/healthcheck.sh` が成功することを確認する（既定の healthcheck は systemd と `/login` まで。`ready` まで見るには 3.3 冒頭のとおり診断用 Cookie 付きで実行するか、ログイン後に `/api/status` を確認する）。
 - **Web の復旧**: `/login` が 200、ログイン後に概要が表示され `/api/status` の `ready` が `true`（スナップショットが 90 秒以内・ゲートウェイ接続あり）。
 - **権限・設定の点検**: 不審な操作があった場合は Discord の監査ログ、詳細監査ログ（`/logging status` や Web のログ画面）、`/history`、ロールの危険権限・隔離ロール・管理者/Mod ロール・除外ロールを確認する。必要ならサーバー構成バックアップ（`/backup`）や Discord のロール復元で戻す。
 - **DB の復旧**: DB が壊れた・誤って消した場合は [`deploy/README.md`](../deploy/README.md) 4 章の手順（Bot を止める → 控えを `PRAGMA quick_check` で検証 → 現在の DB と WAL を退避 → 控えを `.restoring` に置いて差し替え → 起動 → ログ確認）。古い WAL を残したまま起動しない。
+  - **Web のログイン状態**: DB の控えには `web_sessions` も含まれるが、暗号鍵は DB の外（`.env` の `SESSION_SECRET` または `data/.session_secret`）にある。SD カード故障などで鍵も失うと新しい鍵が生成され、復元したセッションのアクセストークンは復号できないため、**Web の利用者は全員再ログイン**になる（設定・履歴・監査ログは戻る）。ログイン状態も戻したい場合は、DB の控えと組で鍵を安全に保全（`SESSION_SECRET` を別管理するか `data/.session_secret` を `0600` で控える）し、復元後に同じ鍵を置く。鍵と DB を同じ媒体に置くと、その媒体が漏えいしたときにアクセストークンまで復号され得る点に注意する。
 - **秘密の再確認**: 漏えいした秘密が本当に失効したか（Developer Portal で旧トークンが拒否される、旧 Cookie が無効になる等）を実際に確かめる。古い値が `.env.example` やスクリプト・メモに残っていないかも見る。
 - **監視を戻す**: 止めていた cron・sudoers・トンネルを元に戻し、healthcheck の cron が動いていることを確認する。
 
@@ -264,6 +297,7 @@ sudo systemctl start discordbot
 - [ ] `LOG_LEVEL` と `/var/log/discordbot/*.log` の大きさ・回転（`logrotate`）に問題がない。
 - [ ] バックアップが 14 世代以内で増えており、最新の控えが `PRAGMA quick_check` で `ok`（`deploy/README.md` の検証コマンド）。
 - [ ] 死活監視の cron が動いており、失敗ログが続いていない。
+- [ ] DB の控えと組で Web の暗号鍵を保全するか、復元時に全員再ログインになることを把握している（4.3）。
 - [ ] CI の `pip-audit`・CodeQL・テストが緑（依存の既知脆弱性がない）。
 - [ ] 管理者/Mod ロール・除外ロール・隔離ロール・自動付与ロールに不審な変更がない（Web のログ画面・`/history`・監査ログ）。
 - [ ] 秘密の定期ローテーション時期（年 1 回・担当者や端末の変更時・漏えいの疑い時）を過ぎていない。

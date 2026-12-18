@@ -59,7 +59,7 @@ Raspberry Pi 実機（または実機と同等のステージング）で、**�
 | 1-8 | `/var/log/discordbot/discordbot.log` に追記され、`logrotate --debug /etc/logrotate.d/discordbot` が通る | 未実施 | | |
 | 1-9 | `deploy/backup-cron.example` を `/etc/cron.d/discordbot-backup` に配置し、手動 1 回でバックアップができた（4 章も参照） | 未実施 | | |
 | 1-10 | Web を使う場合: `/login` が 200、Discord OAuth2 でログインでき、`/api/status` が `ready: true` を返した | 未実施 | | |
-| 1-11 | `deploy/healthcheck.sh` が成功した（`WEB_ENABLED=false` なら systemd のみ） | 未実施 | | |
+| 1-11 | `deploy/healthcheck.sh` が成功した（既定は systemd と `/login` まで。`WEB_ENABLED=false` なら systemd のみ。Discord 接続の `ready` は 6-3 で Cookie 付きまたはログイン後の `/api/status` で確認） | 未実施 | | |
 
 ---
 
@@ -83,7 +83,7 @@ Raspberry Pi 実機（または実機と同等のステージング）で、**�
 | --- | --- | --- | --- | --- |
 | 3A-1 | `stop` → `git pull --ff-only` → `pip install -r requirements.txt -c constraints.txt` → `start` で更新できた | 未実施 | | |
 | 3A-2 | 更新後のコミット SHA とログの「ログインしました」を確認した | 未実施 | | |
-| 3A-3 | 未コミットの変更があるとき `git pull --ff-only` が失敗することを確認した（任意） | 未実施 | | |
+| 3A-3 | 取り込み先と**衝突する**未コミットの変更があるとき `git pull --ff-only` が失敗することを確認した（任意。衝突しない変更では失敗しない。未コミットの変更を無条件に拒否するのは 3C-6 の自動デプロイ） | 未実施 | | |
 
 ### 3-B. Bot からの更新（`/update`・A. 推奨）
 
@@ -104,6 +104,7 @@ Raspberry Pi 実機（または実機と同等のステージング）で、**�
 | 3C-3 | 失敗を起こしたとき（ステージングで失敗するコミット／依存を使う等）、元コミットへロールバックし、再起動・ヘルスチェックまで復帰した（元 SHA・戻した理由を記録） | 未実施 | | |
 | 3C-4 | 別の更新で HEAD が変わっていた場合など、無条件に `git reset --hard` しない条件で停止した（任意） | 未実施 | | |
 | 3C-5 | `/etc/cron.d/discordbot-autoupdate` を配置し、cron から同じ挙動になった（手動実行と同じログ形式） | 未実施 | | |
+| 3C-6 | `/opt/discordbot` に未コミットの変更があるとき、自動デプロイは変更を消さずに失敗して終了した（任意） | 未実施 | | |
 
 ---
 
@@ -126,6 +127,7 @@ Raspberry Pi 実機（または実機と同等のステージング）で、**�
 演習手順は [`deploy/README.md`](README.md) 4 章の「復元」をそのまま使う（`set -e` → 控えの存在と `quick_check` →
 `systemctl stop` → 現在の DB・WAL・SHM を `.before-restore*` に退避 → 控えを `.restoring` にコピーして `chmod 600` → `mv` で差し替え → `start` → ログ確認）。
 **復旧所要時間は「停止を実行した時刻」から「`/api/status` が `ready: true` に戻った（または Bot のログインを確認した）時刻」まで**を秒単位で測る。
+DB の控えには Web セッションの暗号鍵（`SESSION_SECRET` / `data/.session_secret`）は含まれないので、ログイン状態を戻す場合は鍵も保全・復元し、戻さない場合は全員再ログインになることを 5-11 で確認する（[`docs/SECURITY_OPERATIONS.md`](../docs/SECURITY_OPERATIONS.md) 4.3）。
 
 | # | 確認項目 | 結果 | 時刻・所要時間 | メモ |
 | --- | --- | --- | --- | --- |
@@ -134,11 +136,12 @@ Raspberry Pi 実機（または実機と同等のステージング）で、**�
 | 5-3 | Bot を止め、現在の DB（と `-wal` / `-shm`）を `.before-restore*` に退避できた | 未実施 | | |
 | 5-4 | 控えを `.restoring` → `chmod 600` → `mv` で差し替えられた | 未実施 | | |
 | 5-5 | 起動してログに「ログインしました」が出て、古い WAL が混ざらない状態で戻った | 未実施 | | |
-| 5-6 | **復旧所要時間（停止〜`ready` 復帰）**: 　　　 分 　　 秒（時刻: 　　　　:　　 → 　　　　:　　 ） | 未計測 | | |
-| 5-7 | 起動後 `deploy/healthcheck.sh` が成功し、`/api/status` の `ready` が `true` だった（Web 有効時） | 未実施 | | |
+| 5-6 | **復旧所要時間（停止〜`ready` 復帰）**: 　　　 分 　　 秒（時刻: 　　　　:　　 → 　　　　:　　 ）。`ready` は診断用 Cookie 付き healthcheck（`--env-file /etc/discordbot/healthcheck-cookie.env`）またはログイン後の `/api/status` で確認する（既定の `healthcheck.sh` は systemd と `/login` まで） | 未計測 | | |
+| 5-7 | 起動後 `deploy/healthcheck.sh`（既定は systemd と `/login`）が成功し、Cookie 付き healthcheck またはログイン後の `/api/status` で `ready` が `true` だった（Web 有効時） | 未実施 | | |
 | 5-8 | データの抜き取り確認: ギルド設定（例: `/setup` のダッシュボード）、`/history`、詳細監査ログの件数が控えと整合した | 未実施 | | |
 | 5-9 | 復元後に不要になった `.before-restore*` の扱いを決め、残すなら権限（`0600`）を確認した | 未実施 | | |
 | 5-10 | DB が完全に消えている場合の手順（退避をスキップして新規に置く）も確認した（任意） | 未実施 | | |
+| 5-11 | Web のログイン状態を確認した: 鍵（`SESSION_SECRET` または `data/.session_secret`）を保全して同じ鍵を戻した場合は既存セッションが維持され、鍵を戻さない・失った場合は全員が再ログインになる（[`docs/SECURITY_OPERATIONS.md`](../docs/SECURITY_OPERATIONS.md) 4.3） | 未実施 | | |
 
 ---
 
