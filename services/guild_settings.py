@@ -11,9 +11,27 @@ from typing import Any
 
 import aiosqlite
 
-from services import bot_bridge, dashboard, heat, role_conflicts, role_validation, tuning
+from services import bot_bridge, dashboard, heat, role_conflicts, role_validation, settings_validation, tuning
 from services.database import Database
 from services.role_validation import overlap_problem
+from services.settings_validation import (
+    AI_HEAT_MAX as AI_HEAT_MAX,
+)
+from services.settings_validation import (
+    check_ai_confidence as check_ai_confidence,
+)
+from services.settings_validation import (
+    check_ai_heat as check_ai_heat,
+)
+from services.settings_validation import (
+    check_ai_threshold as check_ai_threshold,
+)
+from services.settings_validation import (
+    validate_ai_thresholds as validate_ai_thresholds,
+)
+from services.settings_validation import (
+    validate_overrides as validate_overrides,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -227,147 +245,30 @@ def _row_to_settings(row: aiosqlite.Row) -> GuildSettings:
     )
 
 
+# 検証の実装は `services/settings_validation.py` に集約し、既存の呼び出し名は互換のために残す。
+# （Web・Cog・保存層で同じ基準を使う。テストは `_coerce_id` などの名前を直接参照している。）
+
+
 def _coerce_threshold(value: Any, *, field_name: str) -> int:
-    if isinstance(value, bool):
-        raise ValueError(f"{field_name} は 1〜99 の整数で指定してください。")
-    try:
-        number = int(str(value).strip())
-    except (TypeError, ValueError) as exc:
-        raise ValueError(f"{field_name} は 1〜99 の整数で指定してください。") from exc
-    if not 1 <= number <= 99:
-        raise ValueError(f"{field_name} は 1〜99 で指定してください。")
-    return number
+    return settings_validation.check_ai_threshold(value, field_name=field_name)
 
 
 def _coerce_heat(value: Any, *, field_name: str) -> float:
-    if isinstance(value, (list, dict, bool)):
-        raise ValueError(f"{field_name} は 0 以上の数値で指定してください。")
-    try:
-        number = float(value)
-    except (TypeError, ValueError, OverflowError) as exc:
-        raise ValueError(f"{field_name} は 0 以上の数値で指定してください。") from exc
-    if not math.isfinite(number) or not 0 <= number <= AI_HEAT_MAX:
-        raise ValueError(f"{field_name} は 0〜{AI_HEAT_MAX:g} の数値で指定してください。")
-    return number
+    return settings_validation.check_ai_heat(value, field_name=field_name)
 
 
 def _coerce_confidence(value: Any, *, field_name: str) -> float:
-    if isinstance(value, (list, dict, bool)):
-        raise ValueError(f"{field_name} は 0〜1 の数値で指定してください。")
-    try:
-        number = float(value)
-    except (TypeError, ValueError, OverflowError) as exc:
-        raise ValueError(f"{field_name} は 0〜1 の数値で指定してください。") from exc
-    if not math.isfinite(number) or not 0.0 <= number <= 1.0:
-        raise ValueError(f"{field_name} は 0〜1 の数値で指定してください。")
-    return number
-
-
-def check_ai_threshold(value: Any, *, field_name: str = "AI しきい値") -> int:
-    """AI しきい値（1〜99）を検証する（Cog 側と保存層で同じ規則を使う）。"""
-    return _coerce_threshold(value, field_name=field_name)
-
-
-def check_ai_heat(value: Any, *, field_name: str = "AI の Heat") -> float:
-    return _coerce_heat(value, field_name=field_name)
-
-
-def check_ai_confidence(value: Any, *, field_name: str = "AI の確信度しきい値") -> float:
-    return _coerce_confidence(value, field_name=field_name)
-
-
-# AI の Heat 加算の上限（Cog の Modal と保存層で共有する）。
-AI_HEAT_MAX: float = 1000.0
-
-
-def validate_ai_thresholds(gray: int, out: int) -> None:
-    """グレー帯の下限 < アウト帯の下限であること（逆転・同値では帯が成立しない）。"""
-    if gray >= out:
-        raise ValueError("AI のグレー帯しきい値はアウト帯しきい値より小さくしてください。")
+    return settings_validation.check_ai_confidence(value, field_name=field_name)
 
 
 def _coerce_id(value: Any, *, field_name: str) -> int | None:
     """保存する ID を厳密に検証する（文字列の数字は許可、リスト・真偽値は拒否）。"""
-    if value is None:
-        return None
-    if isinstance(value, bool):
-        raise ValueError(f"{field_name} は数値の ID で指定してください。")
-    if isinstance(value, str):
-        text = value.strip()
-        if not text:
-            return None
-        if not text.isdecimal():
-            raise ValueError(f"{field_name} は数値の ID で指定してください。")
-        try:
-            # 4300 桁を超える数字は `int()` が ValueError になる（英語の内部メッセージを出さない）。
-            value = int(text)
-        except ValueError as exc:
-            raise ValueError(f"{field_name} は数値の ID で指定してください。") from exc
-    if not isinstance(value, int):
-        raise ValueError(f"{field_name} は数値の ID で指定してください。")
-    if not 1 <= value <= tuning.MAX_SNOWFLAKE:
-        raise ValueError(f"{field_name} の ID が範囲外です（1〜{tuning.MAX_SNOWFLAKE}）。")
-    return value
+    return settings_validation.coerce_id(value, field_name=field_name)
 
 
 def _coerce_id_list(value: Any, *, field_name: str) -> list[int]:
     """ロール ID の一覧を検証する。文字列を 1 文字ずつ分解して保存しないよう配列だけを受ける。"""
-    if value is None:
-        return []
-    if isinstance(value, (str, bytes)) or not isinstance(value, (list, tuple)):
-        raise ValueError(f"{field_name} は ID の配列で指定してください。")
-    result: list[int] = []
-    for item in value:
-        number = _coerce_id(item, field_name=field_name)
-        if number is not None and number not in result:
-            result.append(number)
-    if len(result) > 50:
-        raise ValueError(f"{field_name} は 50 個までです。")
-    return result
-
-
-def validate_overrides(overrides: Any) -> dict[str, Any]:
-    """数値上書きの構造と値を検証する（不正な値は保存させない）。"""
-    if not isinstance(overrides, dict):
-        raise ValueError("数値の上書きはオブジェクトで指定してください。")
-    unknown = set(overrides) - {"decay_per_minute", "weights", "thresholds"}
-    if unknown:
-        raise ValueError(f"数値の上書きに使えない項目です: {', '.join(sorted(map(str, unknown)))}")
-    if len(json.dumps(overrides, ensure_ascii=False, default=str)) > 4096:
-        raise ValueError("数値の上書きが大きすぎます。")
-
-    raw_decay = overrides.get("decay_per_minute")
-    if raw_decay is not None:
-        if isinstance(raw_decay, (list, dict, bool)):
-            raise ValueError("減衰量は数値で指定してください。")
-        try:
-            decay = float(raw_decay)
-        except (TypeError, ValueError) as exc:
-            raise ValueError("減衰量は数値で指定してください。") from exc
-        if not math.isfinite(decay) or not 0 <= decay <= heat.MAX_DECAY_PER_MINUTE:
-            raise ValueError(f"減衰量は 0〜{heat.MAX_DECAY_PER_MINUTE:g} の有限の数値にしてください。")
-
-    weights = overrides.get("weights") or {}
-    if not isinstance(weights, dict):
-        raise ValueError("配点はオブジェクトで指定してください。")
-    if set(weights) - set(tuning.HEAT_WEIGHTS):
-        raise ValueError("配点に使えない項目が含まれています。")
-    for key, value in weights.items():
-        if isinstance(value, (list, dict, bool)):
-            raise ValueError(f"配点 `{key}` は数値で指定してください。")
-        try:
-            number = float(value)
-        except (TypeError, ValueError) as exc:
-            raise ValueError(f"配点 `{key}` は数値で指定してください。") from exc
-        if not math.isfinite(number) or not 0 <= number <= heat.MAX_WEIGHT:
-            raise ValueError(f"配点 `{key}` は 0〜{heat.MAX_WEIGHT:g} の有限の数値にしてください。")
-
-    thresholds = overrides.get("thresholds") or {}
-    if not isinstance(thresholds, dict):
-        raise ValueError("しきい値はオブジェクトで指定してください。")
-    if thresholds:
-        heat.validate_thresholds(thresholds)
-    return overrides
+    return settings_validation.coerce_id_list(value, field_name=field_name)
 
 
 async def get_settings(db: Database, guild_id: int) -> GuildSettings:

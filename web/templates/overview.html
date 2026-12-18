@@ -9,6 +9,9 @@
   <div class="status-strip">
     <span class="dot {{ 'dot-on' if bot_status.ready else 'dot-off' }}"></span>
     <span>{{ 'Bot 稼働中' if bot_status.ready else 'Bot 未接続' }}</span>
+    {% if bot_status.stale %}
+    <span class="muted">・ 状態が古い{% if bot_status.age_seconds is not none %}（{{ bot_status.age_seconds }} 秒前）{% endif %}</span>
+    {% endif %}
     {% if bot_status.latency_ms is not none %}
     <span class="muted">・ レイテンシ {{ bot_status.latency_ms }}ms</span>
     {% endif %}

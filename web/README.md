@@ -149,7 +149,7 @@ Cloudflare Tunnel など HTTPS 終端が前段にある構成で「承認後に 
 | メソッド | パス | 内容 |
 | --- | --- | --- |
 | GET | `/api/me` | ログインユーザー・操作可能ギルド・`csrf` |
-| GET | `/api/status` | Bot の `ready` / `latency_ms` / `uptime_seconds` / ギルド数 |
+| GET | `/api/status` | Bot の実効 `ready`（鮮度切れは `stale: true`・`ready: false`）/ `snapshot_ready` / `stale` / `age_seconds` / `gateway_connected` / `latency_ms` / `updated_at` / `uptime_seconds` / ギルド数 |
 | GET | `/api/guilds` | 操作可能ギルド（Bot 導入済みかのフラグ付き） |
 | GET | `/api/guilds/{id}/settings` | 現在の設定 |
 | PUT | `/api/guilds/{id}/settings` | 設定の部分更新（`preset` / `dry_run` / `log_channel_id` / `quarantine_role_id` / `admin_role_ids` / `exempt_role_ids` / `ephemeral_public_commands` / `thresholds` / `weights` / `decay_per_minute` / `ai_*`（AI 設定は管理者のみ）） |

@@ -128,8 +128,13 @@ def bridge_snapshot(bot: commands.Bot) -> dict[str, Any]:
     """Web ダッシュボードへ渡す Bot の状態（`services/` は discord に依存しない）。"""
     latency = bot.latency
     guilds: list[dict[str, Any]] = [guild_validation_snapshot(guild) for guild in bot.guilds]
+    # `is_ready()` は切断直後〜再接続中も True のままのことがあるため、ゲートウェイの
+    # WebSocket が開いているかも合わせて渡す（ws を持たない代替では判定しない = None）。
+    ws = getattr(bot, "ws", None)
+    gateway_connected: bool | None = bool(getattr(ws, "open", False)) if hasattr(bot, "ws") else None
     return {
         "ready": bot.is_ready(),
+        "gateway_connected": gateway_connected,
         "user": str(bot.user) if bot.user else None,
         "guilds": guilds,
         "latency_ms": round(latency * 1000) if math.isfinite(latency) else None,
@@ -402,7 +407,7 @@ class DiscordBot(commands.Bot):
         if not self.bridge_loop.is_running():
             self.bridge_loop.start()
 
-    @tasks.loop(seconds=20)
+    @tasks.loop(seconds=bot_bridge.SNAPSHOT_REFRESH_SECONDS)
     async def bridge_loop(self) -> None:
         """Web ダッシュボード向けの状態スナップショットを定期的に更新する。"""
         bot_bridge.set_snapshot(bridge_snapshot(self))

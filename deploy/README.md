@@ -335,8 +335,11 @@ sudo install -o root -g root -m 644 /opt/discordbot/deploy/healthcheck-cron.exam
   そのため、Cookie 付きの確認は「いま手元で Bot の接続まで見たいとき」向けとし、
   cron の常時監視は 1) と 2)（systemd と `/login`）で回すのがおすすめです
   （`healthcheck-cron.example` は Cookie 無し・既定の env ファイルだけを読む設定で配っています）。
-- `ready` は discord.py のキャッシュ準備完了の印で、**切断直後〜再接続中も `true` のまま**の
-  ことがあります。最終的な判断は `systemctl status` とログ（`/var/log/discordbot/discordbot.log`
+- `ready` は Bot が 20 秒ごとに更新する状態スナップショットの**鮮度**（90 秒を超えて更新が
+  途絶えたら `stale: true`・実効 `ready: false`）と**ゲートウェイ接続**（WebSocket が閉じていれば
+  `gateway_connected: false`・`ready: false`）を反映した実効値です。古い `ready: true` を
+  返し続けないため、`healthcheck.sh` も `stale` を「Bot の状態が古くなっています」と区別して
+  失敗にします。最終的な判断は `systemctl status` とログ（`/var/log/discordbot/discordbot.log`
   と `journalctl -u discordbot`）も見てください。アプリの標準出力・標準エラーはファイルへ
   出しているため、Python のトレースバックは `journalctl` ではなく **ファイル側**にあります。
 - Cookie はループバック（`127.0.0.1` / `::1`）宛てにだけ送ります。ループバック以外へ送るには

@@ -120,7 +120,7 @@ tail -f /var/log/discordbot/discordbot.log
   （手順は [`deploy/README.md`](deploy/README.md)）。
 - **死活監視**の `/api/status` はログイン必須（未ログインは 401）です。Cookie 無しでは
   「Web が応答するか」、`HEALTHCHECK_COOKIE`（Cookie 名は `pickle_dashboard`）を渡すと
-  「Bot が Discord につながっているか（`ready`）」まで見ます。Cookie は 12 時間で切れるので、
+  「Bot が Discord につながっているか（`ready`）」まで見ます。`ready` は 20 秒ごとの状態更新の**鮮度**（90 秒を超えて途絶えたら `stale: true`・`ready: false`）とゲートウェイ接続を反映した実効値です。Cookie は 12 時間で切れるので、
   常時監視は systemd と `/login` で回し、Cookie は手元での診断向けです（0600 の env ファイルに置く）。
 
 ## 開発・CI

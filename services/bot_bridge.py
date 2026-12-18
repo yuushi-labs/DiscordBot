@@ -20,7 +20,18 @@ from typing import Any
 logger = logging.getLogger(__name__)
 
 _STARTED_AT = datetime.now(UTC)
-_snapshot: dict[str, Any] = {"ready": False, "guilds": [], "latency_ms": None, "updated_at": None}
+_snapshot: dict[str, Any] = {
+    "ready": False,
+    "gateway_connected": None,
+    "guilds": [],
+    "latency_ms": None,
+    "updated_at": None,
+}
+
+# Bot の `bridge_loop` は 20 秒ごとにスナップショットを更新する（main.py）。
+# 4 回以上更新が途絶えたらプロセス停止・ハングとみなし、古い ready を信じない。
+SNAPSHOT_REFRESH_SECONDS: int = 20
+SNAPSHOT_TTL_SECONDS: float = 90.0
 
 ActionRunner = Callable[[str, dict[str, Any]], Awaitable[dict[str, Any]]]
 _action_runner: ActionRunner | None = None
@@ -30,16 +41,74 @@ class BotUnavailable(RuntimeError):
     """Bot が動いていないため、Discord 側の処理が必要な操作を実行できない。"""
 
 
-def set_snapshot(snapshot: dict[str, Any]) -> None:
+def set_snapshot(snapshot: dict[str, Any], *, now: datetime | None = None) -> None:
     """Bot が組み立てた最新のスナップショットを差し替える。"""
     global _snapshot
     _snapshot = dict(snapshot)
-    _snapshot["updated_at"] = datetime.now(UTC).isoformat()
+    _snapshot["updated_at"] = (now or datetime.now(UTC)).isoformat()
 
 
 def get_snapshot() -> dict[str, Any]:
     """最新のスナップショット（未接続なら `ready: False`）。"""
     return dict(_snapshot)
+
+
+def _snapshot_updated_at() -> datetime | None:
+    raw = _snapshot.get("updated_at")
+    if not isinstance(raw, str) or not raw:
+        return None
+    try:
+        moment = datetime.fromisoformat(raw)
+    except ValueError:
+        return None
+    if moment.tzinfo is None:
+        moment = moment.replace(tzinfo=UTC)
+    return moment
+
+
+def snapshot_age_seconds(*, now: datetime | None = None) -> float | None:
+    """スナップショットの最終更新からの経過秒数（一度も更新されていなければ `None`）。"""
+    updated_at = _snapshot_updated_at()
+    if updated_at is None:
+        return None
+    moment = now or datetime.now(UTC)
+    if moment.tzinfo is None:
+        moment = moment.replace(tzinfo=UTC)
+    return max(0.0, (moment - updated_at).total_seconds())
+
+
+def snapshot_is_stale(*, now: datetime | None = None, ttl_seconds: float | None = None) -> bool:
+    """スナップショットが古い（更新が TTL を超えて途絶えた・鮮度を確かめられない）か。"""
+    age = snapshot_age_seconds(now=now)
+    ttl = SNAPSHOT_TTL_SECONDS if ttl_seconds is None else ttl_seconds
+    return age is None or age > ttl
+
+
+def snapshot_status(*, now: datetime | None = None, ttl_seconds: float | None = None) -> dict[str, Any]:
+    """死活監視・画面向けの稼働状態（鮮度とゲートウェイ接続を反映した実効 `ready`）。
+
+    生の `ready`（discord.py のキャッシュ準備完了）は切断直後〜再接続中も `True` の
+    ことがあり、プロセスが止まっても最後の値が残る。ここでは次の両方を満たすときだけ
+    実効 `ready` を `True` にする（満たさなければ `stale` / `gateway_connected` で理由が分かる）。
+
+    - スナップショットが `SNAPSHOT_TTL_SECONDS` 以内に更新されている（`stale: False`）
+    - `gateway_connected` が `False` ではない（旧形式・不明の `None` は判定できないので妨げない）
+    """
+    snapshot = get_snapshot()
+    age = snapshot_age_seconds(now=now)
+    ttl = SNAPSHOT_TTL_SECONDS if ttl_seconds is None else ttl_seconds
+    stale = age is None or age > ttl
+    snapshot_ready = bool(snapshot.get("ready"))
+    gateway_connected = snapshot.get("gateway_connected")
+    return {
+        "ready": snapshot_ready and not stale and gateway_connected is not False,
+        "snapshot_ready": snapshot_ready,
+        "stale": stale,
+        "age_seconds": None if age is None else int(age),
+        "updated_at": snapshot.get("updated_at"),
+        "latency_ms": snapshot.get("latency_ms"),
+        "gateway_connected": gateway_connected,
+    }
 
 
 def set_action_runner(runner: ActionRunner | None) -> None:
