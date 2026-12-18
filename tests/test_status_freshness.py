@@ -151,6 +151,38 @@ async def test_disconnect_and_resume_events_update_gateway_state_immediately():
     assert resumed["ready"] is True
 
 
+async def test_delayed_on_ready_after_disconnect_does_not_restore_ready():
+    """READY 準備中の切断後に遅れて届いた on_ready では、接続済みに戻さない。"""
+    from main import DiscordBot
+
+    class _WS:
+        def __init__(self, is_open: bool) -> None:
+            self.open = is_open
+
+    class _Loop:
+        def __init__(self) -> None:
+            self.started = False
+
+        def is_running(self) -> bool:
+            return False
+
+        def start(self) -> None:
+            self.started = True
+
+    bot_bridge.set_snapshot({"ready": True, "guilds": []}, now=datetime.now(UTC))
+    bot_bridge.set_gateway_connected(False)
+    closed = SimpleNamespace(user=None, ws=_WS(False), is_closed=lambda: False, bridge_loop=_Loop())
+    await DiscordBot.on_ready(closed)
+    assert closed.bridge_loop.started is True
+    assert bot_bridge.gateway_connected() is False
+    assert bot_bridge.snapshot_status()["ready"] is False
+
+    opened = SimpleNamespace(user=None, ws=_WS(True), is_closed=lambda: False, bridge_loop=_Loop())
+    await DiscordBot.on_ready(opened)
+    assert bot_bridge.gateway_connected() is True
+    assert bot_bridge.snapshot_status()["ready"] is True
+
+
 def test_backward_wall_clock_step_does_not_hide_a_stale_snapshot(monkeypatch):
     """経過時間は単調時計で判定する（ウォールクロックが巻き戻っても stale を遅らせない）。"""
     # 壁時計が 1 時間巻き戻った後に記録されたように updated_at を未来にする。

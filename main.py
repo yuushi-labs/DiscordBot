@@ -402,7 +402,11 @@ class DiscordBot(commands.Bot):
 
     async def on_ready(self) -> None:
         logger.info("ログインしました: %s (id=%s)", self.user, getattr(self.user, "id", None))
-        bot_bridge.set_gateway_connected(True)
+        # READY 後のキャッシュ準備中に切断した場合、遅れて届いた on_ready で再接続完了と
+        # 誤認しないよう、いま WebSocket が開いているときだけ接続済みにする。
+        ws = getattr(self, "ws", None)
+        if not self.is_closed() and ws is not None and getattr(ws, "open", False):
+            bot_bridge.set_gateway_connected(True)
         if not self.bridge_loop.is_running():
             self.bridge_loop.start()
 
