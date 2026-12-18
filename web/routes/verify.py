@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import logging
 from typing import Any
 from urllib.parse import quote
 
@@ -22,10 +21,9 @@ from web.helpers import (
     require_text_channel,
     text_channels,
 )
+from web.log import logger
 from web.redirects import _redirect
 from web.route_helpers import record_module_change
-
-logger = logging.getLogger(__name__)
 
 
 def create_router(deps: WebDeps) -> APIRouter:

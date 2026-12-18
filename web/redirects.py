@@ -6,14 +6,11 @@
 
 from __future__ import annotations
 
-import logging
 from urllib.parse import urlsplit
 
 from fastapi.responses import RedirectResponse
 
-# 既存のログ出力（logger="web.app"）とテスト（caplog の logger="web.app"）の互換性のため、
-# モジュール名ではなく従来のロガー名を維持する。
-logger = logging.getLogger("web.app")
+from web.log import logger
 
 
 def _internal_redirect_path(target: str) -> str | None:

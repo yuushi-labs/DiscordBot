@@ -6,7 +6,6 @@ Web ダッシュボードの複数のルートモジュール（`web/routes/`）
 
 from __future__ import annotations
 
-import logging
 from typing import Any
 from urllib.parse import quote
 
@@ -42,9 +41,8 @@ from services.settings_validation import (
 )
 from web.auth import Session
 from web.helpers import _to_int
+from web.log import logger
 from web.redirects import _redirect
-
-logger = logging.getLogger(__name__)
 
 
 def settings_snapshot(settings: guild_settings.GuildSettings) -> dict[str, Any]:

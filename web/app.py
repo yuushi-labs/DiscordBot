@@ -13,7 +13,6 @@
 from __future__ import annotations
 
 import asyncio
-import logging
 from contextlib import asynccontextmanager, suppress
 from typing import Any
 
@@ -76,6 +75,7 @@ from web.helpers import (
     text_channels,
     voice_channels,
 )
+from web.log import logger
 from web.redirects import (
     _internal_redirect_path,
     _redirect,
@@ -143,8 +143,6 @@ __all__ = [
     "text_channels",
     "voice_channels",
 ]
-
-logger = logging.getLogger(__name__)
 
 # レート制限を厳しめに掛ける認証系パスの一覧（総当たり・コールバック連打の抑止）。
 AUTH_PATHS = frozenset({"/auth/login", "/auth/callback", "/auth/dev", "/auth/logout"})

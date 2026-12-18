@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import hmac
-import logging
 from contextlib import suppress
 
 from fastapi import APIRouter, HTTPException, Request
@@ -23,9 +22,8 @@ from web.auth import (
 )
 from web.deps import WebDeps
 from web.helpers import _to_int, guild_icon_url
+from web.log import logger
 from web.redirects import _redirect
-
-logger = logging.getLogger(__name__)
 
 
 def create_router(deps: WebDeps) -> APIRouter:

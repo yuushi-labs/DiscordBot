@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import logging
 from typing import Any
 from urllib.parse import quote
 
@@ -30,6 +29,7 @@ from web.helpers import (
     starboard_source_channels,
     text_channels,
 )
+from web.log import logger
 from web.redirects import _redirect
 from web.route_helpers import (
     admin_only_redirect,
@@ -39,8 +39,6 @@ from web.route_helpers import (
     sync_sticky,
     touch_config,
 )
-
-logger = logging.getLogger(__name__)
 
 
 def create_router(deps: WebDeps) -> APIRouter:

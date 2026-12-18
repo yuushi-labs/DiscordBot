@@ -8,7 +8,6 @@ from __future__ import annotations
 
 import hashlib
 import json
-import logging
 import re
 from collections.abc import Callable, Mapping
 from pathlib import Path
@@ -27,8 +26,7 @@ from services.database import Database
 from services.settings_validation import (
     require_id_list as _require_int_list,
 )
-
-logger = logging.getLogger(__name__)
+from web.log import logger
 
 MANAGE_ROLES = 1 << 28
 # リクエスト本体の上限（フォーム/JSON）。巨大な配列で DB を膨らませない。

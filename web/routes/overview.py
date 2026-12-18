@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import logging
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Request
@@ -12,8 +11,7 @@ from services import analytics, bot_bridge
 from web.auth import Session
 from web.deps import WebDeps
 from web.helpers import _to_int, analytics_period, build_invite_url, guild_icon_url
-
-logger = logging.getLogger(__name__)
+from web.log import logger
 
 
 def create_router(deps: WebDeps) -> APIRouter:

@@ -9,7 +9,6 @@
 from __future__ import annotations
 
 import hmac
-import logging
 import time
 from collections import defaultdict
 from typing import Any
@@ -44,9 +43,8 @@ from web.helpers import (
     build_invite_url,
     guild_icon_url,
 )
+from web.log import logger
 from web.redirects import _redirect
-
-logger = logging.getLogger(__name__)
 
 
 class WebDeps:
