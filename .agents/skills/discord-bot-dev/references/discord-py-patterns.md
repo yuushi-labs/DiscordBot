@@ -511,7 +511,7 @@ class Owner(commands.Cog):
 
 `load` / `unload` も同じ形。`/sync` は `await ctx.defer()` → `await self.bot.tree.sync()` → 件数を Embed。`DEV_GUILD_ID` があれば `copy_global_to` ＋ ギルド同期も行う。
 
-## 7. 永続 View と `/setup`（`cogs/setup.py`）
+## 7. 永続 View と `/setup`（`cogs/setup/`）
 
 ```python
 def dashboard_embed(settings: GuildSettings) -> discord.Embed:

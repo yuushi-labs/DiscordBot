@@ -224,7 +224,10 @@ _SEND_ATTRS = {"send", "reply", "send_message", "edit", "respond"}
 
 
 def _cog_files() -> list[pathlib.Path]:
-    return sorted(path for path in COGS_DIR.glob("*.py") if path.name != "__init__.py")
+    """`cogs/` 配下の全ファイル（パッケージ分割したサブモジュールを含む）。"""
+    return sorted(
+        path for path in COGS_DIR.rglob("*.py") if path.name != "__init__.py" and "__pycache__" not in path.parts
+    )
 
 
 def _content_calls_without_allowed_mentions(path: pathlib.Path) -> list[tuple[int, str]]:
