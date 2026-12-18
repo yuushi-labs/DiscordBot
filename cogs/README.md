@@ -37,7 +37,7 @@
 | `cogs/radar.py` | サーバー防衛レーダー（第 1 弾）: 新規参加者のシグナルを根拠付きで集約・スコア化し、確信度バンド（低 / 中 / 高）ごとの動作（記録のみ / 要確認キュー / 追加の認証 / 隔離 / タイムアウト）を設定する | `/radar`（パネル）`/radar panel` `/radar status` `/radar queue` `/radar preset` `/radar shadow` `/radar band`（すべて `manage_guild`） | あり（設定パネル・プリセット Select・要確認キューの承認 / 問題なし / 詳細根拠 Button・バンド編集 Modal） | 依存: `services/defense_radar`・`services/guild_settings`・`services/lockdown`（優先順位）・`services/verify`（優先順位）・`services/logging` は使わず `radar_audit_logs`。**既定は無効（明示 opt-in）＋シャドウ運用**で、シャドウ中は記録・キュー・フィードバックのみ（自動処置なし）。**自動キック / 自動 BAN は無い**。優先順位は `antiraid` ロックダウン ＞ `verify` ＞ 防衛レーダー ＞ 警告エスカレーションで、上の機能が動いている間は証拠の追記だけ。同じユーザー・同じ時間窓は 1 件のインシデントに集約し（一意索引）、隔離 / タイムアウト中は時間を積み増さない。パネル・キューのボタンは `message_id` からインシデントを引く（`custom_id` に動的な値を埋めない）。設定は Web の `/guilds/{id}/radar` と同じ |
 | `cogs/rolepanel.py` | ロールパネル: セレクトでロールを付け外しするパネルと設定管理 | `/rolepanel` `/rolepanel create` `/rolepanel add` `/rolepanel remove` `/rolepanel edit` `/rolepanel delete` `/rolepanel repost` `/rolepanel list` | あり（ロール選択セレクト・表示更新 Button・所持ロール確認 Button） | 依存: `services/rolepanel`。パネルごとの専用ID（Embed 左下）で操作し、`panel_id` はオートコンプリート対応。複数選択は選んだ全ロールを一括処理。階層不足は「Bot のロールを上へ」と具体的に案内。付与の直前に管理者/除外/隔離ロール・危険権限・チャンネル権限の上書き（非公開チャンネル閲覧など）を再検証して配らない。`create` のロール省略時は実行者限定の `RoleSelect`、確定時に全ロールを再検証 |
 | `cogs/verify.py` | 認証パネル（Verify）: 「✅ 認証する」ボタン（または計算問題）で認証済みロールを付与。任意で未認証ロールを剥奪 | `/verify` `/verify guide` `/verify setup` `/verify status` `/verify publish` `/verify enable` `/verify disable` `/verify delete` | あり（✅ 認証する Button・計算問題の Modal） | 依存: `services/verify`・`services/role_conflicts`・`services/guild_settings`・`services/logging`（認証の成功・拒否を記録）。ギルドごとの明示 opt-in（既定 OFF）。`button` 方式は押すだけで通る簡易ゲート（Web 画面と SPEC 9.19 に明記）。保存時・付与時の両方で危険な権限・Bot の階層・チャンネル権限の上書き・予約ロールとの重なりを検証し、判断できないときは付与しない（fail-closed）。Web からは Bot のスナップショットで同じ検証を行い、Bot が起動していないときの有効化は拒否する。同一人物の連打は (ギルド, ユーザー) 単位のロックで直列化し、既に持っている場合は何もしない（冪等）。Web からの送信・削除は `web_publish` / `web_delete`（`bot_bridge` の `verify.publish` / `verify.delete`）。Web の認可後も Bot 側で実行者（`actor_id`）のチャンネル可視性を取り直して確認し、非公開チャンネルは管理者以外に操作させない |
-| `cogs/tempvoice.py` | 自動ボイスチャンネル（Temp Voice）: ハブ VC に入ると個人専用の VC を作り、部屋主用のコントロールパネル（ロック・非表示・人数制限・部屋名・譲渡・キック）を投稿する | `/tempvoice` `/tempvoice guide` `/tempvoice setup` `/tempvoice status` `/tempvoice enable` `/tempvoice disable` `/tempvoice delete` | あり（コントロールパネルの Button 5・UserSelect 2・Modal 2・削除の確認 Button） | 依存: `services/tempvoice`・`services/logging`（作成・削除・譲渡・操作の監査記録）。ギルドごとの明示 opt-in（既定 OFF）。`(ギルド, ユーザー)` 単位のロック＋DB の一意索引で同時入室の二重生成を防ぎ、既存の部屋があれば移動だけ。1 人 1 部屋・ギルド上限・カテゴリ 50 チャンネル上限・ギルド 500 チャンネル上限を判定し、作れないときは DM で案内。空室はチャンネル単位のロックで削除直前に人数を取り直し、Discord の削除が成功（または NotFound）してから行を消す（ハブ VC は消さない）。`on_ready` で起動時の孤児掃除（1 回だけ・設定で OFF 可。設定や部屋一覧を読めなかったギルドは、次の再接続でそのギルドだけ再試行する）。パネルの投稿先は Bot の投稿権限と部屋主が読めるかを確かめ、投稿先が見られないときは部屋主が見られるチャンネルへ移す。部屋主が退出したら残留メンバーのいちばん早い人へ譲る。ロック・非表示は `@everyone` と部屋主の、Bot が管理する項目（「チャンネルを見る」「接続」「発言」）だけを変え（他の権限は保ち、解除でロック前の値に戻す）、危険な権限は渡さない。`/tempvoice status` の部屋一覧は「チャンネルを管理」を持つ人だけに見せる。Web の `/guilds/{id}/tempvoice` と同じ設定を共有 |
+| `cogs/tempvoice/` | 自動ボイスチャンネル（Temp Voice）: ハブ VC に入ると個人専用の VC を作り、部屋主用のコントロールパネル（ロック・非表示・人数制限・部屋名・譲渡・キック）を投稿する | `/tempvoice` `/tempvoice guide` `/tempvoice setup` `/tempvoice status` `/tempvoice enable` `/tempvoice disable` `/tempvoice delete` | あり（コントロールパネルの Button 5・UserSelect 2・Modal 2・削除の確認 Button） | 依存: `services/tempvoice`・`services/logging`（作成・削除・譲渡・操作の監査記録）。ギルドごとの明示 opt-in（既定 OFF）。`(ギルド, ユーザー)` 単位のロック＋DB の一意索引で同時入室の二重生成を防ぎ、既存の部屋があれば移動だけ。1 人 1 部屋・ギルド上限・カテゴリ 50 チャンネル上限・ギルド 500 チャンネル上限を判定し、作れないときは DM で案内。空室はチャンネル単位のロックで削除直前に人数を取り直し、Discord の削除が成功（または NotFound）してから行を消す（ハブ VC は消さない）。`on_ready` で起動時の孤児掃除（1 回だけ・設定で OFF 可。設定や部屋一覧を読めなかったギルドは、次の再接続でそのギルドだけ再試行する）。パネルの投稿先は Bot の投稿権限と部屋主が読めるかを確かめ、投稿先が見られないときは部屋主が見られるチャンネルへ移す。部屋主が退出したら残留メンバーのいちばん早い人へ譲る。ロック・非表示は `@everyone` と部屋主の、Bot が管理する項目（「チャンネルを見る」「接続」「発言」）だけを変え（他の権限は保ち、解除でロック前の値に戻す）、危険な権限は渡さない。`/tempvoice status` の部屋一覧は「チャンネルを管理」を持つ人だけに見せる。Web の `/guilds/{id}/tempvoice` と同じ設定を共有。 構成: `cogs/tempvoice/` パッケージ（`__init__.py`＝エントリポイント兼再輸出・`cog.py`・`constants.py`・`embeds.py`・`views.py`・`base.py`・`commands.py`・`rooms.py`・`panel.py`・`actions.py`・`overwrites.py`・`cleanup.py`） |
 | `cogs/welcome.py` | 入室・退室メッセージ（Embed タイトル・カラー）と自動ロール | `/welcome` `/welcome setup` `/welcome status` | あり（プレビュー・テスト送信・ON/OFF Button） | 依存: `services/welcome`。ライブプレビューとロール階層の警告つき。参加時の付与直前に管理者/除外/隔離ロール・危険権限・チャンネル権限の上書きを再検証して配らない |
 | `cogs/tickets.py` | サポートチケット: パネル設置（選択式のサポートロール・タイトル編集）・専用チャンネル作成・担当者・担当解除・終了＋会話ログ | `/ticket` `/ticket panel` `/ticket edit` `/ticket list` `/ticket add` `/ticket remove` `/ticket unclaim` `/ticket close` `/ticket status` | あり（作成 Button・担当 Button・担当解除 Button・閉じる確認 Button） | 依存: `services/tickets`・`services/guild_settings`（ログ）。終了時に Markdown の Transcript を添付。送信の直前にログチャンネルの非公開を再確認し、公開なら添付しない |
 | `cogs/polls.py` | ボタン式の投票・アンケート（リアルタイム集計・手動/自動締切） | `/poll` | あり（選択肢 5 つ＋自分の投票確認・取り消し・締切 Button） | 依存: `services/polls`・`services/duration`。`duration` 指定で `tasks.loop` が自動締切 |
@@ -667,12 +667,32 @@
 - **古いパネル**: `verify_settings.message_id` と押されたメッセージが違う場合は「設定し直されています」と案内する（古いパネルからロールを配らない）。
 - 計算問題は 10 分間で 3 回まで。押し直すと問題は新しくなりますが、**挑戦回数と期限は引き継ぐ**（押し直しで上限がリセットされない）。上限到達後は期限まで新しい問題を出さず、待ち時間を案内する。出題時の設定の世代（`settings_version`）を保存し、出題後に設定が変わっていたら正解でも付与しない（`stale`）。正解・期限切れ・設定変更で出題を消し、不正解・上限・期限切れ・設定変更・出題なしは監査ログ（`verify_denied`）にも残す。
 
-## cogs/tempvoice.py — 自動ボイスチャンネル（Temp Voice）
+## cogs/tempvoice/ — 自動ボイスチャンネル（Temp Voice）
 
 - **機能概要**: ハブ VC（例: `➕ 部屋を作る`）に入った人へ個人専用の VC を作って移動し、部屋主用の永続コントロールパネルを投稿する。全員が退出したら片付け、部屋主が退出したら残留メンバーへ譲る。
-- **ロード方法**: 常時ロード。`cog_load()` で `TempVoicePanelView`（コントロールパネル）と `TempVoiceDeleteConfirmView`（設定の削除の確認）を `bot.add_view()` に登録する。**Modal（`TempVoiceLimitModal` / `TempVoiceRenameModal`）は登録しない**（認証パネルと同じ理由。`custom_id` ごとに 1 つしか登録できず、提出成功で外れるため）。提出は `on_interaction` で `custom_id`（`tempvoice:modal:limit` / `tempvoice:modal:rename`）を見て処理する。
+- **ロード方法**: 常時ロード。拡張名は従来どおり `cogs.tempvoice`（パッケージの `cogs/tempvoice/__init__.py` が `setup(bot)` を提供し、`cog.py` の `TempVoice` Cog を登録する）。`cog_load()` で `TempVoicePanelView`（コントロールパネル）と `TempVoiceDeleteConfirmView`（設定の削除の確認）を `bot.add_view()` に登録する。**Modal（`TempVoiceLimitModal` / `TempVoiceRenameModal`）は登録しない**（認証パネルと同じ理由。`custom_id` ごとに 1 つしか登録できず、提出成功で外れるため）。提出は `on_interaction` で `custom_id`（`tempvoice:modal:limit` / `tempvoice:modal:rename`）を見て処理する。
 - **依存**: `services/tempvoice`（設定・部屋の記録・上限判定・部屋名）・`services/logging`（`tempvoice_create` / `tempvoice_delete` / `tempvoice_transfer` / `tempvoice_update` / `tempvoice_kick` / `tempvoice_denied`）。
 - **opt-in**: ギルドごとに明示的に ON にしたときだけ部屋を作る（`tempvoice_settings.enabled` の既定は OFF）。`/tempvoice setup`・Web の保存で ON になる。停止（`disable`）しても、すでにある部屋は空になった時点で片付ける。
+
+### モジュール構成（機能境界ごとの分割）
+
+| ファイル | 役割 |
+| --- | --- |
+| `cogs/tempvoice/__init__.py` | 拡張のエントリポイント（`setup(bot)`）と、従来 `cogs.tempvoice` から参照していた名前の再輸出（既存の import・テストとの互換） |
+| `cogs/tempvoice/cog.py` | `TempVoice` Cog 本体（機能ごとの mixin の組み合わせ・永続 View の登録と解除） |
+| `cogs/tempvoice/constants.py` | 定数（`custom_id`・Modal のタイトル・必要権限・ハブ VC の既定名）と `ChannelLookup` |
+| `cogs/tempvoice/embeds.py` | 部屋主用コントロールパネルの Embed と、部屋主・状態の表示ラベル（`panel_embed` / `owner_label` / `room_state_labels`） |
+| `cogs/tempvoice/views.py` | 永続 View（`TempVoicePanelView` / `TempVoiceDeleteConfirmView`）と Modal（人数制限・部屋名）・Modal 提出値の取り出し（`extract_modal_value`） |
+| `cogs/tempvoice/base.py` | Cog が共有する状態・ロックと共通ヘルパー（権限とハブ VC の確認・状態表示 `status_embed`・入室順の記録・メンバーとチャンネルの取得・削除・interaction への応答・監査記録） |
+| `cogs/tempvoice/commands.py` | `/tempvoice` グループのコマンド群（使い方・設定・状態・有効/無効・削除）と設定削除の確認処理（`handle_delete_confirmation`） |
+| `cogs/tempvoice/rooms.py` | 入室・退出イベント（`on_voice_state_update`）と、部屋の作成・移動・空室の削除・部屋主の譲渡 |
+| `cogs/tempvoice/panel.py` | コントロールパネルの投稿・更新・削除（投稿先の解決と代替の投稿先を含む） |
+| `cogs/tempvoice/actions.py` | パネル操作（ボタン・セレクト・Modal 提出 `on_interaction`）の処理と権限検証 |
+| `cogs/tempvoice/overwrites.py` | ロック・非表示のチャンネル権限の上書き（控え・適用・解除・再試行・部屋主変更時の付け替え） |
+| `cogs/tempvoice/cleanup.py` | 起動時の孤児掃除（`on_ready`・`run_startup_cleanup`・`sync_orphans`） |
+
+- 依存は上から下へ一方向（`constants` → `embeds` / `views` → `base.py` → 機能ごとの mixin（`commands.py` / `rooms.py` / `panel.py` / `actions.py` / `overwrites.py` / `cleanup.py`）→ `cog.py` → `__init__.py`）。各 mixin は `base.py` の `TempVoiceBase`（状態と共通ヘルパー）を継承し、Cog 本体 `TempVoice` がそれらを組み合わせる。`views.py` は Cog を `interaction.client.get_cog("TempVoice")` で引くため、Cog の import は循環を避けて `_run()` の中で行う。`base.py` がほかの mixin のメソッドを呼ぶ型チェック用の宣言（`if TYPE_CHECKING:`）は実行時には定義されない。
+- `custom_id`・公開シンボル・コマンド名・Cog 名（`TempVoice`）は分割前と変えていない。既存の `from cogs.tempvoice import ...` は `cogs/tempvoice/__init__.py` の再輸出でそのまま動く。
 
 ### コマンド
 
