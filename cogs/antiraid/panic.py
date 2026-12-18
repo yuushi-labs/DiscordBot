@@ -12,6 +12,7 @@ from cogs.ui import ensure_action, error_embed, info_embed, success_embed
 from services import lockdown, moderation, view_state
 
 from .base import AntiRaidBase
+from .helpers import _payload_id
 
 if TYPE_CHECKING:
     from main import DiscordBot
@@ -24,7 +25,12 @@ async def _restore_channels(guild: discord.Guild, previous: dict[str, Any]) -> t
     restored = 0
     remaining: dict[str, Any] = {}
     for channel_id, value in previous.items():
-        channel = guild.get_channel(int(channel_id))
+        numeric_id = _payload_id(channel_id)
+        if numeric_id is None:
+            # 壊れた・手で書き換えられたキーで解除全体が止まらないよう、復元対象から外す。
+            logger.warning("読み取れないチャンネル ID を復元対象から除外します channel=%r", channel_id)
+            continue
+        channel = guild.get_channel(numeric_id)
         if channel is None:
             # ロックダウン中に削除されたチャンネルは復元対象から外す（残すと解除が終わらない）。
             logger.info("削除済みのチャンネルを復元対象から除外します channel=%s", channel_id)

@@ -154,6 +154,22 @@ async def test_restore_channels_keeps_a_channel_that_failed():
     assert remaining == {"11": True}
 
 
+async def test_restore_channels_skips_a_key_that_is_not_a_channel_id():
+    """壊れた・手で書き換えられたキーは復元対象から外し、他のチャンネルの復元を続ける。"""
+    guild = _guild([_channel(11)])
+    restored, remaining = await antiraid_module._restore_channels(guild, {"not-a-channel": True, "11": True})
+    assert restored == 1
+    assert remaining == {}
+
+
+async def test_release_lockdown_finishes_even_with_an_unreadable_channel_key(bot, db):
+    guild = _guild([_channel(11)])
+    await lockdown.begin(db, GUILD, {"bad": True, "11": True})
+    restored, remaining, finished, _panel = await antiraid_module._release_lockdown(bot, guild)
+    assert (restored, remaining, finished) == (1, {}, True)
+    assert await lockdown.get_active(db, GUILD) is None
+
+
 # --- payload の読み取り ---------------------------------------------------
 
 
