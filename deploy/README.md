@@ -285,7 +285,11 @@ journalctl -u discordbot -n 30 --no-pager
 古い WAL（`-wal` / `-shm`）を残したまま起動すると、復元した DB に古い差分が混ざります。
 上の手順は退避してから起動するので、必要なら `.before-restore*` を消してください。
 
-- **Web のログイン状態と鍵**: DB の控えには `web_sessions` は含まれますが、そのアクセストークンの暗号鍵（`.env` の `SESSION_SECRET` または `data/.session_secret`）は含まれません。SD カード故障などで鍵も失うと新しい鍵が生成され、復元したセッションではトークンを復号できないため、**Web は全員再ログイン**になります（設定・履歴・監査ログは戻ります）。ログイン状態も戻したい場合は、DB の控えと組で鍵を安全に保全し、復元後に同じ鍵を置いてください。鍵と DB を同じ媒体に置くと、その媒体の漏えい時にアクセストークンまで復号され得る点に注意してください（詳細は [`docs/SECURITY_OPERATIONS.md`](../docs/SECURITY_OPERATIONS.md) 4.3）。
+- **Web のログイン状態と鍵**: DB の控えには `web_sessions` は含まれますが、そのアクセストークンの暗号鍵（`.env` の `SESSION_SECRET`、または未設定なら DB と同じディレクトリの `.session_secret`＝既定 `data/.session_secret`・`0600`）は通常 DB に含まれません。SD カード故障などで鍵も失うと新しい鍵が生成され、復元したセッションではトークンを復号できないため、**Web は全員再ログイン**になります（設定・履歴・監査ログは戻ります）。
+  - ログイン状態も戻したい場合は、DB の控えと組で鍵を安全に保全し、**サービスを起動する前に**同じ鍵を置いてください（上の復元手順は `systemctl start` まで行うため、起動後に置いた場合は `sudo systemctl restart discordbot` で読み込み直す）。
+  - 例外として、鍵ファイルを書き込めない環境（読み取り専用など）では `services/sessions.py` の `resolve_secret()` が鍵を DB の `app_meta` に保存して起動を続けます（警告ログあり）。この場合、鍵は DB の控えに含まれ、復元した DB でも同じ鍵が使われます（そのぶん控えが漏えいするとアクセストークンも復号され得るため、控えの管理を厳しくしてください）。鍵がどちらにあるかは、起動ログの警告の有無や DB の `app_meta` テーブルの `session_secret` 行で確認できます。
+  - **インシデント対応で DB の控えを戻すとき**は、失効させたセッションが控えから戻って再び有効になるのを防ぐため、**起動する前に** `web_sessions` を削除するか `SESSION_SECRET` をローテーションしてください（詳細は [`docs/SECURITY_OPERATIONS.md`](../docs/SECURITY_OPERATIONS.md) 4.3）。
+  - 鍵と DB を同じ媒体に置くと、その媒体の漏えい時にアクセストークンまで復号され得る点に注意してください。
 
 Discord のサーバー構成（ロール・チャンネル等）のバックアップ／復元は、DB とは別に
 Bot の `/backup`（`/backup create` `preview` `restore`）で行います。こちらは

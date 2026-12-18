@@ -127,7 +127,7 @@ Raspberry Pi 実機（または実機と同等のステージング）で、**�
 演習手順は [`deploy/README.md`](README.md) 4 章の「復元」をそのまま使う（`set -e` → 控えの存在と `quick_check` →
 `systemctl stop` → 現在の DB・WAL・SHM を `.before-restore*` に退避 → 控えを `.restoring` にコピーして `chmod 600` → `mv` で差し替え → `start` → ログ確認）。
 **復旧所要時間は「停止を実行した時刻」から「`/api/status` が `ready: true` に戻った（または Bot のログインを確認した）時刻」まで**を秒単位で測る。
-DB の控えには Web セッションの暗号鍵（`SESSION_SECRET` / `data/.session_secret`）は含まれないので、ログイン状態を戻す場合は鍵も保全・復元し、戻さない場合は全員再ログインになることを 5-11 で確認する（[`docs/SECURITY_OPERATIONS.md`](../docs/SECURITY_OPERATIONS.md) 4.3）。
+DB の控えには、通常は Web セッションの暗号鍵（`.env` の `SESSION_SECRET` / DB と同じディレクトリの `.session_secret`＝既定 `data/.session_secret`）は含まれない。鍵ファイルを書けない環境では `app_meta` にフォールバックして DB に含まれる。ログイン状態を戻す場合は起動前に鍵も保全・復元し、戻さない場合は全員再ログインになることを 5-11 で確認する。インシデント対応で控えを戻す場合は、起動前に `web_sessions` を削除するか `SESSION_SECRET` をローテーションする（[`docs/SECURITY_OPERATIONS.md`](../docs/SECURITY_OPERATIONS.md) 4.3）。
 
 | # | 確認項目 | 結果 | 時刻・所要時間 | メモ |
 | --- | --- | --- | --- | --- |
@@ -141,7 +141,7 @@ DB の控えには Web セッションの暗号鍵（`SESSION_SECRET` / `data/.s
 | 5-8 | データの抜き取り確認: ギルド設定（例: `/setup` のダッシュボード）、`/history`、詳細監査ログの件数が控えと整合した | 未実施 | | |
 | 5-9 | 復元後に不要になった `.before-restore*` の扱いを決め、残すなら権限（`0600`）を確認した | 未実施 | | |
 | 5-10 | DB が完全に消えている場合の手順（退避をスキップして新規に置く）も確認した（任意） | 未実施 | | |
-| 5-11 | Web のログイン状態を確認した: 鍵（`SESSION_SECRET` または `data/.session_secret`）を保全して同じ鍵を戻した場合は既存セッションが維持され、鍵を戻さない・失った場合は全員が再ログインになる（[`docs/SECURITY_OPERATIONS.md`](../docs/SECURITY_OPERATIONS.md) 4.3） | 未実施 | | |
+| 5-11 | Web のログイン状態を確認した: (a) 通常（鍵が DB の外）— 鍵（`SESSION_SECRET` または DB と同じディレクトリの `.session_secret`）を**起動前に**戻した場合は既存セッションが維持され、戻さない・失った場合は全員が再ログインになる。(b) 鍵ファイルを書けない環境では `app_meta` にフォールバックし、DB の復元で鍵も戻る。(c) インシデント対応で戻す場合は、起動前に `web_sessions` を削除するか `SESSION_SECRET` をローテーションし、失効済みセッションが再び有効にならない（[`docs/SECURITY_OPERATIONS.md`](../docs/SECURITY_OPERATIONS.md) 4.3） | 未実施 | | |
 
 ---
 
