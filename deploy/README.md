@@ -43,7 +43,7 @@ sudo chown -R discordbot:discordbot /opt/discordbot
 
 # 3) 仮想環境と依存（discordbot ユーザーで作る。root で作ると .venv が書き込めず `/update` が失敗する）
 sudo -u discordbot python3 -m venv /opt/discordbot/.venv
-sudo -u discordbot /opt/discordbot/.venv/bin/pip install -r /opt/discordbot/requirements.txt
+sudo -u discordbot /opt/discordbot/.venv/bin/pip install -r /opt/discordbot/requirements.txt -c /opt/discordbot/constraints.txt
 
 # 4) 設定ファイル（DISCORD_TOKEN と、Web を使うなら OAuth2 の 4 項目を入れる）
 sudo -u discordbot cp /opt/discordbot/.env.example /opt/discordbot/.env
@@ -127,8 +127,8 @@ systemd の `append:` はファイルを開いたまま書き続けるため、�
 
 **A. Bot から（推奨・ふだんの運用）** — Discord で Bot オーナーが実行します。
 
-- `/update`（`.!update`）: `git pull --ff-only` → `requirements*.txt` が変わっていれば
-  `pip install` → `.env.example` に増えたキーだけを `.env` へ追記 → 自動で再起動。
+- `/update`（`.!update`）: `git pull --ff-only` → `requirements*.txt` / `constraints.txt` が変わっていれば
+  `pip install -r requirements.txt -c constraints.txt` → `.env.example` に増えたキーだけを `.env` へ追記 → 自動で再起動。
 - `/restart`（`.!restart`）: Web ダッシュボードも閉じてから再起動。
 
 `/update` はリポジトリ配下に書き込むため、ユニットでは `ReadWritePaths=/opt/discordbot` と
@@ -143,7 +143,7 @@ ReadWritePaths=/opt/discordbot/data /opt/discordbot/.venv
 ```bash
 sudo systemctl stop discordbot
 sudo -u discordbot git -C /opt/discordbot pull --ff-only
-sudo -u discordbot /opt/discordbot/.venv/bin/pip install -r /opt/discordbot/requirements.txt
+sudo -u discordbot /opt/discordbot/.venv/bin/pip install -r /opt/discordbot/requirements.txt -c /opt/discordbot/constraints.txt
 sudo systemctl start discordbot
 journalctl -u discordbot -n 50 --no-pager
 ```
@@ -160,8 +160,8 @@ journalctl -u discordbot -n 50 --no-pager
 1. 排他ロック（`flock`、無い環境では `mkdir`）を取り、別の実行中なら何もせず終了します。
 2. `git fetch origin main` で更新を確認し、`HEAD` と同じなら 1 行だけログに出して終了します（再起動しません）。
 3. 更新があれば `deploy/backup.sh` で更新前の DB バックアップを取ります（失敗したら更新を中止）。
-4. `git pull --ff-only origin main` → `requirements.txt` が変わっていれば変更前のバージョンを `pip freeze` で控えてから
-   `.venv` の pip で更新 → `compileall` で構文チェック → `systemd` の `discordbot` を再起動 →
+4. `git pull --ff-only origin main` → `requirements.txt` / `constraints.txt` が変わっていれば変更前のバージョンを `pip freeze` で控えてから
+   `.venv` の pip で更新（`constraints.txt` があれば `-c constraints.txt` でバージョンを固定）→ `compileall` で構文チェック → `systemd` の `discordbot` を再起動 →
    `deploy/healthcheck.sh --unit <UNIT>` と Bot のログ（既定 `/var/log/discordbot/discordbot.log`）に
    再起動後の「ログインしました」が現れることで Discord 接続まで確認します（正常になるまで最大 60 秒待つ）。
    ログファイルが読めない環境では `healthcheck.sh` の確認だけにします（Cookie の期限には依存しません）。
@@ -204,11 +204,14 @@ tail -n 20 /var/log/discordbot/auto-update.log
 sudo systemctl stop discordbot
 sudo -u discordbot git -C /opt/discordbot log --oneline -5          # 戻したいコミット（SHA）を確認
 sudo -u discordbot git -C /opt/discordbot reset --hard <戻したいSHA>
-sudo -u discordbot /opt/discordbot/.venv/bin/pip install -r /opt/discordbot/requirements.txt
+# constraints.txt が無い（制約導入前の）コミットへ戻す場合にも対応する
+sudo -u discordbot bash -c 'cd /opt/discordbot && if [ -f constraints.txt ]; then .venv/bin/pip install -r requirements.txt -c constraints.txt; else .venv/bin/pip install -r requirements.txt; fi'
 sudo systemctl reset-failed discordbot
 sudo systemctl start discordbot
 sudo -u discordbot /opt/discordbot/deploy/healthcheck.sh
 ```
+
+- `constraints.txt` を導入したコミットを、制約をまだ知らない旧版の `/update` や `deploy/auto-update.sh` で初めて取り込むと、依存の宣言ファイルが変わらないため旧処理は `pip install` を実行しません。Raspberry Pi では一度だけ `sudo -u discordbot /opt/discordbot/.venv/bin/pip install -r /opt/discordbot/requirements.txt -c /opt/discordbot/constraints.txt` を手動で実行して固定バージョンを入れてから Bot を起動してください（以降は新しい更新処理が自動で `-c constraints.txt` を付けます）。
 
 ---
 
@@ -388,5 +391,4 @@ Raspberry Pi にメールの仕組み（MTA）が無い場合は、次のどれ�
   Bot と Web は 1 プロセス（`python main.py`）で動くため、コンテナ化しても得るものが少ないためです。
 - Raspberry Pi 内の cron からの自動デプロイ（`deploy/auto-update.sh`、毎日 3 回）は対応しています。
   GitHub Actions からの push 型デプロイは未対応です。手動の `/update` と上の「更新する」の手順もそのまま使えます。
-- 依存の lock ファイル（`pip freeze` や `uv.lock`）は未導入です。再現性を上げたいときは
-  `pip freeze > requirements.lock.txt` を Raspberry Pi 上で作って管理してください。
+- 依存バージョンの固定は [`constraints.txt`](../constraints.txt)（推移的依存まで含めた解決済みバージョン）で行います。`requirements.txt` / `requirements-dev.txt` は直接依存の範囲指定のまま、インストール時は `pip install -r requirements.txt -c constraints.txt` のように `-c` を付けます。`/update` と `deploy/auto-update.sh` も `constraints.txt` があれば自動で `-c` を付け、`constraints.txt` だけが変わった更新でも依存を入れ直します。`constraints.txt` は `uv pip compile --universal --python-version 3.11 requirements.txt requirements-dev.txt --no-emit-package pip -o constraints.txt` で生成し、更新時は requirements*.txt と一緒にコミットします。

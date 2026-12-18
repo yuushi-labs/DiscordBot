@@ -9,8 +9,8 @@
 # 動作:
 #   - 排他ロック（flock、無い環境では mkdir）で多重実行を防ぐ（別の実行中なら何もせず終了コード 0）。
 #   - `git fetch <REMOTE> <BRANCH>` で更新を確認し、HEAD と同じなら 1 行だけ出して終了（再起動しない）。
-#   - 更新があれば deploy/backup.sh があれば実行 → `git pull --ff-only` → requirements.txt が
-#     変わっていれば変更前のバージョンを控えてから venv の pip で更新 → compileall で構文チェック →
+#   - 更新があれば deploy/backup.sh があれば実行 → `git pull --ff-only` → requirements.txt / constraints.txt が
+#     変わっていれば変更前のバージョンを控えてから venv の pip で更新（constraints.txt があれば `-c` で固定）→ compileall で構文チェック →
 #     systemd を再起動 → deploy/healthcheck.sh（--unit 付き）と Bot ログの「ログインしました」で
 #     Discord 接続まで確認する。
 #   - どの段階でも失敗したら元のコミットへ `git reset --hard` で戻し（依存は変更前のスナップショットで
@@ -273,7 +273,11 @@ rollback_and_exit() {
             restore_file="${REPO_DIR}/requirements.txt"
         fi
         if [ -n "${restore_file}" ]; then
-            if ! run_with_timeout "${PIP_TIMEOUT}" "${PYTHON}" -m pip install --disable-pip-version-check -r "${restore_file}" >/dev/null 2>&1; then
+            local restore_args=(-r "${restore_file}")
+            if [ "${restore_file}" = "${REPO_DIR}/requirements.txt" ] && [ -f "${REPO_DIR}/constraints.txt" ]; then
+                restore_args+=(-c "${REPO_DIR}/constraints.txt")
+            fi
+            if ! run_with_timeout "${PIP_TIMEOUT}" "${PYTHON}" -m pip install --disable-pip-version-check "${restore_args[@]}" >/dev/null 2>&1; then
                 if [ "${RESTARTED}" -eq 0 ]; then
                     fail "ロールバック後の依存パッケージを元に戻せませんでした（再起動前なので Bot は動いています。控え: ${PIP_SNAPSHOT_FILE}）: ${reason}"
                 fi
@@ -414,7 +418,7 @@ main() {
 
     local changed
     changed=$(run_git diff --name-only "${PREV_SHA}" "${NEW_SHA}" 2>/dev/null) || changed=""
-    if printf '%s\n' "${changed}" | grep -qx "requirements.txt"; then
+    if printf '%s\n' "${changed}" | grep -qx -e "requirements.txt" -e "constraints.txt"; then
         REQUIREMENTS_CHANGED=1
     fi
 
@@ -434,8 +438,12 @@ main() {
                 rm -f "${PIP_SNAPSHOT_FILE}" 2>/dev/null || true
                 log "注意: 変更前の依存バージョンを控えられませんでした（ロールバック時は requirements.txt で戻します）"
             fi
+            local pip_args=(-r "${REPO_DIR}/requirements.txt")
+            if [ -f "${REPO_DIR}/constraints.txt" ]; then
+                pip_args+=(-c "${REPO_DIR}/constraints.txt")
+            fi
             local pip_out
-            if ! pip_out=$(run_with_timeout "${PIP_TIMEOUT}" "${PYTHON}" -m pip install --disable-pip-version-check -r "${REPO_DIR}/requirements.txt" 2>&1); then
+            if ! pip_out=$(run_with_timeout "${PIP_TIMEOUT}" "${PYTHON}" -m pip install --disable-pip-version-check "${pip_args[@]}" 2>&1); then
                 rollback_and_exit "依存パッケージの更新（pip install）に失敗しました: ${pip_out}"
             fi
             log "依存パッケージを更新しました"

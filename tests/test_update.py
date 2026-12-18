@@ -116,6 +116,23 @@ async def test_git_pull_reports_update_and_requirements(monkeypatch, tmp_path: P
     assert result.changed_files == ["cogs/owner.py", "requirements.txt"]
 
 
+async def test_git_pull_reports_update_when_only_constraints_changed(monkeypatch, tmp_path: Path):
+    hashes = iter(["13b01c3aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "9f8e7d6bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"])
+
+    def fake(args):
+        if args[1:3] == ["rev-parse", "HEAD"]:
+            return FakeProcess(stdout=next(hashes).encode() + b"\n")
+        if args[1:2] == ["diff"]:
+            return FakeProcess(stdout=b"constraints.txt\n")
+        return FakeProcess(stdout=b"Updating 13b01c3..9f8e7d6\nFast-forward\n")
+
+    _patch_exec(monkeypatch, fake)
+    result = await update_service.git_pull(tmp_path)
+    assert result.updated is True
+    assert result.requirements_changed is True
+    assert result.changed_files == ["constraints.txt"]
+
+
 async def test_git_pull_failure_keeps_detail_and_hint(monkeypatch, tmp_path: Path):
     process = FakeProcess(stdout=b"", stderr=b"error: Your local changes would be overwritten", returncode=1)
     _patch_exec(monkeypatch, process)
@@ -164,6 +181,18 @@ async def test_install_requirements_runs_pip_for_existing_files(monkeypatch, tmp
     assert "pip" in recorded[0]
     assert "-r" in recorded[0]
     assert "requirements.txt" in recorded[0]
+
+
+async def test_install_requirements_passes_constraints_when_present(monkeypatch, tmp_path: Path):
+    (tmp_path / "requirements.txt").write_text("discord.py\n", encoding="utf-8")
+    (tmp_path / "constraints.txt").write_text("discord.py==2.7.1\n", encoding="utf-8")
+    recorded: list[list[str]] = []
+    _patch_exec(monkeypatch, FakeProcess(stdout=b"Successfully installed"), recorded)
+    result = await update_service.install_requirements(tmp_path)
+    assert result.ok is True
+    args = recorded[0]
+    assert args[args.index("-r") : args.index("-r") + 2] == ["-r", "requirements.txt"]
+    assert args[args.index("-c") : args.index("-c") + 2] == ["-c", "constraints.txt"]
 
 
 async def test_install_requirements_failure_is_reported(monkeypatch, tmp_path: Path):
