@@ -5278,6 +5278,12 @@ def create_app(
             }
             snapshot = bot_bridge.find_guild(guild_id)
             settings_row = await guild_settings.get_settings(database, guild_id)
+            if snapshot is None and form.get("enabled") == "1":
+                # Bot が動いていないと、処置を実行できる構成か確かめられない。有効化は fail-closed。
+                raise ValueError(
+                    "Bot が起動していないため、処置を実行できるか確認できません。"
+                    "Bot を起動してからレーダーを有効にしてください（記録だけなら有効のままにできます）。"
+                )
             if snapshot is not None:
                 # 有効なバンドの処置を Bot が実行できる構成か、保存の前に確かめる（fail-closed）。
                 roles = snapshot.get("roles") or []

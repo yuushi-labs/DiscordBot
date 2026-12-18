@@ -16,8 +16,10 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import unquote
 
+import pytest
 from fastapi.testclient import TestClient
 
+from services import bot_bridge, guild_settings
 from services import dashboard as dashboard_service
 from services import defense_radar as radar
 from services.database import Database
@@ -34,6 +36,44 @@ from .test_web import (  # noqa: F401
 )
 
 GUILD = GOOD_GUILD
+# Bot のスナップショット（有効化の保存は「処置を実行できるか」を確かめるため、Bot の権限と
+# 隔離ロールの階層が要る）。
+SNAPSHOT = {
+    "ready": True,
+    "guilds": [
+        {
+            "id": GUILD,
+            "name": "管理サーバー",
+            "bot_top_role_position": 50,
+            "bot_permissions": 8,
+            "channels": [{"id": 555, "name": "radar-log", "type": "text", "private": False}],
+            "roles": [
+                {"id": 44, "name": "隔離", "position": 1, "managed": False, "is_default": False},
+                {"id": 12, "name": "除外", "position": 1, "managed": False, "is_default": False},
+            ],
+        },
+        {
+            "id": MANAGE_GUILD_ONLY,
+            "name": "管理権限",
+            "bot_top_role_position": 50,
+            "bot_permissions": 8,
+            "channels": [],
+            "roles": [
+                {"id": 44, "name": "隔離", "position": 1, "managed": False, "is_default": False},
+            ],
+        },
+    ],
+    "latency_ms": 5,
+}
+
+
+@pytest.fixture
+def snapshot():
+    bot_bridge.set_snapshot(SNAPSHOT)
+    try:
+        yield
+    finally:
+        bot_bridge.set_snapshot({"ready": False, "guilds": [], "latency_ms": None})
 
 
 def _run(coro):
@@ -56,6 +96,15 @@ async def _settings(path: Path, *, guild_id: int = GUILD) -> radar.RadarSettings
     await database.connect()
     try:
         return await radar.get_settings(database, guild_id)
+    finally:
+        await database.close()
+
+
+async def _seed_quarantine_role(path: Path, *, guild_id: int = GUILD) -> None:
+    database = Database(path)
+    await database.connect()
+    try:
+        await guild_settings.update_settings(database, guild_id, quarantine_role_id=44)
     finally:
         await database.close()
 
@@ -212,7 +261,8 @@ def _payload(**overrides) -> dict[str, Any]:
     return values
 
 
-def test_save_updates_settings_and_records_audit(seeded):  # noqa: F811
+def test_save_updates_settings_and_records_audit(seeded, snapshot):  # noqa: F811
+    _run(_seed_quarantine_role(seeded))
     with TestClient(_app(seeded)) as client:
         me = login(client)
         response = client.post(
@@ -235,8 +285,8 @@ def test_save_updates_settings_and_records_audit(seeded):  # noqa: F811
     assert any("防衛レーダーの設定を変更" in summary for summary in _run(_radar_audit(seeded)))
 
 
-def test_save_unchecks_turn_settings_off(seeded):  # noqa: F811
-    _run(_settings(seeded))  # 既定（revision 0）の確認
+def test_save_unchecks_turn_settings_off(seeded, snapshot):  # noqa: F811
+    _run(_seed_quarantine_role(seeded))
     with TestClient(_app(seeded)) as client:
         me = login(client)
         client.post(
@@ -329,7 +379,8 @@ def test_save_rejects_invalid_action_and_grace(seeded):  # noqa: F811
     assert _run(_settings(seeded)).stored is False
 
 
-def test_save_rejects_a_stale_revision(seeded):  # noqa: F811
+def test_save_rejects_a_stale_revision(seeded, snapshot):  # noqa: F811
+    _run(_seed_quarantine_role(seeded))
     with TestClient(_app(seeded)) as client:
         me = login(client)
         client.post(
@@ -366,7 +417,8 @@ def test_save_requires_manage_guild(seeded):  # noqa: F811
     assert _run(_settings(seeded, guild_id=NO_PERMISSION_GUILD)).stored is False
 
 
-def test_manage_guild_only_can_save(seeded):  # noqa: F811
+def test_manage_guild_only_can_save(seeded, snapshot):  # noqa: F811
+    _run(_seed_quarantine_role(seeded, guild_id=MANAGE_GUILD_ONLY))
     with TestClient(_app(seeded)) as client:
         me = login(client)
         response = client.post(
@@ -422,7 +474,8 @@ def test_api_reads_the_settings(seeded):  # noqa: F811
     assert data["queue"] == [] and data["audit"] == []
 
 
-def test_api_updates_the_settings(seeded):  # noqa: F811
+def test_api_updates_the_settings(seeded, snapshot):  # noqa: F811
+    _run(_seed_quarantine_role(seeded))
     with TestClient(_app(seeded)) as client:
         me = login(client)
         payload = {
@@ -445,7 +498,8 @@ def test_api_updates_the_settings(seeded):  # noqa: F811
     assert "radar.update" in _run(_audit_actions(seeded))
 
 
-def test_api_rejects_invalid_values_and_stale_revision(seeded):  # noqa: F811
+def test_api_rejects_invalid_values_and_stale_revision(seeded, snapshot):  # noqa: F811
+    _run(_seed_quarantine_role(seeded))
     with TestClient(_app(seeded)) as client:
         me = login(client)
         bad = client.put(
@@ -549,7 +603,8 @@ def test_simulate_requires_manage_guild(seeded):  # noqa: F811
         assert allowed.status_code == 200
 
 
-def test_api_treats_false_strings_as_false(seeded):  # noqa: F811
+def test_api_treats_false_strings_as_false(seeded, snapshot):  # noqa: F811
+    _run(_seed_quarantine_role(seeded))
     with TestClient(_app(seeded)) as client:
         me = login(client)
         client.put(f"/api/guilds/{GUILD}/radar", json={"csrf": me["csrf"], "enabled": True})
@@ -582,3 +637,26 @@ def test_api_accepts_category_caps(seeded):  # noqa: F811
             json={"csrf": me["csrf"], "category_caps": {"unknown": 3}},
         )
         assert bad.status_code == 400
+
+
+def test_enable_is_refused_when_the_bot_is_offline(seeded):  # noqa: F811
+    """Bot が動いていないと処置を実行できるか確かめられないので、有効化の保存はしない（fail-closed）。"""
+    with TestClient(_app(seeded)) as client:
+        me = login(client)
+        response = client.post(
+            f"/guilds/{GUILD}/radar",
+            data={"csrf": me["csrf"], **_payload(enabled="1")},
+            follow_redirects=False,
+        )
+        assert "Bot が起動していない" in _error(response)
+    assert _run(_settings(seeded)).stored is False
+    # 有効にしない保存（記録だけ）はできる。
+    with TestClient(_app(seeded)) as client:
+        me = login(client)
+        response = client.post(
+            f"/guilds/{GUILD}/radar",
+            data={"csrf": me["csrf"], **_payload(grace_seconds="300")},
+            follow_redirects=False,
+        )
+        assert "saved=1" in response.headers["location"], response.headers
+    assert _run(_settings(seeded)).enabled is False

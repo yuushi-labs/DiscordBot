@@ -886,3 +886,31 @@ async def test_update_settings_rejects_an_unusable_action_configuration(db: Data
         quarantine_role_position=10,
     )
     assert saved.enabled is True
+
+
+async def test_plan_uses_the_aggregated_score_after_new_evidence(db: Database):
+    """証拠を追記したときは、合計スコア（全証拠）のバンドで動作を選び直す。"""
+    await radar.update_settings(
+        db,
+        1,
+        enabled=True,
+        shadow_mode=False,
+        grace_seconds=0,
+        preset=radar.PRESET_STRICT,
+        bands={"high": {"require_mod_approval": False, "action": radar.ACTION_QUARANTINE}},
+    )
+    now = datetime.now(UTC)
+    high_facts = radar.SignalFacts(
+        account_age_hours=1, has_avatar=False, joins_10m=9, verify_failures=5, prior_actions_30d=1
+    )
+    first = await radar.evaluate_join(db, 1, 100, facts=high_facts, joined_at=now, now=now)
+    assert first.incident is not None and first.incident.band == radar.BAND_HIGH
+    assert first.plan.execute is True
+    # 2 回目は「弱い」事実でも、既存の証拠が残っているので合計は高いまま。
+    second = await radar.evaluate_join(
+        db, 1, 100, facts=radar.SignalFacts(account_age_hours=500), joined_at=now, now=now
+    )
+    assert second.incident is not None
+    assert second.incident.band == radar.BAND_HIGH
+    assert second.plan.execute is True, "弱い事実だけで動作を決め直さない"
+    assert second.incident.action == radar.ACTION_QUARANTINE

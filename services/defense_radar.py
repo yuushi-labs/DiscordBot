@@ -1863,7 +1863,9 @@ async def add_evidence(db: Database, incident_id: int, items: Iterable[ScoreItem
                 ),
             )
         if str(row["status"]) != STATUS_OPEN:
-            # 判断済みのインシデントは、監査のために証拠だけ残して内容を変えない。
+            # 判断済みのインシデントは、監査のために証拠の行だけ残して内容（スコア・バンド・
+            # シグナル・状態）を変えない。戻り値は**追記前の記録**（新しい証拠は `radar_evidence`
+            # に残り、表示はそちらから引ける）。
             return _row_incident(row)
         cursor = await conn.execute("SELECT * FROM radar_evidence WHERE incident_id = ?", (int(incident_id),))
         evidence_rows = await cursor.fetchall()
@@ -2069,6 +2071,16 @@ async def evaluate_join(
         if updated is not None:
             incident = updated
         if incident.status == STATUS_OPEN:
+            # `add_evidence()` は保存済みの全証拠（減衰・カテゴリ上限つき）でスコアを計算し直すため、
+            # 動作もその時点のバンドから選び直す（新しい参加の事実だけで選ばない）。
+            plan = action_plan(
+                settings,
+                band_for_score(settings, incident.score),
+                priority=priority,
+                already_isolated=already_isolated,
+                already_timed_out=already_timed_out,
+                within_grace=within_grace,
+            )
             incident = await _sync_open_incident(db, incident, plan, settings)
         elif not plan.evidence_only:
             plan = settled_plan
