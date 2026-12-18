@@ -165,7 +165,14 @@ Cloudflare Tunnel など HTTPS 終端が前段にある構成で「承認後に 
 
 ```
 web/
-├── app.py            # FastAPI アプリ（create_app / ルート / 認証・認可 / CSRF / asset_version）
+├── app.py            # FastAPI アプリ生成（create_app / lifespan / ミドルウェア / 共通エラーハンドラ / ルーター登録）
+├── deps.py           # 実行時依存 WebDeps（セッション・認可 / CSRF / レート制限 / テンプレート描画・asset_version）
+├── helpers.py        # 共通ヘルパー（定数 / 表示整形 / チャンネル検証 / 設定ペイロード変換 / asset_version）
+├── route_helpers.py  # ルート間で共有する補助関数（設定比較 / 認可判定 / 監査記録の組み立て）
+├── redirects.py      # 同一サイト内リダイレクト先の検証（_safe_redirect_url / _redirect）
+├── log.py            # 共通ロガー（分割前と同じロガー名 web.app で出力し、既存のログ監視・テストと互換）
+├── routes/           # 機能別 APIRouter（auth / overview / settings / rolepanel / tickets / logs / logging /
+│                     # engagement / verify / tempvoice / tags / giveaway / announce / warn / radar）
 ├── auth.py           # Discord OAuth2 クライアント・session_id の署名 / ギルド権限フィルタ
 ├── config.py         # WebSettings（環境変数・Settings からの変換）
 ├── templates/        # base / login / overview / settings / welcome / rolepanel / tickets / analytics / logs
