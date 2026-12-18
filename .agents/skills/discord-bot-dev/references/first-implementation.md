@@ -37,8 +37,8 @@ Raspberry Pi 4B 上で常時稼働でき、次の 5 つが動く状態にする�
 | `cogs/owner.py` | オーナー専用コマンド | 第 7 章 |
 | `cogs/setup/` | `/setup` ウィザードとダッシュボード（永続 View） | 9.5 |
 | `cogs/help.py`（推奨） | `/help`（ハイブリッド）。既定 `help` はハイブリッドでないため `help_command=None` にし、一覧を Embed で返す | 第 4・5 章 |
-| `cogs/admin.py` | モデレーションコマンド、確認 Button、履歴、監査ログ、バックアップ | 9.2 |
-| `cogs/antiraid.py` | アンチスパムのイベント処理、検知ログ＋解除 Button、`/panic`、JoinGate、Anti-Nuke | 9.3 |
+| `cogs/admin/` | モデレーションコマンド、確認 Button、履歴、監査ログ、バックアップ | 9.2 |
+| `cogs/antiraid/` | アンチスパムのイベント処理、検知ログ＋解除 Button、`/panic`、JoinGate、Anti-Nuke | 9.3 |
 | `tests/` | `services/` 単体テスト、`tests/test_structure.py`（規約ガード） | 第 11 章 #9 |
 | `cogs/README.md` / `services/README.md` | 一覧表・詳細・`custom_id`・テーブル対応を実装に合わせて更新 | 第 8 章 |
 
@@ -80,7 +80,7 @@ Raspberry Pi 4B 上で常時稼働でき、次の 5 つが動く状態にする�
 ### フェーズ D: 荒らし対策
 
 1. `services/heat.py`、`services/antispam.py`（純粋関数＋テスト）
-2. `services/detections.py`、`cogs/antiraid.py` の `on_message` 検知、ドライラン分岐、検知ログ＋「誤検知として解除」Button
+2. `services/detections.py`、`cogs/antiraid/` の `on_message` 検知、ドライラン分岐、検知ログ＋「誤検知として解除」Button
 3. `services/raid.py`（JoinGate）と `on_member_join`、`/panic on|off`
 4. `services/antinuke.py` と `on_audit_log_entry_create`（`intents.moderation` は `Intents.default()` に含まれる。`view_audit_log` 権限が必要）
 5. プリセット（ゆるめ / 標準 / 厳格）の適用

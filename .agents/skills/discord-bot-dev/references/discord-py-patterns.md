@@ -596,7 +596,7 @@ class Setup(commands.Cog):
 - `discord.ui.ChannelSelect` / `RoleSelect` も `custom_id` を付ければ永続化できる。`channel_types=[discord.ChannelType.text]`、`min_values` / `max_values` を明示する。
 - メッセージを 1 枚だけ編集して進める（`interaction.response.edit_message`）。ステップごとに新しいメッセージを増やさない。
 
-## 8. 破壊的操作の確認（`cogs/admin.py`）
+## 8. 破壊的操作の確認（`cogs/admin/`）
 
 ```python
 class BanConfirmView(discord.ui.View):
@@ -643,7 +643,7 @@ class BanConfirmView(discord.ui.View):
 
 コマンド側は、実行前に `member.top_role >= ctx.guild.me.top_role` を確認し、`view_state.save(...)` に `{"user_id": ..., "reason": ...}` を保存してから確認 Embed を送る。
 
-## 9. 検知ログと誤検知解除（`cogs/antiraid.py`）
+## 9. 検知ログと誤検知解除（`cogs/antiraid/`）
 
 以下は抜粋（`channel` の取得・ログ用 Embed の組み立ては省略）。
 
