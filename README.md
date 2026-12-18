@@ -148,7 +148,7 @@ pip-audit                            # 入れた環境の依存を監査
   現在は `services/` と `web/`（どちらも除外なしで型エラー 0 件）です。段階導入の最後として、
   次は `cogs/` へ広げます。新しいファイルは自動で検査対象になります。
 - **カバレッジ**は `--cov` で計測し、CI では `pyproject.toml` の `[tool.coverage.report] fail_under`
-  （現在は **80%**・小数点以下も判定）を下回ったときに失敗します（実測は約 82.4%）。
+  （現在は **80%**・小数点以下も判定）を下回ったときに失敗します（実測は約 82.8%）。
   どこが未テストかは `term-missing` の列と `coverage.xml`（artifact）で見られます。
 - SQLite の WAL・非同期テストの設定は `pyproject.toml`（`[tool.pytest.ini_options]`）にあります。
 
