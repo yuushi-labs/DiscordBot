@@ -12,7 +12,6 @@ import hashlib
 import hmac
 import json
 import logging
-import math
 import re
 import time
 from collections import defaultdict
@@ -42,6 +41,7 @@ from services import (
     role_conflicts,
     role_validation,
     sessions,
+    settings_validation,
     tuning,
     welcome,
 )
@@ -62,6 +62,18 @@ from services import verify as verify_service
 from services import warn_escalation as warn_service
 from services.database import Database
 from services.moderation import ACTION_LABELS as PUNISHMENT_LABELS
+from services.settings_validation import (
+    normalize_preset_thresholds,
+)
+from services.settings_validation import (
+    require_float as _require_float,
+)
+from services.settings_validation import (
+    require_id as _require_int,
+)
+from services.settings_validation import (
+    require_id_list as _require_int_list,
+)
 from web.auth import (
     COOKIE_NAME,
     SESSION_TTL_SECONDS,
@@ -625,62 +637,9 @@ def analytics_period(value: Any, *, default: int = 30, maximum: int = 90) -> int
     return max(1, min(number, maximum))
 
 
-def _require_int(value: Any, *, field_name: str) -> int | None:
-    """ID 系の入力を厳密に検証する（空は None、非数値・範囲外は `ValueError`）。"""
-    if value is None or (isinstance(value, str) and not value.strip()):
-        return None
-    if isinstance(value, (list, dict, tuple, bool)):
-        raise ValueError(f"{field_name} は数値の ID で指定してください。")
-    text = str(value).strip()
-    # `isdigit()` は `²`・`①` のような「数字に見えるが `int()` で読めない文字」も True に
-    # なり、Python の内部メッセージ（`invalid literal for int() ...`）が画面に出ていた。
-    # 十進数字（`isdecimal()`）だけを通し、変換も念のため守る。
-    if not text.isdecimal():
-        raise ValueError(f"{field_name} は数値の ID で指定してください。")
-    try:
-        number = int(text)
-    except ValueError as exc:  # 十進数字なのに読めない文字（想定外）も同じ案内にする
-        raise ValueError(f"{field_name} は数値の ID で指定してください。") from exc
-    if not 1 <= number <= tuning.MAX_SNOWFLAKE:
-        raise ValueError(f"{field_name} の ID が範囲外です。")
-    return number
-
-
-def _require_int_list(value: Any, *, field_name: str) -> list[int]:
-    """ID の並びを厳密に検証する（文字列のカンマ区切りはフォーム専用）。"""
-    if value is None:
-        return []
-    if isinstance(value, str):
-        if not value.strip():
-            return []
-        items: list[Any] = [part for part in value.replace("、", ",").split(",") if part.strip()]
-    elif isinstance(value, (list, tuple)):
-        items = list(value)
-    else:
-        raise ValueError(f"{field_name} は ID の配列で指定してください。")
-    result: list[int] = []
-    for item in items:
-        number = _require_int(item, field_name=field_name)
-        if number is not None and number not in result:
-            result.append(number)
-    if len(result) > 50:
-        raise ValueError(f"{field_name} は 50 個までです。")
-    return result
-
-
-def _require_float(value: Any, *, field_name: str) -> float:
-    """数値入力を検証する（空・非数値・無限は `ValueError`）。"""
-    if value is None or (isinstance(value, str) and not value.strip()):
-        raise ValueError(f"{field_name} は数値を指定してください。")
-    if isinstance(value, (list, dict, tuple, bool)):
-        raise ValueError(f"{field_name} は数値を指定してください。")
-    try:
-        number = float(value)
-    except (TypeError, ValueError, OverflowError) as exc:
-        raise ValueError(f"{field_name} は数値を指定してください。") from exc
-    if not math.isfinite(number):
-        raise ValueError(f"{field_name} は有限の数値を指定してください。")
-    return number
+# `_require_int` / `_require_int_list` / `_require_float` / `normalize_preset_thresholds` は
+# `services/settings_validation.py` に集約した純粋関数を使う（Cog・保存層と同じ基準。
+# 既存の名前はこのモジュールの import で互換のまま残す）。
 
 
 def _form_id_list(form: Any, name: str, *, field_name: str) -> list[int]:
@@ -697,141 +656,6 @@ def _form_id_list(form: Any, name: str, *, field_name: str) -> list[int]:
     return _require_int_list(values, field_name=field_name)
 
 
-def _clean_overrides(payload: dict[str, Any]) -> dict[str, Any]:
-    overrides: dict[str, Any] = {}
-    decay = payload.get("decay_per_minute")
-    if decay not in (None, ""):
-        if isinstance(decay, (list, dict, bool)):
-            raise ValueError("減衰量は数値で指定してください。")
-        try:
-            overrides["decay_per_minute"] = float(decay)
-        except (TypeError, ValueError) as exc:
-            raise ValueError("減衰量は数値で指定してください。") from exc
-    weights = payload.get("weights") or {}
-    if not isinstance(weights, dict):
-        raise ValueError("配点はオブジェクトで指定してください。")
-    cleaned_weights: dict[str, float] = {}
-    for key in tuning.HEAT_WEIGHTS:
-        value = weights.get(key)
-        if value in (None, ""):
-            continue
-        try:
-            cleaned_weights[key] = float(value)
-        except (TypeError, ValueError) as exc:
-            raise ValueError(f"配点 `{key}` は数値で指定してください。") from exc
-    if cleaned_weights:
-        overrides["weights"] = cleaned_weights
-    thresholds = payload.get("thresholds") or {}
-    if not isinstance(thresholds, dict):
-        raise ValueError("しきい値はオブジェクトで指定してください。")
-    cleaned_thresholds: dict[str, float | None] = {}
-    for key in STAGE_LABELS:
-        value = thresholds.get(key)
-        if value is None and key in thresholds:
-            # 明示的な `None` は「この段階のしきい値の上書きを外す」（プリセットの値に戻す）。
-            # `guild_settings.merge_overrides()` の `None`（解除）と同じ意味にそろえる。
-            cleaned_thresholds[key] = None
-            continue
-        if value in (None, ""):
-            continue
-        try:
-            cleaned_thresholds[key] = float(value)
-        except (TypeError, ValueError) as exc:
-            raise ValueError(f"しきい値 `{key}` は数値で指定してください。") from exc
-    if cleaned_thresholds:
-        overrides["thresholds"] = cleaned_thresholds
-    return overrides
-
-
-def _as_rendered(number: float) -> str:
-    """画面（`web/templates/settings.html`）が `'%g' | format(...)` で出すのと同じ文字列にする。
-
-    しきい値の入力欄は `%g`（有効数字 6 桁）で丸めた値を出すため、保存済みの上書きが
-    小数以下を持つと画面の値も丸められる（例: `40.123456789` → `40.1235`）。
-    画面をそのまま送り返しただけの値を「未編集」と判定するには、保存値ではなく
-    画面に出ていた値で比べる必要がある。
-    """
-    return f"{number:g}"
-
-
-def normalize_preset_thresholds(current: guild_settings.GuildSettings, payload: dict[str, Any]) -> list[str]:
-    """厳しさ設定を変える送信で、未編集のしきい値をサーバー側でも新しい設定にそろえる。
-
-    設定画面の JS（`web/static/app.js`）は厳しさ設定を変えたとき、利用者が手を入れて
-    いないしきい値を新しいプリセットの値に書き換える。しかし JS が配信されない・無効・
-    実行前の送信や、画面を通さないリクエストでは、画面に出ていた旧プリセットの値が
-    そのまま `threshold_*` として届く。それを上書きとして保存すると、**全段階が旧設定の
-    値で固定されて選んだ厳しさ設定が効かなくなる**。
-
-    そこでプリセットが変わる送信では、しきい値が次のどちらかに一致する段階を「未編集」と
-    みなし、`None`（上書きの解除）に置き換えて新しいプリセットの値を効かせる。比較は
-    画面と同じ `%g` で丸めた値で行う（画面に出ていた値をそのまま送り返しただけの値を
-    未編集と判定するため。`_as_rendered()`）。
-
-    - 旧プリセットで実際に使われていた値（`thresholds_for(current.preset, current.overrides)`
-      ＝画面に出ていた値。既存の上書きを含む）
-    - 新しいプリセットの既定値（JS が書き換えたはずの値）
-
-    どちらの場合も「利用者がその段階を編集していない」と読める値なので、上書きを外して
-    新しいプリセットの値を適用する（＝その段階の判定値は新しいプリセットの値に変わる。
-    画面の「手を入れていないしきい値はその設定の値に切り替わります」と同じ振る舞い）。
-    別の値に入力し直した段階だけは上書きとして残す（段階順の検証は呼び出し側の保存で行う）。
-
-    `payload["thresholds"]` は**その場で書き換える**（該当段階を `None` にする。呼び出し側は
-    そのまま `apply_guild_settings()` に渡し、`_clean_overrides()` → `merge_overrides()` が
-    上書きの解除として扱う）。戻り値は未編集として外した段階の一覧（画面の保存・API の
-    保存の両方から呼ぶ）。
-    """
-    preset = payload.get("preset")
-    thresholds = payload.get("thresholds")
-    if preset is None or not isinstance(thresholds, dict) or not thresholds:
-        return []
-    preset = str(preset)
-    if preset == current.preset:
-        return []
-    if preset not in tuning.PRESET_MULTIPLIERS:
-        # 知らないプリセットは保存時に拒否する（ここで基準値を作らない）。
-        return []
-    old_effective = heat.thresholds_for(current.preset, current.overrides)
-    new_default = heat.thresholds_for(preset, None)
-    dropped: list[str] = []
-    for stage in list(thresholds):
-        try:
-            stage_key = heat.Stage(str(stage))
-        except ValueError:
-            continue
-        if stage_key not in old_effective:
-            # `Stage` には `none`（段階なし）もあるが、しきい値を持つ段階ではない。
-            # 実効しきい値に無い段階は触らず（保存側の `_clean_overrides()` が無視する）。
-            continue
-        raw = thresholds[stage]
-        if raw is None or (isinstance(raw, str) and not raw.strip()):
-            continue
-        try:
-            value = float(raw)
-        except (TypeError, ValueError):
-            # 数値でない値は保存時の検証で拒否する（ここでは触らない）。
-            continue
-        if not math.isfinite(value):
-            continue
-        rendered = _as_rendered(value)
-        unchanged = rendered == _as_rendered(old_effective[stage_key]) or rendered == _as_rendered(
-            new_default[stage_key]
-        )
-        if not unchanged:
-            continue
-        thresholds[stage] = None
-        dropped.append(str(stage_key))
-    if dropped:
-        logger.info(
-            "厳しさ設定を %s → %s に変えたため、未編集のしきい値をプリセットの値に切り替えます: %s",
-            current.preset,
-            preset,
-            ", ".join(dropped),
-        )
-    return dropped
-
-
 async def apply_guild_settings(
     db: Database,
     guild_id: int,
@@ -843,60 +667,12 @@ async def apply_guild_settings(
 ) -> guild_settings.GuildSettings:
     """設定画面・API の入力から `guild_settings.update_settings` を呼ぶ（検証込み）。
 
+    純粋な入力検証・正規化は `services/settings_validation.py` に任せ（Cog・保存層と同じ基準）、
+    ここでは DB と Bot のスナップショットを使ってロール・チャンネルの実在を確かめる。
     数値の上書きは部分更新として既存値に重ね、監査行は同じトランザクションで記録する。
     `dry_run_disable_authorized` は実行者が管理者と確認済みかを伝える（保存トランザクション内で再確認）。
     """
-    fields: dict[str, Any] = {}
-    if "preset" in payload:
-        preset = str(payload.get("preset") or "standard")
-        if preset not in tuning.PRESET_MULTIPLIERS:
-            raise ValueError("厳しさ設定は relaxed / standard / strict のいずれかを指定してください。")
-        fields["preset"] = preset
-    if "dry_run" in payload:
-        # 認可判定と同じ正規化を使う（`"TRUE"` を認可側だけ ON と読ませない）。
-        fields["dry_run"] = role_validation.flag_enabled(payload.get("dry_run"))
-    if "log_channel_id" in payload:
-        fields["log_channel_id"] = _require_int(payload.get("log_channel_id"), field_name="ログチャンネル")
-    if "ephemeral_public_commands" in payload:
-        fields["ephemeral_public_commands"] = role_validation.flag_enabled(payload.get("ephemeral_public_commands"))
-    if "quarantine_role_id" in payload:
-        fields["quarantine_role_id"] = _require_int(payload.get("quarantine_role_id"), field_name="隔離ロール")
-    # --- Jev AI モデレーション -------------------------------------------------
-    if "ai_moderation_enabled" in payload:
-        fields["ai_moderation_enabled"] = role_validation.flag_enabled(payload.get("ai_moderation_enabled"))
-    if "ai_dry_run" in payload:
-        fields["ai_dry_run"] = role_validation.flag_enabled(payload.get("ai_dry_run"))
-    if "ai_excluded_channel_ids" in payload:
-        fields["ai_excluded_channel_ids"] = _require_int_list(
-            payload.get("ai_excluded_channel_ids"), field_name="AI 除外チャンネル"
-        )
-    if "ai_gray_threshold" in payload:
-        fields["ai_gray_threshold"] = _require_int(
-            payload.get("ai_gray_threshold"), field_name="AI 注意レベルのしきい値"
-        )
-    if "ai_out_threshold" in payload:
-        fields["ai_out_threshold"] = _require_int(payload.get("ai_out_threshold"), field_name="AI 違反レベルのしきい値")
-    if "ai_gray_heat" in payload:
-        fields["ai_gray_heat"] = _require_float(payload.get("ai_gray_heat"), field_name="AI 注意レベルの加点")
-    if "ai_out_heat" in payload:
-        fields["ai_out_heat"] = _require_float(payload.get("ai_out_heat"), field_name="AI 違反レベルの加点")
-    if "ai_out_action" in payload:
-        action = str(payload.get("ai_out_action") or "").strip()
-        if action not in ai_moderation.OUT_ACTIONS:
-            raise ValueError("AI 違反レベルの処置は delete / warn / timeout のいずれかを指定してください。")
-        fields["ai_out_action"] = action
-    if "ai_min_confidence" in payload:
-        fields["ai_min_confidence"] = _require_float(payload.get("ai_min_confidence"), field_name="AI の自信度しきい値")
-    if "admin_role_ids" in payload:
-        fields["admin_role_ids"] = _require_int_list(
-            payload.get("admin_role_ids"), field_name="管理者・モデレーターロール"
-        )
-    if "exempt_role_ids" in payload:
-        fields["exempt_role_ids"] = _require_int_list(payload.get("exempt_role_ids"), field_name="除外ロール")
-    if any(key in payload for key in ("decay_per_minute", "weights", "thresholds")):
-        fields["overrides"] = _clean_overrides(payload)
-    if not fields:
-        raise ValueError("変更する項目を指定してください。")
+    fields = settings_validation.parse_guild_settings_payload(payload)
     current = await guild_settings.get_settings(db, guild_id)
     role_validation.validate_role_and_channel_fields(bot_bridge.find_guild(guild_id), fields, current=current)
     return await guild_settings.update_settings(
@@ -1274,7 +1050,7 @@ def create_app(
                 # サーバー側の正規化が同じ定義を使う。数値を JS 側にも二重に持たない）。
                 "preset_multipliers": tuning.PRESET_MULTIPLIERS,
                 "standard_thresholds": tuning.STANDARD_THRESHOLDS,
-                "bot_status": bot_bridge.get_snapshot(),
+                "bot_status": bot_bridge.snapshot_status(),
                 "uptime": bot_bridge.uptime_seconds(),
                 "invite_url": build_invite_url(web_settings.client_id),
                 "asset_version": version,
@@ -2391,9 +2167,12 @@ def create_app(
         # `?days=abc` や空の `?days=` でもページを出す（既定の 30 日で表示する）。
         period = analytics_period(days)
         data = await analytics.summary(db(request), guild_id, days=period)
+        status = bot_bridge.snapshot_status()
         data["status"] = {
-            "ready": bool(bot_bridge.get_snapshot().get("ready")),
-            "latency_ms": bot_bridge.get_snapshot().get("latency_ms"),
+            "ready": status["ready"],
+            "stale": status["stale"],
+            "age_seconds": status["age_seconds"],
+            "latency_ms": status["latency_ms"],
         }
         peak = max((item["total"] for item in data["detections"]), default=0) or 1
         punishment_total = sum(item["total"] for item in data["punishments"]) or 1
@@ -5499,13 +5278,14 @@ def create_app(
 
     @app.get("/api/status")
     async def api_status(session: Session = Depends(api_session)) -> dict[str, Any]:
+        # `ready` は鮮度（最終更新が TTL 以内）とゲートウェイ接続を反映した実効値。
+        # 古い `ready: true` を返し続けないよう、生の値は `snapshot_ready` に分けて返す。
+        status = bot_bridge.snapshot_status()
         snapshot = bot_bridge.get_snapshot()
         return {
-            "ready": bool(snapshot.get("ready")),
-            "latency_ms": snapshot.get("latency_ms"),
+            **status,
             "uptime_seconds": bot_bridge.uptime_seconds(),
             "guild_count": len(snapshot.get("guilds") or []),
-            "updated_at": snapshot.get("updated_at"),
         }
 
     @app.get("/api/guilds")
@@ -5814,9 +5594,12 @@ def create_app(
         await guild_access(session, guild_id)
         period = max(1, min(int(days or 30), 90))
         data = await analytics.summary(db(request), guild_id, days=period)
+        status = bot_bridge.snapshot_status()
         data["status"] = {
-            "ready": bool(bot_bridge.get_snapshot().get("ready")),
-            "latency_ms": bot_bridge.get_snapshot().get("latency_ms"),
+            "ready": status["ready"],
+            "stale": status["stale"],
+            "age_seconds": status["age_seconds"],
+            "latency_ms": status["latency_ms"],
             "uptime_seconds": bot_bridge.uptime_seconds(),
         }
         return data
@@ -5919,7 +5702,7 @@ def create_app(
             "csrf": session.csrf if session is not None else "",
             "presets": PRESETS,
             "stage_labels": STAGE_LABELS,
-            "bot_status": bot_bridge.get_snapshot(),
+            "bot_status": bot_bridge.snapshot_status(),
             "uptime": bot_bridge.uptime_seconds(),
             "invite_url": build_invite_url(web_settings.client_id),
             "asset_version": version,

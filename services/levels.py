@@ -22,6 +22,7 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Any
 
+from services import settings_validation
 from services.database import Database
 
 logger = logging.getLogger(__name__)
@@ -385,26 +386,8 @@ def _safe_xp_range(row: Any) -> tuple[int, int]:
 
 
 def _coerce_id_list(value: Any, *, field_name: str) -> list[int]:
-    """ID の配列を検証する（文字列を 1 文字ずつ分解しない）。"""
-    if value is None:
-        return []
-    if isinstance(value, (str, bytes)) or not isinstance(value, (list, tuple, set)):
-        raise ValueError(f"{field_name} は ID の配列で指定してください。")
-    result: list[int] = []
-    for item in value:
-        if isinstance(item, bool):
-            raise ValueError(f"{field_name} は数値の ID で指定してください。")
-        try:
-            number = int(item)
-        except (TypeError, ValueError) as exc:
-            raise ValueError(f"{field_name} は数値の ID で指定してください。") from exc
-        if number <= 0:
-            raise ValueError(f"{field_name} の ID が不正です。")
-        if number not in result:
-            result.append(number)
-    if len(result) > MAX_EXCLUDED_CHANNELS:
-        raise ValueError(f"{field_name} は {MAX_EXCLUDED_CHANNELS} 個までです。")
-    return result
+    """ID の配列を検証する（`settings_validation` の共通検証に委ねる）。"""
+    return settings_validation.coerce_channel_id_list(value, field_name=field_name, max_items=MAX_EXCLUDED_CHANNELS)
 
 
 def _row_to_config(row: Any) -> LevelConfig:

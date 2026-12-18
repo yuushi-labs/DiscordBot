@@ -18,7 +18,8 @@
 # 見ているもの:
 #   1) systemd のユニットが動いているか（`systemctl is-active`）
 #   2) Web ダッシュボードが応答するか（`/login` が 200）
-#   3) HEALTHCHECK_COOKIE があるときは `/api/status` の `ready` が true か
+#   3) HEALTHCHECK_COOKIE があるときは `/api/status` の実効 `ready` が true か
+#      （スナップショットの鮮度切れは `stale`、ゲートウェイ切断は `ready: false` で失敗する）
 #
 # 注意:
 #   - `/api/status` はログイン必須（未ログインは 401）。ログインの Cookie 名は
@@ -28,8 +29,9 @@
 #   - Cookie は秘密。`/etc/cron.d` のような誰でも読める場所に書かず、0600 の env ファイルか
 #     実行ユーザーの crontab に入れる（README「死活監視」）。cron が読む既定の env ファイルには
 #     置かず、診断用は `--env-file /etc/discordbot/healthcheck-cookie.env` のように分ける。
-#   - `ready` は discord.py のキャッシュ準備完了の印で、切断直後〜再接続中も true のままの
-#     ことがある。最終的な判断は systemd の状態とログ（`journalctl -u discordbot`）も見る。
+#   - `ready` は Bot が 20 秒ごとに更新する状態とゲートウェイ接続を反映した実効値。
+#     更新が 90 秒を超えて途絶えると `stale: true`・`ready: false` になる（古い ready を
+#     返し続けない）。最終的な判断は systemd の状態とログ（`journalctl -u discordbot`）も見る。
 #
 # 終了コード: 0 = 正常 / 1 = 異常（cron の MAILTO で通知する）
 # （説明はここまで）
@@ -257,10 +259,25 @@ try:
 except Exception:
     print("unknown")
 else:
-    print("true" if payload.get("ready") is True else "false")
+    if payload.get("ready") is True:
+        print("true")
+    elif payload.get("stale") is True:
+        age = payload.get("age_seconds")
+        print("stale:" + (str(age) if age is not None else "unknown"))
+    else:
+        print("false")
 PY
 )
-        [ "${ready}" = "true" ] || fail "Bot が Discord に接続していません（/api/status の ready=${ready}）。ログ（${LOG_FILE} と journalctl -u ${UNIT}）を確認してください"
+        case "${ready}" in
+            true) ;;
+            stale:*)
+                age=${ready#stale:}
+                fail "Bot の状態が古くなっています（/api/status の stale=true・最終更新から ${age} 秒）。Bot が停止・ハングしていないかログ（${LOG_FILE} と journalctl -u ${UNIT}）を確認してください"
+                ;;
+            *)
+                fail "Bot が Discord に接続していません（/api/status の ready=${ready}）。ログ（${LOG_FILE} と journalctl -u ${UNIT}）を確認してください"
+                ;;
+        esac
         ready_note="確認済み"
     fi
 fi

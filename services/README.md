@@ -40,12 +40,13 @@
 | --- | --- | --- | --- | --- |
 | `services/database.py` | SQLite 接続・PRAGMA・マイグレーション・トランザクション・`VACUUM INTO` バックアップ | 全テーブル / `schema_version` | 全 Cog / Web | 接続の唯一の入口（スキーマ v29）。`backup_to()` は独立した接続で実行し、共有の書き込みロックを長時間占有しない |
 | `services/update.py` | 自己更新（`git pull --ff-only` の実行と結果分類、`requirements*.txt` 変更時の `pip install`、`.env.example` に増えた項目の `.env` への自動追記） | なし | `cogs/owner.py`（`/update`）・`main.py`（起動時の `sync_env_at_startup()`） | Discord 非依存。失敗理由を日本語に分類し、成功時だけ再起動する。`.env` は既存の値を変えず、差分が無ければ書き換えない |
-| `services/bot_bridge.py` | Bot → Web のスナップショット（ギルド名・チャンネル（`type` / `private` / `nsfw` / `restricted`）・ロール・レイテンシ・稼働時間）と、Web → Bot の**操作ランナー**（`backup.create`・`config.changed`）。`discord` 非依存 | なし（メモリ） | `main.py` / `web/` | 同一プロセスで動く Web が Bot のライブ状態を参照し、ライブ状態が要る操作（手動バックアップの作成）と設定キャッシュの破棄を Bot 側で実行するためのブリッジ。Bot 未起動のときは `BotUnavailable` |
+| `services/bot_bridge.py` | Bot → Web のスナップショット（ギルド名・チャンネル（`type` / `private` / `nsfw` / `restricted`）・ロール・レイテンシ・稼働時間・ゲートウェイ接続）と、Web → Bot の**操作ランナー**（`backup.create`・`config.changed`）。**鮮度付きの稼働状態 `snapshot_status()`**（更新が 90 秒超で `stale: True`・実効 `ready: False`、ゲートウェイ切断も `ready: False`）。`discord` 非依存 | なし（メモリ） | `main.py` / `web/` | 同一プロセスで動く Web が Bot のライブ状態を参照し、ライブ状態が要る操作（手動バックアップの作成）と設定キャッシュの破棄を Bot 側で実行するためのブリッジ。Bot 未起動のときは `BotUnavailable` |
 | `services/command_stats.py` | コマンド実行の日別集計（成功 / 失敗） | `command_stats` | `main.py` / `web/` | 統計画面の「よく使うコマンド」の元データ |
 | `services/analytics.py` | 検知・処罰・チケット・利用状況の集計（日別・内訳・担当者別） | `detections` / `punishments` / `tickets` ほか（読取） | `web/` | Web 統計画面と API の集計 |
 | `services/dashboard.py` | Web からの設定変更監査ログの記録・一覧と、各サービスが受け取る監査ペイロード（`dict[str, object]`）を `record_with_conn` の型へ変換する `audit_detail` / `audit_actor_id` / `audit_guild_id`（`detail` は JSON にできる形へ、`actor_id` / `guild_id` は数値でない値を捨てる） | `dashboard_audit_logs` | `web/`・`services/rolepanel.py` / `services/tickets.py` / `services/tempvoice.py` / `services/verify.py` / `services/welcome.py` | 誰がいつ何を変えたかを残す。監査ログの記録で設定の保存を失敗させない（変換は記録側で行う） |
 | `services/sessions.py` | Web ダッシュボードのサーバーサイドセッション（保存・取得・削除・期限切れ掃除・署名鍵の解決） | `web_sessions` / `app_meta` | `web/` | Cookie には短い `session_id` だけ。`SESSION_SECRET` 未設定時は DB に保存した鍵で再起動後も維持。アクセストークンは **`enc:v2:`**（AES-256-GCM。鍵は HKDF-SHA256 でセッション秘密 + salt から導出、AAD に接頭辞と salt）で保存し、nonce は毎回 `os.urandom(12)`。旧 `enc:v1:`（HMAC-XOR）と平文は**復号しない・書き換えない**（案A クリーン切替。該当セッションは再ログイン）。空でないトークンに鍵が無いときは平文を返さず `ValueError`。**旧版（`enc:v1:`）へ切り戻す前に `web_sessions` を空にする**（旧版は `enc:v2:` の値を平文と誤認して `enc:v1:` で包み直すため。全セッション失効→再ログインで復旧する） |
 | `services/tuning.py` | 第 1 弾の暫定数値（Heat 配点・しきい値・プリセット倍率・レイド/Anti-Nuke 閾値など）を 1 か所に集約 | なし | 全サービス | **暫定値**。SPEC 第 11 章 #1 の決定後にここだけ直す |
+| `services/settings_validation.py` | ギルド設定の入力検証・正規化を 1 か所に集約（ID・数値・上書き・プリセット切替時のしきい値正規化・AI 設定の範囲検証・設定ペイロードの純粋検証・`/setup` 数値 Modal の入力）。既存の入口ごとのエラーメッセージを維持 | なし | `web/`・`services/guild_settings.py`・`services/logging.py`・`services/levels.py`・`cogs/setup.py` | Discord 非依存。Web と Cog で同じ基準を使う。`guild_settings` は `check_ai_*` / `validate_overrides` / `_coerce_id` などの既存名を互換のため再輸出する |
 | `services/guild_settings.py` | ギルド設定（プリセット・ドライラン・ログ CH・管理者/Mod ロール・除外ロール・隔離ロール・数値上書き・一般コマンドの ephemeral 表示・不正 Bot/Webhook 監視） | `guild_settings` | `cogs/setup.py` / `cogs/admin.py` / `cogs/antiraid.py` / `cogs/ui.py` / Web | `get_settings` は未保存なら既定値を返す（書き込まない）。`update_settings` は**トランザクション内で読んだ確定値を返す**（commit 後の読み直しが失敗しても、保存済みの値を「保存していません」と報告しない）。`ephemeral_public_commands`（既定 `False`）。隔離ロールを残したままドライランを OFF にする保存は、`dry_run_disable_authorized`（実行者の管理者確認）が無いと拒否し、書き込みトランザクション内の最新状態で隔離ロールを再検証する（`dry_run_disable_validated_roles` で「検証した隔離 ID と管理者/除外ロールの構成」を渡したときは、保存対象と一致したときだけ再検証を省く）。ログチャンネルは、検証した基準（`log_channel_checked_against`）と書き込みトランザクション内の最新値が違えば保存しない（後から直された値を古い値で戻さない） |
 | `services/setup_catalog.py` | `/setup` 司令塔の**共通機能カタログ**（Discord 非依存）。16 機能の「必須 / 任意」「現在の状態（完了 / 未設定 / 意図的OFF / 権限不足 / 要手動対応）」「必要権限」「始め方」を構造化して返す。**完了の定義**: 未設定（まだ触っていない）と意図的OFF（設定したうえで OFF）を混ぜない | なし | `cogs/setup.py`（機能チェックリスト・ダッシュボードの集計）/ Web（将来） | 状態は各サービスの設定とギルドのライブ状態を `dict` にそろえて評価する。ON の機能は**いま動くか**まで見る（AI は実行環境の鍵の有無、認証パネル・チケットは投稿先と投稿メッセージの実在、ウェルカムは通知先で Bot が投稿できるか、アナウンスは投稿先が使えるか、スターボードの転載元は実行側と同じ `starboard_service.channel_problem()` で判定（送信権限は不要）、スティッキーは有効件数）。確認できなかったものは削除と区別して理由に添える。読めなかったもの（`settings_unknown` / `assets_unknown` / `blocked_unknown`）は「未設定」「記録なし」と混ぜず、`Checklist.read_problems` として返す。`build_checklist()` は `setup_preflight.run()` の診断結果を機能へ結び付け、`setup_blocked` の理由（部分適用の残り）を「要手動対応」として上書きする。読み取りのみ |
 | `services/setup_preflight.py` | `/setup` の**一括プリフライト**（Discord 非依存）。Bot のギルド権限・ロール階層（Bot より上/外部連携/削除済み）・ログチャンネルの非公開性（公開・確認不能・投稿不可）・`/setup` が作成したロール/チャンネルの有無をまとめて診断 | なし | `cogs/setup.py` / `services/setup_catalog.py` / Web（将来） | 読み取りのみで、Discord にも DB にも書き込まない。権限は `administrator` を全権限として扱う。**確認できなかった値は fail-closed**（`bot_can_send` が `True` でなければ問題、位置の不明なロール・既定ロール（`@everyone`）は付与できない、作成物の記録を読めなければ「残っています」と言わない）。渡された権限の並びは先頭で実体化し、イテレータを渡されても本文と戻り値が同じ結果になる。足りない権限・問題のあるチャンネル/ロールを返し、カタログが「権限不足（Bot に無い）」と「要手動対応（Bot からは直せない）」を分けて表示する。ID の文字列は十進数字だけを受け付ける  カタログが「その設定のときだけ要る権限」を判定できるよう、`bot_missing_permissions()` も公開する（`administrator` は全権限として扱う）。 |
@@ -894,7 +895,9 @@
 
 ## services/bot_bridge.py — Bot 状態のブリッジ
 
-- **機能概要**: 同一プロセスで動く Bot と Web の間で、スナップショット（`ready`・`user`・ギルド一覧・チャンネル（`type` / `private` / `nsfw` / `restricted`）・ロール・`latency_ms`・更新時刻）を共有する。`services/` の `discord` 非依存ルールを守るため、Bot 側が dict を組み立てて渡し、ここは保持と取り出しだけを行う。
+- **機能概要**: 同一プロセスで動く Bot と Web の間で、スナップショット（`ready`・`gateway_connected`・`user`・ギルド一覧・チャンネル（`type` / `private` / `nsfw` / `restricted`）・ロール・`latency_ms`・更新時刻）を共有する。`services/` の `discord` 非依存ルールを守るため、Bot 側が dict を組み立てて渡し、ここは保持と取り出しだけを行う。
+- **鮮度（stale）**: `set_snapshot()` は `updated_at`（表示用の ISO 時刻）と単調時計の記録を更新し、`snapshot_status()` は **20 秒ごとの更新が `SNAPSHOT_TTL_SECONDS`（90 秒）を超えて途絶えたら `stale: True`・実効 `ready: False`** を返す（生の値は `snapshot_ready`）。経過時間は壁時計の巻き戻りに影響されないよう `time.monotonic()` で判定する。
+- **ゲートウェイ接続**: `main.DiscordBot` の `on_ready` / `on_resumed` / `on_disconnect`（と `close`）が `set_gateway_connected()` でライブ状態を即時更新し、20 秒の更新を待たずに切断（`False`）・RESUME 完了（`True`）を反映する。`gateway_connected: False` は実効 `ready: False`。`/api/status`・ダッシュボード・`deploy/healthcheck.sh` はこの実効値を使う。
 - **操作ランナー**: Web から Bot 側の処理を呼ぶための `ActionRunner`（`async (name, payload) -> dict`）を登録できる。`main.run_bot_and_web()` が `main.web_action()` を登録し、**`backup.create`（ライブ状態から `snapshot_payload()` を作って保存）** と **`config.changed`（Web から保存した設定の Cog キャッシュを捨てる）** を実行する。Bot 未起動（Web 単体起動・テスト）では `run_action()` が `BotUnavailable` を送出し、呼び出し側は画面に理由を出す（設定の保存自体は DB に直接行うので成功する）。
 - **利用元**: `main.py`（20 秒ごとに更新・操作ランナーを登録） / `web/app.py`。
 - **扱うテーブル**: なし（メモリ）。
@@ -903,8 +906,11 @@
 
 | 関数 | 説明 |
 | --- | --- |
-| `set_snapshot(dict)` | 最新スナップショットを差し替える |
+| `set_snapshot(dict, now=None)` | 最新スナップショットを差し替える（`updated_at` を記録） |
 | `get_snapshot()` | 最新スナップショット（未接続なら `ready: False`） |
+| `snapshot_status(now=None, ttl_seconds=None)` | 鮮度とゲートウェイ接続を反映した実効 `ready`・`stale`・`age_seconds`・`snapshot_ready`・`gateway_connected`・`updated_at`・`latency_ms` を返す |
+| `snapshot_age_seconds()` / `snapshot_is_stale()` | 最終更新からの経過秒数（未更新・読めないなら `None`。本番は単調時計）と TTL 超過の判定 |
+| `set_gateway_connected(bool\|None)` / `gateway_connected()` | ゲートウェイ接続のライブ状態（on_ready / on_resumed で `True`、on_disconnect / close で `False`）の更新・取得 |
 | `set_action_runner(runner)` / `has_action_runner()` | Bot 側の操作ランナーの登録・解除・有無 |
 | `run_action(name, payload)` | Bot 側の操作を実行（未登録なら `BotUnavailable`） |
 | `notify_config_changed(module, guild_id)` | Bot の設定キャッシュを破棄（未起動でも例外にしない） |

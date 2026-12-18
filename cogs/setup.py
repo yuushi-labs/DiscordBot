@@ -8,7 +8,6 @@ from __future__ import annotations
 
 import asyncio
 import logging
-import math
 from collections.abc import Iterable, Mapping
 from typing import TYPE_CHECKING, Any
 
@@ -34,10 +33,17 @@ from cogs.ui import (
 )
 from services import announce as announce_service
 from services import backup as backup_service
-from services import heat as heat_service
 from services import levels as levels_service
 from services import logging as audit_service
-from services import setup_apply, setup_catalog, setup_preflight, setup_sessions, setup_state, tuning
+from services import (
+    settings_validation,
+    setup_apply,
+    setup_catalog,
+    setup_preflight,
+    setup_sessions,
+    setup_state,
+    tuning,
+)
 from services import starboard as starboard_service
 from services import sticky as sticky_service
 from services import tempvoice as tempvoice_service
@@ -48,15 +54,17 @@ from services.ai_moderation import AiConfig
 from services.backup import BackupLimitReached, PayloadTooLarge, create_snapshot, record_created
 from services.guild_settings import (
     GuildSettings,
-    check_ai_confidence,
-    check_ai_heat,
-    check_ai_threshold,
     get_settings,
     has_settings,
     update_settings,
-    validate_ai_thresholds,
 )
 from services.role_validation import overlap_problem, overlap_problems
+from services.settings_validation import (
+    check_ai_confidence,
+    check_ai_heat,
+    check_ai_threshold,
+    validate_ai_thresholds,
+)
 
 if TYPE_CHECKING:
     from main import DiscordBot
@@ -2000,19 +2008,14 @@ class NumbersModal(discord.ui.Modal, title="数値詳細（暫定値の上書き
         if not await ensure_setup_operator(interaction):
             return
         try:
-            decay = float(str(self.decay.value).strip())
-            weights = [float(part) for part in str(self.weight_input.value).split(",")]
-            thresholds = [float(part) for part in str(self.threshold_input.value).split(",")]
-            if len(weights) != len(_WEIGHT_KEYS) or len(thresholds) != len(_THRESHOLD_KEYS):
-                raise ValueError("個数が一致しません")
-            for value in (decay, *weights, *thresholds):
-                if not math.isfinite(value) or value < 0:
-                    raise ValueError("0 以上の有限の数値にしてください")
-            # 上限を設ける（しきい値の巨大化でアンチスパムを無効化・配点で即 BAN 化させない）。
-            if decay > heat_service.MAX_DECAY_PER_MINUTE or any(value > heat_service.MAX_WEIGHT for value in weights):
-                raise ValueError("上限を超えています")
-            if any(value > heat_service.MAX_THRESHOLD for value in thresholds):
-                raise ValueError("上限を超えています")
+            # 数値の形式・個数・有限性・上限の基準は Web と同じ（`services/settings_validation.py`）。
+            overrides = settings_validation.parse_heat_inputs(
+                self.decay.value,
+                self.weight_input.value,
+                self.threshold_input.value,
+                weight_keys=_WEIGHT_KEYS,
+                threshold_keys=_THRESHOLD_KEYS,
+            )
         except ValueError:
             # Python の例外文や入力値をそのまま Embed に出さない（固定の案内を返す）。
             await interaction.response.send_message(
@@ -2023,11 +2026,6 @@ class NumbersModal(discord.ui.Modal, title="数値詳細（暫定値の上書き
                 ephemeral=True,
             )
             return
-        overrides = {
-            "decay_per_minute": decay,
-            "weights": dict(zip(_WEIGHT_KEYS, weights, strict=True)),
-            "thresholds": dict(zip(_THRESHOLD_KEYS, thresholds, strict=True)),
-        }
         # 保存と集計の前に応答を確定させる（3 秒の期限切れで「保存できたのに失敗に見える」のを避ける）。
         await interaction.response.defer()
         try:

@@ -130,6 +130,9 @@ def bridge_snapshot(bot: commands.Bot) -> dict[str, Any]:
     guilds: list[dict[str, Any]] = [guild_validation_snapshot(guild) for guild in bot.guilds]
     return {
         "ready": bot.is_ready(),
+        # ゲートウェイ接続は on_ready / on_resumed / on_disconnect が更新するライブ状態を
+        # 使う（ws.open だけでは再接続の RESUME 完了前を接続済みと誤認するため）。
+        "gateway_connected": bot_bridge.gateway_connected(),
         "user": str(bot.user) if bot.user else None,
         "guilds": guilds,
         "latency_ms": round(latency * 1000) if math.isfinite(latency) else None,
@@ -399,10 +402,23 @@ class DiscordBot(commands.Bot):
 
     async def on_ready(self) -> None:
         logger.info("ログインしました: %s (id=%s)", self.user, getattr(self.user, "id", None))
+        # READY 後のキャッシュ準備中に切断した場合、遅れて届いた on_ready で再接続完了と
+        # 誤認しないよう、いま WebSocket が開いているときだけ接続済みにする。
+        ws = getattr(self, "ws", None)
+        if not self.is_closed() and ws is not None and getattr(ws, "open", False):
+            bot_bridge.set_gateway_connected(True)
         if not self.bridge_loop.is_running():
             self.bridge_loop.start()
 
-    @tasks.loop(seconds=20)
+    async def on_resumed(self) -> None:
+        """ゲートウェイの RESUME が完了した（再接続中は `on_disconnect` で false にしておく）。"""
+        bot_bridge.set_gateway_connected(True)
+
+    async def on_disconnect(self) -> None:
+        """ゲートウェイの接続が切れた（次のスナップショット更新を待たずに反映する）。"""
+        bot_bridge.set_gateway_connected(False)
+
+    @tasks.loop(seconds=bot_bridge.SNAPSHOT_REFRESH_SECONDS)
     async def bridge_loop(self) -> None:
         """Web ダッシュボード向けの状態スナップショットを定期的に更新する。"""
         bot_bridge.set_snapshot(bridge_snapshot(self))
@@ -412,6 +428,7 @@ class DiscordBot(commands.Bot):
         await self.wait_until_ready()
 
     async def close(self) -> None:
+        bot_bridge.set_gateway_connected(False)
         if self.bridge_loop.is_running():
             self.bridge_loop.cancel()
         # 先に Cog を外す（`cog_unload()` が未確定の XP などを DB へ書き出すため）。
