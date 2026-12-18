@@ -1,8 +1,8 @@
-"""第 1 弾の暫定数値を 1 か所に集約する。
+"""既定値（プリセットの数値・しきい値・隔離ロールの設定など）を 1 か所に集約する。
 
-SPEC 第 11 章 #1（プリセットの具体的な数値）・#13（隔離ロール）などは未決定。
-決定が下りるまではここだけを直せばよいようにし、PR で決定を求める。
-**数値は暫定であり、決定ではない。**
+SPEC 9.4・第 11 章 #1・#3・#13 の決定（2026-12-18）をここに反映している。
+値を変えるときはこのファイル・テスト・SPEC 9.4 を同時に更新する。ギルドごとの
+上書き（`overrides`）は Web と `/setup` の数値詳細 Modal から行える。
 """
 
 from __future__ import annotations
@@ -43,7 +43,7 @@ PRESET_MULTIPLIERS: Final[dict[str, float]] = {
 }
 
 DEFAULT_PRESET: Final[str] = "standard"
-DEFAULT_DRY_RUN: Final[bool] = True  # 導入直後は誤検知確認を優先（SPEC 11 #3 暫定）
+DEFAULT_DRY_RUN: Final[bool] = True  # 導入直後は誤検知確認を優先（SPEC 11.2 #3 で確定）
 
 # --- スパム判定のしきい値 --------------------------------------------------
 MASS_MENTION_THRESHOLD: Final[int] = 5

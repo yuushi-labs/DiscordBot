@@ -14,6 +14,7 @@ Moriq（DiscordBot）を Raspberry Pi で常時稼働させるための起動・
 | [`healthcheck-cron.example`](healthcheck-cron.example) | 上の監視を 10 分おきに動かす cron 例 |
 | [`auto-update.sh`](auto-update.sh) | `origin/main` の更新を確認し、あればバックアップ→取得→依存更新→構文チェック→再起動→ヘルスチェックまで自動で行う自動デプロイ（CD。失敗時は元コミットへ自動ロールバック） |
 | [`auto-update-cron.example`](auto-update-cron.example) | 上の自動デプロイを毎日 3 回（4:00 / 12:00 / 20:00）動かす cron 例 |
+| [`REHEARSAL_LOG.md`](REHEARSAL_LOG.md) | 実機（または同等のステージング）で初期導入・systemd 再起動・更新・バックアップ復元・死活監視を演習した結果と**復旧所要時間**を記録するテンプレート（自動テストの成功は実機実績として書かない） |
 
 ---
 
@@ -284,6 +285,12 @@ journalctl -u discordbot -n 30 --no-pager
 古い WAL（`-wal` / `-shm`）を残したまま起動すると、復元した DB に古い差分が混ざります。
 上の手順は退避してから起動するので、必要なら `.before-restore*` を消してください。
 
+- **Web のログイン状態と鍵**: DB の控えには `web_sessions` は含まれますが、そのアクセストークンの暗号鍵（`.env` の `SESSION_SECRET`、または未設定なら DB と同じディレクトリの `.session_secret`＝既定 `data/.session_secret`・`0600`）は通常 DB に含まれません。SD カード故障などで鍵も失うと新しい鍵が生成され、復元したセッションではトークンを復号できないため、**Web は全員再ログイン**になります（設定・履歴・監査ログは戻ります）。
+  - ログイン状態も戻したい場合は、DB の控えと組で鍵を安全に保全し、**サービスを起動する前に**同じ鍵を置いてください（上の復元手順は `systemctl start` まで行うため、起動後に置いた場合は `sudo systemctl restart discordbot` で読み込み直す）。
+  - 例外として、鍵ファイルを書き込めない環境（読み取り専用など）では `services/sessions.py` の `resolve_secret()` が鍵を DB の `app_meta` に保存して起動を続けます（警告ログあり）。この場合、鍵は DB の控えに含まれ、復元した DB でも同じ鍵が使われます（そのぶん控えが漏えいするとアクセストークンも復号され得るため、控えの管理を厳しくしてください）。鍵がどちらにあるかは、起動ログの警告の有無や DB の `app_meta` テーブルの `session_secret` 行で確認できます。
+  - **インシデント対応で DB の控えを戻すとき**は、失効させたセッションが控えから戻って再び有効になるのを防ぐため、**起動する前に** `web_sessions` を削除するか `SESSION_SECRET` をローテーションしてください（詳細は [`docs/SECURITY_OPERATIONS.md`](../docs/SECURITY_OPERATIONS.md) 4.3）。
+  - 鍵と DB を同じ媒体に置くと、その媒体の漏えい時にアクセストークンまで復号され得る点に注意してください。
+
 Discord のサーバー構成（ロール・チャンネル等）のバックアップ／復元は、DB とは別に
 Bot の `/backup`（`/backup create` `preview` `restore`）で行います。こちらは
 「Bot の DB が壊れた／消えた」とき用の控えです。
@@ -385,8 +392,14 @@ Raspberry Pi にメールの仕組み（MTA）が無い場合は、次のどれ�
 
 ## 7. 位置づけと、まだ足りないもの
 
-- このディレクトリは**起動・運用のたたき台**で、アプリの仕様（[`SPEC.md`](../SPEC.md)）には
+- このディレクトリは**起動・運用の資産**で、アプリの仕様（[`SPEC.md`](../SPEC.md)）には
   影響しません。設定の正本は `.env` と `config/settings.py` です。
+- **実機でのリハーサル（初期導入・systemd 再起動・手動／自動更新・バックアップと復元・死活監視）はまだ実施していません。**
+  手順はこの README、記録先は [`REHEARSAL_LOG.md`](REHEARSAL_LOG.md) です。自動テスト
+  （`tests/test_deploy_scripts.py` 等）はシェルスクリプトを一時リポジトリとモックで検証するもので、
+  実機の systemd・Discord 接続・SD カードの挙動を保証するものではありません。演習したら、結果と
+  復旧所要時間（停止〜`ready` 復帰）・ログイン状態の復元可否を記録してください。秘密情報の管理・ローテーション・
+  インシデント対応は [`docs/SECURITY_OPERATIONS.md`](../docs/SECURITY_OPERATIONS.md) を参照してください。
 - Dockerfile / docker-compose は用意していません。想定は Raspberry Pi 上の venv + systemd で、
   Bot と Web は 1 プロセス（`python main.py`）で動くため、コンテナ化しても得るものが少ないためです。
 - Raspberry Pi 内の cron からの自動デプロイ（`deploy/auto-update.sh`、毎日 3 回）は対応しています。
