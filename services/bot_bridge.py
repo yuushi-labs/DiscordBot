@@ -52,13 +52,17 @@ class BotUnavailable(RuntimeError):
 def set_snapshot(snapshot: dict[str, Any], *, now: datetime | None = None) -> None:
     """Bot が組み立てた最新のスナップショットを差し替える。"""
     global _snapshot, _updated_monotonic
-    moment = now or datetime.now(UTC)
     _snapshot = dict(snapshot)
-    _snapshot["updated_at"] = moment.isoformat()
-    # 本番（`now` なし）は今の単調時計。テストで過去の `now` を渡した場合はその分だけ
-    # 単調時計も遡らせ、経過時間の判定が壁時計とそろうようにする。
-    backdated = max(0.0, (datetime.now(UTC) - moment).total_seconds())
-    _updated_monotonic = time.monotonic() - backdated
+    if now is None:
+        # 本番は壁時計に依存しない（単調時計だけを記録する）。
+        _snapshot["updated_at"] = datetime.now(UTC).isoformat()
+        _updated_monotonic = time.monotonic()
+    else:
+        _snapshot["updated_at"] = now.isoformat()
+        # テストで過去の `now` を渡した場合はその分だけ単調時計も遡らせ、経過時間の判定が
+        # 壁時計とそろうようにする。
+        backdated = max(0.0, (datetime.now(UTC) - now).total_seconds())
+        _updated_monotonic = time.monotonic() - backdated
 
 
 def set_gateway_connected(connected: bool | None) -> None:

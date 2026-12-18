@@ -434,20 +434,30 @@ def parse_guild_settings_payload(payload: dict[str, Any]) -> dict[str, Any]:
             payload.get("ai_excluded_channel_ids"), field_name="AI 除外チャンネル"
         )
     if "ai_gray_threshold" in payload:
-        fields["ai_gray_threshold"] = require_id(payload.get("ai_gray_threshold"), field_name="AI 注意レベルのしきい値")
+        gray_threshold = require_id(payload.get("ai_gray_threshold"), field_name="AI 注意レベルのしきい値")
+        # 範囲は保存層と同じ基準で先に確認する（エラーメッセージは保存層の項目名を使う）。
+        fields["ai_gray_threshold"] = (
+            check_ai_threshold(gray_threshold, field_name="AI グレー帯しきい値") if gray_threshold is not None else None
+        )
     if "ai_out_threshold" in payload:
-        fields["ai_out_threshold"] = require_id(payload.get("ai_out_threshold"), field_name="AI 違反レベルのしきい値")
+        out_threshold = require_id(payload.get("ai_out_threshold"), field_name="AI 違反レベルのしきい値")
+        fields["ai_out_threshold"] = (
+            check_ai_threshold(out_threshold, field_name="AI アウト帯しきい値") if out_threshold is not None else None
+        )
     if "ai_gray_heat" in payload:
-        fields["ai_gray_heat"] = require_float(payload.get("ai_gray_heat"), field_name="AI 注意レベルの加点")
+        gray_heat = require_float(payload.get("ai_gray_heat"), field_name="AI 注意レベルの加点")
+        fields["ai_gray_heat"] = check_ai_heat(gray_heat, field_name="AI グレー帯の Heat")
     if "ai_out_heat" in payload:
-        fields["ai_out_heat"] = require_float(payload.get("ai_out_heat"), field_name="AI 違反レベルの加点")
+        out_heat = require_float(payload.get("ai_out_heat"), field_name="AI 違反レベルの加点")
+        fields["ai_out_heat"] = check_ai_heat(out_heat, field_name="AI アウト帯の Heat")
     if "ai_out_action" in payload:
         action = str(payload.get("ai_out_action") or "").strip()
         if action not in AI_OUT_ACTIONS:
             raise ValueError("AI 違反レベルの処置は delete / warn / timeout のいずれかを指定してください。")
         fields["ai_out_action"] = action
     if "ai_min_confidence" in payload:
-        fields["ai_min_confidence"] = require_float(payload.get("ai_min_confidence"), field_name="AI の自信度しきい値")
+        min_confidence = require_float(payload.get("ai_min_confidence"), field_name="AI の自信度しきい値")
+        fields["ai_min_confidence"] = check_ai_confidence(min_confidence, field_name="AI の確信度しきい値")
     if "admin_role_ids" in payload:
         fields["admin_role_ids"] = require_id_list(
             payload.get("admin_role_ids"), field_name="管理者・モデレーターロール"

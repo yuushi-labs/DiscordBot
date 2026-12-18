@@ -251,6 +251,25 @@ def test_parse_guild_settings_payload_errors_and_default_preset():
         settings_validation.parse_guild_settings_payload({"ai_out_action": ""})
     with pytest.raises(ValueError, match="変更する項目を指定してください。"):
         settings_validation.parse_guild_settings_payload({"csrf": "token"})
+    # 空の AI しきい値は従来どおり保存層で「1〜99 の整数」として拒否される。
+    assert settings_validation.parse_guild_settings_payload({"ai_gray_threshold": None}) == {"ai_gray_threshold": None}
+
+
+@pytest.mark.parametrize(
+    ("payload", "message"),
+    [
+        ({"ai_gray_threshold": 1000}, "AI グレー帯しきい値 は 1〜99 で指定してください。"),
+        ({"ai_out_threshold": 1000}, "AI アウト帯しきい値 は 1〜99 で指定してください。"),
+        ({"ai_gray_heat": -1}, "AI グレー帯の Heat は 0〜1000 の数値で指定してください。"),
+        ({"ai_out_heat": 2000}, "AI アウト帯の Heat は 0〜1000 の数値で指定してください。"),
+        ({"ai_min_confidence": 1.5}, "AI の確信度しきい値 は 0〜1 の数値で指定してください。"),
+    ],
+)
+def test_parse_guild_settings_payload_enforces_ai_ranges_with_storage_messages(payload: dict[str, Any], message: str):
+    """AI の範囲（1〜99 / 0〜1000 / 0〜1）を保存層と同じ基準・同じ文面で先に拒否する。"""
+    with pytest.raises(ValueError) as error:
+        settings_validation.parse_guild_settings_payload(payload)
+    assert str(error.value) == message
 
 
 def test_ai_validators_are_shared_and_consistent():
