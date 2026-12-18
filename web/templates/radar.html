@@ -1,0 +1,270 @@
+{% extends "base.html" %}
+{% block title %}防衛レーダー{% endblock %}
+{% block content %}
+{% include "_feature_tabs.html" %}
+<section class="hero">
+  <div>
+    <h1>🛡️ サーバー防衛レーダー</h1>
+    <p class="lead">
+      新規参加者のリスクシグナルを<b>根拠付き</b>で集め、0〜100 のスコアにして、確信度バンド（低 / 中 / 高）ごとの動作を決めます。
+      Discord の <code>/radar</code> パネルと同じ設定を、この画面から細かく調整できます。
+    </p>
+  </div>
+  <div class="status-strip">
+    {{ '🟢 有効' if settings.enabled else '⚪ 無効（記録のみ）' }} /
+    {{ 'シャドウ運用' if settings.shadow_mode else '通常運用' }}
+  </div>
+</section>
+
+{% if saved == '1' %}<p class="alert alert-ok">防衛レーダーの設定を保存しました（次の参加から反映されます。Bot の再起動は不要です）。</p>{% endif %}
+{% if simulated == '1' %}<p class="alert alert-info">シミュレーションを実行しました。下の「シミュレーションプレビュー」に、保存済みの設定を直近の参加記録へ当てた結果を表示しています。</p>{% endif %}
+{% if error %}<p class="alert alert-error">{{ error }}</p>{% endif %}
+{% if not can_manage %}<p class="alert alert-warn">この設定の変更には「サーバー管理」（<code>MANAGE_GUILD</code>）または管理者が必要です（Discord の <code>/radar</code> と同じ権限です）。</p>{% endif %}
+
+<section class="card">
+  <div class="card-head"><h2>安全側の原則（第 1 弾）</h2></div>
+  <p class="muted">
+    導入直後は<b>シャドウ運用</b>（<code>shadow_mode</code>）です。記録・要確認キューの表示・フィードバック（「問題なし」/「正しかった」）だけを行い、
+    自動処置はしません。第 1 弾では<b>自動キック / 自動 BAN は提供しません</b>（必要なら Mod が Discord から手動で行います）。
+    優先順位は <b><code>antiraid</code> ロックダウン ＞ <code>verify</code> ＞ 防衛レーダー ＞ 警告エスカレーション</b>で、
+    上の機能が動いている間は、レーダーは証拠を追記するだけです。同じユーザー・同じ時間窓（30 分）は 1 件のインシデントに集約し、
+    すでに隔離 / タイムアウト中の対象には時間を積み増しません。
+  </p>
+</section>
+
+<section class="card">
+  <div class="card-head"><h2>基本設定</h2></div>
+  <form method="post" action="/guilds/{{ guild.id }}/radar" class="stack" data-confirm="この内容で防衛レーダーの設定を保存しますか？" data-dirty-form>
+    <input type="hidden" name="csrf" value="{{ csrf }}" />
+    <input type="hidden" name="revision" value="{{ settings.revision }}" />
+    <div class="form-grid">
+      <label class="check">
+        <input type="checkbox" name="enabled" value="1" {{ 'checked' if settings.enabled }} {% if not can_manage %}disabled{% endif %} />
+        <span>レーダーを有効にする（<code>enabled</code>・既定 OFF。ON にしただけでは自動処置はしません）</span>
+      </label>
+      <label class="check">
+        <input type="checkbox" name="shadow_mode" value="1" {{ 'checked' if settings.shadow_mode }} {% if not can_manage %}disabled{% endif %} />
+        <span>シャドウ運用（記録・キュー・フィードバックのみ。自動処置なし）</span>
+      </label>
+      <label class="field">
+        <span>プリセット</span>
+        <select name="preset" {% if not can_manage %}disabled{% endif %}>
+          {% for preset in radar_presets %}
+          <option value="{{ preset }}" {{ 'selected' if settings.preset == preset }}>{{ preset_labels[preset] }}</option>
+          {% endfor %}
+        </select>
+        <span class="hint">プリセットを保存すると、バンドのしきい値・動作・時間とシグナルの重みがそのプリセットの値に戻ります（個別に変えると「カスタム」になります）。</span>
+      </label>
+      <label class="field">
+        <span>ログ / 要確認キューのチャンネル</span>
+        <select name="log_channel_id" {% if not can_manage %}disabled{% endif %}>
+          <option value="">未設定（キューを投稿しない）</option>
+          {% for channel in channels %}
+          <option value="{{ channel.id }}" {{ 'selected' if settings.log_channel_id and settings.log_channel_id|string == channel.id|string }}>#{{ channel.name }}</option>
+          {% endfor %}
+          {% if settings.log_channel_id and settings.log_channel_id not in channels|map(attribute='id')|map('string')|list %}
+          <option value="{{ settings.log_channel_id }}" selected>ID {{ settings.log_channel_id }}（一覧にないチャンネル）</option>
+          {% endif %}
+        </select>
+        <span class="hint">要確認キュー・検知の通知を投稿するチャンネルです。Bot が投稿できるテキストチャンネルを選んでください。</span>
+      </label>
+      <label class="field">
+        <span>猶予時間（秒）</span>
+        <input type="number" name="grace_seconds" min="0" max="{{ max_grace_seconds }}" value="{{ settings.grace_seconds }}" {% if not can_manage %}disabled{% endif %} />
+        <span class="hint">入室からの観察猶予です（0〜{{ max_grace_seconds }} 秒）。この時間内は自動処置をせず、要確認キューに入れます（0 で即時の処置）。現在: {{ settings.grace_seconds }} 秒</span>
+      </label>
+    </div>
+    {% with name='exempt_role_ids', label='除外ロール（レーダーの対象外）', hint='このロールを持つ人は採点・処置の対象にしません（管理者/Mod の保護とは別に指定します）。', current_ids=settings.exempt_role_ids, extra_roles=extra_exempt_roles, size=5 %}
+    {% include "_role_multiselect.html" %}
+    {% endwith %}
+    {% with name='notify_role_ids', label='通知先メンター（キュー投稿時にメンション）', hint='キューを投稿するときにメンションするロールです（最大 10 個）。', current_ids=settings.notify_role_ids, extra_roles=extra_notify_roles, size=5 %}
+    {% include "_role_multiselect.html" %}
+    {% endwith %}
+
+    <h3>シグナル別の重み・ON/OFF</h3>
+    <table class="table">
+      <thead>
+        <tr><th>シグナル</th><th>カテゴリ</th><th>重み</th><th>使う</th><th>説明</th></tr>
+      </thead>
+      <tbody>
+        {% for signal in signals %}
+        <tr>
+          <td>{{ signal.label }}</td>
+          <td>{{ signal.category }}</td>
+          <td><input type="number" name="signal_{{ signal.key }}_weight" min="0" max="{{ max_signal_weight }}" value="{{ signal.weight }}" {% if not can_manage %}disabled{% endif %} /></td>
+          <td><input type="checkbox" name="signal_{{ signal.key }}_enabled" value="1" {{ 'checked' if signal.enabled }} {% if not can_manage %}disabled{% endif %} /></td>
+          <td class="muted small">{{ signal.description }}</td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+    <div class="form-grid">
+      {% for category, label in cap_labels.items() %}
+      <label class="field">
+        <span>{{ label }}のカテゴリ上限（0〜100 点）</span>
+        <input type="number" name="cap_{{ category }}" min="0" max="100" value="{{ category_caps[category] }}" {% if not can_manage %}disabled{% endif %} />
+      </label>
+      {% endfor %}
+    </div>
+    <p class="muted small">
+      カテゴリごとの上限（アカウント・参加速度・認証・履歴）を超えた分は加算しません。
+      加算した点数は 24 時間で 0 点になるよう減衰します（根拠と有効期限はキューに表示します）。
+    </p>
+
+    <h3>確信度バンド（低 / 中 / 高）</h3>
+    {% for band in bands %}
+    <div class="card">
+      <div class="card-head">
+        <h4>{{ band.label }}バンド</h4>
+        <span class="badge">{{ band.action_label }}</span>
+      </div>
+      <div class="form-grid">
+        <label class="check">
+          <input type="checkbox" name="band_{{ band.band }}_enabled" value="1" {{ 'checked' if band.enabled }} {% if not can_manage %}disabled{% endif %} />
+          <span>このバンドを有効にする</span>
+        </label>
+        <label class="field">
+          <span>しきい値（{{ band.label }}・1〜100）</span>
+          <input type="number" name="band_{{ band.band }}_threshold" min="1" max="100" value="{{ band.threshold }}" {% if not can_manage %}disabled{% endif %} />
+          <span class="hint">低 &lt; 中 &lt; 高 になるようにしてください。</span>
+        </label>
+        <label class="field">
+          <span>動作</span>
+          <select name="band_{{ band.band }}_action" {% if not can_manage %}disabled{% endif %}>
+            {% for action in radar_actions %}
+            <option value="{{ action.value }}" {{ 'selected' if band.action == action.value }}>{{ action.label }}</option>
+            {% endfor %}
+          </select>
+        </label>
+        <label class="field">
+          <span>継続時間（秒・隔離 / タイムアウトのとき）</span>
+          <input type="number" name="band_{{ band.band }}_duration_seconds" min="0" max="{{ max_duration_seconds }}" value="{{ band.duration_seconds or 0 }}" {% if not can_manage %}disabled{% endif %} />
+          <span class="hint">0 = 時間を設定しない（隔離は解除するまで / タイムアウトは行わない）。現在: {{ band.duration_label or 'なし' }}</span>
+        </label>
+        <label class="check">
+          <input type="checkbox" name="band_{{ band.band }}_auto_release" value="1" {{ 'checked' if band.auto_release }} {% if not can_manage %}disabled{% endif %} />
+          <span>時間経過で自動解除する</span>
+        </label>
+        <label class="check">
+          <input type="checkbox" name="band_{{ band.band }}_require_mod_approval" value="1" {{ 'checked' if band.require_mod_approval }} {% if not can_manage %}disabled{% endif %} />
+          <span>Mod の承認を待つ（要確認キューに入れる）</span>
+        </label>
+        <label class="field">
+          <span>このバンドの通知先（未設定なら全体のログチャンネル）</span>
+          <select name="band_{{ band.band }}_notify_channel_id" {% if not can_manage %}disabled{% endif %}>
+            <option value="">全体のログチャンネルを使う</option>
+            {% for channel in channels %}
+            <option value="{{ channel.id }}" {{ 'selected' if band.notify_channel_id and band.notify_channel_id|string == channel.id|string }}>#{{ channel.name }}</option>
+            {% endfor %}
+            {% if band.notify_channel_id and band.notify_channel_id not in channels|map(attribute='id')|map('string')|list %}
+            <option value="{{ band.notify_channel_id }}" selected>ID {{ band.notify_channel_id }}（一覧にないチャンネル）</option>
+            {% endif %}
+          </select>
+        </label>
+      </div>
+    </div>
+    {% endfor %}
+    <div class="actions">
+      <button type="submit" {% if not can_manage %}disabled{% endif %}>設定を保存する</button>
+    </div>
+  </form>
+</section>
+
+<section class="card">
+  <div class="card-head"><h2>シミュレーションプレビュー</h2></div>
+  <p class="muted">
+    保存済みの設定を、直近の参加記録（生の事実）に当て直して、各バンドに何人入るかを計算します。
+    設定を変えた結果を見たいときは、先に上のフォームで保存してから実行してください（Discord には何も送りません）。
+  </p>
+  <form method="post" action="/guilds/{{ guild.id }}/radar/simulate" class="actions">
+    <input type="hidden" name="csrf" value="{{ csrf }}" />
+    <button type="submit" class="secondary">直近の参加記録でプレビューする</button>
+  </form>
+  {% if simulation %}
+  <table class="table">
+    <thead><tr><th>バンド</th><th>人数</th></tr></thead>
+    <tbody>
+      {% for band, label, count in simulation.band_counts %}
+      <tr><td>{{ label }}</td><td>{{ count }} 人</td></tr>
+      {% endfor %}
+    </tbody>
+  </table>
+  <p class="muted small">
+    対象: {{ simulation.total }} 件の参加記録{% if simulation.capped %}（直近 200 件まで。それより前は数えていません）{% endif %}。
+  </p>
+  {% if simulation.samples %}
+  <table class="table">
+    <thead><tr><th>ユーザー</th><th>参加</th><th>スコア</th><th>バンド</th><th>根拠</th></tr></thead>
+    <tbody>
+      {% for sample in simulation.samples[:20] %}
+      <tr>
+        <td><code>{{ sample.user_id }}</code></td>
+        <td>{{ sample.joined_at }}</td>
+        <td>{{ sample.score }} 点</td>
+        <td>{{ sample.band }}</td>
+        <td class="muted small">{{ sample.lines | join(' / ') }}</td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+  <p class="muted small">最新 20 件だけを表示しています。</p>
+  {% endif %}
+  {% else %}
+  <p class="muted">まだプレビューしていません（レーダーが無効でも参加記録は残ります）。</p>
+  {% endif %}
+</section>
+
+<section class="card">
+  <div class="card-head">
+    <h2>要確認キュー</h2>
+    <span class="badge">{{ queue|length }} 件</span>
+  </div>
+  {% if queue %}
+  <table class="table">
+    <thead><tr><th>#</th><th>日時</th><th>対象</th><th>スコア</th><th>バンド</th><th>動作</th><th>状態</th><th>根拠</th></tr></thead>
+    <tbody>
+      {% for item in queue %}
+      <tr>
+        <td>{{ item.id }}</td>
+        <td>{{ item.created_at }}</td>
+        <td><code>{{ item.user_id }}</code></td>
+        <td>{{ item.score }} 点</td>
+        <td>{{ item.band_label }}</td>
+        <td>{{ item.action_label }}</td>
+        <td>{{ item.status_label }}</td>
+        <td class="muted small">{{ item.signal_lines | join(' / ') }}</td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+  <p class="muted small">
+    キューの操作（承認して処置 / 問題なし / 詳細根拠）は、Discord のログチャンネルに投稿されたメッセージのボタンから行います
+    （Discord のメンバーへの処置は Bot 側で実行者と階層を確かめてから実行します）。シャドウ運用中の「承認」はフィードバックだけを記録し、処置は行いません。
+  </p>
+  {% else %}
+  <p class="muted">いま対応が必要なインシデントはありません。</p>
+  {% endif %}
+</section>
+
+<section class="card">
+  <div class="card-head"><h2>監査ログ（設定変更・キューの判断）</h2></div>
+  {% if audit %}
+  <table class="table">
+    <thead><tr><th>日時</th><th>操作</th><th>実行者</th><th>概要</th><th>変更点</th></tr></thead>
+    <tbody>
+      {% for entry in audit %}
+      <tr>
+        <td>{{ entry.created_at }}</td>
+        <td><code>{{ entry.action }}</code></td>
+        <td>{{ entry.actor_name or entry.actor_id or '—' }}</td>
+        <td>{{ entry.summary }}</td>
+        <td class="muted small">{{ entry.changes | join(' / ') }}</td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+  {% else %}
+  <p class="muted">まだ記録がありません。</p>
+  {% endif %}
+</section>
+{% endblock %}

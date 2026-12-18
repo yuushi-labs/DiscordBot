@@ -17,7 +17,7 @@ from typing import Any
 
 import aiosqlite
 
-SCHEMA_VERSION = 28
+SCHEMA_VERSION = 29
 
 SCHEMA_V1 = """
 CREATE TABLE IF NOT EXISTS schema_version (
@@ -991,6 +991,144 @@ CREATE TABLE IF NOT EXISTS setup_blocked (
 """
 
 
+# v29: サーバー防衛レーダー（第 1 弾・自サーバー内シグナル集約と確信度バンド設定）。
+#
+# - `radar_settings` はギルドごとに 1 件。既定は **無効（`enabled = 0`）＋シャドウ運用
+#   （`shadow_mode = 1`）** で、明示的に ON にしたサーバーだけが動く。シグナルの重みは
+#   JSON（`{"new_account": {"weight": 25, "enabled": true}, ...}`）で持ち、キーの追加
+#   （第 2 弾以降のシグナル）で列を増やさずに済ませる。`revision` は設定の世代で、
+#   Discord パネル / Web の同時編集を検知する。
+# - `radar_bands` は 低 / 中 / 高 の 1 行ずつ（`PRIMARY KEY (guild_id, band)`）。しきい値・
+#   動作・継続時間・自動解除・Mod 承認・通知先を持つ。**キック / BAN は持たない**（第 1 弾の
+#   安全側の原則。処置はキューから Mod が手動で行う）。
+# - `radar_incidents` は「同一ユーザー・同一時間窓」で 1 件に集約する
+#   （`UNIQUE (guild_id, user_id, window_key)`）。同じ参加が二重に評価されても（再起動・
+#   イベントの再送）インシデントを増やさず、`radar_evidence` に証拠を追記するだけにする。
+#   キューに投稿したメッセージの ID を持ち、`custom_id` に動的な値を埋めずに
+#   `message_id` からインシデントを引けるようにする（再起動後もボタンが動く）。
+# - `radar_evidence` は根拠の 1 行 1 シグナル（点数・説明・出典・有効期限）。
+#   `incident_id` で引き、時間減衰（`DECAY_SECONDS`）を反映した点数をインシデントへ書き戻す。
+# - `radar_join_events` は**生の事実**（アカウント年齢・同時参加数など）を残し、Web の
+#   シミュレーションプレビューが新しい重みを当て直せるようにする（`UNIQUE (guild_id,
+#   user_id, joined_at)` で同じ参加を二度数えない）。
+# - `radar_audit_logs` はパネル / Web からの設定変更とキューの判断の監査ログ。
+# - `radar_releases` は時間付きの隔離（`auto_release`）の解除予定。再起動しても
+#   `due_releases()` で期限到来分を拾えるよう DB に残し、解除できたものだけ `done` にする。
+SCHEMA_V29 = """
+CREATE TABLE IF NOT EXISTS radar_settings (
+    guild_id         INTEGER PRIMARY KEY,
+    enabled          INTEGER NOT NULL DEFAULT 0,
+    shadow_mode      INTEGER NOT NULL DEFAULT 1,
+    preset           TEXT    NOT NULL DEFAULT 'standard',
+    exempt_role_ids  TEXT    NOT NULL DEFAULT '[]',
+    log_channel_id   INTEGER,
+    notify_role_ids  TEXT    NOT NULL DEFAULT '[]',
+    grace_seconds    INTEGER NOT NULL DEFAULT 600,
+    signal_weights   TEXT    NOT NULL DEFAULT '{}',
+    category_caps    TEXT    NOT NULL DEFAULT '{}',
+    revision         INTEGER NOT NULL DEFAULT 1,
+    created_at       TEXT    NOT NULL,
+    updated_at       TEXT    NOT NULL,
+    updated_by       INTEGER
+);
+CREATE TABLE IF NOT EXISTS radar_bands (
+    guild_id             INTEGER NOT NULL,
+    band                 TEXT    NOT NULL,
+    enabled              INTEGER NOT NULL DEFAULT 1,
+    threshold            INTEGER NOT NULL,
+    action               TEXT    NOT NULL,
+    duration_seconds     INTEGER,
+    auto_release         INTEGER NOT NULL DEFAULT 1,
+    require_mod_approval INTEGER NOT NULL DEFAULT 0,
+    notify_channel_id    INTEGER,
+    PRIMARY KEY (guild_id, band)
+);
+CREATE TABLE IF NOT EXISTS radar_incidents (
+    id               INTEGER PRIMARY KEY AUTOINCREMENT,
+    guild_id         INTEGER NOT NULL,
+    user_id          INTEGER NOT NULL,
+    window_key       TEXT    NOT NULL,
+    score            INTEGER NOT NULL DEFAULT 0,
+    band             TEXT    NOT NULL DEFAULT 'none',
+    status           TEXT    NOT NULL DEFAULT 'open',
+    queued           INTEGER NOT NULL DEFAULT 0,
+    shadow           INTEGER NOT NULL DEFAULT 1,
+    action           TEXT    NOT NULL DEFAULT 'log_only',
+    duration_seconds INTEGER,
+    facts            TEXT    NOT NULL DEFAULT '{}',
+    signals          TEXT    NOT NULL DEFAULT '[]',
+    feedback         TEXT,
+    feedback_by      INTEGER,
+    decided_by       INTEGER,
+    decided_at       TEXT,
+    channel_id       INTEGER,
+    message_id       INTEGER,
+    created_at       TEXT    NOT NULL,
+    updated_at       TEXT    NOT NULL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_radar_incidents_window
+    ON radar_incidents (guild_id, user_id, window_key);
+CREATE INDEX IF NOT EXISTS idx_radar_incidents_queue
+    ON radar_incidents (guild_id, status, queued, created_at);
+CREATE INDEX IF NOT EXISTS idx_radar_incidents_message
+    ON radar_incidents (message_id);
+CREATE TABLE IF NOT EXISTS radar_evidence (
+    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+    incident_id  INTEGER NOT NULL,
+    guild_id     INTEGER NOT NULL,
+    user_id      INTEGER NOT NULL,
+    signal       TEXT    NOT NULL,
+    points       INTEGER NOT NULL DEFAULT 0,
+    detail       TEXT    NOT NULL DEFAULT '',
+    source       TEXT    NOT NULL DEFAULT '',
+    expires_at   TEXT,
+    created_at   TEXT    NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_radar_evidence_incident
+    ON radar_evidence (incident_id, created_at);
+CREATE TABLE IF NOT EXISTS radar_join_events (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    guild_id   INTEGER NOT NULL,
+    user_id    INTEGER NOT NULL,
+    joined_at  TEXT    NOT NULL,
+    facts      TEXT    NOT NULL DEFAULT '{}',
+    created_at TEXT    NOT NULL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_radar_join_events_once
+    ON radar_join_events (guild_id, user_id, joined_at);
+CREATE INDEX IF NOT EXISTS idx_radar_join_events_recent
+    ON radar_join_events (guild_id, created_at);
+CREATE TABLE IF NOT EXISTS radar_releases (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    guild_id    INTEGER NOT NULL,
+    incident_id INTEGER NOT NULL,
+    user_id     INTEGER NOT NULL,
+    action      TEXT    NOT NULL,
+    role_id     INTEGER,
+    release_at  TEXT    NOT NULL,
+    status      TEXT    NOT NULL DEFAULT 'pending',
+    created_at  TEXT    NOT NULL,
+    updated_at  TEXT    NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_radar_releases_due
+    ON radar_releases (status, release_at);
+CREATE INDEX IF NOT EXISTS idx_radar_releases_incident
+    ON radar_releases (incident_id);
+CREATE TABLE IF NOT EXISTS radar_audit_logs (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    guild_id   INTEGER NOT NULL,
+    action     TEXT    NOT NULL,
+    actor_id   INTEGER,
+    actor_name TEXT    NOT NULL DEFAULT '',
+    summary    TEXT    NOT NULL DEFAULT '',
+    changes    TEXT    NOT NULL DEFAULT '[]',
+    created_at TEXT    NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_radar_audit_logs_recent
+    ON radar_audit_logs (guild_id, created_at);
+"""
+
+
 MIGRATIONS: tuple[tuple[int, str], ...] = (
     (1, SCHEMA_V1),
     (2, SCHEMA_V2),
@@ -1020,6 +1158,7 @@ MIGRATIONS: tuple[tuple[int, str], ...] = (
     (26, SCHEMA_V26),
     (27, SCHEMA_V27),
     (28, SCHEMA_V28),
+    (29, SCHEMA_V29),
 )
 
 

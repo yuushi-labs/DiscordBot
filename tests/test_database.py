@@ -59,6 +59,13 @@ EXPECTED_TABLES = {
     "warn_rule_firings",
     "setup_assets",
     "setup_blocked",
+    "radar_settings",
+    "radar_bands",
+    "radar_incidents",
+    "radar_evidence",
+    "radar_join_events",
+    "radar_audit_logs",
+    "radar_releases",
 }
 
 
