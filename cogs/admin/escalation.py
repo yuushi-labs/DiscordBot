@@ -102,6 +102,7 @@ class WarnEscalationMixin(AdminBase):
             if line is not None:
                 finished = True
                 return line
+            assert target is not None
             # キック・BAN はサーバーから外れると DM を送れなくなるため、処置の**前**に知らせる。
             # タイムアウトは（すでに長いタイムアウト中なら処置しないので）成功したあとに知らせる。
             pre_notice = rule.action in (moderation.ACTION_KICK, moderation.ACTION_BAN)
@@ -118,6 +119,7 @@ class WarnEscalationMixin(AdminBase):
                 if line is not None:
                     finished = True
                     return line + notice_note
+                assert target is not None
             action_started = True
             action_status, failure = await self._run_escalation_action(
                 guild, target, rule=rule, reason_text=reason_text

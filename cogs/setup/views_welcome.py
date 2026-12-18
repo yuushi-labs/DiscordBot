@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import logging
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any, cast
 
 import discord
 
@@ -35,14 +35,14 @@ class WelcomeMessagesModal(discord.ui.Modal, title="ウェルカムメッセー�
         # （触っていない項目で、開いている間に別の管理者が変えた文面を古い値へ戻さない）。
         self._original_join = settings.join_message
         self._original_leave = settings.leave_message
-        self.join_message = discord.ui.TextInput(
+        self.join_message: discord.ui.TextInput[Any] = discord.ui.TextInput(
             label="入室メッセージ",
             default=settings.join_message,
             style=discord.TextStyle.paragraph,
             max_length=welcome_service.MAX_MESSAGE,
             required=True,
         )
-        self.leave_message = discord.ui.TextInput(
+        self.leave_message: discord.ui.TextInput[Any] = discord.ui.TextInput(
             label="退室メッセージ",
             default=settings.leave_message,
             style=discord.TextStyle.paragraph,
@@ -59,7 +59,7 @@ class WelcomeMessagesModal(discord.ui.Modal, title="ウェルカムメッセー�
             return
         join_message = str(self.join_message.value)
         leave_message = str(self.leave_message.value)
-        fields: dict[str, object] = {}
+        fields: dict[str, Any] = {}
         if join_message != self._original_join:
             fields["join_message"] = join_message
         if leave_message != self._original_leave:
@@ -118,7 +118,7 @@ class WelcomeSetupView(discord.ui.View):
     def __init__(self, bot: DiscordBot) -> None:
         super().__init__(timeout=None)
         self.bot = bot
-        self.channel_select = discord.ui.ChannelSelect(
+        self.channel_select: discord.ui.ChannelSelect[Any] = discord.ui.ChannelSelect(
             channel_types=[discord.ChannelType.text],
             custom_id="setup:welcome:channel",
             placeholder="通知チャンネルを選択",
@@ -126,7 +126,7 @@ class WelcomeSetupView(discord.ui.View):
             max_values=1,
             row=0,
         )
-        self.channel_select.callback = self._on_channel
+        cast(Any, self.channel_select).callback = self._on_channel
         self.add_item(self.channel_select)
 
     @discord.ui.button(
@@ -187,6 +187,7 @@ class WelcomeSetupView(discord.ui.View):
     async def edit_messages(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
         if not await ensure_setup_operator(interaction):
             return
+        assert interaction.guild is not None
         settings = await welcome_service.get_settings(self.bot.db, interaction.guild.id)
         await interaction.response.send_modal(WelcomeMessagesModal(self.bot, settings))
 
@@ -199,6 +200,7 @@ class WelcomeSetupView(discord.ui.View):
     async def back(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
         if not await ensure_setup_operator(interaction):
             return
+        assert interaction.guild is not None
         # ダッシュボードの集計を読む前に応答を確定させる（3 秒の期限切れ対策）。
         await interaction.response.defer()
         # ダッシュボード View はこのモジュールの View を参照するため、循環 import を避けて

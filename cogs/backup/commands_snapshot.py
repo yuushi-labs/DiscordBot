@@ -12,6 +12,7 @@ from cogs.ui import (
     ephemeral_public_enabled,
     error_embed,
     field,
+    hybrid_group,
     info_embed,
     personal_reply,
     snapshot_payload,
@@ -40,7 +41,7 @@ logger = logging.getLogger(__name__)
 class SnapshotCommandsMixin(BackupMixinBase):
     """`/backup` グループとスナップショットの作成・一覧・詳細。"""
 
-    @commands.hybrid_group(
+    @hybrid_group(
         name="backup",
         description="サーバー構成のバックアップを保存・確認・削除します（最大3つ）。",
         invoke_without_command=True,

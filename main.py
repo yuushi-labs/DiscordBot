@@ -9,7 +9,7 @@ import os
 import sys
 from collections.abc import Mapping, Sequence
 from contextlib import suppress
-from typing import Any
+from typing import Any, cast
 
 import discord
 import uvicorn
@@ -167,6 +167,11 @@ def build_web_server(
     return uvicorn.Server(config)
 
 
+def _get_cog(bot: commands.Bot, name: str) -> Any:
+    """Web 連携用に Cog を Any として返す（Cog ごとの独自メソッドを呼ぶため）。"""
+    return bot.get_cog(name)
+
+
 def _cog_for_web_action(bot: commands.Bot, module: str) -> Any:
     """Web から設定を変えたあとに、その機能の Bot 側キャッシュを捨てる Cog を返す。"""
     names = {"levels": "Levels", "sticky": "Sticky"}
@@ -184,7 +189,7 @@ async def web_action(bot: DiscordBot, name: str, payload: dict[str, Any]) -> dic
     """
     guild_id = int(payload.get("guild_id") or 0)
     if name == "levels.set_enabled":
-        cog = bot.get_cog("Levels")
+        cog = _get_cog(bot, "Levels")
         if cog is None:
             raise RuntimeError("レベル機能の Cog が読み込まれていません。")
         # コマンドと同じロック・キャッシュ・OFF 時のバッファ破棄を通す（未確定 XP を捨てる）。
@@ -230,24 +235,24 @@ async def web_action(bot: DiscordBot, name: str, payload: dict[str, Any]) -> dic
             return {"checked": True, "problem": None}
 
         if name == "starboard.check_source":
-            cog = bot.get_cog("Starboard")
+            cog = _get_cog(bot, "Starboard")
             if cog is None:
                 return {"checked": False, "problem": "スターボードの Cog が読み込まれていません。"}
             return {"checked": True, "problem": cog._target_problem(channel, guild)}
-        cog = bot.get_cog("Sticky")
+        cog = _get_cog(bot, "Sticky")
         if cog is None:
             return {"checked": False, "problem": "固定メッセージの Cog が読み込まれていません。"}
         return {"checked": True, "problem": cog.web_channel_problem(guild_id, channel_id)}
 
     if name == "sticky.sync":
-        cog = bot.get_cog("Sticky")
+        cog = _get_cog(bot, "Sticky")
         if cog is None:
             return {"ok": False, "reason": "固定メッセージの Cog が読み込まれていません。"}
-        channel_id = payload.get("channel_id")
-        return await cog.web_sync(guild_id, channel_id=int(channel_id) if channel_id else None)
+        sync_channel_id = payload.get("channel_id")
+        return await cog.web_sync(guild_id, channel_id=int(sync_channel_id) if sync_channel_id else None)
 
     if name == "sticky.delete":
-        cog = bot.get_cog("Sticky")
+        cog = _get_cog(bot, "Sticky")
         if cog is None:
             return {"ok": False, "reason": "固定メッセージの Cog が読み込まれていません。"}
         return await cog.web_delete(
@@ -259,7 +264,7 @@ async def web_action(bot: DiscordBot, name: str, payload: dict[str, Any]) -> dic
         )
 
     if name in {"verify.publish", "verify.delete"}:
-        cog = bot.get_cog("Verify")
+        cog = _get_cog(bot, "Verify")
         if cog is None:
             raise RuntimeError("認証パネルの Cog が読み込まれていません。")
         if name == "verify.publish":
@@ -271,7 +276,7 @@ async def web_action(bot: DiscordBot, name: str, payload: dict[str, Any]) -> dic
         return await cog.web_delete(guild_id, actor_id=payload.get("actor_id"))
 
     if name in {"giveaway.create", "giveaway.edit", "giveaway.end", "giveaway.reroll"}:
-        cog = bot.get_cog("Giveaway")
+        cog = _get_cog(bot, "Giveaway")
         if cog is None:
             raise RuntimeError("抽選の Cog が読み込まれていません。")
         actor_id = payload.get("actor_id")
@@ -307,7 +312,7 @@ async def web_action(bot: DiscordBot, name: str, payload: dict[str, Any]) -> dic
         return await cog.web_reroll(guild_id, message_id, actor_id=actor_id, actor_name=actor_name)
 
     if name == "announce.test":
-        cog = bot.get_cog("Announce")
+        cog = _get_cog(bot, "Announce")
         if cog is None:
             raise RuntimeError("定期アナウンスの Cog が読み込まれていません。")
         return await cog.send_now(
@@ -388,7 +393,8 @@ class DiscordBot(commands.Bot):
         self.restart_requested: bool = False
 
     async def setup_hook(self) -> None:
-        self.tree.on_error = self.on_tree_error
+        # discord.py の型では `on_error` はメソッドなので、フック差し替えは Any 経由で行う。
+        cast(Any, self.tree).on_error = self.on_tree_error
         await self.db.connect()
         self.db_ready.set()
         for extension in INITIAL_COGS:
@@ -603,7 +609,8 @@ async def main() -> None:
     # 新しいバージョンで増えた設定項目を、起動前に `.env` へ補っておく（既存の値は変えない）。
     sync_env_at_startup()
     settings = load_settings()
-    discord.utils.setup_logging(level=settings.log_level)
+    # `setup_logging` の型は int だが、`logging.setLevel` は "INFO" のような名前も受け付ける。
+    discord.utils.setup_logging(level=cast(int, settings.log_level))
     bot = DiscordBot(settings=settings, db=Database(settings.db_path))
     async with bot:
         await run_bot_and_web(bot, settings)

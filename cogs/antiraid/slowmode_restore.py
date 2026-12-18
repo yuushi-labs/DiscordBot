@@ -81,6 +81,12 @@ class SlowmodeMixin(AntiRaidBase):
             logger.info("スローモードが変更済みのため自動復元しません channel=%s", guard.channel_id)
             await self._close_guard(guard)
             return False
+        if not isinstance(
+            channel,
+            (discord.TextChannel, discord.VoiceChannel, discord.StageChannel, discord.ForumChannel, discord.Thread),
+        ):
+            await self._close_guard(guard)
+            return False
         try:
             await channel.edit(
                 slowmode_delay=slowmode.restore_delay(guard),
@@ -130,7 +136,9 @@ class SlowmodeMixin(AntiRaidBase):
         for key in idle:
             self._channel_recent.pop(key, None)
         # 後回し中の加算（`_deferred_cross`）は判定中のハンドラが持つので、時刻で消さない。
-        for mapping in (self._cross_alert, self._cross_heat):
-            for key, stamp in list(mapping.items()):
-                if now - stamp > _CHANNEL_HISTORY_IDLE_SECONDS:
-                    mapping.pop(key, None)
+        for alert_key, stamp in list(self._cross_alert.items()):
+            if now - stamp > _CHANNEL_HISTORY_IDLE_SECONDS:
+                self._cross_alert.pop(alert_key, None)
+        for heat_key, stamp in list(self._cross_heat.items()):
+            if now - stamp > _CHANNEL_HISTORY_IDLE_SECONDS:
+                self._cross_heat.pop(heat_key, None)

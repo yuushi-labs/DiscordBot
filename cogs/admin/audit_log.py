@@ -41,7 +41,7 @@ class AuditLogMixin(AdminBase):
             return
         embed = discord.Embed(
             title="メッセージ削除",
-            description=f"チャンネル: {message.channel.mention}\n投稿者: {message.author.mention}",
+            description=f"チャンネル: {getattr(message.channel, 'mention', message.channel)}\n投稿者: {message.author.mention}",
             color=COLOR_DELETE,
         )
         if message.content:
@@ -54,7 +54,7 @@ class AuditLogMixin(AdminBase):
             return
         embed = info_embed(
             "メッセージ編集",
-            f"チャンネル: {after.channel.mention}\n投稿者: {after.author.mention}\n[メッセージへ飛ぶ]({after.jump_url})",
+            f"チャンネル: {getattr(after.channel, 'mention', after.channel)}\n投稿者: {after.author.mention}\n[メッセージへ飛ぶ]({after.jump_url})",
         )
         field(embed, "変更前", before.content[:1000] or "（なし）", inline=False)
         field(embed, "変更後", after.content[:1000] or "（なし）", inline=False)

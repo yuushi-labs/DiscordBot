@@ -8,7 +8,7 @@ import discord
 from discord import app_commands
 from discord.ext import commands
 
-from cogs.ui import error_embed, field, info_embed, success_embed, warning_embed
+from cogs.ui import error_embed, field, hybrid_group, info_embed, success_embed, warning_embed
 from services import tempvoice as tempvoice_service
 from services import view_state
 
@@ -22,7 +22,7 @@ logger = logging.getLogger(__name__)
 class CommandsMixin(TempVoiceBase):
     """`/tempvoice` グループと、設定の削除の確認ハンドラ。"""
 
-    @commands.hybrid_group(
+    @hybrid_group(
         name="tempvoice",
         description="自動ボイスチャンネル（ハブ VC に入ると自分の部屋ができる機能）を設定します。",
         invoke_without_command=True,
@@ -364,12 +364,12 @@ class CommandsMixin(TempVoiceBase):
         async with self._guild_lock(guild.id):
             rooms = await tempvoice_service.list_rooms(self.bot.db, guild.id)
             for room in rooms:
-                state, channel = await self.lookup_voice_channel(guild, room.channel_id)
-                if state is ChannelLookup.UNKNOWN:
+                lookup_state, channel = await self.lookup_voice_channel(guild, room.channel_id)
+                if lookup_state is ChannelLookup.UNKNOWN:
                     # 実在するか確かめられない。行を残して、次の掃除・削除で確かめる。
                     failed.append(room.name or str(room.channel_id))
                     continue
-                if state is ChannelLookup.FOUND and not await self.delete_channel(
+                if lookup_state is ChannelLookup.FOUND and not await self.delete_channel(
                     channel, reason=f"自動ボイスチャンネルの削除（{actor}）"
                 ):
                     failed.append(room.name or str(room.channel_id))

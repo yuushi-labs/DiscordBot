@@ -37,6 +37,8 @@ class DetectionReleaseView(discord.ui.View):
     async def release(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
         if not await ensure_moderator(interaction):
             return
+        assert interaction.guild is not None
+        assert interaction.message is not None
         state = await view_state.get(self.bot.db, interaction.message.id)
         if state is None or state.kind != "detection_alert":
             await interaction.response.send_message(

@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING, Any
 import discord
 from discord.ext import commands
 
+from cogs.ui import hybrid_command
 from services import setup_sessions, tuning
 from services.guild_settings import get_settings, has_settings
 
@@ -58,11 +59,12 @@ class Setup(commands.Cog):
         except Exception:  # noqa: BLE001 - 終了処理を止めない
             logger.exception("古いセットアップセッションの掃除に失敗しました")
 
-    @commands.hybrid_command(name="setup", description="日本語ウィザードで Bot を初期設定します。")
+    @hybrid_command(name="setup", description="日本語ウィザードで Bot を初期設定します。")
     @commands.guild_only()
     @commands.has_guild_permissions(manage_guild=True)
     async def setup_command(self, ctx: commands.Context) -> None:
         await ctx.defer()
+        assert ctx.guild is not None
         configured = await has_settings(self.bot.db, ctx.guild.id)
         if configured:
             embed, view = await _dashboard_message(self.bot, ctx.guild)

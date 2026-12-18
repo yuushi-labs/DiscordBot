@@ -459,23 +459,23 @@ async def apply_restore_plan(
                 continue
             outcome.overwrites += 1
 
-    for spec in plan.categories:
-        await apply_channel(spec)
-    for spec in plan.channels:
-        await apply_channel(spec)
+    for category_spec in plan.categories:
+        await apply_channel(category_spec)
+    for channel_spec in plan.channels:
+        await apply_channel(channel_spec)
 
     # 5. 位置調整（作成した分も含めて最後にまとめて並べる）
     role_moves: list[tuple[int, Any]] = []
-    for spec in plan.roles:
-        role = resolved_roles.get(spec.backup_id)
-        if role is None or spec.position is None:
+    for role_spec in plan.roles:
+        role = resolved_roles.get(role_spec.backup_id)
+        if role is None or role_spec.position is None:
             continue
         top = bot_top_position()
-        if top is not None and spec.position >= top:
+        if top is not None and role_spec.position >= top:
             continue
-        if _to_int_or_none(getattr(role, "position", None)) == spec.position:
+        if _to_int_or_none(getattr(role, "position", None)) == role_spec.position:
             continue
-        role_moves.append((spec.position, role))
+        role_moves.append((role_spec.position, role))
     role_limit = max(0, len(getattr(guild, "roles", []) or []) - 1)
     for position, role in sorted(role_moves, key=lambda item: item[0]):
         if position > role_limit:
@@ -494,15 +494,15 @@ async def apply_restore_plan(
         outcome.positions += 1
 
     channel_moves: list[tuple[int, Any]] = []
-    for spec in plan.channel_items():
-        channel = resolved_channels.get(spec.backup_id)
-        if channel is None and spec.current_id is not None:
-            channel = channels.get(int(spec.current_id))
-        if channel is None or spec.position is None:
+    for channel_spec in plan.channel_items():
+        channel = resolved_channels.get(channel_spec.backup_id)
+        if channel is None and channel_spec.current_id is not None:
+            channel = channels.get(int(channel_spec.current_id))
+        if channel is None or channel_spec.position is None:
             continue
-        if _to_int_or_none(getattr(channel, "position", None)) == spec.position:
+        if _to_int_or_none(getattr(channel, "position", None)) == channel_spec.position:
             continue
-        channel_moves.append((spec.position, channel))
+        channel_moves.append((channel_spec.position, channel))
     for position, channel in sorted(channel_moves, key=lambda item: item[0]):
         if not can_manage_channels(channel):
             outcome.add_failure("チャンネルの位置", reason="Bot にチャンネルの管理権限がありません")

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import logging
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any, Protocol, cast
 
 import discord
 
@@ -45,6 +45,12 @@ if TYPE_CHECKING:
     from main import DiscordBot
 
 logger = logging.getLogger(__name__)
+
+
+class _LevelsCog(Protocol):
+    async def apply_enabled_change(
+        self, guild_id: int, *, enabled: bool | None, actor_id: int, actor_name: str
+    ) -> tuple[bool, bool]: ...
 
 
 async def _dashboard_message(bot: DiscordBot, guild: discord.Guild) -> tuple[discord.Embed, DashboardView]:
@@ -89,17 +95,17 @@ class NumbersModal(discord.ui.Modal, title="数値詳細（暫定値の上書き
             },
             **(overrides.get("thresholds") or {}),
         }
-        self.decay = discord.ui.TextInput(
+        self.decay: discord.ui.TextInput[Any] = discord.ui.TextInput(
             label="減衰量（Heat / 分）",
             default=str(overrides.get("decay_per_minute", tuning.HEAT_DECAY_PER_MINUTE)),
             required=True,
         )
-        self.weight_input = discord.ui.TextInput(
+        self.weight_input: discord.ui.TextInput[Any] = discord.ui.TextInput(
             label="配点（招待,@everyone,大量メンション,絵文字,リンク）",
             default=",".join(str(weights.get(key, 0)) for key in _WEIGHT_KEYS),
             required=True,
         )
-        self.threshold_input = discord.ui.TextInput(
+        self.threshold_input: discord.ui.TextInput[Any] = discord.ui.TextInput(
             label="しきい値（削除,警告,タイムアウト,隔離,Kick,BAN）",
             default=",".join(str(round(thresholds.get(key, 0), 2)) for key in _THRESHOLD_KEYS),
             required=True,
@@ -111,6 +117,7 @@ class NumbersModal(discord.ui.Modal, title="数値詳細（暫定値の上書き
     async def on_submit(self, interaction: discord.Interaction) -> None:
         if not await ensure_setup_operator(interaction):
             return
+        assert interaction.guild is not None
         try:
             # 数値の形式・個数・有限性・上限の基準は Web と同じ（`services/settings_validation.py`）。
             overrides = settings_validation.parse_heat_inputs(
@@ -169,6 +176,7 @@ class ChecklistView(discord.ui.View):
     async def preflight(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
         if not await ensure_setup_operator(interaction):
             return
+        assert interaction.guild is not None
         # 既存の設定をまとめて読むため、先に応答を確定させる（3 秒の期限切れ対策）。
         await interaction.response.defer()
         try:
@@ -199,6 +207,7 @@ class ChecklistView(discord.ui.View):
     async def refresh(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
         if not await ensure_setup_operator(interaction):
             return
+        assert interaction.guild is not None
         await interaction.response.defer()
         try:
             checklist = await _build_checklist(self.bot, interaction.guild)
@@ -224,6 +233,7 @@ class ChecklistView(discord.ui.View):
         """ダッシュボードへ戻る（押下のたびに権限を再確認し、共有メッセージに診断結果を出さない）。"""
         if not await ensure_setup_operator(interaction):
             return
+        assert interaction.guild is not None
         await interaction.response.defer()
         # 戻り先は**この操作を行った人だけに見える**メッセージ（ephemeral）のままにし、
         # ロール名・非公開チャンネル名を含む診断結果を公開チャンネルへ出さない。
@@ -254,7 +264,9 @@ class ChecklistView(discord.ui.View):
                 view=ChecklistView(self.bot),
             )
         except Exception:
-            logger.exception("ダッシュボードのエラー表示を更新できませんでした guild=%s", interaction.guild.id)
+            logger.exception(
+                "ダッシュボードのエラー表示を更新できませんでした guild=%s", getattr(interaction.guild, "id", None)
+            )
 
 
 # --------------------------------------------------------------------------- #
@@ -271,6 +283,7 @@ class DashboardView(discord.ui.View):
     async def numbers(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
         if not await ensure_setup_operator(interaction):
             return
+        assert interaction.guild is not None
         settings = await get_settings(self.bot.db, interaction.guild.id)
         await interaction.response.send_modal(NumbersModal(self.bot, settings))
 
@@ -283,6 +296,7 @@ class DashboardView(discord.ui.View):
     async def backup(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
         if not await ensure_setup_operator(interaction):
             return
+        assert interaction.guild is not None
         # 保存と監査記録で 3 秒を超えても「失敗」に見えないよう、先に応答を保留する。
         await interaction.response.defer(ephemeral=True)
         try:
@@ -375,6 +389,7 @@ class DashboardView(discord.ui.View):
         """
         if not await ensure_setup_operator(interaction):
             return
+        assert interaction.guild is not None
         # 設定の保存と集計の前に応答を確定させる（3 秒の期限切れで「押し直し」を誘発しない）。
         await interaction.response.defer()
         settings = await get_settings(self.bot.db, interaction.guild.id)
@@ -396,6 +411,7 @@ class DashboardView(discord.ui.View):
         """レベル機能の ON/OFF を切り替える（`/levels toggle` と同じ権限と安全条件）。"""
         if not await ensure_setup_operator(interaction):
             return
+        assert interaction.guild is not None
         if not member_has_permission(interaction.user, "administrator"):
             await interaction.response.send_message(
                 embed=error_embed(
@@ -405,7 +421,7 @@ class DashboardView(discord.ui.View):
                 ephemeral=True,
             )
             return
-        levels_cog = self.bot.get_cog("Levels")
+        levels_cog = cast(_LevelsCog | None, self.bot.get_cog("Levels"))
         if levels_cog is None:
             await interaction.response.send_message(
                 embed=error_embed(
@@ -445,6 +461,7 @@ class DashboardView(discord.ui.View):
     async def open_welcome(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
         if not await ensure_setup_operator(interaction):
             return
+        assert interaction.guild is not None
         settings = await welcome_service.get_settings(self.bot.db, interaction.guild.id)
         await interaction.response.edit_message(
             embed=welcome_panel_embed(settings, interaction.guild), view=WelcomeSetupView(self.bot)
@@ -464,6 +481,7 @@ class DashboardView(discord.ui.View):
         """
         if not await ensure_setup_operator(interaction):
             return
+        assert interaction.guild is not None
         # `thinking=True` を付けて**新しい非公開の応答**を作る。付けないと discord.py は既存メッセージの
         # 更新として扱い、共有ダッシュボードの Embed を診断結果（ロール名・非公開チャンネル名）で
         # 置き換えてしまう（`ephemeral` が効かない）。
@@ -488,6 +506,7 @@ class DashboardView(discord.ui.View):
     async def restart(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
         if not await ensure_setup_operator(interaction):
             return
+        assert interaction.guild is not None
         settings = await get_settings(self.bot.db, interaction.guild.id)
         draft = _draft_from_settings(settings)
         draft["preset"] = None
@@ -521,6 +540,7 @@ class DashboardView(discord.ui.View):
     async def _goto(self, interaction: discord.Interaction, step: str) -> None:
         if not await ensure_setup_operator(interaction):
             return
+        assert interaction.guild is not None
         settings = await get_settings(self.bot.db, interaction.guild.id)
         session = await _get_or_create_session(interaction, self.bot)
         if session is None:
@@ -530,6 +550,8 @@ class DashboardView(discord.ui.View):
         draft["_settings_base"] = {key: getattr(settings, key) for key in _BASE_KEYS}
         session = await setup_sessions.update(self.bot.db, session.message_id, step=step, draft=draft)
         draft = session.draft if session else draft
+        embed: discord.Embed
+        view: discord.ui.View
         if step == "preset":
             embed, view = step1_embed(draft), Step1View(self.bot, preset=draft.get("preset"))
         elif step == "log":

@@ -77,8 +77,10 @@ class OverwritesMixin(TempVoiceBase):
         - 部屋主には、ロック中・非表示中でも入れるよう個別の許可を付ける（危険な権限は付けない）。
         """
         restricted = locked or hidden
-        base_everyone = saved.get("everyone") if isinstance(saved.get("everyone"), dict) else {}
-        base_owner = saved.get("owner") if isinstance(saved.get("owner"), dict) else {}
+        saved_everyone = saved.get("everyone")
+        saved_owner = saved.get("owner")
+        base_everyone: dict[str, Any] = saved_everyone if isinstance(saved_everyone, dict) else {}
+        base_owner: dict[str, Any] = saved_owner if isinstance(saved_owner, dict) else {}
         plan: list[tuple[Any, discord.PermissionOverwrite | None, str]] = []
 
         everyone_values = {
@@ -103,7 +105,7 @@ class OverwritesMixin(TempVoiceBase):
             owner = guild.get_member(int(owner_id))
         if owner is None:
             return plan
-        owner_values = (
+        owner_values: dict[str, bool | None] = (
             {"view_channel": True, "connect": True, "speak": True}
             if restricted
             else {name: base_owner.get(name) for name in self.OWNER_FIELDS}
@@ -171,7 +173,8 @@ class OverwritesMixin(TempVoiceBase):
         for item in pending:
             if not isinstance(item, dict) or item.get("user_id") is None:
                 continue
-            values = item.get("values") if isinstance(item.get("values"), dict) else {}
+            raw_values = item.get("values")
+            values: dict[str, Any] = raw_values if isinstance(raw_values, dict) else {}
             member = await self.member_or_none(guild, int(item["user_id"]))
             if member is None:
                 continue  # もうサーバーにいない（上書きは意味を持たない）
@@ -231,7 +234,8 @@ class OverwritesMixin(TempVoiceBase):
             """
             item = pending_by_user.get(int(member_id))
             if item is not None:
-                values = item.get("values") if isinstance(item.get("values"), dict) else {}
+                raw_values = item.get("values")
+                values: dict[str, Any] = raw_values if isinstance(raw_values, dict) else {}
                 return values, True
             if saved.get("owner_id") is not None and int(saved["owner_id"]) == int(member_id):
                 base = saved.get("owner")
@@ -279,7 +283,7 @@ class OverwritesMixin(TempVoiceBase):
             for item in pending_items
             if item.get("user_id") is not None and int(item["user_id"]) != int(room.owner_id)
         ]
-        if restore_failed:
+        if restore_failed and previous_owner_id is not None:
             pending = [item for item in pending if int(item["user_id"]) != int(previous_owner_id)]
             pending.append(
                 {

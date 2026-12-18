@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any, cast
 
 import discord
 
@@ -31,17 +31,28 @@ class AiThresholdsModal(discord.ui.Modal, title="AI モデレーションのし�
     def __init__(self, bot: DiscordBot) -> None:
         super().__init__(timeout=None, custom_id="setup:ai:modal")
         self.bot = bot
-        self.gray = discord.ui.TextInput(label="グレー帯のしきい値（1〜99）", max_length=2, required=True)
-        self.out = discord.ui.TextInput(label="アウト帯のしきい値（1〜99）", max_length=2, required=True)
-        self.gray_heat = discord.ui.TextInput(label="グレー帯の Heat 加算", max_length=6, required=True)
-        self.out_heat = discord.ui.TextInput(label="アウト帯の Heat 加算", max_length=6, required=True)
-        self.min_confidence = discord.ui.TextInput(label="確信度の下限（0〜1）", max_length=4, required=True)
+        self.gray: discord.ui.TextInput[Any] = discord.ui.TextInput(
+            label="グレー帯のしきい値（1〜99）", max_length=2, required=True
+        )
+        self.out: discord.ui.TextInput[Any] = discord.ui.TextInput(
+            label="アウト帯のしきい値（1〜99）", max_length=2, required=True
+        )
+        self.gray_heat: discord.ui.TextInput[Any] = discord.ui.TextInput(
+            label="グレー帯の Heat 加算", max_length=6, required=True
+        )
+        self.out_heat: discord.ui.TextInput[Any] = discord.ui.TextInput(
+            label="アウト帯の Heat 加算", max_length=6, required=True
+        )
+        self.min_confidence: discord.ui.TextInput[Any] = discord.ui.TextInput(
+            label="確信度の下限（0〜1）", max_length=4, required=True
+        )
         for item in (self.gray, self.out, self.gray_heat, self.out_heat, self.min_confidence):
             self.add_item(item)
 
     async def on_submit(self, interaction: discord.Interaction) -> None:
         if not await ensure_setup_operator(interaction):
             return
+        assert interaction.guild is not None
         session = await _load_session(interaction, self.bot)
         if session is None:
             return
@@ -86,7 +97,7 @@ class Step5View(discord.ui.View):
     def __init__(self, bot: DiscordBot) -> None:
         super().__init__(timeout=None)
         self.bot = bot
-        self.action_select = discord.ui.Select(
+        self.action_select: discord.ui.Select[Any] = discord.ui.Select(
             custom_id="setup:ai:action",
             placeholder="アウト帯の処置を選ぶ",
             min_values=1,
@@ -98,9 +109,9 @@ class Step5View(discord.ui.View):
             ],
             row=2,
         )
-        self.action_select.callback = self._on_action
+        cast(Any, self.action_select).callback = self._on_action
         self.add_item(self.action_select)
-        self.channel_select = discord.ui.ChannelSelect(
+        self.channel_select: discord.ui.ChannelSelect[Any] = discord.ui.ChannelSelect(
             custom_id="setup:ai:channels",
             placeholder="AI の対象外にするチャンネル（任意）",
             channel_types=[discord.ChannelType.text, discord.ChannelType.news],
@@ -108,7 +119,7 @@ class Step5View(discord.ui.View):
             max_values=10,
             row=3,
         )
-        self.channel_select.callback = self._on_channels
+        cast(Any, self.channel_select).callback = self._on_channels
         self.add_item(self.channel_select)
 
     async def _draft(self, interaction: discord.Interaction):
@@ -124,6 +135,7 @@ class Step5View(discord.ui.View):
     async def toggle(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
         if not await ensure_setup_operator(interaction):
             return
+        assert interaction.guild is not None
         session = await self._draft(interaction)
         if session is None:
             return
@@ -133,6 +145,7 @@ class Step5View(discord.ui.View):
             session.message_id,
             draft={"ai_moderation_enabled": enabled, **_edited_marks(session.draft, "ai_moderation_enabled")},
         )
+        assert session is not None
         await interaction.response.edit_message(embed=step5_embed(session.draft), view=Step5View(self.bot))
 
     @discord.ui.button(
@@ -144,6 +157,7 @@ class Step5View(discord.ui.View):
     async def toggle_dry_run(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
         if not await ensure_setup_operator(interaction):
             return
+        assert interaction.guild is not None
         session = await self._draft(interaction)
         if session is None:
             return
@@ -151,6 +165,7 @@ class Step5View(discord.ui.View):
         session = await setup_sessions.update(
             self.bot.db, session.message_id, draft={"ai_dry_run": dry_run, **_edited_marks(session.draft, "ai_dry_run")}
         )
+        assert session is not None
         await interaction.response.edit_message(embed=step5_embed(session.draft), view=Step5View(self.bot))
 
     @discord.ui.button(
@@ -162,6 +177,7 @@ class Step5View(discord.ui.View):
     async def thresholds(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
         if not await ensure_setup_operator(interaction):
             return
+        assert interaction.guild is not None
         session = await self._draft(interaction)
         if session is None:
             return
@@ -177,6 +193,7 @@ class Step5View(discord.ui.View):
     async def _on_action(self, interaction: discord.Interaction) -> None:
         if not await ensure_setup_operator(interaction):
             return
+        assert interaction.guild is not None
         session = await self._draft(interaction)
         if session is None:
             return
@@ -186,11 +203,13 @@ class Step5View(discord.ui.View):
             session.message_id,
             draft={"ai_out_action": value, **_edited_marks(session.draft, "ai_out_action")},
         )
+        assert session is not None
         await interaction.response.edit_message(embed=step5_embed(session.draft), view=Step5View(self.bot))
 
     async def _on_channels(self, interaction: discord.Interaction) -> None:
         if not await ensure_setup_operator(interaction):
             return
+        assert interaction.guild is not None
         session = await self._draft(interaction)
         if session is None:
             return
@@ -202,16 +221,19 @@ class Step5View(discord.ui.View):
                 **_edited_marks(session.draft, "ai_excluded_channel_ids"),
             },
         )
+        assert session is not None
         await interaction.response.edit_message(embed=step5_embed(session.draft), view=Step5View(self.bot))
 
     @discord.ui.button(label="◀ 戻る", style=discord.ButtonStyle.secondary, custom_id="setup:ai:back", row=1)
     async def back(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
         if not await ensure_setup_operator(interaction):
             return
+        assert interaction.guild is not None
         session = await self._draft(interaction)
         if session is None:
             return
         session = await setup_sessions.update(self.bot.db, session.message_id, step="quarantine")
+        assert session is not None
         await interaction.response.edit_message(embed=step4_embed(session.draft), view=Step4View(self.bot))
 
     @discord.ui.button(label="完了する ✅", style=discord.ButtonStyle.success, custom_id="setup:ai:finish", row=1)
@@ -219,6 +241,7 @@ class Step5View(discord.ui.View):
         """下書きを部分適用で保存してダッシュボードへ戻る（できなかった項目は理由を残す）。"""
         if not await ensure_setup_operator(interaction):
             return
+        assert interaction.guild is not None
         session = await self._draft(interaction)
         if session is None:
             return
