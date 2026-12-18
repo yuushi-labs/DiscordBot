@@ -22,7 +22,7 @@
   - `cogs/` に置くのは Discord 側の「見せ方と操作」だけにする：コマンド定義（`hybrid_command` / `hybrid_group`）、`View` / `Button` / `Select` / `Modal`、Embed の組み立て、押した人の権限チェック。
   - **DB 操作やコアロジックを `cogs/` 内に直接書かない。** 判定・処置・設定の読み書き・履歴/統計の取得は `services/` に実装し、Cog からはそれを呼ぶ。将来の Web ダッシュボード（`web/`）からも同じ `services/` を再利用するため、`services/` には discord.py の UI（`discord.Interaction` を受け取る処理・Embed 生成）を持ち込まない。
   - 新規のテーブル・まとまったビジネスロジックを追加するときは、対応するサービスを `services/` に作り、`cogs/README.md` の「依存」欄から参照する。
-  - SQLite 接続では `PRAGMA journal_mode=WAL;` と `PRAGMA busy_timeout=5000;` を設定し、Bot と将来の Web ダッシュボードが同じ `.db` を同時に読み書きしても壊れないようにする（[`SPEC.md`](SPEC.md) 第 2 章・第 11 章 #5）。
+  - SQLite 接続では `PRAGMA journal_mode=WAL;` と `PRAGMA busy_timeout=5000;` を設定し、Bot と将来の Web ダッシュボードが同じ `.db` を同時に読み書きしても壊れないようにする（[`SPEC.md`](SPEC.md) 第 2 章・第 11 章 #5＝決定済み）。
 - **ハイブリッドコマンド必須。** ユーザー向けコマンドは `hybrid_command` / `hybrid_group` で実装し、`/`・`.!` のすべてで動作すること。`app_commands.command` だけの実装は不可。
   - プレフィックスは **`.!` の 2 文字**（ドット＋エクスクラメーションマーク）。`.ban` / `!ban` のような 1 文字プレフィックスは受け付けない。Bot 側は `commands.when_mentioned_or(".!")` で設定する。
 - **UI は `Embed` + `Button` + `Modal` を活用する。** 結果・状態・エラーは Embed で返す。破壊的操作は確認 Button、自由入力は Modal。
