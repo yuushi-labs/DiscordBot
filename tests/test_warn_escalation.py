@@ -1,4 +1,4 @@
-"""警告の累積オート処置（`services/warn_escalation.py`・`cogs/admin.py`）のテスト。
+"""警告の累積オート処置（`services/warn_escalation.py`・`cogs/admin/`）のテスト。
 
 - ルールの追加・変更・削除・しきい値の一意性・入力の検証
 - 対象期間内の警告回数の数え方と、発動する 1 ルールの選び方（未発動・高いしきい値）
@@ -1162,7 +1162,7 @@ async def test_warnrule_commands_add_edit_toggle_and_remove(bot, db: Database, m
     async def capture(_ctx, **_kwargs):
         shown.append(_kwargs["embed"])
 
-    monkeypatch.setattr(sys.modules["cogs.admin"], "personal_reply", capture)
+    monkeypatch.setattr(sys.modules["cogs.admin.warn_rules"], "personal_reply", capture)
     await cog.warnrule_list.callback(cog, ctx)
     assert "警告 5 回" in "\n".join(f"{field.name} {field.value}" for field in shown[-1].fields)
 
@@ -1773,7 +1773,7 @@ async def test_cog_unload_waits_for_a_pending_mandatory_log(bot, db: Database, m
     何も待たなければ送信中の処罰ログが欠ける。上限（`FINALIZE_DRAIN_TIMEOUT`）を超えたら
     諦めてログに残す。
     """
-    admin_module = sys.modules["cogs.admin"]
+    admin_module = sys.modules["cogs.admin.cog"]
     monkeypatch.setattr(admin_module, "FINALIZE_DRAIN_TIMEOUT", 10.0)
     cog = bot.get_cog("Admin")
     release = asyncio.Event()
@@ -1926,7 +1926,7 @@ async def test_a_protection_role_added_after_the_checked_read_stops_the_action(b
     最終確認（`recheck()`）は、ドライラン・ルールと同じ読み取りで管理者/除外ロールも読み、
     取得済みのメンバーと突き合わせ直す。
     """
-    admin_module = sys.modules["cogs.admin"]
+    admin_module = sys.modules["cogs.admin.escalation"]
     cog = bot.get_cog("Admin")
     await guild_settings.update_settings(db, GUILD, dry_run=False)
     guild = _guild()

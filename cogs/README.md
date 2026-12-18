@@ -27,7 +27,7 @@
 | `cogs/owner.py` | オーナー専用: Cog のロード / アンロード / リロード・同期・再起動・自己更新 | `/cog list` `/cog load` `/cog unload` `/cog reload` `/sync` `/restart` `/update`（`@commands.is_owner()`） | なし | 依存: discord.py の extension API・`services/update`。`/restart` `/update` は Web（8080）を閉じてから `main.restart_process()` で再起動。`/update` は `git pull` 後に `.env.example` に増えた項目だけを `.env` へ追記（既存値は不変・画面とログにはキー名だけ） |
 | `cogs/help.py` | ジャンル別ページ制ヘルプ（Button＋Select で切り替え、ジャンル内もページ分割）＋キーワード検索＋権限バッジ＋見る人の権限による絞り込み | `/help [genre] [query]` | あり（前へ / 目次 / 次へ Button・ジャンル Select） | 既定 `help` は `help_command=None` で無効化済み。表示はロード中のコマンドから自動生成。各コマンドに `👑 オーナー` / `🛡️ 管理者` / `👤 全員` のバッジを付ける |
 | `cogs/setup/` | `/setup` 日本語ウィザード（Step 1〜5・Step 5 は AI モデレーション）と完了ダッシュボード、機能チェックリスト＋一括プリフライト（司令塔 第 1 弾） | `/setup` | あり（ウィザード各ステップ・ダッシュボード・チェックリスト・ウェルカム設定・数値詳細 Modal） | 依存: `services/guild_settings`・`services/setup_sessions`・`services/setup_apply`（部分適用の保存規則）・`services/setup_catalog`（機能カタログ＝完了の定義）・`services/setup_preflight`（一括診断）・`services/setup_state`（作成した ID と保存できなかった理由）・`services/backup`・`services/levels`・`services/welcome`・`services/logging`（変更の監査記録）・`services/settings_validation`（数値詳細 Modal の入力検証と AI しきい値の検証を Web・保存層と共有）。ダッシュボードの「📋 機能チェックリスト」で 16 機能の状態（完了 / 未設定 / 意図的OFF / 権限不足 / 要手動対応）と「🩺 一括プリフライト」（Bot の権限・ロール階層・ログチャンネルの非公開性・作成したものの有無）を確認できる。保存は**部分適用**で、適用できない項目があっても他は保存し、できなかった項目と理由を `setup_blocked` に残す。ダッシュボードの集計・一括プリフライトは投稿の実在確認をせず（未確認として出し、実在確認はチェックリストを開いたときだけ。チケットパネルは最後の 1 件まで確認し、1 件でも投稿・チャンネルが欠けていれば要手動対応）、保存の結果は画面の描き直しより先に返す。保留になった項目の理由は、**その画面で選び直した項目**（`_edited_keys`）だけを解除の根拠にする（`_goto()` の現在値の補完だけでは消さない）。 構成: `cogs/setup/` パッケージ（`__init__.py`＝エントリポイント兼再輸出・`cog.py`・`constants.py`・`embeds.py`・`sessions.py`・`validation.py`・`apply.py`・`orchestrator.py`・`catalog.py`・`views_wizard.py`・`views_ai.py`・`views_dashboard.py`・`views_welcome.py`）。 |
-| `cogs/admin.py` | 管理: モデレーション・履歴・監査ログ・AI モデレーションの状態/切替・警告の累積オート処置（Warn Escalation） | `/warn` `/warnrule` `/timeout` `/kick` `/ban` `/unban` `/purge` `/slowmode` `/lock` `/unlock` `/history` `/ai` | あり（BAN / Kick / purge / lock の確認 Button・理由 Modal） | 依存: `services/moderation`・`services/view_state`・`services/ai_moderation`・`services/warn_escalation`。`/ai` は状態と当サイクルの使用額を表示し、`on` / `off` / `dryrun_on` / `dryrun_off` は管理者（Administrator）のみ。`/warnrule` は警告の累積ルール（しきい値・対象期間・処置・ON/OFF）を管理し、`/warn` の記録後に条件を満たす 1 ルールを自動で処置する |
+| `cogs/admin/` | 管理: モデレーション・履歴・監査ログ・AI モデレーションの状態/切替・警告の累積オート処置（Warn Escalation） | `/warn` `/warnrule` `/timeout` `/kick` `/ban` `/unban` `/purge` `/slowmode` `/lock` `/unlock` `/history` `/ai` | あり（BAN / Kick / purge / lock の確認 Button・理由 Modal） | 依存: `services/moderation`・`services/view_state`・`services/ai_moderation`・`services/warn_escalation`。`/ai` は状態と当サイクルの使用額を表示し、`on` / `off` / `dryrun_on` / `dryrun_off` は管理者（Administrator）のみ。`/warnrule` は警告の累積ルール（しきい値・対象期間・処置・ON/OFF）を管理し、`/warn` の記録後に条件を満たす 1 ルールを自動で処置する。構成: `cogs/admin/` パッケージ（`__init__.py`＝エントリポイント兼再輸出・`cog.py`・`base.py`・`constants.py`・`records.py`・`validation.py`・`confirm.py`・`views.py`・`moderation.py`・`channels.py`・`ai.py`・`warn_rules.py`・`escalation.py`・`audit_log.py`） |
 | `cogs/backup.py` | サーバー構成バックアップ: スナップショットの作成・一覧・詳細・削除・復元プレビュー（ドライラン差分）と定期自動保存（最大3枠・既定OFF） | `.!backup`（引数なし＝create）`/backup create` `list` `show` `preview` `diff` `delete` `auto status` `auto toggle` `auto interval` | あり（削除の確認 Button） | 依存: `services/backup`・`services/view_state`・`services/logging`（作成・削除・設定変更・自動保存の監査記録）。作成・一覧・詳細・プレビュー・定期設定は `manage_guild`、削除は**サーバーオーナー限定**（実行直前の再確認＋確認 Button）。1 時間ごとの `tasks.loop` で期限到来ギルドだけ自動保存。手動は自動で消さず、3 枠が手動で埋まれば見送り（理由を設定状態・監査記録に残す）。`preview`/`diff` は `services/backup.build_preview()` の純粋計算だけで、サーバーにも DB にも書き込まない |
 | `cogs/logging.py` | 詳細監査ログ: ギルドごとの明示 opt-in（既定 OFF）で、削除・編集・参加/退出・処罰・構成変更・Bot 設定変更を非公開ログチャンネルへ記録 | `.!logging`（引数なし）`/logging status` `toggle` `channel` `content` `retention` `exclude` `include` `test`（すべて `administrator`） | なし | 依存: `services/logging`。ログ送信先は `@everyone` が閲覧できるチャンネルを拒否し、送信直前にも再確認（公開なら送らず警告）。本文は既定 OFF。1 時間ごとに保持期限のクリーンアップ |
 | `cogs/levels.py` | レベル・XP: メッセージで XP を貯めてレベルアップ。ランキング（`/rank` `/leaderboard`）とレベルに応じた報酬ロール | `.!levels`（引数なし）`/levels status` `toggle` `cooldown` `xprange` `channel` `notify` `reward`（`type:list|add|remove`）`addxp` `setxp` `reset`（すべて `administrator`）／`/rank [member]` `/leaderboard [page]`（全員） | あり（XP リセットの確認 Button） | 依存: `services/levels`・`services/role_validation`・`services/view_state`・`services/logging`（報酬スキップの監査記録）。ギルドごとの opt-in（既定 OFF）。メッセージごとに DB へ書かず、20 秒ごとと `cog_unload()` でまとめて書き込む。報酬ロールは付与のたびに危険権限・Bot 階層・`managed`/`@everyone`・予約ロールを再検証 |
@@ -217,11 +217,33 @@
 - 数値詳細 Modal は個数・有限性・非負・しきい値の昇順を検証し、不正値なら保存せず既存設定を維持する。
 - `/setup` の初回は View なしで送信し、セッション保存後に View を付ける（操作と状態のずれを防ぐ）。チャンネル／ロール作成の前には `defer` する。
 
-## cogs/admin.py — 管理
+## cogs/admin/ — 管理
 
 - **機能概要**: モデレーション（警告・タイムアウト・キック・BAN・BAN 解除・一括削除・低速モード・ロック）、履歴照会、監査ログ（メッセージ削除/編集・参加/退出・チャンネル/ロール変更）、AI モデレーション（Jev AI）の状態表示と切替、警告の累積オート処置（`/warnrule`。`/warn` の記録後にルールを 1 つ発動する）。構成バックアップは `cogs/backup.py` へ分離した。
-- **ロード方法**: 常時ロード。`cog_load()` で確認 View を `bot.add_view()` に登録する。
+- **ロード方法**: 常時ロード。拡張名は従来どおり `cogs.admin`（パッケージの `cogs/admin/__init__.py` が `setup(bot)` を提供し、`cog.py` の `Admin` Cog を登録する）。`cog_load()` で確認 View を `bot.add_view()` に登録する。
 - **依存**: `services/moderation`・`services/view_state`・`services/guild_settings`・`services/tuning`・`services/ai_moderation`・`services/warn_escalation`・`services/logging`（`warn_escalation` の監査記録）。
+
+### モジュール構成（機能境界ごとの分割）
+
+| ファイル | 役割 |
+| --- | --- |
+| `cogs/admin/__init__.py` | 拡張のエントリポイント（`setup(bot)`）と、従来 `cogs.admin` から参照していた名前の再輸出（既存の import・テストとの互換） |
+| `cogs/admin/cog.py` | `Admin` Cog（Mixin の合成・確認 View の登録と解除・終了時の必須の記録の待ち合わせ） |
+| `cogs/admin/base.py` | Mixin 間で呼び合うメソッド・属性の型宣言（`if TYPE_CHECKING:` のみ。実行時は空の土台） |
+| `cogs/admin/constants.py` | 確認の種類（`CONFIRM_KINDS`）・削除ログの色・終了処理の待ち時間（`FINALIZE_DRAIN_TIMEOUT`） |
+| `cogs/admin/records.py` | 処罰履歴・処罰ログの記録と、処置後の必須の記録を守るヘルパー（`_complete_mandatory` / `_settle_quietly`） |
+| `cogs/admin/validation.py` | purge のチャンネル・権限の再検証と、警告ルールの処置別権限（`escalation_target_problem` / `escalation_bot_permission_problem` / `warn_rule_permission_problem`） |
+| `cogs/admin/confirm.py` | 確認 Embed（`confirm_embed`）と理由入力 Modal（`ReasonModal`） |
+| `cogs/admin/views.py` | BAN / Kick / 一括削除 / ロックの永続 View と、実行時の状態遷移（`_claim` / `_finish` / `_fail`） |
+| `cogs/admin/moderation.py` | `ModerationMixin`（警告・タイムアウト・キック・BAN・BAN 解除・一括削除・履歴・処罰ログ） |
+| `cogs/admin/channels.py` | `ChannelsMixin`（低速モード・ロック・ロック解除） |
+| `cogs/admin/ai.py` | `AiModerationMixin`（`/ai`） |
+| `cogs/admin/warn_rules.py` | `WarnRulesMixin`（`/warnrule` の一覧・追加・変更・ON/OFF・削除と監査記録） |
+| `cogs/admin/escalation.py` | `WarnEscalationMixin`（警告の累積オート処置の確保・再検証・処置・記録・通知） |
+| `cogs/admin/audit_log.py` | `AuditLogMixin`（メッセージ削除/編集・参加/退出・チャンネル/ロール変更の監査ログ） |
+
+- 依存は上から下へ一方向（`constants` / `base` → `records` / `validation` → `confirm` → `views` → 各 Mixin → `cog.py` → `__init__.py`）。Mixin 同士は import せず、`self` 経由で呼び合う（相互の型は `base.py` の `if TYPE_CHECKING:` で宣言する）。
+- `custom_id`・公開シンボル・コマンド名・動作は分割前と変えていない。既存の `from cogs.admin import ...` は `cogs/admin/__init__.py` の再輸出でそのまま動く。
 
 ### コマンド
 

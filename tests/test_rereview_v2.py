@@ -191,7 +191,7 @@ def _login(client: TestClient) -> dict:
 # 中2（回帰）: purge 確認は (channel, member) の順で検証する
 # --------------------------------------------------------------------------- #
 def test_purge_confirm_passes_channel_then_member(monkeypatch):
-    import cogs.admin as admin
+    from cogs.admin import validation as admin
 
     calls: list[tuple[object, object, dict]] = []
 
@@ -208,7 +208,7 @@ def test_purge_confirm_passes_channel_then_member(monkeypatch):
 
 def test_purge_confirm_rejects_non_text_channel(monkeypatch):
     """引数が逆だと実チャンネルでも常にエラーになる（旧回帰の再現）。"""
-    import cogs.admin as admin
+    from cogs.admin import validation as admin
 
     seen: list[tuple[str, str]] = []
 
@@ -815,7 +815,7 @@ async def test_warn_cannot_target_self(bot, db: Database):
 # --------------------------------------------------------------------------- #
 def test_purge_checks_bot_read_message_history(monkeypatch):
     """Bot に履歴閲覧権限が無いと「0 件削除」で成功表示してしまうため、事前に止める。"""
-    import cogs.admin as admin
+    from cogs.admin import validation as admin
 
     monkeypatch.setattr(admin, "channel_usable_problem", lambda *args, **kwargs: None)
     channel = MagicMock(spec=discord.TextChannel)
