@@ -12,7 +12,7 @@ from cogs.ui import field, warning_embed
 from services import bot_guard, detections, tuning
 from services.guild_settings import GuildSettings, get_settings
 
-from .bot_guard import BotGuardMixin
+from .bot_add_guard import BotGuardMixin
 from .constants import _describe_guard_actions
 from .helpers import _message_changed, _message_scan_text, _message_webhook_id, _PayloadMessage
 

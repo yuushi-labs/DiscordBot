@@ -501,19 +501,19 @@
 | `cogs/antiraid/embeds.py` | 通知 Embed ビルダー（個人検知・AI 検知・分散スパム・`/antibot status`） |
 | `cogs/antiraid/views_release.py` | 検知ログの「誤検知として解除」永続 View |
 | `cogs/antiraid/panic.py` | 緊急ロックダウン（`/panic`・確認/解除パネル・権限の復元・解除処理） |
-| `cogs/antiraid/slowmode.py` | 一時スローモードの自動復元タスクと履歴の掃除 |
+| `cogs/antiraid/slowmode_restore.py` | 一時スローモードの自動復元タスクと履歴の掃除 |
 | `cogs/antiraid/notifications.py` | 共通通知（検知ログの送信・処罰内容の DM・招待コードの取得） |
-| `cogs/antiraid/bot_guard.py` | 不正な Bot 追加の監視（実行者特定・許可判定・Bot 停止と実行者への処置） |
+| `cogs/antiraid/bot_add_guard.py` | 不正な Bot 追加の監視（実行者特定・許可判定・Bot 停止と実行者への処置） |
 | `cogs/antiraid/webhook_guard.py` | 外部 Bot・Webhook の投稿監視（強いシグナル・削除・編集の追跡） |
 | `cogs/antiraid/actions.py` | 段階的処置（警告・タイムアウト・隔離・キック・BAN）と隔離ロールの付与 |
 | `cogs/antiraid/ai_review.py` | AI モデレーション（Jev AI）による補助判定と帯に応じた処置 |
-| `cogs/antiraid/antispam.py` | アンチスパム（個人単位の Heat 検知・分散スパム検知・AI への委譲） |
-| `cogs/antiraid/raid.py` | アンチレイド（参加急増・JoinGate の判定と処置） |
-| `cogs/antiraid/antinuke.py` | Anti-Nuke（監査ログの危険操作の検知・ロール剥離・タイムアウト） |
+| `cogs/antiraid/spam.py` | アンチスパム（個人単位の Heat 検知・分散スパム検知・AI への委譲） |
+| `cogs/antiraid/join_guard.py` | アンチレイド（参加急増・JoinGate の判定と処置） |
+| `cogs/antiraid/anti_nuke.py` | Anti-Nuke（監査ログの危険操作の検知・ロール剥離・タイムアウト） |
 | `cogs/antiraid/commands.py` | `/antibot`・`/antiraid status` のハイブリッドコマンド |
 
-- 機能ごとの処理は `*Mixin` クラス（`antispam.py` の `AntispamMixin`・`commands.py` の `CommandsMixin` など）に分け、`cog.py` の `AntiRaid` が継承して 1 つの Cog にまとめる。コマンド名・`custom_id`・公開シンボルは分割前と変えていない（`from cogs.antiraid import ...` は `__init__.py` の再輸出でそのまま動く）。
-- 機能モジュールは `base.py` の `AntiRaidBase`（共有する状態属性と相互呼び出しの型宣言）を継承する。依存は `base` / `constants` / `helpers` → `embeds` → `views_release` / `panic` / `actions` / `ai_review` / `antispam` などの機能モジュール → `cog.py` → `__init__.py` の一方向（`webhook_guard.py` だけ `bot_guard.py` の `BotGuardMixin` を継承）。`views_release.py` は Cog の依存を `ReleaseViewCog` Protocol で受けるので `cog.py` との循環 import は無い。
+- 機能ごとの処理は `*Mixin` クラス（`spam.py` の `AntispamMixin`・`commands.py` の `CommandsMixin` など）に分け、`cog.py` の `AntiRaid` が継承して 1 つの Cog にまとめる。コマンド名・`custom_id`・公開シンボルは分割前と変えていない（`from cogs.antiraid import ...` は `__init__.py` の再輸出でそのまま動く）。
+- 機能モジュールは `base.py` の `AntiRaidBase`（共有する状態属性と相互呼び出しの型宣言）を継承する。依存は `base` / `constants` / `helpers` → `embeds` → `views_release` / `panic` / `actions` / `ai_review` / `antispam` などの機能モジュール → `cog.py` → `__init__.py` の一方向（`webhook_guard.py` だけ `bot_add_guard.py` の `BotGuardMixin` を継承）。`views_release.py` は Cog の依存を `ReleaseViewCog` Protocol で受けるので `cog.py` との循環 import は無い。
 
 ### コマンド
 

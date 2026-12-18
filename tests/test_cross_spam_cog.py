@@ -114,8 +114,8 @@ def _cog(bot):
 
 
 def _antispam_module():
-    """アンチスパム処理が `_monotonic` を参照するモジュール（`cogs/antiraid/antispam.py`）。"""
-    return importlib.import_module("cogs.antiraid.antispam")
+    """アンチスパム処理が `_monotonic` を参照するモジュール（`cogs/antiraid/spam.py`）。"""
+    return importlib.import_module("cogs.antiraid.spam")
 
 
 async def _enable(db, *, dry_run: bool = False):
