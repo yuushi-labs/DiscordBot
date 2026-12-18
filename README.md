@@ -144,7 +144,7 @@ python -m pytest -q --cov            # カバレッジ（term-missing）
 pip-audit                            # 入れた環境の依存を監査
 ```
 
-- **依存バージョンの固定**: 直接依存は [`requirements.txt`](requirements.txt) / [`requirements-dev.txt`](requirements-dev.txt) に範囲付きで書き、推移的依存まで含めた解決済みのバージョンを [`constraints.txt`](constraints.txt) に固定します。`pip install` には必ず `-c constraints.txt` を付け、CI と Raspberry Pi 本番（`/update`・`deploy/auto-update.sh`）も同じ制約を使います。`constraints.txt` は `uv pip compile --universal` で生成し、更新時は requirements*.txt と一緒にコミットします（手で書き換えない）。
+- **依存バージョンの固定**: 直接依存は [`requirements.txt`](requirements.txt) / [`requirements-dev.txt`](requirements-dev.txt) に範囲付きで書き、推移的依存まで含めた解決済みのバージョンを [`constraints.txt`](constraints.txt) に固定します。`pip install` には必ず `-c constraints.txt` を付け、CI と Raspberry Pi 本番（`/update`・`deploy/auto-update.sh`）も同じ制約を使います。`constraints.txt` は `uv pip compile --universal --python-version 3.11 requirements.txt requirements-dev.txt --no-emit-package pip -o constraints.txt` で生成し、更新時は requirements*.txt と一緒にコミットします（手で書き換えない）。
 - **型チェックは段階導入**です。対象は `pyproject.toml` の `[tool.mypy] files` で決めており、
   現在は `services/` と `web/`（どちらも除外なしで型エラー 0 件）です。段階導入の最後として、
   次は `cogs/` へ広げます。新しいファイルは自動で検査対象になります。
