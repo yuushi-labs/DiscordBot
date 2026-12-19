@@ -74,7 +74,7 @@ def _log_draft_problem(
 
     チケットの会話ログ・処罰の記録はログチャンネルへ送られる。`@everyone` が閲覧できる
     公開チャンネルを送信先にすると非公開の会話が全員に見えるため、保存を拒否する。
-    送信の直前にも `cogs/tickets.py` が同じ判定で再確認する（後から公開に変えられた場合）。
+    送信の直前にも `cogs/tickets/` が同じ判定で再確認する（後から公開に変えられた場合）。
     """
     raw = draft.get("log_channel_id")
     if not raw:
