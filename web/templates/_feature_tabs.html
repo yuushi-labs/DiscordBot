@@ -1,15 +1,45 @@
-<nav class="guild-tabs feature-tabs" aria-label="機能設定のページ">
-  <a class="{{ 'active' if active == 'logging' }}" href="/guilds/{{ guild.id }}/logging" aria-current="{{ 'page' if active == 'logging' else 'false' }}"><span aria-hidden="true">🗂️</span> 詳細監査ログ</a>
-  <a class="{{ 'active' if active == 'levels' }}" href="/guilds/{{ guild.id }}/levels" aria-current="{{ 'page' if active == 'levels' else 'false' }}"><span aria-hidden="true">🏆</span> レベル</a>
-  <a class="{{ 'active' if active == 'starboard' }}" href="/guilds/{{ guild.id }}/starboard" aria-current="{{ 'page' if active == 'starboard' else 'false' }}"><span aria-hidden="true">⭐</span> スターボード</a>
-  <a class="{{ 'active' if active == 'sticky' }}" href="/guilds/{{ guild.id }}/sticky" aria-current="{{ 'page' if active == 'sticky' else 'false' }}"><span aria-hidden="true">📌</span> 固定メッセージ</a>
-  <a class="{{ 'active' if active == 'backup' }}" href="/guilds/{{ guild.id }}/backup" aria-current="{{ 'page' if active == 'backup' else 'false' }}"><span aria-hidden="true">💾</span> バックアップ</a>
-  <a class="{{ 'active' if active == 'verify' }}" href="/guilds/{{ guild.id }}/verify" aria-current="{{ 'page' if active == 'verify' else 'false' }}"><span aria-hidden="true">✅</span> 認証（Verify）</a>
-  <a class="{{ 'active' if active == 'tempvoice' }}" href="/guilds/{{ guild.id }}/tempvoice" aria-current="{{ 'page' if active == 'tempvoice' else 'false' }}"><span aria-hidden="true">🔊</span> 自動ボイス</a>
-  <a class="{{ 'active' if active == 'tags' }}" href="/guilds/{{ guild.id }}/tags" aria-current="{{ 'page' if active == 'tags' else 'false' }}"><span aria-hidden="true">🏷️</span> タグ</a>
-  <a class="{{ 'active' if active == 'giveaway' }}" href="/guilds/{{ guild.id }}/giveaway" aria-current="{{ 'page' if active == 'giveaway' else 'false' }}"><span aria-hidden="true">🎁</span> 抽選</a>
-  <a class="{{ 'active' if active == 'announce' }}" href="/guilds/{{ guild.id }}/announce" aria-current="{{ 'page' if active == 'announce' else 'false' }}"><span aria-hidden="true">📢</span> 定期アナウンス</a>
-  <a class="{{ 'active' if active == 'warn' }}" href="/guilds/{{ guild.id }}/warn" aria-current="{{ 'page' if active == 'warn' else 'false' }}"><span aria-hidden="true">⚠️</span> 警告ルール</a>
-  <a class="{{ 'active' if active == 'radar' }}" href="/guilds/{{ guild.id }}/radar" aria-current="{{ 'page' if active == 'radar' else 'false' }}"><span aria-hidden="true">📡</span> 防衛レーダー</a>
-  <a class="{{ 'active' if active == 'suggestions' }}" href="/guilds/{{ guild.id }}/suggestions" aria-current="{{ 'page' if active == 'suggestions' else 'false' }}"><span aria-hidden="true">📝</span> 匿名目安箱</a>
-</nav>
+{% set feature_labels = {
+  'logging': '🗂️ 詳細監査ログ',
+  'levels': '🏆 レベル',
+  'starboard': '⭐ スターボード',
+  'sticky': '📌 固定メッセージ',
+  'backup': '💾 バックアップ',
+  'verify': '✅ 認証（Verify）',
+  'tempvoice': '🔊 自動ボイス',
+  'tags': '🏷️ タグ',
+  'giveaway': '🎁 抽選',
+  'announce': '📢 定期アナウンス',
+  'warn': '⚠️ 警告ルール',
+  'radar': '📡 防衛レーダー',
+  'suggestions': '📝 匿名目安箱',
+} %}
+<details class="feature-picker">
+  <summary class="feature-picker-summary">
+    <span><span class="muted small">機能メニュー</span> · <strong>{{ feature_labels.get(active, '🧩 機能を選ぶ') }}</strong></span>
+    <span class="muted small">切り替える ▾</span>
+  </summary>
+  <nav class="feature-picker-groups feature-tabs" aria-label="機能設定のページ">
+    <div class="feature-group">
+      <p class="feature-group-label">防衛・安全</p>
+      <a class="{{ 'active' if active == 'logging' }}" href="/guilds/{{ guild.id }}/logging" aria-current="{{ 'page' if active == 'logging' else 'false' }}">🗂️ 詳細監査ログ</a>
+      <a class="{{ 'active' if active == 'verify' }}" href="/guilds/{{ guild.id }}/verify" aria-current="{{ 'page' if active == 'verify' else 'false' }}">✅ 認証（Verify）</a>
+      <a class="{{ 'active' if active == 'warn' }}" href="/guilds/{{ guild.id }}/warn" aria-current="{{ 'page' if active == 'warn' else 'false' }}">⚠️ 警告ルール</a>
+      <a class="{{ 'active' if active == 'radar' }}" href="/guilds/{{ guild.id }}/radar" aria-current="{{ 'page' if active == 'radar' else 'false' }}">📡 防衛レーダー</a>
+    </div>
+    <div class="feature-group">
+      <p class="feature-group-label">コミュニティ</p>
+      <a class="{{ 'active' if active == 'levels' }}" href="/guilds/{{ guild.id }}/levels" aria-current="{{ 'page' if active == 'levels' else 'false' }}">🏆 レベル</a>
+      <a class="{{ 'active' if active == 'starboard' }}" href="/guilds/{{ guild.id }}/starboard" aria-current="{{ 'page' if active == 'starboard' else 'false' }}">⭐ スターボード</a>
+      <a class="{{ 'active' if active == 'suggestions' }}" href="/guilds/{{ guild.id }}/suggestions" aria-current="{{ 'page' if active == 'suggestions' else 'false' }}">📝 匿名目安箱</a>
+      <a class="{{ 'active' if active == 'tempvoice' }}" href="/guilds/{{ guild.id }}/tempvoice" aria-current="{{ 'page' if active == 'tempvoice' else 'false' }}">🔊 自動ボイス</a>
+    </div>
+    <div class="feature-group">
+      <p class="feature-group-label">運営・ツール</p>
+      <a class="{{ 'active' if active == 'sticky' }}" href="/guilds/{{ guild.id }}/sticky" aria-current="{{ 'page' if active == 'sticky' else 'false' }}">📌 固定メッセージ</a>
+      <a class="{{ 'active' if active == 'tags' }}" href="/guilds/{{ guild.id }}/tags" aria-current="{{ 'page' if active == 'tags' else 'false' }}">🏷️ タグ</a>
+      <a class="{{ 'active' if active == 'giveaway' }}" href="/guilds/{{ guild.id }}/giveaway" aria-current="{{ 'page' if active == 'giveaway' else 'false' }}">🎁 抽選</a>
+      <a class="{{ 'active' if active == 'announce' }}" href="/guilds/{{ guild.id }}/announce" aria-current="{{ 'page' if active == 'announce' else 'false' }}">📢 定期アナウンス</a>
+      <a class="{{ 'active' if active == 'backup' }}" href="/guilds/{{ guild.id }}/backup" aria-current="{{ 'page' if active == 'backup' else 'false' }}">💾 バックアップ</a>
+    </div>
+  </nav>
+</details>

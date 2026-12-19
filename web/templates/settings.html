@@ -14,27 +14,6 @@
 {% if saved %}<p class="alert alert-ok" role="status">設定を保存しました。反映を確認するため、必要なら Bot のログチャンネルを見てください。</p>{% endif %}
 {% if error %}<p class="alert alert-error" role="alert" id="form-error">保存できませんでした: {{ error }}</p>{% endif %}
 
-<details class="card hint-box">
-  <summary>はじめての人向け：用語の説明</summary>
-  <dl class="term-list">
-    <dt>危険度スコア（Heat）</dt>
-    <dd>荒らし行為の「熱さ」を点数で表したものです。怪しい発言があるたびに加点され、時間とともに少しずつ下がります。点数がしきい値を超えると、その段階の処置が実行されます。以下では「危険度」と書きます。</dd>
-    <dt>厳しさ設定</dt>
-    <dd>検知の厳しさのセットです。<b>ゆるめ</b>は誤検知を避けて警告中心、<b>標準</b>は警告→タイムアウトの段階的処置、<b>厳格</b>は早めに止めます。まずは標準のまま、ログを見てから調整するのがおすすめです。</dd>
-    <dt>お試し監視</dt>
-    <dd>ON のあいだは「検知した・記録した」だけで、実際の削除やタイムアウトは行いません。導入直後は ON にして誤検知がないか確認し、問題なければ OFF にします。</dd>
-    <dt>しきい値</dt>
-    <dd>どの危険度で各段階（削除→警告→タイムアウト→隔離→Kick→BAN）に進むかの境目です。数字を大きくすると、その処置が起きにくくなります。</dd>
-    <dt>配点</dt>
-    <dd>1 回の行為で危険度をどれだけ加えるかです。たとえば連投の配点を上げると、連投だけで早くしきい値に届きます。</dd>
-    <dt>隔離ロール</dt>
-    <dd>処置として付けるロールです。そのロールでチャンネルが見えなくなるよう権限を設定しておくと、タイムアウトより長く隔離できます。</dd>
-    <dt>Bot の状態</dt>
-    <dd>「稼働中」は Bot が動いていて設定がすぐ反映される状態、「停止中」は Bot が止まっていて再起動後に反映される状態です。「導入済み / 未導入」は、そのサーバーに Bot が参加しているかどうかを表します。</dd>
-    <dt>除外ロール</dt>
-    <dd>このロールを持つ人は荒らし検知の対象外になります。他 Bot のロールや信頼できるモデレーターに使います。</dd>
-  </dl>
-</details>
 
 <form method="post" action="/guilds/{{ guild.id }}/settings" class="stack" data-confirm="権限に関わる設定を変更します。この内容で保存しますか？" data-confirm-sensitive='[name=admin_role_ids], [name=exempt_role_ids], [name=quarantine_role_id], [name=dry_run], [name=ai_moderation_enabled]' data-dirty-form id="settings-form">
   <input type="hidden" name="csrf" value="{{ csrf }}" />
@@ -129,21 +108,16 @@
   </section>
 
   <section class="card">
-    <p class="muted small"><a href="/guilds/{{ guild.id }}/features#glossary">用語集（Web と Discord の対応）</a></p>
-    <h2>🤖 AI モデレーション（Jev AI）</h2>
+    <div class="card-head">
+      <h2>
+        🤖 AI モデレーション（Jev AI<details class="term-tip"><summary class="term-tip-btn" aria-label="Jev AIの説明">?</summary><span class="term-tip-body">ローカル判定で見逃した危ない投稿だけを補助的に判定する外部 AI サービスです。</span></details>）
+      </h2>
+      <span class="badge badge-muted">現在: {{ 'ON' if settings.ai_moderation_enabled else 'OFF（初期状態）' }}</span>
+    </div>
     <p class="small">
-      むずかしい設定はありません。ON にすると、<b>明らかに危ない投稿だけ</b>を外部の AI に確認して、見落としを減らします。
-      初期状態は OFF です。まずは「お試し監視」のまま様子を見てください。
+      ON にすると、<b>明らかに危ない投稿だけ</b>を外部の AI（TypeSafe<details class="term-tip"><summary class="term-tip-btn" aria-label="TypeSafeの説明">?</summary><span class="term-tip-body">Jev AI を提供する外部サービスです。送るのは対象メッセージ本文のみで、ユーザー ID やサーバー名は送りません。</span></details>）に確認して見落としを減らします。
+      ローカル判定が主で AI は補助のみ・単独で Kick / BAN は行いません。
     </p>
-    <details>
-      <summary>仕組みと専門用語（Jev AI / TypeSafe / API キー）</summary>
-      <ul class="plain-list small">
-        <li>ローカル判定で何も検知しなかった投稿だけを、TypeSafe の Jev AI に送って悪質度を確かめます（<b>ローカル判定が主・AI は補助</b>）。</li>
-        <li>初期状態は <b>OFF</b> です。ON にしたサーバーだけが対象です。</li>
-        <li>AI のお試し監視は既定 <b>ON</b>（判定ログだけ残し、削除・危険度の加点もしません）。</li>
-        <li><b>Jev AI</b> は外部の判定サービス、<b>TypeSafe</b> はその提供元です。<b>API キー</b>は Bot の管理者が用意する接続用の鍵で、サーバーごとに設定するものではありません。</li>
-      </ul>
-    </details>
     <div class="alert alert-info small" role="status">
       <b>メンバーへの告知:</b>
       <ul>
