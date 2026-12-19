@@ -71,6 +71,7 @@ from .views import StickyRemoveView
 if TYPE_CHECKING:
     from main import DiscordBot
 
+# 互換のための名前（実体のログは各サブモジュールの logger が出す）。
 logger = logging.getLogger(__name__)
 
 __all__ = [

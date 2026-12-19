@@ -440,7 +440,7 @@
 - **送信途中の照合**: 送信の直前に `pending_since` を記録し、再起動時（`on_ready`）に同じ本文の自分の投稿を探して投稿 ID を引き継ぐ（送信と記録の間で止まっても二重にしない）。
 - **返信の見え方**: 管理向けの返信はスラッシュでは実行者だけに表示し、`.!` 実行では本文プレビューを出さない（非公開チャンネルの本文を公開しない）。`set` は `.!sticky set #ch 本文…` で本文を残り全部受け取る。
 - **自動停止**: 送信・管理権限を失った（`Forbidden`・権限判定で不足）チャンネルは自動で一時停止し、`paused_reason` に理由・警告ログ・監査記録（実行者「システム」）を残す。チャンネルが削除されたら（`on_guild_channel_delete`・送信時の `NotFound` で `guild.get_channel()` が None）登録を解除して予約を取り消す。`/sticky resume` は権限を再確認し、足りないチャンネルは一時停止のままにする。
-- **パッケージ分割と互換**: `custom_id`・公開シンボル・コマンド名・引数・権限チェック・動作は分割前と変えていない。既存の `from cogs.sticky import ...` は `cogs/sticky/__init__.py` の再輸出でそのまま動く。再輸出は読み取り専用の別名で、本体は各サブモジュールのグローバルを見る。テストで `monkeypatch` するときは実体を定義しているサブモジュール（`cogs.sticky.posting` / `cogs.sticky.commands` / `cogs.sticky.views` など）を差し替える（`cogs.sticky.<名前>` を差し替えても動作は変わらない）。
+- **パッケージ分割と互換**: `custom_id`・公開シンボル・コマンド名・引数・権限チェック・動作は分割前と変えていない。既存の `from cogs.sticky import ...` は `cogs/sticky/__init__.py` の再輸出でそのまま動く。再輸出は読み取り専用の別名で、本体は各サブモジュールのグローバルを見る。テストで `monkeypatch` するときは実体を定義しているサブモジュール（`cogs.sticky.posting` / `cogs.sticky.commands` / `cogs.sticky.views` など）を差し替える（`cogs.sticky.<名前>` を差し替えても動作は変わらない）。ログは各サブモジュールの logger（`cogs.sticky.posting` など）が出すため、ログを差し替えるときも実体側を見る。
 
 ## cogs/backup/ — サーバー構成バックアップ
 
