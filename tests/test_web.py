@@ -1843,8 +1843,9 @@ def test_settings_page_explains_terms_and_marks_unsaved_changes(seeded):
     with TestClient(app) as client:
         login(client)
         page = client.get(f"/guilds/{GOOD_GUILD}/settings")
-    assert "用語の説明" in page.text
-    assert "危険度スコア（Heat）" in page.text
+    assert "term-tip" in page.text
+    assert "Jev AI" in page.text
+    assert "API キー" not in page.text
     assert "data-dirty-indicator" in page.text
     assert "data-dirty-form" in page.text
 
@@ -2363,7 +2364,9 @@ def test_navigation_tabs_are_complete_and_mark_the_current_page(seeded):
             response = client.get(f"/guilds/{GOOD_GUILD}/{page}")
             assert response.status_code == 200, page
             html = response.text
-            main_nav = re.search(r'<nav class="guild-tabs" aria-label="サーバー内のページ">(.*?)</nav>', html, re.S)
+            main_nav = re.search(
+                r'<nav class="nav-drawer-links" aria-label="サーバー内のページ">(.*?)</nav>', html, re.S
+            )
             assert main_nav is not None, page
             nav = main_nav.group(1)
             for label in global_links.values():
@@ -2376,7 +2379,7 @@ def test_navigation_tabs_are_complete_and_mark_the_current_page(seeded):
             assert expected_label in nav, (page, expected_label)
             assert re.search(rf'<a class="active" href="/guilds/{GOOD_GUILD}/{expected_page}"[^>]*>', nav), page
 
-            sub_nav = re.search(r'<nav class="guild-tabs feature-tabs"[^>]*>(.*?)</nav>', html, re.S)
+            sub_nav = re.search(r'<nav class="feature-picker-groups feature-tabs"[^>]*>(.*?)</nav>', html, re.S)
             if page in feature_pages:
                 assert sub_nav is not None, page
                 assert sub_nav.group(1).count('class="active"') == 1, page
