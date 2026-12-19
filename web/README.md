@@ -95,7 +95,8 @@ Cloudflare Tunnel など HTTPS 終端が前段にある構成で「承認後に 
 | `/guilds/{id}/tickets` | チケットの確認・編集。**ログの保存先**（`@everyone` が閲覧できない非公開チャンネルのみ・確認できないチャンネルも拒否）、設置済みパネルのタイトル・説明文・**サポートロール**（`services/tickets.evaluate_support_roles()` と同じ基準：`@everyone`・`managed`・`administrator` は拒否、強い権限は警告）を編集できる。対応中・担当済みの件数も表示。編集は管理者（`ADMINISTRATOR`）または「チャンネルを管理」権限（Bot のチケット Cog と同じ基準）。Discord 上のパネルの見た目は `/ticket edit`（保存）か `/ticket panel` の再設置で更新される |
 | `/guilds/{id}/analytics` | 統計。期間は **7 / 30 / 90 日**のセグメントで切替。**誤検知解除率・コマンド成功率・チケット終了率の比率バー**、日別の検知（誤検知解除を重ねた棒グラフ）、処罰内訳、検知ルール、チケット（状態・担当者別）、便利機能の利用状況とよく使うコマンド（下部に折りたたみ）、レイテンシ |
 | `/guilds/{id}/features` | **機能設定の索引**。12 画面を「監査・安全」「コミュニティ」「エンゲージメント」に分けてカードで並べる。現在地のタブは「機能設定」のまま |
-| `/guilds/{id}/antiraid` | **荒らし対策の状況（読み取り専用）**。緊急ロックダウン・参加ゲート・防衛レーダーの状態、許可済みの外部 Bot / Webhook、直近の `bot_guard` イベントを表示する。処置は Discord の `/panic` などのコマンドから行う |
+| `/guilds/{id}/antiraid` | **荒らし対策の状況と緊急ロックダウン**。緊急ロックダウンの状態・開始／解除ボタン（`POST /antiraid/panic`・`/antiraid/unpanic`、CSRF・権限確認・確認ダイアログ・監査ログ付き）、参加ゲート・防衛レーダーの状態、許可済みの外部 Bot / Webhook、直近の `bot_guard` イベントを表示する。Bot 起動中は `/panic` と同じくチャンネル権限も止め、Web 単体のときはロックダウン状態を保存する |
+| `/guilds/{id}/setup` | **初期セットアップ（Web 版 `/setup`）**。まだ `/setup` を完了していないサーバーへ管理設定の上部と概要カードから案内する。厳しさ設定・お試し監視・ログチャンネル・管理者／除外ロール・隔離ロールを保存すると `guild_settings` に記録され、`setup_state` の保留理由を整理し、監査ログに `setup.complete` を残す |
 | `/guilds/{id}/logs` | **キーワード検索（ルール・ユーザー ID・処置・理由・監査内容）と種別フィルタ（すべて / 検知 / 処罰 / 設定変更）**、検知ログ（**その場で「誤検知として解除」**、残っている危険度もリセット）、処罰履歴、ダッシュボードからの設定変更履歴（チケット担当者別は統計へ集約） |
 | `/guilds/{id}/logging` | 詳細監査ログ。ON/OFF・**送信先（`private` が True の非公開テキストチャンネルだけを候補にし、保存の直前に再検証）**・本文の記録（既定 OFF）・保持日数（1〜30 日）・監視から除外するチャンネル。保存中のイベント件数を表示 |
 | `/guilds/{id}/levels` | レベル・XP。ON/OFF・レベルアップ通知（チャンネル）・クールダウン（5〜3600 秒）・1 メッセージあたりの XP 範囲（1〜100）・XP 対象外チャンネル。**報酬ロールの一覧・追加・解除**（危険権限・チャンネル上書き・Bot 階層・`managed`・`@everyone`・予約ロールを保存の直前に再検証） |
@@ -184,7 +185,7 @@ web/
 ├── route_helpers.py  # ルート間で共有する補助関数（設定比較 / 認可判定 / 監査記録の組み立て）
 ├── redirects.py      # 同一サイト内リダイレクト先の検証（_safe_redirect_url / _redirect）
 ├── log.py            # 共通ロガー（分割前と同じロガー名 web.app で出力し、既存のログ監視・テストと互換）
-├── routes/           # 機能別 APIRouter（auth / overview / settings / rolepanel / tickets / logs / logging /
+├── routes/           # 機能別 APIRouter（auth / overview / setup / settings / rolepanel / tickets / logs / logging /
 │                     # engagement / verify / tempvoice / tags / giveaway / announce / warn / radar / features / antiraid）
 ├── auth.py           # Discord OAuth2 クライアント・session_id の署名 / ギルド権限フィルタ
 ├── config.py         # WebSettings（環境変数・Settings からの変換）

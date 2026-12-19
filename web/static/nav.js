@@ -1,0 +1,280 @@
+// ハンバーガーメニュー内のページ移動を、先読み＋部分差し替えでなめらかにする。
+// - メニューを開いたとき・リンクに触れたときに、同じオリジンのページを先読みして Map へ貯める。
+// - 通常の左クリックは <main> と <title> だけを差し替え、history.pushState / popstate に対応する。
+// - 修飾キー付きクリック・別オリジン・POST・エラー時は、そのまま通常の画面遷移に任せる。
+(function () {
+  "use strict";
+
+  var CACHE_LIMIT = 12;
+  var cache = new Map();
+  var inflight = new Map();
+  var drawer = document.querySelector(".nav-drawer");
+  // 差し替え後に再実行する共通スクリプト（ページ固有スクリプトは取得した HTML から拾う）。
+  var CORE_PATHS = ["/static/theme-init.js", "/static/ui.js", "/static/forms.js", "/static/nav.js"];
+  var coreScripts = {};
+  document.querySelectorAll("script[src]").forEach(function (script) {
+    var src = script.getAttribute("src");
+    var path;
+    try {
+      path = new URL(src, window.location.origin).pathname;
+    } catch (error) {
+      return;
+    }
+    if (path === "/static/ui.js" || path === "/static/forms.js") {
+      coreScripts[path] = src;
+    }
+  });
+
+  function canHandle(href) {
+    if (!href) {
+      return false;
+    }
+    var url;
+    try {
+      url = new URL(href, window.location.origin);
+    } catch (error) {
+      return false;
+    }
+    if (url.origin !== window.location.origin) {
+      return false;
+    }
+    if (url.pathname.indexOf("/auth/logout") === 0) {
+      return false;
+    }
+    if (url.pathname.indexOf("/guilds/") !== 0) {
+      return false;
+    }
+    return true;
+  }
+
+  function remember(url, page) {
+    if (cache.size >= CACHE_LIMIT && !cache.has(url)) {
+      var oldest = cache.keys().next().value;
+      cache.delete(oldest);
+    }
+    cache.set(url, page);
+  }
+
+  function parsePage(html, url) {
+    var doc = new DOMParser().parseFromString(html, "text/html");
+    var main = doc.getElementById("main-content");
+    if (!main) {
+      throw new Error("main-content が見つかりません");
+    }
+    var scripts = [];
+    doc.querySelectorAll("script[src]").forEach(function (script) {
+      var src = script.getAttribute("src");
+      if (!src) {
+        return;
+      }
+      try {
+        var path = new URL(src, window.location.origin).pathname;
+        if (CORE_PATHS.indexOf(path) === -1) {
+          scripts.push(src);
+        }
+      } catch (error) {
+        /* 解決できない src は無視する */
+      }
+    });
+    return {
+      url: url,
+      title: doc.title,
+      mainHTML: main.innerHTML,
+      mainClass: main.getAttribute("class") || "",
+      scripts: scripts
+    };
+  }
+
+  function loadScript(src) {
+    return new Promise(function (resolve) {
+      var script = document.createElement("script");
+      script.src = src;
+      script.async = false;
+      script.addEventListener("load", resolve, { once: true });
+      script.addEventListener("error", resolve, { once: true });
+      document.body.appendChild(script);
+    });
+  }
+
+  function reloadScripts(page) {
+    // 新しく差し込んだフォームへ確認ダイアログ・未保存警告・ツールバーを付け直す。
+    var sequence = [];
+    if (coreScripts["/static/forms.js"]) {
+      sequence.push(coreScripts["/static/forms.js"]);
+    }
+    if (coreScripts["/static/ui.js"]) {
+      sequence.push(coreScripts["/static/ui.js"]);
+    }
+    (page.scripts || []).forEach(function (src) {
+      sequence.push(src);
+    });
+    sequence.reduce(function (previous, src) {
+      return previous.then(function () {
+        return loadScript(src);
+      });
+    }, Promise.resolve());
+  }
+
+  function prefetch(href) {
+    if (!canHandle(href)) {
+      return Promise.resolve(null);
+    }
+    var url = new URL(href, window.location.origin);
+    var key = url.pathname + url.search;
+    if (cache.has(key)) {
+      return Promise.resolve(cache.get(key));
+    }
+    if (inflight.has(key)) {
+      return inflight.get(key);
+    }
+    var request = fetch(url.href, {
+      credentials: "same-origin",
+      headers: { Accept: "text/html" },
+      redirect: "follow"
+    })
+      .then(function (response) {
+        if (!response.ok) {
+          throw new Error("HTTP " + response.status);
+        }
+        var type = response.headers.get("content-type") || "";
+        if (type.indexOf("text/html") === -1) {
+          throw new Error("HTML ではありません");
+        }
+        return response.text();
+      })
+      .then(function (html) {
+        var page = parsePage(html, url.pathname + url.search);
+        remember(key, page);
+        return page;
+      })
+      .catch(function () {
+        return null;
+      })
+      .finally(function () {
+        inflight.delete(key);
+      });
+    inflight.set(key, request);
+    return request;
+  }
+
+  function prefetchAllInDrawer() {
+    if (!drawer) {
+      return;
+    }
+    var links = drawer.querySelectorAll(".nav-drawer-links a[href]");
+    for (var i = 0; i < links.length; i += 1) {
+      prefetch(links[i].getAttribute("href"));
+    }
+  }
+
+  function updateActiveLinks(pathname) {
+    var links = document.querySelectorAll(".nav-drawer-links a[href]");
+    for (var i = 0; i < links.length; i += 1) {
+      var link = links[i];
+      var url;
+      try {
+        url = new URL(link.getAttribute("href"), window.location.origin);
+      } catch (error) {
+        continue;
+      }
+      var active = url.pathname === pathname;
+      link.classList.toggle("active", active);
+      link.setAttribute("aria-current", active ? "page" : "false");
+    }
+  }
+
+  function applyPage(page, push) {
+    if (!page) {
+      return false;
+    }
+    var main = document.getElementById("main-content");
+    if (!main) {
+      return false;
+    }
+    main.innerHTML = page.mainHTML;
+    if (page.mainClass) {
+      main.setAttribute("class", page.mainClass);
+    }
+    if (page.title) {
+      document.title = page.title;
+    }
+    var pathname = page.url.split("?")[0];
+    updateActiveLinks(pathname);
+    if (push) {
+      window.history.pushState({ moriqNav: true }, "", page.url);
+    }
+    if (drawer) {
+      drawer.open = false;
+    }
+    reloadScripts(page);
+    main.focus({ preventScroll: true });
+    window.scrollTo(0, 0);
+    return true;
+  }
+
+  function navigate(href, push) {
+    var url = new URL(href, window.location.origin);
+    var key = url.pathname + url.search;
+    var cached = cache.get(key);
+    if (cached) {
+      applyPage(cached, push);
+      return;
+    }
+    prefetch(url.href).then(function (page) {
+      if (!page) {
+        window.location.href = url.href;
+        return;
+      }
+      applyPage(page, push);
+    });
+  }
+
+  if (drawer) {
+    drawer.addEventListener("toggle", function () {
+      if (drawer.open) {
+        prefetchAllInDrawer();
+      }
+    });
+    drawer.addEventListener(
+      "pointerover",
+      function (event) {
+        var link = event.target && event.target.closest ? event.target.closest(".nav-drawer-links a[href]") : null;
+        if (link) {
+          prefetch(link.getAttribute("href"));
+        }
+      },
+      { passive: true }
+    );
+    drawer.addEventListener("focusin", function (event) {
+      var link = event.target && event.target.closest ? event.target.closest(".nav-drawer-links a[href]") : null;
+      if (link) {
+        prefetch(link.getAttribute("href"));
+      }
+    });
+    drawer.addEventListener("click", function (event) {
+      if (event.defaultPrevented || event.button !== 0) {
+        return;
+      }
+      if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) {
+        return;
+      }
+      var link = event.target && event.target.closest ? event.target.closest(".nav-drawer-links a[href]") : null;
+      if (!link || link.target === "_blank" || link.hasAttribute("download")) {
+        return;
+      }
+      var href = link.getAttribute("href");
+      if (!canHandle(href)) {
+        return;
+      }
+      event.preventDefault();
+      navigate(href, true);
+    });
+  }
+
+  window.addEventListener("popstate", function () {
+    if (!canHandle(window.location.pathname)) {
+      return;
+    }
+    navigate(window.location.pathname + window.location.search, false);
+  });
+})();

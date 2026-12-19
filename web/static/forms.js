@@ -9,14 +9,17 @@
     var targetNode = dialog ? dialog.querySelector("[data-confirm-target]") : null;
     var okButton = dialog ? dialog.querySelector("[data-confirm-ok]") : null;
     var cancelButton = dialog ? dialog.querySelector("[data-confirm-cancel]") : null;
-    var pending = null;
-    var opener = null;
+    // 部分ナビゲーションでこのファイルが再実行されても、ダイアログの状態と
+    // リスナーを共有する（ナビの先読み差し替え後も確認ダイアログが 1 回だけ動く）。
+    var state = dialog
+      ? dialog.confirmState || (dialog.confirmState = { pending: null, opener: null, bound: false })
+      : { pending: null, opener: null, bound: false };
 
     function close() {
       if (dialog && dialog.open) {
         dialog.close();
       }
-      pending = null;
+      state.pending = null;
     }
 
     function targetSummary(form) {
@@ -68,8 +71,8 @@
         var fallback = (form.getAttribute("data-confirm") || "この内容で実行しますか？") + "\n" + targetSummary(form);
         return window.confirm(fallback);
       }
-      pending = { form: form, submitter: submitter };
-      opener = submitter || form.querySelector('button[type="submit"]');
+      state.pending = { form: form, submitter: submitter };
+      state.opener = submitter || form.querySelector('button[type="submit"]');
       if (messageNode) {
         messageNode.textContent = form.getAttribute("data-confirm") || "この内容で実行しますか？";
       }
@@ -102,14 +105,18 @@
       });
     });
 
+    if (state.bound) {
+      return;
+    }
+    state.bound = true;
     if (okButton) {
       okButton.addEventListener("click", function () {
-        if (!pending) {
+        if (!state.pending) {
           close();
           return;
         }
-        var form = pending.form;
-        var submitter = pending.submitter;
+        var form = state.pending.form;
+        var submitter = state.pending.submitter;
         close();
         form.dataset.confirmed = "1";
         if (form.requestSubmit) {
@@ -122,14 +129,14 @@
     if (cancelButton) {
       cancelButton.addEventListener("click", function () {
         close();
-        if (opener) {
-          opener.focus();
+        if (state.opener) {
+          state.opener.focus();
         }
       });
     }
     if (dialog) {
       dialog.addEventListener("cancel", function () {
-        pending = null;
+        state.pending = null;
       });
     }
   })();

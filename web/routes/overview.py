@@ -7,7 +7,7 @@ from typing import Any
 from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import HTMLResponse
 
-from services import analytics, bot_bridge
+from services import analytics, bot_bridge, guild_settings
 from web.auth import Session
 from web.deps import WebDeps
 from web.helpers import _to_int, analytics_period, build_invite_url, guild_icon_url
@@ -47,13 +47,16 @@ def create_router(deps: WebDeps) -> APIRouter:
             counts = await analytics.overview_counts(database, guild_id, days=7)
             snapshot = bot_bridge.find_guild(guild_id) or {}
             name = snapshot.get("name") or guild.get("name") or "名称不明のサーバー"
+            present = bool(snapshot)
             cards.append(
                 {
                     "id": guild_id,
                     "name": name,
                     "icon_url": guild_icon_url(guild_id, guild.get("icon")),
                     "initial": str(name)[:1],
-                    "bot_present": bool(snapshot),
+                    "bot_present": present,
+                    # `/setup` が一度も完了していない（設定が保存されていない）サーバー。
+                    "needs_setup": present and not await guild_settings.has_settings(database, guild_id),
                     "detections": counts["detections"],
                     "punishments": counts["punishments"],
                     "tickets_open": counts["tickets_open"],
@@ -61,16 +64,20 @@ def create_router(deps: WebDeps) -> APIRouter:
                     "invite_url": None if snapshot else build_invite_url(web_settings.client_id, guild_id),
                 }
             )
-        present = sum(1 for card in cards if card["bot_present"])
+        # 既定では Bot が導入済みのサーバーだけを見せる。未導入は折りたたみの中に置く。
+        installed_cards = [card for card in cards if card["bot_present"]]
+        uninstalled_cards = [card for card in cards if not card["bot_present"]]
         return render(
             request,
             "overview.html",
             session=session,
             active="overview",
             cards=cards,
+            installed_cards=installed_cards,
+            uninstalled_cards=uninstalled_cards,
             guild_total=len(cards),
-            present_total=present,
-            absent_total=len(cards) - present,
+            present_total=len(installed_cards),
+            absent_total=len(uninstalled_cards),
             permission_error=permission_error,
         )
 

@@ -932,6 +932,45 @@ details.details-inset > summary { color: var(--ink-soft); font-size: 0.85rem; }
   padding-top: 0.65rem;
   border-top: 1px solid var(--line);
 }
+.nav-drawer-account {
+  padding-top: 0.65rem;
+  margin-top: 0.65rem;
+  border-top: 1px solid var(--line);
+}
+.nav-account-menu > summary {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+  min-height: var(--tap);
+  padding: 0.35rem 0.5rem;
+  border-radius: 0.55rem;
+  cursor: pointer;
+  list-style: none;
+}
+.nav-account-menu > summary::-webkit-details-marker { display: none; }
+.nav-account-menu > summary:hover { background: var(--surface-2); }
+.nav-account-menu[open] > .nav-account-summary { background: var(--surface-2); }
+.nav-account-name { font-weight: 600; overflow-wrap: anywhere; }
+.nav-account-menu .logout-form { padding: 0.45rem 0.5rem 0.15rem; }
+.nav-account-menu .logout-form .button { width: 100%; }
+.uninstalled-servers {
+  margin-top: 1.25rem;
+  border: 1px solid var(--line);
+  border-radius: 0.85rem;
+  background: var(--surface);
+}
+.uninstalled-servers > summary {
+  display: flex;
+  align-items: center;
+  min-height: var(--tap);
+  padding: 0.65rem 0.9rem;
+  cursor: pointer;
+  font-weight: 700;
+}
+.uninstalled-servers[open] > summary { border-bottom: 1px solid var(--line); }
+.uninstalled-servers > .grid,
+.uninstalled-servers > p { margin: 0.8rem 0.9rem; }
 
 /* 機能設定の折りたたみカテゴリメニュー（スマホの圧迫解消） */
 .feature-picker {

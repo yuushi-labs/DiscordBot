@@ -28,16 +28,6 @@
         </label>
         {% endif %}
         {% if session %}
-        <span class="user">
-          {% if avatar_url %}<img class="avatar" src="{{ avatar_url }}" alt="" width="24" height="24" />{% endif %}
-          {{ session.name }}{% if session.dev and session.name != "開発モード" %}<span class="badge badge-warn">開発モード</span>{% endif %}
-        </span>
-        <form method="post" action="/auth/logout" class="logout-form">
-          <input type="hidden" name="csrf" value="{{ csrf }}" />
-          <button type="submit" class="link">ログアウト</button>
-        </form>
-        {% endif %}
-        {% if session and guild %}
         {% set feature_pages = ('logging', 'levels', 'starboard', 'sticky', 'backup', 'verify', 'tempvoice', 'tags', 'giveaway', 'announce', 'warn', 'radar', 'suggestions') %}
         <details class="nav-drawer">
           <summary class="nav-drawer-btn" aria-label="メニューを開く">
@@ -45,7 +35,9 @@
             <span class="nav-drawer-label">メニュー</span>
           </summary>
           <div class="nav-drawer-panel">
+            {% if guild %}
             <nav class="nav-drawer-links" aria-label="サーバー内のページ">
+              <a class="{{ 'active' if active == 'setup' }}" href="/guilds/{{ guild.id }}/setup" aria-current="{{ 'page' if active == 'setup' else 'false' }}"><span aria-hidden="true">🚀</span> 初期セットアップ</a>
               <a class="{{ 'active' if active == 'settings' }}" href="/guilds/{{ guild.id }}/settings" aria-current="{{ 'page' if active == 'settings' else 'false' }}"><span aria-hidden="true">⚙️</span> 管理設定</a>
               <a class="{{ 'active' if active == 'features' or active in feature_pages }}" href="/guilds/{{ guild.id }}/features" aria-current="{{ 'page' if active == 'features' or active in feature_pages else 'false' }}"><span aria-hidden="true">🧩</span> 機能設定</a>
               <a class="{{ 'active' if active == 'antiraid' }}" href="/guilds/{{ guild.id }}/antiraid" aria-current="{{ 'page' if active == 'antiraid' else 'false' }}"><span aria-hidden="true">🛡️</span> 荒らし対策</a>
@@ -94,6 +86,22 @@
                 </div>
               </details>
             </div>
+            {% endif %}
+            <div class="nav-drawer-account">
+              <details class="nav-account-menu">
+                <summary class="nav-account-summary">
+                  <span class="user">
+                    {% if avatar_url %}<img class="avatar" src="{{ avatar_url }}" alt="" width="24" height="24" />{% endif %}
+                    <span class="nav-account-name">{{ session.name }}</span>{% if session.dev and session.name != "開発モード" %}<span class="badge badge-warn">開発モード</span>{% endif %}
+                  </span>
+                  <span class="muted small">アカウント</span>
+                </summary>
+                <form method="post" action="/auth/logout" class="logout-form">
+                  <input type="hidden" name="csrf" value="{{ csrf }}" />
+                  <button type="submit" class="button button-small">ログアウト</button>
+                </form>
+              </details>
+            </div>
           </div>
         </details>
         {% endif %}
@@ -109,11 +117,6 @@
       {% block content %}{% endblock %}
     </main>
 
-    <footer class="footer">
-      <span>セルフホスト型・全機能無制限</span>
-      <span class="muted">秘密情報（Bot トークン等）は画面にも API にも出しません。</span>
-    </footer>
-
     <dialog class="confirm-dialog" data-confirm-dialog aria-labelledby="confirm-title" aria-describedby="confirm-message">
       <div class="confirm-body">
         <h2 class="confirm-title" id="confirm-title">実行しますか？</h2>
@@ -128,6 +131,7 @@
 
     <script src="/static/ui.js?v={{ asset_version }}" defer></script>
     <script src="/static/forms.js?v={{ asset_version }}" defer></script>
+    <script src="/static/nav.js?v={{ asset_version }}" defer></script>
     {% block scripts %}{% endblock %}
   </body>
 </html>

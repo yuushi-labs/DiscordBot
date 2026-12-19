@@ -11,6 +11,15 @@
   </div>
 </section>
 
+{% if setup_required %}
+<section class="alert alert-warn" role="status">
+  <strong>初期セットアップがまだ完了していません。</strong>
+  厳しさ・ログチャンネル・モデレーターロール・隔離ロール・お試し監視を 1 画面でまとめて設定できます。
+  <div class="actions">
+    <a class="button button-primary button-small" href="/guilds/{{ guild.id }}/setup">🚀 初期セットアップを始める</a>
+  </div>
+</section>
+{% endif %}
 {% if saved %}<p class="alert alert-ok" role="status">設定を保存しました。反映を確認するため、必要なら Bot のログチャンネルを見てください。</p>{% endif %}
 {% if error %}<p class="alert alert-error" role="alert" id="form-error">保存できませんでした: {{ error }}</p>{% endif %}
 

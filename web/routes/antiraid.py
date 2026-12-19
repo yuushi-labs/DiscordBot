@@ -7,14 +7,17 @@ Discord の `/panic`・`/antiraid`・`/antibot` と同じ情報を画面でも�
 from __future__ import annotations
 
 from typing import Any
+from urllib.parse import quote
 
-from fastapi import APIRouter, Depends, Request
+from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import HTMLResponse
 
 from services import bot_bridge, bot_guard, guild_settings
 from services import lockdown as lockdown_service
 from web.auth import Session
 from web.deps import WebDeps
+from web.redirects import _redirect
+from web.route_helpers import ADMIN_ONLY_ERROR, can_manage_server, record_module_change, run_bot_action
 
 # `bot_guard_events.kind` の表示名（`services/bot_guard.py` の定数と対応）。
 KIND_LABELS: dict[str, str] = {
@@ -28,6 +31,8 @@ def create_router(deps: WebDeps) -> APIRouter:
     router = APIRouter()
     page_session = deps.page_session
     guild_access = deps.guild_access
+    write_guild_access = deps.write_guild_access
+    check_csrf = deps.check_csrf
     db = deps.db
     render = deps.render
 
@@ -96,6 +101,71 @@ def create_router(deps: WebDeps) -> APIRouter:
             ],
             log_channel_label=channel_label(settings.log_channel_id) if settings.log_channel_id else "未設定",
             bot_online=bot_online,
+            panicked=request.query_params.get("panicked"),
+            released=request.query_params.get("released"),
+            error=request.query_params.get("error"),
         )
+
+    @router.post("/guilds/{guild_id}/antiraid/panic")
+    async def antiraid_panic(request: Request, guild_id: int, session: Session = Depends(page_session)):
+        """Web から緊急ロックダウンを開始する（状態を DB に保存し、監査ログに残す）。"""
+        form = await request.form()
+        check_csrf(request, session, dict(form))
+        guild = await write_guild_access(session, guild_id)
+        if not can_manage_server(guild, session):
+            raise HTTPException(status_code=403, detail=ADMIN_ONLY_ERROR)
+        database = db(request)
+        if bot_bridge.has_action_runner():
+            # Bot が動いているときは、実際のチャンネル権限も止める（`/panic` と同じ処理）。
+            result = await run_bot_action("antiraid.panic", {"guild_id": guild_id})
+            if not result.get("ok"):
+                reason = str(result.get("reason") or "緊急ロックダウンを開始できませんでした。")
+                return _redirect(f"/guilds/{guild_id}/antiraid?error={quote(reason)}")
+        else:
+            # Bot がいない（Web 単体で起動中）は、ロックダウンの状態だけを切り替える。
+            async with lockdown_service.guild_lock(guild_id):
+                created = await lockdown_service.begin(database, guild_id, {})
+            if created is None:
+                return _redirect(f"/guilds/{guild_id}/antiraid?error={quote('すでに緊急ロックダウンが実行中です。')}")
+        await record_module_change(
+            database,
+            guild_id,
+            session,
+            action="antiraid.panic",
+            event_type="antiraid_panic",
+            summary="Web から緊急ロックダウンを開始",
+            changes=["緊急ロックダウン: 解除済み → 実行中"],
+        )
+        return _redirect(f"/guilds/{guild_id}/antiraid?panicked=1")
+
+    @router.post("/guilds/{guild_id}/antiraid/unpanic")
+    async def antiraid_unpanic(request: Request, guild_id: int, session: Session = Depends(page_session)):
+        """Web から緊急ロックダウンを解除する（状態を DB に保存し、監査ログに残す）。"""
+        form = await request.form()
+        check_csrf(request, session, dict(form))
+        guild = await write_guild_access(session, guild_id)
+        if not can_manage_server(guild, session):
+            raise HTTPException(status_code=403, detail=ADMIN_ONLY_ERROR)
+        database = db(request)
+        if bot_bridge.has_action_runner():
+            result = await run_bot_action("antiraid.unpanic", {"guild_id": guild_id})
+            if not result.get("ok"):
+                reason = str(result.get("reason") or "緊急ロックダウンを解除できませんでした。")
+                return _redirect(f"/guilds/{guild_id}/antiraid?error={quote(reason)}")
+        else:
+            async with lockdown_service.guild_lock(guild_id):
+                finished = await lockdown_service.finish(database, guild_id)
+            if not finished:
+                return _redirect(f"/guilds/{guild_id}/antiraid?error={quote('緊急ロックダウンは実行されていません。')}")
+        await record_module_change(
+            database,
+            guild_id,
+            session,
+            action="antiraid.unpanic",
+            event_type="antiraid_panic",
+            summary="Web から緊急ロックダウンを解除",
+            changes=["緊急ロックダウン: 実行中 → 解除済み"],
+        )
+        return _redirect(f"/guilds/{guild_id}/antiraid?released=1")
 
     return router

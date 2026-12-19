@@ -415,6 +415,57 @@ async def web_action(bot: DiscordBot, name: str, payload: dict[str, Any]) -> dic
             "created_at": snapshot.created_at,
         }
 
+    if name == "antiraid.panic":
+        # Web からの緊急ロックダウン。Discord の `/panic` と同じく全テキストチャンネルの
+        # `@everyone` の送信権限を止め、復旧情報を `lockdown` に保存する。
+        from services import lockdown as lockdown_service
+
+        guild = bot.get_guild(guild_id)
+        if guild is None:
+            return {"ok": False, "reason": "Bot がこのサーバーに参加していません。"}
+        if not bot.is_ready():
+            return {"ok": False, "reason": "Bot の接続がまだ完了していません。数秒待ってからお試しください。"}
+        async with lockdown_service.guild_lock(guild.id):
+            if await lockdown_service.get_active(bot.db, guild.id) is not None:
+                return {"ok": False, "reason": "すでに緊急ロックダウンが実行中です。"}
+            channels = list(guild.text_channels)
+            previous: dict[str, Any] = {}
+            for channel in channels:
+                previous[str(channel.id)] = channel.overwrites_for(guild.default_role).send_messages
+            if await lockdown_service.begin(bot.db, guild.id, previous) is None:
+                return {"ok": False, "reason": "すでに緊急ロックダウンが実行中です。"}
+            locked = 0
+            for channel in channels:
+                try:
+                    overwrite = channel.overwrites_for(guild.default_role)
+                    cast(Any, overwrite).send_messages = False
+                    await channel.set_permissions(guild.default_role, overwrite=overwrite, reason="緊急ロックダウン")
+                    locked += 1
+                except discord.HTTPException:
+                    logger.warning("チャンネルのロックに失敗しました channel=%s", channel.id)
+        return {"ok": True, "locked": locked, "total": len(previous)}
+
+    if name == "antiraid.unpanic":
+        # Web からの解除。`/panic off` と同じ復元処理を通す（失敗したチャンネルは残す）。
+        from cogs.antiraid import _release_lockdown
+
+        guild = bot.get_guild(guild_id)
+        if guild is None:
+            return {"ok": False, "reason": "Bot がこのサーバーに参加していません。"}
+        restored, remaining, finished, panel_message_id = await _release_lockdown(bot, guild)
+        if not finished:
+            return {"ok": False, "reason": "緊急ロックダウンは実行されていません。"}
+        if panel_message_id is not None:
+            from services import view_state
+
+            await view_state.delete(bot.db, panel_message_id)
+        if remaining:
+            return {
+                "ok": False,
+                "reason": f"{restored} 件を復元しましたが、{len(remaining)} 件のチャンネルを復元できませんでした。もう一度お試しください。",
+            }
+        return {"ok": True, "restored": restored}
+
     raise ValueError(f"未対応の操作です: {name}")
 
 

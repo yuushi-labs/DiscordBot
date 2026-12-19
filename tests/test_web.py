@@ -2364,7 +2364,9 @@ def test_navigation_tabs_are_complete_and_mark_the_current_page(seeded):
             response = client.get(f"/guilds/{GOOD_GUILD}/{page}")
             assert response.status_code == 200, page
             html = response.text
-            main_nav = re.search(r'<nav class="nav-drawer-links" aria-label="サーバー内のページ">(.*?)</nav>', html, re.S)
+            main_nav = re.search(
+                r'<nav class="nav-drawer-links" aria-label="サーバー内のページ">(.*?)</nav>', html, re.S
+            )
             assert main_nav is not None, page
             nav = main_nav.group(1)
             for label in global_links.values():
