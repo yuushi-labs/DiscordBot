@@ -602,7 +602,7 @@
 ## cogs/radar.py — サーバー防衛レーダー
 
 - **機能概要**: 新規参加者のリスクシグナル（アカウント年齢・プロフィール未設定・同時参加/参加急増・認証の失敗・このサーバーでの過去の処分）を根拠付きで集約し、0〜100 のスコアと確信度バンド（低 / 中 / 高）ごとの動作を決める。第 1 弾は自サーバー内のシグナルだけで、サーバー間の共有ネットワークは第 2 弾（別 Issue）。
-- **ロード方法**: 常時ロード。`cog_load()` で `RadarPanelView` / `RadarQueueView` を `bot.add_view()` に登録する（`timeout=None` ＋固定 `custom_id`）。定期タスクは持たない。
+- **ロード方法**: 常時ロード。`cog_load()` で `RadarPanelView` / `RadarQueueView` / `RadarAppealDMView` を `bot.add_view()` に登録する（`timeout=None` ＋固定 `custom_id`。異議申立ては処置 DM の `moriq:radar:appeal` ボタンから対象者ご本人のみ送信可）。定期タスクは持たない。
 - **依存**: `services/defense_radar`（設定・採点・インシデント・シミュレーション・監査）・`services/guild_settings`（隔離ロール・管理者/Mod ロール・dry-run の保護判定）・`services/lockdown`（ロックダウン中の優先順位）・`services/verify`（認証待ちの優先順位・認証の失敗回数）。
 - **安全側の原則**: 既定は `enabled = false`（明示 opt-in）・`shadow_mode = true`。シャドウ運用では記録・要確認キューの表示・フィードバック（「問題なし」/「正しかった」）だけを行い、自動処置をしない。第 1 弾は**自動キック / 自動 BAN を提供しない**（必要なら Mod が Discord から手動で行う）。
 - **優先順位と二重処罰防止**: `antiraid` ロックダウン ＞ `verify` ＞ 防衛レーダー ＞ 警告エスカレーション。上の 2 つが動いている間は証拠の追記だけ。同一ユーザー・同一時間窓は `UNIQUE (guild_id, user_id, window_key)` で 1 件のインシデントに集約し、隔離 / タイムアウト中は時間を積み増さず証拠だけ追記する。キック / BAN は実行しない（`action_plan()` が動作を決め、Cog は隔離ロール付与とタイムアウトだけを行う）。
