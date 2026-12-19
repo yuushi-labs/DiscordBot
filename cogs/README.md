@@ -625,9 +625,9 @@
 
 ## cogs/radar.py — サーバー防衛レーダー
 
-- **機能概要**: 新規参加者のリスクシグナル（アカウント年齢・プロフィール未設定・同時参加/参加急増・認証の失敗・このサーバーでの過去の処分）を根拠付きで集約し、0〜100 のスコアと確信度バンド（低 / 中 / 高）ごとの動作を決める。第 1 弾は自サーバー内のシグナルだけで、サーバー間の共有ネットワークは第 2 弾（別 Issue）。
-- **ロード方法**: 常時ロード。`cog_load()` で `RadarPanelView` / `RadarQueueView` を `bot.add_view()` に登録する（`timeout=None` ＋固定 `custom_id`）。定期タスクは持たない。
-- **依存**: `services/defense_radar`（設定・採点・インシデント・シミュレーション・監査）・`services/guild_settings`（隔離ロール・管理者/Mod ロール・dry-run の保護判定）・`services/lockdown`（ロックダウン中の優先順位）・`services/verify`（認証待ちの優先順位・認証の失敗回数）。
+- **機能概要**: 新規参加者のリスクシグナル（アカウント年齢・プロフィール未設定・同時参加/参加急増・認証の失敗・このサーバーでの過去の処分）を根拠付きで集約し、0〜100 のスコアと確信度バンド（低 / 中 / 高）ごとの動作を決める。第 2 弾（opt-in 共有ネットワーク）の Phase A（DB・採点）・Phase B（Web / Discord UI・DM 異議申立てボタン）・Phase C（直近 14 日のトライアル検証集計）まで統合済み。
+- **ロード方法**: 常時ロード。`cog_load()` で `RadarPanelView` / `RadarQueueView` / `RadarAppealDMView` を `bot.add_view()` に登録する（`timeout=None` ＋固定 `custom_id`。異議申立ては処置 DM の `moriq:radar:appeal` ボタンから対象者ご本人のみ送信可）。定期タスクは持たない。
+- **依存**: `services/defense_radar`（設定・採点・インシデント・シミュレーション・監査）・`services/defense_radar_network`（第 2 弾 opt-in 共有ネットワーク・異議申立て・トライアル集計）・`services/guild_settings`（隔離ロール・管理者/Mod ロール・dry-run の保護判定）・`services/lockdown`（ロックダウン中の優先順位）・`services/verify`（認証待ちの優先順位・認証の失敗回数）。
 - **安全側の原則**: 既定は `enabled = false`（明示 opt-in）・`shadow_mode = true`。シャドウ運用では記録・要確認キューの表示・フィードバック（「問題なし」/「正しかった」）だけを行い、自動処置をしない。第 1 弾は**自動キック / 自動 BAN を提供しない**（必要なら Mod が Discord から手動で行う）。
 - **優先順位と二重処罰防止**: `antiraid` ロックダウン ＞ `verify` ＞ 防衛レーダー ＞ 警告エスカレーション。上の 2 つが動いている間は証拠の追記だけ。同一ユーザー・同一時間窓は `UNIQUE (guild_id, user_id, window_key)` で 1 件のインシデントに集約し、隔離 / タイムアウト中は時間を積み増さず証拠だけ追記する。キック / BAN は実行しない（`action_plan()` が動作を決め、Cog は隔離ロール付与とタイムアウトだけを行う）。
 
@@ -642,6 +642,10 @@
 | `/radar preset` | ハイブリッド | `manage_guild` or 管理者 | プリセットを切り替える（`loose` / `standard` / `strict`） | `preset` |
 | `/radar shadow` | ハイブリッド | `manage_guild` or 管理者 | シャドウ運用（自動処置なし）を ON / OFF | `state`（`on` / `off`） |
 | `/radar band` | ハイブリッド | `manage_guild` or 管理者 | バンド（低 / 中 / 高）のしきい値・動作・時間・自動解除・Mod 承認・有効/無効を変更（`preset` は `custom` になる） | `band` `threshold` `action` `duration_minutes` `auto_release` `require_mod_approval` `enabled` |
+| `/radar network status` | ハイブリッド | 管理者/Mod ロール以上 | 共有ネットワーク（第 2 弾）の受信/送信・自ギルド発信件数・保留異議・直近 14 日トライアル集計を表示 | なし |
+| `/radar network optin` | ハイブリッド | 管理者/Mod ロール以上 | 共有ネットワークの受信 / 送信に明示同意（ON） | `mode`（`subscribe` / `publish` / `both`） |
+| `/radar network optout` | ハイブリッド | 管理者/Mod ロール以上 | 共有ネットワークの受信 / 送信を解除（OFF。送信解除で自ギルド発信を即時撤回） | `mode`（`subscribe` / `publish` / `both`） |
+| `/radar network retract` | ハイブリッド | 管理者/Mod ロール以上 | 自サーバーが発信した共有シグナルを撤回 | `signal_id` `reason` |
 
 ### 永続 View / Modal
 
@@ -660,6 +664,7 @@
 | `radar:queue:approve` | Button | `message.id` → `radar_incidents.message_id` | 「承認して処置」。押した人の管理者/Mod ロールを毎回検証し、シャドウ運用中はフィードバックのみ（処置しない）。それ以外は隔離（隔離ロール）・タイムアウトを実行する。キック / BAN は行わない |
 | `radar:queue:dismiss` | Button | `message.id` → `radar_incidents.message_id` | 「問題なし」（`false_positive`）として記録（同じインシデントは二度キューに出ない） |
 | `radar:queue:evidence` | Button | `message.id` → `radar_incidents.message_id` | 詳細根拠（シグナル別の点数・出典・有効期限・採点に使った事実）を**管理者 / Mod ロールを持つ人だけ**に表示（ログチャンネルが見える人全員には出さない） |
+| `moriq:radar:appeal` | Button | 処置 DM の Embed footer（`guild:<id> signal:<id>`） | 処置対象者本人が異議申し立て Modal を送信（該当シグナルを即時 `disputed` 0 点凍結し、発信元ギルドの監査ログに記録） |
 
 - バンド編集の Modal（`custom_id` は `radar:band:low` / `radar:band:mid` / `radar:band:high`）は、しきい値・動作・時間（分）・自動解除・Mod 承認を編集する。保存の検証は `services/defense_radar.py`（`low < mid < high`・動作の列挙・時間の上限）と同じものを使う。
 
