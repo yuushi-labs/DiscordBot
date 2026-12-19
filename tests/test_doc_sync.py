@@ -147,33 +147,55 @@ def _mypy_target_dirs() -> list[str]:
     return re.findall(r'"([^"]+)"', match.group(1))
 
 
+def _mypy_snippets(text: str) -> list[str]:
+    """`mypy` を含む行（折り返された箇条書きの次行を含む）を返す。"""
+    lines = text.splitlines()
+    snippets: list[str] = []
+    for idx, line in enumerate(lines):
+        if "mypy" not in line.lower():
+            continue
+        snippet = line
+        if idx + 1 < len(lines) and lines[idx + 1].startswith("  "):
+            snippet = f"{line}\n{lines[idx + 1]}"
+        snippets.append(snippet)
+    return snippets
+
+
 def test_mypy_target_docs_and_ci_comment_match_pyproject():
     """`pyproject.toml` の mypy 対象と README・SPEC・ci.yml の記述がずれないようにする。"""
     targets = _mypy_target_dirs()
-    assert targets == ["services", "web", "cogs"], f"想定外の [tool.mypy] files: {targets}"
+    assert targets, "pyproject.toml の [tool.mypy] files が空です"
 
-    expected_inline = "`services/`・`web/`・`cogs/`"
-    stale_phrases = (
-        "現在は services/ と web/",
-        "現在は `services/` と `web/`",
-        "（services/ と web/）",
-        "残るは段階導入の最後の cogs/",
-        "段階導入で残るは `cogs/`",
-        "次は `cogs/` へ広げます",
+    expected_plain = "・".join(f"{t}/" for t in targets)
+    expected_inline = "・".join(f"`{t}/`" for t in targets)
+    stale_patterns = (
+        re.compile(r"services/`?\s*(?:と|and)\s*`?web/", re.IGNORECASE),
+        re.compile(r"services/`?\s*のみ"),
+        re.compile(r"残るは.*cogs/", re.IGNORECASE),
+        re.compile(r"次は\s*`?cogs/`?\s*へ広げ"),
     )
 
     ci_text = (ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
     readme_text = (ROOT / "README.md").read_text(encoding="utf-8")
     spec_current = (ROOT / "SPEC.md").read_text(encoding="utf-8").split("## 12. 決定履歴", 1)[0]
 
-    assert "services/・web/・cogs/" in ci_text, "ci.yml の mypy コメントが最新ではありません"
-    assert expected_inline in readme_text, "README.md の mypy 対象表記が最新ではありません"
-    assert "mypy`（`services/`・`web/`・`cogs/`" in spec_current, "SPEC.md の mypy 対象表記が最新ではありません"
+    ci_mypy_lines = _mypy_snippets(ci_text)
+    readme_mypy_lines = _mypy_snippets(readme_text)
+    spec_mypy_lines = _mypy_snippets(spec_current)
 
-    for name, text in (
-        (".github/workflows/ci.yml", ci_text),
-        ("README.md", readme_text),
-        ("SPEC.md", spec_current),
+    assert any(expected_plain in s for s in ci_mypy_lines), f"ci.yml の mypy コメントに {expected_plain!r} がありません"
+    assert any(expected_inline in s for s in readme_mypy_lines), (
+        f"README.md の mypy 対象表記に {expected_inline!r} がありません"
+    )
+    assert any(f"mypy`（{expected_inline}" in s for s in spec_mypy_lines), (
+        f"SPEC.md の mypy 対象表記に {expected_inline!r} がありません"
+    )
+
+    for name, snippets in (
+        (".github/workflows/ci.yml", ci_mypy_lines),
+        ("README.md", readme_mypy_lines),
+        ("SPEC.md", spec_mypy_lines),
     ):
-        found = [phrase for phrase in stale_phrases if phrase in text]
-        assert not found, f"{name} に古い mypy 対象の記述が残っています: {found}"
+        for snippet in snippets:
+            matched = [p.pattern for p in stale_patterns if p.search(snippet)]
+            assert not matched, f"{name} の mypy 記述に古い対象表現が残っています ({matched}): {snippet!r}"
