@@ -16,6 +16,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import HTMLResponse
 
 from services import bot_bridge, guild_settings, role_validation, setup_state
+from services.revision import RevisionConflict, current_revision, normalize_revision
 from web.auth import Session
 from web.deps import WebDeps
 from web.helpers import _extra_role_options, _form_id_list, apply_guild_settings, field_from_error
@@ -25,7 +26,6 @@ from web.route_helpers import (
     audit_context,
     can_manage_server,
     quarantine_changed,
-    record_module_change,
     role_settings_changed,
     settings_snapshot,
 )
@@ -71,6 +71,7 @@ def create_router(deps: WebDeps) -> APIRouter:
             guild=guild,
             active="setup",
             settings=current,
+            revision=current_revision(current.updated_at),
             configured=configured,
             roles=roles,
             channels=snapshot.get("channels") or [],
@@ -96,6 +97,7 @@ def create_router(deps: WebDeps) -> APIRouter:
             raise HTTPException(status_code=403, detail=ADMIN_ONLY_ERROR)
         database = db(request)
         current = await guild_settings.get_settings(database, guild_id)
+        expected_revision = normalize_revision(form.get("revision"))
         try:
             payload: dict[str, Any] = {
                 "preset": str(form.get("preset") or current.preset),
@@ -120,6 +122,7 @@ def create_router(deps: WebDeps) -> APIRouter:
                 guild_id,
                 payload,
                 dry_run_disable_authorized=can_assign,
+                expected_revision=expected_revision,
                 audit={
                     "actor": session.name,
                     "action": "setup.complete",
@@ -132,6 +135,8 @@ def create_router(deps: WebDeps) -> APIRouter:
                     },
                 },
             )
+        except RevisionConflict as error:
+            return _error_redirect(guild_id, str(error))
         except ValueError as error:
             return _error_redirect(guild_id, str(error))
 
@@ -154,23 +159,6 @@ def create_router(deps: WebDeps) -> APIRouter:
             with suppress(Exception):
                 await setup_state.merge_blocked(database, guild_id, attempted=attempted, reasons={})
 
-        changes = [
-            f"厳しさ設定: {saved.preset}",
-            f"お試し監視: {'ON' if saved.dry_run else 'OFF'}",
-            f"ログチャンネル: {saved.log_channel_id or '未設定'}",
-            f"管理者・モデレーターロール: {len(saved.admin_role_ids)} 件",
-            f"除外ロール: {len(saved.exempt_role_ids)} 件",
-            f"隔離ロール: {saved.quarantine_role_id or '未設定'}",
-        ]
-        await record_module_change(
-            database,
-            guild_id,
-            session,
-            action="setup.complete",
-            event_type="setup_web_complete",
-            summary="Web から初期セットアップを完了",
-            changes=changes,
-        )
         return _redirect(f"/guilds/{guild_id}/setup?saved=1")
 
     return router

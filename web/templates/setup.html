@@ -34,6 +34,7 @@
 
 <form method="post" action="/guilds/{{ guild.id }}/setup" class="stack" data-dirty-form id="setup-form">
   <input type="hidden" name="csrf" value="{{ csrf }}" />
+  <input type="hidden" name="revision" value="{{ revision }}" />
 
   <section class="card">
     <h2>厳しさ設定とお試し監視</h2>

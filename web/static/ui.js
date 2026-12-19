@@ -189,11 +189,11 @@
       );
     }
 
-    function matches(card, needle) {
+    function matches(card, needle, ignoreMode) {
       var name = (card.getAttribute("data-name") || "") + " " + card.textContent.toLowerCase();
       var present = card.getAttribute("data-present") === "1";
       var matchName = !needle || name.indexOf(needle) !== -1;
-      var matchMode = mode === "all" || (mode === "present" && present) || (mode === "absent" && !present);
+      var matchMode = ignoreMode || mode === "all" || (mode === "present" && present) || (mode === "absent" && !present);
       return matchName && matchMode;
     }
 
@@ -203,7 +203,7 @@
       var openDetails = mode === "all" || mode === "absent";
       if (needle && !openDetails) {
         cards.forEach(function (card) {
-          if (card.getAttribute("data-present") !== "1" && matches(card, needle)) {
+          if (card.getAttribute("data-present") !== "1" && matches(card, needle, true)) {
             openDetails = true;
           }
         });
@@ -213,7 +213,7 @@
       }
       var shown = 0;
       cards.forEach(function (card) {
-        var visible = matches(card, needle);
+        var visible = matches(card, needle, !!needle);
         card.hidden = !visible;
         var inClosedDetails = !!(uninstalled && !uninstalled.open && uninstalled.contains(card));
         if (visible && !inClosedDetails) {

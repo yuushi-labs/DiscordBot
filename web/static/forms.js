@@ -141,15 +141,27 @@
     }
   })();
 
-  // 未保存の変更の表示と離脱警告、送信ボタンの二重押し防止。
+  // 未保存の変更の表示と離脱警告（共有リスナーで切り離されたフォームの警告残りを防ぐ）、送信ボタンの二重押し防止。
+  if (!window.__moriqBeforeUnloadBound) {
+    window.__moriqBeforeUnloadBound = true;
+    window.addEventListener("beforeunload", function (event) {
+      if (document.querySelector('form[data-dirty-form][data-dirty="1"]')) {
+        event.preventDefault();
+        event.returnValue = "";
+      }
+    });
+  }
   document.querySelectorAll("form[data-dirty-form]").forEach(function (form) {
-    var dirty = false;
+    if (form.dataset.dirtyBound === "1") {
+      return;
+    }
+    form.dataset.dirtyBound = "1";
     var indicator = form.querySelector("[data-dirty-indicator]");
     function markDirty() {
-      if (dirty) {
+      if (form.dataset.dirty === "1") {
         return;
       }
-      dirty = true;
+      form.dataset.dirty = "1";
       if (indicator) {
         indicator.hidden = false;
       }
@@ -181,15 +193,9 @@
         button.disabled = true;
         button.textContent = "保存しています…";
       }
-      dirty = false;
+      delete form.dataset.dirty;
       if (indicator) {
         indicator.hidden = true;
-      }
-    });
-    window.addEventListener("beforeunload", function (event) {
-      if (dirty) {
-        event.preventDefault();
-        event.returnValue = "";
       }
     });
   });

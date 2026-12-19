@@ -425,6 +425,8 @@ async def web_action(bot: DiscordBot, name: str, payload: dict[str, Any]) -> dic
             return {"ok": False, "reason": "Bot がこのサーバーに参加していません。"}
         if not bot.is_ready():
             return {"ok": False, "reason": "Bot の接続がまだ完了していません。数秒待ってからお試しください。"}
+        if not guild.me.guild_permissions.manage_channels:
+            return {"ok": False, "reason": "Bot に「チャンネルの管理」権限がないためロックダウンを開始できません。"}
         async with lockdown_service.guild_lock(guild.id):
             if await lockdown_service.get_active(bot.db, guild.id) is not None:
                 return {"ok": False, "reason": "すでに緊急ロックダウンが実行中です。"}
@@ -443,6 +445,9 @@ async def web_action(bot: DiscordBot, name: str, payload: dict[str, Any]) -> dic
                     locked += 1
                 except discord.HTTPException:
                     logger.warning("チャンネルのロックに失敗しました channel=%s", channel.id)
+            if previous and locked == 0:
+                await lockdown_service.finish(bot.db, guild.id)
+                return {"ok": False, "reason": "どのチャンネルもロックできませんでした。Bot の権限を確認してください。"}
         return {"ok": True, "locked": locked, "total": len(previous)}
 
     if name == "antiraid.unpanic":
@@ -455,15 +460,18 @@ async def web_action(bot: DiscordBot, name: str, payload: dict[str, Any]) -> dic
         restored, remaining, finished, panel_message_id = await _release_lockdown(bot, guild)
         if not finished:
             return {"ok": False, "reason": "緊急ロックダウンは実行されていません。"}
+        if remaining:
+            return {
+                "ok": False,
+                "partial": True,
+                "restored": restored,
+                "remaining": len(remaining),
+                "reason": f"{restored} 件を復元しましたが、{len(remaining)} 件のチャンネルを復元できませんでした。もう一度お試しください。",
+            }
         if panel_message_id is not None:
             from services import view_state
 
             await view_state.delete(bot.db, panel_message_id)
-        if remaining:
-            return {
-                "ok": False,
-                "reason": f"{restored} 件を復元しましたが、{len(remaining)} 件のチャンネルを復元できませんでした。もう一度お試しください。",
-            }
         return {"ok": True, "restored": restored}
 
     raise ValueError(f"未対応の操作です: {name}")

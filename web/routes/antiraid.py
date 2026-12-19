@@ -115,18 +115,20 @@ def create_router(deps: WebDeps) -> APIRouter:
         if not can_manage_server(guild, session):
             raise HTTPException(status_code=403, detail=ADMIN_ONLY_ERROR)
         database = db(request)
-        if bot_bridge.has_action_runner():
-            # Bot が動いているときは、実際のチャンネル権限も止める（`/panic` と同じ処理）。
-            result = await run_bot_action("antiraid.panic", {"guild_id": guild_id})
-            if not result.get("ok"):
-                reason = str(result.get("reason") or "緊急ロックダウンを開始できませんでした。")
-                return _redirect(f"/guilds/{guild_id}/antiraid?error={quote(reason)}")
-        else:
-            # Bot がいない（Web 単体で起動中）は、ロックダウンの状態だけを切り替える。
-            async with lockdown_service.guild_lock(guild_id):
-                created = await lockdown_service.begin(database, guild_id, {})
-            if created is None:
-                return _redirect(f"/guilds/{guild_id}/antiraid?error={quote('すでに緊急ロックダウンが実行中です。')}")
+        if not bot_bridge.has_action_runner():
+            return _redirect(
+                f"/guilds/{guild_id}/antiraid?error={quote('Bot が起動していないため緊急ロックダウンを開始できません。')}"
+            )
+        # Bot が動いているときは、実際のチャンネル権限も止める（`/panic` と同じ処理）。
+        result = await run_bot_action("antiraid.panic", {"guild_id": guild_id})
+        if not result.get("ok"):
+            reason = str(result.get("reason") or "緊急ロックダウンを開始できませんでした。")
+            return _redirect(f"/guilds/{guild_id}/antiraid?error={quote(reason)}")
+        locked = result.get("locked")
+        total = result.get("total")
+        changes = ["緊急ロックダウン: 解除済み → 実行中"]
+        if isinstance(locked, int) and isinstance(total, int):
+            changes.append(f"ロック対象: {locked}/{total} チャンネル")
         await record_module_change(
             database,
             guild_id,
@@ -134,8 +136,11 @@ def create_router(deps: WebDeps) -> APIRouter:
             action="antiraid.panic",
             event_type="antiraid_panic",
             summary="Web から緊急ロックダウンを開始",
-            changes=["緊急ロックダウン: 解除済み → 実行中"],
+            changes=changes,
         )
+        if isinstance(locked, int) and isinstance(total, int) and locked < total:
+            warn = f"{locked}/{total} チャンネルのみロックしました。残りのチャンネルの権限を確認してください。"
+            return _redirect(f"/guilds/{guild_id}/antiraid?panicked=1&error={quote(warn)}")
         return _redirect(f"/guilds/{guild_id}/antiraid?panicked=1")
 
     @router.post("/guilds/{guild_id}/antiraid/unpanic")
@@ -150,13 +155,32 @@ def create_router(deps: WebDeps) -> APIRouter:
         if bot_bridge.has_action_runner():
             result = await run_bot_action("antiraid.unpanic", {"guild_id": guild_id})
             if not result.get("ok"):
+                if result.get("partial"):
+                    await record_module_change(
+                        database,
+                        guild_id,
+                        session,
+                        action="antiraid.unpanic",
+                        event_type="antiraid_panic",
+                        summary="Web から緊急ロックダウンを一部解除",
+                        changes=[
+                            f"復元: {result.get('restored', 0)} 件 / 未復元: {result.get('remaining', 0)} 件",
+                        ],
+                    )
                 reason = str(result.get("reason") or "緊急ロックダウンを解除できませんでした。")
                 return _redirect(f"/guilds/{guild_id}/antiraid?error={quote(reason)}")
         else:
             async with lockdown_service.guild_lock(guild_id):
-                finished = await lockdown_service.finish(database, guild_id)
-            if not finished:
-                return _redirect(f"/guilds/{guild_id}/antiraid?error={quote('緊急ロックダウンは実行されていません。')}")
+                active = await lockdown_service.get_active(database, guild_id)
+                if active is None:
+                    return _redirect(
+                        f"/guilds/{guild_id}/antiraid?error={quote('緊急ロックダウンは実行されていません。')}"
+                    )
+                if active.previous:
+                    return _redirect(
+                        f"/guilds/{guild_id}/antiraid?error={quote('復元すべきチャンネル権限が残っているため、Bot を起動するか Discord で /panic off を実行してください。')}"
+                    )
+                await lockdown_service.finish(database, guild_id)
         await record_module_change(
             database,
             guild_id,

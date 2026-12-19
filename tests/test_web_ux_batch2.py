@@ -140,6 +140,50 @@ def test_antiraid_panic_and_unpanic_update_state_and_audit(seeded, restore_bridg
         assert f'action="/guilds/{GOOD_GUILD}/antiraid/panic"' in page.text
         assert 'data-confirm="緊急ロックダウンを開始しますか？' in page.text
 
+        # Bot が起動していないときは空のロックダウンを作らずエラーで返す。
+        no_runner = client.post(
+            f"/guilds/{GOOD_GUILD}/antiraid/panic",
+            data={"csrf": me["csrf"]},
+            follow_redirects=False,
+        )
+        assert no_runner.status_code == 302
+        assert "error=" in no_runner.headers["location"]
+        assert _with_db(seeded, lambda db: lockdown_service.get_active(db, GOOD_GUILD)) is None
+
+        # 復元データがあるロックダウンは Bot 未起動時に消さない。
+        _with_db(seeded, lambda db: lockdown_service.begin(db, GOOD_GUILD, {"123": True}))
+        keep_recovery = client.post(
+            f"/guilds/{GOOD_GUILD}/antiraid/unpanic",
+            data={"csrf": me["csrf"]},
+            follow_redirects=False,
+        )
+        assert keep_recovery.status_code == 302
+        assert "error=" in keep_recovery.headers["location"]
+        assert _with_db(seeded, lambda db: lockdown_service.get_active(db, GOOD_GUILD)) is not None
+        _with_db(seeded, lambda db: lockdown_service.finish(db, GOOD_GUILD))
+
+        # Bot action runner があるときは開始・解除でき、監査ログに残る。
+        async def fake_runner(name: str, payload: dict[str, object]) -> dict[str, object]:
+            gid = int(str(payload["guild_id"]))
+            database = Database(seeded)
+            await database.connect()
+            try:
+                if name == "antiraid.panic":
+                    created = await lockdown_service.begin(database, gid, {"123": True})
+                    if created is None:
+                        return {"ok": False, "reason": "すでに緊急ロックダウンが実行中です。"}
+                    return {"ok": True, "locked": 1, "total": 1}
+                if name == "antiraid.unpanic":
+                    finished = await lockdown_service.finish(database, gid)
+                    if not finished:
+                        return {"ok": False, "reason": "緊急ロックダウンは実行されていません。"}
+                    return {"ok": True, "restored": 1}
+                return {"ok": False, "reason": "unknown"}
+            finally:
+                await database.close()
+
+        bot_bridge.set_action_runner(fake_runner)
+
         response = client.post(
             f"/guilds/{GOOD_GUILD}/antiraid/panic",
             data={"csrf": me["csrf"]},

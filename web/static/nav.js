@@ -6,8 +6,10 @@
   "use strict";
 
   var CACHE_LIMIT = 12;
+  var CACHE_TTL_MS = 15000;
   var cache = new Map();
   var inflight = new Map();
+  var navSeq = 0;
   var drawer = document.querySelector(".nav-drawer");
   // 差し替え後に再実行する共通スクリプト（ページ固有スクリプトは取得した HTML から拾う）。
   var CORE_PATHS = ["/static/theme-init.js", "/static/ui.js", "/static/forms.js", "/static/nav.js"];
@@ -52,7 +54,38 @@
       var oldest = cache.keys().next().value;
       cache.delete(oldest);
     }
-    cache.set(url, page);
+    cache.set(url, { page: page, at: Date.now() });
+  }
+
+  function takeFresh(key) {
+    var entry = cache.get(key);
+    if (!entry) {
+      return null;
+    }
+    cache.delete(key);
+    if (Date.now() - entry.at > CACHE_TTL_MS) {
+      return null;
+    }
+    return entry.page;
+  }
+
+  function getFresh(key) {
+    var entry = cache.get(key);
+    if (!entry) {
+      return null;
+    }
+    if (Date.now() - entry.at > CACHE_TTL_MS) {
+      cache.delete(key);
+      return null;
+    }
+    return entry.page;
+  }
+
+  function confirmLeaveIfDirty() {
+    if (document.querySelector('form[data-dirty-form][data-dirty="1"]')) {
+      return window.confirm("保存していない変更があります。このページを離れてもよろしいですか？");
+    }
+    return true;
   }
 
   function parsePage(html, url) {
@@ -121,8 +154,8 @@
     }
     var url = new URL(href, window.location.origin);
     var key = url.pathname + url.search;
-    if (cache.has(key)) {
-      return Promise.resolve(cache.get(key));
+    if (getFresh(key)) {
+      return Promise.resolve(getFresh(key));
     }
     if (inflight.has(key)) {
       return inflight.get(key);
@@ -135,6 +168,13 @@
       .then(function (response) {
         if (!response.ok) {
           throw new Error("HTTP " + response.status);
+        }
+        if (response.redirected) {
+          throw new Error("リダイレクトされました");
+        }
+        var finalUrl = new URL(response.url || url.href, window.location.origin);
+        if (finalUrl.origin !== url.origin || finalUrl.pathname !== url.pathname) {
+          throw new Error("別のページへ遷移しました");
         }
         var type = response.headers.get("content-type") || "";
         if (type.indexOf("text/html") === -1) {
@@ -213,20 +253,28 @@
   }
 
   function navigate(href, push) {
+    if (!confirmLeaveIfDirty()) {
+      return false;
+    }
+    var seq = ++navSeq;
     var url = new URL(href, window.location.origin);
     var key = url.pathname + url.search;
-    var cached = cache.get(key);
+    var cached = takeFresh(key);
     if (cached) {
       applyPage(cached, push);
-      return;
+      return true;
     }
     prefetch(url.href).then(function (page) {
+      if (seq !== navSeq) {
+        return;
+      }
       if (!page) {
         window.location.href = url.href;
         return;
       }
       applyPage(page, push);
     });
+    return true;
   }
 
   if (drawer) {
@@ -271,8 +319,16 @@
     });
   }
 
+  document.addEventListener("submit", function () {
+    cache.clear();
+  });
+  window.addEventListener("pageshow", function () {
+    cache.clear();
+  });
+
   window.addEventListener("popstate", function () {
     if (!canHandle(window.location.pathname)) {
+      window.location.href = window.location.href;
       return;
     }
     navigate(window.location.pathname + window.location.search, false);
