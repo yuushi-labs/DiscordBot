@@ -109,15 +109,25 @@
 
   <section class="card">
     <div class="card-head">
-      <h2>
-        🤖 AI モデレーション（Jev AI<details class="term-tip"><summary class="term-tip-btn" aria-label="Jev AIの説明">?</summary><span class="term-tip-body">ローカル判定で見逃した危ない投稿だけを補助的に判定する外部 AI サービスです。</span></details>）
-      </h2>
+      <div class="term-heading">
+        <h2>🤖 AI モデレーション（Jev AI）</h2>
+        <details class="term-tip">
+          <summary class="term-tip-btn" aria-label="Jev AIの説明">?</summary>
+          <span class="term-tip-body">ローカル判定に引っかからなかった本文メッセージ（通常の会話を含む）を補助的に評価する外部 AI サービスです。</span>
+        </details>
+      </div>
       <span class="badge badge-muted">現在: {{ 'ON' if settings.ai_moderation_enabled else 'OFF（初期状態）' }}</span>
     </div>
-    <p class="small">
-      ON にすると、<b>明らかに危ない投稿だけ</b>を外部の AI（TypeSafe<details class="term-tip"><summary class="term-tip-btn" aria-label="TypeSafeの説明">?</summary><span class="term-tip-body">Jev AI を提供する外部サービスです。送るのは対象メッセージ本文のみで、ユーザー ID やサーバー名は送りません。</span></details>）に確認して見落としを減らします。
-      ローカル判定が主で AI は補助のみ・単独で Kick / BAN は行いません。
-    </p>
+    <div class="term-prose small">
+      <p>
+        ON にすると、ローカル判定で見つからなかった<b>対象メッセージ（通常の会話を含む）</b>を外部の AI（TypeSafe）に確認して見落としを減らします。
+        ローカル判定が主で AI は補助のみ・単独で Kick / BAN は行いません。
+      </p>
+      <details class="term-tip">
+        <summary class="term-tip-btn" aria-label="TypeSafeの説明">?</summary>
+        <span class="term-tip-body">Jev AI を提供する外部サービスです。送るのは対象メッセージ本文のみで、ユーザー ID やサーバー名は送りません。</span>
+      </details>
+    </div>
     <div class="alert alert-info small" role="status">
       <b>メンバーへの告知:</b>
       <ul>
