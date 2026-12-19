@@ -721,7 +721,7 @@ class Radar(commands.Cog):
                 guild_id=guild.id,
                 guild_name=guild.name,
                 action_label="隔離",
-                actor_id=guild.me.id if guild.me is not None else member.id,
+                actor_id=int(getattr(guild.me, "id", 0) or member.id),
             )
             return True, msg
         if incident.action == radar.ACTION_TIMEOUT:
@@ -741,7 +741,7 @@ class Radar(commands.Cog):
                 guild_id=guild.id,
                 guild_name=guild.name,
                 action_label="タイムアウト",
-                actor_id=guild.me.id if guild.me is not None else member.id,
+                actor_id=int(getattr(guild.me, "id", 0) or member.id),
             )
             return True, f"{radar.format_duration(duration)}のタイムアウトを行いました。"
         return True, "この動作は Discord 側の処置を行いません（記録のみ）。"
@@ -1684,14 +1684,15 @@ class Radar(commands.Cog):
             if not net_settings.publish_enabled or net_settings.consent_version != radar_network.CONSENT_VERSION:
                 return
             sev = 3 if incident.band == "high" else (2 if incident.band == "mid" else 1)
-            # インシデントの根拠からカテゴリを推定し、スコアに応じた確信度を算出する。
+            # インシデントの根拠（signals / facts）からカテゴリを推定し、スコアに応じた確信度を算出する。
             category = radar_network.CATEGORY_RAID_JOIN
-            reasons_text = " ".join(str(r) for r in (getattr(incident, "reasons", ()) or ())).lower()
-            if "phish" in reasons_text or "link" in reasons_text or "url" in reasons_text:
+            raw_signals = getattr(incident, "signals", ()) or ()
+            signal_text = " ".join(str(s) for s in raw_signals).lower()
+            if "phish" in signal_text or "link" in signal_text or "url" in signal_text:
                 category = radar_network.CATEGORY_PHISHING_LINK
-            elif "spam" in reasons_text:
+            elif "spam" in signal_text:
                 category = radar_network.CATEGORY_SPAM_BURST
-            elif "evasion" in reasons_text or "history" in reasons_text:
+            elif "evasion" in signal_text or "history" in signal_text or "prior" in signal_text:
                 category = radar_network.CATEGORY_BAN_EVASION
             raw_score = float(getattr(incident, "score", 0) or 0)
             confidence = round(min(1.0, max(0.3, raw_score / 100.0)), 2) if raw_score > 0 else 0.5
@@ -1830,7 +1831,8 @@ class RadarAppealDMView(discord.ui.View):
         target_guild_id: int | None = None
         target_signal_id: int | None = None
         if interaction.message and interaction.message.embeds:
-            footer_text = interaction.message.embeds[0].footer.text or ""
+            footer = interaction.message.embeds[0].footer
+            footer_text = (footer.text or "") if footer is not None else ""
             for token in footer_text.split():
                 if token.startswith("guild:") and token[6:].isdigit():
                     target_guild_id = int(token[6:])
