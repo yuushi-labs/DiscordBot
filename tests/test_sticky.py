@@ -3,7 +3,7 @@
 - 設定・登録・一時停止・一時停止解除（`services/sticky.py`）
 - 再投稿の判定（デバウンス・再投稿間隔の下限・最新メッセージの判定）
 - 投稿 ID の compare-and-set（重複投稿を残さない）
-- メッセージ受信時の opt-in・Bot 自身の投稿の除外（`cogs/sticky.py`）
+- メッセージ受信時の opt-in・Bot 自身の投稿の除外（`cogs/sticky/`）
 - 送信の `AllowedMentions.none()` の強制（AST）
 - スキーマ v14 への移行
 """
@@ -27,6 +27,7 @@ from services import database as database_module
 from services import sticky as sticky_service
 
 ROOT = Path(__file__).resolve().parents[1]
+STICKY_DIR = ROOT / "cogs" / "sticky"
 GUILD = 100
 OTHER_GUILD = 200
 CHANNEL = 10
@@ -472,26 +473,29 @@ def _name_of(node: ast.AST) -> str:
 
 def test_sticky_cog_always_sends_with_allowed_mentions_none():
     """スティッキーの送信・返信はすべて `AllowedMentions.none()` を明示している。"""
-    tree = ast.parse((ROOT / "cogs" / "sticky.py").read_text(encoding="utf-8"))
-    sends = [
-        node
-        for node in ast.walk(tree)
-        if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "send"
-    ]
-    assert sends, "cogs/sticky.py に送信処理が見つかりません"
-    for call in sends:
+    sends: list[tuple[Path, ast.Call]] = []
+    for path in sorted(STICKY_DIR.glob("*.py")):
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        sends.extend(
+            (path, node)
+            for node in ast.walk(tree)
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "send"
+        )
+    assert sends, "cogs/sticky/ に送信処理が見つかりません"
+    for path, call in sends:
         keywords = {keyword.arg: keyword.value for keyword in call.keywords if keyword.arg}
         mentions = keywords.get("allowed_mentions")
-        assert mentions is not None, f"allowed_mentions がない送信: 行 {call.lineno}"
-        assert isinstance(mentions, ast.Call), f"allowed_mentions が呼び出しでない: 行 {call.lineno}"
-        assert _name_of(mentions.func) == "discord.AllowedMentions.none", f"行 {call.lineno}"
+        assert mentions is not None, f"allowed_mentions がない送信: {path.name} 行 {call.lineno}"
+        assert isinstance(mentions, ast.Call), f"allowed_mentions が呼び出しでない: {path.name} 行 {call.lineno}"
+        assert _name_of(mentions.func) == "discord.AllowedMentions.none", f"{path.name} 行 {call.lineno}"
 
 
 def test_sticky_cog_documents_custom_ids_in_catalog():
-    source = (ROOT / "cogs" / "sticky.py").read_text(encoding="utf-8")
     catalog = (ROOT / "cogs" / "README.md").read_text(encoding="utf-8")
-    for custom_id in set(re.findall(r'custom_id="([^"]+)"', source)):
-        assert f"`{custom_id}`" in catalog, custom_id
+    for path in sorted(STICKY_DIR.glob("*.py")):
+        source = path.read_text(encoding="utf-8")
+        for custom_id in set(re.findall(r'custom_id="([^"]+)"', source)):
+            assert f"`{custom_id}`" in catalog, custom_id
 
 
 # --------------------------------------------------------------------------- #

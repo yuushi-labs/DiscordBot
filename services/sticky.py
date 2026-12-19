@@ -8,7 +8,7 @@ ON にしたときだけ動かす（既定 OFF）。新着メッセージのた�
 ようにする（SPEC 9.14）。
 
 この層は `discord` を import しない（Cog と将来の Web ダッシュボードで共有する）。
-Discord への送信・削除は `cogs/sticky.py` が行い、ここは判定と DB 操作だけを持つ。
+Discord への送信・削除は `cogs/sticky/` が行い、ここは判定と DB 操作だけを持つ。
 """
 
 from __future__ import annotations

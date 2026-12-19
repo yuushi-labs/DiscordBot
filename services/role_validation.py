@@ -674,7 +674,7 @@ def validate_role_and_channel_fields(
         # チケットの会話ログ・処罰の記録はログチャンネルへ送られる。`@everyone` が閲覧できる
         # 公開チャンネルを選ぶと非公開の会話が全員に見えるため拒否する（Bot 側の `/setup` と同じ規則）。
         # 古いブリッジ（`private` を持たないスナップショット）では判定できないので、その場合は
-        # 送信直前の再確認（`cogs/tickets.py`）で守る。
+        # 送信直前の再確認（`cogs/tickets/`）で守る。
         entry = next(
             (
                 item

@@ -245,3 +245,56 @@ def test_rolepanel_package_keeps_public_symbols():
     for name in public_names:
         assert hasattr(rolepanel, name), f"cogs.rolepanel に {name} がありません"
         assert name in rolepanel.__all__, f"cogs.rolepanel.__all__ に {name} がありません"
+
+
+def test_sticky_package_keeps_service_module_reexports():
+    """`cogs/sticky/` の分割後も、パッケージ属性が同じ名前の Cog サブモジュールで上書きされない。
+
+    分割前の `cogs/sticky.py` から参照できたサービスモジュール（`cogs.sticky.sticky_service`
+    など）をそのまま使えることを固定する（同名のサブモジュールを置くと import 時に差し替わる）。
+    """
+    import cogs.sticky as sticky
+    from services import logging as audit_service
+    from services import sticky as sticky_service
+    from services import view_state
+
+    assert sticky.sticky_service is sticky_service
+    assert sticky.view_state is view_state
+    assert sticky.audit_service is audit_service
+
+
+def test_sticky_package_reexports_public_symbols():
+    """従来の `from cogs.sticky import ...` がパッケージの再輸出でそのまま動く。"""
+    import cogs.sticky as sticky
+    from cogs.sticky.cog import Sticky
+    from cogs.sticky.messages import message_matches, sticky_embed
+    from cogs.sticky.views import StickyRemoveView
+
+    assert sticky.Sticky is Sticky
+    assert sticky.StickyRemoveView is StickyRemoveView
+    assert sticky.message_matches is message_matches
+    assert sticky.sticky_embed is sticky_embed
+    assert sticky.SendingUnresolved is sticky.sticky_service.SendingUnresolved
+    assert all(hasattr(sticky, name) for name in sticky.__all__)
+
+
+def test_tickets_package_reexports_legacy_names():
+    """`cogs/tickets.py` の分割後も、従来の import 名で同じオブジェクトを参照できる。"""
+    import cogs.tickets as tickets
+    from cogs.tickets import transcript, views
+    from services import guild_settings, tuning
+    from services import tickets as ticket_service
+
+    assert tickets.Tickets.__module__ == "cogs.tickets.cog"
+    assert tickets.TicketPanelView is views.TicketPanelView
+    assert tickets.TicketControlView is views.TicketControlView
+    assert tickets.TicketUnclaimView is views.TicketUnclaimView
+    assert tickets.TicketCloseView is views.TicketCloseView
+    assert tickets.TicketPanelTextModal is views.TicketPanelTextModal
+    assert tickets._ADMIN_WARNED is transcript._ADMIN_WARNED
+    assert tickets.ticket_service is ticket_service
+    assert tickets.guild_settings is guild_settings
+    assert tickets.tuning is tuning
+    assert callable(tickets._send_transcript)
+    assert callable(tickets.support_role_problems)
+    assert callable(tickets.panel_embed)
