@@ -1,6 +1,8 @@
-# Web Interface Guidelines (Snapshot)
+# Web Interface Guidelines (Curated Partial Snapshot)
 
 Source: `https://github.com/vercel-labs/web-interface-guidelines/blob/434b7f91364665f2f733b310ec54809bf8f37937/command.md`
+
+> Note: This file is a curated partial snapshot adapted for Jinja2/HTML/CSS/JS dashboards. Do not claim 100% upstream coverage unless the upstream document itself is fetched and checked.
 
 Review target files for compliance. Output concise, high-signal findings in `file:line` format.
 

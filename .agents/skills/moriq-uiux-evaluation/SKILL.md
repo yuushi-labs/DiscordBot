@@ -52,7 +52,7 @@ triggers:
 | --- | --- | ---: | --- |
 | 1 | 情報設計・ナビゲーション・導線 | 150 | 7 タブ＋`_feature_tabs.html` の階層と迷わなさ、サーバー切替の操作性、URL 状態保持、コマンドとのパリティ（「コマンドでできることはダッシュボードでも」）、現在地の分かりやすさ |
 | 2 | 視覚デザイン・ブランドらしさ・人間味 | 150 | Moriq らしさ（温かみ・落ち着き・統一感）、AI テンプレ感（画一カード並び等）の回避、CSS 変数徹底（直書き色なし）、ライト／ダーク／端末追従テーマの完成度、タイポグラフィと余白 |
-| 3 | レスポンシブ・モバイル体験・タッチ操作 | 120 | 320 / 375 / 768 / 1280px での崩れ・横スクロール、テーブル/長文/長いサーバー名の折返し、タップ領域（44px 推奨 / 24px 必須）、`safe-area-inset`、`touch-action` |
+| 3 | レスポンシブ・モバイル体験・タッチ操作 | 120 | 320 / 375 / 768 / 1280px での崩れ・横スクロール、テーブル/長文/長いサーバー名の折返し、タップ領域（44px 推奨 / 24px 必須。ただし WCAG 2.2 SC 2.5.8 の例外＝インラインテキスト・十分な間隔・同等コントロール・UA 既定・本質的表現に該当しないか必ず確認）、`safe-area-inset`、`touch-action` |
 | 4 | フォーム・入力体験・状態フィードバック | 140 | ラベル紐づけ、入力補助・プレースホルダー、インラインバリデーション、保存中/成功/失敗のフィードバック、未保存変更の警告、空状態（Empty State）、破壊的操作の確認、`_role_multiselect.html` 等の操作性 |
 | 5 | アクセシビリティ（WCAG 2.1 / 2.2 AA） | 130 | コントラスト比（ライト／ダーク両方 4.5:1 / 3:1）、`:focus-visible`、スキップリンク、ランドマーク、`aria-label`/`aria-live`/`aria-current`、キーボード完結、`prefers-reduced-motion` |
 | 6 | 日本語コピー・理解しやすさ | 90 | 自然な日本語、専門用語/内部概念の噛み砕き、具体的なボタン名、エラー文言に「原因＋次の操作」があるか、旧名称の残存なし、表記揺れ（`…` / `...`、句読点、全半角） |
@@ -70,7 +70,23 @@ triggers:
 ## 4. 評価手順
 
 1. **全量把握**: `web/templates/*.html`・`web/static/*`・`web/routes/*.py` を通読し、全画面・共通部品・CSS 変数・JS インタラクションを一覧化する。
-2. **可能なら実描画確認**: 開発用ログインやテストクライアント（`DASHBOARD_DEV_TOKEN` を使ったローカル一時起動や `TestClient`）で主要画面の HTML を出力し、可能ならヘッドレスブラウザで 1280px / 375px・ライト/ダーク両方を描画して確認する（本番 DB・本番 `.env` は触らない）。
+2. **可能なら実描画確認（一時 DB 必須）**: `create_app()` を既定設定のまま起動すると `data/discordbot.db` や設定済み `DB_PATH` を開いてマイグレーション・セッション書き込みが発生するため、**アプリ起動や `TestClient` の lifespan 開始前に必ず `/tmp` 配下の一時 DB パスを明示指定し、解決後のパスが本番・既定 DB でないことを `assert` 検証してから** 実行する（終了後は `try ... finally` で確実に削除し、本番 DB・本番 `.env` には一切触れない）。
+
+   ```python
+   import os
+   import tempfile
+   from pathlib import Path
+   from web.app import WebSettings, create_app
+
+   with tempfile.TemporaryDirectory(prefix="moriq-uiux-") as tmp:
+       db_path = Path(tmp).resolve() / "audit.db"
+       assert db_path.is_relative_to(Path(tempfile.gettempdir()).resolve())
+       assert db_path != (Path("data") / "discordbot.db").resolve()
+       os.environ["DB_PATH"] = str(db_path)
+       app = create_app(WebSettings(db_path=db_path, dev_token="audit-dev-token"))
+   ```
+
+   可能ならヘッドレスブラウザで 1280px / 375px・ライト/ダーク両方を描画して確認する。
 3. **3 基準クロス監査**:
    - `web-design-guidelines` の各ルールに照らして機械的・網羅的にチェック
    - `accessibility-review` で WCAG 2.1 / 2.2 AA（特にコントラスト比の数値計算・キーボード操作・`aria-*`）をチェック

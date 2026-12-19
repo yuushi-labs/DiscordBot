@@ -30,7 +30,7 @@ Audit HTML/Jinja2 templates, CSS, and client-side JS against WCAG 2.1 / 2.2 AA.
 - **2.4.1 Bypass blocks**: skip link to `<main>` content when top navigation/tabs are repeated
 - **2.4.3 Focus order**: logical order matching visual flow; no focus traps outside open modals
 - **2.4.7 Focus visible**: clear `:focus-visible` indicator across light and dark modes
-- **2.5.8 / 2.5.5 Target size**: minimum 24×24 CSS px (WCAG 2.2 AA); 44×44 CSS px recommended for mobile touch controls
+- **2.5.8 / 2.5.5 Target size**: minimum 24×24 CSS px (WCAG 2.2 AA); 44×44 CSS px recommended for mobile touch controls. Before flagging a smaller target as noncompliant or deducting points, verify the WCAG 2.2 SC 2.5.8 exceptions: **spacing** (24px circle does not intersect other targets), **equivalent** (another >=24px control achieves the same action on the page), **inline** (link inside a sentence/block of text), **user-agent control** (unmodified native browser input), and **essential** (presentation is legally or functionally required).
 
 ### Understandable
 - **3.2.1 On focus**: no unexpected navigation or context change on focus alone
