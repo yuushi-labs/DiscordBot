@@ -7,7 +7,7 @@ from typing import TYPE_CHECKING, Any
 
 import discord
 
-from cogs.ui import ensure_setup_operator, error_embed, info_embed
+from cogs.ui import ensure_setup_operator, error_embed, info_embed, success_embed
 from services import settings_validation, tuning
 from services.guild_settings import GuildSettings, update_settings
 
@@ -26,9 +26,10 @@ logger = logging.getLogger(__name__)
 # 数値詳細 Modal
 # --------------------------------------------------------------------------- #
 class NumbersModal(discord.ui.Modal, title="数値詳細（暫定値の上書き）"):
-    def __init__(self, bot: DiscordBot, settings: GuildSettings) -> None:
+    def __init__(self, bot: DiscordBot, settings: GuildSettings, *, message_id: int | None = None) -> None:
         super().__init__(timeout=None, custom_id="setup:numbers:modal")
         self.bot = bot
+        self.message_id = message_id
         overrides = settings.overrides or {}
         weights = {**tuning.HEAT_WEIGHTS, **(overrides.get("weights") or {})}
         thresholds = {
@@ -95,7 +96,22 @@ class NumbersModal(discord.ui.Modal, title="数値詳細（暫定値の上書き
                 ephemeral=True,
             )
             return
-        await paging.show_page(interaction, self.bot, 6, deferred=True)
+        refreshed = (
+            await paging.refresh_message(interaction, self.bot, 6, self.message_id)
+            if self.message_id is not None
+            else False
+        )
+        await interaction.followup.send(
+            embed=(
+                success_embed("数値を保存しました", "Page 6 の表示を最新の設定に更新しました。")
+                if refreshed
+                else info_embed(
+                    "数値を保存しました",
+                    "設定は保存されています。Page 6 を開き直すと、最新の値が表示されます。",
+                )
+            ),
+            ephemeral=True,
+        )
 
 
 class ChecklistView(discord.ui.View):

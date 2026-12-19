@@ -44,6 +44,11 @@ async def _apply_draft(
         changes["preset"] = draft["preset"]
     if "dry_run" in draft and bool(draft["dry_run"]) != current.dry_run:
         changes["dry_run"] = bool(draft["dry_run"])
+    if (
+        "ephemeral_public_commands" in draft
+        and bool(draft["ephemeral_public_commands"]) != current.ephemeral_public_commands
+    ):
+        changes["ephemeral_public_commands"] = bool(draft["ephemeral_public_commands"])
     if "log_channel_id" in draft and draft["log_channel_id"] != current.log_channel_id:
         changes["log_channel_id"] = draft["log_channel_id"]
     if "admin_role_ids" in draft and list(draft["admin_role_ids"] or []) != current.admin_role_ids:

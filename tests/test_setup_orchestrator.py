@@ -206,6 +206,17 @@ def test_changed_item_keys_uses_the_base_captured_when_the_screen_opened():
     assert setup_cog._changed_item_keys(draft, current, base=base) == {"log_channel_id"}
 
 
+def test_changed_item_keys_detects_the_page1_ephemeral_switch():
+    current = GuildSettings(guild_id=GUILD, ephemeral_public_commands=False)
+    assert setup_cog._changed_item_keys({"ephemeral_public_commands": True}, current) == {"ephemeral_public_commands"}
+
+
+async def test_apply_draft_saves_the_page1_ephemeral_switch(bot, db: Database):
+    current = await guild_settings.get_settings(db, GUILD)
+    saved = await setup_apply_adapter._apply_draft(bot, GUILD, {"ephemeral_public_commands": True}, current=current)
+    assert saved.ephemeral_public_commands is True
+
+
 # --------------------------------------------------------------------------- #
 # 理由残留（ギルドに残してチェックリストに出す）
 # --------------------------------------------------------------------------- #

@@ -102,10 +102,28 @@ class Step1View(discord.ui.View):
         row=1,
     )
     async def toggle_ephemeral(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
-        # 循環 import を避けて、Page 6 と共有するアクションを実行時に取り込む。
-        from .views_pages import toggle_ephemeral
-
-        await toggle_ephemeral(interaction, self.bot)
+        if not await ensure_setup_operator(interaction):
+            return
+        assert interaction.guild is not None
+        session = await _load_session(interaction, self.bot)
+        if session is None:
+            return
+        new_value = not bool(session.draft.get("ephemeral_public_commands", False))
+        # Page 1〜5 の他の項目と同じく、完了ページの保存までは下書きだけを変える。
+        session = await setup_sessions.update(
+            self.bot.db,
+            session.message_id,
+            draft={
+                "ephemeral_public_commands": new_value,
+                **_edited_marks(session.draft, "ephemeral_public_commands"),
+            },
+        )
+        draft = session.draft if session else {"ephemeral_public_commands": new_value}
+        preset = draft.get("preset")
+        await interaction.response.edit_message(
+            embed=step1_embed(draft),
+            view=Step1View(self.bot, preset=preset if isinstance(preset, str) else None),
+        )
 
     @discord.ui.button(label="次へ ▶", style=discord.ButtonStyle.primary, custom_id="setup:preset:next", row=1)
     async def next_step(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
@@ -575,7 +593,15 @@ class Step4View(discord.ui.View):
         if not await ensure_setup_operator(interaction):
             return
         assert interaction.guild is not None
+        session = await _load_session(interaction, self.bot)
+        if session is None:
+            return
         updates: dict[str, Any] = {}
         if clear_quarantine:
-            updates["quarantine_role_id"] = None
-        await paging.show_page(interaction, self.bot, 5, draft_updates=updates or None)
+            # 「スキップ」は利用者が明示的に未設定を選んだ操作。以前の保留理由を消せるよう、
+            # 値がすでに None でも「変更した」印を付ける。
+            updates = {
+                "quarantine_role_id": None,
+                **_edited_marks(session.draft, "quarantine_role_id"),
+            }
+        await paging.show_page(interaction, self.bot, 5, session=session, draft_updates=updates or None)

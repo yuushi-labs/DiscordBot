@@ -143,11 +143,21 @@ def completion_embed(
     welcome: welcome_service.WelcomeSettings | None = None,
     checklist_summary: str | None = None,
     dashboard_url: str | None = None,
+    pending_changes: Iterable[str] | None = None,
 ) -> discord.Embed:
     embed = info_embed(
         "Page 7 / 7 — 完了 & 機能チェックリスト",
         "設定を確認して保存します。前のページへは「◀ 前へ」で戻れます。",
     )
+    pending = sorted(set(pending_changes or ()))
+    if pending:
+        field(
+            embed,
+            "⚠️ 未保存の変更",
+            "、".join(_ITEM_LABELS.get(key, key) for key in pending)
+            + "\n下の「✅ 設定を保存して完了」でまとめて保存します。",
+            inline=False,
+        )
     field(embed, "プリセット", PRESET_LABELS.get(settings.preset, settings.preset), inline=True)
     field(embed, "ドライラン", "ON" if settings.dry_run else "OFF", inline=True)
     field(

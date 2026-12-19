@@ -7,16 +7,20 @@
 from __future__ import annotations
 
 import logging
+from collections.abc import Mapping
+from dataclasses import replace
 from typing import TYPE_CHECKING, Any
 
 import discord
 
+from cogs.ui import error_embed
 from services import levels as levels_service
 from services import setup_sessions
 from services import welcome as welcome_service
-from services.guild_settings import get_settings
+from services.guild_settings import GuildSettings, get_settings
 
 from .catalog import _build_checklist
+from .constants import _changed_item_keys
 from .embeds import (
     completion_embed,
     features_embed,
@@ -109,6 +113,7 @@ async def render_page(
         from .views_pages import Step7View
 
         settings = await get_settings(bot.db, guild.id)
+        effective, pending = effective_settings(settings, draft)
         levels = await _levels_or_none(bot, guild.id)
         welcome = await _welcome_or_none(bot, guild.id)
         try:
@@ -119,15 +124,67 @@ async def render_page(
             summary = None
         return (
             completion_embed(
-                settings,
+                effective,
                 levels=levels,
                 welcome=welcome,
                 checklist_summary=summary,
                 dashboard_url=dashboard_url(bot),
+                pending_changes=pending,
             ),
             Step7View(bot),
         )
     raise ValueError(f"不明なページです: {page}")
+
+
+def effective_settings(settings: GuildSettings, draft: Mapping[str, Any]) -> tuple[GuildSettings, set[str]]:
+    """Page 7 の確認表示用に、未保存の下書き変更を現在の設定へ重ねる。
+
+    画面を開いた時点の基準（`_settings_base`）と比べて**変わった項目だけ**を重ねる。
+    触っていない項目の古い下書き値で、別の管理者が保存した最新値を隠さない。
+    """
+    base = draft.get("_settings_base")
+    if not isinstance(base, Mapping):
+        base = None
+    changed = _changed_item_keys(draft, settings, base=base)
+    values = {key: draft[key] for key in changed if key in GuildSettings.__dataclass_fields__}
+    return (replace(settings, **values) if values else settings), changed
+
+
+async def _page_error(interaction: discord.Interaction, title: str) -> None:
+    """ページ移動に失敗したことを、応答済みかどうかに応じて返す。"""
+    embed = error_embed(
+        title,
+        "画面の状態を保存できませんでした。時間をおいて、もう一度お試しください。",
+    )
+    try:
+        if interaction.response.is_done():
+            await interaction.followup.send(embed=embed, ephemeral=True)
+        else:
+            await interaction.response.send_message(embed=embed, ephemeral=True)
+    except Exception:
+        guild_id = interaction.guild.id if interaction.guild is not None else None
+        logger.exception("ページ移動のエラーを表示できませんでした guild=%s", guild_id)
+
+
+async def refresh_message(interaction: discord.Interaction, bot: DiscordBot, page: int, message_id: int) -> bool:
+    """Modal 送信など `interaction.message` が無い経路で、元の設定メッセージを更新する。"""
+    if interaction.guild is None:
+        return False
+    session = await setup_sessions.get(bot.db, message_id)
+    if session is None:
+        return False
+    embed, view = await render_page(bot, interaction.guild, page, session.draft)
+    channel = interaction.channel
+    fetch_message = getattr(channel, "fetch_message", None)
+    if fetch_message is None:
+        return False
+    try:
+        message = await fetch_message(message_id)
+        await message.edit(embed=embed, view=view)
+        return True
+    except Exception:
+        logger.exception("設定メッセージを更新できませんでした guild=%s message=%s", interaction.guild.id, message_id)
+        return False
 
 
 async def show_page(
@@ -139,32 +196,45 @@ async def show_page(
     draft_updates: dict[str, Any] | None = None,
     edit_mode: bool | None = None,
     deferred: bool = False,
+    message_id: int | None = None,
 ) -> bool:
     """ページを表示する（呼び出し側で権限を確認済みであること）。
 
-    `deferred=True` は、呼び出し側が `interaction.response.defer()` 済みのときに使う
-    （その場合は `edit_original_response()` で更新する）。
+    ナビゲーションは**ページを変える項目だけ**を保存し、更新後の最新の下書きで描画する。
+    下書き全体を送ると、読み込み後に別の操作が入れた変更を古い値で上書きしてしまう。
+    `deferred=True` は、呼び出し側が `interaction.response.defer()` 済みのときに使う。
+    Page 6/7 は設定の読み取りが多いため、未応答ならここで `defer()` して 3 秒制限を避ける。
     """
     if interaction.guild is None:
         return False
     if page not in PAGE_STEPS:
         raise ValueError(f"不明なページです: {page}")
-    session = session or await _get_or_create_session(interaction, bot)
+    session = session or await _get_or_create_session(interaction, bot, message_id=message_id)
     if session is None:
         return False
-    draft = dict(session.draft)
-    if draft_updates:
-        draft.update(draft_updates)
+    if page in (6, 7) and not deferred:
+        if not interaction.response.is_done():
+            await interaction.response.defer()
+        deferred = True
+    changes: dict[str, Any] = dict(draft_updates or {})
     if edit_mode is not None:
-        draft["edit_mode"] = edit_mode
+        changes["edit_mode"] = edit_mode
     try:
-        updated = await setup_sessions.update(bot.db, session.message_id, step=PAGE_STEPS[page], draft=draft)
+        updated = await setup_sessions.update(
+            bot.db,
+            session.message_id,
+            step=PAGE_STEPS[page],
+            draft=changes or None,
+        )
     except Exception:
         logger.exception("セットアップのページ状態を保存できませんでした guild=%s", interaction.guild.id)
-        updated = None
-    if updated is not None:
-        draft = updated.draft
-    embed, view = await render_page(bot, interaction.guild, page, draft)
+        await _page_error(interaction, "ページを移動できませんでした")
+        return False
+    if updated is None:
+        logger.warning("セットアップのセッションが見つかりません guild=%s", interaction.guild.id)
+        await _page_error(interaction, "ページを移動できませんでした")
+        return False
+    embed, view = await render_page(bot, interaction.guild, page, updated.draft)
     if deferred:
         await interaction.edit_original_response(embed=embed, view=view)
     else:

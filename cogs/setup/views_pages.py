@@ -20,7 +20,7 @@ from cogs.ui import (
 from services import setup_sessions
 from services import welcome as welcome_service
 from services.backup import BackupLimitReached, PayloadTooLarge, create_snapshot, record_created
-from services.guild_settings import get_settings, update_settings
+from services.guild_settings import get_settings, has_settings, update_settings
 
 from . import paging
 from .catalog import _build_checklist
@@ -52,7 +52,8 @@ async def open_numbers(interaction: discord.Interaction, bot: DiscordBot) -> Non
         return
     assert interaction.guild is not None
     settings = await get_settings(bot.db, interaction.guild.id)
-    await interaction.response.send_modal(NumbersModal(bot, settings))
+    message_id = interaction.message.id if interaction.message is not None else None
+    await interaction.response.send_modal(NumbersModal(bot, settings, message_id=message_id))
 
 
 async def create_backup(interaction: discord.Interaction, bot: DiscordBot) -> None:
@@ -262,12 +263,24 @@ async def save_and_finish(interaction: discord.Interaction, bot: DiscordBot) -> 
     if session is None:
         return
     draft = session.draft
+    # 部分保存の再試行では、下書きに残っているのは失敗した項目だけ。必須項目が下書きに
+    # 無ければ、既に保存済みの現在の設定で満たしているかを確認する。
+    settings = await get_settings(bot.db, interaction.guild.id)
+    # 初回設定では既定値（プリセット標準など）を「設定済み」と見なさない。
+    # 保存済みの行がある場合だけ、部分保存の再試行で既存値を使う。
+    configured = await has_settings(bot.db, interaction.guild.id)
+
+    def effective(key: str) -> object:
+        if key in draft:
+            return draft[key]
+        return getattr(settings, key) if configured else None
+
     missing: list[str] = []
-    if not draft.get("preset"):
+    if not effective("preset"):
         missing.append("プリセット（Page 1）")
-    if not draft.get("log_channel_id"):
+    if not effective("log_channel_id"):
         missing.append("ログチャンネル（Page 2）")
-    if not draft.get("admin_role_ids"):
+    if not effective("admin_role_ids"):
         missing.append("管理者/Mod ロール（Page 3）")
     if missing:
         await interaction.response.send_message(

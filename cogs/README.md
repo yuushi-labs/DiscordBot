@@ -175,7 +175,7 @@
 | `setup:preset:standard` | Button | `message.id` → `setup_sessions` | Page 1: プリセット「標準」を選択 |
 | `setup:preset:strict` | Button | `message.id` → `setup_sessions` | Page 1: プリセット「厳格」を選択 |
 | `setup:dryrun:toggle` | Button | `message.id` → `setup_sessions` | Page 1: ドライラン ON/OFF を切替 |
-| `setup:preset:ephemeral` | Button | なし（都度 `guild_settings` を読む） | Page 1: 一般コマンドの返信を実行した人だけに表示する設定を ON/OFF |
+| `setup:preset:ephemeral` | Button | `message.id` → `setup_sessions` | Page 1: 一般コマンドの返信を実行した人だけに表示する設定を ON/OFF（Page 7 の保存で確定） |
 | `setup:preset:next` | Button | `message.id` → `setup_sessions` | Page 1 → Page 2 |
 | `setup:log:select` | ChannelSelect | `message.id` → `setup_sessions` | Page 2: ログチャンネルを選択（テキスト限定） |
 | `setup:log:create` | Button | `message.id` → `setup_sessions` | Page 2: `#mod-log` を自動作成して設定 |
@@ -198,13 +198,13 @@
 | `setup:ai:channels` | ChannelSelect | `message.id` → `setup_sessions` | Page 5: AI の対象外にするチャンネルを選択 |
 | `setup:ai:back` | Button | `message.id` → `setup_sessions` | Page 5 → Page 4 |
 | `setup:ai:finish` | Button | `message.id` → `setup_sessions` | Page 5 → Page 6（保存は Page 7） |
-| `setup:features:numbers` | Button | なし（都度取得） | Page 6: 数値詳細 Modal（`setup:numbers:modal`）を開く |
+| `setup:features:numbers` | Button | なし（Modal を開いた元メッセージ ID を Modal に渡す） | Page 6: 数値詳細 Modal（`setup:numbers:modal`）を開く。保存後は元メッセージを直接更新する |
 | `setup:features:backup` | Button | なし | Page 6: 構成スナップショットを即時保存（`services/backup.create_snapshot()`。3 枠・2MB 上限を守る） |
 | `setup:features:levels` | Button | なし（都度 `level_config` を読む） | Page 6: レベル機能の ON/OFF（`/levels toggle` と同じく**管理者限定**。レベル Cog のロック・キャッシュ・OFF 時のバッファ破棄を通し、変更前後を返す） |
 | `setup:features:welcome` | Button | なし（都度 `welcome_settings` を読む） | Page 6: ウェルカム設定画面（`WelcomeSetupView`）を開く |
 | `setup:features:back` | Button | `message.id` → `setup_sessions` | Page 6 → Page 5 |
 | `setup:features:next` | Button | `message.id` → `setup_sessions` | Page 6 → Page 7 |
-| `setup:finish:save` | Button | `message.id` → `setup_sessions` | Page 7: 必須項目を確認し、部分適用で保存して Page 7 を再描画 |
+| `setup:finish:save` | Button | `message.id` → `setup_sessions` | Page 7: 有効値（現在の設定＋下書きの変更）で必須項目を確認し、部分適用で保存して Page 7 を再描画 |
 | `setup:finish:preflight` | Button | なし（読み取りのみ） | Page 7: 一括プリフライトを**実行者だけに見える形（ephemeral）**で開く |
 | `setup:finish:checklist` | Button | なし（都度、各機能の設定とギルドのライブ状態を読む） | Page 7: 機能チェックリスト（`ChecklistView`）を**実行者だけに見える形（ephemeral）**で開く |
 | `setup:finish:back` | Button | `message.id` → `setup_sessions` | Page 7 → Page 6 |
@@ -233,7 +233,8 @@
 | （なし） | Link Button | なし | Page 7 / 旧ダッシュボード互換: 🌐 Web で開く（`DASHBOARD_URL` または既定のローカル URL。リンクボタンは `custom_id` を持たない） |
 
 - Page 1〜7 の Button・Select は押下のたびに `ensure_setup_operator` で権限を検証する。全体設定（ロール・ログチャンネル・しきい値・バックアップ）を変えるため、**`manage_guild`（または管理者）だけ**が操作できる（設定済みの Mod ロールだけでは操作できない）。
-- **ページ移動は自由**: 「◀ 前へ / 次へ ▶」は設定を保存せず、下書き（`setup_sessions`）を更新して次のページを描く。必須項目（プリセット・ログチャンネル・管理者/Mod ロール）の確認は Page 7 の「✅ 設定を保存して完了」で行い、不足していれば赤 Embed で該当ページを案内する。これにより、どのページからも往復できる。
+- **ページ移動は自由**: 「◀ 前へ / 次へ ▶」は設定を保存せず、**ページを変える項目だけ**を下書き（`setup_sessions`）へマージし、更新後の最新 draft で次のページを描く（下書き全体を送り返して別の操作の変更を消さない）。Page 6/7 は描画前に `defer()` して 3 秒制限を避ける。保存に失敗したときは画面を進めず、再試行を促す赤 Embed を返す。
+- **Page 7 は有効値を表示**: 完了ページは現在の設定に**未保存の下書き変更だけ**を重ねた有効値（`_settings_base` 基準）を表示し、「⚠️ 未保存の変更」欄で保存前であることを示す。部分保存の再試行では、必須項目が下書きに無ければ既存の設定で満たしているかを確認する。
 - **Page 6 は即時保存**: 数値詳細・構成バックアップ・レベル ON/OFF・ウェルカム設定は、押した時点で保存される（Page 1〜5 の下書きとは独立）。Page 7 の保存は、Page 1〜5 の下書きを部分適用する。
 - **旧ダッシュボードの互換**: 既に投稿済みのメッセージは `LegacyDashboardView` が `setup:dashboard:*` を受け、対応するページ・操作へ案内する。`setup:checklist:dashboard` は「✖ 閉じる」として残し、ephemeral のチェックリストだけを閉じる（元の `/setup` は残す）。
 - ロール選択は、参照用（管理者/Mod・除外）は `@everyone`・`managed`・実行者より上のロールを拒否し（危険権限は許可）、隔離ロール（実際に付与する）は Bot の階層・`managed`・危険権限も検証する。予約ロール（管理者/Mod・除外・隔離）と自動付与・パネルロールの重なり、および隔離ロールと管理者/Mod・除外の兼用は保存時に拒否する。未変更の項目は保存を止めない。

@@ -18,6 +18,7 @@ from cogs.setup import (
     _load_session,
     completion_embed,
 )
+from cogs.setup.paging import effective_settings
 from services.guild_settings import GuildSettings
 
 
@@ -38,6 +39,27 @@ def test_completion_embed_shows_ephemeral_state_off():
 def test_completion_embed_shows_ephemeral_state_on():
     embed = completion_embed(GuildSettings(guild_id=1, ephemeral_public_commands=True))
     assert "実行した人だけに表示" in _labels(embed)
+
+
+def test_completion_embed_shows_pending_changes():
+    embed = completion_embed(GuildSettings(guild_id=1), pending_changes=["preset", "log_channel_id"])
+    labels = _labels(embed)
+    assert "未保存の変更" in labels
+    assert "プリセット" in labels
+    assert "ログチャンネル" in labels
+
+
+def test_effective_settings_applies_only_changed_draft_fields():
+    settings = GuildSettings(guild_id=1, preset="standard", log_channel_id=10, admin_role_ids=[20])
+    draft = {
+        "preset": "strict",
+        "log_channel_id": 10,
+        "_settings_base": {"preset": "standard", "log_channel_id": 10, "admin_role_ids": [20]},
+    }
+    effective, changed = effective_settings(settings, draft)
+    assert effective.preset == "strict"
+    assert effective.log_channel_id == 10
+    assert changed == {"preset"}
 
 
 def test_completion_embed_shows_web_url_when_available():

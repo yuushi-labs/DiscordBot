@@ -228,16 +228,21 @@ async def test_step1_next_moves_to_page2_even_without_a_preset(bot, db):
     assert session is not None and session.step == "log"
 
 
-async def test_step1_toggle_ephemeral_flips_the_setting_and_returns_to_page1(bot, db):
+async def test_step1_toggle_ephemeral_updates_the_draft_only(bot, db):
     from services.guild_settings import get_settings
 
     view = SETUP.Step1View(bot)
     await setup_sessions.create(db, message_id=MESSAGE_ID, guild_id=GUILD, step="preset", draft={})
     interaction = _interaction(db=db)
     await _press(view, "setup:preset:ephemeral", interaction)
+    session = await setup_sessions.get(db, MESSAGE_ID)
+    assert session is not None
+    assert session.draft["ephemeral_public_commands"] is True
+    assert "ephemeral_public_commands" in session.draft["_edited_keys"]
+    # Page 1 では保存せず、Page 7 の「設定を保存して完了」で確定する。
     settings = await get_settings(db, GUILD)
-    assert settings.ephemeral_public_commands is True
-    interaction.edit_original_response.assert_awaited()
+    assert settings.ephemeral_public_commands is False
+    interaction.response.edit_message.assert_awaited()
 
 
 # --- Page 2〜5 の行き来 ---------------------------------------------------
@@ -298,6 +303,7 @@ async def test_step4_skip_clears_the_quarantine_role(bot, db):
     session = await setup_sessions.get(db, MESSAGE_ID)
     assert session is not None and session.step == "ai"
     assert session.draft.get("quarantine_role_id") is None
+    assert "quarantine_role_id" in session.draft["_edited_keys"]
 
 
 async def test_step4_finish_keeps_the_quarantine_role(bot, db):
@@ -368,6 +374,101 @@ async def test_step6_numbers_opens_the_modal(bot, db):
     await _press(view, "setup:features:numbers", interaction)
     modal = interaction.response.send_modal.await_args.args[0]
     assert type(modal).__name__ == "NumbersModal"
+    assert modal.message_id == MESSAGE_ID
+
+
+async def test_numbers_modal_refreshes_the_originating_message_without_interaction_message(bot, db):
+    from services.guild_settings import get_settings
+
+    await setup_sessions.create(db, message_id=MESSAGE_ID, guild_id=GUILD, step="features", draft={})
+    settings = await get_settings(db, GUILD)
+    modal = SETUP.NumbersModal(bot, settings, message_id=MESSAGE_ID)
+    modal.decay._value = "1"
+    modal.weight_input._value = "1,1,1,1,1"
+    modal.threshold_input._value = "10,20,30,40,50,60"
+    posted = SimpleNamespace(edit=AsyncMock())
+    interaction = _interaction(db=db, user=_member(administrator=True), message=False)
+    interaction.channel = SimpleNamespace(id=800, fetch_message=AsyncMock(return_value=posted))
+    await modal.on_submit(interaction)
+    interaction.channel.fetch_message.assert_awaited_once_with(MESSAGE_ID)
+    posted.edit.assert_awaited_once()
+    interaction.response.send_message.assert_not_awaited()
+    embed = interaction.followup.send.await_args.kwargs["embed"]
+    assert embed.title == "数値を保存しました"
+
+
+async def test_show_page_saves_only_the_navigation_changes(bot, db, monkeypatch):
+    from cogs.setup import paging
+
+    await setup_sessions.create(
+        db,
+        message_id=MESSAGE_ID,
+        guild_id=GUILD,
+        step="preset",
+        draft={"preset": "strict", "log_channel_id": 1},
+    )
+    update = AsyncMock(wraps=setup_sessions.update)
+    monkeypatch.setattr(paging.setup_sessions, "update", update)
+    interaction = _interaction(db=db)
+    assert await paging.show_page(interaction, bot, 2, draft_updates={"log_channel_id": 800}) is True
+    assert update.await_args.kwargs["draft"] == {"log_channel_id": 800}
+    session = await setup_sessions.get(db, MESSAGE_ID)
+    assert session is not None
+    assert session.draft["preset"] == "strict"
+    assert session.draft["log_channel_id"] == 800
+
+
+async def test_show_page_does_not_advance_when_state_save_fails(bot, db, monkeypatch):
+    from cogs.setup import paging
+
+    await setup_sessions.create(db, message_id=MESSAGE_ID, guild_id=GUILD, step="preset", draft={})
+    monkeypatch.setattr(paging.setup_sessions, "update", AsyncMock(return_value=None))
+    interaction = _interaction(db=db)
+    assert await paging.show_page(interaction, bot, 2) is False
+    interaction.response.edit_message.assert_not_awaited()
+    embed = interaction.response.send_message.await_args.kwargs["embed"]
+    assert embed.title == "ページを移動できませんでした"
+
+
+async def test_show_page_defers_before_rendering_page7(bot, db, monkeypatch):
+    from cogs.setup import paging
+
+    await setup_sessions.create(db, message_id=MESSAGE_ID, guild_id=GUILD, step="finish", draft={})
+    monkeypatch.setattr(
+        paging,
+        "render_page",
+        AsyncMock(return_value=(discord.Embed(title="Page 7"), discord.ui.View())),
+    )
+    interaction = _interaction(db=db)
+    assert await paging.show_page(interaction, bot, 7) is True
+    interaction.response.defer.assert_awaited_once()
+    interaction.edit_original_response.assert_awaited_once()
+
+
+async def test_step7_save_uses_saved_required_values_on_retry(bot, db, monkeypatch):
+    from services.guild_settings import update_settings
+
+    await update_settings(
+        db,
+        GUILD,
+        preset="standard",
+        log_channel_id=800,
+        admin_role_ids=[5],
+    )
+    await setup_sessions.create(
+        db,
+        message_id=MESSAGE_ID,
+        guild_id=GUILD,
+        step="finish",
+        draft={"quarantine_role_id": None},
+    )
+    finish = AsyncMock()
+    monkeypatch.setattr(views_pages, "_finish_setup", finish)
+    view = SETUP.Step7View(bot)
+    interaction = _interaction(db=db)
+    await _press(view, "setup:finish:save", interaction)
+    finish.assert_awaited_once()
+    interaction.response.send_message.assert_not_awaited()
 
 
 async def test_step6_levels_requires_administrator(bot, db):

@@ -98,29 +98,40 @@ def _ai_changes(draft: dict[str, Any], current: GuildSettings) -> dict[str, Any]
 
 
 async def _session_not_found(interaction: discord.Interaction) -> None:
-    await interaction.response.send_message(
-        embed=error_embed("セッションが見つかりません", "もう一度 `/setup` を実行してください。"),
-        ephemeral=True,
-    )
+    embed = error_embed("セッションが見つかりません", "もう一度 `/setup` を実行してください。")
+    # Modal 送信のように応答を保留済みの経路でも、二重応答にしない。
+    done = getattr(interaction.response, "is_done", lambda: False)()
+    if done and hasattr(interaction, "followup"):
+        await interaction.followup.send(embed=embed, ephemeral=True)
+    else:
+        await interaction.response.send_message(embed=embed, ephemeral=True)
 
 
-async def _load_session(interaction: discord.Interaction, bot: DiscordBot):
+def _message_id(interaction: discord.Interaction, message_id: int | None = None) -> int | None:
+    if message_id is not None:
+        return message_id
+    return interaction.message.id if interaction.message is not None else None
+
+
+async def _load_session(interaction: discord.Interaction, bot: DiscordBot, *, message_id: int | None = None):
     # Modal 送信など `interaction.message` が無い経路でも例外にせず、案内を返して終了する
     # （通常はコンポーネント起点の送信に message が付くが、前提にしない）。
-    if interaction.message is None:
+    mid = _message_id(interaction, message_id)
+    if mid is None:
         await _session_not_found(interaction)
         return None
-    session = await setup_sessions.get(bot.db, interaction.message.id)
+    session = await setup_sessions.get(bot.db, mid)
     if session is None:
         await _session_not_found(interaction)
     return session
 
 
-async def _get_or_create_session(interaction: discord.Interaction, bot: DiscordBot):
-    if interaction.message is None:
+async def _get_or_create_session(interaction: discord.Interaction, bot: DiscordBot, *, message_id: int | None = None):
+    mid = _message_id(interaction, message_id)
+    if mid is None:
         await _session_not_found(interaction)
         return None
-    session = await setup_sessions.get(bot.db, interaction.message.id)
+    session = await setup_sessions.get(bot.db, mid)
     if session is not None:
         return session
     assert interaction.guild is not None
@@ -131,7 +142,7 @@ async def _get_or_create_session(interaction: discord.Interaction, bot: DiscordB
     draft["_ai_base"] = {key: getattr(settings, key) for key in _AI_KEYS}
     return await setup_sessions.create(
         bot.db,
-        message_id=interaction.message.id,
+        message_id=mid,
         guild_id=interaction.guild.id,
         step="preset",
         draft=draft,
