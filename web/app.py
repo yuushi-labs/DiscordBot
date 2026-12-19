@@ -14,6 +14,8 @@ from __future__ import annotations
 
 import asyncio
 from contextlib import asynccontextmanager, suppress
+from datetime import UTC, datetime
+from email.utils import parsedate_to_datetime
 from typing import Any
 
 from fastapi import FastAPI, HTTPException, Request
@@ -82,8 +84,10 @@ from web.redirects import (
     _safe_redirect_url,
 )
 from web.routes.announce import create_router as create_announce_router
+from web.routes.antiraid import create_router as create_antiraid_router
 from web.routes.auth import create_router as create_auth_router
 from web.routes.engagement import create_router as create_engagement_router
+from web.routes.features import create_router as create_features_router
 from web.routes.giveaway import create_router as create_giveaway_router
 from web.routes.logging import create_router as create_logging_router
 from web.routes.logs import create_router as create_logs_router
@@ -256,10 +260,18 @@ def create_app(
     async def harden(request: Request, call_next):
         ip = deps.client_ip(request)
         if deps.rate_limited("global", ip, limit=600, window=60):
-            return JSONResponse({"detail": "リクエストが多すぎます。時間をおいてください。"}, status_code=429)
+            return JSONResponse(
+                {"detail": "リクエストが多すぎます。時間をおいてください。"},
+                status_code=429,
+                headers={"Retry-After": "60"},
+            )
         if request.url.path in AUTH_PATHS and deps.rate_limited(f"auth:{request.url.path}", ip, limit=20, window=60):
             logger.warning("認証エンドポイントへの試行が多すぎます path=%s ip=%s", request.url.path, ip)
-            return JSONResponse({"detail": "試行回数が多すぎます。1 分ほど待ってください。"}, status_code=429)
+            return JSONResponse(
+                {"detail": "試行回数が多すぎます。1 分ほど待ってください。"},
+                status_code=429,
+                headers={"Retry-After": "60"},
+            )
         # 本体サイズの上限（Content-Length があれば先に見る）。
         try:
             declared = int(request.headers.get("content-length") or 0)
@@ -289,6 +301,8 @@ def create_app(
     # ルートの登録順は分割前の定義順を保つ（FastAPI は登録順に照合する）。
     app.include_router(create_auth_router(deps))
     app.include_router(create_overview_router(deps))
+    app.include_router(create_features_router(deps))
+    app.include_router(create_antiraid_router(deps))
     app.include_router(create_settings_router(deps))
     app.include_router(create_rolepanel_router(deps))
     app.include_router(create_tickets_router(deps))
@@ -314,6 +328,29 @@ def create_app(
         409: "ほかの操作と重なりました",
         429: "リクエストが多すぎます",
     }
+    # フレームワーク既定の英語（"Not Found" など）を画面に出さない。
+    ERROR_DETAILS = {
+        400: "URL や入力内容を確認してください。",
+        403: "このページを表示する権限がありません。",
+        404: "ページが見つかりません。",
+        405: "このページでは、その操作はできません。",
+        409: "ほかの操作と重なりました。",
+        429: "リクエストが多すぎます。少し待ってからもう一度お試しください。",
+    }
+    DEFAULT_GUIDANCE = (
+        "この画面は、ダッシュボードのページを開いたときに「表示できない理由」をお知らせするためのものです。"
+    )
+    # 状態ごとに案内を出し分ける（404 に「権限」の説明を出さない）。
+    ERROR_GUIDANCE = {
+        403: (
+            "操作できるサーバーは、Discord の「管理者」または「サーバー管理」権限を持つサーバーだけです。"
+            "権限を変えた直後は、いったんログアウトして入り直すと最新の状態になります。"
+        ),
+        404: "URL が変わったか、サーバーから外れた可能性があります。ダッシュボードの一覧から開き直してください。",
+        409: "ほかの操作と重なりました。画面を再読み込みして、いまの状態を確認してください。",
+        429: "短時間に多くの操作がありました。表示された秒数だけ待ってから、もう一度お試しください。",
+    }
+    ERROR_DETAIL_FALLBACKS = {"Not Found", "Method Not Allowed", "Internal Server Error", "Bad Request"}
 
     def accepts_html(request: Request) -> bool:
         """ブラウザの画面として開かれたか（API の呼び出しかを分ける）。"""
@@ -323,8 +360,30 @@ def create_app(
         accept = request.headers.get("accept", "")
         return "application/json" not in accept or "text/html" in accept
 
+    def retry_after_seconds(raw: str | None) -> int | None:
+        """`Retry-After` を秒数にする（秒数と RFC 1123 の HTTP-date の両方を受け付ける）。"""
+        if raw is None:
+            return None
+        try:
+            return max(0, int(raw))
+        except (TypeError, ValueError):
+            pass
+        try:
+            moment = parsedate_to_datetime(raw)
+        except (TypeError, ValueError, OverflowError):
+            return None
+        if moment.tzinfo is None:
+            moment = moment.replace(tzinfo=UTC)
+        return max(0, int((moment - datetime.now(UTC)).total_seconds()))
+
     async def error_page(
-        request: Request, *, status_code: int, detail: str, heading: str | None = None
+        request: Request,
+        *,
+        status_code: int,
+        detail: str,
+        heading: str | None = None,
+        guidance: str | None = None,
+        retry_after: int | None = None,
     ) -> HTMLResponse:
         """エラーを、ブラウザで読める案内ページにする（JSON をそのまま見せない）。"""
         session = None
@@ -339,6 +398,10 @@ def create_app(
             "status_code": status_code,
             "heading": heading or ERROR_HEADINGS.get(status_code, "このページは表示できません"),
             "detail": detail,
+            "guidance": guidance or ERROR_GUIDANCE.get(status_code, DEFAULT_GUIDANCE),
+            # セッションが無い 403 は「ログインし直す」導線を出す（再ログインすれば直るため）。
+            "login_required": session is None and status_code in (401, 403),
+            "retry_after": retry_after,
             "session": session,
             "guild": None,
             "guilds": [],
@@ -352,7 +415,12 @@ def create_app(
             "guild_icon_url": guild_icon_url,
             "avatar_url": avatar_url(session.user_id, session.avatar) if session is not None else None,
         }
-        return templates.TemplateResponse(request=request, name="error.html", context=context, status_code=status_code)
+        response = templates.TemplateResponse(
+            request=request, name="error.html", context=context, status_code=status_code
+        )
+        if retry_after is not None:
+            response.headers["Retry-After"] = str(retry_after)
+        return response
 
     @app.exception_handler(RequestValidationError)
     async def validation_error(request: Request, exc: RequestValidationError):
@@ -378,8 +446,26 @@ def create_app(
             location = (exc.headers or {}).get("Location", "/login")
             return _redirect(location, default="/login")
         if exc.status_code >= 400 and accepts_html(request):
+            detail = str(exc.detail or "")
+            if not detail or detail in ERROR_DETAIL_FALLBACKS:
+                detail = ERROR_DETAILS.get(exc.status_code, "このページは表示できません。")
+            retry_after = retry_after_seconds((exc.headers or {}).get("Retry-After"))
+            heading = None
+            guidance = None
+            if exc.status_code == 403 and ("再読み込み" in detail or "確認に失敗" in detail):
+                # CSRF 切れは権限不足ではない。ログアウトを促さず、再読み込みだけを案内する。
+                heading = "もう一度お試しください"
+                guidance = (
+                    "画面を開いたまま時間が経ち、安全のための確認に失敗しました。"
+                    "画面を再読み込みして、もう一度入力してください。入力内容はできるだけ保持しています。"
+                )
             return await error_page(
-                request, status_code=exc.status_code, detail=str(exc.detail or "このページは表示できません。")
+                request,
+                status_code=exc.status_code,
+                detail=detail,
+                heading=heading,
+                guidance=guidance,
+                retry_after=retry_after,
             )
         return JSONResponse({"detail": exc.detail}, status_code=exc.status_code, headers=exc.headers)
 

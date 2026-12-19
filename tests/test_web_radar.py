@@ -183,7 +183,7 @@ def test_radar_page_renders(seeded):  # noqa: F811
     assert response.status_code == 200, response.text
     assert "サーバー防衛レーダー" in response.text
     assert "feature-tabs" in response.text
-    assert "🛡️ 防衛レーダー" in response.text
+    assert "防衛レーダー" in response.text
     assert "安全側の原則" in response.text
     assert "シミュレーションプレビュー" in response.text
     assert "要確認キュー" in response.text

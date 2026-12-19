@@ -471,6 +471,8 @@ def test_all_pages_render_after_login(seeded):
         pages = {
             "/": "おかえりなさい",
             "/guilds/100/settings": "管理・荒らし対策の設定",
+            "/guilds/100/features": "機能設定",
+            "/guilds/100/antiraid": "荒らし対策の状況",
             "/guilds/100/welcome": "プレビュー",
             "/guilds/100/analytics": "日別の検知件数",
             "/guilds/100/logs": "検知ログ",
@@ -590,12 +592,13 @@ def test_settings_role_fields_use_multi_select_and_accept_lists(seeded):
             me = login(client)
             page = client.get(f"/guilds/{GOOD_GUILD}/settings")
             assert page.status_code == 200
-            assert 'name="admin_role_ids" multiple' in page.text
+            assert "data-multi-select" in page.text
+            assert 'name="admin_role_ids"' in page.text
             assert "管理者・モデレーターロール" in page.text
             # @everyone は複数選択の候補に出さない（選択させない）。
-            start = page.text.index('name="admin_role_ids" multiple')
-            assert 'value="77"' not in page.text[start : page.text.index("</select>", start)]
-            assert 'value="77" selected' not in page.text
+            start = page.text.index('name="admin_role_ids"')
+            assert 'value="77"' not in page.text[start : page.text.index("</details>", start)]
+            assert 'value="77" checked' not in page.text
 
             response = client.post(
                 f"/guilds/{GOOD_GUILD}/settings",
@@ -680,7 +683,7 @@ def test_settings_keeps_saved_roles_missing_from_the_role_list(seeded):
             login(client)
             page = client.get(f"/guilds/{GOOD_GUILD}/settings")
             assert page.status_code == 200
-            assert 'value="42" selected' in page.text
+            assert 'value="42" checked' in page.text
             assert "一覧にないロール" in page.text
     finally:
         bot_bridge.set_snapshot({"ready": False, "guilds": [], "latency_ms": None})
@@ -955,7 +958,7 @@ def test_settings_keeps_a_saved_default_role_as_a_legacy_option(seeded):
             page = client.get(f"/guilds/{GOOD_GUILD}/settings")
             assert page.status_code == 200
             # 選択肢としては出さないが、保存済みの値は「保存済み」として残す。
-            assert 'value="77" selected' in page.text
+            assert 'value="77" checked' in page.text
             assert "（ID 77・保存済み）" in page.text
     finally:
         bot_bridge.set_snapshot({"ready": False, "guilds": [], "latency_ms": None})
@@ -1063,7 +1066,8 @@ def test_welcome_auto_roles_use_multi_select_and_accept_lists(seeded):
             me = login(client)
             page = client.get(f"/guilds/{GOOD_GUILD}/welcome")
             assert page.status_code == 200
-            assert 'name="auto_role_ids" multiple' in page.text
+            assert "data-multi-select" in page.text
+            assert 'name="auto_role_ids"' in page.text
             assert "カードの色" in page.text
             assert "カードのタイトル" in page.text
             assert "プレビュー" in page.text
@@ -1211,14 +1215,14 @@ def test_login_cookies_are_secure_behind_https_proxy(seeded):
     with TestClient(app, base_url="https://bot.tkit.fyi") as client:
         start = client.get("/auth/login", follow_redirects=False)
         state_cookie = start.headers["set-cookie"].lower()
-        assert "pickle_oauth_state=" in state_cookie
+        assert "moriq_oauth_state=" in state_cookie
         # 外部サイト（Discord）から戻る遷移でも確実に送られるよう、https では SameSite=None; Secure。
         assert "samesite=none" in state_cookie
         assert "secure" in state_cookie
 
         callback = client.get(f"/auth/callback?code=abc&state={_state_of(start)}", follow_redirects=False)
         session_cookie = callback.headers["set-cookie"].lower()
-        assert "pickle_dashboard=" in session_cookie
+        assert "moriq_dashboard=" in session_cookie
         assert "secure" in session_cookie
         assert "samesite=lax" in session_cookie
 
@@ -1236,7 +1240,7 @@ def test_login_works_over_plain_http_locally(seeded):
         assert "secure" not in start.headers["set-cookie"].lower()
         assert "samesite=lax" in start.headers["set-cookie"].lower()
         callback = client.get(f"/auth/callback?code=abc&state={_state_of(start)}", follow_redirects=False)
-        assert "pickle_dashboard=" in callback.headers["set-cookie"]
+        assert "moriq_dashboard=" in callback.headers["set-cookie"]
         assert client.get("/").status_code == 200
 
 
@@ -1246,6 +1250,20 @@ def test_callback_without_state_cookie_reports_state_missing(seeded):
         response = client.get("/auth/callback?code=abc&state=whatever", follow_redirects=False)
         assert response.status_code == 302
         assert "error=state_missing" in response.headers["location"]
+
+
+def test_callback_falls_back_to_the_legacy_state_cookie(seeded):
+    """新しい state Cookie が壊れていても、旧 Cookie が一致すればログインを続行する。"""
+    app = create_app(settings=web_settings(seeded.parent), oauth_client=FakeOAuth())
+    with TestClient(app) as client:
+        start = client.get("/auth/login", follow_redirects=False)
+        state = _state_of(start)
+        client.cookies.set("moriq_oauth_state", "stale")
+        client.cookies.set("pickle_oauth_state", state)
+        response = client.get(f"/auth/callback?code=abc&state={state}", follow_redirects=False)
+        assert response.status_code == 302
+        assert "error=" not in response.headers["location"]
+        assert client.get("/api/me").status_code == 200
 
 
 def test_callback_reports_token_exchange_failure(seeded):
@@ -1357,7 +1375,7 @@ def test_pages_include_theme_bootstrap_and_three_way_theme_picker(seeded):
     assert "prefers-color-scheme: dark" in theme_init.text
     # 古い CSS がキャッシュに残らないよう、内容ハッシュ付きで読み込む。
     assert "/static/style.css?v=" in overview.text
-    assert "/static/app.js?v=" in overview.text
+    assert "/static/ui.js?v=" in overview.text
 
 
 def test_static_asset_version_changes_with_content(tmp_path):
@@ -1366,7 +1384,7 @@ def test_static_asset_version_changes_with_content(tmp_path):
     static = tmp_path / "static"
     static.mkdir()
     (static / "style.css").write_text("body{}", encoding="utf-8")
-    (static / "app.js").write_text("//v1", encoding="utf-8")
+    (static / "ui.js").write_text("//v1", encoding="utf-8")
     (static / "theme-init.js").write_text("//t1", encoding="utf-8")
     first = asset_version(static)
     assert len(first) == 12
@@ -1415,7 +1433,7 @@ def test_logout_deletes_server_side_session(seeded):
     with TestClient(app) as client:
         me = login(client)
         assert me["user_id"] == "1"
-        cookie = client.cookies.get("pickle_dashboard")
+        cookie = client.cookies.get("moriq_dashboard")
         assert cookie and len(cookie) < 300
         # GET ではログアウトしない（CSRF 対策）。POST + CSRF で削除する。
         assert client.get("/auth/logout", follow_redirects=False).status_code == 200
@@ -1437,17 +1455,58 @@ def test_logout_deletes_server_side_session(seeded):
     assert asyncio.run(rows()) == 0
 
 
+def test_csrf_failure_page_guides_reload_instead_of_logout(seeded):
+    """CSRF 切れの 403 は権限不足ではないので、ログアウトではなく再読み込みを案内する。"""
+    app = create_app(settings=web_settings(seeded.parent), oauth_client=FakeOAuth())
+    with TestClient(app) as client:
+        login(client)
+        page = client.post("/auth/logout", data={}, follow_redirects=False)
+        assert page.status_code == 403
+        assert "もう一度お試しください" in page.text
+        assert "再読み込み" in page.text
+        assert "ログアウトして入り直す" not in page.text
+
+
+def test_invalid_new_cookie_falls_back_to_a_valid_legacy_cookie(seeded):
+    """新旧 Cookie が共存するとき、壊れた新 Cookie で旧 Cookie の有効なセッションを捨てない。"""
+    app = create_app(settings=web_settings(seeded.parent), oauth_client=FakeOAuth())
+    with TestClient(app) as client:
+        login(client)
+        valid = client.cookies.get("moriq_dashboard")
+        assert valid
+        client.cookies.set("moriq_dashboard", "not-a-signed-session")
+        client.cookies.set("pickle_dashboard", valid)
+        me = client.get("/api/me")
+        assert me.status_code == 200, me.text
+        assert me.json()["user_id"] == "1"
+
+
+def test_logout_deletes_the_session_from_a_legacy_cookie(seeded):
+    """旧 Cookie だけでログインしている利用者も、ログアウトで DB のセッションを消す。"""
+    app = create_app(settings=web_settings(seeded.parent), oauth_client=FakeOAuth())
+    with TestClient(app) as client:
+        login(client)
+        valid = client.cookies.get("moriq_dashboard")
+        me = client.get("/api/me").json()
+        client.cookies.set("moriq_dashboard", "expired")
+        client.cookies.set("pickle_dashboard", valid)
+        response = client.post("/auth/logout", data={"csrf": me["csrf"]}, follow_redirects=False)
+        assert response.status_code == 302
+        client.cookies.set("pickle_dashboard", valid)
+        assert client.get("/api/me").status_code == 401
+
+
 def test_session_survives_restart_when_secret_is_not_configured(seeded):
     """SESSION_SECRET 未設定でも、DB に保存した鍵で再起動後もセッションが使える。"""
     first = create_app(settings=web_settings(seeded.parent, session_secret=""), oauth_client=FakeOAuth())
     with TestClient(first) as client:
         login(client)
-        cookie = client.cookies.get("pickle_dashboard")
+        cookie = client.cookies.get("moriq_dashboard")
     assert cookie
 
     second = create_app(settings=web_settings(seeded.parent, session_secret=""), oauth_client=FakeOAuth())
     with TestClient(second) as client:
-        client.cookies.set("pickle_dashboard", cookie)
+        client.cookies.set("moriq_dashboard", cookie)
         response = client.get("/api/me")
         assert response.status_code == 200, response.text
         assert response.json()["user_id"] == "1"
@@ -1711,7 +1770,7 @@ def test_stale_guild_in_session_is_rejected_by_live_permissions(seeded):
 
     asyncio.run(write_session())
     with TestClient(app) as client:
-        client.cookies.set("pickle_dashboard", cookie_value)
+        client.cookies.set("moriq_dashboard", cookie_value)
         response = client.get("/api/guilds/999/settings")
         assert response.status_code == 403
         assert client.get("/api/me").status_code == 200
@@ -1907,7 +1966,7 @@ def test_session_id_is_hashed_in_database(seeded):
     app = create_app(settings=web_settings(seeded.parent), oauth_client=FakeOAuth())
     with TestClient(app) as client:
         login(client)
-        cookie = client.cookies.get("pickle_dashboard")
+        cookie = client.cookies.get("moriq_dashboard")
     session_id = load_session_id(cookie, "test-session-secret")
     assert session_id
 
@@ -2121,21 +2180,31 @@ def test_navigation_tabs_are_complete_and_mark_the_current_page(seeded):
     import re
 
     app = create_app(settings=web_settings(seeded.parent), oauth_client=FakeOAuth())
+    # 大タブ（絵文字は aria-hidden の span に入るため、文字だけを確認する）。
     global_links = {
-        "settings": "⚙️ 管理設定",
-        "logging": "🧩 機能設定",  # 機能設定の入口は監査ログのページ
-        "welcome": "👋 ウェルカム",
-        "rolepanel": "🎭 ロールパネル",
-        "tickets": "🎫 チケット",
-        "analytics": "📊 統計",
-        "logs": "📋 ログ・運用",
+        "settings": "管理設定",
+        "features": "機能設定",
+        "antiraid": "荒らし対策",
+        "welcome": "ウェルカム",
+        "rolepanel": "ロールパネル",
+        "tickets": "チケット",
+        "analytics": "統計",
+        "logs": "ログ・運用",
     }
+    # 機能設定の 12 画面（親タブは `features` のまま）。
     feature_pages = {
-        "logging": "🛡️ 監査ログ",
-        "levels": "🏆 レベル",
-        "starboard": "⭐ スターボード",
-        "sticky": "📌 固定メッセージ",
-        "backup": "💾 バックアップ",
+        "logging": "詳細監査ログ",
+        "levels": "レベル",
+        "starboard": "スターボード",
+        "sticky": "固定メッセージ",
+        "backup": "バックアップ",
+        "verify": "認証（Verify）",
+        "tempvoice": "自動ボイス",
+        "tags": "タグ",
+        "giveaway": "抽選",
+        "announce": "定期アナウンス",
+        "warn": "警告ルール",
+        "radar": "防衛レーダー",
     }
     hrefs: set[str] = set()
     with TestClient(app) as client:
@@ -2151,12 +2220,11 @@ def test_navigation_tabs_are_complete_and_mark_the_current_page(seeded):
                 assert label in nav, (page, label)
             # 大タブの強調はちょうど 1 つ（機能設定の配下ページでは「機能設定」が強調される）。
             assert nav.count('class="active"') == 1, page
-            expected_page = page if page in global_links else "logging"
+            expected_page = page if page in global_links else "features"
             expected_label = global_links[expected_page]
-            assert re.search(
-                rf'<a class="active" href="/guilds/{GOOD_GUILD}/{expected_page}">{re.escape(expected_label)}</a>',
-                nav,
-            ), (page, expected_label)
+            assert f'href="/guilds/{GOOD_GUILD}/{expected_page}"' in nav, (page, expected_page)
+            assert expected_label in nav, (page, expected_label)
+            assert re.search(rf'<a class="active" href="/guilds/{GOOD_GUILD}/{expected_page}"[^>]*>', nav), page
 
             sub_nav = re.search(r'<nav class="guild-tabs feature-tabs"[^>]*>(.*?)</nav>', html, re.S)
             if page in feature_pages:

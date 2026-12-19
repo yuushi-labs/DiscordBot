@@ -12,6 +12,7 @@ from __future__ import annotations
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+from typing import Any
 
 from services import antispam
 from services.database import Database
@@ -304,3 +305,34 @@ async def set_event_detail(db: Database, event_id: int, detail: str) -> None:
             "UPDATE bot_guard_events SET detail = ? WHERE id = ?",
             (str(detail)[:1000], int(event_id)),
         )
+
+
+async def recent_events(db: Database, *, guild_id: int, limit: int = 20) -> list[dict[str, Any]]:
+    """ダッシュボード表示用に、直近の監視イベントを新しい順で返す（読み取りのみ）。"""
+    limit = max(1, min(int(limit), 100))
+    cursor = await db.conn.execute(
+        """
+        SELECT id, kind, actor_id, target_id, channel_id, message_id, detail, dry_run, created_at
+        FROM bot_guard_events
+        WHERE guild_id = ?
+        ORDER BY id DESC
+        LIMIT ?
+        """,
+        (int(guild_id), limit),
+    )
+    rows = await cursor.fetchall()
+    await cursor.close()
+    return [
+        {
+            "id": int(row["id"]),
+            "kind": str(row["kind"]),
+            "actor_id": row["actor_id"],
+            "target_id": int(row["target_id"]),
+            "channel_id": row["channel_id"],
+            "message_id": row["message_id"],
+            "detail": str(row["detail"] or ""),
+            "dry_run": bool(row["dry_run"]),
+            "created_at": str(row["created_at"]),
+        }
+        for row in rows
+    ]

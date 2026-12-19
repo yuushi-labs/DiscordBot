@@ -96,6 +96,7 @@ def test_auth_endpoints_are_limited_to_twenty_trials_per_minute(tmp_path: Path, 
             assert response.status_code == 302, response.text
         blocked = client.get(path, follow_redirects=False)
         assert blocked.status_code == 429
+        assert blocked.headers["Retry-After"] == "60"
         assert blocked.json()["detail"] == "試行回数が多すぎます。1 分ほど待ってください。"
         # 制限はパスごと（別の認証エンドポイントの試行を巻き込まない）。
         other = "/auth/callback" if path == "/auth/login" else "/auth/login"
@@ -112,6 +113,7 @@ def test_a_flood_of_requests_is_stopped_by_the_global_limit(tmp_path: Path) -> N
             assert client.get("/api/status").status_code == 401
         flood = client.get("/api/status")
         assert flood.status_code == 429
+        assert flood.headers["Retry-After"] == "60"
         assert flood.json()["detail"] == "リクエストが多すぎます。時間をおいてください。"
 
 
@@ -259,7 +261,8 @@ def test_settings_form_returns_a_page_error_for_invalid_values(app, field: str, 
         assert response.status_code == 302
         location = response.headers["location"]
         assert location.startswith(f"/guilds/{GOOD_GUILD}/settings?error="), location
-        assert unquote(location.split("error=", 1)[1]) == message
+        query = parse_qs(location.split("?", 1)[1])
+        assert unquote(query["error"][0]) == message
         # 不正な送信では何も保存しない（ログチャンネルもプリセットも元のまま）。
         stored = client.get(f"/api/guilds/{GOOD_GUILD}/settings").json()
         assert stored["preset"] == "standard" and stored["log_channel_id"] == 555

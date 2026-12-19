@@ -8,8 +8,8 @@
   </div>
 </section>
 
-{% if saved %}<p class="alert alert-ok">保存しました。次に誰かが入室したときから新しい設定で送信します。</p>{% endif %}
-{% if error %}<p class="alert alert-error">保存できませんでした: {{ error }}</p>{% endif %}
+{% if saved %}<p class="alert alert-ok" role="status">保存しました。次に誰かが入室したときから新しい設定で送信します。</p>{% endif %}
+{% if error %}<p class="alert alert-error" role="alert">保存できませんでした: {{ error }}</p>{% endif %}
 
 <div class="split">
   <form method="post" action="/guilds/{{ guild.id }}/welcome" class="stack" data-confirm="この内容でウェルカム設定を保存しますか？" data-dirty-form>
@@ -21,19 +21,21 @@
         <label class="field">
           <span>通知チャンネル</span>
           {% if channels %}
-          <select name="channel_id">
+          <select name="channel_id" {% if error_field == 'channel_id' %}aria-invalid="true" aria-describedby="channel_id-error"{% endif %}>
             <option value="">未設定</option>
             {% for channel in channels if channel.type in ('text', 'news') %}
             <option value="{{ channel.id }}" {{ 'selected' if settings.channel_id|string == channel.id|string }}>#{{ channel.name }}</option>
             {% endfor %}
           </select>
           {% else %}
-          <input type="text" inputmode="numeric" name="channel_id" value="{{ settings.channel_id or '' }}" />
+          <input type="text" inputmode="numeric" pattern="[0-9]*" name="channel_id" value="{{ settings.channel_id or '' }}" placeholder="例: 123456789012345678…" {% if error_field == 'channel_id' %}aria-invalid="true" aria-describedby="channel_id-error"{% endif %} />
           {% endif %}
+          {% if error_field == 'channel_id' %}<span class="field-error" id="channel_id-error">通知チャンネルを確認してください。</span>{% endif %}
         </label>
         <label class="field">
           <span>カードの色</span>
-          <input type="color" name="embed_color" value="#{{ '%06X' | format(settings.embed_color) }}" />
+          <input type="color" name="embed_color" value="#{{ '%06X' | format(settings.embed_color) }}" {% if error_field == 'embed_color' %}aria-invalid="true" aria-describedby="embed_color-error"{% endif %} />
+          {% if error_field == 'embed_color' %}<span class="field-error" id="embed_color-error">色を確認してください。</span>{% endif %}
         </label>
       </div>
       <label class="check">
@@ -46,15 +48,18 @@
       <h2>メッセージ</h2>
       <label class="field">
         <span>カードのタイトル</span>
-        <input type="text" id="embed_title" name="embed_title" value="{{ settings.embed_title }}" maxlength="256" />
+        <input type="text" id="embed_title" name="embed_title" value="{{ settings.embed_title }}" maxlength="256" {% if error_field == 'embed_title' %}aria-invalid="true" aria-describedby="embed_title-error"{% endif %} />
+        {% if error_field == 'embed_title' %}<span class="field-error" id="embed_title-error">タイトルを確認してください。</span>{% endif %}
       </label>
       <label class="field">
         <span>入室メッセージ</span>
-        <textarea id="join_message" name="join_message" rows="4" maxlength="1000">{{ settings.join_message }}</textarea>
+        <textarea id="join_message" name="join_message" rows="4" maxlength="1000" {% if error_field == 'join_message' %}aria-invalid="true" aria-describedby="join_message-error"{% endif %}>{{ settings.join_message }}</textarea>
+        {% if error_field == 'join_message' %}<span class="field-error" id="join_message-error">入室メッセージを確認してください。</span>{% endif %}
       </label>
       <label class="field">
         <span>退室メッセージ</span>
-        <textarea id="leave_message" name="leave_message" rows="3" maxlength="1000">{{ settings.leave_message }}</textarea>
+        <textarea id="leave_message" name="leave_message" rows="3" maxlength="1000" {% if error_field == 'leave_message' %}aria-invalid="true" aria-describedby="leave_message-error"{% endif %}>{{ settings.leave_message }}</textarea>
+        {% if error_field == 'leave_message' %}<span class="field-error" id="leave_message-error">退室メッセージを確認してください。</span>{% endif %}
       </label>
       <p class="hint">使えるプレースホルダー: <code>{user}</code> <code>{mention}</code> <code>{server}</code> <code>{count}</code></p>
     </section>
@@ -65,12 +70,12 @@
       {% include "_role_multiselect.html" %}
       {% endwith %}
       {% if not can_assign_roles %}
-      <p class="alert alert-warn small">
+      <p class="alert alert-warn small" role="status">
         自動付与ロールが設定されている場合、その変更とウェルカムの有効化は管理者（Administrator）だけが行えます（保存しようとすると拒否されます）。
         自動付与ロールが空のときの有効化と、メッセージ・通知チャンネル・色の保存は、このまま行えます。
       </p>
       {% endif %}
-      <p class="alert alert-warn small">Bot のロールが対象ロールより下にあると付与に失敗します。サーバー設定 → ロール で Bot を上へ移動してください。</p>
+      <p class="alert alert-warn small" role="status">Bot のロールが対象ロールより下にあると付与に失敗します。サーバー設定 → ロール で Bot を上へ移動してください。</p>
     </section>
 
     <div class="sticky-actions">
@@ -91,3 +96,5 @@
   </aside>
 </div>
 {% endblock %}
+
+{% block scripts %}<script src="/static/welcome.js?v={{ asset_version }}" defer></script>{% endblock %}

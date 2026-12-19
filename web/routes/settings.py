@@ -14,7 +14,14 @@ from services.settings_validation import require_id as _require_int
 from services.settings_validation import require_id_list as _require_int_list
 from web.auth import Session
 from web.deps import WebDeps
-from web.helpers import STAGE_LABELS, WEIGHT_LABELS, _extra_role_options, _json_body, apply_guild_settings
+from web.helpers import (
+    STAGE_LABELS,
+    WEIGHT_LABELS,
+    _extra_role_options,
+    _json_body,
+    apply_guild_settings,
+    field_from_error,
+)
 from web.redirects import _redirect
 from web.route_helpers import (
     AI_FORM_KEYS,
@@ -25,6 +32,13 @@ from web.route_helpers import (
     role_settings_changed,
     settings_snapshot,
 )
+
+
+def _error_redirect(path: str, guild_id: int, message: str):
+    """エラーを URL に載せ、分かる場合は該当フィールド名（`field`）も添える。"""
+    field = field_from_error(message)
+    suffix = f"&field={field}" if field else ""
+    return _redirect(f"/guilds/{guild_id}/{path}?error={quote(message)}{suffix}")
 
 
 def create_router(deps: WebDeps) -> APIRouter:
@@ -102,6 +116,7 @@ def create_router(deps: WebDeps) -> APIRouter:
             ),
             saved=request.query_params.get("saved"),
             error=request.query_params.get("error"),
+            error_field=request.query_params.get("field"),
         )
 
     @router.post("/guilds/{guild_id}/settings")
@@ -128,7 +143,7 @@ def create_router(deps: WebDeps) -> APIRouter:
         try:
             ai_changed_fields = ai_changes_from_base(form, payload)
         except ValueError as error:
-            return _redirect(f"/guilds/{guild_id}/settings?error={quote(str(error))}")
+            return _error_redirect("settings", guild_id, str(error))
         payload = {key: value for key, value in payload.items() if key not in AI_FORM_KEYS or key in ai_changed_fields}
         payload["thresholds"] = {
             key: form.get(f"threshold_{key}") for key in STAGE_LABELS if form.get(f"threshold_{key}") not in (None, "")
@@ -155,35 +170,35 @@ def create_router(deps: WebDeps) -> APIRouter:
                 ):
                     payload.pop(key)
         except ValueError as error:
-            return _redirect(f"/guilds/{guild_id}/settings?error={quote(str(error))}")
+            return _error_redirect("settings", guild_id, str(error))
         # ドライラン OFF（隔離の実発動）を含め、付与系の設定はここで認可する。
         # 保存トランザクション内でも同じ状態で再確認する（下の dry_run_disable_authorized）。
         can_assign = role_validation.can_assign_role_hierarchy(guild, dev=session.dev)
         if role_settings_changed(current, payload) and not role_validation.can_change_role_settings(
             guild, dev=session.dev
         ):
-            return _redirect(
-                f"/guilds/{guild_id}/settings?error={quote('ロールの設定変更には管理者、または「サーバー管理」と「ロールの管理」の両方の権限が必要です。')}"
+            return _error_redirect(
+                "settings",
+                guild_id,
+                "ロールの設定変更には管理者、または「サーバー管理」と「ロールの管理」の両方の権限が必要です。",
             )
         if quarantine_changed(current, payload) and not can_assign:
             # 隔離ロールは実際に対象者へ付与する。低位の権限保持者が指定すると
             # 自分より上のロール・非公開チャンネル閲覧ロールを隔離という形で配れてしまう。
-            return _redirect(
-                f"/guilds/{guild_id}/settings?error={quote('隔離ロールの変更は管理者（Administrator）だけが行えます。')}"
-            )
+            return _error_redirect("settings", guild_id, "隔離ロールの変更は管理者（Administrator）だけが行えます。")
         if role_validation.dry_run_disable_needs_admin(current, payload) and not can_assign:
             # 隔離ロールは未変更でも、お試し監視を OFF にすると隔離が実際に動き出す。
-            return _redirect(
-                f"/guilds/{guild_id}/settings?error={quote('お試し監視を OFF にするには管理者（Administrator）だけが行えます。')}"
+            return _error_redirect(
+                "settings", guild_id, "お試し監視を OFF にするには管理者（Administrator）だけが行えます。"
             )
         try:
             ai_changed = ai_settings_changed(current, payload)
         except ValueError as error:
-            return _redirect(f"/guilds/{guild_id}/settings?error={quote(str(error))}")
+            return _error_redirect("settings", guild_id, str(error))
         if ai_changed and not can_assign:
             # AI 監視は外部への本文送信と自動処置を伴うため、管理者だけが切り替えられる。
-            return _redirect(
-                f"/guilds/{guild_id}/settings?error={quote('AI モデレーションの設定変更は管理者（Administrator）だけが行えます。')}"
+            return _error_redirect(
+                "settings", guild_id, "AI モデレーションの設定変更は管理者（Administrator）だけが行えます。"
             )
         try:
             await apply_guild_settings(
@@ -217,7 +232,7 @@ def create_router(deps: WebDeps) -> APIRouter:
                 },
             )
         except ValueError as error:
-            return _redirect(f"/guilds/{guild_id}/settings?error={quote(str(error))}")
+            return _error_redirect("settings", guild_id, str(error))
         return _redirect(f"/guilds/{guild_id}/settings?saved=1")
 
     @router.get("/guilds/{guild_id}/welcome", response_class=HTMLResponse)
@@ -243,6 +258,7 @@ def create_router(deps: WebDeps) -> APIRouter:
             extra_auto_roles=extra_auto_roles,
             saved=request.query_params.get("saved"),
             error=request.query_params.get("error"),
+            error_field=request.query_params.get("field"),
         )
 
     @router.post("/guilds/{guild_id}/welcome")
@@ -320,7 +336,7 @@ def create_router(deps: WebDeps) -> APIRouter:
                 **fields,
             )
         except ValueError as error:
-            return _redirect(f"/guilds/{guild_id}/welcome?error={quote(str(error))}")
+            return _error_redirect("welcome", guild_id, str(error))
         return _redirect(f"/guilds/{guild_id}/welcome?saved=1")
 
     @router.get("/api/guilds/{guild_id}/settings")

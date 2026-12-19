@@ -7,12 +7,15 @@
     <meta name="color-scheme" content="light dark" />
     <meta name="theme-color" content="#f5f2ec" data-theme-color />
     <title>{% block title %}ダッシュボード{% endblock %} · Moriq</title>
+    <link rel="preconnect" href="https://cdn.discordapp.com" crossorigin />
+    <link rel="dns-prefetch" href="https://cdn.discordapp.com" />
     <script src="/static/theme-init.js?v={{ asset_version }}"></script>
     <link rel="stylesheet" href="/static/style.css?v={{ asset_version }}" />
   </head>
   <body>
+    <a class="skip-link" href="#main-content">本文へスキップ</a>
     <header class="topbar">
-      <a class="brand" href="/"><span class="brand-mark">🌿</span><span class="brand-text">Moriq ダッシュボード</span></a>
+      <a class="brand" href="/"><span class="brand-mark" aria-hidden="true">🌿</span><span class="brand-text">Moriq ダッシュボード</span></a>
       <div class="account">
         <label class="theme-picker">
           <span class="visually-hidden">画面のテーマ</span>
@@ -24,7 +27,7 @@
         </label>
         {% if session %}
         <span class="user">
-          {% if avatar_url %}<img class="avatar" src="{{ avatar_url }}" alt="" width="24" height="24" loading="lazy" />{% endif %}
+          {% if avatar_url %}<img class="avatar" src="{{ avatar_url }}" alt="" width="24" height="24" />{% endif %}
           {{ session.name }}{% if session.dev %}<span class="badge badge-warn">開発モード</span>{% endif %}
         </span>
         <form method="post" action="/auth/logout" class="logout-form">
@@ -36,14 +39,16 @@
     </header>
 
     {% if session and guild %}
+    {% set feature_pages = ('logging', 'levels', 'starboard', 'sticky', 'backup', 'verify', 'tempvoice', 'tags', 'giveaway', 'announce', 'warn', 'radar') %}
     <nav class="guild-tabs" aria-label="サーバー内のページ">
-      <a class="{{ 'active' if active == 'settings' }}" href="/guilds/{{ guild.id }}/settings">⚙️ 管理設定</a>
-      <a class="{{ 'active' if active in ('logging', 'levels', 'starboard', 'sticky', 'backup', 'verify', 'tempvoice', 'tags', 'giveaway', 'announce', 'warn', 'radar') }}" href="/guilds/{{ guild.id }}/logging">🧩 機能設定</a>
-      <a class="{{ 'active' if active == 'welcome' }}" href="/guilds/{{ guild.id }}/welcome">👋 ウェルカム</a>
-      <a class="{{ 'active' if active == 'rolepanel' }}" href="/guilds/{{ guild.id }}/rolepanel">🎭 ロールパネル</a>
-      <a class="{{ 'active' if active == 'tickets' }}" href="/guilds/{{ guild.id }}/tickets">🎫 チケット</a>
-      <a class="{{ 'active' if active == 'analytics' }}" href="/guilds/{{ guild.id }}/analytics">📊 統計</a>
-      <a class="{{ 'active' if active == 'logs' }}" href="/guilds/{{ guild.id }}/logs">📋 ログ・運用</a>
+      <a class="{{ 'active' if active == 'settings' }}" href="/guilds/{{ guild.id }}/settings" aria-current="{{ 'page' if active == 'settings' else 'false' }}"><span aria-hidden="true">⚙️</span> 管理設定</a>
+      <a class="{{ 'active' if active == 'features' or active in feature_pages }}" href="/guilds/{{ guild.id }}/features" aria-current="{{ 'page' if active == 'features' or active in feature_pages else 'false' }}"><span aria-hidden="true">🧩</span> 機能設定</a>
+      <a class="{{ 'active' if active == 'antiraid' }}" href="/guilds/{{ guild.id }}/antiraid" aria-current="{{ 'page' if active == 'antiraid' else 'false' }}"><span aria-hidden="true">🛡️</span> 荒らし対策</a>
+      <a class="{{ 'active' if active == 'welcome' }}" href="/guilds/{{ guild.id }}/welcome" aria-current="{{ 'page' if active == 'welcome' else 'false' }}"><span aria-hidden="true">👋</span> ウェルカム</a>
+      <a class="{{ 'active' if active == 'rolepanel' }}" href="/guilds/{{ guild.id }}/rolepanel" aria-current="{{ 'page' if active == 'rolepanel' else 'false' }}"><span aria-hidden="true">🎭</span> ロールパネル</a>
+      <a class="{{ 'active' if active == 'tickets' }}" href="/guilds/{{ guild.id }}/tickets" aria-current="{{ 'page' if active == 'tickets' else 'false' }}"><span aria-hidden="true">🎫</span> チケット</a>
+      <a class="{{ 'active' if active == 'analytics' }}" href="/guilds/{{ guild.id }}/analytics" aria-current="{{ 'page' if active == 'analytics' else 'false' }}"><span aria-hidden="true">📊</span> 統計</a>
+      <a class="{{ 'active' if active == 'logs' }}" href="/guilds/{{ guild.id }}/logs" aria-current="{{ 'page' if active == 'logs' else 'false' }}"><span aria-hidden="true">📋</span> ログ・運用</a>
     </nav>
     <div class="server-bar">
       <details class="server-switcher" data-server-switcher>
@@ -65,15 +70,17 @@
             data-guild-search
             autocomplete="off"
           />
-          {% set tab = active if active in ('settings', 'welcome', 'rolepanel', 'tickets', 'analytics', 'logs', 'logging', 'levels', 'starboard', 'sticky', 'backup', 'verify', 'tempvoice', 'tags', 'giveaway', 'announce', 'warn', 'radar') else 'settings' %}
+          {% set tab = active if active in ('settings', 'features', 'antiraid', 'welcome', 'rolepanel', 'tickets', 'analytics', 'logs', 'logging', 'levels', 'starboard', 'sticky', 'backup', 'verify', 'tempvoice', 'tags', 'giveaway', 'announce', 'warn', 'radar') else 'settings' %}
           <ul class="server-list" data-guild-list>
             {% for g in guilds %}
             {% set icon = guild_icon_url(g.id, g.icon) %}
+            {% set is_current = guild and guild.id|string == g.id|string %}
             <li data-guild-name="{{ g.name|lower }}">
-              <a class="server-option {{ 'active' if guild and guild.id|string == g.id|string }}" href="/guilds/{{ g.id }}/{{ tab }}">
+              <a class="server-option {{ 'active' if is_current }}" href="/guilds/{{ g.id }}/{{ tab }}" {% if is_current %}aria-current="page" data-current-server="1"{% endif %}>
                 {% if icon %}<img class="guild-icon" src="{{ icon }}" alt="" width="20" height="20" loading="lazy" />
                 {% else %}<span class="guild-icon guild-icon-fallback" aria-hidden="true">{{ g.name[:1] }}</span>{% endif %}
                 <span class="server-option-name">{{ g.name }}</span>
+                {% if is_current %}<span class="check-mark" aria-hidden="true">✓</span><span class="visually-hidden">（現在のサーバー）</span>{% endif %}
               </a>
             </li>
             {% endfor %}
@@ -84,7 +91,7 @@
     </div>
     {% endif %}
 
-    <main class="container">
+    <main class="container" id="main-content" tabindex="-1">
       {% block content %}{% endblock %}
     </main>
 
@@ -92,6 +99,21 @@
       <span>セルフホスト型・全機能無制限</span>
       <span class="muted">秘密情報（Bot トークン等）は画面にも API にも出しません。</span>
     </footer>
-    <script src="/static/app.js?v={{ asset_version }}" defer></script>
+
+    <dialog class="confirm-dialog" data-confirm-dialog aria-labelledby="confirm-title" aria-describedby="confirm-message">
+      <div class="confirm-body">
+        <h2 class="confirm-title" id="confirm-title">実行しますか？</h2>
+        <p class="confirm-message" id="confirm-message" data-confirm-message></p>
+        <p class="confirm-target" data-confirm-target></p>
+      </div>
+      <div class="confirm-actions">
+        <button type="button" class="button" data-confirm-cancel>キャンセル</button>
+        <button type="button" class="button button-primary" data-confirm-ok>実行する</button>
+      </div>
+    </dialog>
+
+    <script src="/static/ui.js?v={{ asset_version }}" defer></script>
+    <script src="/static/forms.js?v={{ asset_version }}" defer></script>
+    {% block scripts %}{% endblock %}
   </body>
 </html>

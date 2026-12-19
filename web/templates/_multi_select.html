@@ -1,0 +1,34 @@
+{# 検索・全解除つきの複数選択（チェックボックス）。
+   ネイティブの <select multiple> は Ctrl / ⌘ 前提でスマホから選びにくいため、
+   折りたたみ＋検索＋チェックボックスにする。未選択（空）も送れるよう hidden を先に置く。
+   呼び出し側で name / label / hint / options（id・label の配列）/ selected_ids を渡す。 #}
+{% set selected_values = selected_ids | map('string') | list %}
+{% set field_id = field_id | default(name) %}
+<div class="field">
+  <span id="{{ field_id }}-label">{{ label }}</span>
+  <details class="multi-select" data-multi-select{% if invalid %} aria-invalid="true" aria-describedby="{{ field_id }}-error"{% endif %}>
+    <summary>選ぶ（<span data-multi-count>{{ selected_values | length }}</span> 件を選択中）</summary>
+    <input type="hidden" name="{{ name }}" value="" />
+    <div class="multi-tools">
+      <input
+        type="search"
+        data-multi-search
+        placeholder="名前で絞り込み"
+        aria-label="{{ label }}を名前で絞り込む"
+        autocomplete="off"
+      />
+      <button type="button" class="button button-small" data-multi-clear>すべて解除</button>
+    </div>
+    <div class="multi-list" role="group" aria-labelledby="{{ field_id }}-label">
+      {% for option in options %}
+      <label class="multi-option" data-multi-option data-label="{{ option.label | lower }}">
+        <input type="checkbox" name="{{ name }}" value="{{ option.id }}" {{ 'checked' if option.id|string in selected_values }} />
+        <span>{{ option.label }}</span>
+      </label>
+      {% endfor %}
+      <p class="multi-empty" data-multi-empty hidden>見つかりませんでした。</p>
+    </div>
+  </details>
+  <span class="hint">{{ hint }}</span>
+  {% if invalid %}<span class="field-error" id="{{ field_id }}-error">入力内容を確認してください。</span>{% endif %}
+</div>

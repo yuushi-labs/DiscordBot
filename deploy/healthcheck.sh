@@ -11,7 +11,7 @@
 #   UNIT                 systemd のユニット名（既定 discordbot。CHECK_UNIT=no で確認しない）
 #                        --unit が指定されたらそちらが優先（環境ファイルの値で上書きさせない）
 #   WEB_HOST / WEB_PORT  待ち受け（未指定なら .env の値、次に 127.0.0.1:8080）
-#   HEALTHCHECK_COOKIE   Web のログイン Cookie（`pickle_dashboard=s2.…` の全体）
+#   HEALTHCHECK_COOKIE   Web のログイン Cookie（`moriq_dashboard=s2.…` の全体）
 #   HEALTHCHECK_ALLOW_REMOTE  1 のとき、ループバック以外の宛先にも Cookie を送る
 #   HEALTHCHECK_TIMEOUT 1 回の HTTP 待ち秒数（既定 5）
 #
@@ -23,7 +23,7 @@
 #
 # 注意:
 #   - `/api/status` はログイン必須（未ログインは 401）。ログインの Cookie 名は
-#     `pickle_dashboard` で、値は `s2.<セッション ID>.<署名>`（ブラウザの開発者ツールで
+#     `moriq_dashboard` で、値は `s2.<セッション ID>.<署名>`（ブラウザの開発者ツールで
 #     名前と値をそのままコピーする）。Web のセッションは 12 時間で切れるので、
 #     Cookie を使う確認は「いま手元で見たいとき」向け。cron の常時監視は 1) と 2) で足りる。
 #   - Cookie は秘密。`/etc/cron.d` のような誰でも読める場所に書かず、0600 の env ファイルか
@@ -245,7 +245,7 @@ elif [ -n "${COOKIE}" ]; then
         code=$(http_status "${BASE_URL}/api/status" "${COOKIE}")
         case "${code}" in
             200) ;;
-            401) fail "/api/status が 401 を返しました（HEALTHCHECK_COOKIE のセッションが切れています。Web にログインし直し、Cookie \`pickle_dashboard\` の値を入れ替えてください。既定の有効期限は 12 時間）" ;;
+            401) fail "/api/status が 401 を返しました（HEALTHCHECK_COOKIE のセッションが切れています。Web にログインし直し、Cookie \`moriq_dashboard\` の値を入れ替えてください。既定の有効期限は 12 時間）" ;;
             000 | "") fail "/api/status が応答しません（${BASE_URL}/api/status）" ;;
             *) fail "/api/status が想定外の応答です（HTTP ${code}）" ;;
         esac

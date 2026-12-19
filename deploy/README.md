@@ -309,7 +309,7 @@ Bot の `/backup`（`/backup create` `preview` `restore`）で行います。こ
 （Web の接続拒否で毎回 NG にしないため。`config/settings.py` と同じ真偽の解釈）。
 
 `/api/status` はログイン必須（未ログインは 401）です。ログインの Cookie 名は
-**`pickle_dashboard`** で、値は `s2.<セッション ID>.<署名>` の形です（ブラウザの開発者ツール →
+**`moriq_dashboard`** で、値は `s2.<セッション ID>.<署名>` の形です（ブラウザの開発者ツール →
 Application → Cookies で名前と値をそのままコピー）。Cookie 無しでは `/login` の 200 だけを見ます。
 
 ```bash
@@ -331,7 +331,7 @@ sudo install -o discordbot -g discordbot -m 600 /dev/null /etc/discordbot/health
 
 # 2) 手元の診断用（Cookie 入り。cron からは参照しない）
 sudo install -o discordbot -g discordbot -m 600 /dev/null /etc/discordbot/healthcheck-cookie.env
-sudo -u discordbot nano /etc/discordbot/healthcheck-cookie.env   # HEALTHCHECK_COOKIE="pickle_dashboard=s2.…"
+sudo -u discordbot nano /etc/discordbot/healthcheck-cookie.env   # HEALTHCHECK_COOKIE="moriq_dashboard=s2.…"
 
 # 診断（Cookie あり）は明示的に 2) を渡す
 sudo -u discordbot /opt/discordbot/deploy/healthcheck.sh --env-file /etc/discordbot/healthcheck-cookie.env
@@ -385,7 +385,7 @@ Raspberry Pi にメールの仕組み（MTA）が無い場合は、次のどれ�
 | データが見えない・書き込めない | `ls -l /opt/discordbot/data`、`ProtectSystem` / `ReadWritePaths` の設定 |
 | ログが増えない（ファイル出力） | `LogsDirectory` の行を消していないか、`/var/log/discordbot` の所有権 |
 | バックアップが「失敗」と言う | `df -h`（空き容量）、`ls -l /opt/discordbot/data/backups`、`sqlite3 … "PRAGMA quick_check;"` |
-| 死活監視が 401 を返す | `HEALTHCHECK_COOKIE` の期限切れ（12 時間）か Cookie 名の誤り（`pickle_dashboard`） |
+| 死活監視が 401 を返す | `HEALTHCHECK_COOKIE` の期限切れ（12 時間）か Cookie 名の誤り（`moriq_dashboard`） |
 | 自動デプロイが動かない・ロールバックした | `/var/log/discordbot/auto-update.log`、`sudo -l -U discordbot`（sudoers）、`/etc/cron.d/discordbot-autoupdate`、`git -C /opt/discordbot status` |
 
 ---

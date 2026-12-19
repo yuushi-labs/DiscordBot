@@ -12,18 +12,18 @@
 </section>
 
 {% if saved == 'log_channel' %}
-<p class="alert alert-ok">ログの保存先を変更しました。設定はすぐ反映されます（Bot の再起動は不要です）。</p>
+<p class="alert alert-ok" role="status">ログの保存先を変更しました。設定はすぐ反映されます（Bot の再起動は不要です）。</p>
 {% elif saved == 'panel' %}
-<p class="alert alert-ok">
+<p class="alert alert-ok" role="status">
   チケットパネルの設定を保存しました。サポートロールとログ先はすぐ反映されます。Discord 上のパネルの見た目は、
   Bot の <code>/ticket edit</code>（保存するだけ）か <code>/ticket panel</code> の再設置で新しくなります。
 </p>
 {% elif saved == 'unchanged' %}
-<p class="alert alert-warn">変更はありませんでした（保存していません）。</p>
+<p class="alert alert-warn" role="status">変更はありませんでした（保存していません）。</p>
 {% endif %}
-{% if error %}<p class="alert alert-error">{{ error }}</p>{% endif %}
+{% if error %}<p class="alert alert-error" role="alert">{{ error }}</p>{% endif %}
 {% if not bot_online %}
-<p class="alert alert-warn">
+<p class="alert alert-warn" role="status">
   Bot がこのサーバーに参加していない（または状態を取得できない）ため、チャンネル・ロールの検証ができません。
   保存するには Bot を起動してください。
 </p>
@@ -51,12 +51,12 @@
     {% endif %}
   </p>
   {% if log_channel_id and not log_channel_selectable %}
-  <p class="alert alert-warn small">
+  <p class="alert alert-warn small" role="status">
     現在の保存先は、非公開と確認できるチャンネルの一覧にありません（公開に変わった・削除された・閲覧権限を確認できない、のいずれか）。
     会話ログの漏えいを防ぐため、下から非公開チャンネルを選び直してください。
   </p>
   {% endif %}
-  <form method="post" action="/guilds/{{ guild.id }}/tickets/log-channel" class="form-grid" data-confirm="ログの保存先を変更しますか？">
+  <form method="post" action="/guilds/{{ guild.id }}/tickets/log-channel" class="form-grid" data-confirm="ログの保存先を変更しますか？" data-dirty-form>
     <input type="hidden" name="csrf" value="{{ csrf }}" />
     <label class="field">
       <span>ログの保存先チャンネル</span>
@@ -69,17 +69,18 @@
       </select>
       <span class="hint">候補は「@everyone が閲覧できない」と確認できたチャンネルだけです。</span>
       {% else %}
-      <input type="text" inputmode="numeric" name="log_channel_id" value="{{ log_channel_id or '' }}" placeholder="例: 123456789012345678" />
+      <input type="text" inputmode="numeric" pattern="[0-9]*" name="log_channel_id" value="{{ log_channel_id or '' }}" placeholder="例: 123456789012345678…" />
       <span class="hint">非公開チャンネルの ID を入力します。公開チャンネル・確認できないチャンネルは保存できません。</span>
       {% endif %}
     </label>
     <div class="actions">
       <button class="button button-primary" type="submit">保存先を保存する</button>
+      <span class="dirty-indicator" data-dirty-indicator hidden>● 未保存の変更があります</span>
     </div>
   </form>
 </section>
 
-<section class="card">
+<section class="card" id="panel-list">
   <div class="card-head">
     <h2>設置済みのチケットパネル（{{ panel_count }} 件）</h2>
   </div>
@@ -105,6 +106,11 @@
     ・ メッセージ ID {{ panel.message_id }}
     {% if panel.channel_missing %}・ <span class="badge badge-warn">チャンネルが見つかりません</span>{% endif %}
   </p>
+  <div class="panel-actions">
+    <button type="button" class="button button-small" data-copy-link="{{ request.base_url }}guilds/{{ guild.id }}/tickets#panel-{{ panel.message_id }}">リンクをコピー</button>
+    <a class="button button-small" href="#panel-list">一覧へ戻る</a>
+    <span class="copy-status" data-copy-status role="status"></span>
+  </div>
   <p class="small">{{ panel.display_description }}</p>
 
   <h3>サポートロール（{{ panel.support_role_ids|length }} 個・最大 {{ support_role_limit }} 個）</h3>
@@ -122,7 +128,7 @@
   {% endif %}
 
   {% if panel.problems %}
-  <div class="alert alert-warn small">
+  <div class="alert alert-warn small" role="status">
     <b>このままだと保存できない設定です</b>
     <ul>
       {% for problem in panel.problems %}<li>{{ problem }}</li>{% endfor %}
@@ -130,7 +136,7 @@
   </div>
   {% endif %}
   {% if panel.warnings %}
-  <div class="alert alert-info small">
+  <div class="alert alert-info small" role="status">
     <b>確認しておきたい点</b>
     <ul>
       {% for warning in panel.warnings %}<li>{{ warning }}</li>{% endfor %}
@@ -151,27 +157,28 @@
         <textarea name="description" rows="3" maxlength="1000">{{ panel.description }}</textarea>
       </label>
       <input type="hidden" name="roles_present" value="1" />
+      {% if roles %}
+      {% set support_options = [] %}
+      {% for role in roles if not role.get('is_default') %}
+      {% set _ = support_options.append({'id': role.id, 'label': role.name ~ '（ID ' ~ role.id ~ '）'}) %}
+      {% endfor %}
+      {% for role in panel.extra_roles %}
+      {% if role.name %}
+      {% set _ = support_options.append({'id': role.id, 'label': role.name ~ '（ID ' ~ role.id ~ '・保存済み）'}) %}
+      {% else %}
+      {% set _ = support_options.append({'id': role.id, 'label': 'ID ' ~ role.id ~ '（一覧にないロール）'}) %}
+      {% endif %}
+      {% endfor %}
+      {% with name='support_role_ids', field_id='support_role_ids-' ~ panel.message_id, label='サポートロール（最大 ' ~ support_role_limit ~ ' 個・空でもよい）', hint='@everyone・外部連携のロール・全権限（administrator）のロールは保存できません。強い権限を持つロールは警告だけ出します（チケットの閲覧を許可する参照ロールのため）。', options=support_options, selected_ids=panel.support_role_ids %}
+      {% include "_multi_select.html" with context %}
+      {% endwith %}
+      {% else %}
       <label class="field">
         <span>サポートロール（最大 {{ support_role_limit }} 個・空でもよい）</span>
-        {% if roles %}
-        <input type="hidden" name="support_role_ids" value="" />
-        <select name="support_role_ids" multiple size="6">
-          {% for role in roles if not role.get('is_default') %}
-          <option value="{{ role.id }}" {{ 'selected' if role.id|string in panel.support_role_ids|map('string')|list }}>{{ role.name }}（ID {{ role.id }}）</option>
-          {% endfor %}
-          {% for role in panel.extra_roles %}
-          <option value="{{ role.id }}" selected>{% if role.name %}{{ role.name }}（ID {{ role.id }}・保存済み）{% else %}ID {{ role.id }}（一覧にないロール）{% endif %}</option>
-          {% endfor %}
-        </select>
-        <span class="hint">
-          Ctrl / ⌘ を押しながら複数選べます。<code>@everyone</code>・外部連携のロール・全権限（administrator）のロールは保存できません。
-          強い権限を持つロールは警告だけ出します（チケットの閲覧を許可する参照ロールのため）。
-        </span>
-        {% else %}
-        <input type="text" name="support_role_ids" value="{{ panel.support_role_ids | join(', ') }}" placeholder="123456789012345678, 234567890123456789" />
+        <input type="text" name="support_role_ids" value="{{ panel.support_role_ids | join(', ') }}" placeholder="例: 123456789012345678…" />
         <span class="hint">ロール一覧を取得できないため、ID をカンマ区切りで入力します。</span>
-        {% endif %}
       </label>
+      {% endif %}
       {% if not can_manage %}
       <p class="muted small">チケットパネルの編集には管理者（Administrator）または「チャンネルを管理」権限が必要です。</p>
       {% endif %}

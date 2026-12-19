@@ -31,13 +31,18 @@ DISCORD_AUTHORIZE = "https://discord.com/oauth2/authorize"
 ADMINISTRATOR = 0x8
 MANAGE_GUILD = 0x20
 STATE_TTL_SECONDS = 60 * 10
-COOKIE_NAME = "pickle_dashboard"
-STATE_COOKIE_NAME = "pickle_oauth_state"
+COOKIE_NAME = "moriq_dashboard"
+STATE_COOKIE_NAME = "moriq_oauth_state"
+# 旧ブランド名の Cookie。読み取りだけ受け付け、次のログインで新しい名前に移行する。
+LEGACY_COOKIE_NAME = "pickle_dashboard"
+LEGACY_STATE_COOKIE_NAME = "pickle_oauth_state"
 # Cookie 値の形式。`s2.<session_id>.<署名>` で、全体で約 90 バイト。
 SESSION_COOKIE_PREFIX = "s2"
 
 __all__ = [
     "COOKIE_NAME",
+    "LEGACY_COOKIE_NAME",
+    "LEGACY_STATE_COOKIE_NAME",
     "SESSION_TTL_SECONDS",
     "STATE_COOKIE_NAME",
     "STATE_TTL_SECONDS",

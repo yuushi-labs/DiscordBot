@@ -233,8 +233,8 @@ def test_overview_and_analytics_use_effective_ready(seeded):  # noqa: F811
         overview = client.get("/")
         analytics = client.get(f"/api/guilds/{GOOD_GUILD}/analytics")
     assert overview.status_code == 200
-    # 生の ready は true でも、古いので「Bot 稼働中」にしない。
-    assert "Bot 未接続" in overview.text
+    # 生の ready は true でも、古いので「稼働中」にしない。
+    assert "停止中" in overview.text
     assert "状態が古い" in overview.text
     assert analytics.status_code == 200
     status = analytics.json()["status"]

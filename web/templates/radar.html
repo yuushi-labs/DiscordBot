@@ -4,37 +4,39 @@
 {% include "_feature_tabs.html" %}
 <section class="hero">
   <div>
-    <h1>🛡️ サーバー防衛レーダー</h1>
+    <h1><span aria-hidden="true">📡</span> サーバー防衛レーダー</h1>
     <p class="lead">
       新規参加者のリスクシグナルを<b>根拠付き</b>で集め、0〜100 のスコアにして、確信度バンド（低 / 中 / 高）ごとの動作を決めます。
       Discord の <code>/radar</code> パネルと同じ設定を、この画面から細かく調整できます。
     </p>
   </div>
-  <div class="status-strip">
-    {{ '🟢 有効' if settings.enabled else '⚪ 無効（記録のみ）' }} /
-    {{ 'シャドウ運用' if settings.shadow_mode else '通常運用' }}
+  <div class="hero-actions">
+    <button type="button" class="button button-small" data-scroll-save="#radar-form">保存する（ページ下部へ）</button>
+    <div class="status-strip">
+      <span class="badge {{ 'badge-ok' if settings.enabled else 'badge-muted' }}">{{ '有効' if settings.enabled else '無効（記録のみ）' }}</span>
+      <span>{{ 'シャドウ運用' if settings.shadow_mode else '通常運用' }}</span>
+    </div>
   </div>
 </section>
 
-{% if saved == '1' %}<p class="alert alert-ok">防衛レーダーの設定を保存しました（次の参加から反映されます。Bot の再起動は不要です）。</p>{% endif %}
-{% if simulated == '1' %}<p class="alert alert-info">シミュレーションを実行しました。下の「シミュレーションプレビュー」に、保存済みの設定を直近の参加記録へ当てた結果を表示しています。</p>{% endif %}
-{% if error %}<p class="alert alert-error">{{ error }}</p>{% endif %}
-{% if not can_manage %}<p class="alert alert-warn">この設定の変更には「サーバー管理」（<code>MANAGE_GUILD</code>）または管理者が必要です（Discord の <code>/radar</code> と同じ権限です）。</p>{% endif %}
+{% if saved == '1' %}<p class="alert alert-ok" role="status">防衛レーダーの設定を保存しました（次の参加から反映されます。Bot の再起動は不要です）。</p>{% endif %}
+{% if simulated == '1' %}<p class="alert alert-info" role="status">シミュレーションを実行しました。下の「シミュレーションプレビュー」に、保存済みの設定を直近の参加記録へ当てた結果を表示しています。</p>{% endif %}
+{% if error %}<p class="alert alert-error" role="alert">{{ error }}</p>{% endif %}
+{% if not can_manage %}<p class="alert alert-warn" role="status">この設定の変更には「サーバー管理」（<code>MANAGE_GUILD</code>）または管理者が必要です（Discord の <code>/radar</code> と同じ権限です）。</p>{% endif %}
 
 <section class="card">
   <div class="card-head"><h2>安全側の原則（第 1 弾）</h2></div>
-  <p class="muted">
-    導入直後は<b>シャドウ運用</b>（<code>shadow_mode</code>）です。記録・要確認キューの表示・フィードバック（「問題なし」/「正しかった」）だけを行い、
-    自動処置はしません。第 1 弾では<b>自動キック / 自動 BAN は提供しません</b>（必要なら Mod が Discord から手動で行います）。
-    優先順位は <b><code>antiraid</code> ロックダウン ＞ <code>verify</code> ＞ 防衛レーダー ＞ 警告エスカレーション</b>で、
-    上の機能が動いている間は、レーダーは証拠を追記するだけです。同じユーザー・同じ時間窓（30 分）は 1 件のインシデントに集約し、
-    すでに隔離 / タイムアウト中の対象には時間を積み増しません。
-  </p>
+  <ul class="plain-list">
+    <li>導入直後は<b>シャドウ運用</b>（<code>shadow_mode</code>）です。記録・要確認キューの表示・フィードバック（「問題なし」/「正しかった」）だけを行い、自動処置はしません。</li>
+    <li>第 1 弾では<b>自動キック / 自動 BAN は提供しません</b>（必要なら Mod が Discord から手動で行います）。</li>
+    <li>優先順位は <b><code>antiraid</code> ロックダウン ＞ <code>verify</code> ＞ 防衛レーダー ＞ 警告エスカレーション</b>です。上の機能が動いている間は、レーダーは証拠を追記するだけです。</li>
+    <li>同じユーザー・同じ時間窓（30 分）は 1 件のインシデントに集約し、すでに隔離 / タイムアウト中の対象には時間を積み増しません。</li>
+  </ul>
 </section>
 
 <section class="card">
   <div class="card-head"><h2>基本設定</h2></div>
-  <form method="post" action="/guilds/{{ guild.id }}/radar" class="stack" data-confirm="この内容で防衛レーダーの設定を保存しますか？" data-dirty-form>
+  <form method="post" action="/guilds/{{ guild.id }}/radar" class="stack" data-confirm="この内容で防衛レーダーの設定を保存しますか？" data-dirty-form id="radar-form">
     <input type="hidden" name="csrf" value="{{ csrf }}" />
     <input type="hidden" name="revision" value="{{ settings.revision }}" />
     <div class="form-grid">
@@ -82,22 +84,24 @@
     {% endwith %}
 
     <h3>シグナル別の重み・ON/OFF</h3>
-    <table class="table">
+    <div class="table-wrap">
+    <table class="table table-cards">
       <thead>
         <tr><th>シグナル</th><th>カテゴリ</th><th>重み</th><th>使う</th><th>説明</th></tr>
       </thead>
       <tbody>
         {% for signal in signals %}
         <tr>
-          <td>{{ signal.label }}</td>
-          <td>{{ signal.category }}</td>
-          <td><input type="number" name="signal_{{ signal.key }}_weight" min="0" max="{{ max_signal_weight }}" value="{{ signal.weight }}" {% if not can_manage %}disabled{% endif %} /></td>
-          <td><input type="checkbox" name="signal_{{ signal.key }}_enabled" value="1" {{ 'checked' if signal.enabled }} {% if not can_manage %}disabled{% endif %} /></td>
-          <td class="muted small">{{ signal.description }}</td>
+          <td data-label="シグナル">{{ signal.label }}</td>
+          <td data-label="カテゴリ">{{ signal.category }}</td>
+          <td data-label="重み"><input type="number" name="signal_{{ signal.key }}_weight" min="0" max="{{ max_signal_weight }}" value="{{ signal.weight }}" {% if not can_manage %}disabled{% endif %} /></td>
+          <td data-label="使う"><input type="checkbox" name="signal_{{ signal.key }}_enabled" value="1" {{ 'checked' if signal.enabled }} {% if not can_manage %}disabled{% endif %} /></td>
+          <td data-label="説明" class="muted small">{{ signal.description }}</td>
         </tr>
         {% endfor %}
       </tbody>
     </table>
+    </div>
     <div class="form-grid">
       {% for category, label in cap_labels.items() %}
       <label class="field">
@@ -113,7 +117,7 @@
 
     <h3>確信度バンド（低 / 中 / 高）</h3>
     {% for band in bands %}
-    <div class="card">
+    <div class="card-inset">
       <div class="card-head">
         <h4>{{ band.label }}バンド</h4>
         <span class="badge">{{ band.action_label }}</span>
@@ -165,7 +169,7 @@
     </div>
     {% endfor %}
     <div class="actions">
-      <button type="submit" {% if not can_manage %}disabled{% endif %}>設定を保存する</button>
+      <button type="submit" class="button button-primary" {% if not can_manage %}disabled{% endif %}>設定を保存する</button>
     </div>
   </form>
 </section>
@@ -181,7 +185,8 @@
     <button type="submit" class="secondary">直近の参加記録でプレビューする</button>
   </form>
   {% if simulation %}
-  <table class="table">
+  <div class="table-wrap">
+    <table class="table table-wide">
     <thead><tr><th>バンド</th><th>人数</th></tr></thead>
     <tbody>
       {% for band, label, count in simulation.band_counts %}
@@ -189,11 +194,13 @@
       {% endfor %}
     </tbody>
   </table>
+    </div>
   <p class="muted small">
     対象: {{ simulation.total }} 件の参加記録{% if simulation.capped %}（直近 200 件まで。それより前は数えていません）{% endif %}。
   </p>
   {% if simulation.samples %}
-  <table class="table">
+  <div class="table-wrap">
+    <table class="table table-wide">
     <thead><tr><th>ユーザー</th><th>参加</th><th>スコア</th><th>バンド</th><th>根拠</th></tr></thead>
     <tbody>
       {% for sample in simulation.samples[:20] %}
@@ -207,6 +214,7 @@
       {% endfor %}
     </tbody>
   </table>
+    </div>
   <p class="muted small">最新 20 件だけを表示しています。</p>
   {% endif %}
   {% else %}
@@ -220,7 +228,8 @@
     <span class="badge">{{ queue|length }} 件</span>
   </div>
   {% if queue %}
-  <table class="table">
+  <div class="table-wrap">
+    <table class="table table-wide">
     <thead><tr><th>#</th><th>日時</th><th>対象</th><th>スコア</th><th>バンド</th><th>動作</th><th>状態</th><th>根拠</th></tr></thead>
     <tbody>
       {% for item in queue %}
@@ -237,6 +246,7 @@
       {% endfor %}
     </tbody>
   </table>
+    </div>
   <p class="muted small">
     キューの操作（承認して処置 / 問題なし / 詳細根拠）は、Discord のログチャンネルに投稿されたメッセージのボタンから行います
     （Discord のメンバーへの処置は Bot 側で実行者と階層を確かめてから実行します）。シャドウ運用中の「承認」はフィードバックだけを記録し、処置は行いません。
@@ -249,7 +259,8 @@
 <section class="card">
   <div class="card-head"><h2>監査ログ（設定変更・キューの判断）</h2></div>
   {% if audit %}
-  <table class="table">
+  <div class="table-wrap">
+    <table class="table table-wide">
     <thead><tr><th>日時</th><th>操作</th><th>実行者</th><th>概要</th><th>変更点</th></tr></thead>
     <tbody>
       {% for entry in audit %}
@@ -263,6 +274,7 @@
       {% endfor %}
     </tbody>
   </table>
+    </div>
   {% else %}
   <p class="muted">まだ記録がありません。</p>
   {% endif %}

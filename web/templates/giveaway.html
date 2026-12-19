@@ -4,7 +4,7 @@
 {% include "_feature_tabs.html" %}
 <section class="hero">
   <div>
-    <h1>🎁 抽選（Giveaway）</h1>
+    <h1><span aria-hidden="true">🎁</span> 抽選（Giveaway）</h1>
     <p class="lead">
       参加ボタン付きの抽選を投稿し、締切時刻に自動で抽選・結果発表します。
       ここから開始・締切・再抽選・開催中の編集ができます（Discord の <code>/giveaway</code> と同じ処理を Bot 側で実行します）。
@@ -13,15 +13,15 @@
   </div>
   <div class="status-strip">
     <span class="dot {{ 'dot-on' if bot_running else 'dot-off' }}"></span>
-    {{ 'Bot 稼働中' if bot_running else 'Bot 未起動' }}
+    {{ '稼働中' if bot_running else '停止中' }}
   </div>
 </section>
 
-{% if saved == '1' %}<p class="alert alert-ok">抽選の操作を実行しました（Discord 側にも反映されています）。</p>{% endif %}
-{% if warning %}<p class="alert alert-warn">一部だけ完了しました: {{ warning }}</p>{% endif %}
-{% if error %}<p class="alert alert-error">{{ error }}</p>{% endif %}
-{% if not can_manage %}<p class="alert alert-warn">抽選の開始・締切・変更・再抽選は「サーバー管理」権限（または管理者）だけが行えます（Discord のコマンドと同じ権限です）。</p>{% endif %}
-{% if not bot_running %}<p class="alert alert-warn">Bot が起動していないため、抽選の投稿・締切・再抽選は実行できません（設定の一覧は表示できます）。</p>{% endif %}
+{% if saved == '1' %}<p class="alert alert-ok" role="status">抽選の操作を実行しました（Discord 側にも反映されています）。</p>{% endif %}
+{% if warning %}<p class="alert alert-warn" role="status">一部だけ完了しました: {{ warning }}</p>{% endif %}
+{% if error %}<p class="alert alert-error" role="alert">{{ error }}</p>{% endif %}
+{% if not can_manage %}<p class="alert alert-warn" role="status">抽選の開始・締切・変更・再抽選は「サーバー管理」権限（または管理者）だけが行えます（Discord のコマンドと同じ権限です）。</p>{% endif %}
+{% if not bot_running %}<p class="alert alert-warn" role="status">Bot が起動していないため、抽選の投稿・締切・再抽選は実行できません（設定の一覧は表示できます）。</p>{% endif %}
 
 <section class="card">
   <div class="card-head"><h2>新しく抽選を開始する</h2></div>
@@ -50,7 +50,7 @@
           {% endfor %}
         </select>
         {% else %}
-        <input type="text" inputmode="numeric" name="channel_id" placeholder="チャンネル ID" required />
+        <input type="text" inputmode="numeric" pattern="[0-9]*" name="channel_id" placeholder="例: 123456789012345678…" required />
         <span class="hint">Bot が起動していないため、一覧から選べません。</span>
         {% endif %}
       </label>
@@ -64,7 +64,7 @@
           {% endfor %}
         </select>
         {% else %}
-        <input type="text" inputmode="numeric" name="required_role_id" placeholder="ロール ID（空なら条件なし）" />
+        <input type="text" inputmode="numeric" pattern="[0-9]*" name="required_role_id" placeholder="例: 123456789012345678…（空なら条件なし）" />
         {% endif %}
       </label>
     </div>

@@ -307,7 +307,8 @@ async def update_settings(
         }
         for key, value in fields.items():
             if key in {"join_message", "leave_message"}:
-                values[key] = validate_message(value, field_name="メッセージ")  # type: ignore[arg-type]
+                label = "入室メッセージ" if key == "join_message" else "退室メッセージ"
+                values[key] = validate_message(value, field_name=label)  # type: ignore[arg-type]
             elif key == "auto_role_ids":
                 role_ids = normalize_auto_roles(value)  # type: ignore[arg-type]
                 values[key] = role_ids

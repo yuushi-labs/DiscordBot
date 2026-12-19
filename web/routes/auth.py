@@ -11,6 +11,8 @@ from fastapi.responses import HTMLResponse, RedirectResponse, Response
 from services import bot_bridge, dashboard, sessions
 from web.auth import (
     COOKIE_NAME,
+    LEGACY_COOKIE_NAME,
+    LEGACY_STATE_COOKIE_NAME,
     STATE_COOKIE_NAME,
     Session,
     load_session_id,
@@ -85,12 +87,20 @@ def create_router(deps: WebDeps) -> APIRouter:
         if not code:
             logger.warning("OAuth2 コールバックに code がありません（%s）", context)
             return redirect_login_error(request, "missing_code")
-        cookie_state = request.cookies.get(STATE_COOKIE_NAME)
-        if not cookie_state:
+        state_candidates = [
+            value
+            for value in (
+                request.cookies.get(STATE_COOKIE_NAME),
+                request.cookies.get(LEGACY_STATE_COOKIE_NAME),
+            )
+            if value
+        ]
+        if not state_candidates:
             # Cookie が届いていない（ブラウザが保存していない / SameSite で送られていない）。
             logger.warning("OAuth2 の state Cookie が届きませんでした（%s）", context)
             return redirect_login_error(request, "state_missing")
-        if not state_is_valid(cookie_state, state):
+        cookie_state = next((value for value in state_candidates if state_is_valid(value, state)), None)
+        if cookie_state is None:
             logger.warning("OAuth2 の state が一致しません（%s）", context)
             return redirect_login_error(request, "state_mismatch")
         try:
@@ -120,6 +130,7 @@ def create_router(deps: WebDeps) -> APIRouter:
         cookie_value = sign_session_id(session_id, app.state.session_secret)
         response = _redirect("/")
         response.delete_cookie(STATE_COOKIE_NAME, path="/", secure=cookie_secure(request))
+        response.delete_cookie(LEGACY_STATE_COOKIE_NAME, path="/", secure=cookie_secure(request))
         response.set_cookie(COOKIE_NAME, cookie_value, **session_cookie_kwargs(request))
         logger.info(
             "ログインしました: user=%s guilds=%d cookie_bytes=%d secure=%s（%s）",
@@ -158,7 +169,11 @@ def create_router(deps: WebDeps) -> APIRouter:
         ip = client_ip(request)
         if rate_limited("dev-login", ip, limit=5, window=60):
             logger.warning("開発用ログインの試行が多すぎます ip=%s", ip)
-            raise HTTPException(status_code=429, detail="試行回数が多すぎます。1 分ほど待ってください。")
+            raise HTTPException(
+                status_code=429,
+                detail="試行回数が多すぎます。1 分ほど待ってください。",
+                headers={"Retry-After": "60"},
+            )
         form = await request.form()
         token = str(form.get("token", ""))
         if not hmac.compare_digest(token.encode("utf-8"), web_settings.dev_token.encode("utf-8")):
@@ -229,11 +244,20 @@ def create_router(deps: WebDeps) -> APIRouter:
                 actor_id=session.user_id,
                 dev=session.dev,
             )
-        session_id = load_session_id(request.cookies.get(COOKIE_NAME), app.state.session_secret)
-        if session_id and request.app.state.db is not None:
-            await sessions.delete(request.app.state.db, session_id)
+        session_ids = {
+            session_id
+            for cookie in (
+                request.cookies.get(COOKIE_NAME),
+                request.cookies.get(LEGACY_COOKIE_NAME),
+            )
+            if (session_id := load_session_id(cookie, app.state.session_secret))
+        }
+        if request.app.state.db is not None:
+            for session_id in session_ids:
+                await sessions.delete(request.app.state.db, session_id)
         response = _redirect("/login")
         response.delete_cookie(COOKIE_NAME, path="/", secure=cookie_secure(request))
+        response.delete_cookie(LEGACY_COOKIE_NAME, path="/", secure=cookie_secure(request))
         return response
 
     return router

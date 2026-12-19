@@ -25,6 +25,8 @@ from services import (
 from services.database import Database
 from web.auth import (
     COOKIE_NAME,
+    LEGACY_COOKIE_NAME,
+    LEGACY_STATE_COOKIE_NAME,
     SESSION_TTL_SECONDS,
     STATE_COOKIE_NAME,
     STATE_TTL_SECONDS,
@@ -81,31 +83,37 @@ class WebDeps:
         database = request.app.state.db
         if database is None:
             return None
-        session_id = load_session_id(request.cookies.get(COOKIE_NAME), self.app.state.session_secret)
-        if not session_id:
-            return None
-        stored = await sessions.get(database, session_id, token_key=self.app.state.session_secret)
-        if stored is None:
-            return None
-        if not stored.dev and not stored.access_token:
-            # 開発ログイン（dev）以外は Discord の権限確認ができないため、再ログインを求める。
-            logger.warning("アクセストークンが無いセッションを無効化しました user=%s", stored.user_id)
-            try:
-                await sessions.delete(database, session_id)
-            except Exception:  # noqa: BLE001 - 削除できなくても認可はしない
-                logger.exception("無効なセッションを削除できませんでした")
-            return None
-        return Session(
-            user_id=stored.user_id,
-            name=stored.name,
-            avatar=stored.avatar,
-            guilds=stored.guilds,
-            dev=stored.dev,
-            access_token=stored.access_token,
-            issued_at=stored.created_at,
-            csrf=stored.csrf,
-            session_id=stored.session_id,
-        )
+        # 旧 Cookie からの移行中は、新しい Cookie が壊れていても旧 Cookie の有効な
+        # セッションを試す（新しい名前の期限切れ Cookie が残っているだけでログアウトしない）。
+        seen: set[str] = set()
+        for cookie in (request.cookies.get(COOKIE_NAME), request.cookies.get(LEGACY_COOKIE_NAME)):
+            session_id = load_session_id(cookie, self.app.state.session_secret)
+            if not session_id or session_id in seen:
+                continue
+            seen.add(session_id)
+            stored = await sessions.get(database, session_id, token_key=self.app.state.session_secret)
+            if stored is None:
+                continue
+            if not stored.dev and not stored.access_token:
+                # 開発ログイン（dev）以外は Discord の権限確認ができないため、再ログインを求める。
+                logger.warning("アクセストークンが無いセッションを無効化しました user=%s", stored.user_id)
+                try:
+                    await sessions.delete(database, session_id)
+                except Exception:  # noqa: BLE001 - 削除できなくても認可はしない
+                    logger.exception("無効なセッションを削除できませんでした")
+                continue
+            return Session(
+                user_id=stored.user_id,
+                name=stored.name,
+                avatar=stored.avatar,
+                guilds=stored.guilds,
+                dev=stored.dev,
+                access_token=stored.access_token,
+                issued_at=stored.created_at,
+                csrf=stored.csrf,
+                session_id=stored.session_id,
+            )
+        return None
 
     async def store_session(self, request: Request, session: Session, *, ttl_seconds: int = SESSION_TTL_SECONDS) -> str:
         """セッションを DB に保存し、Cookie に入れる短い `session_id` を返す。
@@ -176,7 +184,7 @@ class WebDeps:
         return (
             f"host={request.headers.get('host', '-')} scheme={request.url.scheme}"
             f" x-forwarded-proto={request.headers.get('x-forwarded-proto', '-')}"
-            f" state_cookie={'yes' if request.cookies.get(STATE_COOKIE_NAME) else 'no'}"
+            f" state_cookie={'yes' if (request.cookies.get(STATE_COOKIE_NAME) or request.cookies.get(LEGACY_STATE_COOKIE_NAME)) else 'no'}"
         )
 
     async def page_session(self, request: Request) -> Session:
@@ -269,7 +277,11 @@ class WebDeps:
         token = request.headers.get("x-csrf-token") or (payload or {}).get("csrf")
         if not token or not hmac.compare_digest(str(token).encode("utf-8"), str(session.csrf).encode("utf-8")):
             raise HTTPException(
-                status_code=403, detail="CSRF トークンが正しくありません。画面を再読み込みしてください。"
+                status_code=403,
+                detail=(
+                    "画面を開いたまま時間が経ちました。お手数ですが、画面を再読み込みして、もう一度入力してください。"
+                    "（安全のための確認に失敗しました）"
+                ),
             )
 
     def db(self, request: Request) -> Database:
@@ -334,4 +346,5 @@ class WebDeps:
         """ログイン失敗の戻り先。`state` Cookie は成否にかかわらず消す（再利用させない）。"""
         response = _redirect(f"/login?error={code}")
         response.delete_cookie(STATE_COOKIE_NAME, path="/", secure=self.cookie_secure(request))
+        response.delete_cookie(LEGACY_STATE_COOKIE_NAME, path="/", secure=self.cookie_secure(request))
         return response

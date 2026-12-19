@@ -4,7 +4,7 @@
 {% include "_feature_tabs.html" %}
 <section class="hero">
   <div>
-    <h1>⚠️ 警告ルール（累積オート処置）</h1>
+    <h1><span aria-hidden="true">⚠️</span> 警告ルール（累積オート処置）</h1>
     <p class="lead">
       警告がたまったときに、自動でタイムアウト・キック・BAN を行うルールです。しきい値ごとに 1 つの段階を作り、
       <b>ON</b> にしたものだけが動きます。警告 1 件につき、条件を満たす未発動のルールのうち
@@ -14,26 +14,35 @@
   <div class="status-strip">登録 {{ rules|length }} / {{ max_rules }} 件</div>
 </section>
 
-{% if saved == '1' %}<p class="alert alert-ok">警告ルールの設定を保存しました。次の警告から反映されます（Bot の再起動は不要です）。</p>{% endif %}
-{% if error %}<p class="alert alert-error">{{ error }}</p>{% endif %}
-{% if not can_manage %}<p class="alert alert-warn">警告ルールの追加・変更・ON/OFF・削除には、<b>「サーバー管理」（<code>MANAGE_GUILD</code>・管理者）</b>に加えて、<b>その処置と同じ Discord 権限</b>が必要です（タイムアウトは「メンバーをタイムアウト」（<code>MODERATE_MEMBERS</code>）・キックは「メンバーをキック」（<code>KICK_MEMBERS</code>）・BAN は「メンバーをBAN」（<code>BAN_MEMBERS</code>）。Discord の <code>/warnrule</code> と同じで、自動処置は Bot の権限で実行されます）。</p>{% endif %}
-{% if settings.dry_run %}<p class="alert alert-warn">このサーバーはお試し監視モード（ドライラン）です。条件を満たしても実際の処置は行いません（発動の予約も作りません。ドライランを OFF にしたあとの警告から発動します）。ドライランの予定は <code>/warn</code> の応答と、詳細監査ログが ON の場合は監査ログ（<code>warn_escalation</code>）に残り、下の「最近の発動」には表示されません。</p>{% endif %}
+{% if saved == '1' %}<p class="alert alert-ok" role="status">警告ルールの設定を保存しました。次の警告から反映されます（Bot の再起動は不要です）。</p>{% endif %}
+{% if error %}<p class="alert alert-error" role="alert">{{ error }}</p>{% endif %}
+{% if not can_manage %}<div class="alert alert-warn" role="status">
+  <p>警告ルールの追加・変更・ON/OFF・削除には、<b>「サーバー管理」</b>に加えて<b>その処置と同じ Discord 権限</b>が必要です。</p>
+  <details>
+    <summary>必要な権限の内訳</summary>
+    <ul class="plain-list">
+      <li>タイムアウト: 「メンバーをタイムアウト」（<code>MODERATE_MEMBERS</code>）</li>
+      <li>キック: 「メンバーをキック」（<code>KICK_MEMBERS</code>）</li>
+      <li>BAN: 「メンバーをBAN」（<code>BAN_MEMBERS</code>）</li>
+    </ul>
+    <p class="muted small">Discord の <code>/warnrule</code> と同じで、自動処置は Bot の権限で実行されます。</p>
+  </details>
+</div>{% endif %}
+{% if settings.dry_run %}<p class="alert alert-warn" role="status">このサーバーはお試し監視モード（ドライラン）です。条件を満たしても実際の処置は行いません（発動の予約も作りません。ドライランを OFF にしたあとの警告から発動します）。ドライランの予定は <code>/warn</code> の応答と、詳細監査ログが ON の場合は監査ログ（<code>warn_escalation</code>）に残り、下の「最近の発動」には表示されません。</p>{% endif %}
 
 <section class="card">
   <div class="card-head"><h2>安全のための除外（自動処置を行わない相手）</h2></div>
-  <p class="muted">
-    サーバー所有者・Bot 自身・Bot アカウント・Bot 以上/同位のロールを持つ人・管理者/Mod ロール・
-    除外ロール・「管理者」「サーバー管理」権限を持つ人には、自動処置を行いません。該当した場合は
-    「見送り」として理由を残します。判定できない場合も処置しません（fail-closed）。
-    また、ルールの作成・変更・ON/OFF・削除には、「サーバー管理」（<code>MANAGE_GUILD</code>・管理者）に加えて、
-    <b>その処置と同じ Discord の権限</b>を求めます（タイムアウトは「メンバーをタイムアウト」（<code>MODERATE_MEMBERS</code>）・
-    キックは「メンバーをキック」（<code>KICK_MEMBERS</code>）・BAN は「メンバーをBAN」（<code>BAN_MEMBERS</code>）。
-    自動処置は Bot の権限で実行されるため、自分では実行できない処置のルールは作れません）。
-  </p>
+  <ul class="plain-list">
+    <li>サーバー所有者・Bot 自身・Bot アカウント・Bot 以上/同位のロールを持つ人には、自動処置を行いません。</li>
+    <li>管理者/Mod ロール・除外ロール・「管理者」「サーバー管理」権限を持つ人も対象外です。該当した場合は「見送り」として理由を残します。</li>
+    <li>判定できない場合も処置しません（fail-closed）。</li>
+    <li>ルールの作成・変更・ON/OFF・削除には「サーバー管理」（<code>MANAGE_GUILD</code>・管理者）に加えて、<b>その処置と同じ Discord の権限</b>が必要です（タイムアウトは <code>MODERATE_MEMBERS</code>・キックは <code>KICK_MEMBERS</code>・BAN は <code>BAN_MEMBERS</code>）。</li>
+    <li>自動処置は Bot の権限で実行されるため、自分では実行できない処置のルールは作れません。</li>
+  </ul>
 </section>
 
 {% if not rules %}
-<p class="alert alert-info">まだルールがありません。下の「ルールを追加」から、しきい値と処置を登録してください（作成しただけでは OFF です）。</p>
+<p class="alert alert-info" role="status">まだルールがありません。下の「ルールを追加」から、しきい値と処置を登録してください（作成しただけでは OFF です）。</p>
 {% endif %}
 
 {% for rule in rules %}
@@ -43,7 +52,7 @@
     <span class="badge">{{ rule.action_label }}</span>
   </div>
   <p class="muted">発動 {{ rule.fire_count }} 回{% if rule.last_fired_at %} / 最終 {{ rule.last_fired_at }}{% endif %}</p>
-  {% if not rule.allowed %}<p class="alert alert-warn">このルールの現在の処置（{{ rule.action_label }}）を実行するには <b>「{{ rule.permission_label }}」</b>（<code>{{ rule.permission }}</code>）の権限が必要です。権限のある処置に変更して保存すれば、そのあと ON/OFF・削除もできます（このままでは保存・ON/OFF・削除はできません。自動処置は Bot の権限で実行されます）。</p>{% endif %}
+  {% if not rule.allowed %}<p class="alert alert-warn" role="status">このルールの現在の処置（{{ rule.action_label }}）を実行するには <b>「{{ rule.permission_label }}」</b>（<code>{{ rule.permission }}</code>）の権限が必要です。権限のある処置に変更して保存すれば、そのあと ON/OFF・削除もできます（このままでは保存・ON/OFF・削除はできません。自動処置は Bot の権限で実行されます）。</p>{% endif %}
   <form method="post" action="/guilds/{{ guild.id }}/warn/{{ rule.id }}" class="stack" data-confirm="この内容で警告ルールを保存しますか？" data-dirty-form data-warn-action-form data-warn-verb="保存">
     <input type="hidden" name="csrf" value="{{ csrf }}" />
     <input type="hidden" name="revision" value="{{ rule.revision }}" />
@@ -86,7 +95,7 @@
       </label>
     </div>
     <div class="actions">
-      <button type="submit" data-warn-submit {% if not can_edit_rules or not rule.allowed %}disabled{% endif %}>保存する</button>
+      <button type="submit" class="button button-primary" data-warn-submit {% if not can_edit_rules or not rule.allowed %}disabled{% endif %}>保存する</button>
     </div>
   </form>
   <div class="actions">
@@ -152,7 +161,7 @@
       </label>
     </div>
     <div class="actions">
-      <button type="submit" data-warn-add-button data-warn-submit {% if not add_allowed %}disabled title="この処置に必要な権限がないため、追加できません。"{% endif %}>追加する</button>
+      <button type="submit" class="button button-primary" data-warn-add-button data-warn-submit {% if not add_allowed %}disabled title="この処置に必要な権限がないため、追加できません。"{% endif %}>追加する</button>
     </div>
   </form>
 </section>
@@ -160,38 +169,38 @@
 <section class="card">
   <div class="card-head"><h2>最近の発動（新しい順）</h2></div>
   {% if firings %}
-  <table class="table">
-    <thead>
-      <tr><th>日時</th><th>対象</th><th>しきい値</th><th>処置</th><th>結果</th><th>理由</th></tr>
-    </thead>
-    <tbody>
-      {% for firing in firings %}
-      <tr>
-        <td>{{ firing.created_at }}</td>
-        <td><code>{{ firing.user_id }}</code></td>
-        <td>{{ firing.warn_count }} 回（ルール #{{ firing.rule_id }}: {{ firing.threshold }} 回）</td>
-        <td>{{ firing.action_text }}</td>
-        <td>{{ firing.status_label }}</td>
-        <td>{{ firing.reason or '—' }}</td>
-      </tr>
-      {% endfor %}
-    </tbody>
-  </table>
+  <div class="table-wrap">
+    <table class="table table-wide">
+      <thead>
+        <tr><th>日時</th><th>対象</th><th>しきい値</th><th>処置</th><th>結果</th><th>理由</th></tr>
+      </thead>
+      <tbody>
+        {% for firing in firings %}
+        <tr>
+          <td>{{ firing.created_at }}</td>
+          <td><code>{{ firing.user_id }}</code></td>
+          <td>{{ firing.warn_count }} 回（ルール #{{ firing.rule_id }}: {{ firing.threshold }} 回）</td>
+          <td>{{ firing.action_text }}</td>
+          <td>{{ firing.status_label }}</td>
+          <td>{{ firing.reason or '—' }}</td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
   {% else %}
   <p class="muted">まだ発動していません。</p>
   {% endif %}
-  <p class="muted">
-    同じルールは同じ人に一度だけ発動します。実行に失敗した段階（失敗）は、次の警告でもう一度だけ試し、
-    2 回とも失敗した同じユーザー・ルールは、その後の警告でも再試行しません（Bot の権限を直しても自動では再開しません）。
-    除外による見送りは記録として残り、やり直しません。
-    <strong>結果不明（要確認）</strong>は、処置の途中で応答が途切れた・処理が中断された回です。Discord 側で実際に
-    処置されたか分からないため、タイムアウト・退出・BAN の有無をサーバーで確認してください（同じ段階は自動では
-    やり直しません）。結果不明をこの画面から別の状態に書き換える機能はありません（履歴は結果不明のまま残します）。
-    確認のうえ必要なら手動で処置・解除してください（処罰履歴は <code>/history</code> でも照合できます）。確認が済んでも自動では何も変えず、
-    同じ人をあらためて自動処置の対象にしたいときは<b>別のルールを作って ON に</b>してください（同じルールのしきい値を変えても、
-    同じ人には発動済みとして扱われ再発動しません）。
-    ドライラン中は処置も確保もせず、予定だけを `/warn` の応答と、詳細監査ログが ON の場合の監査ログ
-    （`warn_escalation`）に残します（この表には出ません）。
-  </p>
+  <ul class="plain-list">
+    <li>同じルールは同じ人に一度だけ発動します。</li>
+    <li>実行に失敗した段階（失敗）は、次の警告でもう一度だけ試します。2 回とも失敗した同じユーザー・ルールは、その後の警告でも再試行しません（Bot の権限を直しても自動では再開しません）。</li>
+    <li>除外による見送りは記録として残り、やり直しません。</li>
+    <li><strong>結果不明（要確認）</strong>は、処置の途中で応答が途切れた・処理が中断された回です。Discord 側で実際に処置されたか分からないため、タイムアウト・退出・BAN の有無をサーバーで確認してください（同じ段階は自動ではやり直しません）。</li>
+    <li>結果不明をこの画面から別の状態に書き換える機能はありません（履歴は結果不明のまま残します）。確認のうえ必要なら手動で処置・解除してください（処罰履歴は <code>/history</code> でも照合できます）。</li>
+    <li>同じ人をあらためて自動処置の対象にしたいときは<b>別のルールを作って ON に</b>してください（同じルールのしきい値を変えても、同じ人には発動済みとして扱われ再発動しません）。</li>
+    <li>ドライラン中は処置も確保もせず、予定だけを <code>/warn</code> の応答と、詳細監査ログが ON の場合の監査ログ（<code>warn_escalation</code>）に残します（この表には出ません）。</li>
+  </ul>
 </section>
 {% endblock %}
+
+{% block scripts %}<script src="/static/settings.js?v={{ asset_version }}" defer></script>{% endblock %}

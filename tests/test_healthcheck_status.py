@@ -47,7 +47,7 @@ def _run_healthcheck(tmp_path: Path, payload: str) -> subprocess.CompletedProces
         "WEB_ENABLED": "true",
         "WEB_HOST": "127.0.0.1",
         "WEB_PORT": "8080",
-        "HEALTHCHECK_COOKIE": "pickle_dashboard=test-session",
+        "HEALTHCHECK_COOKIE": "moriq_dashboard=test-session",
         "HEALTHCHECK_ENV_FILE": str(tmp_path / "missing.env"),
         "MOCK_STATUS_JSON": payload,
     }

@@ -1,12 +1,20 @@
 // 保存済みのテーマを描画前に適用する（読み込み時の白いフラッシュを防ぐ）。
 // 未保存（auto）のときは端末の light / dark 設定にそのまま従う。
 // <head> 内で defer なしの同期読み込みにして、style.css の適用前に実行する。
+// 保存キーは `moriq-theme`（旧 `pickle-theme` は読み取り時に移行する）。
 (function () {
   "use strict";
   var root = document.documentElement;
   var saved = null;
   try {
-    saved = localStorage.getItem("pickle-theme");
+    saved = localStorage.getItem("moriq-theme");
+    if (saved === null) {
+      saved = localStorage.getItem("pickle-theme");
+      if (saved === "dark" || saved === "light") {
+        localStorage.setItem("moriq-theme", saved);
+      }
+      localStorage.removeItem("pickle-theme");
+    }
   } catch (error) {
     saved = null;
   }
