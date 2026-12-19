@@ -1,0 +1,132 @@
+{% extends "base.html" %}
+{% block title %}初期セットアップ{% endblock %}
+{% block content %}
+<section class="hero">
+  <div>
+    <h1><span aria-hidden="true">🚀</span> 初期セットアップ</h1>
+    <p class="lead">Bot を使い始めるための基本設定を、この画面でまとめて完了できます。保存すると Discord の <code>/setup</code> を完了したのと同じ状態になります。</p>
+  </div>
+  <div class="status-strip">
+    {% if configured %}
+    <span class="badge badge-ok">セットアップ完了</span>
+    {% else %}
+    <span class="badge badge-warn">初期セットアップ未完了</span>
+    {% endif %}
+  </div>
+</section>
+
+{% if saved %}<p class="alert alert-ok" role="status">初期セットアップを保存しました。管理設定や各機能の画面から、必要に応じて詳細を調整できます。</p>{% endif %}
+{% if error %}<p class="alert alert-error" role="alert" id="form-error">保存できませんでした: {{ error }}</p>{% endif %}
+
+{% if blocked %}
+<section class="card">
+  <h2>前回保存できなかった項目</h2>
+  <p class="muted small">Discord の <code>/setup</code> で保存できなかった項目です。この画面で設定し直せます。</p>
+  <ul class="plain-list small">
+    {% for key, reason in blocked.items() %}<li><b>{{ key }}</b>: {{ reason }}</li>{% endfor %}
+  </ul>
+</section>
+{% endif %}
+
+{% if not bot_online %}
+<p class="alert alert-warn" role="status">Bot がこのサーバーに参加していない（または状態を取得できない）ため、ロールとチャンネルは ID で入力します。</p>
+{% endif %}
+
+<form method="post" action="/guilds/{{ guild.id }}/setup" class="stack" data-dirty-form id="setup-form">
+  <input type="hidden" name="csrf" value="{{ csrf }}" />
+  <input type="hidden" name="revision" value="{{ revision }}" />
+
+  <section class="card">
+    <h2>厳しさ設定とお試し監視</h2>
+    <div class="radio-cards">
+      {% for key, label in presets.items() %}
+      <label class="radio-card">
+        <input type="radio" name="preset" value="{{ key }}" {{ 'checked' if settings.preset == key }} />
+        <span class="radio-title">{{ label }}</span>
+        <span class="muted small">
+          {% if key == 'relaxed' %}誤検知を最優先で避けます。警告・削除が中心。
+          {% elif key == 'strict' %}早めに止めます。新規アカウントの参加制限も強め。
+          {% else %}推奨。警告 → タイムアウトの段階的処置。{% endif %}
+        </span>
+      </label>
+      {% endfor %}
+    </div>
+    <label class="check">
+      <input type="checkbox" name="dry_run" value="1" {{ 'checked' if settings.dry_run }} />
+      <span>🧪 お試し監視 — 検知と記録だけ行い、実際の処罰はしません</span>
+    </label>
+    <p class="muted small">導入直後は ON のままログを確認し、誤検知がなければ OFF にすると安全です。</p>
+  </section>
+
+  <section class="card">
+    <h2>通知先・ロール</h2>
+    {% if not can_change_roles %}
+    <p class="alert alert-warn small" role="status">
+      ロールの設定（管理者・モデレーター、除外ロール）を変えるには、管理者（Administrator）か、
+      「サーバー管理」と「ロールの管理」の両方の権限が必要です。通知先チャンネル・厳しさ設定・お試し監視はこのまま保存できます。
+    </p>
+    {% endif %}
+    {% if not can_assign_roles %}
+    <p class="alert alert-warn small" role="status">
+      隔離ロールの変更と、隔離ロールを設定したままお試し監視を OFF にすることは管理者（Administrator）だけが行えます。
+    </p>
+    {% endif %}
+    <div class="form-grid">
+      <label class="field">
+        <span>ログチャンネル（検知・処罰・チケット）</span>
+        {% if channels %}
+        <select name="log_channel_id" {% if error_field == 'log_channel_id' %}aria-invalid="true" aria-describedby="log_channel_id-error"{% endif %}>
+          <option value="">未設定</option>
+          {% for channel in channels if channel.type != 'voice' %}
+          <option value="{{ channel.id }}" {{ 'selected' if settings.log_channel_id|string == channel.id|string }}>#{{ channel.name }}</option>
+          {% endfor %}
+        </select>
+        {% else %}
+        <input type="text" inputmode="numeric" pattern="[0-9]*" name="log_channel_id" value="{{ settings.log_channel_id or '' }}" placeholder="例: 123456789012345678…" {% if error_field == 'log_channel_id' %}aria-invalid="true" aria-describedby="log_channel_id-error"{% endif %} />
+        <span class="hint">Bot が動いているときはチャンネル名から選べます。</span>
+        {% endif %}
+        {% if error_field == 'log_channel_id' %}<span class="field-error" id="log_channel_id-error">入力内容を確認してください。</span>{% endif %}
+      </label>
+      <label class="field">
+        <span>隔離ロール</span>
+        {% if roles %}
+        <select name="quarantine_role_id" {% if error_field == 'quarantine_role_id' %}aria-invalid="true" aria-describedby="quarantine_role_id-error"{% endif %}>
+          <option value="">未設定（タイムアウトのみ）</option>
+          {% for role in roles %}
+          <option value="{{ role.id }}" {{ 'selected' if settings.quarantine_role_id|string == role.id|string }}>{{ role.name }}（ID {{ role.id }}）</option>
+          {% endfor %}
+        </select>
+        {% else %}
+        <input type="text" inputmode="numeric" pattern="[0-9]*" name="quarantine_role_id" value="{{ settings.quarantine_role_id or '' }}" placeholder="例: 123456789012345678…" {% if error_field == 'quarantine_role_id' %}aria-invalid="true" aria-describedby="quarantine_role_id-error"{% endif %} />
+        {% endif %}
+        {% if error_field == 'quarantine_role_id' %}<span class="field-error" id="quarantine_role_id-error">入力内容を確認してください。</span>{% endif %}
+      </label>
+      {% with name='admin_role_ids', label='管理者・モデレーターロール', hint='このロールを持つ人はモデレーション操作と誤検知解除ができます。', current_ids=settings.admin_role_ids, extra_roles=extra_admin_roles %}
+      {% include "_role_multiselect.html" %}
+      {% endwith %}
+      {% with name='exempt_role_ids', label='除外ロール', hint='このロールを持つ人は荒らし検知の対象外になります。', current_ids=settings.exempt_role_ids, extra_roles=extra_exempt_roles %}
+      {% include "_role_multiselect.html" %}
+      {% endwith %}
+    </div>
+  </section>
+
+  <section class="card">
+    <div class="actions">
+      <button type="submit" class="button button-primary">保存してセットアップを完了</button>
+      <a class="button" href="/guilds/{{ guild.id }}/settings">管理設定へ</a>
+    </div>
+    <p class="muted small">保存すると <code>/setup</code> の初期設定として記録され、変更は監査ログに残ります。そのほかの機能は「機能設定」から追加できます。</p>
+  </section>
+</form>
+
+{% if assets %}
+<section class="card">
+  <h2><code>/setup</code> で作成したもの</h2>
+  <ul class="plain-list small">
+    {% for asset in assets %}
+    <li>{% if asset.kind == 'log_channel' %}ログチャンネル{% elif asset.kind == 'quarantine_role' %}隔離ロール{% else %}{{ asset.kind }}{% endif %}: {{ asset.name or 'ID' }} <code>{{ asset.asset_id }}</code></li>
+    {% endfor %}
+  </ul>
+</section>
+{% endif %}
+{% endblock %}

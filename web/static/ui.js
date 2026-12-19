@@ -54,19 +54,22 @@
 
   if (select) {
     select.value = readSaved();
-    select.addEventListener("change", function () {
-      var choice = select.value === "dark" || select.value === "light" ? select.value : "auto";
-      try {
-        if (choice === "auto") {
-          localStorage.removeItem(STORAGE_KEY);
-        } else {
-          localStorage.setItem(STORAGE_KEY, choice);
+    if (!select.hasAttribute("data-ui-theme-bound")) {
+      select.setAttribute("data-ui-theme-bound", "1");
+      select.addEventListener("change", function () {
+        var choice = select.value === "dark" || select.value === "light" ? select.value : "auto";
+        try {
+          if (choice === "auto") {
+            localStorage.removeItem(STORAGE_KEY);
+          } else {
+            localStorage.setItem(STORAGE_KEY, choice);
+          }
+        } catch (error) {
+          /* 保存できない場合はこのページだけ適用する */
         }
-      } catch (error) {
-        /* 保存できない場合はこのページだけ適用する */
-      }
-      apply(choice);
-    });
+        apply(choice);
+      });
+    }
   }
 
   if (media) {
@@ -88,6 +91,10 @@
 
   // サーバー切り替えの検索。開いたら現在のサーバーが見える位置までスクロールする。
   document.querySelectorAll("[data-server-switcher]").forEach(function (switcher) {
+    if (switcher.hasAttribute("data-ui-switcher-bound")) {
+      return;
+    }
+    switcher.setAttribute("data-ui-switcher-bound", "1");
     var input = switcher.querySelector("[data-guild-search]");
     var list = switcher.querySelector("[data-guild-list]");
     var empty = switcher.querySelector("[data-guild-empty]");
@@ -129,9 +136,10 @@
   // 追従する機能タブがトップバーの下に隠れないよう、実際の高さを CSS 変数へ渡す。
   (function () {
     var topbar = document.querySelector(".topbar");
-    if (!topbar) {
+    if (!topbar || topbar.hasAttribute("data-ui-height-bound")) {
       return;
     }
+    topbar.setAttribute("data-ui-height-bound", "1");
     function sync() {
       document.documentElement.style.setProperty("--topbar-h", topbar.offsetHeight + "px");
     }
@@ -151,8 +159,11 @@
     var clearButton = toolbar.querySelector("[data-guild-filter-clear]");
     var countNode = toolbar.querySelector("[data-guild-filter-count]");
     var empty = document.querySelector("[data-guild-filter-empty]");
+    var uninstalled = document.querySelector("[data-uninstalled-details]");
     var params = new URLSearchParams(window.location.search);
-    var mode = params.get("mode") === "present" || params.get("mode") === "absent" ? params.get("mode") : "all";
+    // 既定は「導入済み」だけを表示する（未導入は折りたたみの中）。
+    var mode =
+      params.get("mode") === "all" || params.get("mode") === "absent" ? params.get("mode") : "present";
 
     function syncUrl() {
       if (!window.history || !window.history.replaceState) {
@@ -165,7 +176,7 @@
       } else {
         next.delete("q");
       }
-      if (mode !== "all") {
+      if (mode !== "present") {
         next.set("mode", mode);
       } else {
         next.delete("mode");
@@ -178,17 +189,34 @@
       );
     }
 
+    function matches(card, needle, ignoreMode) {
+      var name = (card.getAttribute("data-name") || "") + " " + card.textContent.toLowerCase();
+      var present = card.getAttribute("data-present") === "1";
+      var matchName = !needle || name.indexOf(needle) !== -1;
+      var matchMode = ignoreMode || mode === "all" || (mode === "present" && present) || (mode === "absent" && !present);
+      return matchName && matchMode;
+    }
+
     function update() {
       var needle = search ? search.value.trim().toLowerCase() : "";
+      // 未導入の一覧は、すべて表示・未導入だけ・検索で該当するところが開くときだけ開く。
+      var openDetails = mode === "all" || mode === "absent";
+      if (needle && !openDetails) {
+        cards.forEach(function (card) {
+          if (card.getAttribute("data-present") !== "1" && matches(card, needle, true)) {
+            openDetails = true;
+          }
+        });
+      }
+      if (uninstalled) {
+        uninstalled.open = openDetails;
+      }
       var shown = 0;
       cards.forEach(function (card) {
-        var name = (card.getAttribute("data-name") || "") + " " + card.textContent.toLowerCase();
-        var present = card.getAttribute("data-present") === "1";
-        var matchName = !needle || name.indexOf(needle) !== -1;
-        var matchMode = mode === "all" || (mode === "present" && present) || (mode === "absent" && !present);
-        var visible = matchName && matchMode;
+        var visible = matches(card, needle, !!needle);
         card.hidden = !visible;
-        if (visible) {
+        var inClosedDetails = !!(uninstalled && !uninstalled.open && uninstalled.contains(card));
+        if (visible && !inClosedDetails) {
           shown += 1;
         }
       });
@@ -199,7 +227,7 @@
         countNode.textContent = shown + " 件";
       }
       if (clearButton) {
-        clearButton.hidden = !(needle || mode !== "all");
+        clearButton.hidden = !(needle || mode !== "present");
       }
       buttons.forEach(function (button) {
         var active = button.getAttribute("data-guild-filter") === mode;
@@ -227,7 +255,7 @@
         if (search) {
           search.value = "";
         }
-        mode = "all";
+        mode = "present";
         update();
         syncUrl();
         if (search) {

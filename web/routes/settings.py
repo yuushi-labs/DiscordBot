@@ -127,6 +127,8 @@ def create_router(deps: WebDeps) -> APIRouter:
             saved=request.query_params.get("saved"),
             error=request.query_params.get("error"),
             error_field=request.query_params.get("field"),
+            # `/setup` が一度も完了していない（設定が保存されていない）ときは案内を出す。
+            setup_required=not await guild_settings.has_settings(database, guild_id),
         )
 
     @router.post("/guilds/{guild_id}/settings")

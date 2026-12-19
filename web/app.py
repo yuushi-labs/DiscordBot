@@ -98,6 +98,7 @@ from web.routes.overview import create_router as create_overview_router
 from web.routes.radar import create_router as create_radar_router
 from web.routes.rolepanel import create_router as create_rolepanel_router
 from web.routes.settings import create_router as create_settings_router
+from web.routes.setup import create_router as create_setup_router
 from web.routes.suggestions import create_router as create_suggestions_router
 from web.routes.tags import create_router as create_tags_router
 from web.routes.tempvoice import create_router as create_tempvoice_router
@@ -305,6 +306,7 @@ def create_app(
     # ルートの登録順は分割前の定義順を保つ（FastAPI は登録順に照合する）。
     app.include_router(create_auth_router(deps))
     app.include_router(create_overview_router(deps))
+    app.include_router(create_setup_router(deps))
     app.include_router(create_features_router(deps))
     app.include_router(create_antiraid_router(deps))
     app.include_router(create_settings_router(deps))

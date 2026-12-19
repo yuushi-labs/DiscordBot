@@ -1,6 +1,54 @@
 {% extends "base.html" %}
 {% block title %}概要{% endblock %}
 {% block content %}
+{% macro guild_card(card) %}
+<article class="card guild-card" data-guild-card data-name="{{ card.name|lower }}" data-present="{{ '1' if card.bot_present else '0' }}">
+  <header class="card-head">
+    <div class="guild-title">
+      {% if card.icon_url %}
+      <img class="guild-icon guild-icon-lg" src="{{ card.icon_url }}" alt="" width="40" height="40" loading="lazy" />
+      {% else %}
+      <span class="guild-icon guild-icon-lg guild-icon-fallback" aria-hidden="true">{{ card.initial }}</span>
+      {% endif %}
+      <h2>{{ card.name }}</h2>
+    </div>
+    <span class="badge {{ 'badge-ok' if card.bot_present else 'badge-muted' }}">{{ '導入済み' if card.bot_present else '未導入' }}</span>
+  </header>
+  {% if card.members %}<p class="muted small">メンバー {{ card.members }} 人</p>{% endif %}
+  {% if card.bot_present and card.needs_setup %}
+  <p class="alert alert-warn small" role="status">初期セットアップがまだです。<a href="/guilds/{{ card.id }}/setup">初期セットアップを始める</a></p>
+  {% endif %}
+  <div class="stat-row">
+    <a class="stat" href="/guilds/{{ card.id }}/analytics">
+      <span class="stat-value">{{ card.detections }}</span>
+      <span class="stat-label">7日間の検知</span>
+    </a>
+    <a class="stat" href="/guilds/{{ card.id }}/logs">
+      <span class="stat-value">{{ card.punishments }}</span>
+      <span class="stat-label">7日間の処罰</span>
+    </a>
+    <a class="stat" href="/guilds/{{ card.id }}/logs">
+      <span class="stat-value">{{ card.tickets_open }}</span>
+      <span class="stat-label">対応中チケット</span>
+    </a>
+  </div>
+  <p class="muted small">誤検知解除・終了チケット・抽選などのくわしい数字は <a href="/guilds/{{ card.id }}/analytics">統計</a> にあります。</p>
+  <div class="actions">
+    <a class="button button-primary" href="/guilds/{{ card.id }}/settings">⚙️ 設定</a>
+    {% if card.bot_present and card.needs_setup %}
+    <a class="button button-primary" href="/guilds/{{ card.id }}/setup">🚀 初期セットアップ</a>
+    {% endif %}
+    <a class="button" href="/guilds/{{ card.id }}/analytics">📊 統計</a>
+    <a class="button" href="/guilds/{{ card.id }}/logs">📋 ログ</a>
+  </div>
+  {% if not card.bot_present and card.invite_url %}
+  <div class="invite-hint">
+    <p class="muted small">このサーバーにはまだ Bot がいません。招待すると、ここから設定できるようになります。</p>
+    <a class="button button-primary" href="{{ card.invite_url }}" target="_blank" rel="noopener">Bot をサーバーに招待する</a>
+  </div>
+  {% endif %}
+</article>
+{% endmacro %}
 <section class="hero">
   <div>
     <h1>おかえりなさい、{{ session.name }} さん</h1>
@@ -41,58 +89,38 @@
     autocomplete="off"
   />
   <div class="segmented" role="group" aria-label="導入状態で絞り込み">
-    <button type="button" class="segment active" data-guild-filter="all" aria-pressed="true">すべて {{ guild_total }}</button>
-    <button type="button" class="segment" data-guild-filter="present" aria-pressed="false">導入済み {{ present_total }}</button>
+    <button type="button" class="segment" data-guild-filter="all" aria-pressed="false">すべて {{ guild_total }}</button>
+    <button type="button" class="segment active" data-guild-filter="present" aria-pressed="true">導入済み {{ present_total }}</button>
     <button type="button" class="segment" data-guild-filter="absent" aria-pressed="false">未導入 {{ absent_total }}</button>
   </div>
   <button type="button" class="button button-small" data-guild-filter-clear hidden>検索を消す</button>
-  <span class="muted small" data-guild-filter-count role="status" aria-live="polite">{{ guild_total }} 件</span>
+  <span class="muted small" data-guild-filter-count role="status" aria-live="polite">{{ present_total }} 件</span>
 </div>
 <p class="muted small" data-guild-filter-empty hidden>条件に合うサーバーがありません。検索語を消すか、「すべて」を選んでください。</p>
 
+{% if installed_cards %}
 <div class="grid" data-guild-cards>
-  {% for card in cards %}
-  <article class="card guild-card" data-guild-card data-name="{{ card.name|lower }}" data-present="{{ '1' if card.bot_present else '0' }}">
-    <header class="card-head">
-      <div class="guild-title">
-        {% if card.icon_url %}
-        <img class="guild-icon guild-icon-lg" src="{{ card.icon_url }}" alt="" width="40" height="40" loading="lazy" />
-        {% else %}
-        <span class="guild-icon guild-icon-lg guild-icon-fallback" aria-hidden="true">{{ card.initial }}</span>
-        {% endif %}
-        <h2>{{ card.name }}</h2>
-      </div>
-      <span class="badge {{ 'badge-ok' if card.bot_present else 'badge-muted' }}">{{ '導入済み' if card.bot_present else '未導入' }}</span>
-    </header>
-    {% if card.members %}<p class="muted small">メンバー {{ card.members }} 人</p>{% endif %}
-    <div class="stat-row">
-      <a class="stat" href="/guilds/{{ card.id }}/analytics">
-        <span class="stat-value">{{ card.detections }}</span>
-        <span class="stat-label">7日間の検知</span>
-      </a>
-      <a class="stat" href="/guilds/{{ card.id }}/logs">
-        <span class="stat-value">{{ card.punishments }}</span>
-        <span class="stat-label">7日間の処罰</span>
-      </a>
-      <a class="stat" href="/guilds/{{ card.id }}/logs">
-        <span class="stat-value">{{ card.tickets_open }}</span>
-        <span class="stat-label">対応中チケット</span>
-      </a>
-    </div>
-    <p class="muted small">誤検知解除・終了チケット・抽選などのくわしい数字は <a href="/guilds/{{ card.id }}/analytics">統計</a> にあります。</p>
-    <div class="actions">
-      <a class="button button-primary" href="/guilds/{{ card.id }}/settings">⚙️ 設定</a>
-      <a class="button" href="/guilds/{{ card.id }}/analytics">📊 統計</a>
-      <a class="button" href="/guilds/{{ card.id }}/logs">📋 ログ</a>
-    </div>
-    {% if not card.bot_present and card.invite_url %}
-    <div class="invite-hint">
-      <p class="muted small">このサーバーにはまだ Bot がいません。招待すると、ここから設定できるようになります。</p>
-      <a class="button button-primary" href="{{ card.invite_url }}" target="_blank" rel="noopener">Bot をサーバーに招待する</a>
-    </div>
-    {% endif %}
-  </article>
+  {% for card in installed_cards %}
+  {{ guild_card(card) }}
   {% endfor %}
 </div>
+{% else %}
+<section class="card empty">
+  <h2>Bot が導入済みのサーバーはまだありません</h2>
+  <p>下の「未導入のサーバー」から Bot を招待すると、設定・統計・ログをここから使えるようになります。</p>
+</section>
+{% endif %}
+
+{% if uninstalled_cards %}
+<details class="uninstalled-servers" data-uninstalled-details>
+  <summary>未導入のサーバー（{{ uninstalled_cards | length }} 件）</summary>
+  <p class="muted small">Bot を招待すると、ここから設定・統計・ログを使えるようになります。</p>
+  <div class="grid" data-guild-cards>
+    {% for card in uninstalled_cards %}
+    {{ guild_card(card) }}
+    {% endfor %}
+  </div>
+</details>
+{% endif %}
 {% endif %}
 {% endblock %}
