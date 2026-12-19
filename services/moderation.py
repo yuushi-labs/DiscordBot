@@ -138,10 +138,13 @@ async def history_for_user(db: Database, guild_id: int, user_id: int, *, limit: 
     return [_row(row) for row in rows]
 
 
-async def recent(db: Database, guild_id: int, *, limit: int = 20, query: str | None = None) -> list[Punishment]:
-    """新しい順に処罰履歴を返す。`query` を渡すと種別・理由・ユーザー ID で絞り込む。"""
-    sql = "SELECT * FROM punishments WHERE guild_id = ?"
+def _where(guild_id: int, query: str | None, since: str | None) -> tuple[str, list]:
+    """処罰履歴の絞り込み条件（期間・キーワード）を組み立てる。"""
+    sql = " WHERE guild_id = ?"
     params: list = [guild_id]
+    if since:
+        sql += " AND created_at >= ?"
+        params.append(since)
     text = (query or "").strip()
     if text:
         like = like_pattern(text)
@@ -150,12 +153,35 @@ async def recent(db: Database, guild_id: int, *, limit: int = 20, query: str | N
             " OR CAST(user_id AS TEXT) LIKE ? ESCAPE '\\' OR CAST(moderator_id AS TEXT) LIKE ? ESCAPE '\\')"
         )
         params.extend([like, like, like, like])
-    sql += " ORDER BY created_at DESC, id DESC LIMIT ?"
-    params.append(max(1, min(int(limit), 500)))
+    return sql, params
+
+
+async def recent(
+    db: Database,
+    guild_id: int,
+    *,
+    limit: int = 20,
+    query: str | None = None,
+    since: str | None = None,
+    offset: int = 0,
+) -> list[Punishment]:
+    """新しい順に処罰履歴を返す。`query`・`since`（ISO 8601）・`offset` で絞り込む。"""
+    where, params = _where(guild_id, query, since)
+    sql = "SELECT * FROM punishments" + where + " ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?"
+    params.extend([max(1, min(int(limit), 500)), max(0, int(offset))])
     cursor = await db.conn.execute(sql, tuple(params))
     rows = await cursor.fetchall()
     await cursor.close()
     return [_row(row) for row in rows]
+
+
+async def count(db: Database, guild_id: int, *, query: str | None = None, since: str | None = None) -> int:
+    """絞り込み条件に合う処罰履歴の総件数を返す。"""
+    where, params = _where(guild_id, query, since)
+    cursor = await db.conn.execute("SELECT COUNT(*) FROM punishments" + where, tuple(params))
+    row = await cursor.fetchone()
+    await cursor.close()
+    return int(row[0]) if row else 0
 
 
 async def enforced_actions(db: Database, guild_id: int, user_id: int, *, limit: int = 50) -> set[str]:

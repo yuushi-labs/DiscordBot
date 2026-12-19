@@ -28,7 +28,7 @@
         {% if session %}
         <span class="user">
           {% if avatar_url %}<img class="avatar" src="{{ avatar_url }}" alt="" width="24" height="24" />{% endif %}
-          {{ session.name }}{% if session.dev %}<span class="badge badge-warn">開発モード</span>{% endif %}
+          {{ session.name }}{% if session.dev and session.name != "開発モード" %}<span class="badge badge-warn">開発モード</span>{% endif %}
         </span>
         <form method="post" action="/auth/logout" class="logout-form">
           <input type="hidden" name="csrf" value="{{ csrf }}" />

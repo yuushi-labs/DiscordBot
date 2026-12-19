@@ -57,6 +57,10 @@
 
 <section class="card">
   <h2>日別の検知件数</h2>
+  <p class="muted small">
+    スマホでは「直近 7 日」「直近 30 日」が見やすいです（90 日は横にスクロールできます）。
+    正確な数値は下の「数値を表で見る」から確認できます。
+  </p>
   {# 狭い画面では柱と日付軸を同じ幅の箱に入れて一緒に横スクロールさせる（軸だけ動かないと対応が分からなくなる）。 #}
   <div class="chart-scroll">
     <div class="chart-inner" data-chart-min-width="{{ data.detections | length * 6 }}">
@@ -88,7 +92,7 @@
     合計 {{ data.detections_total }} 件（誤検知解除 {{ data.detections_released }} 件）。各日の数値は下の表でも確認できます。
   </p>
   <details class="details-inset">
-    <summary>数値を表で見る</summary>
+    <summary>数値を表で見る（スマホはこちらがおすすめ）</summary>
     <div class="table-wrap">
       <table class="table table-mid">
         <thead><tr><th>日付</th><th>検知</th><th>解除</th></tr></thead>

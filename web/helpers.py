@@ -10,6 +10,7 @@ import hashlib
 import json
 import re
 from collections.abc import Callable, Mapping
+from datetime import UTC, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlencode
@@ -154,8 +155,8 @@ def build_invite_url(client_id: str, guild_id: int | None = None) -> str | None:
 def _extra_role_options(ids: list[int], roles: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """選択肢に出ない保存済みロール ID を、選択状態のまま残すための一覧を作る。
 
-    既定ロール（@everyone）は新しい選択肢には出さないが、保存済みなら表示して残す
-    （見えなくして、無関係な保存で黙って消さない）。名前はスナップショットにあれば使う。
+    既定ロール（@everyone）は新しくは選べないが、保存済みなら画面から外さない
+    （見えないまま保存され続けるのを防ぐ）。名前はスナップショットにあれば使う。
     """
     selectable = {str(role.get("id")) for role in roles if not role.get("is_default")}
     names = {str(role.get("id")): role.get("name") for role in roles}
@@ -498,6 +499,27 @@ def _to_int(value: Any) -> int | None:
         return int(text)
     except ValueError:
         return None
+
+
+JST = timezone(timedelta(hours=9))
+
+
+def format_datetime(value: Any) -> str:
+    """DB の ISO 8601 日時（UTC）を、読みやすい日本時間（JST）表記にする。
+
+    `2026-12-19T07:09:00+00:00` → `2026-12-19 16:09 JST`。解釈できない値は
+    元の文字列を返す（画面を壊さない）。
+    """
+    if value in (None, ""):
+        return "—"
+    text = str(value)
+    try:
+        moment = datetime.fromisoformat(text)
+    except ValueError:
+        return text
+    if moment.tzinfo is None:
+        moment = moment.replace(tzinfo=UTC)
+    return moment.astimezone(JST).strftime("%Y-%m-%d %H:%M JST")
 
 
 AUDIT_DETAIL_PREVIEW_CHARS = 300

@@ -45,8 +45,10 @@
     <button type="button" class="segment" data-guild-filter="present" aria-pressed="false">導入済み {{ present_total }}</button>
     <button type="button" class="segment" data-guild-filter="absent" aria-pressed="false">未導入 {{ absent_total }}</button>
   </div>
+  <button type="button" class="button button-small" data-guild-filter-clear hidden>検索を消す</button>
+  <span class="muted small" data-guild-filter-count role="status" aria-live="polite">{{ guild_total }} 件</span>
 </div>
-<p class="muted small" data-guild-filter-empty hidden>条件に合うサーバーがありません。</p>
+<p class="muted small" data-guild-filter-empty hidden>条件に合うサーバーがありません。検索語を消すか、「すべて」を選んでください。</p>
 
 <div class="grid" data-guild-cards>
   {% for card in cards %}

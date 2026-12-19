@@ -27,7 +27,7 @@
         <tr>
           <td>{{ snapshot.id }}</td>
           <td>{{ snapshot.kind }}</td>
-          <td>{{ snapshot.created_at[:16] | replace('T', ' ') }}</td>
+          <td>{{ format_dt(snapshot.created_at) }}</td>
           <td>{{ snapshot.roles }}</td>
           <td>{{ snapshot.channels }}</td>
           <td>{{ snapshot.size }}</td>
@@ -83,6 +83,11 @@
   <p class="muted small">
     復元（<code>/backup restore</code>）は既存のチャンネル・ロールを作り直す破壊的な操作のため、<b>サーバーオーナー限定・二段階確認・バックアップ ID の手入力</b>が必要です。
     誤操作を防ぐためダッシュボードには置いていません。復元するときは Discord で <code>/backup restore</code> を実行し、<code>/backup preview</code> で差分を確認してから進めてください。
+  </p>
+  <p class="actions">
+    <button type="button" class="button button-small" data-copy-text="/backup preview">/backup preview をコピー</button>
+    <button type="button" class="button button-small" data-copy-text="/backup restore">/backup restore をコピー</button>
+    <span class="copy-status" data-copy-status role="status"></span>
   </p>
 </section>
 {% endblock %}

@@ -566,8 +566,26 @@ class Giveaway(commands.Cog):
             )
         await personal_reply(ctx, embed=embed)
 
+    async def message_id_autocomplete(
+        self, interaction: discord.Interaction, current: str
+    ) -> list[app_commands.Choice[str]]:
+        """開催中・終了済みの抽選メッセージ ID を補完する。"""
+        if interaction.guild is None:
+            return []
+        rows = await giveaway_service.list_recent(self.bot.db, interaction.guild.id, limit=25)
+        needle = current.strip().lower()
+        choices: list[app_commands.Choice[str]] = []
+        for row in rows:
+            state = "終了" if row.ended else "開催中"
+            name = f"{row.prize}（{state}・ID {row.message_id}）"
+            if needle and needle not in name.lower() and needle not in str(row.message_id):
+                continue
+            choices.append(app_commands.Choice(name=name[:100], value=str(row.message_id)))
+        return choices
+
     @group_command(giveaway, name="end", description="開催中の抽選をすぐに締め切って抽選します。")
     @app_commands.describe(message_id="抽選メッセージの ID")
+    @app_commands.autocomplete(message_id=message_id_autocomplete)
     @commands.has_guild_permissions(manage_guild=True)
     async def end(self, ctx: commands.Context, message_id: str) -> None:
         try:
@@ -631,6 +649,7 @@ class Giveaway(commands.Cog):
         winners="新しい当選人数（変更しないなら省略）",
         extend="締切を何分延長するか（変更しないなら省略）",
     )
+    @app_commands.autocomplete(message_id=message_id_autocomplete)
     @commands.has_guild_permissions(manage_guild=True)
     async def edit(
         self,
@@ -698,6 +717,7 @@ class Giveaway(commands.Cog):
 
     @group_command(giveaway, name="reroll", description="終了した抽選の当選者を選び直します（既当選者は除外）。")
     @app_commands.describe(message_id="抽選メッセージの ID")
+    @app_commands.autocomplete(message_id=message_id_autocomplete)
     @commands.has_guild_permissions(manage_guild=True)
     async def reroll(self, ctx: commands.Context, message_id: str) -> None:
         try:

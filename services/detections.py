@@ -161,10 +161,13 @@ async def has_newer(db: Database, guild_id: int, user_id: int, detection_id: int
     return row is not None
 
 
-async def recent(db: Database, guild_id: int, *, limit: int = 20, query: str | None = None) -> list[Detection]:
-    """新しい順に検知を返す。`query` を渡すとルール・処置・ユーザー ID で絞り込む。"""
-    sql = "SELECT * FROM detections WHERE guild_id = ?"
+def _where(guild_id: int, query: str | None, since: str | None) -> tuple[str, list]:
+    """検知ログの絞り込み条件（期間・キーワード）を組み立てる。"""
+    sql = " WHERE guild_id = ?"
     params: list = [guild_id]
+    if since:
+        sql += " AND created_at >= ?"
+        params.append(since)
     text = (query or "").strip()
     if text:
         like = like_pattern(text)
@@ -173,9 +176,32 @@ async def recent(db: Database, guild_id: int, *, limit: int = 20, query: str | N
             " OR CAST(user_id AS TEXT) LIKE ? ESCAPE '\\' OR CAST(channel_id AS TEXT) LIKE ? ESCAPE '\\')"
         )
         params.extend([like, like, like, like])
-    sql += " ORDER BY created_at DESC, id DESC LIMIT ?"
-    params.append(max(1, min(int(limit), 500)))
+    return sql, params
+
+
+async def recent(
+    db: Database,
+    guild_id: int,
+    *,
+    limit: int = 20,
+    query: str | None = None,
+    since: str | None = None,
+    offset: int = 0,
+) -> list[Detection]:
+    """新しい順に検知を返す。`query`・`since`（ISO 8601）・`offset` で絞り込む。"""
+    where, params = _where(guild_id, query, since)
+    sql = "SELECT * FROM detections" + where + " ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?"
+    params.extend([max(1, min(int(limit), 500)), max(0, int(offset))])
     cursor = await db.conn.execute(sql, tuple(params))
     rows = await cursor.fetchall()
     await cursor.close()
     return [_row(row) for row in rows]
+
+
+async def count(db: Database, guild_id: int, *, query: str | None = None, since: str | None = None) -> int:
+    """絞り込み条件に合う検知ログの総件数を返す（ページングの表示用）。"""
+    where, params = _where(guild_id, query, since)
+    cursor = await db.conn.execute("SELECT COUNT(*) FROM detections" + where, tuple(params))
+    row = await cursor.fetchone()
+    await cursor.close()
+    return int(row[0]) if row else 0

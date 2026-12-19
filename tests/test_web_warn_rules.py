@@ -511,7 +511,11 @@ def test_create_validates_the_duration_and_threshold(seeded, snapshot):  # noqa:
             },
             follow_redirects=False,
         )
-        assert "タイムアウト" in _error(short)
+        error = _error(short)
+        assert "タイムアウト" in error
+        # 入力し直さなくて済むよう、送信値はエラー時の戻り先に残す。
+        assert "threshold=3" in error and "window_days=0" in error
+        assert "duration_value=19" in error and "duration_unit=seconds" in error
         zero = client.post(
             f"/guilds/{GUILD}/warn",
             data={"csrf": me["csrf"], "threshold": "0", "window_days": "0", "action": "kick"},
@@ -536,6 +540,10 @@ def test_create_requires_csrf(seeded, snapshot):  # noqa: F811
             follow_redirects=False,
         )
         assert response.status_code == 403
+        assert "入力内容を保持したまま保存し直す" in response.text
+        assert 'name="threshold" value="3"' in response.text
+        assert 'name="window_days" value="0"' in response.text
+        assert 'name="action" value="kick"' in response.text
     assert _run(_rules(seeded)) == []
 
 

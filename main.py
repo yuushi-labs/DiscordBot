@@ -17,8 +17,10 @@ from discord import app_commands
 from discord.ext import commands, tasks
 
 from cogs.ui import (
+    argument_label,
     error_embed,
     guild_validation_snapshot,
+    permission_label,
     private_log_channel_problem,
     snapshot_payload,
     tempvoice_room_ids,
@@ -101,34 +103,67 @@ def restart_process(
     return "exec"
 
 
+def _permission_list(names: Sequence[str] | None) -> str:
+    """権限名の一覧を日本語ラベルにする（内部名を利用者に見せない）。"""
+    return "、".join(permission_label(name) for name in (names or ())) or "不明"
+
+
 def command_error_embed(error: commands.CommandError) -> discord.Embed:
     if isinstance(error, commands.NotOwner):
         return error_embed("オーナー専用です", "このコマンドは Bot オーナーだけが実行できます。")
     if isinstance(error, commands.BotMissingPermissions):
-        return error_embed("Bot の権限が不足しています", f"必要な権限: `{', '.join(error.missing_permissions)}`")
+        return error_embed(
+            "Bot の権限が不足しています",
+            f"Bot に必要な権限: {_permission_list(error.missing_permissions)}\n"
+            "サーバー設定 → ロール で Bot のロールに権限を付けてから、もう一度実行してください。",
+        )
     if isinstance(error, commands.MissingPermissions):
-        return error_embed("権限がありません", f"必要な権限: `{', '.join(error.missing_permissions)}`")
+        return error_embed(
+            "権限がありません",
+            f"必要な権限: {_permission_list(error.missing_permissions)}\n"
+            "権限を持つ人に実行を依頼するか、サーバー設定 → ロール で権限を付けてから、もう一度実行してください。",
+        )
     if isinstance(error, commands.CheckFailure):
         # 独自のチェック（バックアップ削除のサーバーオーナー限定など）だけが `user_message` を持つ。
         # discord.py の既定メッセージは英語の内部名を含むため、それ以外は日本語の定型文にする。
-        message = getattr(error, "user_message", None) or "このコマンドを実行する権限がありません。"
+        message = getattr(error, "user_message", None) or (
+            "このコマンドを実行する権限がありません。サーバー管理者に確認してください。"
+        )
         return error_embed("権限がありません", message)
     if isinstance(error, commands.MemberNotFound):
-        return error_embed("メンバーが見つかりません", "対象のメンバーを指定し直してください。")
+        return error_embed(
+            "メンバーが見つかりません",
+            "対象のメンバーを指定し直してください（退出済み・ID の誤りの可能性があります）。",
+        )
     if isinstance(error, commands.MissingRequiredArgument):
-        return error_embed("引数が足りません", f"`{error.param.name}` を指定してください。")
+        label = argument_label(error.param.name)
+        return error_embed(
+            "引数が足りません",
+            f"「{label}」を指定してください。使い方は `/help` で確認できます。",
+        )
     if isinstance(error, commands.BadArgument):
         # 例外全文（内部の型名など）は出さず、固定の案内にする。
-        return error_embed("引数が正しくありません", "指定した値の形式や対象を確認して、もう一度実行してください。")
+        return error_embed(
+            "引数が正しくありません",
+            "指定した値の形式や対象を確認して、もう一度実行してください。使い方は `/help` で確認できます。",
+        )
     if isinstance(error, commands.CommandOnCooldown):
         return error_embed("少し待ってください", f"あと {error.retry_after:.1f} 秒で再実行できます。")
     if isinstance(error, commands.CommandInvokeError):
         if isinstance(error.original, discord.Forbidden):
-            return error_embed("Discord に拒否されました", "Bot の権限やロールの位置を確認してください。")
+            return error_embed(
+                "Discord に拒否されました",
+                "Bot の権限やロールの位置を確認してください（サーバー設定 → ロール）。"
+                "直らないときはサーバー管理者に連絡してください。",
+            )
         if isinstance(error.original, discord.NotFound):
-            return error_embed("対象が見つかりません", "すでに削除・退出している可能性があります。")
+            return error_embed(
+                "対象が見つかりません",
+                "すでに削除・退出している可能性があります。画面を更新してから、もう一度お試しください。",
+            )
     return error_embed(
-        "エラーが発生しました", "時間をおいて再試行してください。詳しくは Bot のログを確認してください。"
+        "エラーが発生しました",
+        "もう一度実行してください。直らないときは `/help` で使い方を確認するか、サーバー管理者に連絡してください。",
     )
 
 
@@ -499,17 +534,36 @@ class DiscordBot(commands.Bot):
             if isinstance(original, commands.CommandError):
                 embed = command_error_embed(original)
             elif isinstance(original, discord.Forbidden):
-                embed = error_embed("Discord に拒否されました", "Bot の権限やロールの位置を確認してください。")
+                embed = error_embed(
+                    "Discord に拒否されました",
+                    "Bot の権限やロールの位置を確認してください（サーバー設定 → ロール）。"
+                    "直らないときはサーバー管理者に連絡してください。",
+                )
             else:
                 logger.exception("スラッシュコマンドで例外が発生しました", exc_info=original)
-                embed = error_embed("エラーが発生しました", "時間をおいて再試行してください。")
+                embed = error_embed(
+                    "エラーが発生しました",
+                    "もう一度実行してください。直らないときは `/help` で使い方を確認するか、サーバー管理者に連絡してください。",
+                )
+        elif isinstance(error, app_commands.MissingPermissions):
+            embed = error_embed(
+                "権限がありません",
+                f"必要な権限: {_permission_list(error.missing_permissions)}\n"
+                "権限を持つ人に実行を依頼するか、サーバー設定 → ロール で権限を付けてから、もう一度実行してください。",
+            )
         elif isinstance(error, app_commands.CheckFailure):
-            embed = error_embed("権限がありません", "このコマンドを実行する権限がありません。")
+            embed = error_embed(
+                "権限がありません",
+                "このコマンドを実行する権限がありません。サーバー管理者に確認してください。",
+            )
         elif isinstance(error, app_commands.CommandOnCooldown):
             embed = error_embed("少し待ってください", f"あと {error.retry_after:.1f} 秒で再実行できます。")
         else:
             logger.error("スラッシュコマンドのエラー: %r", error)
-            embed = error_embed("エラーが発生しました", "時間をおいて再試行してください。")
+            embed = error_embed(
+                "エラーが発生しました",
+                "もう一度実行してください。直らないときは `/help` で使い方を確認するか、サーバー管理者に連絡してください。",
+            )
 
         if interaction.response.is_done():
             await interaction.followup.send(embed=embed, ephemeral=True)

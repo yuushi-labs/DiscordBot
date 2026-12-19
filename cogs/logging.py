@@ -47,6 +47,14 @@ UNKNOWN_ACTOR = "不明（未特定）"
 # メッセージ削除・編集を拾う監査ログの取得上限（超えたら実行者は未特定にする）。
 AUDIT_MEMBER_LEAVE_LIMIT = 50
 
+
+def _record_content_enabled(value: object) -> bool:
+    """`/logging content` の入力を真偽に変換する（スラッシュは record / metadata、プレフィックスは true/false）。"""
+    if isinstance(value, bool):
+        return value
+    return str(value).strip().lower() in {"record", "on", "true", "1", "yes", "記録する"}
+
+
 EVENT_TITLES: dict[str, str] = {
     "message_delete": "🗑️ メッセージ削除",
     "message_bulk_delete": "🗑️ メッセージ一括削除",
@@ -1199,12 +1207,18 @@ class AuditLogging(commands.Cog):
     @group_command(
         logging_group, name="content", description="削除・編集されたメッセージ本文を記録するかを切り替えます。"
     )
-    @app_commands.describe(enabled="本文も記録するなら True、メタ情報だけなら False（以後のイベントに適用）")
+    @app_commands.describe(enabled="本文も記録するか（記録する / 記録しない）。以後のイベントに適用されます")
+    @app_commands.choices(
+        enabled=[
+            app_commands.Choice(name="記録する", value="record"),
+            app_commands.Choice(name="記録しない（メタ情報だけ）", value="metadata"),
+        ]
+    )
     @commands.guild_only()
     @commands.has_guild_permissions(administrator=True)
-    async def content_command(self, ctx: commands.Context, enabled: bool) -> None:
+    async def content_command(self, ctx: commands.Context, enabled: str) -> None:
         await self._defer(ctx)
-        await self._save(ctx, record_content=enabled)
+        await self._save(ctx, record_content=_record_content_enabled(enabled))
 
     @group_command(logging_group, name="retention", description="監査ログの保持日数を変更します（1〜30 日）。")
     @app_commands.describe(days="保持する日数（1〜30）")

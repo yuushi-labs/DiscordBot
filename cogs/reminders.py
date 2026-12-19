@@ -371,8 +371,23 @@ class Reminders(commands.Cog):
             else:
                 await ctx.send(embed=page_embed, ephemeral=ephemeral)
 
+    async def reminder_number_autocomplete(
+        self, interaction: discord.Interaction, current: str
+    ) -> list[app_commands.Choice[int]]:
+        """自分のリマインダー番号を内容つきで補完する。"""
+        items = await reminder_service.list_active(self.bot.db, interaction.user.id)
+        needle = current.strip().lower()
+        choices: list[app_commands.Choice[int]] = []
+        for item in items:
+            name = f"#{item.id} {item.content}"
+            if needle and needle not in name.lower() and needle not in str(item.id):
+                continue
+            choices.append(app_commands.Choice(name=name[:100], value=item.id))
+        return choices[:25]
+
     @group_command(remind, name="cancel", description="リマインダーを取り消します。")
     @app_commands.describe(number="取り消すリマインダーの番号（/remind list で確認）")
+    @app_commands.autocomplete(number=reminder_number_autocomplete)
     async def cancel(self, ctx: commands.Context, number: int) -> None:
         canceled = await reminder_service.cancel(self.bot.db, number, ctx.author.id)
         if not canceled:

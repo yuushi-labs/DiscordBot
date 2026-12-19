@@ -28,6 +28,97 @@ COLOR_INFO = discord.Color.blurple()
 REASON_MAX_LENGTH = 400
 _ID_RE = re.compile(r"\d{5,25}")
 
+# Discord の権限名（内部名）を、画面・エラーで出す日本語ラベルに対応させる。
+# `main.py` のエラー Embed と `/help` の権限バッジで共有する（内部名を利用者に見せない）。
+PERMISSION_LABELS: dict[str, str] = {
+    "administrator": "管理者",
+    "manage_guild": "サーバー管理",
+    "kick_members": "メンバーをキック",
+    "ban_members": "メンバーをBAN",
+    "moderate_members": "メンバーをタイムアウト",
+    "manage_roles": "ロールの管理",
+    "manage_channels": "チャンネルの管理",
+    "manage_messages": "メッセージの管理",
+    "manage_webhooks": "Webhook の管理",
+    "manage_nicknames": "ニックネームの管理",
+    "manage_threads": "スレッドの管理",
+    "manage_events": "イベントの管理",
+    "manage_expressions": "絵文字・ステッカーの管理",
+    "view_audit_log": "監査ログを見る",
+    "view_channel": "チャンネルを見る",
+    "view_guild_insights": "サーバーインサイトを見る",
+    "send_messages": "メッセージを送信",
+    "send_messages_in_threads": "スレッドでメッセージを送信",
+    "create_public_threads": "公開スレッドを作成",
+    "create_private_threads": "非公開スレッドを作成",
+    "embed_links": "埋め込みリンク",
+    "attach_files": "ファイルを添付",
+    "read_message_history": "メッセージ履歴を読む",
+    "add_reactions": "リアクションを追加",
+    "external_emojis": "外部の絵文字を使う",
+    "external_stickers": "外部のステッカーを使う",
+    "mention_everyone": "@everyone にメンション",
+    "create_instant_invite": "招待を作成",
+    "change_nickname": "ニックネームを変更",
+    "manage_guild_expressions": "絵文字・ステッカーの管理",
+    "move_members": "メンバーを移動",
+    "mute_members": "メンバーをミュート",
+    "deafen_members": "メンバーのスピーカーをミュート",
+    "priority_speaker": "優先スピーカー",
+    "connect": "ボイスチャンネルに接続",
+    "speak": "ボイスチャンネルで発言",
+    "stream": "配信する",
+    "use_voice_activation": "音声検知を使用",
+    "request_to_speak": "発言をリクエスト",
+    "use_application_commands": "アプリコマンドを使用",
+    "use_embedded_activities": "アクティビティを使用",
+    "use_slash_commands": "スラッシュコマンドを使用",
+    "use_external_emojis": "外部の絵文字を使う",
+    "use_external_stickers": "外部のステッカーを使う",
+    "manage_permissions": "権限を管理",
+}
+
+# コマンド引数の内部名を、エラーで出す日本語ラベルに対応させる。
+ARGUMENT_LABELS: dict[str, str] = {
+    "member": "メンバー",
+    "user": "ユーザー",
+    "target": "対象",
+    "reason": "理由",
+    "duration": "期間",
+    "channel": "チャンネル",
+    "role": "ロール",
+    "message": "メッセージ",
+    "message_id": "メッセージ ID",
+    "backup_id": "バックアップ ID",
+    "number": "番号",
+    "announcement_id": "アナウンス番号",
+    "panel_id": "パネル ID",
+    "name": "名前",
+    "text": "本文",
+    "title": "タイトル",
+    "query": "検索語",
+    "action": "操作",
+    "state": "状態",
+    "enabled": "有効/無効",
+    "days": "日数",
+    "limit": "件数",
+    "amount": "数",
+    "count": "回数",
+    "time": "時刻",
+    "content": "内容",
+}
+
+
+def permission_label(name: str) -> str:
+    """権限の内部名を日本語ラベルにする（未知の名前はそのまま返す）。"""
+    return PERMISSION_LABELS.get(str(name), str(name))
+
+
+def argument_label(name: str) -> str:
+    """引数の内部名を日本語ラベルにする（未知の名前はそのまま返す）。"""
+    return ARGUMENT_LABELS.get(str(name), str(name))
+
+
 # `toggle` の `state` 引数の選択肢（スラッシュ）。プレフィックスは on/off を手入力できる。
 _ON_WORDS = frozenset({"on", "true", "1", "yes", "enable", "enabled", "オン", "有効"})
 _OFF_WORDS = frozenset({"off", "false", "0", "no", "disable", "disabled", "オフ", "無効"})
@@ -610,7 +701,7 @@ def channel_usable_problem(
             "manage_messages": "メッセージを管理する",
             "manage_channels": "チャンネルを管理する",
         }
-        return f"{channel.mention} で{labels.get(permission, permission)}権限がありません。"
+        return f"{channel.mention} で「{labels.get(permission, permission_label(permission))}」権限がありません。"
     return None
 
 
@@ -834,11 +925,13 @@ async def ensure_action(interaction: discord.Interaction, permission: str, *, ac
         await _respond(interaction, error_embed("操作できません", "この操作はサーバー内でのみ実行できます。"))
         return False
     if not member_has_permission(interaction.user, permission):
+        label = permission_label(permission)
         await _respond(
             interaction,
             error_embed(
                 f"{action_label}の権限がありません",
-                f"この操作には `{permission}` 権限が必要です。コマンドを実行できる人だけが確認を押せます。",
+                f"この操作には「{label}」権限が必要です。サーバー設定 → ロール で権限を付けるか、"
+                "権限を持つ人に実行を依頼してから、もう一度お試しください。",
             ),
         )
         return False

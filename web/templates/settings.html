@@ -36,8 +36,9 @@
   </dl>
 </details>
 
-<form method="post" action="/guilds/{{ guild.id }}/settings" class="stack" data-confirm="この内容で設定を保存しますか？" data-dirty-form id="settings-form">
+<form method="post" action="/guilds/{{ guild.id }}/settings" class="stack" data-confirm="権限に関わる設定を変更します。この内容で保存しますか？" data-confirm-sensitive='[name=admin_role_ids], [name=exempt_role_ids], [name=quarantine_role_id], [name=dry_run], [name=ai_moderation_enabled]' data-dirty-form id="settings-form">
   <input type="hidden" name="csrf" value="{{ csrf }}" />
+  <input type="hidden" name="revision" value="{{ settings.updated_at or '' }}" />
 
   <section class="card">
     <h2>厳しさ設定とお試し監視</h2>
@@ -128,12 +129,21 @@
   </section>
 
   <section class="card">
+    <p class="muted small"><a href="/guilds/{{ guild.id }}/features#glossary">用語集（Web と Discord の対応）</a></p>
     <h2>🤖 AI モデレーション（Jev AI）</h2>
-    <ul class="plain-list small">
-      <li>ローカル判定で何も検知しなかった投稿だけを、TypeSafe の Jev AI に送って悪質度を確かめます（<b>ローカル判定が主・AI は補助</b>）。</li>
-      <li>初期状態は <b>OFF</b> です。ON にしたサーバーだけが対象です。</li>
-      <li>AI のお試し監視は既定 <b>ON</b>（判定ログだけ残し、削除・危険度の加点もしません）。</li>
-    </ul>
+    <p class="small">
+      むずかしい設定はありません。ON にすると、<b>明らかに危ない投稿だけ</b>を外部の AI に確認して、見落としを減らします。
+      初期状態は OFF です。まずは「お試し監視」のまま様子を見てください。
+    </p>
+    <details>
+      <summary>仕組みと専門用語（Jev AI / TypeSafe / API キー）</summary>
+      <ul class="plain-list small">
+        <li>ローカル判定で何も検知しなかった投稿だけを、TypeSafe の Jev AI に送って悪質度を確かめます（<b>ローカル判定が主・AI は補助</b>）。</li>
+        <li>初期状態は <b>OFF</b> です。ON にしたサーバーだけが対象です。</li>
+        <li>AI のお試し監視は既定 <b>ON</b>（判定ログだけ残し、削除・危険度の加点もしません）。</li>
+        <li><b>Jev AI</b> は外部の判定サービス、<b>TypeSafe</b> はその提供元です。<b>API キー</b>は Bot の管理者が用意する接続用の鍵で、サーバーごとに設定するものではありません。</li>
+      </ul>
+    </details>
     <div class="alert alert-info small" role="status">
       <b>メンバーへの告知:</b>
       <ul>
@@ -150,7 +160,7 @@
       <input type="checkbox" name="ai_moderation_enabled" value="1" {{ 'checked' if settings.ai_moderation_enabled }} />
       <span>🤖 AI モデレーションを有効にする（このサーバーだけ・既定 OFF）</span>
     </label>
-    {% if not ai_available %}<p class="muted small">この Bot には API キー（<code>JEV_API_KEY</code>）が設定されていないため、AI 判定は動きません。</p>{% endif %}
+    {% if not ai_available %}<p class="muted small">この Bot には AI の接続キー（<code>JEV_API_KEY</code>）が設定されていないため、AI 判定は動きません。Bot の管理者に確認してください。</p>{% endif %}
     <label class="check">
       <input type="checkbox" name="ai_dry_run" value="1" {{ 'checked' if settings.ai_dry_run }} />
       <span>🧪 AI のお試し監視（判定ログのみ・削除も危険度の加点もしない）</span>

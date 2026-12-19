@@ -1259,6 +1259,7 @@ class Radar(commands.Cog):
     @hybrid_group(
         name="radar",
         description="サーバー防衛レーダー（新規参加者のリスク集約と確信度バンド）を設定します。",
+        aliases=["r"],
         invoke_without_command=True,
     )
     @commands.guild_only()

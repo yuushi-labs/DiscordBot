@@ -1303,7 +1303,9 @@ class Levels(commands.Cog):
         )
 
     # -- ユーザー向けコマンド -------------------------------------------------
-    @hybrid_command(name="rank", description="自分の（または指定したメンバーの）レベル・XP・順位を表示します。")
+    @hybrid_command(
+        name="rank", description="自分の（または指定したメンバーの）レベル・XP・順位を表示します。", aliases=["rk"]
+    )
     @app_commands.describe(member="表示するメンバー（省略すると自分）")
     @commands.guild_only()
     async def rank(self, ctx: commands.Context, member: discord.Member | None = None) -> None:

@@ -148,6 +148,8 @@
     }
     var search = toolbar.querySelector("[data-guild-filter-search]");
     var buttons = Array.prototype.slice.call(toolbar.querySelectorAll("[data-guild-filter]"));
+    var clearButton = toolbar.querySelector("[data-guild-filter-clear]");
+    var countNode = toolbar.querySelector("[data-guild-filter-count]");
     var empty = document.querySelector("[data-guild-filter-empty]");
     var params = new URLSearchParams(window.location.search);
     var mode = params.get("mode") === "present" || params.get("mode") === "absent" ? params.get("mode") : "all";
@@ -193,6 +195,12 @@
       if (empty) {
         empty.hidden = shown !== 0;
       }
+      if (countNode) {
+        countNode.textContent = shown + " 件";
+      }
+      if (clearButton) {
+        clearButton.hidden = !(needle || mode !== "all");
+      }
       buttons.forEach(function (button) {
         var active = button.getAttribute("data-guild-filter") === mode;
         button.classList.toggle("active", active);
@@ -214,6 +222,106 @@
         syncUrl();
       });
     });
+    if (clearButton) {
+      clearButton.addEventListener("click", function () {
+        if (search) {
+          search.value = "";
+        }
+        mode = "all";
+        update();
+        syncUrl();
+        if (search) {
+          search.focus();
+        }
+      });
+    }
+    update();
+  })();
+
+  // ロールパネル一覧の検索・状態フィルタ（パネルが多いとき目的の 1 件を探しやすくする）。
+  (function () {
+    var toolbar = document.querySelector("[data-panel-toolbar]");
+    var cards = Array.prototype.slice.call(document.querySelectorAll("[data-panel-card]"));
+    if (!toolbar || !cards.length) {
+      return;
+    }
+    var search = toolbar.querySelector("[data-panel-search]");
+    var buttons = Array.prototype.slice.call(toolbar.querySelectorAll("[data-panel-filter]"));
+    var sort = toolbar.querySelector("[data-panel-sort]");
+    var empty = document.querySelector("[data-panel-empty]");
+    var count = toolbar.querySelector("[data-panel-count]");
+    var mode = "all";
+    var originalOrder = new Map();
+    cards.forEach(function (card, index) {
+      originalOrder.set(card, index);
+    });
+
+    function applySort() {
+      if (!sort) {
+        return;
+      }
+      var order = sort.value;
+      var sorted = cards.slice().sort(function (left, right) {
+        if (order === "title") {
+          return (left.getAttribute("data-panel-title") || "").localeCompare(right.getAttribute("data-panel-title") || "", "ja");
+        }
+        if (order === "problem") {
+          var leftProblem = left.getAttribute("data-panel-status") === "problem" ? 0 : 1;
+          var rightProblem = right.getAttribute("data-panel-status") === "problem" ? 0 : 1;
+          if (leftProblem !== rightProblem) {
+            return leftProblem - rightProblem;
+          }
+        }
+        return originalOrder.get(left) - originalOrder.get(right);
+      });
+      var parent = cards[0].parentNode;
+      sorted.forEach(function (card) {
+        parent.appendChild(card);
+      });
+    }
+
+    function update() {
+      var needle = search ? search.value.trim().toLowerCase() : "";
+      var shown = 0;
+      cards.forEach(function (card) {
+        var name = card.getAttribute("data-panel-name") || "";
+        var status = card.getAttribute("data-panel-status") || "normal";
+        var matchName = !needle || name.indexOf(needle) !== -1;
+        var matchMode = mode === "all" || status === mode;
+        var visible = matchName && matchMode;
+        card.hidden = !visible;
+        if (visible) {
+          shown += 1;
+        }
+      });
+      if (empty) {
+        empty.hidden = shown !== 0;
+      }
+      if (count) {
+        count.textContent = shown + " 件";
+      }
+      buttons.forEach(function (button) {
+        var active = button.getAttribute("data-panel-filter") === mode;
+        button.classList.toggle("active", active);
+        button.setAttribute("aria-pressed", active ? "true" : "false");
+      });
+    }
+
+    if (search) {
+      search.addEventListener("input", update);
+    }
+    buttons.forEach(function (button) {
+      button.addEventListener("click", function () {
+        mode = button.getAttribute("data-panel-filter") || "all";
+        update();
+      });
+    });
+    if (sort) {
+      sort.addEventListener("change", function () {
+        applySort();
+        update();
+      });
+    }
     update();
   })();
 })();

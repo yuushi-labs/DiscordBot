@@ -14,6 +14,7 @@
 <div class="split">
   <form method="post" action="/guilds/{{ guild.id }}/welcome" class="stack" data-confirm="この内容でウェルカム設定を保存しますか？" data-dirty-form>
     <input type="hidden" name="csrf" value="{{ csrf }}" />
+    <input type="hidden" name="revision" value="{{ settings.updated_at or '' }}" />
 
     <section class="card">
       <h2>送信先と状態</h2>

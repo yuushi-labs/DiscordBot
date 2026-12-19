@@ -2,7 +2,7 @@
 
 **Discord 側の Cog と、将来の Web ダッシュボード（`web/`）の両方から使う共通ロジックを置く場所です。**
 
-> 第 1 弾・第 2 弾・第 3 弾（UX 改良と Web ダッシュボード）・第 4 弾（口コミ改善の追加対応）・第 5 弾（自己再起動 / 一般コマンドの ephemeral 設定）・第 6 弾（サーバーサイドセッション / ダッシュボード改善）・第 7 弾（Jev AI モデレーション）・第 8 弾（詳細監査ログ）・第 9 弾（レベル・XP）・第 10 弾（スティッキーメッセージ `sticky`）・第 11 弾の第 1 段階（サーバー構成バックアップ `backup`）・バックアップ第 2 段階（ドライラン差分表示）・バックアップ第 3 段階（安全モード復元）・第 11 弾の第 2 段階（不正 Bot 追加・外部 Bot/Webhook 監視 `bot_guard`）・第 13 弾（スターボード `starboard`）・分散スパム（クロスユーザー連投）とソルト対策・UX 第 4 弾（スティッキーの Embed 化・チケットパネルの本文編集）・第 15 弾（認証パネル `verify`）・第 16 弾（自動ボイスチャンネル `tempvoice`）・第 17 弾（タグ・抽選の Web 化と定期アナウンス `announce`）・第 18 弾（警告の累積オート処置 `warn_escalation`）・第 19 弾（`/setup` 司令塔 第 1 弾＝機能カタログ `setup_catalog`・一括プリフライト `setup_preflight`・ID 記録と理由残留 `setup_state`）・第 20 弾（サーバー防衛レーダー `defense_radar` 第 1 弾）に合わせて更新済み（**スキーマ v29**・59 テーブル。v20 は `rolepanel_panels.short_id`、v21 は `backup_restore_links`、v22 は `ticket_panels.title` / `description` の追加、v23 は `verify_settings` / `verify_challenges`、v24 は `tempvoice_settings` / `temp_voice_channels`、v25 は `announcements` の追加、v26 は `announcements.revision` / `last_sent_slot` の追加、v27 は `warn_rules` / `warn_rule_firings` の追加、v28 は `setup_assets` / `setup_blocked` の追加、v29 は `radar_settings` / `radar_bands` / `radar_incidents` / `radar_evidence` / `radar_join_events` / `radar_releases` / `radar_audit_logs` の追加）。サービスを追加・変更・削除したら、**同一コミット / PR 内で**このファイルを更新してください（[`../AGENTS.md`](../AGENTS.md) 第 1 章・第 2 章）。
+> 第 1 弾・第 2 弾・第 3 弾（UX 改良と Web ダッシュボード）・第 4 弾（口コミ改善の追加対応）・第 5 弾（自己再起動 / 一般コマンドの ephemeral 設定）・第 6 弾（サーバーサイドセッション / ダッシュボード改善）・第 7 弾（Jev AI モデレーション）・第 8 弾（詳細監査ログ）・第 9 弾（レベル・XP）・第 10 弾（スティッキーメッセージ `sticky`）・第 11 弾の第 1 段階（サーバー構成バックアップ `backup`）・バックアップ第 2 段階（ドライラン差分表示）・バックアップ第 3 段階（安全モード復元）・第 11 弾の第 2 段階（不正 Bot 追加・外部 Bot/Webhook 監視 `bot_guard`）・第 13 弾（スターボード `starboard`）・分散スパム（クロスユーザー連投）とソルト対策・UX 第 4 弾（スティッキーの Embed 化・チケットパネルの本文編集）・第 15 弾（認証パネル `verify`）・第 16 弾（自動ボイスチャンネル `tempvoice`）・第 17 弾（タグ・抽選の Web 化と定期アナウンス `announce`）・第 18 弾（警告の累積オート処置 `warn_escalation`）・第 19 弾（`/setup` 司令塔 第 1 弾＝機能カタログ `setup_catalog`・一括プリフライト `setup_preflight`・ID 記録と理由残留 `setup_state`）・第 20 弾（サーバー防衛レーダー `defense_radar` 第 1 弾）に合わせて更新済み（**スキーマ v30**・59 テーブル。v20 は `rolepanel_panels.short_id`、v21 は `backup_restore_links`、v22 は `ticket_panels.title` / `description` の追加、v23 は `verify_settings` / `verify_challenges`、v24 は `tempvoice_settings` / `temp_voice_channels`、v25 は `announcements` の追加、v26 は `announcements.revision` / `last_sent_slot` の追加、v27 は `warn_rules` / `warn_rule_firings` の追加、v28 は `setup_assets` / `setup_blocked` の追加、v29 は `radar_settings` / `radar_bands` / `radar_incidents` / `radar_evidence` / `radar_join_events` / `radar_releases` / `radar_audit_logs` の追加、v30 は `rolepanel_panels.updated_at` の追加）。サービスを追加・変更・削除したら、**同一コミット / PR 内で**このファイルを更新してください（[`../AGENTS.md`](../AGENTS.md) 第 1 章・第 2 章）。
 
 ## この層に置くもの
 
@@ -38,12 +38,12 @@
 
 | ファイルパス | 機能概要 | 主に扱うテーブル | 利用元（Cog / Web） | 備考 |
 | --- | --- | --- | --- | --- |
-| `services/database.py` | SQLite 接続・PRAGMA・マイグレーション・トランザクション・`VACUUM INTO` バックアップ | 全テーブル / `schema_version` | 全 Cog / Web | 接続の唯一の入口（スキーマ v29）。`backup_to()` は独立した接続で実行し、共有の書き込みロックを長時間占有しない |
+| `services/database.py` | SQLite 接続・PRAGMA・マイグレーション・トランザクション・`VACUUM INTO` バックアップ | 全テーブル / `schema_version` | 全 Cog / Web | 接続の唯一の入口（スキーマ v30）。`backup_to()` は独立した接続で実行し、共有の書き込みロックを長時間占有しない |
 | `services/update.py` | 自己更新（`git pull --ff-only` の実行と結果分類、`requirements*.txt` / `constraints.txt` 変更時の `pip install`、`.env.example` に増えた項目の `.env` への自動追記） | なし | `cogs/owner.py`（`/update`）・`main.py`（起動時の `sync_env_at_startup()`） | Discord 非依存。失敗理由を日本語に分類し、成功時だけ再起動する。`.env` は既存の値を変えず、差分が無ければ書き換えない |
 | `services/bot_bridge.py` | Bot → Web のスナップショット（ギルド名・チャンネル（`type` / `private` / `nsfw` / `restricted`）・ロール・レイテンシ・稼働時間・ゲートウェイ接続）と、Web → Bot の**操作ランナー**（`backup.create`・`config.changed`）。**鮮度付きの稼働状態 `snapshot_status()`**（更新が 90 秒超で `stale: True`・実効 `ready: False`、ゲートウェイ切断も `ready: False`）。`discord` 非依存 | なし（メモリ） | `main.py` / `web/` | 同一プロセスで動く Web が Bot のライブ状態を参照し、ライブ状態が要る操作（手動バックアップの作成）と設定キャッシュの破棄を Bot 側で実行するためのブリッジ。Bot 未起動のときは `BotUnavailable` |
 | `services/command_stats.py` | コマンド実行の日別集計（成功 / 失敗） | `command_stats` | `main.py` / `web/` | 統計画面の「よく使うコマンド」の元データ |
 | `services/analytics.py` | 検知・処罰・チケット・利用状況の集計（日別・内訳・担当者別） | `detections` / `punishments` / `tickets` ほか（読取） | `web/` | Web 統計画面と API の集計 |
-| `services/dashboard.py` | Web からの設定変更監査ログの記録・一覧と、各サービスが受け取る監査ペイロード（`dict[str, object]`）を `record_with_conn` の型へ変換する `audit_detail` / `audit_actor_id` / `audit_guild_id`（`detail` は JSON にできる形へ、`actor_id` / `guild_id` は数値でない値を捨てる） | `dashboard_audit_logs` | `web/`・`services/rolepanel.py` / `services/tickets.py` / `services/tempvoice.py` / `services/verify.py` / `services/welcome.py` | 誰がいつ何を変えたかを残す。監査ログの記録で設定の保存を失敗させない（変換は記録側で行う） |
+| `services/dashboard.py` | Web からの設定変更監査ログの記録・一覧（キーワード・期間・ページング）と、各サービスが受け取る監査ペイロード（`dict[str, object]`）を `record_with_conn` の型へ変換する `audit_detail` / `audit_actor_id` / `audit_guild_id`（`detail` は JSON にできる形へ、`actor_id` / `guild_id` は数値でない値を捨てる）。`action_label` は `settings.update` などの内部キーを画面用の日本語ラベルにする | `dashboard_audit_logs` | `web/`・`services/rolepanel.py` / `services/tickets.py` / `services/tempvoice.py` / `services/verify.py` / `services/welcome.py` | 誰がいつ何を変えたかを残す。監査ログの記録で設定の保存を失敗させない（変換は記録側で行う） |
 | `services/sessions.py` | Web ダッシュボードのサーバーサイドセッション（保存・取得・削除・期限切れ掃除・署名鍵の解決） | `web_sessions` / `app_meta` | `web/` | Cookie には短い `session_id` だけ。`SESSION_SECRET` 未設定時は DB と同じディレクトリの `.session_secret`（既定 `data/.session_secret`・`0600`。旧 `app_meta` の鍵は移行して削除）に一度だけ生成した鍵を保存し、再起動後も維持する。ファイルを書き込めない環境では `app_meta` に保存するフォールバックがある（その場合だけ鍵が DB に含まれる）。アクセストークンは **`enc:v2:`**（AES-256-GCM。鍵は HKDF-SHA256 でセッション秘密 + salt から導出、AAD に接頭辞と salt）で保存し、nonce は毎回 `os.urandom(12)`。旧 `enc:v1:`（HMAC-XOR）と平文は**復号しない・書き換えない**（案A クリーン切替。該当セッションは再ログイン）。空でないトークンに鍵が無いときは平文を返さず `ValueError`。**旧版（`enc:v1:`）へ切り戻す前に `web_sessions` を空にする**（旧版は `enc:v2:` の値を平文と誤認して `enc:v1:` で包み直すため。全セッション失効→再ログインで復旧する） |
 | `services/tuning.py` | 既定値（Heat 配点・しきい値・プリセット倍率・レイド/Anti-Nuke 閾値など）を 1 か所に集約 | なし | 全サービス | SPEC 9.4・第 11 章 #1/#3/#13 で確定（2026-12-18）。変更はここ・テスト・SPEC 9.4 を同時に更新する。ギルド単位の上書きは `overrides` で行う |
 | `services/settings_validation.py` | ギルド設定の入力検証・正規化を 1 か所に集約（ID・数値・上書き・プリセット切替時のしきい値正規化・AI 設定の範囲検証・設定ペイロードの純粋検証・`/setup` 数値 Modal の入力）。既存の入口ごとのエラーメッセージを維持 | なし | `web/`・`services/guild_settings.py`・`services/logging.py`・`services/levels.py`・`cogs/setup/` | Discord 非依存。Web と Cog で同じ基準を使う。`guild_settings` は `check_ai_*` / `validate_overrides` / `_coerce_id` などの既存名を互換のため再輸出する |
@@ -62,11 +62,11 @@
 | `services/antispam.py` | メッセージ 1 件のスパムシグナル（招待・リンク・メンション・絵文字・連投・類似文）と、末尾ソルト（ランダム文字列）を除いた核の類似判定、チャンネル単位の複数人分散スパム（クロスユーザー連投）— 純粋関数 | なし | `cogs/antiraid/` / Web | Discord 非依存。短文は厳しい閾値（0.9）のまま、核が長いときだけ緩い閾値（0.8）を使う |
 | `services/raid.py` | 参加急増（レイド）判定・JoinGate 条件判定 — 純粋関数 | なし | `cogs/antiraid/` / Web | Discord 非依存 |
 | `services/antinuke.py` | 監査ログの危険操作判定（大量削除・大量 BAN/Kick・管理者付与）— 純粋関数 | なし | `cogs/antiraid/` / Web | Discord 非依存 |
-| `services/moderation.py` | 警告・処罰履歴の記録 / 照会、タイムアウト上限クランプ | `punishments` | `cogs/admin/` / `cogs/antiraid/` / Web | 履歴は新しい順 |
+| `services/moderation.py` | 警告・処罰履歴の記録 / 照会（キーワード・期間・ページング）、タイムアウト上限クランプ | `punishments` | `cogs/admin/` / `cogs/antiraid/` / Web | 履歴は新しい順 |
 | `services/warn_escalation.py` | 警告の累積オート処置（ルールのしきい値・対象期間・処置・ON/OFF の CRUD、警告回数の集計、発動する**1 ルール**の選択、同じルールを同じ人に一度だけ発動する確保 `claim()` と結果の記録 `finish()`） | `warn_rules` / `warn_rule_firings` | `cogs/admin/`（`/warn` のあと・`/warnrule`）/ Web（機能設定の警告ルール画面） | Discord 非依存。作成しただけでは OFF（明示 opt-in）。しきい値はギルド内で一意。条件を満たす未発動のルールのうち**いちばん高いしきい値**（同点は重い処置）を 1 つだけ選び、`UNIQUE (guild_id, rule_id, user_id)`（`status != 'failed'` の部分索引）で**二重処置しない**（同時の警告でも確保できた 1 件だけが実行）。処置の可否（サーバー所有者・Bot・管理者/除外ロール・階層・Bot の権限・ドライラン）は Cog 側が確かめ、見送り・失敗の理由も `finish()` で残す（fail-closed）。ルールの変更は `revision` で世代を持つ |
 | `services/defense_radar.py` | サーバー防衛レーダー（第 1 弾）。ギルドごとの設定（opt-in 既定 OFF・シャドウ運用 既定 ON・プリセット・除外ロール・ログ/通知先・猶予時間・シグナル別の重み・カテゴリ上限）とバンド（低 / 中 / 高 のしきい値・動作・継続時間・自動解除・Mod 承認・通知先）、参加記録からの採点（0〜100・カテゴリ上限・24 時間の時間減衰・根拠の内訳）、インシデントの集約と要確認キュー、判断の確保（`claim`）とフィードバック、時間付き隔離の解除予定、シミュレーションプレビュー、監査ログ | `radar_settings` / `radar_bands` / `radar_incidents` / `radar_evidence` / `radar_join_events` / `radar_audit_logs` | `cogs/radar.py` / Web（機能設定の防衛レーダー画面） | Discord 非依存。`enabled` と `shadow_mode` の既定（OFF / ON）を守り、シャドウ運用・バンド OFF・猶予時間内・`antiraid` ロックダウン中・`verify` 待ち・隔離/タイムアウト中は**処置しない**（`action_plan()`。キック / BAN は動作に無い）。同一ユーザー・同一時間窓は `UNIQUE (guild_id, user_id, window_key)` で 1 件に集約し、証拠は `radar_evidence` に追記するだけ（冪等）。しきい値は保存時に `低 < 中 < 高` を検証し、真偽値は `coerce_bool` で厳密に読む（`"false"` を True にしない）。設定の変更は `revision` で世代を持ち、`expected_revision` で同時編集を検出する。`claim()` は同時押しに 1 人だけ勝たせ、`radar_releases` の期限到来分を Cog が解除する。`action_config_problem()` は有効なバンドの処置を Bot が実行できる構成か（権限・隔離ロールの階層）を確かめ、Cog / Web は保存の前に `validate_actions=True` で検証する（Web は Bot のスナップショットで検証し、スナップショットが無いときの有効化は拒否。fail-closed） |
 | `services/punishment_notice.py` | 処罰内容を対象メンバーへ伝える DM の文面（サーバー名・処置・検知項目・スタッフ連絡先）を組み立てる — 純粋関数 | なし | `cogs/antiraid/` | Discord 非依存・マークダウン無効化と長さ制限込み |
-| `services/detections.py` | 荒らし検知ログの記録と誤検知解除（`released_at` は一度きり）、解除済みの古いアラートで処置を誤解除しないための `has_newer()`（同じ人により新しい、実際にタイムアウト・隔離をかけた検知があるか。お試し監視・解除済み・警告だけの検知は数えない） | `detections` | `cogs/antiraid/` / Web | 解除 Button の状態 |
+| `services/detections.py` | 荒らし検知ログの記録と誤検知解除（`released_at` は一度きり）、キーワード・期間・ページング付きの一覧と総件数、解除済みの古いアラートで処置を誤解除しないための `has_newer()`（同じ人により新しい、実際にタイムアウト・隔離をかけた検知があるか。お試し監視・解除済み・警告だけの検知は数えない） | `detections` | `cogs/antiraid/` / Web | 解除 Button の状態 |
 | `services/setup_sessions.py` | `/setup` ウィザードの進行状態（`message.id` キー、JSON ドラフト） | `setup_sessions` | `cogs/setup/` | `cog_unload()` 時に最終更新から 24 時間を超えた行を掃除 |
 | `services/lockdown.py` | 緊急ロックダウンの復旧情報（ギルド単位で 1 件、変更前の `@everyone` 送信権限） | `lockdowns` | `cogs/antiraid/` / Web | パネル送信の成否に依存せず先に永続化 |
 | `services/slowmode.py` | 分散スパム検知時の一時スローモード（元の秒数の保存・クールダウン・復元予定時刻の判定） | `channel_guards` | `cogs/antiraid/` | Discord 非依存。`channel.edit` は Cog 側。再起動後も `due()` で復元できる |
@@ -77,10 +77,10 @@
 | `services/timeutil.py` | ISO 8601 日時の解釈・UTC 正規化・期限比較・秒数のクランプ — 純粋関数 | なし | `services/polls.py` / `services/giveaway.py` / `services/reminders.py` | Discord 非依存。`+09:00` などの表記揺れでも期限判定を誤らない |
 | `services/search.py` | LIKE 検索のワイルドカード（`%` `_`）を無効化するパターン生成 — 純粋関数 | なし | `services/detections.py` / `services/moderation.py` / `services/dashboard.py` | SQL 側は `LIKE ? ESCAPE '\\'` |
 | `services/duration.py` | 期間文字列（`10m` / `2h` / `1d` / `1h30m`）の解析と日本語表示 — 純粋関数 | なし | `cogs/reminders.py` / `cogs/giveaway.py` / Web | Discord 非依存 |
-| `services/rolepanel.py` | ロールパネルの設定（タイトル・説明・モード・対象ロール・専用ID）と、選択されたロールの付け外し計画、再投稿・編集・削除 | `rolepanel_panels` | `cogs/rolepanel/` / Web | 専用IDはギルド内で一意（採番はトランザクション内の `MAX+1`）。検索は `(guild_id, short_id)` の複合条件。ロールの付け外し自体は Discord 側。`plan_toggle` で複数選択を一括処理 |
+| `services/rolepanel.py` | ロールパネルの設定（タイトル・説明・モード・対象ロール・専用ID）と、選択されたロールの付け外し計画、再投稿・編集・削除 | `rolepanel_panels` | `cogs/rolepanel/` / Web | 専用IDはギルド内で一意（採番はトランザクション内の `MAX+1`）。検索は `(guild_id, short_id)` の複合条件。ロールの付け外し自体は Discord 側。`plan_toggle` で複数選択を一括処理。`update_panel` は `expect_updated_at`（画面を開いた時点の `updated_at`）で同時編集を検出する |
 | `services/verify.py` | 認証パネル（Verify）の設定（opt-in 既定 OFF・認証方式 `button`/`math`・投稿先・認証済みロール・任意の未認証ロール・タイトル/説明）と、計算問題の出題・照合 | `verify_settings` / `verify_challenges` | `cogs/verify.py` / `web/`（機能設定の認証画面） | Discord 非依存。`get_settings` は未保存なら既定値（`enabled=False`）を返し書き込まない。`save_settings` は `expect_updated_at` で同時編集を検出し、認証済み/未認証ロールの同一指定を拒否。`set_enabled` / `set_panel_message` は条件付き UPDATE。計算問題は `make_problem`（純粋関数）で作り、`submit_answer` が正解・不正解（3 回で上限）・期限切れ（10 分）を 1 つのトランザクションで判定して出題を消す。危険な権限・Bot 階層・チャンネル上書き・予約ロールの検証は Cog（`cogs/ui.py`）と Web（`services/role_validation.py`）が行い、この層は Discord の型を持たない |
 | `services/tempvoice.py` | 自動ボイスチャンネル（Temp Voice）の設定（opt-in 既定 OFF・ハブ VC・カテゴリ・パネル投稿先・部屋名テンプレート・人数制限・同時部屋数の上限・空室の自動削除・起動時の孤児掃除）と、いま生きている部屋の記録（部屋主・パネルの位置・ロック/非表示）。部屋名の生成・上限判定・次の部屋主の選び方は純粋関数 | `tempvoice_settings` / `temp_voice_channels` | `cogs/tempvoice/` / `web/`（機能設定の自動ボイス画面） | Discord 非依存。`temp_voice_channels` は `(guild_id, owner_id)` の一意索引で 1 人 1 部屋を DB でも守る。`remove_room()` は行を消せた 1 回だけ `True` を返すが、**呼ぶのは Discord の削除が成功（または NotFound）したことを確かめてから**（消せない部屋の記録を先に消さない）。`claim_owner()` は条件付き UPDATE で同時押しに 1 人だけ勝たせる。`save_settings` は `expect_updated_at` で同時編集を検出 |
-| `services/welcome.py` | 入退室メッセージ・Embed タイトル/カラー・自動ロールの設定とプレースホルダー置換 | `welcome_settings` | `cogs/welcome.py` / Web | `{user}` `{mention}` `{server}` `{count}` |
+| `services/welcome.py` | 入退室メッセージ・Embed タイトル/カラー・自動ロールの設定とプレースホルダー置換 | `welcome_settings` | `cogs/welcome.py` / Web | `{user}` `{mention}` `{server}` `{count}`。Web の保存は `updated_at` を revision として使い、画面を開いた後に他の人が保存していたら上書きしない |
 | `services/tickets.py` | チケットパネル（タイトル・説明文・サポートロール）・チケット状態・連番・担当者の決定/解除・会話ログ（Transcript）・チャンネル名 | `ticket_panels` / `tickets` | `cogs/tickets/` / Web | 1 人 1 件の重複制限・担当の付け外し・`force` で管理者解除・パネルの照会（`get_panel` / `get_panel_by_channel` / `list_panels`）は `db.read()` で他のタスクの未コミット行を見ない・タイトル/説明文は `clean_title` / `clean_description` で検証（`clean_title` は空なら既定のタイトルを返し、`clean_description` は空文字を返す＝表示時に `panel_text` が既定の案内文を使う）。送信先の公開チェックは Cog 側（`cogs/ui.py` の `private_log_channel_problem`）で送信の直前に再確認する  診断用に `list_all_panels()`（一覧の上限を掛けずにすべて返す）も持つ（51 件以上のパネルを「投稿なし」と誤判定しない）。 |
 | `services/polls.py` | 投票の作成・投票（単一/複数）・自分の投票確認・取り消し・集計・自動締切（`ends_at`） | `polls` / `poll_votes` | `cogs/polls.py` / Web | 選択肢は最大 5 個（`a`〜`e`）。`duration` 付きは期限で自動締切 |
 | `services/reminders.py` | リマインダーの登録・一覧・取消・期限判定・送信済み記録・DM 指定・スヌーズ・完了 | `reminders` | `cogs/reminders.py` / Web | スヌーズは既存の完了と新規作成を 1 トランザクションで行う |
@@ -91,7 +91,7 @@
 | `services/tools.py` | サイコロ・候補選択・コイントス・Embed 内容の検証 — 純粋関数 | なし | `cogs/tools.py` / Web | Discord 非依存 |
 | `services/info.py` | DB 応答時間・処罰件数の集計・稼働時間の表示 | `punishments`（読取） | `cogs/info.py` / Web | `/ping` `/userinfo` 用 |
 
-## テーブル対応（スキーマ v29・59 テーブル）
+## テーブル対応（スキーマ v30・59 テーブル）
 
 | テーブル | 所有サービス | 用途 |
 | --- | --- | --- |
@@ -174,7 +174,7 @@
 | `await close()` | 接続を閉じる |
 | `conn` | `aiosqlite.Connection`（未接続なら例外） |
 | `connected` | 接続済みかどうか |
-| `await schema_version()` | 現在のスキーマバージョン（v29。最新は `services/database.py` の `SCHEMA_VERSION`） |
+| `await schema_version()` | 現在のスキーマバージョン（v30。最新は `services/database.py` の `SCHEMA_VERSION`） |
 | `await pragma(name)` | PRAGMA の値を文字列で取得 |
 | `await backup_to(path)` | WAL 中の DB を 1 ファイルへ複製 |
 | `transaction()` | 接続単位で排他した書き込みトランザクション。`async with db.transaction() as conn:` で `BEGIN IMMEDIATE` 〜 `commit()` / `rollback()` を 1 本のロックで直列化する（内部で `commit()` するサービス関数の書き込みは巻き戻せない点に注意） |
@@ -455,7 +455,8 @@
 | --- | --- |
 | `await record(db, ...)` | 履歴を 1 件記録し ID を返す |
 | `await history_for_user(db, guild_id, user_id, *, limit)` | ユーザー単位の履歴（新しい順） |
-| `await recent(db, guild_id, *, limit)` | ギルド全体の最近の履歴 |
+| `await recent(db, guild_id, *, limit, query=None, since=None, offset=0)` | ギルド全体の履歴（キーワード・期間・ページング） |
+| `await count(db, guild_id, *, query=None, since=None)` | 絞り込み条件に合う総件数（ページングの表示用） |
 | `await enforced_actions(db, guild_id, user_id, *, limit)` | 過去に実行した処置の種類（初回 BAN の抑止に使用） |
 | `clamp_timeout_seconds(seconds)` / `clamp_timeout_minutes(minutes)` | 28 日上限にクランプ |
 | `expiry_after(seconds, *, now)` | 有効期限の ISO 文字列 |
@@ -512,7 +513,8 @@
 | `await get(db, detection_id)` | 検知を取得 |
 | `await mark_released(db, detection_id, released_by)` | 一度きりの解除（成功したら `True`） |
 | `await release_and_reset_heat(db, detection_id, *, guild_id, user_id, released_by)` | 解除と Heat のリセットを 1 トランザクションで行う（Web と Bot の解除で共用） |
-| `await recent(db, guild_id, *, limit)` | 最近の検知 |
+| `await recent(db, guild_id, *, limit, query=None, since=None, offset=0)` | 最近の検知（キーワード・期間・ページング） |
+| `await count(db, guild_id, *, query=None, since=None)` | 絞り込み条件に合う検知の総件数 |
 
 ## services/setup_sessions.py — ウィザード進行状態
 
@@ -961,7 +963,9 @@
 | 関数 | 説明 |
 | --- | --- |
 | `record(db, guild_id, actor, action, detail)` | 監査ログを 1 件追加 |
-| `list_logs(db, guild_id=None, limit=50)` | 新しい順に一覧（ギルド省略で全件） |
+| `list_logs(db, guild_id=None, *, limit=50, query=None, since=None, offset=0)` | 新しい順に一覧（キーワード・期間・ページング。ギルド省略で全件） |
+| `count_logs(db, guild_id=None, *, query=None, since=None)` | 絞り込み条件に合う総件数 |
+| `action_label(action)` | `settings.update` などの内部キーを日本語ラベルにする（未知のキーはそのまま） |
 
 ## services/info.py — 情報・統計
 

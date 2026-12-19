@@ -650,7 +650,7 @@ async def test_panel_refuses_a_channel_the_runner_cannot_post_in(bot):
     await cog.panel.callback(cog, ctx, None, None, None, None, None)
 
     text = _embed_text(_reply_embed(ctx))
-    assert "投稿する権限がありません" in text
+    assert "「投稿する」権限がありません" in text
     channel.send.assert_not_awaited()
 
 

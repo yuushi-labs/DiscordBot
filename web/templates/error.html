@@ -23,5 +23,17 @@
     {% if retry_after is not none %}<span class="muted small">約 {{ retry_after }} 秒待ってから、もう一度お試しください。</span>{% endif %}
   </div>
   <p class="muted small">{{ guidance }}</p>
+  {% if csrf_retry %}
+  <form method="post" action="{{ csrf_retry.action }}" class="stack">
+    <input type="hidden" name="csrf" value="{{ csrf }}" />
+    {% for name, value in csrf_retry.fields %}
+    <input type="hidden" name="{{ name }}" value="{{ value }}" />
+    {% endfor %}
+    <div class="actions">
+      <button class="button button-primary" type="submit">入力内容を保持したまま保存し直す</button>
+      <span class="muted small">安全のための確認だけが切れていました。入力内容は消えていません。</span>
+    </div>
+  </form>
+  {% endif %}
 </section>
 {% endblock %}

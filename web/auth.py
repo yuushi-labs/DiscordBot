@@ -20,7 +20,7 @@ import json
 import secrets
 from dataclasses import dataclass, field
 from typing import Any, Protocol
-from urllib.parse import urlencode
+from urllib.parse import unquote, urlencode
 
 import httpx
 
@@ -33,6 +33,9 @@ MANAGE_GUILD = 0x20
 STATE_TTL_SECONDS = 60 * 10
 COOKIE_NAME = "moriq_dashboard"
 STATE_COOKIE_NAME = "moriq_oauth_state"
+# ログイン後に戻るページ（`next`）。外部サイトへのオープンリダイレクトを防ぐため相対パスだけを受け付ける。
+NEXT_COOKIE_NAME = "moriq_login_next"
+NEXT_TTL_SECONDS = 60 * 10
 # 旧ブランド名の Cookie。読み取りだけ受け付け、次のログインで新しい名前に移行する。
 LEGACY_COOKIE_NAME = "pickle_dashboard"
 LEGACY_STATE_COOKIE_NAME = "pickle_oauth_state"
@@ -43,6 +46,8 @@ __all__ = [
     "COOKIE_NAME",
     "LEGACY_COOKIE_NAME",
     "LEGACY_STATE_COOKIE_NAME",
+    "NEXT_COOKIE_NAME",
+    "NEXT_TTL_SECONDS",
     "SESSION_TTL_SECONDS",
     "STATE_COOKIE_NAME",
     "STATE_TTL_SECONDS",
@@ -117,6 +122,22 @@ def state_is_valid(cookie_value: str | None, query_value: str | None) -> bool:
         return False
     # 非 ASCII の値でも例外にしない（compare_digest は str 同士で非 ASCII を受け付けない）。
     return hmac.compare_digest(str(cookie_value).encode("utf-8"), str(query_value).encode("utf-8"))
+
+
+def safe_next(value: str | None) -> str:
+    """ログイン後の戻り先を安全な相対パスに正規化する（外部 URL・プロトコル相対を拒否）。"""
+    if not value:
+        return "/"
+    text = str(value).strip()
+    # Cookie は `/` を含む値を自動で引用符で囲むため、保存された引用符を外す。
+    if len(text) >= 2 and text[0] == '"' and text[-1] == '"':
+        text = text[1:-1]
+    text = unquote(text)
+    if not text.startswith("/") or text.startswith("//") or "\\" in text:
+        return "/"
+    if any(ord(char) < 0x20 for char in text):
+        return "/"
+    return text
 
 
 def manageable_guilds(guilds: list[dict[str, Any]]) -> list[dict[str, Any]]:

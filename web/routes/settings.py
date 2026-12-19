@@ -41,6 +41,17 @@ def _error_redirect(path: str, guild_id: int, message: str):
     return _redirect(f"/guilds/{guild_id}/{path}?error={quote(message)}{suffix}")
 
 
+CONFLICT_MESSAGE = "他の人が先に設定を保存しました。最新の内容を確認して、もう一度保存してください。"
+
+
+def _stale_revision(current: guild_settings.GuildSettings | welcome.WelcomeSettings, payload: dict[str, Any]) -> bool:
+    """画面を開いた時点の `updated_at` と保存対象がずれていないか（未指定は従来どおり許可）。"""
+    revision = payload.pop("revision", None)
+    if revision in (None, ""):
+        return False
+    return str(revision) != str(current.updated_at or "")
+
+
 def create_router(deps: WebDeps) -> APIRouter:
     router = APIRouter()
     page_session = deps.page_session
@@ -157,6 +168,8 @@ def create_router(deps: WebDeps) -> APIRouter:
         guild = await write_guild_access(session, guild_id)
         database = db(request)
         current = await guild_settings.get_settings(database, guild_id)
+        if _stale_revision(current, payload):
+            return _error_redirect("settings", guild_id, CONFLICT_MESSAGE)
         # 厳しさ設定を変える送信では、クライアント JS が書き換えるはずのしきい値を
         # サーバー側でもそろえる（JS が届かない送信で選んだプリセットが効かなくなるのを防ぐ）。
         normalize_preset_thresholds(current, payload)
@@ -291,6 +304,8 @@ def create_router(deps: WebDeps) -> APIRouter:
                 fields["auto_role_ids"] = _require_int_list(payload.get("auto_role_ids"), field_name="自動付与ロール")
             fields["enabled"] = form.get("enabled") in ("1", "true", "on", "yes")
             current = await welcome.get_settings(database, guild_id)
+            if _stale_revision(current, payload):
+                return _error_redirect("welcome", guild_id, CONFLICT_MESSAGE)
             # 並び順だけが違う送信は「変更なし」として捨てる（同時に入った変更を上書きしない）。
             if "auto_role_ids" in fields and role_validation.ids_equal(fields["auto_role_ids"], current.auto_role_ids):
                 fields.pop("auto_role_ids")
@@ -399,6 +414,7 @@ def create_router(deps: WebDeps) -> APIRouter:
             "ai_out_heat": settings.ai_out_heat,
             "ai_out_action": settings.ai_out_action,
             "ai_min_confidence": settings.ai_min_confidence,
+            "updated_at": settings.updated_at,
         }
 
     @router.put("/api/guilds/{guild_id}/settings")
@@ -416,6 +432,8 @@ def create_router(deps: WebDeps) -> APIRouter:
                 raise HTTPException(status_code=400, detail=f"{key} は配列で指定してください。")
         database = db(request)
         current = await guild_settings.get_settings(database, guild_id)
+        if _stale_revision(current, payload):
+            raise HTTPException(status_code=409, detail=CONFLICT_MESSAGE)
         # 厳しさ設定を変える送信では、画面の保存と同じく、旧プリセットの値のままで届いた
         # しきい値を上書きとして固定しない（設定を GET して PUT し直す使い方でプリセットが
         # 効かなくなるのを防ぐ）。入力し直した値だけを上書きとして残す。
@@ -504,6 +522,7 @@ def create_router(deps: WebDeps) -> APIRouter:
             "embed_color": current.embed_color,
             "auto_role_ids": current.auto_role_ids,
             "enabled": current.enabled,
+            "updated_at": current.updated_at,
         }
 
     @router.put("/api/guilds/{guild_id}/welcome")
@@ -517,6 +536,8 @@ def create_router(deps: WebDeps) -> APIRouter:
         guild = await write_guild_access(session, guild_id)
         database = db(request)
         current = await welcome.get_settings(database, guild_id)
+        if _stale_revision(current, payload):
+            raise HTTPException(status_code=409, detail=CONFLICT_MESSAGE)
         try:
             fields: dict[str, Any] = {}
             if "channel_id" in payload:

@@ -40,6 +40,17 @@ def _interaction(bot, *, user, guild, message=None, channel=None):
     )
 
 
+def test_confirm_embed_marks_the_reason_as_optional():
+    from cogs.admin.confirm import confirm_embed
+
+    embed = confirm_embed("ban_confirm", {"user_id": 7, "reason": "荒らし"})
+    assert embed.description is not None
+    assert "対象: <@7>" in embed.description
+    assert "処置: BAN" in embed.description
+    assert "理由: 荒らし" in embed.description
+    assert "理由は任意" in embed.description
+
+
 async def test_reason_modal_updates_confirm_embed_without_message(bot, db):
     """Modal 送信で interaction.message が無くても、確認 Embed の理由が更新される。"""
     await view_state.save(

@@ -43,6 +43,7 @@ from web.helpers import (
     STAGE_LABELS,
     avatar_url,
     build_invite_url,
+    format_datetime,
     guild_icon_url,
 )
 from web.log import logger
@@ -190,6 +191,10 @@ class WebDeps:
     async def page_session(self, request: Request) -> Session:
         session = await self.current_session(request)
         if session is None:
+            # ログイン後に元のページへ戻れるよう、戻り先を Cookie に預ける
+            # （URL に積むと、共有・ブックマーク時に他人の戻り先まで持ち運ばれる）。
+            target = request.url.path + (f"?{request.url.query}" if request.url.query else "")
+            request.state.login_next = target
             raise HTTPException(status_code=302, headers={"Location": "/login"})
         return session
 
@@ -276,10 +281,31 @@ class WebDeps:
     def check_csrf(self, request: Request, session: Session, payload: dict[str, Any] | None = None) -> None:
         token = request.headers.get("x-csrf-token") or (payload or {}).get("csrf")
         if not token or not hmac.compare_digest(str(token).encode("utf-8"), str(session.csrf).encode("utf-8")):
+            # 画面のフォームなら、送信値をエラー画面に hidden で持ち越し、
+            # 新しい CSRF トークンで「入力し直さずに再送」できるようにする（API は JSON を返す）。
+            if not request.url.path.startswith("/api/"):
+                fields: list[tuple[str, str]] = []
+                # 複数選択（`getlist`）も落とさない。Starlette は解析済みのフォームを
+                # `request._form` に保持しているため、multi_items があればそちらを使う。
+                parsed = getattr(request, "_form", None)
+                if parsed is not None and hasattr(parsed, "multi_items"):
+                    items = parsed.multi_items()
+                else:
+                    items = (payload or {}).items()
+                for key, value in items:
+                    if key == "csrf":
+                        continue
+                    if isinstance(value, str | int | float) and len(fields) < 200:
+                        fields.append((str(key), str(value)[:2000]))
+                request.state.csrf_retry = {
+                    "action": request.url.path + (f"?{request.url.query}" if request.url.query else ""),
+                    "fields": fields,
+                }
             raise HTTPException(
                 status_code=403,
                 detail=(
-                    "画面を開いたまま時間が経ちました。お手数ですが、画面を再読み込みして、もう一度入力してください。"
+                    "画面を開いたまま時間が経ちました。画面を再読み込みするか、下のボタンで"
+                    "入力内容を保持したまま保存し直してください。"
                     "（安全のための確認に失敗しました）"
                 ),
             )
@@ -338,6 +364,7 @@ class WebDeps:
                 "asset_version": self.version,
                 "guild_icon_url": guild_icon_url,
                 "avatar_url": avatar_url(session.user_id, session.avatar),
+                "format_dt": format_datetime,
                 **context,
             },
         )

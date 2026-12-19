@@ -17,6 +17,7 @@ from cogs.ui import (
     tempvoice_room_ids,
     warning_embed,
 )
+from config.settings import derive_dashboard_url
 from services import levels as levels_service
 from services import settings_validation, setup_sessions, tuning
 from services import welcome as welcome_service
@@ -74,9 +75,23 @@ async def _dashboard_message(bot: DiscordBot, guild: discord.Guild) -> tuple[dis
         logger.exception("機能チェックリストを作れませんでした guild=%s", guild_id)
         summary = None
     return (
-        dashboard_embed(settings, levels=levels, welcome=welcome, checklist_summary=summary),
+        dashboard_embed(
+            settings,
+            levels=levels,
+            welcome=welcome,
+            checklist_summary=summary,
+            dashboard_url=dashboard_url(bot),
+        ),
         DashboardView(bot),
     )
+
+
+def dashboard_url(bot: DiscordBot | None) -> str:
+    """`/setup` から開く Web ダッシュボードの URL（設定が無ければローカル既定）。"""
+    configured = getattr(getattr(bot, "settings", None), "dashboard_url", None)
+    if isinstance(configured, str) and configured:
+        return configured
+    return derive_dashboard_url()
 
 
 # --------------------------------------------------------------------------- #
@@ -168,7 +183,7 @@ class ChecklistView(discord.ui.View):
         self.bot = bot
 
     @discord.ui.button(
-        label="🩺 一括プリフライトを実行",
+        label="🩺 一括診断",
         style=discord.ButtonStyle.primary,
         custom_id="setup:checklist:preflight",
         row=0,
@@ -199,7 +214,7 @@ class ChecklistView(discord.ui.View):
         )
 
     @discord.ui.button(
-        label="📋 チェックリストを読み直す",
+        label="📋 再読み込み",
         style=discord.ButtonStyle.secondary,
         custom_id="setup:checklist:refresh",
         row=0,
@@ -276,9 +291,18 @@ class DashboardView(discord.ui.View):
     def __init__(self, bot: DiscordBot) -> None:
         super().__init__(timeout=None)
         self.bot = bot
+        # Web ダッシュボードへの導線（リンクボタンは custom_id を持たない）。
+        self.add_item(
+            discord.ui.Button(
+                label="🌐 Web で開く",
+                style=discord.ButtonStyle.link,
+                url=dashboard_url(bot),
+                row=4,
+            )
+        )
 
     @discord.ui.button(
-        label="⚙️ 数値詳細(Modal)", style=discord.ButtonStyle.primary, custom_id="setup:dashboard:numbers", row=0
+        label="⚙️ 数値詳細", style=discord.ButtonStyle.primary, custom_id="setup:dashboard:numbers", row=0
     )
     async def numbers(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
         if not await ensure_setup_operator(interaction):
@@ -288,7 +312,7 @@ class DashboardView(discord.ui.View):
         await interaction.response.send_modal(NumbersModal(self.bot, settings))
 
     @discord.ui.button(
-        label="💾 今すぐ構成バックアップ",
+        label="💾 バックアップ",
         style=discord.ButtonStyle.success,
         custom_id="setup:dashboard:backup",
         row=0,
@@ -376,7 +400,7 @@ class DashboardView(discord.ui.View):
         await self._goto(interaction, "ai")
 
     @discord.ui.button(
-        label="👁️ 一般コマンドの表示を切り替え",
+        label="👁️ 返信の表示",
         style=discord.ButtonStyle.secondary,
         custom_id="setup:dashboard:ephemeral",
         row=2,

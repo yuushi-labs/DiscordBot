@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Request
@@ -28,6 +29,8 @@ def create_router(deps: WebDeps) -> APIRouter:
     render = deps.render
 
     LOG_KINDS = {"all": "すべて", "detections": "検知", "punishments": "処罰", "audit": "設定変更"}
+    DAY_OPTIONS = {7: "直近 7 日", 30: "直近 30 日", 90: "直近 90 日", 0: "全期間"}
+    DETECTIONS_PER_PAGE = 50
 
     @router.get("/guilds/{guild_id}/logs", response_class=HTMLResponse)
     async def logs_page(
@@ -36,6 +39,8 @@ def create_router(deps: WebDeps) -> APIRouter:
         q: str = "",
         kind: str = "all",
         mode: str = "",
+        days: str = "",
+        page: str = "1",
         session: Session = Depends(page_session),
     ) -> HTMLResponse:
         guild = await guild_access(session, guild_id)
@@ -45,22 +50,36 @@ def create_router(deps: WebDeps) -> APIRouter:
         # `?mode=` を正とし、旧リンクの `?kind=` も受け付ける。
         requested = mode or kind
         active_kind = requested if requested in LOG_KINDS else "all"
+        # 期間（7/30/90 日・全期間）。URL は誰でも書き換えられるため、既知の値だけを受け付ける。
+        period = _to_int(days)
+        period = period if period in DAY_OPTIONS else 0
+        since = (datetime.now(UTC) - timedelta(days=period)).isoformat() if period else None
+        current_page = max(1, _to_int(page) or 1)
+        offset = (current_page - 1) * DETECTIONS_PER_PAGE
         # 種別を絞ったときは、その種別だけ DB から読む（重い画面を軽くする）。
         detections = (
-            await detection_service.recent(database, guild_id, limit=50, query=search)
+            await detection_service.recent(
+                database, guild_id, limit=DETECTIONS_PER_PAGE, query=search, since=since, offset=offset
+            )
             if active_kind in ("all", "detections")
             else []
         )
+        detection_total = (
+            await detection_service.count(database, guild_id, query=search, since=since)
+            if active_kind in ("all", "detections")
+            else 0
+        )
         punishments = (
-            await moderation.recent(database, guild_id, limit=30, query=search)
+            await moderation.recent(database, guild_id, limit=30, query=search, since=since)
             if active_kind in ("all", "punishments")
             else []
         )
         audit = (
-            await dashboard.list_logs(database, guild_id, limit=30, query=search)
+            await dashboard.list_logs(database, guild_id, limit=30, query=search, since=since)
             if active_kind in ("all", "audit")
             else []
         )
+        has_next = offset + len(detections) < detection_total
         return render(
             request,
             "logs.html",
@@ -68,15 +87,25 @@ def create_router(deps: WebDeps) -> APIRouter:
             guild=guild,
             active="logs",
             detections=detections,
+            detection_total=detection_total,
+            shown_from=offset + 1 if detections else 0,
+            shown_to=offset + len(detections),
+            page=current_page,
+            has_prev=current_page > 1,
+            has_next=has_next,
+            per_page=DETECTIONS_PER_PAGE,
             punishments=punishments,
             tickets=await analytics.ticket_summary(database, guild_id, include_staff=False),
             usage=await analytics.usage_summary(database, guild_id),
             audit=audit,
             audit_details={log.id: format_audit_detail(log.detail) for log in audit},
+            audit_action_label=dashboard.action_label,
             channels=snapshot.get("channels") or [],
             punishment_labels=PUNISHMENT_LABELS,
             log_kinds=LOG_KINDS,
             active_kind=active_kind,
+            day_options=DAY_OPTIONS,
+            period=period,
             search=search,
             released=request.query_params.get("released"),
             error=request.query_params.get("error"),

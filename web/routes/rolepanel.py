@@ -67,6 +67,7 @@ def create_router(deps: WebDeps) -> APIRouter:
                     "role_ids": list(panel.role_ids),
                     "roles": role_views,
                     "role_count": len(panel.role_ids),
+                    "updated_at": panel.updated_at,
                     "problems": problems,
                     "extra_roles": _extra_role_options(panel.role_ids, list(role_map.values())),
                 }
@@ -155,6 +156,7 @@ def create_router(deps: WebDeps) -> APIRouter:
                 role_ids=new_role_ids if roles_changed else None,
                 # 検証に使った一覧を渡し、読み取りから書き込みまでの同時編集（ロール変更を含む）を検知する。
                 expect_role_ids=list(panel.role_ids),
+                expect_updated_at=str(form.get("revision") or "") or None,
                 audit={
                     "actor": session.name,
                     "action": "rolepanel.update",

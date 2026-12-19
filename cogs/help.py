@@ -22,7 +22,15 @@ import discord
 from discord import app_commands
 from discord.ext import commands
 
-from cogs.ui import _clip, ephemeral_public_enabled, error_embed, hybrid_command, info_embed, personal_reply
+from cogs.ui import (
+    _clip,
+    ephemeral_public_enabled,
+    error_embed,
+    hybrid_command,
+    info_embed,
+    permission_label,
+    personal_reply,
+)
 from services.guild_settings import get_settings
 
 if TYPE_CHECKING:
@@ -323,12 +331,10 @@ def usage_lines(command: commands.Command) -> str:
     signature = f" {command.signature}" if command.signature else ""
     if isinstance(command, commands.HybridGroup):
         if command.fallback:
-            slash = f"`/{command.qualified_name} {command.fallback}{signature}`"
-        else:
-            subcommands = [f"`/{sub.qualified_name}`" for sub in command.walk_commands() if not is_prefix_only(sub)]
-            slash = " / ".join(subcommands) if subcommands else f"`/{command.qualified_name}{signature}`"
-        return f"{slash}\n`{PREFIX}{command.qualified_name}{signature}`"
-    return f"`/{command.qualified_name}{signature}`\n`{PREFIX}{command.qualified_name}{signature}`"
+            return f"`/{command.qualified_name} {command.fallback}{signature}`"
+        subcommands = [f"`/{sub.qualified_name}`" for sub in command.walk_commands() if not is_prefix_only(sub)]
+        return " / ".join(subcommands) if subcommands else f"`/{command.qualified_name}{signature}`"
+    return f"`/{command.qualified_name}{signature}`"
 
 
 def permission_badge(command: commands.Command) -> str:
@@ -347,7 +353,7 @@ def permission_badge(command: commands.Command) -> str:
             cell.cell_contents for cell in closure if isinstance(getattr(cell, "cell_contents", None), dict)
         ]
         if permission_sets:
-            names = sorted({key for values in permission_sets for key in values})
+            names = sorted({permission_label(key) for values in permission_sets for key in values})
             return f"🛡️ 管理者（{', '.join(names)}）" if names else "🛡️ 管理者"
         if "moderator_only" in qualname:
             return "🛡️ 管理者/Mod"
@@ -454,12 +460,45 @@ def command_field_name(command: commands.Command) -> str:
     return _clip(f"/{slash_name(command)}", MAX_FIELD_NAME)
 
 
+# 主要コマンドの実行例（`/help` の各コマンド欄に 1 行添える）。
+COMMAND_EXAMPLES: dict[str, str] = {
+    "setup": "/setup",
+    "help": "/help チケット",
+    "dashboard": "/dashboard",
+    "ban": "/ban @ユーザー 理由",
+    "kick": "/kick @ユーザー 理由",
+    "timeout": "/timeout @ユーザー 10m 理由",
+    "warn": "/warn @ユーザー 理由",
+    "warnrule add": "/warnrule add 3 timeout 10m",
+    "purge": "/purge 50",
+    "remind": "/remind 10m 会議",
+    "poll": "/poll お昼は？ ラーメン カレー",
+    "giveaway start": "/giveaway start 1h 景品名",
+    "giveaway end": "/giveaway end 123456789012345678",
+    "announce send": "/announce send #お知らせ 本文",
+    "backup create": "/backup create",
+    "backup restore": "/backup restore 1",
+    "rolepanel create": "/rolepanel create",
+    "ticket panel": "/ticket panel #サポート",
+    "tag get": "/tag get よくある質問",
+    "rank": "/rank",
+    "levels config": "/levels config",
+}
+
+
+def command_example(command: commands.Command) -> str | None:
+    """コマンドの実行例（無ければ None）。"""
+    return COMMAND_EXAMPLES.get(command.qualified_name)
+
+
 def _command_field_value(command: commands.Command, *, with_genre: bool) -> str:
     genre = genre_for(command)
     badge = permission_badge(command)
     header = f"{badge} ・ {genre.emoji} {genre.label}" if with_genre else badge
     description = _clip(command.description or "説明なし", 200)
-    return _clip(f"{header}\n{description}\n{usage_lines(command)}", MAX_FIELD_VALUE)
+    example = command_example(command)
+    example_line = f"\n例: `{example}`" if example else ""
+    return _clip(f"{header}\n{description}\n{usage_lines(command)}{example_line}", MAX_FIELD_VALUE)
 
 
 def _enforce_embed_limits(embed: discord.Embed, *, max_total: int = MAX_EMBED_TOTAL) -> discord.Embed:
@@ -587,6 +626,7 @@ def build_search_embed(bot: DiscordBot, query: str, viewer: Viewer | None = None
             break
         embed.remove_field(len(embed.fields) - 1)
         shown -= 1
+    embed.set_footer(text=f"プレフィックスは {PREFIX}（例: {PREFIX}help）")
     return _enforce_embed_limits(embed)
 
 
@@ -620,7 +660,8 @@ def build_genre_embed(
         usage = (
             f"下の **セレクトメニュー** でジャンルを選ぶか、**前へ / 次へ** でページを切り替えられます。\n"
             f"コマンドは `/コマンド名` と `{PREFIX}コマンド名` のどちらでも実行できます"
-            f"（例: `/help` と `{PREFIX}help`）。"
+            f"（例: `/help` と `{PREFIX}help`）。\n"
+            "結果を本人だけに返すか公開するかは、`/setup` の「👁️ 返信の表示」で切り替えられます。"
         )
         in_dm = viewer is not None and not viewer.in_guild
         if viewer is not None and not viewer.sees_admin_commands:
@@ -633,6 +674,17 @@ def build_genre_embed(
                 "サーバー専用のコマンドはサーバー内で実行してください。"
             )
         embed.add_field(name="使い方", value=_clip(usage, MAX_FIELD_VALUE), inline=False)
+        embed.add_field(
+            name="用語集（Web との対応）",
+            value=_clip(
+                "Web の「管理設定」「機能設定」= `/setup`\n"
+                "「荒らし対策」= `/radar`、「警告ルール」= `/warnrule`\n"
+                "「お試し監視」= 実際の処置をせず記録だけ残すモード\n"
+                "「Jev AI」= ローカル判定で決められない投稿だけを外部 AI で補助判定",
+                MAX_FIELD_VALUE,
+            ),
+            inline=False,
+        )
         # スラッシュにないプレフィックス専用のグループ（`.!backup` など）は、行を出さずに
         # ここでまとめて案内する（サブコマンドとの二重表示を避けつつ発見できるようにする）。
         shortcuts = prefix_only_groups(bot, viewer)
@@ -678,7 +730,7 @@ def build_genre_embed(
             inline=False,
         )
     total_commands = sum(len(values) for values in grouped.values())
-    footer = f"全 {total_commands} コマンド"
+    footer = f"全 {total_commands} コマンド ・ プレフィックスは {PREFIX}（例: {PREFIX}help）"
     if total_pages > 1:
         footer += f" ・ {genre.label} {page}/{total_pages} ページ"
     embed.set_footer(text=_clip(footer, 2048))
@@ -978,7 +1030,7 @@ class Help(commands.Cog):
         # 先に closed にして、権限を読んでいる途中の押下が新しい View を作らないようにする。
         self._views.close()
 
-    @hybrid_command(name="help", description="ジャンル別のコマンド一覧とキーワード検索を表示します。")
+    @hybrid_command(name="help", description="ジャンル別のコマンド一覧とキーワード検索を表示します。", aliases=["h"])
     @app_commands.describe(
         genre="最初に表示するジャンル（省略すると目次）",
         query="コマンド名や説明のキーワードで検索",

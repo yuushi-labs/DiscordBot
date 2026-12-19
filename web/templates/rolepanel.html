@@ -12,10 +12,16 @@
 </section>
 
 {% if saved == '1' %}
-<p class="alert alert-ok" role="status">
-  パネルの設定を保存しました。Discord 上の見た目は、パネルの <b>「表示を更新」</b> ボタンを押すか、
-  Bot の <code>/rolepanel repost</code> で投稿し直すと新しくなります（設定はすでに有効です）。
-</p>
+<div class="alert alert-ok" role="status">
+  <p>パネルの設定を保存しました。設定はすでに有効です。 <span class="badge badge-warn">Discord 表示は未更新</span></p>
+  <p class="muted small">
+    Discord 上の見た目は、Bot の <b><code>/rolepanel repost</code></b>（投稿し直す）を実行するまで変わりません。
+  </p>
+  <p>
+    <button type="button" class="button button-small" data-copy-text="/rolepanel repost">/rolepanel repost をコピー</button>
+    <span class="copy-status" data-copy-status role="status"></span>
+  </p>
+</div>
 {% elif saved == 'unchanged' %}
 <p class="alert alert-warn" role="status">変更はありませんでした（保存していません）。</p>
 {% endif %}
@@ -41,6 +47,33 @@
     専用ID（Discord のパネル左下に出る番号）・投稿先・ロール数・状態を確認できます。ロールの付け外しは今までどおり
     Discord のパネルから行います。{% if panel_count >= list_limit %}（新しい順に {{ list_limit }} 件まで表示しています）{% endif %}
   </p>
+  {% if panels %}
+  <div class="toolbar" data-panel-toolbar>
+    <input
+      type="search"
+      class="toolbar-search"
+      placeholder="タイトル・専用IDで検索"
+      aria-label="パネルをタイトル・専用IDで検索"
+      data-panel-search
+      autocomplete="off"
+    />
+    <div class="segmented" role="group" aria-label="パネルの状態で絞り込み">
+      <button type="button" class="segment active" data-panel-filter="all" aria-pressed="true">すべて</button>
+      <button type="button" class="segment" data-panel-filter="normal" aria-pressed="false">正常</button>
+      <button type="button" class="segment" data-panel-filter="problem" aria-pressed="false">要確認</button>
+    </div>
+    <label class="muted small">
+      並び:
+      <select data-panel-sort aria-label="パネルの並び順">
+        <option value="newest">新しい順</option>
+        <option value="title">タイトル順</option>
+        <option value="problem">要確認を先に</option>
+      </select>
+    </label>
+    <span class="muted small" data-panel-count role="status" aria-live="polite">{{ panel_count }} 件</span>
+  </div>
+  <p class="muted small" data-panel-empty hidden>条件に合うパネルがありません。検索語を消すか、「すべて」を選んでください。</p>
+  {% endif %}
   {% if not panels %}
   <p class="empty">
     まだパネルがありません。Discord で <code>/rolepanel create</code> を実行して設置すると、ここに表示されます。
@@ -49,7 +82,7 @@
 </section>
 
 {% for panel in panels %}
-<section class="card" id="panel-{{ panel.short_id }}">
+<section class="card" id="panel-{{ panel.short_id }}" data-panel-card data-panel-name="{{ panel.title|lower }} {{ panel.short_id }}" data-panel-status="{{ 'problem' if panel.problems or (not panel.channel_name and bot_online) else 'normal' }}" data-panel-title="{{ panel.title|lower }}">
   <div class="card-head">
     <h2>パネルID {{ panel.short_id }} ・ {{ panel.title }}</h2>
     <span class="badge badge-muted">{{ panel.mode_label }}</span>
@@ -94,6 +127,7 @@
     <summary>このパネルを編集する</summary>
     <form method="post" action="/guilds/{{ guild.id }}/rolepanel/{{ panel.short_id }}" class="stack" data-confirm="この内容でパネルを保存しますか？" data-dirty-form>
       <input type="hidden" name="csrf" value="{{ csrf }}" />
+      <input type="hidden" name="revision" value="{{ panel.updated_at }}" />
       <div class="form-grid">
         <label class="field">
           <span>タイトル（最大 256 文字）</span>

@@ -44,6 +44,7 @@ class TicketCommandsMixin(TicketPanelMixin):
     @hybrid_group(
         name="ticket",
         description="サポートチケットのパネル設置・対応を行います。",
+        aliases=["t"],
         invoke_without_command=True,
     )
     @commands.guild_only()

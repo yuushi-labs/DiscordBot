@@ -29,7 +29,36 @@
       return heading ? "対象: " + heading.textContent.trim() : "";
     }
 
+    // 権限昇格につながる項目だけ確認する（通常の設定保存は確認なしで進める）。
+    function sensitiveChanged(form) {
+      var selector = form.getAttribute("data-confirm-sensitive");
+      if (!selector) {
+        return true;
+      }
+      var nodes = form.querySelectorAll(selector);
+      for (var i = 0; i < nodes.length; i += 1) {
+        var node = nodes[i];
+        if (node.tagName === "SELECT" && node.multiple) {
+          for (var j = 0; j < node.options.length; j += 1) {
+            if (node.options[j].selected !== node.options[j].defaultSelected) {
+              return true;
+            }
+          }
+        } else if (node.type === "checkbox" || node.type === "radio") {
+          if (node.checked !== node.defaultChecked) {
+            return true;
+          }
+        } else if (node.value !== node.defaultValue) {
+          return true;
+        }
+      }
+      return false;
+    }
+
     function ask(form, submitter) {
+      if (!sensitiveChanged(form)) {
+        return true;
+      }
       if (!dialog || typeof dialog.showModal !== "function") {
         // <dialog> が使えない環境でも、破壊的操作は必ず確認する。
         if (typeof window.confirm !== "function") {
@@ -365,7 +394,23 @@
       search.addEventListener("input", filter);
     }
     if (clear) {
+      var clearArmed = false;
+      var clearTimer = null;
+      var clearLabel = clear.textContent;
       clear.addEventListener("click", function () {
+        if (!clearArmed) {
+          // 誤タップで選択が消えないよう、2 回押しで解除する（window.confirm は使わない）。
+          clearArmed = true;
+          clear.textContent = "もう一度押すと解除";
+          clearTimer = window.setTimeout(function () {
+            clearArmed = false;
+            clear.textContent = clearLabel;
+          }, 3000);
+          return;
+        }
+        window.clearTimeout(clearTimer);
+        clearArmed = false;
+        clear.textContent = clearLabel;
         inputs.forEach(function (input) {
           if (!input.checked) {
             return;

@@ -15,6 +15,7 @@ class RolePanelGroupMixin(RolePanelBase):
     @hybrid_group(
         name="rolepanel",
         description="ボタン／セレクトでロールを付け外しできるパネルを管理します。",
+        aliases=["rp"],
         invoke_without_command=True,
     )
     @commands.guild_only()

@@ -28,6 +28,18 @@ def test_dashboard_has_ephemeral_toggle_button():
     assert "setup:dashboard:ephemeral" in ids
 
 
+def test_dashboard_has_web_link_button():
+    """`/setup` から Web ダッシュボードを開ける（リンクボタンは custom_id を持たない）。"""
+    view = DashboardView(bot=None)  # type: ignore[arg-type]
+    links = [child for child in view.children if getattr(child, "url", None)]
+    assert any(getattr(child, "label", "") == "🌐 Web で開く" for child in links)
+
+
+def test_dashboard_embed_shows_web_url_when_available():
+    embed = dashboard_embed(GuildSettings(guild_id=1), dashboard_url="https://example.com/dashboard")
+    assert "https://example.com/dashboard" in _labels(embed)
+
+
 async def test_load_session_without_message_returns_none_instead_of_raising(bot):
     """`interaction.message` が無い Modal 送信経路でも例外にせず案内を返す。"""
     interaction = SimpleNamespace(
