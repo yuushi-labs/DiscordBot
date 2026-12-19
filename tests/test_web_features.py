@@ -226,19 +226,63 @@ def test_feature_pages_are_linked_and_render(seeded, snapshot):  # noqa: F811
             ("starboard", "スターボード"),
             ("sticky", "固定メッセージ"),
             ("backup", "サーバー構成バックアップ"),
+            ("verify", "認証パネル"),
+            ("tempvoice", "自動ボイスチャンネル"),
+            ("tags", "カスタムタグ"),
+            ("giveaway", "抽選"),
+            ("announce", "定期アナウンス"),
+            ("warn", "警告ルール"),
+            ("radar", "サーバー防衛レーダー"),
         ):
             response = client.get(f"/guilds/{GUILD}/{page}")
             assert response.status_code == 200, (page, response.text)
             assert marker in response.text
             # 機能設定のサブタブと、親タブ（機能設定）が選ばれている。
             assert "feature-tabs" in response.text
-            assert "🧩 機能設定" in response.text
+            assert "機能設定" in response.text
+
+
+def test_feature_index_groups_all_screens(seeded, snapshot):  # noqa: F811
+    with TestClient(_app(seeded)) as client:
+        login(client)
+        page = client.get(f"/guilds/{GUILD}/features")
+        assert page.status_code == 200
+        for label in (
+            "詳細監査ログ",
+            "レベル・XP",
+            "スターボード",
+            "固定メッセージ",
+            "バックアップ",
+            "認証（Verify）",
+            "自動ボイス",
+            "タグ",
+            "抽選",
+            "定期アナウンス",
+            "警告ルール",
+            "防衛レーダー",
+        ):
+            assert label in page.text, label
+            assert f'href="/guilds/{GUILD}/' in page.text
+        # 荒らし対策の状況へも移動できる。
+        assert f'href="/guilds/{GUILD}/antiraid"' in page.text
+
+
+def test_antiraid_status_page_shows_lockdown_and_allowlists(seeded, snapshot):  # noqa: F811
+    with TestClient(_app(seeded)) as client:
+        login(client)
+        page = client.get(f"/guilds/{GUILD}/antiraid")
+        assert page.status_code == 200
+        assert "緊急ロックダウン" in page.text
+        assert "不正な Bot の追加" in page.text
+        assert "外部 Bot・Webhook の投稿監視" in page.text
+        # 処置は Discord のコマンドから行う（画面は読み取り専用）。
+        assert "/panic" in page.text
 
 
 def test_feature_pages_reject_a_guild_without_permission(seeded, snapshot):  # noqa: F811
     with TestClient(_app(seeded)) as client:
         login(client)
-        for page in ("logging", "levels", "starboard", "sticky", "backup"):
+        for page in ("features", "antiraid", "logging", "levels", "starboard", "sticky", "backup"):
             assert client.get(f"/guilds/{NO_PERMISSION_GUILD}/{page}").status_code == 403
 
 

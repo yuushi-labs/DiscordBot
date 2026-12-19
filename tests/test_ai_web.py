@@ -245,7 +245,7 @@ def test_settings_html_keeps_excluded_ids_missing_from_channel_list(seeded):  # 
             login(client)
             page = client.get(f"/guilds/{GOOD_GUILD}/settings")
             assert page.status_code == 200
-            assert 'value="999" selected' in page.text
+            assert 'value="999" checked' in page.text
             assert "一覧にないチャンネル" in page.text
     finally:
         bot_bridge.set_snapshot({"ready": False, "guilds": [], "latency_ms": None})

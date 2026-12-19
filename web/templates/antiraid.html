@@ -1,0 +1,129 @@
+{% extends "base.html" %}
+{% block title %}荒らし対策{% endblock %}
+{% block content %}
+<section class="hero">
+  <div>
+    <h1><span aria-hidden="true">🛡️</span> 荒らし対策の状況</h1>
+    <p class="lead">ロックダウン・不正な Bot の追加・外部 Bot/Webhook の監視を、いまの状態で確認できます。</p>
+  </div>
+  <div class="status-strip">
+    <span class="dot {{ 'dot-on' if not settings.dry_run else 'dot-off' }}"></span>
+    {{ '本番動作（実際に処置します）' if not settings.dry_run else 'お試し監視（記録のみ）' }}
+  </div>
+</section>
+
+{% if not bot_online %}
+<p class="alert alert-warn" role="status">Bot がこのサーバーに参加していない（または状態を取得できない）ため、チャンネル名・ロール名の一部は ID で表示しています。</p>
+{% endif %}
+
+<section class="card">
+  <div class="card-head">
+    <h2>緊急ロックダウン</h2>
+    {% if lockdown %}<span class="badge badge-warn">実行中</span>{% else %}<span class="badge badge-muted">解除済み</span>{% endif %}
+  </div>
+  {% if lockdown %}
+  <p>ロックダウンは <b>{{ lockdown.started_at[:16] | replace('T', ' ') }}（UTC）</b> から実行中です。チャンネルへの投稿を止め、解除時に元の権限へ戻します。</p>
+  <div class="actions">
+    <button type="button" class="button button-small" data-copy-text="/panic off">/panic off をコピー</button>
+    <span class="copy-status" data-copy-status role="status"></span>
+  </div>
+  <ul class="plain-list small">
+    <li>解除するときは Discord で <code>/panic off</code> を実行してください（変更前の権限は保存済みです）。</li>
+    <li>解除できないときは、Bot の権限（チャンネルの管理）とサーバーの状態を確認してください。</li>
+  </ul>
+  {% else %}
+  <p>いまは実行されていません。荒らしが起きたときは、Discord で <code>/panic</code> を実行すると投稿を一斉に止められます。</p>
+  <div class="actions">
+    <button type="button" class="button button-small" data-copy-text="/panic">/panic をコピー</button>
+    <span class="copy-status" data-copy-status role="status"></span>
+  </div>
+  {% endif %}
+  <p class="muted small">この画面は状況の確認用です。ロックダウンの開始・解除は誤操作を避けるため Discord のコマンドから行います。</p>
+</section>
+
+<section class="card">
+  <h2>不正な Bot の追加</h2>
+  <p>
+    状態: <span class="badge {{ 'badge-ok' if settings.anti_bot_add_enabled else 'badge-muted' }}">{{ 'ON' if settings.anti_bot_add_enabled else 'OFF' }}</span>
+    ・ 許可リスト {{ allowed_bots | length }} 件
+  </p>
+  {% if allowed_bots %}
+  <div class="table-wrap">
+    <table class="table table-mid">
+      <thead><tr><th>許可している Bot</th></tr></thead>
+      <tbody>
+        {% for item in allowed_bots %}<tr><td>{{ item.label }}</td></tr>{% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% else %}
+  <p class="muted small">許可リストは空です（ON のときは、許可した Bot 以外の追加を止めます）。</p>
+  {% endif %}
+</section>
+
+<section class="card">
+  <h2>外部 Bot・Webhook の投稿監視</h2>
+  <p>
+    状態: <span class="badge {{ 'badge-ok' if settings.bot_webhook_guard_enabled else 'badge-muted' }}">{{ 'ON' if settings.bot_webhook_guard_enabled else 'OFF' }}</span>
+    ・ Webhook の自動削除: <span class="badge {{ 'badge-ok' if settings.webhook_auto_delete_enabled else 'badge-muted' }}">{{ 'ON' if settings.webhook_auto_delete_enabled else 'OFF' }}</span>
+  </p>
+  <p class="muted small">消すのは招待リンク・<code>@everyone</code>/<code>@here</code>・大量メンションの「強いシグナル」がある投稿だけです。通常の通知や連携投稿は消しません。</p>
+  <div class="split">
+    <div>
+      <h3>許可している Webhook</h3>
+      {% if allowed_webhooks %}
+      <ul class="plain-list small">{% for item in allowed_webhooks %}<li>{{ item.label }}</li>{% endfor %}</ul>
+      {% else %}
+      <p class="muted small">なし</p>
+      {% endif %}
+    </div>
+    <div>
+      <h3>監視から外すチャンネル</h3>
+      {% if exempt_channels %}
+      <ul class="plain-list small">{% for item in exempt_channels %}<li>{{ item.label }}</li>{% endfor %}</ul>
+      {% else %}
+      <p class="muted small">なし</p>
+      {% endif %}
+    </div>
+  </div>
+  <p class="muted small">通知先: {{ log_channel_label }}</p>
+  <p class="muted small">許可リスト・除外チャンネルの変更は Discord の <code>/antibot</code> から行えます。</p>
+</section>
+
+<section class="card">
+  <div class="card-head">
+    <h2>最近の記録</h2>
+    <span class="badge">{{ recent | length }} 件</span>
+  </div>
+  {% if recent %}
+  <div class="table-wrap">
+    <table class="table table-wide">
+      <thead><tr><th>日時</th><th>種別</th><th>対象</th><th>チャンネル</th><th>お試し</th><th>内容</th></tr></thead>
+      <tbody>
+        {% for item in recent %}
+        <tr>
+          <td class="nowrap">{{ item.created_at[:16] | replace('T', ' ') }}</td>
+          <td>{{ item.kind_label }}</td>
+          <td><code>{{ item.target_id }}</code></td>
+          <td>{{ item.channel_label }}</td>
+          <td>{% if item.dry_run %}<span class="badge badge-warn">お試し</span>{% else %}—{% endif %}</td>
+          <td class="muted small">{{ item.detail or '—' }}</td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% else %}
+  <p class="muted">まだ記録がありません。監視が動くとここに表示されます。</p>
+  {% endif %}
+</section>
+
+<section class="card">
+  <h2>次にやること</h2>
+  <ul class="plain-list">
+    <li>誤検知が多いときは <a href="/guilds/{{ guild.id }}/settings">管理設定</a> の「お試し監視」を ON にして、<a href="/guilds/{{ guild.id }}/logging">詳細監査ログ</a> で内容を確認してください。</li>
+    <li>新規参加者の自動処置は <a href="/guilds/{{ guild.id }}/radar">防衛レーダー</a>、警告の累積は <a href="/guilds/{{ guild.id }}/warn">警告ルール</a> で調整できます。</li>
+    <li>初期設定の抜けは Discord の <code>/setup</code> で確認できます。</li>
+  </ul>
+</section>
+{% endblock %}

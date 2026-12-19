@@ -121,7 +121,7 @@ tail -f /var/log/discordbot/discordbot.log
   USB メモリや NAS に向けてください。復元は Bot を止め、控えを検証してから退避→差し替え→起動
   （手順は [`deploy/README.md`](deploy/README.md)）。
 - **死活監視**の `/api/status` はログイン必須（未ログインは 401）です。Cookie 無しでは
-  「Web が応答するか」、`HEALTHCHECK_COOKIE`（Cookie 名は `pickle_dashboard`）を渡すと
+  「Web が応答するか」、`HEALTHCHECK_COOKIE`（Cookie 名は `moriq_dashboard`）を渡すと
   「Bot が Discord につながっているか（`ready`）」まで見ます。`ready` は 20 秒ごとの状態更新の**鮮度**（90 秒を超えて途絶えたら `stale: true`・`ready: false`）とゲートウェイ接続を反映した実効値です。Cookie は 12 時間で切れるので、
   常時監視は systemd と `/login` で回し、Cookie は手元での診断向けです（0600 の env ファイルに置く）。
 - **セキュリティの運用基準**（脅威モデル・秘密情報のローテーション・インシデントの初動／復旧／通知）は [`docs/SECURITY_OPERATIONS.md`](docs/SECURITY_OPERATIONS.md) にあります。実機での導入・更新・バックアップ復元の演習はまだ実施しておらず、記録先の [`deploy/REHEARSAL_LOG.md`](deploy/REHEARSAL_LOG.md) を用意しています（自動テストの成功は実機の実績とはみなしません）。

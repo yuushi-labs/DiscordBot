@@ -35,13 +35,16 @@ def create_router(deps: WebDeps) -> APIRouter:
         guild_id: int,
         q: str = "",
         kind: str = "all",
+        mode: str = "",
         session: Session = Depends(page_session),
     ) -> HTMLResponse:
         guild = await guild_access(session, guild_id)
         database = db(request)
         snapshot = bot_bridge.find_guild(guild_id) or {}
         search = q.strip()[:100]
-        active_kind = kind if kind in LOG_KINDS else "all"
+        # `?mode=` を正とし、旧リンクの `?kind=` も受け付ける。
+        requested = mode or kind
+        active_kind = requested if requested in LOG_KINDS else "all"
         # 種別を絞ったときは、その種別だけ DB から読む（重い画面を軽くする）。
         detections = (
             await detection_service.recent(database, guild_id, limit=50, query=search)

@@ -7,20 +7,22 @@
     <meta name="color-scheme" content="light dark" />
     <meta name="theme-color" content="#f5f2ec" data-theme-color />
     <title>ログイン · Moriq ダッシュボード</title>
+    <link rel="preconnect" href="https://cdn.discordapp.com" crossorigin />
     <script src="/static/theme-init.js?v={{ asset_version }}"></script>
     <link rel="stylesheet" href="/static/style.css?v={{ asset_version }}" />
   </head>
   <body class="login-body">
-    <main class="login-card">
-      <div class="login-brand"><span class="brand-mark">🌿</span> Moriq ダッシュボード</div>
+    <a class="skip-link" href="#main-content">本文へスキップ</a>
+    <main class="login-card" id="main-content" tabindex="-1">
+      <h1 class="login-brand"><span class="brand-mark" aria-hidden="true">🌿</span> Moriq ダッシュボード</h1>
       <p class="lead">サーバーの管理・荒らし対策・チケット・抽選・統計を、スマホからも操作できます。</p>
 
       {% if error %}
-      <p class="alert alert-error">
-        {% if error == 'not_configured' %}Discord OAuth2 が未設定です。`.env` に DISCORD_CLIENT_ID / DISCORD_CLIENT_SECRET / DISCORD_REDIRECT_URI を設定してください。
+      <p class="alert alert-error" role="alert">
+        {% if error == 'not_configured' %}Discord のログイン設定がまだ済んでいません。サーバーの管理者に確認してください。
         {% elif error == 'state_missing' %}ログインの確認用 Cookie が届きませんでした。<b>同じブラウザ</b>でもう一度お試しください（アプリ内ブラウザや Cookie をブロックする設定だと失敗します）。
         {% elif error == 'state_mismatch' %}ログインの有効期限が切れました。もう一度お試しください。
-        {% elif error == 'token_exchange' %}Discord のトークン交換に失敗しました。時間をおいて再試行してください（繰り返す場合は `DISCORD_REDIRECT_URI` と Discord Developer Portal の Redirects が完全一致しているか確認してください）。
+        {% elif error == 'token_exchange' %}Discord とのログイン情報の交換に失敗しました。時間をおいて再試行してください。
         {% elif error == 'discord_profile' %}Discord からユーザー情報・サーバー一覧を取得できませんでした。時間をおいて再試行してください。
         {% elif error == 'auth_failed' %}Discord との通信に失敗しました。時間をおいて再試行してください。
         {% elif error == 'dev_token' %}開発用トークンが違います。
@@ -33,9 +35,15 @@
       <a class="button button-primary button-block" href="/auth/login">Discord でログイン</a>
       <p class="muted small">管理者（ADMINISTRATOR）またはサーバー管理（MANAGE_GUILD）権限を持つサーバーだけが表示されます。</p>
       {% else %}
-      <p class="alert alert-warn">
-        Discord OAuth2 が未設定です。`.env` に <code>DISCORD_CLIENT_ID</code>・<code>DISCORD_CLIENT_SECRET</code>・<code>DISCORD_REDIRECT_URI</code> を入れて再起動してください（単体起動では <code>uvicorn web.app:create_app --factory</code> を使います）。
+      <p class="alert alert-warn" role="status">
+        Discord のログイン設定がまだ済んでいません。サーバーの管理者は下の「設定の詳細」を確認してください。
       </p>
+      <details class="dev-login">
+        <summary>設定の詳細（自己ホストの管理者向け）</summary>
+        <p class="muted small">
+          <code>.env</code> に <code>DISCORD_CLIENT_ID</code>・<code>DISCORD_CLIENT_SECRET</code>・<code>DISCORD_REDIRECT_URI</code> を入れて再起動してください（単体起動では <code>uvicorn web.app:create_app --factory</code> を使います）。Discord Developer Portal の Redirects と <code>DISCORD_REDIRECT_URI</code> を完全一致させてください。
+        </p>
+      </details>
       {% endif %}
 
       {% if dev_enabled %}
@@ -48,7 +56,7 @@
           </label>
           <button class="button" type="submit">開発モードで開く</button>
         </form>
-        <p class="muted small">`DASHBOARD_DEV_TOKEN` を設定したときだけ使えます（既定は無効）。</p>
+        <p class="muted small"><code>DASHBOARD_DEV_TOKEN</code> を設定したときだけ使えます（既定は無効）。</p>
       </details>
       {% endif %}
 
@@ -63,6 +71,7 @@
         </label>
       </div>
     </main>
-    <script src="/static/app.js?v={{ asset_version }}" defer></script>
+    <script src="/static/ui.js?v={{ asset_version }}" defer></script>
+    <script src="/static/forms.js?v={{ asset_version }}" defer></script>
   </body>
 </html>

@@ -25,6 +25,8 @@ from services import (
 from services.database import Database
 from web.auth import (
     COOKIE_NAME,
+    LEGACY_COOKIE_NAME,
+    LEGACY_STATE_COOKIE_NAME,
     SESSION_TTL_SECONDS,
     STATE_COOKIE_NAME,
     STATE_TTL_SECONDS,
@@ -81,7 +83,8 @@ class WebDeps:
         database = request.app.state.db
         if database is None:
             return None
-        session_id = load_session_id(request.cookies.get(COOKIE_NAME), self.app.state.session_secret)
+        cookie = request.cookies.get(COOKIE_NAME) or request.cookies.get(LEGACY_COOKIE_NAME)
+        session_id = load_session_id(cookie, self.app.state.session_secret)
         if not session_id:
             return None
         stored = await sessions.get(database, session_id, token_key=self.app.state.session_secret)
@@ -176,7 +179,7 @@ class WebDeps:
         return (
             f"host={request.headers.get('host', '-')} scheme={request.url.scheme}"
             f" x-forwarded-proto={request.headers.get('x-forwarded-proto', '-')}"
-            f" state_cookie={'yes' if request.cookies.get(STATE_COOKIE_NAME) else 'no'}"
+            f" state_cookie={'yes' if (request.cookies.get(STATE_COOKIE_NAME) or request.cookies.get(LEGACY_STATE_COOKIE_NAME)) else 'no'}"
         )
 
     async def page_session(self, request: Request) -> Session:
@@ -269,7 +272,11 @@ class WebDeps:
         token = request.headers.get("x-csrf-token") or (payload or {}).get("csrf")
         if not token or not hmac.compare_digest(str(token).encode("utf-8"), str(session.csrf).encode("utf-8")):
             raise HTTPException(
-                status_code=403, detail="CSRF トークンが正しくありません。画面を再読み込みしてください。"
+                status_code=403,
+                detail=(
+                    "画面を開いたまま時間が経ちました。お手数ですが、画面を再読み込みして、もう一度入力してください。"
+                    "（安全のための確認に失敗しました）"
+                ),
             )
 
     def db(self, request: Request) -> Database:
@@ -334,4 +341,5 @@ class WebDeps:
         """ログイン失敗の戻り先。`state` Cookie は成否にかかわらず消す（再利用させない）。"""
         response = _redirect(f"/login?error={code}")
         response.delete_cookie(STATE_COOKIE_NAME, path="/", secure=self.cookie_secure(request))
+        response.delete_cookie(LEGACY_STATE_COOKIE_NAME, path="/", secure=self.cookie_secure(request))
         return response

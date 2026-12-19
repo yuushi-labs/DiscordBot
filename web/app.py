@@ -82,8 +82,10 @@ from web.redirects import (
     _safe_redirect_url,
 )
 from web.routes.announce import create_router as create_announce_router
+from web.routes.antiraid import create_router as create_antiraid_router
 from web.routes.auth import create_router as create_auth_router
 from web.routes.engagement import create_router as create_engagement_router
+from web.routes.features import create_router as create_features_router
 from web.routes.giveaway import create_router as create_giveaway_router
 from web.routes.logging import create_router as create_logging_router
 from web.routes.logs import create_router as create_logs_router
@@ -289,6 +291,8 @@ def create_app(
     # ルートの登録順は分割前の定義順を保つ（FastAPI は登録順に照合する）。
     app.include_router(create_auth_router(deps))
     app.include_router(create_overview_router(deps))
+    app.include_router(create_features_router(deps))
+    app.include_router(create_antiraid_router(deps))
     app.include_router(create_settings_router(deps))
     app.include_router(create_rolepanel_router(deps))
     app.include_router(create_tickets_router(deps))
@@ -314,6 +318,29 @@ def create_app(
         409: "ほかの操作と重なりました",
         429: "リクエストが多すぎます",
     }
+    # フレームワーク既定の英語（"Not Found" など）を画面に出さない。
+    ERROR_DETAILS = {
+        400: "URL や入力内容を確認してください。",
+        403: "このページを表示する権限がありません。",
+        404: "ページが見つかりません。",
+        405: "このページでは、その操作はできません。",
+        409: "ほかの操作と重なりました。",
+        429: "リクエストが多すぎます。少し待ってからもう一度お試しください。",
+    }
+    DEFAULT_GUIDANCE = (
+        "この画面は、ダッシュボードのページを開いたときに「表示できない理由」をお知らせするためのものです。"
+    )
+    # 状態ごとに案内を出し分ける（404 に「権限」の説明を出さない）。
+    ERROR_GUIDANCE = {
+        403: (
+            "操作できるサーバーは、Discord の「管理者」または「サーバー管理」権限を持つサーバーだけです。"
+            "権限を変えた直後は、いったんログアウトして入り直すと最新の状態になります。"
+        ),
+        404: "URL が変わったか、サーバーから外れた可能性があります。ダッシュボードの一覧から開き直してください。",
+        409: "ほかの操作と重なりました。画面を再読み込みして、いまの状態を確認してください。",
+        429: "短時間に多くの操作がありました。表示された秒数だけ待ってから、もう一度お試しください。",
+    }
+    ERROR_DETAIL_FALLBACKS = {"Not Found", "Method Not Allowed", "Internal Server Error", "Bad Request"}
 
     def accepts_html(request: Request) -> bool:
         """ブラウザの画面として開かれたか（API の呼び出しかを分ける）。"""
@@ -324,7 +351,12 @@ def create_app(
         return "application/json" not in accept or "text/html" in accept
 
     async def error_page(
-        request: Request, *, status_code: int, detail: str, heading: str | None = None
+        request: Request,
+        *,
+        status_code: int,
+        detail: str,
+        heading: str | None = None,
+        retry_after: int | None = None,
     ) -> HTMLResponse:
         """エラーを、ブラウザで読める案内ページにする（JSON をそのまま見せない）。"""
         session = None
@@ -339,6 +371,10 @@ def create_app(
             "status_code": status_code,
             "heading": heading or ERROR_HEADINGS.get(status_code, "このページは表示できません"),
             "detail": detail,
+            "guidance": ERROR_GUIDANCE.get(status_code, DEFAULT_GUIDANCE),
+            # セッションが無い 403 は「ログインし直す」導線を出す（再ログインすれば直るため）。
+            "login_required": session is None and status_code in (401, 403),
+            "retry_after": retry_after,
             "session": session,
             "guild": None,
             "guilds": [],
@@ -378,8 +414,21 @@ def create_app(
             location = (exc.headers or {}).get("Location", "/login")
             return _redirect(location, default="/login")
         if exc.status_code >= 400 and accepts_html(request):
+            detail = str(exc.detail or "")
+            if not detail or detail in ERROR_DETAIL_FALLBACKS:
+                detail = ERROR_DETAILS.get(exc.status_code, "このページは表示できません。")
+            retry_after = None
+            raw_retry = (exc.headers or {}).get("Retry-After")
+            if raw_retry is not None:
+                try:
+                    retry_after = max(0, int(raw_retry))
+                except (TypeError, ValueError):
+                    retry_after = None
             return await error_page(
-                request, status_code=exc.status_code, detail=str(exc.detail or "このページは表示できません。")
+                request,
+                status_code=exc.status_code,
+                detail=detail,
+                retry_after=retry_after,
             )
         return JSONResponse({"detail": exc.detail}, status_code=exc.status_code, headers=exc.headers)
 

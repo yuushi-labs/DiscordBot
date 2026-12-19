@@ -1,0 +1,37 @@
+{% extends "base.html" %}
+{% block title %}機能設定{% endblock %}
+{% block content %}
+<section class="hero">
+  <div>
+    <h1>機能設定</h1>
+    <p class="lead">サーバーで使う機能を、目的別にまとめました。各カードから設定画面へ移動できます。</p>
+  </div>
+  <div class="hero-actions">
+    <a class="button" href="/guilds/{{ guild.id }}/antiraid"><span aria-hidden="true">🛡️</span> 荒らし対策の状況</a>
+    <a class="button" href="/guilds/{{ guild.id }}/settings"><span aria-hidden="true">⚙️</span> 管理設定</a>
+  </div>
+</section>
+
+{% for group in groups %}
+<section class="feature-group" aria-labelledby="feature-group-{{ loop.index }}">
+  <h2 id="feature-group-{{ loop.index }}">{{ group.title }}</h2>
+  <div class="feature-cards">
+    {% for item in group["items"] %}
+    <a class="feature-card" href="{{ item.path }}" {% if item.active %}aria-current="page"{% endif %}>
+      <span class="feature-title"><span aria-hidden="true">{{ item.icon }}</span> {{ item.label }}</span>
+      <span class="feature-desc">{{ item.desc }}</span>
+    </a>
+    {% endfor %}
+  </div>
+</section>
+{% endfor %}
+
+<section class="card">
+  <h2>迷ったときは</h2>
+  <ul class="plain-list">
+    <li>まずは <a href="/guilds/{{ guild.id }}/settings">管理設定</a> で「お試し監視」を ON にし、<a href="/guilds/{{ guild.id }}/logging">詳細監査ログ</a> で誤検知がないか確認するのがおすすめです。</li>
+    <li>荒らしが起きているときの初動（ロックダウン・Bot/Webhook の遮断）は <a href="/guilds/{{ guild.id }}/antiraid">荒らし対策</a> にまとめています。</li>
+    <li>Discord の <code>/setup</code> で初期設定のチェックリストを確認できます（Bot と同じ設定をこの画面からも変更できます）。</li>
+  </ul>
+</section>
+{% endblock %}

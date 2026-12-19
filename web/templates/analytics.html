@@ -1,5 +1,6 @@
 {% extends "base.html" %}
 {% block title %}統計{% endblock %}
+
 {% block content %}
 <section class="hero">
   <div>
@@ -8,7 +9,7 @@
   </div>
   <div class="segmented" role="group" aria-label="集計する期間">
     {% for option in [7, 30, 90] %}
-    <a class="segment {{ 'active' if days == option }}" href="/guilds/{{ guild.id }}/analytics?days={{ option }}" {{ 'aria-current=page' if days == option }}>直近 {{ option }} 日</a>
+    <a class="segment {{ 'active' if days == option }}" href="/guilds/{{ guild.id }}/analytics?days={{ option }}" aria-current="{{ 'page' if days == option else 'false' }}">直近 {{ option }} 日</a>
     {% endfor %}
   </div>
 </section>
@@ -24,7 +25,7 @@
   </div>
   <div class="stat">
     <span class="stat-value">{{ data.status.latency_ms if data.status.latency_ms is not none else '—' }}</span>
-    <span class="stat-label">レイテンシ (ms)</span>
+    <span class="stat-label">レイテンシ（ms）</span>
   </div>
 </div>
 
@@ -59,9 +60,9 @@
   {# 狭い画面では柱と日付軸を同じ幅の箱に入れて一緒に横スクロールさせる（軸だけ動かないと対応が分からなくなる）。 #}
   <div class="chart-scroll">
     <div class="chart-inner" data-chart-min-width="{{ data.detections | length * 6 }}">
-      <div class="chart" role="img" aria-label="日別の検知件数グラフ">
+      <div class="chart" role="list" aria-label="日別の検知件数（各柱にフォーカスすると値を読み上げます）" aria-describedby="chart-summary">
         {% for item in data.detections %}
-        <div class="chart-col" title="{{ item.day }}: 検知 {{ item.total }} 件 / 解除 {{ item.released }} 件">
+        <div class="chart-col" role="listitem" tabindex="0" aria-label="{{ item.day }}: 検知 {{ item.total }} 件 / 解除 {{ item.released }} 件" title="{{ item.day }}: 検知 {{ item.total }} 件 / 解除 {{ item.released }} 件">
           <div class="bar" data-bar-height="{{ (item.total / peak * 100) | round(1) }}">
             {% if item.total and item.released %}<div class="bar-released" data-bar-height="{{ (item.released / item.total * 100) | round(1) }}"></div>{% endif %}
           </div>
@@ -70,16 +71,35 @@
       </div>
       <div class="chart-axis" aria-hidden="true">
         {% set column_count = data.detections | length %}
+        {% set ns = namespace(last=-99) %}
         {% for item in data.detections %}
-          {# 7 日ごとのラベルを、対応する柱の中心（(i + 0.5) / 本数）の下に置く。 #}
-          {% if loop.index0 % 7 == 0 or loop.last %}
+          {# 7 日ごとのラベルを、対応する柱の中心（(i + 0.5) / 本数）の下に置く。
+             直前のラベルと近すぎるとき（30 / 90 日表示の最後）は省略して重なりを防ぐ。 #}
+          {% if loop.index0 == 0 or (loop.index0 % 7 == 0 and loop.index0 - ns.last >= 4) or (loop.last and loop.index0 - ns.last >= 4) %}
+          {% set ns.last = loop.index0 %}
           <span data-bar-left="{{ ((loop.index0 + 0.5) * 100 / column_count) | round(3) }}">{{ item.day[5:] }}</span>
           {% endif %}
         {% endfor %}
       </div>
     </div>
   </div>
-  <p class="muted small"><span class="legend legend-total"></span>検知　<span class="legend legend-released"></span>誤検知解除</p>
+  <p class="muted small" id="chart-summary">
+    <span class="legend legend-total"></span>検知　<span class="legend legend-released"></span>誤検知解除。
+    合計 {{ data.detections_total }} 件（誤検知解除 {{ data.detections_released }} 件）。各日の数値は下の表でも確認できます。
+  </p>
+  <details class="details-inset">
+    <summary>数値を表で見る</summary>
+    <div class="table-wrap">
+      <table class="table table-mid">
+        <thead><tr><th>日付</th><th>検知</th><th>解除</th></tr></thead>
+        <tbody>
+          {% for item in data.detections %}
+          <tr><td>{{ item.day }}</td><td>{{ item.total }}</td><td>{{ item.released }}</td></tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </div>
+  </details>
 </section>
 
 <div class="split">
@@ -150,6 +170,7 @@
 
   <h3>よく使われるコマンド</h3>
   {% if data.commands.top %}
+  <div class="table-wrap">
   <table class="table">
     <thead><tr><th>コマンド</th><th>実行</th><th>成功</th><th>失敗</th><th>成功率</th></tr></thead>
     <tbody>
@@ -164,8 +185,11 @@
       {% endfor %}
     </tbody>
   </table>
+  </div>
   {% else %}
   <p class="muted">この期間のコマンド実行はありません。</p>
   {% endif %}
 </details>
 {% endblock %}
+
+{% block scripts %}<script src="/static/charts.js?v={{ asset_version }}" defer></script>{% endblock %}

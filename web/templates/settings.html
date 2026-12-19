@@ -6,10 +6,13 @@
     <h1>管理・荒らし対策の設定</h1>
     <p class="lead">保存するとすぐに Bot へ反映されます（Bot の再起動は不要）。変更は監査ログに残ります。</p>
   </div>
+  <div class="hero-actions">
+    <button type="button" class="button button-small" data-scroll-save="#settings-form">保存する（ページ下部へ）</button>
+  </div>
 </section>
 
-{% if saved %}<p class="alert alert-ok">設定を保存しました。反映を確認するため、必要なら Bot のログチャンネルを見てください。</p>{% endif %}
-{% if error %}<p class="alert alert-error">保存できませんでした: {{ error }}</p>{% endif %}
+{% if saved %}<p class="alert alert-ok" role="status">設定を保存しました。反映を確認するため、必要なら Bot のログチャンネルを見てください。</p>{% endif %}
+{% if error %}<p class="alert alert-error" role="alert" id="form-error">保存できませんでした: {{ error }}</p>{% endif %}
 
 <details class="card hint-box">
   <summary>はじめての人向け：用語の説明</summary>
@@ -26,12 +29,14 @@
     <dd>1 回の行為で危険度をどれだけ加えるかです。たとえば連投の配点を上げると、連投だけで早くしきい値に届きます。</dd>
     <dt>隔離ロール</dt>
     <dd>処置として付けるロールです。そのロールでチャンネルが見えなくなるよう権限を設定しておくと、タイムアウトより長く隔離できます。</dd>
+    <dt>Bot の状態</dt>
+    <dd>「稼働中」は Bot が動いていて設定がすぐ反映される状態、「停止中」は Bot が止まっていて再起動後に反映される状態です。「導入済み / 未導入」は、そのサーバーに Bot が参加しているかどうかを表します。</dd>
     <dt>除外ロール</dt>
     <dd>このロールを持つ人は荒らし検知の対象外になります。他 Bot のロールや信頼できるモデレーターに使います。</dd>
   </dl>
 </details>
 
-<form method="post" action="/guilds/{{ guild.id }}/settings" class="stack" data-confirm="この内容で設定を保存しますか？" data-dirty-form>
+<form method="post" action="/guilds/{{ guild.id }}/settings" class="stack" data-confirm="この内容で設定を保存しますか？" data-dirty-form id="settings-form">
   <input type="hidden" name="csrf" value="{{ csrf }}" />
 
   <section class="card">
@@ -59,13 +64,13 @@
   <section class="card">
     <h2>通知先・ロール</h2>
     {% if not can_change_roles %}
-    <p class="alert alert-warn small">
+    <p class="alert alert-warn small" role="status">
       ロールの設定（管理者・モデレーター、除外ロール）を変えるには、管理者（Administrator）か、
       「サーバー管理」と「ロールの管理」の両方の権限が必要です。通知先チャンネル・厳しさ設定・お試し監視はこのまま保存できます。
     </p>
     {% endif %}
     {% if not can_assign_roles %}
-    <p class="alert alert-warn small">
+    <p class="alert alert-warn small" role="status">
       隔離ロールの変更と AI モデレーションの設定変更は管理者（Administrator）だけが行えます（保存しようとすると拒否されます）。
       また、隔離ロールが設定されているときに「お試し監視」を OFF にすることも、管理者だけが行えます。
     </p>
@@ -74,29 +79,31 @@
       <label class="field">
         <span>ログチャンネル（検知・処罰・チケット）</span>
         {% if channels %}
-        <select name="log_channel_id">
+        <select name="log_channel_id" {% if error_field == 'log_channel_id' %}aria-invalid="true" aria-describedby="log_channel_id-error"{% endif %}>
           <option value="">未設定</option>
           {% for channel in channels if channel.type != 'voice' %}
           <option value="{{ channel.id }}" {{ 'selected' if settings.log_channel_id|string == channel.id|string }}>#{{ channel.name }}</option>
           {% endfor %}
         </select>
         {% else %}
-        <input type="text" inputmode="numeric" name="log_channel_id" value="{{ settings.log_channel_id or '' }}" placeholder="例: 123456789012345678" />
+        <input type="text" inputmode="numeric" pattern="[0-9]*" name="log_channel_id" value="{{ settings.log_channel_id or '' }}" placeholder="例: 123456789012345678…" {% if error_field == 'log_channel_id' %}aria-invalid="true" aria-describedby="log_channel_id-error"{% endif %} />
         <span class="hint">Bot と同一プロセスで動いているときはチャンネル名から選べます。</span>
         {% endif %}
+        {% if error_field == 'log_channel_id' %}<span class="field-error" id="log_channel_id-error">入力内容を確認してください。</span>{% endif %}
       </label>
       <label class="field">
         <span>隔離ロール</span>
         {% if roles %}
-        <select name="quarantine_role_id">
+        <select name="quarantine_role_id" {% if error_field == 'quarantine_role_id' %}aria-invalid="true" aria-describedby="quarantine_role_id-error"{% endif %}>
           <option value="">未設定（タイムアウトのみ）</option>
           {% for role in roles %}
           <option value="{{ role.id }}" {{ 'selected' if settings.quarantine_role_id|string == role.id|string }}>{{ role.name }}（ID {{ role.id }}）</option>
           {% endfor %}
         </select>
         {% else %}
-        <input type="text" inputmode="numeric" name="quarantine_role_id" value="{{ settings.quarantine_role_id or '' }}" />
+        <input type="text" inputmode="numeric" pattern="[0-9]*" name="quarantine_role_id" value="{{ settings.quarantine_role_id or '' }}" placeholder="例: 123456789012345678…" {% if error_field == 'quarantine_role_id' %}aria-invalid="true" aria-describedby="quarantine_role_id-error"{% endif %} />
         {% endif %}
+        {% if error_field == 'quarantine_role_id' %}<span class="field-error" id="quarantine_role_id-error">入力内容を確認してください。</span>{% endif %}
       </label>
       {% with name='admin_role_ids', label='管理者・モデレーターロール', hint='このロールを持つ人はモデレーション操作と誤検知解除ができます。', current_ids=settings.admin_role_ids, extra_roles=extra_admin_roles %}
       {% include "_role_multiselect.html" %}
@@ -114,7 +121,7 @@
       <span>👁️ 一般コマンドの返信を実行した人だけに表示</span>
     </label>
     <p class="muted small">
-      ON にすると `/help` `/userinfo` `/ping` `/tag` `/remind` などの一般向けコマンドの返信が、<b>スラッシュコマンドで実行した本人にだけ</b>見えます。
+      ON にすると <code>/help</code> <code>/userinfo</code> <code>/ping</code> <code>/tag</code> <code>/remind</code> などの一般向けコマンドの返信が、<b>スラッシュコマンドで実行した本人にだけ</b>見えます。
       パネル設置・抽選の開始・投票の作成・管理操作など、全員に見せる必要があるものは ON でも通常表示のままです。
       <code>.!</code> プレフィックスでの実行は Discord の仕様上、常に全員に表示されます（本人だけに表示することはできません）。
     </p>
@@ -122,14 +129,19 @@
 
   <section class="card">
     <h2>🤖 AI モデレーション（Jev AI）</h2>
-    <p class="muted small">
-      ローカル判定で何も検知しなかった投稿だけを、TypeSafe の Jev AI に送って悪質度を確かめます（<b>ローカル判定が主・AI は補助</b>）。
-      初期状態は <b>OFF</b> です。ON にしたサーバーだけが対象で、AI のお試し監視は既定 <b>ON</b>（判定ログだけ残し、削除・危険度の加点もしません）。
-    </p>
-    <div class="alert alert-info small">
-      <b>メンバーへの告知:</b> AI 監視を ON にすると、メッセージ本文（ユーザー ID・名前・サーバー名は送らず、メンション・URL・メール・電話番号を伏せたもの）が外部の <b>TypeSafe / Jev AI</b> へ送信されます。
-      送信されるのは対象の 1 メッセージだけです。AI 監視はこの画面からいつでも OFF にできます。サーバーのルールや案内でメンバーに知らせてください。
-      AI 単独で Kick / BAN は行わず、判断に迷ったとき（「判断できない」または AI の自信度が低いとき）は何もしません。
+    <ul class="plain-list small">
+      <li>ローカル判定で何も検知しなかった投稿だけを、TypeSafe の Jev AI に送って悪質度を確かめます（<b>ローカル判定が主・AI は補助</b>）。</li>
+      <li>初期状態は <b>OFF</b> です。ON にしたサーバーだけが対象です。</li>
+      <li>AI のお試し監視は既定 <b>ON</b>（判定ログだけ残し、削除・危険度の加点もしません）。</li>
+    </ul>
+    <div class="alert alert-info small" role="status">
+      <b>メンバーへの告知:</b>
+      <ul>
+        <li>AI 監視を ON にすると、メッセージ本文が外部の <b>TypeSafe / Jev AI</b> へ送信されます。</li>
+        <li>送るのは対象の 1 メッセージだけで、ユーザー ID・名前・サーバー名は送りません（メンション・URL・メール・電話番号は伏せます）。</li>
+        <li>AI 監視はこの画面からいつでも OFF にできます。サーバーのルールや案内でメンバーに知らせてください。</li>
+        <li>AI 単独で Kick / BAN は行いません。判断に迷ったとき（「判断できない」または AI の自信度が低いとき）は何もしません。</li>
+      </ul>
     </div>
     {% for key, value in ai_base_values.items() %}
     <input type="hidden" name="ai_base_{{ key }}" value="{{ value }}" />
@@ -138,7 +150,7 @@
       <input type="checkbox" name="ai_moderation_enabled" value="1" {{ 'checked' if settings.ai_moderation_enabled }} />
       <span>🤖 AI モデレーションを有効にする（このサーバーだけ・既定 OFF）</span>
     </label>
-    {% if not ai_available %}<p class="muted small">この Bot には API キー（`JEV_API_KEY`）が設定されていないため、AI 判定は動きません。</p>{% endif %}
+    {% if not ai_available %}<p class="muted small">この Bot には API キー（<code>JEV_API_KEY</code>）が設定されていないため、AI 判定は動きません。</p>{% endif %}
     <label class="check">
       <input type="checkbox" name="ai_dry_run" value="1" {{ 'checked' if settings.ai_dry_run }} />
       <span>🧪 AI のお試し監視（判定ログのみ・削除も危険度の加点もしない）</span>
@@ -148,23 +160,24 @@
       {% if ai_usage.reserved_usd %}（通信中の仮予約 {{ ai_usd(ai_usage.reserved_usd) }}）{% endif %}
       {% if ai_usage.stopped %}— <b>予算上限に達したため停止中</b>{% endif %}
     </p>
+    {% if channels %}
+    {% set channel_options = [] %}
+    {% for channel in channels if channel.type != 'voice' %}
+    {% set _ = channel_options.append({'id': channel.id, 'label': '#' ~ channel.name}) %}
+    {% endfor %}
+    {% for channel_id in extra_excluded_ids %}
+    {% set _ = channel_options.append({'id': channel_id, 'label': 'ID ' ~ channel_id ~ '（一覧にないチャンネル）'}) %}
+    {% endfor %}
+    {% with name='ai_excluded_channel_ids', label='AI の対象外にするチャンネル', hint='未選択なら全テキストチャンネルが対象です。', options=channel_options, selected_ids=settings.ai_excluded_channel_ids, invalid=(error_field == 'ai_excluded_channel_ids') %}
+    {% include "_multi_select.html" with context %}
+    {% endwith %}
+    {% else %}
     <label class="field">
       <span>AI の対象外にするチャンネル</span>
-      {% if channels %}
-      <select name="ai_excluded_channel_ids" multiple size="5">
-        {% for channel in channels if channel.type != 'voice' %}
-        <option value="{{ channel.id }}" {{ 'selected' if channel.id|string in settings.ai_excluded_channel_ids|map('string')|list }}>#{{ channel.name }}</option>
-        {% endfor %}
-        {% for channel_id in extra_excluded_ids %}
-        <option value="{{ channel_id }}" selected>ID {{ channel_id }}（一覧にないチャンネル）</option>
-        {% endfor %}
-      </select>
-      <span class="hint">Ctrl / ⌘ を押しながら複数選べます。未選択なら全テキストチャンネルが対象です。</span>
-      {% else %}
-      <input type="text" name="ai_excluded_channel_ids" value="{{ settings.ai_excluded_channel_ids | join(', ') }}" placeholder="123456789012345678, 234567890123456789" />
+      <input type="text" name="ai_excluded_channel_ids" value="{{ settings.ai_excluded_channel_ids | join(', ') }}" placeholder="例: 123456789012345678…" inputmode="numeric" />
       <span class="hint">チャンネル ID をカンマ区切りで指定します。</span>
-      {% endif %}
     </label>
+    {% endif %}
     <details class="details-inset">
       <summary>詳細設定：AI の判定しきい値と加点</summary>
       <div class="form-grid">
@@ -209,9 +222,10 @@
       {% for key, label in stage_labels.items() %}
       <label class="field">
         <span>{{ label }}（現在 {{ '%.1f' | format(thresholds[key]) }}）</span>
-        <input type="number" step="any" min="0" name="threshold_{{ key }}" value="{{ '%g' | format(thresholds[key]) }}" data-preset-threshold data-stage="{{ key }}" data-base="{{ '%g' | format(standard_thresholds[key]) }}" />
+        <input type="number" step="any" min="0" name="threshold_{{ key }}" value="{{ '%g' | format(thresholds[key]) }}" data-preset-threshold data-stage="{{ key }}" data-base="{{ '%g' | format(standard_thresholds[key]) }}" {% if error_field == 'thresholds' %}aria-invalid="true" aria-describedby="thresholds-error"{% endif %} />
       </label>
       {% endfor %}
+      {% if error_field == 'thresholds' %}<span class="field-error" id="thresholds-error">入力内容を確認してください。</span>{% endif %}
     </div>
     <h3>検知の配点</h3>
     <p class="muted small">1 件の挙動に対して加える危険度です。大きいほど厳しく検知します。</p>
@@ -219,9 +233,10 @@
       {% for key, value in weights.items() %}
       <label class="field">
         <span>{{ weight_labels.get(key, key) }}</span>
-        <input type="number" step="0.5" min="0" name="weight_{{ key }}" value="{{ '%g' | format(value) }}" />
+        <input type="number" step="0.5" min="0" name="weight_{{ key }}" {% if error_field == 'weights' %}aria-invalid="true" aria-describedby="weights-error"{% endif %} value="{{ '%g' | format(value) }}" />
       </label>
       {% endfor %}
+      {% if error_field == 'weights' %}<span class="field-error" id="weights-error">入力内容を確認してください。</span>{% endif %}
       <label class="field">
         <span>1 分ごとに下がる量</span>
         <input type="number" step="0.1" min="0" name="decay_per_minute" value="{{ '%g' | format(settings.overrides.get('decay_per_minute', 1.0)) }}" />
@@ -236,3 +251,5 @@
   </div>
 </form>
 {% endblock %}
+
+{% block scripts %}<script src="/static/settings.js?v={{ asset_version }}" defer></script>{% endblock %}

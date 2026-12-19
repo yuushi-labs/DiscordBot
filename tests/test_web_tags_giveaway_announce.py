@@ -219,7 +219,7 @@ def test_new_feature_pages_render(seeded, snapshot):  # noqa: F811
             assert response.status_code == 200, (page, response.text)
             assert marker in response.text
             assert "feature-tabs" in response.text
-            assert "🧩 機能設定" in response.text
+            assert "機能設定" in response.text
 
 
 def test_new_feature_pages_reject_a_guild_without_permission(seeded, snapshot):  # noqa: F811

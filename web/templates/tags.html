@@ -4,9 +4,9 @@
 {% include "_feature_tabs.html" %}
 <section class="hero">
   <div>
-    <h1>🏷️ カスタムタグ</h1>
+    <h1><span aria-hidden="true">🏷️</span> カスタムタグ</h1>
     <p class="lead">
-      サーバー共通の定型文・FAQ を登録しておき、`/tag get 名前` や一覧のメニューから呼び出せます。
+      サーバー共通の定型文・FAQ を登録しておき、<code>/tag get 名前</code> や一覧のメニューから呼び出せます。
       ここでは作成・本文の変更・削除ができます（Discord のコマンドと同じ規則）。
       本文の <code>{user}</code> <code>{mention}</code> <code>{server}</code> <code>{channel}</code> は呼び出した人・チャンネルで展開されます。
     </p>
@@ -14,9 +14,9 @@
   <div class="status-strip">登録 {{ tags|length }} / {{ max_tags }} 件</div>
 </section>
 
-{% if saved == '1' %}<p class="alert alert-ok">タグを保存しました。Discord 側は次に呼び出したときから新しい内容になります。</p>{% endif %}
-{% if error %}<p class="alert alert-error">{{ error }}</p>{% endif %}
-{% if not can_moderate %}<p class="alert alert-info">他の人が登録したタグの上書き・削除は「メッセージの管理」権限（または管理者）だけが行えます（Discord のコマンドと同じ基準）。</p>{% endif %}
+{% if saved == '1' %}<p class="alert alert-ok" role="status">タグを保存しました。Discord 側は次に呼び出したときから新しい内容になります。</p>{% endif %}
+{% if error %}<p class="alert alert-error" role="alert">{{ error }}</p>{% endif %}
+{% if not can_moderate %}<p class="alert alert-info" role="status">他の人が登録したタグの上書き・削除は「メッセージの管理」権限（または管理者）だけが行えます（Discord のコマンドと同じ基準）。</p>{% endif %}
 
 <section class="card">
   <div class="card-head"><h2>新しく登録する / 同じ名前を上書きする</h2></div>

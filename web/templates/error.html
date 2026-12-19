@@ -13,13 +13,15 @@
 
 <section class="card">
   <div class="actions">
+    {% if login_required %}
+    <a class="button button-primary" href="/auth/login">Discord でログインし直す</a>
+    <a class="button" href="/">ダッシュボードへ戻る</a>
+    {% else %}
     <a class="button button-primary" href="/">ダッシュボードへ戻る</a>
     {% if guild %}<a class="button" href="/guilds/{{ guild.id }}/settings">このサーバーの設定</a>{% endif %}
+    {% endif %}
+    {% if retry_after is not none %}<span class="muted small">約 {{ retry_after }} 秒待ってから、もう一度お試しください。</span>{% endif %}
   </div>
-  <p class="muted small">
-    この画面は、ダッシュボードのページを開いたときに「表示できない理由」をお知らせするためのものです。
-    操作できるサーバーは、Discord の「管理者」または「サーバー管理」権限を持つサーバーだけです。
-    権限を変えた直後は、いったんログアウトして入り直すと最新の状態になります。
-  </p>
+  <p class="muted small">{{ guidance }}</p>
 </section>
 {% endblock %}

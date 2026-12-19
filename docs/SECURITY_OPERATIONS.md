@@ -52,7 +52,7 @@ Moriq（`yuushi-labs/DiscordBot`）の Bot 本体・Web ダッシュボード・
 | --- | --- |
 | Bot トークン・OAuth クライアントシークレット・Jev API キー・開発用トークン | `.env` または環境変数だけ。コード・ログ・画面・API には出さない（`tests/test_structure.py` がハードコードされたトークン形式を検査し、`.env` の Git 除外と `.env.example` の存在も検査する） |
 | Discord の OAuth アクセストークン | `web_sessions.access_token` に **AES-256-GCM（`enc:v2:`）** で保存。鍵は `SESSION_SECRET`（未設定なら DB と同じディレクトリの `.session_secret`＝既定 `data/.session_secret`、またはフォールバックの `app_meta`）とセッション行の `salt` から **HKDF-SHA256** でセッションごとに導出し、nonce は毎回 12 バイトの乱数、AAD に接頭辞と salt を束縛する。復号できない値は平文扱いせず無効（再ログイン）とする |
-| ブラウザのセッション Cookie | `pickle_dashboard` は `s2.<session_id>.<HMAC-SHA256>` の約 90 バイト。HttpOnly・SameSite=Lax（HTTPS 公開時は Secure）・有効期限 12 時間。DB には `session_id` の SHA-256 ハッシュだけを保存する。改ざん・期限切れ・旧形式は無効。ログアウトで DB 行も削除 |
+| ブラウザのセッション Cookie | `moriq_dashboard` は `s2.<session_id>.<HMAC-SHA256>` の約 90 バイト。HttpOnly・SameSite=Lax（HTTPS 公開時は Secure）・有効期限 12 時間。DB には `session_id` の SHA-256 ハッシュだけを保存する。改ざん・期限切れ・旧形式は無効。ログアウトで DB 行も削除 |
 | CSRF トークン | セッションごとに `secrets.token_urlsafe(24)`。フォームの `csrf` またはヘッダ `X-CSRF-Token` で要求 |
 | ギルド設定・検知・処罰・監査ログ | `data/discordbot.db`（ファイル権限と OS で保護）。詳細監査ログの**本文の保存は `record_content` が既定 OFF**（OFF ではメタ情報だけ）。保持日数 1〜30 日（既定 14 日）で自動削除 |
 | バックアップ | DB の一貫スナップショット（`VACUUM INTO`）。`0700` のディレクトリに `0600`。DB と同じ機微情報を含むので、外付け保存先は他ユーザーから読めない場所にし、持ち出し得る媒体なら暗号化（LUKS など）を検討する（[`deploy/README.md`](../deploy/README.md) 4 章）。**通常、`SESSION_SECRET` 未設定時の鍵は DB と同じディレクトリの `.session_secret`（既定 `data/.session_secret`）にあり DB に含まれない**ため、DB だけが漏えいしてもアクセストークンを復号できない。ただし**鍵ファイルを書けない環境では `app_meta` に保存するフォールバック**があり、その DB の控えには暗号文と鍵の両方が含まれる（控えの管理を厳しくする）。また旧版から移行した際に **`app_meta` の削除が失敗・中断したり、削除前に取得した控え**にも鍵が含まれ得る（`backup.sh` の整合性検査は鍵の分離を確かめない）。移行後は `app_meta` の `session_secret` 行が残っていないか確認し、残っていれば削除する。逆に通常の DB 復元で鍵ファイル（または `SESSION_SECRET`）も失うと復元したセッションのトークンは復号できず、Web は全員再ログインになる（4.3） |
@@ -218,7 +218,7 @@ sudo systemctl start discordbot
 
 #### (7) `HEALTHCHECK_COOKIE` を更新する
 
-- セッションの有効期限は 12 時間。切れたら 401 になるので、ダッシュボードへログインし直してブラウザの開発者ツール（Application → Cookies）から `pickle_dashboard` の新しい値を `/etc/discordbot/healthcheck-cookie.env`（`0600`）に書き、手元の診断で使う。cron の常時監視は Cookie なしの `/login` と systemd で回す（[`deploy/README.md`](../deploy/README.md) 5 章）。
+- セッションの有効期限は 12 時間。切れたら 401 になるので、ダッシュボードへログインし直してブラウザの開発者ツール（Application → Cookies）から `moriq_dashboard` の新しい値を `/etc/discordbot/healthcheck-cookie.env`（`0600`）に書き、手元の診断で使う。cron の常時監視は Cookie なしの `/login` と systemd で回す（[`deploy/README.md`](../deploy/README.md) 5 章）。
 
 ---
 

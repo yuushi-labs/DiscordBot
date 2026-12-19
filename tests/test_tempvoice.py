@@ -2984,7 +2984,7 @@ def test_tempvoice_page_renders_settings_and_active_rooms(seeded, snapshot):  # 
         assert page.status_code == 200
         assert "自動ボイスチャンネル" in page.text
         assert "➕ 部屋を作る" in page.text
-        assert "🧩 機能設定" in page.text
+        assert "機能設定" in page.text
 
 
 def test_tempvoice_page_lists_the_active_room_with_the_owner(seeded, snapshot):  # noqa: F811

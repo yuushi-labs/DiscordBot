@@ -12,28 +12,28 @@
 </section>
 
 {% if saved == '1' %}
-<p class="alert alert-ok">
+<p class="alert alert-ok" role="status">
   パネルの設定を保存しました。Discord 上の見た目は、パネルの <b>「表示を更新」</b> ボタンを押すか、
   Bot の <code>/rolepanel repost</code> で投稿し直すと新しくなります（設定はすでに有効です）。
 </p>
 {% elif saved == 'unchanged' %}
-<p class="alert alert-warn">変更はありませんでした（保存していません）。</p>
+<p class="alert alert-warn" role="status">変更はありませんでした（保存していません）。</p>
 {% endif %}
 {% if deleted %}
-<p class="alert alert-ok">
+<p class="alert alert-ok" role="status">
   パネルの登録を削除しました。Discord 上のメッセージは自動では消えないため、必要なら Discord で削除するか、
   先に Bot の <code>/rolepanel delete</code> で消してください。
 </p>
 {% endif %}
-{% if error %}<p class="alert alert-error">{{ error }}</p>{% endif %}
+{% if error %}<p class="alert alert-error" role="alert">{{ error }}</p>{% endif %}
 {% if not bot_online %}
-<p class="alert alert-warn">
+<p class="alert alert-warn" role="status">
   Bot がこのサーバーに参加していない（または状態を取得できない）ため、ロール名の表示と権限の検証ができません。
   保存するには Bot を起動してください。
 </p>
 {% endif %}
 
-<section class="card">
+<section class="card" id="panel-list">
   <div class="card-head">
     <h2>登録済みパネル（{{ panel_count }} 件）</h2>
   </div>
@@ -59,6 +59,11 @@
     ・ メッセージ ID {{ panel.message_id }} ・ ロール {{ panel.role_count }} 個
     {% if not panel.channel_name and bot_online %}・ <span class="badge badge-warn">チャンネルが見つかりません</span>{% endif %}
   </p>
+  <div class="panel-actions">
+    <button type="button" class="button button-small" data-copy-link="{{ request.base_url }}guilds/{{ guild.id }}/rolepanel#panel-{{ panel.short_id }}">リンクをコピー</button>
+    <a class="button button-small" href="#panel-list">一覧へ戻る</a>
+    <span class="copy-status" data-copy-status role="status"></span>
+  </div>
   {% if panel.description %}<p class="small">{{ panel.description }}</p>{% endif %}
 
   <h3>配布しているロール</h3>
@@ -77,7 +82,7 @@
   {% endif %}
 
   {% if panel.problems %}
-  <div class="alert alert-warn small">
+  <div class="alert alert-warn small" role="status">
     <b>このままだと正しく動かない可能性があります</b>
     <ul>
       {% for problem in panel.problems %}<li>{{ problem }}</li>{% endfor %}

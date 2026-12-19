@@ -4,7 +4,7 @@
 {% include "_feature_tabs.html" %}
 <section class="hero">
   <div>
-    <h1>📌 固定メッセージ</h1>
+    <h1><span aria-hidden="true">📌</span> 固定メッセージ</h1>
     <p class="lead">チャンネルの一番下に貼り直し続ける案内メッセージです（既定 OFF）。登録・本文の変更・一時停止・解除をここで行えます。Discord には Embed（見出し「📌 固定メッセージ」）として投稿されます。</p>
   </div>
   <div class="status-strip">
@@ -13,10 +13,10 @@
   </div>
 </section>
 
-{% if not can_edit %}<p class="alert alert-warn">この設定の変更は管理者（Administrator）だけが行えます（Discord のコマンドと同じ権限です）。</p>{% endif %}
-{% if warning %}<p class="alert alert-warn">設定は保存しましたが、貼り直しを予約できませんでした: {{ warning }}</p>{% endif %}
-{% if saved %}<p class="alert alert-ok">保存しました。{% if bot_running %}Bot 側の設定キャッシュも破棄したので、すぐに反映されます。{% else %}Bot が起動していないため、貼り直しは Bot の起動後になります。{% endif %}</p>{% endif %}
-{% if error %}<p class="alert alert-error">保存できませんでした: {{ error }}</p>{% endif %}
+{% if not can_edit %}<p class="alert alert-warn" role="status">この設定の変更は管理者（Administrator）だけが行えます（Discord のコマンドと同じ権限です）。</p>{% endif %}
+{% if warning %}<p class="alert alert-warn" role="status">設定は保存しましたが、貼り直しを予約できませんでした: {{ warning }}</p>{% endif %}
+{% if saved %}<p class="alert alert-ok" role="status">保存しました。{% if bot_running %}Bot 側の設定キャッシュも破棄したので、すぐに反映されます。{% else %}Bot が起動していないため、貼り直しは Bot の起動後になります。{% endif %}</p>{% endif %}
+{% if error %}<p class="alert alert-error" role="alert">保存できませんでした: {{ error }}</p>{% endif %}
 
 <form method="post" action="/guilds/{{ guild.id }}/sticky" class="stack" data-confirm="この内容で固定メッセージの設定を保存しますか？" data-dirty-form>
   <input type="hidden" name="csrf" value="{{ csrf }}" />
@@ -56,7 +56,7 @@
         {% if sticky.paused %}<span class="badge badge-warn">一時停止中</span>{% else %}<span class="badge badge-ok">稼働中</span>{% endif %}
         <span class="muted small">投稿 {{ sticky.post_count }} 回{% if sticky.last_posted_at %} ・ 最終 {{ sticky.last_posted_at[:16] | replace('T', ' ') }}{% endif %}</span>
       </summary>
-      {% if sticky.paused and sticky.paused_reason %}<p class="alert alert-warn small">停止の理由: {{ sticky.paused_reason }}</p>{% endif %}
+      {% if sticky.paused and sticky.paused_reason %}<p class="alert alert-warn small" role="status">停止の理由: {{ sticky.paused_reason }}</p>{% endif %}
       <form method="post" action="/guilds/{{ guild.id }}/sticky/{{ sticky.channel_id }}" class="stack" data-confirm="このチャンネルの固定メッセージを更新しますか？" data-dirty-form>
         <input type="hidden" name="csrf" value="{{ csrf }}" />
         <input type="hidden" name="action" value="save" />
@@ -106,7 +106,7 @@
       </select>
       <span class="hint">同じチャンネルに登録し直すと本文を置き換えます。</span>
       {% else %}
-      <input type="text" inputmode="numeric" name="channel_id" placeholder="チャンネル ID" />
+      <input type="text" inputmode="numeric" pattern="[0-9]*" name="channel_id" placeholder="例: 123456789012345678…" />
       {% endif %}
     </label>
     <label class="field">

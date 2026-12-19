@@ -259,7 +259,8 @@ def test_settings_form_returns_a_page_error_for_invalid_values(app, field: str, 
         assert response.status_code == 302
         location = response.headers["location"]
         assert location.startswith(f"/guilds/{GOOD_GUILD}/settings?error="), location
-        assert unquote(location.split("error=", 1)[1]) == message
+        query = parse_qs(location.split("?", 1)[1])
+        assert unquote(query["error"][0]) == message
         # 不正な送信では何も保存しない（ログチャンネルもプリセットも元のまま）。
         stored = client.get(f"/api/guilds/{GOOD_GUILD}/settings").json()
         assert stored["preset"] == "standard" and stored["log_channel_id"] == 555

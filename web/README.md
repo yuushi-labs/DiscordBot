@@ -46,7 +46,7 @@ DB のパスは `DB_PATH`（既定 `data/discordbot.db`）。`create_app` は環
 ### 表示テーマ（ダークモード）
 
 - 右上のセレクト（ログイン画面はカード右下）で **「端末に合わせる」／「ダーク」／「ライト」** を選べる。未選択（端末に合わせる）では OS の `prefers-color-scheme` にそのまま追従し、端末側の切り替えにも即座に反応する。
-- 選んだテーマは `localStorage`（`pickle-theme`）に保存し、`<head>` の小さなスクリプトで描画前に適用するので白いフラッシュが出ない。`<meta name="theme-color">` も現在の背景色に合わせて更新する。
+- 選んだテーマは `localStorage`（`moriq-theme`。旧キー `pickle-theme` から自動移行）に保存し、`<head>` の小さなスクリプトで描画前に適用するので白いフラッシュが出ない。`<meta name="theme-color">` も現在の背景色に合わせて更新する。
 - 配色は `web/static/style.css` の CSS 変数（`--bg` / `--surface` / `--ink` / `--on-accent` / `--alert-*-bg` など）に集約している。**直書きの色を足さない**こと（ダークで白浮き・視認性低下の原因になる）。
 - CSS / JS は内容ハッシュ付き（`/static/style.css?v=<12桁>`）で読み込む。静的ファイルは `max-age` 付きで配信されるため、内容を変えたときに古い CSS がブラウザや CDN に残らないようにしている（`web.app.asset_version()`）。
 
@@ -55,7 +55,7 @@ DB のパスは `DB_PATH`（既定 `data/discordbot.db`）。`create_app` は環
 1. `/login` の「Discord でログイン」→ `/auth/login` が `state` を発行し、`https://discord.com/oauth2/authorize`（scope: `identify guilds`）へリダイレクト。
 2. `/auth/callback` で `state`（Cookie と照合）を検証 → コードをトークンに交換 → `/users/@me` と `/users/@me/guilds` を取得。
 3. `ADMINISTRATOR`（`0x8`）または `MANAGE_GUILD`（`0x20`）、またはオーナーのギルドだけをセッションに残す。
-4. **セッション本体は SQLite の `web_sessions`**（`services/sessions.py`）に保存し、ブラウザには `s2.<session_id>.<HMAC-SHA256>`（約 90 バイト）の HttpOnly / SameSite=Lax の Cookie（12 時間）だけを持たせる。改ざん・期限切れ・旧形式は無効。
+4. **セッション本体は SQLite の `web_sessions`**（`services/sessions.py`）に保存し、ブラウザには `s2.<session_id>.<HMAC-SHA256>`（約 90 バイト）の HttpOnly / SameSite=Lax の Cookie（12 時間）だけを持たせる。Cookie 名は `moriq_dashboard` / `moriq_oauth_state`。旧名 `pickle_dashboard` / `pickle_oauth_state` は読み取りだけ受け付け、次のログインで新しい名前に移行する。改ざん・期限切れ・旧形式は無効。
 5. ログインユーザーが **管理サーバーを 200 件持っていても Cookie のサイズは変わらない**（以前の「セッションを Cookie に詰める」方式では 4KB を超えてブラウザに捨てられ、承認後 `/login` へ戻されていた）。
 6. `/auth/logout` は Cookie を消すだけでなく、DB のセッション行も削除する。期限切れセッションは起動時とログイン時に掃除する。
 7. ログイン後に参加サーバーが増減したら、権限確認（読み取りは 60 秒キャッシュ）のタイミングでセッションのギルド一覧も更新する（再ログイン不要）。**状態を変える操作（`POST` / `PUT` / `PATCH` / `DELETE`）はキャッシュを使わず、毎回 Discord へ問い合わせ直す**（権限を剥奪された直後に設定を変えられないようにする。問い合わせに失敗したらキャッシュを捨てる）。
@@ -94,6 +94,8 @@ Cloudflare Tunnel など HTTPS 終端が前段にある構成で「承認後に 
 | `/guilds/{id}/rolepanel` | ロールパネルの確認・編集。登録済みパネルの**専用ID・タイトル・投稿先チャンネル・ロール数・状態**（削除されたロール／Bot が付けられないロール／投稿先の消失）を一覧し、タイトル・説明文・選択モード（1 つだけ／複数）・配布ロールを編集、登録を削除できる。保存時は Bot と同じ基準（`@everyone`・`managed`・危険な権限・チャンネル権限の上書き・Bot の階層・予約ロールとの重なり）を通し、**配布ロールの変更は管理者（`ADMINISTRATOR`）のみ**（タイトル等は管理者 or 「サーバー管理」＋「ロールの管理」）。Discord 上の見た目はパネルの「表示を更新」ボタンか `/rolepanel repost` で更新される（削除は DB の登録だけを消し、メッセージは残る） |
 | `/guilds/{id}/tickets` | チケットの確認・編集。**ログの保存先**（`@everyone` が閲覧できない非公開チャンネルのみ・確認できないチャンネルも拒否）、設置済みパネルのタイトル・説明文・**サポートロール**（`services/tickets.evaluate_support_roles()` と同じ基準：`@everyone`・`managed`・`administrator` は拒否、強い権限は警告）を編集できる。対応中・担当済みの件数も表示。編集は管理者（`ADMINISTRATOR`）または「チャンネルを管理」権限（Bot のチケット Cog と同じ基準）。Discord 上のパネルの見た目は `/ticket edit`（保存）か `/ticket panel` の再設置で更新される |
 | `/guilds/{id}/analytics` | 統計。期間は **7 / 30 / 90 日**のセグメントで切替。**誤検知解除率・コマンド成功率・チケット終了率の比率バー**、日別の検知（誤検知解除を重ねた棒グラフ）、処罰内訳、検知ルール、チケット（状態・担当者別）、便利機能の利用状況とよく使うコマンド（下部に折りたたみ）、レイテンシ |
+| `/guilds/{id}/features` | **機能設定の索引**。12 画面を「監査・安全」「コミュニティ」「エンゲージメント」に分けてカードで並べる。現在地のタブは「機能設定」のまま |
+| `/guilds/{id}/antiraid` | **荒らし対策の状況（読み取り専用）**。緊急ロックダウン・参加ゲート・防衛レーダーの状態、許可済みの外部 Bot / Webhook、直近の `bot_guard` イベントを表示する。処置は Discord の `/panic` などのコマンドから行う |
 | `/guilds/{id}/logs` | **キーワード検索（ルール・ユーザー ID・処置・理由・監査内容）と種別フィルタ（すべて / 検知 / 処罰 / 設定変更）**、検知ログ（**その場で「誤検知として解除」**、残っている危険度もリセット）、処罰履歴、ダッシュボードからの設定変更履歴（チケット担当者別は統計へ集約） |
 | `/guilds/{id}/logging` | 詳細監査ログ。ON/OFF・**送信先（`private` が True の非公開テキストチャンネルだけを候補にし、保存の直前に再検証）**・本文の記録（既定 OFF）・保持日数（1〜30 日）・監視から除外するチャンネル。保存中のイベント件数を表示 |
 | `/guilds/{id}/levels` | レベル・XP。ON/OFF・レベルアップ通知（チャンネル）・クールダウン（5〜3600 秒）・1 メッセージあたりの XP 範囲（1〜100）・XP 対象外チャンネル。**報酬ロールの一覧・追加・解除**（危険権限・チャンネル上書き・Bot 階層・`managed`・`@everyone`・予約ロールを保存の直前に再検証） |
@@ -109,7 +111,7 @@ Cloudflare Tunnel など HTTPS 終端が前段にある構成で「承認後に 
 
 ### 機能設定（コマンドでできる管理を画面でも）
 
-`/logging`・`/levels`・`/starboard`・`/sticky`・`/backup auto`・`/verify setup`・`/tempvoice setup`・`/tag`・`/giveaway`・`/announce`・`/warnrule` でできる設定・管理を、上部タブの **「🧩 機能設定」** 配下の 11 画面から同じ `services/` の関数で変更できます（画面用の二重実装はしません）。
+`/logging`・`/levels`・`/starboard`・`/sticky`・`/backup auto`・`/verify setup`・`/tempvoice setup`・`/tag`・`/giveaway`・`/announce`・`/warnrule` でできる設定・管理を、上部タブの **「🧩 機能設定」** 配下の 12 画面（索引ページ `/features` を含む）から同じ `services/` の関数で変更できます（画面用の二重実装はしません）。
 
 - **Bot 未起動時の保存**: 通常の設定は DB へ直接保存できるが、**認証パネル（Verify）の保存は Bot の接続が必要**（ロールの実在・階層・危険な権限をスナップショットで検証できず、fail-closed で拒否する）。
 - **権限**: Discord のコマンドと同じにする。`/logging` `/levels`（報酬ロールを含む） `/starboard` `/sticky` の変更は **`ADMINISTRATOR` のみ**（監査ログの OFF・報酬ロールの追加・XP 条件の変更が権限昇格・証跡消去につながるため）。バックアップの一覧・手動保存・自動保存設定は `MANAGE_GUILD`。管理者でない `MANAGE_GUILD` 保持者には画面を表示するが、保存ボタンを無効化しサーバー側でも拒否する。 認証パネルは「サーバー管理」＋「ロールの管理」（または管理者）で保存でき、**認証ロールの変更は `ADMINISTRATOR` のみ**（OAuth から実行者のロール階層を検証できないため）。自動ボイスチャンネルは Bot の `/tempvoice setup` と同じく「チャンネルを管理」（または管理者）で保存できる。タグは **登録者本人か「メッセージの管理」**（管理者は可）だけが上書き・削除でき、抽選・定期アナウンスは Discord のコマンドと同じ **`MANAGE_GUILD`**（または管理者）で操作できる。警告ルールの作成・変更・ON/OFF・削除も `MANAGE_GUILD`（または管理者）に加えて、**その処置と同じ権限**（タイムアウト = 「メンバーをタイムアウト」・キック = 「メンバーをキック」・BAN = 「メンバーをBAN」）が必要（自動処置は Bot の権限で動くため）。
@@ -129,6 +131,16 @@ Cloudflare Tunnel など HTTPS 終端が前段にある構成で「承認後に 
   設定の保存自体は DB へ直接行うので、Bot 未起動でも（Discord 側の反映を除いて）可能。
 - **キャッシュの破棄**: レベル・固定メッセージは Cog が 30 秒キャッシュを持つため、保存後に `config.changed` で Bot 側のキャッシュを捨てる（Bot 未起動なら何もしない）。
 
+### アクセシビリティ（WCAG 2.1 / 2.2 AA を目標）
+
+- **キーボード**: 先頭に「本文へスキップ」を置き、`<main id="main-content" tabindex="-1">` へ移動できる。フォーカスリングは 2px の `--accent`（ライト 5.63:1 / ダーク 9.01:1）で、アクセント色のボタンの上では `--ink` に切り替える。
+- **色**: 文字は 4.5:1 以上、入力欄・表の見出し下の境界は 3:1 以上（`--field-line` / `--line-strong`）。`--badge-warn-ink` は 5.87:1、未保存表示は 5.99:1（ライト）／10.78:1（ダーク）。カードの外周（`--line`）は装飾として扱う。
+- **操作**: 入力欄・ボタン・タブは 44px 以上。`search` / `time` / `email` / `url` も共通スタイルを通す。複数選択は `<details>` の検索付きチェックボックスで、`Ctrl` / `⌘` を知らなくても選べる。
+- **表とグラフ**: すべての表を `.table-wrap` で囲み、狭い画面ではシグナル表などをカード型に積む。日別グラフは各柱にフォーカスでき、`aria-label` と「数値を表で見る」の表を併設する。
+- **状態**: アラートは `role="status"` / `role="alert"`、現在地のタブは `aria-current="page"`。絵文字は読み上げない（`aria-hidden`）。エラーは上部のアラートに加え、該当フィールドへ `aria-invalid` と `.field-error` を出す。
+- **モバイル**: `safe-area-inset`・`touch-action: manipulation`・`overscroll-behavior` を設定し、`backdrop-filter` は 768px 以上だけに限定する（低性能端末向け）。`prefers-reduced-motion` を尊重する。
+- **回帰テスト**: `tests/test_web_a11y.py` がコントラスト・44px・スキップリンク・表のラップ・未定義 CSS クラス・生のバッククォート・`aria-current` の引用符・12 画面と README / SPEC の同期を検査する。
+
 ### 設定画面の UX（人気 Bot の口コミを踏まえた点）
 
 - **サーバー切り替えは上部の折りたたみ＋名前検索**。管理サーバーが多くても画面上部がチップで埋まらず、今開いているタブ（管理設定 / ウェルカム / ロールパネル / チケット / 統計 / ログ）を保ったまま移動できる。
@@ -137,7 +149,7 @@ Cloudflare Tunnel など HTTPS 終端が前段にある構成で「承認後に 
 - **お試し監視を先に使う**導線を明記（Wick の「誤検知が怖い」「設定が複雑」という不満への対策）。
 - **保存前の確認ダイアログ**と、**送信ボタンの二重押し防止**、**未保存のまま離脱しようとしたときの警告**。
 - 入力はサーバー側でも Bot と同じ検証（Heat しきい値の昇順・非負など）を通し、**ダッシュボードが受け付けた値は Bot がそのまま使える**。
-- スマホ幅（360px 前後）ではカードが 1 列になり、表は横スクロール、操作ボタンは 42px 以上を確保。長いサーバー名・ユーザー名は省略表示し、横スクロールが出ないようにしている。
+- スマホ幅（375px 前後）ではカードが 1 列になり、表は `.table-wrap` で横スクロール（一部はカード型に積む）、操作ボタンは 44px 以上を確保。長いサーバー名・ユーザー名は省略表示し、横スクロールが出ないようにしている。
 
 ### チケットの会話ログ（Transcript）について
 
@@ -172,13 +184,15 @@ web/
 ├── redirects.py      # 同一サイト内リダイレクト先の検証（_safe_redirect_url / _redirect）
 ├── log.py            # 共通ロガー（分割前と同じロガー名 web.app で出力し、既存のログ監視・テストと互換）
 ├── routes/           # 機能別 APIRouter（auth / overview / settings / rolepanel / tickets / logs / logging /
-│                     # engagement / verify / tempvoice / tags / giveaway / announce / warn / radar）
+│                     # engagement / verify / tempvoice / tags / giveaway / announce / warn / radar / features / antiraid）
 ├── auth.py           # Discord OAuth2 クライアント・session_id の署名 / ギルド権限フィルタ
 ├── config.py         # WebSettings（環境変数・Settings からの変換）
 ├── templates/        # base / login / overview / settings / welcome / rolepanel / tickets / analytics / logs
-│                     # logging / levels / starboard / sticky / backup / verify / tempvoice / tags / giveaway / announce / warn（機能設定の 11 画面）
-│                     # （_feature_tabs.html = 機能設定のサブタブ、_role_multiselect.html = ロール ID 入力の共通部品）
-├── static/           # style.css（レスポンシブ・ダーク対応）/ app.js（テーマ・検索・確認・未保存警告・プレビュー）
+│                     # features（索引）/ logging / levels / starboard / sticky / backup / verify / tempvoice / tags /
+│                     # giveaway / announce / warn / radar（機能設定の 12 画面）
+│                     # （_feature_tabs.html = 機能設定のサブタブ、_role_multiselect.html = ロール/チャンネル選択の共通部品）
+├── static/           # style.css（レスポンシブ・ダーク対応）/ theme-init.js / ui.js（テーマ・検索・サーバー切替）
+│                     # charts.js（グラフ）/ forms.js（確認ダイアログ・未保存警告・コピー）/ settings.js / welcome.js
 └── README.md
 
 セッション本体の保存は [`services/sessions.py`](../services/sessions.py)（`web_sessions` / `app_meta`）。
@@ -223,7 +237,7 @@ OAuth2 のクライアントは `create_app(oauth_client=...)` で差し替え�
 - ダークモードの初期適用スクリプト・3 択テーマ・`theme-color` の出力、CSS / JS の `?v=`（内容ハッシュ）
 - 開発用ログインが既定で無効 / 明示時だけ有効
 - `WEB_ENABLED` の既定 true、`main.py` の同時起動設定
-- 機能設定の各画面（logging / levels / starboard / sticky / backup / verify / tempvoice / tags / giveaway / announce / warn）が開けること・タブが出ること・権限のないギルドは 403
+- 機能設定の各画面（logging / levels / starboard / sticky / backup / verify / tempvoice / tags / giveaway / announce / warn / radar）と索引 `/features`・`/antiraid` が開けること・タブが出ること・権限のないギルドは 403
 - タグの作成・本文変更・削除と、他人のタグを `manage_messages` なしで上書き・削除できないこと
 - 抽選の開始・編集・締切・再抽選（`bot_bridge` の操作呼び出しと監査記録）と、Bot 未起動時に実行しないこと
 - 定期アナウンスの作成（既定 OFF）・ON/OFF・更新・削除・テスト送信と、タイムゾーン・投稿先の検証

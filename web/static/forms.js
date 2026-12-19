@@ -1,0 +1,353 @@
+// フォームの補助（確認ダイアログ・未保存警告・フィールド単位のエラー・共有リンクのコピー）。
+(function () {
+  "use strict";
+
+  // 破壊的操作の確認は共通の <dialog> で行う（window.confirm は使わない）。
+  (function () {
+    var dialog = document.querySelector("[data-confirm-dialog]");
+    var messageNode = dialog ? dialog.querySelector("[data-confirm-message]") : null;
+    var targetNode = dialog ? dialog.querySelector("[data-confirm-target]") : null;
+    var okButton = dialog ? dialog.querySelector("[data-confirm-ok]") : null;
+    var cancelButton = dialog ? dialog.querySelector("[data-confirm-cancel]") : null;
+    var pending = null;
+    var opener = null;
+
+    function close() {
+      if (dialog && dialog.open) {
+        dialog.close();
+      }
+      pending = null;
+    }
+
+    function targetSummary(form) {
+      var explicit = form.getAttribute("data-confirm-target");
+      if (explicit) {
+        return explicit;
+      }
+      var card = form.closest(".card, section");
+      var heading = card ? card.querySelector("h2, h3, h4") : null;
+      return heading ? "対象: " + heading.textContent.trim() : "";
+    }
+
+    function ask(form, submitter) {
+      if (!dialog || typeof dialog.showModal !== "function") {
+        // <dialog> が使えない環境では確認を挟まず送信する（二重送信の防止だけは残す）。
+        return true;
+      }
+      pending = { form: form, submitter: submitter };
+      opener = submitter || form.querySelector('button[type="submit"]');
+      if (messageNode) {
+        messageNode.textContent = form.getAttribute("data-confirm") || "この内容で実行しますか？";
+      }
+      if (targetNode) {
+        targetNode.textContent = targetSummary(form);
+      }
+      var danger = form.hasAttribute("data-confirm-danger") || /delete/.test(form.getAttribute("action") || "");
+      if (okButton) {
+        okButton.textContent = danger ? "削除する" : "実行する";
+        okButton.className = danger ? "button button-danger" : "button button-primary";
+      }
+      dialog.showModal();
+      if (cancelButton) {
+        cancelButton.focus();
+      }
+      return false;
+    }
+
+    document.querySelectorAll("form[data-confirm]").forEach(function (form) {
+      form.addEventListener("submit", function (event) {
+        if (form.dataset.confirmed === "1") {
+          delete form.dataset.confirmed;
+          return;
+        }
+        event.preventDefault();
+        if (ask(form, event.submitter) === true) {
+          form.dataset.confirmed = "1";
+          form.requestSubmit(event.submitter);
+        }
+      });
+    });
+
+    if (okButton) {
+      okButton.addEventListener("click", function () {
+        if (!pending) {
+          close();
+          return;
+        }
+        var form = pending.form;
+        var submitter = pending.submitter;
+        close();
+        form.dataset.confirmed = "1";
+        if (form.requestSubmit) {
+          form.requestSubmit(submitter);
+        } else {
+          form.submit();
+        }
+      });
+    }
+    if (cancelButton) {
+      cancelButton.addEventListener("click", function () {
+        close();
+        if (opener) {
+          opener.focus();
+        }
+      });
+    }
+    if (dialog) {
+      dialog.addEventListener("cancel", function () {
+        pending = null;
+      });
+    }
+  })();
+
+  // 未保存の変更の表示と離脱警告、送信ボタンの二重押し防止。
+  document.querySelectorAll("form[data-dirty-form]").forEach(function (form) {
+    var dirty = false;
+    var indicator = form.querySelector("[data-dirty-indicator]");
+    function markDirty() {
+      if (dirty) {
+        return;
+      }
+      dirty = true;
+      if (indicator) {
+        indicator.hidden = false;
+      }
+    }
+    form.addEventListener("input", markDirty);
+    form.addEventListener("change", markDirty);
+    form.addEventListener("submit", function (event) {
+      if (event.defaultPrevented) {
+        return;
+      }
+      var button = form.querySelector('button[type="submit"]');
+      if (button && button.dataset.submitting === "1") {
+        event.preventDefault();
+        return;
+      }
+      if (button) {
+        button.dataset.submitting = "1";
+        button.disabled = true;
+        button.textContent = "保存しています…";
+      }
+      dirty = false;
+      if (indicator) {
+        indicator.hidden = true;
+      }
+    });
+    window.addEventListener("beforeunload", function (event) {
+      if (dirty) {
+        event.preventDefault();
+        event.returnValue = "";
+      }
+    });
+  });
+
+  // 入力エラーの表示（フィールド単位）。折りたたみの中なら開き、その項目へフォーカスする。
+  (function () {
+    function messageFor(input) {
+      if (input.validity && input.validity.valueMissing) {
+        return "この項目は必須です。";
+      }
+      if (input.validity && (input.validity.rangeUnderflow || input.validity.rangeOverflow || input.validity.stepMismatch)) {
+        return "入力できる値の範囲を確認してください。";
+      }
+      if (input.validity && input.validity.patternMismatch) {
+        return "入力できる形式と違います。";
+      }
+      return "入力内容を確認してください。";
+    }
+
+    function mark(input) {
+      if (!input || !input.setAttribute) {
+        return;
+      }
+      input.setAttribute("aria-invalid", "true");
+      var holder = input.closest(".field") || input.parentElement;
+      if (!holder) {
+        return;
+      }
+      var error = holder.querySelector(".field-error");
+      if (!error) {
+        error = document.createElement("span");
+        error.className = "field-error";
+        holder.appendChild(error);
+      }
+      error.textContent = messageFor(input);
+      if (input.id) {
+        error.id = input.id + "-error";
+        input.setAttribute("aria-describedby", error.id);
+      }
+    }
+
+    function clear(input) {
+      if (!input || !input.removeAttribute) {
+        return;
+      }
+      input.removeAttribute("aria-invalid");
+      var holder = input.closest(".field") || input.parentElement;
+      var error = holder ? holder.querySelector(".field-error") : null;
+      if (error) {
+        error.remove();
+      }
+    }
+
+    document.querySelectorAll("form").forEach(function (form) {
+      form.addEventListener(
+        "invalid",
+        function (event) {
+          var node = event.target;
+          while (node && node !== form) {
+            if (node.tagName === "DETAILS") {
+              node.open = true;
+            }
+            node = node.parentElement;
+          }
+          mark(event.target);
+        },
+        true
+      );
+      form.addEventListener("input", function (event) {
+        if (event.target && event.target.getAttribute && event.target.getAttribute("aria-invalid")) {
+          clear(event.target);
+        }
+      });
+      form.addEventListener("change", function (event) {
+        if (event.target && event.target.getAttribute && event.target.getAttribute("aria-invalid")) {
+          clear(event.target);
+        }
+      });
+    });
+
+    // サーバーが返したフィールド単位のエラー（aria-invalid）へフォーカスする。
+    var invalid = document.querySelector('[aria-invalid="true"]');
+    if (invalid) {
+      var details = invalid.closest("details");
+      if (details) {
+        details.open = true;
+      }
+      invalid.focus({ preventScroll: false });
+      return;
+    }
+    var firstAlert = document.querySelector(".alert-error, .alert-ok");
+    if (firstAlert) {
+      firstAlert.setAttribute("tabindex", "-1");
+      firstAlert.focus({ preventScroll: true });
+    }
+  })();
+
+  // 長いフォームの上部にある「保存」ボタン（ページ内の保存バーへ移動する）。
+  document.querySelectorAll("[data-scroll-save]").forEach(function (button) {
+    button.addEventListener("click", function () {
+      var target = document.querySelector(button.getAttribute("data-scroll-save") || ".sticky-actions");
+      if (!target) {
+        return;
+      }
+      target.scrollIntoView({ behavior: "smooth", block: "center" });
+      var submit = target.querySelector('button[type="submit"]');
+      if (submit) {
+        submit.focus();
+      }
+    });
+  });
+
+  // パネルの共有 URL や Discord のコマンドをコピーする。
+  document.querySelectorAll("[data-copy-link], [data-copy-text]").forEach(function (button) {
+    button.addEventListener("click", function () {
+      var text = button.getAttribute("data-copy-text");
+      var value = text || button.getAttribute("data-copy-link") || window.location.href;
+      var status = button.parentElement ? button.parentElement.querySelector("[data-copy-status]") : null;
+      function done(ok) {
+        if (status) {
+          var what = text ? "コマンド" : "リンク";
+          status.textContent = ok ? what + "をコピーしました。" : "コピーできませんでした。" + what + "を選択してコピーしてください。";
+        }
+      }
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        navigator.clipboard.writeText(value).then(
+          function () {
+            done(true);
+          },
+          function () {
+            done(false);
+          }
+        );
+        return;
+      }
+      var area = document.createElement("textarea");
+      area.value = value;
+      area.setAttribute("readonly", "readonly");
+      area.style.position = "absolute";
+      area.style.left = "-9999px";
+      document.body.appendChild(area);
+      area.select();
+      var ok = false;
+      try {
+        ok = document.execCommand("copy");
+      } catch (error) {
+        ok = false;
+      }
+      document.body.removeChild(area);
+      done(ok);
+    });
+  });
+})();
+
+// 複数選択（検索・選択件数・すべて解除）。
+(function () {
+  "use strict";
+  document.querySelectorAll("[data-multi-select]").forEach(function (box) {
+    var options = Array.prototype.slice.call(box.querySelectorAll("[data-multi-option]"));
+    var inputs = options
+      .map(function (option) {
+        return option.querySelector('input[type="checkbox"]');
+      })
+      .filter(Boolean);
+    var search = box.querySelector("[data-multi-search]");
+    var clear = box.querySelector("[data-multi-clear]");
+    var empty = box.querySelector("[data-multi-empty]");
+    var counts = Array.prototype.slice.call(box.querySelectorAll("[data-multi-count]"));
+
+    function syncCount() {
+      var selected = inputs.filter(function (input) {
+        return input.checked;
+      }).length;
+      counts.forEach(function (node) {
+        node.textContent = String(selected);
+      });
+    }
+
+    function filter() {
+      var needle = search ? search.value.trim().toLowerCase() : "";
+      var shown = 0;
+      options.forEach(function (option) {
+        var label = (option.getAttribute("data-label") || "") + " " + option.textContent.toLowerCase();
+        var match = !needle || label.indexOf(needle) !== -1;
+        option.hidden = !match;
+        if (match) {
+          shown += 1;
+        }
+      });
+      if (empty) {
+        empty.hidden = shown !== 0;
+      }
+    }
+
+    inputs.forEach(function (input) {
+      input.addEventListener("change", syncCount);
+    });
+    if (search) {
+      search.addEventListener("input", filter);
+    }
+    if (clear) {
+      clear.addEventListener("click", function () {
+        inputs.forEach(function (input) {
+          input.checked = false;
+        });
+        syncCount();
+        filter();
+      });
+    }
+    syncCount();
+    filter();
+  });
+})();

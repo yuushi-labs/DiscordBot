@@ -8,7 +8,7 @@
 #   B) crontab: `sudo crontab -u discordbot -e` に
 #      「*/10 * * * * /opt/discordbot/deploy/healthcheck.sh --quiet >> /var/log/discordbot/healthcheck.log」を貼る
 #
-# Bot の接続状態（/api/status の ready）まで見たいときは、Cookie（`pickle_dashboard=s2.…`）を
+# Bot の接続状態（/api/status の ready）まで見たいときは、Cookie（`moriq_dashboard=s2.…`）を
 # **このファイルに書かない**。スクリプトは既定で /etc/discordbot/healthcheck.env を読むので、
 # そこへ 0600 で置く（deploy/README.md「死活監視」）。`/etc/cron.d` は誰でも読めるため。
 #   sudo install -d -o root -g root -m 755 /etc/discordbot

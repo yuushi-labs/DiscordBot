@@ -4,7 +4,7 @@
 {% include "_feature_tabs.html" %}
 <section class="hero">
   <div>
-    <h1>🏆 レベル・XP</h1>
+    <h1><span aria-hidden="true">🏆</span> レベル・XP</h1>
     <p class="lead">メッセージで XP を貯めてレベルアップする機能と、到達した人へ配る報酬ロールを管理します（既定 OFF）。</p>
   </div>
   <div class="status-strip">
@@ -13,9 +13,9 @@
   </div>
 </section>
 
-{% if not can_edit %}<p class="alert alert-warn">この設定の変更は管理者（Administrator）だけが行えます（Discord のコマンドと同じ権限です）。</p>{% endif %}
-{% if saved %}<p class="alert alert-ok">保存しました。{% if bot_running %}Bot 側の設定キャッシュも破棄したので、すぐに反映されます。{% else %}Bot が起動していないため、反映は Bot の起動後になります。{% endif %}</p>{% endif %}
-{% if error %}<p class="alert alert-error">保存できませんでした: {{ error }}</p>{% endif %}
+{% if not can_edit %}<p class="alert alert-warn" role="status">この設定の変更は管理者（Administrator）だけが行えます（Discord のコマンドと同じ権限です）。</p>{% endif %}
+{% if saved %}<p class="alert alert-ok" role="status">保存しました。{% if bot_running %}Bot 側の設定キャッシュも破棄したので、すぐに反映されます。{% else %}Bot が起動していないため、反映は Bot の起動後になります。{% endif %}</p>{% endif %}
+{% if error %}<p class="alert alert-error" role="alert">保存できませんでした: {{ error }}</p>{% endif %}
 
 <form method="post" action="/guilds/{{ guild.id }}/levels" class="stack" data-confirm="この内容でレベル設定を保存しますか？" data-dirty-form>
   <input type="hidden" name="csrf" value="{{ csrf }}" />
@@ -44,7 +44,7 @@
           {% endif %}
         </select>
         {% else %}
-        <input type="text" inputmode="numeric" name="notify_channel_id" value="{{ settings.notify_channel_id or '' }}" />
+        <input type="text" inputmode="numeric" pattern="[0-9]*" name="notify_channel_id" value="{{ settings.notify_channel_id or '' }}" placeholder="例: 123456789012345678…" />
         {% endif %}
       </label>
       <label class="field">
@@ -65,22 +65,23 @@
 
   <section class="card">
     <h2>XP の対象から外すチャンネル</h2>
+    {% if channels %}
+    {% set channel_options = [] %}
+    {% for channel in channels %}
+    {% set _ = channel_options.append({'id': channel.id, 'label': '#' ~ channel.name}) %}
+    {% endfor %}
+    {% for channel_id in extra_excluded %}
+    {% set _ = channel_options.append({'id': channel_id, 'label': 'ID ' ~ channel_id ~ '（一覧にないチャンネル）'}) %}
+    {% endfor %}
+    {% with name='excluded_channel_ids', label='除外するチャンネル', hint='雑談・作業チャンネルなどを外すと、XP の稼ぎ場を絞れます。', options=channel_options, selected_ids=settings.excluded_channel_ids %}
+    {% include "_multi_select.html" with context %}
+    {% endwith %}
+    {% else %}
     <label class="field">
       <span>除外するチャンネル</span>
-      {% if channels %}
-      <select name="excluded_channel_ids" multiple size="6">
-        {% for channel in channels %}
-        <option value="{{ channel.id }}" {{ 'selected' if channel.id in settings.excluded_channel_ids }}>#{{ channel.name }}</option>
-        {% endfor %}
-        {% for channel_id in extra_excluded %}
-        <option value="{{ channel_id }}" selected>ID {{ channel_id }}（一覧にないチャンネル）</option>
-        {% endfor %}
-      </select>
-      <span class="hint">雑談・作業チャンネルなどを外すと、XP の稼ぎ場を絞れます（Ctrl / ⌘ で複数選択）。</span>
-      {% else %}
-      <input type="text" name="excluded_channel_ids" value="{{ settings.excluded_channel_ids | join(', ') }}" placeholder="123456789012345678, 234567890123456789" />
-      {% endif %}
+      <input type="text" name="excluded_channel_ids" value="{{ settings.excluded_channel_ids | join(', ') }}" placeholder="例: 123456789012345678…" />
     </label>
+    {% endif %}
   </section>
 
   <div class="sticky-actions">
@@ -138,7 +139,7 @@
         {% endfor %}
       </select>
       {% else %}
-      <input type="text" inputmode="numeric" name="role_id" placeholder="ロール ID" required />
+      <input type="text" inputmode="numeric" pattern="[0-9]*" name="role_id" placeholder="例: 123456789012345678…" required />
       {% endif %}
     </label>
     <div class="sticky-actions">

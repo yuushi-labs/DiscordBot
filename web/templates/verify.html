@@ -4,7 +4,7 @@
 {% include "_feature_tabs.html" %}
 <section class="hero">
   <div>
-    <h1>🛡️ 認証パネル（Verify）</h1>
+    <h1><span aria-hidden="true">✅</span> 認証パネル（Verify）</h1>
     <p class="lead">
       サーバーに「✅ 認証する」ボタン付きのパネルを投稿し、押した人へ認証済みロールを付けます。
       未認証ロールを運用している場合は、認証時に外すこともできます。
@@ -12,13 +12,13 @@
   </div>
 </section>
 
-{% if saved == '1' %}<p class="alert alert-ok">認証パネルの設定を保存しました。パネルの見た目は「パネルを送信 / 更新」で反映されます。</p>{% endif %}
-{% if saved == 'panel' %}<p class="alert alert-ok">パネルを送信（または更新）しました。Discord のチャンネルを確認してください。</p>{% endif %}
-{% if deleted == '1' %}<p class="alert alert-ok">認証パネルを削除しました（登録を解除し、認証を停止しました）。パネルのメッセージも Bot が消しています{% if request.query_params.get('warning') %}（一部は消せませんでした: {{ request.query_params.get('warning') }}）{% endif %}。</p>{% endif %}
-{% if deleted == 'offline' %}<p class="alert alert-warn">認証パネルの登録を解除し、認証を停止しました。<b>Bot が停止中だったため、Discord 上のメッセージは残っています</b>。必要なら Discord で手動で削除してください（残ったボタンは反応しません）。</p>{% endif %}
-{% if error %}<p class="alert alert-error">{{ error }}</p>{% endif %}
+{% if saved == '1' %}<p class="alert alert-ok" role="status">認証パネルの設定を保存しました。パネルの見た目は「パネルを送信 / 更新」で反映されます。</p>{% endif %}
+{% if saved == 'panel' %}<p class="alert alert-ok" role="status">パネルを送信（または更新）しました。Discord のチャンネルを確認してください。</p>{% endif %}
+{% if deleted == '1' %}<p class="alert alert-ok" role="status">認証パネルを削除しました（登録を解除し、認証を停止しました）。パネルのメッセージも Bot が消しています{% if request.query_params.get('warning') %}（一部は消せませんでした: {{ request.query_params.get('warning') }}）{% endif %}。</p>{% endif %}
+{% if deleted == 'offline' %}<p class="alert alert-warn" role="status">認証パネルの登録を解除し、認証を停止しました。<b>Bot が停止中だったため、Discord 上のメッセージは残っています</b>。必要なら Discord で手動で削除してください（残ったボタンは反応しません）。</p>{% endif %}
+{% if error %}<p class="alert alert-error" role="alert">{{ error }}</p>{% endif %}
 {% if not bot_online %}
-<p class="alert alert-warn">
+<p class="alert alert-warn" role="status">
   Bot がこのサーバーに参加していない（または状態を取得できない）ため、ロールの表示と権限の検証ができません。
   Bot を起動してから保存してください。
 </p>
@@ -56,7 +56,7 @@
           {% endfor %}
         </select>
         {% else %}
-        <input type="text" inputmode="numeric" name="channel_id" value="{{ settings.channel_id or '' }}" placeholder="チャンネル ID" />
+        <input type="text" inputmode="numeric" pattern="[0-9]*" name="channel_id" value="{{ settings.channel_id or '' }}" placeholder="例: 123456789012345678…" />
         <span class="hint">Bot が起動していないため、一覧から選べません。チャンネル ID（数字）を入力してください。</span>
         {% endif %}
       </label>
@@ -114,23 +114,23 @@
       </label>
     </div>
     {% if private_channel_grants %}
-    <p class="alert alert-warn small">
+    <p class="alert alert-warn small" role="status">
       認証済みロールは非公開チャンネル（{{ private_channel_grants|join('、') }}）を閲覧できます。
       未認証の隔離（<code>@everyone</code> 拒否＋認証済みロール許可）のための設定か確認してください。
       危険な権限（メッセージの管理など）を上書きで持つロールは保存できません。
     </p>
     {% endif %}
     {% if not can_manage %}
-    <p class="alert alert-warn small">
+    <p class="alert alert-warn small" role="status">
       この画面から保存するには、管理者、または「サーバー管理」と「ロールの管理」の両方の権限が必要です。
     </p>
     {% elif not can_assign_roles %}
-    <p class="alert alert-warn small">
+    <p class="alert alert-warn small" role="status">
       認証ロール（付ける / 外すロール）の変更は管理者（Administrator）だけが行えます。
       方式・投稿先・文面・ON/OFF の保存は、このまま行えます。
     </p>
     {% endif %}
-    <p class="alert alert-warn small">
+    <p class="alert alert-warn small" role="status">
       Bot のロールが認証済みロールより下にあると付与に失敗します。サーバー設定 → ロール で Bot を上へ移動してください。
     </p>
   </section>

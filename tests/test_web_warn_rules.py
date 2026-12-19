@@ -222,7 +222,7 @@ def test_warn_page_renders_with_the_feature_tabs(seeded, snapshot):  # noqa: F81
     assert response.status_code == 200, response.text
     assert "警告ルール" in response.text
     assert "feature-tabs" in response.text
-    assert "🧩 機能設定" in response.text
+    assert "機能設定" in response.text
     assert "まだルールがありません" in response.text
 
 

@@ -589,3 +589,33 @@ async def apply_guild_settings(
         log_channel_checked_against=current.log_channel_id,
         **fields,
     )
+
+
+# サーバーが返したエラー文言から、画面で強調する入力欄（`name`）を推測する。
+# 権限不足など「入力欄に紐づかない」エラーは None を返す（上部のアラートだけを出す）。
+_FIELD_ERROR_HINTS: tuple[tuple[str, str], ...] = (
+    ("ログチャンネル", "log_channel_id"),
+    ("通知チャンネル", "channel_id"),
+    ("退室メッセージ", "leave_message"),
+    ("入室メッセージ", "join_message"),
+    ("隔離ロール", "quarantine_role_id"),
+    ("管理者・モデレーターロール", "admin_role_ids"),
+    ("除外ロール", "exempt_role_ids"),
+    ("自動付与ロール", "auto_role_ids"),
+    ("AI の対象外", "ai_excluded_channel_ids"),
+    ("除外チャンネル", "ai_excluded_channel_ids"),
+    ("しきい値", "thresholds"),
+    ("配点", "weights"),
+    ("メッセージ", "join_message"),
+    ("色", "embed_color"),
+    ("タイトル", "embed_title"),
+)
+
+
+def field_from_error(message: str) -> str | None:
+    """エラー文言から該当しそうな入力欄の `name` を返す（分からなければ None）。"""
+    text = str(message or "")
+    for hint, field in _FIELD_ERROR_HINTS:
+        if hint in text:
+            return field
+    return None

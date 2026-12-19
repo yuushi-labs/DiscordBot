@@ -8,7 +8,7 @@
   </div>
   <div class="status-strip">
     <span class="dot {{ 'dot-on' if bot_status.ready else 'dot-off' }}"></span>
-    <span>{{ 'Bot 稼働中' if bot_status.ready else 'Bot 未接続' }}</span>
+    <span>{{ '稼働中' if bot_status.ready else '停止中' }}</span>
     {% if bot_status.stale %}
     <span class="muted">・ 状態が古い{% if bot_status.age_seconds is not none %}（{{ bot_status.age_seconds }} 秒前）{% endif %}</span>
     {% endif %}
@@ -60,7 +60,7 @@
         {% endif %}
         <h2>{{ card.name }}</h2>
       </div>
-      <span class="badge {{ 'badge-ok' if card.bot_present else 'badge-muted' }}">{{ 'Bot 導入済み' if card.bot_present else 'Bot 未導入' }}</span>
+      <span class="badge {{ 'badge-ok' if card.bot_present else 'badge-muted' }}">{{ '導入済み' if card.bot_present else '未導入' }}</span>
     </header>
     {% if card.members %}<p class="muted small">メンバー {{ card.members }} 人</p>{% endif %}
     <div class="stat-row">
