@@ -221,6 +221,32 @@ def test_admin_package_keeps_service_module_reexports():
     assert admin.audit_service is audit_service
 
 
+def test_rolepanel_package_keeps_public_symbols():
+    """`cogs/rolepanel/` の分割後も、従来の公開シンボルとサービスモジュールを再輸出している。"""
+    import cogs.rolepanel as rolepanel
+    from services import rolepanel as rolepanel_service
+
+    assert rolepanel.rolepanel_service is rolepanel_service
+    public_names = (
+        "RolePanel",
+        "RolePanelView",
+        "PanelTextModal",
+        "panel_embed",
+        "edit_embed",
+        "panel_autocomplete",
+        "can_assign",
+        "role_setup_problems",
+        "role_picker_problems",
+        "can_manage_roles",
+        "panel_access_problem",
+        "ensure_panel_manager",
+        "EPHEMERAL_UI_TIMEOUT",
+    )
+    for name in public_names:
+        assert hasattr(rolepanel, name), f"cogs.rolepanel に {name} がありません"
+        assert name in rolepanel.__all__, f"cogs.rolepanel.__all__ に {name} がありません"
+
+
 def test_sticky_package_keeps_service_module_reexports():
     """`cogs/sticky/` の分割後も、パッケージ属性が同じ名前の Cog サブモジュールで上書きされない。
 
