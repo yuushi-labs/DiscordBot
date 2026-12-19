@@ -24,4 +24,6 @@ class TicketsMixinBase:
         _panel_locks: dict[int, asyncio.Lock]
         _panel_lock_users: dict[int, int]
 
+        # 実装は `@asynccontextmanager` を付けた async generator（`AsyncIterator[None]`）だが、
+        # Mixin から見える型は `async with` できる `AbstractAsyncContextManager[None]` にする。
         def _panel_lock(self, message_id: int) -> AbstractAsyncContextManager[None]: ...
