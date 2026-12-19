@@ -35,7 +35,7 @@
 | `cogs/starboard.py` | スターボード: リアクション（既定 ⭐）を集めたメッセージを、指定した転載先チャンネルへ Embed で紹介する | `.!starboard`（引数なし）`/starboard status` `toggle` `channel` `threshold` `emoji` `allow` `disallow` `list`（すべて `administrator`） | なし（確認ボタンを使わない） | 依存: `services/starboard`・`services/logging`（設定・管理操作の監査記録）。ギルドごとの opt-in（既定 OFF）。転載対象は明示許可制で、許可の設定時・リアクション受信時・転載の実行直前に公開（`@everyone` が閲覧可能）かつ非 NSFW かを検証。自己スターと Bot は数えず、転載は 1 メッセージ 1 件（メッセージ単位ロック＋DB の確保 → 記録）。送信はすべて `AllowedMentions.none()` |
 | `cogs/antiraid/` | 荒らし対策: Heat 式アンチスパム（ソルト対策・分散スパム）・JoinGate・`/panic`・Anti-Nuke・不正な Bot 追加/外部 Bot・Webhook 監視 | `/panic on` `/panic off` `/antiraid status` `/antibot` | あり（検知ログの誤検知解除 Button・緊急ロックダウン確認/解除パネル） | 依存: `services/heat`・`antispam`・`raid`・`antinuke`・`bot_guard`・`detections`・`lockdown`・`slowmode`・`view_state`・`punishment_notice`。処罰時は対象へ理由付き DM。隔離ロールの付与直前にも危険権限・チャンネル上書き・Bot 階層を再検証し、不適合ならタイムアウトで代用。不正な Bot 追加は監査ログの対象 ID 一致（今回の参加時刻以降）で実行者を特定し、オーナー・管理者（`administrator` / `manage_guild`）・管理者/Mod ロール・除外ロールだけを正規として通す。許可外の Bot 本体は実行者を特定できなくても停止し、実行者へのタイムアウト・ロール剥離は特定できたときだけ行う。構成: `cogs/antiraid/` パッケージ（`__init__.py`＝エントリポイント兼再輸出・`cog.py`・`base.py`・`constants.py`・`helpers.py`・`embeds.py`・`views_release.py`・`panic.py`・`slowmode_restore.py`・`notifications.py`・`bot_add_guard.py`・`webhook_guard.py`・`actions.py`・`ai_review.py`・`spam.py`・`join_guard.py`・`anti_nuke.py`・`commands.py`）。 |
 | `cogs/radar.py` | サーバー防衛レーダー（第 1 弾）: 新規参加者のシグナルを根拠付きで集約・スコア化し、確信度バンド（低 / 中 / 高）ごとの動作（記録のみ / 要確認キュー / 追加の認証 / 隔離 / タイムアウト）を設定する | `/radar`（パネル）`/radar panel` `/radar status` `/radar queue` `/radar preset` `/radar shadow` `/radar band`（すべて `manage_guild`） | あり（設定パネル・プリセット Select・要確認キューの承認 / 問題なし / 詳細根拠 Button・バンド編集 Modal） | 依存: `services/defense_radar`・`services/guild_settings`・`services/lockdown`（優先順位）・`services/verify`（優先順位）・`services/logging` は使わず `radar_audit_logs`。**既定は無効（明示 opt-in）＋シャドウ運用**で、シャドウ中は記録・キュー・フィードバックのみ（自動処置なし）。**自動キック / 自動 BAN は無い**。優先順位は `antiraid` ロックダウン ＞ `verify` ＞ 防衛レーダー ＞ 警告エスカレーションで、上の機能が動いている間は証拠の追記だけ。同じユーザー・同じ時間窓は 1 件のインシデントに集約し（一意索引）、隔離 / タイムアウト中は時間を積み増さない。パネル・キューのボタンは `message_id` からインシデントを引く（`custom_id` に動的な値を埋めない）。設定は Web の `/guilds/{id}/radar` と同じ |
-| `cogs/rolepanel.py` | ロールパネル: セレクトでロールを付け外しするパネルと設定管理 | `/rolepanel` `/rolepanel create` `/rolepanel add` `/rolepanel remove` `/rolepanel edit` `/rolepanel delete` `/rolepanel repost` `/rolepanel list` | あり（ロール選択セレクト・表示更新 Button・所持ロール確認 Button） | 依存: `services/rolepanel`。パネルごとの専用ID（Embed 左下）で操作し、`panel_id` はオートコンプリート対応。複数選択は選んだ全ロールを一括処理。階層不足は「Bot のロールを上へ」と具体的に案内。付与の直前に管理者/除外/隔離ロール・危険権限・チャンネル権限の上書き（非公開チャンネル閲覧など）を再検証して配らない。`create` のロール省略時は実行者限定の `RoleSelect`、確定時に全ロールを再検証 |
+| `cogs/rolepanel/` | ロールパネル: セレクトでロールを付け外しするパネルと設定管理 | `/rolepanel` `/rolepanel create` `/rolepanel add` `/rolepanel remove` `/rolepanel edit` `/rolepanel delete` `/rolepanel repost` `/rolepanel list` | あり（ロール選択セレクト・表示更新 Button・所持ロール確認 Button） | 依存: `services/rolepanel`。パネルごとの専用ID（Embed 左下）で操作し、`panel_id` はオートコンプリート対応。複数選択は選んだ全ロールを一括処理。階層不足は「Bot のロールを上へ」と具体的に案内。付与の直前に管理者/除外/隔離ロール・危険権限・チャンネル権限の上書き（非公開チャンネル閲覧など）を再検証して配らない。`create` のロール省略時は実行者限定の `RoleSelect`、確定時に全ロールを再検証。構成: `cogs/rolepanel/` パッケージ（`__init__.py`＝エントリポイント兼再輸出・`cog.py`・`base.py`・`constants.py`・`helpers.py`・`permissions.py`・`validation.py`・`embeds.py`・`views.py`・`autocomplete.py`・`locks.py`・`commands_group.py`・`commands_create.py`・`commands_roles.py`・`commands_lifecycle.py`・`views_create.py`・`views_delete.py`・`views_edit.py`） |
 | `cogs/verify.py` | 認証パネル（Verify）: 「✅ 認証する」ボタン（または計算問題）で認証済みロールを付与。任意で未認証ロールを剥奪 | `/verify` `/verify guide` `/verify setup` `/verify status` `/verify publish` `/verify enable` `/verify disable` `/verify delete` | あり（✅ 認証する Button・計算問題の Modal） | 依存: `services/verify`・`services/role_conflicts`・`services/guild_settings`・`services/logging`（認証の成功・拒否を記録）。ギルドごとの明示 opt-in（既定 OFF）。`button` 方式は押すだけで通る簡易ゲート（Web 画面と SPEC 9.19 に明記）。保存時・付与時の両方で危険な権限・Bot の階層・チャンネル権限の上書き・予約ロールとの重なりを検証し、判断できないときは付与しない（fail-closed）。Web からは Bot のスナップショットで同じ検証を行い、Bot が起動していないときの有効化は拒否する。同一人物の連打は (ギルド, ユーザー) 単位のロックで直列化し、既に持っている場合は何もしない（冪等）。Web からの送信・削除は `web_publish` / `web_delete`（`bot_bridge` の `verify.publish` / `verify.delete`）。Web の認可後も Bot 側で実行者（`actor_id`）のチャンネル可視性を取り直して確認し、非公開チャンネルは管理者以外に操作させない |
 | `cogs/tempvoice/` | 自動ボイスチャンネル（Temp Voice）: ハブ VC に入ると個人専用の VC を作り、部屋主用のコントロールパネル（ロック・非表示・人数制限・部屋名・譲渡・キック）を投稿する | `/tempvoice` `/tempvoice guide` `/tempvoice setup` `/tempvoice status` `/tempvoice enable` `/tempvoice disable` `/tempvoice delete` | あり（コントロールパネルの Button 5・UserSelect 2・Modal 2・削除の確認 Button） | 依存: `services/tempvoice`・`services/logging`（作成・削除・譲渡・操作の監査記録）。ギルドごとの明示 opt-in（既定 OFF）。`(ギルド, ユーザー)` 単位のロック＋DB の一意索引で同時入室の二重生成を防ぎ、既存の部屋があれば移動だけ。1 人 1 部屋・ギルド上限・カテゴリ 50 チャンネル上限・ギルド 500 チャンネル上限を判定し、作れないときは DM で案内。空室はチャンネル単位のロックで削除直前に人数を取り直し、Discord の削除が成功（または NotFound）してから行を消す（ハブ VC は消さない）。`on_ready` で起動時の孤児掃除（1 回だけ・設定で OFF 可。設定や部屋一覧を読めなかったギルドは、次の再接続でそのギルドだけ再試行する）。パネルの投稿先は Bot の投稿権限と部屋主が読めるかを確かめ、投稿先が見られないときは部屋主が見られるチャンネルへ移す。部屋主が退出したら残留メンバーのいちばん早い人へ譲る。ロック・非表示は `@everyone` と部屋主の、Bot が管理する項目（「チャンネルを見る」「接続」「発言」）だけを変え（他の権限は保ち、解除でロック前の値に戻す）、危険な権限は渡さない。`/tempvoice status` の部屋一覧は「チャンネルを管理」を持つ人だけに見せる。Web の `/guilds/{id}/tempvoice` と同じ設定を共有。 構成: `cogs/tempvoice/` パッケージ（`__init__.py`＝エントリポイント兼再輸出・`cog.py`・`constants.py`・`embeds.py`・`views.py`・`base.py`・`commands.py`・`rooms.py`・`panel.py`・`actions.py`・`overwrites.py`・`cleanup.py`） |
 | `cogs/welcome.py` | 入室・退室メッセージ（Embed タイトル・カラー）と自動ロール | `/welcome` `/welcome setup` `/welcome status` | あり（プレビュー・テスト送信・ON/OFF Button） | 依存: `services/welcome`。ライブプレビューとロール階層の警告つき。参加時の付与直前に管理者/除外/隔離ロール・危険権限・チャンネル権限の上書きを再検証して配らない |
@@ -627,11 +627,37 @@
 - 設定変更とキューの判断は `radar_audit_logs` に残す（Web の監査ログ画面にも同じ内容が出る）。
 - Web ダッシュボードの `/guilds/{id}/radar` は、パネルの全項目に加えてシグナル別の重み / ON-OFF・猶予時間・バンド別の通知先・**シミュレーションプレビュー**・監査ログを扱う。同じサービス・同じ DB を共有する。
 
-## cogs/rolepanel.py — ロールパネル
+## cogs/rolepanel/ — ロールパネル
 
 - **機能概要**: セレクトメニューからロールを付け外しできるパネルを投稿・管理する。単一選択（`single`）では別のロールを選ぶと切り替わり、複数選択（`multi`）では複数持てる。パネルにはギルド内で一意な専用ID（Embed 左下の `パネルID: 3`）が付き、`add` / `remove` / `edit` / `delete` / `repost` はこの番号で操作する。
-- **ロード方法**: 常時ロード。`cog_load()` でパネル View を `bot.add_view()` に登録する。
-- **依存**: `services/rolepanel`。
+- **ロード方法**: 常時ロード。拡張名は従来どおり `cogs.rolepanel`（パッケージの `cogs/rolepanel/__init__.py` が `setup(bot)` を提供し、`cog.py` の `RolePanel` Cog を登録する）。`cog_load()` でパネル View を `bot.add_view()` に登録する。
+- **依存**: `services/rolepanel`・`services/guild_settings`（管理者/除外/隔離ロールの判定）。
+
+### モジュール構成（機能境界ごとの分割）
+
+| ファイル | 役割 |
+| --- | --- |
+| `cogs/rolepanel/__init__.py` | 拡張のエントリポイント（`setup(bot)`）と、従来 `cogs.rolepanel` から参照していた名前の再輸出（既存の import・テストとの互換） |
+| `cogs/rolepanel/cog.py` | `RolePanel` Cog 本体（Mixin の合成・永続 View の登録と解除） |
+| `cogs/rolepanel/base.py` | Mixin 間で呼び合うメソッド・属性の型宣言と、パネルごとのロックの状態（`_RefreshLock`） |
+| `cogs/rolepanel/constants.py` | 一時 UI の寿命（`EPHEMERAL_UI_TIMEOUT`） |
+| `cogs/rolepanel/helpers.py` | 実行した人だけの応答・セレクト値の取り出し・失敗通知（`_respond_ephemeral` / `_selected_values` / `send_failure_notice`） |
+| `cogs/rolepanel/permissions.py` | 操作者の権限・チャンネル閲覧範囲の再検証（`resolve_actor` / `can_manage_roles` / `panel_access_problem` / `ensure_panel_manager`） |
+| `cogs/rolepanel/validation.py` | 対象ロールの検証（`can_assign` / `role_setup_problems` / `role_picker_problems`） |
+| `cogs/rolepanel/embeds.py` | パネル本体と編集メニューの Embed（`panel_embed` / `edit_embed`） |
+| `cogs/rolepanel/views.py` | 永続 View（`RolePanelView`）と、タイトル・説明文の編集 Modal（`PanelTextModal`） |
+| `cogs/rolepanel/autocomplete.py` | `panel_id` のオートコンプリート（`panel_autocomplete`） |
+| `cogs/rolepanel/locks.py` | パネル単位の更新ロックと、最新の行を読み直して描画する処理（`panel_view` / `_panel_lock` / `_refresh_locked` / `_refresh_message`） |
+| `cogs/rolepanel/commands_group.py` | `/rolepanel` グループのルート（使い方の案内） |
+| `cogs/rolepanel/commands_create.py` | `/rolepanel create` と、パネルの投稿・登録（`_publish_panel`） |
+| `cogs/rolepanel/commands_roles.py` | `/rolepanel add` / `remove` / `list` |
+| `cogs/rolepanel/commands_lifecycle.py` | `/rolepanel repost` / `delete` / `edit` |
+| `cogs/rolepanel/views_create.py` | `create` のロール選択メニュー（実行者だけ・永続化しない） |
+| `cogs/rolepanel/views_delete.py` | `delete` の確認メニュー（実行者だけ・永続化しない） |
+| `cogs/rolepanel/views_edit.py` | `edit` の操作メニュー（実行者だけ・永続化しない） |
+
+- 依存は上から下へ一方向（`constants` → `helpers` / `permissions` / `validation` → `embeds` → `views` → `locks` / `autocomplete` → `commands_*` / `views_*` → `cog.py` → `__init__.py`）。各 mixin は `base.py` の `RolePanelBase`（型チェック用の宣言）を継承し、Cog 本体 `RolePanel` がそれらを組み合わせる。`base.py` の宣言は `if TYPE_CHECKING:` の中だけにあり、実行時には定義されない。
+- `custom_id`・公開シンボル・コマンド名・引数・権限チェックは分割前と変えていない。既存の `from cogs.rolepanel import ...` は `cogs/rolepanel/__init__.py` の再輸出でそのまま動く。
 
 ### コマンド
 
