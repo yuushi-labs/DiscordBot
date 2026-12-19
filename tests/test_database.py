@@ -69,6 +69,10 @@ EXPECTED_TABLES = {
     "radar_join_events",
     "radar_audit_logs",
     "radar_releases",
+    "radar_network_settings",
+    "radar_network_signals",
+    "radar_network_appeals",
+    "radar_network_audit_logs",
 }
 
 
@@ -86,8 +90,8 @@ async def test_foreign_keys(db):
 
 def test_schema_version_and_table_count_are_pinned():
     # ドキュメント（README / services/README / SPEC）と同時に更新する。
-    assert SCHEMA_VERSION == 31
-    assert len(EXPECTED_TABLES) == 62
+    assert SCHEMA_VERSION == 32
+    assert len(EXPECTED_TABLES) == 66
 
 
 async def test_schema_version(db):
