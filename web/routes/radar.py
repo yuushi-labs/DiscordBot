@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from typing import Any
 from urllib.parse import quote
 
@@ -18,6 +19,8 @@ from web.deps import WebDeps
 from web.helpers import _extra_role_options, _form_id_list, _int_id, _json_body, _to_int, text_channels
 from web.redirects import _redirect
 from web.route_helpers import ADMIN_ONLY_ERROR, can_manage_server, record_module_change
+
+logger = logging.getLogger(__name__)
 
 
 def create_router(deps: WebDeps) -> APIRouter:
@@ -434,6 +437,7 @@ def create_router(deps: WebDeps) -> APIRouter:
                 ],
             )
         except Exception:
+            logger.exception("共有ネットワーク設定の保存に失敗しました guild=%s actor=%s", guild_id, actor_id)
             return _redirect(f"/guilds/{guild_id}/radar?error={quote('共有ネットワーク設定の保存に失敗しました。')}")
         return _redirect(f"/guilds/{guild_id}/radar?saved=1")
 
@@ -469,6 +473,9 @@ def create_router(deps: WebDeps) -> APIRouter:
                 f"/guilds/{guild_id}/radar?error={quote('自サーバーが発信していないシグナルは撤回できません。')}"
             )
         except Exception:
+            logger.exception(
+                "共有シグナルの撤回に失敗しました guild=%s signal=%s actor=%s", guild_id, signal_id, actor_id
+            )
             return _redirect(f"/guilds/{guild_id}/radar?error={quote('シグナルの撤回に失敗しました。')}")
         return _redirect(f"/guilds/{guild_id}/radar?saved=1")
 
@@ -510,6 +517,9 @@ def create_router(deps: WebDeps) -> APIRouter:
         except ValueError:
             return _redirect(f"/guilds/{guild_id}/radar?error={quote('すでに裁定済みの異議申立てです。')}")
         except Exception:
+            logger.exception(
+                "異議申立ての裁定に失敗しました guild=%s appeal=%s actor=%s", guild_id, appeal_id, actor_id
+            )
             return _redirect(f"/guilds/{guild_id}/radar?error={quote('異議申立ての裁定に失敗しました。')}")
         return _redirect(f"/guilds/{guild_id}/radar?saved=1")
 

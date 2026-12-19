@@ -702,6 +702,7 @@ class Radar(commands.Cog):
                 return False, "隔離ロールを付与できませんでした（Bot の権限とロールの位置を確認してください）。"
             band = settings.bands.get(incident.band)
             duration = incident.duration_seconds or 0
+            msg = f"隔離しました（{role.mention}）。"
             if band is not None and band.auto_release and duration > 0:
                 # 時間付きの隔離は解除予定を DB に残す（再起動後も解除できる）。
                 await radar.schedule_release(
@@ -713,7 +714,7 @@ class Radar(commands.Cog):
                     role_id=role.id,
                     release_at=datetime.now(UTC) + timedelta(seconds=duration),
                 )
-                return True, f"隔離しました（{role.mention}）。{radar.format_duration(duration)}後に自動解除します。"
+                msg = f"隔離しました（{role.mention}）。{radar.format_duration(duration)}後に自動解除します。"
             await self._maybe_publish_and_dm_appeal(
                 member,
                 incident=incident,
@@ -722,7 +723,7 @@ class Radar(commands.Cog):
                 action_label="隔離",
                 actor_id=guild.me.id if guild.me is not None else member.id,
             )
-            return True, f"隔離しました（{role.mention}）。"
+            return True, msg
         if incident.action == radar.ACTION_TIMEOUT:
             duration = incident.duration_seconds or 0
             if duration <= 0:
@@ -1541,9 +1542,6 @@ class Radar(commands.Cog):
             return
         settings = await radar_network.get_settings(self.db, guild.id)
         signals = await radar_network.list_signals(self.db, guild_id=guild.id, limit=10)
-        appeals = await radar_network.list_appeals(
-            self.db, guild_id=guild.id, status=radar_network.APPEAL_PENDING, limit=10
-        )
         summary = await radar_network.trial_summary(self.db, guild.id, days=14)
         embed = info_embed(
             "🌐 防衛レーダー 共有ネットワーク（第 2 弾）",
@@ -1554,7 +1552,11 @@ class Radar(commands.Cog):
         embed.add_field(name="同意バージョン", value=settings.consent_version or "未同意", inline=True)
         embed.add_field(name="外部スコア上限", value=f"{settings.max_external_points} 点", inline=True)
         embed.add_field(name="最小確認サーバー数", value=f"{settings.min_corroboration_guilds}", inline=True)
-        embed.add_field(name="自ギルド発信 / 保留異議", value=f"{len(signals)} 件 / {len(appeals)} 件", inline=True)
+        embed.add_field(
+            name="自ギルド発信 / 保留異議（14日集計）",
+            value=f"{summary.total_signals} 件 / {summary.pending_appeals} 件（表示上限: シグナル {len(signals)} 件）",
+            inline=True,
+        )
         embed.add_field(
             name=f"トライアル集計（{summary.days}日）",
             value=(
@@ -1682,14 +1684,25 @@ class Radar(commands.Cog):
             if not net_settings.publish_enabled or net_settings.consent_version != radar_network.CONSENT_VERSION:
                 return
             sev = 3 if incident.band == "high" else (2 if incident.band == "mid" else 1)
+            # インシデントの根拠からカテゴリを推定し、スコアに応じた確信度を算出する。
+            category = radar_network.CATEGORY_RAID_JOIN
+            reasons_text = " ".join(str(r) for r in (getattr(incident, "reasons", ()) or ())).lower()
+            if "phish" in reasons_text or "link" in reasons_text or "url" in reasons_text:
+                category = radar_network.CATEGORY_PHISHING_LINK
+            elif "spam" in reasons_text:
+                category = radar_network.CATEGORY_SPAM_BURST
+            elif "evasion" in reasons_text or "history" in reasons_text:
+                category = radar_network.CATEGORY_BAN_EVASION_SUSPECTED
+            raw_score = float(getattr(incident, "score", 0) or 0)
+            confidence = round(min(1.0, max(0.3, raw_score / 100.0)), 2) if raw_score > 0 else 0.5
             signal = await radar_network.publish_signal(
                 self.db,
                 guild_id,
                 member.id,
                 actor_id=actor_id,
-                category="raid_join",
+                category=category,
                 severity=sev,
-                confidence=1.0,
+                confidence=confidence,
             )
             await self.send_appeal_dm(
                 member,
@@ -1758,6 +1771,21 @@ class RadarAppealModal(discord.ui.Modal, title="異議申し立て"):
         if interaction.user.id != self.target_user_id:
             await interaction.response.send_message(
                 embed=error_embed("送信できません", "対象者ご本人からのみ異議申し立てを送れます。"),
+                ephemeral=True,
+            )
+            return
+        current = await radar_network.get_signal(self.bot.db, self.signal_id)
+        if (
+            current is None
+            or current.user_id != interaction.user.id
+            or current.source_hash != radar_network.hash_source_guild(self.guild_id)
+            or current.status != radar_network.STATUS_ACTIVE
+        ):
+            await interaction.response.send_message(
+                embed=error_embed(
+                    "送信できません",
+                    "対象のシグナルはすでに期限切れ・撤回済み・または裁定待ちのため送信できません。",
+                ),
                 ephemeral=True,
             )
             return
