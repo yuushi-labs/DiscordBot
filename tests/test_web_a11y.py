@@ -176,10 +176,41 @@ def test_aria_current_is_quoted() -> None:
         assert "aria-current=page" not in text, path.name
 
 
-def test_confirm_dialog_is_used_instead_of_window_confirm() -> None:
+def test_confirm_dialog_is_used_with_a_safe_fallback() -> None:
     forms = (STATIC / "forms.js").read_text(encoding="utf-8")
-    assert "window.confirm(" not in forms
     assert ".showModal()" in forms
+    # window.confirm は <dialog>.showModal が無い環境だけのフォールバックに限定する。
+    assert forms.count("window.confirm(") == 1
+    assert "typeof window.confirm" in forms
+    assert "return window.confirm(fallback)" in forms
+
+
+def test_narrow_layout_and_disclosure_styles_are_preserved() -> None:
+    css = (STATIC / "style.css").read_text(encoding="utf-8")
+    assert "minmax(min(300px, 100%), 1fr)" in css
+    assert ".server-option {" in css
+    assert "details > summary::before" in css
+    assert "details.server-switcher > summary::before { content: none; }" in css
+    assert ".segment {" in css
+    segment = css[css.index(".segment {") : css.index(".segment:hover")]
+    assert "background: transparent" in segment
+    assert "font: inherit" in segment
+    assert "cursor: pointer" in segment
+    assert "list-style: none" in css[css.index(".plain-list {") : css.index(".plain-list > li")]
+    assert ".login-card {" in css
+
+
+def test_field_error_hints_match_server_messages() -> None:
+    from web.helpers import field_from_error
+
+    assert field_from_error("AI 除外チャンネル は 10 個までです。") == "ai_excluded_channel_ids"
+    assert field_from_error("退室メッセージ は 2000 文字以内です。") == "leave_message"
+
+
+def test_multi_select_search_does_not_mark_forms_dirty_and_clear_emits_change() -> None:
+    forms = (STATIC / "forms.js").read_text(encoding="utf-8")
+    assert 'target.matches("[data-multi-search]")' in forms
+    assert 'new Event("change", { bubbles: true })' in forms
 
 
 def test_editing_screens_track_unsaved_changes() -> None:

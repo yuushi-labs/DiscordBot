@@ -611,6 +611,34 @@ def test_tickets_page_lists_panels_and_log_channel(web):
 # --------------------------------------------------------------------------- #
 
 
+def test_ticket_panels_have_unique_multi_select_ids(web):
+    """2 つ以上のパネルを並べても、複数選択の id / aria-labelledby が重複しない。"""
+    client, _oauth = web()
+    path = client.app.state.web_settings.db_path
+
+    async def add_panel() -> None:
+        database = Database(path)
+        await database.connect()
+        try:
+            await tickets.create_panel(
+                database,
+                message_id=8011,
+                guild_id=GUILD,
+                channel_id=GENERAL,
+                support_role_ids=[10],
+            )
+        finally:
+            await database.close()
+
+    asyncio.run(add_panel())
+    with client:
+        _login(client)
+        page = client.get(f"/guilds/{GUILD}/tickets")
+        assert page.status_code == 200
+        assert page.text.count('id="support_role_ids-8001-label"') == 1
+        assert page.text.count('id="support_role_ids-8011-label"') == 1
+
+
 def test_tickets_page_warns_when_saved_log_channel_is_not_private(web):
     """保存済みのログ先が公開チャンネルに変わっていたら、選び直しを促す。"""
     client, _oauth = web()

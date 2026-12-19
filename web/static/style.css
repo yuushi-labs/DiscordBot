@@ -326,7 +326,7 @@ main:focus { outline: none; }
 .card-inset:first-of-type { border-top: 0; padding-top: 0; margin-top: 0.4rem; }
 .card-inset h4 { margin: 0 0 0.4rem; font-size: 0.95rem; }
 
-.grid { display: grid; gap: 1rem; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); }
+.grid { display: grid; gap: 1rem; grid-template-columns: repeat(auto-fit, minmax(min(300px, 100%), 1fr)); }
 .split { display: grid; gap: 1rem; grid-template-columns: repeat(auto-fit, minmax(min(320px, 100%), 1fr)); align-items: start; }
 
 .stat-row { display: grid; grid-template-columns: repeat(3, 1fr); gap: 0.5rem; margin: 0.7rem 0; }
@@ -589,6 +589,9 @@ input[type="checkbox"], input[type="radio"] { width: 24px; height: 24px; accent-
 
 details summary { cursor: pointer; }
 details > summary { font-weight: 600; min-height: var(--tap); display: flex; align-items: center; gap: 0.35rem; }
+details > summary::before { content: "▸"; color: var(--ink-soft); flex: 0 0 auto; }
+details[open] > summary::before { content: "▾"; }
+details.server-switcher > summary::before { content: none; }
 details[open] > summary { margin-bottom: 0.6rem; }
 details.card { padding: 0.9rem 1.1rem; }
 details.details-inset { border-top: 1px dashed var(--line); margin-top: 0.9rem; padding-top: 0.7rem; }
@@ -597,7 +600,7 @@ details.details-inset > summary { color: var(--ink-soft); font-size: 0.85rem; }
 .term-list { display: grid; grid-template-columns: max-content 1fr; gap: 0.4rem 1rem; margin: 0.6rem 0 0; font-size: 0.88rem; }
 .term-list dt { font-weight: 700; }
 .term-list dd { margin: 0; color: var(--ink-soft); }
-.plain-list { margin: 0.4rem 0; padding-left: 1.2rem; }
+.plain-list { display: flex; flex-direction: column; gap: 0.5rem; list-style: none; margin: 0.4rem 0; padding: 0; font-size: 0.88rem; }
 .plain-list > li { content-visibility: auto; contain-intrinsic-size: 3rem; }
 .plain-list li { margin: 0.15rem 0; }
 .plain-list.tight li { margin: 0; }
@@ -672,7 +675,15 @@ details.details-inset > summary { color: var(--ink-soft); font-size: 0.85rem; }
 .footer { text-align: center; color: var(--ink-soft); font-size: 0.78rem; padding: 2rem 1rem 1rem; }
 
 .login-wrap { min-height: 100vh; display: grid; place-items: center; padding: 1.5rem; }
-.login-card { width: min(420px, 100%); text-align: center; }
+.login-card {
+  width: min(420px, 100%);
+  padding: 2rem 1.6rem;
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  background: var(--surface);
+  box-shadow: var(--shadow);
+  text-align: center;
+}
 .login-card .brand { justify-content: center; font-size: 1.2rem; margin-bottom: 0.8rem; }
 .login-card h1 { font-size: 1.35rem; }
 .login-card .button { margin-top: 0.8rem; }
@@ -791,7 +802,22 @@ details.details-inset > summary { color: var(--ink-soft); font-size: 0.85rem; }
 }
 .server-search { margin-bottom: 0.5rem; }
 .server-list { list-style: none; margin: 0; padding: 0; max-height: 60vh; overflow-y: auto; overscroll-behavior: contain; }
-.server-option-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.server-option {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  min-width: 0;
+  min-height: var(--tap);
+  padding: 0.45rem 0.5rem;
+  border-radius: 8px;
+  color: var(--ink);
+  text-decoration: none;
+}
+.server-option:hover { background: var(--surface-2); }
+.server-option.active { background: var(--accent-soft); color: var(--accent); font-weight: 600; }
+.server-option .guild-icon { flex: 0 0 auto; }
+.server-option-name { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.server-option .check-mark { margin-left: auto; flex: 0 0 auto; }
 /* 検索・フィルタの共通ツールバー。 */
 .toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: 0.6rem; margin: 0 0 0.8rem; }
 .toolbar-search { flex: 1 1 16rem; min-width: 0; }
@@ -804,10 +830,14 @@ details.details-inset > summary { color: var(--ink-soft); font-size: 0.85rem; }
   padding: 0 0.95rem;
   border: 1px solid transparent;
   border-radius: 999px;
+  background: transparent;
   color: var(--ink-soft);
+  font: inherit;
   font-size: 0.85rem;
   font-weight: 600;
   text-decoration: none;
+  cursor: pointer;
+  appearance: none;
 }
 .segment:hover { background: var(--surface); color: var(--ink); }
 .segment.active { background: var(--surface); border-color: var(--line-strong); color: var(--ink); }

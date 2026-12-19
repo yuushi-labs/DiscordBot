@@ -14,6 +14,8 @@ from __future__ import annotations
 
 import asyncio
 from contextlib import asynccontextmanager, suppress
+from datetime import UTC, datetime
+from email.utils import parsedate_to_datetime
 from typing import Any
 
 from fastapi import FastAPI, HTTPException, Request
@@ -258,10 +260,18 @@ def create_app(
     async def harden(request: Request, call_next):
         ip = deps.client_ip(request)
         if deps.rate_limited("global", ip, limit=600, window=60):
-            return JSONResponse({"detail": "リクエストが多すぎます。時間をおいてください。"}, status_code=429)
+            return JSONResponse(
+                {"detail": "リクエストが多すぎます。時間をおいてください。"},
+                status_code=429,
+                headers={"Retry-After": "60"},
+            )
         if request.url.path in AUTH_PATHS and deps.rate_limited(f"auth:{request.url.path}", ip, limit=20, window=60):
             logger.warning("認証エンドポイントへの試行が多すぎます path=%s ip=%s", request.url.path, ip)
-            return JSONResponse({"detail": "試行回数が多すぎます。1 分ほど待ってください。"}, status_code=429)
+            return JSONResponse(
+                {"detail": "試行回数が多すぎます。1 分ほど待ってください。"},
+                status_code=429,
+                headers={"Retry-After": "60"},
+            )
         # 本体サイズの上限（Content-Length があれば先に見る）。
         try:
             declared = int(request.headers.get("content-length") or 0)
@@ -350,12 +360,29 @@ def create_app(
         accept = request.headers.get("accept", "")
         return "application/json" not in accept or "text/html" in accept
 
+    def retry_after_seconds(raw: str | None) -> int | None:
+        """`Retry-After` を秒数にする（秒数と RFC 1123 の HTTP-date の両方を受け付ける）。"""
+        if raw is None:
+            return None
+        try:
+            return max(0, int(raw))
+        except (TypeError, ValueError):
+            pass
+        try:
+            moment = parsedate_to_datetime(raw)
+        except (TypeError, ValueError, OverflowError):
+            return None
+        if moment.tzinfo is None:
+            moment = moment.replace(tzinfo=UTC)
+        return max(0, int((moment - datetime.now(UTC)).total_seconds()))
+
     async def error_page(
         request: Request,
         *,
         status_code: int,
         detail: str,
         heading: str | None = None,
+        guidance: str | None = None,
         retry_after: int | None = None,
     ) -> HTMLResponse:
         """エラーを、ブラウザで読める案内ページにする（JSON をそのまま見せない）。"""
@@ -371,7 +398,7 @@ def create_app(
             "status_code": status_code,
             "heading": heading or ERROR_HEADINGS.get(status_code, "このページは表示できません"),
             "detail": detail,
-            "guidance": ERROR_GUIDANCE.get(status_code, DEFAULT_GUIDANCE),
+            "guidance": guidance or ERROR_GUIDANCE.get(status_code, DEFAULT_GUIDANCE),
             # セッションが無い 403 は「ログインし直す」導線を出す（再ログインすれば直るため）。
             "login_required": session is None and status_code in (401, 403),
             "retry_after": retry_after,
@@ -388,7 +415,12 @@ def create_app(
             "guild_icon_url": guild_icon_url,
             "avatar_url": avatar_url(session.user_id, session.avatar) if session is not None else None,
         }
-        return templates.TemplateResponse(request=request, name="error.html", context=context, status_code=status_code)
+        response = templates.TemplateResponse(
+            request=request, name="error.html", context=context, status_code=status_code
+        )
+        if retry_after is not None:
+            response.headers["Retry-After"] = str(retry_after)
+        return response
 
     @app.exception_handler(RequestValidationError)
     async def validation_error(request: Request, exc: RequestValidationError):
@@ -417,17 +449,22 @@ def create_app(
             detail = str(exc.detail or "")
             if not detail or detail in ERROR_DETAIL_FALLBACKS:
                 detail = ERROR_DETAILS.get(exc.status_code, "このページは表示できません。")
-            retry_after = None
-            raw_retry = (exc.headers or {}).get("Retry-After")
-            if raw_retry is not None:
-                try:
-                    retry_after = max(0, int(raw_retry))
-                except (TypeError, ValueError):
-                    retry_after = None
+            retry_after = retry_after_seconds((exc.headers or {}).get("Retry-After"))
+            heading = None
+            guidance = None
+            if exc.status_code == 403 and ("再読み込み" in detail or "確認に失敗" in detail):
+                # CSRF 切れは権限不足ではない。ログアウトを促さず、再読み込みだけを案内する。
+                heading = "もう一度お試しください"
+                guidance = (
+                    "画面を開いたまま時間が経ち、安全のための確認に失敗しました。"
+                    "画面を再読み込みして、もう一度入力してください。入力内容はできるだけ保持しています。"
+                )
             return await error_page(
                 request,
                 status_code=exc.status_code,
                 detail=detail,
+                heading=heading,
+                guidance=guidance,
                 retry_after=retry_after,
             )
         return JSONResponse({"detail": exc.detail}, status_code=exc.status_code, headers=exc.headers)

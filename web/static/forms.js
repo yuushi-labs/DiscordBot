@@ -2,7 +2,7 @@
 (function () {
   "use strict";
 
-  // 破壊的操作の確認は共通の <dialog> で行う（window.confirm は使わない）。
+  // 破壊的操作の確認は共通の <dialog> で行う（<dialog> が使えない環境だけ window.confirm に落とす）。
   (function () {
     var dialog = document.querySelector("[data-confirm-dialog]");
     var messageNode = dialog ? dialog.querySelector("[data-confirm-message]") : null;
@@ -31,8 +31,12 @@
 
     function ask(form, submitter) {
       if (!dialog || typeof dialog.showModal !== "function") {
-        // <dialog> が使えない環境では確認を挟まず送信する（二重送信の防止だけは残す）。
-        return true;
+        // <dialog> が使えない環境でも、破壊的操作は必ず確認する。
+        if (typeof window.confirm !== "function") {
+          return false;
+        }
+        var fallback = (form.getAttribute("data-confirm") || "この内容で実行しますか？") + "\n" + targetSummary(form);
+        return window.confirm(fallback);
       }
       pending = { form: form, submitter: submitter };
       opener = submitter || form.querySelector('button[type="submit"]');
@@ -113,8 +117,19 @@
         indicator.hidden = false;
       }
     }
-    form.addEventListener("input", markDirty);
-    form.addEventListener("change", markDirty);
+    function isSearchOnly(target) {
+      return !!(target && target.matches && target.matches("[data-multi-search]"));
+    }
+    form.addEventListener("input", function (event) {
+      if (!isSearchOnly(event.target)) {
+        markDirty();
+      }
+    });
+    form.addEventListener("change", function (event) {
+      if (!isSearchOnly(event.target)) {
+        markDirty();
+      }
+    });
     form.addEventListener("submit", function (event) {
       if (event.defaultPrevented) {
         return;
@@ -219,13 +234,24 @@
     });
 
     // サーバーが返したフィールド単位のエラー（aria-invalid）へフォーカスする。
+    // 複数選択は <details> 自体に aria-invalid が付くため、中のフォーカス可能な要素へ移す。
     var invalid = document.querySelector('[aria-invalid="true"]');
     if (invalid) {
       var details = invalid.closest("details");
       if (details) {
         details.open = true;
       }
-      invalid.focus({ preventScroll: false });
+      var focusTarget = invalid;
+      var focusable = invalid.matches("input, select, textarea, button, a[href], summary, [tabindex]");
+      if (!focusable) {
+        focusTarget =
+          invalid.querySelector('summary, input:not([disabled]), select:not([disabled]), textarea:not([disabled]), button:not([disabled]), a[href], [tabindex]') ||
+          invalid;
+        if (focusTarget === invalid) {
+          invalid.setAttribute("tabindex", "-1");
+        }
+      }
+      focusTarget.focus({ preventScroll: false });
       return;
     }
     var firstAlert = document.querySelector(".alert-error, .alert-ok");
@@ -341,7 +367,12 @@
     if (clear) {
       clear.addEventListener("click", function () {
         inputs.forEach(function (input) {
+          if (!input.checked) {
+            return;
+          }
           input.checked = false;
+          // 未保存表示・離脱警告・件数更新を、利用者の操作と同じ経路で反映する。
+          input.dispatchEvent(new Event("change", { bubbles: true }));
         });
         syncCount();
         filter();

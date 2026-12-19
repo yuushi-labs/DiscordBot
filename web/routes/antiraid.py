@@ -38,7 +38,10 @@ def create_router(deps: WebDeps) -> APIRouter:
         settings = await guild_settings.get_settings(database, guild_id)
         active_lockdown = await lockdown_service.get_active(database, guild_id)
         events = await bot_guard.recent_events(database, guild_id=guild_id, limit=20)
-        snapshot = bot_bridge.find_guild(guild_id) or {}
+        status = bot_bridge.snapshot_status()
+        bot_online = bool(status["ready"])
+        # 切断中・スナップショットが古いときは、キャッシュされた名前を現在の値として出さない。
+        snapshot = (bot_bridge.find_guild(guild_id) or {}) if bot_online else {}
         channel_names = {
             int(channel["id"]): str(channel.get("name") or channel["id"])
             for channel in snapshot.get("channels") or []
@@ -92,7 +95,7 @@ def create_router(deps: WebDeps) -> APIRouter:
                 for channel_id in settings.bot_guard_exempt_channel_ids
             ],
             log_channel_label=channel_label(settings.log_channel_id) if settings.log_channel_id else "未設定",
-            bot_online=bool(snapshot),
+            bot_online=bot_online,
         )
 
     return router

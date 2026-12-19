@@ -169,7 +169,7 @@
       {% set _ = support_options.append({'id': role.id, 'label': 'ID ' ~ role.id ~ '（一覧にないロール）'}) %}
       {% endif %}
       {% endfor %}
-      {% with name='support_role_ids', label='サポートロール（最大 ' ~ support_role_limit ~ ' 個・空でもよい）', hint='@everyone・外部連携のロール・全権限（administrator）のロールは保存できません。強い権限を持つロールは警告だけ出します（チケットの閲覧を許可する参照ロールのため）。', options=support_options, selected_ids=panel.support_role_ids %}
+      {% with name='support_role_ids', field_id='support_role_ids-' ~ panel.message_id, label='サポートロール（最大 ' ~ support_role_limit ~ ' 個・空でもよい）', hint='@everyone・外部連携のロール・全権限（administrator）のロールは保存できません。強い権限を持つロールは警告だけ出します（チケットの閲覧を許可する参照ロールのため）。', options=support_options, selected_ids=panel.support_role_ids %}
       {% include "_multi_select.html" with context %}
       {% endwith %}
       {% else %}

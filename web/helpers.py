@@ -602,7 +602,7 @@ _FIELD_ERROR_HINTS: tuple[tuple[str, str], ...] = (
     ("管理者・モデレーターロール", "admin_role_ids"),
     ("除外ロール", "exempt_role_ids"),
     ("自動付与ロール", "auto_role_ids"),
-    ("AI の対象外", "ai_excluded_channel_ids"),
+    ("AI 除外チャンネル", "ai_excluded_channel_ids"),
     ("除外チャンネル", "ai_excluded_channel_ids"),
     ("しきい値", "thresholds"),
     ("配点", "weights"),

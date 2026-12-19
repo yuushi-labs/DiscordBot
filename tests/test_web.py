@@ -1252,6 +1252,20 @@ def test_callback_without_state_cookie_reports_state_missing(seeded):
         assert "error=state_missing" in response.headers["location"]
 
 
+def test_callback_falls_back_to_the_legacy_state_cookie(seeded):
+    """新しい state Cookie が壊れていても、旧 Cookie が一致すればログインを続行する。"""
+    app = create_app(settings=web_settings(seeded.parent), oauth_client=FakeOAuth())
+    with TestClient(app) as client:
+        start = client.get("/auth/login", follow_redirects=False)
+        state = _state_of(start)
+        client.cookies.set("moriq_oauth_state", "stale")
+        client.cookies.set("pickle_oauth_state", state)
+        response = client.get(f"/auth/callback?code=abc&state={state}", follow_redirects=False)
+        assert response.status_code == 302
+        assert "error=" not in response.headers["location"]
+        assert client.get("/api/me").status_code == 200
+
+
 def test_callback_reports_token_exchange_failure(seeded):
     app = create_app(settings=web_settings(seeded.parent), oauth_client=FailingOAuth(fail="exchange"))
     with TestClient(app) as client:
@@ -1439,6 +1453,47 @@ def test_logout_deletes_server_side_session(seeded):
             await db.close()
 
     assert asyncio.run(rows()) == 0
+
+
+def test_csrf_failure_page_guides_reload_instead_of_logout(seeded):
+    """CSRF 切れの 403 は権限不足ではないので、ログアウトではなく再読み込みを案内する。"""
+    app = create_app(settings=web_settings(seeded.parent), oauth_client=FakeOAuth())
+    with TestClient(app) as client:
+        login(client)
+        page = client.post("/auth/logout", data={}, follow_redirects=False)
+        assert page.status_code == 403
+        assert "もう一度お試しください" in page.text
+        assert "再読み込み" in page.text
+        assert "ログアウトして入り直す" not in page.text
+
+
+def test_invalid_new_cookie_falls_back_to_a_valid_legacy_cookie(seeded):
+    """新旧 Cookie が共存するとき、壊れた新 Cookie で旧 Cookie の有効なセッションを捨てない。"""
+    app = create_app(settings=web_settings(seeded.parent), oauth_client=FakeOAuth())
+    with TestClient(app) as client:
+        login(client)
+        valid = client.cookies.get("moriq_dashboard")
+        assert valid
+        client.cookies.set("moriq_dashboard", "not-a-signed-session")
+        client.cookies.set("pickle_dashboard", valid)
+        me = client.get("/api/me")
+        assert me.status_code == 200, me.text
+        assert me.json()["user_id"] == "1"
+
+
+def test_logout_deletes_the_session_from_a_legacy_cookie(seeded):
+    """旧 Cookie だけでログインしている利用者も、ログアウトで DB のセッションを消す。"""
+    app = create_app(settings=web_settings(seeded.parent), oauth_client=FakeOAuth())
+    with TestClient(app) as client:
+        login(client)
+        valid = client.cookies.get("moriq_dashboard")
+        me = client.get("/api/me").json()
+        client.cookies.set("moriq_dashboard", "expired")
+        client.cookies.set("pickle_dashboard", valid)
+        response = client.post("/auth/logout", data={"csrf": me["csrf"]}, follow_redirects=False)
+        assert response.status_code == 302
+        client.cookies.set("pickle_dashboard", valid)
+        assert client.get("/api/me").status_code == 401
 
 
 def test_session_survives_restart_when_secret_is_not_configured(seeded):

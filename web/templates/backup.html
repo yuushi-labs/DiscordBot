@@ -43,6 +43,7 @@
     <input type="hidden" name="csrf" value="{{ csrf }}" />
     <div class="actions">
       <button class="button button-primary" type="submit" {{ 'disabled' if not can_create }}>今すぐバックアップする</button>
+      <span class="dirty-indicator" data-dirty-indicator hidden>● 未保存の変更があります</span>
       {% if not can_create %}<span class="muted small">Bot が起動していないため、いまは作成できません（<code>python main.py</code> で起動してください）。</span>{% endif %}
     </div>
   </form>

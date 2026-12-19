@@ -1115,3 +1115,17 @@ def test_sticky_warning_is_shown_after_a_failed_sync(seeded, snapshot):  # noqa:
         assert "warning=" in response.headers["location"]
         page = client.get(response.headers["location"])
         assert "設定は保存しましたが" in page.text
+
+
+def test_antiraid_page_uses_gateway_status_not_cached_snapshot(seeded, snapshot):  # noqa: F811
+    """切断中はキャッシュされたスナップショットがあっても「オフライン」と表示する。"""
+    app = _app(seeded)
+    bot_bridge.set_gateway_connected(False)
+    try:
+        with TestClient(app) as client:
+            login(client)
+            page = client.get(f"/guilds/{GUILD}/antiraid")
+            assert page.status_code == 200
+            assert "Bot がこのサーバーに参加していない" in page.text
+    finally:
+        bot_bridge.set_gateway_connected(None)
