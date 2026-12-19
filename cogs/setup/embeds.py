@@ -34,8 +34,8 @@ def _preset_line(preset: str | None) -> str:
 
 def step1_embed(draft: dict[str, Any]) -> discord.Embed:
     embed = info_embed(
-        "Step 1 / 5 — プリセット＆モード",
-        "まず運用の厳しさを選んでください。選んだ内容はあとからダッシュボードで変更できます。",
+        "Page 1 / 7 — 基本（プリセット・お試し・返信の表示）",
+        "まず運用の厳しさを選んでください。選んだ内容はあとからこのページや完了ページで変更できます。",
     )
     field(embed, "プリセット", _preset_line(draft.get("preset")), inline=False)
     field(
@@ -44,12 +44,23 @@ def step1_embed(draft: dict[str, Any]) -> discord.Embed:
         "ON（処罰せず検知ログのみ）" if draft.get("dry_run", True) else "OFF（本番）",
         inline=False,
     )
+    field(
+        embed,
+        EPHEMERAL_SETTING_LABEL,
+        (
+            "ON（スラッシュコマンドの返信は実行した人だけに表示）"
+            if draft.get("ephemeral_public_commands", False)
+            else "OFF（返信はチャンネルの全員に表示）"
+        )
+        + "\n`.!` プレフィックスでの実行は、Discord の仕様上いつでも全員に表示されます。",
+        inline=False,
+    )
     return embed
 
 
 def step2_embed(draft: dict[str, Any]) -> discord.Embed:
     embed = info_embed(
-        "Step 2 / 5 — ログチャンネル",
+        "Page 2 / 7 — ログチャンネル",
         "管理ログと荒らし検知ログの出力先を選んでください。下のセレクトか自動作成ボタンを使います。",
     )
     channel_id = draft.get("log_channel_id")
@@ -59,7 +70,7 @@ def step2_embed(draft: dict[str, Any]) -> discord.Embed:
 
 def step3_embed(draft: dict[str, Any]) -> discord.Embed:
     embed = info_embed(
-        "Step 3 / 5 — 管理者/Mod ロール・除外ロール",
+        "Page 3 / 7 — 管理者・除外ロール",
         "モデレーションと誤検知解除を操作できるロールと、荒らし検知から除外するロールを選びます。",
     )
     admin = draft.get("admin_role_ids") or []
@@ -71,7 +82,7 @@ def step3_embed(draft: dict[str, Any]) -> discord.Embed:
 
 def step4_embed(draft: dict[str, Any]) -> discord.Embed:
     embed = info_embed(
-        "Step 4 / 5 — 隔離ロール（任意）",
+        "Page 4 / 7 — 隔離ロール（任意）",
         "段階的処置で使う隔離ロールを選ぶか、自動作成します。スキップするとタイムアウトまでを使います。",
     )
     role_id = draft.get("quarantine_role_id")
@@ -81,7 +92,7 @@ def step4_embed(draft: dict[str, Any]) -> discord.Embed:
 
 def step5_embed(draft: dict[str, Any]) -> discord.Embed:
     embed = info_embed(
-        "Step 5 / 5 — AI モデレーション（任意）",
+        "Page 5 / 7 — AI モデレーション（任意）",
         "ローカル判定で何も検知しなかった投稿だけを Jev AI（TypeSafe）で補助判定します。既定は OFF です。",
     )
     enabled = bool(draft.get("ai_moderation_enabled", False))
@@ -125,15 +136,28 @@ def step5_embed(draft: dict[str, Any]) -> discord.Embed:
     return embed
 
 
-def dashboard_embed(
+def completion_embed(
     settings: GuildSettings,
     *,
     levels: levels_service.LevelConfig | None = None,
     welcome: welcome_service.WelcomeSettings | None = None,
     checklist_summary: str | None = None,
     dashboard_url: str | None = None,
+    pending_changes: Iterable[str] | None = None,
 ) -> discord.Embed:
-    embed = info_embed("⚙️ Moriq セットアップ（完了ダッシュボード）", "設定を確認・変更できます。")
+    embed = info_embed(
+        "Page 7 / 7 — 完了 & 機能チェックリスト",
+        "設定を確認して保存します。前のページへは「◀ 前へ」で戻れます。",
+    )
+    pending = sorted(set(pending_changes or ()))
+    if pending:
+        field(
+            embed,
+            "⚠️ 未保存の変更",
+            "、".join(_ITEM_LABELS.get(key, key) for key in pending)
+            + "\n下の「✅ 設定を保存して完了」でまとめて保存します。",
+            inline=False,
+        )
     field(embed, "プリセット", PRESET_LABELS.get(settings.preset, settings.preset), inline=True)
     field(embed, "ドライラン", "ON" if settings.dry_run else "OFF", inline=True)
     field(
@@ -169,7 +193,7 @@ def dashboard_embed(
             else "OFF（返信はチャンネルの全員に表示）"
         )
         + "\n`.!` プレフィックスでの実行は、Discord の仕様上いつでも全員に表示されます。"
-        "設定は下の「👁️ 返信の表示」で切り替えられます。",
+        "設定は Page 1 の「👁️ 返信の表示」で切り替えられます。",
         inline=False,
     )
     field(
@@ -214,6 +238,56 @@ def dashboard_embed(
             "🌐 Web ダッシュボード",
             f"ブラウザから細かい設定・統計・ログを確認できます: {dashboard_url}\n"
             "下の「🌐 Web で開く」からも開けます（Discord でログイン）。",
+            inline=False,
+        )
+    return embed
+
+
+def features_embed(
+    settings: GuildSettings,
+    *,
+    levels: levels_service.LevelConfig | None = None,
+    welcome: welcome_service.WelcomeSettings | None = None,
+    dashboard_url: str | None = None,
+) -> discord.Embed:
+    """Page 6（便利機能）の Embed。押した時点で保存される操作をまとめる。"""
+    embed = info_embed(
+        "Page 6 / 7 — 便利機能",
+        "このページのボタンは押した時点で保存されます。設定全体を保存して完了するときは「次へ ▶」で完了ページへ進みます。",
+    )
+    field(
+        embed,
+        "🏆 レベル機能",
+        "ON（メッセージで XP を加算）" if levels is not None and levels.enabled else "OFF（既定）",
+        inline=True,
+    )
+    if welcome is not None:
+        channel = f"<#{welcome.channel_id}>" if welcome.channel_id else "未設定"
+        field(
+            embed,
+            "👋 ウェルカム",
+            f"{'ON' if welcome.enabled else 'OFF（既定）'}・通知先: {channel}",
+            inline=True,
+        )
+    field(
+        embed,
+        "⚙️ 数値詳細",
+        f"プリセット: {PRESET_LABELS.get(settings.preset, settings.preset)}\n"
+        "Heat の配点・減衰・しきい値を上書きできます（空欄の項目は既定値）。",
+        inline=False,
+    )
+    field(
+        embed,
+        "💾 構成バックアップ",
+        "いまのサーバー構成（ロール・チャンネル）をすぐに保存します。最大 3 枠・2MB まで。"
+        "一覧・復元は `/backup list` から行えます。",
+        inline=False,
+    )
+    if dashboard_url:
+        field(
+            embed,
+            "🌐 Web ダッシュボード",
+            f"細かい設定・統計・ログはブラウザから確認できます: {dashboard_url}",
             inline=False,
         )
     return embed
