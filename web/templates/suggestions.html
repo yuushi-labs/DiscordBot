@@ -55,17 +55,17 @@
       </label>
     </div>
     <div class="form-grid">
-      <label class="field checkbox-field">
+      <label class="field">
         <input type="checkbox" name="auto_thread" value="1" {% if settings is none or settings.auto_thread %}checked{% endif %} />
         <span>投稿ごとに議論スレッドを自動作成する</span>
       </label>
-      <label class="field checkbox-field">
+      <label class="field">
         <input type="checkbox" name="anonymous" value="1" {% if settings is none or settings.anonymous %}checked{% endif %} />
         <span>匿名モード（投稿者名を公開・表示しない）</span>
       </label>
     </div>
     {% if can_manage %}
-    <div class="actions"><button type="submit" class="btn primary">設定を保存</button></div>
+    <div class="actions"><button type="submit">設定を保存</button></div>
     {% endif %}
   </form>
 </section>
@@ -74,15 +74,16 @@
   <div class="card-head">
     <h2>意見一覧（スコア順）</h2>
     <form method="get" action="/guilds/{{ guild.id }}/suggestions" class="inline-form">
-      <label class="field inline-field">
+      <label class="field">
         <span>絞り込み</span>
-        <select name="status" onchange="this.form.submit()">
+        <select name="status">
           <option value="">すべて</option>
           {% for st in statuses %}
           <option value="{{ st.value }}" {% if status_filter == st.value %}selected{% endif %}>{{ st.label }}</option>
           {% endfor %}
         </select>
       </label>
+      <button type="submit" class="secondary">絞り込む</button>
     </form>
   </div>
 
@@ -90,7 +91,7 @@
   <p class="empty">まだ意見はありません。Discord の <code>/suggest send</code> またはパネルボタンから投稿できます。</p>
   {% else %}
   <div class="table-wrap">
-    <table class="data-table">
+    <table>
       <thead>
         <tr>
           <th>#</th>
@@ -118,7 +119,7 @@
                 {% endfor %}
               </select>
               <input type="text" name="note" maxlength="{{ max_note }}" value="{{ item.staff_note }}" placeholder="運営メモ（任意）" />
-              <button type="submit" class="btn secondary">更新</button>
+              <button type="submit" class="secondary">更新</button>
             </form>
             {% else %}
             <span class="badge">{{ item.status_label }}</span>
