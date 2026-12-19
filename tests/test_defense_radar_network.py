@@ -171,3 +171,63 @@ async def test_retract_ownership_and_appeal_freeze_lifecycle(db: Database):
     assert len(logs_30) >= 4
     logs_10 = await net.list_audit_logs(db, 10)
     assert any(log.action == "signal_published" for log in logs_10)
+
+
+async def test_edge_cases_security_and_idempotency(db: Database):
+    """厳密 bool・self-report 除外・min_corroboration_guilds 上限・opt-out 失効・二重裁定防止・half-up 丸め。"""
+    now = datetime(2026, 12, 19, 12, 0, tzinfo=UTC)
+
+    # 文字列 "false" / "0" は拒否
+    with pytest.raises(ValueError):
+        await net.update_settings(db, 1, actor_id=1, subscribe_enabled="false", now=now)  # type: ignore[arg-type]
+
+    # ギルド 1 は受信・送信両方 ON（min_corroboration_guilds=3）、ギルド 2・3 は送信 ON
+    await net.update_settings(
+        db, 1, actor_id=1, subscribe_enabled=True, publish_enabled=True, min_corroboration_guilds=3, now=now
+    )
+    await net.update_settings(db, 2, actor_id=2, publish_enabled=True, now=now)
+    await net.update_settings(db, 3, actor_id=3, publish_enabled=True, now=now)
+
+    # 自ギルド 1 の報告は自ギルドの採点に混ざらない
+    s1 = await net.publish_signal(db, 1, 900, actor_id=1, category=net.CATEGORY_SPAM_BURST, severity=3, now=now)
+    await net.publish_signal(db, 2, 900, actor_id=2, category=net.CATEGORY_RAID_JOIN, severity=3, now=now)
+    await net.publish_signal(db, 3, 900, actor_id=3, category=net.CATEGORY_PHISHING_LINK, severity=3, now=now)
+
+    score = await net.score_user(db, 1, 900, now=now)
+    assert score.distinct_sources == 2  # ギルド 1 自身は除外される
+    assert score.corroborated is False  # min_corroboration_guilds=3 未満
+    assert score.capped_by_single_source is True
+    assert score.points == net.SINGLE_GUILD_CAP
+
+    # 送信 OFF にすると既発信のシグナルが即 retracted になる
+    await net.update_settings(db, 1, actor_id=1, publish_enabled=False, now=now)
+    refreshed = await net.list_signals(db, user_id=900, include_expired=True)
+    by_id = {s.id: s for s in refreshed}
+    assert by_id[s1.id].status == net.STATUS_RETRACTED
+
+    # 2 つの未処理異議がある場合、片方を却下しても凍結解除しない
+    sig2 = await net.publish_signal(db, 2, 901, actor_id=2, category=net.CATEGORY_SPAM_BURST, severity=2, now=now)
+    a1 = await net.submit_appeal(db, sig2.id, submitted_by=901, reason="理由1", guild_id=1, now=now)
+    # 同一ユーザーの重複未処理申立ては拒否
+    with pytest.raises(ValueError):
+        await net.submit_appeal(db, sig2.id, submitted_by=901, reason="重複", guild_id=1, now=now)
+    a2 = await net.submit_appeal(db, sig2.id, submitted_by=902, reason="理由2", guild_id=1, now=now)
+    await net.resolve_appeal(db, a1.id, resolved_by=99, accept=False, guild_id=1, now=now)
+    # 裁定済みの再裁定は拒否
+    with pytest.raises(ValueError):
+        await net.resolve_appeal(db, a1.id, resolved_by=99, accept=True, guild_id=1, now=now)
+    still_frozen = await net.score_user(db, 1, 901, now=now)
+    assert still_frozen.disputed_count == 1
+    assert still_frozen.points == 0
+    await net.resolve_appeal(db, a2.id, resolved_by=99, accept=False, guild_id=1, now=now)
+    unfrozen = await net.score_user(db, 1, 901, now=now)
+    assert unfrozen.disputed_count == 0
+    assert unfrozen.points == 8
+
+    # half-up 丸め: 8 * 0.25 * 0.25 = 0.5 -> 1 点（round() の 0 点ではない。sev=2 は TTL 14 日）
+    t0 = now - timedelta(days=7)
+    await net.publish_signal(
+        db, 2, 903, actor_id=2, category=net.CATEGORY_SPAM_BURST, severity=2, confidence=0.25, now=t0
+    )
+    half_score = await net.score_user(db, 1, 903, now=now)
+    assert half_score.points == 1

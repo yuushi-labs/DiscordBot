@@ -17,6 +17,10 @@
 from __future__ import annotations
 
 import hashlib
+import hmac
+import math
+import os
+import secrets
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -170,10 +174,26 @@ def _parse_iso(value: str) -> datetime:
     return parsed.astimezone(UTC)
 
 
-def hash_source_guild(guild_id: int, *, salt: str = "") -> str:
-    """報告元ギルド ID を一方向ハッシュへ変換する（生 ID を共有テーブルに保存しない）。"""
-    payload = f"moriq-radar-net:{salt}:{int(guild_id)}".encode()
-    return hashlib.sha256(payload).hexdigest()[:24]
+_DEFAULT_PROCESS_SECRET = secrets.token_hex(32)
+
+
+def _network_secret() -> bytes:
+    """共有ネットワーク用のサーバー保持シークレットを返す（環境変数優先・呼び出し側指定不可）。"""
+    env_secret = os.environ.get("RADAR_NETWORK_HASH_SECRET", "").strip()
+    return (env_secret or _DEFAULT_PROCESS_SECRET).encode("utf-8")
+
+
+def hash_source_guild(guild_id: int) -> str:
+    """報告元ギルド ID を HMAC-SHA256 で一方向ハッシュ化する（生 ID を共有テーブルに保存しない）。"""
+    msg = f"moriq-radar-net:{int(guild_id)}".encode()
+    return hmac.new(_network_secret(), msg, hashlib.sha256).hexdigest()[:24]
+
+
+def _require_bool(value: Any, *, field_name: str) -> bool:
+    """opt-in フラグに真偽値以外（文字列 `"false"` 等）が渡された場合に明示エラーとする。"""
+    if isinstance(value, bool):
+        return value
+    raise ValueError(f"{field_name} は bool（True / False）で指定してください")
 
 
 def _bucket_key(now: datetime, *, bucket_hours: int = DEFAULT_BUCKET_HOURS) -> str:
@@ -317,8 +337,16 @@ async def update_settings(
         existing = await cursor.fetchone()
         base = _row_to_settings(existing) if existing is not None else NetworkSettings(guild_id=int(guild_id))
 
-        new_sub = base.subscribe_enabled if subscribe_enabled is None else bool(subscribe_enabled)
-        new_pub = base.publish_enabled if publish_enabled is None else bool(publish_enabled)
+        new_sub = (
+            base.subscribe_enabled
+            if subscribe_enabled is None
+            else _require_bool(subscribe_enabled, field_name="subscribe_enabled")
+        )
+        new_pub = (
+            base.publish_enabled
+            if publish_enabled is None
+            else _require_bool(publish_enabled, field_name="publish_enabled")
+        )
         new_max = base.max_external_points if max_external_points is None else _clamp_max_points(max_external_points)
         new_min_g = (
             base.min_corroboration_guilds
@@ -367,7 +395,23 @@ async def update_settings(
                 now_iso,
             ),
         )
+        # 送信（publish_enabled）が OFF にされたら、自ギルドが過去に出した有効シグナルを即時撤回する。
+        revoked_count = 0
+        if base.publish_enabled and not new_pub:
+            own_hash = hash_source_guild(guild_id)
+            rev_cur = await conn.execute(
+                """
+                UPDATE radar_network_signals
+                SET status = ?
+                WHERE source_hash = ? AND status IN (?, ?)
+                """,
+                (STATUS_RETRACTED, own_hash, STATUS_ACTIVE, STATUS_DISPUTED),
+            )
+            revoked_count = int(rev_cur.rowcount or 0)
+
         detail = f"sub={int(new_sub)} pub={int(new_pub)} max={new_max} min_guilds={new_min_g}"
+        if revoked_count:
+            detail = f"{detail} revoked={revoked_count}"
         if note.strip():
             detail = f"{detail} {note.strip()}"
         await _write_audit(
@@ -402,7 +446,6 @@ async def publish_signal(
     confidence: float = 1.0,
     now: datetime | None = None,
     bucket_hours: int = DEFAULT_BUCKET_HOURS,
-    salt: str = "",
 ) -> NetworkSignal:
     """送信 opt-in 済みギルドから匿名化シグナルを登録する（同一時間窓は冪等集約）。"""
     if category not in CATEGORIES:
@@ -417,17 +460,19 @@ async def publish_signal(
     current_dt = _utc_now(now)
     now_iso = _iso(current_dt)
     expires_iso = _iso(current_dt + timedelta(days=SEVERITY_TTL_DAYS[sev]))
-    source_hash = hash_source_guild(source_guild_id, salt=salt)
+    source_hash = hash_source_guild(source_guild_id)
     bkey = _bucket_key(current_dt, bucket_hours=bucket_hours)
 
     async with db.transaction() as conn:
         settings_cur = await conn.execute(
-            "SELECT publish_enabled FROM radar_network_settings WHERE guild_id = ?",
+            "SELECT publish_enabled, consent_version FROM radar_network_settings WHERE guild_id = ?",
             (int(source_guild_id),),
         )
         settings_row = await settings_cur.fetchone()
         if settings_row is None or not bool(settings_row["publish_enabled"]):
             raise PermissionError("送信（publish_enabled）に同意していないギルドからは共有できません")
+        if str(settings_row["consent_version"] or "") != CONSENT_VERSION:
+            raise PermissionError("最新の同意バージョンへの再同意が必要です")
 
         await conn.execute(
             """
@@ -483,12 +528,11 @@ async def retract_signal(
     actor_id: int,
     reason: str = "",
     now: datetime | None = None,
-    salt: str = "",
 ) -> NetworkSignal:
     """自サーバーが発信したシグナルのみを撤回（`retracted`）する。"""
     current_dt = _utc_now(now)
     now_iso = _iso(current_dt)
-    expected_hash = hash_source_guild(source_guild_id, salt=salt)
+    expected_hash = hash_source_guild(source_guild_id)
 
     async with db.transaction() as conn:
         cur = await conn.execute(
@@ -545,7 +589,7 @@ async def submit_appeal(
     *,
     submitted_by: int,
     reason: str,
-    guild_id: int | None = None,
+    guild_id: int,
     now: datetime | None = None,
 ) -> NetworkAppeal:
     """異議申立てを登録し、`active` シグナルを即時 `disputed`（採点 0 点）へ凍結する。"""
@@ -562,6 +606,17 @@ async def submit_appeal(
         sig_row = await sig_cur.fetchone()
         if sig_row is None:
             raise LookupError(f"シグナルが見つかりません: {signal_id}")
+
+        dup_cur = await conn.execute(
+            """
+            SELECT id FROM radar_network_appeals
+            WHERE signal_id = ? AND submitted_by = ? AND status = ?
+            LIMIT 1
+            """,
+            (int(signal_id), int(submitted_by), APPEAL_PENDING),
+        )
+        if await dup_cur.fetchone() is not None:
+            raise ValueError("このシグナルにはすでに未処理の異議申立てがあります")
 
         if str(sig_row["status"]) == STATUS_ACTIVE:
             await conn.execute(
@@ -585,16 +640,15 @@ async def submit_appeal(
         )
         appeal_id = ins_cur.lastrowid
         assert appeal_id is not None
-        if guild_id is not None:
-            await _write_audit(
-                conn,
-                guild_id=guild_id,
-                actor_id=submitted_by,
-                action="appeal_submitted",
-                target_id=int(appeal_id),
-                detail=f"signal={int(signal_id)} {cleaned_reason}",
-                created_at=now_iso,
-            )
+        await _write_audit(
+            conn,
+            guild_id=guild_id,
+            actor_id=submitted_by,
+            action="appeal_submitted",
+            target_id=int(appeal_id),
+            detail=f"signal={int(signal_id)} {cleaned_reason}",
+            created_at=now_iso,
+        )
         app_cur = await conn.execute(
             "SELECT * FROM radar_network_appeals WHERE id = ?",
             (int(appeal_id),),
@@ -610,11 +664,11 @@ async def resolve_appeal(
     *,
     resolved_by: int,
     accept: bool,
+    guild_id: int,
     note: str = "",
-    guild_id: int | None = None,
     now: datetime | None = None,
 ) -> NetworkAppeal:
-    """異議申立てを裁定する（容認なら `retracted`、却下なら未期限切れ時のみ `active` 復元）。"""
+    """異議申立てを裁定する（容認なら `retracted`、却下なら他の未処理申立てが無い場合のみ `active` 復元）。"""
     current_dt = _utc_now(now)
     now_iso = _iso(current_dt)
     new_appeal_status = APPEAL_ACCEPTED if accept else APPEAL_REJECTED
@@ -627,8 +681,28 @@ async def resolve_appeal(
         app_row = await app_cur.fetchone()
         if app_row is None:
             raise LookupError(f"異議申立てが見つかりません: {appeal_id}")
+        if str(app_row["status"]) != APPEAL_PENDING:
+            raise ValueError(f"すでに裁定済みの異議申立てです（status={app_row['status']}）")
 
         signal_id = int(app_row["signal_id"])
+        upd_cur = await conn.execute(
+            """
+            UPDATE radar_network_appeals
+            SET status = ?, resolved_by = ?, resolved_note = ?, resolved_at = ?
+            WHERE id = ? AND status = ?
+            """,
+            (
+                new_appeal_status,
+                int(resolved_by),
+                note.strip()[:MAX_NOTE_LENGTH],
+                now_iso,
+                int(appeal_id),
+                APPEAL_PENDING,
+            ),
+        )
+        if (upd_cur.rowcount or 0) == 0:
+            raise ValueError("すでに他の操作で裁定されています")
+
         sig_cur = await conn.execute(
             "SELECT status, expires_at FROM radar_network_signals WHERE id = ?",
             (signal_id,),
@@ -641,38 +715,33 @@ async def resolve_appeal(
                     (STATUS_RETRACTED, signal_id),
                 )
             elif str(sig_row["status"]) == STATUS_DISPUTED:
-                restored_status = (
-                    STATUS_ACTIVE if _parse_iso(str(sig_row["expires_at"])) > current_dt else STATUS_EXPIRED
+                other_cur = await conn.execute(
+                    """
+                    SELECT COUNT(*) AS cnt FROM radar_network_appeals
+                    WHERE signal_id = ? AND status = ?
+                    """,
+                    (signal_id, APPEAL_PENDING),
                 )
-                await conn.execute(
-                    "UPDATE radar_network_signals SET status = ? WHERE id = ?",
-                    (restored_status, signal_id),
-                )
+                other_row = await other_cur.fetchone()
+                other_pending = int(other_row["cnt"]) if other_row is not None else 0
+                if other_pending == 0:
+                    restored_status = (
+                        STATUS_ACTIVE if _parse_iso(str(sig_row["expires_at"])) > current_dt else STATUS_EXPIRED
+                    )
+                    await conn.execute(
+                        "UPDATE radar_network_signals SET status = ? WHERE id = ?",
+                        (restored_status, signal_id),
+                    )
 
-        await conn.execute(
-            """
-            UPDATE radar_network_appeals
-            SET status = ?, resolved_by = ?, resolved_note = ?, resolved_at = ?
-            WHERE id = ?
-            """,
-            (
-                new_appeal_status,
-                int(resolved_by),
-                note.strip()[:MAX_NOTE_LENGTH],
-                now_iso,
-                int(appeal_id),
-            ),
+        await _write_audit(
+            conn,
+            guild_id=guild_id,
+            actor_id=resolved_by,
+            action="appeal_accepted" if accept else "appeal_rejected",
+            target_id=int(appeal_id),
+            detail=f"signal={signal_id} {note.strip()}".strip(),
+            created_at=now_iso,
         )
-        if guild_id is not None:
-            await _write_audit(
-                conn,
-                guild_id=guild_id,
-                actor_id=resolved_by,
-                action="appeal_accepted" if accept else "appeal_rejected",
-                target_id=int(appeal_id),
-                detail=f"signal={signal_id} {note.strip()}".strip(),
-                created_at=now_iso,
-            )
         updated_cur = await conn.execute(
             "SELECT * FROM radar_network_appeals WHERE id = ?",
             (int(appeal_id),),
@@ -696,7 +765,7 @@ async def score_user(
     current_dt = _utc_now(now)
     now_iso = _iso(current_dt)
     settings = await get_settings(db, guild_id)
-    if not settings.subscribe_enabled:
+    if not settings.subscribe_enabled or settings.consent_version != CONSENT_VERSION:
         return ExternalScoreResult(
             user_id=int(user_id),
             guild_id=int(guild_id),
@@ -709,23 +778,24 @@ async def score_user(
             capped_by_max=False,
         )
 
+    own_hash = hash_source_guild(guild_id)
     async with db.read() as conn:
         active_cur = await conn.execute(
             """
             SELECT * FROM radar_network_signals
-            WHERE user_id = ? AND status = ? AND expires_at > ?
+            WHERE user_id = ? AND status = ? AND expires_at > ? AND source_hash != ?
             ORDER BY created_at DESC
             """,
-            (int(user_id), STATUS_ACTIVE, now_iso),
+            (int(user_id), STATUS_ACTIVE, now_iso, own_hash),
         )
         active_rows = await active_cur.fetchall()
 
         disputed_cur = await conn.execute(
             """
             SELECT COUNT(*) AS cnt FROM radar_network_signals
-            WHERE user_id = ? AND status = ? AND expires_at > ?
+            WHERE user_id = ? AND status = ? AND expires_at > ? AND source_hash != ?
             """,
-            (int(user_id), STATUS_DISPUTED, now_iso),
+            (int(user_id), STATUS_DISPUTED, now_iso, own_hash),
         )
         disputed_row = await disputed_cur.fetchone()
         disputed_count = int(disputed_row["cnt"]) if disputed_row is not None else 0
@@ -745,7 +815,8 @@ async def score_user(
     capped_single = False
     capped_max = False
     adjusted = raw_total
-    if distinct_sources <= 1 and adjusted > SINGLE_GUILD_CAP:
+    corroborated = distinct_sources >= settings.min_corroboration_guilds
+    if not corroborated and adjusted > SINGLE_GUILD_CAP:
         adjusted = float(SINGLE_GUILD_CAP)
         capped_single = True
     if adjusted > settings.max_external_points:
@@ -759,10 +830,10 @@ async def score_user(
         user_id=int(user_id),
         guild_id=int(guild_id),
         subscribed=True,
-        points=round(adjusted),
+        points=math.floor(adjusted + 0.5),
         raw_points=round(raw_total, 2),
         distinct_sources=distinct_sources,
-        corroborated=distinct_sources >= settings.min_corroboration_guilds,
+        corroborated=corroborated,
         capped_by_single_source=capped_single,
         capped_by_max=capped_max,
         active_signals=active_signals,
