@@ -10,6 +10,7 @@ from fastapi.responses import HTMLResponse
 
 from services import bot_bridge, guild_settings
 from services import defense_radar as radar_service
+from services import defense_radar_network as radar_network
 from services.database import Database
 from services.settings_validation import require_id_list as _require_int_list
 from web.auth import Session
@@ -73,6 +74,12 @@ def create_router(deps: WebDeps) -> APIRouter:
                 "verification": "認証",
                 "history": "履歴",
             },
+            "network_settings": await radar_network.get_settings(database, guild_id),
+            "network_signals": await radar_network.list_signals(database, limit=15),
+            "network_appeals": await radar_network.list_appeals(database, limit=15),
+            "network_audit": await radar_network.list_audit_logs(database, guild_id, limit=15),
+            "network_max_allowed": radar_network.MAX_ALLOWED_EXTERNAL_POINTS,
+            "network_source_hash": radar_network.hash_source_guild(guild_id),
         }
 
     def radar_band_payload(form: Any) -> dict[str, dict[str, Any]]:
@@ -357,5 +364,111 @@ def create_router(deps: WebDeps) -> APIRouter:
             **radar_service.settings_snapshot(saved),
             "changes": radar_service.describe_changes(changes),
         }
+
+    @router.post("/guilds/{guild_id}/radar/network")
+    async def radar_network_update(
+        guild_id: int,
+        request: Request,
+        session: Session = Depends(page_session),
+    ) -> Any:
+        """共有ネットワーク（第 2 弾）の受信・送信 opt-in 設定を更新する。"""
+        form = await request.form()
+        check_csrf(request, session, {"csrf": str(form.get("csrf", ""))})
+        guild = await write_guild_access(session, guild_id)
+        if not can_manage_server(guild, session):
+            raise HTTPException(status_code=403, detail=ADMIN_ONLY_ERROR)
+        database = db(request)
+        subscribe = form.get("subscribe_enabled") == "1"
+        publish = form.get("publish_enabled") == "1"
+        try:
+            max_points = int(str(form.get("max_external_points", radar_network.DEFAULT_MAX_EXTERNAL_POINTS)).strip())
+            min_guilds = int(
+                str(form.get("min_corroboration_guilds", radar_network.DEFAULT_MIN_CORROBORATION_GUILDS)).strip()
+            )
+        except (TypeError, ValueError):
+            return _redirect(
+                f"/guilds/{guild_id}/radar?error={quote('上限・最小サーバー数は整数で入力してください。')}"
+            )
+        saved = await radar_network.update_settings(
+            database,
+            guild_id,
+            actor_id=_to_int(session.user_id) or 0,
+            subscribe_enabled=subscribe,
+            publish_enabled=publish,
+            max_external_points=max_points,
+            min_corroboration_guilds=min_guilds,
+            note="Web設定画面から更新",
+        )
+        await record_module_change(
+            database,
+            guild_id,
+            session,
+            action="radar.network.update",
+            event_type="radar_admin_action",
+            summary="防衛レーダー共有ネットワーク設定を更新",
+            changes=[
+                f"受信={int(saved.subscribe_enabled)}",
+                f"送信={int(saved.publish_enabled)}",
+                f"上限={saved.max_external_points}",
+                f"最小確認数={saved.min_corroboration_guilds}",
+            ],
+        )
+        return _redirect(f"/guilds/{guild_id}/radar?saved=1")
+
+    @router.post("/guilds/{guild_id}/radar/network/signals/{signal_id}/retract")
+    async def radar_network_retract(
+        guild_id: int,
+        signal_id: int,
+        request: Request,
+        session: Session = Depends(page_session),
+    ) -> Any:
+        """自サーバーが発信した共有シグナルを撤回する。"""
+        form = await request.form()
+        check_csrf(request, session, {"csrf": str(form.get("csrf", ""))})
+        guild = await write_guild_access(session, guild_id)
+        if not can_manage_server(guild, session):
+            raise HTTPException(status_code=403, detail=ADMIN_ONLY_ERROR)
+        reason = str(form.get("reason", "")).strip()
+        try:
+            await radar_network.retract_signal(
+                db(request),
+                guild_id,
+                signal_id,
+                actor_id=_to_int(session.user_id) or 0,
+                reason=reason,
+            )
+        except (LookupError, PermissionError) as error:
+            return _redirect(f"/guilds/{guild_id}/radar?error={quote(str(error))}")
+        return _redirect(f"/guilds/{guild_id}/radar?saved=1")
+
+    @router.post("/guilds/{guild_id}/radar/network/appeals/{appeal_id}")
+    async def radar_network_resolve_appeal(
+        guild_id: int,
+        appeal_id: int,
+        request: Request,
+        session: Session = Depends(page_session),
+    ) -> Any:
+        """共有シグナルへの異議申立てを容認 / 却下する。"""
+        form = await request.form()
+        check_csrf(request, session, {"csrf": str(form.get("csrf", ""))})
+        guild = await write_guild_access(session, guild_id)
+        if not can_manage_server(guild, session):
+            raise HTTPException(status_code=403, detail=ADMIN_ONLY_ERROR)
+        decision = str(form.get("decision", "")).strip().lower()
+        if decision not in ("accept", "reject"):
+            return _redirect(f"/guilds/{guild_id}/radar?error={quote('裁定は accept / reject を指定してください。')}")
+        note = str(form.get("note", "")).strip()
+        try:
+            await radar_network.resolve_appeal(
+                db(request),
+                appeal_id,
+                resolved_by=_to_int(session.user_id) or 0,
+                accept=decision == "accept",
+                note=note,
+                guild_id=guild_id,
+            )
+        except LookupError as error:
+            return _redirect(f"/guilds/{guild_id}/radar?error={quote(str(error))}")
+        return _redirect(f"/guilds/{guild_id}/radar?saved=1")
 
     return router
