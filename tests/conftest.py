@@ -31,6 +31,7 @@ COGS = (
     "cogs.tools",
     "cogs.info",
     "cogs.radar",
+    "cogs.suggestions",
 )
 
 
