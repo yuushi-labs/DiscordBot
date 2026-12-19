@@ -1692,7 +1692,7 @@ class Radar(commands.Cog):
             elif "spam" in reasons_text:
                 category = radar_network.CATEGORY_SPAM_BURST
             elif "evasion" in reasons_text or "history" in reasons_text:
-                category = radar_network.CATEGORY_BAN_EVASION_SUSPECTED
+                category = radar_network.CATEGORY_BAN_EVASION
             raw_score = float(getattr(incident, "score", 0) or 0)
             confidence = round(min(1.0, max(0.3, raw_score / 100.0)), 2) if raw_score > 0 else 0.5
             signal = await radar_network.publish_signal(
