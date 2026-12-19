@@ -173,8 +173,8 @@ Cogs の管理を Bot オーナー専用コマンドとして用意する。
 | --- | --- | --- |
 | 1 | **日本語セットアップウィザード** | `/setup`（`.!setup`）を実行すると、Embed + Button の日本語ウィザードが始まり、**プリセット（ゆるめ / 標準 / 厳格）をボタンで選ぶだけ**で即稼働できる。ログチャンネル・隔離ロールなどの割り当てもウィザード内で完了する。細かい調整も Embed + Button + Modal で完結させ、外部の Web ダッシュボードは必須にしない（英語の設定画面を何時間も触る必要をなくす。将来 `web/` に任意の Web ダッシュボードを追加する予定はあるが、Bot 単体で完結できる状態を保つ）。ステップ構成は 9.5 で決定。 |
 | 2 | **段階的処置（いきなり BAN しない）** | 検知時の処置は **削除 → 警告 → タイムアウト → 隔離ロール → Kick / BAN** の順で段階的に強める。初回の違反でいきなり BAN しない。BAN 水準の Heat でも、手前の段階を実行した履歴が無ければ削除で止めず、未実行の手前の段階（警告 → タイムアウト → 隔離 → Kick）を順に適用する（同じ段階で止まり続けない）。どの段階まで自動で進めるかはプリセットと設定で変えられる。 |
-| 3 | **お試し監視モード（ドライラン）** | 検知・判定・スコア計算は行うが**実際の処罰は行わず**、ログチャンネルに「本番ならこの処置をしていた」という検知結果だけを出力するモード。導入直後はこのモードで動かして誤検知の有無を確認してから本番に切り替える。切替は `/setup` のウィザード（9.5 Step 1 の `🧪 お試し監視（ドライラン）` トグル）または完了ダッシュボード／Web の設定画面から行う。**導入直後の既定は ON**（`services/tuning.py` の `DEFAULT_DRY_RUN = True`、AI 専用ドライランも既定 ON、防衛レーダーは既定で無効＋シャドウ運用）。隔離ロールが設定される状態でドライランを解除（本番へ切替）する操作は `ADMINISTRATOR` を要求し、隔離ロールを再検証する（9.5 Step 1）。切替は応答に変更前後を出し、詳細監査ログが ON のギルドでは `settings_update` として記録される（専用のチャンネル通知は無い）。`dry_run` が抑止するのは検知からの**自動**処置（アンチスパム・JoinGate・`bot_guard`・警告エスカレーション・AI）だけで、手動コマンド（`/panic`・`/warn`・`/kick` など）は従来どおり実行される（第 11 章 #3＝決定済み）。 |
-| 4 | **ワンクリック誤検知解除** | 検知ログの Embed の下部に永続 Button（`antiraid:alert:release`）を付け、**1 クリックで検知の解除・Heat のリセット・タイムアウト／隔離ロールの解除**ができる（同じ人により新しい検知があるときは検知の解除だけにして手動確認を案内する）。永続 Button なので Bot 再起動後も押せる（第 6 章の規約に従い、状態は `message.id` から SQLite で引く）。押したユーザーの権限はハンドラ内で毎回検証する（`ensure_moderator()`: `manage_guild` / `administrator` または管理者/Mod ロール）。**ロール単位の除外は `/setup` Step 3 の除外ロールで設定できる**。チャンネル・ユーザー・他 Bot を横断するホワイトリスト管理と、ログ Embed からの「ホワイトリスト追加」Button は未実装で、機能別の除外設定（AI の除外チャンネル、監査ログの除外チャンネル、レベルの対象外チャンネル、`bot_guard` の許可 Bot／Webhook と監視除外チャンネル、スターボードの許可チャンネル）で代替する（第 11 章 11.3 の保留項目）。 |
+| 3 | **お試し監視モード（ドライラン）** | 検知・判定・スコア計算は行うが**実際の処罰は行わず**、ログチャンネルに「本番ならこの処置をしていた」という検知結果だけを出力するモード。導入直後はこのモードで動かして誤検知の有無を確認してから本番に切り替える。切替は `/setup` の Page 1（9.5 の `🧪 お試し監視（ドライラン）` トグル）または Page 6・Web の設定画面から行う。**導入直後の既定は ON**（`services/tuning.py` の `DEFAULT_DRY_RUN = True`、AI 専用ドライランも既定 ON、防衛レーダーは既定で無効＋シャドウ運用）。隔離ロールが設定される状態でドライランを解除（本番へ切替）する操作は `ADMINISTRATOR` を要求し、隔離ロールを再検証する（9.5 Page 1）。切替は応答に変更前後を出し、詳細監査ログが ON のギルドでは `settings_update` として記録される（専用のチャンネル通知は無い）。`dry_run` が抑止するのは検知からの**自動**処置（アンチスパム・JoinGate・`bot_guard`・警告エスカレーション・AI）だけで、手動コマンド（`/panic`・`/warn`・`/kick` など）は従来どおり実行される（第 11 章 #3＝決定済み）。 |
+| 4 | **ワンクリック誤検知解除** | 検知ログの Embed の下部に永続 Button（`antiraid:alert:release`）を付け、**1 クリックで検知の解除・Heat のリセット・タイムアウト／隔離ロールの解除**ができる（同じ人により新しい検知があるときは検知の解除だけにして手動確認を案内する）。永続 Button なので Bot 再起動後も押せる（第 6 章の規約に従い、状態は `message.id` から SQLite で引く）。押したユーザーの権限はハンドラ内で毎回検証する（`ensure_moderator()`: `manage_guild` / `administrator` または管理者/Mod ロール）。**ロール単位の除外は `/setup` Page 3 の除外ロールで設定できる**。チャンネル・ユーザー・他 Bot を横断するホワイトリスト管理と、ログ Embed からの「ホワイトリスト追加」Button は未実装で、機能別の除外設定（AI の除外チャンネル、監査ログの除外チャンネル、レベルの対象外チャンネル、`bot_guard` の許可 Bot／Webhook と監視除外チャンネル、スターボードの許可チャンネル）で代替する（第 11 章 11.3 の保留項目）。 |
 | 5 | **完全セルフホスト・全機能制限なし** | 自前の Raspberry Pi で動かすため、課金で機能を制限しない。**Anti-Nuke・サーバー構成バックアップも標準搭載**（人気 Bot で有料枠になっている機能を最初から含める）。 |
 
 - 設定・検知履歴・ホワイトリストはすべて SQLite に保存し、Bot 再起動後も同じ状態で動き続けること（第 6 章）。
@@ -204,7 +204,7 @@ Cogs の管理を Bot オーナー専用コマンドとして用意する。
 - **警告履歴・処罰履歴の保存と照会**: SQLite に「誰を / いつ / 誰が / 何の理由で / どんな処置を / いつまで」を記録し、ユーザー単位で履歴を照会できる（`/history <member>`。管理者/Mod ロールまたは `manage_guild` / `administrator`）。
 - **監査 / モデレーションログ**: メッセージの削除・編集、参加・退出、処罰（理由付き）、チャンネル / ロールの変更を Embed でログチャンネルへ出力する。荒らし対策の検知ログと同じチャンネルに流し、誤検知対応 Button を付ける（9.1-4）。
 - **サーバー構成バックアップ**: チャンネル・ロール・権限構成を SQLite のスナップショットとして保存する。破壊後の復旧や、構成変更前の控えとして使う（最大 3 枠・定期自動保存は 9.15）。
-- **権限管理**: ロールの付与・剥奪はロールパネル（`/rolepanel`）とウェルカム自動付与で行い、付与の直前に危険権限・チャンネル権限の上書き・Bot 階層・予約ロールを再検証する（9.5 Step 3）。付与・剥奪も処罰履歴と同じくログに残す。
+- **権限管理**: ロールの付与・剥奪はロールパネル（`/rolepanel`）とウェルカム自動付与で行い、付与の直前に危険権限・チャンネル権限の上書き・Bot 階層・予約ロールを再検証する（9.5 Page 3）。付与・剥奪も処罰履歴と同じくログに残す。
 
 ### 9.3 荒らし対策（Anti-Spam / Anti-Raid / Anti-Nuke）
 
@@ -260,43 +260,47 @@ Cogs の管理を Bot オーナー専用コマンドとして用意する。
 - **防衛レーダー（`services/defense_radar.py`）**: シグナルの既定の重みは アカウント年齢 25 ／ プロフィール未設定 8 ／ 同時参加・参加急増 25 ／ 認証の失敗 25 ／ 自サーバーでの過去の処分 15。カテゴリ上限は アカウント 30 ／ 参加速度 30 ／ 認証 25 ／ 履歴 15、スコア上限 100、減衰は 24 時間、同じ人のインシデントは 30 分窓で集約、猶予 600 秒。バンドは 標準 = 低 30・中 60・高 85、ゆるめ = 45 / 70 / 90、きびしめ = 20 / 45 / 75（既定の動作は 低=要確認キュー、中=追加の認証、高=隔離（要 Mod 承認・時間付き自動解除）。プリセットごとの時間・承認要否は `default_bands()` のとおり）。既定は無効・シャドウ運用で、自動キック / BAN は無い。
 - プリセットが切り替えるのは、現行実装では **Heat のしきい値倍率のみ**。スパム判定しきい値・レイド・Anti-Nuke の値をプリセットごとに変える差別化は未実装で、全プリセット共通の上記の値で動く（第 11 章 11.3 の拡張保留）。
 
-- プリセットを選んだあとも、個別の項目（しきい値・配点・減衰・AI しきい値など）は完了ダッシュボードの `⚙️ 数値詳細(Modal)` と Web の設定画面から上書きできる（9.5。`overrides` は `services/heat.py` と `services/settings_validation.py` で検証し、プリセットを切り替えたときの未編集のしきい値は新しいプリセットの値に切り替わる）。ホワイトリストはロール単位の除外（9.5 Step 3）と機能別の除外設定を使う（11.3）。
+- プリセットを選んだあとも、個別の項目（しきい値・配点・減衰・AI しきい値など）は `/setup` Page 6 の `⚙️ 数値詳細(Modal)` と Web の設定画面から上書きできる（9.5。`overrides` は `services/heat.py` と `services/settings_validation.py` で検証し、プリセットを切り替えたときの未編集のしきい値は新しいプリセットの値に切り替わる）。ホワイトリストはロール単位の除外（9.5 Page 3）と機能別の除外設定を使う（11.3）。
 - 実装はこの機能領域ごとに `cogs/` へ分割し、追加・変更のたびに `cogs/README.md` を同時に更新する（第 8 章・[`AGENTS.md`](AGENTS.md)）。
 
 ### 9.5 `/setup`（`.!setup`）UI フロー
 
-`/setup` は **1 つの Embed メッセージがステップごとに切り替わるウィザード形式**にする。チャンネル ID・ロール ID の手入力やコピペは一切不要とし、`discord.ui.ChannelSelect` / `discord.ui.RoleSelect` と Button だけで完結させる。
+`/setup` は **1 つの Embed メッセージがページごとに切り替わる 7 ページ形式**にする。チャンネル ID・ロール ID の手入力やコピペは一切不要とし、`discord.ui.ChannelSelect` / `discord.ui.RoleSelect` と Button だけで完結させる。各ページは「◀ 前へ / 次へ ▶」で自由に往復でき、必須項目の確認は最後の Page 7 でまとめて行う（9.24）。
 
-- 実行できるのはサーバー管理者（`manage_guild` 権限）以上。ハイブリッドコマンドなので `.!setup` でも同じウィザードが開く。
-- ウィザードは 1 メッセージを編集して進める（ステップごとに新しいメッセージを増やさない）。各ステップの Embed には「いま何を決めるか」「選ぶと何が変わるか」を日本語で添える。
-- 進行状態（現在のステップ・選択済みの値）は、永続 View の規約（第 6 章）に従い `message.id` をキーに SQLite へ保存し、Bot 再起動後も続きから再開できるようにする。
-- ウィザード中／ダッシュボード上の Button・Select は、押下のたびに実行者が「サーバー管理者」または Step 3 で設定した管理者/Mod ロールを持つかを検証する（第 6 章・再起動後に権限が変わっている可能性があるため）。
+- 実行できるのはサーバー管理者（`manage_guild` 権限）以上。ハイブリッドコマンドなので `.!setup` でも同じ画面が開く。
+- 1 メッセージを編集して進める（ページごとに新しいメッセージを増やさない）。各ページの Embed には「いま何を決めるか」「選ぶと何が変わるか」を日本語で添える。
+- 進行状態（現在のページ・選択済みの値）は、永続 View の規約（第 6 章）に従い `message.id` をキーに SQLite へ保存し、Bot 再起動後も続きから再開できるようにする。
+- 各ページの Button・Select は、押下のたびに実行者が「サーバー管理者（`manage_guild` / `administrator`）」を持つかを検証する（第 6 章・再起動後に権限が変わっている可能性があるため）。設定済みの管理者/Mod ロールだけでは、全体設定を変える `/setup` は操作できない。
+- 旧 `DashboardView`（12 ボタン・5 行）は廃止した。既に投稿済みのメッセージの `setup:dashboard:*` は `LegacyDashboardView` が受け、対応するページ・操作へ案内する（9.24）。
 
-#### ステップ一覧
+#### ページ一覧
 
-| Step | 画面 | 操作 | 決定・保存される内容 |
+| Page | 画面 | 操作 | 決定・保存される内容 |
 | --- | --- | --- | --- |
-| 1 | プリセット＆モード | Button で `🟢 ゆるめ` / `🟡 標準` / `🔴 厳格` を選択。`🧪 お試し監視（ドライラン）` の ON/OFF をトグル Button で切替 | プリセット（9.4）とドライラン（9.1-3）の ON/OFF |
-| 2 | ログチャンネル | `discord.ui.ChannelSelect`（テキストチャンネル限定）で選択。または `✨ #mod-log を自動作成` Button で作成して設定 | 監査 / モデレーションログと荒らし検知ログの出力先チャンネル |
-| 3 | 管理者/Mod ロール・除外ロール | `discord.ui.RoleSelect`（複数選択可）で 2 種類のロールを指定する（下記） | 処置・誤検知解除 Button を操作できる管理者/Mod ロールと、荒らし検知から除外するロール（他 Bot・信頼ロール） |
+| 1 | 基本 | Button で `🟢 ゆるめ` / `🟡 標準` / `🔴 厳格` を選択。`🧪 お試し監視（ドライラン）` と `👁️ 一般コマンドの表示` の ON/OFF をトグル Button で切替 | プリセット（9.4）・ドライラン（9.1-3）・`ephemeral_public_commands`（9.9） |
+| 2 | ログ CH | `discord.ui.ChannelSelect`（テキストチャンネル限定）で選択。または `✨ #mod-log を自動作成` Button で作成して設定 | 監査 / モデレーションログと荒らし検知ログの出力先チャンネル |
+| 3 | 管理者・除外ロール | `discord.ui.RoleSelect`（複数選択可）で 2 種類のロールを指定する（下記） | 処置・誤検知解除 Button を操作できる管理者/Mod ロールと、荒らし検知から除外するロール（他 Bot・信頼ロール） |
 | 4 | 隔離ロール（任意） | `discord.ui.RoleSelect` で既存ロールを選択、または Button で自動作成。スキップも可 | 隔離ロール。未設定のまま完了した場合は Discord 標準のタイムアウトのみを使う |
-| 完了 | ダッシュボード | 設定一覧を Embed で表示し、`⚙️ 数値詳細(Modal)`・`💾 今すぐ構成バックアップ` などの Button を配置 | なし（設定の確認・変更・バックアップの起点） |
+| 5 | AI 監視 | ON/OFF・AI 専用ドライラン・しきい値 Modal・アウト帯の処置・対象外チャンネル | AI モデレーションの設定（9.14） |
+| 6 | 便利機能 | `⚙️ 数値詳細(Modal)`・`💾 今すぐ構成バックアップ`・`🏆 レベル ON/OFF`・`👋 ウェルカム設定` | このページの操作は押した時点で保存される（下書きとは独立） |
+| 7 | 完了 & 機能チェックリスト | 設定一覧・`✅ 設定を保存して完了`・`🩺 一括プリフライト`・`📋 機能チェックリスト`・`🔁 最初からやり直す`・`🌐 Web で開く` | Page 1〜5 の下書きを部分適用で保存する。必須項目が不足していれば該当ページを案内する |
 
-#### Step 1: プリセット＆モード
+#### Page 1: 基本（プリセット・お試し・返信の表示）
 
 - 3 つのプリセットは排他選択にし、選択中のものは Button の style（`success` / `primary` / `danger` 等）で分かるようにする。選んだ時点で「標準: 警告 → タイムアウト、レイドでは新規アカウントを隔離」のような挙動の要約を Embed に出す。
 - `🧪 お試し監視（ドライラン）` はトグル Button。ON のあいだは検知・判定・スコア計算だけを行い、処罰はせずログチャンネルへ「本番ならこの処置をしていた」という結果だけを出す（9.1-3）。**導入直後の既定は ON**（`tuning.DEFAULT_DRY_RUN = True`。AI 専用ドライランも既定 ON、防衛レーダーは既定無効＋シャドウ運用）。切替は応答の表示と、詳細監査ログが ON のギルドでは `settings_update` に残る（専用のチャンネル通知は無い）。`/panic` などの手動コマンドはドライラン中も実行される（11.2 #3）。
 - **ドライランの解除は管理者限定**: `dry_run` を ON→OFF にし、**保存後も隔離ロールが設定される**（隔離の実発動）経路は、`/setup`・Web HTML・Web API のいずれも `ADMINISTRATOR` を要求し、隔離ロールを（未変更でも）再検証する（危険権限・チャンネル上書き・Bot 階層・管理者/除外ロールとの重なり。不適合なら解除を拒否）。認可判定と保存の間に他の更新が挟まっても抜けないよう、`services/guild_settings.update_settings()` の書き込みトランザクション内の最新状態で判定する（保存前の隔離ロールの有無は見ない）。Bot 側（`/setup`）はスナップショットの遅れを避けるため、ギルドのライブ状態で検証済みの結果を渡す。同じ保存で隔離ロールを外す場合は対象外（12 章 2026-12-11）。
-- プリセット未選択では次へ進めない（「次へ」Button を無効化する）。
+- プリセットは Page 7 の保存時に必須。未選択でも「次へ ▶」で他のページを見られる（Page 7 で赤 Embed が Page 1 を案内する）。
+- Page 1 のトグル（`🧪 お試し監視`・`👁️ 返信の表示`）は下書きだけを更新し、Page 7 の「設定を保存して完了」でまとめて保存する。旧ダッシュボードの `setup:dashboard:ephemeral` だけは、既存メッセージの互換のため従来どおり即時保存する。
 
-#### Step 2: ログチャンネル
+#### Page 2: ログ CH
 
-- `discord.ui.ChannelSelect` は `channel_types=[discord.ChannelType.text]` に限定し、カテゴリ・ボイスチャンネルを選ばせない。選択すると即座に保存し、Bot がそのチャンネルへ投稿できるか（`send_messages` / `embed_links`）を確認して結果を Embed に出す。
+- `discord.ui.ChannelSelect` は `channel_types=[discord.ChannelType.text]` に限定し、カテゴリ・ボイスチャンネルを選ばせない。選択すると下書きに保存し、Bot がそのチャンネルへ投稿できるか（`send_messages` / `embed_links`）を確認して結果を Embed に出す。確定は Page 7 の保存時。
 - **公開チャンネルは選べない**: ログにはチケットの会話ログ（利用者の非公開の相談）や処罰・検知の記録が流れるため、`@everyone` が閲覧できるチャンネル（権限を確認できない場合も含む）は選択時点で拒否し、Embed で理由と直し方（`@everyone` の「チャンネルを見る」を拒否する）を案内する。下書きにも保存しない。
 - `✨ #mod-log を自動作成` は、`mod-log` という名前のテキストチャンネルを作成し、`@everyone` の閲覧を拒否したうえで Bot が投稿できる権限を設定してそのまま保存する。同名のチャンネルが既にある場合は新しく作らず、**そのチャンネルが非公開のときだけ**再利用する（公開のままなら再利用せず、理由を Embed で案内する）。
 - ここで選んだチャンネルは、管理ログ（9.2）と荒らし対策の検知ログ（9.3）の両方の出力先を兼ねる。
 
-#### Step 3: 管理者/Mod ロール・除外ロール
+#### Page 3: 管理者・除外ロール
 
 - `discord.ui.RoleSelect` を 2 つ並べる（`min_values=1`、`max_values` は数件程度）。1 つ目の選択を保存したあと 2 つ目へ、と順に確定していく。
 - **管理者/Mod ロール**: `/warn` `/timeout` `/ban` などのモデレーション操作と、ログ Embed の「誤検知解除」Button を操作できるロール。サーバー管理者（Discord 権限を持つ人）は設定に関係なく操作できる（Discord 権限を優先する）。
@@ -306,37 +310,48 @@ Cogs の管理を Bot オーナー専用コマンドとして用意する。
 - **チャンネル権限の上書きの検査**: 自動付与・隔離・ロールパネルのロールは、ロール全体の `permissions` に加えて**チャンネル権限の上書き**（カテゴリの上書きを合成した実効値）も検査する。上書きで危険権限（`manage_messages` など）を許可しているロール、`@everyone` に非公開のチャンネルの `view_channel` を許可しているロールは、保存時・付与直前に拒否／配らない。`bot_bridge` のスナップショットにはロールごとの `channel_overwrites`（チャンネルごとの許可ビットと非公開フラグ）を含め、Web も同じ判定を通す。壊れた・欠けた上書き情報は fail-closed（12 章 2026-12-11）。
 - ここで決めるのは**ロール単位の除外**まで（`guild_settings.exempt_role_ids` に保存し、アンチスパム（Heat）・JoinGate・AI モデレーション・`bot_guard`・警告エスカレーションの対象保護に使う参照用ロール。管理者権限の根拠にはしない。**防衛レーダーは共通の除外ロールを見ず、レーダー専用の `RadarSettings.exempt_role_ids`（`/radar` パネル・Web から設定）を処置前の対象判定に使う**）。チャンネル / ユーザー / 他 Bot 単位の横断的なホワイトリスト管理と、ログ Embed からの「ホワイトリスト追加」Button は未実装で、第 11 章 11.3 に現行の代替（機能別の除外設定）と暫定動作を明記している。
 
-#### Step 4: 隔離ロール（任意）
+#### Page 4: 隔離ロール（任意）
 
-- 既存ロールを `discord.ui.RoleSelect` で選ぶか、`🛡️ 隔離ロールを自動作成` Button で作成する。どちらもしない場合は「スキップ」で Step 4 を飛ばせる（隔離ロールは任意）。
+- 既存ロールを `discord.ui.RoleSelect` で選ぶか、`🛡️ 隔離ロールを自動作成` Button で作成する。どちらもしない場合は「スキップ」で Page 5 へ進める（隔離ロールは任意）。
 - 自動作成するロールは名前 `隔離`（`tuning.QUARANTINE_ROLE_NAME`）、ロール全体の権限は `send_messages` と `send_messages_in_threads` を拒否（色は Discord 既定、他の権限は付けない）。付与時はサーバーの全テキストチャンネルに `send_messages`・`send_messages_in_threads`・`add_reactions`・`speak`・`create_public_threads`・`create_private_threads` の拒否上書きを入れ、閲覧（`view_channel`）は残す。同名の `隔離` ロールが既にある場合は権限・チャンネル上書き・Bot 階層・管理者/除外ロールとの重なりを検証して、適合するときだけ再利用する。設定後も権限が変わった・重なった場合は隔離を使わずタイムアウト（10 分）で代用する。ロール名・色のカスタマイズは未対応（第 11 章 #13＝決定済み）。
-- 未設定のまま完了した場合は、段階的処置（9.1-2）の「隔離ロール」段を飛ばし、Discord 標準のタイムアウトまでを使う。
+- 未設定のまま保存した場合は、段階的処置（9.1-2）の「隔離ロール」段を飛ばし、Discord 標準のタイムアウトまでを使う。
 
-#### 完了ダッシュボード
+#### Page 5: AI 監視
 
-- 設定一覧 Embed に「プリセット / ドライラン / ログチャンネル / 管理者・Mod ロール / 除外ロール / 隔離ロール / 有効な機能（アンチスパム・アンチレイド・Anti-Nuke）」を 1 枚にまとめる。
-- 配置する Button の例:
-  - `⚙️ 数値詳細(Modal)` — Heat の配点・しきい値・段階的処置の条件などを Modal で編集する（数値は 9.4 の確定値）。
-  - `💾 今すぐ構成バックアップ` — チャンネル・ロール・権限構成のスナップショットを SQLite に保存する（9.2）。
-  - `👁️ 一般コマンドの表示を切り替え` — 一般向けコマンドの返信を「実行した人だけに表示（ephemeral）」へ ON/OFF する（9.9）。
-  - `🏆 レベル ON/OFF` — レベル機能（9.13）の ON/OFF。各機能側の権限線に合わせて **`ADMINISTRATOR`** を要求し（`/levels toggle` と同じ）、保存はレベル Cog の `apply_enabled_change()` を通す（同じロック・設定キャッシュ・OFF 時の未確定 XP の破棄・`settings_update` の監査記録）。応答には「OFF → ON」の形で変更前後を出す。レベル Cog が未ロードなら何も変えずに案内する。
-  - `👋 ウェルカム設定` — ウェルカム（9.6）の **ON/OFF・通知先チャンネル・入室/退室メッセージの文面** を編集する画面（`manage_guild`）。値は `/welcome setup` と同じ `services/welcome.update_settings()` を通し、通知先は Bot の閲覧・送信・埋め込みリンク権限を確認する。ON/OFF の応答には変更前後を出し、詳細監査ログが ON なら `settings_update` に残す。ON で通知先が未設定のときは「メッセージは送られない」と警告する（設定自体は `/welcome` と同じく許可）。
-  - **自動付与ロールが設定されているときにウェルカムを ON に戻すときは `MANAGE_ROLES` と対象ロールより上の階層を要求する**: ロールの設定は OFF のあいだも残るため、権限のない人（または対象ロールより下位の人）が再開して参加者へロールを配れないようにする（`/welcome` の ON/OFF Button も同じ）。ロールが未設定なら `MANAGE_GUILD` だけで再開できる。OFF にする操作はこの制限を受けない。可否は反転トランザクション内の最新状態でも確認し、確認した後に別の操作でロールが追加・差し替えられていたら再開しない（`approved_auto_role_ids`）。パネルと ON/OFF の応答には、このスイッチが自動付与ロールの付与も止める／再開することを明記する。文面 Modal は固定 `custom_id` を持たせず（同時に開いた別の編集へ送信内容が配送されるため）、インスタンスごとの一意な ID と有限の寿命（300 秒）を使い、**変更した項目だけ** を保存する。
-  - `📋 機能チェックリスト` — 既存の 16 機能の状態（完了 / 未設定 / 意図的OFF / 権限不足 / 要手動対応）を 1 枚にまとめ、`🩺 一括プリフライトを実行`（Bot の権限・ロール階層・ログチャンネルの非公開性・作成したものの有無を読み取りだけで診断）と `📋 チェックリストを読み直す` を同じ画面に置く。各機能の設定は既存のコマンドへ案内し、設定画面を二重に作らない（9.23）。
-  - `🔁 最初からやり直す` と、各項目から該当ステップだけを開く変更 Button。
-- **2 回目以降の `/setup`**（設定が保存済みのギルド）は、ウィザードを開かず最初からこのダッシュボードを表示する。項目ごとにすぐ変更でき、保存するとダッシュボードに戻る。
-- ダッシュボードは永続 View として `add_view` に登録し、Bot 再起動後もボタンが動くようにする（第 6 章）。
+- AI モデレーション（9.14）の ON/OFF・AI 専用ドライラン・しきい値 Modal・アウト帯の処置・対象外チャンネルを 1 ページにまとめる。各操作は下書きを更新し、Page 7 の保存時に確定する（`dry_run` の解除は Page 1 と同じく管理者限定）。
+- 1 行 5 コンポーネント・5 行の制限に収めるため、しきい値は Modal、アウト帯の処置と対象外チャンネルは Select にまとめる。設定値の意味・検証は 9.14 を正とする。
 
-#### ウィザードの中断・タイムアウト・同時操作（第 11 章 #14＝決定済み）
+#### Page 6: 便利機能（即時保存）
+
+- `⚙️ 数値詳細(Modal)` — Heat の配点・しきい値・段階的処置の条件などを Modal で編集する（数値は 9.4 の確定値）。
+- `💾 今すぐ構成バックアップ` — チャンネル・ロール・権限構成のスナップショットを SQLite に保存する（9.2）。
+- `🏆 レベル ON/OFF` — レベル機能（9.13）の ON/OFF。各機能側の権限線に合わせて **`ADMINISTRATOR`** を要求し（`/levels toggle` と同じ）、保存はレベル Cog の `apply_enabled_change()` を通す（同じロック・設定キャッシュ・OFF 時の未確定 XP の破棄・`settings_update` の監査記録）。応答には「OFF → ON」の形で変更前後を出す。レベル Cog が未ロードなら何も変えずに案内する。
+- `👋 ウェルカム設定` — ウェルカム（9.6）の **ON/OFF・通知先チャンネル・入室/退室メッセージの文面** を編集する画面（`manage_guild`）。値は `/welcome setup` と同じ `services/welcome.update_settings()` を通し、通知先は Bot の閲覧・送信・埋め込みリンク権限を確認する。ON/OFF の応答には変更前後を出し、詳細監査ログが ON なら `settings_update` に残す。ON で通知先が未設定のときは「メッセージは送られない」と警告する（設定自体は `/welcome` と同じく許可）。
+- **自動付与ロールが設定されているときにウェルカムを ON に戻すときは `MANAGE_ROLES` と対象ロールより上の階層を要求する**: ロールの設定は OFF のあいだも残るため、権限のない人（または対象ロールより下位の人）が再開して参加者へロールを配れないようにする（`/welcome` の ON/OFF Button も同じ）。ロールが未設定なら `MANAGE_GUILD` だけで再開できる。OFF にする操作はこの制限を受けない。可否は反転トランザクション内の最新状態でも確認し、確認した後に別の操作でロールが追加・差し替えられていたら再開しない（`approved_auto_role_ids`）。パネルと ON/OFF の応答には、このスイッチが自動付与ロールの付与も止める／再開することを明記する。文面 Modal は固定 `custom_id` を持たせず（同時に開いた別の編集へ送信内容が配送されるため）、インスタンスごとの一意な ID と有限の寿命（300 秒）を使い、**変更した項目だけ** を保存する。
+- このページの操作は Page 1〜5 の下書きとは独立して**押した時点で保存**される。Page 7 の「設定を保存して完了」は Page 1〜5 の下書きだけを部分適用する。
+
+#### Page 7: 完了 & 機能チェックリスト
+
+- 設定一覧 Embed に「プリセット / ドライラン / ログチャンネル / 管理者・Mod ロール / 除外ロール / 隔離ロール / 一般コマンドの表示 / 有効な機能（アンチスパム・アンチレイド・Anti-Nuke）」を 1 枚にまとめ、機能チェックリストの件数（必須 n/n 完了・✅ 完了 n）も出す。
+- `✅ 設定を保存して完了` — Page 1〜5 の下書きを部分適用で保存し、Page 7 を再描画する。必須項目（プリセット・ログチャンネル・管理者/Mod ロール）が不足していれば、赤 Embed で該当ページを案内し、保存しない。
+- `🩺 一括プリフライト` — Bot の権限・ロール階層・ログチャンネルの非公開性・作成したものの有無を読み取りだけで診断する。**実行者だけに見える形（ephemeral）** で開く。
+- `📋 機能チェックリスト` — 既存の 16 機能の状態（完了 / 未設定 / 意図的OFF / 権限不足 / 要手動対応）を 1 枚にまとめ、`🩺 一括プリフライトを実行` と `📋 チェックリストを読み直す` を同じ画面に置く。各機能の設定は既存のコマンドへ案内し、設定画面を二重に作らない（9.23）。**実行者だけに見える形（ephemeral）** で開く（ロール名・非公開チャンネル名が入るため。Page 7 には件数の集計だけを出す）。
+- `🔁 最初からやり直す` — その時点の設定を基準に下書きを置き換えて Page 1 に戻す（記録できていない作成物の ID だけは引き継ぐ）。
+- `🌐 Web で開く` — Web ダッシュボードへのリンクボタン（`DASHBOARD_URL` または既定のローカル URL）。リンクボタンは `custom_id` を持たない。
+- **2 回目以降の `/setup`**（設定が保存済みのギルド）は、Page 1 ではなくこの Page 7 を直接表示する。項目ごとに「◀ 前へ」で戻って変更でき、保存すると Page 7 に戻る。
+- Page 1〜7 は永続 View として `add_view` に登録し、Bot 再起動後もボタンが動くようにする（第 6 章）。
+
+#### ページ移動・中断・タイムアウト・同時操作（第 11 章 #14＝決定済み）
 
 - 進行状態は `message.id` ごとに `setup_sessions`（`step`・`draft`・`updated_at`）へ保存し、Bot の再起動後も同じメッセージのボタンから続きを再開できる。途中で止めた場合、確定値の保存は保存操作のときだけで、下書きはギルド設定に入らない。
+- 「◀ 前へ / 次へ ▶」は設定を保存せず、`setup_sessions` の `step` と下書きを更新して次のページを描く。必須項目の確認は Page 7 の保存時だけ行うため、どのページからも自由に往復できる。
 - 最終更新から 24 時間（`tuning.SETUP_SESSION_TTL_HOURS = 24`）を過ぎたセッションは、`cogs/setup/` の `cog_unload()`（終了・再読み込み時）で掃除される。定期タスクではないため、稼働中は 24 時間を過ぎても次の終了・再読み込みまで残ることがある。
-- 「🔁 最初からやり直す」は、その時点の設定を基準に下書きを置き換えて Step 1 に戻す（記録できていない作成物の ID だけは引き継ぐ）。2 回目以降の `/setup` はダッシュボードを直接表示する。
-- 同じギルドで別の管理者が同時に `/setup` を実行すると、それぞれ別のメッセージ・別の下書き（`message.id` キー）になる。保存は「画面を開いた時点（または前回の保存後）の基準との差分」だけをまとまり順に部分適用し、ギルド単位のロックと保存直前の再読込で、同時更新の検出や別の管理者の変更の巻き戻しを防ぐ（9.23・`services/setup_apply.py`）。ウィザードの操作はすべて押下ごとに `manage_guild`（または管理者）を確認する。
+- 「🔁 最初からやり直す」は、その時点の設定を基準に下書きを置き換えて Page 1 に戻す（記録できていない作成物の ID だけは引き継ぐ）。2 回目以降の `/setup` は Page 7 を直接表示する。
+- 同じギルドで別の管理者が同時に `/setup` を実行すると、それぞれ別のメッセージ・別の下書き（`message.id` キー）になる。保存は「画面を開いた時点（または前回の保存後）の基準との差分」だけをまとまり順に部分適用し、ギルド単位のロックと保存直前の再読込で、同時更新の検出や別の管理者の変更の巻き戻しを防ぐ（9.23・`services/setup_apply.py`）。ページの操作はすべて押下ごとに `manage_guild`（または管理者）を確認する。
 
 #### 永続 View の扱い
 
-- ウィザード／ダッシュボードの Button・Select はすべて `timeout=None` と固定の `custom_id` を持たせる（例: `setup:wizard:next`、`setup:preset:standard`、`setup:log:create`、`setup:role:admin`、`setup:dashboard:backup`。命名規則は第 6 章・`cogs/README.md`・`tests/test_structure.py` のとおり）。
+- ページ／チェックリスト／旧ダッシュボード互換の Button・Select はすべて `timeout=None` と固定の `custom_id` を持たせる（例: `setup:preset:next`、`setup:preset:standard`、`setup:log:create`、`setup:role:admin`、`setup:features:backup`、`setup:finish:save`。命名規則は第 6 章・`cogs/README.md`・`tests/test_structure.py` のとおり）。
 - ウェルカム文面の Modal（`setup:welcome:message` から開く）だけは **固定の `custom_id` を持たせない**。discord.py は同じ `custom_id` の View/Modal を 1 つだけ保持するため、同時に開いた別の編集へ送信内容が配送される。インスタンスごとに一意な ID を自動生成させ、`timeout`（300 秒）で破棄する。保存は **変更された項目だけ** を送り、触っていない項目で開いている間の別の変更を戻さない。
 - 選択途中の値は `custom_id` に埋め込まず、`message.id` をキーに SQLite から引く（第 6 章）。
 
@@ -453,7 +468,7 @@ Ticket Tool / Carl-bot / MEE6 / ProBot / GiveawayBot / Wick などのレビュ�
 
 #### 一般コマンドの返信を実行者だけに表示（`ephemeral_public_commands`）
 
-- `guild_settings` に `ephemeral_public_commands`（既定 `False`、スキーマ v8）を追加し、`/setup` の完了ダッシュボードと Web の設定画面から切り替える。
+- `guild_settings` に `ephemeral_public_commands`（既定 `False`、スキーマ v8）を追加し、`/setup` Page 1 と Web の設定画面から切り替える。
 - ON のギルドでは、一般向けコマンド（`/help` `/userinfo` `/ping` `/dashboard` `/dice` `/tag` `/afk` `/remind` `/giveaway list` など）の**スラッシュ実行の返信**を `ephemeral=True` にする（共通ヘルパー `cogs/ui.personal_reply`）。パネル設置・抽選/投票の投稿・管理処置は対象外。
 - **`.!` プレフィックスは対象外**: Discord の仕様上、通常メッセージは ephemeral にできない（`discord.py` も interaction 以外では `ephemeral` を無視する）。この制約はテストで固定する。
 
@@ -569,7 +584,7 @@ AI に送るのは「ローカル判定で何も検知しなかった投稿」�
 
 - **グレー帯**（既定 40〜69、変更可）: メッセージは消さず、既存の Heat にスコア加算（既定 +3.0）＋検知ログのみ。
 - **アウト帯**（既定 70〜100、変更可）: メッセージ削除＋設定した処置（削除のみ / 警告 / タイムアウト、既定タイムアウト）＋Heat 加算（既定 +8.0）＋ログ。既存の誤検知解除ボタン（`detections`）と連携する。
-- **設定 UI**: `/setup` Step 5（opt-in・AI ドライラン・しきい値 Modal・除外チャンネル・アウト時処置）、完了ダッシュボードの「🤖 AI 設定変更」、`/ai`（状態と当サイクル使用額の表示・ON/OFF・ドライラン切替は管理者のみ）、Web 設定画面（同じ項目＋`$x.xx / $4.70` の使用状況）。AI 設定の変更は管理者（`ADMINISTRATOR`）だけが行え、Web は既存の CSRF・監査ログの対象。
+- **設定 UI**: `/setup` Page 5（opt-in・AI ドライラン・しきい値 Modal・除外チャンネル・アウト時処置）、`/ai`（状態と当サイクル使用額の表示・ON/OFF・ドライラン切替は管理者のみ）、Web 設定画面（同じ項目＋`$x.xx / $4.70` の使用状況）。AI 設定の変更は管理者（`ADMINISTRATOR`）だけが行え、Web は既存の CSRF・監査ログの対象。
 
 ### 9.12 第 8 弾（実装済み: 詳細監査ログ `logging`）
 
@@ -957,7 +972,7 @@ Embed の説明文に収める（UX 改善④）。実装は `services/sticky.py
 
 - `services/backup.py`（`discord` 非依存）に保存・取得・枠の管理・設定・期限判定を置き、
   `cogs/backup/` はスナップショットの組み立て（`cogs/ui.snapshot_payload`）・Embed・
-  コマンド・確認 View だけを持つ。`/setup` ダッシュボードの「今すぐ構成バックアップ」も
+  コマンド・確認 View だけを持つ。`/setup` Page 6 の「今すぐ構成バックアップ」も
   同じ `create_snapshot()` を通す（3 枠・サイズ上限を守る）。
 - スキーマ **v16**。`backups` に `kind`（既定 `manual`）・`created_by`・`payload_hash`（SHA-256）・
   `schema_version`（payload 形式 v2）・`role_count`・`channel_count`・`size_bytes` を追加し、
@@ -1981,13 +1996,13 @@ ON/OFF・削除（世代と処置の権限）・結果不明の表示・監査�
 
 #### 6. UI（`cogs/setup/`）
 
-- 完了ダッシュボードに **📋 機能チェックリスト** Button（`setup:dashboard:checklist`）を追加し、1 枚の Embed に
+- （第 20 弾で Page 7 の `setup:finish:checklist` に移行。旧 `setup:dashboard:checklist` は互換のため「✖ 閉じる」として残す。9.24）完了ダッシュボードに **📋 機能チェックリスト** Button（`setup:dashboard:checklist`）を追加し、1 枚の Embed に
   集計（必須 n/n 完了・状態ごとの件数）と 4 分類（基本・安全・案内・運用）の全機能を出す。Embed の上限（25 フィールド）に収めるため、
   分類ごとに 1 フィールドへまとめ、始め方は完了していない項目だけに添える。
-- チェックリスト画面の **🩺 一括プリフライトを実行**（`setup:checklist:preflight`）・**📋 チェックリストを読み直す**（`setup:checklist:refresh`）・**◀ ダッシュボードへ戻る**（`setup:checklist:dashboard`）は永続 View（`timeout=None`・固定 `custom_id`・`cog_load()` で `add_view`）。
-  押下のたびに `manage_guild`（または管理者）を検証する。戻る操作も **ephemeral のまま**ダッシュボードを描き直し、診断結果（ロール名・非公開チャンネル名）を共有メッセージへ出さない。
-  この 3 つは `defer()` の後に設定を読むため、**読み取りの失敗を interaction の失敗にしない**: 失敗したらこの人だけに見える形で理由と再試行の案内を出し、同じ View（戻るボタン）を残してもう一度押せるようにする
-  （戻る操作ではダッシュボードを描き直せなかったことを伝え、案内の更新自体に失敗しても例外にしない）。
+- チェックリスト画面の **🩺 一括プリフライトを実行**（`setup:checklist:preflight`）・**📋 チェックリストを読み直す**（`setup:checklist:refresh`）・**✖ 閉じる**（`setup:checklist:dashboard`）は永続 View（`timeout=None`・固定 `custom_id`・`cog_load()` で `add_view`）。
+  押下のたびに `manage_guild`（または管理者）を検証する。閉じる操作は **ephemeral のチェックリストだけ**を削除し、元の `/setup` メッセージ（Page 7）は残す。
+  この 3 つは `defer()` の後に設定を読むため、**読み取りの失敗を interaction の失敗にしない**: 失敗したらこの人だけに見える形で理由と再試行の案内を出し、同じ View（閉じるボタン）を残してもう一度押せるようにする
+  （閉じる操作で削除に失敗したときは、この人だけに見える案内へ切り替え、案内の更新自体に失敗しても例外にしない）。
 - **チェックリストとプリフライトは実行者だけに見える形（ephemeral）で開く**。ロール名・非公開のログチャンネル名が入るため、
   共有メッセージ（ダッシュボード）には件数の集計だけを出す（診断結果を公開チャンネルに出さない）。
   分類ごとに 1 フィールドへまとめ、950 文字を超える場合は `(1/2)` のように分割、1 項目は 300 文字で切る
@@ -2086,7 +2101,46 @@ ON/OFF・削除（世代と処置の権限）・結果不明の表示・監査�
 Web ダッシュボードからの同じチェックリスト表示、機能ごとの「その場で ON にする」導線（現在は既存コマンドへ案内）、
 警告（Warn）の累積オート処置（第 18 弾 `/warnrule`）との接続は、次の段で扱う。
 
+### 9.24 第 20 弾（実装済み: `/setup` の 7 ページ制再編 — `DashboardView` 廃止）
+
+ユーザーの「機能は削がないでページ数増やしたりしてほしい」「dashboardview はなしで前に戻ったり出来るようにしたらいいんじゃない？ dashboardview に出来ることはほかの setup ページでできるようにして」を受けて、`/setup` を **7 ページ制**へ再編した。旧 `DashboardView`（12 ボタン・5 行）は廃止し、**機能は 1 つも削らず**に各ページへ移植した。
+
+#### 1. ページ構成
+
+| Page | 画面 | 旧 `DashboardView` から移した機能 |
+| --- | --- | --- |
+| 1 | 基本 | `👁️ 一般コマンドの表示を切り替え`（`setup:dashboard:ephemeral`） |
+| 2 | ログ CH | `📝 ログチャンネル変更`（`setup:dashboard:log`） |
+| 3 | 管理者・除外ロール | `🛡️ 管理者/除外ロール変更`（`setup:dashboard:roles`） |
+| 4 | 隔離ロール | `🚨 隔離ロール変更`（`setup:dashboard:quarantine`） |
+| 5 | AI 監視 | `🤖 AI 設定変更`（`setup:dashboard:ai`） |
+| 6 | 便利機能 | `⚙️ 数値詳細(Modal)`・`💾 今すぐ構成バックアップ`・`🏆 レベル ON/OFF`・`👋 ウェルカム設定`（`setup:dashboard:numbers` / `backup` / `levels` / `welcome`） |
+| 7 | 完了 & 機能チェックリスト | `📋 機能チェックリスト`・`🔁 最初からやり直す`・`🌐 Web で開く`・プリセット変更（`setup:dashboard:checklist` / `restart` / `preset`） |
+
+- どのページにも「◀ 前へ / 次へ ▶」を置き、**設定を保存せずに** `setup_sessions` の `step` と下書きだけを更新して往復する。必須項目（プリセット・ログチャンネル・管理者/Mod ロール）の確認は Page 7 の「✅ 設定を保存して完了」でまとめて行う。
+- Page 6 の操作（数値詳細・バックアップ・レベル・ウェルカム）は**押した時点で保存**する（Page 1〜5 の下書きとは独立）。
+- Page 7 は設定一覧・保存・一括プリフライト・機能チェックリスト・最初からやり直す・Web リンクを 1 画面にまとめる。チェックリストとプリフライトは実行者だけに見える形（ephemeral）で開く（9.23）。
+- 2 回目以降の `/setup`（設定済み）は Page 7 を直接表示する。新規は Page 1 から。
+
+#### 2. 旧 `DashboardView` との互換
+
+- 既に投稿済みの旧メッセージが壊れないよう、旧 12 ボタンの `custom_id`（`setup:dashboard:*`）は `LegacyDashboardView`（`timeout=None`・`cog_load()` で `add_view`）がすべて受け、対応するページ・操作へ案内する。`DashboardView` クラス自体は廃止した。
+- 旧 `setup:checklist:dashboard` は「✖ 閉じる」として残し、ephemeral のチェックリストだけを削除する（元の `/setup` メッセージは残す）。旧「ダッシュボードへ戻る」の意味は、Page 7 へ戻る導線に置き換えた。
+- 旧 `setup:dashboard:levels` / `welcome` は、新しい Page 6 の操作と同じ処理を通す（レベル Cog のロック・ウェルカムの権限検証を迂回しない）。
+
+#### 3. レイアウト
+
+- 全ページを Discord の **1 メッセージ 5 行・1 行 5 コンポーネント**に収める。Page 1 は 2 行、Page 2〜4 は 3 行、Page 5 は 4 行、Page 6 は 3 行（数値・バックアップ／レベル・ウェルカム／前へ・次へ）、Page 7 は 5 行（保存／プリフライト・チェックリスト／前へ／やり直す／Web リンク）で、余裕を持たせる。
+- 旧 `DashboardView` の 5 行ぎゅうぎゅうを解消するため、Page 6 と Page 7 に分けた。Page 6 は「その場で実行する便利機能」、Page 7 は「確認・保存・診断」に分けている。
+
+#### 4. 実装とテスト
+
+- `cogs/setup/paging.py`（ページ順・`render_page`・`show_page`）・`views_pages.py`（Page 6/7・旧互換）・`views_checklist.py`（チェックリスト・数値 Modal）・`urls.py`（Web URL）を追加し、`views_dashboard.py` を廃止した。`cogs/README.md` も同じ PR で更新する。
+- `tests/test_setup_pages.py`（7 ページのボタン・行数・旧 12 ボタンの互換）・`tests/test_cogs_setup_guards.py`（権限ガード・ページ往復・旧互換）・`tests/test_setup_orchestrator.py`（保存後の Page 7 再描画・チェックリストを閉じる）を更新した。
+
 ---
+
+
 
 ## 10. ライセンス方針
 
@@ -2117,15 +2171,15 @@ Web ダッシュボードからの同じチェックリスト表示、機能ご�
 | --- | --- | --- | --- |
 | 1 | プリセットの具体的な数値 | **確定（2026-12-18）**。Heat 配点は invite 5.0 / everyone 4.0 / mass_mention 3.0 / similar 3.0 / cross_spam 6.0 / rapid 2.0 / emoji 2.0 / link 1.0、減衰 1.0/分。標準しきい値は delete 4.0 / warn 7.0 / timeout 12.0 / quarantine 18.0 / kick 26.0 / ban 34.0、プリセット倍率は ゆるめ 1.5 / 標準 1.0 / 厳格 0.65（しきい値に乗じる）。スパム判定は 大量メンション 5・絵文字 8・連投 5 件/8 秒・類似 0.9（直近 8 件）・ソルト除去後の核 10 文字以上で 0.8/包含 0.9・短い核 4 文字以上、分散スパムは 12 秒窓・類似/招待 3 人以上・通常 URL 4 人以上。レイドは 10 秒に 8 人・アカウント 3 日未満・アバター必須・不審な名前、Anti-Nuke は 10 秒窓で チャンネル/ロール 3・BAN/Kick 5・`administrator` 付与 1、タイムアウト 10 分。防衛レーダーは シグナル重み（25/8/25/25/15）・カテゴリ上限（30/30/25/15）・バンド（標準 30/60/85、ゆるめ 45/70/90、きびしめ 20/45/75）・減衰 24 時間・猶予 600 秒。**プリセットが切り替えるのは Heat しきい値の倍率のみ**で、レイド/Anti-Nuke のプリセット別差別化は 11.3 の拡張保留。`services/tuning.py` に集約し、ギルド単位の `overrides`（`⚙️ 数値詳細(Modal)`・Web）で上書きできる | 9.3・9.4・`services/tuning.py`・`services/heat.py`・`services/defense_radar.py` |
 | 2 | コマンドの引数・権限要件 | **確定**。コマンドごとの引数・必要な Discord 権限・確認 Button / Modal の要否・永続 View は [`cogs/README.md`](cogs/README.md) の各 Cog 詳細の表を正本とし、実装と同じ PR で更新する。`tests/test_structure.py` がハイブリッド性・日本語 description・引数の説明・`custom_id` の形式/一意性/カタログ記載/登録を検査する。履歴照会は `/history <member>`（管理者/Mod ロールまたは `manage_guild` / `administrator`）。破壊的操作は確認 Button（BAN / Kick / purge / lock）と理由 Modal、実行時に操作別の Discord 権限（`ban_members` / `kick_members` / `manage_messages` / `manage_channels`）を `ensure_action()` で再検証する | 9.2・`cogs/README.md`・`tests/test_structure.py` |
-| 3 | ドライラン / 本番の切替 | **確定**。導入直後の既定はドライラン **ON**（`tuning.DEFAULT_DRY_RUN = True`）、AI 専用ドライランも既定 ON、防衛レーダーは既定無効＋シャドウ運用（自動キック / BAN なし）。切替は `/setup` Step 1 のトグル・完了ダッシュボード・Web の設定画面。隔離ロールが設定される状態での OFF（隔離の実発動）は `ADMINISTRATOR` を要求し、保存トランザクション内で隔離ロールを再検証する（不適合なら解除を拒否）。切替は応答に変更前後を出し、詳細監査ログが ON のギルドでは `settings_update` に残る（専用のチャンネル通知は無い）。`dry_run` が抑止するのは検知からの**自動**処置（アンチスパム・JoinGate・`bot_guard`・警告エスカレーション・AI）だけで、手動コマンド（`/panic`・`/warn`・`/kick` など）はドライラン中も実行される | 9.1-3・9.5・`services/tuning.py`・`services/guild_settings.py` |
-| 4（一部） | 除外設定（ロール単位） | **確定**。除外ロールは `/setup` Step 3 の `RoleSelect`（Web からも設定可）で `guild_settings.exempt_role_ids` に保存し、アンチスパム（Heat）・JoinGate・AI モデレーション・`bot_guard`・警告エスカレーションの対象保護から外す参照用ロール（**防衛レーダーは共通設定を使わず、レーダー専用の `RadarSettings.exempt_role_ids` を `/radar` パネル・Web で別途設定する**）。管理者権限の根拠にはせず（`/help` の管理者表示にも使わない）、`@everyone`・`managed`・実行者より上位のロールは拒否する。残る個人・チャンネル・他 Bot 横断のホワイトリストとログ Embed からの追加 Button は 11.3 | 9.1-4・9.5 Step 3・`services/guild_settings.py`・`cogs/ui.py` |
+| 3 | ドライラン / 本番の切替 | **確定**。導入直後の既定はドライラン **ON**（`tuning.DEFAULT_DRY_RUN = True`）、AI 専用ドライランも既定 ON、防衛レーダーは既定無効＋シャドウ運用（自動キック / BAN なし）。切替は `/setup` Page 1 のトグル・Page 6・Web の設定画面。隔離ロールが設定される状態での OFF（隔離の実発動）は `ADMINISTRATOR` を要求し、保存トランザクション内で隔離ロールを再検証する（不適合なら解除を拒否）。切替は応答に変更前後を出し、詳細監査ログが ON のギルドでは `settings_update` に残る（専用のチャンネル通知は無い）。`dry_run` が抑止するのは検知からの**自動**処置（アンチスパム・JoinGate・`bot_guard`・警告エスカレーション・AI）だけで、手動コマンド（`/panic`・`/warn`・`/kick` など）はドライラン中も実行される | 9.1-3・9.5・`services/tuning.py`・`services/guild_settings.py` |
+| 4（一部） | 除外設定（ロール単位） | **確定**。除外ロールは `/setup` Page 3 の `RoleSelect`（Web からも設定可）で `guild_settings.exempt_role_ids` に保存し、アンチスパム（Heat）・JoinGate・AI モデレーション・`bot_guard`・警告エスカレーションの対象保護から外す参照用ロール（**防衛レーダーは共通設定を使わず、レーダー専用の `RadarSettings.exempt_role_ids` を `/radar` パネル・Web で別途設定する**）。管理者権限の根拠にはせず（`/help` の管理者表示にも使わない）、`@everyone`・`managed`・実行者より上位のロールは拒否する。残る個人・チャンネル・他 Bot 横断のホワイトリストとログ Embed からの追加 Button は 11.3 | 9.1-4・9.5 Page 3・`services/guild_settings.py`・`cogs/ui.py` |
 | 6 | 権限モデル | **確定**。サーバー管理者（Discord の `manage_guild` / `administrator` 等）を優先し、管理者/Mod ロール（`admin_role_ids`）はモデレーションと誤検知解除 Button（`ensure_moderator()`）に使える参照用ロール。`/setup` は `manage_guild` 以上（Mod ロールでは開けない）。操作別の Discord 権限（`kick_members` / `ban_members` / `manage_messages` / `manage_channels` / `moderate_members`）はコマンド時と確認 Button 押下時に再検証する。Bot オーナーは `@commands.is_owner()` のみ（`/cog` `/sync` `/restart` `/update`）。**Bot 管理者ロールの概念は置かない**。Web は `ADMINISTRATOR` / `MANAGE_GUILD`（またはオーナー）のギルドだけを操作対象にし、隔離ロール・ウェルカム自動付与ロール・ドライラン解除（隔離実発動）・logging/levels/starboard/sticky 設定は `ADMINISTRATOR` のみ | 9.5・9.8・`cogs/ui.py`・`cogs/owner.py`・`web/README.md` |
-| 7 | エラー通知・ログ設計 | **確定**。アプリのログは標準出力・標準エラー（`LOG_LEVEL` 既定 `INFO`）を systemd が `/var/log/discordbot/discordbot.log` へ追記し、logrotate で週次・8 世代（`copytruncate`）。ギルド向けの検知・監査・処罰ログは `/setup` Step 2 で設定する**非公開**の `log_channel_id` へ送り、設定時と送信直前に `@everyone` が閲覧できないことを再確認する（公開に変わっていたら送信を止め、詳細監査ログはサーバー所有者へ 6 時間に 1 回まで警告 DM）。送信直前の確認は経路で異なり、頻度の高い詳細監査ログ・検知ログは Gateway キャッシュの権限で判定（`private_log_channel_problem()`）、処罰ログ・チケット Transcript などは `fetch_channel()` で取り直して確認する（`docs/SECURITY_OPERATIONS.md` T8）。Anti-Nuke 検知は Bot オーナーへ DM（＋設定時は非公開ログチャンネルにも同じ Embed）。詳細監査ログの本文は既定 OFF、保持は 1〜30 日（既定 14 日）で、記録時・起動時・1 時間ごとに期限切れを削除。コマンドのエラーは実行者に見える Embed で返し、例外全文はチャンネルに出さない | 9.2・9.3・9.12・`deploy/README.md`・`deploy/logrotate-discordbot`・`services/logging.py` |
+| 7 | エラー通知・ログ設計 | **確定**。アプリのログは標準出力・標準エラー（`LOG_LEVEL` 既定 `INFO`）を systemd が `/var/log/discordbot/discordbot.log` へ追記し、logrotate で週次・8 世代（`copytruncate`）。ギルド向けの検知・監査・処罰ログは `/setup` Page 2 で設定する**非公開**の `log_channel_id` へ送り、設定時と送信直前に `@everyone` が閲覧できないことを再確認する（公開に変わっていたら送信を止め、詳細監査ログはサーバー所有者へ 6 時間に 1 回まで警告 DM）。送信直前の確認は経路で異なり、頻度の高い詳細監査ログ・検知ログは Gateway キャッシュの権限で判定（`private_log_channel_problem()`）、処罰ログ・チケット Transcript などは `fetch_channel()` で取り直して確認する（`docs/SECURITY_OPERATIONS.md` T8）。Anti-Nuke 検知は Bot オーナーへ DM（＋設定時は非公開ログチャンネルにも同じ Embed）。詳細監査ログの本文は既定 OFF、保持は 1〜30 日（既定 14 日）で、記録時・起動時・1 時間ごとに期限切れを削除。コマンドのエラーは実行者に見える Embed で返し、例外全文はチャンネルに出さない | 9.2・9.3・9.12・`deploy/README.md`・`deploy/logrotate-discordbot`・`services/logging.py` |
 | 8 | セキュリティ設計 | **確定（[`docs/SECURITY_OPERATIONS.md`](docs/SECURITY_OPERATIONS.md) が正本）**。脅威モデル（T1〜T14）、秘密情報（`DISCORD_TOKEN`・`DISCORD_CLIENT_SECRET`・`SESSION_SECRET`・`JEV_API_KEY`・`DASHBOARD_DEV_TOKEN`・`HEALTHCHECK_COOKIE`・`.session_secret`（既定 `data/.session_secret`。書けない環境は `app_meta` にフォールバック）・`web_sessions`）の管理とローテーション・失効手順、インシデントの初動・復旧・通知基準、定例チェックを定義した。トークン類は `.env`（`0600`・Git 管理外）だけに置き、セッションのアクセストークンは AES-256-GCM（`enc:v2:`）＋HKDF-SHA256 で暗号化、Cookie は約 90 バイトの署名付き `session_id`（12 時間）。危険操作は確認 Button＋理由 Modal、`/backup restore` はサーバーオーナー限定＋確認 Button＋バックアップ ID の手入力 Modal、`/backup delete` はサーバーオーナー限定＋確認 Button。誤検知解除は検知ログの Button（1 回限り・Heat リセット・新しい検知があれば Discord 処置は自動解除しない）と Web の検知解除（検知解除と Heat リセットのみ）。レート制限は Web の IP 単位（全体 600 回/分・認証パス 20 回/分）・本文 1MB 上限・AI のギルド別 12 回/60 秒と月次 $4.70 予算。送信は `AllowedMentions.none()`。詳細は同文書と 9.8・9.10 | [`docs/SECURITY_OPERATIONS.md`](docs/SECURITY_OPERATIONS.md)・9.8・9.10・`services/sessions.py`・`web/README.md`・`.env.example` |
 | 10 | コマンド同期方式 | **確定**。通常は**グローバル同期**（Bot オーナーの `/sync` が `DEV_GUILD_ID` 設定時は開発ギルドへ先に同期し、続けてグローバル同期する）。`DEV_GUILD_ID` を設定した開発環境では起動時（`setup_hook()`）に `copy_global_to` で開発ギルドへ即時同期する。`DEV_GUILD_ID` なしの新規環境では、初回に Bot オーナーが `.!sync` / `/sync` で登録する | 第 4 章・第 7 章・`main.py`・`cogs/owner.py`・`README.md` |
 | 12 | 多言語対応 | **確定（日本語のみ）**。コマンド description・引数説明・応答・ヘルプ・ログ・Web 画面は日本語で提供し、i18n の仕組みは持たない。新しいコマンドも日本語の description と引数説明を付ける（`tests/test_structure.py` が検査）。英語併記・i18n は将来の拡張とする | 第 4 章・`tests/test_structure.py` |
-| 13 | 隔離ロールの仕様 | **確定**。自動作成は名前 `隔離`（`tuning.QUARANTINE_ROLE_NAME`）、ロール全体の権限は `send_messages`・`send_messages_in_threads` を拒否（色は Discord 既定、他の権限は付けない）。付与時に全テキストチャンネルへ `send_messages`・`send_messages_in_threads`・`add_reactions`・`speak`・`create_public_threads`・`create_private_threads` の拒否上書きを入れ、閲覧（`view_channel`）は残す。同名の `隔離` ロールが既にある場合は権限・チャンネル上書き・Bot 階層・管理者/除外ロールとの重なりを検証して適合するときだけ再利用する。設定後も不適合になった場合は隔離を使わずタイムアウト（10 分）で代用。手動で用意したロールとの併用は同じ検証で可能。ロール名・色のカスタマイズは未対応 | 9.5 Step 4・`services/tuning.py`・`cogs/antiraid/`・`cogs/setup/` |
-| 14 | ウィザードの中断・タイムアウト | **確定**。進行状態は `message.id` ごとに `setup_sessions`（`step`・`draft`・`updated_at`）へ保存し、再起動後も同じメッセージから続きを再開できる。確定値は保存操作のときだけギルド設定に入る。最終更新から 24 時間（`tuning.SETUP_SESSION_TTL_HOURS`）を過ぎたセッションは `cogs/setup/` の `cog_unload()`（終了・再読み込み時）で掃除する（定期タスクではない）。「🔁 最初からやり直す」は基準を置き直して Step 1 からやり直す。同じギルドで別の管理者が同時に操作した場合は、メッセージごとの下書きと差分の部分適用（ギルド単位ロック・保存直前の再読込）で巻き戻しを防ぐ | 9.5・`services/setup_sessions.py`・`services/setup_apply.py`・`cogs/setup/` |
+| 13 | 隔離ロールの仕様 | **確定**。自動作成は名前 `隔離`（`tuning.QUARANTINE_ROLE_NAME`）、ロール全体の権限は `send_messages`・`send_messages_in_threads` を拒否（色は Discord 既定、他の権限は付けない）。付与時に全テキストチャンネルへ `send_messages`・`send_messages_in_threads`・`add_reactions`・`speak`・`create_public_threads`・`create_private_threads` の拒否上書きを入れ、閲覧（`view_channel`）は残す。同名の `隔離` ロールが既にある場合は権限・チャンネル上書き・Bot 階層・管理者/除外ロールとの重なりを検証して適合するときだけ再利用する。設定後も不適合になった場合は隔離を使わずタイムアウト（10 分）で代用。手動で用意したロールとの併用は同じ検証で可能。ロール名・色のカスタマイズは未対応 | 9.5 Page 4・`services/tuning.py`・`cogs/antiraid/`・`cogs/setup/` |
+| 14 | ウィザードの中断・タイムアウト | **確定**。進行状態は `message.id` ごとに `setup_sessions`（`step`・`draft`・`updated_at`）へ保存し、再起動後も同じメッセージから続きを再開できる。確定値は保存操作のときだけギルド設定に入る。最終更新から 24 時間（`tuning.SETUP_SESSION_TTL_HOURS`）を過ぎたセッションは `cogs/setup/` の `cog_unload()`（終了・再読み込み時）で掃除する（定期タスクではない）。「🔁 最初からやり直す」は基準を置き直して Page 1 からやり直す。同じギルドで別の管理者が同時に操作した場合は、メッセージごとの下書きと差分の部分適用（ギルド単位ロック・保存直前の再読込）で巻き戻しを防ぐ | 9.5・`services/setup_sessions.py`・`services/setup_apply.py`・`cogs/setup/` |
 
 | 5 | SQLite テーブル設計・バックアップ / マイグレーション方針 | 全 62 テーブル（`SCHEMA_VERSION = 31`）のスキーマを `services/database.py` に定義し、`aiosqlite` で非同期にアクセスする。接続時に `PRAGMA journal_mode=WAL`・`busy_timeout=5000`・`foreign_keys=ON` を設定し、`MIGRATIONS` の版付きマイグレーションで既存 DB を移行する。書き込みは `Database.transaction()`（`BEGIN IMMEDIATE` 〜 `commit()` / `rollback()`）で接続単位に排他し、バックアップは `backup_to()`（独立した接続の `VACUUM INTO`、Bot を止めない）で取得する。**バックアップの正式な運用基準は、`deploy/backup.sh` による毎日 1 回（4:17・サーバーの静かな時間帯）の自動実行と 14 世代保持（既定 `KEEP=14`）**とし、cron は `deploy/backup-cron.example` をそのまま使う（日次バックアップの cron は自動デプロイとは別に必ず入れる）。保存先・世代数・対象 DB は環境変数で変えられるが、既定値を正式基準とする。`-wal` / `-shm` は `VACUUM INTO` が一貫したスナップショットを取るため個別にコピーせず、復旧は `deploy/README.md` の手順（戻してから `PRAGMA quick_check`）に従う。SD カード故障に備えた外付け保存先の推奨も同 README に置く | 第 2 章・`deploy/backup.sh`・`deploy/backup-cron.example`・`deploy/README.md`・`services/README.md` |
 
@@ -2148,6 +2202,7 @@ Web ダッシュボードからの同じチェックリスト表示、機能ご�
 
 | 日付 | 決定内容 |
 | --- | --- |
+| 2026-12-19 | **`/setup` を 7 ページ制へ再編し、旧 `DashboardView` を廃止（9.24）**。ユーザーの「機能は削がないでページ数増やしたりしてほしい」「dashboardview はなしで前に戻ったり出来るようにしたらいいんじゃない？ dashboardview に出来ることはほかの setup ページでできるようにして」を受けて、Page 1 基本 / Page 2 ログ CH / Page 3 管理者・除外ロール / Page 4 隔離ロール / Page 5 AI 監視 / Page 6 便利機能 / Page 7 完了 & 機能チェックリストの 7 ページに再編した。各ページは「◀ 前へ / 次へ ▶」で設定を保存せずに往復でき、必須項目の確認は Page 7 の保存時にまとめて行う。旧 12 ボタンの機能はすべて各ページへ移植し、Page 6 の便利機能（数値詳細・バックアップ・レベル・ウェルカム）は押した時点で保存する。既に投稿済みの旧 `setup:dashboard:*` は `LegacyDashboardView` が受け、対応するページ・操作へ案内する（`setup:checklist:dashboard` は「✖ 閉じる」として残す）。実装は `cogs/setup/paging.py`・`views_pages.py`・`views_checklist.py`・`urls.py` に分け、`views_dashboard.py` を削除した。`cogs/README.md`・`tests/test_setup_pages.py`・`tests/test_cogs_setup_guards.py`・`tests/test_setup_orchestrator.py` を同時に更新 |
 | 2026-12-18 | **第 11 章の棚卸し（判断待ち 10 項目の確定・拡張保留の明確化）とセキュリティ運用基準・実機リハーサル記録テンプレートの作成**。SPEC 11.3 に残っていた #1〜#14 を現行実装（`cogs/`・`services/`・`web/`・`deploy/`）と突き合わせ、(1) 実装・合意済みの #1（プリセット数値）・#2（コマンドの引数・権限＝`cogs/README.md` が正本）・#3（ドライラン既定 ON・切替）・#4 の一部（ロール単位の除外）・#6（権限モデル）・#7（ログ・通知）・#8（セキュリティ設計）・#10（コマンド同期）・#12（日本語のみ）・#13（隔離ロール）・#14（ウィザードの中断・同時操作）を確定して 11.2 へ移し、本文（9.1〜9.5・9.8）の「第 11 章で詰める」という記述を 9.4 の確定値と実装に合わせた。(2) 未実装の将来拡張は #1 のプリセット別レイド/Anti-Nuke 差別化と #4 の個人・チャンネル・他 Bot 横断ホワイトリスト／ログ Embed の追加 Button の 2 点で、11.3 に現行の代替（機能別の除外設定・検知ログの誤検知解除 Button・ドライラン既定 ON）と安全側の暫定動作を明記した。(3) 新規 [`docs/SECURITY_OPERATIONS.md`](docs/SECURITY_OPERATIONS.md) に脅威モデル（T1〜T14）・秘密情報の管理とローテーション手順（`DISCORD_TOKEN`・`DISCORD_CLIENT_SECRET`・`SESSION_SECRET`・`JEV_API_KEY`・`DASHBOARD_DEV_TOKEN`・`web_sessions` の一括失効）・インシデントの初動／復旧／通知基準・定例チェックをまとめ、`README.md`・`SPEC.md` 11.2 #8・`deploy/README.md` から相互参照した。(4) [`deploy/REHEARSAL_LOG.md`](deploy/REHEARSAL_LOG.md) に実機の初期導入・systemd 再起動・手動／自動更新・バックアップと復元・死活監視の演習記録テンプレート（結果・復旧所要時間・秘密を書かないルール・自動テストの成功を実機実績にしない旨）を追加し、`deploy/README.md`・`README.md` から参照した。(5) 実機リハーサルと秘密ローテーションの実地演習は未実施のため 11.1（A1・A2）に残した。`services/tuning.py`・`README.md`・`services/README.md` の「暫定」「第 11 章の決定後」の記述も確定に合わせて更新し、`tests/test_doc_sync.py` に新規文書の存在と参照の検査を追加した |
 | 2026-12-18 | **CodeQL のオープンリダイレクト警告 188 件を解消（`py/url-redirection` 185 件・`py/incomplete-url-substring-sanitization` 3 件）**。`web/app.py` に `_safe_redirect_url()` と `_redirect()` を追加し、画面内の 302 リダイレクトを `_redirect()` 経由に統一した。`_safe_redirect_url()` は `/` 始まりで `//`・バックスラッシュ・制御文字を含まず、`urlsplit` の scheme/netloc が空の相対パスだけを通して `path`/`query` から組み直す（不正時は警告ログを残して既定の `/`、未ログイン案内は `/login` へフォールバックし、`default` 自体も同じ基準で検証して不正なら `/` に戻す）。外部の Discord 認可 URL（`oauth.authorize_url(state)`）だけは対象外。テスト 3 件は `urlsplit` の scheme/hostname 厳密比較・定数比較へ変更し、回帰テスト `tests/test_web_redirect_safety.py` を追加した |
 | 2026-12-18 | **評価 MD 改善計画 修正案 8 第 1 弾: `/api/status` の `ready` 鮮度改善と設定検証のサービス層整理**。(1) `services/bot_bridge.py` に `snapshot_status()`・`snapshot_age_seconds()`・`snapshot_is_stale()` と `SNAPSHOT_TTL_SECONDS = 90`（更新周期 `SNAPSHOT_REFRESH_SECONDS = 20`）を追加。最終更新が 90 秒を超えて途絶えたスナップショットは `stale: true`・実効 `ready: false`（生の値は `snapshot_ready`）を返す（境界は TTL ちょうどまで新鮮、更新時刻が読めない場合は fail-closed で stale。経過時間は壁時計の巻き戻りに影響されないよう `time.monotonic()` で判定し、`now` 注入はテスト用に残す）。ゲートウェイ接続は `main.DiscordBot` の `on_ready` / `on_resumed` / `on_disconnect`（と `close`）が `set_gateway_connected()` でライブ状態を即時更新し（20 秒の更新を待たない。RESUME 完了前は `false` のまま）、`gateway_connected: false` は実効 `ready: false`。`/api/status` は `ready` / `snapshot_ready` / `stale` / `age_seconds` / `gateway_connected` / `latency_ms` / `updated_at` / `uptime_seconds` / `guild_count` を返し、ダッシュボードの概要・統計 API も同じ実効 `ready` を使う。`deploy/healthcheck.sh` は `stale` を「Bot の状態が古くなっています」と区別して失敗にする。(2) `services/settings_validation.py` を新設し、ID・数値・ID 配列（Web 用・保存層用・除外チャンネル用）・数値の上書き（`clean_overrides` / `validate_overrides`）・プリセット切替時のしきい値正規化（`normalize_preset_thresholds`）・AI 設定の範囲検証（`check_ai_*` / `validate_ai_thresholds`）・設定ペイロードの純粋検証（`parse_guild_settings_payload`）・`/setup` 数値 Modal の入力検証（`parse_heat_inputs`）を集約した。`web/app.py`（既存名 `_require_int` 等は import で互換維持）・`services/guild_settings.py`（既存名を再輸出）・`services/logging.py` / `services/levels.py`・`cogs/setup.py` が同じ基準を使う。既存の挙動・API 契約・エラーメッセージは維持。(3) `tests/test_status_freshness.py`・`tests/test_settings_validation.py`・`tests/test_healthcheck_status.py` を追加 |

@@ -192,7 +192,7 @@ class WelcomeSetupView(discord.ui.View):
         await interaction.response.send_modal(WelcomeMessagesModal(self.bot, settings))
 
     @discord.ui.button(
-        label="◀ ダッシュボードへ戻る",
+        label="◀ 便利機能へ戻る",
         style=discord.ButtonStyle.secondary,
         custom_id="setup:welcome:back",
         row=2,
@@ -201,14 +201,13 @@ class WelcomeSetupView(discord.ui.View):
         if not await ensure_setup_operator(interaction):
             return
         assert interaction.guild is not None
-        # ダッシュボードの集計を読む前に応答を確定させる（3 秒の期限切れ対策）。
+        # Page 6 の集計を読む前に応答を確定させる（3 秒の期限切れ対策）。
         await interaction.response.defer()
-        # ダッシュボード View はこのモジュールの View を参照するため、循環 import を避けて
+        # Page 6 の View はこのモジュールの View を参照するため、循環 import を避けて
         # 戻るときだけ取り込む。
-        from .views_dashboard import _dashboard_message
+        from . import paging
 
-        embed, view = await _dashboard_message(self.bot, interaction.guild)
-        await interaction.edit_original_response(embed=embed, view=view)
+        await paging.show_page(interaction, self.bot, 6, deferred=True)
 
     async def _on_channel(self, interaction: discord.Interaction) -> None:
         if not await ensure_setup_operator(interaction):

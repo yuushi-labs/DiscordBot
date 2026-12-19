@@ -60,6 +60,7 @@ _reasons_still_valid = setup_apply.reasons_still_valid
 _ITEM_LABELS: dict[str, str] = {
     "preset": "プリセット",
     "dry_run": "お試し監視（ドライラン）",
+    "ephemeral_public_commands": "一般コマンドの返信表示",
     "log_channel_id": "ログチャンネル",
     "admin_role_ids": "管理者/Mod ロール",
     "exempt_role_ids": "除外ロール",

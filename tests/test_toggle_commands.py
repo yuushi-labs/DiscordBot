@@ -390,8 +390,8 @@ async def test_backup_auto_toggle_reports_before_after(bot, db):
 # --------------------------------------------------------------------------- #
 # /setup
 # --------------------------------------------------------------------------- #
-def test_dashboard_shows_levels_and_welcome_state():
-    embed = setup_cog.dashboard_embed(
+def test_completion_page_shows_levels_and_welcome_state():
+    embed = setup_cog.completion_embed(
         setup_cog.GuildSettings(guild_id=GUILD),
         levels=levels_service.LevelConfig(guild_id=GUILD, enabled=True),
         welcome=welcome_service.WelcomeSettings(guild_id=GUILD, channel_id=CHANNEL, enabled=False),
@@ -401,9 +401,9 @@ def test_dashboard_shows_levels_and_welcome_state():
     assert "ウェルカム" in text and f"<#{CHANNEL}>" in text
 
 
-def test_dashboard_and_welcome_views_expose_the_new_buttons():
-    dashboard = {child.custom_id for child in setup_cog.DashboardView(bot=None).children if child.custom_id}
-    assert {"setup:dashboard:levels", "setup:dashboard:welcome"} <= dashboard
+def test_page6_and_welcome_views_expose_the_new_buttons():
+    page6 = {child.custom_id for child in setup_cog.Step6View(bot=None).children if child.custom_id}
+    assert {"setup:features:levels", "setup:features:welcome"} <= page6
 
     welcome = {child.custom_id for child in setup_cog.WelcomeSetupView(bot=None).children if child.custom_id}
     assert {"setup:welcome:toggle", "setup:welcome:channel", "setup:welcome:message"} <= welcome
