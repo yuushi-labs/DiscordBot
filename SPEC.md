@@ -741,7 +741,7 @@ AI に送るのは「ローカル判定で何も検知しなかった投稿」�
 チャンネルの下部に残る固定メッセージ（スティッキー）を、新着が落ち着いたタイミングで
 貼り直す。投稿は Embed（見出し「📌 固定メッセージ」・フッター案内）で行い、本文は
 Embed の説明文に収める（UX 改善④）。実装は `services/sticky.py`（設定・登録・再投稿の判定・DB 操作）と
-`cogs/sticky.py`（メッセージ受信・デバウンス・送信/削除・コマンド）。スキーマ **v15（その後 v20 のロールパネル専用 ID・v21 の復元リンク・v22 のチケットパネル本文まで進んでいる）**
+`cogs/sticky/`（メッセージ受信・デバウンス・送信/削除・コマンド）。スキーマ **v15（その後 v20 のロールパネル専用 ID・v21 の復元リンク・v22 のチケットパネル本文まで進んでいる）**
 （`sticky_config` / `sticky_messages`）。
 
 #### 1. ギルドごとの明示 opt-in（既定 OFF）
@@ -866,7 +866,7 @@ Embed の説明文に収める（UX 改善④）。実装は `services/sticky.py
   `/embed` の別投稿と取り違えない）。
 - スティッキーの送信・更新、およびコマンドの返信は、すべて
   `allowed_mentions=discord.AllowedMentions.none()` を明示する。`@everyone` / `@here` /
-  ロール / ユーザーへの誤爆メンションは起きない（`tests/test_sticky.py` が `cogs/sticky.py` を
+  ロール / ユーザーへの誤爆メンションは起きない（`tests/test_sticky.py` が `cogs/sticky/` を
   AST で検査し、`send` に `AllowedMentions.none()` が無ければ落とす）。
 - 一覧・結果表示に本文を出すときは `escape_mentions` / `escape_markdown` と長さ制限を通す。
 - スラッシュの保留（`defer`）は `ephemeral=True` で行い、返信は `interaction.followup` を
@@ -880,7 +880,7 @@ Embed の説明文に収める（UX 改善④）。実装は `services/sticky.py
 #### 6. アーキテクチャ・コマンド
 
 - `services/sticky.py` は `discord` を import しない（将来の Web ダッシュボードと共有）。
-  `cogs/sticky.py` は Discord のイベント受信・送信/削除・Embed・コマンドだけを持つ。
+  `cogs/sticky/` は Discord のイベント受信・送信/削除・Embed・コマンドだけを持つ。
 - `/sticky status` `toggle [state]` `set <text> [channel]` `remove [channel]` `list`
   `interval [debounce] [min_interval]` `pause [channel]` `resume [channel]`（すべて
   `administrator`、`.!` でも可）。`remove` だけ確認 Button を使う永続 View を持つ。

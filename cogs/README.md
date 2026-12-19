@@ -31,7 +31,7 @@
 | `cogs/backup/` | サーバー構成バックアップ: スナップショットの作成・一覧・詳細・削除・復元プレビュー（ドライラン差分）・**安全モード復元**と定期自動保存（最大3枠・既定OFF） | `.!backup`（引数なし＝create）`/backup create` `list` `show` `preview` `diff` `restore` `delete` `auto status` `auto toggle` `auto interval` | あり（削除・復元の確認 Button・復元 ID 入力 Modal） | 依存: `services/backup`・`services/view_state`・`services/logging`（作成・削除・設定変更・自動保存・復元の監査記録）。作成・一覧・詳細・プレビュー・定期設定は `manage_guild`、削除と復元は**サーバーオーナー限定**（実行直前の再確認＋確認 Button）。1 時間ごとの `tasks.loop` で期限到来ギルドだけ自動保存。手動は自動で消さず、3 枠が手動で埋まれば見送り（理由を設定状態・監査記録に残す）。`preview`/`diff` は `services/backup.build_preview()` の純粋計算だけで、サーバーにも DB にも書き込まない。 構成: `cogs/backup/` パッケージ（`__init__.py`＝エントリポイント兼再輸出・`cog.py`・`base.py`・`constants.py`・`formatting.py`・`values.py`・`preview.py`・`embeds.py`・`restore.py`・`views.py`・`audit.py`・`commands_snapshot.py`・`commands_restore.py`・`commands_auto.py`・`auto_save.py`） |
 | `cogs/logging.py` | 詳細監査ログ: ギルドごとの明示 opt-in（既定 OFF）で、削除・編集・参加/退出・処罰・構成変更・Bot 設定変更を非公開ログチャンネルへ記録 | `.!logging`（引数なし）`/logging status` `toggle` `channel` `content` `retention` `exclude` `include` `test`（すべて `administrator`） | なし | 依存: `services/logging`。ログ送信先は `@everyone` が閲覧できるチャンネルを拒否し、送信直前にも再確認（公開なら送らず警告）。本文は既定 OFF。1 時間ごとに保持期限のクリーンアップ |
 | `cogs/levels.py` | レベル・XP: メッセージで XP を貯めてレベルアップ。ランキング（`/rank` `/leaderboard`）とレベルに応じた報酬ロール | `.!levels`（引数なし）`/levels status` `toggle` `cooldown` `xprange` `channel` `notify` `reward`（`type:list|add|remove`）`addxp` `setxp` `reset`（すべて `administrator`）／`/rank [member]` `/leaderboard [page]`（全員） | あり（XP リセットの確認 Button） | 依存: `services/levels`・`services/role_validation`・`services/view_state`・`services/logging`（報酬スキップの監査記録）。ギルドごとの opt-in（既定 OFF）。メッセージごとに DB へ書かず、20 秒ごとと `cog_unload()` でまとめて書き込む。報酬ロールは付与のたびに危険権限・Bot 階層・`managed`/`@everyone`・予約ロールを再検証 |
-| `cogs/sticky.py` | スティッキーメッセージ: チャンネルの下部に残る固定メッセージ。新着のたびにデバウンスと再投稿間隔の下限を守って貼り直す | `.!sticky`（引数なし）`/sticky status` `toggle` `set` `remove` `list` `interval` `pause` `resume`（すべて `administrator`） | あり（削除の確認 Button） | 依存: `services/sticky`・`services/view_state`・`services/logging`（管理操作の監査記録）。ギルドごとの opt-in（既定 OFF）。チャンネルごとのロックとタスクで二重投稿を防ぎ、貼り直した ID を DB に永続化。チャンネル削除・権限喪失時は自動で停止（理由を記録）。Embed 投稿のため `リンクの埋め込み` 権限も投稿前に確認する。送信はすべて `AllowedMentions.none()`。Web ダッシュボードからの登録・本文変更・再開・解除は `web_sync` / `web_delete`（`/sticky` と同じ貼り直しの予約・投稿削除）を通す |
+| `cogs/sticky/` | スティッキーメッセージ: チャンネルの下部に残る固定メッセージ。新着のたびにデバウンスと再投稿間隔の下限を守って貼り直す | `.!sticky`（引数なし）`/sticky status` `toggle` `set` `remove` `list` `interval` `pause` `resume`（すべて `administrator`） | あり（削除の確認 Button） | 依存: `services/sticky`・`services/view_state`・`services/logging`（管理操作の監査記録）。ギルドごとの opt-in（既定 OFF）。チャンネルごとのロックとタスクで二重投稿を防ぎ、貼り直した ID を DB に永続化。チャンネル削除・権限喪失時は自動で停止（理由を記録）。Embed 投稿のため `リンクの埋め込み` 権限も投稿前に確認する。送信はすべて `AllowedMentions.none()`。Web ダッシュボードからの登録・本文変更・再開・解除は `web_sync` / `web_delete`（`/sticky` と同じ貼り直しの予約・投稿削除）を通す。構成: `cogs/sticky/` パッケージ（`__init__.py`＝エントリポイント兼再輸出・`cog.py`・`base.py`・`constants.py`・`formatting.py`・`messages.py`・`views.py`・`cache.py`・`reconcile.py`・`posting.py`・`admin_actions.py`・`web.py`・`responses.py`・`settings.py`・`commands.py`） |
 | `cogs/starboard.py` | スターボード: リアクション（既定 ⭐）を集めたメッセージを、指定した転載先チャンネルへ Embed で紹介する | `.!starboard`（引数なし）`/starboard status` `toggle` `channel` `threshold` `emoji` `allow` `disallow` `list`（すべて `administrator`） | なし（確認ボタンを使わない） | 依存: `services/starboard`・`services/logging`（設定・管理操作の監査記録）。ギルドごとの opt-in（既定 OFF）。転載対象は明示許可制で、許可の設定時・リアクション受信時・転載の実行直前に公開（`@everyone` が閲覧可能）かつ非 NSFW かを検証。自己スターと Bot は数えず、転載は 1 メッセージ 1 件（メッセージ単位ロック＋DB の確保 → 記録）。送信はすべて `AllowedMentions.none()` |
 | `cogs/antiraid/` | 荒らし対策: Heat 式アンチスパム（ソルト対策・分散スパム）・JoinGate・`/panic`・Anti-Nuke・不正な Bot 追加/外部 Bot・Webhook 監視 | `/panic on` `/panic off` `/antiraid status` `/antibot` | あり（検知ログの誤検知解除 Button・緊急ロックダウン確認/解除パネル） | 依存: `services/heat`・`antispam`・`raid`・`antinuke`・`bot_guard`・`detections`・`lockdown`・`slowmode`・`view_state`・`punishment_notice`。処罰時は対象へ理由付き DM。隔離ロールの付与直前にも危険権限・チャンネル上書き・Bot 階層を再検証し、不適合ならタイムアウトで代用。不正な Bot 追加は監査ログの対象 ID 一致（今回の参加時刻以降）で実行者を特定し、オーナー・管理者（`administrator` / `manage_guild`）・管理者/Mod ロール・除外ロールだけを正規として通す。許可外の Bot 本体は実行者を特定できなくても停止し、実行者へのタイムアウト・ロール剥離は特定できたときだけ行う。構成: `cogs/antiraid/` パッケージ（`__init__.py`＝エントリポイント兼再輸出・`cog.py`・`base.py`・`constants.py`・`helpers.py`・`embeds.py`・`views_release.py`・`panic.py`・`slowmode_restore.py`・`notifications.py`・`bot_add_guard.py`・`webhook_guard.py`・`actions.py`・`ai_review.py`・`spam.py`・`join_guard.py`・`anti_nuke.py`・`commands.py`）。 |
 | `cogs/radar.py` | サーバー防衛レーダー（第 1 弾）: 新規参加者のシグナルを根拠付きで集約・スコア化し、確信度バンド（低 / 中 / 高）ごとの動作（記録のみ / 要確認キュー / 追加の認証 / 隔離 / タイムアウト）を設定する | `/radar`（パネル）`/radar panel` `/radar status` `/radar queue` `/radar preset` `/radar shadow` `/radar band`（すべて `manage_guild`） | あり（設定パネル・プリセット Select・要確認キューの承認 / 問題なし / 詳細根拠 Button・バンド編集 Modal） | 依存: `services/defense_radar`・`services/guild_settings`・`services/lockdown`（優先順位）・`services/verify`（優先順位）・`services/logging` は使わず `radar_audit_logs`。**既定は無効（明示 opt-in）＋シャドウ運用**で、シャドウ中は記録・キュー・フィードバックのみ（自動処置なし）。**自動キック / 自動 BAN は無い**。優先順位は `antiraid` ロックダウン ＞ `verify` ＞ 防衛レーダー ＞ 警告エスカレーションで、上の機能が動いている間は証拠の追記だけ。同じユーザー・同じ時間窓は 1 件のインシデントに集約し（一意索引）、隔離 / タイムアウト中は時間を積み増さない。パネル・キューのボタンは `message_id` からインシデントを引く（`custom_id` に動的な値を埋めない）。設定は Web の `/guilds/{id}/radar` と同じ |
@@ -380,11 +380,30 @@
 - **メンション**: レベルアップ通知だけ本人へのメンションを許可し（`AllowedMentions(users=True, everyone=False, roles=False)`）、それ以外は `AllowedMentions.none()`。表示名は `escape_mentions` / `escape_markdown` を通す。
 - **リセット**: XP とレベルだけを削除し、付与済みの報酬ロールは外さない。押下時は `administrator` を再検証し、`view_states` の状態遷移で二重実行を防ぐ（失敗時は `pending` に戻して再試行できる）。
 
-## cogs/sticky.py — スティッキーメッセージ
+## cogs/sticky/ — スティッキーメッセージ
 
 - **機能概要**: チャンネルの下部に残る固定メッセージ（スティッキー）を登録し、新着が落ち着いたら貼り直す。ギルドごとの明示 opt-in（既定 OFF）で、OFF のギルドではメッセージを受けてもタイマーを立てない。本文は管理者が設定し、`@everyone` などの誤爆メンションは起きない（`AllowedMentions.none()`）。
-- **ロード方法**: 常時ロード。`cog_load()` で削除確認 View を `bot.add_view()` に登録し、`cog_unload()` で保留中のデバウンスタイマーをすべて取り消す。
+- **ロード方法**: 常時ロード。拡張名は従来どおり `cogs.sticky`（パッケージの `cogs/sticky/__init__.py` が `setup(bot)` を提供し、`cog.py` の `Sticky` Cog を登録する）。`cog_load()` で削除確認 View を `bot.add_view()` に登録し、`cog_unload()` で保留中のデバウンスタイマーをすべて取り消す。
 - **依存**: `services/sticky`・`services/view_state`・`services/logging`（管理操作の監査記録）・`services/timeutil`。
+- **構成**: 機能境界ごとに Mixin を分け、`cog.py` の `Sticky` が合成する（`base.py` は `TYPE_CHECKING` の型だけ、`__init__.py` が従来の `cogs.sticky` の公開名・定数・`setup(bot)` を再輸出する）。
+
+| モジュール | 役割 |
+| --- | --- |
+| `cogs/sticky/__init__.py` | 拡張のエントリポイント（`setup(bot)`）と、従来 `cogs.sticky` から参照していた名前の再輸出（既存の import・テストとの互換） |
+| `cogs/sticky/cog.py` | `Sticky` Cog（Mixin の合成・削除確認 View の登録・保留中タスクの停止） |
+| `cogs/sticky/base.py` | Mixin が共有する状態と、Mixin 間で呼び合うメソッドの型宣言（実行時は宣言のみ） |
+| `cogs/sticky/constants.py` | キャッシュ TTL・照合の上限・Embed の見出し／フッター・確認の種別（`sticky_remove`） |
+| `cogs/sticky/formatting.py` | Embed に出す文字列の整形（`_safe_text` / `_mention_channel` / `_preview`） |
+| `cogs/sticky/messages.py` | 本文・Embed の組み立て（`sticky_body_text` / `sticky_embed`）と投稿の照合（`is_sticky_embed` / `message_matches`） |
+| `cogs/sticky/views.py` | 削除確認の永続 View（`StickyRemoveView`）と状態の後始末 |
+| `cogs/sticky/cache.py` | ギルド設定と登録の短いキャッシュ（`forget_guild` / `_guild_state`） |
+| `cogs/sticky/reconcile.py` | 送信途中の印（`pending_since`）の照合と、消えたチャンネルの登録解除 |
+| `cogs/sticky/posting.py` | メッセージ受信・デバウンス・貼り直し・ロック／タスク管理・自動停止 |
+| `cogs/sticky/admin_actions.py` | 管理操作の監査記録（`record_admin_action`）とスティッキーの削除（`delete_sticky`） |
+| `cogs/sticky/web.py` | Web ダッシュボードからの登録・再開・解除（`web_sync` / `web_delete`） |
+| `cogs/sticky/responses.py` | 管理向けの返信・保留・確認メッセージの送信と、対象チャンネルの解決 |
+| `cogs/sticky/settings.py` | 設定の表示（`_status_embed`）・保存（`_save`）と、設定変更の監査記録 |
+| `cogs/sticky/commands.py` | `CommandsMixin`（`/sticky` グループと各サブコマンド・ON/OFF・一時停止／再開） |
 
 ### コマンド
 
@@ -421,6 +440,7 @@
 - **送信途中の照合**: 送信の直前に `pending_since` を記録し、再起動時（`on_ready`）に同じ本文の自分の投稿を探して投稿 ID を引き継ぐ（送信と記録の間で止まっても二重にしない）。
 - **返信の見え方**: 管理向けの返信はスラッシュでは実行者だけに表示し、`.!` 実行では本文プレビューを出さない（非公開チャンネルの本文を公開しない）。`set` は `.!sticky set #ch 本文…` で本文を残り全部受け取る。
 - **自動停止**: 送信・管理権限を失った（`Forbidden`・権限判定で不足）チャンネルは自動で一時停止し、`paused_reason` に理由・警告ログ・監査記録（実行者「システム」）を残す。チャンネルが削除されたら（`on_guild_channel_delete`・送信時の `NotFound` で `guild.get_channel()` が None）登録を解除して予約を取り消す。`/sticky resume` は権限を再確認し、足りないチャンネルは一時停止のままにする。
+- **パッケージ分割と互換**: `custom_id`・公開シンボル・コマンド名・引数・権限チェック・動作は分割前と変えていない。既存の `from cogs.sticky import ...` は `cogs/sticky/__init__.py` の再輸出でそのまま動く。再輸出は読み取り専用の別名で、本体は各サブモジュールのグローバルを見る。テストで `monkeypatch` するときは実体を定義しているサブモジュール（`cogs.sticky.posting` / `cogs.sticky.commands` / `cogs.sticky.views` など）を差し替える（`cogs.sticky.<名前>` を差し替えても動作は変わらない）。
 
 ## cogs/backup/ — サーバー構成バックアップ
 
