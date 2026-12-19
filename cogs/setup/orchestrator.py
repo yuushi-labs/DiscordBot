@@ -96,15 +96,15 @@ async def _finish_setup(interaction: discord.Interaction, bot: DiscordBot, sessi
     except Exception:
         logger.exception("保存結果を送れませんでした guild=%s", interaction.guild.id)
     try:
-        # ダッシュボードの View はウィザード各 View を参照するため、循環 import を避けて
+        # 完了ページの View はウィザード各 View を参照するため、循環 import を避けて
         # 描き直しのときだけ取り込む。
-        from .views_dashboard import _dashboard_message
+        from . import paging
 
-        embed, view = await _dashboard_message(bot, interaction.guild)
+        embed, view = await paging.render_page(bot, interaction.guild, 7, {})
         await interaction.edit_original_response(embed=embed, view=view)
     except Exception:
-        logger.exception("ダッシュボードを表示できませんでした guild=%s", interaction.guild.id)
-        await _setup_error_notice(interaction, "ダッシュボードを表示できませんでした")
+        logger.exception("完了ページを表示できませんでした guild=%s", interaction.guild.id)
+        await _setup_error_notice(interaction, "完了ページを表示できませんでした")
 
 
 async def _finish_setup_locked(interaction: discord.Interaction, bot: DiscordBot, session) -> dict[str, Any] | None:
@@ -209,7 +209,7 @@ async def _finish_setup_locked(interaction: discord.Interaction, bot: DiscordBot
             # 再試行で記録できた分は残さない（古い `draft` の控えを書き戻さない）。
             retry_draft[PENDING_ASSET_KEY] = remaining_assets
             saved = await setup_sessions.replace_draft(
-                bot.db, session.message_id, step="dashboard", draft=retry_draft, expected_draft=expected_draft
+                bot.db, session.message_id, step="finish", draft=retry_draft, expected_draft=expected_draft
             )
             if saved is None:
                 try:

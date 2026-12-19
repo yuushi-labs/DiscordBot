@@ -13,7 +13,7 @@ from cogs.setup import apply as setup_apply_adapter
 from cogs.setup import catalog as setup_catalog_adapter
 from cogs.setup import orchestrator as setup_orchestrator
 from cogs.setup import validation as setup_validation
-from cogs.setup import views_dashboard, views_wizard
+from cogs.setup import views_checklist, views_pages, views_wizard
 from services import guild_settings, setup_apply, setup_catalog, setup_state, tuning
 from services.database import Database
 from services.guild_settings import GuildSettings
@@ -428,19 +428,19 @@ def test_partial_result_embed_distinguishes_success_partial_and_failure():
     assert "保存できませんでした" in failure.title
 
 
-def test_dashboard_has_the_checklist_button():
-    view = setup_cog.DashboardView(bot=None)  # type: ignore[arg-type]
+def test_completion_page_has_the_checklist_button():
+    view = setup_cog.Step7View(bot=None)  # type: ignore[arg-type]
     custom_ids = {child.custom_id for child in view.children if getattr(child, "custom_id", None)}
-    assert "setup:dashboard:checklist" in custom_ids
+    assert "setup:finish:checklist" in custom_ids
     assert "setup:checklist:preflight" in {
         child.custom_id for child in setup_cog.ChecklistView(bot=None).children if getattr(child, "custom_id", None)
     }
 
 
-def test_dashboard_embed_shows_the_checklist_summary():
-    from cogs.setup import dashboard_embed
+def test_completion_embed_shows_the_checklist_summary():
+    from cogs.setup import completion_embed
 
-    embed = dashboard_embed(GuildSettings(guild_id=GUILD), checklist_summary="必須 3/3 完了・✅ 完了 3")
+    embed = completion_embed(GuildSettings(guild_id=GUILD), checklist_summary="必須 3/3 完了・✅ 完了 3")
     summary = next(field for field in embed.fields if field.name == "📋 機能チェックリスト")
     assert "必須 3/3 完了" in summary.value
 
@@ -567,8 +567,8 @@ async def test_session_draft_can_be_replaced(bot, db: Database):
     assert (await setup_sessions.get(db, 42)).step == "dashboard"
 
 
-def test_checklist_view_has_a_dashboard_button():
-    """SPEC の `setup:checklist:dashboard` を実装にも用意する。"""
+def test_checklist_view_keeps_the_legacy_close_button():
+    """旧ダッシュボード時代の `setup:checklist:dashboard` を閉じるボタンとして残す。"""
     custom_ids = {
         child.custom_id for child in setup_cog.ChecklistView(bot=None).children if getattr(child, "custom_id", None)
     }
@@ -747,9 +747,9 @@ async def test_preflight_does_not_wait_for_the_panel_posts(bot, monkeypatch):
         response=SimpleNamespace(defer=AsyncMock()),
         edit_original_response=AsyncMock(),
     )
-    monkeypatch.setattr(views_dashboard, "ensure_setup_operator", AsyncMock(return_value=True))
+    monkeypatch.setattr(views_checklist, "ensure_setup_operator", AsyncMock(return_value=True))
     build = AsyncMock(return_value=_checklist())
-    monkeypatch.setattr(views_dashboard, "_build_checklist", build)
+    monkeypatch.setattr(views_checklist, "_build_checklist", build)
     view = setup_cog.ChecklistView(bot)
     button = next(child for child in view.children if getattr(child, "custom_id", "") == "setup:checklist:preflight")
 
@@ -800,7 +800,7 @@ async def test_dashboard_snapshot_does_not_fetch_the_verify_panel_post(bot, monk
 
 
 async def test_open_checklist_opens_a_private_message(bot, monkeypatch):
-    """共有ダッシュボードを診断結果で置き換えない（新しい非公開の応答として開く）。"""
+    """共有の完了ページを診断結果で置き換えない（新しい非公開の応答として開く）。"""
     assert bot is not None
     guild = _guild()
     guild.name = "テスト"
@@ -811,10 +811,10 @@ async def test_open_checklist_opens_a_private_message(bot, monkeypatch):
         response=SimpleNamespace(defer=AsyncMock()),
         edit_original_response=AsyncMock(),
     )
-    monkeypatch.setattr(views_dashboard, "ensure_setup_operator", AsyncMock(return_value=True))
-    monkeypatch.setattr(views_dashboard, "_build_checklist", AsyncMock(return_value=_checklist()))
-    view = setup_cog.DashboardView(bot)
-    button = next(child for child in view.children if getattr(child, "custom_id", "") == "setup:dashboard:checklist")
+    monkeypatch.setattr(views_pages, "ensure_setup_operator", AsyncMock(return_value=True))
+    monkeypatch.setattr(views_pages, "_build_checklist", AsyncMock(return_value=_checklist()))
+    view = setup_cog.Step7View(bot)
+    button = next(child for child in view.children if getattr(child, "custom_id", "") == "setup:finish:checklist")
 
     await button.callback(interaction)
 
@@ -822,60 +822,46 @@ async def test_open_checklist_opens_a_private_message(bot, monkeypatch):
     interaction.edit_original_response.assert_awaited_once()
 
 
-async def test_back_to_dashboard_offers_a_retry_when_the_read_fails(bot, monkeypatch):
-    """戻り先の読み取りが失敗しても、interaction の失敗にせず再試行の導線を返す（Cue の指摘）。"""
-    guild = _guild()
+async def test_checklist_close_deletes_the_ephemeral_message(bot, monkeypatch):
+    """チェックリストの「閉じる」は、元の `/setup` メッセージを残して ephemeral だけを消す。"""
     interaction = SimpleNamespace(
-        guild=guild,
+        guild=_guild(),
         user=_member(),
+        message=SimpleNamespace(flags=SimpleNamespace(ephemeral=True)),
         response=SimpleNamespace(defer=AsyncMock()),
+        delete_original_response=AsyncMock(),
         edit_original_response=AsyncMock(),
     )
-
-    async def boom(*args, **kwargs):
-        raise RuntimeError("db down")
-
-    monkeypatch.setattr(views_dashboard, "ensure_setup_operator", AsyncMock(return_value=True))
-    monkeypatch.setattr(views_dashboard, "_dashboard_message", boom)
-    view = setup_cog.ChecklistView(bot)
-    button = next(child for child in view.children if getattr(child, "custom_id", "") == "setup:checklist:dashboard")
-
-    await button.callback(interaction)  # 例外を外に出さない
-
-    interaction.response.defer.assert_awaited_once_with()
-    interaction.edit_original_response.assert_awaited_once()
-    kwargs = interaction.edit_original_response.await_args.kwargs
-    embed = kwargs["embed"]
-    body = "\n".join(field.value for field in embed.fields) if embed.fields else (embed.description or "")
-    assert "ダッシュボードを表示できませんでした" in embed.title
-    # 何が起きたかと、もう一度押せばよいことを、この人だけに見える形で伝える。
-    assert "もう一度" in body and "ダッシュボードへ戻る" in body
-    # やり直せるように、戻るボタンを持つ View を残す（ephemeral のまま）。
-    retry_ids = {getattr(child, "custom_id", "") for child in kwargs["view"].children}
-    assert "setup:checklist:dashboard" in retry_ids
-
-
-async def test_back_to_dashboard_keeps_the_checklist_when_the_error_notice_fails(bot, monkeypatch):
-    """案内の更新そのものが失敗しても例外にしない（interaction の失敗を重ねない）。"""
-    guild = _guild()
-    interaction = SimpleNamespace(
-        guild=guild,
-        user=_member(),
-        response=SimpleNamespace(defer=AsyncMock()),
-        edit_original_response=AsyncMock(side_effect=RuntimeError("interaction expired")),
-    )
-
-    async def boom(*args, **kwargs):
-        raise RuntimeError("db down")
-
-    monkeypatch.setattr(views_dashboard, "ensure_setup_operator", AsyncMock(return_value=True))
-    monkeypatch.setattr(views_dashboard, "_dashboard_message", boom)
+    monkeypatch.setattr(views_checklist, "ensure_setup_operator", AsyncMock(return_value=True))
     view = setup_cog.ChecklistView(bot)
     button = next(child for child in view.children if getattr(child, "custom_id", "") == "setup:checklist:dashboard")
 
     await button.callback(interaction)
 
+    interaction.response.defer.assert_awaited_once_with()
+    interaction.delete_original_response.assert_awaited_once()
+    interaction.edit_original_response.assert_not_awaited()
+
+
+async def test_checklist_close_falls_back_to_an_announcement_when_deletion_fails(bot, monkeypatch):
+    """削除に失敗しても、この人だけに見える案内へ切り替えて例外にしない。"""
+    interaction = SimpleNamespace(
+        guild=_guild(),
+        user=_member(),
+        message=SimpleNamespace(flags=SimpleNamespace(ephemeral=True)),
+        response=SimpleNamespace(defer=AsyncMock()),
+        delete_original_response=AsyncMock(side_effect=RuntimeError("interaction expired")),
+        edit_original_response=AsyncMock(),
+    )
+    monkeypatch.setattr(views_checklist, "ensure_setup_operator", AsyncMock(return_value=True))
+    view = setup_cog.ChecklistView(bot)
+    button = next(child for child in view.children if getattr(child, "custom_id", "") == "setup:checklist:dashboard")
+
+    await button.callback(interaction)  # 例外を外に出さない
+
     interaction.edit_original_response.assert_awaited_once()
+    embed = interaction.edit_original_response.await_args.kwargs["embed"]
+    assert "閉じました" in embed.title
 
 
 def test_result_embed_does_not_promise_a_checklist_entry_when_reasons_could_not_be_saved():
@@ -1023,15 +1009,15 @@ async def test_restart_keeps_the_assets_that_still_need_recording(bot, db: Datab
         guild=guild,
         user=_member(),
         response=SimpleNamespace(defer=AsyncMock(), edit_message=AsyncMock(), send_message=AsyncMock()),
+        edit_original_response=AsyncMock(),
+        followup=SimpleNamespace(send=AsyncMock()),
     )
     monkeypatch = pytest.MonkeyPatch()
-    monkeypatch.setattr(views_dashboard, "ensure_setup_operator", AsyncMock(return_value=True))
-    monkeypatch.setattr(
-        views_dashboard, "_get_or_create_session", AsyncMock(return_value=await setup_sessions.get(db, 99))
-    )
+    monkeypatch.setattr(views_pages, "ensure_setup_operator", AsyncMock(return_value=True))
+    monkeypatch.setattr(views_pages, "_get_or_create_session", AsyncMock(return_value=await setup_sessions.get(db, 99)))
     try:
-        view = setup_cog.DashboardView(bot)
-        button = next(child for child in view.children if getattr(child, "custom_id", "") == "setup:dashboard:restart")
+        view = setup_cog.Step7View(bot)
+        button = next(child for child in view.children if getattr(child, "custom_id", "") == "setup:finish:restart")
         await button.callback(interaction)
     finally:
         monkeypatch.undo()
@@ -1301,8 +1287,8 @@ async def test_a_non_admin_ai_change_is_not_kept_for_another_admin_to_apply(bot,
     assert (await guild_settings.get_settings(db, GUILD)).ai_moderation_enabled is False
 
 
-async def test_the_save_result_is_sent_before_the_dashboard_is_redrawn(bot, db: Database, monkeypatch):
-    """保存の結果を、ダッシュボードの集計（遅くなり得る）の完了待ちにしない。"""
+async def test_the_save_result_is_sent_before_the_completion_page_is_redrawn(bot, db: Database, monkeypatch):
+    """保存の結果を、完了ページの集計（遅くなり得る）の完了待ちにしない。"""
     from services import setup_sessions
 
     await guild_settings.update_settings(db, GUILD, preset="standard")
@@ -1319,21 +1305,23 @@ async def test_the_save_result_is_sent_before_the_dashboard_is_redrawn(bot, db: 
         events.append("result")
 
     async def redraw(**kwargs):
-        events.append("dashboard")
+        events.append("completion")
 
     # 集計の**開始時点**で記録する（メッセージの編集順だけを見ると、先に集計を待ってから
     # 結果を送る実装でも通ってしまう）。
-    real_dashboard = setup_cog._dashboard_message
+    from cogs.setup import paging
 
-    async def dashboard_start(bot_, guild_):
-        events.append("dashboard-start")
-        return await real_dashboard(bot_, guild_)
+    real_render = paging.render_page
 
-    # 完了処理は循環 import を避けて実行時に views_dashboard を取り込む。bot フィクスチャは
+    async def render_start(bot_, guild_, page, draft):
+        events.append("completion-start")
+        return await real_render(bot_, guild_, page, draft)
+
+    # 完了処理は循環 import を避けて実行時に paging を取り込む。bot フィクスチャは
     # 拡張を読み直すため、いまの sys.modules にあるモジュールへ差し替える。
     import importlib
 
-    monkeypatch.setattr(importlib.import_module("cogs.setup.views_dashboard"), "_dashboard_message", dashboard_start)
+    monkeypatch.setattr(importlib.import_module("cogs.setup.paging"), "render_page", render_start)
     guild = _guild()
     guild.name = "テスト"
     guild.member_count = 3
@@ -1348,8 +1336,8 @@ async def test_the_save_result_is_sent_before_the_dashboard_is_redrawn(bot, db: 
     await setup_cog._finish_setup(interaction, bot, await setup_sessions.get(db, 56))
 
     assert events[0] == "result"
-    assert events.index("dashboard-start") > events.index("result")
-    assert events[:2] == ["result", "dashboard-start"]
+    assert events.index("completion-start") > events.index("result")
+    assert events[:2] == ["result", "completion-start"]
 
 
 async def test_a_held_quarantine_role_does_not_block_the_other_roles(bot, db: Database):

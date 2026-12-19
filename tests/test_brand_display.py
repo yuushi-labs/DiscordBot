@@ -14,7 +14,7 @@ import discord
 import pytest
 from fastapi.testclient import TestClient
 
-from cogs.setup import dashboard_embed
+from cogs.setup import completion_embed
 from config.settings import load_settings
 from main import DiscordBot
 from services.guild_settings import GuildSettings
@@ -79,10 +79,10 @@ def test_spec_title_uses_new_brand_and_keeps_history():
     assert f"| 2026-12-12 | **ユーザー向け表示名を `{NEW_BRAND}` に統一（Issue #23）**" in text
 
 
-def test_setup_dashboard_embed_title_is_rebranded():
-    embed = dashboard_embed(GuildSettings(guild_id=1))
+def test_setup_completion_embed_title_is_the_last_page():
+    embed = completion_embed(GuildSettings(guild_id=1))
     assert embed.title is not None
-    assert embed.title.startswith(f"⚙️ {NEW_BRAND} セットアップ")
+    assert embed.title.startswith("Page 7 / 7")
     assert OLD_BRAND not in embed.title
 
 

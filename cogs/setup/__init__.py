@@ -1,21 +1,25 @@
-"""`/setup` 日本語ウィザードと完了ダッシュボード（永続 View）— `cogs.setup` パッケージ。
+"""`/setup` の 7 ページ設定（永続 View）— `cogs.setup` パッケージ。
 
-1 つのメッセージを編集して Step 1〜5（AI モデレーションは任意）→ ダッシュボードへ進む。
+1 つのメッセージを編集して Page 1〜7 を「◀ 前へ / 次へ ▶」で往復する。
 進行状態は `message.id` をキーに SQLite（setup_sessions）へ保存し、再起動後も続きから再開できる。
+旧ダッシュボードの `custom_id` は `views_pages.LegacyDashboardView` が受け、新しいページへ案内する。
 
 機能境界ごとにモジュールを分けている（拡張のエントリポイントは `setup(bot)`）:
 
 - `cog.py` — `Setup` Cog（`/setup` コマンド・永続 View の登録と解除）
 - `constants.py` — ラベル・下書きキー・部分適用の名前
-- `embeds.py` — Embed ビルダー（Step 1〜5・ダッシュボード・部分適用結果・チェックリスト）
+- `embeds.py` — Embed ビルダー（Page 1〜7・部分適用結果・チェックリスト）
 - `sessions.py` — セッション・下書き変換・保存ロック・記録待ちの作成物
 - `validation.py` — 下書きの検証（ロール・ログチャンネル・ドライラン・AI 権限・ウェルカム再開）
 - `apply.py` — Discord API 適用アダプター（変わった項目だけの保存・部分適用）
-- `orchestrator.py` — 完了処理（部分適用の保存とダッシュボードへの帰還）
+- `orchestrator.py` — 完了処理（部分適用の保存と Page 7 への帰還）
 - `catalog.py` — 機能チェックリスト・一括プリフライト用スナップショットの組み立て
-- `views_wizard.py` / `views_ai.py` — ウィザード Step 1〜4 / Step 5 の View と Modal
-- `views_dashboard.py` — 完了ダッシュボード・機能チェックリスト・数値詳細 Modal
+- `paging.py` — 7 ページの組み立てと「前へ/次へ」の共通ナビゲーション
+- `views_wizard.py` / `views_ai.py` — Page 1〜4 / Page 5 の View と Modal
+- `views_pages.py` — Page 6（便利機能）・Page 7（完了）・旧ダッシュボードの互換ハンドラ
+- `views_checklist.py` — 機能チェックリスト・数値詳細 Modal
 - `views_welcome.py` — ウェルカム設定の Modal と View
+- `urls.py` — Web ダッシュボードの URL 解決
 
 この `__init__.py` は拡張のエントリポイントと、従来 `cogs.setup` から参照していた名前の
 再輸出（既存の import・テストとの互換）を担う。
@@ -112,7 +116,8 @@ from .embeds import (
     _feature_line,
     _preset_line,
     checklist_embed,
-    dashboard_embed,
+    completion_embed,
+    features_embed,
     partial_result_embed,
     preflight_embed,
     step1_embed,
@@ -150,7 +155,8 @@ from .validation import (
     welcome_enable_problem,
 )
 from .views_ai import AiThresholdsModal, Step5View
-from .views_dashboard import ChecklistView, DashboardView, NumbersModal, _dashboard_message
+from .views_checklist import ChecklistView, NumbersModal
+from .views_pages import LegacyDashboardView, Step6View, Step7View
 from .views_welcome import WelcomeMessagesModal, WelcomeSetupView
 from .views_wizard import Step1View, Step2View, Step3View, Step4View
 
@@ -174,8 +180,8 @@ __all__ = [
     "AiThresholdsModal",
     "BackupLimitReached",
     "ChecklistView",
-    "DashboardView",
     "GuildSettings",
+    "LegacyDashboardView",
     "NumbersModal",
     "PayloadTooLarge",
     "Setup",
@@ -184,6 +190,8 @@ __all__ = [
     "Step3View",
     "Step4View",
     "Step5View",
+    "Step6View",
+    "Step7View",
     "WelcomeMessagesModal",
     "WelcomeSetupView",
     "_AI_KEYS",
@@ -205,7 +213,6 @@ __all__ = [
     "_channel_lookup",
     "_clip_text",
     "_current_role_ids",
-    "_dashboard_message",
     "_draft_from_settings",
     "_draft_role_groups",
     "_drafts_apart",
@@ -244,9 +251,10 @@ __all__ = [
     "check_ai_heat",
     "check_ai_threshold",
     "checklist_embed",
+    "completion_embed",
     "create_snapshot",
-    "dashboard_embed",
     "ensure_setup_operator",
+    "features_embed",
     "error_embed",
     "field",
     "get_settings",

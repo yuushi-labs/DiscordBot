@@ -17,8 +17,8 @@ from cogs.ui import (
 from services import setup_sessions, setup_state, tuning
 from services.role_validation import overlap_problem
 
-from .embeds import step1_embed, step2_embed, step3_embed, step4_embed, step5_embed
-from .orchestrator import _show_dashboard
+from . import paging
+from .embeds import step1_embed, step2_embed, step3_embed, step4_embed
 from .sessions import _edited_marks, _load_session, _remember_pending_asset
 from .validation import _draft_role_groups, _reference_role_problem
 
@@ -44,8 +44,6 @@ class Step1View(discord.ui.View):
                 child.style = discord.ButtonStyle.primary if preset == "standard" else discord.ButtonStyle.secondary
             elif child.custom_id == "setup:preset:strict":
                 child.style = discord.ButtonStyle.danger if preset == "strict" else discord.ButtonStyle.secondary
-            elif child.custom_id == "setup:preset:next":
-                child.disabled = preset is None
 
     async def _apply_preset(self, interaction: discord.Interaction, preset: str) -> None:
         if not await ensure_setup_operator(interaction):
@@ -97,26 +95,24 @@ class Step1View(discord.ui.View):
             embed=step1_embed(draft), view=Step1View(self.bot, preset=draft.get("preset"))
         )
 
+    @discord.ui.button(
+        label="👁️ 返信の表示",
+        style=discord.ButtonStyle.secondary,
+        custom_id="setup:preset:ephemeral",
+        row=1,
+    )
+    async def toggle_ephemeral(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        # 循環 import を避けて、Page 6 と共有するアクションを実行時に取り込む。
+        from .views_pages import toggle_ephemeral
+
+        await toggle_ephemeral(interaction, self.bot)
+
     @discord.ui.button(label="次へ ▶", style=discord.ButtonStyle.primary, custom_id="setup:preset:next", row=1)
     async def next_step(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
         if not await ensure_setup_operator(interaction):
             return
-        assert interaction.guild is not None
-        session = await _load_session(interaction, self.bot)
-        if session is None:
-            return
-        if not session.draft.get("preset"):
-            await interaction.response.send_message(
-                embed=error_embed("プリセットを選んでください", "3 つのプリセットから 1 つ選ぶと次へ進めます。"),
-                ephemeral=True,
-            )
-            return
-        if session.draft.get("edit_mode"):
-            await _show_dashboard(interaction, self.bot, session)
-            return
-        session = await setup_sessions.update(self.bot.db, session.message_id, step="log")
-        draft = session.draft if session else {}
-        await interaction.response.edit_message(embed=step2_embed(draft), view=Step2View(self.bot))
+        # ページは自由に往復できる。必須項目の確認は完了ページ（Page 7）で行う。
+        await paging.show_page(interaction, self.bot, 2)
 
 
 # --------------------------------------------------------------------------- #
@@ -275,40 +271,18 @@ class Step2View(discord.ui.View):
             )
         await interaction.edit_original_response(embed=embed, view=Step2View(self.bot))
 
-    @discord.ui.button(label="◀ 戻る", style=discord.ButtonStyle.secondary, custom_id="setup:log:back", row=2)
+    @discord.ui.button(label="◀ 前へ", style=discord.ButtonStyle.secondary, custom_id="setup:log:back", row=2)
     async def back(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
         if not await ensure_setup_operator(interaction):
             return
-        assert interaction.guild is not None
-        session = await _load_session(interaction, self.bot)
-        if session is None:
-            return
-        session = await setup_sessions.update(self.bot.db, session.message_id, step="preset")
-        draft = session.draft if session else {}
-        await interaction.response.edit_message(
-            embed=step1_embed(draft), view=Step1View(self.bot, preset=draft.get("preset"))
-        )
+        await paging.show_page(interaction, self.bot, 1)
 
     @discord.ui.button(label="次へ ▶", style=discord.ButtonStyle.primary, custom_id="setup:log:next", row=2)
     async def next_step(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
         if not await ensure_setup_operator(interaction):
             return
-        assert interaction.guild is not None
-        session = await _load_session(interaction, self.bot)
-        if session is None:
-            return
-        if not session.draft.get("log_channel_id"):
-            await interaction.response.send_message(
-                embed=error_embed("ログチャンネルを選んでください", "セレクトか自動作成ボタンで設定してください。"),
-                ephemeral=True,
-            )
-            return
-        if session.draft.get("edit_mode"):
-            await _show_dashboard(interaction, self.bot, session)
-            return
-        session = await setup_sessions.update(self.bot.db, session.message_id, step="roles")
-        draft = session.draft if session else {}
-        await interaction.response.edit_message(embed=step3_embed(draft), view=Step3View(self.bot))
+        # ページは自由に往復できる。必須項目の確認は完了ページ（Page 7）で行う。
+        await paging.show_page(interaction, self.bot, 3)
 
 
 # --------------------------------------------------------------------------- #
@@ -389,38 +363,18 @@ class Step3View(discord.ui.View):
         draft = session.draft if session else {}
         await interaction.response.edit_message(embed=step3_embed(draft), view=Step3View(self.bot))
 
-    @discord.ui.button(label="◀ 戻る", style=discord.ButtonStyle.secondary, custom_id="setup:roles:back", row=2)
+    @discord.ui.button(label="◀ 前へ", style=discord.ButtonStyle.secondary, custom_id="setup:roles:back", row=2)
     async def back(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
         if not await ensure_setup_operator(interaction):
             return
-        assert interaction.guild is not None
-        session = await _load_session(interaction, self.bot)
-        if session is None:
-            return
-        session = await setup_sessions.update(self.bot.db, session.message_id, step="log")
-        draft = session.draft if session else {}
-        await interaction.response.edit_message(embed=step2_embed(draft), view=Step2View(self.bot))
+        await paging.show_page(interaction, self.bot, 2)
 
     @discord.ui.button(label="次へ ▶", style=discord.ButtonStyle.primary, custom_id="setup:roles:next", row=2)
     async def next_step(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
         if not await ensure_setup_operator(interaction):
             return
-        assert interaction.guild is not None
-        session = await _load_session(interaction, self.bot)
-        if session is None:
-            return
-        if not session.draft.get("admin_role_ids"):
-            await interaction.response.send_message(
-                embed=error_embed("管理者/Mod ロールを選んでください", "少なくとも 1 つ選択してください。"),
-                ephemeral=True,
-            )
-            return
-        if session.draft.get("edit_mode"):
-            await _show_dashboard(interaction, self.bot, session)
-            return
-        session = await setup_sessions.update(self.bot.db, session.message_id, step="quarantine")
-        draft = session.draft if session else {}
-        await interaction.response.edit_message(embed=step4_embed(draft), view=Step4View(self.bot))
+        # ページは自由に往復できる。必須項目の確認は完了ページ（Page 7）で行う。
+        await paging.show_page(interaction, self.bot, 4)
 
 
 # --------------------------------------------------------------------------- #
@@ -602,17 +556,11 @@ class Step4View(discord.ui.View):
             )
         await interaction.edit_original_response(embed=embed, view=Step4View(self.bot))
 
-    @discord.ui.button(label="◀ 戻る", style=discord.ButtonStyle.secondary, custom_id="setup:quarantine:back", row=2)
+    @discord.ui.button(label="◀ 前へ", style=discord.ButtonStyle.secondary, custom_id="setup:quarantine:back", row=2)
     async def back(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
         if not await ensure_setup_operator(interaction):
             return
-        assert interaction.guild is not None
-        session = await _load_session(interaction, self.bot)
-        if session is None:
-            return
-        session = await setup_sessions.update(self.bot.db, session.message_id, step="roles")
-        draft = session.draft if session else {}
-        await interaction.response.edit_message(embed=step3_embed(draft), view=Step3View(self.bot))
+        await paging.show_page(interaction, self.bot, 3)
 
     @discord.ui.button(label="スキップ", style=discord.ButtonStyle.secondary, custom_id="setup:quarantine:skip", row=2)
     async def skip(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
@@ -623,34 +571,11 @@ class Step4View(discord.ui.View):
         await self._next(interaction, clear_quarantine=False)
 
     async def _next(self, interaction: discord.Interaction, *, clear_quarantine: bool) -> None:
-        """隔離ロールの選択を下書きに残したまま、Step 5（AI モデレーション）へ進む。"""
+        """隔離ロールの選択を下書きに残したまま、Page 5（AI モデレーション）へ進む。"""
         if not await ensure_setup_operator(interaction):
             return
         assert interaction.guild is not None
-        session = await _load_session(interaction, self.bot)
-        if session is None:
-            return
-        draft = dict(session.draft)
+        updates: dict[str, Any] = {}
         if clear_quarantine:
-            draft["quarantine_role_id"] = None
-        session = await setup_sessions.update(
-            self.bot.db,
-            session.message_id,
-            step="ai",
-            draft={
-                "quarantine_role_id": draft.get("quarantine_role_id"),
-                # 隔離ロールを「外す」を選んだときだけ、この画面での選択として控える
-                # （「次へ」だけ進んだときに、触っていない項目の保留理由を消さない）。
-                **(_edited_marks(session.draft, "quarantine_role_id") if clear_quarantine else {}),
-            },
-        )
-        if session is None:
-            return
-        if session.draft.get("edit_mode"):
-            # ダッシュボードから開いた項目は、これまでどおり保存してダッシュボードへ戻る。
-            await _show_dashboard(interaction, self.bot, session)
-            return
-        # Step 5 の View は Step 4 を参照するため、循環 import を避けて進むときだけ取り込む。
-        from .views_ai import Step5View
-
-        await interaction.response.edit_message(embed=step5_embed(session.draft), view=Step5View(self.bot))
+            updates["quarantine_role_id"] = None
+        await paging.show_page(interaction, self.bot, 5, draft_updates=updates or None)

@@ -14,7 +14,7 @@ from services import logging as audit_service
 from services import setup_sessions, setup_state
 from services.guild_settings import GuildSettings, get_settings
 
-from .constants import _AI_KEYS, EDITED_KEYS_KEY, PENDING_ASSET_KEY
+from .constants import _AI_KEYS, _BASE_KEYS, EDITED_KEYS_KEY, PENDING_ASSET_KEY
 
 if TYPE_CHECKING:
     from main import DiscordBot
@@ -62,6 +62,7 @@ def _draft_from_settings(settings: GuildSettings) -> dict[str, Any]:
         "admin_role_ids": list(settings.admin_role_ids),
         "exempt_role_ids": list(settings.exempt_role_ids),
         "quarantine_role_id": settings.quarantine_role_id,
+        "ephemeral_public_commands": settings.ephemeral_public_commands,
         "ai_moderation_enabled": settings.ai_moderation_enabled,
         "ai_dry_run": settings.ai_dry_run,
         "ai_excluded_channel_ids": list(settings.ai_excluded_channel_ids),
@@ -124,12 +125,16 @@ async def _get_or_create_session(interaction: discord.Interaction, bot: DiscordB
         return session
     assert interaction.guild is not None
     settings = await get_settings(bot.db, interaction.guild.id)
+    draft = _draft_from_settings(settings)
+    # 画面を開いた時点の値を基準にする（触っていない項目を「変更」と読み違えない）。
+    draft["_settings_base"] = {key: getattr(settings, key) for key in _BASE_KEYS}
+    draft["_ai_base"] = {key: getattr(settings, key) for key in _AI_KEYS}
     return await setup_sessions.create(
         bot.db,
         message_id=interaction.message.id,
         guild_id=interaction.guild.id,
         step="preset",
-        draft=_draft_from_settings(settings),
+        draft=draft,
     )
 
 
