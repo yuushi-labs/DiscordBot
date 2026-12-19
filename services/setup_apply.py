@@ -39,6 +39,7 @@ BASE_KEYS: tuple[str, ...] = (
     "preset",
     "dry_run",
     "log_channel_id",
+    "ephemeral_public_commands",
     *ROLE_KEYS,
 )
 
@@ -46,7 +47,7 @@ BASE_KEYS: tuple[str, ...] = (
 SAVE_GROUP_KEYS: tuple[tuple[str, ...], ...] = (
     ROLE_KEYS,
     ("log_channel_id",),
-    ("preset", "dry_run"),
+    ("preset", "dry_run", "ephemeral_public_commands"),
     AI_KEYS,
 )
 
@@ -113,6 +114,10 @@ def changed_item_keys(
         "quarantine_role_id", current.quarantine_role_id
     ):
         changed.add("quarantine_role_id")
+    if "ephemeral_public_commands" in draft and bool(draft["ephemeral_public_commands"]) != bool(
+        was("ephemeral_public_commands", current.ephemeral_public_commands)
+    ):
+        changed.add("ephemeral_public_commands")
     changed |= set(ai_changes(draft, current))
     return changed
 
@@ -142,7 +147,7 @@ def value_saved(settings: GuildSettings, key: str, value: Any) -> bool:
     actual = getattr(settings, key, None)
     if isinstance(actual, list):
         return set(actual) == set(value or [])
-    if key in {"dry_run", "ai_moderation_enabled", "ai_dry_run"}:
+    if key in {"dry_run", "ephemeral_public_commands", "ai_moderation_enabled", "ai_dry_run"}:
         return bool(actual) == bool(value)
     try:
         if key in {"quarantine_role_id", "log_channel_id"}:

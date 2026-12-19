@@ -17,7 +17,7 @@ from typing import Any
 
 import aiosqlite
 
-SCHEMA_VERSION = 31
+SCHEMA_VERSION = 32
 
 SCHEMA_V1 = """
 CREATE TABLE IF NOT EXISTS schema_version (
@@ -1178,6 +1178,72 @@ UPDATE rolepanel_panels SET updated_at = created_at WHERE updated_at = '';
 """
 
 
+# v32: サーバー防衛レーダー 第 2 弾 Phase A（サーバー間 opt-in 共有ネットワークの土台）。
+# 受信・送信は別フラグでどちらも既定 OFF。報告元ギルドは一方向ハッシュのみ保持し、
+# TTL・時間減衰・撤回・異議申立て・監査ログを SQLite 内で完結検証する。
+SCHEMA_V32 = """
+CREATE TABLE IF NOT EXISTS radar_network_settings (
+    guild_id INTEGER PRIMARY KEY,
+    subscribe_enabled INTEGER NOT NULL DEFAULT 0,
+    publish_enabled INTEGER NOT NULL DEFAULT 0,
+    consent_version TEXT NOT NULL DEFAULT '',
+    consented_by INTEGER,
+    consented_at TEXT,
+    max_external_points INTEGER NOT NULL DEFAULT 25,
+    min_corroboration_guilds INTEGER NOT NULL DEFAULT 2,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS radar_network_signals (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id INTEGER NOT NULL,
+    source_hash TEXT NOT NULL,
+    category TEXT NOT NULL,
+    severity INTEGER NOT NULL,
+    confidence REAL NOT NULL,
+    bucket_key TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'active',
+    created_at TEXT NOT NULL,
+    expires_at TEXT NOT NULL,
+    UNIQUE (user_id, source_hash, category, bucket_key)
+);
+
+CREATE INDEX IF NOT EXISTS idx_radar_network_signals_user
+    ON radar_network_signals (user_id, status);
+CREATE INDEX IF NOT EXISTS idx_radar_network_signals_expires
+    ON radar_network_signals (expires_at);
+
+CREATE TABLE IF NOT EXISTS radar_network_appeals (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    signal_id INTEGER NOT NULL,
+    submitted_by INTEGER NOT NULL,
+    reason TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'pending',
+    resolved_by INTEGER,
+    resolved_note TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    resolved_at TEXT,
+    FOREIGN KEY (signal_id) REFERENCES radar_network_signals (id) ON DELETE CASCADE
+);
+
+CREATE INDEX IF NOT EXISTS idx_radar_network_appeals_signal
+    ON radar_network_appeals (signal_id, status);
+
+CREATE TABLE IF NOT EXISTS radar_network_audit_logs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    guild_id INTEGER NOT NULL,
+    actor_id INTEGER NOT NULL,
+    action TEXT NOT NULL,
+    target_id INTEGER,
+    detail TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_radar_network_audit_guild
+    ON radar_network_audit_logs (guild_id, created_at);
+"""
+
+
 MIGRATIONS: tuple[tuple[int, str], ...] = (
     (1, SCHEMA_V1),
     (2, SCHEMA_V2),
@@ -1210,6 +1276,7 @@ MIGRATIONS: tuple[tuple[int, str], ...] = (
     (29, SCHEMA_V29),
     (30, SCHEMA_V30),
     (31, SCHEMA_V31),
+    (32, SCHEMA_V32),
 )
 
 

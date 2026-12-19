@@ -105,13 +105,68 @@
           </div>
         </details>
         {% endif %}
+        {% if session and guild %}
+        {% set feature_pages = ('logging', 'levels', 'starboard', 'sticky', 'backup', 'verify', 'tempvoice', 'tags', 'giveaway', 'announce', 'warn', 'radar', 'suggestions') %}
+        <details class="nav-drawer">
+          <summary class="nav-drawer-btn" aria-label="メニューを開く">
+            <span aria-hidden="true">☰</span>
+            <span class="nav-drawer-label">メニュー</span>
+          </summary>
+          <div class="nav-drawer-panel">
+            <nav class="nav-drawer-links" aria-label="サーバー内のページ">
+              <a class="{{ 'active' if active == 'settings' }}" href="/guilds/{{ guild.id }}/settings" aria-current="{{ 'page' if active == 'settings' else 'false' }}"><span aria-hidden="true">⚙️</span> 管理設定</a>
+              <a class="{{ 'active' if active == 'features' or active in feature_pages }}" href="/guilds/{{ guild.id }}/features" aria-current="{{ 'page' if active == 'features' or active in feature_pages else 'false' }}"><span aria-hidden="true">🧩</span> 機能設定</a>
+              <a class="{{ 'active' if active == 'antiraid' }}" href="/guilds/{{ guild.id }}/antiraid" aria-current="{{ 'page' if active == 'antiraid' else 'false' }}"><span aria-hidden="true">🛡️</span> 荒らし対策</a>
+              <a class="{{ 'active' if active == 'welcome' }}" href="/guilds/{{ guild.id }}/welcome" aria-current="{{ 'page' if active == 'welcome' else 'false' }}"><span aria-hidden="true">👋</span> ウェルカム</a>
+              <a class="{{ 'active' if active == 'rolepanel' }}" href="/guilds/{{ guild.id }}/rolepanel" aria-current="{{ 'page' if active == 'rolepanel' else 'false' }}"><span aria-hidden="true">🎭</span> ロールパネル</a>
+              <a class="{{ 'active' if active == 'tickets' }}" href="/guilds/{{ guild.id }}/tickets" aria-current="{{ 'page' if active == 'tickets' else 'false' }}"><span aria-hidden="true">🎫</span> チケット</a>
+              <a class="{{ 'active' if active == 'analytics' }}" href="/guilds/{{ guild.id }}/analytics" aria-current="{{ 'page' if active == 'analytics' else 'false' }}"><span aria-hidden="true">📊</span> 統計</a>
+              <a class="{{ 'active' if active == 'logs' }}" href="/guilds/{{ guild.id }}/logs" aria-current="{{ 'page' if active == 'logs' else 'false' }}"><span aria-hidden="true">📋</span> ログ・運用</a>
+            </nav>
+            <div class="nav-drawer-servers">
+              <details class="server-switcher" data-server-switcher>
+                <summary>
+                  {% set current_icon = guild_icon_url(guild.id, guild.icon) %}
+                  <span class="server-current">
+                    {% if current_icon %}<img class="guild-icon" src="{{ current_icon }}" alt="" width="20" height="20" loading="lazy" />
+                    {% else %}<span class="guild-icon guild-icon-fallback" aria-hidden="true">{{ guild.name[:1] }}</span>{% endif %}
+                    <span class="server-current-name">{{ guild.name }}</span>
+                  </span>
+                  <span class="muted small">サーバーを切り替え（{{ guilds|length }}件）</span>
+                </summary>
+                <div class="server-menu">
+                  <input
+                    type="search"
+                    class="server-search"
+                    placeholder="サーバー名で検索"
+                    aria-label="サーバー名で検索"
+                    data-guild-search
+                    autocomplete="off"
+                  />
+                  {% set tab = active if active in ('settings', 'features', 'antiraid', 'welcome', 'rolepanel', 'tickets', 'analytics', 'logs', 'logging', 'levels', 'starboard', 'sticky', 'backup', 'verify', 'tempvoice', 'tags', 'giveaway', 'announce', 'warn', 'radar', 'suggestions') else 'settings' %}
+                  <ul class="server-list" data-guild-list>
+                    {% for g in guilds %}
+                    {% set icon = guild_icon_url(g.id, g.icon) %}
+                    {% set is_current = guild and guild.id|string == g.id|string %}
+                    <li data-guild-name="{{ g.name|lower }}">
+                      <a class="server-option {{ 'active' if is_current }}" href="/guilds/{{ g.id }}/{{ tab }}" {% if is_current %}aria-current="page" data-current-server="1"{% endif %}>
+                        {% if icon %}<img class="guild-icon" src="{{ icon }}" alt="" width="20" height="20" loading="lazy" />
+                        {% else %}<span class="guild-icon guild-icon-fallback" aria-hidden="true">{{ g.name[:1] }}</span>{% endif %}
+                        <span class="server-option-name">{{ g.name }}</span>
+                        {% if is_current %}<span class="check-mark" aria-hidden="true">✓</span><span class="visually-hidden">（現在のサーバー）</span>{% endif %}
+                      </a>
+                    </li>
+                    {% endfor %}
+                  </ul>
+                  <p class="muted small" data-guild-empty hidden>見つかりませんでした。</p>
+                </div>
+              </details>
+            </div>
+          </div>
+        </details>
+        {% endif %}
       </div>
     </header>
-
-    {% if session and guild %}
-    <div class="server-bar">
-    </div>
-    {% endif %}
 
     <main class="container" id="main-content" tabindex="-1">
       {% block content %}{% endblock %}

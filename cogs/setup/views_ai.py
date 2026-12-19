@@ -15,10 +15,9 @@ from services.settings_validation import (
     validate_ai_thresholds,
 )
 
-from .embeds import step4_embed, step5_embed
-from .orchestrator import _finish_setup
+from . import paging
+from .embeds import step5_embed
 from .sessions import _edited_marks, _load_session
-from .views_wizard import Step4View
 
 if TYPE_CHECKING:
     from main import DiscordBot
@@ -224,25 +223,15 @@ class Step5View(discord.ui.View):
         assert session is not None
         await interaction.response.edit_message(embed=step5_embed(session.draft), view=Step5View(self.bot))
 
-    @discord.ui.button(label="◀ 戻る", style=discord.ButtonStyle.secondary, custom_id="setup:ai:back", row=1)
+    @discord.ui.button(label="◀ 前へ", style=discord.ButtonStyle.secondary, custom_id="setup:ai:back", row=1)
     async def back(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
         if not await ensure_setup_operator(interaction):
             return
-        assert interaction.guild is not None
-        session = await self._draft(interaction)
-        if session is None:
-            return
-        session = await setup_sessions.update(self.bot.db, session.message_id, step="quarantine")
-        assert session is not None
-        await interaction.response.edit_message(embed=step4_embed(session.draft), view=Step4View(self.bot))
+        await paging.show_page(interaction, self.bot, 4)
 
-    @discord.ui.button(label="完了する ✅", style=discord.ButtonStyle.success, custom_id="setup:ai:finish", row=1)
+    @discord.ui.button(label="次へ ▶", style=discord.ButtonStyle.success, custom_id="setup:ai:finish", row=1)
     async def finish(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
-        """下書きを部分適用で保存してダッシュボードへ戻る（できなかった項目は理由を残す）。"""
+        """Page 6（便利機能）へ進む。設定の保存は Page 7 で行う。"""
         if not await ensure_setup_operator(interaction):
             return
-        assert interaction.guild is not None
-        session = await self._draft(interaction)
-        if session is None:
-            return
-        await _finish_setup(interaction, self.bot, session)
+        await paging.show_page(interaction, self.bot, 6)
