@@ -133,7 +133,7 @@ GitHub Actions（[`.github/workflows/ci.yml`](.github/workflows/ci.yml)）で、
 | ジョブ | 内容 | 失敗したとき |
 | --- | --- | --- |
 | `test (Python 3.11 / 3.12)` | `ruff check`・`ruff format --check`・`pytest -n auto --cov`（カバレッジの下限は `pyproject.toml` の `[tool.coverage.report] fail_under` で強制し、Python 3.11 / 3.12 の両方で判定。サマリと artifact にも保存） | CI が赤になる（ブランチ保護で必須にすればマージを止められる） |
-| `typecheck (mypy)` | `mypy`（対象は `pyproject.toml` の `[tool.mypy]`。現在は `services/` と `web/`） | CI が赤になる（同上） |
+| `typecheck (mypy)` | `mypy`（対象は `pyproject.toml` の `[tool.mypy]`。`services/`・`web/`・`cogs/`） | CI が赤になる（同上） |
 | `依存の脆弱性（pip-audit）` | `pip-audit` で、入れた環境の依存を監査 | CI が赤になる（既知の脆弱性があれば止める） |
 
 ローカルでは同じコマンドで確かめられます。
@@ -141,16 +141,16 @@ GitHub Actions（[`.github/workflows/ci.yml`](.github/workflows/ci.yml)）で、
 ```bash
 pip install -r requirements.txt -r requirements-dev.txt -c constraints.txt
 ruff check . && ruff format --check .
-python -m mypy                       # 型チェック（services/ と web/）
+python -m mypy                       # 型チェック（services/・web/・cogs/）
 python -m pytest -q -n auto          # 並列でテスト
 python -m pytest -q --cov            # カバレッジ（term-missing）
 pip-audit                            # 入れた環境の依存を監査
 ```
 
 - **依存バージョンの固定**: 直接依存は [`requirements.txt`](requirements.txt) / [`requirements-dev.txt`](requirements-dev.txt) に範囲付きで書き、推移的依存まで含めた解決済みのバージョンを [`constraints.txt`](constraints.txt) に固定します。`pip install` には必ず `-c constraints.txt` を付け、CI（`.github/workflows/ci.yml`）と Raspberry Pi 本番（`/update`・`deploy/auto-update.sh`）も同じ制約を使います。`constraints.txt` は `uv pip compile --universal --python-version 3.11 requirements.txt requirements-dev.txt --no-emit-package pip -o constraints.txt` で生成し、更新時は requirements*.txt と一緒にコミットします（手で書き換えない）。
-- **型チェックは段階導入**です。対象は `pyproject.toml` の `[tool.mypy] files` で決めており、
-  現在は `services/` と `web/`（どちらも除外なしで型エラー 0 件）です。段階導入の最後として、
-  次は `cogs/` へ広げます。新しいファイルは自動で検査対象になります。
+- **型チェック**の対象は `pyproject.toml` の `[tool.mypy] files` で決めており、
+  現在は `services/`・`web/`・`cogs/`（除外なしで型エラー 0 件）です。
+  新しいファイルは自動で検査対象になります。
 - **カバレッジ**は `--cov` で計測し、CI では `pyproject.toml` の `[tool.coverage.report] fail_under`
   （現在は **80%**・小数点以下も判定）を下回ったときに失敗します（実測は約 82.8%）。
   どこが未テストかは `term-missing` の列と `coverage.xml`（artifact）で見られます。

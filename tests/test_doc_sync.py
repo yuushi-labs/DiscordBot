@@ -136,3 +136,44 @@ def test_security_operations_and_rehearsal_log_are_present_and_linked():
     assert "自動テスト" in rehearsal_text
     assert "未実施" in rehearsal_text
     assert "復旧所要時間" in rehearsal_text
+
+
+def _mypy_target_dirs() -> list[str]:
+    """`pyproject.toml` の `[tool.mypy] files` に定義された対象ディレクトリを返す。"""
+    pyproject = (ROOT / "pyproject.toml").read_text(encoding="utf-8")
+    section = pyproject.split("[tool.mypy]", 1)[1].split("\n[", 1)[0]
+    match = re.search(r"^files\s*=\s*\[([^\]]+)\]", section, re.MULTILINE)
+    assert match is not None, "pyproject.toml の [tool.mypy] に files が見つかりません"
+    return re.findall(r'"([^"]+)"', match.group(1))
+
+
+def test_mypy_target_docs_and_ci_comment_match_pyproject():
+    """`pyproject.toml` の mypy 対象と README・SPEC・ci.yml の記述がずれないようにする。"""
+    targets = _mypy_target_dirs()
+    assert targets == ["services", "web", "cogs"], f"想定外の [tool.mypy] files: {targets}"
+
+    expected_inline = "`services/`・`web/`・`cogs/`"
+    stale_phrases = (
+        "現在は services/ と web/",
+        "現在は `services/` と `web/`",
+        "（services/ と web/）",
+        "残るは段階導入の最後の cogs/",
+        "段階導入で残るは `cogs/`",
+        "次は `cogs/` へ広げます",
+    )
+
+    ci_text = (ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+    readme_text = (ROOT / "README.md").read_text(encoding="utf-8")
+    spec_current = (ROOT / "SPEC.md").read_text(encoding="utf-8").split("## 12. 決定履歴", 1)[0]
+
+    assert "services/・web/・cogs/" in ci_text, "ci.yml の mypy コメントが最新ではありません"
+    assert expected_inline in readme_text, "README.md の mypy 対象表記が最新ではありません"
+    assert "mypy`（`services/`・`web/`・`cogs/`" in spec_current, "SPEC.md の mypy 対象表記が最新ではありません"
+
+    for name, text in (
+        (".github/workflows/ci.yml", ci_text),
+        ("README.md", readme_text),
+        ("SPEC.md", spec_current),
+    ):
+        found = [phrase for phrase in stale_phrases if phrase in text]
+        assert not found, f"{name} に古い mypy 対象の記述が残っています: {found}"
