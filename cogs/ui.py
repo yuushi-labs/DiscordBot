@@ -959,3 +959,13 @@ async def ensure_setup_operator(interaction: discord.Interaction) -> bool:
         )
         return False
     return True
+
+
+def autocomplete_allowed(interaction: discord.Interaction, *, owner_only: bool = False) -> bool:
+    """候補を返してよいか（コマンド本体と同じ権限を autocomplete でも確認する）。"""
+    if interaction.guild is None:
+        return False
+    if owner_only and interaction.user.id != interaction.guild.owner_id:
+        return False
+    permissions = getattr(interaction, "permissions", None)
+    return bool(permissions and (permissions.administrator or permissions.manage_guild))

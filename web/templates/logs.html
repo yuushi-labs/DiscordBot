@@ -89,9 +89,9 @@
         <tr>
           <td class="nowrap" data-label="日時">{{ format_dt(item.created_at) }}</td>
           <td data-label="ユーザー"><code>{{ item.user_id }}</code></td>
-          <td data-label="ルール">{{ item.rule }}</td>
+          <td data-label="ルール">{{ detection_rule_label(item.rule) }}</td>
           <td data-label="危険度">{{ '%.1f' | format(item.heat) }}</td>
-          <td data-label="処置">{{ item.action }}{% if item.dry_run %} <span class="badge badge-warn">お試し監視</span>{% endif %}</td>
+          <td data-label="処置">{{ detection_action_label(item.action) }}{% if item.dry_run %} <span class="badge badge-warn">お試し監視</span>{% endif %}</td>
           <td data-label="状態">
             {% if item.released_at %}<span class="badge badge-muted">解除済み</span>
             {% else %}<span class="badge badge-ok">有効</span>{% endif %}
@@ -111,6 +111,9 @@
       </tbody>
     </table>
   </div>
+  {% else %}
+  <p class="muted">{% if search %}このキーワードに合う検知ログはありません。{% elif period %}この期間の検知ログはありません。{% else %}まだ検知ログがありません。荒らし対策が動くとここに表示されます。{% endif %}</p>
+  {% endif %}
   {% if has_prev or has_next %}
   <nav class="pager" aria-label="検知ログのページ送り">
     {% if has_prev %}
@@ -121,9 +124,6 @@
     <a class="button button-small" href="/guilds/{{ guild.id }}/logs?mode={{ active_kind }}&amp;days={{ period }}&amp;page={{ page + 1 }}{% if search %}&amp;q={{ search|urlencode }}{% endif %}">次へ →</a>
     {% endif %}
   </nav>
-  {% endif %}
-  {% else %}
-  <p class="muted">{% if search %}このキーワードに合う検知ログはありません。{% elif period %}この期間の検知ログはありません。{% else %}まだ検知ログがありません。荒らし対策が動くとここに表示されます。{% endif %}</p>
   {% endif %}
 </section>
 {% endif %}

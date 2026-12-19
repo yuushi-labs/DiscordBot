@@ -50,6 +50,18 @@ from web.log import logger
 from web.redirects import _redirect
 
 
+def _retry_fields(request: Request, payload: dict[str, Any] | None) -> list[tuple[str, str]]:
+    """エラー画面に持ち越すフォーム値を集める（複数選択も落とさない）。"""
+    fields: list[tuple[str, str]] = []
+    parsed = getattr(request, "_form", None)
+    items = parsed.multi_items() if parsed is not None and hasattr(parsed, "multi_items") else (payload or {}).items()
+    for key, value in items:
+        if key == "csrf" or not isinstance(value, str | int | float) or len(fields) >= 200:
+            continue
+        fields.append((str(key), str(value)[:2000]))
+    return fields
+
+
 class WebDeps:
     """1 つの FastAPI アプリの実行時依存をまとめたもの（`create_app` が 1 インスタンス作る）。"""
 
@@ -284,22 +296,11 @@ class WebDeps:
             # 画面のフォームなら、送信値をエラー画面に hidden で持ち越し、
             # 新しい CSRF トークンで「入力し直さずに再送」できるようにする（API は JSON を返す）。
             if not request.url.path.startswith("/api/"):
-                fields: list[tuple[str, str]] = []
-                # 複数選択（`getlist`）も落とさない。Starlette は解析済みのフォームを
-                # `request._form` に保持しているため、multi_items があればそちらを使う。
-                parsed = getattr(request, "_form", None)
-                if parsed is not None and hasattr(parsed, "multi_items"):
-                    items = parsed.multi_items()
-                else:
-                    items = (payload or {}).items()
-                for key, value in items:
-                    if key == "csrf":
-                        continue
-                    if isinstance(value, str | int | float) and len(fields) < 200:
-                        fields.append((str(key), str(value)[:2000]))
                 request.state.csrf_retry = {
                     "action": request.url.path + (f"?{request.url.query}" if request.url.query else ""),
-                    "fields": fields,
+                    "fields": _retry_fields(request, payload),
+                    "label": "入力内容を保持したまま保存し直す",
+                    "note": "安全のための確認だけが切れていました。入力内容は消えていません。",
                 }
             raise HTTPException(
                 status_code=403,
@@ -309,6 +310,26 @@ class WebDeps:
                     "（安全のための確認に失敗しました）"
                 ),
             )
+
+    def set_conflict_retry(
+        self,
+        request: Request,
+        payload: dict[str, Any],
+        *,
+        revision: str,
+        message: str,
+    ) -> None:
+        """競合時に入力値を保持し、最新の revision で明示的に再送できるようにする。"""
+        fields = [
+            (key, value) for key, value in _retry_fields(request, payload) if key not in {"revision", "updated_at"}
+        ]
+        fields.append(("revision", revision))
+        request.state.csrf_retry = {
+            "action": request.url.path + (f"?{request.url.query}" if request.url.query else ""),
+            "fields": fields,
+            "label": "入力内容で上書き保存",
+            "note": f"{message} 下のボタンで、あなたの入力内容を最新の設定に上書き保存できます。",
+        }
 
     def db(self, request: Request) -> Database:
         database = request.app.state.db

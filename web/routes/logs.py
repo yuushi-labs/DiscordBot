@@ -13,7 +13,7 @@ from services import detections as detection_service
 from services.moderation import ACTION_LABELS as PUNISHMENT_LABELS
 from web.auth import Session
 from web.deps import WebDeps
-from web.helpers import _json_body, _to_int, format_audit_detail
+from web.helpers import _json_body, _to_int, detection_action_label, detection_rule_label, format_audit_detail
 from web.redirects import _redirect
 from web.route_helpers import audit_context
 
@@ -31,6 +31,8 @@ def create_router(deps: WebDeps) -> APIRouter:
     LOG_KINDS = {"all": "すべて", "detections": "検知", "punishments": "処罰", "audit": "設定変更"}
     DAY_OPTIONS = {7: "直近 7 日", 30: "直近 30 日", 90: "直近 90 日", 0: "全期間"}
     DETECTIONS_PER_PAGE = 50
+    # SQLite の OFFSET は符号付き 64bit。URL の巨大な page をそのまま掛けない。
+    MAX_PAGE = 1_000_000
 
     @router.get("/guilds/{guild_id}/logs", response_class=HTMLResponse)
     async def logs_page(
@@ -54,20 +56,24 @@ def create_router(deps: WebDeps) -> APIRouter:
         period = _to_int(days)
         period = period if period in DAY_OPTIONS else 0
         since = (datetime.now(UTC) - timedelta(days=period)).isoformat() if period else None
-        current_page = max(1, _to_int(page) or 1)
-        offset = (current_page - 1) * DETECTIONS_PER_PAGE
+        current_page = min(max(1, _to_int(page) or 1), MAX_PAGE)
         # 種別を絞ったときは、その種別だけ DB から読む（重い画面を軽くする）。
+        detection_total = (
+            await detection_service.count(database, guild_id, query=search, since=since)
+            if active_kind in ("all", "detections")
+            else 0
+        )
+        # 範囲外のページは最後のページへ寄せる（空のページだけを見せない）。
+        last_page = max(1, (detection_total + DETECTIONS_PER_PAGE - 1) // DETECTIONS_PER_PAGE)
+        if active_kind in ("all", "detections"):
+            current_page = min(current_page, last_page)
+        offset = (current_page - 1) * DETECTIONS_PER_PAGE
         detections = (
             await detection_service.recent(
                 database, guild_id, limit=DETECTIONS_PER_PAGE, query=search, since=since, offset=offset
             )
             if active_kind in ("all", "detections")
             else []
-        )
-        detection_total = (
-            await detection_service.count(database, guild_id, query=search, since=since)
-            if active_kind in ("all", "detections")
-            else 0
         )
         punishments = (
             await moderation.recent(database, guild_id, limit=30, query=search, since=since)
@@ -87,6 +93,8 @@ def create_router(deps: WebDeps) -> APIRouter:
             guild=guild,
             active="logs",
             detections=detections,
+            detection_rule_label=detection_rule_label,
+            detection_action_label=detection_action_label,
             detection_total=detection_total,
             shown_from=offset + 1 if detections else 0,
             shown_to=offset + len(detections),

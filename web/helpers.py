@@ -522,6 +522,53 @@ def format_datetime(value: Any) -> str:
     return moment.astimezone(JST).strftime("%Y-%m-%d %H:%M JST")
 
 
+DETECTION_RULE_LABELS: dict[str, str] = {
+    "invite": "招待リンク",
+    "link": "リンク",
+    "everyone": "@everyone / @here",
+    "mass_mention": "大量メンション",
+    "mention_spam": "大量メンション",
+    "emoji": "絵文字",
+    "rapid": "連投",
+    "rapid_post": "連投",
+    "similar": "類似文の連投",
+    "cross_spam": "クロス投稿",
+    "join_raid": "参加急増",
+    "join_gate": "参加ゲート",
+    "antibot:bot_add": "不正な Bot 追加",
+    "none": "なし",
+}
+DETECTION_ACTION_LABELS: dict[str, str] = {
+    "warn": "警告",
+    "delete": "削除",
+    "timeout": "タイムアウト",
+    "kick": "キック",
+    "ban": "BAN",
+    "quarantine": "隔離",
+    "log_only": "記録のみ",
+    "extra_verify": "追加認証",
+    "queue": "保留",
+}
+
+
+def detection_rule_label(rule: str) -> str:
+    """検知ルールの内部キーを日本語にする（`rapid+link` のような組み合わせも分解する）。"""
+    parts = [part for part in str(rule).split("+") if part]
+    labels = []
+    for part in parts:
+        if part.startswith("antinuke:"):
+            action = DETECTION_ACTION_LABELS.get(part.split(":", 1)[1], part.split(":", 1)[1])
+            labels.append(f"Anti-Nuke（{action}）")
+        else:
+            labels.append(DETECTION_RULE_LABELS.get(part, part))
+    return "＋".join(labels) or "なし"
+
+
+def detection_action_label(action: str) -> str:
+    """検知時の処置キーを日本語にする。"""
+    return DETECTION_ACTION_LABELS.get(str(action), str(action))
+
+
 AUDIT_DETAIL_PREVIEW_CHARS = 300
 
 
@@ -588,6 +635,7 @@ async def apply_guild_settings(
     audit: dict[str, Any] | None = None,
     dry_run_disable_authorized: bool = False,
     ai_fields_authorized: set[str] | None = None,
+    expected_revision: str | None = None,
 ) -> guild_settings.GuildSettings:
     """設定画面・API の入力から `guild_settings.update_settings` を呼ぶ（検証込み）。
 
@@ -609,6 +657,7 @@ async def apply_guild_settings(
         # 検証した基準のログチャンネルを渡す（書き込みトランザクション内で最新値と照合し、
         # 検証後に別の保存が直していれば上書きしない）。
         log_channel_checked_against=current.log_channel_id,
+        expected_revision=expected_revision,
         **fields,
     )
 

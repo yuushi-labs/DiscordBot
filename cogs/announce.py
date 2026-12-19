@@ -22,6 +22,7 @@ from discord import app_commands
 from discord.ext import commands, tasks
 
 from cogs.ui import (
+    autocomplete_allowed,
     channel_usable_problem,
     error_embed,
     field,
@@ -599,7 +600,7 @@ class Announce(commands.Cog):
         self, interaction: discord.Interaction, current: str
     ) -> list[app_commands.Choice[int]]:
         """登録済みアナウンスを番号と名前で補完する。"""
-        if interaction.guild is None:
+        if interaction.guild is None or not autocomplete_allowed(interaction):
             return []
         items = await announce_service.list_all(self.bot.db, interaction.guild.id)
         needle = current.strip().lower()

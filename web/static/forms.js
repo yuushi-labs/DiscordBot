@@ -38,7 +38,8 @@
       var nodes = form.querySelectorAll(selector);
       for (var i = 0; i < nodes.length; i += 1) {
         var node = nodes[i];
-        if (node.tagName === "SELECT" && node.multiple) {
+        if (node.tagName === "SELECT") {
+          // single/multiple とも defaultValue は無い。初期選択（defaultSelected）と比べる。
           for (var j = 0; j < node.options.length; j += 1) {
             if (node.options[j].selected !== node.options[j].defaultSelected) {
               return true;

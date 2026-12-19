@@ -5,11 +5,12 @@ from __future__ import annotations
 from typing import Any
 from urllib.parse import quote
 
-from fastapi import APIRouter, Depends, Request
+from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import HTMLResponse
 
 from services import bot_bridge, role_validation
 from services import rolepanel as rolepanel_service
+from services.revision import RevisionConflict, current_revision, normalize_revision
 from web.auth import Session
 from web.deps import WebDeps
 from web.helpers import _extra_role_options, _form_id_list, _snapshot_channel_map, _snapshot_role_map
@@ -156,7 +157,7 @@ def create_router(deps: WebDeps) -> APIRouter:
                 role_ids=new_role_ids if roles_changed else None,
                 # 検証に使った一覧を渡し、読み取りから書き込みまでの同時編集（ロール変更を含む）を検知する。
                 expect_role_ids=list(panel.role_ids),
-                expect_updated_at=str(form.get("revision") or "") or None,
+                expect_updated_at=normalize_revision(form.get("revision")),
                 audit={
                     "actor": session.name,
                     "action": "rolepanel.update",
@@ -182,6 +183,15 @@ def create_router(deps: WebDeps) -> APIRouter:
                     },
                 },
             )
+        except RevisionConflict as error:
+            latest = await rolepanel_service.get_panel_by_short_id(database, guild_id, panel_id)
+            deps.set_conflict_retry(
+                request,
+                payload,
+                revision=current_revision(latest.updated_at if latest is not None else panel.updated_at),
+                message=str(error),
+            )
+            raise HTTPException(status_code=409, detail=str(error)) from error
         except ValueError as error:
             return _redirect(f"{back}?error={quote(str(error))}")
         if updated is None:

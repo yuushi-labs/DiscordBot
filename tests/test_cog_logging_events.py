@@ -24,6 +24,7 @@ from cogs.logging import (
     _actor_text,
     _describe_change,
     _format_config_value,
+    _record_content_enabled,
     _summary_text,
     event_embed,
 )
@@ -974,6 +975,19 @@ async def test_logging_save_emits_settings_update_and_status(bot, db):
     await cog.disable_command(ctx)
     rows = await _stored_events(db)
     assert any("監査ログ: ON → OFF" in str(row["detail"]) for row in rows)
+
+
+async def test_logging_content_rejects_unknown_values_without_saving(bot, db):
+    """タイプミスを False として保存しない（プレフィックスの引数エラーを明示する）。"""
+    await _enabled(db)
+    cog = bot.get_cog("AuditLogging")
+    ctx = _ctx(_guild())
+    await cog.content_command(ctx, "banana")
+    assert "本文の記録を変更できません" in _embed_text(ctx.sent[-1])
+    assert (await audit_service.get_config(db, GUILD)).record_content is False
+    # bool 変換が受け付けていた表記は引き続き使える。
+    assert _record_content_enabled("enable") is True
+    assert _record_content_enabled("metadata") is False
 
 
 async def test_logging_apply_enabled_handles_same_state_and_missing_channel(bot, db):

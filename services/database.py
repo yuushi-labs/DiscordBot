@@ -17,7 +17,7 @@ from typing import Any
 
 import aiosqlite
 
-SCHEMA_VERSION = 30
+SCHEMA_VERSION = 31
 
 SCHEMA_V1 = """
 CREATE TABLE IF NOT EXISTS schema_version (
@@ -1129,9 +1129,50 @@ CREATE INDEX IF NOT EXISTS idx_radar_audit_logs_recent
 """
 
 
-# v30: ロールパネルの同時編集を検知するための更新時刻。
-# 既存行は作成時刻で埋め、Web の保存時に画面を開いた時点の値と照合する。
+# v30: 匿名意見箱・目安箱（投票・承認ステータス・自動スレッド対応）。
 SCHEMA_V30 = """
+CREATE TABLE IF NOT EXISTS suggestion_settings (
+    guild_id         INTEGER PRIMARY KEY,
+    channel_id       INTEGER,
+    log_channel_id   INTEGER,
+    auto_thread      INTEGER NOT NULL DEFAULT 1,
+    anonymous        INTEGER NOT NULL DEFAULT 1,
+    cooldown_seconds INTEGER NOT NULL DEFAULT 60,
+    updated_at       TEXT    NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS suggestions (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    guild_id   INTEGER NOT NULL,
+    channel_id INTEGER,
+    message_id INTEGER,
+    thread_id  INTEGER,
+    author_id  INTEGER NOT NULL,
+    content    TEXT    NOT NULL,
+    status     TEXT    NOT NULL DEFAULT 'open',
+    staff_note TEXT,
+    staff_id   INTEGER,
+    created_at TEXT    NOT NULL,
+    updated_at TEXT    NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_suggestions_guild_status
+    ON suggestions (guild_id, status, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_suggestions_message
+    ON suggestions (message_id);
+
+CREATE TABLE IF NOT EXISTS suggestion_votes (
+    suggestion_id INTEGER NOT NULL,
+    user_id       INTEGER NOT NULL,
+    vote          INTEGER NOT NULL,
+    PRIMARY KEY (suggestion_id, user_id),
+    FOREIGN KEY (suggestion_id) REFERENCES suggestions (id) ON DELETE CASCADE
+);
+"""
+
+
+# v31: ロールパネルの同時編集を検知するための更新時刻。
+# 既存行は作成時刻で埋め、Web の保存時に画面を開いた時点の値と照合する。
+SCHEMA_V31 = """
 ALTER TABLE rolepanel_panels ADD COLUMN updated_at TEXT NOT NULL DEFAULT '';
 UPDATE rolepanel_panels SET updated_at = created_at WHERE updated_at = '';
 """
@@ -1168,6 +1209,7 @@ MIGRATIONS: tuple[tuple[int, str], ...] = (
     (28, SCHEMA_V28),
     (29, SCHEMA_V29),
     (30, SCHEMA_V30),
+    (31, SCHEMA_V31),
 )
 
 

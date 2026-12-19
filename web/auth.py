@@ -132,11 +132,14 @@ def safe_next(value: str | None) -> str:
     # Cookie は `/` を含む値を自動で引用符で囲むため、保存された引用符を外す。
     if len(text) >= 2 and text[0] == '"' and text[-1] == '"':
         text = text[1:-1]
-    text = unquote(text)
-    if not text.startswith("/") or text.startswith("//") or "\\" in text:
+    decoded = unquote(text)
+    if not decoded.startswith("/") or decoded.startswith("//") or "\\" in decoded:
         return "/"
-    if any(ord(char) < 0x20 for char in text):
+    if any(ord(char) < 0x20 for char in decoded):
         return "/"
+    # 検証だけデコード済みの値で行い、返すのは元の文字列にする。
+    # ここでデコードした値を返すと、Cookie・login の next・callback で二重デコードされ、
+    # クエリの `%26` が `&` になって壊れる。
     return text
 
 

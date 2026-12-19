@@ -10,6 +10,7 @@ from discord import app_commands
 from discord.ext import commands
 
 from cogs.ui import (
+    autocomplete_allowed,
     ephemeral_public_enabled,
     error_embed,
     field,
@@ -42,7 +43,10 @@ logger = logging.getLogger(__name__)
 async def backup_id_autocomplete(interaction: discord.Interaction, current: str) -> list[app_commands.Choice[int]]:
     """保存済みバックアップを ID で補完する（一覧を見てコピーする手間をなくす）。"""
     database = getattr(interaction.client, "db", None)
-    if interaction.guild is None or database is None:
+    command = getattr(interaction, "command", None)
+    qualified = str(getattr(command, "qualified_name", ""))
+    owner_only = qualified.endswith((" restore", " delete"))
+    if interaction.guild is None or database is None or not autocomplete_allowed(interaction, owner_only=owner_only):
         return []
     snapshots = await backup_service.list_snapshots(database, interaction.guild.id)
     needle = current.strip().lower()

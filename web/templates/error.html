@@ -30,8 +30,8 @@
     <input type="hidden" name="{{ name }}" value="{{ value }}" />
     {% endfor %}
     <div class="actions">
-      <button class="button button-primary" type="submit">入力内容を保持したまま保存し直す</button>
-      <span class="muted small">安全のための確認だけが切れていました。入力内容は消えていません。</span>
+      <button class="button button-primary" type="submit">{{ csrf_retry.label or "入力内容を保持したまま保存し直す" }}</button>
+      <span class="muted small">{{ csrf_retry.note or "入力内容は消えていません。" }}</span>
     </div>
   </form>
   {% endif %}

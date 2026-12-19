@@ -9,6 +9,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import HTMLResponse
 
 from services import ai_moderation, bot_bridge, guild_settings, heat, role_validation, tuning, welcome
+from services.revision import ABSENT_REVISION, RevisionConflict, current_revision, normalize_revision
 from services.settings_validation import normalize_preset_thresholds
 from services.settings_validation import require_id as _require_int
 from services.settings_validation import require_id_list as _require_int_list
@@ -41,15 +42,13 @@ def _error_redirect(path: str, guild_id: int, message: str):
     return _redirect(f"/guilds/{guild_id}/{path}?error={quote(message)}{suffix}")
 
 
-CONFLICT_MESSAGE = "他の人が先に設定を保存しました。最新の内容を確認して、もう一度保存してください。"
-
-
-def _stale_revision(current: guild_settings.GuildSettings | welcome.WelcomeSettings, payload: dict[str, Any]) -> bool:
-    """画面を開いた時点の `updated_at` と保存対象がずれていないか（未指定は従来どおり許可）。"""
-    revision = payload.pop("revision", None)
-    if revision in (None, ""):
-        return False
-    return str(revision) != str(current.updated_at or "")
+def _revision_value(payload: dict[str, Any]) -> str | None:
+    """送信された revision を取り出す（API の `updated_at` エイリアスも受ける）。"""
+    value = payload.pop("revision", None)
+    alias = payload.pop("updated_at", None)
+    if value is None:
+        value = alias
+    return normalize_revision(value)
 
 
 def create_router(deps: WebDeps) -> APIRouter:
@@ -168,8 +167,7 @@ def create_router(deps: WebDeps) -> APIRouter:
         guild = await write_guild_access(session, guild_id)
         database = db(request)
         current = await guild_settings.get_settings(database, guild_id)
-        if _stale_revision(current, payload):
-            return _error_redirect("settings", guild_id, CONFLICT_MESSAGE)
+        revision = _revision_value(payload)
         # 厳しさ設定を変える送信では、クライアント JS が書き換えるはずのしきい値を
         # サーバー側でもそろえる（JS が届かない送信で選んだプリセットが効かなくなるのを防ぐ）。
         normalize_preset_thresholds(current, payload)
@@ -221,6 +219,7 @@ def create_router(deps: WebDeps) -> APIRouter:
                 dry_run_disable_authorized=can_assign,
                 # 非管理者の保存は AI 項目を一切書き換えない（認可後に別の管理者が変えた値を守る）。
                 ai_fields_authorized=ai_changed_fields if can_assign else set(),
+                expected_revision=revision,
                 audit={
                     "actor": session.name,
                     "action": "settings.update",
@@ -244,6 +243,15 @@ def create_router(deps: WebDeps) -> APIRouter:
                     },
                 },
             )
+        except RevisionConflict as error:
+            latest = await guild_settings.get_settings(database, guild_id)
+            deps.set_conflict_retry(
+                request,
+                payload,
+                revision=current_revision(latest.updated_at),
+                message=str(error),
+            )
+            raise HTTPException(status_code=409, detail=str(error)) from error
         except ValueError as error:
             return _error_redirect("settings", guild_id, str(error))
         return _redirect(f"/guilds/{guild_id}/settings?saved=1")
@@ -304,8 +312,7 @@ def create_router(deps: WebDeps) -> APIRouter:
                 fields["auto_role_ids"] = _require_int_list(payload.get("auto_role_ids"), field_name="自動付与ロール")
             fields["enabled"] = form.get("enabled") in ("1", "true", "on", "yes")
             current = await welcome.get_settings(database, guild_id)
-            if _stale_revision(current, payload):
-                return _error_redirect("welcome", guild_id, CONFLICT_MESSAGE)
+            revision = _revision_value(payload)
             # 並び順だけが違う送信は「変更なし」として捨てる（同時に入った変更を上書きしない）。
             if "auto_role_ids" in fields and role_validation.ids_equal(fields["auto_role_ids"], current.auto_role_ids):
                 fields.pop("auto_role_ids")
@@ -348,8 +355,18 @@ def create_router(deps: WebDeps) -> APIRouter:
                 # 表示・認可に使った自動付与ロールが、書き込みまでに変わっていないか確認する。
                 expect_auto_role_ids=list(current.auto_role_ids),
                 expect_enabled=current.enabled,
+                expected_revision=revision,
                 **fields,
             )
+        except RevisionConflict as error:
+            latest = await welcome.get_settings(database, guild_id)
+            deps.set_conflict_retry(
+                request,
+                payload,
+                revision=current_revision(latest.updated_at),
+                message=str(error),
+            )
+            raise HTTPException(status_code=409, detail=str(error)) from error
         except ValueError as error:
             return _error_redirect("welcome", guild_id, str(error))
         return _redirect(f"/guilds/{guild_id}/welcome?saved=1")
@@ -391,6 +408,7 @@ def create_router(deps: WebDeps) -> APIRouter:
                 "ai_available": ai_config.enabled,
             },
             "updated_at": current.updated_at,
+            "revision": current.updated_at or ABSENT_REVISION,
         }
 
     def settings_api_view(settings: guild_settings.GuildSettings) -> dict[str, Any]:
@@ -415,6 +433,7 @@ def create_router(deps: WebDeps) -> APIRouter:
             "ai_out_action": settings.ai_out_action,
             "ai_min_confidence": settings.ai_min_confidence,
             "updated_at": settings.updated_at,
+            "revision": settings.updated_at or ABSENT_REVISION,
         }
 
     @router.put("/api/guilds/{guild_id}/settings")
@@ -432,8 +451,7 @@ def create_router(deps: WebDeps) -> APIRouter:
                 raise HTTPException(status_code=400, detail=f"{key} は配列で指定してください。")
         database = db(request)
         current = await guild_settings.get_settings(database, guild_id)
-        if _stale_revision(current, payload):
-            raise HTTPException(status_code=409, detail=CONFLICT_MESSAGE)
+        revision = _revision_value(payload)
         # 厳しさ設定を変える送信では、画面の保存と同じく、旧プリセットの値のままで届いた
         # しきい値を上書きとして固定しない（設定を GET して PUT し直す使い方でプリセットが
         # 効かなくなるのを防ぐ）。入力し直した値だけを上書きとして残す。
@@ -493,6 +511,7 @@ def create_router(deps: WebDeps) -> APIRouter:
                 payload,
                 dry_run_disable_authorized=can_assign,
                 ai_fields_authorized=set(AI_FORM_KEYS) if can_assign else set(),
+                expected_revision=revision,
                 audit={
                     "actor": session.name,
                     "action": "settings.update",
@@ -505,6 +524,8 @@ def create_router(deps: WebDeps) -> APIRouter:
                     },
                 },
             )
+        except RevisionConflict as error:
+            raise HTTPException(status_code=409, detail=str(error)) from error
         except ValueError as error:
             raise HTTPException(status_code=400, detail=str(error)) from error
         return settings_api_view(updated)
@@ -523,6 +544,7 @@ def create_router(deps: WebDeps) -> APIRouter:
             "auto_role_ids": current.auto_role_ids,
             "enabled": current.enabled,
             "updated_at": current.updated_at,
+            "revision": current.updated_at or ABSENT_REVISION,
         }
 
     @router.put("/api/guilds/{guild_id}/welcome")
@@ -536,8 +558,7 @@ def create_router(deps: WebDeps) -> APIRouter:
         guild = await write_guild_access(session, guild_id)
         database = db(request)
         current = await welcome.get_settings(database, guild_id)
-        if _stale_revision(current, payload):
-            raise HTTPException(status_code=409, detail=CONFLICT_MESSAGE)
+        revision = _revision_value(payload)
         try:
             fields: dict[str, Any] = {}
             if "channel_id" in payload:
@@ -596,8 +617,11 @@ def create_router(deps: WebDeps) -> APIRouter:
                 # 表示・認可に使った自動付与ロールが、書き込みまでに変わっていないか確認する。
                 expect_auto_role_ids=list(current.auto_role_ids),
                 expect_enabled=current.enabled,
+                expected_revision=revision,
                 **fields,
             )
+        except RevisionConflict as error:
+            raise HTTPException(status_code=409, detail=str(error)) from error
         except ValueError as error:
             raise HTTPException(status_code=400, detail=str(error)) from error
         return {
@@ -607,6 +631,8 @@ def create_router(deps: WebDeps) -> APIRouter:
             "embed_title": updated.embed_title,
             "embed_color": updated.embed_color,
             "enabled": updated.enabled,
+            "updated_at": updated.updated_at,
+            "revision": updated.updated_at or ABSENT_REVISION,
         }
 
     @router.post("/api/guilds/{guild_id}/welcome/preview")

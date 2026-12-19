@@ -209,3 +209,21 @@ def test_guild_redirect_keeps_guild_id_path_and_error_query(seeded):
             assert "error" in parse_qs(parts.query)
     finally:
         bot_bridge.set_snapshot({"ready": False, "guilds": [], "latency_ms": None})
+
+
+def test_root_login_clears_a_previous_return_cookie(tmp_path):
+    asyncio.run(_seed(tmp_path / "web.db"))
+    bot_bridge.set_snapshot(_ROLE_SNAPSHOT)
+    try:
+        app = create_app(settings=_web_settings(tmp_path), oauth_client=_FakeOAuth())
+        with TestClient(app) as client:
+            first = client.get("/auth/login?next=/guilds/100/settings", follow_redirects=False)
+            assert first.status_code == 302
+            assert "moriq_login_next" in first.headers.get("set-cookie", "")
+            second = client.get("/auth/login?next=/", follow_redirects=False)
+            assert second.status_code == 302
+            cookie = second.headers.get("set-cookie", "")
+            assert "moriq_login_next=" in cookie
+            assert "Max-Age=0" in cookie or "expires=" in cookie.lower()
+    finally:
+        bot_bridge.set_snapshot({"ready": False, "guilds": [], "latency_ms": None})

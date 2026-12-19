@@ -13,9 +13,10 @@
 
 {% if saved == '1' %}
 <div class="alert alert-ok" role="status">
-  <p>パネルの設定を保存しました。設定はすでに有効です。 <span class="badge badge-warn">Discord 表示は未更新</span></p>
+  <p>パネルの設定を保存しました。 <span class="badge badge-warn">Discord の表示はまだ更新されていません</span></p>
   <p class="muted small">
-    Discord 上の見た目は、Bot の <b><code>/rolepanel repost</code></b>（投稿し直す）を実行するまで変わりません。
+    この画面の設定は保存済みです。Discord 上の見た目を更新するには、Bot の
+    <b><code>/rolepanel repost</code></b>（投稿し直す）を実行してください。
   </p>
   <p>
     <button type="button" class="button button-small" data-copy-text="/rolepanel repost">/rolepanel repost をコピー</button>

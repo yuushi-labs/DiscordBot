@@ -67,6 +67,7 @@ INITIAL_COGS: tuple[str, ...] = (
     "cogs.tools",
     "cogs.info",
     "cogs.radar",
+    "cogs.suggestions",
 )
 
 # systemd（`Restart=on-failure`）に「異常終了 → 再起動」と伝えるための終了コード。
@@ -163,7 +164,8 @@ def command_error_embed(error: commands.CommandError) -> discord.Embed:
             )
     return error_embed(
         "エラーが発生しました",
-        "もう一度実行してください。直らないときは `/help` で使い方を確認するか、サーバー管理者に連絡してください。",
+        "同じコマンドを 1 回だけ実行し直してください。直らないときは `/help コマンド名` で引数を確認し、"
+        "それでも解決しないときは「コマンド名・実行した時刻・表示されたメッセージ」をサーバー管理者へ伝えてください。",
     )
 
 
@@ -543,7 +545,8 @@ class DiscordBot(commands.Bot):
                 logger.exception("スラッシュコマンドで例外が発生しました", exc_info=original)
                 embed = error_embed(
                     "エラーが発生しました",
-                    "もう一度実行してください。直らないときは `/help` で使い方を確認するか、サーバー管理者に連絡してください。",
+                    "同じコマンドを 1 回だけ実行し直してください。直らないときは `/help コマンド名` で引数を確認し、"
+                    "それでも解決しないときは「コマンド名・実行した時刻・表示されたメッセージ」をサーバー管理者へ伝えてください。",
                 )
         elif isinstance(error, app_commands.MissingPermissions):
             embed = error_embed(
@@ -562,7 +565,8 @@ class DiscordBot(commands.Bot):
             logger.error("スラッシュコマンドのエラー: %r", error)
             embed = error_embed(
                 "エラーが発生しました",
-                "もう一度実行してください。直らないときは `/help` で使い方を確認するか、サーバー管理者に連絡してください。",
+                "同じコマンドを 1 回だけ実行し直してください。直らないときは `/help コマンド名` で引数を確認し、"
+                "それでも解決しないときは「コマンド名・実行した時刻・表示されたメッセージ」をサーバー管理者へ伝えてください。",
             )
 
         if interaction.response.is_done():

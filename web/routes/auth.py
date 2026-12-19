@@ -86,6 +86,10 @@ def create_router(deps: WebDeps) -> APIRouter:
                 secure=cookie_secure(request),
                 path="/",
             )
+        else:
+            # 戻り先がルート（`next` 省略・`next=/`）のログインでは、前回の戻り先を残さない。
+            # 未ログイン時の戻り先は、ログイン画面のリンクが `?next=` で明示的に引き継ぐ。
+            response.delete_cookie(NEXT_COOKIE_NAME, path="/", secure=cookie_secure(request))
         logger.info("Discord の認可画面へリダイレクトします（%s）", auth_log_context(request))
         return response
 

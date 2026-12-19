@@ -67,6 +67,8 @@ ACTION_LABELS: dict[str, str] = {
     "radar.settings.band": "防衛レーダーのしきい値",
     "ticket.update": "チケットの設定",
     "ticket.log_channel": "チケットのログ送信先",
+    "suggestions.settings": "ご意見箱の設定",
+    "suggestions.status": "ご意見のステータス変更",
     "approve": "承認",
     "dismiss": "却下",
     "log_only": "記録のみ",
@@ -236,8 +238,14 @@ def _where(guild_id: int | None, query: str | None, since: str | None) -> tuple[
     text = (query or "").strip()
     if text:
         like = like_pattern(text)
-        sql += " AND (actor LIKE ? ESCAPE '\\' OR action LIKE ? ESCAPE '\\' OR detail LIKE ? ESCAPE '\\')"
+        clauses = ["actor LIKE ? ESCAPE '\\'", "action LIKE ? ESCAPE '\\'", "detail LIKE ? ESCAPE '\\'"]
         params.extend([like, like, like])
+        # 画面には日本語ラベルを出しているため、ラベルでも検索できるようにする。
+        label_actions = [key for key, label in ACTION_LABELS.items() if text in label]
+        if label_actions:
+            clauses.append(f"action IN ({', '.join('?' for _ in label_actions)})")
+            params.extend(label_actions)
+        sql += " AND (" + " OR ".join(clauses) + ")"
     return sql, params
 
 

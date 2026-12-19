@@ -209,6 +209,23 @@ def test_settings_update_requires_csrf_and_is_audited(seeded):
         assert logs and logs[0]["action"] == "settings.update"
 
 
+def test_settings_page_csrf_failure_preserves_submitted_values(seeded):
+    """CSRF が切れても、入力し直さずに再送できるよう送信値を保持する（U2-02）。"""
+    app = create_app(settings=web_settings(seeded.parent), oauth_client=FakeOAuth())
+    with TestClient(app) as client:
+        login(client)
+        response = client.post(
+            f"/guilds/{GOOD_GUILD}/settings",
+            data={"csrf": "expired", "revision": "old", "preset": "strict", "dry_run": "1"},
+            follow_redirects=False,
+        )
+    assert response.status_code == 403
+    assert "入力内容は消えていません" in response.text
+    assert 'name="preset" value="strict"' in response.text
+    assert 'name="dry_run" value="1"' in response.text
+    assert 'name="revision" value="old"' in response.text
+
+
 def test_settings_rejects_a_stale_revision_on_page_and_api(seeded):
     """2 人で同時に編集したとき、古い画面からの保存で相手の変更を消さない。"""
     app = create_app(settings=web_settings(seeded.parent), oauth_client=FakeOAuth())
@@ -219,14 +236,39 @@ def test_settings_rejects_a_stale_revision_on_page_and_api(seeded):
             data={"csrf": me["csrf"], "revision": "old", "preset": "relaxed"},
             follow_redirects=False,
         )
-        assert page.status_code == 302
-        assert "error=" in page.headers["location"]
+        assert page.status_code == 409
+        assert "他の人が先に設定を保存しました" in page.text
+        # 入力内容を hidden で保持し、最新の revision で明示的に再送できる。
+        assert 'name="preset" value="relaxed"' in page.text
+        assert 'name="revision"' in page.text
         response = client.put(
             f"/api/guilds/{GOOD_GUILD}/settings",
             json={"csrf": me["csrf"], "revision": "old", "preset": "relaxed"},
         )
         assert response.status_code == 409
         assert "他の人が先に設定を保存しました" in response.text
+
+
+def test_settings_api_accepts_the_updated_at_alias_and_returns_revision(seeded):
+    """GET が返す `updated_at` をそのまま PUT に戻しても競合扱いにならない。"""
+    app = create_app(settings=web_settings(seeded.parent), oauth_client=FakeOAuth())
+    with TestClient(app) as client:
+        me = login(client)
+        current = client.get(f"/api/guilds/{GOOD_GUILD}/settings").json()
+        assert current["revision"] == current["updated_at"]
+        created = client.put(
+            f"/api/guilds/{GOOD_GUILD}/settings",
+            json={"csrf": me["csrf"], "revision": current["revision"], "preset": "standard"},
+        )
+        assert created.status_code == 200, created.text
+        fetched = client.get(f"/api/guilds/{GOOD_GUILD}/settings").json()
+        assert fetched["revision"] == fetched["updated_at"]
+        updated = client.put(
+            f"/api/guilds/{GOOD_GUILD}/settings",
+            json={"csrf": me["csrf"], "updated_at": fetched["updated_at"], "preset": "relaxed"},
+        )
+        assert updated.status_code == 200, updated.text
+        assert updated.json()["revision"] == updated.json()["updated_at"]
 
 
 def test_settings_update_validates_threshold_order(seeded):
@@ -856,8 +898,11 @@ def test_welcome_rejects_a_stale_revision(seeded):
             },
             follow_redirects=False,
         )
-    assert response.status_code == 302
-    assert "error=" in response.headers["location"]
+    assert response.status_code == 409
+    assert "他の人が先に" in response.text
+    assert "保存しました" in response.text
+    assert 'name="join_message" value="{user} さん、ようこそ！"' in response.text
+    assert 'name="revision"' in response.text
     assert asyncio.run(real_state(seeded)).join_message == before.join_message
 
 
@@ -1741,6 +1786,8 @@ def test_logs_keyword_search_and_kind_filter(seeded):
         found = client.get(f"/guilds/{GOOD_GUILD}/logs?q=mention_spam")
         assert found.status_code == 200
         assert "mention_spam" in found.text
+        assert "大量メンション" in found.text
+        assert "警告" in found.text
         assert "<code>77</code>" not in found.text  # 別の検知は出ない
         empty = client.get(f"/guilds/{GOOD_GUILD}/logs?q=no-such-word")
         assert "このキーワードに合う検知ログはありません" in empty.text
@@ -1779,11 +1826,16 @@ def test_logs_period_filter_paging_and_total_count(seeded):
         assert "次へ →" in first.text
         assert "table-cards" in first.text
         assert 'data-label="操作"' in first.text
+        assert "連投" in first.text
         second = client.get(f"/guilds/{GOOD_GUILD}/logs?mode=detections&days=7&page=2")
         assert "全 56 件中 51〜56 件" in second.text
         assert "← 前へ" in second.text
         empty = client.get(f"/guilds/{GOOD_GUILD}/logs?mode=detections&days=abc")
         assert "全 56 件中 1〜50 件" in empty.text  # 不明な期間は全期間に倒す
+        huge = client.get(f"/guilds/{GOOD_GUILD}/logs?mode=detections&page=9223372036854775808")
+        assert huge.status_code == 200
+        assert "全 56 件中 51〜56 件" in huge.text  # 範囲外は最後のページへ寄せる
+        assert "← 前へ" in huge.text
 
 
 def test_settings_page_explains_terms_and_marks_unsaved_changes(seeded):
@@ -2183,7 +2235,7 @@ def test_login_redirect_keeps_next_page_in_cookie(seeded):
         assert response.headers["location"] == "/login"
         assert safe_next(client.cookies.get("moriq_login_next")) == f"/guilds/{GOOD_GUILD}/settings"
 
-        login_page = client.get("/auth/login", follow_redirects=False)
+        login_page = client.get(f"/auth/login?next=/guilds/{GOOD_GUILD}/settings", follow_redirects=False)
         state = parse_qs(urlparse(login_page.headers["location"]).query)["state"][0]
         callback = client.get(f"/auth/callback?code=abc&state={state}", follow_redirects=False)
         assert callback.status_code == 302

@@ -14,6 +14,7 @@ from discord import app_commands
 from discord.ext import commands, tasks
 
 from cogs.ui import (
+    autocomplete_allowed,
     embed_usable_problem,
     error_embed,
     field,
@@ -570,7 +571,7 @@ class Giveaway(commands.Cog):
         self, interaction: discord.Interaction, current: str
     ) -> list[app_commands.Choice[str]]:
         """開催中・終了済みの抽選メッセージ ID を補完する。"""
-        if interaction.guild is None:
+        if interaction.guild is None or not autocomplete_allowed(interaction):
             return []
         rows = await giveaway_service.list_recent(self.bot.db, interaction.guild.id, limit=25)
         needle = current.strip().lower()

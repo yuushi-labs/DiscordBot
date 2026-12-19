@@ -700,3 +700,9 @@ def test_persistent_help_view_shares_cog_registry(bot):
     assert cog is not None
     assert cog._view._registry is cog._views
     assert cog._view in cog._views
+
+
+def test_command_examples_use_real_arguments_and_subcommands():
+    assert help_cog.COMMAND_EXAMPLES["timeout"] == "/timeout @ユーザー 10 理由"
+    assert "announce send" not in help_cog.COMMAND_EXAMPLES
+    assert help_cog.COMMAND_EXAMPLES["announce add"].startswith("/announce add ")

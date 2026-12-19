@@ -14,6 +14,7 @@ from datetime import UTC, datetime
 
 from services import dashboard, role_conflicts, search
 from services.database import Database, clamp_limit
+from services.revision import RevisionConflict, current_revision, normalize_revision
 
 MODES: tuple[str, ...] = ("single", "multi")
 MAX_ROLES = 25
@@ -472,8 +473,10 @@ async def update_panel(
                 "他の操作でパネルのロールが変更されました。最新の内容を読み直してから、もう一度保存してください"
                 "（Bot は `/rolepanel edit` を開き直してください）。"
             )
-        if expect_updated_at is not None and str(expect_updated_at) != panel.updated_at:
-            raise ValueError("他の人が先にパネルを保存しました。最新の内容を確認して、もう一度保存してください。")
+        if expect_updated_at is not None and normalize_revision(expect_updated_at) != current_revision(
+            panel.updated_at
+        ):
+            raise RevisionConflict("他の人が先にパネルを保存しました。最新の内容を確認して、もう一度保存してください。")
         if role_ids is not None:
             panel.role_ids = normalize_role_ids(role_ids)
             if problem := await role_conflicts.conflict_problem(db, panel.guild_id, "panel_role_ids", panel.role_ids):
