@@ -23,6 +23,14 @@ async def test_update_settings_partial(db):
     assert settings.enabled is True
 
 
+async def test_expected_revision_is_checked_inside_the_write_transaction(db):
+    first = await welcome.update_settings(db, 1, join_message="最初", expected_revision="absent")
+    with pytest.raises(welcome.RevisionConflict):
+        await welcome.update_settings(db, 1, join_message="古い画面", expected_revision="absent")
+    updated = await welcome.update_settings(db, 1, join_message="次の画面", expected_revision=first.updated_at)
+    assert updated.join_message == "次の画面"
+
+
 async def test_update_rejects_unknown_and_invalid(db):
     with pytest.raises(ValueError):
         await welcome.update_settings(db, 1, unknown=1)

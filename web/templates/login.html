@@ -32,7 +32,8 @@
       {% endif %}
 
       {% if oauth_configured %}
-      <a class="button button-primary button-block" href="/auth/login">Discord でログイン</a>
+      <a class="button button-primary button-block" href="/auth/login{% if next_path and next_path != '/' %}?next={{ next_path|urlencode }}{% endif %}">Discord でログイン</a>
+      {% if next_path and next_path != '/' %}<p class="muted small">ログイン後、開こうとしていたページ（{{ next_path }}）に戻ります。</p>{% endif %}
       <p class="muted small">管理者（ADMINISTRATOR）またはサーバー管理（MANAGE_GUILD）権限を持つサーバーだけが表示されます。</p>
       {% else %}
       <p class="alert alert-warn" role="status">
@@ -50,6 +51,7 @@
       <details class="dev-login">
         <summary>開発用ログイン（ローカル確認）</summary>
         <form method="post" action="/auth/dev" class="stack">
+          <input type="hidden" name="next" value="{{ next_path }}" />
           <label class="field">
             <span>DASHBOARD_DEV_TOKEN</span>
             <input type="password" name="token" autocomplete="off" required />

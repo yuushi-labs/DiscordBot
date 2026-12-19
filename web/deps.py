@@ -43,10 +43,23 @@ from web.helpers import (
     STAGE_LABELS,
     avatar_url,
     build_invite_url,
+    format_datetime,
     guild_icon_url,
 )
 from web.log import logger
 from web.redirects import _redirect
+
+
+def _retry_fields(request: Request, payload: dict[str, Any] | None) -> list[tuple[str, str]]:
+    """エラー画面に持ち越すフォーム値を集める（複数選択も落とさない）。"""
+    fields: list[tuple[str, str]] = []
+    parsed = getattr(request, "_form", None)
+    items = parsed.multi_items() if parsed is not None and hasattr(parsed, "multi_items") else (payload or {}).items()
+    for key, value in items:
+        if key == "csrf" or not isinstance(value, str | int | float) or len(fields) >= 200:
+            continue
+        fields.append((str(key), str(value)[:2000]))
+    return fields
 
 
 class WebDeps:
@@ -190,6 +203,10 @@ class WebDeps:
     async def page_session(self, request: Request) -> Session:
         session = await self.current_session(request)
         if session is None:
+            # ログイン後に元のページへ戻れるよう、戻り先を Cookie に預ける
+            # （URL に積むと、共有・ブックマーク時に他人の戻り先まで持ち運ばれる）。
+            target = request.url.path + (f"?{request.url.query}" if request.url.query else "")
+            request.state.login_next = target
             raise HTTPException(status_code=302, headers={"Location": "/login"})
         return session
 
@@ -276,13 +293,43 @@ class WebDeps:
     def check_csrf(self, request: Request, session: Session, payload: dict[str, Any] | None = None) -> None:
         token = request.headers.get("x-csrf-token") or (payload or {}).get("csrf")
         if not token or not hmac.compare_digest(str(token).encode("utf-8"), str(session.csrf).encode("utf-8")):
+            # 画面のフォームなら、送信値をエラー画面に hidden で持ち越し、
+            # 新しい CSRF トークンで「入力し直さずに再送」できるようにする（API は JSON を返す）。
+            if not request.url.path.startswith("/api/"):
+                request.state.csrf_retry = {
+                    "action": request.url.path + (f"?{request.url.query}" if request.url.query else ""),
+                    "fields": _retry_fields(request, payload),
+                    "label": "入力内容を保持したまま保存し直す",
+                    "note": "安全のための確認だけが切れていました。入力内容は消えていません。",
+                }
             raise HTTPException(
                 status_code=403,
                 detail=(
-                    "画面を開いたまま時間が経ちました。お手数ですが、画面を再読み込みして、もう一度入力してください。"
+                    "画面を開いたまま時間が経ちました。画面を再読み込みするか、下のボタンで"
+                    "入力内容を保持したまま保存し直してください。"
                     "（安全のための確認に失敗しました）"
                 ),
             )
+
+    def set_conflict_retry(
+        self,
+        request: Request,
+        payload: dict[str, Any],
+        *,
+        revision: str,
+        message: str,
+    ) -> None:
+        """競合時に入力値を保持し、最新の revision で明示的に再送できるようにする。"""
+        fields = [
+            (key, value) for key, value in _retry_fields(request, payload) if key not in {"revision", "updated_at"}
+        ]
+        fields.append(("revision", revision))
+        request.state.csrf_retry = {
+            "action": request.url.path + (f"?{request.url.query}" if request.url.query else ""),
+            "fields": fields,
+            "label": "入力内容で上書き保存",
+            "note": f"{message} 下のボタンで、あなたの入力内容を最新の設定に上書き保存できます。",
+        }
 
     def db(self, request: Request) -> Database:
         database = request.app.state.db
@@ -338,6 +385,7 @@ class WebDeps:
                 "asset_version": self.version,
                 "guild_icon_url": guild_icon_url,
                 "avatar_url": avatar_url(session.user_id, session.avatar),
+                "format_dt": format_datetime,
                 **context,
             },
         )

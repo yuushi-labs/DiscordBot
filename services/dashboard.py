@@ -13,6 +13,74 @@ import aiosqlite
 from services.database import Database
 from services.search import like_pattern
 
+# 監査ログの action（内部キー）を画面用の日本語ラベルにする。
+# Discord 側の日本語表示と用語を揃え、`settings.update` などの内部キーを利用者に見せない。
+ACTION_LABELS: dict[str, str] = {
+    "settings.update": "管理設定の保存",
+    "welcome.update": "ウェルカム設定の保存",
+    "rolepanel.update": "ロールパネルの保存",
+    "rolepanel.delete": "ロールパネルの削除",
+    "detection.release": "誤検知として解除",
+    "warn_rule.create": "警告ルールの追加",
+    "warn_rule.update": "警告ルールの変更",
+    "warn_rule.toggle": "警告ルールの ON/OFF",
+    "warn_rule.delete": "警告ルールの削除",
+    "auth.login": "ログイン",
+    "auth.logout": "ログアウト",
+    "auth.dev_login": "開発用ログイン",
+    "logging.update": "詳細監査ログの設定",
+    "levels.update": "レベル設定の保存",
+    "levels.reward_add": "レベル報酬の追加",
+    "levels.reward_remove": "レベル報酬の削除",
+    "starboard.update": "スターボードの設定",
+    "starboard.allow": "スターボードの許可",
+    "starboard.disallow": "スターボードの禁止",
+    "sticky.update": "スティッキーの設定",
+    "sticky.delete": "スティッキーの削除",
+    "sticky.admin": "スティッキーの管理操作",
+    "backup.create": "バックアップの作成",
+    "backup.config": "バックアップの設定",
+    "verify.update": "認証の設定",
+    "verify.publish": "認証パネルの投稿",
+    "verify.delete": "認証パネルの削除",
+    "tempvoice.update": "Temp Voice の設定",
+    "tag.update": "タグの保存",
+    "tag.delete": "タグの削除",
+    "giveaway.create": "抽選の作成",
+    "giveaway.edit": "抽選の変更",
+    "giveaway.end": "抽選の終了",
+    "giveaway.reroll": "抽選の再抽選",
+    "announce.create": "定期アナウンスの作成",
+    "announce.update": "定期アナウンスの変更",
+    "announce.delete": "定期アナウンスの削除",
+    "announce.toggle": "定期アナウンスの ON/OFF",
+    "announce.test": "定期アナウンスのテスト送信",
+    "radar.update": "防衛レーダーの設定",
+    "radar.release": "防衛レーダーの解除",
+    "radar.action.failed": "防衛レーダーの処置失敗",
+    "radar.settings.update": "防衛レーダーの設定",
+    "radar.settings.enabled": "防衛レーダーの ON/OFF",
+    "radar.settings.preset": "防衛レーダーのプリセット",
+    "radar.settings.shadow_mode": "防衛レーダーのシャドウモード",
+    "radar.settings.log_channel": "防衛レーダーのログ送信先",
+    "radar.settings.exempt_roles": "防衛レーダーの除外ロール",
+    "radar.settings.band": "防衛レーダーのしきい値",
+    "ticket.update": "チケットの設定",
+    "ticket.log_channel": "チケットのログ送信先",
+    "suggestions.settings": "ご意見箱の設定",
+    "suggestions.status": "ご意見のステータス変更",
+    "approve": "承認",
+    "dismiss": "却下",
+    "log_only": "記録のみ",
+    "kick": "キック",
+    "ban": "BAN",
+}
+
+
+def action_label(action: str) -> str:
+    """監査ログの action を日本語ラベルにする（未知のキーはそのまま返す）。"""
+    return ACTION_LABELS.get(str(action), str(action))
+
 
 @dataclass(slots=True)
 class AuditLog:
@@ -155,17 +223,8 @@ async def record(
     return int(cursor.lastrowid or 0)
 
 
-async def list_logs(
-    db: Database,
-    guild_id: int | None = None,
-    *,
-    limit: int = 50,
-    query: str | None = None,
-) -> list[AuditLog]:
-    """新しい順に監査ログを返す（`guild_id` 省略で全ギルド）。
-
-    `query` を渡すと操作した人・操作・内容で絞り込む。
-    """
+def _where(guild_id: int | None, query: str | None, since: str | None) -> tuple[str, list]:
+    """監査ログの絞り込み条件を組み立てる。"""
     sql = "SELECT * FROM dashboard_audit_logs"
     params: list = []
     if guild_id is None:
@@ -173,14 +232,52 @@ async def list_logs(
     else:
         sql += " WHERE guild_id = ?"
         params.append(int(guild_id))
+    if since:
+        sql += " AND created_at >= ?"
+        params.append(since)
     text = (query or "").strip()
     if text:
         like = like_pattern(text)
-        sql += " AND (actor LIKE ? ESCAPE '\\' OR action LIKE ? ESCAPE '\\' OR detail LIKE ? ESCAPE '\\')"
+        clauses = ["actor LIKE ? ESCAPE '\\'", "action LIKE ? ESCAPE '\\'", "detail LIKE ? ESCAPE '\\'"]
         params.extend([like, like, like])
-    sql += " ORDER BY created_at DESC, id DESC LIMIT ?"
-    params.append(max(1, min(int(limit), 500)))
+        # 画面には日本語ラベルを出しているため、ラベルでも検索できるようにする。
+        label_actions = [key for key, label in ACTION_LABELS.items() if text in label]
+        if label_actions:
+            clauses.append(f"action IN ({', '.join('?' for _ in label_actions)})")
+            params.extend(label_actions)
+        sql += " AND (" + " OR ".join(clauses) + ")"
+    return sql, params
+
+
+async def list_logs(
+    db: Database,
+    guild_id: int | None = None,
+    *,
+    limit: int = 50,
+    query: str | None = None,
+    since: str | None = None,
+    offset: int = 0,
+) -> list[AuditLog]:
+    """新しい順に監査ログを返す（`guild_id` 省略で全ギルド）。
+
+    `query` を渡すと操作した人・操作・内容で、`since`（ISO 8601）で期間を絞り込む。
+    """
+    where, params = _where(guild_id, query, since)
+    sql = where + " ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?"
+    params.extend([max(1, min(int(limit), 500)), max(0, int(offset))])
     cursor = await db.conn.execute(sql, tuple(params))
     rows = await cursor.fetchall()
     await cursor.close()
     return [_row(row) for row in rows]
+
+
+async def count_logs(
+    db: Database, guild_id: int | None = None, *, query: str | None = None, since: str | None = None
+) -> int:
+    """絞り込み条件に合う監査ログの総件数を返す。"""
+    where, params = _where(guild_id, query, since)
+    sql = where.replace("SELECT * FROM dashboard_audit_logs", "SELECT COUNT(*) FROM dashboard_audit_logs", 1)
+    cursor = await db.conn.execute(sql, tuple(params))
+    row = await cursor.fetchone()
+    await cursor.close()
+    return int(row[0]) if row else 0

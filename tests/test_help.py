@@ -93,11 +93,22 @@ def test_overview_embed_has_index(bot):
     assert "使い方" in names
 
 
-def test_genre_page_lists_usage_for_both_prefixes(bot):
+def test_genre_page_lists_slash_usage_and_prefix_in_footer(bot):
     genre = help_cog.GENRE_BY_KEY["tools"]
-    text = "\n".join(_all_field_text(help_cog.build_genre_embed(bot, genre, sub_page)) for sub_page in range(1, 10))
+    embeds = [help_cog.build_genre_embed(bot, genre, sub_page) for sub_page in range(1, 10)]
+    text = "\n".join(_all_field_text(embed) for embed in embeds)
     assert "`/poll" in text
-    assert "`.!poll" in text
+    assert ".!poll" not in text
+    assert any(".!" in (embed.footer.text or "") for embed in embeds)
+
+
+def test_usage_lines_are_slash_only(bot):
+    """行を詰めすぎないよう、プレフィックスはフッターにまとめる。"""
+    command = bot.get_command("poll")
+    assert command is not None
+    text = help_cog.usage_lines(command)
+    assert "\n" not in text
+    assert "/poll" in text and ".!poll" not in text
 
 
 def test_genre_for_unknown_cog_falls_back(bot):
@@ -198,7 +209,7 @@ def test_hidden_group_usage_points_at_subcommands(bot):
     assert group is not None and not group.fallback
     text = help_cog.usage_lines(group)
     assert "/tag set" in text
-    assert ".!tag" in text
+    assert ".!tag" not in text
 
 
 # --------------------------------------------------------------------------- #
@@ -579,7 +590,8 @@ def test_permission_badges(bot):
 def test_search_embed_lists_usage(bot):
     embed = help_cog.build_search_embed(bot, "poll")
     text = _all_field_text(embed)
-    assert "/poll" in text and ".!poll" in text
+    assert "/poll" in text and ".!poll" not in text
+    assert ".!" in (embed.footer.text or "")
     assert "全員" in text
 
 
@@ -688,3 +700,9 @@ def test_persistent_help_view_shares_cog_registry(bot):
     assert cog is not None
     assert cog._view._registry is cog._views
     assert cog._view in cog._views
+
+
+def test_command_examples_use_real_arguments_and_subcommands():
+    assert help_cog.COMMAND_EXAMPLES["timeout"] == "/timeout @ユーザー 10 理由"
+    assert "announce send" not in help_cog.COMMAND_EXAMPLES
+    assert help_cog.COMMAND_EXAMPLES["announce add"].startswith("/announce add ")

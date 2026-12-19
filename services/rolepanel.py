@@ -14,6 +14,7 @@ from datetime import UTC, datetime
 
 from services import dashboard, role_conflicts, search
 from services.database import Database, clamp_limit
+from services.revision import RevisionConflict, current_revision, normalize_revision
 
 MODES: tuple[str, ...] = ("single", "multi")
 MAX_ROLES = 25
@@ -38,6 +39,7 @@ class RolePanel:
     mode: str = "multi"
     role_ids: list[int] = field(default_factory=list)
     created_at: str = ""
+    updated_at: str = ""
     # ギルド内で一意な短縮 ID（Embed 左下に表示し、コマンドの `panel_id` に使う）。
     short_id: int = 0
 
@@ -74,6 +76,7 @@ def _row(row) -> RolePanel:
         mode=str(row["mode"]),
         role_ids=_parse_ids(row["role_ids"]),
         created_at=str(row["created_at"]),
+        updated_at=str(row["updated_at"] or row["created_at"]),
         short_id=int(row["short_id"]),
     )
 
@@ -164,6 +167,7 @@ async def create_panel(
     mode: str = "multi",
     role_ids: list[int],
 ) -> RolePanel:
+    now = _now()
     panel = RolePanel(
         message_id=int(message_id),
         guild_id=int(guild_id),
@@ -172,7 +176,8 @@ async def create_panel(
         description=clean_description(description),
         mode=validate_mode(mode),
         role_ids=normalize_role_ids(role_ids),
-        created_at=_now(),
+        created_at=now,
+        updated_at=now,
     )
     async with db.transaction() as conn:
         # 誰でも押せるパネルに、管理者/Mod・除外・隔離ロールを混ぜない。
@@ -187,8 +192,8 @@ async def create_panel(
         await conn.execute(
             """
             INSERT INTO rolepanel_panels
-                (message_id, guild_id, channel_id, short_id, title, description, mode, role_ids, created_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                (message_id, guild_id, channel_id, short_id, title, description, mode, role_ids, created_at, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(message_id) DO UPDATE SET
                 guild_id = excluded.guild_id,
                 channel_id = excluded.channel_id,
@@ -196,7 +201,8 @@ async def create_panel(
                 title = excluded.title,
                 description = excluded.description,
                 mode = excluded.mode,
-                role_ids = excluded.role_ids
+                role_ids = excluded.role_ids,
+                updated_at = excluded.updated_at
             """,
             (
                 panel.message_id,
@@ -208,6 +214,7 @@ async def create_panel(
                 panel.mode,
                 json.dumps(panel.role_ids),
                 panel.created_at,
+                panel.updated_at,
             ),
         )
     return panel
@@ -384,9 +391,10 @@ async def iter_panels(db: Database, guild_id: int, *, batch_size: int = 500) -> 
 
 
 async def _save_role_ids(db: Database, panel: RolePanel) -> RolePanel:
+    panel.updated_at = _now()
     await db.write(
-        "UPDATE rolepanel_panels SET role_ids = ? WHERE message_id = ?",
-        (json.dumps(panel.role_ids), panel.message_id),
+        "UPDATE rolepanel_panels SET role_ids = ?, updated_at = ? WHERE message_id = ?",
+        (json.dumps(panel.role_ids), panel.updated_at, panel.message_id),
     )
     return panel
 
@@ -405,9 +413,10 @@ async def add_roles(
         panel.role_ids = normalize_role_ids([*panel.role_ids, *role_ids])
         if problem := await role_conflicts.conflict_problem(db, panel.guild_id, "panel_role_ids", panel.role_ids):
             raise ValueError(problem)
+        panel.updated_at = _now()
         await conn.execute(
-            "UPDATE rolepanel_panels SET role_ids = ? WHERE message_id = ?",
-            (json.dumps(panel.role_ids), panel.message_id),
+            "UPDATE rolepanel_panels SET role_ids = ?, updated_at = ? WHERE message_id = ?",
+            (json.dumps(panel.role_ids), panel.updated_at, panel.message_id),
         )
     return panel
 
@@ -425,9 +434,10 @@ async def remove_roles(
         if not remaining:
             raise ValueError("ロールをすべて外すことはできません。パネルを削除する場合はメッセージを削除してください。")
         panel.role_ids = remaining
+        panel.updated_at = _now()
         await conn.execute(
-            "UPDATE rolepanel_panels SET role_ids = ? WHERE message_id = ?",
-            (json.dumps(panel.role_ids), panel.message_id),
+            "UPDATE rolepanel_panels SET role_ids = ?, updated_at = ? WHERE message_id = ?",
+            (json.dumps(panel.role_ids), panel.updated_at, panel.message_id),
         )
     return panel
 
@@ -442,6 +452,7 @@ async def update_panel(
     mode: str | None = None,
     role_ids: list[int] | None = None,
     expect_role_ids: list[int] | None = None,
+    expect_updated_at: str | None = None,
     audit: dict[str, object] | None = None,
 ) -> RolePanel | None:
     """パネルの設定を編集する（渡した項目だけ変える。専用 ID は変わらない）。
@@ -462,6 +473,10 @@ async def update_panel(
                 "他の操作でパネルのロールが変更されました。最新の内容を読み直してから、もう一度保存してください"
                 "（Bot は `/rolepanel edit` を開き直してください）。"
             )
+        if expect_updated_at is not None and normalize_revision(expect_updated_at) != current_revision(
+            panel.updated_at
+        ):
+            raise RevisionConflict("他の人が先にパネルを保存しました。最新の内容を確認して、もう一度保存してください。")
         if role_ids is not None:
             panel.role_ids = normalize_role_ids(role_ids)
             if problem := await role_conflicts.conflict_problem(db, panel.guild_id, "panel_role_ids", panel.role_ids):
@@ -472,9 +487,18 @@ async def update_panel(
             panel.description = clean_description(description)
         if mode is not None:
             panel.mode = validate_mode(mode)
+        panel.updated_at = _now()
         await conn.execute(
-            "UPDATE rolepanel_panels SET title = ?, description = ?, mode = ?, role_ids = ? WHERE message_id = ?",
-            (panel.title, panel.description, panel.mode, json.dumps(panel.role_ids), panel.message_id),
+            "UPDATE rolepanel_panels SET title = ?, description = ?, mode = ?, role_ids = ?, updated_at = ?"
+            " WHERE message_id = ?",
+            (
+                panel.title,
+                panel.description,
+                panel.mode,
+                json.dumps(panel.role_ids),
+                panel.updated_at,
+                panel.message_id,
+            ),
         )
         if audit is not None:
             await dashboard.record_with_conn(
@@ -503,8 +527,9 @@ async def move_panel(
         if panel is None or panel.guild_id != int(guild_id):
             return None
         await conn.execute(
-            "UPDATE rolepanel_panels SET message_id = ?, channel_id = ? WHERE message_id = ? AND guild_id = ?",
-            (int(new_message_id), int(new_channel_id), int(message_id), int(guild_id)),
+            "UPDATE rolepanel_panels SET message_id = ?, channel_id = ?, updated_at = ?"
+            " WHERE message_id = ? AND guild_id = ?",
+            (int(new_message_id), int(new_channel_id), _now(), int(message_id), int(guild_id)),
         )
     panel.message_id = int(new_message_id)
     panel.channel_id = int(new_channel_id)

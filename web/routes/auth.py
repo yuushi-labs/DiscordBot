@@ -13,11 +13,14 @@ from web.auth import (
     COOKIE_NAME,
     LEGACY_COOKIE_NAME,
     LEGACY_STATE_COOKIE_NAME,
+    NEXT_COOKIE_NAME,
+    NEXT_TTL_SECONDS,
     STATE_COOKIE_NAME,
     Session,
     load_session_id,
     manageable_guilds,
     new_state,
+    safe_next,
     sign_session_id,
     state_is_valid,
     trimmed_guilds,
@@ -48,10 +51,10 @@ def create_router(deps: WebDeps) -> APIRouter:
     redirect_login_error = deps.redirect_login_error
 
     @router.get("/login", response_class=HTMLResponse)
-    async def login_page(request: Request, error: str | None = None) -> Response:
+    async def login_page(request: Request, error: str | None = None, next: str | None = None) -> Response:
         session = await current_session(request)
         if session is not None:
-            return _redirect("/")
+            return _redirect(safe_next(next))
         return templates.TemplateResponse(
             request=request,
             name="login.html",
@@ -59,18 +62,34 @@ def create_router(deps: WebDeps) -> APIRouter:
                 "oauth_configured": web_settings.oauth_configured,
                 "dev_enabled": web_settings.dev_enabled,
                 "error": error,
+                "next_path": safe_next(next),
                 "asset_version": version,
                 "guild_icon_url": guild_icon_url,
             },
         )
 
     @router.get("/auth/login")
-    async def auth_login(request: Request) -> RedirectResponse:
+    async def auth_login(request: Request, next: str | None = None) -> RedirectResponse:
         if not web_settings.oauth_configured:
             return _redirect("/login?error=not_configured")
         state = new_state()
         response = RedirectResponse(oauth.authorize_url(state), status_code=302)
         response.set_cookie(STATE_COOKIE_NAME, state, **state_cookie_kwargs(request))
+        target = safe_next(next)
+        if target != "/":
+            response.set_cookie(
+                NEXT_COOKIE_NAME,
+                target,
+                max_age=NEXT_TTL_SECONDS,
+                httponly=True,
+                samesite="lax",
+                secure=cookie_secure(request),
+                path="/",
+            )
+        else:
+            # 戻り先がルート（`next` 省略・`next=/`）のログインでは、前回の戻り先を残さない。
+            # 未ログイン時の戻り先は、ログイン画面のリンクが `?next=` で明示的に引き継ぐ。
+            response.delete_cookie(NEXT_COOKIE_NAME, path="/", secure=cookie_secure(request))
         logger.info("Discord の認可画面へリダイレクトします（%s）", auth_log_context(request))
         return response
 
@@ -128,9 +147,11 @@ def create_router(deps: WebDeps) -> APIRouter:
         await sessions.delete_user_sessions(db(request), session.user_id)
         session_id = await store_session(request, session)
         cookie_value = sign_session_id(session_id, app.state.session_secret)
-        response = _redirect("/")
+        # ログイン前に開こうとしていたページへ戻す（安全な相対パスだけ）。
+        response = _redirect(safe_next(request.cookies.get(NEXT_COOKIE_NAME)))
         response.delete_cookie(STATE_COOKIE_NAME, path="/", secure=cookie_secure(request))
         response.delete_cookie(LEGACY_STATE_COOKIE_NAME, path="/", secure=cookie_secure(request))
+        response.delete_cookie(NEXT_COOKIE_NAME, path="/", secure=cookie_secure(request))
         response.set_cookie(COOKIE_NAME, cookie_value, **session_cookie_kwargs(request))
         logger.info(
             "ログインしました: user=%s guilds=%d cookie_bytes=%d secure=%s（%s）",
@@ -206,7 +227,7 @@ def create_router(deps: WebDeps) -> APIRouter:
                     actor_id="dev",
                     dev=True,
                 )
-        response = _redirect("/")
+        response = _redirect(safe_next(str(form.get("next", ""))))
         response.set_cookie(
             COOKIE_NAME,
             sign_session_id(session_id, app.state.session_secret),

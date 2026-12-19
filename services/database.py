@@ -17,7 +17,7 @@ from typing import Any
 
 import aiosqlite
 
-SCHEMA_VERSION = 30
+SCHEMA_VERSION = 31
 
 SCHEMA_V1 = """
 CREATE TABLE IF NOT EXISTS schema_version (
@@ -1169,6 +1169,15 @@ CREATE TABLE IF NOT EXISTS suggestion_votes (
 );
 """
 
+
+# v31: ロールパネルの同時編集を検知するための更新時刻。
+# 既存行は作成時刻で埋め、Web の保存時に画面を開いた時点の値と照合する。
+SCHEMA_V31 = """
+ALTER TABLE rolepanel_panels ADD COLUMN updated_at TEXT NOT NULL DEFAULT '';
+UPDATE rolepanel_panels SET updated_at = created_at WHERE updated_at = '';
+"""
+
+
 MIGRATIONS: tuple[tuple[int, str], ...] = (
     (1, SCHEMA_V1),
     (2, SCHEMA_V2),
@@ -1200,6 +1209,7 @@ MIGRATIONS: tuple[tuple[int, str], ...] = (
     (28, SCHEMA_V28),
     (29, SCHEMA_V29),
     (30, SCHEMA_V30),
+    (31, SCHEMA_V31),
 )
 
 

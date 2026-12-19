@@ -47,6 +47,26 @@ UNKNOWN_ACTOR = "不明（未特定）"
 # メッセージ削除・編集を拾う監査ログの取得上限（超えたら実行者は未特定にする）。
 AUDIT_MEMBER_LEAVE_LIMIT = 50
 
+
+_TRUE_VALUES = {"record", "on", "true", "t", "1", "yes", "y", "enable", "enabled", "記録する"}
+_FALSE_VALUES = {"metadata", "off", "false", "f", "0", "no", "n", "disable", "disabled", "記録しない"}
+
+
+def _record_content_enabled(value: object) -> bool:
+    """`/logging content` の入力を厳密に真偽へ変換する。
+
+    未知の値は False に倒さず `ValueError` にする（タイプミスで本文記録が黙って OFF にならないように）。
+    """
+    if isinstance(value, bool):
+        return value
+    text = str(value).strip().lower()
+    if text in _TRUE_VALUES:
+        return True
+    if text in _FALSE_VALUES:
+        return False
+    raise ValueError("本文の記録は「記録する」または「記録しない」で指定してください。")
+
+
 EVENT_TITLES: dict[str, str] = {
     "message_delete": "🗑️ メッセージ削除",
     "message_bulk_delete": "🗑️ メッセージ一括削除",
@@ -1199,12 +1219,23 @@ class AuditLogging(commands.Cog):
     @group_command(
         logging_group, name="content", description="削除・編集されたメッセージ本文を記録するかを切り替えます。"
     )
-    @app_commands.describe(enabled="本文も記録するなら True、メタ情報だけなら False（以後のイベントに適用）")
+    @app_commands.describe(enabled="本文も記録するか（記録する / 記録しない）。以後のイベントに適用されます")
+    @app_commands.choices(
+        enabled=[
+            app_commands.Choice(name="記録する", value="record"),
+            app_commands.Choice(name="記録しない（メタ情報だけ）", value="metadata"),
+        ]
+    )
     @commands.guild_only()
     @commands.has_guild_permissions(administrator=True)
-    async def content_command(self, ctx: commands.Context, enabled: bool) -> None:
+    async def content_command(self, ctx: commands.Context, enabled: str) -> None:
         await self._defer(ctx)
-        await self._save(ctx, record_content=enabled)
+        try:
+            record_content = _record_content_enabled(enabled)
+        except ValueError as error:
+            await ctx.send(embed=error_embed("本文の記録を変更できません", str(error)))
+            return
+        await self._save(ctx, record_content=record_content)
 
     @group_command(logging_group, name="retention", description="監査ログの保持日数を変更します（1〜30 日）。")
     @app_commands.describe(days="保持する日数（1〜30）")

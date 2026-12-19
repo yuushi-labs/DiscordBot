@@ -35,8 +35,11 @@ from services.settings_validation import (
     require_id_list as _require_int_list,
 )
 from web.auth import (
+    NEXT_COOKIE_NAME,
+    NEXT_TTL_SECONDS,
     DiscordOAuthClient,
     OAuthClient,
+    safe_next,
 )
 from web.config import WebSettings, load_web_settings
 from web.deps import WebDeps
@@ -404,6 +407,7 @@ def create_app(
             # セッションが無い 403 は「ログインし直す」導線を出す（再ログインすれば直るため）。
             "login_required": session is None and status_code in (401, 403),
             "retry_after": retry_after,
+            "csrf_retry": getattr(request.state, "csrf_retry", None),
             "session": session,
             "guild": None,
             "guilds": [],
@@ -446,7 +450,18 @@ def create_app(
     async def http_error(request: Request, exc: StarletteHTTPException):
         if exc.status_code == 302:
             location = (exc.headers or {}).get("Location", "/login")
-            return _redirect(location, default="/login")
+            response = _redirect(location, default="/login")
+            target = getattr(request.state, "login_next", None)
+            if target and location.startswith("/login"):
+                response.set_cookie(
+                    NEXT_COOKIE_NAME,
+                    safe_next(str(target)),
+                    max_age=NEXT_TTL_SECONDS,
+                    httponly=True,
+                    samesite="lax",
+                    secure=deps.cookie_secure(request),
+                )
+            return response
         if exc.status_code >= 400 and accepts_html(request):
             detail = str(exc.detail or "")
             if not detail or detail in ERROR_DETAIL_FALLBACKS:
@@ -459,7 +474,7 @@ def create_app(
                 heading = "もう一度お試しください"
                 guidance = (
                     "画面を開いたまま時間が経ち、安全のための確認に失敗しました。"
-                    "画面を再読み込みして、もう一度入力してください。入力内容はできるだけ保持しています。"
+                    "画面を再読み込みするか、下のボタンで入力内容を保持したまま保存し直してください。"
                 )
             return await error_page(
                 request,

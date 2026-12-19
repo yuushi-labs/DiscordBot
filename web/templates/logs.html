@@ -8,7 +8,17 @@
   </div>
 </section>
 
-{% if released == 'web' %}<p class="alert alert-ok" role="status">検知を解除し、残っている危険度もリセットしました。Discord 上のタイムアウト・隔離ロールは残っているため、必要なら検知ログの「誤検知として解除」ボタンを押してください（Web からの解除済みでも、残っている処置だけを解除できます。同じ人にもっと新しい検知があるときは、誤解除を防ぐため自動では解除しません）。</p>{% elif released %}<p class="alert alert-ok" role="status">誤検知として解除しました。残っている危険度もリセットしました。</p>{% endif %}
+{% if released == 'web' %}
+<p class="alert alert-ok" role="status">検知を解除し、残っている危険度もリセットしました。</p>
+<details class="details-inset">
+  <summary>詳しく（Discord 側のタイムアウト・隔離について）</summary>
+  <p class="muted small">
+    Web から解除できるのは検知と危険度だけです。Discord 上のタイムアウト・隔離ロールが残っているときは、
+    検知ログの「誤検知として解除」ボタンで処置だけを解除してください。同じ人にもっと新しい検知があるときは、
+    誤解除を防ぐため自動では解除しません。
+  </p>
+</details>
+{% elif released %}<p class="alert alert-ok" role="status">誤検知として解除しました。残っている危険度もリセットしました。</p>{% endif %}
 {% if error == 'already_released' %}<p class="alert alert-warn" role="status">この検知はすでに解除済みです。</p>{% endif %}
 {% if error == 'not_found' %}<p class="alert alert-error" role="alert">検知ログが見つかりません。</p>{% endif %}
 
@@ -34,15 +44,25 @@
       maxlength="100"
     />
     <input type="hidden" name="mode" value="{{ active_kind }}" />
+    <input type="hidden" name="days" value="{{ period }}" />
     <button class="button button-small" type="submit">🔍 検索</button>
-    {% if search %}<a class="button button-small" href="/guilds/{{ guild.id }}/logs?mode={{ active_kind }}">検索を消す</a>{% endif %}
+    {% if search %}<a class="button button-small" href="/guilds/{{ guild.id }}/logs?mode={{ active_kind }}&amp;days={{ period }}">検索を消す</a>{% endif %}
   </form>
   <div class="segmented" role="group" aria-label="ログの種別">
     {% for key, label in log_kinds.items() %}
     <a
       class="segment {{ 'active' if active_kind == key }}"
-      href="/guilds/{{ guild.id }}/logs?mode={{ key }}{% if search %}&amp;q={{ search|urlencode }}{% endif %}"
+      href="/guilds/{{ guild.id }}/logs?mode={{ key }}&amp;days={{ period }}{% if search %}&amp;q={{ search|urlencode }}{% endif %}"
       aria-current="{{ 'page' if active_kind == key else 'false' }}"
+    >{{ label }}</a>
+    {% endfor %}
+  </div>
+  <div class="segmented" role="group" aria-label="表示する期間">
+    {% for value, label in day_options.items() %}
+    <a
+      class="segment {{ 'active' if period == value }}"
+      href="/guilds/{{ guild.id }}/logs?mode={{ active_kind }}&amp;days={{ value }}{% if search %}&amp;q={{ search|urlencode }}{% endif %}"
+      aria-current="{{ 'page' if period == value else 'false' }}"
     >{{ label }}</a>
     {% endfor %}
   </div>
@@ -55,29 +75,35 @@
 <section class="card">
   <h2>検知ログ</h2>
   {% if detections %}
+  <p class="muted small">
+    全 {{ detection_total }} 件中 {{ shown_from }}〜{{ shown_to }} 件を表示しています（{{ per_page }} 件ずつ）。
+    スマホでは 1 件ずつカードで表示します。
+  </p>
   <div class="table-wrap">
-    <table class="query-table table">
+    <table class="query-table table table-cards">
       <thead>
-        <tr><th>日時</th><th>ユーザー</th><th>ルール</th><th>危険度</th><th>処置</th><th>状態</th><th></th></tr>
+        <tr><th>日時</th><th>ユーザー</th><th>ルール</th><th>危険度</th><th>処置</th><th>状態</th><th>操作</th></tr>
       </thead>
       <tbody>
         {% for item in detections %}
         <tr>
-          <td class="nowrap">{{ item.created_at[:16].replace('T', ' ') }}</td>
-          <td><code>{{ item.user_id }}</code></td>
-          <td>{{ item.rule }}</td>
-          <td>{{ '%.1f' | format(item.heat) }}</td>
-          <td>{{ item.action }}{% if item.dry_run %} <span class="badge badge-warn">お試し監視</span>{% endif %}</td>
-          <td>
+          <td class="nowrap" data-label="日時">{{ format_dt(item.created_at) }}</td>
+          <td data-label="ユーザー"><code>{{ item.user_id }}</code></td>
+          <td data-label="ルール">{{ detection_rule_label(item.rule) }}</td>
+          <td data-label="危険度">{{ '%.1f' | format(item.heat) }}</td>
+          <td data-label="処置">{{ detection_action_label(item.action) }}{% if item.dry_run %} <span class="badge badge-warn">お試し監視</span>{% endif %}</td>
+          <td data-label="状態">
             {% if item.released_at %}<span class="badge badge-muted">解除済み</span>
             {% else %}<span class="badge badge-ok">有効</span>{% endif %}
           </td>
-          <td>
+          <td data-label="操作">
             {% if not item.released_at %}
             <form method="post" action="/guilds/{{ guild.id }}/detections/{{ item.id }}/release" data-confirm="この検知を誤検知として解除しますか？">
               <input type="hidden" name="csrf" value="{{ csrf }}" />
               <button class="button button-small" type="submit">誤検知として解除</button>
             </form>
+            {% else %}
+            <span class="muted small">—</span>
             {% endif %}
           </td>
         </tr>
@@ -86,7 +112,18 @@
     </table>
   </div>
   {% else %}
-  <p class="muted">{% if search %}このキーワードに合う検知ログはありません。{% else %}まだ検知ログがありません。荒らし対策が動くとここに表示されます。{% endif %}</p>
+  <p class="muted">{% if search %}このキーワードに合う検知ログはありません。{% elif period %}この期間の検知ログはありません。{% else %}まだ検知ログがありません。荒らし対策が動くとここに表示されます。{% endif %}</p>
+  {% endif %}
+  {% if has_prev or has_next %}
+  <nav class="pager" aria-label="検知ログのページ送り">
+    {% if has_prev %}
+    <a class="button button-small" href="/guilds/{{ guild.id }}/logs?mode={{ active_kind }}&amp;days={{ period }}&amp;page={{ page - 1 }}{% if search %}&amp;q={{ search|urlencode }}{% endif %}">← 前へ</a>
+    {% endif %}
+    <span class="muted small">{{ page }} ページ目</span>
+    {% if has_next %}
+    <a class="button button-small" href="/guilds/{{ guild.id }}/logs?mode={{ active_kind }}&amp;days={{ period }}&amp;page={{ page + 1 }}{% if search %}&amp;q={{ search|urlencode }}{% endif %}">次へ →</a>
+    {% endif %}
+  </nav>
   {% endif %}
 </section>
 {% endif %}
@@ -100,7 +137,7 @@
     <li>
       <strong>{{ punishment_labels.get(item.action, item.action) }}</strong>
       <code>{{ item.user_id }}</code>
-      <span class="muted small">{{ item.created_at[:16].replace('T', ' ') }}</span>
+      <span class="muted small">{{ format_dt(item.created_at) }}</span>
       {% if item.reason %}<div class="muted small">{{ item.reason }}</div>{% endif %}
     </li>
     {% endfor %}
@@ -116,15 +153,15 @@
   <h2>ダッシュボードからの設定変更履歴</h2>
   {% if audit %}
   <div class="table-wrap">
-    <table class="table">
+    <table class="table table-cards">
       <thead><tr><th>日時</th><th>操作した人</th><th>操作</th><th>内容</th></tr></thead>
       <tbody>
         {% for log in audit %}
         <tr>
-          <td class="nowrap">{{ log.created_at[:16].replace('T', ' ') }}</td>
-          <td>{{ log.actor }}</td>
-          <td><code>{{ log.action }}</code></td>
-          <td class="muted small">{{ audit_details.get(log.id, '—') }}</td>
+          <td class="nowrap" data-label="日時">{{ format_dt(log.created_at) }}</td>
+          <td data-label="操作した人">{{ log.actor }}</td>
+          <td data-label="操作" title="内部キー: {{ log.action }}">{{ audit_action_label(log.action) }}</td>
+          <td class="muted small" data-label="内容">{{ audit_details.get(log.id, '—') }}</td>
         </tr>
         {% endfor %}
       </tbody>

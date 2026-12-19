@@ -5,10 +5,12 @@ from __future__ import annotations
 import logging
 import math
 
+import discord
 from discord import app_commands
 from discord.ext import commands
 
 from cogs.ui import (
+    autocomplete_allowed,
     ephemeral_public_enabled,
     error_embed,
     field,
@@ -36,6 +38,25 @@ from .formatting import (
 )
 
 logger = logging.getLogger(__name__)
+
+
+async def backup_id_autocomplete(interaction: discord.Interaction, current: str) -> list[app_commands.Choice[int]]:
+    """保存済みバックアップを ID で補完する（一覧を見てコピーする手間をなくす）。"""
+    database = getattr(interaction.client, "db", None)
+    command = getattr(interaction, "command", None)
+    qualified = str(getattr(command, "qualified_name", ""))
+    owner_only = qualified.endswith((" restore", " delete"))
+    if interaction.guild is None or database is None or not autocomplete_allowed(interaction, owner_only=owner_only):
+        return []
+    snapshots = await backup_service.list_snapshots(database, interaction.guild.id)
+    needle = current.strip().lower()
+    choices: list[app_commands.Choice[int]] = []
+    for snapshot in snapshots:
+        name = f"#{snapshot.id} {_kind_badge(snapshot.kind)} {_format_time(snapshot.created_at)}"
+        if needle and needle not in name.lower() and needle not in str(snapshot.id):
+            continue
+        choices.append(app_commands.Choice(name=name[:100], value=snapshot.id))
+    return choices[:25]
 
 
 class SnapshotCommandsMixin(BackupMixinBase):
@@ -178,6 +199,7 @@ class SnapshotCommandsMixin(BackupMixinBase):
 
     @backup_group.command(name="show", description="バックアップの詳細を表示します。")
     @app_commands.describe(backup_id="バックアップの ID（`/backup list` で確認できます）")
+    @app_commands.autocomplete(backup_id=backup_id_autocomplete)
     @commands.guild_only()
     @commands.has_guild_permissions(manage_guild=True)
     async def show_command(self, ctx: commands.Context, backup_id: int) -> None:

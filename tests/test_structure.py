@@ -298,3 +298,24 @@ def test_tickets_package_reexports_legacy_names():
     assert callable(tickets._send_transcript)
     assert callable(tickets.support_role_problems)
     assert callable(tickets.panel_embed)
+
+
+def test_key_id_arguments_have_autocomplete(bot):
+    """長い ID を手入力させない（評価 U3-01）。"""
+    expected = {
+        "backup show": "backup_id",
+        "backup preview": "backup_id",
+        "backup restore": "backup_id",
+        "backup delete": "backup_id",
+        "giveaway end": "message_id",
+        "giveaway edit": "message_id",
+        "giveaway reroll": "message_id",
+        "announce edit": "announcement_id",
+        "announce toggle": "announcement_id",
+        "remind cancel": "number",
+    }
+    for qualified_name, parameter_name in expected.items():
+        command = bot.get_command(qualified_name)
+        assert command is not None, qualified_name
+        parameters = {parameter.name: parameter for parameter in command.app_command.parameters}
+        assert parameters[parameter_name].autocomplete is not None, f"{qualified_name} {parameter_name}"

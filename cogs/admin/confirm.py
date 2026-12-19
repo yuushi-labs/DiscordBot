@@ -24,16 +24,25 @@ def _confirm_description(kind: str, payload: dict) -> str:
         member_id = payload.get("member_id")
         target = f"<@{member_id}> の" if member_id else ""
         return (
-            f"対象: <#{payload.get('channel_id')}> の{target}直近 {payload.get('count')} 件\n\n"
+            f"対象: <#{payload.get('channel_id')}> の{target}直近 {payload.get('count')} 件\n"
+            "処置: メッセージを削除\n"
+            "理由: 任意（削除の記録に残ります）\n\n"
             "「削除を実行」を押すと削除します。"
         )
     if kind == "lock_confirm":
         return (
             f"対象: <#{payload.get('channel_id')}>\n"
-            "`@everyone` の送信権限を剥奪します。\n\n「ロックを実行」を押すと実行します。"
+            "処置: `@everyone` の送信権限を剥奪\n\n"
+            "「ロックを実行」を押すと実行します。"
         )
     label = CONFIRM_KINDS[kind][0]
-    return f"対象: <@{payload.get('user_id')}>\n理由: {reason}\n\n「{label}を実行」を押すと実行します。"
+    return (
+        f"対象: <@{payload.get('user_id')}>\n"
+        f"処置: {label}\n"
+        f"理由: {reason}\n"
+        "理由は任意です（「理由を入力」から変更できます）。\n\n"
+        f"「{label}を実行」を押すと実行します。"
+    )
 
 
 def confirm_embed(kind: str, payload: dict) -> discord.Embed:

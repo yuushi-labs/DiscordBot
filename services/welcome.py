@@ -13,6 +13,7 @@ from datetime import UTC, datetime
 
 from services import dashboard, role_conflicts, role_validation, tuning
 from services.database import Database
+from services.revision import RevisionConflict, current_revision, normalize_revision
 
 DEFAULT_JOIN_MESSAGE = "**{user}** さん、{server} へようこそ！現在のメンバー数は {count} 人です。"
 DEFAULT_LEAVE_MESSAGE = "**{user}** さんが退出しました。"
@@ -266,6 +267,7 @@ async def update_settings(
     audit: dict[str, object] | None = None,
     expect_auto_role_ids: list[int] | None = None,
     expect_enabled: bool | None = None,
+    expected_revision: str | None = None,
     changes: dict[str, tuple[object, object]] | None = None,
     **fields: object,
 ) -> WelcomeSettings:
@@ -287,6 +289,13 @@ async def update_settings(
         raise ValueError(f"変更できない設定です: {', '.join(sorted(unknown))}")
     async with db.transaction() as conn:
         current = await get_settings(db, guild_id)
+        # 事前チェックではなく、書き込みトランザクション内の最新世代で競合を判定する。
+        if expected_revision is not None and normalize_revision(expected_revision) != current_revision(
+            current.updated_at
+        ):
+            raise RevisionConflict(
+                "他の人が先にウェルカム設定を保存しました。最新の内容を確認して、もう一度保存してください。"
+            )
         if expect_auto_role_ids is not None and not role_validation.ids_equal(
             current.auto_role_ids, list(expect_auto_role_ids)
         ):

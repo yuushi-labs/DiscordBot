@@ -431,3 +431,11 @@ async def test_iter_panels_does_not_count_uncommitted_rows(db):
         await task
     panels = await reader
     assert [panel.short_id for panel in panels] == [1]
+
+
+async def test_update_panel_rejects_a_stale_revision(db):
+    panel = await rolepanel.create_panel(db, message_id=1, guild_id=1, channel_id=2, title="A", role_ids=[10])
+    stale = panel.updated_at
+    await rolepanel.update_panel(db, 1, guild_id=1, title="B", expect_updated_at=stale)
+    with pytest.raises(ValueError, match="他の人が先にパネルを保存しました"):
+        await rolepanel.update_panel(db, 1, guild_id=1, title="C", expect_updated_at=stale)

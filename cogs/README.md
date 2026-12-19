@@ -107,7 +107,8 @@
 | --- | --- | --- | --- | --- |
 | `/help` | ハイブリッド | 全員 | ジャンル別のコマンド一覧・キーワード検索を表示 | `genre`（任意・ジャンルキー）, `query`（任意・検索語） |
 
-- 各コマンドに権限の目安（`👑 オーナー` / `🛡️ 管理者（権限名）` / `👤 全員`）を表示する。
+- 各コマンドに権限の目安（`👑 オーナー` / `🛡️ 管理者（日本語の権限名）` / `👤 全員`）を表示する。権限名は `cogs.ui.permission_label()` で日本語にし、`manage_guild` などの内部名を出さない。
+- 使い方はスラッシュ表記（例: `/poll`）に統一し、プレフィックスの案内はフッターに「プレフィックスは `.!`」とまとめる（行が横に長くなりすぎないようにする）。主要コマンドには実行例を 1 行添え、目次には Web の画面名との用語対応（管理設定 = `/setup` など）も表示する。`/help`（`.!h`）・`/setup`（`.!init`）・`/dashboard`（`.!dash`）・`/rank`（`.!rk`）・`/rolepanel`（`.!rp`）には短いエイリアスも用意する。
 - `query` を渡すと、コマンド名・説明・エイリアスから検索して結果を 1 ページにまとめる（`.!help チケット` のようにジャンルに無い語を渡した場合も検索として扱う）。`fallback` 付きグループは `/embed create` でも `embed create` でも検索でき、検索結果も 25 フィールド・合計 5,800 文字に収める（省略件数は実際に表示できた件数から数える）。
 - **実行・同期されるコマンドだけを表示する**: `fallback` のない `HybridGroup` 親（例: `/antiraid` `/backup` `/tag`。スラッシュに同期されず実行できない）は一覧・検索・件数から除外し、サブコマンド（`/antiraid status` など）だけを出す。ただし `.!backup` のようにプレフィックスで実行できるグループは、目次に「`.!` だけで使えるショートカット」としてまとめて案内する（行は作らない）。DM でも同じく全部載せ、DM でも実行できるもの（`.!remind` など）とサーバー専用（`guild_only`、`.!backup` など）を別のフィールドに分けて実行場所を添える。`fallback` 付きのグループ（`/embed create`）は親も表示する。
 - **見る人の権限で絞る**: Bot オーナー・サーバーオーナー・管理権限（`ADMIN_PERMISSIONS`）またはギルド設定の管理者/Mod ロールを持つ人には 🛡️ 管理者向けも表示する。一般メンバーには `👤 全員` だけを表示し、`🛡️`・`👑` 系は目次・ジャンル・検索結果から除外する（0 件のジャンルは目次・セレクトからも外す）。**DM はサーバーの権限を判定できないため、コマンドリファレンスとして表示する**（`resolve_viewer()` が `guild is None` のとき `is_guild_owner=True` / `is_admin=True` / `in_guild=False` を返す）。`👑 オーナー` だけは `is_bot_owner` に従うので、Bot オーナー本人は全件、それ以外のユーザーは Bot オーナー専用以外の全件になり、目次の案内文もその範囲（「全コマンド」/「Bot オーナー専用を除く全コマンド」）に合わせる。目次には「サーバー専用のコマンドはサーバー内で実行してください。」を添える（実行者が分からない `user is None` は管理者向けを出さないので、従来どおりの案内だけを出す）。**除外（exempt）ロールは管理者表示の根拠にしない**。`👑 オーナー` 専用は Bot オーナーだけ、`👑 サーバーオーナー` 専用は Bot オーナーとそのサーバーの所有者にだけ表示する（DM はサーバーが分からないため、リファレンス表示として `👑 サーバーオーナー` 専用も一覧には出る。実行できるかはコマンド側の権限チェックで決まる）。これは表示整理で、コマンド側の権限チェックは維持する。
@@ -124,7 +125,7 @@
 
 ## cogs/setup/ — `/setup` ウィザード
 
-- **機能概要**: 1 つの Embed を編集して Step 1〜5（Step 5 は任意の AI モデレーション）→ 完了ダッシュボードへ進む日本語ウィザード。進行状態は `message.id` をキーに `setup_sessions` へ保存し、再起動後も続きから再開できる。2 回目以降はダッシュボードを直接表示する。ダッシュボードから**機能チェックリスト**（16 機能の状態）と**一括プリフライト**（読み取りのみの診断）を開ける（司令塔 第 1 弾）。
+- **機能概要**: 1 つの Embed を編集して Step 1〜5（Step 5 は任意の AI モデレーション）→ 完了ダッシュボードへ進む日本語ウィザード。進行状態は `message.id` をキーに `setup_sessions` へ保存し、再起動後も続きから再開できる。2 回目以降はダッシュボードを直接表示する。ダッシュボードから**機能チェックリスト**（16 機能の状態）と**一括診断**（読み取りのみのプリフライト）を開ける（司令塔 第 1 弾）。ダッシュボードには **🌐 Web で開く** のリンクボタン（`DASHBOARD_URL` または既定のローカル URL）と、Web ダッシュボードの URL を載せたフィールドも表示する。
 - **ロード方法**: 常時ロード。拡張名は従来どおり `cogs.setup`（パッケージの `cogs/setup/__init__.py` が `setup(bot)` を提供し、`cog.py` の `Setup` Cog を登録する）。`cog_load()` で全 View を `bot.add_view()` に登録する。
 - **依存**: `services/guild_settings`・`services/setup_sessions`・`services/setup_catalog`・`services/setup_preflight`・`services/setup_state`・`services/backup`・`services/levels`・`services/welcome`・`services/logging`・`services/verify`・`services/tempvoice`・`services/starboard`・`services/sticky`・`services/tickets`・`services/announce`（チェックリストの状態読み取り）・`services/tuning`・`services/settings_validation`（数値詳細 Modal・AI しきい値の検証）。
 
@@ -205,6 +206,7 @@
 | `setup:welcome:modal` | Modal（**固定 custom_id なし**・インスタンスごとに一意・300 秒で失効） | なし | 入室・退室メッセージの文面。変更した項目だけを保存し、`services/welcome` の検証を通す |
 | `setup:welcome:back` | Button | なし | ダッシュボードへ戻る |
 | `setup:dashboard:restart` | Button | `message.id` → `setup_sessions` | 最初からやり直す |
+| （なし） | Link Button | なし | 🌐 Web で開く（`DASHBOARD_URL` または既定のローカル URL。リンクボタンは `custom_id` を持たない） |
 | `setup:numbers:modal` | Modal（永続ではない） | なし | Heat 配点・減衰・しきい値の上書き |
 
 - ウィザード／ダッシュボードの Button・Select は押下のたびに `ensure_setup_operator` で権限を検証する。全体設定（ロール・ログチャンネル・しきい値・バックアップ）を変えるため、**`manage_guild`（または管理者）だけ**が操作できる（設定済みの Mod ロールだけでは操作できない）。

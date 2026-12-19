@@ -13,6 +13,7 @@ import aiosqlite
 
 from services import bot_bridge, dashboard, heat, role_conflicts, role_validation, settings_validation, tuning
 from services.database import Database
+from services.revision import RevisionConflict, current_revision, normalize_revision
 from services.role_validation import overlap_problem
 from services.settings_validation import (
     AI_HEAT_MAX as AI_HEAT_MAX,
@@ -326,6 +327,7 @@ async def update_settings(
     quarantine_requires_dry_run: bool = False,
     ai_fields_authorized: set[str] | None = None,
     log_channel_checked_against: int | None = None,
+    expected_revision: str | None = None,
     **fields: Any,
 ) -> GuildSettings:
     """部分更新（upsert）。指定しなかった項目は現在値を保つ（並行更新でも失わない）。
@@ -365,6 +367,12 @@ async def update_settings(
 
     async with db.transaction() as conn:
         current = await get_settings(db, guild_id)
+        # 画面を開いた時点の世代と、書き込みトランザクション内の最新世代を比べる。
+        # 事前チェックだけでは 2 人が同じ世代から同時に保存したときに後勝ちになる。
+        if expected_revision is not None and normalize_revision(expected_revision) != current_revision(
+            current.updated_at
+        ):
+            raise RevisionConflict("他の人が先に設定を保存しました。最新の内容を確認して、もう一度保存してください。")
         if "log_channel_id" in fields:
             # 変わっていないログチャンネルは書き込まない（トランザクション内の最新値と比べる）。
             # 呼び出し側が検証した基準（`log_channel_checked_against`）と最新値が違うときも

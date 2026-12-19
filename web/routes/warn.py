@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from typing import Any
-from urllib.parse import quote
+from urllib.parse import quote, urlencode
 
 from fastapi import APIRouter, Depends, Request
 from fastapi.responses import HTMLResponse, RedirectResponse
@@ -40,8 +40,21 @@ def create_router(deps: WebDeps) -> APIRouter:
             "reason": str(form.get("reason") or ""),
         }
 
-    def warn_rule_error(back: str, error: Exception) -> RedirectResponse:
-        return _redirect(f"{back}?error={quote(str(error))}")
+    FORM_VALUE_KEYS = ("threshold", "window_days", "action", "duration_value", "duration_unit", "reason")
+
+    def warn_rule_error(
+        back: str, error: Exception, form: Any | None = None, *, rule_id: int | None = None
+    ) -> RedirectResponse:
+        """エラー時も送信値を戻し、再入力の手間と二重送信を減らす。"""
+        params: dict[str, str] = {"error": str(error)}
+        if form is not None:
+            for key in FORM_VALUE_KEYS:
+                value = form.get(key)
+                if value is not None:
+                    params[key] = str(value)
+            if rule_id is not None:
+                params["edit_rule_id"] = str(rule_id)
+        return _redirect(f"{back}?{urlencode(params)}")
 
     WARN_REVISION_ERROR = "画面の状態を確認できませんでした。画面を読み込み直してから、もう一度お試しください。"
 
@@ -89,6 +102,9 @@ def create_router(deps: WebDeps) -> APIRouter:
         """警告の累積オート処置（`/warnrule`）の一覧・追加・編集・ON/OFF・削除。"""
         guild = await guild_access(session, guild_id)
         database = db(request)
+        # バリデーションエラーで戻ってきたときは、送信値をフォームに戻す（入力し直しを防ぐ）。
+        form_values = {key: request.query_params.get(key) for key in FORM_VALUE_KEYS}
+        edit_rule_id = _to_int(request.query_params.get("edit_rule_id"))
         rules = await warn_service.list_rules(database, guild_id)
         firings = await warn_service.recent_firings(database, guild_id, limit=10)
         can_manage = can_manage_server(guild, session)
@@ -152,6 +168,8 @@ def create_router(deps: WebDeps) -> APIRouter:
             add_allowed=action_permissions[add_action]["allowed"],
             some_actions_missing=any(not entry["allowed"] for entry in action_permissions.values()),
             settings=await guild_settings.get_settings(database, guild_id),
+            form_values=form_values,
+            edit_rule_id=edit_rule_id,
             rules=[rule_view(rule) for rule in rules],
             firings=[
                 {
@@ -205,7 +223,7 @@ def create_router(deps: WebDeps) -> APIRouter:
                 created_by=_to_int(session.user_id),
             )
         except (ValueError, TypeError) as error:
-            return warn_rule_error(back, error)
+            return warn_rule_error(back, error, form)
         await record_module_change(
             database,
             guild_id,
@@ -247,7 +265,7 @@ def create_router(deps: WebDeps) -> APIRouter:
                 expected_revision=revision,
             )
         except (ValueError, TypeError) as error:
-            return warn_rule_error(back, error)
+            return warn_rule_error(back, error, form, rule_id=rule_id)
         if changes:
             await record_module_change(
                 database,

@@ -22,6 +22,7 @@ from discord import app_commands
 from discord.ext import commands, tasks
 
 from cogs.ui import (
+    autocomplete_allowed,
     channel_usable_problem,
     error_embed,
     field,
@@ -595,6 +596,22 @@ class Announce(commands.Cog):
         )
         await ctx.reply(embed=embed, mention_author=False)
 
+    async def announcement_id_autocomplete(
+        self, interaction: discord.Interaction, current: str
+    ) -> list[app_commands.Choice[int]]:
+        """登録済みアナウンスを番号と名前で補完する。"""
+        if interaction.guild is None or not autocomplete_allowed(interaction):
+            return []
+        items = await announce_service.list_all(self.bot.db, interaction.guild.id)
+        needle = current.strip().lower()
+        choices: list[app_commands.Choice[int]] = []
+        for item in items:
+            name = f"#{item.id} {item.name}（{'ON' if item.enabled else 'OFF'}）"
+            if needle and needle not in name.lower() and needle not in str(item.id):
+                continue
+            choices.append(app_commands.Choice(name=name[:100], value=item.id))
+        return choices[:25]
+
     @group_command(announce, name="edit", description="定期アナウンスの投稿先・時刻・本文などを変更します。")
     @app_commands.describe(
         announcement_id="変更するアナウンスの番号（/announce list の #番号）",
@@ -604,6 +621,7 @@ class Announce(commands.Cog):
         title="新しい見出し（空にすると名前を使います）",
         timezone="新しいタイムゾーン（例: Asia/Tokyo）",
     )
+    @app_commands.autocomplete(announcement_id=announcement_id_autocomplete)
     @commands.has_guild_permissions(manage_guild=True)
     async def edit(
         self,
@@ -675,6 +693,7 @@ class Announce(commands.Cog):
         announcement_id="対象のアナウンスの番号（/announce list の #番号）",
         state="on / off（省略すると今の逆）",
     )
+    @app_commands.autocomplete(announcement_id=announcement_id_autocomplete)
     @commands.has_guild_permissions(manage_guild=True)
     async def toggle(self, ctx: commands.Context, announcement_id: int, state: str | None = None) -> None:
         assert ctx.guild is not None
@@ -770,6 +789,7 @@ class Announce(commands.Cog):
 
     @group_command(announce, name="test", description="定期アナウンスをいますぐ 1 回投稿して確認します。")
     @app_commands.describe(announcement_id="試すアナウンスの番号（/announce list の #番号）")
+    @app_commands.autocomplete(announcement_id=announcement_id_autocomplete)
     @commands.has_guild_permissions(manage_guild=True)
     async def test(self, ctx: commands.Context, announcement_id: int) -> None:
         assert ctx.guild is not None
@@ -807,6 +827,7 @@ class Announce(commands.Cog):
 
     @group_command(announce, name="remove", description="定期アナウンスを削除します（確認ボタン付き）。")
     @app_commands.describe(announcement_id="削除するアナウンスの番号（/announce list の #番号）")
+    @app_commands.autocomplete(announcement_id=announcement_id_autocomplete)
     @commands.has_guild_permissions(manage_guild=True)
     async def remove(self, ctx: commands.Context, announcement_id: int) -> None:
         assert ctx.guild is not None

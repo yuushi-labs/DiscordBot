@@ -84,8 +84,21 @@ async def test_foreign_keys(db):
     assert await db.pragma("foreign_keys") == "1"
 
 
+def test_schema_version_and_table_count_are_pinned():
+    # ドキュメント（README / services/README / SPEC）と同時に更新する。
+    assert SCHEMA_VERSION == 31
+    assert len(EXPECTED_TABLES) == 62
+
+
 async def test_schema_version(db):
     assert await db.schema_version() == SCHEMA_VERSION
+
+
+async def test_rolepanel_updated_at_column_exists(db):
+    cursor = await db.conn.execute("PRAGMA table_info(rolepanel_panels)")
+    columns = {row["name"] for row in await cursor.fetchall()}
+    await cursor.close()
+    assert "updated_at" in columns
 
 
 async def test_expected_tables_created(db):

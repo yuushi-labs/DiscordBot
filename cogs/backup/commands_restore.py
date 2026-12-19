@@ -20,7 +20,7 @@ from services import backup as backup_service
 from services import view_state
 
 from .base import BackupMixinBase
-from .commands_snapshot import SnapshotCommandsMixin
+from .commands_snapshot import SnapshotCommandsMixin, backup_id_autocomplete
 from .constants import DELETE_KIND, RESTORE_KIND, RESTORE_TTL_SECONDS
 from .embeds import preview_embed
 from .formatting import _format_size, _format_time, _kind_badge
@@ -37,6 +37,7 @@ class RestoreCommandsMixin(BackupMixinBase):
         name="preview", description="バックアップを復元したときの差分を表示します（サーバーは変更しません）。"
     )
     @app_commands.describe(backup_id="バックアップの ID（`/backup list` で確認できます）")
+    @app_commands.autocomplete(backup_id=backup_id_autocomplete)
     @commands.guild_only()
     @commands.has_guild_permissions(manage_guild=True)
     async def preview_command(self, ctx: commands.Context, backup_id: int) -> None:
@@ -46,6 +47,7 @@ class RestoreCommandsMixin(BackupMixinBase):
         name="diff", description="復元したときの差分を表示します（preview と同じ・サーバーは変更しません）。"
     )
     @app_commands.describe(backup_id="バックアップの ID（`/backup list` で確認できます）")
+    @app_commands.autocomplete(backup_id=backup_id_autocomplete)
     @commands.guild_only()
     @commands.has_guild_permissions(manage_guild=True)
     async def diff_command(self, ctx: commands.Context, backup_id: int) -> None:
@@ -99,6 +101,7 @@ class RestoreCommandsMixin(BackupMixinBase):
         description="バックアップからサーバー構成を安全モードで復元します（サーバーオーナーのみ）。",
     )
     @app_commands.describe(backup_id="復元するバックアップの ID（`/backup list` で確認できます）")
+    @app_commands.autocomplete(backup_id=backup_id_autocomplete)
     @commands.guild_only()
     @guild_owner_only("復元")
     async def restore_command(self, ctx: commands.Context, backup_id: int) -> None:
@@ -204,6 +207,7 @@ class RestoreCommandsMixin(BackupMixinBase):
         name="delete", description="バックアップを削除します（サーバーオーナーのみ）。"
     )
     @app_commands.describe(backup_id="削除するバックアップの ID（`/backup list` で確認できます）")
+    @app_commands.autocomplete(backup_id=backup_id_autocomplete)
     @commands.guild_only()
     @guild_owner_only()
     async def delete_command(self, ctx: commands.Context, backup_id: int) -> None:

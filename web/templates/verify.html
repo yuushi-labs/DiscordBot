@@ -163,6 +163,12 @@
     <button class="button button-primary" type="submit" {{ 'disabled' if not bot_running or not can_manage }}>パネルを送信 / 更新</button>
     <span class="muted small">Bot が動いていないと送信できません。</span>
   </form>
+  <p class="actions">
+    <button type="button" class="button button-small" data-copy-text="/verify publish">/verify publish をコピー</button>
+    <button type="button" class="button button-small" data-copy-text="/verify panel">/verify panel をコピー</button>
+    <span class="copy-status" data-copy-status role="status"></span>
+  </p>
+  <p class="muted small">Discord から同じ操作をするときは、上のチップをコピーしてチャンネルに貼り付けます。</p>
   <form method="post" action="/guilds/{{ guild.id }}/verify/delete" class="actions" data-confirm="認証パネルを削除します（投稿したメッセージも Bot が消します）。よろしいですか？">
     <input type="hidden" name="csrf" value="{{ csrf }}" />
     <button class="button button-small" type="submit" {{ 'disabled' if not can_manage }}>パネルを削除</button>

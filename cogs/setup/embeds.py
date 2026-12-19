@@ -131,6 +131,7 @@ def dashboard_embed(
     levels: levels_service.LevelConfig | None = None,
     welcome: welcome_service.WelcomeSettings | None = None,
     checklist_summary: str | None = None,
+    dashboard_url: str | None = None,
 ) -> discord.Embed:
     embed = info_embed("⚙️ Moriq セットアップ（完了ダッシュボード）", "設定を確認・変更できます。")
     field(embed, "プリセット", PRESET_LABELS.get(settings.preset, settings.preset), inline=True)
@@ -162,9 +163,13 @@ def dashboard_embed(
     field(
         embed,
         EPHEMERAL_SETTING_LABEL,
-        "ON（スラッシュコマンドの返信は実行した人だけに表示）"
-        if settings.ephemeral_public_commands
-        else "OFF（返信はチャンネルの全員に表示）",
+        (
+            "ON（スラッシュコマンドの返信は実行した人だけに表示）"
+            if settings.ephemeral_public_commands
+            else "OFF（返信はチャンネルの全員に表示）"
+        )
+        + "\n`.!` プレフィックスでの実行は、Discord の仕様上いつでも全員に表示されます。"
+        "設定は下の「👁️ 返信の表示」で切り替えられます。",
         inline=False,
     )
     field(
@@ -201,6 +206,14 @@ def dashboard_embed(
             f"{checklist_summary}\n"
             "下の「📋 機能チェックリスト」で、機能ごとの状態（未設定と意図的OFF は別）と"
             "「🩺 一括プリフライト」を確認できます。",
+            inline=False,
+        )
+    if dashboard_url:
+        field(
+            embed,
+            "🌐 Web ダッシュボード",
+            f"ブラウザから細かい設定・統計・ログを確認できます: {dashboard_url}\n"
+            "下の「🌐 Web で開く」からも開けます（Discord でログイン）。",
             inline=False,
         )
     return embed

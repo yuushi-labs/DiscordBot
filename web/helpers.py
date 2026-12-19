@@ -10,6 +10,7 @@ import hashlib
 import json
 import re
 from collections.abc import Callable, Mapping
+from datetime import UTC, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlencode
@@ -154,8 +155,8 @@ def build_invite_url(client_id: str, guild_id: int | None = None) -> str | None:
 def _extra_role_options(ids: list[int], roles: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """選択肢に出ない保存済みロール ID を、選択状態のまま残すための一覧を作る。
 
-    既定ロール（@everyone）は新しい選択肢には出さないが、保存済みなら表示して残す
-    （見えなくして、無関係な保存で黙って消さない）。名前はスナップショットにあれば使う。
+    既定ロール（@everyone）は新しくは選べないが、保存済みなら画面から外さない
+    （見えないまま保存され続けるのを防ぐ）。名前はスナップショットにあれば使う。
     """
     selectable = {str(role.get("id")) for role in roles if not role.get("is_default")}
     names = {str(role.get("id")): role.get("name") for role in roles}
@@ -500,6 +501,74 @@ def _to_int(value: Any) -> int | None:
         return None
 
 
+JST = timezone(timedelta(hours=9))
+
+
+def format_datetime(value: Any) -> str:
+    """DB の ISO 8601 日時（UTC）を、読みやすい日本時間（JST）表記にする。
+
+    `2026-12-19T07:09:00+00:00` → `2026-12-19 16:09 JST`。解釈できない値は
+    元の文字列を返す（画面を壊さない）。
+    """
+    if value in (None, ""):
+        return "—"
+    text = str(value)
+    try:
+        moment = datetime.fromisoformat(text)
+    except ValueError:
+        return text
+    if moment.tzinfo is None:
+        moment = moment.replace(tzinfo=UTC)
+    return moment.astimezone(JST).strftime("%Y-%m-%d %H:%M JST")
+
+
+DETECTION_RULE_LABELS: dict[str, str] = {
+    "invite": "招待リンク",
+    "link": "リンク",
+    "everyone": "@everyone / @here",
+    "mass_mention": "大量メンション",
+    "mention_spam": "大量メンション",
+    "emoji": "絵文字",
+    "rapid": "連投",
+    "rapid_post": "連投",
+    "similar": "類似文の連投",
+    "cross_spam": "クロス投稿",
+    "join_raid": "参加急増",
+    "join_gate": "参加ゲート",
+    "antibot:bot_add": "不正な Bot 追加",
+    "none": "なし",
+}
+DETECTION_ACTION_LABELS: dict[str, str] = {
+    "warn": "警告",
+    "delete": "削除",
+    "timeout": "タイムアウト",
+    "kick": "キック",
+    "ban": "BAN",
+    "quarantine": "隔離",
+    "log_only": "記録のみ",
+    "extra_verify": "追加認証",
+    "queue": "保留",
+}
+
+
+def detection_rule_label(rule: str) -> str:
+    """検知ルールの内部キーを日本語にする（`rapid+link` のような組み合わせも分解する）。"""
+    parts = [part for part in str(rule).split("+") if part]
+    labels = []
+    for part in parts:
+        if part.startswith("antinuke:"):
+            action = DETECTION_ACTION_LABELS.get(part.split(":", 1)[1], part.split(":", 1)[1])
+            labels.append(f"Anti-Nuke（{action}）")
+        else:
+            labels.append(DETECTION_RULE_LABELS.get(part, part))
+    return "＋".join(labels) or "なし"
+
+
+def detection_action_label(action: str) -> str:
+    """検知時の処置キーを日本語にする。"""
+    return DETECTION_ACTION_LABELS.get(str(action), str(action))
+
+
 AUDIT_DETAIL_PREVIEW_CHARS = 300
 
 
@@ -566,6 +635,7 @@ async def apply_guild_settings(
     audit: dict[str, Any] | None = None,
     dry_run_disable_authorized: bool = False,
     ai_fields_authorized: set[str] | None = None,
+    expected_revision: str | None = None,
 ) -> guild_settings.GuildSettings:
     """設定画面・API の入力から `guild_settings.update_settings` を呼ぶ（検証込み）。
 
@@ -587,6 +657,7 @@ async def apply_guild_settings(
         # 検証した基準のログチャンネルを渡す（書き込みトランザクション内で最新値と照合し、
         # 検証後に別の保存が直していれば上書きしない）。
         log_channel_checked_against=current.log_channel_id,
+        expected_revision=expected_revision,
         **fields,
     )
 

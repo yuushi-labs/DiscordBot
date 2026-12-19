@@ -59,7 +59,7 @@ class Setup(commands.Cog):
         except Exception:  # noqa: BLE001 - 終了処理を止めない
             logger.exception("古いセットアップセッションの掃除に失敗しました")
 
-    @hybrid_command(name="setup", description="日本語ウィザードで Bot を初期設定します。")
+    @hybrid_command(name="setup", description="日本語ウィザードで Bot を初期設定します。", aliases=["init"])
     @commands.guild_only()
     @commands.has_guild_permissions(manage_guild=True)
     async def setup_command(self, ctx: commands.Context) -> None:

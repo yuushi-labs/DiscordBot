@@ -49,7 +49,7 @@
       <summary>
         <code>{{ tag.name }}</code>
         <span class="badge badge-muted">利用 {{ tag.uses }} 回</span>
-        {% if tag.updated_at %}<span class="muted small">{{ tag.updated_at[:16] | replace('T', ' ') }} 更新</span>{% endif %}
+        {% if tag.updated_at %}<span class="muted small">{{ format_dt(tag.updated_at) }} 更新</span>{% endif %}
       </summary>
       <form method="post" action="/guilds/{{ guild.id }}/tags" class="stack" data-confirm="このタグの本文を保存しますか？" data-dirty-form>
         <input type="hidden" name="csrf" value="{{ csrf }}" />

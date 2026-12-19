@@ -201,7 +201,7 @@ class Info(commands.Cog):
         field(embed, "discord.py", discord.__version__, inline=True)
         await personal_reply(ctx, embed=embed, mention_author=False)
 
-    @hybrid_command(name="dashboard", description="Web ダッシュボードの URL と使い方を表示します。")
+    @hybrid_command(name="dashboard", description="Web ダッシュボードの URL と使い方を表示します。", aliases=["dash"])
     async def dashboard(self, ctx: commands.Context) -> None:
         url, public = dashboard_public_url(getattr(self.bot, "settings", None))
         await personal_reply(ctx, embed=dashboard_embed(url, public=public), view=dashboard_view(url))

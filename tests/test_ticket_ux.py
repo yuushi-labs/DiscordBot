@@ -1256,7 +1256,7 @@ async def test_publish_refuses_when_the_runner_lost_send_permission(bot):
     interaction = _interaction(user=member, guild=guild, db=bot.db)
     await _button(view, "設置する").callback(interaction)
 
-    assert "投稿する権限がありません" in interaction.edit_original_response.await_args.kwargs["embed"].description
+    assert "「投稿する」権限がありません" in interaction.edit_original_response.await_args.kwargs["embed"].description
     channel.send.assert_not_awaited()
 
 

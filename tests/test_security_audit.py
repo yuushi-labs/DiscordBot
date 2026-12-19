@@ -394,6 +394,16 @@ def test_like_pattern_escapes_wildcards():
     assert like_pattern("a_b") == "%a\\_b%"
 
 
+async def test_audit_search_finds_japanese_action_labels(db):
+    """画面に出ている日本語ラベル（管理設定の保存）でも監査ログを探せる。"""
+    from services import dashboard
+
+    await dashboard.record(db, guild_id=1, actor="alice", action="settings.update", detail={})
+    await dashboard.record(db, guild_id=1, actor="bob", action="welcome.update", detail={})
+    found = await dashboard.list_logs(db, 1, query="管理設定の保存")
+    assert [log.actor for log in found] == ["alice"]
+
+
 async def test_like_search_treats_percent_as_literal(db):
     from services import dashboard
 

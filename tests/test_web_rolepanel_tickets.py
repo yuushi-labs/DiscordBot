@@ -291,6 +291,44 @@ def test_rolepanel_title_and_description_are_saved_with_audit(web):
     assert "rolepanel.update" in [log.action for log in _audit(path)]
 
 
+def test_rolepanel_conflict_preserves_the_submitted_form(web):
+    """他の人が先に保存したとき、入力値を消さず最新の revision で再送できる。"""
+    client, _oauth = web()
+    db_path = client.app.state.web_settings.db_path
+
+    async def bump() -> str:
+        database = Database(db_path)
+        await database.connect()
+        try:
+            panel = await rolepanel_service.get_panel_by_short_id(database, GUILD, 1)
+            assert panel is not None
+            stale = panel.updated_at
+            await rolepanel_service.update_panel(database, panel.message_id, guild_id=GUILD, title="他の人の変更")
+            return stale
+        finally:
+            await database.close()
+
+    stale = asyncio.run(bump())
+    with client:
+        me = _login(client)
+        response = client.post(
+            f"/guilds/{GUILD}/rolepanel/1",
+            data={
+                "csrf": me["csrf"],
+                "revision": stale,
+                "title": "自分の入力",
+                "description": "消えないでほしい説明",
+                "mode": "single",
+            },
+            follow_redirects=False,
+        )
+    assert response.status_code == 409
+    assert "他の人が先にパネルを保存しました" in response.text
+    assert 'name="title" value="自分の入力"' in response.text
+    assert 'name="description" value="消えないでほしい説明"' in response.text
+    assert 'name="revision"' in response.text
+
+
 def test_rolepanel_unchanged_submit_does_not_write(web):
     client, _oauth = web()
     path = client.app.state.web_settings.db_path

@@ -235,7 +235,7 @@
       {% for item in queue %}
       <tr>
         <td>{{ item.id }}</td>
-        <td>{{ item.created_at }}</td>
+        <td>{{ format_dt(item.created_at) }}</td>
         <td><code>{{ item.user_id }}</code></td>
         <td>{{ item.score }} 点</td>
         <td>{{ item.band_label }}</td>
@@ -265,7 +265,7 @@
     <tbody>
       {% for entry in audit %}
       <tr>
-        <td>{{ entry.created_at }}</td>
+        <td>{{ format_dt(entry.created_at) }}</td>
         <td><code>{{ entry.action }}</code></td>
         <td>{{ entry.actor_name or entry.actor_id or '—' }}</td>
         <td>{{ entry.summary }}</td>

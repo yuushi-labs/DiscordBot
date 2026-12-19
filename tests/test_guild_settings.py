@@ -165,3 +165,15 @@ async def test_the_dry_run_guard_does_not_block_an_authorized_same_call_release(
 
     assert saved.dry_run is False
     assert saved.quarantine_role_id == 9
+
+
+async def test_expected_revision_is_checked_inside_the_write_transaction(db):
+    """同じ revision から同時に保存したら、後から書く方は競合として拒否する。"""
+    first = await update_settings(db, 100, preset="standard", expected_revision="absent")
+    results = await asyncio.gather(
+        update_settings(db, 100, preset="relaxed", expected_revision=first.updated_at),
+        update_settings(db, 100, preset="strict", expected_revision=first.updated_at),
+        return_exceptions=True,
+    )
+    assert sum(isinstance(result, guild_settings.RevisionConflict) for result in results) == 1
+    assert (await get_settings(db, 100)).preset in {"relaxed", "strict"}

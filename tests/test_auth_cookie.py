@@ -25,3 +25,15 @@ def test_load_session_id_rejects_malformed_values():
     assert load_session_id("s2.onlytwo", "secret") is None
     assert load_session_id("v1.abc.def", "secret") is None
     assert load_session_id("s2..def", "secret") is None
+
+
+def test_safe_next_validates_decoded_but_returns_the_original_value():
+    from web.auth import safe_next
+
+    # クエリの `%26` を保ったまま返す（二重デコードで `&` にしない）。
+    target = "/guilds/1/settings?q=a%26b%23c%25d"
+    assert safe_next(target) == target
+    # 検証はデコード後の値で行う。
+    assert safe_next("/%2F%2Fevil.example") == "/"
+    assert safe_next("/%5Cevil") == "/"
+    assert safe_next("/%0Aevil") == "/"

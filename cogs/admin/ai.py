@@ -21,7 +21,16 @@ class AiModerationMixin(AdminBase):
         name="ai",
         description="AI モデレーション（Jev AI）の状態を表示し、ON/OFF を切り替えます。",
     )
-    @app_commands.describe(action="操作（変更は管理者のみ）: status / on / off / dryrun_on / dryrun_off")
+    @app_commands.describe(action="操作（変更は管理者のみ）")
+    @app_commands.choices(
+        action=[
+            app_commands.Choice(name="状態を見る", value="status"),
+            app_commands.Choice(name="AI 監視を ON にする", value="on"),
+            app_commands.Choice(name="AI 監視を OFF にする", value="off"),
+            app_commands.Choice(name="お試し監視を ON にする", value="dryrun_on"),
+            app_commands.Choice(name="お試し監視を OFF にする", value="dryrun_off"),
+        ]
+    )
     @commands.guild_only()
     async def ai_status(self, ctx: commands.Context, action: str | None = None) -> None:
         """AI 監視の状態と当サイクルの使用額を表示する（切り替えは管理者だけ）。"""
@@ -37,7 +46,11 @@ class AiModerationMixin(AdminBase):
         }
         if mode != "status" and mode not in changes:
             await ctx.send(
-                embed=error_embed("使い方", "`/ai status` / `/ai on` / `/ai off` / `/ai dryrun_on` / `/ai dryrun_off`")
+                embed=error_embed(
+                    "使い方",
+                    "スラッシュの選択肢から操作を選ぶか、`.!ai status` / `.!ai on` / `.!ai off` / "
+                    "`.!ai dryrun_on` / `.!ai dryrun_off` のいずれかを指定してください。",
+                )
             )
             return
         if mode != "status":

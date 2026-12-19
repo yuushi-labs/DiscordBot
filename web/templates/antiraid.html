@@ -102,7 +102,7 @@
       <tbody>
         {% for item in recent %}
         <tr>
-          <td class="nowrap">{{ item.created_at[:16] | replace('T', ' ') }}</td>
+          <td class="nowrap">{{ format_dt(item.created_at) }}</td>
           <td>{{ item.kind_label }}</td>
           <td><code>{{ item.target_id }}</code></td>
           <td>{{ item.channel_label }}</td>
