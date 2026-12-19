@@ -41,6 +41,7 @@ from cogs.ui import (
     warning_embed,
 )
 from services import defense_radar as radar
+from services import defense_radar_network as radar_network
 from services import guild_settings, lockdown, verify
 from services.database import Database
 
@@ -523,6 +524,7 @@ class Radar(commands.Cog):
     async def cog_load(self) -> None:
         self.bot.add_view(RadarPanelView())
         self.bot.add_view(RadarQueueView())
+        self.bot.add_view(RadarAppealDMView())
 
     async def cog_unload(self) -> None:
         self.release_loop.cancel()
@@ -700,6 +702,7 @@ class Radar(commands.Cog):
                 return False, "隔離ロールを付与できませんでした（Bot の権限とロールの位置を確認してください）。"
             band = settings.bands.get(incident.band)
             duration = incident.duration_seconds or 0
+            msg = f"隔離しました（{role.mention}）。"
             if band is not None and band.auto_release and duration > 0:
                 # 時間付きの隔離は解除予定を DB に残す（再起動後も解除できる）。
                 await radar.schedule_release(
@@ -711,8 +714,16 @@ class Radar(commands.Cog):
                     role_id=role.id,
                     release_at=datetime.now(UTC) + timedelta(seconds=duration),
                 )
-                return True, f"隔離しました（{role.mention}）。{radar.format_duration(duration)}後に自動解除します。"
-            return True, f"隔離しました（{role.mention}）。"
+                msg = f"隔離しました（{role.mention}）。{radar.format_duration(duration)}後に自動解除します。"
+            await self._maybe_publish_and_dm_appeal(
+                member,
+                incident=incident,
+                guild_id=guild.id,
+                guild_name=guild.name,
+                action_label="隔離",
+                actor_id=int(getattr(guild.me, "id", 0) or member.id),
+            )
+            return True, msg
         if incident.action == radar.ACTION_TIMEOUT:
             duration = incident.duration_seconds or 0
             if duration <= 0:
@@ -724,6 +735,14 @@ class Radar(commands.Cog):
             except discord.HTTPException:
                 logger.exception("防衛レーダーのタイムアウトに失敗しました guild=%s user=%s", guild.id, member.id)
                 return False, "タイムアウトを実行できませんでした（Bot の権限を確認してください）。"
+            await self._maybe_publish_and_dm_appeal(
+                member,
+                incident=incident,
+                guild_id=guild.id,
+                guild_name=guild.name,
+                action_label="タイムアウト",
+                actor_id=int(getattr(guild.me, "id", 0) or member.id),
+            )
             return True, f"{radar.format_duration(duration)}のタイムアウトを行いました。"
         return True, "この動作は Discord 側の処置を行いません（記録のみ）。"
 
@@ -1502,6 +1521,354 @@ class Radar(commands.Cog):
                 saved.bands[band_key].summary + ("\n" + "\n".join(radar.describe_changes(changes)) if changes else ""),
             ),
             force_ephemeral=True,
+        )
+
+    @radar_group.group(name="network", description="防衛レーダー第 2 弾（opt-in 共有ネットワーク）を操作します")
+    @commands.guild_only()
+    async def network(self, ctx: commands.Context) -> None:
+        if ctx.invoked_subcommand is None:
+            await self._send_network_status(ctx)
+
+    async def _send_network_status(self, ctx: commands.Context) -> None:
+        guild = ctx.guild
+        assert guild is not None
+        g_settings = await guild_settings.get_settings(self.db, guild.id)
+        if not isinstance(ctx.author, discord.Member) or not member_is_moderator(ctx.author, g_settings):
+            await personal_reply(
+                ctx,
+                embed=error_embed("権限が足りません", "この操作にはサーバー管理権限が必要です。"),
+                force_ephemeral=True,
+            )
+            return
+        settings = await radar_network.get_settings(self.db, guild.id)
+        signals = await radar_network.list_signals(self.db, guild_id=guild.id, limit=10)
+        summary = await radar_network.trial_summary(self.db, guild.id, days=14)
+        embed = info_embed(
+            "🌐 防衛レーダー 共有ネットワーク（第 2 弾）",
+            "受信・送信は別フラグでどちらも既定 OFF です。単独報告は上限 10 点、異議申立て中は 0 点凍結されます。",
+        )
+        embed.add_field(name="受信", value="ON" if settings.subscribe_enabled else "OFF", inline=True)
+        embed.add_field(name="送信", value="ON" if settings.publish_enabled else "OFF", inline=True)
+        embed.add_field(name="同意バージョン", value=settings.consent_version or "未同意", inline=True)
+        embed.add_field(name="外部スコア上限", value=f"{settings.max_external_points} 点", inline=True)
+        embed.add_field(name="最小確認サーバー数", value=f"{settings.min_corroboration_guilds}", inline=True)
+        embed.add_field(
+            name="自ギルド発信 / 保留異議（14日集計）",
+            value=f"{summary.total_signals} 件 / {summary.pending_appeals} 件（表示上限: シグナル {len(signals)} 件）",
+            inline=True,
+        )
+        embed.add_field(
+            name=f"トライアル集計（{summary.days}日）",
+            value=(
+                f"発信 {summary.total_signals} 件 / 誤検知率 {summary.false_positive_rate * 100:.1f}% / "
+                f"撤回率 {summary.retraction_rate * 100:.1f}%"
+            ),
+            inline=False,
+        )
+        await personal_reply(ctx, embed=embed, force_ephemeral=True)
+
+    @group_command(network, name="status", description="共有ネットワークの参加状況（受信 / 送信）を確認します")
+    async def network_status(self, ctx: commands.Context) -> None:
+        await self._send_network_status(ctx)
+
+    @group_command(network, name="optin", description="共有ネットワークの受信 / 送信に明示同意（ON）します")
+    @app_commands.describe(mode="対象（subscribe / publish / both）")
+    async def network_optin(self, ctx: commands.Context, mode: str = "subscribe") -> None:
+        await self._network_toggle(ctx, mode=mode, enabled=True)
+
+    @group_command(network, name="optout", description="共有ネットワークの受信 / 送信を解除（OFF）します")
+    @app_commands.describe(mode="対象（subscribe / publish / both）")
+    async def network_optout(self, ctx: commands.Context, mode: str = "both") -> None:
+        await self._network_toggle(ctx, mode=mode, enabled=False)
+
+    async def _network_toggle(self, ctx: commands.Context, *, mode: str, enabled: bool) -> None:
+        guild = ctx.guild
+        assert guild is not None
+        g_settings = await guild_settings.get_settings(self.db, guild.id)
+        if not isinstance(ctx.author, discord.Member) or not member_is_moderator(ctx.author, g_settings):
+            await personal_reply(
+                ctx,
+                embed=error_embed("権限が足りません", "この操作にはサーバー管理権限が必要です。"),
+                force_ephemeral=True,
+            )
+            return
+        key = mode.strip().lower()
+        if key not in ("subscribe", "publish", "both"):
+            await personal_reply(
+                ctx,
+                embed=error_embed("指定が正しくありません", "`subscribe` / `publish` / `both` から選んでください。"),
+                force_ephemeral=True,
+            )
+            return
+        sub = enabled if key in ("subscribe", "both") else None
+        pub = enabled if key in ("publish", "both") else None
+        try:
+            saved = await radar_network.update_settings(
+                self.db,
+                guild.id,
+                actor_id=ctx.author.id,
+                subscribe_enabled=sub,
+                publish_enabled=pub,
+                note=f"Discord /radar network {'optin' if enabled else 'optout'} {key}",
+            )
+        except Exception:
+            logger.exception("共有ネットワーク設定の更新に失敗しました guild=%s", guild.id)
+            await personal_reply(
+                ctx,
+                embed=error_embed(
+                    "更新できません", "設定の保存中にエラーが発生しました。時間をおいて再度お試しください。"
+                ),
+                force_ephemeral=True,
+            )
+            return
+        await personal_reply(
+            ctx,
+            embed=success_embed(
+                "共有ネットワーク設定を更新しました",
+                f"受信: {'ON' if saved.subscribe_enabled else 'OFF'} / 送信: {'ON' if saved.publish_enabled else 'OFF'}",
+            ),
+            force_ephemeral=True,
+        )
+
+    @group_command(network, name="retract", description="自サーバーが発信した共有シグナルを撤回します")
+    @app_commands.describe(signal_id="撤回するシグナル ID", reason="撤回理由（任意）")
+    async def network_retract(self, ctx: commands.Context, signal_id: int, reason: str = "") -> None:
+        guild = ctx.guild
+        assert guild is not None
+        g_settings = await guild_settings.get_settings(self.db, guild.id)
+        if not isinstance(ctx.author, discord.Member) or not member_is_moderator(ctx.author, g_settings):
+            await personal_reply(
+                ctx,
+                embed=error_embed("権限が足りません", "この操作にはサーバー管理権限が必要です。"),
+                force_ephemeral=True,
+            )
+            return
+        try:
+            sig = await radar_network.retract_signal(
+                self.db,
+                guild.id,
+                signal_id,
+                actor_id=ctx.author.id,
+                reason=reason,
+            )
+        except (LookupError, PermissionError) as error:
+            await personal_reply(ctx, embed=error_embed("撤回できません", str(error)), force_ephemeral=True)
+            return
+        except Exception:
+            logger.exception("共有シグナルの撤回に失敗しました guild=%s signal=%s", guild.id, signal_id)
+            await personal_reply(
+                ctx,
+                embed=error_embed("撤回できません", "撤回処理中にエラーが発生しました。"),
+                force_ephemeral=True,
+            )
+            return
+        await personal_reply(
+            ctx,
+            embed=success_embed("シグナルを撤回しました", f"ID `#{sig.id}` を `{sig.status}` に更新しました。"),
+            force_ephemeral=True,
+        )
+
+    async def _maybe_publish_and_dm_appeal(
+        self,
+        member: discord.Member,
+        *,
+        incident: radar.Incident,
+        guild_id: int,
+        guild_name: str,
+        action_label: str,
+        actor_id: int,
+    ) -> None:
+        """送信 opt-in 済みなら匿名化シグナルを発信し、本人へ異議申立て DM を送る（失敗しても処置は完了扱い）。"""
+        try:
+            net_settings = await radar_network.get_settings(self.db, guild_id)
+            if not net_settings.publish_enabled or net_settings.consent_version != radar_network.CONSENT_VERSION:
+                return
+            sev = 3 if incident.band == "high" else (2 if incident.band == "mid" else 1)
+            # インシデントの根拠（signals / facts）からカテゴリを推定し、スコアに応じた確信度を算出する。
+            category = radar_network.CATEGORY_RAID_JOIN
+            raw_signals = getattr(incident, "signals", ()) or ()
+            signal_text = " ".join(str(s) for s in raw_signals).lower()
+            if "phish" in signal_text or "link" in signal_text or "url" in signal_text:
+                category = radar_network.CATEGORY_PHISHING_LINK
+            elif "spam" in signal_text:
+                category = radar_network.CATEGORY_SPAM_BURST
+            elif "evasion" in signal_text or "history" in signal_text or "prior" in signal_text:
+                category = radar_network.CATEGORY_BAN_EVASION
+            raw_score = float(getattr(incident, "score", 0) or 0)
+            confidence = round(min(1.0, max(0.3, raw_score / 100.0)), 2) if raw_score > 0 else 0.5
+            signal = await radar_network.publish_signal(
+                self.db,
+                guild_id,
+                member.id,
+                actor_id=actor_id,
+                category=category,
+                severity=sev,
+                confidence=confidence,
+            )
+            await self.send_appeal_dm(
+                member,
+                signal=signal,
+                guild_id=guild_id,
+                guild_name=guild_name,
+                action_label=action_label,
+            )
+        except Exception:
+            logger.exception(
+                "防衛レーダー共有シグナル発信・異議 DM 送信に失敗しました guild=%s user=%s", guild_id, member.id
+            )
+
+    async def send_appeal_dm(
+        self,
+        member: discord.Member | discord.User,
+        *,
+        signal: radar_network.NetworkSignal,
+        guild_id: int,
+        guild_name: str,
+        action_label: str,
+    ) -> bool:
+        """処置対象の本人に根拠 Embed＋「異議申し立て」ボタン付きの DM を送る。
+
+        異議申立てを一般コマンドとして誰にでも出さず、対象者本人の DM からだけ
+        送れるようにすることで、無関係なユーザーの誤送信を防ぐ。
+        """
+        embed = info_embed(
+            "🛡️ 防衛レーダーによる対応のお知らせ",
+            f"**{guild_name}** で `{action_label}` の対応が行われました。\n"
+            "心当たりがない場合は、下のボタンから異議申し立てを送信できます（送信中は該当シグナルの採点が即時 0 点で凍結されます）。",
+        )
+        embed.add_field(
+            name="対象シグナル", value=f"`#{signal.id}`（{signal.category} / 重大度 {signal.severity}）", inline=False
+        )
+        embed.add_field(name="有効期限", value=signal.expires_at, inline=False)
+        embed.set_footer(text=f"guild:{guild_id} signal:{signal.id}")
+        view = RadarAppealDMView()
+        try:
+            await member.send(embed=embed, view=view)
+        except Exception:
+            logger.info("防衛レーダー異議申立て DM を送信できませんでした: user=%s signal=%s", member.id, signal.id)
+            return False
+        return True
+
+
+class RadarAppealModal(discord.ui.Modal, title="異議申し立て"):
+    """処置 DM のボタンから開く異議申し立て入力フォーム。"""
+
+    reason: discord.ui.TextInput[Any] = discord.ui.TextInput(
+        label="理由（誤認と思われる点など）",
+        style=discord.TextStyle.paragraph,
+        max_length=radar_network.MAX_REASON_LENGTH,
+        required=True,
+        placeholder="例: 招待リンク経由で参加しただけで、連投や荒らしは行っていません。",
+    )
+
+    def __init__(self, bot: DiscordBot, *, signal_id: int, target_user_id: int, guild_id: int) -> None:
+        super().__init__(timeout=300)
+        self.bot = bot
+        self.signal_id = signal_id
+        self.target_user_id = target_user_id
+        self.guild_id = guild_id
+
+    async def on_submit(self, interaction: discord.Interaction) -> None:
+        if interaction.user.id != self.target_user_id:
+            await interaction.response.send_message(
+                embed=error_embed("送信できません", "対象者ご本人からのみ異議申し立てを送れます。"),
+                ephemeral=True,
+            )
+            return
+        current = await radar_network.get_signal(self.bot.db, self.signal_id)
+        if (
+            current is None
+            or current.user_id != interaction.user.id
+            or current.source_hash != radar_network.hash_source_guild(self.guild_id)
+            or current.status != radar_network.STATUS_ACTIVE
+        ):
+            await interaction.response.send_message(
+                embed=error_embed(
+                    "送信できません",
+                    "対象のシグナルはすでに期限切れ・撤回済み・または裁定待ちのため送信できません。",
+                ),
+                ephemeral=True,
+            )
+            return
+        try:
+            appeal = await radar_network.submit_appeal(
+                self.bot.db,
+                self.signal_id,
+                submitted_by=interaction.user.id,
+                reason=str(self.reason.value),
+                guild_id=self.guild_id,
+            )
+        except (LookupError, ValueError) as error:
+            await interaction.response.send_message(
+                embed=error_embed("送信できません", str(error)),
+                ephemeral=True,
+            )
+            return
+        await interaction.response.send_message(
+            embed=success_embed(
+                "異議申し立てを受け付けました",
+                f"申立て ID `#{appeal.id}`（対象シグナル `#{appeal.signal_id}` は裁定まで 0 点で凍結されます）。",
+            ),
+            ephemeral=True,
+        )
+
+
+class RadarAppealDMView(discord.ui.View):
+    """処置 DM に添える永続「異議申し立てをする」ボタン（再起動後も動作）。"""
+
+    def __init__(self) -> None:
+        super().__init__(timeout=None)
+
+    @discord.ui.button(
+        label="異議申し立てをする",
+        style=discord.ButtonStyle.primary,
+        emoji="📝",
+        custom_id="moriq:radar:appeal",
+    )
+    async def open_appeal(self, interaction: discord.Interaction, button: discord.ui.Button[Any]) -> None:
+        del button
+        client = bot_client(interaction)
+        target_guild_id: int | None = None
+        target_signal_id: int | None = None
+        if interaction.message and interaction.message.embeds:
+            footer = interaction.message.embeds[0].footer
+            footer_text = (footer.text or "") if footer is not None else ""
+            for token in footer_text.split():
+                if token.startswith("guild:") and token[6:].isdigit():
+                    target_guild_id = int(token[6:])
+                elif token.startswith("signal:") and token[7:].isdigit():
+                    target_signal_id = int(token[7:])
+        if target_guild_id is None or target_signal_id is None:
+            await interaction.response.send_message(
+                embed=error_embed(
+                    "対象を特定できません",
+                    "この DM から対象のシグナル情報を読み取れませんでした。サーバーの管理者へ直接ご連絡ください。",
+                ),
+                ephemeral=True,
+            )
+            return
+        target = await radar_network.get_signal(client.db, target_signal_id)
+        if (
+            target is None
+            or target.user_id != interaction.user.id
+            or target.source_hash != radar_network.hash_source_guild(target_guild_id)
+            or target.status != radar_network.STATUS_ACTIVE
+        ):
+            await interaction.response.send_message(
+                embed=info_embed(
+                    "対象のシグナルはありません",
+                    "この通知の対象シグナルは現在異議申し立てできません（期限切れ・撤回済み・すでに申立て中の可能性があります）。",
+                ),
+                ephemeral=True,
+            )
+            return
+        await interaction.response.send_modal(
+            RadarAppealModal(
+                client,
+                signal_id=target.id,
+                target_user_id=interaction.user.id,
+                guild_id=target_guild_id,
+            )
         )
 
 

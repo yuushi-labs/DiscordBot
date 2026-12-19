@@ -279,4 +279,147 @@
   <p class="muted">まだ記録がありません。</p>
   {% endif %}
 </section>
+
+<section class="card" id="radar-network">
+  <div class="card-head">
+    <h2>共有ネットワーク（第 2 弾 opt-in）</h2>
+    <span class="badge {{ 'badge-ok' if network_settings.subscribe_enabled or network_settings.publish_enabled else 'badge-muted' }}">
+      受信 {{ 'ON' if network_settings.subscribe_enabled else 'OFF' }} / 送信 {{ 'ON' if network_settings.publish_enabled else 'OFF' }}
+    </span>
+  </div>
+  <p class="muted small">
+    受信・送信は別フラグでどちらも既定 OFF です。共有されるシグナルには生サーバー ID ではなく一方向ハッシュ（<code>{{ network_source_hash }}</code>）のみを保存します。
+    1 サーバー単独の報告は上限 10 点、全体上限は {{ network_max_allowed }} 点、異議申立て中は即時 0 点（<code>disputed</code>）に凍結されます。
+  </p>
+  <form method="post" action="/guilds/{{ guild.id }}/radar/network" class="stack" data-confirm="共有ネットワークの設定を保存しますか？">
+    <input type="hidden" name="csrf" value="{{ csrf }}" />
+    <div class="form-grid">
+      <label class="check">
+        <input type="checkbox" name="subscribe_enabled" value="1" {{ 'checked' if network_settings.subscribe_enabled }} {% if not can_manage %}disabled{% endif %} />
+        <span>受信を有効にする（<code>subscribe_enabled</code>）</span>
+      </label>
+      <label class="check">
+        <input type="checkbox" name="publish_enabled" value="1" {{ 'checked' if network_settings.publish_enabled }} {% if not can_manage %}disabled{% endif %} />
+        <span>送信を有効にする（<code>publish_enabled</code>）</span>
+      </label>
+      <label class="field">
+        <span>外部シグナル全体上限（0〜{{ network_max_allowed }} 点）</span>
+        <input type="number" name="max_external_points" min="0" max="{{ network_max_allowed }}" value="{{ network_settings.max_external_points }}" {% if not can_manage %}disabled{% endif %} />
+      </label>
+      <label class="field">
+        <span>最小確認サーバー数（1〜10）</span>
+        <input type="number" name="min_corroboration_guilds" min="1" max="10" value="{{ network_settings.min_corroboration_guilds }}" {% if not can_manage %}disabled{% endif %} />
+      </label>
+    </div>
+    {% if can_manage %}
+    <div class="hero-actions">
+      <button type="submit" class="button button-small">共有ネットワーク設定を保存</button>
+    </div>
+    {% endif %}
+  </form>
+
+  <h3>トライアル検証集計（直近 {{ network_trial.days }} 日）</h3>
+  <p class="muted small">
+    発信 {{ network_trial.total_signals }} 件（有効 {{ network_trial.active_signals }} / 撤回 {{ network_trial.retracted_signals }} / 係争 {{ network_trial.disputed_signals }} / 期限切れ {{ network_trial.expired_signals }}） ·
+    異議 {{ network_trial.total_appeals }} 件（保留 {{ network_trial.pending_appeals }} / 容認 {{ network_trial.accepted_appeals }} / 却下 {{ network_trial.rejected_appeals }}） ·
+    誤検知率（容認率）{{ (network_trial.false_positive_rate * 100) | round(1) }}% ·
+    撤回率 {{ (network_trial.retraction_rate * 100) | round(1) }}%
+  </p>
+
+  <h3>直近の共有シグナル</h3>
+  {% if network_signals %}
+  <div class="table-wrap">
+    <table class="table table-wide">
+      <thead><tr><th>#</th><th>対象</th><th>発信元ハッシュ</th><th>カテゴリ</th><th>重大度</th><th>状態</th><th>期限</th><th>操作</th></tr></thead>
+      <tbody>
+        {% for sig in network_signals %}
+        <tr>
+          <td>{{ sig.id }}</td>
+          <td><code>{{ sig.user_id }}</code></td>
+          <td><code>{{ sig.source_hash[:10] }}…</code></td>
+          <td><code>{{ sig.category }}</code></td>
+          <td>{{ sig.severity }}</td>
+          <td>{{ sig.status }}</td>
+          <td>{{ format_dt(sig.expires_at) }}</td>
+          <td>
+            {% if can_manage and sig.source_hash == network_source_hash and sig.status == 'active' %}
+            <form method="post" action="/guilds/{{ guild.id }}/radar/network/signals/{{ sig.id }}/retract" data-confirm="シグナル #{{ sig.id }} を撤回しますか？">
+              <input type="hidden" name="csrf" value="{{ csrf }}" />
+              <button type="submit" class="button button-small">撤回</button>
+            </form>
+            {% else %}
+            <span class="muted small">—</span>
+            {% endif %}
+          </td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% else %}
+  <p class="muted">共有シグナルはまだありません。</p>
+  {% endif %}
+
+  <h3>異議申立て</h3>
+  {% if network_appeals %}
+  <div class="table-wrap">
+    <table class="table table-wide">
+      <thead><tr><th>#</th><th>シグナル</th><th>申立者</th><th>理由</th><th>状態</th><th>操作</th></tr></thead>
+      <tbody>
+        {% for ap in network_appeals %}
+        <tr>
+          <td>{{ ap.id }}</td>
+          <td>#{{ ap.signal_id }}</td>
+          <td><code>{{ ap.submitted_by }}</code></td>
+          <td>{{ ap.reason }}</td>
+          <td>{{ ap.status }}</td>
+          <td>
+            {% if can_manage and ap.status == 'pending' %}
+            <div class="hero-actions">
+              <form method="post" action="/guilds/{{ guild.id }}/radar/network/appeals/{{ ap.id }}" data-confirm="異議申立て #{{ ap.id }} を容認し、対象シグナルを撤回しますか？">
+                <input type="hidden" name="csrf" value="{{ csrf }}" />
+                <input type="hidden" name="decision" value="accept" />
+                <button type="submit" class="button button-small">容認</button>
+              </form>
+              <form method="post" action="/guilds/{{ guild.id }}/radar/network/appeals/{{ ap.id }}" data-confirm="異議申立て #{{ ap.id }} を却下しますか？">
+                <input type="hidden" name="csrf" value="{{ csrf }}" />
+                <input type="hidden" name="decision" value="reject" />
+                <button type="submit" class="button button-small">却下</button>
+              </form>
+            </div>
+            {% else %}
+            <span class="muted small">{{ ap.resolved_note or '—' }}</span>
+            {% endif %}
+          </td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% else %}
+  <p class="muted">異議申立てはまだありません。</p>
+  {% endif %}
+
+  <h3>共有ネットワーク監査ログ</h3>
+  {% if network_audit %}
+  <div class="table-wrap">
+    <table class="table table-wide">
+      <thead><tr><th>日時</th><th>操作</th><th>実行者</th><th>対象</th><th>詳細</th></tr></thead>
+      <tbody>
+        {% for entry in network_audit %}
+        <tr>
+          <td>{{ format_dt(entry.created_at) }}</td>
+          <td><code>{{ entry.action }}</code></td>
+          <td><code>{{ entry.actor_id }}</code></td>
+          <td>{{ entry.target_id if entry.target_id is not none else '—' }}</td>
+          <td class="muted small">{{ entry.detail }}</td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% else %}
+  <p class="muted">まだ記録がありません。</p>
+  {% endif %}
+</section>
 {% endblock %}

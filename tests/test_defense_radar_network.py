@@ -147,9 +147,13 @@ async def test_retract_ownership_and_appeal_freeze_lifecycle(db: Database):
     assert frozen.disputed_count == 1
     assert frozen.points == 8  # sig2 のみ有効
 
-    # 却下なら未期限切れの sig1 が active に戻る
+    # 他ギルドからの異議裁定は禁止
+    with pytest.raises(PermissionError):
+        await net.resolve_appeal(db, appeal.id, resolved_by=999, accept=False, note="不正裁定", guild_id=30, now=now)
+
+    # 却下なら未期限切れの sig1 が active に戻る（発信元ギルド 10 のみ裁定可）
     rejected = await net.resolve_appeal(
-        db, appeal.id, resolved_by=999, accept=False, note="根拠確認", guild_id=30, now=now
+        db, appeal.id, resolved_by=999, accept=False, note="根拠確認", guild_id=10, now=now
     )
     assert rejected.status == net.APPEAL_REJECTED
     restored = await net.score_user(db, 30, 555, now=now)
@@ -158,7 +162,7 @@ async def test_retract_ownership_and_appeal_freeze_lifecycle(db: Database):
 
     # 再度異議申立て→容認なら retracted へ
     appeal2 = await net.submit_appeal(db, sig1.id, submitted_by=555, reason="再審査希望", guild_id=30, now=now)
-    accepted = await net.resolve_appeal(db, appeal2.id, resolved_by=999, accept=True, note="解除", guild_id=30, now=now)
+    accepted = await net.resolve_appeal(db, appeal2.id, resolved_by=999, accept=True, note="解除", guild_id=10, now=now)
     assert accepted.status == net.APPEAL_ACCEPTED
 
     # sig2 は発信元 20 が撤回すると 0 点に
@@ -168,7 +172,7 @@ async def test_retract_ownership_and_appeal_freeze_lifecycle(db: Database):
     assert after.points == 0
 
     logs_30 = await net.list_audit_logs(db, 30)
-    assert len(logs_30) >= 4
+    assert len(logs_30) >= 2
     logs_10 = await net.list_audit_logs(db, 10)
     assert any(log.action == "signal_published" for log in logs_10)
 
@@ -212,14 +216,14 @@ async def test_edge_cases_security_and_idempotency(db: Database):
     with pytest.raises(ValueError):
         await net.submit_appeal(db, sig2.id, submitted_by=901, reason="重複", guild_id=1, now=now)
     a2 = await net.submit_appeal(db, sig2.id, submitted_by=902, reason="理由2", guild_id=1, now=now)
-    await net.resolve_appeal(db, a1.id, resolved_by=99, accept=False, guild_id=1, now=now)
+    await net.resolve_appeal(db, a1.id, resolved_by=99, accept=False, guild_id=2, now=now)
     # 裁定済みの再裁定は拒否
     with pytest.raises(ValueError):
-        await net.resolve_appeal(db, a1.id, resolved_by=99, accept=True, guild_id=1, now=now)
+        await net.resolve_appeal(db, a1.id, resolved_by=99, accept=True, guild_id=2, now=now)
     still_frozen = await net.score_user(db, 1, 901, now=now)
     assert still_frozen.disputed_count == 1
     assert still_frozen.points == 0
-    await net.resolve_appeal(db, a2.id, resolved_by=99, accept=False, guild_id=1, now=now)
+    await net.resolve_appeal(db, a2.id, resolved_by=99, accept=False, guild_id=2, now=now)
     unfrozen = await net.score_user(db, 1, 901, now=now)
     assert unfrozen.disputed_count == 0
     assert unfrozen.points == 8

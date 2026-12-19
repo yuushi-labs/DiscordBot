@@ -658,6 +658,36 @@ async def submit_appeal(
         return _row_to_appeal(app_row)
 
 
+@dataclass(frozen=True)
+class TrialSummary:
+    """Phase C 限定トライアル運用向けの直近集計（誤検知率・撤回率）。"""
+
+    guild_id: int
+    days: int
+    total_signals: int = 0
+    active_signals: int = 0
+    retracted_signals: int = 0
+    disputed_signals: int = 0
+    expired_signals: int = 0
+    total_appeals: int = 0
+    pending_appeals: int = 0
+    accepted_appeals: int = 0
+    rejected_appeals: int = 0
+    false_positive_rate: float = 0.0
+    retraction_rate: float = 0.0
+
+
+async def get_signal(db: Database, signal_id: int) -> NetworkSignal | None:
+    """シグナル ID から 1 件取得する。"""
+    async with db.read() as conn:
+        cur = await conn.execute(
+            "SELECT * FROM radar_network_signals WHERE id = ?",
+            (int(signal_id),),
+        )
+        row = await cur.fetchone()
+    return _row_to_signal(row) if row is not None else None
+
+
 async def resolve_appeal(
     db: Database,
     appeal_id: int,
@@ -668,10 +698,11 @@ async def resolve_appeal(
     note: str = "",
     now: datetime | None = None,
 ) -> NetworkAppeal:
-    """異議申立てを裁定する（容認なら `retracted`、却下なら他の未処理申立てが無い場合のみ `active` 復元）。"""
+    """異議申立てを裁定する（自ギルド発信シグナルのみ。容認なら `retracted`、却下なら他の未処理申立てが無い場合のみ `active` 復元）。"""
     current_dt = _utc_now(now)
     now_iso = _iso(current_dt)
     new_appeal_status = APPEAL_ACCEPTED if accept else APPEAL_REJECTED
+    expected_hash = hash_source_guild(guild_id)
 
     async with db.transaction() as conn:
         app_cur = await conn.execute(
@@ -685,6 +716,16 @@ async def resolve_appeal(
             raise ValueError(f"すでに裁定済みの異議申立てです（status={app_row['status']}）")
 
         signal_id = int(app_row["signal_id"])
+        sig_cur = await conn.execute(
+            "SELECT source_hash, status, expires_at FROM radar_network_signals WHERE id = ?",
+            (signal_id,),
+        )
+        sig_row = await sig_cur.fetchone()
+        if sig_row is None:
+            raise LookupError(f"対象シグナルが見つかりません: {signal_id}")
+        if str(sig_row["source_hash"]) != expected_hash:
+            raise PermissionError("自サーバーが発信していないシグナルの異議申立ては裁定できません")
+
         upd_cur = await conn.execute(
             """
             UPDATE radar_network_appeals
@@ -703,35 +744,29 @@ async def resolve_appeal(
         if (upd_cur.rowcount or 0) == 0:
             raise ValueError("すでに他の操作で裁定されています")
 
-        sig_cur = await conn.execute(
-            "SELECT status, expires_at FROM radar_network_signals WHERE id = ?",
-            (signal_id,),
-        )
-        sig_row = await sig_cur.fetchone()
-        if sig_row is not None:
-            if accept:
+        if accept:
+            await conn.execute(
+                "UPDATE radar_network_signals SET status = ? WHERE id = ?",
+                (STATUS_RETRACTED, signal_id),
+            )
+        elif str(sig_row["status"]) == STATUS_DISPUTED:
+            other_cur = await conn.execute(
+                """
+                SELECT COUNT(*) AS cnt FROM radar_network_appeals
+                WHERE signal_id = ? AND status = ?
+                """,
+                (signal_id, APPEAL_PENDING),
+            )
+            other_row = await other_cur.fetchone()
+            other_pending = int(other_row["cnt"]) if other_row is not None else 0
+            if other_pending == 0:
+                restored_status = (
+                    STATUS_ACTIVE if _parse_iso(str(sig_row["expires_at"])) > current_dt else STATUS_EXPIRED
+                )
                 await conn.execute(
                     "UPDATE radar_network_signals SET status = ? WHERE id = ?",
-                    (STATUS_RETRACTED, signal_id),
+                    (restored_status, signal_id),
                 )
-            elif str(sig_row["status"]) == STATUS_DISPUTED:
-                other_cur = await conn.execute(
-                    """
-                    SELECT COUNT(*) AS cnt FROM radar_network_appeals
-                    WHERE signal_id = ? AND status = ?
-                    """,
-                    (signal_id, APPEAL_PENDING),
-                )
-                other_row = await other_cur.fetchone()
-                other_pending = int(other_row["cnt"]) if other_row is not None else 0
-                if other_pending == 0:
-                    restored_status = (
-                        STATUS_ACTIVE if _parse_iso(str(sig_row["expires_at"])) > current_dt else STATUS_EXPIRED
-                    )
-                    await conn.execute(
-                        "UPDATE radar_network_signals SET status = ? WHERE id = ?",
-                        (restored_status, signal_id),
-                    )
 
         await _write_audit(
             conn,
@@ -849,18 +884,26 @@ async def list_signals(
     db: Database,
     *,
     user_id: int | None = None,
+    source_hash: str | None = None,
+    guild_id: int | None = None,
     status: str | None = None,
     include_expired: bool = False,
     limit: int = 50,
     now: datetime | None = None,
 ) -> list[NetworkSignal]:
-    """共有シグナル一覧を新しい順で返す。"""
+    """共有シグナル一覧を新しい順で返す（`guild_id` または `source_hash` 指定時は発信元で絞り込み）。"""
     lim = clamp_limit(limit, default=50, maximum=200)
     clauses: list[str] = []
     params: list[Any] = []
     if user_id is not None:
         clauses.append("user_id = ?")
         params.append(int(user_id))
+    effective_hash = (
+        source_hash if source_hash is not None else (hash_source_guild(guild_id) if guild_id is not None else None)
+    )
+    if effective_hash is not None:
+        clauses.append("source_hash = ?")
+        params.append(effective_hash)
     if status is not None:
         clauses.append("status = ?")
         params.append(status)
@@ -883,27 +926,90 @@ async def list_appeals(
     *,
     status: str | None = None,
     signal_id: int | None = None,
+    guild_id: int | None = None,
     limit: int = 50,
 ) -> list[NetworkAppeal]:
-    """異議申立て一覧を新しい順で返す。"""
+    """異議申立て一覧を新しい順で返す（`guild_id` 指定時は自ギルド発信シグナル分のみ）。"""
     lim = clamp_limit(limit, default=50, maximum=200)
     clauses: list[str] = []
     params: list[Any] = []
+    join_sql = ""
+    if guild_id is not None:
+        join_sql = "INNER JOIN radar_network_signals s ON s.id = a.signal_id"
+        clauses.append("s.source_hash = ?")
+        params.append(hash_source_guild(guild_id))
     if status is not None:
-        clauses.append("status = ?")
+        clauses.append("a.status = ?")
         params.append(status)
     if signal_id is not None:
-        clauses.append("signal_id = ?")
+        clauses.append("a.signal_id = ?")
         params.append(int(signal_id))
     where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
     params.append(lim)
     async with db.read() as conn:
         cur = await conn.execute(
-            f"SELECT * FROM radar_network_appeals {where} ORDER BY id DESC LIMIT ?",
+            f"SELECT a.* FROM radar_network_appeals a {join_sql} {where} ORDER BY a.id DESC LIMIT ?",
             tuple(params),
         )
         rows = await cur.fetchall()
     return [_row_to_appeal(r) for r in rows]
+
+
+async def trial_summary(
+    db: Database,
+    guild_id: int,
+    *,
+    days: int = 14,
+    now: datetime | None = None,
+) -> TrialSummary:
+    """Phase C 限定トライアル運用向けの直近集計（誤検知率・撤回率）を返す。"""
+    window_days = max(1, min(90, int(days)))
+    current_dt = _utc_now(now)
+    since_iso = _iso(current_dt - timedelta(days=window_days))
+    own_hash = hash_source_guild(guild_id)
+    async with db.read() as conn:
+        sig_cur = await conn.execute(
+            """
+            SELECT status, COUNT(*) AS cnt
+            FROM radar_network_signals
+            WHERE source_hash = ? AND created_at >= ?
+            GROUP BY status
+            """,
+            (own_hash, since_iso),
+        )
+        sig_counts = {str(r["status"]): int(r["cnt"]) for r in await sig_cur.fetchall()}
+        app_cur = await conn.execute(
+            """
+            SELECT a.status, COUNT(*) AS cnt
+            FROM radar_network_appeals a
+            INNER JOIN radar_network_signals s ON s.id = a.signal_id
+            WHERE s.source_hash = ? AND a.created_at >= ?
+            GROUP BY a.status
+            """,
+            (own_hash, since_iso),
+        )
+        app_counts = {str(r["status"]): int(r["cnt"]) for r in await app_cur.fetchall()}
+
+    total_sig = sum(sig_counts.values())
+    retracted = sig_counts.get(STATUS_RETRACTED, 0)
+    accepted = app_counts.get(APPEAL_ACCEPTED, 0)
+    rejected = app_counts.get(APPEAL_REJECTED, 0)
+    resolved_total = accepted + rejected
+    return TrialSummary(
+        guild_id=int(guild_id),
+        days=window_days,
+        total_signals=total_sig,
+        active_signals=sig_counts.get(STATUS_ACTIVE, 0),
+        retracted_signals=retracted,
+        disputed_signals=sig_counts.get(STATUS_DISPUTED, 0),
+        expired_signals=sig_counts.get(STATUS_EXPIRED, 0),
+        total_appeals=sum(app_counts.values()),
+        pending_appeals=app_counts.get(APPEAL_PENDING, 0),
+        accepted_appeals=accepted,
+        rejected_appeals=rejected,
+        false_positive_rate=round(accepted / resolved_total, 4) if resolved_total > 0 else 0.0,
+        retraction_rate=round(retracted / total_sig, 4) if total_sig > 0 else 0.0,
+    )
 
 
 async def list_audit_logs(
