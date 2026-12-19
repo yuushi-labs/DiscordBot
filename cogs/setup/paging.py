@@ -173,7 +173,11 @@ async def refresh_message(interaction: discord.Interaction, bot: DiscordBot, pag
     session = await setup_sessions.get(bot.db, message_id)
     if session is None:
         return False
-    embed, view = await render_page(bot, interaction.guild, page, session.draft)
+    try:
+        embed, view = await render_page(bot, interaction.guild, page, session.draft)
+    except Exception:
+        logger.exception("設定メッセージの内容を作れませんでした guild=%s message=%s", interaction.guild.id, message_id)
+        return False
     channel = interaction.channel
     fetch_message = getattr(channel, "fetch_message", None)
     if fetch_message is None:
@@ -234,9 +238,14 @@ async def show_page(
         logger.warning("セットアップのセッションが見つかりません guild=%s", interaction.guild.id)
         await _page_error(interaction, "ページを移動できませんでした")
         return False
-    embed, view = await render_page(bot, interaction.guild, page, updated.draft)
-    if deferred:
-        await interaction.edit_original_response(embed=embed, view=view)
-    else:
-        await interaction.response.edit_message(embed=embed, view=view)
+    try:
+        embed, view = await render_page(bot, interaction.guild, page, updated.draft)
+        if deferred:
+            await interaction.edit_original_response(embed=embed, view=view)
+        else:
+            await interaction.response.edit_message(embed=embed, view=view)
+    except Exception:
+        logger.exception("セットアップのページを表示できませんでした guild=%s page=%s", interaction.guild.id, page)
+        await _page_error(interaction, "ページを表示できませんでした")
+        return False
     return True

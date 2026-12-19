@@ -397,6 +397,60 @@ async def test_numbers_modal_refreshes_the_originating_message_without_interacti
     assert embed.title == "数値を保存しました"
 
 
+async def test_numbers_modal_falls_back_when_refreshing_the_message_fails(bot, db, monkeypatch):
+    from services.guild_settings import get_settings
+
+    await setup_sessions.create(db, message_id=MESSAGE_ID, guild_id=GUILD, step="features", draft={})
+    settings = await get_settings(db, GUILD)
+    modal = SETUP.NumbersModal(bot, settings, message_id=MESSAGE_ID)
+    modal.decay._value = "1"
+    modal.weight_input._value = "1,1,1,1,1"
+    modal.threshold_input._value = "10,20,30,40,50,60"
+    # View のクラスが参照している paging モジュールを直接差し替える（再読み込みの影響を受けない）。
+    modal_paging = SETUP.NumbersModal.on_submit.__globals__["paging"]
+    monkeypatch.setattr(modal_paging, "refresh_message", AsyncMock(return_value=False))
+    interaction = _interaction(db=db, user=_member(administrator=True), message=False)
+    interaction.channel = SimpleNamespace(id=800, fetch_message=AsyncMock())
+    await modal.on_submit(interaction)
+    embed = interaction.followup.send.await_args.kwargs["embed"]
+    assert "開き直す" in (embed.description or "")
+
+
+async def test_refresh_message_returns_false_when_render_fails(bot, db, monkeypatch):
+    from cogs.setup import paging
+
+    await setup_sessions.create(db, message_id=MESSAGE_ID, guild_id=GUILD, step="features", draft={})
+    monkeypatch.setattr(paging, "render_page", AsyncMock(side_effect=RuntimeError("boom")))
+    interaction = _interaction(db=db)
+    interaction.channel = SimpleNamespace(id=800, fetch_message=AsyncMock())
+    assert await paging.refresh_message(interaction, bot, 6, MESSAGE_ID) is False
+
+
+async def test_show_page_reports_render_failure_after_defer(bot, db, monkeypatch):
+    from cogs.setup import paging
+
+    await setup_sessions.create(db, message_id=MESSAGE_ID, guild_id=GUILD, step="finish", draft={})
+    monkeypatch.setattr(paging, "render_page", AsyncMock(side_effect=RuntimeError("boom")))
+    interaction = _interaction(db=db)
+    interaction.response.is_done = lambda: True
+    assert await paging.show_page(interaction, bot, 7, deferred=True) is False
+    embed = interaction.followup.send.await_args.kwargs["embed"]
+    assert embed.title == "ページを表示できませんでした"
+
+
+async def test_step1_ephemeral_reports_a_state_save_failure(bot, db, monkeypatch):
+    from cogs.setup import paging
+
+    view = SETUP.Step1View(bot)
+    await setup_sessions.create(db, message_id=MESSAGE_ID, guild_id=GUILD, step="preset", draft={})
+    monkeypatch.setattr(paging.setup_sessions, "update", AsyncMock(side_effect=RuntimeError("boom")))
+    interaction = _interaction(db=db)
+    await _press(view, "setup:preset:ephemeral", interaction)
+    embed = interaction.response.send_message.await_args.kwargs["embed"]
+    assert embed.title == "ページを移動できませんでした"
+    interaction.response.edit_message.assert_not_awaited()
+
+
 async def test_show_page_saves_only_the_navigation_changes(bot, db, monkeypatch):
     from cogs.setup import paging
 

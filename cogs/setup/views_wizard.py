@@ -110,19 +110,15 @@ class Step1View(discord.ui.View):
             return
         new_value = not bool(session.draft.get("ephemeral_public_commands", False))
         # Page 1〜5 の他の項目と同じく、完了ページの保存までは下書きだけを変える。
-        session = await setup_sessions.update(
-            self.bot.db,
-            session.message_id,
-            draft={
+        await paging.show_page(
+            interaction,
+            self.bot,
+            1,
+            session=session,
+            draft_updates={
                 "ephemeral_public_commands": new_value,
                 **_edited_marks(session.draft, "ephemeral_public_commands"),
             },
-        )
-        draft = session.draft if session else {"ephemeral_public_commands": new_value}
-        preset = draft.get("preset")
-        await interaction.response.edit_message(
-            embed=step1_embed(draft),
-            view=Step1View(self.bot, preset=preset if isinstance(preset, str) else None),
         )
 
     @discord.ui.button(label="次へ ▶", style=discord.ButtonStyle.primary, custom_id="setup:preset:next", row=1)
