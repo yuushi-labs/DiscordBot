@@ -347,7 +347,7 @@ Cogs の管理を Bot オーナー専用コマンドとして用意する。
 | ページ制ヘルプ | `cogs/help.py` | `/help [genre]` | なし（表示はロード中のコマンドから自動生成） |
 | ロールパネル | `cogs/rolepanel.py` / `services/rolepanel.py` | `/rolepanel create` `add` `remove` `edit` `delete` `repost` `list` | `rolepanel_panels` |
 | ウェルカム＆自動ロール | `cogs/welcome.py` / `services/welcome.py` | `/welcome setup` `status` | `welcome_settings` |
-| チケット | `cogs/tickets.py` / `services/tickets.py` | `/ticket panel` `edit` `list` `add` `remove` `unclaim` `close` `status` | `ticket_panels`・`tickets` |
+| チケット | `cogs/tickets/` / `services/tickets.py` | `/ticket panel` `edit` `list` `add` `remove` `unclaim` `close` `status` | `ticket_panels`・`tickets` |
 | 投票・アンケート | `cogs/polls.py` / `services/polls.py` | `/poll [duration]` | `polls`・`poll_votes` |
 | リマインダー | `cogs/reminders.py` / `services/reminders.py` | `/remind set` `list` `cancel` | `reminders` |
 | カスタムタグ | `cogs/tags.py` / `services/tags.py` | `/tag set` `get` `list` `delete` | `tags` |

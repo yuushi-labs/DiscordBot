@@ -39,7 +39,7 @@
 | `cogs/verify.py` | 認証パネル（Verify）: 「✅ 認証する」ボタン（または計算問題）で認証済みロールを付与。任意で未認証ロールを剥奪 | `/verify` `/verify guide` `/verify setup` `/verify status` `/verify publish` `/verify enable` `/verify disable` `/verify delete` | あり（✅ 認証する Button・計算問題の Modal） | 依存: `services/verify`・`services/role_conflicts`・`services/guild_settings`・`services/logging`（認証の成功・拒否を記録）。ギルドごとの明示 opt-in（既定 OFF）。`button` 方式は押すだけで通る簡易ゲート（Web 画面と SPEC 9.19 に明記）。保存時・付与時の両方で危険な権限・Bot の階層・チャンネル権限の上書き・予約ロールとの重なりを検証し、判断できないときは付与しない（fail-closed）。Web からは Bot のスナップショットで同じ検証を行い、Bot が起動していないときの有効化は拒否する。同一人物の連打は (ギルド, ユーザー) 単位のロックで直列化し、既に持っている場合は何もしない（冪等）。Web からの送信・削除は `web_publish` / `web_delete`（`bot_bridge` の `verify.publish` / `verify.delete`）。Web の認可後も Bot 側で実行者（`actor_id`）のチャンネル可視性を取り直して確認し、非公開チャンネルは管理者以外に操作させない |
 | `cogs/tempvoice/` | 自動ボイスチャンネル（Temp Voice）: ハブ VC に入ると個人専用の VC を作り、部屋主用のコントロールパネル（ロック・非表示・人数制限・部屋名・譲渡・キック）を投稿する | `/tempvoice` `/tempvoice guide` `/tempvoice setup` `/tempvoice status` `/tempvoice enable` `/tempvoice disable` `/tempvoice delete` | あり（コントロールパネルの Button 5・UserSelect 2・Modal 2・削除の確認 Button） | 依存: `services/tempvoice`・`services/logging`（作成・削除・譲渡・操作の監査記録）。ギルドごとの明示 opt-in（既定 OFF）。`(ギルド, ユーザー)` 単位のロック＋DB の一意索引で同時入室の二重生成を防ぎ、既存の部屋があれば移動だけ。1 人 1 部屋・ギルド上限・カテゴリ 50 チャンネル上限・ギルド 500 チャンネル上限を判定し、作れないときは DM で案内。空室はチャンネル単位のロックで削除直前に人数を取り直し、Discord の削除が成功（または NotFound）してから行を消す（ハブ VC は消さない）。`on_ready` で起動時の孤児掃除（1 回だけ・設定で OFF 可。設定や部屋一覧を読めなかったギルドは、次の再接続でそのギルドだけ再試行する）。パネルの投稿先は Bot の投稿権限と部屋主が読めるかを確かめ、投稿先が見られないときは部屋主が見られるチャンネルへ移す。部屋主が退出したら残留メンバーのいちばん早い人へ譲る。ロック・非表示は `@everyone` と部屋主の、Bot が管理する項目（「チャンネルを見る」「接続」「発言」）だけを変え（他の権限は保ち、解除でロック前の値に戻す）、危険な権限は渡さない。`/tempvoice status` の部屋一覧は「チャンネルを管理」を持つ人だけに見せる。Web の `/guilds/{id}/tempvoice` と同じ設定を共有。 構成: `cogs/tempvoice/` パッケージ（`__init__.py`＝エントリポイント兼再輸出・`cog.py`・`constants.py`・`embeds.py`・`views.py`・`base.py`・`commands.py`・`rooms.py`・`panel.py`・`actions.py`・`overwrites.py`・`cleanup.py`） |
 | `cogs/welcome.py` | 入室・退室メッセージ（Embed タイトル・カラー）と自動ロール | `/welcome` `/welcome setup` `/welcome status` | あり（プレビュー・テスト送信・ON/OFF Button） | 依存: `services/welcome`。ライブプレビューとロール階層の警告つき。参加時の付与直前に管理者/除外/隔離ロール・危険権限・チャンネル権限の上書きを再検証して配らない |
-| `cogs/tickets.py` | サポートチケット: パネル設置（選択式のサポートロール・タイトル編集）・専用チャンネル作成・担当者・担当解除・終了＋会話ログ | `/ticket` `/ticket panel` `/ticket edit` `/ticket list` `/ticket add` `/ticket remove` `/ticket unclaim` `/ticket close` `/ticket status` | あり（作成 Button・担当 Button・担当解除 Button・閉じる確認 Button） | 依存: `services/tickets`・`services/guild_settings`（ログ）。終了時に Markdown の Transcript を添付。送信の直前にログチャンネルの非公開を再確認し、公開なら添付しない |
+| `cogs/tickets/` | サポートチケット: パネル設置（選択式のサポートロール・タイトル編集）・専用チャンネル作成・担当者・担当解除・終了＋会話ログ | `/ticket` `/ticket panel` `/ticket edit` `/ticket list` `/ticket add` `/ticket remove` `/ticket unclaim` `/ticket close` `/ticket status` | あり（作成 Button・担当 Button・担当解除 Button・閉じる確認 Button） | 依存: `services/tickets`・`services/guild_settings`（ログ）。終了時に Markdown の Transcript を添付。送信の直前にログチャンネルの非公開を再確認し、公開なら添付しない。構成: `cogs/tickets/` パッケージ（`__init__.py`＝エントリポイント兼再輸出・`cog.py`・`base.py`・`constants.py`・`embeds.py`・`helpers.py`・`transcript.py`・`views.py`・`panel.py`・`commands.py`） |
 | `cogs/polls.py` | ボタン式の投票・アンケート（リアルタイム集計・手動/自動締切） | `/poll` | あり（選択肢 5 つ＋自分の投票確認・取り消し・締切 Button） | 依存: `services/polls`・`services/duration`。`duration` 指定で `tasks.loop` が自動締切 |
 | `cogs/reminders.py` | リマインダー（SQLite 保存＋`tasks.loop` で通知） | `/remind` `/remind set` `/remind list` `/remind cancel` | あり（通知メッセージの +10分 / +1時間 / 完了 Button） | 依存: `services/reminders`・`services/duration`。DM 指定とチャンネルへのフォールバック |
 | `cogs/tags.py` | サーバーごとのカスタムタグ（定型文・FAQ・変数展開） | `/tag` `/tag set` `/tag get` `/tag list` `/tag delete` | あり（一覧から選んで表示する Select） | 依存: `services/tags`。`{user}` `{mention}` `{server}` `{channel}` を展開。Web の機能設定（🏷️ タグ）からも同じ `services/tags` で作成・本文変更・削除ができる（上書き・削除は Bot と同じく登録者本人か `manage_messages`）。`/tag delete` も、モデレーター（`administrator` / `manage_messages`）は無条件・権限のない作者は `expected_author_id` 付き DELETE と結果確認にし、読んだあとに差し替えられていたら消さない |
@@ -814,11 +814,12 @@
 - 入退室メッセージは Embed（タイトル・カラー・サムネイル付き）で送る。プレビューと本番は同じ組み立て関数を使うため、見た目が一致する。
 - 自動ロールは付与に失敗してもメッセージ送信は続行し、理由をログに残す（`discord.Forbidden` / `HTTPException` を捕捉）。
 
-## cogs/tickets.py — チケット
+## cogs/tickets/ — チケット
 
 - **機能概要**: 問い合わせボタン付きパネルを設置し、押されたら専用テキストチャンネルを作成する。1 人 1 件までの重複制限、サポートロールの閲覧許可、終了時のログ出力に対応する。
-- **ロード方法**: 常時ロード。`cog_load()` で 3 種類の View（パネル・チケット内操作・閉じる確認）を `bot.add_view()` に登録する。
+- **ロード方法**: 常時ロード。`cog_load()` で 4 種類の View（パネル・チケット内操作・担当解除・閉じる確認）を `bot.add_view()` に登録する。
 - **依存**: `services/tickets`・`services/guild_settings`（ログチャンネル）。
+- **構成**: `cogs/tickets/` パッケージ（`__init__.py`＝エントリポイント兼再輸出・`cog.py`・`base.py`・`constants.py`・`embeds.py`・`helpers.py`・`transcript.py`・`views.py`・`panel.py`・`commands.py`）。
 
 ### コマンド
 

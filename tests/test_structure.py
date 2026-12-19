@@ -219,3 +219,25 @@ def test_admin_package_keeps_service_module_reexports():
     assert admin.view_state is view_state
     assert admin.warn_escalation is warn_escalation
     assert admin.audit_service is audit_service
+
+
+def test_tickets_package_reexports_legacy_names():
+    """`cogs/tickets.py` の分割後も、従来の import 名で同じオブジェクトを参照できる。"""
+    import cogs.tickets as tickets
+    from cogs.tickets import transcript, views
+    from services import guild_settings, tuning
+    from services import tickets as ticket_service
+
+    assert tickets.Tickets.__module__ == "cogs.tickets.cog"
+    assert tickets.TicketPanelView is views.TicketPanelView
+    assert tickets.TicketControlView is views.TicketControlView
+    assert tickets.TicketUnclaimView is views.TicketUnclaimView
+    assert tickets.TicketCloseView is views.TicketCloseView
+    assert tickets.TicketPanelTextModal is views.TicketPanelTextModal
+    assert tickets._ADMIN_WARNED is transcript._ADMIN_WARNED
+    assert tickets.ticket_service is ticket_service
+    assert tickets.guild_settings is guild_settings
+    assert tickets.tuning is tuning
+    assert callable(tickets._send_transcript)
+    assert callable(tickets.support_role_problems)
+    assert callable(tickets.panel_embed)
