@@ -113,6 +113,16 @@ def test_footer_disclaimer_is_removed(seeded):  # noqa: F811
             assert "秘密情報（Bot トークン等）は画面にも API にも出しません。" not in page.text, path
 
 
+def test_nav_drawer_renders_once_on_guild_pages(seeded):  # noqa: F811
+    with TestClient(_app(seeded)) as client:
+        login(client)
+        for path in ("/", f"/guilds/{GOOD_GUILD}/settings", f"/guilds/{GOOD_GUILD}/features"):
+            page = client.get(path)
+            assert page.status_code == 200, path
+            assert page.text.count('class="nav-drawer"') == 1, path
+            assert "nav-account-menu" in page.text, path
+
+
 # --------------------------------------------------------------------------- # 2. Web ロックダウン
 
 
