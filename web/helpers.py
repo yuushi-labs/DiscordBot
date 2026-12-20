@@ -569,6 +569,35 @@ def detection_action_label(action: str) -> str:
     return DETECTION_ACTION_LABELS.get(str(action), str(action))
 
 
+# 防衛レーダー第 2 弾（共有ネットワーク）のキーも英語で保存している。画面には日本語名を出す。
+NETWORK_CATEGORY_LABELS: dict[str, str] = {
+    "raid_join": "参加急増（レイド）",
+    "spam_burst": "連投スパム",
+    "phishing_link": "フィッシングリンク",
+    "ban_evasion_suspected": "BAN 回避の疑い",
+}
+NETWORK_SIGNAL_STATUS_LABELS: dict[str, str] = {
+    "active": "有効",
+    "retracted": "撤回",
+    "disputed": "異議申立て中",
+    "expired": "期限切れ",
+}
+NETWORK_APPEAL_STATUS_LABELS: dict[str, str] = {
+    "pending": "保留（審査中）",
+    "accepted": "容認",
+    "rejected": "却下",
+}
+NETWORK_SEVERITY_LABELS: dict[int, str] = {1: "低", 2: "中", 3: "高"}
+NETWORK_AUDIT_ACTION_LABELS: dict[str, str] = {
+    "settings_updated": "共有ネットワーク設定の変更",
+    "signal_published": "シグナル発信",
+    "signal_retracted": "シグナル撤回",
+    "appeal_submitted": "異議申立て",
+    "appeal_accepted": "異議容認",
+    "appeal_rejected": "異議却下",
+}
+
+
 AUDIT_DETAIL_PREVIEW_CHARS = 300
 
 

@@ -48,23 +48,25 @@
     <button class="button button-small" type="submit">🔍 検索</button>
     {% if search %}<a class="button button-small" href="/guilds/{{ guild.id }}/logs?mode={{ active_kind }}&amp;days={{ period }}">検索を消す</a>{% endif %}
   </form>
-  <div class="segmented" role="group" aria-label="ログの種別">
-    {% for key, label in log_kinds.items() %}
-    <a
-      class="segment {{ 'active' if active_kind == key }}"
-      href="/guilds/{{ guild.id }}/logs?mode={{ key }}&amp;days={{ period }}{% if search %}&amp;q={{ search|urlencode }}{% endif %}"
-      aria-current="{{ 'page' if active_kind == key else 'false' }}"
-    >{{ label }}</a>
-    {% endfor %}
-  </div>
-  <div class="segmented" role="group" aria-label="表示する期間">
-    {% for value, label in day_options.items() %}
-    <a
-      class="segment {{ 'active' if period == value }}"
-      href="/guilds/{{ guild.id }}/logs?mode={{ active_kind }}&amp;days={{ value }}{% if search %}&amp;q={{ search|urlencode }}{% endif %}"
-      aria-current="{{ 'page' if period == value else 'false' }}"
-    >{{ label }}</a>
-    {% endfor %}
+  <div class="log-filter-groups">
+    <div class="segmented" role="group" aria-label="ログの種別">
+      {% for key, label in log_kinds.items() %}
+      <a
+        class="segment {{ 'active' if active_kind == key }}"
+        href="/guilds/{{ guild.id }}/logs?mode={{ key }}&amp;days={{ period }}{% if search %}&amp;q={{ search|urlencode }}{% endif %}"
+        aria-current="{{ 'page' if active_kind == key else 'false' }}"
+      >{{ label }}</a>
+      {% endfor %}
+    </div>
+    <div class="segmented" role="group" aria-label="表示する期間">
+      {% for value, label in day_options.items() %}
+      <a
+        class="segment {{ 'active' if period == value }}"
+        href="/guilds/{{ guild.id }}/logs?mode={{ active_kind }}&amp;days={{ value }}{% if search %}&amp;q={{ search|urlencode }}{% endif %}"
+        aria-current="{{ 'page' if period == value else 'false' }}"
+      >{{ label }}</a>
+      {% endfor %}
+    </div>
   </div>
   {% if search %}
   <p class="muted small">「{{ search }}」で絞り込んでいます。{% if active_kind != 'all' %}（{{ log_kinds[active_kind] }}のみ）{% endif %}</p>

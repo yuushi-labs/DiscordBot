@@ -65,7 +65,7 @@
       </label>
     </div>
     {% if can_manage %}
-    <div class="actions"><button type="submit">設定を保存</button></div>
+    <div class="actions"><button type="submit" class="button button-primary">設定を保存</button></div>
     {% endif %}
   </form>
 </section>
@@ -73,7 +73,7 @@
 <section class="card">
   <div class="card-head">
     <h2>意見一覧（スコア順）</h2>
-    <form method="get" action="/guilds/{{ guild.id }}/suggestions" class="inline-form">
+    <form method="get" action="/guilds/{{ guild.id }}/suggestions" class="inline-form filter-form">
       <label class="field">
         <span>絞り込み</span>
         <select name="status">
@@ -91,7 +91,7 @@
   <p class="empty">まだ意見はありません。Discord の <code>/suggest send</code> またはパネルボタンから投稿できます。</p>
   {% else %}
   <div class="table-wrap">
-    <table>
+    <table class="table table-cards">
       <thead>
         <tr>
           <th>#</th>
@@ -103,13 +103,13 @@
       <tbody>
         {% for item in items %}
         <tr>
-          <td><strong>#{{ item.id }}</strong><br /><span class="hint">{{ item.created_at }}</span></td>
-          <td>
+          <td data-label="#"><strong>#{{ item.id }}</strong><br /><span class="hint">{{ item.created_at }}</span></td>
+          <td data-label="内容">
             <p>{{ item.content }}</p>
             <span class="hint">{{ item.author_label }}</span>
           </td>
-          <td>👍 {{ item.up }} / 👎 {{ item.down }}<br /><span class="hint">差 {{ '%+d'|format(item.score) }}</span></td>
-          <td>
+          <td data-label="投票">👍 {{ item.up }} / 👎 {{ item.down }}<br /><span class="hint">差 {{ '%+d'|format(item.score) }}</span></td>
+          <td data-label="状態・運営メモ">
             {% if can_manage %}
             <form method="post" action="/guilds/{{ guild.id }}/suggestions/{{ item.id }}/status" class="stack">
               <input type="hidden" name="csrf" value="{{ csrf }}" />

@@ -16,7 +16,19 @@ from services.database import Database
 from services.settings_validation import require_id_list as _require_int_list
 from web.auth import Session
 from web.deps import WebDeps
-from web.helpers import _extra_role_options, _form_id_list, _int_id, _json_body, _to_int, text_channels
+from web.helpers import (
+    NETWORK_APPEAL_STATUS_LABELS,
+    NETWORK_AUDIT_ACTION_LABELS,
+    NETWORK_CATEGORY_LABELS,
+    NETWORK_SEVERITY_LABELS,
+    NETWORK_SIGNAL_STATUS_LABELS,
+    _extra_role_options,
+    _form_id_list,
+    _int_id,
+    _json_body,
+    _to_int,
+    text_channels,
+)
 from web.redirects import _redirect
 from web.route_helpers import ADMIN_ONLY_ERROR, can_manage_server, record_module_change
 
@@ -84,6 +96,11 @@ def create_router(deps: WebDeps) -> APIRouter:
             "network_trial": await radar_network.trial_summary(database, guild_id, days=14),
             "network_max_allowed": radar_network.MAX_ALLOWED_EXTERNAL_POINTS,
             "network_source_hash": radar_network.hash_source_guild(guild_id),
+            "network_category_labels": NETWORK_CATEGORY_LABELS,
+            "network_signal_status_labels": NETWORK_SIGNAL_STATUS_LABELS,
+            "network_appeal_status_labels": NETWORK_APPEAL_STATUS_LABELS,
+            "network_severity_labels": NETWORK_SEVERITY_LABELS,
+            "network_audit_action_labels": NETWORK_AUDIT_ACTION_LABELS,
         }
 
     def radar_band_payload(form: Any) -> dict[str, dict[str, Any]]:

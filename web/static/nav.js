@@ -10,6 +10,7 @@
   var cache = new Map();
   var inflight = new Map();
   var navSeq = 0;
+  var currentPath = window.location.pathname + window.location.search;
   var drawer = document.querySelector(".nav-drawer");
   // 差し替え後に再実行する共通スクリプト（ページ固有スクリプトは取得した HTML から拾う）。
   var CORE_PATHS = ["/static/theme-init.js", "/static/ui.js", "/static/forms.js", "/static/nav.js"];
@@ -82,10 +83,15 @@
   }
 
   function confirmLeaveIfDirty() {
-    if (document.querySelector('form[data-dirty-form][data-dirty="1"]')) {
-      return window.confirm("保存していない変更があります。このページを離れてもよろしいですか？");
+    if (!document.querySelector('form[data-dirty-form][data-dirty="1"]')) {
+      return Promise.resolve(true);
     }
-    return true;
+    var message = "保存していない変更があります。このページを離れてもよろしいですか？";
+    // フォーム送信と同じ共通の確認ダイアログを使う（forms.js が読み込まれていないときだけそのまま進む）。
+    if (typeof window.__moriqConfirm === "function") {
+      return window.__moriqConfirm(message, { title: "ページを離れますか？", okLabel: "移動する" });
+    }
+    return Promise.resolve(true);
   }
 
   function parsePage(html, url) {
@@ -240,6 +246,7 @@
     }
     var pathname = page.url.split("?")[0];
     updateActiveLinks(pathname);
+    currentPath = page.url;
     if (push) {
       window.history.pushState({ moriqNav: true }, "", page.url);
     }
@@ -253,28 +260,28 @@
   }
 
   function navigate(href, push) {
-    if (!confirmLeaveIfDirty()) {
-      return false;
-    }
     var seq = ++navSeq;
-    var url = new URL(href, window.location.origin);
-    var key = url.pathname + url.search;
-    var cached = takeFresh(key);
-    if (cached) {
-      applyPage(cached, push);
-      return true;
-    }
-    prefetch(url.href).then(function (page) {
-      if (seq !== navSeq) {
-        return;
+    return confirmLeaveIfDirty().then(function (allowed) {
+      if (seq !== navSeq || !allowed) {
+        return false;
       }
-      if (!page) {
-        window.location.href = url.href;
-        return;
+      var url = new URL(href, window.location.origin);
+      var key = url.pathname + url.search;
+      var cached = takeFresh(key);
+      if (cached) {
+        return applyPage(cached, push);
       }
-      applyPage(page, push);
+      return prefetch(url.href).then(function (page) {
+        if (seq !== navSeq) {
+          return false;
+        }
+        if (!page) {
+          window.location.href = url.href;
+          return false;
+        }
+        return applyPage(page, push);
+      });
     });
-    return true;
   }
 
   if (drawer) {
@@ -331,6 +338,12 @@
       window.location.href = window.location.href;
       return;
     }
-    navigate(window.location.pathname + window.location.search, false);
+    var target = window.location.pathname + window.location.search;
+    navigate(target, false).then(function (applied) {
+      // 未保存の確認でキャンセルしたときは、URL を元のページに戻す。
+      if (!applied && currentPath !== target && window.history && window.history.pushState) {
+        window.history.pushState({ moriqNav: true }, "", currentPath);
+      }
+    });
   });
 })();

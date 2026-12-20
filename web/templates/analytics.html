@@ -113,7 +113,7 @@
     <ul class="bar-list">
       {% for item in data.punishments %}
       <li>
-        <span class="bar-label">{{ item.action }}</span>
+        <span class="bar-label">{{ punishment_labels.get(item.action, detection_action_label(item.action)) }}</span>
         <span class="bar-track"><span class="bar-fill" data-bar-width="{{ (item.total / punishment_total * 100) | round(1) }}"></span></span>
         <span class="bar-value">{{ item.total }}</span>
       </li>
@@ -131,7 +131,7 @@
       {% set rule_peak = data.rules[0].total or 1 %}
       {% for item in data.rules %}
       <li>
-        <span class="bar-label">{{ item.rule }}</span>
+        <span class="bar-label">{{ detection_rule_label(item.rule) }}</span>
         <span class="bar-track"><span class="bar-fill alt" data-bar-width="{{ (item.total / rule_peak * 100) | round(1) }}"></span></span>
         <span class="bar-value">{{ item.total }}</span>
       </li>

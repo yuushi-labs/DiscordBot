@@ -7,6 +7,9 @@
     <meta name="color-scheme" content="light dark" />
     <meta name="theme-color" content="#f5f2ec" data-theme-color />
     <title>{% block title %}ダッシュボード{% endblock %} · Moriq</title>
+    <link rel="icon" href="/static/favicon.ico" sizes="any" />
+    <link rel="icon" type="image/png" href="/static/favicon.png" />
+    <link rel="apple-touch-icon" href="/static/apple-touch-icon.png" />
     <link rel="preconnect" href="https://cdn.discordapp.com" crossorigin />
     <link rel="dns-prefetch" href="https://cdn.discordapp.com" />
     <script src="/static/theme-init.js?v={{ asset_version }}"></script>
@@ -15,7 +18,7 @@
   <body>
     <a class="skip-link" href="#main-content">本文へスキップ</a>
     <header class="topbar">
-      <a class="brand" href="/"><span class="brand-mark" aria-hidden="true">🌿</span><span class="brand-text">Moriq ダッシュボード</span></a>
+      <a class="brand" href="/"><span class="brand-mark" aria-hidden="true">🌿</span><span class="brand-text">Moriq<span class="brand-suffix"> ダッシュボード</span></span></a>
       <div class="account">
         {% if not guild %}
         <label class="theme-picker">
@@ -56,7 +59,7 @@
                     {% else %}<span class="guild-icon guild-icon-fallback" aria-hidden="true">{{ guild.name[:1] }}</span>{% endif %}
                     <span class="server-current-name">{{ guild.name }}</span>
                   </span>
-                  <span class="muted small">サーバーを切り替え（{{ guilds|length }}件）</span>
+                  <span class="muted small server-switcher-hint">切替（{{ guilds|length }}件）</span>
                 </summary>
                 <div class="server-menu">
                   <input

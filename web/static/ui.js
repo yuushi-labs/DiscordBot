@@ -197,25 +197,45 @@
       return matchName && matchMode;
     }
 
+    // 未導入の一覧を自動で開いているか（利用者が自分で開いた・閉じた状態は尊重する）。
+    var autoOpen = false;
+    if (uninstalled) {
+      uninstalled.addEventListener("toggle", function () {
+        if (!uninstalled.open) {
+          autoOpen = false;
+        }
+        update();
+      });
+    }
+
     function update() {
       var needle = search ? search.value.trim().toLowerCase() : "";
       // 未導入の一覧は、すべて表示・未導入だけ・検索で該当するところが開くときだけ開く。
-      var openDetails = mode === "all" || mode === "absent";
-      if (needle && !openDetails) {
+      var wantOpen = mode === "all" || mode === "absent";
+      if (needle && !wantOpen) {
         cards.forEach(function (card) {
           if (card.getAttribute("data-present") !== "1" && matches(card, needle, true)) {
-            openDetails = true;
+            wantOpen = true;
           }
         });
       }
       if (uninstalled) {
-        uninstalled.open = openDetails;
+        if (wantOpen) {
+          uninstalled.open = true;
+          autoOpen = true;
+        } else if (autoOpen) {
+          uninstalled.open = false;
+          autoOpen = false;
+        }
       }
       var shown = 0;
       cards.forEach(function (card) {
-        var visible = matches(card, needle, !!needle);
+        // 未導入カードは折りたたみの中。モード（導入済み etc.）ではなく検索語だけで絞る
+        // （折りたたみを開いたときに中身が空にならないように）。
+        var inUninstalled = !!(uninstalled && uninstalled.contains(card));
+        var visible = matches(card, needle, inUninstalled || !!needle);
         card.hidden = !visible;
-        var inClosedDetails = !!(uninstalled && !uninstalled.open && uninstalled.contains(card));
+        var inClosedDetails = !!(uninstalled && !uninstalled.open && inUninstalled);
         if (visible && !inClosedDetails) {
           shown += 1;
         }

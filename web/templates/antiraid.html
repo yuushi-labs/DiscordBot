@@ -60,10 +60,10 @@
   </p>
   {% if allowed_bots %}
   <div class="table-wrap">
-    <table class="table table-mid">
+    <table class="table table-mid table-cards">
       <thead><tr><th>許可している Bot</th></tr></thead>
       <tbody>
-        {% for item in allowed_bots %}<tr><td>{{ item.label }}</td></tr>{% endfor %}
+        {% for item in allowed_bots %}<tr><td data-label="許可している Bot">{{ item.label }}</td></tr>{% endfor %}
       </tbody>
     </table>
   </div>
@@ -108,17 +108,17 @@
   </div>
   {% if recent %}
   <div class="table-wrap">
-    <table class="table table-wide">
+    <table class="table table-wide table-cards">
       <thead><tr><th>日時</th><th>種別</th><th>対象</th><th>チャンネル</th><th>お試し</th><th>内容</th></tr></thead>
       <tbody>
         {% for item in recent %}
         <tr>
-          <td class="nowrap">{{ format_dt(item.created_at) }}</td>
-          <td>{{ item.kind_label }}</td>
-          <td><code>{{ item.target_id }}</code></td>
-          <td>{{ item.channel_label }}</td>
-          <td>{% if item.dry_run %}<span class="badge badge-warn">お試し</span>{% else %}—{% endif %}</td>
-          <td class="muted small">{{ item.detail or '—' }}</td>
+          <td class="nowrap" data-label="日時">{{ format_dt(item.created_at) }}</td>
+          <td data-label="種別">{{ item.kind_label }}</td>
+          <td data-label="対象"><code>{{ item.target_id }}</code></td>
+          <td data-label="チャンネル">{{ item.channel_label }}</td>
+          <td data-label="お試し">{% if item.dry_run %}<span class="badge badge-warn">お試し</span>{% else %}—{% endif %}</td>
+          <td class="muted small" data-label="内容">{{ item.detail or '—' }}</td>
         </tr>
         {% endfor %}
       </tbody>
