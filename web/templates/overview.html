@@ -16,7 +16,7 @@
   </header>
   {% if card.members %}<p class="muted small">メンバー {{ card.members }} 人</p>{% endif %}
   {% if card.bot_present and card.needs_setup %}
-  <p class="alert alert-warn small" role="status">初期セットアップがまだです。<a href="/guilds/{{ card.id }}/setup">初期セットアップを始める</a></p>
+  <p class="alert alert-warn small setup-hint" role="status"><span>初期セットアップがまだです。</span><a class="button button-small button-primary" href="/guilds/{{ card.id }}/setup">🚀 初期セットアップを始める</a></p>
   {% endif %}
   <div class="stat-row">
     <a class="stat" href="/guilds/{{ card.id }}/analytics">

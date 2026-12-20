@@ -8,9 +8,17 @@ from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import HTMLResponse
 
 from services import analytics, bot_bridge, guild_settings
+from services.moderation import ACTION_LABELS as PUNISHMENT_LABELS
 from web.auth import Session
 from web.deps import WebDeps
-from web.helpers import _to_int, analytics_period, build_invite_url, guild_icon_url
+from web.helpers import (
+    _to_int,
+    analytics_period,
+    build_invite_url,
+    detection_action_label,
+    detection_rule_label,
+    guild_icon_url,
+)
 from web.log import logger
 
 
@@ -111,6 +119,9 @@ def create_router(deps: WebDeps) -> APIRouter:
             days=period,
             peak=peak,
             punishment_total=punishment_total,
+            detection_rule_label=detection_rule_label,
+            detection_action_label=detection_action_label,
+            punishment_labels=PUNISHMENT_LABELS,
         )
 
     @router.get("/api/me")

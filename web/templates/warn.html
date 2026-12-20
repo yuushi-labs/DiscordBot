@@ -50,16 +50,12 @@
 {% set current_action = v.action or rule.action %}
 <details class="card rule-card" {% if not rule.allowed or edit_rule_id == rule.id %}open{% endif %}>
   <summary class="rule-summary">
-    <span><strong>#{{ rule.id }}</strong> {{ '🟢 ON' if rule.enabled else '⚪ OFF' }} — {{ rule.label }}</span>
+    <span class="rule-summary-title"><strong>#{{ rule.id }}</strong> {{ '🟢 ON' if rule.enabled else '⚪ OFF' }} — {{ rule.label }}</span>
     <span class="badge">{{ rule.action_label }}</span>
   </summary>
-  <div class="card-head">
-    <h2>#{{ rule.id }} {{ '🟢 ON' if rule.enabled else '⚪ OFF' }} — {{ rule.label }}</h2>
-    <span class="badge">{{ rule.action_label }}</span>
-  </div>
   <p class="muted">発動 {{ rule.fire_count }} 回{% if rule.last_fired_at %} / 最終 {{ format_dt(rule.last_fired_at) }}{% endif %}</p>
   {% if not rule.allowed %}<p class="alert alert-warn" role="status">このルールの現在の処置（{{ rule.action_label }}）を実行するには <b>「{{ rule.permission_label }}」</b>権限が必要です。権限のある処置に変更して保存すれば、そのあと ON/OFF・削除もできます（このままでは保存・ON/OFF・削除はできません。自動処置は Bot の権限で実行されます）。</p>{% endif %}
-  <form method="post" action="/guilds/{{ guild.id }}/warn/{{ rule.id }}" class="stack" data-confirm="警告ルールのしきい値・処置を変更します。この内容で保存しますか？" data-confirm-sensitive='[name=threshold], [name=window_days], [name=action], [name=duration_value], [name=duration_unit]' data-dirty-form data-warn-action-form data-warn-verb="保存">
+  <form method="post" action="/guilds/{{ guild.id }}/warn/{{ rule.id }}" class="stack" data-confirm="警告ルールのしきい値・処置を変更します。この内容で保存しますか？" data-confirm-target="#{{ rule.id }} {{ rule.label }}（{{ rule.action_label }}）" data-confirm-sensitive='[name=threshold], [name=window_days], [name=action], [name=duration_value], [name=duration_unit]' data-dirty-form data-warn-action-form data-warn-verb="保存">
     <input type="hidden" name="csrf" value="{{ csrf }}" />
     <input type="hidden" name="revision" value="{{ rule.revision }}" />
     <div class="form-grid">
@@ -177,19 +173,19 @@
   <div class="card-head"><h2>最近の発動（新しい順）</h2></div>
   {% if firings %}
   <div class="table-wrap">
-    <table class="table table-wide">
+    <table class="table table-wide table-cards">
       <thead>
         <tr><th>日時</th><th>対象</th><th>しきい値</th><th>処置</th><th>結果</th><th>理由</th></tr>
       </thead>
       <tbody>
         {% for firing in firings %}
         <tr>
-          <td>{{ format_dt(firing.created_at) }}</td>
-          <td><code>{{ firing.user_id }}</code></td>
-          <td>{{ firing.warn_count }} 回（ルール #{{ firing.rule_id }}: {{ firing.threshold }} 回）</td>
-          <td>{{ firing.action_text }}</td>
-          <td>{{ firing.status_label }}</td>
-          <td>{{ firing.reason or '—' }}</td>
+          <td data-label="日時">{{ format_dt(firing.created_at) }}</td>
+          <td data-label="対象"><code>{{ firing.user_id }}</code></td>
+          <td data-label="しきい値">{{ firing.warn_count }} 回（ルール #{{ firing.rule_id }}: {{ firing.threshold }} 回）</td>
+          <td data-label="処置">{{ firing.action_text }}</td>
+          <td data-label="結果">{{ firing.status_label }}</td>
+          <td data-label="理由">{{ firing.reason or '—' }}</td>
         </tr>
         {% endfor %}
       </tbody>

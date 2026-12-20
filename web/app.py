@@ -21,7 +21,7 @@ from typing import Any
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.encoders import jsonable_encoder
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import HTMLResponse, JSONResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 from starlette.exceptions import HTTPException as StarletteHTTPException
@@ -257,6 +257,19 @@ def create_app(
     app.state.asset_version = version
     if static_dir.exists():
         app.mount("/static", StaticFiles(directory=str(static_dir)), name="static")
+
+    @app.get("/favicon.ico", include_in_schema=False)
+    async def favicon() -> FileResponse:
+        """ブラウザが既定で要求する `/favicon.ico` を、静的ディレクトリのアイコンで返す。"""
+        icon_path = static_dir / "favicon.ico"
+        if not icon_path.is_file():
+            raise HTTPException(status_code=404, detail="Not Found")
+        return FileResponse(
+            icon_path,
+            media_type="image/x-icon",
+            headers={"Cache-Control": "public, max-age=86400"},
+        )
+
     templates = Jinja2Templates(directory=str(BASE_DIR / "templates"))
 
     deps = WebDeps(app=app, web_settings=web_settings, oauth=oauth, templates=templates, version=version)

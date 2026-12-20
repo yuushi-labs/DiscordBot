@@ -16,7 +16,19 @@ from services.database import Database
 from services.settings_validation import require_id_list as _require_int_list
 from web.auth import Session
 from web.deps import WebDeps
-from web.helpers import _extra_role_options, _form_id_list, _int_id, _json_body, _to_int, text_channels
+from web.helpers import (
+    NETWORK_APPEAL_STATUS_LABELS,
+    NETWORK_AUDIT_ACTION_LABELS,
+    NETWORK_CATEGORY_LABELS,
+    NETWORK_SEVERITY_LABELS,
+    NETWORK_SIGNAL_STATUS_LABELS,
+    _extra_role_options,
+    _form_id_list,
+    _int_id,
+    _json_body,
+    _to_int,
+    text_channels,
+)
 from web.redirects import _redirect
 from web.route_helpers import ADMIN_ONLY_ERROR, can_manage_server, record_module_change
 
@@ -84,6 +96,11 @@ def create_router(deps: WebDeps) -> APIRouter:
             "network_trial": await radar_network.trial_summary(database, guild_id, days=14),
             "network_max_allowed": radar_network.MAX_ALLOWED_EXTERNAL_POINTS,
             "network_source_hash": radar_network.hash_source_guild(guild_id),
+            "network_category_labels": NETWORK_CATEGORY_LABELS,
+            "network_signal_status_labels": NETWORK_SIGNAL_STATUS_LABELS,
+            "network_appeal_status_labels": NETWORK_APPEAL_STATUS_LABELS,
+            "network_severity_labels": NETWORK_SEVERITY_LABELS,
+            "network_audit_action_labels": NETWORK_AUDIT_ACTION_LABELS,
         }
 
     def radar_band_payload(form: Any) -> dict[str, dict[str, Any]]:
@@ -126,6 +143,7 @@ def create_router(deps: WebDeps) -> APIRouter:
             saved=request.query_params.get("saved"),
             simulated=request.query_params.get("simulated"),
             error=request.query_params.get("error"),
+            open_section=request.query_params.get("open", ""),
         )
 
     @router.post("/guilds/{guild_id}/radar")
@@ -203,7 +221,7 @@ def create_router(deps: WebDeps) -> APIRouter:
                 }
             saved, changes = await radar_service.update_settings(database, guild_id, **fields)
         except (ValueError, TypeError) as error:
-            return _redirect(f"{back}?error={quote(str(error))}")
+            return _redirect(f"{back}?open=advanced&error={quote(str(error))}")
         if changes:
             await radar_service.record_audit(
                 database,
@@ -400,15 +418,15 @@ def create_router(deps: WebDeps) -> APIRouter:
             )
         except (TypeError, ValueError):
             return _redirect(
-                f"/guilds/{guild_id}/radar?error={quote('入力値が正しくありません（フラグ・整数を確認してください）。')}"
+                f"/guilds/{guild_id}/radar?open=network&error={quote('入力値が正しくありません（フラグ・整数を確認してください）。')}"
             )
         if not (0 <= max_points <= radar_network.MAX_ALLOWED_EXTERNAL_POINTS):
             return _redirect(
-                f"/guilds/{guild_id}/radar?error={quote(f'外部スコア上限は 0〜{radar_network.MAX_ALLOWED_EXTERNAL_POINTS} で入力してください。')}"
+                f"/guilds/{guild_id}/radar?open=network&error={quote(f'外部スコア上限は 0〜{radar_network.MAX_ALLOWED_EXTERNAL_POINTS} で入力してください。')}"
             )
         if not (1 <= min_guilds <= 10):
             return _redirect(
-                f"/guilds/{guild_id}/radar?error={quote('最小確認サーバー数は 1〜10 で入力してください。')}"
+                f"/guilds/{guild_id}/radar?open=network&error={quote('最小確認サーバー数は 1〜10 で入力してください。')}"
             )
         database = db(request)
         try:

@@ -5,6 +5,7 @@
   // 破壊的操作の確認は共通の <dialog> で行う（<dialog> が使えない環境だけ window.confirm に落とす）。
   (function () {
     var dialog = document.querySelector("[data-confirm-dialog]");
+    var titleNode = dialog ? dialog.querySelector("#confirm-title") : null;
     var messageNode = dialog ? dialog.querySelector("[data-confirm-message]") : null;
     var targetNode = dialog ? dialog.querySelector("[data-confirm-target]") : null;
     var okButton = dialog ? dialog.querySelector("[data-confirm-ok]") : null;
@@ -14,6 +15,13 @@
     var state = dialog
       ? dialog.confirmState || (dialog.confirmState = { pending: null, opener: null, bound: false })
       : { pending: null, opener: null, bound: false };
+
+    function legacyConfirm(fallback) {
+      if (typeof window.confirm !== "function") {
+        return false;
+      }
+      return window.confirm(fallback);
+    }
 
     function close() {
       if (dialog && dialog.open) {
@@ -65,11 +73,12 @@
       }
       if (!dialog || typeof dialog.showModal !== "function") {
         // <dialog> が使えない環境でも、破壊的操作は必ず確認する。
-        if (typeof window.confirm !== "function") {
-          return false;
-        }
         var fallback = (form.getAttribute("data-confirm") || "この内容で実行しますか？") + "\n" + targetSummary(form);
-        return window.confirm(fallback);
+        return legacyConfirm(fallback);
+      }
+      state.prompt = null;
+      if (titleNode) {
+        titleNode.textContent = "実行しますか？";
       }
       state.pending = { form: form, submitter: submitter };
       state.opener = submitter || form.querySelector('button[type="submit"]');
@@ -77,7 +86,9 @@
         messageNode.textContent = form.getAttribute("data-confirm") || "この内容で実行しますか？";
       }
       if (targetNode) {
-        targetNode.textContent = targetSummary(form);
+        var targetText = targetSummary(form);
+        targetNode.textContent = targetText;
+        targetNode.hidden = !targetText;
       }
       var danger = form.hasAttribute("data-confirm-danger") || /delete/.test(form.getAttribute("action") || "");
       if (okButton) {
@@ -105,12 +116,61 @@
       });
     });
 
+    // ページ移動（未保存の変更があるときの確認）など、フォーム送信以外からも同じダイアログを使う。
+    // OK で true、キャンセル / Esc で false を返す Promise。
+    window.__moriqConfirm = function (message, options) {
+      options = options || {};
+      if (!dialog || typeof dialog.showModal !== "function") {
+        return Promise.resolve(legacyConfirm(message || "実行しますか？"));
+      }
+      if (state.prompt) {
+        var previous = state.prompt;
+        state.prompt = null;
+        previous(false);
+      }
+      state.pending = null;
+      if (titleNode) {
+        titleNode.textContent = options.title || "実行しますか？";
+      }
+      if (messageNode) {
+        messageNode.textContent = message || "実行しますか？";
+      }
+      if (targetNode) {
+        targetNode.textContent = options.target || "";
+        targetNode.hidden = !options.target;
+      }
+      if (okButton) {
+        okButton.textContent = options.okLabel || "続ける";
+        okButton.className = "button button-primary";
+      }
+      if (cancelButton) {
+        cancelButton.textContent = options.cancelLabel || "キャンセル";
+      }
+      if (dialog.open) {
+        dialog.close();
+      }
+      return new Promise(function (resolve) {
+        state.prompt = resolve;
+        dialog.showModal();
+        if (cancelButton) {
+          cancelButton.focus();
+        }
+      });
+    };
+
     if (state.bound) {
       return;
     }
     state.bound = true;
     if (okButton) {
       okButton.addEventListener("click", function () {
+        if (state.prompt) {
+          var resolve = state.prompt;
+          state.prompt = null;
+          dialog.close();
+          resolve(true);
+          return;
+        }
         if (!state.pending) {
           close();
           return;
@@ -128,6 +188,13 @@
     }
     if (cancelButton) {
       cancelButton.addEventListener("click", function () {
+        if (state.prompt) {
+          var resolve = state.prompt;
+          state.prompt = null;
+          dialog.close();
+          resolve(false);
+          return;
+        }
         close();
         if (state.opener) {
           state.opener.focus();
@@ -136,6 +203,11 @@
     }
     if (dialog) {
       dialog.addEventListener("cancel", function () {
+        if (state.prompt) {
+          var resolve = state.prompt;
+          state.prompt = null;
+          resolve(false);
+        }
         state.pending = null;
       });
     }
