@@ -11,6 +11,16 @@
   var inflight = new Map();
   var navSeq = 0;
   var currentPath = window.location.pathname + window.location.search;
+  var ignoreNextPopstate = false;
+  var historyIdx = 0;
+  if (window.history && window.history.replaceState) {
+    var initState = window.history.state;
+    if (initState && typeof initState.moriqIdx === "number") {
+      historyIdx = initState.moriqIdx;
+    } else {
+      window.history.replaceState(Object.assign({}, initState, { moriqNav: true, moriqIdx: 0 }), "", currentPath);
+    }
+  }
   var drawer = document.querySelector(".nav-drawer");
   // 差し替え後に再実行する共通スクリプト（ページ固有スクリプトは取得した HTML から拾う）。
   var CORE_PATHS = ["/static/theme-init.js", "/static/ui.js", "/static/forms.js", "/static/nav.js"];
@@ -248,7 +258,8 @@
     updateActiveLinks(pathname);
     currentPath = page.url;
     if (push) {
-      window.history.pushState({ moriqNav: true }, "", page.url);
+      historyIdx += 1;
+      window.history.pushState({ moriqNav: true, moriqIdx: historyIdx }, "", page.url);
     }
     if (drawer) {
       drawer.open = false;
@@ -262,24 +273,27 @@
   function navigate(href, push) {
     var seq = ++navSeq;
     return confirmLeaveIfDirty().then(function (allowed) {
-      if (seq !== navSeq || !allowed) {
-        return false;
+      if (seq !== navSeq) {
+        return "stale";
+      }
+      if (!allowed) {
+        return "cancelled";
       }
       var url = new URL(href, window.location.origin);
       var key = url.pathname + url.search;
       var cached = takeFresh(key);
       if (cached) {
-        return applyPage(cached, push);
+        return applyPage(cached, push) ? "ok" : "full";
       }
       return prefetch(url.href).then(function (page) {
         if (seq !== navSeq) {
-          return false;
+          return "stale";
         }
         if (!page) {
           window.location.href = url.href;
-          return false;
+          return "full";
         }
-        return applyPage(page, push);
+        return applyPage(page, push) ? "ok" : "full";
       });
     });
   }
@@ -333,16 +347,33 @@
     cache.clear();
   });
 
-  window.addEventListener("popstate", function () {
+  window.addEventListener("popstate", function (event) {
+    if (ignoreNextPopstate) {
+      ignoreNextPopstate = false;
+      return;
+    }
     if (!canHandle(window.location.pathname)) {
       window.location.href = window.location.href;
       return;
     }
+    var prevIdx = historyIdx;
+    var nextIdx = event && event.state && typeof event.state.moriqIdx === "number" ? event.state.moriqIdx : null;
     var target = window.location.pathname + window.location.search;
-    navigate(target, false).then(function (applied) {
-      // 未保存の確認でキャンセルしたときは、URL を元のページに戻す。
-      if (!applied && currentPath !== target && window.history && window.history.pushState) {
-        window.history.pushState({ moriqNav: true }, "", currentPath);
+    navigate(target, false).then(function (result) {
+      if (result === "ok") {
+        if (nextIdx !== null) {
+          historyIdx = nextIdx;
+        }
+        return;
+      }
+      // 未保存の確認をキャンセルしたときだけ履歴を元へ戻す（進み履歴を壊さない）。
+      if (result === "cancelled" && currentPath !== target && window.history) {
+        if (nextIdx !== null && nextIdx !== prevIdx && window.history.go) {
+          ignoreNextPopstate = true;
+          window.history.go(prevIdx - nextIdx);
+        } else if (window.history.replaceState) {
+          window.history.replaceState({ moriqNav: true, moriqIdx: prevIdx }, "", currentPath);
+        }
       }
     });
   });

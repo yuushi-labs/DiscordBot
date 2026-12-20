@@ -143,6 +143,7 @@ def create_router(deps: WebDeps) -> APIRouter:
             saved=request.query_params.get("saved"),
             simulated=request.query_params.get("simulated"),
             error=request.query_params.get("error"),
+            open_section=request.query_params.get("open", ""),
         )
 
     @router.post("/guilds/{guild_id}/radar")
@@ -220,7 +221,7 @@ def create_router(deps: WebDeps) -> APIRouter:
                 }
             saved, changes = await radar_service.update_settings(database, guild_id, **fields)
         except (ValueError, TypeError) as error:
-            return _redirect(f"{back}?error={quote(str(error))}")
+            return _redirect(f"{back}?open=advanced&error={quote(str(error))}")
         if changes:
             await radar_service.record_audit(
                 database,
@@ -417,15 +418,15 @@ def create_router(deps: WebDeps) -> APIRouter:
             )
         except (TypeError, ValueError):
             return _redirect(
-                f"/guilds/{guild_id}/radar?error={quote('入力値が正しくありません（フラグ・整数を確認してください）。')}"
+                f"/guilds/{guild_id}/radar?open=network&error={quote('入力値が正しくありません（フラグ・整数を確認してください）。')}"
             )
         if not (0 <= max_points <= radar_network.MAX_ALLOWED_EXTERNAL_POINTS):
             return _redirect(
-                f"/guilds/{guild_id}/radar?error={quote(f'外部スコア上限は 0〜{radar_network.MAX_ALLOWED_EXTERNAL_POINTS} で入力してください。')}"
+                f"/guilds/{guild_id}/radar?open=network&error={quote(f'外部スコア上限は 0〜{radar_network.MAX_ALLOWED_EXTERNAL_POINTS} で入力してください。')}"
             )
         if not (1 <= min_guilds <= 10):
             return _redirect(
-                f"/guilds/{guild_id}/radar?error={quote('最小確認サーバー数は 1〜10 で入力してください。')}"
+                f"/guilds/{guild_id}/radar?open=network&error={quote('最小確認サーバー数は 1〜10 で入力してください。')}"
             )
         database = db(request)
         try:

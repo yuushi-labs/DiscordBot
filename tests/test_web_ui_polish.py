@@ -190,7 +190,9 @@ def test_warn_rule_summary_has_single_title_and_radar_uses_details() -> None:
     assert "<summary>上級設定：シグナル別の重み・カテゴリ上限</summary>" in radar
     assert "<summary>確信度バンド（低 / 中 / 高）のしきい値と動作</summary>" in radar
     assert '<summary class="card-summary">監査ログ（設定変更・キューの判断）</summary>' in radar
-    assert '<details class="card" id="radar-network">' in radar
+    assert '<details class="card" id="radar-network"' in radar
+    assert "open_section == 'advanced'" in radar
+    assert "open_section == 'network'" in radar
     assert 'id="radar-form"' in radar
     assert 'name="signal_{{ signal.key }}_weight"' in radar
     assert 'name="band_{{ band.band }}_threshold"' in radar

@@ -243,8 +243,8 @@ h3 { font-size: 0.98rem; }
   }
   .theme-picker { flex: 0 0 auto; }
   .theme-picker select {
-    max-width: 8.5rem;
-    padding: 0.25rem 1.35rem 0.25rem 0.55rem;
+    max-width: 9.75rem;
+    padding: 0.25rem 1.2rem 0.25rem 0.5rem;
     font-size: 0.78rem;
   }
 }

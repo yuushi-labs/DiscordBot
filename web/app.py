@@ -261,7 +261,14 @@ def create_app(
     @app.get("/favicon.ico", include_in_schema=False)
     async def favicon() -> FileResponse:
         """ブラウザが既定で要求する `/favicon.ico` を、静的ディレクトリのアイコンで返す。"""
-        return FileResponse(static_dir / "favicon.ico", media_type="image/x-icon")
+        icon_path = static_dir / "favicon.ico"
+        if not icon_path.is_file():
+            raise HTTPException(status_code=404, detail="Not Found")
+        return FileResponse(
+            icon_path,
+            media_type="image/x-icon",
+            headers={"Cache-Control": "public, max-age=86400"},
+        )
 
     templates = Jinja2Templates(directory=str(BASE_DIR / "templates"))
 

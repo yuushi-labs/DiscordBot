@@ -204,28 +204,32 @@
         if (!uninstalled.open) {
           autoOpen = false;
         }
-        update();
+        update({ skipAutoOpen: true });
       });
     }
 
-    function update() {
+    function update(options) {
+      var skipAutoOpen = !!(options && options.skipAutoOpen);
       var needle = search ? search.value.trim().toLowerCase() : "";
       // 未導入の一覧は、すべて表示・未導入だけ・検索で該当するところが開くときだけ開く。
-      var wantOpen = mode === "all" || mode === "absent";
-      if (needle && !wantOpen) {
-        cards.forEach(function (card) {
-          if (card.getAttribute("data-present") !== "1" && matches(card, needle, true)) {
-            wantOpen = true;
+      // ただし利用者が自分で開閉（toggle）したときは強制で開き直さない。
+      if (!skipAutoOpen) {
+        var wantOpen = mode === "all" || mode === "absent";
+        if (needle && !wantOpen) {
+          cards.forEach(function (card) {
+            if (card.getAttribute("data-present") !== "1" && matches(card, needle, true)) {
+              wantOpen = true;
+            }
+          });
+        }
+        if (uninstalled) {
+          if (wantOpen) {
+            uninstalled.open = true;
+            autoOpen = true;
+          } else if (autoOpen) {
+            uninstalled.open = false;
+            autoOpen = false;
           }
-        });
-      }
-      if (uninstalled) {
-        if (wantOpen) {
-          uninstalled.open = true;
-          autoOpen = true;
-        } else if (autoOpen) {
-          uninstalled.open = false;
-          autoOpen = false;
         }
       }
       var shown = 0;

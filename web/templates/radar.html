@@ -83,7 +83,7 @@
     {% include "_role_multiselect.html" %}
     {% endwith %}
 
-    <details class="details-inset">
+    <details class="details-inset" {{ 'open' if open_section == 'advanced' }}>
       <summary>上級設定：シグナル別の重み・カテゴリ上限</summary>
       <h3>シグナル別の重み・ON/OFF</h3>
       <div class="table-wrap">
@@ -286,7 +286,7 @@
   {% endif %}
 </details>
 
-<details class="card" id="radar-network">
+<details class="card" id="radar-network" {{ 'open' if open_section == 'network' }}>
   <summary class="card-summary">
     <span>共有ネットワーク（第 2 弾 opt-in）</span>
     <span class="badge {{ 'badge-ok' if network_settings.subscribe_enabled or network_settings.publish_enabled else 'badge-muted' }}">
