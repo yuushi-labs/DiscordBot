@@ -54,10 +54,12 @@ __all__ = [
     "DiscordOAuthClient",
     "OAuthClient",
     "Session",
+    "load_next_path",
     "load_session_id",
     "manageable_guilds",
     "new_session_id",
     "new_state",
+    "sign_next_path",
     "sign_session_id",
     "state_is_valid",
     "trimmed_guilds",
@@ -141,6 +143,26 @@ def safe_next(value: str | None) -> str:
     # ここでデコードした値を返すと、Cookie・login の next・callback で二重デコードされ、
     # クエリの `%26` が `&` になって壊れる。
     return text
+
+
+def sign_next_path(path: str, secret: str) -> str:
+    """ログイン後の戻り先を署名し、Cookie の改ざんを検知できる値にする。"""
+    target = safe_next(path)
+    signature = hmac.new(secret.encode("utf-8"), target.encode("utf-8"), hashlib.sha256).digest()
+    return f"{target}.{_b64encode(signature)}"
+
+
+def load_next_path(value: str | None, secret: str) -> str | None:
+    """署名を検証したログイン後の戻り先を返す。未署名・不正な値は拒否する。"""
+    if not value or not secret:
+        return None
+    target, separator, signature = value.rpartition(".")
+    if not separator or not target or not signature:
+        return None
+    expected = _b64encode(hmac.new(secret.encode("utf-8"), target.encode("utf-8"), hashlib.sha256).digest())
+    if not hmac.compare_digest(expected.encode("utf-8"), signature.encode("utf-8")):
+        return None
+    return safe_next(target)
 
 
 def manageable_guilds(guilds: list[dict[str, Any]]) -> list[dict[str, Any]]:

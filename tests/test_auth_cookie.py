@@ -2,7 +2,17 @@
 
 from __future__ import annotations
 
-from web.auth import load_session_id, sign_session_id
+from web.auth import load_next_path, load_session_id, sign_next_path, sign_session_id
+
+
+def test_next_path_signature_roundtrip_and_rejects_tampering():
+    target = "/guilds/123/settings?q=a%26b"
+    signed = sign_next_path(target, "secret")
+
+    assert load_next_path(signed, "secret") == target
+    assert load_next_path(signed, "other-secret") is None
+    assert load_next_path(target, "secret") is None
+    assert load_next_path(f"/guilds/999/settings.{signed.rpartition('.')[2]}", "secret") is None
 
 
 def test_load_session_id_roundtrip():

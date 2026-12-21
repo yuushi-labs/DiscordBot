@@ -2229,6 +2229,8 @@ def test_page_error_redirects_to_login_without_session(seeded):
 
 def test_login_redirect_keeps_next_page_in_cookie(seeded):
     """ログイン後に元のページへ戻れるよう、戻り先は URL ではなく Cookie に預ける。"""
+    from web.auth import load_next_path
+
     app = create_app(settings=web_settings(seeded.parent), oauth_client=FakeOAuth())
     with TestClient(app) as client:
         response = client.get(f"/guilds/{GOOD_GUILD}/settings", follow_redirects=False)
@@ -2237,10 +2239,29 @@ def test_login_redirect_keeps_next_page_in_cookie(seeded):
         assert safe_next(client.cookies.get("moriq_login_next")) == f"/guilds/{GOOD_GUILD}/settings"
 
         login_page = client.get(f"/auth/login?next=/guilds/{GOOD_GUILD}/settings", follow_redirects=False)
+        assert load_next_path(client.cookies.get("moriq_login_next"), app.state.session_secret) == (
+            f"/guilds/{GOOD_GUILD}/settings"
+        )
         state = parse_qs(urlparse(login_page.headers["location"]).query)["state"][0]
         callback = client.get(f"/auth/callback?code=abc&state={state}", follow_redirects=False)
         assert callback.status_code == 302
         assert callback.headers["location"] == f"/guilds/{GOOD_GUILD}/settings"
+
+
+def test_oauth_callback_ignores_unsigned_next_cookie(seeded):
+    app = create_app(settings=web_settings(seeded.parent), oauth_client=FakeOAuth())
+    with TestClient(app) as client:
+        login_page = client.get(
+            f"/auth/login?next=/guilds/{GOOD_GUILD}/settings",
+            follow_redirects=False,
+        )
+        state = parse_qs(urlparse(login_page.headers["location"]).query)["state"][0]
+        client.cookies.set("moriq_login_next", f"/guilds/{NO_PERMISSION_GUILD}/settings", path="/")
+
+        callback = client.get(f"/auth/callback?code=abc&state={state}", follow_redirects=False)
+
+        assert callback.status_code == 302
+        assert callback.headers["location"] == "/"
 
 
 def test_non_decimal_digits_in_id_fields_show_friendly_message(seeded):
