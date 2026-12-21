@@ -34,7 +34,8 @@ STATE_TTL_SECONDS = 60 * 10
 COOKIE_NAME = "moriq_dashboard"
 STATE_COOKIE_NAME = "moriq_oauth_state"
 # ログイン後に戻るページ（`next`）。外部サイトへのオープンリダイレクトを防ぐため相対パスだけを受け付ける。
-NEXT_COOKIE_NAME = "moriq_login_next"
+NEXT_COOKIE_NAME = "moriq_login_next_v2"
+LEGACY_NEXT_COOKIE_NAME = "moriq_login_next"
 NEXT_TTL_SECONDS = 60 * 10
 # 旧ブランド名の Cookie。読み取りだけ受け付け、次のログインで新しい名前に移行する。
 LEGACY_COOKIE_NAME = "pickle_dashboard"
@@ -45,6 +46,7 @@ SESSION_COOKIE_PREFIX = "s2"
 __all__ = [
     "COOKIE_NAME",
     "LEGACY_COOKIE_NAME",
+    "LEGACY_NEXT_COOKIE_NAME",
     "LEGACY_STATE_COOKIE_NAME",
     "NEXT_COOKIE_NAME",
     "NEXT_TTL_SECONDS",

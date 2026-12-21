@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import re
+from http.cookies import SimpleCookie
 from pathlib import Path
 from urllib.parse import parse_qs, unquote, urlparse
 
@@ -14,12 +15,31 @@ from services import bot_bridge, command_stats, guild_settings, moderation
 from services import detections as detection_service
 from services.database import Database
 from web.app import create_app
-from web.auth import load_next_path, load_session_id, manageable_guilds, new_session_id, safe_next, sign_session_id
+from web.auth import (
+    LEGACY_NEXT_COOKIE_NAME,
+    NEXT_COOKIE_NAME,
+    load_next_path,
+    load_session_id,
+    manageable_guilds,
+    new_session_id,
+    safe_next,
+    sign_next_path,
+    sign_session_id,
+)
 from web.config import WebSettings
 
 GOOD_GUILD = 100
 NO_PERMISSION_GUILD = 200
 MANAGE_GUILD_ONLY = 300
+
+
+def _decoded_client_cookie(client: TestClient, name: str) -> str | None:
+    value = client.cookies.get(name)
+    if value is None:
+        return None
+    cookie = SimpleCookie()
+    cookie.load(f"{name}={value}")
+    return cookie[name].value if name in cookie else value.strip('"')
 
 
 class FakeOAuth:
@@ -2224,7 +2244,25 @@ def test_page_error_redirects_to_login_without_session(seeded):
     with TestClient(app) as client:
         response = client.get(f"/guilds/{GOOD_GUILD}/logs", follow_redirects=False)
         assert response.status_code == 302
-        assert response.headers["location"] == "/login"
+        assert response.headers["location"] == "/login?resume=1"
+
+
+def test_root_login_ignores_and_clears_stale_return_cookie(seeded):
+    app = create_app(settings=web_settings(seeded.parent), oauth_client=FakeOAuth())
+    with TestClient(app) as client:
+        stale_path = f"/guilds/{GOOD_GUILD}/settings"
+        client.cookies.set(NEXT_COOKIE_NAME, sign_next_path(stale_path, app.state.session_secret), path="/")
+        client.cookies.set(LEGACY_NEXT_COOKIE_NAME, stale_path, path="/")
+
+        response = client.get("/login", follow_redirects=False)
+
+        assert response.status_code == 200
+        assert 'href="/auth/login">' in response.text
+        assert 'href="/auth/login?next=' not in response.text
+        set_cookies = "\n".join(response.headers.get_list("set-cookie"))
+        assert f"{NEXT_COOKIE_NAME}=" in set_cookies
+        assert f"{LEGACY_NEXT_COOKIE_NAME}=" in set_cookies
+        assert "Max-Age=0" in set_cookies
 
 
 def test_login_redirect_keeps_next_page_in_cookie(seeded):
@@ -2233,9 +2271,9 @@ def test_login_redirect_keeps_next_page_in_cookie(seeded):
     with TestClient(app) as client:
         response = client.get(f"/guilds/{GOOD_GUILD}/settings", follow_redirects=False)
         assert response.status_code == 302
-        assert response.headers["location"] == "/login"
+        assert response.headers["location"] == "/login?resume=1"
         target = f"/guilds/{GOOD_GUILD}/settings"
-        assert load_next_path(client.cookies.get("moriq_login_next"), app.state.session_secret) == target
+        assert load_next_path(_decoded_client_cookie(client, NEXT_COOKIE_NAME), app.state.session_secret) == target
 
         login_page = client.get(response.headers["location"], follow_redirects=False)
         login_link = re.search(r'href="([^"]*/auth/login[^"]*)"', login_page.text)
@@ -2243,7 +2281,7 @@ def test_login_redirect_keeps_next_page_in_cookie(seeded):
         login_url = login_link.group(1).replace("&amp;", "&")
         assert parse_qs(urlparse(login_url).query)["next"] == [target]
         oauth_start = client.get(login_url, follow_redirects=False)
-        assert load_next_path(client.cookies.get("moriq_login_next"), app.state.session_secret) == target
+        assert load_next_path(_decoded_client_cookie(client, NEXT_COOKIE_NAME), app.state.session_secret) == target
         state = parse_qs(urlparse(oauth_start.headers["location"]).query)["state"][0]
         callback = client.get(f"/auth/callback?code=abc&state={state}", follow_redirects=False)
         assert callback.status_code == 302
@@ -2258,7 +2296,7 @@ def test_oauth_callback_ignores_unsigned_next_cookie(seeded):
             follow_redirects=False,
         )
         state = parse_qs(urlparse(login_page.headers["location"]).query)["state"][0]
-        client.cookies.set("moriq_login_next", f"/guilds/{NO_PERMISSION_GUILD}/settings", path="/")
+        client.cookies.set(NEXT_COOKIE_NAME, f"/guilds/{NO_PERMISSION_GUILD}/settings", path="/")
 
         callback = client.get(f"/auth/callback?code=abc&state={state}", follow_redirects=False)
 

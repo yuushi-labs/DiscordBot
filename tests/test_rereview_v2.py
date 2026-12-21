@@ -677,7 +677,7 @@ def test_session_without_access_token_is_rejected(tmp_path):
             data={"csrf": "csrf-token", "preset": "strict"},
             follow_redirects=False,
         )
-        assert blocked.status_code == 302 and blocked.headers["location"] == "/login"
+        assert blocked.status_code == 302 and blocked.headers["location"] == "/login?resume=1"
 
 
 def _store_legacy_v1_session(path: Path, *, dev: bool) -> str:

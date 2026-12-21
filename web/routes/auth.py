@@ -12,6 +12,7 @@ from services import bot_bridge, dashboard, sessions
 from web.auth import (
     COOKIE_NAME,
     LEGACY_COOKIE_NAME,
+    LEGACY_NEXT_COOKIE_NAME,
     LEGACY_STATE_COOKIE_NAME,
     NEXT_COOKIE_NAME,
     NEXT_TTL_SECONDS,
@@ -53,26 +54,37 @@ def create_router(deps: WebDeps) -> APIRouter:
     redirect_login_error = deps.redirect_login_error
 
     @router.get("/login", response_class=HTMLResponse)
-    async def login_page(request: Request, error: str | None = None, next: str | None = None) -> Response:
+    async def login_page(
+        request: Request,
+        error: str | None = None,
+        next: str | None = None,
+        resume: bool = False,
+    ) -> Response:
         session = await current_session(request)
         if session is not None:
             return _redirect(safe_next(next))
-        return templates.TemplateResponse(
+        if next is not None:
+            next_path = safe_next(next)
+        elif resume:
+            next_path = load_next_path(request.cookies.get(NEXT_COOKIE_NAME), app.state.session_secret) or "/"
+        else:
+            next_path = "/"
+        response = templates.TemplateResponse(
             request=request,
             name="login.html",
             context={
                 "oauth_configured": web_settings.oauth_configured,
                 "dev_enabled": web_settings.dev_enabled,
                 "error": error,
-                "next_path": (
-                    safe_next(next)
-                    if next is not None
-                    else load_next_path(request.cookies.get(NEXT_COOKIE_NAME), app.state.session_secret) or "/"
-                ),
+                "next_path": next_path,
                 "asset_version": version,
                 "guild_icon_url": guild_icon_url,
             },
         )
+        response.delete_cookie(LEGACY_NEXT_COOKIE_NAME, path="/", secure=cookie_secure(request))
+        if next_path == "/":
+            response.delete_cookie(NEXT_COOKIE_NAME, path="/", secure=cookie_secure(request))
+        return response
 
     @router.get("/auth/login")
     async def auth_login(request: Request, next: str | None = None) -> RedirectResponse:
@@ -96,6 +108,7 @@ def create_router(deps: WebDeps) -> APIRouter:
             # 戻り先がルート、または署名鍵が未解決なら、前回の戻り先を残さない。
             # 未ログイン時の戻り先は、ログイン画面のリンクが `?next=` で明示的に引き継ぐ。
             response.delete_cookie(NEXT_COOKIE_NAME, path="/", secure=cookie_secure(request))
+        response.delete_cookie(LEGACY_NEXT_COOKIE_NAME, path="/", secure=cookie_secure(request))
         logger.info("Discord の認可画面へリダイレクトします（%s）", auth_log_context(request))
         return response
 
@@ -158,6 +171,7 @@ def create_router(deps: WebDeps) -> APIRouter:
         response.delete_cookie(STATE_COOKIE_NAME, path="/", secure=cookie_secure(request))
         response.delete_cookie(LEGACY_STATE_COOKIE_NAME, path="/", secure=cookie_secure(request))
         response.delete_cookie(NEXT_COOKIE_NAME, path="/", secure=cookie_secure(request))
+        response.delete_cookie(LEGACY_NEXT_COOKIE_NAME, path="/", secure=cookie_secure(request))
         response.set_cookie(COOKIE_NAME, cookie_value, **session_cookie_kwargs(request))
         logger.info(
             "ログインしました: user=%s guilds=%d cookie_bytes=%d secure=%s（%s）",
@@ -205,7 +219,7 @@ def create_router(deps: WebDeps) -> APIRouter:
         token = str(form.get("token", ""))
         if not hmac.compare_digest(token.encode("utf-8"), web_settings.dev_token.encode("utf-8")):
             logger.warning("開発用ログインに失敗しました ip=%s", ip)
-            return _redirect("/login?error=dev_token")
+            return redirect_login_error(request, "dev_token")
         known = {int(guild_id) for guild_id in bot_bridge.guild_ids()}
         guilds = [
             {"id": str(guild["id"]), "name": str(guild.get("name", "")), "icon": None}
@@ -239,6 +253,8 @@ def create_router(deps: WebDeps) -> APIRouter:
             sign_session_id(session_id, app.state.session_secret),
             **session_cookie_kwargs(request),
         )
+        response.delete_cookie(NEXT_COOKIE_NAME, path="/", secure=cookie_secure(request))
+        response.delete_cookie(LEGACY_NEXT_COOKIE_NAME, path="/", secure=cookie_secure(request))
         return response
 
     @router.get("/auth/logout", response_class=HTMLResponse)

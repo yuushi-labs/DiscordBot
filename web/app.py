@@ -35,6 +35,7 @@ from services.settings_validation import (
     require_id_list as _require_int_list,
 )
 from web.auth import (
+    LEGACY_NEXT_COOKIE_NAME,
     NEXT_COOKIE_NAME,
     NEXT_TTL_SECONDS,
     DiscordOAuthClient,
@@ -468,6 +469,7 @@ def create_app(
             response = _redirect(location, default="/login")
             target = getattr(request.state, "login_next", None)
             if target and location.startswith("/login") and app.state.session_secret:
+                response.headers["location"] = "/login?resume=1"
                 response.set_cookie(
                     NEXT_COOKIE_NAME,
                     sign_next_path(str(target), app.state.session_secret),
@@ -476,6 +478,7 @@ def create_app(
                     samesite="lax",
                     secure=deps.cookie_secure(request),
                 )
+                response.delete_cookie(LEGACY_NEXT_COOKIE_NAME, path="/", secure=deps.cookie_secure(request))
             return response
         if exc.status_code >= 400 and accepts_html(request):
             detail = str(exc.detail or "")
