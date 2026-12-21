@@ -117,6 +117,26 @@ def new_state() -> str:
     return secrets.token_urlsafe(24)
 
 
+def sign_next_path(path: str, secret: str) -> str:
+    """`next` の相対パスに改ざん検出用の署名を付けて Cookie に保存する。"""
+    payload = str(path)
+    signature = hmac.new(secret.encode("utf-8"), payload.encode("utf-8"), hashlib.sha256).digest()
+    return f"{payload}.{_b64encode(signature)}"
+
+
+def load_next_path(value: str | None, secret: str) -> str | None:
+    """署名付き `next` Cookie を検証して元のパスを返す。"""
+    if not value or not secret:
+        return None
+    payload, sep, signature = value.rpartition(".")
+    if not sep or not payload or not signature:
+        return None
+    expected = _b64encode(hmac.new(secret.encode("utf-8"), payload.encode("utf-8"), hashlib.sha256).digest())
+    if not hmac.compare_digest(expected.encode("utf-8"), signature.encode("utf-8")):
+        return None
+    return payload
+
+
 def state_is_valid(cookie_value: str | None, query_value: str | None) -> bool:
     if not cookie_value or not query_value:
         return False

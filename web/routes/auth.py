@@ -17,10 +17,12 @@ from web.auth import (
     NEXT_TTL_SECONDS,
     STATE_COOKIE_NAME,
     Session,
+    load_next_path,
     load_session_id,
     manageable_guilds,
     new_state,
     safe_next,
+    sign_next_path,
     sign_session_id,
     state_is_valid,
     trimmed_guilds,
@@ -76,10 +78,10 @@ def create_router(deps: WebDeps) -> APIRouter:
         response = RedirectResponse(oauth.authorize_url(state), status_code=302)
         response.set_cookie(STATE_COOKIE_NAME, state, **state_cookie_kwargs(request))
         target = safe_next(next)
-        if target != "/":
+        if target != "/" and app.state.session_secret:
             response.set_cookie(
                 NEXT_COOKIE_NAME,
-                target,
+                sign_next_path(target, app.state.session_secret),
                 max_age=NEXT_TTL_SECONDS,
                 httponly=True,
                 samesite="lax",
