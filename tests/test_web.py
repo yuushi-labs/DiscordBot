@@ -14,7 +14,7 @@ from services import bot_bridge, command_stats, guild_settings, moderation
 from services import detections as detection_service
 from services.database import Database
 from web.app import create_app
-from web.auth import load_session_id, manageable_guilds, new_session_id, safe_next, sign_session_id
+from web.auth import load_next_path, load_session_id, manageable_guilds, new_session_id, safe_next, sign_session_id
 from web.config import WebSettings
 
 GOOD_GUILD = 100
@@ -2229,23 +2229,25 @@ def test_page_error_redirects_to_login_without_session(seeded):
 
 def test_login_redirect_keeps_next_page_in_cookie(seeded):
     """ログイン後に元のページへ戻れるよう、戻り先は URL ではなく Cookie に預ける。"""
-    from web.auth import load_next_path
-
     app = create_app(settings=web_settings(seeded.parent), oauth_client=FakeOAuth())
     with TestClient(app) as client:
         response = client.get(f"/guilds/{GOOD_GUILD}/settings", follow_redirects=False)
         assert response.status_code == 302
         assert response.headers["location"] == "/login"
-        assert safe_next(client.cookies.get("moriq_login_next")) == f"/guilds/{GOOD_GUILD}/settings"
+        target = f"/guilds/{GOOD_GUILD}/settings"
+        assert load_next_path(client.cookies.get("moriq_login_next"), app.state.session_secret) == target
 
-        login_page = client.get(f"/auth/login?next=/guilds/{GOOD_GUILD}/settings", follow_redirects=False)
-        assert load_next_path(client.cookies.get("moriq_login_next"), app.state.session_secret) == (
-            f"/guilds/{GOOD_GUILD}/settings"
-        )
-        state = parse_qs(urlparse(login_page.headers["location"]).query)["state"][0]
+        login_page = client.get(response.headers["location"], follow_redirects=False)
+        login_link = re.search(r'href="([^"]*/auth/login[^"]*)"', login_page.text)
+        assert login_link is not None
+        login_url = login_link.group(1).replace("&amp;", "&")
+        assert parse_qs(urlparse(login_url).query)["next"] == [target]
+        oauth_start = client.get(login_url, follow_redirects=False)
+        assert load_next_path(client.cookies.get("moriq_login_next"), app.state.session_secret) == target
+        state = parse_qs(urlparse(oauth_start.headers["location"]).query)["state"][0]
         callback = client.get(f"/auth/callback?code=abc&state={state}", follow_redirects=False)
         assert callback.status_code == 302
-        assert callback.headers["location"] == f"/guilds/{GOOD_GUILD}/settings"
+        assert callback.headers["location"] == target
 
 
 def test_oauth_callback_ignores_unsigned_next_cookie(seeded):

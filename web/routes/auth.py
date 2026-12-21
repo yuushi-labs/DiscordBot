@@ -64,7 +64,11 @@ def create_router(deps: WebDeps) -> APIRouter:
                 "oauth_configured": web_settings.oauth_configured,
                 "dev_enabled": web_settings.dev_enabled,
                 "error": error,
-                "next_path": safe_next(next),
+                "next_path": (
+                    safe_next(next)
+                    if next is not None
+                    else load_next_path(request.cookies.get(NEXT_COOKIE_NAME), app.state.session_secret) or "/"
+                ),
                 "asset_version": version,
                 "guild_icon_url": guild_icon_url,
             },
