@@ -128,7 +128,10 @@ def load_next_path(value: str | None, secret: str) -> str | None:
     """署名付き `next` Cookie を検証して元のパスを返す。"""
     if not value or not secret:
         return None
-    payload, sep, signature = value.rpartition(".")
+    text = str(value).strip()
+    if len(text) >= 2 and text[0] == '"' and text[-1] == '"':
+        text = text[1:-1]
+    payload, sep, signature = text.rpartition(".")
     if not sep or not payload or not signature:
         return None
     expected = _b64encode(hmac.new(secret.encode("utf-8"), payload.encode("utf-8"), hashlib.sha256).digest())

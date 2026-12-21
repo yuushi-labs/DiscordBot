@@ -150,7 +150,8 @@ def create_router(deps: WebDeps) -> APIRouter:
         session_id = await store_session(request, session)
         cookie_value = sign_session_id(session_id, app.state.session_secret)
         # ログイン前に開こうとしていたページへ戻す（安全な相対パスだけ）。
-        response = _redirect(safe_next(request.cookies.get(NEXT_COOKIE_NAME)))
+        next_path = load_next_path(request.cookies.get(NEXT_COOKIE_NAME), app.state.session_secret)
+        response = _redirect(safe_next(next_path))
         response.delete_cookie(STATE_COOKIE_NAME, path="/", secure=cookie_secure(request))
         response.delete_cookie(LEGACY_STATE_COOKIE_NAME, path="/", secure=cookie_secure(request))
         response.delete_cookie(NEXT_COOKIE_NAME, path="/", secure=cookie_secure(request))

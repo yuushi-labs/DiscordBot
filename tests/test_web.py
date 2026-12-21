@@ -14,7 +14,13 @@ from services import bot_bridge, command_stats, guild_settings, moderation
 from services import detections as detection_service
 from services.database import Database
 from web.app import create_app
-from web.auth import load_session_id, manageable_guilds, new_session_id, safe_next, sign_session_id
+from web.auth import (
+    load_next_path,
+    load_session_id,
+    manageable_guilds,
+    new_session_id,
+    sign_session_id,
+)
 from web.config import WebSettings
 
 GOOD_GUILD = 100
@@ -2234,7 +2240,8 @@ def test_login_redirect_keeps_next_page_in_cookie(seeded):
         response = client.get(f"/guilds/{GOOD_GUILD}/settings", follow_redirects=False)
         assert response.status_code == 302
         assert response.headers["location"] == "/login"
-        assert safe_next(client.cookies.get("moriq_login_next")) == f"/guilds/{GOOD_GUILD}/settings"
+        signed_next = client.cookies.get("moriq_login_next")
+        assert load_next_path(signed_next, "test-session-secret") == f"/guilds/{GOOD_GUILD}/settings"
 
         login_page = client.get(f"/auth/login?next=/guilds/{GOOD_GUILD}/settings", follow_redirects=False)
         state = parse_qs(urlparse(login_page.headers["location"]).query)["state"][0]

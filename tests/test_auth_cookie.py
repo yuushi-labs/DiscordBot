@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from web.auth import load_session_id, sign_session_id
+from web.auth import load_next_path, load_session_id, sign_next_path, sign_session_id
 
 
 def test_load_session_id_roundtrip():
@@ -25,6 +25,15 @@ def test_load_session_id_rejects_malformed_values():
     assert load_session_id("s2.onlytwo", "secret") is None
     assert load_session_id("v1.abc.def", "secret") is None
     assert load_session_id("s2..def", "secret") is None
+
+
+def test_load_next_path_roundtrip_and_tamper_rejection():
+    signed = sign_next_path("/guilds/123/settings", "secret")
+    assert load_next_path(signed, "secret") == "/guilds/123/settings"
+    assert load_next_path(f'"{signed}"', "secret") == "/guilds/123/settings"
+    assert load_next_path(signed, "other-secret") is None
+    assert load_next_path(f"{signed[:-1]}x", "secret") is None
+    assert load_next_path("/guilds/123/settings", "secret") is None
 
 
 def test_safe_next_validates_decoded_but_returns_the_original_value():
