@@ -35,11 +35,12 @@ from services.settings_validation import (
     require_id_list as _require_int_list,
 )
 from web.auth import (
+    LEGACY_NEXT_COOKIE_NAME,
     NEXT_COOKIE_NAME,
     NEXT_TTL_SECONDS,
     DiscordOAuthClient,
     OAuthClient,
-    safe_next,
+    sign_next_path,
 )
 from web.config import WebSettings, load_web_settings
 from web.deps import WebDeps
@@ -467,15 +468,17 @@ def create_app(
             location = (exc.headers or {}).get("Location", "/login")
             response = _redirect(location, default="/login")
             target = getattr(request.state, "login_next", None)
-            if target and location.startswith("/login"):
+            if target and location.startswith("/login") and app.state.session_secret:
+                response.headers["location"] = "/login?resume=1"
                 response.set_cookie(
                     NEXT_COOKIE_NAME,
-                    safe_next(str(target)),
+                    sign_next_path(str(target), app.state.session_secret),
                     max_age=NEXT_TTL_SECONDS,
                     httponly=True,
                     samesite="lax",
                     secure=deps.cookie_secure(request),
                 )
+                response.delete_cookie(LEGACY_NEXT_COOKIE_NAME, path="/", secure=deps.cookie_secure(request))
             return response
         if exc.status_code >= 400 and accepts_html(request):
             detail = str(exc.detail or "")

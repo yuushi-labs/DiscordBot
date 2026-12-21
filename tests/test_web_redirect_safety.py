@@ -19,6 +19,7 @@ from fastapi.testclient import TestClient
 from services import bot_bridge, guild_settings
 from services.database import Database
 from web.app import _redirect, _safe_redirect_url, create_app
+from web.auth import LEGACY_NEXT_COOKIE_NAME, NEXT_COOKIE_NAME
 from web.config import WebSettings
 
 GOOD_GUILD = 100
@@ -182,7 +183,7 @@ def test_unauthenticated_page_redirects_to_internal_login(seeded):
     with TestClient(app) as client:
         response = client.get(f"/guilds/{GOOD_GUILD}/settings", follow_redirects=False)
         assert response.status_code == 302
-        assert response.headers["location"] == "/login"
+        assert response.headers["location"] == "/login?resume=1"
 
 
 def test_guild_redirect_keeps_guild_id_path_and_error_query(seeded):
@@ -219,11 +220,12 @@ def test_root_login_clears_a_previous_return_cookie(tmp_path):
         with TestClient(app) as client:
             first = client.get("/auth/login?next=/guilds/100/settings", follow_redirects=False)
             assert first.status_code == 302
-            assert "moriq_login_next" in first.headers.get("set-cookie", "")
+            assert NEXT_COOKIE_NAME in first.headers.get("set-cookie", "")
             second = client.get("/auth/login?next=/", follow_redirects=False)
             assert second.status_code == 302
-            cookie = second.headers.get("set-cookie", "")
-            assert "moriq_login_next=" in cookie
+            cookie = "\n".join(second.headers.get_list("set-cookie"))
+            assert f"{NEXT_COOKIE_NAME}=" in cookie
+            assert f"{LEGACY_NEXT_COOKIE_NAME}=" in cookie
             assert "Max-Age=0" in cookie or "expires=" in cookie.lower()
     finally:
         bot_bridge.set_snapshot({"ready": False, "guilds": [], "latency_ms": None})

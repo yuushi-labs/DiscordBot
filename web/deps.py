@@ -26,12 +26,15 @@ from services.database import Database
 from web.auth import (
     COOKIE_NAME,
     LEGACY_COOKIE_NAME,
+    LEGACY_NEXT_COOKIE_NAME,
     LEGACY_STATE_COOKIE_NAME,
+    NEXT_COOKIE_NAME,
     SESSION_TTL_SECONDS,
     STATE_COOKIE_NAME,
     STATE_TTL_SECONDS,
     OAuthClient,
     Session,
+    load_next_path,
     load_session_id,
     manageable_guilds,
     new_session_id,
@@ -392,7 +395,9 @@ class WebDeps:
 
     def redirect_login_error(self, request: Request, code: str) -> RedirectResponse:
         """ログイン失敗の戻り先。`state` Cookie は成否にかかわらず消す（再利用させない）。"""
-        response = _redirect(f"/login?error={code}")
+        resume = load_next_path(request.cookies.get(NEXT_COOKIE_NAME), self.app.state.session_secret) is not None
+        response = _redirect(f"/login?error={code}&resume=1" if resume else f"/login?error={code}")
         response.delete_cookie(STATE_COOKIE_NAME, path="/", secure=self.cookie_secure(request))
         response.delete_cookie(LEGACY_STATE_COOKIE_NAME, path="/", secure=self.cookie_secure(request))
+        response.delete_cookie(LEGACY_NEXT_COOKIE_NAME, path="/", secure=self.cookie_secure(request))
         return response
