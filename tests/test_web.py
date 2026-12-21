@@ -22,7 +22,6 @@ from web.auth import (
     load_session_id,
     manageable_guilds,
     new_session_id,
-    safe_next,
     sign_next_path,
     sign_session_id,
 )
@@ -174,7 +173,7 @@ def test_unauthenticated_is_rejected(seeded):
     with TestClient(app) as client:
         page = client.get("/", follow_redirects=False)
         assert page.status_code == 302
-        assert page.headers["location"] == "/login"
+        assert page.headers["location"] == "/login?resume=1"
         assert client.get("/api/guilds").status_code == 401
         assert client.get("/api/guilds/100/settings").status_code == 401
 

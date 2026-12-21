@@ -158,7 +158,10 @@ def load_next_path(value: str | None, secret: str) -> str | None:
     """署名を検証したログイン後の戻り先を返す。未署名・不正な値は拒否する。"""
     if not value or not secret:
         return None
-    target, separator, signature = value.rpartition(".")
+    text = str(value).strip()
+    if len(text) >= 2 and text[0] == '"' and text[-1] == '"':
+        text = text[1:-1]
+    target, separator, signature = text.rpartition(".")
     if not separator or not target or not signature:
         return None
     expected = _b64encode(hmac.new(secret.encode("utf-8"), target.encode("utf-8"), hashlib.sha256).digest())

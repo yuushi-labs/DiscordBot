@@ -10,6 +10,7 @@ def test_next_path_signature_roundtrip_and_rejects_tampering():
     signed = sign_next_path(target, "secret")
 
     assert load_next_path(signed, "secret") == target
+    assert load_next_path(f'"{signed}"', "secret") == target
     assert load_next_path(signed, "other-secret") is None
     assert load_next_path(target, "secret") is None
     assert load_next_path(f"/guilds/999/settings.{signed.rpartition('.')[2]}", "secret") is None

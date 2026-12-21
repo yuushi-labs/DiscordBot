@@ -668,7 +668,7 @@ def test_session_without_access_token_is_rejected(tmp_path):
     with TestClient(app) as client:
         client.cookies.set(COOKIE_NAME, sign_session_id(session_id, "test-session-secret"))
         page = client.get("/", follow_redirects=False)
-        assert page.status_code == 302 and page.headers["location"] == "/login"
+        assert page.status_code == 302 and page.headers["location"] == "/login?resume=1"
         assert client.get("/api/me").status_code == 401
         assert client.get(f"/guilds/{GOOD_GUILD}/settings", follow_redirects=False).status_code == 302
         # 保存済みギルドで設定変更もできない。
@@ -739,7 +739,7 @@ def test_legacy_v1_session_is_deleted_and_requires_relogin(tmp_path):
         client.cookies.set(COOKIE_NAME, sign_session_id(session_id, "test-session-secret"))
         assert client.get("/api/me").status_code == 401
         page = client.get("/", follow_redirects=False)
-        assert page.status_code == 302 and page.headers["location"] == "/login"
+        assert page.status_code == 302 and page.headers["location"] == "/login?resume=1"
     # 平文・v1 形式の行を上書きして残さない（無効なセッションは削除する）。
     assert _session_row_count(tmp_path / "web.db") == 0
 
