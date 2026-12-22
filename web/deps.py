@@ -58,6 +58,9 @@ from web.redirects import _redirect
 
 # ログイン前の戻り先（`next`）をプロセス内に保持する件数の上限。超えたら古いものから捨てる。
 PENDING_NEXT_LIMIT = 1024
+# 1 クライアント（接続元 IP）が保持できる件数の上限。
+# 未ログインの連続リクエストで他人の戻り先を追い出せないように、占有量を分ける。
+PENDING_NEXT_PER_CLIENT_LIMIT = 32
 
 
 def _retry_fields(request: Request, payload: dict[str, Any] | None) -> list[tuple[str, str]]:
@@ -98,7 +101,7 @@ class WebDeps:
         # ログイン前の戻り先（`next`）。ユーザー入力のパスは Cookie に載せず、
         # ここに一時保存（有効期限付き）した値を引くためのトークンだけを Cookie に預ける。
         # 単一プロセス運用（`main.py`）で完結するプロセス内メモリに置く。
-        self._pending_next: dict[str, tuple[float, str]] = {}
+        self._pending_next: dict[str, tuple[float, str, str]] = {}
 
     async def current_session(self, request: Request) -> Session | None:
         """署名付き Cookie の `session_id` から DB のセッションを読む。
@@ -206,21 +209,27 @@ class WebDeps:
             "path": "/",
         }
 
-    def remember_next_path(self, value: str | None) -> str | None:
+    def remember_next_path(self, value: str | None, *, client_ip: str = "") -> str | None:
         """`next` を検証してサーバー側に一時保存し、Cookie に入れるトークンを返す。
 
         ルート（`/`）や不正な値なら保存せず `None`（呼び出し側で Cookie を消す）。
+        1 クライアントが占有できる件数（`PENDING_NEXT_PER_CLIENT_LIMIT`）と全体の件数
+        （`PENDING_NEXT_LIMIT`）に上限を置き、超えたら同じクライアントの古いもの・全体の古いものから捨てる。
         """
         target = safe_next(value)
         if target == "/":
             return None
         now = time.monotonic()
         self._prune_next_paths(now)
+        if client_ip:
+            owned = [token for token, (_, _, owner) in self._pending_next.items() if owner == client_ip]
+            if len(owned) >= PENDING_NEXT_PER_CLIENT_LIMIT:
+                self._pending_next.pop(owned[0])
         if len(self._pending_next) >= PENDING_NEXT_LIMIT:
             # 上限に達したら最も古いものから捨てる（辞書は挿入順を保つ）。
             self._pending_next.pop(next(iter(self._pending_next)))
         token = new_next_token()
-        self._pending_next[token] = (now + NEXT_TTL_SECONDS, target)
+        self._pending_next[token] = (now + NEXT_TTL_SECONDS, target, client_ip)
         return token
 
     def resolve_next_path(self, token: str | None) -> str | None:
@@ -230,7 +239,7 @@ class WebDeps:
         entry = self._pending_next.get(token)
         if entry is None:
             return None
-        expires_at, target = entry
+        expires_at, target, _ = entry
         if expires_at <= time.monotonic():
             self._pending_next.pop(token, None)
             return None
@@ -242,7 +251,7 @@ class WebDeps:
             self._pending_next.pop(token, None)
 
     def _prune_next_paths(self, now: float) -> None:
-        expired = [token for token, (expires_at, _) in self._pending_next.items() if expires_at <= now]
+        expired = [token for token, (expires_at, _, _) in self._pending_next.items() if expires_at <= now]
         for token in expired:
             self._pending_next.pop(token, None)
 
@@ -259,10 +268,21 @@ class WebDeps:
 
         パスそのものは Cookie に載せず、サーバー側に一時保存した値を引くための
         `n2.<token>.<署名>` だけを HttpOnly / SameSite=Lax で預ける（Cookie インジェクション対策）。
+        プライバシーページ → `/login?resume=1` → `/auth/login?next=` の再開フローでは、
+        同じ戻り先の有効なトークンが残っていれば再発行せず使い回し、ストアを増やさない。
         ルートや不正値なら Cookie を消して `False` を返す。
         """
         secret = self.app.state.session_secret
-        token = self.remember_next_path(value) if secret else None
+        target = safe_next(value)
+        token: str | None = None
+        if secret and target != "/":
+            existing = self.next_cookie_token(request)
+            if existing and self.resolve_next_path(existing) == target:
+                token = existing
+            else:
+                # 同じクライアントの古い戻り先は残さない（トークンを差し替えるとき）。
+                self.forget_next_path(existing)
+                token = self.remember_next_path(target, client_ip=self.client_ip(request))
         if token is None:
             response.delete_cookie(NEXT_COOKIE_NAME, path="/", secure=self.cookie_secure(request))
             return False

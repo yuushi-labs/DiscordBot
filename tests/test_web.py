@@ -2292,7 +2292,7 @@ def test_login_redirect_keeps_next_page_in_cookie(seeded):
         # 変数名に `oauth` を使うと CodeQL が認証情報とみなすため、戻り先 Cookie の変数は別名にする。
         started_cookie = _decoded_client_cookie(client, NEXT_COOKIE_NAME)
         assert started_cookie is not None
-        assert started_cookie != protected_cookie  # ログイン開始で新しいトークンに差し替わる
+        assert started_cookie == protected_cookie  # 同じ戻り先ならトークンを使い回す（ストアを増やさない）
         assert target not in started_cookie
         assert load_next_token(started_cookie, app.state.session_secret) is not None
         state = parse_qs(urlparse(oauth_start.headers["location"]).query)["state"][0]
@@ -2418,6 +2418,45 @@ def test_oauth_callback_ignores_a_signed_token_the_server_never_issued(seeded):
 
         assert callback.status_code == 302
         assert callback.headers["location"] == "/"
+
+
+def test_auth_login_replaces_token_when_the_next_path_changes(seeded):
+    """別の戻り先を指定したときは新しいトークンに差し替え、古いトークンは使わせない。"""
+    app = create_app(settings=web_settings(seeded.parent), oauth_client=FakeOAuth())
+    with TestClient(app) as client:
+        target = f"/guilds/{GOOD_GUILD}/settings"
+        other = f"/guilds/{GOOD_GUILD}/logs"
+        client.get(target, follow_redirects=False)
+        first = _decoded_client_cookie(client, NEXT_COOKIE_NAME)
+        assert first is not None
+
+        response = client.get("/auth/login", params={"next": other}, follow_redirects=False)
+
+        assert response.status_code == 302
+        replaced = _decoded_client_cookie(client, NEXT_COOKIE_NAME)
+        assert replaced is not None and replaced != first
+        state = parse_qs(urlparse(response.headers["location"]).query)["state"][0]
+        callback = client.get(f"/auth/callback?code=abc&state={state}", follow_redirects=False)
+        assert callback.headers["location"] == other
+
+
+def test_pending_next_store_caps_entries_per_client(seeded):
+    """1 クライアントが大量に発行しても、同じクライアントの古い戻り先から追い出されて上限で頭打ちになる。"""
+    app = create_app(settings=web_settings(seeded.parent), oauth_client=FakeOAuth())
+    with TestClient(app) as client:
+        client.get(f"/guilds/{GOOD_GUILD}/settings?n=0", follow_redirects=False)
+        first_cookie = _decoded_client_cookie(client, NEXT_COOKIE_NAME)
+        assert first_cookie is not None
+        # 1 クライアントの上限（32 件）を超えて発行する。
+        for index in range(1, 33):
+            client.get(f"/guilds/{GOOD_GUILD}/settings?n={index}", follow_redirects=False)
+
+        # 最初のトークンは同じクライアントの上限超過で追い出され、ログイン再開先は `/` に戻る。
+        client.cookies.set(NEXT_COOKIE_NAME, first_cookie, path="/")
+        login_page = client.get("/login?resume=1", follow_redirects=False)
+        assert login_page.status_code == 200
+        assert 'href="/auth/login">' in login_page.text
+        assert 'href="/auth/login?next=' not in login_page.text
 
 
 def test_non_decimal_digits_in_id_fields_show_friendly_message(seeded):
