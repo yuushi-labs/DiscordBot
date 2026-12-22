@@ -37,6 +37,9 @@ STATE_COOKIE_NAME = "moriq_oauth_state"
 NEXT_COOKIE_NAME = "moriq_login_next_v2"
 LEGACY_NEXT_COOKIE_NAME = "moriq_login_next"
 NEXT_TTL_SECONDS = 60 * 10
+# 戻り先 Cookie の値の形式。`n2.<token>.<署名>`。ユーザー入力のパスは Cookie に載せず、
+# サーバー側に一時保存した戻り先を引くための推測できないトークンだけを預ける。
+NEXT_COOKIE_PREFIX = "n2"
 # 旧ブランド名の Cookie。読み取りだけ受け付け、次のログインで新しい名前に移行する。
 LEGACY_COOKIE_NAME = "pickle_dashboard"
 LEGACY_STATE_COOKIE_NAME = "pickle_oauth_state"
@@ -56,12 +59,13 @@ __all__ = [
     "DiscordOAuthClient",
     "OAuthClient",
     "Session",
-    "load_next_path",
+    "load_next_token",
     "load_session_id",
     "manageable_guilds",
+    "new_next_token",
     "new_session_id",
     "new_state",
-    "sign_next_path",
+    "sign_next_token",
     "sign_session_id",
     "state_is_valid",
     "trimmed_guilds",
@@ -147,27 +151,37 @@ def safe_next(value: str | None) -> str:
     return text
 
 
-def sign_next_path(path: str, secret: str) -> str:
-    """ログイン後の戻り先を署名し、Cookie の改ざんを検知できる値にする。"""
-    target = safe_next(path)
-    signature = hmac.new(secret.encode("utf-8"), target.encode("utf-8"), hashlib.sha256).digest()
-    return f"{target}.{_b64encode(signature)}"
+def new_next_token() -> str:
+    """ログイン前の戻り先をサーバー側で引くための、推測できないトークン。"""
+    return secrets.token_urlsafe(24)
 
 
-def load_next_path(value: str | None, secret: str) -> str | None:
-    """署名を検証したログイン後の戻り先を返す。未署名・不正な値は拒否する。"""
+def sign_next_token(token: str, secret: str) -> str:
+    """サーバーが発行した戻り先トークンを署名し、Cookie の改ざんを検知できる値にする。"""
+    signature = hmac.new(secret.encode("utf-8"), token.encode("utf-8"), hashlib.sha256).digest()
+    return f"{NEXT_COOKIE_PREFIX}.{token}.{_b64encode(signature)}"
+
+
+def load_next_token(value: str | None, secret: str) -> str | None:
+    """署名を検証した戻り先トークンを返す。未署名・改ざん・旧形式の値は拒否する。"""
     if not value or not secret:
         return None
     text = str(value).strip()
+    # Cookie は引用符で囲まれることがあるため、付いていれば外す。
     if len(text) >= 2 and text[0] == '"' and text[-1] == '"':
         text = text[1:-1]
-    target, separator, signature = text.rpartition(".")
-    if not separator or not target or not signature:
+    parts = text.split(".")
+    if len(parts) != 3 or parts[0] != NEXT_COOKIE_PREFIX:
         return None
-    expected = _b64encode(hmac.new(secret.encode("utf-8"), target.encode("utf-8"), hashlib.sha256).digest())
+    _, token, signature = parts
+    if not token or not signature:
+        return None
+    # 署名側は Cookie の文字列そのままなので、非 ASCII を含むと str 同士の
+    # compare_digest が TypeError になる。state_is_valid と同じく bytes で比較する。
+    expected = _b64encode(hmac.new(secret.encode("utf-8"), token.encode("utf-8"), hashlib.sha256).digest())
     if not hmac.compare_digest(expected.encode("utf-8"), signature.encode("utf-8")):
         return None
-    return safe_next(target)
+    return token
 
 
 def manageable_guilds(guilds: list[dict[str, Any]]) -> list[dict[str, Any]]:

@@ -56,6 +56,7 @@ DB のパスは `DB_PATH`（既定 `data/discordbot.db`）。`create_app` は環
 2. `/auth/callback` で `state`（Cookie と照合）を検証 → コードをトークンに交換 → `/users/@me` と `/users/@me/guilds` を取得。
 3. `ADMINISTRATOR`（`0x8`）または `MANAGE_GUILD`（`0x20`）、またはオーナーのギルドだけをセッションに残す。
 4. **セッション本体は SQLite の `web_sessions`**（`services/sessions.py`）に保存し、ブラウザには `s2.<session_id>.<HMAC-SHA256>`（約 90 バイト）の HttpOnly / SameSite=Lax の Cookie（12 時間）だけを持たせる。Cookie 名は `moriq_dashboard` / `moriq_oauth_state`。旧名 `pickle_dashboard` / `pickle_oauth_state` は読み取りだけ受け付け、次のログインで新しい名前に移行する。改ざん・期限切れ・旧形式は無効。
+   - ログイン前の戻り先（`?next=`）は Cookie にユーザー入力を入れない（CodeQL `py/cookie-injection` / #190 対応）。サーバー側の短時間ストア（10 分・プロセス内・上限 1024 件）に検証済みの相対パスだけを保存し、Cookie `moriq_login_next_v2` には `n2.<token>.<HMAC-SHA256>` の署名付きランダムトークンだけを HttpOnly / SameSite=Lax で預ける。コールバックで検証し、使い捨てる（ストアに無い・改ざん・期限切れは `/` へ戻す）。
 5. ログインユーザーが **管理サーバーを 200 件持っていても Cookie のサイズは変わらない**（以前の「セッションを Cookie に詰める」方式では 4KB を超えてブラウザに捨てられ、承認後 `/login` へ戻されていた）。
 6. `/auth/logout` は Cookie を消すだけでなく、DB のセッション行も削除する。期限切れセッションは起動時とログイン時に掃除する。
 7. ログイン後に参加サーバーが増減したら、権限確認（読み取りは 60 秒キャッシュ）のタイミングでセッションのギルド一覧も更新する（再ログイン不要）。**状態を変える操作（`POST` / `PUT` / `PATCH` / `DELETE`）はキャッシュを使わず、毎回 Discord へ問い合わせ直す**（権限を剥奪された直後に設定を変えられないようにする。問い合わせに失敗したらキャッシュを捨てる）。

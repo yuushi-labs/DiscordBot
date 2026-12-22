@@ -14,7 +14,7 @@ from collections import defaultdict
 from typing import Any
 
 from fastapi import FastAPI, HTTPException, Request
-from fastapi.responses import HTMLResponse, RedirectResponse
+from fastapi.responses import HTMLResponse, RedirectResponse, Response
 from fastapi.templating import Jinja2Templates
 
 from services import (
@@ -29,15 +29,19 @@ from web.auth import (
     LEGACY_NEXT_COOKIE_NAME,
     LEGACY_STATE_COOKIE_NAME,
     NEXT_COOKIE_NAME,
+    NEXT_TTL_SECONDS,
     SESSION_TTL_SECONDS,
     STATE_COOKIE_NAME,
     STATE_TTL_SECONDS,
     OAuthClient,
     Session,
-    load_next_path,
+    load_next_token,
     load_session_id,
     manageable_guilds,
+    new_next_token,
     new_session_id,
+    safe_next,
+    sign_next_token,
     trimmed_guilds,
 )
 from web.config import WebSettings
@@ -51,6 +55,9 @@ from web.helpers import (
 )
 from web.log import logger
 from web.redirects import _redirect
+
+# ログイン前の戻り先（`next`）をプロセス内に保持する件数の上限。超えたら古いものから捨てる。
+PENDING_NEXT_LIMIT = 1024
 
 
 def _retry_fields(request: Request, payload: dict[str, Any] | None) -> list[tuple[str, str]]:
@@ -88,6 +95,10 @@ class WebDeps:
         # `fresh=True` で毎回 Discord へ問い合わせる（権限を剥奪された直後に設定を変えられないようにする）。
         self.permission_cache_ttl_seconds = 60
         self.rate_buckets: dict[tuple[str, str], list[float]] = defaultdict(list)
+        # ログイン前の戻り先（`next`）。ユーザー入力のパスは Cookie に載せず、
+        # ここに一時保存（有効期限付き）した値を引くためのトークンだけを Cookie に預ける。
+        # 単一プロセス運用（`main.py`）で完結するプロセス内メモリに置く。
+        self._pending_next: dict[str, tuple[float, str]] = {}
 
     async def current_session(self, request: Request) -> Session | None:
         """署名付き Cookie の `session_id` から DB のセッションを読む。
@@ -194,6 +205,77 @@ class WebDeps:
             "secure": self.cookie_secure(request),
             "path": "/",
         }
+
+    def remember_next_path(self, value: str | None) -> str | None:
+        """`next` を検証してサーバー側に一時保存し、Cookie に入れるトークンを返す。
+
+        ルート（`/`）や不正な値なら保存せず `None`（呼び出し側で Cookie を消す）。
+        """
+        target = safe_next(value)
+        if target == "/":
+            return None
+        now = time.monotonic()
+        self._prune_next_paths(now)
+        if len(self._pending_next) >= PENDING_NEXT_LIMIT:
+            # 上限に達したら最も古いものから捨てる（辞書は挿入順を保つ）。
+            self._pending_next.pop(next(iter(self._pending_next)))
+        token = new_next_token()
+        self._pending_next[token] = (now + NEXT_TTL_SECONDS, target)
+        return token
+
+    def resolve_next_path(self, token: str | None) -> str | None:
+        """トークンに対応する検証済みの戻り先を返す（不明・期限切れは `None`）。"""
+        if not token:
+            return None
+        entry = self._pending_next.get(token)
+        if entry is None:
+            return None
+        expires_at, target = entry
+        if expires_at <= time.monotonic():
+            self._pending_next.pop(token, None)
+            return None
+        return target
+
+    def forget_next_path(self, token: str | None) -> None:
+        """使い終わったトークンを消す。"""
+        if token:
+            self._pending_next.pop(token, None)
+
+    def _prune_next_paths(self, now: float) -> None:
+        expired = [token for token, (expires_at, _) in self._pending_next.items() if expires_at <= now]
+        for token in expired:
+            self._pending_next.pop(token, None)
+
+    def next_cookie_token(self, request: Request) -> str | None:
+        """リクエストの NEXT Cookie を検証し、トークンを取り出す（未署名・改ざんは `None`）。"""
+        return load_next_token(request.cookies.get(NEXT_COOKIE_NAME), self.app.state.session_secret)
+
+    def current_next_path(self, request: Request) -> str | None:
+        """NEXT Cookie（署名付きトークン）から、ログイン前の戻り先を引く。"""
+        return self.resolve_next_path(self.next_cookie_token(request))
+
+    def issue_next_cookie(self, request: Request, response: Response, value: str | None) -> bool:
+        """`next` の戻り先を Cookie（`NEXT_COOKIE_NAME`）に設定する。
+
+        パスそのものは Cookie に載せず、サーバー側に一時保存した値を引くための
+        `n2.<token>.<署名>` だけを HttpOnly / SameSite=Lax で預ける（Cookie インジェクション対策）。
+        ルートや不正値なら Cookie を消して `False` を返す。
+        """
+        secret = self.app.state.session_secret
+        token = self.remember_next_path(value) if secret else None
+        if token is None:
+            response.delete_cookie(NEXT_COOKIE_NAME, path="/", secure=self.cookie_secure(request))
+            return False
+        response.set_cookie(
+            NEXT_COOKIE_NAME,
+            sign_next_token(token, secret),
+            max_age=NEXT_TTL_SECONDS,
+            httponly=True,
+            samesite="lax",
+            secure=self.cookie_secure(request),
+            path="/",
+        )
+        return True
 
     def auth_log_context(self, request: Request) -> str:
         """ログイン失敗の原因を追える情報（秘密情報は含めない）。"""
@@ -395,7 +477,7 @@ class WebDeps:
 
     def redirect_login_error(self, request: Request, code: str) -> RedirectResponse:
         """ログイン失敗の戻り先。`state` Cookie は成否にかかわらず消す（再利用させない）。"""
-        resume = load_next_path(request.cookies.get(NEXT_COOKIE_NAME), self.app.state.session_secret) is not None
+        resume = self.current_next_path(request) is not None
         response = _redirect(f"/login?error={code}&resume=1" if resume else f"/login?error={code}")
         response.delete_cookie(STATE_COOKIE_NAME, path="/", secure=self.cookie_secure(request))
         response.delete_cookie(LEGACY_STATE_COOKIE_NAME, path="/", secure=self.cookie_secure(request))
