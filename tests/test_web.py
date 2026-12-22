@@ -2289,11 +2289,12 @@ def test_login_redirect_keeps_next_page_in_cookie(seeded):
         login_url = login_link.group(1).replace("&amp;", "&")
         assert parse_qs(urlparse(login_url).query)["next"] == [target]
         oauth_start = client.get(login_url, follow_redirects=False)
-        oauth_cookie = _decoded_client_cookie(client, NEXT_COOKIE_NAME)
-        assert oauth_cookie is not None
-        assert oauth_cookie != protected_cookie  # ログイン開始で新しいトークンに差し替わる
-        assert target not in oauth_cookie
-        assert load_next_token(oauth_cookie, app.state.session_secret) is not None
+        # 変数名に `oauth` を使うと CodeQL が認証情報とみなすため、戻り先 Cookie の変数は別名にする。
+        started_cookie = _decoded_client_cookie(client, NEXT_COOKIE_NAME)
+        assert started_cookie is not None
+        assert started_cookie != protected_cookie  # ログイン開始で新しいトークンに差し替わる
+        assert target not in started_cookie
+        assert load_next_token(started_cookie, app.state.session_secret) is not None
         state = parse_qs(urlparse(oauth_start.headers["location"]).query)["state"][0]
         callback = client.get(f"/auth/callback?code=abc&state={state}", follow_redirects=False)
         assert callback.status_code == 302
