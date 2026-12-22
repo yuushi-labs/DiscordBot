@@ -18,11 +18,11 @@ from web.app import create_app
 from web.auth import (
     LEGACY_NEXT_COOKIE_NAME,
     NEXT_COOKIE_NAME,
-    load_next_path,
+    load_next_token,
     load_session_id,
     manageable_guilds,
     new_session_id,
-    sign_next_path,
+    sign_next_token,
     sign_session_id,
 )
 from web.config import WebSettings
@@ -2047,8 +2047,8 @@ def test_welcome_api_rejects_wrong_types(seeded):
         )
 
 
-def test_security_headers_are_present():
-    app = create_app(settings=WebSettings(db_path=Path("/tmp/unused.db")), oauth_client=FakeOAuth())
+def test_security_headers_are_present(tmp_path):
+    app = create_app(settings=WebSettings(db_path=tmp_path / "unused.db"), oauth_client=FakeOAuth())
     with TestClient(app) as client:
         response = client.get("/login")
     assert response.headers["X-Frame-Options"] == "DENY"
@@ -2249,9 +2249,11 @@ def test_page_error_redirects_to_login_without_session(seeded):
 def test_root_login_ignores_and_clears_stale_return_cookie(seeded):
     app = create_app(settings=web_settings(seeded.parent), oauth_client=FakeOAuth())
     with TestClient(app) as client:
-        stale_path = f"/guilds/{GOOD_GUILD}/settings"
-        client.cookies.set(NEXT_COOKIE_NAME, sign_next_path(stale_path, app.state.session_secret), path="/")
-        client.cookies.set(LEGACY_NEXT_COOKIE_NAME, stale_path, path="/")
+        # 未ログインで保護ページを開くと、戻り先が NEXT Cookie（署名付きトークン）に預けられる。
+        guarded = client.get(f"/guilds/{GOOD_GUILD}/settings", follow_redirects=False)
+        assert guarded.status_code == 302
+        assert _decoded_client_cookie(client, NEXT_COOKIE_NAME) is not None
+        client.cookies.set(LEGACY_NEXT_COOKIE_NAME, f"/guilds/{GOOD_GUILD}/settings", path="/")
 
         response = client.get("/login", follow_redirects=False)
 
@@ -2265,14 +2267,21 @@ def test_root_login_ignores_and_clears_stale_return_cookie(seeded):
 
 
 def test_login_redirect_keeps_next_page_in_cookie(seeded):
-    """ログイン後に元のページへ戻れるよう、戻り先は URL ではなく Cookie に預ける。"""
+    """ログイン後に元のページへ戻れるよう、戻り先は URL ではなく Cookie に預ける。
+
+    Cookie には戻り先のパス（ユーザー入力）を直接入れず、サーバー側に一時保存した値を
+    引くための署名付きトークンだけを入れる。
+    """
     app = create_app(settings=web_settings(seeded.parent), oauth_client=FakeOAuth())
     with TestClient(app) as client:
         response = client.get(f"/guilds/{GOOD_GUILD}/settings", follow_redirects=False)
         assert response.status_code == 302
         assert response.headers["location"] == "/login?resume=1"
         target = f"/guilds/{GOOD_GUILD}/settings"
-        assert load_next_path(_decoded_client_cookie(client, NEXT_COOKIE_NAME), app.state.session_secret) == target
+        protected_cookie = _decoded_client_cookie(client, NEXT_COOKIE_NAME)
+        assert protected_cookie is not None
+        assert target not in protected_cookie
+        assert load_next_token(protected_cookie, app.state.session_secret) is not None
 
         login_page = client.get(response.headers["location"], follow_redirects=False)
         login_link = re.search(r'href="([^"]*/auth/login[^"]*)"', login_page.text)
@@ -2280,7 +2289,12 @@ def test_login_redirect_keeps_next_page_in_cookie(seeded):
         login_url = login_link.group(1).replace("&amp;", "&")
         assert parse_qs(urlparse(login_url).query)["next"] == [target]
         oauth_start = client.get(login_url, follow_redirects=False)
-        assert load_next_path(_decoded_client_cookie(client, NEXT_COOKIE_NAME), app.state.session_secret) == target
+        # 変数名に `oauth` を使うと CodeQL が認証情報とみなすため、戻り先 Cookie の変数は別名にする。
+        started_cookie = _decoded_client_cookie(client, NEXT_COOKIE_NAME)
+        assert started_cookie is not None
+        assert started_cookie == protected_cookie  # 同じ戻り先ならトークンを使い回す（ストアを増やさない）
+        assert target not in started_cookie
+        assert load_next_token(started_cookie, app.state.session_secret) is not None
         state = parse_qs(urlparse(oauth_start.headers["location"]).query)["state"][0]
         callback = client.get(f"/auth/callback?code=abc&state={state}", follow_redirects=False)
         assert callback.status_code == 302
@@ -2301,6 +2315,148 @@ def test_oauth_callback_ignores_unsigned_next_cookie(seeded):
 
         assert callback.status_code == 302
         assert callback.headers["location"] == "/"
+
+
+def test_auth_login_cookie_contains_only_a_signed_token(seeded):
+    """CodeQL #190 回帰: 戻り先（ユーザー入力）は Cookie の値に使わず、署名付きトークンだけを入れる。"""
+    app = create_app(settings=web_settings(seeded.parent), oauth_client=FakeOAuth())
+    with TestClient(app) as client:
+        target = f"/guilds/{GOOD_GUILD}/settings"
+        response = client.get("/auth/login", params={"next": target}, follow_redirects=False)
+
+        assert response.status_code == 302
+        next_headers = [
+            header for header in response.headers.get_list("set-cookie") if header.startswith(f"{NEXT_COOKIE_NAME}=")
+        ]
+        assert len(next_headers) == 1
+        header = next_headers[0]
+        value = header.split(";", 1)[0].split("=", 1)[1]
+        # パスそのものは入らず、`n2.<token>.<HMAC-SHA256>` の形だけ。
+        assert target not in value
+        assert re.fullmatch(r"n2\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+", value)
+        # Cookie 属性（HttpOnly / SameSite=Lax / Path=/ / 10 分）を維持する。
+        lowered = header.lower()
+        assert "httponly" in lowered
+        assert "samesite=lax" in lowered
+        assert "path=/" in lowered
+        assert "max-age=600" in lowered
+        # 署名を検証するとトークンが取れる（PR #101 の署名検証方針を維持）。
+        assert load_next_token(value, app.state.session_secret) is not None
+
+
+def test_auth_login_and_callback_preserve_semicolons_without_putting_them_in_the_cookie(seeded):
+    """区切り文字 `;` を含む戻り先でも Cookie の値を汚さず、ログイン後は同じパスへ戻る。"""
+    app = create_app(settings=web_settings(seeded.parent), oauth_client=FakeOAuth())
+    with TestClient(app) as client:
+        target = f"/guilds/{GOOD_GUILD}/settings?tab=general;x=1"
+        start = client.get("/auth/login", params={"next": target}, follow_redirects=False)
+
+        assert start.status_code == 302
+        next_headers = [
+            header for header in start.headers.get_list("set-cookie") if header.startswith(f"{NEXT_COOKIE_NAME}=")
+        ]
+        assert len(next_headers) == 1
+        value = next_headers[0].split(";", 1)[0].split("=", 1)[1]
+        assert ";" not in value
+        assert "tab=general" not in value
+        # state Cookie + NEXT Cookie の 2 本だけが新しく発行され、ヘッダーが分断されていない。
+        issued = [header for header in start.headers.get_list("set-cookie") if "max-age=0" not in header.lower()]
+        assert len(issued) == 2
+
+        state = parse_qs(urlparse(start.headers["location"]).query)["state"][0]
+        callback = client.get(f"/auth/callback?code=abc&state={state}", follow_redirects=False)
+        assert callback.status_code == 302
+        assert callback.headers["location"] == target
+
+
+@pytest.mark.parametrize(
+    "bad_next",
+    [
+        f"/guilds/{GOOD_GUILD}/settings\r\nX-Injected: 1",
+        f"/guilds/{GOOD_GUILD}/settings\rX-Injected: 1",
+        f"/guilds/{GOOD_GUILD}/settings\nX-Injected: 1",
+        "/guilds/100/settings%0d%0aX-Injected:1",
+        "https://evil.example/phish",
+        "//evil.example/phish",
+        "/\\evil.example",
+        "javascript:alert(1)",
+    ],
+)
+def test_auth_login_rejects_unsafe_next_without_keeping_a_return_cookie(seeded, bad_next):
+    """改行・区切り文字・外部 URL を含む戻り先は既定の `/` に戻し、Cookie も消す。"""
+    app = create_app(settings=web_settings(seeded.parent), oauth_client=FakeOAuth())
+    with TestClient(app) as client:
+        start = client.get("/auth/login", params={"next": bad_next}, follow_redirects=False)
+
+        assert start.status_code == 302
+        assert "x-injected" not in {name.lower() for name in start.headers}
+        next_headers = [
+            header for header in start.headers.get_list("set-cookie") if header.startswith(f"{NEXT_COOKIE_NAME}=")
+        ]
+        assert next_headers
+        assert all("max-age=0" in header.lower() for header in next_headers)
+
+        state = parse_qs(urlparse(start.headers["location"]).query)["state"][0]
+        callback = client.get(f"/auth/callback?code=abc&state={state}", follow_redirects=False)
+        assert callback.status_code == 302
+        assert callback.headers["location"] == "/"
+
+
+def test_oauth_callback_ignores_a_signed_token_the_server_never_issued(seeded):
+    """署名が正しくても、サーバーが発行していないトークンは戻り先に使わない。"""
+    app = create_app(settings=web_settings(seeded.parent), oauth_client=FakeOAuth())
+    with TestClient(app) as client:
+        start = client.get("/auth/login", params={"next": f"/guilds/{GOOD_GUILD}/settings"}, follow_redirects=False)
+        state = parse_qs(urlparse(start.headers["location"]).query)["state"][0]
+        client.cookies.set(
+            NEXT_COOKIE_NAME,
+            sign_next_token("not-issued-token", app.state.session_secret),
+            path="/",
+        )
+
+        callback = client.get(f"/auth/callback?code=abc&state={state}", follow_redirects=False)
+
+        assert callback.status_code == 302
+        assert callback.headers["location"] == "/"
+
+
+def test_auth_login_replaces_token_when_the_next_path_changes(seeded):
+    """別の戻り先を指定したときは新しいトークンに差し替え、古いトークンは使わせない。"""
+    app = create_app(settings=web_settings(seeded.parent), oauth_client=FakeOAuth())
+    with TestClient(app) as client:
+        target = f"/guilds/{GOOD_GUILD}/settings"
+        other = f"/guilds/{GOOD_GUILD}/logs"
+        client.get(target, follow_redirects=False)
+        first = _decoded_client_cookie(client, NEXT_COOKIE_NAME)
+        assert first is not None
+
+        response = client.get("/auth/login", params={"next": other}, follow_redirects=False)
+
+        assert response.status_code == 302
+        replaced = _decoded_client_cookie(client, NEXT_COOKIE_NAME)
+        assert replaced is not None and replaced != first
+        state = parse_qs(urlparse(response.headers["location"]).query)["state"][0]
+        callback = client.get(f"/auth/callback?code=abc&state={state}", follow_redirects=False)
+        assert callback.headers["location"] == other
+
+
+def test_pending_next_store_caps_entries_per_client(seeded):
+    """1 クライアントが大量に発行しても、同じクライアントの古い戻り先から追い出されて上限で頭打ちになる。"""
+    app = create_app(settings=web_settings(seeded.parent), oauth_client=FakeOAuth())
+    with TestClient(app) as client:
+        client.get(f"/guilds/{GOOD_GUILD}/settings?n=0", follow_redirects=False)
+        first_cookie = _decoded_client_cookie(client, NEXT_COOKIE_NAME)
+        assert first_cookie is not None
+        # 1 クライアントの上限（32 件）を超えて発行する。
+        for index in range(1, 33):
+            client.get(f"/guilds/{GOOD_GUILD}/settings?n={index}", follow_redirects=False)
+
+        # 最初のトークンは同じクライアントの上限超過で追い出され、ログイン再開先は `/` に戻る。
+        client.cookies.set(NEXT_COOKIE_NAME, first_cookie, path="/")
+        login_page = client.get("/login?resume=1", follow_redirects=False)
+        assert login_page.status_code == 200
+        assert 'href="/auth/login">' in login_page.text
+        assert 'href="/auth/login?next=' not in login_page.text
 
 
 def test_non_decimal_digits_in_id_fields_show_friendly_message(seeded):

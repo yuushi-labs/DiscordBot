@@ -2,18 +2,54 @@
 
 from __future__ import annotations
 
-from web.auth import load_next_path, load_session_id, sign_next_path, sign_session_id
+from web.auth import load_next_token, load_session_id, new_next_token, sign_next_token, sign_session_id
 
 
-def test_next_path_signature_roundtrip_and_rejects_tampering():
-    target = "/guilds/123/settings?q=a%26b"
-    signed = sign_next_path(target, "secret")
+def test_next_token_signature_roundtrip_and_rejects_tampering():
+    token = new_next_token()
+    signed = sign_next_token(token, "secret")
 
-    assert load_next_path(signed, "secret") == target
-    assert load_next_path(f'"{signed}"', "secret") == target
-    assert load_next_path(signed, "other-secret") is None
-    assert load_next_path(target, "secret") is None
-    assert load_next_path(f"/guilds/999/settings.{signed.rpartition('.')[2]}", "secret") is None
+    assert signed.startswith(f"n2.{token}.")
+    assert load_next_token(signed, "secret") == token
+    assert load_next_token(f'"{signed}"', "secret") == token
+    assert load_next_token(signed, "other-secret") is None
+    assert load_next_token(token, "secret") is None  # 未署名
+    assert load_next_token(signed, "") is None
+    assert load_next_token(None, "secret") is None
+    assert load_next_token("", "secret") is None
+    # 署名はそのままでトークンだけ差し替えても拒否する。
+    _, _, signature = signed.rpartition(".")
+    assert load_next_token(f"n2.other-token.{signature}", "secret") is None
+    # 旧形式（ユーザー入カのパスを直接入れた署名値）は受け付けない。
+    assert load_next_token("/guilds/1/settings.abc123", "secret") is None
+
+
+def test_new_next_token_is_urlsafe_and_random():
+    tokens = {new_next_token() for _ in range(20)}
+    assert len(tokens) == 20
+    assert all(
+        set(token) <= set("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_") for token in tokens
+    )
+    assert all("." not in token for token in tokens)
+
+
+def test_load_next_token_rejects_delimiters_newlines_and_malformed_values():
+    # 改行・区切り文字を含む値（改ざん・旧形式）でも例外にせず None を返す。
+    for value in (
+        "n2.a;b.c",
+        "n2.a\r\nb.c",
+        "n2.abc.\r\n",
+        "n2..signature",
+        "n2.onlytwo",
+        "n2.a.b.c",
+        "s2.token.signature",
+    ):
+        assert load_next_token(value, "secret") is None
+
+
+def test_load_next_token_non_ascii_signature_does_not_raise():
+    assert load_next_token("n2.abc123.署名é", "secret") is None
+    assert load_next_token("n2.署名.abc", "secret") is None
 
 
 def test_load_session_id_roundtrip():

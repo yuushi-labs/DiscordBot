@@ -15,15 +15,12 @@ from web.auth import (
     LEGACY_NEXT_COOKIE_NAME,
     LEGACY_STATE_COOKIE_NAME,
     NEXT_COOKIE_NAME,
-    NEXT_TTL_SECONDS,
     STATE_COOKIE_NAME,
     Session,
-    load_next_path,
     load_session_id,
     manageable_guilds,
     new_state,
     safe_next,
-    sign_next_path,
     sign_session_id,
     state_is_valid,
     trimmed_guilds,
@@ -66,7 +63,7 @@ def create_router(deps: WebDeps) -> APIRouter:
         if next is not None:
             next_path = safe_next(next)
         elif resume:
-            next_path = load_next_path(request.cookies.get(NEXT_COOKIE_NAME), app.state.session_secret) or "/"
+            next_path = deps.current_next_path(request) or "/"
         else:
             next_path = "/"
         response = templates.TemplateResponse(
@@ -93,21 +90,10 @@ def create_router(deps: WebDeps) -> APIRouter:
         state = new_state()
         response = RedirectResponse(oauth.authorize_url(state), status_code=302)
         response.set_cookie(STATE_COOKIE_NAME, state, **state_cookie_kwargs(request))
-        target = safe_next(next)
-        if target != "/" and app.state.session_secret:
-            response.set_cookie(
-                NEXT_COOKIE_NAME,
-                sign_next_path(target, app.state.session_secret),
-                max_age=NEXT_TTL_SECONDS,
-                httponly=True,
-                samesite="lax",
-                secure=cookie_secure(request),
-                path="/",
-            )
-        else:
-            # 戻り先がルート、または署名鍵が未解決なら、前回の戻り先を残さない。
-            # 未ログイン時の戻り先は、ログイン画面のリンクが `?next=` で明示的に引き継ぐ。
-            response.delete_cookie(NEXT_COOKIE_NAME, path="/", secure=cookie_secure(request))
+        # 戻り先はサーバー側に一時保存し、Cookie には署名付きトークンだけを入れる
+        # （ユーザー入力のパスを Cookie に載せない）。ルート・不正値・署名鍵未解決なら Cookie を消す。
+        # 未ログイン時の戻り先は、ログイン画面のリンクが `?next=` で明示的に引き継ぐ。
+        deps.issue_next_cookie(request, response, next)
         response.delete_cookie(LEGACY_NEXT_COOKIE_NAME, path="/", secure=cookie_secure(request))
         logger.info("Discord の認可画面へリダイレクトします（%s）", auth_log_context(request))
         return response
@@ -167,7 +153,11 @@ def create_router(deps: WebDeps) -> APIRouter:
         session_id = await store_session(request, session)
         cookie_value = sign_session_id(session_id, app.state.session_secret)
         # ログイン前に開こうとしていたページへ戻す（安全な相対パスだけ）。
-        response = _redirect(safe_next(load_next_path(request.cookies.get(NEXT_COOKIE_NAME), app.state.session_secret)))
+        # 戻り先は、署名を検証したトークンからサーバー側の一時保存を引く（使い捨て）。
+        next_token = deps.next_cookie_token(request)
+        target = deps.resolve_next_path(next_token)
+        deps.forget_next_path(next_token)
+        response = _redirect(safe_next(target))
         response.delete_cookie(STATE_COOKIE_NAME, path="/", secure=cookie_secure(request))
         response.delete_cookie(LEGACY_STATE_COOKIE_NAME, path="/", secure=cookie_secure(request))
         response.delete_cookie(NEXT_COOKIE_NAME, path="/", secure=cookie_secure(request))
