@@ -2047,8 +2047,8 @@ def test_welcome_api_rejects_wrong_types(seeded):
         )
 
 
-def test_security_headers_are_present():
-    app = create_app(settings=WebSettings(db_path=Path("/tmp/unused.db")), oauth_client=FakeOAuth())
+def test_security_headers_are_present(tmp_path):
+    app = create_app(settings=WebSettings(db_path=tmp_path / "unused.db"), oauth_client=FakeOAuth())
     with TestClient(app) as client:
         response = client.get("/login")
     assert response.headers["X-Frame-Options"] == "DENY"
