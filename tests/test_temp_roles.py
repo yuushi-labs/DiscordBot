@@ -187,3 +187,67 @@ async def test_purge_finished_removes_only_old_finished_rows(db):
     assert deleted == 1
     assert await temp_roles.get_role(db, revoked.id) is None
     assert await temp_roles.get_role(db, active.id) is not None
+
+
+async def test_grant_reactivates_failed_row_and_expire_now_retries_it(db, monkeypatch):
+    monkeypatch.setattr(temp_roles, "MAX_ATTEMPTS", 1)
+    row = await temp_roles.grant(db, guild_id=1, user_id=10, role_id=100, granted_by=7, duration_seconds=60, now=NOW)
+    failed = await temp_roles.record_failure(db, row.id, "HTTP 500", now=_later(60))
+    assert failed is not None and failed.status == temp_roles.STATUS_FAILED
+    assert await temp_roles.get_latest_failed(db, 1, 10, 100) is not None
+
+    # 付与し直すと同じ行を有効へ戻す（新しい行を作らず失敗の記録を整理する）。
+    revived = await temp_roles.grant(
+        db, guild_id=1, user_id=10, role_id=100, granted_by=8, duration_seconds=600, now=_later(120)
+    )
+    assert revived.id == row.id
+    assert revived.status == temp_roles.STATUS_ACTIVE
+    assert revived.attempts == 0
+    assert revived.last_error == ""
+    assert revived.revoked_at is None
+    assert await temp_roles.get_latest_failed(db, 1, 10, 100) is None
+    assert [r.id for r in await temp_roles.list_active(db, 1)] == [row.id]
+
+    # 失敗したままの行も expire_now で有効へ戻してすぐ期限切れにできる（再試行）。
+    await temp_roles.record_failure(db, row.id, "HTTP 500", now=_later(700))
+    assert (await temp_roles.get_role(db, row.id)).status == temp_roles.STATUS_FAILED  # type: ignore[union-attr]
+    retried = await temp_roles.expire_now(db, 1, row.id, now=_later(800))
+    assert retried is not None
+    assert retried.status == temp_roles.STATUS_ACTIVE
+    assert [r.id for r in await temp_roles.due_roles(db, now=_later(800))] == [row.id]
+
+
+async def test_mark_revoked_respects_expected_expiry_and_allow_failed(db, monkeypatch):
+    monkeypatch.setattr(temp_roles, "MAX_ATTEMPTS", 1)
+    row = await temp_roles.grant(db, guild_id=1, user_id=10, role_id=100, granted_by=7, duration_seconds=60, now=NOW)
+    old_expiry = row.expires_at
+    extended = await temp_roles.grant(
+        db, guild_id=1, user_id=10, role_id=100, granted_by=7, duration_seconds=600, now=_later(1)
+    )
+    assert extended.expires_at != old_expiry
+    # 古い期限で閉じようとしても、延長後の記録は閉じない。
+    assert await temp_roles.mark_revoked(db, row.id, now=_later(60), expected_expires_at=old_expiry) is False
+    assert (await temp_roles.get_role(db, row.id)).status == temp_roles.STATUS_ACTIVE  # type: ignore[union-attr]
+
+    failed = await temp_roles.record_failure(db, row.id, "x", now=_later(700))
+    assert failed is not None and failed.status == temp_roles.STATUS_FAILED
+    assert await temp_roles.mark_revoked(db, row.id, allow_failed=False) is False
+    assert await temp_roles.mark_revoked(db, row.id, allow_failed=True) is True
+    assert (await temp_roles.get_role(db, row.id)).status == temp_roles.STATUS_REVOKED  # type: ignore[union-attr]
+
+
+async def test_role_ids_for_user_includes_active_and_failed(db, monkeypatch):
+    monkeypatch.setattr(temp_roles, "MAX_ATTEMPTS", 1)
+    active = await temp_roles.grant(db, guild_id=1, user_id=10, role_id=100, granted_by=7, duration_seconds=60, now=NOW)
+    failed = await temp_roles.grant(db, guild_id=1, user_id=10, role_id=101, granted_by=7, duration_seconds=60, now=NOW)
+    await temp_roles.record_failure(db, failed.id, "x", now=_later(61))
+    revoked = await temp_roles.grant(
+        db, guild_id=1, user_id=10, role_id=102, granted_by=7, duration_seconds=60, now=NOW
+    )
+    await temp_roles.mark_revoked(db, revoked.id, now=_later(1))
+    await temp_roles.grant(db, guild_id=1, user_id=11, role_id=103, granted_by=7, duration_seconds=60, now=NOW)
+
+    assert await temp_roles.role_ids_for_user(db, 1, 10) == {100, 101}
+    assert await temp_roles.role_ids_for_user(db, 1, 10, include_failed=False) == {100}
+    assert await temp_roles.role_ids_for_user(db, 2, 10) == set()
+    assert active.id  # 使って明示

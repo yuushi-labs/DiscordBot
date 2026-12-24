@@ -39,8 +39,11 @@ STATUS_LABELS: dict[str, str] = {
     STATUS_FAILED: "剥離に失敗",
 }
 
-# 剥離に失敗したときの再試行回数と待ち時間（1 分 → 2 分 → 4 分 → 8 分 → 上限）。
-MAX_ATTEMPTS = 5
+# 剥離に失敗したときの再試行回数と待ち時間（1 分 → 2 分 → … → 上限 1 時間）。
+# 48 回 × 最大 1 時間で約 45 時間は再試行を続ける（短時間の障害で権限が残り続けないように）。
+# 上限に達したものは `failed` として残し、Web の「もう一度剥離する」や `/role temp remove`・
+# `/role temp add` から再試行・引き継ぎができる。
+MAX_ATTEMPTS = 48
 RETRY_BASE_SECONDS = 60
 RETRY_MAX_SECONDS = 3600
 
@@ -335,6 +338,43 @@ async def get_active(db: Database, guild_id: int, user_id: int, role_id: int) ->
     return _role_row(row) if row is not None else None
 
 
+async def get_latest_failed(db: Database, guild_id: int, user_id: int, role_id: int) -> TempRole | None:
+    """その人・そのロールで剥離に失敗したまま残っている最新の記録を返す。"""
+    async with db.read() as conn:
+        cursor = await conn.execute(
+            "SELECT * FROM temp_roles WHERE guild_id = ? AND user_id = ? AND role_id = ? AND status = ?"
+            " ORDER BY id DESC LIMIT 1",
+            (int(guild_id), int(user_id), int(role_id), STATUS_FAILED),
+        )
+        row = await cursor.fetchone()
+        await cursor.close()
+    return _role_row(row) if row is not None else None
+
+
+async def role_ids_for_user(
+    db: Database,
+    guild_id: int,
+    user_id: int,
+    *,
+    include_failed: bool = True,
+) -> set[int]:
+    """その人が持つ有効（と失敗中）の期限付きロールの ID 集合。
+
+    スティッキーロールが退出時にロールを保存するとき、期限付きロールを保存すると
+    退出→再参加で期限を無視して復元されてしまうため、除外に使う。
+    """
+    statuses = (STATUS_ACTIVE, STATUS_FAILED) if include_failed else (STATUS_ACTIVE,)
+    placeholders = ", ".join("?" for _ in statuses)
+    async with db.read() as conn:
+        cursor = await conn.execute(
+            f"SELECT role_id FROM temp_roles WHERE guild_id = ? AND user_id = ? AND status IN ({placeholders})",
+            (int(guild_id), int(user_id), *statuses),
+        )
+        rows = await cursor.fetchall()
+        await cursor.close()
+    return {int(row["role_id"]) for row in rows}
+
+
 async def list_active(
     db: Database,
     guild_id: int,
@@ -424,6 +464,26 @@ async def grant(
         existing_row = await cursor.fetchone()
         await cursor.close()
         if existing_row is None:
+            # 剥離に失敗したままの記録があれば、新しい行を作らずに有効へ戻す（同じ人・同じロール）。
+            cursor = await conn.execute(
+                "SELECT * FROM temp_roles WHERE guild_id = ? AND user_id = ? AND role_id = ? AND status = ?"
+                " ORDER BY id DESC LIMIT 1",
+                (int(guild_id), int(user_id), int(role_id), STATUS_FAILED),
+            )
+            failed_row = await cursor.fetchone()
+            await cursor.close()
+            if failed_row is not None:
+                row_id = int(failed_row["id"])
+                await conn.execute(
+                    "UPDATE temp_roles SET status = ?, granted_by = ?, granted_at = ?, expires_at = ?, attempts = 0,"
+                    " last_attempt_at = NULL, next_attempt_at = NULL, last_error = '', revoked_at = NULL"
+                    " WHERE id = ?",
+                    (STATUS_ACTIVE, int(granted_by), now_iso, expires_iso, row_id),
+                )
+                recorded = await get_role(db, row_id)
+                if recorded is None:  # pragma: no cover - 直前に書いた行が読めない異常時のみ
+                    raise RuntimeError("期限付きロールの記録を保存できませんでした。")
+                return recorded
             cursor = await conn.execute(
                 "SELECT COUNT(*) AS n FROM temp_roles WHERE guild_id = ? AND status = ?",
                 (int(guild_id), STATUS_ACTIVE),
@@ -497,14 +557,33 @@ async def due_roles(db: Database, *, now: datetime | None = None, limit: int = 5
     return [_role_row(row) for row in rows]
 
 
-async def mark_revoked(db: Database, row_id: int, *, now: datetime | None = None) -> bool:
-    """剥離できた記録を `revoked` にする（有効な行だけ。返り値は更新できたか）。"""
+async def mark_revoked(
+    db: Database,
+    row_id: int,
+    *,
+    now: datetime | None = None,
+    expected_expires_at: str | None = None,
+    allow_failed: bool = False,
+) -> bool:
+    """剥離できた記録を `revoked` にする（有効な行だけ。返り値は更新できたか）。
+
+    `expected_expires_at` を渡すと、期限延長（付与し直し）で `expires_at` が変わっていない
+    行だけを閉じる（古いスナップショットで延長後の記録を閉じない）。`allow_failed=True` は
+    剥離に失敗して残っている記録を手動で片付けるときだけ使う。
+    """
     moment = now or _now()
+    status_sql = "(status = ? OR status = ?)" if allow_failed else "status = ?"
+    params: list[Any] = [STATUS_REVOKED, _iso(moment), int(row_id), STATUS_ACTIVE]
+    if allow_failed:
+        params.append(STATUS_FAILED)
+    if expected_expires_at is not None:
+        status_sql += " AND expires_at = ?"
+        params.append(str(expected_expires_at))
     async with db.transaction() as conn:
         cursor = await conn.execute(
-            "UPDATE temp_roles SET status = ?, revoked_at = ?, last_error = '', next_attempt_at = NULL"
-            " WHERE id = ? AND status = ?",
-            (STATUS_REVOKED, _iso(moment), int(row_id), STATUS_ACTIVE),
+            f"UPDATE temp_roles SET status = ?, revoked_at = ?, last_error = '', next_attempt_at = NULL"
+            f" WHERE id = ? AND {status_sql}",  # noqa: S608 - 条件は上の固定文字列だけ
+            tuple(params),
         )
         updated = cursor.rowcount > 0
         await cursor.close()
@@ -555,8 +634,9 @@ async def expire_now(db: Database, guild_id: int, row_id: int, *, now: datetime 
     moment = now or _now()
     async with db.transaction() as conn:
         cursor = await conn.execute(
-            "UPDATE temp_roles SET expires_at = ?, next_attempt_at = NULL WHERE id = ? AND guild_id = ? AND status = ?",
-            (_iso(moment), int(row_id), int(guild_id), STATUS_ACTIVE),
+            "UPDATE temp_roles SET expires_at = ?, next_attempt_at = NULL, attempts = 0, last_error = '',"
+            " status = ?, revoked_at = NULL WHERE id = ? AND guild_id = ? AND status IN (?, ?)",
+            (_iso(moment), STATUS_ACTIVE, int(row_id), int(guild_id), STATUS_ACTIVE, STATUS_FAILED),
         )
         updated = cursor.rowcount > 0
         await cursor.close()

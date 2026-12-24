@@ -19,7 +19,10 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 
@@ -64,6 +67,37 @@ LOOP_INTERVAL_SECONDS = 20
 
 class RevokeBlocked(Exception):
     """Bot の権限・階層の理由で剥離できないときの内部例外（再試行の対象にする）。"""
+
+
+class _KeyLock:
+    """(ギルド, ユーザー, ロール) ごとのロックと、それを使っている（待っている）人数。"""
+
+    def __init__(self) -> None:
+        self.lock = asyncio.Lock()
+        self.users = 0
+
+
+def target_hierarchy_problem(
+    guild: discord.Guild,
+    actor: discord.abc.User | discord.Member,
+    target: discord.Member,
+) -> str | None:
+    """実行者が対象メンバーを操作できる階層か（自分自身は許可する）。
+
+    実行者より上位（同じ位置を含む）のメンバーとサーバー所有者は対象にしない。
+    サーバー所有者と自分自身は例外（Discord の階層制約と同じ）。
+    """
+    if not isinstance(actor, discord.Member):
+        return "この操作はサーバー内でのみ行えます。"
+    if target.id == actor.id:
+        return None
+    if actor.id == guild.owner_id:
+        return None
+    if target.id == guild.owner_id:
+        return "サーバー所有者は対象にできません。"
+    if target.top_role.position >= actor.top_role.position:
+        return f"{target.mention} はあなたの最上位ロール（`{actor.top_role.name}`）以上にいるため操作できません。"
+    return None
 
 
 # 終わった記録の掃除は 20 秒 × 180 = 1 時間ごと。
@@ -120,6 +154,19 @@ async def resolve_member(guild: discord.Guild, user: discord.abc.User | discord.
         return await guild.fetch_member(user_id)
     except discord.HTTPException:
         return None
+
+
+async def _member_has_role(guild: discord.Guild, member: discord.Member, role_id: int) -> bool | None:
+    """Discord から取り直してそのロールを持っているかを返す（取得できなければ `None`）。
+
+    付与の API が例外で落ちたとき、実際には付与されていた可能性を確認するために使う。
+    キャッシュの `member` は更新前の写しなので使わない。
+    """
+    try:
+        fresh = await guild.fetch_member(member.id)
+    except discord.HTTPException:
+        return None
+    return any(held.id == role_id for held in fresh.roles)
 
 
 async def record_audit_event(
@@ -193,6 +240,25 @@ class TempRoles(commands.Cog):
     def __init__(self, bot: DiscordBot) -> None:
         self.bot = bot
         self._loop_count = 0
+        # 付与・取り消し・期限切れ剥離を (ギルド, ユーザー, ロール) 単位で直列化する。
+        # Discord API 呼び出しを挟む処理どうしが割り込み、延長した記録を古い処理が閉じるのを防ぐ。
+        self._key_locks: dict[tuple[int, int, int], _KeyLock] = {}
+
+    @asynccontextmanager
+    async def _role_lock(self, guild_id: int, user_id: int, role_id: int) -> AsyncIterator[None]:
+        key = (int(guild_id), int(user_id), int(role_id))
+        entry = self._key_locks.get(key)
+        if entry is None:
+            entry = _KeyLock()
+            self._key_locks[key] = entry
+        entry.users += 1
+        try:
+            async with entry.lock:
+                yield
+        finally:
+            entry.users -= 1
+            if entry.users <= 0 and self._key_locks.get(key) is entry:
+                del self._key_locks[key]
 
     async def cog_load(self) -> None:
         # Cog をリロードしたとき（`on_ready` はもう来ない）も回収ループを再開する。
@@ -249,48 +315,49 @@ class TempRoles(commands.Cog):
                 await self._fail(db, row, "Bot がこのサーバーに参加していません。", now=moment)
                 failed += 1
                 continue
-            try:
-                await self._revoke_one(db, guild, row, now=moment)
-                revoked += 1
-            except RevokeBlocked as error:
-                await self._fail(db, row, str(error), now=moment)
-                failed += 1
-            except discord.NotFound:
-                # メンバーもロールもすでに無い → 剥離は完了しているものとして閉じる。
-                await temp_service.mark_revoked(db, row.id, now=moment)
-                revoked += 1
-                await self._record_event(
-                    db,
-                    row.guild_id,
-                    event_type="temp_role_revoked",
-                    actor_id=self.bot.user.id if self.bot.user is not None else None,
-                    actor_name=str(self.bot.user) if self.bot.user is not None else "Moriq",
-                    target_id=row.user_id,
-                    detail={
-                        "summary": "期限切れの期限付きロールを完了しました（対象がすでに退出・削除済み）。",
-                        "role": f"`{row.role_id}`",
-                    },
-                )
-            except discord.Forbidden:
-                await self._fail(
-                    db,
-                    row,
-                    "Bot に「ロールの管理」権限がないか、ロールが Bot の最上位ロール以上です。",
-                    now=moment,
-                )
-                failed += 1
-            except discord.HTTPException as error:
-                await self._fail(
-                    db,
-                    row,
-                    f"Discord API のエラー（HTTP {getattr(error, 'status', '?')}）",
-                    now=moment,
-                )
-                failed += 1
-            except Exception as error:  # noqa: BLE001 - 1 件の失敗でループ全体を止めない
-                logger.exception("期限付きロールの剥離で想定外のエラーが発生しました id=%s", row.id)
-                await self._fail(db, row, f"想定外のエラー: {error}", now=moment)
-                failed += 1
+            async with self._role_lock(row.guild_id, row.user_id, row.role_id):
+                try:
+                    if await self._revoke_one(db, guild, row, now=moment):
+                        revoked += 1
+                except RevokeBlocked as error:
+                    await self._fail(db, row, str(error), now=moment)
+                    failed += 1
+                except discord.NotFound:
+                    # メンバーもロールもすでに無い → 剥離は完了しているものとして閉じる。
+                    if await temp_service.mark_revoked(db, row.id, now=moment, expected_expires_at=row.expires_at):
+                        revoked += 1
+                        await self._record_event(
+                            db,
+                            row.guild_id,
+                            event_type="temp_role_revoked",
+                            actor_id=self.bot.user.id if self.bot.user is not None else None,
+                            actor_name=str(self.bot.user) if self.bot.user is not None else "Moriq",
+                            target_id=row.user_id,
+                            detail={
+                                "summary": "期限切れの期限付きロールを完了しました（対象がすでに退出・削除済み）。",
+                                "role": f"`{row.role_id}`",
+                            },
+                        )
+                except discord.Forbidden:
+                    await self._fail(
+                        db,
+                        row,
+                        "Bot に「ロールの管理」権限がないか、ロールが Bot の最上位ロール以上です。",
+                        now=moment,
+                    )
+                    failed += 1
+                except discord.HTTPException as error:
+                    await self._fail(
+                        db,
+                        row,
+                        f"Discord API のエラー（HTTP {getattr(error, 'status', '?')}）",
+                        now=moment,
+                    )
+                    failed += 1
+                except Exception as error:  # noqa: BLE001 - 1 件の失敗でループ全体を止めない
+                    logger.exception("期限付きロールの剥離で想定外のエラーが発生しました id=%s", row.id)
+                    await self._fail(db, row, f"想定外のエラー: {error}", now=moment)
+                    failed += 1
         return {"revoked": revoked, "failed": failed}
 
     async def _revoke_one(
@@ -300,47 +367,61 @@ class TempRoles(commands.Cog):
         row: temp_service.TempRole,
         *,
         now: datetime,
-    ) -> None:
-        """1 件の期限付きロールを剥離する（剥離できたら `revoked` にする）。"""
+    ) -> bool:
+        """1 件の期限付きロールを剥離する（実際に閉じたときだけ `True`）。
+
+        ロックを持った状態で最新の記録を読み直し、期限が延長されていない・まだ有効な
+        記録のときだけ剥離する。閉じる更新も `expires_at` が変わっていない条件付きで行う。
+        """
+        latest = await temp_service.get_role(db, row.id)
+        if latest is None or latest.status != temp_service.STATUS_ACTIVE:
+            return False
+        expires = temp_service.parse_iso(latest.expires_at)
+        if expires is None or expires > now:
+            # 待っている間に期限を延長された（付与し直し）・まだ期限が来ていない。
+            return False
         me = guild.me
         if me is None or not getattr(me.guild_permissions, "manage_roles", False):
             raise RevokeBlocked("Bot に「ロールの管理」権限がありません。")
-        role = guild.get_role(row.role_id)
+        role = guild.get_role(latest.role_id)
         if role is None:
             # ロールが削除されていれば剥離するものは無い。
-            await temp_service.mark_revoked(db, row.id, now=now)
-            return
+            return await temp_service.mark_revoked(db, latest.id, now=now, expected_expires_at=latest.expires_at)
         if role.is_default() or role.managed:
             raise RevokeBlocked("このロールは Bot では外せません（@everyone または外部連携のロール）。")
         if role.position >= me.top_role.position:
             raise RevokeBlocked(f"ロールが Bot の最上位ロール（{me.top_role.name}）以上です。")
-        member = guild.get_member(row.user_id)
+        member = guild.get_member(latest.user_id)
         if member is None:
             try:
-                member = await guild.fetch_member(row.user_id)
+                member = await guild.fetch_member(latest.user_id)
             except discord.NotFound:
                 # メンバーが退出済み：ロールはもう付いていないので完了にする。
-                await temp_service.mark_revoked(db, row.id, now=now)
-                return
+                return await temp_service.mark_revoked(db, latest.id, now=now, expected_expires_at=latest.expires_at)
         if all(held.id != role.id for held in member.roles):
             # Discord 側で既に手動で外されている。
-            await temp_service.mark_revoked(db, row.id, now=now)
-            return
+            return await temp_service.mark_revoked(db, latest.id, now=now, expected_expires_at=latest.expires_at)
         await member.remove_roles(role, reason=REVOKE_REASON)
-        await temp_service.mark_revoked(db, row.id, now=now)
+        if not await temp_service.mark_revoked(db, latest.id, now=now, expected_expires_at=latest.expires_at):
+            logger.warning(
+                "期限付きロールを剥離しましたが、記録は別の操作で更新されていたため閉じませんでした id=%s",
+                latest.id,
+            )
+            return False
         await self._record_event(
             db,
-            row.guild_id,
+            latest.guild_id,
             event_type="temp_role_revoked",
             actor_id=self.bot.user.id if self.bot.user is not None else None,
             actor_name=str(self.bot.user) if self.bot.user is not None else "Moriq",
-            target_id=row.user_id,
+            target_id=latest.user_id,
             target_name=str(member),
             detail={
                 "summary": "期限切れの期限付きロールを剥離しました。",
                 "role": role.name,
             },
         )
+        return True
 
     async def _fail(
         self,
@@ -612,6 +693,9 @@ class TempRoles(commands.Cog):
                 embed=error_embed("付与できません", "Bot に期限付きロールは付与できません。"), mention_author=False
             )
             return
+        if problem := target_hierarchy_problem(guild, actor, member):
+            await ctx.reply(embed=error_embed("付与できません", problem), mention_author=False)
+            return
         fresh_role = guild.get_role(role.id)
         if fresh_role is None:
             await ctx.reply(
@@ -638,52 +722,65 @@ class TempRoles(commands.Cog):
         except ValueError as error:
             await ctx.reply(embed=error_embed("期間を確認してください", str(error)), mention_author=False)
             return
-        existing = await temp_service.get_active(db, guild.id, member.id, fresh_role.id)
-        already_has_role = any(held.id == fresh_role.id for held in member.roles)
-        if existing is None and already_has_role:
-            await ctx.reply(
-                embed=error_embed(
-                    "付与できません",
-                    f"{member.mention} はすでに {fresh_role.mention} を持っています（期限付きロールとして登録されていません）。\n"
-                    "期限付きにする場合は、いったんロールを外してから付与してください。",
-                ),
-                mention_author=False,
-            )
-            return
-        try:
-            row = await temp_service.grant(
-                db,
-                guild_id=guild.id,
-                user_id=member.id,
-                role_id=fresh_role.id,
-                granted_by=ctx.author.id,
-                duration_seconds=seconds,
-            )
-        except ValueError as error:
-            await ctx.reply(embed=error_embed("付与できません", str(error)), mention_author=False)
-            return
-        reason_text = f"{GRANT_REASON}（{duration_service.format_duration(seconds)}・実行者: {ctx.author}）"
-        if reason:
-            reason_text += f": {reason[:200]}"
-        if not already_has_role:
-            try:
-                await member.add_roles(fresh_role, reason=reason_text[:512])
-            except discord.HTTPException:
-                logger.exception(
-                    "期限付きロールの付与に失敗しました guild=%s user=%s role=%s",
-                    guild.id,
-                    member.id,
-                    fresh_role.id,
-                )
-                # 記録を戻す（実際には付いていないロールを後で剥離しようとしない）。
-                await temp_service.mark_revoked(db, row.id)
+        # 同じ (ギルド, ユーザー, ロール) の付与・取り消し・期限切れ剥離と直列化する
+        # （延長した記録を、古い期限切れ処理が閉じてしまうのを防ぐ）。
+        async with self._role_lock(guild.id, member.id, fresh_role.id):
+            existing = await temp_service.get_active(db, guild.id, member.id, fresh_role.id)
+            failed = await temp_service.get_latest_failed(db, guild.id, member.id, fresh_role.id)
+            already_has_role = any(held.id == fresh_role.id for held in member.roles)
+            if existing is None and failed is None and already_has_role:
                 await ctx.reply(
                     embed=error_embed(
-                        "付与できません", "ロールを付与できませんでした（Bot の権限やロールの位置を確認してください）。"
+                        "付与できません",
+                        f"{member.mention} はすでに {fresh_role.mention} を持っています（期限付きロールとして登録されていません）。\n"
+                        "期限付きにする場合は、いったんロールを外してから付与してください。",
                     ),
                     mention_author=False,
                 )
                 return
+            new_record = existing is None and failed is None
+            try:
+                row = await temp_service.grant(
+                    db,
+                    guild_id=guild.id,
+                    user_id=member.id,
+                    role_id=fresh_role.id,
+                    granted_by=ctx.author.id,
+                    duration_seconds=seconds,
+                )
+            except ValueError as error:
+                await ctx.reply(embed=error_embed("付与できません", str(error)), mention_author=False)
+                return
+            reason_text = f"{GRANT_REASON}（{duration_service.format_duration(seconds)}・実行者: {ctx.author}）"
+            if reason:
+                reason_text += f": {reason[:200]}"
+            if not already_has_role:
+                try:
+                    await member.add_roles(fresh_role, reason=reason_text[:512])
+                except discord.HTTPException:
+                    logger.exception(
+                        "期限付きロールの付与に失敗しました guild=%s user=%s role=%s",
+                        guild.id,
+                        member.id,
+                        fresh_role.id,
+                    )
+                    has_role = await _member_has_role(guild, member, fresh_role.id)
+                    if new_record and has_role is False:
+                        # 実際には付いていないと確認できたときだけ、新しく作った記録を閉じる。
+                        await temp_service.mark_revoked(db, row.id)
+                    # 付与されていた可能性がある・既存の記録を延長したときは有効のまま残す
+                    # （期限が来たら Discord の最新状態を見て剥離・完了する）。
+                    await ctx.reply(
+                        embed=error_embed(
+                            "付与できません",
+                            "ロールを付与できませんでした（Bot の権限やロールの位置を確認してください）。"
+                            if has_role is False
+                            else "ロールを付与したか確認できませんでした。期限が来たら自動で確認し、"
+                            "付いていれば剥離します。`/role temp list` で状態を確認できます。",
+                        ),
+                        mention_author=False,
+                    )
+                    return
         embed = success_embed(
             "期限付きロールを付与しました",
             f"{member.mention} に {fresh_role.mention} を付けました。\n期限: {_expiry_text(row.expires_at)}",
@@ -723,43 +820,59 @@ class TempRoles(commands.Cog):
                 mention_author=False,
             )
             return
-        active = await temp_service.get_active(db, guild.id, member.id, role.id)
-        if active is None:
-            await ctx.reply(
-                embed=error_embed(
-                    "取り消せません", "このメンバー・このロールの有効な期限付きロールは登録されていません。"
-                ),
-                mention_author=False,
-            )
-            return
-        fresh_role = guild.get_role(role.id)
-        if fresh_role is not None and any(held.id == fresh_role.id for held in member.roles):
-            problem = role_assign_problem(guild, fresh_role, actor=None, allow_dangerous=True)
-            if problem:
-                await ctx.reply(
-                    embed=error_embed("取り消せません", public_problem(problem)),
-                    mention_author=False,
-                )
-                return
-            try:
-                await member.remove_roles(fresh_role, reason=MANUAL_REVOKE_REASON)
-            except discord.HTTPException:
-                logger.exception(
-                    "期限付きロールの取り消しに失敗しました guild=%s user=%s role=%s",
-                    guild.id,
-                    member.id,
-                    fresh_role.id,
-                )
+        async with self._role_lock(guild.id, member.id, role.id):
+            record = await temp_service.get_active(db, guild.id, member.id, role.id)
+            if record is None:
+                # 剥離に失敗したまま残っている記録も、手動なら片付けられる。
+                record = await temp_service.get_latest_failed(db, guild.id, member.id, role.id)
+            if record is None:
                 await ctx.reply(
                     embed=error_embed(
-                        "取り消せません",
-                        "ロールを外せませんでした（Bot の権限やロールの位置を確認してください）。"
-                        "記録は残っているため、期限が来たら自動で剥離を再試行します。",
+                        "取り消せません", "このメンバー・このロールの有効な期限付きロールは登録されていません。"
                     ),
                     mention_author=False,
                 )
                 return
-        await temp_service.mark_revoked(db, active.id)
+            if problem := target_hierarchy_problem(guild, actor, member):
+                await ctx.reply(embed=error_embed("取り消せません", problem), mention_author=False)
+                return
+            fresh_role = guild.get_role(role.id)
+            if fresh_role is not None and any(held.id == fresh_role.id for held in member.roles):
+                # 剥離も実行者・Bot の階層を確認する（危険な権限になったロールは外せる）。
+                problem = role_assign_problem(guild, fresh_role, actor=actor, allow_dangerous=True)
+                if problem:
+                    await ctx.reply(
+                        embed=error_embed("取り消せません", public_problem(problem)),
+                        mention_author=False,
+                    )
+                    return
+                try:
+                    await member.remove_roles(fresh_role, reason=MANUAL_REVOKE_REASON)
+                except discord.HTTPException:
+                    logger.exception(
+                        "期限付きロールの取り消しに失敗しました guild=%s user=%s role=%s",
+                        guild.id,
+                        member.id,
+                        fresh_role.id,
+                    )
+                    await ctx.reply(
+                        embed=error_embed(
+                            "取り消せません",
+                            "ロールを外せませんでした（Bot の権限やロールの位置を確認してください）。"
+                            "記録は残っているため、期限が来たら自動で剥離を再試行します。",
+                        ),
+                        mention_author=False,
+                    )
+                    return
+            if not await temp_service.mark_revoked(db, record.id, allow_failed=True):
+                await ctx.reply(
+                    embed=error_embed(
+                        "取り消せません",
+                        "記録がほかの操作で更新されました。`/role temp list` で状態を確認してください。",
+                    ),
+                    mention_author=False,
+                )
+                return
         await ctx.reply(
             embed=success_embed(
                 "期限付きロールを取り消しました",

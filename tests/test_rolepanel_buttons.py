@@ -206,3 +206,47 @@ async def test_rolepanel_embed_shows_style_and_button_default_text():
     assert "ボタン" in built.description
     values = {f.name: f.value for f in built.fields}
     assert values["操作方式"] == embed["button"]
+
+
+async def test_press_slot_refuses_when_button_label_is_stale(bot):
+    """Web 保存などでメッセージが古いまま（並びが変わった）ときは、違うロールを配らず拒否する。"""
+    role_a = _role(50)
+    role_b = _role(51)
+    guild = _guild([role_a, role_b])
+    member = _member()
+    member.roles = []
+    member.add_roles = AsyncMock()
+    panel = await _make_button_panel(bot)
+
+    # Web で並びを入れ替えた（DB は [51, 50]）が、画面のボタンは古い表示のまま（a="ロール50"）。
+    await rolepanel.update_panel(bot.db, panel.message_id, guild_id=1, role_ids=[51, 50])
+    interaction = _press_interaction(
+        user=member, guild=guild, db=bot.db, message_id=panel.message_id, slot="rolepanel:button:a"
+    )
+    interaction.message = SimpleNamespace(
+        id=panel.message_id,
+        components=[SimpleNamespace(children=[SimpleNamespace(custom_id="rolepanel:button:a", label="ロール50")])],
+    )
+    await RolePanelButtonView().press_slot(interaction)
+
+    member.add_roles.assert_not_awaited()
+    embed = interaction.response.send_message.await_args.kwargs["embed"]
+    assert "古くなって" in embed.title
+
+
+async def test_press_slot_accepts_when_button_label_matches(bot):
+    role_a = _role(50)
+    guild = _guild([role_a])
+    member = _member()
+    member.roles = []
+    member.add_roles = AsyncMock()
+    panel = await _make_button_panel(bot, role_ids=[50])
+    interaction = _press_interaction(
+        user=member, guild=guild, db=bot.db, message_id=panel.message_id, slot="rolepanel:button:a"
+    )
+    interaction.message = SimpleNamespace(
+        id=panel.message_id,
+        components=[SimpleNamespace(children=[SimpleNamespace(custom_id="rolepanel:button:a", label="ロール50")])],
+    )
+    await RolePanelButtonView().press_slot(interaction)
+    member.add_roles.assert_awaited_once_with(role_a, reason="ロールパネル")

@@ -859,11 +859,12 @@
 - **扱うテーブル**: `temp_role_settings` / `temp_roles`（スキーマ v40）。
 - **既定 OFF**: 設定行が無いギルドは既定値（`enabled=False`・`max_days=365`）を返し、`enabled` が 0 のあいだ `cogs/temp_roles.py` は付与コマンドを受け付けない。ただし付与済みの記録の期限切れ剥離は続ける（期限付きで配ったロールを永続化させない）。
 - **期間**: `parse_duration()` は `services/duration.py` を使い、下限 1 分・上限はギルドの `max_days`（1〜365 日）。
-- **剥離の失敗**: `record_failure()` が `attempts` を +1 し、指数バックオフ（60 秒 → 最大 1 時間）で `next_attempt_at` を設定する。`MAX_ATTEMPTS = 5` に達したら `failed` にして残す（`list_failed()`）。
+- **剥離の失敗**: `record_failure()` が `attempts` を +1 し、指数バックオフ（60 秒 → 最大 1 時間）で `next_attempt_at` を設定する。`MAX_ATTEMPTS = 48`（最大 1 時間間隔で約 45 時間）に達したら `failed` にして残す（`list_failed()`）。`failed` の行は `grant()` で同じ行を有効へ戻し、`expire_now()` で再試行、`mark_revoked(allow_failed=True)` で手動片付けができる。剥離の完了は `mark_revoked(expected_expires_at=...)` で期限が変わっていない行だけを閉じる。
 - **掃除**: 終わった記録（`revoked` / `failed`）は 30 日より古いものを Cog のループが 1 時間ごとに消す（`purge_finished()`）。
 
 ## services/sticky_roles.py — スティッキーロール（退出→再参加時のロール自動復元）
 
+- **期限付きロールとの関係**: Cog の退出時の保存と復元で、`temp_roles.role_ids_for_user()` を使い、期限付きロール（有効・剥離失敗中）の記録がある役割は保存・復元しない（期限を無視して復元され、自動剥離が効かなくなるのを防ぐ）。
 - **機能概要**: ギルドごとの設定（ON/OFF・対象モード・対象/除外ロール・保持日数）と、退出時のロールのスナップショット（保存・取得・消費・期限切れ掃除・件数上限）を扱う。危険な権限・予約ロールなどの安全判定は Cog と `role_validation` が行い、この層は「保存された値から、いまの設定で復元してよい ID を選ぶ」純粋関数 `select_role_ids` を持つ。
 - **利用元**: `cogs/sticky_roles.py` / Web（`web/routes/stickyroles.py`）。
 - **扱うテーブル**: `sticky_role_settings` / `sticky_role_snapshots`。

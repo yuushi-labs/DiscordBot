@@ -75,6 +75,8 @@ def create_router(deps: WebDeps) -> APIRouter:
         snapshot = bot_bridge.find_guild(guild_id) if status["ready"] else None
         role_map = _snapshot_role_map(snapshot)
         active_rows = await temp_service.list_active(database, guild_id, limit=temp_service.LIST_LIMIT)
+        # 一覧は上限で切るが、件数は全件を数える（101 件以上でも「100 件」と誤って出さない）。
+        active_total = await temp_service.count_active(database, guild_id)
         failed_rows = await temp_service.list_failed(database, guild_id)
         active_views = [
             {
@@ -109,7 +111,9 @@ def create_router(deps: WebDeps) -> APIRouter:
             active="roles",
             settings=current,
             active_rows=active_views,
-            active_count=len(active_rows),
+            active_count=active_total,
+            active_shown=len(active_views),
+            list_limit=temp_service.LIST_LIMIT,
             failed_rows=failed_views,
             can_edit=can_edit_feature(guild, session),
             bot_online=snapshot is not None,
@@ -204,7 +208,7 @@ def create_router(deps: WebDeps) -> APIRouter:
     async def roles_expire(
         request: Request, guild_id: int, row_id: int, session: Session = Depends(page_session)
     ) -> Any:
-        """有効な期限付きロールの期限を「今」にして、Bot にすぐ剥離させる。"""
+        """期限付きロールの期限を「今」にして Bot にすぐ剥離させる（剥離に失敗した記録の再試行にも使う）。"""
         form = await request.form()
         check_csrf(request, session, dict(form))
         guild = await write_guild_access(session, guild_id)

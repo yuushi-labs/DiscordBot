@@ -356,3 +356,96 @@ def test_roles_page_shows_failed_rows(seeded, snapshot):  # noqa: F811
         page = client.get(f"/guilds/{GOOD_GUILD}/roles")
         assert "剥離に失敗したまま残っている" in page.text
         assert "ロールの管理" in page.text
+
+
+def test_roles_settings_form_stays_available_without_bot_manage_roles(seeded, snapshot):  # noqa: F811
+    """Bot に manage_roles が無くても、管理者は画面から無効にできる（フォームを隠さない）。"""
+    with TestClient(_app(seeded)) as client:
+        me = login(client)
+        enabled = client.post(
+            f"/guilds/{GOOD_GUILD}/roles/settings",
+            data={"csrf": me["csrf"], "revision": "0", "enabled": "1", "max_days": "30"},
+            follow_redirects=False,
+        )
+        assert "saved=1" in enabled.headers["location"]
+
+        # Bot の権限が失われた（manage_roles なし）状態。
+        no_perm = json.loads(json.dumps(SNAPSHOT))
+        no_perm["guilds"][0]["bot_permissions"] = 0
+        bot_bridge.set_snapshot(no_perm)
+        try:
+            page = client.get(f"/guilds/{GOOD_GUILD}/roles")
+            assert f'action="/guilds/{GOOD_GUILD}/roles/settings"' in page.text
+            assert "新しく有効にできません" in page.text
+            # 無効化はできる。
+            disabled = client.post(
+                f"/guilds/{GOOD_GUILD}/roles/settings",
+                data={"csrf": me["csrf"], "revision": "1", "max_days": "30"},
+                follow_redirects=False,
+            )
+            assert "saved=1" in disabled.headers["location"]
+            assert _settings(seeded).enabled is False
+            # OFF→ON は Bot の権限が無いので拒否される。
+            denied = client.post(
+                f"/guilds/{GOOD_GUILD}/roles/settings",
+                data={"csrf": me["csrf"], "revision": "2", "enabled": "1", "max_days": "30"},
+                follow_redirects=False,
+            )
+            assert "error=" in denied.headers["location"]
+            assert _settings(seeded).enabled is False
+        finally:
+            bot_bridge.set_snapshot(NO_BOT_SNAPSHOT)
+
+
+def test_roles_expire_retries_failed_record(seeded, snapshot):  # noqa: F811
+
+    async def seed(db: Database) -> int:
+        row = await temp_service.grant(
+            db, guild_id=GOOD_GUILD, user_id=777, role_id=ROLE_SAFE, granted_by=555, duration_seconds=60
+        )
+        moment = datetime.now(UTC) + timedelta(seconds=61)
+        for _ in range(temp_service.MAX_ATTEMPTS):
+            await temp_service.record_failure(db, row.id, "HTTP 500", now=moment)
+            moment += timedelta(seconds=120)
+        return row.id
+
+    row_id = _with_db(seeded, seed)
+    with TestClient(_app(seeded)) as client:
+        login(client)
+        page = client.get(f"/guilds/{GOOD_GUILD}/roles")
+        assert "剥離に失敗したまま残っている" in page.text
+        assert f"/guilds/{GOOD_GUILD}/roles/{row_id}/expire" in page.text
+        assert "もう一度剥離する" in page.text
+
+        me = login(client)
+        response = client.post(
+            f"/guilds/{GOOD_GUILD}/roles/{row_id}/expire",
+            data={"csrf": me["csrf"]},
+            follow_redirects=False,
+        )
+        assert "saved=expired" in response.headers["location"]
+        row = _with_db(seeded, lambda db: temp_service.get_role(db, row_id))
+        assert row is not None
+        assert row.status == temp_service.STATUS_ACTIVE
+        assert temp_service.remaining_seconds(row.expires_at, now=datetime.now(UTC)) == 0
+
+
+def test_roles_page_shows_total_active_count_beyond_list_limit(seeded, snapshot):  # noqa: F811
+
+    async def seed(db: Database) -> None:
+        for index in range(temp_service.LIST_LIMIT + 1):
+            await temp_service.grant(
+                db,
+                guild_id=GOOD_GUILD,
+                user_id=10000 + index,
+                role_id=ROLE_SAFE,
+                granted_by=555,
+                duration_seconds=3600,
+            )
+
+    _with_db(seeded, seed)
+    with TestClient(_app(seeded)) as client:
+        login(client)
+        page = client.get(f"/guilds/{GOOD_GUILD}/roles")
+        assert f"有効な期限付きロール（{temp_service.LIST_LIMIT + 1} 件）" in page.text
+        assert f"{temp_service.LIST_LIMIT} 件だけ表示しています" in page.text

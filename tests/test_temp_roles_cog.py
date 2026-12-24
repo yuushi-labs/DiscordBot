@@ -303,3 +303,174 @@ async def test_add_rejects_dangerous_role_and_reserved_role(bot):
     assert "付与できません" in ctx2.reply.await_args.kwargs["embed"].title
     target.add_roles.assert_not_awaited()
     assert await temp_service.count_active(bot.db, 1) == 0
+
+
+async def test_revoke_one_skips_when_role_was_extended(bot):
+    cog: TempRoles = bot.get_cog("TempRoles")
+    role = _role(50)
+    member = _member_with(7, roles=[role])
+    guild = _guild([role])
+    guild.id = 1
+    guild.members = [member]
+    guild.get_member = lambda member_id: next((m for m in guild.members if m.id == member_id), None)
+    await temp_service.update_settings(bot.db, 1, enabled=True, expected_revision=0)
+    stale = await temp_service.grant(
+        bot.db, guild_id=1, user_id=7, role_id=50, granted_by=7, duration_seconds=60, now=NOW
+    )
+    # 期限切れ処理が一覧を読んだあとに、付与し直しで期限が延長された。
+    await temp_service.grant(
+        bot.db, guild_id=1, user_id=7, role_id=50, granted_by=7, duration_seconds=3600, now=NOW + timedelta(seconds=10)
+    )
+
+    revoked = await cog._revoke_one(bot.db, guild, stale, now=NOW + timedelta(seconds=61))
+
+    assert revoked is False
+    member.remove_roles.assert_not_awaited()
+    stored = await temp_service.get_role(bot.db, stale.id)
+    assert stored is not None and stored.status == temp_service.STATUS_ACTIVE
+
+
+async def test_add_uncertain_grant_failure_keeps_active_record(bot):
+    cog: TempRoles = bot.get_cog("TempRoles")
+    role = _role(50)
+    guild = _guild([role])
+    guild.id = 1
+    actor = _member_with(1, top_position=100)
+    actor.guild_permissions = SimpleNamespace(administrator=False, manage_roles=True, manage_guild=True)
+    target = _member_with(7, roles=[])
+    target.add_roles = AsyncMock(
+        side_effect=discord.HTTPException(SimpleNamespace(status=500, reason="Server Error"), "boom")
+    )
+    guild.members = [actor, target]
+    guild.get_member = lambda member_id: next((m for m in guild.members if m.id == member_id), None)
+    guild.fetch_member = AsyncMock(
+        side_effect=discord.HTTPException(SimpleNamespace(status=500, reason="Server Error"), "boom")
+    )
+    await temp_service.update_settings(bot.db, 1, enabled=True, expected_revision=0)
+
+    ctx = _ctx(guild=guild, author=actor)
+    await cog.add.callback(cog, ctx, target, role, "1h", None)
+
+    embed = ctx.reply.await_args.kwargs["embed"]
+    assert "確認できません" in embed.description
+    # 付与された可能性があるので記録は有効のまま残す（期限が来たら Discord を見て剥離する）。
+    active = await temp_service.get_active(bot.db, 1, target.id, role.id)
+    assert active is not None
+
+
+async def test_add_confirmed_unapplied_failure_closes_new_record(bot):
+    cog: TempRoles = bot.get_cog("TempRoles")
+    role = _role(50)
+    guild = _guild([role])
+    guild.id = 1
+    actor = _member_with(1, top_position=100)
+    actor.guild_permissions = SimpleNamespace(administrator=False, manage_roles=True, manage_guild=True)
+    target = _member_with(7, roles=[])
+    target.add_roles = AsyncMock(
+        side_effect=discord.HTTPException(SimpleNamespace(status=500, reason="Server Error"), "boom")
+    )
+    guild.members = [actor, target]
+    guild.get_member = lambda member_id: next((m for m in guild.members if m.id == member_id), None)
+    fresh = _member_with(7, roles=[])  # Discord から取り直すと付いていない
+    guild.fetch_member = AsyncMock(return_value=fresh)
+    await temp_service.update_settings(bot.db, 1, enabled=True, expected_revision=0)
+
+    ctx = _ctx(guild=guild, author=actor)
+    await cog.add.callback(cog, ctx, target, role, "1h", None)
+
+    assert "付与できません" in ctx.reply.await_args.kwargs["embed"].title
+    assert await temp_service.get_active(bot.db, 1, target.id, role.id) is None
+
+
+async def test_add_reactivates_failed_record_when_member_still_has_role(bot, monkeypatch):
+    monkeypatch.setattr(temp_service, "MAX_ATTEMPTS", 1)
+    cog: TempRoles = bot.get_cog("TempRoles")
+    role = _role(50)
+    guild = _guild([role])
+    guild.id = 1
+    actor = _member_with(1, top_position=100)
+    actor.guild_permissions = SimpleNamespace(administrator=False, manage_roles=True, manage_guild=True)
+    target = _member_with(7, roles=[role])
+    guild.members = [actor, target]
+    guild.get_member = lambda member_id: next((m for m in guild.members if m.id == member_id), None)
+    await temp_service.update_settings(bot.db, 1, enabled=True, expected_revision=0)
+    old = await temp_service.grant(
+        bot.db, guild_id=1, user_id=7, role_id=50, granted_by=1, duration_seconds=60, now=NOW
+    )
+    await temp_service.record_failure(bot.db, old.id, "HTTP 500", now=NOW + timedelta(seconds=61))
+
+    ctx = _ctx(guild=guild, author=actor)
+    await cog.add.callback(cog, ctx, target, role, "2h", None)
+
+    assert "期限付きロールを付与しました" in ctx.reply.await_args.kwargs["embed"].title
+    target.add_roles.assert_not_awaited()  # すでに持っているので付与 API は呼ばない
+    active = await temp_service.get_active(bot.db, 1, 7, 50)
+    assert active is not None and active.id == old.id
+    assert await temp_service.get_latest_failed(bot.db, 1, 7, 50) is None
+
+
+async def test_remove_enforces_actor_and_target_hierarchy(bot):
+    cog: TempRoles = bot.get_cog("TempRoles")
+    high_role = _role(60, position=60)  # Bot（50）より上 → そもそも剥離できない
+    mid_role = _role(40, position=40)  # Bot の下・実行者（30）の上
+    low_role = _role(10, position=10)
+    guild = _guild([high_role, mid_role, low_role])
+    guild.id = 1
+    actor = _member_with(1, top_position=30)
+    actor.id = 2
+    actor.guild = SimpleNamespace(owner_id=999)  # 実行者はオーナーではない
+    actor.guild_permissions = SimpleNamespace(administrator=False, manage_roles=True, manage_guild=True)
+    target = _member_with(7, roles=[mid_role, low_role], top_position=10)
+    boss = _member_with(8, roles=[low_role], top_position=50)
+    guild.members = [actor, target, boss]
+    guild.get_member = lambda member_id: next((m for m in guild.members if m.id == member_id), None)
+    await temp_service.update_settings(bot.db, 1, enabled=True, expected_revision=0)
+    for user_id, role_id in ((7, 40), (7, 10), (8, 10)):
+        await temp_service.grant(
+            bot.db, guild_id=1, user_id=user_id, role_id=role_id, granted_by=1, duration_seconds=3600, now=NOW
+        )
+
+    # 実行者（30）より上のロール（40）は取り消せない。
+    ctx = _ctx(guild=guild, author=actor)
+    await cog.remove.callback(cog, ctx, target, mid_role)
+    assert "取り消せません" in ctx.reply.await_args.kwargs["embed"].title
+    target.remove_roles.assert_not_awaited()
+
+    # 実行者より上のメンバー（top 50）は対象にできない。
+    ctx2 = _ctx(guild=guild, author=actor)
+    await cog.remove.callback(cog, ctx2, boss, low_role)
+    assert "取り消せません" in ctx2.reply.await_args.kwargs["embed"].title
+    assert "最上位ロール" in ctx2.reply.await_args.kwargs["embed"].description
+    boss.remove_roles.assert_not_awaited()
+
+    # 自分より下のメンバー・ロールは外せる。
+    ctx3 = _ctx(guild=guild, author=actor)
+    await cog.remove.callback(cog, ctx3, target, low_role)
+    target.remove_roles.assert_awaited_once_with(low_role, reason="期限付きロール（取り消し）")
+
+
+async def test_remove_can_clean_up_failed_record(bot, monkeypatch):
+    monkeypatch.setattr(temp_service, "MAX_ATTEMPTS", 1)
+    cog: TempRoles = bot.get_cog("TempRoles")
+    role = _role(50)
+    guild = _guild([role])
+    guild.id = 1
+    actor = _member_with(1, top_position=100)
+    actor.guild_permissions = SimpleNamespace(administrator=False, manage_roles=True, manage_guild=True)
+    target = _member_with(7, roles=[role])
+    guild.members = [actor, target]
+    guild.get_member = lambda member_id: next((m for m in guild.members if m.id == member_id), None)
+    await temp_service.update_settings(bot.db, 1, enabled=True, expected_revision=0)
+    row = await temp_service.grant(
+        bot.db, guild_id=1, user_id=7, role_id=50, granted_by=1, duration_seconds=60, now=NOW
+    )
+    await temp_service.record_failure(bot.db, row.id, "HTTP 500", now=NOW + timedelta(seconds=61))
+    assert (await temp_service.get_active(bot.db, 1, 7, 50)) is None
+
+    ctx = _ctx(guild=guild, author=actor)
+    await cog.remove.callback(cog, ctx, target, role)
+
+    target.remove_roles.assert_awaited_once()
+    stored = await temp_service.get_role(bot.db, row.id)
+    assert stored is not None and stored.status == temp_service.STATUS_REVOKED
+    assert await temp_service.get_latest_failed(bot.db, 1, 7, 50) is None

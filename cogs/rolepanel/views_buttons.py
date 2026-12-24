@@ -63,6 +63,23 @@ def _slot_style(disabled: bool) -> discord.ButtonStyle:
     return discord.ButtonStyle.secondary if disabled else discord.ButtonStyle.primary
 
 
+def _pressed_button_label(interaction: discord.Interaction, custom_id: str) -> str | None:
+    """押されたボタンの画面に出ていたラベルを返す（メッセージの部品から取れなければ `None`）。
+
+    Web からの編集などで Discord のメッセージが古いまま（ロールの並びが変わった）とき、
+    スロット番号だけでロールを決めるとボタンの表示と違うロールを配ってしまう。押された
+    ボタンのラベルが今のロール名と一致するか確かめるために使う。
+    """
+    message = interaction.message
+    components = getattr(message, "components", None) or []
+    for row in components:
+        for child in getattr(row, "children", None) or []:
+            if getattr(child, "custom_id", None) == custom_id:
+                label = getattr(child, "label", None)
+                return str(label) if label is not None else None
+    return None
+
+
 class RolePanelButtonView(discord.ui.View):
     """ボタン式ロールパネルの永続 View（`cog_load()` で登録する）。"""
 
@@ -357,6 +374,19 @@ class RolePanelButtonView(discord.ui.View):
                 embed=error_embed(
                     "このボタンは使えません",
                     "パネルのロールが減ったため、このボタンは今は無効です。「表示を更新」を押してください。",
+                ),
+                ephemeral=True,
+            )
+            return
+        # 表示とロールの並びがずれていないか確かめる（Web 保存後などでメッセージが古いままのとき）。
+        pressed_label = _pressed_button_label(interaction, custom_id)
+        expected_label = _slot_label(panel, interaction.guild, index)
+        if pressed_label is not None and pressed_label != expected_label:
+            await interaction.response.send_message(
+                embed=error_embed(
+                    "表示が古くなっています",
+                    "パネルのロールが変更されました。ボタンの表示と内容がずれているため、このままでは変更しません。\n"
+                    "「表示を更新」を押すか、`/rolepanel repost` で投稿し直してから、もう一度押してください。",
                 ),
                 ephemeral=True,
             )
