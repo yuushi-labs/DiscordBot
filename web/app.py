@@ -97,6 +97,7 @@ from web.routes.radar import create_router as create_radar_router
 from web.routes.rolepanel import create_router as create_rolepanel_router
 from web.routes.settings import create_router as create_settings_router
 from web.routes.setup import create_router as create_setup_router
+from web.routes.stickyroles import create_router as create_stickyroles_router
 from web.routes.suggestions import create_router as create_suggestions_router
 from web.routes.tags import create_router as create_tags_router
 from web.routes.tempvoice import create_router as create_tempvoice_router
@@ -331,6 +332,7 @@ def create_app(
     app.include_router(create_tags_router(deps))
     app.include_router(create_giveaway_router(deps))
     app.include_router(create_announce_router(deps))
+    app.include_router(create_stickyroles_router(deps))
     app.include_router(create_warn_router(deps))
     app.include_router(create_radar_router(deps))
     app.include_router(create_suggestions_router(deps))

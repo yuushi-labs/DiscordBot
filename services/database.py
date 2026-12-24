@@ -17,7 +17,7 @@ from typing import Any
 
 import aiosqlite
 
-SCHEMA_VERSION = 33
+SCHEMA_VERSION = 34
 
 SCHEMA_V1 = """
 CREATE TABLE IF NOT EXISTS schema_version (
@@ -1253,6 +1253,31 @@ ALTER TABLE guild_settings ADD COLUMN panic_incident_actions_hours INTEGER NOT N
 ALTER TABLE lockdowns ADD COLUMN incident_actions TEXT NOT NULL DEFAULT '{}';
 """
 
+SCHEMA_V34 = """
+CREATE TABLE IF NOT EXISTS sticky_role_settings (
+    guild_id INTEGER PRIMARY KEY,
+    enabled INTEGER NOT NULL DEFAULT 0,
+    mode TEXT NOT NULL DEFAULT 'selected',
+    role_ids TEXT NOT NULL DEFAULT '[]',
+    excluded_role_ids TEXT NOT NULL DEFAULT '[]',
+    retention_days INTEGER NOT NULL DEFAULT 30,
+    updated_at TEXT,
+    updated_by INTEGER
+);
+
+CREATE TABLE IF NOT EXISTS sticky_role_snapshots (
+    guild_id INTEGER NOT NULL,
+    user_id INTEGER NOT NULL,
+    role_ids TEXT NOT NULL DEFAULT '[]',
+    saved_at TEXT NOT NULL,
+    expires_at TEXT NOT NULL,
+    PRIMARY KEY (guild_id, user_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_sticky_role_snapshots_expires
+    ON sticky_role_snapshots (expires_at);
+"""
+
 
 MIGRATIONS: tuple[tuple[int, str], ...] = (
     (1, SCHEMA_V1),
@@ -1288,6 +1313,7 @@ MIGRATIONS: tuple[tuple[int, str], ...] = (
     (31, SCHEMA_V31),
     (32, SCHEMA_V32),
     (33, SCHEMA_V33),
+    (34, SCHEMA_V34),
 )
 
 

@@ -38,6 +38,7 @@ ACTION_LABELS: dict[str, str] = {
     "sticky.update": "スティッキーの設定",
     "sticky.delete": "スティッキーの削除",
     "sticky.admin": "スティッキーの管理操作",
+    "stickyroles.update": "スティッキーロールの設定",
     "backup.create": "バックアップの作成",
     "backup.config": "バックアップの設定",
     "verify.update": "認証の設定",

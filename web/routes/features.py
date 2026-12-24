@@ -64,6 +64,12 @@ FEATURE_GROUPS: tuple[tuple[str, tuple[dict[str, str], ...]], ...] = (
                 "desc": "チャンネルの一番下に貼り直し続ける案内を登録します。",
             },
             {
+                "key": "stickyroles",
+                "icon": "🎭",
+                "label": "スティッキーロール",
+                "desc": "退出→再参加したメンバーに、許可したロールを自動で復元します。",
+            },
+            {
                 "key": "tags",
                 "icon": "🏷️",
                 "label": "タグ",

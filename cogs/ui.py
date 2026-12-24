@@ -532,7 +532,11 @@ def channel_overwrite_entries(guild: discord.Guild) -> dict[int, dict[int, tuple
 
 
 def role_channel_overwrite_problem(
-    guild: discord.Guild, role: discord.Role, *, allow_private_channels: bool = False
+    guild: discord.Guild,
+    role: discord.Role,
+    *,
+    allow_private_channels: bool = False,
+    entries: dict[int, dict[int, tuple[int, bool]]] | None = None,
 ) -> str | None:
     """チャンネル権限の上書きで危険な権限・非公開チャンネルの閲覧が付いていないか。
 
@@ -540,13 +544,15 @@ def role_channel_overwrite_problem(
     チャンネル単位の上書きでも権限を上げられるため、付与の直前にあわせて確認する。
     `allow_private_channels=True` は認証パネルの認証済みロール専用（非公開チャンネルを
     見せることが目的のため）。危険な権限の上書きはこの指定でも拒否する。
+    `entries` に `channel_overwrite_entries(guild)` の計算結果を渡すと、複数ロールを
+    続けて調べるときに計算をやり直さない。
     """
-    entries = channel_overwrite_entries(guild).get(role.id)
-    if not entries:
+    role_entries = (entries if entries is not None else channel_overwrite_entries(guild)).get(role.id)
+    if not role_entries:
         return None
     channel_names = {channel.id: channel.name for channel in guild.channels if hasattr(channel, "name")}
     return role_validation.channel_access_problem(
-        role.name, entries, channel_names=channel_names, allow_private_channels=allow_private_channels
+        role.name, role_entries, channel_names=channel_names, allow_private_channels=allow_private_channels
     )
 
 
@@ -607,6 +613,7 @@ def role_assign_problem(
     actor: discord.abc.User | discord.Member | None,
     allow_dangerous: bool = False,
     allow_private_channels: bool = False,
+    channel_entries: dict[int, dict[int, tuple[int, bool]]] | None = None,
 ) -> str | None:
     """「Bot が付与できるか」「実行者より下か」「危険権限を持たないか」をまとめて検証する。"""
     problems: list[str] = []
@@ -620,7 +627,9 @@ def role_assign_problem(
             "必要な場合は Discord のサーバー設定から直接付与してください。"
         )
     if not allow_dangerous and (
-        reason := role_channel_overwrite_problem(guild, role, allow_private_channels=allow_private_channels)
+        reason := role_channel_overwrite_problem(
+            guild, role, allow_private_channels=allow_private_channels, entries=channel_entries
+        )
     ):
         problems.append(reason)
     return "\n".join(problems) if problems else None

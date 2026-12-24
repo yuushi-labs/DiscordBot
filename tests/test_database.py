@@ -45,6 +45,8 @@ EXPECTED_TABLES = {
     "level_pending_rewards",
     "sticky_config",
     "sticky_messages",
+    "sticky_role_settings",
+    "sticky_role_snapshots",
     "starboard_config",
     "starboard_channels",
     "suggestion_settings",
@@ -90,8 +92,8 @@ async def test_foreign_keys(db):
 
 def test_schema_version_and_table_count_are_pinned():
     # ドキュメント（README / services/README / SPEC）と同時に更新する。
-    assert SCHEMA_VERSION == 33
-    assert len(EXPECTED_TABLES) == 66
+    assert SCHEMA_VERSION == 34
+    assert len(EXPECTED_TABLES) == 68
 
 
 async def test_schema_version(db):

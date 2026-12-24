@@ -3,7 +3,7 @@
 **Discord 側の Cog と、将来の Web ダッシュボード（`web/`）の両方から使う共通ロジックを置く場所です。**
 
 
-> 第 1 弾・第 2 弾・第 3 弾（UX 改良と Web ダッシュボード）・第 4 弾（口コミ改善の追加対応）・第 5 弾（自己再起動 / 一般コマンドの ephemeral 設定）・第 6 弾（サーバーサイドセッション / ダッシュボード改善）・第 7 弾（Jev AI モデレーション）・第 8 弾（詳細監査ログ）・第 9 弾（レベル・XP）・第 10 弾（スティッキーメッセージ `sticky`）・第 11 弾の第 1 段階（サーバー構成バックアップ `backup`）・バックアップ第 2 段階（ドライラン差分表示）・バックアップ第 3 段階（安全モード復元）・第 11 弾の第 2 段階（不正 Bot 追加・外部 Bot/Webhook 監視 `bot_guard`）・第 13 弾（スターボード `starboard`）・分散スパム（クロスユーザー連投）とソルト対策・UX 第 4 弾（スティッキーの Embed 化・チケットパネルの本文編集）・第 15 弾（認証パネル `verify`）・第 16 弾（自動ボイスチャンネル `tempvoice`）・第 17 弾（タグ・抽選の Web 化と定期アナウンス `announce`）・第 18 弾（警告の累積オート処置 `warn_escalation`）・第 19 弾（`/setup` 司令塔 第 1 弾＝機能カタログ `setup_catalog`・一括プリフライト `setup_preflight`・ID 記録と理由残留 `setup_state`）・第 20 弾（サーバー防衛レーダー `defense_radar` 第 1 弾）に合わせて更新済み（**スキーマ v33**・66 テーブル。v20 は `rolepanel_panels.short_id`、v21 は `backup_restore_links`、v22 は `ticket_panels.title` / `description` の追加、v23 は `verify_settings` / `verify_challenges`、v24 は `tempvoice_settings` / `temp_voice_channels`、v25 は `announcements` の追加、v26 は `announcements.revision` / `last_sent_slot` の追加、v27 は `warn_rules` / `warn_rule_firings` の追加、v28 は `setup_assets` / `setup_blocked` の追加、v29 は `radar_settings` / `radar_bands` / `radar_incidents` / `radar_evidence` / `radar_join_events` / `radar_releases` / `radar_audit_logs` の追加、v30 は `suggestion_settings` / `suggestions` / `suggestion_votes` の追加、v31 は `rolepanel_panels.updated_at` の追加、v32 は `radar_network_settings` / `radar_network_signals` / `radar_network_appeals` / `radar_network_audit_logs` の追加、v33 は `guild_settings.panic_incident_actions_enabled` / `panic_incident_actions_hours` と `lockdowns.incident_actions` の追加）。サービスを追加・変更・削除したら、**同一コミット / PR 内で**このファイルを更新してください（[`../AGENTS.md`](../AGENTS.md) 第 1 章・第 2 章）。
+> 第 1 弾・第 2 弾・第 3 弾（UX 改良と Web ダッシュボード）・第 4 弾（口コミ改善の追加対応）・第 5 弾（自己再起動 / 一般コマンドの ephemeral 設定）・第 6 弾（サーバーサイドセッション / ダッシュボード改善）・第 7 弾（Jev AI モデレーション）・第 8 弾（詳細監査ログ）・第 9 弾（レベル・XP）・第 10 弾（スティッキーメッセージ `sticky`）・第 11 弾の第 1 段階（サーバー構成バックアップ `backup`）・バックアップ第 2 段階（ドライラン差分表示）・バックアップ第 3 段階（安全モード復元）・第 11 弾の第 2 段階（不正 Bot 追加・外部 Bot/Webhook 監視 `bot_guard`）・第 13 弾（スターボード `starboard`）・分散スパム（クロスユーザー連投）とソルト対策・UX 第 4 弾（スティッキーの Embed 化・チケットパネルの本文編集）・第 15 弾（認証パネル `verify`）・第 16 弾（自動ボイスチャンネル `tempvoice`）・第 17 弾（タグ・抽選の Web 化と定期アナウンス `announce`）・第 18 弾（警告の累積オート処置 `warn_escalation`）・第 19 弾（`/setup` 司令塔 第 1 弾＝機能カタログ `setup_catalog`・一括プリフライト `setup_preflight`・ID 記録と理由残留 `setup_state`）・第 20 弾（サーバー防衛レーダー `defense_radar` 第 1 弾）・第 22 弾（スティッキーロール `sticky_roles`）に合わせて更新済み（**スキーマ v34**・68 テーブル。v20 は `rolepanel_panels.short_id`、v21 は `backup_restore_links`、v22 は `ticket_panels.title` / `description` の追加、v23 は `verify_settings` / `verify_challenges`、v24 は `tempvoice_settings` / `temp_voice_channels`、v25 は `announcements` の追加、v26 は `announcements.revision` / `last_sent_slot` の追加、v27 は `warn_rules` / `warn_rule_firings` の追加、v28 は `setup_assets` / `setup_blocked` の追加、v29 は `radar_settings` / `radar_bands` / `radar_incidents` / `radar_evidence` / `radar_join_events` / `radar_releases` / `radar_audit_logs` の追加、v30 は `suggestion_settings` / `suggestions` / `suggestion_votes` の追加、v31 は `rolepanel_panels.updated_at` の追加、v32 は `radar_network_settings` / `radar_network_signals` / `radar_network_appeals` / `radar_network_audit_logs` の追加、v33 は `guild_settings.panic_incident_actions_enabled` / `panic_incident_actions_hours` と `lockdowns.incident_actions` の追加、v34 は `sticky_role_settings` / `sticky_role_snapshots` の追加）。サービスを追加・変更・削除したら、**同一コミット / PR 内で**このファイルを更新してください（[`../AGENTS.md`](../AGENTS.md) 第 1 章・第 2 章）。
 
 
 ## この層に置くもの
@@ -25,7 +25,7 @@
 - DB アクセスは `aiosqlite` で非同期に行い、Discord のイベントループをブロックしない。
 - **書き込みは必ず `db.transaction()`（または `db.write()`）を通す。** 接続は全サービスで 1 本を共有するため、モジュールごとの `asyncio.Lock` では `BEGIN` / `commit()` / `rollback()` を排他できない（別サービスの `commit()` が進行中の書き込みを確定し、`BEGIN` が `OperationalError` になる）。
 - **判断に使う読み取りは `db.read()` を通す。** 接続は 1 本のため、`db.conn` を直接使う `SELECT` は別コルーチンがまだ commit していない（あとで rollback され得る）書き込みを見てしまう。処罰・認可・送信先・自動保存などの判断に使う値は `async with db.read() as conn:` で書き込みと排他して読む。表示専用の集計・一覧は `db.conn` を直接使ってよいが、判断に使うことが分かった時点で `read()` へ移す（2026-12-12 の Manus レビュー `[中]` 対応）。
-  - `db.read()` に移した判断用 getter: `guild_settings.get_settings` / `has_settings`、`logging.get_config` / `has_config`、`welcome.get_settings`、`levels.get_config` / `has_config` / `pending_reward_guilds`、`sticky.get_config` / `has_config` / `pending_channels`、`backup.get_config` / `due_guilds`、`role_conflicts.current_role_groups`、`detections.get`、`slowmode.get` / `due`、`setup_sessions.get`、`tickets.get_panel` / `get_open_by_user` / `get_latest_by_user` / `get_by_channel`、`sessions.get`、`giveaway.get`、`polls.get`、`announce.get`、`view_state.get`、`rolepanel.get_panel` / `get_panel_by_short_id`、`lockdown.get_active`、`reminders.list_active`。
+  - `db.read()` に移した判断用 getter: `guild_settings.get_settings` / `has_settings`、`logging.get_config` / `has_config`、`welcome.get_settings`、`sticky_roles.get_settings`、`levels.get_config` / `has_config` / `pending_reward_guilds`、`sticky.get_config` / `has_config` / `pending_channels`、`backup.get_config` / `due_guilds`、`role_conflicts.current_role_groups`、`detections.get`、`slowmode.get` / `due`、`setup_sessions.get`、`tickets.get_panel` / `get_open_by_user` / `get_latest_by_user` / `get_by_channel`、`sessions.get`、`giveaway.get`、`polls.get`、`announce.get`、`view_state.get`、`rolepanel.get_panel` / `get_panel_by_short_id`、`lockdown.get_active`、`reminders.list_active`。
   - 棚卸しの結果 `db.conn` を直接読んでいるままの関数は次のとおり。いずれも**表示・一覧・候補列挙**で、状態を変える判断は `transaction()` 内の条件付き UPDATE で行う（読んだ値が古くても二重実行にならない）。**メッセージごとのホットパス**（`heat.get_heat`・`levels.get_user`・`afk.get_afk`・`bot_guard.has_message_event` など）は、書き込みトランザクションの後ろに並ぶと返信が遅れるため、意図的に直接読むままにしている（値はスコア計算・表示に使い、書き込みは条件付き UPDATE）。
   - `db.read()` は書き込みロックを取るため、**書き込みトランザクション中は待つ**（未コミット値を読まない代償）。トランザクションは短く保ち、長くかかる `backup_to()`（`VACUUM INTO`）は独立した接続で実行して共有ロックを占有しない。
   - `db.read()` はトランザクションを開いた本人のタスクならその接続を返し（ロックを取り直さない）、トランザクション中の**子タスク**からは `RuntimeError` にする（親の commit を待って止まらないため）。
@@ -40,7 +40,7 @@
 
 | ファイルパス | 機能概要 | 主に扱うテーブル | 利用元（Cog / Web） | 備考 |
 | --- | --- | --- | --- | --- |
-| `services/database.py` | SQLite 接続・PRAGMA・マイグレーション・トランザクション・`VACUUM INTO` バックアップ | 全テーブル / `schema_version` | 全 Cog / Web | 接続の唯一の入口（スキーマ v33）。`backup_to()` は独立した接続で実行し、共有の書き込みロックを長時間占有しない |
+| `services/database.py` | SQLite 接続・PRAGMA・マイグレーション・トランザクション・`VACUUM INTO` バックアップ | 全テーブル / `schema_version` | 全 Cog / Web | 接続の唯一の入口（スキーマ v34）。`backup_to()` は独立した接続で実行し、共有の書き込みロックを長時間占有しない |
 | `services/revision.py` | 同時編集の世代（`revision`）の正規化・欠落（`absent`）の表現・競合例外 `RevisionConflict` | なし | `services/guild_settings.py` / `services/welcome.py` / `services/rolepanel.py` / Web | Discord 非依存。revision の比較は各サービスの書き込みトランザクション内で行う |
 | `services/update.py` | 自己更新（`git pull --ff-only` の実行と結果分類、`requirements*.txt` / `constraints.txt` 変更時の `pip install`、`.env.example` に増えた項目の `.env` への自動追記） | なし | `cogs/owner.py`（`/update`）・`main.py`（起動時の `sync_env_at_startup()`） | Discord 非依存。失敗理由を日本語に分類し、成功時だけ再起動する。`.env` は既存の値を変えず、差分が無ければ書き換えない |
 | `services/bot_bridge.py` | Bot → Web のスナップショット（ギルド名・チャンネル（`type` / `private` / `nsfw` / `restricted`）・ロール・レイテンシ・稼働時間・ゲートウェイ接続）と、Web → Bot の**操作ランナー**（`backup.create`・`config.changed`）。**鮮度付きの稼働状態 `snapshot_status()`**（更新が 90 秒超で `stale: True`・実効 `ready: False`、ゲートウェイ切断も `ready: False`）。`discord` 非依存 | なし（メモリ） | `main.py` / `web/` | 同一プロセスで動く Web が Bot のライブ状態を参照し、ライブ状態が要る操作（手動バックアップの作成）と設定キャッシュの破棄を Bot 側で実行するためのブリッジ。Bot 未起動のときは `BotUnavailable` |
@@ -60,6 +60,7 @@
 | `services/levels.py` | レベル・XP の設定（opt-in 既定 OFF・クールダウン・除外 CH・通知・XP 範囲）、XP とレベルの計算、加算バッファと一括フラッシュ、ランキング、報酬ロール（XP リセット時は付与待ち報酬も捨てる） | `level_config` / `level_users` / `level_rewards` | `cogs/levels.py` / `web/`（機能設定のレベル画面・報酬ロール） | Discord 非依存。メッセージごとにコミットせず `XPBuffer` に溜め、フラッシュ時はトランザクション内の最新設定で OFF のギルドを除外。失敗時はバッファへ戻す |
 | `services/bot_guard.py` | 不正な Bot 追加の許可判定（オーナー・管理者・管理者/Mod ロール・除外ロール）と、外部 Bot・Webhook 投稿の強いシグナル（招待・`@everyone`・大量メンション）抽出、Webhook 自動削除の条件、剥離してよい危険権限ロールの判定（純粋関数）、Bot 追加・Webhook 違反の履歴 | `bot_guard_events` | `cogs/antiraid/` / Web（予定） | Discord 非依存。実行者が特定できない場合は許可しない（fail-closed）。**Bot 本体は実行者を特定できなくても止め、実行者への処罰だけを特定できたときに限定する**。履歴で再追加・繰り返し違反を数える |
 | `services/sticky.py` | スティッキーメッセージ（チャンネル下部に残る固定メッセージ）の設定（opt-in 既定 OFF・デバウンス・再投稿間隔の下限）、チャンネルごとの登録・削除・一時停止、再投稿の判定（最新メッセージが自分か・間隔の残り）、投稿 ID の compare-and-set | `sticky_config` / `sticky_messages` | `cogs/sticky/` / `web/`（機能設定の固定メッセージ画面） | Discord 非依存。送信・削除は Cog 側。`record_post()` は読んだ時点の `last_message_id` が一致したときだけ記録する（`expected_created_at` を渡したときは登録の世代 `created_at` も照合。Cog は毎回渡す）。世代が違う場合は作り直された登録なので記録せず、呼び出し側が自分が貼った 1 件を取り消す。`remove_sticky()` も `expected_created_at` を渡したときだけ世代を照合する（Cog は確認画面の世代を渡す）。`set_paused()` は自動停止の理由（`paused_reason`）を残し、再開で消す |
+| `services/sticky_roles.py` | スティッキーロール（退出→再参加時のロール自動復元）の設定（opt-in 既定 OFF・対象モード `selected` / `all_safe`・対象/除外ロール・保持日数 1〜90 日）と、退出時のスナップショットの保存・取得・消費（`take_snapshot`）・期限切れ掃除・件数上限、復元してよいロールを選ぶ純粋関数 `select_role_ids` | `sticky_role_settings` / `sticky_role_snapshots` | `cogs/sticky_roles.py` / `web/`（機能設定のスティッキーロール画面） | Discord 非依存。ロールの安全性（危険権限・チャンネル上書き・Bot 階層・予約ロール）の判定は Cog と `role_validation` が行う。`update_settings` は `revision`・`expect_role_ids`・`expect_enabled` をトランザクション内で照合する |
 | `services/starboard.py` | スターボード（リアクションを集めたメッセージの転載）の設定（opt-in 既定 OFF・転載先・絵文字・しきい値）、転載対象の明示許可、スターの記録（1 人 1 票・自己スターと Bot の除外）、転載の確保 → 記録（二重投稿の防止） | `starboard_config` / `starboard_channels` / `starboard_stars` / `starboard_entries` | `cogs/starboard.py` / `web/`（機能設定のスターボード画面） | Discord 非依存。公開・非 NSFW の判定は Cog が `channel_problem()` に真偽値を渡して行う。`claim_post()` は未登録なら「送信中」の行を作り、`CLAIM_STALE_SECONDS` を過ぎた送信中は取り直す。`complete_post()` は `board_message_id IS NULL` のときだけ記録する（二重転載を防ぐ） |
 | `services/heat.py` | Heat の加算・減衰・段階決定・プリセットしきい値。数値上書きの上限（`MAX_DECAY_PER_MINUTE` / `MAX_WEIGHT` / `MAX_THRESHOLD`）を保存層・`/setup` Modal・Web で共有 | `heat_state` | `cogs/antiraid/` / `cogs/setup/` / Web | `Stage`（`none`〜`ban`） |
 | `services/antispam.py` | メッセージ 1 件のスパムシグナル（招待・リンク・メンション・絵文字・連投・類似文）と、末尾ソルト（ランダム文字列）を除いた核の類似判定、チャンネル単位の複数人分散スパム（クロスユーザー連投）— 純粋関数 | なし | `cogs/antiraid/` / Web | Discord 非依存。短文は厳しい閾値（0.9）のまま、核が長いときだけ緩い閾値（0.8）を使う |
@@ -97,7 +98,7 @@
 | `services/info.py` | DB 応答時間・処罰件数の集計・稼働時間の表示 | `punishments`（読取） | `cogs/info.py` / Web | `/ping` `/userinfo` 用 |
 
 
-## テーブル対応（スキーマ v33・66 テーブル）
+## テーブル対応（スキーマ v34・68 テーブル）
 
 
 | テーブル | 所有サービス | 用途 |
@@ -117,6 +118,8 @@
 | `bot_guard_events` | `services/bot_guard.py` | 不正な Bot 追加・外部 Bot/Webhook の違反履歴（種別・実行者・対象 ID・チャンネル・メッセージ・ドライラン・作成時刻）。メッセージ ID はギルド内で一意（同じ投稿・編集を二重に数えない） |
 | `sticky_config` | `services/sticky.py` | ギルドごとのスティッキー設定（ON/OFF・デバウンス・再投稿間隔の下限・最終変更者） |
 | `sticky_messages` | `services/sticky.py` | チャンネルごとの固定メッセージ（本文・一時停止と理由 `paused_reason`・送信中の印 `pending_since` と送信した本文 `pending_content`・貼ってあるメッセージ ID・投稿回数・作成/更新者） |
+| `sticky_role_settings` | `services/sticky_roles.py` | ギルドごとのスティッキーロール設定（ON/OFF・対象モード・対象ロール・除外ロール・保持日数・最終変更者） |
+| `sticky_role_snapshots` | `services/sticky_roles.py` | 退出したメンバーの保存済みロール（ギルド＋ユーザーが主キー・ロール ID の JSON・保存時刻・期限 `expires_at`）。期限切れと上限超過は保存時と定期タスクで消す |
 | `starboard_config` | `services/starboard.py` | ギルドごとのスターボード設定（ON/OFF・転載先チャンネル・絵文字・しきい値・最終変更者） |
 | `starboard_channels` | `services/starboard.py` | 転載対象として明示許可されたチャンネル（ギルド＋チャンネルが主キー。許可した人・時刻） |
 | `starboard_stars` | `services/starboard.py` | 誰がどのメッセージに付けたスターか（ギルド＋メッセージ＋ユーザー＋絵文字＋リアクションの種類が主キー。集計は人を重複なく数える） |
@@ -188,7 +191,7 @@
 | `await close()` | 接続を閉じる |
 | `conn` | `aiosqlite.Connection`（未接続なら例外） |
 | `connected` | 接続済みかどうか |
-| `await schema_version()` | 現在のスキーマバージョン（v33。最新は `services/database.py` の `SCHEMA_VERSION`） |
+| `await schema_version()` | 現在のスキーマバージョン（v34。最新は `services/database.py` の `SCHEMA_VERSION`） |
 | `await pragma(name)` | PRAGMA の値を文字列で取得 |
 | `await backup_to(path)` | WAL 中の DB を 1 ファイルへ複製 |
 | `transaction()` | 接続単位で排他した書き込みトランザクション。`async with db.transaction() as conn:` で `BEGIN IMMEDIATE` 〜 `commit()` / `rollback()` を 1 本のロックで直列化する（内部で `commit()` するサービス関数の書き込みは巻き戻せない点に注意） |
@@ -781,6 +784,24 @@
 | `await update_settings(db, guild_id, *, audit, expect_auto_role_ids=None, expect_enabled=None, changes=None, **fields)` | 部分更新（未知キー・長すぎる文・範囲外のロール ID は `ValueError`）。`changes` を渡すと、**書き込みトランザクション内で確定した差分** `{キー: (変更前, 変更後)}` を埋める（正規化・同時更新後の値で判定）。`auto_role_ids` が管理者/除外/隔離ロールと重なる場合も `ValueError`。`expect_auto_role_ids` / `expect_enabled` を渡すと、書き込みトランザクション内で読み直した値と一致するときだけ保存する（認可に使った状態が同時操作で変わっていたら `ValueError`。ロール ID は順序を無視して集合で比較） |
 | `render(template, *, user, mention, server, count)` | プレースホルダー置換（未知の `{}` は残す） |
 | `validate_message` / `normalize_auto_roles` | 入力検証 |
+
+## services/sticky_roles.py — スティッキーロール（退出→再参加時のロール自動復元）
+
+- **機能概要**: ギルドごとの設定（ON/OFF・対象モード・対象/除外ロール・保持日数）と、退出時のロールのスナップショット（保存・取得・消費・期限切れ掃除・件数上限）を扱う。危険な権限・予約ロールなどの安全判定は Cog と `role_validation` が行い、この層は「保存された値から、いまの設定で復元してよい ID を選ぶ」純粋関数 `select_role_ids` を持つ。
+- **利用元**: `cogs/sticky_roles.py` / Web（`web/routes/stickyroles.py`）。
+- **扱うテーブル**: `sticky_role_settings` / `sticky_role_snapshots`。
+
+### 公開関数
+
+| 関数 | 説明 |
+| --- | --- |
+| `await get_settings(db, guild_id)` / `await has_settings(db, guild_id)` | 設定取得（未保存は既定値・既定 OFF）/ 行の有無 |
+| `await update_settings(db, guild_id, *, audit, expected_revision=None, expect_role_ids=None, expect_enabled=None, changes=None, **fields)` | 部分更新（`enabled` / `mode` / `role_ids` / `excluded_role_ids` / `retention_days`）。`revision`・`expect_role_ids`・`expect_enabled` を書き込みトランザクション内で照合し、`changes` に確定した差分を返す。`audit` を渡すと `dashboard_audit_logs` にも記録する |
+| `await save_snapshot(db, guild_id, user_id, role_ids, *, retention_days=30, now=None)` | 退出時のロールを保存（同じ人は上書き・空なら削除）。保存のたびに期限切れと上限超過（`MAX_SNAPSHOTS_PER_GUILD = 2000`）を掃除する |
+| `await get_snapshot(...)` / `await take_snapshot(...)` / `await delete_snapshot(...)` | 取得（期限切れは `None`）/ 取得と削除を 1 トランザクションで行う 1 回きりの消費（再参加時の復元）/ 削除 |
+| `await purge_expired(db, *, guild_id=None, now=None)` / `await count_snapshots(db, guild_id)` | 期限切れの一括削除（1 時間ごとの定期タスクから）/ 有効な保存件数 |
+| `select_role_ids(saved_role_ids, settings, *, eligible_role_ids)` | 保存済みロールから、いまの設定（OFF なら空・除外優先・`selected` は対象ロールだけ）と安全条件（`eligible_role_ids`）で復元してよい ID を保存順で返す |
+| `validate_retention_days` / `validate_mode` / `normalize_role_ids` | 入力検証（保持日数 1〜90・モード 2 値・ロール ID 50 個まで） |
 
 ## services/tickets.py — チケット
 

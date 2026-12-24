@@ -111,9 +111,9 @@ GENRES: tuple[Genre, ...] = (
         emoji="🎭",
         summary=(
             "リアクション不要のロールパネル、認証パネル（ボタン／計算問題で認証ロールを付与）、"
-            "入退室メッセージ・自動ロールです。"
+            "入退室メッセージ・自動ロール、退出→再参加時にロールを戻すスティッキーロールです。"
         ),
-        cog_names=("RolePanel", "Verify", "Welcome"),
+        cog_names=("RolePanel", "Verify", "Welcome", "StickyRoles"),
     ),
     Genre(
         key="voice",
