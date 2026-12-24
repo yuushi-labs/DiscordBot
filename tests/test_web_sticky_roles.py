@@ -10,7 +10,9 @@
 from __future__ import annotations
 
 import asyncio
+import copy
 import json
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from urllib.parse import unquote
 
@@ -73,6 +75,7 @@ SNAPSHOT = {
             "id": GOOD_GUILD,
             "name": "管理サーバー",
             "bot_top_role_position": 50,
+            "bot_permissions": 1 << 28,  # MANAGE_ROLES
             "channels": [
                 {"id": PRIVATE_CHANNEL, "name": "staff-only", "type": "text", "private": True, "nsfw": False},
                 {"id": 556, "name": "general", "type": "text", "private": False, "nsfw": False},
@@ -384,7 +387,10 @@ def test_stickyroles_revision_conflict_returns_409(seeded, snapshot):  # noqa: F
 
 def test_stickyroles_page_warns_about_unrestorable_roles(seeded, snapshot):  # noqa: F811
     _prepare(seeded)
-    _with_db(seeded, lambda db: sticky_service.update_settings(db, GOOD_GUILD, role_ids=[DANGEROUS, RESERVED]))
+    _with_db(
+        seeded,
+        lambda db: sticky_service.update_settings(db, GOOD_GUILD, role_ids=[DANGEROUS, RESERVED, PRIVATE_VIEWER]),
+    )
     with TestClient(_app(seeded)) as client:
         login(client)
         page = client.get(f"/guilds/{GOOD_GUILD}/stickyroles")
@@ -392,3 +398,80 @@ def test_stickyroles_page_warns_about_unrestorable_roles(seeded, snapshot):  # n
         assert "いま復元できない対象ロールがあります" in page.text
         assert "危険な権限" in page.text
         assert "管理者/Mod" in page.text
+        # 非公開チャンネルの名前は画面に出さない。
+        assert sticky_service.CHANNEL_PROBLEM_SUMMARY in page.text
+        assert "staff-only" not in page.text
+
+
+def test_stickyroles_enable_requires_bot_manage_roles(seeded):  # noqa: F811
+    snap = copy.deepcopy(SNAPSHOT)
+    snap["guilds"][0]["bot_permissions"] = 0
+    bot_bridge.set_snapshot(snap)
+    try:
+        with TestClient(_app(seeded)) as client:
+            me = login(client)
+            response = client.post(
+                f"/guilds/{GOOD_GUILD}/stickyroles",
+                data={
+                    "csrf": me["csrf"],
+                    "revision": "absent",
+                    "enabled": "1",
+                    "mode": "all_safe",
+                    "retention_days": "30",
+                },
+                follow_redirects=False,
+            )
+            assert response.status_code == 302
+            location = unquote(response.headers["location"])
+            assert "error=" in location and "ロールの管理" in location
+            assert _get_settings(seeded).enabled is False
+    finally:
+        bot_bridge.set_snapshot(SNAPSHOT)
+
+
+def test_stickyroles_rejects_stale_snapshot(seeded):  # noqa: F811
+    old = datetime.now(UTC) - timedelta(seconds=bot_bridge.SNAPSHOT_TTL_SECONDS + 30)
+    bot_bridge.set_snapshot(SNAPSHOT, now=old)
+    try:
+        with TestClient(_app(seeded)) as client:
+            me = login(client)
+            response = client.post(
+                f"/guilds/{GOOD_GUILD}/stickyroles",
+                data={
+                    "csrf": me["csrf"],
+                    "revision": "absent",
+                    "enabled": "1",
+                    "mode": "all_safe",
+                    "retention_days": "30",
+                },
+                follow_redirects=False,
+            )
+            assert response.status_code == 302
+            assert "error=" in response.headers["location"]
+            assert _get_settings(seeded).enabled is False
+            page = client.get(f"/guilds/{GOOD_GUILD}/stickyroles")
+            assert "状態を取得できない" in page.text
+    finally:
+        bot_bridge.set_snapshot(SNAPSHOT)
+
+
+def test_stickyroles_save_error_does_not_leak_channel_name(seeded, snapshot):  # noqa: F811
+    _prepare(seeded)
+    with TestClient(_app(seeded)) as client:
+        me = login(client)
+        response = client.post(
+            f"/guilds/{GOOD_GUILD}/stickyroles",
+            data={
+                "csrf": me["csrf"],
+                "revision": "absent",
+                "mode": "selected",
+                "role_ids": [str(PRIVATE_VIEWER)],
+                "excluded_role_ids": [],
+            },
+            follow_redirects=False,
+        )
+        assert response.status_code == 302
+        location = unquote(response.headers["location"])
+        assert "error=" in location
+        assert "staff-only" not in location
+        assert _get_settings(seeded).role_ids == []

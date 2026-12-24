@@ -330,12 +330,21 @@ class FakeGuild:
         return self._roles.get(int(role_id))
 
 
-def _actor(*, manage_guild: bool = True, manage_roles: bool = True, guild: FakeGuild | None = None) -> MagicMock:
+def _actor(
+    *,
+    manage_guild: bool = True,
+    manage_roles: bool = True,
+    guild: FakeGuild | None = None,
+    top_position: int = 120,
+    administrator: bool = False,
+) -> MagicMock:
     member = MagicMock(spec=discord.Member)
     member.id = 2
     member.bot = False
-    member.top_role = FakeRole(2, "user-top", position=90)
-    member.guild_permissions = discord.Permissions(manage_guild=manage_guild, manage_roles=manage_roles)
+    member.top_role = FakeRole(2, "user-top", position=top_position)
+    member.guild_permissions = discord.Permissions(
+        administrator=administrator, manage_guild=manage_guild, manage_roles=manage_roles
+    )
     member.guild = guild
     member.mention = "<@2>"
     member.__str__ = lambda self: "実行者#0002"  # type: ignore[method-assign]
@@ -609,9 +618,12 @@ async def test_join_survives_forbidden_and_http_errors_and_records_failure(bot, 
     assert detail["roles_added"] == ["一般"]
     failed = "\n".join(detail["failed_roles"])
     assert "権限不足" in failed and "HTTP 500" in failed
+    # 一時的な失敗（権限不足・HTTP エラー）の分は、あとで手動復元できるよう保存を残す。
+    retry = await sticky_service.get_snapshot(db, GUILD, USER)
+    assert retry is not None and retry.role_ids == [forbidden_role.id, http_role.id]
 
 
-async def test_join_with_disabled_feature_consumes_snapshot_without_restoring(bot, db):
+async def test_join_with_disabled_feature_keeps_snapshot_without_restoring(bot, db):
     role = FakeRole(10, "一般")
     guild = FakeGuild([role])
     await sticky_service.update_settings(db, GUILD, enabled=False, mode="all_safe")
@@ -619,10 +631,11 @@ async def test_join_with_disabled_feature_consumes_snapshot_without_restoring(bo
     member = _member([], guild=guild)
     await _cog(bot).on_member_join(member)
     member.add_roles.assert_not_awaited()
-    assert await sticky_service.count_snapshots(db, GUILD) == 0
+    # 機能が OFF のあいだは保存を消さない（あとで有効にして手動復元できる）。
+    assert await sticky_service.count_snapshots(db, GUILD) == 1
 
 
-async def test_join_fails_closed_when_guild_settings_unreadable(bot, db, monkeypatch):
+async def test_join_fails_closed_when_guild_settings_unreadable_and_keeps_snapshot(bot, db, monkeypatch):
     await _enable_logging(db)
     role = FakeRole(10, "一般")
     guild = FakeGuild([role])
@@ -639,9 +652,56 @@ async def test_join_fails_closed_when_guild_settings_unreadable(bot, db, monkeyp
     member = _member([], guild=guild)
     await cog.on_member_join(member)
     member.add_roles.assert_not_awaited()
+    # 判定できないときは復元せず、保存を残して手動復元できるようにする。
+    assert await sticky_service.count_snapshots(db, GUILD) == 1
+    assert await _events(db, "sticky_role_restore") == []
+
+
+async def test_join_skips_and_keeps_snapshot_when_member_is_quarantined_or_timed_out(bot, db):
+    role = FakeRole(10, "一般")
+    quarantine = FakeRole(18, "隔離")
+    guild = FakeGuild([role, quarantine])
+    await guild_settings.update_settings(db, GUILD, quarantine_role_id=quarantine.id)
+    await sticky_service.update_settings(db, GUILD, enabled=True, mode="all_safe")
+    cog = _cog(bot)
+
+    await sticky_service.save_snapshot(db, GUILD, USER, [role.id])
+    member = _member([quarantine], guild=guild)
+    await cog.on_member_join(member)
+    member.add_roles.assert_not_awaited()
+    assert await sticky_service.count_snapshots(db, GUILD) == 1
+
+    timed_out = _member([], guild=guild, timed_out_until=datetime.now(UTC) + timedelta(hours=1))
+    await cog.on_member_join(timed_out)
+    timed_out.add_roles.assert_not_awaited()
+    assert await sticky_service.count_snapshots(db, GUILD) == 1
+
+
+async def test_join_stops_restoring_when_member_becomes_quarantined_during_restore(bot, db):
+    await _enable_logging(db)
+    first = FakeRole(10, "一般")
+    second = FakeRole(11, "常連")
+    quarantine = FakeRole(18, "隔離")
+    guild = FakeGuild([first, second, quarantine])
+    await guild_settings.update_settings(db, GUILD, quarantine_role_id=quarantine.id)
+    await sticky_service.update_settings(db, GUILD, enabled=True, mode="all_safe")
+    await sticky_service.save_snapshot(db, GUILD, USER, [first.id, second.id])
+
+    member = _member([], guild=guild)
+
+    async def add_roles(role, *, reason=None):
+        # 別のリスナー（AntiRaid など）が隔離ロールを付けたことにする。
+        member.roles.append(quarantine)
+
+    member.add_roles = AsyncMock(side_effect=add_roles)
+    await _cog(bot).on_member_join(member)
+    # 最初の 1 件は付与、隔離に気づいた時点で残りは中断して再試行用に保存する。
+    attempted = [call.args[0].id for call in member.add_roles.await_args_list]
+    assert attempted == [first.id]
+    snapshot = await sticky_service.get_snapshot(db, GUILD, USER)
+    assert snapshot is not None and snapshot.role_ids == [second.id]
     events = await _events(db, "sticky_role_restore")
-    assert len(events) == 1
-    assert "一般" in "\n".join(events[0]["detail"]["skipped_roles"])
+    assert any("隔離中またはタイムアウト中" in line for line in events[0]["detail"]["skipped_roles"])
 
 
 # --------------------------------------------------------------------------- #
@@ -710,7 +770,7 @@ async def test_mode_allow_exclude_retention_commands(bot, db):
     await _subcommand(bot, "retention").callback(cog, _ctx(bot, guild, author), 14)
     assert (await sticky_service.get_settings(db, GUILD)).retention_days == 14
 
-    # mode の切替（無効中は自由、有効中に all_safe へは manage_roles が必要）。
+    # mode の切替（無効中は自由、有効中に all_safe へは階層と manage_roles が必要）。
     ctx = _ctx(bot, guild, author)
     await _subcommand(bot, "mode").callback(cog, ctx, "all_safe")
     assert (await sticky_service.get_settings(db, GUILD)).mode == "all_safe"
@@ -720,9 +780,103 @@ async def test_mode_allow_exclude_retention_commands(bot, db):
     await _subcommand(bot, "mode").callback(cog, ctx, "all_safe")
     assert (await sticky_service.get_settings(db, GUILD)).mode == "selected"
     assert "ロールの管理" in ctx.reply.await_args.kwargs["embed"].description
+    # manage_roles はあるが Bot より下の階層の人は all_safe へ切り替えられない。
+    low = _actor(manage_guild=True, manage_roles=True, guild=guild, top_position=50)
+    ctx = _ctx(bot, guild, low)
+    await _subcommand(bot, "mode").callback(cog, ctx, "all_safe")
+    assert (await sticky_service.get_settings(db, GUILD)).mode == "selected"
+    assert "Bot の最上位ロール以上" in ctx.reply.await_args.kwargs["embed"].description
     ctx = _ctx(bot, guild, author)
     await _subcommand(bot, "mode").callback(cog, ctx, "all_safe")
     assert (await sticky_service.get_settings(db, GUILD)).mode == "all_safe"
+
+
+async def test_toggle_all_safe_requires_hierarchy(bot, db):
+    role = FakeRole(10, "一般")
+    guild = FakeGuild([role])
+    await sticky_service.update_settings(db, GUILD, mode="all_safe")
+    toggle = _subcommand(bot, "toggle")
+    cog = _cog(bot)
+    # manage_roles はあるが Bot より下の階層の人は all_safe を有効にできない。
+    low = _actor(manage_guild=True, manage_roles=True, guild=guild, top_position=50)
+    ctx = _ctx(bot, guild, low)
+    await toggle.callback(cog, ctx, "on")
+    assert (await sticky_service.get_settings(db, GUILD)).enabled is False
+    assert "Bot の最上位ロール以上" in ctx.reply.await_args.kwargs["embed"].description
+    # 管理者（Administrator）なら階層に関係なく有効にできる。
+    admin = _actor(manage_guild=True, manage_roles=True, guild=guild, top_position=1, administrator=True)
+    await toggle.callback(cog, _ctx(bot, guild, admin), "on")
+    assert (await sticky_service.get_settings(db, GUILD)).enabled is True
+
+
+async def test_leave_with_no_eligible_roles_clears_older_snapshot(bot, db):
+    role = FakeRole(10, "一般")
+    guild = FakeGuild([role])
+    await sticky_service.update_settings(db, GUILD, enabled=True, mode="selected", role_ids=[role.id])
+    await _cog(bot).on_member_remove(_member([role], guild=guild))
+    assert await sticky_service.count_snapshots(db, GUILD) == 1
+    # 対象ロールを外したあとの退出では、前回の保存を消す（古いロールを戻さない）。
+    await sticky_service.update_settings(db, GUILD, role_ids=[])
+    await _cog(bot).on_member_remove(_member([role], guild=guild))
+    assert await sticky_service.count_snapshots(db, GUILD) == 0
+    # 機能が OFF のあいだの退出でも古い保存を消す。
+    await sticky_service.update_settings(db, GUILD, role_ids=[role.id])
+    await _cog(bot).on_member_remove(_member([role], guild=guild))
+    assert await sticky_service.count_snapshots(db, GUILD) == 1
+    await sticky_service.update_settings(db, GUILD, enabled=False)
+    await _cog(bot).on_member_remove(_member([role], guild=guild))
+    assert await sticky_service.count_snapshots(db, GUILD) == 0
+
+
+async def test_manual_restore_refuses_moderated_member_and_checks_hierarchy(bot, db):
+    low_role = FakeRole(10, "一般", position=5)
+    high_role = FakeRole(11, "上のロール", position=50)
+    quarantine = FakeRole(18, "隔離")
+    guild = FakeGuild([low_role, high_role, quarantine])
+    await guild_settings.update_settings(db, GUILD, quarantine_role_id=quarantine.id)
+    await sticky_service.update_settings(db, GUILD, enabled=True, mode="selected", role_ids=[10, 11])
+    cog = _cog(bot)
+
+    # 隔離中は保存を消さずに拒否する。
+    await sticky_service.save_snapshot(db, GUILD, USER, [low_role.id])
+    target = _member([quarantine], guild=guild)
+    ctx = _ctx(bot, guild, _actor(guild=guild))
+    await _subcommand(bot, "restore").callback(cog, ctx, target)
+    assert "隔離中" in ctx.reply.await_args.kwargs["embed"].description
+    assert await sticky_service.count_snapshots(db, GUILD) == 1
+
+    # 実行者より上のロールはスキップする（manage_roles を持っていても階層が上）。
+    await sticky_service.save_snapshot(db, GUILD, USER, [low_role.id, high_role.id])
+    mid = _actor(guild=guild, top_position=30)
+    target = _member([], guild=guild)
+    ctx = _ctx(bot, guild, mid)
+    await _subcommand(bot, "restore").callback(cog, ctx, target)
+    added = [call.args[0].id for call in target.add_roles.await_args_list]
+    assert added == [low_role.id]
+    embed = ctx.reply.await_args.kwargs["embed"]
+    skipped_values = [item.value for item in embed.fields if item.name == "スキップしたロール"]
+    assert skipped_values and "上のロール" in skipped_values[0]
+
+    # all_safe の手動復元は Bot 以上の階層を持つ人だけ。
+    await sticky_service.update_settings(db, GUILD, mode="all_safe")
+    await sticky_service.save_snapshot(db, GUILD, USER, [low_role.id])
+    low = _actor(guild=guild, top_position=50)
+    ctx = _ctx(bot, guild, low)
+    target = _member([], guild=guild)
+    await _subcommand(bot, "restore").callback(cog, ctx, target)
+    assert "Bot の最上位ロール以上" in ctx.reply.await_args.kwargs["embed"].description
+    assert await sticky_service.count_snapshots(db, GUILD) == 1
+
+
+def test_public_problem_hides_private_channel_names():
+    assert sticky_service.public_problem(None) == ""
+    assert sticky_service.public_problem("危険な権限（`administrator`）を持つため付与できません。") == (
+        "危険な権限（`administrator`）を持つため付与できません。"
+    )
+    problem = "`ロール` は非公開チャンネル（#secret-staff）を閲覧できる上書きが付いているため設定できません。"
+    summary = sticky_service.public_problem(problem)
+    assert summary == sticky_service.CHANNEL_PROBLEM_SUMMARY
+    assert "secret-staff" not in summary
 
 
 async def test_restore_command_manual(bot, db):

@@ -72,17 +72,44 @@ def restore_block_problem(
     guild_settings: GuildSettings | None,
     *,
     channel_entries: dict[int, dict[int, tuple[int, bool]]] | None = None,
+    actor: discord.abc.User | discord.Member | None = None,
 ) -> str | None:
     """そのロールをスティッキーロールとして復元してはいけない理由（`None` なら安全）。
 
     既存のロール付与検証（`role_assign_problem`）で `@everyone`・`managed`・Bot の
     最上位ロール以上・危険な権限・チャンネル権限の上書きを確認し、加えて予約ロール
     （管理者/Mod・除外・隔離）を拒否する。`channel_entries` を渡すと上書きの計算を
-    共有できる（複数ロールを続けて検証するとき）。
+    共有できる（複数ロールを続けて検証するとき）。`actor` を渡すと実行者より上の
+    ロールも拒否する（手動復元）。
     """
     if guild_settings is not None and (problem := reserved_role_problem(role, guild_settings)):
         return problem
-    return role_assign_problem(guild, role, actor=None, allow_dangerous=False, channel_entries=channel_entries)
+    return role_assign_problem(
+        guild,
+        role,
+        actor=actor,
+        allow_dangerous=False,
+        channel_entries=channel_entries,
+    )
+
+
+def actor_can_restore_all(guild: discord.Guild, actor: discord.abc.User | discord.Member) -> bool:
+    """「安全なロールすべて」の有効化・手動復元を任せてよい階層か。
+
+    Web は実行者の階層を確かめられないため管理者限定にしている。Discord では管理者・
+    サーバー所有者、または「ロールの管理」を持ち Bot の最上位ロール以上の位置の
+    ロールを持つ実行者だけを許可する（Bot が付与しうるすべてのロールより上にいる）。
+    """
+    if not isinstance(actor, discord.Member):
+        return False
+    if actor.id == guild.owner_id or actor.guild_permissions.administrator:
+        return True
+    if not member_has_permission(actor, "manage_roles"):
+        return False
+    me = guild.me
+    if me is None:
+        return False
+    return actor.top_role.position >= me.top_role.position
 
 
 def build_restore_plan(
@@ -90,11 +117,14 @@ def build_restore_plan(
     saved_role_ids: list[int],
     settings: sticky_service.StickyRoleSettings,
     guild_settings: GuildSettings | None,
+    *,
+    actor: discord.abc.User | discord.Member | None = None,
 ) -> tuple[list[discord.Role], list[tuple[str, str]]]:
     """保存済みロールから、復元するロールと、スキップする（名前, 理由）を返す。
 
     除外ロール・指定モードの対象外は静かにスキップする（設定どおりなので監査には出さない）。
     削除済み・安全でない・ギルド設定を確認できないロールは理由つきで返す。
+    `actor` を渡すと、実行者より上のロールもスキップ理由つきで返す（手動復元）。
     """
     excluded = set(settings.excluded_role_ids)
     allowed = set(settings.role_ids)
@@ -116,7 +146,7 @@ def build_restore_plan(
         if guild_settings is None:
             blocked.append((role.name, "ギルド設定を確認できないため復元しません。"))
             continue
-        if problem := restore_block_problem(guild, role, guild_settings, channel_entries=channel_entries):
+        if problem := restore_block_problem(guild, role, guild_settings, channel_entries=channel_entries, actor=actor):
             blocked.append((role.name, problem.replace("\n", " ")))
             continue
         eligible.add(role_id)
@@ -130,7 +160,10 @@ def role_warnings(
     settings: sticky_service.StickyRoleSettings,
     guild_settings: GuildSettings | None,
 ) -> list[str]:
-    """設定された対象ロールのうち、いま復元できないもの（設定画面に出す）。"""
+    """設定された対象ロールのうち、いま復元できないもの（設定画面に出す）。
+
+    返す文言には非公開チャンネルの名前を含めない（`public_problem()` で伏せる）。
+    """
     warnings: list[str] = []
     channel_entries = channel_overwrite_entries(guild)
     for role_id in settings.role_ids:
@@ -139,7 +172,7 @@ def role_warnings(
             warnings.append(f"• ロール `{role_id}` は削除されています。")
             continue
         if problem := restore_block_problem(guild, role, guild_settings, channel_entries=channel_entries):
-            warnings.append(f"• {role.mention}: {problem.splitlines()[0]}")
+            warnings.append(f"• {role.mention}: {sticky_service.public_problem(problem)}")
     return warnings
 
 
@@ -212,7 +245,14 @@ async def enable_block_problem(
     me = guild.me
     if me is None or not getattr(me.guild_permissions, "manage_roles", False):
         return "Bot に「ロールの管理」権限がありません。権限を付けてから有効にしてください。"
-    if settings.mode != sticky_service.MODE_SELECTED or not settings.role_ids:
+    if settings.mode == sticky_service.MODE_ALL_SAFE:
+        if not actor_can_restore_all(guild, actor):
+            return (
+                "「安全なロールすべて」モードで有効にするには、管理者（Administrator）または"
+                "Bot の最上位ロール以上の位置のロール（「ロールの管理」権限つき）が必要です。"
+            )
+        return None
+    if not settings.role_ids:
         return None
     try:
         guild_settings = await get_guild_settings(db, guild.id)
@@ -377,6 +417,8 @@ class StickyRoles(commands.Cog):
             guild = member.guild
             settings = await sticky_service.get_settings(self.bot.db, guild.id)
             if not settings.enabled:
+                # 機能が OFF のあいだに退出したメンバーの古い保存を残さない（古いロールを戻さない）。
+                await sticky_service.delete_snapshot(self.bot.db, guild.id, member.id)
                 return
             try:
                 guild_settings = await get_guild_settings(self.bot.db, guild.id)
@@ -389,6 +431,8 @@ class StickyRoles(commands.Cog):
                     guild.id,
                     member.id,
                 )
+                # 以前の保存が残っていれば消す（処置中の退出で古いロールを復元させない）。
+                await sticky_service.delete_snapshot(self.bot.db, guild.id, member.id)
                 return
             excluded = set(settings.excluded_role_ids)
             allowed = set(settings.role_ids)
@@ -397,16 +441,14 @@ class StickyRoles(commands.Cog):
                 for role in member.roles
                 if role.id not in excluded and (settings.mode == sticky_service.MODE_ALL_SAFE or role.id in allowed)
             ]
-            if not candidates:
-                return
-            channel_entries = channel_overwrite_entries(guild)
             role_ids: list[int] = []
-            for role in candidates:
-                if restore_block_problem(guild, role, guild_settings, channel_entries=channel_entries) is not None:
-                    continue
-                role_ids.append(role.id)
-            if not role_ids:
-                return
+            if candidates:
+                channel_entries = channel_overwrite_entries(guild)
+                for role in candidates:
+                    if restore_block_problem(guild, role, guild_settings, channel_entries=channel_entries) is not None:
+                        continue
+                    role_ids.append(role.id)
+            # 対象が空（候補なし・安全なロールなし）でも呼び、以前の保存を必ず置き換える（古いロールを戻さない）。
             await sticky_service.save_snapshot(
                 self.bot.db,
                 guild.id,
@@ -424,20 +466,29 @@ class StickyRoles(commands.Cog):
             if member.bot:
                 return
             guild = member.guild
-            snapshot = await sticky_service.take_snapshot(self.bot.db, guild.id, member.id)
-            if snapshot is None:
-                return
             settings = await sticky_service.get_settings(self.bot.db, guild.id)
             if not settings.enabled:
+                # 機能が OFF のあいだは保存を消さない（有効にしたあと `/stickyroles restore` で使える）。
                 logger.info("スティッキーロールが OFF のため復元しません guild=%s user=%s", guild.id, member.id)
                 return
-            guild_settings: GuildSettings | None
             try:
                 guild_settings = await get_guild_settings(self.bot.db, guild.id)
             except Exception:
+                # 判定できないときは復元しない（fail-closed）。保存は残してあとで手動復元できるようにする。
                 logger.exception("ギルド設定を取得できないため、スティッキーロールを復元しません guild=%s", guild.id)
-                guild_settings = None
-            restored, blocked, failed = await self._apply_snapshot(
+                return
+            if _moderation_active(member, guild_settings):
+                # 隔離中・タイムアウト中の再参加では復元しない（保存は残し、処置解除後に手動復元できる）。
+                logger.info(
+                    "隔離中またはタイムアウト中のため、スティッキーロールの復元を見送ります guild=%s user=%s",
+                    guild.id,
+                    member.id,
+                )
+                return
+            snapshot = await sticky_service.take_snapshot(self.bot.db, guild.id, member.id)
+            if snapshot is None:
+                return
+            restored, blocked, failed, retry_ids = await self._apply_snapshot(
                 guild, member, snapshot, settings, guild_settings, reason=RESTORE_REASON
             )
             for name, reason in blocked[:AUDIT_LIST_LIMIT]:
@@ -448,14 +499,15 @@ class StickyRoles(commands.Cog):
                     name,
                     reason,
                 )
-            for name, reason in failed[:AUDIT_LIST_LIMIT]:
+            for role, reason in failed[:AUDIT_LIST_LIMIT]:
                 logger.warning(
                     "スティッキーロールの付与に失敗しました: guild=%s user=%s role=%s（%s）",
                     guild.id,
                     member.id,
-                    name,
+                    role.name,
                     reason,
                 )
+            await self._keep_retry_snapshot(guild.id, member.id, retry_ids, settings)
             await self._record_restore(
                 guild.id,
                 actor=None,
@@ -469,6 +521,23 @@ class StickyRoles(commands.Cog):
         except Exception:
             logger.exception("スティッキーロールの復元に失敗しました user=%s", getattr(member, "id", "?"))
 
+    async def _keep_retry_snapshot(
+        self,
+        guild_id: int,
+        user_id: int,
+        role_ids: list[int],
+        settings: sticky_service.StickyRoleSettings,
+    ) -> None:
+        """一時的な失敗・隔離による中断分だけを再試行用に残す（`/stickyroles restore` で使う）。"""
+        if not role_ids:
+            return
+        try:
+            await sticky_service.save_snapshot(
+                self.bot.db, guild_id, user_id, role_ids, retention_days=settings.retention_days
+            )
+        except Exception:
+            logger.exception("スティッキーロールの再試行用の保存に失敗しました guild=%s user=%s", guild_id, user_id)
+
     async def _apply_snapshot(
         self,
         guild: discord.Guild,
@@ -478,23 +547,36 @@ class StickyRoles(commands.Cog):
         guild_settings: GuildSettings | None,
         *,
         reason: str,
-    ) -> tuple[list[discord.Role], list[tuple[str, str]], list[tuple[str, str]]]:
-        """スナップショットのロールを 1 件ずつ付与する（失敗しても止めない）。"""
-        roles, blocked = build_restore_plan(guild, snapshot.role_ids, settings, guild_settings)
+        actor: discord.abc.User | discord.Member | None = None,
+    ) -> tuple[list[discord.Role], list[tuple[str, str]], list[tuple[discord.Role, str]], list[int]]:
+        """スナップショットのロールを 1 件ずつ付与する（失敗しても止めない）。
+
+        戻り値は（復元したロール, スキップ（名前・理由）, 失敗（ロール・理由）, 再試行用のロール ID）。
+        """
+        roles, blocked = build_restore_plan(guild, snapshot.role_ids, settings, guild_settings, actor=actor)
         held = {role.id for role in member.roles}
         restored: list[discord.Role] = []
-        failed: list[tuple[str, str]] = []
-        for role in roles:
+        failed: list[tuple[discord.Role, str]] = []
+        retry_ids: list[int] = []
+        for index, role in enumerate(roles):
+            if guild_settings is not None and _moderation_active(member, guild_settings):
+                # 他のリスナーが隔離・タイムアウトを付けていたらつづきは付与せず、あとで再試行できるよう残す。
+                for skipped in roles[index:]:
+                    blocked.append((skipped.name, "隔離中またはタイムアウト中になったため復元を中断しました。"))
+                    retry_ids.append(skipped.id)
+                break
             if role.id in held:
                 continue
             try:
                 await member.add_roles(role, reason=reason)
                 restored.append(role)
             except discord.Forbidden:
-                failed.append((role.name, "Bot に「ロールの管理」権限がないか、ロールが Bot の最上位ロール以上です。"))
+                failed.append((role, "Bot に「ロールの管理」権限がないか、ロールが Bot の最上位ロール以上です。"))
+                retry_ids.append(role.id)
             except discord.HTTPException as error:
-                failed.append((role.name, f"Discord API のエラー（HTTP {getattr(error, 'status', '?')}）"))
-        return restored, blocked, failed
+                failed.append((role, f"Discord API のエラー（HTTP {getattr(error, 'status', '?')}）"))
+                retry_ids.append(role.id)
+        return restored, blocked, failed, retry_ids
 
     async def _record_restore(
         self,
@@ -504,7 +586,7 @@ class StickyRoles(commands.Cog):
         target: discord.Member,
         restored: list[discord.Role],
         blocked: list[tuple[str, str]],
-        failed: list[tuple[str, str]],
+        failed: list[tuple[discord.Role, str]],
         settings: sticky_service.StickyRoleSettings,
         manual: bool,
     ) -> None:
@@ -528,7 +610,7 @@ class StickyRoles(commands.Cog):
         if blocked:
             detail["skipped_roles"] = [f"{name}: {reason}" for name, reason in blocked[:AUDIT_LIST_LIMIT]]
         if failed:
-            detail["failed_roles"] = [f"{name}: {reason}" for name, reason in failed[:AUDIT_LIST_LIMIT]]
+            detail["failed_roles"] = [f"{role.name}: {reason}" for role, reason in failed[:AUDIT_LIST_LIMIT]]
         if manual:
             detail["notice"] = "手動復元（/stickyroles restore）"
         if actor is not None:
@@ -702,6 +784,17 @@ class StickyRoles(commands.Cog):
                     mention_author=False,
                 )
                 return
+            if not actor_can_restore_all(guild, ctx.author):
+                await ctx.reply(
+                    embed=error_embed(
+                        "変更できません",
+                        "有効のまま「安全なロールすべて」へ切り替えるには、管理者（Administrator）または"
+                        "Bot の最上位ロール以上の位置のロールが必要です（Bot より下のロールしか持たない人は、"
+                        "Bot が付与しうるすべてのロールを自分では付与できません）。",
+                    ),
+                    mention_author=False,
+                )
+                return
             me = guild.me
             if me is None or not me.guild_permissions.manage_roles:
                 await ctx.reply(
@@ -781,12 +874,18 @@ class StickyRoles(commands.Cog):
                 )
                 return
             blocked: list[str] = []
+            channel_entries = channel_overwrite_entries(guild)
             for role in found:
                 if (problem := reserved_role_problem(role, guild_settings)) is not None:
                     blocked.append(f"• {role.name}: {problem}")
                     continue
-                if (problem := role_assign_problem(guild, role, actor=ctx.author, allow_dangerous=False)) is not None:
-                    blocked.append(f"• {problem.replace(chr(10), ' ')}")
+                if (
+                    problem := role_assign_problem(
+                        guild, role, actor=ctx.author, allow_dangerous=False, channel_entries=channel_entries
+                    )
+                ) is not None:
+                    # 非公開チャンネルの名前は含めない（実行者が見られない可能性があるため）。
+                    blocked.append(f"• {role.name}: {sticky_service.public_problem(problem)}")
             if blocked:
                 await ctx.reply(
                     embed=error_embed(
@@ -954,6 +1053,34 @@ class StickyRoles(commands.Cog):
                 mention_author=False,
             )
             return
+        try:
+            guild_settings = await get_guild_settings(self.bot.db, guild.id)
+        except Exception:
+            logger.exception("ギルド設定を取得できないため、スティッキーロールを復元しません guild=%s", guild.id)
+            await ctx.reply(
+                embed=error_embed("復元できません", "ギルド設定を読み込めませんでした。もう一度お試しください。"),
+                mention_author=False,
+            )
+            return
+        if _moderation_active(member, guild_settings):
+            await ctx.reply(
+                embed=error_embed(
+                    "復元できません",
+                    "このメンバーは隔離中またはタイムアウト中です。処置が解除されてから実行してください",
+                ),
+                mention_author=False,
+            )
+            return
+        if settings.mode == sticky_service.MODE_ALL_SAFE and not actor_can_restore_all(guild, ctx.author):
+            await ctx.reply(
+                embed=error_embed(
+                    "復元できません",
+                    "「安全なロールすべて」モードの手動復元には、管理者（Administrator）または"
+                    "Bot の最上位ロール以上の位置のロールが必要です。",
+                ),
+                mention_author=False,
+            )
+            return
         snapshot = await sticky_service.take_snapshot(self.bot.db, guild.id, member.id)
         if snapshot is None:
             await ctx.reply(
@@ -964,15 +1091,16 @@ class StickyRoles(commands.Cog):
                 mention_author=False,
             )
             return
-        guild_settings: GuildSettings | None
-        try:
-            guild_settings = await get_guild_settings(self.bot.db, guild.id)
-        except Exception:
-            logger.exception("ギルド設定を取得できないため、スティッキーロールを復元しません guild=%s", guild.id)
-            guild_settings = None
-        restored, blocked, failed = await self._apply_snapshot(
-            guild, member, snapshot, settings, guild_settings, reason=MANUAL_RESTORE_REASON
+        restored, blocked, failed, retry_ids = await self._apply_snapshot(
+            guild,
+            member,
+            snapshot,
+            settings,
+            guild_settings,
+            reason=MANUAL_RESTORE_REASON,
+            actor=ctx.author,
         )
+        await self._keep_retry_snapshot(guild.id, member.id, retry_ids, settings)
         await self._record_restore(
             guild.id,
             actor=ctx.author,
@@ -994,14 +1122,16 @@ class StickyRoles(commands.Cog):
             field(
                 embed,
                 "スキップしたロール",
-                "\n".join(f"• {name}: {reason}" for name, reason in blocked[:AUDIT_LIST_LIMIT]),
+                "\n".join(
+                    f"• {name}: {sticky_service.public_problem(reason)}" for name, reason in blocked[:AUDIT_LIST_LIMIT]
+                ),
                 inline=False,
             )
         if failed:
             field(
                 embed,
                 "付与に失敗したロール",
-                "\n".join(f"• {name}: {reason}" for name, reason in failed[:AUDIT_LIST_LIMIT]),
+                "\n".join(f"• {role.name}: {reason}" for role, reason in failed[:AUDIT_LIST_LIMIT]),
                 inline=False,
             )
         await ctx.reply(embed=embed, mention_author=False)

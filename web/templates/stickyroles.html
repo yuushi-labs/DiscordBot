@@ -22,7 +22,9 @@
 {% endif %}
 {% if not can_edit %}
 <p class="alert alert-warn" role="status">
-  スティッキーロールの変更は管理者（Administrator）だけが行えます（参加者へロールを付与する設定のため、Discord のコマンドと同じ基準です）。
+  スティッキーロールの変更は管理者（Administrator）だけが行えます。Discord では <code>manage_guild</code>＋<code>manage_roles</code>
+  （「安全なロールすべて」モードと手動復元は管理者または Bot 以上の階層）で操作できますが、
+  Web では実行者のロール階層を検証できないため、参加者へロールを付与するこの設定は管理者に限ります。
   画面は閲覧できますが、保存ボタンは無効です。
 </p>
 {% endif %}

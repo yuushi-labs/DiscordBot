@@ -39,6 +39,25 @@ MODE_LABELS: dict[str, str] = {
     MODE_ALL_SAFE: "安全なロールすべて（除外を除く）",
 }
 
+# チャンネル権限の上書きに問題があるときの、画面・応答向けの文言。
+# `channel_access_problem()` の詳細には非公開チャンネルの名前が含まれるため、
+# 画面やチャットには詳細を出さずにこの文言へ置き換える。
+CHANNEL_PROBLEM_SUMMARY = (
+    "チャンネル権限の上書き（危険な権限または非公開チャンネルの閲覧）が付いているため対象にできません。"
+    "Discord のチャンネル設定で、このロールの上書きを外してください。"
+)
+
+
+def public_problem(problem: str | None) -> str:
+    """画面・応答に出す理由から非公開チャンネルの名前を伏せる。"""
+    if not problem:
+        return ""
+    lines = [line.strip() for line in str(problem).splitlines() if line.strip()]
+    if any("チャンネル" in line for line in lines):
+        return CHANNEL_PROBLEM_SUMMARY
+    return " ".join(lines)
+
+
 DEFAULT_RETENTION_DAYS = 30
 MIN_RETENTION_DAYS = 1
 MAX_RETENTION_DAYS = 90

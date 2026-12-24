@@ -68,13 +68,28 @@ def create_router(deps: WebDeps) -> APIRouter:
     client_ip = deps.client_ip
     render = deps.render
 
+    def bot_can_manage_roles(snapshot: dict[str, Any] | None) -> bool:
+        if snapshot is None:
+            return False
+        try:
+            permissions = int(snapshot.get("bot_permissions") or 0)
+        except (TypeError, ValueError):
+            return False
+        return bool(permissions & (role_validation.ADMINISTRATOR | role_validation.MANAGE_ROLES))
+
     def role_source_problem(snapshot: dict[str, Any] | None, role_id: int, reserved: dict[int, str]) -> str | None:
-        """対象ロールに指定できるか（予約ロールと、スナップショットによる付与検証）。"""
+        """対象ロールに指定できるか（予約ロールと、スナップショットによる付与検証）。
+
+        返す文言には非公開チャンネルの名前を含めない（`sticky_roles.public_problem()`）。
+        """
         if role_id in reserved:
             return f"ロール `{role_id}` は{reserved[role_id]}に指定されているため対象ロールにできません。"
         if snapshot is None:
-            return f"ロール `{role_id}` を検証できません（Bot が起動していないため）。Bot の起動後に保存してください。"
-        return role_validation.grant_role_problem(snapshot, role_id, label="スティッキーロール")
+            return f"ロール `{role_id}` を検証できません（Bot が起動していないか、状態が古いため）。Bot の起動後に保存してください。"
+        problem = role_validation.grant_role_problem(snapshot, role_id, label="スティッキーロール")
+        if problem is None:
+            return None
+        return f"ロール `{role_id}`: {sticky_service.public_problem(problem)}"
 
     @router.get("/guilds/{guild_id}/stickyroles", response_class=HTMLResponse)
     async def stickyroles_page(
@@ -83,7 +98,9 @@ def create_router(deps: WebDeps) -> APIRouter:
         guild = await guild_access(session, guild_id)
         database = db(request)
         current = await sticky_service.get_settings(database, guild_id)
-        snapshot = bot_bridge.find_guild(guild_id)
+        # 鮮度切れ・ゲートウェイ切断中のスナップショットでは検証しない（古い状態で保存させない）。
+        status = bot_bridge.snapshot_status()
+        snapshot = bot_bridge.find_guild(guild_id) if status["ready"] else None
         roles = (snapshot or {}).get("roles") or []
         role_map = _snapshot_role_map(snapshot)
         guild_settings_row = await guild_settings.get_settings(database, guild_id)
@@ -140,7 +157,8 @@ def create_router(deps: WebDeps) -> APIRouter:
         back = f"/guilds/{guild_id}/stickyroles"
         try:
             current = await sticky_service.get_settings(database, guild_id)
-            snapshot = bot_bridge.find_guild(guild_id)
+            status = bot_bridge.snapshot_status()
+            snapshot = bot_bridge.find_guild(guild_id) if status["ready"] else None
             guild_settings_row = await guild_settings.get_settings(database, guild_id)
             reserved = _reserved_roles(guild_settings_row)
             new_role_ids = _form_id_list(form, "role_ids", field_name="対象ロール")
@@ -156,6 +174,13 @@ def create_router(deps: WebDeps) -> APIRouter:
             enabled = role_validation.flag_enabled(form.get("enabled"))
             role_ids_changed = not role_validation.ids_equal(new_role_ids, current.role_ids)
             enabling = enabled and not current.enabled
+            if enabling:
+                if snapshot is None:
+                    raise ValueError(
+                        "有効にするには Bot がオンラインで最新の状態が必要です（Bot を起動してから保存してください）。"
+                    )
+                if not bot_can_manage_roles(snapshot):
+                    raise ValueError("Bot に「ロールの管理」権限がありません。権限を付けてから有効にしてください。")
             if role_ids_changed or (enabling and mode == sticky_service.MODE_SELECTED and new_role_ids):
                 problems = [
                     problem
