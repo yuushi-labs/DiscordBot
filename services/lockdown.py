@@ -101,11 +101,13 @@ class IncidentActions:
     """そのロックダウンで Moriq が設定した Incident Actions の記録。
 
     `applied` は適用した項目（解除の対象）、`pending` はまだ解除できていない項目。
-    `until` は Discord 側の自動解除時刻。`last_error` は直近の失敗理由。
+    `skipped` は解除時に Discord 側の期限が記録と一致せず（外部で変更・解除されていたため）
+    Moriq の管理から外した項目。`until` は Discord 側の自動解除時刻。`last_error` は直近の失敗理由。
     """
 
     applied: list[str] = field(default_factory=list)
     pending: list[str] = field(default_factory=list)
+    skipped: list[str] = field(default_factory=list)
     until: str | None = None
     applied_at: str | None = None
     cleared_at: str | None = None
@@ -120,6 +122,7 @@ class IncidentActions:
         return {
             "applied": list(self.applied),
             "pending": list(self.pending),
+            "skipped": list(self.skipped),
             "until": self.until,
             "applied_at": self.applied_at,
             "cleared_at": self.cleared_at,
@@ -151,6 +154,7 @@ def _parse_incident_actions(value: Any) -> IncidentActions:
     return IncidentActions(
         applied=_clean_incident_keys(value.get("applied")),
         pending=_clean_incident_keys(value.get("pending")),
+        skipped=_clean_incident_keys(value.get("skipped")),
         until=str(value["until"]) if isinstance(value.get("until"), str) else None,
         applied_at=str(value["applied_at"]) if isinstance(value.get("applied_at"), str) else None,
         cleared_at=str(value["cleared_at"]) if isinstance(value.get("cleared_at"), str) else None,

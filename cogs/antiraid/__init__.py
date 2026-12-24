@@ -107,6 +107,7 @@ from .panic import (
     _discord_paused_text,
     _discord_time_iso,
     _incident_labels,
+    _incident_until_matches,
     _release_lockdown,
     _release_lockdown_with_result,
     _restore_channels,
@@ -192,6 +193,7 @@ __all__ = [
     "_discord_paused_text",
     "_discord_time_iso",
     "_incident_labels",
+    "_incident_until_matches",
     "_release_lockdown_with_result",
 ]
 

@@ -13,9 +13,9 @@
 </section>
 
 {% if panicked %}<p class="alert alert-ok" role="status">緊急ロックダウンを開始しました。変更は監査ログに記録されています。</p>{% endif %}
-{% if released %}<p class="alert alert-ok" role="status">緊急ロックダウンを解除しました。変更は監査ログに記録されています。</p>{% endif %}
+{% if released %}<p class="alert alert-ok" role="status">緊急ロックダウンを解除しました。{% if incident_skipped %}外部で変更/解除されていた招待の一時停止・DM 制限は未解除（スキップ）しました。{% endif %}変更は監査ログに記録されています。</p>{% endif %}
 {% if incident_saved %}<p class="alert alert-ok" role="status">パニック時の追加アクションの設定を保存しました。</p>{% endif %}
-{% if incident_cleared %}<p class="alert alert-ok" role="status">Moriq が設定した招待の一時停止・DM 制限を解除しました。変更は監査ログに記録されています。</p>{% endif %}
+{% if incident_cleared %}<p class="alert alert-ok" role="status">{% if incident_skipped %}Moriq が設定した招待の一時停止・DM 制限のうち、解除できる項目を解除しました（一部は外部で変更/解除されていたため未解除・スキップ）。{% else %}Moriq が設定した招待の一時停止・DM 制限を解除しました。{% endif %}変更は監査ログに記録されています。</p>{% elif incident_skipped %}<p class="alert alert-warn" role="status">招待の一時停止・DM 制限は外部で変更/解除されていたため、Moriq からは解除していません（未解除・スキップ）。変更は監査ログに記録されています。</p>{% endif %}
 {% if incident_nothing %}<p class="alert alert-ok" role="status">解除する招待の一時停止・DM 制限は残っていません。</p>{% endif %}
 {% if error %}<p class="alert alert-error" role="alert">実行できませんでした: {{ error }}</p>{% endif %}
 {% if not bot_online %}

@@ -439,6 +439,7 @@ async def web_action(bot: DiscordBot, name: str, payload: dict[str, Any]) -> dic
         incident_applied = False
         incident_until: str | None = None
         incident_error: str | None = None
+        incident_attempted: list[str] = []
         async with lockdown_service.guild_lock(guild.id):
             if await lockdown_service.get_active(bot.db, guild.id) is not None:
                 return {"ok": False, "reason": "すでに緊急ロックダウンが実行中です。"}
@@ -464,12 +465,13 @@ async def web_action(bot: DiscordBot, name: str, payload: dict[str, Any]) -> dic
             settings = await guild_settings.get_settings(bot.db, guild.id)
             if getattr(settings, "panic_incident_actions_enabled", False):
                 try:
-                    record, incident_error = await _apply_panic_incident_actions(
+                    record, incident_error, incident_attempted = await _apply_panic_incident_actions(
                         bot.db, guild, settings, started_at=started.started_at, actor_id=actor_id
                     )
                 except Exception:  # noqa: BLE001 - フェイルセーフ: チャンネルのロックは完了させる
                     logger.exception("緊急ロックダウンの Incident Actions の適用で予期しない失敗 guild=%s", guild.id)
                     record, incident_error = None, "Discord への通信に失敗しました"
+                    incident_attempted = list(lockdown_service.INCIDENT_ACTION_KEYS)
                 if record is not None:
                     incident_applied = True
                     incident_until = record.until
@@ -480,6 +482,7 @@ async def web_action(bot: DiscordBot, name: str, payload: dict[str, Any]) -> dic
             "incident_applied": incident_applied,
             "incident_until": incident_until,
             "incident_error": incident_error,
+            "incident_attempted": incident_attempted,
             "incident_skipped": bool(
                 getattr(settings, "panic_incident_actions_enabled", False)
                 and not incident_applied
@@ -497,7 +500,8 @@ async def web_action(bot: DiscordBot, name: str, payload: dict[str, Any]) -> dic
         if guild is None:
             return {"ok": False, "reason": "Bot がこのサーバーに参加していません。"}
         active_before = await lockdown_service.get_active(bot.db, guild.id)
-        had_incident = bool(active_before is not None and active_before.incident_actions.pending)
+        before_pending = list(active_before.incident_actions.pending) if active_before is not None else []
+        had_incident = bool(before_pending)
         (
             restored,
             remaining,
@@ -505,9 +509,13 @@ async def web_action(bot: DiscordBot, name: str, payload: dict[str, Any]) -> dic
             panel_message_id,
             incident_pending,
             incident_error,
+            incident_skipped,
         ) = await _release_lockdown_with_result(bot, guild)
         if not finished:
             return {"ok": False, "reason": "緊急ロックダウンは実行されていません。"}
+        incident_cleared_keys = [
+            key for key in before_pending if key not in incident_pending and key not in incident_skipped
+        ]
         if remaining or incident_pending:
             reasons: list[str] = []
             if remaining:
@@ -518,6 +526,10 @@ async def web_action(bot: DiscordBot, name: str, payload: dict[str, Any]) -> dic
                 reasons.append(
                     f"{_incident_labels(incident_pending)} を解除できませんでした: {incident_error or '理由不明'}。"
                 )
+            if incident_skipped:
+                reasons.append(
+                    f"{_incident_labels(incident_skipped)}は外部で変更/解除されていたため未解除（スキップ）しました。"
+                )
             reasons.append("もう一度お試しください。")
             return {
                 "ok": False,
@@ -525,6 +537,8 @@ async def web_action(bot: DiscordBot, name: str, payload: dict[str, Any]) -> dic
                 "restored": restored,
                 "remaining": len(remaining),
                 "incident_pending": incident_pending,
+                "incident_cleared_keys": incident_cleared_keys,
+                "incident_skipped": incident_skipped,
                 "reason": "".join(reasons),
             }
         if panel_message_id is not None:
@@ -535,6 +549,8 @@ async def web_action(bot: DiscordBot, name: str, payload: dict[str, Any]) -> dic
             "ok": True,
             "restored": restored,
             "incident_cleared": bool(had_incident),
+            "incident_cleared_keys": incident_cleared_keys,
+            "incident_skipped": incident_skipped,
         }
 
     if name == "antiraid.incident_status":

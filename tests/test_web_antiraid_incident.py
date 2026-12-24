@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from datetime import UTC, datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
@@ -132,7 +133,8 @@ def test_antiraid_incident_settings_saves_clamps_and_audits(seeded, bridge):  # 
         assert _audit_actions(seeded, GOOD_GUILD).count("antiraid.incident_settings") == 2
 
 
-async def _seed_pending(db: Database) -> None:
+async def _seed_pending(db: Database) -> str:
+    until = (datetime.now(UTC) + timedelta(hours=12)).replace(microsecond=0)
     started = await lockdown_service.begin(db, GOOD_GUILD, {})
     assert started is not None
     await lockdown_service.set_incident_actions(
@@ -142,15 +144,19 @@ async def _seed_pending(db: Database) -> None:
         incident_actions=lockdown_service.IncidentActions(
             applied=["invites", "dms"],
             pending=["invites", "dms"],
-            until="2026-12-25T12:00:00+00:00",
-            applied_at="2026-12-24T12:00:00+00:00",
+            until=until.isoformat(),
+            applied_at=(until - timedelta(hours=12)).isoformat(),
             actor_id=1,
         ),
     )
+    return until.isoformat()
 
 
 def test_antiraid_incident_clear_uses_bot_action_and_audits(seeded, bridge):  # noqa: F811
-    _with_db(seeded, _seed_pending)
+    until = _with_db(seeded, _seed_pending)
+    expected_label = (
+        datetime.fromisoformat(until).astimezone(timezone(timedelta(hours=9))).strftime("%Y-%m-%d %H:%M JST")
+    )
     calls: list[tuple[str, dict]] = []
 
     async def runner(name: str, payload: dict) -> dict:
@@ -165,7 +171,7 @@ def test_antiraid_incident_clear_uses_bot_action_and_audits(seeded, bridge):  # 
         page = client.get(f"/guilds/{GOOD_GUILD}/antiraid")
         assert f'action="/guilds/{GOOD_GUILD}/antiraid/incident-clear"' in page.text
         assert "未解除: 招待の一時停止・DM 制限" in page.text
-        assert "2026-12-25 21:00 JST" in page.text
+        assert expected_label in page.text
 
         response = client.post(
             f"/guilds/{GOOD_GUILD}/antiraid/incident-clear",
@@ -344,3 +350,89 @@ def test_antiraid_unpanic_partial_records_failure_reason_in_audit(seeded, bridge
     detail = _with_db(seeded, read_detail)
     assert "招待停止・DM 制限: 未解除 招待の一時停止・DM 制限" in detail
     assert "Bot に権限がありません" in detail
+
+
+def test_antiraid_unpanic_records_skipped_incident_actions_in_audit_and_page(seeded, bridge):  # noqa: F811
+    _with_db(seeded, _seed_pending)
+
+    async def runner(name: str, payload: dict) -> dict:
+        if name == "antiraid.unpanic":
+            return {
+                "ok": True,
+                "restored": 1,
+                "incident_cleared": True,
+                "incident_cleared_keys": ["dms"],
+                "incident_skipped": ["invites"],
+            }
+        return {"ok": False, "reason": "unknown"}
+
+    bot_bridge.set_action_runner(runner)
+    with TestClient(_app(seeded)) as client:
+        me = login(client)
+        response = client.post(
+            f"/guilds/{GOOD_GUILD}/antiraid/unpanic",
+            data={"csrf": me["csrf"]},
+            follow_redirects=False,
+        )
+        assert response.status_code == 302
+        location = response.headers["location"]
+        assert "released=1" in location and "incident_skipped=1" in location
+        page = client.get(location)
+        assert "外部で変更/解除されていた招待の一時停止・DM 制限は未解除（スキップ）しました" in page.text
+
+    async def read_detail(db: Database) -> str:
+        cursor = await db.conn.execute(
+            "SELECT detail FROM dashboard_audit_logs WHERE guild_id = ? AND action = 'antiraid.unpanic' ORDER BY id DESC",
+            (GOOD_GUILD,),
+        )
+        row = await cursor.fetchone()
+        await cursor.close()
+        return str(row["detail"]) if row is not None else ""
+
+    detail = _with_db(seeded, read_detail)
+    assert "招待の一時停止・DM 制限を解除: DM 制限" in detail
+    assert "外部で変更/解除されていたため未解除（スキップ）: 招待の一時停止" in detail
+
+
+def test_antiraid_incident_clear_only_skipped_reports_on_page_and_audit(seeded, bridge):  # noqa: F811
+    _with_db(seeded, _seed_pending)
+
+    async def runner(name: str, payload: dict) -> dict:
+        if name == "antiraid.incident_clear":
+            return {
+                "ok": True,
+                "nothing": False,
+                "cleared": [],
+                "skipped": ["invites", "dms"],
+                "pending": [],
+                "channels_locked": True,
+            }
+        return {"ok": False, "reason": "unknown"}
+
+    bot_bridge.set_action_runner(runner)
+    with TestClient(_app(seeded)) as client:
+        me = login(client)
+        response = client.post(
+            f"/guilds/{GOOD_GUILD}/antiraid/incident-clear",
+            data={"csrf": me["csrf"]},
+            follow_redirects=False,
+        )
+        assert response.status_code == 302
+        location = response.headers["location"]
+        assert "incident_skipped=1" in location
+        assert "incident_cleared=1" not in location
+        page = client.get(location)
+        assert "外部で変更/解除されていたため、Moriq からは解除していません（未解除・スキップ）" in page.text
+
+    async def read_detail(db: Database) -> str:
+        cursor = await db.conn.execute(
+            "SELECT detail FROM dashboard_audit_logs WHERE guild_id = ? AND action = 'antiraid.incident_clear' ORDER BY id DESC",
+            (GOOD_GUILD,),
+        )
+        row = await cursor.fetchone()
+        await cursor.close()
+        return str(row["detail"]) if row is not None else ""
+
+    detail = _with_db(seeded, read_detail)
+    assert "外部で変更/解除されていたため未解除（スキップ）: 招待の一時停止・DM 制限" in detail
+    assert "チャンネルのロックダウンは継続中" in detail

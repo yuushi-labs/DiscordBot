@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import logging
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any, cast
 
 import discord
@@ -32,6 +32,8 @@ logger = logging.getLogger(__name__)
 
 _INCIDENT_AUDIT_EVENT = "antiraid_panic"
 _INCIDENT_SETTINGS_AUDIT_EVENT = "antiraid_incident_settings"
+# Discord は一時停止の期限を秒精度に丸めて返すことがあるため、この差までは同じ期限とみなす。
+_INCIDENT_UNTIL_TOLERANCE = timedelta(seconds=1)
 
 
 # --------------------------------------------------------------------------- #
@@ -75,6 +77,22 @@ def _discord_time_iso(value: Any) -> str | None:
     return value.isoformat() if isinstance(value, datetime) else None
 
 
+def _incident_until_matches(current: Any, until: str | None) -> bool:
+    """Discord 側の現在の期限が、Moriq が設定した記録の `until` と一致するか。
+
+    `Guild.invites_paused_until` / `Guild.dms_paused_until` の現在値と、記録に残した
+    `until` を比べる。Discord 側が `None`（すでに解除済み）・記録に期限がない・壊れた値は
+    一致しない扱いにして、管理者の保護を外さない。秒精度への丸めによる差は許容する。
+    """
+    recorded = timeutil.parse_datetime(until) if until else None
+    if recorded is None or not isinstance(current, datetime):
+        return False
+    observed = timeutil.parse_datetime(current)
+    if observed is None:
+        return False
+    return abs(observed - recorded) <= _INCIDENT_UNTIL_TOLERANCE
+
+
 def _owned_incident_keys(guild: discord.Guild, now: datetime) -> list[str]:
     """Moriq が新たに設定してよい項目（Discord 側ですでに一時停止・制限されていないもの）。"""
 
@@ -96,14 +114,15 @@ async def _apply_panic_incident_actions(
     *,
     started_at: str,
     actor_id: int | None = None,
-) -> tuple[lockdown.IncidentActions | None, str | None]:
+) -> tuple[lockdown.IncidentActions | None, str | None, list[str]]:
     """緊急ロックダウン開始時に、opt-in されていれば招待停止・DM 制限を設定する。
 
-    失敗しても例外を投げず `(None, 理由)` を返す（チャンネルのロックは止めない）。
+    失敗しても例外を投げず `(None, 理由, 適用を試みたキー)` を返す（チャンネルのロックは止めない）。
+    適用を試みたキーは、すでに Discord 側で設定済みだった項目と失敗を区別して伝えるために返す。
     設定できたときは、解除時に戻す項目を `lockdowns.incident_actions` に記録する。
     """
     if not getattr(settings, "panic_incident_actions_enabled", False):
-        return None, None
+        return None, None, []
     hours = lockdown.coerce_incident_hours(getattr(settings, "panic_incident_actions_hours", None))
     now = datetime.now(UTC)
     # Discord や管理者がすでに一時停止・DM 制限をしている項目は、Moriq の管理にしない
@@ -114,7 +133,7 @@ async def _apply_panic_incident_actions(
             "招待の一時停止・DM 制限はすでに Discord 側で設定されているため、Moriq は変更しません guild=%s",
             guild.id,
         )
-        return None, None
+        return None, None, []
     until = lockdown.incident_until(hours, now=now)
     edit_kwargs: dict[str, Any] = {}
     if lockdown.INCIDENT_ACTION_INVITES in owned:
@@ -122,11 +141,11 @@ async def _apply_panic_incident_actions(
     if lockdown.INCIDENT_ACTION_DMS in owned:
         edit_kwargs["dms_disabled_until"] = until
     try:
-        await guild.edit(**edit_kwargs)
+        edited = await guild.edit(**edit_kwargs)
     except Exception as exc:  # noqa: BLE001 - フェイルセーフ: 他のロックは続ける
         reason = _describe_incident_error(exc)
         logger.warning("緊急ロックダウンの招待一時停止・DM 制限を適用できませんでした guild=%s: %s", guild.id, exc)
-        return None, reason
+        return None, reason, owned
     record = lockdown.IncidentActions(
         applied=list(owned),
         pending=list(owned),
@@ -141,33 +160,64 @@ async def _apply_panic_incident_actions(
         saved = False
     if not saved:
         # 記録できないと解除のときに戻せなくなるため、Discord 側の制限をすぐ元に戻す。
-        pending_left, cleanup_error = await _clear_incident_actions(guild, list(owned))
-        if pending_left:
-            return None, (
-                f"適用した記録を保存できず、元に戻すことにも失敗しました（{cleanup_error or '理由不明'}）。"
-                "Discord で招待の一時停止・DM 制限を確認してください"
+        # いま設定したばかりなので、照合には Discord の応答で返った最新のギルド状態を使う。
+        current_guild = edited if isinstance(edited, discord.Guild) else guild
+        pending_left, skipped, cleanup_error = await _clear_incident_actions(
+            guild, list(owned), until=until.isoformat(), current_guild=current_guild
+        )
+        if pending_left or skipped:
+            detail = cleanup_error or (f"{_incident_labels(skipped)}は外部で変更されていたため元に戻せませんでした")
+            return (
+                None,
+                (
+                    f"適用した記録を保存できず、元に戻すことにも失敗しました（{detail}）。"
+                    "Discord で招待の一時停止・DM 制限を確認してください"
+                ),
+                owned,
             )
-        return None, "適用した記録を保存できなかったため、招待の一時停止・DM 制限を元に戻しました"
-    return record, None
+        return None, "適用した記録を保存できなかったため、招待の一時停止・DM 制限を元に戻しました", owned
+    return record, None, owned
 
 
-async def _clear_incident_actions(guild: discord.Guild, pending: list[str]) -> tuple[list[str], str | None]:
-    """Moriq が設定した招待停止・DM 制限だけを `None` で戻す。失敗時は残りのキーと理由を返す。"""
+async def _clear_incident_actions(
+    guild: discord.Guild,
+    pending: list[str],
+    *,
+    until: str | None,
+    current_guild: discord.Guild | None = None,
+) -> tuple[list[str], list[str], str | None]:
+    """Moriq が設定した招待停止・DM 制限だけを `None` で戻す。
+
+    解除の前に Discord 側の現在の期限（`Guild.invites_paused_until` / `Guild.dms_paused_until`）を
+    記録の `until` と照合し、一致する項目だけを `None` にする。ロックダウン中に管理者が
+    Discord 側で期限を変更・延長・解除していた項目（現在値が `None` の場合を含む）は
+    Moriq の管理から外して `skipped` として返し、保護を外さない。
+    戻り値は (解除できずに残ったキー, 照合で一致せずスキップしたキー, 失敗理由)。
+    """
     keys = [key for key in pending if key in lockdown.INCIDENT_ACTION_KEYS]
     if not keys:
-        return [], None
+        return [], [], None
+    observed = guild if current_guild is None else current_guild
+    current_values: dict[str, Any] = {
+        lockdown.INCIDENT_ACTION_INVITES: getattr(observed, "invites_paused_until", None),
+        lockdown.INCIDENT_ACTION_DMS: getattr(observed, "dms_paused_until", None),
+    }
+    owned = [key for key in keys if _incident_until_matches(current_values[key], until)]
+    skipped = [key for key in keys if key not in owned]
+    if not owned:
+        return [], skipped, None
     kwargs: dict[str, Any] = {}
-    if lockdown.INCIDENT_ACTION_INVITES in keys:
+    if lockdown.INCIDENT_ACTION_INVITES in owned:
         kwargs["invites_disabled_until"] = None
-    if lockdown.INCIDENT_ACTION_DMS in keys:
+    if lockdown.INCIDENT_ACTION_DMS in owned:
         kwargs["dms_disabled_until"] = None
     try:
         await guild.edit(**kwargs)
     except Exception as exc:  # noqa: BLE001 - フェイルセーフ: 解除処理を止めない
         reason = _describe_incident_error(exc)
         logger.warning("緊急ロックダウンの招待一時停止・DM 制限を解除できませんでした guild=%s: %s", guild.id, exc)
-        return keys, reason
-    return [], None
+        return owned, skipped, reason
+    return [], skipped, None
 
 
 async def _record_incident_audit(
@@ -211,7 +261,7 @@ async def _record_settings_audit(
     actor_name: str | None,
     changes: list[str],
 ) -> None:
-    """Incident Actions の設定変更を詳細監査ログに残す（`settings_update`）。"""
+    """Incident Actions の設定変更を詳細監査ログに残す（`antiraid_incident_settings`＝Web の設定変更と同じ種類）。"""
     try:
         config = await audit_service.get_config(db, guild_id)
         if not config.enabled:
@@ -220,7 +270,7 @@ async def _record_settings_audit(
             db,
             config,
             audit_service.LogEvent(
-                event_type="settings_update",
+                event_type=_INCIDENT_SETTINGS_AUDIT_EVENT,
                 actor_id=actor_id,
                 actor_name=actor_name,
                 detail={"changes": changes, "summary": "パニック時の追加アクション（Incident Actions）の設定変更"},
@@ -263,21 +313,27 @@ async def _restore_channels(guild: discord.Guild, previous: dict[str, Any]) -> t
     return restored, remaining
 
 
-async def _release_lockdown(bot: DiscordBot, guild: discord.Guild) -> tuple[int, dict[str, Any], bool, int | None]:
+async def _release_lockdown(
+    bot: DiscordBot, guild: discord.Guild
+) -> tuple[int, dict[str, Any], bool, int | None, list[str]]:
     """ロックダウンを解除する（ギルド単位で排他し、世代を照合して復旧情報を消す）。
 
     パネルのボタンと `/panic off` が同時に走っても、古い解除が新しいロックダウンの
     復旧情報を消さないよう、取得した `started_at` の行だけを `finish()` で更新する。
     あわせて、そのロックダウンで Moriq が設定した Incident Actions（招待の一時停止・DM 制限）も
-    未解除のものが残っていれば `None` で戻す。戻せなかった項目は再試行できるよう記録に残す。
-    戻り値は (復元件数, 復元できなかったチャンネル, 完了したか, パネルのメッセージ ID)。
+    未解除のものが残っていれば、Discord 側の現在の期限が記録の `until` と一致する項目だけを
+    `None` で戻す。一致しない（外部で変更・解除された）項目は `skipped` として管理から外す。
+    戻せなかった項目は再試行できるよう記録に残す。
+    戻り値は (復元件数, 復元できなかったチャンネル, 完了したか, パネルのメッセージ ID,
+    外部で変更・解除されていたためスキップした項目)。
     """
     async with lockdown.guild_lock(guild.id):
         active = await lockdown.get_active(bot.db, guild.id)
         if active is None:
-            return 0, {}, False, None
+            return 0, {}, False, None, []
         restored, remaining = await _restore_channels(guild, active.previous)
         record = active.incident_actions
+        skipped: list[str] = []
         if record.pending and lockdown.incident_actions_expired(record):
             # 期限が来ると Discord 側で自動的に解除される。権限が戻らなくても解除を詰まらせない。
             record.pending = []
@@ -285,8 +341,12 @@ async def _release_lockdown(bot: DiscordBot, guild: discord.Guild) -> tuple[int,
             record.cleared_at = datetime.now(UTC).isoformat()
             await lockdown.set_incident_actions(bot.db, guild.id, started_at=active.started_at, incident_actions=record)
         elif record.pending:
-            pending_left, error = await _clear_incident_actions(guild, list(record.pending))
+            pending_left, skipped, error = await _clear_incident_actions(
+                guild, list(record.pending), until=record.until
+            )
             record.pending = pending_left
+            if skipped:
+                record.skipped = [key for key in lockdown.INCIDENT_ACTION_KEYS if key in {*record.skipped, *skipped}]
             record.last_error = error or ""
             if not pending_left:
                 record.cleared_at = datetime.now(UTC).isoformat()
@@ -298,20 +358,24 @@ async def _release_lockdown(bot: DiscordBot, guild: discord.Guild) -> tuple[int,
             started_at=active.started_at,
             keep_active=bool(record.pending),
         )
-        return restored, remaining, finished, active.panel_message_id
+        return restored, remaining, finished, active.panel_message_id, skipped
 
 
 async def _release_lockdown_with_result(
     bot: DiscordBot, guild: discord.Guild
-) -> tuple[int, dict[str, Any], bool, int | None, list[str], str]:
-    """`_release_lockdown()` の結果に、解除できずに残った Incident Actions を添えて返す。"""
-    restored, remaining, finished, panel_message_id = await _release_lockdown(bot, guild)
+) -> tuple[int, dict[str, Any], bool, int | None, list[str], str, list[str]]:
+    """`_release_lockdown()` の結果に、未解除・スキップした Incident Actions を添えて返す。
+
+    戻り値は (復元件数, 復元できなかったチャンネル, 完了したか, パネルのメッセージ ID,
+    解除できずに残った項目, 失敗理由, 外部で変更・解除されていたためスキップした項目)。
+    """
+    restored, remaining, finished, panel_message_id, skipped = await _release_lockdown(bot, guild)
     if finished is False:
-        return restored, remaining, finished, panel_message_id, [], ""
+        return restored, remaining, finished, panel_message_id, [], "", skipped
     after = await lockdown.get_active(bot.db, guild.id)
     pending = list(after.incident_actions.pending) if after is not None else []
     error = after.incident_actions.last_error if after is not None else ""
-    return restored, remaining, finished, panel_message_id, pending, error
+    return restored, remaining, finished, panel_message_id, pending, error, skipped
 
 
 async def _clear_incident_actions_for_guild(bot: DiscordBot, guild: discord.Guild) -> dict[str, Any]:
@@ -323,6 +387,7 @@ async def _clear_incident_actions_for_guild(bot: DiscordBot, guild: discord.Guil
                 "ok": True,
                 "nothing": True,
                 "cleared": [],
+                "skipped": [],
                 "pending": [],
                 "channels_locked": bool(active is not None and active.previous),
             }
@@ -342,13 +407,16 @@ async def _clear_incident_actions_for_guild(bot: DiscordBot, guild: discord.Guil
                 "nothing": False,
                 "expired": True,
                 "cleared": cleared_expired,
+                "skipped": [],
                 "pending": [],
                 "channels_locked": channels_locked,
             }
         pending_before = list(record.pending)
-        pending_left, error = await _clear_incident_actions(guild, pending_before)
-        cleared = [key for key in pending_before if key not in pending_left]
+        pending_left, skipped, error = await _clear_incident_actions(guild, pending_before, until=record.until)
+        cleared = [key for key in pending_before if key not in pending_left and key not in skipped]
         record.pending = pending_left
+        if skipped:
+            record.skipped = [key for key in lockdown.INCIDENT_ACTION_KEYS if key in {*record.skipped, *skipped}]
         record.last_error = error or ""
         if not pending_left:
             record.cleared_at = datetime.now(UTC).isoformat()
@@ -362,10 +430,13 @@ async def _clear_incident_actions_for_guild(bot: DiscordBot, guild: discord.Guil
                 )
             else:
                 reason = f"{_incident_labels(pending_left)} を解除できませんでした: {error}"
+            if skipped:
+                reason += f"（{_incident_labels(skipped)} は外部で変更/解除されていたため未解除・スキップ）"
             return {
                 "ok": False,
                 "nothing": False,
                 "cleared": cleared,
+                "skipped": skipped,
                 "pending": pending_left,
                 "channels_locked": channels_locked,
                 "reason": reason,
@@ -376,9 +447,56 @@ async def _clear_incident_actions_for_guild(bot: DiscordBot, guild: discord.Guil
             "ok": True,
             "nothing": False,
             "cleared": cleared,
+            "skipped": skipped,
             "pending": [],
             "channels_locked": channels_locked,
         }
+
+
+def _released_incident_note(cleared: list[str], skipped: list[str]) -> str:
+    """解除の応答に添える、解除できた項目とスキップした項目の説明。"""
+    lines: list[str] = []
+    if cleared:
+        if set(cleared) == set(lockdown.INCIDENT_ACTION_KEYS):
+            lines.append("\n招待の一時停止・DM 制限も解除しました。")
+        else:
+            lines.append(f"\n{_incident_labels(cleared)}を解除しました。")
+    if skipped:
+        lines.append(f"\n{_incident_labels(skipped)}は外部で変更/解除されていたため未解除（スキップ）しました。")
+    return "".join(lines)
+
+
+def _release_audit_result(restored: int, cleared: list[str], skipped: list[str], pending: list[str]) -> str:
+    """解除の監査ログに残す結果の文（解除・スキップ・未解除）。"""
+    parts = [f"チャンネル {restored} 件を復元"]
+    if cleared:
+        parts.append("招待の一時停止・DM 制限を解除")
+    if skipped:
+        parts.append(f"外部で変更/解除されていたため未解除（スキップ）: {_incident_labels(skipped)}")
+    if pending:
+        parts.append(f"未解除: {_incident_labels(pending)}")
+    return " / ".join(parts)
+
+
+def _clear_audit_result(result: dict[str, Any]) -> str:
+    """手動解除（成功）の監査ログに残す結果の文。"""
+    cleared = list(result.get("cleared") or [])
+    skipped = list(result.get("skipped") or [])
+    parts = [f"{_incident_labels(cleared)}を解除"] if cleared else ["解除した項目なし"]
+    if skipped:
+        parts.append(f"外部で変更/解除されていたため未解除（スキップ）: {_incident_labels(skipped)}")
+    if result.get("expired"):
+        parts.append("期限切れのため Discord 側で自動解除済み")
+    return " / ".join(parts)
+
+
+def _clear_failure_audit_result(result: dict[str, Any]) -> str:
+    """手動解除（失敗）の監査ログに残す結果の文。"""
+    parts = [f"解除に失敗（残り: {_incident_labels(result.get('pending') or [])}）"]
+    skipped = list(result.get("skipped") or [])
+    if skipped:
+        parts.append(f"外部で変更/解除されていたため未解除（スキップ）: {_incident_labels(skipped)}")
+    return " / ".join(parts)
 
 
 def _release_failure_embed(
@@ -388,6 +506,7 @@ def _release_failure_embed(
     error: str,
     *,
     retry_hint: str,
+    skipped: list[str] | tuple[str, ...] = (),
 ) -> discord.Embed:
     """解除で戻せなかったものがあるときのエラー Embed（チャンネルと Incident Actions の両方）。"""
     lines: list[str] = []
@@ -395,6 +514,8 @@ def _release_failure_embed(
         lines.append(f"{restored} 件を復元し、{len(remaining)} 件は失敗しました。")
     if pending:
         lines.append(f"{_incident_labels(pending)} を解除できませんでした: {error or '理由不明'}。")
+    if skipped:
+        lines.append(f"{_incident_labels(list(skipped))}は外部で変更/解除されていたため未解除（スキップ）しました。")
     lines.append(retry_hint)
     title = "一部のチャンネルを復元できませんでした" if remaining else "招待停止・DM制限を解除できませんでした"
     return error_embed(title, "\n".join(lines))
@@ -415,10 +536,16 @@ class PanicPanelView(discord.ui.View):
         assert interaction.message is not None
         await interaction.response.defer()
         before = await lockdown.get_active(self.bot.db, interaction.guild.id)
-        had_incident = bool(before is not None and before.incident_actions.pending)
-        restored, remaining, finished, _panel_message_id, pending, error = await _release_lockdown_with_result(
-            self.bot, interaction.guild
-        )
+        before_pending = list(before.incident_actions.pending) if before is not None else []
+        (
+            restored,
+            remaining,
+            finished,
+            _panel_message_id,
+            pending,
+            error,
+            skipped,
+        ) = await _release_lockdown_with_result(self.bot, interaction.guild)
         if finished is False:
             await interaction.edit_original_response(
                 embed=info_embed(
@@ -427,6 +554,7 @@ class PanicPanelView(discord.ui.View):
                 )
             )
             return
+        cleared = [key for key in before_pending if key not in pending and key not in skipped]
         await _record_incident_audit(
             self.bot.db,
             interaction.guild.id,
@@ -434,11 +562,7 @@ class PanicPanelView(discord.ui.View):
             actor_id=interaction.user.id,
             actor_name=str(interaction.user),
             reason="緊急ロックダウン解除",
-            result=(
-                f"チャンネル {restored} 件を復元"
-                + (" / 招待の一時停止・DM 制限を解除" if had_incident and not pending else "")
-                + (f" / 未解除: {_incident_labels(pending)}" if pending else "")
-            ),
+            result=_release_audit_result(restored, cleared, skipped, pending),
             error=error if pending else "",
         )
         if remaining or pending:
@@ -449,11 +573,12 @@ class PanicPanelView(discord.ui.View):
                     pending,
                     error,
                     retry_hint="もう一度押すと残りを再試行します。",
+                    skipped=skipped,
                 )
             )
             return
         await view_state.delete(self.bot.db, interaction.message.id)
-        note = "\n招待の一時停止・DM 制限も解除しました。" if had_incident else ""
+        note = _released_incident_note(cleared, skipped)
         await interaction.edit_original_response(
             embed=success_embed("ロックダウンを解除しました", f"{restored} 件のチャンネルを復元しました。{note}"),
             view=None,
@@ -489,6 +614,7 @@ class PanicConfirmView(discord.ui.View):
         view_state.mark_active(self.bot.db, interaction.message.id)
         incident_record: lockdown.IncidentActions | None = None
         incident_error: str | None = None
+        incident_attempted: list[str] = []
         try:
             settings = await get_settings(self.bot.db, guild.id)
             # 開始（元の権限の取得 → 変更）を解除と排他する。解除中に開始すると、
@@ -529,7 +655,7 @@ class PanicConfirmView(discord.ui.View):
                 # Incident Actions（招待の一時停止・DM 制限）も設定する（失敗しても続行）。
                 if getattr(settings, "panic_incident_actions_enabled", False):
                     try:
-                        incident_record, incident_error = await _apply_panic_incident_actions(
+                        incident_record, incident_error, incident_attempted = await _apply_panic_incident_actions(
                             self.bot.db,
                             guild,
                             settings,
@@ -541,9 +667,14 @@ class PanicConfirmView(discord.ui.View):
                             "緊急ロックダウンの Incident Actions の適用で予期しない失敗 guild=%s", guild.id
                         )
                         incident_record, incident_error = None, "Discord への通信に失敗しました"
+                        incident_attempted = list(lockdown.INCIDENT_ACTION_KEYS)
         finally:
             view_state.unmark_active(self.bot.db, interaction.message.id)
 
+        failed_keys = (incident_attempted or list(lockdown.INCIDENT_ACTION_KEYS)) if incident_error else []
+        already_keys = (
+            [key for key in lockdown.INCIDENT_ACTION_KEYS if key not in incident_attempted] if incident_error else []
+        )
         lines = [f"{locked} / {len(previous)} 件のテキストチャンネルで `@everyone` の送信を停止しました。"]
         if incident_record is not None:
             lines.append(
@@ -551,10 +682,11 @@ class PanicConfirmView(discord.ui.View):
                 f"（{_format_until_iso(incident_record.until)} まで・最大 24 時間）。"
             )
         elif incident_error:
-            lines.append(
-                f"⚠️ {_incident_labels(lockdown.INCIDENT_ACTION_KEYS)}は適用できませんでした: "
-                f"{incident_error}\nチャンネルのロックは完了しています。"
-            )
+            failure = f"⚠️ {_incident_labels(failed_keys)}は適用できませんでした: {incident_error}\n"
+            if already_keys:
+                failure += f"（すでに Discord 側で設定済みの{_incident_labels(already_keys)}には触れていません）\n"
+            failure += "チャンネルのロックは完了しています。"
+            lines.append(failure)
         lines.append("解除するには下のボタンか `/panic off` を使います。")
         embed = error_embed("🚨 緊急ロックダウンを開始しました", "\n".join(lines))
         message = cast(
@@ -581,7 +713,9 @@ class PanicConfirmView(discord.ui.View):
                 f"{_incident_labels(incident_record.applied)}を設定（{_format_until_iso(incident_record.until)} まで）"
             )
         elif incident_error:
-            incident_result = "Incident Actions の適用に失敗（チャンネルのロックは完了）"
+            incident_result = f"{_incident_labels(failed_keys)}の適用に失敗（チャンネルのロックは完了）"
+            if already_keys:
+                incident_result += f"（既存の{_incident_labels(already_keys)}は変更なし）"
         elif getattr(settings, "panic_incident_actions_enabled", False):
             incident_result = "Incident Actions は Discord 側ですでに設定済みのため変更なし"
         else:
@@ -679,10 +813,16 @@ class PanicCommandsMixin(AntiRaidBase):
         await ctx.defer()
         assert ctx.guild is not None
         before = await lockdown.get_active(self.bot.db, ctx.guild.id)
-        had_incident = bool(before is not None and before.incident_actions.pending)
-        restored, remaining, finished, panel_message_id, pending, error = await _release_lockdown_with_result(
-            self.bot, ctx.guild
-        )
+        before_pending = list(before.incident_actions.pending) if before is not None else []
+        (
+            restored,
+            remaining,
+            finished,
+            panel_message_id,
+            pending,
+            error,
+            skipped,
+        ) = await _release_lockdown_with_result(self.bot, ctx.guild)
         if finished is False:
             await ctx.send(
                 embed=info_embed(
@@ -691,6 +831,7 @@ class PanicCommandsMixin(AntiRaidBase):
                 )
             )
             return
+        cleared = [key for key in before_pending if key not in pending and key not in skipped]
         await _record_incident_audit(
             self.bot.db,
             ctx.guild.id,
@@ -698,11 +839,7 @@ class PanicCommandsMixin(AntiRaidBase):
             actor_id=ctx.author.id,
             actor_name=str(ctx.author),
             reason="緊急ロックダウン解除（/panic off）",
-            result=(
-                f"チャンネル {restored} 件を復元"
-                + (" / 招待の一時停止・DM 制限を解除" if had_incident and not pending else "")
-                + (f" / 未解除: {_incident_labels(pending)}" if pending else "")
-            ),
+            result=_release_audit_result(restored, cleared, skipped, pending),
             error=error if pending else "",
         )
         if panel_message_id is not None and not remaining and not pending:
@@ -715,10 +852,11 @@ class PanicCommandsMixin(AntiRaidBase):
                     pending,
                     error,
                     retry_hint="`/panic off` をもう一度実行すると残りを再試行します。",
+                    skipped=skipped,
                 )
             )
             return
-        note = "\n招待の一時停止・DM 制限も解除しました。" if had_incident else ""
+        note = _released_incident_note(cleared, skipped)
         await ctx.send(
             embed=success_embed("ロックダウンを解除しました", f"{restored} 件のチャンネルを復元しました。{note}")
         )
@@ -832,20 +970,29 @@ class PanicCommandsMixin(AntiRaidBase):
                 actor_id=ctx.author.id,
                 actor_name=str(ctx.author),
                 reason="招待の一時停止・DM 制限を手動解除（/panic incident clear）",
-                result=(
-                    f"{_incident_labels(result.get('cleared') or [])}を解除"
-                    if result.get("ok")
-                    else f"解除に失敗（残り: {_incident_labels(result.get('pending') or [])}）"
-                ),
+                result=(_clear_audit_result(result) if result.get("ok") else _clear_failure_audit_result(result)),
                 error=str(result.get("reason") or "") if not result.get("ok") else "",
             )
             if result.get("ok"):
-                message = f"Moriq が設定した{_incident_labels(result.get('cleared') or [])}を解除しました。"
+                cleared = list(result.get("cleared") or [])
+                skipped = list(result.get("skipped") or [])
+                message_lines: list[str] = []
+                if cleared:
+                    message_lines.append(f"Moriq が設定した{_incident_labels(cleared)}を解除しました。")
+                if skipped:
+                    message_lines.append(
+                        f"{_incident_labels(skipped)}は外部で変更/解除されていたため未解除（スキップ）しました。"
+                    )
                 if result.get("expired"):
-                    message += "\n（期限切れのため、Discord 側ではすでに解除されています）"
+                    message_lines.append("（期限切れのため、Discord 側ではすでに解除されています）")
                 if result.get("channels_locked"):
-                    message += "\nチャンネルのロックダウンは続いています（解除するには `/panic off`）。"
-                await ctx.send(embed=success_embed("追加アクションを解除しました", message))
+                    message_lines.append("チャンネルのロックダウンは続いています（解除するには `/panic off`）。")
+                clear_title = (
+                    "追加アクションを解除しました"
+                    if cleared
+                    else "外部で変更/解除されていたため未解除（スキップ）しました"
+                )
+                await ctx.send(embed=success_embed(clear_title, "\n".join(message_lines)))
             else:
                 await ctx.send(
                     embed=error_embed("解除できませんでした", str(result.get("reason") or "解除できませんでした。"))

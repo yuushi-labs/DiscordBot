@@ -9,6 +9,7 @@ Interaction と実 DB（`lockdowns` テーブル）で、状態が残る／残�
 
 from __future__ import annotations
 
+from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
@@ -165,7 +166,7 @@ async def test_restore_channels_skips_a_key_that_is_not_a_channel_id():
 async def test_release_lockdown_finishes_even_with_an_unreadable_channel_key(bot, db):
     guild = _guild([_channel(11)])
     await lockdown.begin(db, GUILD, {"bad": True, "11": True})
-    restored, remaining, finished, _panel = await antiraid_module._release_lockdown(bot, guild)
+    restored, remaining, finished, _panel, _skipped = await antiraid_module._release_lockdown(bot, guild)
     assert (restored, remaining, finished) == (1, {}, True)
     assert await lockdown.get_active(db, GUILD) is None
 
@@ -187,15 +188,15 @@ def test_payload_id_rejects_values_that_could_point_at_another_target():
 
 
 async def test_release_lockdown_reports_when_nothing_is_active(bot, db):
-    restored, remaining, finished, panel = await antiraid_module._release_lockdown(bot, _guild())
-    assert (restored, remaining, finished, panel) == (0, {}, False, None)
+    restored, remaining, finished, panel, skipped = await antiraid_module._release_lockdown(bot, _guild())
+    assert (restored, remaining, finished, panel, skipped) == (0, {}, False, None, [])
 
 
 async def test_release_lockdown_restores_the_channels_and_clears_the_state(bot, db):
     guild = _guild([_channel(11), _channel(12)])
     await lockdown.begin(db, GUILD, {"11": True, "12": True})
     await lockdown.set_panel_message(db, GUILD, PANEL_ID)
-    restored, remaining, finished, panel = await antiraid_module._release_lockdown(bot, guild)
+    restored, remaining, finished, panel, _skipped = await antiraid_module._release_lockdown(bot, guild)
     assert (restored, finished, panel) == (2, True, PANEL_ID)
     assert remaining == {}
     assert await lockdown.get_active(db, GUILD) is None
@@ -205,7 +206,7 @@ async def test_release_lockdown_keeps_the_state_when_a_channel_fails(bot, db):
     failing = _channel(11, fail=discord.Forbidden(MagicMock(status=403), "Missing Access"))
     guild = _guild([failing, _channel(12)])
     await lockdown.begin(db, GUILD, {"11": True, "12": True})
-    restored, remaining, finished, _panel = await antiraid_module._release_lockdown(bot, guild)
+    restored, remaining, finished, _panel, _skipped = await antiraid_module._release_lockdown(bot, guild)
     assert restored == 1
     assert remaining == {"11": True}
     assert finished is True
@@ -611,14 +612,22 @@ async def test_antibot_explains_an_unknown_action(bot, db):
 # --- Incident Actions（招待の一時停止・DM 制限） -----------------------------
 
 
-def _incident_record(*, pending: list[str] | None = None):
+def _incident_record(*, pending: list[str] | None = None, until: str | None = None):
+    moment = until or (datetime.now(UTC) + timedelta(hours=12)).isoformat()
     return lockdown.IncidentActions(
         applied=["invites", "dms"],
         pending=["invites", "dms"] if pending is None else pending,
-        until="2026-12-25T12:00:00+00:00",
-        applied_at="2026-12-24T12:00:00+00:00",
+        until=moment,
+        applied_at=datetime.now(UTC).isoformat(),
         actor_id=1,
     )
+
+
+def _paused_like_record(guild, record) -> None:
+    """Discord 側の現在の一時停止期限を、記録した until と同じ値にする。"""
+    moment = datetime.fromisoformat(record.until)
+    guild.invites_paused_until = moment
+    guild.dms_paused_until = moment
 
 
 async def test_panic_confirm_does_not_touch_incident_actions_by_default(bot, db):
@@ -766,11 +775,11 @@ async def test_release_clears_only_the_incident_actions_moriq_set(bot, db):
     await lockdown.begin(db, GUILD, {"11": True})
     started = await lockdown.get_active(db, GUILD)
     assert started is not None
-    await lockdown.set_incident_actions(
-        db, GUILD, started_at=started.started_at, incident_actions=_incident_record(pending=["dms"])
-    )
+    record = _incident_record(pending=["dms"])
+    _paused_like_record(guild, record)
+    await lockdown.set_incident_actions(db, GUILD, started_at=started.started_at, incident_actions=record)
     guild.edit = AsyncMock()
-    restored, remaining, finished, _panel = await antiraid_module._release_lockdown(bot, guild)
+    restored, remaining, finished, _panel, _skipped = await antiraid_module._release_lockdown(bot, guild)
     assert (restored, remaining, finished) == (1, {}, True)
     guild.edit.assert_awaited_once_with(dms_disabled_until=None)
     assert await lockdown.get_active(db, GUILD) is None
@@ -785,7 +794,9 @@ async def test_release_clears_both_incident_actions_on_success(bot, db):
     await lockdown.begin(db, GUILD, {"11": True})
     started = await lockdown.get_active(db, GUILD)
     assert started is not None
-    await lockdown.set_incident_actions(db, GUILD, started_at=started.started_at, incident_actions=_incident_record())
+    record = _incident_record()
+    _paused_like_record(guild, record)
+    await lockdown.set_incident_actions(db, GUILD, started_at=started.started_at, incident_actions=record)
     guild.edit = AsyncMock()
     await antiraid_module._release_lockdown(bot, guild)
     guild.edit.assert_awaited_once_with(invites_disabled_until=None, dms_disabled_until=None)
@@ -796,14 +807,23 @@ async def test_release_keeps_lockdown_active_when_incident_clear_fails_and_retry
     await lockdown.begin(db, GUILD, {"11": True})
     started = await lockdown.get_active(db, GUILD)
     assert started is not None
-    await lockdown.set_incident_actions(db, GUILD, started_at=started.started_at, incident_actions=_incident_record())
+    record = _incident_record()
+    _paused_like_record(guild, record)
+    await lockdown.set_incident_actions(db, GUILD, started_at=started.started_at, incident_actions=record)
     guild.edit = AsyncMock(side_effect=discord.Forbidden(MagicMock(status=403), "Missing Access"))
 
-    restored, remaining, finished, _panel, pending, error = await antiraid_module._release_lockdown_with_result(
-        bot, guild
-    )
+    (
+        restored,
+        remaining,
+        finished,
+        _panel,
+        pending,
+        error,
+        skipped,
+    ) = await antiraid_module._release_lockdown_with_result(bot, guild)
     assert (restored, remaining, finished) == (1, {}, True)
     assert pending == ["invites", "dms"]
+    assert skipped == []
     assert "サーバーの管理" in error
     active = await lockdown.get_active(db, GUILD)
     assert active is not None  # 再試行できるよう有効なまま
@@ -812,10 +832,16 @@ async def test_release_keeps_lockdown_active_when_incident_clear_fails_and_retry
     assert "サーバーの管理" in active.incident_actions.last_error
 
     guild.edit = AsyncMock()
-    restored, remaining, finished, _panel, pending, error = await antiraid_module._release_lockdown_with_result(
-        bot, guild
-    )
-    assert (restored, remaining, finished, pending, error) == (0, {}, True, [], "")
+    (
+        restored,
+        remaining,
+        finished,
+        _panel,
+        pending,
+        error,
+        skipped,
+    ) = await antiraid_module._release_lockdown_with_result(bot, guild)
+    assert (restored, remaining, finished, pending, error, skipped) == (0, {}, True, [], "", [])
     guild.edit.assert_awaited_once_with(invites_disabled_until=None, dms_disabled_until=None)
     assert await lockdown.get_active(db, GUILD) is None
 
@@ -826,7 +852,9 @@ async def test_panic_off_reports_incident_clear_failure(bot, db):
     await lockdown.begin(db, GUILD, {"11": True})
     started = await lockdown.get_active(db, GUILD)
     assert started is not None
-    await lockdown.set_incident_actions(db, GUILD, started_at=started.started_at, incident_actions=_incident_record())
+    record = _incident_record()
+    _paused_like_record(guild, record)
+    await lockdown.set_incident_actions(db, GUILD, started_at=started.started_at, incident_actions=record)
     guild.edit = AsyncMock(side_effect=discord.Forbidden(MagicMock(status=403), "Missing Access"))
     ctx = _ctx(db=db, guild=guild)
     await cog.panic_off.callback(cog, ctx)
@@ -842,7 +870,9 @@ async def test_panic_off_mentions_incident_actions_cleared(bot, db):
     await lockdown.begin(db, GUILD, {"11": True})
     started = await lockdown.get_active(db, GUILD)
     assert started is not None
-    await lockdown.set_incident_actions(db, GUILD, started_at=started.started_at, incident_actions=_incident_record())
+    record = _incident_record()
+    _paused_like_record(guild, record)
+    await lockdown.set_incident_actions(db, GUILD, started_at=started.started_at, incident_actions=record)
     guild.edit = AsyncMock()
     ctx = _ctx(db=db, guild=guild)
     await cog.panic_off.callback(cog, ctx)
@@ -856,7 +886,9 @@ async def test_panic_panel_release_reports_incident_clear_failure(bot, db):
     await lockdown.begin(db, GUILD, {"11": True})
     started = await lockdown.get_active(db, GUILD)
     assert started is not None
-    await lockdown.set_incident_actions(db, GUILD, started_at=started.started_at, incident_actions=_incident_record())
+    record = _incident_record()
+    _paused_like_record(guild, record)
+    await lockdown.set_incident_actions(db, GUILD, started_at=started.started_at, incident_actions=record)
     guild.edit = AsyncMock(side_effect=discord.Forbidden(MagicMock(status=403), "Missing Access"))
     view = antiraid_module.PanicPanelView(bot)
     interaction = _interaction(db=db, guild=guild)
@@ -870,7 +902,9 @@ async def test_panic_panel_release_mentions_incident_actions_cleared(bot, db):
     await lockdown.begin(db, GUILD, {"11": True})
     started = await lockdown.get_active(db, GUILD)
     assert started is not None
-    await lockdown.set_incident_actions(db, GUILD, started_at=started.started_at, incident_actions=_incident_record())
+    record = _incident_record()
+    _paused_like_record(guild, record)
+    await lockdown.set_incident_actions(db, GUILD, started_at=started.started_at, incident_actions=record)
     guild.edit = AsyncMock()
     view = antiraid_module.PanicPanelView(bot)
     interaction = _interaction(db=db, guild=guild)
@@ -973,7 +1007,9 @@ async def test_panic_incident_clear_reports_nothing_and_clears_pending(bot, db):
     await lockdown.begin(db, GUILD, {"11": True})
     started = await lockdown.get_active(db, GUILD)
     assert started is not None
-    await lockdown.set_incident_actions(db, GUILD, started_at=started.started_at, incident_actions=_incident_record())
+    record = _incident_record()
+    _paused_like_record(guild, record)
+    await lockdown.set_incident_actions(db, GUILD, started_at=started.started_at, incident_actions=record)
     ctx2 = _ctx(db=db, guild=guild)
     await cog.panic_incident.callback(cog, ctx2, "clear", None)
     embed = ctx2.send.await_args.kwargs["embed"]
@@ -991,7 +1027,9 @@ async def test_panic_incident_clear_keeps_pending_on_failure(bot, db):
     await lockdown.begin(db, GUILD, {"11": True})
     started = await lockdown.get_active(db, GUILD)
     assert started is not None
-    await lockdown.set_incident_actions(db, GUILD, started_at=started.started_at, incident_actions=_incident_record())
+    record = _incident_record()
+    _paused_like_record(guild, record)
+    await lockdown.set_incident_actions(db, GUILD, started_at=started.started_at, incident_actions=record)
     ctx = _ctx(db=db, guild=guild)
     await cog.panic_incident.callback(cog, ctx, "clear", None)
     embed = ctx.send.await_args.kwargs["embed"]
@@ -1043,10 +1081,11 @@ async def test_apply_does_not_claim_a_pause_discord_already_has(bot, db):
     settings = SimpleNamespace(panic_incident_actions_enabled=True, panic_incident_actions_hours=12)
     started = await lockdown.begin(db, GUILD, {"11": True})
     assert started is not None
-    record, error = await antiraid_module._apply_panic_incident_actions(
+    record, error, attempted = await antiraid_module._apply_panic_incident_actions(
         db, guild, settings, started_at=started.started_at, actor_id=1
     )
     assert error is None and record is not None
+    assert attempted == ["dms"]
     kwargs = guild.edit.await_args.kwargs
     assert set(kwargs) == {"dms_disabled_until"}  # すでに一時停止中の招待は触らない
     assert record.applied == ["dms"] and record.pending == ["dms"]
@@ -1064,10 +1103,10 @@ async def test_apply_skips_when_discord_already_paused_both(bot, db):
     settings = SimpleNamespace(panic_incident_actions_enabled=True, panic_incident_actions_hours=12)
     started = await lockdown.begin(db, GUILD, {"11": True})
     assert started is not None
-    record, error = await antiraid_module._apply_panic_incident_actions(
+    record, error, attempted = await antiraid_module._apply_panic_incident_actions(
         db, guild, settings, started_at=started.started_at
     )
-    assert (record, error) == (None, None)
+    assert (record, error, attempted) == (None, None, [])
     guild.edit.assert_not_awaited()
 
 
@@ -1075,19 +1114,31 @@ async def test_apply_reports_when_saving_and_rollback_both_fail(bot, db):
     from types import SimpleNamespace
 
     guild = _guild()
-    guild.edit = AsyncMock(side_effect=[None, discord.Forbidden(MagicMock(status=403), "Missing Access")])
+    edit_calls: list[dict] = []
+
+    async def fake_edit(**kwargs):
+        edit_calls.append(kwargs)
+        if len(edit_calls) == 1:
+            # 適用直後は Discord 側の期限が設定した until と一致している。
+            guild.invites_paused_until = kwargs["invites_disabled_until"]
+            guild.dms_paused_until = kwargs["dms_disabled_until"]
+            return None
+        raise discord.Forbidden(MagicMock(status=403), "Missing Access")
+
+    guild.edit = AsyncMock(side_effect=fake_edit)
     settings = SimpleNamespace(panic_incident_actions_enabled=True, panic_incident_actions_hours=12)
     started = await lockdown.begin(db, GUILD, {"11": True})
     assert started is not None
     original = antiraid_module.lockdown.set_incident_actions
     antiraid_module.lockdown.set_incident_actions = AsyncMock(return_value=False)
     try:
-        record, error = await antiraid_module._apply_panic_incident_actions(
+        record, error, attempted = await antiraid_module._apply_panic_incident_actions(
             db, guild, settings, started_at=started.started_at
         )
     finally:
         antiraid_module.lockdown.set_incident_actions = original
     assert record is None
+    assert attempted == ["invites", "dms"]
     assert "元に戻すことにも失敗" in (error or "")
     assert guild.edit.await_count == 2
 
@@ -1105,10 +1156,16 @@ async def test_release_clears_expired_incident_record_without_discord_call(bot, 
     )
     await lockdown.set_incident_actions(db, GUILD, started_at=started.started_at, incident_actions=expired)
     guild.edit = AsyncMock(side_effect=discord.Forbidden(MagicMock(status=403), "Missing Access"))
-    restored, remaining, finished, _panel, pending, error = await antiraid_module._release_lockdown_with_result(
-        bot, guild
-    )
-    assert (restored, remaining, finished, pending, error) == (1, {}, True, [], "")
+    (
+        restored,
+        remaining,
+        finished,
+        _panel,
+        pending,
+        error,
+        skipped,
+    ) = await antiraid_module._release_lockdown_with_result(bot, guild)
+    assert (restored, remaining, finished, pending, error, skipped) == (1, {}, True, [], "", [])
     guild.edit.assert_not_awaited()
     assert await lockdown.get_active(db, GUILD) is None
 
@@ -1191,3 +1248,231 @@ async def test_panic_confirm_audits_when_incident_actions_are_already_set_by_dis
     assert "すでに設定済み" in detail["result"]
     panel = interaction.followup.send.await_args.kwargs["embed"]
     assert "適用できませんでした" not in (panel.description or "")
+
+
+# --- 解除前の until 照合（管理者が途中で変更した一時停止を外さない） ---
+
+
+async def _latest_audit_detail(db) -> dict:
+    import json
+
+    cursor = await db.conn.execute(
+        "SELECT detail FROM audit_log_events WHERE guild_id = ? ORDER BY id DESC LIMIT 1",
+        (GUILD,),
+    )
+    row = await cursor.fetchone()
+    await cursor.close()
+    return json.loads(row["detail"]) if row is not None else {}
+
+
+def test_incident_until_matches_requires_same_deadline_and_allows_second_rounding():
+    until = datetime(2026, 12, 25, 12, 0, 0, 900000, tzinfo=UTC)
+    recorded = until.isoformat()
+    # Discord の秒精度への丸め（1 秒以内）は同じ期限とみなす。
+    assert antiraid_module._incident_until_matches(until.replace(microsecond=0), recorded) is True
+    assert antiraid_module._incident_until_matches(until + timedelta(seconds=1), recorded) is True
+    assert antiraid_module._incident_until_matches(until + timedelta(seconds=30), recorded) is False
+    assert antiraid_module._incident_until_matches(None, recorded) is False
+    assert antiraid_module._incident_until_matches(until, None) is False
+    assert antiraid_module._incident_until_matches(until, "not-a-date") is False
+    assert antiraid_module._incident_until_matches("2026-12-25T12:00:00+00:00", recorded) is False
+
+
+async def test_release_skips_an_incident_action_extended_by_admin(bot, db):
+    from services import logging as audit_service
+
+    await audit_service.save_config(db, GUILD, enabled=True, log_channel_id=999)
+    guild = _guild([_channel(11)])
+    await lockdown.begin(db, GUILD, {"11": True})
+    started = await lockdown.get_active(db, GUILD)
+    assert started is not None
+    record = _incident_record()
+    _paused_like_record(guild, record)
+    # 管理者が Discord 側で招待の一時停止だけを延長した。
+    guild.invites_paused_until = datetime.fromisoformat(record.until) + timedelta(hours=6)
+    await lockdown.set_incident_actions(db, GUILD, started_at=started.started_at, incident_actions=record)
+    guild.edit = AsyncMock()
+    cog = _cog(bot)
+    ctx = _ctx(db=db, guild=guild)
+    await cog.panic_off.callback(cog, ctx)
+
+    embed = ctx.send.await_args.kwargs["embed"]
+    assert embed.title == "ロックダウンを解除しました"
+    assert "DM 制限を解除しました。" in (embed.description or "")
+    assert "招待の一時停止は外部で変更/解除されていたため未解除（スキップ）しました。" in (embed.description or "")
+    # 一致した DM 制限だけを戻し、延長された招待の一時停止には触れない。
+    guild.edit.assert_awaited_once_with(dms_disabled_until=None)
+    assert await lockdown.get_active(db, GUILD) is None
+    latest = await lockdown.get_latest(db, GUILD)
+    assert latest is not None
+    assert latest.incident_actions.pending == []
+    assert latest.incident_actions.skipped == ["invites"]
+    detail = await _latest_audit_detail(db)
+    assert detail["reason"] == "緊急ロックダウン解除（/panic off）"
+    assert "外部で変更/解除されていたため未解除（スキップ）: 招待の一時停止" in detail["result"]
+    assert "未解除: " not in detail["result"]
+
+
+async def test_release_skips_when_admin_changed_both_and_reports_in_response_and_audit(bot, db):
+    from services import logging as audit_service
+
+    await audit_service.save_config(db, GUILD, enabled=True, log_channel_id=999)
+    guild = _guild([_channel(11)])
+    await lockdown.begin(db, GUILD, {"11": True})
+    started = await lockdown.get_active(db, GUILD)
+    assert started is not None
+    record = _incident_record()
+    _paused_like_record(guild, record)
+    guild.invites_paused_until = datetime.fromisoformat(record.until) + timedelta(hours=6)
+    guild.dms_paused_until = None  # 管理者がすでに解除済み
+    await lockdown.set_incident_actions(db, GUILD, started_at=started.started_at, incident_actions=record)
+    guild.edit = AsyncMock()
+    cog = _cog(bot)
+    ctx = _ctx(db=db, guild=guild)
+    await cog.panic_off.callback(cog, ctx)
+
+    embed = ctx.send.await_args.kwargs["embed"]
+    assert embed.title == "ロックダウンを解除しました"
+    assert "招待の一時停止・DM 制限も解除しました" not in (embed.description or "")
+    assert "招待の一時停止・DM 制限は外部で変更/解除されていたため未解除（スキップ）しました。" in (
+        embed.description or ""
+    )
+    guild.edit.assert_not_awaited()
+    latest = await lockdown.get_latest(db, GUILD)
+    assert latest is not None
+    assert latest.incident_actions.pending == []
+    assert latest.incident_actions.skipped == ["invites", "dms"]
+    detail = await _latest_audit_detail(db)
+    assert "外部で変更/解除されていたため未解除（スキップ）: 招待の一時停止・DM 制限" in detail["result"]
+    assert "招待の一時停止・DM 制限を解除" not in detail["result"]
+
+
+async def test_release_clears_a_pause_within_second_rounding_tolerance(bot, db):
+    guild = _guild([_channel(11)])
+    await lockdown.begin(db, GUILD, {"11": True})
+    started = await lockdown.get_active(db, GUILD)
+    assert started is not None
+    record = _incident_record()
+    # 記録はマイクロ秒付き、Discord 側は秒に丸められている。
+    rounded = datetime.now(UTC).replace(microsecond=0) + timedelta(hours=12)
+    guild.invites_paused_until = rounded
+    guild.dms_paused_until = rounded
+    record.until = (rounded + timedelta(milliseconds=900)).isoformat()
+    await lockdown.set_incident_actions(db, GUILD, started_at=started.started_at, incident_actions=record)
+    guild.edit = AsyncMock()
+    (
+        restored,
+        remaining,
+        finished,
+        _panel,
+        pending,
+        error,
+        skipped,
+    ) = await antiraid_module._release_lockdown_with_result(bot, guild)
+    assert finished is True and pending == [] and error == "" and skipped == []
+    guild.edit.assert_awaited_once_with(invites_disabled_until=None, dms_disabled_until=None)
+
+
+async def test_manual_clear_skips_changed_item_and_keeps_matching_clear(bot, db):
+    from services import logging as audit_service
+
+    await audit_service.save_config(db, GUILD, enabled=True, log_channel_id=999)
+    guild = _guild()
+    await lockdown.begin(db, GUILD, {"11": True})
+    started = await lockdown.get_active(db, GUILD)
+    assert started is not None
+    record = _incident_record()
+    _paused_like_record(guild, record)
+    guild.invites_paused_until = datetime.fromisoformat(record.until) + timedelta(hours=3)
+    await lockdown.set_incident_actions(db, GUILD, started_at=started.started_at, incident_actions=record)
+    guild.edit = AsyncMock()
+    cog = _cog(bot)
+    ctx = _ctx(db=db, guild=guild)
+    await cog.panic_incident.callback(cog, ctx, "clear", None)
+
+    embed = ctx.send.await_args.kwargs["embed"]
+    assert embed.title == "追加アクションを解除しました"
+    assert "DM 制限を解除しました。" in (embed.description or "")
+    assert "招待の一時停止は外部で変更/解除されていたため未解除（スキップ）しました。" in (embed.description or "")
+    guild.edit.assert_awaited_once_with(dms_disabled_until=None)
+    active = await lockdown.get_active(db, GUILD)
+    assert active is not None
+    assert active.incident_actions.pending == []
+    assert active.incident_actions.skipped == ["invites"]
+    detail = await _latest_audit_detail(db)
+    assert "外部で変更/解除されていたため未解除（スキップ）: 招待の一時停止" in detail["result"]
+
+
+async def test_manual_clear_with_all_items_changed_reports_skipped_without_clearing(bot, db):
+    guild = _guild()
+    await lockdown.begin(db, GUILD, {"11": True})
+    started = await lockdown.get_active(db, GUILD)
+    assert started is not None
+    record = _incident_record()
+    _paused_like_record(guild, record)
+    guild.invites_paused_until = datetime.fromisoformat(record.until) + timedelta(hours=3)
+    guild.dms_paused_until = datetime.fromisoformat(record.until) + timedelta(hours=4)
+    await lockdown.set_incident_actions(db, GUILD, started_at=started.started_at, incident_actions=record)
+    guild.edit = AsyncMock()
+    cog = _cog(bot)
+    ctx = _ctx(db=db, guild=guild)
+    await cog.panic_incident.callback(cog, ctx, "clear", None)
+
+    embed = ctx.send.await_args.kwargs["embed"]
+    assert "外部で変更/解除されていたため未解除（スキップ）" in (embed.title or "")
+    assert "招待の一時停止・DM 制限は外部で変更/解除されていたため未解除（スキップ）しました。" in (
+        embed.description or ""
+    )
+    assert "招待の一時停止・DM 制限も解除しました" not in (embed.description or "")
+    guild.edit.assert_not_awaited()
+    active = await lockdown.get_active(db, GUILD)
+    assert active is not None and active.incident_actions.pending == []
+    assert active.incident_actions.skipped == ["invites", "dms"]
+
+
+async def test_panic_confirm_reports_only_the_failed_action_when_the_other_was_already_paused(bot, db):
+    import json
+
+    from services import logging as audit_service
+    from services.guild_settings import update_settings
+
+    await audit_service.save_config(db, GUILD, enabled=True, log_channel_id=999)
+    await update_settings(db, GUILD, panic_incident_actions_enabled=True)
+    await _claim_confirmation(db)
+    guild = _guild([_channel(11, send_messages=True)])
+    existing = datetime.now(UTC) + timedelta(hours=2)
+    guild.invites_paused_until = existing
+    guild.dms_paused_until = None
+    guild.edit = AsyncMock(side_effect=discord.Forbidden(MagicMock(status=403), "Missing Access"))
+    view = antiraid_module.PanicConfirmView(bot)
+    interaction = _interaction(db=db, guild=guild)
+    await _press(view, 0, interaction)
+
+    panel = interaction.followup.send.await_args.kwargs["embed"]
+    description = panel.description or ""
+    assert "DM 制限は適用できませんでした" in description
+    assert "招待の一時停止は適用できませんでした" not in description
+    assert "すでに Discord 側で設定済みの招待の一時停止には触れていません" in description
+    cursor = await db.conn.execute("SELECT detail FROM audit_log_events WHERE guild_id = ? ORDER BY id DESC", (GUILD,))
+    row = await cursor.fetchone()
+    await cursor.close()
+    detail = json.loads(row["detail"])
+    assert "DM 制限の適用に失敗" in detail["result"]
+    assert "既存の招待の一時停止は変更なし" in detail["result"]
+
+
+async def test_panic_incident_settings_are_audited_as_incident_settings(bot, db):
+    from services import logging as audit_service
+
+    await audit_service.save_config(db, GUILD, enabled=True, log_channel_id=999)
+    cog = _cog(bot)
+    ctx = _ctx(db=db)
+    await cog.panic_incident.callback(cog, ctx, "on", None)
+    cursor = await db.conn.execute(
+        "SELECT event_type, detail FROM audit_log_events WHERE guild_id = ? ORDER BY id DESC", (GUILD,)
+    )
+    row = await cursor.fetchone()
+    await cursor.close()
+    assert row is not None
+    assert row["event_type"] == "antiraid_incident_settings"
+    assert "OFF → ON" in row["detail"]
