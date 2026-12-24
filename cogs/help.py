@@ -161,8 +161,8 @@ GENRES: tuple[Genre, ...] = (
         key="info",
         label="情報・統計",
         emoji="📊",
-        summary="ユーザー情報・サーバー統計・アバター表示・応答速度の確認です。",
-        cog_names=("Info", "Help"),
+        summary="ユーザー情報・サーバー統計・統計カウンター・アバター表示・応答速度の確認です。",
+        cog_names=("Info", "Help", "Counters"),
     ),
     Genre(
         key="owner",

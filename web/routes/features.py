@@ -104,6 +104,12 @@ FEATURE_GROUPS: tuple[tuple[str, tuple[dict[str, str], ...]], ...] = (
                 "label": "自動ボイス",
                 "desc": "参加すると自分の部屋ができるハブ VC を設定します。",
             },
+            {
+                "key": "counters",
+                "icon": "📊",
+                "label": "統計カウンター",
+                "desc": "VC 名にメンバー数・オンライン数などを自動で表示します。",
+            },
         ),
     ),
 )

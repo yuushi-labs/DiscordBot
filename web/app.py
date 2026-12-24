@@ -87,6 +87,7 @@ from web.redirects import (
 from web.routes.announce import create_router as create_announce_router
 from web.routes.antiraid import create_router as create_antiraid_router
 from web.routes.auth import create_router as create_auth_router
+from web.routes.counters import create_router as create_counters_router
 from web.routes.engagement import create_router as create_engagement_router
 from web.routes.features import create_router as create_features_router
 from web.routes.giveaway import create_router as create_giveaway_router
@@ -327,6 +328,7 @@ def create_app(
     app.include_router(create_logs_router(deps))
     app.include_router(create_logging_router(deps))
     app.include_router(create_engagement_router(deps))
+    app.include_router(create_counters_router(deps))
     app.include_router(create_verify_router(deps))
     app.include_router(create_tempvoice_router(deps))
     app.include_router(create_tags_router(deps))

@@ -34,6 +34,7 @@ from web.config import WebSettings
 
 if TYPE_CHECKING:
     from cogs.announce import Announce
+    from cogs.counters import Counters
     from cogs.giveaway import Giveaway
     from cogs.levels import Levels
     from cogs.starboard import Starboard
@@ -58,6 +59,7 @@ INITIAL_COGS: tuple[str, ...] = (
     "cogs.tempvoice",
     "cogs.welcome",
     "cogs.sticky_roles",
+    "cogs.counters",
     "cogs.tickets",
     "cogs.polls",
     "cogs.reminders",
@@ -171,9 +173,23 @@ def command_error_embed(error: commands.CommandError) -> discord.Embed:
 
 
 def bridge_snapshot(bot: commands.Bot) -> dict[str, Any]:
-    """Web ダッシュボードへ渡す Bot の状態（`services/` は discord に依存しない）。"""
+    """Web ダッシュボードへ渡す Bot の状態（`services/` は discord に依存しない）。
+
+    統計カウンターの現在値（`counter_stats`）は、カウンターを使っているギルドで更新ループが
+    集めてキャッシュした値だけを載せる（20 秒ごとのスナップショットで全ギルドのメンバーを
+    数え直さない）。
+    """
     latency = bot.latency
-    guilds: list[dict[str, Any]] = [guild_validation_snapshot(guild) for guild in bot.guilds]
+    get_cog = getattr(bot, "get_cog", None)
+    counters_cog = get_cog("Counters") if callable(get_cog) else None
+    guilds: list[dict[str, Any]] = []
+    for guild in bot.guilds:
+        item = guild_validation_snapshot(guild)
+        if counters_cog is not None:
+            cached = counters_cog.web_stats(int(guild.id))
+            if cached is not None:
+                item["counter_stats"] = cached
+        guilds.append(item)
     return {
         "ready": bot.is_ready(),
         # ゲートウェイ接続は on_ready / on_resumed / on_disconnect が更新するライブ状態を
@@ -248,7 +264,13 @@ async def web_action(bot: DiscordBot, name: str, payload: dict[str, Any]) -> dic
         )
         return {"before": bool(before), "after": bool(after)}
 
-    if name in {"channel.check_private", "channel.check_send", "starboard.check_source", "sticky.check_channel"}:
+    if name in {
+        "channel.check_private",
+        "channel.check_send",
+        "starboard.check_source",
+        "sticky.check_channel",
+        "counters.check_channel",
+    }:
         guild = bot.get_guild(guild_id)
         if guild is None:
             return {"checked": False, "problem": "Bot がこのサーバーに参加していません。"}
@@ -286,6 +308,11 @@ async def web_action(bot: DiscordBot, name: str, payload: dict[str, Any]) -> dic
             if starboard is None:
                 return {"checked": False, "problem": "スターボードの Cog が読み込まれていません。"}
             return {"checked": True, "problem": starboard._target_problem(channel, guild)}
+        if name == "counters.check_channel":
+            counters = cast("Counters", bot.get_cog("Counters"))
+            if counters is None:
+                return {"checked": False, "problem": None}
+            return {"checked": True, "problem": counters.web_channel_problem(guild, channel)}
         sticky = cast("Sticky", bot.get_cog("Sticky"))
         if sticky is None:
             return {"checked": False, "problem": "固定メッセージの Cog が読み込まれていません。"}

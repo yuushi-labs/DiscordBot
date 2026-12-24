@@ -96,6 +96,8 @@ EVENT_TITLES: dict[str, str] = {
     "giveaway_admin_action": "🎁 抽選管理操作",
     "announce_admin_action": "📢 定期アナウンス管理操作",
     "announce_sent": "📢 定期アナウンスの投稿",
+    "counter_admin_action": "📊 統計カウンター管理操作",
+    "counter_error": "📊 統計カウンターの失敗・自動停止",
     "antiraid_panic": "🚨 緊急ロックダウン",
     "antiraid_incident_settings": "🚨 パニック時の追加アクション設定",
 }
@@ -129,6 +131,8 @@ EVENT_COLORS: dict[str, discord.Color] = {
     "giveaway_admin_action": discord.Color.gold(),
     "announce_admin_action": discord.Color.blurple(),
     "announce_sent": discord.Color.green(),
+    "counter_admin_action": discord.Color.blurple(),
+    "counter_error": discord.Color.orange(),
     "antiraid_panic": discord.Color.red(),
     "antiraid_incident_settings": discord.Color.blurple(),
 }
