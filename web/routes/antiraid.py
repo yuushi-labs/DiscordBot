@@ -15,6 +15,7 @@ from fastapi.responses import HTMLResponse
 
 from services import antinuke, bot_bridge, bot_guard, guild_settings, role_validation, tuning
 from services import lockdown as lockdown_service
+from services.revision import RevisionConflict, current_revision, normalize_revision
 from web.auth import Session
 from web.deps import WebDeps
 from web.redirects import _redirect
@@ -153,6 +154,7 @@ def create_router(deps: WebDeps) -> APIRouter:
             antinuke_saved=request.query_params.get("antinuke_saved"),
             can_admin=can_admin,
             extra_triggers=extra_triggers,
+            revision=current_revision(settings.updated_at),
             error=request.query_params.get("error"),
         )
 
@@ -328,6 +330,14 @@ def create_router(deps: WebDeps) -> APIRouter:
         if not role_validation.can_use_permission(guild, "administrator", dev=session.dev):
             raise HTTPException(status_code=403, detail=ADMIN_ONLY_ERROR)
         database = db(request)
+        back = f"/guilds/{guild_id}/antiraid"
+        # 画面を開いた時点の世代（revision）を必須にし、別の管理者やコマンドでの変更を
+        # 古いフォームで巻き戻さない（同時編集は RevisionConflict → 読み直しを案内）。
+        expected_revision = normalize_revision(form.get("revision"))
+        if expected_revision is None:
+            return _redirect(
+                f"{back}?error={quote('画面の状態を確認できませんでした。読み込み直してから、もう一度お試しください。')}"
+            )
         current = await guild_settings.get_settings(database, guild_id)
         try:
             detection = role_validation.flag_enabled(form.get("extra_detection"))
@@ -337,25 +347,35 @@ def create_router(deps: WebDeps) -> APIRouter:
                 guild_id,
                 antinuke_extra_detection_enabled=detection,
                 antinuke_extra_punish_enabled=punish,
+                expected_revision=expected_revision,
             )
+        except RevisionConflict as error:
+            return _redirect(f"{back}?error={quote(str(error))}")
         except ValueError as error:
-            return _redirect(f"/guilds/{guild_id}/antiraid?error={quote(str(error))}")
-        changes = [
-            f"追加トリガーの検知: {'ON' if current.antinuke_extra_detection_enabled else 'OFF'} → "
-            f"{'ON' if detection else 'OFF'}",
-            f"追加トリガーの自動処罰: {'ON' if current.antinuke_extra_punish_enabled else 'OFF'} → "
-            f"{'ON' if punish else 'OFF'}",
-        ]
-        await record_module_change(
-            database,
-            guild_id,
-            session,
-            action="antiraid.antinuke_settings",
-            event_type="antiraid_antinuke_settings",
-            summary="Anti-Nuke 追加トリガーの設定を変更",
-            changes=changes,
-        )
-        return _redirect(f"/guilds/{guild_id}/antiraid?antinuke_saved=1#antinuke")
+            return _redirect(f"{back}?error={quote(str(error))}")
+        # 監査ログの before/after は保存トランザクションが確定した値（current → 保存値）から作る。
+        changes: list[str] = []
+        if detection != current.antinuke_extra_detection_enabled:
+            changes.append(
+                f"追加トリガーの検知: {'ON' if current.antinuke_extra_detection_enabled else 'OFF'} → "
+                f"{'ON' if detection else 'OFF'}"
+            )
+        if punish != current.antinuke_extra_punish_enabled:
+            changes.append(
+                f"追加トリガーの自動処罰: {'ON' if current.antinuke_extra_punish_enabled else 'OFF'} → "
+                f"{'ON' if punish else 'OFF'}"
+            )
+        if changes:
+            await record_module_change(
+                database,
+                guild_id,
+                session,
+                action="antiraid.antinuke_settings",
+                event_type="antiraid_antinuke_settings",
+                summary="Anti-Nuke 追加トリガーの設定を変更",
+                changes=changes,
+            )
+        return _redirect(f"{back}?antinuke_saved=1")
 
     @router.post("/guilds/{guild_id}/antiraid/incident-settings")
     async def antiraid_incident_settings(request: Request, guild_id: int, session: Session = Depends(page_session)):

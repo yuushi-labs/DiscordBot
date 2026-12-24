@@ -61,7 +61,8 @@ def _antinuke_status_embed(settings: GuildSettings) -> Any:
     field(
         embed,
         "対象外（誤爆防止）",
-        "サーバー所有者・Bot 自身・除外ロール・正規の管理者（`administrator` / `manage_guild`・管理者/Mod ロール）",
+        "サーバー所有者・Bot 自身・除外ロール・正規の管理者（`administrator`・管理者/Mod ロール）。"
+        "`manage_guild` だけの実行者は検知しますが自動処罰の対象にしません",
         inline=False,
     )
     return embed
@@ -248,7 +249,7 @@ class CommandsMixin(AntiRaidBase):
         if key == "antinuke_extra_punish_enabled" and enabled:
             lines.append(
                 "お試し監視（ドライラン）が OFF のときだけ、危険ロールの剥奪とタイムアウトを実行します。"
-                "正規の管理者・除外ロール・オーナー・Bot 自身は対象外です。"
+                "正規の管理者（`administrator` / `manage_guild`・管理者/Mod ロール）・除外ロール・オーナー・Bot 自身は対象外です。"
             )
         if key == "antinuke_extra_detection_enabled" and not enabled:
             lines.append("検知が OFF のあいだは、追加トリガーの自動処罰も動きません。")

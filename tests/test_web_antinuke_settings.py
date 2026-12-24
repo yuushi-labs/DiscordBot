@@ -51,6 +51,11 @@ def _audit_actions(path: Path, guild_id: int) -> list[str]:
     return _with_db(path, read)
 
 
+def _revision(path: Path, guild_id: int) -> str:
+    """画面が埋め込む revision（`guild_settings.updated_at`。行が無ければ `absent`）。"""
+    return _with_db(path, lambda db: guild_settings.get_settings(db, guild_id)).updated_at or "absent"
+
+
 def test_antiraid_page_shows_antinuke_extra_card_with_defaults(seeded):  # noqa: F811
     with TestClient(_app(seeded)) as client:
         login(client)
@@ -60,6 +65,7 @@ def test_antiraid_page_shows_antinuke_extra_card_with_defaults(seeded):  # noqa:
         assert f'action="/guilds/{GOOD_GUILD}/antiraid/antinuke-settings"' in page.text
         assert 'name="extra_detection"' in page.text
         assert 'name="extra_punish"' in page.text
+        assert 'name="revision"' in page.text
         # 既定は検知 ON・自動処罰 OFF。
         assert "検知 ON" in page.text
         assert "Webhook の作成" in page.text
@@ -102,10 +108,22 @@ def test_antinuke_settings_saves_and_audits(seeded):  # noqa: F811
         )
         assert manage_only.status_code == 403
 
-        # 検知を OFF、自動処罰を ON にして保存する。
-        saved = client.post(
+        # revision が無いリクエストは拒否して保存しない（古いフォームの巻き戻し防止）。
+        missing_revision = client.post(
             f"/guilds/{GOOD_GUILD}/antiraid/antinuke-settings",
             data={"csrf": me["csrf"], "extra_punish": "1"},
+            follow_redirects=False,
+        )
+        assert missing_revision.status_code == 302
+        assert "error=" in missing_revision.headers["location"]
+        settings = _with_db(seeded, lambda db: guild_settings.get_settings(db, GOOD_GUILD))
+        assert settings.antinuke_extra_punish_enabled is False
+
+        # 検知を OFF、自動処罰を ON にして保存する。
+        revision = _revision(seeded, GOOD_GUILD)
+        saved = client.post(
+            f"/guilds/{GOOD_GUILD}/antiraid/antinuke-settings",
+            data={"csrf": me["csrf"], "revision": revision, "extra_punish": "1"},
             follow_redirects=False,
         )
         assert saved.status_code == 302
@@ -114,10 +132,35 @@ def test_antinuke_settings_saves_and_audits(seeded):  # noqa: F811
         assert settings.antinuke_extra_detection_enabled is False
         assert settings.antinuke_extra_punish_enabled is True
 
+        # 古い revision での保存は拒否され、別の保存で変わった値を巻き戻さない。
+        stale = client.post(
+            f"/guilds/{GOOD_GUILD}/antiraid/antinuke-settings",
+            data={"csrf": me["csrf"], "revision": revision, "extra_detection": "1", "extra_punish": "1"},
+            follow_redirects=False,
+        )
+        assert stale.status_code == 302
+        assert "error=" in stale.headers["location"]
+        settings = _with_db(seeded, lambda db: guild_settings.get_settings(db, GOOD_GUILD))
+        assert settings.antinuke_extra_detection_enabled is False
+        assert settings.antinuke_extra_punish_enabled is True
+
+        # 変更なしの送信は保存成功だが監査ログを増やさない。
+        same = client.post(
+            f"/guilds/{GOOD_GUILD}/antiraid/antinuke-settings",
+            data={
+                "csrf": me["csrf"],
+                "revision": _revision(seeded, GOOD_GUILD),
+                "extra_punish": "1",
+            },
+            follow_redirects=False,
+        )
+        assert "antiraid?antinuke_saved=1" in same.headers["location"]
+        assert _audit_actions(seeded, GOOD_GUILD).count("antiraid.antinuke_settings") == 1
+
         # 既定へ戻す（チェックなしで送信 = 両方 OFF）。
         restored = client.post(
             f"/guilds/{GOOD_GUILD}/antiraid/antinuke-settings",
-            data={"csrf": me["csrf"]},
+            data={"csrf": me["csrf"], "revision": _revision(seeded, GOOD_GUILD)},
             follow_redirects=False,
         )
         assert "antiraid?antinuke_saved=1" in restored.headers["location"]

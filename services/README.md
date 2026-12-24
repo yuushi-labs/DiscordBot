@@ -484,9 +484,10 @@
 | `threshold_for(action)` / `is_over_threshold(action, count_in_window)` | 操作ごとの閾値（追加トリガーは `EXTRA_THRESHOLDS`）と閾値超過か |
 | `recent_count(timestamps, now, window)` / `should_trigger(action, timestamps, now, window)` | 時間窓の回数と発動判定 |
 | `is_admin_grant(before_administrator, after_administrator)` | 管理者権限の新規付与か |
-| `role_update_adds_dangerous_permission(before, after)` | ロール更新で追加された危険権限 |
+| `role_update_adds_dangerous_permissions(before, after)` / `role_update_adds_dangerous_permission(before, after)` | ロール更新で追加された危険権限の全件（リスト）/ 最初の 1 件 |
 | `role_update_adds_administrator(before, after)` | ロール更新で `administrator` が新たに付与されたか（Anti-Nuke の「管理者付与」検知はこれだけを従来トリガーの処罰対象にする） |
-| `is_trusted_actor(*, actor_id, guild_owner_id, has_administrator, has_manage_guild, role_ids, admin_role_ids, exempt_role_ids)` | 追加トリガーで「正規の管理者」（オーナー・`administrator`/`manage_guild`・管理者/Mod ロール・除外ロール）として検知から除外するか — 純粋関数 |
+| `is_trusted_actor(*, actor_id, guild_owner_id, has_administrator, role_ids, admin_role_ids, exempt_role_ids)` | 追加トリガーで「正規の管理者」（オーナー・`administrator`・管理者/Mod ロール・除外ロール）として検知から除外するか。`manage_guild` だけでは信頼に数えない（該当操作の実行に必要な権限で、信頼に数えると検知が動かないため） — 純粋関数 |
+| `can_punish_extra_actor(*, actor_id, guild_owner_id, has_administrator, has_manage_guild, role_ids, admin_role_ids, exempt_role_ids)` | 追加トリガーの自動処罰（opt-in）の対象にしてよいか。オーナー・`administrator` / `manage_guild`・管理者/Mod ロール・除外ロール・実行者不明は `False`（処罰しない） — 純粋関数 |
 | `changed_guild_fields(before, after)` / `describe_action(action)` | `guild_update` で検知対象のサーバー設定（名前・アイコン・バナー・スプラッシュ・バニティ URL）の変更点と、操作の日本語名 |
 | `is_safe_role(permissions)` / `action_result(role_stripped, timed_out)` | 剥奪後に残すロールの判定と、実際の処置結果（成功・部分成功・失敗） |
 | `describe_action_result(result)` | 通知・履歴用の日本語説明（`dry_run` / `alert_only`（検知のみ） / `role_strip` / `role_strip_partial` / `failed`） |

@@ -115,7 +115,7 @@
   <p class="muted small">
     Webhook の作成・削除、メンバーの一括キック（Prune）、既存ロールへの危険な権限の付与、招待の削除、サーバー設定の変更を監査ログから検知します。
     <b>既定は検知＋アラート通知のみ</b>で、自動処罰（実行者の危険ロール剥奪＋タイムアウト）は有効にしたときだけ、お試し監視（ドライラン）が OFF のときに実行します。
-    サーバー所有者・Bot 自身・除外ロール・正規の管理者（<code>administrator</code> / <code>manage_guild</code>・管理者/Mod ロール）は対象外です。
+    サーバー所有者・Bot 自身・除外ロール・正規の管理者（<code>administrator</code>・管理者/Mod ロール）は対象外です。<code>manage_guild</code> だけの実行者は検知しますが、自動処罰の対象にはしません。
   </p>
   <div class="table-wrap">
     <table class="table table-mid table-cards">
@@ -132,6 +132,7 @@
   </div>
   <form method="post" action="/guilds/{{ guild.id }}/antiraid/antinuke-settings" class="stack">
     <input type="hidden" name="csrf" value="{{ csrf }}" />
+    <input type="hidden" name="revision" value="{{ revision }}" />
     <label class="check">
       <input type="checkbox" name="extra_detection" value="1" {{ 'checked' if settings.antinuke_extra_detection_enabled }} {{ 'disabled' if not can_admin }} />
       <span>🛡️ 追加トリガーを検知して通知する（既定 ON）</span>

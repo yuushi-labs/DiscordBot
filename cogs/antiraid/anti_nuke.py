@@ -5,9 +5,10 @@
   検知し、ドライランでなければ実行者の危険権限ロールを剥奪してタイムアウトする。
 - 追加トリガー（Webhook 作成・削除、メンバー Prune、危険なロール権限の付与、招待削除、
   サーバー設定の変更）: **既定は検知＋アラート通知のみ**。正規の管理者（オーナー・
-  `administrator` / `manage_guild`・管理者/Mod ロール・除外ロール）と Bot 自身は対象外。
-  自動処罰はギルド単位の明示 opt-in（`antinuke_extra_punish_enabled`）かつドライラン OFF の
-  ときだけ行う。
+  `administrator`・管理者/Mod ロール・除外ロール）と Bot 自身は検知の対象外。
+  `manage_guild` だけの実行者は（この操作の実行に必要な権限でもあるため）検知は行うが、
+  自動処罰の対象にはしない。自動処罰はギルド単位の明示 opt-in
+  （`antinuke_extra_punish_enabled`）かつドライラン OFF のときだけ、処罰対象の実行者に行う。
 """
 
 from __future__ import annotations
@@ -184,13 +185,14 @@ class AntiNukeMixin(AntiRaidBase):
             role_text = f"@{role_name}（ID {role_id}）" if role_name else f"ロール ID {role_id or '不明'}"
             if antinuke.role_update_adds_administrator(before_map, after_map):
                 return _AuditMatch("admin_grant", role_text)
-            permission = antinuke.role_update_adds_dangerous_permission(before_map, after_map)
-            if permission is not None:
-                return _AuditMatch(
-                    "role_perm_grant",
-                    f"ロール「{role_text}」",
-                    f"{permission_label(permission)}（{permission}）",
-                )
+            granted = [
+                name
+                for name in antinuke.role_update_adds_dangerous_permissions(before_map, after_map)
+                if name != "administrator"
+            ]
+            if granted:
+                detail = "、".join(f"{permission_label(name)}（{name}）" for name in granted)
+                return _AuditMatch("role_perm_grant", f"ロール「{role_text}」", detail)
         return None
 
     def _legacy_target_text(self, entry: discord.AuditLogEntry, guild: discord.Guild) -> str:
@@ -253,9 +255,37 @@ class AntiNukeMixin(AntiRaidBase):
         guild: discord.Guild,
         settings: GuildSettings,
     ) -> bool:
-        """追加トリガーで「正規の管理者」として検知の対象外にするか。"""
+        """追加トリガーで「正規の管理者」として検知の対象外にするか。
+
+        オーナー・`administrator`・管理者/Mod ロール・除外ロールは対象外。`manage_guild` だけの
+        実行者は、`guild_update` / `member_prune` / `invite_delete` / `role_perm_grant` の実行に
+        必要な権限でもあるため検知は行う（自動処罰の対象にはしない。`_extra_punish_excluded()`）。
+        """
         permissions = getattr(member, "guild_permissions", None) if member is not None else None
         return antinuke.is_trusted_actor(
+            actor_id=actor_id,
+            guild_owner_id=getattr(guild, "owner_id", None),
+            has_administrator=bool(getattr(permissions, "administrator", False)),
+            role_ids=[role.id for role in getattr(member, "roles", [])] if member is not None else [],
+            admin_role_ids=settings.admin_role_set,
+            exempt_role_ids=settings.exempt_role_set,
+        )
+
+    def _extra_punish_excluded(
+        self,
+        member: discord.Member | None,
+        *,
+        actor_id: int,
+        guild: discord.Guild,
+        settings: GuildSettings,
+    ) -> bool:
+        """追加トリガーの自動処罰（opt-in）の対象外にする実行者か。
+
+        `administrator` / `manage_guild` 権限・オーナー・管理者/Mod ロール・除外ロールは
+        検知しても自動処罰しない（正規の管理者を誤爆させない）。
+        """
+        permissions = getattr(member, "guild_permissions", None) if member is not None else None
+        return not antinuke.can_punish_extra_actor(
             actor_id=actor_id,
             guild_owner_id=getattr(guild, "owner_id", None),
             has_administrator=bool(getattr(permissions, "administrator", False)),
@@ -286,14 +316,19 @@ class AntiNukeMixin(AntiRaidBase):
         if match is None or not antinuke.is_dangerous(match.action):
             return
         extra = antinuke.is_extra_trigger(match.action)
+        extra_punish_excluded = False
         if extra:
             # 追加トリガーはギルドごとに検知の ON/OFF ができる（既定 ON）。
             if not settings.antinuke_extra_detection_enabled:
                 return
-            # 正規の管理者（オーナー・administrator/manage_guild・管理者/Mod ロール・除外ロール）は
-            # 日常の管理作業で発火しやすいため検知の対象にしない（誤爆防止）。
+            # 正規の管理者（オーナー・administrator・管理者/Mod ロール・除外ロール）は
+            # 管理作業で発火しやすいため検知の対象にしない（誤爆防止）。`manage_guild` だけの
+            # 実行者は検知するが、自動処罰の対象にはしない。
             if self._extra_trigger_exempt(member, actor_id=entry.user_id, guild=guild, settings=settings):
                 return
+            extra_punish_excluded = self._extra_punish_excluded(
+                member, actor_id=entry.user_id, guild=guild, settings=settings
+            )
 
         key = (guild.id, entry.user_id, match.action)
         now = time.monotonic()
@@ -311,7 +346,10 @@ class AntiNukeMixin(AntiRaidBase):
         threshold = antinuke.threshold_for(match.action) or count
 
         # 追加トリガーは「ドライラン OFF」かつ「自動処罰の opt-in が ON」のときだけ処罰する。
-        should_punish = not settings.dry_run and (not extra or settings.antinuke_extra_punish_enabled)
+        # 正規の管理者（manage_guild だけの実行者を含む）は opt-in でも処罰しない（alert_only）。
+        should_punish = not settings.dry_run and (
+            not extra or (settings.antinuke_extra_punish_enabled and not extra_punish_excluded)
+        )
         role_stripped = False
         timed_out = False
         if settings.dry_run:
@@ -394,7 +432,9 @@ class AntiNukeMixin(AntiRaidBase):
         lines.append(f"回数: {count} 回 / しきい値: {threshold} 回（{tuning.ANTINUKE_WINDOW_SECONDS} 秒以内）")
         lines.append(f"動作: {antinuke.describe_action_result(action_taken)}")
         if extra and not settings.dry_run and not settings.antinuke_extra_punish_enabled:
-            lines.append("追加トリガーは既定で検知のみです（自動処罰は `/antinuke punish on` で有効にできます）。")
+            lines.append("追加トリガーは既定で検知のみです（自動処罰は `/antinuke punish_on` で有効にできます）。")
+        elif extra and not settings.dry_run and settings.antinuke_extra_punish_enabled and extra_punish_excluded:
+            lines.append("サーバー管理（manage_guild）を持つ実行者は自動処罰の対象にしません（検知のみ）。")
         embed = error_embed("🚨 Anti-Nuke 検知", "\n".join(lines))
         await self._notify_owner(embed)
         if settings.log_channel_id is not None:

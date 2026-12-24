@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Iterable, Sequence
 from typing import Any
 
-from services import bot_guard, tuning
+from services import tuning
 
 # 従来のトリガー（検知とあわせて、ドライランでなければ実行者の危険ロール剥奪＋タイムアウトを行う）。
 THRESHOLDS: dict[str, int] = {
@@ -20,8 +20,10 @@ THRESHOLDS: dict[str, int] = {
 
 # 追加トリガー（Step 2-⑩）。既定は「検知＋アラート通知のみ」で、自動処罰はギルド単位の
 # 明示 opt-in（`guild_settings.antinuke_extra_punish_enabled`）かつドライラン OFF のときだけ。
-# 正規の管理者（オーナー・administrator/manage_guild・管理者/Mod ロール・除外ロール）と
-# Bot 自身は検知の対象にしない（`is_trusted_actor()`）。
+# 正規の管理者（オーナー・`administrator`・管理者/Mod ロール・除外ロール）と Bot 自身は
+# 検知の対象にしない（`is_trusted_actor()`）。`manage_guild` だけの実行者は、この操作の
+# 実行に必要な権限でもあるため検知は行うが、自動処罰の対象にはしない
+# （`can_punish_extra_actor()`）。
 EXTRA_THRESHOLDS: dict[str, int] = {
     "webhook_create": tuning.ANTINUKE_WEBHOOK_CREATE_THRESHOLD,
     "webhook_delete": tuning.ANTINUKE_WEBHOOK_DELETE_THRESHOLD,
@@ -120,26 +122,57 @@ def is_trusted_actor(
     actor_id: int | None,
     guild_owner_id: int | None,
     has_administrator: bool,
-    has_manage_guild: bool,
     role_ids: Iterable[int],
     admin_role_ids: Iterable[int],
     exempt_role_ids: Iterable[int],
 ) -> bool:
     """追加トリガーで「正規の管理者」として検知の対象外にしてよい実行者か。
 
-    `bot_guard.is_trusted_actor()` と同じ基準（オーナー・`administrator` / `manage_guild`・
-    管理者/Mod ロール・除外ロール）。追加トリガーは日常の管理作業でも発火しやすいため、
-    正規の管理者を誤検知しないことを最優先にする。実行者を特定できない場合は除外しない。
+    オーナー・`administrator` 権限・管理者/Mod ロール（`admin_role_ids`）・除外ロール
+    （`exempt_role_ids`）を信頼する（Bot 自身は呼び出し側で除外）。実行者を特定できない
+    場合は除外しない。
+
+    `manage_guild` だけでは信頼に数えない: `guild_update`（サーバー設定の変更）・
+    `member_prune`・`invite_delete`・`role_perm_grant` は `manage_guild` / `manage_roles` を
+    持つ実行者が行う操作で、`manage_guild` を信頼に数えるとこれらの検知が一度も動かない。
+    `manage_guild` だけの実行者は検知・通知は行うが、自動処罰の対象にはしない
+    （`can_punish_extra_actor()`）。
     """
-    return bot_guard.is_trusted_actor(
-        actor_id=actor_id,
-        guild_owner_id=guild_owner_id,
-        has_manage_guild=has_manage_guild,
-        has_administrator=has_administrator,
-        role_ids=role_ids,
-        admin_role_ids=admin_role_ids,
-        exempt_role_ids=exempt_role_ids,
-    )
+    if actor_id is None:
+        return False
+    if guild_owner_id is not None and actor_id == guild_owner_id:
+        return True
+    if has_administrator:
+        return True
+    roles = set(role_ids)
+    if not roles:
+        return False
+    return bool(roles & (set(admin_role_ids) | set(exempt_role_ids)))
+
+
+def can_punish_extra_actor(
+    *,
+    actor_id: int | None,
+    guild_owner_id: int | None,
+    has_administrator: bool,
+    has_manage_guild: bool,
+    role_ids: Iterable[int],
+    admin_role_ids: Iterable[int],
+    exempt_role_ids: Iterable[int],
+) -> bool:
+    """追加トリガーの自動処罰（opt-in）の対象にしてよい実行者か。
+
+    正規の管理者（オーナー・`administrator` / `manage_guild`・管理者/Mod ロール・除外ロール）は
+    絶対に自動処罰しない（`manage_guild` だけの実行者も、検知しても `alert_only` に落とす）。
+    """
+    if actor_id is None:
+        return False
+    if guild_owner_id is not None and actor_id == guild_owner_id:
+        return False
+    if has_administrator or has_manage_guild:
+        return False
+    roles = set(role_ids)
+    return not (roles & (set(admin_role_ids) | set(exempt_role_ids)))
 
 
 def changed_guild_fields(before: Any, after: Any) -> list[str]:
@@ -160,12 +193,15 @@ def is_admin_grant(before_administrator: bool, after_administrator: bool) -> boo
     return after_administrator and not before_administrator
 
 
+def role_update_adds_dangerous_permissions(before: dict[str, bool], after: dict[str, bool]) -> list[str]:
+    """ロール更新で新たに付与された危険権限の名前をすべて返す（無ければ空リスト）。"""
+    return [name for name in DANGEROUS_PERMISSION_NAMES if after.get(name, False) and not before.get(name, False)]
+
+
 def role_update_adds_dangerous_permission(before: dict[str, bool], after: dict[str, bool]) -> str | None:
-    """ロール更新で新たに付与された危険権限の名前を返す（無ければ None）。"""
-    for name in DANGEROUS_PERMISSION_NAMES:
-        if after.get(name, False) and not before.get(name, False):
-            return name
-    return None
+    """ロール更新で新たに付与された危険権限の名前を 1 つ返す（無ければ None）。"""
+    permissions = role_update_adds_dangerous_permissions(before, after)
+    return permissions[0] if permissions else None
 
 
 def role_update_adds_administrator(before: dict[str, bool], after: dict[str, bool]) -> bool:

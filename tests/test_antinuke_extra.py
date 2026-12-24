@@ -66,7 +66,6 @@ def test_trusted_actor_definition():
             actor_id=OWNER,
             guild_owner_id=OWNER,
             has_administrator=False,
-            has_manage_guild=False,
             role_ids=[],
             admin_role_ids=[ADMIN_ROLE],
             exempt_role_ids=[EXEMPT_ROLE],
@@ -75,7 +74,6 @@ def test_trusted_actor_definition():
     )
     for kwargs in (
         {"has_administrator": True, "role_ids": []},
-        {"has_manage_guild": True, "role_ids": []},
         {"role_ids": [ADMIN_ROLE]},
         {"role_ids": [EXEMPT_ROLE]},
     ):
@@ -83,18 +81,16 @@ def test_trusted_actor_definition():
             actor_id=ACTOR,
             guild_owner_id=OWNER,
             has_administrator=kwargs.get("has_administrator", False),
-            has_manage_guild=kwargs.get("has_manage_guild", False),
             role_ids=kwargs["role_ids"],
             admin_role_ids=[ADMIN_ROLE],
             exempt_role_ids=[EXEMPT_ROLE],
         )
-    # 実行者を特定できない・権限のない一般メンバーは対象にする。
+    # 実行者を特定できない・権限のない一般メンバーは除外しない。
     assert (
         antinuke.is_trusted_actor(
             actor_id=None,
             guild_owner_id=OWNER,
             has_administrator=False,
-            has_manage_guild=False,
             role_ids=[],
             admin_role_ids=[ADMIN_ROLE],
             exempt_role_ids=[EXEMPT_ROLE],
@@ -106,13 +102,36 @@ def test_trusted_actor_definition():
             actor_id=ACTOR,
             guild_owner_id=OWNER,
             has_administrator=False,
-            has_manage_guild=False,
             role_ids=[SAFE_ROLE],
             admin_role_ids=[ADMIN_ROLE],
             exempt_role_ids=[EXEMPT_ROLE],
         )
         is False
     )
+
+
+def test_can_punish_extra_actor_never_punishes_managers():
+    base = {
+        "actor_id": ACTOR,
+        "guild_owner_id": OWNER,
+        "has_administrator": False,
+        "has_manage_guild": False,
+        "role_ids": [],
+        "admin_role_ids": [ADMIN_ROLE],
+        "exempt_role_ids": [EXEMPT_ROLE],
+    }
+    # 一般メンバーだけが自動処罰の対象。
+    assert antinuke.can_punish_extra_actor(**base) is True
+    # 正規の管理者（オーナー・administrator / manage_guild・管理者/Mod ロール・除外ロール）は処罰しない。
+    for overrides in (
+        {"actor_id": OWNER},
+        {"has_administrator": True},
+        {"has_manage_guild": True},
+        {"role_ids": [ADMIN_ROLE]},
+        {"role_ids": [EXEMPT_ROLE]},
+        {"actor_id": None},
+    ):
+        assert antinuke.can_punish_extra_actor(**{**base, **overrides}) is False
 
 
 def test_changed_guild_fields_only_watches_renaming_and_icons():
@@ -308,6 +327,91 @@ async def test_webhook_spam_is_detected_but_not_punished_by_default(bot, db):
     assert "Webhook「spam」" in description
     assert "しきい値: 3 回" in description
     assert "検知のみ" in description
+    assert "/antinuke punish_on" in description
+
+
+async def test_manage_guild_actor_is_detected_but_never_punished(bot, db):
+    # guild_update / member_prune / invite_delete は manage_guild を持つ実行者が行う操作。
+    # manage_guild を信頼に数えると検知が動かないため検知は行い、opt-in でも処罰はしない。
+    await guild_settings.update_settings(db, GUILD, dry_run=False, antinuke_extra_punish_enabled=True)
+    cog = _cog(bot)
+    owner_alerts = _capture_owner(cog)
+    guild = FakeGuild()
+    dangerous = FakeRole(DANGEROUS_ROLE, name="危険ロール", permissions=discord.Permissions(manage_guild=True))
+    actor = FakeMember(ACTOR, guild=guild, roles=[dangerous], permissions=discord.Permissions(manage_guild=True))
+    guild.members[ACTOR] = actor
+
+    await cog.on_audit_log_entry_create(
+        _entry(
+            guild,
+            action=discord.AuditLogAction.guild_update,
+            before=SimpleNamespace(name="旧名"),
+            after=SimpleNamespace(name="新名"),
+        )
+    )
+
+    recent = await detections.recent(db, guild_id=GUILD)
+    assert len(recent) == 1
+    assert recent[0].rule == "antinuke:guild_update"
+    assert recent[0].action == "alert_only"
+    assert actor.edited_roles is None and actor.timeouts == []
+    assert "manage_guild" in (owner_alerts[0].description or "")
+
+
+async def test_role_perm_grant_by_actor_holding_the_modified_role_is_still_detected(bot, db):
+    # 実行者が変更対象のロールを所持している（ロールに manage_guild が付与され、
+    # 実行者のキャッシュにも manage_guild が現れる）ケースでも検知する。
+    await guild_settings.update_settings(db, GUILD, dry_run=False, antinuke_extra_punish_enabled=True)
+    cog = _cog(bot)
+    owner_alerts = _capture_owner(cog)
+    guild = FakeGuild()
+    modified_role = FakeRole(401, name="持っているロール", permissions=discord.Permissions(manage_guild=True))
+    guild.roles[401] = modified_role
+    actor = FakeMember(
+        ACTOR,
+        guild=guild,
+        roles=[modified_role],
+        permissions=discord.Permissions(manage_guild=True, manage_roles=True),
+    )
+    guild.members[ACTOR] = actor
+
+    await cog.on_audit_log_entry_create(
+        _role_update_entry(
+            guild,
+            before=discord.Permissions.none(),
+            after=discord.Permissions(manage_guild=True),
+            role_name="持っているロール",
+            role_id=401,
+        )
+    )
+
+    recent = await detections.recent(db, guild_id=GUILD)
+    assert [item.rule for item in recent] == ["antinuke:role_perm_grant"]
+    assert recent[0].action == "alert_only"
+    assert actor.edited_roles is None and actor.timeouts == []
+    assert "manage_guild" in (owner_alerts[0].description or "")
+
+
+async def test_role_perm_grant_reports_all_newly_granted_dangerous_permissions(bot, db):
+    await guild_settings.update_settings(db, GUILD, dry_run=False)
+    cog = _cog(bot)
+    owner_alerts = _capture_owner(cog)
+    guild = FakeGuild()
+    guild.members[ACTOR] = FakeMember(ACTOR, guild=guild)
+
+    await cog.on_audit_log_entry_create(
+        _role_update_entry(
+            guild,
+            before=discord.Permissions.none(),
+            after=discord.Permissions(manage_roles=True, ban_members=True, kick_members=True),
+        )
+    )
+
+    description = owner_alerts[0].description or ""
+    assert "ロールへの危険な権限の付与" in description
+    assert "ロールの管理（manage_roles）" in description
+    assert "メンバーをBAN（ban_members）" in description
+    assert "メンバーをキック（kick_members）" in description
 
 
 async def test_extra_trigger_dry_run_records_dry_run_even_when_opt_in(bot, db):
@@ -406,7 +510,7 @@ async def test_extra_punish_with_missing_actor_records_failed_without_crashing(b
 
 @pytest.mark.parametrize(
     "case",
-    ["owner", "administrator", "manage_guild", "admin_role", "exempt_role", "bot"],
+    ["owner", "administrator", "admin_role", "exempt_role", "bot"],
 )
 async def test_extra_triggers_skip_trusted_actors(bot, db, case):
     await guild_settings.update_settings(
@@ -426,9 +530,6 @@ async def test_extra_triggers_skip_trusted_actors(bot, db, case):
     elif case == "administrator":
         actor_id = ACTOR
         member = FakeMember(ACTOR, guild=guild, permissions=discord.Permissions(administrator=True))
-    elif case == "manage_guild":
-        actor_id = ACTOR
-        member = FakeMember(ACTOR, guild=guild, permissions=discord.Permissions(manage_guild=True))
     elif case == "admin_role":
         actor_id = ACTOR
         member = FakeMember(ACTOR, guild=guild, roles=[FakeRole(ADMIN_ROLE)])
