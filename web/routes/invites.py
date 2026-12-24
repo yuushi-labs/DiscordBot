@@ -134,6 +134,7 @@ def create_router(deps: WebDeps) -> APIRouter:
             new_account_days_max=invites_service.MAX_NEW_ACCOUNT_DAYS,
             saved=request.query_params.get("saved"),
             reset=request.query_params.get("reset"),
+            cache_warning=request.query_params.get("cache_warning"),
             error=request.query_params.get("error"),
         )
 
@@ -201,6 +202,8 @@ def create_router(deps: WebDeps) -> APIRouter:
                         guild_id,
                         result.get("reason"),
                     )
+                    # キャッシュを作れなかったことを画面でも伝える（次の参加は unknown になる）。
+                    return _redirect(f"{back}?saved=1&cache_warning=1")
         return _redirect(f"{back}?saved=1")
 
     @router.post("/guilds/{guild_id}/invites/reset")

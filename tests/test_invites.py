@@ -87,11 +87,29 @@ class FakeGuild:
         self.invites_result: list[SimpleNamespace] = []
         self.invites_error: Exception | None = None
         self.invites = AsyncMock(side_effect=self._invites)
+        self.vanity_result: SimpleNamespace | None = None
+        self.vanity_error: Exception | None = None
+        self.vanity_invite = AsyncMock(side_effect=self._vanity_invite)
+        self.fetch_channel_error: Exception | None = None
+        self.fetch_channel = AsyncMock(side_effect=self._fetch_channel)
 
     async def _invites(self) -> list[SimpleNamespace]:
         if self.invites_error is not None:
             raise self.invites_error
         return list(self.invites_result)
+
+    async def _vanity_invite(self) -> SimpleNamespace | None:
+        if self.vanity_error is not None:
+            raise self.vanity_error
+        return self.vanity_result
+
+    async def _fetch_channel(self, channel_id: int):
+        if self.fetch_channel_error is not None:
+            raise self.fetch_channel_error
+        channel = self.get_channel(channel_id)
+        if channel is None:
+            raise discord.NotFound(SimpleNamespace(status=404, reason="Not Found"), "unknown channel")
+        return channel
 
     def get_channel(self, channel_id: int):
         return next((channel for channel in self.channels if channel.id == channel_id), None)
@@ -562,8 +580,8 @@ async def test_record_join_unfetchable_records_unknown_without_touching_cache(db
     await invites_service.replace_cache(
         db, GUILD, [{"code": "aaa", "uses": 1, "inviter_id": INVITER, "inviter_name": "A"}]
     )
-    for detail in ("no_manage_guild", "rate_limited", "fetch_failed"):
-        use = await invites_service.record_join(db, GUILD, user_id=301, fresh_invites=None, fetch_detail=detail)
+    for index, detail in enumerate(("no_manage_guild", "rate_limited", "fetch_failed")):
+        use = await invites_service.record_join(db, GUILD, user_id=301 + index, fresh_invites=None, fetch_detail=detail)
         assert use is not None
         assert use.resolution == "unknown"
         assert use.resolution_detail == detail
@@ -571,6 +589,79 @@ async def test_record_join_unfetchable_records_unknown_without_touching_cache(db
     # 取得できなかった参加ではキャッシュを消さない（次の参加で差分を取れる）。
     cached = await invites_service.list_cache(db, GUILD)
     assert len(cached) == 1 and cached[0].uses == 1
+    assert (await invites_service.get_config(db, GUILD)).baseline_untrusted is True
+
+    # 取得できなかった間に増えた使用数は、次の成功した参加にも帰属させない（基準を作り直す）。
+    rebuilt = await invites_service.record_join(
+        db,
+        GUILD,
+        user_id=310,
+        fresh_invites=[{"code": "aaa", "uses": 5, "inviter_id": INVITER, "inviter_name": "A"}],
+    )
+    assert rebuilt is not None
+    assert rebuilt.resolution == "unknown" and rebuilt.resolution_detail == "baseline_reset"
+    assert rebuilt.invite_code is None and rebuilt.inviter_id is None
+    # この時点で基準は作り直され、印が外れる（キャッシュは最新の uses=5）。
+    saved_config = await invites_service.get_config(db, GUILD)
+    assert saved_config.baseline_untrusted is False
+    cached = await invites_service.list_cache(db, GUILD)
+    assert cached[0].uses == 5
+
+    # 次の参加から差分で帰属できる。
+    attributed = await invites_service.record_join(
+        db,
+        GUILD,
+        user_id=311,
+        fresh_invites=[{"code": "aaa", "uses": 6, "inviter_id": INVITER, "inviter_name": "A"}],
+    )
+    assert attributed is not None
+    assert attributed.resolution == "invite" and attributed.inviter_id == INVITER
+
+
+async def test_record_join_is_idempotent_while_member_is_active(db) -> None:
+    await _enable(db)
+    await invites_service.replace_cache(
+        db, GUILD, [{"code": "aaa", "uses": 0, "inviter_id": INVITER, "inviter_name": "A"}]
+    )
+    first = await invites_service.record_join(
+        db, GUILD, user_id=320, fresh_invites=[{"code": "aaa", "uses": 1, "inviter_id": INVITER}]
+    )
+    assert first is not None and first.resolution == "invite"
+    # 在籍中の同じメンバーの参加イベントが重複しても、新しい行を作らない。
+    duplicate = await invites_service.record_join(
+        db, GUILD, user_id=320, fresh_invites=[{"code": "aaa", "uses": 2, "inviter_id": INVITER}]
+    )
+    assert duplicate is None
+    summary = await invites_service.summary(db, GUILD)
+    assert summary.tracked == 1 and summary.regular == 1
+    # 退出したあとの再参加は新しい行として記録できる（履歴は残る）。
+    await invites_service.record_leave(db, GUILD, 320)
+    rejoined = await invites_service.record_join(
+        db, GUILD, user_id=320, fresh_invites=[{"code": "aaa", "uses": 3, "inviter_id": INVITER}]
+    )
+    assert rejoined is not None and rejoined.state == "regular"
+    summary = await invites_service.summary(db, GUILD)
+    assert summary.tracked == 2 and summary.regular == 1 and summary.fake + summary.left == 1
+
+
+async def test_replace_cache_never_lowers_uses(db) -> None:
+    await invites_service.replace_cache(
+        db, GUILD, [{"code": "aaa", "uses": 5, "inviter_id": INVITER, "inviter_name": "A"}]
+    )
+    # 並行して届いた古い一覧（uses が小さい）でキャッシュを戻さない。
+    await invites_service.replace_cache(
+        db, GUILD, [{"code": "aaa", "uses": 2, "inviter_id": INVITER, "inviter_name": "A"}]
+    )
+    cached = await invites_service.list_cache(db, GUILD)
+    assert cached[0].uses == 5
+    assert cached[0].inviter_id == INVITER
+    # 古い一覧のあとに届いた次の参加も、幻の差分 +1 で誤って帰属されない。
+    detection = invites_service.detect_used_invite(cached, [{"code": "aaa", "uses": 5, "inviter_id": INVITER}])
+    assert detection.resolution == "unknown" and detection.detail == "no_delta"
+    # 招待者情報が欠けた新しい一覧でも、前の招待者を残す。
+    await invites_service.replace_cache(db, GUILD, [{"code": "aaa", "uses": 5}])
+    cached = await invites_service.list_cache(db, GUILD)
+    assert cached[0].inviter_id == INVITER and cached[0].inviter_name == "A"
 
 
 async def test_record_leave_marks_fake_or_left(db) -> None:
@@ -1015,3 +1106,75 @@ async def test_invites_leaderboard_warns_when_off_and_empty(db) -> None:
     await _enable(db)
     await cog.leaderboard_command.callback(cog, ctx)
     assert "まだ招待を特定できた参加者がいません" in _text(ctx.sent[-1])
+
+
+async def test_cog_quick_departure_before_join_record_is_marked_fake(db) -> None:
+    """参加の記録より先に退出イベントが届いても、在籍のまま残さず Fake にする。"""
+    channel = _PrivateChannel(LOG_CHANNEL)
+    guild = FakeGuild([channel])
+    await _enable(db, log_channel_id=LOG_CHANNEL)
+    await invites_service.replace_cache(
+        db, GUILD, [{"code": "aaa", "uses": 0, "inviter_id": INVITER, "inviter_name": "招待者A"}]
+    )
+    cog, _ = _cog(db, guild)
+    guild.invites_result = [_invite("aaa", uses=1, inviter_id=INVITER, inviter_name="招待者A")]
+    member = _member(guild, 240, name="すぐ出る人")
+
+    # 招待一覧の取得を待っている間に退出した（退出イベントが先に届いた）。
+    await cog.on_member_remove(member)  # type: ignore[arg-type]
+    assert (GUILD, 240) in cog._pending_leaves
+    assert await invites_service.find_latest_use(db, GUILD, 240) is None
+
+    await cog.on_member_join(member)  # type: ignore[arg-type]
+    use = await invites_service.find_latest_use(db, GUILD, 240)
+    assert use is not None
+    assert use.resolution == "invite" and use.inviter_id == INVITER
+    assert use.state == "fake" and use.left_at is not None
+    # 覚えていた退出は消費され、退出の内容（Fake）を含む通知になる。
+    assert (GUILD, 240) not in cog._pending_leaves
+    assert len(channel.sent) == 1
+    assert "Fake" in _text(channel.sent[0][1]["embed"])
+
+
+async def test_cog_vanity_invite_is_fetched_and_labelled(db) -> None:
+    """バニティ URL の使用数は別 API の招待から取り、増えていれば招待者なしの vanity にする。"""
+    guild = FakeGuild(vanity="vanity1")
+    await _enable(db)
+    await invites_service.replace_cache(
+        db,
+        GUILD,
+        [
+            {"code": "aaa", "uses": 1, "inviter_id": INVITER, "inviter_name": "A"},
+            {"code": "vanity1", "uses": 4},
+        ],
+    )
+    guild.invites_result = [_invite("aaa", uses=1, inviter_id=INVITER, inviter_name="A")]
+    guild.vanity_result = _invite("vanity1", uses=5, inviter_id=None)
+    cog, _ = _cog(db, guild)
+    await cog.on_member_join(_member(guild, 250))  # type: ignore[arg-type]
+    use = await invites_service.find_latest_use(db, GUILD, 250)
+    assert use is not None
+    assert use.resolution == "vanity"
+    assert use.invite_code == "vanity1" and use.inviter_id is None
+    assert guild.vanity_invite.await_count == 1
+
+    # バニティ招待を取得できないときは推測せず unknown（no_delta）にする。
+    guild.vanity_error = discord.HTTPException(SimpleNamespace(status=500, reason="err"), "boom")
+    guild.invites_result = [_invite("aaa", uses=1, inviter_id=INVITER, inviter_name="A")]
+    await cog.on_member_join(_member(guild, 251))  # type: ignore[arg-type]
+    use = await invites_service.find_latest_use(db, GUILD, 251)
+    assert use is not None and use.resolution == "unknown" and use.resolution_detail == "no_delta"
+
+
+async def test_cog_log_notification_aborts_when_fresh_channel_fetch_fails(db) -> None:
+    """送信直前に取り直せない（権限・削除など）ときは、キャッシュが非公開に見えても送らない。"""
+    channel = _PrivateChannel(LOG_CHANNEL)
+    guild = FakeGuild([channel])
+    await _enable(db, log_channel_id=LOG_CHANNEL)
+    await invites_service.replace_cache(db, GUILD, [{"code": "aaa", "uses": 0, "inviter_id": INVITER}])
+    guild.invites_result = [_invite("aaa", uses=1, inviter_id=INVITER)]
+    guild.fetch_channel_error = discord.Forbidden(SimpleNamespace(status=403, reason="Forbidden"), "no")
+    cog, _ = _cog(db, guild)
+    await cog.on_member_join(_member(guild, 260))  # type: ignore[arg-type]
+    assert await invites_service.find_latest_use(db, GUILD, 260) is not None
+    assert channel.sent == []

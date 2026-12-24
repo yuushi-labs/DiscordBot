@@ -19,6 +19,7 @@
 
 {% if saved == '1' %}<p class="alert alert-ok" role="status">招待トラッカーの設定を保存しました（再読み込みは不要です）。</p>{% endif %}
 {% if reset %}<p class="alert alert-ok" role="status">招待履歴をリセットしました（参加記録を {{ reset }} 件削除・招待キャッシュと設定は残しています）。</p>{% endif %}
+{% if cache_warning == '1' %}<p class="alert alert-warn" role="status">招待トラッカーは ON になりましたが、招待キャッシュを用意できませんでした（Bot の「サーバー管理」権限不足・レート制限など）。キャッシュを作り直せるまで、次の参加は unknown として記録されます（Bot の起動時や次の参加のときに作り直します）。</p>{% endif %}
 {% if error %}<p class="alert alert-error" role="alert">保存できませんでした: {{ error }}</p>{% endif %}
 {% if not can_manage %}<p class="alert alert-warn" role="status">招待トラッカーの設定変更・履歴のリセットは「サーバー管理」権限（または管理者）だけが行えます（Discord のコマンドと同じ権限です）。</p>{% endif %}
 {% if not bot_running %}<p class="alert alert-warn" role="status">Bot が起動していないため、有効化しても招待キャッシュは Bot の起動後に作られます。それまでの参加は unknown として記録されます（Bot が起動していないときのログチャンネルの確認はスナップショットで代用しています）。</p>{% endif %}

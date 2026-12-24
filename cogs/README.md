@@ -645,11 +645,12 @@
 ### 備考
 
 - **既定 OFF と軽量動作**: OFF のギルドでは `on_member_join` / `on_member_remove` / `on_invite_create` / `on_invite_delete` / `on_ready` のどれも招待一覧の取得・DB 保存をしない。`on_ready` は ON のギルドだけを対象にする。
-- **キャッシュの更新**: 有効化時（コマンドは `refresh_cache()`、Web は `main.web_action` の `invites.refresh_cache`）・`on_ready`・`on_guild_join`・`on_invite_create`・`on_invite_delete` でキャッシュする。参加時は最新の `guild.invites()` を取得して `uses` を比べ、キャッシュを最新の一覧で置き換える。
+- **キャッシュの更新と直列化**: 有効化時（コマンドは `refresh_cache()`、Web は `main.web_action` の `invites.refresh_cache`）・`on_ready`・`on_guild_join`・`on_invite_create`・`on_invite_delete` でキャッシュする。参加・退出・キャッシュ更新は**ギルド単位のロック**で直列化し、古い一覧でキャッシュの `uses` を戻さない（`replace_cache` は残っているコードの `uses` を `max(いまの値, 新しい値)` にする）。参加時は最新の `guild.invites()` を取得して `uses` を比べ、キャッシュを最新の一覧で置き換える。バニティ URL は `guild.vanity_invite()` を別途取得して一覧に足す（取れなければ推測しない）。
 - **帰属は推測しない（フェイルセーフ）**: `manage_guild` 権限不足（`no_manage_guild`）・HTTP 429（`rate_limited`）・その他の取得失敗（`fetch_failed`）は招待一覧を取得せず `unknown` として記録し、キャッシュも消さない。キャッシュが空（`cache_miss`）・複数の招待で使用数が増えた（`ambiguous`）・どれも増えていない（`no_delta`）・一時招待などが消えた（`invite_gone`）・招待者不明（`inviter_unknown`）も `unknown`。バニティ URL の使用数が増えたときだけ招待者なしの `vanity` として記録する。キャッシュに無い新しい招待は候補にしない。
-- **退出と Fake**: `on_member_remove` で直近の在籍記録（`state='regular'`）を 1 件だけ更新する。参加から `fake_days` 日未満なら `fake`、それ以外は `left`。壊れた参加時刻は `left` として扱う（勝手に Fake と決めつけない）。Bot は記録しない。
+- **退出と Fake**: `on_member_remove` で直近の在籍記録（`state='regular'`）を 1 件だけ更新する。参加から `fake_days` 日未満なら `fake`、それ以外は `left`。壊れた参加時刻は `left` として扱う（勝手に Fake と決めつけない）。Bot は記録しない。**参加の記録より先に退出イベントが届いた場合**（招待一覧の取得中に退出した等）は、メンバーごとに 120 秒間だけ覚えておき、参加の記録後に退出として反映する（在籍のまま残さない）。在籍中の同じメンバーの参加イベントが重複しても新しい行を作らない（部分索引 `idx_invite_uses_active` でも 1 人 1 件に保つ）。
+- **基準を信用しない印（`baseline_untrusted`）**: 取得に失敗した参加・OFF→ON の切替のあとは、たまった使用数の増分を次の参加に帰属させず、取得できた一覧で基準を作り直す（`baseline_reset`／キャッシュが空なら `cache_miss`）。
 - **新規アカウントの参考指標**: アカウント作成から `new_account_days` 未満の参加を `new_account=1` として別に数える（0 で無効）。ランキングの合否には使わない。
-- **ログ通知**: `log_channel_id` が設定されているときだけ、参加・退出を Embed で送る。宛先はテキストチャンネルで、`private_log_channel_problem()`（`@everyone` が閲覧できない非公開チャンネル・Bot の送信/埋め込み権限）を送信の直前にも確認し、公開・権限不足・送信エラーはログに出さず記録を残す。送信はすべて `AllowedMentions.none()`、利用者由来の文字列は `_safe_text()`（エスケープ）を通す。
+- **ログ通知**: `log_channel_id` が設定されているときだけ、参加・退出を Embed で送る。宛先はテキストチャンネルで、送信の直前に `fetch_private_log_channel()` で Discord から取り直して `private_log_channel_problem()`（`@everyone` が閲覧できない非公開チャンネル・Bot の送信/埋め込み権限）を確認する（キャッシュの古い権限で公開チャンネルに送らない）。取得できない・公開・権限不足・送信エラーはログに出さず記録を残す。送信はすべて `AllowedMentions.none()`、利用者由来の文字列は `_safe_text()`（エスケープ）を通す。
 - **Web との関係**: `web/routes/invites.py`（`/guilds/{id}/invites`）が同じ `services/invites` を使う。Bot 起動中のログ通知チャンネルの確認は `main.web_action` の `channel.check_private`、有効化時のキャッシュ準備は `invites.refresh_cache` を呼ぶ。Web からの履歴リセットは `services/invites.reset_history()`。
 
 ## cogs/antiraid/ — 荒らし対策

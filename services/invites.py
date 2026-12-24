@@ -62,6 +62,7 @@ DETAIL_LABELS: dict[str, str] = {
     "rate_limited": "Discord のレート制限（HTTP 429）",
     "fetch_failed": "招待一覧を取得できなかった",
     "cache_miss": "招待キャッシュが無かった（有効化直後など）",
+    "baseline_reset": "取得できなかった間の使用数を含むため、基準を作り直した",
     "ambiguous": "複数の招待で使用数が増えていて特定できない",
     "invite_gone": "一時招待などが使用と同時に消えた可能性がある",
     "no_delta": "どの招待の使用数も増えていない（バニティ URL・一時招待など）",
@@ -139,6 +140,7 @@ class InviteTrackerConfig:
     log_channel_id: int | None = None
     fake_days: int = DEFAULT_FAKE_DAYS
     new_account_days: int = DEFAULT_NEW_ACCOUNT_DAYS
+    baseline_untrusted: bool = False
     revision: int = 0
     updated_at: str | None = None
     updated_by: int | None = None
@@ -364,6 +366,7 @@ def _row_to_config(row: Any) -> InviteTrackerConfig:
         log_channel_id=_safe_id(row["log_channel_id"]),
         fake_days=int(row["fake_days"]),
         new_account_days=int(row["new_account_days"]),
+        baseline_untrusted=bool(row["baseline_untrusted"]),
         revision=int(row["revision"]),
         updated_at=row["updated_at"],
         updated_by=_safe_id(row["updated_by"]),
@@ -447,14 +450,28 @@ async def _read_use_row(conn: Any, use_id: int) -> Any:
 
 
 async def _replace_cache(conn: Any, guild_id: int, invites: Sequence[Mapping[str, Any]], now: str) -> None:
-    """ギルドの招待キャッシュを最新の一覧で置き換える（消えた招待は削除する）。"""
+    """ギルドの招待キャッシュを最新の一覧で置き換える（消えた招待は削除する）。
+
+    並行して古い一覧の取得結果が後から届いても、キャッシュの `uses` を下げない
+    （残っている招待は `max(いまの値, 新しい値)` を保存する。古い写しで基準が戻り、
+    次の参加が誤って帰属されるのを防ぐ）。招待者も分かる方（新しい値が無ければ前の値）を残す。
+    """
     normalized: dict[str, dict[str, Any]] = {}
     for raw in invites:
         item = normalize_invite(raw)
         if item is not None:
             normalized[str(item["code"])] = item
+    cached = {row.code: row for row in await _read_cache_rows(conn, guild_id)}
     await conn.execute("DELETE FROM invite_cache WHERE guild_id = ?", (int(guild_id),))
-    for item in normalized.values():
+    for code, item in normalized.items():
+        previous = cached.get(code)
+        uses = max(int(item["uses"]), previous.uses) if previous is not None else int(item["uses"])
+        inviter_id = item["inviter_id"]
+        if inviter_id is None and previous is not None:
+            inviter_id = previous.inviter_id
+        inviter_name = item["inviter_name"]
+        if not inviter_name and previous is not None:
+            inviter_name = previous.inviter_name
         await conn.execute(
             """
             INSERT INTO invite_cache (
@@ -464,10 +481,10 @@ async def _replace_cache(conn: Any, guild_id: int, invites: Sequence[Mapping[str
             """,
             (
                 int(guild_id),
-                item["code"],
-                item["inviter_id"],
-                item["inviter_name"],
-                item["uses"],
+                code,
+                inviter_id,
+                inviter_name,
+                uses,
                 item["max_uses"],
                 item["max_age"],
                 item["temporary"],
@@ -535,6 +552,9 @@ async def save_config(
         target_channel = current.log_channel_id if new_channel is _UNSET else new_channel
         target_fake = current.fake_days if new_fake_days is None else new_fake_days
         target_new_account = current.new_account_days if new_account is None else new_account
+        # ON/OFF を切り替えたら基準を信用しない（ON の間・OFF の間に増えた使用数を次の参加に
+        # 帰属させない。有効化時や起動時の refresh_cache、次の参加で基準を作り直す）。
+        target_untrusted = True if target_enabled != current.enabled else current.baseline_untrusted
         changes: dict[str, dict[str, Any]] = {}
         if target_enabled != current.enabled:
             changes["enabled"] = {"old": current.enabled, "new": target_enabled}
@@ -550,13 +570,15 @@ async def save_config(
         await conn.execute(
             """
             INSERT INTO invite_tracker_settings (
-                guild_id, enabled, log_channel_id, fake_days, new_account_days, revision, updated_at, updated_by
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                guild_id, enabled, log_channel_id, fake_days, new_account_days,
+                baseline_untrusted, revision, updated_at, updated_by
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(guild_id) DO UPDATE SET
                 enabled = excluded.enabled,
                 log_channel_id = excluded.log_channel_id,
                 fake_days = excluded.fake_days,
                 new_account_days = excluded.new_account_days,
+                baseline_untrusted = excluded.baseline_untrusted,
                 revision = excluded.revision,
                 updated_at = excluded.updated_at,
                 updated_by = excluded.updated_by
@@ -567,6 +589,7 @@ async def save_config(
                 target_channel,
                 target_fake,
                 target_new_account,
+                int(target_untrusted),
                 new_revision,
                 now,
                 actor,
@@ -578,6 +601,7 @@ async def save_config(
         log_channel_id=target_channel,
         fake_days=target_fake,
         new_account_days=target_new_account,
+        baseline_untrusted=bool(target_untrusted),
         revision=new_revision,
         updated_at=now,
         updated_by=actor,
@@ -604,6 +628,10 @@ async def replace_cache(
     stamp = _iso(now or _now())
     async with db.transaction() as conn:
         await _replace_cache(conn, guild_id, invites, stamp)
+        # 招待一覧から作り直した基準は信用できる（取得失敗・OFF の間の印を外す）。
+        await conn.execute(
+            "UPDATE invite_tracker_settings SET baseline_untrusted = 0 WHERE guild_id = ?", (int(guild_id),)
+        )
         rows = await _read_cache_rows(conn, guild_id)
     return len(rows)
 
@@ -628,9 +656,9 @@ async def upsert_cached_invite(
                 temporary, channel_id, created_at, updated_at
             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(guild_id, code) DO UPDATE SET
-                inviter_id = excluded.inviter_id,
-                inviter_name = excluded.inviter_name,
-                uses = excluded.uses,
+                inviter_id = COALESCE(excluded.inviter_id, invite_cache.inviter_id),
+                inviter_name = COALESCE(excluded.inviter_name, invite_cache.inviter_name),
+                uses = MAX(invite_cache.uses, excluded.uses),
                 max_uses = excluded.max_uses,
                 max_age = excluded.max_age,
                 temporary = excluded.temporary,
@@ -682,12 +710,17 @@ async def record_join(
     fetch_detail: str = "",
     now: datetime | None = None,
 ) -> InviteUse | None:
-    """メンバー参加 1 件を記録する（無効なギルドでは何もせず `None`）。
+    """メンバー参加 1 件を記録する（無効なギルド・すでに在籍中のメンバーの重複参加は `None`）。
 
-    `fresh_invites` が `None` のときは招待一覧を取得できなかったものとして、理由
-    （`fetch_detail`）付きの `unknown` を記録する（キャッシュは変更しない）。
-    `fresh_invites` が一覧（空でも）のときは、キャッシュとの差分で使われた招待を特定し、
-    キャッシュを最新の一覧で置き換える。
+    - すでに `state='regular'` の記録があるメンバーは、重複した参加イベントとみなして
+      新しい行を作らない（同じ人が在籍中に 2 件数えられてランキングが膨らむのを防ぐ）。
+    - `fresh_invites` が `None` のときは招待一覧を取得できなかったものとして、理由
+      （`fetch_detail`）付きの `unknown` を記録し、基準を信用しない印（`baseline_untrusted`）を立てる
+      （キャッシュは変更しない）。
+    - `fresh_invites` が一覧（空でも）のとき、基準が信用できない（取得失敗の後・OFF から ON に
+      戻した直後で、まだ一覧から作り直していない）なら、たまった使用数の増加分を誰にも帰属させず
+      `unknown`（`baseline_reset`／キャッシュが空なら `cache_miss`）として記録し、この一覧で
+      基準を作り直す。信用できる基準のときだけ `uses` の差分で使われた招待を特定する。
     """
     safe_user = _safe_id(user_id)
     if safe_user is None:
@@ -702,12 +735,35 @@ async def record_join(
         if config_row is None or not bool(config_row["enabled"]):
             # 機能が OFF（または有効化と同時に OFF に戻された）なら記録しない。
             return None
+        active_cursor = await conn.execute(
+            "SELECT id FROM invite_uses WHERE guild_id = ? AND user_id = ? AND state = 'regular' LIMIT 1",
+            (int(guild_id), safe_user),
+        )
+        active_row = await active_cursor.fetchone()
+        await active_cursor.close()
+        if active_row is not None:
+            # 在籍中のメンバーの参加イベントが重複して届いた（新しい行を作らない）。
+            return None
         cached = await _read_cache_rows(conn, guild_id)
+        untrusted = bool(config_row["baseline_untrusted"])
         if fresh_invites is None:
             detection = Detection(None, None, None, "unknown", detail or "fetch_failed")
+            await conn.execute(
+                "UPDATE invite_tracker_settings SET baseline_untrusted = 1 WHERE guild_id = ?", (int(guild_id),)
+            )
         else:
-            detection = detect_used_invite(cached, fresh_invites, vanity_code=vanity_code)
+            if untrusted:
+                # 取得できなかった間・OFF の間に増えた使用数を含む可能性があるため、推測しない。
+                reason = "baseline_reset" if cached else "cache_miss"
+                detection = Detection(None, None, None, "unknown", reason)
+            else:
+                detection = detect_used_invite(cached, fresh_invites, vanity_code=vanity_code)
             await _replace_cache(conn, guild_id, fresh_invites, stamp)
+            if untrusted:
+                await conn.execute(
+                    "UPDATE invite_tracker_settings SET baseline_untrusted = 0 WHERE guild_id = ?",
+                    (int(guild_id),),
+                )
         new_account_flag = is_new_account(
             account_created_at,
             new_account_days=int(config_row["new_account_days"]),

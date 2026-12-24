@@ -487,3 +487,38 @@ def test_invites_reset_deletes_history_and_audits(seeded, snapshot):  # noqa: F8
     assert len(_with_db(seeded, lambda db: invites_service.list_cache(db, GUILD))) == 1
     assert _with_db(seeded, lambda db: invites_service.get_config(db, GUILD)).enabled is True
     assert _audit_actions(seeded) == ["invites.reset"]
+
+
+def test_invites_enable_warns_when_cache_refresh_fails(seeded, snapshot):  # noqa: F811
+    """有効化したが招待キャッシュを用意できなかったとき、画面に警告を出す（次の参加は unknown）。"""
+
+    async def runner(name: str, _payload: dict) -> dict:
+        if name == "channel.check_private":
+            return {"checked": True, "problem": None}
+        if name == "invites.refresh_cache":
+            return {"ok": False, "reason": "Bot に「サーバー管理」権限がありません。"}
+        return {"checked": False, "problem": None}
+
+    bot_bridge.set_action_runner(runner)
+    with TestClient(_app(seeded)) as client:
+        me = login(client)
+        response = client.post(
+            f"/guilds/{GUILD}/invites",
+            data={
+                "csrf": me["csrf"],
+                "revision": "0",
+                "enabled": "1",
+                "log_channel_id": str(LOG_CHANNEL),
+                "fake_days": "1",
+                "new_account_days": "7",
+            },
+            follow_redirects=False,
+        )
+        assert response.status_code == 302
+        assert "saved=1" in response.headers["location"]
+        assert "cache_warning=1" in response.headers["location"]
+        page = client.get(f"/guilds/{GUILD}/invites?{response.headers['location'].split('?', 1)[1]}")
+        assert page.status_code == 200
+        assert "招待キャッシュを用意できませんでした" in page.text
+        assert "unknown として記録されます" in page.text
+    assert _with_db(seeded, lambda db: invites_service.get_config(db, GUILD)).enabled is True

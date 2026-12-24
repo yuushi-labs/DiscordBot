@@ -18,7 +18,9 @@ Embed の組み立て・コマンドだけを持つ。
 
 from __future__ import annotations
 
+import asyncio
 import logging
+import time
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 
@@ -29,6 +31,7 @@ from discord.ext import commands
 from cogs.ui import (
     ensure_action,
     error_embed,
+    fetch_private_log_channel,
     field,
     group_command,
     hybrid_group,
@@ -52,6 +55,8 @@ logger = logging.getLogger(__name__)
 RESET_KIND = "invites_reset"
 # `/invites leaderboard` に並べる上限。
 LEADERBOARD_LIMIT = 10
+# 参加の記録より先に退出イベントを受け取ったとき、参加側で退出を反映するまで覚えておく時間（秒）。
+PENDING_LEAVE_TTL_SECONDS = 120
 
 REASON_MESSAGES: dict[str, str] = {
     "no_manage_guild": "Bot に「サーバー管理」権限がないため、招待一覧を取得できませんでした。",
@@ -231,9 +236,38 @@ class Invites(commands.Cog):
 
     def __init__(self, bot: DiscordBot) -> None:
         self.bot = bot
+        # 招待一覧の取得〜キャッシュ更新〜記録をギルド単位で直列化する（同時参加・キャッシュ更新の競合防止）。
+        self._locks: dict[int, asyncio.Lock] = {}
+        # 参加の記録ができる前に退出イベントが届いたメンバー（(guild_id, user_id) → 単調時計の時刻）。
+        self._pending_leaves: dict[tuple[int, int], float] = {}
 
     async def cog_load(self) -> None:
         self.bot.add_view(InvitesResetView(self))
+
+    async def cog_unload(self) -> None:
+        self._locks.clear()
+        self._pending_leaves.clear()
+
+    def _lock(self, guild_id: int) -> asyncio.Lock:
+        lock = self._locks.get(int(guild_id))
+        if lock is None:
+            lock = asyncio.Lock()
+            self._locks[int(guild_id)] = lock
+        return lock
+
+    def _remember_pending_leave(self, guild_id: int, user_id: int) -> None:
+        """参加の記録より先に届いた退出を覚えておく（古い分は掃除する）。"""
+        now = time.monotonic()
+        for key in [key for key, stamp in self._pending_leaves.items() if now - stamp > PENDING_LEAVE_TTL_SECONDS]:
+            self._pending_leaves.pop(key, None)
+        self._pending_leaves[(int(guild_id), int(user_id))] = now
+
+    def _take_pending_leave(self, guild_id: int, user_id: int) -> bool:
+        """覚えている退出があれば取り出して `True`（時間切れなら捨てて `False`）。"""
+        stamp = self._pending_leaves.pop((int(guild_id), int(user_id)), None)
+        if stamp is None:
+            return False
+        return (time.monotonic() - stamp) <= PENDING_LEAVE_TTL_SECONDS
 
     # -- イベント -------------------------------------------------------------
     @commands.Cog.listener()
@@ -278,7 +312,8 @@ class Invites(commands.Cog):
         if not await self._enabled(int(guild_id)):
             return
         try:
-            await invites_service.upsert_cached_invite(self.bot.db, int(guild_id), _invite_payload(invite))
+            async with self._lock(int(guild_id)):
+                await invites_service.upsert_cached_invite(self.bot.db, int(guild_id), _invite_payload(invite))
         except Exception:
             logger.exception("招待キャッシュの更新に失敗しました guild=%s", guild_id)
 
@@ -291,9 +326,10 @@ class Invites(commands.Cog):
         if not await self._enabled(int(guild_id)):
             return
         try:
-            await invites_service.delete_cached_invite(
-                self.bot.db, int(guild_id), str(getattr(invite, "code", "") or "")
-            )
+            async with self._lock(int(guild_id)):
+                await invites_service.delete_cached_invite(
+                    self.bot.db, int(guild_id), str(getattr(invite, "code", "") or "")
+                )
         except Exception:
             logger.exception("招待キャッシュの削除に失敗しました guild=%s", guild_id)
 
@@ -321,15 +357,34 @@ class Invites(commands.Cog):
         except Exception:
             logger.exception("招待一覧の取得で想定外の失敗 guild=%s", getattr(guild, "id", None))
             return None, "fetch_failed"
-        return [_invite_payload(invite) for invite in invites], ""
+        payloads = [_invite_payload(invite) for invite in invites]
+        # バニティ URL の使用数は通常の招待一覧に含まれないため、別の API で取り直して加える
+        # （取れなければ従来どおり unknown として扱う。推測しない）。
+        vanity_code = getattr(guild, "vanity_url_code", None)
+        fetch_vanity = getattr(guild, "vanity_invite", None)
+        if vanity_code and callable(fetch_vanity):
+            try:
+                vanity = await fetch_vanity()
+            except (discord.Forbidden, discord.HTTPException):
+                vanity = None
+            except Exception:
+                logger.warning("バニティ招待の取得で想定外の失敗 guild=%s", getattr(guild, "id", None))
+                vanity = None
+            if vanity is not None:
+                vanity_payload = _invite_payload(vanity)
+                codes = {str(item.get("code") or "") for item in payloads}
+                if vanity_payload.get("code") and str(vanity_payload["code"]) not in codes:
+                    payloads.append(vanity_payload)
+        return payloads, ""
 
     async def refresh_cache(self, guild: Any) -> tuple[bool, str | None]:
         """招待キャッシュを最新の一覧で置き換える（有効化時・起動時・Web から呼ぶ）。"""
-        fresh, detail = await self._fetch_fresh(guild)
-        if fresh is None:
-            return False, REASON_MESSAGES.get(detail, REASON_MESSAGES["fetch_failed"])
-        await invites_service.replace_cache(self.bot.db, int(guild.id), fresh)
-        return True, None
+        async with self._lock(int(guild.id)):
+            fresh, detail = await self._fetch_fresh(guild)
+            if fresh is None:
+                return False, REASON_MESSAGES.get(detail, REASON_MESSAGES["fetch_failed"])
+            await invites_service.replace_cache(self.bot.db, int(guild.id), fresh)
+            return True, None
 
     # -- 参加・退出 -----------------------------------------------------------
     @commands.Cog.listener()
@@ -344,21 +399,28 @@ class Invites(commands.Cog):
             return
         if not config.enabled:
             return
-        fresh, detail = await self._fetch_fresh(guild)
         created_at = getattr(member, "created_at", None)
         try:
-            use = await invites_service.record_join(
-                self.bot.db,
-                guild.id,
-                user_id=member.id,
-                user_name=getattr(member, "display_name", None) or str(member),
-                account_created_at=(
-                    created_at.isoformat() if created_at is not None and hasattr(created_at, "isoformat") else None
-                ),
-                fresh_invites=fresh,
-                vanity_code=getattr(guild, "vanity_url_code", None),
-                fetch_detail=detail,
-            )
+            async with self._lock(guild.id):
+                fresh, detail = await self._fetch_fresh(guild)
+                use = await invites_service.record_join(
+                    self.bot.db,
+                    guild.id,
+                    user_id=member.id,
+                    user_name=getattr(member, "display_name", None) or str(member),
+                    account_created_at=(
+                        created_at.isoformat() if created_at is not None and hasattr(created_at, "isoformat") else None
+                    ),
+                    fresh_invites=fresh,
+                    vanity_code=getattr(guild, "vanity_url_code", None),
+                    fetch_detail=detail,
+                )
+                if use is not None and self._take_pending_leave(guild.id, member.id):
+                    # 招待一覧の取得を待っている間に退出した（先に退出イベントが届いた）ため、
+                    # 直前の退出として反映する（在籍のまま残さない）。
+                    left_use = await invites_service.record_leave(self.bot.db, guild.id, member.id)
+                    if left_use is not None:
+                        use = left_use
         except Exception:
             logger.exception("招待トラッカーの参加記録に失敗しました guild=%s user=%s", guild.id, member.id)
             return
@@ -379,7 +441,11 @@ class Invites(commands.Cog):
         if not config.enabled:
             return
         try:
-            use = await invites_service.record_leave(self.bot.db, guild.id, member.id)
+            async with self._lock(guild.id):
+                use = await invites_service.record_leave(self.bot.db, guild.id, member.id)
+                if use is None:
+                    # 参加の記録がまだ無い（参加イベントの処理中）。参加側で退出を反映できるよう覚えておく。
+                    self._remember_pending_leave(guild.id, member.id)
         except Exception:
             logger.exception("招待トラッカーの退出記録に失敗しました guild=%s user=%s", guild.id, member.id)
             return
@@ -391,22 +457,14 @@ class Invites(commands.Cog):
     async def _log_channel(self, guild: Any, config: invites_service.InviteTrackerConfig) -> discord.TextChannel | None:
         if config.log_channel_id is None:
             return None
-        channel = guild.get_channel(config.log_channel_id)
-        if not isinstance(channel, discord.TextChannel):
-            logger.warning(
-                "招待トラッカーのログチャンネルが見つかりません guild=%s channel=%s",
-                getattr(guild, "id", None),
-                config.log_channel_id,
-            )
-            return None
-        problem = private_log_channel_problem(
-            channel,
+        # キャッシュの権限は公開に変わった直後は古いことがあるため、送信の直前に Discord から
+        # 取り直して非公開・権限を確認する（取得できない・確認できないときは送らない = fail-closed）。
+        channel, problem = await fetch_private_log_channel(
             guild,
-            getattr(guild, "me", None),
-            label="ログチャンネル",
+            config.log_channel_id,
             leak_note="招待の記録には参加者の情報が含まれるため、",
         )
-        if problem is not None:
+        if channel is None:
             logger.warning("招待トラッカーのログ通知を中止しました guild=%s: %s", getattr(guild, "id", None), problem)
             return None
         return channel

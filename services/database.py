@@ -1392,6 +1392,7 @@ ALTER TABLE guild_settings ADD COLUMN antinuke_extra_punish_enabled INTEGER NOT 
 # - `invite_tracker_settings`: ON/OFF（既定 0）・通知先の非公開ログチャンネル（任意）・
 #   `fake_days`（この日数以内に退出したら Fake として数える・既定 1・1〜30）・
 #   `new_account_days`（この日数未満で作られたアカウントを新規アカウントの参考指標にする・既定 7・0 で無効・0〜90）・
+#   `baseline_untrusted`（取得失敗や OFF の間に増えた使用数を帰属に使わないための印。次の成功時に基準を作り直す）・
 #   Web とコマンドの同時編集を検出する `revision`・最終変更者。
 # - `invite_cache`: ギルドの招待コードごとの最後の `uses`（差分で使用された招待を特定する）。
 #   キャッシュに無い招待・キャッシュが空のときは推測で帰属しない（unknown）。
@@ -1403,11 +1404,12 @@ CREATE TABLE IF NOT EXISTS invite_tracker_settings (
     guild_id          INTEGER PRIMARY KEY,
     enabled           INTEGER NOT NULL DEFAULT 0,
     log_channel_id    INTEGER,
-    fake_days         INTEGER NOT NULL DEFAULT 1,
-    new_account_days  INTEGER NOT NULL DEFAULT 7,
-    revision          INTEGER NOT NULL DEFAULT 0,
-    updated_at        TEXT    NOT NULL,
-    updated_by        INTEGER
+    fake_days          INTEGER NOT NULL DEFAULT 1,
+    new_account_days   INTEGER NOT NULL DEFAULT 7,
+    baseline_untrusted INTEGER NOT NULL DEFAULT 0,
+    revision           INTEGER NOT NULL DEFAULT 0,
+    updated_at         TEXT    NOT NULL,
+    updated_by         INTEGER
 );
 
 CREATE TABLE IF NOT EXISTS invite_cache (
@@ -1449,6 +1451,9 @@ CREATE INDEX IF NOT EXISTS idx_invite_uses_guild_user
     ON invite_uses (guild_id, user_id, state);
 CREATE INDEX IF NOT EXISTS idx_invite_uses_guild_inviter
     ON invite_uses (guild_id, inviter_id, state);
+-- 1 人が在籍中（regular）に持てる記録は 1 件だけ（重複した参加イベントでランキングが膨らまないようにする）。
+CREATE UNIQUE INDEX IF NOT EXISTS idx_invite_uses_active
+    ON invite_uses (guild_id, user_id) WHERE state = 'regular';
 """
 
 

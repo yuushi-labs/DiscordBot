@@ -170,6 +170,7 @@ async def test_invite_tracker_schema_exists(db):
         "log_channel_id",
         "fake_days",
         "new_account_days",
+        "baseline_untrusted",
         "revision",
         "updated_at",
         "updated_by",

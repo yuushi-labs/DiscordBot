@@ -131,9 +131,9 @@
 | `starboard_entries` | `services/starboard.py` | 1 メッセージの転載記録（ギルド＋メッセージが主キー。転載先と転載メッセージ ID・スター数・所有トークン `claim_token`・試行時刻 `attempt_at` と試行時の転載先 `pending_channel_id`。`board_message_id` が NULL の間は送信中） |
 | `counter_config` | `services/counters.py` | ギルドごとの統計カウンター設定（ON/OFF・更新間隔（秒・既定 900・最短 600）・同時編集の世代 `revision`・最終変更者） |
 | `stat_counters` | `services/counters.py` | 登録済みのカウンター（ギルド＋チャンネルが一意。種類・テンプレート・有効/自動停止・直近の値/名前/確認時刻/編集時刻・エラー・連続失敗回数・作成者） |
-| `invite_tracker_settings` | `services/invites.py` | ギルドごとの招待トラッカー設定（ON/OFF（既定 0）・ログ通知チャンネル（任意）・`fake_days`（既定 1・1〜30）・`new_account_days`（既定 7・0〜90、0 で無効）・同時編集の世代 `revision`・最終変更者） |
+| `invite_tracker_settings` | `services/invites.py` | ギルドごとの招待トラッカー設定（ON/OFF（既定 0）・ログ通知チャンネル（任意）・`fake_days`（既定 1・1〜30）・`new_account_days`（既定 7・0〜90、0 で無効）・`baseline_untrusted`（取得失敗や OFF の間の使用数を帰属に使わないための印）・同時編集の世代 `revision`・最終変更者） |
 | `invite_cache` | `services/invites.py` | ギルドの招待コードごとの最後の `uses` と招待者・種類（一時招待か・最大使用数・有効期間・チャンネル）。キャッシュとの差分で使われた招待を特定する |
-| `invite_uses` | `services/invites.py` | 参加 1 件ごとの記録（参加者・招待コード・招待者・`resolution`（`invite` / `vanity` / `unknown`）と理由 `resolution_detail`・新規アカウントの参考フラグ・状態（`regular` / `left` / `fake`）・参加/退出時刻） |
+| `invite_uses` | `services/invites.py` | 参加 1 件ごとの記録（参加者・招待コード・招待者・`resolution`（`invite` / `vanity` / `unknown`）と理由 `resolution_detail`・新規アカウントの参考フラグ・状態（`regular` / `left` / `fake`）・参加/退出時刻）。部分索引 `idx_invite_uses_active (guild_id, user_id) WHERE state = 'regular'` で在籍中の記録を 1 人 1 件に保つ |
 | `punishments` | `services/moderation.py` | 警告・処罰履歴（`message_id` で確認メッセージと紐づけ） |
 | `warn_rules` | `services/warn_escalation.py` | 警告の累積ルール（ギルド＋しきい値が一意。対象期間 `window_days`（0 は全期間）・処置 `action`・タイムアウトの長さ・理由・ON/OFF・発動回数・最終発動・設定の世代 `revision`・作成/更新者） |
 | `warn_rule_firings` | `services/warn_escalation.py` | 発動の記録（ギルド＋ルール＋ユーザーが一意＝同じ段階を二度発動しない。`claimed` → `applied`（実行済み）/ `skipped`（見送り・恒久）/ `failed`（処置が飛んでいないことが確実な失敗）/ `uncertain`（結果不明・自動再試行禁止・手動確認）と理由。`failed` は部分索引の対象外で次の警告で 1 回だけやり直す。`uncertain` は同じ段階を二度確保できず、スタッフが Discord 側（タイムアウト・退出・BAN の有無）や `/history` で確認してから手で対応する） |
@@ -378,7 +378,7 @@
 - **機能概要**: ギルドごとの設定（ON/OFF（既定 OFF）・ログ通知チャンネル・Fake 判定日数・新規アカウントの参考日数）、招待コードと `uses` のキャッシュ、参加 1 件の帰属判定と記録、退出時の `left` / `fake` 更新、招待者ランキング・集計・履歴リセットを扱う。**帰属は推測しない**（キャッシュ欠落・権限不足・レート制限・複数候補・一時招待の消失・招待者不明は `unknown` として理由を保存し、バニティ URL の使用数が増えたときだけ `vanity`＝招待者なしで記録する）。
 - **利用元**: `cogs/invites.py`（`/invites` と参加/退出/招待イベント）/ Web（`web/routes/invites.py`）。
 - **扱うテーブル**: `invite_tracker_settings` / `invite_cache` / `invite_uses`。
-- **既定**: OFF・Fake 判定 1 日（1〜30 日）・新規アカウント 7 日（0〜90 日、0 で無効）。OFF のギルドでは何も取得せず・保存しない。
+- **既定**: OFF・Fake 判定 1 日（1〜30 日）・新規アカウント 7 日（0〜90 日、0 で無効）。OFF のギルドでは何も取得せず・保存しない。ON/OFF を切り替えると `baseline_untrusted=1` にし、一覧から基準を作り直す（`replace_cache` か次の成功した参加）まで使用数の差分を帰属に使わない。
 
 ### 公開関数
 
@@ -388,8 +388,8 @@
 | `normalize_invite(raw)` / `detect_used_invite(cached, fresh, *, vanity_code)` | 招待辞書の正規化 / キャッシュと最新一覧の `uses` 差分から使われた招待を判定（純粋関数。差分が 1 件だけなら `invite`、バニティなら `vanity`、それ以外は理由付きの `unknown`） | → `dict \| None` / `Detection` |
 | `is_new_account(account_created_at, *, new_account_days, now)` / `resolution_label` / `state_label` / `detail_label` | 新規アカウントの参考判定（純粋関数）と日本語ラベル | → `bool` / `str` |
 | `get_config` / `save_config` / `enabled_configs` | 設定の取得（未保存は既定値）・部分更新（`log_channel_id` は未指定なら変更せず `None` で解除。`expected_revision` で同時編集を検出）・ON のギルド一覧 | → `InviteTrackerConfig` / `tuple[InviteTrackerConfig, dict]` / `list[InviteTrackerConfig]` |
-| `list_cache` / `replace_cache` / `upsert_cached_invite` / `delete_cached_invite` | キャッシュの取得・一覧で置き換え・1 件の追加/更新（`on_invite_create`）・削除（`on_invite_delete`） | → `list[CachedInvite]` / `int` / `bool` |
-| `record_join(db, guild_id, *, user_id, ..., fresh_invites, vanity_code, fetch_detail, now)` | 参加 1 件を記録（無効なギルドは `None`）。一覧を取得できなかったときは `fresh_invites=None` で理由付き `unknown`（キャッシュは触らない）。取得できたときは差分で判定しキャッシュを置き換える | → `InviteUse \| None` |
+| `list_cache` / `replace_cache` / `upsert_cached_invite` / `delete_cached_invite` | キャッシュの取得・一覧で置き換え（残っている招待の `uses` は `max(いまの値, 新しい値)` にして古い写しで下げない・`baseline_untrusted` を外す）・1 件の追加/更新（`on_invite_create`。`uses` は下げない）・削除（`on_invite_delete`） | → `list[CachedInvite]` / `int` / `bool` |
+| `record_join(db, guild_id, *, user_id, ..., fresh_invites, vanity_code, fetch_detail, now)` | 参加 1 件を記録（無効なギルド・すでに在籍中の同じメンバーは `None`）。一覧を取得できなかったときは `fresh_invites=None` で理由付き `unknown`（キャッシュは触らず `baseline_untrusted=1`）。基準が信用できない（`baseline_untrusted`）ときは取得できた一覧で基準を作り直し `unknown`（`baseline_reset`／キャッシュが空なら `cache_miss`）にする。それ以外は差分で判定しキャッシュを置き換える | → `InviteUse \| None` |
 | `record_leave(db, guild_id, user_id, *, now)` | 直近の在籍記録を 1 件だけ更新し、参加から `fake_days` 未満なら `fake`・それ以外は `left` にする（記録が無い・無効なギルドは `None`） | → `InviteUse \| None` |
 | `find_latest_use` / `recent_uses` / `leaderboard` / `count_inviters` / `summary` | メンバーの最新記録・新しい順の記録・招待者ランキング（在籍が多い順、招待コードを特定できた分だけ）・招待者数・ギルド全体の集計 | → `InviteUse \| None` / `list` / `InviterStats` / `int` / `TrackerSummary` |
 | `reset_history(db, guild_id, *, expected_revision)` | 参加履歴（`invite_uses`）を削除（キャッシュと設定は残す）。`expected_revision` があれば設定の世代を照合 | → `int`（削除件数） |
