@@ -251,6 +251,22 @@ class AntispamMixin(AntiRaidBase):
         ゆっくりした後続処理（通知・スローモード・AI 判定）まで待たせないよう、
         個人単位の判定が終わったらすぐ解除する。
         """
+        # NGワードフィルタ: フィルタが OFF・除外対象・一致なしなら "none" で、このまま下へ進む。
+        # 一致しても、全体ドライラン中・削除のみのとき（"continue"）は投稿を履歴と時間窓に残し、
+        # スパムシグナルがあれば Heat 加算などへ続ける。Heat 加算・警告の実処置をしたとき
+        # （"stop"）だけ、同じ投稿で処置を重ねないようスパム判定を打ち切る（履歴・時間窓には残す）。
+        ngword_result = await self._ngword_review(message, settings)
+        if ngword_result == "stop":
+            assert message.guild is not None
+            channel_posts = self._channel_recent[(message.guild.id, message.channel.id)]
+            channel_posts.append(
+                antispam.ChannelPost(author_id=message.author.id, content=message.content, timestamp=now)
+            )
+            history.append((now, message.content))
+            # 「判定中」の解除（後回しにした分散スパムの加算を含む）。呼び出し側の finally でも
+            # 呼ばれるが冪等なので、ここで明示的に呼んでおく。
+            await on_local_done()
+            return
         # チャンネル履歴は待ち合わせの前に記録する（後から届いた投稿を先に処理したときに、
         # 時刻の順序と時間窓がずれないように）。自分の投稿は判定で同じ投稿者として除外される。
         assert message.guild is not None
@@ -290,7 +306,9 @@ class AntispamMixin(AntiRaidBase):
             return
 
         # ローカルでも分散スパムでも検知しなかった投稿だけを AI へ回す。
-        if not clustered:
+        # NGワードに一致した投稿（delete・ドライランで通常のスパム判定へ続けたもの）は、
+        # 削除済みの可能性があるので AI 判定へは回さない。
+        if not clustered and ngword_result == "none":
             await self._ai_review(message, settings)
 
     async def _add_cross_heat(

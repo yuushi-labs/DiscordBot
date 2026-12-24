@@ -180,7 +180,8 @@ async def test_migrate_from_v34_adds_counter_tables_and_keeps_data(tmp_path):
     database = database_module.Database(path)
     await database.connect()
     try:
-        assert await database.schema_version() == database_module.SCHEMA_VERSION == 35
+        assert await database.schema_version() == database_module.SCHEMA_VERSION
+        assert database_module.SCHEMA_VERSION >= 35
         cursor = await database.conn.execute("SELECT preset FROM guild_settings WHERE guild_id = 7")
         assert (await cursor.fetchone())["preset"] == "strict"
         await cursor.close()

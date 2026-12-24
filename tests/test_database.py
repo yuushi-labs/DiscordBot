@@ -77,6 +77,8 @@ EXPECTED_TABLES = {
     "radar_network_audit_logs",
     "counter_config",
     "stat_counters",
+    "ngword_settings",
+    "ngword_entries",
 }
 
 
@@ -94,8 +96,8 @@ async def test_foreign_keys(db):
 
 def test_schema_version_and_table_count_are_pinned():
     # ドキュメント（README / services/README / SPEC）と同時に更新する。
-    assert SCHEMA_VERSION == 35
-    assert len(EXPECTED_TABLES) == 70
+    assert SCHEMA_VERSION == 36
+    assert len(EXPECTED_TABLES) == 72
 
 
 async def test_schema_version(db):

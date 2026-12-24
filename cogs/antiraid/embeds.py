@@ -7,7 +7,7 @@ from typing import Any
 import discord
 
 from cogs.ui import field, info_embed, warning_embed
-from services import ai_moderation, antispam, timeutil
+from services import ai_moderation, antispam, ngword, timeutil
 from services.guild_settings import GuildSettings
 
 from .constants import _ANTIBOT_USAGE, _CROSS_ALERT_USER_LIMIT
@@ -127,6 +127,166 @@ def _format_detected_at(value: Any) -> str:
     if moment is None:
         return "時刻不明"
     return discord.utils.format_dt(moment, "R")
+
+
+def _ngword_pattern_text(pattern: str) -> str:
+    """登録された単語・正規表現を Embed のインラインコード内に出す形にする。
+
+    逆引用符はインラインコードを閉じてしまうので全角に置き換え、改行も空白にする。
+    インラインコード内はメンション・マークダウンが解釈されないため、正規表現の
+    バックスラッシュはそのまま残す（表示されたものをそのまま copy できる）。
+    """
+    return str(pattern).replace("`", "｀").replace("\n", " ").replace("\r", " ")[:120]
+
+
+def _ngword_alert_embed(
+    member: discord.Member,
+    *,
+    entry: ngword.NgwordEntry,
+    action_label: str,
+    action_result: str,
+    dry_run: bool,
+    total_heat: float | None = None,
+) -> discord.Embed:
+    """NGワード検知のログ Embed（本文そのものは載せず、一致した登録語と処置だけを出す）。"""
+    title = "🚫 NGワード検知（お試し監視）" if dry_run else "🚫 NGワード検知"
+    embed = warning_embed(title, f"対象: {member.mention}（{member}）")
+    kind_label = ngword.KIND_LABELS.get(entry.kind, entry.kind)
+    field(embed, "一致したワード", f"`{_ngword_pattern_text(entry.pattern)}`（{kind_label}）", inline=False)
+    if total_heat is not None:
+        field(embed, "Heat（加算後）", f"{total_heat:.1f}", inline=True)
+    if dry_run:
+        action_text = f"処罰せずログのみ（本番なら「{action_label}」を実行）"
+    elif action_result:
+        action_text = action_result
+    else:
+        action_text = f"処置: `{action_label}`"
+    field(embed, "動作", action_text, inline=False)
+    return embed
+
+
+def _ngword_status_embed(
+    settings: ngword.NgwordSettings,
+    counts: dict[str, int],
+    guild_settings: GuildSettings | None,
+) -> discord.Embed:
+    """`/filter status` の表示。"""
+    embed = info_embed(
+        "🚫 NGワードフィルタ",
+        "単語・フレーズ・正規表現に一致する投稿を検知します（日本語の崩し書きは正規化して照合します）。",
+    )
+    field(embed, "状態", "✅ 有効" if settings.enabled else "⏸️ 無効（既定）", inline=True)
+    field(embed, "処置", ngword.ACTION_LABELS.get(settings.action, settings.action), inline=True)
+    if guild_settings is None:
+        dry_text = "不明"
+    elif guild_settings.dry_run:
+        dry_text = "ON（記録のみ）"
+    else:
+        dry_text = "OFF（本番）"
+    field(embed, "ドライラン（管理設定）", dry_text, inline=True)
+    field(
+        embed,
+        "登録数",
+        f"単語・フレーズ {counts.get(ngword.KIND_WORD, 0)} / {ngword.MAX_WORDS} 語・"
+        f"正規表現 {counts.get(ngword.KIND_REGEX, 0)} / {ngword.MAX_REGEXES} 本",
+        inline=False,
+    )
+    roles = settings.excluded_role_ids
+    role_text = "、".join(f"<@&{role_id}>" for role_id in roles[:10]) + (
+        f" ほか {len(roles) - 10} 件" if len(roles) > 10 else ""
+    )
+    field(embed, "除外ロール", role_text or "なし", inline=False)
+    channels = settings.excluded_channel_ids
+    channel_text = "、".join(f"<#{channel_id}>" for channel_id in channels[:10]) + (
+        f" ほか {len(channels) - 10} 件" if len(channels) > 10 else ""
+    )
+    field(embed, "除外チャンネル", channel_text or "なし", inline=False)
+    field(
+        embed,
+        "使い方",
+        "`.!filter status` / `toggle` / `action <delete|heat|warn>` / `add <単語>` / `remove <単語>` / `list` / "
+        "`test <文章>` / `exclude [role] [channel] [state]`",
+        inline=False,
+    )
+    return embed
+
+
+_NGWORD_LIST_LIMIT = 20
+
+
+def _ngword_list_embed(entries: list[ngword.NgwordEntry]) -> discord.Embed:
+    """`/filter list` の表示（登録順・上限まで。残りは Web 画面への案内）。"""
+    words = [entry for entry in entries if entry.kind == ngword.KIND_WORD]
+    regexes = [entry for entry in entries if entry.kind == ngword.KIND_REGEX]
+    embed = info_embed("🚫 NGワード一覧")
+    if not entries:
+        embed.description = "登録はありません。`/filter add word:<単語>` で追加できます。"
+        return embed
+    word_lines = [f"• `#{entry.id}` `{_ngword_pattern_text(entry.pattern)}`" for entry in words[:_NGWORD_LIST_LIMIT]]
+    if len(words) > _NGWORD_LIST_LIMIT:
+        word_lines.append(f"ほか {len(words) - _NGWORD_LIST_LIMIT} 語")
+    field(
+        embed,
+        f"単語・フレーズ（{len(words)} / {ngword.MAX_WORDS}）",
+        "\n".join(word_lines) or "なし",
+        inline=False,
+    )
+    regex_lines = [f"• `#{entry.id}` `{_ngword_pattern_text(entry.pattern)}`" for entry in regexes[:_NGWORD_LIST_LIMIT]]
+    if len(regexes) > _NGWORD_LIST_LIMIT:
+        regex_lines.append(f"ほか {len(regexes) - _NGWORD_LIST_LIMIT} 本")
+    field(
+        embed,
+        f"正規表現（{len(regexes)} / {ngword.MAX_REGEXES}）",
+        "\n".join(regex_lines) or "なし",
+        inline=False,
+    )
+    return embed
+
+
+def _ngword_test_embed(
+    entry: ngword.NgwordEntry | None,
+    *,
+    normalized: tuple[str, str],
+    settings: ngword.NgwordSettings,
+    dry_run: bool,
+    actionable: bool,
+) -> discord.Embed:
+    """`/filter test` の判定プレビュー（実行した人だけに見える ephemeral 応答向け）。"""
+    embed = info_embed("🚫 NGワード判定テスト")
+    if entry is None:
+        field(embed, "判定", "❌ 一致しませんでした", inline=False)
+    else:
+        kind_label = ngword.KIND_LABELS.get(entry.kind, entry.kind)
+        field(
+            embed,
+            "判定",
+            f"✅ 一致: `#{entry.id}` `{_ngword_pattern_text(entry.pattern)}`（{kind_label}）",
+            inline=False,
+        )
+        action_label = ngword.ACTION_LABELS.get(settings.action, settings.action)
+        if not settings.enabled:
+            action_text = "現在は無効（OFF）のため、実際には処置されません。"
+        elif not actionable:
+            action_text = "この投稿は除外ロール・除外チャンネル等で対象外になります。"
+        elif dry_run:
+            action_text = f"ドライラン ON のため記録のみです（本番なら「{action_label}」）。"
+        else:
+            action_text = (
+                f"本番なら「{action_label}」を実行します。{ngword.ACTION_DESCRIPTIONS.get(settings.action, '')}"
+            )
+        field(embed, "この設定での動作", action_text, inline=False)
+    word_text, regex_text = normalized
+    field(embed, "正規化した本文（単語の照合）", f"`{word_text or '（空）'}`", inline=False)
+    if regex_text != word_text:
+        field(embed, "正規化した本文（正規表現の照合）", f"`{regex_text or '（空）'}`", inline=False)
+    field(
+        embed,
+        "補足",
+        "コードブロック（閉じられていないものは末尾まで）・カスタム絵文字・メンションは判定の対象外です。インラインコードは逆引用符でのすり抜けを防ぐため判定します。"
+        "正規表現は正規化した本文（全角→半角・不可視文字除去・小文字化）に照合します。",
+        inline=False,
+    )
+    return embed
 
 
 def _antibot_status_embed(settings: GuildSettings) -> discord.Embed:

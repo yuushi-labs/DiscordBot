@@ -17,7 +17,7 @@ from typing import Any
 
 import aiosqlite
 
-SCHEMA_VERSION = 35
+SCHEMA_VERSION = 36
 
 SCHEMA_V1 = """
 CREATE TABLE IF NOT EXISTS schema_version (
@@ -1313,6 +1313,36 @@ CREATE INDEX IF NOT EXISTS idx_stat_counters_guild
     ON stat_counters (guild_id, id);
 """
 
+# v36: NGワードフィルタ（Step 1-⑤）。ギルド単位の設定（既定 OFF・処置の種類・除外ロール/CH）と、
+# 登録した単語・フレーズ・正規表現（照合キーつき）を保存する。
+SCHEMA_V36 = """
+CREATE TABLE IF NOT EXISTS ngword_settings (
+    guild_id INTEGER PRIMARY KEY,
+    enabled INTEGER NOT NULL DEFAULT 0,
+    action TEXT NOT NULL DEFAULT 'delete',
+    excluded_role_ids TEXT NOT NULL DEFAULT '[]',
+    excluded_channel_ids TEXT NOT NULL DEFAULT '[]',
+    updated_at TEXT,
+    updated_by INTEGER
+);
+
+CREATE TABLE IF NOT EXISTS ngword_entries (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    guild_id INTEGER NOT NULL,
+    kind TEXT NOT NULL DEFAULT 'word',
+    pattern TEXT NOT NULL,
+    match_key TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    created_by INTEGER
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS idx_ngword_entries_key
+    ON ngword_entries (guild_id, kind, match_key);
+
+CREATE INDEX IF NOT EXISTS idx_ngword_entries_guild
+    ON ngword_entries (guild_id, id);
+"""
+
 
 MIGRATIONS: tuple[tuple[int, str], ...] = (
     (1, SCHEMA_V1),
@@ -1350,6 +1380,7 @@ MIGRATIONS: tuple[tuple[int, str], ...] = (
     (33, SCHEMA_V33),
     (34, SCHEMA_V34),
     (35, SCHEMA_V35),
+    (36, SCHEMA_V36),
 )
 
 

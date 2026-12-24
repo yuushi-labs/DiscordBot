@@ -100,6 +100,8 @@ EVENT_TITLES: dict[str, str] = {
     "counter_error": "📊 統計カウンターの失敗・自動停止",
     "antiraid_panic": "🚨 緊急ロックダウン",
     "antiraid_incident_settings": "🚨 パニック時の追加アクション設定",
+    "ngword_admin_action": "🚫 NGワード管理操作",
+    "ngword_detection": "🚫 NGワード検知",
 }
 
 EVENT_COLORS: dict[str, discord.Color] = {
@@ -135,6 +137,8 @@ EVENT_COLORS: dict[str, discord.Color] = {
     "counter_error": discord.Color.orange(),
     "antiraid_panic": discord.Color.red(),
     "antiraid_incident_settings": discord.Color.blurple(),
+    "ngword_admin_action": discord.Color.blurple(),
+    "ngword_detection": discord.Color.orange(),
 }
 
 DETAIL_LABELS: dict[str, str] = {
@@ -163,6 +167,11 @@ DETAIL_LABELS: dict[str, str] = {
     "channels": "対象チャンネル",
     "result": "結果",
     "error": "失敗理由",
+    "matched": "一致したワード",
+    "kind": "種類",
+    "action": "処置",
+    "dry_run": "お試し監視",
+    "heat": "Heat",
 }
 
 CONFIG_LABELS: dict[str, str] = {

@@ -3,7 +3,7 @@
 **Discord 側の Cog と、将来の Web ダッシュボード（`web/`）の両方から使う共通ロジックを置く場所です。**
 
 
-> 第 1 弾・第 2 弾・第 3 弾（UX 改良と Web ダッシュボード）・第 4 弾（口コミ改善の追加対応）・第 5 弾（自己再起動 / 一般コマンドの ephemeral 設定）・第 6 弾（サーバーサイドセッション / ダッシュボード改善）・第 7 弾（Jev AI モデレーション）・第 8 弾（詳細監査ログ）・第 9 弾（レベル・XP）・第 10 弾（スティッキーメッセージ `sticky`）・第 11 弾の第 1 段階（サーバー構成バックアップ `backup`）・バックアップ第 2 段階（ドライラン差分表示）・バックアップ第 3 段階（安全モード復元）・第 11 弾の第 2 段階（不正 Bot 追加・外部 Bot/Webhook 監視 `bot_guard`）・第 13 弾（スターボード `starboard`）・分散スパム（クロスユーザー連投）とソルト対策・UX 第 4 弾（スティッキーの Embed 化・チケットパネルの本文編集）・第 15 弾（認証パネル `verify`）・第 16 弾（自動ボイスチャンネル `tempvoice`）・第 17 弾（タグ・抽選の Web 化と定期アナウンス `announce`）・第 18 弾（警告の累積オート処置 `warn_escalation`）・第 19 弾（`/setup` 司令塔 第 1 弾＝機能カタログ `setup_catalog`・一括プリフライト `setup_preflight`・ID 記録と理由残留 `setup_state`）・第 20 弾（サーバー防衛レーダー `defense_radar` 第 1 弾）・第 22 弾（スティッキーロール `sticky_roles`）・第 23 弾（サーバー統計カウンター `counters`）に合わせて更新済み（**スキーマ v35**・70 テーブル。v20 は `rolepanel_panels.short_id`、v21 は `backup_restore_links`、v22 は `ticket_panels.title` / `description` の追加、v23 は `verify_settings` / `verify_challenges`、v24 は `tempvoice_settings` / `temp_voice_channels`、v25 は `announcements` の追加、v26 は `announcements.revision` / `last_sent_slot` の追加、v27 は `warn_rules` / `warn_rule_firings` の追加、v28 は `setup_assets` / `setup_blocked` の追加、v29 は `radar_settings` / `radar_bands` / `radar_incidents` / `radar_evidence` / `radar_join_events` / `radar_releases` / `radar_audit_logs` の追加、v30 は `suggestion_settings` / `suggestions` / `suggestion_votes` の追加、v31 は `rolepanel_panels.updated_at` の追加、v32 は `radar_network_settings` / `radar_network_signals` / `radar_network_appeals` / `radar_network_audit_logs` の追加、v33 は `guild_settings.panic_incident_actions_enabled` / `panic_incident_actions_hours` と `lockdowns.incident_actions` の追加、v34 は `sticky_role_settings` / `sticky_role_snapshots` の追加、v35 は `counter_config` / `stat_counters` の追加）。サービスを追加・変更・削除したら、**同一コミット / PR 内で**このファイルを更新してください（[`../AGENTS.md`](../AGENTS.md) 第 1 章・第 2 章）。
+> 第 1 弾・第 2 弾・第 3 弾（UX 改良と Web ダッシュボード）・第 4 弾（口コミ改善の追加対応）・第 5 弾（自己再起動 / 一般コマンドの ephemeral 設定）・第 6 弾（サーバーサイドセッション / ダッシュボード改善）・第 7 弾（Jev AI モデレーション）・第 8 弾（詳細監査ログ）・第 9 弾（レベル・XP）・第 10 弾（スティッキーメッセージ `sticky`）・第 11 弾の第 1 段階（サーバー構成バックアップ `backup`）・バックアップ第 2 段階（ドライラン差分表示）・バックアップ第 3 段階（安全モード復元）・第 11 弾の第 2 段階（不正 Bot 追加・外部 Bot/Webhook 監視 `bot_guard`）・第 13 弾（スターボード `starboard`）・分散スパム（クロスユーザー連投）とソルト対策・UX 第 4 弾（スティッキーの Embed 化・チケットパネルの本文編集）・第 15 弾（認証パネル `verify`）・第 16 弾（自動ボイスチャンネル `tempvoice`）・第 17 弾（タグ・抽選の Web 化と定期アナウンス `announce`）・第 18 弾（警告の累積オート処置 `warn_escalation`）・第 19 弾（`/setup` 司令塔 第 1 弾＝機能カタログ `setup_catalog`・一括プリフライト `setup_preflight`・ID 記録と理由残留 `setup_state`）・第 20 弾（サーバー防衛レーダー `defense_radar` 第 1 弾）・第 22 弾（スティッキーロール `sticky_roles`）・第 23 弾（サーバー統計カウンター `counters`）・第 24 弾（NGワードフィルタ `ngword`）に合わせて更新済み（**スキーマ v36**・72 テーブル。v20 は `rolepanel_panels.short_id`、v21 は `backup_restore_links`、v22 は `ticket_panels.title` / `description` の追加、v23 は `verify_settings` / `verify_challenges`、v24 は `tempvoice_settings` / `temp_voice_channels`、v25 は `announcements` の追加、v26 は `announcements.revision` / `last_sent_slot` の追加、v27 は `warn_rules` / `warn_rule_firings` の追加、v28 は `setup_assets` / `setup_blocked` の追加、v29 は `radar_settings` / `radar_bands` / `radar_incidents` / `radar_evidence` / `radar_join_events` / `radar_releases` / `radar_audit_logs` の追加、v30 は `suggestion_settings` / `suggestions` / `suggestion_votes` の追加、v31 は `rolepanel_panels.updated_at` の追加、v32 は `radar_network_settings` / `radar_network_signals` / `radar_network_appeals` / `radar_network_audit_logs` の追加、v33 は `guild_settings.panic_incident_actions_enabled` / `panic_incident_actions_hours` と `lockdowns.incident_actions` の追加、v34 は `sticky_role_settings` / `sticky_role_snapshots` の追加、v35 は `counter_config` / `stat_counters` の追加、v36 は `ngword_settings` / `ngword_entries` の追加）。サービスを追加・変更・削除したら、**同一コミット / PR 内で**このファイルを更新してください（[`../AGENTS.md`](../AGENTS.md) 第 1 章・第 2 章）。
 
 
 ## この層に置くもの
@@ -40,7 +40,7 @@
 
 | ファイルパス | 機能概要 | 主に扱うテーブル | 利用元（Cog / Web） | 備考 |
 | --- | --- | --- | --- | --- |
-| `services/database.py` | SQLite 接続・PRAGMA・マイグレーション・トランザクション・`VACUUM INTO` バックアップ | 全テーブル / `schema_version` | 全 Cog / Web | 接続の唯一の入口（スキーマ v35）。`backup_to()` は独立した接続で実行し、共有の書き込みロックを長時間占有しない |
+| `services/database.py` | SQLite 接続・PRAGMA・マイグレーション・トランザクション・`VACUUM INTO` バックアップ | 全テーブル / `schema_version` | 全 Cog / Web | 接続の唯一の入口（スキーマ v36）。`backup_to()` は独立した接続で実行し、共有の書き込みロックを長時間占有しない |
 | `services/revision.py` | 同時編集の世代（`revision`）の正規化・欠落（`absent`）の表現・競合例外 `RevisionConflict` | なし | `services/guild_settings.py` / `services/welcome.py` / `services/rolepanel.py` / Web | Discord 非依存。revision の比較は各サービスの書き込みトランザクション内で行う |
 | `services/update.py` | 自己更新（`git pull --ff-only` の実行と結果分類、`requirements*.txt` / `constraints.txt` 変更時の `pip install`、`.env.example` に増えた項目の `.env` への自動追記） | なし | `cogs/owner.py`（`/update`）・`main.py`（起動時の `sync_env_at_startup()`） | Discord 非依存。失敗理由を日本語に分類し、成功時だけ再起動する。`.env` は既存の値を変えず、差分が無ければ書き換えない |
 | `services/bot_bridge.py` | Bot → Web のスナップショット（ギルド名・チャンネル（`type` / `private` / `nsfw` / `restricted`）・ロール・レイテンシ・稼働時間・ゲートウェイ接続）と、Web → Bot の**操作ランナー**（`backup.create`・`config.changed`）。**鮮度付きの稼働状態 `snapshot_status()`**（更新が 90 秒超で `stale: True`・実効 `ready: False`、ゲートウェイ切断も `ready: False`）。`discord` 非依存 | なし（メモリ） | `main.py` / `web/` | 同一プロセスで動く Web が Bot のライブ状態を参照し、ライブ状態が要る操作（手動バックアップの作成）と設定キャッシュの破棄を Bot 側で実行するためのブリッジ。Bot 未起動のときは `BotUnavailable` |
@@ -61,6 +61,7 @@
 | `services/bot_guard.py` | 不正な Bot 追加の許可判定（オーナー・管理者・管理者/Mod ロール・除外ロール）と、外部 Bot・Webhook 投稿の強いシグナル（招待・`@everyone`・大量メンション）抽出、Webhook 自動削除の条件、剥離してよい危険権限ロールの判定（純粋関数）、Bot 追加・Webhook 違反の履歴 | `bot_guard_events` | `cogs/antiraid/` / Web（予定） | Discord 非依存。実行者が特定できない場合は許可しない（fail-closed）。**Bot 本体は実行者を特定できなくても止め、実行者への処罰だけを特定できたときに限定する**。履歴で再追加・繰り返し違反を数える |
 | `services/sticky.py` | スティッキーメッセージ（チャンネル下部に残る固定メッセージ）の設定（opt-in 既定 OFF・デバウンス・再投稿間隔の下限）、チャンネルごとの登録・削除・一時停止、再投稿の判定（最新メッセージが自分か・間隔の残り）、投稿 ID の compare-and-set | `sticky_config` / `sticky_messages` | `cogs/sticky/` / `web/`（機能設定の固定メッセージ画面） | Discord 非依存。送信・削除は Cog 側。`record_post()` は読んだ時点の `last_message_id` が一致したときだけ記録する（`expected_created_at` を渡したときは登録の世代 `created_at` も照合。Cog は毎回渡す）。世代が違う場合は作り直された登録なので記録せず、呼び出し側が自分が貼った 1 件を取り消す。`remove_sticky()` も `expected_created_at` を渡したときだけ世代を照合する（Cog は確認画面の世代を渡す）。`set_paused()` は自動停止の理由（`paused_reason`）を残し、再開で消す |
 | `services/sticky_roles.py` | スティッキーロール（退出→再参加時のロール自動復元）の設定（opt-in 既定 OFF・対象モード `selected` / `all_safe`・対象/除外ロール・保持日数 1〜90 日）と、退出時のスナップショットの保存・取得・消費（`take_snapshot`）・期限切れ掃除・件数上限、復元してよいロールを選ぶ純粋関数 `select_role_ids` | `sticky_role_settings` / `sticky_role_snapshots` | `cogs/sticky_roles.py` / `web/`（機能設定のスティッキーロール画面） | Discord 非依存。ロールの安全性（危険権限・チャンネル上書き・Bot 階層・予約ロール）の判定は Cog と `role_validation` が行う。`update_settings` は `revision`・`expect_role_ids`・`expect_enabled` をトランザクション内で照合する |
+| `services/ngword.py` | NGワードフィルタ（Step 1-⑤）の設定（opt-in 既定 OFF・処置 `delete`/`heat`/`warn`・除外ロール/チャンネル）と、単語・フレーズ（最大 200 語）・正規表現（最大 20 本）の検証・登録・削除、日本語の崩し書き正規化（NFKC・不可視文字除去・カナ統一・長音除去・記号/空白挟みの連結）と英単語の境界判定、ReDoS を防ぐ正規表現チェック、本文からの一致判定 — 純粋関数と DB 操作 | `ngword_settings` / `ngword_entries` | `cogs/antiraid/`（`/filter` とメッセージ受信時の判定） / `web/`（機能設定の NGワード画面） | Discord 非依存。生メッセージ本文は保存しない（検知は既存の `detections` のルール `ngword` と詳細監査ログのメタ情報のみ）。コードブロック（閉じられていないものは末尾まで）・カスタム絵文字・メンションは判定の対象外（インラインコードは逆引用符でのすり抜けを防ぐため判定）。ASCII 英数字の語は長い英単語の一部に一致させない（`ass` が `class` に一致しない）。Heat 加算時は `tuning.HEAT_WEIGHTS` の `ngword`（既定 3.0）を使う |
 | `services/starboard.py` | スターボード（リアクションを集めたメッセージの転載）の設定（opt-in 既定 OFF・転載先・絵文字・しきい値）、転載対象の明示許可、スターの記録（1 人 1 票・自己スターと Bot の除外）、転載の確保 → 記録（二重投稿の防止） | `starboard_config` / `starboard_channels` / `starboard_stars` / `starboard_entries` | `cogs/starboard.py` / `web/`（機能設定のスターボード画面） | Discord 非依存。公開・非 NSFW の判定は Cog が `channel_problem()` に真偽値を渡して行う。`claim_post()` は未登録なら「送信中」の行を作り、`CLAIM_STALE_SECONDS` を過ぎた送信中は取り直す。`complete_post()` は `board_message_id IS NULL` のときだけ記録する（二重転載を防ぐ） |
 | `services/counters.py` | サーバー統計カウンター（チャンネル名にメンバー数・オンライン数・Bot 数などを自動表示）の設定（opt-in 既定 OFF・更新間隔 10〜1440 分・`revision`）、カウンターの CRUD（最大 5 個・同じチャンネルは 1 個）、テンプレートの検証と桁区切りの整形、更新結果の記録（失敗回数・自動停止）、編集クールダウンの計算 | `counter_config` / `stat_counters` | `cogs/counters.py` / `web/`（機能設定の統計カウンター画面） | Discord 非依存。`render_name()` は `{count}` を桁区切りにし、100 文字を超えるときは数値を切らずに周囲の文字を詰める。`edit_cooldown_remaining()` で同じチャンネルへの編集を最短 10 分（`MIN_INTERVAL_SECONDS=600`）に制限し、`mark_failure()` は連続 3 回で自動停止する。`set_counter_enabled(..., False)` は失敗回数・自動停止・理由を消さず（ON に戻すときだけリセット）、`revision` で同時編集を検出する |
 | `services/heat.py` | Heat の加算・減衰・段階決定・プリセットしきい値。数値上書きの上限（`MAX_DECAY_PER_MINUTE` / `MAX_WEIGHT` / `MAX_THRESHOLD`）を保存層・`/setup` Modal・Web で共有 | `heat_state` | `cogs/antiraid/` / `cogs/setup/` / Web | `Stage`（`none`〜`ban`） |
@@ -99,7 +100,7 @@
 | `services/info.py` | DB 応答時間・処罰件数の集計・稼働時間の表示 | `punishments`（読取） | `cogs/info.py` / Web | `/ping` `/userinfo` 用 |
 
 
-## テーブル対応（スキーマ v35・70 テーブル）
+## テーブル対応（スキーマ v36・72 テーブル）
 
 
 | テーブル | 所有サービス | 用途 |
@@ -121,6 +122,8 @@
 | `sticky_messages` | `services/sticky.py` | チャンネルごとの固定メッセージ（本文・一時停止と理由 `paused_reason`・送信中の印 `pending_since` と送信した本文 `pending_content`・貼ってあるメッセージ ID・投稿回数・作成/更新者） |
 | `sticky_role_settings` | `services/sticky_roles.py` | ギルドごとのスティッキーロール設定（ON/OFF・対象モード・対象ロール・除外ロール・保持日数・最終変更者） |
 | `sticky_role_snapshots` | `services/sticky_roles.py` | 退出したメンバーの保存済みロール（ギルド＋ユーザーが主キー・ロール ID の JSON・保存時刻・期限 `expires_at`）。期限切れと上限超過は保存時と定期タスクで消す |
+| `ngword_settings` | `services/ngword.py` | ギルドごとの NGワードフィルタ設定（ON/OFF・処置・除外ロール/チャンネルの JSON・最終変更者）。行が無ければ既定 OFF として扱う |
+| `ngword_entries` | `services/ngword.py` | 登録した単語・フレーズ・正規表現（種類・表示用の原文・照合キー `match_key`・作成者）。`(guild_id, kind, match_key)` が一意 |
 | `starboard_config` | `services/starboard.py` | ギルドごとのスターボード設定（ON/OFF・転載先チャンネル・絵文字・しきい値・最終変更者） |
 | `starboard_channels` | `services/starboard.py` | 転載対象として明示許可されたチャンネル（ギルド＋チャンネルが主キー。許可した人・時刻） |
 | `starboard_stars` | `services/starboard.py` | 誰がどのメッセージに付けたスターか（ギルド＋メッセージ＋ユーザー＋絵文字＋リアクションの種類が主キー。集計は人を重複なく数える） |
@@ -194,7 +197,7 @@
 | `await close()` | 接続を閉じる |
 | `conn` | `aiosqlite.Connection`（未接続なら例外） |
 | `connected` | 接続済みかどうか |
-| `await schema_version()` | 現在のスキーマバージョン（v35。最新は `services/database.py` の `SCHEMA_VERSION`） |
+| `await schema_version()` | 現在のスキーマバージョン（v36。最新は `services/database.py` の `SCHEMA_VERSION`） |
 | `await pragma(name)` | PRAGMA の値を文字列で取得 |
 | `await backup_to(path)` | WAL 中の DB を 1 ファイルへ複製 |
 | `transaction()` | 接続単位で排他した書き込みトランザクション。`async with db.transaction() as conn:` で `BEGIN IMMEDIATE` 〜 `commit()` / `rollback()` を 1 本のロックで直列化する（内部で `commit()` するサービス関数の書き込みは巻き戻せない点に注意） |
@@ -830,6 +833,27 @@
 | `await purge_expired(db, *, guild_id=None, now=None)` / `await count_snapshots(db, guild_id)` | 期限切れの一括削除（1 時間ごとの定期タスクから）/ 有効な保存件数 |
 | `select_role_ids(saved_role_ids, settings, *, eligible_role_ids)` | 保存済みロールから、いまの設定（OFF なら空・除外優先・`selected` は対象ロールだけ）と安全条件（`eligible_role_ids`）で復元してよい ID を保存順で返す |
 | `validate_retention_days` / `validate_mode` / `normalize_role_ids` | 入力検証（保持日数 1〜90・モード 2 値・ロール ID 50 個まで） |
+
+## services/ngword.py — NGワードフィルタ（単語・フレーズ・正規表現の照合）
+
+- **機能概要**: ギルドごとの設定（ON/OFF・処置 `delete`/`heat`/`warn`・除外ロール/チャンネル）と、単語・フレーズ・正規表現の登録（検証・上限・重複・削除）を扱う。照合は日本語の崩し書きを正規化した本文に対して行い、コードブロック（閉じられていないものは末尾まで）・カスタム絵文字・メンションは対象から外す（インラインコードは判定する）。
+- **利用元**: `cogs/antiraid/filter.py`（`/filter` とメッセージ受信時の判定）/ Web（`web/routes/filter.py`）。
+- **扱うテーブル**: `ngword_settings` / `ngword_entries`。
+
+### 公開関数
+
+| 関数 | 説明 |
+| --- | --- |
+| `await get_settings(db, guild_id)` / `await has_settings(db, guild_id)` | 設定取得（未保存は既定値・既定 OFF）/ 行の有無 |
+| `await update_settings(db, guild_id, *, audit, expected_revision=None, changes=None, **fields)` | 部分更新（`enabled` / `action` / `excluded_role_ids` / `excluded_channel_ids`）。`revision` を書き込みトランザクション内で照合し、`changes` に確定した差分を返す。`audit` を渡すと `dashboard_audit_logs` にも記録する |
+| `await list_entries(db, guild_id, *, kind=None)` / `await count_entries(db, guild_id)` | 登録一覧（登録順）/ 種類ごとの件数 |
+| `await add_words(db, guild_id, raw, *, created_by=None, audit=None)` | 1 行 1 語で一括追加（検証・正規化後の重複・200 語の上限）。追加・重複・拒否（理由つき）を `WordAddResult` で返す |
+| `await add_regex(db, guild_id, raw, *, created_by=None, audit=None)` | 正規表現を 1 本追加（構文・長さ 100 文字・ReDoS の危険・20 本の上限・重複を検証） |
+| `await remove_entry(db, guild_id, entry_id, *, audit=None)` / `await remove_by_value(db, guild_id, raw, *, audit=None)` | ID 指定で削除（別ギルドの登録は削除しない）/ 単語（崩し書きも正規化）または正規表現の文字列で削除 |
+| `normalize_text` / `normalize_word` / `normalize_preview` / `strip_non_content` | 照合用の正規化（単語用の連結形 `compact`・正規表現用の `regex_text`）、プレビュー用、コードブロック等の除去 |
+| `match_entries(entries, content)` | 本文に一致する最初の登録を返す（単語・フレーズを先に、次に正規表現） |
+| `validate_word` / `validate_regex` / `regex_safety_problem` | 入力検証（単語は正規化後 2 文字以上・100 文字まで。正規表現は後方参照・入れ子の繰り返し・隣り合う繰り返し・1 本あたり 4 個を超える量指定子・50 を超える繰り返し回数を拒否） |
+| `parse_word_input` / `normalize_id_list` | 一括入力の分割 / 除外ロール・チャンネル ID の検証（50 件まで） |
 
 ## services/tickets.py — チケット
 

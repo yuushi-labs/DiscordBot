@@ -1,0 +1,229 @@
+{% extends "base.html" %}
+{% block title %}NGワードフィルタ{% endblock %}
+{% block content %}
+{% include "_feature_tabs.html" %}
+<section class="hero">
+  <div>
+    <h1><span aria-hidden="true">🚫</span> NGワードフィルタ</h1>
+    <p class="lead">
+      単語・フレーズ・正規表現に一致する投稿を検知し、削除・Heat加算・警告を行います。
+      日本語の崩し書き（全角/半角・ゼロ幅文字・スペースや記号挟み・長音・カタカナ/ひらがな）は
+      正規化してから照合します。ギルドごとに ON にしたときだけ動きます（既定は OFF）。
+    </p>
+  </div>
+  <div class="status-strip">単語 {{ counts.word }} / {{ max_words }} 語・正規表現 {{ counts.regex }} / {{ max_regexes }} 本</div>
+</section>
+
+{% if saved == '1' %}<p class="alert alert-ok" role="status">NGワードフィルタの設定を保存しました。</p>{% endif %}
+{% if notice %}<p class="alert alert-info" role="status">{{ notice }}</p>{% endif %}
+{% if error %}<p class="alert alert-error" role="alert">変更できませんでした: {{ error }}</p>{% endif %}
+{% if not can_edit %}<p class="alert alert-warn" role="status">この設定の変更は「サーバー管理」または管理者（Administrator）権限が必要です。画面は閲覧できますが、保存ボタンは無効です。</p>{% endif %}
+
+<section class="card">
+  <div class="card-head"><h2>いまの状態</h2></div>
+  <div class="form-grid">
+    <div>
+      <p class="muted small">状態</p>
+      <p><strong>{{ '✅ 有効' if settings.enabled else '⏸️ 無効（既定）' }}</strong></p>
+    </div>
+    <div>
+      <p class="muted small">一致したときの処置</p>
+      <p><strong>{{ action_labels.get(settings.action, settings.action) }}</strong></p>
+    </div>
+    <div>
+      <p class="muted small">ドライラン（管理設定）</p>
+      <p><strong>{{ 'ON（記録のみ）' if guild_dry_run else 'OFF（本番）' }}</strong></p>
+    </div>
+  </div>
+  <p class="hint">
+    {% if guild_dry_run %}
+    いまは管理設定のドライランが ON のため、一致しても削除・Heat加算・警告は行わず検知の記録だけを残します。管理設定でドライランを OFF にすると本番の処置に切り替わります。
+    {% else %}
+    ドライランは OFF です。一致した投稿には、設定した処置が実行されます。
+    {% endif %}
+  </p>
+  <p class="hint">
+    管理者/Mod ロール・荒らし対策の除外ロール・Bot/Webhook・ここで除外に指定したロール/チャンネルは判定の対象外です。
+    コードブロック（閉じられていないものは末尾まで）・カスタム絵文字・メンションも判定の対象外です。インラインコードは逆引用符でのすり抜けを防ぐため判定します。
+  </p>
+</section>
+
+<section class="card">
+  <div class="card-head"><h2>判定テスト</h2></div>
+  <form method="post" action="/guilds/{{ guild.id }}/filter/test" class="stack">
+    <input type="hidden" name="csrf" value="{{ csrf }}" />
+    <label class="field">
+      <span>判定を試す文章（{{ max_test_chars }} 文字まで）</span>
+      <textarea name="text" rows="3" maxlength="{{ max_test_chars }}" {{ 'disabled' if not can_edit }}>{{ test_text }}</textarea>
+      <span class="hint">現在の登録内容で一致するか調べます。ここに入力した文章は保存しません。</span>
+    </label>
+    <div class="actions">
+      <button class="button" type="submit" {{ 'disabled' if not can_edit }}>判定をテストする</button>
+    </div>
+  </form>
+  {% if test_result %}
+  <div id="test-result" class="stack">
+    {% if test_result.matched %}
+    <p class="alert alert-warn" role="status">一致しました: <code>#{{ test_result.entry_id }}</code> <code>{{ test_result.pattern }}</code>（{{ test_result.kind_label }}）</p>
+    <p class="muted small">
+      {% if not test_result.enabled %}現在は無効（OFF）のため、実際には処置されません。
+      {% elif test_result.dry_run %}ドライラン ON のため記録のみです（本番なら「{{ test_result.action_label }}」）。
+      {% else %}本番なら「{{ test_result.action_label }}」を実行します。{{ test_result.action_description }}{% endif %}
+    </p>
+    {% else %}
+    <p class="alert alert-ok" role="status">一致しませんでした。</p>
+    {% endif %}
+    <p class="muted small">正規化した本文（単語の照合）: <code>{{ test_result.word_normalized or '（空）' }}</code></p>
+    {% if test_result.regex_normalized != test_result.word_normalized %}
+    <p class="muted small">正規化した本文（正規表現の照合）: <code>{{ test_result.regex_normalized or '（空）' }}</code></p>
+    {% endif %}
+    <p class="hint">除外ロール・除外チャンネルは実行者や投稿先によって変わるため、このテストでは判定に含めていません。</p>
+  </div>
+  {% endif %}
+</section>
+
+<form method="post" action="/guilds/{{ guild.id }}/filter/settings" class="stack" data-confirm="この内容でNGワードフィルタの設定を保存しますか？" data-dirty-form>
+  <input type="hidden" name="csrf" value="{{ csrf }}" />
+  <input type="hidden" name="revision" value="{{ settings.updated_at or 'absent' }}" />
+  <section class="card">
+    <div class="card-head"><h2>有効・処置</h2></div>
+    <label class="check">
+      <input type="checkbox" name="enabled" value="1" {{ 'checked' if settings.enabled }} {{ 'disabled' if not can_edit }} />
+      <span>NGワードフィルタを有効にする（このサーバーだけ・既定 OFF）</span>
+    </label>
+    <div class="form-grid">
+      <label class="field">
+        <span>一致したときの処置</span>
+        <select name="action" {{ 'disabled' if not can_edit }}>
+          {% for key, label in action_labels.items() %}
+          <option value="{{ key }}" {{ 'selected' if settings.action == key }}>{{ label }}</option>
+          {% endfor %}
+        </select>
+        <span class="hint">
+          削除のみ: 一致した投稿を削除します（Heat は加算しません）。<br />
+          削除＋Heat加算: 削除して Heat を加算し、Heat に応じた段階的処置（警告〜タイムアウト等）を行います。初回の BAN はしません。<br />
+          削除＋警告: 削除して警告します（処罰履歴に警告を記録します）。
+        </span>
+      </label>
+    </div>
+  </section>
+
+  <section class="card">
+    <div class="card-head"><h2>除外ロール</h2></div>
+    {% with name='excluded_role_ids', label='判定の対象外にするロール', hint='管理者/Mod ロール・荒らし対策の除外ロールは指定しなくても対象外です。最大 ' ~ max_excluded_roles ~ ' 件。', current_ids=settings.excluded_role_ids, extra_roles=extra_roles %}
+    {% include "_role_multiselect.html" %}
+    {% endwith %}
+  </section>
+
+  <section class="card">
+    <div class="card-head"><h2>除外チャンネル</h2></div>
+    {% if channel_options %}
+    {% with name='excluded_channel_ids', label='判定の対象外にするチャンネル', hint='スレッドは親チャンネルが除外なら対象外です。最大 ' ~ max_excluded_channels ~ ' 件。', options=channel_options, selected_ids=settings.excluded_channel_ids, invalid=(error_field == 'excluded_channel_ids') %}
+    {% include "_multi_select.html" %}
+    {% endwith %}
+    {% else %}
+    <label class="field">
+      <span>判定の対象外にするチャンネル</span>
+      <input type="text" name="excluded_channel_ids" value="{{ settings.excluded_channel_ids | join(', ') }}" placeholder="例: 123456789012345678…" inputmode="numeric" {{ 'disabled' if not can_edit }} />
+      <span class="hint">チャンネル ID をカンマ区切りで指定します（最大 {{ max_excluded_channels }} 件）。</span>
+    </label>
+    {% endif %}
+  </section>
+
+  <div class="sticky-actions">
+    <button class="button button-primary" type="submit" {{ 'disabled' if not can_edit }}>この内容で保存する</button>
+    <span class="dirty-indicator" data-dirty-indicator hidden>● 未保存の変更があります</span>
+  </div>
+</form>
+
+<section class="card">
+  <div class="card-head"><h2>単語・フレーズを追加（一括入力）</h2></div>
+  <form method="post" action="/guilds/{{ guild.id }}/filter/words" class="stack" data-confirm="入力した単語・フレーズをNGワードに追加しますか？">
+    <input type="hidden" name="csrf" value="{{ csrf }}" />
+    <label class="field">
+      <span>追加する単語・フレーズ（1 行に 1 語・1 語 {{ max_word_length }} 文字まで）</span>
+      <textarea name="words" rows="5" placeholder="例:&#10;ばか&#10;discord.gg&#10;死ね" {{ 'disabled' if not can_edit }}></textarea>
+      <span class="hint">
+        最大 {{ max_words }} 語（現在 {{ counts.word }} 語）。記号や空白を除いて {{ min_word_length }} 文字以上の語だけ登録できます。
+        全角/半角・ゼロ幅文字・スペースや記号挟み・長音「ー」・カタカナ/ひらがなの違いは自動で正規化して照合します。
+        コードブロック・カスタム絵文字の中は判定しません（編集後の本文も判定します）。
+      </span>
+    </label>
+    <div class="actions">
+      <button class="button button-primary" type="submit" {{ 'disabled' if not can_edit }}>単語を追加する</button>
+    </div>
+  </form>
+</section>
+
+<section class="card">
+  <div class="card-head"><h2>登録済みの単語・フレーズ（{{ words|length }}）</h2></div>
+  {% if words %}
+  <div class="table-wrap">
+    <table class="table table-wide table-cards">
+      <caption>登録済みの単語・フレーズ</caption>
+      <thead><tr><th>登録番号</th><th>単語・フレーズ</th><th>操作</th></tr></thead>
+      <tbody>
+        {% for entry in words %}
+        <tr>
+          <td>#{{ entry.id }}</td>
+          <td><code>{{ entry.pattern }}</code></td>
+          <td>
+            <form method="post" action="/guilds/{{ guild.id }}/filter/delete" class="inline-form" data-confirm="このNGワードを削除しますか？">
+              <input type="hidden" name="csrf" value="{{ csrf }}" />
+              <input type="hidden" name="entry_id" value="{{ entry.id }}" />
+              <button class="button button-danger button-small" type="submit" {{ 'disabled' if not can_edit }}>削除</button>
+            </form>
+          </td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% else %}
+  <p class="muted small">まだ登録がありません。上のフォームから追加してください。</p>
+  {% endif %}
+</section>
+
+<section class="card">
+  <div class="card-head"><h2>正規表現（上級者向け・{{ regexes|length }} / {{ max_regexes }} 本）</h2></div>
+  <form method="post" action="/guilds/{{ guild.id }}/filter/regex" class="stack" data-confirm="この正規表現を追加しますか？">
+    <input type="hidden" name="csrf" value="{{ csrf }}" />
+    <label class="field">
+      <span>追加する正規表現（{{ max_regex_length }} 文字まで）</span>
+      <input type="text" name="pattern" maxlength="{{ max_regex_length }}" placeholder="例: https?://(discord\.gg|discord\.com/invite)/" {{ 'disabled' if not can_edit }} />
+      <span class="hint">
+        正規化した本文（全角→半角・ゼロ幅など不可視文字の除去・小文字化）に照合します。
+        後方参照（\1 など）・入れ子の繰り返し（例: (a+)+）・隣り合う繰り返し（例: \w*\w*・a?a?）・1 本あたり 4 個を超える繰り返し・50 を超える繰り返し回数は登録できません。
+      </span>
+    </label>
+    <div class="actions">
+      <button class="button button-primary" type="submit" {{ 'disabled' if not can_edit }}>正規表現を追加する</button>
+    </div>
+  </form>
+  {% if regexes %}
+  <div class="table-wrap">
+    <table class="table table-wide table-cards">
+      <caption>登録済みの正規表現</caption>
+      <thead><tr><th>登録番号</th><th>正規表現</th><th>操作</th></tr></thead>
+      <tbody>
+        {% for entry in regexes %}
+        <tr>
+          <td>#{{ entry.id }}</td>
+          <td><code>{{ entry.pattern }}</code></td>
+          <td>
+            <form method="post" action="/guilds/{{ guild.id }}/filter/delete" class="inline-form" data-confirm="この正規表現を削除しますか？">
+              <input type="hidden" name="csrf" value="{{ csrf }}" />
+              <input type="hidden" name="entry_id" value="{{ entry.id }}" />
+              <button class="button button-danger button-small" type="submit" {{ 'disabled' if not can_edit }}>削除</button>
+            </form>
+          </td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% else %}
+  <p class="muted small">まだ正規表現の登録がありません。</p>
+  {% endif %}
+</section>
+{% endblock %}

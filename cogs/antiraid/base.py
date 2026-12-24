@@ -34,6 +34,7 @@ class AntiRaidBase:
     _audit_counts: dict[tuple[int, int, str], deque[float]]
     _audit_cooldown: dict[tuple[int, int, str], float]
     _invite_cache: dict[int, tuple[float, set[str], bool]]
+    _ngword_alert: dict[tuple[int, int], float]
     _views: list[discord.ui.View]
 
     if TYPE_CHECKING:
@@ -108,3 +109,5 @@ class AntiRaidBase:
             settings: GuildSettings,
             key: tuple[int, int],
         ) -> None: ...
+
+        async def _ngword_review(self, message: discord.Message, settings: GuildSettings) -> str: ...

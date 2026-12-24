@@ -63,6 +63,7 @@ WEIGHT_LABELS = {
     "rapid": "連投",
     "emoji": "絵文字の過多（スタンプは数えません）",
     "link": "通常リンク",
+    "ngword": "NGワード（一致した投稿）",
 }
 
 # Bot 招待 URL で求める権限（管理・荒らし対策・チケット・抽選などに必要なもの）。
@@ -562,6 +563,7 @@ DETECTION_RULE_LABELS: dict[str, str] = {
     "rapid_post": "連投",
     "similar": "類似文の連投",
     "cross_spam": "クロス投稿",
+    "ngword": "NGワード",
     "join_raid": "参加急増",
     "join_gate": "参加ゲート",
     "antibot:bot_add": "不正な Bot 追加",

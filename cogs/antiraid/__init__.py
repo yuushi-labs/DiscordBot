@@ -19,6 +19,7 @@
 - `join_guard.py` — アンチレイド（参加急増・JoinGate の判定と処置）
 - `anti_nuke.py` — Anti-Nuke（監査ログの危険操作の検知・ロール剥離・タイムアウト）
 - `commands.py` — `/antibot`・`/antiraid status` のハイブリッドコマンド
+- `filter.py` — NGワードフィルタ（`/filter` のコマンドとメッセージ受信時の判定）
 
 この `__init__.py` は拡張のエントリポイントと、従来 `cogs.antiraid` から参照していた名前の
 再輸出（既存の import・テストとの互換）を担う。
@@ -84,6 +85,10 @@ from .embeds import (
     _antibot_status_embed,
     _cross_spam_alert_embed,
     _format_detected_at,
+    _ngword_alert_embed,
+    _ngword_list_embed,
+    _ngword_status_embed,
+    _ngword_test_embed,
 )
 from .helpers import (
     _diff_map,
@@ -148,6 +153,10 @@ __all__ = [
     "_message_scan_text",
     "_message_webhook_id",
     "_monotonic",
+    "_ngword_alert_embed",
+    "_ngword_list_embed",
+    "_ngword_status_embed",
+    "_ngword_test_embed",
     "_parse_snowflake",
     "_payload_id",
     "_permission_map",

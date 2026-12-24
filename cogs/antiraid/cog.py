@@ -16,6 +16,7 @@ from .actions import ActionMixin
 from .ai_review import AiReviewMixin
 from .anti_nuke import AntiNukeMixin
 from .commands import CommandsMixin
+from .filter import FilterMixin
 from .join_guard import RaidMixin
 from .notifications import NotificationMixin
 from .panic import PanicCommandsMixin, PanicConfirmView, PanicPanelView
@@ -41,6 +42,7 @@ class AntiRaid(
     NotificationMixin,
     PanicCommandsMixin,
     CommandsMixin,
+    FilterMixin,
     commands.Cog,
 ):
     def __init__(self, bot: DiscordBot) -> None:
@@ -65,6 +67,8 @@ class AntiRaid(
         self._audit_counts: dict[tuple[int, int, str], deque[float]] = defaultdict(deque)
         self._audit_cooldown: dict[tuple[int, int, str], float] = {}
         self._invite_cache: dict[int, tuple[float, set[str], bool]] = {}
+        # NGワードの検知通知を出した時刻（ギルド + ユーザー単位のクールダウン）。
+        self._ngword_alert: dict[tuple[int, int], float] = {}
         self._views: list[discord.ui.View] = []
         # Jev AI（TypeSafe）による補助判定。API キー未設定・ギルド未 opt-in なら何もしない。
         self.ai = ai_moderation.AiModerator(self.bot.db)
