@@ -17,7 +17,7 @@ from typing import Any
 
 import aiosqlite
 
-SCHEMA_VERSION = 34
+SCHEMA_VERSION = 35
 
 SCHEMA_V1 = """
 CREATE TABLE IF NOT EXISTS schema_version (
@@ -1278,6 +1278,41 @@ CREATE INDEX IF NOT EXISTS idx_sticky_role_snapshots_expires
     ON sticky_role_snapshots (expires_at);
 """
 
+# v35: サーバー統計カウンター（チャンネル名にメンバー数・オンライン数・Bot 数などを自動表示）。
+# ギルド単位の opt-in 設定（既定 OFF・更新間隔 15 分・最短 10 分）と、1 ギルド最大 5 個のカウンター。
+SCHEMA_V35 = """
+CREATE TABLE IF NOT EXISTS counter_config (
+    guild_id         INTEGER PRIMARY KEY,
+    enabled          INTEGER NOT NULL DEFAULT 0,
+    interval_seconds INTEGER NOT NULL DEFAULT 900,
+    revision         INTEGER NOT NULL DEFAULT 0,
+    updated_at       TEXT    NOT NULL,
+    updated_by       INTEGER
+);
+
+CREATE TABLE IF NOT EXISTS stat_counters (
+    id              INTEGER PRIMARY KEY AUTOINCREMENT,
+    guild_id        INTEGER NOT NULL,
+    channel_id      INTEGER NOT NULL,
+    kind            TEXT    NOT NULL,
+    template        TEXT    NOT NULL,
+    enabled         INTEGER NOT NULL DEFAULT 1,
+    last_value      INTEGER,
+    last_name       TEXT,
+    last_checked_at TEXT,
+    last_edit_at    TEXT,
+    last_error      TEXT,
+    failure_count   INTEGER NOT NULL DEFAULT 0,
+    auto_disabled   INTEGER NOT NULL DEFAULT 0,
+    created_by      INTEGER,
+    created_at      TEXT    NOT NULL,
+    updated_at      TEXT    NOT NULL,
+    UNIQUE (guild_id, channel_id)
+);
+CREATE INDEX IF NOT EXISTS idx_stat_counters_guild
+    ON stat_counters (guild_id, id);
+"""
+
 
 MIGRATIONS: tuple[tuple[int, str], ...] = (
     (1, SCHEMA_V1),
@@ -1314,6 +1349,7 @@ MIGRATIONS: tuple[tuple[int, str], ...] = (
     (32, SCHEMA_V32),
     (33, SCHEMA_V33),
     (34, SCHEMA_V34),
+    (35, SCHEMA_V35),
 )
 
 

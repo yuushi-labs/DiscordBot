@@ -52,7 +52,7 @@ async def test_migrate_from_v33_adds_sticky_role_tables_and_keeps_data(tmp_path)
     await database.connect()
     try:
         assert await database.schema_version() == database_module.SCHEMA_VERSION
-        assert database_module.SCHEMA_VERSION == 34
+        assert database_module.SCHEMA_VERSION >= 34
         cursor = await database.conn.execute("SELECT name FROM sqlite_master WHERE type='table' ORDER BY name")
         tables = {row["name"] for row in await cursor.fetchall()}
         await cursor.close()

@@ -158,7 +158,7 @@ pip-audit                            # 入れた環境の依存を監査
 
 ## ステータス
 
-第 1 弾（コア土台・オーナー Cog・`/setup` 日本語ウィザード・管理コマンド・Heat 式アンチスパム / JoinGate / `/panic` / Anti-Nuke）、第 2 弾（実用コマンド群）、第 3 弾（口コミを踏まえた UX 改良と Web ダッシュボード）、第 5 弾（OAuth 戻り修正・ダークモード・`/dashboard`・一般コマンドの ephemeral 設定・`/restart` `/update`）、第 6 弾（**サーバーサイドセッションによる OAuth 戻りの根本修正**・ダークモードのキャッシュ修正・ダッシュボード改善・全体バグ監査）、第 15 弾（認証パネル `verify`）、第 16 弾（自動ボイスチャンネル `tempvoice`）、第 20 弾（`/setup` の 7 ページ制再編 — 旧 `DashboardView` を廃止し、全機能を Page 1〜7 へ移植）、第 22 弾（スティッキーロール `sticky_roles` — 退出→再参加時のロール自動復元）を実装済みです。
+第 1 弾（コア土台・オーナー Cog・`/setup` 日本語ウィザード・管理コマンド・Heat 式アンチスパム / JoinGate / `/panic` / Anti-Nuke）、第 2 弾（実用コマンド群）、第 3 弾（口コミを踏まえた UX 改良と Web ダッシュボード）、第 5 弾（OAuth 戻り修正・ダークモード・`/dashboard`・一般コマンドの ephemeral 設定・`/restart` `/update`）、第 6 弾（**サーバーサイドセッションによる OAuth 戻りの根本修正**・ダークモードのキャッシュ修正・ダッシュボード改善・全体バグ監査）、第 15 弾（認証パネル `verify`）、第 16 弾（自動ボイスチャンネル `tempvoice`）、第 20 弾（`/setup` の 7 ページ制再編 — 旧 `DashboardView` を廃止し、全機能を Page 1〜7 へ移植）、第 22 弾（スティッキーロール `sticky_roles` — 退出→再参加時のロール自動復元）、第 23 弾（サーバー統計カウンター `counter` — VC 名にメンバー数・オンライン数などを自動表示）を実装済みです。
 
 ### 第 3 弾: UX 改良のポイント
 
@@ -199,4 +199,4 @@ pip-audit                            # 入れた環境の依存を監査
 | Web ダッシュボードの案内 | `/dashboard` | 公開 URL を開くリンク Button |
 
 
-すべて `/` と `.!` の両方で動き、状態は SQLite（スキーマ v34・68 テーブル）に保存するため再起動後もボタン・リマインダー・抽選がそのまま動きます。実装の詳細とコマンド一覧は [`cogs/README.md`](cogs/README.md)、サービスとテーブルの対応は [`services/README.md`](services/README.md) を参照してください。既定値（プリセットの数値・しきい値など）は [`services/tuning.py`](services/tuning.py) に集約しており、SPEC 9.4 で確定しています（ギルド単位の上書きは `⚙️ 数値詳細(Modal)` や Web の設定画面から）。
+すべて `/` と `.!` の両方で動き、状態は SQLite（スキーマ v35・70 テーブル）に保存するため再起動後もボタン・リマインダー・抽選がそのまま動きます。実装の詳細とコマンド一覧は [`cogs/README.md`](cogs/README.md)、サービスとテーブルの対応は [`services/README.md`](services/README.md) を参照してください。既定値（プリセットの数値・しきい値など）は [`services/tuning.py`](services/tuning.py) に集約しており、SPEC 9.4 で確定しています（ギルド単位の上書きは `⚙️ 数値詳細(Modal)` や Web の設定画面から）。

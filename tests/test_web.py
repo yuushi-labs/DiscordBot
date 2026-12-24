@@ -2558,7 +2558,7 @@ def test_navigation_tabs_are_complete_and_mark_the_current_page(seeded):
         "analytics": "統計",
         "logs": "ログ・運用",
     }
-    # 機能設定の 12 画面（親タブは `features` のまま）。
+    # 機能設定の各画面（親タブは `features` のまま）。
     feature_pages = {
         "logging": "詳細監査ログ",
         "levels": "レベル",
@@ -2572,6 +2572,7 @@ def test_navigation_tabs_are_complete_and_mark_the_current_page(seeded):
         "announce": "定期アナウンス",
         "warn": "警告ルール",
         "radar": "防衛レーダー",
+        "counters": "統計カウンター",
     }
     hrefs: set[str] = set()
     with TestClient(app) as client:

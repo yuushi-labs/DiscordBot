@@ -250,10 +250,11 @@ def test_docs_list_all_feature_screens() -> None:
         "announce",
         "warn",
         "radar",
+        "counters",
     ):
         assert page in readme, page
     assert "features" in readme
     assert "antiraid" in readme
     assert "9.8" in spec
-    for word in ("防衛レーダー", "Temp Voice", "Verify", "タグ", "抽選", "アナウンス"):
+    for word in ("防衛レーダー", "Temp Voice", "Verify", "タグ", "抽選", "アナウンス", "統計カウンター"):
         assert word in spec, word

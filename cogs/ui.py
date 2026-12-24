@@ -303,6 +303,17 @@ def bot_can_manage_webhooks(channel: Any, me: Any) -> bool:
     return bool(getattr(permissions, "view_channel", False) and getattr(permissions, "manage_webhooks", False))
 
 
+def bot_can_manage_channels(channel: Any, me: Any) -> bool:
+    """Bot がそのチャンネルを管理（名前の変更を含む）できるか（実効権限。不明なら False）。"""
+    if me is None:
+        return False
+    try:
+        permissions = channel.permissions_for(me)
+    except Exception:  # noqa: BLE001 - 権限を計算できないチャンネルは編集できない扱い
+        return False
+    return bool(getattr(permissions, "manage_channels", False) or getattr(permissions, "administrator", False))
+
+
 def channel_has_view_deny(channel: Any) -> bool:
     """ロール・メンバー単位の上書きで「チャンネルを見る」を拒否している人がいるか。
 
@@ -370,6 +381,8 @@ def guild_validation_snapshot(guild: discord.Guild) -> dict[str, Any]:
                 "bot_can_send": bot_can_post(channel, me),
                 # Webhook の自動削除はチャンネルごとの実効権限で決まる（上書きで拒否され得る）。
                 "bot_can_manage_webhooks": bot_can_manage_webhooks(channel, me),
+                # 統計カウンターの Web 側の検証（Bot 未起動時の代用）で、Bot が名前を変えられるかを確かめる。
+                "bot_can_manage_channels": bot_can_manage_channels(channel, me),
                 # 自動ボイスチャンネルの画面で、いま部屋にいる人（部屋主の表示名）を出すために使う。
                 # テキストチャンネルの `members` は「見られる人全員」を返して重いので、声のチャンネルだけ。
                 "voice_members": voice_members_payload(channel),
@@ -402,6 +415,36 @@ def voice_members_payload(channel: Any) -> list[dict[str, Any]]:
     if str(getattr(channel, "type", "")) != "voice":
         return []
     return [{"id": member.id, "name": member.display_name} for member in getattr(channel, "members", None) or []]
+
+
+def counter_stats_snapshot(guild: Any) -> dict[str, int | None]:
+    """Web の統計カウンターの現在値プレビュー用に、ギルドの値を辞書で返す。
+
+    `guild_validation_snapshot()` とは別のキー（`bridge_snapshot` が `counter_stats` として同乗させる）に
+    する。ここで読む値は表示専用で、権限判定には使わない。取れない値は `None`。
+    """
+    members = getattr(guild, "members", None)
+    member_count = getattr(guild, "member_count", None)
+    if member_count is None and isinstance(members, (list, tuple)):
+        member_count = len(members)
+    bots: int | None = None
+    if isinstance(members, (list, tuple)):
+        bots = sum(1 for member in members if getattr(member, "bot", False))
+    online = getattr(guild, "approximate_presence_count", None)
+    boosts = getattr(guild, "premium_subscription_count", None)
+    channels = getattr(guild, "channels", None)
+    roles = getattr(guild, "roles", None)
+    total = int(member_count) if isinstance(member_count, int) and not isinstance(member_count, bool) else None
+    humans = max(0, total - bots) if total is not None and bots is not None else None
+    return {
+        "members": total,
+        "humans": humans,
+        "bots": bots,
+        "online": online if isinstance(online, int) and not isinstance(online, bool) else None,
+        "boosts": boosts if isinstance(boosts, int) and not isinstance(boosts, bool) else 0,
+        "channels": len(channels) if isinstance(channels, (list, tuple)) else None,
+        "roles": len(roles) if isinstance(roles, (list, tuple)) else None,
+    }
 
 
 async def tempvoice_room_ids(db: Any, guild_id: int) -> set[int]:

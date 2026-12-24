@@ -1,0 +1,184 @@
+{% extends "base.html" %}
+{% block title %}統計カウンター{% endblock %}
+{% block content %}
+{% include "_feature_tabs.html" %}
+<section class="hero">
+  <div>
+    <h1><span aria-hidden="true">📊</span> 統計カウンター</h1>
+    <p class="lead">
+      チャンネル名（ボイスチャンネル推奨）に、メンバー数・オンライン数・Bot 数などを自動で表示します。
+      ギルド単位の <b>opt-in（既定 OFF）</b>で、ON にしたギルドの登録済みカウンターだけを更新します。
+      値が変わったときだけ、最短 {{ min_minutes }} 分間隔で更新します（Discord のレート制限を守るため）。
+    </p>
+  </div>
+  <div class="status-strip">
+    <span class="dot {{ 'dot-on' if settings.enabled else 'dot-off' }}"></span>
+    {{ 'ON' if settings.enabled else 'OFF' }} ・ 登録 {{ counters|length }} / {{ max_counters }} 件 ・ 更新間隔 {{ interval_minutes }} 分
+  </div>
+</section>
+
+{% if saved == '1' %}<p class="alert alert-ok" role="status">統計カウンターの設定を保存しました。Bot は最短 {{ min_minutes }} 分間隔で値が変わったときだけチャンネル名を更新します（再読み込みは不要です）。</p>{% endif %}
+{% if error %}<p class="alert alert-error" role="alert">{{ error }}</p>{% endif %}
+{% if not can_manage %}<p class="alert alert-warn" role="status">統計カウンターの設定・追加・変更・削除は「サーバー管理」と「チャンネルの管理」権限（または管理者）だけが行えます（Discord のコマンドと同じ権限です）。</p>{% endif %}
+{% if not bot_running %}<p class="alert alert-warn" role="status">Bot が起動していないため、現在値のプレビューは最後に記録した値になり、チャンネルの権限確認もスナップショットで代用しています。</p>{% endif %}
+<p class="alert alert-warn" role="status">
+  ⚠️ <b>カウンターに登録したチャンネルの名前は自動で上書きされます</b>（元の名前に自動では戻りません）。
+  登録するときは、名前が変わっても問題のないチャンネルを選んでください。
+</p>
+
+<section class="card">
+  <div class="card-head"><h2>全体の設定（既定 OFF）</h2></div>
+  <form method="post" action="/guilds/{{ guild.id }}/counters" class="stack" data-confirm="この内容で統計カウンターの設定を保存しますか？" data-dirty-form>
+    <input type="hidden" name="csrf" value="{{ csrf }}" />
+    <input type="hidden" name="revision" value="{{ settings.revision }}" />
+    <label class="check">
+      <input type="checkbox" name="enabled" value="1" {{ 'checked' if settings.enabled }} />
+      <span>📊 統計カウンターを有効にする（ギルド全体の ON/OFF）</span>
+    </label>
+    <div class="form-grid">
+      <label class="field">
+        <span>更新間隔（分・{{ min_minutes }}〜{{ max_minutes }}）</span>
+        <input type="number" min="{{ min_minutes }}" max="{{ max_minutes }}" step="1" name="interval_minutes" value="{{ interval_minutes }}" required />
+        <span class="hint">最短 {{ min_minutes }} 分です。同じチャンネルへの編集は、前回の編集から 10 分経つまで行いません。</span>
+      </label>
+    </div>
+    <div class="sticky-actions">
+      <button class="button button-primary" type="submit" {{ 'disabled' if not can_manage }}>この内容で保存する</button>
+      <span class="dirty-indicator" data-dirty-indicator hidden>● 未保存の変更があります</span>
+    </div>
+  </form>
+</section>
+
+<section class="card">
+  <div class="card-head"><h2>カウンターを追加する（最大 {{ max_counters }} 個）</h2></div>
+  {% if counters|length >= max_counters %}
+  <p class="muted small">登録できるカウンターの上限（{{ max_counters }} 個）に達しています。追加するには、どれかを削除してください。</p>
+  {% else %}
+  <form method="post" action="/guilds/{{ guild.id }}/counters/add" class="stack" data-confirm="このチャンネルの名前をカウンターで上書きします。よろしいですか？（元の名前に自動では戻りません）" data-dirty-form>
+    <input type="hidden" name="csrf" value="{{ csrf }}" />
+    <input type="hidden" name="revision" value="{{ settings.revision }}" />
+    <div class="form-grid">
+      <label class="field">
+        <span>カウンターを表示するチャンネル</span>
+        {% if channels %}
+        <select name="channel_id" required>
+          {% for channel in channels %}
+          <option value="{{ channel.id }}">{{ channel.name }}（{{ channel.type_label }}）</option>
+          {% endfor %}
+        </select>
+        <span class="hint">ボイスチャンネルを推奨します。選んだチャンネルの名前は自動で上書きされます。</span>
+        {% else %}
+        <input type="text" inputmode="numeric" pattern="[0-9]*" name="channel_id" placeholder="例: 123456789012345678…" required />
+        <span class="hint">選べるチャンネルが一覧にありません（登録済みのチャンネルは除いています）。ID で指定するか、Bot の接続を確認してください。</span>
+        {% endif %}
+      </label>
+      <label class="field">
+        <span>数える種類</span>
+        <select name="kind" required>
+          {% for kind in kinds %}
+          <option value="{{ kind.value }}">{{ kind.label }}（{{ kind.value }}）</option>
+          {% endfor %}
+        </select>
+      </label>
+      <label class="field">
+        <span>チャンネル名のテンプレート（{{ '{count}' }} が必要・100 文字まで）</span>
+        <input type="text" name="template" maxlength="100" placeholder="例: 👥 メンバー: {count}" />
+        <span class="hint">空欄なら種類ごとの既定のテンプレートを使います。{{ '{count}' }} が現在値に置き換わります（桁区切りあり）。</span>
+      </label>
+    </div>
+    <div class="sticky-actions">
+      <button class="button button-primary" type="submit" {{ 'disabled' if not can_manage }}>追加する（名前は上書きされます）</button>
+      <span class="dirty-indicator" data-dirty-indicator hidden>● 未保存の変更があります</span>
+    </div>
+  </form>
+  {% endif %}
+</section>
+
+<section class="card">
+  <div class="card-head"><h2>登録中のカウンター</h2></div>
+  {% if counters %}
+  <div class="stack">
+    {% for item in counters %}
+    <details class="details-inset">
+      <summary>
+        <span>{{ item.channel_label }}</span>
+        {% if item.auto_disabled %}
+        <span class="badge badge-warn">自動停止</span>
+        {% elif item.enabled %}
+        <span class="badge badge-ok">ON</span>
+        {% else %}
+        <span class="badge badge-muted">OFF</span>
+        {% endif %}
+        <span class="muted small">
+          {{ item.kind_label }} ・ プレビュー: {% if item.preview %}「{{ item.preview }}」{% else %}—{% endif %}
+          {% if item.cooldown_remaining > 0 %} ・ 次の編集まであと {{ item.cooldown_remaining }} 秒{% endif %}
+        </span>
+      </summary>
+      {% if item.channel_missing %}<p class="alert alert-warn small" role="status">このチャンネルは一覧にありません（削除された可能性があります）。</p>{% endif %}
+      {% if item.last_error %}<p class="alert alert-warn small" role="status">直近のエラー（{{ item.failure_count }} 回連続）: {{ item.last_error }}</p>{% endif %}
+      {% if item.auto_disabled %}<p class="alert alert-warn small" role="status">連続失敗のため自動停止しました。原因を直してから「再開する」で ON に戻してください。</p>{% endif %}
+      <div class="table-wrap">
+        <table class="table">
+          <thead><tr><th>現在値プレビュー</th><th>直近の結果</th></tr></thead>
+          <tbody>
+            <tr>
+              <td>
+                {% if item.preview %}「{{ item.preview }}」{% else %}—{% endif %}
+                {% if item.preview_fallback %}<span class="muted small">（前回の値・Bot 起動中に更新）</span>{% endif %}
+                {% if item.preview_value is not none %}<span class="muted small">（値: {{ item.preview_value }}）</span>{% endif %}
+                {% if item.preview_value is not none and item.last_value is not none and item.preview_value != item.last_value %}<span class="muted small">・ 最後に反映した値: {{ item.last_value }}</span>{% endif %}
+              </td>
+              <td>
+                {% if item.last_name %}名前: 「{{ item.last_name }}」{% else %}まだ名前を更新していません{% endif %}<br />
+                最終確認: {{ format_dt(item.last_checked_at) }} ・ 最終編集: {{ format_dt(item.last_edit_at) }}
+                {% if item.cooldown_remaining > 0 %}<br /><span class="muted small">レート制限を守るため、次の編集まであと {{ item.cooldown_remaining }} 秒です。</span>{% endif %}
+              </td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+
+      <form method="post" action="/guilds/{{ guild.id }}/counters/{{ item.channel_id }}" class="stack" data-confirm="このカウンターの設定を保存しますか？" data-dirty-form>
+        <input type="hidden" name="csrf" value="{{ csrf }}" />
+        <input type="hidden" name="revision" value="{{ settings.revision }}" />
+        <div class="form-grid">
+          <label class="field">
+            <span>数える種類</span>
+            <select name="kind" required>
+              {% for kind in kinds %}
+              <option value="{{ kind.value }}" {{ 'selected' if kind.value == item.kind }}>{{ kind.label }}（{{ kind.value }}）</option>
+              {% endfor %}
+            </select>
+          </label>
+          <label class="field">
+            <span>チャンネル名のテンプレート（{{ '{count}' }} が必要）</span>
+            <input type="text" name="template" maxlength="100" value="{{ item.template }}" required />
+            <span class="hint">{{ '{count}' }} が現在値に置き換わります（例: 👥 メンバー: {{ '{count}' }}）。</span>
+          </label>
+        </div>
+        <div class="actions">
+          <button class="button button-primary" type="submit" {{ 'disabled' if not can_manage }}>変更を保存する</button>
+        </div>
+      </form>
+
+      <div class="panel-actions">
+        <form method="post" action="/guilds/{{ guild.id }}/counters/{{ item.channel_id }}/toggle" class="inline-form">
+          <input type="hidden" name="csrf" value="{{ csrf }}" />
+          <input type="hidden" name="revision" value="{{ settings.revision }}" />
+          <input type="hidden" name="state" value="{{ 'off' if item.enabled else 'on' }}" />
+          <button class="button button-small" type="submit" {{ 'disabled' if not can_manage }}>{{ '停止する' if item.enabled else '再開する' }}</button>
+        </form>
+        <form method="post" action="/guilds/{{ guild.id }}/counters/{{ item.channel_id }}/delete" class="inline-form" data-confirm="このカウンターを削除しますか？（チャンネル名は今のまま残ります）">
+          <input type="hidden" name="csrf" value="{{ csrf }}" />
+          <input type="hidden" name="revision" value="{{ settings.revision }}" />
+          <button class="button button-danger button-small" type="submit" {{ 'disabled' if not can_manage }}>削除する</button>
+        </form>
+      </div>
+    </details>
+    {% endfor %}
+  </div>
+  {% else %}
+  <p class="muted small">まだカウンターは登録されていません。上のフォームから追加できます（例: メンバー数を「👥 メンバー: {count}」と表示）。</p>
+  {% endif %}
+</section>
+{% endblock %}

@@ -35,6 +35,7 @@
 | `cogs/sticky/` | スティッキーメッセージ: チャンネルの下部に残る固定メッセージ。新着のたびにデバウンスと再投稿間隔の下限を守って貼り直す | `.!sticky`（引数なし）`/sticky status` `toggle` `set` `remove` `list` `interval` `pause` `resume`（すべて `administrator`） | あり（削除の確認 Button） | 依存: `services/sticky`・`services/view_state`・`services/logging`（管理操作の監査記録）。ギルドごとの opt-in（既定 OFF）。チャンネルごとのロックとタスクで二重投稿を防ぎ、貼り直した ID を DB に永続化。チャンネル削除・権限喪失時は自動で停止（理由を記録）。Embed 投稿のため `リンクの埋め込み` 権限も投稿前に確認する。送信はすべて `AllowedMentions.none()`。Web ダッシュボードからの登録・本文変更・再開・解除は `web_sync` / `web_delete`（`/sticky` と同じ貼り直しの予約・投稿削除）を通す。構成: `cogs/sticky/` パッケージ（`__init__.py`＝エントリポイント兼再輸出・`cog.py`・`base.py`・`constants.py`・`formatting.py`・`messages.py`・`views.py`・`cache.py`・`reconcile.py`・`posting.py`・`admin_actions.py`・`web.py`・`responses.py`・`settings.py`・`commands.py`） |
 | `cogs/sticky_roles.py` | スティッキーロール: 退出→再参加したメンバーに、許可されたロールを自動で復元する（既定 OFF） | `/stickyroles`（パネル）`/stickyroles status` `toggle` `mode` `allow` `exclude` `retention` `restore`（すべて `manage_guild`。対象ロールの設定・有効化・手動復元は `manage_roles` と Bot の `manage_roles` も確認） | あり（ON/OFF Button `stickyroles:toggle`） | 依存: `services/sticky_roles`・`services/guild_settings`・`services/logging`（`sticky_role_admin_action` / `sticky_role_restore`）。ギルドごとの opt-in（既定 OFF）。`selected`（対象ロールだけ）/`all_safe`（除外ロールを除く安全なロールすべて）の 2 モードと保持日数（1〜90 日）。`@everyone`・`managed`・Bot の最上位ロール以上・危険な権限・危険なチャンネル上書き・予約ロール（管理者/Mod・除外・隔離）は設定・保存・復元のすべてで再検証して復元しない。隔離中・タイムアウト中のメンバーは退出時に保存しない（処置逃れの防止）。`Forbidden`・HTTP エラー・削除済みロールでも再参加処理を落とさず警告ログと監査ログに残す（一時的な失敗・隔離による中断分は再試行用に保存し直し、`/stickyroles restore` でやり直せる）。`all_safe` の有効化・有効中の切替・手動復元は管理者または Bot 以上の階層の実行者に限る。1 時間ごとに期限切れの保存を掃除する |
 | `cogs/starboard.py` | スターボード: リアクション（既定 ⭐）を集めたメッセージを、指定した転載先チャンネルへ Embed で紹介する | `.!starboard`（引数なし）`/starboard status` `toggle` `channel` `threshold` `emoji` `allow` `disallow` `list`（すべて `administrator`） | なし（確認ボタンを使わない） | 依存: `services/starboard`・`services/logging`（設定・管理操作の監査記録）。ギルドごとの opt-in（既定 OFF）。転載対象は明示許可制で、許可の設定時・リアクション受信時・転載の実行直前に公開（`@everyone` が閲覧可能）かつ非 NSFW かを検証。自己スターと Bot は数えず、転載は 1 メッセージ 1 件（メッセージ単位ロック＋DB の確保 → 記録）。送信はすべて `AllowedMentions.none()` |
+| `cogs/counters.py` | サーバー統計カウンター: チャンネル名にメンバー数・オンライン数・Bot 数などを自動表示する（既定 OFF・1 ギルド最大 5 個・最短 10 分間隔） | `.!counter`（引数なし）`/counter list` `add` `remove` `toggle` `update`（すべて `manage_guild`） | なし（確認ボタンを使わない） | 依存: `services/counters`・`services/logging`（管理操作・自動停止の監査記録）。ギルドごとの明示 opt-in（既定 OFF）。値が変わったときだけ `channel.edit` を呼び、同じチャンネルへの編集は前回から 10 分経つまで見送る（レート制限厳守）。429/HTTP エラー・`Forbidden` は記録して次回に回し、連続 3 回失敗したら自動停止する。`web/routes/counters.py`（`/guilds/{id}/counters`）と同じ設定を共有 |
 | `cogs/antiraid/` | 荒らし対策: Heat 式アンチスパム（ソルト対策・分散スパム）・JoinGate・`/panic`（Discord 純正 Incident Actions の招待一時停止・DM 制限に対応）・Anti-Nuke・不正な Bot 追加/外部 Bot・Webhook 監視 | `/panic on` `/panic off` `/panic incident` `/antiraid status` `/antibot` | あり（検知ログの誤検知解除 Button・緊急ロックダウン確認/解除パネル） | 依存: `services/heat`・`antispam`・`raid`・`antinuke`・`bot_guard`・`detections`・`lockdown`・`slowmode`・`view_state`・`punishment_notice`。処罰時は対象へ理由付き DM。隔離ロールの付与直前にも危険権限・チャンネル上書き・Bot 階層を再検証し、不適合ならタイムアウトで代用。不正な Bot 追加は監査ログの対象 ID 一致（今回の参加時刻以降）で実行者を特定し、オーナー・管理者（`administrator` / `manage_guild`）・管理者/Mod ロール・除外ロールだけを正規として通す。許可外の Bot 本体は実行者を特定できなくても停止し、実行者へのタイムアウト・ロール剥離は特定できたときだけ行う。構成: `cogs/antiraid/` パッケージ（`__init__.py`＝エントリポイント兼再輸出・`cog.py`・`base.py`・`constants.py`・`helpers.py`・`embeds.py`・`views_release.py`・`panic.py`・`slowmode_restore.py`・`notifications.py`・`bot_add_guard.py`・`webhook_guard.py`・`actions.py`・`ai_review.py`・`spam.py`・`join_guard.py`・`anti_nuke.py`・`commands.py`）。 |
 | `cogs/radar.py` | サーバー防衛レーダー（第 1 弾）: 新規参加者のシグナルを根拠付きで集約・スコア化し、確信度バンド（低 / 中 / 高）ごとの動作（記録のみ / 要確認キュー / 追加の認証 / 隔離 / タイムアウト）を設定する | `/radar`（パネル）`/radar panel` `/radar status` `/radar queue` `/radar preset` `/radar shadow` `/radar band`（すべて `manage_guild`） | あり（設定パネル・プリセット Select・要確認キューの承認 / 問題なし / 詳細根拠 Button・バンド編集 Modal） | 依存: `services/defense_radar`・`services/guild_settings`・`services/lockdown`（優先順位）・`services/verify`（優先順位）・`services/logging` は使わず `radar_audit_logs`。**既定は無効（明示 opt-in）＋シャドウ運用**で、シャドウ中は記録・キュー・フィードバックのみ（自動処置なし）。**自動キック / 自動 BAN は無い**。優先順位は `antiraid` ロックダウン ＞ `verify` ＞ 防衛レーダー ＞ 警告エスカレーションで、上の機能が動いている間は証拠の追記だけ。同じユーザー・同じ時間窓は 1 件のインシデントに集約し（一意索引）、隔離 / タイムアウト中は時間を積み増さない。パネル・キューのボタンは `message_id` からインシデントを引く（`custom_id` に動的な値を埋めない）。設定は Web の `/guilds/{id}/radar` と同じ |
 | `cogs/rolepanel/` | ロールパネル: セレクトでロールを付け外しするパネルと設定管理 | `/rolepanel` `/rolepanel create` `/rolepanel add` `/rolepanel remove` `/rolepanel edit` `/rolepanel delete` `/rolepanel repost` `/rolepanel list` | あり（ロール選択セレクト・表示更新 Button・所持ロール確認 Button） | 依存: `services/rolepanel`。パネルごとの専用ID（Embed 左下）で操作し、`panel_id` はオートコンプリート対応。複数選択は選んだ全ロールを一括処理。階層不足は「Bot のロールを上へ」と具体的に案内。付与の直前に管理者/除外/隔離ロール・危険権限・チャンネル権限の上書き（非公開チャンネル閲覧など）を再検証して配らない。`create` のロール省略時は実行者限定の `RoleSelect`、確定時に全ロールを再検証。構成: `cogs/rolepanel/` パッケージ（`__init__.py`＝エントリポイント兼再輸出・`cog.py`・`base.py`・`constants.py`・`helpers.py`・`permissions.py`・`validation.py`・`embeds.py`・`views.py`・`autocomplete.py`・`locks.py`・`commands_group.py`・`commands_create.py`・`commands_roles.py`・`commands_lifecycle.py`・`views_create.py`・`views_delete.py`・`views_edit.py`） |
@@ -582,6 +583,39 @@
 - **管理操作の記録**: 設定変更は `starboard_config.updated_by` / `updated_at` を更新し、監査ログが ON なら `settings_update`、許可・解除は `starboard_admin_action` に残す。
 - **返信の見え方**: 管理向けの返信はスラッシュでは実行者だけに表示し、`.!` 実行では通常の返信になる。
 
+
+## cogs/counters.py — サーバー統計カウンター
+
+- **機能概要**: ボイスチャンネル（推奨）などのチャンネル名に、メンバー数・人間のメンバー数・Bot 数・オンライン数・ブースト数・チャンネル数・ロール数を自動表示する。ギルドごとの明示 opt-in（既定 OFF）で、`/counter toggle state:on` か Web ダッシュボードで ON にしたギルドだけ、登録したカウンターの名前を更新する。
+- **ロード方法**: 常時ロード。永続 View は持たない（確認ボタンを使わないため）。`cog_load` / `on_ready` で 60 秒ごとの `tasks.loop`（`counter_loop`）を開始し、`cog_unload` で停止する。
+- **依存**: `services/counters`・`services/logging`（管理操作・失敗・自動停止の監査記録）。
+
+### コマンド
+
+| コマンド | 種別 | 権限 | 説明 | 主な引数 |
+| --- | --- | --- | --- | --- |
+| `.!counter`（引数なし） | ハイブリッド（引数なしは `.!` のみ。スラッシュは `list` を使う） | `manage_guild` | 状態と登録済みカウンターの一覧を表示 | なし |
+| `/counter list` | ハイブリッド | `manage_guild` | 状態・更新間隔・各カウンターの現在値プレビュー・直近の結果・エラーを表示 | なし |
+| `/counter add` | ハイブリッド | `manage_guild`＋`manage_channels`（対象チャンネルの管理権限も確認）＋Bot に `manage_channels` | カウンターを追加（最大 5 個・同じチャンネルは 1 個）。**そのチャンネル名が上書きされる警告**を表示し、ギルドが OFF ならその旨を添える | `channel`（必須）`kind`（必須・7 種類）`template`（任意・既定テンプレート） |
+| `/counter remove` | ハイブリッド | `manage_guild` | カウンターを削除（チャンネル名はそのまま残る） | `channel`（必須） |
+| `/counter toggle` | ハイブリッド | `manage_guild`＋`manage_channels`（`channel` 指定時はそのチャンネルの管理権限も確認）＋Bot に `manage_channels` | ON/OFF を切替（`channel` 省略でギルド全体、指定でそのカウンターだけ。`state` 省略で反転） | `state`（任意・on/off）`channel`（任意） |
+| `/counter update` | ハイブリッド | `manage_guild`＋`manage_channels`（`channel` 指定時はそのチャンネルの管理権限も確認）＋Bot に `manage_channels` | 今すぐ確認・更新する（同じチャンネルへの編集は前回から 10 分経つまで見送る） | `channel`（任意） |
+
+### 永続 View
+
+なし（設定は SQLite に保存し、確認ボタンを使わない）。
+
+### 備考
+
+- **opt-in と既定 OFF**: `counter_config` が無い・OFF のギルドでは、ループも手動更新も何もしない。カウンターを追加しただけではギルド全体は OFF のまま（明示的に ON にする）。
+- **レート制限の厳守**: 更新間隔は最短 10 分（既定 15 分・`counter_config.interval_seconds`）。値が変わったときだけ `channel.edit(name=...)` を呼び、同じチャンネルへの編集は前回の編集から 10 分経つまで見送る（`services/counters.edit_cooldown_remaining()`）。ギルドごとのロックでループとコマンドの同時更新を直列化する。1 チャンネルだけを指定した手動更新では、ギルド全体の定期確認の時刻を進めない。
+- **名前の比較と Discord の正規化**: テキスト・お知らせ・フォーラムのチャンネルは Discord が名前を正規化（小文字・空白→ハイフン等）して保存する。編集成功時は `channel.edit()` が返した実際の名前を `last_name` に記録し、値が前回と同じで今の名前がその `last_name`（または描画した名前）と一致すれば編集しない。手動で改名された場合は次の確認でカウンターの名前に戻す。
+- **現在値プレビュー**: 更新ループが集めた値を `web_stats()` のメモリキャッシュに持ち、`bridge_snapshot` は全ギルドのメンバーを数え直さずにこれだけを `counter_stats` として載せる（値が無いギルドは Web 側で「前回の値」と表示）。
+- **失敗と自動停止**: チャンネルの削除・種類違い・Bot の「チャンネルの管理」権限不足・`Forbidden`・`NotFound`・HTTP エラー（429 を含む）はログに記録し、連続失敗回数を数える。3 回連続で失敗したらそのカウンターを自動停止（`enabled=0`・`auto_disabled=1`）し、`/counter toggle` か Web で再開できる（再開で失敗回数とエラーをリセット）。自動停止後に OFF を送っても失敗回数・自動停止・理由は消さない（OFF への変更では診断の手がかりを残し、ON に戻すときだけリセット）。詳細監査ログが ON のギルドでは、最初の失敗と自動停止を `counter_error` として記録する。
+- **オンライン数**: キャッシュ（`approximate_presence_count`）に無ければ、オンラインのカウンターがあるギルドで `fetch_guild(with_counts=True)` を 1 回だけ呼ぶ。取得できなければ 0 人と表示せず失敗として記録する。
+- **送信・返信**: すべて `allowed_mentions=discord.AllowedMentions.none()`。利用者由来の文字列（エラー・テンプレート）は `_safe_text`（エスケープ）と長さ制限を通す。
+- **管理操作の記録**: 追加・削除・ON/OFF・変更は、詳細監査ログが ON のギルドで `counter_admin_action` に記録する（Web は `dashboard_audit_logs` にも残す）。
+- **Web との関係**: `web/routes/counters.py`（`/guilds/{id}/counters`）が同じ `services/counters` を使う。Bot 起動中のチャンネル確認は `main.web_action` の `counters.check_channel` がこの Cog の `web_channel_problem()` を呼ぶ。現在値プレビューは `bridge_snapshot` の `counter_stats`（`cogs/ui.counter_stats_snapshot()`）を使う。
 
 ## cogs/antiraid/ — 荒らし対策
 

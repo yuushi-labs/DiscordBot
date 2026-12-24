@@ -23,6 +23,9 @@ from services import (
     role_validation,
     settings_validation,
 )
+from services import (
+    counters as counters_service,
+)
 from services.database import Database
 from services.settings_validation import (
     require_id_list as _require_int_list,
@@ -228,6 +231,12 @@ STARBOARD_LABELS = {
     "emoji": "数える絵文字",
     "threshold": "必要なスター数",
 }
+COUNTER_LABELS = {
+    "enabled": "統計カウンター",
+    "interval_seconds": "更新間隔",
+    "kind": "種類",
+    "template": "テンプレート",
+}
 STICKY_LABELS = {
     "enabled": "固定メッセージ",
     "debounce_seconds": "再投稿までの待ち時間",
@@ -336,6 +345,26 @@ def category_channels(guild_id: int) -> list[dict[str, Any]]:
         item
         for item in _snapshot_channels(guild_id)
         if str(item.get("type")) == "category" and channel_id_of(item) is not None
+    ]
+
+
+def counter_channels(guild_id: int) -> list[dict[str, Any]]:
+    """統計カウンターに使えるチャンネル（ボイスを先頭に、種別ラベル付きで返す）。"""
+    order = {"voice": 0, "stage_voice": 1, "text": 2, "news": 3, "forum": 4}
+    items = [
+        item
+        for item in _snapshot_channels(guild_id)
+        if str(item.get("type")) in counters_service.SUPPORTED_CHANNEL_TYPES and channel_id_of(item) is not None
+    ]
+    items.sort(key=lambda item: (order.get(str(item.get("type")), 9), str(item.get("name") or "")))
+    return [
+        {
+            "id": channel_id_of(item),
+            "name": str(item.get("name") or ""),
+            "type": str(item.get("type")),
+            "type_label": counters_service.CHANNEL_TYPE_LABELS.get(str(item.get("type")), "チャンネル"),
+        }
+        for item in items
     ]
 
 

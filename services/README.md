@@ -3,7 +3,7 @@
 **Discord 側の Cog と、将来の Web ダッシュボード（`web/`）の両方から使う共通ロジックを置く場所です。**
 
 
-> 第 1 弾・第 2 弾・第 3 弾（UX 改良と Web ダッシュボード）・第 4 弾（口コミ改善の追加対応）・第 5 弾（自己再起動 / 一般コマンドの ephemeral 設定）・第 6 弾（サーバーサイドセッション / ダッシュボード改善）・第 7 弾（Jev AI モデレーション）・第 8 弾（詳細監査ログ）・第 9 弾（レベル・XP）・第 10 弾（スティッキーメッセージ `sticky`）・第 11 弾の第 1 段階（サーバー構成バックアップ `backup`）・バックアップ第 2 段階（ドライラン差分表示）・バックアップ第 3 段階（安全モード復元）・第 11 弾の第 2 段階（不正 Bot 追加・外部 Bot/Webhook 監視 `bot_guard`）・第 13 弾（スターボード `starboard`）・分散スパム（クロスユーザー連投）とソルト対策・UX 第 4 弾（スティッキーの Embed 化・チケットパネルの本文編集）・第 15 弾（認証パネル `verify`）・第 16 弾（自動ボイスチャンネル `tempvoice`）・第 17 弾（タグ・抽選の Web 化と定期アナウンス `announce`）・第 18 弾（警告の累積オート処置 `warn_escalation`）・第 19 弾（`/setup` 司令塔 第 1 弾＝機能カタログ `setup_catalog`・一括プリフライト `setup_preflight`・ID 記録と理由残留 `setup_state`）・第 20 弾（サーバー防衛レーダー `defense_radar` 第 1 弾）・第 22 弾（スティッキーロール `sticky_roles`）に合わせて更新済み（**スキーマ v34**・68 テーブル。v20 は `rolepanel_panels.short_id`、v21 は `backup_restore_links`、v22 は `ticket_panels.title` / `description` の追加、v23 は `verify_settings` / `verify_challenges`、v24 は `tempvoice_settings` / `temp_voice_channels`、v25 は `announcements` の追加、v26 は `announcements.revision` / `last_sent_slot` の追加、v27 は `warn_rules` / `warn_rule_firings` の追加、v28 は `setup_assets` / `setup_blocked` の追加、v29 は `radar_settings` / `radar_bands` / `radar_incidents` / `radar_evidence` / `radar_join_events` / `radar_releases` / `radar_audit_logs` の追加、v30 は `suggestion_settings` / `suggestions` / `suggestion_votes` の追加、v31 は `rolepanel_panels.updated_at` の追加、v32 は `radar_network_settings` / `radar_network_signals` / `radar_network_appeals` / `radar_network_audit_logs` の追加、v33 は `guild_settings.panic_incident_actions_enabled` / `panic_incident_actions_hours` と `lockdowns.incident_actions` の追加、v34 は `sticky_role_settings` / `sticky_role_snapshots` の追加）。サービスを追加・変更・削除したら、**同一コミット / PR 内で**このファイルを更新してください（[`../AGENTS.md`](../AGENTS.md) 第 1 章・第 2 章）。
+> 第 1 弾・第 2 弾・第 3 弾（UX 改良と Web ダッシュボード）・第 4 弾（口コミ改善の追加対応）・第 5 弾（自己再起動 / 一般コマンドの ephemeral 設定）・第 6 弾（サーバーサイドセッション / ダッシュボード改善）・第 7 弾（Jev AI モデレーション）・第 8 弾（詳細監査ログ）・第 9 弾（レベル・XP）・第 10 弾（スティッキーメッセージ `sticky`）・第 11 弾の第 1 段階（サーバー構成バックアップ `backup`）・バックアップ第 2 段階（ドライラン差分表示）・バックアップ第 3 段階（安全モード復元）・第 11 弾の第 2 段階（不正 Bot 追加・外部 Bot/Webhook 監視 `bot_guard`）・第 13 弾（スターボード `starboard`）・分散スパム（クロスユーザー連投）とソルト対策・UX 第 4 弾（スティッキーの Embed 化・チケットパネルの本文編集）・第 15 弾（認証パネル `verify`）・第 16 弾（自動ボイスチャンネル `tempvoice`）・第 17 弾（タグ・抽選の Web 化と定期アナウンス `announce`）・第 18 弾（警告の累積オート処置 `warn_escalation`）・第 19 弾（`/setup` 司令塔 第 1 弾＝機能カタログ `setup_catalog`・一括プリフライト `setup_preflight`・ID 記録と理由残留 `setup_state`）・第 20 弾（サーバー防衛レーダー `defense_radar` 第 1 弾）・第 22 弾（スティッキーロール `sticky_roles`）・第 23 弾（サーバー統計カウンター `counters`）に合わせて更新済み（**スキーマ v35**・70 テーブル。v20 は `rolepanel_panels.short_id`、v21 は `backup_restore_links`、v22 は `ticket_panels.title` / `description` の追加、v23 は `verify_settings` / `verify_challenges`、v24 は `tempvoice_settings` / `temp_voice_channels`、v25 は `announcements` の追加、v26 は `announcements.revision` / `last_sent_slot` の追加、v27 は `warn_rules` / `warn_rule_firings` の追加、v28 は `setup_assets` / `setup_blocked` の追加、v29 は `radar_settings` / `radar_bands` / `radar_incidents` / `radar_evidence` / `radar_join_events` / `radar_releases` / `radar_audit_logs` の追加、v30 は `suggestion_settings` / `suggestions` / `suggestion_votes` の追加、v31 は `rolepanel_panels.updated_at` の追加、v32 は `radar_network_settings` / `radar_network_signals` / `radar_network_appeals` / `radar_network_audit_logs` の追加、v33 は `guild_settings.panic_incident_actions_enabled` / `panic_incident_actions_hours` と `lockdowns.incident_actions` の追加、v34 は `sticky_role_settings` / `sticky_role_snapshots` の追加、v35 は `counter_config` / `stat_counters` の追加）。サービスを追加・変更・削除したら、**同一コミット / PR 内で**このファイルを更新してください（[`../AGENTS.md`](../AGENTS.md) 第 1 章・第 2 章）。
 
 
 ## この層に置くもの
@@ -40,7 +40,7 @@
 
 | ファイルパス | 機能概要 | 主に扱うテーブル | 利用元（Cog / Web） | 備考 |
 | --- | --- | --- | --- | --- |
-| `services/database.py` | SQLite 接続・PRAGMA・マイグレーション・トランザクション・`VACUUM INTO` バックアップ | 全テーブル / `schema_version` | 全 Cog / Web | 接続の唯一の入口（スキーマ v34）。`backup_to()` は独立した接続で実行し、共有の書き込みロックを長時間占有しない |
+| `services/database.py` | SQLite 接続・PRAGMA・マイグレーション・トランザクション・`VACUUM INTO` バックアップ | 全テーブル / `schema_version` | 全 Cog / Web | 接続の唯一の入口（スキーマ v35）。`backup_to()` は独立した接続で実行し、共有の書き込みロックを長時間占有しない |
 | `services/revision.py` | 同時編集の世代（`revision`）の正規化・欠落（`absent`）の表現・競合例外 `RevisionConflict` | なし | `services/guild_settings.py` / `services/welcome.py` / `services/rolepanel.py` / Web | Discord 非依存。revision の比較は各サービスの書き込みトランザクション内で行う |
 | `services/update.py` | 自己更新（`git pull --ff-only` の実行と結果分類、`requirements*.txt` / `constraints.txt` 変更時の `pip install`、`.env.example` に増えた項目の `.env` への自動追記） | なし | `cogs/owner.py`（`/update`）・`main.py`（起動時の `sync_env_at_startup()`） | Discord 非依存。失敗理由を日本語に分類し、成功時だけ再起動する。`.env` は既存の値を変えず、差分が無ければ書き換えない |
 | `services/bot_bridge.py` | Bot → Web のスナップショット（ギルド名・チャンネル（`type` / `private` / `nsfw` / `restricted`）・ロール・レイテンシ・稼働時間・ゲートウェイ接続）と、Web → Bot の**操作ランナー**（`backup.create`・`config.changed`）。**鮮度付きの稼働状態 `snapshot_status()`**（更新が 90 秒超で `stale: True`・実効 `ready: False`、ゲートウェイ切断も `ready: False`）。`discord` 非依存 | なし（メモリ） | `main.py` / `web/` | 同一プロセスで動く Web が Bot のライブ状態を参照し、ライブ状態が要る操作（手動バックアップの作成）と設定キャッシュの破棄を Bot 側で実行するためのブリッジ。Bot 未起動のときは `BotUnavailable` |
@@ -62,6 +62,7 @@
 | `services/sticky.py` | スティッキーメッセージ（チャンネル下部に残る固定メッセージ）の設定（opt-in 既定 OFF・デバウンス・再投稿間隔の下限）、チャンネルごとの登録・削除・一時停止、再投稿の判定（最新メッセージが自分か・間隔の残り）、投稿 ID の compare-and-set | `sticky_config` / `sticky_messages` | `cogs/sticky/` / `web/`（機能設定の固定メッセージ画面） | Discord 非依存。送信・削除は Cog 側。`record_post()` は読んだ時点の `last_message_id` が一致したときだけ記録する（`expected_created_at` を渡したときは登録の世代 `created_at` も照合。Cog は毎回渡す）。世代が違う場合は作り直された登録なので記録せず、呼び出し側が自分が貼った 1 件を取り消す。`remove_sticky()` も `expected_created_at` を渡したときだけ世代を照合する（Cog は確認画面の世代を渡す）。`set_paused()` は自動停止の理由（`paused_reason`）を残し、再開で消す |
 | `services/sticky_roles.py` | スティッキーロール（退出→再参加時のロール自動復元）の設定（opt-in 既定 OFF・対象モード `selected` / `all_safe`・対象/除外ロール・保持日数 1〜90 日）と、退出時のスナップショットの保存・取得・消費（`take_snapshot`）・期限切れ掃除・件数上限、復元してよいロールを選ぶ純粋関数 `select_role_ids` | `sticky_role_settings` / `sticky_role_snapshots` | `cogs/sticky_roles.py` / `web/`（機能設定のスティッキーロール画面） | Discord 非依存。ロールの安全性（危険権限・チャンネル上書き・Bot 階層・予約ロール）の判定は Cog と `role_validation` が行う。`update_settings` は `revision`・`expect_role_ids`・`expect_enabled` をトランザクション内で照合する |
 | `services/starboard.py` | スターボード（リアクションを集めたメッセージの転載）の設定（opt-in 既定 OFF・転載先・絵文字・しきい値）、転載対象の明示許可、スターの記録（1 人 1 票・自己スターと Bot の除外）、転載の確保 → 記録（二重投稿の防止） | `starboard_config` / `starboard_channels` / `starboard_stars` / `starboard_entries` | `cogs/starboard.py` / `web/`（機能設定のスターボード画面） | Discord 非依存。公開・非 NSFW の判定は Cog が `channel_problem()` に真偽値を渡して行う。`claim_post()` は未登録なら「送信中」の行を作り、`CLAIM_STALE_SECONDS` を過ぎた送信中は取り直す。`complete_post()` は `board_message_id IS NULL` のときだけ記録する（二重転載を防ぐ） |
+| `services/counters.py` | サーバー統計カウンター（チャンネル名にメンバー数・オンライン数・Bot 数などを自動表示）の設定（opt-in 既定 OFF・更新間隔 10〜1440 分・`revision`）、カウンターの CRUD（最大 5 個・同じチャンネルは 1 個）、テンプレートの検証と桁区切りの整形、更新結果の記録（失敗回数・自動停止）、編集クールダウンの計算 | `counter_config` / `stat_counters` | `cogs/counters.py` / `web/`（機能設定の統計カウンター画面） | Discord 非依存。`render_name()` は `{count}` を桁区切りにし、100 文字を超えるときは数値を切らずに周囲の文字を詰める。`edit_cooldown_remaining()` で同じチャンネルへの編集を最短 10 分（`MIN_INTERVAL_SECONDS=600`）に制限し、`mark_failure()` は連続 3 回で自動停止する。`set_counter_enabled(..., False)` は失敗回数・自動停止・理由を消さず（ON に戻すときだけリセット）、`revision` で同時編集を検出する |
 | `services/heat.py` | Heat の加算・減衰・段階決定・プリセットしきい値。数値上書きの上限（`MAX_DECAY_PER_MINUTE` / `MAX_WEIGHT` / `MAX_THRESHOLD`）を保存層・`/setup` Modal・Web で共有 | `heat_state` | `cogs/antiraid/` / `cogs/setup/` / Web | `Stage`（`none`〜`ban`） |
 | `services/antispam.py` | メッセージ 1 件のスパムシグナル（招待・リンク・メンション・絵文字・連投・類似文）と、末尾ソルト（ランダム文字列）を除いた核の類似判定、チャンネル単位の複数人分散スパム（クロスユーザー連投）— 純粋関数 | なし | `cogs/antiraid/` / Web | Discord 非依存。短文は厳しい閾値（0.9）のまま、核が長いときだけ緩い閾値（0.8）を使う |
 | `services/raid.py` | 参加急増（レイド）判定・JoinGate 条件判定 — 純粋関数 | なし | `cogs/antiraid/` / Web | Discord 非依存 |
@@ -98,7 +99,7 @@
 | `services/info.py` | DB 応答時間・処罰件数の集計・稼働時間の表示 | `punishments`（読取） | `cogs/info.py` / Web | `/ping` `/userinfo` 用 |
 
 
-## テーブル対応（スキーマ v34・68 テーブル）
+## テーブル対応（スキーマ v35・70 テーブル）
 
 
 | テーブル | 所有サービス | 用途 |
@@ -124,6 +125,8 @@
 | `starboard_channels` | `services/starboard.py` | 転載対象として明示許可されたチャンネル（ギルド＋チャンネルが主キー。許可した人・時刻） |
 | `starboard_stars` | `services/starboard.py` | 誰がどのメッセージに付けたスターか（ギルド＋メッセージ＋ユーザー＋絵文字＋リアクションの種類が主キー。集計は人を重複なく数える） |
 | `starboard_entries` | `services/starboard.py` | 1 メッセージの転載記録（ギルド＋メッセージが主キー。転載先と転載メッセージ ID・スター数・所有トークン `claim_token`・試行時刻 `attempt_at` と試行時の転載先 `pending_channel_id`。`board_message_id` が NULL の間は送信中） |
+| `counter_config` | `services/counters.py` | ギルドごとの統計カウンター設定（ON/OFF・更新間隔（秒・既定 900・最短 600）・同時編集の世代 `revision`・最終変更者） |
+| `stat_counters` | `services/counters.py` | 登録済みのカウンター（ギルド＋チャンネルが一意。種類・テンプレート・有効/自動停止・直近の値/名前/確認時刻/編集時刻・エラー・連続失敗回数・作成者） |
 | `punishments` | `services/moderation.py` | 警告・処罰履歴（`message_id` で確認メッセージと紐づけ） |
 | `warn_rules` | `services/warn_escalation.py` | 警告の累積ルール（ギルド＋しきい値が一意。対象期間 `window_days`（0 は全期間）・処置 `action`・タイムアウトの長さ・理由・ON/OFF・発動回数・最終発動・設定の世代 `revision`・作成/更新者） |
 | `warn_rule_firings` | `services/warn_escalation.py` | 発動の記録（ギルド＋ルール＋ユーザーが一意＝同じ段階を二度発動しない。`claimed` → `applied`（実行済み）/ `skipped`（見送り・恒久）/ `failed`（処置が飛んでいないことが確実な失敗）/ `uncertain`（結果不明・自動再試行禁止・手動確認）と理由。`failed` は部分索引の対象外で次の警告で 1 回だけやり直す。`uncertain` は同じ段階を二度確保できず、スタッフが Discord 側（タイムアウト・退出・BAN の有無）や `/history` で確認してから手で対応する） |
@@ -191,7 +194,7 @@
 | `await close()` | 接続を閉じる |
 | `conn` | `aiosqlite.Connection`（未接続なら例外） |
 | `connected` | 接続済みかどうか |
-| `await schema_version()` | 現在のスキーマバージョン（v34。最新は `services/database.py` の `SCHEMA_VERSION`） |
+| `await schema_version()` | 現在のスキーマバージョン（v35。最新は `services/database.py` の `SCHEMA_VERSION`） |
 | `await pragma(name)` | PRAGMA の値を文字列で取得 |
 | `await backup_to(path)` | WAL 中の DB を 1 ファイルへ複製 |
 | `transaction()` | 接続単位で排他した書き込みトランザクション。`async with db.transaction() as conn:` で `BEGIN IMMEDIATE` 〜 `commit()` / `rollback()` を 1 本のロックで直列化する（内部で `commit()` するサービス関数の書き込みは巻き戻せない点に注意） |
@@ -336,6 +339,31 @@
 
 - 公開定数: `DEFAULT_EMOJI="⭐"` / `DEFAULT_THRESHOLD=3` / `MIN_THRESHOLD=1` / `MAX_THRESHOLD=25` / `MAX_ALLOWED_CHANNELS=50` / `MAX_CONTENT_LENGTH=1500` / `MAX_IMAGES=4` / `CLAIM_STALE_SECONDS=300`。
 - `discord` を import しない。エスケープ（`escape_mentions` / `escape_markdown`）と Embed の組み立ては Cog 側で行う。
+
+## services/counters.py — サーバー統計カウンター
+
+- **機能概要**: チャンネル名（ボイスチャンネル推奨）にメンバー数・人間のメンバー数・Bot 数・オンライン数・ブースト数・チャンネル数・ロール数を自動表示する機能の設定・カウンター管理・値の整形。ギルドごとの明示 opt-in（既定 OFF）で、OFF のギルドでは何もしない。1 ギルド最大 5 個・同じチャンネルは 1 個。
+- **利用元**: `cogs/counters.py` / `web/routes/counters.py`。
+- **扱うテーブル**: `counter_config` / `stat_counters`。
+- **既定**: OFF・更新間隔 900 秒（15 分）・最短 600 秒（10 分）・最大 86400 秒（24 時間）。テンプレートは `{count}` を 1 つ以上含む 100 文字以内（改行・制御文字不可）。
+- **レート制限**: Discord のチャンネル名編集は概ね 10 分に 2 回まで。値が変わったときだけ `channel.edit` を呼び、同じチャンネルへの編集は前回の編集から 10 分経つまで見送る（`edit_cooldown_remaining()`）。連続 3 回失敗したら自動停止（`enabled=0`・`auto_disabled=1`）。
+
+### 公開関数
+
+| 関数 | 説明 | 主な引数 / 戻り値 |
+| --- | --- | --- |
+| `validate_kind(value)` / `kind_label(kind)` | 種類（`members` / `humans` / `bots` / `online` / `boosts` / `channels` / `roles`）の検証・日本語名 | → `str` |
+| `validate_template(value)` / `render_name(template, value)` / `sanitize_channel_name(value)` | テンプレートの検証（`{count}` 必須・100 文字以内・改行不可）と、値を桁区切りにしてチャンネル名（100 文字以内）に整形 — 純粋関数 | → `str` |
+| `validate_interval_seconds(value)` / `validate_interval_minutes(value)` / `interval_minutes(seconds)` / `format_interval(seconds)` | 更新間隔の検証（秒・分）と表示 | → `int` / `str` |
+| `channel_type_problem(channel_type)` / `stats_from_snapshot(snapshot)` | カウンターに使えるチャンネル種別か・Web の現在値プレビュー用にスナップショットから値を取り出す — 純粋関数 | → `str \| None` / `dict[str, int \| None]` |
+| `edit_cooldown_remaining(counter, *, now)` | 同じチャンネルを次に編集してよいまでの残り秒数（0 なら編集可）— 純粋関数 | → `int` |
+| `get_config` / `save_config` / `enabled_configs` | 設定の取得（未保存は既定値）・部分更新（`expected_revision` で同時編集を検出）・ON のギルド一覧 | → `CounterConfig` / `tuple[CounterConfig, dict]` / `list[CounterConfig]` |
+| `list_counters` / `get_counter` / `count_counters` | カウンターの一覧・チャンネル指定の取得・件数 | → `list[Counter]` / `Counter \| None` / `int` |
+| `add_counter` / `update_counter` / `set_counter_enabled` / `remove_counter` | 追加（上限・重複・入力検証）・変更・個別 ON/OFF（ON で失敗回数と自動停止をリセット）・削除。どれも `counter_config.revision` を +1 する | → `Counter` / `tuple[Counter, dict]` / `bool` |
+| `mark_checked` / `mark_observed` / `mark_edited` / `mark_failure` | 更新結果の記録（変更なし・レート制限で見送り（確認時刻だけ更新）・編集成功（Discord が返した実際の名前を保存）・失敗）。`mark_failure()` は連続失敗回数を数え、上限で自動停止して `(Counter, 自動停止したか)` を返す | → `None` / `tuple[Counter \| None, bool]` |
+
+- 公開定数: `MAX_COUNTERS_PER_GUILD=5` / `MIN_INTERVAL_SECONDS=600` / `DEFAULT_INTERVAL_SECONDS=900` / `MAX_INTERVAL_SECONDS=86400` / `MAX_TEMPLATE_LENGTH=100` / `MAX_NAME_LENGTH=100` / `MAX_CONSECUTIVE_FAILURES=3` / `KINDS` / `DEFAULT_TEMPLATES` / `SUPPORTED_CHANNEL_TYPES`。
+- `discord` を import しない。チャンネル編集・権限判定・Embed・コマンドは Cog 側で行う。
 
 ## services/heat.py — Heat 計算
 
