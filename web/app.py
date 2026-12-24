@@ -92,6 +92,7 @@ from web.routes.engagement import create_router as create_engagement_router
 from web.routes.features import create_router as create_features_router
 from web.routes.filter import create_router as create_filter_router
 from web.routes.giveaway import create_router as create_giveaway_router
+from web.routes.invites import create_router as create_invites_router
 from web.routes.logging import create_router as create_logging_router
 from web.routes.logs import create_router as create_logs_router
 from web.routes.overview import create_router as create_overview_router
@@ -330,6 +331,7 @@ def create_app(
     app.include_router(create_logging_router(deps))
     app.include_router(create_engagement_router(deps))
     app.include_router(create_counters_router(deps))
+    app.include_router(create_invites_router(deps))
     app.include_router(create_verify_router(deps))
     app.include_router(create_tempvoice_router(deps))
     app.include_router(create_tags_router(deps))

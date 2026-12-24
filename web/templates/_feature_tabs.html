@@ -15,6 +15,7 @@
   'radar': '📡 防衛レーダー',
   'suggestions': '📝 匿名目安箱',
   'counters': '📊 統計カウンター',
+  'invites': '📨 招待トラッカー',
 } %}
 <details class="feature-picker">
   <summary class="feature-picker-summary">
@@ -37,6 +38,7 @@
       <a class="{{ 'active' if active == 'suggestions' }}" href="/guilds/{{ guild.id }}/suggestions" aria-current="{{ 'page' if active == 'suggestions' else 'false' }}">📝 匿名目安箱</a>
       <a class="{{ 'active' if active == 'tempvoice' }}" href="/guilds/{{ guild.id }}/tempvoice" aria-current="{{ 'page' if active == 'tempvoice' else 'false' }}">🔊 自動ボイス</a>
       <a class="{{ 'active' if active == 'counters' }}" href="/guilds/{{ guild.id }}/counters" aria-current="{{ 'page' if active == 'counters' else 'false' }}">📊 統計カウンター</a>
+      <a class="{{ 'active' if active == 'invites' }}" href="/guilds/{{ guild.id }}/invites" aria-current="{{ 'page' if active == 'invites' else 'false' }}">📨 招待トラッカー</a>
     </div>
     <div class="feature-group">
       <p class="feature-group-label">運営・ツール</p>

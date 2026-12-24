@@ -17,7 +17,7 @@ from typing import Any
 
 import aiosqlite
 
-SCHEMA_VERSION = 38
+SCHEMA_VERSION = 39
 
 SCHEMA_V1 = """
 CREATE TABLE IF NOT EXISTS schema_version (
@@ -1387,6 +1387,76 @@ ALTER TABLE guild_settings ADD COLUMN antinuke_extra_punish_enabled INTEGER NOT 
 """
 
 
+# v39: 招待トラッカー（Step 2-⑨）。ギルド単位の opt-in 設定（既定 OFF）・招待コードと uses のキャッシュ・
+# 参加 1 件ごとの帰属結果を保存する。
+# - `invite_tracker_settings`: ON/OFF（既定 0）・通知先の非公開ログチャンネル（任意）・
+#   `fake_days`（この日数以内に退出したら Fake として数える・既定 1・1〜30）・
+#   `new_account_days`（この日数未満で作られたアカウントを新規アカウントの参考指標にする・既定 7・0 で無効・0〜90）・
+#   `baseline_untrusted`（取得失敗や OFF の間に増えた使用数を帰属に使わないための印。次の成功時に基準を作り直す）・
+#   Web とコマンドの同時編集を検出する `revision`・最終変更者。
+# - `invite_cache`: ギルドの招待コードごとの最後の `uses`（差分で使用された招待を特定する）。
+#   キャッシュに無い招待・キャッシュが空のときは推測で帰属しない（unknown）。
+# - `invite_uses`: 参加 1 件ごとの記録。`resolution` は `invite`（招待コードを特定）/
+#   `vanity`（バニティ URL）/ `unknown`（特定できない。理由を `resolution_detail` に保存）。
+#   `state` は `regular`（在籍）/ `left`（退出）/ `fake`（fake_days 以内の短期離脱）。
+SCHEMA_V39 = """
+CREATE TABLE IF NOT EXISTS invite_tracker_settings (
+    guild_id          INTEGER PRIMARY KEY,
+    enabled           INTEGER NOT NULL DEFAULT 0,
+    log_channel_id    INTEGER,
+    fake_days          INTEGER NOT NULL DEFAULT 1,
+    new_account_days   INTEGER NOT NULL DEFAULT 7,
+    baseline_untrusted INTEGER NOT NULL DEFAULT 0,
+    revision           INTEGER NOT NULL DEFAULT 0,
+    updated_at         TEXT    NOT NULL,
+    updated_by         INTEGER
+);
+
+CREATE TABLE IF NOT EXISTS invite_cache (
+    guild_id      INTEGER NOT NULL,
+    code          TEXT    NOT NULL,
+    inviter_id    INTEGER,
+    inviter_name  TEXT,
+    uses          INTEGER NOT NULL DEFAULT 0,
+    max_uses      INTEGER NOT NULL DEFAULT 0,
+    max_age       INTEGER NOT NULL DEFAULT 0,
+    temporary     INTEGER NOT NULL DEFAULT 0,
+    channel_id    INTEGER,
+    created_at    TEXT,
+    updated_at    TEXT    NOT NULL,
+    PRIMARY KEY (guild_id, code)
+);
+
+CREATE TABLE IF NOT EXISTS invite_uses (
+    id                   INTEGER PRIMARY KEY AUTOINCREMENT,
+    guild_id             INTEGER NOT NULL,
+    user_id              INTEGER NOT NULL,
+    user_name            TEXT,
+    account_created_at   TEXT,
+    invite_code          TEXT,
+    inviter_id           INTEGER,
+    inviter_name         TEXT,
+    resolution           TEXT    NOT NULL DEFAULT 'unknown',
+    resolution_detail    TEXT    NOT NULL DEFAULT '',
+    new_account          INTEGER NOT NULL DEFAULT 0,
+    state                TEXT    NOT NULL DEFAULT 'regular',
+    joined_at            TEXT    NOT NULL,
+    left_at              TEXT,
+    created_at           TEXT    NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_invite_uses_guild_joined
+    ON invite_uses (guild_id, joined_at DESC);
+CREATE INDEX IF NOT EXISTS idx_invite_uses_guild_user
+    ON invite_uses (guild_id, user_id, state);
+CREATE INDEX IF NOT EXISTS idx_invite_uses_guild_inviter
+    ON invite_uses (guild_id, inviter_id, state);
+-- 1 人が在籍中（regular）に持てる記録は 1 件だけ（重複した参加イベントでランキングが膨らまないようにする）。
+CREATE UNIQUE INDEX IF NOT EXISTS idx_invite_uses_active
+    ON invite_uses (guild_id, user_id) WHERE state = 'regular';
+"""
+
+
 MIGRATIONS: tuple[tuple[int, str], ...] = (
     (1, SCHEMA_V1),
     (2, SCHEMA_V2),
@@ -1426,6 +1496,7 @@ MIGRATIONS: tuple[tuple[int, str], ...] = (
     (36, SCHEMA_V36),
     (37, SCHEMA_V37),
     (38, SCHEMA_V38),
+    (39, SCHEMA_V39),
 )
 
 

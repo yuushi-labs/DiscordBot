@@ -3,7 +3,7 @@
 **Discord 側の Cog と、将来の Web ダッシュボード（`web/`）の両方から使う共通ロジックを置く場所です。**
 
 
-> 第 1 弾・第 2 弾・第 3 弾（UX 改良と Web ダッシュボード）・第 4 弾（口コミ改善の追加対応）・第 5 弾（自己再起動 / 一般コマンドの ephemeral 設定）・第 6 弾（サーバーサイドセッション / ダッシュボード改善）・第 7 弾（Jev AI モデレーション）・第 8 弾（詳細監査ログ）・第 9 弾（レベル・XP）・第 10 弾（スティッキーメッセージ `sticky`）・第 11 弾の第 1 段階（サーバー構成バックアップ `backup`）・バックアップ第 2 段階（ドライラン差分表示）・バックアップ第 3 段階（安全モード復元）・第 11 弾の第 2 段階（不正 Bot 追加・外部 Bot/Webhook 監視 `bot_guard`）・第 13 弾（スターボード `starboard`）・分散スパム（クロスユーザー連投）とソルト対策・UX 第 4 弾（スティッキーの Embed 化・チケットパネルの本文編集）・第 15 弾（認証パネル `verify`）・第 16 弾（自動ボイスチャンネル `tempvoice`）・第 17 弾（タグ・抽選の Web 化と定期アナウンス `announce`）・第 18 弾（警告の累積オート処置 `warn_escalation`）・第 19 弾（`/setup` 司令塔 第 1 弾＝機能カタログ `setup_catalog`・一括プリフライト `setup_preflight`・ID 記録と理由残留 `setup_state`）・第 20 弾（サーバー防衛レーダー `defense_radar` 第 1 弾）・第 22 弾（スティッキーロール `sticky_roles`）・第 23 弾（サーバー統計カウンター `counters`）・第 24 弾（NGワードフィルタ `ngword`）・第 25 弾（チケットの自動クローズ）・第 26 弾（Anti-Nuke 追加トリガー）に合わせて更新済み（**スキーマ v38**・73 テーブル。v20 は `rolepanel_panels.short_id`、v21 は `backup_restore_links`、v22 は `ticket_panels.title` / `description` の追加、v23 は `verify_settings` / `verify_challenges`、v24 は `tempvoice_settings` / `temp_voice_channels`、v25 は `announcements` の追加、v26 は `announcements.revision` / `last_sent_slot` の追加、v27 は `warn_rules` / `warn_rule_firings` の追加、v28 は `setup_assets` / `setup_blocked` の追加、v29 は `radar_settings` / `radar_bands` / `radar_incidents` / `radar_evidence` / `radar_join_events` / `radar_releases` / `radar_audit_logs` の追加、v30 は `suggestion_settings` / `suggestions` / `suggestion_votes` の追加、v31 は `rolepanel_panels.updated_at` の追加、v32 は `radar_network_settings` / `radar_network_signals` / `radar_network_appeals` / `radar_network_audit_logs` の追加、v33 は `guild_settings.panic_incident_actions_enabled` / `panic_incident_actions_hours` と `lockdowns.incident_actions` の追加、v34 は `sticky_role_settings` / `sticky_role_snapshots` の追加、v35 は `counter_config` / `stat_counters` の追加、v36 は `ngword_settings` / `ngword_entries` の追加、v37 は `ticket_autoclose_settings` の追加と `tickets.last_activity_at` / `autoclose_warned_at` / `autoclose_state` / `autoclose_claimed_at` / `autoclose_retry_at` の追加、v38 は `guild_settings.antinuke_extra_detection_enabled` / `antinuke_extra_punish_enabled` の追加）。サービスを追加・変更・削除したら、**同一コミット / PR 内で**このファイルを更新してください（[`../AGENTS.md`](../AGENTS.md) 第 1 章・第 2 章）。
+> 第 1 弾・第 2 弾・第 3 弾（UX 改良と Web ダッシュボード）・第 4 弾（口コミ改善の追加対応）・第 5 弾（自己再起動 / 一般コマンドの ephemeral 設定）・第 6 弾（サーバーサイドセッション / ダッシュボード改善）・第 7 弾（Jev AI モデレーション）・第 8 弾（詳細監査ログ）・第 9 弾（レベル・XP）・第 10 弾（スティッキーメッセージ `sticky`）・第 11 弾の第 1 段階（サーバー構成バックアップ `backup`）・バックアップ第 2 段階（ドライラン差分表示）・バックアップ第 3 段階（安全モード復元）・第 11 弾の第 2 段階（不正 Bot 追加・外部 Bot/Webhook 監視 `bot_guard`）・第 13 弾（スターボード `starboard`）・分散スパム（クロスユーザー連投）とソルト対策・UX 第 4 弾（スティッキーの Embed 化・チケットパネルの本文編集）・第 15 弾（認証パネル `verify`）・第 16 弾（自動ボイスチャンネル `tempvoice`）・第 17 弾（タグ・抽選の Web 化と定期アナウンス `announce`）・第 18 弾（警告の累積オート処置 `warn_escalation`）・第 19 弾（`/setup` 司令塔 第 1 弾＝機能カタログ `setup_catalog`・一括プリフライト `setup_preflight`・ID 記録と理由残留 `setup_state`）・第 20 弾（サーバー防衛レーダー `defense_radar` 第 1 弾）・第 22 弾（スティッキーロール `sticky_roles`）・第 23 弾（サーバー統計カウンター `counters`）・第 24 弾（NGワードフィルタ `ngword`）・第 25 弾（チケットの自動クローズ）・第 26 弾（Anti-Nuke 追加トリガー）・第 27 弾（招待トラッカー `invites`）に合わせて更新済み（**スキーマ v39**・76 テーブル。v20 は `rolepanel_panels.short_id`、v21 は `backup_restore_links`、v22 は `ticket_panels.title` / `description` の追加、v23 は `verify_settings` / `verify_challenges`、v24 は `tempvoice_settings` / `temp_voice_channels`、v25 は `announcements` の追加、v26 は `announcements.revision` / `last_sent_slot` の追加、v27 は `warn_rules` / `warn_rule_firings` の追加、v28 は `setup_assets` / `setup_blocked` の追加、v29 は `radar_settings` / `radar_bands` / `radar_incidents` / `radar_evidence` / `radar_join_events` / `radar_releases` / `radar_audit_logs` の追加、v30 は `suggestion_settings` / `suggestions` / `suggestion_votes` の追加、v31 は `rolepanel_panels.updated_at` の追加、v32 は `radar_network_settings` / `radar_network_signals` / `radar_network_appeals` / `radar_network_audit_logs` の追加、v33 は `guild_settings.panic_incident_actions_enabled` / `panic_incident_actions_hours` と `lockdowns.incident_actions` の追加、v34 は `sticky_role_settings` / `sticky_role_snapshots` の追加、v35 は `counter_config` / `stat_counters` の追加、v36 は `ngword_settings` / `ngword_entries` の追加、v37 は `ticket_autoclose_settings` の追加と `tickets.last_activity_at` / `autoclose_warned_at` / `autoclose_state` / `autoclose_claimed_at` / `autoclose_retry_at` の追加、v38 は `guild_settings.antinuke_extra_detection_enabled` / `antinuke_extra_punish_enabled` の追加、v39 は `invite_tracker_settings` / `invite_cache` / `invite_uses` の追加）。サービスを追加・変更・削除したら、**同一コミット / PR 内で**このファイルを更新してください（[`../AGENTS.md`](../AGENTS.md) 第 1 章・第 2 章）。
 
 
 ## この層に置くもの
@@ -40,7 +40,7 @@
 
 | ファイルパス | 機能概要 | 主に扱うテーブル | 利用元（Cog / Web） | 備考 |
 | --- | --- | --- | --- | --- |
-| `services/database.py` | SQLite 接続・PRAGMA・マイグレーション・トランザクション・`VACUUM INTO` バックアップ | 全テーブル / `schema_version` | 全 Cog / Web | 接続の唯一の入口（スキーマ v38）。`backup_to()` は独立した接続で実行し、共有の書き込みロックを長時間占有しない
+| `services/database.py` | SQLite 接続・PRAGMA・マイグレーション・トランザクション・`VACUUM INTO` バックアップ | 全テーブル / `schema_version` | 全 Cog / Web | 接続の唯一の入口（スキーマ v39）。`backup_to()` は独立した接続で実行し、共有の書き込みロックを長時間占有しない
 | `services/revision.py` | 同時編集の世代（`revision`）の正規化・欠落（`absent`）の表現・競合例外 `RevisionConflict` | なし | `services/guild_settings.py` / `services/welcome.py` / `services/rolepanel.py` / Web | Discord 非依存。revision の比較は各サービスの書き込みトランザクション内で行う |
 | `services/update.py` | 自己更新（`git pull --ff-only` の実行と結果分類、`requirements*.txt` / `constraints.txt` 変更時の `pip install`、`.env.example` に増えた項目の `.env` への自動追記） | なし | `cogs/owner.py`（`/update`）・`main.py`（起動時の `sync_env_at_startup()`） | Discord 非依存。失敗理由を日本語に分類し、成功時だけ再起動する。`.env` は既存の値を変えず、差分が無ければ書き換えない |
 | `services/bot_bridge.py` | Bot → Web のスナップショット（ギルド名・チャンネル（`type` / `private` / `nsfw` / `restricted`）・ロール・レイテンシ・稼働時間・ゲートウェイ接続）と、Web → Bot の**操作ランナー**（`backup.create`・`config.changed`）。**鮮度付きの稼働状態 `snapshot_status()`**（更新が 90 秒超で `stale: True`・実効 `ready: False`、ゲートウェイ切断も `ready: False`）。`discord` 非依存 | なし（メモリ） | `main.py` / `web/` | 同一プロセスで動く Web が Bot のライブ状態を参照し、ライブ状態が要る操作（手動バックアップの作成）と設定キャッシュの破棄を Bot 側で実行するためのブリッジ。Bot 未起動のときは `BotUnavailable` |
@@ -64,6 +64,7 @@
 | `services/ngword.py` | NGワードフィルタ（Step 1-⑤）の設定（opt-in 既定 OFF・処置 `delete`/`heat`/`warn`・除外ロール/チャンネル）と、単語・フレーズ（最大 200 語）・正規表現（最大 20 本）の検証・登録・削除、日本語の崩し書き正規化（NFKC・不可視文字除去・カナ統一・長音除去・記号/空白挟みの連結）と英単語の境界判定、ReDoS を防ぐ正規表現チェック、本文からの一致判定 — 純粋関数と DB 操作 | `ngword_settings` / `ngword_entries` | `cogs/antiraid/`（`/filter` とメッセージ受信時の判定） / `web/`（機能設定の NGワード画面） | Discord 非依存。生メッセージ本文は保存しない（検知は既存の `detections` のルール `ngword` と詳細監査ログのメタ情報のみ）。コードブロック（閉じられていないものは末尾まで）・カスタム絵文字・メンションは判定の対象外（インラインコードは逆引用符でのすり抜けを防ぐため判定）。ASCII 英数字の語は長い英単語の一部に一致させない（`ass` が `class` に一致しない）。Heat 加算時は `tuning.HEAT_WEIGHTS` の `ngword`（既定 3.0）を使う |
 | `services/starboard.py` | スターボード（リアクションを集めたメッセージの転載）の設定（opt-in 既定 OFF・転載先・絵文字・しきい値）、転載対象の明示許可、スターの記録（1 人 1 票・自己スターと Bot の除外）、転載の確保 → 記録（二重投稿の防止） | `starboard_config` / `starboard_channels` / `starboard_stars` / `starboard_entries` | `cogs/starboard.py` / `web/`（機能設定のスターボード画面） | Discord 非依存。公開・非 NSFW の判定は Cog が `channel_problem()` に真偽値を渡して行う。`claim_post()` は未登録なら「送信中」の行を作り、`CLAIM_STALE_SECONDS` を過ぎた送信中は取り直す。`complete_post()` は `board_message_id IS NULL` のときだけ記録する（二重転載を防ぐ） |
 | `services/counters.py` | サーバー統計カウンター（チャンネル名にメンバー数・オンライン数・Bot 数などを自動表示）の設定（opt-in 既定 OFF・更新間隔 10〜1440 分・`revision`）、カウンターの CRUD（最大 5 個・同じチャンネルは 1 個）、テンプレートの検証と桁区切りの整形、更新結果の記録（失敗回数・自動停止）、編集クールダウンの計算 | `counter_config` / `stat_counters` | `cogs/counters.py` / `web/`（機能設定の統計カウンター画面） | Discord 非依存。`render_name()` は `{count}` を桁区切りにし、100 文字を超えるときは数値を切らずに周囲の文字を詰める。`edit_cooldown_remaining()` で同じチャンネルへの編集を最短 10 分（`MIN_INTERVAL_SECONDS=600`）に制限し、`mark_failure()` は連続 3 回で自動停止する。`set_counter_enabled(..., False)` は失敗回数・自動停止・理由を消さず（ON に戻すときだけリセット）、`revision` で同時編集を検出する |
+| `services/invites.py` | 招待トラッカー（Step 2-⑨）の設定（opt-in 既定 OFF・ログ通知チャンネル・Fake 判定日数 1〜30 日・新規アカウント 0〜90 日・`revision`）、招待コードと `uses` のキャッシュ、参加 1 件の帰属判定（推測しない。unknown / vanity と理由）、退出時の `left` / `fake` 判定、招待者ランキング・集計・履歴リセット | `invite_tracker_settings` / `invite_cache` / `invite_uses` | `cogs/invites.py` / `web/`（機能設定の招待トラッカー画面） | Discord 非依存。`detect_used_invite()` はキャッシュと最新一覧の `uses` 差分が 1 件だけのときに帰属し、キャッシュ欠落・複数候補・差分なし・一時招待の消失・招待者不明は `unknown` として理由を残す。バニティ URL の使用数が増えたときだけ `vanity`（招待者なし）。`record_join()` / `record_leave()` は無効なギルドでは何も書かない |
 | `services/heat.py` | Heat の加算・減衰・段階決定・プリセットしきい値。数値上書きの上限（`MAX_DECAY_PER_MINUTE` / `MAX_WEIGHT` / `MAX_THRESHOLD`）を保存層・`/setup` Modal・Web で共有 | `heat_state` | `cogs/antiraid/` / `cogs/setup/` / Web | `Stage`（`none`〜`ban`） |
 | `services/antispam.py` | メッセージ 1 件のスパムシグナル（招待・リンク・メンション・絵文字・連投・類似文）と、末尾ソルト（ランダム文字列）を除いた核の類似判定、チャンネル単位の複数人分散スパム（クロスユーザー連投）— 純粋関数 | なし | `cogs/antiraid/` / Web | Discord 非依存。短文は厳しい閾値（0.9）のまま、核が長いときだけ緩い閾値（0.8）を使う |
 | `services/raid.py` | 参加急増（レイド）判定・JoinGate 条件判定 — 純粋関数 | なし | `cogs/antiraid/` / Web | Discord 非依存 |
@@ -100,7 +101,7 @@
 | `services/info.py` | DB 応答時間・処罰件数の集計・稼働時間の表示 | `punishments`（読取） | `cogs/info.py` / Web | `/ping` `/userinfo` 用 |
 
 
-## テーブル対応（スキーマ v38・73 テーブル）
+## テーブル対応（スキーマ v39・76 テーブル）
 
 
 | テーブル | 所有サービス | 用途 |
@@ -130,6 +131,9 @@
 | `starboard_entries` | `services/starboard.py` | 1 メッセージの転載記録（ギルド＋メッセージが主キー。転載先と転載メッセージ ID・スター数・所有トークン `claim_token`・試行時刻 `attempt_at` と試行時の転載先 `pending_channel_id`。`board_message_id` が NULL の間は送信中） |
 | `counter_config` | `services/counters.py` | ギルドごとの統計カウンター設定（ON/OFF・更新間隔（秒・既定 900・最短 600）・同時編集の世代 `revision`・最終変更者） |
 | `stat_counters` | `services/counters.py` | 登録済みのカウンター（ギルド＋チャンネルが一意。種類・テンプレート・有効/自動停止・直近の値/名前/確認時刻/編集時刻・エラー・連続失敗回数・作成者） |
+| `invite_tracker_settings` | `services/invites.py` | ギルドごとの招待トラッカー設定（ON/OFF（既定 0）・ログ通知チャンネル（任意）・`fake_days`（既定 1・1〜30）・`new_account_days`（既定 7・0〜90、0 で無効）・`baseline_untrusted`（取得失敗や OFF の間の使用数を帰属に使わないための印）・同時編集の世代 `revision`・最終変更者） |
+| `invite_cache` | `services/invites.py` | ギルドの招待コードごとの最後の `uses` と招待者・種類（一時招待か・最大使用数・有効期間・チャンネル）。キャッシュとの差分で使われた招待を特定する |
+| `invite_uses` | `services/invites.py` | 参加 1 件ごとの記録（参加者・招待コード・招待者・`resolution`（`invite` / `vanity` / `unknown`）と理由 `resolution_detail`・新規アカウントの参考フラグ・状態（`regular` / `left` / `fake`）・参加/退出時刻）。部分索引 `idx_invite_uses_active (guild_id, user_id) WHERE state = 'regular'` で在籍中の記録を 1 人 1 件に保つ |
 | `punishments` | `services/moderation.py` | 警告・処罰履歴（`message_id` で確認メッセージと紐づけ） |
 | `warn_rules` | `services/warn_escalation.py` | 警告の累積ルール（ギルド＋しきい値が一意。対象期間 `window_days`（0 は全期間）・処置 `action`・タイムアウトの長さ・理由・ON/OFF・発動回数・最終発動・設定の世代 `revision`・作成/更新者） |
 | `warn_rule_firings` | `services/warn_escalation.py` | 発動の記録（ギルド＋ルール＋ユーザーが一意＝同じ段階を二度発動しない。`claimed` → `applied`（実行済み）/ `skipped`（見送り・恒久）/ `failed`（処置が飛んでいないことが確実な失敗）/ `uncertain`（結果不明・自動再試行禁止・手動確認）と理由。`failed` は部分索引の対象外で次の警告で 1 回だけやり直す。`uncertain` は同じ段階を二度確保できず、スタッフが Discord 側（タイムアウト・退出・BAN の有無）や `/history` で確認してから手で対応する） |
@@ -198,7 +202,7 @@
 | `await close()` | 接続を閉じる |
 | `conn` | `aiosqlite.Connection`（未接続なら例外） |
 | `connected` | 接続済みかどうか |
-| `await schema_version()` | 現在のスキーマバージョン（v38。最新は `services/database.py` の `SCHEMA_VERSION`）
+| `await schema_version()` | 現在のスキーマバージョン（v39。最新は `services/database.py` の `SCHEMA_VERSION`）
 | `await pragma(name)` | PRAGMA の値を文字列で取得 |
 | `await backup_to(path)` | WAL 中の DB を 1 ファイルへ複製 |
 | `transaction()` | 接続単位で排他した書き込みトランザクション。`async with db.transaction() as conn:` で `BEGIN IMMEDIATE` 〜 `commit()` / `rollback()` を 1 本のロックで直列化する（内部で `commit()` するサービス関数の書き込みは巻き戻せない点に注意） |
@@ -368,6 +372,30 @@
 
 - 公開定数: `MAX_COUNTERS_PER_GUILD=5` / `MIN_INTERVAL_SECONDS=600` / `DEFAULT_INTERVAL_SECONDS=900` / `MAX_INTERVAL_SECONDS=86400` / `MAX_TEMPLATE_LENGTH=100` / `MAX_NAME_LENGTH=100` / `MAX_CONSECUTIVE_FAILURES=3` / `KINDS` / `DEFAULT_TEMPLATES` / `SUPPORTED_CHANNEL_TYPES`。
 - `discord` を import しない。チャンネル編集・権限判定・Embed・コマンドは Cog 側で行う。
+
+## services/invites.py — 招待トラッカー（誰の招待で参加したか・招待者ランキング）
+
+- **機能概要**: ギルドごとの設定（ON/OFF（既定 OFF）・ログ通知チャンネル・Fake 判定日数・新規アカウントの参考日数）、招待コードと `uses` のキャッシュ、参加 1 件の帰属判定と記録、退出時の `left` / `fake` 更新、招待者ランキング・集計・履歴リセットを扱う。**帰属は推測しない**（キャッシュ欠落・権限不足・レート制限・複数候補・一時招待の消失・招待者不明は `unknown` として理由を保存し、バニティ URL の使用数が増えたときだけ `vanity`＝招待者なしで記録する）。
+- **利用元**: `cogs/invites.py`（`/invites` と参加/退出/招待イベント）/ Web（`web/routes/invites.py`）。
+- **扱うテーブル**: `invite_tracker_settings` / `invite_cache` / `invite_uses`。
+- **既定**: OFF・Fake 判定 1 日（1〜30 日）・新規アカウント 7 日（0〜90 日、0 で無効）。OFF のギルドでは何も取得せず・保存しない。ON/OFF を切り替えると `baseline_untrusted=1` にし、一覧から基準を作り直す（`replace_cache` か次の成功した参加）まで使用数の差分を帰属に使わない。
+
+### 公開関数
+
+| 関数 | 説明 | 主な引数 / 戻り値 |
+| --- | --- | --- |
+| `validate_fake_days(value)` / `validate_new_account_days(value)` | Fake 判定日数（1〜30 日）・新規アカウント日数（0〜90 日、0 で無効）の検証 | → `int` |
+| `normalize_invite(raw)` / `detect_used_invite(cached, fresh, *, vanity_code)` | 招待辞書の正規化 / キャッシュと最新一覧の `uses` 差分から使われた招待を判定（純粋関数。差分が 1 件だけなら `invite`、バニティなら `vanity`、それ以外は理由付きの `unknown`） | → `dict \| None` / `Detection` |
+| `is_new_account(account_created_at, *, new_account_days, now)` / `resolution_label` / `state_label` / `detail_label` | 新規アカウントの参考判定（純粋関数）と日本語ラベル | → `bool` / `str` |
+| `get_config` / `save_config` / `enabled_configs` | 設定の取得（未保存は既定値）・部分更新（`log_channel_id` は未指定なら変更せず `None` で解除。`expected_revision` で同時編集を検出）・ON のギルド一覧 | → `InviteTrackerConfig` / `tuple[InviteTrackerConfig, dict]` / `list[InviteTrackerConfig]` |
+| `list_cache` / `replace_cache` / `upsert_cached_invite` / `delete_cached_invite` | キャッシュの取得・一覧で置き換え（残っている招待の `uses` は `max(いまの値, 新しい値)` にして古い写しで下げない・`baseline_untrusted` を外す）・1 件の追加/更新（`on_invite_create`。`uses` は下げない）・削除（`on_invite_delete`） | → `list[CachedInvite]` / `int` / `bool` |
+| `record_join(db, guild_id, *, user_id, ..., fresh_invites, vanity_code, fetch_detail, now)` | 参加 1 件を記録（無効なギルド・すでに在籍中の同じメンバーは `None`）。一覧を取得できなかったときは `fresh_invites=None` で理由付き `unknown`（キャッシュは触らず `baseline_untrusted=1`）。基準が信用できない（`baseline_untrusted`）ときは取得できた一覧で基準を作り直し `unknown`（`baseline_reset`／キャッシュが空なら `cache_miss`）にする。それ以外は差分で判定しキャッシュを置き換える | → `InviteUse \| None` |
+| `record_leave(db, guild_id, user_id, *, now)` | 直近の在籍記録を 1 件だけ更新し、参加から `fake_days` 未満なら `fake`・それ以外は `left` にする（記録が無い・無効なギルドは `None`） | → `InviteUse \| None` |
+| `find_latest_use` / `recent_uses` / `leaderboard` / `count_inviters` / `summary` | メンバーの最新記録・新しい順の記録・招待者ランキング（在籍が多い順、招待コードを特定できた分だけ）・招待者数・ギルド全体の集計 | → `InviteUse \| None` / `list` / `InviterStats` / `int` / `TrackerSummary` |
+| `reset_history(db, guild_id, *, expected_revision)` | 参加履歴（`invite_uses`）を削除（キャッシュと設定は残す）。`expected_revision` があれば設定の世代を照合 | → `int`（削除件数） |
+
+- 公開定数: `DEFAULT_FAKE_DAYS=1` / `MIN_FAKE_DAYS=1` / `MAX_FAKE_DAYS=30` / `DEFAULT_NEW_ACCOUNT_DAYS=7` / `MIN_NEW_ACCOUNT_DAYS=0` / `MAX_NEW_ACCOUNT_DAYS=90` / `RESOLUTIONS` / `STATES` / `DETAIL_LABELS`。
+- `discord` を import しない。招待一覧の取得・Embed・コマンド・ログ通知は Cog 側で行う。
 
 ## services/heat.py — Heat 計算
 

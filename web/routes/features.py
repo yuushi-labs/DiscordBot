@@ -93,6 +93,12 @@ FEATURE_GROUPS: tuple[tuple[str, tuple[dict[str, str], ...]], ...] = (
                 "label": "定期アナウンス",
                 "desc": "毎日・毎週の決まった時刻に投稿する文面を管理します。",
             },
+            {
+                "key": "invites",
+                "icon": "📨",
+                "label": "招待トラッカー",
+                "desc": "誰の招待で参加したかを記録し、招待者ランキングと Fake・退出を集計します。",
+            },
         ),
     ),
     (

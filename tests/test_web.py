@@ -2573,6 +2573,7 @@ def test_navigation_tabs_are_complete_and_mark_the_current_page(seeded):
         "warn": "警告ルール",
         "radar": "防衛レーダー",
         "counters": "統計カウンター",
+        "invites": "招待トラッカー",
     }
     hrefs: set[str] = set()
     with TestClient(app) as client:

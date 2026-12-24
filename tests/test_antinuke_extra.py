@@ -158,7 +158,8 @@ async def test_migrate_from_v37_adds_antinuke_extra_columns(tmp_path):
     database = database_module.Database(path)
     await database.connect()
     try:
-        assert await database.schema_version() == database_module.SCHEMA_VERSION == 38
+        assert await database.schema_version() == database_module.SCHEMA_VERSION
+        assert database_module.SCHEMA_VERSION >= 38
         settings = await guild_settings.get_settings(database, 9)
         assert settings.preset == "strict"
         assert settings.antinuke_extra_detection_enabled is True
