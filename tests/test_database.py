@@ -85,6 +85,7 @@ EXPECTED_TABLES = {
     "invite_uses",
     "temp_role_settings",
     "temp_roles",
+    "ngword_automod",
 }
 
 
@@ -102,8 +103,8 @@ async def test_foreign_keys(db):
 
 def test_schema_version_and_table_count_are_pinned():
     # ドキュメント（README / services/README / SPEC）と同時に更新する。
-    assert SCHEMA_VERSION == 40
-    assert len(EXPECTED_TABLES) == 78
+    assert SCHEMA_VERSION == 41
+    assert len(EXPECTED_TABLES) == 79
 
 
 async def test_schema_version(db):

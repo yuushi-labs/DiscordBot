@@ -35,14 +35,21 @@ from cogs.ui import (
     toggle_state_choices,
     warning_embed,
 )
-from services import detections, heat, moderation, ngword, tuning
+from services import detections, heat, moderation, ngword, ngword_automod, tuning
 from services import logging as audit_service
 from services.guild_settings import GuildSettings
 from services.guild_settings import get_settings as get_guild_settings
 from services.revision import RevisionConflict, current_revision
 
 from .base import AntiRaidBase
-from .embeds import _ngword_alert_embed, _ngword_list_embed, _ngword_status_embed, _ngword_test_embed
+from .embeds import (
+    _ngword_alert_embed,
+    _ngword_automod_result_embed,
+    _ngword_automod_status_embed,
+    _ngword_list_embed,
+    _ngword_status_embed,
+    _ngword_test_embed,
+)
 from .helpers import _message_webhook_id, _monotonic
 
 logger = logging.getLogger(__name__)
@@ -329,7 +336,12 @@ class FilterMixin(AntiRaidBase):
             guild_settings = await get_guild_settings(self.bot.db, guild.id)
         except Exception:
             logger.exception("ギルド設定を読めませんでした guild=%s", guild.id)
-        return _ngword_status_embed(settings, counts, guild_settings)
+        automod: ngword_automod.AutomodSyncSettings | None = None
+        try:
+            automod = await ngword_automod.get_settings(self.bot.db, guild.id)
+        except Exception:
+            logger.exception("Discord AutoMod 同期の設定を読めませんでした guild=%s", guild.id)
+        return _ngword_status_embed(settings, counts, guild_settings, automod)
 
     @hybrid_group(
         name="filter",
@@ -390,7 +402,9 @@ class FilterMixin(AntiRaidBase):
             return
         summary = "NGワードフィルタを有効にしました。" if updated.enabled else "NGワードフィルタを無効にしました。"
         await self._record_filter_admin(guild, ctx.author, summary=summary)
-        await ctx.reply(embed=success_embed("設定を変更しました", summary), mention_author=False)
+        auto_note = await self._automod_autosync_with_defer(ctx, guild)
+        body = summary + (f"\n{auto_note}" if auto_note else "")
+        await ctx.reply(embed=success_embed("設定を変更しました", body), mention_author=False)
 
     @group_command(filter_group, name="action", description="NGワードに一致したときの処置を設定します。")
     @app_commands.describe(action="delete=削除のみ / heat=削除＋Heat加算 / warn=削除＋警告")
@@ -497,6 +511,9 @@ class FilterMixin(AntiRaidBase):
             await self._record_filter_admin(
                 guild, ctx.author, summary=f"NGワードを {len(result.added)} 語追加", changes=changes
             )
+            auto_note = await self._automod_autosync_with_defer(ctx, guild)
+            if auto_note:
+                body = f"{body}\n{auto_note}"
             await ctx.reply(embed=success_embed("NGワードを追加しました", body), mention_author=False)
         elif result.duplicates and not result.rejected:
             await ctx.reply(embed=info_embed("すでに登録されています", body), mention_author=False)
@@ -527,10 +544,12 @@ class FilterMixin(AntiRaidBase):
         await self._record_filter_admin(
             guild, ctx.author, summary=summary, changes=[f"削除 #{entry.id}: {entry.pattern}"]
         )
-        await ctx.reply(
-            embed=success_embed("NGワードを削除しました", f"`{entry.pattern}`（#{entry.id}・{label}）"),
-            mention_author=False,
-        )
+        body = f"`{entry.pattern}`（#{entry.id}・{label}）"
+        if entry.kind == ngword.KIND_WORD:
+            auto_note = await self._automod_autosync_with_defer(ctx, guild)
+            if auto_note:
+                body = f"{body}\n{auto_note}"
+        await ctx.reply(embed=success_embed("NGワードを削除しました", body), mention_author=False)
 
     @group_command(filter_group, name="list", description="登録されている NGワードと正規表現の一覧を表示します。")
     @commands.guild_only()
@@ -681,4 +700,151 @@ class FilterMixin(AntiRaidBase):
             await ctx.reply(embed=error_embed("変更できません", str(error)), mention_author=False)
             return
         await self._record_filter_admin(guild, ctx.author, summary="NGワードの除外設定を変更", changes=lines)
-        await ctx.reply(embed=success_embed("除外設定を変更しました", "\n".join(lines)), mention_author=False)
+        auto_note = await self._automod_autosync_with_defer(ctx, guild)
+        body = "\n".join(lines + ([auto_note] if auto_note else []))
+        await ctx.reply(embed=success_embed("除外設定を変更しました", body), mention_author=False)
+
+    # -- Discord 純正 AutoMod 同期（`/filter automod`）--------------------------
+    async def _automod_status_embed_for(self, guild: discord.Guild) -> discord.Embed:
+        automod = await ngword_automod.get_settings(self.bot.db, guild.id)
+        return _ngword_automod_status_embed(automod)
+
+    async def _automod_autosync_with_defer(self, ctx: commands.Context, guild: discord.Guild) -> str | None:
+        """自動同期が ON のときだけ、先に応答を defer してから同期する。
+
+        スラッシュコマンドの応答期限（3 秒）を、同期の Discord REST 呼び出しで超えないようにする。
+        自動同期が OFF のときは defer しない（通常どおりの即時返信のまま）。
+        """
+        try:
+            sync_settings = await ngword_automod.get_settings(self.bot.db, guild.id)
+        except Exception:
+            logger.exception("Discord AutoMod 同期の設定を読み込めませんでした guild=%s", guild.id)
+            return None
+        if not sync_settings.enabled:
+            return None
+        await ctx.defer()
+        return await self.automod_autosync_after_change(guild)
+
+    @filter_group.group(
+        name="automod",
+        description="NGワードを Discord 純正 AutoMod（KEYWORD ルール）へ同期します。",
+    )
+    @commands.guild_only()
+    @moderator_only()
+    async def filter_automod(self, ctx: commands.Context) -> None:
+        if ctx.invoked_subcommand is None:
+            assert ctx.guild is not None
+            await personal_reply(ctx, embed=await self._automod_status_embed_for(ctx.guild))
+
+    @group_command(
+        filter_automod,
+        name="status",
+        description="Discord AutoMod 同期の設定と状態（最終同期・スキップ理由・エラー）を表示します。",
+    )
+    @commands.guild_only()
+    @moderator_only()
+    async def filter_automod_status(self, ctx: commands.Context) -> None:
+        assert ctx.guild is not None
+        await personal_reply(ctx, embed=await self._automod_status_embed_for(ctx.guild))
+
+    @group_command(
+        filter_automod,
+        name="sync",
+        description="NGワードを Discord の AutoMod ルール（KEYWORD）へ今すぐ同期します。",
+    )
+    @commands.guild_only()
+    @moderator_only()
+    @commands.has_guild_permissions(manage_guild=True)
+    async def filter_automod_sync(self, ctx: commands.Context) -> None:
+        guild = ctx.guild
+        assert guild is not None
+        await ctx.defer()
+        report = await self.automod_sync(guild, actor_id=ctx.author.id, actor_name=str(ctx.author))
+        await ctx.send(embed=_ngword_automod_result_embed(report), mention_author=False)
+
+    @group_command(
+        filter_automod,
+        name="toggle",
+        description="NGワード変更時の Discord AutoMod 自動同期を ON / OFF にします。",
+    )
+    @app_commands.describe(state="on で有効、off で無効（省略時は切り替え）")
+    @app_commands.choices(state=toggle_state_choices())
+    @commands.guild_only()
+    @moderator_only()
+    @commands.has_guild_permissions(manage_guild=True)
+    async def filter_automod_toggle(self, ctx: commands.Context, state: str | None = None) -> None:
+        guild = ctx.guild
+        assert guild is not None
+        try:
+            target = parse_toggle_state(state)
+        except ValueError as error:
+            await ctx.reply(embed=error_embed("設定を確認してください", str(error)), mention_author=False)
+            return
+        current = await ngword_automod.get_settings(self.bot.db, guild.id)
+        enabling = (not current.enabled) if target is None else target
+        if enabling == current.enabled:
+            body = "すでに ON になっています。" if enabling else "すでに OFF になっています。"
+            await ctx.reply(embed=info_embed("変更ありません", body), mention_author=False)
+            return
+        # ON にすると初回同期で Discord の REST を呼ぶため、先に応答を defer する。
+        await ctx.defer()
+        try:
+            updated = await ngword_automod.update_settings(
+                self.bot.db,
+                guild.id,
+                enabled=enabling,
+                expected_revision=current_revision(current.updated_at),
+            )
+        except RevisionConflict:
+            await ctx.send(
+                embed=warning_embed(
+                    "設定が変わりました",
+                    "ほかの操作で設定が変わっています。もう一度 `/filter automod status` で確認してから操作してください。",
+                ),
+                mention_author=False,
+            )
+            return
+        except ValueError as error:
+            await ctx.send(embed=error_embed("変更できません", str(error)), mention_author=False)
+            return
+        if updated.enabled:
+            summary = (
+                "Discord AutoMod の自動同期を ON にしました。NGワードの追加・削除・除外の変更時に自動で同期します。"
+            )
+            report = await self.automod_sync(guild, actor_id=ctx.author.id, actor_name=str(ctx.author))
+            if report.ok:
+                if report.action in {"created", "updated"}:
+                    result_line = f"初回同期: {report.synced_count} 語を Discord AutoMod に同期しました（スキップ {report.skipped_count} 件）。"
+                elif report.action == "deleted":
+                    result_line = "初回同期: 同期できる単語がないため、管理ルールを削除しました。"
+                else:
+                    result_line = "初回同期: 同期できる単語がなく、変更はありません。"
+                body = f"{summary}\n{result_line}"
+                embed = success_embed("設定を変更しました", body)
+            else:
+                body = f"{summary}\n初回同期は失敗しました: {report.error or '不明なエラー'}（設定は保存されています）"
+                embed = warning_embed("設定を変更しました（同期は失敗）", body)
+            await self._record_filter_admin(guild, ctx.author, summary=summary, changes=[body])
+        else:
+            summary = (
+                "Discord AutoMod の自動同期を OFF にしました。既存の管理ルールは残ります"
+                "（削除するには `/filter automod remove`）。"
+            )
+            await self._record_filter_admin(guild, ctx.author, summary=summary)
+            embed = success_embed("設定を変更しました", summary)
+        await ctx.send(embed=embed, mention_author=False)
+
+    @group_command(
+        filter_automod,
+        name="remove",
+        description="Moriq が作成した Discord AutoMod の管理ルールだけを削除します（手動ルールには触れません）。",
+    )
+    @commands.guild_only()
+    @moderator_only()
+    @commands.has_guild_permissions(manage_guild=True)
+    async def filter_automod_remove(self, ctx: commands.Context) -> None:
+        guild = ctx.guild
+        assert guild is not None
+        await ctx.defer()
+        report = await self.automod_remove(guild, actor_id=ctx.author.id, actor_name=str(ctx.author))
+        await ctx.send(embed=_ngword_automod_result_embed(report), mention_author=False)

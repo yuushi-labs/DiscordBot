@@ -3,7 +3,7 @@
 **Discord 側の Cog と、将来の Web ダッシュボード（`web/`）の両方から使う共通ロジックを置く場所です。**
 
 
-> 第 1 弾・第 2 弾・第 3 弾（UX 改良と Web ダッシュボード）・第 4 弾（口コミ改善の追加対応）・第 5 弾（自己再起動 / 一般コマンドの ephemeral 設定）・第 6 弾（サーバーサイドセッション / ダッシュボード改善）・第 7 弾（Jev AI モデレーション）・第 8 弾（詳細監査ログ）・第 9 弾（レベル・XP）・第 10 弾（スティッキーメッセージ `sticky`）・第 11 弾の第 1 段階（サーバー構成バックアップ `backup`）・バックアップ第 2 段階（ドライラン差分表示）・バックアップ第 3 段階（安全モード復元）・第 11 弾の第 2 段階（不正 Bot 追加・外部 Bot/Webhook 監視 `bot_guard`）・第 13 弾（スターボード `starboard`）・分散スパム（クロスユーザー連投）とソルト対策・UX 第 4 弾（スティッキーの Embed 化・チケットパネルの本文編集）・第 15 弾（認証パネル `verify`）・第 16 弾（自動ボイスチャンネル `tempvoice`）・第 17 弾（タグ・抽選の Web 化と定期アナウンス `announce`）・第 18 弾（警告の累積オート処置 `warn_escalation`）・第 19 弾（`/setup` 司令塔 第 1 弾＝機能カタログ `setup_catalog`・一括プリフライト `setup_preflight`・ID 記録と理由残留 `setup_state`）・第 20 弾（サーバー防衛レーダー `defense_radar` 第 1 弾）・第 22 弾（スティッキーロール `sticky_roles`）・第 23 弾（サーバー統計カウンター `counters`）・第 24 弾（NGワードフィルタ `ngword`）・第 25 弾（チケットの自動クローズ）・第 26 弾（Anti-Nuke 追加トリガー）・第 27 弾（招待トラッカー `invites`）・第 28 弾（ボタン式ロールパネル・期限付きロール `temp_roles`）に合わせて更新済み（**スキーマ v40**・78 テーブル。v20 は `rolepanel_panels.short_id`、v21 は `backup_restore_links`、v22 は `ticket_panels.title` / `description` の追加、v23 は `verify_settings` / `verify_challenges`、v24 は `tempvoice_settings` / `temp_voice_channels`、v25 は `announcements` の追加、v26 は `announcements.revision` / `last_sent_slot` の追加、v27 は `warn_rules` / `warn_rule_firings` の追加、v28 は `setup_assets` / `setup_blocked` の追加、v29 は `radar_settings` / `radar_bands` / `radar_incidents` / `radar_evidence` / `radar_join_events` / `radar_releases` / `radar_audit_logs` の追加、v30 は `suggestion_settings` / `suggestions` / `suggestion_votes` の追加、v31 は `rolepanel_panels.updated_at` の追加、v32 は `radar_network_settings` / `radar_network_signals` / `radar_network_appeals` / `radar_network_audit_logs` の追加、v33 は `guild_settings.panic_incident_actions_enabled` / `panic_incident_actions_hours` と `lockdowns.incident_actions` の追加、v34 は `sticky_role_settings` / `sticky_role_snapshots` の追加、v35 は `counter_config` / `stat_counters` の追加、v36 は `ngword_settings` / `ngword_entries` の追加、v37 は `ticket_autoclose_settings` の追加と `tickets.last_activity_at` / `autoclose_warned_at` / `autoclose_state` / `autoclose_claimed_at` / `autoclose_retry_at` の追加、v38 は `guild_settings.antinuke_extra_detection_enabled` / `antinuke_extra_punish_enabled` の追加、v39 は `invite_tracker_settings` / `invite_cache` / `invite_uses` の追加、v40 は `rolepanel_panels.style` / `revision` の追加と `temp_role_settings` / `temp_roles` の追加）。サービスを追加・変更・削除したら、**同一コミット / PR 内で**このファイルを更新してください（[`../AGENTS.md`](../AGENTS.md) 第 1 章・第 2 章）。
+> 第 1 弾・第 2 弾・第 3 弾（UX 改良と Web ダッシュボード）・第 4 弾（口コミ改善の追加対応）・第 5 弾（自己再起動 / 一般コマンドの ephemeral 設定）・第 6 弾（サーバーサイドセッション / ダッシュボード改善）・第 7 弾（Jev AI モデレーション）・第 8 弾（詳細監査ログ）・第 9 弾（レベル・XP）・第 10 弾（スティッキーメッセージ `sticky`）・第 11 弾の第 1 段階（サーバー構成バックアップ `backup`）・バックアップ第 2 段階（ドライラン差分表示）・バックアップ第 3 段階（安全モード復元）・第 11 弾の第 2 段階（不正 Bot 追加・外部 Bot/Webhook 監視 `bot_guard`）・第 13 弾（スターボード `starboard`）・分散スパム（クロスユーザー連投）とソルト対策・UX 第 4 弾（スティッキーの Embed 化・チケットパネルの本文編集）・第 15 弾（認証パネル `verify`）・第 16 弾（自動ボイスチャンネル `tempvoice`）・第 17 弾（タグ・抽選の Web 化と定期アナウンス `announce`）・第 18 弾（警告の累積オート処置 `warn_escalation`）・第 19 弾（`/setup` 司令塔 第 1 弾＝機能カタログ `setup_catalog`・一括プリフライト `setup_preflight`・ID 記録と理由残留 `setup_state`）・第 20 弾（サーバー防衛レーダー `defense_radar` 第 1 弾）・第 22 弾（スティッキーロール `sticky_roles`）・第 23 弾（サーバー統計カウンター `counters`）・第 24 弾（NGワードフィルタ `ngword`）・第 25 弾（チケットの自動クローズ）・第 26 弾（Anti-Nuke 追加トリガー）・第 27 弾（招待トラッカー `invites`）・第 28 弾（ボタン式ロールパネル・期限付きロール `temp_roles`）・第 29 弾（NGワードの Discord AutoMod 同期）に合わせて更新済み（**スキーマ v41**・79 テーブル。v20 は `rolepanel_panels.short_id`、v21 は `backup_restore_links`、v22 は `ticket_panels.title` / `description` の追加、v23 は `verify_settings` / `verify_challenges`、v24 は `tempvoice_settings` / `temp_voice_channels`、v25 は `announcements` の追加、v26 は `announcements.revision` / `last_sent_slot` の追加、v27 は `warn_rules` / `warn_rule_firings` の追加、v28 は `setup_assets` / `setup_blocked` の追加、v29 は `radar_settings` / `radar_bands` / `radar_incidents` / `radar_evidence` / `radar_join_events` / `radar_releases` / `radar_audit_logs` の追加、v30 は `suggestion_settings` / `suggestions` / `suggestion_votes` の追加、v31 は `rolepanel_panels.updated_at` の追加、v32 は `radar_network_settings` / `radar_network_signals` / `radar_network_appeals` / `radar_network_audit_logs` の追加、v33 は `guild_settings.panic_incident_actions_enabled` / `panic_incident_actions_hours` と `lockdowns.incident_actions` の追加、v34 は `sticky_role_settings` / `sticky_role_snapshots` の追加、v35 は `counter_config` / `stat_counters` の追加、v36 は `ngword_settings` / `ngword_entries` の追加、v37 は `ticket_autoclose_settings` の追加と `tickets.last_activity_at` / `autoclose_warned_at` / `autoclose_state` / `autoclose_claimed_at` / `autoclose_retry_at` の追加、v38 は `guild_settings.antinuke_extra_detection_enabled` / `antinuke_extra_punish_enabled` の追加、v39 は `invite_tracker_settings` / `invite_cache` / `invite_uses` の追加、v40 は `rolepanel_panels.style` / `revision` の追加と `temp_role_settings` / `temp_roles` の追加、v41 は `ngword_automod` の追加）。サービスを追加・変更・削除したら、**同一コミット / PR 内で**このファイルを更新してください（[`../AGENTS.md`](../AGENTS.md) 第 1 章・第 2 章）。
 
 
 ## この層に置くもの
@@ -40,7 +40,7 @@
 
 | ファイルパス | 機能概要 | 主に扱うテーブル | 利用元（Cog / Web） | 備考 |
 | --- | --- | --- | --- | --- |
-| `services/database.py` | SQLite 接続・PRAGMA・マイグレーション・トランザクション・`VACUUM INTO` バックアップ | 全テーブル / `schema_version` | 全 Cog / Web | 接続の唯一の入口（スキーマ v40）。`backup_to()` は独立した接続で実行し、共有の書き込みロックを長時間占有しない
+| `services/database.py` | SQLite 接続・PRAGMA・マイグレーション・トランザクション・`VACUUM INTO` バックアップ | 全テーブル / `schema_version` | 全 Cog / Web | 接続の唯一の入口（スキーマ v41）。`backup_to()` は独立した接続で実行し、共有の書き込みロックを長時間占有しない
 | `services/revision.py` | 同時編集の世代（`revision`）の正規化・欠落（`absent`）の表現・競合例外 `RevisionConflict` | なし | `services/guild_settings.py` / `services/welcome.py` / `services/rolepanel.py` / Web | Discord 非依存。revision の比較は各サービスの書き込みトランザクション内で行う |
 | `services/update.py` | 自己更新（`git pull --ff-only` の実行と結果分類、`requirements*.txt` / `constraints.txt` 変更時の `pip install`、`.env.example` に増えた項目の `.env` への自動追記） | なし | `cogs/owner.py`（`/update`）・`main.py`（起動時の `sync_env_at_startup()`） | Discord 非依存。失敗理由を日本語に分類し、成功時だけ再起動する。`.env` は既存の値を変えず、差分が無ければ書き換えない |
 | `services/bot_bridge.py` | Bot → Web のスナップショット（ギルド名・チャンネル（`type` / `private` / `nsfw` / `restricted`）・ロール・レイテンシ・稼働時間・ゲートウェイ接続）と、Web → Bot の**操作ランナー**（`backup.create`・`config.changed`）。**鮮度付きの稼働状態 `snapshot_status()`**（更新が 90 秒超で `stale: True`・実効 `ready: False`、ゲートウェイ切断も `ready: False`）。`discord` 非依存 | なし（メモリ） | `main.py` / `web/` | 同一プロセスで動く Web が Bot のライブ状態を参照し、ライブ状態が要る操作（手動バックアップの作成）と設定キャッシュの破棄を Bot 側で実行するためのブリッジ。Bot 未起動のときは `BotUnavailable` |
@@ -62,6 +62,7 @@
 | `services/sticky.py` | スティッキーメッセージ（チャンネル下部に残る固定メッセージ）の設定（opt-in 既定 OFF・デバウンス・再投稿間隔の下限）、チャンネルごとの登録・削除・一時停止、再投稿の判定（最新メッセージが自分か・間隔の残り）、投稿 ID の compare-and-set | `sticky_config` / `sticky_messages` | `cogs/sticky/` / `web/`（機能設定の固定メッセージ画面） | Discord 非依存。送信・削除は Cog 側。`record_post()` は読んだ時点の `last_message_id` が一致したときだけ記録する（`expected_created_at` を渡したときは登録の世代 `created_at` も照合。Cog は毎回渡す）。世代が違う場合は作り直された登録なので記録せず、呼び出し側が自分が貼った 1 件を取り消す。`remove_sticky()` も `expected_created_at` を渡したときだけ世代を照合する（Cog は確認画面の世代を渡す）。`set_paused()` は自動停止の理由（`paused_reason`）を残し、再開で消す |
 | `services/sticky_roles.py` | スティッキーロール（退出→再参加時のロール自動復元）の設定（opt-in 既定 OFF・対象モード `selected` / `all_safe`・対象/除外ロール・保持日数 1〜90 日）と、退出時のスナップショットの保存・取得・消費（`take_snapshot`）・期限切れ掃除・件数上限、復元してよいロールを選ぶ純粋関数 `select_role_ids` | `sticky_role_settings` / `sticky_role_snapshots` | `cogs/sticky_roles.py` / `web/`（機能設定のスティッキーロール画面） | Discord 非依存。ロールの安全性（危険権限・チャンネル上書き・Bot 階層・予約ロール）の判定は Cog と `role_validation` が行う。`update_settings` は `revision`・`expect_role_ids`・`expect_enabled` をトランザクション内で照合する |
 | `services/ngword.py` | NGワードフィルタ（Step 1-⑤）の設定（opt-in 既定 OFF・処置 `delete`/`heat`/`warn`・除外ロール/チャンネル）と、単語・フレーズ（最大 200 語）・正規表現（最大 20 本）の検証・登録・削除、日本語の崩し書き正規化（NFKC・不可視文字除去・カナ統一・長音除去・記号/空白挟みの連結）と英単語の境界判定、ReDoS を防ぐ正規表現チェック、本文からの一致判定 — 純粋関数と DB 操作 | `ngword_settings` / `ngword_entries` | `cogs/antiraid/`（`/filter` とメッセージ受信時の判定） / `web/`（機能設定の NGワード画面） | Discord 非依存。生メッセージ本文は保存しない（検知は既存の `detections` のルール `ngword` と詳細監査ログのメタ情報のみ）。コードブロック（閉じられていないものは末尾まで）・カスタム絵文字・メンションは判定の対象外（インラインコードは逆引用符でのすり抜けを防ぐため判定）。ASCII 英数字の語は長い英単語の一部に一致させない（`ass` が `class` に一致しない）。Heat 加算時は `tuning.HEAT_WEIGHTS` の `ngword`（既定 3.0）を使う |
+| `services/ngword_automod.py` | NGワードの Discord 純正 AutoMod 同期（Step 2-⑥）。NGワードの単語・フレーズを KEYWORD ルールのキーワードへ変換（ASCII 英数字だけの語は単語単独、それ以外は `*語*` の部分一致。日本語は正規化後の `match_key`）し、上限（ルール 6 個・1 ルールあたり 1000 語・1 語 60 文字）でクランプ、正規表現・使えない文字・上限超過はスキップ理由ごとに件数と例を集計。除外ロール 20 件・除外チャンネル 50 件を超えた場合は Cog 側が同期を失敗にする（`build_exempt_plan` の `dropped_*`）。Bot が作成した専用ルール（管理タグ `AUTOMOD_RULE_NAME`・保存 ID・作成者 = Bot）だけを編集・削除の対象にし、手動ルールには触れない判断（`resolve_managed_rule`）と、自動同期の設定・同期状態（最終同期時刻・ルール ID・同期/スキップ件数・最終エラー）の DB 操作 | `ngword_automod` | `cogs/antiraid/automod.py`（Discord API 呼び出し・権限確認） / `web/`（機能設定の NGワード画面の AutoMod カード） | Discord 非依存。既定は自動同期 OFF。`record_sync_success` / `record_sync_failure` は設定の世代 `updated_at` を変えない（同期で Web の同時編集検知を進めない）。`ngword_entries` / `ngword_settings` は変更しない |
 | `services/starboard.py` | スターボード（リアクションを集めたメッセージの転載）の設定（opt-in 既定 OFF・転載先・絵文字・しきい値）、転載対象の明示許可、スターの記録（1 人 1 票・自己スターと Bot の除外）、転載の確保 → 記録（二重投稿の防止） | `starboard_config` / `starboard_channels` / `starboard_stars` / `starboard_entries` | `cogs/starboard.py` / `web/`（機能設定のスターボード画面） | Discord 非依存。公開・非 NSFW の判定は Cog が `channel_problem()` に真偽値を渡して行う。`claim_post()` は未登録なら「送信中」の行を作り、`CLAIM_STALE_SECONDS` を過ぎた送信中は取り直す。`complete_post()` は `board_message_id IS NULL` のときだけ記録する（二重転載を防ぐ） |
 | `services/counters.py` | サーバー統計カウンター（チャンネル名にメンバー数・オンライン数・Bot 数などを自動表示）の設定（opt-in 既定 OFF・更新間隔 10〜1440 分・`revision`）、カウンターの CRUD（最大 5 個・同じチャンネルは 1 個）、テンプレートの検証と桁区切りの整形、更新結果の記録（失敗回数・自動停止）、編集クールダウンの計算 | `counter_config` / `stat_counters` | `cogs/counters.py` / `web/`（機能設定の統計カウンター画面） | Discord 非依存。`render_name()` は `{count}` を桁区切りにし、100 文字を超えるときは数値を切らずに周囲の文字を詰める。`edit_cooldown_remaining()` で同じチャンネルへの編集を最短 10 分（`MIN_INTERVAL_SECONDS=600`）に制限し、`mark_failure()` は連続 3 回で自動停止する。`set_counter_enabled(..., False)` は失敗回数・自動停止・理由を消さず（ON に戻すときだけリセット）、`revision` で同時編集を検出する |
 | `services/invites.py` | 招待トラッカー（Step 2-⑨）の設定（opt-in 既定 OFF・ログ通知チャンネル・Fake 判定日数 1〜30 日・新規アカウント 0〜90 日・`revision`）、招待コードと `uses` のキャッシュ、参加 1 件の帰属判定（推測しない。unknown / vanity と理由）、退出時の `left` / `fake` 判定、招待者ランキング・集計・履歴リセット | `invite_tracker_settings` / `invite_cache` / `invite_uses` | `cogs/invites.py` / `web/`（機能設定の招待トラッカー画面） | Discord 非依存。`detect_used_invite()` はキャッシュと最新一覧の `uses` 差分が 1 件だけのときに帰属し、キャッシュ欠落・複数候補・差分なし・一時招待の消失・招待者不明は `unknown` として理由を残す。バニティ URL の使用数が増えたときだけ `vanity`（招待者なし）。`record_join()` / `record_leave()` は無効なギルドでは何も書かない |
@@ -102,7 +103,7 @@
 | `services/info.py` | DB 応答時間・処罰件数の集計・稼働時間の表示 | `punishments`（読取） | `cogs/info.py` / Web | `/ping` `/userinfo` 用 |
 
 
-## テーブル対応（スキーマ v40・78 テーブル）
+## テーブル対応（スキーマ v41・79 テーブル）
 
 
 | テーブル | 所有サービス | 用途 |
@@ -128,6 +129,7 @@
 | `temp_roles` | `services/temp_roles.py` | 期限付きロールの付与記録（ギルド・ユーザー・ロール・付与者・付与/期限時刻・状態 `active`/`revoked`/`failed`・失敗回数・再試行時刻・失敗理由）。有効な `(guild_id, user_id, role_id)` は一意 |
 | `ngword_settings` | `services/ngword.py` | ギルドごとの NGワードフィルタ設定（ON/OFF・処置・除外ロール/チャンネルの JSON・最終変更者）。行が無ければ既定 OFF として扱う |
 | `ngword_entries` | `services/ngword.py` | 登録した単語・フレーズ・正規表現（種類・表示用の原文・照合キー `match_key`・作成者）。`(guild_id, kind, match_key)` が一意 |
+| `ngword_automod` | `services/ngword_automod.py` | ギルドごとの Discord AutoMod 同期（自動同期 ON/OFF・Bot が作成した専用ルールの ID・最終同期/試行時刻・同期済み件数・スキップ件数と理由の JSON・最終エラー・設定の世代 `updated_at`・最終変更者）。行が無ければ自動同期 OFF・ルール未作成として扱う |
 | `starboard_config` | `services/starboard.py` | ギルドごとのスターボード設定（ON/OFF・転載先チャンネル・絵文字・しきい値・最終変更者） |
 | `starboard_channels` | `services/starboard.py` | 転載対象として明示許可されたチャンネル（ギルド＋チャンネルが主キー。許可した人・時刻） |
 | `starboard_stars` | `services/starboard.py` | 誰がどのメッセージに付けたスターか（ギルド＋メッセージ＋ユーザー＋絵文字＋リアクションの種類が主キー。集計は人を重複なく数える） |
@@ -205,7 +207,7 @@
 | `await close()` | 接続を閉じる |
 | `conn` | `aiosqlite.Connection`（未接続なら例外） |
 | `connected` | 接続済みかどうか |
-| `await schema_version()` | 現在のスキーマバージョン（v40。最新は `services/database.py` の `SCHEMA_VERSION`）
+| `await schema_version()` | 現在のスキーマバージョン（v41。最新は `services/database.py` の `SCHEMA_VERSION`）
 | `await pragma(name)` | PRAGMA の値を文字列で取得 |
 | `await backup_to(path)` | WAL 中の DB を 1 ファイルへ複製 |
 | `transaction()` | 接続単位で排他した書き込みトランザクション。`async with db.transaction() as conn:` で `BEGIN IMMEDIATE` 〜 `commit()` / `rollback()` を 1 本のロックで直列化する（内部で `commit()` するサービス関数の書き込みは巻き戻せない点に注意） |
@@ -901,6 +903,25 @@
 | `match_entries(entries, content)` | 本文に一致する最初の登録を返す（単語・フレーズを先に、次に正規表現） |
 | `validate_word` / `validate_regex` / `regex_safety_problem` | 入力検証（単語は正規化後 2 文字以上・100 文字まで。正規表現は後方参照・入れ子の繰り返し・隣り合う繰り返し・1 本あたり 4 個を超える量指定子・50 を超える繰り返し回数を拒否） |
 | `parse_word_input` / `normalize_id_list` | 一括入力の分割 / 除外ロール・チャンネル ID の検証（50 件まで） |
+
+## services/ngword_automod.py — NGワードの Discord 純正 AutoMod 同期
+
+- **機能概要**: `ngword_entries` の単語・フレーズのうち Discord AutoMod の KEYWORD ルールに安全に載せられるものだけを、Bot が作成した専用ルール（ルール名 `AUTOMOD_RULE_NAME`・保存 ID）へ同期するための変換・上限のクランプ・スキップ集計と、同期設定（自動同期 ON/OFF）・同期状態の DB 操作。Discord API の呼び出し（権限確認・ルールの有効/無効をフィルタ ON/OFF と全体ドライランに合わせる・除外超過時の失敗）は `cogs/antiraid/automod.py`。
+- **利用元**: `cogs/antiraid/automod.py`（`/filter automod sync|toggle|remove`） / `cogs/antiraid/filter.py`（`/filter automod status` と自動同期） / Web（`web/routes/filter.py` の AutoMod カード）。
+- **扱うテーブル**: `ngword_automod`。
+
+### 公開関数
+
+| 関数 | 説明 |
+| --- | --- |
+| `keyword_for(pattern, match_key=None)` | 登録語を Discord のキーワードにする（ASCII 英数字と半角スペースだけの語はそのまま単語単独、ASCII の記号を含む語は `*語*`、日本語など非 ASCII を含む語は Moriq の照合キー `match_key`（正規化後のコンパクト形）を `*語*` の部分一致。`*` や `\` を含む語・制御/不可視文字・60 文字超過は `(None, スキップ理由)`） |
+| `build_keyword_plan(entries, *, limit=MAX_KEYWORDS_TOTAL)` | 登録一覧から同期するキーワードを選び、正規表現・使えない文字・文字数超過・重複・1 ルールあたりの上限（`limit`・既定 1000 語）超過を `KeywordPlan`（件数と例）に集計する |
+| `build_exempt_plan(...)` / `build_rule_payload(keywords, ...)` | 除外ロール（フィルタの除外・管理者/Mod・荒らし対策の除外。`@everyone` 除外）と除外チャンネルをまとめ、20 件・50 件を超える分を `dropped_roles` / `dropped_channels` として返す（Cog は超過時に同期を失敗にする）。ルールに送る内容（ルール名・ルール有効・カスタムブロック文・非公開ログチャンネルへの通知アクション）を組み立てる |
+| `resolve_managed_rule(rules, *, stored_rule_id, bot_user_id)` / `rule_slot_problem(...)` | 編集・削除してよい専用ルールの判定（保存 ID のルールが名前・作成者とも一致しなければエラー、ルールが消えていれば新規作成、ID 未保存なら管理タグ＋Bot 作成のルールをちょうど 1 つだけ引き継ぐ）。`rule_slot_problem` は KEYWORD ルール 6 個の上限の判定 |
+| `await get_settings(db, guild_id)` / `await has_settings(db, guild_id)` | 設定と同期状態の取得（未保存は自動同期 OFF・ルール未作成）/ 行の有無 |
+| `await update_settings(db, guild_id, *, enabled, audit, expected_revision=None, changes=None)` | 自動同期 ON/OFF を保存（`revision` を書き込みトランザクション内で照合。`audit` を渡すと `dashboard_audit_logs` にも記録） |
+| `await record_sync_success(...)` / `await record_sync_failure(...)` / `await record_rule_removed(...)` / `await clear_missing_rule(...)` | 成功（ルール ID・件数・スキップ理由・最終同期時刻、エラー消去）/ 失敗（最終試行時刻と最終エラーだけ更新し、前回の成功状態は残す）/ 管理ルール削除（ルール ID と件数をクリア）/ Discord 上に既に無い管理ルールの保存状態（ルール ID・件数）だけを片付ける（最終同期時刻は変えない） |
+| `NORMALIZATION_NOTE` / `SKIP_REASON_LABELS` | Discord AutoMod は崩し書きを正規化しないことの補足文 / スキップ理由の日本語ラベル |
 
 ## services/tickets.py — チケット
 

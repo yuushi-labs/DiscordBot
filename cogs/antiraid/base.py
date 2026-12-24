@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from collections import deque
 from typing import TYPE_CHECKING, Any
 
@@ -35,6 +36,7 @@ class AntiRaidBase:
     _audit_cooldown: dict[tuple[int, int, str], float]
     _invite_cache: dict[int, tuple[float, set[str], bool]]
     _ngword_alert: dict[tuple[int, int], float]
+    _automod_locks: dict[int, asyncio.Lock]
     _views: list[discord.ui.View]
 
     if TYPE_CHECKING:
@@ -111,3 +113,44 @@ class AntiRaidBase:
         ) -> None: ...
 
         async def _ngword_review(self, message: discord.Message, settings: GuildSettings) -> str: ...
+
+        async def _record_ngword_event(
+            self,
+            guild_id: int,
+            *,
+            event_type: str,
+            actor_id: int | None,
+            actor_name: str | None,
+            target_id: int | None = None,
+            target_name: str | None = None,
+            channel_id: int | None = None,
+            message_id: int | None = None,
+            detail: dict[str, Any] | None = None,
+        ) -> None: ...
+
+        async def _record_filter_admin(
+            self,
+            guild: discord.Guild,
+            actor: discord.abc.User | discord.Member,
+            *,
+            summary: str,
+            changes: list[str] | None = None,
+        ) -> None: ...
+
+        async def automod_sync(
+            self,
+            guild: discord.Guild,
+            *,
+            actor_id: int | None = None,
+            actor_name: str | None = None,
+        ) -> Any: ...
+
+        async def automod_remove(
+            self,
+            guild: discord.Guild,
+            *,
+            actor_id: int | None = None,
+            actor_name: str | None = None,
+        ) -> Any: ...
+
+        async def automod_autosync_after_change(self, guild: discord.Guild) -> str | None: ...

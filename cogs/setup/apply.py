@@ -21,6 +21,33 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
+# 変わると Discord AutoMod 同期の内容（有効/無効・除外・通知先）に影響するギルド設定。
+_AUTOMOD_SYNC_KEYS = ("dry_run", "log_channel_id", "admin_role_ids", "exempt_role_ids")
+
+
+async def _autosync_automod_if_needed(
+    bot: DiscordBot,
+    guild: discord.Guild,
+    *,
+    before: GuildSettings,
+    after: GuildSettings,
+) -> None:
+    """全体ドライラン・ログ・管理者/除外ロールが変わったら、NGワードの AutoMod 同期も合わせる。
+
+    自動同期が OFF のギルドでは何もしない（`automod_autosync_after_change` が判定する）。
+    同期の失敗で `/setup` の保存結果は変えない。
+    """
+    if not any(getattr(before, key) != getattr(after, key) for key in _AUTOMOD_SYNC_KEYS):
+        return
+    get_cog = getattr(bot, "get_cog", None)
+    anti_raid = get_cog("AntiRaid") if callable(get_cog) else None
+    if anti_raid is None:
+        return
+    try:
+        await anti_raid.automod_autosync_after_change(guild)
+    except Exception:
+        logger.exception("Discord AutoMod の自動同期に失敗しました guild=%s", getattr(guild, "id", None))
+
 
 async def _apply_draft(
     bot: DiscordBot,
@@ -164,4 +191,5 @@ async def _save_draft_partially(
                 skipped[key] = (
                     "ほかの操作で設定が変わったため保存しませんでした。画面を読み直して、もう一度お試しください。"
                 )
+        await _autosync_automod_if_needed(bot, guild, before=current, after=saved)
     return applied, skipped
