@@ -4,8 +4,8 @@
 招待削除 / サーバー設定変更）について、次を固定する:
 - 既定は「検知＋アラート通知のみ」で、ドライラン OFF でも自動処罰しない
 - 自動処罰はギルド単位の明示 opt-in（`antinuke_extra_punish_enabled`）かつドライラン OFF のときだけ
-- サーバー所有者・Bot 自身・除外ロール・正規の管理者（administrator / manage_guild・
-  管理/Mod ロール）は検知の対象にしない（誤爆防止）
+- サーバー所有者・Bot 自身・除外ロール・正規の管理者（administrator・管理者/Mod ロール）は
+  検知の対象にしない（誤爆防止）。manage_guild だけの実行者は検知するが自動処罰しない
 - 従来のトリガー（チャンネル削除など）の扱いは変えない（回帰）
 - ログ・監査イベントに実行者・種別・回数・しきい値・対象を残す
 """
@@ -132,6 +132,39 @@ def test_can_punish_extra_actor_never_punishes_managers():
         {"actor_id": None},
     ):
         assert antinuke.can_punish_extra_actor(**{**base, **overrides}) is False
+
+
+async def test_migrate_from_v37_adds_antinuke_extra_columns(tmp_path):
+    """v37 の DB を開いても既存の設定を保ったまま、追加トリガーの 2 列が既定値で増える。"""
+    import aiosqlite
+
+    from services import database as database_module
+
+    path = tmp_path / "v37.db"
+    conn = await aiosqlite.connect(path)
+    try:
+        for version, script in database_module.MIGRATIONS:
+            if version > 37:
+                break
+            await conn.executescript(script)
+        await conn.execute("INSERT INTO schema_version (version) VALUES (37)")
+        await conn.execute(
+            "INSERT INTO guild_settings (guild_id, preset, dry_run, updated_at) VALUES (9, 'strict', 0, 'x')"
+        )
+        await conn.commit()
+    finally:
+        await conn.close()
+
+    database = database_module.Database(path)
+    await database.connect()
+    try:
+        assert await database.schema_version() == database_module.SCHEMA_VERSION == 38
+        settings = await guild_settings.get_settings(database, 9)
+        assert settings.preset == "strict"
+        assert settings.antinuke_extra_detection_enabled is True
+        assert settings.antinuke_extra_punish_enabled is False
+    finally:
+        await database.close()
 
 
 def test_changed_guild_fields_only_watches_renaming_and_icons():
