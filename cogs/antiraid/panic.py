@@ -582,6 +582,8 @@ class PanicConfirmView(discord.ui.View):
             )
         elif incident_error:
             incident_result = "Incident Actions の適用に失敗（チャンネルのロックは完了）"
+        elif getattr(settings, "panic_incident_actions_enabled", False):
+            incident_result = "Incident Actions は Discord 側ですでに設定済みのため変更なし"
         else:
             incident_result = "Incident Actions は OFF のため適用なし"
         await _record_incident_audit(

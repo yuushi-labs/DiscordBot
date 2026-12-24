@@ -174,6 +174,8 @@ def create_router(deps: WebDeps) -> APIRouter:
             changes.append(f"招待の一時停止・DM 制限: 設定（{until or '期限不明'} まで）")
         elif incident_error:
             changes.append(f"招待の一時停止・DM 制限: 適用できませんでした（{incident_error}）")
+        elif result.get("incident_skipped"):
+            changes.append("招待の一時停止・DM 制限: Discord 側ですでに設定済みのため変更なし")
         await record_module_change(
             database,
             guild_id,

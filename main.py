@@ -480,6 +480,11 @@ async def web_action(bot: DiscordBot, name: str, payload: dict[str, Any]) -> dic
             "incident_applied": incident_applied,
             "incident_until": incident_until,
             "incident_error": incident_error,
+            "incident_skipped": bool(
+                getattr(settings, "panic_incident_actions_enabled", False)
+                and not incident_applied
+                and not incident_error
+            ),
         }
 
     if name == "antiraid.unpanic":

@@ -1163,3 +1163,31 @@ async def test_panic_panel_writes_no_release_audit_when_nothing_is_active(bot, d
     row = await cursor.fetchone()
     await cursor.close()
     assert row["n"] == 0
+
+
+async def test_panic_confirm_audits_when_incident_actions_are_already_set_by_discord(bot, db):
+    import json
+    from datetime import UTC, datetime, timedelta
+
+    from services import logging as audit_service
+    from services.guild_settings import update_settings
+
+    await audit_service.save_config(db, GUILD, enabled=True, log_channel_id=999)
+    await update_settings(db, GUILD, panic_incident_actions_enabled=True)
+    await _claim_confirmation(db)
+    guild = _guild([_channel(11, send_messages=True)])
+    existing = datetime.now(UTC) + timedelta(hours=2)
+    guild.invites_paused_until = existing
+    guild.dms_paused_until = existing
+    guild.edit = AsyncMock()
+    view = antiraid_module.PanicConfirmView(bot)
+    interaction = _interaction(db=db, guild=guild)
+    await _press(view, 0, interaction)
+    guild.edit.assert_not_awaited()
+    cursor = await db.conn.execute("SELECT detail FROM audit_log_events WHERE guild_id = ? ORDER BY id DESC", (GUILD,))
+    row = await cursor.fetchone()
+    await cursor.close()
+    detail = json.loads(row["detail"])
+    assert "すでに設定済み" in detail["result"]
+    panel = interaction.followup.send.await_args.kwargs["embed"]
+    assert "適用できませんでした" not in (panel.description or "")
