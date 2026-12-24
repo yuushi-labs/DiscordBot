@@ -102,6 +102,8 @@ EVENT_TITLES: dict[str, str] = {
     "antiraid_incident_settings": "🚨 パニック時の追加アクション設定",
     "ngword_admin_action": "🚫 NGワード管理操作",
     "ngword_detection": "🚫 NGワード検知",
+    "antiraid_antinuke_settings": "🛡️ Anti-Nuke 追加トリガー設定",
+    "antinuke_detection": "🚨 Anti-Nuke 検知",
 }
 
 EVENT_COLORS: dict[str, discord.Color] = {
@@ -139,6 +141,8 @@ EVENT_COLORS: dict[str, discord.Color] = {
     "antiraid_incident_settings": discord.Color.blurple(),
     "ngword_admin_action": discord.Color.blurple(),
     "ngword_detection": discord.Color.orange(),
+    "antiraid_antinuke_settings": discord.Color.blurple(),
+    "antinuke_detection": discord.Color.red(),
 }
 
 DETAIL_LABELS: dict[str, str] = {
@@ -156,6 +160,10 @@ DETAIL_LABELS: dict[str, str] = {
     "mode": "対象モード",
     "duration": "期間",
     "count": "件数",
+    "trigger": "種別",
+    "threshold": "しきい値（回）",
+    "target": "対象",
+    "permissions": "付与された権限",
     "before_content": "変更前の本文",
     "notice": "補足",
     "level": "レベル",

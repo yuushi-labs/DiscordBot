@@ -17,8 +17,8 @@
 - `ai_review.py` — AI モデレーション（Jev AI）による補助判定と帯に応じた処置
 - `spam.py` — アンチスパム（個人単位の Heat 検知・分散スパム検知・AI への委譲）
 - `join_guard.py` — アンチレイド（参加急増・JoinGate の判定と処置）
-- `anti_nuke.py` — Anti-Nuke（監査ログの危険操作の検知・ロール剥離・タイムアウト）
-- `commands.py` — `/antibot`・`/antiraid status` のハイブリッドコマンド
+- `anti_nuke.py` — Anti-Nuke（監査ログの危険操作の検知・ロール剥離・タイムアウト・追加トリガー）
+- `commands.py` — `/antibot`・`/antinuke`・`/antiraid status` のハイブリッドコマンド
 - `filter.py` — NGワードフィルタ（`/filter` のコマンドとメッセージ受信時の判定）
 
 この `__init__.py` は拡張のエントリポイントと、従来 `cogs.antiraid` から参照していた名前の
@@ -74,6 +74,7 @@ from .constants import (
     _CHANNEL_HISTORY_IDLE_SECONDS,
     _CROSS_ALERT_USER_LIMIT,
     _DM_STAGES,
+    _EXTRA_AUDIT_ACTIONS,
     _GUARD_ACTION_LABELS,
     _STAGE_ACTIONS,
     _STAGE_LABELS,
@@ -137,6 +138,7 @@ __all__ = [
     "_CHANNEL_HISTORY_IDLE_SECONDS",
     "_CROSS_ALERT_USER_LIMIT",
     "_DM_STAGES",
+    "_EXTRA_AUDIT_ACTIONS",
     "_GUARD_ACTION_LABELS",
     "_PayloadAuthor",
     "_PayloadMessage",
