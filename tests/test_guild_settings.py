@@ -177,3 +177,23 @@ async def test_expected_revision_is_checked_inside_the_write_transaction(db):
     )
     assert sum(isinstance(result, guild_settings.RevisionConflict) for result in results) == 1
     assert (await get_settings(db, 100)).preset in {"relaxed", "strict"}
+
+
+async def test_panic_incident_actions_settings_default_off_and_clamp_hours(db):
+    defaults = await get_settings(db, 100)
+    assert defaults.panic_incident_actions_enabled is False
+    assert defaults.panic_incident_actions_hours == 24
+
+    saved = await update_settings(db, 100, panic_incident_actions_enabled=True, panic_incident_actions_hours=99)
+    assert saved.panic_incident_actions_enabled is True
+    assert saved.panic_incident_actions_hours == 24  # 最大 24 時間に丸める
+
+    saved = await update_settings(db, 100, panic_incident_actions_hours=0)
+    assert saved.panic_incident_actions_hours == 1
+    assert saved.panic_incident_actions_enabled is True  # 触っていない項目は保つ
+
+    saved = await update_settings(db, 100, panic_incident_actions_hours="12")
+    assert saved.panic_incident_actions_hours == 12
+
+    with pytest.raises(ValueError):
+        await update_settings(db, 100, panic_incident_actions_hours="abc")

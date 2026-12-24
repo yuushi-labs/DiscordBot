@@ -199,4 +199,4 @@ pip-audit                            # 入れた環境の依存を監査
 | Web ダッシュボードの案内 | `/dashboard` | 公開 URL を開くリンク Button |
 
 
-すべて `/` と `.!` の両方で動き、状態は SQLite（スキーマ v32・66 テーブル）に保存するため再起動後もボタン・リマインダー・抽選がそのまま動きます。実装の詳細とコマンド一覧は [`cogs/README.md`](cogs/README.md)、サービスとテーブルの対応は [`services/README.md`](services/README.md) を参照してください。既定値（プリセットの数値・しきい値など）は [`services/tuning.py`](services/tuning.py) に集約しており、SPEC 9.4 で確定しています（ギルド単位の上書きは `⚙️ 数値詳細(Modal)` や Web の設定画面から）。
+すべて `/` と `.!` の両方で動き、状態は SQLite（スキーマ v33・66 テーブル）に保存するため再起動後もボタン・リマインダー・抽選がそのまま動きます。実装の詳細とコマンド一覧は [`cogs/README.md`](cogs/README.md)、サービスとテーブルの対応は [`services/README.md`](services/README.md) を参照してください。既定値（プリセットの数値・しきい値など）は [`services/tuning.py`](services/tuning.py) に集約しており、SPEC 9.4 で確定しています（ギルド単位の上書きは `⚙️ 数値詳細(Modal)` や Web の設定画面から）。

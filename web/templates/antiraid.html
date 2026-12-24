@@ -14,6 +14,9 @@
 
 {% if panicked %}<p class="alert alert-ok" role="status">緊急ロックダウンを開始しました。変更は監査ログに記録されています。</p>{% endif %}
 {% if released %}<p class="alert alert-ok" role="status">緊急ロックダウンを解除しました。変更は監査ログに記録されています。</p>{% endif %}
+{% if incident_saved %}<p class="alert alert-ok" role="status">パニック時の追加アクションの設定を保存しました。</p>{% endif %}
+{% if incident_cleared %}<p class="alert alert-ok" role="status">Moriq が設定した招待の一時停止・DM 制限を解除しました。変更は監査ログに記録されています。</p>{% endif %}
+{% if incident_nothing %}<p class="alert alert-ok" role="status">解除する招待の一時停止・DM 制限は残っていません。</p>{% endif %}
 {% if error %}<p class="alert alert-error" role="alert">実行できませんでした: {{ error }}</p>{% endif %}
 {% if not bot_online %}
 <p class="alert alert-warn" role="status">Bot がこのサーバーに参加していない（または状態を取得できない）ため、チャンネル名・ロール名の一部は ID で表示しています。</p>
@@ -50,6 +53,57 @@
   </div>
   {% endif %}
   <p class="muted small">この画面からも緊急ロックダウンの開始・解除ができます（変更は監査ログに残ります）。Discord の <code>/panic</code> からも同じように操作できます。</p>
+</section>
+
+<section class="card" id="incident-actions">
+  <div class="card-head">
+    <h2>パニック時の Discord 純正アクション（招待停止・DM 制限）</h2>
+    <span class="badge {{ 'badge-ok' if settings.panic_incident_actions_enabled else 'badge-muted' }}">{{ 'ON' if settings.panic_incident_actions_enabled else 'OFF' }}</span>
+  </div>
+  <p class="muted small">
+    緊急ロックダウンの開始時に、Discord の Incident Actions で<b>招待リンクを一時停止</b>し、<b>メンバーへの DM を制限</b>します（既定 OFF）。
+    期限は最大 24 時間で、期限が来ると Discord 側で自動的に解除されます。Moriq は解除時に、自分が設定した項目だけを戻します。
+  </p>
+  <form method="post" action="/guilds/{{ guild.id }}/antiraid/incident-settings" class="stack">
+    <input type="hidden" name="csrf" value="{{ csrf }}" />
+    <label class="check">
+      <input type="checkbox" name="enabled" value="1" {{ 'checked' if settings.panic_incident_actions_enabled }} />
+      <span>🚨 緊急ロックダウン時に招待を一時停止し、DM を制限する</span>
+    </label>
+    <div class="form-grid">
+      <label class="field">
+        <span>期限（1〜24 時間）</span>
+        <input type="number" name="hours" min="1" max="24" step="1" value="{{ settings.panic_incident_actions_hours }}" />
+        <span class="hint">24 時間を超える指定は 24 時間に丸めます。</span>
+      </label>
+    </div>
+    <div class="actions">
+      <button type="submit" class="button button-primary button-small">設定を保存</button>
+    </div>
+  </form>
+  <h3>Discord での現在の状態</h3>
+  {% if incident_live %}
+  <ul class="plain-list small">
+    <li>招待の一時停止: {{ format_dt(incident_live.invites_paused_until) if incident_live.invites_paused_until else 'なし' }}</li>
+    <li>DM の制限: {{ format_dt(incident_live.dms_paused_until) if incident_live.dms_paused_until else 'なし' }}</li>
+  </ul>
+  {% elif incident_live_error %}
+  <p class="alert alert-warn small" role="status">Discord での状態を取得できませんでした: {{ incident_live_error }}</p>
+  {% else %}
+  <p class="muted small">Bot がオンラインのときに、Discord 側の状態を表示します。</p>
+  {% endif %}
+  <h3>Moriq が設定した分</h3>
+  {% if incident_pending %}
+  <p>未解除: {{ incident_pending | join('・') }}（期限 {{ format_dt(incident_until) }}）</p>
+  <form method="post" action="/guilds/{{ guild.id }}/antiraid/incident-clear" data-confirm="Moriq が設定した招待の一時停止・DM 制限を解除しますか？" data-confirm-target="招待停止・DM 制限（{{ guild.name }}）">
+    <input type="hidden" name="csrf" value="{{ csrf }}" />
+    <button type="submit" class="button button-small">招待停止・DM制限を解除</button>
+  </form>
+  {% elif incident_applied %}
+  <p class="muted small">解除済みです（Moriq が設定した項目は残っていません）。</p>
+  {% else %}
+  <p class="muted small">いまは設定していません。</p>
+  {% endif %}
 </section>
 
 <section class="card">
