@@ -57,6 +57,7 @@ INITIAL_COGS: tuple[str, ...] = (
     "cogs.verify",
     "cogs.tempvoice",
     "cogs.welcome",
+    "cogs.sticky_roles",
     "cogs.tickets",
     "cogs.polls",
     "cogs.reminders",

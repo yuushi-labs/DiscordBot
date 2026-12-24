@@ -3,6 +3,7 @@
   'levels': '🏆 レベル',
   'starboard': '⭐ スターボード',
   'sticky': '📌 固定メッセージ',
+  'stickyroles': '🎭 スティッキーロール',
   'backup': '💾 バックアップ',
   'verify': '✅ 認証（Verify）',
   'tempvoice': '🔊 自動ボイス',
@@ -36,6 +37,7 @@
     <div class="feature-group">
       <p class="feature-group-label">運営・ツール</p>
       <a class="{{ 'active' if active == 'sticky' }}" href="/guilds/{{ guild.id }}/sticky" aria-current="{{ 'page' if active == 'sticky' else 'false' }}">📌 固定メッセージ</a>
+      <a class="{{ 'active' if active == 'stickyroles' }}" href="/guilds/{{ guild.id }}/stickyroles" aria-current="{{ 'page' if active == 'stickyroles' else 'false' }}">🎭 スティッキーロール</a>
       <a class="{{ 'active' if active == 'tags' }}" href="/guilds/{{ guild.id }}/tags" aria-current="{{ 'page' if active == 'tags' else 'false' }}">🏷️ タグ</a>
       <a class="{{ 'active' if active == 'giveaway' }}" href="/guilds/{{ guild.id }}/giveaway" aria-current="{{ 'page' if active == 'giveaway' else 'false' }}">🎁 抽選</a>
       <a class="{{ 'active' if active == 'announce' }}" href="/guilds/{{ guild.id }}/announce" aria-current="{{ 'page' if active == 'announce' else 'false' }}">📢 定期アナウンス</a>

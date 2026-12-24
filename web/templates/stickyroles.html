@@ -1,0 +1,111 @@
+{% extends "base.html" %}
+{% block title %}スティッキーロール{% endblock %}
+{% block content %}
+{% include "_feature_tabs.html" %}
+<section class="hero">
+  <div>
+    <h1><span aria-hidden="true">🎭</span> スティッキーロール</h1>
+    <p class="lead">
+      退出したメンバーが持っていたロールのうち、許可したものを覚えておき、再参加したときに自動で復元します。
+      ギルドごとに ON にしたときだけ動きます（既定は OFF）。
+    </p>
+  </div>
+</section>
+
+{% if saved == '1' %}<p class="alert alert-ok" role="status">スティッキーロールの設定を保存しました。</p>{% endif %}
+{% if error %}<p class="alert alert-error" role="alert">保存できませんでした: {{ error }}</p>{% endif %}
+{% if not bot_online %}
+<p class="alert alert-warn" role="status">
+  Bot がこのサーバーに参加していない（または状態を取得できない）ため、ロールの一覧と保存時の検証ができません。
+  対象ロールを変更して保存するには、Bot を起動してからもう一度お試しください。
+</p>
+{% endif %}
+{% if not can_edit %}
+<p class="alert alert-warn" role="status">
+  スティッキーロールの変更は管理者（Administrator）だけが行えます（参加者へロールを付与する設定のため、Discord のコマンドと同じ基準です）。
+  画面は閲覧できますが、保存ボタンは無効です。
+</p>
+{% endif %}
+
+<section class="card">
+  <div class="card-head"><h2>いまの状態</h2></div>
+  <div class="form-grid">
+    <div>
+      <p class="muted small">状態</p>
+      <p><strong>{{ '✅ 有効' if settings.enabled else '⏸️ 無効（既定）' }}</strong></p>
+    </div>
+    <div>
+      <p class="muted small">保存中の退出記録</p>
+      <p><strong>{{ snapshot_count }} 人分</strong>（保持 {{ settings.retention_days }} 日）</p>
+    </div>
+  </div>
+  <p class="hint">
+    退出したメンバーのロールを保存し、再参加時に復元します。保存・復元のたびに、危険な権限・管理ロール・Bot より上のロール・
+    予約ロール（管理者/Mod・除外・隔離）を再検証し、安全でないものは付与しません。
+    隔離ロールを持っている・タイムアウト中のメンバーは退出時に保存しません。
+  </p>
+</section>
+
+<form method="post" action="/guilds/{{ guild.id }}/stickyroles" class="stack" data-confirm="この内容でスティッキーロールの設定を保存しますか？" data-dirty-form>
+  <input type="hidden" name="csrf" value="{{ csrf }}" />
+  <input type="hidden" name="revision" value="{{ settings.updated_at or 'absent' }}" />
+
+  <section class="card">
+    <div class="card-head"><h2>有効・対象モード・保持日数</h2></div>
+    <label class="check">
+      <input type="checkbox" name="enabled" value="1" {{ 'checked' if settings.enabled }} {{ 'disabled' if not can_edit }} />
+      <span>スティッキーロールを有効にする（再参加時に自動で復元する）</span>
+    </label>
+    <div class="form-grid">
+      <label class="field">
+        <span>対象モード</span>
+        <select name="mode" {{ 'disabled' if not can_edit }}>
+          {% for key, label in mode_labels.items() %}
+          <option value="{{ key }}" {{ 'selected' if settings.mode == key }}>{{ label }}</option>
+          {% endfor %}
+        </select>
+        <span class="hint">
+          「指定したロールだけ」は下の対象ロールに入れたものだけを復元します。
+          「安全なロールすべて」は、危険な権限・管理ロール・Bot より上のロールを除いたすべてのロールを（除外ロールを除いて）復元します。
+        </span>
+      </label>
+      <label class="field">
+        <span>保存する日数（{{ retention_min }}〜{{ retention_max }} 日）</span>
+        <input type="number" name="retention_days" min="{{ retention_min }}" max="{{ retention_max }}" value="{{ settings.retention_days }}" {{ 'disabled' if not can_edit }} />
+        <span class="hint">退出からこの日数を過ぎた記録は自動で消えます（次回の保存から新しい日数が適用されます）。</span>
+      </label>
+    </div>
+  </section>
+
+  <section class="card">
+    <div class="card-head"><h2>対象ロール（「指定したロールだけ」モードで使う）</h2></div>
+    {% with name='role_ids', label='復元を許可するロール', hint='このロールに入れたものだけを復元します（最大 ' ~ max_roles ~ ' 個）。', current_ids=settings.role_ids, extra_roles=extra_roles %}
+    {% include "_role_multiselect.html" %}
+    {% endwith %}
+    {% if role_problems %}
+    <div class="alert alert-warn" role="status">
+      <p><strong>いま復元できない対象ロールがあります:</strong></p>
+      <ul>
+        {% for problem in role_problems %}<li>{{ problem }}</li>{% endfor %}
+      </ul>
+    </div>
+    {% endif %}
+    <p class="hint">
+      <code>@everyone</code>・外部連携（managed）ロール・Bot の最上位ロール以上・危険な権限（administrator / manage_guild / manage_roles / ban_members 等）・
+      チャンネル権限の上書きが危険なロール・管理者/Mod・除外・隔離ロールは、選んでも保存できず、復元もされません。
+    </p>
+  </section>
+
+  <section class="card">
+    <div class="card-head"><h2>除外ロール</h2></div>
+    {% with name='excluded_role_ids', label='復元しないロール', hint='「安全なロールすべて」モードでも、ここに入れたロールは復元しません（カスタムのミュートロールなどに）。', current_ids=settings.excluded_role_ids, extra_roles=extra_excluded %}
+    {% include "_role_multiselect.html" %}
+    {% endwith %}
+  </section>
+
+  <div class="sticky-actions">
+    <button class="button button-primary" type="submit" {{ 'disabled' if not can_edit }}>この内容で保存する</button>
+    <span class="dirty-indicator" data-dirty-indicator hidden>● 未保存の変更があります</span>
+  </div>
+</form>
+{% endblock %}
