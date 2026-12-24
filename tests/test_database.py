@@ -90,7 +90,7 @@ async def test_foreign_keys(db):
 
 def test_schema_version_and_table_count_are_pinned():
     # ドキュメント（README / services/README / SPEC）と同時に更新する。
-    assert SCHEMA_VERSION == 32
+    assert SCHEMA_VERSION == 33
     assert len(EXPECTED_TABLES) == 66
 
 
@@ -103,6 +103,16 @@ async def test_rolepanel_updated_at_column_exists(db):
     columns = {row["name"] for row in await cursor.fetchall()}
     await cursor.close()
     assert "updated_at" in columns
+
+
+async def test_panic_incident_actions_columns_exist(db):
+    cursor = await db.conn.execute("PRAGMA table_info(guild_settings)")
+    settings_columns = {row["name"] for row in await cursor.fetchall()}
+    cursor = await db.conn.execute("PRAGMA table_info(lockdowns)")
+    lockdown_columns = {row["name"] for row in await cursor.fetchall()}
+    await cursor.close()
+    assert {"panic_incident_actions_enabled", "panic_incident_actions_hours"} <= settings_columns
+    assert "incident_actions" in lockdown_columns
 
 
 async def test_expected_tables_created(db):

@@ -11,7 +11,16 @@ from typing import Any
 
 import aiosqlite
 
-from services import bot_bridge, dashboard, heat, role_conflicts, role_validation, settings_validation, tuning
+from services import (
+    bot_bridge,
+    dashboard,
+    heat,
+    lockdown,
+    role_conflicts,
+    role_validation,
+    settings_validation,
+    tuning,
+)
 from services.database import Database
 from services.revision import RevisionConflict, current_revision, normalize_revision
 from services.role_validation import overlap_problem
@@ -71,6 +80,11 @@ class GuildSettings:
     webhook_auto_delete_enabled: bool = False
     allowed_webhook_ids: list[int] = field(default_factory=list)
     bot_guard_exempt_channel_ids: list[int] = field(default_factory=list)
+    # --- 緊急ロックダウン時の Incident Actions（SPEC 9.25） -------------------
+    # ギルドごとに明示的に ON にしたときだけ、`/panic` 開始時に招待の一時停止・DM 制限も行う（既定 OFF）。
+    panic_incident_actions_enabled: bool = False
+    # 有効時間（1〜24 時間、既定 24 時間。Discord の上限が 24 時間）。
+    panic_incident_actions_hours: int = lockdown.INCIDENT_ACTIONS_DEFAULT_HOURS
     updated_at: str | None = None
 
     @property
@@ -131,6 +145,8 @@ _SETTABLE = {
     "webhook_auto_delete_enabled",
     "allowed_webhook_ids",
     "bot_guard_exempt_channel_ids",
+    "panic_incident_actions_enabled",
+    "panic_incident_actions_hours",
 }
 
 # AI 設定のキー（書き込み時点の権限再確認・対象の絞り込みに使う）。
@@ -216,6 +232,13 @@ def safe_confidence(value: Any, *, default: float) -> float:
     return number
 
 
+def _safe_incident_hours(value: Any) -> int:
+    try:
+        return lockdown.coerce_incident_hours(value)
+    except ValueError:
+        return lockdown.INCIDENT_ACTIONS_DEFAULT_HOURS
+
+
 def _row_to_settings(row: aiosqlite.Row) -> GuildSettings:
     return GuildSettings(
         guild_id=int(row["guild_id"]),
@@ -242,6 +265,8 @@ def _row_to_settings(row: aiosqlite.Row) -> GuildSettings:
         webhook_auto_delete_enabled=bool(row["webhook_auto_delete_enabled"]),
         allowed_webhook_ids=_safe_int_list(row["allowed_webhook_ids"]),
         bot_guard_exempt_channel_ids=_safe_int_list(row["bot_guard_exempt_channel_ids"]),
+        panic_incident_actions_enabled=bool(row["panic_incident_actions_enabled"]),
+        panic_incident_actions_hours=_safe_incident_hours(row["panic_incident_actions_hours"]),
         updated_at=row["updated_at"],
     )
 
@@ -502,6 +527,15 @@ async def update_settings(
             if "bot_guard_exempt_channel_ids" in fields
             else list(current.bot_guard_exempt_channel_ids)
         )
+        # --- 緊急ロックダウン時の Incident Actions ---------------------------
+        panic_incident_enabled = bool(
+            fields.get("panic_incident_actions_enabled", current.panic_incident_actions_enabled)
+        )
+        panic_incident_hours = (
+            current.panic_incident_actions_hours
+            if fields.get("panic_incident_actions_hours") is None
+            else lockdown.coerce_incident_hours(fields["panic_incident_actions_hours"])
+        )
         values = {
             "guild_id": guild_id,
             "preset": fields.get("preset", current.preset),
@@ -550,6 +584,8 @@ async def update_settings(
             ),
             "allowed_webhook_ids": json.dumps(allowed_webhooks),
             "bot_guard_exempt_channel_ids": json.dumps(guard_excluded),
+            "panic_incident_actions_enabled": int(panic_incident_enabled),
+            "panic_incident_actions_hours": panic_incident_hours,
             "updated_at": _now(),
         }
         await conn.execute(
@@ -561,7 +597,8 @@ async def update_settings(
                     ai_gray_threshold, ai_out_threshold, ai_gray_heat, ai_out_heat,
                     ai_out_action, ai_min_confidence, anti_bot_add_enabled, allowed_bot_ids,
                     bot_webhook_guard_enabled, webhook_auto_delete_enabled,
-                    allowed_webhook_ids, bot_guard_exempt_channel_ids, updated_at
+                    allowed_webhook_ids, bot_guard_exempt_channel_ids,
+                    panic_incident_actions_enabled, panic_incident_actions_hours, updated_at
                 ) VALUES (
                     :guild_id, :preset, :dry_run, :log_channel_id, :admin_role_ids,
                     :exempt_role_ids, :quarantine_role_id, :overrides, :ephemeral_public_commands,
@@ -569,7 +606,8 @@ async def update_settings(
                     :ai_gray_threshold, :ai_out_threshold, :ai_gray_heat, :ai_out_heat,
                     :ai_out_action, :ai_min_confidence, :anti_bot_add_enabled, :allowed_bot_ids,
                     :bot_webhook_guard_enabled, :webhook_auto_delete_enabled,
-                    :allowed_webhook_ids, :bot_guard_exempt_channel_ids, :updated_at
+                    :allowed_webhook_ids, :bot_guard_exempt_channel_ids,
+                    :panic_incident_actions_enabled, :panic_incident_actions_hours, :updated_at
                 )
                 ON CONFLICT(guild_id) DO UPDATE SET
                     preset = excluded.preset,
@@ -595,6 +633,8 @@ async def update_settings(
                     webhook_auto_delete_enabled = excluded.webhook_auto_delete_enabled,
                     allowed_webhook_ids = excluded.allowed_webhook_ids,
                     bot_guard_exempt_channel_ids = excluded.bot_guard_exempt_channel_ids,
+                    panic_incident_actions_enabled = excluded.panic_incident_actions_enabled,
+                    panic_incident_actions_hours = excluded.panic_incident_actions_hours,
                     updated_at = excluded.updated_at
                 """,
             values,

@@ -17,7 +17,7 @@ from typing import Any
 
 import aiosqlite
 
-SCHEMA_VERSION = 32
+SCHEMA_VERSION = 33
 
 SCHEMA_V1 = """
 CREATE TABLE IF NOT EXISTS schema_version (
@@ -1244,6 +1244,16 @@ CREATE INDEX IF NOT EXISTS idx_radar_network_audit_guild
 """
 
 
+# v33: 緊急ロックダウン（`/panic`）と Discord 純正 Incident Actions（招待の一時停止・DM 制限）の連携。
+# ギルド単位の opt-in 設定（既定 OFF）と期限（1〜24 時間、既定 24 時間）を guild_settings に追加し、
+# lockdowns にはそのロックダウンで Moriq が適用した項目・期限・未解除の項目を JSON で記録する。
+SCHEMA_V33 = """
+ALTER TABLE guild_settings ADD COLUMN panic_incident_actions_enabled INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE guild_settings ADD COLUMN panic_incident_actions_hours INTEGER NOT NULL DEFAULT 24;
+ALTER TABLE lockdowns ADD COLUMN incident_actions TEXT NOT NULL DEFAULT '{}';
+"""
+
+
 MIGRATIONS: tuple[tuple[int, str], ...] = (
     (1, SCHEMA_V1),
     (2, SCHEMA_V2),
@@ -1277,6 +1287,7 @@ MIGRATIONS: tuple[tuple[int, str], ...] = (
     (30, SCHEMA_V30),
     (31, SCHEMA_V31),
     (32, SCHEMA_V32),
+    (33, SCHEMA_V33),
 )
 
 

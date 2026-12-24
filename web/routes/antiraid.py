@@ -6,18 +6,22 @@ Discord の `/panic`・`/antiraid`・`/antibot` と同じ情報を画面でも�
 
 from __future__ import annotations
 
+import asyncio
 from typing import Any
 from urllib.parse import quote
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import HTMLResponse
 
-from services import bot_bridge, bot_guard, guild_settings
+from services import bot_bridge, bot_guard, guild_settings, role_validation
 from services import lockdown as lockdown_service
 from web.auth import Session
 from web.deps import WebDeps
 from web.redirects import _redirect
 from web.route_helpers import ADMIN_ONLY_ERROR, can_manage_server, record_module_change, run_bot_action
+
+# Discord 側の現在値を取りに行く Bot アクションを待つ上限（秒）。固まっても画面は表示する。
+INCIDENT_STATUS_TIMEOUT_SECONDS = 2.0
 
 # `bot_guard_events.kind` の表示名（`services/bot_guard.py` の定数と対応）。
 KIND_LABELS: dict[str, str] = {
@@ -82,6 +86,29 @@ def create_router(deps: WebDeps) -> APIRouter:
             }
             for event in events
         ]
+        # Discord 側の一時停止・DM 制限の現在値（Bot 起動中にだけ取得する。取れなくても画面は出す）。
+        incident_live: dict[str, Any] | None = None
+        incident_live_error: str | None = None
+        if bot_online and bot_bridge.has_action_runner():
+            try:
+                status_result = await asyncio.wait_for(
+                    run_bot_action("antiraid.incident_status", {"guild_id": guild_id}),
+                    timeout=INCIDENT_STATUS_TIMEOUT_SECONDS,
+                )
+            except TimeoutError:
+                status_result = {"ok": False, "reason": "Discord の状態取得がタイムアウトしました。"}
+            if status_result.get("ok"):
+                incident_live = {
+                    "invites_paused_until": status_result.get("invites_paused_until"),
+                    "dms_paused_until": status_result.get("dms_paused_until"),
+                }
+            else:
+                incident_live_error = str(status_result.get("reason") or "状態を取得できませんでした。")
+        incident_pending = lockdown_service.incident_action_labels(
+            active_lockdown.incident_actions.pending if active_lockdown is not None else []
+        )
+        incident_until = active_lockdown.incident_actions.until if active_lockdown is not None else None
+        incident_applied = bool(active_lockdown is not None and active_lockdown.incident_actions.applied)
         return render(
             request,
             "antiraid.html",
@@ -101,8 +128,17 @@ def create_router(deps: WebDeps) -> APIRouter:
             ],
             log_channel_label=channel_label(settings.log_channel_id) if settings.log_channel_id else "未設定",
             bot_online=bot_online,
+            incident_live=incident_live,
+            incident_live_error=incident_live_error,
+            incident_pending=incident_pending,
+            incident_until=incident_until,
+            incident_applied=incident_applied,
             panicked=request.query_params.get("panicked"),
             released=request.query_params.get("released"),
+            incident_saved=request.query_params.get("incident_saved"),
+            incident_cleared=request.query_params.get("incident_cleared"),
+            incident_skipped=request.query_params.get("incident_skipped"),
+            incident_nothing=request.query_params.get("incident_nothing"),
             error=request.query_params.get("error"),
         )
 
@@ -120,15 +156,39 @@ def create_router(deps: WebDeps) -> APIRouter:
                 f"/guilds/{guild_id}/antiraid?error={quote('Bot が起動していないため緊急ロックダウンを開始できません。')}"
             )
         # Bot が動いているときは、実際のチャンネル権限も止める（`/panic` と同じ処理）。
-        result = await run_bot_action("antiraid.panic", {"guild_id": guild_id})
+        # ギルドが opt-in していれば、Discord 純正の招待停止・DM 制限もあわせて設定される。
+        result = await run_bot_action(
+            "antiraid.panic",
+            {"guild_id": guild_id, "actor_id": session.user_id, "actor_name": session.name},
+        )
         if not result.get("ok"):
             reason = str(result.get("reason") or "緊急ロックダウンを開始できませんでした。")
             return _redirect(f"/guilds/{guild_id}/antiraid?error={quote(reason)}")
         locked = result.get("locked")
         total = result.get("total")
+        incident_error = result.get("incident_error")
+        attempted_keys = [
+            str(key)
+            for key in result.get("incident_attempted") or []
+            if str(key) in lockdown_service.INCIDENT_ACTION_KEYS
+        ]
+        failed_keys = attempted_keys or list(lockdown_service.INCIDENT_ACTION_KEYS)
+        failed_text = "・".join(lockdown_service.incident_action_labels(failed_keys)) or "招待の一時停止・DM 制限"
+        existing_keys = [key for key in lockdown_service.INCIDENT_ACTION_KEYS if key not in failed_keys]
+        existing_text = "・".join(lockdown_service.incident_action_labels(existing_keys))
         changes = ["緊急ロックダウン: 解除済み → 実行中"]
         if isinstance(locked, int) and isinstance(total, int):
             changes.append(f"ロック対象: {locked}/{total} チャンネル")
+        if result.get("incident_applied"):
+            until = str(result.get("incident_until") or "")
+            changes.append(f"招待の一時停止・DM 制限: 設定（{until or '期限不明'} まで）")
+        elif incident_error:
+            change = f"{failed_text}: 適用できませんでした（{incident_error}）"
+            if existing_text:
+                change += f" / すでに設定済みの{existing_text}は変更なし"
+            changes.append(change)
+        elif result.get("incident_skipped"):
+            changes.append("招待の一時停止・DM 制限: Discord 側ですでに設定済みのため変更なし")
         await record_module_change(
             database,
             guild_id,
@@ -138,8 +198,18 @@ def create_router(deps: WebDeps) -> APIRouter:
             summary="Web から緊急ロックダウンを開始",
             changes=changes,
         )
+        warnings: list[str] = []
         if isinstance(locked, int) and isinstance(total, int) and locked < total:
-            warn = f"{locked}/{total} チャンネルのみロックしました。残りのチャンネルの権限を確認してください。"
+            warnings.append(
+                f"{locked}/{total} チャンネルのみロックしました。残りのチャンネルの権限を確認してください。"
+            )
+        if incident_error:
+            warning = f"{failed_text}は適用できませんでした: {incident_error}"
+            if existing_text:
+                warning += f"（すでに Discord 側で設定済みの{existing_text}には触れていません）"
+            warnings.append(warning)
+        if warnings:
+            warn = " ".join(warnings)
             return _redirect(f"/guilds/{guild_id}/antiraid?panicked=1&error={quote(warn)}")
         return _redirect(f"/guilds/{guild_id}/antiraid?panicked=1")
 
@@ -152,10 +222,41 @@ def create_router(deps: WebDeps) -> APIRouter:
         if not can_manage_server(guild, session):
             raise HTTPException(status_code=403, detail=ADMIN_ONLY_ERROR)
         database = db(request)
+        incident_cleared = False
+        incident_cleared_keys: list[str] = []
+        incident_skipped_list: list[str] = []
         if bot_bridge.has_action_runner():
-            result = await run_bot_action("antiraid.unpanic", {"guild_id": guild_id})
+            result = await run_bot_action(
+                "antiraid.unpanic",
+                {"guild_id": guild_id, "actor_id": session.user_id, "actor_name": session.name},
+            )
+            incident_cleared = bool(result.get("incident_cleared"))
+            incident_cleared_keys = [str(key) for key in result.get("incident_cleared_keys") or []]
+            incident_skipped_list = [str(key) for key in result.get("incident_skipped") or []]
             if not result.get("ok"):
                 if result.get("partial"):
+                    partial_changes = [
+                        f"復元: {result.get('restored', 0)} 件 / 未復元: {result.get('remaining', 0)} 件",
+                    ]
+                    if result.get("incident_cleared_keys"):
+                        cleared_partial = lockdown_service.incident_action_labels(
+                            [str(key) for key in result.get("incident_cleared_keys") or []]
+                        )
+                        partial_changes.append("招待停止・DM 制限: 解除 " + "・".join(cleared_partial))
+                    if result.get("incident_pending"):
+                        pending_labels = lockdown_service.incident_action_labels(
+                            [str(key) for key in result.get("incident_pending") or []]
+                        )
+                        partial_changes.append("招待停止・DM 制限: 未解除 " + ("・".join(pending_labels) or "あり"))
+                    if incident_skipped_list:
+                        skipped_partial = lockdown_service.incident_action_labels(incident_skipped_list)
+                        partial_changes.append(
+                            "招待停止・DM 制限: 外部で変更/解除されていたため未解除（スキップ） "
+                            + "・".join(skipped_partial)
+                        )
+                    reason_text = str(result.get("reason") or "")
+                    if reason_text:
+                        partial_changes.append(f"理由: {reason_text}")
                     await record_module_change(
                         database,
                         guild_id,
@@ -163,9 +264,7 @@ def create_router(deps: WebDeps) -> APIRouter:
                         action="antiraid.unpanic",
                         event_type="antiraid_panic",
                         summary="Web から緊急ロックダウンを一部解除",
-                        changes=[
-                            f"復元: {result.get('restored', 0)} 件 / 未復元: {result.get('remaining', 0)} 件",
-                        ],
+                        changes=partial_changes,
                     )
                 reason = str(result.get("reason") or "緊急ロックダウンを解除できませんでした。")
                 return _redirect(f"/guilds/{guild_id}/antiraid?error={quote(reason)}")
@@ -176,11 +275,22 @@ def create_router(deps: WebDeps) -> APIRouter:
                     return _redirect(
                         f"/guilds/{guild_id}/antiraid?error={quote('緊急ロックダウンは実行されていません。')}"
                     )
-                if active.previous:
+                if active.previous or active.incident_actions.pending:
                     return _redirect(
-                        f"/guilds/{guild_id}/antiraid?error={quote('復元すべきチャンネル権限が残っているため、Bot を起動するか Discord で /panic off を実行してください。')}"
+                        f"/guilds/{guild_id}/antiraid?error={quote('復元すべきチャンネル権限か Discord 側の招待停止・DM 制限が残っているため、Bot を起動するか Discord で /panic off を実行してください。')}"
                     )
                 await lockdown_service.finish(database, guild_id)
+        release_changes = ["緊急ロックダウン: 実行中 → 解除済み"]
+        cleared_labels = lockdown_service.incident_action_labels(incident_cleared_keys)
+        if cleared_labels:
+            release_changes.append("招待の一時停止・DM 制限を解除: " + "・".join(cleared_labels))
+        elif incident_cleared:
+            release_changes.append("招待の一時停止・DM 制限を解除")
+        if incident_skipped_list:
+            skipped_labels = lockdown_service.incident_action_labels(incident_skipped_list)
+            release_changes.append(
+                "招待の一時停止・DM 制限: 外部で変更/解除されていたため未解除（スキップ）: " + "・".join(skipped_labels)
+            )
         await record_module_change(
             database,
             guild_id,
@@ -188,8 +298,108 @@ def create_router(deps: WebDeps) -> APIRouter:
             action="antiraid.unpanic",
             event_type="antiraid_panic",
             summary="Web から緊急ロックダウンを解除",
-            changes=["緊急ロックダウン: 実行中 → 解除済み"],
+            changes=release_changes,
         )
-        return _redirect(f"/guilds/{guild_id}/antiraid?released=1")
+        redirect_params = ["released=1"]
+        if incident_skipped_list:
+            redirect_params.append("incident_skipped=1")
+        return _redirect(f"/guilds/{guild_id}/antiraid?{'&'.join(redirect_params)}")
+
+    @router.post("/guilds/{guild_id}/antiraid/incident-settings")
+    async def antiraid_incident_settings(request: Request, guild_id: int, session: Session = Depends(page_session)):
+        """パニック時の招待停止・DM 制限（Incident Actions）の opt-in 設定と期限を保存する。"""
+        form = await request.form()
+        check_csrf(request, session, dict(form))
+        guild = await write_guild_access(session, guild_id)
+        if not can_manage_server(guild, session):
+            raise HTTPException(status_code=403, detail=ADMIN_ONLY_ERROR)
+        database = db(request)
+        current = await guild_settings.get_settings(database, guild_id)
+        try:
+            enabled = role_validation.flag_enabled(form.get("enabled"))
+            raw_hours = form.get("hours")
+            if raw_hours in (None, ""):
+                hours = current.panic_incident_actions_hours
+            else:
+                hours = lockdown_service.coerce_incident_hours(raw_hours)
+            await guild_settings.update_settings(
+                database,
+                guild_id,
+                panic_incident_actions_enabled=enabled,
+                panic_incident_actions_hours=hours,
+            )
+        except ValueError as error:
+            return _redirect(f"/guilds/{guild_id}/antiraid?error={quote(str(error))}")
+        changes = [
+            f"パニック時の招待一時停止・DM 制限: "
+            f"{'ON' if current.panic_incident_actions_enabled else 'OFF'} → {'ON' if enabled else 'OFF'}",
+            f"期限: {current.panic_incident_actions_hours} 時間 → {hours} 時間",
+        ]
+        await record_module_change(
+            database,
+            guild_id,
+            session,
+            action="antiraid.incident_settings",
+            event_type="antiraid_incident_settings",
+            summary="パニック時の追加アクション（Incident Actions）の設定を変更",
+            changes=changes,
+        )
+        return _redirect(f"/guilds/{guild_id}/antiraid?incident_saved=1")
+
+    @router.post("/guilds/{guild_id}/antiraid/incident-clear")
+    async def antiraid_incident_clear(request: Request, guild_id: int, session: Session = Depends(page_session)):
+        """Moriq が設定した招待停止・DM 制限だけを Web から手動で解除する（チャンネルは触らない）。"""
+        form = await request.form()
+        check_csrf(request, session, dict(form))
+        guild = await write_guild_access(session, guild_id)
+        if not can_manage_server(guild, session):
+            raise HTTPException(status_code=403, detail=ADMIN_ONLY_ERROR)
+        database = db(request)
+        if not bot_bridge.has_action_runner():
+            return _redirect(
+                f"/guilds/{guild_id}/antiraid?error={quote('Bot が起動していないため、招待停止・DM 制限を解除できません。')}"
+            )
+        result = await run_bot_action(
+            "antiraid.incident_clear",
+            {"guild_id": guild_id, "actor_id": session.user_id, "actor_name": session.name},
+        )
+        if not result.get("ok"):
+            reason = str(result.get("reason") or "招待停止・DM 制限を解除できませんでした。")
+            await record_module_change(
+                database,
+                guild_id,
+                session,
+                action="antiraid.incident_clear",
+                event_type="antiraid_panic",
+                summary="Web から招待停止・DM 制限の解除（失敗）",
+                changes=[f"失敗: {reason}"],
+            )
+            return _redirect(f"/guilds/{guild_id}/antiraid?error={quote(reason)}")
+        if result.get("nothing"):
+            return _redirect(f"/guilds/{guild_id}/antiraid?incident_nothing=1")
+        cleared_labels = lockdown_service.incident_action_labels([str(key) for key in result.get("cleared") or []])
+        skipped_labels = lockdown_service.incident_action_labels([str(key) for key in result.get("skipped") or []])
+        change_lines = [f"解除: {'・'.join(cleared_labels) or 'なし'}"]
+        if skipped_labels:
+            change_lines.append(f"外部で変更/解除されていたため未解除（スキップ）: {'・'.join(skipped_labels)}")
+        if result.get("channels_locked"):
+            change_lines.append("チャンネルのロックダウンは継続中")
+        await record_module_change(
+            database,
+            guild_id,
+            session,
+            action="antiraid.incident_clear",
+            event_type="antiraid_panic",
+            summary="Web から招待停止・DM 制限を解除",
+            changes=change_lines,
+        )
+        redirect_params = []
+        if cleared_labels:
+            redirect_params.append("incident_cleared=1")
+        if skipped_labels:
+            redirect_params.append("incident_skipped=1")
+        if not redirect_params:
+            redirect_params.append("incident_nothing=1")
+        return _redirect(f"/guilds/{guild_id}/antiraid?{'&'.join(redirect_params)}")
 
     return router

@@ -94,6 +94,8 @@ EVENT_TITLES: dict[str, str] = {
     "giveaway_admin_action": "🎁 抽選管理操作",
     "announce_admin_action": "📢 定期アナウンス管理操作",
     "announce_sent": "📢 定期アナウンスの投稿",
+    "antiraid_panic": "🚨 緊急ロックダウン",
+    "antiraid_incident_settings": "🚨 パニック時の追加アクション設定",
 }
 
 EVENT_COLORS: dict[str, discord.Color] = {
@@ -123,6 +125,8 @@ EVENT_COLORS: dict[str, discord.Color] = {
     "giveaway_admin_action": discord.Color.gold(),
     "announce_admin_action": discord.Color.blurple(),
     "announce_sent": discord.Color.green(),
+    "antiraid_panic": discord.Color.red(),
+    "antiraid_incident_settings": discord.Color.blurple(),
 }
 
 DETAIL_LABELS: dict[str, str] = {
@@ -146,6 +150,8 @@ DETAIL_LABELS: dict[str, str] = {
     "xp_after": "変更後の XP",
     "deleted": "削除件数",
     "channels": "対象チャンネル",
+    "result": "結果",
+    "error": "失敗理由",
 }
 
 CONFIG_LABELS: dict[str, str] = {

@@ -26,6 +26,7 @@ from .base import AntiRaidBase
 from .constants import _ANTIBOT_LIST_LABELS, _ANTIBOT_TOGGLE_LABELS, _ANTIBOT_USAGE
 from .embeds import _antibot_status_embed, _format_detected_at
 from .helpers import _parse_snowflake
+from .panic import _incident_labels
 
 logger = logging.getLogger(__name__)
 
@@ -162,6 +163,13 @@ class CommandsMixin(AntiRaidBase):
         )
         active = await lockdown.get_active(self.bot.db, ctx.guild.id)
         field(embed, "緊急ロックダウン", "有効" if active is not None else "なし", inline=True)
+        if settings.panic_incident_actions_enabled:
+            incident_state = f"ON（{settings.panic_incident_actions_hours}時間）"
+        else:
+            incident_state = "OFF"
+        if active is not None and active.incident_actions.pending:
+            incident_state += f"・未解除: {_incident_labels(active.incident_actions.pending)}"
+        field(embed, "パニック時の追加アクション", incident_state, inline=True)
         field(embed, "不正なBot追加", "ON" if settings.anti_bot_add_enabled else "OFF", inline=True)
         field(embed, "外部Bot/Webhook", "ON" if settings.bot_webhook_guard_enabled else "OFF", inline=True)
         guards = await slowmode.active_guards(self.bot.db, ctx.guild.id)

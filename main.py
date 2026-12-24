@@ -418,6 +418,10 @@ async def web_action(bot: DiscordBot, name: str, payload: dict[str, Any]) -> dic
     if name == "antiraid.panic":
         # Web からの緊急ロックダウン。Discord の `/panic` と同じく全テキストチャンネルの
         # `@everyone` の送信権限を止め、復旧情報を `lockdown` に保存する。
+        # ギルドが opt-in していれば、あわせて Discord 純正の Incident Actions
+        # （招待の一時停止・DM 制限）も設定する（失敗してもチャンネルのロックは止めない）。
+        from cogs.antiraid import _apply_panic_incident_actions
+        from services import guild_settings
         from services import lockdown as lockdown_service
 
         guild = bot.get_guild(guild_id)
@@ -427,6 +431,15 @@ async def web_action(bot: DiscordBot, name: str, payload: dict[str, Any]) -> dic
             return {"ok": False, "reason": "Bot の接続がまだ完了していません。数秒待ってからお試しください。"}
         if not guild.me.guild_permissions.manage_channels:
             return {"ok": False, "reason": "Bot に「チャンネルの管理」権限がないためロックダウンを開始できません。"}
+        raw_actor = payload.get("actor_id")
+        try:
+            actor_id = int(raw_actor) if raw_actor not in (None, "") else None
+        except (TypeError, ValueError):
+            actor_id = None
+        incident_applied = False
+        incident_until: str | None = None
+        incident_error: str | None = None
+        incident_attempted: list[str] = []
         async with lockdown_service.guild_lock(guild.id):
             if await lockdown_service.get_active(bot.db, guild.id) is not None:
                 return {"ok": False, "reason": "すでに緊急ロックダウンが実行中です。"}
@@ -434,7 +447,8 @@ async def web_action(bot: DiscordBot, name: str, payload: dict[str, Any]) -> dic
             previous: dict[str, Any] = {}
             for channel in channels:
                 previous[str(channel.id)] = channel.overwrites_for(guild.default_role).send_messages
-            if await lockdown_service.begin(bot.db, guild.id, previous) is None:
+            started = await lockdown_service.begin(bot.db, guild.id, previous)
+            if started is None:
                 return {"ok": False, "reason": "すでに緊急ロックダウンが実行中です。"}
             locked = 0
             for channel in channels:
@@ -448,31 +462,124 @@ async def web_action(bot: DiscordBot, name: str, payload: dict[str, Any]) -> dic
             if previous and locked == 0:
                 await lockdown_service.finish(bot.db, guild.id)
                 return {"ok": False, "reason": "どのチャンネルもロックできませんでした。Bot の権限を確認してください。"}
-        return {"ok": True, "locked": locked, "total": len(previous)}
+            settings = await guild_settings.get_settings(bot.db, guild.id)
+            if getattr(settings, "panic_incident_actions_enabled", False):
+                try:
+                    record, incident_error, incident_attempted = await _apply_panic_incident_actions(
+                        bot.db, guild, settings, started_at=started.started_at, actor_id=actor_id
+                    )
+                except Exception:  # noqa: BLE001 - フェイルセーフ: チャンネルのロックは完了させる
+                    logger.exception("緊急ロックダウンの Incident Actions の適用で予期しない失敗 guild=%s", guild.id)
+                    record, incident_error = None, "Discord への通信に失敗しました"
+                    incident_attempted = list(lockdown_service.INCIDENT_ACTION_KEYS)
+                if record is not None:
+                    incident_applied = True
+                    incident_until = record.until
+        return {
+            "ok": True,
+            "locked": locked,
+            "total": len(previous),
+            "incident_applied": incident_applied,
+            "incident_until": incident_until,
+            "incident_error": incident_error,
+            "incident_attempted": incident_attempted,
+            "incident_skipped": bool(
+                getattr(settings, "panic_incident_actions_enabled", False)
+                and not incident_applied
+                and not incident_error
+            ),
+        }
 
     if name == "antiraid.unpanic":
         # Web からの解除。`/panic off` と同じ復元処理を通す（失敗したチャンネルは残す）。
-        from cogs.antiraid import _release_lockdown
+        # Moriq が設定した Incident Actions（招待の一時停止・DM 制限）もここで戻す。
+        from cogs.antiraid import _incident_labels, _release_lockdown_with_result
+        from services import lockdown as lockdown_service
 
         guild = bot.get_guild(guild_id)
         if guild is None:
             return {"ok": False, "reason": "Bot がこのサーバーに参加していません。"}
-        restored, remaining, finished, panel_message_id = await _release_lockdown(bot, guild)
+        active_before = await lockdown_service.get_active(bot.db, guild.id)
+        before_pending = list(active_before.incident_actions.pending) if active_before is not None else []
+        had_incident = bool(before_pending)
+        (
+            restored,
+            remaining,
+            finished,
+            panel_message_id,
+            incident_pending,
+            incident_error,
+            incident_skipped,
+        ) = await _release_lockdown_with_result(bot, guild)
         if not finished:
             return {"ok": False, "reason": "緊急ロックダウンは実行されていません。"}
-        if remaining:
+        incident_cleared_keys = [
+            key for key in before_pending if key not in incident_pending and key not in incident_skipped
+        ]
+        if remaining or incident_pending:
+            reasons: list[str] = []
+            if remaining:
+                reasons.append(
+                    f"{restored} 件を復元しましたが、{len(remaining)} 件のチャンネルを復元できませんでした。"
+                )
+            if incident_pending:
+                reasons.append(
+                    f"{_incident_labels(incident_pending)} を解除できませんでした: {incident_error or '理由不明'}。"
+                )
+            if incident_skipped:
+                reasons.append(
+                    f"{_incident_labels(incident_skipped)}は外部で変更/解除されていたため未解除（スキップ）しました。"
+                )
+            reasons.append("もう一度お試しください。")
             return {
                 "ok": False,
                 "partial": True,
                 "restored": restored,
                 "remaining": len(remaining),
-                "reason": f"{restored} 件を復元しましたが、{len(remaining)} 件のチャンネルを復元できませんでした。もう一度お試しください。",
+                "incident_pending": incident_pending,
+                "incident_cleared_keys": incident_cleared_keys,
+                "incident_skipped": incident_skipped,
+                "reason": "".join(reasons),
             }
         if panel_message_id is not None:
             from services import view_state
 
             await view_state.delete(bot.db, panel_message_id)
-        return {"ok": True, "restored": restored}
+        return {
+            "ok": True,
+            "restored": restored,
+            "incident_cleared": bool(had_incident),
+            "incident_cleared_keys": incident_cleared_keys,
+            "incident_skipped": incident_skipped,
+        }
+
+    if name == "antiraid.incident_status":
+        # Web の荒らし対策画面に表示する、Discord 側の一時停止・DM 制限の現在値。
+        from cogs.antiraid import _discord_time_iso
+
+        guild = bot.get_guild(guild_id)
+        if guild is None:
+            return {"ok": False, "reason": "Bot がこのサーバーに参加していません。"}
+        if not bot.is_ready():
+            return {"ok": False, "reason": "Bot の接続がまだ完了していません。数秒待ってからお試しください。"}
+        return {
+            "ok": True,
+            "invites_paused_until": _discord_time_iso(getattr(guild, "invites_paused_until", None)),
+            "dms_paused_until": _discord_time_iso(getattr(guild, "dms_paused_until", None)),
+            "raid_detected_at": _discord_time_iso(getattr(guild, "raid_detected_at", None)),
+            "dm_spam_detected_at": _discord_time_iso(getattr(guild, "dm_spam_detected_at", None)),
+        }
+
+    if name == "antiraid.incident_clear":
+        # Web からの手動解除。Moriq が設定した招待停止・DM 制限だけを戻す。
+        from cogs.antiraid import _clear_incident_actions_for_guild
+
+        guild = bot.get_guild(guild_id)
+        if guild is None:
+            return {"ok": False, "reason": "Bot がこのサーバーに参加していません。"}
+        if not bot.is_ready():
+            return {"ok": False, "reason": "Bot の接続がまだ完了していません。数秒待ってからお試しください。"}
+        return await _clear_incident_actions_for_guild(bot, guild)
 
     raise ValueError(f"未対応の操作です: {name}")
 
