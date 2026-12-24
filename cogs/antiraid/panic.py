@@ -341,9 +341,13 @@ async def _release_lockdown(
             record.cleared_at = datetime.now(UTC).isoformat()
             await lockdown.set_incident_actions(bot.db, guild.id, started_at=active.started_at, incident_actions=record)
         elif record.pending:
-            pending_left, skipped, error = await _clear_incident_actions(
-                guild, list(record.pending), until=record.until
-            )
+            current_guild, lookup_error = await _current_guild_for_incident_check(bot, guild)
+            if current_guild is None:
+                pending_left, skipped, error = list(record.pending), [], lookup_error
+            else:
+                pending_left, skipped, error = await _clear_incident_actions(
+                    guild, list(record.pending), until=record.until, current_guild=current_guild
+                )
             record.pending = pending_left
             if skipped:
                 record.skipped = [key for key in lockdown.INCIDENT_ACTION_KEYS if key in {*record.skipped, *skipped}]
@@ -376,6 +380,27 @@ async def _release_lockdown_with_result(
     pending = list(after.incident_actions.pending) if after is not None else []
     error = after.incident_actions.last_error if after is not None else ""
     return restored, remaining, finished, panel_message_id, pending, error, skipped
+
+
+async def _current_guild_for_incident_check(bot: Any, guild: discord.Guild) -> tuple[discord.Guild | None, str | None]:
+    """解除直前の照合用に、Discord API からギルドの現在状態を読み直す。
+
+    キャッシュの `guild.invites_paused_until` / `guild.dms_paused_until` は
+    `GUILD_UPDATE` を取りこぼすと古い値のまま残る。古いキャッシュが記録の `until` と
+    一致して見えると、管理者が延長した保護を外してしまうため、解除の判断には
+    取得し直した最新の値を使う。取得できないときは解除せず再試行できるよう理由を返す。
+    """
+    fetch = getattr(bot, "fetch_guild", None)
+    if fetch is None:
+        return guild, None
+    try:
+        fresh = await fetch(guild.id)
+    except Exception as exc:  # noqa: BLE001 - 取得失敗時は解除せず、理由を返す
+        logger.warning(
+            "緊急ロックダウンの一時停止期限を確認するためギルドを取得できませんでした guild=%s: %s", guild.id, exc
+        )
+        return None, f"Discord 側の現在の状態を取得できませんでした（{_describe_incident_error(exc)}）"
+    return (fresh, None) if isinstance(fresh, discord.Guild) else (guild, None)
 
 
 async def _clear_incident_actions_for_guild(bot: DiscordBot, guild: discord.Guild) -> dict[str, Any]:
@@ -412,7 +437,16 @@ async def _clear_incident_actions_for_guild(bot: DiscordBot, guild: discord.Guil
                 "channels_locked": channels_locked,
             }
         pending_before = list(record.pending)
-        pending_left, skipped, error = await _clear_incident_actions(guild, pending_before, until=record.until)
+        current_guild, lookup_error = await _current_guild_for_incident_check(bot, guild)
+        pending_left: list[str]
+        skipped: list[str]
+        error: str | None
+        if current_guild is None:
+            pending_left, skipped, error = pending_before, [], lookup_error
+        else:
+            pending_left, skipped, error = await _clear_incident_actions(
+                guild, pending_before, until=record.until, current_guild=current_guild
+            )
         cleared = [key for key in pending_before if key not in pending_left and key not in skipped]
         record.pending = pending_left
         if skipped:

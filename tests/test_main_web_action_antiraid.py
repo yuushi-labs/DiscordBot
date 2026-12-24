@@ -63,6 +63,7 @@ def _bot(db, guild: MagicMock) -> SimpleNamespace:
         db=db,
         get_guild=lambda guild_id: guild if guild_id == guild.id else None,
         is_ready=lambda: True,
+        fetch_guild=AsyncMock(return_value=guild),
     )
 
 
