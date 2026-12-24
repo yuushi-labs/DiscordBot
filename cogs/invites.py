@@ -654,7 +654,11 @@ class Invites(commands.Cog):
         )
         if target:
             # 有効化した時点の招待一覧でキャッシュを用意する（最初の参加から差分で特定できるように）。
-            ok, problem = await self.refresh_cache(ctx.guild)
+            try:
+                ok, problem = await self.refresh_cache(ctx.guild)
+            except Exception:
+                logger.exception("招待キャッシュの準備に失敗しました guild=%s", ctx.guild.id)
+                ok, problem = False, "招待キャッシュの準備中にエラーが発生しました。"
             lines = ["OFF → ON"]
             if ok:
                 lines.append("現在の招待一覧をキャッシュしました。次の参加から招待を特定できます。")

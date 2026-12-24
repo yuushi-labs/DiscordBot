@@ -1178,3 +1178,16 @@ async def test_cog_log_notification_aborts_when_fresh_channel_fetch_fails(db) ->
     await cog.on_member_join(_member(guild, 260))  # type: ignore[arg-type]
     assert await invites_service.find_latest_use(db, GUILD, 260) is not None
     assert channel.sent == []
+
+
+async def test_toggle_command_survives_refresh_cache_error(db) -> None:
+    """有効化は保存できたが、キャッシュ準備で例外が起きても失敗の応答にせず警告を出す。"""
+    guild = FakeGuild()
+    cog, _ = _cog(db, guild)
+    cog.refresh_cache = AsyncMock(side_effect=RuntimeError("db locked"))  # type: ignore[method-assign]
+    ctx = _Ctx(guild)
+    await cog.toggle_command.callback(cog, ctx, None)
+    assert (await invites_service.get_config(db, GUILD)).enabled is True
+    text = _text(ctx.sent[-1])
+    assert "ON にしました" in text
+    assert "招待キャッシュを用意できませんでした" in text
