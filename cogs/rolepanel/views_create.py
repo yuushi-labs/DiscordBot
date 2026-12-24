@@ -31,15 +31,17 @@ class CreateViewMixin(RolePanelBase):
         description: str,
         mode: str,
         owner_id: int,
+        style: str = "select",
     ) -> discord.ui.View:
         """`create` のロール選択メニューを組み立てる（永続化しない・実行者だけが操作できる）。"""
         state: dict[str, object] = {"role_ids": [], "submitted": False, "published": False}
         view = discord.ui.View(timeout=EPHEMERAL_UI_TIMEOUT)
 
+        max_roles = rolepanel_service.MAX_BUTTON_ROLES if style == "button" else rolepanel_service.MAX_ROLES
         select: discord.ui.RoleSelect[discord.ui.View] = discord.ui.RoleSelect(
-            placeholder="パネルに出すロールを選択（最大 25 個）",
+            placeholder=f"パネルに出すロールを選択（最大 {max_roles} 個）",
             min_values=1,
-            max_values=rolepanel_service.MAX_ROLES,
+            max_values=max_roles,
             row=0,
         )
 
@@ -162,6 +164,7 @@ class CreateViewMixin(RolePanelBase):
                 description=description,
                 mode=mode,
                 role_ids=role_ids,
+                style=style,
             )
             if panel is None:
                 # 投稿できなかったときはやり直せるよう、連打防止の確保を戻す。

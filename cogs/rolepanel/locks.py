@@ -13,6 +13,7 @@ from services import rolepanel as rolepanel_service
 from .base import RolePanelBase, _RefreshLock
 from .embeds import panel_embed
 from .views import RolePanelView
+from .views_buttons import RolePanelButtonView
 
 logger = logging.getLogger(__name__)
 
@@ -22,8 +23,10 @@ class RefreshMixin(RolePanelBase):
 
     def panel_view(
         self, panel: rolepanel_service.RolePanel | None = None, guild: discord.Guild | None = None
-    ) -> RolePanelView:
-        """この Cog の直列化された更新処理を渡したパネル View を作る。"""
+    ) -> discord.ui.View:
+        """この Cog の直列化された更新処理を渡したパネル View を作る（操作方式で切り替える）。"""
+        if panel is not None and panel.style == "button":
+            return RolePanelButtonView(panel, guild, refresh=self._refresh_message)
         return RolePanelView(panel, guild, refresh=self._refresh_message)
 
     @asynccontextmanager

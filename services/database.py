@@ -17,7 +17,7 @@ from typing import Any
 
 import aiosqlite
 
-SCHEMA_VERSION = 39
+SCHEMA_VERSION = 40
 
 SCHEMA_V1 = """
 CREATE TABLE IF NOT EXISTS schema_version (
@@ -1457,6 +1457,55 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_invite_uses_active
 """
 
 
+# v40: ボタン式ロールパネル（`style` / `revision`）と期限付きロール（Temp Role）。
+#
+# - `rolepanel_panels.style` はパネルの操作方式（`select`＝既存のセレクト式 / `button`＝
+#   ロールごとに 1 ボタン）。既存のパネルは `select` で移行する。
+# - `rolepanel_panels.revision` は設定を変更するたびに +1 する楽観ロックの世代
+#   （Web とコマンドの同時編集を検知する）。
+# - `temp_role_settings` はギルドごとの期限付きロール設定（既定 OFF の opt-in）。
+#   `max_days` は付与できる最大期間（1〜365 日）、`revision` は保存のたびに +1。
+# - `temp_roles` は期限付きロールの付与記録。`status` は `active`（有効）/
+#   `revoked`（剥離済み）/ `failed`（剥離の再試行上限に達した）/ `cancelled`（取り消し済み）。
+#   `attempts` / `last_error` / `next_attempt_at` は剥離に失敗したときの再試行と記録に使う。
+SCHEMA_V40 = """
+ALTER TABLE rolepanel_panels ADD COLUMN style TEXT NOT NULL DEFAULT 'select';
+ALTER TABLE rolepanel_panels ADD COLUMN revision INTEGER NOT NULL DEFAULT 0;
+
+CREATE TABLE IF NOT EXISTS temp_role_settings (
+    guild_id   INTEGER PRIMARY KEY,
+    enabled    INTEGER NOT NULL DEFAULT 0,
+    max_days   INTEGER NOT NULL DEFAULT 365,
+    revision   INTEGER NOT NULL DEFAULT 0,
+    updated_at TEXT    NOT NULL DEFAULT '',
+    updated_by INTEGER
+);
+
+CREATE TABLE IF NOT EXISTS temp_roles (
+    id              INTEGER PRIMARY KEY AUTOINCREMENT,
+    guild_id        INTEGER NOT NULL,
+    user_id         INTEGER NOT NULL,
+    role_id         INTEGER NOT NULL,
+    granted_by      INTEGER NOT NULL,
+    granted_at      TEXT    NOT NULL,
+    expires_at      TEXT    NOT NULL,
+    status          TEXT    NOT NULL DEFAULT 'active',
+    attempts        INTEGER NOT NULL DEFAULT 0,
+    last_attempt_at TEXT,
+    next_attempt_at TEXT,
+    last_error      TEXT    NOT NULL DEFAULT '',
+    revoked_at      TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_temp_roles_due
+    ON temp_roles (status, expires_at);
+CREATE INDEX IF NOT EXISTS idx_temp_roles_guild
+    ON temp_roles (guild_id, status, expires_at);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_temp_roles_active_unique
+    ON temp_roles (guild_id, user_id, role_id) WHERE status = 'active';
+"""
+
+
 MIGRATIONS: tuple[tuple[int, str], ...] = (
     (1, SCHEMA_V1),
     (2, SCHEMA_V2),
@@ -1497,6 +1546,7 @@ MIGRATIONS: tuple[tuple[int, str], ...] = (
     (37, SCHEMA_V37),
     (38, SCHEMA_V38),
     (39, SCHEMA_V39),
+    (40, SCHEMA_V40),
 )
 
 

@@ -98,6 +98,7 @@ from web.routes.logs import create_router as create_logs_router
 from web.routes.overview import create_router as create_overview_router
 from web.routes.radar import create_router as create_radar_router
 from web.routes.rolepanel import create_router as create_rolepanel_router
+from web.routes.roles import create_router as create_roles_router
 from web.routes.settings import create_router as create_settings_router
 from web.routes.setup import create_router as create_setup_router
 from web.routes.stickyroles import create_router as create_stickyroles_router
@@ -342,6 +343,7 @@ def create_app(
     app.include_router(create_warn_router(deps))
     app.include_router(create_radar_router(deps))
     app.include_router(create_suggestions_router(deps))
+    app.include_router(create_roles_router(deps))
 
     # ---------------------------------------------------------------- errors
     # 画面のページを開いたときのエラーは、JSON をそのまま見せずに読める案内にする

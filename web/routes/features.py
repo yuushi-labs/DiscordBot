@@ -122,6 +122,12 @@ FEATURE_GROUPS: tuple[tuple[str, tuple[dict[str, str], ...]], ...] = (
                 "label": "統計カウンター",
                 "desc": "VC 名にメンバー数・オンライン数などを自動で表示します。",
             },
+            {
+                "key": "roles",
+                "icon": "⏳",
+                "label": "期限付きロール",
+                "desc": "付与したロールに期限を付け、期限が来たら自動で剥離します。",
+            },
         ),
     ),
 )

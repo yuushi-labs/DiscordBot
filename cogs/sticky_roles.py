@@ -45,6 +45,7 @@ from cogs.ui import (
 )
 from services import logging as audit_service
 from services import sticky_roles as sticky_service
+from services import temp_roles as temp_service
 from services.database import Database
 from services.guild_settings import GuildSettings
 from services.guild_settings import get_settings as get_guild_settings
@@ -436,10 +437,23 @@ class StickyRoles(commands.Cog):
                 return
             excluded = set(settings.excluded_role_ids)
             allowed = set(settings.role_ids)
+            # 期限付きロール（Temp Role）は保存しない。保存すると退出→再参加で期限を無視して
+            # 復元され、期限切れの自動剥離が効かなくなる（期限付きの記録側で管理する）。
+            try:
+                temp_role_ids = await temp_service.role_ids_for_user(self.bot.db, guild.id, member.id)
+            except Exception:
+                logger.exception(
+                    "期限付きロールの確認に失敗したため、スティッキーロールを保存しません guild=%s user=%s",
+                    guild.id,
+                    member.id,
+                )
+                return
             candidates = [
                 role
                 for role in member.roles
-                if role.id not in excluded and (settings.mode == sticky_service.MODE_ALL_SAFE or role.id in allowed)
+                if role.id not in excluded
+                and role.id not in temp_role_ids
+                and (settings.mode == sticky_service.MODE_ALL_SAFE or role.id in allowed)
             ]
             role_ids: list[int] = []
             if candidates:
@@ -553,7 +567,21 @@ class StickyRoles(commands.Cog):
 
         戻り値は（復元したロール, スキップ（名前・理由）, 失敗（ロール・理由）, 再試行用のロール ID）。
         """
-        roles, blocked = build_restore_plan(guild, snapshot.role_ids, settings, guild_settings, actor=actor)
+        # 期限付きロールの記録がある役割は復元しない（古い保存に残っていても期限を無視して
+        # 戻してしまわないように）。確認できないときは復元しない（fail-closed）。
+        saved_role_ids = list(snapshot.role_ids)
+        try:
+            temp_role_ids = await temp_service.role_ids_for_user(self.bot.db, guild.id, member.id)
+        except Exception:
+            logger.exception(
+                "期限付きロールの確認に失敗したため、スティッキーロールの復元を中止します guild=%s user=%s",
+                guild.id,
+                member.id,
+            )
+            return [], [("期限付きロール", "期限付きロールの確認に失敗したため復元を中止しました。")], [], []
+        if temp_role_ids:
+            saved_role_ids = [role_id for role_id in saved_role_ids if role_id not in temp_role_ids]
+        roles, blocked = build_restore_plan(guild, saved_role_ids, settings, guild_settings, actor=actor)
         held = {role.id for role in member.roles}
         restored: list[discord.Role] = []
         failed: list[tuple[discord.Role, str]] = []

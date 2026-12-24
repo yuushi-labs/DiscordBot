@@ -186,7 +186,8 @@ pip-audit                            # 入れた環境の依存を監査
 | 機能 | コマンド | 永続 UI |
 | --- | --- | --- |
 | ジャンル別ページ制ヘルプ＋検索 | `/help [genre] [query]`（`.!help`） | 前へ / 目次 / 次へ Button＋ジャンル Select |
-| ロールパネル | `/rolepanel create` `/rolepanel add` `/rolepanel remove` `/rolepanel list` | ロール Select・表示更新 Button・所持ロール確認 Button |
+| ロールパネル | `/rolepanel create` `/rolepanel add` `/rolepanel remove` `/rolepanel list` | ロール Select（セレクト式）／ロールごとの Button（ボタン式・20 個まで）・表示更新 Button・所持ロール確認 Button |
+| 期限付きロール | `/role temp status` `/role temp toggle` `/role temp add` `/role temp remove` `/role temp list` `/role temp maxdays` | なし（期限切れは 20 秒ごとのバックグラウンド処理で自動剥離） |
 | ウェルカム＆自動ロール | `/welcome setup` `/welcome status` | プレビュー・テスト送信・ON/OFF Button |
 | チケット | `/ticket panel` `/ticket add` `/ticket close` `/ticket status` | 作成 Button・担当 Button・閉じる確認 Button |
 | 投票・アンケート | `/poll` | 選択肢 5 つ＋確認・取消・締切 Button（リアルタイム集計） |
@@ -200,4 +201,4 @@ pip-audit                            # 入れた環境の依存を監査
 | Web ダッシュボードの案内 | `/dashboard` | 公開 URL を開くリンク Button |
 
 
-すべて `/` と `.!` の両方で動き、状態は SQLite（スキーマ v39・76 テーブル）に保存するため再起動後もボタン・リマインダー・抽選がそのまま動きます。実装の詳細とコマンド一覧は [`cogs/README.md`](cogs/README.md)、サービスとテーブルの対応は [`services/README.md`](services/README.md) を参照してください。既定値（プリセットの数値・しきい値など）は [`services/tuning.py`](services/tuning.py) に集約しており、SPEC 9.4 で確定しています（ギルド単位の上書きは `⚙️ 数値詳細(Modal)` や Web の設定画面から）。
+すべて `/` と `.!` の両方で動き、状態は SQLite（スキーマ v40・78 テーブル）に保存するため再起動後もボタン・リマインダー・抽選がそのまま動きます。実装の詳細とコマンド一覧は [`cogs/README.md`](cogs/README.md)、サービスとテーブルの対応は [`services/README.md`](services/README.md) を参照してください。既定値（プリセットの数値・しきい値など）は [`services/tuning.py`](services/tuning.py) に集約しており、SPEC 9.4 で確定しています（ギルド単位の上書きは `⚙️ 数値詳細(Modal)` や Web の設定画面から）。

@@ -86,7 +86,7 @@
 <section class="card" id="panel-{{ panel.short_id }}" data-panel-card data-panel-name="{{ panel.title|lower }} {{ panel.short_id }}" data-panel-status="{{ 'problem' if panel.problems or (not panel.channel_name and bot_online) else 'normal' }}" data-panel-title="{{ panel.title|lower }}">
   <div class="card-head">
     <h2>パネルID {{ panel.short_id }} ・ {{ panel.title }}</h2>
-    <span class="badge badge-muted">{{ panel.mode_label }}</span>
+    <span class="badge badge-muted">{{ panel.style_label }} ・ {{ panel.mode_label }}</span>
   </div>
   <p class="muted small">
     投稿先: {% if panel.channel_name %}<b>#{{ panel.channel_name }}</b>{% else %}ID {{ panel.channel_id }}{% endif %}
@@ -128,7 +128,7 @@
     <summary>このパネルを編集する</summary>
     <form method="post" action="/guilds/{{ guild.id }}/rolepanel/{{ panel.short_id }}" class="stack" data-confirm="この内容でパネルを保存しますか？" data-dirty-form>
       <input type="hidden" name="csrf" value="{{ csrf }}" />
-      <input type="hidden" name="revision" value="{{ panel.updated_at }}" />
+      <input type="hidden" name="revision" value="{{ panel.revision }}" />
       <div class="form-grid">
         <label class="field">
           <span>タイトル（最大 256 文字）</span>
@@ -142,6 +142,15 @@
             {% endfor %}
           </select>
           <span class="hint">「1 つだけ」は、別のロールを選ぶと今のロールが外れます。</span>
+        </label>
+        <label class="field">
+          <span>操作方式</span>
+          <select name="style">
+            {% for key, label in style_labels.items() %}
+            <option value="{{ key }}" {{ 'selected' if panel.style == key }}>{{ label }}</option>
+            {% endfor %}
+          </select>
+          <span class="hint">ボタン式は 1 ロール = 1 ボタンです（{{ max_button_roles }} 個まで）。セレクト式は 1 つのメニューにまとめます。</span>
         </label>
       </div>
       <label class="field">

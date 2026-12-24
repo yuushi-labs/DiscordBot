@@ -83,6 +83,8 @@ EXPECTED_TABLES = {
     "invite_tracker_settings",
     "invite_cache",
     "invite_uses",
+    "temp_role_settings",
+    "temp_roles",
 }
 
 
@@ -100,8 +102,8 @@ async def test_foreign_keys(db):
 
 def test_schema_version_and_table_count_are_pinned():
     # ドキュメント（README / services/README / SPEC）と同時に更新する。
-    assert SCHEMA_VERSION == 39
-    assert len(EXPECTED_TABLES) == 76
+    assert SCHEMA_VERSION == 40
+    assert len(EXPECTED_TABLES) == 78
 
 
 async def test_schema_version(db):
@@ -205,6 +207,33 @@ async def test_invite_tracker_schema_exists(db):
         "left_at",
         "created_at",
     } <= uses_columns
+
+
+async def test_v40_rolepanel_style_and_temp_role_tables_exist(db):
+    cursor = await db.conn.execute("PRAGMA table_info(rolepanel_panels)")
+    panel_columns = {row["name"] for row in await cursor.fetchall()}
+    cursor = await db.conn.execute("PRAGMA table_info(temp_role_settings)")
+    settings_columns = {row["name"] for row in await cursor.fetchall()}
+    cursor = await db.conn.execute("PRAGMA table_info(temp_roles)")
+    role_columns = {row["name"] for row in await cursor.fetchall()}
+    await cursor.close()
+    assert {"style", "revision"} <= panel_columns
+    assert {"guild_id", "enabled", "max_days", "revision", "updated_at", "updated_by"} <= settings_columns
+    assert {
+        "id",
+        "guild_id",
+        "user_id",
+        "role_id",
+        "granted_by",
+        "granted_at",
+        "expires_at",
+        "status",
+        "attempts",
+        "last_attempt_at",
+        "next_attempt_at",
+        "last_error",
+        "revoked_at",
+    } <= role_columns
 
 
 async def test_expected_tables_created(db):
@@ -437,3 +466,45 @@ async def test_migrate_is_idempotent_when_run_twice(db):
     assert await db.schema_version() == SCHEMA_VERSION
     stored = await session_store.get(db, "keep-me")
     assert stored is not None
+
+
+async def test_migrate_from_v39_adds_rolepanel_style_and_temp_roles(tmp_path):
+    """v39 の DB を開いたとき、既存のロールパネルと招待トラッカーを保ったまま v40 の列とテーブルを追加する。"""
+    import aiosqlite
+
+    from services import rolepanel
+    from services.database import MIGRATIONS, Database, _statements
+
+    path = tmp_path / "v39.db"
+    conn = await aiosqlite.connect(path)
+    for version, sql in MIGRATIONS:
+        if version > 39:
+            break
+        for statement in _statements(sql):
+            await conn.execute(statement)
+    await conn.execute("DELETE FROM schema_version")
+    await conn.execute("INSERT INTO schema_version (version) VALUES (39)")
+    await conn.execute(
+        "INSERT INTO rolepanel_panels (message_id, guild_id, channel_id, short_id, title, description, mode,"
+        " role_ids, created_at, updated_at) VALUES (10, 1, 2, 1, '色ロール', '', 'multi', '[5, 6]', 't', 't')"
+    )
+    await conn.commit()
+    await conn.close()
+
+    database = Database(path)
+    await database.connect()
+    try:
+        assert await database.schema_version() == SCHEMA_VERSION
+        panel = await rolepanel.get_panel(database, 10)
+        assert panel is not None
+        assert panel.style == "select"
+        assert panel.revision == 0
+        assert panel.role_ids == [5, 6]
+        cursor = await database.conn.execute(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name IN ('temp_role_settings', 'temp_roles')"
+        )
+        names = {row["name"] for row in await cursor.fetchall()}
+        await cursor.close()
+        assert names == {"temp_role_settings", "temp_roles"}
+    finally:
+        await database.close()

@@ -1,0 +1,157 @@
+{% extends "base.html" %}
+{% block title %}期限付きロール{% endblock %}
+{% block content %}
+{% include "_feature_tabs.html" %}
+<section class="hero">
+  <div>
+    <h1><span aria-hidden="true">⏳</span> 期限付きロール</h1>
+    <p class="lead">
+      付与したロールに期限を付け、期限が来たら Bot が自動で剥離します。ギルドごとに ON にしたときだけ使えます（既定は OFF）。
+      付与・取り消し・一覧は Discord の <code>/role temp add</code>・<code>remove</code>・<code>list</code> から行い、
+      ここでは設定と有効な一覧の確認・今すぐ終了ができます。
+    </p>
+  </div>
+</section>
+
+{% if saved == '1' %}<p class="alert alert-ok" role="status">期限付きロールの設定を保存しました。</p>{% endif %}
+{% if saved == 'unchanged' %}<p class="alert alert-warn" role="status">変更はありませんでした（保存していません）。</p>{% endif %}
+{% if saved == 'expired' %}
+<p class="alert alert-ok" role="status">
+  期限を「今」にしました。Bot の定期処理（20 秒間隔）がロールを剥離します。モバイルや権限の状態によっては次の周期で再試行します。
+</p>
+{% endif %}
+{% if error %}<p class="alert alert-error" role="alert">操作できませんでした: {{ error }}</p>{% endif %}
+{% if not bot_online %}
+<p class="alert alert-warn" role="status">
+  Bot がこのサーバーに参加していない（または状態を取得できない）ため、ロール名の表示と有効化の確認ができません。
+  期限付きロールを有効にするには Bot を起動してから保存してください。
+</p>
+{% endif %}
+{% if not can_edit %}
+<p class="alert alert-warn" role="status">
+  期限付きロールの設定変更と「今すぐ終了」は管理者（Administrator）だけが行えます。
+  画面は閲覧できますが、保存ボタンは無効です。
+</p>
+{% endif %}
+
+<section class="card">
+  <div class="card-head"><h2>いまの状態</h2></div>
+  <div class="form-grid">
+    <div>
+      <p class="muted small">状態</p>
+      <p><strong>{{ '✅ 有効' if settings.enabled else '⏸️ 無効（既定）' }}</strong></p>
+    </div>
+    <div>
+      <p class="muted small">最大期間</p>
+      <p><strong>{{ settings.max_days }} 日</strong></p>
+    </div>
+    <div>
+      <p class="muted small">有効な期限付きロール</p>
+      <p><strong>{{ active_count }} 件</strong></p>
+    </div>
+  </div>
+  <p class="hint">
+    <code>@everyone</code>・外部連携（managed）ロール・Bot の最上位ロール以上・危険な権限（administrator / manage_guild / manage_roles / ban_members 等）・
+    チャンネル権限の上書きが危険なロール・管理者/Mod・除外・隔離ロールは付与しません。期限切れの剥離に失敗した場合は記録し、間隔を空けて再試行します。
+  </p>
+</section>
+
+{% if not bot_manage_roles %}
+<p class="alert alert-warn" role="status">
+  Bot に「ロールの管理」権限がない（または Bot の状態を取得できない）ため、期限付きロールを新しく有効にできません。
+  Discord で Bot のロールに「ロールの管理」を付けてから有効にしてください（すでに有効な場合は、この画面から無効にできます）。
+</p>
+{% endif %}
+<form method="post" action="/guilds/{{ guild.id }}/roles/settings" class="stack" data-confirm="この内容で期限付きロールの設定を保存しますか？" data-dirty-form>
+  <input type="hidden" name="csrf" value="{{ csrf }}" />
+  <input type="hidden" name="revision" value="{{ settings.revision }}" />
+  <section class="card">
+    <div class="card-head"><h2>有効・最大期間</h2></div>
+    <label class="check">
+      <input type="checkbox" name="enabled" value="1" {{ 'checked' if settings.enabled }} {{ 'disabled' if not can_edit }} />
+      <span>期限付きロールを有効にする（<code>/role temp add</code> を使えるようにする）</span>
+    </label>
+    <label class="field">
+      <span>最大期間（{{ limits.min_days }}〜{{ limits.max_days }} 日）</span>
+      <input type="number" name="max_days" min="{{ limits.min_days }}" max="{{ limits.max_days }}" value="{{ settings.max_days }}" {{ 'disabled' if not can_edit }} required />
+      <span class="hint">付与できる期間の上限です（下限は {{ limits.min_duration }} 分）。超える期間は指定できません。</span>
+    </label>
+    <div class="sticky-actions">
+      <button class="button button-primary" type="submit" {{ 'disabled' if not can_edit }}>この内容で保存する</button>
+      <span class="dirty-indicator" data-dirty-indicator hidden>● 未保存の変更があります</span>
+    </div>
+  </section>
+</form>
+
+<section class="card" id="active-temp-roles">
+  <div class="card-head">
+    <h2>有効な期限付きロール（{{ active_count }} 件）</h2>
+  </div>
+  {% if active_shown < active_count %}
+  <p class="muted small">期限が近い順に {{ active_shown }} 件だけ表示しています（全 {{ active_count }} 件）。</p>
+  {% endif %}
+  {% if active_rows %}
+  <div class="table-wrap">
+    <table class="table table-wide table-cards">
+      <thead>
+        <tr><th>メンバー</th><th>ロール</th><th>期限（日本時間）</th><th>残り</th><th>付与した人</th><th>操作</th></tr>
+      </thead>
+      <tbody>
+        {% for row in active_rows %}
+        <tr>
+          <td data-label="メンバー">ユーザー ID <code>{{ row.user_id }}</code></td>
+          <td data-label="ロール">{% if row.role_name %}<b>{{ row.role_name }}</b>{% else %}ロール ID <code>{{ row.role_id }}</code>{% endif %}</td>
+          <td data-label="期限">{{ row.expires_at }}</td>
+          <td data-label="残り">{{ row.remaining_text }}</td>
+          <td data-label="付与した人">ユーザー ID <code>{{ row.granted_by }}</code></td>
+          <td data-label="操作">
+            <form method="post" action="/guilds/{{ guild.id }}/roles/{{ row.id }}/expire" class="actions" data-confirm="この期限付きロールを今すぐ終了しますか？ ロールは次の定期処理で剥離されます。">
+              <input type="hidden" name="csrf" value="{{ csrf }}" />
+              <button class="button button-small" type="submit" {{ 'disabled' if not can_edit }}>今すぐ終了</button>
+            </form>
+          </td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% else %}
+  <p class="empty">
+    有効な期限付きロールはありません。Discord で <code>/role temp add メンバー ロール 1d</code> のように付与すると、ここに表示されます。
+  </p>
+  {% endif %}
+</section>
+
+{% if failed_rows %}
+<section class="card">
+  <div class="card-head"><h2>⚠️ 剥離に失敗したまま残っているもの（{{ failed_rows|length }} 件）</h2></div>
+  <div class="table-wrap">
+    <table class="table table-wide table-cards">
+      <thead>
+        <tr><th>メンバー</th><th>ロール</th><th>失敗回数</th><th>理由</th><th>操作</th></tr>
+      </thead>
+      <tbody>
+        {% for row in failed_rows %}
+        <tr>
+          <td data-label="メンバー">ユーザー ID <code>{{ row.user_id }}</code></td>
+          <td data-label="ロール">{% if row.role_name %}<b>{{ row.role_name }}</b>{% else %}ロール ID <code>{{ row.role_id }}</code>{% endif %}</td>
+          <td data-label="失敗回数">{{ row.attempts }} 回</td>
+          <td data-label="理由">{{ row.last_error or '理由不明' }}</td>
+          <td data-label="操作">
+            <form method="post" action="/guilds/{{ guild.id }}/roles/{{ row.id }}/expire" class="actions" data-confirm="この期限付きロールの剥離をもう一度試しますか？">
+              <input type="hidden" name="csrf" value="{{ csrf }}" />
+              <button class="button button-small" type="submit" {{ 'disabled' if not can_edit }}>もう一度剥離する</button>
+            </form>
+          </td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  <p class="hint">
+    Bot の「ロールの管理」権限やロールの位置を確認してから「もう一度剥離する」を押すか、
+    Discord で手動で外してから <code>/role temp remove</code> を実行してください。
+  </p>
+</section>
+{% endif %}
+{% endblock %}

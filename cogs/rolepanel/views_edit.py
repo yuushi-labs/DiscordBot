@@ -41,6 +41,7 @@ class EditViewMixin(RolePanelBase):
             description: str | None = None,
             mode: str | None = None,
             role_ids: list[int] | None = None,
+            style: str | None = None,
         ) -> None:
             # Modal 送信でも呼ばれるので、ここでも本人・権限を確認する。
             if not await ensure_panel_manager(interaction, owner_id):
@@ -51,7 +52,9 @@ class EditViewMixin(RolePanelBase):
             # 同じパネルの再投稿・設定変更と直列化する（途中の状態を読んで書き戻さない）。
             current = state["panel"]
             async with self._panel_lock(guild.id, current.short_id):
-                await save_locked(interaction, title=title, description=description, mode=mode, role_ids=role_ids)
+                await save_locked(
+                    interaction, title=title, description=description, mode=mode, role_ids=role_ids, style=style
+                )
 
         async def save_locked(
             interaction: discord.Interaction,
@@ -60,6 +63,7 @@ class EditViewMixin(RolePanelBase):
             description: str | None = None,
             mode: str | None = None,
             role_ids: list[int] | None = None,
+            style: str | None = None,
         ) -> None:
             # ロックを待っている間に権限を外されているかもしれないので、ここでも確認する
             # （Interaction の user は受信時の写しなので、ギルドの最新メンバーで判定する）。
@@ -83,11 +87,20 @@ class EditViewMixin(RolePanelBase):
             if problem := panel_access_problem(guild, fresh, actor):
                 await _respond_ephemeral(interaction, error_embed("保存できません", problem))
                 return
-            if mode is not None and title is None and description is None and role_ids is None and fresh.mode == mode:
+            unchanged_only = title is None and description is None and role_ids is None
+            if mode is not None and unchanged_only and fresh.mode == mode:
                 # 別のメニューが先に同じモードへ変えている（ボタンの表示は古い）。何もせず今の状態を出す。
                 await _respond_ephemeral(
                     interaction,
                     info_embed(f"すでに {mode} です", "他の操作で先に変更されています。下のメニューが今の設定です。"),
+                    view=build_view(fresh),
+                )
+                return
+            if style is not None and unchanged_only and mode is None and fresh.style == style:
+                label = rolepanel_service.STYLE_LABELS.get(style, style)
+                await _respond_ephemeral(
+                    interaction,
+                    info_embed(f"すでに{label}です", "他の操作で先に変更されています。下のメニューが今の設定です。"),
                     view=build_view(fresh),
                 )
                 return
@@ -115,6 +128,7 @@ class EditViewMixin(RolePanelBase):
                     description=description,
                     mode=mode,
                     role_ids=role_ids,
+                    style=style,
                     # ロールを変えない編集は、検証に使った一覧を期待値として渡し、
                     # 他のモデレーターの同時変更を古い一覧で上書きしない。
                     expect_role_ids=target_ids if role_ids is None else None,
@@ -215,6 +229,34 @@ class EditViewMixin(RolePanelBase):
 
             multi.callback = on_multi  # type: ignore[method-assign]
             view.add_item(multi)
+
+            select_style: discord.ui.Button[discord.ui.View] = discord.ui.Button(
+                label="セレクト式",
+                style=discord.ButtonStyle.success if current.style == "select" else discord.ButtonStyle.secondary,
+                row=1,
+            )
+
+            async def on_select_style(interaction: discord.Interaction) -> None:
+                if not await ensure_panel_manager(interaction, owner_id):
+                    return
+                await save(interaction, style="select")
+
+            select_style.callback = on_select_style  # type: ignore[method-assign]
+            view.add_item(select_style)
+
+            button_style: discord.ui.Button[discord.ui.View] = discord.ui.Button(
+                label="ボタン式",
+                style=discord.ButtonStyle.success if current.style == "button" else discord.ButtonStyle.secondary,
+                row=1,
+            )
+
+            async def on_button_style(interaction: discord.Interaction) -> None:
+                if not await ensure_panel_manager(interaction, owner_id):
+                    return
+                await save(interaction, style="button")
+
+            button_style.callback = on_button_style  # type: ignore[method-assign]
+            view.add_item(button_style)
 
             close: discord.ui.Button[discord.ui.View] = discord.ui.Button(
                 label="閉じる", style=discord.ButtonStyle.secondary, row=2

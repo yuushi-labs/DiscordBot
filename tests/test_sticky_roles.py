@@ -26,6 +26,7 @@ from services import database as database_module
 from services import guild_settings
 from services import logging as audit_service
 from services import sticky_roles as sticky_service
+from services import temp_roles as temp_service
 from services.guild_settings import GuildSettings
 
 GUILD = 9001
@@ -970,3 +971,34 @@ def test_sticky_roles_role_helpers():
         sticky_roles_cog.restore_block_problem(guild, safe, GuildSettings(guild_id=GUILD, admin_role_ids=[10]))
         is not None
     )
+
+
+async def test_leave_does_not_save_temp_roles(bot, db):
+    """期限付きロールはスティッキーロールに保存しない（期限を無視した復元を防ぐ）。"""
+    safe = FakeRole(10, "一般")
+    temp = FakeRole(11, "期限付き")
+    guild = FakeGuild([safe, temp])
+    await sticky_service.update_settings(db, GUILD, enabled=True, mode="all_safe")
+    await temp_service.grant(
+        db, guild_id=GUILD, user_id=USER, role_id=temp.id, granted_by=7, duration_seconds=3600, now=NOW
+    )
+    await _cog(bot).on_member_remove(_member([safe, temp], guild=guild))
+    snapshot = await sticky_service.get_snapshot(db, GUILD, USER)
+    assert snapshot is not None
+    assert snapshot.role_ids == [safe.id]
+
+
+async def test_join_does_not_restore_roles_with_active_temp_record(bot, db):
+    """古い保存に期限付きロールが残っていても、有効な期限付きの記録がある役割は復元しない。"""
+    safe = FakeRole(10, "一般")
+    temp = FakeRole(11, "期限付き")
+    guild = FakeGuild([safe, temp])
+    await sticky_service.update_settings(db, GUILD, enabled=True, mode="all_safe")
+    await sticky_service.save_snapshot(db, GUILD, USER, [safe.id, temp.id])
+    await temp_service.grant(
+        db, guild_id=GUILD, user_id=USER, role_id=temp.id, granted_by=7, duration_seconds=3600, now=NOW
+    )
+    member = _member([], guild=guild)
+    await _cog(bot).on_member_join(member)
+    added = [call.args[0].id for call in member.add_roles.await_args_list]
+    assert added == [safe.id]

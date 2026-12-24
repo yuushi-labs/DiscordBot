@@ -439,3 +439,92 @@ async def test_update_panel_rejects_a_stale_revision(db):
     await rolepanel.update_panel(db, 1, guild_id=1, title="B", expect_updated_at=stale)
     with pytest.raises(ValueError, match="他の人が先にパネルを保存しました"):
         await rolepanel.update_panel(db, 1, guild_id=1, title="C", expect_updated_at=stale)
+
+
+# --------------------------------------------------------------------------- #
+# ボタン式（スキーマ v40）と revision 楽観ロック
+# --------------------------------------------------------------------------- #
+async def test_button_style_panel_and_capacity(db):
+    panel = await rolepanel.create_panel(
+        db,
+        message_id=300,
+        guild_id=1,
+        channel_id=2,
+        title="ボタン",
+        mode="multi",
+        role_ids=[10, 11],
+        style="button",
+    )
+    assert panel.style == "button"
+    assert panel.revision == 0
+    stored = await rolepanel.get_panel(db, 300)
+    assert stored is not None and stored.style == "button"
+
+    with pytest.raises(ValueError):
+        rolepanel.validate_style("dropdown")
+    with pytest.raises(ValueError, match="20"):
+        await rolepanel.create_panel(
+            db,
+            message_id=301,
+            guild_id=1,
+            channel_id=2,
+            title="多すぎ",
+            mode="multi",
+            role_ids=list(range(1, 22)),
+            style="button",
+        )
+
+    # ボタン式では 20 個を超える追加を拒否する。
+    many = await rolepanel.create_panel(
+        db,
+        message_id=302,
+        guild_id=1,
+        channel_id=2,
+        title="20個",
+        mode="multi",
+        role_ids=list(range(100, 120)),
+        style="button",
+    )
+    assert len(many.role_ids) == 20
+    with pytest.raises(ValueError, match="20"):
+        await rolepanel.add_roles(db, 302, [999])
+
+
+async def test_update_panel_style_switch_and_revision_conflict(db):
+    panel = await rolepanel.create_panel(
+        db, message_id=310, guild_id=1, channel_id=2, title="切替", mode="multi", role_ids=[10, 11]
+    )
+    assert panel.style == "select"
+    assert panel.revision == 0
+
+    updated = await rolepanel.update_panel(db, 310, guild_id=1, style="button", expect_revision=0)
+    assert updated is not None
+    assert updated.style == "button"
+    assert updated.revision == 1
+
+    # 古い revision では保存できない。
+    with pytest.raises(rolepanel.RevisionConflict):
+        await rolepanel.update_panel(db, 310, guild_id=1, title="上書き", expect_revision=0)
+    # 文字列の整数でも受け付ける。旧クライアントの updated_at（ISO 文字列）も従来どおり照合する。
+    with pytest.raises(rolepanel.RevisionConflict):
+        await rolepanel.update_panel(db, 310, guild_id=1, title="上書き", expect_revision="0")
+    still = await rolepanel.get_panel(db, 310)
+    assert still is not None and still.title == "切替" and still.revision == 1
+
+    updated2 = await rolepanel.update_panel(db, 310, guild_id=1, title="更新", expect_revision="1")
+    assert updated2 is not None and updated2.revision == 2
+
+    # ロールの追加・削除でも revision が進む。
+    added = await rolepanel.add_roles(db, 310, [12])
+    assert added is not None and added.revision == 3
+    removed = await rolepanel.remove_roles(db, 310, [12])
+    assert removed is not None and removed.revision == 4
+
+    # 21 個以上のロールを持つパネルはボタン式へ切り替えられない。
+    await rolepanel.create_panel(
+        db, message_id=311, guild_id=1, channel_id=2, title="25個", mode="multi", role_ids=list(range(200, 225))
+    )
+    with pytest.raises(ValueError, match="20"):
+        await rolepanel.update_panel(db, 311, guild_id=1, style="button")
+    with pytest.raises(ValueError, match="20"):
+        await rolepanel.update_panel(db, 311, guild_id=1, role_ids=list(range(200, 222)), style="button")

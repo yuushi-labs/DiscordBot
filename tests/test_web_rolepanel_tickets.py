@@ -1116,3 +1116,73 @@ def test_ticket_autoclose_requires_valid_revision(web, revision):
     stored = _autoclose(path)
     assert stored.enabled is False
     assert stored.revision == 0
+
+
+# --------------------------------------------------------------------------- #
+# ロールパネル: ボタン式への切り替え（スキーマ v40）
+# --------------------------------------------------------------------------- #
+def test_rolepanel_style_switch_to_button_and_revision(web):
+    client, _oauth = web()
+    path = client.app.state.web_settings.db_path
+    with client:
+        me = _login(client)
+        page = client.get(f"/guilds/{GUILD}/rolepanel")
+        assert 'name="style"' in page.text
+        assert 'name="revision" value="0"' in page.text
+
+        response = client.post(
+            f"/guilds/{GUILD}/rolepanel/1",
+            data={
+                "csrf": me["csrf"],
+                "revision": "0",
+                "title": "色ロール",
+                "description": "好きな色を選んでください。",
+                "mode": "multi",
+                "style": "button",
+                "roles_present": "1",
+                "role_ids": ["10"],
+            },
+            follow_redirects=False,
+        )
+        assert response.status_code == 302
+        assert "saved=1" in _loc(response)
+        panel = _panel(path)
+        assert panel is not None
+        assert panel.style == "button"
+        assert panel.revision == 1
+
+        page = client.get(f"/guilds/{GUILD}/rolepanel")
+        assert "ボタン式" in page.text
+        assert 'name="revision" value="1"' in page.text
+
+        # 古い revision のまま保存すると 409（入力値を保持して再送できる）。
+        conflict = client.post(
+            f"/guilds/{GUILD}/rolepanel/1",
+            data={
+                "csrf": me["csrf"],
+                "revision": "0",
+                "title": "色ロール",
+                "description": "好きな色を選んでください。",
+                "mode": "multi",
+                "style": "select",
+            },
+        )
+        assert conflict.status_code == 409
+        assert _panel(path).style == "button"
+
+        # 不正な style は拒否して保存しない。
+        bad = client.post(
+            f"/guilds/{GUILD}/rolepanel/1",
+            data={
+                "csrf": me["csrf"],
+                "revision": "1",
+                "title": "色ロール",
+                "description": "好きな色を選んでください。",
+                "mode": "multi",
+                "style": "dropdown",
+            },
+            follow_redirects=False,
+        )
+        assert bad.status_code == 302
+        assert "error=" in _loc(bad)
+        assert _panel(path).style == "button"

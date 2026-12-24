@@ -13,7 +13,8 @@
 - `permissions.py` — 操作者の権限・チャンネル閲覧範囲の再検証
 - `validation.py` — 対象ロールの検証（階層・危険権限・予約ロール・チャンネル上書き）
 - `embeds.py` — パネル本体と編集メニューの Embed
-- `views.py` — 永続 View（`RolePanelView`）とタイトル・説明文の編集 Modal
+- `views.py` — 永続 View（セレクト式 `RolePanelView`）・操作の共通処理とタイトル・説明文の編集 Modal
+- `views_buttons.py` — 永続 View（ボタン式 `RolePanelButtonView`・固定スロット 20 個）
 - `autocomplete.py` — `panel_id` のオートコンプリート
 - `locks.py` — パネル単位の更新ロックと、最新の行を読み直して描画する処理
 - `commands_group.py` — `/rolepanel` グループのルート（使い方の案内）
@@ -70,6 +71,7 @@ from .permissions import (
 )
 from .validation import can_assign, role_picker_problems, role_setup_problems
 from .views import PanelTextModal, RolePanelView
+from .views_buttons import RolePanelButtonView
 
 if TYPE_CHECKING:
     from main import DiscordBot
@@ -81,6 +83,7 @@ __all__ = [
     "GuildSettings",
     "PanelTextModal",
     "RolePanel",
+    "RolePanelButtonView",
     "RolePanelView",
     "_RefreshLock",
     "_clip",

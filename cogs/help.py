@@ -110,10 +110,11 @@ GENRES: tuple[Genre, ...] = (
         label="ロール・案内",
         emoji="🎭",
         summary=(
-            "リアクション不要のロールパネル、認証パネル（ボタン／計算問題で認証ロールを付与）、"
-            "入退室メッセージ・自動ロール、退出→再参加時にロールを戻すスティッキーロールです。"
+            "リアクション不要のロールパネル（セレクト式・ボタン式）、期限付きロール、"
+            "認証パネル（ボタン／計算問題で認証ロールを付与）、入退室メッセージ・自動ロール、"
+            "退出→再参加時にロールを戻すスティッキーロールです。"
         ),
-        cog_names=("RolePanel", "Verify", "Welcome", "StickyRoles"),
+        cog_names=("RolePanel", "TempRoles", "Verify", "Welcome", "StickyRoles"),
     ),
     Genre(
         key="voice",
@@ -479,6 +480,7 @@ COMMAND_EXAMPLES: dict[str, str] = {
     "backup create": "/backup create",
     "backup restore": "/backup restore 1",
     "rolepanel create": "/rolepanel create",
+    "role temp add": "/role temp add @ユーザー @ロール 1d",
     "ticket panel": "/ticket panel #サポート",
     "ticket autoclose": "/ticket autoclose on hours:24 grace_hours:12",
     "tag get": "/tag get よくある質問",

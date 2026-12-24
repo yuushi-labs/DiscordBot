@@ -33,13 +33,14 @@
 | `cogs/logging.py` | 詳細監査ログ: ギルドごとの明示 opt-in（既定 OFF）で、削除・編集・参加/退出・処罰・構成変更・Bot 設定変更を非公開ログチャンネルへ記録 | `.!logging`（引数なし）`/logging status` `toggle` `channel` `content` `retention` `exclude` `include` `test`（すべて `administrator`） | なし | 依存: `services/logging`。ログ送信先は `@everyone` が閲覧できるチャンネルを拒否し、送信直前にも再確認（公開なら送らず警告）。本文は既定 OFF。1 時間ごとに保持期限のクリーンアップ |
 | `cogs/levels.py` | レベル・XP: メッセージで XP を貯めてレベルアップ。ランキング（`/rank` `/leaderboard`）とレベルに応じた報酬ロール | `.!levels`（引数なし）`/levels status` `toggle` `cooldown` `xprange` `channel` `notify` `reward`（`type:list|add|remove`）`addxp` `setxp` `reset`（すべて `administrator`）／`/rank [member]` `/leaderboard [page]`（全員） | あり（XP リセットの確認 Button） | 依存: `services/levels`・`services/role_validation`・`services/view_state`・`services/logging`（報酬スキップの監査記録）。ギルドごとの opt-in（既定 OFF）。メッセージごとに DB へ書かず、20 秒ごとと `cog_unload()` でまとめて書き込む。報酬ロールは付与のたびに危険権限・Bot 階層・`managed`/`@everyone`・予約ロールを再検証 |
 | `cogs/sticky/` | スティッキーメッセージ: チャンネルの下部に残る固定メッセージ。新着のたびにデバウンスと再投稿間隔の下限を守って貼り直す | `.!sticky`（引数なし）`/sticky status` `toggle` `set` `remove` `list` `interval` `pause` `resume`（すべて `administrator`） | あり（削除の確認 Button） | 依存: `services/sticky`・`services/view_state`・`services/logging`（管理操作の監査記録）。ギルドごとの opt-in（既定 OFF）。チャンネルごとのロックとタスクで二重投稿を防ぎ、貼り直した ID を DB に永続化。チャンネル削除・権限喪失時は自動で停止（理由を記録）。Embed 投稿のため `リンクの埋め込み` 権限も投稿前に確認する。送信はすべて `AllowedMentions.none()`。Web ダッシュボードからの登録・本文変更・再開・解除は `web_sync` / `web_delete`（`/sticky` と同じ貼り直しの予約・投稿削除）を通す。構成: `cogs/sticky/` パッケージ（`__init__.py`＝エントリポイント兼再輸出・`cog.py`・`base.py`・`constants.py`・`formatting.py`・`messages.py`・`views.py`・`cache.py`・`reconcile.py`・`posting.py`・`admin_actions.py`・`web.py`・`responses.py`・`settings.py`・`commands.py`） |
-| `cogs/sticky_roles.py` | スティッキーロール: 退出→再参加したメンバーに、許可されたロールを自動で復元する（既定 OFF） | `/stickyroles`（パネル）`/stickyroles status` `toggle` `mode` `allow` `exclude` `retention` `restore`（すべて `manage_guild`。対象ロールの設定・有効化・手動復元は `manage_roles` と Bot の `manage_roles` も確認） | あり（ON/OFF Button `stickyroles:toggle`） | 依存: `services/sticky_roles`・`services/guild_settings`・`services/logging`（`sticky_role_admin_action` / `sticky_role_restore`）。ギルドごとの opt-in（既定 OFF）。`selected`（対象ロールだけ）/`all_safe`（除外ロールを除く安全なロールすべて）の 2 モードと保持日数（1〜90 日）。`@everyone`・`managed`・Bot の最上位ロール以上・危険な権限・危険なチャンネル上書き・予約ロール（管理者/Mod・除外・隔離）は設定・保存・復元のすべてで再検証して復元しない。隔離中・タイムアウト中のメンバーは退出時に保存しない（処置逃れの防止）。`Forbidden`・HTTP エラー・削除済みロールでも再参加処理を落とさず警告ログと監査ログに残す（一時的な失敗・隔離による中断分は再試行用に保存し直し、`/stickyroles restore` でやり直せる）。`all_safe` の有効化・有効中の切替・手動復元は管理者または Bot 以上の階層の実行者に限る。1 時間ごとに期限切れの保存を掃除する |
+| `cogs/sticky_roles.py` | スティッキーロール: 退出→再参加したメンバーに、許可されたロールを自動で復元する（既定 OFF） | `/stickyroles`（パネル）`/stickyroles status` `toggle` `mode` `allow` `exclude` `retention` `restore`（すべて `manage_guild`。対象ロールの設定・有効化・手動復元は `manage_roles` と Bot の `manage_roles` も確認） | あり（ON/OFF Button `stickyroles:toggle`） | 依存: `services/sticky_roles`・`services/guild_settings`・`services/logging`（`sticky_role_admin_action` / `sticky_role_restore`）。ギルドごとの opt-in（既定 OFF）。`selected`（対象ロールだけ）/`all_safe`（除外ロールを除く安全なロールすべて）の 2 モードと保持日数（1〜90 日）。`@everyone`・`managed`・Bot の最上位ロール以上・危険な権限・危険なチャンネル上書き・予約ロール（管理者/Mod・除外・隔離）は設定・保存・復元のすべてで再検証して復元しない。隔離中・タイムアウト中のメンバーは退出時に保存しない（処置逃れの防止）。期限付きロール（`temp_roles` に有効・失敗中の記録がある役割）は保存・復元しない（期限を無視した復元を防ぐ）。`Forbidden`・HTTP エラー・削除済みロールでも再参加処理を落とさず警告ログと監査ログに残す（一時的な失敗・隔離による中断分は再試行用に保存し直し、`/stickyroles restore` でやり直せる）。`all_safe` の有効化・有効中の切替・手動復元は管理者または Bot 以上の階層の実行者に限る。1 時間ごとに期限切れの保存を掃除する |
+| `cogs/temp_roles.py` | 期限付きロール（Temp Role）: メンバーに期限付きでロールを付与し、期限が来たら 20 秒ごとのループで自動剥離する（既定 OFF） | `/role`（案内）`/role temp` `/role temp status` `/role temp toggle` `/role temp maxdays` `/role temp add` `/role temp remove` `/role temp list` | なし（期限切れはバックグラウンドの `tasks.loop` で処理） | 依存: `services/temp_roles`・`services/guild_settings`・`services/logging`（`temp_role_admin_action` / `temp_role_granted` / `temp_role_revoked` / `temp_role_expire_failed`）。ギルドごとの opt-in（既定 OFF）。付与の直前に危険な権限・`@everyone`・`managed`・Bot の最上位ロール以上・チャンネル権限の上書き・実行者より上のロール・予約ロール（管理者/Mod・除外・隔離）を再検証する。期間は 1 分〜ギルドの最大期間（1〜365 日）。剥離に失敗したら記録して間隔を空けて再試行し、上限（48 回・最大 1 時間間隔で約 45 時間）で `failed` として残す（Web の「もう一度剥離する」・`/role temp remove`・`/role temp add` から再試行できる）。機能を OFF にしても付与済みの記録の期限切れ剥離は続ける。付与・取り消し・期限切れ剥離は (ギルド, ユーザー, ロール) 単位のロックで直列化し、実行者・Bot・対象メンバーの階層も確認する。期限付きロールはスティッキーロールの保存・復元の対象外。`web/routes/roles.py`（`/guilds/{id}/roles`）と同じ設定を共有 |
 | `cogs/starboard.py` | スターボード: リアクション（既定 ⭐）を集めたメッセージを、指定した転載先チャンネルへ Embed で紹介する | `.!starboard`（引数なし）`/starboard status` `toggle` `channel` `threshold` `emoji` `allow` `disallow` `list`（すべて `administrator`） | なし（確認ボタンを使わない） | 依存: `services/starboard`・`services/logging`（設定・管理操作の監査記録）。ギルドごとの opt-in（既定 OFF）。転載対象は明示許可制で、許可の設定時・リアクション受信時・転載の実行直前に公開（`@everyone` が閲覧可能）かつ非 NSFW かを検証。自己スターと Bot は数えず、転載は 1 メッセージ 1 件（メッセージ単位ロック＋DB の確保 → 記録）。送信はすべて `AllowedMentions.none()` |
 | `cogs/counters.py` | サーバー統計カウンター: チャンネル名にメンバー数・オンライン数・Bot 数などを自動表示する（既定 OFF・1 ギルド最大 5 個・最短 10 分間隔） | `.!counter`（引数なし）`/counter list` `add` `remove` `toggle` `update`（すべて `manage_guild`） | なし（確認ボタンを使わない） | 依存: `services/counters`・`services/logging`（管理操作・自動停止の監査記録）。ギルドごとの明示 opt-in（既定 OFF）。値が変わったときだけ `channel.edit` を呼び、同じチャンネルへの編集は前回から 10 分経つまで見送る（レート制限厳守）。429/HTTP エラー・`Forbidden` は記録して次回に回し、連続 3 回失敗したら自動停止する。`web/routes/counters.py`（`/guilds/{id}/counters`）と同じ設定を共有 |
 | `cogs/invites.py` | 招待トラッカー: 誰の招待コードで誰が参加したかを記録し、招待者ランキング・Fake/退出を集計する（既定 OFF） | `.!invites`（引数なし）`/invites status` `toggle` `settings` `who` `leaderboard` `reset`（`status` / `toggle` / `settings` / `reset` は `manage_guild`、`who` / `leaderboard` は全員） | あり（リセットの確認 Button `invites:reset:confirm` / `invites:reset:cancel`） | 依存: `services/invites`・`services/view_state`・`services/logging`（`invite_admin_action`）。ギルドごとの明示 opt-in（既定 OFF）。OFF の間は `guild.invites()` の取得も DB 保存もしない。起動時・サーバー参加時・招待作成/削除で招待コードと `uses` をキャッシュし、参加時は最新の招待一覧との `uses` 差分で帰属（推測しない: 権限不足・レート制限・キャッシュ欠落・複数候補・一時招待の消失は unknown、バニティ URL は vanity）。退出時は `fake_days` 以内なら Fake。ログ通知は設定した非公開テキストチャンネルだけ（`AllowedMentions.none()`）。`web/routes/invites.py`（`/guilds/{id}/invites`）と同じ設定を共有 |
 | `cogs/antiraid/` | 荒らし対策: Heat 式アンチスパム（ソルト対策・分散スパム）・NGワードフィルタ（日本語の崩し書き正規化つき。既定 OFF）・JoinGate・`/panic`（Discord 純正 Incident Actions の招待一時停止・DM 制限に対応）・Anti-Nuke（追加トリガー: Webhook 作成・削除 / Prune / 危険なロール権限の付与 / 招待削除 / サーバー設定変更。既定は検知＋通知のみ）・不正な Bot 追加/外部 Bot・Webhook 監視 | `/panic on` `/panic off` `/panic incident` `/antiraid status` `/antinuke` `/antibot` `/filter status` `/filter toggle` `/filter action` `/filter add` `/filter remove` `/filter list` `/filter test` `/filter exclude` | あり（検知ログの誤検知解除 Button・緊急ロックダウン確認/解除パネル） | 依存: `services/heat`・`antispam`・`ngword`・`raid`・`antinuke`・`bot_guard`・`detections`・`lockdown`・`slowmode`・`view_state`・`punishment_notice`。処罰時は対象へ理由付き DM。隔離ロールの付与直前にも危険権限・チャンネル上書き・Bot 階層を再検証し、不適合ならタイムアウトで代用。不正な Bot 追加は監査ログの対象 ID 一致（今回の参加時刻以降）で実行者を特定し、オーナー・管理者（`administrator` / `manage_guild`）・管理者/Mod ロール・除外ロールだけを正規として通す。許可外の Bot 本体は実行者を特定できなくても停止し、実行者へのタイムアウト・ロール剥離は特定できたときだけ行う。NGワードフィルタはギルド単位の opt-in（既定 OFF）で、単語・フレーズ（200 語まで）と正規表現（20 本まで）を日本語の崩し書き正規化つきで照合し、削除のみ／削除＋Heat加算（段階的処置）／削除＋警告を選べる（全体ドライラン中は記録のみ）。構成: `cogs/antiraid/` パッケージ（`__init__.py`＝エントリポイント兼再輸出・`cog.py`・`base.py`・`constants.py`・`helpers.py`・`embeds.py`・`views_release.py`・`panic.py`・`slowmode_restore.py`・`notifications.py`・`bot_add_guard.py`・`webhook_guard.py`・`actions.py`・`ai_review.py`・`spam.py`・`filter.py`・`join_guard.py`・`anti_nuke.py`・`commands.py`）。
 | `cogs/radar.py` | サーバー防衛レーダー（第 1 弾）: 新規参加者のシグナルを根拠付きで集約・スコア化し、確信度バンド（低 / 中 / 高）ごとの動作（記録のみ / 要確認キュー / 追加の認証 / 隔離 / タイムアウト）を設定する | `/radar`（パネル）`/radar panel` `/radar status` `/radar queue` `/radar preset` `/radar shadow` `/radar band`（すべて `manage_guild`） | あり（設定パネル・プリセット Select・要確認キューの承認 / 問題なし / 詳細根拠 Button・バンド編集 Modal） | 依存: `services/defense_radar`・`services/guild_settings`・`services/lockdown`（優先順位）・`services/verify`（優先順位）・`services/logging` は使わず `radar_audit_logs`。**既定は無効（明示 opt-in）＋シャドウ運用**で、シャドウ中は記録・キュー・フィードバックのみ（自動処置なし）。**自動キック / 自動 BAN は無い**。優先順位は `antiraid` ロックダウン ＞ `verify` ＞ 防衛レーダー ＞ 警告エスカレーションで、上の機能が動いている間は証拠の追記だけ。同じユーザー・同じ時間窓は 1 件のインシデントに集約し（一意索引）、隔離 / タイムアウト中は時間を積み増さない。パネル・キューのボタンは `message_id` からインシデントを引く（`custom_id` に動的な値を埋めない）。設定は Web の `/guilds/{id}/radar` と同じ |
-| `cogs/rolepanel/` | ロールパネル: セレクトでロールを付け外しするパネルと設定管理 | `/rolepanel` `/rolepanel create` `/rolepanel add` `/rolepanel remove` `/rolepanel edit` `/rolepanel delete` `/rolepanel repost` `/rolepanel list` | あり（ロール選択セレクト・表示更新 Button・所持ロール確認 Button） | 依存: `services/rolepanel`。パネルごとの専用ID（Embed 左下）で操作し、`panel_id` はオートコンプリート対応。複数選択は選んだ全ロールを一括処理。階層不足は「Bot のロールを上へ」と具体的に案内。付与の直前に管理者/除外/隔離ロール・危険権限・チャンネル権限の上書き（非公開チャンネル閲覧など）を再検証して配らない。`create` のロール省略時は実行者限定の `RoleSelect`、確定時に全ロールを再検証。構成: `cogs/rolepanel/` パッケージ（`__init__.py`＝エントリポイント兼再輸出・`cog.py`・`base.py`・`constants.py`・`helpers.py`・`permissions.py`・`validation.py`・`embeds.py`・`views.py`・`autocomplete.py`・`locks.py`・`commands_group.py`・`commands_create.py`・`commands_roles.py`・`commands_lifecycle.py`・`views_create.py`・`views_delete.py`・`views_edit.py`） |
+| `cogs/rolepanel/` | ロールパネル: セレクト式／ボタン式（1 ロール = 1 ボタン・20 個まで）でロールを付け外しするパネルと設定管理 | `/rolepanel` `/rolepanel create` `/rolepanel add` `/rolepanel remove` `/rolepanel edit` `/rolepanel delete` `/rolepanel repost` `/rolepanel list` | あり（ロール選択セレクト・ボタンスロット 20 個 `rolepanel:button:a`〜`t`・表示更新 Button・所持ロール確認 Button） | 依存: `services/rolepanel`。パネルごとの専用ID（Embed 左下）で操作し、`panel_id` はオートコンプリート対応。操作方式は `select`（既定）と `button` を `create` の `style`・`edit`・Web から切り替えられる（ボタン式は 20 個まで）。複数選択は選んだ全ロールを一括処理。階層不足は「Bot のロールを上へ」と具体的に案内。付与の直前に管理者/除外/隔離ロール・危険権限・チャンネル権限の上書き（非公開チャンネル閲覧など）を再検証して配らない。`create` のロール省略時は実行者限定の `RoleSelect`、確定時に全ロールを再検証。構成: `cogs/rolepanel/` パッケージ（`__init__.py`＝エントリポイント兼再輸出・`cog.py`・`base.py`・`constants.py`・`helpers.py`・`permissions.py`・`validation.py`・`embeds.py`・`views.py`・`views_buttons.py`・`autocomplete.py`・`locks.py`・`commands_group.py`・`commands_create.py`・`commands_roles.py`・`commands_lifecycle.py`・`views_create.py`・`views_delete.py`・`views_edit.py`） |
 | `cogs/verify.py` | 認証パネル（Verify）: 「✅ 認証する」ボタン（または計算問題）で認証済みロールを付与。任意で未認証ロールを剥奪 | `/verify` `/verify guide` `/verify setup` `/verify status` `/verify publish` `/verify enable` `/verify disable` `/verify delete` | あり（✅ 認証する Button・計算問題の Modal） | 依存: `services/verify`・`services/role_conflicts`・`services/guild_settings`・`services/logging`（認証の成功・拒否を記録）。ギルドごとの明示 opt-in（既定 OFF）。`button` 方式は押すだけで通る簡易ゲート（Web 画面と SPEC 9.19 に明記）。保存時・付与時の両方で危険な権限・Bot の階層・チャンネル権限の上書き・予約ロールとの重なりを検証し、判断できないときは付与しない（fail-closed）。Web からは Bot のスナップショットで同じ検証を行い、Bot が起動していないときの有効化は拒否する。同一人物の連打は (ギルド, ユーザー) 単位のロックで直列化し、既に持っている場合は何もしない（冪等）。Web からの送信・削除は `web_publish` / `web_delete`（`bot_bridge` の `verify.publish` / `verify.delete`）。Web の認可後も Bot 側で実行者（`actor_id`）のチャンネル可視性を取り直して確認し、非公開チャンネルは管理者以外に操作させない |
 | `cogs/tempvoice/` | 自動ボイスチャンネル（Temp Voice）: ハブ VC に入ると個人専用の VC を作り、部屋主用のコントロールパネル（ロック・非表示・人数制限・部屋名・譲渡・キック）を投稿する | `/tempvoice` `/tempvoice guide` `/tempvoice setup` `/tempvoice status` `/tempvoice enable` `/tempvoice disable` `/tempvoice delete` | あり（コントロールパネルの Button 5・UserSelect 2・Modal 2・削除の確認 Button） | 依存: `services/tempvoice`・`services/logging`（作成・削除・譲渡・操作の監査記録）。ギルドごとの明示 opt-in（既定 OFF）。`(ギルド, ユーザー)` 単位のロック＋DB の一意索引で同時入室の二重生成を防ぎ、既存の部屋があれば移動だけ。1 人 1 部屋・ギルド上限・カテゴリ 50 チャンネル上限・ギルド 500 チャンネル上限を判定し、作れないときは DM で案内。空室はチャンネル単位のロックで削除直前に人数を取り直し、Discord の削除が成功（または NotFound）してから行を消す（ハブ VC は消さない）。`on_ready` で起動時の孤児掃除（1 回だけ・設定で OFF 可。設定や部屋一覧を読めなかったギルドは、次の再接続でそのギルドだけ再試行する）。パネルの投稿先は Bot の投稿権限と部屋主が読めるかを確かめ、投稿先が見られないときは部屋主が見られるチャンネルへ移す。部屋主が退出したら残留メンバーのいちばん早い人へ譲る。ロック・非表示は `@everyone` と部屋主の、Bot が管理する項目（「チャンネルを見る」「接続」「発言」）だけを変え（他の権限は保ち、解除でロック前の値に戻す）、危険な権限は渡さない。`/tempvoice status` の部屋一覧は「チャンネルを管理」を持つ人だけに見せる。Web の `/guilds/{id}/tempvoice` と同じ設定を共有。 構成: `cogs/tempvoice/` パッケージ（`__init__.py`＝エントリポイント兼再輸出・`cog.py`・`constants.py`・`embeds.py`・`views.py`・`base.py`・`commands.py`・`rooms.py`・`panel.py`・`actions.py`・`overwrites.py`・`cleanup.py`） |
 | `cogs/welcome.py` | 入室・退室メッセージ（Embed タイトル・カラー）と自動ロール | `/welcome` `/welcome setup` `/welcome status` | あり（プレビュー・テスト送信・ON/OFF Button） | 依存: `services/welcome`。ライブプレビューとロール階層の警告つき。参加時の付与直前に管理者/除外/隔離ロール・危険権限・チャンネル権限の上書きを再検証して配らない |
@@ -797,9 +798,28 @@
 - 設定変更とキューの判断は `radar_audit_logs` に残す（Web の監査ログ画面にも同じ内容が出る）。
 - Web ダッシュボードの `/guilds/{id}/radar` は、パネルの全項目に加えてシグナル別の重み / ON-OFF・猶予時間・バンド別の通知先・**シミュレーションプレビュー**・監査ログを扱う。同じサービス・同じ DB を共有する。
 
+## cogs/temp_roles.py — 期限付きロール（Temp Role）
+
+- **機能概要**: メンバーに期限付きでロールを付与し、期限が来たら自動で剥離する。ギルドごとに明示的に ON にしたときだけ使える（既定 OFF）。
+- **ロード方法**: 常時ロード（`cogs.temp_roles`）。`cog_load()`（起動済みなら）と `on_ready` で 20 秒ごとの `tasks.loop`（`expire_loop`）を開始し、`cog_unload()` で停止する。
+- **依存**: `services/temp_roles`・`services/duration`・`services/guild_settings`・`services/logging`（`temp_role_admin_action` / `temp_role_granted` / `temp_role_revoked` / `temp_role_expire_failed`）・`cogs.ui`（`role_assign_problem` / `reserved_role_problem` 等）。
+- **安全上の注意（付与の直前に毎回再検証）**: `@everyone`・外部連携（`managed`）・Bot の最上位ロール以上・危険な権限（`administrator` / `manage_guild` / `manage_roles` / `ban_members` / `kick_members` / `manage_channels` / `manage_webhooks` / `mention_everyone` 等）・チャンネル権限の上書きが危険なロール・実行者より上のロール・予約ロール（管理者/Mod・除外・隔離）は付与しない。すでに持っていて期限付きロールとして登録が無いロールは（後で勝手に外さないよう）拒否する。Bot には付与しない。期間は 1 分〜ギルドの最大期間（1〜365 日）。1 人 50 件・1 ギルド 2000 件の上限。
+- **期限切れの剥離**: DB の `expires_at` から 20 秒ごとに期限が来た記録を取り出して 1 件ずつ `remove_roles` する。再起動後も同じ DB から再開する。メンバー退出済み・ロール削除済み・既に外れている場合は完了として閉じる。`Forbidden` / HTTP エラー / Bot の階層不足は記録して指数バックオフで再試行し、48 回（最大 1 時間間隔で約 45 時間）失敗したら `failed` として残す（`/role temp status`・`/role temp list`・Web に表示し、Web・`/role temp remove`・`/role temp add` から再試行できる）。機能を OFF にしても付与済みの記録の期限切れ剥離は続ける。終わった記録は 1 時間ごとに 30 日より古いものを消す。
+- **コマンド**（すべてハイブリッド）:
+
+| コマンド | 権限 | 説明 |
+| --- | --- | --- |
+| `/role` | 全員 | 使い方の案内 |
+| `/role temp` `/role temp status` | `manage_guild` | 設定（ON/OFF・最大期間）・有効件数・剥離に失敗した記録を表示 |
+| `/role temp toggle [state]` | `manage_guild` | ON / OFF（既定 OFF）。有効化には Bot の `manage_roles` を確認 |
+| `/role temp maxdays <days>` | `manage_guild` | 最大期間（1〜365 日）を設定 |
+| `/role temp add <member> <role> <duration> [reason]` | `manage_roles`＋Bot の `manage_roles` | 期限付きで付与（期間例: `30m` `2h` `3d` `1d12h`） |
+| `/role temp remove <member> <role>` | `manage_roles`＋Bot の `manage_roles` | 今すぐ取り消して剥離 |
+| `/role temp list [member]` | `manage_roles` | 有効な期限付きロールの一覧（期限が近い順） |
+
 ## cogs/rolepanel/ — ロールパネル
 
-- **機能概要**: セレクトメニューからロールを付け外しできるパネルを投稿・管理する。単一選択（`single`）では別のロールを選ぶと切り替わり、複数選択（`multi`）では複数持てる。パネルにはギルド内で一意な専用ID（Embed 左下の `パネルID: 3`）が付き、`add` / `remove` / `edit` / `delete` / `repost` はこの番号で操作する。
+- **機能概要**: セレクトメニュー（`select`）またはロールごとのボタン（`button`・20 個まで）でロールを付け外しできるパネルを投稿・管理する。単一選択（`single`）では別のロールを選ぶと切り替わり、複数選択（`multi`）では複数持てる。操作方式は `create` の `style`・`edit` のメニュー・Web から切り替えられる。パネルにはギルド内で一意な専用ID（Embed 左下の `パネルID: 3`）が付き、`add` / `remove` / `edit` / `delete` / `repost` はこの番号で操作する。
 - **ロード方法**: 常時ロード。拡張名は従来どおり `cogs.rolepanel`（パッケージの `cogs/rolepanel/__init__.py` が `setup(bot)` を提供し、`cog.py` の `RolePanel` Cog を登録する）。`cog_load()` でパネル View を `bot.add_view()` に登録する。
 - **依存**: `services/rolepanel`・`services/guild_settings`（管理者/除外/隔離ロールの判定）。
 
@@ -815,7 +835,8 @@
 | `cogs/rolepanel/permissions.py` | 操作者の権限・チャンネル閲覧範囲の再検証（`resolve_actor` / `can_manage_roles` / `panel_access_problem` / `ensure_panel_manager`） |
 | `cogs/rolepanel/validation.py` | 対象ロールの検証（`can_assign` / `role_setup_problems` / `role_picker_problems`） |
 | `cogs/rolepanel/embeds.py` | パネル本体と編集メニューの Embed（`panel_embed` / `edit_embed`） |
-| `cogs/rolepanel/views.py` | 永続 View（`RolePanelView`）と、タイトル・説明文の編集 Modal（`PanelTextModal`） |
+| `cogs/rolepanel/views.py` | 永続 View（セレクト式 `RolePanelView`）、パネル操作の共通処理（`toggle_selection` / `show_owned_roles` / `refresh_panel_message`）と、タイトル・説明文の編集 Modal（`PanelTextModal`） |
+| `cogs/rolepanel/views_buttons.py` | ボタン式の永続 View（`RolePanelButtonView`、固定スロット `custom_id` 20 個＋表示更新・所持ロール確認） |
 | `cogs/rolepanel/autocomplete.py` | `panel_id` のオートコンプリート（`panel_autocomplete`） |
 | `cogs/rolepanel/locks.py` | パネル単位の更新ロックと、最新の行を読み直して描画する処理（`panel_view` / `_panel_lock` / `_refresh_locked` / `_refresh_message`） |
 | `cogs/rolepanel/commands_group.py` | `/rolepanel` グループのルート（使い方の案内） |
@@ -824,7 +845,7 @@
 | `cogs/rolepanel/commands_lifecycle.py` | `/rolepanel repost` / `delete` / `edit` |
 | `cogs/rolepanel/views_create.py` | `create` のロール選択メニュー（実行者だけ・永続化しない） |
 | `cogs/rolepanel/views_delete.py` | `delete` の確認メニュー（実行者だけ・永続化しない） |
-| `cogs/rolepanel/views_edit.py` | `edit` の操作メニュー（実行者だけ・永続化しない） |
+| `cogs/rolepanel/views_edit.py` | `edit` の操作メニュー（実行者だけ・永続化しない。`single`/`multi` と操作方式 `セレクト式`/`ボタン式` の切り替え） |
 
 - 依存は上から下へ一方向（`constants` → `helpers` / `permissions` / `validation` → `embeds` → `views` → `locks` / `autocomplete` → `commands_*` / `views_*` → `cog.py` → `__init__.py`）。各 mixin は `base.py` の `RolePanelBase`（型チェック用の宣言）を継承し、Cog 本体 `RolePanel` がそれらを組み合わせる。`base.py` の宣言は `if TYPE_CHECKING:` の中だけにあり、実行時には定義されない。
 - `custom_id`・公開シンボル・コマンド名・引数・権限チェックは分割前と変えていない。既存の `from cogs.rolepanel import ...` は `cogs/rolepanel/__init__.py` の再輸出でそのまま動く。
@@ -834,7 +855,7 @@
 | コマンド | 種別 | 権限 | 説明 | 主な引数 |
 | --- | --- | --- | --- | --- |
 | `/rolepanel` | ハイブリッド | 全員 | 使い方の案内 | なし |
-| `/rolepanel create` | ハイブリッド | `manage_roles`＋Bot 権限 | パネルを投稿（`roles` 省略時は実行者限定の選択メニュー） | `title` `roles`（任意） `description` `mode` `channel` |
+| `/rolepanel create` | ハイブリッド | `manage_roles`＋Bot 権限 | パネルを投稿（`roles` 省略時は実行者限定の選択メニュー） | `title` `roles`（任意） `description` `mode` `style`（`select`/`button`） `channel` |
 | `/rolepanel add` | ハイブリッド | `manage_roles`＋Bot 権限 | 対象ロールを追加 | `panel_id`（専用ID・オートコンプリート） `roles`（メンション・ID・名前をカンマ区切り） `role`（スラッシュのロール選択・任意） |
 | `/rolepanel remove` | ハイブリッド | `manage_roles`＋Bot 権限 | 対象ロールを外す | `panel_id`（専用ID・オートコンプリート） `roles` `role`（同上） |
 | `/rolepanel edit` | ハイブリッド | `manage_roles`＋Bot 権限 | タイトル・説明文・モード・対象ロールを編集（メニューはスラッシュ実行のみ） | `panel_id`（専用ID・オートコンプリート） |
@@ -849,6 +870,28 @@
 | `rolepanel:select` | Select | `message.id` → `rolepanel_panels` | ロールを付け外し（押した本人のロールのみ変更） |
 | `rolepanel:refresh` | Button | `message.id` → `rolepanel_panels` | パネルの表示を最新設定で更新 |
 | `rolepanel:check` | Button | `message.id` → `rolepanel_panels` | 押した人がこのパネルで今持っているロールをエフェメラル表示 |
+| `rolepanel:button:a` | Button | `message.id` → `rolepanel_panels`（`role_ids` の 0 番目） | ボタン式: スロットのロールを付け外し（押した本人のロールのみ変更）。ボタンの表示ラベルが今のロール名と一致しないときは拒否して更新を促す |
+| `rolepanel:button:b` | Button | 同上（1 番目） | ボタン式: スロットのロールを付け外し |
+| `rolepanel:button:c` | Button | 同上（2 番目） | ボタン式: スロットのロールを付け外し |
+| `rolepanel:button:d` | Button | 同上（3 番目） | ボタン式: スロットのロールを付け外し |
+| `rolepanel:button:e` | Button | 同上（4 番目） | ボタン式: スロットのロールを付け外し |
+| `rolepanel:button:f` | Button | 同上（5 番目） | ボタン式: スロットのロールを付け外し |
+| `rolepanel:button:g` | Button | 同上（6 番目） | ボタン式: スロットのロールを付け外し |
+| `rolepanel:button:h` | Button | 同上（7 番目） | ボタン式: スロットのロールを付け外し |
+| `rolepanel:button:i` | Button | 同上（8 番目） | ボタン式: スロットのロールを付け外し |
+| `rolepanel:button:j` | Button | 同上（9 番目） | ボタン式: スロットのロールを付け外し |
+| `rolepanel:button:k` | Button | 同上（10 番目） | ボタン式: スロットのロールを付け外し |
+| `rolepanel:button:l` | Button | 同上（11 番目） | ボタン式: スロットのロールを付け外し |
+| `rolepanel:button:m` | Button | 同上（12 番目） | ボタン式: スロットのロールを付け外し |
+| `rolepanel:button:n` | Button | 同上（13 番目） | ボタン式: スロットのロールを付け外し |
+| `rolepanel:button:o` | Button | 同上（14 番目） | ボタン式: スロットのロールを付け外し |
+| `rolepanel:button:p` | Button | 同上（15 番目） | ボタン式: スロットのロールを付け外し |
+| `rolepanel:button:q` | Button | 同上（16 番目） | ボタン式: スロットのロールを付け外し |
+| `rolepanel:button:r` | Button | 同上（17 番目） | ボタン式: スロットのロールを付け外し |
+| `rolepanel:button:s` | Button | 同上（18 番目） | ボタン式: スロットのロールを付け外し |
+| `rolepanel:button:t` | Button | 同上（19 番目） | ボタン式: スロットのロールを付け外し |
+| `rolepanel:button:refresh` | Button | `message.id` → `rolepanel_panels` | ボタン式: パネルの表示を最新設定で更新 |
+| `rolepanel:button:check` | Button | `message.id` → `rolepanel_panels` | ボタン式: 押した人が今持っているロールをエフェメラル表示 |
 
 ### 一時UI（永続化しない）
 
