@@ -234,6 +234,7 @@ def test_feature_pages_are_linked_and_render(seeded, snapshot):  # noqa: F811
             ("warn", "警告ルール"),
             ("radar", "サーバー防衛レーダー"),
             ("counters", "統計カウンター"),
+            ("invites", "招待トラッカー"),
         ):
             response = client.get(f"/guilds/{GUILD}/{page}")
             assert response.status_code == 200, (page, response.text)
@@ -262,6 +263,7 @@ def test_feature_index_groups_all_screens(seeded, snapshot):  # noqa: F811
             "警告ルール",
             "防衛レーダー",
             "統計カウンター",
+            "招待トラッカー",
         ):
             assert label in page.text, label
             assert f'href="/guilds/{GUILD}/' in page.text
@@ -284,7 +286,17 @@ def test_antiraid_status_page_shows_lockdown_and_allowlists(seeded, snapshot):  
 def test_feature_pages_reject_a_guild_without_permission(seeded, snapshot):  # noqa: F811
     with TestClient(_app(seeded)) as client:
         login(client)
-        for page in ("features", "antiraid", "logging", "levels", "starboard", "sticky", "backup", "counters"):
+        for page in (
+            "features",
+            "antiraid",
+            "logging",
+            "levels",
+            "starboard",
+            "sticky",
+            "backup",
+            "counters",
+            "invites",
+        ):
             assert client.get(f"/guilds/{NO_PERMISSION_GUILD}/{page}").status_code == 403
 
 

@@ -1,0 +1,164 @@
+{% extends "base.html" %}
+{% block title %}招待トラッカー{% endblock %}
+{% block content %}
+{% include "_feature_tabs.html" %}
+<section class="hero">
+  <div>
+    <h1><span aria-hidden="true">📨</span> 招待トラッカー</h1>
+    <p class="lead">
+      誰の招待コードで誰が参加したかを記録し、招待者ランキングと Fake・退出を集計します。
+      ギルド単位の <b>opt-in（既定 OFF）</b>で、OFF の間は招待一覧の取得も参加履歴の保存もしません。
+      招待の帰属は<b>推測しません</b>（権限不足・レート制限・キャッシュ欠落・複数候補などは unknown として記録します）。
+    </p>
+  </div>
+  <div class="status-strip">
+    <span class="dot {{ 'dot-on' if settings.enabled else 'dot-off' }}"></span>
+    {{ 'ON' if settings.enabled else 'OFF' }} ・ 記録 {{ summary.tracked }} 件 ・ Fake 判定 {{ settings.fake_days }} 日
+  </div>
+</section>
+
+{% if saved == '1' %}<p class="alert alert-ok" role="status">招待トラッカーの設定を保存しました（再読み込みは不要です）。</p>{% endif %}
+{% if reset %}<p class="alert alert-ok" role="status">招待履歴をリセットしました（参加記録を {{ reset }} 件削除・招待キャッシュと設定は残しています）。</p>{% endif %}
+{% if error %}<p class="alert alert-error" role="alert">保存できませんでした: {{ error }}</p>{% endif %}
+{% if not can_manage %}<p class="alert alert-warn" role="status">招待トラッカーの設定変更・履歴のリセットは「サーバー管理」権限（または管理者）だけが行えます（Discord のコマンドと同じ権限です）。</p>{% endif %}
+{% if not bot_running %}<p class="alert alert-warn" role="status">Bot が起動していないため、有効化しても招待キャッシュは Bot の起動後に作られます。それまでの参加は unknown として記録されます（Bot が起動していないときのログチャンネルの確認はスナップショットで代用しています）。</p>{% endif %}
+
+<section class="card">
+  <div class="card-head"><h2>設定（既定 OFF）</h2></div>
+  <form method="post" action="/guilds/{{ guild.id }}/invites" class="stack" data-confirm="この内容で招待トラッカーの設定を保存しますか？" data-dirty-form>
+    <input type="hidden" name="csrf" value="{{ csrf }}" />
+    <input type="hidden" name="revision" value="{{ settings.revision }}" />
+    <label class="check">
+      <input type="checkbox" name="enabled" value="1" {{ 'checked' if settings.enabled }} />
+      <span>📨 招待トラッカーを有効にする（ギルド全体の ON/OFF）</span>
+    </label>
+    <div class="form-grid">
+      <label class="field">
+        <span>ログ通知チャンネル（参加・退出を通知・非公開のみ・任意）</span>
+        {% if private_channels %}
+        <select name="log_channel_id">
+          <option value="">通知しない（未設定）</option>
+          {% for channel in private_channels %}
+          <option value="{{ channel.id }}" {{ 'selected' if settings.log_channel_id and settings.log_channel_id|string == channel.id|string }}>#{{ channel.name }}</option>
+          {% endfor %}
+          {% if settings.log_channel_id and settings.log_channel_id|string not in private_channels|map(attribute='id')|map('string')|list %}
+          <option value="{{ settings.log_channel_id }}" selected>ID {{ settings.log_channel_id }}（いまは非公開と確認できません）</option>
+          {% endif %}
+        </select>
+        <span class="hint">導入すると参加・退出のたびに Embed を送ります（メンションは無効）。<code>@everyone</code> が閲覧できない非公開チャンネルだけを選べます。</span>
+        {% else %}
+        <input type="text" inputmode="numeric" pattern="[0-9]*" name="log_channel_id" value="{{ settings.log_channel_id or '' }}" placeholder="未設定なら空欄（例: 123456789012345678）" />
+        <span class="hint">非公開のテキストチャンネルの ID を入力します。一覧は Bot の起動中に表示されます。</span>
+        {% endif %}
+      </label>
+      <label class="field">
+        <span>Fake 判定日数（{{ fake_days_min }}〜{{ fake_days_max }} 日）</span>
+        <input type="number" min="{{ fake_days_min }}" max="{{ fake_days_max }}" step="1" name="fake_days" value="{{ settings.fake_days }}" required />
+        <span class="hint">参加からこの日数以内に退出したメンバーを「Fake（短期離脱）」として数えます（例: 1 日 = 24 時間未満）。</span>
+      </label>
+      <label class="field">
+        <span>新規アカウントの参考日数（{{ new_account_days_min }}〜{{ new_account_days_max }} 日・0 で無効）</span>
+        <input type="number" min="{{ new_account_days_min }}" max="{{ new_account_days_max }}" step="1" name="new_account_days" value="{{ settings.new_account_days }}" required />
+        <span class="hint">アカウント作成からこの日数未満の参加を「新規アカウント（参考指標）」として別に数えます。ランキングの合否には使いません。</span>
+      </label>
+    </div>
+    <div class="sticky-actions">
+      <button class="button button-primary" type="submit" {{ 'disabled' if not can_manage }}>この内容で保存する</button>
+      <span class="dirty-indicator" data-dirty-indicator hidden>● 未保存の変更があります</span>
+    </div>
+  </form>
+</section>
+
+<section class="card">
+  <div class="card-head"><h2>集計</h2></div>
+  <div class="table-wrap">
+    <table class="table">
+      <thead><tr><th>記録した参加</th><th>招待コードを特定</th><th>バニティ URL</th><th>特定できない</th><th>在籍</th><th>退出</th><th>Fake</th><th>新規アカウント（参考）</th></tr></thead>
+      <tbody>
+        <tr>
+          <td data-label="記録した参加">{{ summary.tracked }}</td>
+          <td data-label="招待コードを特定">{{ summary.attributed }}</td>
+          <td data-label="バニティ URL">{{ summary.vanity }}</td>
+          <td data-label="特定できない">{{ summary.unknown }}</td>
+          <td data-label="在籍">{{ summary.regular }}</td>
+          <td data-label="退出">{{ summary.left }}</td>
+          <td data-label="Fake">{{ summary.fake }}</td>
+          <td data-label="新規アカウント（参考）">{{ summary.new_accounts }}</td>
+        </tr>
+      </tbody>
+    </table>
+  </div>
+  <p class="muted small">招待の帰属は推測しません。Bot の権限不足・レート制限・キャッシュ欠落・複数候補・一時招待の消失などは「特定できない（unknown）」として記録します。</p>
+</section>
+
+<section class="card">
+  <div class="card-head"><h2>招待者ランキング（上位 {{ leaderboard|length }} 人 / 招待者 {{ inviter_total }} 人）</h2></div>
+  {% if leaderboard %}
+  <div class="table-wrap">
+    <table class="table">
+      <thead><tr><th>順位</th><th>招待者</th><th>在籍（有効）</th><th>合計</th><th>退出</th><th>Fake</th><th>新規アカウント（参考）</th></tr></thead>
+      <tbody>
+        {% for row in leaderboard %}
+        <tr>
+          <td data-label="順位">{{ row.rank }}</td>
+          <td data-label="招待者">{{ row.inviter_name }}{% if row.inviter_id %}（ID {{ row.inviter_id }}）{% endif %}</td>
+          <td data-label="在籍（有効）">{{ row.regular }}</td>
+          <td data-label="合計">{{ row.total }}</td>
+          <td data-label="退出">{{ row.left }}</td>
+          <td data-label="Fake">{{ row.fake }}</td>
+          <td data-label="新規アカウント（参考）">{{ row.new_accounts }}</td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  <p class="muted small">在籍（有効）が多い順・次に合計が多い順で並べています（招待コードを特定できた参加だけが対象）。</p>
+  {% else %}
+  <p class="muted small">まだ招待コードを特定できた参加者がいません。有効化した時点の招待一覧をキャッシュしてから、次の参加を差分で特定します。</p>
+  {% endif %}
+</section>
+
+<section class="card">
+  <div class="card-head"><h2>最近の参加記録（新しい順・最大 {{ recent|length }} 件）</h2></div>
+  {% if recent %}
+  <div class="table-wrap">
+    <table class="table">
+      <thead><tr><th>参加者</th><th>参加日時</th><th>招待の判定</th><th>招待コード</th><th>招待者</th><th>状態</th><th>参考</th></tr></thead>
+      <tbody>
+        {% for item in recent %}
+        <tr>
+          <td data-label="参加者">{{ item.user_name }}（ID {{ item.user_id }}）</td>
+          <td data-label="参加日時" class="nowrap">{{ format_dt(item.joined_at) }}</td>
+          <td data-label="招待の判定">
+            {{ item.resolution_label }}
+            {% if item.detail_label %}<span class="muted small">（{{ item.detail_label }}）</span>{% endif %}
+          </td>
+          <td data-label="招待コード">{% if item.invite_code %}<code>{{ item.invite_code }}</code>{% else %}—{% endif %}</td>
+          <td data-label="招待者">{% if item.inviter_id %}{{ item.inviter_name or '名前不明' }}（ID {{ item.inviter_id }}）{% else %}—{% endif %}</td>
+          <td data-label="状態">
+            {% if item.state == 'fake' %}<span class="badge badge-warn">Fake（短期離脱）</span>
+            {% elif item.state == 'left' %}<span class="badge badge-muted">退出</span>
+            {% else %}<span class="badge badge-ok">在籍</span>{% endif %}
+            {% if item.left_at %}<br /><span class="muted small">{{ format_dt(item.left_at) }}</span>{% endif %}
+          </td>
+          <td data-label="参考">{% if item.new_account %}<span class="badge badge-warn">新規アカウント</span>{% else %}—{% endif %}</td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% else %}
+  <p class="muted small">まだ参加記録はありません。招待トラッカーを ON にすると、次の参加から記録します。</p>
+  {% endif %}
+</section>
+
+<section class="card">
+  <div class="card-head"><h2>招待履歴のリセット</h2></div>
+  <p class="muted small">このサーバーの参加記録（招待履歴とランキング）をすべて削除します。<b>元に戻せません。</b>招待キャッシュと設定（ログ通知チャンネル・Fake 判定日数など）は残します。</p>
+  <form method="post" action="/guilds/{{ guild.id }}/invites/reset" class="inline-form" data-confirm="このサーバーの招待履歴（参加記録とランキング）をすべて削除します。元に戻せません。よろしいですか？">
+    <input type="hidden" name="csrf" value="{{ csrf }}" />
+    <input type="hidden" name="revision" value="{{ settings.revision }}" />
+    <button class="button button-danger button-small" type="submit" {{ 'disabled' if not can_manage }}>招待履歴をリセットする</button>
+  </form>
+</section>
+{% endblock %}

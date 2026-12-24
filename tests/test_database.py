@@ -80,6 +80,9 @@ EXPECTED_TABLES = {
     "stat_counters",
     "ngword_settings",
     "ngword_entries",
+    "invite_tracker_settings",
+    "invite_cache",
+    "invite_uses",
 }
 
 
@@ -97,8 +100,8 @@ async def test_foreign_keys(db):
 
 def test_schema_version_and_table_count_are_pinned():
     # ドキュメント（README / services/README / SPEC）と同時に更新する。
-    assert SCHEMA_VERSION == 38
-    assert len(EXPECTED_TABLES) == 73
+    assert SCHEMA_VERSION == 39
+    assert len(EXPECTED_TABLES) == 76
 
 
 async def test_schema_version(db):
@@ -151,6 +154,56 @@ async def test_antinuke_extra_trigger_columns_exist(db):
     settings_columns = {row["name"] for row in await cursor.fetchall()}
     await cursor.close()
     assert {"antinuke_extra_detection_enabled", "antinuke_extra_punish_enabled"} <= settings_columns
+
+
+async def test_invite_tracker_schema_exists(db):
+    cursor = await db.conn.execute("PRAGMA table_info(invite_tracker_settings)")
+    settings_columns = {row["name"] for row in await cursor.fetchall()}
+    cursor = await db.conn.execute("PRAGMA table_info(invite_cache)")
+    cache_columns = {row["name"] for row in await cursor.fetchall()}
+    cursor = await db.conn.execute("PRAGMA table_info(invite_uses)")
+    uses_columns = {row["name"] for row in await cursor.fetchall()}
+    await cursor.close()
+    assert {
+        "guild_id",
+        "enabled",
+        "log_channel_id",
+        "fake_days",
+        "new_account_days",
+        "revision",
+        "updated_at",
+        "updated_by",
+    } <= settings_columns
+    assert {
+        "guild_id",
+        "code",
+        "inviter_id",
+        "inviter_name",
+        "uses",
+        "max_uses",
+        "max_age",
+        "temporary",
+        "channel_id",
+        "created_at",
+        "updated_at",
+    } <= cache_columns
+    assert {
+        "id",
+        "guild_id",
+        "user_id",
+        "user_name",
+        "account_created_at",
+        "invite_code",
+        "inviter_id",
+        "inviter_name",
+        "resolution",
+        "resolution_detail",
+        "new_account",
+        "state",
+        "joined_at",
+        "left_at",
+        "created_at",
+    } <= uses_columns
 
 
 async def test_expected_tables_created(db):

@@ -36,6 +36,7 @@ if TYPE_CHECKING:
     from cogs.announce import Announce
     from cogs.counters import Counters
     from cogs.giveaway import Giveaway
+    from cogs.invites import Invites
     from cogs.levels import Levels
     from cogs.starboard import Starboard
     from cogs.sticky import Sticky
@@ -60,6 +61,7 @@ INITIAL_COGS: tuple[str, ...] = (
     "cogs.welcome",
     "cogs.sticky_roles",
     "cogs.counters",
+    "cogs.invites",
     "cogs.tickets",
     "cogs.polls",
     "cogs.reminders",
@@ -250,6 +252,16 @@ async def web_action(bot: DiscordBot, name: str, payload: dict[str, Any]) -> dic
     失敗は呼び出し側（Web）へ例外で返し、画面に理由を出す。
     """
     guild_id = int(payload.get("guild_id") or 0)
+    if name == "invites.refresh_cache":
+        guild = bot.get_guild(guild_id)
+        if guild is None:
+            return {"ok": False, "reason": "Bot がこのサーバーに参加していません。"}
+        invites = cast("Invites", bot.get_cog("Invites"))
+        if invites is None:
+            return {"ok": False, "reason": "招待トラッカーの Cog が読み込まれていません。"}
+        ok, problem = await invites.refresh_cache(guild)
+        return {"ok": ok, "reason": problem}
+
     if name == "levels.set_enabled":
         loaded = bot.get_cog("Levels")
         if loaded is None:

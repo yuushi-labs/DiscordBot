@@ -44,6 +44,8 @@ ACTION_LABELS: dict[str, str] = {
     "counters.edit": "統計カウンターの変更",
     "counters.toggle": "統計カウンターの ON/OFF",
     "counters.remove": "統計カウンターの削除",
+    "invites.update": "招待トラッカーの設定",
+    "invites.reset": "招待履歴のリセット",
     "filter.update": "NGワードフィルタの設定",
     "filter.words_add": "NGワードの追加",
     "filter.regex_add": "NGワード正規表現の追加",

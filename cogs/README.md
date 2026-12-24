@@ -36,6 +36,7 @@
 | `cogs/sticky_roles.py` | スティッキーロール: 退出→再参加したメンバーに、許可されたロールを自動で復元する（既定 OFF） | `/stickyroles`（パネル）`/stickyroles status` `toggle` `mode` `allow` `exclude` `retention` `restore`（すべて `manage_guild`。対象ロールの設定・有効化・手動復元は `manage_roles` と Bot の `manage_roles` も確認） | あり（ON/OFF Button `stickyroles:toggle`） | 依存: `services/sticky_roles`・`services/guild_settings`・`services/logging`（`sticky_role_admin_action` / `sticky_role_restore`）。ギルドごとの opt-in（既定 OFF）。`selected`（対象ロールだけ）/`all_safe`（除外ロールを除く安全なロールすべて）の 2 モードと保持日数（1〜90 日）。`@everyone`・`managed`・Bot の最上位ロール以上・危険な権限・危険なチャンネル上書き・予約ロール（管理者/Mod・除外・隔離）は設定・保存・復元のすべてで再検証して復元しない。隔離中・タイムアウト中のメンバーは退出時に保存しない（処置逃れの防止）。`Forbidden`・HTTP エラー・削除済みロールでも再参加処理を落とさず警告ログと監査ログに残す（一時的な失敗・隔離による中断分は再試行用に保存し直し、`/stickyroles restore` でやり直せる）。`all_safe` の有効化・有効中の切替・手動復元は管理者または Bot 以上の階層の実行者に限る。1 時間ごとに期限切れの保存を掃除する |
 | `cogs/starboard.py` | スターボード: リアクション（既定 ⭐）を集めたメッセージを、指定した転載先チャンネルへ Embed で紹介する | `.!starboard`（引数なし）`/starboard status` `toggle` `channel` `threshold` `emoji` `allow` `disallow` `list`（すべて `administrator`） | なし（確認ボタンを使わない） | 依存: `services/starboard`・`services/logging`（設定・管理操作の監査記録）。ギルドごとの opt-in（既定 OFF）。転載対象は明示許可制で、許可の設定時・リアクション受信時・転載の実行直前に公開（`@everyone` が閲覧可能）かつ非 NSFW かを検証。自己スターと Bot は数えず、転載は 1 メッセージ 1 件（メッセージ単位ロック＋DB の確保 → 記録）。送信はすべて `AllowedMentions.none()` |
 | `cogs/counters.py` | サーバー統計カウンター: チャンネル名にメンバー数・オンライン数・Bot 数などを自動表示する（既定 OFF・1 ギルド最大 5 個・最短 10 分間隔） | `.!counter`（引数なし）`/counter list` `add` `remove` `toggle` `update`（すべて `manage_guild`） | なし（確認ボタンを使わない） | 依存: `services/counters`・`services/logging`（管理操作・自動停止の監査記録）。ギルドごとの明示 opt-in（既定 OFF）。値が変わったときだけ `channel.edit` を呼び、同じチャンネルへの編集は前回から 10 分経つまで見送る（レート制限厳守）。429/HTTP エラー・`Forbidden` は記録して次回に回し、連続 3 回失敗したら自動停止する。`web/routes/counters.py`（`/guilds/{id}/counters`）と同じ設定を共有 |
+| `cogs/invites.py` | 招待トラッカー: 誰の招待コードで誰が参加したかを記録し、招待者ランキング・Fake/退出を集計する（既定 OFF） | `.!invites`（引数なし）`/invites status` `toggle` `settings` `who` `leaderboard` `reset`（`status` / `toggle` / `settings` / `reset` は `manage_guild`、`who` / `leaderboard` は全員） | あり（リセットの確認 Button `invites:reset:confirm` / `invites:reset:cancel`） | 依存: `services/invites`・`services/view_state`・`services/logging`（`invite_admin_action`）。ギルドごとの明示 opt-in（既定 OFF）。OFF の間は `guild.invites()` の取得も DB 保存もしない。起動時・サーバー参加時・招待作成/削除で招待コードと `uses` をキャッシュし、参加時は最新の招待一覧との `uses` 差分で帰属（推測しない: 権限不足・レート制限・キャッシュ欠落・複数候補・一時招待の消失は unknown、バニティ URL は vanity）。退出時は `fake_days` 以内なら Fake。ログ通知は設定した非公開テキストチャンネルだけ（`AllowedMentions.none()`）。`web/routes/invites.py`（`/guilds/{id}/invites`）と同じ設定を共有 |
 | `cogs/antiraid/` | 荒らし対策: Heat 式アンチスパム（ソルト対策・分散スパム）・NGワードフィルタ（日本語の崩し書き正規化つき。既定 OFF）・JoinGate・`/panic`（Discord 純正 Incident Actions の招待一時停止・DM 制限に対応）・Anti-Nuke（追加トリガー: Webhook 作成・削除 / Prune / 危険なロール権限の付与 / 招待削除 / サーバー設定変更。既定は検知＋通知のみ）・不正な Bot 追加/外部 Bot・Webhook 監視 | `/panic on` `/panic off` `/panic incident` `/antiraid status` `/antinuke` `/antibot` `/filter status` `/filter toggle` `/filter action` `/filter add` `/filter remove` `/filter list` `/filter test` `/filter exclude` | あり（検知ログの誤検知解除 Button・緊急ロックダウン確認/解除パネル） | 依存: `services/heat`・`antispam`・`ngword`・`raid`・`antinuke`・`bot_guard`・`detections`・`lockdown`・`slowmode`・`view_state`・`punishment_notice`。処罰時は対象へ理由付き DM。隔離ロールの付与直前にも危険権限・チャンネル上書き・Bot 階層を再検証し、不適合ならタイムアウトで代用。不正な Bot 追加は監査ログの対象 ID 一致（今回の参加時刻以降）で実行者を特定し、オーナー・管理者（`administrator` / `manage_guild`）・管理者/Mod ロール・除外ロールだけを正規として通す。許可外の Bot 本体は実行者を特定できなくても停止し、実行者へのタイムアウト・ロール剥離は特定できたときだけ行う。NGワードフィルタはギルド単位の opt-in（既定 OFF）で、単語・フレーズ（200 語まで）と正規表現（20 本まで）を日本語の崩し書き正規化つきで照合し、削除のみ／削除＋Heat加算（段階的処置）／削除＋警告を選べる（全体ドライラン中は記録のみ）。構成: `cogs/antiraid/` パッケージ（`__init__.py`＝エントリポイント兼再輸出・`cog.py`・`base.py`・`constants.py`・`helpers.py`・`embeds.py`・`views_release.py`・`panic.py`・`slowmode_restore.py`・`notifications.py`・`bot_add_guard.py`・`webhook_guard.py`・`actions.py`・`ai_review.py`・`spam.py`・`filter.py`・`join_guard.py`・`anti_nuke.py`・`commands.py`）。
 | `cogs/radar.py` | サーバー防衛レーダー（第 1 弾）: 新規参加者のシグナルを根拠付きで集約・スコア化し、確信度バンド（低 / 中 / 高）ごとの動作（記録のみ / 要確認キュー / 追加の認証 / 隔離 / タイムアウト）を設定する | `/radar`（パネル）`/radar panel` `/radar status` `/radar queue` `/radar preset` `/radar shadow` `/radar band`（すべて `manage_guild`） | あり（設定パネル・プリセット Select・要確認キューの承認 / 問題なし / 詳細根拠 Button・バンド編集 Modal） | 依存: `services/defense_radar`・`services/guild_settings`・`services/lockdown`（優先順位）・`services/verify`（優先順位）・`services/logging` は使わず `radar_audit_logs`。**既定は無効（明示 opt-in）＋シャドウ運用**で、シャドウ中は記録・キュー・フィードバックのみ（自動処置なし）。**自動キック / 自動 BAN は無い**。優先順位は `antiraid` ロックダウン ＞ `verify` ＞ 防衛レーダー ＞ 警告エスカレーションで、上の機能が動いている間は証拠の追記だけ。同じユーザー・同じ時間窓は 1 件のインシデントに集約し（一意索引）、隔離 / タイムアウト中は時間を積み増さない。パネル・キューのボタンは `message_id` からインシデントを引く（`custom_id` に動的な値を埋めない）。設定は Web の `/guilds/{id}/radar` と同じ |
 | `cogs/rolepanel/` | ロールパネル: セレクトでロールを付け外しするパネルと設定管理 | `/rolepanel` `/rolepanel create` `/rolepanel add` `/rolepanel remove` `/rolepanel edit` `/rolepanel delete` `/rolepanel repost` `/rolepanel list` | あり（ロール選択セレクト・表示更新 Button・所持ロール確認 Button） | 依存: `services/rolepanel`。パネルごとの専用ID（Embed 左下）で操作し、`panel_id` はオートコンプリート対応。複数選択は選んだ全ロールを一括処理。階層不足は「Bot のロールを上へ」と具体的に案内。付与の直前に管理者/除外/隔離ロール・危険権限・チャンネル権限の上書き（非公開チャンネル閲覧など）を再検証して配らない。`create` のロール省略時は実行者限定の `RoleSelect`、確定時に全ロールを再検証。構成: `cogs/rolepanel/` パッケージ（`__init__.py`＝エントリポイント兼再輸出・`cog.py`・`base.py`・`constants.py`・`helpers.py`・`permissions.py`・`validation.py`・`embeds.py`・`views.py`・`autocomplete.py`・`locks.py`・`commands_group.py`・`commands_create.py`・`commands_roles.py`・`commands_lifecycle.py`・`views_create.py`・`views_delete.py`・`views_edit.py`） |
@@ -616,6 +617,40 @@
 - **送信・返信**: すべて `allowed_mentions=discord.AllowedMentions.none()`。利用者由来の文字列（エラー・テンプレート）は `_safe_text`（エスケープ）と長さ制限を通す。
 - **管理操作の記録**: 追加・削除・ON/OFF・変更は、詳細監査ログが ON のギルドで `counter_admin_action` に記録する（Web は `dashboard_audit_logs` にも残す）。
 - **Web との関係**: `web/routes/counters.py`（`/guilds/{id}/counters`）が同じ `services/counters` を使う。Bot 起動中のチャンネル確認は `main.web_action` の `counters.check_channel` がこの Cog の `web_channel_problem()` を呼ぶ。現在値プレビューは `bridge_snapshot` の `counter_stats`（`cogs/ui.counter_stats_snapshot()`）を使う。
+
+## cogs/invites.py — 招待トラッカー
+
+- **機能概要**: 誰の招待コードで誰が参加したかを記録し、招待者ランキング・Fake・退出を集計する。ギルドごとの明示 opt-in（**既定 OFF**）で、OFF のギルドでは `guild.invites()` を呼ばず DB にも保存しない。
+- **ロード方法**: 常時ロード。永続 View（`InvitesResetView`・`invites:reset:confirm` / `invites:reset:cancel`）を `cog_load()` で `bot.add_view()` に登録する。`on_ready` で ON のギルドだけ招待キャッシュを用意する（OFF のギルドは触らない）。
+- **依存**: `services/invites`・`services/view_state`（リセットの確認）・`services/logging`（管理操作の監査記録）。
+
+### コマンド
+
+| コマンド | 種別 | 権限 | 説明 | 主な引数 |
+| --- | --- | --- | --- | --- |
+| `.!invites`（引数なし） | ハイブリッド（引数なしは `.!` のみ。スラッシュは `status` を使う） | `manage_guild` | 設定と集計（記録件数・帰属の内訳・在籍/退出/Fake・新規アカウントの参考）を表示 | なし |
+| `/invites status` | ハイブリッド | `manage_guild` | 設定と集計を表示 | なし |
+| `/invites toggle` | ハイブリッド | `manage_guild` | ON/OFF を切替（`state` 省略で反転）。ON にすると現在の招待一覧でキャッシュを用意する（用意できなければ警告し、次の参加は unknown） | `state`（任意・on/off） |
+| `/invites settings` | ハイブリッド | `manage_guild` | 設定を表示・変更（ログ通知チャンネル・Fake 判定日数 1〜30 日・新規アカウント 0〜90 日。0 で無効） | `log_channel`（任意・非公開テキスト）`clear_log_channel`（任意・解除）`fake_days`（任意）`new_account_days`（任意） |
+| `/invites who` | ハイブリッド | 全員 | 指定したメンバーの最新の参加記録（招待コード・招待者・判定の理由・参加日時・状態）を表示 | `member`（必須） |
+| `/invites leaderboard` | ハイブリッド | 全員 | 招待者ランキング（在籍が多い順・上位 10 人。在籍・合計・退出・Fake・新規アカウント） | なし |
+| `/invites reset` | ハイブリッド | `manage_guild` | 招待履歴（参加記録）をリセットする確認を出す。確認 Button を押すまで削除しない（二重押し防止・`view_states` に pending を保存）。招待キャッシュと設定は残す | なし |
+
+### 永続 View
+
+| View | custom_id | 説明 |
+| --- | --- | --- |
+| `InvitesResetView` | `invites:reset:confirm` / `invites:reset:cancel` | 履歴リセットの確認。押下のたびに `manage_guild` を再検証し、`view_state.claim()` で 1 回だけ実行する。 |
+
+### 備考
+
+- **既定 OFF と軽量動作**: OFF のギルドでは `on_member_join` / `on_member_remove` / `on_invite_create` / `on_invite_delete` / `on_ready` のどれも招待一覧の取得・DB 保存をしない。`on_ready` は ON のギルドだけを対象にする。
+- **キャッシュの更新**: 有効化時（コマンドは `refresh_cache()`、Web は `main.web_action` の `invites.refresh_cache`）・`on_ready`・`on_guild_join`・`on_invite_create`・`on_invite_delete` でキャッシュする。参加時は最新の `guild.invites()` を取得して `uses` を比べ、キャッシュを最新の一覧で置き換える。
+- **帰属は推測しない（フェイルセーフ）**: `manage_guild` 権限不足（`no_manage_guild`）・HTTP 429（`rate_limited`）・その他の取得失敗（`fetch_failed`）は招待一覧を取得せず `unknown` として記録し、キャッシュも消さない。キャッシュが空（`cache_miss`）・複数の招待で使用数が増えた（`ambiguous`）・どれも増えていない（`no_delta`）・一時招待などが消えた（`invite_gone`）・招待者不明（`inviter_unknown`）も `unknown`。バニティ URL の使用数が増えたときだけ招待者なしの `vanity` として記録する。キャッシュに無い新しい招待は候補にしない。
+- **退出と Fake**: `on_member_remove` で直近の在籍記録（`state='regular'`）を 1 件だけ更新する。参加から `fake_days` 日未満なら `fake`、それ以外は `left`。壊れた参加時刻は `left` として扱う（勝手に Fake と決めつけない）。Bot は記録しない。
+- **新規アカウントの参考指標**: アカウント作成から `new_account_days` 未満の参加を `new_account=1` として別に数える（0 で無効）。ランキングの合否には使わない。
+- **ログ通知**: `log_channel_id` が設定されているときだけ、参加・退出を Embed で送る。宛先はテキストチャンネルで、`private_log_channel_problem()`（`@everyone` が閲覧できない非公開チャンネル・Bot の送信/埋め込み権限）を送信の直前にも確認し、公開・権限不足・送信エラーはログに出さず記録を残す。送信はすべて `AllowedMentions.none()`、利用者由来の文字列は `_safe_text()`（エスケープ）を通す。
+- **Web との関係**: `web/routes/invites.py`（`/guilds/{id}/invites`）が同じ `services/invites` を使う。Bot 起動中のログ通知チャンネルの確認は `main.web_action` の `channel.check_private`、有効化時のキャッシュ準備は `invites.refresh_cache` を呼ぶ。Web からの履歴リセットは `services/invites.reset_history()`。
 
 ## cogs/antiraid/ — 荒らし対策
 

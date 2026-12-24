@@ -23,6 +23,7 @@ COGS = (
     "cogs.welcome",
     "cogs.sticky_roles",
     "cogs.counters",
+    "cogs.invites",
     "cogs.tickets",
     "cogs.polls",
     "cogs.reminders",

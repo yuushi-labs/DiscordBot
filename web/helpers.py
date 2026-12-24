@@ -238,6 +238,12 @@ COUNTER_LABELS = {
     "kind": "種類",
     "template": "テンプレート",
 }
+INVITE_LABELS = {
+    "enabled": "招待トラッカー",
+    "log_channel_id": "ログ通知チャンネル",
+    "fake_days": "Fake 判定日数",
+    "new_account_days": "新規アカウント日数",
+}
 STICKY_LABELS = {
     "enabled": "固定メッセージ",
     "debounce_seconds": "再投稿までの待ち時間",
