@@ -23,6 +23,12 @@ FEATURE_GROUPS: tuple[tuple[str, tuple[dict[str, str], ...]], ...] = (
                 "desc": "削除・編集・参加・処罰を非公開チャンネルへ記録します。",
             },
             {
+                "key": "filter",
+                "icon": "🚫",
+                "label": "NGワード",
+                "desc": "単語・フレーズ・正規表現に一致する投稿を検知し、削除・Heat加算・警告を行います。",
+            },
+            {
                 "key": "warn",
                 "icon": "⚠️",
                 "label": "警告ルール",

@@ -1,5 +1,6 @@
 {% set feature_labels = {
   'logging': '🗂️ 詳細監査ログ',
+  'filter': '🚫 NGワード',
   'levels': '🏆 レベル',
   'starboard': '⭐ スターボード',
   'sticky': '📌 固定メッセージ',
@@ -24,6 +25,7 @@
     <div class="feature-group">
       <p class="feature-group-label">防衛・安全</p>
       <a class="{{ 'active' if active == 'logging' }}" href="/guilds/{{ guild.id }}/logging" aria-current="{{ 'page' if active == 'logging' else 'false' }}">🗂️ 詳細監査ログ</a>
+      <a class="{{ 'active' if active == 'filter' }}" href="/guilds/{{ guild.id }}/filter" aria-current="{{ 'page' if active == 'filter' else 'false' }}">🚫 NGワード</a>
       <a class="{{ 'active' if active == 'verify' }}" href="/guilds/{{ guild.id }}/verify" aria-current="{{ 'page' if active == 'verify' else 'false' }}">✅ 認証（Verify）</a>
       <a class="{{ 'active' if active == 'warn' }}" href="/guilds/{{ guild.id }}/warn" aria-current="{{ 'page' if active == 'warn' else 'false' }}">⚠️ 警告ルール</a>
       <a class="{{ 'active' if active == 'radar' }}" href="/guilds/{{ guild.id }}/radar" aria-current="{{ 'page' if active == 'radar' else 'false' }}">📡 防衛レーダー</a>

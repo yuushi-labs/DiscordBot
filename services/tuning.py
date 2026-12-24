@@ -20,6 +20,7 @@ HEAT_WEIGHTS: Final[dict[str, float]] = {
     "rapid": 2.0,  # 連投
     "emoji": 2.0,  # 絵文字・スタンプの過多
     "link": 1.0,  # 通常リンク
+    "ngword": 3.0,  # NGワード（一致した投稿。フィルタの処置が Heat 加算のとき）
 }
 
 # 1 分あたりの減衰量。
@@ -80,6 +81,11 @@ CROSS_SPAM_MIN_USERS: Final[int] = 3
 CROSS_SPAM_LINK_MIN_USERS: Final[int] = 4
 # 同じ顔ぶれのクラスタで Heat と通知を繰り返さない間隔。
 CROSS_SPAM_CLUSTER_COOLDOWN_SECONDS: Final[int] = 60
+
+# --- NGワードフィルタ（Step 1-⑤） ----------------------------------------------
+# 同じ人が短い間に何度も NGワードへ一致したとき、検知ログチャンネルへの通知を抑える間隔
+# （検知の記録自体は毎回残す）。
+NGWORD_ALERT_COOLDOWN_SECONDS: Final[int] = 30
 
 # --- 分散スパム時の一時スローモード ------------------------------------------
 # 元の秒数を保存し、一定時間後に自動で戻す（`dry_run` では実行しない）。
