@@ -21,6 +21,7 @@
 - `transcript.py` — 会話ログの収集・送信と担当・終了ログの記録
 - `views.py` — 永続 View（作成・担当・担当解除・閉じる）と編集 Modal
 - `panel.py` — パネルの設定メニュー（プレビュー・保存・再描画）
+- `autoclose.py` — 自動クローズ（無反応の活動記録・定期確認・事前通知・クローズ・スキップの監査）
 - `commands.py` — `/ticket` グループと各サブコマンド
 
 この `__init__.py` は拡張のエントリポイントと、従来 `cogs.tickets` から参照していた名前の
@@ -35,6 +36,14 @@ from typing import TYPE_CHECKING
 from services import guild_settings, tuning
 from services import tickets as ticket_service
 
+from .autoclose import (
+    AUTOCLOSE_INTERVAL_SECONDS,
+    handle_message_activity,
+    process_candidate,
+    remember_ticket_channel,
+    run_autoclose_pass,
+    seed_known_channels,
+)
 from .cog import Tickets
 from .constants import EPHEMERAL_UI_TIMEOUT, TICKET_LEAK_NOTE
 from .embeds import _panel_embed, closed_embed, panel_embed, ticket_status_embed
@@ -83,6 +92,7 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 __all__ = [
+    "AUTOCLOSE_INTERVAL_SECONDS",
     "EPHEMERAL_UI_TIMEOUT",
     "TICKET_LEAK_NOTE",
     "ChannelLookupError",
@@ -118,10 +128,15 @@ __all__ = [
     "closed_embed",
     "find_status_message",
     "guild_settings",
+    "handle_message_activity",
     "logger",
     "panel_autocomplete",
     "panel_embed",
+    "process_candidate",
     "refresh_status_message",
+    "remember_ticket_channel",
+    "run_autoclose_pass",
+    "seed_known_channels",
     "setup",
     "support_role_problems",
     "ticket_service",

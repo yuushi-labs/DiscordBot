@@ -267,7 +267,7 @@ async def test_migrate_from_v35_adds_ngword_tables_and_keeps_data(tmp_path):
     database = database_module.Database(path)
     await database.connect()
     try:
-        assert await database.schema_version() == database_module.SCHEMA_VERSION == 36
+        assert await database.schema_version() == database_module.SCHEMA_VERSION >= 36
         cursor = await database.conn.execute("SELECT name FROM sqlite_master WHERE type='table' ORDER BY name")
         tables = {row["name"] for row in await cursor.fetchall()}
         await cursor.close()

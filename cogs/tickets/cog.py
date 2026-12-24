@@ -8,8 +8,10 @@ from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from typing import TYPE_CHECKING
 
-from discord.ext import commands
+import discord
+from discord.ext import commands, tasks
 
+from .autoclose import AUTOCLOSE_INTERVAL_SECONDS, handle_message_activity, run_autoclose_pass, seed_known_channels
 from .commands import TicketCommandsMixin
 from .views import TicketCloseView, TicketControlView, TicketPanelView, TicketUnclaimView
 
@@ -28,6 +30,12 @@ class Tickets(TicketCommandsMixin, commands.Cog):
         self._panel_locks: dict[int, asyncio.Lock] = {}
         # ロックを使っている（待っている）人数。0 になったら辞書から外して増え続けないようにする。
         self._panel_lock_users: dict[int, int] = {}
+        # 自動クローズで見たチケットチャンネル（名前が変わっても活動を拾うため）。
+        # 起動・リロード時は DB の開いているチケットから復元し、上限を超えたら DB で確認する。
+        self._ticket_channel_ids: set[int] = set()
+        self._ticket_channel_cache_overflow = False
+        # スキップの監査ログを連投しないための印（同じ対象・段階・理由は 1 回だけ）。
+        self._autoclose_skip_audited: set[tuple[int, str, str]] = set()
 
     @asynccontextmanager
     async def _panel_lock(self, message_id: int) -> AsyncIterator[None]:
@@ -53,3 +61,28 @@ class Tickets(TicketCommandsMixin, commands.Cog):
         self.bot.add_view(TicketControlView())
         self.bot.add_view(TicketUnclaimView())
         self.bot.add_view(TicketCloseView())
+        await seed_known_channels(self)
+        # Cog をリロードしたとき（`on_ready` はもう来ない）も自動クローズを再開する。
+        if self.bot.is_ready() and not self.ticket_autoclose_loop.is_running():
+            self.ticket_autoclose_loop.start()
+
+    async def cog_unload(self) -> None:
+        if self.ticket_autoclose_loop.is_running():
+            self.ticket_autoclose_loop.cancel()
+
+    @commands.Cog.listener()
+    async def on_ready(self) -> None:
+        if not self.ticket_autoclose_loop.is_running():
+            self.ticket_autoclose_loop.start()
+
+    @tasks.loop(seconds=AUTOCLOSE_INTERVAL_SECONDS)
+    async def ticket_autoclose_loop(self) -> None:
+        await run_autoclose_pass(self)
+
+    @ticket_autoclose_loop.before_loop
+    async def before_ticket_autoclose_loop(self) -> None:
+        await self.bot.wait_until_ready()
+
+    @commands.Cog.listener()
+    async def on_message(self, message: discord.Message) -> None:
+        await handle_message_activity(self, message)

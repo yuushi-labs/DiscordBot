@@ -152,6 +152,10 @@ def _ticket_panel(path: Path, message_id: int = 8001):
     return asyncio.run(_read(path, lambda database: tickets.get_panel(database, message_id)))
 
 
+def _autoclose(path: Path, guild_id: int = GUILD):
+    return asyncio.run(_read(path, lambda database: tickets.get_autoclose_settings(database, guild_id)))
+
+
 def _audit(path: Path, guild_id: int = GUILD) -> list[dashboard.AuditLog]:
     return asyncio.run(_read(path, lambda database: dashboard.list_logs(database, guild_id, limit=50)))
 
@@ -919,3 +923,196 @@ def test_support_role_warns_for_strong_permissions_but_saves():
     problems, warnings = tickets.support_role_problems_from_snapshot(_snapshot()["guilds"][0], [15])
     assert problems == []
     assert warnings and "強い権限" in warnings[0]
+
+
+# --------------------------------------------------------------------------- #
+# チケット: 自動クローズ（無反応）
+# --------------------------------------------------------------------------- #
+def test_tickets_page_shows_autoclose_default_off(web):
+    client, _oauth = web()
+    path = client.app.state.web_settings.db_path
+    with client:
+        _login(client)
+        page = client.get(f"/guilds/{GUILD}/tickets")
+        assert page.status_code == 200
+        assert "チケットの自動クローズ" in page.text
+        assert "無効（既定 OFF）" in page.text
+        assert 'name="inactivity_hours"' in page.text
+        assert 'name="grace_hours"' in page.text
+        assert 'name="revision" value="0"' in page.text
+    assert _autoclose(path).enabled is False
+
+
+def test_ticket_autoclose_is_saved_clamped_and_audited(web):
+    client, _oauth = web()
+    path = client.app.state.web_settings.db_path
+    with client:
+        me = _login(client)
+        response = client.post(
+            f"/guilds/{GUILD}/tickets/autoclose",
+            data={
+                "csrf": me["csrf"],
+                "revision": "0",
+                "enabled": "1",
+                "inactivity_hours": "0",
+                "grace_hours": "9999",
+            },
+            follow_redirects=False,
+        )
+        assert response.status_code == 302
+        assert "saved=autoclose" in _loc(response)
+        page = client.get(f"/guilds/{GUILD}/tickets?saved=autoclose")
+        assert "自動クローズ設定を保存しました" in page.text
+    stored = _autoclose(path)
+    assert stored.enabled is True
+    assert stored.inactivity_hours == tickets.AUTOCLOSE_MIN_HOURS
+    assert stored.grace_hours == tickets.AUTOCLOSE_MAX_HOURS
+    assert stored.revision == 1
+    logs = [log for log in _audit(path) if log.action == "ticket.autoclose"]
+    assert logs, "監査ログに記録する"
+    assert logs[0].detail["changes"] == {"enabled": True, "inactivity_hours": 1, "grace_hours": 720}
+    # 別ギルドの設定は変わらない（既定のまま）。
+    assert _autoclose(path, OTHER_GUILD).enabled is False
+
+
+def test_ticket_autoclose_unchanged_submit_does_not_write(web):
+    client, _oauth = web()
+    path = client.app.state.web_settings.db_path
+    with client:
+        me = _login(client)
+        response = client.post(
+            f"/guilds/{GUILD}/tickets/autoclose",
+            data={"csrf": me["csrf"], "revision": "0", "inactivity_hours": "48", "grace_hours": "24"},
+            follow_redirects=False,
+        )
+        assert "saved=unchanged" in _loc(response)
+    assert _autoclose(path).revision == 0
+    assert [log.action for log in _audit(path)] == []
+
+
+def test_ticket_autoclose_conflict_returns_409_and_preserves_input(web):
+    client, _oauth = web()
+    db_path = client.app.state.web_settings.db_path
+
+    async def bump() -> None:
+        database = Database(db_path)
+        await database.connect()
+        try:
+            await tickets.update_autoclose_settings(database, GUILD, enabled=True, inactivity_hours=1)
+        finally:
+            await database.close()
+
+    asyncio.run(bump())
+    with client:
+        me = _login(client)
+        response = client.post(
+            f"/guilds/{GUILD}/tickets/autoclose",
+            data={
+                "csrf": me["csrf"],
+                "revision": "0",
+                "enabled": "1",
+                "inactivity_hours": "12",
+                "grace_hours": "6",
+            },
+            follow_redirects=False,
+        )
+    assert response.status_code == 409
+    assert "他の操作で自動クローズの設定が変更されました" in response.text
+    assert 'name="inactivity_hours" value="12"' in response.text
+    assert 'name="grace_hours" value="6"' in response.text
+    assert 'name="revision"' in response.text
+    assert _autoclose(db_path).inactivity_hours != 12
+
+
+@pytest.mark.parametrize(
+    ("inactivity", "grace", "expected"),
+    [("abc", "24", "無反応とみなす時間"), ("48", "soon", "猶予時間")],
+)
+def test_ticket_autoclose_rejects_non_numeric_hours(web, inactivity, grace, expected):
+    client, _oauth = web()
+    path = client.app.state.web_settings.db_path
+    with client:
+        me = _login(client)
+        response = client.post(
+            f"/guilds/{GUILD}/tickets/autoclose",
+            data={
+                "csrf": me["csrf"],
+                "revision": "0",
+                "enabled": "1",
+                "inactivity_hours": inactivity,
+                "grace_hours": grace,
+            },
+            follow_redirects=False,
+        )
+        assert "error=" in _loc(response), _loc(response)
+        assert expected in _loc(response)
+    assert _autoclose(path).enabled is False
+
+
+def test_ticket_autoclose_requires_csrf_and_manage_channels(web):
+    client, _oauth = web()
+    path = client.app.state.web_settings.db_path
+    with client:
+        me = _login(client)
+        missing_csrf = client.post(
+            f"/guilds/{GUILD}/tickets/autoclose",
+            data={"revision": "0", "enabled": "1", "inactivity_hours": "12", "grace_hours": "6"},
+        )
+        assert missing_csrf.status_code == 403
+        assert _autoclose(path).enabled is False
+
+    denied_client, _oauth = web(permissions=MANAGE_GUILD | MANAGE_ROLES)
+    with denied_client:
+        me = _login(denied_client)
+        denied = denied_client.post(
+            f"/guilds/{GUILD}/tickets/autoclose",
+            data={
+                "csrf": me["csrf"],
+                "revision": "0",
+                "enabled": "1",
+                "inactivity_hours": "12",
+                "grace_hours": "6",
+            },
+            follow_redirects=False,
+        )
+        assert "error=" in _loc(denied)
+        assert "チャンネルを管理" in _loc(denied)
+    assert _autoclose(path).enabled is False
+
+
+def test_ticket_autoclose_write_rechecks_permissions(web):
+    client, oauth = web()
+    path = client.app.state.web_settings.db_path
+    with client:
+        me = _login(client)
+        assert client.get(f"/guilds/{GUILD}/tickets").status_code == 200
+        oauth.revoked = True
+        response = client.post(
+            f"/guilds/{GUILD}/tickets/autoclose",
+            data={
+                "csrf": me["csrf"],
+                "revision": "0",
+                "enabled": "1",
+                "inactivity_hours": "12",
+                "grace_hours": "6",
+            },
+        )
+        assert response.status_code == 403
+    assert _autoclose(path).enabled is False
+
+
+@pytest.mark.parametrize("revision", [None, "", "abc", "-1"])
+def test_ticket_autoclose_requires_valid_revision(web, revision):
+    """revision を省略・改ざんして楽観ロックを迂回できない。"""
+    client, _oauth = web()
+    path = client.app.state.web_settings.db_path
+    with client:
+        me = _login(client)
+        data = {"csrf": me["csrf"], "enabled": "1", "inactivity_hours": "12", "grace_hours": "6"}
+        if revision is not None:
+            data["revision"] = revision
+        response = client.post(f"/guilds/{GUILD}/tickets/autoclose", data=data, follow_redirects=False)
+        assert "error=" in _loc(response), _loc(response)
+    stored = _autoclose(path)
+    assert stored.enabled is False
+    assert stored.revision == 0

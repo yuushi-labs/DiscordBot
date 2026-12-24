@@ -18,6 +18,7 @@ from cogs.ui import (
 from services import guild_settings
 from services import tickets as ticket_service
 
+from .autoclose import remember_ticket_channel
 from .constants import EPHEMERAL_UI_TIMEOUT, TICKET_LEAK_NOTE
 from .embeds import ticket_status_embed
 from .helpers import _can_close, _is_staff, _member_is_staff, _number_from_name, refresh_status_message
@@ -244,6 +245,7 @@ class TicketPanelView(discord.ui.View):
                 embed=error_embed("作成できません", "すでに開いているチケットがあります。"), ephemeral=True
             )
             return
+        remember_ticket_channel(interaction.client, channel.id)
 
         try:
             await channel.send(
@@ -529,9 +531,40 @@ class TicketCloseView(discord.ui.View):
         if closed is None:
             # すでに閉じている場合は、会話ログ・削除の再試行として続行する。
             latest = await ticket_service.get_by_channel(bot_db(interaction), channel.id)
+            if latest is not None and latest.status == "open" and latest.autoclose_state == "closing":
+                await interaction.followup.send(
+                    embed=info_embed(
+                        "自動クローズで終了処理中です",
+                        "このチケットは自動クローズの終了処理中です。少し待ってから、もう一度お試しください。",
+                    ),
+                    ephemeral=True,
+                )
+                return
             if latest is None or latest.status != "closed":
                 await interaction.followup.send(
                     embed=error_embed("閉じられませんでした", "もう一度「チケットを閉じる」を押してください。"),
+                    ephemeral=True,
+                )
+                return
+            if latest.autoclose_state == "pending_delete":
+                # 自動クローズで会話ログは保存済み。再送せずチャンネル削除だけ再試行する。
+                try:
+                    await channel.delete(reason=f"チケット終了（{interaction.user}）")
+                except discord.HTTPException:
+                    await interaction.followup.send(
+                        embed=warning_embed(
+                            "チャンネルを削除できませんでした",
+                            "会話ログは自動クローズで保存済みです。Bot の権限を確認して、もう一度「チケットを閉じる」で削除を再試行してください。",
+                        ),
+                        ephemeral=True,
+                    )
+                    return
+                await ticket_service.finish_autoclose_delete(bot_db(interaction), channel.id)
+                await interaction.followup.send(
+                    embed=success_embed(
+                        "チケットを閉じました",
+                        "自動クローズで保存済みの会話ログを残して、チャンネルを削除しました。",
+                    ),
                     ephemeral=True,
                 )
                 return
