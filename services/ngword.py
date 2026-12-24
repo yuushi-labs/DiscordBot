@@ -1,4 +1,4 @@
-"""NGワードフィルタ（単語・フレーズ・正規表現）の判定・設定・保存。
+r"""NGワードフィルタ（単語・フレーズ・正規表現）の判定・設定・保存。
 
 ギルドごとに明示的に ON にしたときだけ動く（既定 OFF）。メッセージ本文を
 「日本語の崩し書き」に対抗できるよう正規化してから、登録した単語・フレーズ
@@ -13,11 +13,14 @@
   直前・直後が ASCII 英数字なら「長い英単語の一部」とみなして一致にしない
   （`ass` が `class` に一致する等の誤爆を防ぐ。日本語・かなは部分一致のまま）。
 - **正規表現**: 正規化した本文（NFKC・不可視文字除去・小文字化・空白の圧縮のみ）に
-  照合する。後方参照・入れ子の繰り返し（例: `(a+)+`）・大きすぎる繰り返し回数は
+  照合する。後方参照・入れ子の繰り返し（例: `(a+)+`・`((a+))+`）・隣り合う繰り返し
+  （例: `\w*\w*`・`a?a?`）・1 本あたり 4 個を超える量指定子・大きすぎる繰り返し回数は
   登録時に拒否する（Python の `re` にはタイムアウトが無いため、ReDoS を静的に防ぐ）。
-- **誤爆防止**: コードブロック（```` ``` ````）・インラインコード（`` `…` ``）・
-  カスタム絵文字・メンションは照合の対象から外す。長さ・本数に上限を設ける
-  （単語 200 語・1 語 100 文字、正規表現 20 本・1 本 100 文字）。
+  照合時にも保存済みのパターンを静的に再確認し、危険なものは使わない。
+- **誤爆防止**: コードブロック（```` ``` ````。閉じられていないものは末尾まで）・
+  カスタム絵文字・メンションは照合の対象から外す。インラインコード（`` `…` ``）は
+  逆引用符で囲むだけで NG ワードをすり抜けられないよう判定の対象に含める。
+  長さ・本数に上限を設ける（単語 200 語・1 語 100 文字、正規表現 20 本・1 本 100 文字）。
 - **生メッセージ本文は保存しない**: 検知は既存の `detections`（ルール `ngword`）と
   監査ログ（メタ情報のみ）に記録し、本文そのものは永続化しない。
 
@@ -75,6 +78,8 @@ MAX_REGEX_LENGTH = 100
 MIN_WORD_LENGTH = 2
 # 正規表現の `{m,n}` に書ける繰り返し回数の上限。
 MAX_REGEX_REPEAT = 50
+# 1 本の正規表現に書ける量指定子（* + ? {…}）の上限（バックトラックの組合せを抑える）。
+MAX_REGEX_QUANTIFIERS = 4
 # 除外ロール・除外チャンネルの上限。
 MAX_EXCLUDED_ROLES = 50
 MAX_EXCLUDED_CHANNELS = 50
@@ -150,9 +155,9 @@ class NormalizedText:
 
 _SETTABLE = {"enabled", "action", "excluded_role_ids", "excluded_channel_ids"}
 
-# コードブロック・インラインコード・カスタム絵文字・Discord のメンション/タイムスタンプ。
+# コードブロック・カスタム絵文字・Discord のメンション/タイムスタンプ。
+# インラインコード（`…`）は逆引用符で囲むだけのすり抜けを防ぐため判定に含める。
 _CODE_FENCE_RE = re.compile(r"```.*?```", re.DOTALL)
-_INLINE_CODE_RE = re.compile(r"`[^`\n]{0,1000}`")
 _CUSTOM_EMOJI_RE = re.compile(r"<a?:[A-Za-z0-9_~]{1,64}:\d{5,25}>")
 _DISCORD_MARKUP_RE = re.compile(r"<@[!&]?\d{5,25}>|<#\d{5,25}>|<t:-?\d{1,13}(?::[A-Za-z])?>|<id:[A-Za-z_-]{1,32}>")
 _WHITESPACE_RE = re.compile(r"\s+")
@@ -267,10 +272,17 @@ def normalize_word(raw: str) -> str:
 
 
 def strip_non_content(content: str) -> str:
-    """判定の対象から外す部分（コードブロック・インラインコード・カスタム絵文字・メンション）を取り除く。"""
+    """判定の対象から外す部分（コードブロック・カスタム絵文字・メンション）を取り除く。
+
+    閉じられていないコードフェンス（```` ``` ````）は Discord の表示と同じく末尾まで
+    コードブロックとみなして対象から外す。インラインコード（`` `…` ``）は逆引用符を
+    付けるだけで NG ワードをすり抜けられないよう、あえて取り除かず判定に含める。
+    """
     text = str(content or "")[:MAX_INPUT_CHARS]
     text = _CODE_FENCE_RE.sub(" ", text)
-    text = _INLINE_CODE_RE.sub(" ", text)
+    unclosed = text.find("```")
+    if unclosed != -1:
+        text = text[:unclosed]
     text = _CUSTOM_EMOJI_RE.sub(" ", text)
     text = _DISCORD_MARKUP_RE.sub(" ", text)
     return text[:MAX_SCAN_CHARS].strip()
@@ -342,102 +354,231 @@ def _brace_repeat_max(quantifier: str) -> int:
     return int(upper) if upper else MAX_REGEX_REPEAT + 1
 
 
-def _regex_structure_problem(pattern: str) -> str | None:
-    """ReDoS の危険がある構文（後方参照・入れ子の繰り返し・大きな繰り返し）を拒否する。"""
-    stack: list[bool] = []  # 各グループが「量指定子または選択（|）を含むか」
-    i = 0
+def _regex_new_frame() -> dict[str, Any]:
+    r"""正規表現の解析で 1 つのグループ（最上位を含む）の状態を持つ。
+
+    - `inner`: このグループの中に量指定子または選択（`|`）があるか
+    - `prev_q`: 直前の原子が量指定子を持ち、区切りになる字句がまだ来ていないか
+    - `prev_q_literal`: 直前の量指定子が付いた原子の単一リテラル文字（無ければ空）
+    - `atom_seen`: 直前に開始した原子がまだ量指定子を受け取っていないか
+    - `atom_ws`: 直前に開始した原子が空白系（`\s` や空白文字）か
+    - `atom_literal`: 直前の原子が単一のリテラル文字ならその文字（それ以外は空）
+    """
+    return {
+        "inner": False,
+        "prev_q": False,
+        "prev_q_literal": "",
+        "atom_seen": False,
+        "atom_ws": False,
+        "atom_literal": "",
+    }
+
+
+def _regex_start_atom(frame: dict[str, Any], *, is_ws: bool = False, literal: str = "") -> None:
+    """新しい原子（1 文字・クラス・グループ）が始まったことを記録する。"""
+    if frame["atom_seen"]:
+        # 直前の原子は量指定子を受け取らずに終わった（区切りとして扱う）。
+        frame["prev_q"] = False
+    frame["atom_seen"] = True
+    frame["atom_ws"] = is_ws
+    frame["atom_literal"] = literal
+
+
+def _regex_separator(frame: dict[str, Any]) -> None:
+    """ゼロ幅の区切り（アンカー・選択・フラグ）で直前の原子の連続を切る。"""
+    frame["prev_q"] = False
+    frame["atom_seen"] = False
+    frame["atom_literal"] = ""
+
+
+def _regex_quantifier_at(pattern: str, index: int) -> tuple[int | None, str | None]:
+    """`index` 位置の量指定子を読む（`(次の位置, エラー)`。量指定子でなければ `(None, None)`）。"""
     n = len(pattern)
-    in_class = False
+    if index >= n:
+        return None, None
+    ch = pattern[index]
+    if ch in "*+?":
+        end = index + 1
+        if end < n and pattern[end] in "?+":
+            end += 1  # 遅延（`+?`）・占有（`++`）の修飾子
+        return end, None
+    if ch == "{":
+        match = _BRACE_QUANT_RE.match(pattern, index)
+        if match is None:
+            return None, None
+        if _brace_repeat_max(match.group(0)) > MAX_REGEX_REPEAT:
+            return match.end(), f"繰り返し回数（{{…}}）は {MAX_REGEX_REPEAT} 以下にしてください。"
+        end = match.end()
+        if end < n and pattern[end] in "?+":
+            end += 1
+        return end, None
+    return None, None
+
+
+def _regex_apply_quantifier(frame: dict[str, Any], total: int) -> tuple[str | None, int]:
+    """直前の原子に量指定子が付いたときの検査と状態更新。"""
+    if not frame["atom_seen"]:
+        return None, total
+    if frame["prev_q"]:
+        # 直前の原子も量指定子を持ち、そのまま隣の原子が量指定子を受け取る（`\w*\w*`・`a?a?`）。
+        # 空白系の原子や、異なる単一リテラル同士は曖昧さが無いので許す。
+        disjoint_literals = bool(
+            frame["prev_q_literal"] and frame["atom_literal"] and frame["prev_q_literal"] != frame["atom_literal"]
+        )
+        if not frame["atom_ws"] and not disjoint_literals:
+            return (
+                "隣り合う繰り返し（例: \\w*\\w*・a?a?）は ReDoS の危険があるため使えません。",
+                total,
+            )
+    total += 1
+    if total > MAX_REGEX_QUANTIFIERS:
+        return (
+            f"繰り返し（*・+・?・{{…}}）は 1 本の正規表現に {MAX_REGEX_QUANTIFIERS} 個までにしてください。",
+            total,
+        )
+    frame["prev_q"] = not frame["atom_ws"]
+    frame["prev_q_literal"] = "" if frame["atom_ws"] else frame["atom_literal"]
+    frame["inner"] = True
+    frame["atom_seen"] = False
+    frame["atom_literal"] = ""
+    return None, total
+
+
+def _skip_char_class(pattern: str, start: int) -> int:
+    """`start` の `[` から始まる文字クラスを読み飛ばして次の位置を返す。"""
+    i = start + 1
+    n = len(pattern)
+    if i < n and pattern[i] == "^":
+        i += 1
+    if i < n and pattern[i] == "]":
+        i += 1  # 先頭の `]` はリテラル
     while i < n:
         ch = pattern[i]
         if ch == "\\":
-            if i + 1 < n:
-                nxt = pattern[i + 1]
-                if nxt in "123456789" or nxt == "g":
-                    return "後方参照（\\1・\\g など）は使えません。"
             i += 2
             continue
-        if in_class:
-            if ch == "]":
-                in_class = False
-            i += 1
+        if ch == "]":
+            return i + 1
+        i += 1
+    return n
+
+
+def _regex_structure_problem(pattern: str) -> str | None:
+    """ReDoS の危険がある構文（後方参照・入れ子/隣り合う繰り返し・量指定子の過多）を拒否する。"""
+    frames: list[dict[str, Any]] = [_regex_new_frame()]
+    total = 0
+    i = 0
+    n = len(pattern)
+    while i < n:
+        ch = pattern[i]
+        if ch == "\\":
+            if i + 1 >= n:
+                break  # 末尾の孤立したバックスラッシュは compile で弾く
+            nxt = pattern[i + 1]
+            if nxt in "123456789" or nxt == "g":
+                return "後方参照（\\1・\\g など）は使えません。"
+            if nxt in "bB":
+                _regex_separator(frames[-1])
+            else:
+                _regex_start_atom(
+                    frames[-1],
+                    is_ws=nxt in "s \t\n\r\f\v",
+                    literal="" if nxt in "wWdDsS" else nxt,
+                )
+            i += 2
             continue
         if ch == "[":
-            in_class = True
-            i += 1
-            # 文字クラスの先頭の `^`・`]`（リテラル）を読み飛ばす。
-            if i < n and pattern[i] == "^":
-                i += 1
-            if i < n and pattern[i] == "]":
-                i += 1
+            i = _skip_char_class(pattern, i)
+            _regex_start_atom(frames[-1])
             continue
         if ch == "(":
             if pattern.startswith("(?P=", i):
                 return "後方参照（(?P=name)）は使えません。"
-            stack.append(False)
+            _regex_start_atom(frames[-1])
             i += 1
             if i < n and pattern[i] == "?":
                 rest = pattern[i + 1 :]
-                if rest.startswith((":", "=", "!")):
-                    i += 2
-                elif pattern.startswith(("(?<=", "(?<!"), i - 1):
-                    i += 3
-                elif rest.startswith("P<"):
+                if rest.startswith("P<"):
                     close = pattern.find(">", i + 2)
                     if close == -1:
                         return "正規表現の構文を確認してください（名前付きグループの `>` がありません）。"
                     i = close + 1
-                else:
-                    match = _FLAG_GROUP_RE.match(rest)
-                    if match is None:
-                        return "対応していない正規表現の構文（`(?…`）です。"
-                    # フラグのみのグループ `(?i)` は `)` を次のループで処理させる。
-                    i = i + 1 + match.end() - (1 if match.group(0).endswith(")") else 0)
-            continue
-        if ch in "*+?":
-            if stack:
-                stack[-1] = True
-            # 遅延（`+?`）・占有（`++`）の修飾子もまとめて読み飛ばす。
-            if i + 1 < n and pattern[i + 1] in "?+":
-                i += 2
-            else:
-                i += 1
-            continue
-        if ch == "{":
-            match = _BRACE_QUANT_RE.match(pattern, i)
-            if match is not None:
-                if _brace_repeat_max(match.group(0)) > MAX_REGEX_REPEAT:
-                    return f"繰り返し回数（{{…}}）は {MAX_REGEX_REPEAT} 以下にしてください。"
-                if stack:
-                    stack[-1] = True
-                i = match.end()
+                    frames.append(_regex_new_frame())
+                    continue
+                if pattern.startswith(("(?<=", "(?<!"), i - 1):
+                    i += 3
+                    frames.append(_regex_new_frame())
+                    continue
+                if rest.startswith((":", "=", "!")):
+                    i += 2
+                    frames.append(_regex_new_frame())
+                    continue
+                match = _FLAG_GROUP_RE.match(rest)
+                if match is None:
+                    return "対応していない正規表現の構文（`(?…`）です。"
+                if match.group(0).endswith(")"):
+                    # `(?i)` のようなフラグのみのグループ（原子ではない）
+                    _regex_separator(frames[-1])
+                    i = i + 1 + match.end()
+                    continue
+                # `(?i:…)` のようなフラグ付きグループ
+                i = i + 1 + match.end()
+                frames.append(_regex_new_frame())
                 continue
-            i += 1
+            frames.append(_regex_new_frame())
             continue
         if ch == "|":
-            if stack:
-                stack[-1] = True
+            frame = frames[-1]
+            _regex_separator(frame)
+            frame["inner"] = True
             i += 1
             continue
         if ch == ")":
-            inner = stack.pop() if stack else False
-            i += 1
-            quantified = False
-            if i < n and pattern[i] in "*+?":
-                quantified = True
+            if len(frames) > 1:
+                closed = frames.pop()
+                parent = frames[-1]
+                end, error = _regex_quantifier_at(pattern, i + 1)
                 i += 1
-                if i < n and pattern[i] in "?+":
-                    i += 1
-            elif i < n and pattern[i] == "{":
-                match = _BRACE_QUANT_RE.match(pattern, i)
-                if match is not None:
-                    quantified = True
-                    if _brace_repeat_max(match.group(0)) > MAX_REGEX_REPEAT:
-                        return f"繰り返し回数（{{…}}）は {MAX_REGEX_REPEAT} 以下にしてください。"
-                    i = match.end()
-            if quantified and inner:
-                return "入れ子の繰り返し（例: (a+)+・(a|ab)+）は ReDoS の危険があるため使えません。"
+                if end is not None:
+                    if error is not None:
+                        return error
+                    if closed["inner"]:
+                        return "入れ子の繰り返し（例: (a+)+・(a|ab)+）は ReDoS の危険があるため使えません。"
+                    problem, total = _regex_apply_quantifier(parent, total)
+                    if problem is not None:
+                        return problem
+                    i = end
+                elif closed["inner"]:
+                    # 量化されていないグループの中の量指定子・選択も、外側のグループへ伝える
+                    # （`((a+))+` のような入れ子を見逃さない）。
+                    parent["inner"] = True
+            else:
+                i += 1  # 対応しない `)` は compile で弾く
             continue
+        if ch in "*+?{":
+            end, error = _regex_quantifier_at(pattern, i)
+            if end is not None:
+                if error is not None:
+                    return error
+                if frames[-1]["atom_seen"]:
+                    problem, total = _regex_apply_quantifier(frames[-1], total)
+                    if problem is not None:
+                        return problem
+                i = end
+                continue
+            # `{` が量指定子でなければリテラル
+            _regex_start_atom(frames[-1], literal="{")
+            i += 1
+            continue
+        if ch in "^$":
+            _regex_separator(frames[-1])
+            i += 1
+            continue
+        if ch == ".":
+            _regex_start_atom(frames[-1])
+            i += 1
+            continue
+        _regex_start_atom(frames[-1], is_ws=ch.isspace(), literal=ch)
         i += 1
     return None
 
@@ -480,7 +621,10 @@ def validate_regex(raw: Any) -> tuple[str, str]:
 
 @lru_cache(maxsize=512)
 def _compiled_regex(pattern: str) -> re.Pattern[str] | None:
-    """保存済みの正規表現をコンパイルする（壊れた値は無視して `None`）。"""
+    """保存済みの正規表現をコンパイルする（壊れた値・危険な構造は無視して `None`）。"""
+    if _regex_structure_problem(pattern) is not None:
+        logger.warning("保存済みの NGワード正規表現が安全チェックを通らないため使いません")
+        return None
     try:
         return re.compile(pattern, re.IGNORECASE)
     except re.error:

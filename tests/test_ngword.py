@@ -102,16 +102,22 @@ def test_japanese_word_matches_as_substring():
     assert ngword.match_entries(entries, "ばか") is not None
 
 
-def test_code_blocks_inline_code_custom_emoji_and_mentions_are_ignored():
+def test_code_blocks_custom_emoji_and_mentions_are_ignored():
     entries = [_entry(pattern="ばか")]
     assert ngword.match_entries(entries, "```python\nばか\n```") is None
-    assert ngword.match_entries(entries, "`ばか`") is None
+    # 閉じられていないコードフェンスは Discord の表示と同じく末尾まで対象外。
+    assert ngword.match_entries(entries, "```\nばか") is None
+    assert ngword.match_entries(entries, "本文\n```python\nばか") is None
+    # インラインコードは逆引用符で囲むだけのすり抜けを防ぐため判定する。
+    assert ngword.match_entries(entries, "`ばか`") is not None
     assert ngword.match_entries(entries, "<:baka:123456789012345678>") is None
     assert ngword.match_entries(entries, "<@123456789012345678>") is None
     # 絵文字を挟んだ崩し書きは一致する（絵文字は区切りとして消える）。
     assert ngword.match_entries(entries, "ば<:x:123456789012345678>か") is not None
     # ふつうの本文は一致する。
     assert ngword.match_entries(entries, "これはばかです") is not None
+    # コードブロックの外にあれば一致する。
+    assert ngword.match_entries(entries, "```code``` ばか") is not None
 
 
 def test_regex_matches_on_normalized_text_and_ignores_code_blocks():
@@ -186,23 +192,56 @@ def test_validate_regex_rejects_dangerous_or_invalid_patterns():
         "ば\nか",
         "ばか\u200b",
         "x" * (ngword.MAX_REGEX_LENGTH + 1),
+        # 入れ子の繰り返し（多段のグループ・選択を含む）
+        "((a+))+",
+        "(?:a|b)+",
+        "((ab)*)*",
+        "(x(a+))+",
+        # 隣り合う繰り返し（曖昧な原子が続く）
+        r"\w*\w*",
+        r"\w+\d+",
+        "a?a?b",
+        ".*.*x",
+        "a?" * 48 + "b",
+        ".*.*.*.*",
+        # 量指定子の過多（空白で区切っても 4 個まで）
+        r"a?\s+b?\s+c?\s+d?\s+e?",
     ]
     for pattern in dangerous:
         with pytest.raises(ValueError):
             ngword.validate_regex(pattern)
-    # `(?=.*x)y` は安全（入れ子の繰り返しではない）。
-    assert ngword.validate_regex("(?=.*x)y")[1] == "(?=.*x)y"
     # 安全な正規表現は通る。
-    for pattern in ("(abc)+", "(?:abc)+", "ば[かー]?", "[a-z]{2,10}", "(?i)ばか", r"https?://\S+"):
+    for pattern in (
+        "(abc)+",
+        "(?:abc)+",
+        "(?=.*x)y",
+        "ば[かー]?",
+        "[a-z]{2,10}",
+        "(?i)ばか",
+        r"https?://\S+",
+        r"\d+\s+\w+",
+        ".*ばか.*",
+        "a+b?",
+        "a?b?",
+    ):
         assert ngword.validate_regex(pattern)[0] == pattern
 
 
 def test_regex_safety_problem_messages():
     assert "後方参照" in (ngword.regex_safety_problem(r"(a)\1") or "")
     assert "入れ子の繰り返し" in (ngword.regex_safety_problem("(a+)+") or "")
+    assert "隣り合う繰り返し" in (ngword.regex_safety_problem(r"\w*\w*") or "")
+    assert "4 個まで" in (ngword.regex_safety_problem(r"a?\s+b?\s+c?\s+d?\s+e?") or "")
     assert "繰り返し回数" in (ngword.regex_safety_problem("a{1,100}") or "")
     assert "構文" in (ngword.regex_safety_problem("(") or "")
     assert ngword.regex_safety_problem("(abc)+") is None
+    assert ngword.regex_safety_problem(r"\d+\s+\w+") is None
+
+
+def test_unsafe_saved_regex_is_not_used_for_matching():
+    # 保存済みのパターンが危険な構造でも、照合時に再確認して使わない。
+    entry = _entry(1, kind=ngword.KIND_REGEX, pattern="((a+))+", match_key="((a+))+")
+    assert ngword.match_entries([entry], "a" * 50) is None
 
 
 def test_parse_word_input_splits_lines_and_skips_blank():
@@ -712,29 +751,32 @@ async def test_admin_and_exempt_roles_are_ignored(bot, db):
 
 
 async def test_alert_cooldown_records_every_hit_but_notifies_once(bot, db, _fixed_monotonic):
-    await _enable(db, action="delete", dry_run=False)
+    await _enable(db, action="delete", dry_run=False, words="ばか\nあほ\nぼけ")
     cog = _cog(bot)
     channel = _channel()
     author = _member(USER)
     log = channel.guild.get_channel(LOG_CHANNEL)
+    # 別の語を使い、連投・類似文のスパム検知が重ならないようにする。
     await cog.on_message(_message("ばか", author=author, channel=channel, message_id=601))
-    await cog.on_message(_message("ばか", author=author, channel=channel, message_id=602))
-    assert len(await _recent_detections(db)) == 2
+    await cog.on_message(_message("あほ", author=author, channel=channel, message_id=602))
+    rows = await _recent_detections(db)
+    assert len(rows) == 2 and all(row.rule == "ngword" for row in rows)
     assert log.send.await_count == 1
     # クールダウンを過ぎるとまた通知する。
     _fixed_monotonic["now"] += 60
-    await cog.on_message(_message("ばか", author=author, channel=channel, message_id=603))
-    assert len(await _recent_detections(db)) == 3
+    await cog.on_message(_message("ぼけ", author=author, channel=channel, message_id=603))
+    rows = await _recent_detections(db)
+    assert len(rows) == 3 and all(row.rule == "ngword" for row in rows)
     assert log.send.await_count == 2
 
 
 async def test_regex_entry_detects_and_message_without_match_passes_through(bot, db):
-    await _enable(db, action="delete", dry_run=False, words="ばか")
-    await ngword.add_regex(db, GUILD, "discord\\.gg/\\w+")
+    await _enable(db, action="delete", dry_run=False, words="あほ")
+    await ngword.add_regex(db, GUILD, "ばか\\d+")
     cog = _cog(bot)
     channel = _channel()
     author = _member(USER)
-    regex_message = _message("招待: Discord.GG/abc", author=author, channel=channel, message_id=701)
+    regex_message = _message("これは ばか123 です", author=author, channel=channel, message_id=701)
     await cog.on_message(regex_message)
     regex_message.delete.assert_awaited_once()
     rows = await _recent_detections(db)
@@ -850,19 +892,19 @@ async def test_filter_commands_add_list_remove_and_test(bot, db):
     cog = _cog(bot)
     ctx = _Ctx(_command_guild())
 
-    await cog.filter_add.callback(cog, ctx, "ばか", False)
+    await cog.filter_add.callback(cog, ctx, word="ばか", regex=False)
     assert "追加しました" in _embed_text(ctx.replied[-1])
     # 崩し書きの同じ語は重複として案内する。
-    await cog.filter_add.callback(cog, ctx, "バーカ", False)
+    await cog.filter_add.callback(cog, ctx, word="バーカ", regex=False)
     assert "すでに登録されています" in _embed_text(ctx.replied[-1])
     # 短すぎる語は拒否する。
-    await cog.filter_add.callback(cog, ctx, "あ", False)
+    await cog.filter_add.callback(cog, ctx, word="あ", regex=False)
     assert "追加できません" in _embed_text(ctx.replied[-1])
 
     # 正規表現: 危険なものは拒否、安全なものは追加。
-    await cog.filter_add.callback(cog, ctx, "(a+)+", True)
+    await cog.filter_add.callback(cog, ctx, word="(a+)+", regex=True)
     assert "入れ子の繰り返し" in _embed_text(ctx.replied[-1])
-    await cog.filter_add.callback(cog, ctx, "discord\\.gg/\\w+", True)
+    await cog.filter_add.callback(cog, ctx, word="discord\\.gg/\\w+", regex=True)
     assert "正規表現を追加しました" in _embed_text(ctx.replied[-1])
 
     await cog.filter_list.callback(cog, ctx)
@@ -872,29 +914,29 @@ async def test_filter_commands_add_list_remove_and_test(bot, db):
     assert len(entries) == 2
 
     # テスト（プレビュー）: 崩し書きでも一致し、無効中であることを示す。
-    await cog.filter_test.callback(cog, ctx, "これはバーカです")
+    await cog.filter_test.callback(cog, ctx, text="これはバーカです")
     preview = _embed_text(ctx.replied[-1])
     assert "一致" in preview
     assert "ばか" in preview
     assert "無効（OFF）" in preview  # フィルタはまだ OFF
 
     # 正規表現も正規化した本文（全角→半角・小文字化）に照合する。
-    await cog.filter_test.callback(cog, ctx, "ＤＩＳＣＯＲＤ．ＧＧ／abc")
+    await cog.filter_test.callback(cog, ctx, text="ＤＩＳＣＯＲＤ．ＧＧ／abc")
     regex_preview = _embed_text(ctx.replied[-1])
     assert "一致" in regex_preview
     assert "正規表現" in regex_preview
     assert "discord.gg/abc" in regex_preview
 
-    await cog.filter_test.callback(cog, ctx, "こんにちは")
+    await cog.filter_test.callback(cog, ctx, text="こんにちは")
     assert "一致しませんでした" in _embed_text(ctx.replied[-1])
 
-    await cog.filter_test.callback(cog, ctx, "あ" * (ngword.MAX_TEST_CHARS + 1))
+    await cog.filter_test.callback(cog, ctx, text="あ" * (ngword.MAX_TEST_CHARS + 1))
     assert "1000 文字以内" in _embed_text(ctx.replied[-1])
 
     # 削除（表記ゆれは正規化して照合）。
-    await cog.filter_remove.callback(cog, ctx, "バカ")
+    await cog.filter_remove.callback(cog, ctx, word="バカ")
     assert "削除しました" in _embed_text(ctx.replied[-1])
-    await cog.filter_remove.callback(cog, ctx, "バカ")
+    await cog.filter_remove.callback(cog, ctx, word="バカ")
     assert "見つかりません" in _embed_text(ctx.replied[-1])
     assert len(await ngword.list_entries(db, GUILD)) == 1
 
@@ -905,7 +947,7 @@ async def test_filter_test_preview_reports_exclusions_and_dry_run(bot, db):
     cog = _cog(bot)
     # 実行者のチャンネルが除外 → 対象外と案内する。
     ctx = _Ctx(_command_guild())
-    await cog.filter_test.callback(cog, ctx, "ばか")
+    await cog.filter_test.callback(cog, ctx, text="ばか")
     text = _embed_text(ctx.replied[-1])
     assert "一致" in text and "対象外" in text
     # 除外されていないチャンネル・実行者なら本番の処置を案内する。
@@ -914,12 +956,12 @@ async def test_filter_test_preview_reports_exclusions_and_dry_run(bot, db):
         author=_command_member(2),
         channel=SimpleNamespace(id=2222, mention="<#2222>"),
     )
-    await cog.filter_test.callback(cog, ctx2, "ばか")
+    await cog.filter_test.callback(cog, ctx2, text="ばか")
     text2 = _embed_text(ctx2.replied[-1])
     assert "削除＋警告" in text2 and "本番なら" in text2
     # ドライラン ON なら記録のみと案内する。
     await guild_settings.update_settings(db, GUILD, dry_run=True)
-    await cog.filter_test.callback(cog, ctx2, "ばか")
+    await cog.filter_test.callback(cog, ctx2, text="ばか")
     assert "ドライラン ON" in _embed_text(ctx2.replied[-1])
 
 
@@ -964,3 +1006,107 @@ def test_antiraid_package_reexports_ngword_embeds():
     assert callable(antiraid_pkg._ngword_status_embed)
     assert callable(antiraid_pkg._ngword_list_embed)
     assert callable(antiraid_pkg._ngword_test_embed)
+
+
+# --------------------------------------------------------------------------- #
+# 編集後の本文・スパム判定との連携（Qodo レビュー対応）
+# --------------------------------------------------------------------------- #
+async def test_message_edit_is_checked_by_ngword_filter(bot, db):
+    await _enable(db, action="delete", dry_run=False)
+    cog = _cog(bot)
+    channel = _channel()
+    author = _member(USER)
+    before = _message("こんにちは", author=author, channel=channel, message_id=801)
+    after = _message("こんにちは ばか", author=author, channel=channel, message_id=801)
+    await cog.on_message_edit(before, after)
+    after.delete.assert_awaited_once()
+    rows = await _recent_detections(db)
+    assert len(rows) == 1 and rows[0].rule == "ngword"
+
+    # 本文が変わっていなければ判定しない。
+    unchanged = _message("ばか", author=_member(USER + 1), channel=channel, message_id=802)
+    await cog.on_message_edit(unchanged, unchanged)
+    assert len(await _recent_detections(db)) == 1
+
+    # 管理者（manage_guild）・Bot の編集は対象外。
+    admin = _member(USER + 2)
+    admin.guild_permissions = discord.Permissions(manage_guild=True)
+    admin_before = _message("こんにちは", author=admin, channel=channel, message_id=803)
+    admin_after = _message("ばか", author=admin, channel=channel, message_id=803)
+    await cog.on_message_edit(admin_before, admin_after)
+    admin_after.delete.assert_not_awaited()
+    bot_author = _member(USER + 3)
+    bot_author.bot = True
+    bot_before = _message("こんにちは", author=bot_author, channel=channel, message_id=804)
+    bot_after = _message("ばか", author=bot_author, channel=channel, message_id=804)
+    await cog.on_message_edit(bot_before, bot_after)
+    bot_after.delete.assert_not_awaited()
+    assert len(await _recent_detections(db)) == 1
+
+
+async def test_delete_only_match_still_runs_spam_detection(bot, db):
+    # 削除のみ（delete）で一致しても、スパム判定は打ち切らず Heat 加算へ続ける。
+    await _enable(db, action="delete", dry_run=False)
+    cog = _cog(bot)
+    channel = _channel()
+    author = _member(USER)
+    message = _message("ばか", author=author, channel=channel, message_id=811)
+    message.mentions = [MagicMock() for _ in range(6)]  # 大量メンションのシグナル
+    await cog.on_message(message)
+
+    assert await heat.get_heat(db, GUILD, USER) > 0.0
+    key = (GUILD, USER)
+    assert len(cog._recent[key]) == 1
+    assert len(cog._channel_recent[(GUILD, CHANNEL)]) == 1
+    rows = await _recent_detections(db)
+    assert [row.rule for row in rows] == ["ngword"]
+
+    # Heat が積み上がって段階的処置のしきい値に届くと、スパム検知も記録される。
+    second = _message("ばか ばか", author=author, channel=channel, message_id=812)
+    second.mentions = [MagicMock() for _ in range(6)]
+    await cog.on_message(second)
+    rows = await _recent_detections(db)
+    rules = [row.rule for row in rows]
+    assert "ngword" in rules
+    assert any(rule != "ngword" for rule in rules), rules
+    assert len(cog._recent[key]) == 2
+    assert len(cog._channel_recent[(GUILD, CHANNEL)]) == 2
+
+
+async def test_dry_run_match_records_history_and_runs_spam_detection(bot, db):
+    # 全体ドライラン中は処置しないが、投稿を履歴・時間窓に残してスパム判定も続ける。
+    await _enable(db, action="delete", dry_run=True)
+    await audit_service.save_config(db, GUILD, updated_by=1, log_channel_id=AUDIT_CHANNEL, enabled=True)
+    cog = _cog(bot)
+    channel = _channel()
+    author = _member(USER)
+    first = _message("ばか", author=author, channel=channel, message_id=821)
+    first.mentions = [MagicMock() for _ in range(6)]
+    await cog.on_message(first)
+    second = _message("ばか", author=author, channel=channel, message_id=822)
+    await cog.on_message(second)
+
+    first.delete.assert_not_awaited()
+    second.delete.assert_not_awaited()
+    key = (GUILD, USER)
+    assert len(cog._recent[key]) == 2
+    assert len(cog._channel_recent[(GUILD, CHANNEL)]) == 2
+    rows = await _recent_detections(db)
+    ngword_rows = [row for row in rows if row.rule == "ngword"]
+    spam_rows = [row for row in rows if row.rule != "ngword"]
+    assert len(ngword_rows) == 2
+    assert ngword_rows[0].action == "log_only" and ngword_rows[0].dry_run is True
+    assert spam_rows, "ドライランでもスパム判定（大量メンション等）が記録される"
+    assert all(row.dry_run is True for row in spam_rows)
+    # ドライランでは Heat を加算したことによる実処置（削除・タイムアウト等）はしない。
+    author.timeout.assert_not_awaited()
+
+
+async def test_filter_add_keeps_multi_word_phrase(bot, db):
+    cog = _cog(bot)
+    ctx = _Ctx(_command_guild())
+    await cog.filter_add.callback(cog, ctx, word="死ね 野郎", regex=False)
+    entries = await ngword.list_entries(db, GUILD)
+    assert [entry.pattern for entry in entries] == ["死ね 野郎"]
+    assert entries[0].match_key == "死ね野郎"
+    assert ngword.match_entries(entries, "この 死ね　野郎 です") is not None

@@ -27,6 +27,7 @@ from cogs.ui import (
     group_command,
     hybrid_group,
     info_embed,
+    member_is_moderator,
     moderator_only,
     parse_toggle_state,
     personal_reply,
@@ -42,7 +43,7 @@ from services.revision import RevisionConflict, current_revision
 
 from .base import AntiRaidBase
 from .embeds import _ngword_alert_embed, _ngword_list_embed, _ngword_status_embed, _ngword_test_embed
-from .helpers import _monotonic
+from .helpers import _message_webhook_id, _monotonic
 
 logger = logging.getLogger(__name__)
 
@@ -113,10 +114,16 @@ class FilterMixin(AntiRaidBase):
         parent_id = getattr(channel, "parent_id", None)
         return isinstance(parent_id, int) and parent_id in excluded
 
-    async def _ngword_review(self, message: discord.Message, settings: GuildSettings) -> bool:
-        """NGワードに一致した投稿を処理する（一致して処理したら `True`）。
+    async def _ngword_review(self, message: discord.Message, settings: GuildSettings) -> str:
+        """NGワードに一致した投稿を処理する。
 
-        フィルタが OFF・除外対象・一致なしなら `False` を返し、通常のスパム判定へ続ける。
+        戻り値: `"none"`（フィルタ OFF・除外対象・一致なし。通常のスパム判定へ続ける）/
+        `"continue"`（一致して記録・通知した。フィルタ自体は削除・Heat 加算・警告の実処置を
+        していない＝全体ドライラン中か削除のみのとき。投稿は通常のスパム判定の履歴・時間窓にも
+        残し、スパムシグナルがあれば Heat 加算などへ続ける）/
+        `"stop"`（`heat`・`warn` の実処置をした。同じ投稿で処置を重ねないよう、呼び出し側は
+        履歴だけ残して通常のスパム判定を打ち切る）。
+
         記録は `detections`（ルール `ngword`）と詳細監査ログ（本文は保存しない）へ、
         通知は検知ログチャンネル（非公開のみ）へ行う。
         """
@@ -127,31 +134,33 @@ class FilterMixin(AntiRaidBase):
             filter_settings = await ngword.get_settings(self.bot.db, guild.id)
         except Exception:
             logger.exception("NGワードの設定を読めませんでした guild=%s", guild.id)
-            return False
+            return "none"
         if not filter_settings.enabled:
-            return False
+            return "none"
         if self._excluded_channel(message.channel, filter_settings.excluded_channel_set):
-            return False
+            return "none"
         excluded_roles = filter_settings.excluded_role_set
         if excluded_roles and any(role.id in excluded_roles for role in message.author.roles):
-            return False
+            return "none"
         try:
             entries = await ngword.list_entries(self.bot.db, guild.id)
         except Exception:
             logger.exception("NGワードの一覧を読めませんでした guild=%s", guild.id)
-            return False
+            return "none"
         if not entries:
-            return False
+            return "none"
         try:
             entry = ngword.match_entries(entries, message.content)
         except Exception:
             logger.exception("NGワードの判定に失敗しました guild=%s", guild.id)
-            return False
+            return "none"
         if entry is None:
-            return False
+            return "none"
 
         action = filter_settings.action
         dry_run = settings.dry_run
+        stop_after = (not dry_run) and action in (ngword.ACTION_HEAT, ngword.ACTION_WARN)
+        result = "stop" if stop_after else "continue"
         try:
             total_heat = await heat.get_heat(
                 self.bot.db,
@@ -210,6 +219,9 @@ class FilterMixin(AntiRaidBase):
             applied = applied_action is not None
             action_result = "" if applied else "処置に失敗しました（未処置）"
             action_label = record_action if applied else (str(stage) if stage is not None else "failed")
+            if not applied:
+                # 処置に失敗したときは通常のスパム判定側でも救えないよう打ち切らない。
+                result = "continue"
 
         detection_id = 0
         try:
@@ -251,7 +263,7 @@ class FilterMixin(AntiRaidBase):
         alert_key = (guild.id, message.author.id)
         last = self._ngword_alert.get(alert_key)
         if last is not None and now - last < tuning.NGWORD_ALERT_COOLDOWN_SECONDS:
-            return True
+            return result
         if len(self._ngword_alert) > 2048:
             cutoff = now - tuning.NGWORD_ALERT_COOLDOWN_SECONDS
             for key in [key for key, stamp in self._ngword_alert.items() if stamp <= cutoff]:
@@ -276,7 +288,32 @@ class FilterMixin(AntiRaidBase):
                 "channel_id": message.channel.id,
             },
         )
-        return True
+        return result
+
+    @commands.Cog.listener()
+    async def on_message_edit(self, before: discord.Message, after: discord.Message) -> None:
+        """編集後の本文も NGワード判定する（無害な投稿にあとから NG ワードを書き足すすり抜け対策）。"""
+        if before.content == after.content:
+            return
+        if after.guild is None:
+            return
+        if self.bot.user is not None and after.author.id == self.bot.user.id:
+            return
+        if after.author.bot or _message_webhook_id(after) is not None:
+            return
+        if not isinstance(after.author, discord.Member):
+            return
+        try:
+            settings = await get_guild_settings(self.bot.db, after.guild.id)
+        except Exception:
+            logger.exception("ギルド設定を読めませんでした guild=%s", after.guild.id)
+            return
+        exempt = settings.exempt_role_set
+        if exempt and any(role.id in exempt for role in after.author.roles):
+            return
+        if member_is_moderator(after.author, settings):
+            return
+        await self._ngword_review(after, settings)
 
     # -- コマンド -----------------------------------------------------------
     async def _filter_status_embed(self, guild: discord.Guild) -> discord.Embed:
@@ -398,12 +435,12 @@ class FilterMixin(AntiRaidBase):
     @group_command(filter_group, name="add", description="NGワード（単語・フレーズ、または正規表現）を追加します。")
     @app_commands.describe(
         word="追加する単語・フレーズ（1 語 100 文字まで）",
-        regex="True なら正規表現として追加します（後方参照・入れ子の繰り返しは不可）",
+        regex="True なら正規表現として追加します（後方参照・入れ子/隣り合う繰り返しは不可）",
     )
     @commands.guild_only()
     @moderator_only()
     @commands.has_guild_permissions(manage_guild=True)
-    async def filter_add(self, ctx: commands.Context, word: str, regex: bool = False) -> None:
+    async def filter_add(self, ctx: commands.Context, *, word: str, regex: bool = False) -> None:
         guild = ctx.guild
         assert guild is not None
         if regex:
@@ -466,7 +503,7 @@ class FilterMixin(AntiRaidBase):
     @commands.guild_only()
     @moderator_only()
     @commands.has_guild_permissions(manage_guild=True)
-    async def filter_remove(self, ctx: commands.Context, word: str) -> None:
+    async def filter_remove(self, ctx: commands.Context, *, word: str) -> None:
         guild = ctx.guild
         assert guild is not None
         entry = await ngword.remove_by_value(self.bot.db, guild.id, word)
@@ -506,7 +543,7 @@ class FilterMixin(AntiRaidBase):
     @app_commands.describe(text="判定を試す文章（1000 文字まで）")
     @commands.guild_only()
     @moderator_only()
-    async def filter_test(self, ctx: commands.Context, text: str) -> None:
+    async def filter_test(self, ctx: commands.Context, *, text: str) -> None:
         guild = ctx.guild
         assert guild is not None
         if len(text) > ngword.MAX_TEST_CHARS:

@@ -251,9 +251,18 @@ class AntispamMixin(AntiRaidBase):
         ゆっくりした後続処理（通知・スローモード・AI 判定）まで待たせないよう、
         個人単位の判定が終わったらすぐ解除する。
         """
-        # NGワードフィルタ: 一致した投稿は NGワードの判定で処理し、通常のスパム判定へは回さない
-        # （フィルタが OFF・除外対象・一致なしなら False を返し、このまま下へ進む）。
-        if await self._ngword_review(message, settings):
+        # NGワードフィルタ: フィルタが OFF・除外対象・一致なしなら "none" で、このまま下へ進む。
+        # 一致しても、全体ドライラン中・削除のみのとき（"continue"）は投稿を履歴と時間窓に残し、
+        # スパムシグナルがあれば Heat 加算などへ続ける。Heat 加算・警告の実処置をしたとき
+        # （"stop"）だけ、同じ投稿で処置を重ねないようスパム判定を打ち切る（履歴・時間窓には残す）。
+        ngword_result = await self._ngword_review(message, settings)
+        if ngword_result == "stop":
+            assert message.guild is not None
+            channel_posts = self._channel_recent[(message.guild.id, message.channel.id)]
+            channel_posts.append(
+                antispam.ChannelPost(author_id=message.author.id, content=message.content, timestamp=now)
+            )
+            history.append((now, message.content))
             return
         # チャンネル履歴は待ち合わせの前に記録する（後から届いた投稿を先に処理したときに、
         # 時刻の順序と時間窓がずれないように）。自分の投稿は判定で同じ投稿者として除外される。
