@@ -263,6 +263,9 @@ class AntispamMixin(AntiRaidBase):
                 antispam.ChannelPost(author_id=message.author.id, content=message.content, timestamp=now)
             )
             history.append((now, message.content))
+            # 「判定中」の解除（後回しにした分散スパムの加算を含む）。呼び出し側の finally でも
+            # 呼ばれるが冪等なので、ここで明示的に呼んでおく。
+            await on_local_done()
             return
         # チャンネル履歴は待ち合わせの前に記録する（後から届いた投稿を先に処理したときに、
         # 時刻の順序と時間窓がずれないように）。自分の投稿は判定で同じ投稿者として除外される。
@@ -303,7 +306,9 @@ class AntispamMixin(AntiRaidBase):
             return
 
         # ローカルでも分散スパムでも検知しなかった投稿だけを AI へ回す。
-        if not clustered:
+        # NGワードに一致した投稿（delete・ドライランで通常のスパム判定へ続けたもの）は、
+        # 削除済みの可能性があるので AI 判定へは回さない。
+        if not clustered and ngword_result == "none":
             await self._ai_review(message, settings)
 
     async def _add_cross_heat(

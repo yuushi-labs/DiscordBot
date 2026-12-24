@@ -127,8 +127,8 @@ class FilterMixin(AntiRaidBase):
         記録は `detections`（ルール `ngword`）と詳細監査ログ（本文は保存しない）へ、
         通知は検知ログチャンネル（非公開のみ）へ行う。
         """
-        assert message.guild is not None
-        assert isinstance(message.author, discord.Member)
+        if message.guild is None or not isinstance(message.author, discord.Member) or message.author.bot:
+            return "none"
         guild = message.guild
         try:
             filter_settings = await ngword.get_settings(self.bot.db, guild.id)
@@ -139,8 +139,12 @@ class FilterMixin(AntiRaidBase):
             return "none"
         if self._excluded_channel(message.channel, filter_settings.excluded_channel_set):
             return "none"
-        excluded_roles = filter_settings.excluded_role_set
-        if excluded_roles and any(role.id in excluded_roles for role in message.author.roles):
+        author_role_ids = {role.id for role in message.author.roles}
+        if author_role_ids & filter_settings.excluded_role_set:
+            return "none"
+        # 呼び出し側（on_message / on_message_edit）でも確認しているが、将来の別経路から呼ばれても
+        # 管理者/Mod・荒らし対策の除外ロールが処置されないよう、この層でも確認する。
+        if author_role_ids & settings.exempt_role_set or member_is_moderator(message.author, settings):
             return "none"
         try:
             entries = await ngword.list_entries(self.bot.db, guild.id)
@@ -261,13 +265,14 @@ class FilterMixin(AntiRaidBase):
         # （検知の記録は毎回残る）。
         now = _monotonic()
         alert_key = (guild.id, message.author.id)
-        last = self._ngword_alert.get(alert_key)
-        if last is not None and now - last < tuning.NGWORD_ALERT_COOLDOWN_SECONDS:
-            return result
+        # クールダウンで通知を省くときも古い記録は掃除する（大量の別ユーザーで増え続けない）。
         if len(self._ngword_alert) > 2048:
             cutoff = now - tuning.NGWORD_ALERT_COOLDOWN_SECONDS
             for key in [key for key, stamp in self._ngword_alert.items() if stamp <= cutoff]:
                 self._ngword_alert.pop(key, None)
+        last = self._ngword_alert.get(alert_key)
+        if last is not None and now - last < tuning.NGWORD_ALERT_COOLDOWN_SECONDS:
+            return result
         self._ngword_alert[alert_key] = now
         embed = _ngword_alert_embed(
             message.author,
@@ -554,9 +559,20 @@ class FilterMixin(AntiRaidBase):
                 mention_author=False,
             )
             return
-        settings = await ngword.get_settings(self.bot.db, guild.id)
-        entries = await ngword.list_entries(self.bot.db, guild.id)
-        entry = ngword.match_entries(entries, text)
+        try:
+            settings = await ngword.get_settings(self.bot.db, guild.id)
+            entries = await ngword.list_entries(self.bot.db, guild.id)
+            entry = ngword.match_entries(entries, text)
+        except Exception:
+            logger.exception("NGワードの判定テストに失敗しました guild=%s", guild.id)
+            await ctx.reply(
+                embed=error_embed(
+                    "確認できませんでした",
+                    "NGワードの設定を読み込めませんでした。時間をおいてもう一度お試しください。",
+                ),
+                mention_author=False,
+            )
+            return
         normalized = ngword.normalize_preview(text)
         guild_settings: GuildSettings | None = None
         try:
