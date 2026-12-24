@@ -75,6 +75,20 @@ def _discord_time_iso(value: Any) -> str | None:
     return value.isoformat() if isinstance(value, datetime) else None
 
 
+def _owned_incident_keys(guild: discord.Guild, now: datetime) -> list[str]:
+    """Moriq が新たに設定してよい項目（Discord 側ですでに一時停止・制限されていないもの）。"""
+
+    def already_paused(value: Any) -> bool:
+        return isinstance(value, datetime) and value > now
+
+    owned: list[str] = []
+    if not already_paused(getattr(guild, "invites_paused_until", None)):
+        owned.append(lockdown.INCIDENT_ACTION_INVITES)
+    if not already_paused(getattr(guild, "dms_paused_until", None)):
+        owned.append(lockdown.INCIDENT_ACTION_DMS)
+    return owned
+
+
 async def _apply_panic_incident_actions(
     db: Any,
     guild: discord.Guild,
@@ -92,16 +106,30 @@ async def _apply_panic_incident_actions(
         return None, None
     hours = lockdown.coerce_incident_hours(getattr(settings, "panic_incident_actions_hours", None))
     now = datetime.now(UTC)
+    # Discord や管理者がすでに一時停止・DM 制限をしている項目は、Moriq の管理にしない
+    # （解除時に、Moriq が設定していない保護まで外さないため）。
+    owned = _owned_incident_keys(guild, now)
+    if not owned:
+        logger.info(
+            "招待の一時停止・DM 制限はすでに Discord 側で設定されているため、Moriq は変更しません guild=%s",
+            guild.id,
+        )
+        return None, None
     until = lockdown.incident_until(hours, now=now)
+    edit_kwargs: dict[str, Any] = {}
+    if lockdown.INCIDENT_ACTION_INVITES in owned:
+        edit_kwargs["invites_disabled_until"] = until
+    if lockdown.INCIDENT_ACTION_DMS in owned:
+        edit_kwargs["dms_disabled_until"] = until
     try:
-        await guild.edit(invites_disabled_until=until, dms_disabled_until=until)
+        await guild.edit(**edit_kwargs)
     except Exception as exc:  # noqa: BLE001 - フェイルセーフ: 他のロックは続ける
         reason = _describe_incident_error(exc)
         logger.warning("緊急ロックダウンの招待一時停止・DM 制限を適用できませんでした guild=%s: %s", guild.id, exc)
         return None, reason
     record = lockdown.IncidentActions(
-        applied=list(lockdown.INCIDENT_ACTION_KEYS),
-        pending=list(lockdown.INCIDENT_ACTION_KEYS),
+        applied=list(owned),
+        pending=list(owned),
         until=until.isoformat(),
         applied_at=now.isoformat(),
         actor_id=actor_id,
@@ -113,7 +141,12 @@ async def _apply_panic_incident_actions(
         saved = False
     if not saved:
         # 記録できないと解除のときに戻せなくなるため、Discord 側の制限をすぐ元に戻す。
-        await _clear_incident_actions(guild, list(lockdown.INCIDENT_ACTION_KEYS))
+        pending_left, cleanup_error = await _clear_incident_actions(guild, list(owned))
+        if pending_left:
+            return None, (
+                f"適用した記録を保存できず、元に戻すことにも失敗しました（{cleanup_error or '理由不明'}）。"
+                "Discord で招待の一時停止・DM 制限を確認してください"
+            )
         return None, "適用した記録を保存できなかったため、招待の一時停止・DM 制限を元に戻しました"
     return record, None
 
@@ -245,7 +278,13 @@ async def _release_lockdown(bot: DiscordBot, guild: discord.Guild) -> tuple[int,
             return 0, {}, False, None
         restored, remaining = await _restore_channels(guild, active.previous)
         record = active.incident_actions
-        if record.pending:
+        if record.pending and lockdown.incident_actions_expired(record):
+            # 期限が来ると Discord 側で自動的に解除される。権限が戻らなくても解除を詰まらせない。
+            record.pending = []
+            record.last_error = ""
+            record.cleared_at = datetime.now(UTC).isoformat()
+            await lockdown.set_incident_actions(bot.db, guild.id, started_at=active.started_at, incident_actions=record)
+        elif record.pending:
             pending_left, error = await _clear_incident_actions(guild, list(record.pending))
             record.pending = pending_left
             record.last_error = error or ""
@@ -288,6 +327,24 @@ async def _clear_incident_actions_for_guild(bot: DiscordBot, guild: discord.Guil
                 "channels_locked": bool(active is not None and active.previous),
             }
         record = active.incident_actions
+        if lockdown.incident_actions_expired(record):
+            # 期限切れの項目は Discord 側ですでに自動解除されている。待たせずに記録だけ閉じる。
+            cleared_expired = list(record.pending)
+            record.pending = []
+            record.last_error = ""
+            record.cleared_at = datetime.now(UTC).isoformat()
+            await lockdown.set_incident_actions(bot.db, guild.id, started_at=active.started_at, incident_actions=record)
+            channels_locked = bool(active.previous)
+            if not channels_locked:
+                await lockdown.finish(bot.db, guild.id, remaining={}, started_at=active.started_at, keep_active=False)
+            return {
+                "ok": True,
+                "nothing": False,
+                "expired": True,
+                "cleared": cleared_expired,
+                "pending": [],
+                "channels_locked": channels_locked,
+            }
         pending_before = list(record.pending)
         pending_left, error = await _clear_incident_actions(guild, pending_before)
         cleared = [key for key in pending_before if key not in pending_left]
@@ -362,6 +419,14 @@ class PanicPanelView(discord.ui.View):
         restored, remaining, finished, _panel_message_id, pending, error = await _release_lockdown_with_result(
             self.bot, interaction.guild
         )
+        if finished is False:
+            await interaction.edit_original_response(
+                embed=info_embed(
+                    "解除できませんでした",
+                    "ロックダウンは解除済みか、新しいロックダウンが始まっています。`/antiraid status` で確認してください。",
+                )
+            )
+            return
         await _record_incident_audit(
             self.bot.db,
             interaction.guild.id,
@@ -372,17 +437,10 @@ class PanicPanelView(discord.ui.View):
             result=(
                 f"チャンネル {restored} 件を復元"
                 + (" / 招待の一時停止・DM 制限を解除" if had_incident and not pending else "")
+                + (f" / 未解除: {_incident_labels(pending)}" if pending else "")
             ),
             error=error if pending else "",
         )
-        if finished is False:
-            await interaction.edit_original_response(
-                embed=info_embed(
-                    "解除できませんでした",
-                    "ロックダウンは解除済みか、新しいロックダウンが始まっています。`/antiraid status` で確認してください。",
-                )
-            )
-            return
         if remaining or pending:
             await interaction.edit_original_response(
                 embed=_release_failure_embed(
@@ -623,6 +681,14 @@ class PanicCommandsMixin(AntiRaidBase):
         restored, remaining, finished, panel_message_id, pending, error = await _release_lockdown_with_result(
             self.bot, ctx.guild
         )
+        if finished is False:
+            await ctx.send(
+                embed=info_embed(
+                    "解除できませんでした",
+                    "ロックダウンは解除済みか、新しいロックダウンが始まっています。`/antiraid status` で確認してください。",
+                )
+            )
+            return
         await _record_incident_audit(
             self.bot.db,
             ctx.guild.id,
@@ -633,17 +699,10 @@ class PanicCommandsMixin(AntiRaidBase):
             result=(
                 f"チャンネル {restored} 件を復元"
                 + (" / 招待の一時停止・DM 制限を解除" if had_incident and not pending else "")
+                + (f" / 未解除: {_incident_labels(pending)}" if pending else "")
             ),
             error=error if pending else "",
         )
-        if finished is False:
-            await ctx.send(
-                embed=info_embed(
-                    "解除できませんでした",
-                    "ロックダウンは解除済みか、新しいロックダウンが始まっています。`/antiraid status` で確認してください。",
-                )
-            )
-            return
         if panel_message_id is not None and not remaining and not pending:
             await view_state.delete(self.bot.db, panel_message_id)
         if remaining or pending:
@@ -780,6 +839,8 @@ class PanicCommandsMixin(AntiRaidBase):
             )
             if result.get("ok"):
                 message = f"Moriq が設定した{_incident_labels(result.get('cleared') or [])}を解除しました。"
+                if result.get("expired"):
+                    message += "\n（期限切れのため、Discord 側ではすでに解除されています）"
                 if result.get("channels_locked"):
                     message += "\nチャンネルのロックダウンは続いています（解除するには `/panic off`）。"
                 await ctx.send(embed=success_embed("追加アクションを解除しました", message))

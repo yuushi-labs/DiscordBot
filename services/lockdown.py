@@ -15,6 +15,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from services.database import Database
+from services.timeutil import parse_datetime
 
 # --- Discord 純正 Incident Actions（招待の一時停止・DM 制限） -----------------
 # Discord 側の上限は 24 時間。設定値・実行時のどちらでも 1〜24 時間に丸める。
@@ -77,6 +78,22 @@ def incident_until(hours: Any = INCIDENT_ACTIONS_DEFAULT_HOURS, *, now: datetime
 def incident_action_labels(keys: list[str] | tuple[str, ...]) -> list[str]:
     """Incident Actions の内部キーを日本語ラベルにする（未知のキーは捨てる）。"""
     return [INCIDENT_ACTION_LABELS[key] for key in keys if key in INCIDENT_ACTION_LABELS]
+
+
+def incident_actions_expired(record: IncidentActions, *, now: datetime | None = None) -> bool:
+    """記録した期限（`until`）を過ぎているか。
+
+    Discord の Incident Actions は期限で自動的に解除されるため、期限切れの項目は
+    もう Moriq が解除しなくてもよい（権限が戻らないまま解除が詰まるのを防ぐ）。
+    期限が読めない記録は「まだ有効」として扱う。
+    """
+    moment = parse_datetime(record.until) if record.until else None
+    if moment is None:
+        return False
+    current = now or datetime.now(UTC)
+    if current.tzinfo is None:
+        current = current.replace(tzinfo=UTC)
+    return moment <= current.astimezone(UTC)
 
 
 @dataclass(slots=True)

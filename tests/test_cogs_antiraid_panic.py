@@ -1026,3 +1026,140 @@ async def test_antiraid_status_shows_incident_actions_setting_and_pending(bot, d
     values = {field.name: field.value for field in ctx.reply.await_args.kwargs["embed"].fields}
     assert "ON（12時間）" in values["パニック時の追加アクション"]
     assert "招待の一時停止" in values["パニック時の追加アクション"]
+
+
+# --- Qodo レビュー反映（権利の境界・期限切れ・ロールバック・監査の順序） ------
+
+
+async def test_apply_does_not_claim_a_pause_discord_already_has(bot, db):
+    from datetime import UTC, datetime, timedelta
+    from types import SimpleNamespace
+
+    guild = _guild()
+    existing = datetime.now(UTC) + timedelta(hours=3)
+    guild.invites_paused_until = existing
+    guild.dms_paused_until = None
+    guild.edit = AsyncMock()
+    settings = SimpleNamespace(panic_incident_actions_enabled=True, panic_incident_actions_hours=12)
+    started = await lockdown.begin(db, GUILD, {"11": True})
+    assert started is not None
+    record, error = await antiraid_module._apply_panic_incident_actions(
+        db, guild, settings, started_at=started.started_at, actor_id=1
+    )
+    assert error is None and record is not None
+    kwargs = guild.edit.await_args.kwargs
+    assert set(kwargs) == {"dms_disabled_until"}  # すでに一時停止中の招待は触らない
+    assert record.applied == ["dms"] and record.pending == ["dms"]
+
+
+async def test_apply_skips_when_discord_already_paused_both(bot, db):
+    from datetime import UTC, datetime, timedelta
+    from types import SimpleNamespace
+
+    guild = _guild()
+    existing = datetime.now(UTC) + timedelta(hours=3)
+    guild.invites_paused_until = existing
+    guild.dms_paused_until = existing
+    guild.edit = AsyncMock()
+    settings = SimpleNamespace(panic_incident_actions_enabled=True, panic_incident_actions_hours=12)
+    started = await lockdown.begin(db, GUILD, {"11": True})
+    assert started is not None
+    record, error = await antiraid_module._apply_panic_incident_actions(
+        db, guild, settings, started_at=started.started_at
+    )
+    assert (record, error) == (None, None)
+    guild.edit.assert_not_awaited()
+
+
+async def test_apply_reports_when_saving_and_rollback_both_fail(bot, db):
+    from types import SimpleNamespace
+
+    guild = _guild()
+    guild.edit = AsyncMock(side_effect=[None, discord.Forbidden(MagicMock(status=403), "Missing Access")])
+    settings = SimpleNamespace(panic_incident_actions_enabled=True, panic_incident_actions_hours=12)
+    started = await lockdown.begin(db, GUILD, {"11": True})
+    assert started is not None
+    original = antiraid_module.lockdown.set_incident_actions
+    antiraid_module.lockdown.set_incident_actions = AsyncMock(return_value=False)
+    try:
+        record, error = await antiraid_module._apply_panic_incident_actions(
+            db, guild, settings, started_at=started.started_at
+        )
+    finally:
+        antiraid_module.lockdown.set_incident_actions = original
+    assert record is None
+    assert "元に戻すことにも失敗" in (error or "")
+    assert guild.edit.await_count == 2
+
+
+async def test_release_clears_expired_incident_record_without_discord_call(bot, db):
+    guild = _guild([_channel(11)])
+    await lockdown.begin(db, GUILD, {"11": True})
+    started = await lockdown.get_active(db, GUILD)
+    assert started is not None
+    expired = lockdown.IncidentActions(
+        applied=["invites", "dms"],
+        pending=["invites", "dms"],
+        until="2020-01-01T00:00:00+00:00",
+        applied_at="2019-12-31T00:00:00+00:00",
+    )
+    await lockdown.set_incident_actions(db, GUILD, started_at=started.started_at, incident_actions=expired)
+    guild.edit = AsyncMock(side_effect=discord.Forbidden(MagicMock(status=403), "Missing Access"))
+    restored, remaining, finished, _panel, pending, error = await antiraid_module._release_lockdown_with_result(
+        bot, guild
+    )
+    assert (restored, remaining, finished, pending, error) == (1, {}, True, [], "")
+    guild.edit.assert_not_awaited()
+    assert await lockdown.get_active(db, GUILD) is None
+
+
+async def test_manual_clear_closes_expired_record_without_discord_call(bot, db):
+    guild = _guild()
+    guild.edit = AsyncMock(side_effect=discord.Forbidden(MagicMock(status=403), "Missing Access"))
+    await lockdown.begin(db, GUILD, {"11": True})
+    started = await lockdown.get_active(db, GUILD)
+    assert started is not None
+    expired = lockdown.IncidentActions(
+        applied=["dms"],
+        pending=["dms"],
+        until="2020-01-01T00:00:00+00:00",
+        applied_at="2019-12-31T00:00:00+00:00",
+    )
+    await lockdown.set_incident_actions(db, GUILD, started_at=started.started_at, incident_actions=expired)
+    cog = _cog(bot)
+    ctx = _ctx(db=db, guild=guild)
+    await cog.panic_incident.callback(cog, ctx, "clear", None)
+    embed = ctx.send.await_args.kwargs["embed"]
+    assert embed.title == "追加アクションを解除しました"
+    assert "期限切れ" in (embed.description or "")
+    guild.edit.assert_not_awaited()
+    active = await lockdown.get_active(db, GUILD)
+    assert active is not None and active.incident_actions.pending == []
+
+
+async def test_panic_off_writes_no_release_audit_when_nothing_is_active(bot, db):
+    from services import logging as audit_service
+
+    await audit_service.save_config(db, GUILD, enabled=True, log_channel_id=999)
+    cog = _cog(bot)
+    ctx = _ctx(db=db)
+    await cog.panic_off.callback(cog, ctx)
+    assert ctx.send.await_args.kwargs["embed"].title == "解除できませんでした"
+    cursor = await db.conn.execute("SELECT COUNT(*) AS n FROM audit_log_events WHERE guild_id = ?", (GUILD,))
+    row = await cursor.fetchone()
+    await cursor.close()
+    assert row["n"] == 0
+
+
+async def test_panic_panel_writes_no_release_audit_when_nothing_is_active(bot, db):
+    from services import logging as audit_service
+
+    await audit_service.save_config(db, GUILD, enabled=True, log_channel_id=999)
+    view = antiraid_module.PanicPanelView(bot)
+    interaction = _interaction(db=db)
+    await _press(view, 0, interaction)
+    assert interaction.edit_original_response.await_args.kwargs["embed"].title == "解除できませんでした"
+    cursor = await db.conn.execute("SELECT COUNT(*) AS n FROM audit_log_events WHERE guild_id = ?", (GUILD,))
+    row = await cursor.fetchone()
+    await cursor.close()
+    assert row["n"] == 0

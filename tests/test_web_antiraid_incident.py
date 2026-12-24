@@ -281,3 +281,66 @@ def test_antiraid_page_shows_live_status_error_without_failing(seeded, bridge): 
         page = client.get(f"/guilds/{GOOD_GUILD}/antiraid")
         assert page.status_code == 200
         assert "Discord での状態を取得できませんでした" in page.text
+
+
+def test_antiraid_status_lookup_times_out_without_blocking_page(seeded, bridge, monkeypatch):  # noqa: F811
+    import asyncio
+
+    from web.routes import antiraid as antiraid_routes
+
+    bot_bridge.set_snapshot({"ready": True, "gateway_connected": True, "guilds": [], "latency_ms": 5})
+    bot_bridge.set_gateway_connected(True)
+
+    async def slow_runner(name: str, payload: dict) -> dict:
+        if name == "antiraid.incident_status":
+            await asyncio.sleep(0.2)
+            return {"ok": True, "invites_paused_until": None, "dms_paused_until": None}
+        return {"ok": False, "reason": "unknown"}
+
+    monkeypatch.setattr(antiraid_routes, "INCIDENT_STATUS_TIMEOUT_SECONDS", 0.01)
+    bot_bridge.set_action_runner(slow_runner)
+    with TestClient(_app(seeded)) as client:
+        login(client)
+        page = client.get(f"/guilds/{GOOD_GUILD}/antiraid")
+        assert page.status_code == 200
+        assert "Discord の状態取得がタイムアウトしました" in page.text
+
+
+def test_antiraid_unpanic_partial_records_failure_reason_in_audit(seeded, bridge):  # noqa: F811
+    _with_db(seeded, _seed_pending)
+
+    async def runner(name: str, payload: dict) -> dict:
+        if name == "antiraid.unpanic":
+            return {
+                "ok": False,
+                "partial": True,
+                "restored": 0,
+                "remaining": 0,
+                "incident_pending": ["invites", "dms"],
+                "reason": "招待の一時停止・DM 制限を解除できませんでした: Bot に権限がありません。",
+            }
+        return {"ok": False, "reason": "unknown"}
+
+    bot_bridge.set_action_runner(runner)
+    with TestClient(_app(seeded)) as client:
+        me = login(client)
+        response = client.post(
+            f"/guilds/{GOOD_GUILD}/antiraid/unpanic",
+            data={"csrf": me["csrf"]},
+            follow_redirects=False,
+        )
+        assert response.status_code == 302
+        assert "error=" in response.headers["location"]
+
+    async def read_detail(db: Database) -> str:
+        cursor = await db.conn.execute(
+            "SELECT detail FROM dashboard_audit_logs WHERE guild_id = ? AND action = 'antiraid.unpanic' ORDER BY id DESC",
+            (GOOD_GUILD,),
+        )
+        row = await cursor.fetchone()
+        await cursor.close()
+        return str(row["detail"]) if row is not None else ""
+
+    detail = _with_db(seeded, read_detail)
+    assert "招待停止・DM 制限: 未解除 招待の一時停止・DM 制限" in detail
+    assert "Bot に権限がありません" in detail

@@ -6,6 +6,7 @@ Discord の `/panic`・`/antiraid`・`/antibot` と同じ情報を画面でも�
 
 from __future__ import annotations
 
+import asyncio
 from typing import Any
 from urllib.parse import quote
 
@@ -18,6 +19,9 @@ from web.auth import Session
 from web.deps import WebDeps
 from web.redirects import _redirect
 from web.route_helpers import ADMIN_ONLY_ERROR, can_manage_server, record_module_change, run_bot_action
+
+# Discord 側の現在値を取りに行く Bot アクションを待つ上限（秒）。固まっても画面は表示する。
+INCIDENT_STATUS_TIMEOUT_SECONDS = 2.0
 
 # `bot_guard_events.kind` の表示名（`services/bot_guard.py` の定数と対応）。
 KIND_LABELS: dict[str, str] = {
@@ -86,7 +90,13 @@ def create_router(deps: WebDeps) -> APIRouter:
         incident_live: dict[str, Any] | None = None
         incident_live_error: str | None = None
         if bot_online and bot_bridge.has_action_runner():
-            status_result = await run_bot_action("antiraid.incident_status", {"guild_id": guild_id})
+            try:
+                status_result = await asyncio.wait_for(
+                    run_bot_action("antiraid.incident_status", {"guild_id": guild_id}),
+                    timeout=INCIDENT_STATUS_TIMEOUT_SECONDS,
+                )
+            except TimeoutError:
+                status_result = {"ok": False, "reason": "Discord の状態取得がタイムアウトしました。"}
             if status_result.get("ok"):
                 incident_live = {
                     "invites_paused_until": status_result.get("invites_paused_until"),
@@ -211,6 +221,9 @@ def create_router(deps: WebDeps) -> APIRouter:
                             [str(key) for key in result.get("incident_pending") or []]
                         )
                         partial_changes.append("招待停止・DM 制限: 未解除 " + ("・".join(pending_labels) or "あり"))
+                    reason_text = str(result.get("reason") or "")
+                    if reason_text:
+                        partial_changes.append(f"理由: {reason_text}")
                     await record_module_change(
                         database,
                         guild_id,

@@ -2144,11 +2144,11 @@ Web ダッシュボードからの同じチェックリスト表示、機能ご�
 
 - **既定 OFF・ギルド単位の opt-in**: `guild_settings.panic_incident_actions_enabled`（既定 `False`）と `guild_settings.panic_incident_actions_hours`（1〜24 時間・既定 24 時間）。ON のギルドでは、緊急ロックダウンの開始時に全チャンネルの `@everyone` の送信停止とあわせて、招待の一時停止とメンバーへの DM 制限を設定する。
 - **期限は最大 24 時間にクランプ**: Discord の上限に合わせ、設定値・実行時の両方で 1〜24 時間に丸める（`lockdown.coerce_incident_hours()`・`lockdown.incident_until()`）。期限が来ると Discord 側で自動的に解除される。
-- **解除は Moriq が設定した分だけ**: `lockdowns.incident_actions`（JSON）に、そのロックダウンで Moriq が適用した項目（`invites` / `dms`）・期限・未解除の項目・直近の失敗理由を記録し、`/panic off`・解除パネル・Web の解除では、未解除の項目だけを `None` で戻す（Discord が独自に一時停止した分は触らない）。解除で戻せなかった項目は `pending` に残し、もう一度実行すると再試行する。チャンネルは戻せて Incident Actions だけ残った場合も、再試行できるようロックダウンを有効なまま保持する。
-- **フェイルセーフ**: Bot の権限不足（`Forbidden`）や HTTP エラーでも、チャンネルのロック・解除は止めず、警告ログと応答（Embed / Web のエラー表示）に失敗理由を明記する。適用できた記録を保存できなかった場合は、Discord 側の制限をすぐ元に戻す。
+- **解除は Moriq が設定した分だけ**: `lockdowns.incident_actions`（JSON）に、そのロックダウンで Moriq が適用した項目（`invites` / `dms`）・期限・未解除の項目・直近の失敗理由を記録し、`/panic off`・解除パネル・Web の解除では、未解除の項目だけを `None` で戻す。開始時に Discord や管理者がすでに一時停止・DM 制限している項目は Moriq の管理にせず、新しく設定した項目だけを記録する。解除で戻せなかった項目は `pending` に残し、もう一度実行すると再試行する。チャンネルは戻せて Incident Actions だけ残った場合も、再試行できるようロックダウンを有効なまま保持する。記録した期限（`until`）を過ぎた項目は Discord 側で自動解除されているため、権限が戻らない場合でも解除を詰まらせず記録だけ閉じる（`lockdown.incident_actions_expired()`）。
+- **フェイルセーフ**: Bot の権限不足（`Forbidden`）や HTTP エラーでも、チャンネルのロック・解除は止めず、警告ログと応答（Embed / Web のエラー表示）に失敗理由を明記する。適用できた記録を保存できなかった場合は、Discord 側の制限をすぐ元に戻し、元に戻すことにも失敗したときはその旨と Discord での確認を案内する。
 - **コマンドと Web の両方**（「コマンドでできることはダッシュボードでも」）:
   - Discord: `/panic incident status`（設定・Discord 側の現在値・未解除項目）/ `on` / `off` / `hours <1〜24>` / `clear`（手動解除。チャンネルのロックは触らない）。`/panic on` の確認 Embed と `/antiraid status` にも状態を表示する。いずれも `manage_guild` が必要。
-  - Web: `/guilds/{id}/antiraid` に設定（ON/OFF・期限）・Discord 側の状態・Moriq が設定した未解除項目・手動解除ボタンを追加する（`POST /guilds/{id}/antiraid/incident-settings`・`POST /guilds/{id}/antiraid/incident-clear`。CSRF・`manage_guild`・確認ダイアログ・監査ログ付き）。Bot 起動中は Bot アクション `antiraid.incident_status` / `antiraid.incident_clear` で実状態を取得・解除する。
+  - Web: `/guilds/{id}/antiraid` に設定（ON/OFF・期限）・Discord 側の状態・Moriq が設定した未解除項目・手動解除ボタンを追加する（`POST /guilds/{id}/antiraid/incident-settings`・`POST /guilds/{id}/antiraid/incident-clear`。CSRF・`manage_guild`・確認ダイアログ・監査ログ付き）。Bot 起動中は Bot アクション `antiraid.incident_status` / `antiraid.incident_clear` で実状態を取得・解除する（状態取得は 2 秒でタイムアウトして画面は表示する）。
 - **監査ログ**: 変更者・理由・実行結果・失敗理由を記録する（Web は `dashboard_audit_logs` と詳細監査ログ、Discord は詳細監査ログが ON のギルドで `antiraid_panic` / `settings_update`）。
 - **スキーマ v33**: `guild_settings.panic_incident_actions_enabled` / `panic_incident_actions_hours`、`lockdowns.incident_actions` を追加（テーブル数は 66 のまま）。実装は `services/lockdown.py`・`services/guild_settings.py`・`cogs/antiraid/panic.py`・`main.py`（Web アクション）・`web/routes/antiraid.py`・`web/templates/antiraid.html`。
 

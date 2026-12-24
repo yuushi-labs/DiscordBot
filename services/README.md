@@ -1017,6 +1017,7 @@
 | `coerce_incident_hours(value, *, default)` | Incident Actions の有効時間（時間）を 1〜24 に丸める（整数でなければ `ValueError`） |
 | `incident_until(hours, *, now)` | 今から指定時間後（最大 24 時間）の aware な UTC 日時を返す |
 | `incident_action_labels(keys)` | Incident Actions の内部キー（`invites` / `dms`）を日本語ラベルにする |
+| `incident_actions_expired(record, *, now)` | 記録した期限（`until`）を過ぎているか（期限切れは Discord 側で自動解除済みとして扱い、解除を詰まらせない） |
 
 ## services/update.py — 自己更新（`/update` 用）
 
