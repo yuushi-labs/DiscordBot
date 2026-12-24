@@ -17,7 +17,13 @@ from services.database import Database, clamp_limit
 from services.revision import RevisionConflict, current_revision, normalize_revision
 
 MODES: tuple[str, ...] = ("single", "multi")
+# 操作方式: `select`（1 つのセレクトにロールをまとめる）と `button`（ロールごとに 1 ボタン）。
+# 既存のパネルは `select` で移行する。
+STYLES: tuple[str, ...] = ("select", "button")
+STYLE_LABELS: dict[str, str] = {"select": "セレクト式", "button": "ボタン式"}
 MAX_ROLES = 25
+# ボタン式は 1 行 5 個・最大 4 行（20 個）。5 行目は「表示を更新」「所持ロール確認」に使う。
+MAX_BUTTON_ROLES = 20
 MAX_TITLE = 256
 MAX_DESCRIPTION = 2000
 # 専用 ID は 6 桁まで（スラッシュのオートコンプリートで入力しやすい長さに留める）。
@@ -38,6 +44,9 @@ class RolePanel:
     description: str = ""
     mode: str = "multi"
     role_ids: list[int] = field(default_factory=list)
+    style: str = "select"
+    # 設定を変更するたびに +1 する楽観ロックの世代（`revision` 列）。
+    revision: int = 0
     created_at: str = ""
     updated_at: str = ""
     # ギルド内で一意な短縮 ID（Embed 左下に表示し、コマンドの `panel_id` に使う）。
@@ -75,6 +84,8 @@ def _row(row) -> RolePanel:
         description=str(row["description"] or ""),
         mode=str(row["mode"]),
         role_ids=_parse_ids(row["role_ids"]),
+        style=_safe_style(row["style"]),
+        revision=_safe_revision(row["revision"]),
         created_at=str(row["created_at"]),
         updated_at=str(row["updated_at"] or row["created_at"]),
         short_id=int(row["short_id"]),
@@ -108,11 +119,42 @@ def _short_id_value(text: str) -> int | None:
     return value if 1 <= value <= MAX_SHORT_ID else None
 
 
+def _safe_style(value: object) -> str:
+    """保存済みの操作方式を `select` / `button` に倒す（壊れた値は既定の `select`）。"""
+    text = str(value or "").strip().lower()
+    return text if text in STYLES else "select"
+
+
+def _safe_revision(value: object) -> int:
+    if isinstance(value, bool):
+        return 0
+    try:
+        number = int(str(value))
+    except (TypeError, ValueError):
+        return 0
+    return number if number >= 0 else 0
+
+
 def validate_mode(mode: str) -> str:
     value = (mode or "").strip().lower()
     if value not in MODES:
         raise ValueError("モードは `single`（1 つだけ）か `multi`（複数可）で指定してください。")
     return value
+
+
+def validate_style(style: str | None) -> str:
+    value = (style or "select").strip().lower()
+    if value not in STYLES:
+        raise ValueError("表示形式は `select`（セレクト式）か `button`（ボタン式）で指定してください。")
+    return value
+
+
+def check_style_capacity(style: str, role_ids: list[int]) -> None:
+    """操作方式に対してロールが多すぎないか検証する（ボタン式は 20 個まで）。"""
+    if style == "button" and len(role_ids) > MAX_BUTTON_ROLES:
+        raise ValueError(
+            f"ボタン式のパネルに設定できるロールは {MAX_BUTTON_ROLES} 個までです（いま {len(role_ids)} 個）。"
+        )
 
 
 def clean_title(title: str) -> str:
@@ -166,8 +208,12 @@ async def create_panel(
     description: str = "",
     mode: str = "multi",
     role_ids: list[int],
+    style: str = "select",
 ) -> RolePanel:
     now = _now()
+    validated_style = validate_style(style)
+    normalized_roles = normalize_role_ids(role_ids)
+    check_style_capacity(validated_style, normalized_roles)
     panel = RolePanel(
         message_id=int(message_id),
         guild_id=int(guild_id),
@@ -175,7 +221,8 @@ async def create_panel(
         title=clean_title(title),
         description=clean_description(description),
         mode=validate_mode(mode),
-        role_ids=normalize_role_ids(role_ids),
+        role_ids=normalized_roles,
+        style=validated_style,
         created_at=now,
         updated_at=now,
     )
@@ -192,8 +239,9 @@ async def create_panel(
         await conn.execute(
             """
             INSERT INTO rolepanel_panels
-                (message_id, guild_id, channel_id, short_id, title, description, mode, role_ids, created_at, updated_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                (message_id, guild_id, channel_id, short_id, title, description, mode, role_ids, style,
+                 revision, created_at, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)
             ON CONFLICT(message_id) DO UPDATE SET
                 guild_id = excluded.guild_id,
                 channel_id = excluded.channel_id,
@@ -202,6 +250,8 @@ async def create_panel(
                 description = excluded.description,
                 mode = excluded.mode,
                 role_ids = excluded.role_ids,
+                style = excluded.style,
+                revision = rolepanel_panels.revision + 1,
                 updated_at = excluded.updated_at
             """,
             (
@@ -213,6 +263,7 @@ async def create_panel(
                 panel.description,
                 panel.mode,
                 json.dumps(panel.role_ids),
+                panel.style,
                 panel.created_at,
                 panel.updated_at,
             ),
@@ -411,11 +462,13 @@ async def add_roles(
         if panel is None or (guild_id is not None and panel.guild_id != int(guild_id)):
             return None
         panel.role_ids = normalize_role_ids([*panel.role_ids, *role_ids])
+        check_style_capacity(panel.style, panel.role_ids)
         if problem := await role_conflicts.conflict_problem(db, panel.guild_id, "panel_role_ids", panel.role_ids):
             raise ValueError(problem)
         panel.updated_at = _now()
+        panel.revision += 1
         await conn.execute(
-            "UPDATE rolepanel_panels SET role_ids = ?, updated_at = ? WHERE message_id = ?",
+            "UPDATE rolepanel_panels SET role_ids = ?, revision = revision + 1, updated_at = ? WHERE message_id = ?",
             (json.dumps(panel.role_ids), panel.updated_at, panel.message_id),
         )
     return panel
@@ -435,11 +488,28 @@ async def remove_roles(
             raise ValueError("ロールをすべて外すことはできません。パネルを削除する場合はメッセージを削除してください。")
         panel.role_ids = remaining
         panel.updated_at = _now()
+        panel.revision += 1
         await conn.execute(
-            "UPDATE rolepanel_panels SET role_ids = ?, updated_at = ? WHERE message_id = ?",
+            "UPDATE rolepanel_panels SET role_ids = ?, revision = revision + 1, updated_at = ? WHERE message_id = ?",
             (json.dumps(panel.role_ids), panel.updated_at, panel.message_id),
         )
     return panel
+
+
+def revision_matches(panel: RolePanel, expect_revision: object, expect_updated_at: str | None) -> bool:
+    """楽観ロックの期待値が今のパネルと一致するか。
+
+    `expect_revision` は整数の世代（`panel.revision`）を基本とする。旧クライアントが
+    `updated_at` の ISO 文字列を送ってくる場合も受け付け、`expect_updated_at` も引き続き照合する。
+    """
+    if expect_revision is not None:
+        text = str(expect_revision).strip()
+        if text.isdecimal():
+            if int(text) != int(panel.revision):
+                return False
+        elif normalize_revision(expect_revision) != current_revision(panel.updated_at):
+            return False
+    return expect_updated_at is None or normalize_revision(expect_updated_at) == current_revision(panel.updated_at)
 
 
 async def update_panel(
@@ -451,8 +521,10 @@ async def update_panel(
     description: str | None = None,
     mode: str | None = None,
     role_ids: list[int] | None = None,
+    style: str | None = None,
     expect_role_ids: list[int] | None = None,
     expect_updated_at: str | None = None,
+    expect_revision: object = None,
     audit: dict[str, object] | None = None,
 ) -> RolePanel | None:
     """パネルの設定を編集する（渡した項目だけ変える。専用 ID は変わらない）。
@@ -473,14 +545,16 @@ async def update_panel(
                 "他の操作でパネルのロールが変更されました。最新の内容を読み直してから、もう一度保存してください"
                 "（Bot は `/rolepanel edit` を開き直してください）。"
             )
-        if expect_updated_at is not None and normalize_revision(expect_updated_at) != current_revision(
-            panel.updated_at
-        ):
+        if not revision_matches(panel, expect_revision, expect_updated_at):
             raise RevisionConflict("他の人が先にパネルを保存しました。最新の内容を確認して、もう一度保存してください。")
+        if style is not None:
+            panel.style = validate_style(style)
         if role_ids is not None:
             panel.role_ids = normalize_role_ids(role_ids)
+            check_style_capacity(panel.style, panel.role_ids)
             if problem := await role_conflicts.conflict_problem(db, panel.guild_id, "panel_role_ids", panel.role_ids):
                 raise ValueError(problem)
+        check_style_capacity(panel.style, panel.role_ids)
         if title is not None:
             panel.title = clean_title(title)
         if description is not None:
@@ -488,14 +562,16 @@ async def update_panel(
         if mode is not None:
             panel.mode = validate_mode(mode)
         panel.updated_at = _now()
+        panel.revision += 1
         await conn.execute(
-            "UPDATE rolepanel_panels SET title = ?, description = ?, mode = ?, role_ids = ?, updated_at = ?"
-            " WHERE message_id = ?",
+            "UPDATE rolepanel_panels SET title = ?, description = ?, mode = ?, role_ids = ?, style = ?,"
+            " revision = revision + 1, updated_at = ? WHERE message_id = ?",
             (
                 panel.title,
                 panel.description,
                 panel.mode,
                 json.dumps(panel.role_ids),
+                panel.style,
                 panel.updated_at,
                 panel.message_id,
             ),

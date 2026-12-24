@@ -10,7 +10,7 @@ from fastapi.responses import HTMLResponse
 
 from services import bot_bridge, role_validation
 from services import rolepanel as rolepanel_service
-from services.revision import RevisionConflict, current_revision, normalize_revision
+from services.revision import RevisionConflict
 from web.auth import Session
 from web.deps import WebDeps
 from web.helpers import _extra_role_options, _form_id_list, _snapshot_channel_map, _snapshot_role_map
@@ -29,6 +29,7 @@ def create_router(deps: WebDeps) -> APIRouter:
     render = deps.render
 
     ROLE_PANEL_MODE_LABELS = {"single": "1 つだけ選べる", "multi": "複数選べる"}
+    ROLE_PANEL_STYLE_LABELS = rolepanel_service.STYLE_LABELS
 
     ROLE_PANEL_LIST_LIMIT = 100
 
@@ -65,6 +66,9 @@ def create_router(deps: WebDeps) -> APIRouter:
                     "description": panel.description,
                     "mode": panel.mode,
                     "mode_label": ROLE_PANEL_MODE_LABELS.get(panel.mode, panel.mode),
+                    "style": panel.style,
+                    "style_label": ROLE_PANEL_STYLE_LABELS.get(panel.style, panel.style),
+                    "revision": panel.revision,
                     "role_ids": list(panel.role_ids),
                     "roles": role_views,
                     "role_count": len(panel.role_ids),
@@ -94,6 +98,8 @@ def create_router(deps: WebDeps) -> APIRouter:
             can_manage=role_validation.can_change_role_settings(guild, dev=session.dev),
             can_distribute=role_validation.can_assign_role_hierarchy(guild, dev=session.dev),
             mode_labels=ROLE_PANEL_MODE_LABELS,
+            style_labels=ROLE_PANEL_STYLE_LABELS,
+            max_button_roles=rolepanel_service.MAX_BUTTON_ROLES,
             saved=request.query_params.get("saved"),
             deleted=request.query_params.get("deleted"),
             error=request.query_params.get("error"),
@@ -122,6 +128,7 @@ def create_router(deps: WebDeps) -> APIRouter:
             title = rolepanel_service.clean_title(str(form.get("title") or ""))
             description = rolepanel_service.clean_description(str(form.get("description") or ""))
             mode = rolepanel_service.validate_mode(str(form.get("mode") or panel.mode))
+            style = rolepanel_service.validate_style(str(form.get("style") or panel.style))
             roles_submitted = form.get("roles_present") not in (None, "")
             new_role_ids = _form_id_list(form, "role_ids", field_name="ロール")
         except ValueError as error:
@@ -131,7 +138,7 @@ def create_router(deps: WebDeps) -> APIRouter:
                 f"{back}?error={quote('ロールを 1 つ以上選んでください。パネル自体を消すには「パネルを削除」を使ってください。')}"
             )
         roles_changed = roles_submitted and not role_validation.ids_equal(new_role_ids, panel.role_ids)
-        text_changed = (title, description, mode) != (panel.title, panel.description, panel.mode)
+        text_changed = (title, description, mode, style) != (panel.title, panel.description, panel.mode, panel.style)
         if not roles_changed and not text_changed:
             return _redirect(f"{back}?saved=unchanged")
         if text_changed and not role_validation.can_change_role_settings(guild, dev=session.dev):
@@ -146,6 +153,10 @@ def create_router(deps: WebDeps) -> APIRouter:
             problems = role_validation.grant_role_problems(bot_bridge.find_guild(guild_id), new_role_ids)
             if problems:
                 return _redirect(f"{back}?error={quote('ロールを変更できません: ' + ' / '.join(problems))}")
+        if style == "button" and len(new_role_ids) > rolepanel_service.MAX_BUTTON_ROLES:
+            return _redirect(
+                f"{back}?error={quote(f'ボタン式のパネルに設定できるロールは {rolepanel_service.MAX_BUTTON_ROLES} 個までです。')}"
+            )
         try:
             updated = await rolepanel_service.update_panel(
                 database,
@@ -154,10 +165,11 @@ def create_router(deps: WebDeps) -> APIRouter:
                 title=title,
                 description=description,
                 mode=mode,
+                style=style,
                 role_ids=new_role_ids if roles_changed else None,
                 # 検証に使った一覧を渡し、読み取りから書き込みまでの同時編集（ロール変更を含む）を検知する。
                 expect_role_ids=list(panel.role_ids),
-                expect_updated_at=normalize_revision(form.get("revision")),
+                expect_revision=form.get("revision") if form.get("revision") not in (None, "") else panel.revision,
                 audit={
                     "actor": session.name,
                     "action": "rolepanel.update",
@@ -172,12 +184,14 @@ def create_router(deps: WebDeps) -> APIRouter:
                             "title": panel.title,
                             "description": panel.description,
                             "mode": panel.mode,
+                            "style": panel.style,
                             "role_ids": list(panel.role_ids),
                         },
                         "changes": {
                             "title": title,
                             "description": description,
                             "mode": mode,
+                            "style": style,
                             "role_ids": new_role_ids if roles_changed else list(panel.role_ids),
                         },
                     },
@@ -188,7 +202,7 @@ def create_router(deps: WebDeps) -> APIRouter:
             deps.set_conflict_retry(
                 request,
                 payload,
-                revision=current_revision(latest.updated_at if latest is not None else panel.updated_at),
+                revision=str(latest.revision if latest is not None else panel.revision),
                 message=str(error),
             )
             raise HTTPException(status_code=409, detail=str(error)) from error
@@ -234,6 +248,7 @@ def create_router(deps: WebDeps) -> APIRouter:
                     "message_id": panel.message_id,
                     "channel_id": panel.channel_id,
                     "title": panel.title,
+                    "style": panel.style,
                     "role_ids": list(panel.role_ids),
                 },
             },

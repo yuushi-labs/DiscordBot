@@ -38,13 +38,18 @@ class CreateCommandsMixin(RolePanelGroupMixin):
         roles="付与するロール（メンション・ID・ロール名をカンマかスペース区切り）。省略すると選択メニューを表示します",
         description="パネルの説明文（任意）",
         mode="single は 1 つだけ、multi は複数選択できます",
+        style="select はセレクト式、button はロールごとに 1 ボタン（ボタン式は 20 個まで）",
         channel="投稿先のチャンネル（省略すると実行したチャンネル）",
     )
     @app_commands.choices(
         mode=[
             app_commands.Choice(name="single（1 つだけ）", value="single"),
             app_commands.Choice(name="multi（複数可）", value="multi"),
-        ]
+        ],
+        style=[
+            app_commands.Choice(name="セレクト式 (select)", value="select"),
+            app_commands.Choice(name="ボタン式 (button)", value="button"),
+        ],
     )
     @commands.has_guild_permissions(manage_roles=True)
     @commands.bot_has_guild_permissions(manage_roles=True)
@@ -55,6 +60,7 @@ class CreateCommandsMixin(RolePanelGroupMixin):
         roles: str | None = None,
         description: str | None = None,
         mode: str = "multi",
+        style: str = "select",
         channel: discord.TextChannel | None = None,
     ) -> None:
         guild = ctx.guild
@@ -63,6 +69,7 @@ class CreateCommandsMixin(RolePanelGroupMixin):
             title = rolepanel_service.clean_title(title)
             description = rolepanel_service.clean_description(description)
             mode = rolepanel_service.validate_mode(mode)
+            style = rolepanel_service.validate_style(style)
         except ValueError as error:
             await ctx.reply(embed=error_embed("設定を確認してください", str(error)), mention_author=False)
             return
@@ -84,7 +91,9 @@ class CreateCommandsMixin(RolePanelGroupMixin):
             return
 
         if roles is None:
-            await self._show_role_picker(ctx, title=title, description=description or "", mode=mode, channel=target)
+            await self._show_role_picker(
+                ctx, title=title, description=description or "", mode=mode, channel=target, style=style
+            )
             return
 
         resolved, missing = parse_role_ids(roles, guild)
@@ -101,7 +110,8 @@ class CreateCommandsMixin(RolePanelGroupMixin):
             )
             return
         try:
-            rolepanel_service.normalize_role_ids([role.id for role in resolved])
+            resolved_ids = rolepanel_service.normalize_role_ids([role.id for role in resolved])
+            rolepanel_service.check_style_capacity(style, resolved_ids)
         except ValueError as error:
             await ctx.reply(embed=error_embed("設定を確認してください", str(error)), mention_author=False)
             return
@@ -125,6 +135,7 @@ class CreateCommandsMixin(RolePanelGroupMixin):
             description=description,
             mode=mode,
             role_ids=[role.id for role in resolved],
+            style=style,
         )
         if panel is None:
             await ctx.reply(
@@ -149,6 +160,7 @@ class CreateCommandsMixin(RolePanelGroupMixin):
         description: str,
         mode: str,
         channel: discord.TextChannel,
+        style: str = "select",
     ) -> None:
         """ロールを省略した `create` で、実行した人だけに見えるロール選択メニューを出す。"""
         if ctx.interaction is None:
@@ -170,11 +182,13 @@ class CreateCommandsMixin(RolePanelGroupMixin):
             description=description,
             mode=mode,
             owner_id=ctx.author.id,
+            style=style,
         )
         embed = info_embed(
             f"ロールを選択 — {title}", "このパネルに出すロールを選んでから「このロールで作成」を押してください。"
         )
         embed.add_field(name="選択モード", value="1 つだけ" if mode == "single" else "複数可", inline=False)
+        embed.add_field(name="操作方式", value=rolepanel_service.STYLE_LABELS.get(style, style), inline=False)
         embed.add_field(name="投稿先", value=channel.mention, inline=False)
         embed.set_footer(text="このメニューは実行した人だけに見えます。")
         await ctx.interaction.response.send_message(embed=embed, view=view, ephemeral=True)
@@ -188,15 +202,22 @@ class CreateCommandsMixin(RolePanelGroupMixin):
         description: str,
         mode: str,
         role_ids: list[int],
+        style: str = "select",
     ) -> tuple[rolepanel_service.RolePanel | None, str | None]:
         """パネルをチャンネルに投稿し、DB に登録して永続 View を付ける。
 
         戻り値は `(パネル, 失敗理由)`。途中で失敗したら投稿したメッセージは残さない。
         """
         roles = [role for role_id in role_ids if (role := guild.get_role(role_id)) is not None]
-        embed = info_embed(title, description or "下のメニューからロールを選んでください。")
+        default_description = (
+            "下のボタンからロールを選んでください。"
+            if style == "button"
+            else "下のメニューからロールを選んでください。"
+        )
+        embed = info_embed(title, description or default_description)
         field(embed, "選べるロール", "\n".join(f"• {role.mention}" for role in roles) or "なし", inline=False)
         field(embed, "選択モード", "1 つだけ選べます" if mode == "single" else "複数選べます", inline=False)
+        field(embed, "操作方式", rolepanel_service.STYLE_LABELS.get(style, style), inline=False)
         try:
             message = await channel.send(embed=embed, allowed_mentions=discord.AllowedMentions.none())
         except discord.HTTPException:
@@ -213,6 +234,7 @@ class CreateCommandsMixin(RolePanelGroupMixin):
                 description=description,
                 mode=mode,
                 role_ids=role_ids,
+                style=style,
             )
         except ValueError as error:
             # 予約ロールとの重なりなど、設定そのものの問題はそのまま伝える。

@@ -11,7 +11,12 @@ from .validation import can_assign
 
 
 def panel_embed(panel: rolepanel_service.RolePanel, guild: discord.Guild) -> discord.Embed:
-    embed = info_embed(panel.title, panel.description or "下のメニューからロールを選んでください。")
+    default_description = (
+        "下のボタンからロールを選んでください。"
+        if panel.style == "button"
+        else "下のメニューからロールを選んでください。"
+    )
+    embed = info_embed(panel.title, panel.description or default_description)
     lines = []
     for role_id in panel.role_ids:
         role = guild.get_role(role_id)
@@ -27,6 +32,11 @@ def panel_embed(panel: rolepanel_service.RolePanel, guild: discord.Guild) -> dis
         if not panel.multiple
         else "複数選べます（もう一度選ぶと外れます）",
         inline=False,
+    )
+    embed.add_field(
+        name="操作方式",
+        value=rolepanel_service.STYLE_LABELS.get(panel.style, panel.style),
+        inline=True,
     )
     problems = [
         f"• {reason}"
@@ -53,9 +63,14 @@ def edit_embed(panel: rolepanel_service.RolePanel, guild: discord.Guild) -> disc
     lines.extend(f"• `{role_id}`（削除済み）" for role_id in missing)
     embed.add_field(name="対象ロール", value=_clip("\n".join(lines) or "なし", 1024), inline=False)
     embed.add_field(
+        name="操作方式",
+        value=rolepanel_service.STYLE_LABELS.get(panel.style, panel.style),
+        inline=True,
+    )
+    embed.add_field(
         name="選択モード",
         value="`single`（1 つだけ）" if not panel.multiple else "`multi`（複数可）",
-        inline=False,
+        inline=True,
     )
     embed.set_footer(text="下のメニューで編集できます。変更はすぐパネルに反映されます。")
     return embed

@@ -43,6 +43,7 @@ if TYPE_CHECKING:
             description: str,
             mode: str,
             role_ids: list[int],
+            style: str = "select",
         ) -> tuple[rolepanel_service.RolePanel | None, str | None]: ...
 
         async def _show_role_picker(
@@ -53,6 +54,7 @@ if TYPE_CHECKING:
             description: str,
             mode: str,
             channel: discord.TextChannel,
+            style: str = "select",
         ) -> None: ...
 
         async def _combine_roles(
@@ -78,6 +80,7 @@ if TYPE_CHECKING:
             description: str,
             mode: str,
             owner_id: int,
+            style: str = "select",
         ) -> discord.ui.View: ...
 
         def _build_delete_view(

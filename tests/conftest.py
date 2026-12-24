@@ -22,6 +22,7 @@ COGS = (
     "cogs.tempvoice",
     "cogs.welcome",
     "cogs.sticky_roles",
+    "cogs.temp_roles",
     "cogs.counters",
     "cogs.invites",
     "cogs.tickets",
