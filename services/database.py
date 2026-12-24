@@ -17,7 +17,7 @@ from typing import Any
 
 import aiosqlite
 
-SCHEMA_VERSION = 36
+SCHEMA_VERSION = 37
 
 SCHEMA_V1 = """
 CREATE TABLE IF NOT EXISTS schema_version (
@@ -1344,6 +1344,41 @@ CREATE INDEX IF NOT EXISTS idx_ngword_entries_guild
 """
 
 
+# v37: チケットの自動クローズ（無反応 N 時間で事前通知 → 猶予 M 時間後に自動クローズ）。
+#
+# - `ticket_autoclose_settings` はギルドごとに 1 件の opt-in 設定（既定 OFF）。
+#   `inactivity_hours`（無反応とみなす時間・既定 48）と `grace_hours`（事前通知から閉じるまでの
+#   猶予・既定 24）は 1〜720 時間にクランプする。`revision` は Web の同時編集を検知する世代
+#   （保存のたびに +1）。
+# - `tickets.last_activity_at` は最後に誰か（作成者・スタッフ）がメッセージを送った時刻。
+#   既存行は NULL で移行し、判定では `COALESCE(last_activity_at, created_at)` を使う。
+# - `tickets.autoclose_warned_at` は事前通知を送った時刻。活動があればリセットする。
+# - `tickets.autoclose_state` は自動クローズの進行状態（`''` 通常 / `closing` 終了処理中 /
+#   `pending_delete` 閉じたあとチャンネル削除待ち）。`autoclose_claimed_at` は終了処理の予約時刻
+#   （手動の「閉じる」と同じチケットを二重に終了しないための照合に使う）。
+# - `tickets.autoclose_retry_at` はスキップ後の再試行時刻（同じチケットが毎周期で枠を埋めない）。
+SCHEMA_V37 = """
+CREATE TABLE IF NOT EXISTS ticket_autoclose_settings (
+    guild_id         INTEGER PRIMARY KEY,
+    enabled          INTEGER NOT NULL DEFAULT 0,
+    inactivity_hours INTEGER NOT NULL DEFAULT 48,
+    grace_hours      INTEGER NOT NULL DEFAULT 24,
+    revision         INTEGER NOT NULL DEFAULT 0,
+    updated_at       TEXT    NOT NULL DEFAULT '',
+    updated_by       INTEGER
+);
+
+ALTER TABLE tickets ADD COLUMN last_activity_at TEXT;
+ALTER TABLE tickets ADD COLUMN autoclose_warned_at TEXT;
+ALTER TABLE tickets ADD COLUMN autoclose_state TEXT NOT NULL DEFAULT '';
+ALTER TABLE tickets ADD COLUMN autoclose_claimed_at TEXT;
+ALTER TABLE tickets ADD COLUMN autoclose_retry_at TEXT;
+
+CREATE INDEX IF NOT EXISTS idx_tickets_autoclose_due
+    ON tickets (status, autoclose_state);
+"""
+
+
 MIGRATIONS: tuple[tuple[int, str], ...] = (
     (1, SCHEMA_V1),
     (2, SCHEMA_V2),
@@ -1381,6 +1416,7 @@ MIGRATIONS: tuple[tuple[int, str], ...] = (
     (34, SCHEMA_V34),
     (35, SCHEMA_V35),
     (36, SCHEMA_V36),
+    (37, SCHEMA_V37),
 )
 
 

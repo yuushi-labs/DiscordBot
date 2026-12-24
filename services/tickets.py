@@ -7,15 +7,19 @@ Discord のチャンネル作成・権限設定は `cogs/tickets/`。ここで�
 from __future__ import annotations
 
 import json
+import logging
 import re
 import sqlite3
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from itertools import islice
 
-from services import dashboard
+from services import dashboard, timeutil
 from services.database import Database
+from services.revision import RevisionConflict
+
+logger = logging.getLogger(__name__)
 
 MAX_SUPPORT_ROLES = 10
 MAX_TRANSCRIPT_MESSAGES = 500
@@ -30,6 +34,19 @@ DEFAULT_PANEL_DESCRIPTION = (
 )
 # `/ticket list` やオートコンプリートで一度に返すパネル数。
 MAX_LISTED_PANELS = 50
+
+# 自動クローズ（無反応）の設定範囲。既定は OFF（ギルド単位の opt-in）。
+# 無反応とみなす時間・事前通知から閉じるまでの猶予は、どちらも 1〜720 時間に丸める。
+AUTOCLOSE_MIN_HOURS = 1
+AUTOCLOSE_MAX_HOURS = 720
+DEFAULT_AUTOCLOSE_INACTIVITY_HOURS = 48
+DEFAULT_AUTOCLOSE_GRACE_HOURS = 24
+# 1 回の定期処理で扱う対象の上限（起動直後などにまとめて処理しない）。
+AUTOCLOSE_BATCH_LIMIT = 50
+# スキップしたチケットを次の確認まで待たせる時間（同じチケットが毎周期で枠を埋めない）。
+AUTOCLOSE_SKIP_RETRY_MINUTES = 30
+# 自動クローズの終了処理（closing）を予約したまま放置されたときの期限。
+AUTOCLOSE_CLAIM_TTL_MINUTES = 10
 
 
 @dataclass(slots=True)
@@ -58,6 +75,37 @@ class Ticket:
     closed_by: int | None = None
     claimed_by: int | None = None
     claimed_at: str | None = None
+    # 最後に誰か（作成者・スタッフ）がメッセージを送った時刻。
+    last_activity_at: str | None = None
+    # 自動クローズの事前通知を送った時刻（活動があればリセットする）。
+    autoclose_warned_at: str | None = None
+    # 自動クローズの進行状態（'' / closing / pending_delete）と終了処理の予約時刻。
+    autoclose_state: str = ""
+    autoclose_claimed_at: str | None = None
+    # スキップ後の再試行時刻。
+    autoclose_retry_at: str | None = None
+
+
+@dataclass(slots=True)
+class TicketAutocloseSettings:
+    """ギルドごとのチケット自動クローズ設定（既定は OFF）。"""
+
+    guild_id: int
+    enabled: bool = False
+    inactivity_hours: int = DEFAULT_AUTOCLOSE_INACTIVITY_HOURS
+    grace_hours: int = DEFAULT_AUTOCLOSE_GRACE_HOURS
+    revision: int = 0
+    updated_at: str = ""
+    updated_by: int | None = None
+
+
+@dataclass(slots=True)
+class AutocloseCandidate:
+    """自動クローズの対象（`warn` = 事前通知、`close` = 閉じる）。"""
+
+    ticket: Ticket
+    settings: TicketAutocloseSettings
+    action: str
 
 
 def _now() -> str:
@@ -104,7 +152,156 @@ def _ticket_row(row) -> Ticket:
         closed_by=int(row["closed_by"]) if row["closed_by"] is not None else None,
         claimed_by=int(row["claimed_by"]) if row["claimed_by"] is not None else None,
         claimed_at=row["claimed_at"],
+        last_activity_at=row["last_activity_at"],
+        autoclose_warned_at=row["autoclose_warned_at"],
+        autoclose_state=str(row["autoclose_state"] or ""),
+        autoclose_claimed_at=row["autoclose_claimed_at"],
+        autoclose_retry_at=row["autoclose_retry_at"],
     )
+
+
+def _autoclose_range_message(label: str) -> str:
+    return f"{label}は {AUTOCLOSE_MIN_HOURS}〜{AUTOCLOSE_MAX_HOURS} 時間の数字で指定してください。"
+
+
+def parse_autoclose_hours(value: object, *, default: int, label: str = "時間") -> int:
+    """入力（1〜720 時間）を検証して範囲内に丸める。空・`None` は `default`。
+
+    数値でない値は `ValueError` にして、既定値へ黙って読み替えない（設定が別の値に化けないように）。
+    範囲外の数値（0・9999 など）は最小〜最大へクランプする。
+    """
+    if value is None:
+        return default
+    if isinstance(value, str) and not value.strip():
+        return default
+    if isinstance(value, bool):
+        raise ValueError(_autoclose_range_message(label))
+    try:
+        if isinstance(value, float):
+            if not value.is_integer():
+                raise ValueError
+            hours = int(value)
+        elif isinstance(value, int):
+            hours = value
+        else:
+            hours = int(str(value).strip())
+    except (TypeError, ValueError, OverflowError) as error:
+        raise ValueError(_autoclose_range_message(label)) from error
+    return max(AUTOCLOSE_MIN_HOURS, min(hours, AUTOCLOSE_MAX_HOURS))
+
+
+def clamp_autoclose_hours(value: object, *, default: int) -> int:
+    """保存値・外からの値用のクランプ（解釈できない壊れた値は `default` に戻す）。"""
+    try:
+        return parse_autoclose_hours(value, default=default)
+    except ValueError:
+        return default
+
+
+def _autoclose_row(row) -> TicketAutocloseSettings:
+    return TicketAutocloseSettings(
+        guild_id=int(row["guild_id"]),
+        enabled=bool(int(row["enabled"] or 0)),
+        inactivity_hours=clamp_autoclose_hours(row["inactivity_hours"], default=DEFAULT_AUTOCLOSE_INACTIVITY_HOURS),
+        grace_hours=clamp_autoclose_hours(row["grace_hours"], default=DEFAULT_AUTOCLOSE_GRACE_HOURS),
+        revision=int(row["revision"] or 0),
+        updated_at=str(row["updated_at"] or ""),
+        updated_by=int(row["updated_by"]) if row["updated_by"] is not None else None,
+    )
+
+
+async def get_autoclose_settings(db: Database, guild_id: int) -> TicketAutocloseSettings:
+    """ギルドの自動クローズ設定（未保存なら既定 = OFF の設定を返す）。"""
+    async with db.read() as conn:
+        cursor = await conn.execute(
+            "SELECT * FROM ticket_autoclose_settings WHERE guild_id = ?",
+            (int(guild_id),),
+        )
+        row = await cursor.fetchone()
+        await cursor.close()
+    return _autoclose_row(row) if row else TicketAutocloseSettings(guild_id=int(guild_id))
+
+
+async def update_autoclose_settings(
+    db: Database,
+    guild_id: int,
+    *,
+    enabled: bool | None = None,
+    inactivity_hours: int | str | float | None = None,
+    grace_hours: int | str | float | None = None,
+    expect_revision: int | None = None,
+    updated_by: int | None = None,
+    audit: dict[str, object] | None = None,
+) -> TicketAutocloseSettings:
+    """自動クローズ設定を保存する（渡した項目だけ変更・時間は 1〜720 に丸める）。
+
+    `expect_revision` を渡すと、読み込んだ時点の revision と違うときは `RevisionConflict` にして
+    上書きしない（Web の同時編集対策）。`audit` を渡すと同じトランザクションで監査ログに 1 件残す。
+    """
+    async with db.transaction() as conn:
+        current = await get_autoclose_settings(db, guild_id)
+        if expect_revision is not None and int(expect_revision) != current.revision:
+            raise RevisionConflict(
+                "他の操作で自動クローズの設定が変更されました。最新の内容を確認して、もう一度保存してください。"
+            )
+        new_enabled = current.enabled if enabled is None else bool(enabled)
+        new_inactivity = parse_autoclose_hours(
+            inactivity_hours, default=current.inactivity_hours, label="無反応とみなす時間"
+        )
+        new_grace = parse_autoclose_hours(grace_hours, default=current.grace_hours, label="猶予時間")
+        before = {
+            "enabled": current.enabled,
+            "inactivity_hours": current.inactivity_hours,
+            "grace_hours": current.grace_hours,
+        }
+        after = {"enabled": new_enabled, "inactivity_hours": new_inactivity, "grace_hours": new_grace}
+        new = TicketAutocloseSettings(
+            guild_id=int(guild_id),
+            enabled=new_enabled,
+            inactivity_hours=new_inactivity,
+            grace_hours=new_grace,
+            revision=current.revision + 1,
+            updated_at=_now(),
+            updated_by=updated_by if updated_by is not None else current.updated_by,
+        )
+        await conn.execute(
+            """
+            INSERT INTO ticket_autoclose_settings
+                (guild_id, enabled, inactivity_hours, grace_hours, revision, updated_at, updated_by)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(guild_id) DO UPDATE SET
+                enabled = excluded.enabled,
+                inactivity_hours = excluded.inactivity_hours,
+                grace_hours = excluded.grace_hours,
+                revision = excluded.revision,
+                updated_at = excluded.updated_at,
+                updated_by = excluded.updated_by
+            """,
+            (
+                new.guild_id,
+                int(new.enabled),
+                new.inactivity_hours,
+                new.grace_hours,
+                new.revision,
+                new.updated_at,
+                new.updated_by,
+            ),
+        )
+        if audit is not None:
+            # before / changes はトランザクション内で確かめた値から作る（同時編集で古い値を書かない）。
+            detail = dict(dashboard.audit_detail(audit))
+            detail["before"] = before
+            detail["changes"] = {key: value for key, value in after.items() if before[key] != value}
+            await dashboard.record_with_conn(
+                conn,
+                guild_id=int(guild_id),
+                actor=str(audit.get("actor") or "unknown"),
+                action=str(audit.get("action") or "ticket.autoclose"),
+                detail=detail,
+                actor_id=dashboard.audit_actor_id(audit),
+                dev=bool(audit.get("dev")),
+            )
+    return new
 
 
 def normalize_support_roles(role_ids: list[int]) -> list[int]:
@@ -527,10 +724,10 @@ async def open_ticket(db: Database, *, guild_id: int, channel_id: int, user_id: 
         try:
             cursor = await conn.execute(
                 """
-                INSERT INTO tickets (guild_id, channel_id, user_id, status, created_at)
-                VALUES (?, ?, ?, 'open', ?)
+                INSERT INTO tickets (guild_id, channel_id, user_id, status, created_at, last_activity_at)
+                VALUES (?, ?, ?, 'open', ?, ?)
                 """,
-                (int(guild_id), int(channel_id), int(user_id), created),
+                (int(guild_id), int(channel_id), int(user_id), created, created),
             )
         except sqlite3.IntegrityError:
             # 同じ channel_id が既に別のチケットとして登録されている（競合・再試行）。
@@ -543,6 +740,7 @@ async def open_ticket(db: Database, *, guild_id: int, channel_id: int, user_id: 
         channel_id=int(channel_id),
         user_id=int(user_id),
         created_at=created,
+        last_activity_at=created,
     )
 
 
@@ -580,17 +778,44 @@ async def get_by_channel(db: Database, channel_id: int) -> Ticket | None:
     return _ticket_row(row) if row else None
 
 
-async def close_ticket(db: Database, channel_id: int, closed_by: int) -> Ticket | None:
-    """開いているチケットを閉じる。すでに閉じていれば `None`。"""
+async def close_ticket(
+    db: Database,
+    channel_id: int,
+    closed_by: int | None,
+    *,
+    audit: dict[str, object] | None = None,
+) -> Ticket | None:
+    """開いているチケットを閉じる。すでに閉じている・自動クローズで終了処理中なら `None`。
+
+    `closed_by=None` は自動クローズ（実行者なし）として記録する。`audit` を渡すと
+    同じトランザクションで監査ログに 1 件残す。
+    """
     async with db.transaction() as conn:
         ticket = await get_by_channel(db, channel_id)
-        if ticket is None or ticket.status != "open":
+        if ticket is None or ticket.status != "open" or ticket.autoclose_state == "closing":
             return None
         closed_at = _now()
-        await conn.execute(
-            "UPDATE tickets SET status = 'closed', closed_at = ?, closed_by = ? WHERE id = ?",
-            (closed_at, int(closed_by), ticket.id),
+        closer = int(closed_by) if closed_by is not None else None
+        cursor = await conn.execute(
+            "UPDATE tickets SET status = 'closed', closed_at = ?, closed_by = ?, "
+            "autoclose_state = '', autoclose_claimed_at = NULL, autoclose_retry_at = NULL "
+            "WHERE id = ? AND status = 'open' AND autoclose_state = ''",
+            (closed_at, closer, ticket.id),
         )
+        updated = cursor.rowcount > 0
+        await cursor.close()
+        if not updated:
+            return None
+        if audit is not None:
+            await dashboard.record_with_conn(
+                conn,
+                guild_id=ticket.guild_id,
+                actor=str(audit.get("actor") or "unknown"),
+                action=str(audit.get("action") or "ticket.autoclose.closed"),
+                detail=dashboard.audit_detail(audit),
+                actor_id=dashboard.audit_actor_id(audit),
+                dev=bool(audit.get("dev")),
+            )
     return Ticket(
         id=ticket.id,
         guild_id=ticket.guild_id,
@@ -599,20 +824,353 @@ async def close_ticket(db: Database, channel_id: int, closed_by: int) -> Ticket 
         status="closed",
         created_at=ticket.created_at,
         closed_at=closed_at,
-        closed_by=int(closed_by),
+        closed_by=closer,
         claimed_by=ticket.claimed_by,
         claimed_at=ticket.claimed_at,
+        last_activity_at=ticket.last_activity_at,
+        autoclose_warned_at=ticket.autoclose_warned_at,
     )
 
 
 async def close_missing_channel(db: Database, channel_id: int) -> bool:
     """Discord 側で削除されたチケットの行を閉じる（作成者が新しいチケットを開けるようにする）。"""
     updated = await db.write(
-        "UPDATE tickets SET status = 'closed', closed_at = ?, closed_by = NULL "
+        "UPDATE tickets SET status = 'closed', closed_at = ?, closed_by = NULL, "
+        "autoclose_state = '', autoclose_claimed_at = NULL, autoclose_retry_at = NULL "
         "WHERE channel_id = ? AND status = 'open'",
         (_now(), int(channel_id)),
     )
     return bool(updated)
+
+
+async def open_ticket_channels(db: Database) -> list[int]:
+    """開いているチケットのチャンネル ID 一覧（活動監視のキャッシュ復元用）。"""
+    async with db.read() as conn:
+        cursor = await conn.execute("SELECT channel_id FROM tickets WHERE status = 'open' ORDER BY id ASC")
+        rows = await cursor.fetchall()
+        await cursor.close()
+    return [int(row["channel_id"]) for row in rows]
+
+
+async def touch_activity(db: Database, channel_id: int, *, at: str | None = None) -> bool:
+    """チケットチャンネルにメッセージが送られたので最終活動時刻を更新し、事前通知を解除する。
+
+    自動クローズの終了処理（closing）中なら予約も解除する（収集中の返信で閉じない）。
+    """
+    updated = await db.write(
+        "UPDATE tickets SET last_activity_at = ?, autoclose_warned_at = NULL, "
+        "autoclose_state = '', autoclose_claimed_at = NULL, autoclose_retry_at = NULL "
+        "WHERE channel_id = ? AND status = 'open'",
+        (at or _now(), int(channel_id)),
+    )
+    return bool(updated)
+
+
+async def mark_autoclose_warned(
+    db: Database,
+    channel_id: int,
+    *,
+    at: str | None = None,
+    expected_activity: str | None = None,
+    audit: dict[str, object] | None = None,
+) -> bool:
+    """事前通知を送った印を付ける（通知中に活動があった場合は付けない）。
+
+    `expected_activity` を渡すと、最後の活動時刻（`COALESCE(last_activity_at, created_at)`）が
+    一致するときだけ書く。通知を送っている間にメッセージが来たときに、通知済みの印だけで
+    猶予後のクローズへ進んでしまうのを防ぐ。
+    """
+    sql = (
+        "UPDATE tickets SET autoclose_warned_at = ?, autoclose_retry_at = NULL "
+        "WHERE channel_id = ? AND status = 'open' AND autoclose_warned_at IS NULL AND autoclose_state = ''"
+    )
+    params: list[object] = [at or _now(), int(channel_id)]
+    if expected_activity is not None:
+        sql += " AND COALESCE(last_activity_at, created_at) = ?"
+        params.append(expected_activity)
+    sql += " RETURNING guild_id"
+    async with db.transaction() as conn:
+        cursor = await conn.execute(sql, tuple(params))
+        row = await cursor.fetchone()
+        await cursor.close()
+        updated = row is not None
+        if row is not None and audit is not None:
+            await dashboard.record_with_conn(
+                conn,
+                guild_id=int(row[0]),
+                actor=str(audit.get("actor") or "Moriq（自動クローズ）"),
+                action=str(audit.get("action") or "ticket.autoclose.warned"),
+                detail=dashboard.audit_detail(audit),
+                actor_id=dashboard.audit_actor_id(audit),
+                dev=bool(audit.get("dev")),
+            )
+    return updated
+
+
+async def claim_autoclose_close(
+    db: Database,
+    channel_id: int,
+    *,
+    claim_token: str,
+    expected_warned_at: str | None,
+    expected_activity: str | None,
+) -> bool:
+    """自動クローズの終了処理を 1 回だけ予約する（活動・無効化・手動終了があれば失敗）。
+
+    手動の「チケットを閉じる」（`close_ticket`）は `autoclose_state = 'closing'` の行を閉じられない
+    ため、手動と自動で会話ログを二重に送らない。
+    """
+    if not expected_warned_at or not expected_activity:
+        return False
+    async with db.transaction() as conn:
+        cursor = await conn.execute(
+            """
+            UPDATE tickets SET autoclose_state = 'closing', autoclose_claimed_at = ?
+            WHERE channel_id = ? AND status = 'open' AND autoclose_state = ''
+              AND autoclose_warned_at = ?
+              AND COALESCE(last_activity_at, created_at) = ?
+              AND EXISTS (
+                  SELECT 1 FROM ticket_autoclose_settings s
+                  WHERE s.guild_id = tickets.guild_id AND s.enabled = 1
+              )
+            RETURNING id
+            """,
+            (claim_token, int(channel_id), expected_warned_at, expected_activity),
+        )
+        row = await cursor.fetchone()
+        await cursor.close()
+    return row is not None
+
+
+async def release_autoclose_claim(db: Database, channel_id: int, *, claim_token: str) -> bool:
+    """自分が取った終了処理の予約を解除する（会話ログの保存に失敗したとき等）。"""
+    updated = await db.write(
+        "UPDATE tickets SET autoclose_state = '', autoclose_claimed_at = NULL "
+        "WHERE channel_id = ? AND status = 'open' AND autoclose_state = 'closing' "
+        "AND autoclose_claimed_at = ?",
+        (int(channel_id), claim_token),
+    )
+    return bool(updated)
+
+
+async def finish_autoclose_close(
+    db: Database,
+    channel_id: int,
+    *,
+    claim_token: str,
+    closed_by: int | None,
+    audit: dict[str, object] | None = None,
+) -> Ticket | None:
+    """予約した自動クローズを確定する（予約後に活動・無効化があれば閉じない）。
+
+    成功すると状態は `pending_delete`（チャンネル削除待ち）になり、削除に失敗しても次の周期で
+    会話ログを再送せずに削除だけ再試行できる。
+    """
+    async with db.transaction() as conn:
+        ticket = await get_by_channel(db, channel_id)
+        if ticket is None:
+            return None
+        if ticket.status != "open" or ticket.autoclose_state != "closing" or ticket.autoclose_claimed_at != claim_token:
+            return None
+        cursor = await conn.execute(
+            "SELECT enabled FROM ticket_autoclose_settings WHERE guild_id = ?", (ticket.guild_id,)
+        )
+        settings_row = await cursor.fetchone()
+        await cursor.close()
+        if settings_row is None or not int(settings_row["enabled"]):
+            await conn.execute(
+                "UPDATE tickets SET autoclose_state = '', autoclose_claimed_at = NULL WHERE id = ?",
+                (ticket.id,),
+            )
+            return None
+        closed_at = _now()
+        closer = int(closed_by) if closed_by is not None else None
+        cursor = await conn.execute(
+            "UPDATE tickets SET status = 'closed', closed_at = ?, closed_by = ?, "
+            "autoclose_state = 'pending_delete', autoclose_claimed_at = NULL, autoclose_retry_at = NULL "
+            "WHERE id = ? AND status = 'open' AND autoclose_state = 'closing' AND autoclose_claimed_at = ?",
+            (closed_at, closer, ticket.id, claim_token),
+        )
+        updated = cursor.rowcount > 0
+        await cursor.close()
+        if not updated:
+            return None
+        if audit is not None:
+            await dashboard.record_with_conn(
+                conn,
+                guild_id=ticket.guild_id,
+                actor=str(audit.get("actor") or "Moriq（自動クローズ）"),
+                action=str(audit.get("action") or "ticket.autoclose.closed"),
+                detail=dashboard.audit_detail(audit),
+                actor_id=dashboard.audit_actor_id(audit),
+                dev=bool(audit.get("dev")),
+            )
+    return Ticket(
+        id=ticket.id,
+        guild_id=ticket.guild_id,
+        channel_id=ticket.channel_id,
+        user_id=ticket.user_id,
+        status="closed",
+        created_at=ticket.created_at,
+        closed_at=closed_at,
+        closed_by=closer,
+        claimed_by=ticket.claimed_by,
+        claimed_at=ticket.claimed_at,
+        last_activity_at=ticket.last_activity_at,
+        autoclose_warned_at=ticket.autoclose_warned_at,
+        autoclose_state="pending_delete",
+    )
+
+
+async def finish_autoclose_delete(db: Database, channel_id: int) -> bool:
+    """チャンネル削除待ち（`pending_delete`）の印を消す（削除できた・もう無いとき）。"""
+    updated = await db.write(
+        "UPDATE tickets SET autoclose_state = '', autoclose_claimed_at = NULL "
+        "WHERE channel_id = ? AND autoclose_state = 'pending_delete'",
+        (int(channel_id),),
+    )
+    return bool(updated)
+
+
+async def defer_autoclose(db: Database, channel_id: int, *, until: str) -> bool:
+    """スキップしたチケットの次の確認まで待たせる（同じチケットが毎周期で枠を埋めない）。"""
+    updated = await db.write(
+        "UPDATE tickets SET autoclose_retry_at = ? "
+        "WHERE channel_id = ? AND (status = 'open' OR autoclose_state = 'pending_delete')",
+        (until, int(channel_id)),
+    )
+    return bool(updated)
+
+
+async def autoclose_due(
+    db: Database,
+    *,
+    now: datetime | str | None = None,
+    limit: int = AUTOCLOSE_BATCH_LIMIT,
+) -> list[AutocloseCandidate]:
+    """自動クローズの対象（事前通知・猶予後のクローズ・削除待ちの再試行）を返す。
+
+    ギルド単位の設定が ON の開いているチケットだけが対象。時刻は UTC の aware datetime に
+    直して比較し、壊れた時刻のチケットは勝手に閉じず・再通知もしない（安全側）。
+    対象は SQL で期限を絞り込んで上限件数だけ読む（全件を Python に読み込まない）。
+    """
+    current = timeutil.parse_datetime(now) if now is not None else datetime.now(UTC)
+    if current is None:
+        current = datetime.now(UTC)
+    now_iso = current.isoformat()
+    safe_limit = max(1, min(int(limit), 200))
+    async with db.transaction() as conn:
+        # 終了処理（closing）のまま放置された予約を戻す（プロセスが落ちた場合の復帰）。
+        cursor = await conn.execute(
+            "SELECT id, autoclose_claimed_at FROM tickets WHERE status = 'open' AND autoclose_state = 'closing'"
+        )
+        claims = await cursor.fetchall()
+        await cursor.close()
+        stale_cutoff = current - timedelta(minutes=AUTOCLOSE_CLAIM_TTL_MINUTES)
+        for row in claims:
+            claimed = timeutil.parse_datetime(row["autoclose_claimed_at"])
+            if claimed is None or claimed <= stale_cutoff:
+                await conn.execute(
+                    "UPDATE tickets SET autoclose_state = '', autoclose_claimed_at = NULL WHERE id = ?",
+                    (int(row["id"]),),
+                )
+        cursor = await conn.execute(
+            """
+            SELECT t.*, s.inactivity_hours AS autoclose_inactivity_hours,
+                   s.grace_hours AS autoclose_grace_hours
+            FROM tickets t
+            LEFT JOIN ticket_autoclose_settings s ON s.guild_id = t.guild_id
+            WHERE (
+                t.autoclose_state = 'pending_delete'
+                AND (
+                    t.autoclose_retry_at IS NULL
+                    OR julianday(t.autoclose_retry_at) IS NULL
+                    OR julianday(t.autoclose_retry_at) <= julianday(?) + 0.000000001
+                )
+            ) OR (
+                t.status = 'open'
+                AND t.autoclose_state = ''
+                AND s.enabled = 1
+                AND (
+                    t.autoclose_retry_at IS NULL
+                    OR julianday(t.autoclose_retry_at) IS NULL
+                    OR julianday(t.autoclose_retry_at) <= julianday(?) + 0.000000001
+                )
+                AND (
+                    (
+                        t.autoclose_warned_at IS NULL
+                        AND julianday(COALESCE(t.last_activity_at, t.created_at)) IS NOT NULL
+                        AND julianday(COALESCE(t.last_activity_at, t.created_at))
+                            + (s.inactivity_hours / 24.0) <= julianday(?) + 0.000000001
+                    )
+                    OR (
+                        t.autoclose_warned_at IS NOT NULL
+                        AND julianday(t.autoclose_warned_at) IS NOT NULL
+                        AND julianday(t.autoclose_warned_at) + (s.grace_hours / 24.0) <= julianday(?) + 0.000000001
+                    )
+                )
+            )
+            ORDER BY CASE WHEN t.autoclose_state = 'pending_delete' THEN 0 ELSE 1 END, t.id ASC
+            LIMIT ?
+            """,
+            (now_iso, now_iso, now_iso, now_iso, safe_limit),
+        )
+        rows = await cursor.fetchall()
+        await cursor.close()
+    candidates: list[AutocloseCandidate] = []
+    for row in rows:
+        ticket = _ticket_row(row)
+        settings = TicketAutocloseSettings(
+            guild_id=ticket.guild_id,
+            enabled=True,
+            inactivity_hours=clamp_autoclose_hours(
+                row["autoclose_inactivity_hours"], default=DEFAULT_AUTOCLOSE_INACTIVITY_HOURS
+            ),
+            grace_hours=clamp_autoclose_hours(row["autoclose_grace_hours"], default=DEFAULT_AUTOCLOSE_GRACE_HOURS),
+        )
+        if ticket.autoclose_state == "pending_delete":
+            candidates.append(AutocloseCandidate(ticket=ticket, settings=settings, action="delete"))
+            continue
+        warned_raw = ticket.autoclose_warned_at
+        if warned_raw is not None and warned_raw != "":
+            warned = timeutil.parse_datetime(warned_raw)
+            if warned is None:
+                # 壊れた時刻は勝手に閉じず・再通知もしない（安全側でスキップ）。
+                continue
+            if current - warned >= timedelta(hours=settings.grace_hours):
+                candidates.append(AutocloseCandidate(ticket=ticket, settings=settings, action="close"))
+            continue
+        last = timeutil.parse_datetime(ticket.last_activity_at or ticket.created_at)
+        if last is None:
+            continue
+        if current - last >= timedelta(hours=settings.inactivity_hours):
+            candidates.append(AutocloseCandidate(ticket=ticket, settings=settings, action="warn"))
+    return candidates[:safe_limit]
+
+
+async def record_autoclose_skip(
+    db: Database,
+    ticket: Ticket,
+    *,
+    stage: str,
+    reason: str,
+    message: str | None = None,
+) -> None:
+    """自動クローズを見送った理由を監査ログへ残す（連投の抑制は呼び出し側で行う）。"""
+    await dashboard.record(
+        db,
+        guild_id=ticket.guild_id,
+        actor="Moriq（自動クローズ）",
+        action="ticket.autoclose.skipped",
+        detail={
+            "ticket_id": ticket.id,
+            "channel_id": ticket.channel_id,
+            "user_id": ticket.user_id,
+            "stage": stage,
+            "reason": reason,
+            "message": message or "",
+        },
+    )
 
 
 async def claim(db: Database, channel_id: int, staff_id: int) -> tuple[str, Ticket | None]:

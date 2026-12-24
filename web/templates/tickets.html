@@ -13,6 +13,8 @@
 
 {% if saved == 'log_channel' %}
 <p class="alert alert-ok" role="status">ログの保存先を変更しました。設定はすぐ反映されます（Bot の再起動は不要です）。</p>
+{% elif saved == 'autoclose' %}
+<p class="alert alert-ok" role="status">チケットの自動クローズ設定を保存しました。次の確認からすぐ反映されます（Bot の再起動は不要です）。</p>
 {% elif saved == 'panel' %}
 <p class="alert alert-ok" role="status">
   チケットパネルの設定を保存しました。サポートロールとログ先はすぐ反映されます。Discord 上のパネルの見た目は、
@@ -78,6 +80,45 @@
       <span class="dirty-indicator" data-dirty-indicator hidden>● 未保存の変更があります</span>
     </div>
   </form>
+</section>
+
+<section class="card" id="ticket-autoclose">
+  <h2>チケットの自動クローズ（無反応）</h2>
+  <p class="muted small">
+    既定は <b>OFF</b> です。有効にすると、チケットに無反応の時間が過ぎたときに「まもなく自動で閉じます」と事前通知を送り、
+    さらに猶予時間が過ぎてもメッセージが無ければ自動で閉じます（会話ログは手動で閉じたときと同じく保存します）。
+    チケットにメッセージが送られると無反応の時間はリセットされ、事前通知後のメッセージならクローズを取り消します。
+  </p>
+  <p class="muted small">
+    現在の状態: <b>{{ '有効' if autoclose_enabled else '無効（既定 OFF）' }}</b>
+    ・ 無反応とみなす時間: <b>{{ autoclose_inactivity_hours }} 時間</b>
+    ・ 事前通知から閉じるまでの猶予: <b>{{ autoclose_grace_hours }} 時間</b>
+  </p>
+  <form method="post" action="/guilds/{{ guild.id }}/tickets/autoclose" class="form-grid" data-confirm="チケットの自動クローズ設定を保存しますか？" data-dirty-form>
+    <input type="hidden" name="csrf" value="{{ csrf }}" />
+    <input type="hidden" name="revision" value="{{ autoclose_revision }}" />
+    <label class="check">
+      <input type="checkbox" name="enabled" value="1" {{ 'checked' if autoclose_enabled }} />
+      <span>⏰ チケットの自動クローズを有効にする</span>
+    </label>
+    <label class="field">
+      <span>無反応とみなす時間（{{ autoclose_min_hours }}〜{{ autoclose_max_hours }} 時間）</span>
+      <input type="number" name="inactivity_hours" min="{{ autoclose_min_hours }}" max="{{ autoclose_max_hours }}" value="{{ autoclose_inactivity_hours }}" required />
+      <span class="hint">この時間メッセージが無いと、事前通知を送ります（範囲外の値は丸めます）。</span>
+    </label>
+    <label class="field">
+      <span>事前通知から閉じるまでの猶予（{{ autoclose_min_hours }}〜{{ autoclose_max_hours }} 時間）</span>
+      <input type="number" name="grace_hours" min="{{ autoclose_min_hours }}" max="{{ autoclose_max_hours }}" value="{{ autoclose_grace_hours }}" required />
+      <span class="hint">事前通知のあと、この時間以内にメッセージが無ければ自動で閉じます。</span>
+    </label>
+    <div class="actions">
+      <button class="button button-primary" type="submit">自動クローズの設定を保存する</button>
+      <span class="dirty-indicator" data-dirty-indicator hidden>● 未保存の変更があります</span>
+    </div>
+  </form>
+  {% if not can_manage %}
+  <p class="muted small">自動クローズの設定には管理者（Administrator）または「チャンネルを管理」権限が必要です。</p>
+  {% endif %}
 </section>
 
 <section class="card" id="panel-list">

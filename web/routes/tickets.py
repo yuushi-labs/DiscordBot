@@ -5,15 +5,16 @@ from __future__ import annotations
 from typing import Any
 from urllib.parse import quote
 
-from fastapi import APIRouter, Depends, Request
+from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import HTMLResponse
 
 from services import bot_bridge, guild_settings, role_validation
 from services import tickets as ticket_service
+from services.revision import RevisionConflict
 from services.settings_validation import require_id as _require_int
 from web.auth import Session
 from web.deps import WebDeps
-from web.helpers import _extra_role_options, _form_id_list, _snapshot_channel_map, _snapshot_role_map
+from web.helpers import _extra_role_options, _form_id_list, _snapshot_channel_map, _snapshot_role_map, _to_int
 from web.redirects import _redirect
 from web.route_helpers import audit_context
 
@@ -71,6 +72,7 @@ def create_router(deps: WebDeps) -> APIRouter:
         database = db(request)
         snapshot = bot_bridge.find_guild(guild_id)
         current = await guild_settings.get_settings(database, guild_id)
+        autoclose = await ticket_service.get_autoclose_settings(database, guild_id)
         panels = await ticket_service.list_panels(database, guild_id, limit=TICKET_LIST_LIMIT)
         channel_map = _snapshot_channel_map(snapshot)
         channels = (snapshot or {}).get("channels") or []
@@ -106,6 +108,12 @@ def create_router(deps: WebDeps) -> APIRouter:
             open_count=await ticket_service.open_count(database, guild_id),
             claimed_count=await ticket_service.claimed_count(database, guild_id),
             support_role_limit=ticket_service.MAX_SUPPORT_ROLES,
+            autoclose_enabled=autoclose.enabled,
+            autoclose_inactivity_hours=autoclose.inactivity_hours,
+            autoclose_grace_hours=autoclose.grace_hours,
+            autoclose_revision=autoclose.revision,
+            autoclose_min_hours=ticket_service.AUTOCLOSE_MIN_HOURS,
+            autoclose_max_hours=ticket_service.AUTOCLOSE_MAX_HOURS,
             saved=request.query_params.get("saved"),
             error=request.query_params.get("error"),
         )
@@ -155,6 +163,78 @@ def create_router(deps: WebDeps) -> APIRouter:
         except ValueError as error:
             return _redirect(f"{back}?error={quote(str(error))}")
         return _redirect(f"{back}?saved=log_channel")
+
+    @router.post("/guilds/{guild_id}/tickets/autoclose")
+    async def tickets_autoclose_save(
+        request: Request,
+        guild_id: int,
+        session: Session = Depends(page_session),
+    ):
+        """チケットの自動クローズ設定（ON/OFF・無反応時間・猶予時間）を Web から変更する。"""
+        form = await request.form()
+        payload = dict(form)
+        check_csrf(request, session, payload)
+        guild = await write_guild_access(session, guild_id)
+        database = db(request)
+        back = f"/guilds/{guild_id}/tickets"
+        if not role_validation.can_manage_tickets(guild, dev=session.dev):
+            return _redirect(
+                f"{back}?error={quote('チケットの自動クローズ設定には管理者（Administrator）または「チャンネルを管理」権限が必要です。')}"
+            )
+        current = await ticket_service.get_autoclose_settings(database, guild_id)
+        try:
+            enabled = form.get("enabled") not in (None, "")
+            inactivity_hours = ticket_service.parse_autoclose_hours(
+                form.get("inactivity_hours"), default=current.inactivity_hours, label="無反応とみなす時間"
+            )
+            grace_hours = ticket_service.parse_autoclose_hours(
+                form.get("grace_hours"), default=current.grace_hours, label="猶予時間"
+            )
+            # revision は必須（省略・不正な値で楽観ロックを迂回できないようにする）。
+            revision_text = str(form.get("revision") or "").strip()
+            if not revision_text.isdecimal():
+                raise ValueError("画面の情報が古い可能性があります。ページを再読み込みしてから保存してください。")
+            expect_revision = int(revision_text)
+        except (TypeError, ValueError) as error:
+            return _redirect(f"{back}?error={quote(str(error))}")
+        if (
+            enabled == current.enabled
+            and inactivity_hours == current.inactivity_hours
+            and grace_hours == current.grace_hours
+        ):
+            return _redirect(f"{back}?saved=unchanged")
+        try:
+            await ticket_service.update_autoclose_settings(
+                database,
+                guild_id,
+                enabled=enabled,
+                inactivity_hours=inactivity_hours,
+                grace_hours=grace_hours,
+                expect_revision=expect_revision,
+                updated_by=_to_int(session.user_id),
+                audit={
+                    "actor": session.name,
+                    "action": "ticket.autoclose",
+                    "actor_id": session.user_id,
+                    "dev": session.dev,
+                    "detail": {
+                        **audit_context(session, client_ip(request)),
+                        "source": "web",
+                    },
+                },
+            )
+        except RevisionConflict as error:
+            latest = await ticket_service.get_autoclose_settings(database, guild_id)
+            deps.set_conflict_retry(
+                request,
+                payload,
+                revision=str(latest.revision),
+                message=str(error),
+            )
+            raise HTTPException(status_code=409, detail=str(error)) from error
+        except ValueError as error:
+            return _redirect(f"{back}?error={quote(str(error))}")
+        return _redirect(f"{back}?saved=autoclose")
 
     @router.post("/guilds/{guild_id}/tickets/{message_id}")
     async def tickets_panel_save(

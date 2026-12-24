@@ -22,6 +22,7 @@ EXPECTED_TABLES = {
     "welcome_settings",
     "ticket_panels",
     "tickets",
+    "ticket_autoclose_settings",
     "polls",
     "poll_votes",
     "reminders",
@@ -96,8 +97,8 @@ async def test_foreign_keys(db):
 
 def test_schema_version_and_table_count_are_pinned():
     # ドキュメント（README / services/README / SPEC）と同時に更新する。
-    assert SCHEMA_VERSION == 36
-    assert len(EXPECTED_TABLES) == 72
+    assert SCHEMA_VERSION == 37
+    assert len(EXPECTED_TABLES) == 73
 
 
 async def test_schema_version(db):
@@ -119,6 +120,30 @@ async def test_panic_incident_actions_columns_exist(db):
     await cursor.close()
     assert {"panic_incident_actions_enabled", "panic_incident_actions_hours"} <= settings_columns
     assert "incident_actions" in lockdown_columns
+
+
+async def test_ticket_autoclose_schema_exists(db):
+    cursor = await db.conn.execute("PRAGMA table_info(tickets)")
+    ticket_columns = {row["name"] for row in await cursor.fetchall()}
+    cursor = await db.conn.execute("PRAGMA table_info(ticket_autoclose_settings)")
+    autoclose_columns = {row["name"] for row in await cursor.fetchall()}
+    await cursor.close()
+    assert {
+        "last_activity_at",
+        "autoclose_warned_at",
+        "autoclose_state",
+        "autoclose_claimed_at",
+        "autoclose_retry_at",
+    } <= ticket_columns
+    assert {
+        "guild_id",
+        "enabled",
+        "inactivity_hours",
+        "grace_hours",
+        "revision",
+        "updated_at",
+        "updated_by",
+    } <= autoclose_columns
 
 
 async def test_expected_tables_created(db):

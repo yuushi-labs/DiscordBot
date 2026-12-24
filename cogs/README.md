@@ -42,7 +42,7 @@
 | `cogs/verify.py` | 認証パネル（Verify）: 「✅ 認証する」ボタン（または計算問題）で認証済みロールを付与。任意で未認証ロールを剥奪 | `/verify` `/verify guide` `/verify setup` `/verify status` `/verify publish` `/verify enable` `/verify disable` `/verify delete` | あり（✅ 認証する Button・計算問題の Modal） | 依存: `services/verify`・`services/role_conflicts`・`services/guild_settings`・`services/logging`（認証の成功・拒否を記録）。ギルドごとの明示 opt-in（既定 OFF）。`button` 方式は押すだけで通る簡易ゲート（Web 画面と SPEC 9.19 に明記）。保存時・付与時の両方で危険な権限・Bot の階層・チャンネル権限の上書き・予約ロールとの重なりを検証し、判断できないときは付与しない（fail-closed）。Web からは Bot のスナップショットで同じ検証を行い、Bot が起動していないときの有効化は拒否する。同一人物の連打は (ギルド, ユーザー) 単位のロックで直列化し、既に持っている場合は何もしない（冪等）。Web からの送信・削除は `web_publish` / `web_delete`（`bot_bridge` の `verify.publish` / `verify.delete`）。Web の認可後も Bot 側で実行者（`actor_id`）のチャンネル可視性を取り直して確認し、非公開チャンネルは管理者以外に操作させない |
 | `cogs/tempvoice/` | 自動ボイスチャンネル（Temp Voice）: ハブ VC に入ると個人専用の VC を作り、部屋主用のコントロールパネル（ロック・非表示・人数制限・部屋名・譲渡・キック）を投稿する | `/tempvoice` `/tempvoice guide` `/tempvoice setup` `/tempvoice status` `/tempvoice enable` `/tempvoice disable` `/tempvoice delete` | あり（コントロールパネルの Button 5・UserSelect 2・Modal 2・削除の確認 Button） | 依存: `services/tempvoice`・`services/logging`（作成・削除・譲渡・操作の監査記録）。ギルドごとの明示 opt-in（既定 OFF）。`(ギルド, ユーザー)` 単位のロック＋DB の一意索引で同時入室の二重生成を防ぎ、既存の部屋があれば移動だけ。1 人 1 部屋・ギルド上限・カテゴリ 50 チャンネル上限・ギルド 500 チャンネル上限を判定し、作れないときは DM で案内。空室はチャンネル単位のロックで削除直前に人数を取り直し、Discord の削除が成功（または NotFound）してから行を消す（ハブ VC は消さない）。`on_ready` で起動時の孤児掃除（1 回だけ・設定で OFF 可。設定や部屋一覧を読めなかったギルドは、次の再接続でそのギルドだけ再試行する）。パネルの投稿先は Bot の投稿権限と部屋主が読めるかを確かめ、投稿先が見られないときは部屋主が見られるチャンネルへ移す。部屋主が退出したら残留メンバーのいちばん早い人へ譲る。ロック・非表示は `@everyone` と部屋主の、Bot が管理する項目（「チャンネルを見る」「接続」「発言」）だけを変え（他の権限は保ち、解除でロック前の値に戻す）、危険な権限は渡さない。`/tempvoice status` の部屋一覧は「チャンネルを管理」を持つ人だけに見せる。Web の `/guilds/{id}/tempvoice` と同じ設定を共有。 構成: `cogs/tempvoice/` パッケージ（`__init__.py`＝エントリポイント兼再輸出・`cog.py`・`constants.py`・`embeds.py`・`views.py`・`base.py`・`commands.py`・`rooms.py`・`panel.py`・`actions.py`・`overwrites.py`・`cleanup.py`） |
 | `cogs/welcome.py` | 入室・退室メッセージ（Embed タイトル・カラー）と自動ロール | `/welcome` `/welcome setup` `/welcome status` | あり（プレビュー・テスト送信・ON/OFF Button） | 依存: `services/welcome`。ライブプレビューとロール階層の警告つき。参加時の付与直前に管理者/除外/隔離ロール・危険権限・チャンネル権限の上書きを再検証して配らない |
-| `cogs/tickets/` | サポートチケット: パネル設置（選択式のサポートロール・タイトル編集）・専用チャンネル作成・担当者・担当解除・終了＋会話ログ | `/ticket` `/ticket panel` `/ticket edit` `/ticket list` `/ticket add` `/ticket remove` `/ticket unclaim` `/ticket close` `/ticket status` | あり（作成 Button・担当 Button・担当解除 Button・閉じる確認 Button） | 依存: `services/tickets`・`services/guild_settings`（ログ）。終了時に Markdown の Transcript を添付。送信の直前にログチャンネルの非公開を再確認し、公開なら添付しない。構成: `cogs/tickets/` パッケージ（`__init__.py`＝エントリポイント兼再輸出・`cog.py`・`base.py`・`constants.py`・`embeds.py`・`helpers.py`・`transcript.py`・`views.py`・`panel.py`・`commands.py`） |
+| `cogs/tickets/` | サポートチケット: パネル設置（選択式のサポートロール・タイトル編集）・専用チャンネル作成・担当者・担当解除・終了＋会話ログ・無反応の自動クローズ（事前通知→猶予後） | `/ticket` `/ticket panel` `/ticket edit` `/ticket list` `/ticket add` `/ticket remove` `/ticket unclaim` `/ticket close` `/ticket status` `/ticket autoclose` | あり（作成 Button・担当 Button・担当解除 Button・閉じる確認 Button） | 依存: `services/tickets`・`services/guild_settings`（ログ）。終了時に Markdown の Transcript を添付。送信の直前にログチャンネルの非公開を再確認し、公開なら添付しない。自動クローズは 60 秒間隔の `tasks.loop` と `on_message`（最終活動時刻の更新）で処理し、再起動しても DB から復帰する。構成: `cogs/tickets/` パッケージ（`__init__.py`＝エントリポイント兼再輸出・`cog.py`・`base.py`・`constants.py`・`embeds.py`・`helpers.py`・`transcript.py`・`views.py`・`panel.py`・`autoclose.py`・`commands.py`） |
 | `cogs/polls.py` | ボタン式の投票・アンケート（リアルタイム集計・手動/自動締切） | `/poll` | あり（選択肢 5 つ＋自分の投票確認・取り消し・締切 Button） | 依存: `services/polls`・`services/duration`。`duration` 指定で `tasks.loop` が自動締切 |
 | `cogs/reminders.py` | リマインダー（SQLite 保存＋`tasks.loop` で通知） | `/remind` `/remind set` `/remind list` `/remind cancel` | あり（通知メッセージの +10分 / +1時間 / 完了 Button） | 依存: `services/reminders`・`services/duration`。DM 指定とチャンネルへのフォールバック |
 | `cogs/tags.py` | サーバーごとのカスタムタグ（定型文・FAQ・変数展開） | `/tag` `/tag set` `/tag get` `/tag list` `/tag delete` | あり（一覧から選んで表示する Select） | 依存: `services/tags`。`{user}` `{mention}` `{server}` `{channel}` を展開。Web の機能設定（🏷️ タグ）からも同じ `services/tags` で作成・本文変更・削除ができる（上書き・削除は Bot と同じく登録者本人か `manage_messages`）。`/tag delete` も、モデレーター（`administrator` / `manage_messages`）は無条件・権限のない作者は `expected_author_id` 付き DELETE と結果確認にし、読んだあとに差し替えられていたら消さない |
@@ -969,10 +969,10 @@
 
 ## cogs/tickets/ — チケット
 
-- **機能概要**: 問い合わせボタン付きパネルを設置し、押されたら専用テキストチャンネルを作成する。1 人 1 件までの重複制限、サポートロールの閲覧許可、終了時のログ出力に対応する。
-- **ロード方法**: 常時ロード。`cog_load()` で 4 種類の View（パネル・チケット内操作・担当解除・閉じる確認）を `bot.add_view()` に登録する。
+- **機能概要**: 問い合わせボタン付きパネルを設置し、押されたら専用テキストチャンネルを作成する。1 人 1 件までの重複制限、サポートロールの閲覧許可、終了時のログ出力、無反応チケットの自動クローズ（事前通知→猶予後）に対応する。
+- **ロード方法**: 常時ロード。`cog_load()` で 4 種類の View（パネル・チケット内操作・担当解除・閉じる確認）を `bot.add_view()` に登録し、`on_ready` で自動クローズの `tasks.loop`（60 秒間隔）を開始する。
 - **依存**: `services/tickets`・`services/guild_settings`（ログチャンネル）。
-- **構成**: `cogs/tickets/` パッケージ（`__init__.py`＝エントリポイント兼再輸出・`cog.py`・`base.py`・`constants.py`・`embeds.py`・`helpers.py`・`transcript.py`・`views.py`・`panel.py`・`commands.py`）。
+- **構成**: `cogs/tickets/` パッケージ（`__init__.py`＝エントリポイント兼再輸出・`cog.py`・`base.py`・`constants.py`・`embeds.py`・`helpers.py`・`transcript.py`・`views.py`・`panel.py`・`autoclose.py`・`commands.py`）。
 
 ### コマンド
 
@@ -987,6 +987,7 @@
 | `/ticket unclaim` | ハイブリッド | 担当者本人 or スタッフ | このチケットの担当を外す | なし |
 | `/ticket close` | ハイブリッド | 作成者 or スタッフ（`manage_channels` or 設定済み管理者/Mod ロール） | 確認 Button 付きでチケットを閉じる（ボタンと同じ判定） | なし |
 | `/ticket status` | ハイブリッド | `manage_channels` | 開いているチケット数を表示 | なし |
+| `/ticket autoclose` | ハイブリッド | `manage_channels` | 無反応チケットの自動クローズ設定を確認・変更（既定 OFF） | `action`（`status` / `on` / `off` / `set`）`hours`（1〜720 時間）`grace_hours`（1〜720 時間） |
 
 ### 永続 View
 
@@ -1015,6 +1016,7 @@
 - 閉じられるのは作成者かスタッフ（`manage_channels` / 管理者 / 設定済み管理者ロール）。担当はスタッフだけで、作成者は担当者になれない。
 - **担当の解除**: 担当者が再度「担当する」を押すと「担当を外す」Button を出し、`/ticket unclaim` でも解除できる（本人またはスタッフ）。解除するとチケット冒頭の Embed を「🙋 未担当」に戻す。
 - **`/ticket remove <member>`**: チャンネルの個別権限上書きを削除してメンバーを外す。作成者・Bot 自身・実行した本人は外せない。ロールで閲覧できるスタッフには効かない旨を結果 Embed に明記する。
+- **自動クローズ**: ギルド単位の opt-in（既定 OFF・無反応 48 時間・猶予 24 時間、どちらも 1〜720 時間にクランプ）。無反応の時間が過ぎると作成者だけをメンションして「まもなく自動で閉じます」と事前通知し、猶予時間が過ぎても活動が無ければ会話ログを保存してからチャンネルを削除する。チケットへのメッセージ（Bot・Webhook を除く）で最終活動時刻を更新し、事前通知を解除する。終了処理は `autoclose_state` を `closing` に予約して 1 回だけ実行し（手動の「閉じる」は `closing` の行を閉じられない）、収集中の活動・設定の無効化では閉じない。確定後に削除へ失敗しても `pending_delete` のまま次の周期で会話ログを再送せず削除だけ再試行し、手動の「閉じる」からも削除だけ再試行できる。開いているチケットのチャンネル ID は `cog_load` と各周期で DB から復元するので、名前が変わったチャンネルでも活動を拾う。チャンネル削除・権限不足・会話ログの取得失敗などはチケットを閉じずにスキップし、理由を監査ログへ 1 回だけ残して 30 分待たせる（`ticket.autoclose.skipped` / `autoclose_retry_at`）。`/ticket autoclose` の `status`・`off` は時間指定を受け付けない。
 - 終了時は直近 500 件の会話を Markdown（`.md`）にまとめ、ログチャンネルへ添付送信する。ログ未設定なら作成者の DM、それも失敗したら「保存先が未設定」と案内する。
 - **Transcript は公開チャンネルへ送らない**: 送信の直前に、`guild.fetch_channel()` でログチャンネルを Discord から取り直し（キャッシュは権限変更が Gateway で届くまで古い）、`cogs/ui.py` の `private_log_channel_problem()` で `@everyone` から閲覧できないことを確認する。公開に変わっていた・削除されている・権限を確認できない場合は、そのチャンネルには**絶対に添付せず**、警告ログ＋管理者（オーナー・管理者権限/管理者 Mod ロール）への DM＋作成者への DM に切り替え、閉じた人には警告 Embed を返す（同じ理由の管理者 DM は再試行で繰り返さない）。チケット作成・担当決定の通知も同じ取り直しと判定を通す（2026-12-12・Manus レビュー `[高]` 対応）。
 

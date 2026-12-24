@@ -500,3 +500,186 @@ class TicketCommandsMixin(TicketPanelMixin):
         field(embed, "対応中（担当者あり）", f"{claimed} 件", inline=True)
         field(embed, "未担当", f"{max(0, count - claimed)} 件", inline=True)
         await personal_reply(ctx, embed=embed)
+
+    def _autoclose_summary(self, settings: ticket_service.TicketAutocloseSettings) -> str:
+        state = "有効" if settings.enabled else "無効（既定 OFF）"
+        return (
+            f"状態: **{state}**\n"
+            f"無反応とみなす時間: **{settings.inactivity_hours} 時間**\n"
+            f"事前通知から閉じるまでの猶予: **{settings.grace_hours} 時間**"
+        )
+
+    def _autoclose_embed(self, settings: ticket_service.TicketAutocloseSettings) -> discord.Embed:
+        embed = info_embed("チケットの自動クローズ", self._autoclose_summary(settings))
+        field(
+            embed,
+            "仕組み",
+            "無反応の時間が過ぎるとチケットに事前通知を送り、猶予時間が過ぎても活動が無ければ自動で閉じます。\n"
+            "会話ログの保存は手動で閉じたときと同じです。",
+            inline=False,
+        )
+        field(
+            embed,
+            "範囲",
+            f"どちらの時間も {ticket_service.AUTOCLOSE_MIN_HOURS}〜{ticket_service.AUTOCLOSE_MAX_HOURS} 時間の範囲に丸めます。",
+            inline=False,
+        )
+        field(
+            embed,
+            "変え方",
+            "`/ticket autoclose on hours:24 grace_hours:12` のように指定します。\n"
+            "Web の「チケット」画面からも変更できます。",
+            inline=False,
+        )
+        return embed
+
+    @group_command(
+        ticket,
+        name="autoclose",
+        description="無反応なチケットを自動で閉じる設定を確認・変更します（既定 OFF）。",
+    )
+    @app_commands.describe(
+        action="操作（status: 確認 / on: 有効 / off: 無効 / set: 時間だけ変更）",
+        hours="無反応とみなす時間（1〜720 時間・省略すると現在の値）",
+        grace_hours="事前通知から閉じるまでの猶予時間（1〜720 時間・省略すると現在の値）",
+    )
+    @app_commands.choices(
+        action=[
+            app_commands.Choice(name="status（確認）", value="status"),
+            app_commands.Choice(name="on（有効にする）", value="on"),
+            app_commands.Choice(name="off（無効にする）", value="off"),
+            app_commands.Choice(name="set（時間だけ変更）", value="set"),
+        ]
+    )
+    @commands.has_guild_permissions(manage_channels=True)
+    async def autoclose(
+        self,
+        ctx: commands.Context,
+        action: str = "status",
+        hours: int | None = None,
+        grace_hours: int | None = None,
+    ) -> None:
+        guild = ctx.guild
+        assert guild is not None
+        mode = (action or "status").strip().lower()
+        if mode not in {"status", "on", "off", "set"}:
+            await ctx.reply(
+                embed=error_embed(
+                    "操作を確認してください",
+                    "`status`（確認）・`on`（有効）・`off`（無効）・`set`（時間だけ変更）のいずれかを指定してください。",
+                ),
+                mention_author=False,
+            )
+            return
+        current = await ticket_service.get_autoclose_settings(self.bot.db, guild.id)
+        if mode == "status":
+            if hours is not None or grace_hours is not None:
+                await ctx.reply(
+                    embed=error_embed(
+                        "時間は指定できません",
+                        "`status` は現在の設定の確認だけです。時間を変えるには `set` か `on` を指定してください。",
+                    ),
+                    mention_author=False,
+                )
+                return
+            await ctx.reply(embed=self._autoclose_embed(current), mention_author=False)
+            return
+        if mode == "off":
+            if hours is not None or grace_hours is not None:
+                await ctx.reply(
+                    embed=error_embed(
+                        "時間は指定できません",
+                        "`off` は無効にするだけです。時間を変えるには `set` か `on` を指定してください。",
+                    ),
+                    mention_author=False,
+                )
+                return
+            if not current.enabled:
+                await ctx.reply(
+                    embed=info_embed(
+                        "変更はありません",
+                        "自動クローズの設定はそのままです。\n" + self._autoclose_summary(current),
+                    ),
+                    mention_author=False,
+                )
+                return
+            updated = await ticket_service.update_autoclose_settings(
+                self.bot.db,
+                guild.id,
+                enabled=False,
+                updated_by=ctx.author.id,
+                audit={
+                    "actor": str(ctx.author),
+                    "actor_id": ctx.author.id,
+                    "action": "ticket.autoclose",
+                    "detail": {"source": "discord"},
+                },
+            )
+            await ctx.reply(
+                embed=success_embed("自動クローズの設定を保存しました", self._autoclose_summary(updated)),
+                mention_author=False,
+            )
+            return
+        if mode == "set" and hours is None and grace_hours is None:
+            await ctx.reply(
+                embed=error_embed(
+                    "時間を指定してください",
+                    "`hours`（無反応とみなす時間）か `grace_hours`（猶予時間）を指定します。",
+                ),
+                mention_author=False,
+            )
+            return
+        try:
+            new_inactivity = ticket_service.parse_autoclose_hours(
+                hours, default=current.inactivity_hours, label="無反応とみなす時間"
+            )
+            new_grace = ticket_service.parse_autoclose_hours(grace_hours, default=current.grace_hours, label="猶予時間")
+        except ValueError as error:
+            await ctx.reply(embed=error_embed("時間を確認してください", str(error)), mention_author=False)
+            return
+        enabled = True if mode == "on" else current.enabled
+        changes: dict[str, object] = {}
+        if enabled != current.enabled:
+            changes["enabled"] = enabled
+        if new_inactivity != current.inactivity_hours:
+            changes["inactivity_hours"] = new_inactivity
+        if new_grace != current.grace_hours:
+            changes["grace_hours"] = new_grace
+        if not changes:
+            await ctx.reply(
+                embed=info_embed(
+                    "変更はありません",
+                    "自動クローズの設定はそのままです。\n" + self._autoclose_summary(current),
+                ),
+                mention_author=False,
+            )
+            return
+        updated = await ticket_service.update_autoclose_settings(
+            self.bot.db,
+            guild.id,
+            enabled=enabled,
+            inactivity_hours=new_inactivity,
+            grace_hours=new_grace,
+            updated_by=ctx.author.id,
+            audit={
+                "actor": str(ctx.author),
+                "actor_id": ctx.author.id,
+                "action": "ticket.autoclose",
+                "detail": {"source": "discord"},
+            },
+        )
+        clamped_note = ""
+        if hours is not None and hours != new_inactivity:
+            clamped_note = (
+                f"\n※ 無反応とみなす時間は {ticket_service.AUTOCLOSE_MIN_HOURS}〜"
+                f"{ticket_service.AUTOCLOSE_MAX_HOURS} 時間の範囲に丸めました。"
+            )
+        if grace_hours is not None and grace_hours != new_grace:
+            clamped_note += (
+                f"\n※ 猶予時間は {ticket_service.AUTOCLOSE_MIN_HOURS}〜"
+                f"{ticket_service.AUTOCLOSE_MAX_HOURS} 時間の範囲に丸めました。"
+            )
+        await ctx.reply(
+            embed=success_embed("自動クローズの設定を保存しました", self._autoclose_summary(updated) + clamped_note),
+            mention_author=False,
+        )

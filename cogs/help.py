@@ -480,6 +480,7 @@ COMMAND_EXAMPLES: dict[str, str] = {
     "backup restore": "/backup restore 1",
     "rolepanel create": "/rolepanel create",
     "ticket panel": "/ticket panel #サポート",
+    "ticket autoclose": "/ticket autoclose on hours:24 grace_hours:12",
     "tag get": "/tag get よくある質問",
     "rank": "/rank",
     "levels config": "/levels config",
