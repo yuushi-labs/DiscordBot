@@ -45,6 +45,9 @@ PRESET_MULTIPLIERS: Final[dict[str, float]] = {
 
 DEFAULT_PRESET: Final[str] = "standard"
 DEFAULT_DRY_RUN: Final[bool] = True  # 導入直後は誤検知確認を優先（SPEC 11.2 #3 で確定）
+# Anti-Nuke の追加トリガー: 検知は既定 ON（検知＋通知のみ）、自動処罰は明示 opt-in（既定 OFF）。
+DEFAULT_ANTINUKE_EXTRA_DETECTION: Final[bool] = True
+DEFAULT_ANTINUKE_EXTRA_PUNISH: Final[bool] = False
 
 # --- スパム判定のしきい値 --------------------------------------------------
 MASS_MENTION_THRESHOLD: Final[int] = 5
@@ -135,6 +138,16 @@ ANTINUKE_ROLE_CREATE_THRESHOLD: Final[int] = 3
 ANTINUKE_BAN_THRESHOLD: Final[int] = 5
 ANTINUKE_KICK_THRESHOLD: Final[int] = 5
 ANTINUKE_ADMIN_GRANT_THRESHOLD: Final[int] = 1
+# 追加トリガー（Webhook・Prune・危険なロール権限の付与・招待削除・サーバー設定変更）。
+# 既定は「検知＋アラート通知のみ」で、自動処罰はギルド単位の明示 opt-in（既定 OFF）。
+# 誤検知しやすい招待削除はしきい値を高め（5 回）にし、Prune・ロール権限付与・サーバー設定変更は
+# 1 回で検知する（いずれも正規の管理者・除外ロール・Bot 自身・オーナーは対象外）。
+ANTINUKE_WEBHOOK_CREATE_THRESHOLD: Final[int] = 3
+ANTINUKE_WEBHOOK_DELETE_THRESHOLD: Final[int] = 3
+ANTINUKE_PRUNE_THRESHOLD: Final[int] = 1
+ANTINUKE_ROLE_PERM_GRANT_THRESHOLD: Final[int] = 1
+ANTINUKE_INVITE_DELETE_THRESHOLD: Final[int] = 5
+ANTINUKE_GUILD_UPDATE_THRESHOLD: Final[int] = 1
 
 # --- 隔離ロール --------------------------------------------------------------
 # 隔離ロールを付与するとき、各チャンネルに設定する拒否権限。

@@ -17,7 +17,7 @@ from typing import Any
 
 import aiosqlite
 
-SCHEMA_VERSION = 37
+SCHEMA_VERSION = 38
 
 SCHEMA_V1 = """
 CREATE TABLE IF NOT EXISTS schema_version (
@@ -1379,6 +1379,14 @@ CREATE INDEX IF NOT EXISTS idx_tickets_autoclose_due
 """
 
 
+# v38: Anti-Nuke の追加トリガー（Webhook 作成・削除 / メンバー Prune / 危険なロール権限の付与 /
+# 招待削除 / サーバー設定変更）。既定は検知＋通知のみで、自動処罰はギルド単位の明示 opt-in（既定 OFF）。
+SCHEMA_V38 = """
+ALTER TABLE guild_settings ADD COLUMN antinuke_extra_detection_enabled INTEGER NOT NULL DEFAULT 1;
+ALTER TABLE guild_settings ADD COLUMN antinuke_extra_punish_enabled INTEGER NOT NULL DEFAULT 0;
+"""
+
+
 MIGRATIONS: tuple[tuple[int, str], ...] = (
     (1, SCHEMA_V1),
     (2, SCHEMA_V2),
@@ -1417,6 +1425,7 @@ MIGRATIONS: tuple[tuple[int, str], ...] = (
     (35, SCHEMA_V35),
     (36, SCHEMA_V36),
     (37, SCHEMA_V37),
+    (38, SCHEMA_V38),
 )
 
 

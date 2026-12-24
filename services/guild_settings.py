@@ -85,6 +85,11 @@ class GuildSettings:
     panic_incident_actions_enabled: bool = False
     # 有効時間（1〜24 時間、既定 24 時間。Discord の上限が 24 時間）。
     panic_incident_actions_hours: int = lockdown.INCIDENT_ACTIONS_DEFAULT_HOURS
+    # --- Anti-Nuke 追加トリガー（Step 2-⑩） ---------------------------------
+    # 検知は既定 ON（検知＋アラート通知のみ）。自動処罰（危険ロール剥奪＋タイムアウト）は
+    # ギルド単位の明示 opt-in（既定 OFF）かつドライラン OFF のときだけ行う。
+    antinuke_extra_detection_enabled: bool = tuning.DEFAULT_ANTINUKE_EXTRA_DETECTION
+    antinuke_extra_punish_enabled: bool = tuning.DEFAULT_ANTINUKE_EXTRA_PUNISH
     updated_at: str | None = None
 
     @property
@@ -147,6 +152,8 @@ _SETTABLE = {
     "bot_guard_exempt_channel_ids",
     "panic_incident_actions_enabled",
     "panic_incident_actions_hours",
+    "antinuke_extra_detection_enabled",
+    "antinuke_extra_punish_enabled",
 }
 
 # AI 設定のキー（書き込み時点の権限再確認・対象の絞り込みに使う）。
@@ -267,6 +274,8 @@ def _row_to_settings(row: aiosqlite.Row) -> GuildSettings:
         bot_guard_exempt_channel_ids=_safe_int_list(row["bot_guard_exempt_channel_ids"]),
         panic_incident_actions_enabled=bool(row["panic_incident_actions_enabled"]),
         panic_incident_actions_hours=_safe_incident_hours(row["panic_incident_actions_hours"]),
+        antinuke_extra_detection_enabled=bool(row["antinuke_extra_detection_enabled"]),
+        antinuke_extra_punish_enabled=bool(row["antinuke_extra_punish_enabled"]),
         updated_at=row["updated_at"],
     )
 
@@ -536,6 +545,11 @@ async def update_settings(
             if fields.get("panic_incident_actions_hours") is None
             else lockdown.coerce_incident_hours(fields["panic_incident_actions_hours"])
         )
+        # --- Anti-Nuke 追加トリガー ------------------------------------------
+        antinuke_extra_detection = bool(
+            fields.get("antinuke_extra_detection_enabled", current.antinuke_extra_detection_enabled)
+        )
+        antinuke_extra_punish = bool(fields.get("antinuke_extra_punish_enabled", current.antinuke_extra_punish_enabled))
         values = {
             "guild_id": guild_id,
             "preset": fields.get("preset", current.preset),
@@ -586,6 +600,8 @@ async def update_settings(
             "bot_guard_exempt_channel_ids": json.dumps(guard_excluded),
             "panic_incident_actions_enabled": int(panic_incident_enabled),
             "panic_incident_actions_hours": panic_incident_hours,
+            "antinuke_extra_detection_enabled": int(antinuke_extra_detection),
+            "antinuke_extra_punish_enabled": int(antinuke_extra_punish),
             "updated_at": _now(),
         }
         await conn.execute(
@@ -598,7 +614,8 @@ async def update_settings(
                     ai_out_action, ai_min_confidence, anti_bot_add_enabled, allowed_bot_ids,
                     bot_webhook_guard_enabled, webhook_auto_delete_enabled,
                     allowed_webhook_ids, bot_guard_exempt_channel_ids,
-                    panic_incident_actions_enabled, panic_incident_actions_hours, updated_at
+                    panic_incident_actions_enabled, panic_incident_actions_hours,
+                    antinuke_extra_detection_enabled, antinuke_extra_punish_enabled, updated_at
                 ) VALUES (
                     :guild_id, :preset, :dry_run, :log_channel_id, :admin_role_ids,
                     :exempt_role_ids, :quarantine_role_id, :overrides, :ephemeral_public_commands,
@@ -607,7 +624,8 @@ async def update_settings(
                     :ai_out_action, :ai_min_confidence, :anti_bot_add_enabled, :allowed_bot_ids,
                     :bot_webhook_guard_enabled, :webhook_auto_delete_enabled,
                     :allowed_webhook_ids, :bot_guard_exempt_channel_ids,
-                    :panic_incident_actions_enabled, :panic_incident_actions_hours, :updated_at
+                    :panic_incident_actions_enabled, :panic_incident_actions_hours,
+                    :antinuke_extra_detection_enabled, :antinuke_extra_punish_enabled, :updated_at
                 )
                 ON CONFLICT(guild_id) DO UPDATE SET
                     preset = excluded.preset,
@@ -635,6 +653,8 @@ async def update_settings(
                     bot_guard_exempt_channel_ids = excluded.bot_guard_exempt_channel_ids,
                     panic_incident_actions_enabled = excluded.panic_incident_actions_enabled,
                     panic_incident_actions_hours = excluded.panic_incident_actions_hours,
+                    antinuke_extra_detection_enabled = excluded.antinuke_extra_detection_enabled,
+                    antinuke_extra_punish_enabled = excluded.antinuke_extra_punish_enabled,
                     updated_at = excluded.updated_at
                 """,
             values,

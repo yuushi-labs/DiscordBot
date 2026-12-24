@@ -18,6 +18,17 @@ _AUDIT_ACTIONS = {
     discord.AuditLogAction.kick: "kick",
 }
 
+# 追加トリガー（Step 2-⑩。既定は検知＋通知のみ。自動処罰はギルド単位の opt-in）。
+# `role_update` の危険権限付与（`role_perm_grant`）と `member_role_update` の管理者付与
+# （`admin_grant`）は before/after を見て判定するためここには入れない。
+_EXTRA_AUDIT_ACTIONS = {
+    discord.AuditLogAction.webhook_create: "webhook_create",
+    discord.AuditLogAction.webhook_delete: "webhook_delete",
+    discord.AuditLogAction.member_prune: "member_prune",
+    discord.AuditLogAction.invite_delete: "invite_delete",
+    discord.AuditLogAction.guild_update: "guild_update",
+}
+
 _STAGE_LABELS = {
     heat.Stage.DELETE: "削除",
     heat.Stage.WARN: "警告",

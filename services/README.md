@@ -3,7 +3,7 @@
 **Discord 側の Cog と、将来の Web ダッシュボード（`web/`）の両方から使う共通ロジックを置く場所です。**
 
 
-> 第 1 弾・第 2 弾・第 3 弾（UX 改良と Web ダッシュボード）・第 4 弾（口コミ改善の追加対応）・第 5 弾（自己再起動 / 一般コマンドの ephemeral 設定）・第 6 弾（サーバーサイドセッション / ダッシュボード改善）・第 7 弾（Jev AI モデレーション）・第 8 弾（詳細監査ログ）・第 9 弾（レベル・XP）・第 10 弾（スティッキーメッセージ `sticky`）・第 11 弾の第 1 段階（サーバー構成バックアップ `backup`）・バックアップ第 2 段階（ドライラン差分表示）・バックアップ第 3 段階（安全モード復元）・第 11 弾の第 2 段階（不正 Bot 追加・外部 Bot/Webhook 監視 `bot_guard`）・第 13 弾（スターボード `starboard`）・分散スパム（クロスユーザー連投）とソルト対策・UX 第 4 弾（スティッキーの Embed 化・チケットパネルの本文編集）・第 15 弾（認証パネル `verify`）・第 16 弾（自動ボイスチャンネル `tempvoice`）・第 17 弾（タグ・抽選の Web 化と定期アナウンス `announce`）・第 18 弾（警告の累積オート処置 `warn_escalation`）・第 19 弾（`/setup` 司令塔 第 1 弾＝機能カタログ `setup_catalog`・一括プリフライト `setup_preflight`・ID 記録と理由残留 `setup_state`）・第 20 弾（サーバー防衛レーダー `defense_radar` 第 1 弾）・第 22 弾（スティッキーロール `sticky_roles`）・第 23 弾（サーバー統計カウンター `counters`）・第 24 弾（NGワードフィルタ `ngword`）・第 25 弾（チケットの自動クローズ）に合わせて更新済み（**スキーマ v37**・73 テーブル。v20 は `rolepanel_panels.short_id`、v21 は `backup_restore_links`、v22 は `ticket_panels.title` / `description` の追加、v23 は `verify_settings` / `verify_challenges`、v24 は `tempvoice_settings` / `temp_voice_channels`、v25 は `announcements` の追加、v26 は `announcements.revision` / `last_sent_slot` の追加、v27 は `warn_rules` / `warn_rule_firings` の追加、v28 は `setup_assets` / `setup_blocked` の追加、v29 は `radar_settings` / `radar_bands` / `radar_incidents` / `radar_evidence` / `radar_join_events` / `radar_releases` / `radar_audit_logs` の追加、v30 は `suggestion_settings` / `suggestions` / `suggestion_votes` の追加、v31 は `rolepanel_panels.updated_at` の追加、v32 は `radar_network_settings` / `radar_network_signals` / `radar_network_appeals` / `radar_network_audit_logs` の追加、v33 は `guild_settings.panic_incident_actions_enabled` / `panic_incident_actions_hours` と `lockdowns.incident_actions` の追加、v34 は `sticky_role_settings` / `sticky_role_snapshots` の追加、v35 は `counter_config` / `stat_counters` の追加、v36 は `ngword_settings` / `ngword_entries` の追加、v37 は `ticket_autoclose_settings` の追加と `tickets.last_activity_at` / `autoclose_warned_at` / `autoclose_state` / `autoclose_claimed_at` / `autoclose_retry_at` の追加）。サービスを追加・変更・削除したら、**同一コミット / PR 内で**このファイルを更新してください（[`../AGENTS.md`](../AGENTS.md) 第 1 章・第 2 章）。
+> 第 1 弾・第 2 弾・第 3 弾（UX 改良と Web ダッシュボード）・第 4 弾（口コミ改善の追加対応）・第 5 弾（自己再起動 / 一般コマンドの ephemeral 設定）・第 6 弾（サーバーサイドセッション / ダッシュボード改善）・第 7 弾（Jev AI モデレーション）・第 8 弾（詳細監査ログ）・第 9 弾（レベル・XP）・第 10 弾（スティッキーメッセージ `sticky`）・第 11 弾の第 1 段階（サーバー構成バックアップ `backup`）・バックアップ第 2 段階（ドライラン差分表示）・バックアップ第 3 段階（安全モード復元）・第 11 弾の第 2 段階（不正 Bot 追加・外部 Bot/Webhook 監視 `bot_guard`）・第 13 弾（スターボード `starboard`）・分散スパム（クロスユーザー連投）とソルト対策・UX 第 4 弾（スティッキーの Embed 化・チケットパネルの本文編集）・第 15 弾（認証パネル `verify`）・第 16 弾（自動ボイスチャンネル `tempvoice`）・第 17 弾（タグ・抽選の Web 化と定期アナウンス `announce`）・第 18 弾（警告の累積オート処置 `warn_escalation`）・第 19 弾（`/setup` 司令塔 第 1 弾＝機能カタログ `setup_catalog`・一括プリフライト `setup_preflight`・ID 記録と理由残留 `setup_state`）・第 20 弾（サーバー防衛レーダー `defense_radar` 第 1 弾）・第 22 弾（スティッキーロール `sticky_roles`）・第 23 弾（サーバー統計カウンター `counters`）・第 24 弾（NGワードフィルタ `ngword`）・第 25 弾（チケットの自動クローズ）・第 26 弾（Anti-Nuke 追加トリガー）に合わせて更新済み（**スキーマ v38**・73 テーブル。v20 は `rolepanel_panels.short_id`、v21 は `backup_restore_links`、v22 は `ticket_panels.title` / `description` の追加、v23 は `verify_settings` / `verify_challenges`、v24 は `tempvoice_settings` / `temp_voice_channels`、v25 は `announcements` の追加、v26 は `announcements.revision` / `last_sent_slot` の追加、v27 は `warn_rules` / `warn_rule_firings` の追加、v28 は `setup_assets` / `setup_blocked` の追加、v29 は `radar_settings` / `radar_bands` / `radar_incidents` / `radar_evidence` / `radar_join_events` / `radar_releases` / `radar_audit_logs` の追加、v30 は `suggestion_settings` / `suggestions` / `suggestion_votes` の追加、v31 は `rolepanel_panels.updated_at` の追加、v32 は `radar_network_settings` / `radar_network_signals` / `radar_network_appeals` / `radar_network_audit_logs` の追加、v33 は `guild_settings.panic_incident_actions_enabled` / `panic_incident_actions_hours` と `lockdowns.incident_actions` の追加、v34 は `sticky_role_settings` / `sticky_role_snapshots` の追加、v35 は `counter_config` / `stat_counters` の追加、v36 は `ngword_settings` / `ngword_entries` の追加、v37 は `ticket_autoclose_settings` の追加と `tickets.last_activity_at` / `autoclose_warned_at` / `autoclose_state` / `autoclose_claimed_at` / `autoclose_retry_at` の追加、v38 は `guild_settings.antinuke_extra_detection_enabled` / `antinuke_extra_punish_enabled` の追加）。サービスを追加・変更・削除したら、**同一コミット / PR 内で**このファイルを更新してください（[`../AGENTS.md`](../AGENTS.md) 第 1 章・第 2 章）。
 
 
 ## この層に置くもの
@@ -40,7 +40,7 @@
 
 | ファイルパス | 機能概要 | 主に扱うテーブル | 利用元（Cog / Web） | 備考 |
 | --- | --- | --- | --- | --- |
-| `services/database.py` | SQLite 接続・PRAGMA・マイグレーション・トランザクション・`VACUUM INTO` バックアップ | 全テーブル / `schema_version` | 全 Cog / Web | 接続の唯一の入口（スキーマ v37）。`backup_to()` は独立した接続で実行し、共有の書き込みロックを長時間占有しない |
+| `services/database.py` | SQLite 接続・PRAGMA・マイグレーション・トランザクション・`VACUUM INTO` バックアップ | 全テーブル / `schema_version` | 全 Cog / Web | 接続の唯一の入口（スキーマ v38）。`backup_to()` は独立した接続で実行し、共有の書き込みロックを長時間占有しない
 | `services/revision.py` | 同時編集の世代（`revision`）の正規化・欠落（`absent`）の表現・競合例外 `RevisionConflict` | なし | `services/guild_settings.py` / `services/welcome.py` / `services/rolepanel.py` / Web | Discord 非依存。revision の比較は各サービスの書き込みトランザクション内で行う |
 | `services/update.py` | 自己更新（`git pull --ff-only` の実行と結果分類、`requirements*.txt` / `constraints.txt` 変更時の `pip install`、`.env.example` に増えた項目の `.env` への自動追記） | なし | `cogs/owner.py`（`/update`）・`main.py`（起動時の `sync_env_at_startup()`） | Discord 非依存。失敗理由を日本語に分類し、成功時だけ再起動する。`.env` は既存の値を変えず、差分が無ければ書き換えない |
 | `services/bot_bridge.py` | Bot → Web のスナップショット（ギルド名・チャンネル（`type` / `private` / `nsfw` / `restricted`）・ロール・レイテンシ・稼働時間・ゲートウェイ接続）と、Web → Bot の**操作ランナー**（`backup.create`・`config.changed`）。**鮮度付きの稼働状態 `snapshot_status()`**（更新が 90 秒超で `stale: True`・実効 `ready: False`、ゲートウェイ切断も `ready: False`）。`discord` 非依存 | なし（メモリ） | `main.py` / `web/` | 同一プロセスで動く Web が Bot のライブ状態を参照し、ライブ状態が要る操作（手動バックアップの作成）と設定キャッシュの破棄を Bot 側で実行するためのブリッジ。Bot 未起動のときは `BotUnavailable` |
@@ -50,7 +50,7 @@
 | `services/sessions.py` | Web ダッシュボードのサーバーサイドセッション（保存・取得・削除・期限切れ掃除・署名鍵の解決） | `web_sessions` / `app_meta` | `web/` | Cookie には短い `session_id` だけ。`SESSION_SECRET` 未設定時は DB と同じディレクトリの `.session_secret`（既定 `data/.session_secret`・`0600`。旧 `app_meta` の鍵は移行して削除）に一度だけ生成した鍵を保存し、再起動後も維持する。ファイルを書き込めない環境では `app_meta` に保存するフォールバックがある（その場合だけ鍵が DB に含まれる）。アクセストークンは **`enc:v2:`**（AES-256-GCM。鍵は HKDF-SHA256 でセッション秘密 + salt から導出、AAD に接頭辞と salt）で保存し、nonce は毎回 `os.urandom(12)`。旧 `enc:v1:`（HMAC-XOR）と平文は**復号しない・書き換えない**（案A クリーン切替。該当セッションは再ログイン）。空でないトークンに鍵が無いときは平文を返さず `ValueError`。**旧版（`enc:v1:`）へ切り戻す前に `web_sessions` を空にする**（旧版は `enc:v2:` の値を平文と誤認して `enc:v1:` で包み直すため。全セッション失効→再ログインで復旧する） |
 | `services/tuning.py` | 既定値（Heat 配点・しきい値・プリセット倍率・レイド/Anti-Nuke 閾値など）を 1 か所に集約 | なし | 全サービス | SPEC 9.4・第 11 章 #1/#3/#13 で確定（2026-12-18）。変更はここ・テスト・SPEC 9.4 を同時に更新する。ギルド単位の上書きは `overrides` で行う |
 | `services/settings_validation.py` | ギルド設定の入力検証・正規化を 1 か所に集約（ID・数値・上書き・プリセット切替時のしきい値正規化・AI 設定の範囲検証・設定ペイロードの純粋検証・`/setup` 数値 Modal の入力）。既存の入口ごとのエラーメッセージを維持 | なし | `web/`・`services/guild_settings.py`・`services/logging.py`・`services/levels.py`・`cogs/setup/` | Discord 非依存。Web と Cog で同じ基準を使う。`guild_settings` は `check_ai_*` / `validate_overrides` / `_coerce_id` などの既存名を互換のため再輸出する |
-| `services/guild_settings.py` | ギルド設定（プリセット・ドライラン・ログ CH・管理者/Mod ロール・除外ロール・隔離ロール・数値上書き・一般コマンドの ephemeral 表示・不正 Bot/Webhook 監視・パニック時の Incident Actions の opt-in 設定） | `guild_settings` | `cogs/setup/` / `cogs/admin/` / `cogs/antiraid/` / `cogs/ui.py` / Web | `get_settings` は未保存なら既定値を返す（書き込まない）。`update_settings` は**トランザクション内で読んだ確定値を返す**（commit 後の読み直しが失敗しても、保存済みの値を「保存していません」と報告しない）。`ephemeral_public_commands`（既定 `False`）。隔離ロールを残したままドライランを OFF にする保存は、`dry_run_disable_authorized`（実行者の管理者確認）が無いと拒否し、書き込みトランザクション内の最新状態で隔離ロールを再検証する（`dry_run_disable_validated_roles` で「検証した隔離 ID と管理者/除外ロールの構成」を渡したときは、保存対象と一致したときだけ再検証を省く）。ログチャンネルは、検証した基準（`log_channel_checked_against`）と書き込みトランザクション内の最新値が違えば保存しない（後から直された値を古い値で戻さない） |
+| `services/guild_settings.py` | ギルド設定（プリセット・ドライラン・ログ CH・管理者/Mod ロール・除外ロール・隔離ロール・数値上書き・一般コマンドの ephemeral 表示・不正 Bot/Webhook 監視・パニック時の Incident Actions の opt-in 設定・Anti-Nuke 追加トリガーの検知/自動処罰スイッチ） | `guild_settings` | `cogs/setup/` / `cogs/admin/` / `cogs/antiraid/` / `cogs/ui.py` / Web | `get_settings` は未保存なら既定値を返す（書き込まない）。`update_settings` は**トランザクション内で読んだ確定値を返す**（commit 後の読み直しが失敗しても、保存済みの値を「保存していません」と報告しない）。`ephemeral_public_commands`（既定 `False`）。隔離ロールを残したままドライランを OFF にする保存は、`dry_run_disable_authorized`（実行者の管理者確認）が無いと拒否し、書き込みトランザクション内の最新状態で隔離ロールを再検証する（`dry_run_disable_validated_roles` で「検証した隔離 ID と管理者/除外ロールの構成」を渡したときは、保存対象と一致したときだけ再検証を省く）。ログチャンネルは、検証した基準（`log_channel_checked_against`）と書き込みトランザクション内の最新値が違えば保存しない（後から直された値を古い値で戻さない） |
 | `services/setup_catalog.py` | `/setup` 司令塔の**共通機能カタログ**（Discord 非依存）。16 機能の「必須 / 任意」「現在の状態（完了 / 未設定 / 意図的OFF / 権限不足 / 要手動対応）」「必要権限」「始め方」を構造化して返す。**完了の定義**: 未設定（まだ触っていない）と意図的OFF（設定したうえで OFF）を混ぜない | なし | `cogs/setup/`（機能チェックリスト・ダッシュボードの集計）/ Web（将来） | 状態は各サービスの設定とギルドのライブ状態を `dict` にそろえて評価する。ON の機能は**いま動くか**まで見る（AI は実行環境の鍵の有無、認証パネル・チケットは投稿先と投稿メッセージの実在、ウェルカムは通知先で Bot が投稿できるか、アナウンスは投稿先が使えるか、スターボードの転載元は実行側と同じ `starboard_service.channel_problem()` で判定（送信権限は不要）、スティッキーは有効件数）。確認できなかったものは削除と区別して理由に添える。読めなかったもの（`settings_unknown` / `assets_unknown` / `blocked_unknown`）は「未設定」「記録なし」と混ぜず、`Checklist.read_problems` として返す。`build_checklist()` は `setup_preflight.run()` の診断結果を機能へ結び付け、`setup_blocked` の理由（部分適用の残り）を「要手動対応」として上書きする。読み取りのみ |
 | `services/setup_preflight.py` | `/setup` の**一括プリフライト**（Discord 非依存）。Bot のギルド権限・ロール階層（Bot より上/外部連携/削除済み）・ログチャンネルの非公開性（公開・確認不能・投稿不可）・`/setup` が作成したロール/チャンネルの有無をまとめて診断 | なし | `cogs/setup/` / `services/setup_catalog.py` / Web（将来） | 読み取りのみで、Discord にも DB にも書き込まない。権限は `administrator` を全権限として扱う。**確認できなかった値は fail-closed**（`bot_can_send` が `True` でなければ問題、位置の不明なロール・既定ロール（`@everyone`）は付与できない、作成物の記録を読めなければ「残っています」と言わない）。渡された権限の並びは先頭で実体化し、イテレータを渡されても本文と戻り値が同じ結果になる。足りない権限・問題のあるチャンネル/ロールを返し、カタログが「権限不足（Bot に無い）」と「要手動対応（Bot からは直せない）」を分けて表示する。ID の文字列は十進数字だけを受け付ける  カタログが「その設定のときだけ要る権限」を判定できるよう、`bot_missing_permissions()` も公開する（`administrator` は全権限として扱う）。 |
 | `services/setup_apply.py` | `/setup` の**部分適用の規則**（Discord 非依存）。変わった項目の判定（画面を開いた時点の値を基準にできる）・保存するまとまりの順（ロール群 → ログ → 基本設定 → AI）・保存結果の照合（同時更新で見送られた場合との区別）・残すべき保留理由（すでに値が入った項目の古い理由は残さない） | なし | `cogs/setup/` / Web（将来） | Cog から保存規則を切り離し、Web など別の入口でも同じ規則を使えるようにする。ライブの権限・ロール検証と画面の描画は Cog に残す  ドライランを OFF → ON にする保存では `save_groups(dry_run_first=True)` で `dry_run` を先頭のまとまりにする（ロール群を先に確定させて「実処置が動く状態」を残さない）。 |
@@ -100,13 +100,13 @@
 | `services/info.py` | DB 応答時間・処罰件数の集計・稼働時間の表示 | `punishments`（読取） | `cogs/info.py` / Web | `/ping` `/userinfo` 用 |
 
 
-## テーブル対応（スキーマ v37・73 テーブル）
+## テーブル対応（スキーマ v38・73 テーブル）
 
 
 | テーブル | 所有サービス | 用途 |
 | --- | --- | --- |
 | `schema_version` | `services/database.py` | スキーマのバージョン管理 |
-| `guild_settings` | `services/guild_settings.py` | ギルド単位の設定（プリセット・ドライラン・ログ CH・ロール・数値上書き・パニック時の Incident Actions の opt-in 設定） |
+| `guild_settings` | `services/guild_settings.py` | ギルド単位の設定（プリセット・ドライラン・ログ CH・ロール・数値上書き・パニック時の Incident Actions の opt-in 設定・Anti-Nuke 追加トリガーの検知/自動処罰スイッチ） |
 | `heat_state` | `services/heat.py` | ユーザーごとの Heat と最終更新時刻 |
 | `ai_usage_cycles` | `services/ai_moderation.py` | 月次サイクルの確定消費（入力トークン・概算 USD・停止時刻） |
 | `ai_reservations` | `services/ai_moderation.py` | 通信中の仮予約（`reserved` → 条件付き UPDATE で実精算、期限切れ・起動時に回収） |
@@ -198,7 +198,7 @@
 | `await close()` | 接続を閉じる |
 | `conn` | `aiosqlite.Connection`（未接続なら例外） |
 | `connected` | 接続済みかどうか |
-| `await schema_version()` | 現在のスキーマバージョン（v37。最新は `services/database.py` の `SCHEMA_VERSION`） |
+| `await schema_version()` | 現在のスキーマバージョン（v38。最新は `services/database.py` の `SCHEMA_VERSION`）
 | `await pragma(name)` | PRAGMA の値を文字列で取得 |
 | `await backup_to(path)` | WAL 中の DB を 1 ファイルへ複製 |
 | `transaction()` | 接続単位で排他した書き込みトランザクション。`async with db.transaction() as conn:` で `BEGIN IMMEDIATE` 〜 `commit()` / `rollback()` を 1 本のロックで直列化する（内部で `commit()` するサービス関数の書き込みは巻き戻せない点に注意） |
@@ -475,7 +475,7 @@
 
 ## services/antinuke.py — Anti-Nuke
 
-- **機能概要**: 監査ログの操作種別を危険操作として分類し、時間窓の回数が閾値を超えたかを判定する純粋関数。
+- **機能概要**: 監査ログの操作種別を危険操作として分類し、時間窓の回数が閾値を超えたかを判定する純粋関数。従来トリガー（チャンネル/ロールの作成・削除、BAN/Kick、`administrator` 付与）と、追加トリガー（Webhook 作成・削除、メンバー Prune、危険なロール権限の付与、招待削除、サーバー設定変更）を分けて扱う。追加トリガーは**既定で検知＋通知のみ**（自動処罰はギルド単位の明示 opt-in）で、正規の管理者は `bot_guard.is_trusted_actor()` と同じ基準で除外する。
 - **利用元**: `cogs/antiraid/` / Web。
 - **扱うテーブル**: なし。
 
@@ -483,14 +483,18 @@
 
 | 関数 | 説明 |
 | --- | --- |
-| `is_dangerous(action)` | 危険操作か（チャンネル/ロールの削除・作成、BAN/Kick、管理者付与） |
-| `threshold_for(action)` | 操作ごとの閾値 |
-| `is_over_threshold(action, count_in_window)` | 閾値超過か |
+| `is_dangerous(action)` | 危険操作か（従来トリガーと追加トリガーの両方） |
+| `is_extra_trigger(action)` | 追加トリガー（既定は検知＋通知のみ）か |
+| `threshold_for(action)` / `is_over_threshold(action, count_in_window)` | 操作ごとの閾値（追加トリガーは `EXTRA_THRESHOLDS`）と閾値超過か |
 | `recent_count(timestamps, now, window)` / `should_trigger(action, timestamps, now, window)` | 時間窓の回数と発動判定 |
 | `is_admin_grant(before_administrator, after_administrator)` | 管理者権限の新規付与か |
-| `role_update_adds_dangerous_permission(before, after)` | ロール更新で追加された危険権限 |
-| `role_update_adds_administrator(before, after)` | ロール更新で `administrator` が新たに付与されたか（Anti-Nuke の「管理者付与」検知はこれだけを使う） |
+| `role_update_adds_dangerous_permissions(before, after)` / `role_update_adds_dangerous_permission(before, after)` | ロール更新で追加された危険権限の全件（リスト）/ 最初の 1 件 |
+| `role_update_adds_administrator(before, after)` | ロール更新で `administrator` が新たに付与されたか（Anti-Nuke の「管理者付与」検知はこれだけを従来トリガーの処罰対象にする） |
+| `is_trusted_actor(*, actor_id, guild_owner_id, has_administrator, role_ids, admin_role_ids, exempt_role_ids)` | 追加トリガーで「正規の管理者」（オーナー・`administrator`・管理者/Mod ロール・除外ロール）として検知から除外するか。`manage_guild` だけでは信頼に数えない（該当操作の実行に必要な権限で、信頼に数えると検知が動かないため） — 純粋関数 |
+| `can_punish_extra_actor(*, actor_id, guild_owner_id, has_administrator, has_manage_guild, role_ids, admin_role_ids, exempt_role_ids)` | 追加トリガーの自動処罰（opt-in）の対象にしてよいか。オーナー・`administrator` / `manage_guild`・管理者/Mod ロール・除外ロール・実行者不明は `False`（処罰しない） — 純粋関数 |
+| `changed_guild_fields(before, after)` / `describe_action(action)` | `guild_update` で検知対象のサーバー設定（名前・アイコン・バナー・スプラッシュ・バニティ URL）の変更点と、操作の日本語名 |
 | `is_safe_role(permissions)` / `action_result(role_stripped, timed_out)` | 剥奪後に残すロールの判定と、実際の処置結果（成功・部分成功・失敗） |
+| `describe_action_result(result)` | 通知・履歴用の日本語説明（`dry_run` / `alert_only`（検知のみ） / `role_strip` / `role_strip_partial` / `failed`） |
 
 ## services/moderation.py — 処罰履歴
 

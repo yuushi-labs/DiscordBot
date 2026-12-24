@@ -19,8 +19,9 @@ from cogs.ui import (
     personal_reply,
     success_embed,
 )
-from services import detections, lockdown, slowmode
-from services.guild_settings import get_settings, update_id_list, update_settings
+from services import antinuke, detections, lockdown, slowmode, tuning
+from services import logging as audit_service
+from services.guild_settings import GuildSettings, get_settings, update_id_list, update_settings
 
 from .base import AntiRaidBase
 from .constants import _ANTIBOT_LIST_LABELS, _ANTIBOT_TOGGLE_LABELS, _ANTIBOT_USAGE
@@ -29,6 +30,69 @@ from .helpers import _parse_snowflake
 from .panic import _incident_labels
 
 logger = logging.getLogger(__name__)
+
+# Anti-Nuke 追加トリガーの設定変更を詳細監査ログに残すときのイベント種別（Web と同じ）。
+_ANTINUKE_SETTINGS_AUDIT_EVENT = "antiraid_antinuke_settings"
+_ANTINUKE_TOGGLE_LABELS = {
+    "antinuke_extra_detection_enabled": "追加トリガーの検知",
+    "antinuke_extra_punish_enabled": "追加トリガーの自動処罰",
+}
+_ANTINUKE_USAGE = "`.!antinuke status` / `detect_on` / `detect_off` / `punish_on` / `punish_off`"
+
+
+def _antinuke_status_embed(settings: GuildSettings) -> Any:
+    """`/antinuke status` の Embed（追加トリガーの設定としきい値）。"""
+    embed = info_embed(
+        "Anti-Nuke（追加トリガー）",
+        "既定は「検知＋アラート通知のみ」です。自動処罰（危険ロール剥奪＋タイムアウト）は"
+        "管理者が opt-in し、お試し監視（ドライラン）が OFF のときだけ行います。",
+    )
+    field(embed, "追加トリガーの検知", "ON" if settings.antinuke_extra_detection_enabled else "OFF", inline=True)
+    punish = "ON" if settings.antinuke_extra_punish_enabled else "OFF"
+    if settings.antinuke_extra_punish_enabled and settings.dry_run:
+        punish += "（ドライラン中は実行されません）"
+    field(embed, "追加トリガーの自動処罰", punish, inline=True)
+    field(embed, "お試し監視（ドライラン）", "ON" if settings.dry_run else "OFF", inline=True)
+    lines = [
+        f"• {antinuke.describe_action(action)}（`{action}`）: {threshold} 回 / {tuning.ANTINUKE_WINDOW_SECONDS} 秒"
+        for action, threshold in antinuke.EXTRA_THRESHOLDS.items()
+    ]
+    field(embed, "対象トリガーとしきい値", "\n".join(lines), inline=False)
+    field(
+        embed,
+        "対象外（誤爆防止）",
+        "サーバー所有者・Bot 自身・除外ロール・正規の管理者（`administrator`・管理者/Mod ロール）。"
+        "`manage_guild` だけの実行者は検知しますが自動処罰の対象にしません",
+        inline=False,
+    )
+    return embed
+
+
+async def _record_antinuke_settings_audit(
+    db: Any,
+    guild_id: int,
+    *,
+    actor_id: int | None,
+    actor_name: str | None,
+    changes: list[str],
+) -> None:
+    """Anti-Nuke 追加トリガーの設定変更を詳細監査ログに残す（詳細監査ログが ON のときだけ）。"""
+    try:
+        config = await audit_service.get_config(db, guild_id)
+        if not config.enabled:
+            return
+        await audit_service.record_event(
+            db,
+            config,
+            audit_service.LogEvent(
+                event_type=_ANTINUKE_SETTINGS_AUDIT_EVENT,
+                actor_id=actor_id,
+                actor_name=actor_name,
+                detail={"changes": changes, "summary": "Anti-Nuke 追加トリガーの設定変更"},
+            ),
+        )
+    except Exception:  # noqa: BLE001 - 監査記録の失敗で保存結果を変えない
+        logger.exception("Anti-Nuke の設定変更を監査ログに記録できませんでした guild=%s", guild_id)
 
 
 class CommandsMixin(AntiRaidBase):
@@ -129,6 +193,68 @@ class CommandsMixin(AntiRaidBase):
             return
         await ctx.send(embed=error_embed("使い方", _ANTIBOT_USAGE))
 
+    # -- /antinuke -----------------------------------------------------------
+    @hybrid_command(
+        name="antinuke",
+        description="Anti-Nuke の追加トリガー（Webhook・Prune・ロール権限変更・招待削除・サーバー設定変更）の設定と状態を表示・変更します。",
+    )
+    @app_commands.describe(
+        action="操作: status（状態表示）/ detect_on / detect_off / punish_on / punish_off",
+    )
+    @commands.guild_only()
+    @moderator_only()
+    async def antinuke_command(self, ctx: commands.Context, action: str | None = None) -> None:
+        """追加トリガーの状態表示（モデレーター以上）と、検知・自動処罰の切替（管理者のみ）。"""
+        assert ctx.guild is not None
+        settings = await get_settings(self.bot.db, ctx.guild.id)
+        mode = (action or "status").strip().lower()
+        if mode == "status":
+            await personal_reply(ctx, embed=_antinuke_status_embed(settings))
+            return
+        toggles = {
+            "detect_on": ("antinuke_extra_detection_enabled", True),
+            "detect_off": ("antinuke_extra_detection_enabled", False),
+            "punish_on": ("antinuke_extra_punish_enabled", True),
+            "punish_off": ("antinuke_extra_punish_enabled", False),
+        }
+        if mode not in toggles:
+            await ctx.send(embed=error_embed("使い方", _ANTINUKE_USAGE))
+            return
+        if not member_has_permission(ctx.author, "administrator"):
+            await ctx.send(
+                embed=error_embed("権限がありません", "この設定の変更は管理者（Administrator）だけが行えます。")
+            )
+            return
+        await ctx.defer()
+        key, enabled = toggles[mode]
+        before_value = bool(getattr(settings, key))
+        try:
+            if key == "antinuke_extra_detection_enabled":
+                await update_settings(self.bot.db, ctx.guild.id, antinuke_extra_detection_enabled=enabled)
+            else:
+                await update_settings(self.bot.db, ctx.guild.id, antinuke_extra_punish_enabled=enabled)
+        except ValueError as exc:
+            await ctx.send(embed=error_embed("設定を保存できません", str(exc)))
+            return
+        await _record_antinuke_settings_audit(
+            self.bot.db,
+            ctx.guild.id,
+            actor_id=ctx.author.id,
+            actor_name=str(ctx.author),
+            changes=[
+                f"{_ANTINUKE_TOGGLE_LABELS[key]}: {'ON' if before_value else 'OFF'} → {'ON' if enabled else 'OFF'}"
+            ],
+        )
+        lines = [f"`{_ANTINUKE_TOGGLE_LABELS[key]}` を **{'ON' if enabled else 'OFF'}** にしました。"]
+        if key == "antinuke_extra_punish_enabled" and enabled:
+            lines.append(
+                "お試し監視（ドライラン）が OFF のときだけ、危険ロールの剥奪とタイムアウトを実行します。"
+                "正規の管理者（`administrator` / `manage_guild`・管理者/Mod ロール）・除外ロール・オーナー・Bot 自身は対象外です。"
+            )
+        if key == "antinuke_extra_detection_enabled" and not enabled:
+            lines.append("検知が OFF のあいだは、追加トリガーの自動処罰も動きません。")
+        await ctx.send(embed=success_embed("設定を変更しました", "\n".join(lines)))
+
     # -- /antiraid status ---------------------------------------------------
     @hybrid_group(name="antiraid", description="荒らし対策の状態を確認します。", invoke_without_command=True)
     @commands.guild_only()
@@ -172,6 +298,9 @@ class CommandsMixin(AntiRaidBase):
         field(embed, "パニック時の追加アクション", incident_state, inline=True)
         field(embed, "不正なBot追加", "ON" if settings.anti_bot_add_enabled else "OFF", inline=True)
         field(embed, "外部Bot/Webhook", "ON" if settings.bot_webhook_guard_enabled else "OFF", inline=True)
+        extra_state = "検知 " + ("ON" if settings.antinuke_extra_detection_enabled else "OFF")
+        extra_state += "・自動処罰 " + ("ON" if settings.antinuke_extra_punish_enabled else "OFF")
+        field(embed, "Anti-Nuke 追加トリガー", extra_state, inline=False)
         guards = await slowmode.active_guards(self.bot.db, ctx.guild.id)
         if guards:
             channels = "、".join(f"<#{guard.channel_id}>（元 {guard.original_delay} 秒）" for guard in guards[:5])

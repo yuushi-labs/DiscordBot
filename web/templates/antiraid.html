@@ -15,6 +15,7 @@
 {% if panicked %}<p class="alert alert-ok" role="status">緊急ロックダウンを開始しました。変更は監査ログに記録されています。</p>{% endif %}
 {% if released %}<p class="alert alert-ok" role="status">緊急ロックダウンを解除しました。{% if incident_skipped %}外部で変更/解除されていた招待の一時停止・DM 制限は未解除（スキップ）しました。{% endif %}変更は監査ログに記録されています。</p>{% endif %}
 {% if incident_saved %}<p class="alert alert-ok" role="status">パニック時の追加アクションの設定を保存しました。</p>{% endif %}
+{% if antinuke_saved %}<p class="alert alert-ok" role="status">Anti-Nuke の追加トリガーの設定を保存しました。</p>{% endif %}
 {% if incident_cleared %}<p class="alert alert-ok" role="status">{% if incident_skipped %}Moriq が設定した招待の一時停止・DM 制限のうち、解除できる項目を解除しました（一部は外部で変更/解除されていたため未解除・スキップ）。{% else %}Moriq が設定した招待の一時停止・DM 制限を解除しました。{% endif %}変更は監査ログに記録されています。</p>{% elif incident_skipped %}<p class="alert alert-warn" role="status">招待の一時停止・DM 制限は外部で変更/解除されていたため、Moriq からは解除していません（未解除・スキップ）。変更は監査ログに記録されています。</p>{% endif %}
 {% if incident_nothing %}<p class="alert alert-ok" role="status">解除する招待の一時停止・DM 制限は残っていません。</p>{% endif %}
 {% if error %}<p class="alert alert-error" role="alert">実行できませんでした: {{ error }}</p>{% endif %}
@@ -104,6 +105,48 @@
   {% else %}
   <p class="muted small">いまは設定していません。</p>
   {% endif %}
+</section>
+
+<section class="card" id="antinuke">
+  <div class="card-head">
+    <h2>Anti-Nuke（追加トリガー）</h2>
+    <span class="badge {{ 'badge-ok' if settings.antinuke_extra_detection_enabled else 'badge-muted' }}">{{ '検知 ON' if settings.antinuke_extra_detection_enabled else '検知 OFF' }}</span>
+  </div>
+  <p class="muted small">
+    Webhook の作成・削除、メンバーの一括キック（Prune）、既存ロールへの危険な権限の付与、招待の削除、サーバー設定の変更を監査ログから検知します。
+    <b>既定は検知＋アラート通知のみ</b>で、自動処罰（実行者の危険ロール剥奪＋タイムアウト）は有効にしたときだけ、お試し監視（ドライラン）が OFF のときに実行します。
+    サーバー所有者・Bot 自身・除外ロール・正規の管理者（<code>administrator</code>・管理者/Mod ロール）は対象外です。<code>manage_guild</code> だけの実行者は検知しますが、自動処罰の対象にはしません。
+  </p>
+  <div class="table-wrap">
+    <table class="table table-mid table-cards">
+      <thead><tr><th>トリガー</th><th>しきい値</th></tr></thead>
+      <tbody>
+        {% for item in extra_triggers %}
+        <tr>
+          <td data-label="トリガー">{{ item.label }} <code class="small">{{ item.action }}</code></td>
+          <td data-label="しきい値">{{ item.threshold }} 回 / {{ item.window }} 秒</td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  <form method="post" action="/guilds/{{ guild.id }}/antiraid/antinuke-settings" class="stack">
+    <input type="hidden" name="csrf" value="{{ csrf }}" />
+    <input type="hidden" name="revision" value="{{ revision }}" />
+    <label class="check">
+      <input type="checkbox" name="extra_detection" value="1" {{ 'checked' if settings.antinuke_extra_detection_enabled }} {{ 'disabled' if not can_admin }} />
+      <span>🛡️ 追加トリガーを検知して通知する（既定 ON）</span>
+    </label>
+    <label class="check">
+      <input type="checkbox" name="extra_punish" value="1" {{ 'checked' if settings.antinuke_extra_punish_enabled }} {{ 'disabled' if not can_admin }} />
+      <span>⚖️ 追加トリガーで自動処罰する（危険ロール剥奪＋タイムアウト。既定 OFF の opt-in・ドライラン OFF のときだけ）</span>
+    </label>
+    {% if not can_admin %}<p class="muted small">この設定の変更は管理者（Administrator）だけが行えます。</p>{% endif %}
+    <div class="actions">
+      <button type="submit" class="button button-primary button-small" {{ 'disabled' if not can_admin }}>設定を保存</button>
+    </div>
+  </form>
+  <p class="muted small">Discord の <code>/antinuke</code> からも同じように確認・変更できます。</p>
 </section>
 
 <section class="card">

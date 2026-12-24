@@ -97,7 +97,7 @@ async def test_foreign_keys(db):
 
 def test_schema_version_and_table_count_are_pinned():
     # ドキュメント（README / services/README / SPEC）と同時に更新する。
-    assert SCHEMA_VERSION == 37
+    assert SCHEMA_VERSION == 38
     assert len(EXPECTED_TABLES) == 73
 
 
@@ -144,6 +144,13 @@ async def test_ticket_autoclose_schema_exists(db):
         "updated_at",
         "updated_by",
     } <= autoclose_columns
+
+
+async def test_antinuke_extra_trigger_columns_exist(db):
+    cursor = await db.conn.execute("PRAGMA table_info(guild_settings)")
+    settings_columns = {row["name"] for row in await cursor.fetchall()}
+    await cursor.close()
+    assert {"antinuke_extra_detection_enabled", "antinuke_extra_punish_enabled"} <= settings_columns
 
 
 async def test_expected_tables_created(db):
