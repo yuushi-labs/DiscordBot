@@ -1,14 +1,16 @@
-"""認証パネル（verify）のルート。"""
+"""認証パネル（verify）のルート（設定画面・Web 認証ページ・認証待ちの一括承認）。"""
 
 from __future__ import annotations
 
+from contextlib import suppress
+from datetime import UTC, datetime
 from typing import Any
 from urllib.parse import quote
 
-from fastapi import APIRouter, Depends, Request
-from fastapi.responses import HTMLResponse
+from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi.responses import HTMLResponse, Response
 
-from services import bot_bridge, guild_settings, role_conflicts, role_validation
+from services import bot_bridge, guild_settings, role_conflicts, role_validation, sessions
 from services import verify as verify_service
 from services.settings_validation import require_id as _require_int
 from web.auth import Session
@@ -28,10 +30,15 @@ from web.route_helpers import record_module_change
 
 def create_router(deps: WebDeps) -> APIRouter:
     router = APIRouter()
+    app = deps.app
     page_session = deps.page_session
     guild_access = deps.guild_access
     write_guild_access = deps.write_guild_access
     check_csrf = deps.check_csrf
+    rate_limited = deps.rate_limited
+    client_ip = deps.client_ip
+    templates = deps.templates
+    asset_version = deps.version
     db = deps.db
     render = deps.render
 
@@ -136,6 +143,39 @@ def create_router(deps: WebDeps) -> APIRouter:
         channel_map = _snapshot_channel_map(snapshot)
         channel = channel_map.get(int(current.channel_id)) if current.channel_id else None
         posted_channel = channel_map.get(int(current.posted_channel_id)) if current.posted_channel_id else None
+        # Web 認証の待ちリクエスト（表示名は Bot に問い合わせるだけで DB には保存しない）。
+        # Discord の `/verify pending`（manage_roles）と同じく、閲覧権限（管理者または
+        # 「サーバー管理」＋「ロールの管理」）が無い人には一覧も名前も出さない。
+        can_view_pending = role_validation.can_change_role_settings(guild, dev=session.dev)
+        pending: list[verify_service.WebVerifyRequest] = []
+        pending_count = 0
+        pending_cutoff: str | None = None
+        pending_names: dict[str, str] = {}
+        if can_view_pending:
+            pending = await verify_service.list_web_requests(database, guild_id, limit=50)
+            pending_count = await verify_service.count_web_requests(database, guild_id)
+            pending_cutoff = await verify_service.latest_requested_at(database, guild_id)
+            if pending and bot_bridge.has_action_runner():
+                try:
+                    name_result = await bot_bridge.run_action(
+                        "verify.pending_names",
+                        {"guild_id": guild_id, "user_ids": [item.user_id for item in pending]},
+                    )
+                    if name_result.get("ok") and isinstance(name_result.get("names"), dict):
+                        pending_names = {str(key): str(value) for key, value in name_result["names"].items()}
+                except Exception:  # noqa: BLE001 - 名前が取れなくても ID で表示する
+                    logger.warning("認証待ちの表示名を取得できませんでした guild=%s", guild_id)
+        now = datetime.now(UTC)
+        pending_rows = [
+            {
+                "user_id": item.user_id,
+                "name": pending_names.get(str(item.user_id)),
+                "requested_at": item.requested_at,
+                "expires_at": item.expires_at,
+                "active": verify_service.request_is_active(item, now=now),
+            }
+            for item in pending
+        ]
         return render(
             request,
             "verify.html",
@@ -167,6 +207,11 @@ def create_router(deps: WebDeps) -> APIRouter:
             can_assign_roles=role_validation.can_assign_role_hierarchy(guild, dev=session.dev),
             problems=verify_problems(snapshot, current),
             private_channel_grants=role_validation.private_channel_grants(snapshot, current.verified_role_id),
+            pending_rows=pending_rows,
+            pending_count=pending_count,
+            pending_cutoff=pending_cutoff,
+            can_view_pending=can_view_pending,
+            pending_bulk_limit=25,
             saved=request.query_params.get("saved"),
             deleted=request.query_params.get("deleted"),
             error=request.query_params.get("error"),
@@ -289,8 +334,9 @@ def create_router(deps: WebDeps) -> APIRouter:
                 changes=changes,
             )
         if not settings.enabled:
-            # 停止したら、停止前に出題した計算問題も無効にする（再開後に古い正解で通さない）。
+            # 停止したら、停止前に出題した計算問題と Web 認証の待ちも無効にする（再開後に古いリンクで通さない）。
             await verify_service.clear_guild_challenges(database, guild_id)
+            await verify_service.clear_web_requests(database, guild_id)
         return _redirect(f"{back}?saved=1")
 
     @router.post("/guilds/{guild_id}/verify/panel")
@@ -385,6 +431,7 @@ def create_router(deps: WebDeps) -> APIRouter:
             await verify_service.set_panel_message(database, guild_id, message_id=None, posted_channel_id=None)
             await verify_service.set_enabled(database, guild_id, False)
             await verify_service.clear_guild_challenges(database, guild_id)
+            await verify_service.clear_web_requests(database, guild_id)
         changes = [
             "認証パネルを削除しました"
             if bot_deleted
@@ -407,5 +454,346 @@ def create_router(deps: WebDeps) -> APIRouter:
         if warning:
             url += f"&warning={quote(warning)}"
         return _redirect(url)
+
+    # ------------------------------------------------------------------ 認証待ち（一括承認・却下）
+    @router.post("/guilds/{guild_id}/verify/pending/approve")
+    async def verify_pending_approve(
+        request: Request, guild_id: int, session: Session = Depends(page_session)
+    ) -> Response:
+        """Web 認証の待ち（発行済みで未完了）を一括承認する（管理者限定・CSRF・人数を楽観的に照合）。"""
+        form = await request.form()
+        check_csrf(request, session, dict(form))
+        guild = await write_guild_access(session, guild_id)
+        back = f"/guilds/{guild_id}/verify"
+        if not role_validation.can_assign_role_hierarchy(guild, dev=session.dev):
+            return _redirect(f"{back}?error={quote('一括承認には管理者（Administrator）権限が必要です。')}")
+        database = db(request)
+        expected_raw = str(form.get("expected_count") or "").strip()
+        expected_count = int(expected_raw) if expected_raw.isdigit() else None
+        cutoff = str(form.get("cutoff") or "").strip()
+        if expected_count is None or not cutoff or len(cutoff) > 64:
+            return _redirect(
+                f"{back}?error={quote('認証待ちの人数を確認できませんでした。画面を再読み込みしてから、もう一度お試しください。')}"
+            )
+        if not bot_bridge.has_action_runner():
+            return _redirect(
+                f"{back}?error={quote('Bot が起動していないため、一括承認できません。Bot を起動してからもう一度お試しください。')}"
+            )
+        try:
+            result = await bot_bridge.run_action(
+                "verify.bulk_approve",
+                {
+                    "guild_id": guild_id,
+                    "actor_id": session.user_id,
+                    "actor_name": session.name,
+                    "limit": 25,
+                    "expected_count": expected_count,
+                    "cutoff": cutoff,
+                },
+            )
+        except Exception as error:  # noqa: BLE001 - Bot 側の失敗は画面に理由を出す
+            logger.exception("Web から認証待ちを一括承認できませんでした guild=%s", guild_id)
+            return _redirect(f"{back}?error={quote(f'一括承認できませんでした: {error}')}")
+        if not result.get("ok"):
+            reason = str(result.get("reason") or "一括承認できませんでした。")
+            return _redirect(f"{back}?error={quote(reason)}")
+        changes = [
+            f"認証待ちを一括承認しました（承認 {result.get('approved', 0)} 人 / スキップ {result.get('skipped', 0)} 人 / "
+            f"失敗 {result.get('failed', 0)} 人）"
+        ]
+        await record_module_change(
+            database,
+            guild_id,
+            session,
+            action="verify.bulk_approve",
+            event_type="verify_bulk_approve",
+            changes=changes,
+            summary="認証待ちの一括承認",
+            # 詳細監査ログ（verify_bulk_approve）は Bot 側の実行が実行者付きで記録する。
+            audit_event=False,
+        )
+        return _redirect(f"{back}?saved=bulk_approved")
+
+    @router.post("/guilds/{guild_id}/verify/pending/reject")
+    async def verify_pending_reject(
+        request: Request, guild_id: int, session: Session = Depends(page_session)
+    ) -> Response:
+        """Web 認証の待ちを一括却下し、発行済みのリンクを無効にする（ロールは変えない）。"""
+        form = await request.form()
+        check_csrf(request, session, dict(form))
+        guild = await write_guild_access(session, guild_id)
+        back = f"/guilds/{guild_id}/verify"
+        if not role_validation.can_assign_role_hierarchy(guild, dev=session.dev):
+            return _redirect(f"{back}?error={quote('一括却下には管理者（Administrator）権限が必要です。')}")
+        database = db(request)
+        expected_raw = str(form.get("expected_count") or "").strip()
+        expected_count = int(expected_raw) if expected_raw.isdigit() else None
+        cutoff = str(form.get("cutoff") or "").strip()
+        if expected_count is None or not cutoff or len(cutoff) > 64:
+            return _redirect(
+                f"{back}?error={quote('認証待ちの人数を確認できませんでした。画面を再読み込みしてから、もう一度お試しください。')}"
+            )
+        if bot_bridge.has_action_runner():
+            try:
+                result = await bot_bridge.run_action(
+                    "verify.bulk_reject",
+                    {
+                        "guild_id": guild_id,
+                        "actor_id": session.user_id,
+                        "actor_name": session.name,
+                        "expected_count": expected_count,
+                        "cutoff": cutoff,
+                    },
+                )
+            except Exception as error:  # noqa: BLE001
+                logger.exception("Web から認証待ちを一括却下できませんでした guild=%s", guild_id)
+                return _redirect(f"{back}?error={quote(f'一括却下できませんでした: {error}')}")
+            if not result.get("ok"):
+                reason = str(result.get("reason") or "一括却下できませんでした。")
+                return _redirect(f"{back}?error={quote(reason)}")
+            rejected = int(result.get("rejected") or 0)
+            via_bot = True
+        else:
+            # Bot が動いていなくても、待ちリンク（DB）は無効にできる（確認した区切りまで）。
+            current = await verify_service.count_web_requests(database, guild_id, before=cutoff)
+            if current != expected_count:
+                return _redirect(
+                    f"{back}?error={quote('認証待ちの人数が変わりました。画面を再読み込みしてから、もう一度お試しください。')}"
+                )
+            rejected = await verify_service.clear_web_requests(database, guild_id, before=cutoff)
+            via_bot = False
+        await record_module_change(
+            database,
+            guild_id,
+            session,
+            action="verify.bulk_reject",
+            event_type="verify_bulk_reject",
+            changes=[f"認証待ちを一括却下しました（{rejected} 人分のリンクを無効にしました）"],
+            summary="認証待ちの一括却下",
+            audit_event=not via_bot,
+        )
+        return _redirect(f"{back}?saved=bulk_rejected")
+
+    # ------------------------------------------------------------------ Web 認証ページ（公開・ディスコード OAuth ログイン後）
+    def _render_verify_web(
+        request: Request,
+        session: Session,
+        *,
+        state: str,
+        guild_name: str = "",
+        role_name: str | None = None,
+        message: str = "",
+        token: str = "",
+        status_code: int = 200,
+    ) -> HTMLResponse:
+        response = templates.TemplateResponse(
+            request=request,
+            name="verify_web.html",
+            context={
+                "state": state,
+                "message": message,
+                "guild_name": guild_name,
+                "role_name": role_name,
+                "token": token,
+                "csrf": session.csrf,
+                "session": session,
+                "asset_version": asset_version,
+            },
+            status_code=status_code,
+        )
+        # トークンを含む URL のページなのでキャッシュさせない。
+        response.headers["Cache-Control"] = "no-store"
+        return response
+
+    async def _verify_web_secret(request: Request, database: Any) -> str:
+        """Web 認証トークンの署名鍵（Web のセッション鍵と同じもの）。"""
+        secret = str(getattr(app.state, "session_secret", "") or "")
+        if secret:
+            return secret
+        return await sessions.resolve_secret(database, deps.web_settings.session_secret)
+
+    def _web_guild_labels(guild_id: int, settings: verify_service.VerifySettings) -> tuple[str, str | None]:
+        """Web 認証ページに出すサーバー名と認証済みロール名（スナップショットが無ければ既定値）。"""
+        snapshot = bot_bridge.find_guild(guild_id)
+        name = "Discord サーバー"
+        role_name: str | None = None
+        if snapshot:
+            if snapshot.get("name"):
+                name = str(snapshot["name"])[:100]
+            for role in snapshot.get("roles") or []:
+                try:
+                    if int(role.get("id") or 0) == int(settings.verified_role_id or 0):
+                        role_name = str(role.get("name") or "")[:100] or None
+                        break
+                except (TypeError, ValueError):
+                    continue
+        return name, role_name
+
+    @router.get("/verify/{token}", response_class=HTMLResponse)
+    async def verify_web_page(request: Request, token: str, session: Session = Depends(page_session)) -> Response:
+        """Web 認証の確認ページ（Discord ログイン後に開く。未ログインならログインへ戻す）。"""
+        if rate_limited("verify-web", client_ip(request), limit=30, window=60):
+            raise HTTPException(
+                status_code=429, detail="リクエストが多すぎます。少し待ってからもう一度お試しください。"
+            )
+        database = db(request)
+        secret = await _verify_web_secret(request, database)
+        claims = await verify_service.validate_web_token(database, token, secret)
+        if claims is None:
+            return _render_verify_web(
+                request,
+                session,
+                state="error",
+                message="この認証リンクは無効か、有効期限が切れています。Discord の認証パネルからもう一度リンクを発行してください。",
+                status_code=400,
+            )
+        if str(session.user_id) != str(claims.user_id):
+            return _render_verify_web(
+                request,
+                session,
+                state="error",
+                message="この認証リンクは別の Discord アカウント用です。リンクを発行した本人の Discord アカウントでログインしてください。",
+                status_code=403,
+            )
+        settings = await verify_service.get_settings(database, claims.guild_id)
+        guild_name, role_name = _web_guild_labels(claims.guild_id, settings)
+        if not settings.enabled or not settings.configured or settings.mode != "web":
+            return _render_verify_web(
+                request,
+                session,
+                state="error",
+                guild_name=guild_name,
+                message="このサーバーでは現在 Web 認証を受け付けていません。Discord の認証パネルから最新のリンクを発行してください。",
+                status_code=400,
+            )
+        if settings.version != claims.settings_version:
+            return _render_verify_web(
+                request,
+                session,
+                state="error",
+                guild_name=guild_name,
+                message="認証の設定が変更されたため、このリンクは使えません。Discord の認証パネルからもう一度リンクを発行してください。",
+                status_code=400,
+            )
+        return _render_verify_web(
+            request, session, state="confirm", guild_name=guild_name, role_name=role_name, token=token
+        )
+
+    @router.post("/verify/{token}", response_class=HTMLResponse)
+    async def verify_web_submit(request: Request, token: str, session: Session = Depends(page_session)) -> Response:
+        """Web 認証の「認証する」送信（CSRF・本人照合・1 回限りの消費・Bot 側で付与直前の再検証）。"""
+        if rate_limited("verify-web", client_ip(request), limit=30, window=60):
+            raise HTTPException(
+                status_code=429, detail="リクエストが多すぎます。少し待ってからもう一度お試しください。"
+            )
+        form = await request.form()
+        check_csrf(request, session, dict(form))
+        database = db(request)
+        secret = await _verify_web_secret(request, database)
+        claims = await verify_service.validate_web_token(database, token, secret)
+        if claims is None:
+            return _render_verify_web(
+                request,
+                session,
+                state="error",
+                message="この認証リンクは無効か、有効期限が切れています（すでに使われた可能性があります）。Discord の認証パネルからもう一度リンクを発行してください。",
+                status_code=400,
+            )
+        if str(session.user_id) != str(claims.user_id):
+            return _render_verify_web(
+                request,
+                session,
+                state="error",
+                message="この認証リンクは別の Discord アカウント用です。リンクを発行した本人の Discord アカウントでログインしてください。",
+                status_code=403,
+            )
+        settings = await verify_service.get_settings(database, claims.guild_id)
+        guild_name, role_name = _web_guild_labels(claims.guild_id, settings)
+        if not settings.enabled or not settings.configured or settings.mode != "web":
+            return _render_verify_web(
+                request,
+                session,
+                state="error",
+                guild_name=guild_name,
+                message="このサーバーでは現在 Web 認証を受け付けていません。Discord の認証パネルから最新のリンクを発行してください。",
+                status_code=400,
+            )
+        if settings.version != claims.settings_version:
+            return _render_verify_web(
+                request,
+                session,
+                state="error",
+                guild_name=guild_name,
+                message="認証の設定が変更されたため、このリンクは使えません。Discord の認証パネルからもう一度リンクを発行してください。",
+                status_code=400,
+            )
+        if not bot_bridge.has_action_runner():
+            return _render_verify_web(
+                request,
+                session,
+                state="error",
+                guild_name=guild_name,
+                message="Bot が起動していないため、いまは認証できません。時間をおいてもう一度お試しください。",
+                status_code=503,
+            )
+        reserved = await verify_service.reserve_web_token(database, token, secret)
+        if reserved is None:
+            return _render_verify_web(
+                request,
+                session,
+                state="error",
+                guild_name=guild_name,
+                message="この認証リンクはすでに使われたか、有効期限が切れているか、別の送信を処理中です。少し待ってから、もう一度お試しください。",
+                status_code=400,
+            )
+        try:
+            result = await bot_bridge.run_action(
+                "verify.web_complete",
+                {
+                    "guild_id": reserved.guild_id,
+                    "user_id": reserved.user_id,
+                    "expected_version": reserved.settings_version,
+                    "token_hash": reserved.token_hash,
+                    "actor_id": session.user_id,
+                    "actor_name": session.name,
+                },
+            )
+        except Exception:  # noqa: BLE001 - Bot 側の失敗は画面に理由を出す
+            logger.exception("Web 認証の完了処理に失敗しました guild=%s", reserved.guild_id)
+            # 失敗したら予約を戻し、リンクがまだ有効なら同じページから再試行できるようにする。
+            with suppress(Exception):
+                await verify_service.release_web_token(database, token)
+            return _render_verify_web(
+                request,
+                session,
+                state="error",
+                guild_name=guild_name,
+                message="認証の処理で問題が発生しました。時間をおいて、このページからもう一度「認証する」を押してください。",
+                status_code=500,
+            )
+        if result.get("ok"):
+            # 認証が通ったときだけ、このトークンの待ちリクエストを消す（予約の確定）。
+            with suppress(Exception):
+                await verify_service.finalize_web_token(database, token)
+            if result.get("status") == "partial":
+                return _render_verify_web(
+                    request,
+                    session,
+                    state="partial",
+                    guild_name=guild_name,
+                    role_name=role_name,
+                    message=str(result.get("message") or ""),
+                )
+            return _render_verify_web(request, session, state="done", guild_name=guild_name, role_name=role_name)
+        # 認証できなかったときは予約を戻して、同じリンク（期限内）での再試行を許す。
+        with suppress(Exception):
+            await verify_service.release_web_token(database, token)
+        return _render_verify_web(
+            request,
+            session,
+            state="error",
+            guild_name=guild_name,
+            message=str(result.get("message") or "認証できませんでした。Discord の認証パネルからやり直してください。"),
+        )
 
     return router

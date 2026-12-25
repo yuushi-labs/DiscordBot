@@ -62,6 +62,8 @@ ACTION_LABELS: dict[str, str] = {
     "verify.update": "認証の設定",
     "verify.publish": "認証パネルの投稿",
     "verify.delete": "認証パネルの削除",
+    "verify.bulk_approve": "認証待ちの一括承認",
+    "verify.bulk_reject": "認証待ちの一括却下",
     "tempvoice.update": "Temp Voice の設定",
     "tag.update": "タグの保存",
     "tag.delete": "タグの削除",

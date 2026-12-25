@@ -1,0 +1,66 @@
+<!doctype html>
+<html lang="ja">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="robots" content="noindex, nofollow" />
+    <meta name="color-scheme" content="light dark" />
+    <meta name="theme-color" content="#f5f2ec" data-theme-color />
+    <title>Web 認証 · Moriq</title>
+    <link rel="icon" href="/static/favicon.ico" sizes="any" />
+    <link rel="icon" type="image/png" href="/static/favicon.png" />
+    <link rel="apple-touch-icon" href="/static/apple-touch-icon.png" />
+    <script src="/static/theme-init.js?v={{ asset_version }}"></script>
+    <link rel="stylesheet" href="/static/style.css?v={{ asset_version }}" />
+  </head>
+  <body class="login-body">
+    <a class="skip-link" href="#main-content">本文へスキップ</a>
+    <main class="login-card" id="main-content" tabindex="-1">
+      <h1 class="login-brand"><span class="brand-mark" aria-hidden="true">✅</span> Web 認証</h1>
+      {% if guild_name %}<p class="lead">{{ guild_name }}</p>{% endif %}
+
+      {% if state == 'confirm' %}
+      <p>Discord でログイン済みです（{{ session.name }}）。下の「認証する」を押すと、このサーバーの認証が完了します。</p>
+      {% if role_name %}<p class="muted small">認証すると <b>@{{ role_name }}</b> ロールが付与されます。</p>{% endif %}
+      <p class="muted small">
+        確認するのは Discord のユーザー ID と、このサーバーのメンバーであることだけです。
+        IP アドレスや端末情報は取得・保存しません。
+      </p>
+      <form method="post" class="stack">
+        <input type="hidden" name="csrf" value="{{ csrf }}" />
+        <button class="button button-primary button-block" type="submit">認証する</button>
+      </form>
+      <p class="muted small">このリンクは 1 回だけ・10 分間有効です。認証が終わったらこのページは閉じてかまいません。</p>
+
+      {% elif state == 'done' %}
+      <p class="alert alert-ok" role="status">
+        認証が完了しました。{% if role_name %}Discord で「@{{ role_name }}」ロールが付いているか確認してください。{% endif %}
+        このページは閉じて、Discord に戻ってもかまいません。
+      </p>
+
+      {% elif state == 'partial' %}
+      <p class="alert alert-warn" role="status">
+        認証済みロールは付きましたが、未認証ロールを外せませんでした。
+        {% if message %}{{ message }}{% endif %}
+        サーバーの管理者に連絡してください。
+      </p>
+
+      {% else %}
+      <p class="alert alert-error" role="alert">{{ message }}</p>
+      <p class="muted small">このページは閉じてかまいません。Discord の認証パネルから操作をやり直してください。</p>
+      {% endif %}
+
+      <div class="login-theme">
+        <label class="theme-picker">
+          <span class="visually-hidden">画面のテーマ</span>
+          <select data-theme-select aria-label="画面のテーマ（端末に合わせる／ダーク／ライト）">
+            <option value="auto">端末に合わせる</option>
+            <option value="dark">ダーク</option>
+            <option value="light">ライト</option>
+          </select>
+        </label>
+      </div>
+    </main>
+    <script src="/static/ui.js?v={{ asset_version }}" defer></script>
+  </body>
+</html>

@@ -17,7 +17,7 @@ from typing import Any
 
 import aiosqlite
 
-SCHEMA_VERSION = 44
+SCHEMA_VERSION = 45
 
 SCHEMA_V1 = """
 CREATE TABLE IF NOT EXISTS schema_version (
@@ -1612,6 +1612,34 @@ ALTER TABLE audit_log_config ADD COLUMN event_categories TEXT NOT NULL DEFAULT '
 """
 
 
+# v45: Web 認証（Step 3-⑭ 第 1 弾）。
+#
+# - `verify_web_requests` は Web 認証の待ちリクエスト（ギルド＋ユーザーが主キー。1 人 1 件）。
+#   `token_hash` は短命（10 分）・1 回限りのトークンの SHA-256 ハッシュ（生のトークンは保存しない）。
+#   `settings_version` は発行時の認証設定の世代（設定が変わったら古いリンクで認証させない）。
+#   `requested_at` / `expires_at` は発行時刻とリンクの有効期限。IP アドレス・端末情報は保存しない。
+#   認証完了・一括承認・却下・退出・無効化で行を消す。
+#   `claimed_at` は Web 認証ページの送信を 1 件だけ予約する時刻（処理中は他の送信を拒否し、
+#   失敗したら NULL に戻して再試行できるようにする）。
+SCHEMA_V45 = """
+CREATE TABLE IF NOT EXISTS verify_web_requests (
+    guild_id         INTEGER NOT NULL,
+    user_id          INTEGER NOT NULL,
+    token_hash       TEXT    NOT NULL UNIQUE,
+    settings_version TEXT    NOT NULL DEFAULT '',
+    requested_at     TEXT    NOT NULL,
+    expires_at       TEXT    NOT NULL,
+    claimed_at       TEXT,
+    PRIMARY KEY (guild_id, user_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_verify_web_requests_expires
+    ON verify_web_requests (expires_at);
+CREATE INDEX IF NOT EXISTS idx_verify_web_requests_guild_requested
+    ON verify_web_requests (guild_id, requested_at);
+"""
+
+
 MIGRATIONS: tuple[tuple[int, str], ...] = (
     (1, SCHEMA_V1),
     (2, SCHEMA_V2),
@@ -1657,6 +1685,7 @@ MIGRATIONS: tuple[tuple[int, str], ...] = (
     (42, SCHEMA_V42),
     (43, SCHEMA_V43),
     (44, SCHEMA_V44),
+    (45, SCHEMA_V45),
 )
 
 

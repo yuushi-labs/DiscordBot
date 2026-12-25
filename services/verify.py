@@ -1,9 +1,11 @@
-"""認証パネル（Verify Panel）の設定と、計算問題の出題・照合を扱う。
+"""認証パネル（Verify Panel）の設定と、計算問題の出題・照合・Web 認証の待ち行列を扱う。
 
 パネルの見た目・ボタン・ロールの付与は `cogs/verify.py`、ここでは「どのチャンネルに
-どの方式（ワンクリック／計算問題）でパネルを出すか」「認証成功時に付ける／外すロール」
-「計算問題の正解」を SQLite に保存する。ロールを実際に付けるかどうかの判定も
-`cogs/ui.py` の共通ヘルパーで行い、この層は Discord に依存しない。
+どの方式（ワンクリック／計算問題／Web 認証）でパネルを出すか」「認証成功時に付ける／外すロール」
+「計算問題の正解」「Web 認証の短命・1 回限りのトークンと待ち行列」を SQLite に保存する。
+ロールを実際に付けるかどうかの判定も `cogs/ui.py` の共通ヘルパーで行い、この層は Discord に依存しない。
+Web 認証のトークンには IP アドレスや端末情報を含めず、保存するのも Discord のユーザー ID・
+ギルド ID・設定の世代・有効期限とトークンのハッシュだけにする（個人情報を増やさない）。
 
 設定の投稿先（`channel_id`）と、実際にパネルがある場所（`message_id` /
 `posted_channel_id`）は分けて持つ。投稿先を変えただけでは登録を動かさず、投稿し直した
@@ -12,7 +14,12 @@
 
 from __future__ import annotations
 
+import base64
+import hashlib
+import hmac
+import json
 import random
+import secrets
 import unicodedata
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -21,15 +28,27 @@ from typing import Any
 from services import dashboard, role_conflicts
 from services.database import Database
 
-# 認証方式。`button` はワンクリック、`math` は簡単な計算問題。
-MODES: tuple[str, ...] = ("button", "math")
+# 認証方式。`button` はワンクリック、`math` は簡単な計算問題、`web` は Web 認証ページ（Discord OAuth）。
+MODES: tuple[str, ...] = ("button", "math", "web")
 MODE_LABELS: dict[str, str] = {
     "button": "ワンクリック（✅ を押すだけ）",
     "math": "計算問題（正解で認証）",
+    "web": "Web 認証（Discord ログイン＋確認ページ）",
 }
 DEFAULT_TITLE = "サーバー認証"
 DEFAULT_DESCRIPTION_BUTTON = "下の「✅ 認証する」を押すと認証が完了します。"
 DEFAULT_DESCRIPTION_MATH = "下の「✅ 認証する」を押すと計算問題が出ます。答えを入力すると認証が完了します。"
+DEFAULT_DESCRIPTION_WEB = (
+    "下の「✅ 認証する」を押すと、Web 認証ページのリンクが届きます。"
+    "Discord でログインして「認証する」を押すと認証が完了します。"
+)
+# Web 認証リンクの有効時間（10 分）・1 ギルドに残す待ちリクエストの上限。
+WEB_TOKEN_TTL_SECONDS = 600
+MAX_WEB_REQUESTS_PER_GUILD = 500
+# 待ちリクエストを残す期間（これを過ぎた古い行は新しい発行のときに掃除する）。
+WEB_REQUEST_RETENTION_DAYS = 30
+WEB_TOKEN_PREFIX = "v1"
+WEB_TOKEN_KDF_PREFIX = b"moriq:verify-web:v1:"
 MAX_TITLE = 256
 MAX_DESCRIPTION = 2000
 # 計算問題の有効時間（この間の挑戦回数の合計で制限する）と、挑戦回数の上限。
@@ -148,10 +167,12 @@ def _row_to_challenge(row: Any) -> Challenge:
 # 入力の検証
 # --------------------------------------------------------------------------- #
 def validate_mode(mode: str | None) -> str:
-    """認証方式を検証する（`button` / `math` 以外は `ValueError`）。"""
+    """認証方式を検証する（`button` / `math` / `web` 以外は `ValueError`）。"""
     value = (mode or "").strip().lower()
     if value not in MODES:
-        raise ValueError("認証方式は `button`（ワンクリック）か `math`（計算問題）で指定してください。")
+        raise ValueError(
+            "認証方式は `button`（ワンクリック）・`math`（計算問題）・`web`（Web 認証）のいずれかで指定してください。"
+        )
     return value
 
 
@@ -216,7 +237,11 @@ def panel_text(settings: VerifySettings | None) -> tuple[str, str]:
 
 
 def default_description(mode: str) -> str:
-    return DEFAULT_DESCRIPTION_MATH if mode == "math" else DEFAULT_DESCRIPTION_BUTTON
+    if mode == "math":
+        return DEFAULT_DESCRIPTION_MATH
+    if mode == "web":
+        return DEFAULT_DESCRIPTION_WEB
+    return DEFAULT_DESCRIPTION_BUTTON
 
 
 def panel_payload(settings: VerifySettings) -> dict[str, Any]:
@@ -644,3 +669,485 @@ async def clear_challenge(db: Database, guild_id: int, user_id: int) -> None:
 async def clear_guild_challenges(db: Database, guild_id: int) -> int:
     """そのギルドの出題をすべて消す（パネルを停止・削除したとき）。"""
     return await db.write("DELETE FROM verify_challenges WHERE guild_id = ?", (int(guild_id),))
+
+
+# --------------------------------------------------------------------------- #
+# Web 認証（短命・1 回限りのトークンと待ち行列）
+# --------------------------------------------------------------------------- #
+@dataclass(slots=True)
+class WebVerifyRequest:
+    """Web 認証の待ちリクエスト 1 件（ギルド＋ユーザーが主キー）。
+
+    トークンの生の値は保存せず、SHA-256 のハッシュだけを持つ（DB が読まれてもリンクを
+    復元できない）。IP アドレス・端末情報・User-Agent などは一切保存しない。
+    """
+
+    guild_id: int
+    user_id: int
+    token_hash: str
+    settings_version: str
+    requested_at: str
+    expires_at: str
+    claimed_at: str | None = None
+
+
+@dataclass(slots=True)
+class WebTokenClaims:
+    """検証済みの Web 認証トークンの中身（署名と有効期限を確認済み）。"""
+
+    guild_id: int
+    user_id: int
+    settings_version: str
+    expires_at: str
+    nonce: str = ""
+    token_hash: str = ""
+
+
+def _b64encode(raw: bytes) -> str:
+    return base64.urlsafe_b64encode(raw).rstrip(b"=").decode("ascii")
+
+
+def _b64decode(text: str) -> bytes | None:
+    if not text or not text.isascii():
+        return None
+    try:
+        return base64.urlsafe_b64decode(text + "=" * (-len(text) % 4))
+    except (ValueError, UnicodeEncodeError):
+        return None
+
+
+def _web_signature(secret: str, payload_b64: str) -> str:
+    """トークンのペイロード部分に対する HMAC-SHA256 署名（base64url）。"""
+    digest = hmac.new(
+        secret.encode("utf-8"), WEB_TOKEN_KDF_PREFIX + payload_b64.encode("ascii"), hashlib.sha256
+    ).digest()
+    return _b64encode(digest)
+
+
+def _token_hash(token: str) -> str:
+    return hashlib.sha256(token.encode("utf-8")).hexdigest()
+
+
+def _parse_iso(value: Any) -> datetime | None:
+    try:
+        moment = datetime.fromisoformat(str(value))
+    except (TypeError, ValueError):
+        return None
+    if moment.tzinfo is None:
+        moment = moment.replace(tzinfo=UTC)
+    return moment
+
+
+def make_web_token(
+    secret: str,
+    *,
+    guild_id: int,
+    user_id: int,
+    settings_version: str,
+    nonce: str,
+    expires_epoch: int,
+) -> str:
+    """Web 認証トークン（`v1.<payload>.<HMAC 署名>`）を作る。
+
+    中身はギルド ID・ユーザー ID・設定の世代・推測できない nonce・有効期限（UNIX 秒）だけ。
+    秘密が空のときは平文にフォールバックせず `ValueError` にする（fail-closed）。
+    """
+    if not secret:
+        raise ValueError("セッション秘密が空のため、Web 認証トークンを発行できません。")
+    payload = {
+        "g": int(guild_id),
+        "u": int(user_id),
+        "v": str(settings_version),
+        "n": str(nonce),
+        "e": int(expires_epoch),
+    }
+    payload_b64 = _b64encode(json.dumps(payload, separators=(",", ":"), ensure_ascii=True).encode("utf-8"))
+    return f"{WEB_TOKEN_PREFIX}.{payload_b64}.{_web_signature(secret, payload_b64)}"
+
+
+def parse_web_token(token: Any, secret: str, *, now: datetime | None = None) -> WebTokenClaims | None:
+    """トークンの署名・形式・有効期限を検証する（DB は見ない純粋関数）。
+
+    改ざん・別の秘密・形式違い・期限切れはすべて `None`。
+    """
+    if not secret or not isinstance(token, str):
+        return None
+    parts = token.split(".")
+    if len(parts) != 3 or parts[0] != WEB_TOKEN_PREFIX:
+        return None
+    _, payload_b64, signature = parts
+    if not payload_b64 or not signature:
+        return None
+    expected = _web_signature(secret, payload_b64)
+    if not hmac.compare_digest(expected.encode("utf-8"), signature.encode("utf-8")):
+        return None
+    raw = _b64decode(payload_b64)
+    if raw is None:
+        return None
+    try:
+        payload = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
+        return None
+    if not isinstance(payload, dict):
+        return None
+    guild_id = payload.get("g")
+    user_id = payload.get("u")
+    expires_epoch = payload.get("e")
+    version = payload.get("v")
+    nonce = payload.get("n")
+    if (
+        isinstance(guild_id, bool)
+        or isinstance(user_id, bool)
+        or isinstance(expires_epoch, bool)
+        or not isinstance(guild_id, int)
+        or not isinstance(user_id, int)
+        or not isinstance(expires_epoch, int)
+        or guild_id <= 0
+        or user_id <= 0
+        or not isinstance(version, str)
+        or not isinstance(nonce, str)
+        or len(nonce) < 8
+    ):
+        return None
+    moment = now or _now()
+    if moment.tzinfo is None:
+        moment = moment.replace(tzinfo=UTC)
+    if int(moment.timestamp()) >= expires_epoch:
+        return None
+    expires_at = _iso(datetime.fromtimestamp(expires_epoch, UTC))
+    return WebTokenClaims(
+        guild_id=guild_id,
+        user_id=user_id,
+        settings_version=version,
+        expires_at=expires_at,
+        nonce=nonce,
+        token_hash=_token_hash(str(token)),
+    )
+
+
+async def web_token_secret(db: Database, configured: str = "") -> str:
+    """Web 認証トークンの署名鍵を返す（Web ダッシュボードのセッション鍵と同じもの）。
+
+    `SESSION_SECRET` が設定されていればそれを使い、未設定なら `services.sessions` と
+    同じ方法（DB と同じディレクトリの `.session_secret`）で解決する。Bot と Web が
+    同じ鍵を使うため、どちらのプロセスから発行・検証しても一致する。
+    """
+    from services import sessions
+
+    return await sessions.resolve_secret(db, configured)
+
+
+def request_is_active(request: WebVerifyRequest, *, now: datetime | None = None) -> bool:
+    """待ちリクエストのリンクがまだ有効（期限内）か。"""
+    expires = _parse_iso(request.expires_at)
+    if expires is None:
+        return False
+    moment = now or _now()
+    if moment.tzinfo is None:
+        moment = moment.replace(tzinfo=UTC)
+    return moment < expires
+
+
+async def issue_web_request(
+    db: Database,
+    guild_id: int,
+    user_id: int,
+    settings_version: str,
+    secret: str,
+    *,
+    now: datetime | None = None,
+    ttl_seconds: int = WEB_TOKEN_TTL_SECONDS,
+) -> tuple[str, WebVerifyRequest]:
+    """Web 認証のトークンを発行し、待ちリクエストを保存する（同じ人は新しいリンクで置き換え）。
+
+    戻り値は `(生のトークン, 保存した待ちリクエスト)`。生のトークンは呼び出し側で
+    一度だけ案内に使い、DB にはハッシュだけを保存する。
+    """
+    guild_id, user_id = int(guild_id), int(user_id)
+    moment = now or _now()
+    if moment.tzinfo is None:
+        moment = moment.replace(tzinfo=UTC)
+    ttl = max(60, min(int(ttl_seconds), 3600))
+    expires = moment + timedelta(seconds=ttl)
+    nonce = secrets.token_urlsafe(18)
+    token = make_web_token(
+        secret,
+        guild_id=guild_id,
+        user_id=user_id,
+        settings_version=str(settings_version or ""),
+        nonce=nonce,
+        expires_epoch=int(expires.timestamp()),
+    )
+    token_hash = _token_hash(token)
+    requested_at = _iso(moment)
+    expires_at = _iso(expires)
+    cutoff = _iso(moment - timedelta(days=WEB_REQUEST_RETENTION_DAYS))
+    async with db.transaction() as conn:
+        # 古い待ちリクエストを掃除し、上限を超えたら古いものから消す（DB を膨らませない）。
+        await conn.execute(
+            "DELETE FROM verify_web_requests WHERE guild_id = ? AND requested_at < ?", (guild_id, cutoff)
+        )
+        await conn.execute(
+            """
+            DELETE FROM verify_web_requests
+            WHERE guild_id = ? AND rowid NOT IN (
+                SELECT rowid FROM verify_web_requests WHERE guild_id = ?
+                ORDER BY requested_at DESC, rowid DESC LIMIT ?
+            )
+            """,
+            (guild_id, guild_id, MAX_WEB_REQUESTS_PER_GUILD),
+        )
+        await conn.execute(
+            """
+            INSERT INTO verify_web_requests
+                (guild_id, user_id, token_hash, settings_version, requested_at, expires_at)
+            VALUES (?, ?, ?, ?, ?, ?)
+            ON CONFLICT(guild_id, user_id) DO UPDATE SET
+                token_hash = excluded.token_hash,
+                settings_version = excluded.settings_version,
+                requested_at = excluded.requested_at,
+                expires_at = excluded.expires_at
+            """,
+            (guild_id, user_id, token_hash, str(settings_version or ""), requested_at, expires_at),
+        )
+    return token, WebVerifyRequest(
+        guild_id=guild_id,
+        user_id=user_id,
+        token_hash=token_hash,
+        settings_version=str(settings_version or ""),
+        requested_at=requested_at,
+        expires_at=expires_at,
+    )
+
+
+async def validate_web_token(
+    db: Database, token: Any, secret: str, *, now: datetime | None = None
+) -> WebTokenClaims | None:
+    """トークンを検証する（消費はしない）。署名・期限に加えて、宛先の待ちリクエストと照合する。
+
+    管理側でリンクが再発行されていたり、設定の世代が変わっていたり、期限切れなら `None`。
+    """
+    claims = parse_web_token(token, secret, now=now)
+    if claims is None:
+        return None
+    moment = now or _now()
+    if moment.tzinfo is None:
+        moment = moment.replace(tzinfo=UTC)
+    async with db.read() as conn:
+        cursor = await conn.execute(
+            "SELECT guild_id, user_id, settings_version, expires_at FROM verify_web_requests WHERE token_hash = ?",
+            (_token_hash(str(token)),),
+        )
+        row = await cursor.fetchone()
+        await cursor.close()
+    if row is None:
+        return None
+    if int(row["guild_id"]) != claims.guild_id or int(row["user_id"]) != claims.user_id:
+        return None
+    if str(row["settings_version"] or "") != claims.settings_version:
+        return None
+    expires = _parse_iso(row["expires_at"])
+    if expires is None or moment >= expires:
+        return None
+    return claims
+
+
+async def consume_web_token(
+    db: Database, token: Any, secret: str, *, now: datetime | None = None
+) -> WebTokenClaims | None:
+    """トークンを 1 回だけ消費する（署名・期限・保存行が一致したときだけ行を消す）。
+
+    条件付き DELETE の削除件数で判定するため、同時に 2 回送られても成功するのは 1 回だけ。
+    Web 認証ページでは、失敗時に同じリンクで再試行できるよう `reserve_web_token` →
+    成功後に `finalize_web_token` / 失敗時に `release_web_token` を使う。
+    """
+    claims = parse_web_token(token, secret, now=now)
+    if claims is None:
+        return None
+    moment = now or _now()
+    if moment.tzinfo is None:
+        moment = moment.replace(tzinfo=UTC)
+    token_hash = _token_hash(str(token))
+    async with db.transaction() as conn:
+        cursor = await conn.execute(
+            "SELECT guild_id, user_id, settings_version, expires_at FROM verify_web_requests WHERE token_hash = ?",
+            (token_hash,),
+        )
+        row = await cursor.fetchone()
+        await cursor.close()
+        if row is None:
+            return None
+        if (
+            int(row["guild_id"]) != claims.guild_id
+            or int(row["user_id"]) != claims.user_id
+            or str(row["settings_version"] or "") != claims.settings_version
+        ):
+            return None
+        expires = _parse_iso(row["expires_at"])
+        if expires is None or moment >= expires:
+            return None
+        cursor = await conn.execute("DELETE FROM verify_web_requests WHERE token_hash = ?", (token_hash,))
+        removed = bool(cursor.rowcount)
+    return claims if removed else None
+
+
+async def reserve_web_token(
+    db: Database,
+    token: Any,
+    secret: str,
+    *,
+    now: datetime | None = None,
+    claim_ttl_seconds: int = 60,
+) -> WebTokenClaims | None:
+    """Web 認証の送信を 1 件だけ予約する（まだ行は消さない）。
+
+    同じトークンで同時に送られても予約できるのは 1 件だけ（`claimed_at` を条件付きで立てる）。
+    予約が古い（`claim_ttl_seconds` を過ぎた。処理中にプロセスが落ちた場合など）は取り直せる。
+    トークンが無効・期限切れ・再発行済み・設定の世代が違う・他の送信を処理中なら `None`。
+    """
+    claims = parse_web_token(token, secret, now=now)
+    if claims is None:
+        return None
+    moment = now or _now()
+    if moment.tzinfo is None:
+        moment = moment.replace(tzinfo=UTC)
+    token_hash = _token_hash(str(token))
+    stale_before = moment - timedelta(seconds=max(1, int(claim_ttl_seconds)))
+    async with db.transaction() as conn:
+        cursor = await conn.execute(
+            "SELECT guild_id, user_id, settings_version, expires_at, claimed_at "
+            "FROM verify_web_requests WHERE token_hash = ?",
+            (token_hash,),
+        )
+        row = await cursor.fetchone()
+        await cursor.close()
+        if row is None:
+            return None
+        if int(row["guild_id"]) != claims.guild_id or int(row["user_id"]) != claims.user_id:
+            return None
+        if str(row["settings_version"] or "") != claims.settings_version:
+            return None
+        expires = _parse_iso(row["expires_at"])
+        if expires is None or moment >= expires:
+            return None
+        claimed = _parse_iso(row["claimed_at"]) if row["claimed_at"] else None
+        if claimed is not None and claimed > stale_before:
+            # 他の送信が処理中（同時に 2 回認証させない）。
+            return None
+        await conn.execute(
+            "UPDATE verify_web_requests SET claimed_at = ? WHERE token_hash = ?",
+            (_iso(moment), token_hash),
+        )
+    return claims
+
+
+async def release_web_token(db: Database, token: Any) -> bool:
+    """予約したトークンを解放する（認証に失敗したとき、同じ未期限のリンクで再試行できるように）。
+
+    トークンが再発行で置き換わっていれば行は消えているため、何もせず `False` を返す。
+    """
+    if not isinstance(token, str) or not token:
+        return False
+    changed = await db.write(
+        "UPDATE verify_web_requests SET claimed_at = NULL WHERE token_hash = ?",
+        (_token_hash(token),),
+    )
+    return bool(changed)
+
+
+async def finalize_web_token(db: Database, token: Any) -> bool:
+    """認証が完了したトークンの待ちリクエストを消す（予約した本人のトークンだけ）。"""
+    if not isinstance(token, str) or not token:
+        return False
+    removed = await db.write("DELETE FROM verify_web_requests WHERE token_hash = ?", (_token_hash(token),))
+    return bool(removed)
+
+
+async def list_web_requests(
+    db: Database, guild_id: int, *, limit: int = 50, before: str | None = None
+) -> list[WebVerifyRequest]:
+    """Web 認証の待ちリクエストを古い順に返す（最大 200 件）。`before` は発行時刻の上限。"""
+    safe_limit = max(1, min(int(limit), 200))
+    params: list[Any] = [int(guild_id)]
+    where = "guild_id = ?"
+    if before:
+        where += " AND requested_at <= ?"
+        params.append(str(before))
+    params.append(safe_limit)
+    async with db.read() as conn:
+        cursor = await conn.execute(
+            f"""
+            SELECT guild_id, user_id, token_hash, settings_version, requested_at, expires_at, claimed_at
+            FROM verify_web_requests WHERE {where} ORDER BY requested_at ASC, user_id ASC LIMIT ?
+            """,
+            params,
+        )
+        rows = await cursor.fetchall()
+        await cursor.close()
+    return [
+        WebVerifyRequest(
+            guild_id=int(row["guild_id"]),
+            user_id=int(row["user_id"]),
+            token_hash=str(row["token_hash"]),
+            settings_version=str(row["settings_version"] or ""),
+            requested_at=str(row["requested_at"]),
+            expires_at=str(row["expires_at"]),
+            claimed_at=row["claimed_at"],
+        )
+        for row in rows
+    ]
+
+
+async def count_web_requests(db: Database, guild_id: int, *, before: str | None = None) -> int:
+    """Web 認証の待ち人数を返す（`before` を渡すとその発行時刻までの件数）。"""
+    params: list[Any] = [int(guild_id)]
+    where = "guild_id = ?"
+    if before:
+        where += " AND requested_at <= ?"
+        params.append(str(before))
+    async with db.read() as conn:
+        cursor = await conn.execute(f"SELECT COUNT(*) FROM verify_web_requests WHERE {where}", params)
+        row = await cursor.fetchone()
+        await cursor.close()
+    return int(row[0]) if row is not None else 0
+
+
+async def latest_requested_at(db: Database, guild_id: int) -> str | None:
+    """いまの待ちリクエストでいちばん新しい発行時刻（確認画面の区切りに使う）。"""
+    async with db.read() as conn:
+        cursor = await conn.execute(
+            "SELECT MAX(requested_at) FROM verify_web_requests WHERE guild_id = ?", (int(guild_id),)
+        )
+        row = await cursor.fetchone()
+        await cursor.close()
+    if row is None or row[0] is None:
+        return None
+    return str(row[0])
+
+
+async def delete_web_request(db: Database, guild_id: int, user_id: int, *, token_hash: str | None = None) -> bool:
+    """待ちリクエストを 1 件消す（認証完了・承認・退出のとき）。
+
+    `token_hash` を渡すと、そのトークンの行だけを消す（処理中に新しいリンクへ
+    再発行されていた場合に、新しいほうを消してしまわないため）。
+    """
+    params: list[Any] = [int(guild_id), int(user_id)]
+    sql = "DELETE FROM verify_web_requests WHERE guild_id = ? AND user_id = ?"
+    if token_hash is not None:
+        sql += " AND token_hash = ?"
+        params.append(str(token_hash))
+    removed = await db.write(sql, params)
+    return bool(removed)
+
+
+async def clear_web_requests(db: Database, guild_id: int, *, before: str | None = None) -> int:
+    """ギルドの待ちリクエストを消す（一時停止・削除・一括却下のとき）。
+
+    `before` を渡すと、その発行時刻までのリクエストだけを消す（確認後に新しく発行された分は残す）。
+    """
+    params: list[Any] = [int(guild_id)]
+    sql = "DELETE FROM verify_web_requests WHERE guild_id = ?"
+    if before:
+        sql += " AND requested_at <= ?"
+        params.append(str(before))
+    return await db.write(sql, params)

@@ -3,7 +3,7 @@
 **Discord 側の Cog と、将来の Web ダッシュボード（`web/`）の両方から使う共通ロジックを置く場所です。**
 
 
-> 第 1 弾・第 2 弾・第 3 弾（UX 改良と Web ダッシュボード）・第 4 弾（口コミ改善の追加対応）・第 5 弾（自己再起動 / 一般コマンドの ephemeral 設定）・第 6 弾（サーバーサイドセッション / ダッシュボード改善）・第 7 弾（Jev AI モデレーション）・第 8 弾（詳細監査ログ）・第 9 弾（レベル・XP）・第 10 弾（スティッキーメッセージ `sticky`）・第 11 弾の第 1 段階（サーバー構成バックアップ `backup`）・バックアップ第 2 段階（ドライラン差分表示）・バックアップ第 3 段階（安全モード復元）・第 11 弾の第 2 段階（不正 Bot 追加・外部 Bot/Webhook 監視 `bot_guard`）・第 13 弾（スターボード `starboard`）・分散スパム（クロスユーザー連投）とソルト対策・UX 第 4 弾（スティッキーの Embed 化・チケットパネルの本文編集）・第 15 弾（認証パネル `verify`）・第 16 弾（自動ボイスチャンネル `tempvoice`）・第 17 弾（タグ・抽選の Web 化と定期アナウンス `announce`）・第 18 弾（警告の累積オート処置 `warn_escalation`）・第 19 弾（`/setup` 司令塔 第 1 弾＝機能カタログ `setup_catalog`・一括プリフライト `setup_preflight`・ID 記録と理由残留 `setup_state`）・第 20 弾（サーバー防衛レーダー `defense_radar` 第 1 弾）・第 22 弾（スティッキーロール `sticky_roles`）・第 23 弾（サーバー統計カウンター `counters`）・第 24 弾（NGワードフィルタ `ngword`）・第 25 弾（チケットの自動クローズ）・第 26 弾（Anti-Nuke 追加トリガー）・第 27 弾（招待トラッカー `invites`）・第 28 弾（ボタン式ロールパネル・期限付きロール `temp_roles`）・第 29 弾（NGワードの Discord AutoMod 同期）・第 30 弾（キーワード自動応答 `autoresponder`）・第 31 弾（権限監査スコア `perm_audit`）・第 32 弾（チケットの事前フォーム・Web 返信）・第 33 弾（監査ログのカバレッジ拡張）に合わせて更新済み（**スキーマ v44**・82 テーブル。v20 は `rolepanel_panels.short_id`、v21 は `backup_restore_links`、v22 は `ticket_panels.title` / `description` の追加、v23 は `verify_settings` / `verify_challenges`、v24 は `tempvoice_settings` / `temp_voice_channels`、v25 は `announcements` の追加、v26 は `announcements.revision` / `last_sent_slot` の追加、v27 は `warn_rules` / `warn_rule_firings` の追加、v28 は `setup_assets` / `setup_blocked` の追加、v29 は `radar_settings` / `radar_bands` / `radar_incidents` / `radar_evidence` / `radar_join_events` / `radar_releases` / `radar_audit_logs` の追加、v30 は `suggestion_settings` / `suggestions` / `suggestion_votes` の追加、v31 は `rolepanel_panels.updated_at` の追加、v32 は `radar_network_settings` / `radar_network_signals` / `radar_network_appeals` / `radar_network_audit_logs` の追加、v33 は `guild_settings.panic_incident_actions_enabled` / `panic_incident_actions_hours` と `lockdowns.incident_actions` の追加、v34 は `sticky_role_settings` / `sticky_role_snapshots` の追加、v35 は `counter_config` / `stat_counters` の追加、v36 は `ngword_settings` / `ngword_entries` の追加、v37 は `ticket_autoclose_settings` の追加と `tickets.last_activity_at` / `autoclose_warned_at` / `autoclose_state` / `autoclose_claimed_at` / `autoclose_retry_at` の追加、v38 は `guild_settings.antinuke_extra_detection_enabled` / `antinuke_extra_punish_enabled` の追加、v39 は `invite_tracker_settings` / `invite_cache` / `invite_uses` の追加、v40 は `rolepanel_panels.style` / `revision` の追加と `temp_role_settings` / `temp_roles` の追加、v41 は `ngword_automod` の追加、v42 は `autoresponder_settings` / `autoresponder_rules` の追加、v43 は `ticket_panels.form_questions` / `revision` と `tickets.form_answers` の追加、`ticket_web_reply_settings` の追加、v44 は `audit_log_config.event_categories` の追加）。サービスを追加・変更・削除したら、**同一コミット / PR 内で**このファイルを更新してください（[`../AGENTS.md`](../AGENTS.md) 第 1 章・第 2 章）。
+> 第 1 弾・第 2 弾・第 3 弾（UX 改良と Web ダッシュボード）・第 4 弾（口コミ改善の追加対応）・第 5 弾（自己再起動 / 一般コマンドの ephemeral 設定）・第 6 弾（サーバーサイドセッション / ダッシュボード改善）・第 7 弾（Jev AI モデレーション）・第 8 弾（詳細監査ログ）・第 9 弾（レベル・XP）・第 10 弾（スティッキーメッセージ `sticky`）・第 11 弾の第 1 段階（サーバー構成バックアップ `backup`）・バックアップ第 2 段階（ドライラン差分表示）・バックアップ第 3 段階（安全モード復元）・第 11 弾の第 2 段階（不正 Bot 追加・外部 Bot/Webhook 監視 `bot_guard`）・第 13 弾（スターボード `starboard`）・分散スパム（クロスユーザー連投）とソルト対策・UX 第 4 弾（スティッキーの Embed 化・チケットパネルの本文編集）・第 15 弾（認証パネル `verify`）・第 16 弾（自動ボイスチャンネル `tempvoice`）・第 17 弾（タグ・抽選の Web 化と定期アナウンス `announce`）・第 18 弾（警告の累積オート処置 `warn_escalation`）・第 19 弾（`/setup` 司令塔 第 1 弾＝機能カタログ `setup_catalog`・一括プリフライト `setup_preflight`・ID 記録と理由残留 `setup_state`）・第 20 弾（サーバー防衛レーダー `defense_radar` 第 1 弾）・第 22 弾（スティッキーロール `sticky_roles`）・第 23 弾（サーバー統計カウンター `counters`）・第 24 弾（NGワードフィルタ `ngword`）・第 25 弾（チケットの自動クローズ）・第 26 弾（Anti-Nuke 追加トリガー）・第 27 弾（招待トラッカー `invites`）・第 28 弾（ボタン式ロールパネル・期限付きロール `temp_roles`）・第 29 弾（NGワードの Discord AutoMod 同期）・第 30 弾（キーワード自動応答 `autoresponder`）・第 31 弾（権限監査スコア `perm_audit`）・第 32 弾（チケットの事前フォーム・Web 返信）・第 33 弾（監査ログのカバレッジ拡張）・第 34 弾（Web 認証＋認証待ちの一括承認）に合わせて更新済み（**スキーマ v45**・83 テーブル。v20 は `rolepanel_panels.short_id`、v21 は `backup_restore_links`、v22 は `ticket_panels.title` / `description` の追加、v23 は `verify_settings` / `verify_challenges`、v24 は `tempvoice_settings` / `temp_voice_channels`、v25 は `announcements` の追加、v26 は `announcements.revision` / `last_sent_slot` の追加、v27 は `warn_rules` / `warn_rule_firings` の追加、v28 は `setup_assets` / `setup_blocked` の追加、v29 は `radar_settings` / `radar_bands` / `radar_incidents` / `radar_evidence` / `radar_join_events` / `radar_releases` / `radar_audit_logs` の追加、v30 は `suggestion_settings` / `suggestions` / `suggestion_votes` の追加、v31 は `rolepanel_panels.updated_at` の追加、v32 は `radar_network_settings` / `radar_network_signals` / `radar_network_appeals` / `radar_network_audit_logs` の追加、v33 は `guild_settings.panic_incident_actions_enabled` / `panic_incident_actions_hours` と `lockdowns.incident_actions` の追加、v34 は `sticky_role_settings` / `sticky_role_snapshots` の追加、v35 は `counter_config` / `stat_counters` の追加、v36 は `ngword_settings` / `ngword_entries` の追加、v37 は `ticket_autoclose_settings` の追加と `tickets.last_activity_at` / `autoclose_warned_at` / `autoclose_state` / `autoclose_claimed_at` / `autoclose_retry_at` の追加、v38 は `guild_settings.antinuke_extra_detection_enabled` / `antinuke_extra_punish_enabled` の追加、v39 は `invite_tracker_settings` / `invite_cache` / `invite_uses` の追加、v40 は `rolepanel_panels.style` / `revision` の追加と `temp_role_settings` / `temp_roles` の追加、v41 は `ngword_automod` の追加、v42 は `autoresponder_settings` / `autoresponder_rules` の追加、v43 は `ticket_panels.form_questions` / `revision` と `tickets.form_answers` の追加、`ticket_web_reply_settings` の追加、v44 は `audit_log_config.event_categories` の追加、v45 は `verify_web_requests` の追加）。サービスを追加・変更・削除したら、**同一コミット / PR 内で**このファイルを更新してください（[`../AGENTS.md`](../AGENTS.md) 第 1 章・第 2 章）。
 
 
 ## この層に置くもの
@@ -40,7 +40,7 @@
 
 | ファイルパス | 機能概要 | 主に扱うテーブル | 利用元（Cog / Web） | 備考 |
 | --- | --- | --- | --- | --- |
-| `services/database.py` | SQLite 接続・PRAGMA・マイグレーション・トランザクション・`VACUUM INTO` バックアップ | 全テーブル / `schema_version` | 全 Cog / Web | 接続の唯一の入口（スキーマ v44）。`backup_to()` は独立した接続で実行し、共有の書き込みロックを長時間占有しない
+| `services/database.py` | SQLite 接続・PRAGMA・マイグレーション・トランザクション・`VACUUM INTO` バックアップ | 全テーブル / `schema_version` | 全 Cog / Web | 接続の唯一の入口（スキーマ v45）。`backup_to()` は独立した接続で実行し、共有の書き込みロックを長時間占有しない
 | `services/revision.py` | 同時編集の世代（`revision`）の正規化・欠落（`absent`）の表現・競合例外 `RevisionConflict` | なし | `services/guild_settings.py` / `services/welcome.py` / `services/rolepanel.py` / Web | Discord 非依存。revision の比較は各サービスの書き込みトランザクション内で行う |
 | `services/update.py` | 自己更新（`git pull --ff-only` の実行と結果分類、`requirements*.txt` / `constraints.txt` 変更時の `pip install`、`.env.example` に増えた項目の `.env` への自動追記） | なし | `cogs/owner.py`（`/update`）・`main.py`（起動時の `sync_env_at_startup()`） | Discord 非依存。失敗理由を日本語に分類し、成功時だけ再起動する。`.env` は既存の値を変えず、差分が無ければ書き換えない |
 | `services/bot_bridge.py` | Bot → Web のスナップショット（ギルド名・チャンネル（`type` / `private` / `nsfw` / `restricted`）・ロール・レイテンシ・稼働時間・ゲートウェイ接続）と、Web → Bot の**操作ランナー**（`backup.create`・`config.changed`）。**鮮度付きの稼働状態 `snapshot_status()`**（更新が 90 秒超で `stale: True`・実効 `ready: False`、ゲートウェイ切断も `ready: False`）。`discord` 非依存 | なし（メモリ） | `main.py` / `web/` | 同一プロセスで動く Web が Bot のライブ状態を参照し、ライブ状態が要る操作（手動バックアップの作成）と設定キャッシュの破棄を Bot 側で実行するためのブリッジ。Bot 未起動のときは `BotUnavailable` |
@@ -90,7 +90,7 @@
 | `services/search.py` | LIKE 検索のワイルドカード（`%` `_`）を無効化するパターン生成 — 純粋関数 | なし | `services/detections.py` / `services/moderation.py` / `services/dashboard.py` | SQL 側は `LIKE ? ESCAPE '\\'` |
 | `services/duration.py` | 期間文字列（`10m` / `2h` / `1d` / `1h30m`）の解析と日本語表示 — 純粋関数 | なし | `cogs/reminders.py` / `cogs/giveaway.py` / Web | Discord 非依存 |
 | `services/rolepanel.py` | ロールパネルの設定（タイトル・説明・モード・操作方式 `select`/`button`・対象ロール・専用ID・`revision`）と、選択されたロールの付け外し計画、再投稿・編集・削除 | `rolepanel_panels` | `cogs/rolepanel/` / Web | 専用IDはギルド内で一意（採番はトランザクション内の `MAX+1`）。検索は `(guild_id, short_id)` の複合条件。ロールの付け外し自体は Discord 側。`plan_toggle` で複数選択を一括処理。`update_panel` は `expect_revision`（整数の世代。旧クライアントの `updated_at` も可）で同時編集を検出する。ボタン式は 20 個まで |
-| `services/verify.py` | 認証パネル（Verify）の設定（opt-in 既定 OFF・認証方式 `button`/`math`・投稿先・認証済みロール・任意の未認証ロール・タイトル/説明）と、計算問題の出題・照合 | `verify_settings` / `verify_challenges` | `cogs/verify.py` / `web/`（機能設定の認証画面） | Discord 非依存。`get_settings` は未保存なら既定値（`enabled=False`）を返し書き込まない。`save_settings` は `expect_updated_at` で同時編集を検出し、認証済み/未認証ロールの同一指定を拒否。`set_enabled` / `set_panel_message` は条件付き UPDATE。計算問題は `make_problem`（純粋関数）で作り、`submit_answer` が正解・不正解（3 回で上限）・期限切れ（10 分）を 1 つのトランザクションで判定して出題を消す。危険な権限・Bot 階層・チャンネル上書き・予約ロールの検証は Cog（`cogs/ui.py`）と Web（`services/role_validation.py`）が行い、この層は Discord の型を持たない |
+| `services/verify.py` | 認証パネル（Verify）の設定（opt-in 既定 OFF・認証方式 `button`/`math`/`web`・投稿先・認証済みロール・任意の未認証ロール・タイトル/説明）と、計算問題の出題・照合、Web 認証の短命・1 回限りのトークンと待ち行列 | `verify_settings` / `verify_challenges` / `verify_web_requests` | `cogs/verify.py` / `web/`（機能設定の認証画面・Web 認証ページ） | Discord 非依存。`get_settings` は未保存なら既定値（`enabled=False`）を返し書き込まない。`save_settings` は `expect_updated_at` で同時編集を検出し、認証済み/未認証ロールの同一指定を拒否。`set_enabled` / `set_panel_message` は条件付き UPDATE。計算問題は `make_problem`（純粋関数）で作り、`submit_answer` が正解・不正解（3 回で上限）・期限切れ（10 分）を 1 つのトランザクションで判定して出題を消す。Web 認証は HMAC-SHA256 署名の `v1.<payload>.<署名>` トークンを 10 分・1 回限りで発行し、DB には SHA-256 のハッシュだけを保存する（IP・端末情報は持たない）。Web 認証ページは `reserve_web_token` で 1 件だけ予約（`claimed_at`・同時送信は 1 件のみ）し、認証成功で `finalize_web_token`、失敗で `release_web_token` して同じリンクで再試行できる。`consume_web_token` は条件付き DELETE で 1 回だけ消費する旧来の口。`issue_web_request` は 30 日を過ぎた行と 1 ギルド 500 件を超えた古い行を掃除する。危険な権限・Bot 階層・チャンネル上書き・予約ロールの検証は Cog（`cogs/ui.py`）と Web（`services/role_validation.py`）が行い、この層は Discord の型を持たない |
 | `services/tempvoice.py` | 自動ボイスチャンネル（Temp Voice）の設定（opt-in 既定 OFF・ハブ VC・カテゴリ・パネル投稿先・部屋名テンプレート・人数制限・同時部屋数の上限・空室の自動削除・起動時の孤児掃除）と、いま生きている部屋の記録（部屋主・パネルの位置・ロック/非表示）。部屋名の生成・上限判定・次の部屋主の選び方は純粋関数 | `tempvoice_settings` / `temp_voice_channels` | `cogs/tempvoice/` / `web/`（機能設定の自動ボイス画面） | Discord 非依存。`temp_voice_channels` は `(guild_id, owner_id)` の一意索引で 1 人 1 部屋を DB でも守る。`remove_room()` は行を消せた 1 回だけ `True` を返すが、**呼ぶのは Discord の削除が成功（または NotFound）したことを確かめてから**（消せない部屋の記録を先に消さない）。`claim_owner()` は条件付き UPDATE で同時押しに 1 人だけ勝たせる。`save_settings` は `expect_updated_at` で同時編集を検出 |
 | `services/welcome.py` | 入退室メッセージ・Embed タイトル/カラー・自動ロールの設定とプレースホルダー置換 | `welcome_settings` | `cogs/welcome.py` / Web | `{user}` `{mention}` `{server}` `{count}`。Web の保存は `updated_at` を revision として使い、画面を開いた後に他の人が保存していたら上書きしない |
 | `services/tickets.py` | チケットパネル（タイトル・説明文・サポートロール）・チケット状態・連番・担当者の決定/解除・会話ログ（Transcript）・チャンネル名 | `ticket_panels` / `tickets` | `cogs/tickets/` / Web | 1 人 1 件の重複制限・担当の付け外し・`force` で管理者解除・パネルの照会（`get_panel` / `get_panel_by_channel` / `list_panels`）は `db.read()` で他のタスクの未コミット行を見ない・タイトル/説明文は `clean_title` / `clean_description` で検証（`clean_title` は空なら既定のタイトルを返し、`clean_description` は空文字を返す＝表示時に `panel_text` が既定の案内文を使う）。送信先の公開チェックは Cog 側（`cogs/ui.py` の `private_log_channel_problem`）で送信の直前に再確認する  診断用に `list_all_panels()`（一覧の上限を掛けずにすべて返す）も持つ（51 件以上のパネルを「投稿なし」と誤判定しない）。 |
@@ -105,7 +105,7 @@
 | `services/info.py` | DB 応答時間・処罰件数の集計・稼働時間の表示 | `punishments`（読取） | `cogs/info.py` / Web | `/ping` `/userinfo` 用 |
 
 
-## テーブル対応（スキーマ v44・82 テーブル）
+## テーブル対応（スキーマ v45・83 テーブル）
 
 | テーブル | 所有サービス | 用途 |
 | --- | --- | --- |
@@ -171,6 +171,7 @@
 | `welcome_settings` | `services/welcome.py` | ギルドごとの入退室メッセージ・Embed（タイトル/カラー）・自動ロール・有効フラグ |
 | `verify_settings` | `services/verify.py` | ギルドごとの認証パネル設定（ON/OFF・方式・投稿先 `channel_id`・実際のパネル位置 `message_id` / `posted_channel_id`・認証済みロール・未認証ロール・タイトル/説明・最終変更者。1 サーバー 1 パネル） |
 | `verify_challenges` | `services/verify.py` | 出題中の計算問題（ギルド＋ユーザーが主キー。問題文・正解・試行回数・出題時の設定の世代 `settings_version`・作成/期限時刻） |
+| `verify_web_requests` | `services/verify.py` | Web 認証の待ちリクエスト（ギルド＋ユーザーが主キー。トークンの SHA-256 ハッシュ `token_hash`・発行時の設定の世代 `settings_version`・発行時刻 `requested_at`・リンクの有効期限 `expires_at`・処理中の予約時刻 `claimed_at`。生のトークン・IP・端末情報は保存しない） |
 | `tempvoice_settings` | `services/tempvoice.py` | ギルドごとの自動ボイスチャンネルの設定（ON/OFF・ハブ VC・作成先カテゴリ・コントロールパネルの投稿先・部屋名テンプレート・既定の人数制限・同時部屋数の上限・空室の自動削除・起動時の孤児掃除・最終変更者） |
 | `temp_voice_channels` | `services/tempvoice.py` | いま生きている自動ボイスチャンネル（チャンネル ID キー・部屋主・ハブ VC・パネルのチャンネル/メッセージ ID・部屋名・人数制限・ロック/非表示・ロック前に控えた権限 `saved_overwrites`。`(guild_id, owner_id)` に一意索引） |
 | `ticket_panels` | `services/tickets.py` | チケットパネルの設定（タイトル `title`・説明文 `description`・サポートロール・カテゴリ・事前フォームの質問 `form_questions`（JSON 配列・最大 5 問）・楽観ロックの `revision`）と連番 |
@@ -211,7 +212,7 @@
 | `await close()` | 接続を閉じる |
 | `conn` | `aiosqlite.Connection`（未接続なら例外） |
 | `connected` | 接続済みかどうか |
-| `await schema_version()` | 現在のスキーマバージョン（v44。最新は `services/database.py` の `SCHEMA_VERSION`）
+| `await schema_version()` | 現在のスキーマバージョン（v45。最新は `services/database.py` の `SCHEMA_VERSION`）
 | `await pragma(name)` | PRAGMA の値を文字列で取得 |
 | `await backup_to(path)` | WAL 中の DB を 1 ファイルへ複製 |
 | `transaction()` | 接続単位で排他した書き込みトランザクション。`async with db.transaction() as conn:` で `BEGIN IMMEDIATE` 〜 `commit()` / `rollback()` を 1 本のロックで直列化する（内部で `commit()` するサービス関数の書き込みは巻き戻せない点に注意） |
@@ -789,9 +790,9 @@
 
 ## services/verify.py — 認証パネル
 
-- **機能概要**: 認証パネルの設定（認証方式・投稿先・認証済みロール・任意の未認証ロール・文面・ON/OFF・投稿したメッセージ）と、計算問題の出題・照合を扱う。ロールの付与そのものは Cog 側。
-- **利用元**: `cogs/verify.py` / Web（機能設定の「🛡️ 認証（Verify）」）。
-- **扱うテーブル**: `verify_settings` / `verify_challenges`（スキーマ v23）。
+- **機能概要**: 認証パネルの設定（認証方式・投稿先・認証済みロール・任意の未認証ロール・文面・ON/OFF・投稿したメッセージ）と、計算問題の出題・照合、Web 認証の短命・1 回限りのトークンと待ち行列を扱う。ロールの付与そのものは Cog 側。
+- **利用元**: `cogs/verify.py` / Web（機能設定の「🛡️ 認証（Verify）」・公開の Web 認証ページ `/verify/<token>`）。
+- **扱うテーブル**: `verify_settings` / `verify_challenges`（スキーマ v23）・`verify_web_requests`（スキーマ v45）。
 
 ### 公開関数
 
@@ -810,10 +811,18 @@
 | `clear_challenge` / `clear_guild_challenges` | 出題の取り消し（認証成功・停止・削除時） |
 | `panel_text(settings)` / `default_description(mode)` / `panel_payload(settings)` | パネルの文面（未設定なら既定）と、Bot/Web で受け渡す dict |
 | `validate_mode` / `clean_title` / `clean_description` / `validate_roles` | 入力検証（ロールは正の整数・2 つの同一指定を拒否） |
+| `make_web_token(secret, *, guild_id, user_id, settings_version, nonce, expires_epoch)` / `parse_web_token(token, secret, *, now=None)` | Web 認証トークン（`v1.<payload>.<HMAC-SHA256 署名>`）の発行と検証（署名・形式・期限。DB を見ない純粋関数）。秘密が空なら平文に戻さず拒否（fail-closed） |
+| `await web_token_secret(db, configured="")` | Web 認証トークンの署名鍵（`services.sessions.resolve_secret` と同じ鍵。Bot と Web で共有） |
+| `await issue_web_request(db, guild_id, user_id, settings_version, secret, *, now=None, ttl_seconds=600)` | トークンを発行して待ちリクエストを保存（1 人 1 件・再発行で置き換え）。30 日超の行とギルド 500 件超の古い行を掃除し `(生のトークン, WebVerifyRequest)` を返す |
+| `await validate_web_token(db, token, secret, *, now=None)` | 署名・期限と保存行（宛先のユーザー・ギルド・設定の世代）を照合する（消費しない） |
+| `await consume_web_token(db, token, secret, *, now=None)` | 条件付き DELETE で 1 回だけ消費（同時に 2 回送られても成功は 1 回）。成功時のみ `WebTokenClaims` を返す |
+| `await reserve_web_token(db, token, secret, *, now=None, claim_ttl_seconds=60)` / `await release_web_token(db, token)` / `await finalize_web_token(db, token)` | Web 認証ページの予約（`claimed_at` を条件付きで立てる・同時送信は 1 件だけ・古い予約は 60 秒で取り直せる）・失敗時の解放（同じリンクで再試行）・成功時の確定（トークンの行だけ削除する） |
+| `await list_web_requests(db, guild_id, *, limit=50, before=None)` / `await count_web_requests(db, guild_id, *, before=None)` / `await latest_requested_at(db, guild_id)` / `await delete_web_request(db, guild_id, user_id, *, token_hash=None)` / `await clear_web_requests(db, guild_id, *, before=None)` / `request_is_active(request, *, now=None)` | 待ちリクエストの一覧（古い順・最大 200）・件数・最新の発行時刻（確認画面の区切り `cutoff`）・削除（`token_hash` を渡すとそのトークンの行だけ）・却下（`before` までの分だけ）・リンク有効判定 |
+| `MODES` / `MODE_LABELS` / `WEB_TOKEN_TTL_SECONDS`（10 分） / `MAX_WEB_REQUESTS_PER_GUILD`（500） | 認証方式 `button` / `math` / `web` と Web 認証の定数 |
 
 - 危険な権限（`administrator` / `manage_guild` / `manage_roles` / `manage_channels` / `kick_members` / `ban_members` / `moderate_members` ほか）・Bot の最上位ロール以上・外部連携（`managed`）・`@everyone`・チャンネル権限の上書きの危険な権限・予約ロール（管理者/Mod・除外・隔離）との重なりは、**保存時（コマンド・Web）と付与時の両方**で `services/role_validation.py` / `cogs/ui.py` が検証する（この層は値の保存と計算問題だけ）。
 - **未認証の隔離を前提にした例外**: 認証済みロールに限り、`grant_role_problem(..., allow_private_channels=True)` で「非公開チャンネルの閲覧」の上書きを許可する（危険な権限の上書きは許可しない）。`private_channel_grants()` が対象チャンネル名を返し、Cog・Web の注意表示に使う。
-- 認証の成功・部分成功・拒否は `services/logging.py` の詳細監査ログ（`verify_success` / `verify_partial` / `verify_denied`）に残す（Cog 側）。計算問題の不正解・上限・期限切れ・設定変更も `verify_denied` に残す。
+- 認証の成功・部分成功・拒否は `services/logging.py` の詳細監査ログ（`verify_success` / `verify_partial` / `verify_denied`）に残す（Cog 側）。計算問題の不正解・上限・期限切れ・設定変更も `verify_denied` に残す。認証待ちの一括承認・却下は `verify_bulk_approve` / `verify_bulk_reject` に件数だけを残す（個人情報を増やさない）。Web 認証のトークンには IP アドレス・端末情報を含めず、保存するのもユーザー ID・ギルド ID・設定の世代・有効期限・トークンのハッシュだけにする。
 
 ## services/tempvoice.py — 自動ボイスチャンネル（Temp Voice）
 
