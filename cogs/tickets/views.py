@@ -19,7 +19,7 @@ from cogs.ui import (
 from services import guild_settings
 from services import tickets as ticket_service
 
-from .autoclose import remember_ticket_channel
+from .autoclose import forget_ticket_channel, remember_ticket_channel
 from .constants import EPHEMERAL_UI_TIMEOUT, TICKET_LEAK_NOTE
 from .embeds import ticket_status_embed
 from .forms import (
@@ -259,19 +259,53 @@ async def create_ticket_after_checks(
         return
     remember_ticket_channel(interaction.client, channel.id)
 
-    try:
-        await channel.send(
-            content=member.mention,
-            embed=ticket_status_embed(ticket, number=number, channel_name=channel.name),
-            view=TicketControlView(),
-            # 事前フォームの回答（利用者の自由入力）は Embed にだけ出すのでメンションにならない。
-            # 本文の作成者メンションだけを許可し、ロール・@everyone・他のユーザーは飛ばさない。
-            allowed_mentions=discord.AllowedMentions(users=[member], roles=False, everyone=False)
-            if ticket.form_answers
-            else discord.AllowedMentions(users=True),
+    welcome_kwargs: dict[str, Any] = {
+        "content": member.mention,
+        "embed": ticket_status_embed(ticket, number=number, channel_name=channel.name),
+        "view": TicketControlView(),
+        # 事前フォームの回答（利用者の自由入力）は Embed にだけ出すのでメンションにならない。
+        # 本文の作成者メンションだけを許可し、ロール・@everyone・他のユーザーは飛ばさない。
+        "allowed_mentions": discord.AllowedMentions(users=[member], roles=False, everyone=False)
+        if ticket.form_answers
+        else discord.AllowedMentions(users=True),
+    }
+    welcome_sent = False
+    for attempt in range(2):
+        try:
+            await channel.send(**welcome_kwargs)
+            welcome_sent = True
+            break
+        except discord.HTTPException as error:
+            status = getattr(error, "status", None)
+            if attempt == 0 and status == 429:
+                # レート制限は一時的なので 1 回だけやり直す。
+                logger.warning("チケットの案内メッセージがレート制限されました（再試行します）: %s", channel.id)
+                continue
+            logger.exception("チケットの案内メッセージを送信できませんでした: %s", channel.id)
+            break
+    if not welcome_sent:
+        # 案内（担当・閉じるボタン）の無いチケットを残さない。チャンネルと登録を取り消す。
+        logger.error("チケットの案内メッセージを送信できないため、作成を取り消します: %s", channel.id)
+        deleted = True
+        try:
+            await channel.delete(reason="チケットの案内メッセージを送信できなかったため取り消し")
+        except discord.HTTPException:
+            deleted = False
+            logger.warning("案内失敗後のチャンネル削除に失敗しました: %s", channel.id)
+        forget_ticket_channel(interaction.client, channel.id)
+        try:
+            await ticket_service.close_missing_channel(bot_db(interaction), channel.id)
+        except Exception:
+            logger.exception("案内失敗後のチケット登録の取り消しに失敗しました: %s", channel.id)
+        details = (
+            "チケットの案内メッセージを送信できなかったため、作成を取り消しました。"
+            "時間をおいて、もう一度お試しください。"
+            if deleted
+            else f"チケットの案内メッセージを送信できず、作成した {channel.mention} も削除できませんでした。"
+            "お手数ですが、チャンネルを削除してから管理者にご連絡ください。"
         )
-    except discord.HTTPException:
-        logger.warning("チケットの案内メッセージを送信できませんでした: %s", channel.id)
+        await interaction.followup.send(embed=error_embed("作成できません", details), ephemeral=True)
+        return
 
     await _log_ticket_event(interaction, opened=True, channel=channel, ticket=ticket)
     await interaction.followup.send(
@@ -416,6 +450,30 @@ async def handle_form_interaction(cog: object, interaction: discord.Interaction)
     return True
 
 
+async def _restore_pending_after_error(
+    store: PendingFormStore,
+    interaction: discord.Interaction,
+    guild: discord.Guild,
+    pending: Any,
+) -> None:
+    """チケットが作られていないときだけ保留を戻し、開き直さずに再提出できるようにする。"""
+    try:
+        existing = await ticket_service.get_open_by_user(bot_db(interaction), guild.id, interaction.user.id)
+    except Exception:
+        logger.exception("保留の復元前にチケットの有無を確認できませんでした: guild=%s", guild.id)
+        return
+    if existing is not None:
+        return
+    remember_pending_form(
+        store,
+        guild_id=pending.guild_id,
+        user_id=pending.user_id,
+        message_id=pending.message_id,
+        channel_id=pending.channel_id,
+        questions=list(pending.questions),
+    )
+
+
 async def _submit_form(interaction: discord.Interaction, data: dict[str, Any], store: PendingFormStore) -> None:
     """事前フォームの回答を受け取り、検証してチケットを作成する。"""
     if interaction.guild is None or not isinstance(interaction.user, discord.Member):
@@ -444,27 +502,39 @@ async def _submit_form(interaction: discord.Interaction, data: dict[str, Any], s
             error_embed("作成できません", "フォームの情報を確認できませんでした。もう一度押してください。"),
         )
         return
-    # 提出までの間にパネルが削除された・別ギルドに移った場合に備えて、もう一度 DB で確かめる。
-    panel = await ticket_service.get_panel(bot_db(interaction), pending.message_id)
-    if panel is None or panel.guild_id != guild.id:
-        await _send_ephemeral(
-            interaction, error_embed("パネルが見つかりません", "`/ticket panel` で作り直してください。")
-        )
-        return
-    raw_answers = [
-        extract_modal_value(data.get("components"), custom_id) or ""
-        for custom_id in ANSWER_CUSTOM_IDS[: len(pending.questions)]
-    ]
+    # defer 後の処理は想定外の例外でも必ず応答を返す（未応答のまま保留だけ消えるのを防ぐ）。
     try:
-        answers = ticket_service.clean_form_answers(pending.questions, raw_answers)
-    except ValueError as error:
-        await _send_ephemeral(interaction, error_embed("回答を確認してください", str(error)))
-        return
-    if await respond_if_existing_ticket(interaction, guild):
-        return
-    # 回答は押した時点の質問（pending.questions）に合わせて保存する。パネルの最新設定ではなく、
-    # 利用者が実際に見た質問のスナップショットを使う。
-    await create_ticket_after_checks(interaction, panel=panel, answers=answers)
+        # 提出までの間にパネルが削除された・別ギルドに移った場合に備えて、もう一度 DB で確かめる。
+        panel = await ticket_service.get_panel(bot_db(interaction), pending.message_id)
+        if panel is None or panel.guild_id != guild.id:
+            await _send_ephemeral(
+                interaction, error_embed("パネルが見つかりません", "`/ticket panel` で作り直してください。")
+            )
+            return
+        raw_answers = [
+            extract_modal_value(data.get("components"), custom_id) or ""
+            for custom_id in ANSWER_CUSTOM_IDS[: len(pending.questions)]
+        ]
+        try:
+            answers = ticket_service.clean_form_answers(pending.questions, raw_answers)
+        except ValueError as error:
+            await _send_ephemeral(interaction, error_embed("回答を確認してください", str(error)))
+            return
+        if await respond_if_existing_ticket(interaction, guild):
+            return
+        # 回答は押した時点の質問（pending.questions）に合わせて保存する。パネルの最新設定ではなく、
+        # 利用者が実際に見た質問のスナップショットを使う。
+        await create_ticket_after_checks(interaction, panel=panel, answers=answers)
+    except Exception:
+        logger.exception("事前フォームの提出処理に失敗しました: guild=%s", guild.id)
+        await _restore_pending_after_error(store, interaction, guild, pending)
+        try:
+            await _send_ephemeral(
+                interaction,
+                error_embed("作成できません", "処理に失敗しました。時間をおいて、もう一度お試しください。"),
+            )
+        except Exception:
+            logger.exception("事前フォームのエラー案内を送信できませんでした: guild=%s", guild.id)
 
 
 class TicketControlView(discord.ui.View):

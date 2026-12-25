@@ -35,6 +35,7 @@
 <p class="alert alert-warn" role="status">変更はありませんでした（保存していません）。</p>
 {% endif %}
 {% if error %}<p class="alert alert-error" role="alert">{{ error }}</p>{% endif %}
+{% if warning %}<p class="alert alert-warn" role="status">{{ warning }}</p>{% endif %}
 {% if not bot_online %}
 <p class="alert alert-warn" role="status">
   Bot がこのサーバーに参加していない（または状態を取得できない）ため、チャンネル・ロールの検証ができません。
@@ -330,8 +331,9 @@
         最大 {{ max_form_questions }} 問まで。質問文が空の枠は無視されます（すべて空にすると質問なし＝ボタンですぐ作成に戻ります）。
         回答はチケットの初回 Embed・会話ログ（Transcript）にだけ保存・表示され、メンションは無効化されます。
       </p>
+      {% set draft_questions = panel.draft_form_questions if panel.draft_form_questions is defined else panel.form_questions %}
       {% for index in range(1, max_form_questions + 1) %}
-      {% set question = panel.form_questions[index - 1] if index <= panel.form_questions|length else None %}
+      {% set question = draft_questions[index - 1] if index <= draft_questions|length else None %}
       <fieldset class="details-inset">
         <legend>質問 {{ index }}</legend>
         <label class="field">

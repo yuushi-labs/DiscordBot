@@ -87,12 +87,36 @@ class TicketWebReplyMixin(TicketsMixinBase):
     ) -> dict[str, Any]:
         """Web ダッシュボードのスタッフ返信をチケットチャンネルへ送る。
 
-        戻り値は `{"ok": True, "ticket_id", "channel_id", "message_id", "length"}` か
-        `{"ok": False, "reason"}`。失敗の理由は画面にそのまま出せる日本語にする。
+        戻り値は `{"ok": True, "ticket_id", "channel_id", "message_id", "length", "activity_updated"}`
+        （最終活動時刻の更新に失敗したときは `warning` 付き）か `{"ok": False, "reason"}`。
+        失敗の理由は画面にそのまま出せる日本語にする。
         """
-        guild = self.bot.get_guild(int(guild_id))
+        try:
+            guild_id_int = int(guild_id)
+        except (TypeError, ValueError):
+            return {"ok": False, "reason": "サーバーが見つかりません。"}
+        guild = self.bot.get_guild(guild_id_int)
         if guild is None:
-            return {"ok": False, "reason": "Bot がこのサーバーに参加していません。"}
+            # キャッシュに無いだけ（起動直後など）と、本当に参加していない場合を分ける。
+            try:
+                await self.bot.fetch_guild(guild_id_int)
+            except discord.NotFound:
+                return {"ok": False, "reason": "Bot がこのサーバーに参加していません。"}
+            except discord.Forbidden:
+                return {
+                    "ok": False,
+                    "reason": "Bot がこのサーバーに参加しているか確認できませんでした（Bot の権限を確認してください）。",
+                }
+            except discord.HTTPException:
+                logger.warning("ギルドの参加確認に失敗しました: %s", guild_id_int)
+                return {
+                    "ok": False,
+                    "reason": "サーバーの情報を確認できませんでした。時間をおいて再度お試しください。",
+                }
+            return {
+                "ok": False,
+                "reason": "サーバーの情報を読み込んでいます。少し待ってから、もう一度お試しください。",
+            }
         try:
             settings = await ticket_service.get_web_reply_settings(self.bot.db, guild.id)
         except Exception:
@@ -182,17 +206,31 @@ class TicketWebReplyMixin(TicketsMixinBase):
         except discord.HTTPException:
             logger.warning("Web 返信の送信に失敗しました: channel=%s", ticket.channel_id)
             return {"ok": False, "reason": "Discord への送信に失敗しました。時間をおいて再度お試しください。"}
+        activity_updated = True
         try:
             await ticket_service.touch_activity(self.bot.db, ticket.channel_id)
         except Exception:
-            logger.exception("Web 返信後に最終活動時刻を更新できませんでした: %s", ticket.channel_id)
-        return {
+            logger.exception("Web 返信後に最終活動時刻を更新できませんでした（再試行します）: %s", ticket.channel_id)
+            try:
+                await ticket_service.touch_activity(self.bot.db, ticket.channel_id)
+            except Exception:
+                logger.exception("Web 返信後の最終活動時刻の更新に再試行でも失敗しました: %s", ticket.channel_id)
+                activity_updated = False
+        result: dict[str, Any] = {
             "ok": True,
             "ticket_id": ticket.id,
             "channel_id": ticket.channel_id,
             "message_id": getattr(sent, "id", None),
             "length": len(clean_body),
+            "activity_updated": activity_updated,
         }
+        if not activity_updated:
+            # 送信は成功したが、自動クローズの判定が更新されていない。成功だけを返して隠さない。
+            result["warning"] = (
+                "返信は送信されましたが、最終活動時刻を更新できませんでした。"
+                "自動クローズが早まる可能性があるため、チケットの状態を確認してください。"
+            )
+        return result
 
     async def actor_visible_channels(self, guild_id: int, actor_id: object, channel_ids: object) -> dict[str, Any]:
         """Web の閲覧者（`actor_id`）が各チケットチャンネルを見られるかを Discord の権限で確かめる。

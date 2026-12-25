@@ -19,10 +19,54 @@ from web.redirects import _redirect
 from web.route_helpers import audit_context, record_module_change, run_bot_action
 
 
+def _submitted_form_questions(form: Any) -> list[dict[str, object]]:
+    """事前フォームの編集フォームから、質問文が入力された枠だけを順に取り出す。"""
+    questions: list[dict[str, object]] = []
+    for index in range(1, ticket_service.MAX_FORM_QUESTIONS + 1):
+        label = str(form.get(f"form_label_{index}") or "").strip()
+        if not label:
+            # 質問文が空の枠は「質問なし」として詰める（5 枠のうち使った分だけ保存）。
+            continue
+        questions.append(
+            {
+                "label": label,
+                "style": str(form.get(f"form_style_{index}") or "short"),
+                "required": form.get(f"form_required_{index}") not in (None, ""),
+                "max_length": form.get(f"form_max_length_{index}"),
+                "placeholder": str(form.get(f"form_placeholder_{index}") or ""),
+            }
+        )
+    return questions
+
+
+def _submitted_form_draft(form: Any) -> list[dict[str, object] | None]:
+    """バリデーション失敗時に送信値を保持して画面へ戻すための、枠ごとの入力（空の枠は None）。"""
+    slots: list[dict[str, object] | None] = []
+    for index in range(1, ticket_service.MAX_FORM_QUESTIONS + 1):
+        label = str(form.get(f"form_label_{index}") or "").strip()
+        if not label:
+            slots.append(None)
+            continue
+        raw_max = str(form.get(f"form_max_length_{index}") or "").strip()
+        try:
+            max_length = int(raw_max) if raw_max else ticket_service.FORM_MAX_LENGTH_DEFAULT["short"]
+        except ValueError:
+            max_length = ticket_service.FORM_MAX_LENGTH_DEFAULT["short"]
+        slots.append(
+            {
+                "label": label,
+                "style": str(form.get(f"form_style_{index}") or "short"),
+                "required": form.get(f"form_required_{index}") not in (None, ""),
+                "max_length": max_length,
+                "placeholder": str(form.get(f"form_placeholder_{index}") or ""),
+            }
+        )
+    return slots
+
+
 def create_router(deps: WebDeps) -> APIRouter:
     router = APIRouter()
     page_session = deps.page_session
-    guild_access = deps.guild_access
     write_guild_access = deps.write_guild_access
     check_csrf = deps.check_csrf
     db = deps.db
@@ -91,7 +135,22 @@ def create_router(deps: WebDeps) -> APIRouter:
 
     @router.get("/guilds/{guild_id}/tickets", response_class=HTMLResponse)
     async def tickets_page(request: Request, guild_id: int, session: Session = Depends(page_session)) -> HTMLResponse:
-        guild = await guild_access(session, guild_id)
+        return await render_tickets_page(request, guild_id, session)
+
+    async def render_tickets_page(
+        request: Request,
+        guild_id: int,
+        session: Session,
+        *,
+        error: str | None = None,
+        draft_form_questions: dict[int, list[dict[str, object] | None]] | None = None,
+    ) -> HTMLResponse:
+        """チケット画面を描画する（入力保持の差し戻し表示にも使う）。
+
+        非公開チケットの一覧を出す管理者判定に使う権限は、キャッシュ（最大 60 秒）ではなく
+        毎回 Discord に問い合わせた最新のものを使う（読み取りでも剥奪を反映する）。
+        """
+        guild = await write_guild_access(session, guild_id)
         database = db(request)
         snapshot = bot_bridge.find_guild(guild_id)
         current = await guild_settings.get_settings(database, guild_id)
@@ -148,13 +207,19 @@ def create_router(deps: WebDeps) -> APIRouter:
         log_channel_selectable = bool(current.log_channel_id) and any(
             str(channel.get("id")) == str(current.log_channel_id) for channel in log_channels
         )
+        rows = ticket_rows(snapshot, panels)
+        if draft_form_questions:
+            for row in rows:
+                draft = draft_form_questions.get(int(row["message_id"]))
+                if draft is not None:
+                    row["draft_form_questions"] = draft
         return render(
             request,
             "tickets.html",
             session=session,
             guild=guild,
             active="tickets",
-            panels=ticket_rows(snapshot, panels),
+            panels=rows,
             panel_count=len(panels),
             list_limit=TICKET_LIST_LIMIT,
             roles=(snapshot or {}).get("roles") or [],
@@ -185,7 +250,8 @@ def create_router(deps: WebDeps) -> APIRouter:
             form_short_max=ticket_service.FORM_MAX_LENGTH_LIMIT["short"],
             form_paragraph_max=ticket_service.FORM_MAX_LENGTH_LIMIT["paragraph"],
             saved=request.query_params.get("saved"),
-            error=request.query_params.get("error"),
+            error=error if error is not None else request.query_params.get("error"),
+            warning=request.query_params.get("warning"),
         )
 
     @router.post("/guilds/{guild_id}/tickets/log-channel")
@@ -447,6 +513,11 @@ def create_router(deps: WebDeps) -> APIRouter:
                     },
                 },
             )
+        except RevisionConflict as error:
+            latest = await ticket_service.get_panel(database, panel.message_id)
+            if latest is not None:
+                deps.set_conflict_retry(request, payload, revision=str(latest.revision), message=str(error))
+            raise HTTPException(status_code=409, detail=str(error)) from error
         except ValueError as error:
             return _redirect(f"{back}?error={quote(str(error))}")
         if updated is None:
@@ -479,21 +550,8 @@ def create_router(deps: WebDeps) -> APIRouter:
             return _redirect(
                 f"{back}?error={quote('画面の情報が古い可能性があります。ページを再読み込みしてから保存してください。')}"
             )
-        raw_questions: list[dict[str, object]] = []
-        for index in range(1, ticket_service.MAX_FORM_QUESTIONS + 1):
-            label = str(form.get(f"form_label_{index}") or "").strip()
-            if not label:
-                # 質問文が空の枠は「質問なし」として詰める（5 枠のうち使った分だけ保存）。
-                continue
-            raw_questions.append(
-                {
-                    "label": label,
-                    "style": str(form.get(f"form_style_{index}") or "short"),
-                    "required": form.get(f"form_required_{index}") not in (None, ""),
-                    "max_length": form.get(f"form_max_length_{index}"),
-                    "placeholder": str(form.get(f"form_placeholder_{index}") or ""),
-                }
-            )
+        raw_questions = _submitted_form_questions(form)
+        draft_questions = _submitted_form_draft(form)
         try:
             questions = ticket_service.clean_form_questions(raw_questions)
             updated = await ticket_service.update_panel(
@@ -523,7 +581,16 @@ def create_router(deps: WebDeps) -> APIRouter:
                 deps.set_conflict_retry(request, payload, revision=str(latest.revision), message=str(error))
             raise HTTPException(status_code=409, detail=str(error)) from error
         except ValueError as error:
-            return _redirect(f"{back}?error={quote(str(error))}")
+            # 検証エラーでも、送信した 5 枠の入力をフォームに残したまま画面へ戻す。
+            response = await render_tickets_page(
+                request,
+                guild_id,
+                session,
+                error=str(error),
+                draft_form_questions={panel.message_id: draft_questions},
+            )
+            response.status_code = 400
+            return response
         if updated is None:
             return _redirect(f"{back}?error={quote('チケットパネルが見つかりません（削除された可能性があります）。')}")
         return _redirect(f"{back}?saved=form#panel-{panel.message_id}")
@@ -593,6 +660,8 @@ def create_router(deps: WebDeps) -> APIRouter:
         if not result.get("ok"):
             reason = str(result.get("reason") or "返信を送信できませんでした。")
             return _redirect(f"{back}?error={quote(reason)}{anchor}")
+        warning = str(result.get("warning") or "")
+        activity_note = "・最終活動時刻の更新に失敗" if warning else ""
         # 監査ログには本文そのものは残さず、チケット・長さ・メッセージ ID などのメタデータだけを残す。
         await record_module_change(
             database,
@@ -602,11 +671,14 @@ def create_router(deps: WebDeps) -> APIRouter:
             event_type="ticket_web_reply",
             changes=[
                 f"チケット #{ticket.id} に Web から返信しました（{len(body)} 文字・メッセージ ID `{result.get('message_id')}`）"
+                f"{activity_note}"
             ],
             summary="チケットへの Web 返信",
             target_id=ticket.id,
-            audit_changes=[f"チケット #{ticket.id} に Web から返信しました（{len(body)} 文字）"],
+            audit_changes=[f"チケット #{ticket.id} に Web から返信しました（{len(body)} 文字）{activity_note}"],
         )
+        if warning:
+            return _redirect(f"{back}?saved=reply&ticket={ticket.id}&warning={quote(warning)}{anchor}")
         return _redirect(f"{back}?saved=reply&ticket={ticket.id}{anchor}")
 
     return router

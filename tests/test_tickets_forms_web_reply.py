@@ -619,6 +619,73 @@ async def test_modal_submit_validates_required_answers_server_side(db):
     assert "必須" in _embed_text(_followup_embed(submit))
 
 
+async def test_form_modal_submit_reports_error_and_restores_pending_after_unexpected_error(db, monkeypatch):
+    """defer 後の想定外の例外でも応答を返し、未作成なら保留を戻して再提出できる。"""
+    await _make_form_panel(db)
+    guild = FakeGuild()
+    creator = FakeMember(guild)
+    guild.members = [creator]
+    client = FakeClient(db, guild)
+    press = _component_interaction(client, guild, creator)
+    await TicketPanelView().create_ticket(press)
+
+    original_get_panel = ticket_service.get_panel
+    calls = {"count": 0}
+
+    async def broken_get_panel(database, message_id):
+        calls["count"] += 1
+        raise RuntimeError("db down")
+
+    monkeypatch.setattr(ticket_service, "get_panel", broken_get_panel)
+    submit = _modal_interaction(client, guild, creator, ["回答", "連絡先"])
+
+    from cogs.tickets.views import handle_form_interaction
+
+    await handle_form_interaction(client.get_cog("Tickets"), submit)
+
+    assert calls["count"] == 1
+    assert guild.created == []
+    assert submit.response.defer.await_count == 1
+    assert "処理に失敗しました" in _embed_text(_followup_embed(submit))
+    # 保留が戻っているので、パネルを開き直さずにもう一度提出できる。
+    monkeypatch.setattr(ticket_service, "get_panel", original_get_panel)
+    retry = _modal_interaction(client, guild, creator, ["回答", "連絡先"])
+    await handle_form_interaction(client.get_cog("Tickets"), retry)
+    assert len(guild.created) == 1
+    assert "チケットを作成しました" in _embed_text(_followup_embed(retry))
+
+
+async def test_form_modal_submit_does_not_restore_pending_after_ticket_created(db, monkeypatch):
+    """チケット作成後の例外では保留を戻さない（二重作成を許さない）。"""
+    await _make_form_panel(db)
+    guild = FakeGuild()
+    creator = FakeMember(guild)
+    guild.members = [creator]
+    client = FakeClient(db, guild)
+    press = _component_interaction(client, guild, creator)
+    await TicketPanelView().create_ticket(press)
+
+    from cogs.tickets import views as views_module
+
+    async def create_then_fail(interaction, *, panel=None, answers=None):
+        channel = await interaction.guild.create_text_channel("ticket-9999-tester")
+        await ticket_service.open_ticket(
+            db, guild_id=GUILD, channel_id=channel.id, user_id=CREATOR, form_answers=answers
+        )
+        raise RuntimeError("after create")
+
+    monkeypatch.setattr(views_module, "create_ticket_after_checks", create_then_fail)
+    submit = _modal_interaction(client, guild, creator, ["回答", "連絡先"])
+    await views_module.handle_form_interaction(client.get_cog("Tickets"), submit)
+    assert "処理に失敗しました" in _embed_text(_followup_embed(submit))
+    store = client.get_cog("Tickets")._pending_ticket_forms
+    assert (GUILD, CREATOR) not in store
+    again = _modal_interaction(client, guild, creator, ["回答", "連絡先"])
+    await views_module.handle_form_interaction(client.get_cog("Tickets"), again)
+    assert len(guild.created) == 1
+    assert "有効期限" in _embed_text(_followup_embed(again))
+
+
 # --------------------------------------------------------------------------- #
 # Cog: Web ダッシュボードからの返信
 # --------------------------------------------------------------------------- #
@@ -861,6 +928,79 @@ async def test_web_reply_rejects_empty_body(bot, db):
     result = await cog.web_reply(GUILD, world.ticket.id, body="   ", actor_id=STAFF, actor_name="A")
     assert result["ok"] is False
     assert "返信内容を入力してください" in result["reason"]
+    assert world.channel.sent == []
+
+
+async def test_web_reply_reports_activity_update_failure_after_retry(bot, db, monkeypatch):
+    world = await _seed_reply_world(bot, db)
+    cog = bot.get_cog("Tickets")
+    original = ticket_service.touch_activity
+    calls = {"count": 0}
+
+    async def flaky_touch(database, channel_id, **kwargs):
+        calls["count"] += 1
+        if calls["count"] == 1:
+            raise RuntimeError("db locked")
+        return await original(database, channel_id, **kwargs)
+
+    monkeypatch.setattr(ticket_service, "touch_activity", flaky_touch)
+    retried = await cog.web_reply(GUILD, world.ticket.id, body="hello", actor_id=STAFF, actor_name="A", now=100.0)
+    assert retried["ok"] is True
+    assert retried["activity_updated"] is True
+    assert "warning" not in retried
+    assert calls["count"] == 2
+
+    async def broken_touch(database, channel_id, **kwargs):
+        calls["count"] += 1
+        raise RuntimeError("db locked")
+
+    calls["count"] = 0
+    monkeypatch.setattr(ticket_service, "touch_activity", broken_touch)
+    failed = await cog.web_reply(GUILD, world.ticket.id, body="hello2", actor_id=STAFF, actor_name="A", now=200.0)
+    assert failed["ok"] is True
+    assert failed["activity_updated"] is False
+    assert "最終活動時刻" in failed["warning"]
+    assert calls["count"] == 2
+    assert len(world.channel.sent) == 2
+
+
+async def test_web_reply_distinguishes_cache_miss_from_not_joined(bot, db):
+    world = await _seed_reply_world(bot, db)
+    cog = bot.get_cog("Tickets")
+    bot.get_guild = lambda guild_id: None  # type: ignore[method-assign]
+
+    async def not_joined(guild_id):
+        raise discord.NotFound(SimpleNamespace(status=404, reason="Not Found"), "unknown guild")
+
+    bot.fetch_guild = not_joined  # type: ignore[method-assign]
+    missing = await cog.web_reply(GUILD, world.ticket.id, body="hello", actor_id=STAFF, actor_name="A")
+    assert missing["ok"] is False
+    assert "参加していません" in missing["reason"]
+
+    async def cached_only(guild_id):
+        return object()
+
+    bot.fetch_guild = cached_only  # type: ignore[method-assign]
+    cached = await cog.web_reply(GUILD, world.ticket.id, body="hello", actor_id=STAFF, actor_name="A", now=100.0)
+    assert cached["ok"] is False
+    assert "読み込んでいます" in cached["reason"]
+    assert "参加していません" not in cached["reason"]
+
+    async def forbidden(guild_id):
+        raise discord.Forbidden(SimpleNamespace(status=403, reason="Forbidden"), "no")
+
+    bot.fetch_guild = forbidden  # type: ignore[method-assign]
+    denied = await cog.web_reply(GUILD, world.ticket.id, body="hello", actor_id=STAFF, actor_name="A", now=200.0)
+    assert denied["ok"] is False
+    assert "確認できませんでした" in denied["reason"]
+
+    async def api_error(guild_id):
+        raise discord.HTTPException(SimpleNamespace(status=500, reason="Server Error"), "boom")
+
+    bot.fetch_guild = api_error  # type: ignore[method-assign]
+    broken = await cog.web_reply(GUILD, world.ticket.id, body="hello", actor_id=STAFF, actor_name="A", now=300.0)
+    assert broken["ok"] is False
+    assert "時間をおいて" in broken["reason"]
     assert world.channel.sent == []
 
 
@@ -1162,7 +1302,11 @@ def test_ticket_form_save_requires_valid_revision_and_handles_conflict(web):
             data={"csrf": me["csrf"], "revision": "1", "form_label_1": "質問", "form_style_1": "weird"},
             follow_redirects=False,
         )
-        assert "error=" in _loc(invalid)
+        assert invalid.status_code == 400
+        assert "short（短文）か paragraph（長文）" in invalid.text
+        # 入力保持: 送信した質問文と最新の revision がフォームに残る。
+        assert 'name="form_label_1" value="質問"' in invalid.text
+        assert 'name="revision" value="1"' in invalid.text
     assert _ticket_panel(path).form_questions == []
 
 
@@ -1199,6 +1343,95 @@ def test_ticket_form_save_requires_csrf_manage_channels_and_rechecks(web):
         )
         assert revoked.status_code == 403
     assert _ticket_panel(path).form_questions == []
+
+
+def test_ticket_form_save_validation_failure_preserves_entered_values(web):
+    make, tmp_path = web
+    path = tmp_path / "web.db"
+    client = make()
+    with client:
+        me = _login(client)
+        long_label = "あ" * 46
+        response = client.post(
+            f"/guilds/{GUILD}/tickets/8001/form",
+            data={
+                "csrf": me["csrf"],
+                "revision": "0",
+                "form_label_1": long_label,
+                "form_style_1": "paragraph",
+                "form_required_1": "1",
+                "form_max_length_1": "1234",
+                "form_placeholder_1": "例: 入力例",
+                "form_label_2": "",
+                "form_label_3": "3 番目の質問",
+                "form_style_3": "short",
+                "form_max_length_3": "50",
+                "form_placeholder_3": "3 番目の例",
+            },
+            follow_redirects=False,
+        )
+        assert response.status_code == 400
+        assert "45 文字以内" in response.text
+        # 5 枠の入力がそのままフォームに残る（空の枠は既定値）。
+        assert f'value="{long_label}"' in response.text
+        assert 'value="3 番目の質問"' in response.text
+        assert 'value="1234"' in response.text
+        assert 'value="例: 入力例"' in response.text
+        assert 'value="3 番目の例"' in response.text
+        assert 'value="50"' in response.text
+        # 保存はされていない。
+        assert _ticket_panel(path).form_questions == []
+
+
+def test_tickets_page_rechecks_admin_permission_without_cache(web):
+    """非公開チケットの一覧を出す管理者判定は、60 秒キャッシュではなく毎回照会した権限を使う。"""
+    make, _tmp = web
+    client = make()
+    with client:
+        _login(client)
+        admin_page = client.get(f"/guilds/{GUILD}/tickets")
+        assert "対応中のチケット（1 件）" in admin_page.text
+        # 管理者権限を失った直後（キャッシュの有効範囲内）でも一覧は隠す。
+        client.oauth.permissions = MANAGE_GUILD  # type: ignore[attr-defined]
+        after = client.get(f"/guilds/{GUILD}/tickets")
+        assert "対応中のチケット（0 件）" in after.text
+        assert "チケット #1" not in after.text
+
+
+def test_web_reply_surfaces_activity_update_warning(web):
+    make, tmp_path = web
+    path = tmp_path / "web.db"
+    asyncio.run(_enable_web_reply(path))
+
+    async def runner(name: str, payload: dict) -> dict:
+        return {
+            "ok": True,
+            "ticket_id": payload["ticket_id"],
+            "channel_id": TICKET_CHANNEL,
+            "message_id": 777,
+            "length": 5,
+            "activity_updated": False,
+            "warning": "返信は送信されましたが、最終活動時刻を更新できませんでした。",
+        }
+
+    bot_bridge.set_action_runner(runner)
+    client = make()
+    with client:
+        me = _login(client)
+        response = client.post(
+            f"/guilds/{GUILD}/tickets/1/reply",
+            data={"csrf": me["csrf"], "body": "hello"},
+            follow_redirects=False,
+        )
+        assert response.status_code == 302
+        loc = _loc(response)
+        assert "saved=reply" in loc
+        assert "warning=" in loc
+        page = client.get(loc.replace("#ticket-1", ""))
+        assert "チケットへ返信を送信しました" in page.text
+        assert "最終活動時刻を更新できませんでした" in page.text
+    logs = [log for log in _audit(path) if log.action == "ticket.web_reply"]
+    assert logs and "最終活動時刻の更新に失敗" in str(logs[0].detail)
 
 
 def test_web_reply_toggle_default_off_revision_and_audit(web):

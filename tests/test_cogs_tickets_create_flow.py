@@ -713,8 +713,8 @@ async def test_create_ticket_deletes_a_duplicate_registration(db, monkeypatch):
     assert "すでに開いているチケットがあります" in _embed_text(_sent_embed(interaction))
 
 
-async def test_create_ticket_keeps_the_ticket_when_the_status_message_fails(db, monkeypatch):
-    """案内メッセージを送れなくてもチケットは有効（担当・閉じるはコマンドからも使える）。"""
+async def test_create_ticket_rolls_back_when_the_status_message_fails(db, monkeypatch):
+    """案内メッセージを送れない（担当・閉じるボタンの無い）チケットは残さず、エラーを返す。"""
     await _make_panel(db, support_role_ids=[])
     guild = FakeGuild()
     creator = FakeMember(guild)
@@ -731,9 +731,73 @@ async def test_create_ticket_keeps_the_ticket_when_the_status_message_fails(db, 
     monkeypatch.setattr(guild, "create_text_channel", create_then_break)
     await _press_create(interaction)
 
+    channel = guild.created[0]["channel"]
+    assert channel.deleted and "取り消し" in channel.deleted[0]
+    stored = await ticket_service.get_by_channel(db, channel.id)
+    assert stored is not None and stored.status == "closed"
+    assert await ticket_service.get_open_by_user(db, GUILD, CREATOR) is None
+    text = _embed_text(_sent_embed(interaction))
+    assert "チケットを作成しました" not in text
+    assert "取り消しました" in text
+
+
+async def test_create_ticket_reports_when_the_welcome_rollback_cannot_delete(db, monkeypatch):
+    """案内送信に失敗し、後始末のチャンネル削除も失敗しても、エラーを返して登録は閉じる。"""
+    await _make_panel(db, support_role_ids=[])
+    guild = FakeGuild()
+    creator = FakeMember(guild)
+    guild.members.append(creator)
+    interaction = _interaction(FakeClient(db), guild, creator)
+
+    original_create = guild.create_text_channel
+
+    async def create_then_break(name, **kwargs):
+        channel = await original_create(name, **kwargs)
+        channel.send_error = discord.HTTPException(SimpleNamespace(status=500, reason="Server Error"), "no")
+        channel.delete_error = discord.HTTPException(SimpleNamespace(status=500, reason="Server Error"), "no")
+        return channel
+
+    monkeypatch.setattr(guild, "create_text_channel", create_then_break)
+    await _press_create(interaction)
+
+    text = _embed_text(_sent_embed(interaction))
+    assert "作成できません" in text
+    assert "削除できませんでした" in text
+    assert await ticket_service.get_open_by_user(db, GUILD, CREATOR) is None
+
+
+async def test_create_ticket_retries_the_welcome_message_after_rate_limit(db, monkeypatch):
+    """案内メッセージがレート制限（429）されたら 1 回だけ送り直す。"""
+    await _make_panel(db, support_role_ids=[])
+    guild = FakeGuild()
+    creator = FakeMember(guild)
+    guild.members.append(creator)
+    interaction = _interaction(FakeClient(db), guild, creator)
+
+    original_create = guild.create_text_channel
+
+    async def create_with_flaky_send(name, **kwargs):
+        channel = await original_create(name, **kwargs)
+        original_send = channel.send
+        attempts = {"count": 0}
+
+        async def flaky_send(**send_kwargs):
+            attempts["count"] += 1
+            if attempts["count"] == 1:
+                raise discord.HTTPException(SimpleNamespace(status=429, reason="Too Many Requests"), "rate")
+            return await original_send(**send_kwargs)
+
+        channel.send = flaky_send
+        return channel
+
+    monkeypatch.setattr(guild, "create_text_channel", create_with_flaky_send)
+    await _press_create(interaction)
+
+    channel = guild.created[0]["channel"]
+    assert channel.sent, "再試行で案内メッセージが送られる"
+    assert channel.deleted == []
     assert await ticket_service.get_open_by_user(db, GUILD, CREATOR) is not None
     assert "チケットを作成しました" in _embed_text(_sent_embed(interaction))
-    assert guild.created[0]["channel"].deleted == []
 
 
 # --------------------------------------------------------------------------- #
