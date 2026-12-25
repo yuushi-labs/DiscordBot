@@ -346,6 +346,14 @@ def channel_is_private_for_everyone(channel: Any, guild: discord.Guild) -> bool 
         return None
 
 
+def _enum_text(value: Any) -> str | None:
+    """discord.py の Enum（検証レベルなど）を小文字の識別子にする（未取得は `None`）。"""
+    if value is None:
+        return None
+    name = getattr(value, "name", value)
+    return str(name).strip().lower() or None
+
+
 def guild_validation_snapshot(guild: discord.Guild) -> dict[str, Any]:
     """ロール・チャンネルの検証用にギルドのスナップショットを辞書で返す。
 
@@ -362,6 +370,10 @@ def guild_validation_snapshot(guild: discord.Guild) -> dict[str, Any]:
         # Web 側で「Bot が付けられるロールか」を判定するために最上位ロールの位置を渡す。
         "bot_top_role_position": me.top_role.position if me is not None else None,
         "bot_permissions": me.guild_permissions.value if me is not None else 0,
+        # 権限監査（`services/perm_audit`）が使うサーバーの基本設定（未取得は `None`＝判定しない）。
+        "verification_level": _enum_text(getattr(guild, "verification_level", None)),
+        "explicit_content_filter": _enum_text(getattr(guild, "explicit_content_filter", None)),
+        "mfa_level": _enum_text(getattr(guild, "mfa_level", None)),
         "channels": [
             {
                 "id": channel.id,

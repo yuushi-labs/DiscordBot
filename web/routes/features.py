@@ -41,6 +41,12 @@ FEATURE_GROUPS: tuple[tuple[str, tuple[dict[str, str], ...]], ...] = (
                 "desc": "新規参加者のリスクを根拠付きで採点し、確信度ごとの動作を決めます。",
             },
             {
+                "key": "audit",
+                "icon": "🔐",
+                "label": "権限監査",
+                "desc": "危険な権限の付与を 0〜100 点で診断し、改善提案を表示します（読み取り専用）。",
+            },
+            {
                 "key": "verify",
                 "icon": "✅",
                 "label": "認証（Verify）",

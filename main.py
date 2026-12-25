@@ -64,6 +64,7 @@ INITIAL_COGS: tuple[str, ...] = (
     "cogs.temp_roles",
     "cogs.counters",
     "cogs.invites",
+    "cogs.perm_audit",
     "cogs.tickets",
     "cogs.polls",
     "cogs.reminders",
@@ -255,6 +256,16 @@ async def web_action(bot: DiscordBot, name: str, payload: dict[str, Any]) -> dic
     失敗は呼び出し側（Web）へ例外で返し、画面に理由を出す。
     """
     guild_id = int(payload.get("guild_id") or 0)
+    if name == "perm_audit.member_counts":
+        # 権限監査（Web の `/guilds/{id}/audit`）用に、管理者権限を持つ人間と Bot の実人数を数える。
+        guild = bot.get_guild(guild_id)
+        if guild is None:
+            return {"ok": False, "reason": "Bot がこのサーバーに参加していません。"}
+        from cogs.perm_audit import count_admin_members
+
+        admin_members, admin_bots = count_admin_members(guild)
+        return {"ok": True, "admin_members": admin_members, "admin_bots": admin_bots}
+
     if name == "invites.refresh_cache":
         guild = bot.get_guild(guild_id)
         if guild is None:

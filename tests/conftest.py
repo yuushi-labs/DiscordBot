@@ -25,6 +25,7 @@ COGS = (
     "cogs.temp_roles",
     "cogs.counters",
     "cogs.invites",
+    "cogs.perm_audit",
     "cogs.tickets",
     "cogs.polls",
     "cogs.reminders",

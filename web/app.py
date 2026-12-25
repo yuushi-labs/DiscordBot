@@ -86,6 +86,7 @@ from web.redirects import (
 )
 from web.routes.announce import create_router as create_announce_router
 from web.routes.antiraid import create_router as create_antiraid_router
+from web.routes.audit import create_router as create_audit_router
 from web.routes.auth import create_router as create_auth_router
 from web.routes.autorespond import create_router as create_autorespond_router
 from web.routes.counters import create_router as create_counters_router
@@ -325,6 +326,7 @@ def create_app(
     app.include_router(create_overview_router(deps))
     app.include_router(create_setup_router(deps))
     app.include_router(create_features_router(deps))
+    app.include_router(create_audit_router(deps))
     app.include_router(create_antiraid_router(deps))
     app.include_router(create_settings_router(deps))
     app.include_router(create_rolepanel_router(deps))

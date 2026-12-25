@@ -1,0 +1,108 @@
+{% extends "base.html" %}
+{% block title %}権限監査{% endblock %}
+{% block content %}
+{% include "_feature_tabs.html" %}
+<section class="hero">
+  <div>
+    <h1><span aria-hidden="true">🔐</span> 権限監査</h1>
+    <p class="lead">
+      サーバーのロール・チャンネル権限の上書き・基本設定を読み取り専用で診断し、安全度を 0〜100 点で表示します。
+      危険な権限の付与と改善のヒントを表示しますが、権限や設定は一切変更しません。
+      同じ内容は Discord の <code>/audit permissions</code> でも確認できます（管理者向け・実行した人だけに表示）。
+    </p>
+  </div>
+</section>
+
+{% if stale %}
+<p class="alert alert-warn" role="status">
+  Bot の状態は {{ age_seconds }} 秒前に取得したものです（{{ snapshot_ttl }} 秒を過ぎると古い可能性があります）。
+  最新の状態は画面を再読み込みするか、Discord の <code>/audit permissions</code> で確認してください。
+</p>
+{% endif %}
+
+{% if not result.available %}
+<section class="card">
+  <div class="card-head"><h2>監査できませんでした</h2></div>
+  <p class="alert alert-warn" role="status">{{ result.reason }}</p>
+  <p class="hint">Bot が起動していて、このサーバーに参加しているときだけ権限監査を実行できます。</p>
+</section>
+{% else %}
+<section class="card">
+  <div class="card-head"><h2>安全度スコア</h2></div>
+  <div class="stat-row wide">
+    <div class="stat"><span class="stat-value">{{ result.score }} / 100</span><span class="stat-label">スコア</span></div>
+    <div class="stat"><span class="stat-value">ランク {{ result.rank }}</span><span class="stat-label">{{ result.rank_label }}</span></div>
+    <div class="stat"><span class="stat-value">{{ findings|length }}</span><span class="stat-label">検出した問題</span></div>
+  </div>
+  <p class="hint">
+    100 点から検出した問題の配点を引いて算出します（A: 90 点以上＝安全 / B: 75 点以上＝良好 / C: 60 点以上＝要確認 / D: 60 点未満＝要改善）。
+    スコアは目安です。サーバーの規模や運用方針によっては、意図した設定が「軽微」として出ることもあります。内容を確認して判断してください。
+  </p>
+</section>
+
+<section class="card">
+  <div class="card-head"><h2>集計</h2></div>
+  <div class="stat-row wide">
+    <div class="stat"><span class="stat-value">{{ result.role_count }}</span><span class="stat-label">ロール</span></div>
+    <div class="stat"><span class="stat-value">{{ result.channel_count }}</span><span class="stat-label">チャンネル</span></div>
+    <div class="stat"><span class="stat-value">{{ result.admin_role_count }}</span><span class="stat-label">管理者権限のロール</span></div>
+    <div class="stat">
+      <span class="stat-value">{{ result.admin_member_count if result.admin_member_count is not none else '—' }}</span>
+      <span class="stat-label">管理者権限のメンバー（人間）</span>
+    </div>
+    <div class="stat">
+      <span class="stat-value">{{ result.admin_bot_count if result.admin_bot_count is not none else '—' }}</span>
+      <span class="stat-label">管理者権限の Bot</span>
+    </div>
+  </div>
+  {% if result.admin_member_count is none %}
+  <p class="hint">管理者権限のメンバー数は Bot の接続状態では確認できませんでした（ロール単位の判定は表示しています）。</p>
+  {% endif %}
+</section>
+
+<section class="card">
+  <div class="card-head"><h2>検出した問題（{{ findings|length }} 件）</h2></div>
+  {% if findings %}
+  <div class="table-wrap">
+    <table class="table table-wide table-cards">
+      <thead>
+        <tr><th>重大度</th><th>問題</th><th>詳細</th><th>対処</th><th>減点</th></tr>
+      </thead>
+      <tbody>
+        {% for finding in findings %}
+        <tr>
+          <td data-label="重大度">
+            <span class="badge {{ 'badge-muted' if finding.severity == 'low' else 'badge-warn' }}">{{ finding.severity_label }}</span>
+          </td>
+          <td data-label="問題"><strong>{{ finding.title }}</strong></td>
+          <td data-label="詳細">{{ finding.detail }}</td>
+          <td data-label="対処">{{ finding.suggestion }}</td>
+          <td data-label="減点">-{{ finding.deduction }} 点</td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% else %}
+  <p class="empty">問題は見つかりませんでした。このままの設定を保ちましょう。</p>
+  {% endif %}
+</section>
+
+<section class="card">
+  <div class="card-head"><h2>設定のヒント（減点対象ではありません）</h2></div>
+  {% if hints %}
+  <ul class="plain-list">
+    {% for hint in hints %}
+    <li><strong>{{ hint.title }}</strong><br /><span class="muted small">{{ hint.detail }}</span></li>
+    {% endfor %}
+  </ul>
+  {% else %}
+  <p class="empty">追加のヒントはありません。</p>
+  {% endif %}
+  <p class="hint">
+    Moriq の防御設定（お試し監視・管理ログチャンネル・隔離ロール・管理者/Mod ロール）の設定漏れは、スコアを下げずに案内だけを表示します。
+    設定は「管理設定」や <code>/setup</code> から変更できます。
+  </p>
+</section>
+{% endif %}
+{% endblock %}
