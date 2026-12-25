@@ -37,6 +37,14 @@ from .transcript import _log_claim, _log_close
 logger = logging.getLogger(__name__)
 
 
+async def _send_ephemeral(interaction: discord.Interaction, embed: discord.Embed) -> None:
+    """defer 後（応答済み）なら followup、未応答なら初期応答で ephemeral に返す。"""
+    if interaction.response.is_done():
+        await interaction.followup.send(embed=embed, ephemeral=True)
+    else:
+        await interaction.response.send_message(embed=embed, ephemeral=True)
+
+
 class TicketPanelTextModal(discord.ui.Modal):
     """パネルのタイトル・説明文を編集する Modal（作成前のプレビュー・`/ticket edit` から開く）。"""
 
@@ -104,13 +112,13 @@ async def respond_if_existing_ticket(interaction: discord.Interaction, guild: di
             except (discord.Forbidden, discord.HTTPException):
                 # 確認できないまま枠を解放すると二重作成になるため、枠を保持して案内する。
                 logger.warning("終了済みチケットのチャンネルを確認できませんでした: %s", latest.channel_id)
-                await interaction.response.send_message(
-                    embed=error_embed(
+                await _send_ephemeral(
+                    interaction,
+                    error_embed(
                         "チケットの状態を確認できません",
                         "前回のチケットの終了処理が残っている可能性があります。少し待ってから、"
                         "もう一度「チケットを作成」を押してください。解決しない場合はサーバー管理者にご連絡ください。",
                     ),
-                    ephemeral=True,
                 )
                 return True
             else:
@@ -134,13 +142,13 @@ async def respond_if_existing_ticket(interaction: discord.Interaction, guild: di
         return False
     state = "終了処理中のチケット" if existing.status != "open" else "開いているチケット"
     channel = guild.get_channel(existing.channel_id)
-    await interaction.response.send_message(
-        embed=error_embed(
+    await _send_ephemeral(
+        interaction,
+        error_embed(
             "すでにチケットがあります",
             f"{state}: {channel.mention if channel else f'`{existing.channel_id}`'}\n"
             "解決したらそのチャンネルで「チケットを閉じる」を押してください。",
         ),
-        ephemeral=True,
     )
     return True
 
@@ -154,17 +162,18 @@ async def create_ticket_after_checks(
     """既存チケットの確認まで済んだあとの、チャンネル作成・登録・案内送信・ログ。
 
     通常の「チケットを作成」押下と、事前フォームの Modal 提出の両方から呼ぶ。
-    事前フォームの回答はチケット（非公開チャンネル）の初回 Embed と DB にだけ保存し、
-    回答にメンションが書かれていても飛ばないよう `AllowedMentions.none()` で送る。
+    事前フォームの回答はチケット（非公開チャンネル）の初回 Embed と DB にだけ保存する。
+    Embed の中身は Discord ではメンションにならないため、メッセージ本文の作成者メンション
+    だけは許可し、ロール・@everyone・他のユーザーへのメンションは許可しない
+    （`AllowedMentions(users=[member], roles=False, everyone=False)`）。
     """
     guild = interaction.guild
     member = interaction.user
     if guild is None or not isinstance(member, discord.Member):
-        await interaction.response.send_message(
-            embed=error_embed("作成できません", "この操作はサーバー内でのみ行えます。"), ephemeral=True
-        )
+        await _send_ephemeral(interaction, error_embed("作成できません", "この操作はサーバー内でのみ行えます。"))
         return
-    await interaction.response.defer(ephemeral=True, thinking=True)
+    if not interaction.response.is_done():
+        await interaction.response.defer(ephemeral=True, thinking=True)
     number = await ticket_service.next_number(bot_db(interaction), panel.message_id)
     if not number:
         await interaction.followup.send(
@@ -255,8 +264,9 @@ async def create_ticket_after_checks(
             content=member.mention,
             embed=ticket_status_embed(ticket, number=number, channel_name=channel.name),
             view=TicketControlView(),
-            # 事前フォームの回答（利用者の自由入力）にメンションが含まれても飛ばさない。
-            allowed_mentions=discord.AllowedMentions.none()
+            # 事前フォームの回答（利用者の自由入力）は Embed にだけ出すのでメンションにならない。
+            # 本文の作成者メンションだけを許可し、ロール・@everyone・他のユーザーは飛ばさない。
+            allowed_mentions=discord.AllowedMentions(users=[member], roles=False, everyone=False)
             if ticket.form_answers
             else discord.AllowedMentions(users=True),
         )
@@ -350,14 +360,22 @@ class TicketPanelView(discord.ui.View):
                     ephemeral=True,
                 )
                 return
-            remember_pending_form(
+            if not remember_pending_form(
                 store,
                 guild_id=guild.id,
                 user_id=interaction.user.id,
                 message_id=panel.message_id,
                 channel_id=panel.channel_id,
                 questions=list(panel.form_questions),
-            )
+            ):
+                await interaction.response.send_message(
+                    embed=warning_embed(
+                        "事前フォームを開いています",
+                        "別のパネルの事前フォームに回答中です。先にそちらに回答してから、もう一度押してください。",
+                    ),
+                    ephemeral=True,
+                )
+                return
             await interaction.response.send_modal(
                 TicketFormModal(panel_title=panel.title, questions=list(panel.form_questions))
             )
@@ -389,6 +407,10 @@ async def handle_form_interaction(cog: object, interaction: discord.Interaction)
         return False
     store = getattr(cog, "_pending_ticket_forms", None)
     if store is None:
+        await _send_ephemeral(
+            interaction,
+            error_embed("作成できません", "チケットの機能が読み込まれていません。時間をおいてもう一度お試しください。"),
+        )
         return True
     await _submit_form(interaction, data, store)
     return True
@@ -401,28 +423,32 @@ async def _submit_form(interaction: discord.Interaction, data: dict[str, Any], s
             embed=error_embed("作成できません", "この操作はサーバー内でのみ行えます。"), ephemeral=True
         )
         return
+    # Modal の応答期限（3 秒）を過ぎないよう、DB や Discord の確認より先に defer する。
+    # これ以降の案内は followup で返す（`_send_ephemeral`）。
+    if not interaction.response.is_done():
+        await interaction.response.defer(ephemeral=True, thinking=True)
     guild = interaction.guild
     pending = take_pending_form(store, guild.id, interaction.user.id)
     if pending is None:
-        await interaction.response.send_message(
-            embed=error_embed(
+        await _send_ephemeral(
+            interaction,
+            error_embed(
                 "フォームの有効期限が切れました",
                 "もう一度パネルの「チケットを作成」を押してください。",
             ),
-            ephemeral=True,
         )
         return
     if pending.guild_id != guild.id or pending.user_id != interaction.user.id:
-        await interaction.response.send_message(
-            embed=error_embed("作成できません", "フォームの情報を確認できませんでした。もう一度押してください。"),
-            ephemeral=True,
+        await _send_ephemeral(
+            interaction,
+            error_embed("作成できません", "フォームの情報を確認できませんでした。もう一度押してください。"),
         )
         return
     # 提出までの間にパネルが削除された・別ギルドに移った場合に備えて、もう一度 DB で確かめる。
     panel = await ticket_service.get_panel(bot_db(interaction), pending.message_id)
     if panel is None or panel.guild_id != guild.id:
-        await interaction.response.send_message(
-            embed=error_embed("パネルが見つかりません", "`/ticket panel` で作り直してください。"), ephemeral=True
+        await _send_ephemeral(
+            interaction, error_embed("パネルが見つかりません", "`/ticket panel` で作り直してください。")
         )
         return
     raw_answers = [
@@ -432,7 +458,7 @@ async def _submit_form(interaction: discord.Interaction, data: dict[str, Any], s
     try:
         answers = ticket_service.clean_form_answers(pending.questions, raw_answers)
     except ValueError as error:
-        await interaction.response.send_message(embed=error_embed("回答を確認してください", str(error)), ephemeral=True)
+        await _send_ephemeral(interaction, error_embed("回答を確認してください", str(error)))
         return
     if await respond_if_existing_ticket(interaction, guild):
         return

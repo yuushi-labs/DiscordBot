@@ -5,9 +5,10 @@ Web 側のルート（`web/routes/tickets.py`）は discord のオブジェク�
 すべて再検証する（fail-closed）。
 
 - ギルド単位の opt-in（`ticket_web_reply_settings.enabled`、既定 OFF）が ON のときだけ送る。
-- 送信の直前に DB のチケット状態（オープン・`closing` でない）を確かめ直す。
+- 送信の直前に DB のチケット状態（オープン・`closing` でない）と Web 返信の設定（ON のまま）を確かめ直す。
 - チャンネルはキャッシュを使わず `guild.fetch_channel()` で取り直し、存在・種別・Bot の送信権限
   （`view_channel` と `send_messages`）を確認してから送る。
+- 送信者がそのチケットチャンネルを閲覧できるか（Discord の実効権限）も確かめる（Bot の権限で代用しない）。
 - 本文は `AllowedMentions.none()` で送り、メンションは飛ばさない。送信者はスタッフ表示名で明示する。
 - 同じ人の連続送信はレート制限（3 秒の間隔・1 分 5 件まで）で止める。
 - 送信できたら最終活動時刻を更新する（自動クローズの事前通知・進行中のクローズを取り消す）。
@@ -53,6 +54,24 @@ def check_web_reply_rate(history: dict[str, list[float]], key: str, *, now: floa
         ]:
             history.pop(old_key, None)
     return None
+
+
+async def _resolve_member(guild: discord.Guild, actor_id: object) -> discord.Member | None:
+    """Web の実行者（Discord のユーザー ID）を、キャッシュではなく Discord から取り直して解決する。"""
+    try:
+        user_id = int(str(actor_id))
+    except (TypeError, ValueError):
+        return None
+    if user_id <= 0:
+        return None
+    member: discord.Member | None
+    try:
+        member = await guild.fetch_member(user_id)
+    except discord.NotFound:
+        return None
+    except (discord.Forbidden, discord.HTTPException):
+        member = guild.get_member(user_id)
+    return member if isinstance(member, discord.Member) else None
 
 
 class TicketWebReplyMixin(TicketsMixinBase):
@@ -121,8 +140,28 @@ class TicketWebReplyMixin(TicketsMixinBase):
         permissions = channel.permissions_for(me)
         if not permissions.view_channel or not permissions.send_messages:
             return {"ok": False, "reason": "Bot にこのチケットチャンネルへ送信する権限がありません。"}
+        # 送信者（Web のログインユーザー）がこのチケットチャンネルを見られるかを Discord の権限で確かめる。
+        # Bot の権限では代用しない（「サーバーを管理」だけの人が非公開チケットへ書き込めないように）。
+        actor = await _resolve_member(guild, actor_id)
+        if actor is None:
+            return {
+                "ok": False,
+                "reason": "返信するメンバーを確認できませんでした（サーバーに参加しているか確認してください）。",
+            }
+        if not channel.permissions_for(actor).view_channel:
+            return {"ok": False, "reason": "このチケットチャンネルを見る権限がないため返信できません。"}
 
-        # 送る直前に DB の状態をもう一度確かめる（取得中に閉じられた・削除された場合に送らない）。
+        # 送る直前に DB の状態と設定をもう一度確かめる（取得中に閉じられた・Web 返信が OFF になった場合に送らない）。
+        try:
+            latest_settings = await ticket_service.get_web_reply_settings(self.bot.db, guild.id)
+        except Exception:
+            logger.exception("Web 返信の設定を読み込めませんでした guild=%s", guild.id)
+            return {"ok": False, "reason": "設定を確認できませんでした。時間をおいて再度お試しください。"}
+        if not latest_settings.enabled:
+            return {
+                "ok": False,
+                "reason": "Web からの返信は無効になっています。先にチケット画面で「Web からの返信」を有効にしてください。",
+            }
         latest = await ticket_service.get_ticket_by_id(self.bot.db, ticket.id)
         if (
             latest is None
@@ -132,6 +171,8 @@ class TicketWebReplyMixin(TicketsMixinBase):
             or latest.autoclose_state == "closing"
         ):
             return {"ok": False, "reason": "このチケットはすでに閉じています（または終了処理中です）。"}
+        if not channel.permissions_for(actor).view_channel:
+            return {"ok": False, "reason": "このチケットチャンネルを見る権限がないため返信できません。"}
 
         content = ticket_service.web_reply_content(actor_name, clean_body)
         try:
@@ -152,3 +193,39 @@ class TicketWebReplyMixin(TicketsMixinBase):
             "message_id": getattr(sent, "id", None),
             "length": len(clean_body),
         }
+
+    async def actor_visible_channels(self, guild_id: int, actor_id: object, channel_ids: object) -> dict[str, Any]:
+        """Web の閲覧者（`actor_id`）が各チケットチャンネルを見られるかを Discord の権限で確かめる。
+
+        ダッシュボードの対応中チケット一覧は、実行者がその非公開チャンネルを閲覧できるものだけを
+        出す（「サーバーを管理」だけの人が中身を見られないように）。確認できないときは安全側で隠す。
+        """
+        try:
+            guild = self.bot.get_guild(int(guild_id))
+        except (TypeError, ValueError):
+            guild = None
+        if guild is None:
+            return {"ok": False, "visible": [], "reason": "Bot がこのサーバーに参加していません。"}
+        member = await _resolve_member(guild, actor_id)
+        if member is None:
+            return {"ok": False, "visible": [], "reason": "メンバーを確認できませんでした。"}
+        ids: list[int] = []
+        if isinstance(channel_ids, (list, tuple)):
+            for raw in channel_ids[: ticket_service.MAX_LISTED_OPEN_TICKETS]:
+                try:
+                    ids.append(int(raw))
+                except (TypeError, ValueError):
+                    continue
+        visible: list[int] = []
+        for channel_id in ids:
+            channel: Any = guild.get_channel(channel_id)
+            if channel is None:
+                try:
+                    channel = await guild.fetch_channel(channel_id)
+                except (discord.NotFound, discord.Forbidden, discord.HTTPException):
+                    continue
+            if not isinstance(channel, discord.TextChannel) or channel.guild.id != guild.id:
+                continue
+            if channel.permissions_for(member).view_channel:
+                visible.append(channel_id)
+        return {"ok": True, "visible": visible}

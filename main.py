@@ -443,6 +443,16 @@ async def web_action(bot: DiscordBot, name: str, payload: dict[str, Any]) -> dic
             actor_name=payload.get("actor_name") or "スタッフ",
         )
 
+    if name == "ticket.visible_channels":
+        # Web の対応中チケット一覧に出す前に、実行者が各チケットチャンネルを閲覧できるかを
+        # Discord の権限で確かめる（「サーバーを管理」だけの人に非公開チケットを見せない）。
+        tickets_cog = cast("Tickets", bot.get_cog("Tickets"))
+        if tickets_cog is None:
+            return {"ok": False, "visible": [], "reason": "チケットの機能が読み込まれていません。"}
+        return await tickets_cog.actor_visible_channels(
+            guild_id, payload.get("actor_id"), payload.get("channel_ids") or []
+        )
+
     if name == "config.changed":
         module = str(payload.get("module") or "")
         cog = _cog_for_web_action(bot, module)

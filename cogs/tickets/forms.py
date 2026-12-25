@@ -67,15 +67,24 @@ def remember_pending_form(
     channel_id: int,
     questions: list[ticket_service.TicketFormQuestion],
     now: float | None = None,
-) -> None:
-    """事前フォームの保留状態を覚える（同じ人が開き直したら新しい内容で置き換える）。"""
+) -> bool:
+    """事前フォームの保留状態を覚える。
+
+    同じパネルを開き直したときは新しい内容で置き換えて `True`。別のパネルの Modal を
+    開いている最中に押された場合は、古い Modal の回答が新しいパネルの質問に当てられて
+    しまうため置き換えず `False` を返す（先に開いた Modal に回答するか、期限切れを待つ）。
+    """
     current = time.monotonic() if now is None else float(now)
     _prune(store, current)
-    if len(store) >= _PENDING_FORM_LIMIT:
+    key = (int(guild_id), int(user_id))
+    existing = store.get(key)
+    if existing is not None and existing.message_id != int(message_id):
+        return False
+    if existing is None and len(store) >= _PENDING_FORM_LIMIT:
         # 上限を超えたら最も期限が早いものを捨てる（期限切れを先に掃除している）。
-        oldest = min(store, key=lambda key: store[key].expires_at)
+        oldest = min(store, key=lambda item: store[item].expires_at)
         store.pop(oldest, None)
-    store[(int(guild_id), int(user_id))] = PendingTicketForm(
+    store[key] = PendingTicketForm(
         guild_id=int(guild_id),
         user_id=int(user_id),
         message_id=int(message_id),
@@ -83,6 +92,7 @@ def remember_pending_form(
         questions=list(questions),
         expires_at=current + PENDING_FORM_TTL_SECONDS,
     )
+    return True
 
 
 def take_pending_form(

@@ -330,14 +330,28 @@ class FakeClient:
         return channel
 
 
-def _response() -> SimpleNamespace:
-    return SimpleNamespace(
-        send_message=AsyncMock(),
-        defer=AsyncMock(),
-        edit_message=AsyncMock(),
-        send_modal=AsyncMock(),
-        is_done=lambda: False,
-    )
+class _Response:
+    """`interaction.response` の代わり。defer / send_message で応答済みになる。"""
+
+    def __init__(self) -> None:
+        self._done = False
+        self.send_message = AsyncMock(side_effect=self._send_message)
+        self.defer = AsyncMock(side_effect=self._defer)
+        self.edit_message = AsyncMock()
+        self.send_modal = AsyncMock()
+
+    async def _send_message(self, **_kwargs) -> None:
+        self._done = True
+
+    async def _defer(self, **_kwargs) -> None:
+        self._done = True
+
+    def is_done(self) -> bool:
+        return self._done
+
+
+def _response() -> _Response:
+    return _Response()
 
 
 def _component_interaction(client, guild, user, *, message_id: int = PANEL_MESSAGE) -> SimpleNamespace:
@@ -388,6 +402,11 @@ def _embed_text(embed: discord.Embed) -> str:
     return "\n".join(parts)
 
 
+def _followup_embed(interaction: SimpleNamespace) -> discord.Embed:
+    assert interaction.followup.send.await_args is not None, "followup で返信していない"
+    return interaction.followup.send.await_args.kwargs["embed"]
+
+
 async def _make_form_panel(db, **kwargs):
     return await ticket_service.create_panel(
         db,
@@ -428,7 +447,56 @@ async def test_pressing_create_on_a_form_panel_opens_the_modal(db):
     assert await ticket_service.get_open_by_user(db, GUILD, CREATOR) is None
 
 
-async def test_form_modal_submit_creates_ticket_with_answers_and_no_mentions(db):
+async def test_opening_another_panel_while_a_form_is_pending_is_refused(db):
+    """別のパネルの事前フォームに回答中に別のパネルを押しても、保留中のフォームを上書きしない。"""
+    await _make_form_panel(db)
+    guild = FakeGuild()
+    creator = FakeMember(guild)
+    guild.members = [creator]
+    client = FakeClient(db, guild)
+    first = _component_interaction(client, guild, creator)
+    await TicketPanelView().create_ticket(first)
+    assert first.response.send_modal.await_count == 1
+
+    other_channel = FakeChannel(PANEL_CHANNEL + 1, "チケット2", guild)
+    guild.channels[other_channel.id] = other_channel
+    other_panel = await ticket_service.create_panel(
+        db,
+        message_id=PANEL_MESSAGE + 1,
+        guild_id=GUILD,
+        channel_id=other_channel.id,
+        form_questions=[{"label": "別のパネルの質問"}],
+    )
+    assert other_panel is not None
+    second = SimpleNamespace(
+        client=client,
+        guild=guild,
+        user=creator,
+        channel=other_channel,
+        message=SimpleNamespace(id=PANEL_MESSAGE + 1, edit=AsyncMock()),
+        response=_response(),
+        followup=SimpleNamespace(send=AsyncMock()),
+        edit_original_response=AsyncMock(),
+        data={},
+        type=discord.InteractionType.component,
+    )
+    await TicketPanelView().create_ticket(second)
+
+    assert second.response.send_modal.await_count == 0
+    assert "事前フォームを開いています" in _embed_text(second.response.send_message.await_args.kwargs["embed"])
+    # そのあと最初のフォームを提出すれば、最初のパネルの質問・チケットとして作られる。
+    submit = _modal_interaction(client, guild, creator, ["最初の質問への回答", "連絡先"])
+    from cogs.tickets.views import handle_form_interaction
+
+    await handle_form_interaction(client.get_cog("Tickets"), submit)
+    assert len(guild.created) == 1
+    channel = guild.created[0]["channel"]
+    text = _embed_text(channel.sent[0]["embed"])
+    assert "どのような問題ですか？" in text
+    assert "別のパネルの質問" not in text
+
+
+async def test_form_modal_submit_creates_ticket_with_answers_and_no_other_mentions(db):
     await _make_form_panel(db)
     guild = FakeGuild()
     creator = FakeMember(guild)
@@ -445,6 +513,9 @@ async def test_form_modal_submit_creates_ticket_with_answers_and_no_mentions(db)
 
     assert await handle_form_interaction(client.get_cog("Tickets"), submit) is True
 
+    # 先に defer してから followup で結果を返す（Modal の応答期限切れを防ぐ）。
+    assert submit.response.defer.await_count == 1
+    assert "チケットを作成しました" in _embed_text(_followup_embed(submit))
     assert len(guild.created) == 1
     channel = guild.created[0]["channel"]
     assert channel.sent, "初回 Embed が送られていない"
@@ -455,8 +526,10 @@ async def test_form_modal_submit_creates_ticket_with_answers_and_no_mentions(db)
     assert "ログインできません <@123> @everyone" in text
     assert "discord@example.com" in text
     assert sent["content"] == creator.mention
+    # 作成者のメンションだけを許可し、回答に含まれる他のメンション・ロール・@everyone は飛ばさない。
     mentions = sent["allowed_mentions"]
-    assert mentions.everyone is False and mentions.roles is False and mentions.users is False
+    assert mentions.everyone is False and mentions.roles is False
+    assert [member.id for member in mentions.users] == [CREATOR]
     stored = await ticket_service.get_open_by_user(db, GUILD, CREATOR)
     assert stored is not None
     assert [answer.answer for answer in stored.form_answers] == [
@@ -466,8 +539,8 @@ async def test_form_modal_submit_creates_ticket_with_answers_and_no_mentions(db)
     # 保留状態は 1 回で消費される（二重送信で 2 件作らない）。
     again = _modal_interaction(client, guild, creator, ["x", "y"])
     assert await handle_form_interaction(client.get_cog("Tickets"), again) is True
-    assert again.response.send_message.await_count == 1
-    assert "有効期限" in _embed_text(again.response.send_message.await_args.kwargs["embed"])
+    assert again.followup.send.await_count == 1
+    assert "有効期限" in _embed_text(_followup_embed(again))
     assert len(guild.created) == 1
 
 
@@ -484,7 +557,7 @@ async def test_form_modal_submit_without_pending_state_fails_closed(db):
     await handle_form_interaction(client.get_cog("Tickets"), submit)
 
     assert guild.created == []
-    assert "有効期限" in _embed_text(submit.response.send_message.await_args.kwargs["embed"])
+    assert "有効期限" in _embed_text(_followup_embed(submit))
 
 
 async def test_expired_pending_form_is_rejected(db):
@@ -525,8 +598,7 @@ async def test_modal_submit_blocks_when_user_already_has_an_open_ticket(db):
     await handle_form_interaction(client.get_cog("Tickets"), submit)
 
     assert guild.created == []
-    embed = submit.response.send_message.await_args.kwargs["embed"]
-    assert "すでにチケットがあります" in _embed_text(embed)
+    assert "すでにチケットがあります" in _embed_text(_followup_embed(submit))
 
 
 async def test_modal_submit_validates_required_answers_server_side(db):
@@ -544,20 +616,46 @@ async def test_modal_submit_validates_required_answers_server_side(db):
     await handle_form_interaction(client.get_cog("Tickets"), submit)
 
     assert guild.created == []
-    embed = submit.response.send_message.await_args.kwargs["embed"]
-    assert "必須" in _embed_text(embed)
+    assert "必須" in _embed_text(_followup_embed(submit))
 
 
 # --------------------------------------------------------------------------- #
 # Cog: Web ダッシュボードからの返信
 # --------------------------------------------------------------------------- #
-async def _seed_reply_world(bot, db, *, enabled: bool = True, manage_channels: bool = True, send_messages: bool = True):
+async def _seed_reply_world(
+    bot,
+    db,
+    *,
+    enabled: bool = True,
+    send_messages: bool = True,
+    actor_view: bool = True,
+    extra_member_ids: tuple[int, ...] = (),
+):
     guild = FakeGuild()
     channel = FakeChannel(TICKET_CHANNEL, "ticket-0001-creator", guild)
     guild.channels[TICKET_CHANNEL] = channel
-    channel.permissions_for = lambda _member: discord.Permissions(  # type: ignore[method-assign]
-        view_channel=True, send_messages=send_messages
-    )
+    staff = FakeMember(guild, member_id=STAFF)
+    extra = [FakeMember(guild, member_id=member_id) for member_id in extra_member_ids]
+    guild.members = [staff, *extra]
+
+    def get_member(member_id):
+        return next((member for member in guild.members if member.id == int(member_id)), None)
+
+    async def fetch_member(member_id):
+        member = get_member(member_id)
+        if member is None:
+            raise discord.NotFound(SimpleNamespace(status=404, reason="Not Found"), "unknown member")
+        return member
+
+    guild.get_member = get_member  # type: ignore[method-assign]
+    guild.fetch_member = fetch_member  # type: ignore[method-assign]
+
+    def permissions_for(target) -> discord.Permissions:
+        if target is guild.me:
+            return discord.Permissions(view_channel=True, send_messages=send_messages)
+        return discord.Permissions(view_channel=actor_view, send_messages=True)
+
+    channel.permissions_for = permissions_for  # type: ignore[method-assign]
     ticket = await ticket_service.open_ticket(db, guild_id=GUILD, channel_id=TICKET_CHANNEL, user_id=CREATOR)
     assert ticket is not None
     await ticket_service.update_web_reply_settings(db, GUILD, enabled=enabled)
@@ -577,7 +675,7 @@ async def test_web_reply_sends_with_allowed_mentions_none_and_updates_activity(b
         GUILD,
         world.ticket.id,
         body="こんにちは <@123> @everyone **太字**",
-        actor_id="staff-1",
+        actor_id=STAFF,
         actor_name="スタッフA",
     )
 
@@ -599,11 +697,84 @@ async def test_web_reply_sends_with_allowed_mentions_none_and_updates_activity(b
     assert stored.autoclose_warned_at is None
 
 
+async def test_web_reply_personal_and_actor_access_fail_closed(bot, db):
+    """実行者が見られないチケットチャンネルには書き込まない（Bot の権限では代用しない）。"""
+    world = await _seed_reply_world(bot, db, actor_view=False)
+    cog = bot.get_cog("Tickets")
+    result = await cog.web_reply(GUILD, world.ticket.id, body="hello", actor_id=STAFF, actor_name="A")
+    assert result["ok"] is False
+    assert "見る権限" in result["reason"]
+    assert world.channel.sent == []
+
+    # 閲覧権限があっても、サーバーにいない・ID が不正な実行者は返信できない。
+    world.channel.permissions_for = lambda target: discord.Permissions(  # type: ignore[method-assign]
+        view_channel=True, send_messages=True
+    )
+    missing_actor = await cog.web_reply(GUILD, world.ticket.id, body="hello", actor_id=12345, actor_name="A")
+    assert missing_actor["ok"] is False
+    assert "メンバーを確認できませんでした" in missing_actor["reason"]
+    assert world.channel.sent == []
+
+    non_member = await cog.web_reply(GUILD, world.ticket.id, body="hello", actor_id="not-a-number", actor_name="A")
+    assert non_member["ok"] is False
+    assert world.channel.sent == []
+
+
+async def test_web_reply_rechecks_settings_right_before_send(bot, db):
+    """チャンネル取得の途中で Web 返信が OFF にされたら送らない。"""
+    world = await _seed_reply_world(bot, db)
+    cog = bot.get_cog("Tickets")
+    original_fetch = world.guild.fetch_channel
+
+    async def fetch_and_disable(channel_id):
+        await ticket_service.update_web_reply_settings(db, GUILD, enabled=False)
+        return await original_fetch(channel_id)
+
+    world.guild.fetch_channel = fetch_and_disable
+
+    result = await cog.web_reply(GUILD, world.ticket.id, body="hello", actor_id=STAFF, actor_name="A")
+
+    assert result["ok"] is False
+    assert "無効" in result["reason"]
+    assert world.channel.sent == []
+
+
+async def test_actor_visible_channels_filters_by_discord_permission(bot, db):
+    guild = FakeGuild()
+    allowed = FakeChannel(1601, "ticket-1", guild)
+    hidden = FakeChannel(1602, "ticket-2", guild)
+    guild.channels[1601] = allowed
+    guild.channels[1602] = hidden
+    staff = FakeMember(guild, member_id=STAFF)
+    guild.members = [staff]
+    guild.get_member = lambda member_id: staff if int(member_id) == STAFF else None  # type: ignore[method-assign]
+
+    async def fetch_member(member_id):
+        if int(member_id) == STAFF:
+            return staff
+        raise discord.NotFound(SimpleNamespace(status=404, reason="Not Found"), "unknown")
+
+    guild.fetch_member = fetch_member  # type: ignore[method-assign]
+    allowed.permissions_for = lambda _target: discord.Permissions(view_channel=True)  # type: ignore[method-assign]
+    hidden.permissions_for = lambda _target: discord.Permissions(view_channel=False)  # type: ignore[method-assign]
+    bot.get_guild = lambda guild_id: guild if int(guild_id) == GUILD else None
+    cog = bot.get_cog("Tickets")
+
+    result = await cog.actor_visible_channels(GUILD, STAFF, [1601, 1602, 1603])
+    assert result == {"ok": True, "visible": [1601]}
+
+    unknown = await cog.actor_visible_channels(GUILD, 12345, [1601])
+    assert unknown["ok"] is False and unknown["visible"] == []
+
+    missing_guild = await cog.actor_visible_channels(OTHER_GUILD, STAFF, [1601])
+    assert missing_guild["ok"] is False and missing_guild["visible"] == []
+
+
 async def test_web_reply_is_disabled_by_default(bot, db):
     world = await _seed_reply_world(bot, db, enabled=False)
     cog = bot.get_cog("Tickets")
 
-    result = await cog.web_reply(GUILD, world.ticket.id, body="hello", actor_id="1", actor_name="A")
+    result = await cog.web_reply(GUILD, world.ticket.id, body="hello", actor_id=STAFF, actor_name="A")
 
     assert result["ok"] is False
     assert "無効" in result["reason"]
@@ -628,7 +799,7 @@ async def test_web_reply_rechecks_channel_and_fails_closed(bot, db, setup_error,
 
     world.guild.fetch_channel = fetch
 
-    result = await cog.web_reply(GUILD, world.ticket.id, body="hello", actor_id="1", actor_name="A")
+    result = await cog.web_reply(GUILD, world.ticket.id, body="hello", actor_id=STAFF, actor_name="A")
 
     assert result["ok"] is False
     assert expected in result["reason"]
@@ -638,52 +809,56 @@ async def test_web_reply_rechecks_channel_and_fails_closed(bot, db, setup_error,
 async def test_web_reply_requires_bot_send_permission_and_open_ticket(bot, db):
     world = await _seed_reply_world(bot, db, send_messages=False)
     cog = bot.get_cog("Tickets")
-    result = await cog.web_reply(GUILD, world.ticket.id, body="hello", actor_id="1", actor_name="A")
+    result = await cog.web_reply(GUILD, world.ticket.id, body="hello", actor_id=STAFF, actor_name="A")
     assert result["ok"] is False
     assert "権限" in result["reason"]
     assert world.channel.sent == []
 
     world.channel.permissions_for = lambda _member: discord.Permissions(view_channel=True, send_messages=True)
     await ticket_service.close_ticket(db, TICKET_CHANNEL, STAFF)
-    closed = await cog.web_reply(GUILD, world.ticket.id, body="hello", actor_id="2", actor_name="A")
+    closed = await cog.web_reply(GUILD, world.ticket.id, body="hello", actor_id=STAFF, actor_name="A")
     assert closed["ok"] is False
     assert "閉じています" in closed["reason"]
 
     # 別ギルドのチケットは触れない。
     other = await ticket_service.open_ticket(db, guild_id=OTHER_GUILD, channel_id=1555, user_id=8)
     assert other is not None
-    missing = await cog.web_reply(GUILD, other.id, body="hello", actor_id="3", actor_name="A")
+    missing = await cog.web_reply(GUILD, other.id, body="hello", actor_id=STAFF, actor_name="A")
     assert missing["ok"] is False
     assert "見つかりません" in missing["reason"]
 
 
 async def test_web_reply_rate_limits_consecutive_sends(bot, db):
-    world = await _seed_reply_world(bot, db)
+    world = await _seed_reply_world(bot, db, extra_member_ids=(501, 502))
     cog = bot.get_cog("Tickets")
+    sender = 501
+    other_sender = 502
 
-    first = await cog.web_reply(GUILD, world.ticket.id, body="1", actor_id="same", actor_name="A", now=100.0)
+    first = await cog.web_reply(GUILD, world.ticket.id, body="1", actor_id=sender, actor_name="A", now=100.0)
     assert first["ok"] is True
-    too_soon = await cog.web_reply(GUILD, world.ticket.id, body="2", actor_id="same", actor_name="A", now=101.0)
+    too_soon = await cog.web_reply(GUILD, world.ticket.id, body="2", actor_id=sender, actor_name="A", now=101.0)
     assert too_soon["ok"] is False
     assert "返信が続いています" in too_soon["reason"]
     # 3 秒以上あけて 5 件までは送れるが、1 分に 6 件目は止まる。
     stamp = 103.0
     for index in range(4):
-        ok = await cog.web_reply(GUILD, world.ticket.id, body=f"{index}", actor_id="same", actor_name="A", now=stamp)
+        ok = await cog.web_reply(GUILD, world.ticket.id, body=f"{index}", actor_id=sender, actor_name="A", now=stamp)
         assert ok["ok"] is True
         stamp += 3.1
-    blocked = await cog.web_reply(GUILD, world.ticket.id, body="overflow", actor_id="same", actor_name="A", now=stamp)
+    blocked = await cog.web_reply(GUILD, world.ticket.id, body="overflow", actor_id=sender, actor_name="A", now=stamp)
     assert blocked["ok"] is False
     assert "短時間" in blocked["reason"]
     # 別のスタッフは制限されない。
-    other_staff = await cog.web_reply(GUILD, world.ticket.id, body="ok", actor_id="other", actor_name="B", now=stamp)
+    other_staff = await cog.web_reply(
+        GUILD, world.ticket.id, body="ok", actor_id=other_sender, actor_name="B", now=stamp
+    )
     assert other_staff["ok"] is True
 
 
-async def test_web_reply_accepts_empty_optional_and_rejects_empty_body(bot, db):
+async def test_web_reply_rejects_empty_body(bot, db):
     world = await _seed_reply_world(bot, db)
     cog = bot.get_cog("Tickets")
-    result = await cog.web_reply(GUILD, world.ticket.id, body="   ", actor_id="1", actor_name="A")
+    result = await cog.web_reply(GUILD, world.ticket.id, body="   ", actor_id=STAFF, actor_name="A")
     assert result["ok"] is False
     assert "返信内容を入力してください" in result["reason"]
     assert world.channel.sent == []
@@ -697,6 +872,10 @@ async def test_main_web_action_dispatches_ticket_web_reply():
             calls.append({"guild_id": guild_id, "ticket_id": ticket_id, **kwargs})
             return {"ok": True, "message_id": 12}
 
+        async def actor_visible_channels(self, guild_id, actor_id, channel_ids):
+            calls.append({"visible_guild": guild_id, "actor_id": actor_id, "channel_ids": channel_ids})
+            return {"ok": True, "visible": [1400]}
+
     bot = SimpleNamespace(get_cog=lambda name: StubCog() if name == "Tickets" else None)
     result = await main.web_action(
         bot,
@@ -704,10 +883,21 @@ async def test_main_web_action_dispatches_ticket_web_reply():
         {"guild_id": 111, "ticket_id": 5, "body": "hi", "actor_id": "7", "actor_name": "tester"},
     )
     assert result == {"ok": True, "message_id": 12}
-    assert calls == [{"guild_id": 111, "ticket_id": 5, "body": "hi", "actor_id": "7", "actor_name": "tester"}]
+    visible = await main.web_action(
+        bot, "ticket.visible_channels", {"guild_id": 111, "actor_id": "7", "channel_ids": [1400, 1401]}
+    )
+    assert visible == {"ok": True, "visible": [1400]}
+    assert calls == [
+        {"guild_id": 111, "ticket_id": 5, "body": "hi", "actor_id": "7", "actor_name": "tester"},
+        {"visible_guild": 111, "actor_id": "7", "channel_ids": [1400, 1401]},
+    ]
     missing = await main.web_action(SimpleNamespace(get_cog=lambda _name: None), "ticket.web_reply", {"guild_id": 111})
     assert missing["ok"] is False
     assert "読み込まれていません" in missing["reason"]
+    missing_visible = await main.web_action(
+        SimpleNamespace(get_cog=lambda _name: None), "ticket.visible_channels", {"guild_id": 111}
+    )
+    assert missing_visible["ok"] is False and missing_visible["visible"] == []
 
 
 # --------------------------------------------------------------------------- #
@@ -1299,3 +1489,94 @@ def test_web_reply_rate_limits_repeated_submissions_from_the_same_staff(web):
         assert last is not None
         assert "返信が続いています" in _loc(last)
         assert len(calls) == ticket_service.WEB_REPLY_MAX_PER_WINDOW
+
+
+def test_tickets_page_filters_open_tickets_by_actor_channel_access(web):
+    """対応中チケット（非公開チャンネル）は実行者が閲覧できるものだけを表示する。"""
+    make, _tmp = web
+    client = make(permissions=MANAGE_GUILD)
+    with client:
+        me = _login(client)
+        # Bot 未起動（実効権限を確認できない）なら管理者以外には見せない。
+        hidden = client.get(f"/guilds/{GUILD}/tickets")
+        assert "対応中のチケット（0 件）" in hidden.text
+        assert "確認できないため" in hidden.text
+        assert "チケット #1" not in hidden.text
+        assert "チケット #1（#ticket-0001-creator）" not in hidden.text
+
+        # Bot が確認できるときは、閲覧できるチャンネルだけを出す。
+        calls: list[tuple[str, dict]] = []
+
+        async def runner(name: str, payload: dict) -> dict:
+            calls.append((name, payload))
+            if name == "ticket.visible_channels":
+                return {"ok": True, "visible": [TICKET_CHANNEL]}
+            return {"ok": True, "message_id": 77, "length": 5}
+
+        bot_bridge.set_action_runner(runner)
+        shown = client.get(f"/guilds/{GUILD}/tickets")
+        assert "対応中のチケット（1 件）" in shown.text
+        assert "チケット #1" in shown.text
+        assert calls and calls[0][0] == "ticket.visible_channels"
+        assert calls[0][1] == {"guild_id": GUILD, "actor_id": "1", "channel_ids": [TICKET_CHANNEL]}
+
+        # 閲覧できるチケットが無いときは 0 件（確認できない案内は出さない）。
+        async def none_visible(name: str, payload: dict) -> dict:
+            return {"ok": True, "visible": []}
+
+        bot_bridge.set_action_runner(none_visible)
+        empty = client.get(f"/guilds/{GUILD}/tickets")
+        assert "対応中のチケット（0 件）" in empty.text
+        assert "確認できないため" not in empty.text
+
+        # 確認に失敗したときは安全側で隠す。
+        async def broken(name: str, payload: dict) -> dict:
+            return {"ok": False, "visible": [], "reason": "メンバーを確認できませんでした。"}
+
+        bot_bridge.set_action_runner(broken)
+        failed = client.get(f"/guilds/{GUILD}/tickets")
+        assert "対応中のチケット（0 件）" in failed.text
+        assert "確認できないため" in failed.text
+
+        # 返信時も Bot 側で閲覧権限が無ければ理由が画面に出る（送信されない）。
+        asyncio.run(_enable_web_reply_path(_tmp / "web.db"))
+
+        async def deny_reply(name: str, payload: dict) -> dict:
+            if name == "ticket.visible_channels":
+                return {"ok": True, "visible": [TICKET_CHANNEL]}
+            return {"ok": False, "reason": "このチケットチャンネルを見る権限がないため返信できません。"}
+
+        bot_bridge.set_action_runner(deny_reply)
+        denied = client.post(
+            f"/guilds/{GUILD}/tickets/1/reply",
+            data={"csrf": me["csrf"], "body": "hello"},
+            follow_redirects=False,
+        )
+        assert "見る権限がないため返信できません" in _loc(denied)
+
+
+async def _enable_web_reply_path(path: Path) -> None:
+    database = Database(path)
+    await database.connect()
+    try:
+        await ticket_service.update_web_reply_settings(database, GUILD, enabled=True)
+    finally:
+        await database.close()
+
+
+def test_tickets_page_shows_tickets_to_manage_channels_staff_when_visible(web):
+    make, _tmp = web
+    client = make(permissions=MANAGE_GUILD | MANAGE_CHANNELS)
+    calls: list[str] = []
+
+    async def runner(name: str, payload: dict) -> dict:
+        calls.append(name)
+        return {"ok": True, "visible": [TICKET_CHANNEL]}
+
+    bot_bridge.set_action_runner(runner)
+    with client:
+        _login(client)
+        page = client.get(f"/guilds/{GUILD}/tickets")
+        assert "対応中のチケット（1 件）" in page.text
+        assert "チケット #1" in page.text
+    assert calls == ["ticket.visible_channels"]

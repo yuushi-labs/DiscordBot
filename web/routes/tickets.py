@@ -97,7 +97,41 @@ def create_router(deps: WebDeps) -> APIRouter:
         current = await guild_settings.get_settings(database, guild_id)
         autoclose = await ticket_service.get_autoclose_settings(database, guild_id)
         web_reply = await ticket_service.get_web_reply_settings(database, guild_id)
-        open_tickets = await ticket_service.list_open_tickets(database, guild_id)
+        open_tickets_all = await ticket_service.list_open_tickets(database, guild_id)
+        # 対応中チケットは非公開チャンネルの情報。実行者がそのチャンネルを閲覧できるものだけを出す。
+        # 管理者（Administrator）は Discord の全チャンネルを見られるためそのまま表示し、
+        # それ以外は Bot に実効権限を確かめてもらう（Bot 未起動・確認不能なら安全側で隠す）。
+        open_tickets: list[ticket_service.Ticket] = open_tickets_all
+        open_tickets_unverifiable = False
+        if open_tickets_all:
+            is_admin = session.dev or bool(role_validation.guild_permissions(guild) & role_validation.ADMINISTRATOR)
+            if is_admin:
+                open_tickets = open_tickets_all
+            elif bot_bridge.has_action_runner():
+                visibility = await run_bot_action(
+                    "ticket.visible_channels",
+                    {
+                        "guild_id": int(guild_id),
+                        "actor_id": session.user_id,
+                        "channel_ids": [ticket.channel_id for ticket in open_tickets_all],
+                    },
+                )
+                if visibility.get("ok"):
+                    allowed_channels: set[int] = set()
+                    raw_visible = visibility.get("visible")
+                    if isinstance(raw_visible, list):
+                        for raw in raw_visible:
+                            try:
+                                allowed_channels.add(int(raw))
+                            except (TypeError, ValueError):
+                                continue
+                    open_tickets = [ticket for ticket in open_tickets_all if int(ticket.channel_id) in allowed_channels]
+                else:
+                    open_tickets = []
+                    open_tickets_unverifiable = True
+            else:
+                open_tickets = []
+                open_tickets_unverifiable = True
         panels = await ticket_service.list_panels(database, guild_id, limit=TICKET_LIST_LIMIT)
         channel_map = _snapshot_channel_map(snapshot)
         channels = (snapshot or {}).get("channels") or []
@@ -142,6 +176,7 @@ def create_router(deps: WebDeps) -> APIRouter:
             web_reply_enabled=web_reply.enabled,
             web_reply_revision=web_reply.revision,
             open_tickets=open_ticket_rows(snapshot, open_tickets),
+            open_tickets_unverifiable=open_tickets_unverifiable,
             open_ticket_limit=ticket_service.MAX_LISTED_OPEN_TICKETS,
             web_reply_max_length=ticket_service.WEB_REPLY_MAX_LENGTH,
             max_form_questions=ticket_service.MAX_FORM_QUESTIONS,
@@ -508,7 +543,9 @@ def create_router(deps: WebDeps) -> APIRouter:
         database = db(request)
         back = f"/guilds/{guild_id}/tickets"
         anchor = f"#ticket-{ticket_id}"
-        # チケットのスタッフ（「チャンネルを管理」）またはサーバー管理者。「サーバーを管理」も許可。
+        # チケットのスタッフ（「チャンネルを管理」）またはサーバー管理者。「サーバーを管理」も許可するが、
+        # 個々の非公開チケットチャンネルを閲覧できるかは Bot 側（`Tickets.web_reply`）が送信直前に
+        # Discord の実効権限で確かめる（閲覧できないチャンネルへは書き込めない）。
         if not (
             role_validation.can_manage_tickets(guild, dev=session.dev)
             or role_validation.can_manage_guild(guild, dev=session.dev)

@@ -161,7 +161,9 @@
   {% endif %}
 
   <h3>対応中のチケット（{{ open_tickets|length }} 件）</h3>
-  {% if not open_tickets %}
+  {% if open_tickets_unverifiable %}
+  <p class="empty">あなたが閲覧できるチケットチャンネルを確認できないため、対応中のチケットは表示していません（Bot が起動していないか、権限を確認できませんでした）。</p>
+  {% elif not open_tickets %}
   <p class="empty">対応中（オープン）のチケットはありません。</p>
   {% else %}
   <p class="muted small">
