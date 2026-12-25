@@ -1328,8 +1328,9 @@
 | `event:cancel:confirm` | Button | 確認メッセージの `message.id` → `view_states`（kind `event_cancel`・`event_id` / `actor_id`） | イベントを中止（確認を開いた本人だけ・`claim()` で二重実行を防ぐ） |
 | `event:cancel:abort` | Button | 同上 | 中止をやめる（状態を削除） |
 
-- 押下結果はすべてエフェメラルで返し、募集メッセージの Embed（人数・参加者・キャンセル待ち）をメッセージ単位のロックで更新する。中止・締切・開始時刻経過・無効化後の新規参加は拒否する。
-- 開始前リマインドは `claim_reminder()` で 1 回だけ送信権を取り、参加者（`going`）だけをメンション（`AllowedMentions` で参加者のみ許可・`roles=False`・`everyone=False`）。送信失敗時は送信権を戻して次の周期で再試行する。
+- 押下結果はすべてエフェメラルで返し、募集メッセージの Embed（人数・参加者・キャンセル待ち）をメッセージ単位のロックで更新する。中止・締切・開始時刻経過・無効化後の新規参加は拒否する。キャンセル待ちの順番は並んだ時刻の古い順。
+- 開始前リマインドは `claim_reminder()` で 1 回だけ送信権を取り、参加者（`going`）だけをメンション（`AllowedMentions` で参加者のみ許可・`roles=False`・`everyone=False`）。参加者が多いときは 2000 文字を超えないよう分割して順に送り、進捗（`reminder_sent_count`）を残して途中失敗時は未送信の人だけに再送する。参加者 0 人・失敗・例外の回は送信権を戻して次の周期で再確認する。手動リマインド（コマンド・Web）は同じイベント単位のロックで直列化し、送信前に `reminded_at` を記録（5 分のクールダウン・開始時刻経過と中止は拒否）。表示更新に失敗した募集メッセージは `display_pending` で成功するまで再試行する。
+- 中止の確認 Button は押下時に主催者か現在の `manage_guild` を再確認する（確認を開いたあとに権限を失った管理者は中止できない）。`/event remind` には 1 人 1 分 2 回の cooldown がある。
 - Web ダッシュボード用に `web_create` / `web_close` / `web_cancel` / `web_remind` を持つ（`main.web_action` の `event.create` / `event.close` / `event.cancel` / `event.remind` から呼ぶ。対象が同じギルドのイベントか、`expected_revision`、投稿先の権限を確認する）。
 
 ## cogs/giveaway.py — 抽選

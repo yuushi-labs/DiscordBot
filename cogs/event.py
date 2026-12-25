@@ -45,7 +45,7 @@ from cogs.ui import (
 from cogs.ui import parse_toggle_state as _parse_toggle_state
 from services import event as event_service
 from services import logging as audit_service
-from services import view_state
+from services import timeutil, view_state
 
 if TYPE_CHECKING:
     from main import DiscordBot
@@ -59,6 +59,12 @@ _DISPLAY_LOCKS: dict[int, asyncio.Lock] = {}
 LIST_LIMIT = 10
 # 参加者一覧を Embed に載せる上限（それ以上は「ほか N 人」）。
 ATTENDEE_PREVIEW = 20
+# 同じイベントのリマインド送信（自動・手動）を直列化する（送信前に reminded_at を記録して競合を防ぐ）。
+_REMINDER_LOCKS: dict[int, asyncio.Lock] = {}
+# 手動リマインドの最短間隔（連続メンションの抑止。自動送信の直後も含む）。
+MANUAL_REMINDER_COOLDOWN_SECONDS = 300
+# 1 通のメッセージに収めるメンション本文の上限（Discord の 2000 文字より余裕をみる）。
+MENTION_CONTENT_LIMIT = 1900
 
 
 def _display_lock(event_id: int) -> asyncio.Lock:
@@ -67,6 +73,27 @@ def _display_lock(event_id: int) -> asyncio.Lock:
         lock = asyncio.Lock()
         _DISPLAY_LOCKS[event_id] = lock
     return lock
+
+
+def _reminder_lock(event_id: int) -> asyncio.Lock:
+    lock = _REMINDER_LOCKS.get(event_id)
+    if lock is None:
+        lock = asyncio.Lock()
+        _REMINDER_LOCKS[event_id] = lock
+    return lock
+
+
+def _manual_reminder_problem(event: event_service.Event, now: datetime) -> str | None:
+    """手動リマインドを送れない理由（中止・開始時刻の経過・直前の送信からの間隔）。"""
+    if event.is_cancelled:
+        return "中止されたイベントにはリマインドを送れません。"
+    start = timeutil.parse_datetime(event.starts_at)
+    if start is not None and start <= now:
+        return "開始時刻を過ぎたイベントにはリマインドを送れません。"
+    reminded = timeutil.parse_datetime(event.reminded_at)
+    if reminded is not None and (now - reminded).total_seconds() < MANUAL_REMINDER_COOLDOWN_SECONDS:
+        return "前回のリマインドから 5 分以内は再送できません。少し待ってください。"
+    return None
 
 
 def _safe_text(value: Any) -> str:
@@ -178,6 +205,8 @@ async def refresh_event_message(client: discord.Client, event_id: int) -> bool:
                 embed=event_embed(event, counts, participants),
                 view=EventRsvpView() if event.is_open else None,
             )
+            with contextlib.suppress(Exception):
+                await event_service.clear_display_pending(db, event.id)
         except (discord.NotFound, discord.Forbidden, discord.HTTPException):
             logger.warning("イベントメッセージを更新できませんでした: %s", event.message_id)
             return False
@@ -318,15 +347,12 @@ class EventCancelConfirmView(discord.ui.View):
 
     @staticmethod
     def _operator_problem(interaction: discord.Interaction, state: view_state.ViewState) -> str | None:
-        """押した人が確認を開いた本人（主催者か管理者）かを確かめる。"""
+        """押した人が確認を開いた本人かを確かめる（権限は中止の実行時に毎回確かめ直す）。"""
         if interaction.guild is None:
             return "この操作はサーバー内でのみ行えます。"
         actor_id = state.payload.get("actor_id")
         if actor_id is not None and int(actor_id) != interaction.user.id:
             return "この確認を開いた本人だけが操作できます。"
-        member = interaction.user
-        if int(actor_id or 0) != interaction.user.id and not _has_manage_guild(member):
-            return "中止には主催者か「サーバー管理」権限が必要です。"
         return None
 
     @discord.ui.button(label="中止する", style=discord.ButtonStyle.danger, custom_id="event:cancel:confirm")
@@ -343,6 +369,19 @@ class EventCancelConfirmView(discord.ui.View):
         db = interaction.client.db  # type: ignore[attr-defined]
         message = interaction.message
         assert message is not None
+        current = await event_service.get_event(db, event_id)
+        if current is None or current.guild_id != (interaction.guild.id if interaction.guild else 0):
+            await interaction.response.send_message(
+                embed=warning_embed("見つかりません", "このイベントはもう存在しません。"), ephemeral=True
+            )
+            return
+        member = interaction.user
+        if int(member.id) != current.host_id and not _has_manage_guild(member):
+            # 確認を開いたあとに権限を失った管理者でも、主催者でもなければ中止させない。
+            await interaction.response.send_message(
+                embed=error_embed("中止できません", "中止には主催者か「サーバー管理」権限が必要です。"), ephemeral=True
+            )
+            return
         claimed = await view_state.claim(db, message.id, CANCEL_KIND)
         if claimed is None:
             await interaction.response.send_message(
@@ -427,31 +466,53 @@ class Event(commands.Cog):
             due = []
         for event in due:
             try:
-                if not await event_service.claim_reminder(self.bot.db, event.id, now=now):
-                    continue
-                sent = await self._send_reminder(event)
-                if sent == "failed":
-                    # 送れなかった回は次の周期でやり直せるように戻す。
-                    await event_service.release_reminder(self.bot.db, event.id)
+                claimed = await event_service.claim_reminder(self.bot.db, event.id, now=now)
+            except Exception:
+                logger.exception("イベントのリマインド送信権を取れませんでした: %s", event.id)
+                continue
+            if not claimed:
+                continue
+            try:
+                async with _reminder_lock(event.id):
+                    fresh = await event_service.get_event(self.bot.db, event.id)
+                    result = await self._send_reminder(fresh) if fresh is not None else "failed"
             except Exception:
                 logger.exception("イベントのリマインド送信に失敗しました: %s", event.id)
+                with contextlib.suppress(Exception):
+                    await event_service.release_reminder(self.bot.db, event.id)
+                continue
+            if result in ("failed", "no_targets"):
+                # 送れなかった・参加者がまだいなかった回は、次の周期で再確認できるように戻す
+                # （途中まで送れた分の進捗は DB に残るので、送り済みの人を重ねてメンションしない）。
+                with contextlib.suppress(Exception):
+                    await event_service.release_reminder(self.bot.db, event.id)
         try:
-            closed = await event_service.close_due(self.bot.db, now=now)
+            await event_service.close_due(self.bot.db, now=now)
         except Exception:
             logger.exception("イベントの自動締切に失敗しました")
-            closed = []
-        for event in closed:
+        # 表示の更新に失敗した募集メッセージ（自動締切・編集・中止など）を成功するまで再試行する。
+        try:
+            pending = await event_service.pending_display_events(self.bot.db)
+        except Exception:
+            logger.exception("表示未反映のイベントを確認できませんでした")
+            pending = []
+        for event in pending:
             try:
                 await refresh_event_message(self.bot, event.id)
             except Exception:
-                logger.exception("自動締切後のメッセージ更新に失敗しました: %s", event.id)
+                logger.exception("イベントメッセージの再更新に失敗しました: %s", event.id)
 
     @event_loop.before_loop
     async def before_event_loop(self) -> None:
         await self.bot.wait_until_ready()
 
     async def _send_reminder(self, event: event_service.Event) -> str:
-        """参加者（going）に開始前リマインドを送る。戻り値は sent / no_targets / failed。"""
+        """参加者（going）に開始前リマインドを送る。戻り値は sent / no_targets / failed。
+
+        参加者が多いときは 2000 文字の上限に収まるようメンションを分割して順に送る。
+        送り終えた人数は `events.reminder_sent_count` に残し、途中で失敗して再試行するときは
+        未送信の人だけに送る（送信済みの人を重ねてメンションしない）。
+        """
         channel = self.bot.get_channel(event.channel_id)
         if channel is None:
             try:
@@ -466,23 +527,76 @@ class Event(commands.Cog):
         going = await event_service.attendees(self.bot.db, event.id, event_service.RSVP_GOING)
         if not going:
             return "no_targets"
-        mentions = " ".join(f"<@{user_id}>" for user_id in going)
-        try:
-            await channel.send(
-                content=f"{mentions}\n⏰ イベント「{_safe_text(event.title)}」の開始が近づいています。",
-                embed=info_embed(
+        start_index = min(max(0, event.reminder_sent_count), len(going))
+        remaining = going[start_index:]
+        if not remaining:
+            return "sent"
+        header = (
+            f"⏰ イベント「{_safe_text(event.title)}」の開始が近づいています。"
+            if start_index == 0
+            else f"⏰ イベント「{_safe_text(event.title)}」のリマインド（続き）"
+        )
+        chunks: list[list[int]] = []
+        current: list[int] = []
+        used = len(header) + 1
+        for user_id in remaining:
+            mention = f"<@{user_id}>"
+            extra = len(mention) + (1 if current else 0)
+            if current and used + extra > MENTION_CONTENT_LIMIT:
+                chunks.append(current)
+                current = []
+                used = 0
+                extra = len(mention)
+            current.append(user_id)
+            used += extra
+        if current:
+            chunks.append(current)
+        for index, chunk in enumerate(chunks):
+            mentions = " ".join(f"<@{user_id}>" for user_id in chunk)
+            content = f"{header}\n{mentions}" if index == 0 else mentions
+            kwargs: dict[str, Any] = {
+                "content": content,
+                "allowed_mentions": discord.AllowedMentions(
+                    users=[discord.Object(id=user_id) for user_id in chunk], roles=False, everyone=False
+                ),
+            }
+            if index == 0:
+                kwargs["embed"] = info_embed(
                     f"⏰ まもなく「{_safe_text(event.title)}」",
                     f"開始: {_timestamp(event.starts_at)}（{_timestamp(event.starts_at, style='R')}）\n"
                     f"参加者: {len(going)} 人",
-                ),
-                allowed_mentions=discord.AllowedMentions(
-                    users=[discord.Object(id=user_id) for user_id in going], roles=False, everyone=False
-                ),
-            )
-        except discord.HTTPException:
-            logger.exception("イベントのリマインドを送信できませんでした: %s", event.id)
-            return "failed"
+                )
+            try:
+                await channel.send(**kwargs)
+            except discord.HTTPException:
+                logger.exception("イベントのリマインドを送信できませんでした: %s", event.id)
+                return "failed"
+            await event_service.advance_reminder_progress(self.bot.db, event.id, len(chunk))
         return "sent"
+
+    async def _send_manual_reminder(self, event: event_service.Event) -> tuple[str, str | None]:
+        """手動リマインド（コマンド・Web 共通）。戻り値は (結果コード, 送れない理由)。
+
+        自動送信と同じイベント単位のロックで直列化し、送信の前に `reminded_at` を記録して
+        自動送信と競合しないようにする。進捗は 0 に戻して全員へ送り直す。
+        """
+        now = datetime.now(UTC)
+        async with _reminder_lock(event.id):
+            fresh = await event_service.get_event(self.bot.db, event.id)
+            if fresh is None:
+                return "missing", "イベントが見つかりません。"
+            problem = _manual_reminder_problem(fresh, now)
+            if problem is not None:
+                return "blocked", problem
+            await event_service.reset_reminder_progress(self.bot.db, fresh.id)
+            await event_service.mark_reminded(self.bot.db, fresh.id, now=now)
+            fresh = await event_service.get_event(self.bot.db, fresh.id) or fresh
+            result = await self._send_reminder(fresh)
+            if result != "sent":
+                # 送れなかった回は未送信に戻して、次の自動・手動送信で再試行できるようにする。
+                with contextlib.suppress(Exception):
+                    await event_service.release_reminder(self.bot.db, fresh.id)
+            return result, None
 
     # -- 共通ヘルパー ---------------------------------------------------------
     async def record_event(
@@ -627,28 +741,34 @@ class Event(commands.Cog):
         except ValueError as error:
             await self._reply(ctx, error_embed("切り替えできません", str(error)))
             return
-        current = await event_service.get_settings(self.bot.db, ctx.guild.id)
-        target = (not current.enabled) if wanted is None else wanted
         try:
+            # `state` 省略（反転）はトランザクション内で最新の値から反転する（同時操作で反転が消えない）。
             saved, changes = await event_service.save_settings(
-                self.bot.db, ctx.guild.id, enabled=target, updated_by=ctx.author.id
+                self.bot.db,
+                ctx.guild.id,
+                enabled=wanted,
+                flip_enabled=wanted is None,
+                updated_by=ctx.author.id,
             )
         except ValueError as error:
             await self._reply(ctx, error_embed("切り替えできません", str(error)))
             return
         if not changes:
             await self._reply(
-                ctx, info_embed("変更はありません", f"イベント募集は **{'ON' if target else 'OFF'}** のままです。")
+                ctx,
+                info_embed("変更はありません", f"イベント募集は **{'ON' if saved.enabled else 'OFF'}** のままです。"),
             )
             return
+        before = "ON" if changes["enabled"]["old"] else "OFF"
+        after = "ON" if saved.enabled else "OFF"
         await self.record_event(
             ctx.guild.id,
             event_type="event_admin_action",
             actor_id=ctx.author.id,
             actor_name=str(ctx.author),
             detail={
-                "summary": f"イベント募集を {'ON' if target else 'OFF'} にした",
-                "changes": [f"イベント募集: {'OFF' if current.enabled else 'ON'} → {'ON' if target else 'OFF'}"],
+                "summary": f"イベント募集を {after} にした",
+                "changes": [f"イベント募集: {before} → {after}"],
             },
         )
         if saved.enabled:
@@ -809,11 +929,11 @@ class Event(commands.Cog):
                 await placeholder.delete()
             await self._reply(ctx, error_embed("作成できません", "時間をおいて、もう一度お試しください。"))
             return
-        counts = await event_service.counts(self.bot.db, event.id)
-        participants = await event_service.participants(self.bot.db, event.id)
         try:
+            counts = await event_service.counts(self.bot.db, event.id)
+            participants = await event_service.participants(self.bot.db, event.id)
             await placeholder.edit(embed=event_embed(event, counts, participants), view=EventRsvpView())
-        except discord.HTTPException:
+        except Exception:
             logger.exception("イベントの募集メッセージを更新できませんでした: %s", placeholder.id)
             with contextlib.suppress(Exception):
                 await event_service.delete_event(self.bot.db, event.id)
@@ -922,11 +1042,13 @@ class Event(commands.Cog):
             return
         await self._defer(ctx)
         try:
-            updated = await event_service.update_event(self.bot.db, event.id, **kwargs)
+            updated, promoted = await event_service.update_event(self.bot.db, event.id, **kwargs)
         except ValueError as error:
             await self._reply(ctx, error_embed("変更できません", str(error)))
             return
         applied = await refresh_event_message(self.bot, updated.id)
+        if promoted:
+            await _notify_promoted(self.bot, updated, promoted)
         await self.record_event(
             ctx.guild.id,
             event_type="event_admin_action",
@@ -936,6 +1058,8 @@ class Event(commands.Cog):
             detail={"summary": f"イベントを変更: {updated.title}", "event_id": updated.id},
         )
         lines = [f"変更した項目: {', '.join(kwargs.keys())}"]
+        if promoted:
+            lines.append(f"キャンセル待ちの {len(promoted)} 人を繰り上げました。")
         if not applied:
             lines.append(
                 "⚠️ 設定は保存しましたが見出しの更新に失敗しました（Bot の権限・チャンネルを確認してください）。"
@@ -1031,6 +1155,7 @@ class Event(commands.Cog):
     )
     @app_commands.describe(event_id="イベント ID（`/event list` で確認）")
     @app_commands.autocomplete(event_id=_event_id_autocomplete)
+    @commands.cooldown(2, 60, commands.BucketType.user)
     @commands.guild_only()
     async def remind_command(self, ctx: commands.Context, event_id: str) -> None:
         if ctx.guild is None:
@@ -1044,13 +1169,14 @@ class Event(commands.Cog):
                 ctx, error_embed("送信できません", "主催者か「サーバー管理」権限を持つ人だけが送れます。")
             )
             return
-        if event.is_cancelled:
-            await self._reply(
-                ctx, warning_embed("中止されたイベントです", "中止したイベントにはリマインドを送れません。")
-            )
-            return
         await self._defer(ctx)
-        result = await self._send_reminder(event)
+        result, reason = await self._send_manual_reminder(event)
+        if result == "blocked":
+            await self._reply(ctx, warning_embed("送信できません", reason or "いまは送信できません。"))
+            return
+        if result == "missing":
+            await self._reply(ctx, error_embed("送信できません", "イベントが見つかりません。"))
+            return
         if result == "no_targets":
             await self._reply(
                 ctx, warning_embed("参加者がいません", "リマインドの送信先になる「参加」がまだありません。")
@@ -1064,7 +1190,6 @@ class Event(commands.Cog):
                 ),
             )
             return
-        await event_service.mark_reminded(self.bot.db, event.id)
         await self.record_event(
             ctx.guild.id,
             event_type="event_admin_action",
@@ -1162,11 +1287,11 @@ class Event(commands.Cog):
             with contextlib.suppress(discord.HTTPException):
                 await placeholder.delete()
             return {"ok": False, "reason": "イベントを作成できませんでした。"}
-        counts = await event_service.counts(self.bot.db, event.id)
-        participants = await event_service.participants(self.bot.db, event.id)
         try:
+            counts = await event_service.counts(self.bot.db, event.id)
+            participants = await event_service.participants(self.bot.db, event.id)
             await placeholder.edit(embed=event_embed(event, counts, participants), view=EventRsvpView())
-        except discord.HTTPException:
+        except Exception:
             logger.exception("Web からのイベント投稿の描画に失敗しました: %s", placeholder.id)
             with contextlib.suppress(Exception):
                 await event_service.delete_event(self.bot.db, event.id)
@@ -1266,14 +1391,15 @@ class Event(commands.Cog):
         event, problem = await self._web_target(guild_id, event_id)
         if problem is not None or event is None:
             return problem or {"ok": False, "reason": "イベントが見つかりません。"}
-        if event.is_cancelled:
-            return {"ok": False, "reason": "中止されたイベントにはリマインドを送れません。"}
-        result = await self._send_reminder(event)
+        result, reason = await self._send_manual_reminder(event)
+        if result == "blocked":
+            return {"ok": False, "reason": reason or "いまは送信できません。"}
+        if result == "missing":
+            return {"ok": False, "reason": "イベントが見つかりません。"}
         if result == "no_targets":
             return {"ok": False, "reason": "参加者（「参加」）がまだいません。"}
         if result == "failed":
             return {"ok": False, "reason": "募集チャンネルに送れませんでした（Bot の権限を確認してください）。"}
-        await event_service.mark_reminded(self.bot.db, event.id)
         await self.record_event(
             int(guild_id),
             event_type="event_admin_action",

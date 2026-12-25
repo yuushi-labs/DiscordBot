@@ -2450,16 +2450,18 @@ Web ダッシュボードからの同じチェックリスト表示、機能ご�
   同時に開催できるのはギルド 25 件・1 ホスト 5 件まで（受付中 `open` の件数）。誰でも作成できる（凸募集）が、変更・締切・中止・リマインドは**主催者か `manage_guild`** だけ。
 - **参加ボタン（永続 View `EventRsvpView`・`custom_id` は固定 `event:join` / `event:maybe` / `event:leave`）**:
   対象はメッセージ ID から DB で引く（再起動しても動く）。状態は `going`（参加）/ `maybe`（仮参加）/ `waitlist`（キャンセル待ち）。
-  定員に達していれば新規の「参加」は `waitlist` に回して順番をエフェメラルで返す。`going` の人が取り消す・仮参加に変えると**空いた枠を `created_at` の古い順に 1 人ずつ `going` へ繰り上げ**、DM で知らせる（DM 拒否は黙ってスキップ）。
+  定員に達していれば新規の「参加」は `waitlist` に回して順番をエフェメラルで返す。キャンセル待ちの順番は**並んだ時刻（`created_at`）**の古い順で、`maybe` で先に登録していた人が後から参加へ変えても先頭には割り込めない（並び直したら末尾）。
+  空きがある間は先に待ち行列を古い順に 1 人ずつ `going` へ繰り上げる（後から来た「参加」を待ち行列より先に通さない）。`going` の人が取り消す・仮参加に変えると**空いた枠を古い順に繰り上げ**、DM で知らせる（DM 拒否は黙ってスキップ）。
   同じ人が押し直しても重複しない（`already`）。中止・締切・開始時刻を過ぎたイベント・無効化後の新規参加は拒否し、押下結果はすべてエフェメラル。
   押下のたびに募集メッセージの Embed（人数・参加者・キャンセル待ち）をメッセージ単位のロックで更新する。
-- **締切・中止・編集・リマインド**: 開始時刻を過ぎた `open` のイベントは 20 秒ごとの `tasks.loop` が `closed` にする（メッセージも更新）。
-  `/event list`（これから始まるもの・開始が近い順）、`/event edit`（受付中のみ・変更したら revision +1・開始時刻を変えたらリマインドを未送信に戻す・定員を現在の参加者より少なくできない）、
-  `/event close`（受付中のみ）、`/event cancel`（**確認 Button** `event:cancel:confirm` / `event:cancel:abort`・状態は `view_states` に保存し `claim()` で二重実行を防ぐ・開いた本人だけ）、
-  `/event remind`（参加者に今すぐリマインド）。`/event status` / `/event toggle` / `/event reminder` / `/event timezone`（`manage_guild`）で設定を表示・変更できる。
+- **締切・中止・編集・リマインド**: 開始時刻を過ぎた `open` のイベントは 20 秒ごとの `tasks.loop` が `closed` にする。募集メッセージの表示更新に失敗したときは `events.display_pending = 1` を残し、ループが成功するまで再試行する（自動締切・編集・中止で共通）。
+  `/event list`（これから始まるものを先に・開始が近い順。過去分が上限を埋めても新しいイベントは消えない）、`/event edit`（受付中のみ・変更したら revision +1・開始時刻を変えたらリマインドを未送信・進捗 0 に戻す・定員を現在の参加者より少なくできない・**定員を増やす／無制限にしたらキャンセル待ちを古い順に繰り上げて DM**）、
+  `/event close`（受付中のみ）、`/event cancel`（**確認 Button** `event:cancel:confirm` / `event:cancel:abort`・状態は `view_states` に保存し `claim()` で二重実行を防ぐ・開いた本人だけが押せる・**確認時点で主催者か現在の `manage_guild` を再確認**）、
+  `/event remind`（参加者に今すぐリマインド・**手動送信は 5 分間のクールダウン**・開始時刻を過ぎた／中止したイベントには送らない・コマンドは 1 人 1 分 2 回の cooldown 付き）。`/event status` / `/event toggle` / `/event reminder` / `/event timezone`（`manage_guild`）で設定を表示・変更できる（`toggle` の `state` 省略はトランザクション内で最新値を反転）。
 - **開始前リマインド**: `starts_at - reminder_minutes` を過ぎた未送信の `open` / `closed` イベントをループが拾い、`claim_reminder()` の条件付き UPDATE で
   **1 回だけ送信権を取る**（再起動・二重起動でも二重送信しない）。参加者（`going`）だけを `<@id>` でメンションし、`AllowedMentions` は参加者のユーザーだけを許可（`roles=False`・`everyone=False`）。
-  参加者がいなければ送らずに記録だけする。送信に失敗したら送信権を戻して次の周期で再試行する。手動の `/event remind` は送り直せる。
+  参加者が多いときは 1 通の本文が 2000 文字を超えないようメンションを分割して順に送り、送り終えた人数を `events.reminder_sent_count` に残す（途中で失敗して再試行するときは未送信の人にだけ送り、送信済みの人を重ねてメンションしない）。
+  参加者がいない・送信に失敗した・例外が起きた回は送信権を戻し、次の周期で再確認する（あとから参加した人にも届く）。手動の `/event remind`（コマンド・Web）は自動送信と同じイベント単位のロックで直列化し、送信の前に `reminded_at` を記録して自動送信と競合させない（5 分のクールダウンあり）。
 - **日時・表示の安全策**: 利用者由来の文字列（タイトル・説明）は Embed に入る前にメンションとマークダウンを無害化し、Embed の上限に収める。本文送信はすべて `allowed_mentions` を明示する。
 - **Discord コマンド**: `/event`（使い方）`/event create` `/event list` `/event edit` `/event close` `/event cancel` `/event remind` `/event status` `/event toggle` `/event reminder` `/event timezone`。
   権限は `toggle` / `status` / `reminder` / `timezone` が `manage_guild`、`edit` / `close` / `cancel` / `remind` が主催者または `manage_guild`、作成・一覧は全員。
@@ -2469,9 +2471,9 @@ Web ダッシュボードからの同じチェックリスト表示、機能ご�
   作成フォーム（タイトル・開始日時・定員・リマインド・投稿先チャンネル（`bot_can_send` のテキストチャンネル）・説明）、各行の**受付を締め切る**（`revision` 必須）・**中止する**（`revision` 必須・確認ダイアログ）・**リマインドを送る**。
   作成・締切・中止・リマインドは `bot_bridge` の操作ランナー（`main.web_action` の `event.create` / `event.close` / `event.cancel` / `event.remind`）で Cog の同じ処理を呼び、
   Bot 未起動なら理由を表示して実行しない（設定の保存と一覧は Bot 未起動でも使える）。すべて CSRF・`write_guild_access()`・`manage_guild`（`can_manage_server`）・作成／操作の POST に IP 単位のレート制限（1 分 20 回）。
-  監査は `dashboard_audit_logs`（`event.update` / `event.create` / `event.close` / `event.cancel` / `event.remind`）と、詳細監査ログが ON のギルドでは `event_admin_action`。
+  監査は `dashboard_audit_logs`（`event.update` / `event.create` / `event.close` / `event.cancel` / `event.remind`）と、詳細監査ログが ON のギルドでは `event_admin_action`（操作の詳細監査ログは Bot 側の Cog が 1 件だけ記録し、Web ルートは `audit_event=False` で重ねて書かない）。
 - **スキーマ v45→v46**: `event_settings`（ギルドごとの opt-in・既定のリマインド・タイムゾーン・`revision`・最終変更者）、
-  `events`（ギルド・チャンネル・募集メッセージ ID（一意・NULL 許容）・主催者・タイトル・説明・開始日時（UTC）・定員（0 = 無制限）・リマインド分・状態 `open`/`closed`/`cancelled`・
+  `events`（ギルド・チャンネル・募集メッセージ ID（一意・NULL 許容）・主催者・タイトル・説明・開始日時（UTC）・定員（0 = 無制限）・リマインド分・リマインド進捗 `reminder_sent_count`・表示未反映の印 `display_pending`・状態 `open`/`closed`/`cancelled`・
   `reminded_at`・`closed_at`・`cancelled_at`/`cancelled_by`・`revision`）、
   `event_rsvps`（イベント＋ユーザーが主キー・状態 `going`/`maybe`/`waitlist`・参加/更新時刻）を追加（テーブル数 83 → 86）。
   既定の設定は OFF で、既存のサーバーの挙動は変わらない。実装は `services/database.py`・`services/event.py`・`cogs/event.py`・`cogs/logging.py`・`main.py`・

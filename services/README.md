@@ -190,8 +190,8 @@
 | `giveaways` | `services/giveaway.py` | 抽選（メッセージ ID キー・締切・終了フラグ・必須ロール `required_role_id`・当選履歴 `winner_ids`） |
 | `giveaway_entries` | `services/giveaway.py` | 抽選の参加者 |
 | `event_settings` | `services/event.py` | ギルドごとのイベント募集設定（既定 OFF の `enabled`・既定のリマインド `reminder_minutes`（0〜1440 分・既定 15）・入力の開始日時を解釈するタイムゾーン `timezone`（既定 `Asia/Tokyo`）・同時編集の世代 `revision`・最終変更者） |
-| `events` | `services/event.py` | イベント（ギルド・チャンネル・募集メッセージ `message_id`（一意・NULL 許容）・主催者・タイトル・説明・開始日時（UTC）・定員（0 = 無制限）・リマインド分・状態 `open`/`closed`/`cancelled`・リマインド送信時刻 `reminded_at`・締切/中止時刻と中止した人・同時編集の世代 `revision`） |
-| `event_rsvps` | `services/event.py` | イベントごとの参加状態（ギルドではなくイベント＋ユーザーが主キー・`going` / `maybe` / `waitlist`・作成/更新時刻）。キャンセル待ちの順番は `created_at` の古い順 |
+| `events` | `services/event.py` | イベント（ギルド・チャンネル・募集メッセージ `message_id`（一意・NULL 許容）・主催者・タイトル・説明・開始日時（UTC）・定員（0 = 無制限）・リマインド分・リマインド進捗 `reminder_sent_count`（分割送信で先頭から送り終えた人数）・表示未反映の印 `display_pending`・状態 `open`/`closed`/`cancelled`・リマインド送信時刻 `reminded_at`・締切/中止時刻と中止した人・同時編集の世代 `revision`） |
+| `event_rsvps` | `services/event.py` | イベントごとの参加状態（イベント＋ユーザーが主キー・`going` / `maybe` / `waitlist`・作成/更新時刻）。キャンセル待ちの順番は `created_at`（並んだ時刻。新しく待ち行列へ入ったら更新）の古い順 |
 | `dashboard_audit_logs` | `services/dashboard.py` | Web ダッシュボードからの設定変更監査ログ |
 | `command_stats` | `services/command_stats.py` | コマンド実行の日別集計（成功 / 失敗） |
 | `web_sessions` | `services/sessions.py` | Web ダッシュボードのセッション本体（ギルド一覧・アクセストークン・CSRF・有効期限） |
@@ -1080,13 +1080,15 @@
 | --- | --- | --- |
 | `clean_title` / `clean_description` / `clean_capacity` / `clean_reminder_minutes` / `validate_timezone` | 入力の検証（タイトル 1〜100 文字・1 行 / 説明 0〜1000 文字・改行可 / 定員 0 または 1〜100 / リマインド 0〜1440 / IANA タイムゾーン名）。制御文字・範囲外は `EventError`（`ValueError` の派生） | → `str` / `int` |
 | `parse_starts_at(value, *, timezone, now)` | 開始日時の入力をギルドのタイムゾーンで解釈して UTC の ISO 8601 に変換（`2026-12-26 21:00`・スラッシュ・全角・オフセット付き ISO 8601 に対応。過去・1 年超は拒否） | → `str` |
-| `get_settings` / `save_settings` | 設定の取得（未保存は既定 OFF）・部分更新（`expected_revision` で同時編集を検出。変化が無ければ書き込まない。変わった項目 `{キー: {old, new}}` を返す） | → `EventSettings` / `tuple[EventSettings, dict]` |
+| `get_settings` / `save_settings` | 設定の取得（未保存は既定 OFF）・部分更新（`expected_revision` で同時編集を検出。`flip_enabled=True` はトランザクション内の最新値を反転。変化が無ければ書き込まない。変わった項目 `{キー: {old, new}}` を返す） | → `EventSettings` / `tuple[EventSettings, dict]` |
 | `create_event` / `get_event` / `get_event_by_message` / `delete_event` | イベントの登録（opt-in・件数上限・入力検証をトランザクション内で確認）・取得（ID / メッセージ ID）・後始末の削除 | → `Event` / `Event \| None` / `bool` |
-| `list_events` / `summary` / `count_active` | イベント一覧（これから始まるものが先・開始が近い順、中止を含めるか選択可）・件数（全件・受付中・これから）・受付中の件数（ギルド / ホスト別） | → `list[Event]` / `EventSummary` / `int` |
-| `update_event` / `close_event` / `cancel_event` | 受付中のイベントの変更（変更したら `revision` +1・開始時刻を変えたら `reminded_at` を NULL に戻す・定員を現在の参加者未満にできない）・締切（受付中のみ）・中止（`cancelled_at` / `cancelled_by`）。`expected_revision` で同時編集を検出 | → `Event` / `Event \| None` |
-| `set_rsvp(db, event_id, user_id, action, *, now)` | 参加状態の更新（`action` は `going` / `maybe` / `cancel`）。定員に達していれば `going` は `waitlist`、`going` の取り消し・仮参加への変更で空いた枠は古い順に 1 人ずつ繰り上げて `promoted` で返す。中止・締切・開始時刻経過は `closed`、無効化後の新規参加は `disabled`、未登録の取り消しは `not_joined`、存在しないイベントは `missing` | → `RsvpResult` |
+| `list_events` / `summary` / `count_active` | イベント一覧（これから始まるものを先に・開始が近い順、残り枠へ過去分を新しい順。上限は先に未来分へ当てる。中止を含めるか選択可）・件数（全件・受付中・これから。上限に左右されない集計）・受付中の件数（ギルド / ホスト別） | → `list[Event]` / `EventSummary` / `int` |
+| `update_event` / `close_event` / `cancel_event` | 受付中のイベントの変更（変更したら `revision` +1・開始時刻を変えたら `reminded_at` を NULL と進捗 0 に戻す・定員を現在の参加者未満にできない・定員を増やす／無制限にしたらキャンセル待ちを古い順に繰り上げて DM 用に ID を返す）・締切（受付中のみ）・中止（`cancelled_at` / `cancelled_by`）。`expected_revision` で同時編集を検出。締切・中止・変更は `display_pending = 1` を立て、メッセージ更新の再試行に使う | → `tuple[Event, list[int]]` / `Event \| None` |
+| `set_rsvp(db, event_id, user_id, action, *, now)` | 参加状態の更新（`action` は `going` / `maybe` / `cancel`）。定員に達していれば `going` は `waitlist`、空きがあれば待ち行列を先に古い順に 1 人ずつ繰り上げて `promoted` で返す（キャンセル待ちの順番は**並んだ時刻** `created_at` の古い順で、`maybe` 時代の古い時刻で先頭に割り込めない）。`going` の取り消し・仮参加への変更で空いた枠も同様。中止・締切・開始時刻経過は `closed`、無効化後の新規参加は `disabled`、未登録の取り消しは `not_joined`、存在しないイベントは `missing` | → `RsvpResult` |
 | `counts` / `attendees` / `participants` | 状態ごとの人数・参加者のユーザー ID（状態を省くと全員・参加順）・状態ごとの参加者一覧 | → `RsvpCounts` / `list[int]` / `dict[str, list[int]]` |
 | `reminder_due_at` / `due_reminders` / `claim_reminder` / `release_reminder` / `mark_reminded` | リマインド時刻の計算・期限到来分の取得（`open` / `closed` かつ未送信・中止は除く）・条件付き UPDATE で 1 回だけ送信権を取る・失敗時の解放・手動送信の記録 | → `datetime \| None` / `list[Event]` / `bool` |
+| `advance_reminder_progress` / `reset_reminder_progress` | 分割送信したリマインドの進捗（先頭から送り終えた人数 `reminder_sent_count`）を進める・手動送信の前に 0 に戻す | → `int` / `None` |
+| `pending_display_events` / `clear_display_pending` | 募集メッセージの表示更新が失敗して未反映（`display_pending = 1`）のイベントの取得・更新成功時の解除 | → `list[Event]` / `None` |
 | `close_due` | 開始時刻を過ぎた `open` のイベントを `closed` にして、変更したイベントを返す | → `list[Event]` |
 
 - 公開定数: `STATUS_OPEN` / `STATUS_CLOSED` / `STATUS_CANCELLED`・`RSVP_GOING` / `RSVP_MAYBE` / `RSVP_WAITLIST`・`MAX_TITLE=100` / `MAX_DESCRIPTION=1000` / `MAX_CAPACITY=100` / `MAX_REMINDER_MINUTES=1440` / `MAX_ACTIVE_PER_GUILD=25` / `MAX_ACTIVE_PER_HOST=5`。

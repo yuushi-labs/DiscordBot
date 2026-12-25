@@ -125,6 +125,30 @@ def _audit_actions(path: Path, guild_id: int = GUILD) -> list[str]:
     return _with_db(path, read)
 
 
+def _audit_details(path: Path, guild_id: int = GUILD) -> list[str]:
+    async def read(db: Database) -> list[str]:
+        cursor = await db.conn.execute(
+            "SELECT detail FROM dashboard_audit_logs WHERE guild_id = ? ORDER BY id ASC", (guild_id,)
+        )
+        rows = await cursor.fetchall()
+        await cursor.close()
+        return [str(row["detail"]) for row in rows]
+
+    return _with_db(path, read)
+
+
+def _event_audit_types(path: Path, guild_id: int = GUILD) -> list[str]:
+    async def read(db: Database) -> list[str]:
+        cursor = await db.conn.execute(
+            "SELECT event_type FROM audit_log_events WHERE guild_id = ? ORDER BY id ASC", (guild_id,)
+        )
+        rows = await cursor.fetchall()
+        await cursor.close()
+        return [str(row["event_type"]) for row in rows]
+
+    return _with_db(path, read)
+
+
 def _event_rows(path: Path, guild_id: int = GUILD) -> list[tuple]:
     async def read(db: Database):
         return await event_service.list_events(db, guild_id)
@@ -236,6 +260,9 @@ def test_event_settings_save_revision_and_audit(seeded, snapshot):  # noqa: F811
         assert settings.timezone == "UTC"
         assert settings.revision == 1
         assert _audit_actions(seeded) == ["event.update"]
+        details = _audit_details(seeded)
+        assert "イベント募集: OFF → ON" in details[0]
+        assert "15 分前 → 30 分前" in details[0]
 
         # 古い revision では保存できない。
         stale = client.post(
@@ -508,3 +535,42 @@ def test_event_routes_rate_limited(seeded, snapshot):  # noqa: F811
             response = client.post(f"/guilds/{GUILD}/event/1/remind", data={"csrf": me["csrf"]}, follow_redirects=False)
             statuses.append(response.status_code)
         assert 429 in statuses
+
+
+def test_web_event_actions_do_not_double_log_detailed_audit(seeded, snapshot):  # noqa: F811
+    """操作の詳細監査ログは Bot 側の Cog が 1 件だけ書く（Web ルートは重ねて書かない）。"""
+    event_id = _seed_events(seeded)
+
+    async def enable_logging(db: Database) -> None:
+        await audit_service.save_config(db, GUILD, enabled=True, log_channel_id=PRIVATE_CHANNEL, updated_by=1)
+
+    _with_db(seeded, enable_logging)
+
+    async def runner(name: str, payload: dict) -> dict:
+        return {"ok": True, "event_id": 7, "applied": True}
+
+    bot_bridge.set_action_runner(runner)
+    future = (datetime.now(JST) + timedelta(hours=3)).strftime("%Y-%m-%d %H:%M")
+    with TestClient(_app(seeded)) as client:
+        me = login(client)
+        revision = _revision(client)
+        created = client.post(
+            f"/guilds/{GUILD}/event/create",
+            data={
+                "csrf": me["csrf"],
+                "title": "監査テスト",
+                "starts_at": future,
+                "channel_id": str(PUBLIC_CHANNEL),
+            },
+            follow_redirects=False,
+        )
+        assert "saved=1" in created.headers["location"]
+        closed = client.post(
+            f"/guilds/{GUILD}/event/{event_id}/close",
+            data={"csrf": me["csrf"], "revision": str(revision)},
+            follow_redirects=False,
+        )
+        assert "saved=1" in closed.headers["location"]
+        # ルートは dashboard_audit_logs だけに記録し、詳細監査ログは重ねて書かない。
+        assert _audit_actions(seeded) == ["event.create", "event.close"]
+        assert _event_audit_types(seeded) == []

@@ -50,7 +50,7 @@ def _describe_change(key: str, before: Any, after: Any) -> str | None:
     if key == "reminder_minutes":
         return f"{label}: {before} 分前 → {after} 分前"
     if key == "enabled":
-        return f"{label}: {'OFF' if before else 'ON'} → {'ON' if after else 'OFF'}"
+        return f"{label}: {'ON' if before else 'OFF'} → {'ON' if after else 'OFF'}"
     return None
 
 
@@ -227,6 +227,7 @@ def create_router(deps: WebDeps) -> APIRouter:
             summary=f"イベントを作成: {title}",
             target_id=result.get("event_id"),
             changes=[f"イベントを作成: {title} / 定員 {capacity if capacity else 'なし'}"],
+            audit_event=False,
         )
         return _redirect(f"{back}?saved=1")
 
@@ -273,6 +274,7 @@ def create_router(deps: WebDeps) -> APIRouter:
             summary=summary,
             target_id=event_id,
             changes=[summary],
+            audit_event=False,
         )
         if result.get("applied") is False:
             return _redirect(

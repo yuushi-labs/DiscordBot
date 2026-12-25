@@ -111,6 +111,14 @@ def _cog(bot):
     return bot.get_cog("Event")
 
 
+async def _make_started(db, event_id: int) -> None:
+    """開始日時の検証を通したあとで、DB の開始時刻を過去にずらす（自動締切のテスト用）。"""
+    await db.write(
+        "UPDATE events SET starts_at = ? WHERE id = ?",
+        ((datetime.now(UTC) - timedelta(minutes=1)).isoformat(), event_id),
+    )
+
+
 def _button(view, custom_id: str):
     return next(child for child in view.children if getattr(child, "custom_id", None) == custom_id)
 
@@ -311,19 +319,24 @@ async def test_cancel_confirm_view_confirms_and_aborts(bot, db):
     assert "中止をやめました" in no_message.response.edit_message.await_args.kwargs["embed"].title
 
 
-async def test_cancel_confirm_rejects_duplicate_and_missing_event(bot, db):
+async def test_cancel_confirm_rejects_duplicate_missing_and_revoked_permission(bot, db):
     cog = _cog(bot)
     guild = _guild([])
     client = _client(db, channel=_channel(CHANNEL_ID, sent_message_id=MESSAGE_ID))
     view = EventCancelConfirmView(cog)
-    actor = _member(HOST_ID, manage_roles=False)
+    event = await _setup_event(db)
+    host = _member(HOST_ID, manage_roles=False)
     message_id = 5555
     await view_state.save(
-        db, message_id=message_id, guild_id=GUILD_ID, kind=CANCEL_KIND, payload={"event_id": 9999, "actor_id": HOST_ID}
+        db,
+        message_id=message_id,
+        guild_id=GUILD_ID,
+        kind=CANCEL_KIND,
+        payload={"event_id": event.id, "actor_id": HOST_ID},
     )
     # 実行中（claim 済み）は二重に押せない。
     await view_state.claim(db, message_id, CANCEL_KIND)
-    dup = _interaction(user=actor, guild=guild, client=client, message_id=message_id)
+    dup = _interaction(user=host, guild=guild, client=client, message_id=message_id)
     await _button(view, "event:cancel:confirm").callback(dup)
     assert "処理中" in dup.response.send_message.await_args.kwargs["embed"].title
 
@@ -335,17 +348,30 @@ async def test_cancel_confirm_rejects_duplicate_and_missing_event(bot, db):
         kind=CANCEL_KIND,
         payload={"event_id": 9999, "actor_id": HOST_ID},
     )
-    missing = _interaction(user=actor, guild=guild, client=client, message_id=message_id + 1)
+    missing = _interaction(user=host, guild=guild, client=client, message_id=message_id + 1)
     await _button(view, "event:cancel:confirm").callback(missing)
     assert "見つかりません" in missing.response.send_message.await_args.kwargs["embed"].title
 
-    # actor_id が無い確認は、サーバー管理権限が無い人には操作させない。
+    # 確認を開いたあとに権限を失った（主催者でも manage_guild でもない）実行者は中止できない。
+    other = _member(60, manage_roles=False)
     await view_state.save(
-        db, message_id=message_id + 2, guild_id=GUILD_ID, kind=CANCEL_KIND, payload={"event_id": 9999}
+        db,
+        message_id=message_id + 2,
+        guild_id=GUILD_ID,
+        kind=CANCEL_KIND,
+        payload={"event_id": event.id, "actor_id": 60},
     )
-    no_perm = _interaction(user=actor, guild=guild, client=client, message_id=message_id + 2)
-    await _button(view, "event:cancel:confirm").callback(no_perm)
-    assert "サーバー管理" in no_perm.response.send_message.await_args.kwargs["embed"].description
+    revoked = _interaction(user=other, guild=guild, client=client, message_id=message_id + 2)
+    await _button(view, "event:cancel:confirm").callback(revoked)
+    assert "サーバー管理" in revoked.response.send_message.await_args.kwargs["embed"].description
+    assert (await event_service.get_event(db, event.id)).status == event_service.STATUS_OPEN  # type: ignore[union-attr]
+
+    # 権限を持つ管理者は（開いた本人でなくても）中止できる。
+    admin = _member(70, manage_roles=False)
+    admin.guild_permissions = SimpleNamespace(administrator=False, manage_guild=True)
+    admin_confirm = _interaction(user=admin, guild=guild, client=client, message_id=message_id + 2)
+    await _button(view, "event:cancel:abort").callback(admin_confirm)
+    assert "本人だけ" in admin_confirm.response.send_message.await_args.kwargs["embed"].description
 
 
 # --------------------------------------------------------------------------- #
@@ -552,7 +578,8 @@ async def test_list_edit_close_cancel_remind_commands(bot, db):
     assert "すでに中止" in cancelled.reply.await_args.kwargs["embed"].title
     remind_cancelled = _ctx(guild=guild, channel=channel, author=author)
     await cog.remind_command.callback(cog, remind_cancelled, str(event.id))
-    assert "中止された" in remind_cancelled.reply.await_args.kwargs["embed"].title
+    assert "送信できません" in remind_cancelled.reply.await_args.kwargs["embed"].title
+    assert "中止された" in (remind_cancelled.reply.await_args.kwargs["embed"].description or "")
 
 
 async def test_autocomplete_and_help_embed(bot, db):
@@ -774,3 +801,190 @@ async def test_concurrent_rsvp_does_not_overflow_capacity(db):
     assert sum(1 for result in results if result.state == "waitlist") == 5
     counts = await event_service.counts(db, event.id)
     assert counts.going == 1 and counts.waitlist == 5
+
+
+# --------------------------------------------------------------------------- #
+# レビュー指摘の回帰テスト
+# --------------------------------------------------------------------------- #
+async def test_large_event_reminder_is_chunked_under_content_limit(bot, db):
+    """100 人規模のイベントでも 2000 文字の上限に収まるよう分割して全員に届ける。"""
+    cog = _cog(bot)
+    event = await _setup_event(db, capacity=100, minutes=5)
+    for index in range(100):
+        await event_service.set_rsvp(db, event.id, 10**17 + index, "going")
+    channel = _channel(CHANNEL_ID, sent_message_id=MESSAGE_ID)
+    sent = AsyncMock()
+    channel.send = sent
+    bot.get_channel = lambda channel_id: channel if channel_id == CHANNEL_ID else None
+
+    assert await cog._send_reminder(event) == "sent"
+    assert sent.await_count >= 2
+    mentioned: list[int] = []
+    for call in sent.await_args_list:
+        content = call.kwargs["content"]
+        assert len(content) <= 2000
+        users = [obj.id for obj in call.kwargs["allowed_mentions"].users]
+        assert call.kwargs["allowed_mentions"].everyone is False
+        assert call.kwargs["allowed_mentions"].roles is False
+        for user_id in users:
+            assert f"<@{user_id}>" in content
+        mentioned.extend(users)
+    assert sorted(mentioned) == sorted(10**17 + index for index in range(100))
+    assert sent.await_args_list[0].kwargs.get("embed") is not None
+    assert sent.await_args_list[1].kwargs.get("embed") is None
+    stored = await event_service.get_event(db, event.id)
+    assert stored is not None and stored.reminder_sent_count == 100
+
+
+async def test_chunked_reminder_retry_only_sends_remaining_people(bot, db):
+    """途中で失敗したら進捗を残し、再試行では未送信の人だけに送る。"""
+    cog = _cog(bot)
+    event = await _setup_event(db, capacity=100, minutes=5)
+    for index in range(100):
+        await event_service.set_rsvp(db, event.id, 10**17 + index, "going")
+    channel = _channel(CHANNEL_ID, sent_message_id=MESSAGE_ID)
+    calls: list[list[int]] = []
+    attempts = {"count": 0}
+
+    async def flaky_send(**kwargs):
+        attempts["count"] += 1
+        if attempts["count"] == 2:
+            raise discord.HTTPException(MagicMock(status=500, reason="Server Error"), "x")
+        calls.append([obj.id for obj in kwargs["allowed_mentions"].users])
+
+    channel.send = AsyncMock(side_effect=flaky_send)
+    bot.get_channel = lambda channel_id: channel if channel_id == CHANNEL_ID else None
+
+    assert await cog._send_reminder(event) == "failed"
+    assert len(calls) == 1
+    stored = await event_service.get_event(db, event.id)
+    assert stored is not None and 0 < stored.reminder_sent_count < 100
+    first_batch = stored.reminder_sent_count
+
+    retried = await cog._send_reminder(stored)
+    assert retried == "sent"
+    all_mentioned = [user_id for batch in calls for user_id in batch]
+    assert len(all_mentioned) == 100
+    assert len(set(all_mentioned)) == 100
+    assert first_batch == len(calls[0])
+    final = await event_service.get_event(db, event.id)
+    assert final is not None and final.reminder_sent_count == 100
+
+
+async def test_loop_releases_claim_when_no_targets_or_exception(bot, db, monkeypatch):
+    """参加者 0 人や例外で送れなかった回は未送信に戻し、あとから参加した人にも届く。"""
+    cog = _cog(bot)
+    event = await _setup_event(db, minutes=5)
+    bot.get_channel = lambda channel_id: None
+    bot.fetch_channel = AsyncMock(side_effect=discord.NotFound(MagicMock(status=404, reason="Not Found"), "x"))
+    await cog.event_loop.coro(cog)
+    stored = await event_service.get_event(db, event.id)
+    assert stored is not None and stored.reminded_at is None  # 参加者 0 人でも消費しない
+
+    # あとから参加した人がいれば次の周期で送れる。
+    channel = _channel(CHANNEL_ID, sent_message_id=MESSAGE_ID)
+    bot.get_channel = lambda channel_id: channel if channel_id == CHANNEL_ID else None
+    await event_service.set_rsvp(db, event.id, MEMBER_ID, "going")
+    await cog.event_loop.coro(cog)
+    stored = await event_service.get_event(db, event.id)
+    assert stored is not None and stored.reminded_at is not None
+
+    # 送信中に想定外の例外が起きても送信権を戻す。
+    failing = await _setup_event(db, message_id=MESSAGE_ID + 5, minutes=5)
+    await event_service.set_rsvp(db, failing.id, MEMBER_ID, "going")
+    monkeypatch.setattr(cog, "_send_reminder", AsyncMock(side_effect=RuntimeError("boom")))
+    await cog.event_loop.coro(cog)
+    stored_fail = await event_service.get_event(db, failing.id)
+    assert stored_fail is not None and stored_fail.reminded_at is None
+
+
+async def test_loop_retries_pending_display_update(bot, db):
+    """自動締切後にメッセージ更新へ失敗しても、次の周期で再試行して未反映の印を下ろす。"""
+    cog = _cog(bot)
+    event = await _setup_event(db, minutes=30)
+    await _make_started(db, event.id)
+    channel = _channel(CHANNEL_ID, sent_message_id=MESSAGE_ID)
+    channel.fetch_message.side_effect = discord.HTTPException(MagicMock(status=500, reason="Server Error"), "x")
+    bot.get_channel = lambda channel_id: channel if channel_id == CHANNEL_ID else None
+
+    await cog.event_loop.coro(cog)
+    stored = await event_service.get_event(db, event.id)
+    assert stored is not None and stored.status == event_service.STATUS_CLOSED
+    assert stored.display_pending is True
+
+    channel.fetch_message.side_effect = None
+    await cog.event_loop.coro(cog)
+    stored = await event_service.get_event(db, event.id)
+    assert stored is not None and stored.display_pending is False
+
+
+async def test_manual_reminder_has_cooldown_and_rejects_started_or_cancelled(bot, db):
+    cog = _cog(bot)
+    event = await _setup_event(db, minutes=30)
+    await event_service.set_rsvp(db, event.id, MEMBER_ID, "going")
+    channel = _channel(CHANNEL_ID, sent_message_id=MESSAGE_ID)
+    bot.get_channel = lambda channel_id: channel if channel_id == CHANNEL_ID else None
+    guild = _guild([])
+    author = _member(HOST_ID)
+
+    first = await cog.web_remind(GUILD_ID, event.id)
+    assert first["ok"] is True
+    # 直後の再送はコマンド・Web のどちらも拒否される。
+    second = await cog.web_remind(GUILD_ID, event.id)
+    assert second["ok"] is False and "5 分以内" in second["reason"]
+
+    ctx = _ctx(guild=guild, channel=channel, author=author)
+    await cog.remind_command.callback(cog, ctx, str(event.id))
+    assert "送信できません" in ctx.reply.await_args.kwargs["embed"].title
+    assert "5 分以内" in (ctx.reply.await_args.kwargs["embed"].description or "")
+
+    # 開始時刻を過ぎたイベントには送れない。
+    started = await _setup_event(db, message_id=MESSAGE_ID + 5, minutes=30)
+    await _make_started(db, started.id)
+    blocked = await cog.web_remind(GUILD_ID, started.id)
+    assert blocked["ok"] is False and "開始時刻" in blocked["reason"]
+
+    # 中止済みにも送れない。
+    cancelled_event = await _setup_event(db, message_id=MESSAGE_ID + 6, minutes=30)
+    await event_service.cancel_event(db, cancelled_event.id, by_id=HOST_ID)
+    cancelled = await cog.web_remind(GUILD_ID, cancelled_event.id)
+    assert cancelled["ok"] is False and "中止" in cancelled["reason"]
+
+
+async def test_edit_command_notifies_promoted_waitlist(bot, db):
+    cog = _cog(bot)
+    event = await _setup_event(db, capacity=1)
+    await event_service.set_rsvp(db, event.id, 11, "going")
+    await event_service.set_rsvp(db, event.id, 12, "going")
+    promoted_user = MagicMock()
+    promoted_user.send = AsyncMock()
+    bot.get_user = lambda user_id: promoted_user if user_id == 12 else None
+    bot.get_channel = lambda channel_id: None
+    bot.fetch_channel = AsyncMock(side_effect=discord.NotFound(MagicMock(status=404, reason="Not Found"), "x"))
+    guild = _guild([])
+    channel = _channel(CHANNEL_ID, sent_message_id=MESSAGE_ID)
+    author = _member(HOST_ID)
+
+    ctx = _ctx(guild=guild, channel=channel, author=author)
+    await cog.edit_command.callback(cog, ctx, str(event.id), capacity=2)
+    assert "変更しました" in ctx.reply.await_args.kwargs["embed"].title
+    assert "1 人を繰り上げました" in (ctx.reply.await_args.kwargs["embed"].description or "")
+    promoted_user.send.assert_awaited_once()
+    assert await event_service.attendees(db, event.id, "going") == [11, 12]
+
+
+async def test_toggle_command_records_correct_before_state(bot, db):
+    cog = _cog(bot)
+    await audit_service.save_config(db, GUILD_ID, enabled=True, log_channel_id=555, record_content=False, updated_by=1)
+    guild = _guild([])
+    channel = _channel(CHANNEL_ID)
+    author = _member(HOST_ID)
+    ctx = _ctx(guild=guild, channel=channel, author=author)
+    await cog.toggle_command.callback(cog, ctx, None)
+    cursor = await db.conn.execute(
+        "SELECT detail FROM audit_log_events WHERE guild_id = ? AND event_type = 'event_admin_action' ORDER BY id DESC LIMIT 1",
+        (GUILD_ID,),
+    )
+    row = await cursor.fetchone()
+    await cursor.close()
+    assert row is not None and "OFF → ON" in str(row["detail"])

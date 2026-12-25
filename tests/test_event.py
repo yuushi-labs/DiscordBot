@@ -276,10 +276,10 @@ async def test_update_event_and_revision(db):
     await event_service.set_rsvp(db, event.id, 10, "going", now=NOW)
     await event_service.set_rsvp(db, event.id, 11, "going", now=NOW)
 
-    unchanged = await event_service.update_event(db, event.id, now=NOW)
-    assert unchanged.revision == event.revision
+    unchanged, promoted = await event_service.update_event(db, event.id, now=NOW)
+    assert unchanged.revision == event.revision and promoted == []
 
-    updated = await event_service.update_event(
+    updated, _ = await event_service.update_event(
         db,
         event.id,
         title="新しい名前",
@@ -300,7 +300,7 @@ async def test_update_event_and_revision(db):
     with pytest.raises(event_service.EventError):
         await event_service.update_event(db, event.id, capacity=1, now=NOW)
     # 説明は空文字で消せる。
-    cleared = await event_service.update_event(db, event.id, description="", now=NOW)
+    cleared, _ = await event_service.update_event(db, event.id, description="", now=NOW)
     assert cleared.description == ""
     # 楽観ロック。
     with pytest.raises(event_service.EventError):
@@ -416,5 +416,110 @@ async def test_update_starts_at_resets_reminded_at(db):
     event = await _create(db, message_id=None, starts_at=_future(30), reminder_minutes=15)
     await event_service.claim_reminder(db, event.id, now=NOW + timedelta(minutes=20))
     assert (await event_service.get_event(db, event.id)).reminded_at is not None  # type: ignore[union-attr]
-    moved = await event_service.update_event(db, event.id, starts_at=_future(300), now=NOW + timedelta(minutes=20))
+    moved, _ = await event_service.update_event(db, event.id, starts_at=_future(300), now=NOW + timedelta(minutes=20))
     assert moved.reminded_at is None
+
+
+async def test_waitlist_order_is_by_time_joined_not_first_rsvp(db):
+    """maybe で先に登録していた人が、满員後に参加へ変えても待ち行列の先頭には割り込めない。"""
+    await _enable(db)
+    event = await _create(db, capacity=1, message_id=None)
+    early = datetime(2026, 12, 25, 12, 0, tzinfo=UTC)
+    await event_service.set_rsvp(db, event.id, 10, "going", now=early)
+    await event_service.set_rsvp(db, event.id, 11, "maybe", now=early + timedelta(minutes=1))
+    # 11 は先に maybe だったが、待ち行列には 12 のほうが先に並ぶ。
+    await event_service.set_rsvp(db, event.id, 12, "going", now=early + timedelta(minutes=2))
+    joined = await event_service.set_rsvp(db, event.id, 11, "going", now=early + timedelta(minutes=3))
+    assert joined.state == "waitlist"
+    assert joined.position == 2  # 12 の後ろ
+    assert await event_service.attendees(db, event.id, "waitlist") == [12, 11]
+
+    # 10 が抜けると、先に待っていた 12 が繰り上がる。
+    left = await event_service.set_rsvp(db, event.id, 10, "cancel", now=early + timedelta(minutes=4))
+    assert left.promoted == [12]
+    assert await event_service.attendees(db, event.id, "going") == [12]
+    assert await event_service.attendees(db, event.id, "waitlist") == [11]
+
+    # 待ち行列にいる人が取り消して並び直すと、末尾になる。
+    await event_service.set_rsvp(db, event.id, 13, "going", now=early + timedelta(minutes=5))
+    assert await event_service.attendees(db, event.id, "waitlist") == [11, 13]
+    await event_service.set_rsvp(db, event.id, 11, "cancel", now=early + timedelta(minutes=6))
+    await event_service.set_rsvp(db, event.id, 11, "going", now=early + timedelta(minutes=7))
+    assert await event_service.attendees(db, event.id, "waitlist") == [13, 11]
+
+
+async def test_raising_capacity_or_unlimited_promotes_waitlist(db):
+    """定員を増やした・無制限にしたときは待ち行列を古い順に繰り上げて返す。"""
+    await _enable(db)
+    event = await _create(db, capacity=1, message_id=None)
+    now = NOW
+    await event_service.set_rsvp(db, event.id, 10, "going", now=now)
+    await event_service.set_rsvp(db, event.id, 11, "going", now=now + timedelta(seconds=1))
+    await event_service.set_rsvp(db, event.id, 12, "going", now=now + timedelta(seconds=2))
+
+    raised, promoted = await event_service.update_event(db, event.id, capacity=2, now=now + timedelta(minutes=1))
+    assert promoted == [11]
+    assert await event_service.attendees(db, event.id, "going") == [10, 11]
+    assert await event_service.attendees(db, event.id, "waitlist") == [12]
+    assert raised.capacity == 2
+
+    unlimited, promoted_all = await event_service.update_event(db, event.id, capacity=0, now=now + timedelta(minutes=2))
+    assert promoted_all == [12]
+    assert await event_service.attendees(db, event.id, "waitlist") == []
+    assert unlimited.capacity == 0
+    assert await event_service.update_event(db, event.id, capacity=0, now=now)  # 変化なしは空
+
+
+async def test_list_events_keeps_upcoming_after_many_past_events(db):
+    """過去のイベントが 50 件を超えても、これから始まるイベントは一覧に残る。"""
+    await _enable(db)
+    base = NOW - timedelta(days=60)
+    for index in range(60):
+        started = base + timedelta(hours=index)
+        past = await _create(
+            db,
+            message_id=1000 + index,
+            title=f"過去{index}",
+            starts_at=started.isoformat(),
+            now=started - timedelta(hours=2),
+        )
+        await event_service.close_event(db, past.id, now=started + timedelta(minutes=1))
+    upcoming = await _create(db, message_id=2000, title="未来のイベント", starts_at=_future(120), now=NOW)
+    listed = await event_service.list_events(db, 2, limit=5, now=NOW)
+    assert listed[0].id == upcoming.id
+    assert len(listed) == 5
+    # 過去分は新しい順に並ぶ。
+    assert listed[1].title == "過去59"
+    summary = await event_service.summary(db, 2, now=NOW)
+    assert summary.total == 61
+    assert summary.upcoming == 1
+    assert summary.open == 1
+
+
+async def test_reminder_progress_and_display_pending_helpers(db):
+    await _enable(db)
+    event = await _create(db, message_id=None, starts_at=_future(30))
+    assert event.reminder_sent_count == 0 and event.display_pending is False
+    assert await event_service.advance_reminder_progress(db, event.id, 20) == 20
+    assert await event_service.advance_reminder_progress(db, event.id, 5) == 25
+    await event_service.reset_reminder_progress(db, event.id)
+    assert (await event_service.get_event(db, event.id)).reminder_sent_count == 0  # type: ignore[union-attr]
+
+    closed = await event_service.close_event(db, event.id, now=NOW)
+    assert closed is not None and closed.display_pending is True
+    pending = await event_service.pending_display_events(db)
+    assert [item.id for item in pending] == [event.id]
+    await event_service.clear_display_pending(db, event.id)
+    assert await event_service.pending_display_events(db) == []
+    assert (await event_service.get_event(db, event.id)).display_pending is False  # type: ignore[union-attr]
+
+
+async def test_settings_flip_enabled_is_atomic(db):
+    await event_service.save_settings(db, 2, enabled=False)
+    flipped, changes = await event_service.save_settings(db, 2, flip_enabled=True)
+    assert flipped.enabled is True
+    assert changes["enabled"] == {"old": False, "new": True}
+    flipped2, _ = await event_service.save_settings(db, 2, flip_enabled=True)
+    assert flipped2.enabled is False
+    with pytest.raises(event_service.EventError):
+        await event_service.save_settings(db, 2, enabled=True, flip_enabled=True)

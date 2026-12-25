@@ -1651,8 +1651,11 @@ CREATE INDEX IF NOT EXISTS idx_verify_web_requests_guild_requested
 #   `starts_at` は UTC の ISO 8601。`capacity` は定員（0 = 無制限）。`status` は
 #   `open`（受付中）/ `closed`（締切・開始時刻の経過で自動）/ `cancelled`（中止）。
 #   `reminded_at` は開始前リマインドを送った時刻（1 回だけ送るための目印。開始時刻を変えたら
-#   未送信に戻す）。`revision` は変更のたびに +1 する楽観ロックの世代（Web とコマンドの同時編集を
-#   検知する）。`cancelled_at` / `cancelled_by` は中止した時刻と実行者。
+#   未送信に戻す）。`reminder_sent_count` は分割送信したリマインドのうち、先頭から何人の参加者に
+#   送り終えたか（2000 文字を超える大人数イベントの途中失敗で、送信済みの人を重ねてメンション
+#   しないための進捗）。`display_pending` は募集メッセージの表示更新が失敗して未反映の印（20 秒ごとの
+#   ループが成功するまで再試行する）。`revision` は変更のたびに +1 する楽観ロックの世代（Web と
+#   コマンドの同時編集を検知する）。`cancelled_at` / `cancelled_by` は中止した時刻と実行者。
 # - `event_rsvps` は 1 イベント × 1 人 1 行。`state` は `going`（参加）/ `maybe`（仮参加）/
 #   `waitlist`（定員超過のキャンセル待ち）。定員に空きができたら `created_at` の古い順に
 #   1 人ずつ `going` へ繰り上げる。
@@ -1678,6 +1681,8 @@ CREATE TABLE IF NOT EXISTS events (
     starts_at        TEXT    NOT NULL,
     capacity         INTEGER NOT NULL DEFAULT 0,
     reminder_minutes INTEGER NOT NULL DEFAULT 15,
+    reminder_sent_count INTEGER NOT NULL DEFAULT 0,
+    display_pending  INTEGER NOT NULL DEFAULT 0,
     status           TEXT    NOT NULL DEFAULT 'open',
     reminded_at      TEXT,
     closed_at        TEXT,

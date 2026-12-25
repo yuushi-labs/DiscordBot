@@ -99,6 +99,8 @@ class Event:
     starts_at: str
     capacity: int
     reminder_minutes: int
+    reminder_sent_count: int = 0
+    display_pending: bool = False
     status: str = STATUS_OPEN
     reminded_at: str | None = None
     closed_at: str | None = None
@@ -298,6 +300,8 @@ def _row_to_event(row: Any) -> Event:
         starts_at=str(row["starts_at"]),
         capacity=int(row["capacity"]),
         reminder_minutes=int(row["reminder_minutes"]),
+        reminder_sent_count=int(row["reminder_sent_count"] or 0),
+        display_pending=bool(row["display_pending"]),
         status=str(row["status"]),
         reminded_at=str(row["reminded_at"]) if row["reminded_at"] else None,
         closed_at=str(row["closed_at"]) if row["closed_at"] else None,
@@ -339,12 +343,19 @@ async def save_settings(
     guild_id: int,
     *,
     enabled: bool | None = None,
+    flip_enabled: bool = False,
     reminder_minutes: Any = None,
     timezone: Any = None,
     updated_by: int | None = None,
     expected_revision: Any = None,
 ) -> tuple[EventSettings, dict[str, dict[str, Any]]]:
-    """設定を部分更新する（upsert）。戻り値は（新しい設定, 変わった項目）。"""
+    """設定を部分更新する（upsert）。戻り値は（新しい設定, 変わった項目）。
+
+    `flip_enabled=True`（`enabled` は None）は、トランザクション内で読んだ最新の値の反転を書く
+    （同時に 2 人が切り替えても片方の反転が消えない）。`enabled` と同時には指定できない。
+    """
+    if flip_enabled and enabled is not None:
+        raise EventError("ON/OFF の指定と反転は同時にできません。")
     if enabled is not None and not isinstance(enabled, bool):
         raise EventError("イベント募集の ON/OFF は True / False で指定してください。")
     new_reminder = clean_reminder_minutes(reminder_minutes) if reminder_minutes is not None else None
@@ -355,7 +366,7 @@ async def save_settings(
         row = await _read_settings_row(conn, guild_id)
         current = _row_to_settings(row) if row is not None else EventSettings(guild_id=int(guild_id))
         _check_revision(current.revision, expected_revision)
-        target_enabled = current.enabled if enabled is None else enabled
+        target_enabled = not current.enabled if flip_enabled else (current.enabled if enabled is None else enabled)
         target_reminder = current.reminder_minutes if new_reminder is None else new_reminder
         target_timezone = current.timezone if new_timezone is None else new_timezone
         changes: dict[str, dict[str, Any]] = {}
@@ -511,18 +522,6 @@ async def get_event_by_message(db: Database, message_id: int) -> Event | None:
     return _row_to_event(row) if row is not None else None
 
 
-def _ordered(events: list[Event], now: datetime) -> list[Event]:
-    """これから始まるものを開始が近い順、終わったものを新しい順に並べる。"""
-    upcoming: list[Event] = []
-    past: list[Event] = []
-    for event in events:
-        start = timeutil.parse_datetime(event.starts_at)
-        (upcoming if start is not None and start > now else past).append(event)
-    upcoming.sort(key=lambda item: item.starts_at)
-    past.sort(key=lambda item: item.starts_at, reverse=True)
-    return upcoming + past
-
-
 async def list_events(
     db: Database,
     guild_id: int,
@@ -531,33 +530,51 @@ async def list_events(
     include_cancelled: bool = True,
     now: Any = None,
 ) -> list[Event]:
-    """ギルドのイベントを返す（これから始まるものが先・開始が近い順）。"""
-    sql = "SELECT * FROM events WHERE guild_id = ?"
-    if not include_cancelled:
-        sql += " AND status != 'cancelled'"
-    sql += " ORDER BY starts_at ASC LIMIT ?"
+    """ギルドのイベントを返す（これから始まるものが先・開始が近い順、残り枠に最近の終了分）。
+
+    表示件数の上限は**これから始まるもの**に先に当てる（過去のイベントが上限を埋めても
+    新しいイベントが一覧から消えない）。過去分は開始が新しい順に残りの枠へ入れる。
+    """
+    wanted = clamp_limit(limit, default=MAX_EVENT_LIST, maximum=200)
+    current = _moment(now)
+    threshold = _iso(current)
+    status_filter = "" if include_cancelled else " AND status != 'cancelled'"
     async with db.read() as conn:
-        cursor = await conn.execute(sql, (int(guild_id), clamp_limit(limit, default=MAX_EVENT_LIST, maximum=200)))
-        rows = list(await cursor.fetchall())
+        cursor = await conn.execute(
+            f"SELECT * FROM events WHERE guild_id = ? AND starts_at > ?{status_filter} ORDER BY starts_at ASC LIMIT ?",  # noqa: S608 - 固定の条件だけ
+            (int(guild_id), threshold, wanted),
+        )
+        upcoming = [_row_to_event(row) for row in await cursor.fetchall()]
         await cursor.close()
-    return _ordered([_row_to_event(row) for row in rows], _moment(now))
+        remaining = wanted - len(upcoming)
+        past: list[Event] = []
+        if remaining > 0:
+            cursor = await conn.execute(
+                f"SELECT * FROM events WHERE guild_id = ? AND starts_at <= ?{status_filter} ORDER BY starts_at DESC LIMIT ?",  # noqa: S608 - 固定の条件だけ
+                (int(guild_id), threshold, remaining),
+            )
+            past = [_row_to_event(row) for row in await cursor.fetchall()]
+            await cursor.close()
+    return upcoming + past
 
 
 async def summary(db: Database, guild_id: int, *, now: Any = None) -> EventSummary:
-    """Web 画面向けの件数（全件・受付中・これから始まるもの）。"""
-    events = await list_events(db, guild_id, limit=200, include_cancelled=True, now=now)
-    current = _moment(now)
-    upcoming = sum(
-        1
-        for event in events
-        if event.status != STATUS_CANCELLED
-        and (moment := timeutil.parse_datetime(event.starts_at)) is not None
-        and moment > current
-    )
+    """Web 画面向けの件数（全件・受付中・これから始まるもの）。上限に左右されない集計で数える。"""
+    threshold = _iso(_moment(now))
+    async with db.read() as conn:
+        cursor = await conn.execute(
+            "SELECT COUNT(*) AS total,"
+            " SUM(CASE WHEN status = ? THEN 1 ELSE 0 END) AS open_total,"
+            " SUM(CASE WHEN status != ? AND starts_at > ? THEN 1 ELSE 0 END) AS upcoming"
+            " FROM events WHERE guild_id = ?",
+            (STATUS_OPEN, STATUS_CANCELLED, threshold, int(guild_id)),
+        )
+        row = await cursor.fetchone()
+        await cursor.close()
     return EventSummary(
-        total=len(events),
-        open=sum(1 for event in events if event.status == STATUS_OPEN),
-        upcoming=upcoming,
+        total=int(row["total"] or 0) if row is not None else 0,
+        open=int(row["open_total"] or 0) if row is not None else 0,
+        upcoming=int(row["upcoming"] or 0) if row is not None else 0,
     )
 
 
@@ -572,10 +589,15 @@ async def update_event(
     reminder_minutes: Any = _UNSET,
     now: Any = None,
     expected_revision: Any = None,
-) -> Event:
-    """受付中のイベントを変更する（変更した項目を返す）。"""
+) -> tuple[Event, list[int]]:
+    """受付中のイベントを変更する。戻り値は（更新後のイベント, 繰り上がった人数の ID）。
+
+    定員を増やした・無制限にしたときは、空いた枠へキャンセル待ちの古い順に繰り上げる
+    （呼び出し側が DM を送る）。開始時刻を変えたらリマインドは未送信・進捗 0 に戻す。
+    """
     current = _moment(now)
     now_iso = _iso(current)
+    promoted: list[int] = []
     async with db.transaction() as conn:
         cursor = await conn.execute("SELECT * FROM events WHERE id = ?", (int(event_id),))
         row = await cursor.fetchone()
@@ -609,17 +631,19 @@ async def update_event(
         if new_reminder != event.reminder_minutes:
             changes["reminder_minutes"] = {"old": event.reminder_minutes, "new": new_reminder}
         if not changes:
-            return event
+            return event, promoted
         counts = await _count_states(conn, event.id)
         if new_capacity > 0 and new_capacity < counts[RSVP_GOING]:
             raise EventError(f"定員は現在の参加者（{counts[RSVP_GOING]} 人）以上にしてください。")
-        # 開始時刻を変えたら、新しい開始時刻に合わせてリマインドを送り直す。
-        reminded_at = None if "starts_at" in changes else event.reminded_at
+        # 開始時刻を変えたら、新しい開始時刻に合わせてリマインドを送り直す（進捗も戻す）。
+        resets_reminder = "starts_at" in changes
+        reminded_at = None if resets_reminder else event.reminded_at
+        sent_count = 0 if resets_reminder else event.reminder_sent_count
         await conn.execute(
             """
             UPDATE events
             SET title = ?, description = ?, starts_at = ?, capacity = ?, reminder_minutes = ?,
-                reminded_at = ?, updated_at = ?, revision = revision + 1
+                reminded_at = ?, reminder_sent_count = ?, display_pending = 1, updated_at = ?, revision = revision + 1
             WHERE id = ?
             """,
             (
@@ -629,13 +653,17 @@ async def update_event(
                 int(new_capacity),
                 int(new_reminder),
                 reminded_at,
+                int(sent_count),
                 now_iso,
                 int(event_id),
             ),
         )
+        if "capacity" in changes:
+            # 定員を増やした・無制限にしたときは、空いた枠へキャンセル待ちを繰り上げる。
+            promoted = await _promote_waitlist(conn, event.id, int(new_capacity), now_iso)
     updated = await get_event(db, event_id)
     assert updated is not None
-    return updated
+    return updated, promoted
 
 
 async def close_event(
@@ -658,7 +686,8 @@ async def close_event(
         if event.status != STATUS_OPEN:
             return event
         await conn.execute(
-            "UPDATE events SET status = ?, closed_at = ?, updated_at = ?, revision = revision + 1 WHERE id = ?",
+            "UPDATE events SET status = ?, closed_at = ?, display_pending = 1, updated_at = ?, revision = revision + 1"
+            " WHERE id = ?",
             (STATUS_CLOSED, now_iso, now_iso, int(event_id)),
         )
     return await get_event(db, event_id)
@@ -687,7 +716,8 @@ async def cancel_event(
         await conn.execute(
             """
             UPDATE events
-            SET status = ?, cancelled_at = ?, cancelled_by = ?, updated_at = ?, revision = revision + 1
+            SET status = ?, cancelled_at = ?, cancelled_by = ?, display_pending = 1, updated_at = ?,
+                revision = revision + 1
             WHERE id = ?
             """,
             (STATUS_CANCELLED, now_iso, int(by_id) if by_id is not None else None, now_iso, int(event_id)),
@@ -729,13 +759,11 @@ def _to_counts(raw: dict[str, int]) -> RsvpCounts:
 
 
 async def _promote_waitlist(conn: Any, event_id: int, capacity: int, now_iso: str) -> list[int]:
-    """定員に空きがある限り、キャンセル待ちの古い順に `going` へ繰り上げる。"""
+    """定員に空きがある限り、キャンセル待ちの古い順に `going` へ繰り上げる（`capacity=0` は全員）。"""
     promoted: list[int] = []
-    if capacity <= 0:
-        return promoted
     while True:
         counts = await _count_states(conn, event_id)
-        if counts[RSVP_GOING] >= capacity:
+        if capacity > 0 and counts[RSVP_GOING] >= capacity:
             break
         cursor = await conn.execute(
             """
@@ -776,6 +804,15 @@ async def _waitlist_position(conn: Any, event_id: int, user_id: int) -> int | No
     return None
 
 
+async def _has_waitlist(conn: Any, event_id: int) -> bool:
+    cursor = await conn.execute(
+        "SELECT 1 FROM event_rsvps WHERE event_id = ? AND state = ? LIMIT 1", (int(event_id), RSVP_WAITLIST)
+    )
+    found = await cursor.fetchone() is not None
+    await cursor.close()
+    return found
+
+
 async def set_rsvp(
     db: Database,
     event_id: int,
@@ -787,6 +824,9 @@ async def set_rsvp(
     """参加状態を変える（`action` は `going` / `maybe` / `cancel`）。
 
     定員に空きができたらキャンセル待ちを古い順に繰り上げ、`promoted` で返す。
+    キャンセル待ちは**並んだ時刻**（`created_at`）の古い順で、途中から待ち行列に加わった人が
+    以前の参加時刻で先頭に割り込むことはない。空きがあっても待ち行列が残っている間は、
+    後から来た「参加」を先に通さず待ち行列の先頭へ繰り上げる。
     """
     if action not in ACTIONS:
         raise EventError(f"参加の操作が不正です: {action}")
@@ -825,36 +865,50 @@ async def set_rsvp(
             )
             counts = _to_counts(await _count_states(conn, event.id))
             return RsvpResult(code=RESULT_LEFT, promoted=promoted, counts=counts)
+
+        promoted_all: list[int] = []
         if action == ACTION_GOING:
             if existing_state == RSVP_GOING:
                 return RsvpResult(
                     code=RESULT_ALREADY, state=RSVP_GOING, counts=_to_counts(await _count_states(conn, event.id))
                 )
             raw_counts = await _count_states(conn, event.id)
-            target_state = (
-                RSVP_GOING if event.capacity == 0 or raw_counts[RSVP_GOING] < event.capacity else RSVP_WAITLIST
-            )
+            room = event.capacity == 0 or raw_counts[RSVP_GOING] < event.capacity
+            if room:
+                # 先に待ち行列の先頭を空きへ繰り上げる（既存の待ちがあればそちらが優先）。
+                promoted_all = await _promote_waitlist(conn, event.id, event.capacity, now_iso)
+            if existing_state == RSVP_WAITLIST and int(user_id) in promoted_all:
+                # 押し直した本人が先頭で繰り上がった。追加の書き込みは要らない。
+                counts = _to_counts(await _count_states(conn, event.id))
+                return RsvpResult(code=RESULT_OK, state=RSVP_GOING, promoted=promoted_all, counts=counts)
+            raw_counts = await _count_states(conn, event.id)
+            room = event.capacity == 0 or raw_counts[RSVP_GOING] < event.capacity
+            target_state = RSVP_GOING if room and not await _has_waitlist(conn, event.id) else RSVP_WAITLIST
         else:
             target_state = RSVP_MAYBE
-        created_at = str(existing["created_at"]) if existing is not None else now_iso
+
+        # キャンセル待ちに新しく並ぶときは、並んだ時刻を基準にする（以前の参加時刻で先頭に
+        # 割り込ませない）。すでにキャンセル待ちの人が押し直すときは元の順番を保つ。
+        rejoin_waitlist = target_state == RSVP_WAITLIST and existing_state != RSVP_WAITLIST
+        created_at = now_iso if rejoin_waitlist or existing is None else str(existing["created_at"])
         await conn.execute(
             """
             INSERT INTO event_rsvps (event_id, user_id, state, created_at, updated_at)
             VALUES (?, ?, ?, ?, ?)
             ON CONFLICT(event_id, user_id) DO UPDATE SET
                 state = excluded.state,
+                created_at = excluded.created_at,
                 updated_at = excluded.updated_at
             """,
             (int(event.id), int(user_id), target_state, created_at, now_iso),
         )
-        promoted_users: list[int] = []
         if existing_state == RSVP_GOING and target_state != RSVP_GOING:
             # 参加から仮参加に変えて空いた枠は、キャンセル待ちの人へ譲る。
-            promoted_users = await _promote_waitlist(conn, event.id, event.capacity, now_iso)
+            promoted_all = [*promoted_all, *await _promote_waitlist(conn, event.id, event.capacity, now_iso)]
         result_counts = _to_counts(await _count_states(conn, event.id))
         position = await _waitlist_position(conn, event.id, user_id) if target_state == RSVP_WAITLIST else None
         return RsvpResult(
-            code=RESULT_OK, state=target_state, promoted=promoted_users, counts=result_counts, position=position
+            code=RESULT_OK, state=target_state, promoted=promoted_all, counts=result_counts, position=position
         )
 
 
@@ -969,6 +1023,39 @@ async def mark_reminded(db: Database, event_id: int, *, now: Any = None) -> None
     )
 
 
+async def advance_reminder_progress(db: Database, event_id: int, count: int) -> int:
+    """分割送信したリマインドの進捗（先頭から送り終えた人数）を `count` 人ぶん進める。"""
+    step = max(1, int(count))
+    await db.write(
+        "UPDATE events SET reminder_sent_count = reminder_sent_count + ? WHERE id = ?",
+        (step, int(event_id)),
+    )
+    event = await get_event(db, event_id)
+    return event.reminder_sent_count if event is not None else 0
+
+
+async def reset_reminder_progress(db: Database, event_id: int) -> None:
+    """手動送信の前にリマインドの進捗を 0 に戻す（全員へ送り直す）。"""
+    await db.write("UPDATE events SET reminder_sent_count = 0 WHERE id = ?", (int(event_id),))
+
+
+async def clear_display_pending(db: Database, event_id: int) -> None:
+    """募集メッセージの表示更新が成功したら未反映の印を下ろす。"""
+    await db.write("UPDATE events SET display_pending = 0 WHERE id = ?", (int(event_id),))
+
+
+async def pending_display_events(db: Database, *, limit: int = 20) -> list[Event]:
+    """表示更新が失敗して未反映のままのイベント（次の周期で再試行する）。"""
+    wanted = max(1, min(int(limit), 200))
+    async with db.read() as conn:
+        cursor = await conn.execute(
+            "SELECT * FROM events WHERE display_pending = 1 ORDER BY updated_at ASC LIMIT ?", (wanted,)
+        )
+        rows = list(await cursor.fetchall())
+        await cursor.close()
+    return [_row_to_event(row) for row in rows]
+
+
 async def close_due(db: Database, *, now: Any = None, limit: int = CLOSE_DUE_LIMIT) -> list[Event]:
     """開始時刻を過ぎた受付中のイベントを締め切る（変更したイベントを返す）。"""
     current = _moment(now)
@@ -988,7 +1075,8 @@ async def close_due(db: Database, *, now: Any = None, limit: int = CLOSE_DUE_LIM
                 continue
             result = await conn.execute(
                 """
-                UPDATE events SET status = ?, closed_at = ?, updated_at = ?, revision = revision + 1
+                UPDATE events SET status = ?, closed_at = ?, display_pending = 1, updated_at = ?,
+                    revision = revision + 1
                 WHERE id = ? AND status = ?
                 """,
                 (STATUS_CLOSED, now_iso, now_iso, event.id, STATUS_OPEN),
