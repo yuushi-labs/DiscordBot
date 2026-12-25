@@ -31,7 +31,7 @@
         </label>
         {% endif %}
         {% if session %}
-        {% set feature_pages = ('logging', 'filter', 'levels', 'starboard', 'sticky', 'stickyroles', 'backup', 'verify', 'tempvoice', 'counters', 'invites', 'roles', 'tags', 'autorespond', 'giveaway', 'announce', 'warn', 'radar', 'suggestions', 'audit') %}
+        {% set feature_pages = ('logging', 'filter', 'levels', 'starboard', 'sticky', 'stickyroles', 'backup', 'verify', 'tempvoice', 'counters', 'invites', 'roles', 'tags', 'autorespond', 'giveaway', 'event', 'announce', 'warn', 'radar', 'suggestions', 'audit') %}
         <details class="nav-drawer">
           <summary class="nav-drawer-btn" aria-label="メニューを開く">
             <span aria-hidden="true">☰</span>
@@ -70,7 +70,7 @@
                     data-guild-search
                     autocomplete="off"
                   />
-                  {% set tab = active if active in ('settings', 'features', 'antiraid', 'welcome', 'rolepanel', 'tickets', 'analytics', 'logs', 'logging', 'filter', 'levels', 'starboard', 'sticky', 'stickyroles', 'backup', 'verify', 'tempvoice', 'counters', 'invites', 'roles', 'tags', 'autorespond', 'giveaway', 'announce', 'warn', 'radar', 'suggestions', 'audit') else 'settings' %}
+                  {% set tab = active if active in ('settings', 'features', 'antiraid', 'welcome', 'rolepanel', 'tickets', 'analytics', 'logs', 'logging', 'filter', 'levels', 'starboard', 'sticky', 'stickyroles', 'backup', 'verify', 'tempvoice', 'counters', 'invites', 'roles', 'tags', 'autorespond', 'giveaway', 'event', 'announce', 'warn', 'radar', 'suggestions', 'audit') else 'settings' %}
                   <ul class="server-list" data-guild-list>
                     {% for g in guilds %}
                     {% set icon = guild_icon_url(g.id, g.icon) %}

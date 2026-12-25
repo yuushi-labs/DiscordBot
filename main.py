@@ -36,6 +36,7 @@ if TYPE_CHECKING:
     from cogs.announce import Announce
     from cogs.antiraid import AntiRaid
     from cogs.counters import Counters
+    from cogs.event import Event
     from cogs.giveaway import Giveaway
     from cogs.invites import Invites
     from cogs.levels import Levels
@@ -73,6 +74,7 @@ INITIAL_COGS: tuple[str, ...] = (
     "cogs.autorespond",
     "cogs.afk",
     "cogs.giveaway",
+    "cogs.event",
     "cogs.announce",
     "cogs.tools",
     "cogs.info",
@@ -456,6 +458,48 @@ async def web_action(bot: DiscordBot, name: str, payload: dict[str, Any]) -> dic
         if name == "giveaway.end":
             return await giveaway.web_end(guild_id, message_id, actor_id=actor_id, actor_name=actor_name)
         return await giveaway.web_reroll(guild_id, message_id, actor_id=actor_id, actor_name=actor_name)
+
+    if name in {"event.create", "event.close", "event.cancel", "event.remind"}:
+        event_cog = cast("Event", bot.get_cog("Event"))
+        if event_cog is None:
+            raise RuntimeError("イベント募集の Cog が読み込まれていません。")
+        actor_id = payload.get("actor_id")
+        actor_name = payload.get("actor_name")
+        if name == "event.create":
+            reminder_value = payload.get("reminder_minutes")
+            return await event_cog.web_create(
+                guild_id,
+                channel_id=int(payload.get("channel_id") or 0),
+                title=str(payload.get("title") or ""),
+                starts_at=str(payload.get("starts_at") or ""),
+                capacity=int(payload.get("capacity") or 0),
+                reminder_minutes=int(reminder_value) if reminder_value not in (None, "") else None,
+                description=str(payload.get("description") or ""),
+                actor_id=actor_id,
+                actor_name=actor_name,
+            )
+        event_id = int(payload.get("event_id") or 0)
+        if not event_id:
+            return {"ok": False, "reason": "イベント ID が正しくありません。"}
+        if name == "event.close":
+            revision = payload.get("expected_revision")
+            return await event_cog.web_close(
+                guild_id,
+                event_id,
+                actor_id=actor_id,
+                actor_name=actor_name,
+                expected_revision=int(revision) if revision not in (None, "") else None,
+            )
+        if name == "event.cancel":
+            revision = payload.get("expected_revision")
+            return await event_cog.web_cancel(
+                guild_id,
+                event_id,
+                actor_id=actor_id,
+                actor_name=actor_name,
+                expected_revision=int(revision) if revision not in (None, "") else None,
+            )
+        return await event_cog.web_remind(guild_id, event_id, actor_id=actor_id, actor_name=actor_name)
 
     if name == "announce.test":
         announce = cast("Announce", bot.get_cog("Announce"))

@@ -17,7 +17,7 @@ from typing import Any
 
 import aiosqlite
 
-SCHEMA_VERSION = 45
+SCHEMA_VERSION = 46
 
 SCHEMA_V1 = """
 CREATE TABLE IF NOT EXISTS schema_version (
@@ -1640,6 +1640,75 @@ CREATE INDEX IF NOT EXISTS idx_verify_web_requests_guild_requested
 """
 
 
+# v46: イベント募集（RSVP / 定員・キャンセル待ち / 開始前リマインド — Step 3-⑪ 第 1 弾）。
+#
+# - `event_settings` はギルドごとに 1 件の opt-in 設定（既定 OFF）。`enabled` が OFF の間は
+#   イベントの作成と新規の参加を受け付けない（取消だけはできる）。`reminder_minutes` は
+#   既定の開始前リマインド（0 で無効・0〜1440 分）をギルドの既定値として持ち、イベントごとに
+#   上書きできる。`timezone` は入力された開始日時（タイムゾーンの無い文字列）を解釈する
+#   IANA 名（既定 `Asia/Tokyo`）。`revision` は設定を変更するたびに +1 する楽観ロックの世代。
+# - `events` は 1 イベント 1 行。`message_id` は募集を投稿したメッセージ（一意・NULL 許容）。
+#   `starts_at` は UTC の ISO 8601。`capacity` は定員（0 = 無制限）。`status` は
+#   `open`（受付中）/ `closed`（締切・開始時刻の経過で自動）/ `cancelled`（中止）。
+#   `reminded_at` は開始前リマインドを送った時刻（1 回だけ送るための目印。開始時刻を変えたら
+#   未送信に戻す）。`revision` は変更のたびに +1 する楽観ロックの世代（Web とコマンドの同時編集を
+#   検知する）。`cancelled_at` / `cancelled_by` は中止した時刻と実行者。
+# - `event_rsvps` は 1 イベント × 1 人 1 行。`state` は `going`（参加）/ `maybe`（仮参加）/
+#   `waitlist`（定員超過のキャンセル待ち）。定員に空きができたら `created_at` の古い順に
+#   1 人ずつ `going` へ繰り上げる。
+SCHEMA_V46 = """
+CREATE TABLE IF NOT EXISTS event_settings (
+    guild_id         INTEGER PRIMARY KEY,
+    enabled          INTEGER NOT NULL DEFAULT 0,
+    reminder_minutes INTEGER NOT NULL DEFAULT 15,
+    timezone         TEXT    NOT NULL DEFAULT 'Asia/Tokyo',
+    revision         INTEGER NOT NULL DEFAULT 0,
+    updated_at       TEXT    NOT NULL DEFAULT '',
+    updated_by       INTEGER
+);
+
+CREATE TABLE IF NOT EXISTS events (
+    id               INTEGER PRIMARY KEY AUTOINCREMENT,
+    guild_id         INTEGER NOT NULL,
+    channel_id       INTEGER NOT NULL,
+    message_id       INTEGER,
+    host_id          INTEGER NOT NULL,
+    title            TEXT    NOT NULL,
+    description      TEXT    NOT NULL DEFAULT '',
+    starts_at        TEXT    NOT NULL,
+    capacity         INTEGER NOT NULL DEFAULT 0,
+    reminder_minutes INTEGER NOT NULL DEFAULT 15,
+    status           TEXT    NOT NULL DEFAULT 'open',
+    reminded_at      TEXT,
+    closed_at        TEXT,
+    cancelled_at     TEXT,
+    cancelled_by     INTEGER,
+    created_at       TEXT    NOT NULL,
+    updated_at       TEXT    NOT NULL,
+    revision         INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE INDEX IF NOT EXISTS idx_events_guild
+    ON events (guild_id, starts_at);
+CREATE INDEX IF NOT EXISTS idx_events_status
+    ON events (status, starts_at);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_events_message_unique
+    ON events (message_id) WHERE message_id IS NOT NULL;
+
+CREATE TABLE IF NOT EXISTS event_rsvps (
+    event_id   INTEGER NOT NULL,
+    user_id    INTEGER NOT NULL,
+    state      TEXT    NOT NULL,
+    created_at TEXT    NOT NULL,
+    updated_at TEXT    NOT NULL,
+    PRIMARY KEY (event_id, user_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_event_rsvps_event_state
+    ON event_rsvps (event_id, state, created_at);
+"""
+
+
 MIGRATIONS: tuple[tuple[int, str], ...] = (
     (1, SCHEMA_V1),
     (2, SCHEMA_V2),
@@ -1686,6 +1755,7 @@ MIGRATIONS: tuple[tuple[int, str], ...] = (
     (43, SCHEMA_V43),
     (44, SCHEMA_V44),
     (45, SCHEMA_V45),
+    (46, SCHEMA_V46),
 )
 
 

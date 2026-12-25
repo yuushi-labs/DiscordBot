@@ -91,6 +91,7 @@ from web.routes.auth import create_router as create_auth_router
 from web.routes.autorespond import create_router as create_autorespond_router
 from web.routes.counters import create_router as create_counters_router
 from web.routes.engagement import create_router as create_engagement_router
+from web.routes.event import create_router as create_event_router
 from web.routes.features import create_router as create_features_router
 from web.routes.filter import create_router as create_filter_router
 from web.routes.giveaway import create_router as create_giveaway_router
@@ -341,6 +342,7 @@ def create_app(
     app.include_router(create_tags_router(deps))
     app.include_router(create_autorespond_router(deps))
     app.include_router(create_giveaway_router(deps))
+    app.include_router(create_event_router(deps))
     app.include_router(create_announce_router(deps))
     app.include_router(create_stickyroles_router(deps))
     app.include_router(create_filter_router(deps))

@@ -32,7 +32,7 @@
 | データ永続化 | SQLite（`.db` ファイルを `data/` ディレクトリ配下に保存。将来の Web ダッシュボードとの同時アクセスを見据え、WAL モードを前提） |
 
 
-- データ永続化は **SQLite** に確定。`data/` 配下の `.db` ファイル（例: `data/discordbot.db`）に保存し、Git 管理には含めない。テーブル設計・マイグレーションは `services/database.py`（`SCHEMA_VERSION = 45`・83 テーブル）に実装済みで、バックアップは `Database.backup_to()` の `VACUUM INTO` を使う。バックアップの自動実行（毎日 4:17・14 世代保持）と復旧手順の運用基準は決定済み（第 11 章 #5・`deploy/README.md`）。
+- データ永続化は **SQLite** に確定。`data/` 配下の `.db` ファイル（例: `data/discordbot.db`）に保存し、Git 管理には含めない。テーブル設計・マイグレーションは `services/database.py`（`SCHEMA_VERSION = 46`・86 テーブル）に実装済みで、バックアップは `Database.backup_to()` の `VACUUM INTO` を使う。バックアップの自動実行（毎日 4:17・14 世代保持）と復旧手順の運用基準は決定済み（第 11 章 #5・`deploy/README.md`）。
 
 - **複数プロセスからの読み書きを前提にする**: 将来、Bot プロセスと Web ダッシュボードが同じ `.db` ファイルを参照・更新するため、接続時に **`PRAGMA journal_mode=WAL;`** を設定する（読み取りが書き込みでブロックされにくく、Bot の応答を止めにくい）。合わせて `PRAGMA busy_timeout=5000;`（ミリ秒）を設定し、ロック待ちで即エラーにしない。
 - 非同期アクセスを前提とした設計にする。DB 操作は `services/` 層に閉じ込め、Discord のイベントループをブロックしない形で行う（`services/database.py` で `aiosqlite` を使用）。
@@ -2436,6 +2436,50 @@ Web ダッシュボードからの同じチェックリスト表示、機能ご�
   `web/routes/verify.py`・`web/templates/verify.html`・`web/templates/verify_web.html`。テストは `tests/test_verify_web.py`・
   `tests/test_database.py`・`tests/test_doc_sync.py`（更新）。
 
+### 9.39 第 35 弾（実装済み: イベント募集 — Step 3-⑪ 第 1 弾）
+
+他 Bot 比較研究（2026-12-24）の Step 3 ラスト 1 本。既存の抽選（`/giveaway`）・投票（`/poll`）・リマインダー（`/remind`）・定期アナウンス（`/announce`）と重複しない
+**最小で実用性の高い第 1 弾**として、参加ボタン付きのイベント募集（RSVP）・定員とキャンセル待ちの自動繰上げ・開始前リマインドを追加した。
+ギルドごとの**明示的な opt-in（既定 OFF・`event_settings.enabled`）**で、OFF の間は作成・新規の参加（`going` / `maybe`）を受け付けない
+（既存イベントの取り消しと、主催者・`manage_guild` による締切／中止はできる）。
+
+- **募集の作成**: `/event create <title> <starts_at> [capacity] [description] [channel] [reminder_minutes]`（ハイブリッド）。
+  実行したチャンネル（または指定チャンネル）に Embed＋ボタンを投稿する。**定員**は 0（無制限）または 1〜100 人、**説明**は 1000 文字まで、
+  **リマインド**は 0（なし）〜1440 分で、省略するとギルドの既定値。**開始日時**は `2026-12-26 21:00`（ギルドのタイムゾーン `event_settings.timezone`・既定 `Asia/Tokyo` で解釈）・
+  `2026/12/26 21:00`・全角数字・オフセット付き ISO 8601 を受け付け、現在より後（1 分以上の先）・1 年以内に限る。UTC の ISO 8601 で保存する。
+  同時に開催できるのはギルド 25 件・1 ホスト 5 件まで（受付中 `open` の件数）。誰でも作成できる（凸募集）が、変更・締切・中止・リマインドは**主催者か `manage_guild`** だけ。
+- **参加ボタン（永続 View `EventRsvpView`・`custom_id` は固定 `event:join` / `event:maybe` / `event:leave`）**:
+  対象はメッセージ ID から DB で引く（再起動しても動く）。状態は `going`（参加）/ `maybe`（仮参加）/ `waitlist`（キャンセル待ち）。
+  定員に達していれば新規の「参加」は `waitlist` に回して順番をエフェメラルで返す。`going` の人が取り消す・仮参加に変えると**空いた枠を `created_at` の古い順に 1 人ずつ `going` へ繰り上げ**、DM で知らせる（DM 拒否は黙ってスキップ）。
+  同じ人が押し直しても重複しない（`already`）。中止・締切・開始時刻を過ぎたイベント・無効化後の新規参加は拒否し、押下結果はすべてエフェメラル。
+  押下のたびに募集メッセージの Embed（人数・参加者・キャンセル待ち）をメッセージ単位のロックで更新する。
+- **締切・中止・編集・リマインド**: 開始時刻を過ぎた `open` のイベントは 20 秒ごとの `tasks.loop` が `closed` にする（メッセージも更新）。
+  `/event list`（これから始まるもの・開始が近い順）、`/event edit`（受付中のみ・変更したら revision +1・開始時刻を変えたらリマインドを未送信に戻す・定員を現在の参加者より少なくできない）、
+  `/event close`（受付中のみ）、`/event cancel`（**確認 Button** `event:cancel:confirm` / `event:cancel:abort`・状態は `view_states` に保存し `claim()` で二重実行を防ぐ・開いた本人だけ）、
+  `/event remind`（参加者に今すぐリマインド）。`/event status` / `/event toggle` / `/event reminder` / `/event timezone`（`manage_guild`）で設定を表示・変更できる。
+- **開始前リマインド**: `starts_at - reminder_minutes` を過ぎた未送信の `open` / `closed` イベントをループが拾い、`claim_reminder()` の条件付き UPDATE で
+  **1 回だけ送信権を取る**（再起動・二重起動でも二重送信しない）。参加者（`going`）だけを `<@id>` でメンションし、`AllowedMentions` は参加者のユーザーだけを許可（`roles=False`・`everyone=False`）。
+  参加者がいなければ送らずに記録だけする。送信に失敗したら送信権を戻して次の周期で再試行する。手動の `/event remind` は送り直せる。
+- **日時・表示の安全策**: 利用者由来の文字列（タイトル・説明）は Embed に入る前にメンションとマークダウンを無害化し、Embed の上限に収める。本文送信はすべて `allowed_mentions` を明示する。
+- **Discord コマンド**: `/event`（使い方）`/event create` `/event list` `/event edit` `/event close` `/event cancel` `/event remind` `/event status` `/event toggle` `/event reminder` `/event timezone`。
+  権限は `toggle` / `status` / `reminder` / `timezone` が `manage_guild`、`edit` / `close` / `cancel` / `remind` が主催者または `manage_guild`、作成・一覧は全員。
+  イベント ID の候補はオートコンプリートで出す。詳細監査ログ（ON のギルドのみ）は `event_admin_action` に記録する。
+- **Web ダッシュボード**（`/guilds/{id}/event`・機能設定の索引 `FEATURE_GROUPS` の「エンゲージメント」にも掲載）:
+  設定（ON/OFF・既定のリマインド 0〜1440 分・タイムゾーン（代表的な IANA 名から選ぶ）・`revision` 楽観ロック）、イベントの一覧（状態・開始・定員・参加/仮参加/キャンセル待ちの人数と参加者 ID・説明）、
+  作成フォーム（タイトル・開始日時・定員・リマインド・投稿先チャンネル（`bot_can_send` のテキストチャンネル）・説明）、各行の**受付を締め切る**（`revision` 必須）・**中止する**（`revision` 必須・確認ダイアログ）・**リマインドを送る**。
+  作成・締切・中止・リマインドは `bot_bridge` の操作ランナー（`main.web_action` の `event.create` / `event.close` / `event.cancel` / `event.remind`）で Cog の同じ処理を呼び、
+  Bot 未起動なら理由を表示して実行しない（設定の保存と一覧は Bot 未起動でも使える）。すべて CSRF・`write_guild_access()`・`manage_guild`（`can_manage_server`）・作成／操作の POST に IP 単位のレート制限（1 分 20 回）。
+  監査は `dashboard_audit_logs`（`event.update` / `event.create` / `event.close` / `event.cancel` / `event.remind`）と、詳細監査ログが ON のギルドでは `event_admin_action`。
+- **スキーマ v45→v46**: `event_settings`（ギルドごとの opt-in・既定のリマインド・タイムゾーン・`revision`・最終変更者）、
+  `events`（ギルド・チャンネル・募集メッセージ ID（一意・NULL 許容）・主催者・タイトル・説明・開始日時（UTC）・定員（0 = 無制限）・リマインド分・状態 `open`/`closed`/`cancelled`・
+  `reminded_at`・`closed_at`・`cancelled_at`/`cancelled_by`・`revision`）、
+  `event_rsvps`（イベント＋ユーザーが主キー・状態 `going`/`maybe`/`waitlist`・参加/更新時刻）を追加（テーブル数 83 → 86）。
+  既定の設定は OFF で、既存のサーバーの挙動は変わらない。実装は `services/database.py`・`services/event.py`・`cogs/event.py`・`cogs/logging.py`・`main.py`・
+  `web/routes/event.py`・`web/routes/features.py`・`web/templates/event.html`・`web/templates/_feature_tabs.html`・`web/templates/base.html`・`web/helpers.py`。
+  テストは `tests/test_event.py`・`tests/test_event_cog.py`・`tests/test_web_events.py`・`tests/test_database.py`（更新）。
+- **今回の範囲外（第 2 弾の候補）**: Discord Scheduled Events（サーバーのイベントタブ）への同時登録（`CREATE_EVENTS` 権限が必要）、専用 VC の自動作成（TempVoice 連携）、
+  定期募集（毎週など）、テンプレート、参加者ロールの自動付与、チーム分け、ゲーム ID の共有。
+
 ## 10. ライセンス方針
 
 **All Rights Reserved（無断利用禁止）**
@@ -2475,7 +2519,7 @@ Web ダッシュボードからの同じチェックリスト表示、機能ご�
 | 13 | 隔離ロールの仕様 | **確定**。自動作成は名前 `隔離`（`tuning.QUARANTINE_ROLE_NAME`）、ロール全体の権限は `send_messages`・`send_messages_in_threads` を拒否（色は Discord 既定、他の権限は付けない）。付与時に全テキストチャンネルへ `send_messages`・`send_messages_in_threads`・`add_reactions`・`speak`・`create_public_threads`・`create_private_threads` の拒否上書きを入れ、閲覧（`view_channel`）は残す。同名の `隔離` ロールが既にある場合は権限・チャンネル上書き・Bot 階層・管理者/除外ロールとの重なりを検証して適合するときだけ再利用する。設定後も不適合になった場合は隔離を使わずタイムアウト（10 分）で代用。手動で用意したロールとの併用は同じ検証で可能。ロール名・色のカスタマイズは未対応 | 9.5 Page 4・`services/tuning.py`・`cogs/antiraid/`・`cogs/setup/` |
 | 14 | ウィザードの中断・タイムアウト | **確定**。進行状態は `message.id` ごとに `setup_sessions`（`step`・`draft`・`updated_at`）へ保存し、再起動後も同じメッセージから続きを再開できる。確定値は保存操作のときだけギルド設定に入る。最終更新から 24 時間（`tuning.SETUP_SESSION_TTL_HOURS`）を過ぎたセッションは `cogs/setup/` の `cog_unload()`（終了・再読み込み時）で掃除する（定期タスクではない）。「🔁 最初からやり直す」は基準を置き直して Page 1 からやり直す。同じギルドで別の管理者が同時に操作した場合は、メッセージごとの下書きと差分の部分適用（ギルド単位ロック・保存直前の再読込）で巻き戻しを防ぐ | 9.5・`services/setup_sessions.py`・`services/setup_apply.py`・`cogs/setup/` |
 
-| 5 | SQLite テーブル設計・バックアップ / マイグレーション方針 | 全 83 テーブル（`SCHEMA_VERSION = 45`）のスキーマを `services/database.py` に定義し、`aiosqlite` で非同期にアクセスする。接続時に `PRAGMA journal_mode=WAL`・`busy_timeout=5000`・`foreign_keys=ON` を設定し、`MIGRATIONS` の版付きマイグレーションで既存 DB を移行する。書き込みは `Database.transaction()`（`BEGIN IMMEDIATE` 〜 `commit()` / `rollback()`）で接続単位に排他し、バックアップは `backup_to()`（独立した接続の `VACUUM INTO`、Bot を止めない）で取得する。**バックアップの正式な運用基準は、`deploy/backup.sh` による毎日 1 回（4:17・サーバーの静かな時間帯）の自動実行と 14 世代保持（既定 `KEEP=14`）**とし、cron は `deploy/backup-cron.example` をそのまま使う（日次バックアップの cron は自動デプロイとは別に必ず入れる）。保存先・世代数・対象 DB は環境変数で変えられるが、既定値を正式基準とする。`-wal` / `-shm` は `VACUUM INTO` が一貫したスナップショットを取るため個別にコピーせず、復旧は `deploy/README.md` の手順（戻してから `PRAGMA quick_check`）に従う。SD カード故障に備えた外付け保存先の推奨も同 README に置く | 第 2 章・`deploy/backup.sh`・`deploy/backup-cron.example`・`deploy/README.md`・`services/README.md` |
+| 5 | SQLite テーブル設計・バックアップ / マイグレーション方針 | 全 86 テーブル（`SCHEMA_VERSION = 46`）のスキーマを `services/database.py` に定義し、`aiosqlite` で非同期にアクセスする。接続時に `PRAGMA journal_mode=WAL`・`busy_timeout=5000`・`foreign_keys=ON` を設定し、`MIGRATIONS` の版付きマイグレーションで既存 DB を移行する。書き込みは `Database.transaction()`（`BEGIN IMMEDIATE` 〜 `commit()` / `rollback()`）で接続単位に排他し、バックアップは `backup_to()`（独立した接続の `VACUUM INTO`、Bot を止めない）で取得する。**バックアップの正式な運用基準は、`deploy/backup.sh` による毎日 1 回（4:17・サーバーの静かな時間帯）の自動実行と 14 世代保持（既定 `KEEP=14`）**とし、cron は `deploy/backup-cron.example` をそのまま使う（日次バックアップの cron は自動デプロイとは別に必ず入れる）。保存先・世代数・対象 DB は環境変数で変えられるが、既定値を正式基準とする。`-wal` / `-shm` は `VACUUM INTO` が一貫したスナップショットを取るため個別にコピーせず、復旧は `deploy/README.md` の手順（戻してから `PRAGMA quick_check`）に従う。SD カード故障に備えた外付け保存先の推奨も同 README に置く | 第 2 章・`deploy/backup.sh`・`deploy/backup-cron.example`・`deploy/README.md`・`services/README.md` |
 
 | 9 | CI / CD | **CI（決定・実装済み）**: GitHub Actions（`.github/workflows/ci.yml`）で `pytest`（Python 3.11 / 3.12・カバレッジ下限は `pyproject.toml` の `[tool.coverage.report] fail_under = 80` を唯一の情報源として両バージョンで強制）、`ruff check`、`ruff format --check`、`mypy`（`services/`・`web/`・`cogs/`。除外なしで型エラー 0 件）、`pip-audit`（既知の脆弱性があれば失敗させて CI を止める）を実行する。**依存バージョンの固定**: 直接依存は `requirements.txt` / `requirements-dev.txt` の範囲指定のままにし、推移的依存まで含めた解決済みバージョンを `constraints.txt` に固定する（`uv pip compile --universal --python-version 3.11 requirements.txt requirements-dev.txt --no-emit-package pip -o constraints.txt` で生成）。インストールは `pip install -r requirements.txt -r requirements-dev.txt -c constraints.txt` とし、CI・`/update`・`deploy/auto-update.sh`・手順書も `-c constraints.txt` を使う。**CD（決定・実装済み）**: Raspberry Pi 上で `deploy/auto-update.sh` を毎日 3 回（4:00 / 12:00 / 20:00・`deploy/auto-update-cron.example`）動かし、`origin/main` を自動で確認して、更新があればバックアップ → `git pull`（`--ff-only`）→ 依存更新 → 構文チェック → 再起動 → ヘルスチェックを行い、失敗したら元コミットへ自動でロールバックする。更新が無ければ何もせず 1 行だけログに残す（再起動しない）。ローカルに未コミットの変更があれば何もせず失敗する（変更を消さないため）。**ロールバックは無条件には行わない**: HEAD が更新後の `NEW_SHA`・更新前の `PREV_SHA` のどちらとも一致しない（別の更新で HEAD が変わった、HEAD を取得できない）場合と、追跡済みファイルに別の変更がある場合は `git reset --hard` を実行せず、理由をログに残して終了コード 1 で停止する（手動での復旧手順は `deploy/README.md`）。ロールバック後の依存の復元や再起動・ヘルスチェックにも失敗した場合は、その旨と控え（`pip freeze`）をログに残して停止する。再起動は `sudo -n systemctl restart discordbot` を使うため、`discordbot` ユーザーに restart / reset-failed だけを許す sudoers 設定を前提とする。手動デプロイ（`deploy/README.md` の手順）と `/update`（自己更新）も従来どおり使える | 第 9 章・`deploy/auto-update.sh`・`deploy/auto-update-cron.example`・`deploy/README.md`・`.github/workflows/ci.yml` |
 | 11 | 永続 View の `custom_id` 命名規則 | `<機能名>:<操作...>` の形式（英小文字・`:`・`_` のみ、`^[a-z]+(?::[a-z_]+)+$`）で一意な固定文字列とし、数字（動的な値）を埋め込まない。`cogs/README.md` の永続 View 一覧に記載し、`tests/test_structure.py` が形式・重複なし・動的な数字の禁止・カタログ記載・`cog_load()` での `add_view` 登録を検査する | 第 6 章・第 9 章・`cogs/README.md`・`tests/test_structure.py` |
@@ -2496,6 +2540,7 @@ Web ダッシュボードからの同じチェックリスト表示、機能ご�
 
 | 日付 | 決定内容 |
 | --- | --- |
+| 2026-12-25 | **第 35 弾: イベント募集（Step 3-⑪ 第 1 弾・9.39）**。参加ボタン（`event:join` / `event:maybe` / `event:leave`）付きのイベント募集を追加した。ギルドごとの opt-in（既定 OFF）。定員（0 = 無制限・1〜100 人）に達した参加はキャンセル待ちに回し、取り消し・仮参加への変更で空いた枠を古い順に自動繰上げして DM で知らせる。開始日時はギルドのタイムゾーン（既定 Asia/Tokyo）で解釈し、開始時刻を過ぎた募集は 20 秒ごとのループで自動締切、開始前リマインド（既定 15 分・0 でなし）は条件付き UPDATE で 1 回だけ送り参加者だけをメンション（roles/everyone は無効）。`/event create|list|edit|close|cancel|remind|status|toggle|reminder|timezone` と Web `/guilds/{id}/event`（settings・一覧・作成・締切・中止（確認）・リマインド）の両対応で、CSRF・`revision` 楽観ロック・`manage_guild`・IP 単位のレート制限・監査ログ（`event_admin_action`）を備える。中止の確認 Button は `view_states` で二重実行を防ぐ。スキーマ v46（`event_settings` / `events` / `event_rsvps` を追加し 83 → 86 テーブル）。Scheduled Events・TempVoice 連携・定期募集・チーム分けは第 2 弾の範囲外。`tests/test_event.py` / `tests/test_event_cog.py` / `tests/test_web_events.py` / `tests/test_database.py` |
 | 2026-12-25 | **第 34 弾: Web 認証＋認証待ちの一括承認（Step 3-⑭ 第 1 弾・9.38）**。認証方式に `web` を追加し、パネル押下で 10 分・1 回限りの HMAC-SHA256 署名リンク（`v1.<payload>.<署名>`、DB には SHA-256 ハッシュだけ）を発行して、公開の認証ページ `/verify/<token>` で既存の Discord OAuth2 ログイン（`identify guilds`）と本人照合のあとに `consume_web_token` → `verify.web_complete` → 既存 `grant()` で付与する。IP アドレス・端末情報は取得・保存しない。`verify_web_requests` で認証待ちを管理し、`/verify pending` `/verify bulk_approve [limit]` `/verify bulk_reject`（`administrator` 限定・確認 Button・人数の楽観照合・一括承認は最大 100 人既定 25 で 1 人ずつ `grant()`・一括却下はリンク無効化のみ）と Web `/guilds/{id}/verify` の一覧・一括承認・一括却下（CSRF・`ADMINISTRATOR`・`expected_count`）の両対応。監査は `verify_bulk_approve` / `verify_bulk_reject`（件数のみ）。画像 CAPTCHA・レイドモード・未認証ロール保有者全員の一括処理は今回の範囲外。スキーマ v45（`verify_web_requests` の追加で 82 → 83 テーブル）。`tests/test_verify_web.py` / `tests/test_database.py` |
 | 2026-12-25 | **第 33 弾: 監査ログのカバレッジ拡張（Step 3-⑬・9.37）**。詳細監査ログに追加イベント種別（`voice` = VC 入退室・移動・ミュート・画面共有、`thread` = スレッド・フォーラム、`emoji` = 絵文字・スタンプ、`invite` = 招待、`nickname` = ニックネーム変更、`scheduled_event` = 予定イベント）を加えた。ギルド単位の明示 opt-in（`audit_log_config.event_categories`・既定 `[]` で既存の挙動は不変）、本文は保存しない。実行者照合は厳密一致 1 件のまま、複数候補・取得上限の理由を `actor_note` に残し、招待は招待コードで照合する。Discord は `/logging categories` `/logging category <種別> [state]`、Web は `/guilds/{id}/logging` のチェックボックス（未知の種別は拒否）。スキーマ v44（カラム追加・テーブル数 82 のまま）。`tests/test_audit_log_expansion.py` / `tests/test_database.py` / `tests/test_web_features.py` |
 | 2026-12-25 | **第 31 弾: 権限監査スコア `perm_audit`（Step 3-⑮・9.35）**。サーバーの `@everyone` の危険権限、`administrator` の過剰付与（ロール・人間の実人数・外部連携）、Bot の防御権限と階層、`@everyone` のチャンネル上書き、管理ログ/詳細監査ログの公開、検証レベル・露骨なコンテンツフィルタ・2FA 要件を読み取り専用で診断し、0〜100 点・ランク A〜D・重大度付きの改善提案（`high` / `medium` / `low`＋配点）を返す。Moriq の防御設定の設定漏れは減点せずヒント。スナップショットに `verification_level` / `explicit_content_filter` / `mfa_level` を追加。`/audit` `/audit permissions [detail]`（ハイブリッド・`manage_guild`・ephemeral）と Web `/guilds/{id}/audit`（GET のみ・`ADMINISTRATOR`/`MANAGE_GUILD`・Bot 未接続時は理由・古いスナップショットは警告・管理者の実人数は `perm_audit.member_counts`）。スキーマ変更なし（v42・81 テーブル）。`tests/test_perm_audit.py` / `tests/test_web_audit.py` |

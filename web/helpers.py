@@ -245,6 +245,11 @@ INVITE_LABELS = {
     "fake_days": "Fake 判定日数",
     "new_account_days": "新規アカウント日数",
 }
+EVENT_LABELS = {
+    "enabled": "イベント募集",
+    "reminder_minutes": "既定のリマインド（分前）",
+    "timezone": "タイムゾーン",
+}
 STICKY_LABELS = {
     "enabled": "固定メッセージ",
     "debounce_seconds": "再投稿までの待ち時間",

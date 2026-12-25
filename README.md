@@ -26,6 +26,7 @@
 - **権限監査スコア（読み取り専用）** — サーバーのロール・チャンネル権限の上書き・基本設定（検証レベル・露骨なコンテンツフィルタ・2FA 要件）・Bot の権限と階層を診断し、**0〜100 点の安全度スコア・ランク（A〜D）・重大度付きの改善提案**を表示する（`/audit` `/audit permissions` と Web の「🔐 権限監査」画面）。`@everyone` の危険権限、`administrator` の過剰付与（ロール・人間の実人数・外部連携）、Bot の防御権限の不足、非公開ログチャンネルの公開などを検出し、Moriq の防御設定の設定漏れは減点せずヒントで案内する。**権限や設定は一切変更しない**（自動修正なし）。
 - **自動ボイスチャンネル（Temp Voice）** — ハブの VC に入るだけで自分専用の VC ができ、部屋主はパネルからロック・非表示・人数制限・部屋名の変更・部屋主の譲渡・メンバーのキックができる。ギルドごとの opt-in（既定 OFF）で、1 人 1 部屋・同時部屋数の上限・カテゴリの 50 チャンネル上限を守り、空室は削除直前に人数を確かめて片付ける（`/tempvoice`・Web の「🧩 機能設定」から設定）。
 - **キーワード自動応答（任意）** — メッセージに含まれるキーワード（完全一致 / 部分一致 / 前方一致 / 安全な正規表現）に一致したら定型文を自動で返信する（Step 3-⑫）。ギルドごとの opt-in（既定 OFF）で、Bot・Webhook・他 Bot は無視し、1 メッセージにつき最初に一致した 1 ルールだけが返信。同じルール・同じチャンネル／同じユーザーにクールダウン（既定 10 秒・0〜3600 秒にクランプ）。除外ロール・除外チャンネル（スレッドは親）・許可ロールに対応。返信は `AllowedMentions.none()` でメンションは飛ばず、`{user}` `{mention}` `{server}` `{channel}` の変数が使える。全体ドライラン中は送信せず記録のみ、NGワードに一致する投稿には返信しない。正規表現は既存の NGワードの ReDoS 静的検査を再利用し、危険な構文は登録できない。`/autorespond` と Web の「💬 自動応答」画面から設定できる。
+- **イベント募集（RSVP・定員・キャンセル待ち・開始前リマインド）** — 参加ボタン付きのイベント募集を投稿する（Step 3-⑪ 第 1 弾）。ギルドごとの opt-in（既定 OFF）で、**参加 / 仮参加 / 取り消す** のボタンから参加を管理し、定員（0 で無制限・最大 100 人）に達した「参加」は**キャンセル待ち**に回して空きが出たら古い順に自動で繰り上がり、DM で知らせる。開始日時はギルドのタイムゾーン（既定 `Asia/Tokyo`）で解釈し、開始時刻を過ぎた募集は自動で締切、開始前リマインド（既定 15 分前・0 でなし）は参加者だけにメンションして 1 回だけ送る（`AllowedMentions` で参加者のみ）。`/event`（`create` / `list` / `edit` / `close` / `cancel` / `remind` / `status` / `toggle` / `reminder` / `timezone`）と Web の「📅 イベント募集」画面から管理でき、変更・作成・締切・中止・リマインドは主催者か `manage_guild` 権限、Web は `MANAGE_GUILD`＋CSRF＋`revision` 楽観ロック＋IP 単位のレート制限。中止は確認 Button（`view_states` で二重実行を防ぐ）。詳細監査ログは `event_admin_action`。Discord Scheduled Events への同時登録・TempVoice 連携・定期募集・チーム分けは第 2 弾（今回の範囲外）。
 - **一般コマンドの返信を実行者だけに** — `/setup` か Web の設定で ON にすると、`/help` `/userinfo` `/tag` `/remind` などの返信が実行した人にだけ見える（`.!` プレフィックスは Discord の仕様上、通常表示）。
 
 ## 動作環境
@@ -162,7 +163,7 @@ pip-audit                            # 入れた環境の依存を監査
 
 ## ステータス
 
-第 25 弾（チケットの自動クローズ — 無反応 N 時間で事前通知→猶予後にクローズ）、第 26 弾（Anti-Nuke 追加トリガー — Webhook 作成・削除 / Prune / 危険なロール権限の付与 / 招待削除 / サーバー設定変更の検知、既定は検知＋通知のみ）、第 27 弾（招待トラッカー）、第 28 弾（ボタン式ロールパネル・期限付きロール）、第 29 弾（NGワードの Discord 純正 AutoMod 同期）、第 30 弾（チケットの事前フォーム・Web ダッシュボードからの返信 — 既定 OFF）を実装済みです。
+第 25 弾（チケットの自動クローズ — 無反応 N 時間で事前通知→猶予後にクローズ）、第 26 弾（Anti-Nuke 追加トリガー — Webhook 作成・削除 / Prune / 危険なロール権限の付与 / 招待削除 / サーバー設定変更の検知、既定は検知＋通知のみ）、第 27 弾（招待トラッカー）、第 28 弾（ボタン式ロールパネル・期限付きロール）、第 29 弾（NGワードの Discord 純正 AutoMod 同期）、第 30 弾（チケットの事前フォーム・Web ダッシュボードからの返信 — 既定 OFF）、第 35 弾（イベント募集 — 参加ボタン・定員とキャンセル待ちの自動繰上げ・開始前リマインド・既定 OFF）を実装済みです。
 
 ### 第 3 弾: UX 改良のポイント
 
@@ -199,10 +200,11 @@ pip-audit                            # 入れた環境の依存を監査
 | キーワード自動応答 | `/autorespond status` `/autorespond toggle` `/autorespond add` `/autorespond remove` `/autorespond list` `/autorespond cooldown` `/autorespond exclude` `/autorespond allow` `/autorespond test` | — |
 | AFK | `/afk [理由]` | — |
 | 抽選 | `/giveaway start` `/giveaway list` `/giveaway end` `/giveaway edit` `/giveaway reroll` | 参加 Button（期限で自動抽選） |
+| イベント募集 | `/event create` `/event list` `/event edit` `/event close` `/event cancel` `/event remind` `/event status` `/event toggle` `/event reminder` `/event timezone` | 参加 / 仮参加 / 取り消す Button・中止の確認 Button |
 | サイコロ・選択・コイントス | `/dice` `/choose` `/coinflip` | — |
 | Embed 作成・編集 | `/embed` `/embed edit` | Modal（入力フォーム） |
 | 情報・統計 | `/userinfo` `/serverinfo` `/avatar` `/ping` | — |
 | Web ダッシュボードの案内 | `/dashboard` | 公開 URL を開くリンク Button |
 
 
-すべて `/` と `.!` の両方で動き、状態は SQLite（スキーマ v45・83 テーブル）に保存するため再起動後もボタン・リマインダー・抽選がそのまま動きます。実装の詳細とコマンド一覧は [`cogs/README.md`](cogs/README.md)、サービスとテーブルの対応は [`services/README.md`](services/README.md) を参照してください。既定値（プリセットの数値・しきい値など）は [`services/tuning.py`](services/tuning.py) に集約しており、SPEC 9.4 で確定しています（ギルド単位の上書きは `⚙️ 数値詳細(Modal)` や Web の設定画面から）。
+すべて `/` と `.!` の両方で動き、状態は SQLite（スキーマ v46・86 テーブル）に保存するため再起動後もボタン・リマインダー・抽選がそのまま動きます。実装の詳細とコマンド一覧は [`cogs/README.md`](cogs/README.md)、サービスとテーブルの対応は [`services/README.md`](services/README.md) を参照してください。既定値（プリセットの数値・しきい値など）は [`services/tuning.py`](services/tuning.py) に集約しており、SPEC 9.4 で確定しています（ギルド単位の上書きは `⚙️ 数値詳細(Modal)` や Web の設定画面から）。
