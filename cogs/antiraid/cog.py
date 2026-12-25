@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from collections import defaultdict, deque
 from contextlib import suppress
@@ -15,6 +16,7 @@ from services import ai_moderation, antispam, tuning, view_state
 from .actions import ActionMixin
 from .ai_review import AiReviewMixin
 from .anti_nuke import AntiNukeMixin
+from .automod import AutomodSyncMixin
 from .commands import CommandsMixin
 from .filter import FilterMixin
 from .join_guard import RaidMixin
@@ -43,6 +45,7 @@ class AntiRaid(
     PanicCommandsMixin,
     CommandsMixin,
     FilterMixin,
+    AutomodSyncMixin,
     commands.Cog,
 ):
     def __init__(self, bot: DiscordBot) -> None:
@@ -69,6 +72,8 @@ class AntiRaid(
         self._invite_cache: dict[int, tuple[float, set[str], bool]] = {}
         # NGワードの検知通知を出した時刻（ギルド + ユーザー単位のクールダウン）。
         self._ngword_alert: dict[tuple[int, int], float] = {}
+        # Discord AutoMod 同期の同時実行を防ぐギルド単位のロック。
+        self._automod_locks: dict[int, asyncio.Lock] = {}
         self._views: list[discord.ui.View] = []
         # Jev AI（TypeSafe）による補助判定。API キー未設定・ギルド未 opt-in なら何もしない。
         self.ai = ai_moderation.AiModerator(self.bot.db)

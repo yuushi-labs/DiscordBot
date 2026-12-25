@@ -836,6 +836,7 @@ async def test_filter_command_group_exposes_all_subcommands(bot):
     assert sorted(sub.name for sub in group.commands) == [
         "action",
         "add",
+        "automod",
         "exclude",
         "list",
         "remove",

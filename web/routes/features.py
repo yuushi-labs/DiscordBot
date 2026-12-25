@@ -26,7 +26,7 @@ FEATURE_GROUPS: tuple[tuple[str, tuple[dict[str, str], ...]], ...] = (
                 "key": "filter",
                 "icon": "🚫",
                 "label": "NGワード",
-                "desc": "単語・フレーズ・正規表現に一致する投稿を検知し、削除・Heat加算・警告を行います。",
+                "desc": "単語・フレーズ・正規表現に一致する投稿を検知し、削除・Heat加算・警告を行います。Discord 純正 AutoMod への同期にも対応。",
             },
             {
                 "key": "warn",

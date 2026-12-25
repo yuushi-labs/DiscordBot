@@ -16,6 +16,7 @@ from fastapi.responses import HTMLResponse, RedirectResponse
 
 from services import bot_bridge, guild_settings, role_validation
 from services import ngword as ngword_service
+from services import ngword_automod as automod_service
 from services.revision import RevisionConflict, current_revision, normalize_revision
 from web.auth import Session
 from web.deps import WebDeps
@@ -32,6 +33,7 @@ from web.route_helpers import (
     audit_context,
     can_manage_server,
     record_module_change,
+    run_bot_action,
 )
 
 FILTER_LABELS: dict[str, str] = {
@@ -39,6 +41,10 @@ FILTER_LABELS: dict[str, str] = {
     "action": "一致したときの処置",
     "excluded_role_ids": "除外ロール",
     "excluded_channel_ids": "除外チャンネル",
+}
+
+AUTOMOD_LABELS: dict[str, str] = {
+    "enabled": "Discord AutoMod の自動同期",
 }
 
 # 画面の一言メッセージ用（HTML に埋め込む前に Jinja の自動エスケープを通す）。
@@ -99,6 +105,7 @@ def create_router(deps: WebDeps) -> APIRouter:
         words = [entry for entry in entries if entry.kind == ngword_service.KIND_WORD]
         regexes = [entry for entry in entries if entry.kind == ngword_service.KIND_REGEX]
         guild_settings_row = await guild_settings.get_settings(database, guild_id)
+        automod = await automod_service.get_settings(database, guild_id)
         snapshot = _snapshot_for(guild_id)
         roles = (snapshot or {}).get("roles") or []
         channels = (snapshot or {}).get("channels") or []
@@ -129,10 +136,20 @@ def create_router(deps: WebDeps) -> APIRouter:
             "max_test_chars": ngword_service.MAX_TEST_CHARS,
             "test_result": test_result,
             "test_text": test_text,
+            "automod": automod,
+            "automod_rule_name": automod_service.AUTOMOD_RULE_NAME,
+            "automod_skip_labels": automod_service.SKIP_REASON_LABELS,
+            "automod_max_keywords": automod_service.MAX_KEYWORDS_TOTAL,
+            "automod_max_keyword_length": automod_service.MAX_KEYWORD_LENGTH,
+            "automod_max_exempt_roles": automod_service.MAX_EXEMPT_ROLES,
+            "automod_max_exempt_channels": automod_service.MAX_EXEMPT_CHANNELS,
+            "bot_running": bot_bridge.has_action_runner(),
             "saved": request.query_params.get("saved"),
             "notice": request.query_params.get("notice"),
             "error": request.query_params.get("error"),
             "error_field": request.query_params.get("field"),
+            "sync_notice": request.query_params.get("sync_notice"),
+            "sync_error": request.query_params.get("sync_error"),
         }
 
     def _snapshot_for(guild_id: int) -> dict[str, Any] | None:
@@ -144,6 +161,57 @@ def create_router(deps: WebDeps) -> APIRouter:
     def _manage_error(guild_id: int) -> RedirectResponse:
         message = "この設定の変更は「サーバー管理」または管理者（Administrator）権限が必要です。"
         return _redirect(f"/guilds/{guild_id}/filter?error={quote(message)}")
+
+    def _back_with_sync(
+        guild_id: int,
+        *,
+        saved: bool = False,
+        notice: str | None = None,
+        sync_notice: str | None = None,
+        sync_error: str | None = None,
+    ) -> str:
+        """保存・同期結果をURLのパラメータにして `/filter` 画面へ戻る。"""
+        params: dict[str, str] = {}
+        if saved:
+            params["saved"] = "1"
+        if notice:
+            params["notice"] = notice
+        if sync_notice:
+            params["sync_notice"] = sync_notice
+        if sync_error:
+            params["sync_error"] = sync_error
+        query = urlencode(params)
+        return f"/guilds/{guild_id}/filter" + (f"?{query}" if query else "")
+
+    async def _auto_sync_after_change(
+        request: Request, guild_id: int, session: Session
+    ) -> tuple[str | None, str | None]:
+        """自動同期が ON のときだけ、Web での変更の後に Bot 側で同期する。
+
+        戻り値は `(通知, エラー)`。保存自体はすでに確定しているため、同期の失敗で保存を
+        失敗扱いにはせず、画面に警告として出す。
+        """
+        database = db(request)
+        automod = await automod_service.get_settings(database, guild_id)
+        if not automod.enabled:
+            return None, None
+        if not bot_bridge.has_action_runner():
+            return None, "Discord AutoMod の自動同期を実行できませんでした（Bot が起動していません）。"
+        result = await run_bot_action(
+            "ngword.automod_sync",
+            {"guild_id": guild_id, "actor_id": _to_int(session.user_id), "actor_name": session.name},
+        )
+        if result.get("ok"):
+            action = str(result.get("action") or "")
+            if action == "deleted":
+                return "Discord AutoMod 自動同期: 同期できる単語がないため管理ルールを削除しました。", None
+            if action == "unchanged":
+                return None, None
+            message = f"Discord AutoMod 自動同期: {int(result.get('synced_count') or 0)} 語を同期しました"
+            if result.get("skipped_count"):
+                message += f"（スキップ {int(result.get('skipped_count') or 0)} 件）"
+            return message + "。", None
+        return None, f"Discord AutoMod 自動同期に失敗しました: {result.get('reason') or '不明なエラー'}"
 
     @router.get("/guilds/{guild_id}/filter", response_class=HTMLResponse)
     async def filter_page(request: Request, guild_id: int, session: Session = Depends(page_session)) -> HTMLResponse:
@@ -212,6 +280,8 @@ def create_router(deps: WebDeps) -> APIRouter:
             raise HTTPException(status_code=409, detail=str(error)) from error
         except ValueError as error:
             return _redirect(f"{back}?error={quote(str(error))}")
+        sync_notice: str | None = None
+        sync_error: str | None = None
         if changes:
             lines = _change_lines(
                 FILTER_LABELS,
@@ -227,7 +297,10 @@ def create_router(deps: WebDeps) -> APIRouter:
                 changes=lines,
                 dashboard_log=False,
             )
-        return _redirect(f"{back}?saved=1")
+            # ルールの有効状態・除外は Discord AutoMod の内容にも影響する。
+            if any(key in changes for key in ("enabled", "excluded_role_ids", "excluded_channel_ids")):
+                sync_notice, sync_error = await _auto_sync_after_change(request, guild_id, session)
+        return _redirect(_back_with_sync(guild_id, saved=True, sync_notice=sync_notice, sync_error=sync_error))
 
     @router.post("/guilds/{guild_id}/filter/words")
     async def filter_words_add(
@@ -276,7 +349,10 @@ def create_router(deps: WebDeps) -> APIRouter:
             parts.append(f"追加できなかったもの {len(result.rejected)} 語（例: {reason}）")
         if result.added:
             notice = "・".join(parts)
-            return _redirect(f"{back}?{urlencode({'saved': '1', 'notice': notice})}")
+            sync_notice, sync_error = await _auto_sync_after_change(request, guild_id, session)
+            return _redirect(
+                _back_with_sync(guild_id, saved=True, notice=notice, sync_notice=sync_notice, sync_error=sync_error)
+            )
         if parts:
             return _redirect(f"{back}?{urlencode({'notice': '・'.join(parts)})}")
         return _redirect(f"{back}?notice={quote('追加できる単語がありませんでした。')}")
@@ -346,7 +422,11 @@ def create_router(deps: WebDeps) -> APIRouter:
             changes=[f"削除 #{removed.id}: {removed.pattern}"],
             dashboard_log=True,
         )
-        return _redirect(f"{back}?saved=1")
+        sync_notice: str | None = None
+        sync_error: str | None = None
+        if removed.kind == ngword_service.KIND_WORD:
+            sync_notice, sync_error = await _auto_sync_after_change(request, guild_id, session)
+        return _redirect(_back_with_sync(guild_id, saved=True, sync_notice=sync_notice, sync_error=sync_error))
 
     @router.post("/guilds/{guild_id}/filter/test", response_class=HTMLResponse, response_model=None)
     async def filter_test(
@@ -384,5 +464,203 @@ def create_router(deps: WebDeps) -> APIRouter:
         }
         context = await page_context(request, guild, session, guild_id, test_result=test_result, test_text=text)
         return render(request, "filter.html", **context)
+
+    # -- Discord 純正 AutoMod 同期 -------------------------------------------
+    @router.post("/guilds/{guild_id}/filter/automod")
+    async def filter_automod_save(
+        request: Request, guild_id: int, session: Session = Depends(page_session)
+    ) -> RedirectResponse:
+        """自動同期の ON/OFF を保存する（ON にしたときはその場で 1 回同期する）。"""
+        form = await request.form()
+        payload: dict[str, Any] = dict(form)
+        check_csrf(request, session, payload)
+        guild = await write_guild_access(session, guild_id)
+        if not can_manage_server(guild, session):
+            return _manage_error(guild_id)
+        database = db(request)
+        back = f"/guilds/{guild_id}/filter"
+        try:
+            current = await automod_service.get_settings(database, guild_id)
+            enabled = role_validation.flag_enabled(form.get("enabled"))
+            revision = _revision_value(payload)
+            changes: dict[str, tuple[object, object]] = {}
+            await automod_service.update_settings(
+                database,
+                guild_id,
+                enabled=enabled,
+                audit={
+                    "actor": session.name,
+                    "action": "filter.automod_toggle",
+                    "actor_id": session.user_id,
+                    "dev": session.dev,
+                    "detail": {
+                        **audit_context(session, client_ip(request)),
+                        "before": {"enabled": current.enabled},
+                        "changes": {"enabled": enabled},
+                    },
+                },
+                expected_revision=revision,
+                changes=changes,
+            )
+        except RevisionConflict as error:
+            latest = await automod_service.get_settings(database, guild_id)
+            deps.set_conflict_retry(
+                request,
+                payload,
+                revision=current_revision(latest.updated_at),
+                message=str(error),
+            )
+            raise HTTPException(status_code=409, detail=str(error)) from error
+        except ValueError as error:
+            return _redirect(f"{back}?error={quote(str(error))}")
+        sync_notice: str | None = None
+        sync_error: str | None = None
+        if changes:
+            lines = _change_lines(
+                AUTOMOD_LABELS,
+                {key: {"old": before, "new": after} for key, (before, after) in changes.items()},
+            )
+            summary = "Discord AutoMod 自動同期の設定を変更"
+            await record_module_change(
+                database,
+                guild_id,
+                session,
+                action="filter.automod_toggle",
+                event_type="ngword_admin_action",
+                summary=summary,
+                changes=lines,
+                dashboard_log=False,
+            )
+            if enabled:
+                if not bot_bridge.has_action_runner():
+                    sync_error = "Discord AutoMod の初回同期を実行できませんでした（Bot が起動していません）。"
+                else:
+                    result = await run_bot_action(
+                        "ngword.automod_sync",
+                        {"guild_id": guild_id, "actor_id": _to_int(session.user_id), "actor_name": session.name},
+                    )
+                    if result.get("ok"):
+                        action = str(result.get("action") or "")
+                        if action == "deleted":
+                            sync_notice = "初回同期: 同期できる単語がないため管理ルールを削除しました。"
+                        elif action != "unchanged":
+                            sync_notice = (
+                                f"初回同期: {int(result.get('synced_count') or 0)} 語を Discord AutoMod に同期しました"
+                                f"（スキップ {int(result.get('skipped_count') or 0)} 件）。"
+                            )
+                    else:
+                        sync_error = (
+                            "初回同期に失敗しました: "
+                            + str(result.get("reason") or "不明なエラー")
+                            + "（自動同期の設定は保存されています）"
+                        )
+        return _redirect(_back_with_sync(guild_id, saved=True, sync_notice=sync_notice, sync_error=sync_error))
+
+    @router.post("/guilds/{guild_id}/filter/automod/sync")
+    async def filter_automod_sync(
+        request: Request, guild_id: int, session: Session = Depends(page_session)
+    ) -> RedirectResponse:
+        """NGワードを Discord AutoMod へ今すぐ同期する（Bot 側の同じ処理を呼ぶ）。"""
+        form = await request.form()
+        payload: dict[str, Any] = dict(form)
+        check_csrf(request, session, payload)
+        guild = await write_guild_access(session, guild_id)
+        if not can_manage_server(guild, session):
+            return _manage_error(guild_id)
+        database = db(request)
+        result = await run_bot_action(
+            "ngword.automod_sync",
+            {"guild_id": guild_id, "actor_id": _to_int(session.user_id), "actor_name": session.name},
+        )
+        if not result.get("ok"):
+            reason = str(result.get("reason") or "Discord AutoMod と同期できませんでした。")
+            await record_module_change(
+                database,
+                guild_id,
+                session,
+                action="filter.automod_sync",
+                event_type="ngword_admin_action",
+                summary="Web から Discord AutoMod と同期（失敗）",
+                changes=[f"失敗: {reason}"],
+                dashboard_log=True,
+                audit_event=False,
+            )
+            return _redirect(_back_with_sync(guild_id, sync_error=reason))
+        action = str(result.get("action") or "")
+        if action == "deleted":
+            notice = "照合できる単語がないため、管理ルールを削除しました。"
+            lines = [notice]
+        elif action == "unchanged":
+            notice = "照合できる単語がなく、変更はありません。"
+            lines = [notice]
+        else:
+            synced = int(result.get("synced_count") or 0)
+            skipped = int(result.get("skipped_count") or 0)
+            notice = f"{synced} 語を Discord AutoMod に同期しました（スキップ {skipped} 件）。"
+            lines = [f"同期: {synced} 語（ルール ID {result.get('rule_id')}）", f"スキップ: {skipped} 件"]
+            for item in result.get("skipped_detail") or []:
+                reason = str(item.get("reason") or "")
+                label = automod_service.SKIP_REASON_LABELS.get(reason, reason or "理由不明")
+                lines.append(f"{label}: {int(item.get('count') or 0)} 件")
+            lines.extend(str(note) for note in (result.get("notes") or []))
+        await record_module_change(
+            database,
+            guild_id,
+            session,
+            action="filter.automod_sync",
+            event_type="ngword_admin_action",
+            summary="Web から Discord AutoMod と同期",
+            changes=lines,
+            dashboard_log=True,
+            audit_event=False,
+        )
+        return _redirect(_back_with_sync(guild_id, sync_notice=notice))
+
+    @router.post("/guilds/{guild_id}/filter/automod/remove")
+    async def filter_automod_remove(
+        request: Request, guild_id: int, session: Session = Depends(page_session)
+    ) -> RedirectResponse:
+        """Moriq が作成した管理ルールだけを削除する（手動ルールには触れない）。"""
+        form = await request.form()
+        payload: dict[str, Any] = dict(form)
+        check_csrf(request, session, payload)
+        guild = await write_guild_access(session, guild_id)
+        if not can_manage_server(guild, session):
+            return _manage_error(guild_id)
+        database = db(request)
+        result = await run_bot_action(
+            "ngword.automod_remove",
+            {"guild_id": guild_id, "actor_id": _to_int(session.user_id), "actor_name": session.name},
+        )
+        if not result.get("ok"):
+            reason = str(result.get("reason") or "Discord AutoMod の管理ルールを削除できませんでした。")
+            await record_module_change(
+                database,
+                guild_id,
+                session,
+                action="filter.automod_remove",
+                event_type="ngword_admin_action",
+                summary="Web から Discord AutoMod の管理ルールを削除（失敗）",
+                changes=[f"失敗: {reason}"],
+                dashboard_log=True,
+                audit_event=False,
+            )
+            return _redirect(_back_with_sync(guild_id, sync_error=reason))
+        if result.get("action") == "deleted":
+            notice = "Moriq の管理ルールを削除しました（NGワードの登録とフィルタ設定は変わりません）。"
+        else:
+            notice = "削除する Moriq の管理ルールはありませんでした。"
+        await record_module_change(
+            database,
+            guild_id,
+            session,
+            action="filter.automod_remove",
+            event_type="ngword_admin_action",
+            summary="Web から Discord AutoMod の管理ルールを削除",
+            changes=[notice],
+            dashboard_log=True,
+            audit_event=False,
+        )
+        return _redirect(_back_with_sync(guild_id, sync_notice=notice))
 
     return router

@@ -17,7 +17,7 @@ from typing import Any
 
 import aiosqlite
 
-SCHEMA_VERSION = 40
+SCHEMA_VERSION = 41
 
 SCHEMA_V1 = """
 CREATE TABLE IF NOT EXISTS schema_version (
@@ -1506,6 +1506,33 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_temp_roles_active_unique
 """
 
 
+# v41: NGワードの Discord 純正 AutoMod 同期（Step 2-⑥）。
+#
+# - `ngword_automod` はギルドごとに 1 件（既定 OFF）。
+#   `enabled` は自動同期の opt-in（NGワードの追加・削除・除外の変更時に自動で同期する）。
+#   `updated_at` は設定（自動同期 ON/OFF）の世代で、Web の同時編集の検知に使う。
+#   `rule_id` は Bot が作成した専用 AutoMod ルールの ID（行が無ければ未作成）。
+#   `last_synced_at` / `last_attempt_at` / `synced_count` / `skipped_count` /
+#   `skipped_detail`（スキップ理由ごとの件数と例の JSON）は最後に成功した同期の結果、
+#   `last_error` は最後の失敗理由。同期結果の記録では `updated_at` を変えない（設定の世代を
+#   同期で進めない）。
+SCHEMA_V41 = """
+CREATE TABLE IF NOT EXISTS ngword_automod (
+    guild_id        INTEGER PRIMARY KEY,
+    enabled         INTEGER NOT NULL DEFAULT 0,
+    rule_id         INTEGER,
+    last_synced_at  TEXT,
+    last_attempt_at TEXT,
+    synced_count    INTEGER NOT NULL DEFAULT 0,
+    skipped_count   INTEGER NOT NULL DEFAULT 0,
+    skipped_detail  TEXT    NOT NULL DEFAULT '[]',
+    last_error      TEXT,
+    updated_at      TEXT,
+    updated_by      INTEGER
+);
+"""
+
+
 MIGRATIONS: tuple[tuple[int, str], ...] = (
     (1, SCHEMA_V1),
     (2, SCHEMA_V2),
@@ -1547,6 +1574,7 @@ MIGRATIONS: tuple[tuple[int, str], ...] = (
     (38, SCHEMA_V38),
     (39, SCHEMA_V39),
     (40, SCHEMA_V40),
+    (41, SCHEMA_V41),
 )
 
 

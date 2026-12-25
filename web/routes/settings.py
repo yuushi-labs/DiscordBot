@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
+import logging
 from typing import Any
 from urllib.parse import quote
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import HTMLResponse
 
-from services import ai_moderation, bot_bridge, guild_settings, heat, role_validation, tuning, welcome
+from services import ai_moderation, bot_bridge, guild_settings, heat, ngword_automod, role_validation, tuning, welcome
 from services.revision import ABSENT_REVISION, RevisionConflict, current_revision, normalize_revision
 from services.settings_validation import normalize_preset_thresholds
 from services.settings_validation import require_id as _require_int
@@ -33,6 +34,38 @@ from web.route_helpers import (
     role_settings_changed,
     settings_snapshot,
 )
+
+logger = logging.getLogger(__name__)
+
+# 変わると Discord AutoMod 同期の内容（有効/無効・除外・通知先）に影響するギルド設定。
+_AUTOMOD_SYNC_KEYS = ("dry_run", "log_channel_id", "admin_role_ids", "exempt_role_ids")
+
+
+async def _autosync_automod_if_needed(
+    database: Any,
+    guild_id: int,
+    session: Session,
+    *,
+    before: guild_settings.GuildSettings,
+    after: guild_settings.GuildSettings,
+) -> None:
+    """全体ドライラン等が変わったとき、自動同期が ON なら Bot に同期を依頼する（失敗は保存結果に影響させない）。"""
+    if not any(getattr(before, key) != getattr(after, key) for key in _AUTOMOD_SYNC_KEYS):
+        return
+    try:
+        automod = await ngword_automod.get_settings(database, guild_id)
+    except Exception:
+        logger.exception("Discord AutoMod 同期の設定を読めませんでした guild=%s", guild_id)
+        return
+    if not automod.enabled or not bot_bridge.has_action_runner():
+        return
+    try:
+        await bot_bridge.run_action(
+            "ngword.automod_sync",
+            {"guild_id": guild_id, "actor_id": session.user_id, "actor_name": session.name},
+        )
+    except Exception:
+        logger.exception("Discord AutoMod の自動同期を依頼できませんでした guild=%s", guild_id)
 
 
 def _error_redirect(path: str, guild_id: int, message: str):
@@ -256,6 +289,8 @@ def create_router(deps: WebDeps) -> APIRouter:
             raise HTTPException(status_code=409, detail=str(error)) from error
         except ValueError as error:
             return _error_redirect("settings", guild_id, str(error))
+        after = await guild_settings.get_settings(database, guild_id)
+        await _autosync_automod_if_needed(database, guild_id, session, before=current, after=after)
         return _redirect(f"/guilds/{guild_id}/settings?saved=1")
 
     @router.get("/guilds/{guild_id}/welcome", response_class=HTMLResponse)
@@ -530,6 +565,7 @@ def create_router(deps: WebDeps) -> APIRouter:
             raise HTTPException(status_code=409, detail=str(error)) from error
         except ValueError as error:
             raise HTTPException(status_code=400, detail=str(error)) from error
+        await _autosync_automod_if_needed(database, guild_id, session, before=current, after=updated)
         return settings_api_view(updated)
 
     @router.get("/api/guilds/{guild_id}/welcome")

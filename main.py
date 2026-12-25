@@ -34,6 +34,7 @@ from web.config import WebSettings
 
 if TYPE_CHECKING:
     from cogs.announce import Announce
+    from cogs.antiraid import AntiRaid
     from cogs.counters import Counters
     from cogs.giveaway import Giveaway
     from cogs.invites import Invites
@@ -455,6 +456,29 @@ async def web_action(bot: DiscordBot, name: str, payload: dict[str, Any]) -> dic
             "size_bytes": snapshot.size_bytes,
             "created_at": snapshot.created_at,
         }
+
+    if name in {"ngword.automod_sync", "ngword.automod_remove"}:
+        # Web からの NGワード → Discord 純正 AutoMod 同期（`/filter automod sync|remove` と同じ処理）。
+        anti_raid = cast("AntiRaid", bot.get_cog("AntiRaid"))
+        if anti_raid is None:
+            return {"ok": False, "reason": "荒らし対策の Cog が読み込まれていません。"}
+        if not bot.is_ready():
+            return {"ok": False, "reason": "Bot の接続がまだ完了していません。数秒待ってからお試しください。"}
+        guild = bot.get_guild(guild_id)
+        if guild is None:
+            return {"ok": False, "reason": "Bot がこのサーバーに参加していません。"}
+        raw_actor = payload.get("actor_id")
+        try:
+            actor_id = int(raw_actor) if raw_actor not in (None, "") else None
+        except (TypeError, ValueError):
+            actor_id = None
+        actor_name = str(payload.get("actor_name") or "Web ダッシュボード")
+        if name == "ngword.automod_remove":
+            report = await anti_raid.automod_remove(guild, actor_id=actor_id, actor_name=actor_name)
+        else:
+            report = await anti_raid.automod_sync(guild, actor_id=actor_id, actor_name=actor_name)
+        # `reason` は失敗理由（成功時は None）。画面がそのまま使える形で返す。
+        return report.to_dict()
 
     if name == "antiraid.panic":
         # Web からの緊急ロックダウン。Discord の `/panic` と同じく全テキストチャンネルの

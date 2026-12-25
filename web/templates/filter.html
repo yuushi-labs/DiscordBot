@@ -16,6 +16,8 @@
 
 {% if saved == '1' %}<p class="alert alert-ok" role="status">NGワードフィルタの設定を保存しました。</p>{% endif %}
 {% if notice %}<p class="alert alert-info" role="status">{{ notice }}</p>{% endif %}
+{% if sync_notice %}<p class="alert alert-info" role="status">{{ sync_notice }}</p>{% endif %}
+{% if sync_error %}<p class="alert alert-warn" role="status">{{ sync_error }}</p>{% endif %}
 {% if error %}<p class="alert alert-error" role="alert">変更できませんでした: {{ error }}</p>{% endif %}
 {% if not can_edit %}<p class="alert alert-warn" role="status">この設定の変更は「サーバー管理」または管理者（Administrator）権限が必要です。画面は閲覧できますが、保存ボタンは無効です。</p>{% endif %}
 
@@ -135,6 +137,77 @@
     <span class="dirty-indicator" data-dirty-indicator hidden>● 未保存の変更があります</span>
   </div>
 </form>
+
+<section class="card" id="automod">
+  <div class="card-head"><h2><span aria-hidden="true">🤖</span> Discord AutoMod 同期</h2></div>
+  <p class="hint">
+    Moriq の単語・フレーズを Discord 純正 AutoMod の KEYWORD ルール（ルール名「{{ automod_rule_name }}」）へ同期します。
+    正規表現は同期しません（Discord の正規表現とは構文が異なるため）。管理者が手動で作成した AutoMod ルールには触れず、
+    Moriq が作成した専用ルールだけを更新・削除します。同期には Bot に「サーバー管理（Manage Server）」権限が必要です。
+  </p>
+  <div class="form-grid">
+    <div>
+      <p class="muted small">自動同期</p>
+      <p><strong>{{ '✅ ON' if automod.enabled else '⏸️ OFF（既定）' }}</strong></p>
+    </div>
+    <div>
+      <p class="muted small">管理ルール</p>
+      <p><strong>{% if automod.rule_id %}ID {{ automod.rule_id }}{% else %}未作成{% endif %}</strong></p>
+    </div>
+    <div>
+      <p class="muted small">同期済み</p>
+      <p><strong>{{ automod.synced_count }} 語（スキップ {{ automod.skipped_count }} 件）</strong></p>
+    </div>
+  </div>
+  <p class="hint">
+    最終同期: {% if automod.last_synced_at %}<code>{{ automod.last_synced_at }}</code>（{{ automod.synced_count }} 語・スキップ {{ automod.skipped_count }} 件）{% else %}まだありません{% endif %}
+  </p>
+  {% if automod.skipped_detail %}
+  <div class="stack">
+    <p class="muted small">スキップした理由（勝手に切り詰めず、同期できないものとして数えています）</p>
+    <ul>
+      {% for item in automod.skipped_detail %}
+      <li>
+        {{ automod_skip_labels.get(item.reason, item.reason) }}: {{ item.count }} 件{% if item.examples %}（例: {% for example in item.examples[:3] %}<code>{{ example }}</code>{% if not loop.last %}、{% endif %}{% endfor %}）{% endif %}
+      </li>
+      {% endfor %}
+    </ul>
+  </div>
+  {% endif %}
+  {% if automod.last_error %}<p class="alert alert-warn" role="status">最後の同期エラー: {{ automod.last_error }}</p>{% endif %}
+  <p class="hint">
+    ASCII 英数字だけの語は単語単位で、それ以外の語は部分一致（<code>*語*</code>）で Discord に登録します。日本語を含む語は Moriq の正規化後の語句で同期し、
+    崩し書きの変種（全角・スペース挟み・長音など）は Moriq 側の判定でのみ捕捉します。
+    キーワードは 1 語 {{ automod_max_keyword_length }} 文字・1 ルールあたり {{ automod_max_keywords }} 語まで（Discord の上限）で、収まらない語はスキップとして数えます。
+    除外ロール（フィルタの除外・管理者/Mod・荒らし対策の除外。上限 {{ automod_max_exempt_roles }} 件）と除外チャンネル（上限 {{ automod_max_exempt_channels }} 件）も同期し、
+    上限を超える場合は除外されない人が出ないよう同期しません（理由を表示します）。
+    Discord ルールの有効/無効は NGワードフィルタの ON/OFF と全体ドライラン（ドライランが ON の間は無効）に合わせます。
+  </p>
+  <form method="post" action="/guilds/{{ guild.id }}/filter/automod" class="stack" data-confirm="Discord AutoMod の自動同期の設定を保存しますか？">
+    <input type="hidden" name="csrf" value="{{ csrf }}" />
+    <input type="hidden" name="revision" value="{{ automod.updated_at or 'absent' }}" />
+    <label class="check">
+      <input type="checkbox" name="enabled" value="1" {{ 'checked' if automod.enabled }} {{ 'disabled' if not can_edit }} />
+      <span>NGワードを変更したときに Discord AutoMod へ自動で同期する（ON にすると直ちに 1 回同期します）</span>
+    </label>
+    <div class="actions">
+      <button class="button" type="submit" {{ 'disabled' if not can_edit }}>自動同期の設定を保存する</button>
+    </div>
+  </form>
+  <div class="actions">
+    <form method="post" action="/guilds/{{ guild.id }}/filter/automod/sync" class="inline-form" data-confirm="NGワードを Discord AutoMod へ今すぐ同期しますか？">
+      <input type="hidden" name="csrf" value="{{ csrf }}" />
+      <button class="button button-primary" type="submit" {{ 'disabled' if not can_edit or not bot_running }}>今すぐ同期する</button>
+    </form>
+    {% if automod.rule_id %}
+    <form method="post" action="/guilds/{{ guild.id }}/filter/automod/remove" class="inline-form" data-confirm="Moriq の管理ルールを Discord から削除しますか？（手動で作成したルールには触れません）">
+      <input type="hidden" name="csrf" value="{{ csrf }}" />
+      <button class="button button-danger" type="submit" {{ 'disabled' if not can_edit or not bot_running }}>管理ルールを削除する</button>
+    </form>
+    {% endif %}
+  </div>
+  {% if not bot_running %}<p class="hint">Bot が起動していないため、いまは同期を実行できません。状態の確認と自動同期の設定だけは変更できます。</p>{% endif %}
+</section>
 
 <section class="card">
   <div class="card-head"><h2>単語・フレーズを追加（一括入力）</h2></div>

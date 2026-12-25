@@ -7,7 +7,7 @@ from typing import Any
 import discord
 
 from cogs.ui import field, info_embed, warning_embed
-from services import ai_moderation, antispam, ngword, timeutil
+from services import ai_moderation, antispam, ngword, ngword_automod, timeutil
 from services.guild_settings import GuildSettings
 
 from .constants import _ANTIBOT_USAGE, _CROSS_ALERT_USER_LIMIT
@@ -165,10 +165,97 @@ def _ngword_alert_embed(
     return embed
 
 
+def _ngword_automod_skip_lines(skipped_detail: list[dict[str, Any]], *, limit: int = 5) -> str:
+    """スキップ理由ごとの件数と例を 1 つの文字列にする（画面・Embed 共通の文面）。"""
+    lines: list[str] = []
+    for item in skipped_detail[:limit]:
+        reason = str(item.get("reason") or "")
+        label = ngword_automod.SKIP_REASON_LABELS.get(reason, reason or "理由不明")
+        count = int(item.get("count") or 0)
+        examples = [str(example) for example in (item.get("examples") or []) if example]
+        example_text = ""
+        if examples:
+            example_text = "（例: " + "、".join(f"`{_ngword_pattern_text(example)}`" for example in examples[:3]) + "）"
+        lines.append(f"• {label}: {count} 件{example_text}")
+    return "\n".join(lines)
+
+
+def _ngword_automod_status_embed(automod: ngword_automod.AutomodSyncSettings) -> discord.Embed:
+    """`/filter automod status` の表示（自動同期の設定と最後の同期結果）。"""
+    embed = info_embed(
+        "🤖 Discord AutoMod 同期",
+        "NGワードの単語・フレーズを Discord 純正 AutoMod の KEYWORD ルール（Moriq の専用ルール）へ同期します。"
+        "正規表現は同期の対象外です。手動で作成した既存の AutoMod ルールには触れません。",
+    )
+    field(embed, "自動同期", "✅ ON" if automod.enabled else "⏸️ OFF（既定）", inline=True)
+    field(
+        embed,
+        "管理ルール",
+        f"ID `{automod.rule_id}`" if automod.rule_id is not None else "未作成",
+        inline=True,
+    )
+    field(embed, "同期済み", f"{automod.synced_count} 語", inline=True)
+    field(
+        embed,
+        "最終同期",
+        f"{_format_detected_at(automod.last_synced_at)}（{automod.synced_count} 語・スキップ {automod.skipped_count} 件）"
+        if automod.last_synced_at
+        else "まだありません",
+        inline=False,
+    )
+    if automod.skipped_detail:
+        field(
+            embed,
+            "スキップした理由",
+            _ngword_automod_skip_lines(automod.skipped_detail),
+            inline=False,
+        )
+    if automod.last_error:
+        field(
+            embed,
+            "最後のエラー",
+            f"{_ngword_pattern_text(automod.last_error)}（試行: {_format_detected_at(automod.last_attempt_at)}）",
+            inline=False,
+        )
+    field(
+        embed,
+        "使い方",
+        "`.!filter automod status` / `sync`（今すぐ同期） / `toggle <on|off>`（自動同期の ON/OFF） / `remove`（管理ルールを削除）",
+        inline=False,
+    )
+    return embed
+
+
+def _ngword_automod_result_embed(report: ngword_automod.SyncReport) -> discord.Embed:
+    """`/filter automod sync`・`toggle`・`remove` の結果表示。"""
+    if not report.ok:
+        embed = warning_embed("Discord AutoMod と同期できませんでした", report.error or "不明なエラー")
+        field(embed, "NGワード本体", "変わっていません（登録・設定はそのままです）。", inline=False)
+        return embed
+    titles = {
+        "created": "✅ Discord AutoMod に同期しました（専用ルールを作成）",
+        "updated": "✅ Discord AutoMod に同期しました（専用ルールを更新）",
+        "deleted": "✅ Discord AutoMod の管理ルールを削除しました",
+        "unchanged": "ℹ️ Discord AutoMod 同期（変更なし）",
+    }
+    embed = info_embed(titles.get(report.action, "Discord AutoMod 同期"))
+    if report.action in {"created", "updated"}:
+        field(embed, "同期した語数", f"{report.synced_count} 語", inline=True)
+        field(embed, "スキップ", f"{report.skipped_count} 件", inline=True)
+        if report.rule_id is not None:
+            field(embed, "ルール ID", f"`{report.rule_id}`", inline=True)
+    if report.skipped_detail:
+        field(embed, "スキップした理由", _ngword_automod_skip_lines(report.skipped_detail), inline=False)
+    if report.notes:
+        field(embed, "補足", "\n".join(report.notes), inline=False)
+    return embed
+
+
 def _ngword_status_embed(
     settings: ngword.NgwordSettings,
     counts: dict[str, int],
     guild_settings: GuildSettings | None,
+    automod: ngword_automod.AutomodSyncSettings | None = None,
 ) -> discord.Embed:
     """`/filter status` の表示。"""
     embed = info_embed(
@@ -201,11 +288,22 @@ def _ngword_status_embed(
         f" ほか {len(channels) - 10} 件" if len(channels) > 10 else ""
     )
     field(embed, "除外チャンネル", channel_text or "なし", inline=False)
+    if automod is not None:
+        if automod.rule_id is not None:
+            automod_text = (
+                f"{'自動同期 ON' if automod.enabled else '自動同期 OFF'}・同期済み {automod.synced_count} 語"
+                f"（ルール ID `{automod.rule_id}`）"
+            )
+        else:
+            automod_text = "未同期（`/filter automod sync` で同期）"
+        if automod.last_error:
+            automod_text += f"・最後のエラー: {_ngword_pattern_text(automod.last_error)}"
+        field(embed, "Discord AutoMod 同期", automod_text, inline=False)
     field(
         embed,
         "使い方",
         "`.!filter status` / `toggle` / `action <delete|heat|warn>` / `add <単語>` / `remove <単語>` / `list` / "
-        "`test <文章>` / `exclude [role] [channel] [state]`",
+        "`test <文章>` / `exclude [role] [channel] [state]` / `automod <status|sync|toggle|remove>`",
         inline=False,
     )
     return embed
