@@ -672,6 +672,10 @@ async def test_migrate_from_v44_adds_verify_web_requests(tmp_path):
         " created_at, updated_at, updated_by) VALUES (1, 1, 'button', 555, 10, '', '', 't', 't', 7)"
     )
     await conn.commit()
+    # v44 には Web 認証待ちのテーブルはまだ無い（v45 で新規作成する）。
+    cursor = await conn.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='verify_web_requests'")
+    await cursor.fetchone()
+    await cursor.close()
     await conn.close()
 
     database = Database(path)
@@ -682,17 +686,26 @@ async def test_migrate_from_v44_adds_verify_web_requests(tmp_path):
         assert settings.enabled is True
         assert settings.mode == "button"
         assert settings.verified_role_id == 10
+        # 新しいテーブルには v45 の列（claimed_at）まである。
+        cursor = await database.conn.execute("PRAGMA table_info(verify_web_requests)")
+        columns = {row["name"] for row in await cursor.fetchall()}
+        await cursor.close()
+        assert {"token_hash", "settings_version", "requested_at", "expires_at", "claimed_at"} <= columns
         # 既存ギルドの認証待ちは空で移行される。
         assert await verify_service.count_web_requests(database, 1) == 0
-        # 新しいテーブルに発行・検証・消費できる。
+        # 新しいテーブルに発行・検証・予約・確定できる。
         token, request = await verify_service.issue_web_request(
             database, 1, 42, settings.version, "secret", ttl_seconds=600
         )
         assert await verify_service.count_web_requests(database, 1) == 1
         assert verify_service.request_is_active(request) is True
         assert await verify_service.validate_web_token(database, token, "secret") is not None
-        assert await verify_service.consume_web_token(database, token, "secret") is not None
-        assert await verify_service.consume_web_token(database, token, "secret") is None
+        reserved = await verify_service.reserve_web_token(database, token, "secret")
+        assert reserved is not None
+        assert await verify_service.release_web_token(database, token) is True
+        assert await verify_service.reserve_web_token(database, token, "secret") is not None
+        assert await verify_service.finalize_web_token(database, token) is True
+        assert await verify_service.finalize_web_token(database, token) is False
         assert await verify_service.count_web_requests(database, 1) == 0
     finally:
         await database.close()
