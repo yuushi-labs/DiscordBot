@@ -161,7 +161,7 @@ pip-audit                            # 入れた環境の依存を監査
 
 ## ステータス
 
-第 25 弾（チケットの自動クローズ — 無反応 N 時間で事前通知→猶予後にクローズ）、第 26 弾（Anti-Nuke 追加トリガー — Webhook 作成・削除 / Prune / 危険なロール権限の付与 / 招待削除 / サーバー設定変更の検知、既定は検知＋通知のみ）を実装済みです。
+第 25 弾（チケットの自動クローズ — 無反応 N 時間で事前通知→猶予後にクローズ）、第 26 弾（Anti-Nuke 追加トリガー — Webhook 作成・削除 / Prune / 危険なロール権限の付与 / 招待削除 / サーバー設定変更の検知、既定は検知＋通知のみ）、第 27 弾（招待トラッカー）、第 28 弾（ボタン式ロールパネル・期限付きロール）、第 29 弾（NGワードの Discord 純正 AutoMod 同期）、第 30 弾（チケットの事前フォーム・Web ダッシュボードからの返信 — 既定 OFF）を実装済みです。
 
 ### 第 3 弾: UX 改良のポイント
 
@@ -169,7 +169,7 @@ pip-audit                            # 入れた環境の依存を監査
 
 | 機能 | 改良 |
 | --- | --- |
-| チケット | **🙋 担当する（Claim）** を無料で標準搭載。Embed の担当者欄を即更新。終了時に **Markdown の会話ログ（Transcript）** を自動生成してログチャンネルへ添付。`@everyone` の閲覧を明示的に拒否し、1 人 1 件の連打を防止 |
+| チケット | **🙋 担当する（Claim）** を無料で標準搭載。Embed の担当者欄を即更新。終了時に **Markdown の会話ログ（Transcript）** を自動生成してログチャンネルへ添付。`@everyone` の閲覧を明示的に拒否し、1 人 1 件の連打を防止。**事前フォーム**（作成前に最大 5 問・既定は質問なし）と**Web ダッシュボードからのスタッフ返信**（opt-in・既定 OFF）にも対応 |
 | ロールパネル | **📋 所持ロール確認**、単一選択（排他）モード、Bot のロール階層不足を「どこを直すか」まで案内（Carl-bot で最多の失敗原因） |
 | ウェルカム | Embed タイトル・カラー、**ライブプレビュー**とテスト送信、自動付与ロールの階層警告 |
 | 投票 | `█████░░░░░ 50% (3票)` のバー、**自分の投票を確認**、**投票を取り消す** |
@@ -191,7 +191,7 @@ pip-audit                            # 入れた環境の依存を監査
 | ロールパネル | `/rolepanel create` `/rolepanel add` `/rolepanel remove` `/rolepanel list` | ロール Select（セレクト式）／ロールごとの Button（ボタン式・20 個まで）・表示更新 Button・所持ロール確認 Button |
 | 期限付きロール | `/role temp status` `/role temp toggle` `/role temp add` `/role temp remove` `/role temp list` `/role temp maxdays` | なし（期限切れは 20 秒ごとのバックグラウンド処理で自動剥離） |
 | ウェルカム＆自動ロール | `/welcome setup` `/welcome status` | プレビュー・テスト送信・ON/OFF Button |
-| チケット | `/ticket panel` `/ticket add` `/ticket close` `/ticket status` | 作成 Button・担当 Button・閉じる確認 Button |
+| チケット | `/ticket panel` `/ticket add` `/ticket close` `/ticket status` `/ticket form` | 作成 Button・担当 Button・閉じる確認 Button・事前フォーム Modal |
 | 投票・アンケート | `/poll` | 選択肢 5 つ＋確認・取消・締切 Button（リアルタイム集計） |
 | リマインダー | `/remind set` `/remind list` `/remind cancel` | 通知メッセージのスヌーズ・完了 Button |
 | カスタムタグ | `/tag set` `/tag get` `/tag list` `/tag delete` | 一覧の Select |
@@ -204,4 +204,4 @@ pip-audit                            # 入れた環境の依存を監査
 | Web ダッシュボードの案内 | `/dashboard` | 公開 URL を開くリンク Button |
 
 
-すべて `/` と `.!` の両方で動き、状態は SQLite（スキーマ v42・81 テーブル）に保存するため再起動後もボタン・リマインダー・抽選がそのまま動きます。実装の詳細とコマンド一覧は [`cogs/README.md`](cogs/README.md)、サービスとテーブルの対応は [`services/README.md`](services/README.md) を参照してください。既定値（プリセットの数値・しきい値など）は [`services/tuning.py`](services/tuning.py) に集約しており、SPEC 9.4 で確定しています（ギルド単位の上書きは `⚙️ 数値詳細(Modal)` や Web の設定画面から）。
+すべて `/` と `.!` の両方で動き、状態は SQLite（スキーマ v43・82 テーブル）に保存するため再起動後もボタン・リマインダー・抽選がそのまま動きます。実装の詳細とコマンド一覧は [`cogs/README.md`](cogs/README.md)、サービスとテーブルの対応は [`services/README.md`](services/README.md) を参照してください。既定値（プリセットの数値・しきい値など）は [`services/tuning.py`](services/tuning.py) に集約しており、SPEC 9.4 で確定しています（ギルド単位の上書きは `⚙️ 数値詳細(Modal)` や Web の設定画面から）。

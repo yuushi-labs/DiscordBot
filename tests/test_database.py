@@ -23,6 +23,7 @@ EXPECTED_TABLES = {
     "ticket_panels",
     "tickets",
     "ticket_autoclose_settings",
+    "ticket_web_reply_settings",
     "polls",
     "poll_votes",
     "reminders",
@@ -105,8 +106,8 @@ async def test_foreign_keys(db):
 
 def test_schema_version_and_table_count_are_pinned():
     # ドキュメント（README / services/README / SPEC）と同時に更新する。
-    assert SCHEMA_VERSION == 42
-    assert len(EXPECTED_TABLES) == 81
+    assert SCHEMA_VERSION == 43
+    assert len(EXPECTED_TABLES) == 82
 
 
 async def test_schema_version(db):
@@ -237,6 +238,22 @@ async def test_v40_rolepanel_style_and_temp_role_tables_exist(db):
         "last_error",
         "revoked_at",
     } <= role_columns
+
+
+async def test_v43_ticket_form_and_web_reply_columns_exist(db):
+    cursor = await db.conn.execute("PRAGMA table_info(ticket_panels)")
+    panel_columns = {row["name"] for row in await cursor.fetchall()}
+    cursor = await db.conn.execute("PRAGMA table_info(tickets)")
+    ticket_columns = {row["name"] for row in await cursor.fetchall()}
+    cursor = await db.conn.execute("PRAGMA table_info(ticket_web_reply_settings)")
+    reply_columns = {row["name"] for row in await cursor.fetchall()}
+    cursor = await db.conn.execute("PRAGMA table_info(ngword_automod)")
+    automod_columns = {row["name"] for row in await cursor.fetchall()}
+    await cursor.close()
+    assert {"form_questions", "revision"} <= panel_columns
+    assert "form_answers" in ticket_columns
+    assert {"guild_id", "enabled", "revision", "updated_at", "updated_by"} <= reply_columns
+    assert {"guild_id", "enabled", "rule_id"} <= automod_columns
 
 
 async def test_expected_tables_created(db):
@@ -509,5 +526,76 @@ async def test_migrate_from_v39_adds_rolepanel_style_and_temp_roles(tmp_path):
         names = {row["name"] for row in await cursor.fetchall()}
         await cursor.close()
         assert names == {"temp_role_settings", "temp_roles"}
+    finally:
+        await database.close()
+
+
+async def test_migrate_from_v42_adds_ticket_form_and_web_reply_settings(tmp_path):
+    """v42 の DB を開いたとき、既存のチケットパネル・チケットと自動応答テーブルを保ったまま v43 の列とテーブルを追加する。"""
+    import aiosqlite
+
+    from services import tickets as ticket_service
+    from services.database import MIGRATIONS, Database, _statements
+
+    path = tmp_path / "v42.db"
+    conn = await aiosqlite.connect(path)
+    for version, sql in MIGRATIONS:
+        if version > 42:
+            break
+        for statement in _statements(sql):
+            await conn.execute(statement)
+    await conn.execute("DELETE FROM schema_version")
+    await conn.execute("INSERT INTO schema_version (version) VALUES (42)")
+    await conn.execute("INSERT INTO ngword_automod (guild_id, enabled, synced_count) VALUES (1, 0, 2)")
+    await conn.execute("INSERT INTO autoresponder_settings (guild_id, enabled, cooldown_seconds) VALUES (1, 1, 10)")
+    await conn.execute(
+        "INSERT INTO autoresponder_rules (guild_id, trigger_type, trigger, match_key, reply, enabled, hits,"
+        " created_at, updated_at) VALUES (1, 'contains', '申請方法', '申請方法', 'こちら', 1, 3, 't', 't')"
+    )
+    await conn.execute(
+        "INSERT INTO ticket_panels (message_id, guild_id, channel_id, category_id, support_role_ids, title, description,"
+        " counter, created_at) VALUES (10, 1, 2, NULL, '[5]', '古いパネル', '', 3, 't')"
+    )
+    await conn.execute(
+        "INSERT INTO tickets (guild_id, channel_id, user_id, status, created_at, last_activity_at)"
+        " VALUES (1, 100, 7, 'open', 't', 't')"
+    )
+    await conn.commit()
+    await conn.close()
+
+    database = Database(path)
+    await database.connect()
+    try:
+        assert await database.schema_version() == SCHEMA_VERSION
+        panel = await ticket_service.get_panel(database, 10)
+        assert panel is not None
+        assert panel.title == "古いパネル"
+        assert panel.counter == 3
+        assert panel.form_questions == []
+        assert panel.revision == 0
+        ticket = await ticket_service.get_by_channel(database, 100)
+        assert ticket is not None
+        assert ticket.form_answers == []
+        settings = await ticket_service.get_web_reply_settings(database, 1)
+        assert settings.enabled is False
+        assert settings.revision == 0
+        cursor = await database.conn.execute(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name = 'ticket_web_reply_settings'"
+        )
+        rows = await cursor.fetchall()
+        await cursor.close()
+        assert [row["name"] for row in rows] == ["ticket_web_reply_settings"]
+        cursor = await database.conn.execute("SELECT synced_count FROM ngword_automod WHERE guild_id = 1")
+        row = await cursor.fetchone()
+        await cursor.close()
+        assert row is not None and row["synced_count"] == 2
+        cursor = await database.conn.execute("SELECT enabled FROM autoresponder_settings WHERE guild_id = 1")
+        row = await cursor.fetchone()
+        await cursor.close()
+        assert row is not None and row["enabled"] == 1
+        cursor = await database.conn.execute("SELECT hits, reply FROM autoresponder_rules WHERE guild_id = 1")
+        row = await cursor.fetchone()
+        await cursor.close()
+        assert row is not None and row["hits"] == 3 and row["reply"] == "こちら"
     finally:
         await database.close()

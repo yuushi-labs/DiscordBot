@@ -13,7 +13,8 @@ from discord.ext import commands, tasks
 
 from .autoclose import AUTOCLOSE_INTERVAL_SECONDS, handle_message_activity, run_autoclose_pass, seed_known_channels
 from .commands import TicketCommandsMixin
-from .views import TicketCloseView, TicketControlView, TicketPanelView, TicketUnclaimView
+from .forms import PendingTicketForm, clear_pending_forms
+from .views import TicketCloseView, TicketControlView, TicketPanelView, TicketUnclaimView, handle_form_interaction
 
 if TYPE_CHECKING:
     from main import DiscordBot
@@ -36,6 +37,10 @@ class Tickets(TicketCommandsMixin, commands.Cog):
         self._ticket_channel_cache_overflow = False
         # スキップの監査ログを連投しないための印（同じ対象・段階・理由は 1 回だけ）。
         self._autoclose_skip_audited: set[tuple[int, str, str]] = set()
+        # Web ダッシュボードからの返信の連続送信を抑える送信時刻（送信者の ID → monotonic 秒）。
+        self._web_reply_history: dict[str, list[float]] = {}
+        # 事前フォームの Modal を開いた人の保留状態（(guild_id, user_id) → パネルと質問のスナップショット）。
+        self._pending_ticket_forms: dict[tuple[int, int], PendingTicketForm] = {}
 
     @asynccontextmanager
     async def _panel_lock(self, message_id: int) -> AsyncIterator[None]:
@@ -69,6 +74,7 @@ class Tickets(TicketCommandsMixin, commands.Cog):
     async def cog_unload(self) -> None:
         if self.ticket_autoclose_loop.is_running():
             self.ticket_autoclose_loop.cancel()
+        clear_pending_forms(self._pending_ticket_forms)
 
     @commands.Cog.listener()
     async def on_ready(self) -> None:
@@ -86,3 +92,8 @@ class Tickets(TicketCommandsMixin, commands.Cog):
     @commands.Cog.listener()
     async def on_message(self, message: discord.Message) -> None:
         await handle_message_activity(self, message)
+
+    @commands.Cog.listener()
+    async def on_interaction(self, interaction: discord.Interaction) -> None:
+        """事前フォームの Modal 提出を、登録の寿命に依存せず受け付ける（`views.handle_form_interaction`）。"""
+        await handle_form_interaction(self, interaction)

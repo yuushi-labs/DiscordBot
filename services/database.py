@@ -17,7 +17,7 @@ from typing import Any
 
 import aiosqlite
 
-SCHEMA_VERSION = 42
+SCHEMA_VERSION = 43
 
 SCHEMA_V1 = """
 CREATE TABLE IF NOT EXISTS schema_version (
@@ -1580,6 +1580,33 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_autoresponder_rules_unique
 """
 
 
+# v43: チケットの事前フォーム（作成前に質問して回答をチケットへ保存）と、Web ダッシュボードからの
+# スタッフ返信（ギルド単位の opt-in・既定 OFF）。
+#
+# - `ticket_panels.form_questions` は「チケットを作成」ボタンを押したときに出す質問の JSON 配列
+#   （最大 5 問。`label` / `style`（short|paragraph）/ `required` / `max_length` / `placeholder`）。
+#   空配列（既定）は質問なし＝従来どおりボタンですぐ作成する。
+# - `ticket_panels.revision` は設定を変更するたびに +1 する楽観ロックの世代（Web の同時編集を検知する）。
+# - `tickets.form_answers` はチケット作成時に回答した内容の JSON 配列（`label` / `answer`）。
+#   チケットチャンネル（非公開）の初回 Embed と Transcript にだけ表示する。
+# - `ticket_web_reply_settings` はギルドごとに 1 件の opt-in 設定（既定 OFF）。`revision` は
+#   Web の同時編集を検知する世代。有効なギルドだけが Web ダッシュボードから返信を送れる。
+SCHEMA_V43 = """
+ALTER TABLE ticket_panels ADD COLUMN form_questions TEXT NOT NULL DEFAULT '[]';
+ALTER TABLE ticket_panels ADD COLUMN revision INTEGER NOT NULL DEFAULT 0;
+
+ALTER TABLE tickets ADD COLUMN form_answers TEXT NOT NULL DEFAULT '[]';
+
+CREATE TABLE IF NOT EXISTS ticket_web_reply_settings (
+    guild_id   INTEGER PRIMARY KEY,
+    enabled    INTEGER NOT NULL DEFAULT 0,
+    revision   INTEGER NOT NULL DEFAULT 0,
+    updated_at TEXT    NOT NULL DEFAULT '',
+    updated_by INTEGER
+);
+"""
+
+
 MIGRATIONS: tuple[tuple[int, str], ...] = (
     (1, SCHEMA_V1),
     (2, SCHEMA_V2),
@@ -1623,6 +1650,7 @@ MIGRATIONS: tuple[tuple[int, str], ...] = (
     (40, SCHEMA_V40),
     (41, SCHEMA_V41),
     (42, SCHEMA_V42),
+    (43, SCHEMA_V43),
 )
 
 

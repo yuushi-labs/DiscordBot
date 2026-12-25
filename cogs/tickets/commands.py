@@ -23,6 +23,7 @@ from cogs.ui import (
 )
 from services import tickets as ticket_service
 from services import tuning
+from services.revision import RevisionConflict
 
 from .embeds import _panel_embed
 from .helpers import (
@@ -36,11 +37,12 @@ from .helpers import (
 )
 from .panel import TicketPanelMixin
 from .views import TicketCloseView, TicketPanelView
+from .web_reply import TicketWebReplyMixin
 
 logger = logging.getLogger(__name__)
 
 
-class TicketCommandsMixin(TicketPanelMixin):
+class TicketCommandsMixin(TicketPanelMixin, TicketWebReplyMixin):
     @hybrid_group(
         name="ticket",
         description="サポートチケットのパネル設置・対応を行います。",
@@ -683,3 +685,337 @@ class TicketCommandsMixin(TicketPanelMixin):
             embed=success_embed("自動クローズの設定を保存しました", self._autoclose_summary(updated) + clamped_note),
             mention_author=False,
         )
+
+    # ------------------------------------------------------------------ 事前フォーム（Ticket Form）
+    def _form_embed(self, panel: ticket_service.TicketPanel) -> discord.Embed:
+        """事前フォームの設定内容を表す Embed。"""
+        embed = info_embed(
+            "チケットの事前フォーム",
+            f"パネル: `{panel.message_id}` ・ 質問 {len(panel.form_questions)} / "
+            f"{ticket_service.MAX_FORM_QUESTIONS} 問",
+        )
+        if panel.form_questions:
+            field(embed, "質問", ticket_service.form_question_lines(panel.form_questions), inline=False)
+        else:
+            field(embed, "質問", "未設定（質問なし＝ボタンですぐチケットを作成）", inline=False)
+        field(
+            embed,
+            "変え方",
+            "`/ticket form add 質問文 [style] [required] [max_length] [placeholder]` で追加、"
+            "`/ticket form remove <number>` で削除、`/ticket form clear` ですべて消せます。\n"
+            "Web の「チケット」画面からも編集できます。",
+            inline=False,
+        )
+        return embed
+
+    async def _resolve_form_panel(
+        self, ctx: commands.Context, message_id: str | None
+    ) -> ticket_service.TicketPanel | None:
+        """`/ticket form` の対象パネルを解決して閲覧権限を確認する（失敗時は案内を返す）。"""
+        guild = ctx.guild
+        assert guild is not None
+        panel: ticket_service.TicketPanel | None = None
+        if message_id is not None:
+            try:
+                value = parse_message_id(message_id)
+                if value > tuning.MAX_SNOWFLAKE:
+                    raise ValueError("メッセージ ID が大きすぎます。")
+            except ValueError:
+                await _reply_command(
+                    ctx, error_embed("パネルが見つかりません", "メッセージIDは数字で指定してください。")
+                )
+                return None
+            panel = await ticket_service.get_panel(self.bot.db, value)
+            if panel is not None and panel.guild_id != guild.id:
+                # 別のサーバーのパネルは内容も操作も見せない。
+                panel = None
+        else:
+            if not isinstance(ctx.channel, discord.TextChannel):
+                await _reply_command(
+                    ctx,
+                    error_embed("操作できません", "パネルのチャンネルで実行するか、メッセージIDを指定してください。"),
+                )
+                return None
+            panel = await ticket_service.get_panel_by_channel(self.bot.db, guild.id, ctx.channel.id)
+        if panel is None:
+            await _reply_command(
+                ctx,
+                error_embed(
+                    "パネルが見つかりません",
+                    "このサーバーに登録されたパネルではありません。`/ticket list` で一覧を確認するか、"
+                    "パネルのチャンネルで実行してください。",
+                ),
+            )
+            return None
+        if problem := await _panel_view_problem(guild, panel, ctx.author):
+            await _reply_command(ctx, error_embed("操作できません", problem))
+            return None
+        return panel
+
+    @ticket.group(
+        name="form",
+        description="チケットパネルの事前フォーム（作成前の質問）を確認・編集します。",
+        invoke_without_command=True,
+    )
+    @commands.guild_only()
+    @commands.has_guild_permissions(manage_channels=True)
+    async def form(self, ctx: commands.Context) -> None:
+        await ctx.reply(
+            embed=info_embed(
+                "チケットの事前フォーム",
+                "パネルに最大 5 問の質問を設定すると、利用者が「チケットを作成」を押したときに Modal で"
+                "回答してからチケットが作成されます（既定は質問なし＝ボタンですぐ作成）。\n"
+                "`/ticket form show` で確認、`/ticket form add` で追加、`/ticket form remove <number>` で削除、"
+                "`/ticket form clear` で全消去します。Web の「チケット」画面からも編集できます。",
+            ),
+            mention_author=False,
+        )
+
+    @group_command(form, name="show", description="パネルの事前フォームの質問を表示します。")
+    @app_commands.describe(
+        message_id="対象パネルのメッセージID（省略するとこのチャンネルの最新パネル。候補から選べます）"
+    )
+    @app_commands.autocomplete(message_id=panel_autocomplete)
+    @commands.guild_only()
+    @commands.has_guild_permissions(manage_channels=True)
+    async def form_show(self, ctx: commands.Context, message_id: str | None = None) -> None:
+        if ctx.interaction is not None:
+            await ctx.interaction.response.defer(ephemeral=True)
+        panel = await self._resolve_form_panel(ctx, message_id)
+        if panel is None:
+            return
+        await _reply_command(ctx, self._form_embed(panel))
+
+    @group_command(form, name="add", description="パネルの事前フォームに質問を 1 つ追加します（最大 5 問）。")
+    @app_commands.describe(
+        question="質問文（45 文字以内）",
+        style="回答の形式（short: 短文 / paragraph: 長文）",
+        required="必須にするか（True: 必須 / False: 任意）",
+        max_length="回答の文字数上限（省略すると形式ごとの既定値。範囲外は丸めます）",
+        placeholder="入力欄の例文（任意・100 文字以内）",
+        message_id="対象パネルのメッセージID（省略するとこのチャンネルの最新パネル）",
+    )
+    @app_commands.choices(
+        style=[
+            app_commands.Choice(name="short（短文）", value="short"),
+            app_commands.Choice(name="paragraph（長文）", value="paragraph"),
+        ]
+    )
+    @app_commands.autocomplete(message_id=panel_autocomplete)
+    @commands.guild_only()
+    @commands.has_guild_permissions(manage_channels=True)
+    async def form_add(
+        self,
+        ctx: commands.Context,
+        question: str,
+        style: str = "short",
+        required: bool = True,
+        max_length: int | None = None,
+        placeholder: str | None = None,
+        message_id: str | None = None,
+    ) -> None:
+        guild = ctx.guild
+        assert guild is not None
+        if ctx.interaction is not None:
+            await ctx.interaction.response.defer(ephemeral=True)
+        panel = await self._resolve_form_panel(ctx, message_id)
+        if panel is None:
+            return
+        if len(panel.form_questions) >= ticket_service.MAX_FORM_QUESTIONS:
+            await _reply_command(
+                ctx,
+                error_embed(
+                    "追加できません",
+                    f"事前フォームの質問は最大 {ticket_service.MAX_FORM_QUESTIONS} 問までです。"
+                    "`/ticket form remove` で減らしてから追加してください。",
+                ),
+            )
+            return
+        try:
+            new_question = ticket_service.clean_form_question(
+                {
+                    "label": question,
+                    "style": style,
+                    "required": required,
+                    "max_length": max_length,
+                    "placeholder": placeholder or "",
+                }
+            )
+        except ValueError as error:
+            await _reply_command(ctx, error_embed("追加できません", str(error)))
+            return
+        try:
+            updated = await ticket_service.update_panel(
+                self.bot.db,
+                panel.message_id,
+                guild_id=guild.id,
+                form_questions=[*panel.form_questions, new_question],
+                expect_revision=panel.revision,
+                audit={
+                    "actor": str(ctx.author),
+                    "actor_id": ctx.author.id,
+                    "action": "ticket.form",
+                    "detail": {
+                        "source": "discord",
+                        "message_id": panel.message_id,
+                        "question_count": len(panel.form_questions) + 1,
+                    },
+                },
+            )
+        except (RevisionConflict, ValueError) as error:
+            await _reply_command(ctx, error_embed("追加できません", str(error)))
+            return
+        if updated is None:
+            await _reply_command(
+                ctx,
+                error_embed(
+                    "パネルが見つかりません", "削除された可能性があります。`/ticket panel` で作り直してください。"
+                ),
+            )
+            return
+        embed = success_embed(
+            "事前フォームに質問を追加しました",
+            self._form_embed(updated).description or "",
+        )
+        field(embed, "質問", ticket_service.form_question_lines(updated.form_questions), inline=False)
+        if not await self._refresh_panel_message(guild, updated):
+            field(
+                embed,
+                "⚠️ パネルを更新できませんでした",
+                "元のメッセージが削除されたか、権限がありません。`/ticket panel` で設置し直してください。",
+                inline=False,
+            )
+        await _reply_command(ctx, embed)
+
+    @group_command(form, name="remove", description="パネルの事前フォームから指定した番号の質問を削除します。")
+    @app_commands.describe(
+        number="削除する質問の番号（`/ticket form show` の 1 から始まる番号）",
+        message_id="対象パネルのメッセージID（省略するとこのチャンネルの最新パネル）",
+    )
+    @app_commands.autocomplete(message_id=panel_autocomplete)
+    @commands.guild_only()
+    @commands.has_guild_permissions(manage_channels=True)
+    async def form_remove(self, ctx: commands.Context, number: int, message_id: str | None = None) -> None:
+        guild = ctx.guild
+        assert guild is not None
+        if ctx.interaction is not None:
+            await ctx.interaction.response.defer(ephemeral=True)
+        panel = await self._resolve_form_panel(ctx, message_id)
+        if panel is None:
+            return
+        if not panel.form_questions:
+            await _reply_command(ctx, info_embed("質問はありません", "このパネルには事前フォームの質問がありません。"))
+            return
+        if number < 1 or number > len(panel.form_questions):
+            await _reply_command(
+                ctx,
+                error_embed(
+                    "削除できません",
+                    f"番号は 1〜{len(panel.form_questions)} の範囲で指定してください。",
+                ),
+            )
+            return
+        remaining = [item for index, item in enumerate(panel.form_questions, start=1) if index != number]
+        try:
+            updated = await ticket_service.update_panel(
+                self.bot.db,
+                panel.message_id,
+                guild_id=guild.id,
+                form_questions=remaining,
+                expect_revision=panel.revision,
+                audit={
+                    "actor": str(ctx.author),
+                    "actor_id": ctx.author.id,
+                    "action": "ticket.form",
+                    "detail": {
+                        "source": "discord",
+                        "message_id": panel.message_id,
+                        "question_count": len(remaining),
+                    },
+                },
+            )
+        except (RevisionConflict, ValueError) as error:
+            await _reply_command(ctx, error_embed("削除できません", str(error)))
+            return
+        if updated is None:
+            await _reply_command(
+                ctx,
+                error_embed(
+                    "パネルが見つかりません", "削除された可能性があります。`/ticket panel` で作り直してください。"
+                ),
+            )
+            return
+        embed = success_embed(
+            "事前フォームの質問を削除しました",
+            f"削除した番号: {number} ・ 残り {len(updated.form_questions)} 問",
+        )
+        if updated.form_questions:
+            field(embed, "質問", ticket_service.form_question_lines(updated.form_questions), inline=False)
+        if not await self._refresh_panel_message(guild, updated):
+            field(
+                embed,
+                "⚠️ パネルを更新できませんでした",
+                "元のメッセージが削除されたか、権限がありません。`/ticket panel` で設置し直してください。",
+                inline=False,
+            )
+        await _reply_command(ctx, embed)
+
+    @group_command(
+        form, name="clear", description="パネルの事前フォームの質問をすべて削除します（すぐ作成に戻ります）。"
+    )
+    @app_commands.describe(message_id="対象パネルのメッセージID（省略するとこのチャンネルの最新パネル）")
+    @app_commands.autocomplete(message_id=panel_autocomplete)
+    @commands.guild_only()
+    @commands.has_guild_permissions(manage_channels=True)
+    async def form_clear(self, ctx: commands.Context, message_id: str | None = None) -> None:
+        guild = ctx.guild
+        assert guild is not None
+        if ctx.interaction is not None:
+            await ctx.interaction.response.defer(ephemeral=True)
+        panel = await self._resolve_form_panel(ctx, message_id)
+        if panel is None:
+            return
+        if not panel.form_questions:
+            await _reply_command(ctx, info_embed("変更はありません", "このパネルには事前フォームの質問がありません。"))
+            return
+        try:
+            updated = await ticket_service.update_panel(
+                self.bot.db,
+                panel.message_id,
+                guild_id=guild.id,
+                form_questions=[],
+                expect_revision=panel.revision,
+                audit={
+                    "actor": str(ctx.author),
+                    "actor_id": ctx.author.id,
+                    "action": "ticket.form",
+                    "detail": {
+                        "source": "discord",
+                        "message_id": panel.message_id,
+                        "question_count": 0,
+                    },
+                },
+            )
+        except (RevisionConflict, ValueError) as error:
+            await _reply_command(ctx, error_embed("消去できません", str(error)))
+            return
+        if updated is None:
+            await _reply_command(
+                ctx,
+                error_embed(
+                    "パネルが見つかりません", "削除された可能性があります。`/ticket panel` で作り直してください。"
+                ),
+            )
+            return
+        embed = success_embed(
+            "事前フォームを消去しました",
+            "質問なし（ボタンですぐチケットを作成）に戻しました。",
+        )
+        if not await self._refresh_panel_message(guild, updated):
+            field(
+                embed,
+                "⚠️ パネルを更新できませんでした",
+                "元のメッセージが削除されたか、権限がありません。`/ticket panel` で設置し直してください。",
+                inline=False,
+            )
+        await _reply_command(ctx, embed)

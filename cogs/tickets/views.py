@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+from typing import Any
 
 import discord
 
@@ -21,6 +22,15 @@ from services import tickets as ticket_service
 from .autoclose import remember_ticket_channel
 from .constants import EPHEMERAL_UI_TIMEOUT, TICKET_LEAK_NOTE
 from .embeds import ticket_status_embed
+from .forms import (
+    ANSWER_CUSTOM_IDS,
+    FORM_MODAL_ID,
+    PendingFormStore,
+    TicketFormModal,
+    extract_modal_value,
+    remember_pending_form,
+    take_pending_form,
+)
 from .helpers import _can_close, _is_staff, _member_is_staff, _number_from_name, refresh_status_message
 from .transcript import _log_claim, _log_close
 
@@ -72,6 +82,228 @@ class TicketPanelTextModal(discord.ui.Modal):
         await self.save(interaction, title=changed_title, description=changed_description)
 
 
+async def respond_if_existing_ticket(interaction: discord.Interaction, guild: discord.Guild) -> bool:
+    """同じ人が既に開いている（または終了処理中の）チケットがあれば案内を返して `True`。
+
+    送信済みの案内（見つけたチャンネル・状態）をそのまま返し、呼び出し側は新しく作らない。
+    終了処理中でチャンネルが残っている間は二重作成を許さず、Discord 側で削除済み
+    （`NotFound`）のときだけ枠を解放する。確認できない（権限不足・一時的な失敗）ときは
+    安全側で止める。
+    """
+    db = bot_db(interaction)
+    existing = await ticket_service.get_open_by_user(db, guild.id, interaction.user.id)
+    if existing is None:
+        latest = await ticket_service.get_latest_by_user(db, guild.id, interaction.user.id)
+        if latest is not None and latest.status == "closed":
+            # 会話ログの保存に失敗してチャンネルを残している間は、二重作成を許さない。
+            # 削除済み（NotFound）のときだけ枠を解放し、確認できない場合も安全側で止める。
+            try:
+                await bot_client(interaction).fetch_channel(latest.channel_id)
+            except discord.NotFound:
+                pass
+            except (discord.Forbidden, discord.HTTPException):
+                # 確認できないまま枠を解放すると二重作成になるため、枠を保持して案内する。
+                logger.warning("終了済みチケットのチャンネルを確認できませんでした: %s", latest.channel_id)
+                await interaction.response.send_message(
+                    embed=error_embed(
+                        "チケットの状態を確認できません",
+                        "前回のチケットの終了処理が残っている可能性があります。少し待ってから、"
+                        "もう一度「チケットを作成」を押してください。解決しない場合はサーバー管理者にご連絡ください。",
+                    ),
+                    ephemeral=True,
+                )
+                return True
+            else:
+                existing = latest
+    if existing is not None:
+        channel = guild.get_channel(existing.channel_id)
+        alive = channel is not None
+        if not alive:
+            # キャッシュにないだけの可能性があるため、取得して NotFound のときだけ閉じる。
+            try:
+                await bot_client(interaction).fetch_channel(existing.channel_id)
+                alive = True
+            except discord.NotFound:
+                alive = False
+                await ticket_service.close_missing_channel(db, existing.channel_id)
+            except (discord.Forbidden, discord.HTTPException):
+                alive = True
+        if not alive:
+            existing = None
+    if existing is None:
+        return False
+    state = "終了処理中のチケット" if existing.status != "open" else "開いているチケット"
+    channel = guild.get_channel(existing.channel_id)
+    await interaction.response.send_message(
+        embed=error_embed(
+            "すでにチケットがあります",
+            f"{state}: {channel.mention if channel else f'`{existing.channel_id}`'}\n"
+            "解決したらそのチャンネルで「チケットを閉じる」を押してください。",
+        ),
+        ephemeral=True,
+    )
+    return True
+
+
+async def create_ticket_after_checks(
+    interaction: discord.Interaction,
+    *,
+    panel: ticket_service.TicketPanel,
+    answers: list[ticket_service.TicketFormAnswer] | None = None,
+) -> None:
+    """既存チケットの確認まで済んだあとの、チャンネル作成・登録・案内送信・ログ。
+
+    通常の「チケットを作成」押下と、事前フォームの Modal 提出の両方から呼ぶ。
+    事前フォームの回答はチケット（非公開チャンネル）の初回 Embed と DB にだけ保存し、
+    回答にメンションが書かれていても飛ばないよう `AllowedMentions.none()` で送る。
+    """
+    guild = interaction.guild
+    member = interaction.user
+    if guild is None or not isinstance(member, discord.Member):
+        await interaction.response.send_message(
+            embed=error_embed("作成できません", "この操作はサーバー内でのみ行えます。"), ephemeral=True
+        )
+        return
+    await interaction.response.defer(ephemeral=True, thinking=True)
+    number = await ticket_service.next_number(bot_db(interaction), panel.message_id)
+    if not number:
+        await interaction.followup.send(
+            embed=error_embed("作成できません", "パネルの設定が見つかりません。"), ephemeral=True
+        )
+        return
+    if guild.me is None:
+        await interaction.followup.send(
+            embed=error_embed("作成できません", "Bot のメンバー情報を取得できませんでした。"), ephemeral=True
+        )
+        return
+    category = guild.get_channel(panel.category_id) if panel.category_id else None
+    overwrites: dict[discord.Role | discord.Member | discord.Object, discord.PermissionOverwrite] = {
+        guild.default_role: discord.PermissionOverwrite(view_channel=False),
+        member: discord.PermissionOverwrite(
+            view_channel=True,
+            send_messages=True,
+            read_message_history=True,
+            attach_files=True,
+            embed_links=True,
+        ),
+        guild.me: discord.PermissionOverwrite(
+            view_channel=True,
+            send_messages=True,
+            read_message_history=True,
+            manage_channels=True,
+            manage_messages=True,
+        ),
+    }
+    for role_id in panel.support_role_ids:
+        role = guild.get_role(role_id)
+        # 削除済み・@everyone・Bot 管理ロール（managed）は上書きの対象にしない。
+        if role is not None and not role.is_default() and not role.managed:
+            overwrites[role] = discord.PermissionOverwrite(
+                view_channel=True,
+                send_messages=True,
+                read_message_history=True,
+            )
+    try:
+        channel = await guild.create_text_channel(
+            ticket_service.channel_name(member.name, number),
+            category=category if isinstance(category, discord.CategoryChannel) else None,
+            overwrites=overwrites,
+            topic=f"サポートチケット #{number} / 作成者: {member} ({member.id})",
+            reason=f"チケット作成: {member}",
+        )
+    except discord.Forbidden:
+        await interaction.followup.send(
+            embed=error_embed("作成できません", "Bot に「チャンネルの管理」権限がありません。"), ephemeral=True
+        )
+        return
+    except discord.HTTPException:
+        logger.exception("チケットチャンネルの作成に失敗しました")
+        await interaction.followup.send(
+            embed=error_embed("作成できません", "時間をおいて再試行してください。"), ephemeral=True
+        )
+        return
+
+    try:
+        ticket = await ticket_service.open_ticket(
+            bot_db(interaction),
+            guild_id=guild.id,
+            channel_id=channel.id,
+            user_id=member.id,
+            form_answers=answers,
+        )
+    except Exception:
+        # 登録できなかったチャンネルを残さない（チケットとして扱えないため）。
+        logger.exception("チケットの登録に失敗しました")
+        try:
+            await channel.delete(reason="チケット登録に失敗したため取り消し")
+        except discord.HTTPException:
+            logger.warning("登録失敗後のチャンネル削除に失敗しました: %s", channel.id)
+        await interaction.followup.send(
+            embed=error_embed("作成できません", "登録に失敗しました。もう一度お試しください。"), ephemeral=True
+        )
+        return
+    if ticket is None:
+        await channel.delete(reason="チケットの重複作成を防ぐため取り消し")
+        await interaction.followup.send(
+            embed=error_embed("作成できません", "すでに開いているチケットがあります。"), ephemeral=True
+        )
+        return
+    remember_ticket_channel(interaction.client, channel.id)
+
+    try:
+        await channel.send(
+            content=member.mention,
+            embed=ticket_status_embed(ticket, number=number, channel_name=channel.name),
+            view=TicketControlView(),
+            # 事前フォームの回答（利用者の自由入力）にメンションが含まれても飛ばさない。
+            allowed_mentions=discord.AllowedMentions.none()
+            if ticket.form_answers
+            else discord.AllowedMentions(users=True),
+        )
+    except discord.HTTPException:
+        logger.warning("チケットの案内メッセージを送信できませんでした: %s", channel.id)
+
+    await _log_ticket_event(interaction, opened=True, channel=channel, ticket=ticket)
+    await interaction.followup.send(
+        embed=success_embed("チケットを作成しました", f"{channel.mention} で対応します。"), ephemeral=True
+    )
+
+
+async def _log_ticket_event(
+    interaction: discord.Interaction,
+    *,
+    opened: bool,
+    channel: discord.TextChannel,
+    ticket: ticket_service.Ticket,
+) -> None:
+    """チケットの作成・終了を非公開のログチャンネルへ残す（公開チャンネルには送らない）。"""
+    if interaction.guild is None:
+        return
+    try:
+        settings = await guild_settings.get_settings(bot_db(interaction), interaction.guild.id)
+    except Exception:
+        logger.exception("ログチャンネル設定の取得に失敗しました")
+        return
+    log_channel = interaction.guild.get_channel(settings.log_channel_id) if settings.log_channel_id else None
+    if not isinstance(log_channel, discord.TextChannel):
+        return
+    # 公開チャンネルにはチケットの存在（作成者・チャンネル名）も残さない。
+    # 権限は送信の直前に Discord から取り直す（キャッシュの遅れで公開先に送らない）。
+    fresh, problem = await fetch_private_log_channel(interaction.guild, log_channel.id, leak_note=TICKET_LEAK_NOTE)
+    if fresh is None:
+        logger.warning("チケットログの送信を中止しました（%s）: %s", problem, log_channel.id)
+        return
+    title = "🎫 チケット作成" if opened else "🔒 チケット終了"
+    embed = info_embed(
+        title,
+        f"作成者: <@{ticket.user_id}>\nチャンネル: `{channel.name}` (`{channel.id}`)\nチケット ID: `{ticket.id}`",
+    )
+    try:
+        await fresh.send(embed=embed)
+    except discord.HTTPException:
+        logger.warning("チケットログの送信に失敗しました")
+
+
 class TicketPanelView(discord.ui.View):
     """チケット作成パネルの永続 View。"""
 
@@ -103,164 +335,34 @@ class TicketPanelView(discord.ui.View):
                 embed=error_embed("パネルが見つかりません", "`/ticket panel` で作り直してください。"), ephemeral=True
             )
             return
-        existing = await ticket_service.get_open_by_user(bot_db(interaction), interaction.guild.id, interaction.user.id)
-        if existing is None:
-            latest = await ticket_service.get_latest_by_user(
-                bot_db(interaction),
-                interaction.guild.id,
-                interaction.user.id,
-            )
-            if latest is not None and latest.status == "closed":
-                # 会話ログの保存に失敗してチャンネルを残している間は、二重作成を許さない。
-                # 削除済み（NotFound）のときだけ枠を解放し、確認できない場合も安全側で止める。
-                try:
-                    await bot_client(interaction).fetch_channel(latest.channel_id)
-                except discord.NotFound:
-                    pass
-                except (discord.Forbidden, discord.HTTPException):
-                    # 確認できないまま枠を解放すると二重作成になるため、枠を保持して案内する。
-                    logger.warning("終了済みチケットのチャンネルを確認できませんでした: %s", latest.channel_id)
-                    await interaction.response.send_message(
-                        embed=error_embed(
-                            "チケットの状態を確認できません",
-                            "前回のチケットの終了処理が残っている可能性があります。少し待ってから、"
-                            "もう一度「チケットを作成」を押してください。解決しない場合はサーバー管理者にご連絡ください。",
-                        ),
-                        ephemeral=True,
-                    )
-                    return
-                else:
-                    existing = latest
-        if existing is not None:
-            channel = interaction.guild.get_channel(existing.channel_id)
-            alive = channel is not None
-            if not alive:
-                # キャッシュにないだけの可能性があるため、取得して NotFound のときだけ閉じる。
-                try:
-                    await bot_client(interaction).fetch_channel(existing.channel_id)
-                    alive = True
-                except discord.NotFound:
-                    alive = False
-                    await ticket_service.close_missing_channel(
-                        bot_db(interaction),
-                        existing.channel_id,
-                    )
-                except (discord.Forbidden, discord.HTTPException):
-                    alive = True
-            if not alive:
-                existing = None
-        if existing is not None:
-            state = "終了処理中のチケット" if existing.status != "open" else "開いているチケット"
-            await interaction.response.send_message(
-                embed=error_embed(
-                    "すでにチケットがあります",
-                    f"{state}: {channel.mention if channel else f'`{existing.channel_id}`'}\n"
-                    "解決したらそのチャンネルで「チケットを閉じる」を押してください。",
-                ),
-                ephemeral=True,
-            )
-            return
-
-        await interaction.response.defer(ephemeral=True, thinking=True)
         guild = interaction.guild
-        number = await ticket_service.next_number(bot_db(interaction), panel.message_id)
-        if not number:
-            await interaction.followup.send(
-                embed=error_embed("作成できません", "パネルの設定が見つかりません。"), ephemeral=True
-            )
+        if await respond_if_existing_ticket(interaction, guild):
             return
-        if guild.me is None:
-            await interaction.followup.send(
-                embed=error_embed("作成できません", "Bot のメンバー情報を取得できませんでした。"), ephemeral=True
-            )
-            return
-        category = guild.get_channel(panel.category_id) if panel.category_id else None
-        overwrites: dict[discord.Role | discord.Member | discord.Object, discord.PermissionOverwrite] = {
-            guild.default_role: discord.PermissionOverwrite(view_channel=False),
-            interaction.user: discord.PermissionOverwrite(
-                view_channel=True,
-                send_messages=True,
-                read_message_history=True,
-                attach_files=True,
-                embed_links=True,
-            ),
-            guild.me: discord.PermissionOverwrite(
-                view_channel=True,
-                send_messages=True,
-                read_message_history=True,
-                manage_channels=True,
-                manage_messages=True,
-            ),
-        }
-        for role_id in panel.support_role_ids:
-            role = guild.get_role(role_id)
-            # 削除済み・@everyone・Bot 管理ロール（managed）は上書きの対象にしない。
-            if role is not None and not role.is_default() and not role.managed:
-                overwrites[role] = discord.PermissionOverwrite(
-                    view_channel=True,
-                    send_messages=True,
-                    read_message_history=True,
+        if panel.form_questions:
+            # 事前フォームが設定されているパネルは、回答を待ってから作成する。
+            # どのパネルの Modal かは Cog の保留状態（短命・1 回だけ）で覚え、提出は on_interaction で受ける。
+            store = getattr(bot_client(interaction).get_cog("Tickets"), "_pending_ticket_forms", None)
+            if store is None:
+                await interaction.response.send_message(
+                    embed=error_embed(
+                        "作成できません", "チケットの機能が読み込まれていません。時間をおいてもう一度お試しください。"
+                    ),
+                    ephemeral=True,
                 )
-        try:
-            channel = await guild.create_text_channel(
-                ticket_service.channel_name(interaction.user.name, number),
-                category=category if isinstance(category, discord.CategoryChannel) else None,
-                overwrites=overwrites,
-                topic=f"サポートチケット #{number} / 作成者: {interaction.user} ({interaction.user.id})",
-                reason=f"チケット作成: {interaction.user}",
-            )
-        except discord.Forbidden:
-            await interaction.followup.send(
-                embed=error_embed("作成できません", "Bot に「チャンネルの管理」権限がありません。"), ephemeral=True
-            )
-            return
-        except discord.HTTPException:
-            logger.exception("チケットチャンネルの作成に失敗しました")
-            await interaction.followup.send(
-                embed=error_embed("作成できません", "時間をおいて再試行してください。"), ephemeral=True
-            )
-            return
-
-        try:
-            ticket = await ticket_service.open_ticket(
-                bot_db(interaction),
+                return
+            remember_pending_form(
+                store,
                 guild_id=guild.id,
-                channel_id=channel.id,
                 user_id=interaction.user.id,
+                message_id=panel.message_id,
+                channel_id=panel.channel_id,
+                questions=list(panel.form_questions),
             )
-        except Exception:
-            # 登録できなかったチャンネルを残さない（チケットとして扱えないため）。
-            logger.exception("チケットの登録に失敗しました")
-            try:
-                await channel.delete(reason="チケット登録に失敗したため取り消し")
-            except discord.HTTPException:
-                logger.warning("登録失敗後のチャンネル削除に失敗しました: %s", channel.id)
-            await interaction.followup.send(
-                embed=error_embed("作成できません", "登録に失敗しました。もう一度お試しください。"), ephemeral=True
+            await interaction.response.send_modal(
+                TicketFormModal(panel_title=panel.title, questions=list(panel.form_questions))
             )
             return
-        if ticket is None:
-            await channel.delete(reason="チケットの重複作成を防ぐため取り消し")
-            await interaction.followup.send(
-                embed=error_embed("作成できません", "すでに開いているチケットがあります。"), ephemeral=True
-            )
-            return
-        remember_ticket_channel(interaction.client, channel.id)
-
-        try:
-            await channel.send(
-                content=interaction.user.mention,
-                embed=ticket_status_embed(ticket, number=number, channel_name=channel.name),
-                view=TicketControlView(),
-                allowed_mentions=discord.AllowedMentions(users=True),
-            )
-        except discord.HTTPException:
-            logger.warning("チケットの案内メッセージを送信できませんでした: %s", channel.id)
-
-        await self._log(interaction, opened=True, channel=channel, ticket=ticket)
-        await interaction.followup.send(
-            embed=success_embed("チケットを作成しました", f"{channel.mention} で対応します。"), ephemeral=True
-        )
+        await create_ticket_after_checks(interaction, panel=panel)
 
     async def _log(
         self,
@@ -270,31 +372,73 @@ class TicketPanelView(discord.ui.View):
         channel: discord.TextChannel,
         ticket: ticket_service.Ticket,
     ) -> None:
-        if interaction.guild is None:
-            return
-        try:
-            settings = await guild_settings.get_settings(bot_db(interaction), interaction.guild.id)
-        except Exception:
-            logger.exception("ログチャンネル設定の取得に失敗しました")
-            return
-        log_channel = interaction.guild.get_channel(settings.log_channel_id) if settings.log_channel_id else None
-        if not isinstance(log_channel, discord.TextChannel):
-            return
-        # 公開チャンネルにはチケットの存在（作成者・チャンネル名）も残さない。
-        # 権限は送信の直前に Discord から取り直す（キャッシュの遅れで公開先に送らない）。
-        fresh, problem = await fetch_private_log_channel(interaction.guild, log_channel.id, leak_note=TICKET_LEAK_NOTE)
-        if fresh is None:
-            logger.warning("チケットログの送信を中止しました（%s）: %s", problem, log_channel.id)
-            return
-        title = "🎫 チケット作成" if opened else "🔒 チケット終了"
-        embed = info_embed(
-            title,
-            f"作成者: <@{ticket.user_id}>\nチャンネル: `{channel.name}` (`{channel.id}`)\nチケット ID: `{ticket.id}`",
+        await _log_ticket_event(interaction, opened=opened, channel=channel, ticket=ticket)
+
+
+async def handle_form_interaction(cog: object, interaction: discord.Interaction) -> bool:
+    """事前フォーム Modal の提出を `on_interaction` から受ける（対象外なら `False`）。
+
+    `cog` は Tickets Cog。保留状態は `cog._pending_ticket_forms` から読む（モジュール全体の
+    可変状態にしない。拡張の再読み込みで状態が分断されるのを防ぐ）。
+    """
+    if interaction.type is not discord.InteractionType.modal_submit:
+        return False
+    raw_data = interaction.data
+    data: dict[str, Any] = dict(raw_data) if isinstance(raw_data, dict) else {}
+    if data.get("custom_id") != FORM_MODAL_ID:
+        return False
+    store = getattr(cog, "_pending_ticket_forms", None)
+    if store is None:
+        return True
+    await _submit_form(interaction, data, store)
+    return True
+
+
+async def _submit_form(interaction: discord.Interaction, data: dict[str, Any], store: PendingFormStore) -> None:
+    """事前フォームの回答を受け取り、検証してチケットを作成する。"""
+    if interaction.guild is None or not isinstance(interaction.user, discord.Member):
+        await interaction.response.send_message(
+            embed=error_embed("作成できません", "この操作はサーバー内でのみ行えます。"), ephemeral=True
         )
-        try:
-            await fresh.send(embed=embed)
-        except discord.HTTPException:
-            logger.warning("チケットログの送信に失敗しました")
+        return
+    guild = interaction.guild
+    pending = take_pending_form(store, guild.id, interaction.user.id)
+    if pending is None:
+        await interaction.response.send_message(
+            embed=error_embed(
+                "フォームの有効期限が切れました",
+                "もう一度パネルの「チケットを作成」を押してください。",
+            ),
+            ephemeral=True,
+        )
+        return
+    if pending.guild_id != guild.id or pending.user_id != interaction.user.id:
+        await interaction.response.send_message(
+            embed=error_embed("作成できません", "フォームの情報を確認できませんでした。もう一度押してください。"),
+            ephemeral=True,
+        )
+        return
+    # 提出までの間にパネルが削除された・別ギルドに移った場合に備えて、もう一度 DB で確かめる。
+    panel = await ticket_service.get_panel(bot_db(interaction), pending.message_id)
+    if panel is None or panel.guild_id != guild.id:
+        await interaction.response.send_message(
+            embed=error_embed("パネルが見つかりません", "`/ticket panel` で作り直してください。"), ephemeral=True
+        )
+        return
+    raw_answers = [
+        extract_modal_value(data.get("components"), custom_id) or ""
+        for custom_id in ANSWER_CUSTOM_IDS[: len(pending.questions)]
+    ]
+    try:
+        answers = ticket_service.clean_form_answers(pending.questions, raw_answers)
+    except ValueError as error:
+        await interaction.response.send_message(embed=error_embed("回答を確認してください", str(error)), ephemeral=True)
+        return
+    if await respond_if_existing_ticket(interaction, guild):
+        return
+    # 回答は押した時点の質問（pending.questions）に合わせて保存する。パネルの最新設定ではなく、
+    # 利用者が実際に見た質問のスナップショットを使う。
+    await create_ticket_after_checks(interaction, panel=panel, answers=answers)
 
 
 class TicketControlView(discord.ui.View):
