@@ -688,6 +688,7 @@ class WebVerifyRequest:
     settings_version: str
     requested_at: str
     expires_at: str
+    claimed_at: str | None = None
 
 
 @dataclass(slots=True)
@@ -699,6 +700,7 @@ class WebTokenClaims:
     settings_version: str
     expires_at: str
     nonce: str = ""
+    token_hash: str = ""
 
 
 def _b64encode(raw: bytes) -> str:
@@ -819,6 +821,7 @@ def parse_web_token(token: Any, secret: str, *, now: datetime | None = None) -> 
         settings_version=version,
         expires_at=expires_at,
         nonce=nonce,
+        token_hash=_token_hash(str(token)),
     )
 
 
@@ -955,6 +958,8 @@ async def consume_web_token(
     """トークンを 1 回だけ消費する（署名・期限・保存行が一致したときだけ行を消す）。
 
     条件付き DELETE の削除件数で判定するため、同時に 2 回送られても成功するのは 1 回だけ。
+    Web 認証ページでは、失敗時に同じリンクで再試行できるよう `reserve_web_token` →
+    成功後に `finalize_web_token` / 失敗時に `release_web_token` を使う。
     """
     claims = parse_web_token(token, secret, now=now)
     if claims is None:
@@ -986,16 +991,96 @@ async def consume_web_token(
     return claims if removed else None
 
 
-async def list_web_requests(db: Database, guild_id: int, *, limit: int = 50) -> list[WebVerifyRequest]:
-    """Web 認証の待ちリクエストを古い順に返す（最大 200 件）。"""
+async def reserve_web_token(
+    db: Database,
+    token: Any,
+    secret: str,
+    *,
+    now: datetime | None = None,
+    claim_ttl_seconds: int = 60,
+) -> WebTokenClaims | None:
+    """Web 認証の送信を 1 件だけ予約する（まだ行は消さない）。
+
+    同じトークンで同時に送られても予約できるのは 1 件だけ（`claimed_at` を条件付きで立てる）。
+    予約が古い（`claim_ttl_seconds` を過ぎた。処理中にプロセスが落ちた場合など）は取り直せる。
+    トークンが無効・期限切れ・再発行済み・設定の世代が違う・他の送信を処理中なら `None`。
+    """
+    claims = parse_web_token(token, secret, now=now)
+    if claims is None:
+        return None
+    moment = now or _now()
+    if moment.tzinfo is None:
+        moment = moment.replace(tzinfo=UTC)
+    token_hash = _token_hash(str(token))
+    stale_before = moment - timedelta(seconds=max(1, int(claim_ttl_seconds)))
+    async with db.transaction() as conn:
+        cursor = await conn.execute(
+            "SELECT guild_id, user_id, settings_version, expires_at, claimed_at "
+            "FROM verify_web_requests WHERE token_hash = ?",
+            (token_hash,),
+        )
+        row = await cursor.fetchone()
+        await cursor.close()
+        if row is None:
+            return None
+        if int(row["guild_id"]) != claims.guild_id or int(row["user_id"]) != claims.user_id:
+            return None
+        if str(row["settings_version"] or "") != claims.settings_version:
+            return None
+        expires = _parse_iso(row["expires_at"])
+        if expires is None or moment >= expires:
+            return None
+        claimed = _parse_iso(row["claimed_at"]) if row["claimed_at"] else None
+        if claimed is not None and claimed > stale_before:
+            # 他の送信が処理中（同時に 2 回認証させない）。
+            return None
+        await conn.execute(
+            "UPDATE verify_web_requests SET claimed_at = ? WHERE token_hash = ?",
+            (_iso(moment), token_hash),
+        )
+    return claims
+
+
+async def release_web_token(db: Database, token: Any) -> bool:
+    """予約したトークンを解放する（認証に失敗したとき、同じ未期限のリンクで再試行できるように）。
+
+    トークンが再発行で置き換わっていれば行は消えているため、何もせず `False` を返す。
+    """
+    if not isinstance(token, str) or not token:
+        return False
+    changed = await db.write(
+        "UPDATE verify_web_requests SET claimed_at = NULL WHERE token_hash = ?",
+        (_token_hash(token),),
+    )
+    return bool(changed)
+
+
+async def finalize_web_token(db: Database, token: Any) -> bool:
+    """認証が完了したトークンの待ちリクエストを消す（予約した本人のトークンだけ）。"""
+    if not isinstance(token, str) or not token:
+        return False
+    removed = await db.write("DELETE FROM verify_web_requests WHERE token_hash = ?", (_token_hash(token),))
+    return bool(removed)
+
+
+async def list_web_requests(
+    db: Database, guild_id: int, *, limit: int = 50, before: str | None = None
+) -> list[WebVerifyRequest]:
+    """Web 認証の待ちリクエストを古い順に返す（最大 200 件）。`before` は発行時刻の上限。"""
     safe_limit = max(1, min(int(limit), 200))
+    params: list[Any] = [int(guild_id)]
+    where = "guild_id = ?"
+    if before:
+        where += " AND requested_at <= ?"
+        params.append(str(before))
+    params.append(safe_limit)
     async with db.read() as conn:
         cursor = await conn.execute(
-            """
-            SELECT guild_id, user_id, token_hash, settings_version, requested_at, expires_at
-            FROM verify_web_requests WHERE guild_id = ? ORDER BY requested_at ASC, user_id ASC LIMIT ?
+            f"""
+            SELECT guild_id, user_id, token_hash, settings_version, requested_at, expires_at, claimed_at
+            FROM verify_web_requests WHERE {where} ORDER BY requested_at ASC, user_id ASC LIMIT ?
             """,
-            (int(guild_id), safe_limit),
+            params,
         )
         rows = await cursor.fetchall()
         await cursor.close()
@@ -1007,29 +1092,62 @@ async def list_web_requests(db: Database, guild_id: int, *, limit: int = 50) -> 
             settings_version=str(row["settings_version"] or ""),
             requested_at=str(row["requested_at"]),
             expires_at=str(row["expires_at"]),
+            claimed_at=row["claimed_at"],
         )
         for row in rows
     ]
 
 
-async def count_web_requests(db: Database, guild_id: int) -> int:
-    """Web 認証の待ち人数を返す。"""
+async def count_web_requests(db: Database, guild_id: int, *, before: str | None = None) -> int:
+    """Web 認証の待ち人数を返す（`before` を渡すとその発行時刻までの件数）。"""
+    params: list[Any] = [int(guild_id)]
+    where = "guild_id = ?"
+    if before:
+        where += " AND requested_at <= ?"
+        params.append(str(before))
     async with db.read() as conn:
-        cursor = await conn.execute("SELECT COUNT(*) FROM verify_web_requests WHERE guild_id = ?", (int(guild_id),))
+        cursor = await conn.execute(f"SELECT COUNT(*) FROM verify_web_requests WHERE {where}", params)
         row = await cursor.fetchone()
         await cursor.close()
     return int(row[0]) if row is not None else 0
 
 
-async def delete_web_request(db: Database, guild_id: int, user_id: int) -> bool:
-    """待ちリクエストを 1 件消す（認証完了・承認・退出のとき）。"""
-    removed = await db.write(
-        "DELETE FROM verify_web_requests WHERE guild_id = ? AND user_id = ?",
-        (int(guild_id), int(user_id)),
-    )
+async def latest_requested_at(db: Database, guild_id: int) -> str | None:
+    """いまの待ちリクエストでいちばん新しい発行時刻（確認画面の区切りに使う）。"""
+    async with db.read() as conn:
+        cursor = await conn.execute(
+            "SELECT MAX(requested_at) FROM verify_web_requests WHERE guild_id = ?", (int(guild_id),)
+        )
+        row = await cursor.fetchone()
+        await cursor.close()
+    if row is None or row[0] is None:
+        return None
+    return str(row[0])
+
+
+async def delete_web_request(db: Database, guild_id: int, user_id: int, *, token_hash: str | None = None) -> bool:
+    """待ちリクエストを 1 件消す（認証完了・承認・退出のとき）。
+
+    `token_hash` を渡すと、そのトークンの行だけを消す（処理中に新しいリンクへ
+    再発行されていた場合に、新しいほうを消してしまわないため）。
+    """
+    params: list[Any] = [int(guild_id), int(user_id)]
+    sql = "DELETE FROM verify_web_requests WHERE guild_id = ? AND user_id = ?"
+    if token_hash is not None:
+        sql += " AND token_hash = ?"
+        params.append(str(token_hash))
+    removed = await db.write(sql, params)
     return bool(removed)
 
 
-async def clear_web_requests(db: Database, guild_id: int) -> int:
-    """ギルドの待ちリクエストをすべて消す（一時停止・削除・一括却下のとき）。"""
-    return await db.write("DELETE FROM verify_web_requests WHERE guild_id = ?", (int(guild_id),))
+async def clear_web_requests(db: Database, guild_id: int, *, before: str | None = None) -> int:
+    """ギルドの待ちリクエストを消す（一時停止・削除・一括却下のとき）。
+
+    `before` を渡すと、その発行時刻までのリクエストだけを消す（確認後に新しく発行された分は残す）。
+    """
+    params: list[Any] = [int(guild_id)]
+    sql = "DELETE FROM verify_web_requests WHERE guild_id = ?"
+    if before:
+        sql += " AND requested_at <= ?"
+        params.append(str(before))
+    return await db.write(sql, params)

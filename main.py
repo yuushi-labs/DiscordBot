@@ -393,26 +393,31 @@ async def web_action(bot: DiscordBot, name: str, payload: dict[str, Any]) -> dic
                 guild_id,
                 int(payload.get("user_id") or 0),
                 expected_version=str(payload.get("expected_version") or "") or None,
+                token_hash=str(payload.get("token_hash") or "") or None,
                 actor_name=payload.get("actor_name"),
             )
         if name == "verify.bulk_approve":
             expected_text = str(payload.get("expected_count") or "").strip()
             expected_count = int(expected_text) if expected_text.isdigit() else None
+            cutoff = str(payload.get("cutoff") or "").strip() or None
             return await verify.web_bulk_approve(
                 guild_id,
                 actor_id=payload.get("actor_id"),
                 actor_name=payload.get("actor_name"),
                 limit=int(payload.get("limit") or 25),
                 expected_count=expected_count,
+                cutoff=cutoff,
             )
         if name == "verify.bulk_reject":
             expected_text = str(payload.get("expected_count") or "").strip()
             expected_count = int(expected_text) if expected_text.isdigit() else None
+            cutoff = str(payload.get("cutoff") or "").strip() or None
             return await verify.web_bulk_reject(
                 guild_id,
                 actor_id=payload.get("actor_id"),
                 actor_name=payload.get("actor_name"),
                 expected_count=expected_count,
+                cutoff=cutoff,
             )
         return await verify.web_pending_names(guild_id, payload.get("user_ids") or [])
 

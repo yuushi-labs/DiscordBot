@@ -970,7 +970,7 @@
 | `/verify disable` | ハイブリッド | `manage_roles` | 一時停止（パネルは残る。出題中の計算問題と Web 認証の待ちも消す） | なし |
 | `/verify delete` | ハイブリッド | `manage_roles` | パネルのメッセージを消し、登録を解除して停止（ロールの設定は残る） | なし |
 | `/verify pending` | ハイブリッド | `manage_roles` | Web 認証の待ち（リンク発行済みで未完了）の人を古い順に一覧表示（名前・発行時刻・リンクの有効/期限切れ） | `limit`（任意・1〜50・既定 20） |
-| `/verify bulk_approve` | ハイブリッド | `administrator`＋Bot `manage_roles` | 認証待ちを確認 Button 付きで一括承認（最大 100 人・既定 25）。人数が変わっていたら実行しない。1 人ずつ既存の `grant()` を通す | `limit`（任意・1〜100・既定 25） |
+| `/verify bulk_approve` | ハイブリッド | `administrator`＋Bot `manage_roles` | 認証待ちを確認 Button 付きで一括承認（最大 100 人・既定 25）。確認時点の最新発行時刻を `cutoff` として保持し、`cutoff` 以前の人数が変わっていたら実行しない（確認後に新しく押された分は次回に回る）。1 人ずつ各リクエストの `settings_version` を `grant()` に渡して通す | `limit`（任意・1〜100・既定 25） |
 | `/verify bulk_reject` | ハイブリッド | `administrator` | 認証待ちを確認 Button 付きで一括却下し、発行済みのリンクを無効にする（メンバーのロール・参加状態は変えない） | なし |
 
 ### 永続 View / Modal
@@ -994,8 +994,8 @@
 - **Bot は対象外**: Bot アカウントの押下は受け付けない（ボタン・Modal の両方）。
 - **ロール削除済み**: 認証済みロールが見つからない場合は付与せず、管理者へ連絡するよう案内する（監査ログにも `role_missing` を残す）。
 - **監査ログ**: 認証成功は `verify_success`、検証失敗・拒否は `verify_denied`（理由: `bot_user` / `disabled` / `role_missing` / `role_not_allowed` / `forbidden` / `http_error` / `role_not_applied` / `member_lookup_failed` / `unexpected_error`）として、`logging` が ON のギルドで詳細監査ログに残る（記録の失敗で認証結果は変えない）。認証待ちの一括承認・却下は `verify_bulk_approve` / `verify_bulk_reject` として件数だけを残す。
-- **Web 認証（`web`）**: パネルを押すと、10 分間有効・1 回限りの HMAC-SHA256 署名トークン付きリンク（`<公開 URL>/verify/<token>`）を実行者だけに返す。Web 認証ページは Discord OAuth2 ログイン（`identify guilds`）後に本人の Discord ユーザー ID を照合し、CSRF 付きの「認証する」でトークンを消費して `verify.web_complete` → 既存の `grant()` を通す。設定が変わると古いリンクは `stale` で無効。DB にはトークンのハッシュ・ユーザー ID・ギルド ID・設定の世代・有効期限だけを保存し、IP アドレス・端末情報は取得・保存しない。`WEB_ENABLED=false` のときは発行しない。
-- **認証待ち（一括承認・却下）**: Web 認証リンクを発行済みで未完了の人は `verify_web_requests` に残る。`/verify pending` で一覧、`/verify bulk_approve` / `/verify bulk_reject` は確認 Button（120 秒・実行者だけ・押下時に管理者権限を再確認）を挟み、確認時の人数と実行時の人数を照合して変わっていれば実行しない。一括承認は古い順に最大 100 人（既定 25）を 1 人ずつ既存の `grant()` に通し（隔離・危険ロール・階層・冪等・ロックはそのまま）、退出済み・Bot はスキップ、失敗した人は待ちに残す。一括却下はリンクを無効にするだけでロール・参加状態は変えない。認証成功・停止・削除で待ちから外れる。
+- **Web 認証（`web`）**: パネルを押すと、10 分間有効・1 回限りの HMAC-SHA256 署名トークン付きリンク（`<公開 URL>/verify/<token>`）を実行者だけに返す。Web 認証ページは Discord OAuth2 ログイン（`identify guilds`）後に本人の Discord ユーザー ID を照合し、CSRF 付きの「認証する」で予約（同時送信は 1 件だけ）→ `verify.web_complete`（`token_hash` を渡す）→ 既存の `grant()` を通す。成功時はそのトークンの行だけ削除し、失敗時は予約を解放して同じリンクで再試行できる。設定が変わると古いリンクは `stale` で無効。DB にはトークンのハッシュ・ユーザー ID・ギルド ID・設定の世代・有効期限・予約時刻だけを保存し、IP アドレス・端末情報は取得・保存しない。`WEB_ENABLED=false` のときは発行しない。
+- **認証待ち（一括承認・却下）**: Web 認証リンクを発行済みで未完了の人は `verify_web_requests` に残る。`/verify pending` で一覧、`/verify bulk_approve` / `/verify bulk_reject` は確認 Button（120 秒・実行者だけ・押下時に管理者権限を再確認）を挟む。確認時点の最新発行時刻を `cutoff` にして、`cutoff` 以前の人数が変わっていれば実行せず、`cutoff` 後に新しく押された分は対象にしない（増えても失敗しない）。一括承認は認証方式が `web` のときだけ実行し、古い設定の世代のリクエストは承認せず失敗として残す。古い順に最大 100 人（既定 25）を 1 人ずつ既存の `grant()` に通し（隔離・危険ロール・階層・冪等・ロックはそのまま）、退会が確定した `NotFound` と Bot はスキップして待ちから消し、レート制限・5xx などの一時的な `HTTPException` は失敗として待ちに残す。成功時はそのトークンの行だけ削除する。一括却下は `cutoff` 以前のリンクを無効にするだけでロール・参加状態は変えない。認証成功・停止・削除で待ちから外れる。
 - **古いパネル**: `verify_settings.message_id` と押されたメッセージが違う場合は「設定し直されています」と案内する（古いパネルからロールを配らない）。
 - 計算問題は 10 分間で 3 回まで。押し直すと問題は新しくなりますが、**挑戦回数と期限は引き継ぐ**（押し直しで上限がリセットされない）。上限到達後は期限まで新しい問題を出さず、待ち時間を案内する。出題時の設定の世代（`settings_version`）を保存し、出題後に設定が変わっていたら正解でも付与しない（`stale`）。正解・期限切れ・設定変更で出題を消し、不正解・上限・期限切れ・設定変更・出題なしは監査ログ（`verify_denied`）にも残す。
 

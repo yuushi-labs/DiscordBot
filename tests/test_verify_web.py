@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 from datetime import UTC, datetime, timedelta
+from types import SimpleNamespace
 from urllib.parse import unquote
 
 import discord
@@ -37,6 +38,7 @@ from .test_verify import (  # noqa: F401
 )
 from .test_web import (  # noqa: F401
     GOOD_GUILD,
+    MANAGE_GUILD_ONLY,
     FakeOAuth,
     login,
     seeded,
@@ -77,16 +79,39 @@ async def _seed_verify(path, *, mode: str = "web", enabled: bool = True) -> veri
 
 
 async def _issue(
-    path, *, user_id: int, secret: str = SECRET, ttl_seconds: int = 600, guild_id: int = GOOD_GUILD
+    path,
+    *,
+    user_id: int,
+    secret: str = SECRET,
+    ttl_seconds: int = 600,
+    guild_id: int = GOOD_GUILD,
+    now: datetime | None = None,
 ) -> str:
     database = Database(path)
     await database.connect()
     try:
         settings = await verify_service.get_settings(database, guild_id)
         token, _ = await verify_service.issue_web_request(
-            database, guild_id, user_id, settings.version, secret, ttl_seconds=ttl_seconds
+            database,
+            guild_id,
+            user_id,
+            settings.version,
+            secret,
+            ttl_seconds=ttl_seconds,
+            now=now,
         )
         return token
+    finally:
+        await database.close()
+
+
+async def _latest(path, guild_id: int = GOOD_GUILD) -> str:
+    database = Database(path)
+    await database.connect()
+    try:
+        value = await verify_service.latest_requested_at(database, guild_id)
+        assert value is not None
+        return value
     finally:
         await database.close()
 
@@ -193,6 +218,23 @@ async def test_requests_list_delete_clear_and_retention(db):
     assert await verify_service.count_web_requests(db, 1) == 0
 
 
+async def test_reserve_release_and_finalize_web_token(db):
+    token, _ = await verify_service.issue_web_request(db, 1, 42, "", SECRET)
+    now = datetime.now(UTC)
+    first = await verify_service.reserve_web_token(db, token, SECRET, now=now)
+    assert first is not None and first.token_hash
+    # 同時の 2 件目は予約できない（二重に認証させない）。
+    assert await verify_service.reserve_web_token(db, token, SECRET, now=now + timedelta(seconds=5)) is None
+    # 古い予約は取り直せる（処理中に落ちた場合の回復）。
+    reclaimed = await verify_service.reserve_web_token(db, token, SECRET, now=now + timedelta(seconds=61))
+    assert reclaimed is not None
+    assert await verify_service.release_web_token(db, token) is True
+    assert await verify_service.reserve_web_token(db, token, SECRET, now=now + timedelta(seconds=70)) is not None
+    assert await verify_service.finalize_web_token(db, token) is True
+    assert await verify_service.finalize_web_token(db, token) is False
+    assert await verify_service.count_web_requests(db, 1) == 0
+
+
 # --------------------------------------------------------------------------- #
 # Cog: Web 認証のリンク発行・完了・一括承認・却下
 # --------------------------------------------------------------------------- #
@@ -244,15 +286,36 @@ async def test_web_complete_grants_the_role_and_clears_pending(bot):
     member = FakeMember(guild, member_id=20)
     guild._members[member.id] = member
     settings = await _post_panel(bot, guild, mode="web", unverified=UNVERIFIED_ROLE)
-    token, _ = await verify_service.issue_web_request(
+    token, request = await verify_service.issue_web_request(
         bot.db, guild.id, member.id, settings.version, await verify_service.web_token_secret(bot.db, "")
     )
     assert token
     bot.get_guild = lambda guild_id: guild  # type: ignore[method-assign]
-    result = await cog.web_complete(guild.id, member.id, expected_version=settings.version)
+    result = await cog.web_complete(
+        guild.id, member.id, expected_version=settings.version, token_hash=request.token_hash
+    )
     assert result["ok"] is True and result["status"] == "ok"
     assert [role.id for role in member.added] == [MEMBER_ROLE]
     assert await verify_service.count_web_requests(bot.db, guild.id) == 0
+
+
+async def test_web_complete_does_not_delete_a_newer_reissued_link(bot):
+    """古いトークンでの完了が、処理中に再発行された新しいリンクの待ちを消さない。"""
+    cog = _verify_cog(bot)
+    guild = build_guild()
+    member = FakeMember(guild, member_id=20)
+    guild._members[member.id] = member
+    settings = await _post_panel(bot, guild, mode="web")
+    secret = await verify_service.web_token_secret(bot.db, "")
+    _, old_request = await verify_service.issue_web_request(bot.db, guild.id, member.id, settings.version, secret)
+    new_token, _ = await verify_service.issue_web_request(bot.db, guild.id, member.id, settings.version, secret)
+    bot.get_guild = lambda guild_id: guild  # type: ignore[method-assign]
+    result = await cog.web_complete(
+        guild.id, member.id, expected_version=settings.version, token_hash=old_request.token_hash
+    )
+    assert result["ok"] is True
+    assert await verify_service.count_web_requests(bot.db, guild.id) == 1
+    assert await verify_service.validate_web_token(bot.db, new_token, secret) is not None
 
 
 async def test_web_complete_rejects_a_stale_settings_version(bot):
@@ -566,7 +629,7 @@ def test_verify_page_lists_pending_and_bulk_approve_calls_the_bot(seeded, snapsh
             assert "一括承認" in page.text
             response = client.post(
                 f"/guilds/{GOOD_GUILD}/verify/pending/approve",
-                data=_form(me["csrf"], expected_count=1),
+                data=_form(me["csrf"], expected_count=1, cutoff=asyncio.run(_latest(seeded))),
                 follow_redirects=False,
             )
             assert response.status_code == 302
@@ -575,6 +638,7 @@ def test_verify_page_lists_pending_and_bulk_approve_calls_the_bot(seeded, snapsh
             assert len(approve_calls) == 1
             payload = approve_calls[0][1]
             assert payload["expected_count"] == 1
+            assert payload["cutoff"] == asyncio.run(_latest(seeded))
             assert payload["actor_id"] == "1"
             assert payload["limit"] == 25
             logs = client.get(f"/api/guilds/{GOOD_GUILD}/audit-logs").json()
@@ -599,7 +663,7 @@ def test_verify_pending_approve_shows_the_bot_reason_on_failure(seeded, snapshot
             me = login(client)
             response = client.post(
                 f"/guilds/{GOOD_GUILD}/verify/pending/approve",
-                data=_form(me["csrf"], expected_count=1),
+                data=_form(me["csrf"], expected_count=1, cutoff=asyncio.run(_latest(seeded))),
                 follow_redirects=False,
             )
             assert response.status_code == 302
@@ -616,7 +680,7 @@ def test_verify_pending_approve_requires_bot_and_admin(seeded, snapshot):  # noq
         me = login(client)
         offline = client.post(
             f"/guilds/{GOOD_GUILD}/verify/pending/approve",
-            data=_form(me["csrf"], expected_count=1),
+            data=_form(me["csrf"], expected_count=1, cutoff=asyncio.run(_latest(seeded))),
             follow_redirects=False,
         )
         assert "Bot が起動していない" in unquote(offline.headers["location"])
@@ -628,13 +692,13 @@ def test_verify_pending_approve_requires_bot_and_admin(seeded, snapshot):  # noq
         me = login(client)
         denied = client.post(
             f"/guilds/{MANAGER_GUILD}/verify/pending/approve",
-            data=_form(me["csrf"], expected_count=1),
+            data=_form(me["csrf"], expected_count=1, cutoff=asyncio.run(_latest(seeded, MANAGER_GUILD))),
             follow_redirects=False,
         )
         assert "管理者（Administrator）権限が必要" in unquote(denied.headers["location"])
         denied_reject = client.post(
             f"/guilds/{MANAGER_GUILD}/verify/pending/reject",
-            data=_form(me["csrf"], expected_count=1),
+            data=_form(me["csrf"], expected_count=1, cutoff=asyncio.run(_latest(seeded, MANAGER_GUILD))),
             follow_redirects=False,
         )
         assert "管理者（Administrator）権限が必要" in unquote(denied_reject.headers["location"])
@@ -667,7 +731,7 @@ def test_verify_pending_reject_works_without_the_bot_and_audits(seeded, snapshot
         me = login(client)
         response = client.post(
             f"/guilds/{GOOD_GUILD}/verify/pending/reject",
-            data=_form(me["csrf"], expected_count=1),
+            data=_form(me["csrf"], expected_count=1, cutoff=asyncio.run(_latest(seeded))),
             follow_redirects=False,
         )
         assert response.status_code == 302
@@ -682,7 +746,7 @@ def test_verify_pending_reject_works_without_the_bot_and_audits(seeded, snapshot
         me = login(client)
         stale = client.post(
             f"/guilds/{GOOD_GUILD}/verify/pending/reject",
-            data=_form(me["csrf"], expected_count=9),
+            data=_form(me["csrf"], expected_count=9, cutoff=asyncio.run(_latest(seeded))),
             follow_redirects=False,
         )
         assert "人数が変わりました" in unquote(stale.headers["location"])
@@ -725,6 +789,7 @@ def test_verify_web_request_table_stores_no_personal_data(seeded, snapshot):  # 
         "settings_version",
         "requested_at",
         "expires_at",
+        "claimed_at",
     }
 
     async def stored_hash() -> str:
@@ -762,3 +827,166 @@ def test_verify_web_page_rate_limited(seeded, snapshot):  # noqa: F811
         # 1 分 30 回の上限を超えると 429。
         statuses = [client.get("/verify/v1.bad.signature", follow_redirects=False).status_code for _ in range(32)]
         assert 429 in statuses
+
+
+async def test_perform_bulk_approve_skips_requests_from_an_older_settings_version(bot):
+    cog = _verify_cog(bot)
+    guild = build_guild()
+    member = FakeMember(guild, member_id=20)
+    guild._members[member.id] = member
+    await _post_panel(bot, guild, mode="web")
+    await verify_service.issue_web_request(bot.db, guild.id, member.id, "old-version", "secret-x")
+    result = await cog.perform_bulk_approve(guild, expected_count=1)
+    assert result["ok"] is True
+    assert (result["approved"], result["failed"]) == (0, 1)
+    assert member.added == []
+    assert await verify_service.count_web_requests(bot.db, guild.id) == 1
+
+
+async def test_perform_bulk_approve_requires_web_mode(bot):
+    cog = _verify_cog(bot)
+    guild = build_guild()
+    member = FakeMember(guild, member_id=20)
+    guild._members[member.id] = member
+    settings = await _post_panel(bot, guild, mode="button")
+    await verify_service.issue_web_request(bot.db, guild.id, member.id, settings.version, "secret-x")
+    result = await cog.perform_bulk_approve(guild, expected_count=1)
+    assert result["ok"] is False
+    assert "Web 認証ではありません" in result["reason"]
+    assert member.added == []
+
+
+async def test_perform_bulk_approve_keeps_requests_when_member_lookup_fails_temporarily(bot):
+    cog = _verify_cog(bot)
+    guild = build_guild()
+    settings = await _post_panel(bot, guild, mode="web")
+    await verify_service.issue_web_request(bot.db, guild.id, 21, settings.version, "secret-x")
+
+    async def failing_fetch(member_id):
+        raise discord.HTTPException(SimpleNamespace(status=500, reason="Server Error"), "temporary")
+
+    guild.fetch_member = failing_fetch  # type: ignore[method-assign]
+    result = await cog.perform_bulk_approve(guild, expected_count=1)
+    assert result["ok"] is True
+    assert (result["approved"], result["skipped"], result["failed"]) == (0, 0, 1)
+    # 一時的な取得失敗では待ちを消さない。
+    assert await verify_service.count_web_requests(bot.db, guild.id) == 1
+
+
+async def test_perform_bulk_approve_drops_confirmed_missing_members(bot):
+    cog = _verify_cog(bot)
+    guild = build_guild()
+    settings = await _post_panel(bot, guild, mode="web")
+    await verify_service.issue_web_request(bot.db, guild.id, 404, settings.version, "secret-x")
+    result = await cog.perform_bulk_approve(guild, expected_count=1)
+    assert result["ok"] is True
+    assert (result["approved"], result["skipped"], result["failed"]) == (0, 1, 0)
+    assert await verify_service.count_web_requests(bot.db, guild.id) == 0
+
+
+async def test_perform_bulk_approve_uses_the_cutoff_and_ignores_newer_requests(bot):
+    cog = _verify_cog(bot)
+    guild = build_guild()
+    first = FakeMember(guild, member_id=20)
+    second = FakeMember(guild, member_id=21)
+    guild._members[first.id] = first
+    guild._members[second.id] = second
+    settings = await _post_panel(bot, guild, mode="web")
+    t0 = datetime(2026, 12, 25, 12, 0, tzinfo=UTC)
+    await verify_service.issue_web_request(bot.db, guild.id, first.id, settings.version, "secret-x", now=t0)
+    cutoff = await verify_service.latest_requested_at(bot.db, guild.id)
+    assert cutoff is not None
+    await verify_service.issue_web_request(
+        bot.db, guild.id, second.id, settings.version, "secret-y", now=t0 + timedelta(seconds=30)
+    )
+    # 確認後に増えた 1 人は数えない（expected_count=1 のまま実行できる）。
+    result = await cog.perform_bulk_approve(guild, limit=10, expected_count=1, cutoff=cutoff)
+    assert result["ok"] is True
+    assert result["approved"] == 1
+    assert result["remaining"] == 1
+    assert [role.id for role in first.added] == [MEMBER_ROLE]
+    assert second.added == []
+
+
+async def test_perform_bulk_reject_with_cutoff_keeps_newer_requests(bot):
+    cog = _verify_cog(bot)
+    guild = build_guild()
+    settings = await _post_panel(bot, guild, mode="web")
+    t0 = datetime(2026, 12, 25, 12, 0, tzinfo=UTC)
+    await verify_service.issue_web_request(bot.db, guild.id, 20, settings.version, "secret-x", now=t0)
+    cutoff = await verify_service.latest_requested_at(bot.db, guild.id)
+    assert cutoff is not None
+    await verify_service.issue_web_request(
+        bot.db, guild.id, 21, settings.version, "secret-y", now=t0 + timedelta(seconds=30)
+    )
+    result = await cog.perform_bulk_reject(guild, expected_count=1, cutoff=cutoff)
+    assert result == {"ok": True, "rejected": 1}
+    rows = await verify_service.list_web_requests(bot.db, guild.id)
+    assert [row.user_id for row in rows] == [21]
+
+
+def _seed_pending(path, guild_id: int, user_id: int) -> None:
+    async def run() -> None:
+        database = Database(path)
+        await database.connect()
+        try:
+            await verify_service.issue_web_request(database, guild_id, user_id, "", SECRET)
+        finally:
+            await database.close()
+
+    asyncio.run(run())
+
+
+def test_verify_page_hides_pending_details_without_manage_roles(seeded, snapshot):  # noqa: F811
+    _seed_pending(seeded, MANAGE_GUILD_ONLY, 4242)
+    with TestClient(_make_app(seeded)) as client:
+        login(client)
+        page = client.get(f"/guilds/{MANAGE_GUILD_ONLY}/verify")
+        assert page.status_code == 200
+        assert "認証待ちの一覧を表示するには" in page.text
+        assert "4242" not in page.text
+
+
+def test_verify_web_failed_grant_releases_the_link_for_a_retry(seeded, snapshot):  # noqa: F811
+    asyncio.run(_seed_verify(seeded))
+    token = asyncio.run(_issue(seeded, user_id=1))
+    calls = 0
+
+    async def runner(name: str, payload: dict) -> dict:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            return {"ok": False, "status": "error", "granted": False, "message": "一時的に認証できませんでした。"}
+        return {"ok": True, "status": "ok", "granted": True, "message": None}
+
+    bot_bridge.set_action_runner(runner)
+    try:
+        with TestClient(_make_app(seeded)) as client:
+            me = login(client)
+            first = client.post(f"/verify/{token}", data=_form(me["csrf"]))
+            assert first.status_code == 200
+            assert "一時的に認証できませんでした。" in first.text
+            # 失敗してもリンクは消えない（同じトークンで再試行できる）。
+            assert asyncio.run(_pending_count(seeded)) == 1
+            second = client.post(f"/verify/{token}", data=_form(me["csrf"]))
+            assert second.status_code == 200
+            assert "認証が完了しました" in second.text
+            assert calls == 2
+            assert asyncio.run(_pending_count(seeded)) == 0
+    finally:
+        bot_bridge.set_action_runner(None)
+
+
+def test_verify_pending_routes_require_cutoff(seeded, snapshot):  # noqa: F811
+    asyncio.run(_seed_verify(seeded))
+    asyncio.run(_issue(seeded, user_id=42))
+    with TestClient(_make_app(seeded)) as client:
+        me = login(client)
+        for path in ("approve", "reject"):
+            response = client.post(
+                f"/guilds/{GOOD_GUILD}/verify/pending/{path}",
+                data=_form(me["csrf"], expected_count=1),
+                follow_redirects=False,
+            )
+            assert "確認できませんでした" in unquote(response.headers["location"])
+        assert asyncio.run(_pending_count(seeded)) == 1

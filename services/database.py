@@ -1619,6 +1619,8 @@ ALTER TABLE audit_log_config ADD COLUMN event_categories TEXT NOT NULL DEFAULT '
 #   `settings_version` は発行時の認証設定の世代（設定が変わったら古いリンクで認証させない）。
 #   `requested_at` / `expires_at` は発行時刻とリンクの有効期限。IP アドレス・端末情報は保存しない。
 #   認証完了・一括承認・却下・退出・無効化で行を消す。
+#   `claimed_at` は Web 認証ページの送信を 1 件だけ予約する時刻（処理中は他の送信を拒否し、
+#   失敗したら NULL に戻して再試行できるようにする）。
 SCHEMA_V45 = """
 CREATE TABLE IF NOT EXISTS verify_web_requests (
     guild_id         INTEGER NOT NULL,
@@ -1627,6 +1629,7 @@ CREATE TABLE IF NOT EXISTS verify_web_requests (
     settings_version TEXT    NOT NULL DEFAULT '',
     requested_at     TEXT    NOT NULL,
     expires_at       TEXT    NOT NULL,
+    claimed_at       TEXT,
     PRIMARY KEY (guild_id, user_id)
 );
 

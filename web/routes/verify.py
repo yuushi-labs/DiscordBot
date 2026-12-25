@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from contextlib import suppress
 from datetime import UTC, datetime
 from typing import Any
 from urllib.parse import quote
@@ -143,19 +144,27 @@ def create_router(deps: WebDeps) -> APIRouter:
         channel = channel_map.get(int(current.channel_id)) if current.channel_id else None
         posted_channel = channel_map.get(int(current.posted_channel_id)) if current.posted_channel_id else None
         # Web 認証の待ちリクエスト（表示名は Bot に問い合わせるだけで DB には保存しない）。
-        pending = await verify_service.list_web_requests(database, guild_id, limit=50)
-        pending_count = await verify_service.count_web_requests(database, guild_id)
+        # Discord の `/verify pending`（manage_roles）と同じく、閲覧権限（管理者または
+        # 「サーバー管理」＋「ロールの管理」）が無い人には一覧も名前も出さない。
+        can_view_pending = role_validation.can_change_role_settings(guild, dev=session.dev)
+        pending: list[verify_service.WebVerifyRequest] = []
+        pending_count = 0
+        pending_cutoff: str | None = None
         pending_names: dict[str, str] = {}
-        if pending and bot_bridge.has_action_runner():
-            try:
-                name_result = await bot_bridge.run_action(
-                    "verify.pending_names",
-                    {"guild_id": guild_id, "user_ids": [item.user_id for item in pending]},
-                )
-                if name_result.get("ok") and isinstance(name_result.get("names"), dict):
-                    pending_names = {str(key): str(value) for key, value in name_result["names"].items()}
-            except Exception:  # noqa: BLE001 - 名前が取れなくても ID で表示する
-                logger.warning("認証待ちの表示名を取得できませんでした guild=%s", guild_id)
+        if can_view_pending:
+            pending = await verify_service.list_web_requests(database, guild_id, limit=50)
+            pending_count = await verify_service.count_web_requests(database, guild_id)
+            pending_cutoff = await verify_service.latest_requested_at(database, guild_id)
+            if pending and bot_bridge.has_action_runner():
+                try:
+                    name_result = await bot_bridge.run_action(
+                        "verify.pending_names",
+                        {"guild_id": guild_id, "user_ids": [item.user_id for item in pending]},
+                    )
+                    if name_result.get("ok") and isinstance(name_result.get("names"), dict):
+                        pending_names = {str(key): str(value) for key, value in name_result["names"].items()}
+                except Exception:  # noqa: BLE001 - 名前が取れなくても ID で表示する
+                    logger.warning("認証待ちの表示名を取得できませんでした guild=%s", guild_id)
         now = datetime.now(UTC)
         pending_rows = [
             {
@@ -200,6 +209,8 @@ def create_router(deps: WebDeps) -> APIRouter:
             private_channel_grants=role_validation.private_channel_grants(snapshot, current.verified_role_id),
             pending_rows=pending_rows,
             pending_count=pending_count,
+            pending_cutoff=pending_cutoff,
+            can_view_pending=can_view_pending,
             pending_bulk_limit=25,
             saved=request.query_params.get("saved"),
             deleted=request.query_params.get("deleted"),
@@ -459,6 +470,11 @@ def create_router(deps: WebDeps) -> APIRouter:
         database = db(request)
         expected_raw = str(form.get("expected_count") or "").strip()
         expected_count = int(expected_raw) if expected_raw.isdigit() else None
+        cutoff = str(form.get("cutoff") or "").strip()
+        if expected_count is None or not cutoff or len(cutoff) > 64:
+            return _redirect(
+                f"{back}?error={quote('認証待ちの人数を確認できませんでした。画面を再読み込みしてから、もう一度お試しください。')}"
+            )
         if not bot_bridge.has_action_runner():
             return _redirect(
                 f"{back}?error={quote('Bot が起動していないため、一括承認できません。Bot を起動してからもう一度お試しください。')}"
@@ -472,6 +488,7 @@ def create_router(deps: WebDeps) -> APIRouter:
                     "actor_name": session.name,
                     "limit": 25,
                     "expected_count": expected_count,
+                    "cutoff": cutoff,
                 },
             )
         except Exception as error:  # noqa: BLE001 - Bot 側の失敗は画面に理由を出す
@@ -511,6 +528,11 @@ def create_router(deps: WebDeps) -> APIRouter:
         database = db(request)
         expected_raw = str(form.get("expected_count") or "").strip()
         expected_count = int(expected_raw) if expected_raw.isdigit() else None
+        cutoff = str(form.get("cutoff") or "").strip()
+        if expected_count is None or not cutoff or len(cutoff) > 64:
+            return _redirect(
+                f"{back}?error={quote('認証待ちの人数を確認できませんでした。画面を再読み込みしてから、もう一度お試しください。')}"
+            )
         if bot_bridge.has_action_runner():
             try:
                 result = await bot_bridge.run_action(
@@ -520,6 +542,7 @@ def create_router(deps: WebDeps) -> APIRouter:
                         "actor_id": session.user_id,
                         "actor_name": session.name,
                         "expected_count": expected_count,
+                        "cutoff": cutoff,
                     },
                 )
             except Exception as error:  # noqa: BLE001
@@ -531,13 +554,13 @@ def create_router(deps: WebDeps) -> APIRouter:
             rejected = int(result.get("rejected") or 0)
             via_bot = True
         else:
-            # Bot が動いていなくても、待ちリンク（DB）は無効にできる。
-            current = await verify_service.count_web_requests(database, guild_id)
-            if expected_count is not None and current != expected_count:
+            # Bot が動いていなくても、待ちリンク（DB）は無効にできる（確認した区切りまで）。
+            current = await verify_service.count_web_requests(database, guild_id, before=cutoff)
+            if current != expected_count:
                 return _redirect(
                     f"{back}?error={quote('認証待ちの人数が変わりました。画面を再読み込みしてから、もう一度お試しください。')}"
                 )
-            rejected = await verify_service.clear_web_requests(database, guild_id)
+            rejected = await verify_service.clear_web_requests(database, guild_id, before=cutoff)
             via_bot = False
         await record_module_change(
             database,
@@ -713,38 +736,45 @@ def create_router(deps: WebDeps) -> APIRouter:
                 message="Bot が起動していないため、いまは認証できません。時間をおいてもう一度お試しください。",
                 status_code=503,
             )
-        consumed = await verify_service.consume_web_token(database, token, secret)
-        if consumed is None:
+        reserved = await verify_service.reserve_web_token(database, token, secret)
+        if reserved is None:
             return _render_verify_web(
                 request,
                 session,
                 state="error",
                 guild_name=guild_name,
-                message="この認証リンクはすでに使われたか、有効期限が切れています。Discord の認証パネルからもう一度リンクを発行してください。",
+                message="この認証リンクはすでに使われたか、有効期限が切れているか、別の送信を処理中です。少し待ってから、もう一度お試しください。",
                 status_code=400,
             )
         try:
             result = await bot_bridge.run_action(
                 "verify.web_complete",
                 {
-                    "guild_id": consumed.guild_id,
-                    "user_id": consumed.user_id,
-                    "expected_version": consumed.settings_version,
+                    "guild_id": reserved.guild_id,
+                    "user_id": reserved.user_id,
+                    "expected_version": reserved.settings_version,
+                    "token_hash": reserved.token_hash,
                     "actor_id": session.user_id,
                     "actor_name": session.name,
                 },
             )
         except Exception:  # noqa: BLE001 - Bot 側の失敗は画面に理由を出す
-            logger.exception("Web 認証の完了処理に失敗しました guild=%s", consumed.guild_id)
+            logger.exception("Web 認証の完了処理に失敗しました guild=%s", reserved.guild_id)
+            # 失敗したら予約を戻し、リンクがまだ有効なら同じページから再試行できるようにする。
+            with suppress(Exception):
+                await verify_service.release_web_token(database, token)
             return _render_verify_web(
                 request,
                 session,
                 state="error",
                 guild_name=guild_name,
-                message="認証の処理で問題が発生しました。Discord で状態を確認し、必要ならもう一度リンクを発行してください。",
+                message="認証の処理で問題が発生しました。時間をおいて、このページからもう一度「認証する」を押してください。",
                 status_code=500,
             )
         if result.get("ok"):
+            # 認証が通ったときだけ、このトークンの待ちリクエストを消す（予約の確定）。
+            with suppress(Exception):
+                await verify_service.finalize_web_token(database, token)
             if result.get("status") == "partial":
                 return _render_verify_web(
                     request,
@@ -755,6 +785,9 @@ def create_router(deps: WebDeps) -> APIRouter:
                     message=str(result.get("message") or ""),
                 )
             return _render_verify_web(request, session, state="done", guild_name=guild_name, role_name=role_name)
+        # 認証できなかったときは予約を戻して、同じリンク（期限内）での再試行を許す。
+        with suppress(Exception):
+            await verify_service.release_web_token(database, token)
         return _render_verify_web(
             request,
             session,

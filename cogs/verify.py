@@ -554,7 +554,8 @@ class Verify(commands.Cog):
             )
             return
         count = await verify_service.count_web_requests(self.bot.db, guild.id)
-        if count == 0:
+        cutoff = await verify_service.latest_requested_at(self.bot.db, guild.id)
+        if count == 0 or cutoff is None:
             await ctx.reply(
                 embed=info_embed("認証待ちの一覧", "いま一括承認できる認証待ちの人はいません。"),
                 mention_author=False,
@@ -566,13 +567,23 @@ class Verify(commands.Cog):
         role_label = role.mention if role is not None else "（認証済みロールが見つかりません）"
         embed = warning_embed(
             "認証待ちを一括承認しますか？",
-            f"認証待ち {count} 人のうち古い順に最大 {target} 人へ認証済みロール {role_label} を付与し、"
+            f"いま待っている {count} 人のうち古い順に最大 {target} 人へ認証済みロール {role_label} を付与し、"
             "未認証ロールを外します。実行後にまとめて元に戻すことはできません（ロールは手動で外せます）。",
         )
         field(embed, "承認する最大人数", f"{target} 人", inline=True)
         field(embed, "操作できる人", "このコマンドを実行したあなただけ", inline=True)
+        field(
+            embed,
+            "対象の区切り",
+            "いまの待ちの人だけが対象です（確認のあとに新しく待ちに加わった人は、次回に回ります）。",
+            inline=False,
+        )
         view = self._bulk_confirm_view(
-            actor_id=ctx.author.id, action="approve", limit=limit_value, expected_count=count
+            actor_id=ctx.author.id,
+            action="approve",
+            limit=limit_value,
+            expected_count=count,
+            cutoff=cutoff,
         )
         await ctx.reply(
             embed=embed,
@@ -592,7 +603,8 @@ class Verify(commands.Cog):
         guild = ctx.guild
         assert guild is not None
         count = await verify_service.count_web_requests(self.bot.db, guild.id)
-        if count == 0:
+        cutoff = await verify_service.latest_requested_at(self.bot.db, guild.id)
+        if count == 0 or cutoff is None:
             await ctx.reply(
                 embed=info_embed("認証待ちの一覧", "いま却下する認証待ちはありません。"),
                 mention_author=False,
@@ -601,12 +613,16 @@ class Verify(commands.Cog):
             return
         embed = warning_embed(
             "認証待ちを一括却下しますか？",
-            f"認証待ち {count} 人分のリンクをすべて無効にします。"
+            f"いま待っている {count} 人分のリンクを無効にします（確認のあとに新しく待ちに加わった人は残ります）。"
             "メンバーのロールや参加状態は変わりません（キック・BAN は行いません）。",
         )
         field(embed, "操作できる人", "このコマンドを実行したあなただけ", inline=True)
         view = self._bulk_confirm_view(
-            actor_id=ctx.author.id, action="reject", limit=BULK_DEFAULT_LIMIT, expected_count=count
+            actor_id=ctx.author.id,
+            action="reject",
+            limit=BULK_DEFAULT_LIMIT,
+            expected_count=count,
+            cutoff=cutoff,
         )
         await ctx.reply(
             embed=embed,
@@ -751,7 +767,9 @@ class Verify(commands.Cog):
         )
         return embed
 
-    def _bulk_confirm_view(self, *, actor_id: int, action: str, limit: int, expected_count: int) -> discord.ui.View:
+    def _bulk_confirm_view(
+        self, *, actor_id: int, action: str, limit: int, expected_count: int, cutoff: str | None = None
+    ) -> discord.ui.View:
         """一括承認・却下の確認 Button（実行した人だけ・管理者を再確認・120 秒で失効）。"""
         view: discord.ui.View = discord.ui.View(timeout=BULK_CONFIRM_TIMEOUT_SECONDS)
         confirm_label = "一括承認する" if action == "approve" else "一括却下する"
@@ -788,9 +806,11 @@ class Verify(commands.Cog):
                 return
             view.stop()
             if action == "approve":
-                result = await self.perform_bulk_approve(guild, limit=limit, expected_count=expected_count, actor=user)
+                result = await self.perform_bulk_approve(
+                    guild, limit=limit, expected_count=expected_count, cutoff=cutoff, actor=user
+                )
             else:
-                result = await self.perform_bulk_reject(guild, expected_count=expected_count, actor=user)
+                result = await self.perform_bulk_reject(guild, expected_count=expected_count, cutoff=cutoff, actor=user)
             await interaction.followup.send(
                 embed=self._bulk_result_embed(action, result),
                 ephemeral=True,
@@ -842,13 +862,17 @@ class Verify(commands.Cog):
         *,
         limit: int = BULK_DEFAULT_LIMIT,
         expected_count: int | None = None,
+        cutoff: str | None = None,
         actor: discord.abc.User | None = None,
     ) -> dict[str, Any]:
         """認証待ちを古い順に最大 `limit` 人まで一括承認する（既存の `grant()` を 1 人ずつ通す）。
 
-        人数が画面を開いた時点と変わっていれば実行しない（楽観ロック）。各メンバーは
-        ロックの中で取り直され、隔離・危険なロール・階層・Bot ユーザー・すでに認証済みなどを
-        そのまま `grant()` の検証に従う（失敗した人は待ちに残す）。
+        `cutoff`（確認画面を出した時点のいちばん新しい発行時刻）より後に発行された
+        リクエストは対象にしない。`cutoff` 以前の件数が `expected_count` と違えば実行しない
+        （確認のあとに新しく押された分では失敗しない）。各リクエストの設定の世代が現行と
+        違う（設定変更後に古いリンクで申請された）ものは承認せず、失敗として数えて残す。
+        各メンバーはロックの中で取り直され、隔離・危険なロール・階層・Bot ユーザー・
+        すでに認証済みなどをそのまま `grant()` の検証に従う。
         """
         async with self._guild_lock(self._bulk_locks, self._bulk_lock_users, guild.id):
             settings = await verify_service.get_settings(self.bot.db, guild.id)
@@ -856,7 +880,12 @@ class Verify(commands.Cog):
                 return {"ok": False, "reason": "認証済みロールが設定されていません。"}
             if not settings.enabled or not settings.posted:
                 return {"ok": False, "reason": "認証パネルが有効になっていません。"}
-            current = await verify_service.count_web_requests(self.bot.db, guild.id)
+            if settings.mode != "web":
+                return {
+                    "ok": False,
+                    "reason": "いまの認証方式は Web 認証ではありません。Web 認証の待ちだけを一括承認できます。",
+                }
+            current = await verify_service.count_web_requests(self.bot.db, guild.id, before=cutoff)
             if expected_count is not None and current != expected_count:
                 return {
                     "ok": False,
@@ -865,24 +894,52 @@ class Verify(commands.Cog):
             if current == 0:
                 return {"ok": False, "reason": "認証待ちの人はいません。"}
             limit_value = max(1, min(int(limit), BULK_MAX_LIMIT))
-            requests = await verify_service.list_web_requests(self.bot.db, guild.id, limit=limit_value)
+            requests = await verify_service.list_web_requests(self.bot.db, guild.id, limit=limit_value, before=cutoff)
             approved = skipped = failed = 0
             for request in requests:
+                # 発行後に設定が変わっていたら、古いリクエストで新しい設定のロールを配らない。
+                if request.settings_version != settings.version:
+                    failed += 1
+                    continue
                 member = guild.get_member(request.user_id)
                 if member is None:
                     try:
                         member = await guild.fetch_member(request.user_id)
+                    except discord.NotFound:
+                        # 退会済みと確認できたときだけ待ちから消す。
+                        skipped += 1
+                        with suppress(Exception):
+                            await verify_service.delete_web_request(
+                                self.bot.db, guild.id, request.user_id, token_hash=request.token_hash
+                            )
+                        continue
                     except discord.HTTPException:
-                        member = None
-                if member is None or member.bot:
-                    skipped += 1
-                    # 退出済み・Bot の待ちは残しても承認できないため消す。
-                    with suppress(Exception):
-                        await verify_service.delete_web_request(self.bot.db, guild.id, request.user_id)
+                        # レート制限・5xx・権限不足などは退会と決めつけず、待ちに残す。
+                        logger.warning(
+                            "一括承認でメンバーを取得できませんでした（待ちに残します） guild=%s user=%s",
+                            guild.id,
+                            request.user_id,
+                        )
+                        failed += 1
+                        continue
+                if member is None:
+                    failed += 1
                     continue
-                result = await self.grant(member, expected_version=settings.version)
+                if member.bot:
+                    skipped += 1
+                    with suppress(Exception):
+                        await verify_service.delete_web_request(
+                            self.bot.db, guild.id, request.user_id, token_hash=request.token_hash
+                        )
+                    continue
+                result = await self.grant(member, expected_version=request.settings_version)
                 if result.status in {GRANT_OK, GRANT_ALREADY, GRANT_PARTIAL}:
                     approved += 1
+                    # 再発行でトークンが置き換わっていたら、新しいほうは消さない（token_hash で照合）。
+                    with suppress(Exception):
+                        await verify_service.delete_web_request(
+                            self.bot.db, guild.id, request.user_id, token_hash=request.token_hash
+                        )
                 else:
                     failed += 1
             remaining = await verify_service.count_web_requests(self.bot.db, guild.id)
@@ -921,11 +978,16 @@ class Verify(commands.Cog):
         guild: discord.Guild,
         *,
         expected_count: int | None = None,
+        cutoff: str | None = None,
         actor: discord.abc.User | None = None,
     ) -> dict[str, Any]:
-        """認証待ちをすべて却下し、発行済みのリンクを無効にする（ロール・参加状態は変えない）。"""
+        """認証待ちを却下し、発行済みのリンクを無効にする（ロール・参加状態は変えない）。
+
+        `cutoff` を渡すと、その発行時刻までのリクエストだけを消す（確認後に新しく
+        発行されたリンクは残す）。
+        """
         async with self._guild_lock(self._bulk_locks, self._bulk_lock_users, guild.id):
-            current = await verify_service.count_web_requests(self.bot.db, guild.id)
+            current = await verify_service.count_web_requests(self.bot.db, guild.id, before=cutoff)
             if expected_count is not None and current != expected_count:
                 return {
                     "ok": False,
@@ -933,7 +995,7 @@ class Verify(commands.Cog):
                 }
             if current == 0:
                 return {"ok": False, "reason": "認証待ちの人はいません。"}
-            rejected = await verify_service.clear_web_requests(self.bot.db, guild.id)
+            rejected = await verify_service.clear_web_requests(self.bot.db, guild.id, before=cutoff)
         settings = await verify_service.get_settings(self.bot.db, guild.id)
         await self._record(
             guild,
@@ -1511,12 +1573,6 @@ class Verify(commands.Cog):
                         fresh = confirmed
                 # 未認証ロールは「付与が済んでから」外す。予約ロール（管理者/Mod・除外・隔離）は外さない。
                 warning = await self._remove_unverified(guild, fresh, settings, settings_row)
-                # 認証済みロールが付いた時点で、Web 認証の待ちリクエストからも外す
-                # （失敗しても認証の結果は変えない）。
-                try:
-                    await verify_service.delete_web_request(self.bot.db, guild.id, fresh.id)
-                except Exception:
-                    logger.exception("Web 認証の待ちリクエストを消せませんでした guild=%s user=%s", guild.id, fresh.id)
                 if warning:
                     await self.record_partial(guild, fresh, settings, warning)
                     return GrantResult(GRANT_PARTIAL, warning)
@@ -1685,9 +1741,15 @@ class Verify(commands.Cog):
 
     # ------------------------------------------------------------------ Web 用
     async def web_complete(
-        self, guild_id: int, user_id: int, *, expected_version: str | None = None, actor_name: str | None = None
+        self,
+        guild_id: int,
+        user_id: int,
+        *,
+        expected_version: str | None = None,
+        token_hash: str | None = None,
+        actor_name: str | None = None,
     ) -> dict[str, Any]:
-        """Web 認証ページの確認 POST から呼ばれる（トークンの検証・消費は Web 側で済ませる）。"""
+        """Web 認証ページの確認 POST から呼ばれる（トークンの検証・予約は Web 側で済ませる）。"""
         guild = self.bot.get_guild(int(guild_id))
         if guild is None:
             return {
@@ -1718,6 +1780,10 @@ class Verify(commands.Cog):
                 "message": "認証の設定を確認できませんでした。Discord の認証パネルからもう一度リンクを発行してください。",
             }
         result = await self.grant(member, expected_version=expected_version)
+        if result.granted and token_hash:
+            # 完了した申請のトークンだけを待ちから外す（処理中に再発行された新しいリンクは残す）。
+            with suppress(Exception):
+                await verify_service.delete_web_request(self.bot.db, guild.id, member.id, token_hash=token_hash)
         logger.info(
             "Web 認証を処理しました guild=%s user=%s status=%s actor=%s",
             guild.id,
@@ -1762,6 +1828,7 @@ class Verify(commands.Cog):
         actor_name: str | None = None,
         limit: int = BULK_DEFAULT_LIMIT,
         expected_count: int | None = None,
+        cutoff: str | None = None,
     ) -> dict[str, Any]:
         """Web ダッシュボードから一括承認する（Web の認可後も Bot 側で管理者を再確認）。"""
         guild = self.bot.get_guild(int(guild_id))
@@ -1772,10 +1839,18 @@ class Verify(commands.Cog):
             return {"ok": False, "reason": problem}
         actor = await self.web_actor(guild, int(actor_id)) if actor_id not in (None, "") else None
         logger.info("Web から認証待ちの一括承認を実行します guild=%s actor=%s", guild.id, actor_name or actor_id or "-")
-        return await self.perform_bulk_approve(guild, limit=int(limit), expected_count=expected_count, actor=actor)
+        return await self.perform_bulk_approve(
+            guild, limit=int(limit), expected_count=expected_count, cutoff=cutoff, actor=actor
+        )
 
     async def web_bulk_reject(
-        self, guild_id: int, *, actor_id: Any = None, actor_name: str | None = None, expected_count: int | None = None
+        self,
+        guild_id: int,
+        *,
+        actor_id: Any = None,
+        actor_name: str | None = None,
+        expected_count: int | None = None,
+        cutoff: str | None = None,
     ) -> dict[str, Any]:
         """Web ダッシュボードから認証待ちを一括却下する。"""
         guild = self.bot.get_guild(int(guild_id))
@@ -1786,7 +1861,7 @@ class Verify(commands.Cog):
             return {"ok": False, "reason": problem}
         actor = await self.web_actor(guild, int(actor_id)) if actor_id not in (None, "") else None
         logger.info("Web から認証待ちの一括却下を実行します guild=%s actor=%s", guild.id, actor_name or actor_id or "-")
-        return await self.perform_bulk_reject(guild, expected_count=expected_count, actor=actor)
+        return await self.perform_bulk_reject(guild, expected_count=expected_count, cutoff=cutoff, actor=actor)
 
     async def web_pending_names(self, guild_id: int, user_ids: Any) -> dict[str, Any]:
         """Web の認証待ち一覧に表示する名前を返す（DB には保存しない）。"""

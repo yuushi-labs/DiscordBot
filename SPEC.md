@@ -2403,28 +2403,34 @@ Web ダッシュボードからの同じチェックリスト表示、機能ご�
   推測できない nonce・有効期限（UNIX 秒）だけ。署名鍵は Web のセッション鍵と同じもの（`services.sessions.resolve_secret`、
   `SESSION_SECRET` 未設定なら `.session_secret`）を使い、Bot と Web で共有する。DB（`verify_web_requests`）には
   **トークンの SHA-256 ハッシュだけ**を保存し、生のトークンは保存しない。発行・検証・消費は 1 人の 1 件（ギルド＋ユーザーが主キー）で、
-  押し直すと古いリンクは無効になる。消費は条件付き DELETE で行うため、同時に 2 回送られても成功するのは 1 回だけ。
-  発行後に設定が変わっていたら（`settings_version` 不一致）古いリンクは使えない。`WEB_ENABLED=false` のときは発行しない。
+  押し直すと古いリンクは無効になる。Web 認証ページの送信は `claimed_at` で 1 件だけ予約し（同時に 2 回送られても 1 回だけ・
+  60 秒を過ぎた古い予約は取り直せる）、認証成功で待ちリクエストを確定削除（`finalize_web_token`）、失敗・例外では予約を解放して
+  同じ未期限リンクで再試行できる（`release_web_token`）。発行後に設定が変わっていたら（`settings_version` 不一致）古いリンクは
+  使えない。`WEB_ENABLED=false` のときは発行しない。
 - **プライバシー**: 取得・保存するのは Discord のユーザー ID・ギルド ID・設定の世代・有効期限・トークンのハッシュだけ。
   **IP アドレス・端末情報・User-Agent は取得も保存もしない**。認証ページは `Cache-Control: no-store` を付け、
   IP 単位のレート制限（1 分 30 回）を掛ける。トークンの生の値はログに書かない。
 - **認証待ち（`verify_web_requests`）**: Web 認証リンクを発行して未完了のリクエスト。発行から 30 日を過ぎた行は新しい発行時に掃除し、
-  1 ギルド 500 件を超えると古い順に削除する。認証成功（`grant()` が付与・部分成功・認証済みを通したとき）と停止・削除で待ちから外れる。
+  1 ギルド 500 件を超えると古い順に削除する。認証成功（担当するトークンの行だけ削除）と停止・削除で待ちから外れる。
   - Discord: `/verify pending [limit]`（`manage_roles`・古い順に最大 50 件、既定 20。名前・発行時刻・リンクの有効/期限切れを表示）、
     `/verify bulk_approve [limit]`（**`administrator` 限定**＋Bot の `manage_roles`・確認 Button 120 秒・実行者だけ・押下時に管理者を再確認・
-    実行時の人数が確認時と違えば実行しない・最大 100 人既定 25。古い順に 1 人ずつ既存の `grant()` を通し、退出済み・Bot はスキップ、
-    失敗した人は待ちに残す）、`/verify bulk_reject`（**`administrator` 限定**・確認 Button・リンクを無効にするだけでロール・参加状態は変えない。
+    認証方式が `web` でなければ拒否・確認時点のいちばん新しい発行時刻を `cutoff` として保持し、`cutoff` 以前の件数が確認時と違えば実行しない・
+    確認後に新しく押された分は次回に回す・最大 100 人既定 25。古い順に 1 人ずつ、各リクエストの `settings_version` を `grant()` に渡して
+    通す（現行と違う古いリクエストは承認せず失敗として残す）。退会が確定した `NotFound` と Bot はスキップして待ちから消し、
+    レート制限・5xx などの一時的な `HTTPException` は失敗として待ちに残す。成功時はそのトークンの行だけ削除する）、
+    `/verify bulk_reject`（**`administrator` 限定**・確認 Button・`cutoff` 以前のリンクだけを無効にするだけでロール・参加状態は変えない。
     キック・BAN はしない）。`/verify status` に Web 認証の待ち人数を表示する。
   - Web: `/guilds/{id}/verify` に認証待ちの一覧（最大 50 件・表示名は Bot から取得し、DB には保存しない）と
-    「一括承認」「一括却下」のフォーム（`POST /guilds/{id}/verify/pending/approve` / `.../reject`）。どちらも
-    CSRF・`write_guild_access()`・**`ADMINISTRATOR`（`can_assign_role_hierarchy`）のみ**・hidden の `expected_count` と現在の待ち人数の
-    楽観照合。一括承認は Bot 未起動なら拒否（`verify.bulk_approve`。Bot 側でも実行者が管理者かを再確認）、一括却下は Bot 未起動でも
-    DB のリンクを直接無効にできる。監査は `dashboard_audit_logs`（`verify.bulk_approve` / `verify.bulk_reject`）に残し、
+    「一括承認」「一括却下」のフォーム（`POST /guilds/{id}/verify/pending/approve` / `.../reject`）。一覧は Discord の `/verify pending` と
+    同じ基準（管理者、または「サーバー管理」＋「ロールの管理」）の人にだけ表示し、それ以外には名前も ID も出さない。フォームは
+    CSRF・`write_guild_access()`・**`ADMINISTRATOR`（`can_assign_role_hierarchy`）のみ**・hidden の `expected_count` / `cutoff`（欠落・不正は拒否）と
+    現在の待ち人数の楽観照合。一括承認は Bot 未起動なら拒否（`verify.bulk_approve`。Bot 側でも実行者が管理者かを再確認）、一括却下は
+    Bot 未起動でも `cutoff` 以前の DB のリンクを直接無効にできる。監査は `dashboard_audit_logs`（`verify.bulk_approve` / `verify.bulk_reject`）に残し、
     詳細監査ログ（`verify_bulk_approve` / `verify_bulk_reject`）は Bot の実行時に件数だけを記録する。
 - **公開の Web 認証ページ**（`GET` / `POST /verify/{token}`）: ログイン必須（未ログインは既存の `/login` フローでログイン後に戻る）。
   ログイン中の Discord ユーザー ID がトークンの宛先と違うときは 403、無効・期限切れ・再発行済みは 400、設定変更済みは 400、
   Bot 未起動での送信は 503。成功は完了画面、未認証ロールを外せなかったときは部分成功の画面を返す。
-- **スキーマ v44→v45**: `verify_web_requests`（ギルド＋ユーザーが主キー・`token_hash` に一意索引・`settings_version`・`requested_at`・`expires_at`）を追加
+- **スキーマ v44→v45**: `verify_web_requests`（ギルド＋ユーザーが主キー・`token_hash` に一意索引・`settings_version`・`requested_at`・`expires_at`・`claimed_at`）を追加
   （テーブル数 82 → 83）。`verify_settings.mode` は `web` を受け付ける。既定の認証方式は従来どおり `button` で、既存のサーバーの挙動は変わらない。
   実装は `services/database.py`・`services/verify.py`・`services/dashboard.py`・`cogs/verify.py`・`cogs/logging.py`・`main.py`・
   `web/routes/verify.py`・`web/templates/verify.html`・`web/templates/verify_web.html`。テストは `tests/test_verify_web.py`・
