@@ -215,6 +215,7 @@ LOGGING_LABELS = {
     "log_channel_id": "送信先チャンネル",
     "excluded_channel_ids": "監視から除外するチャンネル",
     "record_content": "本文の記録",
+    "event_categories": "追加で記録する種別",
     "retention_days": "保持日数",
 }
 LEVELS_LABELS = {
@@ -335,6 +336,31 @@ def text_channels(guild_id: int) -> list[dict[str, Any]]:
 def private_text_channels(guild_id: int) -> list[dict[str, Any]]:
     """`@everyone` が閲覧できないテキストチャンネル（ログ送信先の候補）。"""
     return [item for item in text_channels(guild_id) if item.get("private") is True]
+
+
+# 監視から除外できるチャンネルの種別（詳細監査ログ。ボイス・ステージ・フォーラムも除外できる）。
+EXCLUDABLE_CHANNEL_TYPES = frozenset(
+    set(role_validation.TEXT_CHANNEL_TYPES) | {"voice", "stage_voice", "forum", "media"}
+)
+
+
+def excludable_channels(guild_id: int) -> list[dict[str, Any]]:
+    """監視から除外するチャンネルの候補（テキスト・ボイスなど。カテゴリは除く）。"""
+    return [
+        item
+        for item in _snapshot_channels(guild_id)
+        if channel_id_of(item) is not None and str(item.get("type")) in EXCLUDABLE_CHANNEL_TYPES
+    ]
+
+
+def require_excludable_channel(guild_id: int, channel_id: int, *, label: str) -> dict[str, Any]:
+    """保存の直前に、そのチャンネルがこのサーバーの除外できる種別（テキスト・ボイスなど）か確かめる。"""
+    entry = _snapshot_channel(guild_id, channel_id)
+    if entry is None:
+        raise ValueError(f"{label}は、このサーバーのチャンネルから選んでください（一覧に無い ID は指定できません）。")
+    if str(entry.get("type")) not in EXCLUDABLE_CHANNEL_TYPES:
+        raise ValueError(f"{label}にはテキストチャンネルまたはボイスチャンネルを指定してください。")
+    return entry
 
 
 def voice_channels(guild_id: int) -> list[dict[str, Any]]:

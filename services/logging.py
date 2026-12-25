@@ -35,6 +35,43 @@ MAX_EXCLUDED_CHANNELS = 50
 AUDIT_ACTOR_TOLERANCE_SECONDS = 3.0
 # 公開チャンネルを検知したときのオーナー通知の最短間隔（秒）。
 WARNING_COOLDOWN_SECONDS = 6 * 60 * 60
+# 追加で記録できるイベントの種別（既定はすべて OFF。ギルドが明示的に ON にした種別だけ記録する）。
+EVENT_CATEGORIES: tuple[str, ...] = ("voice", "thread", "emoji", "invite", "nickname", "scheduled_event")
+EVENT_CATEGORY_LABELS: dict[str, str] = {
+    "voice": "ボイス（入退室・移動・ミュート・画面共有）",
+    "thread": "スレッド・フォーラム",
+    "emoji": "絵文字・スタンプ",
+    "invite": "招待",
+    "nickname": "ニックネーム変更",
+    "scheduled_event": "予定イベント",
+}
+# 追加イベント種別の event_type → 種別。保存トランザクション内と送信直前の再確認に使う。
+EVENT_TYPE_CATEGORIES: dict[str, str] = {
+    "voice_join": "voice",
+    "voice_leave": "voice",
+    "voice_move": "voice",
+    "voice_state": "voice",
+    "thread_create": "thread",
+    "thread_delete": "thread",
+    "thread_update": "thread",
+    "emoji_create": "emoji",
+    "emoji_delete": "emoji",
+    "emoji_update": "emoji",
+    "sticker_create": "emoji",
+    "sticker_delete": "emoji",
+    "sticker_update": "emoji",
+    "invite_create": "invite",
+    "invite_delete": "invite",
+    "member_nickname": "nickname",
+    "scheduled_event_create": "scheduled_event",
+    "scheduled_event_update": "scheduled_event",
+    "scheduled_event_delete": "scheduled_event",
+}
+
+
+def event_category(event_type: str) -> str | None:
+    """イベント種別が属する追加種別を返す（既存の主要イベントは `None`）。"""
+    return EVENT_TYPE_CATEGORIES.get(event_type)
 
 
 @dataclass(slots=True)
@@ -47,6 +84,8 @@ class LoggingConfig:
     excluded_channel_ids: list[int] = field(default_factory=list)
     # 削除・編集されたメッセージ本文を DB に保存し、ログにも載せるか（既定 OFF）。
     record_content: bool = False
+    # 追加で記録するイベント種別（`EVENT_CATEGORIES` のうち ON のもの）。既定は空＝既存のイベントだけ。
+    event_categories: list[str] = field(default_factory=list)
     retention_days: int = DEFAULT_RETENTION_DAYS
     updated_at: str | None = None
     updated_by: int | None = None
@@ -58,6 +97,14 @@ class LoggingConfig:
     @property
     def excluded_channel_set(self) -> set[int]:
         return set(self.excluded_channel_ids)
+
+    @property
+    def event_category_set(self) -> set[str]:
+        return set(self.event_categories)
+
+    def category_enabled(self, category: str) -> bool:
+        """追加イベントの種別が ON か（本体が ON であることは呼び出し側で確認する）。"""
+        return category in self.event_category_set
 
     def monitors_channel(self, channel_id: int | None) -> bool:
         """そのチャンネルの出来事を監視するか（ログ送信先自身は常に対象外）。"""
@@ -149,6 +196,46 @@ def _safe_days(value: Any) -> int:
         return DEFAULT_RETENTION_DAYS
 
 
+def normalize_event_categories(value: Any) -> list[str]:
+    """追加イベントの種別一覧を検証し、既知の種別だけを決まった順に並べて返す。
+
+    文字列ひとつ・辞書・真偽値などは受け付けない（チェックボックスの配列を想定）。
+    未知の種別は黙って捨てず `ValueError` にする（タイプミスで記録が黙って止まらないように）。
+    """
+    if value is None:
+        return []
+    if isinstance(value, (str, bytes, dict)) or not isinstance(value, (list, tuple, set)):
+        raise ValueError("追加で記録する種別は配列で指定してください。")
+    selected: set[str] = set()
+    for item in value:
+        name = str(item).strip().lower()
+        if name not in EVENT_CATEGORY_LABELS:
+            raise ValueError(f"記録する種別が不正です: {item}")
+        selected.add(name)
+    return [category for category in EVENT_CATEGORIES if category in selected]
+
+
+def _safe_event_categories(value: Any) -> list[str]:
+    """保存済み JSON から既知の種別だけを読む（壊れた値でも既定＝記録なしに倒す）。"""
+    if not value:
+        return []
+    try:
+        raw = json.loads(value) if isinstance(value, str) else value
+    except (TypeError, ValueError):
+        logger.warning("audit_log_config のイベント種別が読めません: %r", value)
+        return []
+    if not isinstance(raw, list):
+        return []
+    selected = {str(item).strip().lower() for item in raw}
+    return [category for category in EVENT_CATEGORIES if category in selected]
+
+
+def describe_event_categories(categories: list[str] | tuple[str, ...]) -> str:
+    """種別 ID の一覧を日本語の短い表示にする（監査記録・画面用）。"""
+    labels = [EVENT_CATEGORY_LABELS.get(category, category) for category in categories]
+    return "、".join(labels) if labels else "なし"
+
+
 def _row_to_config(row: Any) -> LoggingConfig:
     return LoggingConfig(
         guild_id=int(row["guild_id"]),
@@ -156,6 +243,7 @@ def _row_to_config(row: Any) -> LoggingConfig:
         log_channel_id=_safe_id(row["log_channel_id"]),
         excluded_channel_ids=_safe_int_list(row["excluded_channel_ids"]),
         record_content=bool(row["record_content"]),
+        event_categories=_safe_event_categories(row["event_categories"]),
         retention_days=_safe_days(row["retention_days"]),
         updated_at=row["updated_at"],
         updated_by=_safe_id(row["updated_by"]),
@@ -200,6 +288,7 @@ async def save_config(
     updated_by: int | None = None,
     exclude_add: int | None = None,
     exclude_remove: int | None = None,
+    expect_event_categories: list[str] | None = None,
     **fields: Any,
 ) -> tuple[LoggingConfig, dict[str, dict[str, Any]]]:
     """設定を部分更新する（upsert）。戻り値は（新しい設定, 変わった項目）。
@@ -214,7 +303,14 @@ async def save_config(
       トランザクション内で最新の一覧に反映するため、同時に別のチャンネルを
       除外した管理者の変更を上書きしない）。
     """
-    allowed = {"enabled", "log_channel_id", "excluded_channel_ids", "record_content", "retention_days"}
+    allowed = {
+        "enabled",
+        "log_channel_id",
+        "excluded_channel_ids",
+        "record_content",
+        "event_categories",
+        "retention_days",
+    }
     unknown = set(fields) - allowed
     if unknown:
         raise ValueError(f"更新できない設定です: {', '.join(sorted(unknown))}")
@@ -231,6 +327,13 @@ async def save_config(
         row = await cursor.fetchone()
         await cursor.close()
         current = _row_to_config(row) if row is not None else LoggingConfig(guild_id=guild_id)
+        if expect_event_categories is not None:
+            # 画面を開いたときの種別一覧と、トランザクション内の最新値が違えば上書きしない（古いフォーム対策）。
+            expected = normalize_event_categories(expect_event_categories)
+            if current.event_categories != expected:
+                raise ValueError(
+                    "追加で記録する種別がほかの操作で変更されました。画面を読み込み直してから、もう一度保存してください。"
+                )
 
         new_channel = _safe_id(fields["log_channel_id"]) if "log_channel_id" in fields else current.log_channel_id
         if "log_channel_id" in fields and fields["log_channel_id"] is not None:
@@ -265,6 +368,11 @@ async def save_config(
         if new_channel is not None:
             new_excluded = [channel_id for channel_id in new_excluded if channel_id != new_channel]
         new_content = bool(fields.get("record_content", current.record_content))
+        new_categories = (
+            normalize_event_categories(fields["event_categories"])
+            if "event_categories" in fields
+            else list(current.event_categories)
+        )
         new_retention = (
             validate_retention(fields["retention_days"]) if "retention_days" in fields else current.retention_days
         )
@@ -275,6 +383,7 @@ async def save_config(
             log_channel_id=new_channel,
             excluded_channel_ids=new_excluded,
             record_content=new_content,
+            event_categories=new_categories,
             retention_days=new_retention,
             updated_at=current.updated_at,
             updated_by=current.updated_by,
@@ -298,18 +407,19 @@ async def save_config(
             """
             INSERT INTO audit_log_config (
                 guild_id, enabled, log_channel_id, excluded_channel_ids, record_content,
-                retention_days, updated_at, updated_by, last_warning_at, last_warning,
-                last_warning_notified_at
+                event_categories, retention_days, updated_at, updated_by, last_warning_at,
+                last_warning, last_warning_notified_at
             ) VALUES (
                 :guild_id, :enabled, :log_channel_id, :excluded_channel_ids, :record_content,
-                :retention_days, :updated_at, :updated_by, :last_warning_at, :last_warning,
-                :last_warning_notified_at
+                :event_categories, :retention_days, :updated_at, :updated_by, :last_warning_at,
+                :last_warning, :last_warning_notified_at
             )
             ON CONFLICT(guild_id) DO UPDATE SET
                 enabled = excluded.enabled,
                 log_channel_id = excluded.log_channel_id,
                 excluded_channel_ids = excluded.excluded_channel_ids,
                 record_content = excluded.record_content,
+                event_categories = excluded.event_categories,
                 retention_days = excluded.retention_days,
                 updated_at = excluded.updated_at,
                 updated_by = excluded.updated_by,
@@ -323,6 +433,7 @@ async def save_config(
                 "log_channel_id": new_config.log_channel_id,
                 "excluded_channel_ids": json.dumps(new_config.excluded_channel_ids),
                 "record_content": int(new_config.record_content),
+                "event_categories": json.dumps(new_config.event_categories),
                 "retention_days": new_config.retention_days,
                 "updated_at": new_config.updated_at,
                 "updated_by": new_config.updated_by,
@@ -460,7 +571,12 @@ async def record_event(
     `allow_disabled=True` は「監査ログを OFF にした操作自体を、OFF 確定後に記録する」
     経路だけが使う（呼び出し側が渡した設定で記録し、送信はしない）。
     """
-    if not allow_disabled and (not config.enabled or config.log_channel_id is None):
+    category = event_category(event.event_type)
+    if not allow_disabled and (
+        not config.enabled
+        or config.log_channel_id is None
+        or (category is not None and not config.category_enabled(category))
+    ):
         return None
     async with db.transaction() as conn:
         cursor = await conn.execute("SELECT * FROM audit_log_config WHERE guild_id = ?", (config.guild_id,))
@@ -477,6 +593,9 @@ async def record_event(
                 return None
             live = _row_to_config(row)
             if not live.enabled or live.log_channel_id is None:
+                return None
+            # 記録待ちの間に種別が OFF にされていたら保存しない（受付時の設定で判断しない）。
+            if category is not None and not live.category_enabled(category):
                 return None
             retention_days = live.retention_days
             record_content = live.record_content
@@ -543,34 +662,46 @@ async def count_events(db: Database, guild_id: int) -> int:
     return int(row["n"]) if row is not None else 0
 
 
-def select_audit_actor(
+@dataclass(slots=True)
+class ActorResolution:
+    """監査ログから実行者を特定した結果（未特定の理由も返す）。"""
+
+    actor_id: int | None = None
+    actor_name: str | None = None
+    # 候補が複数・取得上限に達したなど、未特定の理由（1 件に絞れた・候補なしなら None）。
+    note: str | None = None
+
+
+def _matching_audit_candidates(
     candidates: list[dict[str, Any]] | tuple[dict[str, Any], ...],
     *,
     action: str,
     target_id: int | None,
     happened_at: datetime,
-    tolerance_seconds: float = AUDIT_ACTOR_TOLERANCE_SECONDS,
-    count: int | None = None,
-    complete: bool = True,
-) -> dict[str, Any] | None:
-    """Discord の監査ログ候補から、条件が厳密に一致した 1 件だけを実行者として返す。
+    tolerance_seconds: float,
+    count: int | None,
+    code: str | None,
+) -> list[dict[str, Any]]:
+    """条件が厳密に一致する候補だけを集める（推測・部分一致はしない）。
 
-    一致が 0 件・複数件・時刻がずれている・対象が違う場合は `None` を返す。
-    `complete=False`（取得上限まで読み切れず、見えていない古い候補があり得る）も
-    `None` にする。「たぶんこの人」で誰かを実行者として断定しないための判定（SPEC 9.12-8）。
+    対象は ID（`target_id`）か、ID を持たない招待の招待コード（`code`）のどちらかで照合する。
+    どちらも無ければ誰も選ばない。
     """
-    if target_id is None or not complete:
-        return None
+    if target_id is None and not code:
+        return []
     moment = parse_datetime(happened_at)
     if moment is None:
-        return None
+        return []
     matches: list[dict[str, Any]] = []
     for candidate in candidates:
         if str(candidate.get("action") or "") != action:
             continue
-        candidate_target = _safe_id(candidate.get("target_id"))
-        if candidate_target is None or candidate_target != int(target_id):
+        if code and str(candidate.get("code") or "") != code:
             continue
+        if target_id is not None:
+            candidate_target = _safe_id(candidate.get("target_id"))
+            if candidate_target is None or candidate_target != int(target_id):
+                continue
         if count is not None:
             candidate_count = _safe_id(candidate.get("count"))
             if candidate_count is None or candidate_count != int(count):
@@ -581,10 +712,84 @@ def select_audit_actor(
         if abs((created - moment).total_seconds()) > tolerance_seconds:
             continue
         matches.append(candidate)
-    if len(matches) != 1:
-        if len(matches) > 1:
-            logger.info(
-                "監査ログの候補が複数一致したため実行者を未特定にします: action=%s target=%s", action, target_id
-            )
+    return matches
+
+
+def resolve_audit_actor(
+    candidates: list[dict[str, Any]] | tuple[dict[str, Any], ...],
+    *,
+    action: str,
+    target_id: int | None = None,
+    happened_at: datetime,
+    tolerance_seconds: float = AUDIT_ACTOR_TOLERANCE_SECONDS,
+    count: int | None = None,
+    complete: bool = True,
+    code: str | None = None,
+) -> ActorResolution:
+    """厳密に一致した 1 件だけを実行者として返し、絞れなかった理由も添える。
+
+    - 1 件に絞れた: `actor_id` / `actor_name`
+    - 複数一致: 未特定＋「複数（N 件）」の理由
+    - 取得上限に達した（`complete=False`）: 未特定＋取得上限の理由
+    - 0 件: 未特定（理由なし。Discord 側の記録が無いだけのこともある）
+    """
+    if not complete:
+        return ActorResolution(note="監査ログの取得上限に達したため、実行者を特定できませんでした。")
+    matches = _matching_audit_candidates(
+        candidates,
+        action=action,
+        target_id=target_id,
+        happened_at=happened_at,
+        tolerance_seconds=tolerance_seconds,
+        count=count,
+        code=code,
+    )
+    if len(matches) == 1:
+        match = matches[0]
+        return ActorResolution(
+            actor_id=_safe_id(match.get("user_id")),
+            actor_name=str(match["user_name"]) if match.get("user_name") is not None else None,
+        )
+    if len(matches) > 1:
+        logger.info(
+            "監査ログの候補が複数一致したため実行者を未特定にします: action=%s target=%s code=%s count=%s",
+            action,
+            target_id,
+            code,
+            len(matches),
+        )
+        return ActorResolution(
+            note=f"監査ログの一致候補が複数（{len(matches)} 件）あったため、実行者を特定できませんでした。"
+        )
+    return ActorResolution()
+
+
+def select_audit_actor(
+    candidates: list[dict[str, Any]] | tuple[dict[str, Any], ...],
+    *,
+    action: str,
+    target_id: int | None,
+    happened_at: datetime,
+    tolerance_seconds: float = AUDIT_ACTOR_TOLERANCE_SECONDS,
+    count: int | None = None,
+    complete: bool = True,
+    code: str | None = None,
+) -> dict[str, Any] | None:
+    """Discord の監査ログ候補から、条件が厳密に一致した 1 件だけを実行者として返す。
+
+    一致が 0 件・複数件・時刻がずれている・対象が違う場合は `None` を返す。
+    `complete=False`（取得上限まで読み切れず、見えていない古い候補があり得る）も
+    `None` にする。「たぶんこの人」で誰かを実行者として断定しないための判定（SPEC 9.12-8）。
+    """
+    if not complete:
         return None
-    return matches[0]
+    matches = _matching_audit_candidates(
+        candidates,
+        action=action,
+        target_id=target_id,
+        happened_at=happened_at,
+        tolerance_seconds=tolerance_seconds,
+        count=count,
+        code=code,
+    )
+    return matches[0] if len(matches) == 1 else None
