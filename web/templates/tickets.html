@@ -20,10 +20,22 @@
   チケットパネルの設定を保存しました。サポートロールとログ先はすぐ反映されます。Discord 上のパネルの見た目は、
   Bot の <code>/ticket edit</code>（保存するだけ）か <code>/ticket panel</code> の再設置で新しくなります。
 </p>
+{% elif saved == 'form' %}
+<p class="alert alert-ok" role="status">
+  事前フォームの質問を保存しました。Discord 上のパネル（質問の案内）へ反映するには、Bot で <code>/ticket edit</code> を開いてそのまま保存してください
+  （<code>/ticket panel</code> で作り直すと、事前フォームの設定は新しいパネルに引き継がれません）。
+</p>
+{% elif saved == 'web_reply' %}
+<p class="alert alert-ok" role="status">Web からの返信の設定を保存しました。すぐに反映されます（Bot の再起動は不要です）。</p>
+{% elif saved == 'reply' %}
+<p class="alert alert-ok" role="status">
+  チケットへ返信を送信しました（Discord のチケットチャンネルに「スタッフ名（Web ダッシュボード）」として投稿されました）。
+</p>
 {% elif saved == 'unchanged' %}
 <p class="alert alert-warn" role="status">変更はありませんでした（保存していません）。</p>
 {% endif %}
 {% if error %}<p class="alert alert-error" role="alert">{{ error }}</p>{% endif %}
+{% if warning %}<p class="alert alert-warn" role="status">{{ warning }}</p>{% endif %}
 {% if not bot_online %}
 <p class="alert alert-warn" role="status">
   Bot がこのサーバーに参加していない（または状態を取得できない）ため、チャンネル・ロールの検証ができません。
@@ -121,6 +133,72 @@
   {% endif %}
 </section>
 
+<section class="card" id="ticket-web-reply">
+  <h2>Web からの返信（スタッフ代理送信）</h2>
+  <p class="muted small">
+    既定は <b>OFF</b> です。有効にすると、下の対応中のチケットに Web ダッシュボードからメッセージを送れます。
+    送信すると Discord のチケットチャンネルへ「スタッフ表示名（Web ダッシュボード）」として投稿され、
+    メンションは無効（<code>AllowedMentions.none()</code>・本文は {{ web_reply_max_length }} 文字までにクランプ）です。
+    送信の直前に Bot がチケットの状態・チャンネルの存在・送信権限を確かめ直し、失敗した場合は投稿しません。
+    同じ人の連続送信は制限し、監査ログには本文を残さずメタデータ（チケット・文字数・メッセージ ID）だけを残します。
+  </p>
+  <p class="muted small">
+    現在の状態: <b>{{ '有効' if web_reply_enabled else '無効（既定 OFF）' }}</b>
+  </p>
+  <form method="post" action="/guilds/{{ guild.id }}/tickets/web-reply" class="form-grid" data-confirm="Web からの返信の設定を保存しますか？" data-dirty-form>
+    <input type="hidden" name="csrf" value="{{ csrf }}" />
+    <input type="hidden" name="revision" value="{{ web_reply_revision }}" />
+    <label class="check">
+      <input type="checkbox" name="enabled" value="1" {{ 'checked' if web_reply_enabled }} />
+      <span>💬 Web からの返信を有効にする</span>
+    </label>
+    <div class="actions">
+      <button class="button button-primary" type="submit">Web 返信の設定を保存する</button>
+      <span class="dirty-indicator" data-dirty-indicator hidden>● 未保存の変更があります</span>
+    </div>
+  </form>
+  {% if not can_manage %}
+  <p class="muted small">Web からの返信の設定には管理者（Administrator）または「チャンネルを管理」権限が必要です。</p>
+  {% endif %}
+
+  <h3>対応中のチケット（{{ open_tickets|length }} 件）</h3>
+  {% if open_tickets_unverifiable %}
+  <p class="empty">あなたが閲覧できるチケットチャンネルを確認できないため、対応中のチケットは表示していません（Bot が起動していないか、権限を確認できませんでした）。</p>
+  {% elif not open_tickets %}
+  <p class="empty">対応中（オープン）のチケットはありません。</p>
+  {% else %}
+  <p class="muted small">
+    最近活動した順に表示しています（最大 {{ open_ticket_limit }} 件）。{% if not web_reply_enabled %}返信するには上の「Web からの返信を有効にする」を保存してください。{% endif %}
+    {% if not bot_online %}Bot がオフラインのため、返信の送信はできません。{% endif %}
+  </p>
+  {% endif %}
+  {% for ticket in open_tickets %}
+  <section class="card details-inset" id="ticket-{{ ticket.id }}">
+    <h3>チケット #{{ ticket.id }}{% if ticket.channel_name %}（#{{ ticket.channel_name }}）{% endif %}</h3>
+    <p class="muted small">
+      作成者 ID: <code>{{ ticket.user_id }}</code>
+      ｜ 担当者: {% if ticket.claimed_by %}<code>{{ ticket.claimed_by }}</code>{% else %}未担当{% endif %}
+      ｜ チャンネル ID: <code>{{ ticket.channel_id }}</code>
+      ｜ 最終活動: {{ format_dt(ticket.last_activity_at or ticket.created_at) }}
+    </p>
+    {% if web_reply_enabled %}
+    <form method="post" action="/guilds/{{ guild.id }}/tickets/{{ ticket.id }}/reply" class="stack" data-confirm="チケット #{{ ticket.id }} に Web から返信を送信しますか？">
+      <input type="hidden" name="csrf" value="{{ csrf }}" />
+      <label class="field">
+        <span>返信内容（最大 {{ web_reply_max_length }} 文字。メンションは送られません）</span>
+        <textarea name="body" rows="3" maxlength="{{ web_reply_max_length }}" required placeholder="チケットの作成者へ伝える内容を入力…"></textarea>
+      </label>
+      <div class="actions">
+        <button class="button button-primary" type="submit" {{ 'disabled' if not bot_online }}>このチケットに返信する</button>
+      </div>
+    </form>
+    {% else %}
+    <p class="muted small">Web からの返信は無効です。有効にするとここに返信フォームが出ます。</p>
+    {% endif %}
+  </section>
+  {% endfor %}
+</section>
+
 <section class="card" id="panel-list">
   <div class="card-head">
     <h2>設置済みのチケットパネル（{{ panel_count }} 件）</h2>
@@ -153,6 +231,20 @@
     <span class="copy-status" data-copy-status role="status"></span>
   </div>
   <p class="small">{{ panel.display_description }}</p>
+
+  <h3>事前フォーム（{{ panel.form_questions|length }} / {{ max_form_questions }} 問・既定は質問なし）</h3>
+  {% if panel.form_questions %}
+  <ol class="plain-list">
+    {% for question in panel.form_questions %}
+    <li>
+      <b>{{ question.label }}</b>
+      <span class="muted small">（{{ '長文' if question.style == 'paragraph' else '短文' }}・{{ '必須' if question.required else '任意' }}・上限 {{ question.max_length }} 文字{% if question.placeholder %}・例: {{ question.placeholder }}{% endif %}）</span>
+    </li>
+    {% endfor %}
+  </ol>
+  {% else %}
+  <p class="muted small">質問なし（「チケットを作成」を押すとそのままチケットが作成されます）。</p>
+  {% endif %}
 
   <h3>サポートロール（{{ panel.support_role_ids|length }} 個・最大 {{ support_role_limit }} 個）</h3>
   {% if panel.support_roles %}
@@ -189,6 +281,7 @@
     <summary>このパネルを編集する</summary>
     <form method="post" action="/guilds/{{ guild.id }}/tickets/{{ panel.message_id }}" class="stack" data-confirm="この内容でチケットパネルを保存しますか？" data-dirty-form>
       <input type="hidden" name="csrf" value="{{ csrf }}" />
+      <input type="hidden" name="revision" value="{{ panel.revision }}" />
       <label class="field">
         <span>タイトル（最大 100 文字・空なら既定の「{{ panel.display_title }}」）</span>
         <input type="text" name="title" value="{{ panel.title }}" maxlength="100" />
@@ -225,6 +318,54 @@
       {% endif %}
       <div class="actions">
         <button class="button button-primary" type="submit">この内容で保存する</button>
+      </div>
+    </form>
+  </details>
+
+  <details class="details-inset">
+    <summary>事前フォーム（作成前の質問）を編集する</summary>
+    <form method="post" action="/guilds/{{ guild.id }}/tickets/{{ panel.message_id }}/form" class="stack" data-confirm="この内容で事前フォームを保存しますか？" data-dirty-form>
+      <input type="hidden" name="csrf" value="{{ csrf }}" />
+      <input type="hidden" name="revision" value="{{ panel.revision }}" />
+      <p class="muted small">
+        最大 {{ max_form_questions }} 問まで。質問文が空の枠は無視されます（すべて空にすると質問なし＝ボタンですぐ作成に戻ります）。
+        回答はチケットの初回 Embed・会話ログ（Transcript）にだけ保存・表示され、メンションは無効化されます。
+      </p>
+      {% set draft_questions = panel.draft_form_questions if panel.draft_form_questions is defined else panel.form_questions %}
+      {% for index in range(1, max_form_questions + 1) %}
+      {% set question = draft_questions[index - 1] if index <= draft_questions|length else None %}
+      <fieldset class="details-inset">
+        <legend>質問 {{ index }}</legend>
+        <label class="field">
+          <span>質問文（最大 {{ form_label_max }} 文字）</span>
+          <input type="text" name="form_label_{{ index }}" value="{{ question.label if question else '' }}" maxlength="{{ form_label_max }}" placeholder="例: どのような問題が起きていますか？" />
+        </label>
+        <label class="field">
+          <span>回答の形式</span>
+          <select name="form_style_{{ index }}">
+            <option value="short" {{ 'selected' if not question or question.style != 'paragraph' }}>短文（1 行・最大 {{ form_short_max }} 文字）</option>
+            <option value="paragraph" {{ 'selected' if question and question.style == 'paragraph' }}>長文（複数行・最大 {{ form_paragraph_max }} 文字）</option>
+          </select>
+        </label>
+        <label class="field">
+          <span>文字数上限（短文は 1〜{{ form_short_max }}・長文は 1〜{{ form_paragraph_max }}・範囲外は丸めます）</span>
+          <input type="number" name="form_max_length_{{ index }}" min="1" max="{{ form_paragraph_max }}" value="{{ question.max_length if question else 200 }}" />
+        </label>
+        <label class="field">
+          <span>入力欄の例文（任意・最大 {{ form_placeholder_max }} 文字）</span>
+          <input type="text" name="form_placeholder_{{ index }}" value="{{ question.placeholder if question else '' }}" maxlength="{{ form_placeholder_max }}" />
+        </label>
+        <label class="check">
+          <input type="checkbox" name="form_required_{{ index }}" value="1" {{ 'checked' if not question or question.required }} />
+          <span>必須にする（外すと任意）</span>
+        </label>
+      </fieldset>
+      {% endfor %}
+      {% if not can_manage %}
+      <p class="muted small">チケットパネルの編集には管理者（Administrator）または「チャンネルを管理」権限が必要です。</p>
+      {% endif %}
+      <div class="actions">
+        <button class="button button-primary" type="submit">事前フォームを保存する</button>
       </div>
     </form>
   </details>

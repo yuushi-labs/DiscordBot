@@ -16,13 +16,57 @@ from web.auth import Session
 from web.deps import WebDeps
 from web.helpers import _extra_role_options, _form_id_list, _snapshot_channel_map, _snapshot_role_map, _to_int
 from web.redirects import _redirect
-from web.route_helpers import audit_context
+from web.route_helpers import audit_context, record_module_change, run_bot_action
+
+
+def _submitted_form_questions(form: Any) -> list[dict[str, object]]:
+    """事前フォームの編集フォームから、質問文が入力された枠だけを順に取り出す。"""
+    questions: list[dict[str, object]] = []
+    for index in range(1, ticket_service.MAX_FORM_QUESTIONS + 1):
+        label = str(form.get(f"form_label_{index}") or "").strip()
+        if not label:
+            # 質問文が空の枠は「質問なし」として詰める（5 枠のうち使った分だけ保存）。
+            continue
+        questions.append(
+            {
+                "label": label,
+                "style": str(form.get(f"form_style_{index}") or "short"),
+                "required": form.get(f"form_required_{index}") not in (None, ""),
+                "max_length": form.get(f"form_max_length_{index}"),
+                "placeholder": str(form.get(f"form_placeholder_{index}") or ""),
+            }
+        )
+    return questions
+
+
+def _submitted_form_draft(form: Any) -> list[dict[str, object] | None]:
+    """バリデーション失敗時に送信値を保持して画面へ戻すための、枠ごとの入力（空の枠は None）。"""
+    slots: list[dict[str, object] | None] = []
+    for index in range(1, ticket_service.MAX_FORM_QUESTIONS + 1):
+        label = str(form.get(f"form_label_{index}") or "").strip()
+        if not label:
+            slots.append(None)
+            continue
+        raw_max = str(form.get(f"form_max_length_{index}") or "").strip()
+        try:
+            max_length = int(raw_max) if raw_max else ticket_service.FORM_MAX_LENGTH_DEFAULT["short"]
+        except ValueError:
+            max_length = ticket_service.FORM_MAX_LENGTH_DEFAULT["short"]
+        slots.append(
+            {
+                "label": label,
+                "style": str(form.get(f"form_style_{index}") or "short"),
+                "required": form.get(f"form_required_{index}") not in (None, ""),
+                "max_length": max_length,
+                "placeholder": str(form.get(f"form_placeholder_{index}") or ""),
+            }
+        )
+    return slots
 
 
 def create_router(deps: WebDeps) -> APIRouter:
     router = APIRouter()
     page_session = deps.page_session
-    guild_access = deps.guild_access
     write_guild_access = deps.write_guild_access
     check_csrf = deps.check_csrf
     db = deps.db
@@ -62,17 +106,91 @@ def create_router(deps: WebDeps) -> APIRouter:
                     "warnings": warnings,
                     "counter": panel.counter,
                     "extra_roles": _extra_role_options(panel.support_role_ids, list(role_map.values())),
+                    "form_questions": list(panel.form_questions),
+                    "revision": panel.revision,
+                }
+            )
+        return rows
+
+    def open_ticket_rows(
+        snapshot: dict[str, Any] | None, open_tickets: list[ticket_service.Ticket]
+    ) -> list[dict[str, Any]]:
+        """Web からの返信に出す対応中チケットの表示用データ。"""
+        channel_map = _snapshot_channel_map(snapshot)
+        rows: list[dict[str, Any]] = []
+        for ticket in open_tickets:
+            channel = channel_map.get(int(ticket.channel_id))
+            rows.append(
+                {
+                    "id": ticket.id,
+                    "channel_id": ticket.channel_id,
+                    "channel_name": str(channel.get("name")) if channel else None,
+                    "user_id": ticket.user_id,
+                    "claimed_by": ticket.claimed_by,
+                    "created_at": ticket.created_at,
+                    "last_activity_at": ticket.last_activity_at,
                 }
             )
         return rows
 
     @router.get("/guilds/{guild_id}/tickets", response_class=HTMLResponse)
     async def tickets_page(request: Request, guild_id: int, session: Session = Depends(page_session)) -> HTMLResponse:
-        guild = await guild_access(session, guild_id)
+        return await render_tickets_page(request, guild_id, session)
+
+    async def render_tickets_page(
+        request: Request,
+        guild_id: int,
+        session: Session,
+        *,
+        error: str | None = None,
+        draft_form_questions: dict[int, list[dict[str, object] | None]] | None = None,
+    ) -> HTMLResponse:
+        """チケット画面を描画する（入力保持の差し戻し表示にも使う）。
+
+        非公開チケットの一覧を出す管理者判定に使う権限は、キャッシュ（最大 60 秒）ではなく
+        毎回 Discord に問い合わせた最新のものを使う（読み取りでも剥奪を反映する）。
+        """
+        guild = await write_guild_access(session, guild_id)
         database = db(request)
         snapshot = bot_bridge.find_guild(guild_id)
         current = await guild_settings.get_settings(database, guild_id)
         autoclose = await ticket_service.get_autoclose_settings(database, guild_id)
+        web_reply = await ticket_service.get_web_reply_settings(database, guild_id)
+        open_tickets_all = await ticket_service.list_open_tickets(database, guild_id)
+        # 対応中チケットは非公開チャンネルの情報。実行者がそのチャンネルを閲覧できるものだけを出す。
+        # 管理者（Administrator）は Discord の全チャンネルを見られるためそのまま表示し、
+        # それ以外は Bot に実効権限を確かめてもらう（Bot 未起動・確認不能なら安全側で隠す）。
+        open_tickets: list[ticket_service.Ticket] = open_tickets_all
+        open_tickets_unverifiable = False
+        if open_tickets_all:
+            is_admin = session.dev or bool(role_validation.guild_permissions(guild) & role_validation.ADMINISTRATOR)
+            if is_admin:
+                open_tickets = open_tickets_all
+            elif bot_bridge.has_action_runner():
+                visibility = await run_bot_action(
+                    "ticket.visible_channels",
+                    {
+                        "guild_id": int(guild_id),
+                        "actor_id": session.user_id,
+                        "channel_ids": [ticket.channel_id for ticket in open_tickets_all],
+                    },
+                )
+                if visibility.get("ok"):
+                    allowed_channels: set[int] = set()
+                    raw_visible = visibility.get("visible")
+                    if isinstance(raw_visible, list):
+                        for raw in raw_visible:
+                            try:
+                                allowed_channels.add(int(raw))
+                            except (TypeError, ValueError):
+                                continue
+                    open_tickets = [ticket for ticket in open_tickets_all if int(ticket.channel_id) in allowed_channels]
+                else:
+                    open_tickets = []
+                    open_tickets_unverifiable = True
+            else:
+                open_tickets = []
+                open_tickets_unverifiable = True
         panels = await ticket_service.list_panels(database, guild_id, limit=TICKET_LIST_LIMIT)
         channel_map = _snapshot_channel_map(snapshot)
         channels = (snapshot or {}).get("channels") or []
@@ -89,13 +207,19 @@ def create_router(deps: WebDeps) -> APIRouter:
         log_channel_selectable = bool(current.log_channel_id) and any(
             str(channel.get("id")) == str(current.log_channel_id) for channel in log_channels
         )
+        rows = ticket_rows(snapshot, panels)
+        if draft_form_questions:
+            for row in rows:
+                draft = draft_form_questions.get(int(row["message_id"]))
+                if draft is not None:
+                    row["draft_form_questions"] = draft
         return render(
             request,
             "tickets.html",
             session=session,
             guild=guild,
             active="tickets",
-            panels=ticket_rows(snapshot, panels),
+            panels=rows,
             panel_count=len(panels),
             list_limit=TICKET_LIST_LIMIT,
             roles=(snapshot or {}).get("roles") or [],
@@ -114,8 +238,20 @@ def create_router(deps: WebDeps) -> APIRouter:
             autoclose_revision=autoclose.revision,
             autoclose_min_hours=ticket_service.AUTOCLOSE_MIN_HOURS,
             autoclose_max_hours=ticket_service.AUTOCLOSE_MAX_HOURS,
+            web_reply_enabled=web_reply.enabled,
+            web_reply_revision=web_reply.revision,
+            open_tickets=open_ticket_rows(snapshot, open_tickets),
+            open_tickets_unverifiable=open_tickets_unverifiable,
+            open_ticket_limit=ticket_service.MAX_LISTED_OPEN_TICKETS,
+            web_reply_max_length=ticket_service.WEB_REPLY_MAX_LENGTH,
+            max_form_questions=ticket_service.MAX_FORM_QUESTIONS,
+            form_label_max=ticket_service.MAX_FORM_LABEL,
+            form_placeholder_max=ticket_service.MAX_FORM_PLACEHOLDER,
+            form_short_max=ticket_service.FORM_MAX_LENGTH_LIMIT["short"],
+            form_paragraph_max=ticket_service.FORM_MAX_LENGTH_LIMIT["paragraph"],
             saved=request.query_params.get("saved"),
-            error=request.query_params.get("error"),
+            error=error if error is not None else request.query_params.get("error"),
+            warning=request.query_params.get("warning"),
         )
 
     @router.post("/guilds/{guild_id}/tickets/log-channel")
@@ -236,6 +372,60 @@ def create_router(deps: WebDeps) -> APIRouter:
             return _redirect(f"{back}?error={quote(str(error))}")
         return _redirect(f"{back}?saved=autoclose")
 
+    @router.post("/guilds/{guild_id}/tickets/web-reply")
+    async def tickets_web_reply_save(
+        request: Request,
+        guild_id: int,
+        session: Session = Depends(page_session),
+    ):
+        """Web ダッシュボードからの返信（opt-in・既定 OFF）の ON/OFF を保存する。"""
+        form = await request.form()
+        payload = dict(form)
+        check_csrf(request, session, payload)
+        guild = await write_guild_access(session, guild_id)
+        database = db(request)
+        back = f"/guilds/{guild_id}/tickets"
+        if not role_validation.can_manage_tickets(guild, dev=session.dev):
+            return _redirect(
+                f"{back}?error={quote('Web からの返信の設定には管理者（Administrator）または「チャンネルを管理」権限が必要です。')}"
+            )
+        current = await ticket_service.get_web_reply_settings(database, guild_id)
+        try:
+            enabled = form.get("enabled") not in (None, "")
+            revision_text = str(form.get("revision") or "").strip()
+            if not revision_text.isdecimal():
+                raise ValueError("画面の情報が古い可能性があります。ページを再読み込みしてから保存してください。")
+            expect_revision = int(revision_text)
+        except (TypeError, ValueError) as error:
+            return _redirect(f"{back}?error={quote(str(error))}")
+        if enabled == current.enabled:
+            return _redirect(f"{back}?saved=unchanged")
+        try:
+            await ticket_service.update_web_reply_settings(
+                database,
+                guild_id,
+                enabled=enabled,
+                expect_revision=expect_revision,
+                updated_by=_to_int(session.user_id),
+                audit={
+                    "actor": session.name,
+                    "action": "ticket.web_reply_settings",
+                    "actor_id": session.user_id,
+                    "dev": session.dev,
+                    "detail": {
+                        **audit_context(session, client_ip(request)),
+                        "source": "web",
+                    },
+                },
+            )
+        except RevisionConflict as error:
+            latest = await ticket_service.get_web_reply_settings(database, guild_id)
+            deps.set_conflict_retry(request, payload, revision=str(latest.revision), message=str(error))
+            raise HTTPException(status_code=409, detail=str(error)) from error
+        except ValueError as error:
+            return _redirect(f"{back}?error={quote(str(error))}")
+        return _redirect(f"{back}?saved=web_reply")
+
     @router.post("/guilds/{guild_id}/tickets/{message_id}")
     async def tickets_panel_save(
         request: Request,
@@ -277,6 +467,15 @@ def create_router(deps: WebDeps) -> APIRouter:
         description_value = None if description == original_description else description
         if title_value is None and description_value is None and not support_changed:
             return _redirect(f"{back}?saved=unchanged")
+        # 画面が revision を送っていれば楽観ロックに使う（旧クライアントの送信は従来どおり）。
+        revision_text = str(form.get("revision") or "").strip()
+        expect_revision: int | None = None
+        if revision_text:
+            if not revision_text.isdecimal():
+                return _redirect(
+                    f"{back}?error={quote('画面の情報が古い可能性があります。ページを再読み込みしてから保存してください。')}"
+                )
+            expect_revision = int(revision_text)
         try:
             updated = await ticket_service.update_panel(
                 database,
@@ -287,6 +486,7 @@ def create_router(deps: WebDeps) -> APIRouter:
                 support_role_ids=new_role_ids if support_changed else None,
                 # 検証に使った一覧を渡し、書き込みまでの同時編集を検知する。
                 expect_support_role_ids=list(panel.support_role_ids),
+                expect_revision=expect_revision,
                 audit={
                     "actor": session.name,
                     "action": "ticket.update",
@@ -313,10 +513,172 @@ def create_router(deps: WebDeps) -> APIRouter:
                     },
                 },
             )
+        except RevisionConflict as error:
+            latest = await ticket_service.get_panel(database, panel.message_id)
+            if latest is not None:
+                deps.set_conflict_retry(request, payload, revision=str(latest.revision), message=str(error))
+            raise HTTPException(status_code=409, detail=str(error)) from error
         except ValueError as error:
             return _redirect(f"{back}?error={quote(str(error))}")
         if updated is None:
             return _redirect(f"{back}?error={quote('チケットパネルが見つかりません（削除された可能性があります）。')}")
         return _redirect(f"{back}?saved=panel")
+
+    @router.post("/guilds/{guild_id}/tickets/{message_id}/form")
+    async def tickets_panel_form_save(
+        request: Request,
+        guild_id: int,
+        message_id: int,
+        session: Session = Depends(page_session),
+    ):
+        """チケットパネルの事前フォーム（作成前の質問）を Web から保存する。"""
+        form = await request.form()
+        payload = dict(form)
+        check_csrf(request, session, payload)
+        guild = await write_guild_access(session, guild_id)
+        database = db(request)
+        back = f"/guilds/{guild_id}/tickets"
+        if not role_validation.can_manage_tickets(guild, dev=session.dev):
+            return _redirect(
+                f"{back}?error={quote('チケットパネルの編集には管理者（Administrator）または「チャンネルを管理」権限が必要です。')}"
+            )
+        panel = await ticket_service.get_panel(database, message_id)
+        if panel is None or panel.guild_id != int(guild_id):
+            return _redirect(f"{back}?error={quote('チケットパネルが見つかりません（削除された可能性があります）。')}")
+        revision_text = str(form.get("revision") or "").strip()
+        if not revision_text.isdecimal():
+            return _redirect(
+                f"{back}?error={quote('画面の情報が古い可能性があります。ページを再読み込みしてから保存してください。')}"
+            )
+        raw_questions = _submitted_form_questions(form)
+        draft_questions = _submitted_form_draft(form)
+        try:
+            questions = ticket_service.clean_form_questions(raw_questions)
+            updated = await ticket_service.update_panel(
+                database,
+                panel.message_id,
+                guild_id=guild_id,
+                form_questions=questions,
+                expect_revision=int(revision_text),
+                audit={
+                    "actor": session.name,
+                    "action": "ticket.form",
+                    "actor_id": session.user_id,
+                    "dev": session.dev,
+                    "detail": {
+                        **audit_context(session, client_ip(request)),
+                        "message_id": panel.message_id,
+                        "channel_id": panel.channel_id,
+                        "question_count": len(questions),
+                        "before": {"question_count": len(panel.form_questions)},
+                        "changes": {"question_count": len(questions)},
+                    },
+                },
+            )
+        except RevisionConflict as error:
+            latest = await ticket_service.get_panel(database, panel.message_id)
+            if latest is not None:
+                deps.set_conflict_retry(request, payload, revision=str(latest.revision), message=str(error))
+            raise HTTPException(status_code=409, detail=str(error)) from error
+        except ValueError as error:
+            # 検証エラーでも、送信した 5 枠の入力をフォームに残したまま画面へ戻す。
+            response = await render_tickets_page(
+                request,
+                guild_id,
+                session,
+                error=str(error),
+                draft_form_questions={panel.message_id: draft_questions},
+            )
+            response.status_code = 400
+            return response
+        if updated is None:
+            return _redirect(f"{back}?error={quote('チケットパネルが見つかりません（削除された可能性があります）。')}")
+        return _redirect(f"{back}?saved=form#panel-{panel.message_id}")
+
+    @router.post("/guilds/{guild_id}/tickets/{ticket_id}/reply")
+    async def tickets_reply(
+        request: Request,
+        guild_id: int,
+        ticket_id: int,
+        session: Session = Depends(page_session),
+    ):
+        """対応中のチケットへ、Web ダッシュボードからスタッフとして返信する。"""
+        form = await request.form()
+        payload = dict(form)
+        check_csrf(request, session, payload)
+        guild = await write_guild_access(session, guild_id)
+        database = db(request)
+        back = f"/guilds/{guild_id}/tickets"
+        anchor = f"#ticket-{ticket_id}"
+        # チケットのスタッフ（「チャンネルを管理」）またはサーバー管理者。「サーバーを管理」も許可するが、
+        # 個々の非公開チケットチャンネルを閲覧できるかは Bot 側（`Tickets.web_reply`）が送信直前に
+        # Discord の実効権限で確かめる（閲覧できないチャンネルへは書き込めない）。
+        if not (
+            role_validation.can_manage_tickets(guild, dev=session.dev)
+            or role_validation.can_manage_guild(guild, dev=session.dev)
+        ):
+            return _redirect(
+                f"{back}?error={quote('チケットへの返信には管理者（Administrator）・「サーバーを管理」または「チャンネルを管理」権限が必要です。')}{anchor}"
+            )
+        settings = await ticket_service.get_web_reply_settings(database, guild_id)
+        if not settings.enabled:
+            return _redirect(
+                f"{back}?error={quote('Web からの返信は無効になっています。先に「Web からの返信」を有効にしてください。')}{anchor}"
+            )
+        ticket = await ticket_service.get_ticket_by_id(database, ticket_id)
+        if ticket is None or ticket.guild_id != int(guild_id):
+            return _redirect(f"{back}?error={quote('チケットが見つかりません。')}")
+        if ticket.status != "open":
+            return _redirect(f"{back}?error={quote('このチケットはすでに閉じています。')}{anchor}")
+        try:
+            body = ticket_service.clean_web_reply_body(form.get("body"))
+        except ValueError as error:
+            return _redirect(f"{back}?error={quote(str(error))}{anchor}")
+        if deps.rate_limited(
+            "ticket_reply",
+            f"{guild_id}:{session.user_id}",
+            limit=ticket_service.WEB_REPLY_MAX_PER_WINDOW,
+            window=int(ticket_service.WEB_REPLY_WINDOW_SECONDS),
+        ):
+            return _redirect(
+                f"{back}?error={quote('返信が続いています。少し待ってから、もう一度送信してください。')}{anchor}"
+            )
+        if not bot_bridge.has_action_runner():
+            return _redirect(
+                f"{back}?error={quote('Bot が起動していないため、チケットへ返信できません。Bot を起動してから、もう一度お試しください。')}{anchor}"
+            )
+        result = await run_bot_action(
+            "ticket.web_reply",
+            {
+                "guild_id": int(guild_id),
+                "ticket_id": ticket.id,
+                "body": body,
+                "actor_id": session.user_id,
+                "actor_name": session.name,
+            },
+        )
+        if not result.get("ok"):
+            reason = str(result.get("reason") or "返信を送信できませんでした。")
+            return _redirect(f"{back}?error={quote(reason)}{anchor}")
+        warning = str(result.get("warning") or "")
+        activity_note = "・最終活動時刻の更新に失敗" if warning else ""
+        # 監査ログには本文そのものは残さず、チケット・長さ・メッセージ ID などのメタデータだけを残す。
+        await record_module_change(
+            database,
+            guild_id,
+            session,
+            action="ticket.web_reply",
+            event_type="ticket_web_reply",
+            changes=[
+                f"チケット #{ticket.id} に Web から返信しました（{len(body)} 文字・メッセージ ID `{result.get('message_id')}`）"
+                f"{activity_note}"
+            ],
+            summary="チケットへの Web 返信",
+            target_id=ticket.id,
+            audit_changes=[f"チケット #{ticket.id} に Web から返信しました（{len(body)} 文字）{activity_note}"],
+        )
+        if warning:
+            return _redirect(f"{back}?saved=reply&ticket={ticket.id}&warning={quote(warning)}{anchor}")
+        return _redirect(f"{back}?saved=reply&ticket={ticket.id}{anchor}")
 
     return router

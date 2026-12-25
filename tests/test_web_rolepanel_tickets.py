@@ -896,6 +896,45 @@ def test_ticket_panel_write_rechecks_permissions(web):
     assert _ticket_panel(path).title == tickets.DEFAULT_PANEL_TITLE
 
 
+def test_ticket_panel_save_conflict_returns_409_with_input_retry(web):
+    """パネル編集の revision 競合は 409 を返し、入力値を保持した再送フォームに最新 revision を入れる。"""
+    client, _oauth = web()
+    path = client.app.state.web_settings.db_path
+
+    async def bump() -> None:
+        database = Database(path)
+        await database.connect()
+        try:
+            await tickets.update_panel(database, 8001, guild_id=GUILD, title="他の人の変更")
+        finally:
+            await database.close()
+
+    asyncio.run(bump())
+    with client:
+        me = _login(client)
+        response = client.post(
+            f"/guilds/{GUILD}/tickets/8001",
+            data={
+                "csrf": me["csrf"],
+                "revision": "0",
+                "title": "自分の変更",
+                "description": "自分の説明文",
+                "roles_present": "1",
+                "support_role_ids": ["10"],
+            },
+            follow_redirects=False,
+        )
+        assert response.status_code == 409
+        assert "他の操作でチケットパネルが変更されました" in response.text
+        assert 'name="title" value="自分の変更"' in response.text
+        assert 'name="description"' in response.text
+        assert 'name="revision" value="1"' in response.text
+        assert "入力内容で上書き保存" in response.text
+    stored = _ticket_panel(path)
+    assert stored.title == "他の人の変更"
+    assert stored.revision == 1
+
+
 # --------------------------------------------------------------------------- #
 # 共通ヘルパー（サービス層）
 # --------------------------------------------------------------------------- #

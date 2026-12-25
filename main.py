@@ -41,6 +41,7 @@ if TYPE_CHECKING:
     from cogs.levels import Levels
     from cogs.starboard import Starboard
     from cogs.sticky import Sticky
+    from cogs.tickets import Tickets
     from cogs.verify import Verify
 
 logger = logging.getLogger(__name__)
@@ -426,6 +427,30 @@ async def web_action(bot: DiscordBot, name: str, payload: dict[str, Any]) -> dic
             actor_id=payload.get("actor_id"),
             actor_name=payload.get("actor_name"),
             source="Web ダッシュボード",
+        )
+
+    if name == "ticket.web_reply":
+        # Web ダッシュボードからのスタッフ返信。送信の直前に Cog 側で設定・チケット状態・
+        # チャンネルの存在・Bot の送信権限を再検証する（fail-closed）。
+        tickets_cog = cast("Tickets", bot.get_cog("Tickets"))
+        if tickets_cog is None:
+            return {"ok": False, "reason": "チケットの機能が読み込まれていません。"}
+        return await tickets_cog.web_reply(
+            guild_id,
+            int(payload.get("ticket_id") or 0),
+            body=payload.get("body") or "",
+            actor_id=payload.get("actor_id"),
+            actor_name=payload.get("actor_name") or "スタッフ",
+        )
+
+    if name == "ticket.visible_channels":
+        # Web の対応中チケット一覧に出す前に、実行者が各チケットチャンネルを閲覧できるかを
+        # Discord の権限で確かめる（「サーバーを管理」だけの人に非公開チケットを見せない）。
+        tickets_cog = cast("Tickets", bot.get_cog("Tickets"))
+        if tickets_cog is None:
+            return {"ok": False, "visible": [], "reason": "チケットの機能が読み込まれていません。"}
+        return await tickets_cog.actor_visible_channels(
+            guild_id, payload.get("actor_id"), payload.get("channel_ids") or []
         )
 
     if name == "config.changed":

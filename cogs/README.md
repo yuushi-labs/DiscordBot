@@ -45,7 +45,7 @@
 | `cogs/verify.py` | 認証パネル（Verify）: 「✅ 認証する」ボタン（または計算問題）で認証済みロールを付与。任意で未認証ロールを剥奪 | `/verify` `/verify guide` `/verify setup` `/verify status` `/verify publish` `/verify enable` `/verify disable` `/verify delete` | あり（✅ 認証する Button・計算問題の Modal） | 依存: `services/verify`・`services/role_conflicts`・`services/guild_settings`・`services/logging`（認証の成功・拒否を記録）。ギルドごとの明示 opt-in（既定 OFF）。`button` 方式は押すだけで通る簡易ゲート（Web 画面と SPEC 9.19 に明記）。保存時・付与時の両方で危険な権限・Bot の階層・チャンネル権限の上書き・予約ロールとの重なりを検証し、判断できないときは付与しない（fail-closed）。Web からは Bot のスナップショットで同じ検証を行い、Bot が起動していないときの有効化は拒否する。同一人物の連打は (ギルド, ユーザー) 単位のロックで直列化し、既に持っている場合は何もしない（冪等）。Web からの送信・削除は `web_publish` / `web_delete`（`bot_bridge` の `verify.publish` / `verify.delete`）。Web の認可後も Bot 側で実行者（`actor_id`）のチャンネル可視性を取り直して確認し、非公開チャンネルは管理者以外に操作させない |
 | `cogs/tempvoice/` | 自動ボイスチャンネル（Temp Voice）: ハブ VC に入ると個人専用の VC を作り、部屋主用のコントロールパネル（ロック・非表示・人数制限・部屋名・譲渡・キック）を投稿する | `/tempvoice` `/tempvoice guide` `/tempvoice setup` `/tempvoice status` `/tempvoice enable` `/tempvoice disable` `/tempvoice delete` | あり（コントロールパネルの Button 5・UserSelect 2・Modal 2・削除の確認 Button） | 依存: `services/tempvoice`・`services/logging`（作成・削除・譲渡・操作の監査記録）。ギルドごとの明示 opt-in（既定 OFF）。`(ギルド, ユーザー)` 単位のロック＋DB の一意索引で同時入室の二重生成を防ぎ、既存の部屋があれば移動だけ。1 人 1 部屋・ギルド上限・カテゴリ 50 チャンネル上限・ギルド 500 チャンネル上限を判定し、作れないときは DM で案内。空室はチャンネル単位のロックで削除直前に人数を取り直し、Discord の削除が成功（または NotFound）してから行を消す（ハブ VC は消さない）。`on_ready` で起動時の孤児掃除（1 回だけ・設定で OFF 可。設定や部屋一覧を読めなかったギルドは、次の再接続でそのギルドだけ再試行する）。パネルの投稿先は Bot の投稿権限と部屋主が読めるかを確かめ、投稿先が見られないときは部屋主が見られるチャンネルへ移す。部屋主が退出したら残留メンバーのいちばん早い人へ譲る。ロック・非表示は `@everyone` と部屋主の、Bot が管理する項目（「チャンネルを見る」「接続」「発言」）だけを変え（他の権限は保ち、解除でロック前の値に戻す）、危険な権限は渡さない。`/tempvoice status` の部屋一覧は「チャンネルを管理」を持つ人だけに見せる。Web の `/guilds/{id}/tempvoice` と同じ設定を共有。 構成: `cogs/tempvoice/` パッケージ（`__init__.py`＝エントリポイント兼再輸出・`cog.py`・`constants.py`・`embeds.py`・`views.py`・`base.py`・`commands.py`・`rooms.py`・`panel.py`・`actions.py`・`overwrites.py`・`cleanup.py`） |
 | `cogs/welcome.py` | 入室・退室メッセージ（Embed タイトル・カラー）と自動ロール | `/welcome` `/welcome setup` `/welcome status` | あり（プレビュー・テスト送信・ON/OFF Button） | 依存: `services/welcome`。ライブプレビューとロール階層の警告つき。参加時の付与直前に管理者/除外/隔離ロール・危険権限・チャンネル権限の上書きを再検証して配らない |
-| `cogs/tickets/` | サポートチケット: パネル設置（選択式のサポートロール・タイトル編集）・専用チャンネル作成・担当者・担当解除・終了＋会話ログ・無反応の自動クローズ（事前通知→猶予後） | `/ticket` `/ticket panel` `/ticket edit` `/ticket list` `/ticket add` `/ticket remove` `/ticket unclaim` `/ticket close` `/ticket status` `/ticket autoclose` | あり（作成 Button・担当 Button・担当解除 Button・閉じる確認 Button） | 依存: `services/tickets`・`services/guild_settings`（ログ）。終了時に Markdown の Transcript を添付。送信の直前にログチャンネルの非公開を再確認し、公開なら添付しない。自動クローズは 60 秒間隔の `tasks.loop` と `on_message`（最終活動時刻の更新）で処理し、再起動しても DB から復帰する。構成: `cogs/tickets/` パッケージ（`__init__.py`＝エントリポイント兼再輸出・`cog.py`・`base.py`・`constants.py`・`embeds.py`・`helpers.py`・`transcript.py`・`views.py`・`panel.py`・`autoclose.py`・`commands.py`） |
+| `cogs/tickets/` | サポートチケット: パネル設置（選択式のサポートロール・タイトル編集）・専用チャンネル作成・**事前フォーム（作成前の質問）**・担当者・担当解除・終了＋会話ログ・無反応の自動クローズ（事前通知→猶予後）・**Web ダッシュボードからの返信（`ticket.web_reply`・一覧の閲覧権限確認 `ticket.visible_channels`）** | `/ticket` `/ticket panel` `/ticket edit` `/ticket list` `/ticket add` `/ticket remove` `/ticket unclaim` `/ticket close` `/ticket status` `/ticket autoclose` `/ticket form` `/ticket form show` `/ticket form add` `/ticket form remove` `/ticket form clear` | あり（作成 Button・担当 Button・担当解除 Button・閉じる確認 Button・事前フォーム Modal） | 依存: `services/tickets`・`services/guild_settings`（ログ）。終了時に Markdown の Transcript を添付。送信の直前にログチャンネルの非公開を再確認し、公開なら添付しない。自動クローズは 60 秒間隔の `tasks.loop` と `on_message`（最終活動時刻の更新）で処理し、再起動しても DB から復帰する。事前フォームは Modal を `add_view` に登録せず `on_interaction` で受ける（`tickets:form:submit`）。Web 返信は `main.web_action` の `ticket.web_reply` から呼ぶ。構成: `cogs/tickets/` パッケージ（`__init__.py`＝エントリポイント兼再輸出・`cog.py`・`base.py`・`constants.py`・`embeds.py`・`helpers.py`・`transcript.py`・`views.py`・`forms.py`・`panel.py`・`autoclose.py`・`web_reply.py`・`commands.py`） |
 | `cogs/polls.py` | ボタン式の投票・アンケート（リアルタイム集計・手動/自動締切） | `/poll` | あり（選択肢 5 つ＋自分の投票確認・取り消し・締切 Button） | 依存: `services/polls`・`services/duration`。`duration` 指定で `tasks.loop` が自動締切 |
 | `cogs/reminders.py` | リマインダー（SQLite 保存＋`tasks.loop` で通知） | `/remind` `/remind set` `/remind list` `/remind cancel` | あり（通知メッセージの +10分 / +1時間 / 完了 Button） | 依存: `services/reminders`・`services/duration`。DM 指定とチャンネルへのフォールバック |
 | `cogs/tags.py` | サーバーごとのカスタムタグ（定型文・FAQ・変数展開） | `/tag` `/tag set` `/tag get` `/tag list` `/tag delete` | あり（一覧から選んで表示する Select） | 依存: `services/tags`。`{user}` `{mention}` `{server}` `{channel}` を展開。Web の機能設定（🏷️ タグ）からも同じ `services/tags` で作成・本文変更・削除ができる（上書き・削除は Bot と同じく登録者本人か `manage_messages`）。`/tag delete` も、モデレーター（`administrator` / `manage_messages`）は無条件・権限のない作者は `expected_author_id` 付き DELETE と結果確認にし、読んだあとに差し替えられていたら消さない |
@@ -1091,10 +1091,10 @@
 
 ## cogs/tickets/ — チケット
 
-- **機能概要**: 問い合わせボタン付きパネルを設置し、押されたら専用テキストチャンネルを作成する。1 人 1 件までの重複制限、サポートロールの閲覧許可、終了時のログ出力、無反応チケットの自動クローズ（事前通知→猶予後）に対応する。
-- **ロード方法**: 常時ロード。`cog_load()` で 4 種類の View（パネル・チケット内操作・担当解除・閉じる確認）を `bot.add_view()` に登録し、`on_ready` で自動クローズの `tasks.loop`（60 秒間隔）を開始する。
+- **機能概要**: 問い合わせボタン付きパネルを設置し、押されたら専用テキストチャンネルを作成する。1 人 1 件までの重複制限、サポートロールの閲覧許可、終了時のログ出力、無反応チケットの自動クローズ（事前通知→猶予後）、事前フォーム（作成前の質問・最大 5 問）、Web ダッシュボードからのスタッフ返信（opt-in・既定 OFF）に対応する。
+- **ロード方法**: 常時ロード。`cog_load()` で 4 種類の View（パネル・チケット内操作・担当解除・閉じる確認）を `bot.add_view()` に登録し、`on_ready` で自動クローズの `tasks.loop`（60 秒間隔）を開始する。事前フォームの Modal（`TicketFormModal`）は登録しない（`add_view` は `custom_id` ごとに 1 つで提出成功で外れるため）。提出は `on_interaction`（`handle_form_interaction`）で `custom_id`（`tickets:form:submit`）を見て受ける。
 - **依存**: `services/tickets`・`services/guild_settings`（ログチャンネル）。
-- **構成**: `cogs/tickets/` パッケージ（`__init__.py`＝エントリポイント兼再輸出・`cog.py`・`base.py`・`constants.py`・`embeds.py`・`helpers.py`・`transcript.py`・`views.py`・`panel.py`・`autoclose.py`・`commands.py`）。
+- **構成**: `cogs/tickets/` パッケージ（`__init__.py`＝エントリポイント兼再輸出・`cog.py`・`base.py`・`constants.py`・`embeds.py`・`helpers.py`・`transcript.py`・`views.py`・`forms.py`・`panel.py`・`autoclose.py`・`web_reply.py`・`commands.py`）。
 
 ### コマンド
 
@@ -1110,6 +1110,11 @@
 | `/ticket close` | ハイブリッド | 作成者 or スタッフ（`manage_channels` or 設定済み管理者/Mod ロール） | 確認 Button 付きでチケットを閉じる（ボタンと同じ判定） | なし |
 | `/ticket status` | ハイブリッド | `manage_channels` | 開いているチケット数を表示 | なし |
 | `/ticket autoclose` | ハイブリッド | `manage_channels` | 無反応チケットの自動クローズ設定を確認・変更（既定 OFF） | `action`（`status` / `on` / `off` / `set`）`hours`（1〜720 時間）`grace_hours`（1〜720 時間） |
+| `/ticket form` | ハイブリッド | `manage_channels` | 事前フォーム（作成前の質問）の使い方案内 | なし |
+| `/ticket form show` | ハイブリッド | `manage_channels` | パネルの事前フォームの質問を表示 | `message_id`（任意・候補から選択。省略時はそのチャンネルのパネル） |
+| `/ticket form add` | ハイブリッド | `manage_channels` | 事前フォームに質問を 1 つ追加（最大 5 問・形式 short/paragraph・必須/任意・文字数上限はクランプ） | `question` `style` `required` `max_length` `placeholder` `message_id` |
+| `/ticket form remove` | ハイブリッド | `manage_channels` | 事前フォームから指定した番号（1 始まり）の質問を削除 | `number` `message_id` |
+| `/ticket form clear` | ハイブリッド | `manage_channels` | 事前フォームの質問をすべて削除（質問なし＝すぐ作成に戻す） | `message_id` |
 
 ### 永続 View
 
@@ -1121,8 +1126,13 @@
 | `tickets:close:request` | Button | `channel.id` → `tickets` | 閉じる確認を表示 |
 | `tickets:close:confirm` | Button | `channel.id` → `tickets` | 会話ログを保存してチャンネルを削除 |
 | `tickets:close:cancel` | Button | なし | 閉じるのをキャンセル |
+| `tickets:form:submit` | Modal | `(guild_id, user_id)` → 保留状態（Tickets Cog の `_pending_ticket_forms`・15 分で失効） | 事前フォームの回答を送信（`add_view` では登録せず `on_interaction` で受ける） |
+| `tickets:form:answer_a` 〜 `tickets:form:answer_e` | Modal TextInput | 同上 | 質問 1〜5 の回答欄（固定 5 スロット・`custom_id` に数字を埋め込まない） |
 
 - チケット作成は `defer` 後に行い、チャンネル作成に失敗した場合はエラー Embed を返す。
+- **事前フォームの Modal の `custom_id`**: `tickets:form:submit`（Modal 本体）・`tickets:form:answer_a`・`tickets:form:answer_b`・`tickets:form:answer_c`・`tickets:form:answer_d`・`tickets:form:answer_e`（質問 1〜5 の TextInput）。いずれも固定の文字列定数で、数字を含めない。Modal は `add_view` に登録せず `on_interaction` で受ける。
+- **事前フォーム（作成前の質問・既定は質問なし）**: パネルごとに最大 5 問（`label` 45 文字・`style` short/paragraph・`required`・`max_length` は短文 1〜256 / 長文 1〜4000 にクランプ・`placeholder` 100 文字）を `ticket_panels.form_questions` に保存できる（`/ticket form ...` と Web の「事前フォームを編集する」から設定）。質問が無いパネルは従来どおりボタンですぐ作成する。質問があるパネルの「チケットを作成」を押すと `TicketFormModal` を出し、回答を `tickets.form_answers` に保存して、チケット作成直後の初回 Embed（`allowed_mentions=AllowedMentions.none()`）と会話ログ（Transcript）にだけ表示する。Modal の提出は `on_interaction` で受け、押した時点の質問スナップショット（保留状態）に対してサーバー側でも必須・文字数上限を再検証する（期限切れ・保留なしは fail-closed で作成しない）。
+- **Web ダッシュボードからの返信（opt-in・既定 OFF）**: ギルドの `ticket_web_reply_settings.enabled` が ON のときだけ、`main.web_action` の `ticket.web_reply` から `Tickets.web_reply()` を呼んで返信を送る。送信の直前に DB のチケット状態（open・`closing` でない）、チャンネルの存在・種別（`guild.fetch_channel()`）、Bot の `view_channel`/`send_messages` 権限を再検証し（fail-closed）、`AllowedMentions.none()`・本文 1,800 文字クランプ・連続送信のレート制限（3 秒間隔・1 分 5 件）・送信者名の明示（`💬 **名前**（Web ダッシュボード）`）で送る。送信後は最終活動時刻を更新する（自動クローズの通知・クローズを取り消す）。監査ログ（`ticket.web_reply`）には本文を残さず、チケット ID・チャンネル ID・文字数・メッセージ ID だけを残す。
 - **パネルの見た目**: タイトル・説明文は `ticket_panels.title` / `description` に保存し、空なら既定の文面を使う。`/ticket panel` はスラッシュで `support_roles` を省略すると設定メニューを開き、`RoleSelect`（複数可）でスタッフロールを選ぶ。`.!` の文字列指定（メンション・ID・名前）は従来どおり即時設置する互換を残す。
 - **`/ticket edit`**: 引数の `message_id` は候補（`#チャンネル: タイトル`）から選べる。省略時は実行したチャンネルの最新パネル。DB の `guild_id` が実行したギルドと一致するパネルだけを対象にし、編集のたびに対象パネルの存在とギルドを DB で確認し直す。プレフィックス実行では本文入りのメニューを出さず、スラッシュ実行を案内する（非公開チャンネルの内容を公開返信に出さない）。
 - **サポートロールの検証（選択時と確定時の 2 回）**: `@everyone`・`managed`（Bot・連携ロール）・削除済みロール・`administrator` は保存しない。モデレーション用の強い権限（`manage_messages` など）は、付与ではなくチャンネル上書きの参照ロールなので拒否せず警告にし、Bot／実行者より上位のロールも警告だけにする。判定は `services/tickets.evaluate_support_roles()`（Discord 非依存）に置き、Cog はロールを辞書にして渡して文面を組み立てる。`RoleSelect` の表示後にロールの権限が変わっていても、設置・保存の直前にもう一度検証して不適合なら書き込まない（シロ指摘）。

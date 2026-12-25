@@ -3,7 +3,7 @@
 **Discord 側の Cog と、将来の Web ダッシュボード（`web/`）の両方から使う共通ロジックを置く場所です。**
 
 
-> 第 1 弾・第 2 弾・第 3 弾（UX 改良と Web ダッシュボード）・第 4 弾（口コミ改善の追加対応）・第 5 弾（自己再起動 / 一般コマンドの ephemeral 設定）・第 6 弾（サーバーサイドセッション / ダッシュボード改善）・第 7 弾（Jev AI モデレーション）・第 8 弾（詳細監査ログ）・第 9 弾（レベル・XP）・第 10 弾（スティッキーメッセージ `sticky`）・第 11 弾の第 1 段階（サーバー構成バックアップ `backup`）・バックアップ第 2 段階（ドライラン差分表示）・バックアップ第 3 段階（安全モード復元）・第 11 弾の第 2 段階（不正 Bot 追加・外部 Bot/Webhook 監視 `bot_guard`）・第 13 弾（スターボード `starboard`）・分散スパム（クロスユーザー連投）とソルト対策・UX 第 4 弾（スティッキーの Embed 化・チケットパネルの本文編集）・第 15 弾（認証パネル `verify`）・第 16 弾（自動ボイスチャンネル `tempvoice`）・第 17 弾（タグ・抽選の Web 化と定期アナウンス `announce`）・第 18 弾（警告の累積オート処置 `warn_escalation`）・第 19 弾（`/setup` 司令塔 第 1 弾＝機能カタログ `setup_catalog`・一括プリフライト `setup_preflight`・ID 記録と理由残留 `setup_state`）・第 20 弾（サーバー防衛レーダー `defense_radar` 第 1 弾）・第 22 弾（スティッキーロール `sticky_roles`）・第 23 弾（サーバー統計カウンター `counters`）・第 24 弾（NGワードフィルタ `ngword`）・第 25 弾（チケットの自動クローズ）・第 26 弾（Anti-Nuke 追加トリガー）・第 27 弾（招待トラッカー `invites`）・第 28 弾（ボタン式ロールパネル・期限付きロール `temp_roles`）・第 29 弾（NGワードの Discord AutoMod 同期）・第 30 弾（キーワード自動応答 `autoresponder`）・第 31 弾（権限監査スコア `perm_audit`）に合わせて更新済み（**スキーマ v42**・81 テーブル。v20 は `rolepanel_panels.short_id`、v21 は `backup_restore_links`、v22 は `ticket_panels.title` / `description` の追加、v23 は `verify_settings` / `verify_challenges`、v24 は `tempvoice_settings` / `temp_voice_channels`、v25 は `announcements` の追加、v26 は `announcements.revision` / `last_sent_slot` の追加、v27 は `warn_rules` / `warn_rule_firings` の追加、v28 は `setup_assets` / `setup_blocked` の追加、v29 は `radar_settings` / `radar_bands` / `radar_incidents` / `radar_evidence` / `radar_join_events` / `radar_releases` / `radar_audit_logs` の追加、v30 は `suggestion_settings` / `suggestions` / `suggestion_votes` の追加、v31 は `rolepanel_panels.updated_at` の追加、v32 は `radar_network_settings` / `radar_network_signals` / `radar_network_appeals` / `radar_network_audit_logs` の追加、v33 は `guild_settings.panic_incident_actions_enabled` / `panic_incident_actions_hours` と `lockdowns.incident_actions` の追加、v34 は `sticky_role_settings` / `sticky_role_snapshots` の追加、v35 は `counter_config` / `stat_counters` の追加、v36 は `ngword_settings` / `ngword_entries` の追加、v37 は `ticket_autoclose_settings` の追加と `tickets.last_activity_at` / `autoclose_warned_at` / `autoclose_state` / `autoclose_claimed_at` / `autoclose_retry_at` の追加、v38 は `guild_settings.antinuke_extra_detection_enabled` / `antinuke_extra_punish_enabled` の追加、v39 は `invite_tracker_settings` / `invite_cache` / `invite_uses` の追加、v40 は `rolepanel_panels.style` / `revision` の追加と `temp_role_settings` / `temp_roles` の追加、v41 は `ngword_automod` の追加、v42 は `autoresponder_settings` / `autoresponder_rules` の追加）。サービスを追加・変更・削除したら、**同一コミット / PR 内で**このファイルを更新してください（[`../AGENTS.md`](../AGENTS.md) 第 1 章・第 2 章）。
+> 第 1 弾・第 2 弾・第 3 弾（UX 改良と Web ダッシュボード）・第 4 弾（口コミ改善の追加対応）・第 5 弾（自己再起動 / 一般コマンドの ephemeral 設定）・第 6 弾（サーバーサイドセッション / ダッシュボード改善）・第 7 弾（Jev AI モデレーション）・第 8 弾（詳細監査ログ）・第 9 弾（レベル・XP）・第 10 弾（スティッキーメッセージ `sticky`）・第 11 弾の第 1 段階（サーバー構成バックアップ `backup`）・バックアップ第 2 段階（ドライラン差分表示）・バックアップ第 3 段階（安全モード復元）・第 11 弾の第 2 段階（不正 Bot 追加・外部 Bot/Webhook 監視 `bot_guard`）・第 13 弾（スターボード `starboard`）・分散スパム（クロスユーザー連投）とソルト対策・UX 第 4 弾（スティッキーの Embed 化・チケットパネルの本文編集）・第 15 弾（認証パネル `verify`）・第 16 弾（自動ボイスチャンネル `tempvoice`）・第 17 弾（タグ・抽選の Web 化と定期アナウンス `announce`）・第 18 弾（警告の累積オート処置 `warn_escalation`）・第 19 弾（`/setup` 司令塔 第 1 弾＝機能カタログ `setup_catalog`・一括プリフライト `setup_preflight`・ID 記録と理由残留 `setup_state`）・第 20 弾（サーバー防衛レーダー `defense_radar` 第 1 弾）・第 22 弾（スティッキーロール `sticky_roles`）・第 23 弾（サーバー統計カウンター `counters`）・第 24 弾（NGワードフィルタ `ngword`）・第 25 弾（チケットの自動クローズ）・第 26 弾（Anti-Nuke 追加トリガー）・第 27 弾（招待トラッカー `invites`）・第 28 弾（ボタン式ロールパネル・期限付きロール `temp_roles`）・第 29 弾（NGワードの Discord AutoMod 同期）・第 30 弾（キーワード自動応答 `autoresponder`）・第 31 弾（権限監査スコア `perm_audit`）・第 32 弾（チケットの事前フォーム・Web 返信）に合わせて更新済み（**スキーマ v43**・82 テーブル。v20 は `rolepanel_panels.short_id`、v21 は `backup_restore_links`、v22 は `ticket_panels.title` / `description` の追加、v23 は `verify_settings` / `verify_challenges`、v24 は `tempvoice_settings` / `temp_voice_channels`、v25 は `announcements` の追加、v26 は `announcements.revision` / `last_sent_slot` の追加、v27 は `warn_rules` / `warn_rule_firings` の追加、v28 は `setup_assets` / `setup_blocked` の追加、v29 は `radar_settings` / `radar_bands` / `radar_incidents` / `radar_evidence` / `radar_join_events` / `radar_releases` / `radar_audit_logs` の追加、v30 は `suggestion_settings` / `suggestions` / `suggestion_votes` の追加、v31 は `rolepanel_panels.updated_at` の追加、v32 は `radar_network_settings` / `radar_network_signals` / `radar_network_appeals` / `radar_network_audit_logs` の追加、v33 は `guild_settings.panic_incident_actions_enabled` / `panic_incident_actions_hours` と `lockdowns.incident_actions` の追加、v34 は `sticky_role_settings` / `sticky_role_snapshots` の追加、v35 は `counter_config` / `stat_counters` の追加、v36 は `ngword_settings` / `ngword_entries` の追加、v37 は `ticket_autoclose_settings` の追加と `tickets.last_activity_at` / `autoclose_warned_at` / `autoclose_state` / `autoclose_claimed_at` / `autoclose_retry_at` の追加、v38 は `guild_settings.antinuke_extra_detection_enabled` / `antinuke_extra_punish_enabled` の追加、v39 は `invite_tracker_settings` / `invite_cache` / `invite_uses` の追加、v40 は `rolepanel_panels.style` / `revision` の追加と `temp_role_settings` / `temp_roles` の追加、v41 は `ngword_automod` の追加、v42 は `autoresponder_settings` / `autoresponder_rules` の追加、v43 は `ticket_panels.form_questions` / `revision` と `tickets.form_answers` の追加、`ticket_web_reply_settings` の追加）。サービスを追加・変更・削除したら、**同一コミット / PR 内で**このファイルを更新してください（[`../AGENTS.md`](../AGENTS.md) 第 1 章・第 2 章）。
 
 
 ## この層に置くもの
@@ -40,7 +40,7 @@
 
 | ファイルパス | 機能概要 | 主に扱うテーブル | 利用元（Cog / Web） | 備考 |
 | --- | --- | --- | --- | --- |
-| `services/database.py` | SQLite 接続・PRAGMA・マイグレーション・トランザクション・`VACUUM INTO` バックアップ | 全テーブル / `schema_version` | 全 Cog / Web | 接続の唯一の入口（スキーマ v42）。`backup_to()` は独立した接続で実行し、共有の書き込みロックを長時間占有しない
+| `services/database.py` | SQLite 接続・PRAGMA・マイグレーション・トランザクション・`VACUUM INTO` バックアップ | 全テーブル / `schema_version` | 全 Cog / Web | 接続の唯一の入口（スキーマ v43）。`backup_to()` は独立した接続で実行し、共有の書き込みロックを長時間占有しない
 | `services/revision.py` | 同時編集の世代（`revision`）の正規化・欠落（`absent`）の表現・競合例外 `RevisionConflict` | なし | `services/guild_settings.py` / `services/welcome.py` / `services/rolepanel.py` / Web | Discord 非依存。revision の比較は各サービスの書き込みトランザクション内で行う |
 | `services/update.py` | 自己更新（`git pull --ff-only` の実行と結果分類、`requirements*.txt` / `constraints.txt` 変更時の `pip install`、`.env.example` に増えた項目の `.env` への自動追記） | なし | `cogs/owner.py`（`/update`）・`main.py`（起動時の `sync_env_at_startup()`） | Discord 非依存。失敗理由を日本語に分類し、成功時だけ再起動する。`.env` は既存の値を変えず、差分が無ければ書き換えない |
 | `services/bot_bridge.py` | Bot → Web のスナップショット（ギルド名・チャンネル（`type` / `private` / `nsfw` / `restricted`）・ロール・レイテンシ・稼働時間・ゲートウェイ接続）と、Web → Bot の**操作ランナー**（`backup.create`・`config.changed`）。**鮮度付きの稼働状態 `snapshot_status()`**（更新が 90 秒超で `stale: True`・実効 `ready: False`、ゲートウェイ切断も `ready: False`）。`discord` 非依存 | なし（メモリ） | `main.py` / `web/` | 同一プロセスで動く Web が Bot のライブ状態を参照し、ライブ状態が要る操作（手動バックアップの作成）と設定キャッシュの破棄を Bot 側で実行するためのブリッジ。Bot 未起動のときは `BotUnavailable` |
@@ -105,8 +105,7 @@
 | `services/info.py` | DB 応答時間・処罰件数の集計・稼働時間の表示 | `punishments`（読取） | `cogs/info.py` / Web | `/ping` `/userinfo` 用 |
 
 
-## テーブル対応（スキーマ v42・81 テーブル）
-
+## テーブル対応（スキーマ v43・82 テーブル）
 
 | テーブル | 所有サービス | 用途 |
 | --- | --- | --- |
@@ -174,9 +173,10 @@
 | `verify_challenges` | `services/verify.py` | 出題中の計算問題（ギルド＋ユーザーが主キー。問題文・正解・試行回数・出題時の設定の世代 `settings_version`・作成/期限時刻） |
 | `tempvoice_settings` | `services/tempvoice.py` | ギルドごとの自動ボイスチャンネルの設定（ON/OFF・ハブ VC・作成先カテゴリ・コントロールパネルの投稿先・部屋名テンプレート・既定の人数制限・同時部屋数の上限・空室の自動削除・起動時の孤児掃除・最終変更者） |
 | `temp_voice_channels` | `services/tempvoice.py` | いま生きている自動ボイスチャンネル（チャンネル ID キー・部屋主・ハブ VC・パネルのチャンネル/メッセージ ID・部屋名・人数制限・ロック/非表示・ロック前に控えた権限 `saved_overwrites`。`(guild_id, owner_id)` に一意索引） |
-| `ticket_panels` | `services/tickets.py` | チケットパネルの設定（タイトル `title`・説明文 `description`・サポートロール・カテゴリ）と連番 |
-| `tickets` | `services/tickets.py` | チケット（チャンネル・作成者・状態・終了情報・担当者 `claimed_by` / `claimed_at`・最終活動時刻 `last_activity_at`・自動クローズの事前通知時刻 `autoclose_warned_at`・自動クローズの進行状態 `autoclose_state` (`closing` / `pending_delete`)・予約時刻 `autoclose_claimed_at`・スキップ後の再試行時刻 `autoclose_retry_at`） |
+| `ticket_panels` | `services/tickets.py` | チケットパネルの設定（タイトル `title`・説明文 `description`・サポートロール・カテゴリ・事前フォームの質問 `form_questions`（JSON 配列・最大 5 問）・楽観ロックの `revision`）と連番 |
+| `tickets` | `services/tickets.py` | チケット（チャンネル・作成者・状態・終了情報・担当者 `claimed_by` / `claimed_at`・最終活動時刻 `last_activity_at`・自動クローズの事前通知時刻 `autoclose_warned_at`・自動クローズの進行状態 `autoclose_state` (`closing` / `pending_delete`)・予約時刻 `autoclose_claimed_at`・スキップ後の再試行時刻 `autoclose_retry_at`・事前フォームの回答 `form_answers`（JSON 配列）） |
 | `ticket_autoclose_settings` | `services/tickets.py` | ギルドごとのチケット自動クローズ設定（ON/OFF・無反応とみなす時間 `inactivity_hours`・猶予 `grace_hours`・楽観ロック用の `revision`・最終変更者。既定は OFF） |
+| `ticket_web_reply_settings` | `services/tickets.py` | ギルドごとの Web 返信設定（ON/OFF `enabled` 既定 0＝OFF・楽観ロック用の `revision`・最終変更者）。有効なギルドだけが Web ダッシュボードからチケットへ返信できる |
 | `polls` | `services/polls.py` | 投票の設定（メッセージ ID キー・自動締切 `ends_at`） |
 | `poll_votes` | `services/polls.py` | 投票 1 件（メッセージ・ユーザー・選択肢） |
 | `reminders` | `services/reminders.py` | リマインダー（期限・送信済み・取消・DM 指定 `dm`・完了 `completed_at`・通知 `message_id`・再試行 `next_attempt_at`） |
@@ -211,7 +211,7 @@
 | `await close()` | 接続を閉じる |
 | `conn` | `aiosqlite.Connection`（未接続なら例外） |
 | `connected` | 接続済みかどうか |
-| `await schema_version()` | 現在のスキーマバージョン（v42。最新は `services/database.py` の `SCHEMA_VERSION`）
+| `await schema_version()` | 現在のスキーマバージョン（v43。最新は `services/database.py` の `SCHEMA_VERSION`）
 | `await pragma(name)` | PRAGMA の値を文字列で取得 |
 | `await backup_to(path)` | WAL 中の DB を 1 ファイルへ複製 |
 | `transaction()` | 接続単位で排他した書き込みトランザクション。`async with db.transaction() as conn:` で `BEGIN IMMEDIATE` 〜 `commit()` / `rollback()` を 1 本のロックで直列化する（内部で `commit()` するサービス関数の書き込みは巻き戻せない点に注意） |
@@ -929,9 +929,9 @@
 
 ## services/tickets.py — チケット
 
-- **機能概要**: チケットパネルの設定、チケットの作成・照会・終了、パネルごとの連番、自動クローズ（無反応 N 時間で事前通知 → 猶予 M 時間後にクローズ）の設定と期限判定を扱う。チャンネル作成・権限設定・通知とクローズの実行は Cog 側。
+- **機能概要**: チケットパネルの設定、チケットの作成・照会・終了、パネルごとの連番、事前フォーム（作成前の質問と回答）、自動クローズ（無反応 N 時間で事前通知 → 猶予 M 時間後にクローズ）の設定と期限判定、Web ダッシュボードからの返信設定（opt-in・既定 OFF）と本文の整形を扱う。チャンネル作成・権限設定・通知・返信の送信とクローズの実行は Cog 側。
 - **利用元**: `cogs/tickets/` / Web。
-- **扱うテーブル**: `ticket_panels` / `tickets` / `ticket_autoclose_settings`。
+- **扱うテーブル**: `ticket_panels` / `tickets` / `ticket_autoclose_settings` / `ticket_web_reply_settings`。
 
 ### 公開関数
 
@@ -945,8 +945,8 @@
 | `describe_support_role(code, data)` | 判定結果 `(コード, 値)` を利用者向けの日本語にする（Bot と Web で同じ文面を共有） |
 | `support_role_problems_from_snapshot(snapshot, role_ids, *, bot_top_name=None)` | `bot_bridge` のスナップショットからロール状態を組み立て、`evaluate_support_roles()` と同じ基準で `(保存できない問題, 警告)` を返す（Web 用。スナップショット無し・権限の型不正は fail-closed、実行者階層 `above_actor` は見ない） |
 | `await next_number(db, message_id)` | 連番を原子的に 1 つ進める |
-| `await open_ticket(db, *, guild_id, channel_id, user_id)` | チケット作成（既に開いていれば `None`）。`last_activity_at` を作成時刻で初期化 |
-| `await get_open_by_user` / `await get_by_channel` / `await open_count` | 照会 |
+| `await open_ticket(db, *, guild_id, channel_id, user_id, form_answers=None)` | チケット作成（既に開いていれば `None`）。`last_activity_at` を作成時刻で初期化し、事前フォームの回答を `form_answers` に保存する |
+| `await get_open_by_user` / `await get_by_channel` / `await get_ticket_by_id` / `await list_open_tickets(db, guild_id, *, limit=MAX_LISTED_OPEN_TICKETS)` / `await open_count` | 照会（`get_ticket_by_id` は Web 返信の対象確認、`list_open_tickets` は Web の対応中チケット一覧） |
 | `await close_ticket(db, channel_id, closed_by, *, audit=None)` | 一度きりの終了（`closed_by=None` は自動クローズ。`autoclose_state = closing` の行は閉じない。`audit` を渡すと同じトランザクションで監査ログに記録） |
 | `await open_ticket_channels(db)` | 開いているチケットのチャンネル ID 一覧（活動監視のキャッシュ復元用） |
 | `await claim_autoclose_close(db, channel_id, *, claim_token, expected_warned_at, expected_activity)` / `await release_autoclose_claim(db, channel_id, *, claim_token)` / `await finish_autoclose_close(db, channel_id, *, claim_token, closed_by, audit=None)` | 自動クローズの終了処理を 1 回だけ予約（活動・無効化・手動終了があれば失敗）→ 確定（成功で `pending_delete`）。確定時にも設定が有効かを確かめ、無効なら予約を外して閉じない |
@@ -957,6 +957,10 @@
 | `await record_autoclose_skip(db, ticket, *, stage, reason, message=None)` | 自動クローズのスキップ理由（`channel_missing` / `missing_permission` / `transcript_failed` など）を監査ログへ記録する |
 | `await get_autoclose_settings(db, guild_id)` / `await update_autoclose_settings(db, guild_id, *, enabled=None, inactivity_hours=None, grace_hours=None, expect_revision=None, updated_by=None, audit=None)` | 自動クローズ設定（既定 OFF・無反応 48 時間・猶予 24 時間）の取得・保存。時間は 1〜720 時間にクランプし、`expect_revision` の不一致（同時編集）は `RevisionConflict` |
 | `parse_autoclose_hours(value, *, default, label)` / `clamp_autoclose_hours(value, *, default)` | 時間の検証（範囲外はクランプ・数値でない入力は `ValueError`）と、保存値用の非例外クランプ |
+| `clean_form_question(raw)` / `clean_form_questions(items)` / `clamp_form_max_length(value, style)` / `form_questions_json` / `form_question_lines` | 事前フォームの質問の検証（最大 5 問・質問文 45 文字・形式 `short`/`paragraph`・文字数上限は短文 1〜256 / 長文 1〜4000 にクランプ・例文 100 文字）と JSON 化・表示文の組み立て |
+| `clean_form_answers(questions, values)` / `form_answers_json` / `form_answer_fields(answers, *, value_limit=1024, total_limit=5200)` | 回答の検証（必須の空回答は `ValueError`・質問の上限にクランプ）・JSON 化・Embed フィールドの組み立て（Embed の合計文字数を超えないよう切り詰め） |
+| `await get_web_reply_settings(db, guild_id)` / `await update_web_reply_settings(db, guild_id, *, enabled=None, expect_revision=None, updated_by=None, audit=None)` | Web 返信設定（既定 OFF）の取得・保存。`expect_revision` の不一致は `RevisionConflict`、`before`/`changes` はトランザクション内の確定値 |
+| `clean_web_reply_body(body)` / `clean_staff_name(name)` / `web_reply_content(actor_name, body)` | Web 返信本文の整形（空は `ValueError`・改行統一・制御文字除去・1,800 文字にクランプ）・スタッフ表示名（50 文字）・送信本文（`AllowedMentions.none()` は Cog 側） |
 | `await unclaim(db, channel_id, user_id, *, force=False)` | 担当を外す（`unclaimed` / `not_claimed` / `other` / `missing` / `closed`）。`force=True` で管理者が他人の担当も解除 |
 | `channel_name(username, number)` | `ticket-0001-name` を生成 |
 

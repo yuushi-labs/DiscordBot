@@ -65,6 +65,14 @@ class TicketPanelMixin(TicketsMixinBase):
             value=_clip("，".join(shown), 1000) if shown else "未設定（作成者と Bot だけが閲覧できます）",
             inline=False,
         )
+        questions = panel.form_questions if panel is not None else []
+        embed.add_field(
+            name="事前フォーム",
+            value=(
+                ticket_service.form_question_lines(questions) if questions else "未設定（質問なし＝ボタンですぐ作成）"
+            ),
+            inline=False,
+        )
         if panel is not None:
             embed.set_footer(text=f"パネル ID: {panel.message_id} ・ 変更は「保存」でパネルにすぐ反映されます")
         else:
@@ -91,6 +99,8 @@ class TicketPanelMixin(TicketsMixinBase):
             "role_ids": list(panel.support_role_ids) if panel is not None else [],
             # メニューを開いた時点のロール一覧。保存時の同時編集の検知に使う。
             "original_role_ids": list(panel.support_role_ids) if panel is not None else [],
+            # メニューを開いた時点のパネルの世代。保存時の同時編集の検知に使う。
+            "revision": panel.revision if panel is not None else 0,
             # 設置中の二重実行を防ぐ（連打でパネルが 2 枚できるのを阻止する）。
             "publishing": False,
             # 設置が完了したか。成功応答の編集に失敗しても、残ったボタンから二重設置させない。
@@ -226,6 +236,7 @@ class TicketPanelMixin(TicketsMixinBase):
                         # メニューを開いた時点の一覧を期待値にする（開いた後に他の人が変えていたら
                         # 古い画面のまま上書きせず、開き直しを促す）。
                         expect_support_role_ids=list(state["original_role_ids"]),
+                        expect_revision=int(state["revision"]),
                     )
                 except ValueError as error:
                     await _respond_panel(interaction, error_embed("保存できません", str(error)), view=view)
@@ -242,6 +253,7 @@ class TicketPanelMixin(TicketsMixinBase):
                 state["description"] = updated.description
                 state["role_ids"] = list(updated.support_role_ids)
                 state["original_role_ids"] = list(updated.support_role_ids)
+                state["revision"] = updated.revision
                 embed = current_embed()
                 if warnings:
                     field(embed, "⚠️ 注意", _clip("\n".join(warnings), 1000), inline=False)

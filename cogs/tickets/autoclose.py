@@ -60,6 +60,14 @@ def remember_ticket_channel(client: object, channel_id: int) -> None:
         _remember_channel(cog, channel_id)
 
 
+def forget_ticket_channel(client: object, channel_id: int) -> None:
+    """作成を取り消したチケットのチャンネルを活動監視の対象から外す。"""
+    get_cog = getattr(client, "get_cog", None)
+    cog = get_cog("Tickets") if callable(get_cog) else None
+    if cog is not None and hasattr(cog, "_ticket_channel_ids"):
+        cog._ticket_channel_ids.discard(int(channel_id))
+
+
 async def seed_known_channels(cog: Tickets) -> None:
     """DB の開いているチケットから活動監視の対象を復元する（再起動・リロード後の取りこぼし防止）。"""
     try:

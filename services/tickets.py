@@ -48,6 +48,60 @@ AUTOCLOSE_SKIP_RETRY_MINUTES = 30
 # 自動クローズの終了処理（closing）を予約したまま放置されたときの期限。
 AUTOCLOSE_CLAIM_TTL_MINUTES = 10
 
+# チケット事前フォーム（作成前の質問）。Discord の Modal は TextInput を最大 5 個まで持てる。
+MAX_FORM_QUESTIONS = 5
+MAX_FORM_LABEL = 45
+MAX_FORM_PLACEHOLDER = 100
+FORM_STYLES: tuple[str, ...] = ("short", "paragraph")
+# TextInput の文字数上限は形式ごとに違う（短文 = 単一行・長文 = 複数行）。
+FORM_MAX_LENGTH_LIMIT: dict[str, int] = {"short": 256, "paragraph": 4000}
+FORM_MAX_LENGTH_DEFAULT: dict[str, int] = {"short": 200, "paragraph": 1000}
+MIN_FORM_MAX_LENGTH = 1
+# Embed 1 つに並べる回答の合計文字数の目安（Discord の Embed 合計 6000 文字を超えないようにする）。
+FORM_ANSWER_VALUE_LIMIT = 1024
+FORM_ANSWER_TOTAL_LIMIT = 5200
+
+# Web ダッシュボードからの返信（Staff 代理送信）。
+WEB_REPLY_MAX_LENGTH = 1800
+WEB_REPLY_STAFF_NAME_LIMIT = 50
+# 同じ人の連続投稿を止める（Bot 側・Web 側の両方で同じ値を使う）。
+WEB_REPLY_MIN_INTERVAL_SECONDS = 3.0
+WEB_REPLY_MAX_PER_WINDOW = 5
+WEB_REPLY_WINDOW_SECONDS = 60.0
+# Web のチケット一覧に一度に並べる対応中チケットの数。
+MAX_LISTED_OPEN_TICKETS = 50
+
+
+@dataclass(slots=True)
+class TicketFormQuestion:
+    """チケットを作成する前に Modal で尋ねる 1 問。"""
+
+    label: str
+    style: str = "short"
+    required: bool = True
+    max_length: int = FORM_MAX_LENGTH_DEFAULT["short"]
+    placeholder: str = ""
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "label": self.label,
+            "style": self.style,
+            "required": self.required,
+            "max_length": self.max_length,
+            "placeholder": self.placeholder,
+        }
+
+
+@dataclass(slots=True)
+class TicketFormAnswer:
+    """事前フォームの回答 1 件（チケットの初回 Embed と Transcript にだけ出す）。"""
+
+    label: str
+    answer: str = ""
+
+    def to_dict(self) -> dict[str, object]:
+        return {"label": self.label, "answer": self.answer}
+
 
 @dataclass(slots=True)
 class TicketPanel:
@@ -61,6 +115,10 @@ class TicketPanel:
     description: str = ""
     counter: int = 0
     created_at: str = ""
+    # チケットを作成する前の質問（空なら質問なし＝従来どおりすぐ作成）。
+    form_questions: list[TicketFormQuestion] = field(default_factory=list)
+    # 設定を変更するたびに +1 する楽観ロックの世代。
+    revision: int = 0
 
 
 @dataclass(slots=True)
@@ -84,6 +142,8 @@ class Ticket:
     autoclose_claimed_at: str | None = None
     # スキップ後の再試行時刻。
     autoclose_retry_at: str | None = None
+    # 事前フォームの回答（作成時に回答が無ければ空）。
+    form_answers: list[TicketFormAnswer] = field(default_factory=list)
 
 
 @dataclass(slots=True)
@@ -108,6 +168,17 @@ class AutocloseCandidate:
     action: str
 
 
+@dataclass(slots=True)
+class TicketWebReplySettings:
+    """ギルドごとの Web 返信設定（既定は OFF の opt-in）。"""
+
+    guild_id: int
+    enabled: bool = False
+    revision: int = 0
+    updated_at: str = ""
+    updated_by: int | None = None
+
+
 def _now() -> str:
     return datetime.now(UTC).isoformat()
 
@@ -127,6 +198,7 @@ def _parse_ids(raw: str | None) -> list[int]:
 
 
 def _panel_row(row) -> TicketPanel:
+    keys = set(row.keys()) if hasattr(row, "keys") else set()
     return TicketPanel(
         message_id=int(row["message_id"]),
         guild_id=int(row["guild_id"]),
@@ -137,10 +209,13 @@ def _panel_row(row) -> TicketPanel:
         description=str(row["description"] or ""),
         counter=int(row["counter"]),
         created_at=str(row["created_at"]),
+        form_questions=_parse_form_questions(row["form_questions"] if "form_questions" in keys else "[]"),
+        revision=int(row["revision"] or 0) if "revision" in keys else 0,
     )
 
 
 def _ticket_row(row) -> Ticket:
+    keys = set(row.keys()) if hasattr(row, "keys") else set()
     return Ticket(
         id=int(row["id"]),
         guild_id=int(row["guild_id"]),
@@ -157,6 +232,7 @@ def _ticket_row(row) -> Ticket:
         autoclose_state=str(row["autoclose_state"] or ""),
         autoclose_claimed_at=row["autoclose_claimed_at"],
         autoclose_retry_at=row["autoclose_retry_at"],
+        form_answers=_parse_form_answers(row["form_answers"] if "form_answers" in keys else "[]"),
     )
 
 
@@ -304,6 +380,107 @@ async def update_autoclose_settings(
     return new
 
 
+def _web_reply_row(row) -> TicketWebReplySettings:
+    return TicketWebReplySettings(
+        guild_id=int(row["guild_id"]),
+        enabled=bool(int(row["enabled"] or 0)),
+        revision=int(row["revision"] or 0),
+        updated_at=str(row["updated_at"] or ""),
+        updated_by=int(row["updated_by"]) if row["updated_by"] is not None else None,
+    )
+
+
+async def get_web_reply_settings(db: Database, guild_id: int) -> TicketWebReplySettings:
+    """ギルドの Web 返信設定（未保存なら既定 = OFF の設定を返す）。"""
+    async with db.read() as conn:
+        cursor = await conn.execute(
+            "SELECT * FROM ticket_web_reply_settings WHERE guild_id = ?",
+            (int(guild_id),),
+        )
+        row = await cursor.fetchone()
+        await cursor.close()
+    return _web_reply_row(row) if row else TicketWebReplySettings(guild_id=int(guild_id))
+
+
+async def update_web_reply_settings(
+    db: Database,
+    guild_id: int,
+    *,
+    enabled: bool | None = None,
+    expect_revision: int | None = None,
+    updated_by: int | None = None,
+    audit: dict[str, object] | None = None,
+) -> TicketWebReplySettings:
+    """Web 返信の ON/OFF を保存する（`expect_revision` 不一致は `RevisionConflict`）。
+
+    `audit` を渡すと同じトランザクションで監査ログに 1 件残す（before / changes はトランザクション内の確定値）。
+    """
+    async with db.transaction() as conn:
+        current = await get_web_reply_settings(db, guild_id)
+        if expect_revision is not None and int(expect_revision) != current.revision:
+            raise RevisionConflict(
+                "他の操作で Web 返信の設定が変更されました。最新の内容を確認して、もう一度保存してください。"
+            )
+        new_enabled = current.enabled if enabled is None else bool(enabled)
+        before = {"enabled": current.enabled}
+        new = TicketWebReplySettings(
+            guild_id=int(guild_id),
+            enabled=new_enabled,
+            revision=current.revision + 1,
+            updated_at=_now(),
+            updated_by=updated_by if updated_by is not None else current.updated_by,
+        )
+        await conn.execute(
+            """
+            INSERT INTO ticket_web_reply_settings (guild_id, enabled, revision, updated_at, updated_by)
+            VALUES (?, ?, ?, ?, ?)
+            ON CONFLICT(guild_id) DO UPDATE SET
+                enabled = excluded.enabled,
+                revision = excluded.revision,
+                updated_at = excluded.updated_at,
+                updated_by = excluded.updated_by
+            """,
+            (new.guild_id, int(new.enabled), new.revision, new.updated_at, new.updated_by),
+        )
+        if audit is not None:
+            detail = dict(dashboard.audit_detail(audit))
+            detail["before"] = before
+            detail["changes"] = {"enabled": new_enabled} if new_enabled != current.enabled else {}
+            await dashboard.record_with_conn(
+                conn,
+                guild_id=int(guild_id),
+                actor=str(audit.get("actor") or "unknown"),
+                action=str(audit.get("action") or "ticket.web_reply_settings"),
+                detail=detail,
+                actor_id=dashboard.audit_actor_id(audit),
+                dev=bool(audit.get("dev")),
+            )
+    return new
+
+
+def clean_web_reply_body(body: object) -> str:
+    """Web からの返信本文を整える（空は `ValueError`、改行をそろえ、制御文字を除き、1,800 文字にクランプ）。"""
+    value = _normalize_answer_text(body)
+    if not value:
+        raise ValueError("返信内容を入力してください。")
+    if len(value) > WEB_REPLY_MAX_LENGTH:
+        value = value[:WEB_REPLY_MAX_LENGTH]
+    return value
+
+
+def clean_staff_name(name: object) -> str:
+    """Web 返信に添えるスタッフ表示名を整える（空なら「スタッフ」、50 文字まで）。"""
+    value = " ".join(str(name or "").split())
+    return value[:WEB_REPLY_STAFF_NAME_LIMIT] or "スタッフ"
+
+
+def web_reply_content(actor_name: object, body: str) -> str:
+    """チケットチャンネルに送る Web 返信の本文（送信者の表示名を明示し、Discord の 2,000 文字制限に収める）。"""
+    name = _escape_markdown(clean_staff_name(actor_name))
+    text = clean_web_reply_body(body)
+    return f"💬 **{name}**（Web ダッシュボード）\n{text}"
+
+
 def normalize_support_roles(role_ids: list[int]) -> list[int]:
     unique: list[int] = []
     for role_id in role_ids:
@@ -348,6 +525,205 @@ def panel_text(panel: TicketPanel | None) -> tuple[str, str]:
     if len(description) > MAX_DESCRIPTION:
         description = description[:MAX_DESCRIPTION]
     return title, description
+
+
+def _clip_text(text: object, limit: int) -> str:
+    """Embed の 1 項目に収まるよう切り詰める（制限が 1 未満なら空にする）。"""
+    value = str(text or "")
+    if limit <= 0:
+        return ""
+    if len(value) <= limit:
+        return value
+    if limit == 1:
+        return "…"
+    return value[: limit - 1] + "…"
+
+
+def clamp_form_max_length(value: object, style: str = "short") -> int:
+    """事前フォームの 1 問の文字数上限を、形式ごとの範囲（1〜256 / 1〜4000）に丸める。
+
+    空・数値にならない値は形式ごとの既定値に戻す（設定が別の値に化けないように）。
+    範囲外の数値は上限・下限へクランプする。
+    """
+    cap = FORM_MAX_LENGTH_LIMIT.get(style, FORM_MAX_LENGTH_LIMIT["short"])
+    default = FORM_MAX_LENGTH_DEFAULT.get(style, FORM_MAX_LENGTH_DEFAULT["short"])
+    if value is None or (isinstance(value, str) and not value.strip()):
+        return default
+    if isinstance(value, bool):
+        return default
+    try:
+        if isinstance(value, float):
+            if not value.is_integer():
+                return default
+            number = int(value)
+        elif isinstance(value, int):
+            number = value
+        else:
+            number = int(str(value).strip())
+    except (TypeError, ValueError, OverflowError):
+        return default
+    return max(MIN_FORM_MAX_LENGTH, min(number, cap))
+
+
+def clean_form_style(style: object) -> str:
+    """質問の形式（`short` / `paragraph`）を検証する。"""
+    value = str(style or "short").strip().lower()
+    if value not in FORM_STYLES:
+        raise ValueError("質問の形式は short（短文）か paragraph（長文）を指定してください。")
+    return value
+
+
+def clean_form_question(raw: Mapping[str, object]) -> TicketFormQuestion:
+    """事前フォームの質問 1 問を検証・クランプする（Discord の TextInput 制約に合わせる）。"""
+    label = " ".join(str(raw.get("label") or "").split())
+    if not label:
+        raise ValueError("質問文を入力してください。")
+    if len(label) > MAX_FORM_LABEL:
+        raise ValueError(f"質問文は {MAX_FORM_LABEL} 文字以内にしてください。")
+    style = clean_form_style(raw.get("style"))
+    required_raw = raw.get("required", True)
+    if isinstance(required_raw, str):
+        required = required_raw.strip().lower() not in {"", "0", "false", "off", "no"}
+    else:
+        required = bool(required_raw)
+    max_length = clamp_form_max_length(raw.get("max_length"), style)
+    placeholder = " ".join(str(raw.get("placeholder") or "").split())
+    if len(placeholder) > MAX_FORM_PLACEHOLDER:
+        placeholder = placeholder[:MAX_FORM_PLACEHOLDER]
+    return TicketFormQuestion(
+        label=label,
+        style=style,
+        required=required,
+        max_length=max_length,
+        placeholder=placeholder,
+    )
+
+
+def clean_form_questions(items: Iterable[Mapping[str, object] | TicketFormQuestion] | None) -> list[TicketFormQuestion]:
+    """事前フォームの質問一覧を検証する（最大 5 問・各問の制約は `clean_form_question` と同じ）。"""
+    result: list[TicketFormQuestion] = []
+    for item in items or []:
+        if isinstance(item, TicketFormQuestion):
+            result.append(clean_form_question(item.to_dict()))
+        else:
+            result.append(clean_form_question(item))
+        if len(result) > MAX_FORM_QUESTIONS:
+            raise ValueError(f"事前フォームの質問は {MAX_FORM_QUESTIONS} 問までです。")
+    return result
+
+
+def form_questions_json(questions: Iterable[TicketFormQuestion]) -> str:
+    """質問一覧を DB に保存する JSON 文字列にする。"""
+    return json.dumps([question.to_dict() for question in questions], ensure_ascii=False)
+
+
+def _parse_form_questions(raw: object) -> list[TicketFormQuestion]:
+    """DB に保存された質問 JSON を読む（壊れた項目は読み飛ばし、例外を投げない）。"""
+    try:
+        values = json.loads(str(raw or "[]"))
+    except (TypeError, ValueError):
+        return []
+    if not isinstance(values, list):
+        return []
+    questions: list[TicketFormQuestion] = []
+    for value in values[:MAX_FORM_QUESTIONS]:
+        if not isinstance(value, Mapping):
+            continue
+        try:
+            questions.append(clean_form_question(value))
+        except ValueError:
+            continue
+    return questions
+
+
+def form_question_lines(questions: Iterable[TicketFormQuestion], *, limit: int = 1000) -> str:
+    """プレビュー・一覧に出す質問の箇条書き（`1. 質問文（長文・任意・上限 1000 文字）`）。"""
+    lines: list[str] = []
+    for index, question in enumerate(questions, start=1):
+        style = "長文" if question.style == "paragraph" else "短文"
+        required = "必須" if question.required else "任意"
+        lines.append(f"{index}. {question.label}（{style}・{required}・上限 {question.max_length} 文字）")
+    return _clip_text("\n".join(lines), limit)
+
+
+def _normalize_answer_text(value: object) -> str:
+    """回答の改行をそろえ、制御文字を除く（NUL や端末制御文字を保存・表示しない）。"""
+    text = str(value or "").replace("\r\n", "\n").replace("\r", "\n")
+    text = re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]", "", text)
+    return text.strip()
+
+
+def clean_form_answers(questions: Iterable[TicketFormQuestion], values: Iterable[object]) -> list[TicketFormAnswer]:
+    """事前フォームの回答を検証する（必須の空回答は `ValueError`、長さは質問の上限にクランプ）。
+
+    Discord の Modal は `required` と `max_length` を強制するが、サーバー側でも必ず再検証する。
+    """
+    answer_values = list(values)
+    answers: list[TicketFormAnswer] = []
+    for index, question in enumerate(questions):
+        raw = answer_values[index] if index < len(answer_values) else ""
+        text = _normalize_answer_text(raw)
+        if len(text) > question.max_length:
+            text = text[: question.max_length]
+        if question.required and not text:
+            raise ValueError(f"「{question.label}」は必須です。入力してください。")
+        answers.append(TicketFormAnswer(label=question.label, answer=text))
+    return answers
+
+
+def form_answers_json(answers: Iterable[TicketFormAnswer]) -> str:
+    """回答一覧を DB に保存する JSON 文字列にする。"""
+    return json.dumps([answer.to_dict() for answer in answers], ensure_ascii=False)
+
+
+def _parse_form_answers(raw: object) -> list[TicketFormAnswer]:
+    """DB に保存された回答 JSON を読む（壊れた項目は読み飛ばす）。"""
+    try:
+        values = json.loads(str(raw or "[]"))
+    except (TypeError, ValueError):
+        return []
+    if not isinstance(values, list):
+        return []
+    answers: list[TicketFormAnswer] = []
+    for value in values[:MAX_FORM_QUESTIONS]:
+        if not isinstance(value, Mapping):
+            continue
+        label = " ".join(str(value.get("label") or "").split())[:MAX_FORM_LABEL]
+        if not label:
+            continue
+        answer = _normalize_answer_text(value.get("answer"))
+        if len(answer) > FORM_MAX_LENGTH_LIMIT["paragraph"]:
+            answer = answer[: FORM_MAX_LENGTH_LIMIT["paragraph"]]
+        answers.append(TicketFormAnswer(label=label, answer=answer))
+    return answers
+
+
+def form_answer_fields(
+    answers: Iterable[TicketFormAnswer],
+    *,
+    value_limit: int = FORM_ANSWER_VALUE_LIMIT,
+    total_limit: int = FORM_ANSWER_TOTAL_LIMIT,
+) -> list[tuple[str, str]]:
+    """回答を Embed のフィールド `(名前, 値)` に組み立てる（合計文字数を超えないよう切り詰める）。
+
+    Embed のフィールドは名前 256 文字・値 1024 文字、Embed 全体で 6000 文字まで。
+    5 問すべてが長文でも上限を超えないよう、残りの文字数から 1 問ずつ切り詰める。
+    """
+    collected = list(answers)
+    fields: list[tuple[str, str]] = []
+    budget = max(0, int(total_limit))
+    for index, answer in enumerate(collected):
+        name = _clip_text(answer.label or "質問", 256) or "質問"
+        if budget - len(name) < 80:
+            remaining = len(collected) - index
+            fields.append(("ほか", f"残り {remaining} 問は文字数の上限のため省略しました。"))
+            break
+        value = answer.answer.strip() or "（未回答）"
+        allow = max(10, min(value_limit, budget - len(name) - 16))
+        value = _clip_text(value, allow)
+        fields.append((name, value))
+        budget -= len(name) + len(value) + 8
+    return fields
 
 
 # サポートロールの「保存しない」権限（他の強い権限は警告だけにする）。
@@ -557,6 +933,7 @@ async def create_panel(
     support_role_ids: list[int] | None = None,
     title: str | None = None,
     description: str | None = None,
+    form_questions: Iterable[Mapping[str, object] | TicketFormQuestion] | None = None,
 ) -> TicketPanel:
     panel = TicketPanel(
         message_id=int(message_id),
@@ -566,13 +943,15 @@ async def create_panel(
         support_role_ids=normalize_support_roles(support_role_ids or []),
         title=clean_title(title),
         description=clean_description(description),
+        form_questions=clean_form_questions(form_questions),
         created_at=_now(),
     )
     await db.write(
         """
         INSERT INTO ticket_panels
-            (message_id, guild_id, channel_id, category_id, support_role_ids, title, description, counter, created_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?)
+            (message_id, guild_id, channel_id, category_id, support_role_ids, title, description, counter,
+             created_at, form_questions, revision)
+        VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, ?, 0)
         ON CONFLICT(message_id) DO NOTHING
         """,
         (
@@ -584,6 +963,7 @@ async def create_panel(
             panel.title,
             panel.description,
             panel.created_at,
+            form_questions_json(panel.form_questions),
         ),
     )
     # 再作成では連番（counter）を戻さない。DB の値（既存の連番）を正とする。
@@ -651,20 +1031,26 @@ async def update_panel(
     description: str | None = None,
     support_role_ids: list[int] | None = None,
     expect_support_role_ids: list[int] | None = None,
+    form_questions: Iterable[Mapping[str, object] | TicketFormQuestion] | None = None,
+    expect_revision: int | None = None,
     audit: dict[str, object] | None = None,
 ) -> TicketPanel | None:
-    """パネルのタイトル・説明文・サポートロールを編集する（渡した項目だけ変える）。
+    """パネルのタイトル・説明文・サポートロール・事前フォームの質問を編集する（渡した項目だけ変える）。
 
     `guild_id` のギルドのパネルだけを対象にし、存在しない・別ギルドなら `None`（何も書かない）。
     `expect_support_role_ids` は**ロールを変えるときも**渡せる（検証に使った一覧＝読み取った
-    時点の値）。トランザクション内の最新値と違っていたら（他の人が同時に変えた）、
-    最後の書き込みで黙って上書きせず `ValueError` にする。
+    時点の値）。`expect_revision` はパネルの世代で、トランザクション内の最新値と違っていたら
+    `RevisionConflict` にする（Web とコマンドの同時編集を検知する）。
     `audit` を渡すと、同じトランザクションで監査ログ（`dashboard_audit_logs`）に 1 件残す。
     """
     async with db.transaction() as conn:
         panel = await get_panel(db, message_id)
         if panel is None or panel.guild_id != int(guild_id):
             return None
+        if expect_revision is not None and int(expect_revision) != panel.revision:
+            raise RevisionConflict(
+                "他の操作でチケットパネルが変更されました。画面を再読み込みしてから、もう一度保存してください。"
+            )
         if (
             expect_support_role_ids is not None
             and [int(role_id) for role_id in expect_support_role_ids] != panel.support_role_ids
@@ -676,13 +1062,18 @@ async def update_panel(
             panel.title = clean_title(title)
         if description is not None:
             panel.description = clean_description(description)
+        if form_questions is not None:
+            panel.form_questions = clean_form_questions(form_questions)
+        panel.revision += 1
         await conn.execute(
-            "UPDATE ticket_panels SET title = ?, description = ?, support_role_ids = ? "
-            "WHERE message_id = ? AND guild_id = ?",
+            "UPDATE ticket_panels SET title = ?, description = ?, support_role_ids = ?, "
+            "form_questions = ?, revision = ? WHERE message_id = ? AND guild_id = ?",
             (
                 panel.title,
                 panel.description,
                 json.dumps(panel.support_role_ids),
+                form_questions_json(panel.form_questions),
+                panel.revision,
                 panel.message_id,
                 panel.guild_id,
             ),
@@ -714,8 +1105,20 @@ async def next_number(db: Database, message_id: int) -> int:
     return int(row[0])
 
 
-async def open_ticket(db: Database, *, guild_id: int, channel_id: int, user_id: int) -> Ticket | None:
-    """チケットを開く。同じサーバーで既に開いているチケットがあれば `None`。"""
+async def open_ticket(
+    db: Database,
+    *,
+    guild_id: int,
+    channel_id: int,
+    user_id: int,
+    form_answers: Iterable[TicketFormAnswer] | None = None,
+) -> Ticket | None:
+    """チケットを開く。同じサーバーで既に開いているチケットがあれば `None`。
+
+    `form_answers` は事前フォームの回答（無ければ空）。回答はチケット（非公開チャンネル）の
+    中だけで使う前提で DB に保存する。
+    """
+    answers = list(form_answers or [])
     async with db.transaction() as conn:
         existing = await get_open_by_user(db, guild_id, user_id)
         if existing is not None:
@@ -724,10 +1127,17 @@ async def open_ticket(db: Database, *, guild_id: int, channel_id: int, user_id: 
         try:
             cursor = await conn.execute(
                 """
-                INSERT INTO tickets (guild_id, channel_id, user_id, status, created_at, last_activity_at)
-                VALUES (?, ?, ?, 'open', ?, ?)
+                INSERT INTO tickets (guild_id, channel_id, user_id, status, created_at, last_activity_at, form_answers)
+                VALUES (?, ?, ?, 'open', ?, ?, ?)
                 """,
-                (int(guild_id), int(channel_id), int(user_id), created, created),
+                (
+                    int(guild_id),
+                    int(channel_id),
+                    int(user_id),
+                    created,
+                    created,
+                    form_answers_json(answers),
+                ),
             )
         except sqlite3.IntegrityError:
             # 同じ channel_id が既に別のチケットとして登録されている（競合・再試行）。
@@ -741,6 +1151,7 @@ async def open_ticket(db: Database, *, guild_id: int, channel_id: int, user_id: 
         user_id=int(user_id),
         created_at=created,
         last_activity_at=created,
+        form_answers=answers,
     )
 
 
@@ -776,6 +1187,29 @@ async def get_by_channel(db: Database, channel_id: int) -> Ticket | None:
         row = await cursor.fetchone()
         await cursor.close()
     return _ticket_row(row) if row else None
+
+
+async def get_ticket_by_id(db: Database, ticket_id: int) -> Ticket | None:
+    """チケット ID で 1 件引く（Web の返信・表示用。別ギルドの判定は呼び出し側で行う）。"""
+    async with db.read() as conn:
+        cursor = await conn.execute("SELECT * FROM tickets WHERE id = ?", (int(ticket_id),))
+        row = await cursor.fetchone()
+        await cursor.close()
+    return _ticket_row(row) if row else None
+
+
+async def list_open_tickets(db: Database, guild_id: int, *, limit: int = MAX_LISTED_OPEN_TICKETS) -> list[Ticket]:
+    """ギルドで対応中のチケットを、最近活動した順に返す（Web の返信一覧用）。"""
+    safe_limit = max(1, min(int(limit), MAX_LISTED_OPEN_TICKETS))
+    async with db.read() as conn:
+        cursor = await conn.execute(
+            "SELECT * FROM tickets WHERE guild_id = ? AND status = 'open' "
+            "ORDER BY COALESCE(last_activity_at, created_at) DESC, id DESC LIMIT ?",
+            (int(guild_id), safe_limit),
+        )
+        rows = await cursor.fetchall()
+        await cursor.close()
+    return [_ticket_row(row) for row in rows]
 
 
 async def close_ticket(
@@ -1268,6 +1702,15 @@ def build_transcript(
     if ticket.claimed_by is not None:
         lines.append(f"- 担当者: <@{ticket.claimed_by}>（`{ticket.claimed_by}`）")
     lines.extend(["", "---", ""])
+    if ticket.form_answers:
+        lines.extend(["## 事前フォームの回答", ""])
+        for answer in ticket.form_answers:
+            lines.append(f"### {_escape_markdown(answer.label)}")
+            lines.append("")
+            text = (answer.answer or "").strip() or "（未回答）"
+            lines.extend(f"> {line}" if line else ">" for line in text.splitlines())
+            lines.append("")
+        lines.extend(["---", ""])
 
     collected = list(islice(messages, MAX_TRANSCRIPT_MESSAGES))
     if not collected:

@@ -19,10 +19,12 @@
 - `embeds.py` — パネル本体・チケット案内・終了の Embed
 - `helpers.py` — 権限・チャンネル・ロールの共通判定と案内メッセージの更新
 - `transcript.py` — 会話ログの収集・送信と担当・終了ログの記録
-- `views.py` — 永続 View（作成・担当・担当解除・閉じる）と編集 Modal
+- `views.py` — 永続 View（作成・担当・担当解除・閉じる）と編集 Modal・事前フォームの提出処理
+- `forms.py` — 事前フォームの Modal（固定 `custom_id`）と保留状態
 - `panel.py` — パネルの設定メニュー（プレビュー・保存・再描画）
 - `autoclose.py` — 自動クローズ（無反応の活動記録・定期確認・事前通知・クローズ・スキップの監査）
-- `commands.py` — `/ticket` グループと各サブコマンド
+- `web_reply.py` — Web ダッシュボードからのスタッフ返信（送信直前の再検証・レート制限）
+- `commands.py` — `/ticket` グループと各サブコマンド（事前フォームの `/ticket form` を含む）
 
 この `__init__.py` は拡張のエントリポイントと、従来 `cogs.tickets` から参照していた名前の
 再輸出（既存の import・テストとの互換）を担う。
@@ -47,6 +49,13 @@ from .autoclose import (
 from .cog import Tickets
 from .constants import EPHEMERAL_UI_TIMEOUT, TICKET_LEAK_NOTE
 from .embeds import _panel_embed, closed_embed, panel_embed, ticket_status_embed
+from .forms import (
+    ANSWER_CUSTOM_IDS,
+    FORM_MODAL_ID,
+    TicketFormModal,
+    clear_pending_forms,
+    extract_modal_value,
+)
 from .helpers import (
     ChannelLookupError,
     _can_close,
@@ -84,7 +93,11 @@ from .views import (
     TicketPanelTextModal,
     TicketPanelView,
     TicketUnclaimView,
+    create_ticket_after_checks,
+    handle_form_interaction,
+    respond_if_existing_ticket,
 )
+from .web_reply import TicketWebReplyMixin, check_web_reply_rate
 
 if TYPE_CHECKING:
     from main import DiscordBot
@@ -92,16 +105,20 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 __all__ = [
+    "ANSWER_CUSTOM_IDS",
     "AUTOCLOSE_INTERVAL_SECONDS",
     "EPHEMERAL_UI_TIMEOUT",
+    "FORM_MODAL_ID",
     "TICKET_LEAK_NOTE",
     "ChannelLookupError",
     "TicketCloseView",
     "TicketControlView",
+    "TicketFormModal",
     "TicketPanelMixin",
     "TicketPanelTextModal",
     "TicketPanelView",
     "TicketUnclaimView",
+    "TicketWebReplyMixin",
     "Tickets",
     "_ADMIN_WARNED",
     "_can_close",
@@ -125,9 +142,14 @@ __all__ = [
     "_send_transcript",
     "_support_role_message",
     "_text_channel",
+    "check_web_reply_rate",
+    "clear_pending_forms",
     "closed_embed",
+    "create_ticket_after_checks",
+    "extract_modal_value",
     "find_status_message",
     "guild_settings",
+    "handle_form_interaction",
     "handle_message_activity",
     "logger",
     "panel_autocomplete",
@@ -135,6 +157,7 @@ __all__ = [
     "process_candidate",
     "refresh_status_message",
     "remember_ticket_channel",
+    "respond_if_existing_ticket",
     "run_autoclose_pass",
     "seed_known_channels",
     "setup",
