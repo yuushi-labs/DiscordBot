@@ -91,9 +91,9 @@ GENRES: tuple[Genre, ...] = (
         emoji="🛡️",
         summary=(
             "警告・タイムアウト・BAN などのモデレーション、初期設定、詳細監査ログ、"
-            "サーバー構成バックアップ、定期アナウンスの設定です。"
+            "サーバーの権限監査スコア、サーバー構成バックアップ、定期アナウンスの設定です。"
         ),
-        cog_names=("Admin", "Setup", "AuditLogging", "Backup", "Announce"),
+        cog_names=("Admin", "Setup", "AuditLogging", "PermAudit", "Backup", "Announce"),
     ),
     Genre(
         key="antiraid",

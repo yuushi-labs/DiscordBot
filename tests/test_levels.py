@@ -532,10 +532,17 @@ def test_guild_validation_snapshot_shape_matches_web_bridge():
         "member_count",
         "bot_top_role_position",
         "bot_permissions",
+        "verification_level",
+        "explicit_content_filter",
+        "mfa_level",
         "channels",
         "roles",
     }
     assert snapshot["bot_top_role_position"] is None
+    # 基本設定を取得できないサーバーでは `None`（権限監査は判定しない）。
+    assert snapshot["verification_level"] is None
+    assert snapshot["explicit_content_filter"] is None
+    assert snapshot["mfa_level"] is None
 
 
 # --------------------------------------------------------------------------- #

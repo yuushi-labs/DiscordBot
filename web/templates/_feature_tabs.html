@@ -14,6 +14,7 @@
   'announce': '📢 定期アナウンス',
   'warn': '⚠️ 警告ルール',
   'radar': '📡 防衛レーダー',
+  'audit': '🔐 権限監査',
   'suggestions': '📝 匿名目安箱',
   'counters': '📊 統計カウンター',
   'invites': '📨 招待トラッカー',
@@ -32,6 +33,7 @@
       <a class="{{ 'active' if active == 'verify' }}" href="/guilds/{{ guild.id }}/verify" aria-current="{{ 'page' if active == 'verify' else 'false' }}">✅ 認証（Verify）</a>
       <a class="{{ 'active' if active == 'warn' }}" href="/guilds/{{ guild.id }}/warn" aria-current="{{ 'page' if active == 'warn' else 'false' }}">⚠️ 警告ルール</a>
       <a class="{{ 'active' if active == 'radar' }}" href="/guilds/{{ guild.id }}/radar" aria-current="{{ 'page' if active == 'radar' else 'false' }}">📡 防衛レーダー</a>
+      <a class="{{ 'active' if active == 'audit' }}" href="/guilds/{{ guild.id }}/audit" aria-current="{{ 'page' if active == 'audit' else 'false' }}">🔐 権限監査</a>
     </div>
     <div class="feature-group">
       <p class="feature-group-label">コミュニティ</p>
