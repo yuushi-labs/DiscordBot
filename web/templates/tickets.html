@@ -176,7 +176,7 @@
       作成者 ID: <code>{{ ticket.user_id }}</code>
       ｜ 担当者: {% if ticket.claimed_by %}<code>{{ ticket.claimed_by }}</code>{% else %}未担当{% endif %}
       ｜ チャンネル ID: <code>{{ ticket.channel_id }}</code>
-      ｜ 最終活動: {{ ticket.last_activity_at or ticket.created_at }}
+      ｜ 最終活動: {{ format_dt(ticket.last_activity_at or ticket.created_at) }}
     </p>
     {% if web_reply_enabled %}
     <form method="post" action="/guilds/{{ guild.id }}/tickets/{{ ticket.id }}/reply" class="stack" data-confirm="チケット #{{ ticket.id }} に Web から返信を送信しますか？">
