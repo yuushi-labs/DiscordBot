@@ -98,8 +98,9 @@ class TicketWebReplyMixin(TicketsMixinBase):
         guild = self.bot.get_guild(guild_id_int)
         if guild is None:
             # キャッシュに無いだけ（起動直後など）と、本当に参加していない場合を分ける。
+            # 参加を確認できたら取得したギルドで続ける（キャッシュ未投入のまま失敗し続けない）。
             try:
-                await self.bot.fetch_guild(guild_id_int)
+                guild = await self.bot.fetch_guild(guild_id_int)
             except discord.NotFound:
                 return {"ok": False, "reason": "Bot がこのサーバーに参加していません。"}
             except discord.Forbidden:
@@ -113,10 +114,6 @@ class TicketWebReplyMixin(TicketsMixinBase):
                     "ok": False,
                     "reason": "サーバーの情報を確認できませんでした。時間をおいて再度お試しください。",
                 }
-            return {
-                "ok": False,
-                "reason": "サーバーの情報を読み込んでいます。少し待ってから、もう一度お試しください。",
-            }
         try:
             settings = await ticket_service.get_web_reply_settings(self.bot.db, guild.id)
         except Exception:
@@ -159,6 +156,14 @@ class TicketWebReplyMixin(TicketsMixinBase):
         if not isinstance(channel, discord.TextChannel) or channel.guild.id != guild.id:
             return {"ok": False, "reason": "チケットのチャンネルがテキストチャンネルではありません。"}
         me = guild.me
+        if me is None:
+            # `fetch_guild` で取得したギルドはメンバーキャッシュが空で `guild.me` が None になる。
+            bot_user = getattr(self.bot, "user", None)
+            if bot_user is not None:
+                try:
+                    me = await guild.fetch_member(bot_user.id)
+                except (discord.NotFound, discord.Forbidden, discord.HTTPException):
+                    me = None
         if me is None:
             return {"ok": False, "reason": "Bot のメンバー情報を取得できませんでした。"}
         permissions = channel.permissions_for(me)

@@ -977,20 +977,11 @@ async def test_web_reply_distinguishes_cache_miss_from_not_joined(bot, db):
     assert missing["ok"] is False
     assert "参加していません" in missing["reason"]
 
-    async def cached_only(guild_id):
-        return object()
-
-    bot.fetch_guild = cached_only  # type: ignore[method-assign]
-    cached = await cog.web_reply(GUILD, world.ticket.id, body="hello", actor_id=STAFF, actor_name="A", now=100.0)
-    assert cached["ok"] is False
-    assert "読み込んでいます" in cached["reason"]
-    assert "参加していません" not in cached["reason"]
-
     async def forbidden(guild_id):
         raise discord.Forbidden(SimpleNamespace(status=403, reason="Forbidden"), "no")
 
     bot.fetch_guild = forbidden  # type: ignore[method-assign]
-    denied = await cog.web_reply(GUILD, world.ticket.id, body="hello", actor_id=STAFF, actor_name="A", now=200.0)
+    denied = await cog.web_reply(GUILD, world.ticket.id, body="hello", actor_id=STAFF, actor_name="A", now=100.0)
     assert denied["ok"] is False
     assert "確認できませんでした" in denied["reason"]
 
@@ -998,10 +989,38 @@ async def test_web_reply_distinguishes_cache_miss_from_not_joined(bot, db):
         raise discord.HTTPException(SimpleNamespace(status=500, reason="Server Error"), "boom")
 
     bot.fetch_guild = api_error  # type: ignore[method-assign]
-    broken = await cog.web_reply(GUILD, world.ticket.id, body="hello", actor_id=STAFF, actor_name="A", now=300.0)
+    broken = await cog.web_reply(GUILD, world.ticket.id, body="hello", actor_id=STAFF, actor_name="A", now=200.0)
     assert broken["ok"] is False
     assert "時間をおいて" in broken["reason"]
     assert world.channel.sent == []
+
+    # キャッシュミスでも fetch_guild で参加を確認できたら、取得したギルドで続けて返信する。
+    async def joined(guild_id):
+        return world.guild
+
+    bot.fetch_guild = joined  # type: ignore[method-assign]
+    sent = await cog.web_reply(GUILD, world.ticket.id, body="hello", actor_id=STAFF, actor_name="A", now=300.0)
+    assert sent["ok"] is True
+    assert len(world.channel.sent) == 1
+    assert "hello" in world.channel.sent[0]["content"]
+
+
+async def test_web_reply_resolves_bot_member_when_fetched_guild_has_no_cache(bot, db):
+    """fetch_guild で取得したギルド（メンバーキャッシュが空）でも Bot 自身を取り直して返信する。"""
+    world = await _seed_reply_world(bot, db)
+    cog = bot.get_cog("Tickets")
+    world.guild.me = None
+    world.guild.members.append(FakeMember(world.guild, member_id=BOT_ID))
+    bot._connection.user = SimpleNamespace(id=BOT_ID)  # type: ignore[assignment]
+    bot.get_guild = lambda guild_id: None  # type: ignore[method-assign]
+
+    async def joined(guild_id):
+        return world.guild
+
+    bot.fetch_guild = joined  # type: ignore[method-assign]
+    result = await cog.web_reply(GUILD, world.ticket.id, body="hello", actor_id=STAFF, actor_name="A")
+    assert result["ok"] is True
+    assert len(world.channel.sent) == 1
 
 
 async def test_main_web_action_dispatches_ticket_web_reply():
