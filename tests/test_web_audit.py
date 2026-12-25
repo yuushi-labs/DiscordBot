@@ -82,7 +82,7 @@ def _guild_entry() -> dict:
         "bot_permissions": BOT_PERMS,
         "verification_level": "none",
         "explicit_content_filter": "disabled",
-        "mfa_level": "none",
+        "mfa_level": "disabled",
         "channels": [
             _channel(555, "mod-log", private=False),  # 管理ログチャンネルなのに公開
             _channel(556, "general", private=False),
@@ -255,6 +255,31 @@ def test_audit_page_warns_when_snapshot_is_stale(seeded):  # noqa: F811
         # 古いスナップショットでは実人数を取りにいかない。
         assert calls == []
     finally:
+        bot_bridge.set_action_runner(None)
+        bot_bridge.set_snapshot({"ready": False, "guilds": [], "latency_ms": None})
+
+
+def test_audit_page_warns_when_the_gateway_is_disconnected(seeded):  # noqa: F811
+    """切断中は、新しく見えるスナップショットでも切断前の状態であると警告し、実人数を取りにいかない。"""
+    calls: list[str] = []
+
+    async def runner(name: str, payload: dict) -> dict:
+        calls.append(name)
+        return {"ok": True, "admin_members": 4, "admin_bots": 0}
+
+    bot_bridge.set_snapshot(_snapshot())
+    bot_bridge.set_action_runner(runner)
+    bot_bridge.set_gateway_connected(False)
+    try:
+        with TestClient(_app(seeded)) as client:
+            login(client)
+            page = client.get(f"/guilds/{GUILD}/audit")
+            assert page.status_code == 200
+            assert "Bot が Discord から切断中のため" in page.text
+            assert "切断前の状態" in page.text
+        assert calls == []
+    finally:
+        bot_bridge.set_gateway_connected(None)
         bot_bridge.set_action_runner(None)
         bot_bridge.set_snapshot({"ready": False, "guilds": [], "latency_ms": None})
 

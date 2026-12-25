@@ -6,8 +6,10 @@
 - 書き込みは一切ない（POST/PUT を持たない）。権限や設定を変更する操作も提供しない。
 - 閲覧は `guild_access()`（`ADMINISTRATOR` / `MANAGE_GUILD` / オーナー）だけ。
   Bot が起動していない（スナップショットが無い）ときは理由を画面に出す。
-- スナップショットが古い（90 秒超）ときはその旨を警告し、管理者権限を持つ実人数
-  （`perm_audit.member_counts`）の取得は Bot 側の操作ランナーが生きているときだけ行う。
+- ゲートウェイが切断中（`gateway_connected` が False）のときは、新しくてもその旨を警告し、
+  管理者権限を持つ実人数の取得は行わない。
+- スナップショットが古い（90 秒超）のときも警告し、実人数（`perm_audit.member_counts`）の取得は
+  Bot の実効 `ready` が True のときだけ行う。
 """
 
 from __future__ import annotations
@@ -50,12 +52,14 @@ def create_router(deps: WebDeps) -> APIRouter:
 
         status = bot_bridge.snapshot_status()
         snapshot = bot_bridge.find_guild(guild_id) if status["snapshot_ready"] else None
-        stale = bool(status["stale"]) and snapshot is not None
+        stale = snapshot is not None and bool(status["stale"])
+        disconnected = snapshot is not None and status.get("gateway_connected") is False
         age_seconds = status["age_seconds"] if snapshot is not None else None
 
         admin_members: int | None = None
         admin_bots: int | None = None
-        if snapshot is not None and not status["stale"] and bot_bridge.has_action_runner():
+        # 人数は Bot が完全に接続している（スナップショットが新しく、ゲートウェイも接続中）ときだけ取る。
+        if snapshot is not None and status["ready"] and bot_bridge.has_action_runner():
             try:
                 counts = await bot_bridge.run_action("perm_audit.member_counts", {"guild_id": guild_id})
             except Exception:  # noqa: BLE001 - 人数が取れなくても監査は表示する
@@ -95,6 +99,7 @@ def create_router(deps: WebDeps) -> APIRouter:
             findings=findings,
             hints=hints,
             stale=stale,
+            disconnected=disconnected,
             age_seconds=age_seconds,
             snapshot_ttl=int(bot_bridge.SNAPSHOT_TTL_SECONDS),
         )

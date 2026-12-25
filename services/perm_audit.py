@@ -218,8 +218,12 @@ def _permission_names(permissions: int, names: Iterable[str]) -> list[str]:
 
 
 def permission_text(names: Iterable[str]) -> str:
-    """権限名の並びを日本語の表示にする。"""
-    return "、".join(f"「{PERMISSION_LABELS.get(name, name)}」" for name in names)
+    """権限名の並びを日本語の表示にする（ロールの危険権限に無い権限は `setup_preflight` のラベルを使う）。"""
+    labels = []
+    for name in names:
+        label = PERMISSION_LABELS.get(name) or setup_preflight.PERMISSION_LABELS.get(name) or name
+        labels.append(f"「{label}」")
+    return "、".join(labels)
 
 
 def _join_limited(items: Sequence[str], limit: int = LIST_LIMIT) -> str:
@@ -742,7 +746,8 @@ def _server_setting_findings(snapshot: Mapping[str, Any], findings: list[Finding
             )
         )
     mfa = snapshot.get("mfa_level")
-    if isinstance(mfa, str) and mfa.strip().lower() == "none":
+    # discord.py の `MFALevel` の名前は `disabled` / `require_2fa`（念のため旧名の `none` も扱う）。
+    if isinstance(mfa, str) and mfa.strip().lower() in {"disabled", "none"}:
         findings.append(
             Finding(
                 key="mfa_none",

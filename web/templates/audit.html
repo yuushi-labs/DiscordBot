@@ -19,6 +19,11 @@
   最新の状態は画面を再読み込みするか、Discord の <code>/audit permissions</code> で確認してください。
 </p>
 {% endif %}
+{% if disconnected %}
+<p class="alert alert-warn" role="status">
+  Bot が Discord から切断中のため、この監査は切断前の状態をもとにしています。再接続してから画面を再読み込みしてください。
+</p>
+{% endif %}
 
 {% if not result.available %}
 <section class="card">

@@ -812,7 +812,7 @@
 - **機能概要**: サーバーの危険な権限の付与状況を読み取り専用で採点する（確定中の機能ではない。opt-in 不要の診断）。`@everyone` の危険権限、`administrator` を持つロールの数・人間の実人数・外部連携（managed）ロール、Bot の防御に必要な権限の不足と階層（隔離ロール・危険権限ロールが Bot より上位）、`@everyone` のチャンネル上書き（管理系の権限）、管理ログ・詳細監査ログの公開、サーバーの検証レベル・露骨なコンテンツフィルタ・管理者操作の 2FA 要件を診断し、**0〜100 点の安全度スコア・ランク（A〜D）・重大度（`high` / `medium` / `low`）付きの改善提案**を表示する。Moriq の防御設定（ドライラン・管理ログチャンネル・隔離ロール・管理者/Mod ロールの未設定）は**減点せず設定のヒント**として案内する。**権限や設定を変更する処理は一切持たない**（自動修正もしない）。
 - **ロード方法**: 常時ロード（`cogs.perm_audit`）。永続 View は持たない（コマンドの応答だけ）。
 - **依存**: `services/perm_audit`・`services/guild_settings`・`services/logging`（設定の読み取りのみ）・`cogs.ui`（`guild_validation_snapshot` / `field` / `hybrid_group` / `group_command`）。
-- **実人数の集計**: 管理者権限を持つメンバー（人間・Bot）の数は `count_admin_members(guild)` が `guild.members` を走査して数える（複数の管理者ロールを持つ人は 1 人）。集計はコマンド実行時と Web から `main.web_action` の `perm_audit.member_counts` が呼ばれたときだけで、20 秒ごとのスナップショット更新では数えない（Raspberry Pi の負荷を抑えるため）。
+- **実人数の集計**: 管理者権限を持つメンバー（人間・Bot）の数は `count_admin_members(guild)` が `guild.members` を走査して数える（複数の管理者ロールを持つ人と、**ギルドのオーナー**は 1 人として数える）。メンバー一覧の読み込みが終わっていない（`guild.chunked` が False）ときは `(None, None)` を返して人数の判定を見送り、ヒントに残す（Web アクション `perm_audit.member_counts` も `ok: false` と理由を返す）。集計はコマンド実行時と Web から `perm_audit.member_counts` が呼ばれたときだけで、20 秒ごとのスナップショット更新では数えない（Raspberry Pi の負荷を抑えるため）。
 
 ### コマンド
 
@@ -828,10 +828,10 @@
 ### 備考
 
 - **読み取り専用**: Discord の権限変更・ロール操作・チャンネル編集・DB 書き込みを一切行わない。管理者が自分の判断で直せるよう、問題の場所と対処のヒント（Discord の サーバー設定 → ロール のどこを直すか等）を日本語で示す。
-- **誤検知を抑える**: スナップショットに無い項目（古い Bot の `verification_level` 等）・確認できない値（`is_default` が無い既定ロール、`private` が `None` のチャンネル、権限値が欠けたロール）は推測で加点も減点もせず、ヒントに理由を残す。`@everyone` のチャンネル上書きは管理系の権限（`manage_roles` / `manage_webhooks` / `manage_channels` / `manage_messages` / `manage_threads`）だけを問題にし、送信・閲覧だけの上書きは問題にしない。
+- **誤検知を抑える**: スナップショットに無い項目（古い Bot の `verification_level` 等）・確認できない値（`is_default` が無い既定ロール、`private` が `None` のチャンネル、権限値が欠けたロール、メンバー一覧が未取得の人数）は推測で加点も減点もせず、ヒントに理由を残す。`@everyone` のチャンネル上書きは管理系の権限（`manage_roles` / `manage_webhooks` / `manage_channels` / `manage_messages` / `manage_threads`）だけを問題にし、送信・閲覧だけの上書きは問題にしない。カテゴリと同期していない子チャンネル（`permissions_synced` が False）にはカテゴリの上書きを合成しない（`cogs/ui.channel_overwrite_entries()`）。
 - **穴の無い危険権限リスト**: 危険権限の名前とビットは `services/role_validation.PERMISSION_BITS` と `services/tuning.DANGEROUS_ROLE_PERMISSIONS` を唯一の出どころにする（`tests/test_perm_audit.py` が一致を確認）。
 - **スナップショットの追加項目**: `cogs/ui.guild_validation_snapshot()` に `verification_level` / `explicit_content_filter` / `mfa_level`（小文字の識別子。取得できないときは `None`）を追加した。
-- **返信**: スラッシュ実行は `ephemeral=True`、プレフィックス実行は通常のチャンネル返信。すべて `AllowedMentions.none()`、利用者由来の文字列（ロール名・チャンネル名）は `_safe_text()`（エスケープ）を通す。
+- **返信と Embed の上限**: スラッシュ実行は `ephemeral=True`、プレフィックス実行は通常のチャンネル返信。すべて `AllowedMentions.none()`、利用者由来の文字列（ロール名・チャンネル名）は `_safe_text()`（エスケープ）を通す。Embed の上限（25 フィールド・全文字数 6000）を守り、詳細表示でも入りきらない項目は「続き」フィールドで省略件数と Web ダッシュボードの画面を案内する（詳細では 4 件を超えるヒントも省略せず並べる）。送信に失敗（HTTP 例外）したときは短い代替メッセージへフォールバックする。
 - **Web との関係**: `web/routes/audit.py`（`/guilds/{id}/audit`）が同じ `services/perm_audit.analyze()` を使う。管理者権限の実人数は `main.web_action` の `perm_audit.member_counts` がこの Cog モジュールの `count_admin_members()` を呼ぶ。Web は Bot のスナップショット（20 秒ごと更新・90 秒で古い扱い）を使い、Bot が起動していないときは理由を表示する。
 
 ## cogs/temp_roles.py — 期限付きロール（Temp Role）

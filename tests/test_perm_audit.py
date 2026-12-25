@@ -12,7 +12,7 @@ from __future__ import annotations
 
 import importlib
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, MagicMock
 
 import discord
 
@@ -294,13 +294,16 @@ def test_managed_roles_with_administrator_are_flagged_as_low():
 # Bot の権限・階層
 # --------------------------------------------------------------------------- #
 def test_bot_missing_core_permissions_is_high_and_administrator_bypasses_it():
-    without_ban = BOT_PERMISSIONS & ~role_validation.PERMISSION_BITS["ban_members"]
-    result = perm_audit.analyze(_snapshot(bot_permissions=without_ban), SETTINGS, admin_members=1)
+    missing = ~(role_validation.PERMISSION_BITS["ban_members"] | setup_preflight.PERMISSION_BITS["view_channel"])
+    result = perm_audit.analyze(_snapshot(bot_permissions=BOT_PERMISSIONS & missing), SETTINGS, admin_members=1)
 
     finding = _finding(result, "bot_missing_permissions")
     assert finding.severity == "high"
     assert finding.deduction == 15
-    assert "メンバーをBAN" in finding.detail
+    assert "「メンバーをBAN」" in finding.detail
+    # ロールの危険権限に無いコア権限も日本語で表示される（生の英語 ID を出さない）。
+    assert "「チャンネルを見る」" in finding.detail
+    assert "view_channel" not in finding.detail
 
     admin_bot = perm_audit.analyze(_snapshot(bot_permissions=ADMIN), SETTINGS, admin_members=1)
     assert "bot_missing_permissions" not in _keys(admin_bot)
@@ -437,8 +440,9 @@ def test_log_channel_public_is_high_and_unknown_privacy_is_not_flagged():
 # サーバーの基本設定（検証レベル・露骨なコンテンツ・2FA）
 # --------------------------------------------------------------------------- #
 def test_server_moderation_settings_findings():
+    # discord.py の `MFALevel` の名前は `disabled`（2FA が必須でない）。
     result = perm_audit.analyze(
-        _snapshot(verification="none", explicit="disabled", mfa="none"), SETTINGS, admin_members=1
+        _snapshot(verification="none", explicit="disabled", mfa="disabled"), SETTINGS, admin_members=1
     )
     assert _keys(result) == ["verification_none", "mfa_none", "explicit_filter_disabled"]
     assert _finding(result, "verification_none").deduction == 5
@@ -446,6 +450,11 @@ def test_server_moderation_settings_findings():
     assert _finding(result, "explicit_filter_disabled").deduction == 2
     assert result.score == 90
     assert result.rank == "A"
+
+
+def test_mfa_none_legacy_value_is_also_treated_as_disabled():
+    legacy = perm_audit.analyze(_snapshot(mfa="none"), SETTINGS, admin_members=1)
+    assert _keys(legacy) == ["mfa_none"]
 
 
 def test_stricter_server_settings_are_not_flagged_and_missing_keys_are_skipped():
@@ -521,7 +530,7 @@ def test_broken_role_permissions_are_not_counted_as_dangerous():
 
 
 def test_repository_snapshot_includes_server_moderation_fields():
-    """`guild_validation_snapshot()` が権限監査に使う 3 項目を小文字の識別子で渡す。"""
+    """`guild_validation_snapshot()` が権限監査に使う 3 項目を discord.py の Enum から小文字の名前で渡す。"""
     from cogs.ui import guild_validation_snapshot
 
     guild = SimpleNamespace(
@@ -532,14 +541,84 @@ def test_repository_snapshot_includes_server_moderation_fields():
         channels=[],
         roles=[],
         default_role=SimpleNamespace(permissions=SimpleNamespace(view_channel=True)),
-        verification_level=SimpleNamespace(name="MEDIUM"),
-        explicit_content_filter=SimpleNamespace(name="ALL_MEMBERS"),
-        mfa_level=SimpleNamespace(name="REQUIRE_2FA"),
+        verification_level=discord.VerificationLevel.medium,
+        explicit_content_filter=discord.ContentFilter.disabled,
+        mfa_level=discord.MFALevel.disabled,
     )
     snapshot = guild_validation_snapshot(guild)  # type: ignore[arg-type]
     assert snapshot["verification_level"] == "medium"
-    assert snapshot["explicit_content_filter"] == "all_members"
-    assert snapshot["mfa_level"] == "require_2fa"
+    assert snapshot["explicit_content_filter"] == "disabled"
+    assert snapshot["mfa_level"] == "disabled"
+    # 実際の Enum の名前のまま（`disabled`）で、2FA 未必須の検出が動く。
+    result = perm_audit.analyze(snapshot, SETTINGS, admin_members=1)
+    assert "mfa_none" in _keys(result)
+    assert "explicit_filter_disabled" in _keys(result)
+
+    enabled = SimpleNamespace(
+        **{
+            **vars(guild),
+            "mfa_level": discord.MFALevel.require_2fa,
+            "explicit_content_filter": discord.ContentFilter.all_members,
+        }
+    )
+    no_mfa = perm_audit.analyze(guild_validation_snapshot(enabled), SETTINGS, admin_members=1)  # type: ignore[arg-type]
+    assert "mfa_none" not in _keys(no_mfa)
+    assert "explicit_filter_disabled" not in _keys(no_mfa)
+
+
+def test_channel_overwrite_entries_does_not_apply_category_to_unsynced_child():
+    """カテゴリと同期していない子チャンネルには、カテゴリの許可を合成しない（誤検知の回避）。"""
+    from cogs.ui import channel_overwrite_entries
+
+    role = MagicMock(spec=discord.Role)
+    role.id = 50
+    default_role = MagicMock(spec=discord.Role)
+    default_role.id = 1
+    default_role.permissions = SimpleNamespace(view_channel=True)
+    category_overwrite = discord.PermissionOverwrite(view_channel=True, manage_webhooks=True)
+    own_overwrite = discord.PermissionOverwrite(view_channel=True)
+
+    def overwrites_for(mapping):
+        def _for(target):
+            return mapping.get(target) or discord.PermissionOverwrite()
+
+        return _for
+
+    category = SimpleNamespace(
+        overwrites={role: category_overwrite},
+        overwrites_for=overwrites_for(
+            {role: category_overwrite, default_role: discord.PermissionOverwrite(view_channel=True)}
+        ),
+    )
+    synced_child = SimpleNamespace(
+        id=700,
+        name="synced",
+        type=discord.ChannelType.text,
+        category=category,
+        permissions_synced=True,
+        overwrites={role: category_overwrite},
+        overwrites_for=overwrites_for(
+            {role: category_overwrite, default_role: discord.PermissionOverwrite(view_channel=True)}
+        ),
+    )
+    unsynced_child = SimpleNamespace(
+        id=701,
+        name="unsynced",
+        type=discord.ChannelType.text,
+        category=category,
+        permissions_synced=False,
+        overwrites={role: own_overwrite},
+        overwrites_for=overwrites_for(
+            {role: own_overwrite, default_role: discord.PermissionOverwrite(view_channel=True)}
+        ),
+    )
+    guild = SimpleNamespace(default_role=default_role, channels=[synced_child, unsynced_child])
+
+    entries = channel_overwrite_entries(guild)[50]
+    manage_webhooks = role_validation.PERMISSION_BITS["manage_webhooks"]
+    assert entries[700][0] & manage_webhooks, "同期している子チャンネルにはカテゴリの許可が効く"
+    assert not entries[701][0] & manage_webhooks, "同期していない子チャンネルにはカテゴリの許可は効かない"
+    assert entries[701][0] & role_validation.VIEW_CHANNEL, "子チャンネル自身の閲覧の許可は残る"
 
 
 # --------------------------------------------------------------------------- #
@@ -597,6 +676,45 @@ def test_count_admin_members_counts_humans_and_bots_without_duplicates():
     assert perm_audit_cog.count_admin_members(empty) == (0, 0)  # type: ignore[arg-type]
 
 
+def test_count_admin_members_includes_the_guild_owner_once():
+    """オーナーはロールに関係なく管理者として扱う（管理者ロール持ちでも二重に数えない）。"""
+    admin_role = _fake_role(10, "管理者", admin=True)
+    default = _fake_role(1, "@everyone", default=True)
+
+    def member(member_id: int, *, roles: list, bot: bool = False) -> SimpleNamespace:
+        return SimpleNamespace(id=member_id, roles=roles, bot=bot)
+
+    owner_only = SimpleNamespace(
+        owner_id=1,
+        roles=[default, admin_role],
+        members=[member(1, roles=[default]), member(2, roles=[])],  # メンバー一覧にオーナーがいても
+    )
+    assert perm_audit_cog.count_admin_members(owner_only) == (1, 0)  # type: ignore[arg-type]
+
+    owner_in_role = SimpleNamespace(
+        owner_id=1,
+        roles=[default, admin_role],
+        members=[member(1, roles=[admin_role]), member(3, roles=[admin_role])],
+    )
+    # オーナー（管理者ロールあり）＋別の管理者 = 2 人（オーナーを二重に数えない）。
+    assert perm_audit_cog.count_admin_members(owner_in_role) == (2, 0)  # type: ignore[arg-type]
+
+    owner_absent = SimpleNamespace(owner_id=9, roles=[default], members=[member(2, roles=[])])
+    assert perm_audit_cog.count_admin_members(owner_absent) == (1, 0)  # type: ignore[arg-type]
+
+
+def test_count_admin_members_returns_unknown_when_member_cache_is_incomplete():
+    """メンバー一覧の読み込みが終わっていない（`chunked` が False）ときは人数を判断しない。"""
+    admin_role = _fake_role(10, "管理者", admin=True)
+    guild = SimpleNamespace(
+        chunked=False,
+        owner_id=1,
+        roles=[admin_role],
+        members=[SimpleNamespace(id=1, roles=[admin_role], bot=False)],
+    )
+    assert perm_audit_cog.count_admin_members(guild) == (None, None)  # type: ignore[arg-type]
+
+
 def test_build_audit_embed_summary_shows_top_findings_and_detail_shows_all():
     snapshot = _snapshot(
         everyone_permissions=ADMIN,
@@ -641,6 +759,64 @@ def test_build_audit_embed_summary_shows_top_findings_and_detail_shows_all():
     assert all("**悪意**" not in (field.value or "") for field in embed.fields)
 
 
+def test_build_audit_embed_stays_within_discords_limits_with_many_long_findings():
+    """項目が多く、ロール名などが長くても、Embed の文字数（6000）とフィールド数（25）に収める。"""
+    long_text = "あ" * 400
+    findings = tuple(
+        perm_audit.Finding(
+            key=f"finding_{i}",
+            severity=("high", "medium", "low")[i % 3],
+            title=f"問題 {i} " + "い" * 80,
+            detail=long_text,
+            suggestion=long_text,
+            deduction=3,
+        )
+        for i in range(30)
+    )
+    hints = tuple(perm_audit.Hint(key=f"hint_{i}", title=f"ヒント {i}", detail="う" * 250) for i in range(10))
+    result = perm_audit.AuditResult(
+        available=True,
+        score=10,
+        rank="D",
+        rank_label="要改善",
+        findings=findings,
+        hints=hints,
+        admin_member_count=6,
+    )
+
+    summary = perm_audit_cog.build_audit_embed(result)
+    full = perm_audit_cog.build_audit_embed(result, detail=True)
+    for embed in (summary, full):
+        assert len(embed) <= 6000, len(embed)
+        assert len(embed.fields) <= 25, len(embed.fields)
+    assert any((field.name or "") == "続き" for field in full.fields)
+    continuation = next(field.value or "" for field in full.fields if field.name == "続き")
+    assert "Web ダッシュボード" in continuation
+    assert "問題" in continuation
+    # 上限に収めるため、すべては載せない（続きで件数を案内する）。
+    assert len(full.fields) < len(findings)
+
+
+def test_build_audit_embed_detail_shows_every_hint():
+    """詳細表示（detail=True）では、4 件を超える設定のヒントも省略せずに並べる。"""
+    snapshot = _snapshot()
+    for role in snapshot["roles"]:
+        role["is_default"] = False  # 既定ロール不明 + 権限欠落のヒント
+    snapshot["roles"][0].pop("permissions")
+    settings = {"dry_run": True, "log_channel_id": None, "quarantine_role_id": None, "admin_role_ids": []}
+    result = perm_audit.analyze(snapshot, settings, admin_members=None)
+    assert len(result.hints) > 6
+
+    summary = perm_audit_cog.build_audit_embed(result)
+    full = perm_audit_cog.build_audit_embed(result, detail=True)
+    summary_hints = next(field.value or "" for field in summary.fields if "設定のヒント" in (field.name or ""))
+    full_hints = next(field.value or "" for field in full.fields if "設定のヒント" in (field.name or ""))
+    assert "他" in summary_hints and "件" in summary_hints
+    for hint in result.hints:
+        assert perm_audit_cog._safe_text(hint.title) in full_hints, hint.key
+    assert len(full) <= 6000
+
+
 def test_build_audit_embed_unavailable_shows_reason():
     result = perm_audit.analyze(None, SETTINGS)
     embed = perm_audit_cog.build_audit_embed(result)
@@ -675,6 +851,28 @@ async def test_audit_commands_are_hybrid_and_manage_guild_only(bot, monkeypatch)
     assert kwargs["ephemeral"] is True
     assert "権限監査スコア" in kwargs["embed"].title
     ctx.send.assert_not_awaited()
+
+
+async def test_permissions_command_falls_back_when_the_embed_cannot_be_sent(bot, monkeypatch):
+    """Embed の送信が HTTP 例外で失敗しても、deferred の応答を残さず短い案内へフォールバックする。"""
+    cog = bot.get_cog("PermAudit")
+    module = importlib.import_module("cogs.perm_audit")
+    monkeypatch.setattr(module, "guild_validation_snapshot", lambda guild: _snapshot())
+    monkeypatch.setattr(module, "count_admin_members", lambda guild: (1, 1))
+    too_long = discord.HTTPException(SimpleNamespace(status=400, reason="Bad Request"), "Embed too long")
+    followup = SimpleNamespace(send=AsyncMock(side_effect=[too_long, None]))
+    interaction = SimpleNamespace(response=SimpleNamespace(is_done=lambda: False), followup=followup)
+    guild = SimpleNamespace(id=1, name="テスト")
+    ctx = SimpleNamespace(guild=guild, interaction=interaction, defer=AsyncMock(), send=AsyncMock())
+    command = bot.get_command("audit permissions")
+    assert command is not None
+
+    await command.callback(cog, ctx, detail=True)
+
+    assert followup.send.await_count == 2
+    fallback = followup.send.await_args.kwargs
+    assert "Web ダッシュボード" in fallback["content"]
+    assert fallback["ephemeral"] is True
 
 
 async def test_audit_command_prefix_reply_is_sent_to_the_channel(bot, monkeypatch):
@@ -717,14 +915,26 @@ async def test_web_action_member_counts_returns_counts_or_reason():
     assert missing["ok"] is False
     assert "参加していません" in missing["reason"]
 
+    # メンバー一覧の読み込みが終わっていないときは人数を確定させない。
+    loading = SimpleNamespace(chunked=False, owner_id=1, roles=[admin_role], members=[])
+    bot_loading = SimpleNamespace(get_guild=lambda guild_id: loading)
+    unavailable = await web_action(bot_loading, "perm_audit.member_counts", {"guild_id": 1})  # type: ignore[arg-type]
+    assert unavailable["ok"] is False
+    assert "読み込みが完了していない" in unavailable["reason"]
+
 
 def test_audit_service_has_no_discord_import_and_no_writes():
     """サービスは Discord に依存せず、DB にも書き込まない（読み取り専用）。"""
+    import ast
     from pathlib import Path
 
     source = (Path(__file__).resolve().parents[1] / "services" / "perm_audit.py").read_text(encoding="utf-8")
-    assert "import discord" not in source
-    assert "discord." not in source
+    tree = ast.parse(source)
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            assert all(alias.name.split(".")[0] != "discord" for alias in node.names)
+        elif isinstance(node, ast.ImportFrom) and node.module:
+            assert node.module.split(".")[0] != "discord", node.module
     assert "sqlite" not in source
     assert "INSERT" not in source and "UPDATE" not in source and "DELETE" not in source
     # 呼び出し側で時刻に依存する判定を入れない（同じ入力で同じ結果）。

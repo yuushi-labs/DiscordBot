@@ -264,6 +264,11 @@ async def web_action(bot: DiscordBot, name: str, payload: dict[str, Any]) -> dic
         from cogs.perm_audit import count_admin_members
 
         admin_members, admin_bots = count_admin_members(guild)
+        if admin_members is None or admin_bots is None:
+            return {
+                "ok": False,
+                "reason": "メンバー一覧の読み込みが完了していないため、管理者権限の人数を確認できません。",
+            }
         return {"ok": True, "admin_members": admin_members, "admin_bots": admin_bots}
 
     if name == "invites.refresh_cache":

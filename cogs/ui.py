@@ -571,15 +571,21 @@ def channel_overwrite_entries(guild: discord.Guild) -> dict[int, dict[int, tuple
         category_view = category.overwrites_for(default_role).view_channel if category is not None else None
         view = channel_view if isinstance(channel_view, bool) else base_view
         private = not view or (channel_view is None and category_view is False)
+        # カテゴリと同期していない子チャンネルには、カテゴリの上書きは効かない（Discord の仕様）。
+        # 同期している（`permissions_synced` が False でない）ときだけ、カテゴリの許可を合成する。
+        synced = getattr(channel, "permissions_synced", True) is not False
+        sources = (category, channel) if synced else (channel,)
         roles = {
             target.id: target
-            for source in (category, channel)
+            for source in sources
             if source is not None
             for target in source.overwrites
             if isinstance(target, discord.Role)
         }
         for role_id, role in roles.items():
-            category_pair = _overwrite_values(category.overwrites_for(role)) if category is not None else None
+            category_pair = (
+                _overwrite_values(category.overwrites_for(role)) if synced and category is not None else None
+            )
             allow = role_validation.merge_channel_allow(category_pair, _overwrite_values(channel.overwrites_for(role)))
             if allow:
                 entries.setdefault(role_id, {})[channel.id] = (allow, private)
