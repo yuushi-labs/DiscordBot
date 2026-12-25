@@ -3,7 +3,7 @@
 **Discord 側の Cog と、将来の Web ダッシュボード（`web/`）の両方から使う共通ロジックを置く場所です。**
 
 
-> 第 1 弾・第 2 弾・第 3 弾（UX 改良と Web ダッシュボード）・第 4 弾（口コミ改善の追加対応）・第 5 弾（自己再起動 / 一般コマンドの ephemeral 設定）・第 6 弾（サーバーサイドセッション / ダッシュボード改善）・第 7 弾（Jev AI モデレーション）・第 8 弾（詳細監査ログ）・第 9 弾（レベル・XP）・第 10 弾（スティッキーメッセージ `sticky`）・第 11 弾の第 1 段階（サーバー構成バックアップ `backup`）・バックアップ第 2 段階（ドライラン差分表示）・バックアップ第 3 段階（安全モード復元）・第 11 弾の第 2 段階（不正 Bot 追加・外部 Bot/Webhook 監視 `bot_guard`）・第 13 弾（スターボード `starboard`）・分散スパム（クロスユーザー連投）とソルト対策・UX 第 4 弾（スティッキーの Embed 化・チケットパネルの本文編集）・第 15 弾（認証パネル `verify`）・第 16 弾（自動ボイスチャンネル `tempvoice`）・第 17 弾（タグ・抽選の Web 化と定期アナウンス `announce`）・第 18 弾（警告の累積オート処置 `warn_escalation`）・第 19 弾（`/setup` 司令塔 第 1 弾＝機能カタログ `setup_catalog`・一括プリフライト `setup_preflight`・ID 記録と理由残留 `setup_state`）・第 20 弾（サーバー防衛レーダー `defense_radar` 第 1 弾）・第 22 弾（スティッキーロール `sticky_roles`）・第 23 弾（サーバー統計カウンター `counters`）・第 24 弾（NGワードフィルタ `ngword`）・第 25 弾（チケットの自動クローズ）・第 26 弾（Anti-Nuke 追加トリガー）・第 27 弾（招待トラッカー `invites`）・第 28 弾（ボタン式ロールパネル・期限付きロール `temp_roles`）・第 29 弾（NGワードの Discord AutoMod 同期）・第 30 弾（キーワード自動応答 `autoresponder`）・第 31 弾（権限監査スコア `perm_audit`）・第 32 弾（チケットの事前フォーム・Web 返信）に合わせて更新済み（**スキーマ v43**・82 テーブル。v20 は `rolepanel_panels.short_id`、v21 は `backup_restore_links`、v22 は `ticket_panels.title` / `description` の追加、v23 は `verify_settings` / `verify_challenges`、v24 は `tempvoice_settings` / `temp_voice_channels`、v25 は `announcements` の追加、v26 は `announcements.revision` / `last_sent_slot` の追加、v27 は `warn_rules` / `warn_rule_firings` の追加、v28 は `setup_assets` / `setup_blocked` の追加、v29 は `radar_settings` / `radar_bands` / `radar_incidents` / `radar_evidence` / `radar_join_events` / `radar_releases` / `radar_audit_logs` の追加、v30 は `suggestion_settings` / `suggestions` / `suggestion_votes` の追加、v31 は `rolepanel_panels.updated_at` の追加、v32 は `radar_network_settings` / `radar_network_signals` / `radar_network_appeals` / `radar_network_audit_logs` の追加、v33 は `guild_settings.panic_incident_actions_enabled` / `panic_incident_actions_hours` と `lockdowns.incident_actions` の追加、v34 は `sticky_role_settings` / `sticky_role_snapshots` の追加、v35 は `counter_config` / `stat_counters` の追加、v36 は `ngword_settings` / `ngword_entries` の追加、v37 は `ticket_autoclose_settings` の追加と `tickets.last_activity_at` / `autoclose_warned_at` / `autoclose_state` / `autoclose_claimed_at` / `autoclose_retry_at` の追加、v38 は `guild_settings.antinuke_extra_detection_enabled` / `antinuke_extra_punish_enabled` の追加、v39 は `invite_tracker_settings` / `invite_cache` / `invite_uses` の追加、v40 は `rolepanel_panels.style` / `revision` の追加と `temp_role_settings` / `temp_roles` の追加、v41 は `ngword_automod` の追加、v42 は `autoresponder_settings` / `autoresponder_rules` の追加、v43 は `ticket_panels.form_questions` / `revision` と `tickets.form_answers` の追加、`ticket_web_reply_settings` の追加）。サービスを追加・変更・削除したら、**同一コミット / PR 内で**このファイルを更新してください（[`../AGENTS.md`](../AGENTS.md) 第 1 章・第 2 章）。
+> 第 1 弾・第 2 弾・第 3 弾（UX 改良と Web ダッシュボード）・第 4 弾（口コミ改善の追加対応）・第 5 弾（自己再起動 / 一般コマンドの ephemeral 設定）・第 6 弾（サーバーサイドセッション / ダッシュボード改善）・第 7 弾（Jev AI モデレーション）・第 8 弾（詳細監査ログ）・第 9 弾（レベル・XP）・第 10 弾（スティッキーメッセージ `sticky`）・第 11 弾の第 1 段階（サーバー構成バックアップ `backup`）・バックアップ第 2 段階（ドライラン差分表示）・バックアップ第 3 段階（安全モード復元）・第 11 弾の第 2 段階（不正 Bot 追加・外部 Bot/Webhook 監視 `bot_guard`）・第 13 弾（スターボード `starboard`）・分散スパム（クロスユーザー連投）とソルト対策・UX 第 4 弾（スティッキーの Embed 化・チケットパネルの本文編集）・第 15 弾（認証パネル `verify`）・第 16 弾（自動ボイスチャンネル `tempvoice`）・第 17 弾（タグ・抽選の Web 化と定期アナウンス `announce`）・第 18 弾（警告の累積オート処置 `warn_escalation`）・第 19 弾（`/setup` 司令塔 第 1 弾＝機能カタログ `setup_catalog`・一括プリフライト `setup_preflight`・ID 記録と理由残留 `setup_state`）・第 20 弾（サーバー防衛レーダー `defense_radar` 第 1 弾）・第 22 弾（スティッキーロール `sticky_roles`）・第 23 弾（サーバー統計カウンター `counters`）・第 24 弾（NGワードフィルタ `ngword`）・第 25 弾（チケットの自動クローズ）・第 26 弾（Anti-Nuke 追加トリガー）・第 27 弾（招待トラッカー `invites`）・第 28 弾（ボタン式ロールパネル・期限付きロール `temp_roles`）・第 29 弾（NGワードの Discord AutoMod 同期）・第 30 弾（キーワード自動応答 `autoresponder`）・第 31 弾（権限監査スコア `perm_audit`）・第 32 弾（チケットの事前フォーム・Web 返信）・第 33 弾（監査ログのカバレッジ拡張）に合わせて更新済み（**スキーマ v44**・82 テーブル。v20 は `rolepanel_panels.short_id`、v21 は `backup_restore_links`、v22 は `ticket_panels.title` / `description` の追加、v23 は `verify_settings` / `verify_challenges`、v24 は `tempvoice_settings` / `temp_voice_channels`、v25 は `announcements` の追加、v26 は `announcements.revision` / `last_sent_slot` の追加、v27 は `warn_rules` / `warn_rule_firings` の追加、v28 は `setup_assets` / `setup_blocked` の追加、v29 は `radar_settings` / `radar_bands` / `radar_incidents` / `radar_evidence` / `radar_join_events` / `radar_releases` / `radar_audit_logs` の追加、v30 は `suggestion_settings` / `suggestions` / `suggestion_votes` の追加、v31 は `rolepanel_panels.updated_at` の追加、v32 は `radar_network_settings` / `radar_network_signals` / `radar_network_appeals` / `radar_network_audit_logs` の追加、v33 は `guild_settings.panic_incident_actions_enabled` / `panic_incident_actions_hours` と `lockdowns.incident_actions` の追加、v34 は `sticky_role_settings` / `sticky_role_snapshots` の追加、v35 は `counter_config` / `stat_counters` の追加、v36 は `ngword_settings` / `ngword_entries` の追加、v37 は `ticket_autoclose_settings` の追加と `tickets.last_activity_at` / `autoclose_warned_at` / `autoclose_state` / `autoclose_claimed_at` / `autoclose_retry_at` の追加、v38 は `guild_settings.antinuke_extra_detection_enabled` / `antinuke_extra_punish_enabled` の追加、v39 は `invite_tracker_settings` / `invite_cache` / `invite_uses` の追加、v40 は `rolepanel_panels.style` / `revision` の追加と `temp_role_settings` / `temp_roles` の追加、v41 は `ngword_automod` の追加、v42 は `autoresponder_settings` / `autoresponder_rules` の追加、v43 は `ticket_panels.form_questions` / `revision` と `tickets.form_answers` の追加、`ticket_web_reply_settings` の追加、v44 は `audit_log_config.event_categories` の追加）。サービスを追加・変更・削除したら、**同一コミット / PR 内で**このファイルを更新してください（[`../AGENTS.md`](../AGENTS.md) 第 1 章・第 2 章）。
 
 
 ## この層に置くもの
@@ -40,7 +40,7 @@
 
 | ファイルパス | 機能概要 | 主に扱うテーブル | 利用元（Cog / Web） | 備考 |
 | --- | --- | --- | --- | --- |
-| `services/database.py` | SQLite 接続・PRAGMA・マイグレーション・トランザクション・`VACUUM INTO` バックアップ | 全テーブル / `schema_version` | 全 Cog / Web | 接続の唯一の入口（スキーマ v43）。`backup_to()` は独立した接続で実行し、共有の書き込みロックを長時間占有しない
+| `services/database.py` | SQLite 接続・PRAGMA・マイグレーション・トランザクション・`VACUUM INTO` バックアップ | 全テーブル / `schema_version` | 全 Cog / Web | 接続の唯一の入口（スキーマ v44）。`backup_to()` は独立した接続で実行し、共有の書き込みロックを長時間占有しない
 | `services/revision.py` | 同時編集の世代（`revision`）の正規化・欠落（`absent`）の表現・競合例外 `RevisionConflict` | なし | `services/guild_settings.py` / `services/welcome.py` / `services/rolepanel.py` / Web | Discord 非依存。revision の比較は各サービスの書き込みトランザクション内で行う |
 | `services/update.py` | 自己更新（`git pull --ff-only` の実行と結果分類、`requirements*.txt` / `constraints.txt` 変更時の `pip install`、`.env.example` に増えた項目の `.env` への自動追記） | なし | `cogs/owner.py`（`/update`）・`main.py`（起動時の `sync_env_at_startup()`） | Discord 非依存。失敗理由を日本語に分類し、成功時だけ再起動する。`.env` は既存の値を変えず、差分が無ければ書き換えない |
 | `services/bot_bridge.py` | Bot → Web のスナップショット（ギルド名・チャンネル（`type` / `private` / `nsfw` / `restricted`）・ロール・レイテンシ・稼働時間・ゲートウェイ接続）と、Web → Bot の**操作ランナー**（`backup.create`・`config.changed`）。**鮮度付きの稼働状態 `snapshot_status()`**（更新が 90 秒超で `stale: True`・実効 `ready: False`、ゲートウェイ切断も `ready: False`）。`discord` 非依存 | なし（メモリ） | `main.py` / `web/` | 同一プロセスで動く Web が Bot のライブ状態を参照し、ライブ状態が要る操作（手動バックアップの作成）と設定キャッシュの破棄を Bot 側で実行するためのブリッジ。Bot 未起動のときは `BotUnavailable` |
@@ -105,7 +105,7 @@
 | `services/info.py` | DB 応答時間・処罰件数の集計・稼働時間の表示 | `punishments`（読取） | `cogs/info.py` / Web | `/ping` `/userinfo` 用 |
 
 
-## テーブル対応（スキーマ v43・82 テーブル）
+## テーブル対応（スキーマ v44・82 テーブル）
 
 | テーブル | 所有サービス | 用途 |
 | --- | --- | --- |
@@ -115,7 +115,7 @@
 | `ai_usage_cycles` | `services/ai_moderation.py` | 月次サイクルの確定消費（入力トークン・概算 USD・停止時刻） |
 | `ai_reservations` | `services/ai_moderation.py` | 通信中の仮予約（`reserved` → 条件付き UPDATE で実精算、期限切れ・起動時に回収） |
 | `ai_detections` | `services/ai_moderation.py` | AI 判定の記録（スコア・カテゴリ・確信度・帯・処置・応答モデル・トークン数。本文は保存しない） |
-| `audit_log_config` | `services/logging.py` | ギルドごとの詳細監査ログ設定（ON/OFF・送信先・除外 CH・本文記録・保持日数・最終変更者・直近の警告と DM 送信時刻） |
+| `audit_log_config` | `services/logging.py` | ギルドごとの詳細監査ログ設定（ON/OFF・送信先・除外 CH・本文記録・追加で記録するイベント種別 `event_categories`・保持日数・最終変更者・直近の警告と DM 送信時刻） |
 | `audit_log_events` | `services/logging.py` | 監査イベント（種別・実行者・対象・チャンネル・メッセージ ID・本文は opt-in 時のみ・詳細 JSON・作成時刻） |
 | `level_config` | `services/levels.py` | ギルドごとのレベル設定（ON/OFF・クールダウン・除外 CH・通知先・XP 範囲・最終変更者） |
 | `level_users` | `services/levels.py` | 利用者ごとの累計 XP・レベル・メッセージ数（ギルド＋ユーザーが主キー） |
@@ -211,7 +211,7 @@
 | `await close()` | 接続を閉じる |
 | `conn` | `aiosqlite.Connection`（未接続なら例外） |
 | `connected` | 接続済みかどうか |
-| `await schema_version()` | 現在のスキーマバージョン（v43。最新は `services/database.py` の `SCHEMA_VERSION`）
+| `await schema_version()` | 現在のスキーマバージョン（v44。最新は `services/database.py` の `SCHEMA_VERSION`）
 | `await pragma(name)` | PRAGMA の値を文字列で取得 |
 | `await backup_to(path)` | WAL 中の DB を 1 ファイルへ複製 |
 | `transaction()` | 接続単位で排他した書き込みトランザクション。`async with db.transaction() as conn:` で `BEGIN IMMEDIATE` 〜 `commit()` / `rollback()` を 1 本のロックで直列化する（内部で `commit()` するサービス関数の書き込みは巻き戻せない点に注意） |
@@ -248,7 +248,7 @@
 
 ## services/logging.py — 詳細監査ログ
 
-- **機能概要**: ギルド単位の詳細監査ログ設定（opt-in・送信先・除外チャンネル・本文記録・保持日数）と、監査イベントの保存・保持期限のクリーンアップ。Discord の監査ログから実行者を選ぶ際の「厳密一致だけを採用する」判定も持つ。
+- **機能概要**: ギルド単位の詳細監査ログ設定（opt-in・送信先・除外チャンネル・本文記録・追加で記録するイベント種別 `event_categories`・保持日数）と、監査イベントの保存・保持期限のクリーンアップ。Discord の監査ログから実行者を選ぶ際の「厳密一致だけを採用する」判定も持つ。
 - **利用元**: `cogs/logging.py` / Web（今後）。
 - **扱うテーブル**: `audit_log_config` / `audit_log_events`。
 - **既定**: すべて OFF（`enabled=False`・送信先なし・本文 OFF・保持 14 日）。設定されていないギルドは 1 行も作らない。
@@ -265,10 +265,12 @@
 | `set_warning(db, guild_id, message, *, cooldown_seconds)` | 警告文を常に最新へ更新し、オーナーへの DM を送るべきときだけ `True` | → `bool` |
 | `count_events(db, guild_id)` | 保存中の件数 | → `int` |
 | `select_audit_actor(candidates, *, action, target_id, happened_at, tolerance_seconds, count, complete)` | 監査ログ候補から、条件が厳密に一致した 1 件だけを採用。0 件・複数件・時刻のずれ・窓を読み切れなかった（`complete=False`）は `None`（推測しない）— 純粋関数 | → `dict \| None` |
+| `resolve_audit_actor(candidates, *, action, target_id, happened_at, tolerance_seconds, count, complete, code)` | 上と同じ厳密一致 1 件を実行者として返し、未特定の理由（複数一致の件数・取得上限）を `ActorResolution.note` に添える。`code` は ID を持たない招待の招待コード照合 — 純粋関数 | → `ActorResolution(actor_id, actor_name, note)` |
+| `normalize_event_categories(value)` / `describe_event_categories(categories)` | 追加イベント種別（`EVENT_CATEGORIES` = voice / thread / emoji / invite / nickname / scheduled_event）の検証（配列以外・未知の種別は `ValueError`）と日本語表示 — 純粋関数 | → `list[str]` / `str` |
 | `classify_member_leave(candidates, *, target_id, happened_at, complete)` | 退出を「BAN 済み（on_member_ban が記録）→ キック→ 退出」の順で分類。退出の実行者は返さず、読み切れていない場合は `verified=False` — 純粋関数 | → `MemberLeave(kind, actor_id, actor_name, verified)` |
 | `validate_retention(value)` / `retention_cutoff(days)` | 保持日数の検証（1〜30）と期限の境界（UTC ISO 8601）— 純粋関数 | → `int` / `str` |
 
-- 公開定数: `MIN_RETENTION_DAYS=1` / `MAX_RETENTION_DAYS=30` / `DEFAULT_RETENTION_DAYS=14` / `AUDIT_ACTOR_TOLERANCE_SECONDS=3.0`。
+- 公開定数: `MIN_RETENTION_DAYS=1` / `MAX_RETENTION_DAYS=30` / `DEFAULT_RETENTION_DAYS=14` / `AUDIT_ACTOR_TOLERANCE_SECONDS=3.0` / `EVENT_CATEGORIES` / `EVENT_CATEGORY_LABELS`。追加イベント種別は `event_categories`（既定 `[]`＝すべて OFF、既存ギルドは挙動不変）に保存し、`LoggingConfig.category_enabled()` で判定する。
 - `discord` を import しない（`cogs/logging.py` が `guild.audit_logs()` を読んで辞書にそろえ、この層の判定に渡す）。
 
 ## services/levels.py — レベル・XP

@@ -106,7 +106,7 @@ async def test_foreign_keys(db):
 
 def test_schema_version_and_table_count_are_pinned():
     # ドキュメント（README / services/README / SPEC）と同時に更新する。
-    assert SCHEMA_VERSION == 43
+    assert SCHEMA_VERSION == 44
     assert len(EXPECTED_TABLES) == 82
 
 
@@ -254,6 +254,13 @@ async def test_v43_ticket_form_and_web_reply_columns_exist(db):
     assert "form_answers" in ticket_columns
     assert {"guild_id", "enabled", "revision", "updated_at", "updated_by"} <= reply_columns
     assert {"guild_id", "enabled", "rule_id"} <= automod_columns
+
+
+async def test_v44_audit_log_event_categories_column_exists(db):
+    cursor = await db.conn.execute("PRAGMA table_info(audit_log_config)")
+    columns = {row["name"] for row in await cursor.fetchall()}
+    await cursor.close()
+    assert "event_categories" in columns
 
 
 async def test_expected_tables_created(db):
@@ -597,5 +604,47 @@ async def test_migrate_from_v42_adds_ticket_form_and_web_reply_settings(tmp_path
         row = await cursor.fetchone()
         await cursor.close()
         assert row is not None and row["hits"] == 3 and row["reply"] == "こちら"
+    finally:
+        await database.close()
+
+
+async def test_migrate_from_v43_adds_audit_log_event_categories(tmp_path):
+    """v43 の DB を開いたとき、既存の監査ログ設定を保ったまま v44 の種別列を追加する。"""
+    import aiosqlite
+
+    from services import logging as audit_service
+    from services.database import MIGRATIONS, Database, _statements
+
+    path = tmp_path / "v43.db"
+    conn = await aiosqlite.connect(path)
+    for version, sql in MIGRATIONS:
+        if version > 43:
+            break
+        for statement in _statements(sql):
+            await conn.execute(statement)
+    await conn.execute("DELETE FROM schema_version")
+    await conn.execute("INSERT INTO schema_version (version) VALUES (43)")
+    await conn.execute(
+        "INSERT INTO audit_log_config (guild_id, enabled, log_channel_id, excluded_channel_ids,"
+        " record_content, retention_days, updated_at, updated_by) VALUES (1, 1, 999, '[10]', 0, 7, 't', 7)"
+    )
+    await conn.commit()
+    await conn.close()
+
+    database = Database(path)
+    await database.connect()
+    try:
+        assert await database.schema_version() == SCHEMA_VERSION
+        config = await audit_service.get_config(database, 1)
+        assert config.enabled is True
+        assert config.log_channel_id == 999
+        assert config.retention_days == 7
+        # 既存のギルドは追加イベントの種別をすべて OFF（挙動が変わらない）で引き継ぐ。
+        assert config.event_categories == []
+        saved, changes = await audit_service.save_config(
+            database, 1, updated_by=7, event_categories=["voice", "invite"]
+        )
+        assert saved.event_categories == ["voice", "invite"]
+        assert changes["event_categories"] == {"old": [], "new": ["voice", "invite"]}
     finally:
         await database.close()

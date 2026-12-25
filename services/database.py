@@ -17,7 +17,7 @@ from typing import Any
 
 import aiosqlite
 
-SCHEMA_VERSION = 43
+SCHEMA_VERSION = 44
 
 SCHEMA_V1 = """
 CREATE TABLE IF NOT EXISTS schema_version (
@@ -1607,6 +1607,11 @@ CREATE TABLE IF NOT EXISTS ticket_web_reply_settings (
 """
 
 
+SCHEMA_V44 = """
+ALTER TABLE audit_log_config ADD COLUMN event_categories TEXT NOT NULL DEFAULT '[]';
+"""
+
+
 MIGRATIONS: tuple[tuple[int, str], ...] = (
     (1, SCHEMA_V1),
     (2, SCHEMA_V2),
@@ -1651,6 +1656,7 @@ MIGRATIONS: tuple[tuple[int, str], ...] = (
     (41, SCHEMA_V41),
     (42, SCHEMA_V42),
     (43, SCHEMA_V43),
+    (44, SCHEMA_V44),
 )
 
 

@@ -71,6 +71,8 @@ def create_router(deps: WebDeps) -> APIRouter:
             extra_excluded=[channel_id for channel_id in current.excluded_channel_ids if channel_id not in known],
             retention_min=audit_service.MIN_RETENTION_DAYS,
             retention_max=audit_service.MAX_RETENTION_DAYS,
+            event_categories=audit_service.EVENT_CATEGORIES,
+            event_category_labels=audit_service.EVENT_CATEGORY_LABELS,
             saved=request.query_params.get("saved"),
             error=request.query_params.get("error"),
         )
@@ -115,6 +117,7 @@ def create_router(deps: WebDeps) -> APIRouter:
                     )
             fields: dict[str, Any] = {"enabled": enabled, "log_channel_id": channel_id}
             fields["record_content"] = role_validation.flag_enabled(form.get("record_content"))
+            fields["event_categories"] = audit_service.normalize_event_categories(form.getlist("event_categories"))
             if form.get("retention_days") not in (None, ""):
                 fields["retention_days"] = audit_service.validate_retention(form.get("retention_days"))
             raw_excluded = form.getlist("excluded_channel_ids")
@@ -146,7 +149,13 @@ def create_router(deps: WebDeps) -> APIRouter:
                 describe=lambda key, before, after: (
                     f"保持日数: {_display_value(before)} 日 → {_display_value(after)} 日"
                     if key == "retention_days"
-                    else None
+                    else (
+                        f"追加で記録する種別: "
+                        f"{audit_service.describe_event_categories(before or [])} → "
+                        f"{audit_service.describe_event_categories(after or [])}"
+                        if key == "event_categories"
+                        else None
+                    )
                 ),
             )
             await record_module_change(database, guild_id, session, action="logging.update", changes=change_lines)

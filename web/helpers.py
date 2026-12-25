@@ -215,6 +215,7 @@ LOGGING_LABELS = {
     "log_channel_id": "送信先チャンネル",
     "excluded_channel_ids": "監視から除外するチャンネル",
     "record_content": "本文の記録",
+    "event_categories": "追加で記録する種別",
     "retention_days": "保持日数",
 }
 LEVELS_LABELS = {

@@ -69,6 +69,23 @@
   </section>
 
   <section class="card">
+    <h2>追加で記録するイベント種別</h2>
+    <p class="muted small">
+      削除・編集・参加・処罰・構成変更に加えて記録する種別です。<b>既定はすべて OFF</b> で、ここで選んだ種別だけを記録します（詳細監査ログ本体が ON のときのみ）。
+      本文は記録しません（本文の記録は上の「削除・編集されたメッセージの本文も保存する」が ON のときだけ）。
+      ボイスは件数が多く、上の「監視から除外するチャンネル」に指定したボイスチャンネルは記録しません。
+    </p>
+    <div>
+      {% for category in event_categories %}
+      <label class="check">
+        <input type="checkbox" name="event_categories" value="{{ category }}" {{ 'checked' if category in settings.event_categories }} />
+        <span>{{ event_category_labels[category] }}</span>
+      </label>
+      {% endfor %}
+    </div>
+  </section>
+
+  <section class="card">
     <h2>監視から除外するチャンネル</h2>
     {% if text_channels %}
     {% set channel_options = [] %}

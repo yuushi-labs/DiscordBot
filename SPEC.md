@@ -32,7 +32,7 @@
 | データ永続化 | SQLite（`.db` ファイルを `data/` ディレクトリ配下に保存。将来の Web ダッシュボードとの同時アクセスを見据え、WAL モードを前提） |
 
 
-- データ永続化は **SQLite** に確定。`data/` 配下の `.db` ファイル（例: `data/discordbot.db`）に保存し、Git 管理には含めない。テーブル設計・マイグレーションは `services/database.py`（`SCHEMA_VERSION = 43`・82 テーブル）に実装済みで、バックアップは `Database.backup_to()` の `VACUUM INTO` を使う。バックアップの自動実行（毎日 4:17・14 世代保持）と復旧手順の運用基準は決定済み（第 11 章 #5・`deploy/README.md`）。
+- データ永続化は **SQLite** に確定。`data/` 配下の `.db` ファイル（例: `data/discordbot.db`）に保存し、Git 管理には含めない。テーブル設計・マイグレーションは `services/database.py`（`SCHEMA_VERSION = 44`・82 テーブル）に実装済みで、バックアップは `Database.backup_to()` の `VACUUM INTO` を使う。バックアップの自動実行（毎日 4:17・14 世代保持）と復旧手順の運用基準は決定済み（第 11 章 #5・`deploy/README.md`）。
 
 - **複数プロセスからの読み書きを前提にする**: 将来、Bot プロセスと Web ダッシュボードが同じ `.db` ファイルを参照・更新するため、接続時に **`PRAGMA journal_mode=WAL;`** を設定する（読み取りが書き込みでブロックされにくく、Bot の応答を止めにくい）。合わせて `PRAGMA busy_timeout=5000;`（ミリ秒）を設定し、ロック待ちで即エラーにしない。
 - 非同期アクセスを前提とした設計にする。DB 操作は `services/` 層に閉じ込め、Discord のイベントループをブロックしない形で行う（`services/database.py` で `aiosqlite` を使用）。
@@ -668,6 +668,10 @@ AI に送るのは「ローカル判定で何も検知しなかった投稿」�
 
 - 対象: メッセージ削除 / 一括削除 / 編集（Bot の投稿は除外）、メンバー参加 / 退出 / キック / BAN / BAN 解除 /
   タイムアウト / ロール変更、チャンネル・ロールの作成 / 削除 / 変更、Bot 設定変更。
+  加えて **追加イベント種別**（既定はすべて OFF・ギルドが明示的に ON にした種別だけ記録。9.37）: `voice`（VC 入退室・移動・
+  マイク／スピーカー／画面共有の変化）、`thread`（スレッド・フォーラムの作成 / 削除 / 変更）、`emoji`（絵文字・スタンプの
+  作成 / 削除 / 変更）、`invite`（招待の作成 / 削除）、`nickname`（ニックネーム変更）、`scheduled_event`（予定イベントの
+  作成 / 変更 / 削除）。
 - メッセージの削除・編集・一括削除は **raw イベント**で拾う。Bot の再起動前に投稿された
   （キャッシュに無い）メッセージも、メタ情報だけは記録し、投稿者・本文は「取得できませんでした」と明記する。
   一括削除の件数は Gateway が通知したメッセージ ID の数を使う。
@@ -680,7 +684,9 @@ AI に送るのは「ローカル判定で何も検知しなかった投稿」�
   同じ事前条件）を省略しない。旧 `.!logging enable` / `.!logging disable` はプレフィックス限定の
   互換として残す。
   除外の追加・解除はサービス側で最新の一覧に 1 件ずつ反映する（同時に別のチャンネルを除外した管理者の変更を上書きしない）。
-- Web ダッシュボードの「🧩 機能設定 → 監査ログ」（`/guilds/{id}/logging`）から同じ項目を変更できる。
+  追加イベントの種別は `/logging categories`（一覧）と `/logging category <種別> [state]`（ON/OFF、省略で反転）で切り替える。
+- Web ダッシュボードの「🧩 機能設定 → 監査ログ」（`/guilds/{id}/logging`）から同じ項目（追加イベントの種別の
+  チェックボックスを含む）を変更できる。
   送信先は保存の直前にスナップショットの `private` で再検証し（`None`・項目なしは拒否）、ON にするときは
   未変更でも非公開かを確かめる。既存の CSRF・監査ログの規約に従う。
 
@@ -2328,6 +2334,46 @@ Web ダッシュボードからの同じチェックリスト表示、機能ご�
 - **レート制限**: Web 側（`WebDeps.rate_limited`）と Bot 側（`check_web_reply_rate`）の両方で、同じ送信者は 3 秒の間隔・1 分 5 件までに制限する（短時間の連続送信は理由を返して送らない）。その他の失敗（権限不足・チャンネル削除・HTTP エラー）も日本語の理由を返し、チケットは閉じない。
 - **スキーマ v43**: `ticket_panels.form_questions` / `revision`・`tickets.form_answers` を追加し、`ticket_web_reply_settings`（ギルドごとの ON/OFF・`revision`・最終変更者）を追加（テーブル数 81 → 82。v42 のキーワード自動応答に続く v43）。実装は `services/database.py`・`services/tickets.py`・`services/dashboard.py`・`cogs/tickets/`（`forms.py`・`web_reply.py`・`views.py`・`embeds.py`・`panel.py`・`commands.py`・`cog.py`・`base.py`・`__init__.py`）・`main.py`（`ticket.web_reply` / `ticket.visible_channels`）・`web/routes/tickets.py`・`web/templates/tickets.html`。テストは `tests/test_tickets.py`・`tests/test_tickets_forms_web_reply.py`・`tests/test_web_rolepanel_tickets.py`・`tests/test_database.py`。
 
+### 9.37 第 33 弾（実装済み: 監査ログのカバレッジ拡張 — Step 3-⑬）
+
+他 Bot 比較研究（2026-12-24）の Step 3-⑬。詳細監査ログ（9.12）で扱うイベントを **ボイス・スレッド／フォーラム・
+絵文字／スタンプ・招待・ニックネーム変更・予定イベント** に広げ、実行者を絞れないときの理由も添える。
+
+- **追加イベントはギルド単位の明示 opt-in（既定 OFF）**: `audit_log_config.event_categories`（JSON 配列、既定 `[]`）に
+  ON の種別だけを保存する。既存のギルドは空のまま移行されるので、詳細監査ログを ON にしていたサーバーの挙動は変わらない
+  （追加イベントは `/logging category` か Web のチェックボックスで ON にする）。本体（`enabled`）が OFF、または送信先が
+  未設定なら従来どおり何も記録しない。除外チャンネル（`/logging exclude`）はテキスト以外のチャンネルにも適用する
+  （ボイスの場合は移動元・移動先の両方が除外なら記録しない。スレッドは親チャンネルとスレッド自体が両方監視対象の
+  ときだけ記録する。招待は招待先チャンネルが除外なら記録しない）。
+- **追加イベントの内容（本文は保存しない）**:
+  - `voice`: `voice_join` / `voice_leave` / `voice_move` / `voice_state`。入退室は本人の操作として記録する。移動は
+    `member_move` の監査ログが一致したらモデレーターを実行者にし、一致が無ければ本人の操作として扱う。サーバー側の
+    ミュート／スピーカーミュートはモデレーターの操作なので `member_update` の監査ログが一致しなければ未特定にする。
+    マイクミュート・スピーカーミュート・サーバーミュート・サーバー側スピーカーミュート・画面共有・カメラの
+    ON/OFF の変化だけを記録する（Bot は除外）。
+  - `thread`: `thread_create` / `thread_delete` / `thread_update`（名前・アーカイブ・ロック・低速モード・自動アーカイブ期間・
+    ピン留めの変化）。親がフォーラム／メディアチャンネルなら種類を「フォーラム投稿」と記録する。
+  - `emoji`: `emoji_create` / `emoji_delete` / `emoji_update`（名前・使用できるロール）、`sticker_create` /
+    `sticker_delete` / `sticker_update`（名前・絵文字・説明の変更。説明文そのものは残さない）。
+  - `invite`: `invite_create` / `invite_delete`（招待コードとチャンネル。招待は対象 ID を持たないため、監査ログは
+    招待コードで照合する）。
+  - `nickname`: `member_nickname`（`member_update` の `nick` 差分。変更前 → 変更後を記録）。
+  - `scheduled_event`: `scheduled_event_create` / `scheduled_event_update` / `scheduled_event_delete`（開始・終了・
+    状態・場所。変更時は名前・日時・状態・場所・説明の有無の差分）。
+- **実行者照合の補助（推測しない方針はそのまま）**: 厳密に一致した 1 件だけを実行者にする判定は変えない。
+  一致が複数件あったときは「複数（N 件）あったため特定できませんでした」、取得上限に達したときは「取得上限に達したため」
+  と理由を `detail.actor_note` に残し、Embed の実行者欄に表示する（`resolve_audit_actor()` / `select_audit_actor()`）。
+  招待は `code` で照合する（ID を持たないため）。
+- **コマンドと Web の両方**: Discord は `/logging categories`（一覧）と `/logging category <種別> [state]`（すべて
+  `ADMINISTRATOR`・ハイブリッド・`state` 省略で反転・保存結果を確認して「OFF → ON」を応答と `settings_update` に記録）。
+  Web は `/guilds/{id}/logging` に「追加で記録するイベント種別」のチェックボックスを追加し、未知の種別は `ValueError` で
+  拒否する（`normalize_event_categories()`）。CSRF・`ADMINISTRATOR`・`write_guild_access()`・監査ログの規約は従来どおり。
+  画面には「既定はすべて OFF」「本文は記録しない」「ボイスは除外チャンネルを適用」を明記する。
+- **スキーマ v43→v44**: `audit_log_config.event_categories TEXT NOT NULL DEFAULT '[]'` を追加（テーブル数 82 のまま）。
+  実装は `services/database.py`・`services/logging.py`・`cogs/logging.py`・`web/routes/logging.py`・`web/helpers.py`・
+  `web/templates/logging.html`。テストは `tests/test_audit_log_expansion.py`・`tests/test_database.py`・
+  `tests/test_web_features.py`。
+
 ## 10. ライセンス方針
 
 **All Rights Reserved（無断利用禁止）**
@@ -2367,7 +2413,7 @@ Web ダッシュボードからの同じチェックリスト表示、機能ご�
 | 13 | 隔離ロールの仕様 | **確定**。自動作成は名前 `隔離`（`tuning.QUARANTINE_ROLE_NAME`）、ロール全体の権限は `send_messages`・`send_messages_in_threads` を拒否（色は Discord 既定、他の権限は付けない）。付与時に全テキストチャンネルへ `send_messages`・`send_messages_in_threads`・`add_reactions`・`speak`・`create_public_threads`・`create_private_threads` の拒否上書きを入れ、閲覧（`view_channel`）は残す。同名の `隔離` ロールが既にある場合は権限・チャンネル上書き・Bot 階層・管理者/除外ロールとの重なりを検証して適合するときだけ再利用する。設定後も不適合になった場合は隔離を使わずタイムアウト（10 分）で代用。手動で用意したロールとの併用は同じ検証で可能。ロール名・色のカスタマイズは未対応 | 9.5 Page 4・`services/tuning.py`・`cogs/antiraid/`・`cogs/setup/` |
 | 14 | ウィザードの中断・タイムアウト | **確定**。進行状態は `message.id` ごとに `setup_sessions`（`step`・`draft`・`updated_at`）へ保存し、再起動後も同じメッセージから続きを再開できる。確定値は保存操作のときだけギルド設定に入る。最終更新から 24 時間（`tuning.SETUP_SESSION_TTL_HOURS`）を過ぎたセッションは `cogs/setup/` の `cog_unload()`（終了・再読み込み時）で掃除する（定期タスクではない）。「🔁 最初からやり直す」は基準を置き直して Page 1 からやり直す。同じギルドで別の管理者が同時に操作した場合は、メッセージごとの下書きと差分の部分適用（ギルド単位ロック・保存直前の再読込）で巻き戻しを防ぐ | 9.5・`services/setup_sessions.py`・`services/setup_apply.py`・`cogs/setup/` |
 
-| 5 | SQLite テーブル設計・バックアップ / マイグレーション方針 | 全 82 テーブル（`SCHEMA_VERSION = 43`）のスキーマを `services/database.py` に定義し、`aiosqlite` で非同期にアクセスする。接続時に `PRAGMA journal_mode=WAL`・`busy_timeout=5000`・`foreign_keys=ON` を設定し、`MIGRATIONS` の版付きマイグレーションで既存 DB を移行する。書き込みは `Database.transaction()`（`BEGIN IMMEDIATE` 〜 `commit()` / `rollback()`）で接続単位に排他し、バックアップは `backup_to()`（独立した接続の `VACUUM INTO`、Bot を止めない）で取得する。**バックアップの正式な運用基準は、`deploy/backup.sh` による毎日 1 回（4:17・サーバーの静かな時間帯）の自動実行と 14 世代保持（既定 `KEEP=14`）**とし、cron は `deploy/backup-cron.example` をそのまま使う（日次バックアップの cron は自動デプロイとは別に必ず入れる）。保存先・世代数・対象 DB は環境変数で変えられるが、既定値を正式基準とする。`-wal` / `-shm` は `VACUUM INTO` が一貫したスナップショットを取るため個別にコピーせず、復旧は `deploy/README.md` の手順（戻してから `PRAGMA quick_check`）に従う。SD カード故障に備えた外付け保存先の推奨も同 README に置く | 第 2 章・`deploy/backup.sh`・`deploy/backup-cron.example`・`deploy/README.md`・`services/README.md` |
+| 5 | SQLite テーブル設計・バックアップ / マイグレーション方針 | 全 82 テーブル（`SCHEMA_VERSION = 44`）のスキーマを `services/database.py` に定義し、`aiosqlite` で非同期にアクセスする。接続時に `PRAGMA journal_mode=WAL`・`busy_timeout=5000`・`foreign_keys=ON` を設定し、`MIGRATIONS` の版付きマイグレーションで既存 DB を移行する。書き込みは `Database.transaction()`（`BEGIN IMMEDIATE` 〜 `commit()` / `rollback()`）で接続単位に排他し、バックアップは `backup_to()`（独立した接続の `VACUUM INTO`、Bot を止めない）で取得する。**バックアップの正式な運用基準は、`deploy/backup.sh` による毎日 1 回（4:17・サーバーの静かな時間帯）の自動実行と 14 世代保持（既定 `KEEP=14`）**とし、cron は `deploy/backup-cron.example` をそのまま使う（日次バックアップの cron は自動デプロイとは別に必ず入れる）。保存先・世代数・対象 DB は環境変数で変えられるが、既定値を正式基準とする。`-wal` / `-shm` は `VACUUM INTO` が一貫したスナップショットを取るため個別にコピーせず、復旧は `deploy/README.md` の手順（戻してから `PRAGMA quick_check`）に従う。SD カード故障に備えた外付け保存先の推奨も同 README に置く | 第 2 章・`deploy/backup.sh`・`deploy/backup-cron.example`・`deploy/README.md`・`services/README.md` |
 
 | 9 | CI / CD | **CI（決定・実装済み）**: GitHub Actions（`.github/workflows/ci.yml`）で `pytest`（Python 3.11 / 3.12・カバレッジ下限は `pyproject.toml` の `[tool.coverage.report] fail_under = 80` を唯一の情報源として両バージョンで強制）、`ruff check`、`ruff format --check`、`mypy`（`services/`・`web/`・`cogs/`。除外なしで型エラー 0 件）、`pip-audit`（既知の脆弱性があれば失敗させて CI を止める）を実行する。**依存バージョンの固定**: 直接依存は `requirements.txt` / `requirements-dev.txt` の範囲指定のままにし、推移的依存まで含めた解決済みバージョンを `constraints.txt` に固定する（`uv pip compile --universal --python-version 3.11 requirements.txt requirements-dev.txt --no-emit-package pip -o constraints.txt` で生成）。インストールは `pip install -r requirements.txt -r requirements-dev.txt -c constraints.txt` とし、CI・`/update`・`deploy/auto-update.sh`・手順書も `-c constraints.txt` を使う。**CD（決定・実装済み）**: Raspberry Pi 上で `deploy/auto-update.sh` を毎日 3 回（4:00 / 12:00 / 20:00・`deploy/auto-update-cron.example`）動かし、`origin/main` を自動で確認して、更新があればバックアップ → `git pull`（`--ff-only`）→ 依存更新 → 構文チェック → 再起動 → ヘルスチェックを行い、失敗したら元コミットへ自動でロールバックする。更新が無ければ何もせず 1 行だけログに残す（再起動しない）。ローカルに未コミットの変更があれば何もせず失敗する（変更を消さないため）。**ロールバックは無条件には行わない**: HEAD が更新後の `NEW_SHA`・更新前の `PREV_SHA` のどちらとも一致しない（別の更新で HEAD が変わった、HEAD を取得できない）場合と、追跡済みファイルに別の変更がある場合は `git reset --hard` を実行せず、理由をログに残して終了コード 1 で停止する（手動での復旧手順は `deploy/README.md`）。ロールバック後の依存の復元や再起動・ヘルスチェックにも失敗した場合は、その旨と控え（`pip freeze`）をログに残して停止する。再起動は `sudo -n systemctl restart discordbot` を使うため、`discordbot` ユーザーに restart / reset-failed だけを許す sudoers 設定を前提とする。手動デプロイ（`deploy/README.md` の手順）と `/update`（自己更新）も従来どおり使える | 第 9 章・`deploy/auto-update.sh`・`deploy/auto-update-cron.example`・`deploy/README.md`・`.github/workflows/ci.yml` |
 | 11 | 永続 View の `custom_id` 命名規則 | `<機能名>:<操作...>` の形式（英小文字・`:`・`_` のみ、`^[a-z]+(?::[a-z_]+)+$`）で一意な固定文字列とし、数字（動的な値）を埋め込まない。`cogs/README.md` の永続 View 一覧に記載し、`tests/test_structure.py` が形式・重複なし・動的な数字の禁止・カタログ記載・`cog_load()` での `add_view` 登録を検査する | 第 6 章・第 9 章・`cogs/README.md`・`tests/test_structure.py` |
@@ -2388,6 +2434,7 @@ Web ダッシュボードからの同じチェックリスト表示、機能ご�
 
 | 日付 | 決定内容 |
 | --- | --- |
+| 2026-12-25 | **第 33 弾: 監査ログのカバレッジ拡張（Step 3-⑬・9.37）**。詳細監査ログに追加イベント種別（`voice` = VC 入退室・移動・ミュート・画面共有、`thread` = スレッド・フォーラム、`emoji` = 絵文字・スタンプ、`invite` = 招待、`nickname` = ニックネーム変更、`scheduled_event` = 予定イベント）を加えた。ギルド単位の明示 opt-in（`audit_log_config.event_categories`・既定 `[]` で既存の挙動は不変）、本文は保存しない。実行者照合は厳密一致 1 件のまま、複数候補・取得上限の理由を `actor_note` に残し、招待は招待コードで照合する。Discord は `/logging categories` `/logging category <種別> [state]`、Web は `/guilds/{id}/logging` のチェックボックス（未知の種別は拒否）。スキーマ v44（カラム追加・テーブル数 82 のまま）。`tests/test_audit_log_expansion.py` / `tests/test_database.py` / `tests/test_web_features.py` |
 | 2026-12-25 | **第 31 弾: 権限監査スコア `perm_audit`（Step 3-⑮・9.35）**。サーバーの `@everyone` の危険権限、`administrator` の過剰付与（ロール・人間の実人数・外部連携）、Bot の防御権限と階層、`@everyone` のチャンネル上書き、管理ログ/詳細監査ログの公開、検証レベル・露骨なコンテンツフィルタ・2FA 要件を読み取り専用で診断し、0〜100 点・ランク A〜D・重大度付きの改善提案（`high` / `medium` / `low`＋配点）を返す。Moriq の防御設定の設定漏れは減点せずヒント。スナップショットに `verification_level` / `explicit_content_filter` / `mfa_level` を追加。`/audit` `/audit permissions [detail]`（ハイブリッド・`manage_guild`・ephemeral）と Web `/guilds/{id}/audit`（GET のみ・`ADMINISTRATOR`/`MANAGE_GUILD`・Bot 未接続時は理由・古いスナップショットは警告・管理者の実人数は `perm_audit.member_counts`）。スキーマ変更なし（v42・81 テーブル）。`tests/test_perm_audit.py` / `tests/test_web_audit.py` |
 | 2026-12-24 | **第 24 弾: NGワードフィルタ `ngword`（Step 1-⑤・9.28）**。単語・フレーズ（200 語まで）・正規表現（20 本まで）に一致する投稿を検知し、削除のみ／削除＋Heat加算（既存の段階的処置・初回 BAN 禁止・隔離なしキャップ）／削除＋警告を選べるようにした。ギルド単位の opt-in（既定 OFF）で、全体ドライラン中は記録のみ。日本語の崩し書き（NFKC・ゼロ幅/不可視文字・空白や記号挟み・長音「ー」・カタカナ/ひらがな）を正規化して照合し、コードブロック（閉じられていないものは末尾まで）・カスタム絵文字・メンションは対象外、インラインコードは判定する。編集後の本文（`on_message_edit`）も判定する。英語（ASCII）の語は英単語の一部に一致させない。正規表現は後方参照・入れ子/隣り合う繰り返し・1 本あたり 4 個を超える量指定子・50 を超える繰り返し回数を登録時に拒否し、照合時にも再確認する ReDoS 対策。全体ドライラン中と削除のみのときは一致しても履歴・時間窓に残してスパム判定へ続ける。除外ロール/チャンネル（スレッドは親）・管理者/Mod・除外ロール・Bot/Webhook を対象外にし、本文は保存しない（検知は `detections` のルール `ngword`、詳細監査ログは `ngword_detection` / `ngword_admin_action`）。Discord は `/filter` 系コマンド、Web は `/guilds/{id}/filter`（`MANAGE_GUILD`・CSRF・`revision` 楽観ロック）。スキーマ v36（`ngword_settings` / `ngword_entries` を追加・テーブル数 70 → 72）。Discord 純正 AutoMod API 同期は Step 2 で別 PR |
 | 2026-12-24 | **第 22 弾: スティッキーロール `sticky_roles`（Step 1-②・9.26）**。退出→再参加時に、ギルドが許可したロールを自動で復元する機能を追加した。ギルド単位の opt-in（既定 OFF）で、モードは `selected`（対象ロールだけ）と `all_safe`（除外ロールを除く安全なロールすべて）、保持日数 1〜90 日（既定 30）・ギルドあたり 2000 件上限。`@everyone`・`managed`・Bot の最上位ロール以上・危険な権限・チャンネル上書き・予約ロール（管理者/Mod・除外・隔離）は設定・保存・復元のすべてで再検証して復元しない。隔離中・タイムアウト中のメンバーは保存しない。`Forbidden`・HTTP エラー・削除済みロールでも落ちずに監査ログ（`sticky_role_restore`）と警告ログへ残す。Discord は `/stickyroles` 系コマンドと永続 View `stickyroles:toggle`、Web は `/guilds/{id}/stickyroles`（管理者限定・CSRF・`revision` 楽観ロック・スナップショット検証）。スキーマ v34（`sticky_role_settings` / `sticky_role_snapshots` を追加・テーブル数 68） |

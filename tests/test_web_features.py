@@ -333,6 +333,45 @@ def test_logging_saves_private_channel_and_records_audit(seeded, snapshot):  # n
         assert asyncio.run(_audit_events(seeded)) == 1
 
 
+def test_logging_saves_event_categories_and_rejects_unknown(seeded, snapshot):  # noqa: F811
+    """追加で記録する種別（既定 OFF）を画面から保存でき、未知の種別は拒否する。"""
+    with TestClient(_app(seeded)) as client:
+        me = login(client)
+        page = client.get(f"/guilds/{GUILD}/logging")
+        assert page.status_code == 200
+        assert "追加で記録するイベント種別" in page.text
+        assert "ボイス（入退室・移動・ミュート・画面共有）" in page.text
+        response = client.post(
+            f"/guilds/{GUILD}/logging",
+            data={
+                "csrf": me["csrf"],
+                "enabled": "1",
+                "log_channel_id": "555",
+                "event_categories": ["voice", "invite"],
+            },
+            follow_redirects=False,
+        )
+        assert response.status_code == 302 and "saved=1" in response.headers["location"]
+        config = asyncio.run(_with_config(seeded, "logging"))
+        assert config.event_categories == ["voice", "invite"]
+        logs = client.get(f"/api/guilds/{GUILD}/audit-logs").json()
+        assert any("追加で記録する種別" in line for line in logs[0]["detail"]["changes"])
+
+        # 表示中のチェック状態と保存済みの値が一致する。
+        page = client.get(f"/guilds/{GUILD}/logging")
+        assert 'value="voice" checked' in page.text
+        assert 'value="thread" checked' not in page.text
+
+        # 未知の種別は拒否し、保存済みの設定を変えない。
+        response = client.post(
+            f"/guilds/{GUILD}/logging",
+            data={"csrf": me["csrf"], "enabled": "1", "log_channel_id": "555", "event_categories": ["unknown"]},
+            follow_redirects=False,
+        )
+        assert "種別が不正" in _redirect_error(response)
+        assert asyncio.run(_with_config(seeded, "logging")).event_categories == ["voice", "invite"]
+
+
 def test_logging_rejects_a_public_channel(seeded, snapshot):  # noqa: F811
     with TestClient(_app(seeded)) as client:
         me = login(client)

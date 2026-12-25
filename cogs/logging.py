@@ -18,7 +18,7 @@ from __future__ import annotations
 import asyncio
 import logging
 from datetime import UTC, datetime, timedelta
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
 import discord
 from discord import app_commands
@@ -112,6 +112,25 @@ EVENT_TITLES: dict[str, str] = {
     "autoresponder_dry_run": "💬 自動応答（ドライラン）",
     "antiraid_antinuke_settings": "🛡️ Anti-Nuke 追加トリガー設定",
     "antinuke_detection": "🚨 Anti-Nuke 検知",
+    "voice_join": "🔊 ボイスチャンネルに参加",
+    "voice_leave": "🔇 ボイスチャンネルから退出",
+    "voice_move": "🔁 ボイスチャンネルを移動",
+    "voice_state": "🎤 ボイスの状態を変更",
+    "thread_create": "🧵 スレッド作成",
+    "thread_delete": "🧵 スレッド削除",
+    "thread_update": "🧵 スレッド変更",
+    "emoji_create": "😀 絵文字作成",
+    "emoji_delete": "😀 絵文字削除",
+    "emoji_update": "😀 絵文字変更",
+    "sticker_create": "🏷️ スタンプ作成",
+    "sticker_delete": "🏷️ スタンプ削除",
+    "sticker_update": "🏷️ スタンプ変更",
+    "invite_create": "📨 招待を作成",
+    "invite_delete": "📨 招待を削除",
+    "member_nickname": "🏷️ ニックネーム変更",
+    "scheduled_event_create": "📅 予定イベント作成",
+    "scheduled_event_update": "📅 予定イベント変更",
+    "scheduled_event_delete": "📅 予定イベント削除",
 }
 
 EVENT_COLORS: dict[str, discord.Color] = {
@@ -159,6 +178,25 @@ EVENT_COLORS: dict[str, discord.Color] = {
     "autoresponder_dry_run": discord.Color.greyple(),
     "antiraid_antinuke_settings": discord.Color.blurple(),
     "antinuke_detection": discord.Color.red(),
+    "voice_join": discord.Color.green(),
+    "voice_leave": discord.Color.dark_grey(),
+    "voice_move": discord.Color.blurple(),
+    "voice_state": discord.Color.blurple(),
+    "thread_create": discord.Color.blue(),
+    "thread_delete": discord.Color.dark_red(),
+    "thread_update": discord.Color.blue(),
+    "emoji_create": discord.Color.blue(),
+    "emoji_delete": discord.Color.dark_red(),
+    "emoji_update": discord.Color.blue(),
+    "sticker_create": discord.Color.blue(),
+    "sticker_delete": discord.Color.dark_red(),
+    "sticker_update": discord.Color.blue(),
+    "invite_create": discord.Color.blue(),
+    "invite_delete": discord.Color.dark_red(),
+    "member_nickname": discord.Color.orange(),
+    "scheduled_event_create": discord.Color.blue(),
+    "scheduled_event_update": discord.Color.blue(),
+    "scheduled_event_delete": discord.Color.dark_red(),
 }
 
 DETAIL_LABELS: dict[str, str] = {
@@ -198,6 +236,11 @@ DETAIL_LABELS: dict[str, str] = {
     "heat": "Heat",
     "rule_id": "ルール番号",
     "trigger_type": "トリガー種別",
+    "code": "招待コード",
+    "starts_at": "開始",
+    "ends_at": "終了",
+    "location": "場所",
+    "status": "状態",
 }
 
 CONFIG_LABELS: dict[str, str] = {
@@ -205,6 +248,7 @@ CONFIG_LABELS: dict[str, str] = {
     "log_channel_id": "ログ送信先",
     "excluded_channel_ids": "監視から除外するチャンネル",
     "record_content": "本文の記録",
+    "event_categories": "追加で記録する種別",
     "retention_days": "保持日数",
 }
 
@@ -230,6 +274,8 @@ def _format_config_value(key: str, value: Any) -> str:
         return f"{value} 日"
     if key == "excluded_channel_ids":
         return f"{len(value or [])} 件"
+    if key == "event_categories":
+        return audit_service.describe_event_categories(value or [])
     return _safe_text(value)
 
 
@@ -247,6 +293,17 @@ def _describe_change(key: str, values: dict[str, Any]) -> str:
         if removed:
             parts.append("解除 " + " ".join(f"<#{channel_id}>" for channel_id in removed))
         return f"{' / '.join(parts) or '変更なし'}（{len(new_ids)} 件）"
+    if key == "event_categories":
+        old_cats = [str(item) for item in old or []]
+        new_cats = [str(item) for item in new or []]
+        added_cats = [item for item in new_cats if item not in old_cats]
+        removed_cats = [item for item in old_cats if item not in new_cats]
+        parts = []
+        if added_cats:
+            parts.append("記録を開始 " + audit_service.describe_event_categories(added_cats))
+        if removed_cats:
+            parts.append("記録を停止 " + audit_service.describe_event_categories(removed_cats))
+        return f"{' / '.join(parts) or '変更なし'}（{len(new_cats)} 件）"
     return f"{CONFIG_LABELS.get(key, key)}: {_format_config_value(key, old)} → {_format_config_value(key, new)}"
 
 
@@ -254,6 +311,9 @@ def _actor_text(event: audit_service.LogEvent) -> str:
     if event.actor_id is not None:
         name = event.actor_name or "名前不明"
         return f"{_safe_text(name)} (`{event.actor_id}`)"
+    note = event.detail.get("actor_note")
+    if note:
+        return f"{UNKNOWN_ACTOR}（{_safe_text(note)}）"
     return f"{UNKNOWN_ACTOR}（監査ログで特定できませんでした）"
 
 
@@ -309,6 +369,130 @@ def log_channel_problem(
         label="ログ送信先",
         leak_note="監査ログには削除・編集されたメッセージの情報が含まれるため、",
     )
+
+
+# ボイス状態のうち変更を記録する項目（属性名, 表示ラベル）。
+VOICE_STATE_FIELDS: tuple[tuple[str, str], ...] = (
+    ("self_mute", "マイクミュート"),
+    ("self_deaf", "スピーカーミュート"),
+    ("mute", "サーバーミュート"),
+    ("deaf", "サーバー側スピーカーミュート"),
+    ("self_stream", "画面共有"),
+    ("self_video", "カメラ"),
+)
+
+
+def _on_off(value: object) -> str:
+    return "ON" if value else "OFF"
+
+
+def _voice_state_changes(before: Any, after: Any) -> list[str]:
+    """ボイス状態の変化（マイク・スピーカー・画面共有など）を日本語の差分にする。"""
+    changes: list[str] = []
+    for attribute, label in VOICE_STATE_FIELDS:
+        previous = bool(getattr(before, attribute, False))
+        current = bool(getattr(after, attribute, False))
+        if previous != current:
+            changes.append(f"{label}: {_on_off(previous)} → {_on_off(current)}")
+    return changes
+
+
+def _role_names(value: Any) -> list[str]:
+    """絵文字・スタンプの使用ロールを比較できるよう、名前の並びにそろえる。"""
+    return sorted(str(getattr(role, "name", role)) for role in (value or []))
+
+
+def _emoji_changes(before: Any, after: Any) -> list[str]:
+    changes: list[str] = []
+    if getattr(before, "name", None) != getattr(after, "name", None):
+        changes.append(f"名前: {getattr(before, 'name', None)} → {getattr(after, 'name', None)}")
+    before_roles, after_roles = _role_names(getattr(before, "roles", None)), _role_names(getattr(after, "roles", None))
+    if before_roles != after_roles:
+        changes.append(f"使用できるロール: {'、'.join(before_roles) or '全員'} → {'、'.join(after_roles) or '全員'}")
+    return changes
+
+
+def _sticker_changes(before: Any, after: Any) -> list[str]:
+    changes: list[str] = []
+    if getattr(before, "name", None) != getattr(after, "name", None):
+        changes.append(f"名前: {getattr(before, 'name', None)} → {getattr(after, 'name', None)}")
+    if getattr(before, "emoji", None) != getattr(after, "emoji", None):
+        changes.append(f"絵文字: {getattr(before, 'emoji', None)} → {getattr(after, 'emoji', None)}")
+    if getattr(before, "description", None) != getattr(after, "description", None):
+        # 説明文そのものは残さない（自由記述のため）。
+        changes.append("説明を変更")
+    return changes
+
+
+def _discord_time(value: Any) -> str | None:
+    """日時を Discord のタイムスタンプ表記にする（解釈できない値は None）。"""
+    if value is None:
+        return None
+    timestamp = getattr(value, "timestamp", None)
+    if not callable(timestamp):
+        return None
+    try:
+        return f"<t:{int(timestamp())}:f>"
+    except (TypeError, ValueError, OverflowError):
+        return None
+
+
+def _scheduled_event_detail(event: Any) -> dict[str, Any]:
+    detail: dict[str, Any] = {}
+    if starts_at := _discord_time(getattr(event, "start_time", None)):
+        detail["starts_at"] = starts_at
+    if ends_at := _discord_time(getattr(event, "end_time", None)):
+        detail["ends_at"] = ends_at
+    status = getattr(event, "status", None)
+    if status is not None:
+        detail["status"] = str(getattr(status, "name", status))
+    location = getattr(event, "location", None)
+    if location:
+        detail["location"] = str(location)
+    return detail
+
+
+def _scheduled_event_changes(before: Any, after: Any) -> list[str]:
+    changes: list[str] = []
+    if getattr(before, "name", None) != getattr(after, "name", None):
+        changes.append(f"名前: {getattr(before, 'name', None)} → {getattr(after, 'name', None)}")
+    for attribute, label in (("start_time", "開始"), ("end_time", "終了")):
+        previous = _discord_time(getattr(before, attribute, None))
+        current = _discord_time(getattr(after, attribute, None))
+        if previous != current:
+            changes.append(f"{label}: {previous or 'なし'} → {current or 'なし'}")
+    before_status, after_status = getattr(before, "status", None), getattr(after, "status", None)
+    if before_status != after_status:
+        changes.append(
+            f"状態: {getattr(before_status, 'name', before_status)} → {getattr(after_status, 'name', after_status)}"
+        )
+    if getattr(before, "location", None) != getattr(after, "location", None):
+        changes.append(
+            f"場所: {getattr(before, 'location', None) or 'なし'} → {getattr(after, 'location', None) or 'なし'}"
+        )
+    if getattr(before, "description", None) != getattr(after, "description", None):
+        changes.append("説明を変更")
+    return changes
+
+
+def _thread_changes(before: Any, after: Any) -> list[str]:
+    changes: list[str] = []
+    for attribute, label in (
+        ("name", "名前"),
+        ("archived", "アーカイブ"),
+        ("locked", "ロック"),
+        ("slowmode_delay", "低速モード"),
+        ("auto_archive_duration", "自動アーカイブ期間"),
+        ("pinned", "ピン留め"),
+    ):
+        previous = getattr(before, attribute, None)
+        current = getattr(after, attribute, None)
+        if previous != current:
+            if isinstance(previous, bool) or isinstance(current, bool):
+                changes.append(f"{label}: {_on_off(previous)} → {_on_off(current)}")
+            else:
+                changes.append(f"{label}: {previous} → {current}")
+    return changes
 
 
 class AuditLogging(commands.Cog):
@@ -489,10 +673,22 @@ class AuditLogging(commands.Cog):
                     names = {name for name, _ in entry.before} | {name for name, _ in entry.after}
                     if require_change not in names:
                         continue
+                target = entry.target
+                code: str | None = None
+                if entry.action in (
+                    discord.AuditLogAction.invite_create,
+                    discord.AuditLogAction.invite_update,
+                    discord.AuditLogAction.invite_delete,
+                ):
+                    # 招待は対象 ID を持たないため、招待コードで照合する。
+                    raw_code = getattr(target, "code", None) or getattr(entry.extra, "code", None)
+                    if raw_code is not None:
+                        code = str(raw_code)
                 candidates.append(
                     {
                         "action": entry.action.name,
-                        "target_id": getattr(entry.target, "id", None),
+                        "target_id": getattr(target, "id", None),
+                        "code": code,
                         "created_at": entry.created_at.isoformat(),
                         "user_id": entry.user_id,
                         "user_name": str(entry.user) if entry.user else None,
@@ -512,32 +708,61 @@ class AuditLogging(commands.Cog):
             return [], False
         return candidates, complete
 
+    async def _resolve_actor(
+        self,
+        guild: discord.Guild,
+        action: discord.AuditLogAction,
+        target_id: int | None,
+        *,
+        code: str | None = None,
+        require_change: str | None = None,
+        count: int | None = None,
+        happened_at: datetime | None = None,
+    ) -> audit_service.ActorResolution:
+        """監査ログから実行者を 1 人に絞る（絞れない理由があれば `note` に残す）。"""
+        moment = happened_at or datetime.now(UTC)
+        candidates, complete = await self._audit_candidates(
+            guild, action, require_change=require_change, happened_at=moment
+        )
+        return audit_service.resolve_audit_actor(
+            candidates,
+            action=action.name,
+            target_id=target_id,
+            code=code,
+            happened_at=moment,
+            count=count,
+            complete=complete,
+        )
+
     async def _audit_actor(
         self,
         guild: discord.Guild,
         action: discord.AuditLogAction,
         target_id: int | None,
         *,
+        code: str | None = None,
         require_change: str | None = None,
         count: int | None = None,
         happened_at: datetime | None = None,
     ) -> tuple[int | None, str | None]:
         """厳密に一致した 1 件だけを実行者として返す（推測しない）。"""
-        moment = happened_at or datetime.now(UTC)
-        candidates, complete = await self._audit_candidates(
-            guild, action, require_change=require_change, happened_at=moment
-        )
-        match = audit_service.select_audit_actor(
-            candidates,
-            action=action.name,
-            target_id=target_id,
-            happened_at=moment,
+        resolution = await self._resolve_actor(
+            guild,
+            action,
+            target_id,
+            code=code,
+            require_change=require_change,
             count=count,
-            complete=complete,
+            happened_at=happened_at,
         )
-        if match is None:
-            return None, None
-        return match.get("user_id"), match.get("user_name")
+        return resolution.actor_id, resolution.actor_name
+
+    async def _category_config(self, guild: discord.Guild | None, category: str) -> audit_service.LoggingConfig | None:
+        """本体が ON で、追加イベントの種別も ON のときだけ設定を返す。"""
+        config = await self._active_config(guild)
+        if config is None or not config.category_enabled(category):
+            return None
+        return config
 
     async def _overwrite_actor(
         self,
@@ -843,6 +1068,34 @@ class AuditLogging(commands.Cog):
                     },
                 ),
             )
+        if getattr(before, "nick", None) != getattr(after, "nick", None) and config.category_enabled("nickname"):
+            resolution = await self._resolve_actor(
+                guild,
+                discord.AuditLogAction.member_update,
+                after.id,
+                require_change="nick",
+                happened_at=moment,
+            )
+            detail: dict[str, Any] = {
+                "changes": [
+                    f"ニックネーム: {getattr(before, 'nick', None) or '（なし）'} → "
+                    f"{getattr(after, 'nick', None) or '（なし）'}"
+                ]
+            }
+            if resolution.note:
+                detail["actor_note"] = resolution.note
+            await self._emit(
+                guild,
+                config,
+                audit_service.LogEvent(
+                    event_type="member_nickname",
+                    actor_id=resolution.actor_id,
+                    actor_name=resolution.actor_name,
+                    target_id=after.id,
+                    target_name=str(after),
+                    detail=detail,
+                ),
+            )
 
     # -- チャンネル・ロール ---------------------------------------------------
     @commands.Cog.listener()
@@ -1019,6 +1272,486 @@ class AuditLogging(commands.Cog):
             ),
         )
 
+    # -- ボイス ---------------------------------------------------------------
+    @commands.Cog.listener()
+    async def on_voice_state_update(
+        self, member: discord.Member, before: discord.VoiceState, after: discord.VoiceState
+    ) -> None:
+        """VC の入退室・移動・マイク／スピーカー／画面共有の変化を記録する（追加種別 `voice`）。"""
+        if member.bot:
+            return
+        guild = member.guild
+        config = await self._category_config(guild, "voice")
+        if config is None:
+            return
+        before_channel = getattr(before, "channel", None)
+        after_channel = getattr(after, "channel", None)
+        involved = [channel.id for channel in (before_channel, after_channel) if channel is not None]
+        # 両方とも除外・ログ送信先なら記録しない（片方でも監視対象なら記録する）。
+        if not any(config.monitors_channel(channel_id) for channel_id in involved):
+            return
+        moment = datetime.now(UTC)
+        if before_channel is None and after_channel is not None:
+            await self._emit(
+                guild,
+                config,
+                audit_service.LogEvent(
+                    event_type="voice_join",
+                    actor_id=member.id,
+                    actor_name=str(member),
+                    target_id=member.id,
+                    target_name=str(member),
+                    channel_id=after_channel.id,
+                ),
+            )
+            return
+        if before_channel is not None and after_channel is None:
+            await self._emit(
+                guild,
+                config,
+                audit_service.LogEvent(
+                    event_type="voice_leave",
+                    actor_id=member.id,
+                    actor_name=str(member),
+                    target_id=member.id,
+                    target_name=str(member),
+                    channel_id=before_channel.id,
+                ),
+            )
+            return
+        if before_channel is None or after_channel is None:
+            return
+        changes = _voice_state_changes(before, after)
+        moved = before_channel.id != after_channel.id
+        if not moved and not changes:
+            return
+        event_changes: list[str] = []
+        if moved:
+            event_changes.append(f"移動: {before_channel.name} → {after_channel.name}")
+        event_changes.extend(changes)
+        detail: dict[str, Any] = {"changes": event_changes}
+        # 入退室は本人の操作。移動・サーバー側のミュート等はモデレーターの操作のことがあるため、
+        # 監査ログの一致を確認する（移動は一致が無ければ本人の操作として扱う）。
+        actor_id: int | None = member.id
+        actor_name: str | None = str(member)
+        if moved:
+            resolution = await self._resolve_actor(
+                guild, discord.AuditLogAction.member_move, member.id, happened_at=moment
+            )
+            if resolution.actor_id is not None:
+                actor_id, actor_name = resolution.actor_id, resolution.actor_name
+            elif resolution.note:
+                actor_id, actor_name = None, None
+                detail["actor_note"] = resolution.note
+        server_mute_changed = bool(getattr(before, "mute", False)) != bool(getattr(after, "mute", False))
+        server_deaf_changed = bool(getattr(before, "deaf", False)) != bool(getattr(after, "deaf", False))
+        if server_mute_changed or server_deaf_changed:
+            resolution = await self._resolve_actor(
+                guild,
+                discord.AuditLogAction.member_update,
+                member.id,
+                require_change="mute" if server_mute_changed else "deaf",
+                happened_at=moment,
+            )
+            actor_id, actor_name = resolution.actor_id, resolution.actor_name
+            if resolution.note:
+                detail["actor_note"] = resolution.note
+        await self._emit(
+            guild,
+            config,
+            audit_service.LogEvent(
+                event_type="voice_move" if moved else "voice_state",
+                actor_id=actor_id,
+                actor_name=actor_name,
+                target_id=member.id,
+                target_name=str(member),
+                channel_id=after_channel.id,
+                detail=detail,
+            ),
+        )
+
+    # -- スレッド・フォーラム -------------------------------------------------
+    def _thread_monitored(self, config: audit_service.LoggingConfig, thread: Any) -> bool:
+        """スレッドの親チャンネルとスレッド自体が両方とも監視対象かを確かめる。"""
+        parent_id = getattr(thread, "parent_id", None)
+        if parent_id is not None and not config.monitors_channel(parent_id):
+            return False
+        thread_id = getattr(thread, "id", None)
+        return thread_id is not None and config.monitors_channel(thread_id)
+
+    def _thread_kind(self, thread: Any) -> str:
+        parent_type = getattr(getattr(thread, "parent", None), "type", None)
+        if str(getattr(parent_type, "name", parent_type)) in {"forum", "media"}:
+            return "フォーラム投稿"
+        return "スレッド"
+
+    @commands.Cog.listener()
+    async def on_thread_create(self, thread: discord.Thread) -> None:
+        guild = thread.guild
+        config = await self._category_config(guild, "thread")
+        if config is None or not self._thread_monitored(config, thread):
+            return
+        moment = datetime.now(UTC)
+        resolution = await self._resolve_actor(
+            guild, discord.AuditLogAction.thread_create, thread.id, happened_at=moment
+        )
+        detail: dict[str, Any] = {"kind": self._thread_kind(thread)}
+        if resolution.note:
+            detail["actor_note"] = resolution.note
+        await self._emit(
+            guild,
+            config,
+            audit_service.LogEvent(
+                event_type="thread_create",
+                actor_id=resolution.actor_id,
+                actor_name=resolution.actor_name,
+                target_id=thread.id,
+                target_name=thread.name,
+                channel_id=getattr(thread, "parent_id", None),
+                detail=detail,
+            ),
+        )
+
+    @commands.Cog.listener()
+    async def on_thread_delete(self, thread: discord.Thread) -> None:
+        guild = thread.guild
+        config = await self._category_config(guild, "thread")
+        if config is None or not self._thread_monitored(config, thread):
+            return
+        moment = datetime.now(UTC)
+        resolution = await self._resolve_actor(
+            guild, discord.AuditLogAction.thread_delete, thread.id, happened_at=moment
+        )
+        detail: dict[str, Any] = {"kind": self._thread_kind(thread)}
+        if resolution.note:
+            detail["actor_note"] = resolution.note
+        await self._emit(
+            guild,
+            config,
+            audit_service.LogEvent(
+                event_type="thread_delete",
+                actor_id=resolution.actor_id,
+                actor_name=resolution.actor_name,
+                target_id=thread.id,
+                target_name=thread.name,
+                channel_id=getattr(thread, "parent_id", None),
+                detail=detail,
+            ),
+        )
+
+    @commands.Cog.listener()
+    async def on_thread_update(self, before: discord.Thread, after: discord.Thread) -> None:
+        guild = after.guild
+        config = await self._category_config(guild, "thread")
+        if config is None or not self._thread_monitored(config, after):
+            return
+        changes = _thread_changes(before, after)
+        if not changes:
+            return
+        moment = datetime.now(UTC)
+        resolution = await self._resolve_actor(
+            guild, discord.AuditLogAction.thread_update, after.id, happened_at=moment
+        )
+        detail: dict[str, Any] = {"changes": changes}
+        if resolution.note:
+            detail["actor_note"] = resolution.note
+        await self._emit(
+            guild,
+            config,
+            audit_service.LogEvent(
+                event_type="thread_update",
+                actor_id=resolution.actor_id,
+                actor_name=resolution.actor_name,
+                target_id=after.id,
+                target_name=after.name,
+                channel_id=getattr(after, "parent_id", None),
+                detail=detail,
+            ),
+        )
+
+    # -- 絵文字・スタンプ -----------------------------------------------------
+    @commands.Cog.listener()
+    async def on_guild_emojis_update(
+        self, guild: discord.Guild, before: list[discord.Emoji], after: list[discord.Emoji]
+    ) -> None:
+        config = await self._category_config(guild, "emoji")
+        if config is None:
+            return
+        moment = datetime.now(UTC)
+        before_map = {getattr(emoji, "id", None): emoji for emoji in before}
+        after_map = {getattr(emoji, "id", None): emoji for emoji in after}
+        for emoji_id, emoji in after_map.items():
+            if emoji_id is None:
+                continue
+            if emoji_id not in before_map:
+                resolution = await self._resolve_actor(
+                    guild, discord.AuditLogAction.emoji_create, emoji_id, happened_at=moment
+                )
+                detail: dict[str, Any] = {}
+                if resolution.note:
+                    detail["actor_note"] = resolution.note
+                await self._emit(
+                    guild,
+                    config,
+                    audit_service.LogEvent(
+                        event_type="emoji_create",
+                        actor_id=resolution.actor_id,
+                        actor_name=resolution.actor_name,
+                        target_id=emoji_id,
+                        target_name=str(getattr(emoji, "name", "")),
+                        detail=detail,
+                    ),
+                )
+                continue
+            changes = _emoji_changes(before_map[emoji_id], emoji)
+            if not changes:
+                continue
+            resolution = await self._resolve_actor(
+                guild, discord.AuditLogAction.emoji_update, emoji_id, happened_at=moment
+            )
+            detail = {"changes": changes}
+            if resolution.note:
+                detail["actor_note"] = resolution.note
+            await self._emit(
+                guild,
+                config,
+                audit_service.LogEvent(
+                    event_type="emoji_update",
+                    actor_id=resolution.actor_id,
+                    actor_name=resolution.actor_name,
+                    target_id=emoji_id,
+                    target_name=str(getattr(emoji, "name", "")),
+                    detail=detail,
+                ),
+            )
+        for emoji_id, emoji in before_map.items():
+            if emoji_id is None or emoji_id in after_map:
+                continue
+            resolution = await self._resolve_actor(
+                guild, discord.AuditLogAction.emoji_delete, emoji_id, happened_at=moment
+            )
+            detail = {}
+            if resolution.note:
+                detail["actor_note"] = resolution.note
+            await self._emit(
+                guild,
+                config,
+                audit_service.LogEvent(
+                    event_type="emoji_delete",
+                    actor_id=resolution.actor_id,
+                    actor_name=resolution.actor_name,
+                    target_id=emoji_id,
+                    target_name=str(getattr(emoji, "name", "")),
+                    detail=detail,
+                ),
+            )
+
+    @commands.Cog.listener()
+    async def on_guild_stickers_update(
+        self, guild: discord.Guild, before: list[discord.GuildSticker], after: list[discord.GuildSticker]
+    ) -> None:
+        config = await self._category_config(guild, "emoji")
+        if config is None:
+            return
+        moment = datetime.now(UTC)
+        before_map = {getattr(sticker, "id", None): sticker for sticker in before}
+        after_map = {getattr(sticker, "id", None): sticker for sticker in after}
+        for sticker_id, sticker in after_map.items():
+            if sticker_id is None:
+                continue
+            if sticker_id not in before_map:
+                resolution = await self._resolve_actor(
+                    guild, discord.AuditLogAction.sticker_create, sticker_id, happened_at=moment
+                )
+                detail: dict[str, Any] = {}
+                if resolution.note:
+                    detail["actor_note"] = resolution.note
+                await self._emit(
+                    guild,
+                    config,
+                    audit_service.LogEvent(
+                        event_type="sticker_create",
+                        actor_id=resolution.actor_id,
+                        actor_name=resolution.actor_name,
+                        target_id=sticker_id,
+                        target_name=str(getattr(sticker, "name", "")),
+                        detail=detail,
+                    ),
+                )
+                continue
+            changes = _sticker_changes(before_map[sticker_id], sticker)
+            if not changes:
+                continue
+            resolution = await self._resolve_actor(
+                guild, discord.AuditLogAction.sticker_update, sticker_id, happened_at=moment
+            )
+            detail = {"changes": changes}
+            if resolution.note:
+                detail["actor_note"] = resolution.note
+            await self._emit(
+                guild,
+                config,
+                audit_service.LogEvent(
+                    event_type="sticker_update",
+                    actor_id=resolution.actor_id,
+                    actor_name=resolution.actor_name,
+                    target_id=sticker_id,
+                    target_name=str(getattr(sticker, "name", "")),
+                    detail=detail,
+                ),
+            )
+        for sticker_id, sticker in before_map.items():
+            if sticker_id is None or sticker_id in after_map:
+                continue
+            resolution = await self._resolve_actor(
+                guild, discord.AuditLogAction.sticker_delete, sticker_id, happened_at=moment
+            )
+            detail = {}
+            if resolution.note:
+                detail["actor_note"] = resolution.note
+            await self._emit(
+                guild,
+                config,
+                audit_service.LogEvent(
+                    event_type="sticker_delete",
+                    actor_id=resolution.actor_id,
+                    actor_name=resolution.actor_name,
+                    target_id=sticker_id,
+                    target_name=str(getattr(sticker, "name", "")),
+                    detail=detail,
+                ),
+            )
+
+    # -- 招待 ---------------------------------------------------------------
+    async def _record_invite(self, invite: discord.Invite, *, created: bool) -> None:
+        raw_guild = invite.guild
+        # 招待のギルドはキャッシュ外だと PartialInviteGuild のことがある（`unavailable` を持たない）。
+        if raw_guild is None or not hasattr(raw_guild, "unavailable"):
+            return
+        guild = cast("discord.Guild", raw_guild)
+        config = await self._category_config(guild, "invite")
+        if config is None:
+            return
+        channel_id = getattr(getattr(invite, "channel", None), "id", None)
+        if channel_id is not None and not config.monitors_channel(channel_id):
+            return
+        code = getattr(invite, "code", None)
+        if not code:
+            return
+        moment = datetime.now(UTC)
+        action = discord.AuditLogAction.invite_create if created else discord.AuditLogAction.invite_delete
+        resolution = await self._resolve_actor(guild, action, None, code=str(code), happened_at=moment)
+        detail: dict[str, Any] = {"code": str(code)}
+        if resolution.note:
+            detail["actor_note"] = resolution.note
+        await self._emit(
+            guild,
+            config,
+            audit_service.LogEvent(
+                event_type="invite_create" if created else "invite_delete",
+                actor_id=resolution.actor_id,
+                actor_name=resolution.actor_name,
+                channel_id=channel_id,
+                detail=detail,
+            ),
+        )
+
+    @commands.Cog.listener()
+    async def on_invite_create(self, invite: discord.Invite) -> None:
+        await self._record_invite(invite, created=True)
+
+    @commands.Cog.listener()
+    async def on_invite_delete(self, invite: discord.Invite) -> None:
+        await self._record_invite(invite, created=False)
+
+    # -- 予定イベント ---------------------------------------------------------
+    @commands.Cog.listener()
+    async def on_scheduled_event_create(self, event: discord.ScheduledEvent) -> None:
+        guild = event.guild
+        if guild is None:
+            return
+        config = await self._category_config(guild, "scheduled_event")
+        if config is None:
+            return
+        moment = datetime.now(UTC)
+        resolution = await self._resolve_actor(
+            guild, discord.AuditLogAction.scheduled_event_create, event.id, happened_at=moment
+        )
+        detail = _scheduled_event_detail(event)
+        if resolution.note:
+            detail["actor_note"] = resolution.note
+        await self._emit(
+            guild,
+            config,
+            audit_service.LogEvent(
+                event_type="scheduled_event_create",
+                actor_id=resolution.actor_id,
+                actor_name=resolution.actor_name,
+                target_id=event.id,
+                target_name=event.name,
+                detail=detail,
+            ),
+        )
+
+    @commands.Cog.listener()
+    async def on_scheduled_event_update(self, before: discord.ScheduledEvent, after: discord.ScheduledEvent) -> None:
+        guild = after.guild
+        if guild is None:
+            return
+        config = await self._category_config(guild, "scheduled_event")
+        if config is None:
+            return
+        changes = _scheduled_event_changes(before, after)
+        if not changes:
+            return
+        moment = datetime.now(UTC)
+        resolution = await self._resolve_actor(
+            guild, discord.AuditLogAction.scheduled_event_update, after.id, happened_at=moment
+        )
+        detail: dict[str, Any] = {"changes": changes}
+        if resolution.note:
+            detail["actor_note"] = resolution.note
+        await self._emit(
+            guild,
+            config,
+            audit_service.LogEvent(
+                event_type="scheduled_event_update",
+                actor_id=resolution.actor_id,
+                actor_name=resolution.actor_name,
+                target_id=after.id,
+                target_name=after.name,
+                detail=detail,
+            ),
+        )
+
+    @commands.Cog.listener()
+    async def on_scheduled_event_delete(self, event: discord.ScheduledEvent) -> None:
+        guild = event.guild
+        if guild is None:
+            return
+        config = await self._category_config(guild, "scheduled_event")
+        if config is None:
+            return
+        moment = datetime.now(UTC)
+        resolution = await self._resolve_actor(
+            guild, discord.AuditLogAction.scheduled_event_delete, event.id, happened_at=moment
+        )
+        detail = _scheduled_event_detail(event)
+        if resolution.note:
+            detail["actor_note"] = resolution.note
+        await self._emit(
+            guild,
+            config,
+            audit_service.LogEvent(
+                event_type="scheduled_event_delete",
+                actor_id=resolution.actor_id,
+                actor_name=resolution.actor_name,
+                target_id=event.id,
+                target_name=event.name,
+                detail=detail,
+            ),
+        )
+
     # -- 設定コマンド ---------------------------------------------------------
     async def _defer(self, ctx: commands.Context) -> None:
         """スラッシュ実行は 3 秒ルールに間に合わせるため、DB・送信の前に応答を保留する。"""
@@ -1063,6 +1796,14 @@ class AuditLogging(commands.Cog):
             if config.record_content
             else "OFF（以後のイベントはメタ情報のみ。本文は保存も送信もしない）",
             inline=True,
+        )
+        field(
+            embed,
+            "追加で記録する種別",
+            audit_service.describe_event_categories(config.event_categories)
+            if config.event_categories
+            else "なし（既定）",
+            inline=False,
         )
         field(embed, "保持期間", f"{config.retention_days} 日（1〜30 日）", inline=True)
         if config.updated_at:
@@ -1337,6 +2078,97 @@ class AuditLogging(commands.Cog):
             await ctx.send(embed=info_embed("除外されていません", f"{channel.mention} は監視対象です。"))
             return
         await self._save(ctx, exclude_remove=channel.id)
+
+    @group_command(
+        logging_group,
+        name="categories",
+        description="追加で記録するイベント種別（ボイス・スレッド・絵文字・招待など）の ON/OFF を表示します。",
+    )
+    @commands.guild_only()
+    @commands.has_guild_permissions(administrator=True)
+    async def categories_command(self, ctx: commands.Context) -> None:
+        await self._defer(ctx)
+        if ctx.guild is None:
+            return
+        config = await audit_service.get_config(self.bot.db, ctx.guild.id)
+        await ctx.send(embed=self._categories_embed(config))
+
+    def _categories_embed(self, config: audit_service.LoggingConfig) -> discord.Embed:
+        embed = info_embed(
+            "🗂️ 追加で記録するイベント種別",
+            "削除・編集・参加・処罰・構成変更に加えて記録する種別です。既定はすべて OFF で、"
+            "ON にした種別だけを記録します（本体が ON のときのみ）。",
+        )
+        for category in audit_service.EVENT_CATEGORIES:
+            field(
+                embed,
+                audit_service.EVENT_CATEGORY_LABELS[category],
+                "ON" if config.category_enabled(category) else "OFF",
+                inline=True,
+            )
+        return embed
+
+    @group_command(
+        logging_group,
+        name="category",
+        description="追加で記録するイベント種別（ボイス・スレッド・絵文字・招待など）を ON/OFF にします。",
+    )
+    @app_commands.describe(
+        category="切り替えるイベント種別",
+        state="on で ON、off で OFF（省略すると現在と逆）",
+    )
+    @app_commands.choices(
+        category=[
+            app_commands.Choice(name=label, value=category)
+            for category, label in audit_service.EVENT_CATEGORY_LABELS.items()
+        ],
+        state=toggle_state_choices(),
+    )
+    @commands.guild_only()
+    @commands.has_guild_permissions(administrator=True)
+    async def category_command(self, ctx: commands.Context, category: str, state: str | None = None) -> None:
+        await self._defer(ctx)
+        if ctx.guild is None:
+            return
+        key = str(category).strip().lower()
+        if key not in audit_service.EVENT_CATEGORY_LABELS:
+            await ctx.send(
+                embed=error_embed(
+                    "種別が不正です",
+                    "指定できる種別は "
+                    + "、".join(f"`{name}`（{label}）" for name, label in audit_service.EVENT_CATEGORY_LABELS.items())
+                    + " です。",
+                )
+            )
+            return
+        try:
+            target = parse_toggle_state(state)
+        except ValueError as exc:
+            await ctx.send(embed=error_embed("切り替えできません", str(exc)))
+            return
+        async with self._guild_lock(ctx.guild.id):
+            current = await audit_service.get_config(self.bot.db, ctx.guild.id)
+            enabled_now = current.category_enabled(key)
+            new_value = (not enabled_now) if target is None else target
+            result = None
+            if new_value != enabled_now:
+                categories = [name for name in current.event_categories if name != key]
+                if new_value:
+                    categories.append(key)
+                result = await self._save_locked(ctx, event_categories=categories)
+        label = audit_service.EVENT_CATEGORY_LABELS[key]
+        if new_value == enabled_now:
+            await ctx.send(
+                embed=info_embed("変更はありません", f"{label} は **{'ON' if enabled_now else 'OFF'}** のままです。")
+            )
+            return
+        if result is None:
+            return
+        old, new, changes = result
+        # 保存した一覧に実際に反映されたかを確かめ、応答の文言を保存結果に合わせる。
+        applied = new.category_enabled(key)
+        note = f"{label}: {'OFF → ON' if applied else 'ON → OFF'}"
+        await self._finish_save(ctx, old, new, changes, change_note=note)
 
     @group_command(logging_group, name="test", description="ログ送信先へテスト用の記録を 1 件送ります。")
     @commands.guild_only()
