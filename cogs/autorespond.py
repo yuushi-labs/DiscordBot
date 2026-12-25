@@ -30,6 +30,7 @@ from cogs.ui import (
     group_command,
     hybrid_group,
     info_embed,
+    member_is_moderator,
     moderator_only,
     parse_toggle_state,
     personal_reply,
@@ -39,6 +40,7 @@ from cogs.ui import (
 )
 from services import autoresponder, ngword
 from services import logging as audit_service
+from services.guild_settings import GuildSettings
 from services.guild_settings import get_settings as get_guild_settings
 from services.revision import RevisionConflict
 
@@ -73,8 +75,11 @@ class _GuildCache:
     expires_at: float
     settings: autoresponder.AutoresponderSettings
     rules: list[autoresponder.AutoresponderRule] = field(default_factory=list)
+    ngword_settings: ngword.NgwordSettings | None = None
     ngword_entries: list[ngword.NgwordEntry] = field(default_factory=list)
-    dry_run: bool = False
+    guild_settings: GuildSettings | None = None
+    # 読み込みに失敗した判定結果（安全側で返信しない）。キャッシュには保存しない。
+    lookup_failed: bool = False
 
 
 def _id_list_mentions(ids: list[int], *, kind: str, limit: int = 10) -> str:
@@ -123,39 +128,54 @@ class Autoresponder(commands.Cog):
         rules = await autoresponder.list_rules(self.bot.db, int(guild_id))
         try:
             guild_settings = await get_guild_settings(self.bot.db, int(guild_id))
-            dry_run = bool(guild_settings.dry_run)
         except Exception:
+            # 判断に使う設定を読めないときは自動応答しない（安全側）。失敗をキャッシュしない。
             logger.exception("自動応答の判定でギルド設定を読めませんでした guild=%s", guild_id)
-            dry_run = True  # 判断できないときは送信しない（安全側）
+            return _GuildCache(expires_at=now, settings=settings, rules=rules, lookup_failed=True)
         ngword_entries: list[ngword.NgwordEntry] = []
+        ngword_settings: ngword.NgwordSettings | None = None
         try:
             ngword_settings = await ngword.get_settings(self.bot.db, int(guild_id))
             if ngword_settings.enabled:
                 ngword_entries = await ngword.list_entries(self.bot.db, int(guild_id))
         except Exception:
+            # NGワードとの競合回避を判定できないときは自動応答しない（安全側）。失敗をキャッシュしない。
             logger.exception("自動応答の判定で NGワード設定を読めませんでした guild=%s", guild_id)
+            return _GuildCache(
+                expires_at=now,
+                settings=settings,
+                rules=rules,
+                guild_settings=guild_settings,
+                lookup_failed=True,
+            )
         entry = _GuildCache(
             expires_at=now + CACHE_TTL_SECONDS,
             settings=settings,
             rules=rules,
+            ngword_settings=ngword_settings,
             ngword_entries=ngword_entries,
-            dry_run=dry_run,
+            guild_settings=guild_settings,
         )
         self._store_cache(guild_id, entry)
         return entry
 
-    def _cooldown_blocks(self, rule_id: int, channel_id: int, user_id: int, cooldown: int, now: float) -> bool:
-        """クールダウン中なら `True`。初回はここで記録してから `False` を返す。"""
+    def _cooldown_blocks(
+        self, rule_id: int, channel_id: int, user_id: int, cooldown: int, now: float
+    ) -> tuple[bool, tuple[tuple[str, int, int], ...]]:
+        """クールダウン中なら `(True, keys)`。初回はここで予約して `(False, keys)` を返す。
+
+        返信に失敗したとき・ドライラン・空の本文のときは `_release_cooldown()` で予約を外し、
+        失敗した返信が後続のメッセージをクールダウンの間抑え込まないようにする。
+        """
+        keys = (("channel", rule_id, channel_id), ("user", rule_id, user_id))
         if cooldown <= 0:
-            return False
-        channel_key = ("channel", rule_id, channel_id)
-        user_key = ("user", rule_id, user_id)
-        for key in (channel_key, user_key):
+            return False, keys
+        for key in keys:
             last = self._cooldowns.get(key)
             if last is not None and now - last < cooldown:
-                return True
-        self._cooldowns[channel_key] = now
-        self._cooldowns[user_key] = now
+                return True, keys
+        for key in keys:
+            self._cooldowns[key] = now
         if len(self._cooldowns) > MAX_COOLDOWN_ENTRIES:
             cutoff = now - autoresponder.MAX_COOLDOWN_SECONDS
             for old_key in [k for k, v in self._cooldowns.items() if v <= cutoff]:
@@ -165,7 +185,43 @@ class Autoresponder(commands.Cog):
                 oldest = sorted(self._cooldowns.items(), key=lambda item: item[1])[:overflow]
                 for old_key, _ in oldest:
                     self._cooldowns.pop(old_key, None)
-        return False
+        return False, keys
+
+    def _release_cooldown(self, keys: tuple[tuple[str, int, int], ...], now: float) -> None:
+        """この処理で予約したクールダウンだけを外す（別の処理が更新した記録は消さない）。"""
+        for key in keys:
+            if self._cooldowns.get(key) == now:
+                self._cooldowns.pop(key, None)
+
+    def _ngword_suppresses(
+        self,
+        entry: _GuildCache,
+        author: discord.Member,
+        role_ids: set[int],
+        content: str,
+        *,
+        channel_id: int,
+        parent_id: int | None,
+    ) -> bool:
+        """NGワードフィルタがこの投稿に実際に適用され、一致するときだけ `True`。
+
+        NGワード側の除外チャンネル（スレッドは親）・除外ロール・管理者/Mod ロール・
+        荒らし対策の除外ロールの投稿では NGワードフィルタは何もしないため、
+        自動応答も抑し込めない。
+        """
+        ns = entry.ngword_settings
+        if ns is None or not ns.enabled or not entry.ngword_entries:
+            return False
+        if channel_id in ns.excluded_channel_set or (parent_id is not None and parent_id in ns.excluded_channel_set):
+            return False
+        if role_ids & ns.excluded_role_set:
+            return False
+        gs = entry.guild_settings
+        if gs is None:
+            return False
+        if role_ids & gs.exempt_role_set or member_is_moderator(author, gs):
+            return False
+        return ngword.match_entries(entry.ngword_entries, content) is not None
 
     # -- 詳細監査ログ ---------------------------------------------------------
     async def _record_event(
@@ -243,6 +299,9 @@ class Autoresponder(commands.Cog):
         parent_id = raw_parent if isinstance(raw_parent, int) else None
 
         entry = await self._cache_entry(guild.id)
+        if entry.lookup_failed:
+            # 判断に使う設定・NGワードを読めなかったときは自動応答しない（安全側）。
+            return
         settings = entry.settings
         if not settings.enabled or not entry.rules:
             return
@@ -253,17 +312,22 @@ class Autoresponder(commands.Cog):
         role_ids = {role.id for role in author.roles}
         if autoresponder.author_blocked(settings, role_ids):
             return
-        # NGワードに一致する投稿には自動応答しない（荒らし対策の削除・警告と競合させない）。
-        if entry.ngword_entries and ngword.match_entries(entry.ngword_entries, message.content) is not None:
+        # NGワードフィルタがこの投稿に適用され、一致する場合は自動応答しない（削除・警告と競合させない）。
+        if self._ngword_suppresses(
+            entry, author, role_ids, message.content, channel_id=channel_id, parent_id=parent_id
+        ):
             return
         rule = autoresponder.find_match(entry.rules, message.content)
         if rule is None:
             return
         now = _monotonic()
-        if self._cooldown_blocks(rule.id, channel_id, author.id, settings.cooldown_seconds, now):
+        blocked, cooldown_keys = self._cooldown_blocks(rule.id, channel_id, author.id, settings.cooldown_seconds, now)
+        if blocked:
             return
-        if entry.dry_run:
-            # 全体ドライラン中は送信しない（詳細監査ログが ON なら記録だけ残す）。
+        dry_run = True if entry.guild_settings is None else bool(entry.guild_settings.dry_run)
+        if dry_run:
+            # 全体ドライラン中は送信しない（詳細監査ログが ON なら記録だけ残す）。クールダウンは消費しない。
+            self._release_cooldown(cooldown_keys, now)
             await self._record_event(
                 guild.id,
                 event_type="autoresponder_dry_run",
@@ -286,6 +350,7 @@ class Autoresponder(commands.Cog):
             channel=getattr(message.channel, "mention", "チャンネル"),
         )
         if not content:
+            self._release_cooldown(cooldown_keys, now)
             return
         try:
             await message.reply(
@@ -294,6 +359,8 @@ class Autoresponder(commands.Cog):
                 allowed_mentions=discord.AllowedMentions.none(),
             )
         except discord.HTTPException:
+            # 返信に失敗した場合はクールダウンを消費せず、後続のメッセージで再試行できるようにする。
+            self._release_cooldown(cooldown_keys, now)
             logger.warning("自動応答の返信に失敗しました guild=%s channel=%s rule=%s", guild.id, channel_id, rule.id)
             return
         try:
@@ -363,8 +430,8 @@ class Autoresponder(commands.Cog):
         embed.add_field(
             name="使い方",
             value=(
-                "`/autorespond add トリガー 返信本文 [種別]` で追加、`/autorespond list` で一覧、"
-                "`/autorespond remove 番号` で削除、`/autorespond toggle on` で有効化します。\n"
+                "`/autorespond add 種別 トリガー 返信本文` で追加（種別: contains / exact / startswith / regex）、"
+                "`/autorespond list` で一覧、`/autorespond remove 番号` で削除、`/autorespond toggle on` で有効化します。\n"
                 "返信本文では `{user}` `{mention}` `{server}` `{channel}` が使えます。メンションは飛びません。"
             ),
             inline=False,
@@ -448,9 +515,9 @@ class Autoresponder(commands.Cog):
 
     @group_command(autorespond_group, name="add", description="キーワード自動応答のルールを追加します。")
     @app_commands.describe(
+        trigger_type="トリガー種別（部分一致 / 完全一致 / 前方一致 / 正規表現）",
         trigger="トリガー（一致させたい語句・正規表現。1〜100 文字）",
         reply="一致したときに返信する本文（1800 文字まで・{user} などの変数可）",
-        trigger_type="トリガー種別（部分一致 / 完全一致 / 前方一致 / 正規表現）",
     )
     @app_commands.choices(trigger_type=TRIGGER_TYPE_CHOICES)
     @commands.guild_only()
@@ -459,10 +526,10 @@ class Autoresponder(commands.Cog):
     async def autorespond_add(
         self,
         ctx: commands.Context,
+        trigger_type: str,
         trigger: str,
         *,
         reply: str,
-        trigger_type: str = autoresponder.TRIGGER_CONTAINS,
     ) -> None:
         guild = ctx.guild
         assert guild is not None
@@ -554,7 +621,7 @@ class Autoresponder(commands.Cog):
         if not rules:
             embed.add_field(
                 name="ルールなし",
-                value="`/autorespond add トリガー 返信本文 [種別]` で追加できます。",
+                value="`/autorespond add 種別 トリガー 返信本文` で追加できます（種別: contains / exact / startswith / regex）。",
                 inline=False,
             )
         for rule in rules[:25]:
@@ -828,15 +895,21 @@ class Autoresponder(commands.Cog):
             parent_id=parent_id if isinstance(parent_id, int) else None,
         )
         rule: autoresponder.AutoresponderRule | None = result["rule"]
+        disabled_rule: autoresponder.AutoresponderRule | None = result["disabled_rule"]
         embed = info_embed("自動応答の判定テスト")
-        if rule is None:
+        if rule is None and disabled_rule is not None:
+            embed.description = (
+                f"無効（OFF）のルールに一致しました: #{disabled_rule.id}（{disabled_rule.type_label}）"
+                f"`{_clip(disabled_rule.trigger, 100)}`"
+            )
+            embed.add_field(name="返信本文", value=_clip(disabled_rule.reply, 1024), inline=False)
+            embed.add_field(name="動作", value="このルールは無効（OFF）です。有効にすると返信します。", inline=False)
+        elif rule is None:
             embed.description = "一致しませんでした。"
         else:
             embed.description = f"一致しました: #{rule.id}（{rule.type_label}）`{_clip(rule.trigger, 100)}`"
             embed.add_field(name="返信本文", value=_clip(rule.reply, 1024), inline=False)
-            if not rule.enabled:
-                note = "このルールは無効（OFF）です。"
-            elif not settings.enabled:
+            if not settings.enabled:
                 note = "自動応答は無効（OFF）のため、実際には返信しません。"
             elif result["channel_excluded"]:
                 note = "このチャンネルは除外チャンネルのため、実際には返信しません。"

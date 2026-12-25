@@ -212,7 +212,7 @@ def create_router(deps: WebDeps) -> APIRouter:
                             "excluded_channel_ids": list(current.excluded_channel_ids),
                             "required_role_ids": list(current.required_role_ids),
                         },
-                        "changes": fields,
+                        # 実際に変化した項目だけをサービス側で `changes` に埋める。
                     },
                 },
                 expected_revision=revision,
@@ -436,6 +436,7 @@ def create_router(deps: WebDeps) -> APIRouter:
         guild_settings_row = await guild_settings.get_settings(database, guild_id)
         result = autoresponder_service.preview(settings, rules, text)
         rule = result["rule"]
+        disabled_rule = result["disabled_rule"]
         test_result: dict[str, Any] = {
             "matched": rule is not None,
             "rule_id": rule.id if rule is not None else None,
@@ -443,9 +444,13 @@ def create_router(deps: WebDeps) -> APIRouter:
             "rule_type_label": rule.type_label if rule is not None else "",
             "trigger": rule.trigger if rule is not None else None,
             "reply": rule.reply if rule is not None else None,
-            "rule_enabled": bool(rule.enabled) if rule is not None else False,
             "enabled": settings.enabled,
             "dry_run": bool(guild_settings_row.dry_run),
+            "disabled_match": disabled_rule is not None,
+            "disabled_rule_id": disabled_rule.id if disabled_rule is not None else None,
+            "disabled_rule_type_label": disabled_rule.type_label if disabled_rule is not None else "",
+            "disabled_trigger": disabled_rule.trigger if disabled_rule is not None else None,
+            "disabled_reply": disabled_rule.reply if disabled_rule is not None else None,
             "normalized": result["normalized"],
             "regex_normalized": result["regex_normalized"],
         }

@@ -36,7 +36,7 @@ from datetime import UTC, datetime
 from functools import lru_cache
 from typing import Any
 
-from services import dashboard, ngword, tags, tuning
+from services import dashboard, ngword, tuning
 from services.database import Database
 from services.revision import RevisionConflict
 
@@ -66,6 +66,9 @@ MAX_RULES_PER_GUILD = 50
 MAX_TRIGGER_LENGTH = 100
 MIN_TRIGGER_LENGTH = 2
 MAX_REPLY_LENGTH = 1800
+# 変数展開後の返信本文の上限（Discord の 1 メッセージ 2000 文字）。超える分だけを切り詰める。
+MAX_RENDERED_REPLY_LENGTH = 2000
+_VARIABLE_RE = re.compile(r"\{(user|mention|server|channel)\}")
 # クールダウンの既定値と範囲（範囲外はクランプする）。
 DEFAULT_COOLDOWN_SECONDS = 10
 MIN_COOLDOWN_SECONDS = 0
@@ -234,31 +237,58 @@ def _compiled_regex(pattern: str) -> re.Pattern[str] | None:
         return None
 
 
-def matches_rule(rule: AutoresponderRule, content: str) -> bool:
-    """1 ルールがメッセージ本文に一致するか判定する。"""
+def _matches_normalized(rule: AutoresponderRule, plain_key: str | None, regex_text: str | None) -> bool:
+    """正規化済みの本文で 1 ルールの一致を判定する（本文は 1 メッセージにつき 1 回だけ正規化する）。"""
     if rule.trigger_type == TRIGGER_REGEX:
-        pattern = _compiled_regex(rule.match_key)
-        if pattern is None:
+        if regex_text is None:
             return False
-        return pattern.search(ngword.normalize_text(content).regex_text) is not None
-    key = normalize_plain(content)
-    if not key:
+        pattern = _compiled_regex(rule.match_key)
+        return pattern is not None and pattern.search(regex_text) is not None
+    if not plain_key:
         return False
     if rule.trigger_type == TRIGGER_EXACT:
-        return key == rule.match_key
+        return plain_key == rule.match_key
     if rule.trigger_type == TRIGGER_CONTAINS:
-        return rule.match_key in key
+        return rule.match_key in plain_key
     if rule.trigger_type == TRIGGER_STARTSWITH:
-        return key.startswith(rule.match_key)
+        return plain_key.startswith(rule.match_key)
     return False
 
 
+def _scan_text(content: str) -> str:
+    """照合に使う本文（NGワードと同じ上限で切り詰める）。"""
+    return str(content or "")[: ngword.MAX_SCAN_CHARS]
+
+
+def matches_rule(rule: AutoresponderRule, content: str) -> bool:
+    """1 ルールがメッセージ本文に一致するか判定する（有効/無効は問わない）。"""
+    text = _scan_text(content)
+    if not text:
+        return False
+    if rule.trigger_type == TRIGGER_REGEX:
+        return _matches_normalized(rule, None, ngword.normalize_text(text).regex_text)
+    return _matches_normalized(rule, normalize_plain(text), None)
+
+
 def find_match(rules: list[AutoresponderRule], content: str) -> AutoresponderRule | None:
-    """有効なルールを登録順に調べ、最初に一致した 1 件を返す（1 メッセージ 1 回）。"""
+    """有効なルールを登録順に調べ、最初に一致した 1 件を返す（1 メッセージ 1 回）。
+
+    本文の正規化は必要な種類（通常 / 正規表現）につきメッセージごとに 1 回だけ行う。
+    """
+    text = _scan_text(content)
+    if not text:
+        return None
+    plain_key: str | None = None
+    regex_text: str | None = None
     for rule in rules:
         if not rule.enabled:
             continue
-        if matches_rule(rule, content):
+        if rule.trigger_type == TRIGGER_REGEX:
+            if regex_text is None:
+                regex_text = ngword.normalize_text(text).regex_text
+        elif plain_key is None:
+            plain_key = normalize_plain(text)
+        if _matches_normalized(rule, plain_key, regex_text):
             return rule
     return None
 
@@ -271,8 +301,18 @@ def render_reply(
     server: str,
     channel: str,
 ) -> str:
-    """タグと同じ変数構文（`{user}` `{mention}` `{server}` `{channel}`）で本文を展開する。"""
-    return tags.render_variables(reply, user=user, mention=mention, server=server, channel=channel)
+    """タグと同じ変数構文（`{user}` `{mention}` `{server}` `{channel}`）で 1 回だけ本文を展開する。
+
+    展開後の本文は Discord の 1 メッセージ上限（2000 文字）に収める。未知の `{}` はそのまま残す。
+    """
+    replacements = {
+        "user": user,
+        "mention": mention,
+        "server": server,
+        "channel": channel,
+    }
+    rendered = _VARIABLE_RE.sub(lambda match: str(replacements.get(match.group(1), match.group(0))), reply or "")
+    return rendered[:MAX_RENDERED_REPLY_LENGTH]
 
 
 def channel_excluded(settings: AutoresponderSettings, *, channel_id: int | None, parent_id: int | None = None) -> bool:
@@ -441,11 +481,18 @@ async def update_settings(
                 if int(guild_id) in ids:
                     raise ValueError("@everyone は許可ロールに指定できません（役割を絞れません）。")
                 values[key] = ids
+        diff: dict[str, tuple[object, object]] = {}
+        for key, value in values.items():
+            before = getattr(current, key)
+            if before != value:
+                diff[key] = (before, value)
+        if not diff:
+            # 何も変わらない保存では revision も監査ログも進めない（他の管理者の編集中フォームを無意味に競合させない）。
+            if changes is not None:
+                changes.clear()
+            return current
         if changes is not None:
-            for key, value in values.items():
-                before = getattr(current, key)
-                if before != value:
-                    changes[key] = (before, value)
+            changes.update(diff)
         now = _now()
         actor = _actor_id(audit)
         updated_by = actor if actor is not None else current.updated_by
@@ -478,7 +525,14 @@ async def update_settings(
                 updated_by,
             ),
         )
-        await _write_audit(conn, guild_id, audit, "autoresponder.update")
+        # 監査記録の変更内容には、実際に変化した項目だけを入れる（送信されただけの未変更項目は含めない）。
+        audit_for_write = audit
+        raw_detail = audit.get("detail") if audit is not None else None
+        if audit is not None and isinstance(raw_detail, dict):
+            detail: dict[str, object] = dict(raw_detail)
+            detail["changes"] = {key: after for key, (_, after) in diff.items()}
+            audit_for_write = {**audit, "detail": detail}
+        await _write_audit(conn, guild_id, audit_for_write, "autoresponder.update")
     return AutoresponderSettings(
         guild_id=int(guild_id),
         enabled=bool(values["enabled"]),
@@ -630,6 +684,16 @@ async def update_rule(
             display, key = existing.trigger, existing.match_key
         new_reply = clean_reply(reply) if reply is not None else existing.reply
         new_enabled = _strict_bool(enabled) if enabled is not None else existing.enabled
+        unchanged = (
+            new_type == existing.trigger_type
+            and display == existing.trigger
+            and key == existing.match_key
+            and new_reply == existing.reply
+            and new_enabled == existing.enabled
+        )
+        if unchanged:
+            # 内容が同じ保存では revision も監査ログも進めない。
+            return existing
         if new_type != existing.trigger_type or key != existing.match_key:
             cursor = await conn.execute(
                 "SELECT 1 FROM autoresponder_rules WHERE guild_id = ? AND trigger_type = ? AND match_key = ? AND id != ?",
@@ -712,12 +776,26 @@ def preview(
     channel_id: int | None = None,
     parent_id: int | None = None,
 ) -> dict[str, Any]:
-    """判定テスト用: 現在の設定で一致するか調べる（実行者やドライランの状態は呼び出し側で表示する）。"""
+    """判定テスト用: 現在の設定で一致するか調べる（実行者やドライランの状態は呼び出し側で表示する）。
+
+    有効なルールが一致しなかった場合は、無効（OFF）のルールで最初に一致するものも
+    `disabled_rule` として返す（「無効になっているルールがある」ことを画面に出せるようにする）。
+    """
     rule = find_match(rules, content)
+    text = _scan_text(content)
+    disabled_rule = None
+    if rule is None:
+        for candidate in rules:
+            if candidate.enabled:
+                continue
+            if matches_rule(candidate, text):
+                disabled_rule = candidate
+                break
     return {
         "matched": rule is not None,
         "rule": rule,
+        "disabled_rule": disabled_rule,
         "channel_excluded": channel_excluded(settings, channel_id=channel_id, parent_id=parent_id),
-        "normalized": normalize_plain(content),
-        "regex_normalized": ngword.normalize_text(content).regex_text,
+        "normalized": normalize_plain(text),
+        "regex_normalized": ngword.normalize_text(text).regex_text,
     }

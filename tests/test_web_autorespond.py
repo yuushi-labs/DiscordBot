@@ -19,7 +19,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from services import autoresponder as autoresponder_service
-from services import bot_bridge
+from services import bot_bridge, guild_settings
 from services import logging as audit_service
 from services.database import Database
 from web.app import create_app
@@ -119,6 +119,18 @@ def _audit_actions(path: Path, guild_id: int = GOOD_GUILD) -> list[str]:
         rows = await cursor.fetchall()
         await cursor.close()
         return [str(row["action"]) for row in rows]
+
+    return _with_db(path, read)
+
+
+def _dashboard_audits(path: Path, guild_id: int = GOOD_GUILD) -> list[dict]:
+    async def read(db: Database) -> list[dict]:
+        cursor = await db.conn.execute(
+            "SELECT action, detail FROM dashboard_audit_logs WHERE guild_id = ? ORDER BY id ASC", (guild_id,)
+        )
+        rows = await cursor.fetchall()
+        await cursor.close()
+        return [{"action": str(row["action"]), "detail": json.loads(row["detail"] or "{}")} for row in rows]
 
     return _with_db(path, read)
 
@@ -252,6 +264,15 @@ def test_autorespond_settings_save_persists_and_audits(seeded, snapshot):  # noq
         changes = "\n".join(events[0]["detail"]["changes"])
         assert "有効/無効: OFF → ON" in changes
         assert "クールダウン（秒）: 10 → 30" in changes
+        # ダッシュボード監査ログの changes には実際に変化した項目だけが入る。
+        audits = _dashboard_audits(seeded)
+        assert audits[-1]["detail"]["changes"] == {
+            "enabled": True,
+            "cooldown_seconds": 30,
+            "excluded_role_ids": [MUTED_ROLE],
+            "excluded_channel_ids": [GENERAL_CHANNEL],
+            "required_role_ids": [SAFE_ROLE],
+        }
 
         # 画面に保存後の状態が出る。
         page = client.get(f"/guilds/{GOOD_GUILD}/autorespond")
@@ -265,7 +286,9 @@ def test_autorespond_settings_save_persists_and_audits(seeded, snapshot):  # noq
                 "csrf": me["csrf"],
                 "revision": str(settings.revision),
                 "cooldown_seconds": "5",
+                "excluded_role_ids": [str(MUTED_ROLE)],
                 "excluded_channel_ids": [str(PRIVATE_CHANNEL)],
+                "required_role_ids": [str(SAFE_ROLE)],
             },
             follow_redirects=False,
         )
@@ -274,7 +297,40 @@ def test_autorespond_settings_save_persists_and_audits(seeded, snapshot):  # noq
         assert updated.enabled is False
         assert updated.cooldown_seconds == 5
         assert updated.excluded_channel_ids == [PRIVATE_CHANNEL]
-        assert updated.excluded_role_ids == []  # 送らなかったので空（未選択の扱い）
+        assert updated.excluded_role_ids == [MUTED_ROLE]
+        assert updated.required_role_ids == [SAFE_ROLE]
+        events = _audit_events(seeded)
+        assert len(events) == 2
+        second_lines = "\n".join(events[1]["detail"]["changes"])
+        assert "有効/無効: ON → OFF" in second_lines
+        assert "クールダウン（秒）: 30 → 5" in second_lines
+        assert "除外チャンネル" in second_lines
+        # 未変更の項目は詳細監査ログにもダッシュボード監査ログにも入らない。
+        assert "除外ロール" not in second_lines
+        assert "許可ロール" not in second_lines
+        audits = _dashboard_audits(seeded)
+        assert set(audits[-1]["detail"]["changes"]) == {"enabled", "cooldown_seconds", "excluded_channel_ids"}
+
+        # 内容が同じ保存では revision も監査ログも進まない。
+        before_revision = updated.revision
+        before_actions = _audit_actions(seeded)
+        noop = client.post(
+            f"/guilds/{GOOD_GUILD}/autorespond/settings",
+            data={
+                "csrf": me["csrf"],
+                "revision": str(before_revision),
+                "cooldown_seconds": "5",
+                "excluded_role_ids": [str(MUTED_ROLE)],
+                "excluded_channel_ids": [str(PRIVATE_CHANNEL)],
+                "required_role_ids": [str(SAFE_ROLE)],
+            },
+            follow_redirects=False,
+        )
+        assert noop.status_code == 302 and "saved=1" in noop.headers["location"]
+        assert _get_settings(seeded).revision == before_revision
+        assert _audit_actions(seeded) == before_actions
+        assert len(_audit_events(seeded)) == len(events)
+        assert len(_dashboard_audits(seeded)) == len(audits)
 
 
 def test_autorespond_settings_rejects_everyone_invalid_and_stale_revision(seeded, snapshot):  # noqa: F811
@@ -503,6 +559,34 @@ def test_autorespond_test_endpoint_renders_without_saving_input(seeded, snapshot
         assert "一致しました" in matched.text
         assert "申請方法" in matched.text
         assert "自動応答は無効（OFF）のため" in matched.text
+        assert "実行時の条件によって返信しないことがあります" not in matched.text  # OFF のときは出さない
+
+        # 有効・ドライラン OFF のときは「一致するが実行時の条件で返信しないことがある」と案内する。
+        _with_db(seeded, lambda db: autoresponder_service.update_settings(db, GOOD_GUILD, enabled=True))
+        _with_db(seeded, lambda db: guild_settings.update_settings(db, GOOD_GUILD, dry_run=False))
+        live = client.post(
+            f"/guilds/{GOOD_GUILD}/autorespond/test",
+            data={"csrf": me["csrf"], "text": "申請方法を教えて"},
+        )
+        assert live.status_code == 200
+        assert "実行時の条件によって返信しないことがあります" in live.text
+
+        # 無効（OFF）のルールにだけ一致する場合は、そのことを案内する。
+        rules = _rules(seeded)
+        current = _get_settings(seeded)
+        _with_db(
+            seeded,
+            lambda db: autoresponder_service.update_rule(
+                db, GOOD_GUILD, rules[0].id, enabled=False, expected_revision=current.revision
+            ),
+        )
+        disabled = client.post(
+            f"/guilds/{GOOD_GUILD}/autorespond/test",
+            data={"csrf": me["csrf"], "text": "申請方法を教えて"},
+        )
+        assert disabled.status_code == 200
+        assert "無効（OFF）のルールに一致しました" in disabled.text
+        assert "有効にすると返信します" in disabled.text
 
         no_match = client.post(
             f"/guilds/{GOOD_GUILD}/autorespond/test",

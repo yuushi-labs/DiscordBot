@@ -1216,7 +1216,7 @@
 | `/autorespond` | ハイブリッド | 管理者/Mod | 状態と使い方の案内（サブコマンドなしと同じ） | なし |
 | `/autorespond status` | ハイブリッド | 管理者/Mod | 有効/無効・ルール数・返信回数・クールダウン・除外/許可ロール・ドライラン状態を表示 | なし |
 | `/autorespond toggle` | ハイブリッド | `manage_guild` | ON / OFF を切り替え | `state`（任意・on/off） |
-| `/autorespond add` | ハイブリッド | `manage_guild` | ルールを追加（1〜100 文字・重複不可・50 件まで） | `trigger` `reply` `trigger_type`（任意・contains/exact/startswith/regex） |
+| `/autorespond add` | ハイブリッド | `manage_guild` | ルールを追加（1〜100 文字・重複不可・50 件まで） | `trigger_type` `trigger` `reply` |
 | `/autorespond remove` | ハイブリッド | `manage_guild` | 番号を指定してルールを削除 | `rule_id` |
 | `/autorespond list` | ハイブリッド | 管理者/Mod | 登録ルールの一覧（実行した人だけに表示） | なし |
 | `/autorespond cooldown` | ハイブリッド | `manage_guild` | クールダウン秒数を設定（0〜3600・範囲外はクランプ） | `seconds` |
@@ -1228,8 +1228,8 @@
 
 なし。
 
-- 返信本文の `{user}` `{mention}` `{server}` `{channel}` はタグと同じ変数構文で展開される（`services/tags.render_variables`・1800 文字）。
-- プレフィックス実行の `add` は `trigger` のあとに続く文を `reply` として受け取る（`trigger_type` は既定の `contains`）。種別を指定するときはスラッシュコマンドを使う。
+- 返信本文の `{user}` `{mention}` `{server}` `{channel}` は 1 回だけ展開される（展開後は Discord の 1 メッセージ上限 2000 文字に収める）。
+- `add` は `種別 トリガー 返信本文` の順で指定する（スラッシュは種別を選択肢から選び、プレフィックスも同じ順で打つ）。
 - `on_message` で例外が起きても他のリスナーを止めないよう捕捉してログに残す。返信の HTTP 失敗時はヒット数を増やさない。
 
 ## cogs/afk.py — AFK（離席中）

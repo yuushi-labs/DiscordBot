@@ -149,6 +149,20 @@ def test_find_match_returns_first_enabled_match_only():
     assert autoresponder.find_match([first], "無関係") is None
 
 
+def test_find_match_truncates_to_ngword_scan_limit_and_preview_reports_disabled_rule():
+    rule = _rule(1, trigger="申請方法")
+    # NGワードと同じ上限（2000 文字）で切るので、それより後ろの語には一致しない。
+    assert autoresponder.find_match([rule], "あ" * ngword.MAX_SCAN_CHARS + "申請方法") is None
+    assert autoresponder.find_match([rule], "あ" * (ngword.MAX_SCAN_CHARS - 4) + "申請方法") is rule
+    settings = autoresponder.AutoresponderSettings(guild_id=GUILD, enabled=True)
+    disabled = _rule(2, trigger="申請方法", enabled=False)
+    result = autoresponder.preview(settings, [disabled], "申請方法")
+    assert result["matched"] is False
+    assert result["disabled_rule"] is disabled
+    matched = autoresponder.preview(settings, [rule], "申請方法")
+    assert matched["matched"] is True and matched["disabled_rule"] is None
+
+
 def test_render_reply_uses_tag_variables_and_caps_length():
     rendered = autoresponder.render_reply(
         "{user} / {mention} / {server} / {channel}",
@@ -159,7 +173,23 @@ def test_render_reply_uses_tag_variables_and_caps_length():
     )
     assert rendered == "ゆうし / <@1> / 永山サーバー / <#9>"
     assert "{unknown}" in autoresponder.render_reply("{unknown}", user="u", mention="m", server="s", channel="c")
-    assert len(autoresponder.render_reply("あ" * 5000, user="u", mention="m", server="s", channel="c")) <= 1800
+    # 展開後の上限は Discord の 1 メッセージ上限（2000 文字）。
+    assert (
+        len(autoresponder.render_reply("あ" * 5000, user="u", mention="m", server="s", channel="c"))
+        == autoresponder.MAX_RENDERED_REPLY_LENGTH
+    )
+    # 1800 文字を超えても 2000 文字以内なら、変数展開で末尾が切られずに全部残る。
+    template = "あ" * 1790 + "{user}"
+    rendered = autoresponder.render_reply(
+        template, user="ゆうし", mention="<@1>", server="永山サーバー", channel="<#9>"
+    )
+    assert rendered == "あ" * 1790 + "ゆうし"
+    assert len(rendered) == 1793
+    # 2000 文字を超える展開だけが 2000 文字に切り詰められる。
+    oversized = autoresponder.render_reply(
+        "あ" * 1995 + "{user}", user="ゆうしさんです", mention="<@1>", server="s", channel="c"
+    )
+    assert len(oversized) == autoresponder.MAX_RENDERED_REPLY_LENGTH
 
 
 def test_channel_excluded_and_author_blocked():
@@ -317,6 +347,44 @@ async def test_increment_hits(db):
     assert fetched is not None and fetched.hits == 2
 
 
+async def test_noop_settings_and_rule_saves_do_not_bump_revision_or_audit(db):
+    saved = await autoresponder.update_settings(
+        db, GUILD, enabled=True, cooldown_seconds=20, audit={"actor": "tester", "actor_id": 1, "detail": {}}
+    )
+    changes: dict[str, tuple[object, object]] = {}
+    again = await autoresponder.update_settings(
+        db,
+        GUILD,
+        enabled=True,
+        cooldown_seconds=20,
+        expected_revision=saved.revision,
+        changes=changes,
+        audit={"actor": "tester", "actor_id": 1, "detail": {}},
+    )
+    assert again.revision == saved.revision == 1
+    assert changes == {}
+    cursor = await db.conn.execute("SELECT COUNT(*) AS n FROM dashboard_audit_logs WHERE guild_id = ?", (GUILD,))
+    row = await cursor.fetchone()
+    await cursor.close()
+    assert int(row["n"]) == 1  # 変わらない保存では監査ログを増やさない
+
+    rule = await autoresponder.add_rule(db, GUILD, trigger_type="contains", trigger="申請方法", reply="こちら")
+    current = await autoresponder.get_settings(db, GUILD)
+    same = await autoresponder.update_rule(
+        db,
+        GUILD,
+        rule.id,
+        trigger_type="contains",
+        trigger="申請方法",
+        reply="こちら",
+        enabled=True,
+        expected_revision=current.revision,
+        audit={"actor": "tester", "actor_id": 1, "detail": {}},
+    )
+    assert same is not None and same.updated_at == rule.updated_at
+    assert (await autoresponder.get_settings(db, GUILD)).revision == current.revision
+
+
 async def test_migrate_from_v41_adds_autoresponder_tables_and_keeps_data(tmp_path):
     import aiosqlite
 
@@ -363,6 +431,7 @@ def _member(member_id: int = USER, *, role_ids: tuple[int, ...] = (), bot: bool 
     member.roles = [SimpleNamespace(id=role_id) for role_id in role_ids]
     member.display_name = "ゆうし"
     member.mention = f"<@{member_id}>"
+    member.guild_permissions = discord.Permissions.none()
     return member
 
 
@@ -603,6 +672,23 @@ async def test_cog_dry_run_records_only_and_does_not_send(bot, db):
     assert "ドライラン" in events[0]["detail"]["summary"]
 
 
+async def test_cog_dry_run_does_not_consume_cooldown(bot, db):
+    await _enable(db, dry_run=True)
+    cog = _cog(bot)
+    cog.invalidate_cache()
+    dry_message = _message("申請方法", author=_member(), channel=_channel(), message_id=1)
+    await cog.on_message(dry_message)
+    dry_message.reply.assert_not_awaited()
+    assert cog._cooldowns == {}
+
+    # ドライランを OFF にした直後でも、ドライラン中の一致がクールダウンを消費していない。
+    await guild_settings.update_settings(db, GUILD, dry_run=False)
+    cog.invalidate_cache()
+    live = _message("申請方法", author=_member(), channel=_channel(), message_id=2)
+    await cog.on_message(live)
+    live.reply.assert_awaited_once()
+
+
 async def test_cog_reply_records_detail_audit_event(bot, db):
     rule = await _enable(db)
     await audit_service.save_config(db, GUILD, updated_by=1, log_channel_id=AUDIT_CHANNEL, enabled=True)
@@ -682,11 +768,69 @@ async def test_cog_http_failure_does_not_count_hit(bot, db):
     rule = await _enable(db)
     cog = _cog(bot)
     cog.invalidate_cache()
-    message = _message("申請方法", author=_member(), channel=_channel())
+    message = _message("申請方法", author=_member(), channel=_channel(), message_id=1)
     message.reply = AsyncMock(side_effect=discord.HTTPException(MagicMock(status=403, reason="Forbidden"), "boom"))
     await cog.on_message(message)
     fetched = await autoresponder.get_rule(db, GUILD, rule.id)
     assert fetched is not None and fetched.hits == 0
+    # 失敗した返信はクールダウンを消費しない（同じチャンネル・同じユーザーの次の投稿で再試行できる）。
+    retry = _message("申請方法", author=_member(), channel=_channel(), message_id=2)
+    await cog.on_message(retry)
+    retry.reply.assert_awaited_once()
+
+
+async def test_cog_skips_when_ngword_lookup_fails_and_does_not_cache_failure(bot, db, monkeypatch):
+    await _enable(db, trigger="申請方法", reply="こちら")
+    await ngword.update_settings(db, GUILD, enabled=True)
+    await ngword.add_words(db, GUILD, "ばか")
+    cog = _cog(bot)
+    cog.invalidate_cache()
+    original = ngword.list_entries
+
+    async def failing(*args, **kwargs):
+        raise RuntimeError("DB 読み込み失敗")
+
+    monkeypatch.setattr(ngword, "list_entries", failing)
+    blocked = _message("申請方法", author=_member(), channel=_channel(), message_id=1)
+    await cog.on_message(blocked)
+    blocked.reply.assert_not_awaited()  # NGワードと競合するか判定できないので返信しない
+    assert cog._cache.get(GUILD) is None  # 失敗した結果はキャッシュしない
+
+    monkeypatch.setattr(ngword, "list_entries", original)
+    retry = _message("申請方法", author=_member(), channel=_channel(), message_id=2)
+    await cog.on_message(retry)
+    retry.reply.assert_awaited_once()
+
+
+async def test_cog_ngword_exemptions_do_not_suppress_autoresponder(bot, db):
+    await _enable(db, trigger="申請方法", reply="こちら", excluded_channel_ids=[OTHER_CHANNEL])
+    await ngword.update_settings(
+        db, GUILD, enabled=True, excluded_channel_ids=[OTHER_CHANNEL], excluded_role_ids=[EXCLUDED_ROLE]
+    )
+    await ngword.add_words(db, GUILD, "ばか")
+    await guild_settings.update_settings(db, GUILD, dry_run=False, exempt_role_ids=[RULE_ROLE])
+    cog = _cog(bot)
+    cog.invalidate_cache()
+
+    # NGワードの対象外（除外ロール）でも、自動応答側は反応する。
+    exempt_member = _message("ばか 申請方法", author=_member(role_ids=(EXCLUDED_ROLE,), bot=False), channel=_channel())
+    # 参加者が NGワードの除外ロールを持つ場合、NGワードは動かないので自動応答は返信する。
+    await cog.on_message(exempt_member)
+    exempt_member.reply.assert_awaited_once()
+
+    # 荒らし対策の除外ロールを持つメンバーも NGワードの対象外。
+    cog.invalidate_cache()
+    cog._cooldowns.clear()
+    exempt_role = _message("ばか 申請方法", author=_member(role_ids=(RULE_ROLE,), bot=False), channel=_channel())
+    await cog.on_message(exempt_role)
+    exempt_role.reply.assert_awaited_once()
+
+    # NGワードが実際に適用される投稿（対象チャンネル・除外なし）は従来どおり自動応答を抑し込む。
+    cog.invalidate_cache()
+    cog._cooldowns.clear()
+    applicable = _message("ばか 申請方法", author=_member(), channel=_channel())
+    await cog.on_message(applicable)
+    applicable.reply.assert_not_awaited()
 
 
 # --------------------------------------------------------------------------- #
@@ -752,7 +896,7 @@ async def test_command_toggle_enables_and_disables(bot, db):
 async def test_command_add_list_remove(bot, db):
     cog = _cog(bot)
     ctx = _ctx()
-    await cog.autorespond_add.callback(cog, ctx, "申請方法", reply="こちら {channel} から", trigger_type="contains")
+    await cog.autorespond_add.callback(cog, ctx, "contains", "申請方法", reply="こちら {channel} から")
     rules = await autoresponder.list_rules(db, GUILD)
     assert len(rules) == 1
     assert rules[0].trigger == "申請方法"
@@ -763,12 +907,12 @@ async def test_command_add_list_remove(bot, db):
 
     # 重複はエラー。
     dup_ctx = _ctx()
-    await cog.autorespond_add.callback(cog, dup_ctx, "申請方法", reply="x")
+    await cog.autorespond_add.callback(cog, dup_ctx, "contains", "申請方法", reply="x")
     assert "追加できません" in _embed_text(dup_ctx.reply.await_args.kwargs["embed"])
 
     # 危険な正規表現は拒否。
     regex_ctx = _ctx()
-    await cog.autorespond_add.callback(cog, regex_ctx, "(a+)+", reply="x", trigger_type="regex")
+    await cog.autorespond_add.callback(cog, regex_ctx, "regex", "(a+)+", reply="x")
     assert "追加できません" in _embed_text(regex_ctx.reply.await_args.kwargs["embed"])
 
     list_ctx = _ctx()
@@ -874,6 +1018,16 @@ async def test_command_test_reports_match_and_dry_run(bot, db):
     no_match_ctx = _ctx()
     await cog.autorespond_test.callback(cog, no_match_ctx, text="関係のない文章")
     assert "一致しませんでした" in _embed_text(no_match_ctx.reply.await_args.kwargs["embed"])
+
+    # 無効（OFF）のルールにだけ一致する場合は、そのことを案内する。
+    rules = await autoresponder.list_rules(db, GUILD)
+    current = await autoresponder.get_settings(db, GUILD)
+    await autoresponder.update_rule(db, GUILD, rules[0].id, enabled=False, expected_revision=current.revision)
+    disabled_ctx = _ctx()
+    await cog.autorespond_test.callback(cog, disabled_ctx, text="申請方法を教えて")
+    disabled_text = _embed_text(disabled_ctx.reply.await_args.kwargs["embed"])
+    assert "無効（OFF）のルールに一致しました" in disabled_text
+    assert "有効にすると返信します" in disabled_text
 
     too_long_ctx = _ctx()
     await cog.autorespond_test.callback(cog, too_long_ctx, text="あ" * (autoresponder.MAX_TEST_CHARS + 1))

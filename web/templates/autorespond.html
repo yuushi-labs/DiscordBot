@@ -73,11 +73,14 @@
     <p class="alert alert-warn" role="status">一致しました: <code>#{{ test_result.rule_id }}</code> <code>{{ test_result.trigger }}</code>（{{ test_result.rule_type_label }}）</p>
     <p class="muted small">返信本文: {{ test_result.reply }}</p>
     <p class="muted small">
-      {% if not test_result.rule_enabled %}このルールは無効（OFF）です。
-      {% elif not test_result.enabled %}自動応答は無効（OFF）のため、実際には返信しません。
+      {% if not test_result.enabled %}自動応答は無効（OFF）のため、実際には返信しません。
       {% elif test_result.dry_run %}ドライラン ON のため記録のみです（本番なら返信します）。
-      {% else %}本番なら返信します。{% endif %}
+      {% else %}設定上はこの文章に一致します（実際にはチャンネル除外・ロール除外・許可ロール・クールダウン・NGワードなどの実行時の条件によって返信しないことがあります）。{% endif %}
     </p>
+    {% elif test_result.disabled_match %}
+    <p class="alert alert-info" role="status">無効（OFF）のルールに一致しました: <code>#{{ test_result.disabled_rule_id }}</code> <code>{{ test_result.disabled_trigger }}</code>（{{ test_result.disabled_rule_type_label }}）</p>
+    <p class="muted small">返信本文: {{ test_result.disabled_reply }}</p>
+    <p class="muted small">このルールは無効（OFF）です。有効にすると返信します。</p>
     {% else %}
     <p class="alert alert-ok" role="status">一致しませんでした。</p>
     {% endif %}
@@ -85,7 +88,7 @@
     {% if test_result.regex_normalized != test_result.normalized %}
     <p class="muted small">正規化した本文（正規表現用）: <code>{{ test_result.regex_normalized or '（空）' }}</code></p>
     {% endif %}
-    <p class="hint">除外ロール・許可ロールは実行者によって変わるため、このテストでは判定に含めていません。</p>
+    <p class="hint">チャンネル除外・除外ロール・許可ロールは投稿先や実行者によって変わるため、このテストでは判定に含めていません。</p>
   </div>
   {% endif %}
 </section>
