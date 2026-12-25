@@ -33,6 +33,7 @@ COGS = (
     "cogs.autorespond",
     "cogs.afk",
     "cogs.giveaway",
+    "cogs.event",
     "cogs.announce",
     "cogs.tools",
     "cogs.info",

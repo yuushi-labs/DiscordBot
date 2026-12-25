@@ -52,6 +52,7 @@
 | `cogs/autorespond.py` | キーワード自動応答（定型文をキーワードに自動返信・既定 OFF・opt-in） | `/autorespond`（状態）`/autorespond status` `toggle` `add` `remove` `list` `cooldown` `exclude` `allow` `test`（`status` `list` `test` は管理者/Mod 以上、変更は `manage_guild`） | なし | 依存: `services/autoresponder`・`services/ngword`・`services/guild_settings`・`services/logging`（`autoresponder_admin_action` / `autoresponder_reply` / `autoresponder_dry_run`）。ギルドごとの opt-in（既定 OFF）。`on_message` で Bot・Webhook・他 Bot・DM・システムメッセージを無視し、1 メッセージ 1 回（最初に一致した有効ルールだけ）・同じルール×同じチャンネル/ユーザーにクールダウン（既定 10 秒・0〜3600 秒）・除外ロール/チャンネル（スレッドは親）・許可ロール・`AllowedMentions.none()`・全体ドライラン中は記録のみ・NGワードに一致する投稿には返信しない。正規表現は `ngword.validate_regex` の ReDoS 静的検査を再利用。設定・ルールは 10 秒キャッシュ（コマンド変更で即失効・Web 変更は最大 10 秒で反映、OFF のギルドはほぼコストゼロ）。`web/routes/autorespond.py`（`/guilds/{id}/autorespond`）と同じ設定を共有 |
 | `cogs/afk.py` | AFK（離席中）登録・メンション時の自動返信・解除時の離席時間/メンション件数サマリー | `/afk` | なし | 依存: `services/afk` |
 | `cogs/giveaway.py` | 参加ボタン付き抽選（自動締切・当選発表・再抽選・開催中の編集・参加の取り消し） | `/giveaway` `/giveaway start` `/giveaway list` `/giveaway end` `/giveaway edit` `/giveaway reroll` | あり（参加 Button・参加取り消し Button） | 依存: `services/giveaway`・`services/duration`・`services/view_state`。当選確率・必須ロール・既当選者除外の再抽選・DM 通知。Web の機能設定（🎁 抽選）から開始・締切・編集・再抽選ができる（`main.web_action` の `giveaway.create` / `edit` / `end` / `reroll` が同じ処理を呼ぶ。投稿先がこのサーバーのチャンネルか・実行者と Bot が投稿/`embed_links` できるかを Cog 側でも確認し、登録は準備中（`ended = 1`）で行って描画に成功したときだけ `activate()` で開催中にする。描画に失敗したら登録と準備中の投稿を取り消し、削除にも失敗しても締切処理の対象にしない。編集の描画は締切と同じ表示ロックで最新の状態を読み直す） |
+| `cogs/event.py` | イベント募集（RSVP）: 参加ボタン付きの募集を投稿し、参加・仮参加・キャンセル待ち（自動繰上げ＋DM）・開始前リマインド・開始時刻での自動締切を行う（既定 OFF） | `.!event` `/event create` `/event list` `/event edit` `/event close` `/event cancel` `/event remind` `/event status` `/event toggle` `/event reminder` `/event timezone` | あり（参加 Button `event:join` / `event:maybe` / `event:leave`・中止の確認 Button `event:cancel:confirm` / `event:cancel:abort`） | 依存: `services/event`・`services/view_state`・`services/logging`（`event_admin_action`）。ギルドごとの明示 opt-in（既定 OFF）。20 秒ごとの `tasks.loop` が開始前リマインド（条件付き UPDATE で 1 回だけ・参加者のみメンション・`roles=False`/`everyone=False`）と自動締切を行う。定員（0 で無制限・1〜100 人）に達した参加はキャンセル待ちに回し、空きが出たら古い順に繰り上げて DM で知らせる。中止の確認は `view_states`（kind `event_cancel`）に保存し `claim()` で二重実行を防ぐ。`web/routes/event.py`（`/guilds/{id}/event`）と同じ設定を共有し、Web の作成・締切・中止・リマインドは `main.web_action` の `event.create` / `event.close` / `event.cancel` / `event.remind` が同じ処理を呼ぶ |
 | `cogs/announce.py` | 定期アナウンス: 毎日・毎週の決まった時刻に決まった文面を自動投稿する（既定 OFF・明示 opt-in） | `.!announce` `/announce list` `/announce add` `/announce edit` `/announce toggle` `/announce test` `/announce remove`（設定はすべて `manage_guild`） | あり（削除の確認 Button） | 依存: `services/announce`・`services/view_state`・`services/logging`（投稿・管理操作の監査記録）。時刻はアナウンスごとの IANA タイムゾーンで解釈し、夏時間も `zoneinfo` で毎回計算する。20 秒ごとの `tasks.loop` が期限到来分を送信し、送信の前に `claim_slot()` の条件付き UPDATE で「その回」を確保する（冪等キー。再起動・重複起動でも二度投稿しない）。送信は `AllowedMentions.none()` を明示し、投稿先の権限を送信の直前に確認する。確保の条件と `mark_sent()` / `mark_error()` には設定の世代 `revision` も含め、見出し・名前だけの編集も確保後の読み直しと `channel.send()` 直前の読み直しで反映する（OFF・削除・投稿先の変更なら送らない）。Web の機能設定（📢 定期アナウンス）と同じ設定を共有 |
 | `cogs/tools.py` | サイコロ・ランダム選択・コイントス・Modal で Embed 作成／編集 | `/dice` `/choose` `/coinflip` `/embed create` `/embed edit` | あり（Embed 作成フォームを開く Button） | 依存: `services/tools` |
 | `cogs/info.py` | 情報・統計（ユーザー・サーバー・アバター・応答速度・Web ダッシュボードの案内） | `/userinfo` `/serverinfo` `/avatar` `/ping` `/dashboard` | なし（`/dashboard` のリンクボタンはその場限りの View） | 依存: `services/info`・`services/moderation`（間接）・`config.settings.derive_dashboard_url` |
@@ -1294,6 +1295,43 @@
 
 - 自動返信はメッセージ 1 件につき 1 回だけ。Bot と自分自身へのメンションは対象外。
 - 離席中のメンション件数を記録し、本人が戻って AFK を解除したときに「おかえりなさい！離席時間: 12分 ／ 離席中のメンション: 3 件」とまとめて表示する。
+
+## cogs/event.py — イベント募集（RSVP）
+
+- **機能概要**: 参加ボタン付きのイベント募集を投稿し、参加・仮参加・キャンセル待ち（定員超過時の自動繰上げ＋DM）・開始前リマインド・開始時刻での自動締切を行う。ギルドごとの明示 opt-in（**既定 OFF**）で、OFF の間は作成・新規の参加を受け付けない（取り消しと主催者・`manage_guild` の締切／中止はできる）。
+- **ロード方法**: 常時ロード。`cog_load()` で参加 View（`EventRsvpView`）と中止の確認 View（`EventCancelConfirmView`）を `bot.add_view()` に登録し、`on_ready` で `tasks.loop`（20 秒間隔）を開始する。`cog_unload()` で停止する。
+- **依存**: `services/event`・`services/view_state`（中止の確認）・`services/logging`（`event_admin_action`）。
+
+### コマンド
+
+| コマンド | 種別 | 権限 | 説明 | 主な引数 |
+| --- | --- | --- | --- | --- |
+| `/event`（引数なし） | ハイブリッド | 全員 | 使い方と設定の概要 | なし |
+| `/event create` | ハイブリッド | 全員（作成できるのは opt-in が ON のギルド） | 参加ボタン付きの募集を投稿 | `title` `starts_at` `capacity` `description` `channel` `reminder_minutes` |
+| `/event list` | ハイブリッド | 全員 | これから始まるイベントの一覧（開始が近い順） | なし |
+| `/event edit` | ハイブリッド | 主催者 または `manage_guild` | 受付中のイベントの内容を変更 | `event_id` `title` `starts_at` `capacity` `description` `reminder_minutes` |
+| `/event close` | ハイブリッド | 主催者 または `manage_guild` | 参加受付を締め切る | `event_id` |
+| `/event cancel` | ハイブリッド | 主催者 または `manage_guild` | イベントを中止（確認 Button） | `event_id` |
+| `/event remind` | ハイブリッド | 主催者 または `manage_guild` | 参加者に開始前のリマインドを今すぐ送る | `event_id` |
+| `/event status` | ハイブリッド | `manage_guild` | 設定と件数 | なし |
+| `/event toggle` | ハイブリッド | `manage_guild` | ON/OFF の切替（`state` 省略で反転） | `state` |
+| `/event reminder` | ハイブリッド | `manage_guild` | 既定の開始前リマインドの分数（0 でなし） | `minutes` |
+| `/event timezone` | ハイブリッド | `manage_guild` | 開始日時の解釈に使う IANA タイムゾーン | `timezone` |
+
+### 永続 View
+
+| `custom_id` | 種類 | 対象メッセージの持ち方 | 説明 |
+| --- | --- | --- | --- |
+| `event:join` | Button | `message.id` → `events` / `event_rsvps` | 参加を登録（定員に達していればキャンセル待ち・順番を返す・繰上げは DM） |
+| `event:maybe` | Button | `message.id` → `events` / `event_rsvps` | 仮参加を登録（参加から仮参加に変えると枠を空けてキャンセル待ちを繰り上げ） |
+| `event:leave` | Button | `message.id` → `events` / `event_rsvps` | 参加・仮参加・キャンセル待ちを取り消す（参加の取り消しで枠が空けばキャンセル待ちを繰り上げ） |
+| `event:cancel:confirm` | Button | 確認メッセージの `message.id` → `view_states`（kind `event_cancel`・`event_id` / `actor_id`） | イベントを中止（確認を開いた本人だけ・`claim()` で二重実行を防ぐ） |
+| `event:cancel:abort` | Button | 同上 | 中止をやめる（状態を削除） |
+
+- 押下結果はすべてエフェメラルで返し、募集メッセージの Embed（人数・参加者・キャンセル待ち）をメッセージ単位のロックで更新する。中止・締切・開始時刻経過・無効化後の新規参加は拒否する。キャンセル待ちの順番は並んだ時刻の古い順。
+- 開始前リマインドは `claim_reminder()` で 1 回だけ送信権を取り、参加者（`going`）だけをメンション（`AllowedMentions` で参加者のみ許可・`roles=False`・`everyone=False`）。参加者が多いときは 2000 文字を超えないよう分割して順に送り、進捗（`reminder_sent_count`）を残して途中失敗時は未送信の人だけに再送する。参加者 0 人・失敗・例外の回は送信権を戻して次の周期で再確認する。手動リマインド（コマンド・Web）は同じイベント単位のロックで直列化し、送信前に `reminded_at` を記録（5 分のクールダウン・開始時刻経過と中止は拒否）。表示更新に失敗した募集メッセージは `display_pending` で成功するまで再試行する。
+- 中止の確認 Button は押下時に主催者か現在の `manage_guild` を再確認する（確認を開いたあとに権限を失った管理者は中止できない）。`/event remind` には 1 人 1 分 2 回の cooldown がある。
+- Web ダッシュボード用に `web_create` / `web_close` / `web_cancel` / `web_remind` を持つ（`main.web_action` の `event.create` / `event.close` / `event.cancel` / `event.remind` から呼ぶ。対象が同じギルドのイベントか、`expected_revision`、投稿先の権限を確認する）。
 
 ## cogs/giveaway.py — 抽選
 

@@ -1,0 +1,172 @@
+{% extends "base.html" %}
+{% block title %}イベント募集{% endblock %}
+{% block content %}
+{% include "_feature_tabs.html" %}
+<section class="hero">
+  <div>
+    <h1><span aria-hidden="true">📅</span> イベント募集（RSVP）</h1>
+    <p class="lead">
+      参加ボタン付きのイベント募集を投稿し、参加・仮参加・キャンセル待ち（定員超過の自動繰り上げ＋DM）と
+      開始前リマインドを管理します。ギルド単位の <b>opt-in（既定 OFF）</b>で、OFF の間は作成・新規の参加を受け付けません。
+      ここからの作成・締切・中止・リマインドは Discord の <code>/event</code> と同じ処理を Bot 側で実行します。
+    </p>
+  </div>
+  <div class="status-strip">
+    <span class="dot {{ 'dot-on' if settings.enabled else 'dot-off' }}"></span>
+    {{ 'ON' if settings.enabled else 'OFF' }} ・ 受付中 {{ summary.open }} 件 ・ これから {{ summary.upcoming }} 件
+  </div>
+</section>
+
+{% if saved == '1' %}<p class="alert alert-ok" role="status">イベント募集の操作を実行しました（Discord 側にも反映されています）。</p>{% endif %}
+{% if warning %}<p class="alert alert-warn" role="status">一部だけ完了しました: {{ warning }}</p>{% endif %}
+{% if error %}<p class="alert alert-error" role="alert">{{ error }}</p>{% endif %}
+{% if not can_manage %}<p class="alert alert-warn" role="status">イベント募集の設定変更・作成・締切・中止・リマインドは「サーバー管理」権限（または管理者）だけが行えます（Discord のコマンドと同じ権限です）。</p>{% endif %}
+{% if not bot_running %}<p class="alert alert-warn" role="status">Bot が起動していないため、作成・締切・中止・リマインドは実行できません（設定の保存と一覧の表示はできます）。</p>{% endif %}
+
+<section class="card">
+  <div class="card-head"><h2>設定（既定 OFF）</h2></div>
+  <form method="post" action="/guilds/{{ guild.id }}/event" class="stack" data-confirm="この内容でイベント募集の設定を保存しますか？" data-dirty-form>
+    <input type="hidden" name="csrf" value="{{ csrf }}" />
+    <input type="hidden" name="revision" value="{{ settings.revision }}" />
+    <label class="check">
+      <input type="checkbox" name="enabled" value="1" {{ 'checked' if settings.enabled }} />
+      <span>📅 イベント募集を有効にする（ギルド全体の ON/OFF）</span>
+    </label>
+    <div class="form-grid">
+      <label class="field">
+        <span>既定の開始前リマインド（0〜{{ max_reminder_minutes }} 分・0 でなし）</span>
+        <input type="number" min="0" max="{{ max_reminder_minutes }}" step="1" name="reminder_minutes" value="{{ settings.reminder_minutes }}" required />
+        <span class="hint">イベント作成時に指定しなかったときの既定値です（例: 15 = 開始 15 分前に参加者へ通知）。</span>
+      </label>
+      <label class="field">
+        <span>タイムゾーン（開始日時の解釈に使う IANA 名）</span>
+        <select name="timezone">
+          {% for zone in timezones %}
+          <option value="{{ zone }}" {{ 'selected' if zone == settings.timezone }}>{{ zone }}</option>
+          {% endfor %}
+        </select>
+        <span class="hint">「2026-12-26 21:00」のようにオフセットの無い入力は、このタイムゾーンで解釈して UTC で保存します。</span>
+      </label>
+    </div>
+    <div class="sticky-actions">
+      <button class="button button-primary" type="submit" {{ 'disabled' if not can_manage }}>この内容で保存する</button>
+      <span class="dirty-indicator" data-dirty-indicator hidden>● 未保存の変更があります</span>
+    </div>
+  </form>
+</section>
+
+<section class="card">
+  <div class="card-head"><h2>新しくイベントを募集する</h2></div>
+  <form method="post" action="/guilds/{{ guild.id }}/event/create" class="stack" data-confirm="この内容でイベント募集を投稿しますか？（Discord に参加ボタン付きのメッセージを投稿します）" data-dirty-form>
+    <input type="hidden" name="csrf" value="{{ csrf }}" />
+    <div class="form-grid">
+      <label class="field">
+        <span>イベント名（100 文字以内）</span>
+        <input type="text" name="title" maxlength="100" required />
+      </label>
+      <label class="field">
+        <span>開始日時（例: 2026-12-26 21:00）</span>
+        <input type="text" name="starts_at" placeholder="2026-12-26 21:00" required />
+        <span class="hint">オフセットの無い値は設定のタイムゾーン（{{ settings.timezone }}）で解釈します。現在より後・1 年以内。</span>
+      </label>
+      <label class="field">
+        <span>定員（0 で無制限・1〜{{ max_capacity }} 人）</span>
+        <input type="number" name="capacity" min="0" max="{{ max_capacity }}" step="1" value="0" required />
+        <span class="hint">定員に達すると「参加」はキャンセル待ちになり、空きが出たら古い順に自動で繰り上がります。</span>
+      </label>
+      <label class="field">
+        <span>リマインド（分前・空欄でサーバーの既定値 {{ settings.reminder_minutes }} 分前）</span>
+        <input type="number" name="reminder_minutes" min="0" max="{{ max_reminder_minutes }}" step="1" placeholder="{{ settings.reminder_minutes }}" />
+      </label>
+      <label class="field">
+        <span>投稿先チャンネル</span>
+        {% if channels %}
+        <select name="channel_id" required>
+          {% for channel in channels %}
+          <option value="{{ channel.id }}">#{{ channel.name }}</option>
+          {% endfor %}
+        </select>
+        {% else %}
+        <input type="text" inputmode="numeric" pattern="[0-9]*" name="channel_id" placeholder="例: 123456789012345678" required />
+        <span class="hint">Bot が起動していないため、一覧から選べません。</span>
+        {% endif %}
+      </label>
+      <label class="field">
+        <span>説明（任意・1000 文字以内）</span>
+        <textarea name="description" rows="3" maxlength="1000" placeholder="集合場所・持ち物・注意事項など"></textarea>
+      </label>
+    </div>
+    <div class="actions">
+      <button class="button button-primary" type="submit" {{ 'disabled' if not can_manage or not bot_running or not settings.enabled }}>イベントを募集する</button>
+      {% if not settings.enabled %}<span class="muted small">先に上の設定で「イベント募集を有効にする」を保存してください。</span>{% endif %}
+    </div>
+  </form>
+</section>
+
+<section class="card">
+  <div class="card-head"><h2>イベントの一覧</h2><span class="muted small">これから始まるものが上・{{ events|length }} 件</span></div>
+  {% if events %}
+  <div class="stack">
+    {% for event in events %}
+    <details class="details-inset">
+      <summary>
+        📅 {{ event.title }}
+        {% if event.status == 'open' %}<span class="badge badge-ok">受付中</span>
+        {% elif event.status == 'cancelled' %}<span class="badge badge-muted">中止</span>
+        {% else %}<span class="badge badge-muted">締切</span>{% endif %}
+        <span class="muted small">{{ event.channel_label }} ・ {{ event.starts_at[:16] | replace('T', ' ') }}（UTC） ・ 参加 {{ event.going }}{% if event.capacity > 0 %}/{{ event.capacity }}{% endif %} 人{% if event.capacity > 0 %} ・ キャンセル待ち {{ event.waitlist }} 人{% endif %}</span>
+      </summary>
+      <p class="small muted">
+        イベント ID: <code>{{ event.id }}</code> ・ 主催者: <code>{{ event.host_id }}</code>
+        {% if event.message_id %} ・ メッセージ ID: <code>{{ event.message_id }}</code>{% endif %}
+        ・ 開始: {{ format_dt(event.starts_at) }}
+        ・ リマインド: {% if event.reminder_minutes > 0 %}{{ event.reminder_minutes }} 分前{% else %}なし{% endif %}
+        ・ 仮参加: {{ event.maybe }} 人
+      </p>
+      {% if event.description %}<p class="small">{{ event.description }}</p>{% endif %}
+      <div class="table-wrap">
+        <table class="table">
+          <thead><tr><th>参加（going）</th><th>仮参加（maybe）</th><th>キャンセル待ち（waitlist）</th></tr></thead>
+          <tbody>
+            <tr>
+              <td data-label="参加（going）">
+                {% for user_id in event.participants['going'] %}<code>{{ user_id }}</code>{% if not loop.last %}, {% endif %}{% else %}—{% endfor %}
+              </td>
+              <td data-label="仮参加（maybe）">
+                {% for user_id in event.participants['maybe'] %}<code>{{ user_id }}</code>{% if not loop.last %}, {% endif %}{% else %}—{% endfor %}
+              </td>
+              <td data-label="キャンセル待ち（waitlist）">
+                {% for user_id in event.participants['waitlist'] %}<code>{{ user_id }}</code>{% if not loop.last %}, {% endif %}{% else %}—{% endfor %}
+              </td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+      {% if not event.is_cancelled %}
+      <div class="actions">
+        {% if event.is_open %}
+        <form method="post" action="/guilds/{{ guild.id }}/event/{{ event.id }}/close" class="inline-form" data-confirm="このイベントの参加受付を締め切りますか？">
+          <input type="hidden" name="csrf" value="{{ csrf }}" />
+          <input type="hidden" name="revision" value="{{ event.revision }}" />
+          <button class="button button-small" type="submit" {{ 'disabled' if not can_manage or not bot_running }}>受付を締め切る</button>
+        </form>
+        {% endif %}
+        <form method="post" action="/guilds/{{ guild.id }}/event/{{ event.id }}/remind" class="inline-form" data-confirm="参加者に開始前のリマインドを今すぐ送りますか？">
+          <input type="hidden" name="csrf" value="{{ csrf }}" />
+          <button class="button button-small" type="submit" {{ 'disabled' if not can_manage or not bot_running }}>リマインドを送る</button>
+        </form>
+        <form method="post" action="/guilds/{{ guild.id }}/event/{{ event.id }}/cancel" class="inline-form" data-confirm="このイベントを中止しますか？元に戻せません。">
+          <input type="hidden" name="csrf" value="{{ csrf }}" />
+          <input type="hidden" name="revision" value="{{ event.revision }}" />
+          <button class="button button-danger button-small" type="submit" {{ 'disabled' if not can_manage or not bot_running }}>中止する</button>
+        </form>
+      </div>
+      {% endif %}
+    </details>
+    {% endfor %}
+  </div>
+  {% else %}
+  <p class="muted small">まだイベントはありません。設定を ON にして、上のフォーム（または Discord の <code>/event create</code>）から募集を投稿できます。</p>
+  {% endif %}
+</section>
+{% endblock %}

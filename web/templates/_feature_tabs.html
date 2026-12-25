@@ -11,6 +11,7 @@
   'tags': '🏷️ タグ',
   'autorespond': '💬 自動応答',
   'giveaway': '🎁 抽選',
+  'event': '📅 イベント募集',
   'announce': '📢 定期アナウンス',
   'warn': '⚠️ 警告ルール',
   'radar': '📡 防衛レーダー',
@@ -52,6 +53,7 @@
       <a class="{{ 'active' if active == 'tags' }}" href="/guilds/{{ guild.id }}/tags" aria-current="{{ 'page' if active == 'tags' else 'false' }}">🏷️ タグ</a>
       <a class="{{ 'active' if active == 'autorespond' }}" href="/guilds/{{ guild.id }}/autorespond" aria-current="{{ 'page' if active == 'autorespond' else 'false' }}">💬 自動応答</a>
       <a class="{{ 'active' if active == 'giveaway' }}" href="/guilds/{{ guild.id }}/giveaway" aria-current="{{ 'page' if active == 'giveaway' else 'false' }}">🎁 抽選</a>
+      <a class="{{ 'active' if active == 'event' }}" href="/guilds/{{ guild.id }}/event" aria-current="{{ 'page' if active == 'event' else 'false' }}">📅 イベント募集</a>
       <a class="{{ 'active' if active == 'announce' }}" href="/guilds/{{ guild.id }}/announce" aria-current="{{ 'page' if active == 'announce' else 'false' }}">📢 定期アナウンス</a>
       <a class="{{ 'active' if active == 'backup' }}" href="/guilds/{{ guild.id }}/backup" aria-current="{{ 'page' if active == 'backup' else 'false' }}">💾 バックアップ</a>
     </div>

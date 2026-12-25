@@ -90,6 +90,9 @@ EXPECTED_TABLES = {
     "ngword_automod",
     "autoresponder_settings",
     "autoresponder_rules",
+    "event_settings",
+    "events",
+    "event_rsvps",
 }
 
 
@@ -107,8 +110,8 @@ async def test_foreign_keys(db):
 
 def test_schema_version_and_table_count_are_pinned():
     # ドキュメント（README / services/README / SPEC）と同時に更新する。
-    assert SCHEMA_VERSION == 45
-    assert len(EXPECTED_TABLES) == 83
+    assert SCHEMA_VERSION == 46
+    assert len(EXPECTED_TABLES) == 86
 
 
 async def test_schema_version(db):
@@ -647,6 +650,83 @@ async def test_migrate_from_v43_adds_audit_log_event_categories(tmp_path):
         )
         assert saved.event_categories == ["voice", "invite"]
         assert changes["event_categories"] == {"old": [], "new": ["voice", "invite"]}
+    finally:
+        await database.close()
+
+
+async def test_migrate_from_v45_adds_event_tables(tmp_path):
+    """v45 の DB を開いたとき、既存の設定を保ったまま v46 のイベント募集テーブルを追加する。"""
+    import aiosqlite
+
+    from services import event as event_service
+    from services.database import MIGRATIONS, Database, _statements
+
+    path = tmp_path / "v45.db"
+    conn = await aiosqlite.connect(path)
+    for version, sql in MIGRATIONS:
+        if version > 45:
+            break
+        for statement in _statements(sql):
+            await conn.execute(statement)
+    await conn.execute("DELETE FROM schema_version")
+    await conn.execute("INSERT INTO schema_version (version) VALUES (45)")
+    await conn.execute(
+        "INSERT INTO giveaways (message_id, guild_id, channel_id, host_id, prize, winners, ends_at, created_at)"
+        " VALUES (1, 2, 3, 4, '景品', 1, '2099-01-01T00:00:00+00:00', 't')"
+    )
+    await conn.commit()
+    # v45 にはイベント募集のテーブルはまだ無い（v46 で新規作成する）。
+    cursor = await conn.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='events'")
+    assert await cursor.fetchone() is None
+    await cursor.close()
+    await conn.close()
+
+    database = Database(path)
+    await database.connect()
+    try:
+        assert await database.schema_version() == SCHEMA_VERSION
+        # 既存のデータは残る。
+        cursor = await database.conn.execute("SELECT prize FROM giveaways WHERE message_id = 1")
+        row = await cursor.fetchone()
+        await cursor.close()
+        assert row["prize"] == "景品"
+        # 新しいテーブルには v46 の列がある。
+        cursor = await database.conn.execute("PRAGMA table_info(events)")
+        columns = {row["name"] for row in await cursor.fetchall()}
+        await cursor.close()
+        assert {
+            "message_id",
+            "starts_at",
+            "capacity",
+            "reminder_minutes",
+            "status",
+            "reminded_at",
+            "revision",
+        } <= columns
+        cursor = await database.conn.execute("PRAGMA table_info(event_rsvps)")
+        rsvp_columns = {row["name"] for row in await cursor.fetchall()}
+        await cursor.close()
+        assert {"event_id", "user_id", "state", "created_at", "updated_at"} <= rsvp_columns
+        # 既存ギルドの設定は既定 OFF で始まる。
+        settings = await event_service.get_settings(database, 2)
+        assert settings.enabled is False
+        assert settings.revision == 0
+        # 新しいテーブルに作成・参加できる。
+        from datetime import UTC, datetime, timedelta
+
+        await event_service.save_settings(database, 2, enabled=True)
+        later = (datetime.now(UTC) + timedelta(hours=3)).isoformat()
+        event = await event_service.create_event(
+            database,
+            guild_id=2,
+            channel_id=3,
+            message_id=10,
+            host_id=4,
+            title="移行テスト",
+            starts_at=later,
+        )
+        result = await event_service.set_rsvp(database, event.id, 5, "going")
+        assert result.code == event_service.RESULT_OK
     finally:
         await database.close()
 

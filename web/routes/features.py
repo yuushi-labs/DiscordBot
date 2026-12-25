@@ -100,6 +100,12 @@ FEATURE_GROUPS: tuple[tuple[str, tuple[dict[str, str], ...]], ...] = (
                 "desc": "抽選の開始・締切・再抽選を行います。",
             },
             {
+                "key": "event",
+                "icon": "📅",
+                "label": "イベント募集",
+                "desc": "参加ボタン付きのイベント募集（定員・キャンセル待ち・開始前リマインド）を投稿・管理します。",
+            },
+            {
                 "key": "announce",
                 "icon": "📢",
                 "label": "定期アナウンス",
