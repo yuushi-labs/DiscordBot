@@ -3,7 +3,7 @@
 **Discord 側の Cog と、将来の Web ダッシュボード（`web/`）の両方から使う共通ロジックを置く場所です。**
 
 
-> 第 1 弾・第 2 弾・第 3 弾（UX 改良と Web ダッシュボード）・第 4 弾（口コミ改善の追加対応）・第 5 弾（自己再起動 / 一般コマンドの ephemeral 設定）・第 6 弾（サーバーサイドセッション / ダッシュボード改善）・第 7 弾（Jev AI モデレーション）・第 8 弾（詳細監査ログ）・第 9 弾（レベル・XP）・第 10 弾（スティッキーメッセージ `sticky`）・第 11 弾の第 1 段階（サーバー構成バックアップ `backup`）・バックアップ第 2 段階（ドライラン差分表示）・バックアップ第 3 段階（安全モード復元）・第 11 弾の第 2 段階（不正 Bot 追加・外部 Bot/Webhook 監視 `bot_guard`）・第 13 弾（スターボード `starboard`）・分散スパム（クロスユーザー連投）とソルト対策・UX 第 4 弾（スティッキーの Embed 化・チケットパネルの本文編集）・第 15 弾（認証パネル `verify`）・第 16 弾（自動ボイスチャンネル `tempvoice`）・第 17 弾（タグ・抽選の Web 化と定期アナウンス `announce`）・第 18 弾（警告の累積オート処置 `warn_escalation`）・第 19 弾（`/setup` 司令塔 第 1 弾＝機能カタログ `setup_catalog`・一括プリフライト `setup_preflight`・ID 記録と理由残留 `setup_state`）・第 20 弾（サーバー防衛レーダー `defense_radar` 第 1 弾）・第 22 弾（スティッキーロール `sticky_roles`）・第 23 弾（サーバー統計カウンター `counters`）・第 24 弾（NGワードフィルタ `ngword`）・第 25 弾（チケットの自動クローズ）・第 26 弾（Anti-Nuke 追加トリガー）・第 27 弾（招待トラッカー `invites`）・第 28 弾（ボタン式ロールパネル・期限付きロール `temp_roles`）・第 29 弾（NGワードの Discord AutoMod 同期）に合わせて更新済み（**スキーマ v41**・79 テーブル。v20 は `rolepanel_panels.short_id`、v21 は `backup_restore_links`、v22 は `ticket_panels.title` / `description` の追加、v23 は `verify_settings` / `verify_challenges`、v24 は `tempvoice_settings` / `temp_voice_channels`、v25 は `announcements` の追加、v26 は `announcements.revision` / `last_sent_slot` の追加、v27 は `warn_rules` / `warn_rule_firings` の追加、v28 は `setup_assets` / `setup_blocked` の追加、v29 は `radar_settings` / `radar_bands` / `radar_incidents` / `radar_evidence` / `radar_join_events` / `radar_releases` / `radar_audit_logs` の追加、v30 は `suggestion_settings` / `suggestions` / `suggestion_votes` の追加、v31 は `rolepanel_panels.updated_at` の追加、v32 は `radar_network_settings` / `radar_network_signals` / `radar_network_appeals` / `radar_network_audit_logs` の追加、v33 は `guild_settings.panic_incident_actions_enabled` / `panic_incident_actions_hours` と `lockdowns.incident_actions` の追加、v34 は `sticky_role_settings` / `sticky_role_snapshots` の追加、v35 は `counter_config` / `stat_counters` の追加、v36 は `ngword_settings` / `ngword_entries` の追加、v37 は `ticket_autoclose_settings` の追加と `tickets.last_activity_at` / `autoclose_warned_at` / `autoclose_state` / `autoclose_claimed_at` / `autoclose_retry_at` の追加、v38 は `guild_settings.antinuke_extra_detection_enabled` / `antinuke_extra_punish_enabled` の追加、v39 は `invite_tracker_settings` / `invite_cache` / `invite_uses` の追加、v40 は `rolepanel_panels.style` / `revision` の追加と `temp_role_settings` / `temp_roles` の追加、v41 は `ngword_automod` の追加）。サービスを追加・変更・削除したら、**同一コミット / PR 内で**このファイルを更新してください（[`../AGENTS.md`](../AGENTS.md) 第 1 章・第 2 章）。
+> 第 1 弾・第 2 弾・第 3 弾（UX 改良と Web ダッシュボード）・第 4 弾（口コミ改善の追加対応）・第 5 弾（自己再起動 / 一般コマンドの ephemeral 設定）・第 6 弾（サーバーサイドセッション / ダッシュボード改善）・第 7 弾（Jev AI モデレーション）・第 8 弾（詳細監査ログ）・第 9 弾（レベル・XP）・第 10 弾（スティッキーメッセージ `sticky`）・第 11 弾の第 1 段階（サーバー構成バックアップ `backup`）・バックアップ第 2 段階（ドライラン差分表示）・バックアップ第 3 段階（安全モード復元）・第 11 弾の第 2 段階（不正 Bot 追加・外部 Bot/Webhook 監視 `bot_guard`）・第 13 弾（スターボード `starboard`）・分散スパム（クロスユーザー連投）とソルト対策・UX 第 4 弾（スティッキーの Embed 化・チケットパネルの本文編集）・第 15 弾（認証パネル `verify`）・第 16 弾（自動ボイスチャンネル `tempvoice`）・第 17 弾（タグ・抽選の Web 化と定期アナウンス `announce`）・第 18 弾（警告の累積オート処置 `warn_escalation`）・第 19 弾（`/setup` 司令塔 第 1 弾＝機能カタログ `setup_catalog`・一括プリフライト `setup_preflight`・ID 記録と理由残留 `setup_state`）・第 20 弾（サーバー防衛レーダー `defense_radar` 第 1 弾）・第 22 弾（スティッキーロール `sticky_roles`）・第 23 弾（サーバー統計カウンター `counters`）・第 24 弾（NGワードフィルタ `ngword`）・第 25 弾（チケットの自動クローズ）・第 26 弾（Anti-Nuke 追加トリガー）・第 27 弾（招待トラッカー `invites`）・第 28 弾（ボタン式ロールパネル・期限付きロール `temp_roles`）・第 29 弾（NGワードの Discord AutoMod 同期）・第 30 弾（キーワード自動応答 `autoresponder`）に合わせて更新済み（**スキーマ v42**・81 テーブル。v20 は `rolepanel_panels.short_id`、v21 は `backup_restore_links`、v22 は `ticket_panels.title` / `description` の追加、v23 は `verify_settings` / `verify_challenges`、v24 は `tempvoice_settings` / `temp_voice_channels`、v25 は `announcements` の追加、v26 は `announcements.revision` / `last_sent_slot` の追加、v27 は `warn_rules` / `warn_rule_firings` の追加、v28 は `setup_assets` / `setup_blocked` の追加、v29 は `radar_settings` / `radar_bands` / `radar_incidents` / `radar_evidence` / `radar_join_events` / `radar_releases` / `radar_audit_logs` の追加、v30 は `suggestion_settings` / `suggestions` / `suggestion_votes` の追加、v31 は `rolepanel_panels.updated_at` の追加、v32 は `radar_network_settings` / `radar_network_signals` / `radar_network_appeals` / `radar_network_audit_logs` の追加、v33 は `guild_settings.panic_incident_actions_enabled` / `panic_incident_actions_hours` と `lockdowns.incident_actions` の追加、v34 は `sticky_role_settings` / `sticky_role_snapshots` の追加、v35 は `counter_config` / `stat_counters` の追加、v36 は `ngword_settings` / `ngword_entries` の追加、v37 は `ticket_autoclose_settings` の追加と `tickets.last_activity_at` / `autoclose_warned_at` / `autoclose_state` / `autoclose_claimed_at` / `autoclose_retry_at` の追加、v38 は `guild_settings.antinuke_extra_detection_enabled` / `antinuke_extra_punish_enabled` の追加、v39 は `invite_tracker_settings` / `invite_cache` / `invite_uses` の追加、v40 は `rolepanel_panels.style` / `revision` の追加と `temp_role_settings` / `temp_roles` の追加、v41 は `ngword_automod` の追加、v42 は `autoresponder_settings` / `autoresponder_rules` の追加）。サービスを追加・変更・削除したら、**同一コミット / PR 内で**このファイルを更新してください（[`../AGENTS.md`](../AGENTS.md) 第 1 章・第 2 章）。
 
 
 ## この層に置くもの
@@ -40,7 +40,7 @@
 
 | ファイルパス | 機能概要 | 主に扱うテーブル | 利用元（Cog / Web） | 備考 |
 | --- | --- | --- | --- | --- |
-| `services/database.py` | SQLite 接続・PRAGMA・マイグレーション・トランザクション・`VACUUM INTO` バックアップ | 全テーブル / `schema_version` | 全 Cog / Web | 接続の唯一の入口（スキーマ v41）。`backup_to()` は独立した接続で実行し、共有の書き込みロックを長時間占有しない
+| `services/database.py` | SQLite 接続・PRAGMA・マイグレーション・トランザクション・`VACUUM INTO` バックアップ | 全テーブル / `schema_version` | 全 Cog / Web | 接続の唯一の入口（スキーマ v42）。`backup_to()` は独立した接続で実行し、共有の書き込みロックを長時間占有しない
 | `services/revision.py` | 同時編集の世代（`revision`）の正規化・欠落（`absent`）の表現・競合例外 `RevisionConflict` | なし | `services/guild_settings.py` / `services/welcome.py` / `services/rolepanel.py` / Web | Discord 非依存。revision の比較は各サービスの書き込みトランザクション内で行う |
 | `services/update.py` | 自己更新（`git pull --ff-only` の実行と結果分類、`requirements*.txt` / `constraints.txt` 変更時の `pip install`、`.env.example` に増えた項目の `.env` への自動追記） | なし | `cogs/owner.py`（`/update`）・`main.py`（起動時の `sync_env_at_startup()`） | Discord 非依存。失敗理由を日本語に分類し、成功時だけ再起動する。`.env` は既存の値を変えず、差分が無ければ書き換えない |
 | `services/bot_bridge.py` | Bot → Web のスナップショット（ギルド名・チャンネル（`type` / `private` / `nsfw` / `restricted`）・ロール・レイテンシ・稼働時間・ゲートウェイ接続）と、Web → Bot の**操作ランナー**（`backup.create`・`config.changed`）。**鮮度付きの稼働状態 `snapshot_status()`**（更新が 90 秒超で `stale: True`・実効 `ready: False`、ゲートウェイ切断も `ready: False`）。`discord` 非依存 | なし（メモリ） | `main.py` / `web/` | 同一プロセスで動く Web が Bot のライブ状態を参照し、ライブ状態が要る操作（手動バックアップの作成）と設定キャッシュの破棄を Bot 側で実行するためのブリッジ。Bot 未起動のときは `BotUnavailable` |
@@ -97,13 +97,14 @@
 | `services/reminders.py` | リマインダーの登録・一覧・取消・期限判定・送信済み記録・DM 指定・スヌーズ・完了 | `reminders` | `cogs/reminders.py` / Web | スヌーズは既存の完了と新規作成を 1 トランザクションで行う |
 | `services/announce.py` | 定期アナウンス（毎日・毎週の決まった時刻に自動投稿）の設定・予定計算・冪等キー — 時刻は IANA タイムゾーンで解釈し UTC で保存（夏時間も毎回計算し直す）。作成・変更・削除・ON/OFF・期限到来の取得・「その回」の送信権の確保（`claim_slot`）・送信/失敗の記録 | `announcements` | `cogs/announce.py` / `web/`（機能設定の定期アナウンス画面） | Discord 非依存。作成しただけでは OFF（明示 opt-in）。`last_slot`（回の UTC 時刻）を条件付き UPDATE で確保するため、再起動・ループの重複・Web からの同時操作でも同じ回を二度投稿しない。`due()` は表示・送信対象の列挙で `db.conn` を使い、実際の送信権は `claim_slot()`（`enabled = 1`・期待した `next_run_at`・設定の世代 `revision` を条件にする）の条件付き UPDATE で確定する。設定を変えるたびに `revision` を +1 し、送信できた回は `mark_sent()`（`last_slot` / `last_sent_slot` / `revision` 条件。同じ回は二度数えない）、失敗は `mark_error()`（`next_run_at` / `last_slot` / `revision` 条件）で記録するので、本文・見出し・名前だけの編集の後でも古い送信の結果が新しい設定を上書きしない |
 | `services/tags.py` | サーバーごとのカスタムタグ（登録・取得・一覧・削除・利用回数・変数展開） | `tags` | `cogs/tags.py` / `web/`（機能設定のタグ画面） | `{user}` `{mention}` `{server}` `{channel}`。Web からの上書き・削除は Bot の `/tag` と同じく「登録者本人か `manage_messages`」だけ。削除は `delete_tag(expected_author_id=...)` の条件付き DELETE で、読んでから消すまでに上書きされていたら消さない |
+| `services/autoresponder.py` | キーワード自動応答の設定（既定 OFF・クールダウン・除外/許可ロール・除外チャンネル・`revision`）とルール（完全一致/部分一致/前方一致/安全な正規表現）の登録・変更・削除・照合・変数展開・ヒット数 | `autoresponder_settings` / `autoresponder_rules` | `cogs/autorespond.py` / `web/`（機能設定の自動応答画面） | Discord 非依存。正規表現は `services/ngword.py` の ReDoS 静的検査（`validate_regex` / `regex_safety_problem`）を再利用し、保存済みのパターンも照合時に再確認する。照合は 1 メッセージにつき最初に一致した有効な 1 ルールだけ。変数は `{user}` `{mention}` `{server}` `{channel}` を 1 回だけ展開し、展開後は Discord の 1 メッセージ上限（2000 文字）に収める。照合は NGワードと同じ 2000 文字上限で切り、正規化は 1 メッセージにつき種類ごとに 1 回だけ行う。`revision` は設定・ルールを変えるたびに +1（変わらない保存では進めない）。クールダウンは 0〜3600 秒にクランプ |
 | `services/afk.py` | AFK（離席中）状態の保存・取得・解除・離席中のメンション件数・解除時のサマリー | `afk_states` | `cogs/afk.py` / Web | 解除時に直前の状態を返す |
 | `services/giveaway.py` | 抽選の作成・参加・参加の取り消し・期限判定・締切・開催中の編集・当選者決定・再抽選（既当選者除外） | `giveaways` / `giveaway_entries` | `cogs/giveaway.py` / `web/`（機能設定の抽選画面。投稿・締切・再抽選は `bot_bridge` の `giveaway.*` で Cog の処理を呼ぶ） | 必須ロール・当選確率・`winner_ids`。開始は `create(ended=True)` の**準備中**で登録し、描画に成功したら `activate()` で開催中にする（準備中は `due()` の対象外なので、描画に失敗して削除にも失敗しても「0 人当選の締切」が走る孤児を残さない）。後始末は `remove()` / `finish()` |
 | `services/tools.py` | サイコロ・候補選択・コイントス・Embed 内容の検証 — 純粋関数 | なし | `cogs/tools.py` / Web | Discord 非依存 |
 | `services/info.py` | DB 応答時間・処罰件数の集計・稼働時間の表示 | `punishments`（読取） | `cogs/info.py` / Web | `/ping` `/userinfo` 用 |
 
 
-## テーブル対応（スキーマ v41・79 テーブル）
+## テーブル対応（スキーマ v42・81 テーブル）
 
 
 | テーブル | 所有サービス | 用途 |
@@ -180,6 +181,8 @@
 | `reminders` | `services/reminders.py` | リマインダー（期限・送信済み・取消・DM 指定 `dm`・完了 `completed_at`・通知 `message_id`・再試行 `next_attempt_at`） |
 | `announcements` | `services/announce.py` | 定期アナウンス（ギルド＋名前が一意）。投稿先・予定（`daily 09:00` / `weekly mon 09:00`）・タイムゾーン・見出し・本文・ON/OFF・次回 `next_run_at`（UTC）・送信済みの回 `last_slot`（回の UTC 時刻の冪等キー）・送信を記録した回 `last_sent_slot`（同じ回の二重計上を防ぐ）・最終送信・送信回数・前回のエラー・設定の世代 `revision`（作成時 1・設定編集で +1）・作成/更新者 |
 | `tags` | `services/tags.py` | サーバーごとのタグ（ギルド＋名前が主キー） |
+| `autoresponder_settings` | `services/autoresponder.py` | ギルドごとの自動応答設定（ON/OFF 既定 OFF・クールダウン秒数・除外ロール/チャンネル・許可ロールの JSON・楽観ロックの `revision`・最終変更者） |
+| `autoresponder_rules` | `services/autoresponder.py` | 自動応答の 1 ルール（トリガー種別・表示用の `trigger`・照合用の `match_key`・返信本文・有効フラグ・返信回数 `hits`・作成/更新者。`(guild_id, trigger_type, match_key)` は一意） |
 | `afk_states` | `services/afk.py` | ギルドごとの AFK 状態（離席中のメンション件数 `mention_count`） |
 | `giveaways` | `services/giveaway.py` | 抽選（メッセージ ID キー・締切・終了フラグ・必須ロール `required_role_id`・当選履歴 `winner_ids`） |
 | `giveaway_entries` | `services/giveaway.py` | 抽選の参加者 |
@@ -207,7 +210,7 @@
 | `await close()` | 接続を閉じる |
 | `conn` | `aiosqlite.Connection`（未接続なら例外） |
 | `connected` | 接続済みかどうか |
-| `await schema_version()` | 現在のスキーマバージョン（v41。最新は `services/database.py` の `SCHEMA_VERSION`）
+| `await schema_version()` | 現在のスキーマバージョン（v42。最新は `services/database.py` の `SCHEMA_VERSION`）
 | `await pragma(name)` | PRAGMA の値を文字列で取得 |
 | `await backup_to(path)` | WAL 中の DB を 1 ファイルへ複製 |
 | `transaction()` | 接続単位で排他した書き込みトランザクション。`async with db.transaction() as conn:` で `BEGIN IMMEDIATE` 〜 `commit()` / `rollback()` を 1 本のロックで直列化する（内部で `commit()` するサービス関数の書き込みは巻き戻せない点に注意） |
@@ -1007,6 +1010,25 @@
 | `await delete_tag(db, guild_id, name)` | 削除（存在しなければ `False`） |
 | `await increment_uses(db, guild_id, name)` | 利用回数 +1 |
 | `clean_name` / `clean_content` | 入力検証 |
+
+## services/autoresponder.py — キーワード自動応答
+
+- **機能概要**: ギルドごとの自動応答設定（既定 OFF・opt-in）とルールの登録・照合・変更・削除。返信本文はタグと同じ変数構文（`{user}` `{mention}` `{server}` `{channel}`）を展開する。
+- **利用元**: `cogs/autorespond.py` / Web。
+- **扱うテーブル**: `autoresponder_settings` / `autoresponder_rules`。
+
+### 公開関数
+
+| 関数 | 説明 |
+| --- | --- |
+| `await get_settings` / `await has_settings` | 設定の取得（未保存なら既定値＝OFF・revision 0） |
+| `await update_settings(db, guild_id, *, expected_revision, changes, audit, **fields)` | 設定の保存。`revision` を +1 し、`expected_revision` が古ければ `RevisionConflict` |
+| `await list_rules` / `await get_rule` | ルールの一覧・取得（登録順・別ギルドは見えない） |
+| `await add_rule` / `await update_rule` / `await remove_rule` | ルールの追加・変更・削除（検証・重複・50 件上限・設定の `revision` を +1） |
+| `await increment_hits` | 実際に返信した回数を +1 |
+| `validate_trigger_type` / `validate_trigger` / `clean_reply` / `clamp_cooldown` | 入力検証（正規表現は `ngword.validate_regex` の ReDoS 静的検査を再利用） |
+| `matches_rule` / `find_match` / `render_reply` / `preview` | 照合・最初の 1 件・変数展開・判定テスト用のプレビュー |
+| `channel_excluded` / `author_blocked` | 除外チャンネル（スレッドは親）・除外/許可ロールの判定 |
 
 ## services/afk.py — AFK
 

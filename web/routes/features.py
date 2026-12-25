@@ -82,6 +82,12 @@ FEATURE_GROUPS: tuple[tuple[str, tuple[dict[str, str], ...]], ...] = (
                 "desc": "サーバー共通の定型文・FAQ を登録・編集します。",
             },
             {
+                "key": "autorespond",
+                "icon": "💬",
+                "label": "自動応答",
+                "desc": "キーワードに一致した投稿へ、定型文を自動で返信します（既定 OFF・メンション無効）。",
+            },
+            {
                 "key": "giveaway",
                 "icon": "🎁",
                 "label": "抽選",

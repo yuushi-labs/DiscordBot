@@ -23,6 +23,7 @@
 - **AI モデレーション（Jev AI・任意）** — ローカル判定で何も検知しなかった投稿だけを TypeSafe の Jev AI で補助判定。サーバー単位の opt-in（既定 OFF）＋ AI 専用ドライラン（既定 ON）で、AI 単独の Kick / BAN は行わない。本文は ID を伏せて 600 字に圧縮し、月 $4.70（毎月 17 日 00:00 UTC リセット）の予算内でだけ動く。`/setup` Page 5・`/ai`・Web から設定でき、`JEV_API_KEY` 未設定なら無効。
 - **NGワードフィルタ（任意）** — 単語・フレーズ・正規表現に一致する投稿を検知し、削除のみ／削除＋Heat加算（段階的処置）／削除＋警告を選べる。日本語の崩し書き（全角/半角・ゼロ幅文字・スペースや記号挟み・長音「ー」・カタカナ/ひらがな）を正規化してから照合し、コードブロック（閉じられていないものは末尾まで）・カスタム絵文字・メンションは対象外（インラインコードは判定）。ギルドごとの opt-in（既定 OFF）で、全体ドライラン中は記録だけ。危険な正規表現（後方参照・入れ子の繰り返し・隣り合う繰り返し・量指定子の過多）は登録時に拒否し、編集後の本文も判定する。単語・フレーズは **Discord 純正 AutoMod（KEYWORD ルール）への同期**にも対応（opt-in・既定 OFF・`/filter automod` と Web の「🤖 Discord AutoMod 同期」カード）。Bot が作成した専用ルールだけを更新・削除し、管理者が手動で作成した AutoMod ルールには触れない。正規表現・文字数超過・上限超過はスキップ理由と件数を記録し、除外の上限超過は切り詰めず失敗として理由を返す。ルールの有効/無効はフィルタの ON/OFF と全体ドライラン（ON の間は無効）に合わせる。`/filter` と Web の「🚫 NGワード」画面から設定でき、本文そのものは保存しない。
 - **自動ボイスチャンネル（Temp Voice）** — ハブの VC に入るだけで自分専用の VC ができ、部屋主はパネルからロック・非表示・人数制限・部屋名の変更・部屋主の譲渡・メンバーのキックができる。ギルドごとの opt-in（既定 OFF）で、1 人 1 部屋・同時部屋数の上限・カテゴリの 50 チャンネル上限を守り、空室は削除直前に人数を確かめて片付ける（`/tempvoice`・Web の「🧩 機能設定」から設定）。
+- **キーワード自動応答（任意）** — メッセージに含まれるキーワード（完全一致 / 部分一致 / 前方一致 / 安全な正規表現）に一致したら定型文を自動で返信する（Step 3-⑫）。ギルドごとの opt-in（既定 OFF）で、Bot・Webhook・他 Bot は無視し、1 メッセージにつき最初に一致した 1 ルールだけが返信。同じルール・同じチャンネル／同じユーザーにクールダウン（既定 10 秒・0〜3600 秒にクランプ）。除外ロール・除外チャンネル（スレッドは親）・許可ロールに対応。返信は `AllowedMentions.none()` でメンションは飛ばず、`{user}` `{mention}` `{server}` `{channel}` の変数が使える。全体ドライラン中は送信せず記録のみ、NGワードに一致する投稿には返信しない。正規表現は既存の NGワードの ReDoS 静的検査を再利用し、危険な構文は登録できない。`/autorespond` と Web の「💬 自動応答」画面から設定できる。
 - **一般コマンドの返信を実行者だけに** — `/setup` か Web の設定で ON にすると、`/help` `/userinfo` `/tag` `/remind` などの返信が実行した人にだけ見える（`.!` プレフィックスは Discord の仕様上、通常表示）。
 
 ## 動作環境
@@ -193,6 +194,7 @@ pip-audit                            # 入れた環境の依存を監査
 | 投票・アンケート | `/poll` | 選択肢 5 つ＋確認・取消・締切 Button（リアルタイム集計） |
 | リマインダー | `/remind set` `/remind list` `/remind cancel` | 通知メッセージのスヌーズ・完了 Button |
 | カスタムタグ | `/tag set` `/tag get` `/tag list` `/tag delete` | 一覧の Select |
+| キーワード自動応答 | `/autorespond status` `/autorespond toggle` `/autorespond add` `/autorespond remove` `/autorespond list` `/autorespond cooldown` `/autorespond exclude` `/autorespond allow` `/autorespond test` | — |
 | AFK | `/afk [理由]` | — |
 | 抽選 | `/giveaway start` `/giveaway list` `/giveaway end` `/giveaway edit` `/giveaway reroll` | 参加 Button（期限で自動抽選） |
 | サイコロ・選択・コイントス | `/dice` `/choose` `/coinflip` | — |
@@ -201,4 +203,4 @@ pip-audit                            # 入れた環境の依存を監査
 | Web ダッシュボードの案内 | `/dashboard` | 公開 URL を開くリンク Button |
 
 
-すべて `/` と `.!` の両方で動き、状態は SQLite（スキーマ v41・79 テーブル）に保存するため再起動後もボタン・リマインダー・抽選がそのまま動きます。実装の詳細とコマンド一覧は [`cogs/README.md`](cogs/README.md)、サービスとテーブルの対応は [`services/README.md`](services/README.md) を参照してください。既定値（プリセットの数値・しきい値など）は [`services/tuning.py`](services/tuning.py) に集約しており、SPEC 9.4 で確定しています（ギルド単位の上書きは `⚙️ 数値詳細(Modal)` や Web の設定画面から）。
+すべて `/` と `.!` の両方で動き、状態は SQLite（スキーマ v42・81 テーブル）に保存するため再起動後もボタン・リマインダー・抽選がそのまま動きます。実装の詳細とコマンド一覧は [`cogs/README.md`](cogs/README.md)、サービスとテーブルの対応は [`services/README.md`](services/README.md) を参照してください。既定値（プリセットの数値・しきい値など）は [`services/tuning.py`](services/tuning.py) に集約しており、SPEC 9.4 で確定しています（ギルド単位の上書きは `⚙️ 数値詳細(Modal)` や Web の設定画面から）。

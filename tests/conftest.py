@@ -29,6 +29,7 @@ COGS = (
     "cogs.polls",
     "cogs.reminders",
     "cogs.tags",
+    "cogs.autorespond",
     "cogs.afk",
     "cogs.giveaway",
     "cogs.announce",
