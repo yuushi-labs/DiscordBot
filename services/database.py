@@ -17,7 +17,7 @@ from typing import Any
 
 import aiosqlite
 
-SCHEMA_VERSION = 41
+SCHEMA_VERSION = 42
 
 SCHEMA_V1 = """
 CREATE TABLE IF NOT EXISTS schema_version (
@@ -1533,6 +1533,53 @@ CREATE TABLE IF NOT EXISTS ngword_automod (
 """
 
 
+# v42: キーワード自動応答（Auto-Responder / Step 3-⑫）。
+#
+# - `autoresponder_settings` はギルドごとに 1 件（既定 OFF・明示 opt-in）。
+#   `enabled` が OFF の間はメッセージ判定をほぼ行わない。`cooldown_seconds` は同じルール・
+#   同じチャンネル/ユーザーへの連続返信を抑える秒数（既定 10・0〜3600 にクランプ）。
+#   `excluded_role_ids` / `excluded_channel_ids` は対象外、`required_role_ids` は空なら
+#   誰でも・設定するとそのいずれかを持つメンバーだけが対象。
+#   `revision` は設定・ルールを変更するたびに +1 する楽観ロックの世代。
+# - `autoresponder_rules` は 1 ルール 1 行。`trigger_type` は `exact` / `contains` /
+#   `startswith` / `regex`（安全な正規表現だけ）。`trigger` は表示用、`match_key` は
+#   照合用に正規化したトリガー。`reply` は返信本文（`{user}` などの変数に対応）。
+#   `hits` は実際に返信した回数（ドライラン中は数えない）。
+SCHEMA_V42 = """
+CREATE TABLE IF NOT EXISTS autoresponder_settings (
+    guild_id             INTEGER PRIMARY KEY,
+    enabled              INTEGER NOT NULL DEFAULT 0,
+    cooldown_seconds     INTEGER NOT NULL DEFAULT 10,
+    excluded_role_ids    TEXT    NOT NULL DEFAULT '[]',
+    excluded_channel_ids TEXT    NOT NULL DEFAULT '[]',
+    required_role_ids    TEXT    NOT NULL DEFAULT '[]',
+    revision             INTEGER NOT NULL DEFAULT 0,
+    updated_at           TEXT    NOT NULL DEFAULT '',
+    updated_by           INTEGER
+);
+
+CREATE TABLE IF NOT EXISTS autoresponder_rules (
+    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+    guild_id     INTEGER NOT NULL,
+    trigger_type TEXT    NOT NULL DEFAULT 'contains',
+    trigger      TEXT    NOT NULL,
+    match_key    TEXT    NOT NULL,
+    reply        TEXT    NOT NULL,
+    enabled      INTEGER NOT NULL DEFAULT 1,
+    hits         INTEGER NOT NULL DEFAULT 0,
+    created_by   INTEGER,
+    created_at   TEXT    NOT NULL,
+    updated_at   TEXT    NOT NULL,
+    updated_by   INTEGER
+);
+
+CREATE INDEX IF NOT EXISTS idx_autoresponder_rules_guild
+    ON autoresponder_rules (guild_id, id);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_autoresponder_rules_unique
+    ON autoresponder_rules (guild_id, trigger_type, match_key);
+"""
+
+
 MIGRATIONS: tuple[tuple[int, str], ...] = (
     (1, SCHEMA_V1),
     (2, SCHEMA_V2),
@@ -1575,6 +1622,7 @@ MIGRATIONS: tuple[tuple[int, str], ...] = (
     (39, SCHEMA_V39),
     (40, SCHEMA_V40),
     (41, SCHEMA_V41),
+    (42, SCHEMA_V42),
 )
 
 

@@ -155,8 +155,8 @@ GENRES: tuple[Genre, ...] = (
         key="tools",
         label="便利ツール",
         emoji="🧰",
-        summary="投票・リマインダー・タグ・AFK・抽選・サイコロ・Embed 作成など日常の便利機能です。",
-        cog_names=("Polls", "Reminders", "Tags", "Afk", "Giveaway", "Tools"),
+        summary="投票・リマインダー・タグ・自動応答・AFK・抽選・サイコロ・Embed 作成など日常の便利機能です。",
+        cog_names=("Polls", "Reminders", "Tags", "Autoresponder", "Afk", "Giveaway", "Tools"),
     ),
     Genre(
         key="info",

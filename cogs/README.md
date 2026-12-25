@@ -48,6 +48,7 @@
 | `cogs/polls.py` | ボタン式の投票・アンケート（リアルタイム集計・手動/自動締切） | `/poll` | あり（選択肢 5 つ＋自分の投票確認・取り消し・締切 Button） | 依存: `services/polls`・`services/duration`。`duration` 指定で `tasks.loop` が自動締切 |
 | `cogs/reminders.py` | リマインダー（SQLite 保存＋`tasks.loop` で通知） | `/remind` `/remind set` `/remind list` `/remind cancel` | あり（通知メッセージの +10分 / +1時間 / 完了 Button） | 依存: `services/reminders`・`services/duration`。DM 指定とチャンネルへのフォールバック |
 | `cogs/tags.py` | サーバーごとのカスタムタグ（定型文・FAQ・変数展開） | `/tag` `/tag set` `/tag get` `/tag list` `/tag delete` | あり（一覧から選んで表示する Select） | 依存: `services/tags`。`{user}` `{mention}` `{server}` `{channel}` を展開。Web の機能設定（🏷️ タグ）からも同じ `services/tags` で作成・本文変更・削除ができる（上書き・削除は Bot と同じく登録者本人か `manage_messages`）。`/tag delete` も、モデレーター（`administrator` / `manage_messages`）は無条件・権限のない作者は `expected_author_id` 付き DELETE と結果確認にし、読んだあとに差し替えられていたら消さない |
+| `cogs/autorespond.py` | キーワード自動応答（定型文をキーワードに自動返信・既定 OFF・opt-in） | `/autorespond`（状態）`/autorespond status` `toggle` `add` `remove` `list` `cooldown` `exclude` `allow` `test`（`status` `list` `test` は管理者/Mod 以上、変更は `manage_guild`） | なし | 依存: `services/autoresponder`・`services/ngword`・`services/guild_settings`・`services/logging`（`autoresponder_admin_action` / `autoresponder_reply` / `autoresponder_dry_run`）。ギルドごとの opt-in（既定 OFF）。`on_message` で Bot・Webhook・他 Bot・DM・システムメッセージを無視し、1 メッセージ 1 回（最初に一致した有効ルールだけ）・同じルール×同じチャンネル/ユーザーにクールダウン（既定 10 秒・0〜3600 秒）・除外ロール/チャンネル（スレッドは親）・許可ロール・`AllowedMentions.none()`・全体ドライラン中は記録のみ・NGワードに一致する投稿には返信しない。正規表現は `ngword.validate_regex` の ReDoS 静的検査を再利用。設定・ルールは 10 秒キャッシュ（コマンド変更で即失効・Web 変更は最大 10 秒で反映、OFF のギルドはほぼコストゼロ）。`web/routes/autorespond.py`（`/guilds/{id}/autorespond`）と同じ設定を共有 |
 | `cogs/afk.py` | AFK（離席中）登録・メンション時の自動返信・解除時の離席時間/メンション件数サマリー | `/afk` | なし | 依存: `services/afk` |
 | `cogs/giveaway.py` | 参加ボタン付き抽選（自動締切・当選発表・再抽選・開催中の編集・参加の取り消し） | `/giveaway` `/giveaway start` `/giveaway list` `/giveaway end` `/giveaway edit` `/giveaway reroll` | あり（参加 Button・参加取り消し Button） | 依存: `services/giveaway`・`services/duration`・`services/view_state`。当選確率・必須ロール・既当選者除外の再抽選・DM 通知。Web の機能設定（🎁 抽選）から開始・締切・編集・再抽選ができる（`main.web_action` の `giveaway.create` / `edit` / `end` / `reroll` が同じ処理を呼ぶ。投稿先がこのサーバーのチャンネルか・実行者と Bot が投稿/`embed_links` できるかを Cog 側でも確認し、登録は準備中（`ended = 1`）で行って描画に成功したときだけ `activate()` で開催中にする。描画に失敗したら登録と準備中の投稿を取り消し、削除にも失敗しても締切処理の対象にしない。編集の描画は締切と同じ表示ロックで最新の状態を読み直す） |
 | `cogs/announce.py` | 定期アナウンス: 毎日・毎週の決まった時刻に決まった文面を自動投稿する（既定 OFF・明示 opt-in） | `.!announce` `/announce list` `/announce add` `/announce edit` `/announce toggle` `/announce test` `/announce remove`（設定はすべて `manage_guild`） | あり（削除の確認 Button） | 依存: `services/announce`・`services/view_state`・`services/logging`（投稿・管理操作の監査記録）。時刻はアナウンスごとの IANA タイムゾーンで解釈し、夏時間も `zoneinfo` で毎回計算する。20 秒ごとの `tasks.loop` が期限到来分を送信し、送信の前に `claim_slot()` の条件付き UPDATE で「その回」を確保する（冪等キー。再起動・重複起動でも二度投稿しない）。送信は `AllowedMentions.none()` を明示し、投稿先の権限を送信の直前に確認する。確保の条件と `mark_sent()` / `mark_error()` には設定の世代 `revision` も含め、見出し・名前だけの編集も確保後の読み直しと `channel.send()` 直前の読み直しで反映する（OFF・削除・投稿先の変更なら送らない）。Web の機能設定（📢 定期アナウンス）と同じ設定を共有 |
@@ -1198,6 +1199,38 @@
 - 一覧の Select は最大 25 件。それ以上は `/tag get 名前` を使う。
 - `/tag delete` は、モデレーター（`administrator` / `manage_messages`）は無条件、権限のない作者だけ**読んだときの作者を条件にした DELETE**（`expected_author_id`）にし、
   確認してから削除するまでの間に上書き・削除されていたら消さずに理由（上書き／削除済み）を返す（Web の 🏷️ タグと同じ扱い）。
+
+## cogs/autorespond.py — キーワード自動応答
+
+- **機能概要**: メッセージに含まれるキーワード（完全一致 / 部分一致 / 前方一致 / 安全な正規表現）に一致したら定型文を自動で返信する。ギルドごとの opt-in（既定 OFF）。
+- **ロード方法**: 常時ロード。`on_message` リスナーで判定する。
+- **依存**: `services/autoresponder`・`services/ngword`・`services/guild_settings`・`services/logging`。
+- **安全ガード**: Bot・Webhook・他 Bot・DM・システムメッセージは無視。1 メッセージにつき最初に一致した有効な 1 ルールだけ。同じルール×同じチャンネル／同じユーザーにクールダウン（`cooldown_seconds`・既定 10 秒・0 で無効・最大 3600 秒）。除外ロール・除外チャンネル（スレッドは親チャンネルも照合）・許可ロール（設定時はそのいずれかを持つ人だけ）。返信は必ず `AllowedMentions.none()` を付ける。全体ドライラン（`guild_settings.dry_run`）中は送信せず、詳細監査ログが ON なら `autoresponder_dry_run` を記録する。NGワードフィルタが有効なギルドでは、NGワードに一致する投稿には自動応答しない。
+- **キャッシュ**: 設定・ルール（有効時のみ NGワードの登録も）を 10 秒キャッシュする（`CACHE_TTL_SECONDS`）。コマンドからの変更は `invalidate_cache()` で即座に捨てる。Web からの変更は最大 10 秒で反映される。OFF のギルドはキャッシュされた OFF 判定で抜ける。
+- **監査ログ**: 管理操作は `autoresponder_admin_action`、実際の返信は `autoresponder_reply`（ルール番号・種別・メッセージ ID のみ。投稿本文は残さない）、ドライランは `autoresponder_dry_run`。
+
+### コマンド
+
+| コマンド | 種別 | 権限 | 説明 | 主な引数 |
+| --- | --- | --- | --- | --- |
+| `/autorespond` | ハイブリッド | 管理者/Mod | 状態と使い方の案内（サブコマンドなしと同じ） | なし |
+| `/autorespond status` | ハイブリッド | 管理者/Mod | 有効/無効・ルール数・返信回数・クールダウン・除外/許可ロール・ドライラン状態を表示 | なし |
+| `/autorespond toggle` | ハイブリッド | `manage_guild` | ON / OFF を切り替え | `state`（任意・on/off） |
+| `/autorespond add` | ハイブリッド | `manage_guild` | ルールを追加（1〜100 文字・重複不可・50 件まで） | `trigger` `reply` `trigger_type`（任意・contains/exact/startswith/regex） |
+| `/autorespond remove` | ハイブリッド | `manage_guild` | 番号を指定してルールを削除 | `rule_id` |
+| `/autorespond list` | ハイブリッド | 管理者/Mod | 登録ルールの一覧（実行した人だけに表示） | なし |
+| `/autorespond cooldown` | ハイブリッド | `manage_guild` | クールダウン秒数を設定（0〜3600・範囲外はクランプ） | `seconds` |
+| `/autorespond exclude` | ハイブリッド | `manage_guild` | 除外ロール・除外チャンネルの追加/削除（省略時は状態表示） | `role` `channel` `state`（すべて任意） |
+| `/autorespond allow` | ハイブリッド | `manage_guild` | 許可ロールの追加/削除（省略時は現在値を表示） | `role` `state`（任意） |
+| `/autorespond test` | ハイブリッド | 管理者/Mod | 入力した文章が一致するかテスト（実行した人だけに表示・保存しない） | `text`（1000 文字まで） |
+
+### 永続 View
+
+なし。
+
+- 返信本文の `{user}` `{mention}` `{server}` `{channel}` はタグと同じ変数構文で展開される（`services/tags.render_variables`・1800 文字）。
+- プレフィックス実行の `add` は `trigger` のあとに続く文を `reply` として受け取る（`trigger_type` は既定の `contains`）。種別を指定するときはスラッシュコマンドを使う。
+- `on_message` で例外が起きても他のリスナーを止めないよう捕捉してログに残す。返信の HTTP 失敗時はヒット数を増やさない。
 
 ## cogs/afk.py — AFK（離席中）
 

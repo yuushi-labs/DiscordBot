@@ -1,0 +1,239 @@
+{% extends "base.html" %}
+{% block title %}自動応答{% endblock %}
+{% block content %}
+{% include "_feature_tabs.html" %}
+<section class="hero">
+  <div>
+    <h1><span aria-hidden="true">💬</span> 自動応答（Auto-Responder）</h1>
+    <p class="lead">
+      メッセージに含まれるキーワード（完全一致 / 部分一致 / 前方一致 / 安全な正規表現）に一致したら、
+      定型文を自動で返信します。ギルドごとに ON にしたときだけ動きます（既定は OFF）。
+      返信はメンション無効（<code>@everyone</code> や他ユーザーを勝手にメンションしません）で、
+      1 メッセージにつき最初に一致した 1 ルールだけが返信します。
+    </p>
+  </div>
+  <div class="status-strip">ルール {{ rules|length }} / {{ max_rules }} 件</div>
+</section>
+
+{% if saved == '1' %}<p class="alert alert-ok" role="status">自動応答の設定を保存しました。</p>{% endif %}
+{% if notice %}<p class="alert alert-info" role="status">{{ notice }}</p>{% endif %}
+{% if error %}<p class="alert alert-error" role="alert">変更できませんでした: {{ error }}</p>{% endif %}
+{% if not can_edit %}<p class="alert alert-warn" role="status">この設定の変更は「サーバー管理」または管理者（Administrator）権限が必要です。画面は閲覧できますが、保存ボタンは無効です。</p>{% endif %}
+
+<section class="card">
+  <div class="card-head"><h2>いまの状態</h2></div>
+  <div class="form-grid">
+    <div>
+      <p class="muted small">状態</p>
+      <p><strong>{{ '✅ 有効' if settings.enabled else '⏸️ 無効（既定）' }}</strong></p>
+    </div>
+    <div>
+      <p class="muted small">ルール</p>
+      <p><strong>{{ rules|length }} / {{ max_rules }} 件</strong></p>
+    </div>
+    <div>
+      <p class="muted small">クールダウン</p>
+      <p><strong>{{ settings.cooldown_seconds }} 秒</strong></p>
+    </div>
+    <div>
+      <p class="muted small">ドライラン（管理設定）</p>
+      <p><strong>{{ 'ON（記録のみ）' if guild_dry_run else 'OFF（本番）' }}</strong></p>
+    </div>
+  </div>
+  <p class="hint">
+    {% if guild_dry_run %}
+    いまは管理設定のドライランが ON のため、一致しても返信を送らず、詳細監査ログが ON のギルドでは記録だけを残します。管理設定でドライランを OFF にすると本番の返信に切り替わります。
+    {% else %}
+    ドライランは OFF です。一致した投稿には自動で返信します。
+    {% endif %}
+  </p>
+  <p class="hint">
+    Bot・Webhook・他 Bot のメッセージは対象外です。同じルールは同じチャンネル／同じユーザーにクールダウンの間は連続で返信しません。
+    全体ドライラン中・NGワードに一致する投稿には返信しません。
+    本文では <code>{user}</code> <code>{mention}</code> <code>{server}</code> <code>{channel}</code> が使えます（タグと同じ構文）。
+  </p>
+</section>
+
+<section class="card">
+  <div class="card-head"><h2>判定テスト</h2></div>
+  <form method="post" action="/guilds/{{ guild.id }}/autorespond/test" class="stack">
+    <input type="hidden" name="csrf" value="{{ csrf }}" />
+    <label class="field">
+      <span>判定を試す文章（{{ max_test_chars }} 文字まで）</span>
+      <textarea name="text" rows="3" maxlength="{{ max_test_chars }}" {{ 'disabled' if not can_edit }}>{{ test_text }}</textarea>
+      <span class="hint">現在の登録内容で一致するか調べます。ここに入力した文章は保存しません。</span>
+    </label>
+    <div class="actions">
+      <button class="button" type="submit" {{ 'disabled' if not can_edit }}>判定をテストする</button>
+    </div>
+  </form>
+  {% if test_result %}
+  <div id="test-result" class="stack">
+    {% if test_result.matched %}
+    <p class="alert alert-warn" role="status">一致しました: <code>#{{ test_result.rule_id }}</code> <code>{{ test_result.trigger }}</code>（{{ test_result.rule_type_label }}）</p>
+    <p class="muted small">返信本文: {{ test_result.reply }}</p>
+    <p class="muted small">
+      {% if not test_result.rule_enabled %}このルールは無効（OFF）です。
+      {% elif not test_result.enabled %}自動応答は無効（OFF）のため、実際には返信しません。
+      {% elif test_result.dry_run %}ドライラン ON のため記録のみです（本番なら返信します）。
+      {% else %}本番なら返信します。{% endif %}
+    </p>
+    {% else %}
+    <p class="alert alert-ok" role="status">一致しませんでした。</p>
+    {% endif %}
+    <p class="muted small">正規化した本文: <code>{{ test_result.normalized or '（空）' }}</code></p>
+    {% if test_result.regex_normalized != test_result.normalized %}
+    <p class="muted small">正規化した本文（正規表現用）: <code>{{ test_result.regex_normalized or '（空）' }}</code></p>
+    {% endif %}
+    <p class="hint">除外ロール・許可ロールは実行者によって変わるため、このテストでは判定に含めていません。</p>
+  </div>
+  {% endif %}
+</section>
+
+<form method="post" action="/guilds/{{ guild.id }}/autorespond/settings" class="stack" data-confirm="この内容で自動応答の設定を保存しますか？" data-dirty-form>
+  <input type="hidden" name="csrf" value="{{ csrf }}" />
+  <input type="hidden" name="revision" value="{{ settings.revision }}" />
+  <section class="card">
+    <div class="card-head"><h2>有効・クールダウン</h2></div>
+    <label class="check">
+      <input type="checkbox" name="enabled" value="1" {{ 'checked' if settings.enabled }} {{ 'disabled' if not can_edit }} />
+      <span>キーワード自動応答を有効にする（このサーバーだけ・既定 OFF）</span>
+    </label>
+    <div class="form-grid">
+      <label class="field">
+        <span>クールダウン秒数（{{ min_cooldown }}〜{{ max_cooldown }} 秒・0 で無効）</span>
+        <input type="number" name="cooldown_seconds" min="{{ min_cooldown }}" max="{{ max_cooldown }}" value="{{ settings.cooldown_seconds }}" {{ 'disabled' if not can_edit }} />
+        <span class="hint">同じルールが同じチャンネル／同じユーザーに返信する最短の間隔です（既定 {{ default_cooldown }} 秒・範囲外はクランプ）。</span>
+      </label>
+    </div>
+  </section>
+
+  <section class="card">
+    <div class="card-head"><h2>除外ロール</h2></div>
+    {% with name='excluded_role_ids', label='対象外にするロール', hint='最大 ' ~ max_excluded_roles ~ ' 件。', current_ids=settings.excluded_role_ids, extra_roles=extra_roles_excluded %}
+    {% include "_role_multiselect.html" %}
+    {% endwith %}
+  </section>
+
+  <section class="card">
+    <div class="card-head"><h2>除外チャンネル</h2></div>
+    {% if channel_options %}
+    {% with name='excluded_channel_ids', label='対象外にするチャンネル', hint='スレッドは親チャンネルが除外なら対象外です。最大 ' ~ max_excluded_channels ~ ' 件。', options=channel_options, selected_ids=settings.excluded_channel_ids, invalid=(error_field == 'excluded_channel_ids') %}
+    {% include "_multi_select.html" %}
+    {% endwith %}
+    {% else %}
+    <label class="field">
+      <span>対象外にするチャンネル</span>
+      <input type="text" name="excluded_channel_ids" value="{{ settings.excluded_channel_ids | join(', ') }}" placeholder="例: 123456789012345678…" inputmode="numeric" {{ 'disabled' if not can_edit }} />
+      <span class="hint">チャンネル ID をカンマ区切りで指定します（最大 {{ max_excluded_channels }} 件）。</span>
+    </label>
+    {% endif %}
+  </section>
+
+  <section class="card">
+    <div class="card-head"><h2>許可ロール</h2></div>
+    {% with name='required_role_ids', label='反応させたいメンバーのロール（空なら全員）', hint='設定すると、このいずれかのロールを持つメンバーだけに反応します。最大 ' ~ max_required_roles ~ ' 件。', current_ids=settings.required_role_ids, extra_roles=extra_roles_required %}
+    {% include "_role_multiselect.html" %}
+    {% endwith %}
+  </section>
+
+  <div class="sticky-actions">
+    <button class="button button-primary" type="submit" {{ 'disabled' if not can_edit }}>この内容で保存する</button>
+    <span class="dirty-indicator" data-dirty-indicator hidden>● 未保存の変更があります</span>
+  </div>
+</form>
+
+<section class="card">
+  <div class="card-head"><h2>ルールを追加（{{ rules|length }} / {{ max_rules }} 件）</h2></div>
+  <form method="post" action="/guilds/{{ guild.id }}/autorespond/rules" class="stack" data-confirm="この内容で自動応答のルールを追加しますか？">
+    <input type="hidden" name="csrf" value="{{ csrf }}" />
+    <input type="hidden" name="revision" value="{{ settings.revision }}" />
+    <div class="form-grid">
+      <label class="field">
+        <span>トリガー種別</span>
+        <select name="trigger_type" {{ 'disabled' if not can_edit }}>
+          {% for key in trigger_types %}
+          <option value="{{ key }}" {{ 'selected' if key == 'contains' }}>{{ trigger_labels[key] }}（{{ key }}）</option>
+          {% endfor %}
+        </select>
+        <span class="hint">
+          {% for key in trigger_types %}{{ trigger_labels[key] }}: {{ trigger_descriptions[key] }}<br />{% endfor %}
+        </span>
+      </label>
+      <label class="field">
+        <span>トリガー（{{ max_trigger_length }} 文字まで）</span>
+        <input type="text" name="trigger" maxlength="{{ max_trigger_length }}" placeholder="例: 申請方法" required {{ 'disabled' if not can_edit }} />
+        <span class="hint">部分一致・前方一致は {{ min_trigger_length }} 文字以上。正規表現は後方参照・入れ子の繰り返しなど危険な構文を拒否します。</span>
+      </label>
+    </div>
+    <label class="field">
+      <span>返信本文（{{ max_reply_length }} 文字まで）</span>
+      <textarea name="reply" rows="4" maxlength="{{ max_reply_length }}" placeholder="例: 申請は {channel} のフォームからお願いします！" required {{ 'disabled' if not can_edit }}></textarea>
+      <span class="hint"><code>{user}</code> <code>{mention}</code> <code>{server}</code> <code>{channel}</code> が使えます。メンションは飛びません。</span>
+    </label>
+    <label class="check">
+      <input type="checkbox" name="enabled" value="1" checked {{ 'disabled' if not can_edit }} />
+      <span>このルールを有効にする</span>
+    </label>
+    <div class="actions">
+      <button class="button button-primary" type="submit" {{ 'disabled' if not can_edit }}>ルールを追加する</button>
+    </div>
+  </form>
+</section>
+
+<section class="card">
+  <div class="card-head"><h2>登録中のルール（{{ rules|length }}）</h2></div>
+  {% if rules %}
+  <div class="stack">
+    {% for rule in rules %}
+    <details class="details-inset">
+      <summary>
+        <code>#{{ rule.id }}</code>
+        <span class="badge badge-muted">{{ rule.type_label }}</span>
+        <span class="badge {{ 'badge-ok' if rule.enabled else 'badge-muted' }}">{{ '有効' if rule.enabled else '無効' }}</span>
+        <span class="muted small">{{ rule.trigger }}</span>
+        <span class="muted small">返信 {{ rule.hits }} 回</span>
+      </summary>
+      <p class="muted small">返信本文: {{ rule.reply }}</p>
+      <form method="post" action="/guilds/{{ guild.id }}/autorespond/rules/{{ rule.id }}/edit" class="stack" data-confirm="このルールの変更を保存しますか？" data-dirty-form>
+        <input type="hidden" name="csrf" value="{{ csrf }}" />
+        <input type="hidden" name="revision" value="{{ settings.revision }}" />
+        <div class="form-grid">
+          <label class="field">
+            <span>トリガー種別</span>
+            <select name="trigger_type" {{ 'disabled' if not can_edit }}>
+              {% for key in trigger_types %}
+              <option value="{{ key }}" {{ 'selected' if key == rule.trigger_type }}>{{ trigger_labels[key] }}（{{ key }}）</option>
+              {% endfor %}
+            </select>
+          </label>
+          <label class="field">
+            <span>トリガー（{{ max_trigger_length }} 文字まで）</span>
+            <input type="text" name="trigger" value="{{ rule.trigger }}" maxlength="{{ max_trigger_length }}" required {{ 'disabled' if not can_edit }} />
+          </label>
+        </div>
+        <label class="field">
+          <span>返信本文（{{ max_reply_length }} 文字まで）</span>
+          <textarea name="reply" rows="4" maxlength="{{ max_reply_length }}" required {{ 'disabled' if not can_edit }}>{{ rule.reply }}</textarea>
+        </label>
+        <label class="check">
+          <input type="checkbox" name="enabled" value="1" {{ 'checked' if rule.enabled }} {{ 'disabled' if not can_edit }} />
+          <span>このルールを有効にする</span>
+        </label>
+        <div class="actions">
+          <button class="button button-primary" type="submit" {{ 'disabled' if not can_edit }}>変更を保存する</button>
+        </div>
+      </form>
+      <form method="post" action="/guilds/{{ guild.id }}/autorespond/rules/{{ rule.id }}/delete" class="inline-form" data-confirm="ルール #{{ rule.id }} を削除しますか？">
+        <input type="hidden" name="csrf" value="{{ csrf }}" />
+        <input type="hidden" name="revision" value="{{ settings.revision }}" />
+        <button class="button button-danger button-small" type="submit" {{ 'disabled' if not can_edit }}>削除する</button>
+      </form>
+    </details>
+    {% endfor %}
+  </div>
+  {% else %}
+  <p class="muted small">まだルールがありません。上のフォームから追加してください。</p>
+  {% endif %}
+</section>
+{% endblock %}

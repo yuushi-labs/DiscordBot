@@ -107,6 +107,9 @@ EVENT_TITLES: dict[str, str] = {
     "antiraid_incident_settings": "🚨 パニック時の追加アクション設定",
     "ngword_admin_action": "🚫 NGワード管理操作",
     "ngword_detection": "🚫 NGワード検知",
+    "autoresponder_admin_action": "💬 自動応答の管理操作",
+    "autoresponder_reply": "💬 自動応答の返信",
+    "autoresponder_dry_run": "💬 自動応答（ドライラン）",
     "antiraid_antinuke_settings": "🛡️ Anti-Nuke 追加トリガー設定",
     "antinuke_detection": "🚨 Anti-Nuke 検知",
 }
@@ -151,6 +154,9 @@ EVENT_COLORS: dict[str, discord.Color] = {
     "antiraid_incident_settings": discord.Color.blurple(),
     "ngword_admin_action": discord.Color.blurple(),
     "ngword_detection": discord.Color.orange(),
+    "autoresponder_admin_action": discord.Color.blurple(),
+    "autoresponder_reply": discord.Color.green(),
+    "autoresponder_dry_run": discord.Color.greyple(),
     "antiraid_antinuke_settings": discord.Color.blurple(),
     "antinuke_detection": discord.Color.red(),
 }
@@ -190,6 +196,8 @@ DETAIL_LABELS: dict[str, str] = {
     "action": "処置",
     "dry_run": "お試し監視",
     "heat": "Heat",
+    "rule_id": "ルール番号",
+    "trigger_type": "トリガー種別",
 }
 
 CONFIG_LABELS: dict[str, str] = {
