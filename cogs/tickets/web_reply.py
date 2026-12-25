@@ -8,10 +8,14 @@ Web 側のルート（`web/routes/tickets.py`）は discord のオブジェク�
 - 送信の直前に DB のチケット状態（オープン・`closing` でない）と Web 返信の設定（ON のまま）を確かめ直す。
 - チャンネルはキャッシュを使わず `guild.fetch_channel()` で取り直し、存在・種別・Bot の送信権限
   （`view_channel` と `send_messages`）を確認してから送る。
+- ギルドはキャッシュに無ければ `fetch_guild` で参加を確認し、取得できたギルドで続ける（未参加・
+  確認不能・通信失敗は理由を分けて返す）。`fetch_guild` で取得したギルドは `guild.me` が空なので
+  Bot 自身を `fetch_member` で取り直す。
 - 送信者がそのチケットチャンネルを閲覧できるか（Discord の実効権限）も確かめる（Bot の権限で代用しない）。
 - 本文は `AllowedMentions.none()` で送り、メンションは飛ばさない。送信者はスタッフ表示名で明示する。
 - 同じ人の連続送信はレート制限（3 秒の間隔・1 分 5 件まで）で止める。
 - 送信できたら最終活動時刻を更新する（自動クローズの事前通知・進行中のクローズを取り消す）。
+  更新に失敗したら 1 回再試行し、それでも失敗したら `activity_updated: False` と `warning` で返す。
 """
 
 from __future__ import annotations
