@@ -60,6 +60,7 @@ EXPECTED_TABLES = {
     "bot_guard_events",
     "verify_settings",
     "verify_challenges",
+    "verify_web_requests",
     "tempvoice_settings",
     "temp_voice_channels",
     "warn_rules",
@@ -106,8 +107,8 @@ async def test_foreign_keys(db):
 
 def test_schema_version_and_table_count_are_pinned():
     # ドキュメント（README / services/README / SPEC）と同時に更新する。
-    assert SCHEMA_VERSION == 44
-    assert len(EXPECTED_TABLES) == 82
+    assert SCHEMA_VERSION == 45
+    assert len(EXPECTED_TABLES) == 83
 
 
 async def test_schema_version(db):
@@ -646,5 +647,52 @@ async def test_migrate_from_v43_adds_audit_log_event_categories(tmp_path):
         )
         assert saved.event_categories == ["voice", "invite"]
         assert changes["event_categories"] == {"old": [], "new": ["voice", "invite"]}
+    finally:
+        await database.close()
+
+
+async def test_migrate_from_v44_adds_verify_web_requests(tmp_path):
+    """v44 の DB を開いたとき、既存の認証設定を保ったまま v45 の Web 認証待ちを追加する。"""
+    import aiosqlite
+
+    from services import verify as verify_service
+    from services.database import MIGRATIONS, Database, _statements
+
+    path = tmp_path / "v44.db"
+    conn = await aiosqlite.connect(path)
+    for version, sql in MIGRATIONS:
+        if version > 44:
+            break
+        for statement in _statements(sql):
+            await conn.execute(statement)
+    await conn.execute("DELETE FROM schema_version")
+    await conn.execute("INSERT INTO schema_version (version) VALUES (44)")
+    await conn.execute(
+        "INSERT INTO verify_settings (guild_id, enabled, mode, channel_id, verified_role_id, title, description,"
+        " created_at, updated_at, updated_by) VALUES (1, 1, 'button', 555, 10, '', '', 't', 't', 7)"
+    )
+    await conn.commit()
+    await conn.close()
+
+    database = Database(path)
+    await database.connect()
+    try:
+        assert await database.schema_version() == SCHEMA_VERSION
+        settings = await verify_service.get_settings(database, 1)
+        assert settings.enabled is True
+        assert settings.mode == "button"
+        assert settings.verified_role_id == 10
+        # 既存ギルドの認証待ちは空で移行される。
+        assert await verify_service.count_web_requests(database, 1) == 0
+        # 新しいテーブルに発行・検証・消費できる。
+        token, request = await verify_service.issue_web_request(
+            database, 1, 42, settings.version, "secret", ttl_seconds=600
+        )
+        assert await verify_service.count_web_requests(database, 1) == 1
+        assert verify_service.request_is_active(request) is True
+        assert await verify_service.validate_web_token(database, token, "secret") is not None
+        assert await verify_service.consume_web_token(database, token, "secret") is not None
+        assert await verify_service.consume_web_token(database, token, "secret") is None
+        assert await verify_service.count_web_requests(database, 1) == 0
     finally:
         await database.close()

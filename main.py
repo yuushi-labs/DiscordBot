@@ -369,7 +369,14 @@ async def web_action(bot: DiscordBot, name: str, payload: dict[str, Any]) -> dic
             expected_created_at=payload.get("expected_created_at") or None,
         )
 
-    if name in {"verify.publish", "verify.delete"}:
+    if name in {
+        "verify.publish",
+        "verify.delete",
+        "verify.web_complete",
+        "verify.bulk_approve",
+        "verify.bulk_reject",
+        "verify.pending_names",
+    }:
         verify = cast("Verify", bot.get_cog("Verify"))
         if verify is None:
             raise RuntimeError("認証パネルの Cog が読み込まれていません。")
@@ -379,7 +386,35 @@ async def web_action(bot: DiscordBot, name: str, payload: dict[str, Any]) -> dic
                 actor_id=payload.get("actor_id"),
                 actor_name=payload.get("actor_name"),
             )
-        return await verify.web_delete(guild_id, actor_id=payload.get("actor_id"))
+        if name == "verify.delete":
+            return await verify.web_delete(guild_id, actor_id=payload.get("actor_id"))
+        if name == "verify.web_complete":
+            return await verify.web_complete(
+                guild_id,
+                int(payload.get("user_id") or 0),
+                expected_version=str(payload.get("expected_version") or "") or None,
+                actor_name=payload.get("actor_name"),
+            )
+        if name == "verify.bulk_approve":
+            expected_text = str(payload.get("expected_count") or "").strip()
+            expected_count = int(expected_text) if expected_text.isdigit() else None
+            return await verify.web_bulk_approve(
+                guild_id,
+                actor_id=payload.get("actor_id"),
+                actor_name=payload.get("actor_name"),
+                limit=int(payload.get("limit") or 25),
+                expected_count=expected_count,
+            )
+        if name == "verify.bulk_reject":
+            expected_text = str(payload.get("expected_count") or "").strip()
+            expected_count = int(expected_text) if expected_text.isdigit() else None
+            return await verify.web_bulk_reject(
+                guild_id,
+                actor_id=payload.get("actor_id"),
+                actor_name=payload.get("actor_name"),
+                expected_count=expected_count,
+            )
+        return await verify.web_pending_names(guild_id, payload.get("user_ids") or [])
 
     if name in {"giveaway.create", "giveaway.edit", "giveaway.end", "giveaway.reroll"}:
         giveaway = cast("Giveaway", bot.get_cog("Giveaway"))

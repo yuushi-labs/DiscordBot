@@ -32,7 +32,7 @@
 | データ永続化 | SQLite（`.db` ファイルを `data/` ディレクトリ配下に保存。将来の Web ダッシュボードとの同時アクセスを見据え、WAL モードを前提） |
 
 
-- データ永続化は **SQLite** に確定。`data/` 配下の `.db` ファイル（例: `data/discordbot.db`）に保存し、Git 管理には含めない。テーブル設計・マイグレーションは `services/database.py`（`SCHEMA_VERSION = 44`・82 テーブル）に実装済みで、バックアップは `Database.backup_to()` の `VACUUM INTO` を使う。バックアップの自動実行（毎日 4:17・14 世代保持）と復旧手順の運用基準は決定済み（第 11 章 #5・`deploy/README.md`）。
+- データ永続化は **SQLite** に確定。`data/` 配下の `.db` ファイル（例: `data/discordbot.db`）に保存し、Git 管理には含めない。テーブル設計・マイグレーションは `services/database.py`（`SCHEMA_VERSION = 45`・83 テーブル）に実装済みで、バックアップは `Database.backup_to()` の `VACUUM INTO` を使う。バックアップの自動実行（毎日 4:17・14 世代保持）と復旧手順の運用基準は決定済み（第 11 章 #5・`deploy/README.md`）。
 
 - **複数プロセスからの読み書きを前提にする**: 将来、Bot プロセスと Web ダッシュボードが同じ `.db` ファイルを参照・更新するため、接続時に **`PRAGMA journal_mode=WAL;`** を設定する（読み取りが書き込みでブロックされにくく、Bot の応答を止めにくい）。合わせて `PRAGMA busy_timeout=5000;`（ミリ秒）を設定し、ロック待ちで即エラーにしない。
 - 非同期アクセスを前提とした設計にする。DB 操作は `services/` 層に閉じ込め、Discord のイベントループをブロックしない形で行う（`services/database.py` で `aiosqlite` を使用）。
@@ -1451,6 +1451,7 @@ Jev AI の設定画面（opt-in・AI 専用ドライラン・除外チャンネ�
 | --- | --- | --- |
 | `button` | ボタン 1 回で認証（即ロール付与） | **押すだけで通る簡易的なゲート**。荒らし・セルフボット対策としては弱い（`/verify` の案内・`/verify setup` の警告・Web 画面・本節に明記） |
 | `math` | ボタン → Modal で「7 + 5 = ?」のような計算問題 → 正解で認証 | 簡易なインタラクション確認。1 問 10 分・3 回まで。押し直すと新しい問題に切り替わる |
+| `web` | ボタン → 10 分・1 回限りのリンク → Web 認証ページ（Discord OAuth2 ログイン＋確認）→ 認証 | 第 34 弾（9.38）。IP アドレス・端末情報は取得・保存しない。公開には `WEB_PUBLIC_URL` などの公開 URL が必要 |
 
 - 出題（問題文・正解・試行回数・期限・出題時の設定の世代）は `verify_challenges`（`(guild_id, user_id)` が
   主キー）に保存する。**挑戦回数は 10 分間で 3 回**で、押し直すと問題は新しくなるが回数と期限は引き継ぐ。
@@ -2385,6 +2386,50 @@ Web ダッシュボードからの同じチェックリスト表示、機能ご�
   `web/templates/logging.html`。テストは `tests/test_audit_log_expansion.py`・`tests/test_database.py`・
   `tests/test_web_features.py`。
 
+### 9.38 第 34 弾（実装済み: Web 認証＋認証待ちの一括承認 — Step 3-⑭ 第 1 弾）
+
+他 Bot 比較研究（2026-12-24）の Step 3-⑭。既存の `button` / `math` に **Web 認証（`web`）** を加え、発行済みで未完了の
+「認証待ち」を一覧・一括承認・一括却下できるようにした（既定 OFF の opt-in は従来どおり `verify_settings.enabled`。
+`mode` を `web` に選んだギルドだけが動く）。**今回の範囲外（将来拡張）**: 画像 CAPTCHA、レイドモード切替（`/verify raid`）、
+未認証ロール保有者全員を対象にした一括処理（キック等）。
+
+- **Web 認証（`mode:web`）の流れ**: パネルの「✅ 認証する」を押すと、`<公開 URL>/verify/<token>` のリンク（Link Button 付き）を
+  **実行者だけに** 返す。リンクは 10 分間有効・1 回限り。認証ページは**既存の Discord OAuth2 ログイン**（スコープは既存どおり
+  `identify guilds`・`guilds.join` は使わない）でログイン済みの Discord ユーザー ID がトークンの宛先と一致することを確かめ、
+  CSRF 付きの「認証する」で `consume_web_token()` → `bot_bridge` の `verify.web_complete` → 既存の `Verify.grant()` を通す。
+  付与直前の検証（危険な権限・Bot 階層・チャンネル上書き・予約ロール・隔離・冪等・ロック・`fetch_member` での確認）は
+  ボタン／計算問題とまったく同じ。
+- **トークン**: `v1.<base64url(JSON)>.<HMAC-SHA256 署名>`。中身はギルド ID・ユーザー ID・設定の世代（`settings_version`）・
+  推測できない nonce・有効期限（UNIX 秒）だけ。署名鍵は Web のセッション鍵と同じもの（`services.sessions.resolve_secret`、
+  `SESSION_SECRET` 未設定なら `.session_secret`）を使い、Bot と Web で共有する。DB（`verify_web_requests`）には
+  **トークンの SHA-256 ハッシュだけ**を保存し、生のトークンは保存しない。発行・検証・消費は 1 人の 1 件（ギルド＋ユーザーが主キー）で、
+  押し直すと古いリンクは無効になる。消費は条件付き DELETE で行うため、同時に 2 回送られても成功するのは 1 回だけ。
+  発行後に設定が変わっていたら（`settings_version` 不一致）古いリンクは使えない。`WEB_ENABLED=false` のときは発行しない。
+- **プライバシー**: 取得・保存するのは Discord のユーザー ID・ギルド ID・設定の世代・有効期限・トークンのハッシュだけ。
+  **IP アドレス・端末情報・User-Agent は取得も保存もしない**。認証ページは `Cache-Control: no-store` を付け、
+  IP 単位のレート制限（1 分 30 回）を掛ける。トークンの生の値はログに書かない。
+- **認証待ち（`verify_web_requests`）**: Web 認証リンクを発行して未完了のリクエスト。発行から 30 日を過ぎた行は新しい発行時に掃除し、
+  1 ギルド 500 件を超えると古い順に削除する。認証成功（`grant()` が付与・部分成功・認証済みを通したとき）と停止・削除で待ちから外れる。
+  - Discord: `/verify pending [limit]`（`manage_roles`・古い順に最大 50 件、既定 20。名前・発行時刻・リンクの有効/期限切れを表示）、
+    `/verify bulk_approve [limit]`（**`administrator` 限定**＋Bot の `manage_roles`・確認 Button 120 秒・実行者だけ・押下時に管理者を再確認・
+    実行時の人数が確認時と違えば実行しない・最大 100 人既定 25。古い順に 1 人ずつ既存の `grant()` を通し、退出済み・Bot はスキップ、
+    失敗した人は待ちに残す）、`/verify bulk_reject`（**`administrator` 限定**・確認 Button・リンクを無効にするだけでロール・参加状態は変えない。
+    キック・BAN はしない）。`/verify status` に Web 認証の待ち人数を表示する。
+  - Web: `/guilds/{id}/verify` に認証待ちの一覧（最大 50 件・表示名は Bot から取得し、DB には保存しない）と
+    「一括承認」「一括却下」のフォーム（`POST /guilds/{id}/verify/pending/approve` / `.../reject`）。どちらも
+    CSRF・`write_guild_access()`・**`ADMINISTRATOR`（`can_assign_role_hierarchy`）のみ**・hidden の `expected_count` と現在の待ち人数の
+    楽観照合。一括承認は Bot 未起動なら拒否（`verify.bulk_approve`。Bot 側でも実行者が管理者かを再確認）、一括却下は Bot 未起動でも
+    DB のリンクを直接無効にできる。監査は `dashboard_audit_logs`（`verify.bulk_approve` / `verify.bulk_reject`）に残し、
+    詳細監査ログ（`verify_bulk_approve` / `verify_bulk_reject`）は Bot の実行時に件数だけを記録する。
+- **公開の Web 認証ページ**（`GET` / `POST /verify/{token}`）: ログイン必須（未ログインは既存の `/login` フローでログイン後に戻る）。
+  ログイン中の Discord ユーザー ID がトークンの宛先と違うときは 403、無効・期限切れ・再発行済みは 400、設定変更済みは 400、
+  Bot 未起動での送信は 503。成功は完了画面、未認証ロールを外せなかったときは部分成功の画面を返す。
+- **スキーマ v44→v45**: `verify_web_requests`（ギルド＋ユーザーが主キー・`token_hash` に一意索引・`settings_version`・`requested_at`・`expires_at`）を追加
+  （テーブル数 82 → 83）。`verify_settings.mode` は `web` を受け付ける。既定の認証方式は従来どおり `button` で、既存のサーバーの挙動は変わらない。
+  実装は `services/database.py`・`services/verify.py`・`services/dashboard.py`・`cogs/verify.py`・`cogs/logging.py`・`main.py`・
+  `web/routes/verify.py`・`web/templates/verify.html`・`web/templates/verify_web.html`。テストは `tests/test_verify_web.py`・
+  `tests/test_database.py`・`tests/test_doc_sync.py`（更新）。
+
 ## 10. ライセンス方針
 
 **All Rights Reserved（無断利用禁止）**
@@ -2424,7 +2469,7 @@ Web ダッシュボードからの同じチェックリスト表示、機能ご�
 | 13 | 隔離ロールの仕様 | **確定**。自動作成は名前 `隔離`（`tuning.QUARANTINE_ROLE_NAME`）、ロール全体の権限は `send_messages`・`send_messages_in_threads` を拒否（色は Discord 既定、他の権限は付けない）。付与時に全テキストチャンネルへ `send_messages`・`send_messages_in_threads`・`add_reactions`・`speak`・`create_public_threads`・`create_private_threads` の拒否上書きを入れ、閲覧（`view_channel`）は残す。同名の `隔離` ロールが既にある場合は権限・チャンネル上書き・Bot 階層・管理者/除外ロールとの重なりを検証して適合するときだけ再利用する。設定後も不適合になった場合は隔離を使わずタイムアウト（10 分）で代用。手動で用意したロールとの併用は同じ検証で可能。ロール名・色のカスタマイズは未対応 | 9.5 Page 4・`services/tuning.py`・`cogs/antiraid/`・`cogs/setup/` |
 | 14 | ウィザードの中断・タイムアウト | **確定**。進行状態は `message.id` ごとに `setup_sessions`（`step`・`draft`・`updated_at`）へ保存し、再起動後も同じメッセージから続きを再開できる。確定値は保存操作のときだけギルド設定に入る。最終更新から 24 時間（`tuning.SETUP_SESSION_TTL_HOURS`）を過ぎたセッションは `cogs/setup/` の `cog_unload()`（終了・再読み込み時）で掃除する（定期タスクではない）。「🔁 最初からやり直す」は基準を置き直して Page 1 からやり直す。同じギルドで別の管理者が同時に操作した場合は、メッセージごとの下書きと差分の部分適用（ギルド単位ロック・保存直前の再読込）で巻き戻しを防ぐ | 9.5・`services/setup_sessions.py`・`services/setup_apply.py`・`cogs/setup/` |
 
-| 5 | SQLite テーブル設計・バックアップ / マイグレーション方針 | 全 82 テーブル（`SCHEMA_VERSION = 44`）のスキーマを `services/database.py` に定義し、`aiosqlite` で非同期にアクセスする。接続時に `PRAGMA journal_mode=WAL`・`busy_timeout=5000`・`foreign_keys=ON` を設定し、`MIGRATIONS` の版付きマイグレーションで既存 DB を移行する。書き込みは `Database.transaction()`（`BEGIN IMMEDIATE` 〜 `commit()` / `rollback()`）で接続単位に排他し、バックアップは `backup_to()`（独立した接続の `VACUUM INTO`、Bot を止めない）で取得する。**バックアップの正式な運用基準は、`deploy/backup.sh` による毎日 1 回（4:17・サーバーの静かな時間帯）の自動実行と 14 世代保持（既定 `KEEP=14`）**とし、cron は `deploy/backup-cron.example` をそのまま使う（日次バックアップの cron は自動デプロイとは別に必ず入れる）。保存先・世代数・対象 DB は環境変数で変えられるが、既定値を正式基準とする。`-wal` / `-shm` は `VACUUM INTO` が一貫したスナップショットを取るため個別にコピーせず、復旧は `deploy/README.md` の手順（戻してから `PRAGMA quick_check`）に従う。SD カード故障に備えた外付け保存先の推奨も同 README に置く | 第 2 章・`deploy/backup.sh`・`deploy/backup-cron.example`・`deploy/README.md`・`services/README.md` |
+| 5 | SQLite テーブル設計・バックアップ / マイグレーション方針 | 全 83 テーブル（`SCHEMA_VERSION = 45`）のスキーマを `services/database.py` に定義し、`aiosqlite` で非同期にアクセスする。接続時に `PRAGMA journal_mode=WAL`・`busy_timeout=5000`・`foreign_keys=ON` を設定し、`MIGRATIONS` の版付きマイグレーションで既存 DB を移行する。書き込みは `Database.transaction()`（`BEGIN IMMEDIATE` 〜 `commit()` / `rollback()`）で接続単位に排他し、バックアップは `backup_to()`（独立した接続の `VACUUM INTO`、Bot を止めない）で取得する。**バックアップの正式な運用基準は、`deploy/backup.sh` による毎日 1 回（4:17・サーバーの静かな時間帯）の自動実行と 14 世代保持（既定 `KEEP=14`）**とし、cron は `deploy/backup-cron.example` をそのまま使う（日次バックアップの cron は自動デプロイとは別に必ず入れる）。保存先・世代数・対象 DB は環境変数で変えられるが、既定値を正式基準とする。`-wal` / `-shm` は `VACUUM INTO` が一貫したスナップショットを取るため個別にコピーせず、復旧は `deploy/README.md` の手順（戻してから `PRAGMA quick_check`）に従う。SD カード故障に備えた外付け保存先の推奨も同 README に置く | 第 2 章・`deploy/backup.sh`・`deploy/backup-cron.example`・`deploy/README.md`・`services/README.md` |
 
 | 9 | CI / CD | **CI（決定・実装済み）**: GitHub Actions（`.github/workflows/ci.yml`）で `pytest`（Python 3.11 / 3.12・カバレッジ下限は `pyproject.toml` の `[tool.coverage.report] fail_under = 80` を唯一の情報源として両バージョンで強制）、`ruff check`、`ruff format --check`、`mypy`（`services/`・`web/`・`cogs/`。除外なしで型エラー 0 件）、`pip-audit`（既知の脆弱性があれば失敗させて CI を止める）を実行する。**依存バージョンの固定**: 直接依存は `requirements.txt` / `requirements-dev.txt` の範囲指定のままにし、推移的依存まで含めた解決済みバージョンを `constraints.txt` に固定する（`uv pip compile --universal --python-version 3.11 requirements.txt requirements-dev.txt --no-emit-package pip -o constraints.txt` で生成）。インストールは `pip install -r requirements.txt -r requirements-dev.txt -c constraints.txt` とし、CI・`/update`・`deploy/auto-update.sh`・手順書も `-c constraints.txt` を使う。**CD（決定・実装済み）**: Raspberry Pi 上で `deploy/auto-update.sh` を毎日 3 回（4:00 / 12:00 / 20:00・`deploy/auto-update-cron.example`）動かし、`origin/main` を自動で確認して、更新があればバックアップ → `git pull`（`--ff-only`）→ 依存更新 → 構文チェック → 再起動 → ヘルスチェックを行い、失敗したら元コミットへ自動でロールバックする。更新が無ければ何もせず 1 行だけログに残す（再起動しない）。ローカルに未コミットの変更があれば何もせず失敗する（変更を消さないため）。**ロールバックは無条件には行わない**: HEAD が更新後の `NEW_SHA`・更新前の `PREV_SHA` のどちらとも一致しない（別の更新で HEAD が変わった、HEAD を取得できない）場合と、追跡済みファイルに別の変更がある場合は `git reset --hard` を実行せず、理由をログに残して終了コード 1 で停止する（手動での復旧手順は `deploy/README.md`）。ロールバック後の依存の復元や再起動・ヘルスチェックにも失敗した場合は、その旨と控え（`pip freeze`）をログに残して停止する。再起動は `sudo -n systemctl restart discordbot` を使うため、`discordbot` ユーザーに restart / reset-failed だけを許す sudoers 設定を前提とする。手動デプロイ（`deploy/README.md` の手順）と `/update`（自己更新）も従来どおり使える | 第 9 章・`deploy/auto-update.sh`・`deploy/auto-update-cron.example`・`deploy/README.md`・`.github/workflows/ci.yml` |
 | 11 | 永続 View の `custom_id` 命名規則 | `<機能名>:<操作...>` の形式（英小文字・`:`・`_` のみ、`^[a-z]+(?::[a-z_]+)+$`）で一意な固定文字列とし、数字（動的な値）を埋め込まない。`cogs/README.md` の永続 View 一覧に記載し、`tests/test_structure.py` が形式・重複なし・動的な数字の禁止・カタログ記載・`cog_load()` での `add_view` 登録を検査する | 第 6 章・第 9 章・`cogs/README.md`・`tests/test_structure.py` |
@@ -2445,6 +2490,7 @@ Web ダッシュボードからの同じチェックリスト表示、機能ご�
 
 | 日付 | 決定内容 |
 | --- | --- |
+| 2026-12-25 | **第 34 弾: Web 認証＋認証待ちの一括承認（Step 3-⑭ 第 1 弾・9.38）**。認証方式に `web` を追加し、パネル押下で 10 分・1 回限りの HMAC-SHA256 署名リンク（`v1.<payload>.<署名>`、DB には SHA-256 ハッシュだけ）を発行して、公開の認証ページ `/verify/<token>` で既存の Discord OAuth2 ログイン（`identify guilds`）と本人照合のあとに `consume_web_token` → `verify.web_complete` → 既存 `grant()` で付与する。IP アドレス・端末情報は取得・保存しない。`verify_web_requests` で認証待ちを管理し、`/verify pending` `/verify bulk_approve [limit]` `/verify bulk_reject`（`administrator` 限定・確認 Button・人数の楽観照合・一括承認は最大 100 人既定 25 で 1 人ずつ `grant()`・一括却下はリンク無効化のみ）と Web `/guilds/{id}/verify` の一覧・一括承認・一括却下（CSRF・`ADMINISTRATOR`・`expected_count`）の両対応。監査は `verify_bulk_approve` / `verify_bulk_reject`（件数のみ）。画像 CAPTCHA・レイドモード・未認証ロール保有者全員の一括処理は今回の範囲外。スキーマ v45（`verify_web_requests` の追加で 82 → 83 テーブル）。`tests/test_verify_web.py` / `tests/test_database.py` |
 | 2026-12-25 | **第 33 弾: 監査ログのカバレッジ拡張（Step 3-⑬・9.37）**。詳細監査ログに追加イベント種別（`voice` = VC 入退室・移動・ミュート・画面共有、`thread` = スレッド・フォーラム、`emoji` = 絵文字・スタンプ、`invite` = 招待、`nickname` = ニックネーム変更、`scheduled_event` = 予定イベント）を加えた。ギルド単位の明示 opt-in（`audit_log_config.event_categories`・既定 `[]` で既存の挙動は不変）、本文は保存しない。実行者照合は厳密一致 1 件のまま、複数候補・取得上限の理由を `actor_note` に残し、招待は招待コードで照合する。Discord は `/logging categories` `/logging category <種別> [state]`、Web は `/guilds/{id}/logging` のチェックボックス（未知の種別は拒否）。スキーマ v44（カラム追加・テーブル数 82 のまま）。`tests/test_audit_log_expansion.py` / `tests/test_database.py` / `tests/test_web_features.py` |
 | 2026-12-25 | **第 31 弾: 権限監査スコア `perm_audit`（Step 3-⑮・9.35）**。サーバーの `@everyone` の危険権限、`administrator` の過剰付与（ロール・人間の実人数・外部連携）、Bot の防御権限と階層、`@everyone` のチャンネル上書き、管理ログ/詳細監査ログの公開、検証レベル・露骨なコンテンツフィルタ・2FA 要件を読み取り専用で診断し、0〜100 点・ランク A〜D・重大度付きの改善提案（`high` / `medium` / `low`＋配点）を返す。Moriq の防御設定の設定漏れは減点せずヒント。スナップショットに `verification_level` / `explicit_content_filter` / `mfa_level` を追加。`/audit` `/audit permissions [detail]`（ハイブリッド・`manage_guild`・ephemeral）と Web `/guilds/{id}/audit`（GET のみ・`ADMINISTRATOR`/`MANAGE_GUILD`・Bot 未接続時は理由・古いスナップショットは警告・管理者の実人数は `perm_audit.member_counts`）。スキーマ変更なし（v42・81 テーブル）。`tests/test_perm_audit.py` / `tests/test_web_audit.py` |
 | 2026-12-24 | **第 24 弾: NGワードフィルタ `ngword`（Step 1-⑤・9.28）**。単語・フレーズ（200 語まで）・正規表現（20 本まで）に一致する投稿を検知し、削除のみ／削除＋Heat加算（既存の段階的処置・初回 BAN 禁止・隔離なしキャップ）／削除＋警告を選べるようにした。ギルド単位の opt-in（既定 OFF）で、全体ドライラン中は記録のみ。日本語の崩し書き（NFKC・ゼロ幅/不可視文字・空白や記号挟み・長音「ー」・カタカナ/ひらがな）を正規化して照合し、コードブロック（閉じられていないものは末尾まで）・カスタム絵文字・メンションは対象外、インラインコードは判定する。編集後の本文（`on_message_edit`）も判定する。英語（ASCII）の語は英単語の一部に一致させない。正規表現は後方参照・入れ子/隣り合う繰り返し・1 本あたり 4 個を超える量指定子・50 を超える繰り返し回数を登録時に拒否し、照合時にも再確認する ReDoS 対策。全体ドライラン中と削除のみのときは一致しても履歴・時間窓に残してスパム判定へ続ける。除外ロール/チャンネル（スレッドは親）・管理者/Mod・除外ロール・Bot/Webhook を対象外にし、本文は保存しない（検知は `detections` のルール `ngword`、詳細監査ログは `ngword_detection` / `ngword_admin_action`）。Discord は `/filter` 系コマンド、Web は `/guilds/{id}/filter`（`MANAGE_GUILD`・CSRF・`revision` 楽観ロック）。スキーマ v36（`ngword_settings` / `ngword_entries` を追加・テーブル数 70 → 72）。Discord 純正 AutoMod API 同期は Step 2 で別 PR |

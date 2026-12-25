@@ -14,6 +14,8 @@
 
 {% if saved == '1' %}<p class="alert alert-ok" role="status">認証パネルの設定を保存しました。パネルの見た目は「パネルを送信 / 更新」で反映されます。</p>{% endif %}
 {% if saved == 'panel' %}<p class="alert alert-ok" role="status">パネルを送信（または更新）しました。Discord のチャンネルを確認してください。</p>{% endif %}
+{% if saved == 'bulk_approved' %}<p class="alert alert-ok" role="status">認証待ちを一括承認しました。結果は Discord の実行者の画面と監査ログで確認できます。</p>{% endif %}
+{% if saved == 'bulk_rejected' %}<p class="alert alert-ok" role="status">認証待ちを一括却下し、発行済みのリンクを無効にしました。</p>{% endif %}
 {% if deleted == '1' %}<p class="alert alert-ok" role="status">認証パネルを削除しました（登録を解除し、認証を停止しました）。パネルのメッセージも Bot が消しています{% if request.query_params.get('warning') %}（一部は消せませんでした: {{ request.query_params.get('warning') }}）{% endif %}。</p>{% endif %}
 {% if deleted == 'offline' %}<p class="alert alert-warn" role="status">認証パネルの登録を解除し、認証を停止しました。<b>Bot が停止中だったため、Discord 上のメッセージは残っています</b>。必要なら Discord で手動で削除してください（残ったボタンは反応しません）。</p>{% endif %}
 {% if error %}<p class="alert alert-error" role="alert">{{ error }}</p>{% endif %}
@@ -30,7 +32,7 @@
     <span class="badge badge-warn">簡易ゲート</span>
     <b>ワンクリック方式（<code>button</code>）は、ボタンを押すだけで認証できる簡易的なゲートです。</b>
     荒らし・セルフボット対策としては弱いため、対策を強めるなら認証方式を
-    <b>計算問題（<code>math</code>）</b> にしてください。パネルは設置したサーバーだけが有効になり、
+    <b>計算問題（<code>math</code>）</b> か <b>Web 認証（<code>web</code>）</b> にしてください。パネルは設置したサーバーだけが有効になり、
     <b>「認証を受け付ける」を ON にしたときだけ</b>動きます（既定は OFF）。
   </p>
 </section>
@@ -67,7 +69,7 @@
           <option value="{{ key }}" {{ 'selected' if settings.mode == key }}>{{ label }}</option>
           {% endfor %}
         </select>
-        <span class="hint">計算問題は「7 + 5 = ?」のような式に正解すると認証します（1 問 3 回まで）。</span>
+        <span class="hint">計算問題は「7 + 5 = ?」のような式に正解すると認証します（1 問 3 回まで）。Web 認証（<code>web</code>）は、押すと届く 10 分・1 回限りのリンクから Discord でログインして確認する方式です（IP アドレス・端末情報は取得しません。公開するには <code>WEB_PUBLIC_URL</code> などの公開 URL が必要です）。</span>
       </label>
     </div>
     {% if posted %}
@@ -176,6 +178,44 @@
   </form>
 </section>
 
+<section class="card">
+  <div class="card-head"><h2>🧾 認証待ち（Web 認証リクエスト）</h2></div>
+  <p class="muted small">
+    Web 認証（<code>web</code>）のパネルを押してリンクが発行されたが、まだ認証を完了していない人です。
+    古い順に最大 25 人ずつ一括承認できます。一括処理は<b>管理者（Administrator）限定</b>で、実行前に人数を照合します
+    （画面を見たあとに待ちの人数が変わっていたら実行しません）。一括却下はリンクを無効にするだけで、
+    メンバーのロールや参加状態は変えません（キック・BAN は行いません）。
+  </p>
+  {% if pending_rows %}
+  <p class="muted small">待ち <b>{{ pending_count }} 人</b>（古い順に最大 {{ pending_rows|length }} 人を表示）</p>
+  <ul class="plain-list small">
+    {% for row in pending_rows %}
+    <li>
+      {% if row.name %}<b>{{ row.name }}</b>（ID: <code>{{ row.user_id }}</code>）{% else %}ユーザー ID <code>{{ row.user_id }}</code>{% endif %}
+      — {{ format_dt(row.requested_at) }} に発行・
+      {% if row.active %}リンク有効（{{ format_dt(row.expires_at) }} まで）{% else %}<b>リンク期限切れ</b>（再発行が必要）{% endif %}
+    </li>
+    {% endfor %}
+  </ul>
+  <div class="actions">
+    <form method="post" action="/guilds/{{ guild.id }}/verify/pending/approve" data-confirm="認証待ちを一括承認します（認証済みロールを付与します）。よろしいですか？">
+      <input type="hidden" name="csrf" value="{{ csrf }}" />
+      <input type="hidden" name="expected_count" value="{{ pending_count }}" />
+      <button class="button button-primary" type="submit" {{ 'disabled' if not can_assign_roles or not bot_running }}>認証待ちを一括承認（最大 {{ pending_bulk_limit }} 人）</button>
+    </form>
+    <form method="post" action="/guilds/{{ guild.id }}/verify/pending/reject" data-confirm="認証待ちを一括却下し、発行済みのリンクを無効にします。よろしいですか？">
+      <input type="hidden" name="csrf" value="{{ csrf }}" />
+      <input type="hidden" name="expected_count" value="{{ pending_count }}" />
+      <button class="button button-small" type="submit" {{ 'disabled' if not can_assign_roles }}>認証待ちを一括却下</button>
+    </form>
+  </div>
+  {% if not can_assign_roles %}<p class="alert alert-warn small" role="status">一括承認・却下には管理者（Administrator）権限が必要です。</p>{% endif %}
+  {% if not bot_running %}<p class="alert alert-warn small" role="status">Bot が起動していないため、いまは一括承認できません（一括却下はリンクの無効化だけなら実行できます）。</p>{% endif %}
+  {% else %}
+  <p class="muted small">いま認証待ちの人はいません。</p>
+  {% endif %}
+</section>
+
 {% if problems %}
 <section class="card">
   <div class="card-head"><h2>⚠️ 対応が必要な点</h2></div>
@@ -194,6 +234,7 @@
     <li>認証の成功・拒否・未認証ロールを外せなかったこと（部分成功）は、サーバーで「監査ログ」を ON にしているとき詳細監査ログに記録されます。</li>
     <li>隔離中の人は認証できません（隔離が解除されないようにしています）。</li>
     <li>計算問題は 10 分間で 3 回まで（押し直しても回数は増えません）。</li>
+    <li>Web 認証のリンクは 10 分間・1 回限りで、Discord ログイン（<code>identify guilds</code>）と本人照合のあとに認証します。リンクの生の値は保存せず、IP アドレスや端末情報は取得・保存しません。</li>
   </ul>
 </section>
 {% endblock %}

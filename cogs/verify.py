@@ -1,10 +1,16 @@
-"""認証パネル（`/verify`）— ボタン／計算問題で認証ロールを付与するパネル。
+"""認証パネル（`/verify`）— ボタン／計算問題／Web 認証で認証ロールを付与するパネル。
 
 サーバーに「✅ 認証する」ボタン付きの Embed を 1 枚投稿し、押した人に認証済みロールを
 付けます（任意で未認証ロールを外します）。荒らし・セルフボット対策として、ワンクリックの
-ほかに「計算問題に正解したら認証」を選べます。ただし `button` 方式は「押すだけで通る
-簡易ゲート」であり、本格的な荒らし対策には計算問題か他の検証を併用する前提です
-（Web 画面と `SPEC.md` にも明記）。
+ほかに「計算問題に正解したら認証」と「Web 認証ページ（Discord ログイン＋確認）」を選べます。
+ただし `button` 方式は「押すだけで通る簡易ゲート」であり、本格的な荒らし対策には計算問題か
+他の検証を併用する前提です（Web 画面と `SPEC.md` 9.19・9.38 にも明記）。
+
+- Web 認証（`web`）は短命（10 分）・1 回限りの HMAC 署名トークンを発行し、`/verify/<token>` の
+  公開認証ページで Discord OAuth2 ログイン（`identify guilds`）と本人確認をしてから
+  同じ付与処理を通す。IP アドレス・端末情報は取得・保存しない。発行済みで未完了の人は
+  「認証待ち」として `/verify pending`・`/verify bulk_approve`・`/verify bulk_reject` と
+  Web の認証パネル画面から確認・一括承認・一括却下できる（承認は管理者限定・確認 Button）。
 
 - ボタンと計算問題の Modal は `timeout=None` ＋ 固定 `custom_id` で登録し、再起動後も反応する。
 - ロールを付ける前に、危険な権限・Bot のロール階層・チャンネル権限の上書き・予約ロールとの
@@ -21,8 +27,9 @@ from __future__ import annotations
 import asyncio
 import logging
 from collections.abc import AsyncIterator
-from contextlib import AbstractAsyncContextManager, asynccontextmanager
+from contextlib import AbstractAsyncContextManager, asynccontextmanager, suppress
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 
 import discord
@@ -43,6 +50,7 @@ from cogs.ui import (
     success_embed,
     warning_embed,
 )
+from config.settings import derive_dashboard_url
 from services import guild_settings, role_conflicts, role_validation
 from services import logging as audit_service
 from services import verify as verify_service
@@ -54,11 +62,28 @@ logger = logging.getLogger(__name__)
 
 # 計算問題の Modal の見出し（Discord の上限は 45 文字）。
 MODAL_TITLE = "認証 — 計算問題"
+# 一括承認・却下の 1 回あたりの上限（既定と最大）。
+BULK_DEFAULT_LIMIT = 25
+BULK_MAX_LIMIT = 100
+BULK_CONFIRM_TIMEOUT_SECONDS = 120
 # 付与結果の種類。
 GRANT_OK = "ok"
 GRANT_ALREADY = "already"
 GRANT_PARTIAL = "partial"
 GRANT_ERROR = "error"
+
+
+def _relative_time_label(value: str | None) -> str:
+    """ISO 8601 の時刻を Discord の相対時刻（`<t:...:R>`）にする（解釈できなければ空）。"""
+    if not value:
+        return ""
+    try:
+        moment = datetime.fromisoformat(str(value))
+    except (TypeError, ValueError):
+        return ""
+    if moment.tzinfo is None:
+        moment = moment.replace(tzinfo=UTC)
+    return f"<t:{int(moment.timestamp())}:R>"
 
 
 @dataclass(slots=True)
@@ -85,9 +110,14 @@ def panel_embed(settings: verify_service.VerifySettings) -> discord.Embed:
     embed.add_field(
         name="使い方",
         value=(
-            "1. 下の「✅ 認証する」を押す\n2. 出てきた計算問題に答える\n3. 正解すると認証が完了します"
-            if settings.mode == "math"
-            else "下の「✅ 認証する」を押すと認証が完了します。"
+            "1. 下の「✅ 認証する」を押す\n2. 届いたリンクから Web 認証ページを開く\n"
+            "3. Discord でログインして「認証する」を押す"
+            if settings.mode == "web"
+            else (
+                "1. 下の「✅ 認証する」を押す\n2. 出てきた計算問題に答える\n3. 正解すると認証が完了します"
+                if settings.mode == "math"
+                else "下の「✅ 認証する」を押すと認証が完了します。"
+            )
         ),
         inline=False,
     )
@@ -202,6 +232,9 @@ class Verify(commands.Cog):
         # 同じ人の付与を直列化する（連打で二重付与・二重ログを起こさない）。
         self._grant_locks: dict[tuple[int, int], asyncio.Lock] = {}
         self._grant_lock_users: dict[tuple[int, int], int] = {}
+        # 一括承認・却下をギルド単位で直列化する（同時実行で二重処理・二重ログを防ぐ）。
+        self._bulk_locks: dict[int, asyncio.Lock] = {}
+        self._bulk_lock_users: dict[int, int] = {}
 
     @asynccontextmanager
     async def _guild_lock(self, locks: dict[Any, asyncio.Lock], users: dict[Any, int], key: Any) -> AsyncIterator[None]:
@@ -249,7 +282,9 @@ class Verify(commands.Cog):
                 "`/verify status` で現在の設定、`/verify publish` で投稿し直し、"
                 "`/verify disable` で一時停止、`/verify delete` でパネルを削除できます。\n\n"
                 "ワンクリック方式（`button`）は押すだけで通る簡易的なゲートです。"
-                "荒らし・セルフボット対策を強めるなら `mode:math`（計算問題）を使ってください。",
+                "荒らし・セルフボット対策を強めるなら `mode:math`（計算問題）か "
+                "`mode:web`（Web 認証）を使ってください。\n"
+                "`/verify pending` で認証待ち、`/verify bulk_approve` / `/verify bulk_reject` で一括承認・却下。",
             ),
             mention_author=False,
         )
@@ -259,7 +294,7 @@ class Verify(commands.Cog):
         verified_role="認証に成功した人へ付けるロール（必須・危険な権限を持つロールは不可）",
         unverified_role="認証に成功した人から外すロール（任意。未認証ロールを運用している場合）",
         channel="パネルを投稿するテキストチャンネル（省略すると実行したチャンネル）",
-        mode="認証方式: `button`（ワンクリック・簡易）か `math`（計算問題）。省略すると `button`",
+        mode="認証方式: `button`（ワンクリック・簡易）・`math`（計算問題）・`web`（Web 認証）。省略すると `button`",
         title="パネルのタイトル（省略すると既定の「サーバー認証」）",
         description="パネルの説明文（省略すると方式に合わせた既定の案内文）",
     )
@@ -418,6 +453,7 @@ class Verify(commands.Cog):
             )
             return
         await verify_service.clear_guild_challenges(self.bot.db, guild.id)
+        await verify_service.clear_web_requests(self.bot.db, guild.id)
         await ctx.reply(
             embed=warning_embed(
                 "認証を一時停止しました",
@@ -455,6 +491,130 @@ class Verify(commands.Cog):
                 f"{problem}\nDiscord 上に残ったパネルのボタンは反応しません（古いパネルとして案内します）。",
             )
         await ctx.reply(embed=embed, mention_author=False)
+
+    @group_command(verify, name="pending", description="Web 認証の待ち（リンク発行済みで未完了）の人を一覧表示します。")
+    @app_commands.describe(limit="表示する最大件数（1〜50・省略すると 20）")
+    @commands.has_guild_permissions(manage_roles=True)
+    async def pending(self, ctx: commands.Context, limit: int | None = None) -> None:
+        guild = ctx.guild
+        assert guild is not None
+        value = 20 if limit is None else limit
+        if not 1 <= value <= 50:
+            await ctx.reply(
+                embed=error_embed("表示できません", "件数は 1〜50 の整数で指定してください。"),
+                mention_author=False,
+                ephemeral=ctx.interaction is not None,
+            )
+            return
+        total = await verify_service.count_web_requests(self.bot.db, guild.id)
+        requests = await verify_service.list_web_requests(self.bot.db, guild.id, limit=value)
+        embed = await self.pending_embed(guild, requests, total=total)
+        await ctx.reply(
+            embed=embed,
+            mention_author=False,
+            allowed_mentions=discord.AllowedMentions.none(),
+            ephemeral=ctx.interaction is not None,
+        )
+
+    @group_command(
+        verify,
+        name="bulk_approve",
+        description="認証待ち（Web 認証リクエスト）の人を一括承認します（管理者限定・確認あり）。",
+    )
+    @app_commands.describe(limit="1 回で承認する最大人数（1〜100・省略すると 25）")
+    @commands.has_guild_permissions(administrator=True)
+    @commands.bot_has_guild_permissions(manage_roles=True)
+    async def bulk_approve(self, ctx: commands.Context, limit: int | None = None) -> None:
+        guild = ctx.guild
+        assert guild is not None
+        limit_value, problem = self._bulk_limit(limit)
+        if problem:
+            await ctx.reply(
+                embed=error_embed("一括承認できません", problem),
+                mention_author=False,
+                ephemeral=ctx.interaction is not None,
+            )
+            return
+        settings = await verify_service.get_settings(self.bot.db, guild.id)
+        if not settings.configured:
+            await ctx.reply(
+                embed=error_embed("一括承認できません", "先に `/verify setup` で認証済みロールを設定してください。"),
+                mention_author=False,
+                ephemeral=ctx.interaction is not None,
+            )
+            return
+        if not settings.enabled or not settings.posted:
+            await ctx.reply(
+                embed=error_embed(
+                    "一括承認できません",
+                    "認証パネルが有効になっていません（`/verify enable` と `/verify publish` を確認してください）。",
+                ),
+                mention_author=False,
+                ephemeral=ctx.interaction is not None,
+            )
+            return
+        count = await verify_service.count_web_requests(self.bot.db, guild.id)
+        if count == 0:
+            await ctx.reply(
+                embed=info_embed("認証待ちの一覧", "いま一括承認できる認証待ちの人はいません。"),
+                mention_author=False,
+                ephemeral=ctx.interaction is not None,
+            )
+            return
+        target = min(count, limit_value)
+        role = guild.get_role(settings.verified_role_id) if settings.verified_role_id else None
+        role_label = role.mention if role is not None else "（認証済みロールが見つかりません）"
+        embed = warning_embed(
+            "認証待ちを一括承認しますか？",
+            f"認証待ち {count} 人のうち古い順に最大 {target} 人へ認証済みロール {role_label} を付与し、"
+            "未認証ロールを外します。実行後にまとめて元に戻すことはできません（ロールは手動で外せます）。",
+        )
+        field(embed, "承認する最大人数", f"{target} 人", inline=True)
+        field(embed, "操作できる人", "このコマンドを実行したあなただけ", inline=True)
+        view = self._bulk_confirm_view(
+            actor_id=ctx.author.id, action="approve", limit=limit_value, expected_count=count
+        )
+        await ctx.reply(
+            embed=embed,
+            view=view,
+            mention_author=False,
+            allowed_mentions=discord.AllowedMentions.none(),
+            ephemeral=ctx.interaction is not None,
+        )
+
+    @group_command(
+        verify,
+        name="bulk_reject",
+        description="認証待ち（Web 認証リクエスト）を一括却下し、発行済みのリンクを無効にします。",
+    )
+    @commands.has_guild_permissions(administrator=True)
+    async def bulk_reject(self, ctx: commands.Context) -> None:
+        guild = ctx.guild
+        assert guild is not None
+        count = await verify_service.count_web_requests(self.bot.db, guild.id)
+        if count == 0:
+            await ctx.reply(
+                embed=info_embed("認証待ちの一覧", "いま却下する認証待ちはありません。"),
+                mention_author=False,
+                ephemeral=ctx.interaction is not None,
+            )
+            return
+        embed = warning_embed(
+            "認証待ちを一括却下しますか？",
+            f"認証待ち {count} 人分のリンクをすべて無効にします。"
+            "メンバーのロールや参加状態は変わりません（キック・BAN は行いません）。",
+        )
+        field(embed, "操作できる人", "このコマンドを実行したあなただけ", inline=True)
+        view = self._bulk_confirm_view(
+            actor_id=ctx.author.id, action="reject", limit=BULK_DEFAULT_LIMIT, expected_count=count
+        )
+        await ctx.reply(
+            embed=embed,
+            view=view,
+            mention_author=False,
+            allowed_mentions=discord.AllowedMentions.none(),
+            ephemeral=ctx.interaction is not None,
+        )
 
     # ------------------------------------------------------------------ helpers
     async def setup_problem(
@@ -528,6 +688,13 @@ class Verify(commands.Cog):
                 "ワンクリック方式は押すだけで認証できる簡易的なゲートです。"
                 "荒らし・セルフボット対策を強めるなら `mode:math`（計算問題）にしてください。"
             )
+        if settings.mode == "web" and not bool(
+            getattr(getattr(self.bot, "settings", None), "dashboard_url_is_public", False)
+        ):
+            warnings.append(
+                "Web 認証は Web ダッシュボードの URL を使います。いまはローカル URL のため、"
+                "外部のメンバーが開くには `WEB_PUBLIC_URL`（または `DISCORD_REDIRECT_URI`）を公開 URL に設定してください。"
+            )
         if private_channels := private_channel_grants(guild, role):
             shown = "、".join(private_channels[:5])
             if len(private_channels) > 5:
@@ -543,6 +710,240 @@ class Verify(commands.Cog):
                 "サーバー設定 → ロール で Bot のロールを上へ移動しないと、認証時に付与できません。"
             )
         return warnings
+
+    # ------------------------------------------------------------------ 認証待ち（一括承認・却下）
+    def _bulk_limit(self, value: int | None) -> tuple[int, str | None]:
+        """一括承認の件数（1〜100・省略で 25）を検証する。"""
+        if value is None:
+            return BULK_DEFAULT_LIMIT, None
+        if isinstance(value, bool) or not isinstance(value, int) or not 1 <= value <= BULK_MAX_LIMIT:
+            return BULK_DEFAULT_LIMIT, f"人数は 1〜{BULK_MAX_LIMIT} の整数で指定してください。"
+        return value, None
+
+    async def pending_embed(
+        self, guild: discord.Guild, requests: list[verify_service.WebVerifyRequest], *, total: int
+    ) -> discord.Embed:
+        """`/verify pending` の Embed（待ち人の一覧。名前と時刻だけ）。"""
+        if not requests:
+            return info_embed("認証待ちの一覧", "いま Web 認証の待ちにいる人はいません。")
+        now = datetime.now(UTC)
+        lines: list[str] = []
+        for request in requests:
+            member = guild.get_member(request.user_id)
+            label = (
+                discord.utils.escape_markdown(member.display_name)
+                if member is not None
+                else f"ユーザー ID {request.user_id}"
+            )
+            issued = _relative_time_label(request.requested_at) or "時刻不明"
+            status = (
+                "リンク有効" if verify_service.request_is_active(request, now=now) else "リンク期限切れ（再発行が必要）"
+            )
+            lines.append(f"• {label} — {issued} に発行・{status}")
+        embed = info_embed("認証待ちの一覧", f"待ち {total} 人（古い順に最大 {len(requests)} 人を表示）")
+        field(embed, "待ちの人", _clip("\n".join(lines), 1000), inline=False)
+        field(
+            embed,
+            "操作",
+            "`/verify bulk_approve` で一括承認、`/verify bulk_reject` で一括却下できます"
+            "（Web の認証パネル画面からも操作できます）。",
+            inline=False,
+        )
+        return embed
+
+    def _bulk_confirm_view(self, *, actor_id: int, action: str, limit: int, expected_count: int) -> discord.ui.View:
+        """一括承認・却下の確認 Button（実行した人だけ・管理者を再確認・120 秒で失効）。"""
+        view: discord.ui.View = discord.ui.View(timeout=BULK_CONFIRM_TIMEOUT_SECONDS)
+        confirm_label = "一括承認する" if action == "approve" else "一括却下する"
+        confirm_style = discord.ButtonStyle.success if action == "approve" else discord.ButtonStyle.danger
+        confirm: discord.ui.Button[discord.ui.View] = discord.ui.Button(label=confirm_label, style=confirm_style)
+        cancel: discord.ui.Button[discord.ui.View] = discord.ui.Button(
+            label="キャンセル", style=discord.ButtonStyle.secondary
+        )
+
+        async def on_confirm(interaction: discord.Interaction) -> None:
+            if interaction.user.id != actor_id:
+                await interaction.response.send_message(
+                    embed=error_embed("操作できません", "この確認はコマンドを実行した人だけが操作できます。"),
+                    ephemeral=True,
+                )
+                return
+            guild = interaction.guild
+            user = interaction.user
+            if guild is None or not isinstance(user, discord.Member):
+                await interaction.response.send_message(
+                    embed=error_embed("操作できません", "この操作はサーバー内でのみ行えます。"), ephemeral=True
+                )
+                return
+            if not user.guild_permissions.administrator:
+                await interaction.response.send_message(
+                    embed=error_embed("操作できません", "この操作には管理者（Administrator）権限が必要です。"),
+                    ephemeral=True,
+                )
+                return
+            try:
+                await interaction.response.defer(ephemeral=True, thinking=True)
+            except discord.HTTPException:
+                logger.warning("一括処理の確認に応答できませんでした guild=%s", guild.id)
+                return
+            view.stop()
+            if action == "approve":
+                result = await self.perform_bulk_approve(guild, limit=limit, expected_count=expected_count, actor=user)
+            else:
+                result = await self.perform_bulk_reject(guild, expected_count=expected_count, actor=user)
+            await interaction.followup.send(
+                embed=self._bulk_result_embed(action, result),
+                ephemeral=True,
+                allowed_mentions=discord.AllowedMentions.none(),
+            )
+            if interaction.message is not None:
+                with suppress(discord.HTTPException):
+                    await interaction.message.edit(view=None)
+
+        async def on_cancel(interaction: discord.Interaction) -> None:
+            if interaction.user.id != actor_id:
+                await interaction.response.send_message(
+                    embed=error_embed("操作できません", "この確認はコマンドを実行した人だけが操作できます。"),
+                    ephemeral=True,
+                )
+                return
+            view.stop()
+            with suppress(discord.HTTPException):
+                await interaction.response.edit_message(
+                    embed=info_embed("中止しました", "一括処理をキャンセルしました。"), view=None
+                )
+
+        confirm.callback = on_confirm  # type: ignore[method-assign]
+        cancel.callback = on_cancel  # type: ignore[method-assign]
+        view.add_item(confirm)
+        view.add_item(cancel)
+        return view
+
+    def _bulk_result_embed(self, action: str, result: dict[str, Any]) -> discord.Embed:
+        """一括承認・却下の結果 Embed。"""
+        if not result.get("ok"):
+            return error_embed("処理できませんでした", str(result.get("reason") or "一括処理に失敗しました。"))
+        if action == "approve":
+            embed = success_embed(
+                "認証待ちを一括承認しました",
+                f"対象 {result.get('requested', 0)} 人: 承認 {result.get('approved', 0)} 人 / "
+                f"スキップ {result.get('skipped', 0)} 人 / 失敗 {result.get('failed', 0)} 人",
+            )
+            if result.get("remaining") is not None:
+                field(embed, "残りの認証待ち", f"{result.get('remaining')} 人", inline=True)
+            return embed
+        return success_embed(
+            "認証待ちを一括却下しました", f"{result.get('rejected', 0)} 人分のリンクを無効にしました。"
+        )
+
+    async def perform_bulk_approve(
+        self,
+        guild: discord.Guild,
+        *,
+        limit: int = BULK_DEFAULT_LIMIT,
+        expected_count: int | None = None,
+        actor: discord.abc.User | None = None,
+    ) -> dict[str, Any]:
+        """認証待ちを古い順に最大 `limit` 人まで一括承認する（既存の `grant()` を 1 人ずつ通す）。
+
+        人数が画面を開いた時点と変わっていれば実行しない（楽観ロック）。各メンバーは
+        ロックの中で取り直され、隔離・危険なロール・階層・Bot ユーザー・すでに認証済みなどを
+        そのまま `grant()` の検証に従う（失敗した人は待ちに残す）。
+        """
+        async with self._guild_lock(self._bulk_locks, self._bulk_lock_users, guild.id):
+            settings = await verify_service.get_settings(self.bot.db, guild.id)
+            if not settings.configured:
+                return {"ok": False, "reason": "認証済みロールが設定されていません。"}
+            if not settings.enabled or not settings.posted:
+                return {"ok": False, "reason": "認証パネルが有効になっていません。"}
+            current = await verify_service.count_web_requests(self.bot.db, guild.id)
+            if expected_count is not None and current != expected_count:
+                return {
+                    "ok": False,
+                    "reason": "認証待ちの人数が変わりました。画面またはコマンドを読み込み直してから、もう一度お試しください。",
+                }
+            if current == 0:
+                return {"ok": False, "reason": "認証待ちの人はいません。"}
+            limit_value = max(1, min(int(limit), BULK_MAX_LIMIT))
+            requests = await verify_service.list_web_requests(self.bot.db, guild.id, limit=limit_value)
+            approved = skipped = failed = 0
+            for request in requests:
+                member = guild.get_member(request.user_id)
+                if member is None:
+                    try:
+                        member = await guild.fetch_member(request.user_id)
+                    except discord.HTTPException:
+                        member = None
+                if member is None or member.bot:
+                    skipped += 1
+                    # 退出済み・Bot の待ちは残しても承認できないため消す。
+                    with suppress(Exception):
+                        await verify_service.delete_web_request(self.bot.db, guild.id, request.user_id)
+                    continue
+                result = await self.grant(member, expected_version=settings.version)
+                if result.status in {GRANT_OK, GRANT_ALREADY, GRANT_PARTIAL}:
+                    approved += 1
+                else:
+                    failed += 1
+            remaining = await verify_service.count_web_requests(self.bot.db, guild.id)
+        await self._record(
+            guild,
+            event_type="verify_bulk_approve",
+            actor=actor,
+            settings=settings,
+            detail={
+                "requested": len(requests),
+                "approved": approved,
+                "skipped": skipped,
+                "failed": failed,
+                "limit": limit_value,
+                "remaining": remaining,
+            },
+        )
+        logger.info(
+            "認証待ちを一括承認しました guild=%s approved=%d skipped=%d failed=%d",
+            guild.id,
+            approved,
+            skipped,
+            failed,
+        )
+        return {
+            "ok": True,
+            "requested": len(requests),
+            "approved": approved,
+            "skipped": skipped,
+            "failed": failed,
+            "remaining": remaining,
+        }
+
+    async def perform_bulk_reject(
+        self,
+        guild: discord.Guild,
+        *,
+        expected_count: int | None = None,
+        actor: discord.abc.User | None = None,
+    ) -> dict[str, Any]:
+        """認証待ちをすべて却下し、発行済みのリンクを無効にする（ロール・参加状態は変えない）。"""
+        async with self._guild_lock(self._bulk_locks, self._bulk_lock_users, guild.id):
+            current = await verify_service.count_web_requests(self.bot.db, guild.id)
+            if expected_count is not None and current != expected_count:
+                return {
+                    "ok": False,
+                    "reason": "認証待ちの人数が変わりました。画面またはコマンドを読み込み直してから、もう一度お試しください。",
+                }
+            if current == 0:
+                return {"ok": False, "reason": "認証待ちの人はいません。"}
+            rejected = await verify_service.clear_web_requests(self.bot.db, guild.id)
+        settings = await verify_service.get_settings(self.bot.db, guild.id)
+        await self._record(
+            guild,
+            event_type="verify_bulk_reject",
+            actor=actor,
+            settings=settings,
+            detail={"rejected": rejected},
+        )
+        logger.info("認証待ちを一括却下しました guild=%s rejected=%d", guild.id, rejected)
+        return {"ok": True, "rejected": rejected}
 
     async def status_embed(
         self,
@@ -567,6 +968,8 @@ class Verify(commands.Cog):
         field(embed, "認証済みロール", verified.mention if verified else "（削除済み）", inline=True)
         field(embed, "未認証ロール", unverified.mention if unverified else "指定なし", inline=True)
         field(embed, "認証方式", verify_service.MODE_LABELS.get(settings.mode, settings.mode), inline=True)
+        pending_count = await verify_service.count_web_requests(self.bot.db, guild.id)
+        field(embed, "認証待ち（Web）", f"{pending_count} 人" if pending_count else "なし", inline=True)
         destination = guild.get_channel(settings.channel_id) if settings.channel_id else None
         field(
             embed,
@@ -754,6 +1157,7 @@ class Verify(commands.Cog):
             await verify_service.set_panel_message(self.bot.db, guild.id, message_id=None, posted_channel_id=None)
             await verify_service.set_enabled(self.bot.db, guild.id, False)
             await verify_service.clear_guild_challenges(self.bot.db, guild.id)
+            await verify_service.clear_web_requests(self.bot.db, guild.id)
             return True, problem
 
     # ------------------------------------------------------------------ 認証処理
@@ -795,6 +1199,9 @@ class Verify(commands.Cog):
                 reason="disabled",
             )
             return
+        if settings.mode == "web":
+            await self._handle_web_press(interaction, guild, member, settings)
+            return
         if settings.mode == "math":
             challenge, wait_seconds = await verify_service.start_challenge(
                 self.bot.db, guild.id, member.id, settings_version=settings.version
@@ -815,6 +1222,76 @@ class Verify(commands.Cog):
         await interaction.response.defer(ephemeral=True, thinking=True)
         result = await self.grant(member)
         await interaction.followup.send(embed=self.grant_embed(result), ephemeral=True)
+
+    # ------------------------------------------------------------------ Web 認証
+    def _web_base_url(self) -> str:
+        """Web 認証ページのベース URL（`/dashboard` と同じ導出）。"""
+        settings = getattr(self.bot, "settings", None)
+        url = getattr(settings, "dashboard_url", None)
+        if isinstance(url, str) and url:
+            return url.rstrip("/")
+        return derive_dashboard_url().rstrip("/")
+
+    def _web_session_secret(self) -> str:
+        """設定済みの `SESSION_SECRET`（未設定なら空。解決は `services.sessions` に任せる）。"""
+        settings = getattr(self.bot, "settings", None)
+        return str(getattr(settings, "session_secret", "") or "")
+
+    async def _handle_web_press(
+        self,
+        interaction: discord.Interaction,
+        guild: discord.Guild,
+        member: discord.Member,
+        settings: verify_service.VerifySettings,
+    ) -> None:
+        """Web 認証方式のパネル押下: 短命・1 回限りのリンクを実行者だけに返す。"""
+        settings_obj = getattr(self.bot, "settings", None)
+        if settings_obj is not None and getattr(settings_obj, "web_enabled", True) is False:
+            await interaction.response.send_message(
+                embed=error_embed(
+                    "認証できません",
+                    "Web 認証は Web ダッシュボードが無効（`WEB_ENABLED=false`）のため使えません。"
+                    "サーバーの管理者に連絡してください。",
+                ),
+                ephemeral=True,
+            )
+            return
+        try:
+            secret = await verify_service.web_token_secret(self.bot.db, self._web_session_secret())
+            token, request = await verify_service.issue_web_request(
+                self.bot.db, guild.id, member.id, settings.version, secret
+            )
+        except Exception:
+            logger.exception("Web 認証リンクを発行できませんでした guild=%s user=%s", guild.id, member.id)
+            await interaction.response.send_message(
+                embed=error_embed(
+                    "認証できません", "Web 認証のリンクを発行できませんでした。時間をおいてもう一度お試しください。"
+                ),
+                ephemeral=True,
+            )
+            return
+        url = f"{self._web_base_url()}/verify/{token}"
+        minutes = verify_service.WEB_TOKEN_TTL_SECONDS // 60
+        embed = success_embed(
+            "Web 認証のリンクを発行しました",
+            "下のボタン（またはリンク）から Web 認証ページを開き、Discord でログインして"
+            f"「認証する」を押してください。\n\n{url}",
+        )
+        field(embed, "有効期限", f"{minutes} 分間（1 回だけ使えます）", inline=True)
+        field(embed, "対象", discord.utils.escape_markdown(guild.name), inline=True)
+        field(
+            embed,
+            "プライバシー",
+            "Discord のログインで確認するのは、あなたの Discord ユーザー ID とこのサーバーの"
+            "メンバーであることだけです。IP アドレスや端末情報は取得・保存しません。",
+            inline=False,
+        )
+        view: discord.ui.View = discord.ui.View(timeout=verify_service.WEB_TOKEN_TTL_SECONDS)
+        view.add_item(discord.ui.Button(label="Web 認証ページを開く", style=discord.ButtonStyle.link, url=url))
+        await interaction.response.send_message(
+            embed=embed, view=view, ephemeral=True, allowed_mentions=discord.AllowedMentions.none()
+        )
+        logger.info("Web 認証リンクを発行しました guild=%s user=%s expires=%s", guild.id, member.id, request.expires_at)
 
     async def handle_math_submit(self, interaction: discord.Interaction, answer: str) -> None:
         """計算問題の答えが送信されたとき。"""
@@ -1034,6 +1511,12 @@ class Verify(commands.Cog):
                         fresh = confirmed
                 # 未認証ロールは「付与が済んでから」外す。予約ロール（管理者/Mod・除外・隔離）は外さない。
                 warning = await self._remove_unverified(guild, fresh, settings, settings_row)
+                # 認証済みロールが付いた時点で、Web 認証の待ちリクエストからも外す
+                # （失敗しても認証の結果は変えない）。
+                try:
+                    await verify_service.delete_web_request(self.bot.db, guild.id, fresh.id)
+                except Exception:
+                    logger.exception("Web 認証の待ちリクエストを消せませんでした guild=%s user=%s", guild.id, fresh.id)
                 if warning:
                     await self.record_partial(guild, fresh, settings, warning)
                     return GrantResult(GRANT_PARTIAL, warning)
@@ -1201,6 +1684,126 @@ class Verify(commands.Cog):
         await self._record(guild, event_type="verify_denied", actor=actor, settings=settings, detail=payload)
 
     # ------------------------------------------------------------------ Web 用
+    async def web_complete(
+        self, guild_id: int, user_id: int, *, expected_version: str | None = None, actor_name: str | None = None
+    ) -> dict[str, Any]:
+        """Web 認証ページの確認 POST から呼ばれる（トークンの検証・消費は Web 側で済ませる）。"""
+        guild = self.bot.get_guild(int(guild_id))
+        if guild is None:
+            return {
+                "ok": False,
+                "status": "error",
+                "granted": False,
+                "message": "Bot がこのサーバーに参加していません。",
+            }
+        member = guild.get_member(int(user_id))
+        if member is None:
+            try:
+                member = await guild.fetch_member(int(user_id))
+            except discord.HTTPException:
+                member = None
+        if member is None:
+            return {
+                "ok": False,
+                "status": "error",
+                "granted": False,
+                "message": "サーバーのメンバーが見つかりません（退出した可能性があります）。",
+            }
+        if not expected_version:
+            # 発行時の設定の世代が無いリンクは、設定変更後の古い要求を見分けられないため拒否する。
+            return {
+                "ok": False,
+                "status": "error",
+                "granted": False,
+                "message": "認証の設定を確認できませんでした。Discord の認証パネルからもう一度リンクを発行してください。",
+            }
+        result = await self.grant(member, expected_version=expected_version)
+        logger.info(
+            "Web 認証を処理しました guild=%s user=%s status=%s actor=%s",
+            guild.id,
+            member.id,
+            result.status,
+            actor_name or "-",
+        )
+        return {
+            "ok": result.granted,
+            "status": result.status,
+            "granted": result.granted,
+            "message": result.message,
+        }
+
+    async def _web_actor_admin_problem(self, guild: discord.Guild, actor_id: Any) -> str | None:
+        """Web からの一括処理の実行者が管理者（Administrator）か確かめる（fail-closed）。"""
+        if actor_id in (None, ""):
+            return "実行者を確認できません。"
+        try:
+            actor_uid = int(actor_id)
+        except (TypeError, ValueError):
+            return "実行者を確認できません。"
+        member = guild.get_member(actor_uid)
+        if member is None:
+            try:
+                member = await guild.fetch_member(actor_uid)
+            except discord.HTTPException:
+                return "実行者を確認できません（退出したか、Discord 側のエラー）。"
+        try:
+            is_admin = bool(member.guild_permissions.administrator)
+        except Exception:  # noqa: BLE001 - 権限を計算できない偽物・部分的な状態でも止めない
+            is_admin = False
+        if not is_admin:
+            return "一括処理には管理者（Administrator）権限が必要です。"
+        return None
+
+    async def web_bulk_approve(
+        self,
+        guild_id: int,
+        *,
+        actor_id: Any = None,
+        actor_name: str | None = None,
+        limit: int = BULK_DEFAULT_LIMIT,
+        expected_count: int | None = None,
+    ) -> dict[str, Any]:
+        """Web ダッシュボードから一括承認する（Web の認可後も Bot 側で管理者を再確認）。"""
+        guild = self.bot.get_guild(int(guild_id))
+        if guild is None:
+            return {"ok": False, "reason": "Bot がこのサーバーに参加していません。"}
+        problem = await self._web_actor_admin_problem(guild, actor_id)
+        if problem:
+            return {"ok": False, "reason": problem}
+        actor = await self.web_actor(guild, int(actor_id)) if actor_id not in (None, "") else None
+        logger.info("Web から認証待ちの一括承認を実行します guild=%s actor=%s", guild.id, actor_name or actor_id or "-")
+        return await self.perform_bulk_approve(guild, limit=int(limit), expected_count=expected_count, actor=actor)
+
+    async def web_bulk_reject(
+        self, guild_id: int, *, actor_id: Any = None, actor_name: str | None = None, expected_count: int | None = None
+    ) -> dict[str, Any]:
+        """Web ダッシュボードから認証待ちを一括却下する。"""
+        guild = self.bot.get_guild(int(guild_id))
+        if guild is None:
+            return {"ok": False, "reason": "Bot がこのサーバーに参加していません。"}
+        problem = await self._web_actor_admin_problem(guild, actor_id)
+        if problem:
+            return {"ok": False, "reason": problem}
+        actor = await self.web_actor(guild, int(actor_id)) if actor_id not in (None, "") else None
+        logger.info("Web から認証待ちの一括却下を実行します guild=%s actor=%s", guild.id, actor_name or actor_id or "-")
+        return await self.perform_bulk_reject(guild, expected_count=expected_count, actor=actor)
+
+    async def web_pending_names(self, guild_id: int, user_ids: Any) -> dict[str, Any]:
+        """Web の認証待ち一覧に表示する名前を返す（DB には保存しない）。"""
+        guild = self.bot.get_guild(int(guild_id))
+        if guild is None:
+            return {"ok": False, "names": {}}
+        names: dict[str, str] = {}
+        for raw in list(user_ids or [])[:200]:
+            try:
+                uid = int(raw)
+            except (TypeError, ValueError):
+                continue
+            member = guild.get_member(uid)
+            if member is not None:
+                names[str(uid)] = member.display_name
+        return {"ok": True, "names": names}
+
     async def web_publish(
         self, guild_id: int, *, actor_id: int | None = None, actor_name: str | None = None
     ) -> dict[str, Any]:
