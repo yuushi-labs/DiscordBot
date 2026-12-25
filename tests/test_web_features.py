@@ -340,6 +340,7 @@ def test_logging_saves_event_categories_and_rejects_unknown(seeded, snapshot):  
         page = client.get(f"/guilds/{GUILD}/logging")
         assert page.status_code == 200
         assert "追加で記録するイベント種別" in page.text
+        assert 'name="expect_event_categories" value=""' in page.text
         assert "ボイス（入退室・移動・ミュート・画面共有）" in page.text
         response = client.post(
             f"/guilds/{GUILD}/logging",
@@ -370,6 +371,79 @@ def test_logging_saves_event_categories_and_rejects_unknown(seeded, snapshot):  
         )
         assert "種別が不正" in _redirect_error(response)
         assert asyncio.run(_with_config(seeded, "logging")).event_categories == ["voice", "invite"]
+
+
+def test_logging_stale_event_categories_form_is_rejected(seeded, snapshot):  # noqa: F811
+    """画面を開いた後に別の管理者が種別を変えていたら、古いフォームで上書きせず読み直しを促す。"""
+    with TestClient(_app(seeded)) as client:
+        me = login(client)
+        first = client.post(
+            f"/guilds/{GUILD}/logging",
+            data={
+                "csrf": me["csrf"],
+                "enabled": "1",
+                "log_channel_id": "555",
+                "event_categories": ["voice", "invite"],
+                "expect_event_categories": "",
+            },
+            follow_redirects=False,
+        )
+        assert first.status_code == 302 and "saved=1" in first.headers["location"]
+        page = client.get(f"/guilds/{GUILD}/logging")
+        assert 'name="expect_event_categories" value="voice,invite"' in page.text
+
+        # 別の管理者が Discord 側で種別を変えた想定。
+        async def _change_categories() -> None:
+            database = Database(seeded)
+            await database.connect()
+            try:
+                await audit_service.save_config(
+                    database,
+                    GUILD,
+                    updated_by=9,
+                    event_categories=["thread"],
+                    expect_event_categories=["voice", "invite"],
+                )
+            finally:
+                await database.close()
+
+        asyncio.run(_change_categories())
+        stale = client.post(
+            f"/guilds/{GUILD}/logging",
+            data={
+                "csrf": me["csrf"],
+                "enabled": "1",
+                "log_channel_id": "555",
+                "event_categories": ["emoji"],
+                "expect_event_categories": "voice,invite",
+            },
+            follow_redirects=False,
+        )
+        assert "読み込み直して" in _redirect_error(stale)
+        assert asyncio.run(_with_config(seeded, "logging")).event_categories == ["thread"]
+
+
+def test_logging_excludes_voice_channel(seeded, snapshot):  # noqa: F811
+    """ボイスチャンネルも監視から除外でき、カテゴリは拒否する。"""
+    with TestClient(_app(seeded)) as client:
+        me = login(client)
+        page = client.get(f"/guilds/{GUILD}/logging")
+        assert "🔊 #voice" in page.text
+        response = client.post(
+            f"/guilds/{GUILD}/logging",
+            data={
+                "csrf": me["csrf"],
+                "enabled": "1",
+                "log_channel_id": "555",
+                "excluded_channel_ids": ["", "560"],
+                "expect_event_categories": "",
+            },
+            follow_redirects=False,
+        )
+        assert response.status_code == 302 and "saved=1" in response.headers["location"]
+        assert asyncio.run(_with_config(seeded, "logging")).excluded_channel_ids == [560]
+        page = client.get(f"/guilds/{GUILD}/logging")
+        assert 'value="560"' in page.text
 
 
 def test_logging_rejects_a_public_channel(seeded, snapshot):  # noqa: F811

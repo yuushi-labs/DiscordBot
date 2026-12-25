@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
+from unittest.mock import MagicMock
 
 import discord
 import pytest
@@ -191,11 +192,11 @@ async def test_voice_events_cover_join_state_move_leave_and_filters(bot, db, mon
     assert "マイクミュート: OFF → ON" in changes
     assert "画面共有: OFF → ON" in changes
 
-    # 移動（監査ログの一致が無ければ本人の操作として扱う）
+    # 移動は本人かモデレーターかを区別できないため、実行者は推測せず未特定にする
     await cog.on_voice_state_update(member, _voice_state(vc1), _voice_state(vc2))
     assert events[-1].event_type == "voice_move"
     assert "移動: 一般VC → 雑談VC" in events[-1].detail["changes"][0]
-    assert events[-1].actor_id == 30
+    assert events[-1].actor_id is None and "区別できない" in events[-1].detail["actor_note"]
 
     # 変化が無ければ記録しない
     count = len(events)
@@ -211,7 +212,8 @@ async def test_voice_events_cover_join_state_move_leave_and_filters(bot, db, mon
     await audit_service.save_config(db, GUILD, updated_by=7, excluded_channel_ids=[101])
     await cog.on_voice_state_update(member, _voice_state(vc1), _voice_state(None))
     assert events[-1].event_type == "voice_leave" and events[-1].channel_id == 100
-    assert events[-1].actor_id == 30
+    # 退出は強制切断と区別できないため実行者を推測しない
+    assert events[-1].actor_id is None and "強制切断" in events[-1].detail["actor_note"]
 
     # Bot は記録しない
     count = len(events)
@@ -248,6 +250,15 @@ async def test_voice_server_mute_uses_audit_log_or_reports_ambiguity(bot, db, mo
     await cog.on_voice_state_update(member, _voice_state(vc), _voice_state(vc, mute=True))
     assert events[-1].actor_id is None
     assert "複数" in events[-1].detail["actor_note"]
+
+    # 一致する監査ログが無いサーバーミュートは未特定（note にも理由を残す）
+    async def no_actor(*_args, **_kwargs):
+        return audit_service.ActorResolution()
+
+    monkeypatch.setattr(cog, "_resolve_actor", no_actor)
+    await cog.on_voice_state_update(member, _voice_state(vc), _voice_state(vc, mute=True))
+    assert events[-1].actor_id is None
+    assert "一致しなかった" in events[-1].detail["actor_note"]
 
 
 # --------------------------------------------------------------------------- #
@@ -310,6 +321,55 @@ async def test_thread_events_detect_forum_kind_and_respect_excluded_parent(bot, 
     assert events[-1].event_type == "thread_delete"
 
 
+async def test_raw_thread_events_cover_uncached_threads_without_duplicates(bot, db, monkeypatch):
+    cog, events = await _capture(bot, db, monkeypatch, ["thread"])
+    guild = _guild()
+    forum = SimpleNamespace(id=200, type=discord.ChannelType.forum)
+    guild.get_channel = lambda channel_id: forum if channel_id == 200 else None
+    monkeypatch.setattr(bot, "get_guild", lambda guild_id: guild if guild_id == GUILD else None)
+
+    async def actor(*_args, **_kwargs):
+        return audit_service.ActorResolution(actor_id=5, actor_name="管理者")
+
+    monkeypatch.setattr(cog, "_resolve_actor", actor)
+    # キャッシュにあるスレッドは raw では記録しない（on_thread_update / on_thread_delete が記録する）
+    cached = SimpleNamespace(thread=SimpleNamespace(id=300))
+    await cog.on_raw_thread_update(cached)
+    await cog.on_raw_thread_delete(cached)
+    assert events == []
+
+    update_payload = SimpleNamespace(
+        guild_id=GUILD,
+        thread_id=301,
+        parent_id=200,
+        thread=None,
+        data={"name": "アーカイブ後の名前変更", "thread_metadata": {"archived": True, "locked": True}},
+    )
+    await cog.on_raw_thread_update(update_payload)
+    assert events[-1].event_type == "thread_update"
+    assert events[-1].target_id == 301 and events[-1].target_name == "アーカイブ後の名前変更"
+    assert events[-1].channel_id == 200 and events[-1].actor_id == 5
+    text = "\n".join(events[-1].detail["changes"])
+    assert "名前: アーカイブ後の名前変更" in text and "アーカイブ: ON" in text and "ロック: ON" in text
+    assert "キャッシュに無い" in events[-1].detail["notice"]
+
+    delete_payload = SimpleNamespace(guild_id=GUILD, thread_id=302, parent_id=200, thread=None)
+    await cog.on_raw_thread_delete(delete_payload)
+    assert events[-1].event_type == "thread_delete"
+    assert events[-1].target_id == 302 and events[-1].detail["kind"] == "フォーラム投稿"
+
+    # 親が除外・別ギルドなら記録しない
+    await audit_service.save_config(db, GUILD, updated_by=7, excluded_channel_ids=[200])
+    count = len(events)
+    await cog.on_raw_thread_update(update_payload)
+    await cog.on_raw_thread_delete(delete_payload)
+    assert len(events) == count
+    await audit_service.save_config(db, GUILD, updated_by=7, excluded_channel_ids=[])
+    monkeypatch.setattr(bot, "get_guild", lambda _guild_id: None)
+    await cog.on_raw_thread_update(update_payload)
+    assert len(events) == count
+
+
 # --------------------------------------------------------------------------- #
 # 絵文字・スタンプ
 # --------------------------------------------------------------------------- #
@@ -336,6 +396,14 @@ async def test_emoji_and_sticker_events_record_create_update_delete(bot, db, mon
 
     await cog.on_guild_emojis_update(guild, [renamed], [])
     assert events[-1].event_type == "emoji_delete" and events[-1].target_id == 1
+
+    # 同じ名前でも別ロールに入れ替わったら ID で変更を検知する
+    same_a = SimpleNamespace(id=1, name="絵文字", roles=[SimpleNamespace(id=10, name="モデレーター")])
+    same_b = SimpleNamespace(id=1, name="絵文字", roles=[SimpleNamespace(id=11, name="モデレーター")])
+    await cog.on_guild_emojis_update(guild, [same_a], [same_b])
+    assert events[-1].event_type == "emoji_update"
+    text = "\n".join(events[-1].detail["changes"])
+    assert "(`10`)" in text and "(`11`)" in text
 
     sticker_a = SimpleNamespace(id=11, name="s", emoji="😀", description="old")
     sticker_b = SimpleNamespace(id=12, name="t", emoji="😎", description=None)
@@ -568,3 +636,69 @@ async def test_logging_category_command_toggles_and_reports_changes(bot, db, mon
     await _enable(db, [])
     await cog.category_command(_ctx(guild), "thread", "on")
     assert any(event.event_type == "settings_update" for event in events)
+
+
+async def test_exclude_command_accepts_voice_channels_and_rejects_categories(bot, db):
+    await _enable(db, [])
+    cog = bot.get_cog("AuditLogging")
+    guild = _guild()
+    guild.get_channel = lambda _channel_id: None
+    guild.owner_id = None  # 警告 DM を送らずに終わらせる
+    ctx = _ctx(guild)
+
+    voice = SimpleNamespace(id=560, mention="<#560>")
+    await cog.exclude_command(ctx, voice)
+    assert (await audit_service.get_config(db, GUILD)).excluded_channel_ids == [560]
+    await cog.include_command(_ctx(guild), voice)
+    assert (await audit_service.get_config(db, GUILD)).excluded_channel_ids == []
+
+    category_channel = MagicMock(spec=discord.CategoryChannel)
+    category_channel.id = 561
+    ctx = _ctx(guild)
+    await cog.exclude_command(ctx, category_channel)
+    assert "カテゴリ" in (ctx.sent[-1].description or "")
+    await cog.include_command(ctx, category_channel)
+    assert "カテゴリ" in (ctx.sent[-1].description or "")
+
+
+async def test_event_category_map_and_stale_config_guard(db):
+    assert audit_service.event_category("voice_join") == "voice"
+    assert audit_service.event_category("sticker_update") == "emoji"
+    assert audit_service.event_category("member_nickname") == "nickname"
+    assert audit_service.event_category("message_delete") is None
+
+    await _enable(db, ["voice"])
+    stale = await audit_service.get_config(db, GUILD)
+    await audit_service.save_config(db, GUILD, updated_by=7, event_categories=[])
+    # 受付時の設定では voice が ON でも、書き込みトランザクション内の最新設定が OFF なら保存しない。
+    event_id = await audit_service.record_event(
+        db, stale, audit_service.LogEvent(event_type="voice_join", actor_id=1, target_id=1)
+    )
+    assert event_id is None
+    assert await audit_service.count_events(db, GUILD) == 0
+
+    # expect_event_categories が最新値と違えば保存を拒否する（古い Web フォーム対策）。
+    with pytest.raises(ValueError, match="読み込み直して"):
+        await audit_service.save_config(
+            db, GUILD, updated_by=7, event_categories=["invite"], expect_event_categories=["voice"]
+        )
+    assert (await audit_service.get_config(db, GUILD)).event_categories == []
+    saved, _ = await audit_service.save_config(
+        db, GUILD, updated_by=7, event_categories=["voice"], expect_event_categories=[]
+    )
+    assert saved.event_categories == ["voice"]
+
+
+async def test_emit_does_not_deliver_after_category_is_turned_off(bot, db, monkeypatch):
+    await _enable(db, ["voice"])
+    stale = await audit_service.get_config(db, GUILD)
+    await audit_service.save_config(db, GUILD, updated_by=7, event_categories=[])
+    cog = bot.get_cog("AuditLogging")
+    guild = _guild()
+
+    def fail_get_channel(_channel_id):
+        raise AssertionError("種別が OFF なのに送信先を取得しました")
+
+    guild.get_channel = fail_get_channel
+    await cog._emit(guild, stale, audit_service.LogEvent(event_type="voice_join", actor_id=1, target_id=1))
+    assert await audit_service.count_events(db, GUILD) == 0

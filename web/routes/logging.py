@@ -22,10 +22,11 @@ from web.helpers import (
     _display_value,
     _to_int,
     channel_id_of,
+    excludable_channels,
     format_bytes,
     private_text_channels,
+    require_excludable_channel,
     require_private_channel,
-    require_text_channel,
     text_channels,
 )
 from web.log import logger
@@ -55,7 +56,8 @@ def create_router(deps: WebDeps) -> APIRouter:
         database = db(request)
         current = await audit_service.get_config(database, guild_id)
         # 保存済みの除外チャンネルが一覧に無い（削除済み・未取得）ものだけを別枠で表示する。
-        known = {channel_id_of(item) for item in text_channels(guild_id)}
+        exclusion_choices = excludable_channels(guild_id)
+        known = {channel_id_of(item) for item in exclusion_choices}
         return render(
             request,
             "logging.html",
@@ -68,6 +70,7 @@ def create_router(deps: WebDeps) -> APIRouter:
             events=await audit_service.count_events(database, guild_id),
             private_channels=private_text_channels(guild_id),
             text_channels=text_channels(guild_id),
+            excluded_channels=exclusion_choices,
             extra_excluded=[channel_id for channel_id in current.excluded_channel_ids if channel_id not in known],
             retention_min=audit_service.MIN_RETENTION_DAYS,
             retention_max=audit_service.MAX_RETENTION_DAYS,
@@ -118,6 +121,13 @@ def create_router(deps: WebDeps) -> APIRouter:
             fields: dict[str, Any] = {"enabled": enabled, "log_channel_id": channel_id}
             fields["record_content"] = role_validation.flag_enabled(form.get("record_content"))
             fields["event_categories"] = audit_service.normalize_event_categories(form.getlist("event_categories"))
+            # 画面を開いたときの種別一覧（hidden）。他の管理者が先に変えていたら上書きしない。
+            expect_categories: list[str] | None = None
+            raw_expect = form.get("expect_event_categories")
+            if raw_expect is not None:
+                expect_categories = audit_service.normalize_event_categories(
+                    [part.strip() for part in str(raw_expect).split(",") if part.strip()]
+                )
             if form.get("retention_days") not in (None, ""):
                 fields["retention_days"] = audit_service.validate_retention(form.get("retention_days"))
             raw_excluded = form.getlist("excluded_channel_ids")
@@ -133,12 +143,14 @@ def create_router(deps: WebDeps) -> APIRouter:
                 for excluded_id in excluded:
                     if excluded_id in already_saved:
                         continue
-                    require_text_channel(
-                        guild_id, excluded_id, label="監視から除外するチャンネル", require_bot_post=False
-                    )
+                    require_excludable_channel(guild_id, excluded_id, label="監視から除外するチャンネル")
                 fields["excluded_channel_ids"] = excluded
             config, changes = await audit_service.save_config(
-                database, guild_id, updated_by=_to_int(session.user_id), **fields
+                database,
+                guild_id,
+                updated_by=_to_int(session.user_id),
+                expect_event_categories=expect_categories,
+                **fields,
             )
         except ValueError as error:
             return _redirect(f"/guilds/{guild_id}/logging?error={quote(str(error))}")

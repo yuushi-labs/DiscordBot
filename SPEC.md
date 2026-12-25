@@ -2342,18 +2342,27 @@ Web ダッシュボードからの同じチェックリスト表示、機能ご�
 - **追加イベントはギルド単位の明示 opt-in（既定 OFF）**: `audit_log_config.event_categories`（JSON 配列、既定 `[]`）に
   ON の種別だけを保存する。既存のギルドは空のまま移行されるので、詳細監査ログを ON にしていたサーバーの挙動は変わらない
   （追加イベントは `/logging category` か Web のチェックボックスで ON にする）。本体（`enabled`）が OFF、または送信先が
-  未設定なら従来どおり何も記録しない。除外チャンネル（`/logging exclude`）はテキスト以外のチャンネルにも適用する
-  （ボイスの場合は移動元・移動先の両方が除外なら記録しない。スレッドは親チャンネルとスレッド自体が両方監視対象の
-  ときだけ記録する。招待は招待先チャンネルが除外なら記録しない）。
+  未設定なら従来どおり何も記録しない。**書き込みトランザクション内の最新設定と送信直前の両方で種別を再確認する**ので、
+  実行者照合の待ち中に種別を OFF にしても保存・送信されない（`EVENT_TYPE_CATEGORIES` / `event_category()`）。
+  除外チャンネル（`/logging exclude`）はテキストに加えて**ボイス・ステージ・フォーラムも指定できる**（Web の除外候補も
+  同じ `EXCLUDABLE_CHANNEL_TYPES`。ログ送信先は従来どおり非公開テキストのみ）。ボイスは移動元・移動先の両方が除外なら
+  記録せず、スレッドは親チャンネルとスレッド自体が両方監視対象のときだけ記録し、招待は招待先チャンネルが除外なら記録しない。
 - **追加イベントの内容（本文は保存しない）**:
-  - `voice`: `voice_join` / `voice_leave` / `voice_move` / `voice_state`。入退室は本人の操作として記録する。移動は
-    `member_move` の監査ログが一致したらモデレーターを実行者にし、一致が無ければ本人の操作として扱う。サーバー側の
-    ミュート／スピーカーミュートはモデレーターの操作なので `member_update` の監査ログが一致しなければ未特定にする。
-    マイクミュート・スピーカーミュート・サーバーミュート・サーバー側スピーカーミュート・画面共有・カメラの
-    ON/OFF の変化だけを記録する（Bot は除外）。
+  - `voice`: `voice_join` / `voice_leave` / `voice_move` / `voice_state`。`voice_join` は本人の操作として記録する。
+    `voice_move` は本人の移動とモデレーターによる移動、`voice_leave` は本人の退出とモデレーターによる強制切断
+    （`member_disconnect`）を区別できない（Discord の `member_move` / `member_disconnect` の監査ログは対象メンバーの
+    ID を持たない集約エントリのため）ので、**実行者は推測せず未特定**にし、`detail.actor_note` に理由を残す。
+    サーバー側のミュート／スピーカーミュートはモデレーターの操作なので `member_update` の監査ログが一致すればその人を、
+    一致しなければ未特定（理由を `actor_note` に残す）にする。マイクミュート・スピーカーミュート・サーバーミュート・
+    サーバー側スピーカーミュート・画面共有・カメラの ON/OFF の変化だけを記録する（Bot は除外）。
   - `thread`: `thread_create` / `thread_delete` / `thread_update`（名前・アーカイブ・ロック・低速モード・自動アーカイブ期間・
     ピン留めの変化）。親がフォーラム／メディアチャンネルなら種類を「フォーラム投稿」と記録する。
-  - `emoji`: `emoji_create` / `emoji_delete` / `emoji_update`（名前・使用できるロール）、`sticker_create` /
+    **キャッシュに無い（アーカイブ済みなど）スレッドの更新・削除は raw イベント（`on_raw_thread_update` /
+    `on_raw_thread_delete`）で拾い**、キャッシュにあるスレッドは従来の `on_thread_update` / `on_thread_delete` と
+    重複させない。raw では変更前の値を取得できないため、分かる現在値（名前・アーカイブ・ロックなど）と
+    「変更前は取得できませんでした」の注記を残す。
+  - `emoji`: `emoji_create` / `emoji_delete` / `emoji_update`（名前・使用できるロール。ロールは**ID で比較**し、
+    同じ名前の別ロールに入れ替わった場合も変更を検知して表示名と ID を記録する）、`sticker_create` /
     `sticker_delete` / `sticker_update`（名前・絵文字・説明の変更。説明文そのものは残さない）。
   - `invite`: `invite_create` / `invite_delete`（招待コードとチャンネル。招待は対象 ID を持たないため、監査ログは
     招待コードで照合する）。
@@ -2367,7 +2376,9 @@ Web ダッシュボードからの同じチェックリスト表示、機能ご�
 - **コマンドと Web の両方**: Discord は `/logging categories`（一覧）と `/logging category <種別> [state]`（すべて
   `ADMINISTRATOR`・ハイブリッド・`state` 省略で反転・保存結果を確認して「OFF → ON」を応答と `settings_update` に記録）。
   Web は `/guilds/{id}/logging` に「追加で記録するイベント種別」のチェックボックスを追加し、未知の種別は `ValueError` で
-  拒否する（`normalize_event_categories()`）。CSRF・`ADMINISTRATOR`・`write_guild_access()`・監査ログの規約は従来どおり。
+  拒否する（`normalize_event_categories()`）。**画面を開いたときの種別一覧を hidden で送り、`save_config()` が書き込み
+  トランザクション内で最新値と照合する（`expect_event_categories`）。別の管理者が先に変えていた場合は上書きせず
+  「読み込み直して」とエラーを返す**。CSRF・`ADMINISTRATOR`・`write_guild_access()`・監査ログの規約は従来どおり。
   画面には「既定はすべて OFF」「本文は記録しない」「ボイスは除外チャンネルを適用」を明記する。
 - **スキーマ v43→v44**: `audit_log_config.event_categories TEXT NOT NULL DEFAULT '[]'` を追加（テーブル数 82 のまま）。
   実装は `services/database.py`・`services/logging.py`・`cogs/logging.py`・`web/routes/logging.py`・`web/helpers.py`・

@@ -258,8 +258,8 @@
 | 関数 | 説明 | 主な引数 / 戻り値 |
 | --- | --- | --- |
 | `get_config(db, guild_id)` | 設定を取得（未保存なら既定値、DB へは書かない） | → `LoggingConfig` |
-| `save_config(db, guild_id, *, updated_by, exclude_add, exclude_remove, **fields)` | 部分更新（upsert）。未知キー・ON なのに送信先未設定・保持日数 1〜30 外・真偽値でない `enabled` / `record_content` は `ValueError`。除外の追加・解除は同じトランザクションで最新の一覧に反映。戻り値は（新設定, `{キー: {old, new}}`） | → `tuple[LoggingConfig, dict]` |
-| `record_event(db, config, event, *, allow_disabled=False)` | イベントを 1 件保存。トランザクション内の**最新設定**で ON/OFF・本文・保持日数を判断し、OFF・送信先未設定なら何も書かない。同じトランザクションで期限切れを削除 | → `int \| None`（イベント ID） |
+| `save_config(db, guild_id, *, updated_by, exclude_add, exclude_remove, expect_event_categories, **fields)` | 部分更新（upsert）。未知キー・ON なのに送信先未設定・保持日数 1〜30 外・真偽値でない `enabled` / `record_content`・不正な `event_categories` は `ValueError`。`expect_event_categories` は画面を開いたときの種別一覧で、トランザクション内の最新値と違えば上書きせず `ValueError`（古い Web フォーム対策）。除外の追加・解除は同じトランザクションで最新の一覧に反映。戻り値は（新設定, `{キー: {old, new}}`） | → `tuple[LoggingConfig, dict]` |
+| `record_event(db, config, event, *, allow_disabled=False)` | イベントを 1 件保存。トランザクション内の**最新設定**で ON/OFF・追加種別（`event_category()`）の ON/OFF・本文・保持日数を判断し、OFF・送信先未設定・種別 OFF なら何も書かない。同じトランザクションで期限切れを削除 | → `int \| None`（イベント ID） |
 | `redact_event(event, *, record_content)` | 本文 OFF のとき本文系の項目を落としたイベントを返す（保存・送信の両方で使う）— 純粋関数 | → `LogEvent` |
 | `cleanup_expired(db, *, guild_id=None)` | 保持期限を過ぎた行を削除（起動時・定期タスク用） | → `int`（削除件数） |
 | `set_warning(db, guild_id, message, *, cooldown_seconds)` | 警告文を常に最新へ更新し、オーナーへの DM を送るべきときだけ `True` | → `bool` |
@@ -270,7 +270,7 @@
 | `classify_member_leave(candidates, *, target_id, happened_at, complete)` | 退出を「BAN 済み（on_member_ban が記録）→ キック→ 退出」の順で分類。退出の実行者は返さず、読み切れていない場合は `verified=False` — 純粋関数 | → `MemberLeave(kind, actor_id, actor_name, verified)` |
 | `validate_retention(value)` / `retention_cutoff(days)` | 保持日数の検証（1〜30）と期限の境界（UTC ISO 8601）— 純粋関数 | → `int` / `str` |
 
-- 公開定数: `MIN_RETENTION_DAYS=1` / `MAX_RETENTION_DAYS=30` / `DEFAULT_RETENTION_DAYS=14` / `AUDIT_ACTOR_TOLERANCE_SECONDS=3.0` / `EVENT_CATEGORIES` / `EVENT_CATEGORY_LABELS`。追加イベント種別は `event_categories`（既定 `[]`＝すべて OFF、既存ギルドは挙動不変）に保存し、`LoggingConfig.category_enabled()` で判定する。
+- 公開定数: `MIN_RETENTION_DAYS=1` / `MAX_RETENTION_DAYS=30` / `DEFAULT_RETENTION_DAYS=14` / `AUDIT_ACTOR_TOLERANCE_SECONDS=3.0` / `EVENT_CATEGORIES` / `EVENT_CATEGORY_LABELS` / `EVENT_TYPE_CATEGORIES`。追加イベント種別は `event_categories`（既定 `[]`＝すべて OFF、既存ギルドは挙動不変）に保存し、`LoggingConfig.category_enabled()` と `event_category(event_type)` で判定する。記録トランザクション内と送信直前の両方で種別を再確認する。
 - `discord` を import しない（`cogs/logging.py` が `guild.audit_logs()` を読んで辞書にそろえ、この層の判定に渡す）。
 
 ## services/levels.py — レベル・XP

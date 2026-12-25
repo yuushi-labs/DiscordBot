@@ -45,6 +45,33 @@ EVENT_CATEGORY_LABELS: dict[str, str] = {
     "nickname": "ニックネーム変更",
     "scheduled_event": "予定イベント",
 }
+# 追加イベント種別の event_type → 種別。保存トランザクション内と送信直前の再確認に使う。
+EVENT_TYPE_CATEGORIES: dict[str, str] = {
+    "voice_join": "voice",
+    "voice_leave": "voice",
+    "voice_move": "voice",
+    "voice_state": "voice",
+    "thread_create": "thread",
+    "thread_delete": "thread",
+    "thread_update": "thread",
+    "emoji_create": "emoji",
+    "emoji_delete": "emoji",
+    "emoji_update": "emoji",
+    "sticker_create": "emoji",
+    "sticker_delete": "emoji",
+    "sticker_update": "emoji",
+    "invite_create": "invite",
+    "invite_delete": "invite",
+    "member_nickname": "nickname",
+    "scheduled_event_create": "scheduled_event",
+    "scheduled_event_update": "scheduled_event",
+    "scheduled_event_delete": "scheduled_event",
+}
+
+
+def event_category(event_type: str) -> str | None:
+    """イベント種別が属する追加種別を返す（既存の主要イベントは `None`）。"""
+    return EVENT_TYPE_CATEGORIES.get(event_type)
 
 
 @dataclass(slots=True)
@@ -261,6 +288,7 @@ async def save_config(
     updated_by: int | None = None,
     exclude_add: int | None = None,
     exclude_remove: int | None = None,
+    expect_event_categories: list[str] | None = None,
     **fields: Any,
 ) -> tuple[LoggingConfig, dict[str, dict[str, Any]]]:
     """設定を部分更新する（upsert）。戻り値は（新しい設定, 変わった項目）。
@@ -299,6 +327,13 @@ async def save_config(
         row = await cursor.fetchone()
         await cursor.close()
         current = _row_to_config(row) if row is not None else LoggingConfig(guild_id=guild_id)
+        if expect_event_categories is not None:
+            # 画面を開いたときの種別一覧と、トランザクション内の最新値が違えば上書きしない（古いフォーム対策）。
+            expected = normalize_event_categories(expect_event_categories)
+            if current.event_categories != expected:
+                raise ValueError(
+                    "追加で記録する種別がほかの操作で変更されました。画面を読み込み直してから、もう一度保存してください。"
+                )
 
         new_channel = _safe_id(fields["log_channel_id"]) if "log_channel_id" in fields else current.log_channel_id
         if "log_channel_id" in fields and fields["log_channel_id"] is not None:
@@ -536,7 +571,12 @@ async def record_event(
     `allow_disabled=True` は「監査ログを OFF にした操作自体を、OFF 確定後に記録する」
     経路だけが使う（呼び出し側が渡した設定で記録し、送信はしない）。
     """
-    if not allow_disabled and (not config.enabled or config.log_channel_id is None):
+    category = event_category(event.event_type)
+    if not allow_disabled and (
+        not config.enabled
+        or config.log_channel_id is None
+        or (category is not None and not config.category_enabled(category))
+    ):
         return None
     async with db.transaction() as conn:
         cursor = await conn.execute("SELECT * FROM audit_log_config WHERE guild_id = ?", (config.guild_id,))
@@ -553,6 +593,9 @@ async def record_event(
                 return None
             live = _row_to_config(row)
             if not live.enabled or live.log_channel_id is None:
+                return None
+            # 記録待ちの間に種別が OFF にされていたら保存しない（受付時の設定で判断しない）。
+            if category is not None and not live.category_enabled(category):
                 return None
             retention_days = live.retention_days
             record_content = live.record_content

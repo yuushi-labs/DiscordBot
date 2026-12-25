@@ -397,18 +397,33 @@ def _voice_state_changes(before: Any, after: Any) -> list[str]:
     return changes
 
 
-def _role_names(value: Any) -> list[str]:
-    """絵文字・スタンプの使用ロールを比較できるよう、名前の並びにそろえる。"""
-    return sorted(str(getattr(role, "name", role)) for role in (value or []))
+def _role_entries(value: Any) -> list[tuple[str, str]]:
+    """使用ロールを比較できるよう、安定したキー（ID）と表示名の並びにそろえる。
+
+    同じ名前の別ロールに入れ替わった場合も取りこぼさないため、比較は名前ではなく ID で行う。
+    """
+    entries: list[tuple[str, str]] = []
+    for role in value or []:
+        name = str(getattr(role, "name", role))
+        role_id = getattr(role, "id", None)
+        entries.append((str(role_id) if role_id is not None else name, name))
+    return sorted(entries)
+
+
+def _role_display(entries: list[tuple[str, str]]) -> str:
+    if not entries:
+        return "全員"
+    return "、".join(f"{name} (`{key}`)" if key != name else name for key, name in entries)
 
 
 def _emoji_changes(before: Any, after: Any) -> list[str]:
     changes: list[str] = []
     if getattr(before, "name", None) != getattr(after, "name", None):
         changes.append(f"名前: {getattr(before, 'name', None)} → {getattr(after, 'name', None)}")
-    before_roles, after_roles = _role_names(getattr(before, "roles", None)), _role_names(getattr(after, "roles", None))
+    before_roles = _role_entries(getattr(before, "roles", None))
+    after_roles = _role_entries(getattr(after, "roles", None))
     if before_roles != after_roles:
-        changes.append(f"使用できるロール: {'、'.join(before_roles) or '全員'} → {'、'.join(after_roles) or '全員'}")
+        changes.append(f"使用できるロール: {_role_display(before_roles)} → {_role_display(after_roles)}")
     return changes
 
 
@@ -473,6 +488,30 @@ def _scheduled_event_changes(before: Any, after: Any) -> list[str]:
     if getattr(before, "description", None) != getattr(after, "description", None):
         changes.append("説明を変更")
     return changes
+
+
+def _thread_kind_from_parent(parent: Any) -> str:
+    parent_type = getattr(parent, "type", None)
+    if str(getattr(parent_type, "name", parent_type)) in {"forum", "media"}:
+        return "フォーラム投稿"
+    return "スレッド"
+
+
+def _raw_thread_snapshot(data: Any) -> tuple[str | None, list[str]]:
+    """キャッシュに無いスレッドの raw 更新データから、分かる現在値だけを取り出す。"""
+    if not isinstance(data, dict):
+        return None, []
+    raw_name = data.get("name")
+    name = str(raw_name) if raw_name else None
+    metadata = data.get("thread_metadata")
+    metadata = metadata if isinstance(metadata, dict) else {}
+    snapshot: list[str] = []
+    if name:
+        snapshot.append(f"名前: {name}")
+    snapshot.append(f"アーカイブ: {_on_off(bool(metadata.get('archived', False)))}")
+    if metadata.get("locked"):
+        snapshot.append("ロック: ON")
+    return name, snapshot
 
 
 def _thread_changes(before: Any, after: Any) -> list[str]:
@@ -578,6 +617,10 @@ class AuditLogging(commands.Cog):
                 logger.exception("監査ログの設定を読み直せませんでした guild=%s", guild.id)
                 return
             if not live.enabled or live.log_channel_id is None:
+                return
+            category = audit_service.event_category(event.event_type)
+            if category is not None and not live.category_enabled(category):
+                # 実行者照合の待ち中に種別が OFF にされていたら送信しない。
                 return
             channel = guild.get_channel(live.log_channel_id)
             if channel is None:
@@ -1306,21 +1349,25 @@ class AuditLogging(commands.Cog):
             )
             return
         if before_channel is not None and after_channel is None:
+            # 本人の退出とモデレーターによる強制切断（member_disconnect）は同じ形で届き、
+            # member_disconnect の監査ログは対象メンバーの ID を持たないため、推測しない。
             await self._emit(
                 guild,
                 config,
                 audit_service.LogEvent(
                     event_type="voice_leave",
-                    actor_id=member.id,
-                    actor_name=str(member),
                     target_id=member.id,
                     target_name=str(member),
                     channel_id=before_channel.id,
+                    detail={
+                        "actor_note": "本人の退出かモデレーターによる強制切断かを区別できないため、実行者は特定していません。"
+                    },
                 ),
             )
             return
-        if before_channel is None or after_channel is None:
+        if before_channel is None and after_channel is None:
             return
+        assert before_channel is not None and after_channel is not None
         changes = _voice_state_changes(before, after)
         moved = before_channel.id != after_channel.id
         if not moved and not changes:
@@ -1330,19 +1377,14 @@ class AuditLogging(commands.Cog):
             event_changes.append(f"移動: {before_channel.name} → {after_channel.name}")
         event_changes.extend(changes)
         detail: dict[str, Any] = {"changes": event_changes}
-        # 入退室は本人の操作。移動・サーバー側のミュート等はモデレーターの操作のことがあるため、
-        # 監査ログの一致を確認する（移動は一致が無ければ本人の操作として扱う）。
+        # マイク・画面共有などの本人の状態変更は本人の操作。移動はモデレーターの操作のことがあり、
+        # `member_move` の監査ログは対象メンバーの ID を持たない集約エントリで本人の移動と区別できない
+        # ため、移動の実行者は推測せず未特定にする。サーバー側ミュート等は監査ログの一致を確認する。
         actor_id: int | None = member.id
         actor_name: str | None = str(member)
         if moved:
-            resolution = await self._resolve_actor(
-                guild, discord.AuditLogAction.member_move, member.id, happened_at=moment
-            )
-            if resolution.actor_id is not None:
-                actor_id, actor_name = resolution.actor_id, resolution.actor_name
-            elif resolution.note:
-                actor_id, actor_name = None, None
-                detail["actor_note"] = resolution.note
+            actor_id, actor_name = None, None
+            detail["actor_note"] = "本人の移動かモデレーターによる移動かを区別できないため、実行者は特定していません。"
         server_mute_changed = bool(getattr(before, "mute", False)) != bool(getattr(after, "mute", False))
         server_deaf_changed = bool(getattr(before, "deaf", False)) != bool(getattr(after, "deaf", False))
         if server_mute_changed or server_deaf_changed:
@@ -1353,9 +1395,18 @@ class AuditLogging(commands.Cog):
                 require_change="mute" if server_mute_changed else "deaf",
                 happened_at=moment,
             )
-            actor_id, actor_name = resolution.actor_id, resolution.actor_name
-            if resolution.note:
-                detail["actor_note"] = resolution.note
+            if resolution.actor_id is not None:
+                actor_id, actor_name = resolution.actor_id, resolution.actor_name
+                # サーバー側ミュートの実行者が特定できたので、移動の不明の注記は残さない。
+                detail.pop("actor_note", None)
+            else:
+                actor_id, actor_name = None, None
+                if resolution.note:
+                    detail["actor_note"] = resolution.note
+                elif not moved:
+                    detail["actor_note"] = (
+                        "サーバー側のミュート操作を記録した監査ログと一致しなかったため、実行者を特定できませんでした。"
+                    )
         await self._emit(
             guild,
             config,
@@ -1371,19 +1422,19 @@ class AuditLogging(commands.Cog):
         )
 
     # -- スレッド・フォーラム -------------------------------------------------
-    def _thread_monitored(self, config: audit_service.LoggingConfig, thread: Any) -> bool:
+    def _thread_monitored_ids(
+        self, config: audit_service.LoggingConfig, thread_id: int | None, parent_id: int | None
+    ) -> bool:
         """スレッドの親チャンネルとスレッド自体が両方とも監視対象かを確かめる。"""
-        parent_id = getattr(thread, "parent_id", None)
         if parent_id is not None and not config.monitors_channel(parent_id):
             return False
-        thread_id = getattr(thread, "id", None)
         return thread_id is not None and config.monitors_channel(thread_id)
 
+    def _thread_monitored(self, config: audit_service.LoggingConfig, thread: Any) -> bool:
+        return self._thread_monitored_ids(config, getattr(thread, "id", None), getattr(thread, "parent_id", None))
+
     def _thread_kind(self, thread: Any) -> str:
-        parent_type = getattr(getattr(thread, "parent", None), "type", None)
-        if str(getattr(parent_type, "name", parent_type)) in {"forum", "media"}:
-            return "フォーラム投稿"
-        return "スレッド"
+        return _thread_kind_from_parent(getattr(thread, "parent", None))
 
     @commands.Cog.listener()
     async def on_thread_create(self, thread: discord.Thread) -> None:
@@ -1465,6 +1516,81 @@ class AuditLogging(commands.Cog):
                 target_id=after.id,
                 target_name=after.name,
                 channel_id=getattr(after, "parent_id", None),
+                detail=detail,
+            ),
+        )
+
+    @commands.Cog.listener()
+    async def on_raw_thread_update(self, payload: discord.RawThreadUpdateEvent) -> None:
+        """キャッシュに無い（アーカイブ済みなど）スレッドの更新を拾う。
+
+        キャッシュにあるスレッドは `on_thread_update` が記録する（raw は先に届くので重複させない）。
+        """
+        if payload.thread is not None:
+            return
+        guild = self.bot.get_guild(payload.guild_id)
+        if guild is None:
+            return
+        config = await self._category_config(guild, "thread")
+        if config is None or not self._thread_monitored_ids(config, payload.thread_id, payload.parent_id):
+            return
+        moment = datetime.now(UTC)
+        resolution = await self._resolve_actor(
+            guild, discord.AuditLogAction.thread_update, payload.thread_id, happened_at=moment
+        )
+        name, snapshot = _raw_thread_snapshot(getattr(payload, "data", None))
+        detail: dict[str, Any] = {
+            "notice": "Bot のキャッシュに無い（アーカイブ済みなど）スレッドの更新です。変更前の値は取得できませんでした。",
+            "changes": snapshot,
+        }
+        if resolution.note:
+            detail["actor_note"] = resolution.note
+        await self._emit(
+            guild,
+            config,
+            audit_service.LogEvent(
+                event_type="thread_update",
+                actor_id=resolution.actor_id,
+                actor_name=resolution.actor_name,
+                target_id=payload.thread_id,
+                target_name=name,
+                channel_id=payload.parent_id,
+                detail=detail,
+            ),
+        )
+
+    @commands.Cog.listener()
+    async def on_raw_thread_delete(self, payload: discord.RawThreadDeleteEvent) -> None:
+        """キャッシュに無い（アーカイブ済みなど）スレッドの削除を拾う（重複させない）。"""
+        if payload.thread is not None:
+            return
+        guild = self.bot.get_guild(payload.guild_id)
+        if guild is None:
+            return
+        config = await self._category_config(guild, "thread")
+        if config is None or not self._thread_monitored_ids(config, payload.thread_id, payload.parent_id):
+            return
+        moment = datetime.now(UTC)
+        resolution = await self._resolve_actor(
+            guild, discord.AuditLogAction.thread_delete, payload.thread_id, happened_at=moment
+        )
+        get_channel = getattr(guild, "get_channel", None)
+        parent = get_channel(payload.parent_id) if callable(get_channel) else None
+        detail: dict[str, Any] = {
+            "kind": _thread_kind_from_parent(parent),
+            "notice": "Bot のキャッシュに無い（アーカイブ済みなど）スレッドの削除です。名前は取得できませんでした。",
+        }
+        if resolution.note:
+            detail["actor_note"] = resolution.note
+        await self._emit(
+            guild,
+            config,
+            audit_service.LogEvent(
+                event_type="thread_delete",
+                actor_id=resolution.actor_id,
+                actor_name=resolution.actor_name,
+                target_id=payload.thread_id,
+                channel_id=payload.parent_id,
                 detail=detail,
             ),
         )
@@ -1626,7 +1752,7 @@ class AuditLogging(commands.Cog):
     async def _record_invite(self, invite: discord.Invite, *, created: bool) -> None:
         raw_guild = invite.guild
         # 招待のギルドはキャッシュ外だと PartialInviteGuild のことがある（`unavailable` を持たない）。
-        if raw_guild is None or not hasattr(raw_guild, "unavailable"):
+        if raw_guild is None or not hasattr(raw_guild, "unavailable") or bool(raw_guild.unavailable):
             return
         guild = cast("discord.Guild", raw_guild)
         config = await self._category_config(guild, "invite")
@@ -2043,13 +2169,25 @@ class AuditLogging(commands.Cog):
             return
         await self._save(ctx, retention_days=days)
 
-    @group_command(logging_group, name="exclude", description="監視から除外するチャンネルを追加します。")
-    @app_commands.describe(channel="監査ログの監視対象から外すチャンネル")
+    @group_command(
+        logging_group,
+        name="exclude",
+        description="監視から除外するチャンネルを追加します（テキスト・ボイス。ボイスは追加種別 voice に適用）。",
+    )
+    @app_commands.describe(channel="監査ログの監視対象から外すチャンネル（テキスト・ボイス）")
     @commands.guild_only()
     @commands.has_guild_permissions(administrator=True)
-    async def exclude_command(self, ctx: commands.Context, channel: discord.TextChannel) -> None:
+    async def exclude_command(self, ctx: commands.Context, channel: discord.abc.GuildChannel) -> None:
         await self._defer(ctx)
         if ctx.guild is None:
+            return
+        if isinstance(channel, discord.CategoryChannel):
+            await ctx.send(
+                embed=error_embed(
+                    "除外できません",
+                    "カテゴリは除外に指定できません。テキストチャンネルまたはボイスチャンネルを指定してください。",
+                )
+            )
             return
         config = await audit_service.get_config(self.bot.db, ctx.guild.id)
         if channel.id == config.log_channel_id:
@@ -2065,13 +2203,23 @@ class AuditLogging(commands.Cog):
             return
         await self._save(ctx, exclude_add=channel.id)
 
-    @group_command(logging_group, name="include", description="監視から除外しているチャンネルを戻します。")
-    @app_commands.describe(channel="監査ログの監視対象に戻すチャンネル")
+    @group_command(
+        logging_group, name="include", description="監視から除外しているチャンネルを戻します（テキスト・ボイス）。"
+    )
+    @app_commands.describe(channel="監査ログの監視対象に戻すチャンネル（テキスト・ボイス）")
     @commands.guild_only()
     @commands.has_guild_permissions(administrator=True)
-    async def include_command(self, ctx: commands.Context, channel: discord.TextChannel) -> None:
+    async def include_command(self, ctx: commands.Context, channel: discord.abc.GuildChannel) -> None:
         await self._defer(ctx)
         if ctx.guild is None:
+            return
+        if isinstance(channel, discord.CategoryChannel):
+            await ctx.send(
+                embed=error_embed(
+                    "戻せません",
+                    "カテゴリは指定できません。テキストチャンネルまたはボイスチャンネルを指定してください。",
+                )
+            )
             return
         config = await audit_service.get_config(self.bot.db, ctx.guild.id)
         if channel.id not in config.excluded_channel_set:

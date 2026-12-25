@@ -19,6 +19,7 @@
 
 <form method="post" action="/guilds/{{ guild.id }}/logging" class="stack" data-confirm="この内容で監査ログの設定を保存しますか？" data-dirty-form>
   <input type="hidden" name="csrf" value="{{ csrf }}" />
+  <input type="hidden" name="expect_event_categories" value="{{ settings.event_categories | join(',') }}" />
 
   <section class="card">
     <h2>送信先と状態</h2>
@@ -87,10 +88,11 @@
 
   <section class="card">
     <h2>監視から除外するチャンネル</h2>
-    {% if text_channels %}
+    <p class="muted small">テキストチャンネルとボイスチャンネルを除外できます（ボイスは追加種別「ボイス」の入退室・移動・状態変更に適用されます）。</p>
+    {% if excluded_channels %}
     {% set channel_options = [] %}
-    {% for channel in text_channels %}
-    {% set _ = channel_options.append({'id': channel.id, 'label': '#' ~ channel.name}) %}
+    {% for channel in excluded_channels %}
+    {% set _ = channel_options.append({'id': channel.id, 'label': ('🔊 #' if channel.type == 'voice' else '#') ~ channel.name}) %}
     {% endfor %}
     {% for channel_id in extra_excluded %}
     {% set _ = channel_options.append({'id': channel_id, 'label': 'ID ' ~ channel_id ~ '（一覧にないチャンネル）'}) %}
