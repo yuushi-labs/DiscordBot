@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from datetime import UTC, datetime
 from unittest.mock import AsyncMock, MagicMock
 
 import discord
@@ -155,7 +156,10 @@ async def test_ai_out_band_deletes_and_times_out(bot, db):
     assert await heat.get_heat(db, GUIld, message.author.id) >= 7.99
 
 
-async def test_ai_gray_band_only_adds_heat(bot, db):
+async def test_ai_gray_band_only_adds_heat(bot, db, monkeypatch):
+    # CI 負荷で add → get_heat の間に時間が経っても、減衰（1.0/分）で閾値を外さないように時刻を固定する。
+    frozen = datetime.now(UTC)
+    monkeypatch.setattr(heat, "_now", lambda: frozen)
     cog = _cog(bot)
     await _enable(db, dry_run=False)
     cog.ai.evaluate = AsyncMock(return_value=_outcome(score=50, band="gray"))

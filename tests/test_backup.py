@@ -676,6 +676,23 @@ def test_generic_check_failure_stays_japanese_and_custom_message_is_used():
     assert custom.description == "サーバーオーナーだけが行えます。"
 
 
+def test_unexpected_error_guides_retry_and_permission_error_lists_japanese_labels():
+    # 予期しないエラーは番号付きの再試行手順を案内する（U4-02）。
+    fallback = main_module.command_error_embed(commands.CommandError("boom"))
+    assert "1)" in fallback.description and "2)" in fallback.description and "3)" in fallback.description
+    assert fallback.description == main_module.UNEXPECTED_ERROR_GUIDANCE
+
+    # スラッシュコマンドの Bot 権限不足も日本語ラベルで案内する（U4-01）。
+    slash_error = main_module.command_error_embed(commands.BotMissingPermissions(["manage_guild", "ban_members"]))
+    assert "Bot の権限が不足しています" in slash_error.title
+    assert "サーバー管理" in slash_error.description and "メンバーをBAN" in slash_error.description
+    assert "manage_guild" not in slash_error.description
+
+    # 案内文は 3 か所（汎用フォールバックと on_tree_error の 2 か所）で定数を共有する。
+    source = (ROOT / "main.py").read_text(encoding="utf-8")
+    assert source.count("UNEXPECTED_ERROR_GUIDANCE") == 4
+
+
 def _function_node(name: str) -> ast.FunctionDef | ast.AsyncFunctionDef:
     try:
         return _command_functions()[name]
