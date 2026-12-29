@@ -121,6 +121,13 @@ def _permission_list(names: Sequence[str] | None) -> str:
     return "、".join(permission_label(name) for name in (names or ())) or "不明"
 
 
+UNEXPECTED_ERROR_GUIDANCE = (
+    "1) まず同じコマンドを 1 回だけ実行し直してください。\n"
+    "2) 直らないときは `/help コマンド名` で引数を確認してください。\n"
+    "3) それでも解決しないときは「コマンド名・実行した時刻・表示されたメッセージ」をサーバー管理者へ伝えてください。"
+)
+
+
 def command_error_embed(error: commands.CommandError) -> discord.Embed:
     if isinstance(error, commands.NotOwner):
         return error_embed("オーナー専用です", "このコマンドは Bot オーナーだけが実行できます。")
@@ -174,12 +181,7 @@ def command_error_embed(error: commands.CommandError) -> discord.Embed:
                 "対象が見つかりません",
                 "すでに削除・退出している可能性があります。画面を更新してから、もう一度お試しください。",
             )
-    return error_embed(
-        "エラーが発生しました",
-        "1) まず同じコマンドを 1 回だけ実行し直してください。\n"
-        "2) 直らないときは `/help コマンド名` で引数を確認してください。\n"
-        "3) それでも解決しないときは「コマンド名・実行した時刻・表示されたメッセージ」をサーバー管理者へ伝えてください。",
-    )
+    return error_embed("エラーが発生しました", UNEXPECTED_ERROR_GUIDANCE)
 
 
 def bridge_snapshot(bot: commands.Bot) -> dict[str, Any]:
@@ -901,12 +903,7 @@ class DiscordBot(commands.Bot):
                 )
             else:
                 logger.exception("スラッシュコマンドで例外が発生しました", exc_info=original)
-                embed = error_embed(
-                    "エラーが発生しました",
-                    "1) まず同じコマンドを 1 回だけ実行し直してください。\n"
-                    "2) 直らないときは `/help コマンド名` で引数を確認してください。\n"
-                    "3) それでも解決しないときは「コマンド名・実行した時刻・表示されたメッセージ」をサーバー管理者へ伝えてください。",
-                )
+                embed = error_embed("エラーが発生しました", UNEXPECTED_ERROR_GUIDANCE)
         elif isinstance(error, app_commands.BotMissingPermissions):
             embed = error_embed(
                 "Bot の権限が不足しています",
@@ -928,12 +925,7 @@ class DiscordBot(commands.Bot):
             embed = error_embed("少し待ってください", f"あと {error.retry_after:.1f} 秒で再実行できます。")
         else:
             logger.error("スラッシュコマンドのエラー: %r", error)
-            embed = error_embed(
-                "エラーが発生しました",
-                "1) まず同じコマンドを 1 回だけ実行し直してください。\n"
-                "2) 直らないときは `/help コマンド名` で引数を確認してください。\n"
-                "3) それでも解決しないときは「コマンド名・実行した時刻・表示されたメッセージ」をサーバー管理者へ伝えてください。",
-            )
+            embed = error_embed("エラーが発生しました", UNEXPECTED_ERROR_GUIDANCE)
 
         if interaction.response.is_done():
             await interaction.followup.send(embed=embed, ephemeral=True)
