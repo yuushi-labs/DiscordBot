@@ -683,9 +683,7 @@ def test_unexpected_error_guides_retry_and_permission_error_lists_japanese_label
     assert fallback.description == main_module.UNEXPECTED_ERROR_GUIDANCE
 
     # スラッシュコマンドの Bot 権限不足も日本語ラベルで案内する（U4-01）。
-    slash_error = main_module.command_error_embed(
-        commands.BotMissingPermissions(["manage_guild", "ban_members"])
-    )
+    slash_error = main_module.command_error_embed(commands.BotMissingPermissions(["manage_guild", "ban_members"]))
     assert "Bot の権限が不足しています" in slash_error.title
     assert "サーバー管理" in slash_error.description and "メンバーをBAN" in slash_error.description
     assert "manage_guild" not in slash_error.description
