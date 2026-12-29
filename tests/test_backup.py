@@ -691,8 +691,8 @@ def test_unexpected_error_guides_retry_and_permission_error_lists_japanese_label
     assert "manage_guild" not in slash_error.description
 
     # 案内文は 3 か所（汎用フォールバックと on_tree_error の 2 か所）で定数を共有する。
-    source = main_module.__file__ and open(main_module.__file__, encoding="utf-8").read()
-    assert source is not None and source.count("UNEXPECTED_ERROR_GUIDANCE") == 4
+    source = (ROOT / "main.py").read_text(encoding="utf-8")
+    assert source.count("UNEXPECTED_ERROR_GUIDANCE") == 4
 
 
 def _function_node(name: str) -> ast.FunctionDef | ast.AsyncFunctionDef:
