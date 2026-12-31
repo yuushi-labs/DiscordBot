@@ -3,9 +3,14 @@
 from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
+import discord
 import pytest
+from discord.ext import commands
 
+from cogs import help as help_cog
 from cogs.suggestions import suggestion_embed
 from services import suggestions as suggest_service
 from services.database import SCHEMA_VERSION
@@ -122,3 +127,112 @@ async def test_update_status_and_embed_anonymity(db):
     assert [r[0].id for r in filtered] == [item.id]
 
     assert await db.schema_version() == SCHEMA_VERSION
+
+
+# --------------------------------------------------------------------------- #
+# プレフィックス実行の遮断（メッセージ削除＋スラッシュ専用案内）
+# --------------------------------------------------------------------------- #
+def _prefix_ctx(*, delete_error: Exception | None = None, content: str = ".!suggest send 秘密の相談内容"):
+    message = SimpleNamespace(
+        id=555001,
+        content=content,
+        delete=AsyncMock(side_effect=delete_error),
+    )
+    channel = SimpleNamespace(id=CH_ID, send=AsyncMock())
+    author = SimpleNamespace(id=USER_A, mention=f"<@{USER_A}>")
+    return SimpleNamespace(
+        interaction=None,
+        message=message,
+        channel=channel,
+        author=author,
+        guild=SimpleNamespace(id=GUILD_ID),
+    )
+
+
+async def test_prefix_suggest_deletes_message_and_sends_mention_notice_without_echo(bot):
+    group = bot.get_command("suggest")
+    assert isinstance(group, commands.HybridGroup)
+    ctx = _prefix_ctx()
+
+    await group.invoke(ctx)
+
+    ctx.message.delete.assert_awaited_once()
+    ctx.channel.send.assert_awaited_once()
+    args, kwargs = ctx.channel.send.call_args
+    text = args[0]
+    assert f"<@{USER_A}>" in text
+    assert "スラッシュコマンド専用" in text
+    assert "保存・投稿されていません" in text
+    assert "秘密の相談内容" not in text
+    allowed = kwargs["allowed_mentions"]
+    assert allowed.everyone is False
+    assert allowed.roles is False
+    assert allowed.users is True
+    # 保存・投稿（DB 書き込み）は一切起きない
+    assert await suggest_service.list_suggestions(bot.db, GUILD_ID) == []
+
+
+async def test_prefix_suggest_subcommand_never_reaches_send_callback(bot):
+    group = bot.get_command("suggest")
+    ctx = _prefix_ctx(content=".!suggest send 送信したい本文")
+
+    await group.invoke(ctx)
+
+    ctx.message.delete.assert_awaited_once()
+    assert await suggest_service.list_suggestions(bot.db, GUILD_ID) == []
+    text = ctx.channel.send.call_args.args[0]
+    assert "送信したい本文" not in text
+
+
+async def test_prefix_suggest_survives_when_message_delete_is_forbidden(bot):
+    error = discord.Forbidden(SimpleNamespace(status=403, reason="Forbidden"), "Missing Permissions")
+    group = bot.get_command("suggest")
+    ctx = _prefix_ctx(delete_error=error)
+
+    await group.invoke(ctx)
+
+    ctx.message.delete.assert_awaited_once()
+    ctx.channel.send.assert_awaited_once()
+    text = ctx.channel.send.call_args.args[0]
+    assert f"<@{USER_A}>" in text
+    assert "スラッシュコマンド専用" in text
+    assert "削除できなかった" in text
+
+
+async def test_slash_suggest_commands_are_preserved(bot):
+    tree_group = bot.tree.get_command("suggest")
+    assert tree_group is not None
+    children = {child.name: child for child in tree_group.commands}
+    assert set(children) == {"setup", "panel", "send", "status", "list"}
+    for name, child in children.items():
+        assert getattr(child, "guild_only", None) is True, name
+    for name in ("setup", "panel", "status"):
+        assert children[name].default_permissions is not None and children[name].default_permissions.manage_guild
+    assert {param.name for param in children["send"].parameters} == {"content"}
+    assert {param.name for param in children["setup"].parameters} == {
+        "channel",
+        "log_channel",
+        "auto_thread",
+        "anonymous",
+        "cooldown_seconds",
+    }
+    # プレフィックス用のハイブリッドにも同じスラッシュコマンドが付いている
+    group = bot.get_command("suggest")
+    assert group is not None
+    assert {child.app_command.name for child in group.commands} == set(children)
+
+
+async def test_suggest_commands_appear_in_help_genre_and_search(bot):
+    assert help_cog.GENRE_BY_COG["Suggestions"].key == "tools"
+    owner = help_cog.Viewer(is_bot_owner=True)
+    grouped = help_cog.commands_by_genre(bot, owner)
+    names = {command.qualified_name for command in grouped["tools"]}
+    assert {"suggest setup", "suggest panel", "suggest send", "suggest status", "suggest list"} <= names
+    assert "suggest" not in names  # 親グループは二重表示しない
+    found = {command.qualified_name for command in help_cog.search_commands(bot, "suggest", owner)}
+    assert "suggest send" in found
+    genre = help_cog.GENRE_BY_KEY["tools"]
+    embeds = [help_cog.build_genre_embed(bot, genre, sub_page, owner) for sub_page in range(1, 4)]
+    text = "\n".join(embed_field.value for embed in embeds for embed_field in embed.fields)
+    assert "/suggest send" in text
+    assert "/suggest setup" in text
