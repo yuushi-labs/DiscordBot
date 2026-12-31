@@ -193,9 +193,9 @@ GENRES: tuple[Genre, ...] = (
         key="tools",
         label="日常の便利",
         emoji="🧰",
-        summary="サイコロ・Embed 作成などの基本ツール、リマインダー、AFK です。",
-        cog_names=("Tools", "Reminders", "Afk"),
-        toc_line="基本ツール・リマインダー・AFK",
+        summary="サイコロ・Embed 作成などの基本ツール、リマインダー、AFK、匿名意見箱（/suggest）です。",
+        cog_names=("Tools", "Reminders", "Afk", "Suggestions"),
+        toc_line="基本ツール・リマインダー・AFK・目安箱",
     ),
     Genre(
         key="events",

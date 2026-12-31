@@ -258,8 +258,93 @@ class SuggestionVoteView(discord.ui.View):
         await self._handle_vote(interaction, -1)
 
 
-class Suggestions(commands.GroupCog, group_name="suggest", group_description="匿名意見箱・目安箱を管理・利用します"):
-    """匿名目安箱の Cog。"""
+PREFIX_ONLY_NOTICE = (
+    "プライバシー保護のため、`/suggest` はスラッシュコマンド専用です。送信された内容は保存・投稿されていません。"
+)
+PREFIX_DELETE_FAILED_NOTE = "メッセージを削除できなかったため、お手数ですがご自身で削除してください。"
+
+
+async def reject_prefix_suggest(ctx: commands.Context[Any]) -> None:
+    """プレフィックスで `.suggest` が実行されたときの案内（入力本文は一切エコーしない）。"""
+    deleted = True
+    message = getattr(ctx, "message", None)
+    if message is not None:
+        try:
+            await message.delete()
+        except (discord.Forbidden, discord.NotFound, discord.HTTPException):
+            deleted = False
+            logger.info(
+                "プレフィックス suggest のメッセージを削除できませんでした: channel=%s",
+                getattr(ctx.channel, "id", None),
+            )
+    lines = [f"{ctx.author.mention} {PREFIX_ONLY_NOTICE}"]
+    if not deleted:
+        lines.append(PREFIX_DELETE_FAILED_NOTE)
+    try:
+        await ctx.channel.send(
+            "\n".join(lines),
+            allowed_mentions=discord.AllowedMentions(users=True, roles=False, everyone=False),
+        )
+    except (discord.Forbidden, discord.HTTPException):
+        logger.warning(
+            "プレフィックス suggest の案内を送信できませんでした: channel=%s",
+            getattr(ctx.channel, "id", None),
+        )
+
+
+class _SuggestGroup(commands.HybridGroup[Any, ..., None]):
+    """`suggest` のグループ。プレフィックス実行だけをここで遮断し、スラッシュはそのまま通す。"""
+
+    async def invoke(self, ctx: commands.Context[Any], /) -> None:
+        if ctx.interaction is None:
+            await reject_prefix_suggest(ctx)
+            return
+        await super().invoke(ctx)
+
+
+def _guarded_hybrid_group(**attrs: Any) -> Any:
+    """プレフィックス遮断つきの HybridGroup を作るデコレータ（型付けは Any に任せる）。"""
+
+    def decorator(func: Any) -> Any:
+        return _SuggestGroup(func, **attrs)
+
+    return decorator
+
+
+class _SuggestSubcommand(commands.HybridCommand[Any, ..., None]):
+    """`suggest` の各サブコマンド。引数解析より前にプレフィックス実行を遮断する。
+
+    `Command.invoke` は `prepare` → `_parse_arguments` → コールバックの順で動くため、
+    コールバック内の `interaction is None` ガードだけでは `.suggest send`（引数なし）や
+    `.suggest status abc 秘密メモ`（型変換エラー）、`.suggest setup 存在しないチャンネル`
+    （Converter エラー）が解析段階で `on_command_error` へ流れてしまう。
+    サブコマンド自身の `invoke` 冒頭で先に止めて、削除＋スラッシュ専用案内へ倒す。
+    """
+
+    async def invoke(self, ctx: commands.Context[Any], /) -> None:
+        if ctx.interaction is None:
+            await reject_prefix_suggest(ctx)
+            return
+        await super().invoke(ctx)
+
+
+def _guarded_subcommand(group: commands.HybridGroup[Any, ..., Any], name: str, *, description: str) -> Any:
+    """プレフィックス遮断つきの HybridCommand サブコマンドをグループに登録するデコレータ。"""
+
+    def decorator(func: Any) -> Any:
+        command = _SuggestSubcommand(func, name=name, description=description, parent=group)
+        group.add_command(command)
+        return command
+
+    return decorator
+
+
+class Suggestions(commands.Cog):
+    """匿名目安箱の Cog。
+
+    スラッシュコマンド（`/suggest ...`）だけを実際に受け付け、プレフィックス（`.!suggest ...`）で
+    実行されたときはメッセージを削除してスラッシュ専用の案内だけを返す（入力本文は保存・エコーしない）。
+    """
 
     def __init__(self, bot: DiscordBot) -> None:
         self.bot = bot
@@ -268,8 +353,13 @@ class Suggestions(commands.GroupCog, group_name="suggest", group_description="�
         self.bot.add_view(SuggestionPanelView())
         self.bot.add_view(SuggestionVoteView())
 
-    @app_commands.command(name="setup", description="目安箱の投稿先・匿名設定・自動スレッドを設定します")
-    @app_commands.guild_only()
+    @_guarded_hybrid_group(name="suggest", description="匿名意見箱・目安箱を管理・利用します")
+    async def suggest(self, ctx: commands.Context[Any]) -> None:
+        # プレフィックス実行は `_SuggestGroup.invoke` で先に遮断する（ここは保険）。
+        await reject_prefix_suggest(ctx)
+
+    @_guarded_subcommand(suggest, name="setup", description="目安箱の投稿先・匿名設定・自動スレッドを設定します")
+    @commands.guild_only()
     @app_commands.default_permissions(manage_guild=True)
     @app_commands.describe(
         channel="意見が投稿されるチャンネル",
@@ -280,13 +370,17 @@ class Suggestions(commands.GroupCog, group_name="suggest", group_description="�
     )
     async def setup_cmd(
         self,
-        interaction: discord.Interaction[Any],
+        ctx: commands.Context[Any],
         channel: discord.TextChannel,
         log_channel: discord.TextChannel | None = None,
         auto_thread: bool = True,
         anonymous: bool = True,
         cooldown_seconds: app_commands.Range[int, 0, suggest_service.MAX_COOLDOWN_SECONDS] = 60,
     ) -> None:
+        interaction = ctx.interaction
+        if interaction is None:
+            await reject_prefix_suggest(ctx)
+            return
         assert interaction.guild is not None
         db = self.bot.db
         saved = await suggest_service.save_settings(
@@ -310,15 +404,19 @@ class Suggestions(commands.GroupCog, group_name="suggest", group_description="�
             ephemeral=True,
         )
 
-    @app_commands.command(name="panel", description="「意見を送る」ボタン付きの目安箱パネルを設置します")
-    @app_commands.guild_only()
+    @_guarded_subcommand(suggest, name="panel", description="「意見を送る」ボタン付きの目安箱パネルを設置します")
+    @commands.guild_only()
     @app_commands.default_permissions(manage_guild=True)
     @app_commands.describe(channel="パネルを置くチャンネル（省略時は現在のチャンネル）")
     async def panel_cmd(
         self,
-        interaction: discord.Interaction[Any],
+        ctx: commands.Context[Any],
         channel: discord.TextChannel | None = None,
     ) -> None:
+        interaction = ctx.interaction
+        if interaction is None:
+            await reject_prefix_suggest(ctx)
+            return
         assert interaction.guild is not None
         target = channel or interaction.channel
         if not isinstance(target, discord.TextChannel):
@@ -345,14 +443,18 @@ class Suggestions(commands.GroupCog, group_name="suggest", group_description="�
             ephemeral=True,
         )
 
-    @app_commands.command(name="send", description="目安箱に意見・アイデアを送ります")
-    @app_commands.guild_only()
+    @_guarded_subcommand(suggest, name="send", description="目安箱に意見・アイデアを送ります")
+    @commands.guild_only()
     @app_commands.describe(content="送る内容（1000文字以内）")
-    async def send_cmd(self, interaction: discord.Interaction[Any], content: str) -> None:
+    async def send_cmd(self, ctx: commands.Context[Any], content: str) -> None:
+        interaction = ctx.interaction
+        if interaction is None:
+            await reject_prefix_suggest(ctx)
+            return
         await submit_suggestion(interaction, self.bot, content)
 
-    @app_commands.command(name="status", description="意見のステータスと運営メモを更新します")
-    @app_commands.guild_only()
+    @_guarded_subcommand(suggest, name="status", description="意見のステータスと運営メモを更新します")
+    @commands.guild_only()
     @app_commands.default_permissions(manage_guild=True)
     @app_commands.choices(status=STATUS_CHOICES)
     @app_commands.describe(
@@ -362,11 +464,15 @@ class Suggestions(commands.GroupCog, group_name="suggest", group_description="�
     )
     async def status_cmd(
         self,
-        interaction: discord.Interaction[Any],
+        ctx: commands.Context[Any],
         suggestion_id: app_commands.Range[int, 1, 10**9],
         status: app_commands.Choice[str],
         note: str | None = None,
     ) -> None:
+        interaction = ctx.interaction
+        if interaction is None:
+            await reject_prefix_suggest(ctx)
+            return
         assert interaction.guild is not None
         db = self.bot.db
         try:
@@ -425,15 +531,19 @@ class Suggestions(commands.GroupCog, group_name="suggest", group_description="�
             ephemeral=True,
         )
 
-    @app_commands.command(name="list", description="スコア順の意見一覧を表示します")
-    @app_commands.guild_only()
+    @_guarded_subcommand(suggest, name="list", description="スコア順の意見一覧を表示します")
+    @commands.guild_only()
     @app_commands.choices(status=STATUS_CHOICES)
     @app_commands.describe(status="特定のステータスで絞り込み（省略可）")
     async def list_cmd(
         self,
-        interaction: discord.Interaction[Any],
+        ctx: commands.Context[Any],
         status: app_commands.Choice[str] | None = None,
     ) -> None:
+        interaction = ctx.interaction
+        if interaction is None:
+            await reject_prefix_suggest(ctx)
+            return
         assert interaction.guild is not None
         db = self.bot.db
         rows = await suggest_service.list_suggestions(
