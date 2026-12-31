@@ -85,6 +85,67 @@ def test_every_genre_has_commands(bot):
         assert grouped[genre.key], f"{genre.label} にコマンドがありません"
 
 
+def test_genre_split_assigns_each_cog_once(bot):
+    """ジャンル分割で Cog の割り当てが重複・漏れなく1ジャンルだけに属する。"""
+    assigned = [cog_name for genre in help_cog.GENRES for cog_name in genre.cog_names]
+    assert len(assigned) == len(set(assigned))
+
+
+def test_every_genre_fits_three_pages(bot):
+    """分割後の各ジャンルは多くても3ページに収まる（オーナー表示＝全コマンド）。"""
+    owner = help_cog.Viewer(is_bot_owner=True)
+    grouped = help_cog.commands_by_genre(bot, owner)
+    for genre in help_cog.GENRES:
+        if genre.key == "overview":
+            continue
+        pages = help_cog.command_pages(grouped[genre.key])
+        assert len(pages) <= 3, f"{genre.label} が {len(pages)} ページあります"
+
+
+def test_overview_toc_includes_toc_lines_and_glossary_is_last(bot):
+    """目次は各ジャンルの短い説明を含み、用語集は最後のフィールドになる。"""
+    owner = help_cog.Viewer(is_bot_owner=True)
+    embed = help_cog.build_genre_embed(bot, help_cog.GENRE_BY_KEY["overview"], 1, owner)
+    toc = next(field for field in embed.fields if field.name == "ジャンル一覧")
+    grouped = help_cog.commands_by_genre(bot, owner)
+    for genre in help_cog.GENRES:
+        if genre.key in {"overview", "other"} or not grouped[genre.key]:
+            continue
+        assert genre.label in toc.value
+        assert genre.toc_line in toc.value
+    assert embed.fields[-1].name == "用語集（Web との対応）"
+
+
+def test_help_select_options_stay_within_limit_and_include_split_genres(bot):
+    """セレクトの選択肢は Discord の上限（25）以内で、分割後のジャンルも含む。"""
+    view = help_cog.build_help_view(bot, 0, viewer=help_cog.Viewer(is_bot_owner=True))
+    select = next(child for child in view.children if isinstance(child, discord.ui.Select))
+    labels = [option.label for option in select.options]
+    assert len(labels) <= 25
+    for label in (
+        "レーダー",
+        "認証・案内",
+        "設定・監査",
+        "バックアップ・運用",
+        "投票・抽選・イベント",
+        "タグ・自動応答",
+    ):
+        assert label in labels
+
+
+def test_search_matches_split_genre_labels(bot):
+    """分割で生まれたジャンル名でも検索でき、そのジャンルのコマンドが当たる。"""
+    owner = help_cog.Viewer(is_bot_owner=True)
+    for key, label in (("radar", "レーダー"), ("verify", "認証・案内"), ("events", "投票・抽選・イベント")):
+        expected = {
+            command.qualified_name
+            for command in help_cog.display_commands(bot)
+            if help_cog.genre_for(command).key == key
+        }
+        found = {command.qualified_name for command in help_cog.search_commands(bot, label, owner)}
+        assert expected and expected <= found, label
+
+
 def test_overview_embed_has_index(bot):
     embed = help_cog.build_genre_embed(bot, help_cog.GENRE_BY_KEY["overview"])
     assert embed.title and "概要" in embed.title
@@ -94,7 +155,8 @@ def test_overview_embed_has_index(bot):
 
 
 def test_genre_page_lists_slash_usage_and_prefix_in_footer(bot):
-    genre = help_cog.GENRE_BY_KEY["tools"]
+    # `/poll` はジャンル分割で「投票・抽選・イベント」へ移った。
+    genre = help_cog.GENRE_BY_KEY["events"]
     embeds = [help_cog.build_genre_embed(bot, genre, sub_page) for sub_page in range(1, 10)]
     text = "\n".join(_all_field_text(embed) for embed in embeds)
     assert "`/poll" in text
@@ -131,7 +193,7 @@ def test_genre_is_split_into_bounded_pages(bot):
     commands_in_genre = help_cog.commands_by_genre(bot)[genre.key]
     chunks = help_cog.command_pages(commands_in_genre)
 
-    assert len(chunks) > 1, "「サーバー管理」は 1 ページに収まらないはず"
+    assert len(chunks) > 1, "「モデレーション」は 1 ページに収まらないはず"
     assert [command for chunk in chunks for command in chunk] == commands_in_genre
     for chunk in chunks:
         assert 0 < len(chunk) <= help_cog.MAX_COMMANDS_PER_PAGE
@@ -376,36 +438,38 @@ async def test_paging_uses_the_message_page_after_restart(bot):
     await view.next_page(interaction)
 
     edited = interaction.edit_original_response.await_args.kwargs["embed"]
-    assert "便利ツール" in edited.title
+    assert "日常の便利" in edited.title
     assert "(2/" in edited.title
 
 
-@pytest.mark.parametrize("legacy_title", [title for title, _ in help_cog.LEGACY_GENRE_TITLES])
-async def test_legacy_genre_title_still_pages_correctly(bot, legacy_title):
+@pytest.mark.parametrize("legacy_title, genre_key", help_cog.LEGACY_GENRE_TITLES)
+async def test_legacy_genre_title_still_pages_correctly(bot, legacy_title, genre_key):
     """名前を変える前のタイトルのメッセージでも前後移動できる（別名の経路を通る）。"""
     viewer = help_cog.Viewer(is_admin=True)
     pages = help_cog.help_pages(bot, viewer)
-    sticky_pages = [page for page in pages if page.genre_key == "sticky"]
-    assert len(sticky_pages) >= 2
-
-    legacy_embed = help_cog.build_genre_embed(bot, help_cog.GENRE_BY_KEY["sticky"], sticky_pages[-1].sub_page, viewer)
-    assert not legacy_title.startswith(
-        f"{help_cog.GENRE_BY_KEY['sticky'].emoji} {help_cog.GENRE_BY_KEY['sticky'].label}"
-    )
-    legacy_embed.title = f"{legacy_title} ({len(sticky_pages)}/{len(sticky_pages)})"
+    genre_pages = [page for page in pages if page.genre_key == genre_key]
+    assert genre_pages, f"{genre_key} のページがありません"
+    last = genre_pages[-1]
+    genre = help_cog.GENRE_BY_KEY[genre_key]
+    legacy_embed = help_cog.build_genre_embed(bot, genre, last.sub_page, viewer)
+    assert not legacy_title.startswith(f"{genre.emoji} {genre.label}")
+    legacy_embed.title = f"{legacy_title} ({last.sub_page}/{last.sub_pages})"
     interaction = _interaction(_member(perms=("administrator",)), embed=legacy_embed)
 
     view = help_cog.HelpView(bot, 0)  # 再起動後の登録済み View
     await view.next_page(interaction)
 
     edited = interaction.edit_original_response.await_args.kwargs["embed"]
-    assert edited.title.startswith("⭐ スターボード")
+    # 次のページはページ列でこのジャンルの直後（次のジャンルの1ページ目）。
+    index = pages.index(last)
+    next_genre = help_cog.GENRE_BY_KEY[pages[index + 1].genre_key]
+    assert edited.title.startswith(f"{next_genre.emoji} {next_genre.label}")
 
 
 async def test_paging_across_genre_boundary_after_restart(bot):
     viewer = help_cog.Viewer(is_admin=True)
     pages = help_cog.help_pages(bot, viewer)
-    # 「便利ツール」の最終サブページ → 次のジャンル（情報・統計）へ。
+    # 「日常の便利」の最終サブページ → 次のジャンル（投票・抽選・イベント）へ。
     last_tools = max(index for index, page in enumerate(pages) if page.genre_key == "tools")
     tools_embed = help_cog.build_genre_embed(bot, help_cog.GENRE_BY_KEY["tools"], pages[last_tools].sub_page, viewer)
     interaction = _interaction(_member(perms=("administrator",)), embed=tools_embed)
@@ -414,7 +478,7 @@ async def test_paging_across_genre_boundary_after_restart(bot):
     await view.next_page(interaction)
 
     edited = interaction.edit_original_response.await_args.kwargs["embed"]
-    assert "情報・統計" in edited.title
+    assert "投票・抽選・イベント" in edited.title
 
 
 async def test_member_cannot_page_into_admin_commands_from_an_admin_message(bot):
