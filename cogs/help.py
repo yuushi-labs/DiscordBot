@@ -606,10 +606,13 @@ def search_commands(bot: DiscordBot, query: str, viewer: Viewer | None = None) -
 
     並びは一致度順（`_search_rank`）で、同じ一致度では名前順。
     ジャンル要約（`Genre.summary`）は一般語で大量にヒットするため検索対象にしない。
+    複数語の場合は句全体の一致に加え、全ての語を含む場合も一致させる
+    （「チケット 作成」は説明文の「チケット作成…」には句として当たらないため）。
     """
     needle = (query or "").strip().lower()
     if not needle:
         return []
+    terms = needle.split()
     found: list[commands.Command] = []
     for command in display_commands(bot):
         if viewer is not None and not command_visible(command, viewer):
@@ -624,7 +627,10 @@ def search_commands(bot: DiscordBot, query: str, viewer: Viewer | None = None) -
             genre.key,
             *command.aliases,
         ]
-        if any(needle in text.lower() for text in haystacks):
+        lowered = [text.lower() for text in haystacks]
+        phrase_match = any(needle in text for text in lowered)
+        all_terms_match = len(terms) > 1 and all(any(term in text for text in lowered) for term in terms)
+        if phrase_match or all_terms_match:
             found.append(command)
     found.sort(key=lambda command: (_search_rank(command, needle), command.qualified_name))
     return found

@@ -578,6 +578,17 @@ def test_search_commands_by_keyword(bot):
     assert help_cog.search_commands(bot, "そんなコマンドはない") == []
 
 
+def test_search_multiword_query_matches_all_terms(bot):
+    """「チケット 作成」（空白あり）は句全体では当たらなくても、各語を含むコマンドが当たる。"""
+    found = help_cog.search_commands(bot, "チケット 作成")
+    assert found
+    assert any("ticket" in command.qualified_name for command in found)
+    admin_found = help_cog.search_commands(bot, "チケット 作成", help_cog.Viewer(is_admin=True))
+    assert any("ticket" in command.qualified_name for command in admin_found)
+    # 句全体で検索する従来の指定（`/embed create`）もそのまま当たる。
+    assert "embed" in {command.qualified_name for command in help_cog.search_commands(bot, "embed create")}
+
+
 def test_permission_badges(bot):
     owner = next(command for command in bot.walk_commands() if command.cog_name == "Owner")
     assert "オーナー" in help_cog.permission_badge(owner)
@@ -673,12 +684,17 @@ async def test_prefix_help_search_keeps_first_word(bot, monkeypatch):
         captured.update(kwargs)
 
     ctx = SimpleNamespace(interaction=None, author=_member(), guild=GUILD, bot=bot)
+    # チケット作成系（panel / form）は管理者向けで一般メンバーには表示されないため、管理者で実行する。
+    admin_ctx = SimpleNamespace(interaction=None, author=_member(perms=("administrator",)), guild=GUILD, bot=bot)
     command_callback = cog.help_command.callback
     monkeypatch.setitem(command_callback.__globals__, "personal_reply", fake_personal_reply)
 
-    await command_callback(cog, ctx, "チケット", query="作成")
+    await command_callback(cog, admin_ctx, "チケット", query="作成")
     embed = captured["embed"]
     assert embed.title == "🔎 検索: チケット 作成"
+    # 空白を含む検索語でも0件にならず、チケット系がヒットする。
+    assert "件見つかりました" in embed.description
+    assert "見つかりませんでした" not in embed.description
     # 検索結果には「目次へ」だけの小さい View が付く（ロード済み Cog のクラスで判定する）。
     assert isinstance(captured.get("view"), command_callback.__globals__["SearchHelpView"])
 
