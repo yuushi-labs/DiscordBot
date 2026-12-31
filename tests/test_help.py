@@ -705,6 +705,46 @@ async def test_prefix_help_search_keeps_first_word(bot, monkeypatch):
     assert "見つかりませんでした" not in captured["embed"].description
 
 
+async def test_search_view_is_discarded_when_reply_fails(bot, monkeypatch):
+    """検索結果の送信に失敗したら View を停止して登録簿から外し、例外をそのまま出る。"""
+    cog = bot.get_cog("Help")
+    captured: dict = {}
+
+    async def failing_reply(ctx, **kwargs) -> None:
+        captured.update(kwargs)
+        raise RuntimeError("send failed")
+
+    ctx = SimpleNamespace(interaction=None, author=_member(perms=("administrator",)), guild=GUILD, bot=bot)
+    command_callback = cog.help_command.callback
+    monkeypatch.setitem(command_callback.__globals__, "personal_reply", failing_reply)
+
+    with pytest.raises(RuntimeError, match="send failed"):
+        await command_callback(cog, ctx, query="poll")
+    view = captured["view"]
+    assert view not in cog._views
+    assert view.is_finished()
+
+
+async def test_genre_view_is_discarded_when_reply_fails(bot, monkeypatch):
+    """ジャンル表示の送信に失敗した場合も、検索結果と同じく View を停止して登録簿から外す。"""
+    cog = bot.get_cog("Help")
+    captured: dict = {}
+
+    async def failing_reply(ctx, **kwargs) -> None:
+        captured.update(kwargs)
+        raise RuntimeError("send failed")
+
+    ctx = SimpleNamespace(interaction=None, author=_member(perms=("administrator",)), guild=GUILD, bot=bot)
+    command_callback = cog.help_command.callback
+    monkeypatch.setitem(command_callback.__globals__, "personal_reply", failing_reply)
+
+    with pytest.raises(RuntimeError, match="send failed"):
+        await command_callback(cog, ctx)
+    view = captured["view"]
+    assert view not in cog._views
+    assert view.is_finished()
+
+
 def test_search_view_has_only_toc_button(bot):
     """検索結果の View は「目次へ」ボタンだけで、ページ送りやセレクトは付けない。"""
     view = help_cog.build_search_view(bot, viewer=help_cog.Viewer(is_admin=True))

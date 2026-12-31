@@ -1159,7 +1159,13 @@ class Help(commands.Cog):
                     deferred=deferred,
                 )
                 return
-            await self._reply(ctx, embed, view=search_view, deferred=deferred)
+            try:
+                await self._reply(ctx, embed, view=search_view, deferred=deferred)
+            except Exception:
+                # 送信できなかった View は停止して登録から外す（`timeout=None` のまま保持しない）。
+                self._views.discard(search_view)
+                search_view.stop()
+                raise
             return
         pages = help_pages(self.bot, viewer)
         genre_key = genre if genre in GENRE_BY_KEY else "overview"
@@ -1182,7 +1188,13 @@ class Help(commands.Cog):
                 deferred=deferred,
             )
             return
-        await self._reply(ctx, embed, view=view, deferred=deferred)
+        try:
+            await self._reply(ctx, embed, view=view, deferred=deferred)
+        except Exception:
+            # 送信できなかった View は停止して登録から外す（検索結果と同じ扱い）。
+            self._views.discard(view)
+            view.stop()
+            raise
 
     async def _reply(
         self,
