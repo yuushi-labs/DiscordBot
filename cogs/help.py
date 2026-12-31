@@ -575,8 +575,38 @@ def help_pages(bot: DiscordBot, viewer: Viewer | None = None) -> list[HelpPage]:
     return pages
 
 
+def _search_rank(command: commands.Command, needle: str) -> int:
+    """検索結果の並び順（小さいほど上位）。
+
+    名前完全一致（0）→ エイリアス完全一致（1）→ 名前の一部（2）→
+    エイリアスの一部（3）→ ジャンル名・キー（4: 完全一致 / 5: 一部）→
+    説明の一部（6）。`needle` は小文字化済みで渡す。
+    """
+    scored = needle[1:] if needle.startswith("/") else needle
+    names = {command.qualified_name.lower(), slash_name(command).lower()}
+    if scored in names:
+        return 0
+    aliases = [alias.lower() for alias in command.aliases]
+    if scored in aliases:
+        return 1
+    if any(scored in name for name in names):
+        return 2
+    if any(scored in alias for alias in aliases):
+        return 3
+    genre = genre_for(command)
+    if scored == genre.key or scored == genre.label.lower():
+        return 4
+    if scored in genre.key or scored in genre.label.lower():
+        return 5
+    return 6
+
+
 def search_commands(bot: DiscordBot, query: str, viewer: Viewer | None = None) -> list[commands.Command]:
-    """コマンド名・説明・エイリアスからキーワード検索する。"""
+    """コマンド名・説明・エイリアス・ジャンル名からキーワード検索する。
+
+    並びは一致度順（`_search_rank`）で、同じ一致度では名前順。
+    ジャンル要約（`Genre.summary`）は一般語で大量にヒットするため検索対象にしない。
+    """
     needle = (query or "").strip().lower()
     if not needle:
         return []
@@ -584,16 +614,19 @@ def search_commands(bot: DiscordBot, query: str, viewer: Viewer | None = None) -
     for command in display_commands(bot):
         if viewer is not None and not command_visible(command, viewer):
             continue
+        genre = genre_for(command)
         haystacks = [
             command.qualified_name,
             slash_name(command),
             f"/{slash_name(command)}",
             command.description or "",
+            genre.label,
+            genre.key,
             *command.aliases,
         ]
         if any(needle in text.lower() for text in haystacks):
             found.append(command)
-    found.sort(key=lambda command: command.qualified_name)
+    found.sort(key=lambda command: (_search_rank(command, needle), command.qualified_name))
     return found
 
 
@@ -602,8 +635,13 @@ def build_search_embed(bot: DiscordBot, query: str, viewer: Viewer | None = None
     found_text = f"{len(matches)} 件見つかりました。"
     embed = info_embed(f"🔎 検索: {query}", found_text)
     if not matches:
+        note = ""
+        if viewer is not None and not viewer.sees_admin_commands:
+            # 管理者・オーナー向けは権限で隠れているため、0 件でもその旨を添える
+            # （目次の「使い方」と同じ案内。隠したまま「別のキーワードで」とは言わない）。
+            note = "\n管理者・オーナー向けは権限のある人にだけ表示されます。"
         embed.description = _clip(
-            f"「{query}」に一致するコマンドは見つかりませんでした。\n"
+            f"「{query}」に一致するコマンドは見つかりませんでした。{note}\n"
             "`/help` でジャンル一覧を開くか、別のキーワードで試してください。",
             4096,
         )
@@ -821,6 +859,18 @@ class HelpView(discord.ui.View):
             return 0
         return max(0, min(int(index), len(self.pages) - 1))
 
+    def _make_home_button(self, label: str) -> discord.ui.Button[discord.ui.View]:
+        """目次へ戻るボタンを作る。通常の目次ボタンと検索結果の「目次へ」は同じ `custom_id` を使う。"""
+        home: discord.ui.Button[discord.ui.View] = discord.ui.Button(
+            label=label,
+            style=discord.ButtonStyle.primary,
+            emoji="📖",
+            custom_id="help:page:home",
+            row=0,
+        )
+        home.callback = self.home_page  # type: ignore[method-assign]
+        return home
+
     @property
     def current(self) -> HelpPage:
         return self.pages[self.page] if self.pages else HelpPage("overview")
@@ -836,15 +886,7 @@ class HelpView(discord.ui.View):
         previous.disabled = self.page <= 0
         self.add_item(previous)
 
-        home: discord.ui.Button[discord.ui.View] = discord.ui.Button(
-            label="目次",
-            style=discord.ButtonStyle.primary,
-            emoji="📖",
-            custom_id="help:page:home",
-            row=0,
-        )
-        home.callback = self.home_page  # type: ignore[method-assign]
-        self.add_item(home)
+        self.add_item(self._make_home_button("目次"))
 
         following: discord.ui.Button[discord.ui.View] = discord.ui.Button(
             label="次へ",
@@ -1017,6 +1059,31 @@ class HelpView(discord.ui.View):
             await interaction.response.send_message(embed=embed, ephemeral=True)
 
 
+class SearchHelpView(HelpView):
+    """検索結果に付ける「目次へ」だけの小さい View。
+
+    前へ / 次へ / セレクトは付けない。検索結果のタイトルはページ列ではないため、
+    通常の `HelpView` のようにタイトルからページを解析する経路と競合させない。
+    ボタンの `custom_id` は通常の目次ボタンと同じ `help:page:home` にし、
+    押下時は目次（ページ列の先頭）を表示する。再起動後は登録済みの永続
+    `HelpView` が同じ `custom_id` を受けるが、行き先は同じ目次だけなので、
+    検索結果のメッセージでも壊れない。
+    """
+
+    def _build_items(self) -> None:
+        self.add_item(self._make_home_button("目次へ"))
+
+
+def build_search_view(
+    bot: DiscordBot,
+    registry: HelpRegistry | None = None,
+    *,
+    viewer: Viewer | None = None,
+) -> SearchHelpView:
+    """検索結果用の「目次へ」だけの View を作る。"""
+    return SearchHelpView(bot, 0, registry, viewer=viewer)
+
+
 class Help(commands.Cog):
     def __init__(self, bot: DiscordBot) -> None:
         self.bot = bot
@@ -1050,9 +1117,13 @@ class Help(commands.Cog):
         *,
         query: str | None = None,
     ) -> None:
-        if genre is not None and genre not in GENRE_BY_KEY and query is None:
-            # プレフィックスで `.help チケット` のように打たれたら検索として扱う。
-            query, genre = genre, None
+        if genre is not None and genre not in GENRE_BY_KEY:
+            # プレフィックスで `.help チケット` / `.help チケット 作成` のように
+            # ジャンル名でない最初の引数が来たら検索として扱う。検索語がある場合も
+            # 最初の引数を捨てず検索語の先頭に含める（`.help チケット 作成` で
+            # 「チケット」が落ちて「作成」だけを検索しないようにする）。
+            query = genre if query is None else f"{genre} {query}"
+            genre = None
         # スラッシュは設定と権限の読み込みより先に応答を確定させる（3 秒の期限回避）。
         # 設定の読み込みにも上限を付け、遅いときは公開（既定）に倒す。
         deferred = False
@@ -1068,7 +1139,21 @@ class Help(commands.Cog):
         viewer = await resolve_viewer(self.bot, ctx.author, ctx.guild)
         if query:
             embed = build_search_embed(self.bot, query, viewer)
-            await self._reply(ctx, embed, deferred=deferred)
+            search_view = build_search_view(self.bot, self._views, viewer=viewer)
+            if not self._views.add(search_view):
+                # Cog がアンロード済み（ジャンル表示と同じ扱い。検索結果だけを
+                # 宙ぶらりんにしないよう案内文で完了させる）。
+                search_view.stop()
+                await self._reply(
+                    ctx,
+                    error_embed(
+                        "ヘルプを表示できません",
+                        "ヘルプを読み込み直しました。もう一度 `/help` を実行してください。",
+                    ),
+                    deferred=deferred,
+                )
+                return
+            await self._reply(ctx, embed, view=search_view, deferred=deferred)
             return
         pages = help_pages(self.bot, viewer)
         genre_key = genre if genre in GENRE_BY_KEY else "overview"

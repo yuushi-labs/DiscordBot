@@ -624,6 +624,90 @@ def test_fallback_group_uses_its_slash_name(bot):
     assert "/embed" not in names
 
 
+def test_search_matches_genre_label_and_key(bot):
+    """ジャンル名・キーでも検索でき、そのジャンルのコマンドがまとめてヒットする。"""
+    owner = help_cog.Viewer(is_bot_owner=True)
+    expected = {
+        command.qualified_name
+        for command in help_cog.display_commands(bot)
+        if help_cog.genre_for(command).key == "antiraid"
+    }
+    found = {command.qualified_name for command in help_cog.search_commands(bot, "荒らし対策", owner)}
+    assert expected and expected <= found
+
+    # キーでも引ける（名前・説明に "info" を含まない info ジャンルのコマンドで確かめる）。
+    needle_free = next(
+        command
+        for command in help_cog.display_commands(bot)
+        if help_cog.genre_for(command).key == "info"
+        and "info" not in command.qualified_name.lower()
+        and "info" not in (command.description or "").lower()
+        and all("info" not in alias.lower() for alias in command.aliases)
+    )
+    found_by_key = {command.qualified_name for command in help_cog.search_commands(bot, "info", owner)}
+    assert needle_free.qualified_name in found_by_key
+
+
+def test_search_orders_exact_name_and_alias_first(bot):
+    """名前完全一致とエイリアス完全一致を、部分一致や説明一致より前に出す。"""
+    assert help_cog.search_commands(bot, "poll")[0].qualified_name == "poll"
+    assert help_cog.search_commands(bot, "/poll")[0].qualified_name == "poll"
+    # `help` のエイリアスは `h`。名前の一部一致（h を含む名前）より前に来る。
+    assert help_cog.search_commands(bot, "h")[0].qualified_name == "help"
+
+
+def test_search_embed_zero_results_notes_hidden_admin_commands(bot):
+    """0 件のとき、権限で隠れた管理者向けの存在を案内する（一般メンバー向け）。"""
+    member_embed = help_cog.build_search_embed(bot, "そんなコマンドはない", help_cog.Viewer())
+    assert "権限のある人にだけ表示されます" in member_embed.description
+    admin_embed = help_cog.build_search_embed(bot, "そんなコマンドはない", help_cog.Viewer(is_admin=True))
+    assert "権限のある人にだけ表示されます" not in admin_embed.description
+
+
+async def test_prefix_help_search_keeps_first_word(bot, monkeypatch):
+    """`.!help チケット 作成` で「チケット」を捨てず、検索語の先頭に残す。"""
+    cog = bot.get_cog("Help")
+    captured: dict = {}
+
+    async def fake_personal_reply(ctx, **kwargs) -> None:
+        captured.update(kwargs)
+
+    ctx = SimpleNamespace(interaction=None, author=_member(), guild=GUILD, bot=bot)
+    command_callback = cog.help_command.callback
+    monkeypatch.setitem(command_callback.__globals__, "personal_reply", fake_personal_reply)
+
+    await command_callback(cog, ctx, "チケット", query="作成")
+    embed = captured["embed"]
+    assert embed.title == "🔎 検索: チケット 作成"
+    # 検索結果には「目次へ」だけの小さい View が付く（ロード済み Cog のクラスで判定する）。
+    assert isinstance(captured.get("view"), command_callback.__globals__["SearchHelpView"])
+
+    # キーワードだけ（`.!help チケット`）も引き続き検索として扱う。
+    await command_callback(cog, ctx, "チケット")
+    assert captured["embed"].title == "🔎 検索: チケット"
+    assert "件見つかりました" in captured["embed"].description
+    assert "見つかりませんでした" not in captured["embed"].description
+
+
+def test_search_view_has_only_toc_button(bot):
+    """検索結果の View は「目次へ」ボタンだけで、ページ送りやセレクトは付けない。"""
+    view = help_cog.build_search_view(bot, viewer=help_cog.Viewer(is_admin=True))
+    buttons = [child for child in view.children if isinstance(child, discord.ui.Button)]
+    assert [button.label for button in buttons] == ["目次へ"]
+    assert buttons[0].custom_id == "help:page:home"
+    assert not any(isinstance(child, discord.ui.Select) for child in view.children)
+
+
+async def test_search_view_toc_button_shows_overview(bot):
+    """「目次へ」を押すと検索結果から目次（概要）に切り替わる。"""
+    interaction = _interaction(_member(perms=("administrator",)), embed=help_cog.build_search_embed(bot, "poll"))
+    view = help_cog.build_search_view(bot, viewer=help_cog.Viewer(is_admin=True))
+    await view.home_page(interaction)
+
+    edited = interaction.edit_original_response.await_args.kwargs["embed"]
+    assert edited.title.startswith("📖 概要・目次")
+
+
 def test_overview_lists_all_shortcuts_in_dm(bot):
     """DM でもショートカットを全部案内し、サーバー専用は分けて示す。"""
     genre = help_cog.GENRE_BY_KEY["overview"]
