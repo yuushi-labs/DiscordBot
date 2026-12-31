@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
+from typing import Any
 from unittest.mock import AsyncMock
 
 import discord
@@ -149,6 +150,49 @@ def _prefix_ctx(*, delete_error: Exception | None = None, content: str = ".!sugg
     )
 
 
+class _FakePrefixMessage:
+    """`bot.process_commands`（実ディスパッチ）を通すための最小限のメッセージ。"""
+
+    def __init__(self, content: str, *, channel: Any, author: Any, guild: Any) -> None:
+        self.id = 555001
+        self.content = content
+        self.channel = channel
+        self.author = author
+        self.guild = guild
+        self.mentions: list[Any] = []
+        self.mention_everyone = False
+        self._state = SimpleNamespace()
+        self.delete = AsyncMock()
+        self.reply = AsyncMock()
+        self.created_at = datetime.now(UTC)
+
+
+def _fake_prefix_message(content: str) -> tuple[_FakePrefixMessage, Any]:
+    channel = SimpleNamespace(id=CH_ID, send=AsyncMock())
+    author = SimpleNamespace(id=USER_A, mention=f"<@{USER_A}>", bot=False, display_name="tester")
+    guild = SimpleNamespace(id=GUILD_ID, get_channel=lambda _id: None)
+    return _FakePrefixMessage(content, channel=channel, author=author, guild=guild), channel
+
+
+async def _real_prefix_dispatch(bot, content: str) -> tuple[_FakePrefixMessage, Any, list[commands.CommandError]]:
+    """`on_message` → `process_commands` → `bot.invoke` と同じ実ディスパッチ経路で実行する。"""
+    message, channel = _fake_prefix_message(content)
+    errors: list[commands.CommandError] = []
+
+    async def _record_error(ctx: commands.Context[Any], error: commands.CommandError) -> None:
+        del ctx
+        errors.append(error)
+
+    bot.add_listener(_record_error, "on_command_error")
+    previous_user = bot._connection.user
+    bot._connection.user = SimpleNamespace(id=999999)
+    try:
+        await bot.process_commands(message)
+    finally:
+        bot._connection.user = previous_user
+    return message, channel, errors
+
+
 async def test_prefix_suggest_deletes_message_and_sends_mention_notice_without_echo(bot):
     group = bot.get_command("suggest")
     assert isinstance(group, commands.HybridGroup)
@@ -220,6 +264,142 @@ async def test_slash_suggest_commands_are_preserved(bot):
     group = bot.get_command("suggest")
     assert group is not None
     assert {child.app_command.name for child in group.commands} == set(children)
+
+
+async def test_slash_suggest_commands_schema_is_unchanged(bot):
+    """スラッシュ `/suggest` 5 サブコマンドの説明・引数型・必須・選択肢・Range が変わっていない。"""
+    tree_group = bot.tree.get_command("suggest")
+    assert tree_group is not None
+    children = {child.name: child for child in tree_group.commands}
+    assert {name: child.description for name, child in children.items()} == {
+        "setup": "目安箱の投稿先・匿名設定・自動スレッドを設定します",
+        "panel": "「意見を送る」ボタン付きの目安箱パネルを設置します",
+        "send": "目安箱に意見・アイデアを送ります",
+        "status": "意見のステータスと運営メモを更新します",
+        "list": "スコア順の意見一覧を表示します",
+    }
+    opt = discord.AppCommandOptionType
+
+    def params(name: str) -> dict[str, Any]:
+        return {param.name: param for param in children[name].parameters}
+
+    setup = params("setup")
+    assert set(setup) == {"channel", "log_channel", "auto_thread", "anonymous", "cooldown_seconds"}
+    assert (setup["channel"].type, setup["channel"].required) == (opt.channel, True)
+    assert (setup["log_channel"].type, setup["log_channel"].required) == (opt.channel, False)
+    assert (setup["auto_thread"].type, setup["auto_thread"].required) == (opt.boolean, False)
+    assert (setup["anonymous"].type, setup["anonymous"].required) == (opt.boolean, False)
+    assert (setup["cooldown_seconds"].type, setup["cooldown_seconds"].required) == (opt.integer, False)
+    assert (setup["cooldown_seconds"].min_value, setup["cooldown_seconds"].max_value) == (0, 86400)
+
+    panel = params("panel")
+    assert set(panel) == {"channel"}
+    assert (panel["channel"].type, panel["channel"].required) == (opt.channel, False)
+
+    send = params("send")
+    assert set(send) == {"content"}
+    assert (send["content"].type, send["content"].required) == (opt.string, True)
+
+    expected_choices = ["open", "considering", "approved", "denied", "implemented"]
+    status = params("status")
+    assert set(status) == {"suggestion_id", "status", "note"}
+    assert (status["suggestion_id"].type, status["suggestion_id"].required) == (opt.integer, True)
+    assert (status["suggestion_id"].min_value, status["suggestion_id"].max_value) == (1, 10**9)
+    assert (status["status"].type, status["status"].required) == (opt.string, True)
+    assert [choice.value for choice in status["status"].choices] == expected_choices
+    assert (status["note"].type, status["note"].required) == (opt.string, False)
+
+    listing = params("list")
+    assert set(listing) == {"status"}
+    assert (listing["status"].type, listing["status"].required) == (opt.string, False)
+    assert [choice.value for choice in listing["status"].choices] == expected_choices
+
+    for name in ("setup", "panel", "status"):
+        assert children[name].default_permissions is not None
+        assert children[name].default_permissions.manage_guild is True
+    for name in ("send", "list"):
+        assert children[name].default_permissions is None
+
+
+# --------------------------------------------------------------------------- #
+# 実ディスパッチ（process_commands → bot.invoke）でのプレフィックス遮断
+# --------------------------------------------------------------------------- #
+@pytest.mark.parametrize(
+    ("content", "secret_fragments"),
+    [
+        (".!suggest", []),
+        (".!suggest send", []),
+        (".!suggest send 秘密の意見", ["秘密の意見"]),
+        (".!suggest status abc 秘密メモ", ["abc", "秘密メモ"]),
+        (".!suggest setup 存在しないチャンネル", ["存在しないチャンネル"]),
+        (".!suggest unknown 秘密メモ", ["unknown", "秘密メモ"]),
+    ],
+)
+async def test_prefix_suggest_real_dispatch_blocks_argument_error_patterns(
+    bot, content: str, secret_fragments: list[str]
+):
+    message, channel, errors = await _real_prefix_dispatch(bot, content)
+
+    # メッセージ削除を試行し、スラッシュ専用案内だけを送る
+    message.delete.assert_awaited_once()
+    channel.send.assert_awaited_once()
+    args, kwargs = channel.send.call_args
+    text = args[0]
+    assert f"<@{USER_A}>" in text
+    assert "スラッシュコマンド専用" in text
+    assert "保存・投稿されていません" in text
+    for fragment in secret_fragments:
+        assert fragment not in text
+    allowed = kwargs["allowed_mentions"]
+    assert allowed.everyone is False
+    assert allowed.roles is False
+    assert allowed.users is True
+
+    # エラー Embed は送らない（on_command_error へ流れない）
+    assert errors == []
+    message.reply.assert_not_awaited()
+
+    # DB への保存は一切起きない（意見・設定とも）
+    assert await suggest_service.list_suggestions(bot.db, GUILD_ID) == []
+    assert await suggest_service.get_settings(bot.db, GUILD_ID) is None
+
+
+@pytest.mark.parametrize(
+    ("subcommand", "content"),
+    [
+        ("send", ".!suggest send"),
+        ("send", ".!suggest send 秘密の意見"),
+        ("status", ".!suggest status abc 秘密メモ"),
+        ("status", ".!suggest status 1 open 秘密メモ"),
+        ("setup", ".!suggest setup 存在しないチャンネル"),
+        ("panel", ".!suggest panel 存在しないチャンネル"),
+        ("list", ".!suggest list 不明なステータス"),
+    ],
+)
+async def test_prefix_suggest_subcommand_direct_invoke_is_blocked_before_parsing(bot, subcommand: str, content: str):
+    """サブコマンド単体の invoke（引数解析を含む）でも、解析より前に遮断される。"""
+    group = bot.get_command("suggest")
+    assert isinstance(group, commands.HybridGroup)
+    sub = next(cmd for cmd in group.commands if cmd.name == subcommand)
+
+    message, channel = _fake_prefix_message(content)
+    previous_user = bot._connection.user
+    bot._connection.user = SimpleNamespace(id=999999)
+    try:
+        ctx = await bot.get_context(message)
+        ctx.command = sub
+        await sub.invoke(ctx)
+    finally:
+        bot._connection.user = previous_user
+
+    message.delete.assert_awaited_once()
+    channel.send.assert_awaited_once()
+    text = channel.send.call_args.args[0]
+    assert f"<@{USER_A}>" in text
+    assert "スラッシュコマンド専用" in text
+    assert "保存・投稿されていません" in text
+    assert await suggest_service.list_suggestions(bot.db, GUILD_ID) == []
+    assert await suggest_service.get_settings(bot.db, GUILD_ID) is None
 
 
 async def test_suggest_commands_appear_in_help_genre_and_search(bot):

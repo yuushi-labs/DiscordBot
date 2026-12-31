@@ -9,7 +9,7 @@ import discord
 from discord import app_commands
 from discord.ext import commands
 
-from cogs.ui import error_embed, group_command, info_embed, success_embed, warning_embed
+from cogs.ui import error_embed, info_embed, success_embed, warning_embed
 from services import suggestions as suggest_service
 
 if TYPE_CHECKING:
@@ -311,6 +311,34 @@ def _guarded_hybrid_group(**attrs: Any) -> Any:
     return decorator
 
 
+class _SuggestSubcommand(commands.HybridCommand[Any, ..., None]):
+    """`suggest` の各サブコマンド。引数解析より前にプレフィックス実行を遮断する。
+
+    `Command.invoke` は `prepare` → `_parse_arguments` → コールバックの順で動くため、
+    コールバック内の `interaction is None` ガードだけでは `.suggest send`（引数なし）や
+    `.suggest status abc 秘密メモ`（型変換エラー）、`.suggest setup 存在しないチャンネル`
+    （Converter エラー）が解析段階で `on_command_error` へ流れてしまう。
+    サブコマンド自身の `invoke` 冒頭で先に止めて、削除＋スラッシュ専用案内へ倒す。
+    """
+
+    async def invoke(self, ctx: commands.Context[Any], /) -> None:
+        if ctx.interaction is None:
+            await reject_prefix_suggest(ctx)
+            return
+        await super().invoke(ctx)
+
+
+def _guarded_subcommand(group: commands.HybridGroup[Any, ..., Any], name: str, *, description: str) -> Any:
+    """プレフィックス遮断つきの HybridCommand サブコマンドをグループに登録するデコレータ。"""
+
+    def decorator(func: Any) -> Any:
+        command = _SuggestSubcommand(func, name=name, description=description, parent=group)
+        group.add_command(command)
+        return command
+
+    return decorator
+
+
 class Suggestions(commands.Cog):
     """匿名目安箱の Cog。
 
@@ -330,7 +358,7 @@ class Suggestions(commands.Cog):
         # プレフィックス実行は `_SuggestGroup.invoke` で先に遮断する（ここは保険）。
         await reject_prefix_suggest(ctx)
 
-    @group_command(suggest, name="setup", description="目安箱の投稿先・匿名設定・自動スレッドを設定します")
+    @_guarded_subcommand(suggest, name="setup", description="目安箱の投稿先・匿名設定・自動スレッドを設定します")
     @commands.guild_only()
     @app_commands.default_permissions(manage_guild=True)
     @app_commands.describe(
@@ -376,7 +404,7 @@ class Suggestions(commands.Cog):
             ephemeral=True,
         )
 
-    @group_command(suggest, name="panel", description="「意見を送る」ボタン付きの目安箱パネルを設置します")
+    @_guarded_subcommand(suggest, name="panel", description="「意見を送る」ボタン付きの目安箱パネルを設置します")
     @commands.guild_only()
     @app_commands.default_permissions(manage_guild=True)
     @app_commands.describe(channel="パネルを置くチャンネル（省略時は現在のチャンネル）")
@@ -415,7 +443,7 @@ class Suggestions(commands.Cog):
             ephemeral=True,
         )
 
-    @group_command(suggest, name="send", description="目安箱に意見・アイデアを送ります")
+    @_guarded_subcommand(suggest, name="send", description="目安箱に意見・アイデアを送ります")
     @commands.guild_only()
     @app_commands.describe(content="送る内容（1000文字以内）")
     async def send_cmd(self, ctx: commands.Context[Any], content: str) -> None:
@@ -425,7 +453,7 @@ class Suggestions(commands.Cog):
             return
         await submit_suggestion(interaction, self.bot, content)
 
-    @group_command(suggest, name="status", description="意見のステータスと運営メモを更新します")
+    @_guarded_subcommand(suggest, name="status", description="意見のステータスと運営メモを更新します")
     @commands.guild_only()
     @app_commands.default_permissions(manage_guild=True)
     @app_commands.choices(status=STATUS_CHOICES)
@@ -503,7 +531,7 @@ class Suggestions(commands.Cog):
             ephemeral=True,
         )
 
-    @group_command(suggest, name="list", description="スコア順の意見一覧を表示します")
+    @_guarded_subcommand(suggest, name="list", description="スコア順の意見一覧を表示します")
     @commands.guild_only()
     @app_commands.choices(status=STATUS_CHOICES)
     @app_commands.describe(status="特定のステータスで絞り込み（省略可）")
