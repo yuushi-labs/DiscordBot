@@ -75,6 +75,8 @@ class Genre:
     emoji: str
     summary: str
     cog_names: tuple[str, ...]
+    # 目次（ジャンル一覧）に載せる1行説明。ジャンルページ冒頭の `summary` とは別に短く保つ。
+    toc_line: str = ""
 
 
 GENRES: tuple[Genre, ...] = (
@@ -87,34 +89,65 @@ GENRES: tuple[Genre, ...] = (
     ),
     Genre(
         key="manage",
-        label="サーバー管理",
+        label="モデレーション",
         emoji="🛡️",
-        summary=(
-            "警告・タイムアウト・BAN などのモデレーション、初期設定、詳細監査ログ、"
-            "サーバーの権限監査スコア、サーバー構成バックアップ、定期アナウンスの設定です。"
-        ),
-        cog_names=("Admin", "Setup", "AuditLogging", "PermAudit", "Backup", "Announce"),
+        summary="警告・タイムアウト・BAN・キックなどの処罰、履歴と AI モデレーションです。",
+        cog_names=("Admin",),
+        toc_line="警告・タイムアウト・BANなどの処罰と履歴",
+    ),
+    Genre(
+        key="audit",
+        label="設定・監査",
+        emoji="🔍",
+        summary="初期設定（/setup）、詳細監査ログ、サーバーの権限監査スコアです。",
+        cog_names=("Setup", "AuditLogging", "PermAudit"),
+        toc_line="初期設定・詳細監査ログ・権限監査",
+    ),
+    Genre(
+        key="backup",
+        label="バックアップ・運用",
+        emoji="💾",
+        summary="サーバー構成のバックアップと復元、定期アナウンスの設定です。",
+        cog_names=("Backup", "Announce"),
+        toc_line="構成の保存・復元と定期アナウンス",
     ),
     Genre(
         key="antiraid",
         label="荒らし対策",
         emoji="🚨",
-        summary=(
-            "連投・レイド・内部破壊（Anti-Nuke）の検知と緊急ロックダウン、"
-            "新規参加者のリスクを根拠付きで集約するサーバー防衛レーダーです。"
-        ),
-        cog_names=("AntiRaid", "Radar"),
+        summary=("連投・レイド・内部破壊（Anti-Nuke）の検知と緊急ロックダウンです。"),
+        cog_names=("AntiRaid",),
+        toc_line="連投・レイド・破壊検知と緊急ロックダウン",
+    ),
+    Genre(
+        key="radar",
+        label="レーダー",
+        emoji="📡",
+        summary="新規参加者のリスクを根拠付きで集約するサーバー防衛レーダー（/radar）です。",
+        cog_names=("Radar",),
+        toc_line="新規参加者のリスクを根拠付きで集約",
     ),
     Genre(
         key="roles",
-        label="ロール・案内",
+        label="ロール管理",
         emoji="🎭",
         summary=(
             "リアクション不要のロールパネル（セレクト式・ボタン式）、期限付きロール、"
-            "認証パネル（ボタン／計算問題／Web 認証で認証ロールを付与、認証待ちの一括承認・却下）、入退室メッセージ・自動ロール、"
             "退出→再参加時にロールを戻すスティッキーロールです。"
         ),
-        cog_names=("RolePanel", "TempRoles", "Verify", "Welcome", "StickyRoles"),
+        cog_names=("RolePanel", "TempRoles", "StickyRoles"),
+        toc_line="パネル・期限付き・復帰時のロール付与",
+    ),
+    Genre(
+        key="verify",
+        label="認証・案内",
+        emoji="👋",
+        summary=(
+            "認証パネル（ボタン／計算問題／Web 認証で認証ロールを付与、認証待ちの一括承認・却下）と"
+            "入退室メッセージ・自動ロールです。"
+        ),
+        cog_names=("Verify", "Welcome"),
+        toc_line="認証ロール付与と入退室メッセージ",
     ),
     Genre(
         key="voice",
@@ -122,6 +155,7 @@ GENRES: tuple[Genre, ...] = (
         emoji="🔊",
         summary="ハブの VC に入ると自分の部屋ができる自動ボイスチャンネル（Temp Voice）です。",
         cog_names=("TempVoice",),
+        toc_line="ハブVCで自分の部屋が作れる自動ボイス",
     ),
     Genre(
         key="levels",
@@ -129,6 +163,7 @@ GENRES: tuple[Genre, ...] = (
         emoji="🏆",
         summary="メッセージで貯まる XP・レベルアップ・ランキングと、レベルに応じた報酬ロールです。",
         cog_names=("Levels",),
+        toc_line="XP・レベルアップ・ランキングと報酬ロール",
     ),
     Genre(
         key="sticky",
@@ -136,6 +171,7 @@ GENRES: tuple[Genre, ...] = (
         emoji="📌",
         summary="チャンネルの下部に残る固定メッセージ（スティッキー）の登録と貼り直しです。",
         cog_names=("Sticky",),
+        toc_line="チャンネル下部の固定メッセージの登録と貼り直し",
     ),
     Genre(
         key="starboard",
@@ -143,6 +179,7 @@ GENRES: tuple[Genre, ...] = (
         emoji="⭐",
         summary="リアクションを集めたメッセージを、別のチャンネルへ自動で紹介します。",
         cog_names=("Starboard",),
+        toc_line="リアクションを集めたメッセージの紹介",
     ),
     Genre(
         key="tickets",
@@ -150,13 +187,31 @@ GENRES: tuple[Genre, ...] = (
         emoji="🎫",
         summary="問い合わせ用の専用チャンネルをボタン 1 つで作成・管理します。",
         cog_names=("Tickets",),
+        toc_line="ボタン1つで作る問い合わせ用チャンネル",
     ),
     Genre(
         key="tools",
-        label="便利ツール",
+        label="日常の便利",
         emoji="🧰",
-        summary="投票・リマインダー・タグ・自動応答・AFK・抽選・イベント募集・サイコロ・Embed 作成など日常の便利機能です。",
-        cog_names=("Polls", "Reminders", "Tags", "Autoresponder", "Afk", "Giveaway", "Event", "Tools"),
+        summary="サイコロ・Embed 作成などの基本ツール、リマインダー、AFK です。",
+        cog_names=("Tools", "Reminders", "Afk"),
+        toc_line="基本ツール・リマインダー・AFK",
+    ),
+    Genre(
+        key="events",
+        label="投票・抽選・イベント",
+        emoji="🎉",
+        summary="投票（/poll）、抽選（/giveaway）、イベント募集（/event）の作成と管理です。",
+        cog_names=("Polls", "Giveaway", "Event"),
+        toc_line="投票・抽選・イベント募集",
+    ),
+    Genre(
+        key="tags",
+        label="タグ・自動応答",
+        emoji="🏷️",
+        summary="タグの登録・呼び出しと、キーワードへの自動応答です。",
+        cog_names=("Tags", "Autoresponder"),
+        toc_line="タグ登録とキーワード自動応答",
     ),
     Genre(
         key="info",
@@ -164,6 +219,7 @@ GENRES: tuple[Genre, ...] = (
         emoji="📊",
         summary="ユーザー情報・サーバー統計・統計カウンター・招待トラッカー・アバター表示・応答速度の確認です。",
         cog_names=("Info", "Help", "Counters", "Invites"),
+        toc_line="ユーザー情報・統計・招待トラッカー",
     ),
     Genre(
         key="owner",
@@ -171,6 +227,7 @@ GENRES: tuple[Genre, ...] = (
         emoji="👑",
         summary="Bot オーナー専用の Cog 管理とコマンド同期です。",
         cog_names=("Owner",),
+        toc_line="Cog管理とコマンド同期（Botオーナー専用）",
     ),
     Genre(
         key="other",
@@ -178,6 +235,7 @@ GENRES: tuple[Genre, ...] = (
         emoji="📎",
         summary="上記のジャンルに分類されていないコマンドです。",
         cog_names=(),
+        toc_line="分類されていないコマンド",
     ),
 )
 
@@ -189,6 +247,10 @@ _PAGE_SUFFIX_RE = re.compile(r"\((\d+)\s*/\s*(\d+)\)")
 # 以前のバージョンが付けたタイトル。宛先のジャンル名を変えても、既存のメッセージの
 # 「前へ / 次へ」が正しく動くよう、旧タイトルを受け付ける。
 LEGACY_GENRE_TITLES: tuple[tuple[str, str], ...] = (
+    # ジャンル分割で改名した旧タイトル（キーは引き継いだジャンルへ寄せる）。
+    ("🛡️ サーバー管理", "manage"),
+    ("🎭 ロール・案内", "roles"),
+    ("🧰 便利ツール", "tools"),
     # 以前「固定メッセージ」を「固定・スター」と表示していた時期のタイトル。
     ("📌 固定・スター", "sticky"),
 )
@@ -700,7 +762,8 @@ def build_genre_embed(
             count = len(grouped[item.key])
             if not count:
                 continue
-            lines.append(f"{item.emoji} **{item.label}** — {count} コマンド")
+            suffix = f"：{item.toc_line}" if item.toc_line else ""
+            lines.append(f"{item.emoji} **{item.label}** — {count} コマンド{suffix}")
         embed.add_field(
             name="ジャンル一覧",
             value=_clip("\n".join(lines) or "表示できるコマンドがまだありません。", MAX_FIELD_VALUE),
@@ -723,17 +786,6 @@ def build_genre_embed(
                 "サーバー専用のコマンドはサーバー内で実行してください。"
             )
         embed.add_field(name="使い方", value=_clip(usage, MAX_FIELD_VALUE), inline=False)
-        embed.add_field(
-            name="用語集（Web との対応）",
-            value=_clip(
-                "Web の「管理設定」「機能設定」= `/setup`\n"
-                "「荒らし対策」= `/radar`、「警告ルール」= `/warnrule`\n"
-                "「お試し監視」= 実際の処置をせず記録だけ残すモード\n"
-                "「Jev AI」= ローカル判定で決められない投稿だけを外部 AI で補助判定",
-                MAX_FIELD_VALUE,
-            ),
-            inline=False,
-        )
         # スラッシュにないプレフィックス専用のグループ（`.!backup` など）は、行を出さずに
         # ここでまとめて案内する（サブコマンドとの二重表示を避けつつ発見できるようにする）。
         shortcuts = prefix_only_groups(bot, viewer)
@@ -759,6 +811,17 @@ def build_genre_embed(
                 value=_clip(shortcut_list(shortcuts), MAX_FIELD_VALUE),
                 inline=False,
             )
+        embed.add_field(
+            name="用語集（Web との対応）",
+            value=_clip(
+                "Web の「管理設定」「機能設定」= `/setup`\n"
+                "「荒らし対策」= `/radar`、「警告ルール」= `/warnrule`\n"
+                "「お試し監視」= 実際の処置をせず記録だけ残すモード\n"
+                "「Jev AI」= ローカル判定で決められない投稿だけを外部 AI で補助判定",
+                MAX_FIELD_VALUE,
+            ),
+            inline=False,
+        )
         embed.set_footer(text=f"全 {sum(len(values) for values in grouped.values())} コマンドを表示できます。")
         return _enforce_embed_limits(embed)
 
