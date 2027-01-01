@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import asyncio
+import difflib
 import logging
 import math
 import os
 import sys
-from collections.abc import Mapping, Sequence
+import time
+import unicodedata
+from collections.abc import Callable, Mapping, Sequence
 from contextlib import suppress
 from typing import TYPE_CHECKING, Any, cast
 
@@ -16,6 +19,15 @@ import uvicorn
 from discord import app_commands
 from discord.ext import commands, tasks
 
+from cogs.help import (
+    Viewer,
+    command_example,
+    command_visible,
+    is_guild_only,
+    is_prefix_only,
+    resolve_viewer,
+    usage_lines,
+)
 from cogs.ui import (
     argument_label,
     error_embed,
@@ -127,8 +139,108 @@ UNEXPECTED_ERROR_GUIDANCE = (
     "3) それでも解決しないときは「コマンド名・実行した時刻・表示されたメッセージ」をサーバー管理者へ伝えてください。"
 )
 
+# 案内に出す標準のプレフィックス（`when_mentioned_or(".!")` と合わせる）。
+COMMAND_PREFIX = ".!"
+# 打ち間違い候補（`difflib.get_close_matches`）のしきい値と件数。
+TYPO_SUGGESTION_CUTOFF = 0.65
+TYPO_SUGGESTION_MAX_CANDIDATES = 3
+# 候補に含めるコマンド階層の最大トークン数（`role temp add` の 3 段まで）。
+TYPO_SUGGESTION_MAX_DEPTH = 3
+# 同じ人が同じチャンネルで打ち間違い候補を連投しないためのクールダウン（秒）。
+TYPO_SUGGESTION_COOLDOWN_SECONDS = 20.0
+# 候補比較から除く、入力の前後につきがちな記号。
+_TYPO_TRIM_CHARS = "!！?？。、.,~〜…・:;：；\"'“”‘’()（）[]【】{}<>＜＞"
 
-def command_error_embed(error: commands.CommandError) -> discord.Embed:
+
+class TypoSuggestionCooldown:
+    """打ち間違い候補の返信を (ギルド, チャンネル, ユーザー) ごとに間引く軽量クールダウン。"""
+
+    def __init__(
+        self,
+        seconds: float = TYPO_SUGGESTION_COOLDOWN_SECONDS,
+        *,
+        max_entries: int = 1024,
+        clock: Callable[[], float] | None = None,
+    ) -> None:
+        self.seconds = seconds
+        self.max_entries = max_entries
+        self._clock = clock or time.monotonic
+        self._last_sent: dict[tuple[Any, Any, Any], float] = {}
+
+    def allow(self, key: tuple[Any, Any, Any]) -> bool:
+        """まだクールダウン中でなければ True を返し、送信済みとして時刻を記録する。"""
+        now = self._clock()
+        last = self._last_sent.get(key)
+        if last is not None and now - last < self.seconds:
+            return False
+        self._last_sent[key] = now
+        if len(self._last_sent) > self.max_entries:
+            self._prune(now)
+        return True
+
+    def _prune(self, now: float) -> None:
+        expire_before = now - self.seconds
+        for key, sent_at in list(self._last_sent.items()):
+            if sent_at <= expire_before:
+                del self._last_sent[key]
+        while len(self._last_sent) > self.max_entries:
+            oldest = min(self._last_sent, key=lambda item: self._last_sent[item])
+            del self._last_sent[oldest]
+
+
+def _display_prefix(prefix: str | None) -> str:
+    """使い方案内に出すプレフィックス（メンション呼び出しは `.!` に寄せる）。"""
+    if not prefix or prefix.startswith("<@"):
+        return COMMAND_PREFIX
+    return prefix
+
+
+def _argument_usage_lines(command: commands.Command[Any, Any, Any] | None, prefix: str | None) -> list[str]:
+    """引数エラーの案内へ添える「使い方」と「例」の行（コマンドが分からなければ空）。"""
+    if command is None:
+        return []
+    display = _display_prefix(prefix)
+    if display == "/":
+        # スラッシュ実行は `/help` と同じ表記（fallback 付きグループも揃う）を使う。
+        usage = usage_lines(command)
+    else:
+        signature = f" {command.signature}" if command.signature else ""
+        usage = f"`{display}{command.qualified_name}{signature}`"
+    lines = [f"使い方: {usage}"]
+    example = command_example(command)
+    if example:
+        if display != "/" and example.startswith("/"):
+            example = f"{display}{example[1:]}"
+        lines.append(f"例: `{example}`")
+    return lines
+
+
+def _argument_error_description(base: str, command: commands.Command[Any, Any, Any] | None, prefix: str | None) -> str:
+    """引数エラーの説明文に、そのコマンドの使い方・実行例・`/help` の案内を添える。"""
+    usage = _argument_usage_lines(command, prefix)
+    if not usage:
+        return f"{base}使い方は `/help` で確認できます。"
+    return "\n".join([base, *usage, "使い方は `/help` で確認できます。"])
+
+
+def _literal_choices_text(literals: Sequence[Any]) -> str:
+    """`BadLiteralArgument` の選択肢を、画面に出しても安全な短い一覧にする。"""
+    values: list[str] = []
+    for literal in list(literals)[:6]:
+        text = str(literal).replace("`", "").replace("\n", " ").strip()
+        if text:
+            values.append(f"`{text}`")
+    if len(literals) > 6:
+        values.append("…")
+    return " / ".join(values)
+
+
+def command_error_embed(
+    error: commands.CommandError,
+    *,
+    command: commands.Command[Any, Any, Any] | None = None,
+    prefix: str | None = None,
+) -> discord.Embed:
     if isinstance(error, commands.NotOwner):
         return error_embed("オーナー専用です", "このコマンドは Bot オーナーだけが実行できます。")
     if isinstance(error, commands.BotMissingPermissions):
@@ -159,13 +271,32 @@ def command_error_embed(error: commands.CommandError) -> discord.Embed:
         label = argument_label(error.param.name)
         return error_embed(
             "引数が足りません",
-            f"「{label}」を指定してください。使い方は `/help` で確認できます。",
+            _argument_error_description(f"「{label}」を指定してください。", command, prefix),
         )
+    if isinstance(error, commands.BadLiteralArgument):
+        label = argument_label(getattr(error.param, "name", "引数"))
+        choices = _literal_choices_text(error.literals)
+        base = (
+            f"「{label}」は {choices} のいずれかを指定してください。"
+            if choices
+            else "指定した値の形式や対象を確認して、もう一度実行してください。"
+        )
+        return error_embed("引数が正しくありません", _argument_error_description(base, command, prefix))
     if isinstance(error, commands.BadArgument):
         # 例外全文（内部の型名など）は出さず、固定の案内にする。
         return error_embed(
             "引数が正しくありません",
-            "指定した値の形式や対象を確認して、もう一度実行してください。使い方は `/help` で確認できます。",
+            _argument_error_description(
+                "指定した値の形式や対象を確認して、もう一度実行してください。", command, prefix
+            ),
+        )
+    if isinstance(error, commands.UserInputError):
+        # BadUnionArgument や TooManyArguments など、引数の指定まちがい全般。
+        return error_embed(
+            "引数が正しくありません",
+            _argument_error_description(
+                "指定した値の形式や対象を確認して、もう一度実行してください。", command, prefix
+            ),
         )
     if isinstance(error, commands.CommandOnCooldown):
         return error_embed("少し待ってください", f"あと {error.retry_after:.1f} 秒で再実行できます。")
@@ -182,6 +313,185 @@ def command_error_embed(error: commands.CommandError) -> discord.Embed:
                 "すでに削除・退出している可能性があります。画面を更新してから、もう一度お試しください。",
             )
     return error_embed("エラーが発生しました", UNEXPECTED_ERROR_GUIDANCE)
+
+
+def _normalize_for_typo(text: str) -> str:
+    """打ち間違い比較用に、全角英数を半角に・英字を小文字に・前後の記号を落とす。"""
+    normalized = unicodedata.normalize("NFKC", text).strip().lower()
+    return normalized.strip(_TYPO_TRIM_CHARS)
+
+
+def _suggestable_tokens(raw_input: str) -> list[str]:
+    """打ち間違い候補の比較に使うトークン。明らかにコマンドでない入力は空を返す。"""
+    normalized = _normalize_for_typo(raw_input)
+    if not normalized:
+        return []
+    tokens = normalized.split()
+    first = tokens[0]
+    if len(first) < 2 and len(tokens) == 1:
+        # `.!a` のような 1 文字だけの入力
+        return []
+    if not any(char.isalpha() for char in first):
+        # `...`・`!!!`・`123` のように記号や数字だけ
+        return []
+    if len(first) > 1 and len(set(first)) <= 1:
+        # `aaaa` のように同じ文字の繰り返しだけ
+        return []
+    return tokens
+
+
+def _invocation_variants(command: commands.Command[Any, Any, Any]) -> list[str]:
+    """コマンドのプレフィックス呼び出し名（親のエイリアスも含めた全パターン）。"""
+    names = [name for name in [command.name, *getattr(command, "aliases", ())] if name]
+    parent = getattr(command, "parent", None)
+    if parent is None:
+        return names
+    parent_variants = _invocation_variants(parent)
+    return [f"{parent_variant} {name}" for parent_variant in parent_variants for name in names]
+
+
+def visible_prefix_invocations(bot: commands.Bot, viewer: Viewer) -> list[str]:
+    """実行者が見てよいプレフィックスコマンドの呼び出し名（権限・隠しコマンドを考慮）。"""
+    invocations: list[str] = []
+
+    def visit(command: commands.Command[Any, Any, Any], *, parents_visible: bool) -> None:
+        if not isinstance(command, (commands.HybridCommand, commands.HybridGroup)):
+            return
+        if not getattr(command, "enabled", True) or is_prefix_only(command):
+            # 後方互換の隠しコマンド（スラッシュに同期されないもの）は候補にしない。
+            return
+        visible = parents_visible and command_visible(command, viewer)
+        if not visible:
+            return
+        if not viewer.in_guild and is_guild_only(command):
+            # DM ではサーバー専用コマンドを実行できない。
+            return
+        is_group = isinstance(command, commands.Group)
+        runs_alone = (
+            not is_group
+            or bool(getattr(command, "invoke_without_command", False))
+            or bool(getattr(command, "fallback", None))
+        )
+        if runs_alone:
+            invocations.extend(variant.lower() for variant in _invocation_variants(command))
+        children = getattr(command, "commands", None)
+        child_commands = children.values() if isinstance(children, Mapping) else children or ()
+        for child in child_commands:
+            visit(child, parents_visible=visible)
+
+    for top_level in getattr(bot, "commands", ()):
+        visit(top_level, parents_visible=True)
+
+    unique: list[str] = []
+    seen: set[str] = set()
+    for invocation in invocations:
+        if invocation not in seen:
+            seen.add(invocation)
+            unique.append(invocation)
+    return unique
+
+
+def _token_similarity(left: str, right: str) -> float:
+    return difflib.SequenceMatcher(None, left, right).ratio()
+
+
+def prefix_command_suggestions(
+    bot: commands.Bot,
+    viewer: Viewer,
+    raw_input: str,
+    *,
+    max_candidates: int = TYPO_SUGGESTION_MAX_CANDIDATES,
+    cutoff: float = TYPO_SUGGESTION_CUTOFF,
+) -> list[str]:
+    """打ち間違いに近いプレフィックスコマンドを最大 max_candidates 件返す（近いものが無ければ空）。"""
+    tokens = _suggestable_tokens(raw_input)
+    if not tokens:
+        return []
+    invocations = visible_prefix_invocations(bot, viewer)
+    if not invocations:
+        return []
+    # 入力の先頭（〜最大 3 語）を、同じ語数のコマンド呼び出し名と 1 語ずつ比べる。
+    # 長い部分一致（`ticket panle` と `ticket close` の `ticket` など）で誤爆しないよう、
+    # どの語も cutoff 以上似ていることを条件にし、語数の多い（具体的な）候補から探す。
+    for token_count in range(min(len(tokens), TYPO_SUGGESTION_MAX_DEPTH), 0, -1):
+        phrase_tokens = tokens[:token_count]
+        if token_count == 1 and len(phrase_tokens[0]) < 2:
+            break
+        scored: list[tuple[float, str]] = []
+        for invocation in invocations:
+            candidate_tokens = invocation.split()
+            if len(candidate_tokens) != token_count:
+                continue
+            ratios = [
+                _token_similarity(left, right) for left, right in zip(phrase_tokens, candidate_tokens, strict=True)
+            ]
+            if ratios[0] < cutoff or min(ratios) < cutoff:
+                continue
+            scored.append((sum(ratios) / len(ratios), invocation))
+        if scored:
+            scored.sort(key=lambda item: (-item[0], len(item[1]), item[1]))
+            return [invocation for _, invocation in scored[:max_candidates]]
+    return []
+
+
+def build_typo_suggestion_text(candidates: Sequence[str]) -> str:
+    """打ち間違い候補の返信文（例: 「もしかして `.!help` ですか？」）。"""
+    listed = " / ".join(f"`{COMMAND_PREFIX}{candidate}`" for candidate in candidates)
+    return f"もしかして {listed} ですか？ コマンド一覧は `/help` で確認できます。"
+
+
+def _content_after_prefix(ctx: commands.Context[Any]) -> str:
+    """メッセージ本文から、プレフィックス（またはメンション）より後ろの入力を取り出す。"""
+    content = getattr(getattr(ctx, "message", None), "content", "") or ""
+    prefix = getattr(ctx, "prefix", None) or ""
+    if prefix and content.startswith(prefix):
+        return content[len(prefix) :].strip()
+    invoked = getattr(ctx, "invoked_with", None) or ""
+    if invoked:
+        index = content.find(invoked)
+        if index >= 0:
+            return content[index:].strip()
+    return content.strip()
+
+
+async def _suggestion_viewer(bot: DiscordBot, ctx: commands.Context[Any]) -> Viewer:
+    author = getattr(ctx, "author", None)
+    guild = getattr(ctx, "guild", None)
+    viewer = await resolve_viewer(bot, author, guild)
+    if guild is None:
+        # DM は権限を判定できない。ヘルプの参照表示と違い、候補は実行できるものだけに絞る。
+        viewer = Viewer(is_bot_owner=viewer.is_bot_owner, is_guild_owner=False, is_admin=False, in_guild=False)
+    return viewer
+
+
+async def reply_command_suggestion(
+    bot: DiscordBot,
+    ctx: commands.Context[Any],
+    *,
+    cooldown: TypoSuggestionCooldown | None = None,
+) -> str | None:
+    """`CommandNotFound` のとき、打ち間違い候補を返信する（返信しなければ・候補が無ければ None）。"""
+    raw_input = _content_after_prefix(ctx)
+    if not _suggestable_tokens(raw_input):
+        return None
+    viewer = await _suggestion_viewer(bot, ctx)
+    candidates = prefix_command_suggestions(bot, viewer, raw_input)
+    if not candidates:
+        return None
+    key = (
+        getattr(getattr(ctx, "guild", None), "id", None) or 0,
+        getattr(getattr(ctx, "channel", None), "id", None) or 0,
+        getattr(getattr(ctx, "author", None), "id", None) or 0,
+    )
+    if cooldown is not None and not cooldown.allow(key):
+        return None
+    text = build_typo_suggestion_text(candidates)
+    try:
+        await ctx.reply(text, mention_author=False)
+    except discord.HTTPException:
+        logger.exception("打ち間違い候補の返信に失敗しました")
+        return None
+    return text
 
 
 def bridge_snapshot(bot: commands.Bot) -> dict[str, Any]:
@@ -797,6 +1107,8 @@ class DiscordBot(commands.Bot):
         # `/restart` `/update` 用: 併走している Web サーバーの実体と、再起動の要求フラグ。
         self.web_server: uvicorn.Server | None = None
         self.restart_requested: bool = False
+        # コマンドの打ち間違い候補の連投を抑えるクールダウン。
+        self.typo_cooldown = TypoSuggestionCooldown()
 
     async def setup_hook(self) -> None:
         self.tree.on_error = self.on_tree_error  # type: ignore[method-assign]
@@ -894,7 +1206,11 @@ class DiscordBot(commands.Bot):
         if isinstance(error, app_commands.CommandInvokeError):
             original = error.original
             if isinstance(original, commands.CommandError):
-                embed = command_error_embed(original)
+                embed = command_error_embed(
+                    original,
+                    command=self._command_for_interaction(interaction),
+                    prefix="/",
+                )
             elif isinstance(original, discord.Forbidden):
                 embed = error_embed(
                     "Discord に拒否されました",
@@ -932,16 +1248,29 @@ class DiscordBot(commands.Bot):
         else:
             await interaction.response.send_message(embed=embed, ephemeral=True)
 
+    def _command_for_interaction(self, interaction: discord.Interaction) -> commands.Command[Any, Any, Any] | None:
+        """スラッシュ実行されたコマンドに対応するハイブリッドコマンドを返す（引数案内用）。"""
+        qualified_name = getattr(interaction.command, "qualified_name", None)
+        if not qualified_name:
+            return None
+        get_command = getattr(self, "get_command", None)
+        if not callable(get_command):
+            return None
+        command = get_command(qualified_name)
+        return command if isinstance(command, commands.Command) else None
+
     async def on_command_error(self, ctx: commands.Context, error: commands.CommandError) -> None:
         """プレフィックス実行と、ハイブリッドコマンドの実行時例外はここに来る。"""
         if isinstance(error, commands.CommandNotFound):
+            # 打ち間違いには、実行できる（見てよい）コマンドの中から近い候補だけを返す。
+            await reply_command_suggestion(self, ctx, cooldown=getattr(self, "typo_cooldown", None))
             return
         await self._record_command(
             ctx.command.qualified_name if ctx.command else None,
             ctx.guild.id if ctx.guild else None,
             success=False,
         )
-        embed = command_error_embed(error)
+        embed = command_error_embed(error, command=ctx.command, prefix=ctx.prefix)
         if isinstance(error, commands.CommandInvokeError):
             logger.exception("コマンド内で例外が発生しました", exc_info=error.original)
         else:
