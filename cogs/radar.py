@@ -434,7 +434,8 @@ class _RadarBandModal(discord.ui.Modal):
             required=True,
         )
         self.action: discord.ui.TextInput[discord.ui.View] = discord.ui.TextInput(
-            label="動作（log_only / queue / extra_verify / quarantine / timeout）",
+            label="動作（例: queue）",
+            placeholder="log_only / queue / extra_verify / quarantine / timeout",
             default=current.action,
             max_length=20,
             required=True,
@@ -1438,13 +1439,20 @@ class Radar(commands.Cog):
     @commands.guild_only()
     @commands.has_guild_permissions(manage_guild=True)
     @app_commands.describe(
-        band="対象のバンド（low / mid / high または 低 / 中 / 高）",
+        band="対象のバンド（低 / 中 / 高）",
         threshold="発火するスコア（1〜100）",
         action="動作（log_only / queue / extra_verify / quarantine / timeout）",
         duration_minutes="隔離・タイムアウトの時間（分）",
         auto_release="時間経過で自動解除するか（true / false）",
         require_mod_approval="Mod の承認を待つか（true / false）",
         enabled="バンドを有効にするか（true / false）",
+    )
+    @app_commands.choices(
+        band=[
+            app_commands.Choice(name="低バンド（low）", value=radar.BAND_LOW),
+            app_commands.Choice(name="中バンド（mid）", value=radar.BAND_MID),
+            app_commands.Choice(name="高バンド（high）", value=radar.BAND_HIGH),
+        ]
     )
     async def band(
         self,
