@@ -279,7 +279,7 @@ class CommandsMixin(StickyBase):
         if self._slash(ctx):
             detail += f"本文: {_safe_text(_preview(sticky.content))}\n"
         detail += (
-            "\n貼ってあるメッセージも消します。実行するには下の「削除する」を押してください"
+            "\n貼ってあるメッセージも消します。実行するには下の「スティッキーを削除」を押してください"
             "（押せるのは管理者だけです）。"
         )
         if force:

@@ -29,7 +29,7 @@ class StickyRemoveView(discord.ui.View):
         super().__init__(timeout=None)
         self.cog = cog
 
-    @discord.ui.button(label="削除する", style=discord.ButtonStyle.danger, custom_id="sticky:remove:confirm")
+    @discord.ui.button(label="スティッキーを削除", style=discord.ButtonStyle.danger, custom_id="sticky:remove:confirm")
     async def confirm(self, interaction: discord.Interaction[DiscordBot], button: discord.ui.Button) -> None:
         if not await ensure_action(interaction, "administrator", action_label="スティッキーの削除"):
             return

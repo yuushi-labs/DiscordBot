@@ -116,7 +116,7 @@ class AnnounceRemoveConfirmView(discord.ui.View):
         except (TypeError, ValueError):
             return state, 0, message.id
 
-    @discord.ui.button(label="削除する", style=discord.ButtonStyle.danger, custom_id="announce:remove:confirm")
+    @discord.ui.button(label="アナウンスを削除", style=discord.ButtonStyle.danger, custom_id="announce:remove:confirm")
     async def confirm(self, interaction: discord.Interaction[DiscordBot], button: discord.ui.Button) -> None:
         state, target_id, message_id = await self._target(interaction)
         if state is None or not target_id:

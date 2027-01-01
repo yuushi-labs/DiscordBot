@@ -732,6 +732,7 @@ async def test_sending_and_disabling_are_serialized(bot, db, monkeypatch):
     await started.wait()
 
     ctx = MagicMock()
+    ctx.interaction = None  # プレフィックス実行（返信は ctx.send）
     ctx.guild = guild
     ctx.author.id = 7
     ctx.author.__str__ = lambda self: "管理者"

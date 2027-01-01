@@ -635,6 +635,20 @@ class Event(commands.Cog):
     async def _reply(self, ctx: commands.Context, embed: discord.Embed) -> None:
         await personal_reply(ctx, embed=embed, allowed_mentions=discord.AllowedMentions.none())
 
+    async def _defer_admin(self, ctx: commands.Context) -> None:
+        """管理向け設定コマンドの保留（`ephemeral=True`。チャンネルに流さず実行者だけに見せる）。"""
+        if ctx.interaction is not None and not ctx.interaction.response.is_done():
+            await ctx.defer(ephemeral=True)
+
+    async def _reply_admin(self, ctx: commands.Context, embed: discord.Embed) -> None:
+        """管理向け設定コマンドの返信（スラッシュでは実行者だけに表示する）。"""
+        await personal_reply(
+            ctx,
+            embed=embed,
+            force_ephemeral=True,
+            allowed_mentions=discord.AllowedMentions.none(),
+        )
+
     async def _target_event(
         self, ctx: commands.Context, raw_id: str
     ) -> tuple[event_service.Event | None, discord.Embed | None]:
@@ -707,7 +721,7 @@ class Event(commands.Cog):
     async def status_command(self, ctx: commands.Context) -> None:
         if ctx.guild is None:
             return
-        await self._defer(ctx)
+        await self._defer_admin(ctx)
         settings = await event_service.get_settings(self.bot.db, ctx.guild.id)
         summary = await event_service.summary(self.bot.db, ctx.guild.id)
         embed = info_embed("📅 イベント募集の状態", f"状態: **{'🟢 ON' if settings.enabled else '⚪ OFF'}**")
@@ -725,7 +739,7 @@ class Event(commands.Cog):
             f"全 {summary.total} 件 ・ 受付中 {summary.open} 件 ・ これから始まるもの {summary.upcoming} 件",
             inline=False,
         )
-        await self._reply(ctx, embed)
+        await self._reply_admin(ctx, embed)
 
     @group_command(event_group, name="toggle", description="イベント募集の ON/OFF を切り替えます（サーバー管理権限）。")
     @app_commands.describe(state="on で ON、off で OFF（省略すると現在と逆）")
@@ -735,11 +749,11 @@ class Event(commands.Cog):
     async def toggle_command(self, ctx: commands.Context, state: str | None = None) -> None:
         if ctx.guild is None:
             return
-        await self._defer(ctx)
+        await self._defer_admin(ctx)
         try:
             wanted = _parse_toggle_state(state)
         except ValueError as error:
-            await self._reply(ctx, error_embed("切り替えできません", str(error)))
+            await self._reply_admin(ctx, error_embed("切り替えできません", str(error)))
             return
         try:
             # `state` 省略（反転）はトランザクション内で最新の値から反転する（同時操作で反転が消えない）。
@@ -751,10 +765,10 @@ class Event(commands.Cog):
                 updated_by=ctx.author.id,
             )
         except ValueError as error:
-            await self._reply(ctx, error_embed("切り替えできません", str(error)))
+            await self._reply_admin(ctx, error_embed("切り替えできません", str(error)))
             return
         if not changes:
-            await self._reply(
+            await self._reply_admin(
                 ctx,
                 info_embed("変更はありません", f"イベント募集は **{'ON' if saved.enabled else 'OFF'}** のままです。"),
             )
@@ -782,7 +796,7 @@ class Event(commands.Cog):
                 "📅 イベント募集を OFF にしました",
                 "既存のイベントは残ります（新規の作成・参加は止まり、参加の取り消しと主催者・管理者の締切／中止はできます）。",
             )
-        await self._reply(ctx, embed)
+        await self._reply_admin(ctx, embed)
 
     @group_command(event_group, name="reminder", description="既定の開始前リマインドの分数を設定します（0 でなし）。")
     @app_commands.describe(minutes=f"何分前にリマインドするか（0 でなし・1〜{event_service.MAX_REMINDER_MINUTES}）")
@@ -791,16 +805,16 @@ class Event(commands.Cog):
     async def reminder_command(self, ctx: commands.Context, minutes: int) -> None:
         if ctx.guild is None:
             return
-        await self._defer(ctx)
+        await self._defer_admin(ctx)
         try:
             saved, changes = await event_service.save_settings(
                 self.bot.db, ctx.guild.id, reminder_minutes=minutes, updated_by=ctx.author.id
             )
         except ValueError as error:
-            await self._reply(ctx, error_embed("変更できません", str(error)))
+            await self._reply_admin(ctx, error_embed("変更できません", str(error)))
             return
         if not changes:
-            await self._reply(
+            await self._reply_admin(
                 ctx, info_embed("変更はありません", f"既定のリマインドは {saved.reminder_minutes} 分前のままです。")
             )
             return
@@ -814,7 +828,7 @@ class Event(commands.Cog):
             actor_name=str(ctx.author),
             detail={"summary": "イベントの既定リマインドを変更", "changes": [line]},
         )
-        await self._reply(ctx, success_embed("📅 リマインドの設定を保存しました", line))
+        await self._reply_admin(ctx, success_embed("📅 リマインドの設定を保存しました", line))
 
     @group_command(event_group, name="timezone", description="開始日時の解釈に使うタイムゾーンを設定します。")
     @app_commands.describe(timezone="IANA のタイムゾーン名（例: Asia/Tokyo）")
@@ -823,16 +837,18 @@ class Event(commands.Cog):
     async def timezone_command(self, ctx: commands.Context, timezone: str) -> None:
         if ctx.guild is None:
             return
-        await self._defer(ctx)
+        await self._defer_admin(ctx)
         try:
             saved, changes = await event_service.save_settings(
                 self.bot.db, ctx.guild.id, timezone=timezone, updated_by=ctx.author.id
             )
         except ValueError as error:
-            await self._reply(ctx, error_embed("変更できません", str(error)))
+            await self._reply_admin(ctx, error_embed("変更できません", str(error)))
             return
         if not changes:
-            await self._reply(ctx, info_embed("変更はありません", f"タイムゾーンは `{saved.timezone}` のままです。"))
+            await self._reply_admin(
+                ctx, info_embed("変更はありません", f"タイムゾーンは `{saved.timezone}` のままです。")
+            )
             return
         line = f"タイムゾーン: `{changes['timezone']['old']}` → `{changes['timezone']['new']}`"
         await self.record_event(
@@ -842,7 +858,7 @@ class Event(commands.Cog):
             actor_name=str(ctx.author),
             detail={"summary": "イベントのタイムゾーンを変更", "changes": [line]},
         )
-        await self._reply(ctx, success_embed("📅 タイムゾーンを保存しました", line))
+        await self._reply_admin(ctx, success_embed("📅 タイムゾーンを保存しました", line))
 
     @group_command(event_group, name="create", description="イベント募集を投稿します（参加ボタン付き）。")
     @app_commands.describe(

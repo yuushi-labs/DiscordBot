@@ -407,12 +407,12 @@ async def test_delete_view_confirms_and_removes_panel(bot):
 
     view = cog._build_delete_view(guild=guild, panel=panel, owner_id=member.id)
     stranger = _interaction(user=_member(8), guild=guild, db=bot.db)
-    await _button(view, "削除する").callback(stranger)
+    await _button(view, "パネルを削除").callback(stranger)
     assert await rolepanel.get_panel(bot.db, panel.message_id) is not None
     assert "実行した人だけ" in stranger.response.send_message.await_args.kwargs["embed"].description
 
     interaction = _interaction(user=member, guild=guild, db=bot.db, done=True)
-    await _button(view, "削除する").callback(interaction)
+    await _button(view, "パネルを削除").callback(interaction)
 
     assert await rolepanel.get_panel(bot.db, panel.message_id) is None
     channel.partials[panel.message_id].delete.assert_awaited()
@@ -940,7 +940,7 @@ async def test_delete_keeps_message_when_database_delete_fails(bot):
 
     view = cog._build_delete_view(guild=guild, panel=panel, owner_id=member.id)
     interaction = _interaction(user=member, guild=guild, db=bot.db, done=True)
-    await _button(view, "削除する").callback(interaction)
+    await _button(view, "パネルを削除").callback(interaction)
 
     assert panel.message_id not in channel.partials  # メッセージ削除の API を呼んでいない
     assert "既に削除されています" in interaction.edit_original_response.await_args.kwargs["embed"].description

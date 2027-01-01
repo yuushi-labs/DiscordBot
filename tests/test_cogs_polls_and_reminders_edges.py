@@ -9,6 +9,7 @@
 
 from __future__ import annotations
 
+import sys
 from datetime import UTC, datetime
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
@@ -204,19 +205,165 @@ async def test_end_poll_by_other_member_without_permissions_is_refused(bot, db):
     interaction.response.defer.assert_not_awaited()
 
 
-async def test_end_poll_keeps_every_poll_embed_within_limits(bot, db):
-    await _create_poll(db, anonymous=False)
-    for user_id in range(1, 40):
-        await poll_service.toggle_vote(db, MESSAGE_ID, user_id, "a")
+def _button_custom_id(view: discord.ui.View, custom_id: str) -> discord.ui.Button:
+    return next(child for child in view.children if getattr(child, "custom_id", None) == custom_id)
+
+
+def _confirm_view(interaction: SimpleNamespace) -> polls_cog.PollEndConfirmView:
+    """「締め切る」を押したときにエフェメラルで返る確認画面。"""
+    view = interaction.response.send_message.await_args.kwargs["view"]
+    assert isinstance(view, polls_cog.PollEndConfirmView)
+    assert {child.custom_id for child in view.children} == {"poll:end:confirm", "poll:end:cancel"}
+    return view
+
+
+async def test_end_poll_asks_for_confirmation_without_closing(bot, db):
+    """赤い「締め切る」は 1 タップで実行せず、押した人だけに見える確認画面を出す。"""
+    await _create_poll(db)
     view = polls_cog.PollView()
     interaction = _interaction(bot)
 
     await view.end_poll(interaction)
 
-    embed = interaction.edit_original_response.await_args.kwargs["embed"]
+    # まだ締め切らない。
+    stored = await poll_service.get(db, MESSAGE_ID)
+    assert stored is not None and stored.ended is False
+    interaction.response.defer.assert_not_awaited()
+    kwargs = interaction.response.send_message.await_args.kwargs
+    assert kwargs["ephemeral"] is True
+    embed = kwargs["embed"]
+    text = _text(embed)
+    assert "このアンケートを締め切りますか" in text
+    assert "昼ごはん" in text  # 何を締め切るかを確認画面に出す
+    assert "再開することはできません" in text
+    assert _confirm_view(interaction) is not None
+
+
+async def test_confirm_button_closes_the_poll_and_updates_both_messages(bot, db):
+    await _create_poll(db)
+    for user_id in range(1, 40):
+        await poll_service.toggle_vote(db, MESSAGE_ID, user_id, "a")
+    view = polls_cog.PollView()
+    first = _interaction(bot)
+    await view.end_poll(first)
+    confirm_view = _confirm_view(first)
+
+    second = _interaction(bot)
+    await _button_custom_id(confirm_view, "poll:end:confirm").callback(second)
+
+    stored = await poll_service.get(db, MESSAGE_ID)
+    assert stored is not None and stored.ended is True
+    second.response.defer.assert_awaited_once()
+    embed = first.message.edit.await_args.kwargs["embed"]
     _assert_embed_within_limits(embed)
+    assert "締め切りました" in (embed.description or "")
     assert embed.fields
     assert embed.footer.text.startswith("投票者数: 39 人")
+    assert isinstance(first.message.edit.await_args.kwargs["view"], polls_cog.PollView)
+    # 確認画面は結果に変えてボタンを外す。
+    result = second.edit_original_response.await_args.kwargs
+    assert "締め切りました" in (result["embed"].title or "")
+    assert result["view"] is None
+
+
+async def test_cancel_button_keeps_the_poll_open(bot, db):
+    await _create_poll(db)
+    view = polls_cog.PollView()
+    first = _interaction(bot)
+    await view.end_poll(first)
+    confirm_view = _confirm_view(first)
+
+    second = _interaction(bot)
+    await _button_custom_id(confirm_view, "poll:end:cancel").callback(second)
+
+    stored = await poll_service.get(db, MESSAGE_ID)
+    assert stored is not None and stored.ended is False
+    result = second.response.edit_message.await_args.kwargs
+    assert "やめました" in (result["embed"].title or "")
+    assert result["view"] is None
+    first.message.edit.assert_not_awaited()
+
+
+async def test_confirm_rechecks_permission(bot, db):
+    """確認画面を出したあとに権限を失っても、押した時点の権限で拒否する。"""
+    poll = await _create_poll(db)
+    view = polls_cog.PollView()
+    first = _interaction(bot)
+    await view.end_poll(first)
+    confirm_view = _confirm_view(first)
+
+    unprivileged = _member(member_id=5)
+    unprivileged.guild_permissions = discord.Permissions.none()
+    second = _interaction(bot, user=unprivileged)
+    await _button_custom_id(confirm_view, "poll:end:confirm").callback(second)
+
+    stored = await poll_service.get(db, MESSAGE_ID)
+    assert stored is not None and stored.ended is False
+    assert stored.author_id == poll.author_id
+    embed = second.response.edit_message.await_args.kwargs["embed"]
+    assert "権限がありません" in _text(embed)
+    second.response.defer.assert_not_awaited()
+
+
+async def test_confirm_on_already_ended_poll_is_refused(bot, db):
+    await _create_poll(db)
+    view = polls_cog.PollView()
+    first = _interaction(bot)
+    await view.end_poll(first)
+    confirm_view = _confirm_view(first)
+    await poll_service.end(db, MESSAGE_ID)
+
+    second = _interaction(bot)
+    await _button_custom_id(confirm_view, "poll:end:confirm").callback(second)
+
+    embed = second.response.edit_message.await_args.kwargs["embed"]
+    assert "締め切られています" in _text(embed)
+    second.response.defer.assert_not_awaited()
+
+
+async def test_stale_confirm_view_after_restart_only_reports_expiry(bot, db):
+    """再起動後（対象のアンケートを持たない登録 View）は、何も締め切らず期限切れを案内する。"""
+    await _create_poll(db)
+    stale_view = polls_cog.PollEndConfirmView()
+    interaction = _interaction(bot)
+
+    await _button_custom_id(stale_view, "poll:end:confirm").callback(interaction)
+
+    stored = await poll_service.get(db, MESSAGE_ID)
+    assert stored is not None and stored.ended is False
+    kwargs = interaction.response.send_message.await_args.kwargs
+    assert kwargs["ephemeral"] is True
+    assert "期限切れ" in _text(kwargs["embed"])
+    interaction.response.defer.assert_not_awaited()
+
+
+async def test_confirm_marks_ended_even_when_message_update_fails(bot, db):
+    """締切は記録済み。表示の更新だけ失敗してもエラーにせず、再試行へ回す。"""
+    await _create_poll(db)
+    view = polls_cog.PollView()
+    first = _interaction(bot)
+    first.message.edit.side_effect = discord.HTTPException(SimpleNamespace(status=500, reason="Server Error"), "boom")
+    await view.end_poll(first)
+    confirm_view = _confirm_view(first)
+
+    second = _interaction(bot)
+    await _button_custom_id(confirm_view, "poll:end:confirm").callback(second)
+
+    stored = await poll_service.get(db, MESSAGE_ID)
+    assert stored is not None and stored.ended is True
+    assert "締め切りました" in (second.edit_original_response.await_args.kwargs["embed"].title or "")
+    assert MESSAGE_ID in polls_cog._PENDING_DISPLAY
+    polls_cog._PENDING_DISPLAY.discard(MESSAGE_ID)
+
+
+async def test_cog_load_registers_the_end_confirm_view(bot):
+    """再起動後に残った確認画面の押し直しを受け止める View を登録する。"""
+    # `load_extension()` は `cogs.polls` のモジュールを作り直すため、いま読み込まれた
+    # モジュールからクラスを取り直して比べる。
+    loaded = sys.modules["cogs.polls"]
+    cog = bot.get_cog("Polls")
+    assert cog is not None
+    assert any(isinstance(view, loaded.PollEndConfirmView) for view in cog._views)
 
 
 # --------------------------------------------------------------------------- #

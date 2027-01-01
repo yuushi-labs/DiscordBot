@@ -107,7 +107,7 @@ class TempVoiceDeleteConfirmView(discord.ui.View):
             return
         await cog.handle_delete_confirmation(interaction, confirm=confirm)
 
-    @discord.ui.button(label="削除する", style=discord.ButtonStyle.danger, custom_id="tempvoice:delete:confirm")
+    @discord.ui.button(label="部屋を削除", style=discord.ButtonStyle.danger, custom_id="tempvoice:delete:confirm")
     async def confirm(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
         await self._run(interaction, confirm=True)
 

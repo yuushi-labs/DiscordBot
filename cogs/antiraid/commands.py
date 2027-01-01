@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 from typing import Any
 
+import discord
 from discord import app_commands
 from discord.ext import commands
 
@@ -98,6 +99,31 @@ async def _record_antinuke_settings_audit(
 class CommandsMixin(AntiRaidBase):
     """`/antibot` と `/antiraid` のハイブリッドコマンド。"""
 
+    # -- 返信ヘルパー（管理向け設定コマンド） ---------------------------------
+    async def _defer_admin(self, ctx: commands.Context) -> None:
+        """管理向け設定コマンドの保留（`ephemeral=True`。チャンネルに流さず実行者だけに見せる）。"""
+        if ctx.interaction is not None and not ctx.interaction.response.is_done():
+            await ctx.defer(ephemeral=True)
+
+    async def _reply_admin(self, ctx: commands.Context, embed: discord.Embed) -> None:
+        """管理向け設定コマンドの返信（スラッシュでは実行者だけに表示する）。
+
+        interaction が期限切れになると `ctx.send()` は通常の公開送信へ落ちるため、
+        スラッシュでは followup を直接使い、送れないときは何も投稿しない。
+        """
+        interaction = ctx.interaction
+        if interaction is not None:
+            try:
+                await interaction.followup.send(
+                    embed=embed,
+                    ephemeral=True,
+                    allowed_mentions=discord.AllowedMentions.none(),
+                )
+            except discord.HTTPException:
+                logger.warning("荒らし対策設定の返信を送れませんでした（interaction の期限切れ）", exc_info=True)
+            return
+        await ctx.send(embed=embed, allowed_mentions=discord.AllowedMentions.none())
+
     # -- /antibot -----------------------------------------------------------
     @hybrid_command(
         name="antibot",
@@ -119,12 +145,14 @@ class CommandsMixin(AntiRaidBase):
         if mode == "status":
             await personal_reply(ctx, embed=_antibot_status_embed(settings))
             return
+        # ここから先は管理者の設定変更。チャンネルに流さず実行者だけに見せる。
+        await self._defer_admin(ctx)
         if not member_has_permission(ctx.author, "administrator"):
-            await ctx.send(
-                embed=error_embed("権限がありません", "この設定の変更は管理者（Administrator）だけが行えます。")
+            await self._reply_admin(
+                ctx,
+                error_embed("権限がありません", "この設定の変更は管理者（Administrator）だけが行えます。"),
             )
             return
-        await ctx.defer()
 
         toggles = {
             "on": ("anti_bot_add_enabled", True),
@@ -148,24 +176,26 @@ class CommandsMixin(AntiRaidBase):
             try:
                 await update_settings(self.bot.db, ctx.guild.id, **updates)
             except ValueError as exc:
-                await ctx.send(embed=error_embed("設定を保存できません", str(exc)))
+                await self._reply_admin(ctx, embed=error_embed("設定を保存できません", str(exc)))
                 return
-            await ctx.send(
+            await self._reply_admin(
+                ctx,
                 embed=success_embed(
                     "設定を変更しました",
                     f"`{_ANTIBOT_TOGGLE_LABELS[key]}` を **{'ON' if enabled else 'OFF'}** にしました。",
-                )
+                ),
             )
             return
         if mode in list_ops:
             key, add = list_ops[mode]
             target = _parse_snowflake(value)
             if target is None:
-                await ctx.send(
+                await self._reply_admin(
+                    ctx,
                     embed=error_embed(
                         "使い方",
                         f"`/antibot {mode} <ID>` の形で指定してください（`#チャンネル` のメンションも可）。",
-                    )
+                    ),
                 )
                 return
             try:
@@ -177,10 +207,10 @@ class CommandsMixin(AntiRaidBase):
                     add=add,
                 )
             except ValueError as exc:
-                await ctx.send(embed=error_embed("設定を保存できません", str(exc)))
+                await self._reply_admin(ctx, embed=error_embed("設定を保存できません", str(exc)))
                 return
             if not changed:
-                await ctx.send(embed=info_embed("変更はありません", "すでに同じ状態です。"))
+                await self._reply_admin(ctx, embed=info_embed("変更はありません", "すでに同じ状態です。"))
                 return
             label = _ANTIBOT_LIST_LABELS[key]
             target_text = f"<#{target}>（`{target}`）" if key == "bot_guard_exempt_channel_ids" else f"`{target}`"
@@ -189,9 +219,9 @@ class CommandsMixin(AntiRaidBase):
                 if add
                 else f"`{label}` から {target_text} を削除しました。"
             )
-            await ctx.send(embed=success_embed("設定を変更しました", message))
+            await self._reply_admin(ctx, embed=success_embed("設定を変更しました", message))
             return
-        await ctx.send(embed=error_embed("使い方", _ANTIBOT_USAGE))
+        await self._reply_admin(ctx, embed=error_embed("使い方", _ANTIBOT_USAGE))
 
     # -- /antinuke -----------------------------------------------------------
     @hybrid_command(
@@ -211,6 +241,8 @@ class CommandsMixin(AntiRaidBase):
         if mode == "status":
             await personal_reply(ctx, embed=_antinuke_status_embed(settings))
             return
+        # ここから先は管理者の設定変更。チャンネルに流さず実行者だけに見せる。
+        await self._defer_admin(ctx)
         toggles = {
             "detect_on": ("antinuke_extra_detection_enabled", True),
             "detect_off": ("antinuke_extra_detection_enabled", False),
@@ -218,14 +250,14 @@ class CommandsMixin(AntiRaidBase):
             "punish_off": ("antinuke_extra_punish_enabled", False),
         }
         if mode not in toggles:
-            await ctx.send(embed=error_embed("使い方", _ANTINUKE_USAGE))
+            await self._reply_admin(ctx, error_embed("使い方", _ANTINUKE_USAGE))
             return
         if not member_has_permission(ctx.author, "administrator"):
-            await ctx.send(
-                embed=error_embed("権限がありません", "この設定の変更は管理者（Administrator）だけが行えます。")
+            await self._reply_admin(
+                ctx,
+                error_embed("権限がありません", "この設定の変更は管理者（Administrator）だけが行えます。"),
             )
             return
-        await ctx.defer()
         key, enabled = toggles[mode]
         before_value = bool(getattr(settings, key))
         try:
@@ -234,7 +266,7 @@ class CommandsMixin(AntiRaidBase):
             else:
                 await update_settings(self.bot.db, ctx.guild.id, antinuke_extra_punish_enabled=enabled)
         except ValueError as exc:
-            await ctx.send(embed=error_embed("設定を保存できません", str(exc)))
+            await self._reply_admin(ctx, embed=error_embed("設定を保存できません", str(exc)))
             return
         await _record_antinuke_settings_audit(
             self.bot.db,
@@ -253,7 +285,7 @@ class CommandsMixin(AntiRaidBase):
             )
         if key == "antinuke_extra_detection_enabled" and not enabled:
             lines.append("検知が OFF のあいだは、追加トリガーの自動処罰も動きません。")
-        await ctx.send(embed=success_embed("設定を変更しました", "\n".join(lines)))
+        await self._reply_admin(ctx, embed=success_embed("設定を変更しました", "\n".join(lines)))
 
     # -- /antiraid status ---------------------------------------------------
     @hybrid_group(name="antiraid", description="荒らし対策の状態を確認します。", invoke_without_command=True)
