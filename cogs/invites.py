@@ -2,6 +2,7 @@
 
 - ギルドごとの**明示的な opt-in（既定 OFF）**。OFF のギルドでは `guild.invites()` の取得も
   DB への保存も行わない（軽量に保つ）。
+- Bot がサーバーに参加したとき（`on_guild_join`）に、設定の始め方（まず `/setup`）の案内を送信できるチャンネルへ1回送る（招待トラッカー OFF のギルドにも送る）。
 - 有効なギルドだけ、起動時（`on_ready`）・Bot がサーバーに参加したとき（`on_guild_join`）・
   招待の作成/削除（`on_invite_create` / `on_invite_delete`）で招待コードと `uses` をキャッシュする。
 - メンバー参加時（`on_member_join`）に最新の `guild.invites()` とキャッシュの `uses` を比べ、
@@ -122,6 +123,61 @@ def _can_list_invites(guild: Any) -> bool:
     if permissions is None:
         return False
     return bool(getattr(permissions, "manage_guild", False) or getattr(permissions, "administrator", False))
+
+
+def _join_guidance_embed() -> discord.Embed:
+    """Bot の参加直後に送る、設定の始め方だけの案内。"""
+    embed = info_embed(
+        "Moriq を招待してくれてありがとう！",
+        "使い始める前に、サーバー管理権限のある人が設定をしてください。",
+    )
+    field(
+        embed,
+        "まずやること",
+        "`/setup` を実行してください（`.!setup` プレフィックスでも可）。"
+        "全7ページのウィザードでプリセットと各項目を選び、最後のページの保存ボタンで反映します。",
+        inline=False,
+    )
+    field(
+        embed,
+        "お試し監視（ドライラン）",
+        "初期設定は ON です。ON の間は処罰せず、検知だけを記録するので安心して試せます。"
+        "本番運用に切り替えるときは `/setup` の Page 1 で OFF にしてください。",
+        inline=False,
+    )
+    field(
+        embed,
+        "困ったときは",
+        "`/help`（`.!help`）でコマンドを検索できます。設定の変更や見直しは、いつでも `/setup` を再実行してください。",
+        inline=False,
+    )
+    return embed
+
+
+def _guidance_channel(guild: Any) -> Any | None:
+    """参加直後の案内を送れるチャンネル（システムチャンネル優先）。なければ `None`。"""
+    candidates: list[Any] = []
+    seen: set[int] = set()
+    system_channel = getattr(guild, "system_channel", None)
+    if system_channel is not None:
+        candidates.append(system_channel)
+        seen.add(id(system_channel))
+    for channel in getattr(guild, "text_channels", None) or []:
+        if id(channel) not in seen:
+            candidates.append(channel)
+            seen.add(id(channel))
+    me = getattr(guild, "me", None)
+    permissions_in = getattr(me, "permissions_in", None)
+    for channel in candidates:
+        if permissions_in is None:
+            return channel
+        try:
+            permissions = permissions_in(channel)
+        except Exception:  # noqa: BLE001 - 権限を確認できないチャンネルは飛ばす
+            continue
+        if getattr(permissions, "send_messages", False) and getattr(permissions, "embed_links", False):
+            return channel
+    return None
 
 
 def _config_line(config: invites_service.InviteTrackerConfig) -> str:
@@ -289,8 +345,21 @@ class Invites(commands.Cog):
             except Exception:
                 logger.exception("招待キャッシュの準備に失敗しました guild=%s", guild.id)
 
+    async def _send_join_guidance(self, guild: discord.Guild) -> None:
+        """参加直後の案内を1回送る（招待トラッカーの ON/OFF とは無関係）。"""
+        channel = _guidance_channel(guild)
+        if channel is None:
+            logger.debug("参加直後の案内を送れるチャンネルがありませんでした guild=%s", guild.id)
+            return
+        try:
+            await channel.send(embed=_join_guidance_embed(), allowed_mentions=discord.AllowedMentions.none())
+        except Exception:
+            logger.warning("参加直後の案内を送れませんでした guild=%s", guild.id, exc_info=True)
+
     @commands.Cog.listener()
     async def on_guild_join(self, guild: discord.Guild) -> None:
+        # 案内は設定の有無・トラッカーの ON/OFF によらず、まず1回送る。
+        await self._send_join_guidance(guild)
         try:
             config = await invites_service.get_config(self.bot.db, guild.id)
         except Exception:

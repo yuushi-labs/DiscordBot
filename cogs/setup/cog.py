@@ -67,7 +67,10 @@ class Setup(commands.Cog):
     @commands.guild_only()
     @commands.has_guild_permissions(manage_guild=True)
     async def setup_command(self, ctx: commands.Context) -> None:
-        await ctx.defer()
+        # スラッシュ実行時は本人だけに見える画面にする。プレフィックス実行時は
+        # Discord の仕様で全員に表示されるため、1ページ目で注意喚起する。
+        interaction = getattr(ctx, "interaction", None)
+        await ctx.defer(ephemeral=interaction is not None)
         assert ctx.guild is not None
         configured = await has_settings(self.bot.db, ctx.guild.id)
         settings = await get_settings(self.bot.db, ctx.guild.id)
@@ -89,6 +92,9 @@ class Setup(commands.Cog):
         else:
             embed, view = step1_embed(draft), Step1View(self.bot, preset=None)
         # 先に View なしで送信し、セッションを保存してから操作を有効にする。
-        message = await ctx.send(embed=embed)
+        if interaction is not None:
+            message = await interaction.followup.send(embed=embed, ephemeral=True)
+        else:
+            message = await ctx.send(embed=embed)
         await setup_sessions.create(self.bot.db, message_id=message.id, guild_id=ctx.guild.id, step=step, draft=draft)
         await message.edit(view=view)

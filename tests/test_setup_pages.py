@@ -17,6 +17,7 @@ from cogs.setup import (
     _get_or_create_session,
     _load_session,
     completion_embed,
+    step1_embed,
 )
 from cogs.setup.paging import effective_settings
 from services.guild_settings import GuildSettings
@@ -28,6 +29,16 @@ def _labels(embed) -> str:
 
 def _custom_ids(view) -> set[str]:
     return {child.custom_id for child in view.children if getattr(child, "custom_id", None)}
+
+
+def test_step1_embed_states_prerequisites_and_visibility():
+    embed = step1_embed({"preset": None, "dry_run": True})
+    text = f"{embed.description or ''}\n" + _labels(embed)
+    assert "サーバーの管理権限" in text
+    assert "7ページ" in text
+    assert "保存するまで反映されません" in text
+    assert "実行した人だけに表示されます" in text
+    assert "全員に見えます" in text
 
 
 def test_completion_embed_shows_ephemeral_state_off():
