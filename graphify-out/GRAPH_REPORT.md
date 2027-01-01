@@ -1,10 +1,10 @@
 <!-- graphify-report-meta
-source_commit: f490f80d0a6bf48bab5834f72961d633fc3069f8
-generated_at: 2027-01-01T13:37:18Z
+source_commit: fb0515a266297d6da0dcc96a53f8f1d74c1131bc
+generated_at: 2027-01-01T14:29:00Z
 graphifyy_version: 0.9.139
 -->
 
-> **Graphify メタデータ** — 生成元コミット: `f490f80d0a6bf48bab5834f72961d633fc3069f8` / 生成時刻 (UTC): `2027-01-01T13:37:18Z` / graphifyy: `0.9.139`
+> **Graphify メタデータ** — 生成元コミット: `fb0515a266297d6da0dcc96a53f8f1d74c1131bc` / 生成時刻 (UTC): `2027-01-01T14:29:00Z` / graphifyy: `0.9.139`
 > 現在の `HEAD` がこの SHA と異なる場合は**参考扱い**とし、最終確認は実コードで行ってください。
 
 # Graph Report - DiscordBot  (2027-01-01)
@@ -18,7 +18,7 @@ graphifyy_version: 0.9.139
 - Token cost: 0 input · 0 output
 
 ## Graph Freshness
-- Built from commit: `f490f80d`
+- Built from commit: `fb0515a2`
 - Run `git rev-parse HEAD` and compare to check if the graph is stale.
 - Run `graphify update .` after code changes (no API cost).
 
