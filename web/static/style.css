@@ -960,6 +960,23 @@ details.nav-account-menu > summary::before,
 details.feature-picker > summary::before { content: none; }
 details.nav-drawer[open] > summary { margin-bottom: 0; }
 .nav-drawer-label { white-space: nowrap; }
+/* メニュー移動中の軽い読み込み表示。nav.js が非表示を切り替え、本文には aria-busy を付ける。 */
+.nav-progress {
+  position: fixed;
+  left: 50%;
+  top: calc(3.6rem + env(safe-area-inset-top));
+  transform: translateX(-50%);
+  z-index: 80;
+  padding: 0.4rem 0.9rem;
+  border: 1px solid var(--accent);
+  border-radius: 999px;
+  background: var(--surface);
+  color: var(--ink);
+  font-size: 0.82rem;
+  font-weight: 600;
+  box-shadow: var(--shadow);
+}
+main.nav-busy { opacity: 0.72; }
 .nav-drawer-panel {
   position: absolute;
   right: 0;

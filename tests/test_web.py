@@ -1770,10 +1770,14 @@ def test_cdn_urls_for_guild_icons_and_avatars():
 
 
 def test_overview_shows_icons_and_filter_controls(seeded):
-    app = create_app(settings=web_settings(seeded.parent), oauth_client=FakeOAuth())
-    with TestClient(app) as client:
-        login(client)
-        page = client.get("/")
+    bot_bridge.set_snapshot({"ready": True, "guilds": [{"id": GOOD_GUILD, "name": "管理サーバー"}], "latency_ms": 5})
+    try:
+        app = create_app(settings=web_settings(seeded.parent), oauth_client=FakeOAuth())
+        with TestClient(app) as client:
+            login(client)
+            page = client.get("/")
+    finally:
+        bot_bridge.set_snapshot({"ready": False, "guilds": [], "latency_ms": None})
     assert page.status_code == 200
     assert "https://cdn.discordapp.com/icons/100/abc123.png?size=64" in page.text
     assert 'data-guild-filter="present"' in page.text

@@ -311,7 +311,11 @@ def test_overview_shows_only_installed_guilds_by_default(seeded, restore_bridge)
         assert f'href="/guilds/{GOOD_GUILD}/settings"' in installed_part
         assert f'href="/guilds/{MANAGE_GUILD_ONLY}/settings"' not in installed_part
         assert "未導入のサーバー（2 件）" in uninstalled_part
-        assert f'href="/guilds/{MANAGE_GUILD_ONLY}/settings"' in uninstalled_part
+        # 未導入のサーバーは招待ボタンだけを出し、設定・統計・ログへのリンクは出さない。
+        assert "Bot をサーバーに招待する" in uninstalled_part
+        assert f'href="/guilds/{MANAGE_GUILD_ONLY}/settings"' not in uninstalled_part
+        assert f'href="/guilds/{MANAGE_GUILD_ONLY}/analytics"' not in uninstalled_part
+        assert f'href="/guilds/{MANAGE_GUILD_ONLY}/logs"' not in uninstalled_part
         # 折りたたみは既定で閉じている。
         assert '<details class="uninstalled-servers" data-uninstalled-details>' in main
         # 導入済みの既定フィルタが選ばれている。

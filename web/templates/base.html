@@ -38,8 +38,9 @@
             <span class="nav-drawer-label">メニュー</span>
           </summary>
           <div class="nav-drawer-panel">
-            {% if guild %}
             <nav class="nav-drawer-links" aria-label="サーバー内のページ">
+              <a class="{{ 'active' if active == 'overview' }}" href="/" aria-current="{{ 'page' if active == 'overview' else 'false' }}"><span aria-hidden="true">🏠</span> サーバー一覧</a>
+              {% if guild %}
               <a class="{{ 'active' if active == 'setup' }}" href="/guilds/{{ guild.id }}/setup" aria-current="{{ 'page' if active == 'setup' else 'false' }}"><span aria-hidden="true">🚀</span> 初期セットアップ</a>
               <a class="{{ 'active' if active == 'settings' }}" href="/guilds/{{ guild.id }}/settings" aria-current="{{ 'page' if active == 'settings' else 'false' }}"><span aria-hidden="true">⚙️</span> 管理設定</a>
               <a class="{{ 'active' if active == 'features' or active in feature_pages }}" href="/guilds/{{ guild.id }}/features" aria-current="{{ 'page' if active == 'features' or active in feature_pages else 'false' }}"><span aria-hidden="true">🧩</span> 機能設定</a>
@@ -49,7 +50,9 @@
               <a class="{{ 'active' if active == 'tickets' }}" href="/guilds/{{ guild.id }}/tickets" aria-current="{{ 'page' if active == 'tickets' else 'false' }}"><span aria-hidden="true">🎫</span> チケット</a>
               <a class="{{ 'active' if active == 'analytics' }}" href="/guilds/{{ guild.id }}/analytics" aria-current="{{ 'page' if active == 'analytics' else 'false' }}"><span aria-hidden="true">📊</span> 統計</a>
               <a class="{{ 'active' if active == 'logs' }}" href="/guilds/{{ guild.id }}/logs" aria-current="{{ 'page' if active == 'logs' else 'false' }}"><span aria-hidden="true">📋</span> ログ・運用</a>
+              {% endif %}
             </nav>
+            {% if guild %}
             <div class="nav-drawer-servers">
               <details class="server-switcher" data-server-switcher>
                 <summary>
@@ -110,6 +113,8 @@
         {% endif %}
       </div>
     </header>
+
+    <div class="nav-progress" data-nav-progress role="status" aria-live="polite" hidden>ページを読み込んでいます…</div>
 
     <main class="container" id="main-content" tabindex="-1">
       {% block content %}{% endblock %}
