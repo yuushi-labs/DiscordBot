@@ -732,7 +732,7 @@ class TicketCloseView(discord.ui.View):
     def __init__(self) -> None:
         super().__init__(timeout=None)
         confirm: discord.ui.Button[discord.ui.View] = discord.ui.Button(
-            label="閉じる",
+            label="チケットを閉じる",
             style=discord.ButtonStyle.danger,
             custom_id="tickets:close:confirm",
         )

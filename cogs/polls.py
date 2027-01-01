@@ -138,6 +138,15 @@ def poll_embed(
     return embed
 
 
+def _can_close(member: Any, poll: poll_service.Poll) -> bool:
+    """アンケートを締め切れる人か（作成者か、`manage_messages` を持つモデレーター）。"""
+    if member.id == poll.author_id:
+        return True
+    return isinstance(member, discord.Member) and bool(
+        member.guild_permissions.administrator or member.guild_permissions.manage_messages
+    )
+
+
 class PollView(discord.ui.View):
     """投票の永続 View（`cog_load()` で登録する）。"""
 
@@ -355,47 +364,131 @@ class PollView(discord.ui.View):
             return
         db = bot_db(interaction)
         poll = await poll_service.get(db, interaction.message.id)
-        if poll is None or poll.ended:
+        if poll is None:
             await interaction.response.send_message(
-                embed=warning_embed("締め切られています", "このアンケートはすでに終了しています。"), ephemeral=True
+                embed=error_embed("投票が見つかりません", "このアンケートは登録されていません。"),
+                ephemeral=True,
+                allowed_mentions=discord.AllowedMentions.none(),
             )
             return
-        member = interaction.user
-        allowed = member.id == poll.author_id or (
-            isinstance(member, discord.Member)
-            and (member.guild_permissions.administrator or member.guild_permissions.manage_messages)
-        )
-        if not allowed:
+        if poll.ended:
+            await interaction.response.send_message(
+                embed=warning_embed("締め切られています", "このアンケートはすでに終了しています。"),
+                ephemeral=True,
+                allowed_mentions=discord.AllowedMentions.none(),
+            )
+            return
+        if not _can_close(interaction.user, poll):
             await interaction.response.send_message(
                 embed=error_embed(
                     "権限がありません", "締め切れるのは作成者か「メッセージの管理」権限を持つ人だけです。"
                 ),
                 ephemeral=True,
+                allowed_mentions=discord.AllowedMentions.none(),
             )
             return
+        # いきなり締め切らず、押した人にだけ見える確認画面を出す（モバイルの誤タップで終了しないように）。
+        embed = warning_embed(
+            "このアンケートを締め切りますか？",
+            f"「{poll.title}」\n"
+            f"選択肢 {len(poll.options)} 個 ・ {'複数選択可' if poll.multiple else '1 つだけ'} ・ "
+            f"{'匿名' if poll.anonymous else '投票者を表示'}\n"
+            "締め切ると投票の受付を終了して結果を確定します。**あとから再開することはできません。**",
+        )
+        embed.set_footer(text="この確認はあなただけに表示されています。")
+        await interaction.response.send_message(
+            embed=embed,
+            view=PollEndConfirmView(poll_message=interaction.message),
+            ephemeral=True,
+            allowed_mentions=discord.AllowedMentions.none(),
+        )
+
+
+class PollEndConfirmView(discord.ui.View):
+    """アンケート締め切りの確認（実行者だけに表示する・状態は保存しない）。
+
+    `poll:end` を押したときに、そのアンケートのメッセージを持たせたこの View を
+    エフェメラルな確認画面として送る。確認のメッセージは実行者だけの一時的なものなので
+    `view_states` には保存せず、押された時点でアンケートと権限を確かめ直す。
+    再起動後などで対象のアンケートが分からないとき（`poll_message` が無い）は、
+    二重に締め切らず、期限切れとして案内だけを返す。
+    """
+
+    def __init__(self, *, poll_message: Any | None = None) -> None:
+        super().__init__(timeout=None)
+        self.poll_message = poll_message
+
+    @discord.ui.button(label="アンケートを締め切る", style=discord.ButtonStyle.danger, custom_id="poll:end:confirm")
+    async def confirm(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        poll_message = self.poll_message
+        if poll_message is None:
+            await interaction.response.send_message(
+                embed=warning_embed(
+                    "この確認は期限切れです",
+                    "もう一度、アンケートの「締め切る」ボタンからやり直してください。",
+                ),
+                ephemeral=True,
+                allowed_mentions=discord.AllowedMentions.none(),
+            )
+            return
+        db = bot_db(interaction)
+        poll = await poll_service.get(db, poll_message.id)
+        if poll is None:
+            await interaction.response.edit_message(
+                embed=error_embed("投票が見つかりません", "このアンケートは登録されていません。"), view=None
+            )
+            return
+        if poll.ended:
+            await interaction.response.edit_message(
+                embed=warning_embed("締め切られています", "このアンケートはすでに終了しています。"), view=None
+            )
+            return
+        if not _can_close(interaction.user, poll):
+            await interaction.response.edit_message(
+                embed=error_embed(
+                    "権限がありません", "締め切れるのは作成者か「メッセージの管理」権限を持つ人だけです。"
+                )
+            )
+            return
+        # 締切は記録済みで表示の更新だけ失敗してもよいよう、先に応答を保留する（3 秒ルール）。
         await interaction.response.defer()
-        ended_poll = await poll_service.end(db, interaction.message.id)
+        ended_poll = await poll_service.end(db, poll_message.id)
         if ended_poll is None:
             await interaction.followup.send(
-                embed=warning_embed("締め切られています", "このアンケートはすでに終了しています。"), ephemeral=True
+                embed=warning_embed("締め切られています", "このアンケートはすでに終了しています。"),
+                ephemeral=True,
+                allowed_mentions=discord.AllowedMentions.none(),
             )
             return
-        # 押されたメッセージを直接更新する（メッセージの再取得に依存しない）。
+        # アンケートのメッセージを直接更新する（メッセージの再取得に依存しない）。
         # 更新に失敗したら保留へ登録し、期限ループの再試行に任せる。
-        _PENDING_DISPLAY.add(interaction.message.id)
+        _PENDING_DISPLAY.add(poll_message.id)
         try:
-            async with _display_lock(interaction.message.id):
-                counts, voters, total = await poll_service.snapshot(db, interaction.message.id)
-                latest = await poll_service.get(db, interaction.message.id) or ended_poll
-                await interaction.edit_original_response(
+            async with _display_lock(poll_message.id):
+                counts, voters, total = await poll_service.snapshot(db, poll_message.id)
+                latest = await poll_service.get(db, poll_message.id) or ended_poll
+                await poll_message.edit(
                     embed=poll_embed(latest, counts, voters=voters, total=total, ended=True),
                     view=PollView(latest),
                 )
         except Exception:
-            logger.exception("投票の締切表示を更新できませんでした: %s", interaction.message.id)
+            logger.exception("投票の締切表示を更新できませんでした: %s", poll_message.id)
         else:
-            _PENDING_DISPLAY.discard(interaction.message.id)
-        await interaction.followup.send(embed=success_embed("締め切りました"), ephemeral=True)
+            _PENDING_DISPLAY.discard(poll_message.id)
+        # 確認画面は結果に変えてボタンを外す（押し直しても何も起きない）。
+        with contextlib.suppress(discord.HTTPException):
+            await interaction.edit_original_response(
+                embed=success_embed("締め切りました", f"「{poll.title}」のアンケートを締め切りました。"),
+                view=None,
+            )
+
+    @discord.ui.button(label="キャンセル", style=discord.ButtonStyle.secondary, custom_id="poll:end:cancel")
+    async def cancel(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        with contextlib.suppress(discord.HTTPException):
+            await interaction.response.edit_message(
+                embed=info_embed("締め切りをやめました", "アンケートはそのまま投票を受け付けています。"),
+                view=None,
+            )
 
 
 class Polls(commands.Cog):
@@ -404,7 +497,9 @@ class Polls(commands.Cog):
         self._views: list[discord.ui.View] = []
 
     async def cog_load(self) -> None:
-        self._views = [PollView()]
+        # `PollEndConfirmView()`（対象なし）は、再起動後に残った確認画面の押し直しを
+        # 「期限切れ」として受け止めるための登録（画面そのものはエフェメラルで保存しない）。
+        self._views = [PollView(), PollEndConfirmView()]
         for view in self._views:
             self.bot.add_view(view)
 

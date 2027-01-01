@@ -46,7 +46,7 @@
 | `cogs/tempvoice/` | 自動ボイスチャンネル（Temp Voice）: ハブ VC に入ると個人専用の VC を作り、部屋主用のコントロールパネル（ロック・非表示・人数制限・部屋名・譲渡・キック）を投稿する | `/tempvoice` `/tempvoice guide` `/tempvoice setup` `/tempvoice status` `/tempvoice enable` `/tempvoice disable` `/tempvoice delete` | あり（コントロールパネルの Button 5・UserSelect 2・Modal 2・削除の確認 Button） | 依存: `services/tempvoice`・`services/logging`（作成・削除・譲渡・操作の監査記録）。ギルドごとの明示 opt-in（既定 OFF）。`(ギルド, ユーザー)` 単位のロック＋DB の一意索引で同時入室の二重生成を防ぎ、既存の部屋があれば移動だけ。1 人 1 部屋・ギルド上限・カテゴリ 50 チャンネル上限・ギルド 500 チャンネル上限を判定し、作れないときは DM で案内。空室はチャンネル単位のロックで削除直前に人数を取り直し、Discord の削除が成功（または NotFound）してから行を消す（ハブ VC は消さない）。`on_ready` で起動時の孤児掃除（1 回だけ・設定で OFF 可。設定や部屋一覧を読めなかったギルドは、次の再接続でそのギルドだけ再試行する）。パネルの投稿先は Bot の投稿権限と部屋主が読めるかを確かめ、投稿先が見られないときは部屋主が見られるチャンネルへ移す。部屋主が退出したら残留メンバーのいちばん早い人へ譲る。ロック・非表示は `@everyone` と部屋主の、Bot が管理する項目（「チャンネルを見る」「接続」「発言」）だけを変え（他の権限は保ち、解除でロック前の値に戻す）、危険な権限は渡さない。`/tempvoice status` の部屋一覧は「チャンネルを管理」を持つ人だけに見せる。Web の `/guilds/{id}/tempvoice` と同じ設定を共有。 構成: `cogs/tempvoice/` パッケージ（`__init__.py`＝エントリポイント兼再輸出・`cog.py`・`constants.py`・`embeds.py`・`views.py`・`base.py`・`commands.py`・`rooms.py`・`panel.py`・`actions.py`・`overwrites.py`・`cleanup.py`） |
 | `cogs/welcome.py` | 入室・退室メッセージ（Embed タイトル・カラー）と自動ロール | `/welcome` `/welcome setup` `/welcome status` | あり（プレビュー・テスト送信・ON/OFF Button） | 依存: `services/welcome`。ライブプレビューとロール階層の警告つき。参加時の付与直前に管理者/除外/隔離ロール・危険権限・チャンネル権限の上書きを再検証して配らない |
 | `cogs/tickets/` | サポートチケット: パネル設置（選択式のサポートロール・タイトル編集）・専用チャンネル作成・**事前フォーム（作成前の質問）**・担当者・担当解除・終了＋会話ログ・無反応の自動クローズ（事前通知→猶予後）・**Web ダッシュボードからの返信（`ticket.web_reply`・一覧の閲覧権限確認 `ticket.visible_channels`）** | `/ticket` `/ticket panel` `/ticket edit` `/ticket list` `/ticket add` `/ticket remove` `/ticket unclaim` `/ticket close` `/ticket status` `/ticket autoclose` `/ticket form` `/ticket form show` `/ticket form add` `/ticket form remove` `/ticket form clear` | あり（作成 Button・担当 Button・担当解除 Button・閉じる確認 Button・事前フォーム Modal） | 依存: `services/tickets`・`services/guild_settings`（ログ）。終了時に Markdown の Transcript を添付。送信の直前にログチャンネルの非公開を再確認し、公開なら添付しない。自動クローズは 60 秒間隔の `tasks.loop` と `on_message`（最終活動時刻の更新）で処理し、再起動しても DB から復帰する。事前フォームは Modal を `add_view` に登録せず `on_interaction` で受ける（`tickets:form:submit`）。Web 返信は `main.web_action` の `ticket.web_reply` から呼ぶ。構成: `cogs/tickets/` パッケージ（`__init__.py`＝エントリポイント兼再輸出・`cog.py`・`base.py`・`constants.py`・`embeds.py`・`helpers.py`・`transcript.py`・`views.py`・`forms.py`・`panel.py`・`autoclose.py`・`web_reply.py`・`commands.py`） |
-| `cogs/polls.py` | ボタン式の投票・アンケート（リアルタイム集計・手動/自動締切） | `/poll` | あり（選択肢 5 つ＋自分の投票確認・取り消し・締切 Button） | 依存: `services/polls`・`services/duration`。`duration` 指定で `tasks.loop` が自動締切 |
+| `cogs/polls.py` | ボタン式の投票・アンケート（リアルタイム集計・手動/自動締切） | `/poll` | あり（選択肢 5 つ＋自分の投票確認・取り消し・締切 Button・締切の確認 Button） | 依存: `services/polls`・`services/duration`。`duration` 指定で `tasks.loop` が自動締切 |
 | `cogs/reminders.py` | リマインダー（SQLite 保存＋`tasks.loop` で通知） | `/remind` `/remind set` `/remind list` `/remind cancel` | あり（通知メッセージの +10分 / +1時間 / 完了 Button） | 依存: `services/reminders`・`services/duration`。DM 指定とチャンネルへのフォールバック |
 | `cogs/tags.py` | サーバーごとのカスタムタグ（定型文・FAQ・変数展開） | `/tag` `/tag set` `/tag get` `/tag list` `/tag delete` | あり（一覧から選んで表示する Select） | 依存: `services/tags`。`{user}` `{mention}` `{server}` `{channel}` を展開。Web の機能設定（🏷️ タグ）からも同じ `services/tags` で作成・本文変更・削除ができる（上書き・削除は Bot と同じく登録者本人か `manage_messages`）。`/tag delete` も、モデレーター（`administrator` / `manage_messages`）は無条件・権限のない作者は `expected_author_id` 付き DELETE と結果確認にし、読んだあとに差し替えられていたら消さない |
 | `cogs/autorespond.py` | キーワード自動応答（定型文をキーワードに自動返信・既定 OFF・opt-in） | `/autorespond`（状態）`/autorespond status` `toggle` `add` `remove` `list` `cooldown` `exclude` `allow` `test`（`status` `list` `test` は管理者/Mod 以上、変更は `manage_guild`） | なし | 依存: `services/autoresponder`・`services/ngword`・`services/guild_settings`・`services/logging`（`autoresponder_admin_action` / `autoresponder_reply` / `autoresponder_dry_run`）。ギルドごとの opt-in（既定 OFF）。`on_message` で Bot・Webhook・他 Bot・DM・システムメッセージを無視し、1 メッセージ 1 回（最初に一致した有効ルールだけ）・同じルール×同じチャンネル/ユーザーにクールダウン（既定 10 秒・0〜3600 秒）・除外ロール/チャンネル（スレッドは親）・許可ロール・`AllowedMentions.none()`・全体ドライラン中は記録のみ・NGワードに一致する投稿には返信しない。正規表現は `ngword.validate_regex` の ReDoS 静的検査を再利用。設定・ルールは 10 秒キャッシュ（コマンド変更で即失効・Web 変更は最大 10 秒で反映、OFF のギルドはほぼコストゼロ）。`web/routes/autorespond.py`（`/guilds/{id}/autorespond`）と同じ設定を共有 |
@@ -365,6 +365,7 @@
 - **送信と設定変更の排他**: 送信の「設定読み直し → 送信」と、OFF を含む設定の保存をギルドごとの `asyncio.Lock` で直列化し、送信中に OFF が確定して古い ON のまま送るのを防ぐ。
 - **メンション無効化**: 送信はすべて `allowed_mentions=discord.AllowedMentions.none()`。Embed に入れる本文・表示名・変更内容は `escape_mentions` / `escape_markdown` を通す。
 - **保持期間**: 1〜30 日（既定 14 日）。`record_event()` が記録と同じトランザクションで期限切れを削除し、1 時間ごとの `cleanup_loop`（初回は起動時）が全ギルドを掃除する。
+- **設定コマンドの返信は実行者だけに**: `/logging` の設定コマンド（`status`・`toggle`・`channel`・`content`・`retention`・`exclude`・`include`・`categories`・`category`・`test`）は、スラッシュ実行では `ephemeral=True` で保留し、`followup.send(..., ephemeral=True)` で返す（送信先チャンネル名や設定をチャンネルに流さない）。プレフィックス `.!` 実行は Discord の仕様上そのままチャンネルに表示される。
 
 ### 永続 View
 
@@ -413,6 +414,7 @@
 - **管理操作の記録**: 報酬ロールの設定・削除、XP の編集、リセットは `updated_by` / `updated_at` を更新し、監査ログが ON なら `level_admin_action` に対象と変更前後を残す。
 - **メンション**: レベルアップ通知だけ本人へのメンションを許可し（`AllowedMentions(users=True, everyone=False, roles=False)`）、それ以外は `AllowedMentions.none()`。表示名は `escape_mentions` / `escape_markdown` を通す。
 - **リセット**: XP とレベルだけを削除し、付与済みの報酬ロールは外さない。押下時は `administrator` を再検証し、`view_states` の状態遷移で二重実行を防ぐ（失敗時は `pending` に戻して再試行できる）。
+- **管理コマンドの返信は実行者だけに**: `/levels` の管理コマンド（`status`・`toggle`・`cooldown`・`xprange`・`channel`・`notify`・`reward`・`addxp`・`setxp`・`reset`）は、スラッシュ実行では `ephemeral=True` で保留し、`followup.send(..., ephemeral=True)` で返す（`/levels reset` の確認画面も実行者だけに表示する。`addxp`・`setxp` の対象メンバーへのメンションだけは許可する）。全員向けの `/rank`・`/leaderboard` とプレフィックス `.!` 実行は従来どおり（`ephemeral_public_commands` に従う）。
 
 ## cogs/sticky/ — スティッキーメッセージ
 
@@ -729,6 +731,7 @@
 ### 備考
 
 - ドライラン中は検知・スコア計算・記録のみ行い、実際の処罰（削除・タイムアウト・隔離・Kick・BAN・権限剥奪）は行わない。
+- **管理系設定コマンドの返信は実行者だけに**: `/antibot`・`/antinuke` の設定変更（管理者のみ。権限不足や使い方のエラーを含む）は、スラッシュ実行では `ephemeral=True` で保留し、`followup.send(..., ephemeral=True)` で返す。状態表示（`status`）は従来どおり `personal_reply`（`ephemeral_public_commands` に従う）、プレフィックス `.!` 実行はチャンネルに表示される。
 - Anti-Nuke は検知時にオーナーへ DM（失敗時はログチャンネル）で通知する。従来の検知対象はチャンネル/ロールの削除・大量作成、BAN/Kick、メンバー/既存ロールへの管理者権限付与。他の Bot も除外せず検知する（自分自身のみ除外）。通知は実際の処置結果（成功・部分成功・失敗）を表示する。
 - **Anti-Nuke 追加トリガー（Step 2-⑩）**: 監査ログから次を検知する（`services/antinuke.py` の `EXTRA_THRESHOLDS`・日本語の `ACTION_LABELS`）。
   - `webhook_create` / `webhook_delete`（3 回 / 10 秒）、`member_prune`（1 回）、`role_perm_grant`（既存ロールへの危険権限（`manage_guild` / `manage_roles` / `manage_channels` / `manage_webhooks` / `ban_members` / `kick_members` / `moderate_members` / `manage_threads` / `mention_everyone`）の新規付与。1 回）、`invite_delete`（5 回 / 10 秒）、`guild_update`（サーバー名・アイコン・バナー・スプラッシュ・バニティ URL の変更。1 回）。`administrator` の新規付与は従来どおり `admin_grant`（処罰対象）として扱う。
@@ -936,7 +939,7 @@
 | --- | --- | --- | --- |
 | ロール選択（`create` で `roles` 省略時） | `RoleSelect`＋Button | 実行した人だけ | 選んだロールでパネルを作成。**確定時に全ロールを再検証**（表示後に危険権限・予約ロールへ変わったものを拒否） |
 | 編集メニュー（`edit`） | `RoleSelect`＋Button＋Modal | 実行した人だけ | タイトル・説明文（Modal。変えた項目だけ保存）、`single`/`multi`、ロールの入れ替え。保存時に全ロールを再検証し、元メッセージを即時更新 |
-| 削除確認（`delete`） | Button | 実行した人だけ | 「削除する」で DB の登録を削除し元メッセージの削除を試みる（失敗しても登録は消える）。「キャンセル」は削除の処理中・完了後には「削除していない」と言わない |
+| 削除確認（`delete`） | Button | 実行した人だけ | 「パネルを削除」で DB の登録を削除し元メッセージの削除を試みる（失敗しても登録は消える）。「キャンセル」は削除の処理中・完了後には「削除していない」と言わない |
 
 一時 UI は `timeout=900`（Modal も同じ）で `custom_id` を持たず、`add_view` 登録もしない（再起動をまたいで押される画面ではないため）。押下のたびに `interaction.user` の本人確認と**「ロールの管理」権限の再確認**を行い、削除は連打しても 1 回だけ実行する（作成も連打で 2 つ投稿しない）。プレフィックス実行では、パネルの内容を含む編集・削除メニューをチャンネルに流さず、`/rolepanel edit`・`/rolepanel delete` の案内だけを返す。
 
@@ -1147,14 +1150,14 @@
 - **公開範囲**: `/ticket list` はスラッシュでは常に実行者だけに返し、`.!` はチャンネル全員が読めるため、カテゴリ・ロール・メンバー個別の閲覧拒否も含めて「誰でも見られる」チャンネルのパネルだけを出す（`_publicly_viewable()`）。オートコンプリートは REST を呼ばず（レート制限対策）、キャッシュに無い・閲覧できないパネルは候補に出さない。入力がメッセージ ID の形なら、一覧の上限より先にその 1 件を直接引く。
 - `@everyone` の閲覧を明示的に拒否し、作成者・サポートロール・Bot だけが見られる。
 - 連番は `ticket_panels.counter` を `BEGIN IMMEDIATE` で原子的に増やす（同時押しでも重複しない）。
-- チケットチャンネルが Discord 側で削除されていた場合は、作成時に `fetch_channel` で確認して `NotFound` のときだけ行を閉じる（作成者が新しいチケットを開けるように）。会話ログ（Transcript）を保存できない間はチャンネルを削除せず、もう一度「閉じる」で再試行できる。
+- チケットチャンネルが Discord 側で削除されていた場合は、作成時に `fetch_channel` で確認して `NotFound` のときだけ行を閉じる（作成者が新しいチケットを開けるように）。会話ログ（Transcript）を保存できない間はチャンネルを削除せず、もう一度「チケットを閉じる」で再試行できる。
 - サポートロールに `@everyone` は指定できない（チケットが全員に公開されないように）。会話ログを保存できずチャンネルを残している間は、「終了処理中」として新しいチケットの作成を止める。
 - 期限ものの `tasks.loop` は 1 件の失敗で止めず、送信に失敗したリマインダーは `next_attempt_at` で 5 分待って再試行する。通知のメンションは登録者本人だけを許可する。再試行は最大 5 回で、上限に達した通知は送信を諦めた終了状態として記録し、一覧や登録上限の枠に残さない（`services/reminders.retry_later` に集約）。
 - 1 人 1 件。すでに開いているときは既存チャンネルを案内し、連打しても増えない。
 - 閉じられるのは作成者かスタッフ（`manage_channels` / 管理者 / 設定済み管理者ロール）。担当はスタッフだけで、作成者は担当者になれない。
 - **担当の解除**: 担当者が再度「担当する」を押すと「担当を外す」Button を出し、`/ticket unclaim` でも解除できる（本人またはスタッフ）。解除するとチケット冒頭の Embed を「🙋 未担当」に戻す。
 - **`/ticket remove <member>`**: チャンネルの個別権限上書きを削除してメンバーを外す。作成者・Bot 自身・実行した本人は外せない。ロールで閲覧できるスタッフには効かない旨を結果 Embed に明記する。
-- **自動クローズ**: ギルド単位の opt-in（既定 OFF・無反応 48 時間・猶予 24 時間、どちらも 1〜720 時間にクランプ）。無反応の時間が過ぎると作成者だけをメンションして「まもなく自動で閉じます」と事前通知し、猶予時間が過ぎても活動が無ければ会話ログを保存してからチャンネルを削除する。チケットへのメッセージ（Bot・Webhook を除く）で最終活動時刻を更新し、事前通知を解除する。終了処理は `autoclose_state` を `closing` に予約して 1 回だけ実行し（手動の「閉じる」は `closing` の行を閉じられない）、収集中の活動・設定の無効化では閉じない。確定後に削除へ失敗しても `pending_delete` のまま次の周期で会話ログを再送せず削除だけ再試行し、手動の「閉じる」からも削除だけ再試行できる。開いているチケットのチャンネル ID は `cog_load` と各周期で DB から復元するので、名前が変わったチャンネルでも活動を拾う。チャンネル削除・権限不足・会話ログの取得失敗などはチケットを閉じずにスキップし、理由を監査ログへ 1 回だけ残して 30 分待たせる（`ticket.autoclose.skipped` / `autoclose_retry_at`）。`/ticket autoclose` の `status`・`off` は時間指定を受け付けない。
+- **自動クローズ**: ギルド単位の opt-in（既定 OFF・無反応 48 時間・猶予 24 時間、どちらも 1〜720 時間にクランプ）。無反応の時間が過ぎると作成者だけをメンションして「まもなく自動で閉じます」と事前通知し、猶予時間が過ぎても活動が無ければ会話ログを保存してからチャンネルを削除する。チケットへのメッセージ（Bot・Webhook を除く）で最終活動時刻を更新し、事前通知を解除する。終了処理は `autoclose_state` を `closing` に予約して 1 回だけ実行し（手動の「チケットを閉じる」は `closing` の行を閉じられない）、収集中の活動・設定の無効化では閉じない。確定後に削除へ失敗しても `pending_delete` のまま次の周期で会話ログを再送せず削除だけ再試行し、手動の「チケットを閉じる」からも削除だけ再試行できる。開いているチケットのチャンネル ID は `cog_load` と各周期で DB から復元するので、名前が変わったチャンネルでも活動を拾う。チャンネル削除・権限不足・会話ログの取得失敗などはチケットを閉じずにスキップし、理由を監査ログへ 1 回だけ残して 30 分待たせる（`ticket.autoclose.skipped` / `autoclose_retry_at`）。`/ticket autoclose` の `status`・`off` は時間指定を受け付けない。
 - 終了時は直近 500 件の会話を Markdown（`.md`）にまとめ、ログチャンネルへ添付送信する。ログ未設定なら作成者の DM、それも失敗したら「保存先が未設定」と案内する。
 - **Transcript は公開チャンネルへ送らない**: 送信の直前に、`guild.fetch_channel()` でログチャンネルを Discord から取り直し（キャッシュは権限変更が Gateway で届くまで古い）、`cogs/ui.py` の `private_log_channel_problem()` で `@everyone` から閲覧できないことを確認する。公開に変わっていた・削除されている・権限を確認できない場合は、そのチャンネルには**絶対に添付せず**、警告ログ＋管理者（オーナー・管理者権限/管理者 Mod ロール）への DM＋作成者への DM に切り替え、閉じた人には警告 Embed を返す（同じ理由の管理者 DM は再試行で繰り返さない）。チケット作成・担当決定の通知も同じ取り直しと判定を通す（2026-12-12・Manus レビュー `[高]` 対応）。
 
@@ -1181,12 +1184,15 @@
 | `poll:vote:e` | Button | 同上 | 選択肢 E |
 | `poll:mine` | Button | `message.id` → `poll_votes` | 自分の投票内容をエフェメラル表示 |
 | `poll:reset` | Button | `message.id` → `poll_votes` | 自分の投票をすべて取り消す |
-| `poll:end` | Button | `message.id` → `polls` | 締め切り（作成者 or `manage_messages`） |
+| `poll:end` | Button | `message.id` → `polls` | 締切の確認画面をエフェメラルで出す（作成者 or `manage_messages` を検証。押しただけでは締め切らない） |
+| `poll:end:confirm` | Button | 確認画面の View が対象のアンケートのメッセージを持つ（エフェメラル・`view_states` には保存しない） | 確認画面の「アンケートを締め切る」（押下時にアンケートと権限を再検証。再起動後など対象が分からないときは期限切れとして案内だけ） |
+| `poll:end:cancel` | Button | 同上 | 確認画面の「キャンセル」（何も変更せず確認画面のボタンを外す） |
 
 - 集計は `█████░░░░░ 50% (3票)` のバー付きで、投票のたびにリアルタイム更新する。
 - 単一選択では別の選択肢を押すと投票先が置き換わる。複数選択では各選択肢をトグルできる。
 - 選択肢は `|` または改行区切りで 2〜5 個。重複・長すぎる選択肢は拒否する。
 - `duration`（例: `30m`・`2h`）を指定すると `tasks.loop`（20 秒間隔）が期限に自動で締め切り、Embed とボタンを更新する。Embed には締切時刻を `<t:...:R>` で表示する。
+- **締切は 2 段階**: 赤い「🔒 締め切る」を押すと、押した人にだけ見える確認画面（「このアンケートを締め切りますか？」・対象のタイトル・選択肢の数・再開できない旨）を出し、「アンケートを締め切る」を押して初めて締め切る（誤タップで終了しない）。確認画面の View は対象のアンケートのメッセージをその場で持ち、`cog_load()` では対象なしの `PollEndConfirmView()` を `add_view` に登録して、再起動後に残った確認画面の押し直しは「この確認は期限切れです」とだけ返す（二重に締め切らない）。締切後の結果表示は、これまでどおり押されたアンケートのメッセージを直接更新し、失敗したら `_PENDING_DISPLAY` で 20 秒周期の再試行に回す。
 - 締切時の表示更新は、手動締切では押されたメッセージを直接 `edit_original_response()` で更新し（再取得に依存しない）、自動締切ではチャンネルからメッセージを再取得して更新する。失敗（DB 例外を含む）は保留に登録して 20 秒周期で再試行するが、メッセージの取得／編集が `NotFound` または `Forbidden` の場合は保留を外して再試行しない。
 
 ## cogs/reminders.py — リマインダー
@@ -1331,6 +1337,7 @@
 - 押下結果はすべてエフェメラルで返し、募集メッセージの Embed（人数・参加者・キャンセル待ち）をメッセージ単位のロックで更新する。中止・締切・開始時刻経過・無効化後の新規参加は拒否する。キャンセル待ちの順番は並んだ時刻の古い順。
 - 開始前リマインドは `claim_reminder()` で 1 回だけ送信権を取り、参加者（`going`）だけをメンション（`AllowedMentions` で参加者のみ許可・`roles=False`・`everyone=False`）。参加者が多いときは 2000 文字を超えないよう分割して順に送り、進捗（`reminder_sent_count`）を残して途中失敗時は未送信の人だけに再送する。参加者 0 人・失敗・例外の回は送信権を戻して次の周期で再確認する。手動リマインド（コマンド・Web）は同じイベント単位のロックで直列化し、送信前に `reminded_at` を記録（5 分のクールダウン・開始時刻経過と中止は拒否）。表示更新に失敗した募集メッセージは `display_pending` で成功するまで再試行する。
 - 中止の確認 Button は押下時に主催者か現在の `manage_guild` を再確認する（確認を開いたあとに権限を失った管理者は中止できない）。`/event remind` には 1 人 1 分 2 回の cooldown がある。
+- **管理向け設定コマンドの返信は実行者だけに**: `/event status`・`/event toggle`・`/event reminder`・`/event timezone`（`manage_guild`）は、スラッシュ実行では `ephemeral=True` で保留し、`personal_reply(..., force_ephemeral=True)` で返す。全員・主催者向けのコマンド（`create`・`list`・`edit`・`close`・`cancel`・`remind`・`/event`）は従来どおり `ephemeral_public_commands` に従い、公開の告知はチャンネルに残る。
 - Web ダッシュボード用に `web_create` / `web_close` / `web_cancel` / `web_remind` を持つ（`main.web_action` の `event.create` / `event.close` / `event.cancel` / `event.remind` から呼ぶ。対象が同じギルドのイベントか、`expected_revision`、投稿先の権限を確認する）。
 
 ## cogs/giveaway.py — 抽選

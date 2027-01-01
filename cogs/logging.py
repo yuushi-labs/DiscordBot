@@ -1892,9 +1892,31 @@ class AuditLogging(commands.Cog):
 
     # -- 設定コマンド ---------------------------------------------------------
     async def _defer(self, ctx: commands.Context) -> None:
-        """スラッシュ実行は 3 秒ルールに間に合わせるため、DB・送信の前に応答を保留する。"""
+        """スラッシュ実行は 3 秒ルールに間に合わせるため、DB・送信の前に応答を保留する。
+
+        `ephemeral=True` で保留する（管理向けの設定コマンドなので、チャンネルに流さず実行者だけに見せる）。
+        """
         if ctx.interaction is not None and not ctx.interaction.response.is_done():
-            await ctx.defer()
+            await ctx.defer(ephemeral=True)
+
+    async def _reply(self, ctx: commands.Context, embed: discord.Embed) -> None:
+        """管理向けの返信（スラッシュでは実行者だけに表示する）。
+
+        interaction が期限切れになると `ctx.send()` は通常の公開送信へ落ちるため、
+        スラッシュでは followup を直接使い、送れないときは何も投稿しない。
+        """
+        interaction = ctx.interaction
+        if interaction is not None:
+            try:
+                await interaction.followup.send(
+                    embed=embed,
+                    ephemeral=True,
+                    allowed_mentions=discord.AllowedMentions.none(),
+                )
+            except discord.HTTPException:
+                logger.warning("監査ログ設定の返信を送れませんでした（interaction の期限切れ）", exc_info=True)
+            return
+        await ctx.send(embed=embed, allowed_mentions=discord.AllowedMentions.none())
 
     def _status_embed(
         self,
@@ -1960,7 +1982,7 @@ class AuditLogging(commands.Cog):
         except Exception:
             logger.exception("監査ログの件数を取得できませんでした guild=%s", ctx.guild.id)
             stored = None
-        await ctx.send(embed=self._status_embed(ctx.guild, config, stored, change_note=change_note))
+        await self._reply(ctx, embed=self._status_embed(ctx.guild, config, stored, change_note=change_note))
 
     async def _save_locked(
         self, ctx: commands.Context, **fields: Any
@@ -1973,7 +1995,7 @@ class AuditLogging(commands.Cog):
                 self.bot.db, ctx.guild.id, updated_by=ctx.author.id, **fields
             )
         except ValueError as exc:
-            await ctx.send(embed=error_embed("設定を保存できませんでした", str(exc)))
+            await self._reply(ctx, embed=error_embed("設定を保存できませんでした", str(exc)))
             return None
         return old, new, changes
 
@@ -2071,17 +2093,18 @@ class AuditLogging(commands.Cog):
             if config.enabled != target and problem is None:
                 result = await self._save_locked(ctx, enabled=target)
         if config.enabled == target:
-            await ctx.send(
+            await self._reply(
+                ctx,
                 embed=info_embed(
                     "変更はありません",
                     f"詳細監査ログは **{'ON' if target else 'OFF'}** のままです。"
                     "状態を反転させるには `state` を省略して `/logging toggle` を実行してください。",
-                )
+                ),
             )
             return
         if problem is not None:
             title = "ログ送信先が未設定です" if config.log_channel_id is None else "監査ログを有効にできません"
-            await ctx.send(embed=error_embed(title, problem))
+            await self._reply(ctx, embed=error_embed(title, problem))
             return
         if result is None:
             return
@@ -2105,7 +2128,7 @@ class AuditLogging(commands.Cog):
         try:
             target = parse_toggle_state(state)
         except ValueError as exc:
-            await ctx.send(embed=error_embed("切り替えできません", str(exc)))
+            await self._reply(ctx, embed=error_embed("切り替えできません", str(exc)))
             return
         await self._apply_enabled(ctx, enabled=target)
 
@@ -2143,7 +2166,7 @@ class AuditLogging(commands.Cog):
             return
         problem = log_channel_problem(channel, ctx.guild, ctx.guild.me)
         if problem is not None:
-            await ctx.send(embed=error_embed("ログ送信先に設定できません", problem))
+            await self._reply(ctx, embed=error_embed("ログ送信先に設定できません", problem))
             return
         await self._save(ctx, log_channel_id=channel.id)
 
@@ -2164,7 +2187,7 @@ class AuditLogging(commands.Cog):
         try:
             record_content = _record_content_enabled(enabled)
         except ValueError as error:
-            await ctx.send(embed=error_embed("本文の記録を変更できません", str(error)))
+            await self._reply(ctx, embed=error_embed("本文の記録を変更できません", str(error)))
             return
         await self._save(ctx, record_content=record_content)
 
@@ -2177,7 +2200,7 @@ class AuditLogging(commands.Cog):
         try:
             audit_service.validate_retention(days)
         except ValueError as exc:
-            await ctx.send(embed=error_embed("保持日数を変更できません", str(exc)))
+            await self._reply(ctx, embed=error_embed("保持日数を変更できません", str(exc)))
             return
         await self._save(ctx, retention_days=days)
 
@@ -2194,24 +2217,26 @@ class AuditLogging(commands.Cog):
         if ctx.guild is None:
             return
         if isinstance(channel, discord.CategoryChannel):
-            await ctx.send(
+            await self._reply(
+                ctx,
                 embed=error_embed(
                     "除外できません",
                     "カテゴリは除外に指定できません。テキストチャンネルまたはボイスチャンネルを指定してください。",
-                )
+                ),
             )
             return
         config = await audit_service.get_config(self.bot.db, ctx.guild.id)
         if channel.id == config.log_channel_id:
-            await ctx.send(
+            await self._reply(
+                ctx,
                 embed=error_embed(
                     "除外できません",
                     "ログ送信先のチャンネルは、無限ループを防ぐため自動で監視対象から外れています。",
-                )
+                ),
             )
             return
         if channel.id in config.excluded_channel_set:
-            await ctx.send(embed=info_embed("すでに除外されています", f"{channel.mention} は監視対象外です。"))
+            await self._reply(ctx, embed=info_embed("すでに除外されています", f"{channel.mention} は監視対象外です。"))
             return
         await self._save(ctx, exclude_add=channel.id)
 
@@ -2226,16 +2251,17 @@ class AuditLogging(commands.Cog):
         if ctx.guild is None:
             return
         if isinstance(channel, discord.CategoryChannel):
-            await ctx.send(
+            await self._reply(
+                ctx,
                 embed=error_embed(
                     "戻せません",
                     "カテゴリは指定できません。テキストチャンネルまたはボイスチャンネルを指定してください。",
-                )
+                ),
             )
             return
         config = await audit_service.get_config(self.bot.db, ctx.guild.id)
         if channel.id not in config.excluded_channel_set:
-            await ctx.send(embed=info_embed("除外されていません", f"{channel.mention} は監視対象です。"))
+            await self._reply(ctx, embed=info_embed("除外されていません", f"{channel.mention} は監視対象です。"))
             return
         await self._save(ctx, exclude_remove=channel.id)
 
@@ -2251,7 +2277,7 @@ class AuditLogging(commands.Cog):
         if ctx.guild is None:
             return
         config = await audit_service.get_config(self.bot.db, ctx.guild.id)
-        await ctx.send(embed=self._categories_embed(config))
+        await self._reply(ctx, embed=self._categories_embed(config))
 
     def _categories_embed(self, config: audit_service.LoggingConfig) -> discord.Embed:
         embed = info_embed(
@@ -2292,19 +2318,20 @@ class AuditLogging(commands.Cog):
             return
         key = str(category).strip().lower()
         if key not in audit_service.EVENT_CATEGORY_LABELS:
-            await ctx.send(
+            await self._reply(
+                ctx,
                 embed=error_embed(
                     "種別が不正です",
                     "指定できる種別は "
                     + "、".join(f"`{name}`（{label}）" for name, label in audit_service.EVENT_CATEGORY_LABELS.items())
                     + " です。",
-                )
+                ),
             )
             return
         try:
             target = parse_toggle_state(state)
         except ValueError as exc:
-            await ctx.send(embed=error_embed("切り替えできません", str(exc)))
+            await self._reply(ctx, embed=error_embed("切り替えできません", str(exc)))
             return
         async with self._guild_lock(ctx.guild.id):
             current = await audit_service.get_config(self.bot.db, ctx.guild.id)
@@ -2318,8 +2345,9 @@ class AuditLogging(commands.Cog):
                 result = await self._save_locked(ctx, event_categories=categories)
         label = audit_service.EVENT_CATEGORY_LABELS[key]
         if new_value == enabled_now:
-            await ctx.send(
-                embed=info_embed("変更はありません", f"{label} は **{'ON' if enabled_now else 'OFF'}** のままです。")
+            await self._reply(
+                ctx,
+                embed=info_embed("変更はありません", f"{label} は **{'ON' if enabled_now else 'OFF'}** のままです。"),
             )
             return
         if result is None:
@@ -2339,11 +2367,12 @@ class AuditLogging(commands.Cog):
             return
         config = await audit_service.get_config(self.bot.db, ctx.guild.id)
         if config.log_channel_id is None:
-            await ctx.send(
+            await self._reply(
+                ctx,
                 embed=error_embed(
                     "ログ送信先が未設定です",
                     "先に `/logging channel` で非公開のテキストチャンネルを指定してください。",
-                )
+                ),
             )
             return
         channel = ctx.guild.get_channel(config.log_channel_id)
@@ -2353,8 +2382,8 @@ class AuditLogging(commands.Cog):
             else log_channel_problem(channel, ctx.guild, ctx.guild.me)
         )
         if problem is not None or not isinstance(channel, discord.TextChannel):
-            await ctx.send(
-                embed=error_embed("テスト送信を中止しました", problem or "テキストチャンネルを指定してください。")
+            await self._reply(
+                ctx, embed=error_embed("テスト送信を中止しました", problem or "テキストチャンネルを指定してください。")
             )
             return
         try:
@@ -2366,14 +2395,15 @@ class AuditLogging(commands.Cog):
                 allowed_mentions=discord.AllowedMentions.none(),
             )
         except (discord.Forbidden, discord.HTTPException):
-            await ctx.send(
+            await self._reply(
+                ctx,
                 embed=error_embed(
                     "テスト送信に失敗しました",
                     f"{channel.mention} へ送信できませんでした。Bot の権限を確認してください。",
-                )
+                ),
             )
             return
-        await ctx.send(embed=success_embed("テスト送信しました", f"{channel.mention} を確認してください。"))
+        await self._reply(ctx, embed=success_embed("テスト送信しました", f"{channel.mention} を確認してください。"))
 
 
 __all__ = ["AuditLogging", "event_embed", "log_channel_problem"]

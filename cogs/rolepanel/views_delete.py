@@ -32,7 +32,7 @@ class DeleteViewMixin(RolePanelBase):
         view = discord.ui.View(timeout=EPHEMERAL_UI_TIMEOUT)
 
         confirm: discord.ui.Button[discord.ui.View] = discord.ui.Button(
-            label="削除する", style=discord.ButtonStyle.danger, emoji="🗑️", row=0
+            label="パネルを削除", style=discord.ButtonStyle.danger, emoji="🗑️", row=0
         )
 
         async def on_confirm(interaction: discord.Interaction) -> None:

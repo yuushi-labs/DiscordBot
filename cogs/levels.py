@@ -125,7 +125,7 @@ class LevelsResetView(discord.ui.View):
         super().__init__(timeout=None)
         self.cog = cog
 
-    @discord.ui.button(label="リセットする", style=discord.ButtonStyle.danger, custom_id="levels:reset:confirm")
+    @discord.ui.button(label="XP をリセット", style=discord.ButtonStyle.danger, custom_id="levels:reset:confirm")
     async def confirm(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
         if not await ensure_action(interaction, "administrator", action_label="XP のリセット"):
             return
@@ -547,9 +547,37 @@ class Levels(commands.Cog):
 
     # -- 共通 UI -------------------------------------------------------------
     async def _defer(self, ctx: commands.Context) -> None:
-        """スラッシュ実行は 3 秒ルールに間に合わせるため、DB・送信の前に応答を保留する。"""
+        """管理向けコマンドの保留（`ephemeral=True`。チャンネルに流さず実行者だけに見せる）。"""
         if ctx.interaction is not None and not ctx.interaction.response.is_done():
-            await ctx.defer()
+            await ctx.defer(ephemeral=True)
+
+    async def _reply(
+        self,
+        ctx: commands.Context,
+        embed: discord.Embed,
+        *,
+        view: discord.ui.View | None = None,
+        allowed_mentions: discord.AllowedMentions | None = None,
+    ) -> discord.Message | None:
+        """管理向けの返信（スラッシュでは実行者だけに表示する）。
+
+        interaction が期限切れになると `ctx.send()` は通常の公開送信へ落ちるため、
+        スラッシュでは followup を直接使い、送れないときは何も投稿しない。
+        """
+        mentions = allowed_mentions or discord.AllowedMentions.none()
+        interaction = ctx.interaction
+        if interaction is not None:
+            try:
+                kwargs: dict[str, Any] = {"embed": embed, "ephemeral": True, "allowed_mentions": mentions}
+                if view is not None:
+                    kwargs["view"] = view
+                return await interaction.followup.send(**kwargs)
+            except discord.HTTPException:
+                logger.warning("レベル設定の返信を送れませんでした（interaction の期限切れ）", exc_info=True)
+                return None
+        if view is not None:
+            return await ctx.send(embed=embed, view=view, allowed_mentions=mentions)
+        return await ctx.send(embed=embed, allowed_mentions=mentions)
 
     async def _defer_user(self, ctx: commands.Context) -> None:
         """一般向けコマンドの保留（`ephemeral_public_commands` に合わせて見え方を決める）。"""
@@ -610,10 +638,11 @@ class Levels(commands.Cog):
             logger.exception("レベル機能の件数を取得できませんでした guild=%s", ctx.guild.id)
             participants = None
             rewards = None
-        await ctx.send(
+        await self._reply(
+            ctx,
             embed=self._status_embed(
                 ctx.guild, config, participants=participants, rewards=rewards, change_note=change_note
-            )
+            ),
         )
 
     def _describe_change(self, key: str, values: dict[str, Any]) -> str:
@@ -659,7 +688,7 @@ class Levels(commands.Cog):
                     self.bot.db, ctx.guild.id, updated_by=ctx.author.id, **fields
                 )
             except ValueError as exc:
-                await ctx.send(embed=error_embed("設定を保存できませんでした", str(exc)))
+                await self._reply(ctx, embed=error_embed("設定を保存できませんでした", str(exc)))
                 return None
             if old.enabled and not new.enabled:
                 # OFF にしたら未確定分は捨てる（OFF のギルドに DB 行を作らない）。
@@ -842,12 +871,13 @@ class Levels(commands.Cog):
         if (change := changes.get("enabled")) is not None:
             await self._show_status(ctx, change_note=self._describe_change("enabled", change))
             return
-        await ctx.send(
+        await self._reply(
+            ctx,
             embed=info_embed(
                 "変更はありません",
                 f"レベル機能は **{'ON' if new.enabled else 'OFF'}** のままです。"
                 "状態を反転させるには `state` を省略して `/levels toggle` を実行してください。",
-            )
+            ),
         )
 
     @group_command(
@@ -866,7 +896,7 @@ class Levels(commands.Cog):
         try:
             target = parse_toggle_state(state)
         except ValueError as exc:
-            await ctx.send(embed=error_embed("切り替えできません", str(exc)))
+            await self._reply(ctx, embed=error_embed("切り替えできません", str(exc)))
             return
         await self._apply_enabled(ctx, enabled=target)
 
@@ -933,7 +963,9 @@ class Levels(commands.Cog):
         change = result[1].get("excluded_channel_ids")
         if change is None:
             # 同時操作で既に同じ状態になっていた（書き込みトランザクション内で判定した結果）。
-            await ctx.send(embed=info_embed("変更はありません", f"{channel.mention} の除外状態は変わりませんでした。"))
+            await self._reply(
+                ctx, embed=info_embed("変更はありません", f"{channel.mention} の除外状態は変わりませんでした。")
+            )
             return
         added = channel.id in set(change["new"]) and channel.id not in set(change["old"])
         note = (
@@ -957,7 +989,9 @@ class Levels(commands.Cog):
             return
         config = await self._config_for(ctx.guild.id, fresh=True)
         if channel.id in config.excluded_channel_set:
-            await ctx.send(embed=info_embed("すでに除外されています", f"{channel.mention} では XP を加算しません。"))
+            await self._reply(
+                ctx, embed=info_embed("すでに除外されています", f"{channel.mention} では XP を加算しません。")
+            )
             return
         await self._save(
             ctx,
@@ -979,7 +1013,9 @@ class Levels(commands.Cog):
             return
         config = await self._config_for(ctx.guild.id, fresh=True)
         if channel.id not in config.excluded_channel_set:
-            await ctx.send(embed=info_embed("除外されていません", f"{channel.mention} では XP を加算しています。"))
+            await self._reply(
+                ctx, embed=info_embed("除外されていません", f"{channel.mention} では XP を加算しています。")
+            )
             return
         await self._save(
             ctx,
@@ -1002,11 +1038,12 @@ class Levels(commands.Cog):
             return
         me = ctx.guild.me
         if me is not None and not channel.permissions_for(me).send_messages:
-            await ctx.send(
+            await self._reply(
+                ctx,
                 embed=error_embed(
                     "通知先に設定できません",
                     f"{channel.mention} で Bot がメッセージを送る権限がありません。",
-                )
+                ),
             )
             return
         await self._save(ctx, notify_channel_id=channel.id, notify_enabled=True)
@@ -1026,7 +1063,7 @@ class Levels(commands.Cog):
                 label = role.mention if role is not None else f"`{row.role_id}`（削除済み）"
                 lines.append(f"**Lv{row.level}** → {label}")
             field(embed, "設定済み", _clip("\n".join(lines), 1000), inline=False)
-        await ctx.send(embed=embed)
+        await self._reply(ctx, embed=embed)
 
     async def _reward_add(self, ctx: commands.Context, level: int, role: discord.Role) -> None:
         """レベルに到達したときに付与するロールを設定する（登録時に再検証）。"""
@@ -1035,7 +1072,7 @@ class Levels(commands.Cog):
         try:
             target = levels_service.validate_level(level)
         except ValueError as exc:
-            await ctx.send(embed=error_embed("報酬ロールを設定できません", str(exc)))
+            await self._reply(ctx, embed=error_embed("報酬ロールを設定できません", str(exc)))
             return
         settings = await get_settings(self.bot.db, ctx.guild.id)
         problem = role_validation.reward_role_problem(
@@ -1045,14 +1082,14 @@ class Levels(commands.Cog):
             reserved_role_ids=_reserved_roles(settings),
         )
         if problem is not None:
-            await ctx.send(embed=error_embed("報酬ロールに設定できません", problem))
+            await self._reply(ctx, embed=error_embed("報酬ロールに設定できません", problem))
             return
         try:
             reward, previous = await levels_service.set_reward(
                 self.bot.db, ctx.guild.id, target, role.id, created_by=ctx.author.id
             )
         except ValueError as exc:
-            await ctx.send(embed=error_embed("報酬ロールを設定できません", str(exc)))
+            await self._reply(ctx, embed=error_embed("報酬ロールを設定できません", str(exc)))
             return
         embed = success_embed(
             "報酬ロールを設定しました",
@@ -1069,7 +1106,7 @@ class Levels(commands.Cog):
             summary=f"Lv{reward.level} の報酬ロールを設定: <@&{role.id}>",
             detail={"level": reward.level, "role": f"<@&{role.id}>", "before": previous, "after": role.id},
         )
-        await ctx.send(embed=embed)
+        await self._reply(ctx, embed=embed)
 
     async def _reward_remove(self, ctx: commands.Context, level: int) -> None:
         """レベルに設定した報酬ロールを削除する。"""
@@ -1078,10 +1115,12 @@ class Levels(commands.Cog):
         try:
             removed = await levels_service.remove_reward(self.bot.db, ctx.guild.id, level)
         except ValueError as exc:
-            await ctx.send(embed=error_embed("報酬ロールを削除できません", str(exc)))
+            await self._reply(ctx, embed=error_embed("報酬ロールを削除できません", str(exc)))
             return
         if not removed:
-            await ctx.send(embed=info_embed("設定がありません", f"Lv{level} の報酬ロールは設定されていません。"))
+            await self._reply(
+                ctx, embed=info_embed("設定がありません", f"Lv{level} の報酬ロールは設定されていません。")
+            )
             return
         # 返信より先に記録する（送信が失敗しても更新の事実と実行者を残す）。
         await self.record_admin_action(
@@ -1091,7 +1130,7 @@ class Levels(commands.Cog):
             summary=f"Lv{level} の報酬ロールを削除",
             detail={"level": level},
         )
-        await ctx.send(embed=success_embed("報酬ロールを削除しました", f"Lv{level} の設定を削除しました。"))
+        await self._reply(ctx, embed=success_embed("報酬ロールを削除しました", f"Lv{level} の設定を削除しました。"))
 
     @group_command(
         levels_group,
@@ -1128,31 +1167,34 @@ class Levels(commands.Cog):
             return
         if kind == "add":
             if level is None or role is None:
-                await ctx.send(
+                await self._reply(
+                    ctx,
                     embed=error_embed(
                         "報酬ロールを設定できません",
                         "`type:add` には `level` と `role` が必要です。例: `/levels reward type:add level:5 role:@Lv5`",
-                    )
+                    ),
                 )
                 return
             await self._reward_add(ctx, level, role)
             return
         if kind == "remove":
             if level is None:
-                await ctx.send(
+                await self._reply(
+                    ctx,
                     embed=error_embed(
                         "報酬ロールを削除できません",
                         "`type:remove` には `level` が必要です。例: `/levels reward type:remove level:5`",
-                    )
+                    ),
                 )
                 return
             await self._reward_remove(ctx, level)
             return
-        await ctx.send(
+        await self._reply(
+            ctx,
             embed=error_embed(
                 "指定が正しくありません",
                 "`type` には `list`（一覧）・`add`（追加）・`remove`（削除）のいずれかを指定してください。",
-            )
+            ),
         )
 
     @group_command(
@@ -1192,7 +1234,7 @@ class Levels(commands.Cog):
         try:
             delta = levels_service.validate_xp_amount(abs(amount)) * (1 if amount >= 0 else -1)
         except ValueError as exc:
-            await ctx.send(embed=error_embed("XP を変更できません", str(exc)))
+            await self._reply(ctx, embed=error_embed("XP を変更できません", str(exc)))
             return
         before, after = await self._set_total_xp(ctx.guild.id, member.id, delta=delta)
         problems = await self._reward_after_edit(ctx.guild, member)
@@ -1211,7 +1253,7 @@ class Levels(commands.Cog):
             target_id=member.id,
             detail={"xp_before": before, "xp_after": after},
         )
-        await ctx.send(embed=embed, allowed_mentions=discord.AllowedMentions(users=True, everyone=False, roles=False))
+        await self._reply(ctx, embed, allowed_mentions=discord.AllowedMentions(users=True, everyone=False, roles=False))
 
     @group_command(
         levels_group, name="setxp", description="メンバーの XP を指定した値に置き換えます（報酬ロールも付与します）。"
@@ -1226,7 +1268,7 @@ class Levels(commands.Cog):
         try:
             target = levels_service.validate_xp_amount(amount)
         except ValueError as exc:
-            await ctx.send(embed=error_embed("XP を変更できません", str(exc)))
+            await self._reply(ctx, embed=error_embed("XP を変更できません", str(exc)))
             return
         before, after = await self._set_total_xp(ctx.guild.id, member.id, total=target)
         problems = await self._reward_after_edit(ctx.guild, member)
@@ -1245,7 +1287,7 @@ class Levels(commands.Cog):
             target_id=member.id,
             detail={"xp_before": before, "xp_after": after},
         )
-        await ctx.send(embed=embed, allowed_mentions=discord.AllowedMentions(users=True, everyone=False, roles=False))
+        await self._reply(ctx, embed, allowed_mentions=discord.AllowedMentions(users=True, everyone=False, roles=False))
 
     async def _set_total_xp(
         self,
@@ -1291,9 +1333,11 @@ class Levels(commands.Cog):
             "⚠️ XP のリセット",
             f"{target} を削除します。**元に戻せません。**\n"
             "ランキングの順位・レベルも消えます（報酬ロールは外しません）。\n"
-            "実行するには下の「リセットする」を押してください（押せるのは管理者だけです）。",
+            "実行するには下の「XP をリセット」を押してください（押せるのは管理者だけです）。",
         )
-        message = await ctx.send(embed=embed, view=LevelsResetView(self))
+        message = await self._reply(ctx, embed=embed, view=LevelsResetView(self))
+        if message is None:
+            return
         await view_state.save(
             self.bot.db,
             message_id=message.id,

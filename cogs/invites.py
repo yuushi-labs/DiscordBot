@@ -222,7 +222,7 @@ class InvitesResetView(discord.ui.View):
         super().__init__(timeout=None)
         self.cog = cog
 
-    @discord.ui.button(label="リセットする", style=discord.ButtonStyle.danger, custom_id="invites:reset:confirm")
+    @discord.ui.button(label="招待履歴をリセット", style=discord.ButtonStyle.danger, custom_id="invites:reset:confirm")
     async def confirm(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
         if not await ensure_action(interaction, "manage_guild", action_label="招待履歴のリセット"):
             return
@@ -922,7 +922,7 @@ class Invites(commands.Cog):
             "⚠️ 招待履歴のリセット",
             "このサーバーの招待履歴（参加記録と招待者ランキング）を削除します。**元に戻せません。**\n"
             "招待キャッシュと設定（ログ通知チャンネル・Fake 判定日数など）は残します。\n"
-            "実行するには下の「リセットする」を押してください（押せるのは「サーバー管理」権限を持つ人だけです）。",
+            "実行するには下の「招待履歴をリセット」を押してください（押せるのは「サーバー管理」権限を持つ人だけです）。",
         )
         view = InvitesResetView(self)
         message = await ctx.send(embed=embed, view=view, allowed_mentions=discord.AllowedMentions.none())
