@@ -214,6 +214,77 @@
   })();
 
   // 未保存の変更の表示と離脱警告（共有リスナーで切り離されたフォームの警告残りを防ぐ）、送信ボタンの二重押し防止。
+  // 送信の二重押し防止は未保存追跡の無いフォーム（検索・解除ボタンなど）にも共通でかける。
+  function submitButtons(form) {
+    return Array.prototype.slice.call(form.querySelectorAll('button[type="submit"], button:not([type]), input[type="submit"]'));
+  }
+
+  // 送信済みのフォームのボタンを無効にする。すでに無効化中のフォームなら false（2 回目の送信を止める）。
+  function lockSubmit(form, submitter) {
+    if (form.dataset.submitting === "1") {
+      return false;
+    }
+    var buttons = submitButtons(form);
+    var primary = submitter || null;
+    if (!primary) {
+      // Enter による暗黙送信などで submitter が取れないときは、最初の有効な送信ボタンを押された扱いにする。
+      for (var i = 0; i < buttons.length; i += 1) {
+        if (!buttons[i].disabled) {
+          primary = buttons[i];
+          break;
+        }
+      }
+    }
+    // 送信ボタンが無いフォームでも、form の印で 2 回目の submit を止める。
+    form.dataset.submitting = "1";
+    buttons.forEach(function (button) {
+      // もともと無効（権限が無い等）のボタンは触らない。戻すときも自分で無効にしたものだけを戻す。
+      if (button.disabled || button.dataset.submitting === "1") {
+        return;
+      }
+      button.dataset.submitting = "1";
+      if (button === primary && form.hasAttribute("data-dirty-form")) {
+        if (button.tagName === "INPUT") {
+          button.dataset.submittingLabel = button.value;
+          button.value = "保存しています…";
+        } else {
+          button.dataset.submittingLabel = button.textContent;
+          button.textContent = "保存しています…";
+        }
+      }
+      button.disabled = true;
+    });
+    return true;
+  }
+
+  // ブラウザの「戻る」（bfcache から復元されたときも pageshow が飛ぶ）で、無効にしたボタンと文言を必ず元へ戻す。
+  function unlockSubmit(root) {
+    var scope = root || document;
+    scope.querySelectorAll('[data-submitting="1"]').forEach(function (node) {
+      if (node.tagName === "FORM") {
+        delete node.dataset.submitting;
+        return;
+      }
+      node.disabled = false;
+      var label = node.dataset.submittingLabel;
+      if (label !== undefined && label !== null) {
+        if (node.tagName === "INPUT") {
+          node.value = label;
+        } else {
+          node.textContent = label;
+        }
+        delete node.dataset.submittingLabel;
+      }
+      delete node.dataset.submitting;
+    });
+  }
+  if (!window.__moriqSubmitRestoreBound) {
+    window.__moriqSubmitRestoreBound = true;
+    window.addEventListener("pageshow", function () {
+      unlockSubmit(document);
+    });
+  }
+
   if (!window.__moriqBeforeUnloadBound) {
     window.__moriqBeforeUnloadBound = true;
     window.addEventListener("beforeunload", function (event) {
@@ -255,19 +326,30 @@
       if (event.defaultPrevented) {
         return;
       }
-      var button = form.querySelector('button[type="submit"]');
-      if (button && button.dataset.submitting === "1") {
+      if (!lockSubmit(form, event.submitter || null)) {
         event.preventDefault();
         return;
-      }
-      if (button) {
-        button.dataset.submitting = "1";
-        button.disabled = true;
-        button.textContent = "保存しています…";
       }
       delete form.dataset.dirty;
       if (indicator) {
         indicator.hidden = true;
+      }
+    });
+  });
+
+  // 未保存の変更を追跡しないフォーム（検索フォーム・誤検知解除など）の二重送信も同様に止める。
+  // 確認ダイアログ付きのフォームは 1 回目の submit が preventDefault されるので、ここでは何もしない（OK 後の再送信で止める）。
+  document.querySelectorAll("form:not([data-dirty-form])").forEach(function (form) {
+    if (form.dataset.submitBound === "1") {
+      return;
+    }
+    form.dataset.submitBound = "1";
+    form.addEventListener("submit", function (event) {
+      if (event.defaultPrevented) {
+        return;
+      }
+      if (!lockSubmit(form, event.submitter || null)) {
+        event.preventDefault();
       }
     });
   });
