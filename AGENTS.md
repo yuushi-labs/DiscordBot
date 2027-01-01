@@ -13,6 +13,8 @@
 4. 本ファイル
 5. [`.agents/skills/discord-bot-dev/SKILL.md`](.agents/skills/discord-bot-dev/SKILL.md) — 実装手順・定石・落とし穴・テストのガードレール（エージェント向け。第 1 弾の受け入れ条件は `references/first-implementation.md`）
 6. `graphify-out/GRAPH_REPORT.md` — 編集前に影響範囲を確認する（生成元の SHA が `HEAD` と違う場合は参考扱いとし、最終確認は実コードで行う。`graph.json` が必要な場合は Actions の Artifact を取得するか `graphify extract . --code-only` で再生成）
+7. [`.agents/skills/discord-ui-design/SKILL.md`](.agents/skills/discord-ui-design/SKILL.md)（UI/UX を触るとき） — Discord の Embed / Button / Modal の設計ルール（表示階層・6 状態・破壊的操作・日本語文言）
+8. [`.agents/skills/ux-audit-heuristics/SKILL.md`](.agents/skills/ux-audit-heuristics/SKILL.md)（UI/UX を触るとき） — UI/UX 監査の統合チェック（Nielsen / Shneiderman / Path-First / WCAG 2.2 AA / 6 状態 / P0–P3 台帳）
 
 ---
 
