@@ -50,7 +50,8 @@
   --dark-ink: #ece5d8;
   --dark-ink-soft: #aea393;
   --dark-line: #3a342a;
-  --dark-field-line: #6f6656;
+  /* 暗所の入力欄・ボタンの境界も非テキストコントラスト 3:1 以上（入力欄 #1b1813 と面 #211d17 の両方に対して）。 */
+  --dark-field-line: #7b7263;
   --dark-line-strong: #7b7263;
   --dark-accent: #7fc4a0;
   --dark-accent-strong: #98d6b4;
@@ -532,7 +533,8 @@ input[type="checkbox"], input[type="radio"] { width: 24px; height: 24px; accent-
 .setup-hint { display: flex; flex-wrap: wrap; align-items: center; gap: 0.5rem; }
 .setup-hint > span { flex: 1 1 10rem; }
 .check { display: flex; align-items: flex-start; gap: 0.55rem; margin-top: 0.8rem; font-size: 0.9rem; min-height: var(--tap); }
-.check input { margin-top: 0.3rem; width: 24px; height: 24px; accent-color: var(--accent); }
+/* チェックボックスは狭い画面（375px など）でも 24px を下回らないよう縮めない。 */
+.check input { flex: 0 0 auto; margin-top: 0.3rem; width: 24px; height: 24px; accent-color: var(--accent); }
 
 .radio-cards { display: grid; gap: 0.6rem; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); }
 .radio-card {
@@ -777,6 +779,16 @@ details.details-inset > summary { color: var(--ink-soft); font-size: 0.85rem; }
 .login-brand { font-weight: 700; font-size: 1.1rem; margin-bottom: 0.8rem; }
 .dev-login { margin-top: 1.2rem; border-top: 1px solid var(--line); padding-top: 0.9rem; font-size: 0.86rem; }
 .dev-login summary { cursor: pointer; color: var(--ink-soft); margin-bottom: 0.6rem; }
+/* ログインできないときの案内（サーバーが見つからない場合）。 */
+.login-help { margin-top: 1rem; border-top: 1px solid var(--line); padding-top: 0.75rem; font-size: 0.86rem; text-align: left; }
+.login-help > summary { cursor: pointer; color: var(--ink-soft); }
+.login-help .plain-list { margin: 0 0 0.5rem; }
+.login-help .muted { margin: 0; }
+@media (max-width: 360px) {
+  .login-body { padding: 0.9rem; }
+  .login-card { padding: 1.6rem 1.1rem; }
+  .login-card h1 { font-size: 1.25rem; }
+}
 .theme-picker select {
   width: auto;
   min-height: var(--tap);

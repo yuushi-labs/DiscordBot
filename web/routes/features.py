@@ -70,6 +70,12 @@ FEATURE_GROUPS: tuple[tuple[str, tuple[dict[str, str], ...]], ...] = (
                 "desc": "スターを集めたメッセージの転載先と対象チャンネルを決めます。",
             },
             {
+                "key": "suggestions",
+                "icon": "📝",
+                "label": "匿名目安箱",
+                "desc": "匿名で投稿できる目安箱の投稿先チャンネルと、意見の一覧・対応ステータスを管理します。",
+            },
+            {
                 "key": "sticky",
                 "icon": "📌",
                 "label": "固定メッセージ",

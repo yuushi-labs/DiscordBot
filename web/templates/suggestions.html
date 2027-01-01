@@ -118,7 +118,7 @@
                 <option value="{{ st.value }}" {% if item.status == st.value %}selected{% endif %}>{{ st.label }}</option>
                 {% endfor %}
               </select>
-              <input type="text" name="note" maxlength="{{ max_note }}" value="{{ item.staff_note }}" placeholder="運営メモ（任意）" />
+              <input type="text" name="note" maxlength="{{ max_note }}" value="{{ item.staff_note }}" placeholder="運営メモ（任意）" aria-label="意見 #{{ item.id }} の運営メモ" />
               <button type="submit" class="secondary">更新</button>
             </form>
             {% else %}

@@ -82,12 +82,37 @@ def test_light_theme_contrast(foreground: str, background: str, minimum: float) 
         ("--dark-alert-error-ink", "--dark-alert-error-bg", 4.5),
         ("--dark-accent", "--dark-bg", 4.5),
         ("--dark-field-line", "--dark-input-bg", 3.0),
+        # 入力欄以外の面（カード・ボタン）に対しても 3:1 以上。
+        ("--dark-field-line", "--dark-surface", 3.0),
         ("--dark-line-strong", "--dark-surface", 3.0),
         ("--dark-dot-off", "--dark-surface", 3.0),
     ],
 )
 def test_dark_theme_contrast(foreground: str, background: str, minimum: float) -> None:
     assert _ratio(_token(foreground), _token(background)) >= minimum
+
+
+def test_check_input_keeps_its_size_in_narrow_flex_rows() -> None:
+    block = re.search(r"\.check input\s*\{([^}]*)\}", CSS)
+    assert block is not None
+    assert "flex: 0 0 auto" in block.group(1)
+
+
+def test_login_help_keeps_headline_intact_and_explains_missing_servers() -> None:
+    login_page = (TEMPLATES / "login.html").read_text(encoding="utf-8")
+    # 320px で「ダ / ッシュボード」と語の途中で折れないようにする。
+    assert '<span class="nowrap">ダッシュボード</span>' in login_page
+    assert "サーバーが見つからない場合" in login_page
+    for phrase in ("参加していない", "アカウント", "MANAGE_GUILD", "再読み込み", "ガイド"):
+        assert phrase in login_page, phrase
+    assert ".login-help {" in CSS
+
+
+def test_unlabeled_inputs_have_accessible_names() -> None:
+    suggestions = (TEMPLATES / "suggestions.html").read_text(encoding="utf-8")
+    assert 'aria-label="意見 #{{ item.id }} の運営メモ"' in suggestions
+    radar = (TEMPLATES / "radar.html").read_text(encoding="utf-8")
+    assert 'aria-label="{{ signal.label }} の重み"' in radar
 
 
 def test_focus_ring_is_thick_and_uses_a_contrasting_color() -> None:
