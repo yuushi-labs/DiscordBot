@@ -1,0 +1,202 @@
+name: Graphify
+
+# コードの依存グラフ（graphify-out/graph.json）と人間向けの GRAPH_REPORT.md を作り、
+# PR には変更の影響範囲をコメントする。
+# `--code-only` は tree-sitter の AST だけで解析するため LLM・API キーは不要で、
+# 標準の GITHUB_TOKEN だけで動く。
+on:
+  pull_request:
+    types: [opened, synchronize, reopened]
+  push:
+    branches: ["main"]
+    # main へ GRAPH_REPORT.md を自動コミットした push で再実行しない（ループ防止）。
+    paths-ignore:
+      - "graphify-out/**"
+  workflow_dispatch:
+
+# 同じブランチに続けて push したときは古い実行を打ち切る（レビュー待ちを詰まらせない）。
+concurrency:
+  group: graphify-${{ github.ref }}
+  cancel-in-progress: true
+
+# 既定は最小権限。ジョブごとに必要な権限だけ足す。
+permissions:
+  contents: read
+
+jobs:
+  graph:
+    name: コードグラフを作成
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - name: リポジトリを取得
+        uses: actions/checkout@v4
+      - name: uv をセットアップ
+        uses: astral-sh/setup-uv@v6
+        with:
+          python-version: "3.12"
+      - name: Graphify をインストール
+        run: |
+          uv tool install graphifyy==0.9.139
+          # uv tool の実行ファイル（~/.local/bin）を次のステップ以降の PATH に足す。
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+      - name: コードグラフを抽出（AST のみ・LLM 不要）
+        run: graphify extract . --code-only
+      - name: GRAPH_REPORT.md を生成（コミュニティ名は LLM なし）
+        run: graphify cluster-only . --no-viz --no-label
+      - name: グラフの概要をジョブのサマリへ
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          python3 - "$EVENT_NAME" >> "$GITHUB_STEP_SUMMARY" <<'PY'
+          import json
+          import sys
+
+          event = sys.argv[1]
+          with open("graphify-out/graph.json", encoding="utf-8") as f:
+              graph = json.load(f)
+
+          nodes = graph.get("nodes", [])
+          links = graph.get("links", [])
+          communities = {n.get("community") for n in nodes if n.get("community") is not None}
+
+          print("### 🕸️ Graphify コードグラフ")
+          print()
+          print(f"- トリガー: `{event}`")
+          print(f"- ノード: **{len(nodes):,}** / エッジ: **{len(links):,}** / コミュニティ: **{len(communities):,}**")
+          print("- 解析: `graphify extract . --code-only` + `graphify cluster-only . --no-viz --no-label`（AST のみ・LLM / API キー不要）")
+          print("- 成果物: `graphify-out`（14 日保存・`GRAPH_REPORT.md` / `graph.json` / `manifest.json` ほか）")
+          PY
+      - name: グラフを成果物として保存
+        uses: actions/upload-artifact@v4
+        with:
+          name: graphify-out
+          path: graphify-out/
+          if-no-files-found: error
+          retention-days: 14
+
+  impact:
+    name: PR の変更影響をコメント
+    needs: graph
+    # フォークからの PR はトークンが読み取り専用でコメントできないため動かさない。
+    if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      pull-requests: write
+    steps:
+      - name: リポジトリを取得
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: uv をセットアップ
+        uses: astral-sh/setup-uv@v6
+        with:
+          python-version: "3.12"
+      - name: Graphify をインストール
+        run: |
+          uv tool install graphifyy==0.9.139
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+      - name: コードグラフをダウンロード
+        uses: actions/download-artifact@v4
+        with:
+          name: graphify-out
+          path: graphify-out
+      - name: PR の変更影響レポートを作成
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          if ! graphify prs "$PR_NUMBER" > impact-output.txt 2>&1; then
+            echo "graphify prs が失敗しました:"
+            cat impact-output.txt
+            exit 1
+          fi
+          {
+            echo "### 🕸️ Graphify 変更影響レポート"
+            echo
+            echo "この PR がコードグラフ上でどこまで届くかの自動レポートです（AST のみ・LLM 不要）。"
+            echo
+            echo '```text'
+            cat impact-output.txt
+            echo '```'
+            echo
+            echo "_Graphify 0.9.139 / \`graphify extract . --code-only\` + \`graphify prs\`_"
+            echo
+            echo "(Pickle)"
+          } > impact.md
+          cat impact.md >> "$GITHUB_STEP_SUMMARY"
+      - name: PR にコメント（同じコメントを更新）
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          gh pr comment "$PR_NUMBER" --body-file impact.md --edit-last --create-if-none
+
+  commit-report:
+    name: GRAPH_REPORT.md を main にコミット
+    needs: graph
+    # main への push と main での手動実行だけ。PR からはコミットしない。
+    if: (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - name: リポジトリを取得（main）
+        uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+      - name: コードグラフをダウンロード
+        uses: actions/download-artifact@v4
+        with:
+          name: graphify-out
+          path: graphify-out
+      - name: メタデータヘッダーを GRAPH_REPORT.md に付ける
+        env:
+          SOURCE_SHA: ${{ github.sha }}
+        run: |
+          python3 - "$SOURCE_SHA" <<'PY'
+          from datetime import datetime, timezone
+          import sys
+          from pathlib import Path
+
+          sha = sys.argv[1]
+          path = Path("graphify-out/GRAPH_REPORT.md")
+          generated_at = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+          body = path.read_text(encoding="utf-8")
+          header = (
+              "<!-- graphify-report-meta\n"
+              f"source_commit: {sha}\n"
+              f"generated_at: {generated_at}\n"
+              "graphifyy_version: 0.9.139\n"
+              "-->\n\n"
+              f"> **Graphify メタデータ** — 生成元コミット: `{sha}` / 生成時刻 (UTC): `{generated_at}` / graphifyy: `0.9.139`\n"
+              "> 現在の `HEAD` がこの SHA と異なる場合は**参考扱い**とし、最終確認は実コードで行ってください。\n\n"
+          )
+          path.write_text(header + body, encoding="utf-8")
+          PY
+      - name: GRAPH_REPORT.md をコミットして push（変更があるときだけ）
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -f graphify-out/GRAPH_REPORT.md
+          if git diff --cached --quiet; then
+            echo "GRAPH_REPORT.md に変更はないためコミットしません。"
+            exit 0
+          fi
+          git commit -m "docs(graphify): GRAPH_REPORT.md を更新"
+          if git push origin HEAD:main; then
+            exit 0
+          fi
+          echo "::warning title=Graphify::main への push に失敗しました。rebase して 1 回だけ再試行します。"
+          if git pull --rebase origin main && git push origin HEAD:main; then
+            exit 0
+          fi
+          git rebase --abort 2>/dev/null || true
+          echo "::warning title=Graphify::GRAPH_REPORT.md を main にコミットできませんでした（ブランチ保護など）。強制 push はしません。Actions の Artifact を参照してください。"
+          exit 0

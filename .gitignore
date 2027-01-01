@@ -38,3 +38,7 @@ htmlcov/
 
 # === PR 本文などの一時ファイル ===
 pr-body*.md
+
+# === Graphify 生成物（REPORT のみ追跡） ===
+graphify-out/*
+!graphify-out/GRAPH_REPORT.md
