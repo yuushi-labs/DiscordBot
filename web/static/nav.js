@@ -7,6 +7,8 @@
 
   var CACHE_LIMIT = 12;
   var CACHE_TTL_MS = 15000;
+  // 取得がこの時間内に終わらないときは待ち続けず、通常の画面遷移へ切り替える。
+  var FETCH_TIMEOUT_MS = 8000;
   var cache = new Map();
   var inflight = new Map();
   var navSeq = 0;
@@ -164,6 +166,23 @@
     }, Promise.resolve());
   }
 
+  function fetchWithTimeout(url, options) {
+    var controller = typeof AbortController === "function" ? new AbortController() : null;
+    var timer = null;
+    var timeout = new Promise(function (_, reject) {
+      timer = setTimeout(function () {
+        if (controller) {
+          controller.abort();
+        }
+        reject(new Error("timeout"));
+      }, FETCH_TIMEOUT_MS);
+    });
+    var request = fetch(url, controller ? Object.assign({}, options, { signal: controller.signal }) : options);
+    return Promise.race([request, timeout]).finally(function () {
+      clearTimeout(timer);
+    });
+  }
+
   function prefetch(href) {
     if (!canHandle(href)) {
       return Promise.resolve(null);
@@ -176,7 +195,7 @@
     if (inflight.has(key)) {
       return inflight.get(key);
     }
-    var request = fetch(url.href, {
+    var request = fetchWithTimeout(url.href, {
       credentials: "same-origin",
       headers: { Accept: "text/html" },
       redirect: "follow"
@@ -239,6 +258,51 @@
     }
   }
 
+  // 差し替え後もサーバー切替が今のセクション（settings / analytics など）を保つよう、
+  // 切替先リンクのパスの末尾を今開いているセクションへ付け替える。
+  var SERVER_SECTION_RE = /^\/guilds\/([^/]+)\/([^/]+)\/?$/;
+
+  function updateServerSwitcher(pathname) {
+    var current = SERVER_SECTION_RE.exec(pathname);
+    if (!current) {
+      return;
+    }
+    var section = current[2];
+    var links = document.querySelectorAll(".server-list a[href]");
+    for (var i = 0; i < links.length; i += 1) {
+      var link = links[i];
+      var url;
+      try {
+        url = new URL(link.getAttribute("href"), window.location.origin);
+      } catch (error) {
+        continue;
+      }
+      var target = SERVER_SECTION_RE.exec(url.pathname);
+      if (!target) {
+        continue;
+      }
+      url.pathname = "/guilds/" + target[1] + "/" + section;
+      link.setAttribute("href", url.pathname + url.search);
+    }
+  }
+
+  function setBusy(busy) {
+    var main = document.getElementById("main-content");
+    if (main) {
+      if (busy) {
+        main.setAttribute("aria-busy", "true");
+        main.classList.add("nav-busy");
+      } else {
+        main.removeAttribute("aria-busy");
+        main.classList.remove("nav-busy");
+      }
+    }
+    var indicator = document.querySelector("[data-nav-progress]");
+    if (indicator) {
+      indicator.hidden = !busy;
+    }
+  }
+
   function applyPage(page, push) {
     if (!page) {
       return false;
@@ -256,6 +320,8 @@
     }
     var pathname = page.url.split("?")[0];
     updateActiveLinks(pathname);
+    updateServerSwitcher(pathname);
+    setBusy(false);
     currentPath = page.url;
     if (push) {
       historyIdx += 1;
@@ -285,15 +351,23 @@
       if (cached) {
         return applyPage(cached, push) ? "ok" : "full";
       }
+      setBusy(true);
       return prefetch(url.href).then(function (page) {
         if (seq !== navSeq) {
           return "stale";
         }
         if (!page) {
+          // タイムアウト・通信エラー・リダイレクトのときは、通常の画面遷移へ戻す。
+          setBusy(false);
           window.location.href = url.href;
           return "full";
         }
-        return applyPage(page, push) ? "ok" : "full";
+        if (!applyPage(page, push)) {
+          setBusy(false);
+          window.location.href = url.href;
+          return "full";
+        }
+        return "ok";
       });
     });
   }
