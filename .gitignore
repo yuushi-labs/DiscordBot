@@ -38,3 +38,6 @@ htmlcov/
 
 # === PR 本文などの一時ファイル ===
 pr-body*.md
+
+# === Graphify（コードグラフの出力） ===
+graphify-out/
