@@ -36,7 +36,7 @@ def test_step1_embed_states_prerequisites_and_visibility():
     text = f"{embed.description or ''}\n" + _labels(embed)
     assert "サーバーの管理権限" in text
     assert "7ページ" in text
-    assert "保存するまで反映されません" in text
+    assert "保存ボタンで反映されます" in text
     assert "実行した人だけに表示されます" in text
     assert "全員に見えます" in text
 

@@ -35,7 +35,7 @@ def _preset_line(preset: str | None) -> str:
 def step1_embed(draft: dict[str, Any]) -> discord.Embed:
     embed = info_embed(
         "Page 1 / 7 — 基本（プリセット・お試し・返信の表示）",
-        "`/setup` にはサーバーの管理権限が必要です。まず運用の厳しさを選んでください。選んだ内容はあとからこのページや完了ページで変更でき、全7ページの最後のページで保存するまで反映されません。",
+        "`/setup` にはサーバーの管理権限が必要です。まず運用の厳しさを選んでください。選んだ内容はあとからこのページや完了ページで変更でき、基本設定は全7ページの最後のページの保存ボタンで反映されます。",
     )
     field(embed, "プリセット", _preset_line(draft.get("preset")), inline=False)
     field(

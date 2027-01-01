@@ -93,7 +93,7 @@ class Setup(commands.Cog):
             embed, view = step1_embed(draft), Step1View(self.bot, preset=None)
         # 先に View なしで送信し、セッションを保存してから操作を有効にする。
         if interaction is not None:
-            message = await interaction.followup.send(embed=embed, ephemeral=True)
+            message = await interaction.followup.send(embed=embed, ephemeral=True, wait=True)
         else:
             message = await ctx.send(embed=embed)
         await setup_sessions.create(self.bot.db, message_id=message.id, guild_id=ctx.guild.id, step=step, draft=draft)
