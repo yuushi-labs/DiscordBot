@@ -45,7 +45,7 @@
           <li>ログイン中の Discord アカウントが、管理者権限を持つアカウントと違う</li>
           <li>そのサーバーで「管理者（ADMINISTRATOR）」または「サーバー管理（MANAGE_GUILD）」権限がない</li>
         </ul>
-        <p class="muted small">心当たりがある場合は <a href="/login{% if next_path and next_path != '/' %}?next={{ next_path|urlencode }}{% endif %}">再読み込み</a> するか、<a href="https://github.com/yuushi-labs/DiscordBot/blob/main/web/README.md#認証discord-oauth2" target="_blank" rel="noopener">ログインのガイド</a> を確認してください。</p>
+        <p class="muted small">心当たりがある場合は <a href="/login{% if next_path and next_path != '/' %}?next={{ next_path|urlencode }}{% endif %}">再読み込み</a> するか、<a href="https://moriq.tkit.fyi/guide/" target="_blank" rel="noopener">ログインのガイド</a> を確認してください。</p>
       </details>
       {% else %}
       <p class="alert alert-warn" role="status">
