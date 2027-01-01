@@ -10,6 +10,8 @@
 from __future__ import annotations
 
 import asyncio
+import re
+from pathlib import Path
 from urllib.parse import unquote
 
 import pytest
@@ -46,6 +48,7 @@ from .test_web import (  # noqa: F401
 )
 
 GUILD = GOOD_GUILD
+ROOT = Path(__file__).resolve().parents[1]
 
 
 def _channel(channel_id: int, name: str, *, private: bool = False, nsfw: bool = False, restricted: bool = False):
@@ -264,11 +267,26 @@ def test_feature_index_groups_all_screens(seeded, snapshot):  # noqa: F811
             "防衛レーダー",
             "統計カウンター",
             "招待トラッカー",
+            "匿名目安箱",
         ):
             assert label in page.text, label
             assert f'href="/guilds/{GUILD}/' in page.text
         # 荒らし対策の状況へも移動できる。
         assert f'href="/guilds/{GUILD}/antiraid"' in page.text
+
+
+def test_feature_index_lists_every_screen_in_the_feature_tabs() -> None:
+    """機能設定のサブタブ（`_feature_tabs.html`）の全画面が索引（FEATURE_GROUPS）にある。"""
+    from web.routes.features import FEATURE_GROUPS
+
+    tabs = (ROOT / "web" / "templates" / "_feature_tabs.html").read_text(encoding="utf-8")
+    tab_keys = re.findall(r'href="/guilds/\{\{ guild\.id \}\}/([a-z]+)"', tabs)
+    index_keys = [item["key"] for _, items in FEATURE_GROUPS for item in items]
+    assert tab_keys
+    assert len(tab_keys) == len(set(tab_keys))
+    assert set(tab_keys) == set(index_keys)
+    assert "suggestions" in tab_keys
+    assert "suggestions" in index_keys
 
 
 def test_antiraid_status_page_shows_lockdown_and_allowlists(seeded, snapshot):  # noqa: F811

@@ -17,7 +17,7 @@
   <body class="login-body">
     <a class="skip-link" href="#main-content">本文へスキップ</a>
     <main class="login-card" id="main-content" tabindex="-1">
-      <h1 class="login-brand"><span class="brand-mark" aria-hidden="true">🌿</span> Moriq ダッシュボード</h1>
+      <h1 class="login-brand"><span class="brand-mark" aria-hidden="true">🌿</span> Moriq <span class="nowrap">ダッシュボード</span></h1>
       <p class="lead">サーバーの管理・荒らし対策・チケット・抽選・統計を、スマホからも操作できます。</p>
 
       {% if error %}
@@ -38,6 +38,15 @@
       <a class="button button-primary button-block" href="/auth/login{% if next_path and next_path != '/' %}?next={{ next_path|urlencode }}{% endif %}">Discord でログイン</a>
       {% if next_path and next_path != '/' %}<p class="muted small">ログイン後、開こうとしていたページ（{{ next_path }}）に戻ります。</p>{% endif %}
       <p class="muted small">管理者（ADMINISTRATOR）またはサーバー管理（MANAGE_GUILD）権限を持つサーバーだけが表示されます。</p>
+      <details class="login-help">
+        <summary>サーバーが見つからない場合</summary>
+        <ul class="plain-list tight">
+          <li>Moriq の Bot がまだそのサーバーに参加していない</li>
+          <li>ログイン中の Discord アカウントが、管理者権限を持つアカウントと違う</li>
+          <li>そのサーバーで「管理者（ADMINISTRATOR）」または「サーバー管理（MANAGE_GUILD）」権限がない</li>
+        </ul>
+        <p class="muted small">心当たりがある場合は <a href="/login{% if next_path and next_path != '/' %}?next={{ next_path|urlencode }}{% endif %}">再読み込み</a> するか、<a href="https://github.com/yuushi-labs/DiscordBot/blob/main/web/README.md#認証discord-oauth2" target="_blank" rel="noopener">ログインのガイド</a> を確認してください。</p>
+      </details>
       {% else %}
       <p class="alert alert-warn" role="status">
         Discord のログイン設定がまだ済んでいません。サーバーの管理者は下の「設定の詳細」を確認してください。

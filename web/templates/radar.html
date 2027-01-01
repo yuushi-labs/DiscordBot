@@ -96,7 +96,7 @@
           <tr>
             <td data-label="シグナル">{{ signal.label }}</td>
             <td data-label="カテゴリ">{{ signal.category }}</td>
-            <td data-label="重み"><input type="number" name="signal_{{ signal.key }}_weight" min="0" max="{{ max_signal_weight }}" value="{{ signal.weight }}" {% if not can_manage %}disabled{% endif %} /></td>
+            <td data-label="重み"><input type="number" name="signal_{{ signal.key }}_weight" min="0" max="{{ max_signal_weight }}" value="{{ signal.weight }}" aria-label="{{ signal.label }} の重み" {% if not can_manage %}disabled{% endif %} /></td>
             <td data-label="使う"><label class="cell-check"><input type="checkbox" name="signal_{{ signal.key }}_enabled" value="1" {{ 'checked' if signal.enabled }} {% if not can_manage %}disabled{% endif %} /><span class="visually-hidden">{{ signal.label }} を使う</span></label></td>
             <td data-label="説明" class="muted small">{{ signal.description }}</td>
           </tr>
