@@ -770,7 +770,7 @@
 | `/radar queue` | ハイブリッド | `manage_guild` or 管理者 | 要確認キュー（未対応・最大 10 件）と根拠を表示 | なし |
 | `/radar preset` | ハイブリッド | `manage_guild` or 管理者 | プリセットを切り替える（`loose` / `standard` / `strict`） | `preset` |
 | `/radar shadow` | ハイブリッド | `manage_guild` or 管理者 | シャドウ運用（自動処置なし）を ON / OFF | `state`（`on` / `off`） |
-| `/radar band` | ハイブリッド | `manage_guild` or 管理者 | バンド（低 / 中 / 高）のしきい値・動作・時間・自動解除・Mod 承認・有効/無効を変更（`preset` は `custom` になる） | `band` `threshold` `action` `duration_minutes` `auto_release` `require_mod_approval` `enabled` |
+| `/radar band` | ハイブリッド | `manage_guild` or 管理者 | バンド（低 / 中 / 高）のしきい値・動作・時間・自動解除・Mod 承認・有効/無効を変更（`preset` は `custom` になる） | `band`（スラッシュは `low` / `mid` / `high` の選択式。プレフィックスでは 低 / 中 / 高 も可） `threshold` `action` `duration_minutes` `auto_release` `require_mod_approval` `enabled` |
 | `/radar network status` | ハイブリッド | 管理者/Mod ロール以上 | 共有ネットワーク（第 2 弾）の受信/送信・自ギルド発信件数・保留異議・直近 14 日トライアル集計を表示 | なし |
 | `/radar network optin` | ハイブリッド | 管理者/Mod ロール以上 | 共有ネットワークの受信 / 送信に明示同意（ON） | `mode`（`subscribe` / `publish` / `both`） |
 | `/radar network optout` | ハイブリッド | 管理者/Mod ロール以上 | 共有ネットワークの受信 / 送信を解除（OFF。送信解除で自ギルド発信を即時撤回） | `mode`（`subscribe` / `publish` / `both`） |
