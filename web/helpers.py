@@ -68,6 +68,7 @@ WEIGHT_LABELS = {
 
 # Bot 招待 URL で求める権限（管理・荒らし対策・チケット・抽選などに必要なもの）。
 # 管理者（Administrator）は要求しない。
+# 公式サイト（moriq.tkit.fyi）の招待リンクと同じ値（1409571876086・20 権限）に揃える。
 INVITE_PERMISSIONS = sum(
     (
         1 << 1,  # KICK_MEMBERS
@@ -84,8 +85,11 @@ INVITE_PERMISSIONS = sum(
         1 << 16,  # READ_MESSAGE_HISTORY
         1 << 17,  # MENTION_EVERYONE
         1 << 18,  # USE_EXTERNAL_EMOJIS
+        1 << 24,  # MOVE_MEMBERS
         1 << 28,  # MANAGE_ROLES
         1 << 29,  # MANAGE_WEBHOOKS
+        1 << 35,  # CREATE_PUBLIC_THREADS
+        1 << 38,  # SEND_MESSAGES_IN_THREADS
         1 << 40,  # MODERATE_MEMBERS
     )
 )

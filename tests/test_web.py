@@ -543,6 +543,8 @@ def test_build_invite_url_uses_client_id_and_reasonable_permissions():
     assert "disable_guild_select=true" in url
     # 管理者（Administrator）は要求しない。
     assert INVITE_PERMISSIONS & (1 << 3) == 0
+    # 公式サイト（moriq.tkit.fyi）の招待リンクと同じ値に揃える（20 権限）。
+    assert INVITE_PERMISSIONS == 1409571876086
 
 
 def test_all_pages_render_after_login(seeded):
