@@ -35,7 +35,7 @@ def _preset_line(preset: str | None) -> str:
 def step1_embed(draft: dict[str, Any]) -> discord.Embed:
     embed = info_embed(
         "Page 1 / 7 — 基本（プリセット・お試し・返信の表示）",
-        "まず運用の厳しさを選んでください。選んだ内容はあとからこのページや完了ページで変更できます。",
+        "`/setup` にはサーバーの管理権限が必要です。まず運用の厳しさを選んでください。選んだ内容はあとからこのページや完了ページで変更でき、基本設定は全7ページの最後のページの保存ボタンで反映されます。",
     )
     field(embed, "プリセット", _preset_line(draft.get("preset")), inline=False)
     field(
@@ -53,6 +53,14 @@ def step1_embed(draft: dict[str, Any]) -> discord.Embed:
             else "OFF（返信はチャンネルの全員に表示）"
         )
         + "\n`.!` プレフィックスでの実行は、Discord の仕様上いつでも全員に表示されます。",
+        inline=False,
+    )
+    field(
+        embed,
+        "この画面の表示範囲",
+        "スラッシュ（`/setup`）で開いた場合は実行した人だけに表示されます。"
+        "`.!setup`（プレフィックス）で開いた場合はチャンネルの全員に見えます。"
+        "管理者ロールやAI判定のしきい値などが表示されるため、公開チャンネルでの実行には注意してください。",
         inline=False,
     )
     return embed
@@ -240,6 +248,14 @@ def completion_embed(
             "下の「🌐 Web で開く」からも開けます（Discord でログイン）。",
             inline=False,
         )
+    field(
+        embed,
+        "この画面の表示範囲",
+        "スラッシュ（`/setup`）で開いた場合は実行した人だけに表示されます。"
+        "`.!setup`（プレフィックス）で開いた場合はチャンネルの全員に見えます。"
+        "管理者ロールやAI判定のしきい値などが表示されるため、公開チャンネルでの実行には注意してください。",
+        inline=False,
+    )
     return embed
 
 

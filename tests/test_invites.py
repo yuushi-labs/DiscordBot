@@ -949,6 +949,60 @@ async def test_cog_on_ready_and_guild_join_refresh_only_enabled(db) -> None:
     assert [item.code for item in await invites_service.list_cache(db, OTHER_GUILD)] == ["bbb"]
 
 
+async def test_cog_on_guild_join_sends_setup_guidance_even_when_tracker_off(db) -> None:
+    channel = _PrivateChannel(channel_id=9300)
+    guild = FakeGuild(channels=[channel], guild_id=OTHER_GUILD)
+    guild.system_channel = channel  # type: ignore[attr-defined]
+    guild.text_channels = [channel]  # type: ignore[attr-defined]
+    cog, _ = _cog(db, guild)
+
+    await cog.on_guild_join(guild)  # type: ignore[arg-type]
+
+    assert guild.invites.await_count == 0  # トラッカー OFF の更新はしない
+    assert len(channel.sent) == 1
+    embed = channel.sent[0][1]["embed"]
+    text = _text(embed)
+    assert "/setup" in text
+    assert "7ページ" in text
+    assert "お試し監視" in text
+
+
+async def test_cog_on_guild_join_guidance_falls_back_to_writable_channel(db) -> None:
+    system_channel = _PrivateChannel(channel_id=9301)
+    fallback = _PrivateChannel(channel_id=9302)
+    guild = FakeGuild(channels=[system_channel, fallback], guild_id=OTHER_GUILD)
+    guild.system_channel = system_channel  # type: ignore[attr-defined]
+    guild.text_channels = [system_channel, fallback]  # type: ignore[attr-defined]
+
+    system_channel.permissions_for = lambda _member: SimpleNamespace(  # type: ignore[method-assign]
+        view_channel=True, send_messages=False, embed_links=False
+    )
+    fallback.permissions_for = lambda _member: SimpleNamespace(  # type: ignore[method-assign]
+        view_channel=True, send_messages=True, embed_links=True
+    )
+    cog, _ = _cog(db, guild)
+
+    await cog.on_guild_join(guild)  # type: ignore[arg-type]
+
+    assert system_channel.sent == []
+    assert len(fallback.sent) == 1
+
+
+async def test_cog_on_guild_join_guidance_skips_when_bot_cannot_view(db) -> None:
+    channel = _PrivateChannel(channel_id=9303)
+    guild = FakeGuild(channels=[channel], guild_id=OTHER_GUILD)
+    guild.system_channel = channel  # type: ignore[attr-defined]
+    guild.text_channels = [channel]  # type: ignore[attr-defined]
+    channel.permissions_for = lambda _member: SimpleNamespace(  # type: ignore[method-assign]
+        view_channel=False, send_messages=True, embed_links=True
+    )
+    cog, _ = _cog(db, guild)
+
+    await cog.on_guild_join(guild)  # type: ignore[arg-type]
+
+    assert channel.sent == []
+
+
 async def test_cog_refresh_cache_reports_failure_reasons(db) -> None:
     guild = FakeGuild(manage_guild=False)
     cog, _ = _cog(db, guild)

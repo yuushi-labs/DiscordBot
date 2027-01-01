@@ -887,6 +887,19 @@ def test_overview_notes_that_dm_is_a_reference(bot):
     assert "コマンドリファレンス" not in guild_usage
 
 
+def test_overview_guides_first_run_to_setup(bot):
+    genre = help_cog.GENRE_BY_KEY["overview"]
+    usage = next(
+        embed_field.value
+        for embed_field in help_cog.build_genre_embed(bot, genre, 1, help_cog.Viewer(is_admin=True)).fields
+        if embed_field.name == "使い方"
+    )
+    assert "`/setup`" in usage
+    assert "7ページ" in usage
+    assert "基本設定は最後のページの保存ボタンで反映" in usage
+    assert "お試し監視は初期ON" in usage
+
+
 def test_overview_lists_prefix_only_shortcuts(bot):
     """スラッシュにないグループも `.!backup` 等として目次で見つけられる。"""
     embed = help_cog.build_genre_embed(bot, help_cog.GENRE_BY_KEY["overview"], 1, help_cog.Viewer(is_admin=True))
