@@ -35,7 +35,8 @@
 {% set ticket_ratio = (data.tickets.closed / data.tickets.total * 100) if data.tickets.total else 0 %}
 <section class="card">
   <h2>比率で見る（{{ days }}日）</h2>
-  <ul class="bar-list">
+  {% if data.detections_total or command_total or data.tickets.total %}
+  <ul class="bar-list" role="list">
     <li>
       <span class="bar-label">誤検知解除率</span>
       <span class="bar-track"><span class="bar-fill alt" data-bar-width="{{ released_ratio | round(1) }}"></span></span>
@@ -53,10 +54,14 @@
     </li>
   </ul>
   <p class="muted small">検知のうち誤検知として解除した割合が高いほど、検知が厳しすぎる可能性があります（厳しさ設定を「ゆるめ」に）。</p>
+  {% else %}
+  <p class="empty">この期間（直近 {{ days }} 日）の統計データはまだありません。検知・コマンド実行・チケットの記録が入ると、ここに比率が表示されます。</p>
+  {% endif %}
 </section>
 
 <section class="card">
   <h2>日別の検知件数</h2>
+  {% if data.detections_total %}
   <p class="muted small">
     スマホでは「直近 7 日」「直近 30 日」が見やすいです（90 日は横にスクロールできます）。
     正確な数値は下の「数値を表で見る」から確認できます。
@@ -64,9 +69,11 @@
   {# 狭い画面では柱と日付軸を同じ幅の箱に入れて一緒に横スクロールさせる（軸だけ動かないと対応が分からなくなる）。 #}
   <div class="chart-scroll">
     <div class="chart-inner" data-chart-min-width="{{ data.detections | length * 6 }}">
-      <div class="chart" role="list" aria-label="日別の検知件数（各柱にフォーカスすると値を読み上げます）" aria-describedby="chart-summary">
+      {# 棒 1 本ずつは Tab で止めない（90 日分で 90 個の停止点になりキーボード操作を塞ぐため）。
+         グラフ全体を 1 つの画像として期間・合計・最多日の要約を読み上げ、各日の数値は下の表で読めるようにする。 #}
+      <div class="chart" role="img" aria-label="日別の検知件数の棒グラフ（直近 {{ days }} 日）。合計 {{ data.detections_total }} 件、最も多い日は {{ peak_day }} の {{ peak_total }} 件、誤検知解除は合計 {{ data.detections_released }} 件" aria-describedby="chart-summary">
         {% for item in data.detections %}
-        <div class="chart-col" role="listitem" tabindex="0" aria-label="{{ item.day }}: 検知 {{ item.total }} 件 / 解除 {{ item.released }} 件" title="{{ item.day }}: 検知 {{ item.total }} 件 / 解除 {{ item.released }} 件">
+        <div class="chart-col" aria-hidden="true" title="{{ item.day }}: 検知 {{ item.total }} 件 / 解除 {{ item.released }} 件">
           <div class="bar" data-bar-height="{{ (item.total / peak * 100) | round(1) }}">
             {% if item.total and item.released %}<div class="bar-released" data-bar-height="{{ (item.released / item.total * 100) | round(1) }}"></div>{% endif %}
           </div>
@@ -89,10 +96,11 @@
   </div>
   <p class="muted small" id="chart-summary">
     <span class="legend legend-total"></span>検知　<span class="legend legend-released"></span>誤検知解除。
-    合計 {{ data.detections_total }} 件（誤検知解除 {{ data.detections_released }} 件）。各日の数値は下の表でも確認できます。
+    合計 {{ data.detections_total }} 件（誤検知解除 {{ data.detections_released }} 件）。
+    同じ数値は下の表（「数値を表で見る」。Tab で移動し、Enter または Space で開けます）でも確認できます。
   </p>
-  <details class="details-inset">
-    <summary>数値を表で見る（スマホはこちらがおすすめ）</summary>
+  <details class="details-inset" id="chart-data-table">
+    <summary>数値を表で見る（スマホ・キーボードはこちらがおすすめ）</summary>
     <div class="table-wrap">
       <table class="table table-mid">
         <thead><tr><th>日付</th><th>検知</th><th>解除</th></tr></thead>
@@ -104,13 +112,17 @@
       </table>
     </div>
   </details>
+  {% else %}
+  <p class="empty">この期間（直近 {{ days }} 日）の統計データはまだありません。検知が記録されると、ここに日別の検知件数のグラフと数値表が表示されます。</p>
+  <p class="muted small">期間は画面上部の「直近 7 日」「直近 30 日」「直近 90 日」から選べます。検知は荒らし対策が動いたときに記録されます。</p>
+  {% endif %}
 </section>
 
 <div class="split">
   <section class="card">
     <h2>処罰の内訳</h2>
     {% if data.punishments %}
-    <ul class="bar-list">
+    <ul class="bar-list" role="list">
       {% for item in data.punishments %}
       <li>
         <span class="bar-label">{{ punishment_labels.get(item.action, detection_action_label(item.action)) }}</span>
@@ -127,7 +139,7 @@
   <section class="card">
     <h2>検知のきっかけ</h2>
     {% if data.rules %}
-    <ul class="bar-list">
+    <ul class="bar-list" role="list">
       {% set rule_peak = data.rules[0].total or 1 %}
       {% for item in data.rules %}
       <li>

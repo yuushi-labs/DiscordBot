@@ -1,6 +1,16 @@
 {% extends "base.html" %}
 {% block title %}ログ・運用{% endblock %}
 {% block content %}
+{# 0 件のときの導線。絞り込み（検索・期間・種別）のうち外せるものだけリンクにする。 #}
+{% macro empty_filter_links(guild_id, active_kind, period, search) -%}
+{% if period or search or active_kind != 'all' %}
+<p class="muted small">
+  {% if period %}<a class="button button-small" href="/guilds/{{ guild_id }}/logs?mode={{ active_kind }}&amp;days=0{% if search %}&amp;q={{ search|urlencode }}{% endif %}">全期間で見る</a>{% endif %}
+  {% if search %}<a class="button button-small" href="/guilds/{{ guild_id }}/logs?mode={{ active_kind }}&amp;days={{ period }}">検索を消す</a>{% endif %}
+  {% if active_kind != 'all' %}<a class="button button-small" href="/guilds/{{ guild_id }}/logs?mode=all&amp;days={{ period }}{% if search %}&amp;q={{ search|urlencode }}{% endif %}">すべての種別を見る</a>{% endif %}
+</p>
+{% endif %}
+{%- endmacro %}
 <section class="hero">
   <div>
     <h1>ログ・運用管理</h1>
@@ -114,7 +124,12 @@
     </table>
   </div>
   {% else %}
-  <p class="muted">{% if search %}このキーワードに合う検知ログはありません。{% elif period %}この期間の検知ログはありません。{% else %}まだ検知ログがありません。荒らし対策が動くとここに表示されます。{% endif %}</p>
+  <p class="empty">
+    {% if search %}このキーワードに合う検知ログはありません。{% if period %}検索語を消すか、期間を全期間にすると見つかることがあります。{% endif %}
+    {% elif period %}この期間（直近 {{ period }} 日）の検知ログはありません。期間を全期間にすると、それ以前の記録も確認できます。
+    {% else %}まだ検知ログがありません。荒らし対策が動くとここに表示されます。{% endif %}
+  </p>
+  {{ empty_filter_links(guild.id, active_kind, period, search) }}
   {% endif %}
   {% if has_prev or has_next %}
   <nav class="pager" aria-label="検知ログのページ送り">
@@ -134,6 +149,7 @@
 <section class="card">
   <h2>処罰履歴</h2>
   {% if punishments %}
+  <p class="muted small">{% if punishments_total > punishments | length %}全 {{ punishments_total }} 件のうち、新しい {{ recent_limit }} 件までを表示しています。{% else %}新しい順に全 {{ punishments_total }} 件を表示しています。{% endif %}</p>
   <ul class="plain-list">
     {% for item in punishments %}
     <li>
@@ -145,7 +161,12 @@
     {% endfor %}
   </ul>
   {% else %}
-  <p class="muted">{% if search %}このキーワードに合う処罰履歴はありません。{% else %}まだ処罰履歴がありません。{% endif %}</p>
+  <p class="empty">
+    {% if search %}このキーワードに合う処罰履歴はありません。{% if period %}検索語を消すか、期間を全期間にすると見つかることがあります。{% endif %}
+    {% elif period %}この期間（直近 {{ period }} 日）の処罰履歴はありません。期間を全期間にすると、それ以前の記録も確認できます。
+    {% else %}まだ処罰履歴がありません。{% endif %}
+  </p>
+  {{ empty_filter_links(guild.id, active_kind, period, search) }}
   {% endif %}
 </section>
 {% endif %}
@@ -154,6 +175,7 @@
 <section class="card">
   <h2>ダッシュボードからの設定変更履歴</h2>
   {% if audit %}
+  <p class="muted small">{% if audit_total > audit | length %}全 {{ audit_total }} 件のうち、新しい {{ recent_limit }} 件までを表示しています。{% else %}新しい順に全 {{ audit_total }} 件を表示しています。{% endif %}</p>
   <div class="table-wrap">
     <table class="table table-cards">
       <thead><tr><th>日時</th><th>操作した人</th><th>操作</th><th>内容</th></tr></thead>
@@ -170,7 +192,12 @@
     </table>
   </div>
   {% else %}
-  <p class="muted">{% if search %}このキーワードに合う変更履歴はありません。{% else %}まだダッシュボードからの変更はありません。{% endif %}</p>
+  <p class="empty">
+    {% if search %}このキーワードに合う変更履歴はありません。{% if period %}検索語を消すか、期間を全期間にすると見つかることがあります。{% endif %}
+    {% elif period %}この期間（直近 {{ period }} 日）の設定変更の履歴はありません。期間を全期間にすると、それ以前の記録も確認できます。
+    {% else %}まだダッシュボードからの変更はありません。{% endif %}
+  </p>
+  {{ empty_filter_links(guild.id, active_kind, period, search) }}
   {% endif %}
 </section>
 {% endif %}

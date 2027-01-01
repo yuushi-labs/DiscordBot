@@ -107,7 +107,12 @@ def create_router(deps: WebDeps) -> APIRouter:
             "age_seconds": status["age_seconds"],
             "latency_ms": status["latency_ms"],
         }
-        peak = max((item["total"] for item in data["detections"]), default=0) or 1
+        peak_total = max((item["total"] for item in data["detections"]), default=0)
+        # グラフ全体の読み上げ用に、最多の日とその件数を渡す（0 件のときは空状態を出すので使わない）。
+        peak_item = (
+            next((item for item in data["detections"] if item["total"] == peak_total), None) if peak_total else None
+        )
+        peak = peak_total or 1
         punishment_total = sum(item["total"] for item in data["punishments"]) or 1
         return render(
             request,
@@ -118,6 +123,8 @@ def create_router(deps: WebDeps) -> APIRouter:
             data=data,
             days=period,
             peak=peak,
+            peak_total=peak_total,
+            peak_day=peak_item["day"] if peak_item else None,
             punishment_total=punishment_total,
             detection_rule_label=detection_rule_label,
             detection_action_label=detection_action_label,

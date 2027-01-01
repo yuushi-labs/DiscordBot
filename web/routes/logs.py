@@ -31,6 +31,8 @@ def create_router(deps: WebDeps) -> APIRouter:
     LOG_KINDS = {"all": "すべて", "detections": "検知", "punishments": "処罰", "audit": "設定変更"}
     DAY_OPTIONS = {7: "直近 7 日", 30: "直近 30 日", 90: "直近 90 日", 0: "全期間"}
     DETECTIONS_PER_PAGE = 50
+    # 処罰履歴・設定変更履歴は新しい順にこの件数までを表示する（画面の注記もこの値に合わせる）。
+    RECENT_LIST_LIMIT = 30
     # SQLite の OFFSET は符号付き 64bit。URL の巨大な page をそのまま掛けない。
     MAX_PAGE = 1_000_000
 
@@ -76,14 +78,24 @@ def create_router(deps: WebDeps) -> APIRouter:
             else []
         )
         punishments = (
-            await moderation.recent(database, guild_id, limit=30, query=search, since=since)
+            await moderation.recent(database, guild_id, limit=RECENT_LIST_LIMIT, query=search, since=since)
             if active_kind in ("all", "punishments")
             else []
         )
+        punishments_total = (
+            await moderation.count(database, guild_id, query=search, since=since)
+            if active_kind in ("all", "punishments")
+            else 0
+        )
         audit = (
-            await dashboard.list_logs(database, guild_id, limit=30, query=search, since=since)
+            await dashboard.list_logs(database, guild_id, limit=RECENT_LIST_LIMIT, query=search, since=since)
             if active_kind in ("all", "audit")
             else []
+        )
+        audit_total = (
+            await dashboard.count_logs(database, guild_id, query=search, since=since)
+            if active_kind in ("all", "audit")
+            else 0
         )
         has_next = offset + len(detections) < detection_total
         return render(
@@ -103,9 +115,12 @@ def create_router(deps: WebDeps) -> APIRouter:
             has_next=has_next,
             per_page=DETECTIONS_PER_PAGE,
             punishments=punishments,
+            punishments_total=punishments_total,
+            recent_limit=RECENT_LIST_LIMIT,
             tickets=await analytics.ticket_summary(database, guild_id, include_staff=False),
             usage=await analytics.usage_summary(database, guild_id),
             audit=audit,
+            audit_total=audit_total,
             audit_details={log.id: format_audit_detail(log.detail) for log in audit},
             audit_action_label=dashboard.action_label,
             channels=snapshot.get("channels") or [],
