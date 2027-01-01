@@ -41,6 +41,13 @@ def test_step1_embed_states_prerequisites_and_visibility():
     assert "全員に見えます" in text
 
 
+def test_completion_embed_states_visibility():
+    embed = completion_embed(GuildSettings(guild_id=1))
+    labels = _labels(embed)
+    assert "この画面の表示範囲" in labels
+    assert "全員に見えます" in labels
+
+
 def test_completion_embed_shows_ephemeral_state_off():
     embed = completion_embed(GuildSettings(guild_id=1))
     assert "OFF" in _labels(embed)

@@ -896,6 +896,7 @@ def test_overview_guides_first_run_to_setup(bot):
     )
     assert "`/setup`" in usage
     assert "7ページ" in usage
+    assert "基本設定は最後のページの保存ボタンで反映" in usage
     assert "お試し監視は初期ON" in usage
 
 

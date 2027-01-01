@@ -135,13 +135,13 @@ def _join_guidance_embed() -> discord.Embed:
         embed,
         "まずやること",
         "`/setup` を実行してください（`.!setup` プレフィックスでも可）。"
-        "全7ページのウィザードでプリセットと各項目を選び、最後のページの保存ボタンで反映します。",
+        "全7ページのウィザードでプリセットと各項目を選び、基本設定は最後のページの保存ボタンで反映します。",
         inline=False,
     )
     field(
         embed,
         "お試し監視（ドライラン）",
-        "初期設定は ON です。ON の間は処罰せず、検知だけを記録するので安心して試せます。"
+        "初期設定は ON です。ON の間は荒らし検知による自動処罰はせず、検知だけを記録するので安心して試せます。"
         "本番運用に切り替えるときは `/setup` の Page 1 で OFF にしてください。",
         inline=False,
     )
@@ -167,15 +167,21 @@ def _guidance_channel(guild: Any) -> Any | None:
             candidates.append(channel)
             seen.add(id(channel))
     me = getattr(guild, "me", None)
-    permissions_in = getattr(me, "permissions_in", None)
+    if me is None:
+        return None
     for channel in candidates:
-        if permissions_in is None:
-            return channel
+        permissions_for = getattr(channel, "permissions_for", None)
+        if permissions_for is None:
+            continue
         try:
-            permissions = permissions_in(channel)
+            permissions = permissions_for(me)
         except Exception:  # noqa: BLE001 - 権限を確認できないチャンネルは飛ばす
             continue
-        if getattr(permissions, "send_messages", False) and getattr(permissions, "embed_links", False):
+        if (
+            getattr(permissions, "view_channel", False)
+            and getattr(permissions, "send_messages", False)
+            and getattr(permissions, "embed_links", False)
+        ):
             return channel
     return None
 
